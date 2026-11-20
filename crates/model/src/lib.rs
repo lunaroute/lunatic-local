@@ -4,6 +4,7 @@
 pub mod blocks;
 pub mod config;
 pub mod cpu;
+pub mod forward;
 
 pub use blocks::{validate, BlockKind, Inventory};
 pub use config::Config;

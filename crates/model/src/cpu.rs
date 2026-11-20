@@ -261,6 +261,7 @@ pub fn rope_head(x: &mut [f32], pos: u32, rope_dims: usize, base: f32) {
 }
 
 /// KV cache for one attention block: [pos][kv_heads][head_dim].
+#[derive(Clone)]
 pub struct KvCache {
     pub k: Vec<f32>,
     pub v: Vec<f32>,
