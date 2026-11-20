@@ -99,13 +99,13 @@
 - Test: `crates/model/tests/llama_parity.rs` (`#[ignore]`, needs model)
 
 **Steps:**
-- [ ] `CpuModel::new(gguf)` (dequant all weights once — ~26 GB f32 at full precision; use f16
+- [x] `CpuModel::new(gguf)` (dequant all weights once — ~26 GB f32 at full precision; use f16
   storage if RAM-constrained) + `step(token, pos) -> logits`.
-- [ ] Fixtures: record llama-server output for 3 prompts (short, 2k, 8k) × 64 greedy tokens
+- [x] Fixtures: record llama-server output for 3 prompts (short, 2k, 8k) × 64 greedy tokens
   + top-5 logprobs at each position. Store as JSON.
-- [ ] Test: same prompts → **identical greedy token ids** (logprobs within 5e-2).
+- [x] Test: same prompts → **identical greedy token ids** (logprobs within 5e-2).
   Near-ties: report the divergence position, fail only if ids diverge.
-- [ ] This is the accuracy gate for everything downstream. Do not start GPU work until green.
+- [x] This is the accuracy gate for everything downstream. Do not start GPU work until green.
 
 ### Task 5: GPU elementwise + norm kernels
 
