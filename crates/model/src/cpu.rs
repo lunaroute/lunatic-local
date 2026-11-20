@@ -239,3 +239,170 @@ pub fn gdn_forward(cfg: &Config, w: &GdnWeights, st: &mut GdnState, x: &[f32]) -
 
     Ok(matvec(&w.ssm_out, vd, &gated))
 }
+
+// ===================== attention block (qwen35 gated QK) =====================
+
+/// NEOX-style partial RoPE, exactly ggml's MROPE path with text-only
+/// positions (all four section components equal): pairs (x[j], x[j+n/2])
+/// rotate by p * base^(-2j/n) for j in 0..n/2; dims >= n untouched.
+pub fn rope_head(x: &mut [f32], pos: u32, rope_dims: usize, base: f32) {
+    let half = rope_dims / 2;
+    let theta_scale = base.powf(-2.0 / rope_dims as f32);
+    let mut theta = pos as f32;
+    for j in 0..half {
+        let c = theta.cos();
+        let s = theta.sin();
+        let x0 = x[j];
+        let x1 = x[j + half];
+        x[j] = x0 * c - x1 * s;
+        x[j + half] = x0 * s + x1 * c;
+        theta *= theta_scale;
+    }
+}
+
+/// KV cache for one attention block: [pos][kv_heads][head_dim].
+pub struct KvCache {
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub len: usize,
+}
+
+impl KvCache {
+    pub fn new(ctx: usize, kv_heads: usize, head_dim: usize) -> Self {
+        KvCache {
+            k: vec![0.0; ctx * kv_heads * head_dim],
+            v: vec![0.0; ctx * kv_heads * head_dim],
+            len: 0,
+        }
+    }
+    pub fn append(&mut self, k: &[f32], v: &[f32], kv_heads: usize, head_dim: usize) {
+        let at = self.len * kv_heads * head_dim;
+        self.k[at..at + k.len()].copy_from_slice(k);
+        self.v[at..at + v.len()].copy_from_slice(v);
+        self.len += 1;
+    }
+}
+
+pub struct AttnWeights {
+    pub attn_norm: Vec<f32>,
+    /// [head_dim*2 per head, rows = n_head] — q and gate interleaved per head
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub wo: Vec<f32>,
+}
+
+impl AttnWeights {
+    pub fn load(g: &Gguf, il: u32) -> Result<Self> {
+        Ok(AttnWeights {
+            attn_norm: dequant_full(g, &format!("blk.{il}.attn_norm.weight"))?,
+            q: dequant_full(g, &format!("blk.{il}.attn_q.weight"))?,
+            k: dequant_full(g, &format!("blk.{il}.attn_k.weight"))?,
+            v: dequant_full(g, &format!("blk.{il}.attn_v.weight"))?,
+            q_norm: dequant_full(g, &format!("blk.{il}.attn_q_norm.weight"))?,
+            k_norm: dequant_full(g, &format!("blk.{il}.attn_k_norm.weight"))?,
+            wo: dequant_full(g, &format!("blk.{il}.attn_output.weight"))?,
+        })
+    }
+}
+
+pub struct FfnWeights {
+    pub post_norm: Vec<f32>,
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+}
+
+impl FfnWeights {
+    pub fn load(g: &Gguf, il: u32) -> Result<Self> {
+        Ok(FfnWeights {
+            post_norm: dequant_full(g, &format!("blk.{il}.post_attention_norm.weight"))?,
+            gate: dequant_full(g, &format!("blk.{il}.ffn_gate.weight"))?,
+            up: dequant_full(g, &format!("blk.{il}.ffn_up.weight"))?,
+            down: dequant_full(g, &format!("blk.{il}.ffn_down.weight"))?,
+        })
+    }
+}
+
+pub fn ffn_forward(cfg: &Config, w: &FfnWeights, x: &[f32]) -> Vec<f32> {
+    let e = cfg.n_embd as usize;
+    let ff = cfg.n_ff as usize;
+    let xn = rms_norm(x, &w.post_norm, cfg.rms_eps);
+    let gate = matvec(&w.gate, e, &xn);
+    let up = matvec(&w.up, e, &xn);
+    let mut prod = vec![0f32; ff];
+    for i in 0..ff {
+        prod[i] = silu(gate[i]) * up[i];
+    }
+    matvec(&w.down, ff, &prod)
+}
+
+/// Gated attention forward for one token. Returns the block output
+/// (pre-residual); appends to `kv` at `pos`.
+pub fn attn_forward(
+    cfg: &Config,
+    w: &AttnWeights,
+    kv: &mut KvCache,
+    x: &[f32],
+    pos: u32,
+) -> Vec<f32> {
+    let e = cfg.n_embd as usize;
+    let hd = cfg.head_dim as usize;
+    let nh = cfg.head_count as usize;
+    let nkv = cfg.head_count_kv as usize;
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let xn = rms_norm(x, &w.attn_norm, cfg.rms_eps);
+    let q_full = matvec(&w.q, e, &xn); // [hd*2 per head]
+    let k_raw = matvec(&w.k, e, &xn);  // [nkv*hd]
+    let v_raw = matvec(&w.v, e, &xn);
+
+    // per-head Q norm and rope; gate stays raw
+    let mut q = vec![0f32; nh * hd];
+    let mut gate = vec![0f32; nh * hd];
+    for h in 0..nh {
+        let (qh, gh) = q_full[h * 2 * hd..(h + 1) * 2 * hd].split_at(hd);
+        q[h * hd..(h + 1) * hd].copy_from_slice(&rms_norm(qh, &w.q_norm, cfg.rms_eps));
+        gate[h * hd..(h + 1) * hd].copy_from_slice(gh);
+        rope_head(&mut q[h * hd..(h + 1) * hd], pos, cfg.rope_dims as usize, cfg.rope_base);
+    }
+    let mut k = vec![0f32; nkv * hd];
+    for h in 0..nkv {
+        k[h * hd..(h + 1) * hd].copy_from_slice(&rms_norm(&k_raw[h * hd..(h + 1) * hd], &w.k_norm, cfg.rms_eps));
+        rope_head(&mut k[h * hd..(h + 1) * hd], pos, cfg.rope_dims as usize, cfg.rope_base);
+    }
+    kv.append(&k, &v_raw, nkv, hd);
+
+    // causal GQA attention: q head h attends kv head h / (nh/nkv)
+    let rep = nh / nkv;
+    let mut out = vec![0f32; nh * hd];
+    for h in 0..nh {
+        let kvh = h / rep;
+        let qh = &q[h * hd..(h + 1) * hd];
+        // scores over [0..=pos]
+        let mut scores = vec![0f32; pos as usize + 1];
+        for (t, sc) in scores.iter_mut().enumerate() {
+            let kt = &kv.k[t * nkv * hd + kvh * hd..t * nkv * hd + kvh * hd + hd];
+            *sc = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+        }
+        let max = scores.iter().fold(-f32::INFINITY, |m, v| m.max(*v));
+        let sum: f32 = scores.iter().map(|v| (v - max).exp()).sum();
+        for (t, sc) in scores.iter().enumerate() {
+            let w = (sc - max).exp() / sum;
+            let vt = &kv.v[t * nkv * hd + kvh * hd..t * nkv * hd + kvh * hd + hd];
+            let oh = &mut out[h * hd..(h + 1) * hd];
+            for i in 0..hd {
+                oh[i] += w * vt[i];
+            }
+        }
+        // sigmoid gate
+        let gh = &gate[h * hd..(h + 1) * hd];
+        let oh = &mut out[h * hd..(h + 1) * hd];
+        for i in 0..hd {
+            oh[i] *= sigmoid(gh[i]);
+        }
+    }
+    matvec(&w.wo, nh * hd, &out)
+}

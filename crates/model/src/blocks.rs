@@ -111,7 +111,7 @@ pub fn validate(g: &Gguf, cfg: &Config) -> Result<Inventory> {
             None => missing.push(name),
             Some(t) => {
                 let (a0, a1) = dims_of(t);
-                if (a0 != *ne0 || (a1 != *ne1 && *ne1 != WILDCARD)) {
+                if a0 != *ne0 || (a1 != *ne1 && *ne1 != WILDCARD) {
                     dim_mismatches.push(format!(
                         "{name}: expected [{ne0}, {ne1}], found [{a0}, {a1}]"
                     ));
