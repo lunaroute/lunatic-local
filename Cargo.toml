@@ -9,6 +9,7 @@ edition = "2021"
 
 [workspace.dependencies]
 anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
 memmap2 = "0.9"
 sha2 = "0.10"
 half = "2"

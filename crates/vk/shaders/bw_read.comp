@@ -1,0 +1,39 @@
+#version 450
+// Streaming-read bandwidth probe: measures how fast the iGPU can pull bytes
+// through the memory hierarchy. Mirrors the access pattern of a decode GEMV
+// (read every weight byte once) without any arithmetic cost.
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x_id = 0) in;
+
+layout(binding = 0) readonly buffer Src { uvec4 d[]; } src;
+layout(binding = 1) writeonly buffer Dst { uint sums[]; } dst;
+
+layout(push_constant) uniform PC {
+    uint n_vec4;
+    uint n_threads;
+} pc;
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= pc.n_threads) { return; }
+
+    uvec4 a0 = uvec4(0u), a1 = uvec4(0u), a2 = uvec4(0u), a3 = uvec4(0u);
+    uint stride = pc.n_threads;
+    uint n = pc.n_vec4;
+
+    // 4-way unrolled grid-stride: 4 independent in-flight 16-byte loads per thread
+    uint i = tid;
+    for (; i + 3u * stride < n; i += 4u * stride) {
+        a0 += src.d[i];
+        a1 += src.d[i + stride];
+        a2 += src.d[i + 2u * stride];
+        a3 += src.d[i + 3u * stride];
+    }
+    for (; i < n; i += stride) {
+        a0 += src.d[i];
+    }
+
+    uvec4 s = a0 + a1 + a2 + a3;
+    dst.sums[tid] = s.x + s.y + s.z + s.w;
+}

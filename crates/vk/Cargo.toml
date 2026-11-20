@@ -1,0 +1,9 @@
+[package]
+name = "vk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+bytemuck = { workspace = true, features = ["derive"] }

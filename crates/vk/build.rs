@@ -1,0 +1,21 @@
+use std::path::Path;
+use std::process::Command;
+
+fn main() {
+    println!("cargo:rerun-if-changed=shaders");
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    for entry in std::fs::read_dir("shaders").expect("shaders dir") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("comp") {
+            continue;
+        }
+        let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+        let out = format!("{out_dir}/{stem}.spv");
+        let ok = Command::new("glslc")
+            .args(["--target-env=vulkan1.3", "-O", "-o", &out, path.to_str().unwrap()])
+            .status()
+            .expect("glslc");
+        assert!(ok.success(), "glslc failed for {}", path.display());
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
