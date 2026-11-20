@@ -1,0 +1,136 @@
+//! GGUF metadata values. Kept generic so any file parses, with typed accessors
+//! for the handful of keys the engine reads.
+
+use crate::Reader;
+use anyhow::{bail, Result};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    U8(u8), I8(i8), U16(u16), I16(i16), U32(u32), I32(i32),
+    F32(f32), Bool(bool), Str(String), Arr(Vec<Value>),
+    U64(u64), I64(i64), F64(f64),
+}
+
+impl Value {
+    fn as_u64(&self) -> Option<u64> {
+        Some(match self {
+            Value::U8(v) => *v as u64, Value::I8(v) => *v as u64,
+            Value::U16(v) => *v as u64, Value::I16(v) => *v as u64,
+            Value::U32(v) => *v as u64, Value::I32(v) => *v as u64,
+            Value::U64(v) => *v, Value::I64(v) => *v as u64,
+            _ => return None,
+        })
+    }
+}
+
+pub struct Meta {
+    pub(crate) map: HashMap<String, Value>,
+}
+
+impl Meta {
+    pub fn get(&self, key: &str) -> Option<&Value> { self.map.get(key) }
+
+    pub fn get_u32(&self, key: &str) -> Option<u32> {
+        self.map.get(key)?.as_u64().map(|v| v as u32)
+    }
+
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        self.map.get(key)?.as_u64()
+    }
+
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        match self.map.get(key)? { Value::Str(s) => Some(s), _ => None }
+    }
+
+    pub fn get_str_array(&self, key: &str) -> Option<Vec<String>> {
+        match self.map.get(key)? {
+            Value::Arr(items) => Some(
+                items.iter().filter_map(|v| match v { Value::Str(s) => Some(s.clone()), _ => None })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn get_f32_array(&self, key: &str) -> Option<Vec<f32>> {
+        match self.map.get(key)? {
+            Value::Arr(items) => Some(
+                items.iter().filter_map(|v| match v { Value::F32(f) => Some(*f), _ => None }).collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Stable fingerprint of architecture-defining keys, for sidecar freshness.
+    pub fn hparams_fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut keys: Vec<&String> = self.map.keys().filter(|k| {
+            k.starts_with("general.architecture") || k.contains(".block_count")
+                || k.contains(".embedding_length") || k.contains(".attention.")
+                || k.contains(".ssm.") || k.contains(".nextn") || k.contains(".rope.")
+                || k.contains(".feed_forward") || k.contains(".expert")
+        }).collect();
+        keys.sort();
+        let mut h = Sha256::new();
+        for k in keys {
+            h.update(k.as_bytes());
+            h.update(format!("{:?}", self.map[k]).as_bytes());
+        }
+        h.finalize().into()
+    }
+}
+
+pub(crate) fn read_value(r: &mut Reader) -> Result<Value> {
+    let t = r.u32()?;
+    Ok(match t {
+        0 => Value::U8(r.bytes(1)?[0]),
+        1 => Value::I8(r.bytes(1)?[0] as i8),
+        2 => Value::U16(r.u16()?),
+        3 => Value::I16(r.u16()? as i16),
+        4 => Value::U32(r.u32()?),
+        5 => Value::I32(r.u32()? as i32),
+        6 => Value::F32(f32::from_bits(r.u32()?)),
+        7 => Value::Bool(r.bytes(1)?[0] != 0),
+        8 => Value::Str(r.string()?),
+        9 => {
+            let et = r.u32()?;
+            let n = r.u64()?;
+            let mut items = Vec::with_capacity(n.min(1 << 20) as usize);
+            for _ in 0..n {
+                items.push(match et {
+                    8 => Value::Str(r.string()?),
+                    9 => bail!("nested arrays are not part of GGUF"),
+                    _ => {
+                        // re-read a scalar of the given element type
+                        let save = r.pos;
+                        r.pos = save;
+                        read_scalar(r, et)?
+                    }
+                });
+            }
+            Value::Arr(items)
+        }
+        10 => Value::U64(r.u64()?),
+        11 => Value::I64(r.u64()? as i64),
+        12 => Value::F64(f64::from_bits(r.u64()?)),
+        other => bail!("unknown GGUF metadata value type {other}"),
+    })
+}
+
+fn read_scalar(r: &mut Reader, t: u32) -> Result<Value> {
+    Ok(match t {
+        0 => Value::U8(r.bytes(1)?[0]),
+        1 => Value::I8(r.bytes(1)?[0] as i8),
+        2 => Value::U16(r.u16()?),
+        3 => Value::I16(r.u16()? as i16),
+        4 => Value::U32(r.u32()?),
+        5 => Value::I32(r.u32()? as i32),
+        6 => Value::F32(f32::from_bits(r.u32()?)),
+        7 => Value::Bool(r.bytes(1)?[0] != 0),
+        10 => Value::U64(r.u64()?),
+        11 => Value::I64(r.u64()? as i64),
+        12 => Value::F64(f64::from_bits(r.u64()?)),
+        other => bail!("unsupported GGUF array element type {other}"),
+    })
+}
