@@ -1,0 +1,11 @@
+[package]
+name = "model"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+gguf = { path = "../gguf" }
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"
