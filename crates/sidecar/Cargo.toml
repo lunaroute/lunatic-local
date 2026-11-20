@@ -9,6 +9,7 @@ gguf = { path = "../gguf" }
 quant = { path = "../quant" }
 sha2.workspace = true
 libc.workspace = true
+memmap2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

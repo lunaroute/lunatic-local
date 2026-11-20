@@ -2,9 +2,11 @@
 //! Layout changes; values never do.
 
 mod header;
+mod read;
 mod write;
 
 pub use header::{Entry, SidecarHeader, MAGIC};
+pub use read::Sidecar;
 pub use write::build;
 
 /// Canonical id <-> enum, exposed so binary formats stay self-describing.

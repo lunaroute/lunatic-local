@@ -212,6 +212,7 @@ dependencies = [
  "anyhow",
  "gguf",
  "libc",
+ "memmap2",
  "quant",
  "sha2",
  "tempfile",
