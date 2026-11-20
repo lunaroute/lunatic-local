@@ -11,11 +11,12 @@
 // Push: {op, pos, ctx, n_heads, n_kv, hd, scale}
 layout(local_size_x = 256) in;
 
-layout(binding = 0) readonly buffer Ao { float A[]; };
-layout(binding = 1) buffer Kb { float K[]; };
-layout(binding = 2) buffer Vb { float V[]; };
-layout(binding = 3) writeonly buffer Ou { float O[]; };
-layout(binding = 4) buffer Sc { float scr[]; };
+layout(binding = 0) readonly buffer Ao { float A[]; };   // APPEND: new K; ATTEND: q
+layout(binding = 1) readonly buffer Bn { float B[]; };   // APPEND: new V
+layout(binding = 2) buffer Kb { float K[]; };
+layout(binding = 3) buffer Vb { float V[]; };
+layout(binding = 4) writeonly buffer Ou { float O[]; };
+layout(binding = 5) buffer Sc { float scr[]; };
 
 layout(push_constant) uniform PC {
     uint op;      // 0 = append, 1 = attend
@@ -42,11 +43,11 @@ void main() {
     uint kvw = kvn * hd; // cache row width
 
     if (pc.op == APPEND) {
-        // A = [new K (kvw) | new V (kvw)]; one flat copy
+        // A = new K [kvw], B = new V [kvw]; flat copies into the caches
         uint i = gl_GlobalInvocationID.x;
-        if (i < 2u * kvw) {
-            uint dst = pc.pos * kvw + (i % kvw);
-            if (i < kvw) { K[dst] = A[i]; } else { V[dst] = A[i]; }
+        if (i < kvw) {
+            K[pc.pos * kvw + i] = A[i];
+            V[pc.pos * kvw + i] = B[i];
         }
         return;
     }

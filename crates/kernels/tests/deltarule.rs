@@ -63,6 +63,9 @@ fn deltarule_matches_the_cpu_oracle_across_heads_and_blocks() {
             block: block as u32,
             s_v: s as u32,
             n_k_heads: n_k as u32,
+            q_base: 0,
+            k_base: 0,
+            v_base: 0,
         })
         .to_vec();
         gpu.run(&pipe, &push, hv as u32, 1).unwrap();

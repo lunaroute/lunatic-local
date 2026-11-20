@@ -27,6 +27,9 @@ layout(push_constant) uniform PC {
     uint block;   // which GDN block: state offset = block * 48 * S*S
     uint s_v;     // state dim (128)
     uint n_k_heads; // 16
+    uint q_base;  // element offsets for q/k/v slices in their buffers
+    uint k_base;
+    uint v_base;
 } pc;
 
 void main() {
@@ -35,7 +38,7 @@ void main() {
     uint s = pc.s_v;
     uint khead = h % pc.n_k_heads;
 
-    float g = gb[h];
+    float g = gb[h]; // (bases applied below)
     float beta = gb[48u + h];
     float decay = exp(g);
 
@@ -47,15 +50,15 @@ void main() {
     for (uint i = 0u; i < s; ++i) {
         float t = st[rbase + i] * decay;
         st[rbase + i] = t;
-        dot_k += t * k[khead * s + i];
+        dot_k += t * k[pc.k_base + khead * s + i];
     }
-    float delta = (v[h * s + j] - dot_k) * beta;
+    float delta = (v[pc.v_base + h * s + j] - dot_k) * beta;
     // row_j += k * delta; out_j = dot(row_j, q) * scale
     float dot_q = 0.0;
     for (uint i = 0u; i < s; ++i) {
-        float t = st[rbase + i] + k[khead * s + i] * delta;
+        float t = st[rbase + i] + k[pc.k_base + khead * s + i] * delta;
         st[rbase + i] = t;
-        dot_q += t * q[khead * s + i];
+        dot_q += t * q[pc.q_base + khead * s + i];
     }
     o[h * s + j] = dot_q * inversesqrt(float(s));
 }

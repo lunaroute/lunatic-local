@@ -277,6 +277,9 @@ pub struct DeltaPush {
     pub block: u32,
     pub s_v: u32,
     pub n_k_heads: u32,
+    pub q_base: u32,
+    pub k_base: u32,
+    pub v_base: u32,
 }
 
 // ===================== attention decode =====================
@@ -299,16 +302,17 @@ pub struct AttnPush {
 pub fn attn_pipe(
     gpu: &Gpu,
     a: &Buf,
+    b: &Buf,
     k: &Buf,
     v: &Buf,
     out: &Buf,
     scores: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(ATTN_SPV, &[a, k, v, out, scores], 28, 256, &[])
+    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores], 28, 256, &[])
 }
 
 /// One pipeline per (q,k,v,gb,state,out) binding set; dispatch with
 /// groups = 48 (one workgroup per v-head).
 pub fn delta_pipe(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, gb: &Buf, state: &Buf, out: &Buf) -> Result<Pipe> {
-    gpu.new_pipe(DELTA_SPV, &[q, k, v, gb, state, out], 12, 128, &[])
+    gpu.new_pipe(DELTA_SPV, &[q, k, v, gb, state, out], 24, 128, &[])
 }

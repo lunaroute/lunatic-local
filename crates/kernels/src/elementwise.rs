@@ -36,6 +36,7 @@ pub fn push(op: u32, n: u32, p0: f32, p1: f32, a0: u32, a1: u32, a2: u32) -> Vec
 
 pub const HEAD_NORM: u32 = 11;
 pub const UNSPLIT: u32 = 12;
+pub const RMS_NORM_OUT: u32 = 13;
 
 /// One pipeline with the five bindings fixed at creation: A, B, W, V, OUT.
 pub struct Elem {

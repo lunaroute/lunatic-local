@@ -39,6 +39,7 @@ const uint ARGMAX     = 9u;
 const uint CONV       = 10u;
 const uint HEAD_NORM  = 11u;
 const uint UNSPLIT    = 12u;
+const uint RMS_NORM_OUT = 13u;
 
 shared float red[256];
 shared uint redi[256];
@@ -72,6 +73,18 @@ void main() {
         }
         float scale = 1.0 / sqrt(red[0] / float(pc.n) + pc.p0);
         for (uint i = t; i < pc.n; i += 256u) { A[i] = A[i] * scale * W[i]; }
+    } else if (pc.op == RMS_NORM_OUT) {
+        // one workgroup (groups = 1): O = A * rsqrt(mean+eps) * W.
+        float acc = 0.0;
+        for (uint i = t; i < pc.n; i += 256u) { acc += A[i] * A[i]; }
+        red[t] = acc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s) { red[t] += red[t + s]; }
+            barrier();
+        }
+        float scale = 1.0 / sqrt(red[0] / float(pc.n) + pc.p0);
+        for (uint i = t; i < pc.n; i += 256u) { O[i] = A[i] * scale * W[i]; }
     } else if (pc.op == GATED_NORM) {
         // workgroup per head: A = rmsnorm(A_h, W) * silu(B_h); a1 = head_dim.
         // ALL threads run the barriers; only t < hd does work.
@@ -92,11 +105,12 @@ void main() {
             A[g * hd + t] = A[g * hd + t] * scale * W[t] * silu(B[g * hd + t]);
         }
     } else if (pc.op == L2_GROUP) {
-        // workgroup per group of a1 elems: x / max(sqrt(sum x^2), eps)
+        // workgroup per group of a1 elems: x / max(sqrt(sum x^2), eps);
+        // a2 = element base offset (q/k slices live in one conv buffer)
         uint hd = pc.a1;
         float acc = 0.0;
         if (t < hd) {
-            float v = A[g * hd + t];
+            float v = A[pc.a2 + g * hd + t];
             acc = v * v;
         }
         red[t] = acc;
@@ -106,7 +120,7 @@ void main() {
             barrier();
         }
         if (t < hd) {
-            A[g * hd + t] *= 1.0 / max(sqrt(red[0]), pc.p0);
+            A[pc.a2 + g * hd + t] *= 1.0 / max(sqrt(red[0]), pc.p0);
         }
     } else if (pc.op == ALPHA_BETA) {
         // A = alpha_raw, B = beta_raw, W = dt_bias, V = a, a0 = hv.

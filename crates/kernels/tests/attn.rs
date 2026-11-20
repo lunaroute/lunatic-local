@@ -22,11 +22,12 @@ fn append_and_attend_match_the_cpu_reference() {
     // A serves both ops: APPEND reads [newK | newV] (2*kvn*hd), ATTEND reads q
     // (nq*hd) — size it for the larger.
     let a = gpu.alloc((nq * hd * 4) as u64).unwrap();
+    let vb = gpu.alloc((kvn * hd * 4) as u64).unwrap();
     let kbuf = gpu.alloc((ctx * kvn * hd * 4) as u64).unwrap();
     let vbuf = gpu.alloc((ctx * kvn * hd * 4) as u64).unwrap();
     let out = gpu.alloc((nq * hd * 4) as u64).unwrap();
     let scores = gpu.alloc((nq * ctx * 4) as u64).unwrap();
-    let pipe = attn_pipe(&gpu, &a, &kbuf, &vbuf, &out, &scores).unwrap();
+    let pipe = attn_pipe(&gpu, &a, &vb, &kbuf, &vbuf, &out, &scores).unwrap();
 
     let mut seed = 0xABCDEFu32;
     let mut cpu_k: Vec<Vec<f32>> = Vec::new();
@@ -36,9 +37,8 @@ fn append_and_attend_match_the_cpu_reference() {
         // ---- append ----
         let nk: Vec<f32> = (0..kvn * hd).map(|_| rnd(&mut seed)).collect();
         let nv: Vec<f32> = (0..kvn * hd).map(|_| rnd(&mut seed)).collect();
-        let mut packed = nk.clone();
-        packed.extend_from_slice(&nv);
-        gpu.write_buf(&a, bytemuck::cast_slice(&packed)).unwrap();
+        gpu.write_buf(&a, bytemuck::cast_slice(&nk)).unwrap();
+        gpu.write_buf(&vb, bytemuck::cast_slice(&nv)).unwrap();
         let push = bytemuck::bytes_of(&AttnPush {
             op: 0, pos, ctx: ctx as u32, n_heads: nq as u32,
             n_kv: kvn as u32, hd: hd as u32, scale,
