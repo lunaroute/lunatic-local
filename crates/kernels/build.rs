@@ -1,19 +1,21 @@
 use std::process::Command;
 fn main() {
-    println!("cargo:rerun-if-changed=../vk/shaders/gemv.comp");
-    println!("cargo:rerun-if-changed=../vk/shaders/gemv_l4t.comp");
     let out = std::env::var("OUT_DIR").unwrap();
     // rerun-if-changed paths outside the package are silently IGNORED by
     // cargo when given as relative paths — canonicalize to absolute. A missed
     // rebuild here once shipped a stale SPIR-V while the source said otherwise.
     let vk_shaders = std::path::Path::new("../vk/shaders").canonicalize().expect("shader dir");
-    println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv.comp").display());
-    println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv_l4t.comp").display());
+    // The kernels crate owns the GEMV + decode-graph shaders; vk's build.rs
+    // compiles only its harness shaders (bw_read, probe).
+    let owned = ["gemv", "gemv_l4t", "gemv_iq3", "elementwise"];
+    for s in &owned {
+        println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{s}.comp")).display());
+    }
     println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv_tables.inc").display());
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in ["gemv", "gemv_l4t"] {
+    for shader in owned {
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
         let combined = src.replace("// TABLES-HERE", &tables);

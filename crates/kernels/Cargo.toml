@@ -14,3 +14,4 @@ bytemuck = { workspace = true, features = ["derive"] }
 [dev-dependencies]
 tempfile.workspace = true
 half.workspace = true
+model = { path = "../model" }

@@ -164,6 +164,7 @@ dependencies = [
  "bytemuck",
  "gguf",
  "half",
+ "model",
  "quant",
  "sidecar",
  "tempfile",

@@ -6,6 +6,8 @@
 //!   format, which is 56% of this model's bytes.
 //! - `gemv` — the generic decode-then-dot kernel for every other format.
 
+pub mod elementwise;
+
 use anyhow::{anyhow, Result};
 use quant::Canonical;
 use sidecar::Sidecar;

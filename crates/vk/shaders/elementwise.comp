@@ -1,0 +1,167 @@
+#version 450
+// Elementwise + norm + small-state ops for the decode graph: one pipeline,
+// op selected by push constant. Every op is a 1:1 port of the frozen CPU
+// oracle in crates/model/src/cpu.rs; the parity test enforces it.
+//
+// Bindings: 0 A (io), 1 B (io, e.g. conv state), 2 W (weights),
+//           3 V (second weights), 4 OUT (writeonly).
+// Push: {op, n, p0, p1, a0, a1}
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) buffer Ao { float A[]; };
+layout(binding = 1) buffer Bo { float B[]; };
+layout(binding = 2) buffer Wo { float W[]; };
+layout(binding = 3) buffer Vo { float V[]; };
+layout(binding = 4) writeonly buffer Ou { float O[]; };
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint n;      // element count (op-dependent)
+    float p0;    // eps or rope base
+    float p1;    // rope position
+    uint a0;     // op-specific
+    uint a1;     // op-specific (group/head dim)
+} pc;
+
+const uint RMS_NORM   = 0u;
+const uint SILU       = 1u;
+const uint SILU_MUL   = 2u;
+const uint ADD        = 3u;
+const uint SIGMUL     = 4u;
+const uint ALPHA_BETA = 5u;
+const uint GATED_NORM = 6u;
+const uint L2_GROUP   = 7u;
+const uint ROPE       = 8u;
+const uint ARGMAX     = 9u;
+const uint CONV       = 10u;
+
+shared float red[256];
+shared uint redi[256];
+
+float silu(float x) { return x / (1.0 + exp(-x)); }
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float softplus(float x) { return x > 20.0 ? x : log(1.0 + exp(x)); }
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint gt = gl_GlobalInvocationID.x;
+
+    if (pc.op == SILU) {
+        if (gt < pc.n) { A[gt] = silu(A[gt]); }
+    } else if (pc.op == SILU_MUL) {
+        if (gt < pc.n) { A[gt] = silu(A[gt]) * B[gt]; }
+    } else if (pc.op == ADD) {
+        if (gt < pc.n) { A[gt] += B[gt]; }
+    } else if (pc.op == SIGMUL) {
+        if (gt < pc.n) { A[gt] = A[gt] * sigmoid(B[gt]); }
+    } else if (pc.op == RMS_NORM) {
+        // one workgroup over n elements (dispatch with groups = 1)
+        float acc = 0.0;
+        for (uint i = t; i < pc.n; i += 256u) { acc += A[i] * A[i]; }
+        red[t] = acc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s) { red[t] += red[t + s]; }
+            barrier();
+        }
+        float scale = 1.0 / sqrt(red[0] / float(pc.n) + pc.p0);
+        for (uint i = t; i < pc.n; i += 256u) { A[i] = A[i] * scale * W[i]; }
+    } else if (pc.op == GATED_NORM) {
+        // workgroup per head: A = rmsnorm(A_h, W) * silu(B_h); a1 = head_dim.
+        // ALL threads run the barriers; only t < hd does work.
+        uint hd = pc.a1;
+        float acc = 0.0;
+        if (t < hd) {
+            float v = A[g * hd + t];
+            acc = v * v;
+        }
+        red[t] = acc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s && t + s < 256u) { red[t] += red[t + s]; }
+            barrier();
+        }
+        if (t < hd) {
+            float scale = 1.0 / sqrt(red[0] / float(hd) + pc.p0);
+            A[g * hd + t] = A[g * hd + t] * scale * W[t] * silu(B[g * hd + t]);
+        }
+    } else if (pc.op == L2_GROUP) {
+        // workgroup per group of a1 elems: x / max(sqrt(sum x^2), eps)
+        uint hd = pc.a1;
+        float acc = 0.0;
+        if (t < hd) {
+            float v = A[g * hd + t];
+            acc = v * v;
+        }
+        red[t] = acc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s && t + s < 256u) { red[t] += red[t + s]; }
+            barrier();
+        }
+        if (t < hd) {
+            A[g * hd + t] *= 1.0 / max(sqrt(red[0]), pc.p0);
+        }
+    } else if (pc.op == ALPHA_BETA) {
+        // A = alpha_raw, B = beta_raw, W = dt_bias, V = a, a0 = hv.
+        // OUT[0..hv) = softplus(A + W) * V; OUT[hv..2hv) = sigmoid(B).
+        if (gt < pc.a0) {
+            O[gt] = softplus(A[gt] + W[gt]) * V[gt];
+            O[pc.a0 + gt] = sigmoid(B[gt]);
+        }
+    } else if (pc.op == ROPE) {
+        // workgroup per head, a1 = rope_dims, n = head_dim, p0 = base,
+        // p1 = position: pairs (x[j], x[j+rd/2]) rotate by pos*base^(-2j/rd).
+        uint rd = pc.a1;
+        uint hf = rd / 2u;
+        if (t < hf) {
+            float theta = pc.p1 * pow(pc.p0, -2.0 * float(t) / float(rd));
+            float c = cos(theta), s = sin(theta);
+            uint j = g * pc.n + t;
+            uint j2 = j + hf;
+            float x0 = A[j], x1 = A[j2];
+            A[j] = x0 * c - x1 * s;
+            A[j2] = x0 * s + x1 * c;
+        }
+    } else if (pc.op == ARGMAX) {
+        // one workgroup (groups = 1): lowest-index max over n elements.
+        float best = -3.4e38;
+        uint bi = 0xffffffffu;
+        for (uint i = t; i < pc.n; i += 256u) {
+            if (A[i] > best) { best = A[i]; bi = i; }
+        }
+        red[t] = best; redi[t] = bi;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s) {
+                if (red[t + s] > red[t] || (red[t + s] == red[t] && redi[t + s] < redi[t])) {
+                    red[t] = red[t + s]; redi[t] = redi[t + s];
+                }
+            }
+            barrier();
+        }
+        if (t == 0u) { O[0] = float(redi[0]); }
+    } else if (pc.op == CONV) {
+        // A = new qkv row, B = conv state [3*cd], W = conv1d [cd][4]
+        // channel-major, OUT = silu(conv). d_conv == 4 only (qwen35).
+        // State shift: [r0, r1, r2] <- [r1, r2, A]; per-thread column,
+        // registers hold the old values, no cross-thread hazard.
+        uint cd = pc.n;
+        uint dc = pc.a0;
+        uint c = gt;
+        if (c < cd) {
+            float t0 = B[c];
+            float t1 = B[cd + c];
+            float t2 = B[2u * cd + c];
+            B[c] = t1;
+            B[cd + c] = t2;
+            B[2u * cd + c] = A[c];
+            float acc = W[c * dc + 0u] * t0 + W[c * dc + 1u] * t1
+                      + W[c * dc + 2u] * t2 + W[c * dc + 3u] * A[c];
+            O[c] = silu(acc);
+        }
+    }
+}
