@@ -157,8 +157,10 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "gguf",
+ "half",
  "quant",
  "sidecar",
+ "tempfile",
  "vk",
 ]
 

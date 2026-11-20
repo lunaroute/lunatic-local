@@ -25,6 +25,8 @@ fn every_kernel_matches_the_reference() {
     for canon in [
         Canonical::Iq4Xs, Canonical::Q8, Canonical::Q4K, Canonical::Q5K,
         Canonical::Q6K, Canonical::Q2K, Canonical::Q3K,
+        Canonical::Iq4Nl, Canonical::Iq3Xxs, Canonical::Iq3S,
+        Canonical::Iq2Xs, Canonical::Iq2S, Canonical::Iq2Xxs,
         // F32/F16 appear only as 1-D norms in this model, which are elementwise
         // and never go through a GEMV; scalar GEMV stays untested until a model
         // has a 2-D F16 tensor.
@@ -38,7 +40,14 @@ fn every_kernel_matches_the_reference() {
         let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.013).sin() * 2.0 - 0.1).collect();
 
         let got = kernels::gemv(&gpu, &sc, &e.name, &x).unwrap();
-        let want = quant::gemv_ref(canon, sc.codes(&e), sc.params(&e), e.rows, k as u64, &x);
+        // the dp4a kernel folds int8 activations into an integer dot; the
+        // generic kernels multiply by the raw f32 activation. Same yardstick
+        // per path, or the gate measures activation-quantization noise.
+        let want = if canon == Canonical::Iq4Xs {
+            quant::gemv_ref(canon, sc.codes(&e), sc.params(&e), e.rows, k as u64, &x)
+        } else {
+            quant::gemv_ref_f32(canon, sc.codes(&e), sc.params(&e), e.rows, k as u64, &x)
+        };
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
         let max_err = got
             .iter()
@@ -50,7 +59,8 @@ fn every_kernel_matches_the_reference() {
             "{:<9} {} rows={} k={} max abs err {:.2e} (rel {:.2e})",
             canon.name(), e.name, e.rows, k, max_err, rel
         );
-        assert!(rel < 3e-2, "{} ({:?}) diverges: rel {:.2e}", e.name, canon, rel);
+        let tol = if canon == Canonical::Iq4Xs { 5e-3 } else { 3e-2 };
+        assert!(rel < tol, "{} ({:?}) diverges: rel {:.2e} (tol {tol})", e.name, canon, rel);
         checked += 1;
     }
     assert!(checked >= 7, "checked only {checked} formats");

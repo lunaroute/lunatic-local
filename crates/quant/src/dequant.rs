@@ -400,6 +400,53 @@ pub fn quantize_acts(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
     (q, scales)
 }
 
+/// CPU reference GEMV with raw f32 activations — the yardstick for the
+/// decode-then-dot kernels, which multiply dequantized weights by the
+/// activation as-is.
+pub fn gemv_ref_f32(
+    c: Canonical,
+    codes: &[u8],
+    params: &[u8],
+    rows: u64,
+    k: u64,
+    x: &[f32],
+) -> Vec<f32> {
+    let be = c.block_elems() as usize;
+    let bb = c.block_bytes() as usize;
+    let n_blocks = k.div_ceil(be as u64) as usize;
+    let cpb: u64 = segments(c).iter().filter(|(s,_,_)| *s == STREAM_CODES).map(|(_,_,l)| *l as u64).sum();
+    let ppb: u64 = segments(c).iter().filter(|(s,_,_)| *s == STREAM_PARAMS).map(|(_,_,l)| *l as u64).sum();
+
+    let mut out = vec![0f32; rows as usize];
+    let mut deq = vec![0f32; be];
+    let mut block = vec![0u8; bb];
+    for (r, o) in out.iter_mut().enumerate() {
+        let mut acc = 0f32;
+        for b in 0..n_blocks as u64 {
+            let cb = (r as u64 * n_blocks as u64 + b) * cpb;
+            let pb = (r as u64 * n_blocks as u64 + b) * ppb;
+            let (mut co, mut po) = (0usize, 0usize);
+            for (stream, start, len) in segments(c) {
+                let (src, base) = if *stream == STREAM_CODES {
+                    (&codes, cb as usize + co)
+                } else {
+                    (&params, pb as usize + po)
+                };
+                let seg = &src[base..base + *len as usize];
+                block[*start as usize..*start as usize + *len as usize].copy_from_slice(seg);
+                if *stream == STREAM_CODES { co += *len as usize } else { po += *len as usize }
+            }
+            dequant_block(c, &block, &mut deq);
+            let av = &x[b as usize * be..b as usize * be + be];
+            for i in 0..be {
+                acc += deq[i] * av[i];
+            }
+        }
+        *o = acc;
+    }
+    out
+}
+
 /// CPU reference GEMV: f32 weights x int8-quantized activations.
 pub fn gemv_ref(
     c: Canonical,

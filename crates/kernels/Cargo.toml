@@ -10,3 +10,7 @@ sidecar = { path = "../sidecar" }
 vk = { path = "../vk" }
 gguf = { path = "../gguf" }
 bytemuck = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+half.workspace = true

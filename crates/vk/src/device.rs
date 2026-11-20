@@ -199,7 +199,7 @@ impl Gpu {
                 .allocate_memory(&alloc, None)
                 .map_err(|e| anyhow!("host import rejected: {e:?}"))?;
             self.device.bind_buffer_memory(buffer, mem, 0)?;
-            Ok(Buf { buffer, mem, size: len, ptr: ptr as *mut u8, host_visible: true })
+            Ok(Buf { buffer, mem, size: len, ptr: ptr as *mut u8, host_visible: true, device: self.device.clone() })
         }
     }
 }

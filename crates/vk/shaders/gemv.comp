@@ -1,4 +1,8 @@
 #version 450
+// NOTE: do NOT use subgroupAdd for the final reduce here. The block loop has
+// divergent trip counts across lanes (b = lane; b < bpr; b += 32), and this
+// SIMD16 driver drops the second 16-lane pass's values from the reduce when it
+// follows that divergence. Shared memory is immune.
 // Decode-then-dot GEMV: one warp per output row, one lane per 256-weight block
 // (32 weights for Q8/IQ4_NL). Each lane decodes its block with exactly the
 // arithmetic the Rust reference uses, multiplies by the f32 activations, and the
@@ -9,6 +13,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 256) in;
+shared float warp_acc[256];
 
 // FORMAT is the canonical id: 0 F32 1 F16 2 Q8 3 Q2K 4 Q3K 5 Q4K 6 Q5K 7 Q6K
 // 8 Iq2Xxs 9 Iq2Xs 10 Iq2S 11 Iq3Xxs 12 Iq3S 13 Iq4Nl 14 Iq4Xs
@@ -23,17 +28,44 @@ layout(binding = 4) readonly buffer Q8 { uint q8[]; } q8;   // int8 activations,
 layout(binding = 5) readonly buffer SA { float sa[]; } sa;  // one scale per 32 activations
 layout(binding = 3) writeonly buffer O { float outv[]; } o;
 
+// Grid-format lookup tables as a storage buffer: u32-indexed, packed by
+// kernels::tables_u32(). Do NOT inline these as const arrays — dynamic
+// indexing demotes them to per-thread scratch and kills the device.
+layout(binding = 6) readonly buffer Tab { uint tab[]; };
+const uint T_KMASK = 0u, T_KSIGNS = 8u, T_G2XXSL = 136u, T_G2XXSH = 392u,
+          T_G2XSL = 648u, T_G2XSH = 1160u, T_G2SL = 1672u, T_G2SH = 2696u,
+          T_G3XXS = 3720u, T_G3S = 3976u;
+uint tkm(uint j)    { return tab[T_KMASK + j]; }
+uint tks(uint i)    { return tab[T_KSIGNS + i]; }
+uint tg2xxsl(uint i){ return tab[T_G2XXSL + i]; }
+uint tg2xxsh(uint i){ return tab[T_G2XXSH + i]; }
+uint tg2xsl(uint i) { return tab[T_G2XSL + i]; }
+uint tg2xsh(uint i) { return tab[T_G2XSH + i]; }
+uint tg2sl(uint i)  { return tab[T_G2SL + i]; }
+uint tg2sh(uint i)  { return tab[T_G2SH + i]; }
+uint tg3xxs(uint i) { return tab[T_G3XXS + i]; }
+uint tg3s(uint i)   { return tab[T_G3S + i]; }
+
 layout(push_constant) uniform PC {
     uint n_rows;
     uint blocks_per_row;
     uint weights_per_row;
 } pc;
 
+
 const int IQ4NL[16] = int[16](
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 );
 
 float h16(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
+// fp16 at a byte offset: params streams pack fp16s back-to-back, so a block's
+// scale can sit in either half of a u32. Reading the wrong half silently uses
+// the neighbouring block's scale.
+float h16_at(uint byte_off) {
+    uint w = p.params[byte_off >> 2];
+    uint h = ((byte_off & 2u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+    return unpackHalf2x16(h).x;
+}
 uint u32_at(uint byte_off) { return c.codes[byte_off >> 2]; }
 uint p32_at(uint byte_off) { return p.params[byte_off >> 2]; }
 int i8(uint v) { return int(v & 0xFFu) - (int(v & 0x80u) << 1); }
@@ -49,6 +81,11 @@ float sgn(bool neg) { return neg ? -1.0 : 1.0; }
 
 
 uint p8(uint off) { return (p.params[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu; }
+// u32 at a byte offset in the params stream: block strides are not multiples
+// of 4, so a word read can straddle u32 boundaries
+uint p32b(uint off) {
+    return p8(off) | (p8(off + 1u) << 8u) | (p8(off + 2u) << 16u) | (p8(off + 3u) << 24u);
+}
 uint c8(uint off) { return (c.codes[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu; }
 int p_i8(uint off) { return i8(p8(off)); }
 
@@ -62,37 +99,39 @@ void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
     }
 }
 
+
+// grid accessors: u64 tables are split into lo/hi u32 halves
+uint gbyte2(uint tab_l, uint tab_h, uint i, uint j) {
+    return (j < 4u) ? ((tab_l >> (8u * j)) & 0xFFu) : ((tab_h >> (8u * (j - 4u))) & 0xFFu);
+}
+float sg(uint signs, uint j) { return (signs & tkm(j)) != 0u ? -1.0 : 1.0; }
+
 float xv(uint i) { return x.x[i]; }
 
 
 float dot_block(uint cb, uint pb, uint ab, uint be) {
     float acc = 0.0;
 
-#if FORMAT == 0 || FORMAT == 1
-    // scalar: 32 values per chunk, no params
+    // FORMAT is a specialization constant: one uniform branch, folded by the
+    // driver per pipeline. All branches must survive compilation.
     if (FORMAT == 0u) {
         for (uint i = 0u; i < 32u; ++i) {
             acc += uintBitsToFloat(u32_at(cb + 4u * i)) * xv(ab + i);
         }
-    } else {
+    } else if (FORMAT == 1u) {
         for (uint i = 0u; i < 32u; ++i) {
             uint w = c.codes[(cb >> 2) + (i >> 1)];
             acc += unpackHalf2x16((i & 1u) == 0u ? (w & 0xFFFFu) : (w >> 16u)).x * xv(ab + i);
         }
-    }
-
-#elif FORMAT == 2
-    {   // Q8_0: 32 int8 with one fp16 scale
-        float d = h16(p32_at(pb));
+    } else if (FORMAT == 2u) {   // Q8_0: 32 int8 with one fp16 scale
+        float d = h16_at(pb);
         for (uint i = 0u; i < 32u; ++i) {
             acc += d * float(i8(c8(cb + i))) * xv(ab + i);
         }
-    }
 
-#elif FORMAT == 3
-    {   // Q2_K: 2-bit codes, per-16 scale+min, super scale/min in params[16..20]
-        float d = h16(p32_at(pb + 16u));
-        float mn = h16(p32_at(pb + 18u));
+    } else if (FORMAT == 3u) {   // Q2_K: 2-bit codes, per-16 scale+min, super scale/min in params[16..20]
+        float d = h16_at(pb + 16u);
+        float mn = h16_at(pb + 18u);
         uint is = 0u;
         for (uint n = 0u; n < 256u; n += 128u) {
             uint shift = 0u;
@@ -113,12 +152,10 @@ float dot_block(uint cb, uint pb, uint ab, uint be) {
                 shift += 2u;
             }
         }
-    }
 
-#elif FORMAT == 4
-    {   // Q3_K: 2-bit codes + high mask, 6-bit scales unpacked from 12 bytes
-        float d_all = h16(p32_at(pb + 12u));
-        uint sc0 = p32_at(pb), sc1 = p32_at(pb + 4u), tmp = p32_at(pb + 8u);
+    } else if (FORMAT == 4u) {   // Q3_K: 2-bit codes + high mask, 6-bit scales unpacked from 12 bytes
+        float d_all = h16_at(pb + 12u);
+        uint sc0 = p32b(pb), sc1 = p32b(pb + 4u), tmp = p32b(pb + 8u);
         uint km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
         uint a0 = (sc0 & km2) | ((tmp & km1) << 4u);
         uint a1 = (sc1 & km2) | (((tmp >> 2u) & km1) << 4u);
@@ -128,32 +165,34 @@ float dot_block(uint cb, uint pb, uint ab, uint be) {
         uint is = 0u, m = 1u;
         for (uint n = 0u; n < 256u; n += 128u) {
             uint shift = 0u;
-            uint qo = cb + (n >> 2);
+            // codes stream = hmask[0..32] then qs[32..96]: qs advances 32 B
+            // per 128 weights. hmask does NOT advance: `m` is never reset, so
+            // bits 0..3 of each byte serve the first 128 weights and bits 4..7
+            // the second — matching ggml's packing exactly.
+            uint qb = cb + 32u + (n >> 2);
             for (uint j = 0u; j < 4u; ++j) {
                 uint s = (aux[is >> 2u] >> ((is & 3u) * 8u)) & 0xFFu;
                 float dl = d_all * float(int(s) - 32);
                 ++is;
                 for (uint l = 0u; l < 16u; ++l) {
-                    int q = int((c8(qo + l) >> shift) & 3u) - ((c8(cb + l) & m) != 0u ? 0 : 4);
+                    int q = int((c8(qb + l) >> shift) & 3u) - ((c8(cb + l) & m) != 0u ? 0 : 4);
                     acc += dl * float(q) * xv(ab + n + j * 32u + l);
                 }
                 s = (aux[is >> 2u] >> ((is & 3u) * 8u)) & 0xFFu;
                 dl = d_all * float(int(s) - 32);
                 ++is;
                 for (uint l = 0u; l < 16u; ++l) {
-                    int q = int((c8(qo + l + 16u) >> shift) & 3u) - ((c8(cb + 16u + l) & m) != 0u ? 0 : 4);
+                    int q = int((c8(qb + l + 16u) >> shift) & 3u) - ((c8(cb + l + 16u) & m) != 0u ? 0 : 4);
                     acc += dl * float(q) * xv(ab + n + j * 32u + 16u + l);
                 }
                 shift += 2u;
                 m <<= 1u;
             }
         }
-    }
 
-#elif FORMAT == 5 || FORMAT == 6
-    {   // Q4_K / Q5_K: 4 (or 5) bit codes, per-32 scale and min
-        float d = h16(p32_at(pb));
-        float mn = h16(p32_at(pb + 2u));
+    } else if (FORMAT == 5u || FORMAT == 6u) {   // Q4_K / Q5_K: 4 (or 5) bit codes, per-32 scale and min
+        float d = h16_at(pb);
+        float mn = h16_at(pb + 2u);
         uint s = pb + 4u;
         uint is = 0u;
         uint u1 = 1u, u2 = 2u;
@@ -178,11 +217,8 @@ float dot_block(uint cb, uint pb, uint ab, uint be) {
             is += 2u;
             u1 <<= 2u; u2 <<= 2u;
         }
-    }
-
-#elif FORMAT == 7
-    {   // Q6_K: codes 0..192, scales[16] + fp16 d in params
-        float d = h16(p32_at(pb + 16u));
+    } else if (FORMAT == 7u) {   // Q6_K: codes 0..192, scales[16] + fp16 d in params
+        float d = h16_at(pb + 16u);
         for (uint n = 0u; n < 256u; n += 128u) {
             uint qlo = cb + (n >> 1);
             uint qho = cb + 128u + (n >> 2);
@@ -193,18 +229,16 @@ float dot_block(uint cb, uint pb, uint ab, uint be) {
                 int q2 = int((c8(qlo + 32u + l) & 0xFu) | (((hi >> 2u) & 3u) << 4u)) - 32;
                 int q3 = int((c8(qlo + l) >> 4u) | (((hi >> 4u) & 3u) << 4u)) - 32;
                 int q4 = int((c8(qlo + 32u + l) >> 4u) | (((hi >> 6u) & 3u) << 4u)) - 32;
-                uint so = pb + (n >> 3);
+                uint so = pb + (n >> 4);
                 acc += d * float(p_i8(so + is)) * float(q1) * xv(ab + n + l);
                 acc += d * float(p_i8(so + is + 2u)) * float(q2) * xv(ab + n + 32u + l);
                 acc += d * float(p_i8(so + is + 4u)) * float(q3) * xv(ab + n + 64u + l);
                 acc += d * float(p_i8(so + is + 6u)) * float(q4) * xv(ab + n + 96u + l);
             }
         }
-    }
 
-#elif FORMAT == 14
-    {   // IQ4_XS: 8 sub-blocks of 32, 6-bit sub-scales, 16-entry signed table
-        float d = h16(p32_at(pb));
+    } else if (FORMAT == 14u) {   // IQ4_XS: 8 sub-blocks of 32, 6-bit sub-scales, 16-entry signed table
+        float d = h16_at(pb);
         uint scales_h = (p32_at(pb) >> 16u) & 0xFFFFu;
         for (uint ib = 0u; ib < 8u; ++ib) {
             uint ls_low = (p8(pb + 4u + ib / 2u) >> (4u * (ib % 2u))) & 0xFu;
@@ -216,10 +250,111 @@ float dot_block(uint cb, uint pb, uint ab, uint be) {
                 acc += dl * float(IQ4NL[v >> 4u]) * xv(ab + ib * 32u + j + 16u);
             }
         }
+
+    } else if (FORMAT == 8u) {   // IQ2_XXS: codes = 64 B of qs; params = fp16 d
+        float d = h16_at(pb);
+        for (uint ib32 = 0u; ib32 < 8u; ++ib32) {
+            uint w0 = c.codes[(cb >> 2) + 2u * ib32];        // 4 grid indices
+            uint aux = c.codes[(cb >> 2) + 2u * ib32 + 1u];  // scale + signs
+            float db = d * (0.5 + float(aux >> 28u)) * 0.25;
+            for (uint l = 0u; l < 4u; ++l) {
+                uint idx = (w0 >> (8u * l)) & 0xFFu;
+                uint signs = tks((aux >> (7u * l)) & 127u);
+                for (uint j = 0u; j < 8u; ++j) {
+                    acc += db * float(gbyte2(tg2xxsl(idx), tg2xxsh(idx), idx, j)) * sg(signs, j)
+                         * xv(ab + ib32 * 32u + l * 8u + j);
+                }
+            }
+        }
+
+    } else if (FORMAT == 9u) {   // IQ2_XS: codes = 64 B (u16 indices); params = d + 8 scale bytes
+        float d = h16_at(pb);
+        for (uint ib32 = 0u; ib32 < 8u; ++ib32) {
+            float db0 = d * (0.5 + float(p8(pb + 2u + ib32) & 0xFu)) * 0.25;
+            float db1 = d * (0.5 + float(p8(pb + 2u + ib32) >> 4u)) * 0.25;
+            for (uint l = 0u; l < 4u; ++l) {
+                uint word = c.codes[(cb >> 2) + 2u * ib32 + (l >> 1u)];
+                uint qv = ((l & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+                uint idx = qv & 511u;
+                uint signs = tks(qv >> 9u);
+                float dl = (l < 2u) ? db0 : db1;
+                for (uint j = 0u; j < 8u; ++j) {
+                    acc += dl * float(gbyte2(tg2xsl(idx), tg2xsh(idx), idx, j)) * sg(signs, j)
+                         * xv(ab + ib32 * 32u + l * 8u + j);
+                }
+            }
+        }
+
+    } else if (FORMAT == 10u) {   // IQ2_S: codes = 64 B (indices + sign bytes); params = d + qh + scales
+        float d = h16_at(pb);
+        for (uint ib32 = 0u; ib32 < 8u; ++ib32) {
+            float db0 = d * (0.5 + float(p8(pb + 10u + ib32) & 0xFu)) * 0.25;
+            float db1 = d * (0.5 + float(p8(pb + 10u + ib32) >> 4u)) * 0.25;
+            uint qh = p8(pb + 2u + ib32);
+            for (uint l = 0u; l < 4u; ++l) {
+                uint idx = c8(cb + 4u * ib32 + l) | ((qh << (8u - 2u * l)) & 0x300u);
+                uint signs = c8(cb + 32u + 4u * ib32 + l);
+                float dl = (l < 2u) ? db0 : db1;
+                for (uint j = 0u; j < 8u; ++j) {
+                    acc += dl * float(gbyte2(tg2sl(idx), tg2sh(idx), idx, j)) * sg(signs, j)
+                         * xv(ab + ib32 * 32u + l * 8u + j);
+                }
+            }
+        }
+
+    } else if (FORMAT == 11u) {   // IQ3_XXS: codes = 96 B (indices + scale/sign bytes); params = fp16 d
+        float d = h16_at(pb);
+        for (uint ib32 = 0u; ib32 < 8u; ++ib32) {
+            uint aux = c.codes[(cb >> 2) + 16u + ib32];
+            float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+            for (uint l = 0u; l < 4u; ++l) {
+                uint signs = tks((aux >> (7u * l)) & 127u);
+                uint i1 = c8(cb + 8u * ib32 + 2u * l);
+                uint i2 = c8(cb + 8u * ib32 + 2u * l + 1u);
+                for (uint j = 0u; j < 4u; ++j) {
+                    acc += db * float((tg3xxs(i1) >> (8u * j)) & 0xFFu) * sg(signs, j)
+                         * xv(ab + ib32 * 32u + l * 8u + j);
+                    acc += db * float((tg3xxs(i2) >> (8u * j)) & 0xFFu) * sg(signs, j + 4u)
+                         * xv(ab + ib32 * 32u + l * 8u + j + 4u);
+                }
+            }
+        }
+
+    } else if (FORMAT == 12u) {   // IQ3_S: codes = 64 B indices; params = d + qh(8) + signs(32) + scales(4)
+        float d = h16_at(pb);
+        for (uint hi = 0u; hi < 4u; ++hi) {
+            float db1 = d * float(1 + 2 * int(p8(pb + 42u + hi) & 0xFu));
+            float db2 = d * float(1 + 2 * int(p8(pb + 42u + hi) >> 4u));
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                float db = (hf == 0u) ? db1 : db2;
+                uint qhb = p8(pb + 2u + 2u * hi + hf);
+                uint qo = 16u * hi + 8u * hf;
+                uint so = 8u * hi + 4u * hf;
+                for (uint l = 0u; l < 4u; ++l) {
+                    uint i1 = c8(cb + qo + 2u * l)       | ((qhb << (8u - 2u * l)) & 0x100u);
+                    uint i2 = c8(cb + qo + 2u * l + 1u)  | ((qhb << (7u - 2u * l)) & 0x100u);
+                    uint signs = p8(pb + 10u + so + l);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        acc += db * float((tg3s(i1) >> (8u * j)) & 0xFFu) * sg(signs, j)
+                             * xv(ab + qo * 4u + 2u * l * 4u + j);
+                        acc += db * float((tg3s(i2) >> (8u * j)) & 0xFFu) * sg(signs, j + 4u)
+                             * xv(ab + qo * 4u + 2u * l * 4u + j + 4u);
+                    }
+                }
+            }
+        }
+
+    } else if (FORMAT == 13u) {   // IQ4_NL: 32-elem blocks; codes = 16 B; params = fp16 d
+        float d = h16_at(pb);
+        for (uint i = 0u; i < 16u; ++i) {
+            uint v = c8(cb + i);
+            acc += d * float(IQ4NL[v & 0xFu]) * xv(ab + i);
+            acc += d * float(IQ4NL[v >> 4u]) * xv(ab + i + 16u);
+        }
+
+    } else {
+        acc = 0.0;   // unreachable: every canonical format has a branch
     }
-#else
-    acc = 0.0;   // grid formats land in a later task
-#endif
 
     return acc;
 }
@@ -229,7 +364,9 @@ void main() {
     uint warp = gl_LocalInvocationIndex / 32u;
     uint warps = gl_WorkGroupSize.x / 32u;
     uint row = gl_WorkGroupID.x * warps + warp;
-    if (row >= pc.n_rows) { return; }
+    // No early return: every thread must reach the barrier() below, including
+    // rows past the end — a return here is barrier divergence and kills the device
+    bool row_ok = row < pc.n_rows;
 
     uint cbase = row * pc.blocks_per_row * CB;    // bytes
     uint pbase = row * pc.blocks_per_row * PB;
@@ -237,12 +374,19 @@ void main() {
 
 
     float acc = 0.0;
-    for (uint b = lane; b < pc.blocks_per_row; b += 32u) {
-        uint cb = cbase + b * CB;
-        uint pb = pbase + b * PB;
-        uint ab = b * be;
-        acc += dot_block(cb, pb, ab, be);
+    if (row_ok) {
+        for (uint b = lane; b < pc.blocks_per_row; b += 32u) {
+            uint cb = cbase + b * CB;
+            uint pb = pbase + b * PB;
+            uint ab = b * be;
+            acc += dot_block(cb, pb, ab, be);
+        }
     }
-    acc = subgroupAdd(acc);
-    if (lane == 0u) { o.outv[row] = acc; }
+    warp_acc[gl_LocalInvocationIndex] = acc;
+    barrier();
+    if (lane == 0u && row_ok) {
+        float t = 0.0;
+        for (uint i = warp * 32u; i < warp * 32u + 32u; ++i) { t += warp_acc[i]; }
+        o.outv[row] = t;
+    }
 }

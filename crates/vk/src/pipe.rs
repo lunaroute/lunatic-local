@@ -10,6 +10,19 @@ pub struct Buf {
     pub size: u64,
     pub ptr: *mut u8,
     pub host_visible: bool,
+    pub(crate) device: ash::Device,
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        unsafe {
+            if self.host_visible && !self.ptr.is_null() {
+                let _ = self.device.unmap_memory(self.mem);
+            }
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.mem, None);
+        }
+    }
 }
 
 impl Buf {
@@ -49,7 +62,7 @@ impl Gpu {
             } else {
                 std::ptr::null_mut()
             };
-            Ok(Buf { buffer, mem, size, ptr, host_visible })
+            Ok(Buf { buffer, mem, size, ptr, host_visible, device: self.device.clone() })
         }
     }
 
@@ -214,6 +227,68 @@ impl Gpu {
                 n_bufs: bufs.len() as u32,
                 gpu: Arc::new(GpuInner),
             })
+        }
+    }
+
+    /// Run a sequence of dispatches in ONE submission, `iters` times, with a
+    /// memory barrier between every dispatch — the structure a decode step
+    /// actually uses, where each op depends on the previous. Per-op submissions
+    /// (like `run`) fully drain the GPU between ops and understate steady state.
+    pub fn run_many(&self, items: &[(&Pipe, &[u8], u32)], iters: u32) -> Result<f64> {
+        unsafe {
+            let alloc_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
+
+            self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            for i in 0..iters {
+                for (n, (pipe, push, groups)) in items.iter().enumerate() {
+                    if i > 0 || n > 0 {
+                        let bar = vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                        self.device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[bar],
+                            &[],
+                            &[],
+                        );
+                    }
+                    self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        pipe.layout,
+                        0,
+                        &[pipe.set],
+                        &[],
+                    );
+                    self.device.cmd_push_constants(
+                        cmd,
+                        pipe.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        push,
+                    );
+                    self.device.cmd_dispatch(cmd, *groups, 1, 1);
+                }
+            }
+            self.device.end_command_buffer(cmd)?;
+
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            let start = std::time::Instant::now();
+            self.device.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+            self.device.queue_wait_idle(self.queue)?;
+            let elapsed = start.elapsed().as_secs_f64();
+
+            self.device.free_command_buffers(self.cmd_pool, &cmds);
+            Ok(elapsed / iters as f64)
         }
     }
 

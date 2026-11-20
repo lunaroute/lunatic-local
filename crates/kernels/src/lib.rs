@@ -1,15 +1,20 @@
-//! GPU decode kernels: GEMV over the sidecar's two streams.
+//! GPU decode kernels over the sidecar's two streams.
+//!
+//! Two shaders:
+//! - `gemv_l4t` — the dp4a IQ4_XS kernel ported from qwen-engine v2, measured
+//!   at 100-103.5 GB/s at grid scale (llama.cpp: 82). Used for the flagship
+//!   format, which is 56% of this model's bytes.
+//! - `gemv` — the generic decode-then-dot kernel for every other format.
 
 use anyhow::{anyhow, Result};
 use quant::Canonical;
 use sidecar::Sidecar;
-use vk::{Buf, Gpu};
+use vk::{Buf, Gpu, Pipe};
 
 const GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv"));
+const L4T_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_l4t.spv"));
 
 /// (FORMAT id, codes bytes per block, params bytes per block, weights per block)
-/// as the shader expects. Formats whose block is not the kernel's weight group
-/// are chunked to 32 weights (scalar, Q8).
 pub fn layout(c: Canonical) -> Option<(u32, u32, u32, u32)> {
     use Canonical::*;
     Some(match c {
@@ -22,8 +27,12 @@ pub fn layout(c: Canonical) -> Option<(u32, u32, u32, u32)> {
         Q5K => (6, 160, 16, 256),
         Q6K => (7, 192, 18, 256),
         Iq4Xs => (14, 128, 8, 256),
-        // IQ2/IQ3 grid formats need their lookup tables in the kernel.
-        Iq4Nl | Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S => return None,
+        Iq2Xxs => (8, 64, 2, 256),
+        Iq2Xs => (9, 64, 10, 256),
+        Iq2S => (10, 64, 18, 256),
+        Iq3Xxs => (11, 96, 2, 256),
+        Iq3S => (12, 64, 46, 256),
+        Iq4Nl => (13, 16, 2, 32),
     })
 }
 
@@ -35,45 +44,65 @@ struct Pc {
     weights_per_row: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PcL4t {
+    n_rows: u32,
+    n_blocks: u32,
+}
+
 /// The activation side of a GEMV: f32 source, int8 form and per-32 scales.
+/// Packed grid-format lookup tables for the GEMV shader, u32-indexed.
+/// Offsets MUST match the T_* constants in gemv.comp. These live in a storage
+/// buffer because dynamic indexing of GLSL const arrays makes the compiler
+/// copy the whole table into per-thread scratch — 4.5 MB per workgroup —
+/// which faults the GPU under real load.
+pub fn tables_u32() -> Vec<u32> {
+    use quant::ggml_tables as t;
+    let mut v: Vec<u32> = Vec::with_capacity(4488);
+    v.extend(t::KMASK_IQ2XS.iter().map(|&b| b as u32));          // 8    @ 0
+    v.extend(t::KSIGNS_IQ2XS.iter().map(|&b| b as u32));         // 128  @ 8
+    v.extend(t::IQ2XXS_GRID.iter().map(|&g| g as u32));           // 256  @ 136
+    v.extend(t::IQ2XXS_GRID.iter().map(|&g| (g >> 32) as u32));   // 256  @ 392
+    v.extend(t::IQ2XS_GRID.iter().map(|&g| g as u32));             // 512  @ 648
+    v.extend(t::IQ2XS_GRID.iter().map(|&g| (g >> 32) as u32));    // 512  @ 1160
+    v.extend(t::IQ2S_GRID.iter().map(|&g| g as u32));              // 1024 @ 1672
+    v.extend(t::IQ2S_GRID.iter().map(|&g| (g >> 32) as u32));    // 1024 @ 2696
+    v.extend_from_slice(&t::IQ3XXS_GRID);                        // 256  @ 3720
+    v.extend_from_slice(&t::IQ3S_GRID);                          // 512  @ 3976
+    debug_assert_eq!(v.len(), 4488);
+    v
+}
+
 pub struct Act {
     pub x: Buf,
     pub q8: Buf,
     pub sa: Buf,
 }
 
-/// A tensor resident on the GPU, ready to be re-dispatched.
+/// A tensor resident on the GPU with its pipeline pre-built, ready to dispatch.
 pub struct Resident {
     pub name: String,
     pub rows: u32,
     pub weights_per_row: u32,
     pub bytes: u64,
-    pub fmt: u32,
-    pub cb: u32,
-    pub pb: u32,
-    pub blocks_per_row: u32,
+    pub canonical: Canonical,
     codes: Buf,
     params: Buf,
     out: Buf,
+    tab: Buf,
+    pipe: Pipe,
+    push: Vec<u8>,
+    groups: u32,
 }
 
 impl Resident {
-    pub fn upload(gpu: &Gpu, sc: &Sidecar, name: &str) -> Result<Resident> {
+    pub fn upload(gpu: &Gpu, sc: &Sidecar, plan: &Plan, act: &Act) -> Result<Resident> {
         let e = sc
-            .tensor(name)
-            .ok_or_else(|| anyhow!("no tensor {name} in sidecar"))?
+            .tensor(&plan.name)
+            .ok_or_else(|| anyhow!("no tensor {} in sidecar", plan.name))?
             .clone();
-        let (fmt, cb, pb, we) = layout(e.canonical)
-            .ok_or_else(|| anyhow!("{}: format {:?} has no GPU kernel yet", e.name, e.canonical))?;
-        // the sidecar's n_blocks counts the whole tensor; a row is what matters here
-        let k = e.n_blocks * e.canonical.block_elems() / e.rows;
-        if k % we as u64 != 0 {
-            anyhow::bail!(
-                "{}: k={k} is not a multiple of the kernel's {we}-weight group (1-D tensor?)",
-                e.name
-            );
-        }
-        let blocks_per_row = (k / we as u64) as u32;
+        let k = plan.weights_per_row as u64;
 
         let codes = gpu.alloc(e.codes_len)?;
         gpu.write_buf(&codes, sc.codes(&e))?;
@@ -85,37 +114,72 @@ impl Resident {
             gpu.alloc(4)?
         };
         let out = gpu.alloc(e.rows * 4)?;
-        // the activation buffer is per-call; bind a dummy here and rebind below
+        let tv = tables_u32();
+        let tab = gpu.alloc(tv.len() as u64 * 4)?;
+        gpu.write_buf(&tab, bytemuck::cast_slice(&tv))?;
+
+        let (pipe, push, groups) = if plan.use_l4t {
+            let pipe = gpu.new_pipe(
+                L4T_SPV,
+                &[&codes, &params, &act.q8, &act.sa, &out],
+                8,
+                256,
+                &[],
+            )?;
+            let pc = PcL4t {
+                n_rows: plan.rows,
+                n_blocks: (k / 256) as u32,
+            };
+            (
+                pipe,
+                bytemuck::bytes_of(&pc).to_vec(),
+                plan.rows.div_ceil(8),
+            )
+        } else {
+            let (fmt, cb, pb, we) = (plan.fmt, plan.cb, plan.pb, plan.we);
+            let pipe = gpu.new_pipe(
+                GEMV_SPV,
+                &[&codes, &params, &act.x, &out, &act.q8, &act.sa, &tab],
+                12,
+                256,
+                &[(0, fmt), (1, cb), (2, pb)],
+            )?;
+            let pc = Pc {
+                n_rows: plan.rows,
+                blocks_per_row: (k / we as u64) as u32,
+                weights_per_row: k as u32,
+            };
+            (
+                pipe,
+                bytemuck::bytes_of(&pc).to_vec(),
+                plan.rows.div_ceil(8),
+            )
+        };
+
         Ok(Resident {
             name: e.name,
             rows: e.rows as u32,
             weights_per_row: k as u32,
             bytes: e.codes_len + e.params_len,
-            fmt,
-            cb,
-            pb,
-            blocks_per_row,
+            canonical: e.canonical,
             codes,
             params,
             out,
+            tab,
+            pipe,
+            push,
+            groups,
         })
     }
 
-    /// Dispatch against this tensor's streams and return seconds per iteration.
-    pub fn run(&self, gpu: &Gpu, x: &Act, iters: u32) -> Result<f64> {
-        let pipe = gpu.new_pipe(
-            GEMV_SPV,
-            &[&self.codes, &self.params, &x.x, &self.out, &x.q8, &x.sa],
-            12,
-            256,
-            &[(0, self.fmt), (1, self.cb), (2, self.pb)],
-        )?;
-        let pc = Pc {
-            n_rows: self.rows,
-            blocks_per_row: self.blocks_per_row,
-            weights_per_row: self.weights_per_row,
-        };
-        gpu.run(&pipe, bytemuck::bytes_of(&pc), self.rows.div_ceil(8), iters)
+    /// Dispatch `iters` times; returns seconds per iteration.
+    pub fn run(&self, gpu: &Gpu, iters: u32) -> Result<f64> {
+        gpu.run(&self.pipe, &self.push, self.groups, iters)
+    }
+
+    /// (pipe, push bytes, groups) for one-submission multi-dispatch benches.
+    pub fn dispatch(&self) -> (&Pipe, &[u8], u32) {
+        (&self.pipe, &self.push, self.groups)
     }
 
     pub fn read_out(&self, gpu: &Gpu) -> Result<Vec<f32>> {
@@ -124,10 +188,12 @@ impl Resident {
         Ok(v)
     }
 
-    /// Quantize the activation row to int8 (one scale per 32 values) so the
-    /// kernel moves one byte per weight instead of four.
-    pub fn act(&self, gpu: &Gpu, x: &[f32]) -> Result<Act> {
-        let k = self.weights_per_row as usize;
+    pub fn make_act(&self, gpu: &Gpu, x: &[f32]) -> Result<Act> {
+        Resident::make_act_k(gpu, self.weights_per_row as usize, x)
+    }
+
+    pub fn make_act_k(gpu: &Gpu, k: usize, x: &[f32]) -> Result<Act> {
+        let k = k;
         let (q, scales) = quant::quantize_acts(&x[..k]);
         let mut packed = vec![0u32; k / 4];
         for (i, v) in q.iter().enumerate() {
@@ -139,14 +205,62 @@ impl Resident {
         gpu.write_buf(&sb, bytemuck::cast_slice(&scales))?;
         let xb = gpu.alloc(k as u64 * 4)?;
         gpu.write_buf(&xb, bytemuck::cast_slice(&x[..k]))?;
-        Ok(Act { q8: qb, sa: sb, x: xb })
+        Ok(Act { x: xb, q8: qb, sa: sb })
     }
 }
 
-/// Convenience: upload, run once, read back. Used by the parity tests.
+/// Convenience: plan, act, upload, run once, read back. Used by the parity tests.
 pub fn gemv(gpu: &Gpu, sc: &Sidecar, name: &str, x: &[f32]) -> Result<Vec<f32>> {
-    let r = Resident::upload(gpu, sc, name)?;
-    let xb = r.act(gpu, x)?;
-    r.run(gpu, &xb, 1)?;
+    let plan = Resident::plan(sc, name)?;
+    let act = Resident::make_act_k(gpu, plan.weights_per_row as usize, x)?;
+    let r = Resident::upload(gpu, sc, &plan, &act)?;
+    r.run(gpu, 1)?;
     r.read_out(gpu)
 }
+
+/// Everything about a tensor except the GPU objects.
+pub struct Plan {
+    pub name: String,
+    pub rows: u32,
+    pub weights_per_row: u32,
+    pub bytes: u64,
+    pub canonical: Canonical,
+    pub use_l4t: bool,
+    pub fmt: u32,
+    pub cb: u32,
+    pub pb: u32,
+    pub we: u32,
+}
+
+impl Resident {
+    /// Shape and kernel selection without allocating weight buffers — the
+    /// pipeline binds the Act, so callers need the shape before the Act exists.
+    pub fn plan(sc: &Sidecar, name: &str) -> Result<Plan> {
+        let e = sc
+            .tensor(name)
+            .ok_or_else(|| anyhow!("no tensor {name} in sidecar"))?
+            .clone();
+        let k = e.n_blocks * e.canonical.block_elems() / e.rows;
+        let use_l4t = e.canonical == Canonical::Iq4Xs && k % (256 * 4) == 0;
+        let (fmt, cb, pb, we) = match layout(e.canonical) {
+            Some(v) => v,
+            None => anyhow::bail!("{}: format {:?} has no GPU kernel yet", e.name, e.canonical),
+        };
+        if !use_l4t && k % we as u64 != 0 {
+            anyhow::bail!("{}: k={k} not a multiple of {we}", e.name);
+        }
+        Ok(Plan {
+            name: e.name,
+            rows: e.rows as u32,
+            weights_per_row: k as u32,
+            bytes: e.codes_len + e.params_len,
+            canonical: e.canonical,
+            use_l4t,
+            fmt,
+            cb,
+            pb,
+            we,
+        })
+    }
+}
+

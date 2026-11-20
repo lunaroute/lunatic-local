@@ -94,35 +94,90 @@ fn main() -> Result<()> {
             let g = gguf::Gguf::open(model)?;
             let sc = open_or_build(model, flag("--align", 4096))?;
             let gpu = vk::Gpu::new()?;
-            let iters = flag("--iters", 2) as u32;
-            let mut total_bytes = 0u64;
-            let mut total_secs = 0f64;
+            let iters = flag("--iters", 3) as u32;
+
+            // Chunked so the whole model never sits in GTT at once (the desktop
+            // shares the 15.4 GB limit). Within a chunk, dispatches compose.
+            let chunk_gib: u64 = flag("--chunk-gib", 8);
             let mut skipped: Vec<String> = Vec::new();
-            for e in sc.tensors() {
-                let k = (e.n_blocks * e.canonical.block_elems()) as usize;
-                let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.011).sin() * 1.5).collect();
-                let r = match kernels::Resident::upload(&gpu, &sc, &e.name) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        if !skipped.contains(&e.canonical.name().to_string()) {
-                            skipped.push(e.canonical.name().to_string());
+            let mut total_bytes = 0u64;
+            let mut total_composed = 0f64;
+            let mut per_fmt: std::collections::BTreeMap<String, (u64, f64)> = Default::default();
+
+            // plain decode dispatches every matmul weight once per token. The
+            // embedding matrix is a one-row lookup, and the nextn head belongs
+            // to MTP, so neither belongs in the per-token sweep.
+            let names: Vec<String> = sc
+                .tensors()
+                .iter()
+                .map(|e| e.name.clone())
+                .filter(|n| n != "token_embd.weight" && !n.contains("nextn"))
+                .collect();
+            let mut i = 0usize;
+            while i < names.len() {
+                // probe shapes first, then take tensors until the chunk is full
+                let mut chunk: Vec<kernels::Plan> = Vec::new();
+                let mut bytes = 0u64;
+                while i < names.len() && (chunk.is_empty() || bytes < chunk_gib << 30) {
+                    let plan = match kernels::Resident::plan(&sc, &names[i]) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let e = sc.tensor(&names[i]).unwrap();
+                            let n = e.canonical.name().to_string();
+                            if !skipped.contains(&n) { skipped.push(n); }
+                            i += 1;
+                            continue;
                         }
-                        continue;
-                    }
-                };
-                let xb = r.act(&gpu, &x)?;
-                r.run(&gpu, &xb, 1)?;                       // warm
-                let secs = r.run(&gpu, &xb, iters)?;
-                total_bytes += r.bytes;
-                total_secs += secs;
+                    };
+                    bytes += plan.bytes;
+                    chunk.push(plan);
+                    i += 1;
+                }
+
+                let mut residents = Vec::new();
+                for plan in &chunk {
+                    let k = plan.weights_per_row as usize;
+                    let x: Vec<f32> = (0..k).map(|j| ((j as f32) * 0.011).sin() * 1.5).collect();
+                    let act = kernels::Resident::make_act_k(&gpu, k, &x)?;
+                    residents.push((kernels::Resident::upload(&gpu, &sc, plan, &act)?, act));
+                }
+
+                // composed: one submission, dispatches sequential with barriers
+                let items: Vec<(&vk::Pipe, &[u8], u32)> =
+                    residents.iter().map(|(r, _)| r.dispatch()).collect();
+                gpu.run_many(&items, 1)?;                       // warm
+                let composed = gpu.run_many(&items, iters)?;
+                total_composed += composed;
+                total_bytes += bytes;
+
+                for (r, _) in &residents {
+                    r.run(&gpu, 1)?;
+                    let secs = r.run(&gpu, iters)?;
+                    let e = per_fmt.entry(r.canonical.name().to_string()).or_default();
+                    e.0 += r.bytes;
+                    e.1 += secs;
+                }
+                drop(residents);
             }
-            let gbs = total_bytes as f64 / total_secs / 1e9;
-            let tok_s = 1.0 / total_secs;
+
+            println!("\ncomposed (chunked one-submission, sequential dispatches):");
             println!(
-                "\nGEMV sweep: {:.2} GB of weights in {:.1} ms  ->  {:.1} GB/s, {:.2} tok/s of pure matvec",
-                total_bytes as f64 / 1e9, total_secs * 1e3, gbs, tok_s
+                "  {:.2} GB of weights in {:.1} ms  ->  {:.1} GB/s  =  {:.2} tok/s of pure matvec",
+                total_bytes as f64 / 1e9,
+                total_composed * 1e3,
+                total_bytes as f64 / total_composed / 1e9,
+                1.0 / total_composed
             );
-            println!("llama.cpp reference: 5.88 tok/s (82 GB/s) plain, 9.56 with MTP");
+            println!("\nper-format (isolated dispatches):");
+            for (name, (bytes, secs)) in &per_fmt {
+                println!(
+                    "  {:<9} {:7.2} GB  {:7.1} GB/s",
+                    name,
+                    *bytes as f64 / 1e9,
+                    *bytes as f64 / secs / 1e9
+                );
+            }
+            println!("\nllama.cpp reference: 5.88 tok/s plain decode (~77 GB/s on ~13.05 GB read/token)");
             if !skipped.is_empty() {
                 println!("no kernel yet for: {}", skipped.join(", "));
             }

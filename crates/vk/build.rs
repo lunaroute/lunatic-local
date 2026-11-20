@@ -9,6 +9,12 @@ fn main() {
         if path.extension().and_then(|e| e.to_str()) != Some("comp") {
             continue;
         }
+        // the GEMV shaders need gemv_tables.inc spliced in first; the
+        // kernels crate owns their compilation
+        if path.file_stem().and_then(|s| s.to_str()).unwrap_or("").starts_with("gemv") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.canonicalize().unwrap().display());
         let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
         let out = format!("{out_dir}/{stem}.spv");
         let ok = Command::new("glslc")
