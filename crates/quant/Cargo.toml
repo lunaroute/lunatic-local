@@ -1,0 +1,9 @@
+[package]
+name = "quant"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gguf = { path = "../gguf" }
+half.workspace = true
