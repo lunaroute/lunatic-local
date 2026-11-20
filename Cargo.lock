@@ -151,6 +151,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernels"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "gguf",
+ "quant",
+ "sidecar",
+ "vk",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -220,8 +232,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gguf",
+ "kernels",
  "quant",
  "sidecar",
+ "vk",
 ]
 
 [[package]]

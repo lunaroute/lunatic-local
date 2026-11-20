@@ -57,13 +57,23 @@ fn gemv_ref_indexes_rows_and_blocks_correctly() {
     let k = n_blocks * canon.block_elems() as usize;
     let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.017).sin() * 1.3 - 0.2).collect();
 
+    // split the interleaved fixture into the sidecar's two streams
+    let bb = canon.block_bytes() as usize;
+    let (mut codes, mut params) = (Vec::new(), Vec::new());
+    for blk in raw.chunks_exact(bb) {
+        for (stream, start, len) in quant::segments(canon) {
+            let seg = &blk[*start as usize..*start as usize + *len as usize];
+            if *stream == quant::STREAM_CODES { codes.extend_from_slice(seg) } else { params.extend_from_slice(seg) }
+        }
+    }
+
     // independent expectation: dequantize, then dot with the same int8 activations
     let mut deq = vec![0f32; k];
     quant::dequant_row(canon, raw, &mut deq);
     let (qa, sa) = quant::quantize_acts(&x);
     let want: f32 = (0..k).map(|i| deq[i] * (qa[i] as f32 * sa[i / 32])).sum();
 
-    let got = quant::gemv_ref(canon, raw, &[], 1, k as u64, &x);
+    let got = quant::gemv_ref(canon, &codes, &params, 1, k as u64, &x);
     assert_eq!(got.len(), 1);
     assert!(
         (got[0] - want).abs() <= 1e-3 * want.abs().max(1.0),
@@ -71,9 +81,11 @@ fn gemv_ref_indexes_rows_and_blocks_correctly() {
     );
 
     // two identical rows must produce two identical results, not one shifted row
-    let mut two = raw.to_vec();
-    two.extend_from_slice(raw);
-    let g2 = quant::gemv_ref(canon, &two, &[], 2, k as u64, &x);
+    let mut two_c = codes.clone();
+    two_c.extend_from_slice(&codes);
+    let mut two_p = params.clone();
+    two_p.extend_from_slice(&params);
+    let g2 = quant::gemv_ref(canon, &two_c, &two_p, 2, k as u64, &x);
     assert_eq!(g2.len(), 2);
     assert_eq!(g2[0].to_bits(), got[0].to_bits());
     assert_eq!(g2[1].to_bits(), got[0].to_bits());

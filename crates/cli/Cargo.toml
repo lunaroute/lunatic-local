@@ -16,3 +16,5 @@ anyhow.workspace = true
 gguf = { path = "../gguf" }
 quant = { path = "../quant" }
 sidecar = { path = "../sidecar" }
+kernels = { path = "../kernels" }
+vk = { path = "../vk" }

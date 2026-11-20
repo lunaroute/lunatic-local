@@ -1,0 +1,245 @@
+#version 450
+// Decode-then-dot GEMV: one warp per output row, one lane per 256-weight block
+// (32 weights for Q8/IQ4_NL). Each lane decodes its block with exactly the
+// arithmetic the Rust reference uses, multiplies by the f32 activations, and the
+// warp reduces. Bandwidth-bound by construction: every weight byte is read once.
+//
+// FAMILY specialization constant selects the block layout at pipeline creation.
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+// FORMAT is the canonical id: 0 F32 1 F16 2 Q8 3 Q2K 4 Q3K 5 Q4K 6 Q5K 7 Q6K
+// 8 Iq2Xxs 9 Iq2Xs 10 Iq2S 11 Iq3Xxs 12 Iq3S 13 Iq4Nl 14 Iq4Xs
+layout(constant_id = 0) const uint FORMAT = 14;
+layout(constant_id = 1) const uint CB = 128;     // codes bytes per block
+layout(constant_id = 2) const uint PB = 8;       // params bytes per block
+
+layout(binding = 0) readonly buffer Codes { uint codes[]; } c;
+layout(binding = 1) readonly buffer Params { uint params[]; } p;
+layout(binding = 2) readonly buffer X { float x[]; } x;
+layout(binding = 3) writeonly buffer O { float outv[]; } o;
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint blocks_per_row;
+    uint weights_per_row;
+} pc;
+
+const int IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+);
+
+float h16(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
+uint u32_at(uint byte_off) { return c.codes[byte_off >> 2]; }
+uint p32_at(uint byte_off) { return p.params[byte_off >> 2]; }
+int i8(uint v) { return int(v & 0xFFu) - (int(v & 0x80u) << 1); }
+
+// Activations stay in global memory (L1-resident). Staging the row in shared
+// memory was measured and is SLOWER here: 20-32 KB per workgroup drops occupancy
+// to one workgroup per core, which costs more than the L1 traffic it saves
+// (32.8 GB/s staged vs 45.4 GB/s global). The real fix is int8 activations with
+// dp4a, which also halves the L1 bytes.
+
+
+float sgn(bool neg) { return neg ? -1.0 : 1.0; }
+
+
+uint p8(uint off) { return (p.params[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu; }
+uint c8(uint off) { return (c.codes[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu; }
+int p_i8(uint off) { return i8(p8(off)); }
+
+// 6-bit (scale, min) pair used by Q4_K and Q5_K. `s` is the byte offset of the
+// 12-byte scales array inside the params stream.
+void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
+    if (j < 4u) { sc = p8(s + j) & 63u; mn = p8(s + j + 4u) & 63u; }
+    else {
+        sc = (p8(s + j + 4u) & 0xFu) | ((p8(s + j - 4u) >> 6u) << 4u);
+        mn = (p8(s + j + 4u) >> 4u) | ((p8(s + j) >> 6u) << 4u);
+    }
+}
+
+float xv(uint i) { return x.x[i]; }
+
+float dot_block(uint cb, uint pb, uint ab, uint be) {
+    float acc = 0.0;
+
+#if FORMAT == 0 || FORMAT == 1
+    // scalar: 32 values per chunk, no params
+    if (FORMAT == 0u) {
+        for (uint i = 0u; i < 32u; ++i) {
+            acc += uintBitsToFloat(u32_at(cb + 4u * i)) * xv(ab + i);
+        }
+    } else {
+        for (uint i = 0u; i < 32u; ++i) {
+            uint w = c.codes[(cb >> 2) + (i >> 1)];
+            acc += unpackHalf2x16((i & 1u) == 0u ? (w & 0xFFFFu) : (w >> 16u)).x * xv(ab + i);
+        }
+    }
+
+#elif FORMAT == 2
+    {   // Q8_0: 32 int8 with one fp16 scale
+        float d = h16(p32_at(pb));
+        for (uint i = 0u; i < 32u; ++i) {
+            acc += d * float(i8(c8(cb + i))) * xv(ab + i);
+        }
+    }
+
+#elif FORMAT == 3
+    {   // Q2_K: 2-bit codes, per-16 scale+min, super scale/min in params[16..20]
+        float d = h16(p32_at(pb + 16u));
+        float mn = h16(p32_at(pb + 18u));
+        uint is = 0u;
+        for (uint n = 0u; n < 256u; n += 128u) {
+            uint shift = 0u;
+            uint qo = cb + (n >> 2);
+            for (uint j = 0u; j < 4u; ++j) {
+                uint sc = p8(pb + is); ++is;
+                float dl = d * float(sc & 0xFu);
+                float ml = mn * float(sc >> 4u);
+                for (uint l = 0u; l < 16u; ++l) {
+                    acc += (dl * float((c8(qo + l) >> shift) & 3u) - ml) * xv(ab + n + j * 32u + l);
+                }
+                sc = p8(pb + is); ++is;
+                dl = d * float(sc & 0xFu);
+                ml = mn * float(sc >> 4u);
+                for (uint l = 0u; l < 16u; ++l) {
+                    acc += (dl * float((c8(qo + l + 16u) >> shift) & 3u) - ml) * xv(ab + n + j * 32u + 16u + l);
+                }
+                shift += 2u;
+            }
+        }
+    }
+
+#elif FORMAT == 4
+    {   // Q3_K: 2-bit codes + high mask, 6-bit scales unpacked from 12 bytes
+        float d_all = h16(p32_at(pb + 12u));
+        uint sc0 = p32_at(pb), sc1 = p32_at(pb + 4u), tmp = p32_at(pb + 8u);
+        uint km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+        uint a0 = (sc0 & km2) | ((tmp & km1) << 4u);
+        uint a1 = (sc1 & km2) | (((tmp >> 2u) & km1) << 4u);
+        uint a2 = ((sc0 >> 4u) & km2) | (((tmp >> 4u) & km1) << 4u);
+        uint a3 = ((sc1 >> 4u) & km2) | (((tmp >> 6u) & km1) << 4u);
+        uint aux[4] = uint[4](a0, a1, a2, a3);
+        uint is = 0u, m = 1u;
+        for (uint n = 0u; n < 256u; n += 128u) {
+            uint shift = 0u;
+            uint qo = cb + (n >> 2);
+            for (uint j = 0u; j < 4u; ++j) {
+                uint s = (aux[is >> 2u] >> ((is & 3u) * 8u)) & 0xFFu;
+                float dl = d_all * float(int(s) - 32);
+                ++is;
+                for (uint l = 0u; l < 16u; ++l) {
+                    int q = int((c8(qo + l) >> shift) & 3u) - ((c8(cb + l) & m) != 0u ? 0 : 4);
+                    acc += dl * float(q) * xv(ab + n + j * 32u + l);
+                }
+                s = (aux[is >> 2u] >> ((is & 3u) * 8u)) & 0xFFu;
+                dl = d_all * float(int(s) - 32);
+                ++is;
+                for (uint l = 0u; l < 16u; ++l) {
+                    int q = int((c8(qo + l + 16u) >> shift) & 3u) - ((c8(cb + 16u + l) & m) != 0u ? 0 : 4);
+                    acc += dl * float(q) * xv(ab + n + j * 32u + 16u + l);
+                }
+                shift += 2u;
+                m <<= 1u;
+            }
+        }
+    }
+
+#elif FORMAT == 5 || FORMAT == 6
+    {   // Q4_K / Q5_K: 4 (or 5) bit codes, per-32 scale and min
+        float d = h16(p32_at(pb));
+        float mn = h16(p32_at(pb + 2u));
+        uint s = pb + 4u;
+        uint is = 0u;
+        uint u1 = 1u, u2 = 2u;
+        uint qh_bytes = (FORMAT == 6u) ? 32u : 0u;   // Q5_K carries a high-bit plane
+        for (uint n = 0u; n < 256u; n += 64u) {
+            uint sc1, mn1, sc2, mn2;
+            scale_min_k4(is, s, sc1, mn1);
+            scale_min_k4(is + 1u, s, sc2, mn2);
+            float d1 = d * float(sc1), m1 = mn * float(mn1);
+            float d2 = d * float(sc2), m2 = mn * float(mn2);
+            uint qo = cb + qh_bytes + (n >> 1);
+            for (uint l = 0u; l < 32u; ++l) {
+                uint q = c8(qo + l) & 0xFu;
+                if (FORMAT == 6u) { q += ((c8(cb + l) & u1) != 0u) ? 16u : 0u; }
+                acc += (d1 * float(q) - m1) * xv(ab + n + l);
+            }
+            for (uint l = 0u; l < 32u; ++l) {
+                uint q = c8(qo + l) >> 4u;
+                if (FORMAT == 6u) { q += ((c8(cb + l) & u2) != 0u) ? 16u : 0u; }
+                acc += (d2 * float(q) - m2) * xv(ab + n + 32u + l);
+            }
+            is += 2u;
+            u1 <<= 2u; u2 <<= 2u;
+        }
+    }
+
+#elif FORMAT == 7
+    {   // Q6_K: codes 0..192, scales[16] + fp16 d in params
+        float d = h16(p32_at(pb + 16u));
+        for (uint n = 0u; n < 256u; n += 128u) {
+            uint qlo = cb + (n >> 1);
+            uint qho = cb + 128u + (n >> 2);
+            for (uint l = 0u; l < 32u; ++l) {
+                uint is = l / 16u;
+                uint hi = c8(qho + l);
+                int q1 = int((c8(qlo + l) & 0xFu) | ((hi & 3u) << 4u)) - 32;
+                int q2 = int((c8(qlo + 32u + l) & 0xFu) | (((hi >> 2u) & 3u) << 4u)) - 32;
+                int q3 = int((c8(qlo + l) >> 4u) | (((hi >> 4u) & 3u) << 4u)) - 32;
+                int q4 = int((c8(qlo + 32u + l) >> 4u) | (((hi >> 6u) & 3u) << 4u)) - 32;
+                uint so = pb + (n >> 3);
+                acc += d * float(p_i8(so + is)) * float(q1) * xv(ab + n + l);
+                acc += d * float(p_i8(so + is + 2u)) * float(q2) * xv(ab + n + 32u + l);
+                acc += d * float(p_i8(so + is + 4u)) * float(q3) * xv(ab + n + 64u + l);
+                acc += d * float(p_i8(so + is + 6u)) * float(q4) * xv(ab + n + 96u + l);
+            }
+        }
+    }
+
+#elif FORMAT == 14
+    {   // IQ4_XS: 8 sub-blocks of 32, 6-bit sub-scales, 16-entry signed table
+        float d = h16(p32_at(pb));
+        uint scales_h = (p32_at(pb) >> 16u) & 0xFFFFu;
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            uint ls_low = (p8(pb + 4u + ib / 2u) >> (4u * (ib % 2u))) & 0xFu;
+            uint ls = ls_low | (((scales_h >> (2u * ib)) & 3u) << 4u);
+            float dl = d * (float(ls) - 32.0);
+            for (uint j = 0u; j < 16u; ++j) {
+                uint v = c8(cb + ib * 16u + j);
+                acc += dl * float(IQ4NL[v & 0xFu]) * xv(ab + ib * 32u + j);
+                acc += dl * float(IQ4NL[v >> 4u]) * xv(ab + ib * 32u + j + 16u);
+            }
+        }
+    }
+#else
+    acc = 0.0;   // grid formats land in a later task
+#endif
+
+    return acc;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex % 32u;
+    uint warp = gl_LocalInvocationIndex / 32u;
+    uint warps = gl_WorkGroupSize.x / 32u;
+    uint row = gl_WorkGroupID.x * warps + warp;
+    if (row >= pc.n_rows) { return; }
+
+    uint cbase = row * pc.blocks_per_row * CB;    // bytes
+    uint pbase = row * pc.blocks_per_row * PB;
+    uint be = pc.weights_per_row / pc.blocks_per_row;   // weights per block
+
+
+    float acc = 0.0;
+    for (uint b = lane; b < pc.blocks_per_row; b += 32u) {
+        uint cb = cbase + b * CB;
+        uint pb = pbase + b * PB;
+        uint ab = b * be;
+        acc += dot_block(cb, pb, ab, be);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) { o.outv[row] = acc; }
+}

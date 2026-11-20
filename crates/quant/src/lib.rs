@@ -6,7 +6,7 @@ mod canonical;
 mod dequant;
 mod ggml_tables;
 
-pub use canonical::{type_histogram, Canonical, Family};
+pub use canonical::{segments, type_histogram, Canonical, Family, STREAM_CODES, STREAM_PARAMS};
 pub use dequant::{dequant_block, dequant_row, gemv_ref, quantize_acts};
 
 /// The on-disk type table lives in `gguf`; `quant` owns decoding and layout.

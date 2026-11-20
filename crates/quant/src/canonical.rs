@@ -4,6 +4,34 @@
 
 use gguf::GgufType;
 
+pub const STREAM_CODES: u8 = 0;
+pub const STREAM_PARAMS: u8 = 1;
+
+/// How one block of a canonical format splits between the two streams.
+/// Pure byte moves: values never change, only their address.
+pub fn segments(c: Canonical) -> &'static [(u8, u16, u16)] {
+    use Canonical::*;
+    match c {
+        F32 => &[(STREAM_CODES, 0, 4)],
+        F16 => &[(STREAM_CODES, 0, 2)],
+        Q8 => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 32)],
+        Q2K => &[(STREAM_PARAMS, 0, 16), (STREAM_CODES, 16, 64), (STREAM_PARAMS, 80, 4)],
+        Q3K => &[(STREAM_CODES, 0, 96), (STREAM_PARAMS, 96, 14)],
+        Q4K => &[(STREAM_PARAMS, 0, 16), (STREAM_CODES, 16, 128)],
+        Q5K => &[(STREAM_PARAMS, 0, 16), (STREAM_CODES, 16, 160)],
+        Q6K => &[(STREAM_CODES, 0, 192), (STREAM_PARAMS, 192, 18)],
+        Iq2Xxs => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 64)],
+        Iq2Xs => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 64), (STREAM_PARAMS, 66, 8)],
+        Iq2S => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 64), (STREAM_PARAMS, 66, 16)],
+        Iq3Xxs => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 96)],
+        Iq3S => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 64), (STREAM_PARAMS, 66, 44)],
+        Iq4Nl => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 16)],
+        Iq4Xs => &[(STREAM_PARAMS, 0, 8), (STREAM_CODES, 8, 128)],
+    }
+}
+
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Canonical {
     F32, F16, Q8,

@@ -2,7 +2,7 @@
 //! llama.cpp's `ggml-quants.c` so the f32 results are bit-identical: same
 //! operation order, same f32 intermediates.
 
-use crate::canonical::Canonical;
+use crate::canonical::{segments, Canonical, STREAM_CODES, STREAM_PARAMS};
 use crate::ggml_tables::*;
 use half::f16;
 
@@ -404,7 +404,7 @@ pub fn quantize_acts(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
 pub fn gemv_ref(
     c: Canonical,
     codes: &[u8],
-    _params: &[u8],
+    params: &[u8],
     rows: u64,
     k: u64,
     x: &[f32],
@@ -423,15 +423,34 @@ pub fn gemv_ref(
         .map(|(i, v)| *v as f32 * sa[i / 32])
         .collect();
 
+    // the sidecar keeps codes and params in separate streams; rebuild each
+    // block's on-disk byte layout so one decoder serves both layouts
+    let cpb: u64 = segments(c).iter().filter(|(s,_,_)| *s == STREAM_CODES).map(|(_,_,l)| *l as u64).sum();
+    let ppb: u64 = segments(c).iter().filter(|(s,_,_)| *s == STREAM_PARAMS).map(|(_,_,l)| *l as u64).sum();
+
     let mut out = vec![0f32; rows as usize];
     let mut deq = vec![0f32; be];
+    let mut block = vec![0u8; bb];
     for (r, o) in out.iter_mut().enumerate() {
         let mut acc = 0f32;
-        let base = r * n_blocks * bb;
-        for b in 0..n_blocks {
-            let off = base + b * bb;
-            dequant_block(c, &codes[off..off + bb], &mut deq);
-            let av = &qf[b * be..b * be + be];
+        for b in 0..n_blocks as u64 {
+            let cb = (r as u64 * n_blocks as u64 + b) * cpb;
+            let pb = (r as u64 * n_blocks as u64 + b) * ppb;
+            // `start` is an offset inside the on-disk block; inside each stream
+            // the bytes are packed back-to-back, so track a cursor per stream
+            let (mut co, mut po) = (0usize, 0usize);
+            for (stream, start, len) in segments(c) {
+                let (src, base) = if *stream == STREAM_CODES {
+                    (&codes, cb as usize + co)
+                } else {
+                    (&params, pb as usize + po)
+                };
+                let seg = &src[base..base + *len as usize];
+                block[*start as usize..*start as usize + *len as usize].copy_from_slice(seg);
+                if *stream == STREAM_CODES { co += *len as usize } else { po += *len as usize }
+            }
+            dequant_block(c, &block, &mut deq);
+            let av = &qf[b as usize * be..b as usize * be + be];
             for i in 0..be {
                 acc += deq[i] * av[i];
             }
