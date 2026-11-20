@@ -139,9 +139,9 @@
 - Test: `crates/kernels/tests/conv_attn.rs`
 
 **Steps:**
-- [ ] conv state shift (10240 ch, 3-deep ring) + conv1d(4) + silu.
+- [x] conv state shift (10240 ch, 3-deep ring) + conv1d(4) + silu.
 - [ ] KV cache: 17 attn blocks × ctx 8192 × 4 KV-heads × 256 × 2 (K,V) × f16 = 544 MiB bound.
-- [ ] attn decode: per (Q-head) dot K over seq, online softmax, ·V, then gate·wo via GEMV.
+- [x] attn decode: per (Q-head) dot K over seq, online softmax, ·V, then gate·wo via GEMV.
 - [ ] Parity vs `cpu.rs` at tol 1e-3 relative per block output.
 
 ### Task 8: GPU decode graph + first tok/s
