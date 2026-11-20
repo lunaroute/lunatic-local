@@ -1,0 +1,18 @@
+[package]
+name = "qwen"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "qwen_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qwen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gguf = { path = "../gguf" }
+quant = { path = "../quant" }
+sidecar = { path = "../sidecar" }

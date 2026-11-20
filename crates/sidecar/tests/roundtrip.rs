@@ -51,6 +51,39 @@ fn writes_two_streams_with_import_safe_alignment() {
 }
 
 #[test]
+fn regions_never_overlap_and_cover_every_source_byte() {
+    let tmp = tempfile::tempdir().unwrap();
+    let g = gguf::Gguf::open(&fused_model(tmp.path())).unwrap();
+    let out = tmp.path().join("s.qsc");
+    let h = sidecar::build(&g, &out, 4096).unwrap();
+
+    // every region [off, off+len) is disjoint from every other
+    let mut spans: Vec<(u64, u64, String)> = Vec::new();
+    for e in &h.tensors {
+        spans.push((e.codes_off, e.codes_off + e.codes_len, format!("{} codes", e.name)));
+        if e.params_len > 0 {
+            spans.push((e.params_off, e.params_off + e.params_len, format!("{} params", e.name)));
+        }
+    }
+    spans.sort();
+    for w in spans.windows(2) {
+        assert!(
+            w[0].1 <= w[1].0,
+            "{} [{},{}) overlaps {} [{},{})",
+            w[0].2, w[0].0, w[0].1, w[1].2, w[1].0, w[1].1
+        );
+    }
+
+    // and the file holds every weight byte the source had, no more
+    let payload: u64 = h.tensors.iter().map(|e| e.codes_len + e.params_len).sum();
+    let src: u64 = g.tensors.iter().map(|t| t.nbytes).sum();
+    assert_eq!(payload, src, "relayout must preserve every byte");
+    let file_len = std::fs::metadata(&out).unwrap().len();
+    assert!(file_len >= payload + h.data_start, "file is smaller than its payload");
+    assert!(file_len <= payload + h.data_start + 64 * 4096, "file has unexplained slack");
+}
+
+#[test]
 fn unknown_tensor_type_names_the_tensor_and_type() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("bad.gguf");

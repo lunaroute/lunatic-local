@@ -81,14 +81,14 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
     };
     let data_start = align_up(hdr.to_bytes().len() as u64, align);
 
-    // 3. place regions: codes of a whole group are contiguous, then its params
+    // 3. place regions. Codes and params are separate streams with separate
+    //    cursors: the params stream starts only after every codes region ends,
+    //    otherwise the two would overlap and silently overwrite each other.
     let mut codes_at = data_start;
-    let mut params_at = data_start;
-    let n = entries.len();
     let mut i = 0;
-    while i < n {
+    while i < entries.len() {
         let mut j = i;
-        while j < n && (j == i || !entries[j].starts_group) {
+        while j < entries.len() && (j == i || !entries[j].starts_group) {
             j += 1;
         }
         entries[i].starts_group = true;
@@ -97,6 +97,16 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
             e.codes_off = codes_at;
             codes_at += e.codes_len;
         }
+        i = j;
+    }
+
+    let mut params_at = align_up(codes_at, align);
+    let mut i = 0;
+    while i < entries.len() {
+        let mut j = i;
+        while j < entries.len() && (j == i || !entries[j].starts_group) {
+            j += 1;
+        }
         params_at = align_up(params_at, align);
         for e in entries[i..j].iter_mut() {
             e.params_off = params_at;
@@ -104,6 +114,7 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
         }
         i = j;
     }
+
     let total = align_up(codes_at.max(params_at), align);
 
     let meta = std::fs::metadata(&g.path)?;
