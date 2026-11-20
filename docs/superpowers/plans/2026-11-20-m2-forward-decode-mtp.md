@@ -114,10 +114,10 @@
 - Test: `crates/kernels/tests/elementwise.rs` (CPU parity per op)
 
 **Steps:**
-- [ ] Ops: rms_norm, silu, sigmoid, softplus, mul, add, l2_group_norm, rope (partial, sections),
+- [x] Ops: rms_norm, silu, sigmoid, softplus, mul, add, l2_group_norm, rope (partial, sections),
   gqa_softmax (online-softmax over KV for decode), concat_eh.
-- [ ] One shader, push-constant op id, spec-free; buffers in/out.
-- [ ] Parity vs `cpu.rs` per op at tol 2e-3 (f32 elementwise exact where possible).
+- [x] One shader, push-constant op id, spec-free; buffers in/out.
+- [x] Parity vs `cpu.rs` per op at tol 2e-3 (f32 elementwise exact where possible).
 
 ### Task 6: GPU deltarule kernel
 
