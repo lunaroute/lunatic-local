@@ -35,9 +35,9 @@ fn every_op_matches_the_cpu_reference() {
         gpu.read_buf(buf, bytemuck::cast_slice_mut(&mut o)).unwrap();
         o
     };
-    let run = |op: u32, nn: u32, p0: f32, p1: f32, a0: u32, a1: u32| {
+    let run = |op: u32, nn: u32, p0: f32, p1: f32, a0: u32, a1: u32, a2: u32| {
         let groups = Elem::groups(op, nn, a0);
-        gpu.run(&e.pipe, &elementwise::push(op, nn, p0, p1, a0, a1), groups, 1).unwrap();
+        gpu.run(&e.pipe, &elementwise::push(op, nn, p0, p1, a0, a1, a2), groups, 1).unwrap();
     };
     let check = |name: &str, got: &[f32], want: &[f32], tol: f32| {
         let worst = got
@@ -51,28 +51,28 @@ fn every_op_matches_the_cpu_reference() {
 
     // SILU (in place on A)
     upload(&a, &xs);
-    run(elementwise::SILU, n as u32, 0.0, 0.0, 0, 0);
+    run(elementwise::SILU, n as u32, 0.0, 0.0, 0, 0, 0);
     let want: Vec<f32> = xs.iter().map(|x| cpu::silu(*x)).collect();
     check("silu", &readback(&a, n), &want, 1e-6);
 
     // SILU_MUL: A = silu(A) * B
     upload(&a, &xs);
     upload(&b, &ys);
-    run(elementwise::SILU_MUL, n as u32, 0.0, 0.0, 0, 0);
+    run(elementwise::SILU_MUL, n as u32, 0.0, 0.0, 0, 0, 0);
     let want: Vec<f32> = xs.iter().zip(&ys).map(|(x, y)| cpu::silu(*x) * y).collect();
     check("silu_mul", &readback(&a, n), &want, 1e-6);
 
     // ADD
     upload(&a, &xs);
     upload(&b, &ys);
-    run(elementwise::ADD, n as u32, 0.0, 0.0, 0, 0);
+    run(elementwise::ADD, n as u32, 0.0, 0.0, 0, 0, 0);
     let want: Vec<f32> = xs.iter().zip(&ys).map(|(x, y)| x + y).collect();
     check("add", &readback(&a, n), &want, 1e-6);
 
     // SIGMUL: A = A * sigmoid(B)
     upload(&a, &xs);
     upload(&b, &ys);
-    run(elementwise::SIGMUL, n as u32, 0.0, 0.0, 0, 0);
+    run(elementwise::SIGMUL, n as u32, 0.0, 0.0, 0, 0, 0);
     let want: Vec<f32> = xs.iter().zip(&ys).map(|(x, y)| x * cpu::sigmoid(*y)).collect();
     check("sigmul", &readback(&a, n), &want, 1e-6);
 
@@ -82,7 +82,7 @@ fn every_op_matches_the_cpu_reference() {
     let wn: Vec<f32> = (0..nn).map(|_| rnd(&mut seed) * 2.0 + 0.1).collect();
     upload(&a, &xn);
     upload(&w, &wn);
-    run(elementwise::RMS_NORM, nn as u32, 1e-6, 0.0, 0, 0);
+    run(elementwise::RMS_NORM, nn as u32, 1e-6, 0.0, 0, 0, 0);
     let want = cpu::rms_norm(&xn, &wn, 1e-6);
     check("rms_norm", &readback(&a, nn), &want, 1e-5);
 
@@ -95,7 +95,7 @@ fn every_op_matches_the_cpu_reference() {
     upload(&a, &ga);
     upload(&b, &gz);
     upload(&w, &gw);
-    run(elementwise::GATED_NORM, 0, 1e-6, 0.0, hv as u32, hd as u32);
+    run(elementwise::GATED_NORM, 0, 1e-6, 0.0, hv as u32, hd as u32, 0);
     let mut want = ga.clone();
     for h in 0..hv {
         let oh = cpu::rms_norm(&ga[h * hd..(h + 1) * hd], &gw, 1e-6);
@@ -110,7 +110,7 @@ fn every_op_matches_the_cpu_reference() {
     let groups = 16usize;
     let la: Vec<f32> = (0..groups * hd).map(|_| rnd(&mut seed) * 3.0).collect();
     upload(&a, &la);
-    run(elementwise::L2_GROUP, 0, 1e-6, 0.0, groups as u32, hd as u32);
+    run(elementwise::L2_GROUP, 0, 1e-6, 0.0, groups as u32, hd as u32, 0);
     let mut want = la.clone();
     for gi in 0..groups {
         let nrm = cpu::l2_norm(&la[gi * hd..(gi + 1) * hd], 1e-6);
@@ -123,7 +123,7 @@ fn every_op_matches_the_cpu_reference() {
     let rd = 64usize;
     let ra: Vec<f32> = (0..heads * 256).map(|_| rnd(&mut seed) * 3.0).collect();
     upload(&a, &ra);
-    run(elementwise::ROPE, 256, 1e7, 13.0, heads as u32, rd as u32);
+    run(elementwise::ROPE, 256, 1e7, 13.0, heads as u32, rd as u32, 0);
     let mut want = ra.clone();
     for h in 0..heads {
         cpu::rope_head(&mut want[h * 256..(h + 1) * 256], 13, rd, 1e7);
@@ -140,7 +140,7 @@ fn every_op_matches_the_cpu_reference() {
     upload(&b, &bb);
     upload(&w, &db);
     upload(&v, &av);
-    run(elementwise::ALPHA_BETA, 0, 0.0, 0.0, hv2 as u32, 0);
+    run(elementwise::ALPHA_BETA, 0, 0.0, 0.0, hv2 as u32, 0, 0);
     let got = readback(&out, 2 * hv2);
     let want_g: Vec<f32> = (0..hv2)
         .map(|h| cpu::softplus(aa[h] + db[h]) * av[h])
@@ -159,7 +159,7 @@ fn every_op_matches_the_cpu_reference() {
     upload(&a, &qkv);
     upload(&b, &state);
     upload(&w, &kern);
-    run(elementwise::CONV, cd as u32, 0.0, 0.0, dc as u32, 0);
+    run(elementwise::CONV, cd as u32, 0.0, 0.0, dc as u32, 0, 0);
     // CPU expectation from the same formula
     let t0: Vec<f32> = old_state[0..cd].to_vec();
     let t1: Vec<f32> = old_state[cd..2 * cd].to_vec();
@@ -195,7 +195,7 @@ fn every_op_matches_the_cpu_reference() {
     };
     lm[100] = lm[want_i]; // tie at a lower index: must pick 100
     upload(&bigbuf, &lm);
-    gpu.run(&e_big.pipe, &elementwise::push(elementwise::ARGMAX, big as u32, 0.0, 0.0, 0, 0), 1, 1).unwrap();
+    gpu.run(&e_big.pipe, &elementwise::push(elementwise::ARGMAX, big as u32, 0.0, 0.0, 0, 0, 0), 1, 1).unwrap();
     let got_i = readback(&out, 1)[0] as usize;
     assert_eq!(got_i, 100, "argmax tie-break failed");
     println!("argmax: ok (tie-break picks the lowest index)");

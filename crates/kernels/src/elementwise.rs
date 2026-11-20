@@ -27,11 +27,15 @@ pub struct Push {
     pub p1: f32,
     pub a0: u32,
     pub a1: u32,
+    pub a2: u32,
 }
 
-pub fn push(op: u32, n: u32, p0: f32, p1: f32, a0: u32, a1: u32) -> Vec<u8> {
-    bytemuck::bytes_of(&Push { op, n, p0, p1, a0, a1 }).to_vec()
+pub fn push(op: u32, n: u32, p0: f32, p1: f32, a0: u32, a1: u32, a2: u32) -> Vec<u8> {
+    bytemuck::bytes_of(&Push { op, n, p0, p1, a0, a1, a2 }).to_vec()
 }
+
+pub const HEAD_NORM: u32 = 11;
+pub const UNSPLIT: u32 = 12;
 
 /// One pipeline with the five bindings fixed at creation: A, B, W, V, OUT.
 pub struct Elem {
@@ -41,7 +45,7 @@ pub struct Elem {
 impl Elem {
     pub fn new(gpu: &Gpu, a: &Buf, b: &Buf, w: &Buf, v: &Buf, out: &Buf) -> Result<Self> {
         Ok(Elem {
-            pipe: gpu.new_pipe(ELEM_SPV, &[a, b, w, v, out], 24, 256, &[])?,
+            pipe: gpu.new_pipe(ELEM_SPV, &[a, b, w, v, out], 28, 256, &[])?,
         })
     }
 

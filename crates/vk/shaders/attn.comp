@@ -1,0 +1,102 @@
+#version 450
+// Attention decode ops: KV append + causal GQA softmax attention.
+// A 1:1 port of the CPU oracle (model::cpu::attn_forward core):
+// scores = (q_h . K_t) * scale over t in [0..=pos], softmax, weighted V sum.
+// GQA: q head h attends kv head h / (n_head/n_head_kv).
+//
+// Bindings: 0 A (APPEND: new K | V packed [2*kv*hd]; ATTEND: q [n_head*hd]),
+//           1 K cache [ctx][kv*hd], 2 V cache [ctx][kv*hd],
+//           3 OUT (APPEND: unused; ATTEND: attn out [n_head*hd]),
+//           4 scratch scores [n_head*ctx].
+// Push: {op, pos, ctx, n_heads, n_kv, hd, scale}
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer Ao { float A[]; };
+layout(binding = 1) buffer Kb { float K[]; };
+layout(binding = 2) buffer Vb { float V[]; };
+layout(binding = 3) writeonly buffer Ou { float O[]; };
+layout(binding = 4) buffer Sc { float scr[]; };
+
+layout(push_constant) uniform PC {
+    uint op;      // 0 = append, 1 = attend
+    uint pos;     // current position (append writes here; attend reads [0..=pos])
+    uint ctx;
+    uint n_heads;
+    uint n_kv;
+    uint hd;      // head dim (256)
+    float scale;  // 1/sqrt(hd)
+} pc;
+
+const uint APPEND = 0u;
+const uint ATTEND = 1u;
+
+shared float sm[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint nq = pc.n_heads;
+    uint kvn = pc.n_kv;
+    uint hd = pc.hd;
+    float sc = pc.scale;
+    uint kvw = kvn * hd; // cache row width
+
+    if (pc.op == APPEND) {
+        // A = [new K (kvw) | new V (kvw)]; one flat copy
+        uint i = gl_GlobalInvocationID.x;
+        if (i < 2u * kvw) {
+            uint dst = pc.pos * kvw + (i % kvw);
+            if (i < kvw) { K[dst] = A[i]; } else { V[dst] = A[i]; }
+        }
+        return;
+    }
+
+    // ATTEND: one workgroup per q head
+    uint h = g;
+    uint rep = nq / kvn;
+    uint kvh = h / rep;
+    uint base = pc.pos + 1u;
+
+    // phase A: strided scores + local max
+    float lmax = -3.4e38;
+    for (uint p = t; p < base; p += 256u) {
+        float acc = 0.0;
+        uint kb = p * kvw + kvh * hd;
+        uint qb = h * hd;
+        for (uint i = 0u; i < hd; ++i) {
+            acc += A[qb + i] * K[kb + i];
+        }
+        acc *= sc;
+        scr[h * pc.ctx + p] = acc;
+        lmax = max(lmax, acc);
+    }
+    sm[t] = lmax;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s) { sm[t] = max(sm[t], sm[t + s]); }
+        barrier();
+    }
+    float mx = sm[0];
+
+    // phase B: sum of exp(score - max)
+    float lsum = 0.0;
+    for (uint p = t; p < base; p += 256u) {
+        lsum += exp(scr[h * pc.ctx + p] - mx);
+    }
+    sm[t] = lsum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s) { sm[t] += sm[t + s]; }
+        barrier();
+    }
+    float sum = sm[0];
+
+    // phase C: weighted V sum, threads over head dims
+    for (uint i = t; i < hd; i += 256u) {
+        float acc = 0.0;
+        for (uint p = 0u; p < base; ++p) {
+            acc += exp(scr[h * pc.ctx + p] - mx) * V[p * kvw + kvh * hd + i];
+        }
+        O[h * hd + i] = acc / sum;
+    }
+}

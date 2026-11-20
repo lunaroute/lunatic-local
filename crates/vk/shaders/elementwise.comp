@@ -23,6 +23,7 @@ layout(push_constant) uniform PC {
     float p1;    // rope position
     uint a0;     // op-specific
     uint a1;     // op-specific (group/head dim)
+    uint a2;     // op-specific (base offset or stride)
 } pc;
 
 const uint RMS_NORM   = 0u;
@@ -36,6 +37,8 @@ const uint L2_GROUP   = 7u;
 const uint ROPE       = 8u;
 const uint ARGMAX     = 9u;
 const uint CONV       = 10u;
+const uint HEAD_NORM  = 11u;
+const uint UNSPLIT    = 12u;
 
 shared float red[256];
 shared uint redi[256];
@@ -56,7 +59,7 @@ void main() {
     } else if (pc.op == ADD) {
         if (gt < pc.n) { A[gt] += B[gt]; }
     } else if (pc.op == SIGMUL) {
-        if (gt < pc.n) { A[gt] = A[gt] * sigmoid(B[gt]); }
+        if (gt < pc.n) { A[gt] = A[gt] * sigmoid(B[pc.a2 + gt]); }
     } else if (pc.op == RMS_NORM) {
         // one workgroup over n elements (dispatch with groups = 1)
         float acc = 0.0;
@@ -111,6 +114,35 @@ void main() {
         if (gt < pc.a0) {
             O[gt] = softplus(A[gt] + W[gt]) * V[gt];
             O[pc.a0 + gt] = sigmoid(B[gt]);
+        }
+    } else if (pc.op == UNSPLIT) {
+        // A = q_full [heads][2*hd] (q half then gate half per head),
+        // OUT = [q heads*hd | gate heads*hd], contiguous. a1 = hd.
+        if (gt < pc.n) {
+            uint hd = pc.a1;
+            uint h = gt / hd;
+            uint c = gt - h * hd;
+            O[gt] = A[h * 2u * hd + c];
+            O[pc.n + gt] = A[h * 2u * hd + hd + c];
+        }
+    } else if (pc.op == HEAD_NORM) {
+        // workgroup per head: A = A_h * rsqrt(mean+eps) * W; a1 = head dim,
+        // pc.n = element offset of the first head in A (slice support).
+        uint hd = pc.a1;
+        float acc = 0.0;
+        if (t < hd) {
+            float v = A[pc.n + g * hd + t];
+            acc = v * v;
+        }
+        red[t] = acc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s && t + s < 256u) { red[t] += red[t + s]; }
+            barrier();
+        }
+        if (t < hd) {
+            float scale = 1.0 / sqrt(red[0] / float(hd) + pc.p0);
+            A[pc.n + g * hd + t] = A[pc.n + g * hd + t] * scale * W[t];
         }
     } else if (pc.op == ROPE) {
         // workgroup per head, a1 = rope_dims, n = head_dim, p0 = base,

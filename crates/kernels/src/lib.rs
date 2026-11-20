@@ -279,6 +279,34 @@ pub struct DeltaPush {
     pub n_k_heads: u32,
 }
 
+// ===================== attention decode =====================
+
+pub const ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn.spv"));
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct AttnPush {
+    pub op: u32,
+    pub pos: u32,
+    pub ctx: u32,
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub scale: f32,
+}
+
+/// Bindings: A, K cache, V cache, OUT, scores.
+pub fn attn_pipe(
+    gpu: &Gpu,
+    a: &Buf,
+    k: &Buf,
+    v: &Buf,
+    out: &Buf,
+    scores: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(ATTN_SPV, &[a, k, v, out, scores], 28, 256, &[])
+}
+
 /// One pipeline per (q,k,v,gb,state,out) binding set; dispatch with
 /// groups = 48 (one workgroup per v-head).
 pub fn delta_pipe(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, gb: &Buf, state: &Buf, out: &Buf) -> Result<Pipe> {
