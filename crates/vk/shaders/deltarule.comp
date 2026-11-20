@@ -1,0 +1,61 @@
+#version 450
+// Gated delta net state update — a 1:1 port of the frozen CPU oracle
+// (model::cpu::deltarule, itself ggml's ggml_gated_delta_net with the
+// transposed state layout s_out[j*S + i] = S[i][j]).
+//
+// One workgroup per v-head: thread j owns state ROW j (contiguous, thanks
+// to the transposed layout), so the update needs no barriers at all:
+//   row_j *= exp(g)
+//   delta_j = (v[j] - dot(row_j, k)) * beta
+//   row_j  += k * delta_j
+//   out_j   = dot(row_j, q) / sqrt(S_v)
+//
+// Bindings: 0 q [n_k_heads*128], 1 k [n_k_heads*128], 2 v [48*128],
+//           3 gb [g 48 | beta 48], 4 state [n_blocks*48*128*128],
+//           5 out [48*128].
+// Push: {block, s_v} — s_v = 128 for this model, kept general via push.
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer K { float k[]; };
+layout(binding = 2) readonly buffer V { float v[]; };
+layout(binding = 3) readonly buffer GB { float gb[]; };
+layout(binding = 4) buffer St { float st[]; };
+layout(binding = 5) writeonly buffer Ou { float o[]; };
+
+layout(push_constant) uniform PC {
+    uint block;   // which GDN block: state offset = block * 48 * S*S
+    uint s_v;     // state dim (128)
+    uint n_k_heads; // 16
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;    // v-head
+    uint j = gl_LocalInvocationID.x; // state row this thread owns
+    uint s = pc.s_v;
+    uint khead = h % pc.n_k_heads;
+
+    float g = gb[h];
+    float beta = gb[48u + h];
+    float decay = exp(g);
+
+    uint base = (pc.block * 48u + h) * s * s;
+    uint rbase = base + j * s;
+
+    // dot(row_j, k) with the row decayed
+    float dot_k = 0.0;
+    for (uint i = 0u; i < s; ++i) {
+        float t = st[rbase + i] * decay;
+        st[rbase + i] = t;
+        dot_k += t * k[khead * s + i];
+    }
+    float delta = (v[h * s + j] - dot_k) * beta;
+    // row_j += k * delta; out_j = dot(row_j, q) * scale
+    float dot_q = 0.0;
+    for (uint i = 0u; i < s; ++i) {
+        float t = st[rbase + i] + k[khead * s + i] * delta;
+        st[rbase + i] = t;
+        dot_q += t * q[khead * s + i];
+    }
+    o[h * s + j] = dot_q * inversesqrt(float(s));
+}

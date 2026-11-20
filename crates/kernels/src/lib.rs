@@ -266,3 +266,21 @@ impl Resident {
     }
 }
 
+
+// ===================== deltarule =====================
+
+pub const DELTA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deltarule.spv"));
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DeltaPush {
+    pub block: u32,
+    pub s_v: u32,
+    pub n_k_heads: u32,
+}
+
+/// One pipeline per (q,k,v,gb,state,out) binding set; dispatch with
+/// groups = 48 (one workgroup per v-head).
+pub fn delta_pipe(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, gb: &Buf, state: &Buf, out: &Buf) -> Result<Pipe> {
+    gpu.new_pipe(DELTA_SPV, &[q, k, v, gb, state, out], 12, 128, &[])
+}
