@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use gguf::{Gguf, Meta, Value};
+use gguf::{Gguf, Value};
 
 /// Hyperparameters of one qwen35 model, straight from GGUF metadata.
 /// Field names follow llama.cpp's hparams where there is a 1:1 mapping.

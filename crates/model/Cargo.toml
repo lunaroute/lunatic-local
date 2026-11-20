@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 gguf = { path = "../gguf" }
+quant = { path = "../quant" }
 anyhow = "1"
 
 [dev-dependencies]

@@ -3,6 +3,7 @@
 //! blocks + 1 MTP layer), ported from llama.cpp/src/models/qwen35.cpp.
 pub mod blocks;
 pub mod config;
+pub mod cpu;
 
 pub use blocks::{validate, BlockKind, Inventory};
 pub use config::Config;
