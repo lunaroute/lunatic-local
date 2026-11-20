@@ -126,11 +126,11 @@
 - Test: `crates/kernels/tests/deltarule.rs` (parity vs `cpu.rs` GDN state math; `#[ignore]` needs GPU)
 
 **Steps:**
-- [ ] Persistent state buffer: 48 blocks × 3 MiB, plus conv state 48 × (3×10240×4 B).
-- [ ] Kernel: one workgroup per v-head per block dispatch (48×48 = 2304 workgroups), S_v=128
+- [x] Persistent state buffer: 48 blocks × 3 MiB, plus conv state 48 × (3×10240×4 B).
+- [x] Kernel: one workgroup per v-head per block dispatch (48×48 = 2304 workgroups), S_v=128
   lanes; the transposed layout keeps column access contiguous (port exactly).
-- [ ] K=1 now; snapshot slots land with MTP (Task 12) — reserve the buffer layout for it.
-- [ ] Parity: 100 random tokens through CPU vs GPU state + output, tol 1e-4 relative.
+- [x] K=1 now; snapshot slots land with MTP (Task 12) — reserve the buffer layout for it.
+- [x] Parity: 100 random tokens through CPU vs GPU state + output, tol 1e-4 relative.
 
 ### Task 7: GPU conv1d + attention decode kernels
 
