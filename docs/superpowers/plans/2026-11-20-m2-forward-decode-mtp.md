@@ -84,12 +84,12 @@
 - Test: `crates/model/tests/attn_block.rs`
 
 **Steps:**
-- [ ] Fused-qkv split with the q|gate interleave (2×256 per head), Q/K RMSNorm per head,
+- [x] Fused-qkv split with the q|gate interleave (2×256 per head), Q/K RMSNorm per head,
   partial RoPE with `rope_sections` (match ggml's section handling; assert 64 rope dims of 256),
   KV append, causal SDPA with GQA (24 Q / 4 KV), sigmoid gate, wo.
-- [ ] FFN: silu(gate)·up → down.
-- [ ] RMSNorm, output head, embedding lookup.
-- [ ] Unit tests: RoPE hand-check (cos/sin on even/odd pairs), GQA mapping head→kv_head,
+- [x] FFN: silu(gate)·up → down.
+- [x] RMSNorm, output head, embedding lookup.
+- [x] Unit tests: RoPE hand-check (cos/sin on even/odd pairs), GQA mapping head→kv_head,
   causal masking, norm values.
 
 ### Task 4: CPU full decode + llama.cpp parity fixtures
