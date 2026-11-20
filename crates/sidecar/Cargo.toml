@@ -1,0 +1,14 @@
+[package]
+name = "sidecar"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gguf = { path = "../gguf" }
+quant = { path = "../quant" }
+sha2.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
