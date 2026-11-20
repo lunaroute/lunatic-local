@@ -35,6 +35,13 @@ struct Pc {
     weights_per_row: u32,
 }
 
+/// The activation side of a GEMV: f32 source, int8 form and per-32 scales.
+pub struct Act {
+    pub x: Buf,
+    pub q8: Buf,
+    pub sa: Buf,
+}
+
 /// A tensor resident on the GPU, ready to be re-dispatched.
 pub struct Resident {
     pub name: String,
@@ -95,10 +102,10 @@ impl Resident {
     }
 
     /// Dispatch against this tensor's streams and return seconds per iteration.
-    pub fn run(&self, gpu: &Gpu, x: &Buf, iters: u32) -> Result<f64> {
+    pub fn run(&self, gpu: &Gpu, x: &Act, iters: u32) -> Result<f64> {
         let pipe = gpu.new_pipe(
             GEMV_SPV,
-            &[&self.codes, &self.params, x, &self.out],
+            &[&self.codes, &self.params, &x.x, &self.out, &x.q8, &x.sa],
             12,
             256,
             &[(0, self.fmt), (1, self.cb), (2, self.pb)],
@@ -117,10 +124,22 @@ impl Resident {
         Ok(v)
     }
 
-    pub fn act(&self, gpu: &Gpu, x: &[f32]) -> Result<Buf> {
-        let b = gpu.alloc(self.weights_per_row as u64 * 4)?;
-        gpu.write_buf(&b, bytemuck::cast_slice(&x[..self.weights_per_row as usize]))?;
-        Ok(b)
+    /// Quantize the activation row to int8 (one scale per 32 values) so the
+    /// kernel moves one byte per weight instead of four.
+    pub fn act(&self, gpu: &Gpu, x: &[f32]) -> Result<Act> {
+        let k = self.weights_per_row as usize;
+        let (q, scales) = quant::quantize_acts(&x[..k]);
+        let mut packed = vec![0u32; k / 4];
+        for (i, v) in q.iter().enumerate() {
+            packed[i / 4] |= (*v as u8 as u32) << ((i % 4) * 8);
+        }
+        let qb = gpu.alloc((k / 4 * 4) as u64)?;
+        gpu.write_buf(&qb, bytemuck::cast_slice(&packed))?;
+        let sb = gpu.alloc(scales.len() as u64 * 4)?;
+        gpu.write_buf(&sb, bytemuck::cast_slice(&scales))?;
+        let xb = gpu.alloc(k as u64 * 4)?;
+        gpu.write_buf(&xb, bytemuck::cast_slice(&x[..k]))?;
+        Ok(Act { q8: qb, sa: sb, x: xb })
     }
 }
 

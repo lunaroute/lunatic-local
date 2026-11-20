@@ -19,6 +19,8 @@ layout(constant_id = 2) const uint PB = 8;       // params bytes per block
 layout(binding = 0) readonly buffer Codes { uint codes[]; } c;
 layout(binding = 1) readonly buffer Params { uint params[]; } p;
 layout(binding = 2) readonly buffer X { float x[]; } x;
+layout(binding = 4) readonly buffer Q8 { uint q8[]; } q8;   // int8 activations, 4 packed per uint
+layout(binding = 5) readonly buffer SA { float sa[]; } sa;  // one scale per 32 activations
 layout(binding = 3) writeonly buffer O { float outv[]; } o;
 
 layout(push_constant) uniform PC {
@@ -61,6 +63,7 @@ void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
 }
 
 float xv(uint i) { return x.x[i]; }
+
 
 float dot_block(uint cb, uint pb, uint ab, uint be) {
     float acc = 0.0;
