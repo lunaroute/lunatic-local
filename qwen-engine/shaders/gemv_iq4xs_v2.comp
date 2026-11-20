@@ -1,0 +1,112 @@
+#version 450
+// IQ4_XS GEMV v2 - structured for memory-level parallelism.
+//
+// Repacked SoA layout (exactly 136 bytes per 256-weight block, no padding):
+//   qs     : n_blocks * 128 B, each block 128 B (128-byte aligned)
+//   scales : n_blocks * 8 B  (u32[0] = fp16 d | scales_h<<16, u32[1] = scales_l)
+//
+// One warp per output row. Each warp iteration streams 512 B of qs:
+// lane l loads a uvec4 (16 B) = 32 nibbles = exactly one 32-weight sub-block.
+// So lane l owns block (iter*4 + l/8), sub-block (l%8).
+//
+// Nibble -> int8 uses a 256-entry paired table in shared memory: two nibbles
+// expand to two packed int8 in one LDS read, so the table cost per weight
+// halves and no shift/pack sequence is needed.
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x_id = 0) in;
+
+layout(binding = 0) readonly buffer Q { uint qs[]; } qsb;
+layout(binding = 1) readonly buffer W { uint sc[]; } scb;
+layout(binding = 2) readonly buffer A { int a[]; } act;
+layout(binding = 3) readonly buffer S { float s[]; } asc;
+layout(binding = 4) writeonly buffer O { float outv[]; } outb;
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint n_blocks;   // k / 256
+} pc;
+
+const int IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+);
+
+// pair_tab[(hi<<4)|lo] = (int8)IQ4NL[lo] in byte0, (int8)IQ4NL[hi] in byte1
+shared int pair_tab[256];
+
+// expand the 4 low nibbles of v into 4 packed int8 weights
+uint expand4(uint nibbles) {
+    uint i01 = (nibbles & 0xFu) | (((nibbles >> 8u) & 0xFu) << 4u);
+    uint i23 = ((nibbles >> 16u) & 0xFu) | (((nibbles >> 24u) & 0xFu) << 4u);
+    uint p01 = uint(pair_tab[i01]) & 0xFFFFu;
+    uint p23 = uint(pair_tab[i23]) & 0xFFFFu;
+    return p01 | (p23 << 16u);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex % 32u;
+    uint warp = gl_LocalInvocationIndex / 32u;
+    uint warps_per_wg = gl_WorkGroupSize.x / 32u;
+
+    for (uint i = gl_LocalInvocationIndex; i < 256u; i += gl_WorkGroupSize.x) {
+        uint hi = (i >> 4u) & 0xFu;
+        uint lo = i & 0xFu;
+        pair_tab[i] = int((uint(IQ4NL[lo]) & 0xFFu) | ((uint(IQ4NL[hi]) & 0xFFu) << 8u));
+    }
+    barrier();
+
+    uint row = gl_WorkGroupID.x * warps_per_wg + warp;
+    if (row >= pc.n_rows) { return; }
+
+    uint ib = lane % 8u;                 // sub-block within block
+    uint lb = lane / 8u;                 // which of the 4 blocks in this iteration
+    uint n_iter = pc.n_blocks / 4u;      // 4 blocks (1024 weights) per warp iteration
+
+    float acc = 0.0;
+    uint qrow = row * pc.n_blocks * 32u;     // u32 units
+    uint srow = row * pc.n_blocks * 2u;      // u32 units for scales
+
+    for (uint it = 0; it < n_iter; ++it) {
+        uint blk = it * 4u + lb;
+        // 16 bytes of qs for this lane's sub-block
+        uint qoff = qrow + it * 128u + lane * 4u;
+        uvec4 w = uvec4(qsb.qs[qoff], qsb.qs[qoff + 1u], qsb.qs[qoff + 2u], qsb.qs[qoff + 3u]);
+
+        uint u0 = scb.sc[srow + blk * 2u];
+        uint u1 = scb.sc[srow + blk * 2u + 1u];
+        uint ls_low = (u1 >> (8u * (ib / 2u) + 4u * (ib % 2u))) & 0xFu;
+        uint ls = ls_low | ((((u0 >> 16u) >> (2u * ib)) & 3u) << 4u);
+        float dl = unpackHalf2x16(u0).x * (float(ls) - 32.0);
+
+        // 32 int8 activations for this sub-block (natural order):
+        // au0..au3 = acts 0..15, au4..au7 = acts 16..31
+        uint aoff = (blk * 8u + ib) * 8u;
+        uint au0 = uint(act.a[aoff + 0u]);
+        uint au1 = uint(act.a[aoff + 1u]);
+        uint au2 = uint(act.a[aoff + 2u]);
+        uint au3 = uint(act.a[aoff + 3u]);
+        uint au4 = uint(act.a[aoff + 4u]);
+        uint au5 = uint(act.a[aoff + 5u]);
+        uint au6 = uint(act.a[aoff + 6u]);
+        uint au7 = uint(act.a[aoff + 7u]);
+
+        // low nibbles of byte k hold weight k, high nibbles hold weight k+16
+        int dp = 0;
+        dp += dotPacked4x8EXT(int(expand4(w.x)),          int(au0));
+        dp += dotPacked4x8EXT(int(expand4(w.x >> 4u)),    int(au4));
+        dp += dotPacked4x8EXT(int(expand4(w.y)),          int(au1));
+        dp += dotPacked4x8EXT(int(expand4(w.y >> 4u)),    int(au5));
+        dp += dotPacked4x8EXT(int(expand4(w.z)),          int(au2));
+        dp += dotPacked4x8EXT(int(expand4(w.z >> 4u)),    int(au6));
+        dp += dotPacked4x8EXT(int(expand4(w.w)),          int(au3));
+        dp += dotPacked4x8EXT(int(expand4(w.w >> 4u)),    int(au7));
+
+        float sa = asc.s[blk * 8u + ib];
+        acc += dl * sa * float(dp);
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) { outb.outv[row] = acc; }
+}

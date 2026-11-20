@@ -1,0 +1,44 @@
+#version 450
+// Quantize f32 activations to int8, one thread per 32-element group,
+// writing them in the permuted order the IQ4_XS GEMV lanes consume:
+//   lane j of a group gets [a[4j..4j+4], a[16+4j..16+4j+4]]
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x_id = 0) in;
+
+layout(binding = 0) readonly buffer X { float x[]; } src;
+layout(binding = 1) writeonly buffer Q { uint q[]; } q8;
+layout(binding = 2) writeonly buffer S { float s[]; } sc;
+
+layout(push_constant) uniform PC { uint n_groups; } pc;
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.n_groups) { return; }
+
+    uint base = g * 32u;
+    float amax = 0.0;
+    for (uint i = 0; i < 32u; ++i) { amax = max(amax, abs(src.x[base + i])); }
+
+    float d = amax / 127.0;
+    float inv = (amax > 0.0) ? 127.0 / amax : 0.0;
+    sc.s[g] = d;
+
+    for (uint j = 0; j < 4u; ++j) {
+        int v0 = int(round(src.x[base + 4u * j + 0u] * inv));
+        int v1 = int(round(src.x[base + 4u * j + 1u] * inv));
+        int v2 = int(round(src.x[base + 4u * j + 2u] * inv));
+        int v3 = int(round(src.x[base + 4u * j + 3u] * inv));
+
+        int v4 = int(round(src.x[base + 16u + 4u * j + 0u] * inv));
+        int v5 = int(round(src.x[base + 16u + 4u * j + 1u] * inv));
+        int v6 = int(round(src.x[base + 16u + 4u * j + 2u] * inv));
+        int v7 = int(round(src.x[base + 16u + 4u * j + 3u] * inv));
+
+        uint lo = (uint(v0) & 0xFFu) | ((uint(v1) & 0xFFu) << 8) | ((uint(v2) & 0xFFu) << 16) | ((uint(v3) & 0xFFu) << 24);
+        uint hi = (uint(v4) & 0xFFu) | ((uint(v5) & 0xFFu) << 8) | ((uint(v6) & 0xFFu) << 16) | ((uint(v7) & 0xFFu) << 24);
+
+        q8.q[g * 8u + j * 2u + 0u] = lo;
+        q8.q[g * 8u + j * 2u + 1u] = hi;
+    }
+}

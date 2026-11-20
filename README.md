@@ -1,0 +1,153 @@
+# llama.cpp + Qwen3.8-27B IQ4_XS on Intel Arc B390 (Panther Lake)
+
+Local llama.cpp build and benchmark of `unsloth/Qwen3.8-27B-GGUF` UD-IQ4_XS on the
+integrated Arc B390 iGPU.
+
+## Hardware / stack
+
+| | |
+|---|---|
+| CPU | Intel Core Ultra X7 358H (16 cores, no SMT) |
+| GPU | Intel Arc B390 (Panther Lake, Xe3) — `uma: 1`, `fp16`/`bf16`, `KHR_coopmat` |
+| RAM | 30 GiB shared with GPU (iGPU, no dedicated VRAM) |
+| GPU addressable | **~15.4 GB** (`ttm.pages_limit` = 4047454 pages) |
+| OS | Omarchy 4.5.0, kernel 7.2.15, Mesa 26.2.5 |
+| llama.cpp | `b94959a` (2026-11-19), Vulkan backend |
+
+## What was built
+
+No system packages were installed — everything lives in this directory, since
+`cmake` and `vulkan-headers` were missing and there is no passwordless sudo.
+
+```
+llama.cpp/              upstream source (master)
+build-vulkan/           built binaries: bin/llama-bench, bin/llama-cli, bin/llama-server
+deps-vulkan-headers/    Khronos Vulkan-Headers (Vulkan headers)
+deps-spirv-headers/     Khronos SPIRV-Headers
+deps-spirv/             installed SPIRV-Headers cmake config (for find_package)
+models/                 Qwen3.8-27B-UD-IQ4_XS.gguf (13.36 GiB, 27.32 B params)
+run.sh                  launch server with the tuned config
+bench.sh                reproduce the benchmark matrix
+bench_server.sh         single server-API throughput probe (used by bench.sh)
+```
+
+`cmake` was installed via `uv tool install cmake` (→ `~/.local/bin/cmake`).
+
+Rebuild:
+
+```bash
+cmake -S llama.cpp -B build-vulkan -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_VULKAN=ON -DLLAMA_CURL=OFF \
+  -DVulkan_INCLUDE_DIR=$PWD/deps-vulkan-headers/include \
+  -DSPIRV-Headers_DIR=$PWD/deps-spirv/share/cmake/SPIRV-Headers
+cmake --build build-vulkan --target llama-bench llama-cli llama-server -j 16
+```
+
+## Benchmark results
+
+All runs: Vulkan backend, `-ngl 99`, `-fa 1`, `-t 8`, page cache warmed.
+
+| Configuration | pp512 (t/s) | tg128 (t/s) |
+|---|---:|---:|
+| CPU only (`-ngl 0 -t 16`) | 201.0 | 4.01 |
+| Vulkan, no MTP | **283.7** | **5.88** |
+| Vulkan + MTP speculative, 256-token gen | — | **9.56** |
+| Vulkan + MTP speculative, 512-token gen | — | 8.33 |
+
+- **Vulkan over CPU:** 1.4× prompt, 1.5× generation.
+- **MTP speculative decoding:** 1.45–1.6× generation (draft acceptance 0.62–0.66,
+  mean accepted run 2.85–2.97 tokens). This is the single biggest win.
+
+### Prompt processing vs ubatch
+
+| `-ub` | pp512 (t/s) |
+|---|---:|
+| 256 | 240.4 |
+| 512 | 277.8 |
+| 1024 | 279.8 |
+| 2048 | 282.5 |
+
+`pp4096` = 263.1 t/s, so prompt throughput is essentially flat ~260–283 t/s.
+
+### MTP draft depth (`--spec-draft-n-max`)
+
+| n-max | tg (t/s), 256-token gen |
+|---|---:|
+| 2 | 9.11 |
+| **3 (default)** | **9.56** |
+| 4 | 8.63 |
+| 6 | 7.21 |
+
+### Things that did NOT help
+
+| Change | Result |
+|---|---|
+| `-t 4 / 8 / 16` | 5.80 / 5.48 / 5.80 tg — threads are irrelevant, it's GPU-bound |
+| `-lm none` | 267 pp / 5.78 tg (worse) |
+| `-lm mlock` | 283 pp / 4.72 tg (worse tg) |
+| `--no-host 1` | 177 pp / 3.81 tg (much worse) |
+| `-fa 0` | 172 pp / 5.15 tg (worse) |
+| `--spec-draft-n-min 2` | 9.29 tg (≈ default) |
+
+## Why ~5.9 t/s is near the ceiling
+
+Each generated token streams the whole 13.36 GiB of weights:
+
+    13.36 GiB × 5.88 /s ≈ 82 GB/s effective
+
+A multithreaded streaming-read test on this machine tops out at **105 GB/s**
+(16 threads). So plain decode is already at ~78 % of achievable memory
+bandwidth — there is no big win left in the non-speculative path. The gain has
+to come from emitting more tokens per weight pass, which is exactly what MTP
+does.
+
+## Recommended configuration
+
+```bash
+./run.sh                 # ctx 8192, port 8080, MTP enabled
+CTX=32768 ./run.sh       # max usable context
+```
+
+Equivalent to:
+
+```bash
+./build-vulkan/bin/llama-server \
+  -m models/Qwen3.8-27B-UD-IQ4_XS.gguf \
+  -ngl 99 -fa 1 -t 8 -ub 1024 -c 8192 \
+  --spec-type draft-mtp --spec-draft-n-max 3
+```
+
+## Gotchas found along the way
+
+1. **Page cache is load-bearing.** The GGUF is mmap'd and read by the iGPU. If
+   its 14.3 GB get evicted, `pp512` falls from 284 to 185 t/s. With only 30 GiB
+   of RAM this happens after a few large-context runs. `bench.sh` warms the file
+   (`cat model > /dev/null`) before measuring. Close memory-hungry apps too.
+2. **Max full-offload context is 32768.** The model is 14.3 GB against a ~15.4 GB
+   GTT limit, leaving little for KV + compute buffers. `-c 49152` and `-c 65536`
+   fail with `failed to fit params to free device memory`. For longer context,
+   either drop `-ngl` below 99 (partial offload) or use a smaller quant.
+3. **Flash Attention gets silently disabled on this model** when the context is
+   large enough: `resolve_fused_ops: Flash Attention over K/V rows not supported,
+   set to disabled`. It is a hybrid SSM/attention model and some K/V work is
+   pinned to CPU. Impact is small for this model (FA off: 5.15 vs 5.88 tg).
+4. **The MTP tensors (`blk.64.nextn.*`) are "unused"** warnings unless
+   `--spec-type draft-mtp` is set. Harmless, but it means the head is dead weight
+   until you enable MTP.
+5. `-fa` and `-no-cnv` flag names changed in this build — use `-fa 1` / `-fa 0`.
+
+## Raw llama-bench reference
+
+```
+qwen35 27B IQ4_XS - 4.25 bpw | 13.36 GiB | 27.32 B | Vulkan | 99 | fa 1
+  pp512   283.67 ± 0.45 t/s
+  tg128     5.88 ± 0.02 t/s
+```
+
+## Rust engine (`qwen-engine/`)
+
+A from-scratch Rust + Vulkan engine was built to beat the llama.cpp decode path.
+Its IQ4_XS GEMV reaches **100–103.5 GB/s vs llama.cpp's 82 GB/s (+22–26 %)**,
+which is 97–100 % of this machine's measured streaming ceiling. See
+`qwen-engine/README.md` for the research, kernel design, iteration log and the
+open per-matrix-scale problem.

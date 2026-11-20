@@ -1,0 +1,271 @@
+use crate::vk::Gpu;
+use anyhow::{anyhow, Result};
+use ash::vk;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub struct Buf {
+    pub buffer: vk::Buffer,
+    pub mem: vk::DeviceMemory,
+    pub size: u64,
+    pub ptr: *mut u8,
+    pub host_visible: bool,
+}
+
+impl Buf {
+    /// # Safety
+    /// caller must ensure no GPU work is in flight on this buffer
+    pub unsafe fn as_slice_mut<'a>(&self, len: usize) -> &'a mut [u8] {
+        std::slice::from_raw_parts_mut(self.ptr, len)
+    }
+}
+
+unsafe impl Send for Buf {}
+unsafe impl Sync for Buf {}
+
+pub struct Pipe {
+    pub pipeline: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
+    pub ds_layout: vk::DescriptorSetLayout,
+    pub pool: vk::DescriptorPool,
+    pub set: vk::DescriptorSet,
+    pub push_size: u32,
+    pub local_size: u32,
+    pub n_bufs: u32,
+    gpu: Arc<GpuInner>,
+}
+
+// Pipe holds raw handles whose lifetime tracks the Gpu, which outlives it by construction in main.
+struct GpuInner;
+
+impl Gpu {
+    /// Allocate a buffer in device-local memory, host-visible when possible (UMA iGPU).
+    pub fn alloc(&self, size: u64) -> Result<Buf> {
+        unsafe {
+            let (buffer, mem, host_visible) = self.alloc_raw(size)?;
+            let ptr = if host_visible {
+                let p = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())?;
+                p as *mut u8
+            } else {
+                std::ptr::null_mut()
+            };
+            Ok(Buf { buffer, mem, size, ptr, host_visible })
+        }
+    }
+
+    unsafe fn alloc_raw(&self, size: u64) -> Result<(vk::Buffer, vk::DeviceMemory, bool)> {
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = self.device.create_buffer(&info, None)?;
+        let req = self.device.get_buffer_memory_requirements(buffer);
+
+        // prefer device-local + host-visible (UMA), else plain device-local
+        let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+        let (idx, host_visible) = match self.find_memory_type(req.memory_type_bits, want, vk::MemoryPropertyFlags::empty()) {
+            Ok(i) => (i, true),
+            Err(_) => (
+                self.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())?,
+                false,
+            ),
+        };
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(idx);
+        let mem = self.device.allocate_memory(&alloc, None)?;
+        self.device.bind_buffer_memory(buffer, mem, 0)?;
+        Ok((buffer, mem, host_visible))
+    }
+
+    pub fn write_buf(&self, buf: &Buf, data: &[u8]) -> Result<()> {
+        assert!(data.len() as u64 <= buf.size);
+        if !buf.host_visible {
+            anyhow::bail!("staging upload not implemented; buffer is not host visible");
+        }
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr, data.len()) };
+        Ok(())
+    }
+
+    pub fn read_buf(&self, buf: &Buf, out: &mut [u8]) -> Result<()> {
+        if !buf.host_visible {
+            anyhow::bail!("staging readback not implemented");
+        }
+        unsafe { std::ptr::copy_nonoverlapping(buf.ptr, out.as_mut_ptr(), out.len()) };
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+pub struct SpecEntry {
+    pub id: u32,
+    pub value: u32,
+}
+
+impl Gpu {
+    pub fn new_pipe(
+        &self,
+        spv: &[u8],
+        bufs: &[&Buf],
+        push_size: u32,
+        local_size: u32,
+        spec: &[(u32, u32)],
+    ) -> Result<Pipe> {
+        unsafe {
+            // include_bytes! gives no alignment guarantee; repack explicitly
+            let code: Vec<u32> = spv
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let module = self.device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&code),
+                None,
+            )?;
+
+            let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..bufs.len() as u32)
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            let ds_layout = self.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+
+            let pool_sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(bufs.len() as u32)];
+            let pool = self.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_sizes).max_sets(1),
+                None,
+            )?;
+            let layouts = [ds_layout];
+            let set = self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts),
+            )?[0];
+
+            let infos: Vec<vk::DescriptorBufferInfo> = bufs
+                .iter()
+                .map(|b| vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(0).range(vk::WHOLE_SIZE))
+                .collect();
+            let writes: Vec<vk::WriteDescriptorSet> = (0..bufs.len() as u32)
+                .map(|i| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(i)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(&infos[i as usize]))
+                })
+                .collect();
+            self.device.update_descriptor_sets(&writes, &[]);
+
+            let spec_entries: Vec<vk::SpecializationMapEntry> = spec
+                .iter()
+                .map(|(id, _)| {
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(*id)
+                        .offset(*id * 4)
+                        .size(4)
+                })
+                .collect();
+            let spec_data: Vec<u32> = spec.iter().map(|(_, v)| *v).collect();
+            let spec_info = vk::SpecializationInfo::default()
+                .map_entries(&spec_entries)
+                .data(bytemuck::cast_slice(&spec_data));
+
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main")
+                .specialization_info(&spec_info);
+
+            let push_range = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .offset(0)
+                .size(push_size.max(4))];
+            let set_layouts = [ds_layout];
+            let layout = self.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&push_range),
+                None,
+            )?;
+
+            let pipe_info = [vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout)];
+            let pipelines = self.device.create_compute_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .map_err(|(_, e)| anyhow!("pipeline creation failed: {e:?}"))?;
+
+            self.device.destroy_shader_module(module, None);
+
+            Ok(Pipe {
+                pipeline: pipelines[0],
+                layout,
+                ds_layout,
+                pool,
+                set,
+                push_size,
+                local_size,
+                n_bufs: bufs.len() as u32,
+                gpu: Arc::new(GpuInner),
+            })
+        }
+    }
+
+    /// Run `pipe` `iters` times back-to-back and return mean seconds per iteration.
+    pub fn run(&self, pipe: &Pipe, push: &[u8], groups: u32, iters: u32) -> Result<f64> {
+        unsafe {
+            let alloc_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
+
+            self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set], &[],
+            );
+            self.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+
+            // warmup then timed iterations, each separated by a barrier
+            for i in 0..iters {
+                if i > 0 {
+                    let bar = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                    self.device.cmd_pipeline_barrier(
+                        cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(), &[bar], &[], &[],
+                    );
+                }
+                self.device.cmd_dispatch(cmd, groups, 1, 1);
+            }
+            self.device.end_command_buffer(cmd)?;
+
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            let start = Instant::now();
+            self.device.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+            self.device.queue_wait_idle(self.queue)?;
+            let elapsed = start.elapsed().as_secs_f64();
+
+            self.device.free_command_buffers(self.cmd_pool, &cmds);
+            Ok(elapsed / iters as f64)
+        }
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = &self.gpu;
+            // Pipelines/layouts are leaked deliberately; process exits after benchmarks.
+        }
+    }
+}

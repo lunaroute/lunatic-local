@@ -1,0 +1,34 @@
+#version 450
+// Quantize f32 activations to int8, one thread per 32-element group, natural order.
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x_id = 0) in;
+
+layout(binding = 0) readonly buffer X { float x[]; } src;
+layout(binding = 1) writeonly buffer Q { int q[]; } q8;
+layout(binding = 2) writeonly buffer S { float s[]; } sc;
+
+layout(push_constant) uniform PC { uint n_groups; } pc;
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.n_groups) { return; }
+    uint base = g * 32u;
+
+    float amax = 0.0;
+    for (uint i = 0; i < 32u; ++i) { amax = max(amax, abs(src.x[base + i])); }
+
+    float d = amax / 127.0;
+    float inv = (amax > 0.0) ? 127.0 / amax : 0.0;
+    sc.s[g] = d;
+
+    for (uint i = 0; i < 32u; i += 4u) {
+        int v0 = int(round(src.x[base + i + 0u] * inv));
+        int v1 = int(round(src.x[base + i + 1u] * inv));
+        int v2 = int(round(src.x[base + i + 2u] * inv));
+        int v3 = int(round(src.x[base + i + 3u] * inv));
+        uint p = (uint(v0) & 0xFFu) | ((uint(v1) & 0xFFu) << 8)
+               | ((uint(v2) & 0xFFu) << 16) | ((uint(v3) & 0xFFu) << 24);
+        q8.q[g * 8u + i / 4u] = int(p);
+    }
+}

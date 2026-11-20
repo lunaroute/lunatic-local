@@ -1,0 +1,90 @@
+#version 450
+// IQ4_XS GEMV (decode mat-vec) using integer dot product (dp4a).
+//
+// Layout per IQ4_XS block (136 bytes = 34 uint32, 256 weights):
+//   u[0]      : d = fp16 (low 16 bits), scales_h = uint16 (high 16 bits)
+//   u[1]      : scales_l[4]
+//   u[2..34)  : qs[128]
+// Sub-block ib (0..7) holds 32 weights in qs[ib*16 .. ib*16+16]:
+//   value[ib][j]      = dl * T[qs[ib*16+j] & 0xf]   (j = 0..15)
+//   value[ib][j + 16] = dl * T[qs[ib*16+j] >> 4]
+//   dl = d * (ls - 32),  ls = scales_l nibble | (2 bits of scales_h) << 4
+//
+// One warp computes one output row. Lane (ib = lane/4, j = lane%4) owns
+// qs bytes [ib*16 + 4j, +4) = 8 weights, matched against 8 int8 activations
+// that the quantize pass already wrote in the matching order.
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x_id = 0) in;
+
+layout(binding = 0) readonly buffer W { uint w[]; } weights;
+layout(binding = 1) readonly buffer A { uint a[]; } acts;
+layout(binding = 2) readonly buffer S { float s[]; } ascale;
+layout(binding = 3) writeonly buffer O { float outv[]; } outb;
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint n_blocks;   // k / 256
+    uint n_sub;      // k / 32 (activation scales), indexed by block*8 + ib
+} pc;
+
+const int IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+);
+
+shared int ktab[16];
+
+uint pack_i8x4(int a, int b, int c, int d) {
+    return (uint(a) & 0xFFu) | ((uint(b) & 0xFFu) << 8) | ((uint(c) & 0xFFu) << 16) | ((uint(d) & 0xFFu) << 24);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex % 32u;
+    uint warp = gl_LocalInvocationIndex / 32u;
+    uint warps_per_block = gl_WorkGroupSize.x / 32u;
+
+    if (lane < 16u) { ktab[lane] = IQ4NL[lane]; }
+    barrier();
+
+    uint row = gl_WorkGroupID.x * warps_per_block + warp;
+    if (row >= pc.n_rows) { return; }
+
+    uint ib = lane / 4u;     // sub-block within the 256-weight super-block
+    uint j  = lane % 4u;     // which 4 bytes of that sub-block
+
+    float acc = 0.0;
+    uint base = row * pc.n_blocks * 34u;
+
+    for (uint b = 0; b < pc.n_blocks; ++b) {
+        uint u0 = weights.w[base + b * 34u];
+        uint scales_l = weights.w[base + b * 34u + 1u];
+
+        // 6-bit sub-scale for this lane's sub-block
+        uint ls_low = (scales_l >> (8u * (ib / 2u) + 4u * (ib % 2u))) & 0xFu;
+        uint ls = ls_low | (((u0 >> 16) >> (2u * ib)) & 3u) << 4u;
+
+        float d = unpackHalf2x16(u0).x;
+        float dl = d * (float(ls) - 32.0);
+
+        uint v = weights.w[base + b * 34u + 2u + ib * 4u + j];
+
+        // expand 8 nibbles -> 8 int8 weights (low nibbles = first 4)
+        uint w0 = pack_i8x4(ktab[v & 0xFu], ktab[(v >> 8u) & 0xFu], ktab[(v >> 16u) & 0xFu], ktab[(v >> 24u) & 0xFu]);
+        uint w1 = pack_i8x4(ktab[(v >> 4u) & 0xFu], ktab[(v >> 12u) & 0xFu], ktab[(v >> 20u) & 0xFu], ktab[(v >> 28u) & 0xFu]);
+
+        // matching 8 activations, already permuted into this lane's order
+        uint ao = (b * 64u + ib * 8u + j * 2u);
+        uint a0 = acts.a[ao];
+        uint a1 = acts.a[ao + 1u];
+
+        int dp = dotPacked4x8EXT(int(w0), int(a0)) + dotPacked4x8EXT(int(w1), int(a1));
+
+        float sa = ascale.s[b * 8u + ib];
+        acc += dl * sa * float(dp);
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) { outb.outv[row] = acc; }
+}
