@@ -30,6 +30,10 @@ pub struct Meta {
 
 impl Meta {
     pub fn get(&self, key: &str) -> Option<&Value> { self.map.get(key) }
+    /// All keys in file order — used by the model crate to build the graph.
+    pub fn entries(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.map.iter()
+    }
 
     pub fn get_u32(&self, key: &str) -> Option<u32> {
         self.map.get(key)?.as_u64().map(|v| v as u32)
