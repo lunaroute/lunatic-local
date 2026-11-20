@@ -1,0 +1,134 @@
+#version 450
+// IQ3_XXS / IQ3_S decode GEMV via dp4a -- same shape as gemv_l4t (the kernel
+// measured at 95-103 GB/s), applied to the two grid formats with signed
+// small-int values.
+//
+// Bindings: 0 codes, 1 params, 2 int8 acts (natural order), 3 act scales,
+//           4 out, 5 grid tables (packed by kernels::tables_u32()).
+//
+// One warp per output row, 4 blocks per iteration: lane owns block
+// (it*4 + lane/8), 32-weight group (lane%8).
+//
+// Sign trick: a grid entry G is 4 positive bytes; to negate selected bytes,
+//   w = (G ^ smask) + amask
+// with byte k of smask = sign_k ? 0xFF : 0 and of amask = sign_k ? 1 : 0.
+// Two's complement gives 256-g per a negated byte, and since grid bytes are
+// never 0 (iq3xxs: 4..62, iq3s: 1..15) the +1 never carries across lanes.
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+// FORMAT: 18 = IQ3_XXS, 19 = IQ3_S
+layout(constant_id = 0) const uint FORMAT = 18;
+layout(constant_id = 1) const uint CB = 96;    // codes bytes per block
+layout(constant_id = 2) const uint PB = 2;     // params bytes per block
+
+layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
+layout(binding = 1) readonly buffer Pr { uint params[]; } p;
+layout(binding = 2) readonly buffer A  { int a[]; } act;
+layout(binding = 3) readonly buffer S  { float s[]; } asc;
+layout(binding = 4) writeonly buffer O { float outv[]; } outb;
+layout(binding = 5) readonly buffer Tb { uint tab[]; };
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint n_blocks;   // k / 256
+} pc;
+
+// table offsets in `tab` (u32-indexed, mirrors kernels::tables_u32())
+const uint T_KSIGNS = 8u, T_G3XXS = 3720u, T_G3S = 3976u;
+
+// smask[t]: byte k = bit k of t ? 0xFF : 0   (negate-mask)
+// amask[t]: byte k = bit k of t ? 0x01 : 0   (two's-complement carry)
+shared uint smask_tab[16];
+shared uint amask_tab[16];
+
+uint c8(uint off) { return (c.codes[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu; }
+uint p8(uint off) { return (p.params[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu; }
+float h16_at(uint off) {
+    uint w = p.params[off >> 2];
+    return unpackHalf2x16(((off & 2u) == 0u) ? (w & 0xFFFFu) : (w >> 16u)).x;
+}
+
+void main() {
+    for (uint i = gl_LocalInvocationIndex; i < 16u; i += gl_WorkGroupSize.x) {
+        uint m = 0u, m2 = 0u;
+        for (uint k = 0u; k < 4u; ++k) {
+            if (((i >> k) & 1u) != 0u) { m |= 0xFFu << (8u * k); m2 |= 1u << (8u * k); }
+        }
+        smask_tab[i] = m;
+        amask_tab[i] = m2;
+    }
+    barrier();
+
+    uint lane = gl_LocalInvocationIndex % 32u;
+    uint warp = gl_LocalInvocationIndex / 32u;
+    uint warps = gl_WorkGroupSize.x / 32u;
+    uint row = gl_WorkGroupID.x * warps + warp;
+    if (row >= pc.n_rows) { return; }
+
+    uint ib = lane % 8u;    // 32-weight group within the block
+    uint lb = lane / 8u;    // which of the 4 blocks in this iteration
+    uint n_iter = (pc.n_blocks + 3u) / 4u;
+    float acc = 0.0;
+
+    uint cbase = row * pc.n_blocks * CB;
+    uint pbase = row * pc.n_blocks * PB;
+
+    if (FORMAT == 18u) {   // IQ3_XXS: codes = 64 B indices + 32 B scale/sign; params = fp16 d
+        for (uint it = 0u; it < n_iter; ++it) {
+            uint b = it * 4u + lb;
+            if (b < pc.n_blocks) {
+                uint cb = cbase + b * CB;
+                float d = h16_at(pbase + b * PB);
+                uint aux = c.codes[(cb + 64u + 4u * ib) >> 2];
+                float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+                int dp = 0;
+                for (uint l = 0u; l < 4u; ++l) {
+                    uint signs = tab[T_KSIGNS + ((aux >> (7u * l)) & 127u)];
+                    uint i1 = c8(cb + 8u * ib + 2u * l);
+                    uint i2 = c8(cb + 8u * ib + 2u * l + 1u);
+                    uint s1 = signs & 0xFu, s2 = (signs >> 4u) & 0xFu;
+                    uint w1 = (tab[T_G3XXS + i1] ^ smask_tab[s1]) + amask_tab[s1];
+                    uint w2 = (tab[T_G3XXS + i2] ^ smask_tab[s2]) + amask_tab[s2];
+                    uint ao = b * 64u + ib * 8u + 2u * l;
+                    dp += dotPacked4x8EXT(int(w1), act.a[ao]);
+                    dp += dotPacked4x8EXT(int(w2), act.a[ao + 1u]);
+                }
+                acc += db * asc.s[b * 8u + ib] * float(dp);
+            }
+        }
+    } else {               // IQ3_S: codes = 64 B indices; params = d + qh(8) + signs(32) + scales(4)
+        for (uint it = 0u; it < n_iter; ++it) {
+            uint b = it * 4u + lb;
+            if (b < pc.n_blocks) {
+                uint cb = cbase + b * CB;
+                uint pb = pbase + b * PB;
+                float d = h16_at(pb);
+                uint hi = ib >> 1u, hf = ib & 1u;
+                float db = d * float(1 + 2 * int((p8(pb + 42u + hi) >> (4u * hf)) & 0xFu));
+                uint qhb = p8(pb + 2u + 2u * hi + hf);
+                uint qo = 16u * hi + 8u * hf;
+                uint so = 8u * hi + 4u * hf;
+                int dp = 0;
+                for (uint l = 0u; l < 4u; ++l) {
+                    uint i1 = c8(cb + qo + 2u * l)      | ((qhb << (8u - 2u * l)) & 0x100u);
+                    uint i2 = c8(cb + qo + 2u * l + 1u) | ((qhb << (7u - 2u * l)) & 0x100u);
+                    uint signs = p8(pb + 10u + so + l);
+                    uint s1 = signs & 0xFu, s2 = (signs >> 4u) & 0xFu;
+                    uint w1 = (tab[T_G3S + i1] ^ smask_tab[s1]) + amask_tab[s1];
+                    uint w2 = (tab[T_G3S + i2] ^ smask_tab[s2]) + amask_tab[s2];
+                    uint ao = b * 64u + ib * 8u + 2u * l;
+                    dp += dotPacked4x8EXT(int(w1), act.a[ao]);
+                    dp += dotPacked4x8EXT(int(w2), act.a[ao + 1u]);
+                }
+                acc += db * asc.s[b * 8u + ib] * float(dp);
+            }
+        }
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) { outb.outv[row] = acc; }
+}
