@@ -56,11 +56,11 @@
 
 **Steps:**
 - [ ] `Config::from_gguf(&Meta)` with all hparams above; unknown arch → error naming it.
-- [ ] `BlockKind` enum { Gdn, Attn, Mtp }; `blocks()` → Vec<BlockKind> by `(i+1)%4` and `nextn` naming.
-- [ ] `TensorMap`: every expected tensor name per block kind with dims; validate against the GGUF:
+- [x] `BlockKind` enum { Gdn, Attn, Mtp }; `blocks()` → Vec<BlockKind> by `(i+1)%4` and `nextn` naming.
+- [x] `TensorMap`: every expected tensor name per block kind with dims; validate against the GGUF:
   866 tensors all accounted for, no orphans, no missing; error lists up to 5 offenders.
-- [ ] Test (no model needed): a small synthetic GGUF with 3 blocks (2 GDN + 1 attn) + nextn.
-- [ ] Test `#[ignore]` on the real model: 48 GDN, 16 attn, 1 MTP; all 866 mapped.
+- [x] Test (no model needed): a small synthetic GGUF with 3 blocks (2 GDN + 1 attn) + nextn.
+- [x] Test `#[ignore]` on the real model: 48 GDN, 16 attn, 1 MTP; all 866 mapped.
 
 ### Task 2: CPU forward — GDN block
 
