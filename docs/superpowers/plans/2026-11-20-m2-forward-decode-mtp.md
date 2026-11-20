@@ -69,13 +69,13 @@
 - Test: `crates/model/tests/gdn_block.rs`
 
 **Steps:**
-- [ ] `dequant_full(canonical, tensor_bytes) -> Vec<f32>` (reuse `quant::dequant_row`).
-- [ ] GDN forward per ggml: qkv/z projections (f32 matvec), beta/alpha/gate chain, conv state
+- [x] `dequant_full(canonical, tensor_bytes) -> Vec<f32>` (reuse `quant::dequant_row`).
+- [x] GDN forward per ggml: qkv/z projections (f32 matvec), beta/alpha/gate chain, conv state
   shift + conv1d + silu, L2-group-norm (eps, grouped over head_k_dim), deltarule exactly as
   `ggml_compute_forward_gated_delta_net_one_chunk` (scalar g path), gated RMSNorm, ssm_out.
-- [ ] Unit tests with hand-checkable sizes: deltarule on a 2×2 state with known decay,
+- [x] Unit tests with hand-checkable sizes: deltarule on a 2×2 state with known decay,
   beta, k, v verified by hand; conv1d on a known impulse; gate chain values.
-- [ ] Property test: state update with beta=0 leaves state·exp(g) and o = Sᵀq/√Sᵥ.
+- [x] Property test: state update with beta=0 leaves state·exp(g) and o = Sᵀq/√Sᵥ.
 
 ### Task 3: CPU forward — attention block + FFN + head
 
