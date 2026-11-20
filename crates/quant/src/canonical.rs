@@ -1,16 +1,26 @@
-//! Canonical block formats. These are *faithful relayouts* of the ggml formats:
-//! same values, split into a codes stream and a params stream. Nothing here
-//! re-quantizes.
+//! Canonical block formats: one per ggml block layout, as a *faithful relayout*.
+//! Same values, split into a codes stream and a params stream. Nothing here
+//! re-quantizes: merging two ggml types into one layout would change values.
 
 use gguf::GgufType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Canonical {
-    /// 4-bit codes + signed 16-entry table, 6-bit sub-scales, fp16 super-scale.
-    L4T,
-    Q4K, Q5K, Q6K,
-    Q3S, Q3X, Q2S, Q2K3K,
-    Q8, F16, F32,
+    F32, F16, Q8,
+    Q2K, Q3K, Q4K, Q5K, Q6K,
+    Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S,
+    Iq4Nl, Iq4Xs,
+}
+
+/// Which decoder/kernel shape a format needs. Kernels are written per family,
+/// not per ggml type, so a new model that uses a variant costs no new kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Scalar,
+    Q8,
+    KQuant,
+    IqGrid,
+    Table4,
 }
 
 impl Canonical {
@@ -18,51 +28,50 @@ impl Canonical {
         use Canonical::*;
         use GgufType as G;
         Some(match t {
-            G::Iq4Xs | G::Iq4Nl => L4T,
-            G::Q4K => Q4K,
-            G::Q5K => Q5K,
-            G::Q6K => Q6K,
-            G::Iq3S => Q3S,
-            G::Iq3Xxs => Q3X,
-            G::Iq2S | G::Iq2Xs => Q2S,
-            G::Q2K | G::Q3K => Q2K3K,
-            G::Q8_0 => Q8,
-            G::F16 => F16,
             G::F32 => F32,
+            G::F16 => F16,
+            G::Q8_0 => Q8,
+            G::Q2K => Q2K, G::Q3K => Q3K, G::Q4K => Q4K, G::Q5K => Q5K, G::Q6K => Q6K,
+            G::Iq2Xxs => Iq2Xxs, G::Iq2Xs => Iq2Xs, G::Iq2S => Iq2S,
+            G::Iq3Xxs => Iq3Xxs, G::Iq3S => Iq3S,
+            G::Iq4Nl => Iq4Nl, G::Iq4Xs => Iq4Xs,
             // Q4_0/Q4_1/Q5_0/Q5_1/Q8_1/Q8_K/IQ1_S are legal ggml types this
             // build does not decode; refusing beats guessing.
             _ => return None,
         })
     }
 
-    pub fn block_elems(self) -> u64 {
-        match self {
-            Canonical::F32 | Canonical::F16 => 1,
-            Canonical::L4T => 256,
-            _ => 256,
-        }
-    }
-
-    pub fn block_bytes(self) -> u64 {
+    pub fn family(self) -> Family {
         use Canonical::*;
         match self {
-            F32 => 4, F16 => 2,
-            L4T => 136,
-            Q4K => 144, Q5K => 176, Q6K => 210,
-            Q3S => 110, Q3X => 98, Q2S => 82,
-            Q2K3K => 84,
-            Q8 => 34,
+            F32 | F16 => Family::Scalar,
+            Q8 => Family::Q8,
+            Q2K | Q3K | Q4K | Q5K | Q6K => Family::KQuant,
+            Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S => Family::IqGrid,
+            Iq4Nl | Iq4Xs => Family::Table4,
         }
     }
 
-    /// True when several tensors of this format may be concatenated into one
-    /// dispatch (q|k|v, gate|up).
-    pub fn is_fusible(self) -> bool {
-        !matches!(self, Canonical::F32 | Canonical::F16)
+    /// Elements per block, and the ggml type whose layout this mirrors.
+    pub fn ggml(self) -> GgufType {
+        use Canonical::*;
+        use GgufType as G;
+        match self {
+            F32 => G::F32, F16 => G::F16, Q8 => G::Q8_0,
+            Q2K => G::Q2K, Q3K => G::Q3K, Q4K => G::Q4K, Q5K => G::Q5K, Q6K => G::Q6K,
+            Iq2Xxs => G::Iq2Xxs, Iq2Xs => G::Iq2Xs, Iq2S => G::Iq2S,
+            Iq3Xxs => G::Iq3Xxs, Iq3S => G::Iq3S,
+            Iq4Nl => G::Iq4Nl, Iq4Xs => G::Iq4Xs,
+        }
     }
+
+    pub fn block_elems(self) -> u64 { self.ggml().block_elems() }
+    pub fn block_bytes(self) -> u64 { self.ggml().block_bytes() }
+
+    pub fn name(self) -> &'static str { self.ggml().name() }
 }
 
-/// Bytes per ggml type across a whole model, largest first.
+/// Bytes per ggml type across a whole model.
 pub fn type_histogram(tensors: &[gguf::TensorInfo]) -> std::collections::BTreeMap<GgufType, u64> {
     let mut hist = std::collections::BTreeMap::new();
     for t in tensors {

@@ -125,21 +125,25 @@ qwen-engine/            (workspace, replaces the current single crate)
 
 ### Canonical layouts: layout changes, values never do
 
-Twelve ggml types collapse into nine canonical block formats, each a **faithful
-relayout** of its source — same values, split into a codes stream and a params
-stream, rows aligned for wide loads:
+**One canonical format per source block layout (15).** An earlier revision of
+this section merged similar types (IQ4_XS + IQ4_NL, IQ2_S + IQ2_XS, Q2_K + Q3_K);
+that is wrong and was corrected during implementation: their block layouts differ
+in bytes per block and in field packing, so one layout cannot hold both without
+changing values. Kernels are still written per *family*, so a new model using a
+variant costs no new kernel:
 
-| canonical | sources | rule |
+| family | canonical formats | block bytes / elems |
 |---|---|---|
-| `L4T` | IQ4_XS, IQ4_NL | 4-bit codes + 16-entry signed table, 6-bit sub-scales, fp16 d (136 B/256) |
-| `Q4K` | Q4_K | verbatim, incl. **per-32 min** and 6-bit scales |
-| `Q5K` | Q5_K | verbatim, incl. min + high bits |
-| `Q6K` | Q6_K | verbatim, incl. 16 per-16-group fp16 scales |
-| `Q3S` | IQ3_S | verbatim, grid + sign tables |
-| `Q3X` | IQ3_XXS | verbatim |
-| `Q2S` | IQ2_S, IQ2_XS | verbatim |
-| `Q2K3K` | Q2_K, Q3_K | verbatim |
-| `Q8`/`F16`/`F32` | Q8_0, f16, f32 | verbatim |
+| `Scalar` | `F32`, `F16` | 4/1, 2/1 |
+| `Q8` | `Q8` | 34/32 |
+| `KQuant` (6-bit scales **and mins**) | `Q2K` 84/256, `Q3K` 110/256, `Q4K` 144/256, `Q5K` 176/256, `Q6K` 210/256 | |
+| `IqGrid` (grid + sign tables) | `Iq2Xxs` 66/256, `Iq2Xs` 74/256, `Iq2S` 82/256, `Iq3Xxs` 98/256, `Iq3S` 110/256 | |
+| `Table4` (4-bit codes + 16-entry table) | `Iq4Nl` 18/32, `Iq4Xs` 136/256 | |
+
+Every decoder is verified **bit-exactly** against ggml itself: a C harness
+(`tools/ggml_fixtures/`) quantizes with ggml, dequantizes with ggml, and the Rust
+decoder must reproduce the same f32 bits. 13 fixtures are committed, so CI needs
+no C toolchain.
 
 Alignment: `align = max(4096, minImportedHostPointerAlignment, 128)` — the
 import requirement dominates the kernel requirement, and both go in the sidecar
