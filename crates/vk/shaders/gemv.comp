@@ -1,8 +1,7 @@
 #version 450
-// NOTE: do NOT use subgroupAdd for the final reduce here. The block loop has
-// divergent trip counts across lanes (b = lane; b < bpr; b += 32), and this
-// SIMD16 driver drops the second 16-lane pass's values from the reduce when it
-// follows that divergence. Shared memory is immune.
+// Reduce with butterfly shuffles, NOT subgroupAdd: after the divergent block
+// loop this SIMD16 driver drops the second 16-lane pass from subgroupAdd,
+// silently zeroing blocks 16+.
 // Decode-then-dot GEMV: one warp per output row, one lane per 256-weight block
 // (32 weights for Q8/IQ4_NL). Each lane decodes its block with exactly the
 // arithmetic the Rust reference uses, multiplies by the f32 activations, and the
@@ -11,9 +10,10 @@
 // FAMILY specialization constant selects the block layout at pipeline creation.
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
 
 layout(local_size_x = 256) in;
-shared float warp_acc[256];
 
 // FORMAT is the canonical id: 0 F32 1 F16 2 Q8 3 Q2K 4 Q3K 5 Q4K 6 Q5K 7 Q6K
 // 8 Iq2Xxs 9 Iq2Xs 10 Iq2S 11 Iq3Xxs 12 Iq3S 13 Iq4Nl 14 Iq4Xs
@@ -382,11 +382,8 @@ void main() {
             acc += dot_block(cb, pb, ab, be);
         }
     }
-    warp_acc[gl_LocalInvocationIndex] = acc;
-    barrier();
-    if (lane == 0u && row_ok) {
-        float t = 0.0;
-        for (uint i = warp * 32u; i < warp * 32u + 32u; ++i) { t += warp_acc[i]; }
-        o.outv[row] = t;
-    }
+    // butterfly reduce: pure data shuffles, every lane executes every step
+    // (subgroupAdd after the divergent b-loop loses lanes 16+ on this driver)
+    for (uint off = 16u; off > 0u; off >>= 1u) { acc += subgroupShuffleXor(acc, off); }
+    if (lane == 0u && row_ok) { o.outv[row] = acc; }
 }
