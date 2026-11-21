@@ -15,6 +15,7 @@ use vk::{Buf, Gpu, Pipe};
 
 const GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv"));
 const L4T_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_l4t.spv"));
+const IQ3_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_iq3.spv"));
 
 /// (FORMAT id, codes bytes per block, params bytes per block, weights per block)
 pub fn layout(c: Canonical) -> Option<(u32, u32, u32, u32)> {
@@ -320,6 +321,86 @@ pub struct MatvecMeta {
     pub push: Vec<u8>,
     pub groups: u32,
     pub keep: Vec<Buf>,
+}
+
+/// Route a matvec to its best kernel: the dp4a kernels for IQ4_XS / IQ3_S /
+/// IQ3_XXS (given int8-quantized activations), the generic f32 kernel
+/// otherwise. `x` is always bound (the f32 path reads it; the dp4a paths
+/// bind it as a dummy), `q8`/`sa` are the QUANT-op outputs for this role.
+pub fn matvec_auto(
+    gpu: &Gpu,
+    sc: &Sidecar,
+    plan: &Plan,
+    x: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<(Pipe, MatvecMeta)> {
+    let e = sc
+        .tensor(&plan.name)
+        .ok_or_else(|| anyhow!("no tensor {} in sidecar", plan.name))?
+        .clone();
+    let codes = gpu.alloc(e.codes_len)?;
+    gpu.write_buf(&codes, sc.codes(&e))?;
+    let params = if e.params_len > 0 {
+        let b = gpu.alloc(e.params_len)?;
+        gpu.write_buf(&b, sc.params(&e))?;
+        b
+    } else {
+        gpu.alloc(4)?
+    };
+    let tab = {
+        let tv = tables_u32();
+        let b = gpu.alloc(tv.len() as u64 * 4)?;
+        gpu.write_buf(&b, bytemuck::cast_slice(&tv))?;
+        b
+    };
+    let k = plan.weights_per_row;
+    let (pipe, push) = match plan.canonical {
+        Canonical::Iq4Xs if k % 1024 == 0 => {
+            let p = gpu.new_pipe(L4T_SPV, &[&codes, &params, q8, sa, out], 8, 256, &[])?;
+            let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
+            (p, bytemuck::bytes_of(&pc).to_vec())
+        }
+        Canonical::Iq3Xxs | Canonical::Iq3S => {
+            let fmt: u32 = if plan.canonical == Canonical::Iq3S { 19 } else { 18 };
+            let p = gpu.new_pipe(
+                IQ3_SPV,
+                &[&codes, &params, q8, sa, out, &tab],
+                8,
+                256,
+                &[(0, fmt), (1, plan.cb), (2, plan.pb)],
+            )?;
+            let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
+            (p, bytemuck::bytes_of(&pc).to_vec())
+        }
+        _ => {
+            let d1 = gpu.alloc(4)?;
+            let d2 = gpu.alloc(4)?;
+            let p = gpu.new_pipe(
+                GEMV_SPV,
+                &[&codes, &params, x, out, &d1, &d2, &tab],
+                12,
+                256,
+                &[(0, plan.fmt), (1, plan.cb), (2, plan.pb)],
+            )?;
+            let pc = Pc {
+                n_rows: plan.rows,
+                blocks_per_row: k / plan.we,
+                weights_per_row: k,
+            };
+            (p, bytemuck::bytes_of(&pc).to_vec())
+        }
+    };
+    Ok((
+        pipe,
+        MatvecMeta {
+            name: plan.name.clone(),
+            push,
+            groups: plan.rows.div_ceil(8),
+            keep: vec![codes, params, tab],
+        },
+    ))
 }
 
 pub fn matvec_f32(

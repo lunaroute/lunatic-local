@@ -40,6 +40,7 @@ const uint CONV       = 10u;
 const uint HEAD_NORM  = 11u;
 const uint UNSPLIT    = 12u;
 const uint RMS_NORM_OUT = 13u;
+const uint QUANT       = 14u;
 
 shared float red[256];
 shared uint redi[256];
@@ -190,6 +191,27 @@ void main() {
             barrier();
         }
         if (t == 0u) { O[0] = float(redi[0]); }
+    } else if (pc.op == QUANT) {
+        // int8 activation quantization, one thread per 32-group, mirroring
+        // quant::quantize_acts: q = round(x * 127/amax), scale = amax/127.
+        // OUT = packed int8 (4 per u32 via float bits), V = per-32 scales.
+        uint g32 = gt;
+        uint off = g32 * 32u;
+        if (off + 32u <= pc.n) {
+            float amax = 0.0;
+            for (uint i = 0u; i < 32u; ++i) { amax = max(amax, abs(A[off + i])); }
+            float d = amax / 127.0;
+            float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+            for (uint j = 0u; j < 8u; ++j) {
+                uint packed = 0u;
+                for (uint i = 0u; i < 4u; ++i) {
+                    int q = int(round(A[off + 4u * j + i] * inv));
+                    packed |= (uint(q) & 0xFFu) << (8u * i);
+                }
+                O[g32 * 8u + j] = uintBitsToFloat(packed);
+            }
+            V[g32] = d;
+        }
     } else if (pc.op == CONV) {
         // A = new qkv row, B = conv state [3*cd], W = conv1d [cd][4]
         // channel-major, OUT = silu(conv). d_conv == 4 only (qwen35).

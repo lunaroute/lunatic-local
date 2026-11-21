@@ -35,12 +35,15 @@ pub struct GpuDecode {
     i_argmax: usize,   // [1]
     keep: Vec<Buf>,    // every buffer: weights, states, scratch, KV, h, out
     reset_idx: Vec<(usize, usize)>, // (keep index, floats) of per-sequence state
+    matvec_pipes: Vec<usize>,
     matvecs: Vec<kernels::MatvecMeta>, // keeps matvec buffers alive
     scale: f32,
     vocab: u32,
     ctx: u32,
     /// debug: run only the first N dispatches (None = full pass)
     pub debug_max_steps: Option<usize>,
+    /// debug: time only the matvec dispatches (garbage output, valid timing)
+    pub debug_only_matvecs: bool,
     role_idx: std::collections::HashMap<&'static str, (usize, usize)>, // (keep idx, floats)
 }
 
@@ -49,6 +52,7 @@ fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
     pipes.len() - 1
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn add_matvec(
     gpu: &Gpu,
@@ -59,10 +63,12 @@ fn add_matvec(
     metas: &mut Vec<kernels::MatvecMeta>,
     name: &str,
     x: usize,
+    xq: usize,
+    xsa: usize,
     out: usize,
 ) -> Result<()> {
     let plan = kernels::Resident::plan(sc, name)?;
-    let (pipe, meta) = matvec_f32(gpu, sc, &plan, &keep[x], &keep[out])?;
+    let (pipe, meta) = kernels::matvec_auto(gpu, sc, &plan, &keep[x], &keep[xq], &keep[xsa], &keep[out])?;
     mv_idx.insert(name.to_string(), push_pipe(pipes, pipe));
     metas.push(meta);
     Ok(())
@@ -95,6 +101,18 @@ impl GpuDecode {
             keep.push(b);
             Ok(keep.len() - 1)
         }
+        // per-role int8-quantized activations: the QUANT op packs A into
+        // OUT (4 int8/u32) and writes per-32 scales into V.
+        let q8_xn = alloc(&mut keep, gpu, e / 4 + 4)?;
+        let sa_xn = alloc(&mut keep, gpu, e / 32 + 4)?;
+        let q8_gdn = alloc(&mut keep, gpu, inner / 4 + 4)?;
+        let sa_gdn = alloc(&mut keep, gpu, inner / 32 + 4)?;
+        let q8_hnorm = alloc(&mut keep, gpu, e / 4 + 4)?;
+        let sa_hnorm = alloc(&mut keep, gpu, e / 32 + 4)?;
+        let q8_ffnmid = alloc(&mut keep, gpu, ffn / 4 + 4)?;
+        let sa_ffnmid = alloc(&mut keep, gpu, ffn / 32 + 4)?;
+        let q8_attn = alloc(&mut keep, gpu, nh * hd / 4 + 4)?;
+        let sa_attn = alloc(&mut keep, gpu, nh * hd / 32 + 4)?;
         macro_rules! b {
             ($i:expr) => {
                 &keep[$i as usize]
@@ -198,11 +216,11 @@ impl GpuDecode {
                 BlockKind::Gdn => {
                     let blk = gdn_seen;
                     gdn_seen += 1;
-                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_qkv.weight"), i_xn, i_qkv)?;
-                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_gate.weight"), i_xn, i_z)?;
-                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ssm_beta.weight"), i_xn, i_beta)?;
-                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ssm_alpha.weight"), i_xn, i_alpha)?;
-                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ssm_out.weight"), i_gdn, i_y)?;
+                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_qkv.weight"), i_xn, q8_xn, sa_xn, i_qkv)?;
+                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_gate.weight"), i_xn, q8_xn, sa_xn, i_z)?;
+                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ssm_beta.weight"), i_xn, q8_xn, sa_xn, i_beta)?;
+                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ssm_alpha.weight"), i_xn, q8_xn, sa_xn, i_alpha)?;
+                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ssm_out.weight"), i_gdn, q8_gdn, sa_gdn, i_y)?;
                     // ALPHA_BETA: A=alpha, B=beta, W=dt_bias, V=a, O=gb
                     let dtb = dequant_full(g, &format!("blk.{il}.ssm_dt.bias"))?;
                     let av = dequant_full(g, &format!("blk.{il}.ssm_a"))?;
@@ -240,10 +258,10 @@ impl GpuDecode {
                     gated_idx.insert(il, push_pipe(&mut pipes, p));
                 }
                 BlockKind::Attn => {
-                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_q.weight"), i_xn, i_qfull)?;
-                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_k.weight"), i_xn, i_k)?;
-                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_v.weight"), i_xn, i_v)?;
-                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_output.weight"), i_attn, i_y)?;
+                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_q.weight"), i_xn, q8_xn, sa_xn, i_qfull)?;
+                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_k.weight"), i_xn, q8_xn, sa_xn, i_k)?;
+                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_v.weight"), i_xn, q8_xn, sa_xn, i_v)?;
+                    add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.attn_output.weight"), i_attn, q8_attn, sa_attn, i_y)?;
                     let qn = dequant_full(g, &format!("blk.{il}.attn_q_norm.weight"))?;
                     let kn = dequant_full(g, &format!("blk.{il}.attn_k_norm.weight"))?;
                     let (iqw, ikw) = {
@@ -272,12 +290,12 @@ impl GpuDecode {
                 BlockKind::Mtp => {}
             }
             // FFN matvecs
-            add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ffn_gate.weight"), i_hnorm, i_gatef)?;
-            add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ffn_up.weight"), i_hnorm, i_upf)?;
-            add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ffn_down.weight"), i_gatef, i_y)?;
+            add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ffn_gate.weight"), i_hnorm, q8_hnorm, sa_hnorm, i_gatef)?;
+            add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ffn_up.weight"), i_hnorm, q8_hnorm, sa_hnorm, i_upf)?;
+            add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ffn_down.weight"), i_gatef, q8_ffnmid, sa_ffnmid, i_y)?;
         }
         // lm head
-        add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &"output.weight".to_string(), i_hnorm, i_logits)?;
+        add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &"output.weight".to_string(), i_hnorm, q8_hnorm, sa_hnorm, i_logits)?;
 
         // shared pipes
         let l2 = push_pipe(&mut pipes, Elem::new(gpu, b!(i_conv), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
@@ -298,6 +316,13 @@ impl GpuDecode {
         let out_norm = push_pipe(&mut pipes, Elem::new(gpu, b!(i_h), b!(i_y), b!(i_onw), b!(i_dummy), b!(i_hnorm))?.pipe);
         let argmax = push_pipe(&mut pipes, Elem::new(gpu, b!(i_logits), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
 
+        // QUANT pipes: A=role f32, W=dummy, V=sa, OUT=q8
+        let quant_xn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_xn), b!(i_y), b!(i_h), b!(sa_xn), b!(q8_xn))?.pipe);
+        let quant_gdn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gdn), b!(i_y), b!(i_h), b!(sa_gdn), b!(q8_gdn))?.pipe);
+        let quant_hnorm = push_pipe(&mut pipes, Elem::new(gpu, b!(i_hnorm), b!(i_y), b!(i_h), b!(sa_hnorm), b!(q8_hnorm))?.pipe);
+        let quant_ffnmid = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gatef), b!(i_y), b!(i_h), b!(sa_ffnmid), b!(q8_ffnmid))?.pipe);
+        let quant_attn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_attn), b!(i_y), b!(i_h), b!(sa_attn), b!(q8_attn))?.pipe);
+
         // ---- schedule ----
         let eps = cfg.rms_eps;
         let rd = cfg.rope_dims;
@@ -310,6 +335,10 @@ impl GpuDecode {
         for il in 0..cfg.n_layer() {
             steps.push(Step::Fixed(
                 rms_idx[&il], push(elementwise::RMS_NORM_OUT, e as u32, eps, 0.0, 0, 0, 0), 1,
+            ));
+            steps.push(Step::Fixed(
+                quant_xn, push(elementwise::QUANT, e as u32, 0.0, 0.0, 0, 0, 0),
+                elementwise::Elem::groups(elementwise::QUANT, e as u32, 0),
             ));
             match cfg.block_kind(il) {
                 BlockKind::Gdn => {
@@ -355,6 +384,10 @@ impl GpuDecode {
                         push(elementwise::GATED_NORM, 0, eps, 0.0, hv as u32, sk as u32, 0),
                         hv as u32,
                     ));
+                    steps.push(Step::Fixed(
+                        quant_gdn, push(elementwise::QUANT, inner as u32, 0.0, 0.0, 0, 0, 0),
+                        elementwise::Elem::groups(elementwise::QUANT, inner as u32, 0),
+                    ));
                     let name = format!("blk.{il}.ssm_out.weight");
                     let mi = matvecs.iter().position(|m| m.name == name).unwrap();
                     steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
@@ -391,6 +424,10 @@ impl GpuDecode {
                         push(elementwise::SIGMUL, (nh * hd) as u32, 0.0, 0.0, 0, 0, (nh * hd) as u32),
                         (nh * hd).div_ceil(256) as u32,
                     ));
+                    steps.push(Step::Fixed(
+                        quant_attn, push(elementwise::QUANT, (nh * hd) as u32, 0.0, 0.0, 0, 0, 0),
+                        elementwise::Elem::groups(elementwise::QUANT, (nh * hd) as u32, 0),
+                    ));
                     let name = format!("blk.{il}.attn_output.weight");
                     let mi = matvecs.iter().position(|m| m.name == name).unwrap();
                     steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
@@ -401,6 +438,10 @@ impl GpuDecode {
             steps.push(Step::Fixed(
                 post_idx[&il], push(elementwise::RMS_NORM_OUT, e as u32, eps, 0.0, 0, 0, 0), 1,
             ));
+            steps.push(Step::Fixed(
+                quant_hnorm, push(elementwise::QUANT, e as u32, 0.0, 0.0, 0, 0, 0),
+                elementwise::Elem::groups(elementwise::QUANT, e as u32, 0),
+            ));
             for name in [format!("blk.{il}.ffn_gate.weight"), format!("blk.{il}.ffn_up.weight")] {
                 let mi = matvecs.iter().position(|m| m.name == name).unwrap();
                 steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
@@ -409,6 +450,10 @@ impl GpuDecode {
                 silu_mul, push(elementwise::SILU_MUL, ffn as u32, 0.0, 0.0, 0, 0, 0),
                 ffn.div_ceil(256) as u32,
             ));
+            steps.push(Step::Fixed(
+                quant_ffnmid, push(elementwise::QUANT, ffn as u32, 0.0, 0.0, 0, 0, 0),
+                elementwise::Elem::groups(elementwise::QUANT, ffn as u32, 0),
+            ));
             let name = format!("blk.{il}.ffn_down.weight");
             let mi = matvecs.iter().position(|m| m.name == name).unwrap();
             steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
@@ -416,6 +461,10 @@ impl GpuDecode {
         }
         steps.push(Step::Fixed(
             out_norm, push(elementwise::RMS_NORM_OUT, e as u32, eps, 0.0, 0, 0, 0), 1,
+        ));
+        steps.push(Step::Fixed(
+            quant_hnorm, push(elementwise::QUANT, e as u32, 0.0, 0.0, 0, 0, 0),
+            elementwise::Elem::groups(elementwise::QUANT, e as u32, 0),
         ));
         let mi = matvecs.iter().position(|m| m.name == "output.weight").unwrap();
         steps.push(Step::Fixed(
@@ -432,12 +481,14 @@ impl GpuDecode {
             i_h,
             i_argmax,
             reset_idx,
+            matvec_pipes: mv_idx.values().copied().collect(),
             keep,
             matvecs,
             scale,
             vocab,
             ctx,
             debug_max_steps: None,
+            debug_only_matvecs: false,
             role_idx,
         })
     }
@@ -497,9 +548,15 @@ impl GpuDecode {
         for s in self.steps.iter().take(limit) {
             match s {
                 Step::Fixed(pi, push, groups) => {
+                    if self.debug_only_matvecs && !self.is_matvec_pipe(*pi) {
+                        continue;
+                    }
                     items.push((&self.pipes[*pi], push, *groups));
                 }
                 Step::Dyn(pi, groups, _) => {
+                    if self.debug_only_matvecs {
+                        continue;
+                    }
                     items.push((&self.pipes[*pi], &dyn_pushes[di], *groups));
                     di += 1;
                 }
@@ -552,6 +609,10 @@ impl GpuDecode {
             }
         }
         v
+    }
+
+    fn is_matvec_pipe(&self, pi: usize) -> bool {
+        self.matvec_pipes.contains(&pi)
     }
 
     fn is_elem_add(&self, _pipe: usize) -> bool {
