@@ -114,7 +114,7 @@ pub fn cpu_step(g: &Gguf, cfg: &Config, st: &mut DecodeState, token: u32) -> Res
     let mut kv_i = 0usize;
     let mut scratch: Vec<f32> = Vec::new();
 
-    for il in 0..n_layer {
+    for il in 0..n_layer as u32 {
         match cfg.block_kind(il) {
             BlockKind::Gdn => {
                 let w = GdnWeights::load(g, cfg, il)?;
@@ -150,6 +150,59 @@ pub fn cpu_step(g: &Gguf, cfg: &Config, st: &mut DecodeState, token: u32) -> Res
 
     st.pos += 1;
     Ok(logits)
+}
+
+/// The hidden state after all trunk blocks, before the final norm —
+/// the GPU parity checkpoint.
+pub fn cpu_hidden(g: &Gguf, cfg: &Config, st: &mut DecodeState, token: u32) -> Result<Vec<f32>> {
+    cpu_hidden_upto(g, cfg, st, token, cfg.n_layer() as usize)
+}
+
+pub fn cpu_hidden_upto(g: &Gguf, cfg: &Config, st: &mut DecodeState, token: u32, upto: usize) -> Result<Vec<f32>> {
+    let e = cfg.n_embd as usize;
+    let n_layer = upto;
+    let mut emb = vec![0f32; e];
+    {
+        let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").unwrap();
+        let bytes = g.tensor_bytes("token_embd.weight")?;
+        let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let blocks_per_row = e.div_ceil(be);
+        let start = token as usize * blocks_per_row;
+        for (i, src) in bytes[start * bb..(start + blocks_per_row) * bb]
+            .chunks_exact(bb)
+            .take(e.div_ceil(be))
+            .enumerate()
+        {
+            quant::dequant_block(canon, src, &mut emb[i * be..(i + 1) * be]);
+        }
+    }
+    let mut h = emb;
+    let mut gdn_i = 0usize;
+    let mut kv_i = 0usize;
+    for il in 0..n_layer as u32 {
+        match cfg.block_kind(il) {
+            BlockKind::Gdn => {
+                let w = crate::cpu::GdnWeights::load(g, cfg, il)?;
+                let out = crate::cpu::gdn_forward(cfg, &w, &mut st.gdn[gdn_i], &h)?;
+                for i in 0..e { h[i] += out[i]; }
+                gdn_i += 1;
+            }
+            BlockKind::Attn => {
+                let w = crate::cpu::AttnWeights::load(g, il)?;
+                let out = crate::cpu::attn_forward(cfg, &w, &mut st.kv[kv_i], &h, st.pos);
+                for i in 0..e { h[i] += out[i]; }
+                kv_i += 1;
+            }
+            BlockKind::Mtp => anyhow::bail!("mtp in trunk"),
+        }
+        let fw = crate::cpu::FfnWeights::load(g, il)?;
+        let out = crate::cpu::ffn_forward(cfg, &fw, &h);
+        for i in 0..e { h[i] += out[i]; }
+    }
+    st.pos += 1;
+    Ok(h)
 }
 
 /// Greedy argmax.

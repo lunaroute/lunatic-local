@@ -6,7 +6,11 @@ edition = "2021"
 [dependencies]
 gguf = { path = "../gguf" }
 quant = { path = "../quant" }
+kernels = { path = "../kernels" }
+sidecar = { path = "../sidecar" }
+vk = { path = "../vk" }
 anyhow = "1"
+bytemuck = "1"
 
 [dev-dependencies]
 tempfile = "3"

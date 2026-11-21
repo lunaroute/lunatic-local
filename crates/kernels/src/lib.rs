@@ -311,6 +311,65 @@ pub fn attn_pipe(
     gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores], 28, 256, &[])
 }
 
+/// A generic-f32 GEMV bound to caller-owned input/output buffers: the decode
+/// graph's matvec. `plan` supplies the shape; the fast dp4a paths are skipped
+/// until GPU-side act quantization exists. Keeps its codes/params/tab
+/// (and dummy q8/sa) buffers alive for the descriptor set's lifetime.
+pub struct MatvecMeta {
+    pub name: String,
+    pub push: Vec<u8>,
+    pub groups: u32,
+    pub keep: Vec<Buf>,
+}
+
+pub fn matvec_f32(
+    gpu: &Gpu,
+    sc: &Sidecar,
+    plan: &Plan,
+    x: &Buf,
+    out: &Buf,
+) -> Result<(Pipe, MatvecMeta)> {
+    let e = sc
+        .tensor(&plan.name)
+        .ok_or_else(|| anyhow!("no tensor {} in sidecar", plan.name))?
+        .clone();
+    let codes = gpu.alloc(e.codes_len)?;
+    gpu.write_buf(&codes, sc.codes(&e))?;
+    let params = if e.params_len > 0 {
+        let b = gpu.alloc(e.params_len)?;
+        gpu.write_buf(&b, sc.params(&e))?;
+        b
+    } else {
+        gpu.alloc(4)?
+    };
+    let tv = tables_u32();
+    let tab = gpu.alloc(tv.len() as u64 * 4)?;
+    gpu.write_buf(&tab, bytemuck::cast_slice(&tv))?;
+    let d1 = gpu.alloc(4)?;
+    let d2 = gpu.alloc(4)?;
+    let pipe = gpu.new_pipe(
+        GEMV_SPV,
+        &[&codes, &params, x, out, &d1, &d2, &tab],
+        12,
+        256,
+        &[(0, plan.fmt), (1, plan.cb), (2, plan.pb)],
+    )?;
+    let pc = Pc {
+        n_rows: plan.rows,
+        blocks_per_row: plan.weights_per_row / plan.we,
+        weights_per_row: plan.weights_per_row,
+    };
+    Ok((
+        pipe,
+        MatvecMeta {
+            name: plan.name.clone(),
+            push: bytemuck::bytes_of(&pc).to_vec(),
+            groups: plan.rows.div_ceil(8),
+            keep: vec![codes, params, tab, d1, d2],
+        },
+    ))
+}
+
 /// One pipeline per (q,k,v,gb,state,out) binding set; dispatch with
 /// groups = 48 (one workgroup per v-head).
 pub fn delta_pipe(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, gb: &Buf, state: &Buf, out: &Buf) -> Result<Pipe> {

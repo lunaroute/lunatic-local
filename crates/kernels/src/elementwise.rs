@@ -53,8 +53,8 @@ impl Elem {
     /// Workgroup count for an op.
     pub fn groups(op: u32, n: u32, a0: u32) -> u32 {
         match op {
-            SILU | SILU_MUL | ADD | SIGMUL | CONV => n.div_ceil(256),
-            RMS_NORM | ARGMAX => 1,
+            SILU | SILU_MUL | ADD | SIGMUL | CONV | UNSPLIT => n.div_ceil(256),
+            RMS_NORM | RMS_NORM_OUT | ARGMAX => 1,
             ALPHA_BETA => a0.div_ceil(256),
             GATED_NORM | L2_GROUP | ROPE => a0, // one workgroup per head/group
             _ => 1,

@@ -197,14 +197,15 @@ void main() {
         // registers hold the old values, no cross-thread hazard.
         uint cd = pc.n;
         uint dc = pc.a0;
+        uint sb = pc.a2; // per-block state offset: block * 3 * cd
         uint c = gt;
         if (c < cd) {
-            float t0 = B[c];
-            float t1 = B[cd + c];
-            float t2 = B[2u * cd + c];
-            B[c] = t1;
-            B[cd + c] = t2;
-            B[2u * cd + c] = A[c];
+            float t0 = B[sb + c];
+            float t1 = B[sb + cd + c];
+            float t2 = B[sb + 2u * cd + c];
+            B[sb + c] = t1;
+            B[sb + cd + c] = t2;
+            B[sb + 2u * cd + c] = A[c];
             float acc = W[c * dc + 0u] * t0 + W[c * dc + 1u] * t1
                       + W[c * dc + 2u] * t2 + W[c * dc + 3u] * A[c];
             O[c] = silu(acc);

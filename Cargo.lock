@@ -213,11 +213,15 @@ name = "model"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "gguf",
+ "kernels",
  "quant",
  "serde",
  "serde_json",
+ "sidecar",
  "tempfile",
+ "vk",
 ]
 
 [[package]]
@@ -260,6 +264,7 @@ dependencies = [
  "anyhow",
  "gguf",
  "kernels",
+ "model",
  "quant",
  "sidecar",
  "vk",
