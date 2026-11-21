@@ -80,3 +80,91 @@ fn kq_onehot_probe() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs the 27B model and its sidecar"]
+fn kq_batch_matches_sequential() {
+    let model = Path::new(MODEL);
+    let gpu = vk::Gpu::new().unwrap();
+    let g = gguf::Gguf::open(model).unwrap();
+    let sc_path = model.with_extension("qsc");
+    let sc = sidecar::Sidecar::open(&sc_path).unwrap();
+    let _ = g;
+    for name in [
+        "blk.1.attn_gate.weight", "output.weight", "blk.1.ffn_up.weight",
+        "blk.23.attn_v.weight", "blk.0.attn_gate.weight", "blk.1.attn_qkv.weight",
+        "blk.2.ssm_out.weight",
+    ] {
+        let Some(e) = sc.tensor(name) else { continue };
+        let k = (e.n_blocks * e.canonical.block_elems() / e.rows) as usize;
+        if !matches!(
+            e.canonical,
+            quant::Canonical::Q4K | quant::Canonical::Q5K | quant::Canonical::Q6K
+                | quant::Canonical::Q3K | quant::Canonical::Iq4Xs
+                | quant::Canonical::Iq3Xxs | quant::Canonical::Iq3S
+        ) {
+            continue;
+        }
+        let mut seed = 7u32;
+        let mut mk = || -> Vec<f32> {
+            (0..k)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((seed >> 8) as f32) / 16777216.0 * 4.0 - 2.0
+                })
+                .collect()
+        };
+        for m in [2usize, 4] {
+            let xs: Vec<Vec<f32>> = (0..m).map(|_| mk()).collect();
+            let batch = kernels::gemv_m(&gpu, &sc, name, &xs).unwrap();
+            let mut worst = 0f32;
+            for (mi, x) in xs.iter().enumerate() {
+                let one = kernels::gemv(&gpu, &sc, name, x).unwrap();
+                for (a, b) in batch[mi].iter().zip(&one) {
+                    worst = worst.max((a - b).abs());
+                }
+            }
+            println!("{name} m={m}: worst diff vs M=1 runs {worst:.2e}");
+            assert!(worst < 1e-5, "{name} m={m} diverges ({worst:.2e})");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the 27B model and its sidecar"]
+fn kq_batch_bandwidth() {
+    let model = Path::new(MODEL);
+    let gpu = vk::Gpu::new().unwrap();
+    let g = gguf::Gguf::open(model).unwrap();
+    let sc_path = model.with_extension("qsc");
+    let sc = sidecar::Sidecar::open(&sc_path).unwrap();
+    let _ = g;
+    // warm the GPU first
+    let name = "blk.0.attn_gate.weight";
+    let e = sc.tensor(name).unwrap().clone();
+    let k = (e.n_blocks * e.canonical.block_elems() / e.rows) as usize;
+    let x: Vec<f32> = vec![0.01; k];
+    for _ in 0..4 {
+        let _ = kernels::gemv(&gpu, &sc, name, &x).unwrap();
+    }
+    let iters = 30;
+    for (label, name) in [("IQ4_XS  6144x5120", "blk.0.attn_gate.weight"), ("Q5_K  248320x5120", "output.weight")] {
+        let e = sc.tensor(name).unwrap().clone();
+        let bytes = e.codes_len + e.params_len;
+        for m in [1usize, 2, 4] {
+            let xs: Vec<Vec<f32>> = (0..m).map(|_| x.clone()).collect();
+            // warm
+            let _ = kernels::gemv_m(&gpu, &sc, name, &xs).unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = kernels::gemv_m(&gpu, &sc, name, &xs).unwrap();
+            }
+            let per = t.elapsed().as_secs_f64() / iters as f64;
+            println!(
+                "{label} m={m}: {:.3} ms = {:.1} GB/s",
+                per * 1e3,
+                bytes as f64 / per / 1e9
+            );
+        }
+    }
+}

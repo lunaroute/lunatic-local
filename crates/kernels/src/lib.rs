@@ -239,6 +239,80 @@ impl Resident {
 }
 
 /// Convenience: plan, act, upload, run once, read back. Used by the parity tests.
+/// Batched KQ matvec for verify sweeps: M act vectors, one weight read,
+/// out[m][rows]. Only the KQ formats support M > 1.
+pub fn gemv_m(gpu: &Gpu, sc: &Sidecar, name: &str, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+    let m = xs.len() as u32;
+    let plan = Resident::plan(sc, name)?;
+    anyhow::ensure!(
+        matches!(
+            plan.canonical,
+            Canonical::Iq4Xs | Canonical::Iq3Xxs | Canonical::Iq3S
+                | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K
+        ) && m >= 1 && m <= 8,
+        "{name}: no batched path"
+    );
+    let e = sc.tensor(name).unwrap().clone();
+    let e = sc.tensor(name).unwrap().clone();
+    let k = plan.weights_per_row as usize;
+    // build [M][k] packed q8 + [M][k/32] scales
+    let mut q8 = vec![0u32; m as usize * k / 4];
+    let mut sa = vec![0f32; m as usize * k / 32];
+    let mut xf = vec![0f32; m as usize * k];
+    for (mi, x) in xs.iter().enumerate() {
+        let (q, sc_) = quant::quantize_acts(&x[..k]);
+        for (i, v) in q.iter().enumerate() {
+            q8[mi * k / 4 + i / 4] |= (*v as u8 as u32) << ((i % 4) * 8);
+        }
+        sa[mi * k / 32..(mi + 1) * k / 32].copy_from_slice(&sc_);
+        xf[mi * k..(mi + 1) * k].copy_from_slice(&x[..k]);
+    }
+    let codes = gpu.alloc(e.codes_len)?;
+    gpu.write_buf(&codes, sc.codes(&e))?;
+    let params = if e.params_len > 0 {
+        let b = gpu.alloc(e.params_len)?;
+        gpu.write_buf(&b, sc.params(&e))?;
+        b
+    } else {
+        gpu.alloc(4)?
+    };
+    let q8b = gpu.alloc(q8.len() as u64 * 4)?;
+    gpu.write_buf(&q8b, bytemuck::cast_slice(&q8))?;
+    let sab = gpu.alloc(sa.len() as u64 * 4)?;
+    gpu.write_buf(&sab, bytemuck::cast_slice(&sa))?;
+    let out = gpu.alloc(m as u64 * e.rows * 4)?;
+    let tab = {
+        let tv = tables_u32();
+        let b = gpu.alloc(tv.len() as u64 * 4)?;
+        gpu.write_buf(&b, bytemuck::cast_slice(&tv))?;
+        b
+    };
+    let specs: Vec<(u32, u32)> = match plan.canonical {
+        Canonical::Iq4Xs => vec![(0, m)],
+        Canonical::Iq3Xxs => vec![(0, 18), (1, plan.cb), (2, plan.pb), (3, m)],
+        Canonical::Iq3S => vec![(0, 19), (1, plan.cb), (2, plan.pb), (3, m)],
+        Canonical::Q3K => vec![(0, 3), (1, plan.cb), (2, plan.pb), (3, m)],
+        Canonical::Q4K => vec![(0, 5), (1, plan.cb), (2, plan.pb), (3, m)],
+        Canonical::Q5K => vec![(0, 6), (1, plan.cb), (2, plan.pb), (3, m)],
+        _ => vec![(0, 7), (1, plan.cb), (2, plan.pb), (3, m)],
+    };
+    let (spv, binds): (&[u8], Vec<&Buf>) = match plan.canonical {
+        Canonical::Iq4Xs => (L4T_SPV, vec![&codes, &params, &q8b, &sab, &out]),
+        Canonical::Iq3Xxs | Canonical::Iq3S => {
+            (IQ3_SPV, vec![&codes, &params, &q8b, &sab, &out, &tab])
+        }
+        _ => (KQ_SPV, vec![&codes, &params, &q8b, &sab, &out]),
+    };
+    let pipe = gpu.new_pipe(spv, &binds, 8, 256, &specs)?;
+    let pc = PcL4t { n_rows: plan.rows, n_blocks: (plan.weights_per_row / 256) as u32 };
+    gpu.run(&pipe, bytemuck::bytes_of(&pc), plan.rows.div_ceil(8), 1)?;
+    let mut all = vec![0f32; m as usize * e.rows as usize];
+    gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut all))?;
+    Ok((0..m as usize)
+        .map(|mi| all[mi * e.rows as usize..(mi + 1) * e.rows as usize].to_vec())
+        .collect())
+}
+
 pub fn gemv(gpu: &Gpu, sc: &Sidecar, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let plan = Resident::plan(sc, name)?;
     let act = Resident::make_act_k(gpu, plan.weights_per_row as usize, x)?;

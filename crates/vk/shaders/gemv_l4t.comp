@@ -19,6 +19,10 @@
 
 layout(local_size_x = 256) in;
 
+// tokens per sweep (verify): spec-const so the per-m accumulators unroll
+// into registers. M = 1 is the plain GEMV layout.
+layout(constant_id = 0) const uint M = 1;
+
 layout(binding = 0) readonly buffer Q { uint qs[]; } qsb;
 layout(binding = 1) readonly buffer W { uint sc[]; } scb;
 layout(binding = 2) readonly buffer A { int a[]; } act;
@@ -64,8 +68,11 @@ void main() {
     uint ib = lane % 8u;                 // sub-block within block
     uint lb = lane / 8u;                 // which of the 4 blocks in this iteration
     uint n_iter = pc.n_blocks / 4u;      // 4 blocks (1024 weights) per warp iteration
+    uint AB = pc.n_blocks * 64u;        // per-token act row stride (u32s)
+    uint ABs = pc.n_blocks * 8u;        // per-token scale row stride
 
-    float acc = 0.0;
+    float acc[M];
+    for (uint m0 = 0u; m0 < M; ++m0) { acc[m0] = 0.0; }
     uint qrow = row * pc.n_blocks * 32u;     // u32 units
     uint srow = row * pc.n_blocks * 2u;      // u32 units for scales
 
@@ -81,33 +88,40 @@ void main() {
         uint ls = ls_low | ((((u0 >> 16u) >> (2u * ib)) & 3u) << 4u);
         float dl = unpackHalf2x16(u0).x * (float(ls) - 32.0);
 
-        // 32 int8 activations for this sub-block (natural order):
-        // au0..au3 = acts 0..15, au4..au7 = acts 16..31
-        uint aoff = (blk * 8u + ib) * 8u;
-        uint au0 = uint(act.a[aoff + 0u]);
-        uint au1 = uint(act.a[aoff + 1u]);
-        uint au2 = uint(act.a[aoff + 2u]);
-        uint au3 = uint(act.a[aoff + 3u]);
-        uint au4 = uint(act.a[aoff + 4u]);
-        uint au5 = uint(act.a[aoff + 5u]);
-        uint au6 = uint(act.a[aoff + 6u]);
-        uint au7 = uint(act.a[aoff + 7u]);
+        // per token m: 32 int8 activations (natural order), same weights
+        for (uint m2 = 0u; m2 < M; ++m2) {
+            uint aoff = m2 * AB + (blk * 8u + ib) * 8u;
+            uint au0 = uint(act.a[aoff + 0u]);
+            uint au1 = uint(act.a[aoff + 1u]);
+            uint au2 = uint(act.a[aoff + 2u]);
+            uint au3 = uint(act.a[aoff + 3u]);
+            uint au4 = uint(act.a[aoff + 4u]);
+            uint au5 = uint(act.a[aoff + 5u]);
+            uint au6 = uint(act.a[aoff + 6u]);
+            uint au7 = uint(act.a[aoff + 7u]);
 
-        // low nibbles of byte k hold weight k, high nibbles hold weight k+16
-        int dp = 0;
-        dp += dotPacked4x8EXT(int(expand4(w.x)),          int(au0));
-        dp += dotPacked4x8EXT(int(expand4(w.x >> 4u)),    int(au4));
-        dp += dotPacked4x8EXT(int(expand4(w.y)),          int(au1));
-        dp += dotPacked4x8EXT(int(expand4(w.y >> 4u)),    int(au5));
-        dp += dotPacked4x8EXT(int(expand4(w.z)),          int(au2));
-        dp += dotPacked4x8EXT(int(expand4(w.z >> 4u)),    int(au6));
-        dp += dotPacked4x8EXT(int(expand4(w.w)),          int(au3));
-        dp += dotPacked4x8EXT(int(expand4(w.w >> 4u)),    int(au7));
+            // low nibbles of byte k hold weight k, high nibbles hold weight k+16
+            int dp = 0;
+            dp += dotPacked4x8EXT(int(expand4(w.x)),          int(au0));
+            dp += dotPacked4x8EXT(int(expand4(w.x >> 4u)),    int(au4));
+            dp += dotPacked4x8EXT(int(expand4(w.y)),          int(au1));
+            dp += dotPacked4x8EXT(int(expand4(w.y >> 4u)),    int(au5));
+            dp += dotPacked4x8EXT(int(expand4(w.z)),          int(au2));
+            dp += dotPacked4x8EXT(int(expand4(w.z >> 4u)),    int(au6));
+            dp += dotPacked4x8EXT(int(expand4(w.w)),          int(au3));
+            dp += dotPacked4x8EXT(int(expand4(w.w >> 4u)),    int(au7));
 
-        float sa = asc.s[blk * 8u + ib];
-        acc += dl * sa * float(dp);
+            float sa = asc.s[m2 * ABs + blk * 8u + ib];
+            acc[m2] += dl * sa * float(dp);
+        }
     }
 
-    acc = subgroupAdd(acc);
-    if (lane == 0u) { outb.outv[row] = acc; }
+    for (uint m2 = 0u; m2 < M; ++m2) {
+        acc[m2] = subgroupAdd(acc[m2]);
+    }
+    if (lane == 0u) {
+        for (uint m2 = 0u; m2 < M; ++m2) {
+            outb.outv[m2 * pc.n_rows + row] = acc[m2];
+        }
+    }
 }

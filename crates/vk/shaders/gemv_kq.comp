@@ -9,8 +9,10 @@
 // sum(a8) per 32-act group comes from dp4a against a packed 1,1,1,1 — no
 // extra QUANT output needed.
 //
-// Bindings: 0 codes, 1 params, 2 int8 acts, 3 act scales, 4 out.
-// Push: {n_rows, n_blocks}. FORMAT spec: 5 = Q4_K, 7 = Q6_K; CB/PB spec.
+// Bindings: 0 codes, 1 params, 2 int8 acts [M][k], 3 act scales [M][k/32],
+// 4 out [M][rows]. Push: {n_rows, n_blocks}. FORMAT spec: 3 = Q3_K,
+// 5 = Q4_K, 6 = Q5_K, 7 = Q6_K; CB/PB/M spec consts. M tokens share one
+// weight sweep: the M loop is spec-const so accumulators stay in registers.
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -20,6 +22,7 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint FORMAT = 5;
 layout(constant_id = 1) const uint CB = 128;   // codes bytes per block
 layout(constant_id = 2) const uint PB = 16;     // params bytes per block
+layout(constant_id = 3) const uint M = 1;       // tokens per sweep (verify)
 
 layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -61,20 +64,27 @@ void main() {
     uint lb = lane / 8u;   // block within this warp iteration
     uint cbase = row * pc.n_blocks * CB;
     uint pbase = row * pc.n_blocks * PB;
-    float acc = 0.0;
+    // per-token act row strides (u32s and scale slots)
+    uint AB = pc.n_blocks * 64u;
+    uint ABs = pc.n_blocks * 8u;
+    float acc[M];
+    for (uint m0 = 0u; m0 < M; ++m0) { acc[m0] = 0.0; }
 
     for (uint it = 0u; it < (pc.n_blocks + 3u) / 4u; ++it) {
         uint b = it * 4u + lb;
         if (b < pc.n_blocks) {
             uint cb = cbase + b * CB;
             uint pb = pbase + b * PB;
-            // this sub-block's 32 acts: u32s [ao .. ao+8)
+            // this sub-block's 32 acts: u32s [ao .. ao+8), per token m
             uint ao = (b * 256u + ib * 32u) / 4u;
-            // this group's act scale (per-32) and int act sum
-            float sag = asc.s[b * 8u + ib];
-            int asum = 0;
-            for (uint j = 0u; j < 8u; ++j) {
-                asum += dotPacked4x8EXT(act.a[ao + j], int(ONES));
+            float sag[M];
+            int asum[M];
+            for (uint m = 0u; m < M; ++m) {
+                sag[m] = asc.s[m * ABs + b * 8u + ib];
+                asum[m] = 0;
+                for (uint j = 0u; j < 8u; ++j) {
+                    asum[m] += dotPacked4x8EXT(act.a[m * AB + ao + j], int(ONES));
+                }
             }
             if (FORMAT == 5u) {
                 // Q4_K: qs bytes [32*pair .. +32); nibble = lo for even ib,
@@ -87,12 +97,17 @@ void main() {
                 float m = float(mn);
                 uint qbase = cb + (ib / 2u) * 32u;
                 uint sh = (ib & 1u) * 4u;
-                int dot = 0;
+                int dot[M];
+                for (uint m2 = 0u; m2 < M; ++m2) { dot[m2] = 0; }
                 for (uint j = 0u; j < 8u; ++j) {
                     uint w4 = (c.codes[(qbase / 4u) + j] >> sh) & 0x0F0F0F0Fu;
-                    dot += dotPacked4x8EXT(int(w4), act.a[ao + j]);
+                    for (uint m2 = 0u; m2 < M; ++m2) {
+                        dot[m2] += dotPacked4x8EXT(int(w4), act.a[m2 * AB + ao + j]);
+                    }
                 }
-                acc += sag * (d * ls * float(dot) - dmin * m * float(asum));
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    acc[m2] += sag[m2] * (d * ls * float(dot[m2]) - dmin * m * float(asum[m2]));
+                }
             } else if (FORMAT == 6u) {
                 // Q5_K: codes = qh(32) then qs(128); params = d, dmin,
                 // 12-byte k4 scales. Sub-block ib: nibble = qs byte w
@@ -105,16 +120,21 @@ void main() {
                 float m = float(mn);
                 uint sh = (ib & 1u) * 4u;
                 uint qbase = cb + 32u + (ib / 2u) * 32u;
-                int dotn = 0;
-                int dotb = 0;
+                int dotn[M];
+                int dotb[M];
+                for (uint m2 = 0u; m2 < M; ++m2) { dotn[m2] = 0; dotb[m2] = 0; }
                 for (uint j = 0u; j < 8u; ++j) {
                     uint w4 = (c.codes[(qbase / 4u) + j] >> sh) & 0x0F0F0F0Fu;
                     uint b4 = (c.codes[(cb / 4u) + j] >> ib) & 0x01010101u;
-                    dotn += dotPacked4x8EXT(int(w4), act.a[ao + j]);
-                    dotb += dotPacked4x8EXT(int(b4), act.a[ao + j]);
+                    for (uint m2 = 0u; m2 < M; ++m2) {
+                        dotn[m2] += dotPacked4x8EXT(int(w4), act.a[m2 * AB + ao + j]);
+                        dotb[m2] += dotPacked4x8EXT(int(b4), act.a[m2 * AB + ao + j]);
+                    }
                 }
-                acc += sag * (d * ls * (float(dotn) + 16.0 * float(dotb))
-                              - dmin * m * float(asum));
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    acc[m2] += sag[m2] * (d * ls * (float(dotn[m2]) + 16.0 * float(dotb[m2]))
+                                          - dmin * m * float(asum[m2]));
+                }
             } else if (FORMAT == 3u) {
                 // Q3_K: codes = hmask(32) then qs(64); params = 12 packed
                 // scale bytes + fp16 d. Sixteen 16-weight scale groups per
@@ -146,10 +166,14 @@ void main() {
                         : (g0 < 12u) ? d * (pi8f((x2 >> (8u * (g0 % 4u))) & 0xFFu) - 32.0)
                                      : d * (pi8f((x3 >> (8u * (g0 % 4u))) & 0xFFu) - 32.0);
                 }
-                int d20 = 0; int d2h = 0; int db0 = 0; int dbh = 0;
-                int as0 = 0; int ash = 0;
+                int d20[M]; int d2h[M]; int db0[M]; int dbh[M];
+                int as0[M]; int ash[M];
                 uint sh0 = 2u * ((g0 % 8u) / 2u);
                 uint shh = 2u * ((g1 % 8u) / 2u);
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    d20[m2] = 0; d2h[m2] = 0; db0[m2] = 0; dbh[m2] = 0;
+                    as0[m2] = 0; ash[m2] = 0;
+                }
                 for (uint j = 0u; j < 4u; ++j) {
                     // four bit-pairs share each qs byte: u32 = 8 + 8*(g/8) + 4*(g%2) + j
                     uint q0 = (c.codes[(cb / 4u) + 8u + 8u * (g0 / 8u) + 4u * (g0 % 2u) + j] >> sh0) & 0x03030303u;
@@ -157,15 +181,20 @@ void main() {
                     // hmask bit = global pair index g/2 (m never resets in the oracle)
                     uint h0 = (c.codes[(cb / 4u) + 4u * (g0 % 2u) + j] >> (g0 / 2u)) & 0x01010101u;
                     uint hh = (c.codes[(cb / 4u) + 4u * (g1 % 2u) + j] >> (g1 / 2u)) & 0x01010101u;
-                    d20 += dotPacked4x8EXT(int(q0), act.a[ao + j]);
-                    d2h += dotPacked4x8EXT(int(qh), act.a[ao + 4u + j]);
-                    db0 += dotPacked4x8EXT(int(h0), act.a[ao + j]);
-                    dbh += dotPacked4x8EXT(int(hh), act.a[ao + 4u + j]);
-                    as0 += dotPacked4x8EXT(act.a[ao + j], int(ONES));
-                    ash += dotPacked4x8EXT(act.a[ao + 4u + j], int(ONES));
+                    for (uint m2 = 0u; m2 < M; ++m2) {
+                        uint am = m2 * AB + ao;
+                        d20[m2] += dotPacked4x8EXT(int(q0), act.a[am + j]);
+                        d2h[m2] += dotPacked4x8EXT(int(qh), act.a[am + 4u + j]);
+                        db0[m2] += dotPacked4x8EXT(int(h0), act.a[am + j]);
+                        dbh[m2] += dotPacked4x8EXT(int(hh), act.a[am + 4u + j]);
+                        as0[m2] += dotPacked4x8EXT(act.a[am + j], int(ONES));
+                        ash[m2] += dotPacked4x8EXT(act.a[am + 4u + j], int(ONES));
+                    }
                 }
-                acc += sag * dl0 * (float(d20) - 4.0 * float(as0) + 4.0 * float(db0));
-                acc += sag * dl1 * (float(d2h) - 4.0 * float(ash) + 4.0 * float(dbh));
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    acc[m2] += sag[m2] * dl0 * (float(d20[m2]) - 4.0 * float(as0[m2]) + 4.0 * float(db0[m2]));
+                    acc[m2] += sag[m2] * dl1 * (float(d2h[m2]) - 4.0 * float(ash[m2]) + 4.0 * float(dbh[m2]));
+                }
             } else {
                 // Q6_K: codes = ql(128) then qs(64); 16 signed int8 scales
                 // then fp16 d in params. Sub-block ib covers block positions
@@ -183,8 +212,13 @@ void main() {
                 uint bsh = 2u * r;
                 float s0 = pi8f(p8(so + 2u * r));
                 float s1 = pi8f(p8(so + 2u * r + 1u));
-                int dot0 = 0;
-                int dot1 = 0;
+                int dot0[M];
+                int dot1[M];
+                int ah0[M];
+                int ah1[M];
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    dot0[m2] = 0; dot1[m2] = 0; ah0[m2] = 0; ah1[m2] = 0;
+                }
                 for (uint j = 0u; j < 4u; ++j) {
                     uint qlw0 = c.codes[(qlo / 4u) + j];
                     uint qlw1 = c.codes[(qlo / 4u) + 4u + j];
@@ -194,19 +228,27 @@ void main() {
                     uint qhw1 = c.codes[(qho / 4u) + 4u + j];
                     uint w0 = ((qlw0 >> sh) & 0x0F0F0F0Fu) | (((qhw0 >> bsh) & 0x03030303u) << 4u);
                     uint w1 = ((qlw1 >> sh) & 0x0F0F0F0Fu) | (((qhw1 >> bsh) & 0x03030303u) << 4u);
-                    dot0 += dotPacked4x8EXT(int(w0), act.a[ao + j]);
-                    dot1 += dotPacked4x8EXT(int(w1), act.a[ao + 4u + j]);
+                    for (uint m2 = 0u; m2 < M; ++m2) {
+                        uint am = m2 * AB + ao;
+                        dot0[m2] += dotPacked4x8EXT(int(w0), act.a[am + j]);
+                        dot1[m2] += dotPacked4x8EXT(int(w1), act.a[am + 4u + j]);
+                        ah0[m2] += dotPacked4x8EXT(act.a[am + j], int(ONES));
+                        ah1[m2] += dotPacked4x8EXT(act.a[am + 4u + j], int(ONES));
+                    }
                 }
-                int a0 = 0, a1 = 0;
-                for (uint j = 0u; j < 4u; ++j) {
-                    a0 += dotPacked4x8EXT(act.a[ao + j], int(ONES));
-                    a1 += dotPacked4x8EXT(act.a[ao + 4u + j], int(ONES));
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    acc[m2] += sag[m2] * d * s0 * (float(dot0[m2]) - 32.0 * float(ah0[m2]));
+                    acc[m2] += sag[m2] * d * s1 * (float(dot1[m2]) - 32.0 * float(ah1[m2]));
                 }
-                acc += sag * d * s0 * (float(dot0) - 32.0 * float(a0));
-                acc += sag * d * s1 * (float(dot1) - 32.0 * float(a1));
             }
         }
     }
-    acc = subgroupAdd(acc);
-    if (lane == 0u) { o.outv[row] = acc; }
+    for (uint m2 = 0u; m2 < M; ++m2) {
+        acc[m2] = subgroupAdd(acc[m2]);
+    }
+    if (lane == 0u) {
+        for (uint m2 = 0u; m2 < M; ++m2) {
+            o.outv[m2 * pc.n_rows + row] = acc[m2];
+        }
+    }
 }

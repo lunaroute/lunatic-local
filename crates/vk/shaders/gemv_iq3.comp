@@ -24,6 +24,7 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint FORMAT = 18;
 layout(constant_id = 1) const uint CB = 96;    // codes bytes per block
 layout(constant_id = 2) const uint PB = 2;     // params bytes per block
+layout(constant_id = 3) const uint M = 1;      // tokens per sweep (verify)
 
 layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -72,7 +73,10 @@ void main() {
     uint ib = lane % 8u;    // 32-weight group within the block
     uint lb = lane / 8u;    // which of the 4 blocks in this iteration
     uint n_iter = (pc.n_blocks + 3u) / 4u;
-    float acc = 0.0;
+    uint AB = pc.n_blocks * 64u;
+    uint ABs = pc.n_blocks * 8u;
+    float acc[M];
+    for (uint m0 = 0u; m0 < M; ++m0) { acc[m0] = 0.0; }
 
     uint cbase = row * pc.n_blocks * CB;
     uint pbase = row * pc.n_blocks * PB;
@@ -85,19 +89,21 @@ void main() {
                 float d = h16_at(pbase + b * PB);
                 uint aux = c.codes[(cb + 64u + 4u * ib) >> 2];
                 float db = d * (0.5 + float(aux >> 28u)) * 0.5;
-                int dp = 0;
-                for (uint l = 0u; l < 4u; ++l) {
-                    uint signs = tab[T_KSIGNS + ((aux >> (7u * l)) & 127u)];
-                    uint i1 = c8(cb + 8u * ib + 2u * l);
-                    uint i2 = c8(cb + 8u * ib + 2u * l + 1u);
-                    uint s1 = signs & 0xFu, s2 = (signs >> 4u) & 0xFu;
-                    uint w1 = (tab[T_G3XXS + i1] ^ smask_tab[s1]) + amask_tab[s1];
-                    uint w2 = (tab[T_G3XXS + i2] ^ smask_tab[s2]) + amask_tab[s2];
-                    uint ao = b * 64u + ib * 8u + 2u * l;
-                    dp += dotPacked4x8EXT(int(w1), act.a[ao]);
-                    dp += dotPacked4x8EXT(int(w2), act.a[ao + 1u]);
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    int dp = 0;
+                    for (uint l = 0u; l < 4u; ++l) {
+                        uint signs = tab[T_KSIGNS + ((aux >> (7u * l)) & 127u)];
+                        uint i1 = c8(cb + 8u * ib + 2u * l);
+                        uint i2 = c8(cb + 8u * ib + 2u * l + 1u);
+                        uint s1 = signs & 0xFu, s2 = (signs >> 4u) & 0xFu;
+                        uint w1 = (tab[T_G3XXS + i1] ^ smask_tab[s1]) + amask_tab[s1];
+                        uint w2 = (tab[T_G3XXS + i2] ^ smask_tab[s2]) + amask_tab[s2];
+                        uint ao = m2 * AB + b * 64u + ib * 8u + 2u * l;
+                        dp += dotPacked4x8EXT(int(w1), act.a[ao]);
+                        dp += dotPacked4x8EXT(int(w2), act.a[ao + 1u]);
+                    }
+                    acc[m2] += db * asc.s[m2 * ABs + b * 8u + ib] * float(dp);
                 }
-                acc += db * asc.s[b * 8u + ib] * float(dp);
             }
         }
     } else {               // IQ3_S: codes = 64 B indices; params = d + qh(8) + signs(32) + scales(4)
@@ -112,23 +118,31 @@ void main() {
                 uint qhb = p8(pb + 2u + 2u * hi + hf);
                 uint qo = 16u * hi + 8u * hf;
                 uint so = 8u * hi + 4u * hf;
-                int dp = 0;
-                for (uint l = 0u; l < 4u; ++l) {
-                    uint i1 = c8(cb + qo + 2u * l)      | ((qhb << (8u - 2u * l)) & 0x100u);
-                    uint i2 = c8(cb + qo + 2u * l + 1u) | ((qhb << (7u - 2u * l)) & 0x100u);
-                    uint signs = p8(pb + 10u + so + l);
-                    uint s1 = signs & 0xFu, s2 = (signs >> 4u) & 0xFu;
-                    uint w1 = (tab[T_G3S + i1] ^ smask_tab[s1]) + amask_tab[s1];
-                    uint w2 = (tab[T_G3S + i2] ^ smask_tab[s2]) + amask_tab[s2];
-                    uint ao = b * 64u + ib * 8u + 2u * l;
-                    dp += dotPacked4x8EXT(int(w1), act.a[ao]);
-                    dp += dotPacked4x8EXT(int(w2), act.a[ao + 1u]);
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    int dp = 0;
+                    for (uint l = 0u; l < 4u; ++l) {
+                        uint i1 = c8(cb + qo + 2u * l)      | ((qhb << (8u - 2u * l)) & 0x100u);
+                        uint i2 = c8(cb + qo + 2u * l + 1u) | ((qhb << (7u - 2u * l)) & 0x100u);
+                        uint signs = p8(pb + 10u + so + l);
+                        uint s1 = signs & 0xFu, s2 = (signs >> 4u) & 0xFu;
+                        uint w1 = (tab[T_G3S + i1] ^ smask_tab[s1]) + amask_tab[s1];
+                        uint w2 = (tab[T_G3S + i2] ^ smask_tab[s2]) + amask_tab[s2];
+                        uint ao = m2 * AB + b * 64u + ib * 8u + 2u * l;
+                        dp += dotPacked4x8EXT(int(w1), act.a[ao]);
+                        dp += dotPacked4x8EXT(int(w2), act.a[ao + 1u]);
+                    }
+                    acc[m2] += db * asc.s[m2 * ABs + b * 8u + ib] * float(dp);
                 }
-                acc += db * asc.s[b * 8u + ib] * float(dp);
             }
         }
     }
 
-    acc = subgroupAdd(acc);
-    if (lane == 0u) { outb.outv[row] = acc; }
+    for (uint m2 = 0u; m2 < M; ++m2) {
+        acc[m2] = subgroupAdd(acc[m2]);
+    }
+    if (lane == 0u) {
+        for (uint m2 = 0u; m2 < M; ++m2) {
+            outb.outv[m2 * pc.n_rows + row] = acc[m2];
+        }
+    }
 }
