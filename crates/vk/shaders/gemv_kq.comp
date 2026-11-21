@@ -1,0 +1,212 @@
+#version 450
+// K-quant dp4a GEMV: Q4_K and Q6_K with int8 activations, same warp shape
+// as gemv_l4t (lane l owns sub-block l%8 of block l/8 in a 4-block warp
+// iteration). Math ports the CPU oracle exactly:
+//   Q4_K: y = d*ls*nibble - dmin*m
+//          -> dot = d*ls*dp4a(raw_nibbles) - dmin*m*sum(a8)
+//   Q6_K: y = d*sc*((ql|qh<<4) - 32)
+//          -> dot = d*sc*(dp4a(raw) - 32*sum(a8)), per 16-weight scale half
+// sum(a8) per 32-act group comes from dp4a against a packed 1,1,1,1 — no
+// extra QUANT output needed.
+//
+// Bindings: 0 codes, 1 params, 2 int8 acts, 3 act scales, 4 out.
+// Push: {n_rows, n_blocks}. FORMAT spec: 5 = Q4_K, 7 = Q6_K; CB/PB spec.
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint FORMAT = 5;
+layout(constant_id = 1) const uint CB = 128;   // codes bytes per block
+layout(constant_id = 2) const uint PB = 16;     // params bytes per block
+
+layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
+layout(binding = 1) readonly buffer Pr { uint params[]; } p;
+layout(binding = 2) readonly buffer A  { int a[]; } act;
+layout(binding = 3) readonly buffer S  { float s[]; } asc;
+layout(binding = 4) writeonly buffer O  { float outv[]; } o;
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint n_blocks;   // k / 256
+} pc;
+
+uint p8(uint off) { return (p.params[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu; }
+// signed int8 view of a byte (Q6_K scales are signed)
+float pi8f(uint v) { return float(int(v) - (int(v & 0x80u) << 1)); }
+float h16_at(uint off) {
+    uint w = p.params[off >> 2];
+    return unpackHalf2x16(((off & 2u) == 0u) ? (w & 0xFFFFu) : (w >> 16u)).x;
+}
+// scale_min_k4 (Q4_K): 6-bit scale and min from the 12-byte params blob
+void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
+    if (j < 4u) { sc = p8(s + j) & 63u; mn = p8(s + j + 4u) & 63u; }
+    else {
+        sc = (p8(s + j + 4u) & 0xFu) | ((p8(s + j - 4u) >> 6u) << 4u);
+        mn = (p8(s + j + 4u) >> 4u) | ((p8(s + j) >> 6u) << 4u);
+    }
+}
+
+const uint ONES = 0x01010101u;
+
+void main() {
+    uint lane = gl_LocalInvocationIndex % 32u;
+    uint warp = gl_LocalInvocationIndex / 32u;
+    uint warps = gl_WorkGroupSize.x / 32u;
+    uint row = gl_WorkGroupID.x * warps + warp;
+    if (row >= pc.n_rows) { return; }
+
+    uint ib = lane % 8u;   // sub-block within the block
+    uint lb = lane / 8u;   // block within this warp iteration
+    uint cbase = row * pc.n_blocks * CB;
+    uint pbase = row * pc.n_blocks * PB;
+    float acc = 0.0;
+
+    for (uint it = 0u; it < (pc.n_blocks + 3u) / 4u; ++it) {
+        uint b = it * 4u + lb;
+        if (b < pc.n_blocks) {
+            uint cb = cbase + b * CB;
+            uint pb = pbase + b * PB;
+            // this sub-block's 32 acts: u32s [ao .. ao+8)
+            uint ao = (b * 256u + ib * 32u) / 4u;
+            // this group's act scale (per-32) and int act sum
+            float sag = asc.s[b * 8u + ib];
+            int asum = 0;
+            for (uint j = 0u; j < 8u; ++j) {
+                asum += dotPacked4x8EXT(act.a[ao + j], int(ONES));
+            }
+            if (FORMAT == 5u) {
+                // Q4_K: qs bytes [32*pair .. +32); nibble = lo for even ib,
+                // hi for odd ib. codes = 128 B of qs (u32s 0..32).
+                float d = h16_at(pb);
+                float dmin = h16_at(pb + 2u);
+                uint sc, mn;
+                scale_min_k4(ib, pb + 4u, sc, mn);
+                float ls = float(sc);
+                float m = float(mn);
+                uint qbase = cb + (ib / 2u) * 32u;
+                uint sh = (ib & 1u) * 4u;
+                int dot = 0;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint w4 = (c.codes[(qbase / 4u) + j] >> sh) & 0x0F0F0F0Fu;
+                    dot += dotPacked4x8EXT(int(w4), act.a[ao + j]);
+                }
+                acc += sag * (d * ls * float(dot) - dmin * m * float(asum));
+            } else if (FORMAT == 6u) {
+                // Q5_K: codes = qh(32) then qs(128); params = d, dmin,
+                // 12-byte k4 scales. Sub-block ib: nibble = qs byte w
+                // (lo/hi by ib&1) at 32*pair; qh bit = ib of qh byte w.
+                float d = h16_at(pb);
+                float dmin = h16_at(pb + 2u);
+                uint sc, mn;
+                scale_min_k4(ib, pb + 4u, sc, mn);
+                float ls = float(sc);
+                float m = float(mn);
+                uint sh = (ib & 1u) * 4u;
+                uint qbase = cb + 32u + (ib / 2u) * 32u;
+                int dotn = 0;
+                int dotb = 0;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint w4 = (c.codes[(qbase / 4u) + j] >> sh) & 0x0F0F0F0Fu;
+                    uint b4 = (c.codes[(cb / 4u) + j] >> ib) & 0x01010101u;
+                    dotn += dotPacked4x8EXT(int(w4), act.a[ao + j]);
+                    dotb += dotPacked4x8EXT(int(b4), act.a[ao + j]);
+                }
+                acc += sag * (d * ls * (float(dotn) + 16.0 * float(dotb))
+                              - dmin * m * float(asum));
+            } else if (FORMAT == 3u) {
+                // Q3_K: codes = hmask(32) then qs(64); params = 12 packed
+                // scale bytes + fp16 d. Sixteen 16-weight scale groups per
+                // block; group g: qs 2-bit values (shift 2*(g%4)), hmask bit
+                // g%8, dl = d*(s8(scales[g]) - 32), q = raw2 - 4 + 4*b.
+                float d = h16_at(pb + 12u);
+                // assemble the 12 scale bytes as 3 little-endian u32s
+                uint a0 = p8(pb) | (p8(pb + 1u) << 8u) | (p8(pb + 2u) << 16u) | (p8(pb + 3u) << 24u);
+                uint a1 = p8(pb + 4u) | (p8(pb + 5u) << 8u) | (p8(pb + 6u) << 16u) | (p8(pb + 7u) << 24u);
+                uint tm = p8(pb + 8u) | (p8(pb + 9u) << 8u) | (p8(pb + 10u) << 16u) | (p8(pb + 11u) << 24u);
+                // the CPU oracle's aux dance: 16 int8 scales
+                uint x0 = (a0 & 0x0F0F0F0Fu) | ((tm & 0x03030303u) << 4u);
+                uint x1 = (a1 & 0x0F0F0F0Fu) | (((tm >> 2u) & 0x03030303u) << 4u);
+                uint x2 = ((a0 >> 4u) & 0x0F0F0F0Fu) | (((tm >> 4u) & 0x03030303u) << 4u);
+                uint x3 = ((a1 >> 4u) & 0x0F0F0F0Fu) | (((tm >> 6u) & 0x03030303u) << 4u);
+                uint g0 = ib * 2u;
+                uint g1 = ib * 2u + 1u;
+                // scale byte for group g lives in x[g/4], byte g%4
+                float dl0 = d * (pi8f((x0 >> (8u * (g0 % 4u))) & 0xFFu
+                    | ((g0 % 4u) > 3u ? 0u : 0u)) - 32.0); // g0/4 == 0 for g0 < 4
+                dl0 = d * (pi8f((x0 >> (8u * (g0 % 4u))) & 0xFFu) - 32.0);
+                float dl1;
+                if (g1 < 4u)      { dl1 = d * (pi8f((x0 >> (8u * (g1 % 4u))) & 0xFFu) - 32.0); }
+                else if (g1 < 8u) { dl1 = d * (pi8f((x1 >> (8u * (g1 % 4u))) & 0xFFu) - 32.0); }
+                else if (g1 < 12u){ dl1 = d * (pi8f((x2 >> (8u * (g1 % 4u))) & 0xFFu) - 32.0); }
+                else              { dl1 = d * (pi8f((x3 >> (8u * (g1 % 4u))) & 0xFFu) - 32.0); }
+                if (g0 >= 4u) {
+                    dl0 = (g0 < 8u)  ? d * (pi8f((x1 >> (8u * (g0 % 4u))) & 0xFFu) - 32.0)
+                        : (g0 < 12u) ? d * (pi8f((x2 >> (8u * (g0 % 4u))) & 0xFFu) - 32.0)
+                                     : d * (pi8f((x3 >> (8u * (g0 % 4u))) & 0xFFu) - 32.0);
+                }
+                int d20 = 0; int d2h = 0; int db0 = 0; int dbh = 0;
+                int as0 = 0; int ash = 0;
+                uint sh0 = 2u * ((g0 % 8u) / 2u);
+                uint shh = 2u * ((g1 % 8u) / 2u);
+                for (uint j = 0u; j < 4u; ++j) {
+                    // four bit-pairs share each qs byte: u32 = 8 + 8*(g/8) + 4*(g%2) + j
+                    uint q0 = (c.codes[(cb / 4u) + 8u + 8u * (g0 / 8u) + 4u * (g0 % 2u) + j] >> sh0) & 0x03030303u;
+                    uint qh = (c.codes[(cb / 4u) + 8u + 8u * (g1 / 8u) + 4u * (g1 % 2u) + j] >> shh) & 0x03030303u;
+                    // hmask bit = global pair index g/2 (m never resets in the oracle)
+                    uint h0 = (c.codes[(cb / 4u) + 4u * (g0 % 2u) + j] >> (g0 / 2u)) & 0x01010101u;
+                    uint hh = (c.codes[(cb / 4u) + 4u * (g1 % 2u) + j] >> (g1 / 2u)) & 0x01010101u;
+                    d20 += dotPacked4x8EXT(int(q0), act.a[ao + j]);
+                    d2h += dotPacked4x8EXT(int(qh), act.a[ao + 4u + j]);
+                    db0 += dotPacked4x8EXT(int(h0), act.a[ao + j]);
+                    dbh += dotPacked4x8EXT(int(hh), act.a[ao + 4u + j]);
+                    as0 += dotPacked4x8EXT(act.a[ao + j], int(ONES));
+                    ash += dotPacked4x8EXT(act.a[ao + 4u + j], int(ONES));
+                }
+                acc += sag * dl0 * (float(d20) - 4.0 * float(as0) + 4.0 * float(db0));
+                acc += sag * dl1 * (float(d2h) - 4.0 * float(ash) + 4.0 * float(dbh));
+            } else {
+                // Q6_K: codes = ql(128) then qs(64); 16 signed int8 scales
+                // then fp16 d in params. Sub-block ib covers block positions
+                // (ib/4)*128 + (ib%4)*32 + w (== ib*32 + w). Role r = ib%4:
+                //   ql bytes (n/2) + (r&1)*32 + w, hi nibble for r >= 2;
+                //   qh bytes (n/4) + w, bit pair 2r for this sub-block;
+                //   scale = so + (w/16) + 2r (so = pb + n/4), value q - 32.
+                float d = h16_at(pb + 16u);
+                uint n = (ib / 4u) * 128u;
+                uint r = ib % 4u;
+                uint so = pb + (n >> 4);
+                uint qlo = cb + (n >> 1) + (r & 1u) * 32u;
+                uint qho = cb + 128u + (n >> 2);
+                uint sh = (r >= 2u) ? 4u : 0u;
+                uint bsh = 2u * r;
+                float s0 = pi8f(p8(so + 2u * r));
+                float s1 = pi8f(p8(so + 2u * r + 1u));
+                int dot0 = 0;
+                int dot1 = 0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint qlw0 = c.codes[(qlo / 4u) + j];
+                    uint qlw1 = c.codes[(qlo / 4u) + 4u + j];
+                    // qh bytes track the weight index: half 1 reads bytes 16..32.
+                    // Q6_K qh contributes TWO bits (value bits 4-5).
+                    uint qhw0 = c.codes[(qho / 4u) + j];
+                    uint qhw1 = c.codes[(qho / 4u) + 4u + j];
+                    uint w0 = ((qlw0 >> sh) & 0x0F0F0F0Fu) | (((qhw0 >> bsh) & 0x03030303u) << 4u);
+                    uint w1 = ((qlw1 >> sh) & 0x0F0F0F0Fu) | (((qhw1 >> bsh) & 0x03030303u) << 4u);
+                    dot0 += dotPacked4x8EXT(int(w0), act.a[ao + j]);
+                    dot1 += dotPacked4x8EXT(int(w1), act.a[ao + 4u + j]);
+                }
+                int a0 = 0, a1 = 0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    a0 += dotPacked4x8EXT(act.a[ao + j], int(ONES));
+                    a1 += dotPacked4x8EXT(act.a[ao + 4u + j], int(ONES));
+                }
+                acc += sag * d * s0 * (float(dot0) - 32.0 * float(a0));
+                acc += sag * d * s1 * (float(dot1) - 32.0 * float(a1));
+            }
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) { o.outv[row] = acc; }
+}

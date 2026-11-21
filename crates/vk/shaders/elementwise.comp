@@ -14,7 +14,7 @@ layout(binding = 0) buffer Ao { float A[]; };
 layout(binding = 1) buffer Bo { float B[]; };
 layout(binding = 2) buffer Wo { float W[]; };
 layout(binding = 3) buffer Vo { float V[]; };
-layout(binding = 4) writeonly buffer Ou { float O[]; };
+layout(binding = 4) buffer Ou { float O[]; };
 
 layout(push_constant) uniform PC {
     uint op;
@@ -41,6 +41,33 @@ const uint HEAD_NORM  = 11u;
 const uint UNSPLIT    = 12u;
 const uint RMS_NORM_OUT = 13u;
 const uint QUANT       = 14u;
+const uint RMS_NORM_QUANT  = 19u;
+const uint GATED_NORM_QUANT = 20u;
+const uint SILU_MUL_QUANT   = 21u;
+const uint SIGMUL_QUANT     = 22u;
+
+// quantize a contiguous slice in place in this workgroup: `src` elems
+// [qbase, qbase + qn) -> packed int8 into `dst`, per-32 scales into `sc`.
+// thread gt owns group gt (qn/32 groups). Call AFTER a barrier().
+#define QPASS(src, dst, sc, qbase, qn) \
+    { \
+        uint qoff = (qbase) + t * 32u; \
+        if (qoff + 32u <= (qbase) + (qn)) { \
+            float amax = 0.0; \
+            for (uint i = 0u; i < 32u; ++i) { amax = max(amax, abs(src[qoff + i])); } \
+            float d = amax / 127.0; \
+            float inv = amax > 0.0 ? 127.0 / amax : 0.0; \
+            for (uint j = 0u; j < 8u; ++j) { \
+                uint pk = 0u; \
+                for (uint i = 0u; i < 4u; ++i) { \
+                    int q = int(round(src[qoff + 4u * j + i] * inv)); \
+                    pk |= (uint(q) & 0xFFu) << (8u * i); \
+                } \
+                dst[(qoff) / 4u + j] = uintBitsToFloat(pk); \
+            } \
+            sc[qoff / 32u] = d; \
+        } \
+    }
 
 shared float red[256];
 shared uint redi[256];
@@ -191,6 +218,20 @@ void main() {
             barrier();
         }
         if (t == 0u) { O[0] = float(redi[0]); }
+    } else if (pc.op == RMS_NORM_QUANT) {
+        // RMS_NORM_OUT then in-dispatch QUANT of the freshly written O.
+        float acc = 0.0;
+        for (uint i = t; i < pc.n; i += 256u) { acc += A[i] * A[i]; }
+        red[t] = acc;
+        barrier();
+        for (uint s2 = 128u; s2 > 0u; s2 >>= 1u) {
+            if (t < s2) { red[t] += red[t + s2]; }
+            barrier();
+        }
+        float scale = 1.0 / sqrt(red[0] / float(pc.n) + pc.p0);
+        for (uint i = t; i < pc.n; i += 256u) { O[i] = A[i] * scale * W[i]; }
+        barrier();
+        QPASS(O, B, V, 0u, pc.n)
     } else if (pc.op == QUANT) {
         // int8 activation quantization, one thread per 32-group, mirroring
         // quant::quantize_acts: q = round(x * 127/amax), scale = amax/127.
@@ -212,6 +253,33 @@ void main() {
             }
             V[g32] = d;
         }
+    } else if (pc.op == GATED_NORM_QUANT) {
+        // GATED_NORM (A in place) then in-dispatch QUANT: O = q8, V = sa.
+        uint hd = pc.a1;
+        float acc = 0.0;
+        if (t < hd) { acc = A[g * hd + t] * A[g * hd + t]; }
+        red[t] = acc;
+        barrier();
+        for (uint s2 = 128u; s2 > 0u; s2 >>= 1u) {
+            if (t < s2 && t + s2 < 256u) { red[t] += red[t + s2]; }
+            barrier();
+        }
+        if (t < hd) {
+            float scale = 1.0 / sqrt(red[0] / float(hd) + pc.p0);
+            A[g * hd + t] = A[g * hd + t] * scale * W[t] * silu(B[g * hd + t]);
+        }
+        barrier();
+        QPASS(A, O, V, g * hd, hd)
+    } else if (pc.op == SILU_MUL_QUANT) {
+        // SILU_MUL (A in place) then in-dispatch QUANT: O = q8, V = sa.
+        if (gt < pc.n) { A[gt] = silu(A[gt]) * B[gt]; }
+        barrier();
+        QPASS(A, O, V, g * 256u, 256u)
+    } else if (pc.op == SIGMUL_QUANT) {
+        // SIGMUL (A in place) then in-dispatch QUANT: O = q8, V = sa.
+        if (gt < pc.n) { A[gt] = A[gt] * sigmoid(B[pc.a2 + gt]); }
+        barrier();
+        QPASS(A, O, V, g * 256u, 256u)
     } else if (pc.op == CONV) {
         // A = new qkv row, B = conv state [3*cd], W = conv1d [cd][4]
         // channel-major, OUT = silu(conv). d_conv == 4 only (qwen35).

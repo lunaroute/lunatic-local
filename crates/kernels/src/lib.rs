@@ -16,6 +16,7 @@ use vk::{Buf, Gpu, Pipe};
 const GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv"));
 const L4T_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_l4t.spv"));
 const IQ3_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_iq3.spv"));
+const KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_kq.spv"));
 
 /// (FORMAT id, codes bytes per block, params bytes per block, weights per block)
 pub fn layout(c: Canonical) -> Option<(u32, u32, u32, u32)> {
@@ -121,7 +122,32 @@ impl Resident {
         let tab = gpu.alloc(tv.len() as u64 * 4)?;
         gpu.write_buf(&tab, bytemuck::cast_slice(&tv))?;
 
-        let (pipe, push, groups) = if plan.use_l4t {
+        let (pipe, push, groups) = if plan.use_kq {
+            // gemv_kq's own format ids (3 = Q3_K); layout()'s plan.fmt is the
+            // generic kernel's numbering and does not match
+            let fmt = match plan.canonical {
+                Canonical::Q3K => 3,
+                Canonical::Q4K => 5,
+                Canonical::Q5K => 6,
+                _ => 7,
+            };
+            let pipe = gpu.new_pipe(
+                KQ_SPV,
+                &[&codes, &params, &act.q8, &act.sa, &out],
+                8,
+                256,
+                &[(0, fmt), (1, plan.cb), (2, plan.pb)],
+            )?;
+            let pc = PcL4t {
+                n_rows: plan.rows,
+                n_blocks: (k / 256) as u32,
+            };
+            (
+                pipe,
+                bytemuck::bytes_of(&pc).to_vec(),
+                plan.rows.div_ceil(8),
+            )
+        } else if plan.use_l4t {
             let pipe = gpu.new_pipe(
                 L4T_SPV,
                 &[&codes, &params, &act.q8, &act.sa, &out],
@@ -229,6 +255,7 @@ pub struct Plan {
     pub bytes: u64,
     pub canonical: Canonical,
     pub use_l4t: bool,
+    pub use_kq: bool,
     pub fmt: u32,
     pub cb: u32,
     pub pb: u32,
@@ -245,6 +272,7 @@ impl Resident {
             .clone();
         let k = e.n_blocks * e.canonical.block_elems() / e.rows;
         let use_l4t = e.canonical == Canonical::Iq4Xs && k % (256 * 4) == 0;
+        let use_kq = matches!(e.canonical, Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K) && k % 256 == 0;
         let (fmt, cb, pb, we) = match layout(e.canonical) {
             Some(v) => v,
             None => anyhow::bail!("{}: format {:?} has no GPU kernel yet", e.name, e.canonical),
@@ -259,6 +287,7 @@ impl Resident {
             bytes: e.codes_len + e.params_len,
             canonical: e.canonical,
             use_l4t,
+            use_kq,
             fmt,
             cb,
             pb,
@@ -356,9 +385,47 @@ pub fn matvec_auto(
         b
     };
     let k = plan.weights_per_row;
-    let (pipe, push) = match plan.canonical {
+    if std::env::var_os("QWEN_MV_DEBUG").is_some() {
+        eprintln!("mv {} {:?} kq={}", plan.name, plan.canonical, plan.use_kq);
+    }
+    let (pipe, push) = if plan.use_kq {
+        // gemv_kq's own format ids (layout()'s plan.fmt is the generic
+        // kernel's numbering; only 5/6/7 coincide by luck)
+        let fmt = match plan.canonical {
+            Canonical::Q3K => 3,
+            Canonical::Q4K => 5,
+            Canonical::Q5K => 6,
+            _ => 7,
+        };
+        let p = gpu.new_pipe(
+            KQ_SPV,
+            &[&codes, &params, q8, sa, out],
+            8,
+            256,
+            &[(0, fmt), (1, plan.cb), (2, plan.pb)],
+        )?;
+        let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
+        (p, bytemuck::bytes_of(&pc).to_vec())
+    } else { match plan.canonical {
         Canonical::Iq4Xs if k % 1024 == 0 => {
             let p = gpu.new_pipe(L4T_SPV, &[&codes, &params, q8, sa, out], 8, 256, &[])?;
+            let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
+            (p, bytemuck::bytes_of(&pc).to_vec())
+        }
+        Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
+            let (fmt, cb, pb) = match plan.canonical {
+                Canonical::Q3K => (3, 96, 14),
+                Canonical::Q4K => (5, 128, 16),
+                Canonical::Q5K => (6, 160, 16),
+                _ => (7, 192, 18),
+            };
+            let p = gpu.new_pipe(
+                KQ_SPV,
+                &[&codes, &params, q8, sa, out],
+                8,
+                256,
+                &[(0, fmt), (1, cb), (2, pb)],
+            )?;
             let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
             (p, bytemuck::bytes_of(&pc).to_vec())
         }
@@ -391,7 +458,7 @@ pub fn matvec_auto(
             };
             (p, bytemuck::bytes_of(&pc).to_vec())
         }
-    };
+    } };
     Ok((
         pipe,
         MatvecMeta {

@@ -14,7 +14,8 @@ fn main() {
         if path.file_stem().and_then(|s| s.to_str()).unwrap_or("").starts_with("gemv")
             || path.file_stem().and_then(|s| s.to_str()).unwrap_or("") == "elementwise"
             || path.file_stem().and_then(|s| s.to_str()).unwrap_or("") == "deltarule"
-            || path.file_stem().and_then(|s| s.to_str()).unwrap_or("") == "attn" {
+            || path.file_stem().and_then(|s| s.to_str()).unwrap_or("") == "attn"
+            || path.file_stem().and_then(|s| s.to_str()).unwrap_or("") == "gemv_kq" {
             continue;
         }
         println!("cargo:rerun-if-changed={}", path.canonicalize().unwrap().display());

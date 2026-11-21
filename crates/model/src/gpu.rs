@@ -199,7 +199,7 @@ impl GpuDecode {
                 keep.push(wb);
                 keep.len() - 1
             };
-            let p = Elem::new(gpu, b!(i_h), b!(i_y), b!(wi), b!(i_dummy), b!(i_xn))?.pipe;
+            let p = Elem::new(gpu, b!(i_h), b!(q8_xn), b!(wi), b!(sa_xn), b!(i_xn))?.pipe;
             rms_idx.insert(il, push_pipe(&mut pipes, p));
             // post norm: A=h, W=post_attention_norm, O=h_normed
             let w = dequant_full(g, &format!("blk.{il}.post_attention_norm.weight"))?;
@@ -209,7 +209,7 @@ impl GpuDecode {
                 keep.push(wb);
                 keep.len() - 1
             };
-            let p = Elem::new(gpu, b!(i_h), b!(i_y), b!(wi2), b!(i_dummy), b!(i_hnorm))?.pipe;
+            let p = Elem::new(gpu, b!(i_h), b!(q8_hnorm), b!(wi2), b!(sa_hnorm), b!(i_hnorm))?.pipe;
             post_idx.insert(il, push_pipe(&mut pipes, p));
 
             match cfg.block_kind(il) {
@@ -254,7 +254,7 @@ impl GpuDecode {
                         keep.push(wb);
                         keep.len() - 1
                     };
-                    let p = Elem::new(gpu, b!(i_gdn), b!(i_z), b!(iw), b!(i_dummy), b!(i_argmax))?.pipe;
+                    let p = Elem::new(gpu, b!(i_gdn), b!(i_z), b!(iw), b!(sa_gdn), b!(q8_gdn))?.pipe;
                     gated_idx.insert(il, push_pipe(&mut pipes, p));
                 }
                 BlockKind::Attn => {
@@ -303,9 +303,9 @@ impl GpuDecode {
         let unsplit = push_pipe(&mut pipes, Elem::new(gpu, b!(i_qfull), b!(i_y), b!(i_h), b!(i_dummy), b!(i_qg))?.pipe);
         let rope = push_pipe(&mut pipes, Elem::new(gpu, b!(i_qg), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
         let rope_k = push_pipe(&mut pipes, Elem::new(gpu, b!(i_k), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
-        let sigmul = push_pipe(&mut pipes, Elem::new(gpu, b!(i_attn), b!(i_qg), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
+        let sigmul = push_pipe(&mut pipes, Elem::new(gpu, b!(i_attn), b!(i_qg), b!(i_h), b!(sa_attn), b!(q8_attn))?.pipe);
         let add = push_pipe(&mut pipes, Elem::new(gpu, b!(i_h), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
-        let silu_mul = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gatef), b!(i_upf), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
+        let silu_mul = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gatef), b!(i_upf), b!(i_h), b!(sa_ffnmid), b!(q8_ffnmid))?.pipe);
         let onw = dequant_full(g, "output_norm.weight")?;
         let i_onw = {
             let wb = gpu.alloc(onw.len() as u64 * 4)?;
@@ -313,7 +313,7 @@ impl GpuDecode {
             keep.push(wb);
             keep.len() - 1
         };
-        let out_norm = push_pipe(&mut pipes, Elem::new(gpu, b!(i_h), b!(i_y), b!(i_onw), b!(i_dummy), b!(i_hnorm))?.pipe);
+        let out_norm = push_pipe(&mut pipes, Elem::new(gpu, b!(i_h), b!(q8_hnorm), b!(i_onw), b!(sa_hnorm), b!(i_hnorm))?.pipe);
         let argmax = push_pipe(&mut pipes, Elem::new(gpu, b!(i_logits), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
 
         // QUANT pipes: A=role f32, W=dummy, V=sa, OUT=q8
@@ -334,11 +334,7 @@ impl GpuDecode {
 
         for il in 0..cfg.n_layer() {
             steps.push(Step::Fixed(
-                rms_idx[&il], push(elementwise::RMS_NORM_OUT, e as u32, eps, 0.0, 0, 0, 0), 1,
-            ));
-            steps.push(Step::Fixed(
-                quant_xn, push(elementwise::QUANT, e as u32, 0.0, 0.0, 0, 0, 0),
-                elementwise::Elem::groups(elementwise::QUANT, e as u32, 0),
+                rms_idx[&il], push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0), 1,
             ));
             match cfg.block_kind(il) {
                 BlockKind::Gdn => {
@@ -381,12 +377,8 @@ impl GpuDecode {
                     ));
                     steps.push(Step::Fixed(
                         gated_idx[&il],
-                        push(elementwise::GATED_NORM, 0, eps, 0.0, hv as u32, sk as u32, 0),
+                        push(elementwise::GATED_NORM_QUANT, 0, eps, 0.0, hv as u32, sk as u32, 0),
                         hv as u32,
-                    ));
-                    steps.push(Step::Fixed(
-                        quant_gdn, push(elementwise::QUANT, inner as u32, 0.0, 0.0, 0, 0, 0),
-                        elementwise::Elem::groups(elementwise::QUANT, inner as u32, 0),
                     ));
                     let name = format!("blk.{il}.ssm_out.weight");
                     let mi = matvecs.iter().position(|m| m.name == name).unwrap();
@@ -421,12 +413,8 @@ impl GpuDecode {
                     steps.push(Step::Dyn(attend_idx[&il], nh as u32, Dyn::Attend));
                     steps.push(Step::Fixed(
                         sigmul,
-                        push(elementwise::SIGMUL, (nh * hd) as u32, 0.0, 0.0, 0, 0, (nh * hd) as u32),
+                        push(elementwise::SIGMUL_QUANT, (nh * hd) as u32, 0.0, 0.0, 0, 0, (nh * hd) as u32),
                         (nh * hd).div_ceil(256) as u32,
-                    ));
-                    steps.push(Step::Fixed(
-                        quant_attn, push(elementwise::QUANT, (nh * hd) as u32, 0.0, 0.0, 0, 0, 0),
-                        elementwise::Elem::groups(elementwise::QUANT, (nh * hd) as u32, 0),
                     ));
                     let name = format!("blk.{il}.attn_output.weight");
                     let mi = matvecs.iter().position(|m| m.name == name).unwrap();
@@ -436,23 +424,15 @@ impl GpuDecode {
             }
             steps.push(Step::Fixed(add, push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256));
             steps.push(Step::Fixed(
-                post_idx[&il], push(elementwise::RMS_NORM_OUT, e as u32, eps, 0.0, 0, 0, 0), 1,
-            ));
-            steps.push(Step::Fixed(
-                quant_hnorm, push(elementwise::QUANT, e as u32, 0.0, 0.0, 0, 0, 0),
-                elementwise::Elem::groups(elementwise::QUANT, e as u32, 0),
+                post_idx[&il], push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0), 1,
             ));
             for name in [format!("blk.{il}.ffn_gate.weight"), format!("blk.{il}.ffn_up.weight")] {
                 let mi = matvecs.iter().position(|m| m.name == name).unwrap();
                 steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
             }
             steps.push(Step::Fixed(
-                silu_mul, push(elementwise::SILU_MUL, ffn as u32, 0.0, 0.0, 0, 0, 0),
+                silu_mul, push(elementwise::SILU_MUL_QUANT, ffn as u32, 0.0, 0.0, 0, 0, 0),
                 ffn.div_ceil(256) as u32,
-            ));
-            steps.push(Step::Fixed(
-                quant_ffnmid, push(elementwise::QUANT, ffn as u32, 0.0, 0.0, 0, 0, 0),
-                elementwise::Elem::groups(elementwise::QUANT, ffn as u32, 0),
             ));
             let name = format!("blk.{il}.ffn_down.weight");
             let mi = matvecs.iter().position(|m| m.name == name).unwrap();
@@ -460,11 +440,7 @@ impl GpuDecode {
             steps.push(Step::Fixed(add, push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256));
         }
         steps.push(Step::Fixed(
-            out_norm, push(elementwise::RMS_NORM_OUT, e as u32, eps, 0.0, 0, 0, 0), 1,
-        ));
-        steps.push(Step::Fixed(
-            quant_hnorm, push(elementwise::QUANT, e as u32, 0.0, 0.0, 0, 0, 0),
-            elementwise::Elem::groups(elementwise::QUANT, e as u32, 0),
+            out_norm, push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0), 1,
         ));
         let mi = matvecs.iter().position(|m| m.name == "output.weight").unwrap();
         steps.push(Step::Fixed(

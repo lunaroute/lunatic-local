@@ -31,6 +31,23 @@ fn every_kernel_matches_the_reference() {
         // and never go through a GEMV; scalar GEMV stays untested until a model
         // has a 2-D F16 tensor.
     ] {
+        // also exercise the in-graph Q3K tensors, not just token_embd
+        let extra = if canon == Canonical::Q3K {
+            vec!["blk.1.ffn_up.weight", "blk.13.ffn_gate.weight"]
+        } else {
+            vec![]
+        };
+        for extra_name in &extra {
+            let e0 = sc.tensor(extra_name).unwrap().clone();
+            let k0 = (e0.n_blocks * e0.canonical.block_elems() / e0.rows) as usize;
+            let x0: Vec<f32> = (0..k0).map(|i| ((i as f32) * 0.013).sin() * 2.0 - 0.1).collect();
+            let got = kernels::gemv(&gpu, &sc, extra_name, &x0).unwrap();
+            let want = quant::gemv_ref(canon, sc.codes(&e0), sc.params(&e0), e0.rows, k0 as u64, &x0);
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
+            let rel = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale;
+            println!("Q3K extra {extra_name} rows={} k={k0} rel {rel:.2e}", e0.rows);
+            assert!(rel < 5e-3, "{extra_name} diverges: rel {rel:.2e}");
+        }
         let Some(e) = sc.tensors().iter().find(|e| e.canonical == canon).cloned() else {
             println!("{:?}: not present in this model, skipped", canon);
             continue;
@@ -43,7 +60,10 @@ fn every_kernel_matches_the_reference() {
         // the dp4a kernel folds int8 activations into an integer dot; the
         // generic kernels multiply by the raw f32 activation. Same yardstick
         // per path, or the gate measures activation-quantization noise.
-        let want = if canon == Canonical::Iq4Xs {
+        let want = if matches!(
+            canon,
+            Canonical::Iq4Xs | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K
+        ) {
             quant::gemv_ref(canon, sc.codes(&e), sc.params(&e), e.rows, k as u64, &x)
         } else {
             quant::gemv_ref_f32(canon, sc.codes(&e), sc.params(&e), e.rows, k as u64, &x)
@@ -59,7 +79,14 @@ fn every_kernel_matches_the_reference() {
             "{:<9} {} rows={} k={} max abs err {:.2e} (rel {:.2e})",
             canon.name(), e.name, e.rows, k, max_err, rel
         );
-        let tol = if canon == Canonical::Iq4Xs { 5e-3 } else { 3e-2 };
+        let tol = if matches!(
+            canon,
+            Canonical::Iq4Xs | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K
+        ) {
+            5e-3
+        } else {
+            3e-2
+        };
         assert!(rel < tol, "{} ({:?}) diverges: rel {:.2e} (tol {tol})", e.name, canon, rel);
         checked += 1;
     }

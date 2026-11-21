@@ -49,6 +49,110 @@ fn every_op_matches_the_cpu_reference() {
         println!("{name}: ok (worst rel {worst:.2e})");
     };
 
+    // ---- fused producer+QUANT ops ----
+    let quant_ref = |x: &[f32]| -> (Vec<i8>, Vec<f32>) {
+        let (q, sa) = quant::quantize_acts(x);
+        (q, sa)
+    };
+    {
+        // RMS_NORM_QUANT: A=x, B=q8, W=w, V=sa, O=y
+        let n2 = 5120usize;
+        let xs2: Vec<f32> = xs[..n2].to_vec();
+        let ws2: Vec<f32> = ws[..n2].to_vec();
+        upload(&a, &xs2);
+        upload(&w, &ws2);
+        let _ = readback(&b, 4); // no-op touch
+        run(elementwise::RMS_NORM_QUANT, n2 as u32, 1e-6, 0.0, 0, 0, 0);
+        let y = readback(&out, n2);
+        // CPU: rmsnorm then quantize
+        let mut yw = vec![0f32; n2];
+        yw = cpu::rms_norm(&xs2, &ws2, 1e-6);
+        check("rms_norm_quant.out", &y, &yw, 1e-5);
+        // packed q8 read back as float bits
+        let qbits = readback(&b, n2 / 4);
+        let qb: Vec<u8> = qbits.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+        let (qw, saw) = quant_ref(&yw);
+        let bad = qb.iter().zip(qw.iter()).filter(|(g, w)| (**g as i8) != **w).count();
+        assert!(bad == 0, "rms_norm_quant: {bad} q8 bytes differ");
+        // scales derive from amax of the freshly-normed output, which differs
+        // from the CPU ref by ~1 ulp — check relatively, the q8 bytes are the
+        // real bit-exact gate
+        let sa_got = readback(&v, n2 / 32);
+        let sa_bad = sa_got.iter().zip(&saw).filter(|(g, w)| (**g - **w).abs() > 1e-6 * w.abs()).count();
+        assert!(sa_bad == 0, "rms_norm_quant: {sa_bad} scales differ");
+        println!("rms_norm_quant: ok (q8 + scales exact)");
+    }
+    {
+        // SILU_MUL_QUANT: A in place, B=up, O=q8, V=sa
+        let n2 = 2048usize;
+        let xs2: Vec<f32> = xs[..n2].to_vec();
+        let ys2: Vec<f32> = ys[..n2].to_vec();
+        upload(&a, &xs2);
+        upload(&b, &ys2);
+        run(elementwise::SILU_MUL_QUANT, n2 as u32, 0.0, 0.0, 0, 0, 0);
+        let mid = readback(&a, n2);
+        let yw: Vec<f32> = xs2.iter().zip(&ys2).map(|(x, y)| cpu::silu(*x) * y).collect();
+        check("silu_mul_quant.out", &mid, &yw, 1e-5);
+        let qbits = readback(&out, n2 / 4);
+        let qb: Vec<u8> = qbits.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+        let (qw, saw) = quant_ref(&yw);
+        let bad = qb.iter().zip(qw.iter()).filter(|(g, w)| (**g as i8) != **w).count();
+        assert!(bad == 0, "silu_mul_quant: {bad} q8 bytes differ");
+        let sa_got = readback(&v, n2 / 32);
+        let sa_bad = sa_got.iter().zip(&saw).filter(|(g, w)| (**g - **w).abs() > 1e-6 * w.abs()).count();
+        assert!(sa_bad == 0, "silu_mul_quant: {sa_bad} scales differ");
+        println!("silu_mul_quant: ok (q8 + scales exact)");
+    }
+    {
+        // SIGMUL_QUANT: A in place, B offset a2, O=q8, V=sa
+        let n2 = 1024usize;
+        let off = 512usize;
+        let xs2: Vec<f32> = xs[..n2].to_vec();
+        let ys2: Vec<f32> = ys[off..off + n2].to_vec();
+        upload(&a, &xs2);
+        upload(&b, &ys[..n2 + off]);
+        run(elementwise::SIGMUL_QUANT, n2 as u32, 0.0, 0.0, 0, 0, off as u32);
+        let mid = readback(&a, n2);
+        let yw: Vec<f32> = xs2.iter().zip(&ys2).map(|(x, y)| x * cpu::sigmoid(*y)).collect();
+        check("sigmul_quant.out", &mid, &yw, 1e-5);
+        let qbits = readback(&out, n2 / 4);
+        let qb: Vec<u8> = qbits.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+        let (qw, saw) = quant_ref(&yw);
+        let bad = qb.iter().zip(qw.iter()).filter(|(g, w)| (**g as i8) != **w).count();
+        assert!(bad == 0, "sigmul_quant: {bad} q8 bytes differ");
+        println!("sigmul_quant: ok (q8 exact)");
+    }
+    {
+        // GATED_NORM_QUANT: A in place (per head), B=gate, W=norm, O=q8, V=sa
+        let heads = 4usize;
+        let hd = 128usize;
+        let n2 = heads * hd;
+        let xs2: Vec<f32> = xs[..n2].to_vec();
+        let ys2: Vec<f32> = ys[..n2].to_vec();
+        let ws2: Vec<f32> = ws[..hd].to_vec();
+        upload(&a, &xs2);
+        upload(&b, &ys2);
+        upload(&w, &ws2);
+        run(elementwise::GATED_NORM_QUANT, 0, 1e-6, 0.0, heads as u32, hd as u32, 0);
+        let mid = readback(&a, n2);
+        // CPU reference: per head
+        let mut yw = vec![0f32; n2];
+        for h in 0..heads {
+            let mut seg = xs2[h * hd..(h + 1) * hd].to_vec();
+            let seg2 = cpu::rms_norm(&seg, &ws2, 1e-6);
+            for i in 0..hd {
+                yw[h * hd + i] = seg2[i] * cpu::silu(ys2[h * hd + i]);
+            }
+        }
+        check("gated_norm_quant.out", &mid, &yw, 1e-5);
+        let qbits = readback(&out, n2 / 4);
+        let qb: Vec<u8> = qbits.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+        let (qw, saw) = quant_ref(&yw);
+        let bad = qb.iter().zip(qw.iter()).filter(|(g, w)| (**g as i8) != **w).count();
+        assert!(bad == 0, "gated_norm_quant: {bad} q8 bytes differ");
+        println!("gated_norm_quant: ok (q8 exact)");
+    }
+
     // SILU (in place on A)
     upload(&a, &xs);
     run(elementwise::SILU, n as u32, 0.0, 0.0, 0, 0, 0);

@@ -38,6 +38,10 @@ pub const HEAD_NORM: u32 = 11;
 pub const UNSPLIT: u32 = 12;
 pub const RMS_NORM_OUT: u32 = 13;
 pub const QUANT: u32 = 14;
+pub const RMS_NORM_QUANT: u32 = 19;
+pub const GATED_NORM_QUANT: u32 = 20;
+pub const SILU_MUL_QUANT: u32 = 21;
+pub const SIGMUL_QUANT: u32 = 22;
 
 /// One pipeline with the five bindings fixed at creation: A, B, W, V, OUT.
 pub struct Elem {
@@ -55,10 +59,11 @@ impl Elem {
     pub fn groups(op: u32, n: u32, a0: u32) -> u32 {
         match op {
             SILU | SILU_MUL | ADD | SIGMUL | CONV | UNSPLIT => n.div_ceil(256),
+            SILU_MUL_QUANT | SIGMUL_QUANT => n.div_ceil(256),
             QUANT => (n / 32).div_ceil(256),
-            RMS_NORM | RMS_NORM_OUT | ARGMAX => 1,
+            RMS_NORM | RMS_NORM_OUT | RMS_NORM_QUANT | ARGMAX => 1,
             ALPHA_BETA => a0.div_ceil(256),
-            GATED_NORM | L2_GROUP | ROPE => a0, // one workgroup per head/group
+            GATED_NORM | GATED_NORM_QUANT | L2_GROUP | ROPE => a0, // one workgroup per head/group
             _ => 1,
         }
     }
