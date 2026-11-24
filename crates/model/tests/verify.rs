@@ -1,7 +1,7 @@
-//! The B=2 verify graph must reproduce two sequential plain steps exactly:
-//! same KV/SSM evolution, same logits. Teacher-force [t0, t1] from fixture
-//! prompts and compare both greedy choices against the plain graph.
-//! Run: cargo test --release -p model --test verify -- --ignored --nocapture
+//! The B=3 verify graph must reproduce three sequential plain steps exactly:
+//! same KV/SSM evolution, same logits. Teacher-force [t0, t1, t2] from
+//! fixture prompts and compare all three greedy choices against the plain
+//! graph. Run: cargo test --release -p model --test verify -- --ignored
 use gguf::Gguf;
 use model::gpu::GpuDecode;
 use model::Config;
@@ -14,7 +14,7 @@ struct Fixture {
 
 #[test]
 #[ignore = "needs the 27B model, sidecar and GPU"]
-fn verify_pair_matches_sequential_steps() {
+fn verify_triple_matches_sequential_steps() {
     let model = Path::new("../../models/Qwen3.8-27B-UD-IQ4_XS.gguf");
     let fixtures: Vec<Fixture> = serde_json::from_str(
         &std::fs::read_to_string("tests/fixtures/llama_parity.json").unwrap(),
@@ -34,24 +34,30 @@ fn verify_pair_matches_sequential_steps() {
         for start in starts {
             // sequential plain reference
             graph.reset_state(&gpu).unwrap();
-            let mut seq = [0u32; 2];
-            for (i, t) in toks[start..start + 2].iter().enumerate() {
+            let mut seq = [0u32; 3];
+            for (i, t) in toks[start..start + 3.min(toks.len() - start)].iter().enumerate() {
                 let (a, _) = graph.step(&gpu, &g, *t, (start + i) as u32).unwrap();
                 seq[i] = a;
             }
             // verify batch from the same state
             graph.reset_state(&gpu).unwrap();
-            let (batch, _) = graph
-                .verify_step(&gpu, &g, &[toks[start], toks[start + 1]], start as u32)
-                .unwrap();
+            let trio: [u32; 3] = [
+                toks[start],
+                toks[start + 1],
+                toks[start + 2.min(toks.len() - 1)],
+            ];
+            let (batch, _) = graph.verify_step(&gpu, &g, &trio, start as u32).unwrap();
             println!(
-                "pos {start}: verify [{}, {}] vs plain [{}, {}]",
-                batch[0], batch[1], seq[0], seq[1],
+                "pos {start}: verify [{}, {}, {}] vs plain [{}, {}, {}]",
+                batch[0], batch[1], batch[2], seq[0], seq[1], seq[2],
             );
             assert_eq!(batch[0], seq[0], "token 0 greedy diverges at pos {start}");
             assert_eq!(batch[1], seq[1], "token 1 greedy diverges at pos {start}");
-            checked += 2;
+            if trio[2] == toks[start + 2.min(toks.len() - 1)] {
+                assert_eq!(batch[2], seq[2], "token 2 greedy diverges at pos {start}");
+            }
+            checked += 3;
         }
     }
-    println!("verify pair parity: {checked} greedy choices identical");
+    println!("verify triple parity: {checked} greedy choices identical");
 }

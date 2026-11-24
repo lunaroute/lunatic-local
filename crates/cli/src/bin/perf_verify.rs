@@ -15,17 +15,17 @@ fn main() -> anyhow::Result<()> {
     let mut pos = 0u32;
     let warm = 6;
     for _ in 0..warm {
-        let _ = graph.verify_step(&gpu, &g, &[1, 2], pos)?;
-        pos += 2;
+        let _ = graph.verify_step(&gpu, &g, &[1, 2, 3], pos)?;
+        pos += 3;
     }
     let n = 8;
     let t = std::time::Instant::now();
     for _ in 0..n {
-        let _ = graph.verify_step(&gpu, &g, &[1, 2], pos)?;
-        pos += 2;
+        let _ = graph.verify_step(&gpu, &g, &[1, 2, 3], pos)?;
+        pos += 3;
     }
     let per = t.elapsed().as_secs_f64() / n as f64;
-    println!("verify B=2: {:.1} ms/sweep = {:.2} tok/s at 2 tokens/sweep", per * 1e3, 2.0 / per);
+    println!("verify B=3: {:.1} ms/sweep = {:.2} tok/s at 3 tokens/sweep", per * 1e3, 2.0 / per);
     // plain for reference
     let mut pos2 = 0u32;
     for _ in 0..warm {
