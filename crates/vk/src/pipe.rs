@@ -4,6 +4,12 @@ use ash::vk;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// a dispatch or an offset device copy inside one submission
+pub enum Item<'a> {
+    Dispatch(&'a Pipe, &'a [u8], u32),
+    Copy(&'a Buf, u64, &'a Buf, u64, u64),
+}
+
 pub struct Buf {
     pub buffer: vk::Buffer,
     pub mem: vk::DeviceMemory,
@@ -234,6 +240,73 @@ impl Gpu {
     /// memory barrier between every dispatch — the structure a decode step
     /// actually uses, where each op depends on the previous. Per-op submissions
     /// (like `run`) fully drain the GPU between ops and understate steady state.
+    /// one submission mixing dispatches with device copies
+    pub fn run_items(&self, items: &[Item], iters: u32) -> Result<f64> {
+        unsafe {
+            let alloc_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
+            self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            for i in 0..iters {
+                for (n, it) in items.iter().enumerate() {
+                    if i > 0 || n > 0 {
+                        let bar = vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+                        self.device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[bar],
+                            &[],
+                            &[],
+                        );
+                    }
+                    match it {
+                        Item::Dispatch(pipe, push, groups) => {
+                            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                pipe.layout,
+                                0,
+                                &[pipe.set],
+                                &[],
+                            );
+                            self.device.cmd_push_constants(
+                                cmd,
+                                pipe.layout,
+                                vk::ShaderStageFlags::COMPUTE,
+                                0,
+                                push,
+                            );
+                            self.device.cmd_dispatch(cmd, *groups, 1, 1);
+                        }
+                        Item::Copy(src, src_off, dst, dst_off, size) => {
+                            let region = vk::BufferCopy::default()
+                                .src_offset(*src_off)
+                                .dst_offset(*dst_off)
+                                .size(*size);
+                            self.device.cmd_copy_buffer(cmd, src.buffer, dst.buffer, &[region]);
+                        }
+                    }
+                }
+            }
+            self.device.end_command_buffer(cmd)?;
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            let start = std::time::Instant::now();
+            self.device.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+            self.device.queue_wait_idle(self.queue)?;
+            let elapsed = start.elapsed().as_secs_f64();
+            self.device.free_command_buffers(self.cmd_pool, &cmds);
+            Ok(elapsed / iters as f64)
+        }
+    }
+
     pub fn run_many(&self, items: &[(&Pipe, &[u8], u32)], iters: u32) -> Result<f64> {
         unsafe {
             let alloc_info = vk::CommandBufferAllocateInfo::default()
@@ -289,6 +362,27 @@ impl Gpu {
 
             self.device.free_command_buffers(self.cmd_pool, &cmds);
             Ok(elapsed / iters as f64)
+        }
+    }
+
+    /// device-to-device copy in its own submission (snapshot/restore)
+    pub fn copy(&self, src: &Buf, dst: &Buf, size: u64) -> Result<()> {
+        unsafe {
+            let alloc_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
+            self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            let region = vk::BufferCopy::default().size(size);
+            self.device.cmd_copy_buffer(cmd, src.buffer, dst.buffer, &[region]);
+            self.device.end_command_buffer(cmd)?;
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            self.device.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+            self.device.queue_wait_idle(self.queue)?;
+            self.device.free_command_buffers(self.cmd_pool, &cmds);
+            Ok(())
         }
     }
 

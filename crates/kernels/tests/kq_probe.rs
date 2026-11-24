@@ -93,7 +93,8 @@ fn kq_batch_matches_sequential() {
     for name in [
         "blk.1.attn_gate.weight", "output.weight", "blk.1.ffn_up.weight",
         "blk.23.attn_v.weight", "blk.0.attn_gate.weight", "blk.1.attn_qkv.weight",
-        "blk.2.ssm_out.weight",
+        "blk.2.ssm_out.weight", "blk.0.ffn_down.weight", "blk.0.ffn_gate.weight",
+        "blk.0.ffn_up.weight",
     ] {
         let Some(e) = sc.tensor(name) else { continue };
         let k = (e.n_blocks * e.canonical.block_elems() / e.rows) as usize;
@@ -117,14 +118,16 @@ fn kq_batch_matches_sequential() {
         for m in [2usize, 4] {
             let xs: Vec<Vec<f32>> = (0..m).map(|_| mk()).collect();
             let batch = kernels::gemv_m(&gpu, &sc, name, &xs).unwrap();
+            // reference: the SAME dp4a code path at M=1 (kernels::gemv routes
+            // some formats to the generic f32 kernel — not comparable)
             let mut worst = 0f32;
             for (mi, x) in xs.iter().enumerate() {
-                let one = kernels::gemv(&gpu, &sc, name, x).unwrap();
+                let one = kernels::gemv_m(&gpu, &sc, name, &[x.clone()]).unwrap()[0].clone();
                 for (a, b) in batch[mi].iter().zip(&one) {
                     worst = worst.max((a - b).abs());
                 }
             }
-            println!("{name} m={m}: worst diff vs M=1 runs {worst:.2e}");
+            println!("{name} m={m}: worst diff vs M=1 dp4a runs {worst:.2e}");
             assert!(worst < 1e-5, "{name} m={m} diverges ({worst:.2e})");
         }
     }
@@ -167,4 +170,48 @@ fn kq_batch_bandwidth() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "needs the 27B model and its sidecar"]
+fn kq_batch_ffndown_detail() {
+    let model = Path::new(MODEL);
+    let gpu = vk::Gpu::new().unwrap();
+    let g = gguf::Gguf::open(model).unwrap();
+    let sc_path = model.with_extension("qsc");
+    let sc = sidecar::Sidecar::open(&sc_path).unwrap();
+    let _ = g;
+    let name = "blk.0.ffn_down.weight";
+    let e = sc.tensor(name).unwrap().clone();
+    let k = (e.n_blocks * e.canonical.block_elems() / e.rows) as usize;
+    let mut seed = 5u32;
+    let mut mk = || -> Vec<f32> {
+        (0..k).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32) / 16777216.0 * 4.0 - 2.0
+        }).collect()
+    };
+    let xs: Vec<Vec<f32>> = (0..2).map(|_| mk()).collect();
+    let batch = kernels::gemv_m(&gpu, &sc, name, &xs).unwrap();
+    let ones: Vec<Vec<f32>> = xs.iter().map(|x| kernels::gemv(&gpu, &sc, name, x).unwrap()).collect();
+    let mut bad_rows = 0usize;
+    let mut worst = (0usize, 0f32);
+    for mi in 0..2 {
+        for (r, (a, b)) in batch[mi].iter().zip(&ones[mi]).enumerate() {
+            let d = (a - b).abs();
+            if d > 1e-5 {
+                bad_rows += 1;
+                if d > worst.1 { worst = (r, d); }
+            }
+        }
+    }
+    println!(
+        "{name} k={k} rows={}: {bad_rows} bad rows, worst row {} diff {:.3e}",
+        e.rows,
+        worst.0,
+        worst.1
+    );
+    // per-32-group scan of the worst row: find which act groups matter
+    let r = worst.0;
+    println!("m0[row]={:?} m1[row]={:?}", batch[0][r], ones[0][r]);
 }

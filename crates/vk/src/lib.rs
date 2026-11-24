@@ -6,7 +6,7 @@ mod device;
 mod pipe;
 
 pub use device::Gpu;
-pub use pipe::{Buf, Pipe};
+pub use pipe::{Buf, Item, Pipe};
 
 const BW_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bw_read.spv"));
 

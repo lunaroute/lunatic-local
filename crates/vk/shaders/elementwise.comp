@@ -230,9 +230,10 @@ void main() {
             barrier();
         }
         float scale = 1.0 / sqrt(red[0] / float(pc.n) + pc.p0);
-        for (uint i = t; i < pc.n; i += 256u) { O[i] = A[i] * scale * W[i]; }
+        // a1 = O offset (eh_proj concat: e_norm at 0, h_norm at n)
+        for (uint i = t; i < pc.n; i += 256u) { O[pc.a1 + i] = A[i] * scale * W[i]; }
         barrier();
-        QPASS(O, B, V, 0u, pc.a0, pc.n)
+        QPASS(O, B, V, pc.a1, pc.a0, pc.n)
     } else if (pc.op == QUANT) {
         // int8 activation quantization, one thread per 32-group, mirroring
         // quant::quantize_acts: q = round(x * 127/amax), scale = amax/127.

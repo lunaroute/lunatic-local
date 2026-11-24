@@ -13,10 +13,10 @@ use quant::Canonical;
 use sidecar::Sidecar;
 use vk::{Buf, Gpu, Pipe};
 
-const GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv"));
-const L4T_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_l4t.spv"));
-const IQ3_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_iq3.spv"));
-const KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_kq.spv"));
+pub const GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv"));
+pub const L4T_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_l4t.spv"));
+pub const IQ3_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_iq3.spv"));
+pub const KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_kq.spv"));
 
 /// (FORMAT id, codes bytes per block, params bytes per block, weights per block)
 pub fn layout(c: Canonical) -> Option<(u32, u32, u32, u32)> {
@@ -42,17 +42,17 @@ pub fn layout(c: Canonical) -> Option<(u32, u32, u32, u32)> {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Pc {
-    n_rows: u32,
-    blocks_per_row: u32,
-    weights_per_row: u32,
+pub struct Pc {
+    pub n_rows: u32,
+    pub blocks_per_row: u32,
+    pub weights_per_row: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct PcL4t {
-    n_rows: u32,
-    n_blocks: u32,
+pub struct PcL4t {
+    pub n_rows: u32,
+    pub n_blocks: u32,
 }
 
 /// The activation side of a GEMV: f32 source, int8 form and per-32 scales.
