@@ -5,6 +5,7 @@ pub mod blocks;
 pub mod config;
 pub mod cpu;
 pub mod forward;
+pub mod sample;
 pub mod gpu;
 
 pub use blocks::{validate, BlockKind, Inventory};

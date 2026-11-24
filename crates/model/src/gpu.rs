@@ -5,6 +5,7 @@
 //! and a freed buffer leaves dangling descriptors.
 use crate::cpu::dequant_full;
 use crate::{BlockKind, Config};
+use crate::sample;
 use anyhow::{Context, Result};
 use gguf::Gguf;
 use kernels::elementwise::{self, Elem};
@@ -1255,6 +1256,10 @@ pub struct MtpDraft {
     pub i_concat: usize,
     pub q8_concat: usize,
     pub sa_concat: usize,
+    /// the draft block's own attention KV (must reset between requests)
+    pub i_kv: usize,
+    pub i_vv: usize,
+    pub kv_floats: usize,
 }
 
 fn mtp_wup(gpu: &Gpu, keep: &mut Vec<Buf>, g: &Gguf, name: &str) -> Result<usize> {
@@ -1552,6 +1557,9 @@ fn build_mtp(
         steps_a,
         steps_b,
         steps_c,
+        i_kv,
+        i_vv,
+        kv_floats: ctx as usize * nkv * hd,
         pipes,
         keep,
         i_h,
@@ -1707,6 +1715,14 @@ impl GpuDecode {
 
     /// One draft pass. `full` = pass B (lm head + argmax); pass A only
     /// advances t_h_nextn (the h buffer) for chaining.
+    /// zero the draft's own attention KV (per-request reset)
+    pub fn reset_draft_kv(&self, gpu: &Gpu) -> Result<()> {
+        let zeros = vec![0f32; self.mtp.kv_floats];
+        gpu.write_buf(&self.mtp.keep[self.mtp.i_kv], bytemuck::cast_slice(&zeros))?;
+        gpu.write_buf(&self.mtp.keep[self.mtp.i_vv], bytemuck::cast_slice(&zeros))?;
+        Ok(())
+    }
+
     /// pass 0 = A (headless, emb slot 0), 1 = B (head, slot 1), 2 = C (head, slot 2)
     pub fn draft_step(&self, gpu: &Gpu, pass: u8, pos: u32) -> Result<Option<u32>> {
         let steps = match pass {
@@ -1865,6 +1881,28 @@ impl GpuDecode {
         prompt: &[u32],
         n_gen: usize,
     ) -> Result<(Vec<u32>, usize, usize, f64)> {
+        self.mtp_generate_stream(gpu, g, prompt, n_gen, None, &mut |_| true)
+    }
+
+    /// MTP generation with optional sampling and a per-token sink.
+    ///
+    /// Sampling (when `sample` is Some) happens once per iteration at the
+    /// accept boundary, from the verify lane's full logits — the output
+    /// tokens are drawn from the target's distribution at their exact
+    /// positions, but interior accept-group tokens between boundary
+    /// samples remain greedy-verified. Full per-token residual sampling
+    /// (Leviathan-style stochastic verification) is the follow-up.
+    /// The sink sees every emitted token; returning false stops generation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_generate_stream(
+        &self,
+        gpu: &Gpu,
+        g: &Gguf,
+        prompt: &[u32],
+        n_gen: usize,
+        sample: Option<(&sample::SampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, usize, usize, f64)> {
         // batched prefill: prompt chunks of 3 through the B=3 verify graph
         // (one weight sweep per chunk); padded tails roll back via the
         // reject-restore levels. One headless MTP pass per position fills
@@ -1934,11 +1972,22 @@ impl GpuDecode {
             if std::env::var_os("QWEN_MTP_DEBUG").is_some() {
                 eprintln!("iter {iterations}: pos={pos} pending={pending} d2={d2} d3={d3} l0={l0} l1={l1} l2={l2}");
             }
+            let boundary = |lane: usize| -> Result<u32> {
+                match sample {
+                    None => Ok([l0, l1, l2][lane]),
+                    Some((cfg, seed)) => {
+                        let logits = self.read_vrole(gpu, "logits", lane)?;
+                        let mut rng = sample::Rng::new(seed ^ (pos as u64 + lane as u64).wrapping_mul(0x9E3779B97F4A7C15));
+                        Ok(sample::sample(&logits, cfg, &mut rng))
+                    }
+                }
+            };
             if d2 != l0 {
                 // commit only pending; state back to post-pending
                 out.push(pending);
+                if !sink(pending) { break; }
                 last_tok = pending;
-                pending = l0;
+                pending = boundary(0)?;
                 pos += 1;
                 let tr = std::time::Instant::now();
                 self.reject_restore(gpu, 0)?;
@@ -1947,10 +1996,11 @@ impl GpuDecode {
             } else if d3 != l1 {
                 // commit pending + d2; state back to post-(pending,d2)
                 out.push(pending);
-                if out.len() < n_gen { out.push(d2); }
+                if !sink(pending) { break; }
+                if out.len() < n_gen { out.push(d2); if !sink(d2) { break; } }
                 accepted += 1;
                 last_tok = d2;
-                pending = l1;
+                pending = boundary(1)?;
                 pos += 2;
                 let tr = std::time::Instant::now();
                 self.reject_restore(gpu, 1)?;
@@ -1959,11 +2009,12 @@ impl GpuDecode {
             } else {
                 // all three committed: state already advanced 3
                 out.push(pending);
-                if out.len() < n_gen { out.push(d2); }
-                if out.len() < n_gen { out.push(d3); }
+                if !sink(pending) { break; }
+                if out.len() < n_gen { out.push(d2); if !sink(d2) { break; } }
+                if out.len() < n_gen { out.push(d3); if !sink(d3) { break; } }
                 accepted += 1;
                 last_tok = d3;
-                pending = l2;
+                pending = boundary(2)?;
                 pos += 3;
                 h_src = 3;
             }
