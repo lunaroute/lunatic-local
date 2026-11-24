@@ -1,0 +1,194 @@
+//! Qwen tokenizer: gpt2-style byte-level BPE with the qwen35 pre-tokenizer,
+//! reproducing llama.cpp's `tokenize` for this model exactly.
+
+use anyhow::Result;
+use std::collections::HashMap;
+
+/// QWEN35 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_QWEN35)
+const PRE: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+pub struct Tokenizer {
+    /// byte-encoded token text -> id
+    id_of: HashMap<String, u32>,
+    /// merge pair (byte-encoded left, right) -> rank (index in merges)
+    rank_of: HashMap<(String, String), u32>,
+    /// special tokens (control/user-defined, len > 2), longest-first
+    specials: Vec<(String, u32)>,
+    tok_text: Vec<String>,
+    bos: Option<u32>,
+    eos: u32,
+}
+
+impl Tokenizer {
+    pub fn from_gguf(g: &gguf::Gguf) -> Result<Self> {
+        let m = &g.meta;
+        let tokens = m.get_str_array("tokenizer.ggml.tokens")
+            .ok_or_else(|| anyhow::anyhow!("missing tokenizer.ggml.tokens"))?;
+        let mut id_of = HashMap::with_capacity(tokens.len());
+        for (id, t) in tokens.iter().enumerate() {
+            id_of.insert(t.clone(), id as u32);
+        }
+        let mut rank_of = HashMap::new();
+        if let Some(merges) = m.get_str_array("tokenizer.ggml.merges") {
+            for (i, entry) in merges.iter().enumerate() {
+                if let Some(sep) = entry.as_bytes()[1..].iter().position(|&c| c == b' ') {
+                    let sep = sep + 1;
+                    let (l, r) = (&entry[..sep], &entry[sep + 1..]);
+                    rank_of.insert((l.to_string(), r.to_string()), i as u32);
+                }
+            }
+        }
+        let types = m.get_i32_array("tokenizer.ggml.token_type");
+        let mut specials = Vec::new();
+        for (id, t) in tokens.iter().enumerate() {
+            let ty = types.as_ref().and_then(|v| v.get(id)).copied().unwrap_or(1);
+            // ggml token types: 1=normal, 2=unknown, 3=control, 4=user-defined
+            if ty >= 3 && t.len() > 2 {
+                specials.push((t.clone(), id as u32));
+            }
+        }
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let bos = m.get_u32("tokenizer.ggml.bos_token_id");
+        let eos = m.get_u32("tokenizer.ggml.eos_token_id").unwrap_or(2);
+        Ok(Self { id_of, rank_of, specials, tok_text: tokens, bos, eos })
+    }
+
+    pub fn bos(&self) -> Option<u32> { self.bos }
+    pub fn eos(&self) -> u32 { self.eos }
+
+    /// bytes -> gpt2 byte-encoder chars
+    fn byte_encode(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                256 + TABLE_EXTRA[b as usize] as u32
+            };
+            s.push(char::from_u32(cpt).unwrap());
+        }
+        s
+    }
+
+    /// bpe-merge one byte-encoded word into vocab pieces (llama.cpp's
+    /// bigram queue as a rescan; word pieces are few)
+    fn bpe(&self, word: &str) -> Vec<String> {
+        if word.chars().count() <= 1 {
+            return vec![word.to_string()];
+        }
+        let mut syms: Vec<String> = word.chars().map(|c| c.to_string()).collect();
+        loop {
+            // lowest merge rank over adjacent pairs (leftmost on ties,
+            // like the priority queue's stable order)
+            let mut best: Option<(u32, usize)> = None;
+            for i in 0..syms.len() - 1 {
+                if let Some(&r) = self.rank_of.get(&(syms[i].clone(), syms[i + 1].clone())) {
+                    if best.is_none() || r < best.unwrap().0 {
+                        best = Some((r, i));
+                    }
+                }
+            }
+            let Some((_, li)) = best else { break };
+            let joined = syms[li].clone() + &syms[li + 1];
+            syms[li] = joined;
+            syms.remove(li + 1);
+        }
+        syms
+    }
+
+    /// tokenize raw text; specials (like <|im_start|>) become single ids
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let re = fancy_regex::Regex::new(PRE)?;
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some((s, e, id)) = self.find_special(rest) {
+            self.encode_plain(&rest[..s], &re, &mut out)?;
+            out.push(id);
+            rest = &rest[e..];
+        }
+        self.encode_plain(rest, &re, &mut out)?;
+        Ok(out)
+    }
+
+    /// earliest special-token match in text (longest on position ties)
+    fn find_special(&self, text: &str) -> Option<(usize, usize, u32)> {
+        let mut best: Option<(usize, usize, u32)> = None;
+        for (s, id) in &self.specials {
+            if let Some(pos) = text.find(s.as_str()) {
+                let better = match best {
+                    None => true,
+                    Some((bp, be, _)) => pos < bp || (pos == bp && s.len() > be - bp),
+                };
+                if better {
+                    best = Some((pos, pos + s.len(), *id));
+                }
+            }
+        }
+        best
+    }
+
+    fn encode_plain(&self, text: &str, re: &fancy_regex::Regex, out: &mut Vec<u32>) -> Result<()> {
+        for m in re.find_iter(text).filter_map(|r| r.ok()) {
+            let word = Self::byte_encode(m.as_str().as_bytes());
+            for piece in self.bpe(&word) {
+                match self.id_of.get(&piece) {
+                    Some(&id) => out.push(id),
+                    None => anyhow::bail!("piece {piece:?} not in vocab"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// ids -> text; specials included verbatim, lossy on invalid utf-8
+    pub fn decode(&self, ids: &[u32]) -> Result<String> {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            let text = self.tok_text.get(id as usize)
+                .ok_or_else(|| anyhow::anyhow!("token id {id} out of range"))?;
+            for c in text.chars() {
+                let cpt = c as u32;
+                bytes.push(if cpt < 256 {
+                    cpt as u8
+                } else {
+                    EXTRA_INV[(cpt - 256) as usize]
+                });
+            }
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// byte -> its index among non-printable bytes (gpt2 bytes_to_unicode)
+static TABLE_EXTRA: [u8; 256] = build_table_extra();
+static EXTRA_INV: [u8; 68] = build_extra_inv();
+
+const fn printable(b: usize) -> bool {
+    (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+}
+
+const fn build_table_extra() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let mut b = 0usize;
+    let mut n = 0u8;
+    while b < 256 {
+        if !printable(b) {
+            t[b] = n;
+            n += 1;
+        }
+        b += 1;
+    }
+    t
+}
+
+const fn build_extra_inv() -> [u8; 68] {
+    let mut t = [0u8; 68];
+    let mut b = 0usize;
+    while b < 256 {
+        if !printable(b) {
+            t[TABLE_EXTRA[b] as usize] = b as u8;
+        }
+        b += 1;
+    }
+    t
+}

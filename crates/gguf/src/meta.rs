@@ -57,6 +57,15 @@ impl Meta {
         }
     }
 
+    pub fn get_i32_array(&self, key: &str) -> Option<Vec<i32>> {
+        match self.map.get(key)? {
+            Value::Arr(items) => Some(
+                items.iter().filter_map(|v| match v { Value::I32(f) => Some(*f), _ => None }).collect(),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn get_f32_array(&self, key: &str) -> Option<Vec<f32>> {
         match self.map.get(key)? {
             Value::Arr(items) => Some(
