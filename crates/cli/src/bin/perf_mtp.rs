@@ -21,11 +21,15 @@ fn main() -> anyhow::Result<()> {
     ];
     for (i, prompt) in prompts.iter().enumerate() {
         graph.reset_state(&gpu)?;
+        let wall = std::time::Instant::now();
         let (out, accepted, iterations, secs) = graph.mtp_generate(&gpu, &g, prompt, 32)?;
+        let total = wall.elapsed().as_secs_f64();
         let rate = out.len() as f64 / secs.max(1e-9);
         println!(
-            "prompt {i}: {} tokens in {secs:.2}s = {rate:.2} tok/s | full accepts {accepted}/{iterations}",
-            out.len()
+            "prompt {i}: {} tokens, prefill {:.0} ms, gen {:.2}s = {rate:.2} tok/s | full accepts {accepted}/{iterations}",
+            out.len(),
+            (total - secs) * 1e3,
+            secs
         );
     }
     Ok(())

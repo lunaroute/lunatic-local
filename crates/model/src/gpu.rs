@@ -1820,23 +1820,43 @@ impl GpuDecode {
         prompt: &[u32],
         n_gen: usize,
     ) -> Result<(Vec<u32>, usize, usize, f64)> {
-        // teacher-force the prompt with plain steps; track the last hidden
+        // batched prefill: prompt chunks of 3 through the B=3 verify graph
+        // (one weight sweep per chunk); padded tails roll back via the
+        // reject-restore levels. One headless MTP pass per position fills
+        // the draft block's own KV.
         let mut pending = 0u32;
         let mut last_tok = *prompt.last().context("empty prompt")?;
         let mut pos = prompt.len() as u32 - 1; // position of last_tok
-        let t0 = std::time::Instant::now();
-        for (i, t) in prompt.iter().enumerate() {
-            let (a, _) = self.step(gpu, g, *t, i as u32)?;
-            pending = a;
-            // prefill the MTP block's own KV: one entry per prompt position,
-            // computed from the true trunk hidden at that position
-            self.mtp_set_h(gpu, self.trunk_hnorm_buf())?;
-            self.mtp_set_emb(gpu, g, *t)?;
-            let _ = self.draft_step(gpu, false, i as u32)?;
-        }
-        // which buffer holds the last committed hidden: 0 = plain hnorm,
-        // 1..=3 = verify element (h_src - 1)
+        let mut ppos = 0usize;
         let mut h_src: u8 = 0;
+        for ch in prompt.chunks(3) {
+            let l = ch.len();
+            let trio = [
+                ch[0],
+                if l > 1 { ch[1] } else { ch[0] },
+                if l > 2 { ch[2] } else { ch[l - 1] },
+            ];
+            let ([c0, c1, c2], _) = self.verify_step(gpu, g, &trio, ppos as u32)?;
+            if l < 3 {
+                // undo the padded positions: level l-1 = after the real ones
+                self.reject_restore(gpu, (l - 1) as u32)?;
+            }
+            pending = match l {
+                3 => c2,
+                2 => c1,
+                _ => c0,
+            };
+            for m in 0..l {
+                self.mtp_set_h(gpu, self.v_hnorm_buf(m))?;
+                self.mtp_set_emb(gpu, g, trio[m])?;
+                let _ = self.draft_step(gpu, false, (ppos + m) as u32)?;
+            }
+            ppos += l;
+            h_src = l as u8;
+        }
+        let t0 = std::time::Instant::now();
+        // h_src carries over from the prefill: 0 = plain hnorm,
+        // 1..=3 = verify element (h_src - 1)
         let mut out: Vec<u32> = Vec::new();
         let mut accepted = 0usize;
         let mut iterations = 0usize;
