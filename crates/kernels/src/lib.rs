@@ -253,7 +253,6 @@ pub fn gemv_m(gpu: &Gpu, sc: &Sidecar, name: &str, xs: &[Vec<f32>]) -> Result<Ve
         "{name}: no batched path"
     );
     let e = sc.tensor(name).unwrap().clone();
-    let e = sc.tensor(name).unwrap().clone();
     let k = plan.weights_per_row as usize;
     // build [M][k] packed q8 + [M][k/32] scales
     let mut q8 = vec![0u32; m as usize * k / 4];
@@ -281,12 +280,6 @@ pub fn gemv_m(gpu: &Gpu, sc: &Sidecar, name: &str, xs: &[Vec<f32>]) -> Result<Ve
     let sab = gpu.alloc(sa.len() as u64 * 4)?;
     gpu.write_buf(&sab, bytemuck::cast_slice(&sa))?;
     let out = gpu.alloc(m as u64 * e.rows * 4)?;
-    let tab = {
-        let tv = tables_u32();
-        let b = gpu.alloc(tv.len() as u64 * 4)?;
-        gpu.write_buf(&b, bytemuck::cast_slice(&tv))?;
-        b
-    };
     let specs: Vec<(u32, u32)> = match plan.canonical {
         Canonical::Iq4Xs => vec![(0, m)],
         Canonical::Iq3Xxs => vec![(0, 18), (1, plan.cb), (2, plan.pb), (3, m)],
@@ -296,21 +289,37 @@ pub fn gemv_m(gpu: &Gpu, sc: &Sidecar, name: &str, xs: &[Vec<f32>]) -> Result<Ve
         Canonical::Q5K => vec![(0, 6), (1, plan.cb), (2, plan.pb), (3, m)],
         _ => vec![(0, 7), (1, plan.cb), (2, plan.pb), (3, m)],
     };
+    let tab = {
+        let tv = tables_u32();
+        let b = gpu.alloc(tv.len() as u64 * 4)?;
+        gpu.write_buf(&b, bytemuck::cast_slice(&tv))?;
+        b
+    };
+    let mut outs = Vec::new();
+    for _ in 0..4 {
+        let b = gpu.alloc(e.rows * 4)?;
+        outs.push(b);
+    }
+    let ob: Vec<&Buf> = outs.iter().collect();
     let (spv, binds): (&[u8], Vec<&Buf>) = match plan.canonical {
-        Canonical::Iq4Xs => (L4T_SPV, vec![&codes, &params, &q8b, &sab, &out]),
+        Canonical::Iq4Xs => (L4T_SPV, vec![&codes, &params, &q8b, &sab, &outs[0], &outs[1], &outs[2], &outs[3]]),
         Canonical::Iq3Xxs | Canonical::Iq3S => {
-            (IQ3_SPV, vec![&codes, &params, &q8b, &sab, &out, &tab])
+            (IQ3_SPV, vec![&codes, &params, &q8b, &sab, &outs[0], &tab, &outs[1], &outs[2], &outs[3]])
         }
-        _ => (KQ_SPV, vec![&codes, &params, &q8b, &sab, &out]),
+        _ => (KQ_SPV, vec![&codes, &params, &q8b, &sab, &outs[0], &outs[1], &outs[2], &outs[3]]),
     };
     let pipe = gpu.new_pipe(spv, &binds, 8, 256, &specs)?;
     let pc = PcL4t { n_rows: plan.rows, n_blocks: (plan.weights_per_row / 256) as u32 };
     gpu.run(&pipe, bytemuck::bytes_of(&pc), plan.rows.div_ceil(8), 1)?;
-    let mut all = vec![0f32; m as usize * e.rows as usize];
-    gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut all))?;
-    Ok((0..m as usize)
-        .map(|mi| all[mi * e.rows as usize..(mi + 1) * e.rows as usize].to_vec())
-        .collect())
+    let _ = &ob;
+    let rows = e.rows as usize;
+    let mut res = Vec::new();
+    for o in outs.iter().take(m as usize) {
+        let mut v = vec![0f32; rows];
+        gpu.read_buf(o, bytemuck::cast_slice_mut(&mut v))?;
+        res.push(v);
+    }
+    Ok(res)
 }
 
 pub fn gemv(gpu: &Gpu, sc: &Sidecar, name: &str, x: &[f32]) -> Result<Vec<f32>> {
@@ -319,6 +328,51 @@ pub fn gemv(gpu: &Gpu, sc: &Sidecar, name: &str, x: &[f32]) -> Result<Vec<f32>> 
     let r = Resident::upload(gpu, sc, &plan, &act)?;
     r.run(gpu, 1)?;
     r.read_out(gpu)
+}
+
+/// One tensor's GPU residency. Shared across graphs (trunk, verify, MTP
+/// draft) — a second upload would double the 14 GB and blow GTT.
+use std::collections::HashMap;
+
+pub struct Weights {
+    pub plan: Plan,
+    pub codes: Buf,
+    pub params: Buf,
+    pub tab: Buf,
+}
+
+#[derive(Default)]
+pub struct WeightCache {
+    map: HashMap<String, Weights>,
+}
+
+impl WeightCache {
+    pub fn get(&mut self, gpu: &Gpu, sc: &Sidecar, name: &str) -> Result<&Weights> {
+        if !self.map.contains_key(name) {
+            let plan = Resident::plan(sc, name)?;
+            let e = sc
+                .tensor(name)
+                .ok_or_else(|| anyhow!("no tensor {name} in sidecar"))?
+                .clone();
+            let codes = gpu.alloc(e.codes_len)?;
+            gpu.write_buf(&codes, sc.codes(&e))?;
+            let params = if e.params_len > 0 {
+                let b = gpu.alloc(e.params_len)?;
+                gpu.write_buf(&b, sc.params(&e))?;
+                b
+            } else {
+                gpu.alloc(4)?
+            };
+            let tv = tables_u32();
+            let tab = gpu.alloc(tv.len() as u64 * 4)?;
+            gpu.write_buf(&tab, bytemuck::cast_slice(&tv))?;
+            self.map.insert(
+                name.to_string(),
+                Weights { plan, codes, params, tab },
+            );
+        }
+        Ok(self.map.get(name).unwrap())
+    }
 }
 
 /// Everything about a tensor except the GPU objects.

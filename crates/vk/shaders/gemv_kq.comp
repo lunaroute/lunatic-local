@@ -10,7 +10,8 @@
 // extra QUANT output needed.
 //
 // Bindings: 0 codes, 1 params, 2 int8 acts [M][k], 3 act scales [M][k/32],
-// 4 out [M][rows]. Push: {n_rows, n_blocks}. FORMAT spec: 3 = Q3_K,
+// 4..7 out (one buffer per token, M <= 4). Push: {n_rows, n_blocks}.
+// FORMAT spec: 3 = Q3_K,
 // 5 = Q4_K, 6 = Q5_K, 7 = Q6_K; CB/PB/M spec consts. M tokens share one
 // weight sweep: the M loop is spec-const so accumulators stay in registers.
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
@@ -28,7 +29,10 @@ layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
 layout(binding = 2) readonly buffer A  { int a[]; } act;
 layout(binding = 3) readonly buffer S  { float s[]; } asc;
-layout(binding = 4) writeonly buffer O  { float outv[]; } o;
+layout(binding = 4) writeonly buffer O0 { float outv[]; } o0;
+layout(binding = 5) writeonly buffer O1 { float outv[]; } o1;
+layout(binding = 6) writeonly buffer O2 { float outv[]; } o2;
+layout(binding = 7) writeonly buffer O3 { float outv[]; } o3;
 
 layout(push_constant) uniform PC {
     uint n_rows;
@@ -248,7 +252,11 @@ void main() {
     }
     if (lane == 0u) {
         for (uint m2 = 0u; m2 < M; ++m2) {
-            o.outv[m2 * pc.n_rows + row] = acc[m2];
+            // one out buffer per token; the ifs fold at compile time (M is spec)
+            if (m2 == 0u)      { o0.outv[row] = acc[m2]; }
+            else if (m2 == 1u) { o1.outv[row] = acc[m2]; }
+            else if (m2 == 2u) { o2.outv[row] = acc[m2]; }
+            else               { o3.outv[row] = acc[m2]; }
         }
     }
 }

@@ -46,13 +46,14 @@ const uint GATED_NORM_QUANT = 20u;
 const uint SILU_MUL_QUANT   = 21u;
 const uint SIGMUL_QUANT     = 22u;
 
-// quantize a contiguous slice in place in this workgroup: `src` elems
+// quantize a slice: read src at sbase, write dst/sc at dbase (dbase = m*n
+// when dst is a shared [M][k] batch buffer; 0 for single-token graphs).
 // [qbase, qbase + qn) -> packed int8 into `dst`, per-32 scales into `sc`.
 // thread gt owns group gt (qn/32 groups). Call AFTER a barrier().
-#define QPASS(src, dst, sc, qbase, qn) \
+#define QPASS(src, dst, sc, sbase, dbase, qn) \
     { \
-        uint qoff = (qbase) + t * 32u; \
-        if (qoff + 32u <= (qbase) + (qn)) { \
+        uint qoff = (sbase) + t * 32u; \
+        if (qoff + 32u <= (sbase) + (qn)) { \
             float amax = 0.0; \
             for (uint i = 0u; i < 32u; ++i) { amax = max(amax, abs(src[qoff + i])); } \
             float d = amax / 127.0; \
@@ -63,9 +64,9 @@ const uint SIGMUL_QUANT     = 22u;
                     int q = int(round(src[qoff + 4u * j + i] * inv)); \
                     pk |= (uint(q) & 0xFFu) << (8u * i); \
                 } \
-                dst[(qoff) / 4u + j] = uintBitsToFloat(pk); \
+                dst[((dbase) + qoff) / 4u + j] = uintBitsToFloat(pk); \
             } \
-            sc[qoff / 32u] = d; \
+            sc[((dbase) + qoff) / 32u] = d; \
         } \
     }
 
@@ -231,7 +232,7 @@ void main() {
         float scale = 1.0 / sqrt(red[0] / float(pc.n) + pc.p0);
         for (uint i = t; i < pc.n; i += 256u) { O[i] = A[i] * scale * W[i]; }
         barrier();
-        QPASS(O, B, V, 0u, pc.n)
+        QPASS(O, B, V, 0u, pc.a0, pc.n)
     } else if (pc.op == QUANT) {
         // int8 activation quantization, one thread per 32-group, mirroring
         // quant::quantize_acts: q = round(x * 127/amax), scale = amax/127.
@@ -269,17 +270,17 @@ void main() {
             A[g * hd + t] = A[g * hd + t] * scale * W[t] * silu(B[g * hd + t]);
         }
         barrier();
-        QPASS(A, O, V, g * hd, hd)
+        QPASS(A, O, V, g * hd, pc.a2, hd)
     } else if (pc.op == SILU_MUL_QUANT) {
         // SILU_MUL (A in place) then in-dispatch QUANT: O = q8, V = sa.
         if (gt < pc.n) { A[gt] = silu(A[gt]) * B[gt]; }
         barrier();
-        QPASS(A, O, V, g * 256u, 256u)
+        QPASS(A, O, V, g * 256u, pc.a0, 256u)
     } else if (pc.op == SIGMUL_QUANT) {
         // SIGMUL (A in place) then in-dispatch QUANT: O = q8, V = sa.
         if (gt < pc.n) { A[gt] = A[gt] * sigmoid(B[pc.a2 + gt]); }
         barrier();
-        QPASS(A, O, V, g * 256u, 256u)
+        QPASS(A, O, V, g * 256u, pc.a0, 256u)
     } else if (pc.op == CONV) {
         // A = new qkv row, B = conv state [3*cd], W = conv1d [cd][4]
         // channel-major, OUT = silu(conv). d_conv == 4 only (qwen35).
