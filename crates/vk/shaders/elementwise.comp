@@ -221,8 +221,9 @@ void main() {
         if (t == 0u) { O[0] = float(redi[0]); }
     } else if (pc.op == RMS_NORM_QUANT) {
         // RMS_NORM_OUT then in-dispatch QUANT of the freshly written O.
+        // a2 = A offset (the draft's [3][e] emb plane slots)
         float acc = 0.0;
-        for (uint i = t; i < pc.n; i += 256u) { acc += A[i] * A[i]; }
+        for (uint i = t; i < pc.n; i += 256u) { acc += A[pc.a2 + i] * A[pc.a2 + i]; }
         red[t] = acc;
         barrier();
         for (uint s2 = 128u; s2 > 0u; s2 >>= 1u) {
@@ -231,7 +232,7 @@ void main() {
         }
         float scale = 1.0 / sqrt(red[0] / float(pc.n) + pc.p0);
         // a1 = O offset (eh_proj concat: e_norm at 0, h_norm at n)
-        for (uint i = t; i < pc.n; i += 256u) { O[pc.a1 + i] = A[i] * scale * W[i]; }
+        for (uint i = t; i < pc.n; i += 256u) { O[pc.a1 + i] = A[pc.a2 + i] * scale * W[i]; }
         barrier();
         QPASS(O, B, V, pc.a1, pc.a0, pc.n)
     } else if (pc.op == QUANT) {

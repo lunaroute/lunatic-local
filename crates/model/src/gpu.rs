@@ -1245,6 +1245,8 @@ pub struct MtpDraft {
     pub steps_a: Vec<Step>,
     /// pass B: full pass with lm head + argmax
     pub steps_b: Vec<Step>,
+    /// pass C: like B but reads emb slot 2
+    pub steps_c: Vec<Step>,
     pub pipes: Vec<Pipe>,
     pub keep: Vec<Buf>,
     pub i_h: usize,
@@ -1423,7 +1425,7 @@ fn build_mtp(
         Ok(keep.len() - 1)
     }
     let i_h = alloc(&mut keep, gpu, e)?;
-    let i_emb = alloc(&mut keep, gpu, e)?;
+    let i_emb = alloc(&mut keep, gpu, 3 * e)?; // [3][e] emb plane
     let i_concat = alloc(&mut keep, gpu, 2 * e)?;
     let q8_concat = alloc(&mut keep, gpu, 2 * e / 4 + 4)?;
     let sa_concat = alloc(&mut keep, gpu, 2 * e / 32 + 4)?;
@@ -1484,6 +1486,10 @@ fn build_mtp(
     }
 
     let p_e = push_pipe(&mut pipes, Elem::new(gpu, b!(i_emb), b!(q8_concat), b!(w_enorm), b!(sa_concat), b!(i_concat))?.pipe);
+    // passes B and C read emb slots 1 and 2 via the A offset — allows one
+    // batched upload for A+B before the d2 readback
+    let p_e2 = push_pipe(&mut pipes, Elem::new(gpu, b!(i_emb), b!(q8_concat), b!(w_enorm), b!(sa_concat), b!(i_concat))?.pipe);
+    let p_e3 = push_pipe(&mut pipes, Elem::new(gpu, b!(i_emb), b!(q8_concat), b!(w_enorm), b!(sa_concat), b!(i_concat))?.pipe);
     let p_h = push_pipe(&mut pipes, Elem::new(gpu, b!(i_h), b!(q8_concat), b!(w_hnorm), b!(sa_concat), b!(i_concat))?.pipe);
     let p_anorm = push_pipe(&mut pipes, Elem::new(gpu, b!(i_h), b!(q8_xn), b!(w_anorm), b!(sa_xn), b!(i_xn))?.pipe);
     let p_unsplit = push_pipe(&mut pipes, Elem::new(gpu, b!(i_qfull), b!(i_dummy), b!(i_dummy), b!(i_dummy), b!(i_qg))?.pipe);
@@ -1535,13 +1541,17 @@ fn build_mtp(
         st
     };
     let mut steps_b = steps_a.clone();
+    steps_b[0] = Step::Fixed(p_e2, push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, e as u32), 1);
     mv(&mut steps_b, "output.weight");
     steps_b.push(Step::Fixed(p_argmax, push(elementwise::ARGMAX, vocab as u32, 0.0, 0.0, 0, 0, 0), 1));
+    let mut steps_c = steps_b.clone();
+    steps_c[0] = Step::Fixed(p_e3, push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, (2 * e) as u32), 1);
 
     Ok(MtpDraft {
         debug_max_steps: None,
         steps_a,
         steps_b,
+        steps_c,
         pipes,
         keep,
         i_h,
@@ -1697,8 +1707,14 @@ impl GpuDecode {
 
     /// One draft pass. `full` = pass B (lm head + argmax); pass A only
     /// advances t_h_nextn (the h buffer) for chaining.
-    pub fn draft_step(&self, gpu: &Gpu, full: bool, pos: u32) -> Result<Option<u32>> {
-        let steps = if full { &self.mtp.steps_b } else { &self.mtp.steps_a };
+    /// pass 0 = A (headless, emb slot 0), 1 = B (head, slot 1), 2 = C (head, slot 2)
+    pub fn draft_step(&self, gpu: &Gpu, pass: u8, pos: u32) -> Result<Option<u32>> {
+        let steps = match pass {
+            0 => &self.mtp.steps_a,
+            1 => &self.mtp.steps_b,
+            _ => &self.mtp.steps_c,
+        };
+        let full = pass != 0;
         let limit = self.mtp.debug_max_steps.unwrap_or(steps.len());
         let mut dyn_pushes: Vec<Vec<u8>> = Vec::new();
         for st in steps.iter().take(limit) {
@@ -1779,7 +1795,36 @@ impl GpuDecode {
         Ok(())
     }
 
-    /// dequant an embedding row into the draft's emb buffer
+    /// dequant embedding rows for tokens[start..] into one host buffer and
+    /// upload once into plane slots [start..] — one transfer for the batch
+    pub fn mtp_set_emb_batch(&self, gpu: &Gpu, g: &Gguf, tokens: &[u32], start: usize) -> Result<()> {
+        let e = self.cfg.n_embd as usize;
+        let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
+        let bytes = g.tensor_bytes("token_embd.weight")?;
+        let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let blocks_per_row = e.div_ceil(be);
+        let mut rows = vec![0f32; tokens.len() * e];
+        for (r, tok) in tokens.iter().enumerate() {
+            let start_b = *tok as usize * blocks_per_row;
+            for (i, src) in bytes[start_b * bb..(start_b + blocks_per_row) * bb]
+                .chunks_exact(bb)
+                .take(e.div_ceil(be))
+                .enumerate()
+            {
+                quant::dequant_block(canon, src, &mut rows[r * e + i * be..r * e + (i + 1) * be]);
+            }
+        }
+        gpu.write_buf_at(
+            &self.mtp.keep[self.mtp.i_emb],
+            (start * e * 4) as u64,
+            bytemuck::cast_slice(&rows),
+        )?;
+        Ok(())
+    }
+
+    /// dequant an embedding row into the draft's emb buffer (slot 0)
     pub fn mtp_set_emb(&self, gpu: &Gpu, g: &Gguf, token: u32) -> Result<()> {
         let e = self.cfg.n_embd as usize;
         let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
@@ -1849,7 +1894,7 @@ impl GpuDecode {
             for m in 0..l {
                 self.mtp_set_h(gpu, self.v_hnorm_buf(m))?;
                 self.mtp_set_emb(gpu, g, trio[m])?;
-                let _ = self.draft_step(gpu, false, (ppos + m) as u32)?;
+                let _ = self.draft_step(gpu, 0, (ppos + m) as u32)?;
             }
             ppos += l;
             h_src = l as u8;
@@ -1873,14 +1918,14 @@ impl GpuDecode {
                 n => self.v_hnorm_buf((n - 1) as usize),
             };
             self.mtp_set_h(gpu, h)?;
-            self.mtp_set_emb(gpu, g, last_tok)?;
-            let _ = self.draft_step(gpu, false, pos)?;
+            // one transfer for passes A and B (slots 0/1)
+            self.mtp_set_emb_batch(gpu, g, &[last_tok, pending], 0)?;
+            let _ = self.draft_step(gpu, 0, pos)?;
             // pass B: propose the token after `pending`
-            self.mtp_set_emb(gpu, g, pending)?;
-            let d2 = self.draft_step(gpu, true, pos + 1)?.context("draft argmax")?;
+            let d2 = self.draft_step(gpu, 1, pos + 1)?.context("draft argmax")?;
             // pass C: chain on (t_hB, emb(d2)), propose the token after d2
-            self.mtp_set_emb(gpu, g, d2)?;
-            let d3 = self.draft_step(gpu, true, pos + 2)?.context("draft argmax")?;
+            self.mtp_set_emb_batch(gpu, g, &[d2], 2)?;
+            let d3 = self.draft_step(gpu, 2, pos + 2)?.context("draft argmax")?;
             t_draft += ta.elapsed().as_secs_f64();
             // verify [pending, d2, d3]
             let tv = std::time::Instant::now();

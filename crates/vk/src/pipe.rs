@@ -98,11 +98,16 @@ impl Gpu {
     }
 
     pub fn write_buf(&self, buf: &Buf, data: &[u8]) -> Result<()> {
-        assert!(data.len() as u64 <= buf.size);
+        self.write_buf_at(buf, 0, data)
+    }
+
+    /// write at a byte offset (slot writes into batched planes)
+    pub fn write_buf_at(&self, buf: &Buf, off: u64, data: &[u8]) -> Result<()> {
+        assert!(off + data.len() as u64 <= buf.size);
         if !buf.host_visible {
             anyhow::bail!("staging upload not implemented; buffer is not host visible");
         }
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr, data.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr.add(off as usize), data.len()) };
         Ok(())
     }
 
