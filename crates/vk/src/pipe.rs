@@ -83,7 +83,11 @@ impl Gpu {
         let buffer = self.device.create_buffer(&info, None)?;
         let req = self.device.get_buffer_memory_requirements(buffer);
 
-        // prefer device-local + host-visible (UMA), else plain device-local
+        // prefer device-local + host-visible (UMA), else plain device-local.
+        // NB: HOST_CACHED breaks the CPU->GPU direction (copy-engine reads
+        // don't snoop CPU private caches — measured); WC keeps CPU stores
+        // write-through-visible. GPU->CPU visibility is handled by the
+        // publish kernel's scalar stores, not the memory type.
         let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
         let (idx, host_visible) = match self.find_memory_type(req.memory_type_bits, want, vk::MemoryPropertyFlags::empty()) {
             Ok(i) => (i, true),

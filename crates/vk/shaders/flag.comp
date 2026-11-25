@@ -1,0 +1,67 @@
+#version 450
+// GPU-CPU handshake on a host-visible flag buffer (shared-LLC coherent).
+// op 0 = SIGNAL: flags[a0] = a1.
+// op 1 = WAIT: volatile spin until flags[a0] == a1 (bounded).
+// op 2 = CHECKSUM: hash n u32 words of the plane buffer (binding 1) and
+//      write the hash to flags[a0]. The host verifies its own view of
+//      the plane against this hash before touching it: the GPU's flag
+//      write can become host-visible before its bulk data writes do
+//      (measured: the CPU read a zero page on the first wave).
+layout(local_size_x = 1) in;
+layout(binding = 0) buffer F { volatile uint flags[]; };
+layout(binding = 1) readonly buffer P { uint words[]; };
+layout(binding = 2) readonly buffer S { uint scales[]; };
+layout(binding = 3) buffer D { uint twin[]; };
+layout(binding = 4) buffer E { uint twin_sa[]; };
+// CPU-written staging: MUST be volatile — GLSL volatile reads bypass
+// the GPU's L2, which otherwise serves stale lines the CPU's writes
+// cannot invalidate (measured: the consume copied the previous run's
+// rows). GPU-written buffers stay non-volatile (their L2 is fresh).
+layout(binding = 5) readonly volatile buffer V { uint staged[]; };
+layout(push_constant) uniform PC { uint op; uint idx; uint val; } pc;
+void main() {
+    if (pc.op == 0u) {
+        flags[pc.idx] = pc.val;
+    } else if (pc.op == 1u) {
+        // backoff: pad flag reads with ALU work — a bare read loop
+        // saturates the coherence fabric and starves the CPU lane's
+        // uncached reads (measured 5000x slowdown of its matvecs).
+        uint n = 0u;
+        while (flags[pc.idx] != pc.val && n < 4000000000u) {
+            for (uint j = 0u; j < 256u; ++j) { n += j * 7u + 3u; }
+        }
+    } else if (pc.op == 4u) {
+        // publish: single-thread SCALAR copy into the twins, hashing
+        // every word as it goes. The loop-carried hash dependency blocks
+        // store vectorization; scalar stores take the write-through
+        // path that mid-submit CPU reads observe (the plane's
+        // many-thread streaming stores stay L2-buffered, measured).
+        // The final hash lands in the INPUT flag slot only — never
+        // touch the DONE slot's cache line here (the GPU's WAIT polls
+        // it; a dirty L2 line hides the CPU's done write).
+        uint h = 2166136261u;
+        for (uint i = 0u; i < pc.val; ++i) {
+            uint x = words[i];
+            h = h * 16777619u ^ x;
+            twin[i] = x;
+        }
+        for (uint i = 0u; i < pc.val / 8u; ++i) {
+            uint x = scales[i];
+            h = h * 16777619u ^ x;
+            twin_sa[i] = x;
+        }
+        flags[pc.idx] = h;
+    } else if (pc.op == 5u) {
+        // reverse publish: copy the CPU's staged rows [idx, val) from
+        // the volatile binding 5 into binding 3. A GPU store is fresh
+        // for all subsequent GPU consumers by construction.
+        for (uint i = pc.idx; i < pc.val; ++i) {
+            twin[i] = staged[i];
+        }
+    } else {
+        // op 6: offset probe copy — words[idx..val) into twin[0..).
+        for (uint j = 0u; j < pc.val - pc.idx; ++j) {
+            twin[j] = words[pc.idx + j];
+        }
+    }
+}

@@ -5,6 +5,7 @@
 //! and a freed buffer leaves dangling descriptors.
 use crate::cpu::dequant_full;
 use crate::{BlockKind, Config};
+use crate::cpu_lane;
 use crate::sample;
 use anyhow::{Context, Result};
 use gguf::Gguf;
@@ -17,6 +18,15 @@ use std::collections::HashMap;
 #[derive(Clone)]
 enum Step {
     Fixed(usize, Vec<u8>, u32),
+    /// CPU-lane wait (pi == flag_wait_pi): spin on flags[idx] == seq.
+    Flag(u32, u32, u32),
+    /// CPU-lane publish: copy-engine the wave's (plane, scales) to the
+    /// CPU twins, then checksum the TWIN into flags[idx]. The shader-L2
+    /// write-back leaves GPU-written lines invisible to mid-submit CPU
+    /// reads (measured); copy-engine transfers land in the LLC directly
+    /// (read_role is the proven-fresh path). (plane keep-idx, words,
+    /// flag idx, checksum pipe idx)
+    Publish(usize, u32, u32, u32),
     /// (pipe index, groups, which dynamic push, token offset for pos)
     Dyn(usize, u32, Dyn, u32),
     /// capture block `blk`'s post-token-`level` SSM slice (level 0/1)
@@ -54,12 +64,77 @@ pub struct GpuDecode {
     pub debug_max_steps: Option<usize>,
     /// debug: time only the matvec dispatches (garbage output, valid timing)
     pub debug_only_matvecs: bool,
+    /// CPU lane (row-split matvecs): the flag pipes live at the end of
+    /// `pipes`; seq is the per-token handshake number
+    pub lane: Option<cpu_lane::CpuLane>,
+    lane_plan: Option<&'static cpu_lane::LanePlan>,
+    cs_pi: Option<[usize; 5]>,
+    flag_wait_pi: usize,
+    /// act-plane keep-idx -> (sa keep-idx, twin keep-idx, twin sa keep-idx)
+    twin_of: std::collections::HashMap<usize, (usize, usize, usize)>,
+    /// (out keep-idx, wave parity) -> staging keep-idx (CPU-written rows)
+    staging_of: std::collections::HashMap<(usize, usize), usize>,
+    seq: std::cell::Cell<u32>,
     role_idx: std::collections::HashMap<&'static str, (usize, usize)>, // (keep idx, floats)
 }
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
     pipes.push(p);
     pipes.len() - 1
+}
+
+/// Append the wave's consume steps: one GPU-side copy per participating
+/// tensor, staging[split..rows) -> out[split..rows). The CPU writes the
+/// staging; a GPU store makes the rows visible to all later GPU
+/// consumers (the CPU's own writes cannot invalidate the GPU's L2).
+#[allow(clippy::too_many_arguments)]
+fn lane_consumes(
+    gpu: &Gpu,
+    sc: &Sidecar,
+    keep: &mut Vec<Buf>,
+    pipes: &mut Vec<Pipe>,
+    flags_i: usize,
+    staging_of: &mut std::collections::HashMap<(usize, usize), usize>,
+    consume_pi_of: &mut std::collections::HashMap<(usize, usize), usize>,
+    specs: &[(&str, usize, usize, usize)],
+    share: f32,
+    wave_no: u32,
+    steps: &mut Vec<Step>,
+) -> anyhow::Result<()> {
+    let parity = (wave_no as usize) & 1;
+    for (name, _q8, _sa, outi) in specs {
+        let e = match sc.tensor(name) {
+            Some(e) => e,
+            None => continue,
+        };
+        if e.canonical != quant::Canonical::Iq4Xs {
+            continue;
+        }
+        let rows = e.rows as u32;
+        let split = ((rows as f32) * (1.0 - share)) as u32 & !7u32;
+        if split >= rows {
+            continue;
+        }
+        let key = (*outi, parity);
+        let stg = if let Some(&s) = staging_of.get(&key) {
+            s
+        } else {
+            let b = gpu.alloc(rows as u64 * 4)?;
+            keep.push(b);
+            let s = keep.len() - 1;
+            staging_of.insert(key, s);
+            s
+        };
+        let pi = if let Some(&p) = consume_pi_of.get(&key) {
+            p
+        } else {
+            let p = push_pipe(pipes, vk::consume_pipe(gpu, &keep[flags_i], &keep[stg], &keep[*outi])?);
+            consume_pi_of.insert(key, p);
+            p
+        };
+        steps.push(Step::Fixed(pi, vk::flag_push(5, split, rows), 1));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -183,6 +258,8 @@ impl GpuDecode {
             role!("attn", i_attn, nh * hd);
             role!("logits", i_logits, vocab as usize);
             role!("ssm", i_ssm, n_gdn * hv * sk * sk);
+            role!("q8_xn_dbg", q8_xn, e / 4);
+            role!("sa_xn_dbg", sa_xn, e / 32);
             role!("conv_state", i_conv_state, n_gdn * 3 * cd);
         }
         // per-sequence state to zero between requests, in BYTES (KV is f16)
@@ -348,6 +425,140 @@ impl GpuDecode {
         let quant_ffnmid = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gatef), b!(i_y), b!(i_h), b!(sa_ffnmid), b!(q8_ffnmid))?.pipe);
         let quant_attn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_attn), b!(i_y), b!(i_h), b!(sa_attn), b!(q8_attn))?.pipe);
 
+        // ---- CPU lane (v1: IQ4_XS row-split on the plain graph) ----
+        let share: f32 = std::env::var("QWEN_CPU_SHARE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        let mut lane: Option<cpu_lane::CpuLane> = None;
+        let mut lane_plan: Option<&'static cpu_lane::LanePlan> = None;
+        let mut cs_pi: Option<[usize; 5]> = None;
+        let mut flag_wait_pi = 0usize;
+        let cpu_on = share > 0.0;
+        let part = |name: &str| -> bool {
+            cpu_on
+                && kernels::Resident::plan(sc, name)
+                    .map(|p| p.canonical == quant::Canonical::Iq4Xs)
+                    .unwrap_or(false)
+        };
+        // one wave slot pair; (name, q8 plane, sa plane, out role)
+        let mut waves: Vec<cpu_lane::Wave> = Vec::new();
+        let mut wave_no: u32 = 0;
+        let mut twin_of: std::collections::HashMap<usize, (usize, usize, usize)> =
+            std::collections::HashMap::new();
+        // (out keep-idx, wave parity) -> staging keep-idx / consume pipe
+        // idx. Parity double-buffering: the GPU's L2 caches the staging
+        // lines a consume reads and CPU writes cannot invalidate them
+        // (measured) — the next wave would copy the PREVIOUS wave's
+        // rows. One block's matvec traffic evicts the L2, so alternating
+        // buffers per wave keeps the read lines cold.
+        let mut staging_of: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+        let mut consume_pi_of: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+        let mk_wave = |sc: &Sidecar,
+                       keep: &[Buf],
+                       specs: &[(&str, usize, usize, usize)],
+                       w: u32,
+                       plane: usize,
+                       _sa: usize,
+                       words: u32,
+                       twins: &std::collections::HashMap<usize, (usize, usize, usize)>,
+                       staging: &std::collections::HashMap<(usize, usize), usize>|
+         -> Option<cpu_lane::Wave> {
+            let mut ts: Vec<cpu_lane::CpuTensor> = Vec::new();
+            for (name, q8i, sai, outi) in specs {
+                let e = sc.tensor(name)?;
+                // v1: only the format the CPU kernel implements
+                if e.canonical != quant::Canonical::Iq4Xs {
+                    continue;
+                }
+                let split = ((e.rows as f32) * (1.0 - share)) as u32 & !7u32;
+                if split >= e.rows as u32 {
+                    continue;
+                }
+                // the CPU reads the twin (copy-engine published), not the
+                // GPU's L2-buffered plane
+                let (sa_i, tw_i, tw_sa_i) = *twins.get(q8i).expect("wave plane has no twin");
+                let t = cpu_lane::CpuTensor {
+                    codes: sc.codes(e).as_ptr(),
+                    params: sc.params(e).as_ptr(),
+                    rows: e.rows as u32,
+                    blocks_per_row: (e.n_blocks / e.rows) as u32,
+                    act: keep[tw_i].ptr as *const u32,
+                    scales: keep[tw_sa_i].ptr as *const f32,
+                    out: keep[*staging.get(&(*outi, (w as usize) & 1)).expect("no staging")].ptr as *mut f32,
+                    split,
+                };
+                if std::env::var_os("QWEN_LANE_DEBUG").is_some() {
+                    eprintln!(
+                        "lane tensor {name}: rows={} bpr={} split={} act={:p} sa={:p} out={:p} codes={:p}",
+                        t.rows, t.blocks_per_row, t.split, t.act, t.scales, t.out, t.codes
+                    );
+                }
+                ts.push(t);
+            }
+            if ts.is_empty() {
+                return None;
+            }
+            let (sa_i, tw_i, tw_sa_i) = *twins.get(&plane).expect("wave plane has no twin");
+            Some(cpu_lane::Wave {
+                input_flag: w * 32,
+                done_flag: w * 32 + 16,
+                plane: keep[tw_i].ptr as *const u32,
+                words,
+                scales: keep[tw_sa_i].ptr as *const u32,
+                tensors: Box::leak(ts.into_boxed_slice()),
+            })
+        };
+        let mut fi = 0usize;
+        if cpu_on {
+            // one 64B line per wave: input slots [w*32], done [w*32+16]
+            let flags = gpu.alloc(64 * 1024)?;
+            gpu.write_buf(&flags, &vec![0u8; 64 * 1024])?;
+            keep.push(flags);
+            fi = keep.len() - 1;
+            let (_sp, wp) = vk::flag_pipes(gpu, &keep[fi])?;
+            flag_wait_pi = push_pipe(&mut pipes, wp);
+            let mut cs = [0usize; 5]; // xn, gdn, attn, hnorm, ffnmid
+            for (k, (plane, sa, pnw, saw)) in [
+                (q8_xn, sa_xn, e / 4, e / 32),
+                (q8_gdn, sa_gdn, inner / 4, inner / 32),
+                (q8_attn, sa_attn, nh * hd / 4, nh * hd / 32),
+                (q8_hnorm, sa_hnorm, e / 4, e / 32),
+                (q8_ffnmid, sa_ffnmid, ffn / 4, ffn / 32),
+            ].into_iter().enumerate() {
+                let tw = alloc(&mut keep, gpu, pnw + 4)?;
+                let tw_sa = alloc(&mut keep, gpu, saw + 4)?;
+                twin_of.insert(plane, (sa, tw, tw_sa));
+                cs[k] = push_pipe(
+                    &mut pipes,
+                    vk::publish_pipe(gpu, &keep[fi], &keep[plane], &keep[sa], &keep[tw], &keep[tw_sa])?,
+                );
+            }
+            cs_pi = Some(cs);
+            // one-time L2 flush: stream >> L2 bytes so the first wave's
+            // consume doesn't read the previous process's stale staging
+            // lines (the L2 survives process death; within a run the
+            // per-wave weight traffic evicts everything between
+            // same-parity waves).
+            let _ = vk::probe_bw(gpu, 512 << 20, 256);
+            // GPU keeps rows [0, split): patch the plain graph's pushes.
+            // The verify/draft graphs build their own pushes from the same
+            // metas' weights, untouched — only push bytes live per graph.
+            let double = std::env::var_os("QWEN_CPU_DOUBLE").is_some();
+            for m in matvecs.iter_mut() {
+                if part(&m.name) && !double {
+                    let e = match sc.tensor(&m.name) { Some(e) => e, None => continue };
+                    let split = ((e.rows as f32) * (1.0 - share)) as u32 & !7u32;
+                    m.push[0..4].copy_from_slice(&split.to_le_bytes());
+                    m.groups = split / 8;
+                }
+            }
+            lane = Some(cpu_lane::CpuLane::spawn(
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(16),
+                keep[fi].ptr as usize,
+            ));
+        }
+
         // ---- schedule ----
         let eps = cfg.rms_eps;
         let rd = cfg.rope_dims;
@@ -365,6 +576,20 @@ impl GpuDecode {
                 BlockKind::Gdn => {
                     let blk = gdn_no;
                     gdn_no += 1;
+                    let n_qkv = format!("blk.{il}.attn_qkv.weight");
+                    let n_gate = format!("blk.{il}.attn_gate.weight");
+                    let n_beta = format!("blk.{il}.ssm_beta.weight");
+                    let n_alpha = format!("blk.{il}.ssm_alpha.weight");
+                    let xn_specs = [
+                        (n_qkv.as_str(), q8_xn, sa_xn, i_qkv),
+                        (n_gate.as_str(), q8_xn, sa_xn, i_z),
+                        (n_beta.as_str(), q8_xn, sa_xn, i_beta),
+                        (n_alpha.as_str(), q8_xn, sa_xn, i_alpha),
+                    ];
+                    let xn_part = cpu_on && xn_specs.iter().any(|(n, ..)| part(n));
+                    if xn_part {
+                        steps.push(Step::Publish(q8_xn, (e / 4) as u32, wave_no * 32, cs_pi.unwrap()[0] as u32));
+                    }
                     for name in [
                         format!("blk.{il}.attn_qkv.weight"),
                         format!("blk.{il}.attn_gate.weight"),
@@ -373,6 +598,16 @@ impl GpuDecode {
                     ] {
                         let mi = matvecs.iter().position(|m| m.name == name).unwrap();
                         steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
+                    }
+                    if xn_part {
+                        steps.push(Step::Flag(flag_wait_pi as u32, wave_no * 32 + 16, 0));
+                        lane_consumes(gpu, sc, &mut keep, &mut pipes, fi, &mut staging_of, &mut consume_pi_of, &xn_specs, share, wave_no, &mut steps)?;
+                        if let Some(w) = mk_wave(sc, &keep, &xn_specs, wave_no, q8_xn, sa_xn, (e / 4) as u32, &twin_of, &staging_of) {
+                            waves.push(w);
+                            wave_no += 1;
+                        } else {
+                            unreachable!("participating wave with no tensors")
+                        }
                     }
                     steps.push(Step::Fixed(
                         ab_idx[&il],
@@ -407,12 +642,49 @@ impl GpuDecode {
                     ));
                     let name = format!("blk.{il}.ssm_out.weight");
                     let mi = matvecs.iter().position(|m| m.name == name).unwrap();
+                    let gdn_part = cpu_on && part(&name);
+                    if gdn_part {
+                        steps.push(Step::Publish(q8_gdn, (inner / 4) as u32, wave_no * 32, cs_pi.unwrap()[1] as u32));
+                    }
                     steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
+                    if gdn_part {
+                        steps.push(Step::Flag(flag_wait_pi as u32, wave_no * 32 + 16, 0));
+                        let specs = [(name.as_str(), q8_gdn, sa_gdn, i_y)];
+                        lane_consumes(gpu, sc, &mut keep, &mut pipes, fi, &mut staging_of, &mut consume_pi_of, &specs, share, wave_no, &mut steps)?;
+                        if let Some(w) = mk_wave(sc, &keep, &specs, wave_no, q8_gdn, sa_gdn, (inner / 4) as u32, &twin_of, &staging_of) {
+                            waves.push(w);
+                            wave_no += 1;
+                        } else {
+                            unreachable!()
+                        }
+                    }
                 }
                 BlockKind::Attn => {
-                    let name = format!("blk.{il}.attn_q.weight");
+                    let aq = format!("blk.{il}.attn_q.weight");
+                    let ak = format!("blk.{il}.attn_k.weight");
+                    let av = format!("blk.{il}.attn_v.weight");
+                    let axn_part = cpu_on && (part(&aq) || part(&ak) || part(&av));
+                    if axn_part {
+                        steps.push(Step::Publish(q8_xn, (e / 4) as u32, wave_no * 32, cs_pi.unwrap()[0] as u32));
+                    }
+                    let name = aq.clone();
                     let mi = matvecs.iter().position(|m| m.name == name).unwrap();
                     steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
+                    if axn_part {
+                        steps.push(Step::Flag(flag_wait_pi as u32, wave_no * 32 + 16, 0));
+                        let specs = [
+                            (aq.as_str(), q8_xn, sa_xn, i_qfull),
+                            (ak.as_str(), q8_xn, sa_xn, i_k),
+                            (av.as_str(), q8_xn, sa_xn, i_v),
+                        ];
+                        lane_consumes(gpu, sc, &mut keep, &mut pipes, fi, &mut staging_of, &mut consume_pi_of, &specs, share, wave_no, &mut steps)?;
+                        if let Some(w) = mk_wave(sc, &keep, &specs, wave_no, q8_xn, sa_xn, (e / 4) as u32, &twin_of, &staging_of) {
+                            waves.push(w);
+                            wave_no += 1;
+                        } else {
+                            unreachable!()
+                        }
+                    }
                     steps.push(Step::Fixed(
                         unsplit,
                         push(elementwise::UNSPLIT, (nh * hd) as u32, 0.0, 0.0, 0, hd as u32, 0),
@@ -443,7 +715,22 @@ impl GpuDecode {
                     ));
                     let name = format!("blk.{il}.attn_output.weight");
                     let mi = matvecs.iter().position(|m| m.name == name).unwrap();
+                    let aout_part = cpu_on && part(&name);
+                    if aout_part {
+                        steps.push(Step::Publish(q8_attn, (nh * hd / 4) as u32, wave_no * 32, cs_pi.unwrap()[2] as u32));
+                    }
                     steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
+                    if aout_part {
+                        steps.push(Step::Flag(flag_wait_pi as u32, wave_no * 32 + 16, 0));
+                        let specs = [(name.as_str(), q8_attn, sa_attn, i_y)];
+                        lane_consumes(gpu, sc, &mut keep, &mut pipes, fi, &mut staging_of, &mut consume_pi_of, &specs, share, wave_no, &mut steps)?;
+                        if let Some(w) = mk_wave(sc, &keep, &specs, wave_no, q8_attn, sa_attn, (nh * hd / 4) as u32, &twin_of, &staging_of) {
+                            waves.push(w);
+                            wave_no += 1;
+                        } else {
+                            unreachable!()
+                        }
+                    }
                 }
                 BlockKind::Mtp => {}
             }
@@ -451,9 +738,29 @@ impl GpuDecode {
             steps.push(Step::Fixed(
                 post_idx[&il], push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0), 1,
             ));
-            for name in [format!("blk.{il}.ffn_gate.weight"), format!("blk.{il}.ffn_up.weight")] {
+            let fg = format!("blk.{il}.ffn_gate.weight");
+            let fu = format!("blk.{il}.ffn_up.weight");
+            let h_part = cpu_on && (part(&fg) || part(&fu));
+            if h_part {
+                steps.push(Step::Publish(q8_hnorm, (e / 4) as u32, wave_no * 32, cs_pi.unwrap()[3] as u32));
+            }
+            for name in [fg.clone(), fu.clone()] {
                 let mi = matvecs.iter().position(|m| m.name == name).unwrap();
                 steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
+            }
+            if h_part {
+                steps.push(Step::Flag(flag_wait_pi as u32, wave_no * 32 + 16, 0));
+                let specs = [
+                    (fg.as_str(), q8_hnorm, sa_hnorm, i_gatef),
+                    (fu.as_str(), q8_hnorm, sa_hnorm, i_upf),
+                ];
+                lane_consumes(gpu, sc, &mut keep, &mut pipes, fi, &mut staging_of, &mut consume_pi_of, &specs, share, wave_no, &mut steps)?;
+                if let Some(w) = mk_wave(sc, &keep, &specs, wave_no, q8_hnorm, sa_hnorm, (e / 4) as u32, &twin_of, &staging_of) {
+                    waves.push(w);
+                    wave_no += 1;
+                } else {
+                    unreachable!()
+                }
             }
             steps.push(Step::Fixed(
                 silu_mul, push(elementwise::SILU_MUL_QUANT, ffn as u32, 0.0, 0.0, 0, 0, 0),
@@ -461,7 +768,22 @@ impl GpuDecode {
             ));
             let name = format!("blk.{il}.ffn_down.weight");
             let mi = matvecs.iter().position(|m| m.name == name).unwrap();
+            let fd_part = cpu_on && part(&name);
+            if fd_part {
+                steps.push(Step::Publish(q8_ffnmid, (ffn / 4) as u32, wave_no * 32, cs_pi.unwrap()[4] as u32));
+            }
             steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
+            if fd_part {
+                steps.push(Step::Flag(flag_wait_pi as u32, wave_no * 32 + 16, 0));
+                let specs = [(name.as_str(), q8_ffnmid, sa_ffnmid, i_y)];
+                lane_consumes(gpu, sc, &mut keep, &mut pipes, fi, &mut staging_of, &mut consume_pi_of, &specs, share, wave_no, &mut steps)?;
+                if let Some(w) = mk_wave(sc, &keep, &specs, wave_no, q8_ffnmid, sa_ffnmid, (ffn / 4) as u32, &twin_of, &staging_of) {
+                    waves.push(w);
+                    wave_no += 1;
+                } else {
+                    unreachable!()
+                }
+            }
             steps.push(Step::Fixed(add, push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256));
         }
         steps.push(Step::Fixed(
@@ -475,6 +797,9 @@ impl GpuDecode {
             argmax, push(elementwise::ARGMAX, vocab, 0.0, 0.0, 0, 0, 0), 1,
         ));
 
+        if cpu_on {
+            lane_plan = Some(Box::leak(Box::new(cpu_lane::LanePlan { seq: 0, waves })));
+        }
         let v = build_verify(g, cfg, sc, gpu, &keep, &matvecs, &kv_idx, i_ssm, i_conv_state, ctx, 3)?;
         let mtp = build_mtp(g, cfg, sc, gpu, &matvecs, ctx)?;
 
@@ -495,6 +820,13 @@ impl GpuDecode {
             ctx,
             debug_max_steps: None,
             debug_only_matvecs: false,
+            lane,
+            lane_plan,
+            cs_pi,
+            flag_wait_pi,
+            twin_of,
+            staging_of: staging_of.clone(),
+            seq: std::cell::Cell::new(0),
             role_idx,
         };
         Ok(graph)
@@ -523,8 +855,26 @@ impl GpuDecode {
             gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&emb))?;
         }
 
-        // dynamic pushes first (stable addresses for the dispatch list)
+        // the lane must see the same seq the schedule's flags will carry
+        let seq = self.seq.get() + 1;
+        if let (Some(lane), Some(plan)) = (&self.lane, self.lane_plan) {
+            lane.arm_seq(seq, plan);
+        }
+        self.seq.set(seq);
+        // dynamic + flag pushes first (stable addresses for the dispatch list)
         let mut dyn_pushes: Vec<Vec<u8>> = Vec::new();
+        let mut flag_pushes: Vec<Vec<u8>> = Vec::new();
+        for s in &self.steps {
+            match s {
+                Step::Flag(pi, idx, _) if *pi as usize == self.flag_wait_pi => {
+                    flag_pushes.push(vk::flag_push(1, *idx, seq));
+                }
+                Step::Publish(_, words, idx, _) => {
+                    flag_pushes.push(vk::flag_push(4, *idx, *words));
+                }
+                _ => {}
+            }
+        }
         for s in &self.steps {
             if let Step::Dyn(_, _, which, tok) = s {
                 let pos = pos + *tok;
@@ -551,27 +901,43 @@ impl GpuDecode {
             }
         }
         let mut di = 0usize;
+        let mut fi = 0usize;
         let limit = self.debug_max_steps.unwrap_or(self.steps.len());
-        let mut items: Vec<(&Pipe, &[u8], u32)> = Vec::with_capacity(limit);
+        let mut items: Vec<vk::Item> = Vec::with_capacity(limit + 4);
         for s in self.steps.iter().take(limit) {
             match s {
                 Step::Fixed(pi, push, groups) => {
                     if self.debug_only_matvecs && !self.is_matvec_pipe(*pi) {
                         continue;
                     }
-                    items.push((&self.pipes[*pi], push, *groups));
+                    items.push(vk::Item::Dispatch(&self.pipes[*pi], push, *groups));
                 }
                 Step::Dyn(pi, groups, _, _) => {
                     if self.debug_only_matvecs {
                         continue;
                     }
-                    items.push((&self.pipes[*pi], &dyn_pushes[di], *groups));
+                    items.push(vk::Item::Dispatch(&self.pipes[*pi], &dyn_pushes[di], *groups));
                     di += 1;
+                }
+                Step::Flag(pi, _idx, _) => {
+                    if self.debug_only_matvecs {
+                        continue;
+                    }
+                    items.push(vk::Item::Dispatch(&self.pipes[*pi as usize], &flag_pushes[fi], 1));
+                    fi += 1;
+                }
+                Step::Publish(plane, _words, _idx, cs) => {
+                    if self.debug_only_matvecs {
+                        continue;
+                    }
+                    let _ = plane;
+                    items.push(vk::Item::Dispatch(&self.pipes[*cs as usize], &flag_pushes[fi], 1));
+                    fi += 1;
                 }
                 Step::CopySsm(_, _) | Step::CopyConv(_, _) => {}
             }
         }
-        let secs = gpu.run_many(&items, 1)?;
+        let secs = gpu.run_items(&items, 1)?;
         let mut tok = vec![0f32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut tok))?;
         Ok((tok[0] as u32, secs))
@@ -615,6 +981,56 @@ impl GpuDecode {
     }
 
     /// Named role buffer readout for debugging ("qg", "attn", "k", ...).
+    /// GPU's true (L2) view of a role's buffer range: a shader-side copy
+    /// into a fresh probe, then a read of the probe. A direct copy-engine
+    /// read of L2-dirty buffers lies (bisect tooling).
+    pub fn gpu_view_of_role(&self, gpu: &Gpu, name: &str, lo: u32, hi: u32) -> Result<Vec<f32>> {
+        let (i, _n) = *self.role_idx.get(name).ok_or_else(|| anyhow::anyhow!("no role {name}"))?;
+        let probe = gpu.alloc((hi - lo) as u64 * 4)?;
+        let dummy = gpu.alloc(64)?;
+        let pipe = vk::publish_pipe(gpu, &dummy, &self.keep[i], &dummy, &probe, &dummy)?;
+        // (probe source is GPU-written: non-volatile binding 1 is right)
+        gpu.run_many(&[(&pipe, &vk::flag_push(6, lo, hi), 1)], 1)?;
+        let mut v = vec![0f32; (hi - lo) as usize];
+        gpu.read_buf(&probe, bytemuck::cast_slice_mut(&mut v))?;
+        Ok(v)
+    }
+
+    /// debug: the first n steps' kinds (bisect tooling)
+    pub fn step_kinds(&self, n: usize) -> Vec<String> {
+        self.steps
+            .iter()
+            .take(n)
+            .enumerate()
+            .map(|(i, s)| match s {
+                Step::Fixed(pi, push, g) => format!(
+                    "{i}: Fixed(pi={pi}, push={:02x?}, g={g})",
+                    &push[..push.len().min(12)]
+                ),
+                Step::Flag(pi, idx, w) => format!("{i}: Flag(pi={pi}, idx={idx}, w={w})"),
+                Step::Publish(p, w, idx, cs) => format!("{i}: Pub(plane={p}, w={w}, idx={idx}, cs={cs})"),
+                Step::Dyn(pi, g, _, _) => format!("{i}: Dyn(pi={pi}, g={g})"),
+                Step::CopySsm(..) => format!("{i}: CopySsm"),
+                Step::CopyConv(..) => format!("{i}: CopyConv"),
+            })
+            .collect()
+    }
+
+    /// read the CPU lane's staging for a role (debug/bisect only)
+    pub fn read_staging_for_role(&self, gpu: &Gpu, name: &str) -> anyhow::Result<Vec<f32>> {
+        let (oi, len) = *self
+            .role_idx
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("no role {name}"))?;
+        let stg = *self
+            .staging_of
+            .get(&(oi, 0))
+            .ok_or_else(|| anyhow::anyhow!("no staging for role {name}"))?;
+        let mut v = vec![0f32; len];
+        gpu.read_buf(&self.keep[stg], bytemuck::cast_slice_mut(&mut v))?;
+        Ok(v)
+    }
+
     pub fn read_role(&self, gpu: &Gpu, name: &str) -> Result<Vec<f32>> {
         let (i, n) = *self.role_idx.get(name).ok_or_else(|| anyhow::anyhow!("no role {name}"))?;
         let mut out = vec![0f32; n];
@@ -1661,6 +2077,10 @@ impl GpuDecode {
                 Step::Dyn(pi, groups, _, _) => {
                     items.push(vk::Item::Dispatch(&v.pipes[*pi], &dyn_pushes[di], *groups));
                     di += 1;
+                }
+                Step::Flag(..) | Step::Publish(..) => {
+                    // the plain-graph-only handshake never appears in a
+                    // verify schedule; skipping keeps this executor total
                 }
                 Step::CopySsm(blk, level) => {
                     let off = *blk as u64 * v.ssm_blk_bytes;

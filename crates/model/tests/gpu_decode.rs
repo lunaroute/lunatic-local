@@ -75,3 +75,43 @@ fn gpu_graph_reproduces_llama_fixtures() {
         n_tokens as f64 / total_secs
     );
 }
+
+/// The CPU-lane gate: identical greedy tokens with the row-split active
+/// (QWEN_CPU_SHARE). The lane's rows must be arithmetic-exact with the
+/// GPU's, and the handshake must not disturb the schedule.
+#[test]
+#[ignore = "needs the 27B model, sidecar and GPU"]
+fn gpu_graph_reproduces_fixtures_with_cpu_lane() {
+    std::env::set_var("QWEN_CPU_SHARE", "0.315");
+    let model = Path::new("../../models/Qwen3.8-27B-UD-IQ4_XS.gguf");
+    let fixtures: Vec<Fixture> = serde_json::from_str(
+        &std::fs::read_to_string("tests/fixtures/llama_parity.json").unwrap(),
+    )
+    .unwrap();
+    let g = Gguf::open(model).unwrap();
+    let cfg = Config::from_gguf(&g).unwrap();
+    let sc = sidecar::Sidecar::open(&model.with_extension("qsc")).unwrap();
+    let gpu = vk::Gpu::new().unwrap();
+    let graph = GpuDecode::new(&g, &cfg, &sc, &gpu, 512).unwrap();
+    assert!(graph.lane.is_some(), "lane did not spawn (share env?)");
+
+    for fx in &fixtures {
+        graph.reset_state(&gpu).unwrap();
+        let mut next = 0u32;
+        for (i, t) in fx.prompt_tokens.iter().enumerate() {
+            let (tok, _) = graph.step(&gpu, &g, *t, i as u32).unwrap();
+            next = tok;
+        }
+        // free-running greedy, identical to the lane-off gate
+        let mut got = Vec::new();
+        let mut pos = fx.prompt_tokens.len() as u32;
+        for _ in 0..fx.generated.len() {
+            got.push(next);
+            let (tok, _) = graph.step(&gpu, &g, next, pos).unwrap();
+            next = tok;
+            pos += 1;
+        }
+        assert_eq!(got, fx.generated, "lane ON: prompt {:?} diverged", fx.prompt);
+        println!("lane ON: prompt {:?} ok ({} tokens)", fx.prompt, fx.generated.len());
+    }
+}
