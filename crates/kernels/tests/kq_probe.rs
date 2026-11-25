@@ -94,7 +94,7 @@ fn kq_batch_matches_sequential() {
         "blk.1.attn_gate.weight", "output.weight", "blk.1.ffn_up.weight",
         "blk.23.attn_v.weight", "blk.0.attn_gate.weight", "blk.1.attn_qkv.weight",
         "blk.2.ssm_out.weight", "blk.0.ffn_down.weight", "blk.0.ffn_gate.weight",
-        "blk.0.ffn_up.weight",
+        "blk.0.ffn_up.weight", "blk.0.attn_qkv.weight",
     ] {
         let Some(e) = sc.tensor(name) else { continue };
         let k = (e.n_blocks * e.canonical.block_elems() / e.rows) as usize;
@@ -214,4 +214,33 @@ fn kq_batch_ffndown_detail() {
     // per-32-group scan of the worst row: find which act groups matter
     let r = worst.0;
     println!("m0[row]={:?} m1[row]={:?}", batch[0][r], ones[0][r]);
+}
+
+/// two IDENTICAL M=4 pipe creations in one process must agree —
+/// catches non-deterministic compilation (register allocation flakiness).
+#[test]
+#[ignore = "needs the 27B model and its sidecar"]
+fn kq_batch_m4_deterministic() {
+    let model = Path::new(MODEL);
+    let gpu = vk::Gpu::new().unwrap();
+    let sc = sidecar::Sidecar::open(&model.with_extension("qsc")).unwrap();
+    for name in ["blk.0.attn_qkv.weight", "blk.1.ffn_up.weight"] {
+        let mut seed = 7u32;
+        let mut mk = |k: usize| -> Vec<f32> {
+            (0..k)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((seed >> 8) as f32) / 16777216.0 * 4.0 - 2.0
+                })
+                .collect()
+        };
+        let e = sc.tensor(name).unwrap();
+        let k = (e.n_blocks * e.canonical.block_elems() / e.rows) as usize;
+        let xs: Vec<Vec<f32>> = (0..4).map(|_| mk(k)).collect();
+        let a = kernels::gemv_m(&gpu, &sc, name, &xs).unwrap();
+        let b = kernels::gemv_m(&gpu, &sc, name, &xs).unwrap();
+        let worst = a.iter().zip(&b).map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max)).fold(0f32, f32::max);
+        println!("{name}: twin M=4 runs worst {worst:.2e}");
+        assert!(worst < 1e-5, "{name}: M=4 nondeterministic ({worst:.2e})");
+    }
 }

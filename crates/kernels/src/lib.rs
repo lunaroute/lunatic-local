@@ -295,18 +295,26 @@ pub fn gemv_m(gpu: &Gpu, sc: &Sidecar, name: &str, xs: &[Vec<f32>]) -> Result<Ve
         gpu.write_buf(&b, bytemuck::cast_slice(&tv))?;
         b
     };
+    let nout = m as usize; // one out buffer per lane; M <= 8
     let mut outs = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..nout.max(4) {
         let b = gpu.alloc(e.rows * 4)?;
         outs.push(b);
     }
     let ob: Vec<&Buf> = outs.iter().collect();
     let (spv, binds): (&[u8], Vec<&Buf>) = match plan.canonical {
-        Canonical::Iq4Xs => (L4T_SPV, vec![&codes, &params, &q8b, &sab, &outs[0], &outs[1], &outs[2], &outs[3]]),
-        Canonical::Iq3Xxs | Canonical::Iq3S => {
-            (IQ3_SPV, vec![&codes, &params, &q8b, &sab, &outs[0], &tab, &outs[1], &outs[2], &outs[3]])
+        Canonical::Iq4Xs | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
+            let mut v = vec![&codes, &params, &q8b, &sab];
+            v.extend(outs.iter().take(nout));
+            if plan.canonical == Canonical::Iq4Xs { (L4T_SPV, v) } else { (KQ_SPV, v) }
         }
-        _ => (KQ_SPV, vec![&codes, &params, &q8b, &sab, &outs[0], &outs[1], &outs[2], &outs[3]]),
+        Canonical::Iq3Xxs | Canonical::Iq3S => {
+            // iq3 keeps its grid tables at binding 5, between O0 and O1
+            let mut v = vec![&codes, &params, &q8b, &sab, &outs[0], &tab];
+            v.extend(outs.iter().take(nout).skip(1));
+            (IQ3_SPV, v)
+        }
+        _ => unreachable!("filtered above"),
     };
     let pipe = gpu.new_pipe(spv, &binds, 8, 256, &specs)?;
     let pc = PcL4t { n_rows: plan.rows, n_blocks: (plan.weights_per_row / 256) as u32 };

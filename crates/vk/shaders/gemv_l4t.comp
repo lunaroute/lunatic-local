@@ -27,10 +27,14 @@ layout(binding = 0) readonly buffer Q { uint qs[]; } qsb;
 layout(binding = 1) readonly buffer W { uint sc[]; } scb;
 layout(binding = 2) readonly buffer A { int a[]; } act;
 layout(binding = 3) readonly buffer S { float s[]; } asc;
-layout(binding = 4) writeonly buffer O0 { float outv[]; } o0;
-layout(binding = 5) writeonly buffer O1 { float outv[]; } o1;
-layout(binding = 6) writeonly buffer O2 { float outv[]; } o2;
-layout(binding = 7) writeonly buffer O3 { float outv[]; } o3;
+layout(binding = 4)  writeonly buffer O0 { float outv[]; } o0;
+layout(binding = 5)  writeonly buffer O1 { float outv[]; } o1;
+layout(binding = 6)  writeonly buffer O2 { float outv[]; } o2;
+layout(binding = 7)  writeonly buffer O3 { float outv[]; } o3;
+layout(binding = 8)  writeonly buffer O4 { float outv[]; } o4;
+layout(binding = 9)  writeonly buffer O5 { float outv[]; } o5;
+layout(binding = 10) writeonly buffer O6 { float outv[]; } o6;
+layout(binding = 11) writeonly buffer O7 { float outv[]; } o7;
 
 layout(push_constant) uniform PC {
     uint n_rows;
@@ -127,7 +131,11 @@ void main() {
             if (m2 == 0u)      { o0.outv[row] = acc[m2]; }
             else if (m2 == 1u) { o1.outv[row] = acc[m2]; }
             else if (m2 == 2u) { o2.outv[row] = acc[m2]; }
-            else               { o3.outv[row] = acc[m2]; }
+            else if (m2 == 3u) { o3.outv[row] = acc[m2]; }
+            else if (m2 == 4u) { o4.outv[row] = acc[m2]; }
+            else if (m2 == 5u) { o5.outv[row] = acc[m2]; }
+            else if (m2 == 6u) { o6.outv[row] = acc[m2]; }
+            else               { o7.outv[row] = acc[m2]; }
         }
     }
 }

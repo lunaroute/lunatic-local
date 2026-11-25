@@ -51,6 +51,8 @@ pub struct Pipe {
     pub push_size: u32,
     pub local_size: u32,
     pub n_bufs: u32,
+    /// bound (buffer handle, size) per slot, for debug introspection
+    pub binds: Vec<(vk::Buffer, usize, u64)>,
     gpu: Arc<GpuInner>,
 }
 
@@ -237,6 +239,7 @@ impl Gpu {
                 push_size,
                 local_size,
                 n_bufs: bufs.len() as u32,
+                binds: bufs.iter().map(|b| (b.buffer, b.ptr as usize, b.size)).collect(),
                 gpu: Arc::new(GpuInner),
             })
         }
