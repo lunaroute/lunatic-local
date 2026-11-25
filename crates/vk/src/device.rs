@@ -14,6 +14,8 @@ pub struct Gpu {
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub subgroup: (u32, u32, u32),
+    /// total bytes requested through alloc() — the footprint we own
+    pub allocated: std::sync::atomic::AtomicU64,
 }
 
 unsafe impl Send for Gpu {}
@@ -94,6 +96,7 @@ impl Gpu {
                 props,
                 mem_props,
                 subgroup,
+                allocated: std::sync::atomic::AtomicU64::new(0),
             })
         }
     }

@@ -10,6 +10,7 @@ kernels = { path = "../kernels" }
 sidecar = { path = "../sidecar" }
 vk = { path = "../vk" }
 anyhow = "1"
+half.workspace = true
 bytemuck = "1"
 
 [dev-dependencies]

@@ -13,8 +13,10 @@ layout(local_size_x = 256) in;
 
 layout(binding = 0) readonly buffer Ao { float A[]; };   // APPEND: new K; ATTEND: q
 layout(binding = 1) readonly buffer Bn { float B[]; };   // APPEND: new V
-layout(binding = 2) buffer Kb { float K[]; };
-layout(binding = 3) buffer Vb { float V[]; };
+// K/V caches are f16 (two halves per u32), like llama.cpp's default KV:
+// halves the GTT footprint and the attention read bandwidth.
+layout(binding = 2) buffer Kb { uint K[]; };
+layout(binding = 3) buffer Vb { uint V[]; };
 layout(binding = 4) writeonly buffer Ou { float O[]; };
 layout(binding = 5) buffer Sc { float scr[]; };
 
@@ -43,11 +45,12 @@ void main() {
     uint kvw = kvn * hd; // cache row width
 
     if (pc.op == APPEND) {
-        // A = new K [kvw], B = new V [kvw]; flat copies into the caches
+        // A = new K [kvw], B = new V [kvw]; packed pairs into the caches.
+        // kvw is even (n_kv * hd), so pairs never straddle rows.
         uint i = gl_GlobalInvocationID.x;
-        if (i < kvw) {
-            K[pc.pos * kvw + i] = A[i];
-            V[pc.pos * kvw + i] = B[i];
+        if (i < kvw / 2u) {
+            K[pc.pos * (kvw / 2u) + i] = packHalf2x16(vec2(A[2u * i], A[2u * i + 1u]));
+            V[pc.pos * (kvw / 2u) + i] = packHalf2x16(vec2(B[2u * i], B[2u * i + 1u]));
         }
         return;
     }
@@ -58,14 +61,17 @@ void main() {
     uint kvh = h / rep;
     uint base = pc.pos + 1u;
 
-    // phase A: strided scores + local max
+    // phase A: strided scores + local max. all pair indexing is
+    // multiply-only: Mesa emulates integer division (~tens of cycles)
     float lmax = -3.4e38;
+    uint kvh2 = (kvh * hd) / 2u;   // hoisted: kvh*hd is even
     for (uint p = t; p < base; p += 256u) {
         float acc = 0.0;
-        uint kb = p * kvw + kvh * hd;
+        uint kb = p * (kvw / 2u) + kvh2;
         uint qb = h * hd;
-        for (uint i = 0u; i < hd; ++i) {
-            acc += A[qb + i] * K[kb + i];
+        for (uint i = 0u, ip = 0u; i < hd; i += 2u, ++ip) {
+            vec2 kk = unpackHalf2x16(K[kb + ip]);
+            acc += A[qb + i] * kk.x + A[qb + i + 1u] * kk.y;
         }
         acc *= sc;
         scr[h * pc.ctx + p] = acc;
@@ -92,11 +98,17 @@ void main() {
     }
     float sum = sm[0];
 
-    // phase C: weighted V sum, threads over head dims
+    // phase C: weighted V sum, threads over head dims; pair base hoisted
+    // out of the p loop (i is fixed per thread: one element, 256 threads,
+    // hd 256), so the inner loop is a multiply + one unpack
     for (uint i = t; i < hd; i += 256u) {
         float acc = 0.0;
+        uint vbase = kvh2 + ((i & 0xFFFFFFFEu) >> 1);  // i-invariant
+        float w0, w1;
         for (uint p = 0u; p < base; ++p) {
-            acc += exp(scr[h * pc.ctx + p] - mx) * V[p * kvw + kvh * hd + i];
+            vec2 vv = unpackHalf2x16(V[p * (kvw / 2u) + vbase]);
+            w0 = exp(scr[h * pc.ctx + p] - mx);
+            acc += ((i & 1u) == 0u) ? w0 * vv.x : w0 * vv.y;
         }
         O[h * hd + i] = acc / sum;
     }

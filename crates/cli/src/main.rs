@@ -191,7 +191,8 @@ fn main() -> Result<()> {
         Some("serve") => {
             let model = positional.get(2).context("model path required")?;
             let port = flag("--port", 8080);
-            let ctx = flag("--ctx", 512);
+            // f16 KV: 2048 fits the same envelope 512 did at f32
+            let ctx = flag("--ctx", 2048);
             let engine = {
                 // build the sidecar if missing, exactly like the other commands
                 let sc = open_or_build(Path::new(model.as_str()), 4096)?;

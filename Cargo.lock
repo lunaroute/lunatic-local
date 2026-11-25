@@ -357,6 +357,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "gguf",
+ "half",
  "kernels",
  "quant",
  "serde",

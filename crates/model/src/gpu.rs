@@ -44,7 +44,7 @@ pub struct GpuDecode {
     i_h: usize,        // residual stream (host writes the embedding row here)
     i_argmax: usize,   // [1]
     keep: Vec<Buf>,    // every buffer: weights, states, scratch, KV, h, out
-    reset_idx: Vec<(usize, usize)>, // (keep index, floats) of per-sequence state
+    reset_idx: Vec<(usize, usize)>, // (keep index, BYTES) of per-sequence state
     matvec_pipes: Vec<usize>,
     matvecs: Vec<kernels::MatvecMeta>, // keeps matvec buffers alive
     scale: f32,
@@ -106,6 +106,12 @@ impl GpuDecode {
             .dims[1] as u32;
 
         let mut keep: Vec<Buf> = Vec::new();
+        fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
+            let b = gpu.alloc(bytes)?;
+            keep.push(b);
+            Ok(keep.len() - 1)
+        }
+
         fn alloc(keep: &mut Vec<Buf>, gpu: &Gpu, n: usize) -> Result<usize> {
             let b = gpu.alloc((n * 4) as u64)?;
             keep.push(b);
@@ -179,9 +185,10 @@ impl GpuDecode {
             role!("ssm", i_ssm, n_gdn * hv * sk * sk);
             role!("conv_state", i_conv_state, n_gdn * 3 * cd);
         }
+        // per-sequence state to zero between requests, in BYTES (KV is f16)
         let mut reset_idx: Vec<(usize, usize)> = vec![
-            (i_ssm, n_gdn * hv * sk * sk),
-            (i_conv_state, n_gdn * 3 * cd),
+            (i_ssm, n_gdn * hv * sk * sk * 4),
+            (i_conv_state, n_gdn * 3 * cd * 4),
         ];
 
 
@@ -295,11 +302,11 @@ impl GpuDecode {
                     let p = Elem::new(gpu, b!(i_k), b!(i_y), b!(ikw), b!(i_dummy), b!(i_argmax))?.pipe;
                     knorm_idx.insert(il, push_pipe(&mut pipes, p));
                     // KV caches
-                    let ikv = alloc(&mut keep, gpu, ctx as usize * nkv * hd)?;
-                    let ivv = alloc(&mut keep, gpu, ctx as usize * nkv * hd)?;
+                    let ikv = alloc_bytes(&mut keep, gpu, (ctx as usize * nkv * hd * 2) as u64)?;
+                    let ivv = alloc_bytes(&mut keep, gpu, (ctx as usize * nkv * hd * 2) as u64)?;
                     kv_idx.push((ikv, ivv));
-                    reset_idx.push((ikv, ctx as usize * nkv * hd));
-                    reset_idx.push((ivv, ctx as usize * nkv * hd));
+                    reset_idx.push((ikv, ctx as usize * nkv * hd * 2));
+                    reset_idx.push((ivv, ctx as usize * nkv * hd * 2));
                     let pa = attn_pipe(gpu, b!(i_k), b!(i_v), b!(ikv), b!(ivv), b!(i_argmax), b!(i_scores))?;
                     let pe = attn_pipe(gpu, b!(i_qg), b!(i_v), b!(ikv), b!(ivv), b!(i_attn), b!(i_scores))?;
                     append_idx.insert(il, push_pipe(&mut pipes, pa));
@@ -643,9 +650,9 @@ impl GpuDecode {
 
     /// Zero all per-sequence state (SSM, conv, KV) between generations.
     pub fn reset_state(&self, gpu: &Gpu) -> Result<()> {
-        for (i, n) in &self.reset_idx {
-            let zeros = vec![0f32; *n];
-            gpu.write_buf(&self.keep[*i], bytemuck::cast_slice(&zeros))?;
+        for (i, nbytes) in &self.reset_idx {
+            let zeros = vec![0u8; *nbytes];
+            gpu.write_buf(&self.keep[*i], &zeros)?;
         }
         Ok(())
     }
@@ -865,6 +872,12 @@ fn build_verify(
         .dims[1] as usize;
 
     let mut keep: Vec<Buf> = Vec::new();
+    fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
+        let b = gpu.alloc(bytes)?;
+        keep.push(b);
+        Ok(keep.len() - 1)
+    }
+
     fn alloc(keep: &mut Vec<Buf>, gpu: &Gpu, n: usize) -> Result<usize> {
         let b = gpu.alloc((n * 4) as u64)?;
         keep.push(b);
@@ -1424,6 +1437,12 @@ fn build_mtp(
         .dims[1] as usize;
 
     let mut keep: Vec<Buf> = Vec::new();
+    fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
+        let b = gpu.alloc(bytes)?;
+        keep.push(b);
+        Ok(keep.len() - 1)
+    }
+
     fn alloc(keep: &mut Vec<Buf>, gpu: &Gpu, n: usize) -> Result<usize> {
         let b = gpu.alloc((n * 4) as u64)?;
         keep.push(b);
@@ -1454,8 +1473,8 @@ fn build_mtp(
     let i_logits = alloc(&mut keep, gpu, vocab)?;
     let i_argmax = alloc(&mut keep, gpu, 1)?;
     let i_scores = alloc(&mut keep, gpu, nh * ctx as usize)?;
-    let i_kv = alloc(&mut keep, gpu, ctx as usize * nkv * hd)?;
-    let i_vv = alloc(&mut keep, gpu, ctx as usize * nkv * hd)?;
+    let i_kv = alloc_bytes(&mut keep, gpu, (ctx as usize * nkv * hd * 2) as u64)?;
+    let i_vv = alloc_bytes(&mut keep, gpu, (ctx as usize * nkv * hd * 2) as u64)?;
     let i_dummy = alloc(&mut keep, gpu, 4)?;
     macro_rules! b {
         ($i:expr) => {
@@ -1715,11 +1734,11 @@ impl GpuDecode {
 
     /// One draft pass. `full` = pass B (lm head + argmax); pass A only
     /// advances t_h_nextn (the h buffer) for chaining.
-    /// zero the draft's own attention KV (per-request reset)
+    /// zero the draft's own attention KV (per-request reset; f16 bytes)
     pub fn reset_draft_kv(&self, gpu: &Gpu) -> Result<()> {
-        let zeros = vec![0f32; self.mtp.kv_floats];
-        gpu.write_buf(&self.mtp.keep[self.mtp.i_kv], bytemuck::cast_slice(&zeros))?;
-        gpu.write_buf(&self.mtp.keep[self.mtp.i_vv], bytemuck::cast_slice(&zeros))?;
+        let zeros = vec![0u8; self.mtp.kv_floats * 2];
+        gpu.write_buf(&self.mtp.keep[self.mtp.i_kv], &zeros)?;
+        gpu.write_buf(&self.mtp.keep[self.mtp.i_vv], &zeros)?;
         Ok(())
     }
 

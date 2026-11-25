@@ -23,8 +23,9 @@ fn append_and_attend_match_the_cpu_reference() {
     // (nq*hd) — size it for the larger.
     let a = gpu.alloc((nq * hd * 4) as u64).unwrap();
     let vb = gpu.alloc((kvn * hd * 4) as u64).unwrap();
-    let kbuf = gpu.alloc((ctx * kvn * hd * 4) as u64).unwrap();
-    let vbuf = gpu.alloc((ctx * kvn * hd * 4) as u64).unwrap();
+    // f16 KV: two halves per u32
+    let kbuf = gpu.alloc((ctx * kvn * hd * 2) as u64).unwrap();
+    let vbuf = gpu.alloc((ctx * kvn * hd * 2) as u64).unwrap();
     let out = gpu.alloc((nq * hd * 4) as u64).unwrap();
     let scores = gpu.alloc((nq * ctx * 4) as u64).unwrap();
     let pipe = attn_pipe(&gpu, &a, &vb, &kbuf, &vbuf, &out, &scores).unwrap();
@@ -44,8 +45,10 @@ fn append_and_attend_match_the_cpu_reference() {
             n_kv: kvn as u32, hd: hd as u32, scale,
         }).to_vec();
         gpu.run(&pipe, &push, (2 * kvn * hd / 256) as u32, 1).unwrap();
-        cpu_k.push(nk);
-        cpu_v.push(nv.clone());
+        // the cache stores f16: mirror the rounding in the oracle
+        let f16rt = |x: f32| half::f16::from_f32(x).to_f32();
+        cpu_k.push(nk.iter().map(|&x| f16rt(x)).collect());
+        cpu_v.push(nv.iter().map(|&x| f16rt(x)).collect());
 
         // ---- attend ----
         let q: Vec<f32> = (0..nq * hd).map(|_| rnd(&mut seed)).collect();
@@ -90,13 +93,17 @@ fn append_and_attend_match_the_cpu_reference() {
         println!("pos {pos}: ok (worst rel {worst:.2e})");
     }
 
-    // KV cache content check at a few positions
-    let mut kback = vec![0f32; ctx * kvn * hd];
-    gpu.read_buf(&kbuf, bytemuck::cast_slice_mut(&mut kback)).unwrap();
+    // KV cache content check: unpack the f16 pairs and compare
+    let mut kraw = vec![0u32; ctx * kvn * hd / 2];
+    gpu.read_buf(&kbuf, bytemuck::cast_slice_mut(&mut kraw)).unwrap();
     for (t, k) in cpu_k.iter().enumerate() {
-        for i in 0..kvn * hd {
-            assert_eq!(kback[t * kvn * hd + i], k[i], "K[{t}][{i}]");
+        for i in 0..kvn * hd / 2 {
+            let word = kraw[t * (kvn * hd / 2) + i];
+            let a = half::f16::from_bits(word as u16).to_f32();
+            let b = half::f16::from_bits((word >> 16) as u16).to_f32();
+            assert_eq!(a, k[2 * i], "K[{t}][{}]", 2 * i);
+            assert_eq!(b, k[2 * i + 1], "K[{t}][{}]", 2 * i + 1);
         }
     }
-    println!("kv cache: {} positions intact", cpu_k.len());
+    println!("kv cache (f16): {} positions intact", cpu_k.len());
 }

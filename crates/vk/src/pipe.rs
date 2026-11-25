@@ -60,6 +60,7 @@ struct GpuInner;
 impl Gpu {
     /// Allocate a buffer in device-local memory, host-visible when possible (UMA iGPU).
     pub fn alloc(&self, size: u64) -> Result<Buf> {
+        self.allocated.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             let (buffer, mem, host_visible) = self.alloc_raw(size)?;
             let ptr = if host_visible {

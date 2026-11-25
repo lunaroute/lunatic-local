@@ -277,9 +277,15 @@ impl KvCache {
         }
     }
     pub fn append(&mut self, k: &[f32], v: &[f32], kv_heads: usize, head_dim: usize) {
+        // the GPU caches store f16 (like llama.cpp's default KV); the
+        // oracle mirrors that rounding so it stays the exact reference
         let at = self.len * kv_heads * head_dim;
-        self.k[at..at + k.len()].copy_from_slice(k);
-        self.v[at..at + v.len()].copy_from_slice(v);
+        for (t, x) in self.k[at..at + k.len()].iter_mut().zip(k) {
+            *t = half::f16::from_f32(*x).to_f32();
+        }
+        for (t, x) in self.v[at..at + v.len()].iter_mut().zip(v) {
+            *t = half::f16::from_f32(*x).to_f32();
+        }
         self.len += 1;
     }
 }
