@@ -28,3 +28,18 @@ rerankers) at low power, off the GPU.
 Note: the v1.39.1 in-plugin compiler's platform AUTO_DETECT is flaky on
 Panther Lake — a compile can fail with "Unsupported platform
 'AUTO_DETECT'" while the same graph compiles seconds later.
+
+## Concurrency matrix (2026-11-25, AC power, PL1=35W Framework)
+perf_graph plain decode (GPU streams ~102 GB/s) with a concurrent
+second load (run cpustream/cpudot standalone first for reference):
+- alone A1/A2: 6.83 / 6.93 tok/s
+- + NPU gemv loop (~45 GB/s): 6.91 tok/s  -> NPU bandwidth is FREE
+- + cpudot 16t int8-dot (~47 GB/s): 6.63 tok/s (about -4%)
+- + cpustream 16t pure read (~77 GB/s): 6.69 tok/s (within noise)
+Aggregate ~150 GB/s while the iGPU alone harvests 102: the bus is NOT
+the wall, the iGPU's request path is. ~45-50 GB/s sit idle every token.
+
+CAUTION: sustained heavy CPU+GPU eras pushed the package into a
+throttled state (4.3-4.9 tok/s alone afterwards, recovering after
+idle minutes) — the 35 W sustained cap bites. Any GPU+CPU split needs
+a long-run soak test, and the win will be smaller under sustained load.
