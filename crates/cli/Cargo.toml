@@ -19,3 +19,5 @@ model = { path = "../model" }
 sidecar = { path = "../sidecar" }
 kernels = { path = "../kernels" }
 vk = { path = "../vk" }
+serve = { path = "../serve" }
+tokio = { version = "1", features = ["rt-multi-thread"] }

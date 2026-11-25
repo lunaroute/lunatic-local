@@ -140,8 +140,9 @@ impl Tokenizer {
         Ok(())
     }
 
-    /// ids -> text; specials included verbatim, lossy on invalid utf-8
-    pub fn decode(&self, ids: &[u32]) -> Result<String> {
+    /// ids -> raw bytes (the gpt2 byte map reversed); the streaming server
+    /// slices this at utf-8 boundaries
+    pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         for &id in ids {
             let text = self.tok_text.get(id as usize)
@@ -155,7 +156,12 @@ impl Tokenizer {
                 });
             }
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes)
+    }
+
+    /// ids -> text; specials included verbatim, lossy on invalid utf-8
+    pub fn decode(&self, ids: &[u32]) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.decode_bytes(ids)?).into_owned())
     }
 }
 

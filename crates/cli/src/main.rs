@@ -32,9 +32,15 @@ fn usage() -> ! {
         "usage:
   qwen sidecar build <model.gguf> [--align N]
   qwen info <model.gguf> [--ctx N] [--slots N]
-  qwen bench <model.gguf> [--iters N]"
+  qwen bench <model.gguf> [--iters N]
+  qwen serve <model.gguf> [--port N] [--ctx N]"
     );
     std::process::exit(2)
+}
+
+fn tokio_main(port: u64, engine: std::sync::Arc<std::sync::Mutex<serve::Engine>>) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(serve::http::serve(engine, port as u16))
 }
 
 fn main() -> Result<()> {
@@ -181,6 +187,23 @@ fn main() -> Result<()> {
             if !skipped.is_empty() {
                 println!("no kernel yet for: {}", skipped.join(", "));
             }
+        }
+        Some("serve") => {
+            let model = positional.get(2).context("model path required")?;
+            let port = flag("--port", 8080);
+            let ctx = flag("--ctx", 512);
+            let engine = {
+                // build the sidecar if missing, exactly like the other commands
+                let sc = open_or_build(Path::new(model.as_str()), 4096)?;
+                drop(sc);
+                let eng = serve::Engine::open(Path::new(model.as_str()), ctx as u32)?;
+                eng
+            };
+            let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
+            println!(
+                "serving on 127.0.0.1:{port} (ctx {ctx}; /v1/chat/completions, /v1/messages)"
+            );
+            tokio_main(port, engine)?;
         }
         _ => usage(),
     }
