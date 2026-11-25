@@ -21,3 +21,4 @@ kernels = { path = "../kernels" }
 vk = { path = "../vk" }
 serve = { path = "../serve" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+half.workspace = true
