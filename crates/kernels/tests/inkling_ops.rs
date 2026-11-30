@@ -414,8 +414,8 @@ fn ink_ops_and_attn_match_cpu_ref() {
         let b_vc = buf_f32(&gpu, &vec![0.0; nkv * hd]);
         let b_out = buf_f32(&gpu, &vec![0.0; nh * hd]);
 
-        let p_app = pipe_ink_attn(&gpu, &b_kc, &b_vc, &bk_cache, &bv_cache, &b_rb, &b_sk, &b_out).unwrap();
-        let p_att = pipe_ink_attn(&gpu, &b_q, &b_r, &bk_cache, &bv_cache, &b_rb, &b_sk, &b_out).unwrap();
+        let p_app = pipe_ink_attn(&gpu, &b_kc, &b_vc, &bk_cache, &bv_cache, &b_rb, &b_sk, &b_out, &dummy).unwrap();
+        let p_att = pipe_ink_attn(&gpu, &b_q, &b_r, &bk_cache, &bv_cache, &b_rb, &b_sk, &b_out, &dummy).unwrap();
 
         let mut k_hist: Vec<Vec<f32>> = Vec::new();
         let mut v_hist: Vec<Vec<f32>> = Vec::new();
@@ -429,7 +429,7 @@ fn ink_ops_and_attn_match_cpu_ref() {
             gpu.write_buf(&b_kc, bytemuck::cast_slice(&kt)).unwrap();
             gpu.write_buf(&b_vc, bytemuck::cast_slice(&vt)).unwrap();
             let pc = PcInkAttn {
-                op: 0, pos: pos as u32, ring_mask: (ring_len - 1) as u32,
+                op: 0, use_frame: 0, pos: pos as u32, ring_mask: (ring_len - 1) as u32,
                 window: window as u32, extent: extent as u32, slot_base: 0,
                 n_kv: nkv as u32, gqa_rep: (nh / nkv) as u32, kq_scale,
             };
@@ -442,7 +442,7 @@ fn ink_ops_and_attn_match_cpu_ref() {
         gpu.write_buf(&b_q, bytemuck::cast_slice(&qv)).unwrap();
         gpu.write_buf(&b_r, bytemuck::cast_slice(&rv)).unwrap();
         let pc = PcInkAttn {
-            op: 1, pos: pos as u32, ring_mask: (ring_len - 1) as u32,
+            op: 1, use_frame: 0, pos: pos as u32, ring_mask: (ring_len - 1) as u32,
             window: window as u32, extent: extent as u32, slot_base: 0,
             n_kv: nkv as u32, gqa_rep: (nh / nkv) as u32, kq_scale,
         };
@@ -504,7 +504,7 @@ fn ink_ops_and_attn_match_cpu_ref() {
         gpu.run_items(&[
             Item::Dispatch(&p_pre, &ink_op_push(OP_LOOP_PRE, 0, 0, n as u32, 0, 0, 1e-6, 0.0), 2),
             Item::Dispatch(&p_dn, &ink_op_push(OP_GEMV_F32, 64, (2 * n) as u32, 0, 0, 0, 0.0, 0.0), 8),
-            Item::Dispatch(&p_up, &ink_op_push(OP_LOOP_CTRL_UP, n as u32, 0, 0, 0, 0, 0.0, 0.0), (n as u32).div_ceil(8)),
+            Item::Dispatch(&p_up, &ink_op_push(OP_LOOP_CTRL_UP, n as u32, 0, 0, 0, 0, 0.0, 0.0), (n as u32).div_ceil(16)),
         ], 1).unwrap();
         let got = read_f32(&gpu, &b_out, n);
 

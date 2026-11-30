@@ -34,6 +34,14 @@ layout(push_constant) uniform PC {
     uint apply_rw;       // 0 for gate_up, 1 for down
 } pc;
 
+const int E2M1_C[16] = int[16](
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12
+);
+
+// pair_tab[(hi<<4)|lo] = (int8)E2M1[lo] in byte0, (int8)E2M1[hi] in byte1
+shared int pair_tab[256];
+
 // Exact match to ggml_ue4m3_to_fp32 (folds *0.5 compensating for doubled E2M1).
 float ue4m3_half(uint u) {
     if (u == 0u || u == 0x7Fu) { return 0.0; }
@@ -43,24 +51,19 @@ float ue4m3_half(uint u) {
     return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
 }
 
-// Branchless 4-bit E2M1 nibble -> signed doubled int8 {-12..12}.
-int e2m1_val(uint n) {
-    uint mag = n & 7u;
-    uint e = mag >> 1u;
-    uint m = mag & 1u;
-    int v = (e == 0u) ? int(m) : int((2u + m) << (e - 1u));
-    return ((n & 8u) != 0u) ? -v : v;
-}
-
 int e2m1_pack4(uint nibs) {
-    uint b0 = uint(e2m1_val( nibs        & 15u)) & 0xFFu;
-    uint b1 = uint(e2m1_val((nibs >>  8u) & 15u)) & 0xFFu;
-    uint b2 = uint(e2m1_val((nibs >> 16u) & 15u)) & 0xFFu;
-    uint b3 = uint(e2m1_val((nibs >> 24u) & 15u)) & 0xFFu;
-    return int(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+    uint i01 = (nibs & 15u) | (((nibs >> 8u) & 15u) << 4u);
+    uint i23 = ((nibs >> 16u) & 15u) | (((nibs >> 24u) & 15u) << 4u);
+    uint p01 = uint(pair_tab[i01]) & 0xFFFFu;
+    uint p23 = uint(pair_tab[i23]) & 0xFFFFu;
+    return int(p01 | (p23 << 16u));
 }
 
 void main() {
+    uint i_init = gl_LocalInvocationIndex;
+    pair_tab[i_init] = int((uint(E2M1_C[i_init & 15u]) & 0xFFu) | ((uint(E2M1_C[i_init >> 4u]) & 0xFFu) << 8u));
+    barrier();
+
     uint lane = gl_LocalInvocationIndex & 31u;
     uint warp = gl_LocalInvocationIndex >> 5u;
     uint row = gl_WorkGroupID.x * 8u + warp;

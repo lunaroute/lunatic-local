@@ -17,16 +17,10 @@ use kernels::inkling::*;
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
 use std::collections::HashMap;
-use vk::{Buf, Gpu, Item, Pipe};
+use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
-enum InkStep {
-    /// Static push, (pipe_idx, push_bytes, gx, gy, barrier_before)
-    Fixed(usize, Vec<u8>, u32, u32, bool),
-    /// Dynamic L2_CLIP on full-attn Q or R (needs tau(pos)): (pipe_idx, hd, has_scale, threshold, gx, barrier_before)
-    DynClipTau(usize, u32, u32, f32, u32, bool),
-    /// Dynamic KV append/attend (needs pos): (pipe_idx, op, ring_mask, window, extent, slot_base, n_kv, gqa_rep, kq_scale, gx, barrier_before)
-    DynAttn(usize, u32, u32, u32, u32, u32, u32, u32, f32, u32, bool),
-}
+/// Static step: (pipe_idx, push_bytes, gx, gy, barrier_before)
+struct InkStep(usize, Vec<u8>, u32, u32, bool);
 
 pub struct InklingGpu {
     pub cfg: InklingConfig,
@@ -34,8 +28,12 @@ pub struct InklingGpu {
     pipes: Vec<Pipe>,
     keep: Vec<Buf>,
     steps: Vec<InkStep>,
+    /// Pre-recorded reusable Vulkan command buffer (zero per-token recording overhead!)
+    cmd_elided: RecordedCmd,
+    cmd_full: RecordedCmd,
     // key buffer indices in `keep`
     i_cur: usize,
+    i_frame: usize, // [pos: u32, tau: f32, 0, 0]
     i_conv_state: usize,
     conv_state_bytes: usize,
     i_k_swa: usize,
@@ -44,13 +42,12 @@ pub struct InklingGpu {
     i_v_full: usize,
     i_logits: usize,
     i_argmax: usize,
-    /// Softcap-in-place + argmax pipe (used when caller needs true logits for sampling)
     p_softcap: usize,
-    /// token_embd.weight row size on host GGUF mmap
     emb_row_bytes: usize,
     emb_canon: Canonical,
+    /// Resident copy of `token_embd.weight` (~469 MB) so per-token lookups never hit SSD page faults
+    emb_bytes: Vec<u8>,
     emb_norm_w: Vec<f32>,
-    /// toggle barrier elision between disjoint dispatches (default: enabled)
     pub elide_barriers: bool,
 }
 
@@ -173,8 +170,12 @@ impl DenseW {
             Canonical::F32 => {
                 let d = &keep[self.pi]; // dummy
                 let p = pipe_ink_op(gpu, &keep[self.ci], &keep[x_f32], &keep[out], d, d, d)?;
-                let push = ink_op_push(OP_GEMV_F32, self.rows, self.k, x_off, 0, 0, 0.0, 0.0);
-                Ok((push_pipe(pipes, p), push, self.rows.div_ceil(8)))
+                // For small row counts (<= 128: ctrl_down=64, wsink=24, conv_proj=32, router=128),
+                // use 1 row/WG (8 warps/row) to fill all 12 Xe3 cores instead of launching 3-16 WGs!
+                let small_m = self.rows <= 128;
+                let push = ink_op_push(OP_GEMV_F32, self.rows, self.k, x_off, small_m as u32, 0, 0.0, 0.0);
+                let gx = if small_m { self.rows } else { self.rows.div_ceil(8) };
+                Ok((push_pipe(pipes, p), push, gx))
             }
             other => bail!("unsupported dense weight format {other:?} in InklingGpu"),
         }
@@ -243,6 +244,7 @@ impl InklingGpu {
         let mut pipes: Vec<Pipe> = Vec::new();
 
         let i_dummy = alloc_f32(&mut keep, gpu, 4)?;
+        let i_frame = alloc_f32(&mut keep, gpu, 4)?; // [pos: u32, tau: f32, 0, 0]
         // Scratch / activation planes (all tiny, ~2 MB total!)
         let i_cur = alloc_f32(&mut keep, gpu, e)?;
         let i_ffn_inp = alloc_f32(&mut keep, gpu, e)?;
@@ -250,9 +252,13 @@ impl InklingGpu {
         let i_bank_out = alloc_f32(&mut keep, gpu, e)?;
         let i_blocks = alloc_f32(&mut keep, gpu, 6 * e)?; // 0..3 = blocks, 4 = saved bank
         let i_mix_out = alloc_f32(&mut keep, gpu, 3 * e)?; // Q, K, V inputs
+        let i_ctrl_out = alloc_f32(&mut keep, gpu, 3 * e)?; // Q, K, V post-loop-ctrl outputs (separate for parallel Q/K/V!)
         let i_msg_out = alloc_f32(&mut keep, gpu, 4 * e)?; // Q, K, V, FFN loop messages
-        let i_ctrl_in = alloc_f32(&mut keep, gpu, 2 * e)?;
-        let i_ctrl_h = alloc_f32(&mut keep, gpu, cfg.gate_rank)?;
+        let i_ctrl_in = alloc_f32(&mut keep, gpu, 3 * 2 * e)?; // 3 independent slots for parallel Q/K/V PRE+DOWN
+        let i_ctrl_h0 = alloc_f32(&mut keep, gpu, cfg.gate_rank)?;
+        let i_ctrl_h1 = alloc_f32(&mut keep, gpu, cfg.gate_rank)?;
+        let i_ctrl_h2 = alloc_f32(&mut keep, gpu, cfg.gate_rank)?;
+        let i_ctrl_h = [i_ctrl_h0, i_ctrl_h1, i_ctrl_h2];
         let i_ffn_mix = alloc_f32(&mut keep, gpu, e)?;
 
         // Normed f32 + Q8/SA planes (up to 3 distinct attn inputs: 0=Q, 1=K, 2=V)
@@ -292,6 +298,8 @@ impl InklingGpu {
 
         // Output scratch
         let i_logits = alloc_f32(&mut keep, gpu, cfg.vocab_padded)?;
+        let i_am_val = alloc_f32(&mut keep, gpu, 64)?;
+        let i_am_idx = alloc_f32(&mut keep, gpu, 64)?;
         let i_argmax = alloc_f32(&mut keep, gpu, 1)?;
 
         // Conv state across all 48 slots: per slot = k(1024*3) + v(1024*3) + attn(2304*3) + ffn(2304*3)
@@ -450,9 +458,10 @@ impl InklingGpu {
         let p_norm_v = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_v], &keep[i_dummy], &keep[i_v], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?);
         let p_sig_mul_q = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_attn_out], &keep[i_gate], &keep[i_dummy], &keep[i_q8_attn], &keep[i_sa_attn], &keep[i_dummy])?);
         let p_situ_q = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_gu_out], &keep[i_dummy], &keep[i_dummy], &keep[i_q8_mid], &keep[i_sa_mid], &keep[i_dummy])?);
-        let p_app_swa = push_pipe(&mut pipes, pipe_ink_attn(gpu, &keep[i_k], &keep[i_v], &keep[i_k_swa], &keep[i_v_swa], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?);
-        let p_app_full = push_pipe(&mut pipes, pipe_ink_attn(gpu, &keep[i_k], &keep[i_v], &keep[i_k_full], &keep[i_v_full], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?);
-        let p_softcap = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_logits], &keep[i_dummy], &keep[i_dummy], &keep[i_argmax], &keep[i_dummy], &keep[i_dummy])?);
+        let p_app_swa = push_pipe(&mut pipes, pipe_ink_attn(gpu, &keep[i_k], &keep[i_v], &keep[i_k_swa], &keep[i_v_swa], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_frame])?);
+        let p_app_full = push_pipe(&mut pipes, pipe_ink_attn(gpu, &keep[i_k], &keep[i_v], &keep[i_k_full], &keep[i_v_full], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_frame])?);
+        let p_softcap = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_logits], &keep[i_am_val], &keep[i_dummy], &keep[i_am_idx], &keep[i_dummy], &keep[i_dummy])?);
+        let p_am_red = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_am_val], &keep[i_dummy], &keep[i_dummy], &keep[i_am_idx], &keep[i_argmax], &keep[i_dummy])?);
 
         // ---- Build static 48-visit schedule ----
         let mut steps: Vec<InkStep> = Vec::with_capacity(1600);
@@ -481,7 +490,7 @@ impl InklingGpu {
             // Prelude -> Loop pass 0 boundary: save prelude
             if !entered_loop && ip == cfg.core_start {
                 entered_loop = true;
-                steps.push(InkStep::Fixed(
+                steps.push(InkStep(
                     p_copy_cur_to_prelude,
                     ink_op_push(OP_COPY_F32, e as u32, 0, 0, 0, 0, 0.0, 0.0),
                     (e as u32).div_ceil(256),
@@ -491,21 +500,21 @@ impl InklingGpu {
             }
             // Start of loop pass 1 or 2: save bank (blocks[2] -> blocks[4]), save cur -> bank_out, restore prelude -> cur
             if pass_opt.is_some() && pass_opt != prev_pass {
-                steps.push(InkStep::Fixed(
+                steps.push(InkStep(
                     p_copy_blocks,
                     ink_op_push(OP_COPY_F32, e as u32, (2 * e) as u32, (4 * e) as u32, 0, 0, 0.0, 0.0),
                     (e as u32).div_ceil(256),
                     1,
                     true,
                 ));
-                steps.push(InkStep::Fixed(
+                steps.push(InkStep(
                     p_copy_cur_to_bank_out,
                     ink_op_push(OP_COPY_F32, e as u32, 0, 0, 0, 0, 0.0, 0.0),
                     (e as u32).div_ceil(256),
                     1,
                     false,
                 ));
-                steps.push(InkStep::Fixed(
+                steps.push(InkStep(
                     p_copy_prelude_to_cur,
                     ink_op_push(OP_COPY_F32, e as u32, 0, 0, 0, 0, 0.0, 0.0),
                     (e as u32).div_ceil(256),
@@ -525,7 +534,7 @@ impl InklingGpu {
             if has_loop {
                 let mq = pl.loop_msg_q.unwrap();
                 let p_msg = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_blocks], &keep[i_bank_out], &keep[mq], &keep[i_msg_out], &keep[i_dummy], &keep[i_dummy])?);
-                steps.push(InkStep::Fixed(
+                steps.push(InkStep(
                     p_msg,
                     ink_op_push(OP_DEPTH_MIX, e as u32, 1, 4, 99, 0, 1e-6, inv_sqrt_e),
                     4,
@@ -538,7 +547,7 @@ impl InklingGpu {
             let attn_in_buf = if let Some(rq) = pl.i_res_q {
                 let n_q: u32 = if pl.is_swa { 1 } else { 3 };
                 let p_mix = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_blocks], &keep[i_cur], &keep[rq], &keep[i_mix_out], &keep[i_blocks], &keep[i_dummy])?);
-                steps.push(InkStep::Fixed(
+                steps.push(InkStep(
                     p_mix,
                     ink_op_push(OP_DEPTH_MIX, e as u32, n_blocks_cur, 0, push_slot, 0, 1e-6, inv_sqrt_e),
                     n_q,
@@ -549,7 +558,7 @@ impl InklingGpu {
                 i_mix_out
             } else {
                 // ip == 0: push norm(cur) -> blocks[0], no mix
-                steps.push(InkStep::Fixed(
+                steps.push(InkStep(
                     p_push_cur_to_blocks,
                     ink_op_push(OP_PUSH_NORM, e as u32, 0, 0, 0, 0, 1e-6, 0.0),
                     1,
@@ -560,49 +569,53 @@ impl InklingGpu {
                 i_cur
             };
 
-            // C. Optional loop control on Q, K, V inputs (slots 0, 1, 2 of i_mix_out)
-            if has_loop {
+            // C. Optional loop control on Q, K, V inputs — all 3 controllers run IN PARALLEL
+            // (3 PREs -> 1 barrier -> 3 DOWNs -> 1 barrier -> 3 UPs into i_ctrl_out -> 1 barrier: saves 6 barriers/visit!)
+            let attn_in_buf = if has_loop {
                 let downs = pl.loop_down.as_ref().unwrap();
                 let gains = pl.loop_gain.unwrap();
                 let forgets = pl.loop_forget.unwrap();
                 for j in 0..3usize {
-                    let cur_off = if pl.is_swa { 0 } else { (j * e) as u32 };
-                    let msg_off = (j * e) as u32;
-                    let dst_off = (j * e) as u32;
-                    // For SWA pass > 0, mix_out only filled slot 0 — write j=2,1,0 in reverse
-                    // so slot 0 isn't overwritten before j=1,2 read it!
-                    let jj = if pl.is_swa { 2 - j } else { j };
-                    let c_off = if pl.is_swa { 0 } else { (jj * e) as u32 };
-                    let m_off = (jj * e) as u32;
-                    let d_off = (jj * e) as u32;
-                    let _ = (cur_off, msg_off, dst_off);
-
-                    steps.push(InkStep::Fixed(
+                    let c_off = if pl.is_swa { 0 } else { (j * e) as u32 };
+                    let m_off = (j * e) as u32;
+                    let dst_base = (j * 2 * e) as u32;
+                    steps.push(InkStep(
                         p_loop_pre_mix,
-                        ink_op_push(OP_LOOP_PRE, c_off, m_off, e as u32, 0, 0, 1e-6, 0.0),
+                        ink_op_push(OP_LOOP_PRE, c_off, m_off, e as u32, dst_base, 0, 1e-6, 0.0),
                         2,
                         1,
-                        true,
-                    ));
-                    let (pd, pushd, gd) = downs[jj].pipe(gpu, &keep, &mut pipes, i_ctrl_in, i_dummy, i_dummy, i_ctrl_h, 0, 0)?;
-                    steps.push(InkStep::Fixed(pd, pushd, gd, 1, true));
-                    let p_up = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[gains[jj]], &keep[forgets[jj]], &keep[i_ctrl_h], &keep[i_mix_out], &keep[i_msg_out], &keep[i_mix_out])?);
-                    steps.push(InkStep::Fixed(
-                        p_up,
-                        ink_op_push(OP_LOOP_CTRL_UP, e as u32, c_off, m_off, d_off, 0, 0.0, 0.0),
-                        (e as u32).div_ceil(8),
-                        1,
-                        true,
+                        j == 0,
                     ));
                 }
-            }
+                for j in 0..3usize {
+                    let x_off = (j * 2 * e) as u32;
+                    let (pd, pushd, gd) = downs[j].pipe(gpu, &keep, &mut pipes, i_ctrl_in, i_dummy, i_dummy, i_ctrl_h[j], x_off, 0)?;
+                    steps.push(InkStep(pd, pushd, gd, 1, j == 0));
+                }
+                for j in 0..3usize {
+                    let c_off = if pl.is_swa { 0 } else { (j * e) as u32 };
+                    let m_off = (j * e) as u32;
+                    let d_off = (j * e) as u32;
+                    let p_up = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[gains[j]], &keep[forgets[j]], &keep[i_ctrl_h[j]], &keep[i_mix_out], &keep[i_msg_out], &keep[i_ctrl_out])?);
+                    steps.push(InkStep(
+                        p_up,
+                        ink_op_push(OP_LOOP_CTRL_UP, e as u32, c_off, m_off, d_off, 0, 0.0, 0.0),
+                        (e as u32).div_ceil(16),
+                        1,
+                        j == 0,
+                    ));
+                }
+                i_ctrl_out
+            } else {
+                attn_in_buf
+            };
 
             // D. Input RMSNorm + Q8 quantize (1 input for SWA non-loop; 3 distinct for full-attn or loop)
             let three_inputs = !pl.is_swa || has_loop;
             let (in_x1, in_q8_1, in_sa_1, in_x2, in_q8_2, in_sa_2) = if !three_inputs {
                 let nw = pl.i_attn_norm.unwrap();
                 let pn = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[attn_in_buf], &keep[nw], &keep[i_x0], &keep[i_q8_0], &keep[i_sa_0], &keep[i_dummy])?);
-                steps.push(InkStep::Fixed(pn, ink_op_push(OP_RMS_NORM_W_QUANT, 0, e as u32, 1, 0, 0, eps, 0.0), 1, 1, true));
+                steps.push(InkStep(pn, ink_op_push(OP_RMS_NORM_W_QUANT, 0, e as u32, 1, 0, 0, eps, 0.0), 1, 1, true));
                 (i_x0, i_q8_0, i_sa_0, i_x0, i_q8_0, i_sa_0)
             } else {
                 let (nq, nk, nv) = if pl.is_swa {
@@ -614,9 +627,9 @@ impl InklingGpu {
                 let pn0 = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[attn_in_buf], &keep[nq], &keep[i_x0], &keep[i_q8_0], &keep[i_sa_0], &keep[i_dummy])?);
                 let pn1 = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[attn_in_buf], &keep[nk], &keep[i_x1], &keep[i_q8_1], &keep[i_sa_1], &keep[i_dummy])?);
                 let pn2 = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[attn_in_buf], &keep[nv], &keep[i_x2], &keep[i_q8_2], &keep[i_sa_2], &keep[i_dummy])?);
-                steps.push(InkStep::Fixed(pn0, ink_op_push(OP_RMS_NORM_W_QUANT, 0, e as u32, 1, 0, 0, eps, 0.0), 1, 1, true));
-                steps.push(InkStep::Fixed(pn1, ink_op_push(OP_RMS_NORM_W_QUANT, e as u32, e as u32, if pl.is_swa { 0 } else { 1 }, 0, 0, eps, 0.0), 1, 1, false));
-                steps.push(InkStep::Fixed(pn2, ink_op_push(OP_RMS_NORM_W_QUANT, (2 * e) as u32, e as u32, if pl.is_swa { 0 } else { 1 }, 0, 0, eps, 0.0), 1, 1, false));
+                steps.push(InkStep(pn0, ink_op_push(OP_RMS_NORM_W_QUANT, 0, e as u32, 1, 0, 0, eps, 0.0), 1, 1, true));
+                steps.push(InkStep(pn1, ink_op_push(OP_RMS_NORM_W_QUANT, e as u32, e as u32, if pl.is_swa { 0 } else { 1 }, 0, 0, eps, 0.0), 1, 1, false));
+                steps.push(InkStep(pn2, ink_op_push(OP_RMS_NORM_W_QUANT, (2 * e) as u32, e as u32, if pl.is_swa { 0 } else { 1 }, 0, 0, eps, 0.0), 1, 1, false));
                 (i_x1, i_q8_1, i_sa_1, i_x2, i_q8_2, i_sa_2)
             };
 
@@ -627,17 +640,17 @@ impl InklingGpu {
             let (pr, pushr, gr) = pl.wrel.pipe(gpu, &keep, &mut pipes, i_x0, i_q8_0, i_sa_0, i_r, 0, 0)?;
             let (ps, pushs, gs) = pl.wsink.pipe(gpu, &keep, &mut pipes, i_x0, i_dummy, i_dummy, i_sinks, 0, 0)?;
             let (pg, pushg, gg) = pl.wgate.pipe(gpu, &keep, &mut pipes, i_x0, i_q8_0, i_sa_0, i_gate, 0, 0)?;
-            steps.push(InkStep::Fixed(pq, pushq, gq, 1, true));
-            steps.push(InkStep::Fixed(pk, pushk, gk, 1, false));
-            steps.push(InkStep::Fixed(pv, pushv, gv, 1, false));
-            steps.push(InkStep::Fixed(pr, pushr, gr, 1, false));
-            steps.push(InkStep::Fixed(ps, pushs, gs, 1, false));
-            steps.push(InkStep::Fixed(pg, pushg, gg, 1, false));
+            steps.push(InkStep(pq, pushq, gq, 1, true));
+            steps.push(InkStep(pk, pushk, gk, 1, false));
+            steps.push(InkStep(pv, pushv, gv, 1, false));
+            steps.push(InkStep(pr, pushr, gr, 1, false));
+            steps.push(InkStep(ps, pushs, gs, 1, false));
+            steps.push(InkStep(pg, pushg, gg, 1, false));
             if !pl.is_swa {
                 let (pkd, pushkd, gkd) = pl.wk_conv_proj.as_ref().unwrap().pipe(gpu, &keep, &mut pipes, in_x1, i_dummy, i_dummy, i_k_dyn, 0, 0)?;
                 let (pvd, pushvd, gvd) = pl.wv_conv_proj.as_ref().unwrap().pipe(gpu, &keep, &mut pipes, in_x2, i_dummy, i_dummy, i_v_dyn, 0, 0)?;
-                steps.push(InkStep::Fixed(pkd, pushkd, gkd, 1, false));
-                steps.push(InkStep::Fixed(pvd, pushvd, gvd, 1, false));
+                steps.push(InkStep(pkd, pushkd, gkd, 1, false));
+                steps.push(InkStep(pvd, pushvd, gvd, 1, false));
             }
 
             // F. K/V short conv + Q/R L2 clip (Q/R clip is independent of K/V conv!)
@@ -651,24 +664,20 @@ impl InklingGpu {
             let p_vc = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_v_raw], &keep[pl.i_v_conv], &keep[i_v_dyn], &keep[i_conv_state], &keep[i_dummy], &keep[i_v])?);
             let kv_flags = if pl.is_swa { 0u32 } else { 1u32 };
             let kv_sc = if pl.is_swa { sc_stat } else { sc_dyn };
-            steps.push(InkStep::Fixed(p_kc, ink_op_push(OP_SHORT_CONV, kv_dim as u32, k_st_off, 7, kv_flags, 0, kv_sc, 0.0), (kv_dim as u32).div_ceil(256), 1, true));
-            steps.push(InkStep::Fixed(p_vc, ink_op_push(OP_SHORT_CONV, kv_dim as u32, v_st_off, 7, kv_flags, 0, kv_sc, 0.0), (kv_dim as u32).div_ceil(256), 1, false));
+            steps.push(InkStep(p_kc, ink_op_push(OP_SHORT_CONV, kv_dim as u32, k_st_off, 7, kv_flags, 0, kv_sc, 0.0), (kv_dim as u32).div_ceil(256), 1, true));
+            steps.push(InkStep(p_vc, ink_op_push(OP_SHORT_CONV, kv_dim as u32, v_st_off, 7, kv_flags, 0, kv_sc, 0.0), (kv_dim as u32).div_ceil(256), 1, false));
 
-            let p_clip_q = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_q], &keep[pl.i_q_clip], &keep[i_q], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?);
-            let p_clip_r = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_r], &keep[pl.i_r_clip], &keep[i_r], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?);
-            if pl.is_swa {
-                steps.push(InkStep::Fixed(p_clip_q, ink_op_push(OP_L2_CLIP, hd as u32, 1, 0, 0, 0, cfg.qk_clip, 1.0), nh as u32, 1, false));
-                steps.push(InkStep::Fixed(p_clip_r, ink_op_push(OP_L2_CLIP, n_rel as u32, 1, 0, 0, 0, cfg.relative_clip, 1.0), nh as u32, 1, false));
-            } else {
-                steps.push(InkStep::DynClipTau(p_clip_q, hd as u32, 1, cfg.qk_clip, nh as u32, false));
-                steps.push(InkStep::DynClipTau(p_clip_r, n_rel as u32, 1, cfg.relative_clip, nh as u32, false));
-            }
+            let p_clip_q = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_q], &keep[pl.i_q_clip], &keep[i_q], &keep[i_dummy], &keep[i_dummy], &keep[i_frame])?);
+            let p_clip_r = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_r], &keep[pl.i_r_clip], &keep[i_r], &keep[i_dummy], &keep[i_dummy], &keep[i_frame])?);
+            let use_tau = (!pl.is_swa) as u32;
+            steps.push(InkStep(p_clip_q, ink_op_push(OP_L2_CLIP, hd as u32, 1, use_tau, 0, 0, cfg.qk_clip, 1.0), nh as u32, 1, false));
+            steps.push(InkStep(p_clip_r, ink_op_push(OP_L2_CLIP, n_rel as u32, 1, use_tau, 0, 0, cfg.relative_clip, 1.0), nh as u32, 1, false));
 
             // K clip + V unit RMSNorm (depend on K/V conv)
-            steps.push(InkStep::Fixed(p_clip_k, ink_op_push(OP_L2_CLIP, hd as u32, 0, 0, 0, 0, cfg.qk_clip, 1.0), nkv as u32, 1, true));
-            steps.push(InkStep::Fixed(p_norm_v, ink_op_push(OP_HEAD_RMS_UNIT, hd as u32, 0, 0, 0, 0, eps, 0.0), nkv as u32, 1, false));
+            steps.push(InkStep(p_clip_k, ink_op_push(OP_L2_CLIP, hd as u32, 0, 0, 0, 0, cfg.qk_clip, 1.0), nkv as u32, 1, true));
+            steps.push(InkStep(p_norm_v, ink_op_push(OP_HEAD_RMS_UNIT, hd as u32, 0, 0, 0, 0, eps, 0.0), nkv as u32, 1, false));
 
-            // G. KV append + on-the-fly relative-bias zero-sink attend
+            // G. KV append + on-the-fly relative-bias zero-sink attend (pos read from i_frame!)
             let (p_app, i_kc, i_vc, ring_mask, window, slot_base) = if pl.is_swa {
                 let sidx = swa_slot_idx[&slot];
                 (p_app_swa, i_k_swa, i_v_swa, swa_ring - 1, cfg.n_swa as u32, (sidx as u64 * swa_ring as u64 * kvw2) as u32)
@@ -676,13 +685,15 @@ impl InklingGpu {
                 let sidx = full_slot_idx[&slot];
                 (p_app_full, i_k_full, i_v_full, ctx_pow2 - 1, u32::MAX, (sidx as u64 * ctx_pow2 as u64 * kvw2) as u32)
             };
-            let p_att = push_pipe(&mut pipes, pipe_ink_attn(gpu, &keep[i_q], &keep[i_r], &keep[i_kc], &keep[i_vc], &keep[pl.i_rel_bias], &keep[i_sinks], &keep[i_attn_out])?);
+            let p_att = push_pipe(&mut pipes, pipe_ink_attn(gpu, &keep[i_q], &keep[i_r], &keep[i_kc], &keep[i_vc], &keep[pl.i_rel_bias], &keep[i_sinks], &keep[i_attn_out], &keep[i_frame])?);
             let extent = if pl.is_swa { cfg.n_swa } else { cfg.n_relative_extent } as u32;
-            steps.push(InkStep::DynAttn(p_app, 0, ring_mask, window, extent, slot_base, nkv as u32, (nh / nkv) as u32, kq_scale, (kvw2 as u32).div_ceil(256), true));
-            steps.push(InkStep::DynAttn(p_att, 1, ring_mask, window, extent, slot_base, nkv as u32, (nh / nkv) as u32, kq_scale, nh as u32, true));
+            let pc_app = PcInkAttn { op: 0, use_frame: 1, pos: 0, ring_mask, window, extent, slot_base, n_kv: nkv as u32, gqa_rep: (nh / nkv) as u32, kq_scale };
+            let pc_att = PcInkAttn { op: 1, use_frame: 1, pos: 0, ring_mask, window, extent, slot_base, n_kv: nkv as u32, gqa_rep: (nh / nkv) as u32, kq_scale };
+            steps.push(InkStep(p_app, bytemuck::bytes_of(&pc_app).to_vec(), (kvw2 as u32).div_ceil(256), 1, true));
+            steps.push(InkStep(p_att, bytemuck::bytes_of(&pc_att).to_vec(), nh as u32, 1, true));
 
             // H. Fused sigmoid(gate) * attn_out + quantize -> wo -> attn_post_conv (+ optional outer res -> ffn_inp)
-            steps.push(InkStep::Fixed(
+            steps.push(InkStep(
                 p_sig_mul_q,
                 ink_op_push(OP_SIGMOID_MUL_QUANT, ((nh * hd) / 32) as u32, 0, 0, 0, 0, 0.0, 0.0),
                 (((nh * hd) / 32) as u32).div_ceil(8),
@@ -690,14 +701,14 @@ impl InklingGpu {
                 true,
             ));
             let (pwo, pushwo, gwo) = pl.wo.pipe(gpu, &keep, &mut pipes, i_dummy, i_q8_attn, i_sa_attn, i_wo_out, 0, 0)?;
-            steps.push(InkStep::Fixed(pwo, pushwo, gwo, 1, true));
+            steps.push(InkStep(pwo, pushwo, gwo, 1, true));
             let p_ac = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_wo_out], &keep[pl.i_attn_post_conv], &keep[i_dummy], &keep[i_conv_state], &keep[i_cur], &keep[i_ffn_inp])?);
             let ac_flags = if starts_block { 0u32 } else { 2u32 }; // bit 1 = add inp_sa (still in i_cur!)
-            steps.push(InkStep::Fixed(p_ac, ink_op_push(OP_SHORT_CONV, e as u32, attn_st_off, 0, ac_flags, 0, sc_stat, 0.0), (e as u32).div_ceil(256), 1, true));
+            steps.push(InkStep(p_ac, ink_op_push(OP_SHORT_CONV, e as u32, attn_st_off, 0, ac_flags, 0, sc_stat, 0.0), (e as u32).div_ceil(256), 1, true));
 
             // I. FFN depth mix + optional loop control (ctrl 3 = FFN) + RMSNorm + quantize
             let p_fmix = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_blocks], &keep[i_ffn_inp], &keep[pl.i_ffn_res_q], &keep[i_ffn_mix], &keep[i_dummy], &keep[i_dummy])?);
-            steps.push(InkStep::Fixed(
+            steps.push(InkStep(
                 p_fmix,
                 ink_op_push(OP_DEPTH_MIX, e as u32, n_blocks_cur, 0, 99, 0, 1e-6, inv_sqrt_e),
                 1,
@@ -709,21 +720,21 @@ impl InklingGpu {
                 let gains = pl.loop_gain.unwrap();
                 let forgets = pl.loop_forget.unwrap();
                 let m_off = (3 * e) as u32;
-                steps.push(InkStep::Fixed(p_loop_pre_ffn, ink_op_push(OP_LOOP_PRE, 0, m_off, e as u32, 0, 0, 1e-6, 0.0), 2, 1, true));
-                let (pd, pushd, gd) = downs[3].pipe(gpu, &keep, &mut pipes, i_ctrl_in, i_dummy, i_dummy, i_ctrl_h, 0, 0)?;
-                steps.push(InkStep::Fixed(pd, pushd, gd, 1, true));
-                let p_up = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[gains[3]], &keep[forgets[3]], &keep[i_ctrl_h], &keep[i_ffn_mix], &keep[i_msg_out], &keep[i_ffn_mix])?);
-                steps.push(InkStep::Fixed(p_up, ink_op_push(OP_LOOP_CTRL_UP, e as u32, 0, m_off, 0, 0, 0.0, 0.0), (e as u32).div_ceil(8), 1, true));
+                steps.push(InkStep(p_loop_pre_ffn, ink_op_push(OP_LOOP_PRE, 0, m_off, e as u32, 0, 0, 1e-6, 0.0), 2, 1, true));
+                let (pd, pushd, gd) = downs[3].pipe(gpu, &keep, &mut pipes, i_ctrl_in, i_dummy, i_dummy, i_ctrl_h[0], 0, 0)?;
+                steps.push(InkStep(pd, pushd, gd, 1, true));
+                let p_up = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[gains[3]], &keep[forgets[3]], &keep[i_ctrl_h[0]], &keep[i_ffn_mix], &keep[i_msg_out], &keep[i_ffn_mix])?);
+                steps.push(InkStep(p_up, ink_op_push(OP_LOOP_CTRL_UP, e as u32, 0, m_off, 0, 0, 0.0, 0.0), (e as u32).div_ceil(16), 1, true));
             }
             let p_fn = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_ffn_mix], &keep[pl.i_ffn_norm], &keep[i_x0], &keep[i_q8_0], &keep[i_sa_0], &keep[i_dummy])?);
-            steps.push(InkStep::Fixed(p_fn, ink_op_push(OP_RMS_NORM_W_QUANT, 0, e as u32, 1, 0, 0, eps, 0.0), 1, 1, true));
+            steps.push(InkStep(p_fn, ink_op_push(OP_RMS_NORM_W_QUANT, 0, e as u32, 1, 0, 0, eps, 0.0), 1, 1, true));
 
             // J. Router matvec + top-8 select
             let (prt, pushrt, grt) = pl.wrouter.pipe(gpu, &keep, &mut pipes, i_x0, i_dummy, i_dummy, i_router, 0, 0)?;
-            steps.push(InkStep::Fixed(prt, pushrt, grt, 1, true));
+            steps.push(InkStep(prt, pushrt, grt, 1, true));
             let b_eb = pl.i_exp_bias.unwrap_or(i_dummy);
             let p_top8 = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_router], &keep[b_eb], &keep[i_dummy], &keep[i_exp_ids], &keep[i_exp_w], &keep[i_dummy])?);
-            steps.push(InkStep::Fixed(
+            steps.push(InkStep(
                 p_top8,
                 ink_op_push(OP_ROUTER_TOP8, n_exp as u32, pl.i_exp_bias.is_some() as u32, k_exp as u32, 0, 0, cfg.expert_weights_scale, 0.0),
                 1,
@@ -737,17 +748,17 @@ impl InklingGpu {
                 let ws = gu_sc.context("NVFP4 gate_up missing .scale")?;
                 let p_gu = push_pipe(&mut pipes, pipe_nvfp4_id(gpu, &keep[gu_ci], &keep[gu_pi], &keep[i_q8_0], &keep[i_sa_0], &keep[i_exp_ids], &keep[ws], &keep[i_exp_w], &keep[i_gu_out])?);
                 let pc = PcNvfp4Id { n_rows: (2 * n_ff) as u32, n_blocks64: (e / 64) as u32, act_stride_u32: 0, sa_stride: 0, apply_rw: 0 };
-                steps.push(InkStep::Fixed(p_gu, bytemuck::bytes_of(&pc).to_vec(), ((2 * n_ff) as u32).div_ceil(8), k_exp as u32, true));
+                steps.push(InkStep(p_gu, bytemuck::bytes_of(&pc).to_vec(), ((2 * n_ff) as u32).div_ceil(8), k_exp as u32, true));
             } else {
                 let fmt = misc_fmt(gu_c)?;
                 let nb = (e / gu_c.block_elems() as usize) as u32;
                 let p_gu = push_pipe(&mut pipes, pipe_id_misc(gpu, fmt, &keep[gu_ci], &keep[gu_pi], &keep[i_q8_0], &keep[i_sa_0], &keep[i_exp_ids], &keep[i_exp_w], &keep[i_gu_out])?);
                 let pc = PcIdMisc { n_rows: (2 * n_ff) as u32, n_blocks: nb, act_stride_u32: 0, sa_stride: 0, apply_rw: 0 };
-                steps.push(InkStep::Fixed(p_gu, bytemuck::bytes_of(&pc).to_vec(), ((2 * n_ff) as u32).div_ceil(8), k_exp as u32, true));
+                steps.push(InkStep(p_gu, bytemuck::bytes_of(&pc).to_vec(), ((2 * n_ff) as u32).div_ceil(8), k_exp as u32, true));
             }
 
             let n_grp = (n_ff / 32) as u32;
-            steps.push(InkStep::Fixed(
+            steps.push(InkStep(
                 p_situ_q,
                 ink_op_push(OP_SITU_QUANT, n_ff as u32, n_grp, 0, 0, 0, cfg.situ_beta, cfg.situ_linear_beta),
                 n_grp.div_ceil(8),
@@ -760,18 +771,18 @@ impl InklingGpu {
                 let ws = dn_sc.context("NVFP4 down missing .scale")?;
                 let p_dn = push_pipe(&mut pipes, pipe_nvfp4_id(gpu, &keep[dn_ci], &keep[dn_pi], &keep[i_q8_mid], &keep[i_sa_mid], &keep[i_exp_ids], &keep[ws], &keep[i_exp_w], &keep[i_dn_out])?);
                 let pc = PcNvfp4Id { n_rows: e as u32, n_blocks64: (n_ff / 64) as u32, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: 1 };
-                steps.push(InkStep::Fixed(p_dn, bytemuck::bytes_of(&pc).to_vec(), (e as u32).div_ceil(8), k_exp as u32, true));
+                steps.push(InkStep(p_dn, bytemuck::bytes_of(&pc).to_vec(), (e as u32).div_ceil(8), k_exp as u32, true));
             } else {
                 let fmt = misc_fmt(dn_c)?;
                 let nb = (n_ff / dn_c.block_elems() as usize) as u32;
                 let p_dn = push_pipe(&mut pipes, pipe_id_misc(gpu, fmt, &keep[dn_ci], &keep[dn_pi], &keep[i_q8_mid], &keep[i_sa_mid], &keep[i_exp_ids], &keep[i_exp_w], &keep[i_dn_out])?);
                 let pc = PcIdMisc { n_rows: e as u32, n_blocks: nb, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: 1 };
-                steps.push(InkStep::Fixed(p_dn, bytemuck::bytes_of(&pc).to_vec(), (e as u32).div_ceil(8), k_exp as u32, true));
+                steps.push(InkStep(p_dn, bytemuck::bytes_of(&pc).to_vec(), (e as u32).div_ceil(8), k_exp as u32, true));
             }
 
             // Fused sum8_experts + ffn_post_conv + residual add (ffn_inp) -> cur
             let p_fc = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_dn_out], &keep[pl.i_ffn_post_conv], &keep[i_dummy], &keep[i_conv_state], &keep[i_ffn_inp], &keep[i_cur])?);
-            steps.push(InkStep::Fixed(
+            steps.push(InkStep(
                 p_fc,
                 ink_op_push(OP_SHORT_CONV, e as u32, ffn_st_off, 0, 2 | 4, 0, sc_stat, 0.0),
                 (e as u32).div_ceil(256),
@@ -782,24 +793,44 @@ impl InklingGpu {
 
         // ---- Output head: depth_mix -> output_norm + quant -> lm_head -> argmax ----
         let p_omix = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_blocks], &keep[i_cur], &keep[i_out_res_q], &keep[i_ffn_mix], &keep[i_dummy], &keep[i_dummy])?);
-        steps.push(InkStep::Fixed(p_omix, ink_op_push(OP_DEPTH_MIX, e as u32, n_blocks_cur, 0, 99, 0, 1e-6, inv_sqrt_e), 1, 1, true));
+        steps.push(InkStep(p_omix, ink_op_push(OP_DEPTH_MIX, e as u32, n_blocks_cur, 0, 99, 0, 1e-6, inv_sqrt_e), 1, 1, true));
         let p_on = push_pipe(&mut pipes, pipe_ink_op(gpu, &keep[i_ffn_mix], &keep[i_out_norm], &keep[i_x0], &keep[i_q8_0], &keep[i_sa_0], &keep[i_dummy])?);
-        steps.push(InkStep::Fixed(p_on, ink_op_push(OP_RMS_NORM_W_QUANT, 0, e as u32, 0, 0, 0, eps, 0.0), 1, 1, true));
+        steps.push(InkStep(p_on, ink_op_push(OP_RMS_NORM_W_QUANT, 0, e as u32, 0, 0, 0, eps, 0.0), 1, 1, true));
         let (plm, pushlm, glm) = w_output.pipe(gpu, &keep, &mut pipes, i_x0, i_q8_0, i_sa_0, i_logits, 0, 0)?;
-        steps.push(InkStep::Fixed(plm, pushlm, glm, 1, true));
-        // Greedy argmax (tanh softcap is strictly monotonic so argmax is identical; softcap runs on demand for sampling)
-        steps.push(InkStep::Fixed(
+        steps.push(InkStep(plm, pushlm, glm, 1, true));
+        // 2-stage 64-WG parallel argmax over vocab_unpadded (~15 us vs 637 us single-WG!)
+        steps.push(InkStep(
             p_softcap,
             ink_op_push(OP_SOFTCAP_ARGMAX, cfg.vocab_unpadded as u32, 0, 0, 0, 0, cfg.final_logit_softcap, 0.0),
+            64,
+            1,
+            true,
+        ));
+        steps.push(InkStep(
+            p_am_red,
+            ink_op_push(OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0),
             1,
             1,
             true,
         ));
 
-        // Host embedding metadata
+        // Pre-record static reusable command buffers ONCE (zero per-token recording overhead!)
+        let items_elided: Vec<Item> = steps
+            .iter()
+            .map(|InkStep(pi, push, gx, gy, bar)| Item::Dispatch2(&pipes[*pi], push, *gx, *gy, *bar))
+            .collect();
+        let cmd_elided = gpu.record_items(&items_elided)?;
+        let items_full: Vec<Item> = steps
+            .iter()
+            .map(|InkStep(pi, push, gx, gy, _)| Item::Dispatch2(&pipes[*pi], push, *gx, *gy, true))
+            .collect();
+        let cmd_full = gpu.record_items(&items_full)?;
+
+        // Host embedding bytes pinned in RAM (~469 MB, prevents 2 ms SSD page faults per token!)
         let te = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("missing token_embd")?;
         let emb_canon = Canonical::from_ggml(te.ty.context("unknown emb type")?).context("unmapped emb type")?;
         let emb_row_bytes = (e / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
+        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
         let emb_norm_w = dequant_gguf_f32(g, "token_embd_norm.weight")?;
 
         Ok(Self {
@@ -808,7 +839,10 @@ impl InklingGpu {
             pipes,
             keep,
             steps,
+            cmd_elided,
+            cmd_full,
             i_cur,
+            i_frame,
             i_conv_state,
             conv_state_bytes,
             i_k_swa,
@@ -820,6 +854,7 @@ impl InklingGpu {
             p_softcap,
             emb_row_bytes,
             emb_canon,
+            emb_bytes,
             emb_norm_w,
             elide_barriers: true,
         })
@@ -829,103 +864,66 @@ impl InklingGpu {
         self.steps.len()
     }
 
-    /// Profile by kernel kind: time full graph minus each category (or per-category isolated sweep)
-    /// using Vulkan timestamp-free masked runs — fast, zero-overhead insight into where ms go.
+    /// Profile isolated execution of each kernel category (pre-recorded, 4x avg).
     pub fn profile_categories(&self, gpu: &Gpu, g: &Gguf, tok: u32, pos: u32) -> Result<()> {
-        // Measure baseline full step (avg of 6 runs at same pos — read-only approx after first)
         let mut base = 0.0f64;
         for _ in 0..6 {
             let (_, s) = self.step(gpu, g, tok, pos)?;
             base += s;
         }
         base /= 6.0;
-        // Classify every step by push/pipe signature via step tags!
-        // Measure isolated execution of each category by submitting only steps in that category (4x avg).
-        let tau = self.cfg.tau(pos as usize);
-        let mut dyn_pushes: Vec<Vec<u8>> = Vec::new();
-        for s in &self.steps {
-            match s {
-                InkStep::DynClipTau(_, hd, has_sc, thr, _, _) => {
-                    dyn_pushes.push(ink_op_push(OP_L2_CLIP, *hd, *has_sc, 0, 0, 0, *thr, tau));
-                }
-                InkStep::DynAttn(_, op, ring_mask, window, extent, slot_base, n_kv, gqa_rep, kq_scale, _, _) => {
-                    let pc = PcInkAttn {
-                        op: *op, pos, ring_mask: *ring_mask, window: *window, extent: *extent,
-                        slot_base: *slot_base, n_kv: *n_kv, gqa_rep: *gqa_rep, kq_scale: *kq_scale,
-                    };
-                    dyn_pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                }
-                InkStep::Fixed(..) => {}
-            }
-        }
-        // Group steps by (push_len, gx, gy, op_tag)
         let mut cats: std::collections::BTreeMap<&'static str, Vec<Item>> = Default::default();
-        let mut di = 0usize;
-        for s in &self.steps {
-            let (tag, item) = match s {
-                InkStep::Fixed(pi, push, gx, gy, bar) => {
-                    let b = !self.elide_barriers || *bar;
-                    let tag = if push.len() == 20 {
-                        let apply_rw = u32::from_le_bytes(push[16..20].try_into().unwrap());
-                        let n_blk = u32::from_le_bytes(push[4..8].try_into().unwrap());
-                        if self.pipes[*pi].n_bufs == 8 {
-                            if apply_rw == 0 { "nvfp4_gate_up" } else { "nvfp4_down" }
-                        } else if n_blk > 0 {
-                            if apply_rw == 0 { "misc_exps_gu" } else { "misc_exps_dn" }
-                        } else { "misc_exps" }
-                    } else if push.len() == 12 {
-                        "q8_attn"
-                    } else if push.len() == 8 {
-                        if *gx > 10000 { "kq_lm_head" } else { "kq_attn" }
-                    } else if push.len() == 32 {
-                        let op = u32::from_le_bytes(push[0..4].try_into().unwrap());
-                        match op {
-                            OP_RMS_NORM_W_QUANT => "op_rmsnorm_q",
-                            OP_DEPTH_MIX => "op_depth_mix",
-                            OP_LOOP_PRE => "op_loop_pre",
-                            OP_GEMV_F32 => "op_gemv_f32",
-                            OP_LOOP_CTRL_UP => "op_loop_up",
-                            OP_SHORT_CONV => "op_short_conv",
-                            OP_L2_CLIP | OP_HEAD_RMS_UNIT => "op_clip_norm",
-                            OP_SIGMOID_MUL_QUANT => "op_sig_mul_q",
-                            OP_ROUTER_TOP8 => "op_router",
-                            OP_SITU_QUANT => "op_situ_q",
-                            OP_PUSH_NORM | OP_COPY_F32 => "op_copy_push",
-                            OP_SOFTCAP_ARGMAX => "op_argmax",
-                            _ => "op_other",
-                        }
-                    } else {
-                        "other"
-                    };
-                    (tag, Item::Dispatch2(&self.pipes[*pi], push, *gx, *gy, b))
+        for InkStep(pi, push, gx, gy, bar) in &self.steps {
+            let b = !self.elide_barriers || *bar;
+            let tag = if push.len() == 40 {
+                let op = u32::from_le_bytes(push[0..4].try_into().unwrap());
+                if op == 0 { "attn_append" } else { "attn_attend" }
+            } else if push.len() == 20 {
+                let apply_rw = u32::from_le_bytes(push[16..20].try_into().unwrap());
+                if self.pipes[*pi].n_bufs == 8 {
+                    if apply_rw == 0 { "nvfp4_gate_up" } else { "nvfp4_down" }
+                } else if apply_rw == 0 { "misc_exps_gu" } else { "misc_exps_dn" }
+            } else if push.len() == 12 {
+                "q8_attn"
+            } else if push.len() == 8 {
+                if *gx > 10000 { "kq_lm_head" } else { "kq_attn" }
+            } else if push.len() == 32 {
+                let op = u32::from_le_bytes(push[0..4].try_into().unwrap());
+                match op {
+                    OP_RMS_NORM_W_QUANT => "op_rmsnorm_q",
+                    OP_DEPTH_MIX => "op_depth_mix",
+                    OP_LOOP_PRE => "op_loop_pre",
+                    OP_GEMV_F32 => "op_gemv_f32",
+                    OP_LOOP_CTRL_UP => "op_loop_up",
+                    OP_SHORT_CONV => "op_short_conv",
+                    OP_L2_CLIP | OP_HEAD_RMS_UNIT => "op_clip_norm",
+                    OP_SIGMOID_MUL_QUANT => "op_sig_mul_q",
+                    OP_ROUTER_TOP8 => "op_router",
+                    OP_SITU_QUANT => "op_situ_q",
+                    OP_PUSH_NORM | OP_COPY_F32 => "op_copy_push",
+                    OP_SOFTCAP_ARGMAX | OP_ARGMAX_REDUCE => "op_argmax",
+                    _ => "op_other",
                 }
-                InkStep::DynClipTau(pi, _, _, _, gx, bar) => {
-                    let it = Item::Dispatch2(&self.pipes[*pi], &dyn_pushes[di], *gx, 1, !self.elide_barriers || *bar);
-                    di += 1;
-                    ("op_clip_norm", it)
-                }
-                InkStep::DynAttn(pi, op, _, _, _, _, _, _, _, gx, bar) => {
-                    let it = Item::Dispatch2(&self.pipes[*pi], &dyn_pushes[di], *gx, 1, !self.elide_barriers || *bar);
-                    di += 1;
-                    (if *op == 0 { "attn_append" } else { "attn_attend" }, it)
-                }
+            } else {
+                "other"
             };
-            cats.entry(tag).or_default().push(item);
+            cats.entry(tag).or_default().push(Item::Dispatch2(&self.pipes[*pi], push, *gx, *gy, b));
         }
 
         let mut rows: Vec<(f64, usize, &'static str)> = Vec::new();
         for (name, items) in &cats {
             let n = items.len();
-            // warm 1, measure 4
-            let _ = gpu.run_items(items, 1)?;
-            let t = gpu.run_items(items, 4)?;
-            rows.push((t * 1000.0, n, *name));
+            let rec = gpu.record_items(items)?;
+            let _ = gpu.submit_recorded(&rec)?;
+            let mut sum = 0.0;
+            for _ in 0..4 { sum += gpu.submit_recorded(&rec)?; }
+            rows.push((sum / 4.0 * 1000.0, n, *name));
         }
         rows.sort_by(|a, b| b.0.total_cmp(&a.0));
         let sum_ms: f64 = rows.iter().map(|r| r.0).sum();
         println!("=== Per-category isolated GPU time (base full step = {:.2} ms, sum = {:.2} ms) ===", base * 1000.0, sum_ms);
         for (ms, cnt, name) in rows {
-            println!("  {:16s}: {:6.2} ms ({:4.1}%) | {:4d} dispatches ({:6.1} us/ea)", name, ms, 100.0 * ms / sum_ms, cnt, ms * 1000.0 / cnt as f64);
+            println!("  {:16}: {:6.2} ms ({:4.1}%) | {:4} dispatches ({:6.1} us/ea)", name, ms, 100.0 * ms / sum_ms, cnt, ms * 1000.0 / cnt as f64);
         }
         Ok(())
     }
@@ -935,11 +933,11 @@ impl InklingGpu {
         Ok(())
     }
 
-    /// Debug: run only the first `max_steps` dispatches (when Some) and read `i_cur` / `i_logits`
-    pub fn step_limited(&self, gpu: &Gpu, g: &Gguf, tok: u32, pos: u32, max_steps: Option<usize>) -> Result<(u32, f64)> {
+    /// Run one decode step for `tok` at `pos` via the pre-recorded command buffer.
+    /// Zero per-token Vulkan recording, zero heap allocations on the dispatch path.
+    pub fn step(&self, gpu: &Gpu, _g: &Gguf, tok: u32, pos: u32) -> Result<(u32, f64)> {
         let e = self.cfg.n_embd;
-        let raw = g.tensor_bytes("token_embd.weight")?;
-        let row_slice = &raw[tok as usize * self.emb_row_bytes..(tok as usize + 1) * self.emb_row_bytes];
+        let row_slice = &self.emb_bytes[tok as usize * self.emb_row_bytes..(tok as usize + 1) * self.emb_row_bytes];
         let mut emb = vec![0.0f32; e];
         dequant_row(self.emb_canon, row_slice, &mut emb);
         let ss: f32 = emb.iter().map(|v| v * v).sum();
@@ -948,57 +946,14 @@ impl InklingGpu {
             *v = *v * sc * w;
         }
         gpu.write_buf(&self.keep[self.i_cur], bytemuck::cast_slice(&emb))?;
+        let frame = [pos, self.cfg.tau(pos as usize).to_bits(), 0u32, 0u32];
+        gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
 
-        let tau = self.cfg.tau(pos as usize);
-        let limit = max_steps.unwrap_or(self.steps.len());
-        let mut dyn_pushes: Vec<Vec<u8>> = Vec::new();
-        for s in self.steps.iter().take(limit) {
-            match s {
-                InkStep::DynClipTau(_, hd, has_sc, thr, _, _) => {
-                    dyn_pushes.push(ink_op_push(OP_L2_CLIP, *hd, *has_sc, 0, 0, 0, *thr, tau));
-                }
-                InkStep::DynAttn(_, op, ring_mask, window, extent, slot_base, n_kv, gqa_rep, kq_scale, _, _) => {
-                    let pc = PcInkAttn {
-                        op: *op, pos, ring_mask: *ring_mask, window: *window, extent: *extent,
-                        slot_base: *slot_base, n_kv: *n_kv, gqa_rep: *gqa_rep, kq_scale: *kq_scale,
-                    };
-                    dyn_pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                }
-                InkStep::Fixed(..) => {}
-            }
-        }
-        let mut di = 0usize;
-        let mut items: Vec<Item> = Vec::with_capacity(limit);
-        for s in self.steps.iter().take(limit) {
-            match s {
-                InkStep::Fixed(pi, push, gx, gy, bar) => {
-                    items.push(Item::Dispatch2(&self.pipes[*pi], push, *gx, *gy, !self.elide_barriers || *bar));
-                }
-                InkStep::DynClipTau(pi, _, _, _, gx, bar) => {
-                    items.push(Item::Dispatch2(&self.pipes[*pi], &dyn_pushes[di], *gx, 1, !self.elide_barriers || *bar));
-                    di += 1;
-                }
-                InkStep::DynAttn(pi, _, _, _, _, _, _, _, _, gx, bar) => {
-                    items.push(Item::Dispatch2(&self.pipes[*pi], &dyn_pushes[di], *gx, 1, !self.elide_barriers || *bar));
-                    di += 1;
-                }
-            }
-        }
-        let secs = gpu.run_items(&items, 1)?;
+        let cmd = if self.elide_barriers { &self.cmd_elided } else { &self.cmd_full };
+        let secs = gpu.submit_recorded(cmd)?;
         let mut tok_out = [0u32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut tok_out))?;
         Ok((tok_out[0], secs))
-    }
-
-    pub fn read_cur(&self, gpu: &Gpu) -> Result<Vec<f32>> {
-        let mut v = vec![0.0f32; self.cfg.n_embd];
-        gpu.read_buf(&self.keep[self.i_cur], bytemuck::cast_slice_mut(&mut v))?;
-        Ok(v)
-    }
-
-    /// Run one decode step for `tok` at `pos`. Returns `(greedy_next_tok, gpu_seconds)`.
-    pub fn step(&self, gpu: &Gpu, g: &Gguf, tok: u32, pos: u32) -> Result<(u32, f64)> {
-        self.step_limited(gpu, g, tok, pos, None)
     }
 
     /// Read softcapped logits `[0..vocab_unpadded]` after `step()` (for temperature/top-p sampling).

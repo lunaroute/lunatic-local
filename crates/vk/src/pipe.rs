@@ -12,6 +12,21 @@ pub enum Item<'a> {
     Copy(&'a Buf, u64, &'a Buf, u64, u64),
 }
 
+/// Pre-recorded reusable Vulkan command buffer (zero per-token recording overhead).
+pub struct RecordedCmd {
+    cmd: vk::CommandBuffer,
+    pool: vk::CommandPool,
+    device: ash::Device,
+}
+
+impl Drop for RecordedCmd {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.free_command_buffers(self.pool, &[self.cmd]);
+        }
+    }
+}
+
 pub struct Buf {
     pub buffer: vk::Buffer,
     pub mem: vk::DeviceMemory,
@@ -342,6 +357,70 @@ impl Gpu {
             let elapsed = start.elapsed().as_secs_f64();
             self.device.free_command_buffers(self.cmd_pool, &cmds);
             Ok(elapsed / iters as f64)
+        }
+    }
+
+    /// Record a static sequence of items into a reusable command buffer once.
+    pub fn record_items(&self, items: &[Item]) -> Result<RecordedCmd> {
+        unsafe {
+            let alloc_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
+            self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            for (n, it) in items.iter().enumerate() {
+                let need_bar = match it {
+                    Item::Dispatch2(_, _, _, _, bar) => *bar,
+                    _ => true,
+                };
+                if n > 0 && need_bar {
+                    let bar = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+                    self.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[bar],
+                        &[],
+                        &[],
+                    );
+                }
+                match it {
+                    Item::Dispatch(pipe, push, groups) => {
+                        self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                        self.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set], &[]);
+                        self.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+                        self.device.cmd_dispatch(cmd, *groups, 1, 1);
+                    }
+                    Item::Dispatch2(pipe, push, gx, gy, _) => {
+                        self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                        self.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set], &[]);
+                        self.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+                        self.device.cmd_dispatch(cmd, *gx, *gy, 1);
+                    }
+                    Item::Copy(src, src_off, dst, dst_off, size) => {
+                        let region = vk::BufferCopy::default().src_offset(*src_off).dst_offset(*dst_off).size(*size);
+                        self.device.cmd_copy_buffer(cmd, src.buffer, dst.buffer, &[region]);
+                    }
+                }
+            }
+            self.device.end_command_buffer(cmd)?;
+            Ok(RecordedCmd { cmd, pool: self.cmd_pool, device: self.device.clone() })
+        }
+    }
+
+    /// Submit a pre-recorded command buffer and wait for completion (returns GPU seconds).
+    pub fn submit_recorded(&self, rec: &RecordedCmd) -> Result<f64> {
+        unsafe {
+            let cmds = [rec.cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            let start = std::time::Instant::now();
+            self.device.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+            self.device.queue_wait_idle(self.queue)?;
+            Ok(start.elapsed().as_secs_f64())
         }
     }
 

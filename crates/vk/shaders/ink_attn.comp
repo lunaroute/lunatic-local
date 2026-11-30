@@ -21,10 +21,12 @@ layout(binding = 3) buffer Vb { uint V[]; };
 layout(binding = 4) readonly buffer Rb { float rel_bias[]; };
 layout(binding = 5) readonly buffer Sk { float sinks[]; };
 layout(binding = 6) writeonly buffer Ou { float outv[]; };
+layout(binding = 7) readonly buffer Fr { uint pos; float tau; } frame;
 
 layout(push_constant) uniform PC {
     uint op;        // 0 = append, 1 = attend
-    uint pos;       // current token position
+    uint use_frame; // 0 = use pc.pos, 1 = read pos from binding 7 (for pre-recorded cmd buf!)
+    uint pos;       // static fallback pos when use_frame == 0
     uint ring_mask; // (ring_len - 1), where ring_len is power of 2 (1024 SWA or ctx)
     uint window;    // 1024 for SWA, 0xFFFFFFFF for full
     uint extent;    // 1024 (number of rows in rel_bias)
@@ -55,11 +57,12 @@ float warp_sum(float v) {
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint kvw2 = (pc.n_kv * HD) >> 1u; // 512 u32s per token position
+    uint cur_pos = (pc.use_frame != 0u) ? frame.pos : pc.pos;
 
     if (pc.op == 0u) {
         uint i = gl_GlobalInvocationID.x;
         if (i < kvw2) {
-            uint row = pc.pos & pc.ring_mask;
+            uint row = cur_pos & pc.ring_mask;
             uint dst = pc.slot_base + row * kvw2 + i;
             K[dst] = packHalf2x16(vec2(q_or_k[2u * i], q_or_k[2u * i + 1u]));
             V[dst] = packHalf2x16(vec2(r_or_v[2u * i], r_or_v[2u * i + 1u]));
@@ -85,21 +88,21 @@ void main() {
     float r_lane = (lane < N_REL) ? sh_r[lane] : 0.0;
     float sink_h = sinks[h];
 
-    uint n_tok = pc.pos + 1u;
+    uint n_tok = cur_pos + 1u;
     uint start_pos = (n_tok > pc.window) ? (n_tok - pc.window) : 0u;
 
     float wm = -3.4e38;
     float wl = 0.0;
     float wo0 = 0.0, wo1 = 0.0, wo2 = 0.0, wo3 = 0.0;
 
-    for (uint kp = start_pos + warp; kp <= pc.pos; kp += 8u) {
+    for (uint kp = start_pos + warp; kp <= cur_pos; kp += 8u) {
         uint row = kp & pc.ring_mask;
         uint kv_off = pc.slot_base + row * kvw2 + kvh2 + lane * 2u;
         vec2 k01 = unpackHalf2x16(K[kv_off]);
         vec2 k23 = unpackHalf2x16(K[kv_off + 1u]);
         float qk = warp_sum(q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y) * pc.kq_scale;
 
-        uint dist = pc.pos - kp;
+        uint dist = cur_pos - kp;
         float rb_part = (dist < pc.extent && lane < N_REL) ? (r_lane * rel_bias[dist * N_REL + lane]) : 0.0;
         // 16-lane butterfly then broadcast to lanes 16..31 via xor 16
         float rb = warp_sum(rb_part);

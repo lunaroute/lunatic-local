@@ -26,6 +26,7 @@ pub const OP_SITU_QUANT: u32 = 10;
 pub const OP_PUSH_NORM: u32 = 11;
 pub const OP_SOFTCAP_ARGMAX: u32 = 12;
 pub const OP_COPY_F32: u32 = 13;
+pub const OP_ARGMAX_REDUCE: u32 = 14;
 
 // gemv_id_misc.comp FMT spec-const values
 pub const MISC_Q5_0: u32 = 0;
@@ -83,6 +84,7 @@ pub fn ink_op_push(op: u32, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, f0: f32
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PcInkAttn {
     pub op: u32,
+    pub use_frame: u32,
     pub pos: u32,
     pub ring_mask: u32,
     pub window: u32,
@@ -153,6 +155,7 @@ pub fn pipe_ink_attn(
     rel_bias: &Buf,
     sinks: &Buf,
     out: &Buf,
+    frame: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(INK_ATTN_SPV, &[b0, b1, k_cache, v_cache, rel_bias, sinks, out], 36, 256, &[])
+    gpu.new_pipe(INK_ATTN_SPV, &[b0, b1, k_cache, v_cache, rel_bias, sinks, out, frame], 40, 256, &[])
 }

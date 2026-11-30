@@ -10,8 +10,10 @@
 layout(local_size_x = 256) in;
 
 layout(binding = 0) buffer B0f { float f[]; } b0f;
+layout(binding = 0) buffer B0v4 { vec4 v4[]; } b0v4;
 layout(binding = 0) buffer B0u { uint  u[]; } b0u;
 layout(binding = 1) buffer B1f { float f[]; } b1f;
+layout(binding = 1) buffer B1v4 { vec4 v4[]; } b1v4;
 layout(binding = 2) buffer B2f { float f[]; } b2f;
 layout(binding = 3) buffer B3f { float f[]; } b3f;
 layout(binding = 3) buffer B3u { uint  u[]; } b3u;
@@ -45,6 +47,7 @@ const uint OP_SITU_QUANT       = 10u;
 const uint OP_PUSH_NORM        = 11u;
 const uint OP_SOFTCAP_ARGMAX   = 12u;
 const uint OP_COPY_F32         = 13u;
+const uint OP_ARGMAX_REDUCE    = 14u;
 
 shared float sm[256];
 shared float sm_mix[8][10]; // 8 warps x (max 8 blocks + 2)
@@ -204,8 +207,8 @@ void main() {
     }
 
     if (pc.op == OP_LOOP_PRE) {
-        // 2 WGs of 256: WG 0 norms B0 (at a0) -> B2[0..n], WG 1 norms B1 (at a1) -> B2[n..2n].
-        // a2 = n, f0 = eps.
+        // 2 WGs of 256: WG 0 norms B0 (at a0) -> B2[a3 .. a3+n], WG 1 norms B1 (at a1) -> B2[a3+n .. a3+2n].
+        // a2 = n, a3 = dst_base, f0 = eps.
         uint wg = gl_WorkGroupID.x;
         uint n = pc.a2;
         uint off = (wg == 0u) ? pc.a0 : pc.a1;
@@ -220,7 +223,7 @@ void main() {
         float tot = 0.0;
         for (uint w = 0u; w < 8u; ++w) { tot += sm[w]; }
         float sc = inversesqrt(tot / float(n) + pc.f0);
-        uint dst_off = wg * n;
+        uint dst_off = pc.a3 + wg * n;
         for (uint i = t; i < n; i += 256u) {
             float v = (wg == 0u) ? b0f.f[off + i] : b1f.f[off + i];
             b2f.f[dst_off + i] = v * sc;
@@ -229,20 +232,34 @@ void main() {
     }
 
     if (pc.op == OP_GEMV_F32) {
-        // Fast F32 matvec: B0=W ([rows][k]), B1=x (at a2), B2=out.
-        // 8 rows per WG, 1 subgroup per row, 4 floats/lane/iter (128 floats/warp iter).
-        // a0 = rows, a1 = k (multiple of 4), a2 = x_off.
+        // Fast vec4 F32 matvec: B0=W ([rows][k]), B1=x (at a2), B2=out.
+        // a3 == 0: 8 rows/WG (1 warp/row); a3 == 1: 1 row/WG (8 warps/row -> full GPU occupancy for small M <= 128!).
+        // a0 = rows, a1 = k (multiple of 4), a2 = x_off (multiple of 4).
+        uint k4 = pc.a1 >> 2u;
+        uint xbase = pc.a2 >> 2u;
+        if (pc.a3 != 0u) {
+            uint row = gl_WorkGroupID.x;
+            if (row >= pc.a0) { return; }
+            uint rbase = row * k4;
+            float acc = 0.0;
+            for (uint i = t; i < k4; i += 256u) {
+                acc += dot(b0v4.v4[rbase + i], b1v4.v4[xbase + i]);
+            }
+            acc = warp_sum(acc);
+            if (lane == 0u) { sm[warp] = acc; }
+            barrier();
+            if (t == 0u) {
+                float tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
+                b2f.f[row] = tot;
+            }
+            return;
+        }
         uint row = gl_WorkGroupID.x * 8u + warp;
         if (row >= pc.a0) { return; }
-        uint k = pc.a1;
-        uint rbase = row * k;
-        uint xbase = pc.a2;
+        uint rbase = row * k4;
         float acc = 0.0;
-        for (uint i = lane * 4u; i < k; i += 128u) {
-            acc += b0f.f[rbase + i     ] * b1f.f[xbase + i     ]
-                 + b0f.f[rbase + i + 1u] * b1f.f[xbase + i + 1u]
-                 + b0f.f[rbase + i + 2u] * b1f.f[xbase + i + 2u]
-                 + b0f.f[rbase + i + 3u] * b1f.f[xbase + i + 3u];
+        for (uint i = lane; i < k4; i += 32u) {
+            acc += dot(b0v4.v4[rbase + i], b1v4.v4[xbase + i]);
         }
         acc = warp_sum(acc);
         if (lane == 0u) { b2f.f[row] = acc; }
@@ -251,19 +268,27 @@ void main() {
 
     if (pc.op == OP_LOOP_CTRL_UP) {
         // Fused ctrl_gain @ h, ctrl_forget @ h, tanh, and (cur - f*cur) + g*msg!
-        // B0=W_gain ([n][64]), B1=W_forget ([n][64]), B2=h ([64]),
+        // B0=W_gain ([n][64]), B1=W_forget ([n][64]), B2=h (at a4),
         // B3=cur (at a1), B4=msg (at a2), B5=out (at a3).
-        // a0 = n (2304), 8 rows/WG, rank=64 (2 floats/lane!).
-        uint row = gl_WorkGroupID.x * 8u + warp;
+        // a0 = n (2304), 16 rows/WG (2 rows per warp, 16 lanes x vec4 = 64 floats/row).
+        uint sub_row = lane >> 4u;    // 0 or 1
+        uint sub_lane = lane & 15u;   // 0..15 (16 vec4s = 64 floats)
+        uint row = gl_WorkGroupID.x * 16u + warp * 2u + sub_row;
         if (row >= pc.a0) { return; }
-        uint rbase = row * 64u;
-        float h0 = b2f.f[lane * 2u];
-        float h1 = b2f.f[lane * 2u + 1u];
-        float g_acc = b0f.f[rbase + lane * 2u] * h0 + b0f.f[rbase + lane * 2u + 1u] * h1;
-        float f_acc = b1f.f[rbase + lane * 2u] * h0 + b1f.f[rbase + lane * 2u + 1u] * h1;
-        g_acc = warp_sum(g_acc);
-        f_acc = warp_sum(f_acc);
-        if (lane == 0u) {
+        uint rbase4 = row * 16u + sub_lane;
+        uint h0 = pc.a4 + sub_lane * 4u;
+        vec4 hv = vec4(b2f.f[h0], b2f.f[h0 + 1u], b2f.f[h0 + 2u], b2f.f[h0 + 3u]);
+        float g_acc = dot(b0v4.v4[rbase4], hv);
+        float f_acc = dot(b1v4.v4[rbase4], hv);
+        g_acc += subgroupShuffleXor(g_acc, 8u);
+        g_acc += subgroupShuffleXor(g_acc, 4u);
+        g_acc += subgroupShuffleXor(g_acc, 2u);
+        g_acc += subgroupShuffleXor(g_acc, 1u);
+        f_acc += subgroupShuffleXor(f_acc, 8u);
+        f_acc += subgroupShuffleXor(f_acc, 4u);
+        f_acc += subgroupShuffleXor(f_acc, 2u);
+        f_acc += subgroupShuffleXor(f_acc, 1u);
+        if (sub_lane == 0u) {
             float cv = b3f.f[pc.a1 + row];
             float mv = b4f.f[pc.a2 + row];
             b5f.f[pc.a3 + row] = (cv - tanh(f_acc) * cv) + tanh(g_acc) * mv;
@@ -312,8 +337,8 @@ void main() {
 
     if (pc.op == OP_L2_CLIP) {
         // Per-head optional scale + L2 clip + optional tau multiply.
-        // 1 WG per head (gl_WorkGroupID.x = h). B0=x (in-place or -> B2), B1=scale (if a1!=0), B2=out.
-        // a0 = head_dim (128 or 16), a1 = has_scale, f0 = threshold, f1 = tau.
+        // 1 WG per head (gl_WorkGroupID.x = h). B0=x, B1=scale (if a1!=0), B2=out, B5=frame ([pos, tau] if a2!=0).
+        // a0 = head_dim (128 or 16), a1 = has_scale, a2 = use_frame_tau, f0 = threshold, f1 = tau.
         uint h = gl_WorkGroupID.x;
         uint hd = pc.a0;
         uint base = h * hd;
@@ -327,7 +352,8 @@ void main() {
         barrier();
         float tot = 0.0;
         for (uint w = 0u; w < 8u; ++w) { tot += sm[w]; }
-        float f = (pc.f0 / max(sqrt(tot), pc.f0)) * pc.f1;
+        float tau_v = (pc.a2 != 0u) ? b5f.f[1] : pc.f1;
+        float f = (pc.f0 / max(sqrt(tot), pc.f0)) * tau_v;
         if (t < hd) {
             b2f.f[base + t] = v * f;
         }
@@ -365,39 +391,59 @@ void main() {
     }
 
     if (pc.op == OP_ROUTER_TOP8) {
-        // 1 WG of 256 (first 128 lanes active).
+        // Parallel single-subgroup (32 lanes x 4 experts = 128 experts in registers) top-k!
+        // Zero shared memory, zero barrier(), ~40 butterfly ops total vs 1024 serial reads.
         // B0=logits[128], B1=exp_bias[128] (if a1!=0), B3=ids_out[8] (u32), B4=weights_out[8] (f32).
-        // a0 = n_expert (128), a1 = has_bias, a2 = k (8), f0 = weight_scale (8.0).
+        // a0 = n_expert (<= 128), a1 = has_bias, a2 = k (<= 8), f0 = weight_scale (8.0).
+        if (warp != 0u) { return; }
         uint n_exp = pc.a0;
-        float p = 0.0;
-        float sel = -3.4e38;
-        if (t < n_exp) {
-            p = 1.0 / (1.0 + exp(-b0f.f[t]));
-            sel = p + ((pc.a1 != 0u) ? b1f.f[t] : 0.0);
-            sm[t] = sel;
-            sm[128u + t] = p;
-        }
-        barrier();
-        if (t == 0u) {
-            float w_sum = 0.0;
-            for (uint k = 0u; k < pc.a2; ++k) {
-                float best = -3.4e38;
-                uint bi = 0u;
-                for (uint i = 0u; i < n_exp; ++i) {
-                    if (sm[i] > best) {
-                        best = sm[i];
-                        bi = i;
-                    }
-                }
-                sm[bi] = -3.4e38;
-                b3u.u[k] = bi;
-                float wk = sm[128u + bi];
-                sm_idx[k] = floatBitsToUint(wk);
-                w_sum += wk;
+        float sel[4];
+        float prb[4];
+        for (uint c = 0u; c < 4u; ++c) {
+            uint idx = lane + c * 32u;
+            if (idx < n_exp) {
+                float p = 1.0 / (1.0 + exp(-b0f.f[idx]));
+                prb[c] = p;
+                sel[c] = p + ((pc.a1 != 0u) ? b1f.f[idx] : 0.0);
+            } else {
+                prb[c] = 0.0;
+                sel[c] = -3.4e38;
             }
+        }
+        float chosen_w[8];
+        float w_sum = 0.0;
+        for (uint k = 0u; k < pc.a2; ++k) {
+            float lm = sel[0];
+            uint li = lane;
+            float lp = prb[0];
+            for (uint c = 1u; c < 4u; ++c) {
+                if (sel[c] > lm) {
+                    lm = sel[c];
+                    li = lane + c * 32u;
+                    lp = prb[c];
+                }
+            }
+            float gm = warp_max(lm);
+            uint cand = (lm == gm) ? li : 0xFFFFFFFFu;
+            cand = min(cand, subgroupShuffleXor(cand, 16u));
+            cand = min(cand, subgroupShuffleXor(cand, 8u));
+            cand = min(cand, subgroupShuffleXor(cand, 4u));
+            cand = min(cand, subgroupShuffleXor(cand, 2u));
+            cand = min(cand, subgroupShuffleXor(cand, 1u));
+            float wp = warp_sum((li == cand) ? lp : 0.0);
+            for (uint c = 0u; c < 4u; ++c) {
+                if (lane + c * 32u == cand) { sel[c] = -3.4e38; }
+            }
+            if (lane == 0u) {
+                b3u.u[k] = cand;
+                chosen_w[k] = wp;
+                w_sum += wp;
+            }
+        }
+        if (lane == 0u) {
             float inv = pc.f0 / (w_sum + 1e-20);
             for (uint k = 0u; k < pc.a2; ++k) {
-                b4f.f[k] = uintBitsToFloat(sm_idx[k]) * inv;
+                b4f.f[k] = chosen_w[k] * inv;
             }
         }
         return;
@@ -446,12 +492,14 @@ void main() {
     }
 
     if (pc.op == OP_SOFTCAP_ARGMAX) {
-        // 1 WG of 256: optional softcap in-place (a1 != 0), argmax over B0[0..a0] -> B3u[0].
-        // f0 = cap (30.0).
+        // Multi-WG parallel argmax stage 1 (e.g. 64 WGs of 256):
+        // B0=logits[0..a0], B1=partial_val[gx], B3u=partial_idx[gx].
+        // Optional softcap in-place when a1 != 0. f0 = cap.
         uint n = pc.a0;
+        uint stride = gl_NumWorkGroups.x * 256u;
         float best = -3.4e38;
         uint bi = 0u;
-        for (uint i = t; i < n; i += 256u) {
+        for (uint i = gl_WorkGroupID.x * 256u + t; i < n; i += stride) {
             float v = b0f.f[i];
             if (pc.a1 != 0u && pc.f0 > 0.0) {
                 v = pc.f0 * tanh(v / pc.f0);
@@ -463,7 +511,6 @@ void main() {
             }
         }
         float wb = warp_max(best);
-        // find winning lane in warp
         uint win = (best == wb) ? bi : 0xFFFFFFFFu;
         win = min(win, subgroupShuffleXor(win, 16u));
         win = min(win, subgroupShuffleXor(win, 8u));
@@ -484,7 +531,39 @@ void main() {
                     gi = sm_idx[w];
                 }
             }
-            b3u.u[0] = gi;
+            if (gl_NumWorkGroups.x == 1u) {
+                b3u.u[0] = gi;
+            } else {
+                b1f.f[gl_WorkGroupID.x] = gb;
+                b3u.u[gl_WorkGroupID.x] = gi;
+            }
+        }
+        return;
+    }
+
+    if (pc.op == OP_ARGMAX_REDUCE) {
+        // Stage 2: reduce a0 partial (val, idx) pairs in B0/B3u -> B4u[0]. 1 WG, warp 0.
+        if (warp != 0u) { return; }
+        uint n = pc.a0;
+        float best = -3.4e38;
+        uint bi = 0xFFFFFFFFu;
+        for (uint i = lane; i < n; i += 32u) {
+            float v = b0f.f[i];
+            uint idx = b3u.u[i];
+            if (v > best || (v == best && idx < bi)) {
+                best = v;
+                bi = idx;
+            }
+        }
+        float gm = warp_max(best);
+        uint win = (best == gm) ? bi : 0xFFFFFFFFu;
+        win = min(win, subgroupShuffleXor(win, 16u));
+        win = min(win, subgroupShuffleXor(win, 8u));
+        win = min(win, subgroupShuffleXor(win, 4u));
+        win = min(win, subgroupShuffleXor(win, 2u));
+        win = min(win, subgroupShuffleXor(win, 1u));
+        if (lane == 0u) {
+            b4u.u[0] = win;
         }
         return;
     }
