@@ -6,6 +6,7 @@ pub mod config;
 pub mod cpu;
 pub mod forward;
 pub mod cpu_lane;
+pub mod inkling;
 pub mod sample;
 pub mod gpu;
 
