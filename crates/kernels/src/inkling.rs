@@ -29,6 +29,7 @@ pub const OP_SOFTCAP_ARGMAX: u32 = 12;
 pub const OP_COPY_F32: u32 = 13;
 pub const OP_ARGMAX_REDUCE: u32 = 14;
 pub const OP_DEPTH_MIX_NORM_Q: u32 = 15;
+pub const OP_ROUTER_DEDUP: u32 = 16;
 
 // gemv_id_misc.comp FMT spec-const values
 pub const MISC_Q5_0: u32 = 0;
@@ -97,8 +98,41 @@ pub struct PcInkAttn {
     pub kq_scale: f32,
 }
 
+/// Contiguous `[M][n_rows]` batched K-quant GEMV (`gemv_kq.comp` with `CONTIG=1`).
+/// Supports `Q3K`, `Q4K`, `Q5K`, `Q6K` (used for Inkling `lm_head` and KQ attention projections).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_kq_contig_m(
+    gpu: &Gpu,
+    canon: quant::Canonical,
+    m: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    let (fmt, cb, pb) = match canon {
+        quant::Canonical::Q3K => (3u32, 96u32, 14u32),
+        quant::Canonical::Q4K => (5, 128, 16),
+        quant::Canonical::Q5K => (6, 160, 16),
+        quant::Canonical::Q6K => (7, 192, 18),
+        other => anyhow::bail!("pipe_kq_contig_m: unsupported format {other:?}"),
+    };
+    gpu.new_pipe(
+        crate::KQ_SPV,
+        &[codes, params, q8, sa, out, out, out, out, out, out, out, out],
+        8,
+        256,
+        &[(0, fmt), (1, cb), (2, pb), (3, m), (4, 1)],
+    )
+}
+
 pub fn pipe_q8(gpu: &Gpu, codes: &Buf, params: &Buf, q8: &Buf, sa: &Buf, out: &Buf) -> Result<Pipe> {
-    gpu.new_pipe(GEMV_Q8_SPV, &[codes, params, q8, sa, out], 12, 256, &[])
+    pipe_q8_m(gpu, 1, codes, params, q8, sa, out)
+}
+
+pub fn pipe_q8_m(gpu: &Gpu, m: u32, codes: &Buf, params: &Buf, q8: &Buf, sa: &Buf, out: &Buf) -> Result<Pipe> {
+    gpu.new_pipe(GEMV_Q8_SPV, &[codes, params, q8, sa, out], 12, 256, &[(0, m)])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -113,12 +147,28 @@ pub fn pipe_nvfp4_id(
     r_weight: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
+    pipe_nvfp4_id_m(gpu, 1, codes, params, q8, sa, ids, w_scale, r_weight, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_nvfp4_id_m(
+    gpu: &Gpu,
+    m: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    w_scale: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
     gpu.new_pipe(
         GEMV_NVFP4_ID_SPV,
-        &[codes, params, q8, sa, ids, w_scale, r_weight, out],
+        &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
         20,
         256,
-        &[],
+        &[(0, m)],
     )
 }
 
@@ -150,7 +200,13 @@ pub fn pipe_ink_op(gpu: &Gpu, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, 
 /// Specialized `ink_ops` pipeline compiled for a single `op` via specialization constant 0,
 /// so Mesa/ANV dead-code-eliminates all other ops and allocates minimum GRFs/SLM per op.
 pub fn pipe_ink_op_spec(gpu: &Gpu, op: u32, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, b5: &Buf) -> Result<Pipe> {
-    gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op)])
+    pipe_ink_op_m(gpu, op, 1, b0, b1, b2, b3, b4, b5)
+}
+
+/// Specialized `ink_ops` pipeline for batched `m`-token execution (spec consts: 0=op, 1=batch_m).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_ink_op_m(gpu: &Gpu, op: u32, m: u32, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, b5: &Buf) -> Result<Pipe> {
+    gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op), (1, m)])
 }
 
 #[repr(C)]
@@ -165,6 +221,7 @@ pub struct PcInkKvPrep {
     pub conv_sc: f32,
     pub qk_clip: f32,
     pub eps: f32,
+    pub snap_stride: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -181,12 +238,30 @@ pub fn pipe_ink_kv_prep(
     v_cache: &Buf,
     frame: &Buf,
 ) -> Result<Pipe> {
+    pipe_ink_kv_prep_m(gpu, 1, k_raw, v_raw, k_cw, v_cw, k_dyn, v_dyn, conv_state, k_cache, v_cache, frame)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_ink_kv_prep_m(
+    gpu: &Gpu,
+    m: u32,
+    k_raw: &Buf,
+    v_raw: &Buf,
+    k_cw: &Buf,
+    v_cw: &Buf,
+    k_dyn: &Buf,
+    v_dyn: &Buf,
+    conv_state: &Buf,
+    k_cache: &Buf,
+    v_cache: &Buf,
+    frame: &Buf,
+) -> Result<Pipe> {
     gpu.new_pipe(
         INK_KV_PREP_SPV,
         &[k_raw, v_raw, k_cw, v_cw, k_dyn, v_dyn, conv_state, k_cache, v_cache, frame],
-        36,
+        40,
         128,
-        &[],
+        &[(0, m)],
     )
 }
 

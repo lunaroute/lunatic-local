@@ -525,3 +525,349 @@ fn ink_ops_and_attn_match_cpu_ref() {
         assert_close("LOOP_CTRL chain", &got, &want, 1e-5);
     }
 }
+
+#[test]
+fn batched_m4_kernels_and_moe_dedup_match_cpu_ref() {
+    let gpu = Gpu::new().expect("vulkan device");
+    let dummy = buf_f32(&gpu, &[0.0; 16]);
+    let buf_bytes = |gpu: &Gpu, data: &[u8]| -> Buf {
+        let b = gpu.alloc((data.len().max(4) as u64).next_multiple_of(4)).unwrap();
+        if !data.is_empty() { gpu.write_buf(&b, data).unwrap(); }
+        b
+    };
+    let quant_q8 = |x: &[f32]| -> (Vec<i32>, Vec<f32>, Vec<f32>) {
+        let (q, sa) = quantize_acts(x);
+        let mut words = vec![0u32; x.len() / 4];
+        let mut xq = vec![0.0f32; x.len()];
+        for (i, &v) in q.iter().enumerate() {
+            words[i / 4] |= (v as u8 as u32) << ((i % 4) * 8);
+            xq[i] = v as f32 * sa[i / 32];
+        }
+        (words.into_iter().map(|w| w as i32).collect(), sa, xq)
+    };
+
+    // 1. gemv_q8_m at M=3 and M=4 (probing ANV no-spill) vs sequential gemv_ref
+    for m_batch in [3usize, 4usize] {
+        let rows = 32usize;
+        let k = 512usize;
+        let nb = k / 32;
+        let raw = det_bytes(rows * nb * 34, 0x100 + m_batch as u64);
+        let mut codes = Vec::with_capacity(rows * nb * 32);
+        let mut params = Vec::with_capacity(rows * nb * 2);
+        for blk in raw.chunks_exact(34) {
+            let d = half::f16::from_f32(0.02 * ((blk[0] & 7) + 1) as f32).to_le_bytes();
+            params.extend_from_slice(&d);
+            codes.extend_from_slice(&blk[2..34]);
+        }
+        let mut q8_all = Vec::new();
+        let mut sa_all = Vec::new();
+        let mut want_all = Vec::new();
+        for m in 0..m_batch {
+            let x: Vec<f32> = (0..k).map(|i| (((i + m * 17) as f32) * 0.03).sin()).collect();
+            let (q8, sa, xq) = quant_q8(&x);
+            q8_all.extend_from_slice(&q8);
+            sa_all.extend_from_slice(&sa);
+            want_all.extend_from_slice(&quant::gemv_ref(Canonical::Q8, &codes, &params, rows as u64, k as u64, &xq));
+        }
+        let bc = buf_bytes(&gpu, &codes);
+        let bp = buf_bytes(&gpu, &params);
+        let ba = buf_bytes(&gpu, bytemuck::cast_slice(&q8_all));
+        let bs = buf_f32(&gpu, &sa_all);
+        let bo = buf_f32(&gpu, &vec![0.0; m_batch * rows]);
+        let pipe = pipe_q8_m(&gpu, m_batch as u32, &bc, &bp, &ba, &bs, &bo).unwrap();
+        let pc = PcQ8 { n_rows: rows as u32, n_blocks: nb as u32, mode: 0 };
+        gpu.run(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), 1).unwrap();
+        assert_close(&format!("gemv_q8 M={m_batch}"), &read_f32(&gpu, &bo, m_batch * rows), &want_all, 1e-4);
+    }
+
+    // 2. OP_ROUTER_DEDUP + gemv_nvfp4_id_m (M=4) with forced 2x/3x/4x shared experts + all-unique
+    {
+        let m_batch = 4usize;
+        let k_exp = 8usize;
+        let n_exp = 16usize;
+        let rows = 32usize;
+        let k = 256usize;
+        let nb64 = k / 64;
+        let mut codes = det_bytes(n_exp * rows * nb64 * 32, 0xBEEF);
+        let mut params = vec![0u8; n_exp * rows * nb64 * 4];
+        for (i, b) in params.iter_mut().enumerate() {
+            *b = 0x30 + (i as u8 & 7);
+        }
+        let w_scale: Vec<f32> = (0..n_exp).map(|e| 0.5 + 0.05 * e as f32).collect();
+        // Forced overlaps: expert 0 hit by all 4 tokens, expert 3 hit by 3 tokens, expert 7 by 2 tokens, rest unique
+        let ids: Vec<u32> = vec![
+            0, 1, 2, 3, 4, 5, 6, 7,
+            0, 3, 7, 8, 9, 10, 11, 12,
+            0, 3, 13, 14, 15, 1, 2, 4,
+            0, 5, 6, 8, 9, 10, 11, 12,
+        ];
+        let rw: Vec<f32> = (0..m_batch * k_exp).map(|i| 0.5 + 0.1 * (i % 7) as f32).collect();
+        let mut q8_tok = Vec::new();
+        let mut sa_tok = Vec::new();
+        let mut xq_tok = Vec::new();
+        for m in 0..m_batch {
+            let x: Vec<f32> = (0..k).map(|i| (((i + m * 31) as f32) * 0.04).cos()).collect();
+            let (q8, sa, xq) = quant_q8(&x);
+            q8_tok.extend_from_slice(&q8);
+            sa_tok.extend_from_slice(&sa);
+            xq_tok.push(xq);
+        }
+        let b_ids = buf_bytes(&gpu, bytemuck::cast_slice(&ids));
+        let b_dedup = buf_bytes(&gpu, &vec![0u8; (1 + m_batch * k_exp * (2 + m_batch)) * 4]);
+        let p_dedup = pipe_ink_op_m(&gpu, OP_ROUTER_DEDUP, m_batch as u32, &b_ids, &b_dedup, &dummy, &dummy, &dummy, &dummy).unwrap();
+        gpu.run(&p_dedup, &ink_op_push(OP_ROUTER_DEDUP, (m_batch * k_exp) as u32, 0, 0, 0, 0, 0.0, 0.0), 1, 1).unwrap();
+
+        let bc = buf_bytes(&gpu, &codes);
+        let bp = buf_bytes(&gpu, &params);
+        let ba = buf_bytes(&gpu, bytemuck::cast_slice(&q8_tok));
+        let bs = buf_f32(&gpu, &sa_tok);
+        let bws = buf_f32(&gpu, &w_scale);
+        let brw = buf_f32(&gpu, &rw);
+        let bo = buf_f32(&gpu, &vec![0.0; m_batch * k_exp * rows]);
+        // gate_up mode (apply_rw=0, shared activation per token: tok = slot >> 3)
+        let p_gu = pipe_nvfp4_id_m(&gpu, m_batch as u32, &bc, &bp, &ba, &bs, &b_dedup, &bws, &brw, &bo).unwrap();
+        let pc = PcNvfp4Id {
+            n_rows: rows as u32,
+            n_blocks64: nb64 as u32,
+            act_stride_u32: (k / 4) as u32,
+            sa_stride: (k / 32) as u32,
+            apply_rw: 0,
+        };
+        gpu.run_items(&[Item::Dispatch2(&p_gu, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), (m_batch * k_exp) as u32, true)], 1).unwrap();
+        let got = read_f32(&gpu, &bo, m_batch * k_exp * rows);
+
+        let exp_c = rows * nb64 * 32;
+        let exp_p = rows * nb64 * 4;
+        for slot in 0..m_batch * k_exp {
+            let eid = ids[slot] as usize;
+            let tok = slot / k_exp;
+            let mut want = quant::gemv_ref(Canonical::Nvfp4, &codes[eid * exp_c..(eid + 1) * exp_c], &params[eid * exp_p..(eid + 1) * exp_p], rows as u64, k as u64, &xq_tok[tok]);
+            for v in &mut want { *v *= w_scale[eid]; }
+            assert_close(&format!("nvfp4_dedup gu slot {slot}"), &got[slot * rows..(slot + 1) * rows], &want, 1e-4);
+        }
+
+        // Also test down mode (apply_rw=1, per-slot activations)
+        let mut q8_sl = Vec::new();
+        let mut sa_sl = Vec::new();
+        let mut xq_sl = Vec::new();
+        for slot in 0..m_batch * k_exp {
+            let x: Vec<f32> = (0..k).map(|i| (((i + slot * 13) as f32) * 0.05).sin()).collect();
+            let (q8, sa, xq) = quant_q8(&x);
+            q8_sl.extend_from_slice(&q8);
+            sa_sl.extend_from_slice(&sa);
+            xq_sl.push(xq);
+        }
+        let ba2 = buf_bytes(&gpu, bytemuck::cast_slice(&q8_sl));
+        let bs2 = buf_f32(&gpu, &sa_sl);
+        let p_dn = pipe_nvfp4_id_m(&gpu, m_batch as u32, &bc, &bp, &ba2, &bs2, &b_dedup, &bws, &brw, &bo).unwrap();
+        let pc_dn = PcNvfp4Id { n_rows: rows as u32, n_blocks64: nb64 as u32, act_stride_u32: (k / 4) as u32, sa_stride: (k / 32) as u32, apply_rw: 1 };
+        gpu.run_items(&[Item::Dispatch2(&p_dn, bytemuck::bytes_of(&pc_dn), (rows as u32).div_ceil(8), (m_batch * k_exp) as u32, true)], 1).unwrap();
+        let got_dn = read_f32(&gpu, &bo, m_batch * k_exp * rows);
+        for slot in 0..m_batch * k_exp {
+            let eid = ids[slot] as usize;
+            let mut want = quant::gemv_ref(Canonical::Nvfp4, &codes[eid * exp_c..(eid + 1) * exp_c], &params[eid * exp_p..(eid + 1) * exp_p], rows as u64, k as u64, &xq_sl[slot]);
+            for v in &mut want { *v *= w_scale[eid] * rw[slot]; }
+            assert_close(&format!("nvfp4_dedup dn slot {slot}"), &got_dn[slot * rows..(slot + 1) * rows], &want, 1e-4);
+        }
+        codes.clear();
+    }
+
+    // 3. Causal M=4 OP_SHORT_CONV + conv_snap[0..4] exact rollback match vs 4 sequential M=1 runs
+    {
+        let m_batch = 4usize;
+        let ch = 64usize;
+        let snap_stride = ch * 3;
+        let inp: Vec<f32> = (0..m_batch * ch).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let cw: Vec<f32> = (0..ch * 4).map(|i| ((i as f32) * 0.07).cos() * 0.25).collect();
+        let res: Vec<f32> = (0..m_batch * ch).map(|i| ((i as f32) * 0.19).sin() * 0.5).collect();
+        let init_st: Vec<f32> = (0..ch * 3).map(|i| ((i as f32) * 0.23).cos() * 0.3).collect();
+
+        let b_in = buf_f32(&gpu, &inp);
+        let b_cw = buf_f32(&gpu, &cw);
+        let b_res = buf_f32(&gpu, &res);
+        let b_out = buf_f32(&gpu, &vec![0.0; m_batch * ch]);
+        let mut st_buf = vec![0.0f32; (m_batch + 1) * snap_stride];
+        st_buf[..snap_stride].copy_from_slice(&init_st);
+        let b_st = buf_f32(&gpu, &st_buf);
+
+        let p_conv = pipe_ink_op_m(&gpu, OP_SHORT_CONV, m_batch as u32, &b_in, &b_cw, &dummy, &b_st, &b_res, &b_out).unwrap();
+        let sc = 1.0 / 5.0f32.sqrt();
+        gpu.run(&p_conv, &ink_op_push(OP_SHORT_CONV, ch as u32, 0, 0, 2, snap_stride as u32, sc, 0.0), (ch as u32).div_ceil(256), 1).unwrap();
+        let got_out = read_f32(&gpu, &b_out, m_batch * ch);
+        let got_st = read_f32(&gpu, &b_st, (m_batch + 1) * snap_stride);
+
+        // Sequential CPU reference for all 4 steps + verify every snapshot m=0..3
+        let mut ref_st = init_st.clone();
+        for m in 0..m_batch {
+            let mut want_m = vec![0.0f32; ch];
+            for c in 0..ch {
+                let s = &mut ref_st[c * 3..c * 3 + 3];
+                let x3 = inp[m * ch + c];
+                let w = &cw[c * 4..c * 4 + 4];
+                let y = s[0] * w[0] + s[1] * w[1] + s[2] * w[2] + x3 * w[3];
+                want_m[c] = (x3 + y) * sc + res[m * ch + c];
+                s[0] = s[1]; s[1] = s[2]; s[2] = x3;
+            }
+            assert_close(&format!("short_conv M=4 out[{m}]"), &got_out[m * ch..(m + 1) * ch], &want_m, 1e-5);
+            assert_close(&format!("short_conv M=4 snap[{m}]"), &got_st[(m + 1) * snap_stride..(m + 2) * snap_stride], &ref_st, 1e-6);
+        }
+    }
+
+    // 4. Batched M=4 ink_kv_prep_m + ink_attn_m causal mask vs 4 sequential M=1 steps
+    {
+        let m_batch = 4usize;
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 128usize;
+        let n_rel = 16usize;
+        let ring_len = 16usize;
+        let kvw2 = (nkv * hd) / 2;
+        let kv_dim = nkv * hd;
+        let snap_stride = kv_dim * 3 * 2; // K + V conv states
+
+        let k_raw: Vec<f32> = (0..m_batch * kv_dim).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let v_raw: Vec<f32> = (0..m_batch * kv_dim).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let k_cw: Vec<f32> = (0..kv_dim * 4).map(|i| ((i as f32) * 0.11).sin() * 0.1).collect();
+        let v_cw: Vec<f32> = (0..kv_dim * 4).map(|i| ((i as f32) * 0.13).cos() * 0.1).collect();
+        let qv: Vec<f32> = (0..m_batch * nh * hd).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let rv: Vec<f32> = (0..m_batch * nh * n_rel).map(|i| ((i as f32) * 0.17).cos()).collect();
+        let rel_bias: Vec<f32> = (0..16 * n_rel).map(|i| ((i as f32) * 0.09).sin() * 0.2).collect();
+        let sinks: Vec<f32> = (0..m_batch * nh).map(|i| 0.1 * (i % nh) as f32).collect();
+
+        // Batched M=4 run starting at pos0 = 0
+        let b_kr = buf_f32(&gpu, &k_raw);
+        let b_vr = buf_f32(&gpu, &v_raw);
+        let b_kcw = buf_f32(&gpu, &k_cw);
+        let b_vcw = buf_f32(&gpu, &v_cw);
+        let b_st = buf_f32(&gpu, &vec![0.0; (m_batch + 1) * snap_stride]);
+        let b_kc = buf_bytes(&gpu, &vec![0u8; ring_len * kvw2 * 4]);
+        let b_vc = buf_bytes(&gpu, &vec![0u8; ring_len * kvw2 * 4]);
+        let b_fr = buf_bytes(&gpu, bytemuck::cast_slice(&[0u32, 1.0f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits()]));
+        let b_q = buf_f32(&gpu, &qv);
+        let b_r = buf_f32(&gpu, &rv);
+        let b_rb = buf_f32(&gpu, &rel_bias);
+        let b_sk = buf_f32(&gpu, &sinks);
+        let b_out = buf_f32(&gpu, &vec![0.0; m_batch * nh * hd]);
+
+        let p_kvp = pipe_ink_kv_prep_m(&gpu, m_batch as u32, &b_kr, &b_vr, &b_kcw, &b_vcw, &dummy, &dummy, &b_st, &b_kc, &b_vc, &b_fr).unwrap();
+        let pc_kvp = PcInkKvPrep {
+            k_st_off: 0, v_st_off: (kv_dim * 3) as u32, has_dyn: 0, ring_mask: (ring_len - 1) as u32,
+            slot_base: 0, n_kv: nkv as u32, conv_sc: 1.0 / 5.0f32.sqrt(), qk_clip: 22.627417, eps: 1e-6,
+            snap_stride: snap_stride as u32,
+        };
+        let p_att = pipe_ink_attn_spec(&gpu, 1, &b_q, &b_r, &b_kc, &b_vc, &b_rb, &b_sk, &b_out, &b_fr, &dummy, &dummy, &dummy).unwrap();
+        let pc_att = PcInkAttn {
+            op: 1, use_frame: 1, pos: 0, ring_mask: (ring_len - 1) as u32, window: 16, extent: 16,
+            slot_base: 0, n_kv: nkv as u32, gqa_rep: (nh / nkv) as u32, kq_scale: 1.0 / (hd as f32).sqrt(),
+        };
+        gpu.run_items(&[
+            Item::Dispatch2(&p_kvp, bytemuck::bytes_of(&pc_kvp), (2 * nkv) as u32, 1, true),
+            Item::Dispatch2(&p_att, bytemuck::bytes_of(&pc_att), nh as u32, m_batch as u32, true),
+        ], 1).unwrap();
+        let got = read_f32(&gpu, &b_out, m_batch * nh * hd);
+
+        // Compare against 4 sequential M=1 runs
+        let b_st1 = buf_f32(&gpu, &vec![0.0; snap_stride]);
+        let b_kc1 = buf_bytes(&gpu, &vec![0u8; ring_len * kvw2 * 4]);
+        let b_vc1 = buf_bytes(&gpu, &vec![0u8; ring_len * kvw2 * 4]);
+        let b_out1 = buf_f32(&gpu, &vec![0.0; nh * hd]);
+        for m in 0..m_batch {
+            let b_kr1 = buf_f32(&gpu, &k_raw[m * kv_dim..(m + 1) * kv_dim]);
+            let b_vr1 = buf_f32(&gpu, &v_raw[m * kv_dim..(m + 1) * kv_dim]);
+            let b_q1 = buf_f32(&gpu, &qv[m * nh * hd..(m + 1) * nh * hd]);
+            let b_r1 = buf_f32(&gpu, &rv[m * nh * n_rel..(m + 1) * nh * n_rel]);
+            let b_sk1 = buf_f32(&gpu, &sinks[m * nh..(m + 1) * nh]);
+            let b_fr1 = buf_bytes(&gpu, bytemuck::cast_slice(&[m as u32, 1.0f32.to_bits()]));
+            let p1 = pipe_ink_kv_prep(&gpu, &b_kr1, &b_vr1, &b_kcw, &b_vcw, &dummy, &dummy, &b_st1, &b_kc1, &b_vc1, &b_fr1).unwrap();
+            let pa1 = pipe_ink_attn_spec(&gpu, 1, &b_q1, &b_r1, &b_kc1, &b_vc1, &b_rb, &b_sk1, &b_out1, &b_fr1, &dummy, &dummy, &dummy).unwrap();
+            let pc1 = PcInkKvPrep { snap_stride: 0, ..pc_kvp };
+            gpu.run_items(&[
+                Item::Dispatch2(&p1, bytemuck::bytes_of(&pc1), (2 * nkv) as u32, 1, true),
+                Item::Dispatch2(&pa1, bytemuck::bytes_of(&pc_att), nh as u32, 1, true),
+            ], 1).unwrap();
+            let want = read_f32(&gpu, &b_out1, nh * hd);
+            assert_close(&format!("batched kv_prep+attn tok {m}"), &got[m * nh * hd..(m + 1) * nh * hd], &want, 1e-5);
+        }
+    }
+
+    // 5. Batched M=4 K-quant (Q4_K & Q6_K) contiguous output (tests ANV no-spill for lm_head!)
+    for canon in [Canonical::Q4K, Canonical::Q6K] {
+        let m_batch = 4usize;
+        let rows = 32usize;
+        let k = 512usize;
+        let nb = k / 256;
+        let bb = canon.block_bytes() as usize;
+        let mut raw = det_bytes(rows * nb * bb, 0x5555 + bb as u64);
+        for blk in raw.chunks_exact_mut(bb) {
+            let d = half::f16::from_f32(0.02 * ((blk[0] & 7) + 1) as f32).to_le_bytes();
+            if canon == Canonical::Q6K {
+                blk[208..210].copy_from_slice(&d);
+            } else {
+                blk[0..2].copy_from_slice(&d);
+                let dm = half::f16::from_f32(0.015 * ((blk[2] & 7) + 1) as f32).to_le_bytes();
+                blk[2..4].copy_from_slice(&dm);
+            }
+        }
+        let (codes, params) = split_streams(canon, &raw);
+        let mut q8_all = Vec::new();
+        let mut sa_all = Vec::new();
+        let mut want_all = Vec::new();
+        for m in 0..m_batch {
+            let x: Vec<f32> = (0..k).map(|i| (((i + m * 29) as f32) * 0.04).sin()).collect();
+            let (q8, sa, xq) = quant_q8(&x);
+            q8_all.extend_from_slice(&q8);
+            sa_all.extend_from_slice(&sa);
+            want_all.extend_from_slice(&quant::gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xq));
+        }
+        let bc = buf_bytes(&gpu, &codes);
+        let bp = buf_bytes(&gpu, &params);
+        let ba = buf_bytes(&gpu, bytemuck::cast_slice(&q8_all));
+        let bs = buf_f32(&gpu, &sa_all);
+        let bo = buf_f32(&gpu, &vec![0.0; m_batch * rows]);
+        let pipe = pipe_kq_contig_m(&gpu, canon, m_batch as u32, &bc, &bp, &ba, &bs, &bo).unwrap();
+        let pc = [rows as u32, nb as u32];
+        gpu.run(&pipe, bytemuck::cast_slice(&pc), (rows as u32).div_ceil(8), 1).unwrap();
+        assert_close(&format!("gemv_kq {canon:?} M=4"), &read_f32(&gpu, &bo, m_batch * rows), &want_all, 1e-4);
+    }
+
+    // 6. Batched M=4 OP_GEMV_F32 + OP_LOOP_CTRL_UP single-sweep weight reuse
+    {
+        let m_batch = 4usize;
+        let n = 128usize;
+        let r = 64usize;
+        let wd: Vec<f32> = (0..r * 2 * n).map(|i| ((i as f32) * 0.03).sin() * 0.05).collect();
+        let wg: Vec<f32> = (0..n * r).map(|i| ((i as f32) * 0.05).cos() * 0.1).collect();
+        let wf: Vec<f32> = (0..n * r).map(|i| ((i as f32) * 0.09).sin() * 0.1).collect();
+        let gin: Vec<f32> = (0..m_batch * 2 * n).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let cur: Vec<f32> = (0..m_batch * n).map(|i| ((i as f32) * 0.11).cos()).collect();
+        let msg: Vec<f32> = (0..m_batch * 4 * n).map(|i| ((i as f32) * 0.13).sin()).collect();
+
+        let b_wd = buf_f32(&gpu, &wd);
+        let b_wg = buf_f32(&gpu, &wg);
+        let b_wf = buf_f32(&gpu, &wf);
+        let b_gin = buf_f32(&gpu, &gin);
+        let b_h = buf_f32(&gpu, &vec![0.0; m_batch * r]);
+        let b_cur = buf_f32(&gpu, &cur);
+        let b_msg = buf_f32(&gpu, &msg);
+        let b_out = buf_f32(&gpu, &vec![0.0; m_batch * n]);
+
+        let p_dn = pipe_ink_op_m(&gpu, OP_GEMV_F32, m_batch as u32, &b_wd, &b_gin, &b_h, &dummy, &dummy, &dummy).unwrap();
+        let p_up = pipe_ink_op_m(&gpu, OP_LOOP_CTRL_UP, m_batch as u32, &b_wg, &b_wf, &b_h, &b_cur, &b_msg, &b_out).unwrap();
+        gpu.run_items(&[
+            Item::Dispatch(&p_dn, &ink_op_push(OP_GEMV_F32, r as u32, (2 * n) as u32, 0, 1, (2 * n) as u32, 0.0, 0.0), r as u32),
+            Item::Dispatch(&p_up, &ink_op_push(OP_LOOP_CTRL_UP, n as u32, 0, n as u32, 0, 1 | (1 << 16), 0.0, 0.0), (n as u32).div_ceil(16)),
+        ], 1).unwrap();
+        let got = read_f32(&gpu, &b_out, m_batch * n);
+        for m in 0..m_batch {
+            let h: Vec<f32> = (0..r).map(|row| wd[row * 2 * n..(row + 1) * 2 * n].iter().zip(&gin[m * 2 * n..(m + 1) * 2 * n]).map(|(a, b)| a * b).sum()).collect();
+            let want: Vec<f32> = (0..n).map(|row| {
+                let g: f32 = wg[row * r..(row + 1) * r].iter().zip(&h).map(|(a, b)| a * b).sum::<f32>().tanh();
+                let f: f32 = wf[row * r..(row + 1) * r].iter().zip(&h).map(|(a, b)| a * b).sum::<f32>().tanh();
+                let cv = cur[m * n + row];
+                let mv = msg[m * 4 * n + n + row];
+                (cv - f * cv) + g * mv
+            }).collect();
+            assert_close(&format!("loop_ctrl M=4 tok {m}"), &got[m * n..(m + 1) * n], &want, 1e-5);
+        }
+    }
+}

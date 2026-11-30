@@ -80,6 +80,10 @@ void main() {
     }
 
     uint h = gl_WorkGroupID.x;
+    uint tok_m = gl_WorkGroupID.y;
+    uint nh = gl_NumWorkGroups.x;
+    uint gh = tok_m * nh + h;
+    cur_pos += tok_m;
     uint kvh = h / pc.gqa_rep;
     uint kvw4 = kvw2 >> 1u;             // uvec2s per KV row (256 for n_kv=8, HD=128)
     uint slot_base4 = pc.slot_base >> 1u;
@@ -87,8 +91,8 @@ void main() {
     uint lane = t & 31u;
     uint warp = t >> 5u;
 
-    if (t < HD) { sh_q[t] = q_or_k[h * HD + t] * pc.kq_scale; }
-    if (t < N_REL) { sh_r[t] = r_or_v[h * N_REL + t]; }
+    if (t < HD) { sh_q[t] = q_or_k[gh * HD + t] * pc.kq_scale; }
+    if (t < N_REL) { sh_r[t] = r_or_v[gh * N_REL + t]; }
     barrier();
 
     float q0 = sh_q[lane * 4u];
@@ -96,7 +100,7 @@ void main() {
     float q2 = sh_q[lane * 4u + 2u];
     float q3 = sh_q[lane * 4u + 3u];
     float r_lane = (lane < N_REL) ? sh_r[lane] : 0.0;
-    float sink_h = sinks[h];
+    float sink_h = sinks[gh];
 
     uint n_tok = cur_pos + 1u;
     uint start_pos = (n_tok > pc.window) ? (n_tok - pc.window) : 0u;
@@ -165,9 +169,9 @@ void main() {
     float val = acc / denom;
 
     if (op == 1u) {
-        outv[h * HD + t] = val;
+        outv[gh * HD + t] = val;
     } else {
-        val *= 1.0 / (1.0 + exp(-gate[h * HD + t]));
+        val *= 1.0 / (1.0 + exp(-gate[gh * HD + t]));
         float amax = warp_max(abs(val));
         float d = amax / 127.0;
         float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
@@ -175,7 +179,7 @@ void main() {
         int q1 = subgroupShuffleXor(q, 1u);
         int q2 = subgroupShuffleXor(q, 2u);
         int q3 = subgroupShuffleXor(q1, 2u);
-        uint g = h * 4u + warp;
+        uint g = gh * 4u + warp;
         if ((lane & 3u) == 0u) {
             uint packed = (uint(q) & 0xFFu)
                         | ((uint(q1) & 0xFFu) << 8u)

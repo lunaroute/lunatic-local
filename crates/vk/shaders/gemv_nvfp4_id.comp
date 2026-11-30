@@ -16,6 +16,8 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256) in;
+// Spec const M: 1 = direct ids[slot]; >1 = deduplicated expert table in binding 4.
+layout(constant_id = 0) const uint M = 1;
 
 layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -69,14 +71,6 @@ void main() {
     uint row = gl_WorkGroupID.x * 8u + warp;
     if (row >= pc.n_rows) { return; }
 
-    uint slot = gl_WorkGroupID.y;
-    uint eid = idb.ids[slot];
-    uint total_row = eid * pc.n_rows + row;
-    uint cbase = total_row * pc.n_blocks64 * 8u;
-    uint pbase = total_row * pc.n_blocks64;
-    uint a_off = slot * pc.act_stride_u32;
-    uint sa_off = slot * pc.sa_stride;
-
     // 8 lanes per 64-weight block => 4 blocks (256 weights) per warp iteration
     uint lb = lane >> 3u;           // 0..3 block in iter
     uint sub = (lane & 7u) >> 1u;   // 0..3 16-elem sub-block
@@ -84,7 +78,71 @@ void main() {
     uint qoff_in_blk = lane & 7u;
     uint a_in_q8 = (sub & 1u) * 4u + hsub;
 
-    float acc = 0.0;
+    if (M == 1u) {
+        uint slot = gl_WorkGroupID.y;
+        uint eid = idb.ids[slot];
+        uint total_row = eid * pc.n_rows + row;
+        uint cbase = total_row * pc.n_blocks64 * 8u;
+        uint pbase = total_row * pc.n_blocks64;
+        uint a_off = slot * pc.act_stride_u32;
+        uint sa_off = slot * pc.sa_stride;
+
+        float acc = 0.0;
+        for (uint base = 0u; base < pc.n_blocks64; base += 4u) {
+            uint blk = base + lb;
+            if (blk < pc.n_blocks64) {
+                uint vui = c.codes[cbase + blk * 8u + qoff_in_blk];
+                uint dbyte = (p.params[pbase + blk] >> (sub * 8u)) & 0xFFu;
+                float ds = ue4m3_half(dbyte);
+                uint q8_blk = blk * 2u + (sub >> 1u);
+                uint a_idx = a_off + q8_blk * 8u + a_in_q8;
+                int wlo = e2m1_pack4(vui & 0x0F0F0F0Fu);
+                int whi = e2m1_pack4((vui >> 4u) & 0x0F0F0F0Fu);
+                int dot = dotPacked4x8EXT(wlo, act.a[a_idx])
+                        + dotPacked4x8EXT(whi, act.a[a_idx + 2u]);
+                acc += float(dot) * asc.s[sa_off + q8_blk] * ds;
+            }
+        }
+
+        acc += subgroupShuffleXor(acc, 16u);
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+
+        if (lane == 0u) {
+            float y = acc * wsb.ws[eid];
+            if (pc.apply_rw != 0u) {
+                y *= rwb.rw[slot];
+            }
+            o.outv[slot * pc.n_rows + row] = y;
+        }
+        return;
+    }
+
+    // M > 1: static-grid deduplicated expert GEMM (1 weight sweep per unique active expert!)
+    uint u = gl_WorkGroupID.y;
+    if (u >= idb.ids[0]) { return; }
+    uint ubase = 1u + u * (2u + M);
+    uint eid = idb.ids[ubase];
+    uint cnt = idb.ids[ubase + 1u];
+    uint sl[M];
+    uint a_off[M];
+    uint sa_off[M];
+    float acc[M];
+    for (uint ci = 0u; ci < M; ++ci) {
+        uint s = (ci < cnt) ? idb.ids[ubase + 2u + ci] : 0u;
+        sl[ci] = s;
+        uint aslot = (pc.apply_rw == 0u) ? (s >> 3u) : s;
+        a_off[ci] = aslot * pc.act_stride_u32;
+        sa_off[ci] = aslot * pc.sa_stride;
+        acc[ci] = 0.0;
+    }
+
+    uint total_row = eid * pc.n_rows + row;
+    uint cbase = total_row * pc.n_blocks64 * 8u;
+    uint pbase = total_row * pc.n_blocks64;
+
     for (uint base = 0u; base < pc.n_blocks64; base += 4u) {
         uint blk = base + lb;
         if (blk < pc.n_blocks64) {
@@ -92,26 +150,32 @@ void main() {
             uint dbyte = (p.params[pbase + blk] >> (sub * 8u)) & 0xFFu;
             float ds = ue4m3_half(dbyte);
             uint q8_blk = blk * 2u + (sub >> 1u);
-            uint a_idx = a_off + q8_blk * 8u + a_in_q8;
             int wlo = e2m1_pack4(vui & 0x0F0F0F0Fu);
             int whi = e2m1_pack4((vui >> 4u) & 0x0F0F0F0Fu);
-            int dot = dotPacked4x8EXT(wlo, act.a[a_idx])
-                    + dotPacked4x8EXT(whi, act.a[a_idx + 2u]);
-            acc += float(dot) * asc.s[sa_off + q8_blk] * ds;
+            for (uint ci = 0u; ci < M; ++ci) {
+                if (ci < cnt) {
+                    uint a_idx = a_off[ci] + q8_blk * 8u + a_in_q8;
+                    int dot = dotPacked4x8EXT(wlo, act.a[a_idx])
+                            + dotPacked4x8EXT(whi, act.a[a_idx + 2u]);
+                    acc[ci] += float(dot) * asc.s[sa_off[ci] + q8_blk] * ds;
+                }
+            }
         }
     }
 
-    acc += subgroupShuffleXor(acc, 16u);
-    acc += subgroupShuffleXor(acc, 8u);
-    acc += subgroupShuffleXor(acc, 4u);
-    acc += subgroupShuffleXor(acc, 2u);
-    acc += subgroupShuffleXor(acc, 1u);
-
-    if (lane == 0u) {
-        float y = acc * wsb.ws[eid];
-        if (pc.apply_rw != 0u) {
-            y *= rwb.rw[slot];
+    for (uint ci = 0u; ci < M; ++ci) {
+        if (ci < cnt) {
+            float v = acc[ci];
+            v += subgroupShuffleXor(v, 16u);
+            v += subgroupShuffleXor(v, 8u);
+            v += subgroupShuffleXor(v, 4u);
+            v += subgroupShuffleXor(v, 2u);
+            v += subgroupShuffleXor(v, 1u);
+            if (lane == 0u) {
+                float y = v * wsb.ws[eid];
+                if (pc.apply_rw != 0u) { y *= rwb.rw[sl[ci]]; }
+                o.outv[sl[ci] * pc.n_rows + row] = y;
+            }
         }
-        o.outv[slot * pc.n_rows + row] = y;
     }
 }

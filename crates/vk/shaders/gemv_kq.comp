@@ -24,6 +24,7 @@ layout(constant_id = 0) const uint FORMAT = 5;
 layout(constant_id = 1) const uint CB = 128;   // codes bytes per block
 layout(constant_id = 2) const uint PB = 16;     // params bytes per block
 layout(constant_id = 3) const uint M = 1;       // tokens per sweep (verify)
+layout(constant_id = 4) const uint CONTIG = 0;  // 0 = o0..o7 per token, 1 = contiguous o0[m * n_rows + row]
 
 layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -256,15 +257,16 @@ void main() {
     }
     if (lane == 0u) {
         for (uint m2 = 0u; m2 < M; ++m2) {
-            // one out buffer per token; the ifs fold at compile time (M is spec)
-            if (m2 == 0u)      { o0.outv[row] = acc[m2]; }
-            else if (m2 == 1u) { o1.outv[row] = acc[m2]; }
-            else if (m2 == 2u) { o2.outv[row] = acc[m2]; }
-            else if (m2 == 3u) { o3.outv[row] = acc[m2]; }
-            else if (m2 == 4u) { o4.outv[row] = acc[m2]; }
-            else if (m2 == 5u) { o5.outv[row] = acc[m2]; }
-            else if (m2 == 6u) { o6.outv[row] = acc[m2]; }
-            else               { o7.outv[row] = acc[m2]; }
+            if (CONTIG != 0u) {
+                o0.outv[m2 * pc.n_rows + row] = acc[m2];
+            } else if (m2 == 0u) { o0.outv[row] = acc[m2]; }
+            else if (m2 == 1u)   { o1.outv[row] = acc[m2]; }
+            else if (m2 == 2u)   { o2.outv[row] = acc[m2]; }
+            else if (m2 == 3u)   { o3.outv[row] = acc[m2]; }
+            else if (m2 == 4u)   { o4.outv[row] = acc[m2]; }
+            else if (m2 == 5u)   { o5.outv[row] = acc[m2]; }
+            else if (m2 == 6u)   { o6.outv[row] = acc[m2]; }
+            else                 { o7.outv[row] = acc[m2]; }
         }
     }
 }

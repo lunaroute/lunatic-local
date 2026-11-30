@@ -676,6 +676,7 @@ impl InklingGpu {
                 conv_sc: if pl.is_swa { sc_stat } else { sc_dyn },
                 qk_clip: cfg.qk_clip,
                 eps,
+                snap_stride: 0,
             };
             steps.push(InkStep(p_kvp, bytemuck::bytes_of(&pc_kvp).to_vec(), (2 * nkv) as u32, 1, true));
 
@@ -875,10 +876,12 @@ impl InklingGpu {
         for InkStep(pi, push, gx, gy, bar) in &self.steps {
             let b = !self.elide_barriers || *bar;
             let tag = if push.len() == 40 {
-                let op = u32::from_le_bytes(push[0..4].try_into().unwrap());
-                if op == 0 { "attn_append" } else { "attn_attend_q" }
-            } else if push.len() == 36 {
-                "kv_prep_app"
+                if self.pipes[*pi].n_bufs == 10 {
+                    "kv_prep_app"
+                } else {
+                    let op = u32::from_le_bytes(push[0..4].try_into().unwrap());
+                    if op == 0 { "attn_append" } else { "attn_attend_q" }
+                }
             } else if push.len() == 20 {
                 let apply_rw = u32::from_le_bytes(push[16..20].try_into().unwrap());
                 if self.pipes[*pi].n_bufs == 8 {

@@ -77,8 +77,11 @@ void main() {
     uint slot = gl_WorkGroupID.y;
     uint eid = idb.ids[slot];
     uint total_row = eid * pc.n_rows + row;
-    uint a_off = slot * pc.act_stride_u32;
-    uint sa_off = slot * pc.sa_stride;
+    // For gate_up (apply_rw=0), 8 slots per token share activation tok = slot >> 3;
+    // for down (apply_rw=1), each slot has its own activation (works for M=1 and M>1!).
+    uint act_slot = (pc.apply_rw == 0u) ? (slot >> 3u) : slot;
+    uint a_off = act_slot * pc.act_stride_u32;
+    uint sa_off = act_slot * pc.sa_stride;
 
     float acc = 0.0;
 

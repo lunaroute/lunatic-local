@@ -14,6 +14,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint M = 1;
 
 layout(binding = 0) readonly buffer Cd { int codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -43,30 +44,41 @@ void main() {
     uint cbase = row * pc.n_blocks * 8u;
     uint pbase = row * pc.n_blocks;
 
-    float acc = 0.0;
+    float acc[M];
+    for (uint m = 0u; m < M; ++m) { acc[m] = 0.0; }
     for (uint base = 0u; base < pc.n_blocks; base += 8u) {
         uint blk = base + lb;
         if (blk < pc.n_blocks) {
             uint coff = cbase + blk * 8u + sub * 2u;
-            uint aoff = blk * 8u + sub * 2u;
-            int dot = dotPacked4x8EXT(c.codes[coff], act.a[aoff])
-                    + dotPacked4x8EXT(c.codes[coff + 1u], act.a[aoff + 1u]);
+            int w0 = c.codes[coff];
+            int w1 = c.codes[coff + 1u];
             float d = h16_idx(pbase + blk);
-            acc += float(dot) * d * asc.s[blk];
+            for (uint m = 0u; m < M; ++m) {
+                uint m_blk = m * pc.n_blocks + blk;
+                uint aoff = m_blk * 8u + sub * 2u;
+                int dot = dotPacked4x8EXT(w0, act.a[aoff])
+                        + dotPacked4x8EXT(w1, act.a[aoff + 1u]);
+                acc[m] += float(dot) * d * asc.s[m_blk];
+            }
         }
     }
 
-    acc += subgroupShuffleXor(acc, 16u);
-    acc += subgroupShuffleXor(acc, 8u);
-    acc += subgroupShuffleXor(acc, 4u);
-    acc += subgroupShuffleXor(acc, 2u);
-    acc += subgroupShuffleXor(acc, 1u);
+    for (uint m = 0u; m < M; ++m) {
+        acc[m] += subgroupShuffleXor(acc[m], 16u);
+        acc[m] += subgroupShuffleXor(acc[m], 8u);
+        acc[m] += subgroupShuffleXor(acc[m], 4u);
+        acc[m] += subgroupShuffleXor(acc[m], 2u);
+        acc[m] += subgroupShuffleXor(acc[m], 1u);
+    }
 
     if (lane == 0u) {
-        if (pc.mode == 1u) {
-            o.outv[row] *= 1.0 / (1.0 + exp(-acc));
-        } else {
-            o.outv[row] = acc;
+        for (uint m = 0u; m < M; ++m) {
+            uint oidx = m * pc.n_rows + row;
+            if (pc.mode == 1u) {
+                o.outv[oidx] *= 1.0 / (1.0 + exp(-acc[m]));
+            } else {
+                o.outv[oidx] = acc[m];
+            }
         }
     }
 }

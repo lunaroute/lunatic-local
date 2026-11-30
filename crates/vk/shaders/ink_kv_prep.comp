@@ -13,6 +13,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BATCH_M = 1;
 
 layout(binding = 0) readonly buffer Kr { float k_raw[]; };
 layout(binding = 1) readonly buffer Vr { float v_raw[]; };
@@ -26,15 +27,16 @@ layout(binding = 8) writeonly buffer Vc { uint v_cache[]; };
 layout(binding = 9) readonly buffer Fr { uint pos; float tau; } frame;
 
 layout(push_constant) uniform PC {
-    uint k_st_off;   // float offset into conv_state for K
-    uint v_st_off;   // float offset into conv_state for V
-    uint has_dyn;    // 0 = static (SWA), 1 = dynamic (full)
-    uint ring_mask;  // ring_len - 1
-    uint slot_base;  // u32 offset into K/V cache
-    uint n_kv;       // 8
-    float conv_sc;   // 1/sqrt(5) or 1/sqrt(9)
-    float qk_clip;   // 22.627417
-    float eps;       // 1e-6
+    uint k_st_off;    // float offset into conv_state for K
+    uint v_st_off;    // float offset into conv_state for V
+    uint has_dyn;     // 0 = static (SWA), 1 = dynamic (full)
+    uint ring_mask;   // ring_len - 1
+    uint slot_base;   // u32 offset into K/V cache
+    uint n_kv;        // 8
+    float conv_sc;    // 1/sqrt(5) or 1/sqrt(9)
+    float qk_clip;    // 22.627417
+    float eps;        // 1e-6
+    uint snap_stride; // when BATCH_M > 1, float stride per conv_snap slot inside st[]
 } pc;
 
 shared float sm[4]; // 4 warps of 32 = 128 threads
@@ -61,49 +63,58 @@ void main() {
     float x0 = st[so];
     float x1 = st[so + 1u];
     float x2 = st[so + 2u];
-    float x3 = is_v ? v_raw[c] : k_raw[c];
-
+    uint kv_dim = pc.n_kv * 128u;
     uint wo = c * 4u;
-    float y;
-    if (is_v) {
-        y = x0 * v_cw[wo] + x1 * v_cw[wo + 1u] + x2 * v_cw[wo + 2u] + x3 * v_cw[wo + 3u];
-        if (pc.has_dyn != 0u) {
-            uint d0 = h * 4u;
-            y += x3 * v_dyn[d0] + x2 * v_dyn[d0 + 1u] + x1 * v_dyn[d0 + 2u] + x0 * v_dyn[d0 + 3u];
-        }
-    } else {
-        y = x0 * k_cw[wo] + x1 * k_cw[wo + 1u] + x2 * k_cw[wo + 2u] + x3 * k_cw[wo + 3u];
-        if (pc.has_dyn != 0u) {
-            uint d0 = h * 4u;
-            y += x3 * k_dyn[d0] + x2 * k_dyn[d0 + 1u] + x1 * k_dyn[d0 + 2u] + x0 * k_dyn[d0 + 3u];
-        }
-    }
-    st[so]      = x1;
-    st[so + 1u] = x2;
-    st[so + 2u] = x3;
+    uint kvw2 = pc.n_kv * 64u;
 
-    float v = (x3 + y) * pc.conv_sc;
-
-    float ss = warp_sum(v * v);
-    if (lane == 0u) { sm[warp] = ss; }
-    barrier();
-    float tot = sm[0] + sm[1] + sm[2] + sm[3];
-
-    float scale = is_v
-        ? inversesqrt(tot * (1.0 / 128.0) + pc.eps)
-        : (pc.qk_clip / max(sqrt(tot), pc.qk_clip));
-    float out_v = v * scale;
-
-    float pair_hi = subgroupShuffleXor(out_v, 1u);
-    if ((t & 1u) == 0u) {
-        uint row = frame.pos & pc.ring_mask;
-        uint kvw2 = pc.n_kv * 64u; // 8 * 64 = 512 u32s
-        uint dst = pc.slot_base + row * kvw2 + h * 64u + (t >> 1u);
-        uint packed = packHalf2x16(vec2(out_v, pair_hi));
+    for (uint m = 0u; m < BATCH_M; ++m) {
+        uint cm = m * kv_dim + c;
+        float x3 = is_v ? v_raw[cm] : k_raw[cm];
+        float y;
         if (is_v) {
-            v_cache[dst] = packed;
+            y = x0 * v_cw[wo] + x1 * v_cw[wo + 1u] + x2 * v_cw[wo + 2u] + x3 * v_cw[wo + 3u];
+            if (pc.has_dyn != 0u) {
+                uint d0 = (m * pc.n_kv + h) * 4u;
+                y += x3 * v_dyn[d0] + x2 * v_dyn[d0 + 1u] + x1 * v_dyn[d0 + 2u] + x0 * v_dyn[d0 + 3u];
+            }
         } else {
-            k_cache[dst] = packed;
+            y = x0 * k_cw[wo] + x1 * k_cw[wo + 1u] + x2 * k_cw[wo + 2u] + x3 * k_cw[wo + 3u];
+            if (pc.has_dyn != 0u) {
+                uint d0 = (m * pc.n_kv + h) * 4u;
+                y += x3 * k_dyn[d0] + x2 * k_dyn[d0 + 1u] + x1 * k_dyn[d0 + 2u] + x0 * k_dyn[d0 + 3u];
+            }
         }
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+        // BATCH_M == 1 updates live state in-place; BATCH_M > 1 writes rollback snapshot (m+1)*snap_stride
+        uint dst_so = (BATCH_M == 1u) ? so : ((m + 1u) * pc.snap_stride + so);
+        st[dst_so]      = x0;
+        st[dst_so + 1u] = x1;
+        st[dst_so + 2u] = x2;
+
+        float v = (x3 + y) * pc.conv_sc;
+        float ss = warp_sum(v * v);
+        if (lane == 0u) { sm[warp] = ss; }
+        barrier();
+        float tot = sm[0] + sm[1] + sm[2] + sm[3];
+
+        float scale = is_v
+            ? inversesqrt(tot * (1.0 / 128.0) + pc.eps)
+            : (pc.qk_clip / max(sqrt(tot), pc.qk_clip));
+        float out_v = v * scale;
+
+        float pair_hi = subgroupShuffleXor(out_v, 1u);
+        if ((t & 1u) == 0u) {
+            uint row = (frame.pos + m) & pc.ring_mask;
+            uint dst = pc.slot_base + row * kvw2 + h * 64u + (t >> 1u);
+            uint packed = packHalf2x16(vec2(out_v, pair_hi));
+            if (is_v) {
+                v_cache[dst] = packed;
+            } else {
+                k_cache[dst] = packed;
+            }
+        }
+        if (BATCH_M > 1u) { barrier(); }
     }
 }
