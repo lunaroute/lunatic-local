@@ -121,23 +121,29 @@ void main() {
     }
 
     // M > 1: static-grid deduplicated expert GEMM (1 weight sweep per unique active expert!)
+    // Explicit scalar registers (up to M=4) — ZERO local arrays so Mesa/ANV never spills to scratch!
     uint u = gl_WorkGroupID.y;
     if (u >= idb.ids[0]) { return; }
     uint ubase = 1u + u * (2u + M);
     uint eid = idb.ids[ubase];
     uint cnt = idb.ids[ubase + 1u];
-    uint sl[M];
-    uint a_off[M];
-    uint sa_off[M];
-    float acc[M];
-    for (uint ci = 0u; ci < M; ++ci) {
-        uint s = (ci < cnt) ? idb.ids[ubase + 2u + ci] : 0u;
-        sl[ci] = s;
-        uint aslot = (pc.apply_rw == 0u) ? (s >> 3u) : s;
-        a_off[ci] = aslot * pc.act_stride_u32;
-        sa_off[ci] = aslot * pc.sa_stride;
-        acc[ci] = 0.0;
-    }
+
+    uint sl0 = idb.ids[ubase + 2u];
+    uint sl1 = (M > 1u && cnt > 1u) ? idb.ids[ubase + 3u] : 0u;
+    uint sl2 = (M > 2u && cnt > 2u) ? idb.ids[ubase + 4u] : 0u;
+    uint sl3 = (M > 3u && cnt > 3u) ? idb.ids[ubase + 5u] : 0u;
+
+    uint as0 = (pc.apply_rw == 0u) ? (sl0 >> 3u) : sl0;
+    uint as1 = (pc.apply_rw == 0u) ? (sl1 >> 3u) : sl1;
+    uint as2 = (pc.apply_rw == 0u) ? (sl2 >> 3u) : sl2;
+    uint as3 = (pc.apply_rw == 0u) ? (sl3 >> 3u) : sl3;
+
+    uint ao0 = as0 * pc.act_stride_u32, so0 = as0 * pc.sa_stride;
+    uint ao1 = as1 * pc.act_stride_u32, so1 = as1 * pc.sa_stride;
+    uint ao2 = as2 * pc.act_stride_u32, so2 = as2 * pc.sa_stride;
+    uint ao3 = as3 * pc.act_stride_u32, so3 = as3 * pc.sa_stride;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
 
     uint total_row = eid * pc.n_rows + row;
     uint cbase = total_row * pc.n_blocks64 * 8u;
@@ -150,32 +156,69 @@ void main() {
             uint dbyte = (p.params[pbase + blk] >> (sub * 8u)) & 0xFFu;
             float ds = ue4m3_half(dbyte);
             uint q8_blk = blk * 2u + (sub >> 1u);
+            uint a_rel = q8_blk * 8u + a_in_q8;
             int wlo = e2m1_pack4(vui & 0x0F0F0F0Fu);
             int whi = e2m1_pack4((vui >> 4u) & 0x0F0F0F0Fu);
-            for (uint ci = 0u; ci < M; ++ci) {
-                if (ci < cnt) {
-                    uint a_idx = a_off[ci] + q8_blk * 8u + a_in_q8;
-                    int dot = dotPacked4x8EXT(wlo, act.a[a_idx])
-                            + dotPacked4x8EXT(whi, act.a[a_idx + 2u]);
-                    acc[ci] += float(dot) * asc.s[sa_off[ci] + q8_blk] * ds;
-                }
+            {
+                uint ai = ao0 + a_rel;
+                int dot = dotPacked4x8EXT(wlo, act.a[ai]) + dotPacked4x8EXT(whi, act.a[ai + 2u]);
+                acc0 += float(dot) * asc.s[so0 + q8_blk] * ds;
+            }
+            if (M > 1u && cnt > 1u) {
+                uint ai = ao1 + a_rel;
+                int dot = dotPacked4x8EXT(wlo, act.a[ai]) + dotPacked4x8EXT(whi, act.a[ai + 2u]);
+                acc1 += float(dot) * asc.s[so1 + q8_blk] * ds;
+            }
+            if (M > 2u && cnt > 2u) {
+                uint ai = ao2 + a_rel;
+                int dot = dotPacked4x8EXT(wlo, act.a[ai]) + dotPacked4x8EXT(whi, act.a[ai + 2u]);
+                acc2 += float(dot) * asc.s[so2 + q8_blk] * ds;
+            }
+            if (M > 3u && cnt > 3u) {
+                uint ai = ao3 + a_rel;
+                int dot = dotPacked4x8EXT(wlo, act.a[ai]) + dotPacked4x8EXT(whi, act.a[ai + 2u]);
+                acc3 += float(dot) * asc.s[so3 + q8_blk] * ds;
             }
         }
     }
 
-    for (uint ci = 0u; ci < M; ++ci) {
-        if (ci < cnt) {
-            float v = acc[ci];
-            v += subgroupShuffleXor(v, 16u);
-            v += subgroupShuffleXor(v, 8u);
-            v += subgroupShuffleXor(v, 4u);
-            v += subgroupShuffleXor(v, 2u);
-            v += subgroupShuffleXor(v, 1u);
-            if (lane == 0u) {
-                float y = v * wsb.ws[eid];
-                if (pc.apply_rw != 0u) { y *= rwb.rw[sl[ci]]; }
-                o.outv[sl[ci] * pc.n_rows + row] = y;
-            }
+    float ws = wsb.ws[eid];
+    acc0 += subgroupShuffleXor(acc0, 16u); acc0 += subgroupShuffleXor(acc0, 8u);
+    acc0 += subgroupShuffleXor(acc0, 4u);  acc0 += subgroupShuffleXor(acc0, 2u);
+    acc0 += subgroupShuffleXor(acc0, 1u);
+    if (lane == 0u) {
+        float y = acc0 * ws;
+        if (pc.apply_rw != 0u) { y *= rwb.rw[sl0]; }
+        o.outv[sl0 * pc.n_rows + row] = y;
+    }
+    if (M > 1u && cnt > 1u) {
+        acc1 += subgroupShuffleXor(acc1, 16u); acc1 += subgroupShuffleXor(acc1, 8u);
+        acc1 += subgroupShuffleXor(acc1, 4u);  acc1 += subgroupShuffleXor(acc1, 2u);
+        acc1 += subgroupShuffleXor(acc1, 1u);
+        if (lane == 0u) {
+            float y = acc1 * ws;
+            if (pc.apply_rw != 0u) { y *= rwb.rw[sl1]; }
+            o.outv[sl1 * pc.n_rows + row] = y;
+        }
+    }
+    if (M > 2u && cnt > 2u) {
+        acc2 += subgroupShuffleXor(acc2, 16u); acc2 += subgroupShuffleXor(acc2, 8u);
+        acc2 += subgroupShuffleXor(acc2, 4u);  acc2 += subgroupShuffleXor(acc2, 2u);
+        acc2 += subgroupShuffleXor(acc2, 1u);
+        if (lane == 0u) {
+            float y = acc2 * ws;
+            if (pc.apply_rw != 0u) { y *= rwb.rw[sl2]; }
+            o.outv[sl2 * pc.n_rows + row] = y;
+        }
+    }
+    if (M > 3u && cnt > 3u) {
+        acc3 += subgroupShuffleXor(acc3, 16u); acc3 += subgroupShuffleXor(acc3, 8u);
+        acc3 += subgroupShuffleXor(acc3, 4u);  acc3 += subgroupShuffleXor(acc3, 2u);
+        acc3 += subgroupShuffleXor(acc3, 1u);
+        if (lane == 0u) {
+            float y = acc3 * ws;
+            if (pc.apply_rw != 0u) { y *= rwb.rw[sl3]; }
+            o.outv[sl3 * pc.n_rows + row] = y;
         }
     }
 }
