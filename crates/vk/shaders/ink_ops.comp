@@ -462,8 +462,6 @@ void main() {
                 bi = i;
             }
         }
-        sm[t] = best;
-        // store index in second half via floatBitsToUint? No, sm_idx has 128; reduce warp first!
         float wb = warp_max(best);
         // find winning lane in warp
         uint win = (best == wb) ? bi : 0xFFFFFFFFu;
