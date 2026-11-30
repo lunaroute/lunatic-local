@@ -1,7 +1,9 @@
-# llama.cpp + Qwen3.8-27B IQ4_XS on Intel Arc B390 (Panther Lake)
+# lunatic local — Custom Vulkan Inference Engine on Intel Arc B390 (Panther Lake)
 
-Local llama.cpp build and benchmark of `unsloth/Qwen3.8-27B-GGUF` UD-IQ4_XS on the
-integrated Arc B390 iGPU.
+Local inference engine (**lunatic local**, `crates/*`) and `llama.cpp` Vulkan baselines on the
+integrated Intel Arc B390 iGPU (Panther Lake, Xe3). Originally built for
+`unsloth/Qwen3.8-27B-GGUF` UD-IQ4_XS (now beating `llama.cpp` by +17% plain and +17% MTP),
+and expanding to `unsloth/Inkling-2-Mini-GGUF` UD-IQ4_XS.
 
 ## Hardware / stack
 
@@ -144,7 +146,37 @@ qwen35 27B IQ4_XS - 4.25 bpw | 13.36 GiB | 27.32 B | Vulkan | 99 | fa 1
   tg128     5.88 ± 0.02 t/s
 ```
 
-## Rust engine (`qwen-engine/`)
+## Inkling 2 Mini (`UD-IQ4_XS`) — upstream `llama.cpp` baseline
+
+Model: `unsloth/Inkling-2-Mini-GGUF` (`Inkling-2-Mini-UD-IQ4_XS.gguf`, 15.73 GB, 26.07 B total,
+`inkling2_loop`: 24 physical layers with layers 6–17 looped 3× → 48 logical layer visits/token,
+128 experts / 8 active, 40 NVFP4 expert tensors with per-expert F32 `.scale`, hybrid SWA-1024 +
+full attention with relative-position bias & sink logits, causal short conv, depth-attention
+residuals, loop controllers, SiTU activation).
+
+- **Active bytes / token:** **3.766 GB** (46.1% MoE, 36.2% attn, 10.1% lm_head, 6.0% loop ctrl, 1.6% other)
+  → **27.1 tok/s theoretical decode ceiling** at Arc B390's measured 102 GB/s ceiling (36.9 ms/tok).
+- **Upstream `llama.cpp`:** `779b413` (2026-11-30, includes PR #29791 fixing the 90-split NVFP4
+  scaled-matmul CPU fallback that previously capped Vulkan at 8.80 tok/s / 35.85 pp512).
+- **Placement @ ctx 2048:** 14,524 MiB weights on `Vulkan0` + 469 MiB `token_embd` on `Vulkan_Host`
+  + 304 MiB KV + 3.7 MiB conv state + 788 MiB compute ≈ 16.1 GiB total; `10,468` nodes/tok, `2` splits.
+- **Thermal caveat:** package heats from `43.8 °C → 73.8 °C` over 5 bench runs (throttles to ~10.8 tok/s
+  if run hot immediately after a build). Numbers below measured after cooldown (`43.8 °C`), page cache warmed.
+
+| Backend / config | pp512 (t/s) | tg128 (t/s) | ms / tok (tg) |
+|---|---:|---:|---:|
+| `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 1 -t 8`) | **259.50 ± 19.94** | **16.27 ± 0.07** | **61.5 ms** |
+| `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 0 -t 8`) | 246.16 ± 0.44 | 16.19 ± 0.01 | 61.8 ms |
+| `llama.cpp` `918fe46` Vulkan before #29791 (90 splits) | 35.85 ± 0.46 | 8.80 ± 0.08 | 113.6 ms |
+| `llama.cpp` CPU (`-ngl 0 -t 16`) | 46.72 | 7.57 | 132.1 ms |
+| **Arc B390 bandwidth ceiling (102 GB/s)** | ~400+ | **27.1** | **36.9 ms** |
+
+**Why upstream `llama.cpp` sits at 16.27 vs 27.1 tok/s (~24.6 ms/tok gap):**
+1. No `dp4a`/`q8_1` MMVQ path for `NVFP4` in `ggml-vulkan` (byte-load FP32 dequant instead, ~60–69 GB/s vs ~90–100 GB/s).
+2. ~4,200 un-fused tiny ops/token (short conv, depth mix, loop controller, L2 clip, SiTU; PR #33116 closed for splitting).
+3. No DSpark speculative drafter loaded yet (official `dspark-Inkling-2-Mini` GGUF exists, 3 draft layers).
+
+## Rust engine (`crates/`, formerly `qwen-engine/`)
 
 A from-scratch Rust + Vulkan engine was built to beat the llama.cpp decode path.
 Its IQ4_XS GEMV reaches **100–103.5 GB/s vs llama.cpp's 82 GB/s (+22–26 %)**,
