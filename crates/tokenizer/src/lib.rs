@@ -5,7 +5,9 @@ use anyhow::Result;
 use std::collections::HashMap;
 
 /// QWEN35 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_QWEN35)
-const PRE: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const PRE_QWEN35: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+/// GPT4O / inkling2 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_GPT4O)
+const PRE_GPT4O: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 pub struct Tokenizer {
     /// byte-encoded token text -> id
@@ -17,6 +19,8 @@ pub struct Tokenizer {
     tok_text: Vec<String>,
     bos: Option<u32>,
     eos: u32,
+    pre: &'static str,
+    ignore_merges: bool,
 }
 
 impl Tokenizer {
@@ -48,9 +52,14 @@ impl Tokenizer {
             }
         }
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        let bos = m.get_u32("tokenizer.ggml.bos_token_id");
+        let pre_name = m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35");
+        let (pre, ignore_merges) = match pre_name {
+            "inkling2" | "gpt-4o" => (PRE_GPT4O, true),
+            _ => (PRE_QWEN35, false),
+        };
+        let bos = if pre_name == "inkling2" { None } else { m.get_u32("tokenizer.ggml.bos_token_id") };
         let eos = m.get_u32("tokenizer.ggml.eos_token_id").unwrap_or(2);
-        Ok(Self { id_of, rank_of, specials, tok_text: tokens, bos, eos })
+        Ok(Self { id_of, rank_of, specials, tok_text: tokens, bos, eos, pre, ignore_merges })
     }
 
     pub fn bos(&self) -> Option<u32> { self.bos }
@@ -98,7 +107,7 @@ impl Tokenizer {
 
     /// tokenize raw text; specials (like <|im_start|>) become single ids
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let re = fancy_regex::Regex::new(PRE)?;
+        let re = fancy_regex::Regex::new(self.pre)?;
         let mut out = Vec::new();
         let mut rest = text;
         while let Some((s, e, id)) = self.find_special(rest) {
@@ -130,6 +139,12 @@ impl Tokenizer {
     fn encode_plain(&self, text: &str, re: &fancy_regex::Regex, out: &mut Vec<u32>) -> Result<()> {
         for m in re.find_iter(text).filter_map(|r| r.ok()) {
             let word = Self::byte_encode(m.as_str().as_bytes());
+            if self.ignore_merges {
+                if let Some(&id) = self.id_of.get(&word) {
+                    out.push(id);
+                    continue;
+                }
+            }
             for piece in self.bpe(&word) {
                 match self.id_of.get(&piece) {
                     Some(&id) => out.push(id),

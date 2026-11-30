@@ -16,6 +16,6 @@ fn maps_every_type_in_the_real_model() {
 
 #[test]
 fn unmapped_type_is_none_not_a_guess() {
-    assert_eq!(quant::GgmlType::from_u32(39), None);   // MXFP4 territory
+    assert_eq!(quant::Canonical::from_ggml(quant::GgmlType::Mxfp4), None);
     assert_eq!(quant::GgmlType::from_u32(9999), None);
 }

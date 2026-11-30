@@ -33,7 +33,12 @@ pub struct Entry {
 impl Entry {
     pub fn new(name: String, canonical: Canonical, dims: Vec<u64>) -> Entry {
         let n_blocks: u64 = dims.iter().product::<u64>() / canonical.block_elems();
-        let rows = *dims.last().unwrap_or(&1);
+        // 1D: dims[0]; 2D: dims[1]; 3D [K, M, E]: M * E total rows
+        let rows = if dims.len() >= 2 {
+            dims[1..].iter().product()
+        } else {
+            dims.first().copied().unwrap_or(1)
+        };
         Entry {
             name,
             canonical,
@@ -144,9 +149,12 @@ impl SidecarHeader {
     }
 }
 
-const CANONICALS: [Canonical; 15] = {
+const CANONICALS: [Canonical; 18] = {
     use Canonical::*;
-    [F32, F16, Q8, Q2K, Q3K, Q4K, Q5K, Q6K, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq4Nl, Iq4Xs]
+    [
+        F32, F16, Q8, Q2K, Q3K, Q4K, Q5K, Q6K, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq4Nl, Iq4Xs,
+        Bf16, Q5_0, Nvfp4,
+    ]
 };
 
 fn canonical_from_u32(v: u32) -> Option<Canonical> {

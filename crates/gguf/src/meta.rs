@@ -43,6 +43,36 @@ impl Meta {
         self.map.get(key)?.as_u64()
     }
 
+    pub fn get_f32(&self, key: &str) -> Option<f32> {
+        match self.map.get(key)? {
+            Value::F32(v) => Some(*v),
+            Value::F64(v) => Some(*v as f32),
+            _ => None,
+        }
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.map.get(key)? { Value::Bool(b) => Some(*b), _ => None }
+    }
+
+    pub fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
+        match self.map.get(key)? {
+            Value::Arr(items) => Some(
+                items.iter().filter_map(|v| match v { Value::Bool(b) => Some(*b), _ => None }).collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
+        match self.map.get(key)? {
+            Value::Arr(items) => Some(
+                items.iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect(),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn get_str(&self, key: &str) -> Option<&str> {
         match self.map.get(key)? { Value::Str(s) => Some(s), _ => None }
     }

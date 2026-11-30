@@ -39,6 +39,22 @@ fn sgn(bit: bool) -> f32 {
     if bit { -1.0 } else { 1.0 }
 }
 
+#[inline]
+pub fn ue4m3_to_fp32_half(x: u8) -> f32 {
+    // Bit-identical to llama.cpp `ggml_ue4m3_to_fp32(x)` (folds the *0.5
+    // compensating for doubled `KVALUES_MXFP4`).
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let exp = ((x >> 3) & 0xF) as u32;
+    let man = (x & 0x7) as u32;
+    if exp == 0 {
+        (man as f32) * (1.0 / 1024.0)
+    } else {
+        f32::from_bits(((exp + 119) << 23) | (man << 20))
+    }
+}
+
 pub fn dequant_block(c: Canonical, src: &[u8], y: &mut [f32]) {
     use Canonical::*;
     match c {
@@ -50,6 +66,36 @@ pub fn dequant_block(c: Canonical, src: &[u8], y: &mut [f32]) {
         F16 => {
             for (j, o) in y.iter_mut().enumerate() {
                 *o = h(src, j * 2);
+            }
+        }
+        Bf16 => {
+            for (j, o) in y.iter_mut().enumerate() {
+                *o = f32::from_bits((u16a(src, j * 2) as u32) << 16);
+            }
+        }
+        Q5_0 => {
+            let d = h(src, 0);
+            let qh = u32a(src, 2);
+            for j in 0..16 {
+                let xh0 = ((qh >> j) << 4) & 0x10;
+                let xh1 = (qh >> (j + 12)) & 0x10;
+                let x0 = (((src[6 + j] & 0x0F) as u32 | xh0) as i32) - 16;
+                let x1 = (((src[6 + j] >> 4) as u32 | xh1) as i32) - 16;
+                y[j] = x0 as f32 * d;
+                y[j + 16] = x1 as f32 * d;
+            }
+        }
+        Nvfp4 => {
+            for s in 0..4 {
+                let d = ue4m3_to_fp32_half(src[s]);
+                let yb = &mut y[s * 16..s * 16 + 16];
+                let qb = &src[4 + s * 8..4 + s * 8 + 8];
+                for j in 0..8 {
+                    let v0 = KVALUES_MXFP4[(qb[j] & 0x0F) as usize];
+                    let v1 = KVALUES_MXFP4[(qb[j] >> 4) as usize];
+                    yb[j] = v0 as f32 * d;
+                    yb[j + 8] = v1 as f32 * d;
+                }
             }
         }
         Q8 => {

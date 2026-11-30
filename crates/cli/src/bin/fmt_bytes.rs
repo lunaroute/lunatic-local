@@ -7,7 +7,7 @@ fn main() -> anyhow::Result<()> {
         let c = e.canonical;
         // only decode-graph tensors: skip mtp/dupes by name prefix budget
         if e.name.starts_with("mtp") { continue; }
-        let g = match c { Iq4Xs=>"IQ4_XS", Q8=>"Q8_0", Q4K=>"Q4_K", Q5K=>"Q5_K", Q6K=>"Q6_K", Q2K=>"Q2_K", Q3K=>"Q3_K", Iq3Xxs=>"IQ3_XXS", Iq3S=>"IQ3_S", Iq4Nl=>"IQ4_NL", Iq2Xxs=>"IQ2_XXS", Iq2S=>"IQ2_S", Iq2Xs=>"IQ2_XS", F32=>"F32", F16=>"F16" };
+        let g = c.name();
         let e2 = tot.entry(g.to_string()).or_insert((0,0));
         e2.0 += e.codes_len + e.params_len; e2.1 += 1;
     }
