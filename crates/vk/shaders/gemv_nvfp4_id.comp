@@ -1,0 +1,114 @@
+#version 450
+// Expert-indexed NVFP4 decode GEMV via dp4a (46% of Inkling 2 Mini active bytes).
+// Sidecar Nvfp4 layout:
+//   codes  : 32 B = 8 u32s per 64-weight block (4 sub-blocks of 2 u32s)
+//   params :  4 B = 1 u32  per 64-weight block (4 uint8 ue4m3 sub-scales)
+// Pure register ALU decode of E2M1 nibbles and UE4M3 scales:
+//   ZERO shared memory, ZERO barrier(), ZERO LUT bank conflicts!
+// Folds per-expert weight_scale[eid] and optional routing_weight[slot] in epilogue.
+//
+// Dispatch: (ceil(n_rows / 8), n_expert_used, 1), local_size_x = 256.
+// Bindings:
+//   0 codes, 1 params, 2 int8 acts, 3 act scales,
+//   4 ids (u32[8]), 5 w_scale (f32[128]), 6 r_weight (f32[8]), 7 out (f32[8][n_rows])
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
+layout(binding = 1) readonly buffer Pr { uint params[]; } p;
+layout(binding = 2) readonly buffer A  { int a[]; } act;
+layout(binding = 3) readonly buffer S  { float s[]; } asc;
+layout(binding = 4) readonly buffer Id { uint ids[]; } idb;
+layout(binding = 5) readonly buffer Ws { float ws[]; } wsb;
+layout(binding = 6) readonly buffer Rw { float rw[]; } rwb;
+layout(binding = 7) writeonly buffer O { float outv[]; } o;
+
+layout(push_constant) uniform PC {
+    uint n_rows;         // rows per expert (2304)
+    uint n_blocks64;     // k / 64 (36 for gate_up, 18 for down)
+    uint act_stride_u32; // 0 for gate_up (shared), k/4 for down
+    uint sa_stride;      // 0 for gate_up, k/32 for down
+    uint apply_rw;       // 0 for gate_up, 1 for down
+} pc;
+
+// Exact match to ggml_ue4m3_to_fp32 (folds *0.5 compensating for doubled E2M1).
+float ue4m3_half(uint u) {
+    if (u == 0u || u == 0x7Fu) { return 0.0; }
+    uint e = (u >> 3u) & 15u;
+    uint m = u & 7u;
+    if (e == 0u) { return float(m) * (1.0 / 1024.0); }
+    return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+}
+
+// Branchless 4-bit E2M1 nibble -> signed doubled int8 {-12..12}.
+int e2m1_val(uint n) {
+    uint mag = n & 7u;
+    uint e = mag >> 1u;
+    uint m = mag & 1u;
+    int v = (e == 0u) ? int(m) : int((2u + m) << (e - 1u));
+    return ((n & 8u) != 0u) ? -v : v;
+}
+
+int e2m1_pack4(uint nibs) {
+    uint b0 = uint(e2m1_val( nibs        & 15u)) & 0xFFu;
+    uint b1 = uint(e2m1_val((nibs >>  8u) & 15u)) & 0xFFu;
+    uint b2 = uint(e2m1_val((nibs >> 16u) & 15u)) & 0xFFu;
+    uint b3 = uint(e2m1_val((nibs >> 24u) & 15u)) & 0xFFu;
+    return int(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex & 31u;
+    uint warp = gl_LocalInvocationIndex >> 5u;
+    uint row = gl_WorkGroupID.x * 8u + warp;
+    if (row >= pc.n_rows) { return; }
+
+    uint slot = gl_WorkGroupID.y;
+    uint eid = idb.ids[slot];
+    uint total_row = eid * pc.n_rows + row;
+    uint cbase = total_row * pc.n_blocks64 * 8u;
+    uint pbase = total_row * pc.n_blocks64;
+    uint a_off = slot * pc.act_stride_u32;
+    uint sa_off = slot * pc.sa_stride;
+
+    // 8 lanes per 64-weight block => 4 blocks (256 weights) per warp iteration
+    uint lb = lane >> 3u;           // 0..3 block in iter
+    uint sub = (lane & 7u) >> 1u;   // 0..3 16-elem sub-block
+    uint hsub = lane & 1u;          // 0..1 4-byte half of sub-block
+    uint qoff_in_blk = lane & 7u;
+    uint a_in_q8 = (sub & 1u) * 4u + hsub;
+
+    float acc = 0.0;
+    for (uint base = 0u; base < pc.n_blocks64; base += 4u) {
+        uint blk = base + lb;
+        if (blk < pc.n_blocks64) {
+            uint vui = c.codes[cbase + blk * 8u + qoff_in_blk];
+            uint dbyte = (p.params[pbase + blk] >> (sub * 8u)) & 0xFFu;
+            float ds = ue4m3_half(dbyte);
+            uint q8_blk = blk * 2u + (sub >> 1u);
+            uint a_idx = a_off + q8_blk * 8u + a_in_q8;
+            int wlo = e2m1_pack4(vui & 0x0F0F0F0Fu);
+            int whi = e2m1_pack4((vui >> 4u) & 0x0F0F0F0Fu);
+            int dot = dotPacked4x8EXT(wlo, act.a[a_idx])
+                    + dotPacked4x8EXT(whi, act.a[a_idx + 2u]);
+            acc += float(dot) * asc.s[sa_off + q8_blk] * ds;
+        }
+    }
+
+    acc += subgroupShuffleXor(acc, 16u);
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+
+    if (lane == 0u) {
+        float y = acc * wsb.ws[eid];
+        if (pc.apply_rw != 0u) {
+            y *= rwb.rw[slot];
+        }
+        o.outv[slot * pc.n_rows + row] = y;
+    }
+}

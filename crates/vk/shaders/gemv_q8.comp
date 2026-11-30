@@ -1,0 +1,72 @@
+#version 450
+// Q8_0 decode GEMV via dp4a (Inkling 2 Mini attention projections: 36% of active bytes).
+// Sidecar Q8 layout:
+//   codes  : n_blocks * 32 B per row (8 u32s per 32-weight block)
+//   params : n_blocks * 2 B per row (f16 scale per block, 2 per u32)
+// One subgroup (32 lanes) per output row, 8 rows per WG.
+// 4 lanes per 32-elem block (2 u32s = 8 weights per lane) => 8 blocks = 256 weights/iter.
+// Zero barrier(), zero idiv in hot loop, butterfly subgroupShuffleXor reduction.
+//
+// Bindings: 0 codes, 1 params, 2 int8 acts, 3 act scales, 4 out.
+// Push: {n_rows, n_blocks, mode} (mode 0 = store acc; mode 1 = out[r] *= sigmoid(acc))
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer Cd { int codes[]; } c;
+layout(binding = 1) readonly buffer Pr { uint params[]; } p;
+layout(binding = 2) readonly buffer A  { int a[]; } act;
+layout(binding = 3) readonly buffer S  { float s[]; } asc;
+layout(binding = 4) buffer O { float outv[]; } o;
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint n_blocks; // k / 32
+    uint mode;     // 0 = store, 1 = sigmoid_mul_inplace
+} pc;
+
+float h16_idx(uint idx) {
+    uint w = p.params[idx >> 1u];
+    return unpackHalf2x16(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u)).x;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex & 31u;
+    uint warp = gl_LocalInvocationIndex >> 5u;
+    uint row = gl_WorkGroupID.x * 8u + warp;
+    if (row >= pc.n_rows) { return; }
+
+    uint lb = lane >> 2u;   // 0..7 blocks per warp iter
+    uint sub = lane & 3u;   // 0..3 quarter of 32-elem block (2 u32s = 8 weights)
+    uint cbase = row * pc.n_blocks * 8u;
+    uint pbase = row * pc.n_blocks;
+
+    float acc = 0.0;
+    for (uint base = 0u; base < pc.n_blocks; base += 8u) {
+        uint blk = base + lb;
+        if (blk < pc.n_blocks) {
+            uint coff = cbase + blk * 8u + sub * 2u;
+            uint aoff = blk * 8u + sub * 2u;
+            int dot = dotPacked4x8EXT(c.codes[coff], act.a[aoff])
+                    + dotPacked4x8EXT(c.codes[coff + 1u], act.a[aoff + 1u]);
+            float d = h16_idx(pbase + blk);
+            acc += float(dot) * d * asc.s[blk];
+        }
+    }
+
+    acc += subgroupShuffleXor(acc, 16u);
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+
+    if (lane == 0u) {
+        if (pc.mode == 1u) {
+            o.outv[row] *= 1.0 / (1.0 + exp(-acc));
+        } else {
+            o.outv[row] = acc;
+        }
+    }
+}

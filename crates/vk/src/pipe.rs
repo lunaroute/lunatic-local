@@ -7,6 +7,8 @@ use std::time::Instant;
 /// a dispatch or an offset device copy inside one submission
 pub enum Item<'a> {
     Dispatch(&'a Pipe, &'a [u8], u32),
+    /// 2D compute dispatch (groups_x, groups_y, barrier_before)
+    Dispatch2(&'a Pipe, &'a [u8], u32, u32, bool),
     Copy(&'a Buf, u64, &'a Buf, u64, u64),
 }
 
@@ -264,7 +266,11 @@ impl Gpu {
             self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
             for i in 0..iters {
                 for (n, it) in items.iter().enumerate() {
-                    if i > 0 || n > 0 {
+                    let need_bar = match it {
+                        Item::Dispatch2(_, _, _, _, bar) => *bar,
+                        _ => true,
+                    };
+                    if (i > 0 || n > 0) && need_bar {
                         let bar = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
                             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
@@ -297,6 +303,25 @@ impl Gpu {
                                 push,
                             );
                             self.device.cmd_dispatch(cmd, *groups, 1, 1);
+                        }
+                        Item::Dispatch2(pipe, push, gx, gy, _) => {
+                            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                pipe.layout,
+                                0,
+                                &[pipe.set],
+                                &[],
+                            );
+                            self.device.cmd_push_constants(
+                                cmd,
+                                pipe.layout,
+                                vk::ShaderStageFlags::COMPUTE,
+                                0,
+                                push,
+                            );
+                            self.device.cmd_dispatch(cmd, *gx, *gy, 1);
                         }
                         Item::Copy(src, src_off, dst, dst_off, size) => {
                             let region = vk::BufferCopy::default()

@@ -1,0 +1,155 @@
+#version 450
+// Inkling 2 Mini Attention: f16 KV cache (SWA ring or full ctx) +
+// ON-THE-FLY relative-position bias dot(rel_bias[dist], R[h]) + zero-sink softmax.
+// Eliminates the 4.7 MB rel-bias table buffer and 144 pad/matmul/sub dispatches per token.
+// Zero integer division in hot loops; butterfly subgroupShuffleXor reduction.
+//
+// Bindings:
+//   OP 0 (APPEND): 0 K_cur [n_kv*hd], 1 V_cur [n_kv*hd], 2 K_cache (u32[]), 3 V_cache (u32[]),
+//                  4..6 dummies. Dispatch: (ceil((n_kv*hd/2) / 256), 1, 1) = (2, 1, 1).
+//   OP 1 (ATTEND): 0 Q [n_head*hd], 1 R [n_head*n_rel], 2 K_cache (u32[]), 3 V_cache (u32[]),
+//                  4 rel_bias [extent*n_rel], 5 sinks [n_head], 6 attn_out [n_head*hd].
+//                  Dispatch: (n_head, 1, 1) = (24, 1, 1).
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer B0 { float q_or_k[]; };
+layout(binding = 1) readonly buffer B1 { float r_or_v[]; };
+layout(binding = 2) buffer Kb { uint K[]; };
+layout(binding = 3) buffer Vb { uint V[]; };
+layout(binding = 4) readonly buffer Rb { float rel_bias[]; };
+layout(binding = 5) readonly buffer Sk { float sinks[]; };
+layout(binding = 6) writeonly buffer Ou { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint op;        // 0 = append, 1 = attend
+    uint pos;       // current token position
+    uint ring_mask; // (ring_len - 1), where ring_len is power of 2 (1024 SWA or ctx)
+    uint window;    // 1024 for SWA, 0xFFFFFFFF for full
+    uint extent;    // 1024 (number of rows in rel_bias)
+    uint slot_base; // offset in u32s into K/V cache for this slot
+    uint n_kv;      // 8
+    uint gqa_rep;   // 3 (24 / 8)
+    float kq_scale; // 1 / sqrt(128)
+} pc;
+
+const uint HD = 128u;
+const uint N_REL = 16u;
+
+shared float sh_q[HD];
+shared float sh_r[N_REL];
+shared float sh_m[8];
+shared float sh_l[8];
+shared float sh_o[8][HD];
+
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint kvw2 = (pc.n_kv * HD) >> 1u; // 512 u32s per token position
+
+    if (pc.op == 0u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < kvw2) {
+            uint row = pc.pos & pc.ring_mask;
+            uint dst = pc.slot_base + row * kvw2 + i;
+            K[dst] = packHalf2x16(vec2(q_or_k[2u * i], q_or_k[2u * i + 1u]));
+            V[dst] = packHalf2x16(vec2(r_or_v[2u * i], r_or_v[2u * i + 1u]));
+        }
+        return;
+    }
+
+    // ATTEND: 1 WG per query head h
+    uint h = gl_WorkGroupID.x;
+    uint kvh = h / pc.gqa_rep; // hoisted outside loop
+    uint kvh2 = (kvh * HD) >> 1u;
+    uint lane = t & 31u;
+    uint warp = t >> 5u;
+
+    if (t < HD) { sh_q[t] = q_or_k[h * HD + t]; }
+    if (t < N_REL) { sh_r[t] = r_or_v[h * N_REL + t]; }
+    barrier();
+
+    float q0 = sh_q[lane * 4u];
+    float q1 = sh_q[lane * 4u + 1u];
+    float q2 = sh_q[lane * 4u + 2u];
+    float q3 = sh_q[lane * 4u + 3u];
+    float r_lane = (lane < N_REL) ? sh_r[lane] : 0.0;
+    float sink_h = sinks[h];
+
+    uint n_tok = pc.pos + 1u;
+    uint start_pos = (n_tok > pc.window) ? (n_tok - pc.window) : 0u;
+
+    float wm = -3.4e38;
+    float wl = 0.0;
+    float wo0 = 0.0, wo1 = 0.0, wo2 = 0.0, wo3 = 0.0;
+
+    for (uint kp = start_pos + warp; kp <= pc.pos; kp += 8u) {
+        uint row = kp & pc.ring_mask;
+        uint kv_off = pc.slot_base + row * kvw2 + kvh2 + lane * 2u;
+        vec2 k01 = unpackHalf2x16(K[kv_off]);
+        vec2 k23 = unpackHalf2x16(K[kv_off + 1u]);
+        float qk = warp_sum(q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y) * pc.kq_scale;
+
+        uint dist = pc.pos - kp;
+        float rb_part = (dist < pc.extent && lane < N_REL) ? (r_lane * rel_bias[dist * N_REL + lane]) : 0.0;
+        // 16-lane butterfly then broadcast to lanes 16..31 via xor 16
+        float rb = warp_sum(rb_part);
+
+        float s = qk + rb - sink_h;
+        float m_new = max(wm, s);
+        float alpha = (wl > 0.0) ? exp(wm - m_new) : 0.0;
+        float beta = exp(s - m_new);
+        wl = wl * alpha + beta;
+        wm = m_new;
+
+        vec2 v01 = unpackHalf2x16(V[kv_off]);
+        vec2 v23 = unpackHalf2x16(V[kv_off + 1u]);
+        wo0 = wo0 * alpha + beta * v01.x;
+        wo1 = wo1 * alpha + beta * v01.y;
+        wo2 = wo2 * alpha + beta * v23.x;
+        wo3 = wo3 * alpha + beta * v23.y;
+    }
+
+    if (lane == 0u) {
+        sh_m[warp] = wm;
+        sh_l[warp] = wl;
+    }
+    sh_o[warp][lane * 4u]      = wo0;
+    sh_o[warp][lane * 4u + 1u] = wo1;
+    sh_o[warp][lane * 4u + 2u] = wo2;
+    sh_o[warp][lane * 4u + 3u] = wo3;
+    barrier();
+
+    // Combine 8 warps + zero sink logit (logit = 0.0, V = 0)
+    float mx = 0.0;
+    for (uint w = 0u; w < 8u; ++w) {
+        if (sh_l[w] > 0.0) { mx = max(mx, sh_m[w]); }
+    }
+    float denom = exp(0.0 - mx);
+    float gw[8];
+    for (uint w = 0u; w < 8u; ++w) {
+        if (sh_l[w] > 0.0) {
+            float e = exp(sh_m[w] - mx);
+            gw[w] = e;
+            denom += sh_l[w] * e;
+        } else {
+            gw[w] = 0.0;
+        }
+    }
+    if (t < HD) {
+        float acc = 0.0;
+        for (uint w = 0u; w < 8u; ++w) {
+            acc += sh_o[w][t] * gw[w];
+        }
+        outv[h * HD + t] = acc / denom;
+    }
+}
