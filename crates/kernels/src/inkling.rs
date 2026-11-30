@@ -11,6 +11,20 @@ pub const GEMV_ID_MISC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ge
 pub const INK_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_ops.spv"));
 pub const INK_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_attn.spv"));
 pub const INK_KV_PREP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_kv_prep.spv"));
+pub const DSPARK_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dspark_ops.spv"));
+
+pub const DS_CTX_MIX_NORM_Q: u32 = 0;
+pub const DS_KV_INJECT_ROPE: u32 = 1;
+pub const DS_RMS_NORM_Q: u32 = 2;
+pub const DS_QK_NORM_ROPE: u32 = 3;
+pub const DS_BLOCK_ATTN_Q: u32 = 4;
+pub const DS_RES_ADD_NORM_Q: u32 = 5;
+pub const DS_SWIGLU_Q: u32 = 6;
+pub const DS_RES_ADD: u32 = 7;
+pub const DS_MARKOV_JOINT: u32 = 8;
+pub const DS_MARKOV_STATE_UPD: u32 = 9;
+pub const DS_MARKOV_W2_ARGMAX: u32 = 10;
+pub const DS_ARGMAX_REDUCE256: u32 = 11;
 
 // ink_ops.comp op codes
 pub const OP_RMS_NORM_W_QUANT: u32 = 0;
@@ -191,6 +205,29 @@ pub fn pipe_id_misc(
         256,
         &[(0, fmt)],
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dspark_op_push(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, f0: f32, f1: f32) -> Vec<u8> {
+    let words = [a0, a1, a2, a3, a4, a5, f0.to_bits(), f1.to_bits()];
+    bytemuck::cast_slice(&words).to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_dspark_op(
+    gpu: &Gpu,
+    op: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+    b8: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(DSPARK_OPS_SPV, &[b0, b1, b2, b3, b4, b5, b6, b7, b8], 32, 256, &[(0, op)])
 }
 
 pub fn pipe_ink_op(gpu: &Gpu, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, b5: &Buf) -> Result<Pipe> {

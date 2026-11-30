@@ -7,6 +7,7 @@ pub mod cpu;
 pub mod forward;
 pub mod cpu_lane;
 pub mod dspark;
+pub mod dspark_gpu;
 pub mod inkling;
 pub mod inkling_gpu;
 pub mod sample;
