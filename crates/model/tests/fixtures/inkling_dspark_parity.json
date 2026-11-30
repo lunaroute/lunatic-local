@@ -1,0 +1,122 @@
+{
+  "source": "llama.cpp 779b413 (--spec-type draft-dspark --spec-draft-n-max 3 --spec-draft-p-min 0 -ngl 99 -ngld 99 -fa 1 -c 2048 -np 1 --temp 0)",
+  "model": "models/Inkling-2-Mini-UD-IQ4_XS.gguf",
+  "draft": "models/dspark-Inkling-2-Mini-Q8_0.gguf",
+  "cases": [
+    {
+      "prompt": "The capital of France is",
+      "prompt_tokens": [
+        371,
+        151451,
+        149879,
+        151194,
+        149884
+      ],
+      "generated_tokens": [
+        152717,
+        13,
+        68014,
+        32,
+        13,
+        220,
+        44781,
+        164452
+      ],
+      "text": " Paris.\n\nA. Noun clause",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 5,
+        "prompt_ms": 433.344,
+        "prompt_per_token_ms": 86.6688,
+        "prompt_per_second": 11.538177521784078,
+        "predicted_n": 8,
+        "predicted_ms": 717.774,
+        "predicted_per_token_ms": 102.53914285714286,
+        "predicted_per_second": 9.752373309704726,
+        "draft_n": 9,
+        "draft_n_accepted": 2
+      }
+    },
+    {
+      "prompt": "def fibonacci(n):",
+      "prompt_tokens": [
+        1719,
+        220,
+        46389,
+        7,
+        77,
+        8,
+        25
+      ],
+      "generated_tokens": [
+        198,
+        149862,
+        150003,
+        149934,
+        197012,
+        220,
+        16,
+        25
+      ],
+      "text": "\n    if n <= 1:",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 7,
+        "prompt_ms": 277.194,
+        "prompt_per_token_ms": 39.59914285714286,
+        "prompt_per_second": 25.253071855812173,
+        "predicted_n": 8,
+        "predicted_ms": 391.205,
+        "predicted_per_token_ms": 55.88642857142857,
+        "predicted_per_second": 17.89343183241523,
+        "draft_n": 5,
+        "draft_n_accepted": 4
+      }
+    },
+    {
+      "prompt": "One plus one equals two, and two plus two equals",
+      "prompt_tokens": [
+        2603,
+        150196,
+        150011,
+        156723,
+        150103,
+        11,
+        149880,
+        150103,
+        150196,
+        150103,
+        156723
+      ],
+      "generated_tokens": [
+        150792,
+        13,
+        68014,
+        1748,
+        150161,
+        159109,
+        150075,
+        149941
+      ],
+      "text": " four.\n\nBut what happens when you",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 11,
+        "prompt_ms": 425.903,
+        "prompt_per_token_ms": 38.71845454545455,
+        "prompt_per_second": 25.827477148552603,
+        "predicted_n": 8,
+        "predicted_ms": 586.056,
+        "predicted_per_token_ms": 83.72228571428572,
+        "predicted_per_second": 11.944251061332022,
+        "draft_n": 9,
+        "draft_n_accepted": 3
+      }
+    }
+  ],
+  "chat_baseline_128": {
+    "n_max_3_tg": 19.429536567305753,
+    "draft_n": 122,
+    "draft_n_accepted": 86
+  }
+}
