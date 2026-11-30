@@ -150,6 +150,15 @@ pub struct SpecEntry {
     pub value: u32,
 }
 
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 impl Gpu {
     pub fn new_pipe(
         &self,
@@ -160,29 +169,75 @@ impl Gpu {
         spec: &[(u32, u32)],
     ) -> Result<Pipe> {
         unsafe {
-            // include_bytes! gives no alignment guarantee; repack explicitly
-            let code: Vec<u32> = spv
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            let module = self.device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&code),
-                None,
-            )?;
-
-            let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..bufs.len() as u32)
-                .map(|i| {
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(i)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(1)
+            let key = (fnv64(spv), spv.len(), bufs.len() as u32, push_size, spec.to_vec());
+            let (ds_layout, layout, pipeline) = {
+                let mut cache = self.pipe_cache.lock().unwrap();
+                if let Some(&cached) = cache.get(&key) {
+                    cached
+                } else {
+                    let code: Vec<u32> = spv
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    let module = self.device.create_shader_module(
+                        &vk::ShaderModuleCreateInfo::default().code(&code),
+                        None,
+                    )?;
+                    let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..bufs.len() as u32)
+                        .map(|i| {
+                            vk::DescriptorSetLayoutBinding::default()
+                                .binding(i)
+                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                .descriptor_count(1)
+                                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                        })
+                        .collect();
+                    let ds_layout = self.device.create_descriptor_set_layout(
+                        &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                        None,
+                    )?;
+                    let spec_entries: Vec<vk::SpecializationMapEntry> = spec
+                        .iter()
+                        .map(|(id, _)| {
+                            vk::SpecializationMapEntry::default()
+                                .constant_id(*id)
+                                .offset(*id * 4)
+                                .size(4)
+                        })
+                        .collect();
+                    let spec_data: Vec<u32> = spec.iter().map(|(_, v)| *v).collect();
+                    let spec_info = vk::SpecializationInfo::default()
+                        .map_entries(&spec_entries)
+                        .data(bytemuck::cast_slice(&spec_data));
+                    let stage = vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(c"main")
+                        .specialization_info(&spec_info);
+                    let push_range = [vk::PushConstantRange::default()
                         .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                })
-                .collect();
-            let ds_layout = self.device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )?;
+                        .offset(0)
+                        .size(push_size.max(4))];
+                    let set_layouts = [ds_layout];
+                    let layout = self.device.create_pipeline_layout(
+                        &vk::PipelineLayoutCreateInfo::default()
+                            .set_layouts(&set_layouts)
+                            .push_constant_ranges(&push_range),
+                        None,
+                    )?;
+                    let pipe_info = [vk::ComputePipelineCreateInfo::default()
+                        .stage(stage)
+                        .layout(layout)];
+                    let pipelines = self
+                        .device
+                        .create_compute_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                        .map_err(|(_, e)| anyhow!("pipeline creation failed: {e:?}"))?;
+                    self.device.destroy_shader_module(module, None);
+                    let entry = (ds_layout, layout, pipelines[0]);
+                    cache.insert(key, entry);
+                    entry
+                }
+            };
 
             let pool_sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -211,48 +266,8 @@ impl Gpu {
                 .collect();
             self.device.update_descriptor_sets(&writes, &[]);
 
-            let spec_entries: Vec<vk::SpecializationMapEntry> = spec
-                .iter()
-                .map(|(id, _)| {
-                    vk::SpecializationMapEntry::default()
-                        .constant_id(*id)
-                        .offset(*id * 4)
-                        .size(4)
-                })
-                .collect();
-            let spec_data: Vec<u32> = spec.iter().map(|(_, v)| *v).collect();
-            let spec_info = vk::SpecializationInfo::default()
-                .map_entries(&spec_entries)
-                .data(bytemuck::cast_slice(&spec_data));
-
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main")
-                .specialization_info(&spec_info);
-
-            let push_range = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .offset(0)
-                .size(push_size.max(4))];
-            let set_layouts = [ds_layout];
-            let layout = self.device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&set_layouts)
-                    .push_constant_ranges(&push_range),
-                None,
-            )?;
-
-            let pipe_info = [vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(layout)];
-            let pipelines = self.device.create_compute_pipelines(vk::PipelineCache::null(), &pipe_info, None)
-                .map_err(|(_, e)| anyhow!("pipeline creation failed: {e:?}"))?;
-
-            self.device.destroy_shader_module(module, None);
-
             Ok(Pipe {
-                pipeline: pipelines[0],
+                pipeline,
                 layout,
                 ds_layout,
                 pool,
@@ -279,6 +294,7 @@ impl Gpu {
                 .command_buffer_count(1);
             let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
             self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            let mut cur_pipe = vk::Pipeline::null();
             for i in 0..iters {
                 for (n, it) in items.iter().enumerate() {
                     let need_bar = match it {
@@ -301,7 +317,10 @@ impl Gpu {
                     }
                     match it {
                         Item::Dispatch(pipe, push, groups) => {
-                            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                            if pipe.pipeline != cur_pipe {
+                                self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                                cur_pipe = pipe.pipeline;
+                            }
                             self.device.cmd_bind_descriptor_sets(
                                 cmd,
                                 vk::PipelineBindPoint::COMPUTE,
@@ -320,7 +339,10 @@ impl Gpu {
                             self.device.cmd_dispatch(cmd, *groups, 1, 1);
                         }
                         Item::Dispatch2(pipe, push, gx, gy, _) => {
-                            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                            if pipe.pipeline != cur_pipe {
+                                self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                                cur_pipe = pipe.pipeline;
+                            }
                             self.device.cmd_bind_descriptor_sets(
                                 cmd,
                                 vk::PipelineBindPoint::COMPUTE,
@@ -369,6 +391,7 @@ impl Gpu {
                 .command_buffer_count(1);
             let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
             self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            let mut cur_pipe = vk::Pipeline::null();
             for (n, it) in items.iter().enumerate() {
                 let need_bar = match it {
                     Item::Dispatch2(_, _, _, _, bar) => *bar,
@@ -390,13 +413,19 @@ impl Gpu {
                 }
                 match it {
                     Item::Dispatch(pipe, push, groups) => {
-                        self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                        if pipe.pipeline != cur_pipe {
+                            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                            cur_pipe = pipe.pipeline;
+                        }
                         self.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set], &[]);
                         self.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
                         self.device.cmd_dispatch(cmd, *groups, 1, 1);
                     }
                     Item::Dispatch2(pipe, push, gx, gy, _) => {
-                        self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                        if pipe.pipeline != cur_pipe {
+                            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                            cur_pipe = pipe.pipeline;
+                        }
                         self.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set], &[]);
                         self.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
                         self.device.cmd_dispatch(cmd, *gx, *gy, 1);

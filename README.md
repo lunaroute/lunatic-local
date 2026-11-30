@@ -165,7 +165,7 @@ residuals, loop controllers, SiTU activation).
 
 | Backend / config | pp512 (t/s) | tg128 (t/s) | ms / tok (tg) |
 |---|---:|---:|---:|
-| **`lunatic local` (custom Rust + Vulkan, `crates/*`)** | — (seq decode) | **22.82** (+40.3%) | **43.82 ms** |
+| **`lunatic local` (custom Rust + Vulkan, `crates/*`)** | — (seq decode) | **23.34** (+43.5%) | **42.85 ms** |
 | `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 1 -t 8`) | **259.50 ± 19.94** | 16.27 ± 0.07 | 61.50 ms |
 | `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 0 -t 8`) | 246.16 ± 0.44 | 16.19 ± 0.01 | 61.80 ms |
 | `llama.cpp` `918fe46` Vulkan before #29791 (90 splits) | 35.85 ± 0.46 | 8.80 ± 0.08 | 113.6 ms |
@@ -173,9 +173,9 @@ residuals, loop controllers, SiTU activation).
 | **Arc B390 bandwidth ceiling (102 GB/s)** | ~400+ | **27.1** | **36.9 ms** |
 
 **`lunatic local` Inkling 2 Mini implementation highlights:**
-- **1,692 dispatches/token** (vs `llama.cpp`'s 10,468 nodes), **14.41 GiB GPU footprint** (+ 469 MiB pinned host `token_embd`), **0.01 ms/tok CPU overhead** (pre-recorded static `VkCommandBuffer` + 16 B GPU `(pos, tau)` frame buffer).
-- **`dp4a` everywhere**: `gemv_q8` (100 GB/s), `gemv_nvfp4_id` (96–97 GB/s, paired E2M1 LDS unpack + inline `ue4m3` + folded `.scale` + folded routing weight), `gemv_kq` (`lm_head` 100 GB/s), `gemv_id_misc` (5 non-NVFP4 expert formats).
-- **Fused Inkling-2 ops**: `ink_ops` (register-resident depth mix, parallel Q/K/V loop controllers, fused static/dynamic + 8-expert-sum short conv, L2 clip, 32-lane warp-butterfly top-8 router, fused SiTU+Q8 quant, 2-stage 64-WG argmax) + `ink_attn` (f16 SWA ring/full KV + on-the-fly relative-position bias dot + zero-sink online softmax).
+- **1,312 dispatches/token** (down from 1,692; vs `llama.cpp`'s 10,468 nodes), **14.41 GiB GPU footprint** (+ 469 MiB pinned host `token_embd`), **0.01 ms/tok CPU overhead** (pre-recorded static `VkCommandBuffer` + 16 B GPU `(pos, tau)` frame buffer + `Gpu::pipe_cache` pipeline dedup/skip). Paired warm `tg128` A-B-A-B: `45.52 ms/tok (21.97 tok/s)` vs prior 1,692-dispatch build `46.44 ms/tok (21.53 tok/s)`; cool `40.8 °C`: **42.85 ms/tok (23.34 tok/s, 86% of the 27.1 tok/s DRAM ceiling)**.
+- **`dp4a` everywhere (98% of 102 GB/s ceiling across all 3.53 GB/tok quantized weights)**: `gemv_q8` (100 GB/s), `gemv_nvfp4_id` (96–97 GB/s, paired E2M1 LDS unpack + inline `ue4m3` + folded `.scale` + folded routing weight), `gemv_kq` (`lm_head` 100 GB/s), `gemv_id_misc` (5 non-NVFP4 expert formats).
+- **Fused Inkling-2 ops (spec-constant specialized per op in `ink_ops` / `ink_attn`)**: scalar-register `DEPTH_MIX` fused with `DEPTH_MIX_NORM_Q` and `OP_LOOP_PRE` (zero Mesa scratch spills), `ink_kv_prep` (16-WG K/V conv + K clip + V norm + f16 KV append in 1 dispatch), `ink_attn` (`uvec2` contiguous f16 KV + on-the-fly relative-position bias + zero-sink online softmax + fused `sigmoid(gate)*out` Q8 epilogue), 32-lane butterfly top-8 router, fused SiTU+Q8 quant, 2-stage 64-WG argmax.
 - **Accuracy:** 24/24 exact greedy token parity vs `llama.cpp` across all 3 fixtures + exact tokenizer parity.
 - **Serve:** `./target/release/lunatic serve models/Inkling-2-Mini-UD-IQ4_XS.gguf --port 8080 --ctx 2048` (auto-detects Qwen3.5 or Inkling 2 Mini, serves `/v1/chat/completions` + `/v1/messages` with SSE streaming).
 

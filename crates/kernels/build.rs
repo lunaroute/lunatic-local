@@ -9,7 +9,7 @@ fn main() {
     // compiles only its harness shaders (bw_read, probe).
     let owned = [
         "gemv", "gemv_l4t", "gemv_iq3", "elementwise", "deltarule", "attn", "gemv_kq",
-        "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_attn",
+        "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_attn", "ink_kv_prep",
     ];
     for s in &owned {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{s}.comp")).display());

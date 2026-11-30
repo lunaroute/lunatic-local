@@ -32,20 +32,26 @@ fn main() -> anyhow::Result<()> {
         graph.elide_barriers
     );
 
-    // Warm clocks + caches
+    // Warm clocks + caches (16 steps settles iGPU boost cleanly after idle)
     let mut tok = 371u32;
-    for pos in 0..8u32 {
+    for pos in 0..16u32 {
         let (nt, _) = graph.step(&gpu, &g, tok, pos)?;
         tok = nt;
     }
 
-    // Measure steady-state decode
+    // Measure steady-state decode with per-32-token splits to see PL1 thermal behavior
     let t_wall = std::time::Instant::now();
     let mut gpu_secs = 0.0f64;
+    let mut blk_secs = 0.0f64;
     for i in 0..n_iters {
-        let (nt, s) = graph.step(&gpu, &g, tok, 8 + i)?;
+        let (nt, s) = graph.step(&gpu, &g, tok, 16 + i)?;
         tok = nt;
         gpu_secs += s;
+        blk_secs += s;
+        if (i + 1) % 32 == 0 {
+            println!("  tok {:3}..{:3}: {:.2} ms/tok ({:.2} tok/s)", i + 1 - 32, i + 1, 1000.0 * blk_secs / 32.0, 32.0 / blk_secs);
+            blk_secs = 0.0;
+        }
     }
     let wall = t_wall.elapsed().as_secs_f64();
     println!(

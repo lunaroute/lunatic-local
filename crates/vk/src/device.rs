@@ -1,7 +1,11 @@
 use anyhow::{anyhow, Result};
 use ash::vk;
 use crate::pipe::Buf;
+use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
+use std::sync::Mutex;
+
+pub(crate) type PipeKey = (u64, usize, u32, u32, Vec<(u32, u32)>);
 
 pub struct Gpu {
     pub entry: ash::Entry,
@@ -16,6 +20,8 @@ pub struct Gpu {
     pub subgroup: (u32, u32, u32),
     /// total bytes requested through alloc() — the footprint we own
     pub allocated: std::sync::atomic::AtomicU64,
+    /// shared compiled compute pipelines (1 per unique shader+spec instead of 1 per tensor!)
+    pub(crate) pipe_cache: Mutex<HashMap<PipeKey, (vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline)>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -97,6 +103,7 @@ impl Gpu {
                 mem_props,
                 subgroup,
                 allocated: std::sync::atomic::AtomicU64::new(0),
+                pipe_cache: Mutex::new(HashMap::new()),
             })
         }
     }
@@ -150,6 +157,13 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             self.device.device_wait_idle().ok();
+            if let Ok(mut cache) = self.pipe_cache.lock() {
+                for (_, (ds_layout, layout, pipeline)) in cache.drain() {
+                    self.device.destroy_pipeline(pipeline, None);
+                    self.device.destroy_pipeline_layout(layout, None);
+                    self.device.destroy_descriptor_set_layout(ds_layout, None);
+                }
+            }
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

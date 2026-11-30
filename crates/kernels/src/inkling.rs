@@ -10,6 +10,7 @@ pub const GEMV_NVFP4_ID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/g
 pub const GEMV_ID_MISC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_id_misc.spv"));
 pub const INK_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_ops.spv"));
 pub const INK_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_attn.spv"));
+pub const INK_KV_PREP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_kv_prep.spv"));
 
 // ink_ops.comp op codes
 pub const OP_RMS_NORM_W_QUANT: u32 = 0;
@@ -27,6 +28,7 @@ pub const OP_PUSH_NORM: u32 = 11;
 pub const OP_SOFTCAP_ARGMAX: u32 = 12;
 pub const OP_COPY_F32: u32 = 13;
 pub const OP_ARGMAX_REDUCE: u32 = 14;
+pub const OP_DEPTH_MIX_NORM_Q: u32 = 15;
 
 // gemv_id_misc.comp FMT spec-const values
 pub const MISC_Q5_0: u32 = 0;
@@ -145,6 +147,49 @@ pub fn pipe_ink_op(gpu: &Gpu, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, 
     gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[])
 }
 
+/// Specialized `ink_ops` pipeline compiled for a single `op` via specialization constant 0,
+/// so Mesa/ANV dead-code-eliminates all other ops and allocates minimum GRFs/SLM per op.
+pub fn pipe_ink_op_spec(gpu: &Gpu, op: u32, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, b5: &Buf) -> Result<Pipe> {
+    gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op)])
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcInkKvPrep {
+    pub k_st_off: u32,
+    pub v_st_off: u32,
+    pub has_dyn: u32,
+    pub ring_mask: u32,
+    pub slot_base: u32,
+    pub n_kv: u32,
+    pub conv_sc: f32,
+    pub qk_clip: f32,
+    pub eps: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_ink_kv_prep(
+    gpu: &Gpu,
+    k_raw: &Buf,
+    v_raw: &Buf,
+    k_cw: &Buf,
+    v_cw: &Buf,
+    k_dyn: &Buf,
+    v_dyn: &Buf,
+    conv_state: &Buf,
+    k_cache: &Buf,
+    v_cache: &Buf,
+    frame: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(
+        INK_KV_PREP_SPV,
+        &[k_raw, v_raw, k_cw, v_cw, k_dyn, v_dyn, conv_state, k_cache, v_cache, frame],
+        36,
+        128,
+        &[],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_ink_attn(
     gpu: &Gpu,
@@ -156,6 +201,40 @@ pub fn pipe_ink_attn(
     sinks: &Buf,
     out: &Buf,
     frame: &Buf,
+    gate: &Buf,
+    q8_out: &Buf,
+    sa_out: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(INK_ATTN_SPV, &[b0, b1, k_cache, v_cache, rel_bias, sinks, out, frame], 40, 256, &[])
+    gpu.new_pipe(
+        INK_ATTN_SPV,
+        &[b0, b1, k_cache, v_cache, rel_bias, sinks, out, frame, gate, q8_out, sa_out],
+        40,
+        256,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_ink_attn_spec(
+    gpu: &Gpu,
+    op: u32,
+    b0: &Buf,
+    b1: &Buf,
+    k_cache: &Buf,
+    v_cache: &Buf,
+    rel_bias: &Buf,
+    sinks: &Buf,
+    out: &Buf,
+    frame: &Buf,
+    gate: &Buf,
+    q8_out: &Buf,
+    sa_out: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(
+        INK_ATTN_SPV,
+        &[b0, b1, k_cache, v_cache, rel_bias, sinks, out, frame, gate, q8_out, sa_out],
+        40,
+        256,
+        &[(0, op)],
+    )
 }

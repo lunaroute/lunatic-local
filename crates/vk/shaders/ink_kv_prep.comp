@@ -1,0 +1,109 @@
+#version 450
+// Fused K/V short conv + K L2-clip + V unit-RMSNorm + f16 KV-cache append!
+// Replaces 5 dispatches + 2 full pipeline barriers per layer (240 dispatches + 96 barriers -> 48!).
+// Dispatch: (2 * n_kv, 1, 1) = (16, 1, 1), local_size_x = 128 (1 WG per K/V head, hd = 128).
+//   WGs 0..n_kv-1     : K head h = wg       -> conv -> L2 clip (qk_clip) -> pack f16 -> K_cache
+//   WGs n_kv..2*n_kv-1: V head h = wg - n_kv -> conv -> unit RMSNorm (eps) -> pack f16 -> V_cache
+//
+// Bindings:
+//   0 k_raw [n_kv*128], 1 v_raw [n_kv*128],
+//   2 k_conv_w [n_kv*128*4], 3 v_conv_w [n_kv*128*4],
+//   4 k_dyn [n_kv*4], 5 v_dyn [n_kv*4],
+//   6 conv_state (r/w), 7 K_cache (u32[]), 8 V_cache (u32[]), 9 frame ([pos, tau])
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer Kr { float k_raw[]; };
+layout(binding = 1) readonly buffer Vr { float v_raw[]; };
+layout(binding = 2) readonly buffer Kw { float k_cw[]; };
+layout(binding = 3) readonly buffer Vw { float v_cw[]; };
+layout(binding = 4) readonly buffer Kd { float k_dyn[]; };
+layout(binding = 5) readonly buffer Vd { float v_dyn[]; };
+layout(binding = 6) buffer St { float st[]; };
+layout(binding = 7) writeonly buffer Kc { uint k_cache[]; };
+layout(binding = 8) writeonly buffer Vc { uint v_cache[]; };
+layout(binding = 9) readonly buffer Fr { uint pos; float tau; } frame;
+
+layout(push_constant) uniform PC {
+    uint k_st_off;   // float offset into conv_state for K
+    uint v_st_off;   // float offset into conv_state for V
+    uint has_dyn;    // 0 = static (SWA), 1 = dynamic (full)
+    uint ring_mask;  // ring_len - 1
+    uint slot_base;  // u32 offset into K/V cache
+    uint n_kv;       // 8
+    float conv_sc;   // 1/sqrt(5) or 1/sqrt(9)
+    float qk_clip;   // 22.627417
+    float eps;       // 1e-6
+} pc;
+
+shared float sm[4]; // 4 warps of 32 = 128 threads
+
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..127
+    uint lane = t & 31u;
+    uint warp = t >> 5u;
+    uint wg = gl_WorkGroupID.x;
+    bool is_v = wg >= pc.n_kv;
+    uint h = is_v ? (wg - pc.n_kv) : wg;
+    uint c = h * 128u + t;
+
+    uint so = (is_v ? pc.v_st_off : pc.k_st_off) + c * 3u;
+    float x0 = st[so];
+    float x1 = st[so + 1u];
+    float x2 = st[so + 2u];
+    float x3 = is_v ? v_raw[c] : k_raw[c];
+
+    uint wo = c * 4u;
+    float y;
+    if (is_v) {
+        y = x0 * v_cw[wo] + x1 * v_cw[wo + 1u] + x2 * v_cw[wo + 2u] + x3 * v_cw[wo + 3u];
+        if (pc.has_dyn != 0u) {
+            uint d0 = h * 4u;
+            y += x3 * v_dyn[d0] + x2 * v_dyn[d0 + 1u] + x1 * v_dyn[d0 + 2u] + x0 * v_dyn[d0 + 3u];
+        }
+    } else {
+        y = x0 * k_cw[wo] + x1 * k_cw[wo + 1u] + x2 * k_cw[wo + 2u] + x3 * k_cw[wo + 3u];
+        if (pc.has_dyn != 0u) {
+            uint d0 = h * 4u;
+            y += x3 * k_dyn[d0] + x2 * k_dyn[d0 + 1u] + x1 * k_dyn[d0 + 2u] + x0 * k_dyn[d0 + 3u];
+        }
+    }
+    st[so]      = x1;
+    st[so + 1u] = x2;
+    st[so + 2u] = x3;
+
+    float v = (x3 + y) * pc.conv_sc;
+
+    float ss = warp_sum(v * v);
+    if (lane == 0u) { sm[warp] = ss; }
+    barrier();
+    float tot = sm[0] + sm[1] + sm[2] + sm[3];
+
+    float scale = is_v
+        ? inversesqrt(tot * (1.0 / 128.0) + pc.eps)
+        : (pc.qk_clip / max(sqrt(tot), pc.qk_clip));
+    float out_v = v * scale;
+
+    float pair_hi = subgroupShuffleXor(out_v, 1u);
+    if ((t & 1u) == 0u) {
+        uint row = frame.pos & pc.ring_mask;
+        uint kvw2 = pc.n_kv * 64u; // 8 * 64 = 512 u32s
+        uint dst = pc.slot_base + row * kvw2 + h * 64u + (t >> 1u);
+        uint packed = packHalf2x16(vec2(out_v, pair_hi));
+        if (is_v) {
+            v_cache[dst] = packed;
+        } else {
+            k_cache[dst] = packed;
+        }
+    }
+}

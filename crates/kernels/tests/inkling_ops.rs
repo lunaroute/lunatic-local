@@ -414,8 +414,8 @@ fn ink_ops_and_attn_match_cpu_ref() {
         let b_vc = buf_f32(&gpu, &vec![0.0; nkv * hd]);
         let b_out = buf_f32(&gpu, &vec![0.0; nh * hd]);
 
-        let p_app = pipe_ink_attn(&gpu, &b_kc, &b_vc, &bk_cache, &bv_cache, &b_rb, &b_sk, &b_out, &dummy).unwrap();
-        let p_att = pipe_ink_attn(&gpu, &b_q, &b_r, &bk_cache, &bv_cache, &b_rb, &b_sk, &b_out, &dummy).unwrap();
+        let p_app = pipe_ink_attn(&gpu, &b_kc, &b_vc, &bk_cache, &bv_cache, &b_rb, &b_sk, &b_out, &dummy, &dummy, &dummy, &dummy).unwrap();
+        let p_att = pipe_ink_attn(&gpu, &b_q, &b_r, &bk_cache, &bv_cache, &b_rb, &b_sk, &b_out, &dummy, &dummy, &dummy, &dummy).unwrap();
 
         let mut k_hist: Vec<Vec<f32>> = Vec::new();
         let mut v_hist: Vec<Vec<f32>> = Vec::new();
@@ -503,7 +503,7 @@ fn ink_ops_and_attn_match_cpu_ref() {
         let p_up = pipe_ink_op(&gpu, &b_wg, &b_wf, &b_h, &b_cur, &b_msg, &b_out).unwrap();
         gpu.run_items(&[
             Item::Dispatch(&p_pre, &ink_op_push(OP_LOOP_PRE, 0, 0, n as u32, 0, 0, 1e-6, 0.0), 2),
-            Item::Dispatch(&p_dn, &ink_op_push(OP_GEMV_F32, 64, (2 * n) as u32, 0, 0, 0, 0.0, 0.0), 8),
+            Item::Dispatch(&p_dn, &ink_op_push(OP_GEMV_F32, 64, (2 * n) as u32, 0, 1, 0, 0.0, 0.0), 64),
             Item::Dispatch(&p_up, &ink_op_push(OP_LOOP_CTRL_UP, n as u32, 0, 0, 0, 0, 0.0, 0.0), (n as u32).div_ceil(16)),
         ], 1).unwrap();
         let got = read_f32(&gpu, &b_out, n);
