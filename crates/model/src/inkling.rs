@@ -616,12 +616,36 @@ pub fn forward_token_cpu(
     tok: u32,
     pos: usize,
 ) -> Result<Vec<f32>> {
+    Ok(forward_token_cpu_with_taps(g, cfg, state, tok, pos)?.1)
+}
+
+/// Same as `forward_token_cpu`, also capturing the 4 DSpark target feature taps at
+/// logical layer visits `[5, 23, 41, 48]` (`48` = `cur` immediately before `build_output`,
+/// matching `llama.cpp/src/models/inkling2-loop.cpp` + `inkling2.cpp:445`).
+pub fn forward_token_cpu_with_taps(
+    g: &Gguf,
+    cfg: &InklingConfig,
+    state: &mut InklingCpuState,
+    tok: u32,
+    pos: usize,
+) -> Result<([Vec<f32>; 4], Vec<f32>)> {
+    const TAP_VISITS: [usize; 4] = [5, 23, 41, 48];
+    let mut taps: [Vec<f32>; 4] = Default::default();
+    let mut record_tap = |visit: usize, cur: &[f32]| {
+        if let Some(ti) = TAP_VISITS.iter().position(|&v| v == visit) {
+            taps[ti] = cur.to_vec();
+        }
+    };
+
     let raw_emb = embed_row_gguf(g, tok)?;
     let emb_nw = tensor_f32(g, "token_embd_norm.weight")?;
     let mut cur = rms_norm_w(&raw_emb, &emb_nw, cfg.rms_eps);
     let mut blocks: Vec<Vec<f32>> = Vec::new();
+    let mut visit = 0usize;
 
     for il in 0..cfg.core_start {
+        record_tap(visit, &cur);
+        visit += 1;
         cur = forward_layer_cpu(g, cfg, &mut state.slots[il], il, cur, &mut blocks, None, pos)?;
     }
 
@@ -642,6 +666,8 @@ pub fn forward_token_cpu(
             } else {
                 cfg.n_phys + (pass - 1) * (cfg.core_end - cfg.core_start) + (ip - cfg.core_start)
             };
+            record_tap(visit, &cur);
+            visit += 1;
             let msgs = if pass > 0 {
                 let mq = tensor_f32(g, &format!("blk.{ip}.loop_msg_query.weight"))?;
                 Some(depth_mix(&bank, &bank_out, &mq, 4, 1e-6))
@@ -653,8 +679,11 @@ pub fn forward_token_cpu(
     }
 
     for il in cfg.core_end..cfg.n_phys {
+        record_tap(visit, &cur);
+        visit += 1;
         cur = forward_layer_cpu(g, cfg, &mut state.slots[il], il, cur, &mut blocks, None, pos)?;
     }
+    record_tap(visit, &cur); // visit == 48 (pre-output cur)
 
     let out_rq = tensor_f32(g, "output_res_query.weight")?;
     let cur = depth_mix(&blocks, &cur, &out_rq, 1, 1e-6).pop().unwrap();
@@ -668,7 +697,7 @@ pub fn forward_token_cpu(
             *v = cap * (*v / cap).tanh();
         }
     }
-    Ok(logits)
+    Ok((taps, logits))
 }
 
 #[cfg(test)]
