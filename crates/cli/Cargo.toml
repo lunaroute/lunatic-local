@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "qwen"
 path = "src/main.rs"
 
+[[bin]]
+name = "lunatic"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 gguf = { path = "../gguf" }

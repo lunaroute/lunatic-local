@@ -36,6 +36,21 @@ fn utf8_boundary_holds_partial_tails() {
 }
 
 #[test]
+fn inkling_chat_render_shape() {
+    let s = Engine::render_chat_inkling(
+        Some("Be brief."),
+        &[("user".into(), "2+2?".into())],
+    );
+    assert_eq!(
+        s,
+        "<|message_system|><|content_text|>Be brief.<|end_message|>\
+         <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+         <|message_user|><|content_text|>2+2?<|end_message|>\
+         <|message_model|><|content_text|>"
+    );
+}
+
+#[test]
 fn boundary_empty_and_ascii() {
     assert_eq!(serve::http::utf8_boundary(b""), 0);
     assert_eq!(serve::http::utf8_boundary(b"abc"), 3);

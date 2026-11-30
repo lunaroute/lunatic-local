@@ -67,7 +67,7 @@ fn sse_resp(rx: mpsc::UnboundedReceiver<String>) -> Response<Body> {
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    eprintln!("qwen serve: http://{addr} (/v1/chat/completions, /v1/messages)");
+    eprintln!("lunatic serve: http://{addr} (/v1/chat/completions, /v1/messages)");
     loop {
         let (stream, _) = listener.accept().await?;
         let engine = engine.clone();
@@ -148,17 +148,20 @@ struct Job {
     max_new: usize,
     prompt_tokens: usize,
     tok: Arc<tokenizer::Tokenizer>,
+    model: String,
 }
 
 /// spawn generation on a blocking thread; tokens arrive on the receiver.
 /// the sender dies with the receiver, so a dropped client cancels the run.
 fn start(engine: SharedEngine, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
-    let prompt = Engine::render_chat(req.system.as_deref(), &req.messages);
-    let tok = engine.lock().unwrap().tok.clone();
+    let (prompt, tok, model) = {
+        let eng = engine.lock().unwrap();
+        (eng.render_for_model(req.system.as_deref(), &req.messages), eng.tok.clone(), eng.model_name.clone())
+    };
     let prompt_tokens = tok.encode(&prompt).map(|v| v.len()).unwrap_or(0);
     let max_new = req.max_new;
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
-    let job = Arc::new(Job { max_new, prompt_tokens, tok });
+    let job = Arc::new(Job { max_new, prompt_tokens, tok, model });
     tokio::task::spawn_blocking(move || {
         if let Err(e) = run_generation(&engine, &req, tx) {
             eprintln!("generation failed: {e:#}");
@@ -254,7 +257,7 @@ async fn chat_completions(engine: SharedEngine, body: &Bytes) -> anyhow::Result<
     let stream = req.stream;
     let (job, mut rx) = start(engine, req);
     let id = format!("chatcmpl-{}", rand_id());
-    let model = "qwen3-next-27b";
+    let model = job.model.clone();
     if stream {
         let (sx, event_rx) = mpsc::unbounded_channel::<String>();
         let j = job.clone();
@@ -331,7 +334,7 @@ async fn messages(engine: SharedEngine, body: &Bytes) -> anyhow::Result<Response
     let stream = req.stream;
     let (job, mut rx) = start(engine, req);
     let id = format!("msg_{}", rand_id());
-    let model = "qwen3-next-27b";
+    let model = job.model.clone();
     if stream {
         let (sx, event_rx) = mpsc::unbounded_channel::<String>();
         let j = job.clone();

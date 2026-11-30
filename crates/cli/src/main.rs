@@ -30,10 +30,10 @@ fn open_or_build(model: &Path, align: u64) -> Result<sidecar::Sidecar> {
 fn usage() -> ! {
     eprintln!(
         "usage:
-  qwen sidecar build <model.gguf> [--align N]
-  qwen info <model.gguf> [--ctx N] [--slots N]
-  qwen bench <model.gguf> [--iters N]
-  qwen serve <model.gguf> [--port N] [--ctx N]"
+  lunatic sidecar build <model.gguf> [--align N]
+  lunatic info <model.gguf> [--ctx N] [--slots N]
+  lunatic bench <model.gguf> [--iters N]
+  lunatic serve <model.gguf> [--port N] [--ctx N]"
     );
     std::process::exit(2)
 }
@@ -189,7 +189,7 @@ fn main() -> Result<()> {
             }
         }
         Some("serve") => {
-            let model = positional.get(2).context("model path required")?;
+            let model = positional.get(1).context("model path required")?;
             let port = flag("--port", 8080);
             // f16 KV: 2048 fits the same envelope 512 did at f32
             let ctx = flag("--ctx", 2048);

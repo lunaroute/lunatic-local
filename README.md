@@ -165,16 +165,19 @@ residuals, loop controllers, SiTU activation).
 
 | Backend / config | pp512 (t/s) | tg128 (t/s) | ms / tok (tg) |
 |---|---:|---:|---:|
-| `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 1 -t 8`) | **259.50 ± 19.94** | **16.27 ± 0.07** | **61.5 ms** |
-| `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 0 -t 8`) | 246.16 ± 0.44 | 16.19 ± 0.01 | 61.8 ms |
+| **`lunatic local` (custom Rust + Vulkan, `crates/*`)** | — (seq decode) | **22.82** (+40.3%) | **43.82 ms** |
+| `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 1 -t 8`) | **259.50 ± 19.94** | 16.27 ± 0.07 | 61.50 ms |
+| `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 0 -t 8`) | 246.16 ± 0.44 | 16.19 ± 0.01 | 61.80 ms |
 | `llama.cpp` `918fe46` Vulkan before #29791 (90 splits) | 35.85 ± 0.46 | 8.80 ± 0.08 | 113.6 ms |
 | `llama.cpp` CPU (`-ngl 0 -t 16`) | 46.72 | 7.57 | 132.1 ms |
 | **Arc B390 bandwidth ceiling (102 GB/s)** | ~400+ | **27.1** | **36.9 ms** |
 
-**Why upstream `llama.cpp` sits at 16.27 vs 27.1 tok/s (~24.6 ms/tok gap):**
-1. No `dp4a`/`q8_1` MMVQ path for `NVFP4` in `ggml-vulkan` (byte-load FP32 dequant instead, ~60–69 GB/s vs ~90–100 GB/s).
-2. ~4,200 un-fused tiny ops/token (short conv, depth mix, loop controller, L2 clip, SiTU; PR #33116 closed for splitting).
-3. No DSpark speculative drafter loaded yet (official `dspark-Inkling-2-Mini` GGUF exists, 3 draft layers).
+**`lunatic local` Inkling 2 Mini implementation highlights:**
+- **1,692 dispatches/token** (vs `llama.cpp`'s 10,468 nodes), **14.41 GiB GPU footprint** (+ 469 MiB pinned host `token_embd`), **0.01 ms/tok CPU overhead** (pre-recorded static `VkCommandBuffer` + 16 B GPU `(pos, tau)` frame buffer).
+- **`dp4a` everywhere**: `gemv_q8` (100 GB/s), `gemv_nvfp4_id` (96–97 GB/s, paired E2M1 LDS unpack + inline `ue4m3` + folded `.scale` + folded routing weight), `gemv_kq` (`lm_head` 100 GB/s), `gemv_id_misc` (5 non-NVFP4 expert formats).
+- **Fused Inkling-2 ops**: `ink_ops` (register-resident depth mix, parallel Q/K/V loop controllers, fused static/dynamic + 8-expert-sum short conv, L2 clip, 32-lane warp-butterfly top-8 router, fused SiTU+Q8 quant, 2-stage 64-WG argmax) + `ink_attn` (f16 SWA ring/full KV + on-the-fly relative-position bias dot + zero-sink online softmax).
+- **Accuracy:** 24/24 exact greedy token parity vs `llama.cpp` across all 3 fixtures + exact tokenizer parity.
+- **Serve:** `./target/release/lunatic serve models/Inkling-2-Mini-UD-IQ4_XS.gguf --port 8080 --ctx 2048` (auto-detects Qwen3.5 or Inkling 2 Mini, serves `/v1/chat/completions` + `/v1/messages` with SSE streaming).
 
 ## Rust engine (`crates/`, formerly `qwen-engine/`)
 
