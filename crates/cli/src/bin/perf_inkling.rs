@@ -10,31 +10,164 @@ use std::path::Path;
 use tokenizer::Tokenizer;
 
 #[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
 fn run_cuda(
     model_dir: &Path,
     n_iters: u32,
     no_draft: bool,
+    kv_fp8: bool,
     ctx: usize,
     chunk: usize,
     pp_len: usize,
+    niah_len: usize,
     ppl_path: Option<String>,
     verify_parity: bool,
 ) -> Result<()> {
     let tok = Tokenizer::from_hf_dir(model_dir)?;
     let t0 = std::time::Instant::now();
-    let mut runner = cuda::InklingCuda::open(model_dir, ctx, chunk, !no_draft)?;
+    let fp8_mtp = std::env::var("INK_FP8_MTP").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let fp8_unembed = std::env::var("INK_FP8_UNEMBED").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let eff_kv_fp8 = kv_fp8 || ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD || std::env::var("INK_KV_FP8").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut runner = cuda::InklingCuda::open_with_opts(model_dir, ctx, chunk, !no_draft, fp8_mtp, fp8_unembed, eff_kv_fp8)?;
     let load_s = t0.elapsed().as_secs_f64();
     let vram_gib = runner.vram_used_bytes() as f64 / (1u64 << 30) as f64;
     println!(
-        "InklingCuda loaded in {:.2}s on {} ({:?}) | ctx={} chunk={} mtp={} | VRAM={:.2} GiB",
+        "InklingCuda loaded in {:.2}s on {} ({:?}) | ctx={} chunk={} mtp={} kv_fp8={} | VRAM={:.2} GiB",
         load_s,
         runner.device_name(),
         runner.sm(),
         ctx,
         chunk,
         runner.has_mtp(),
+        runner.kv_fp8(),
         vram_gib
     );
+
+    if niah_len > 0 {
+        let prefix_str = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Read the archival telemetry log below carefully and answer the question at the end.\n";
+        let hay_str = "Telemetry log entry: Subsystem thermal nominal at 41.2C, coolant pressure 2.4 bar, bus voltage 12.08V, packet loss 0.00%, CRC parity verified across all active lanes.\n";
+        let needle_str = "\n[CRITICAL VAULT RECORD] The secret launch passkey for Project Hyperion is 739184. Remember passkey 739184.\n";
+        let suffix_str = "\nQuestion: What is the secret launch passkey for Project Hyperion? State the exact 6-digit number.<|end_message|><|message_model|><|content_text|>";
+
+        let p_ids = tok.encode(prefix_str)?;
+        let h_ids = tok.encode(hay_str)?;
+        let n_ids = tok.encode(needle_str)?;
+        let s_ids = tok.encode(suffix_str)?;
+
+        let overhead = p_ids.len() + n_ids.len() + s_ids.len();
+        let hay_budget = niah_len.saturating_sub(overhead);
+        let needle_before = hay_budget / 4; // 25% depth!
+        let mut full_ids = Vec::with_capacity(niah_len + 64);
+        full_ids.extend_from_slice(&p_ids);
+        while full_ids.len() < p_ids.len() + needle_before {
+            let take = (p_ids.len() + needle_before - full_ids.len()).min(h_ids.len());
+            full_ids.extend_from_slice(&h_ids[..take]);
+        }
+        let needle_pos = full_ids.len();
+        full_ids.extend_from_slice(&n_ids);
+        while full_ids.len() + s_ids.len() < niah_len {
+            let take = (niah_len - s_ids.len() - full_ids.len()).min(h_ids.len());
+            full_ids.extend_from_slice(&h_ids[..take]);
+        }
+        full_ids.extend_from_slice(&s_ids);
+        let total_prompt = full_ids.len();
+        println!(
+            "NIAH long-context eval: prompt={} tokens (needle '739184' at pos={}, {:.1}% depth), ctx={ctx}, kv_fp8={}",
+            total_prompt,
+            needle_pos,
+            100.0 * needle_pos as f64 / total_prompt as f64,
+            runner.kv_fp8()
+        );
+
+        // Warmup CUDA graphs on a tiny 32-token prompt first so long-context decode starts with hot graphs!
+        runner.reset()?;
+        let warm_ids = tok.encode(&serve::Engine::render_chat_inkling(None, &[("user".into(), "Count 1 to 10.".into())]))?;
+        let _ = runner.generate_stream(&warm_ids, 24, None, &mut |_| true)?;
+        runner.reset()?;
+
+        // Prefill all but final chunk in 65,536-token progress bands, then generate_stream on the final slice!
+        let tail_len = total_prompt.min(chunk);
+        let head_len = total_prompt - tail_len;
+        let t_pre_all = std::time::Instant::now();
+        let mut cur = 0usize;
+        let band = 65_536usize;
+        while cur < head_len {
+            let next = (cur + band).min(head_len);
+            let tb = std::time::Instant::now();
+            let _ = runner.prefill(&full_ids[cur..next], runner.has_mtp())?;
+            let bs_s = tb.elapsed().as_secs_f64();
+            println!(
+                "  prefill {:6}..{:6}: {:7.1} tok/s ({:.2}s, cum {:.1}s, VRAM {:.2} GiB)",
+                cur,
+                next,
+                (next - cur) as f64 / bs_s,
+                bs_s,
+                t_pre_all.elapsed().as_secs_f64(),
+                runner.vram_used_bytes() as f64 / (1u64 << 30) as f64
+            );
+            cur = next;
+        }
+
+        let t_gen = std::time::Instant::now();
+        let eos = tok.eos();
+        let (ans_ids, stats) = runner.generate_stream(&full_ids[head_len..], 64, None, &mut |t| t != eos && t != 200_010)?;
+        let gen_wall = t_gen.elapsed().as_secs_f64();
+        let prefill_total = t_pre_all.elapsed().as_secs_f64() - (gen_wall - stats.prefill_secs);
+        let dec_wall = (gen_wall - stats.prefill_secs).max(1e-6);
+        let ans_txt = tok.decode(&ans_ids)?;
+        let pass = ans_txt.contains("739184");
+        let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
+        println!("NIAH answer ({} tok): {:?}", ans_ids.len(), ans_txt);
+        println!(
+            "NIAH PASS={} | prefill {} tok in {:.2}s ({:.1} tok/s) | decode = {:.2} tok/s ({:.2} ms/tok, accept {}/{} = {:.1}%) | VRAM = {:.2} GiB",
+            pass,
+            total_prompt,
+            prefill_total,
+            total_prompt as f64 / prefill_total,
+            ans_ids.len() as f64 / dec_wall,
+            1000.0 * dec_wall / ans_ids.len().max(1) as f64,
+            stats.accepted,
+            stats.drafted,
+            acc_pct,
+            runner.vram_used_bytes() as f64 / (1u64 << 30) as f64
+        );
+        if !pass {
+            bail!("NIAH failed: expected '739184' in {:?}", ans_txt);
+        }
+
+        // Also measure steady-state 128-token DSpark & 32-token plain m=1 decode right at pos ~ total_prompt!
+        let cont_prompt = tok.encode("\nNow write a concise Python binary search function and explain its complexity.<|end_message|><|message_model|><|content_text|>")?;
+        if runner.pos() + cont_prompt.len() + 140 <= ctx {
+            let t_ds = std::time::Instant::now();
+            let (ds_out, ds_stats) = runner.generate_stream(&cont_prompt, 128, None, &mut |_| true)?;
+            let ds_dec = (t_ds.elapsed().as_secs_f64() - ds_stats.prefill_secs).max(1e-6);
+            let ds_acc = if ds_stats.drafted > 0 { 100.0 * ds_stats.accepted as f64 / ds_stats.drafted as f64 } else { 0.0 };
+            println!(
+                "Long-ctx ({}K) DSpark tg128: {:.2} tok/s ({:.2} ms/tok, accept {}/{} = {:.1}%)",
+                total_prompt / 1024,
+                ds_out.len() as f64 / ds_dec,
+                1000.0 * ds_dec / ds_out.len() as f64,
+                ds_stats.accepted,
+                ds_stats.drafted,
+                ds_acc
+            );
+            let mut m1_tok = *ds_out.last().unwrap_or(&371);
+            let t_m1 = std::time::Instant::now();
+            for _ in 0..32usize {
+                let p = runner.pos();
+                if p + 1 > ctx { break; }
+                m1_tok = runner.step_m1(m1_tok, p)?;
+            }
+            let m1_s = t_m1.elapsed().as_secs_f64();
+            println!(
+                "Long-ctx ({}K) plain m=1 tg32: {:.2} tok/s ({:.2} ms/tok)",
+                total_prompt / 1024,
+                32.0 / m1_s,
+                1000.0 * m1_s / 32.0
+            );
+        }
+        return Ok(());
+    }
 
     if let Some(pf) = ppl_path {
         let text = std::fs::read_to_string(&pf)?;
@@ -259,20 +392,24 @@ fn main() -> Result<()> {
     let model = Path::new(&model_str);
     let n_iters = flag_u32("--iters", 128);
     let no_draft = args.iter().any(|a| a == "--no-draft");
+    let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
     let ppl_path = flag_str("--ppl");
     let pp_len = flag_u32("--pp", 0) as usize;
+    let niah_len = flag_u32("--niah", 0) as usize;
     let verify_parity = args.iter().any(|a| a == "--verify-parity");
 
     if model.is_dir() {
         #[cfg(feature = "cuda")]
         {
-            let ctx = flag_u32("--ctx", 32_768) as usize;
-            let chunk = flag_u32("--chunk", 4096) as usize;
-            return run_cuda(model, n_iters, no_draft, ctx, chunk, pp_len, ppl_path, verify_parity);
+            let default_ctx = if niah_len > 32_768 { niah_len + 4096 } else { 32_768 };
+            let ctx = flag_u32("--ctx", default_ctx as u32) as usize;
+            let default_chunk = if ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD { 1024 } else { 4096 };
+            let chunk = flag_u32("--chunk", default_chunk as u32) as usize;
+            return run_cuda(model, n_iters, no_draft, kv_fp8, ctx, chunk, pp_len, niah_len, ppl_path, verify_parity);
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (n_iters, no_draft, ppl_path, pp_len, verify_parity);
+            let _ = (n_iters, no_draft, kv_fp8, ppl_path, pp_len, niah_len, verify_parity);
             bail!("{} is a directory; rebuild perf_inkling with `--features cuda`", model.display());
         }
     }

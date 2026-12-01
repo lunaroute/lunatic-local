@@ -27,7 +27,7 @@ fn usage() -> ! {
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local info <model.gguf> [--ctx N] [--slots N]
   lunatic-local bench <model.gguf> [--iters N]
-  lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--port N] [--ctx N]"
+  lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--kv-fp8] [--chunk N] [--port N] [--ctx N]"
     );
     std::process::exit(2)
 }
@@ -50,7 +50,8 @@ fn main() -> Result<()> {
         args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
     };
     let no_draft = args.iter().any(|a| a == "--no-draft");
-    let positional = lunatic_local::parse_positional(&args, &["--no-draft"]);
+    let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    let positional = lunatic_local::parse_positional(&args, &["--no-draft", "--kv-fp8"]);
 
     match positional.first().copied() {
         Some("sidecar") => {
@@ -175,6 +176,7 @@ fn main() -> Result<()> {
             let port = flag("--port", 8080);
             let default_ctx = if model_path.is_dir() { 32_768 } else { 2048 };
             let ctx = flag("--ctx", default_ctx);
+            let chunk = flag_opt("--chunk").map(|c| c as usize);
             let draft = flag_str("--draft");
             let n_draft = if no_draft { 0 } else { flag("--n-draft", 3) as usize };
             let engine = {
@@ -182,13 +184,19 @@ fn main() -> Result<()> {
                     let sc = open_or_build(model_path, 4096)?;
                     drop(sc);
                 }
-                serve::Engine::open_with_draft(model_path, draft.as_deref().map(Path::new), n_draft, ctx as u32)?
+                serve::Engine::open_with_cuda_opts(model_path, draft.as_deref().map(Path::new), n_draft, ctx as u32, chunk, kv_fp8)?
             };
+            let has_draft = engine.has_draft();
+            let is_kv_fp8 = engine.kv_fp8();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
                 "serving on 127.0.0.1:{port} (ctx {ctx}{}; /v1/chat/completions, /v1/messages)",
                 if model_path.is_dir() {
-                    if no_draft { ", cuda plain m=1".into() } else { ", cuda dspark bs=8".into() }
+                    format!(
+                        ", cuda {}, kv={}",
+                        if has_draft { "dspark bs=8" } else { "plain m=1" },
+                        if is_kv_fp8 { "fp8" } else { "bf16" }
+                    )
                 } else {
                     draft.as_ref().map(|d| format!(", dspark={d} n_draft={n_draft}")).unwrap_or_default()
                 }

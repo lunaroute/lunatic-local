@@ -101,3 +101,22 @@ fn cuda_toy_engine_serves_greedy_and_sampled_tokens_without_vulkan() -> anyhow::
     assert!(!sampled_toks.is_empty());
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_engine_supports_kv_fp8_and_chunk_opts() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let mut eng = Engine::open_with_cuda_opts(dir.path(), None, 3, 512, Some(32), true)?;
+    assert!(eng.has_draft());
+    assert!(eng.kv_fp8());
+    let prompt = eng.render_for_model(None, &[("user".into(), "test".into())]);
+    let ids = eng.tok.encode(&prompt)?;
+    let mut toks = Vec::new();
+    let _ = eng.chat_tokens(&ids, 8, None, &mut |t| {
+        toks.push(t);
+        true
+    })?;
+    assert_eq!(toks.len(), 8);
+    Ok(())
+}

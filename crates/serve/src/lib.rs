@@ -41,12 +41,37 @@ impl Engine {
     }
 
     pub fn open_with_draft(model: &Path, draft_path: Option<&Path>, n_draft: usize, ctx: u32) -> Result<Self> {
+        Self::open_with_cuda_opts(model, draft_path, n_draft, ctx, None, false)
+    }
+
+    pub fn open_with_cuda_opts(
+        model: &Path,
+        draft_path: Option<&Path>,
+        n_draft: usize,
+        ctx: u32,
+        chunk: Option<usize>,
+        kv_fp8: bool,
+    ) -> Result<Self> {
         if model.is_dir() {
             #[cfg(feature = "cuda")]
             {
                 let _ = draft_path;
                 let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
-                let runner = cuda::InklingCuda::open(model, ctx as usize, 4096, n_draft > 0)?;
+                let ctx_usize = ctx as usize;
+                let auto_long = ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
+                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 4096 });
+                let eff_kv_fp8 = kv_fp8 || auto_long || std::env::var("INK_KV_FP8").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let fp8_mtp = std::env::var("INK_FP8_MTP").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let fp8_unembed = std::env::var("INK_FP8_UNEMBED").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let runner = cuda::InklingCuda::open_with_opts(
+                    model,
+                    ctx_usize,
+                    eff_chunk,
+                    n_draft > 0,
+                    fp8_mtp,
+                    fp8_unembed,
+                    eff_kv_fp8,
+                )?;
                 let mut extra_stops = Vec::new();
                 if let Ok(v) = tok.encode("<|end_message|>") {
                     if v.len() == 1 {
@@ -67,7 +92,7 @@ impl Engine {
             }
             #[cfg(not(feature = "cuda"))]
             {
-                let _ = (draft_path, n_draft, ctx);
+                let _ = (draft_path, n_draft, ctx, chunk, kv_fp8);
                 bail!(
                     "{} is a HuggingFace safetensors directory; rebuild with `--features cuda` to run on NVIDIA GPUs",
                     model.display()
@@ -115,11 +140,36 @@ impl Engine {
         }
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (draft_path, n_draft, ctx);
+            let _ = (draft_path, n_draft, ctx, chunk, kv_fp8);
             bail!(
                 "{} is a GGUF file; rebuild with `--features vulkan` (default) to serve GGUF models",
                 model.display()
             );
+        }
+    }
+
+    pub fn has_draft(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => match graph {
+                ModelGraph::Qwen(_, _) => true,
+                ModelGraph::Inkling(_, ds) => ds.is_some(),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(r) => r.has_mtp(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn kv_fp8(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { .. } => false,
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(r) => r.kv_fp8(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
         }
     }
 
