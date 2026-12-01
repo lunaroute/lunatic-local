@@ -1,196 +1,162 @@
-# lunatic-local — Custom Rust + Vulkan Local Inference Engine
+# lunatic-local
 
-**lunatic-local** (`crates/*`) is a custom Rust + Vulkan local LLM inference engine and
-OpenAI/Anthropic-compatible HTTP server, benchmarked against upstream `llama.cpp` Vulkan
-baselines.
+**lunatic-local** is a custom Rust local LLM inference engine and OpenAI/Anthropic-compatible
+HTTP server designed to cover core local inference needs across modern consumer GPUs and
+unified-memory APUs — saturating device memory bandwidth on decode with faithful quantized
+kernels, native speculative decoding, and zero-bloat serving.
 
-## Quick start
+## Hardware Targets
+
+| Platform | Backend | Status |
+|---|---|---|
+| **Intel Panther Lake** (Arc B390 / Xe3 iGPU, UMA) | Vulkan compute | **Supported** (tuned & benchmarked) |
+| **AMD Strix Halo** (RDNA 3.5 unified-memory APU) | Vulkan compute | **Planned** (next) |
+| **NVIDIA GPUs** | CUDA (native) + Vulkan | **Planned** |
+| **AMD discrete GPUs** | Vulkan / ROCm | **Planned** |
+| **Apple Silicon (Mac)** | Metal | **Planned** |
+
+## Features
+
+- **GGUF + faithful `.qsc` sidecar relayout:** Loads standard GGUF checkpoints directly and
+  builds an aligned `.qsc` sidecar cache once per model (weight values are never altered;
+  GGUF remains authoritative).
+- **Bandwidth-saturated quantized kernels:** `dp4a` kernels for `NVFP4`, `IQ4_XS`, `IQ4_NL`,
+  `IQ3_XXS`/`IQ3_S`, `Q8_0`, `Q5_0`, and K-quants (`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`), fused
+  attention/normalization/activation/conv ops, and pre-recorded static command buffers
+  (`~0.01 ms/tok` CPU overhead).
+- **Native speculative decoding:**
+  - **DSpark** parallel block-diffusion drafter (`dflash` / Markov RNN head) with batched
+    `M`-token verification, static-grid MoE expert deduplication, and exact conv-state rollback.
+  - **MTP** (Multi-Token Prediction) speculative decoding with batched verification.
+- **Drop-in local HTTP server:** Single binary serving both OpenAI `/v1/chat/completions`
+  and Anthropic `/v1/messages` with SSE streaming, sampling (`temperature`, `top_p`, `top_k`,
+  `min_p`), per-request state reset, disconnect cancellation, and automatic architecture
+  detection (`inkling2_loop`, `qwen35`).
+- **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
+  fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
+
+## Quick Start
+
+### Build
 
 ```bash
-# Build release binary
 cargo build --release --bin lunatic-local
+```
 
-# Build sidecar relayout cache (faithful weight relayout, run once per GGUF)
-./target/release/lunatic-local sidecar build models/<model>.gguf
+### Serve a model
 
-# Serve (/v1/chat/completions + /v1/messages with SSE streaming)
+```bash
+# First run automatically builds the faithful .qsc sidecar cache if missing
 ./target/release/lunatic-local serve models/Inkling-2-Mini-UD-IQ4_XS.gguf \
-  --draft models/dspark-Inkling-2-Mini-Q8_0.gguf --port 8080 --ctx 2048
+  --draft models/dspark-Inkling-2-Mini-Q8_0.gguf \
+  --port 8080 --ctx 2048
 ```
 
-## Test machine / stack
-
-| | |
-|---|---|
-| CPU | Core Ultra X7 358H (16 cores, no SMT) |
-| GPU | Arc B390 iGPU (Panther Lake, Xe3) — `uma: 1`, `fp16`/`bf16`, `KHR_coopmat` |
-| RAM | 30 GiB shared with GPU (iGPU, no dedicated VRAM) |
-| GPU addressable | **~15.4 GB** (`ttm.pages_limit` = 4047454 pages) |
-| OS | Omarchy 4.5.0, kernel 7.2.15, Mesa 26.2.5 |
-| Upstream baseline | `llama.cpp` Vulkan backend (`b94959a` / `779b413`) |
-
-## Workspace layout
-
-```
-crates/                 lunatic-local Rust workspace (gguf, quant, sidecar, vk, kernels, model, tokenizer, serve, cli)
-llama.cpp/              clean upstream baseline source (master)
-build-vulkan/           built llama.cpp baseline binaries
-models/                 GGUF weights + faithful .qsc sidecar caches
-run.sh                  launch llama.cpp reference server
-bench.sh                reproduce llama.cpp baseline matrix
-```
-
-Rebuild `llama.cpp` baseline:
+### Query the server
 
 ```bash
-cmake -S llama.cpp -B build-vulkan -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_VULKAN=ON -DLLAMA_CURL=OFF \
-  -DVulkan_INCLUDE_DIR=$PWD/deps-vulkan-headers/include \
-  -DSPIRV-Headers_DIR=$PWD/deps-spirv/share/cmake/SPIRV-Headers
-cmake --build build-vulkan --target llama-bench llama-cli llama-server -j 16
+# OpenAI-compatible /v1/chat/completions
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local","messages":[{"role":"user","content":"Write a one-line Python factorial function."}],"max_tokens":128,"temperature":0.0}'
+
+# Anthropic-compatible /v1/messages (streaming SSE)
+curl -sN http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local","messages":[{"role":"user","content":"Explain TLS handshakes briefly."}],"max_tokens":128,"temperature":0.0,"stream":true}'
 ```
 
-## Benchmark results
+### CLI commands
 
-All runs: Vulkan backend, `-ngl 99`, `-fa 1`, `-t 8`, page cache warmed.
+```
+lunatic-local sidecar build <model.gguf> [--align N]
+lunatic-local info <model.gguf> [--ctx N] [--slots N]
+lunatic-local bench <model.gguf> [--iters N]
+lunatic-local serve <model.gguf> [--draft <dspark.gguf>] [--n-draft N] [--port N] [--ctx N]
+```
 
-| Configuration | pp512 (t/s) | tg128 (t/s) |
+## Benchmarks (Intel Panther Lake — Arc B390 iGPU)
+
+Measured on Core Ultra X7 358H / Arc B390 iGPU (30 GiB unified RAM, ~15.4 GiB GTT addressable,
+102 GB/s measured streaming ceiling, Mesa 26.2.5, kernel 7.2.15) against clean upstream
+`llama.cpp` Vulkan baselines (`-ngl 99 -fa 1`).
+
+### Inkling 2 Mini (`UD-IQ4_XS`, 26.1B MoE, `inkling2_loop`, 3.77 GB active/tok)
+
+| Engine / mode | `pp512` (t/s) | `tg128` (t/s) | ms/tok (`tg`) | Notes |
+|---|---:|---:|---:|---|
+| **`lunatic-local` + DSpark (`n_draft=3`, `M=4`)** | **52.54** | **36.82** | **27.16 ms** | **+89.5%** vs `llama.cpp` DSpark, **+126%** vs plain; 80.2% accept (3.41 tok/round), 14.82 GiB GPU |
+| **`lunatic-local` + DSpark (`n_draft=2`, `M=3`)** | 44.5 | **34.14** | **29.29 ms** | 86.2% accept (2.72 tok/round), 14.81 GiB GPU |
+| **`lunatic-local` plain (`M=1`)** | **52.54** | **23.34** | **42.85 ms** | **+43.5%** vs `llama.cpp` plain; 1,316 dispatches/tok, 86% of 102 GB/s ceiling, 14.43 GiB GPU |
+| `llama.cpp` `779b413` Vulkan + DSpark (`-np 1`, `n_max=3`) | 34.2 (short chat) | 19.43 | 51.47 ms | 70.5% accept (3.10 tok/round) |
+| `llama.cpp` `779b413` Vulkan plain (`-ngl 99 -fa 1`) | **259.50** | 16.27 | 61.50 ms | 10,468 nodes/tok, 15.25 GiB GPU |
+| `llama.cpp` CPU (`-ngl 0 -t 16`) | 46.72 | 7.57 | 132.1 ms | |
+| *Arc B390 single-token DRAM ceiling (102 GB/s)* | — | *27.1* | *36.9 ms* | *DSpark pushes 36% past the single-token wall* |
+
+### Qwen3.8-27B (`UD-IQ4_XS`, 27.3B dense/GDN hybrid, `qwen35`, 13.36 GiB active/tok)
+
+| Engine / mode | `tg` (t/s) | vs `llama.cpp` |
 |---|---:|---:|
-| CPU only (`-ngl 0 -t 16`) | 201.0 | 4.01 |
-| Vulkan, no MTP | **283.7** | **5.88** |
-| Vulkan + MTP speculative, 256-token gen | — | **9.56** |
-| Vulkan + MTP speculative, 512-token gen | — | 8.33 |
+| **`lunatic-local` + MTP (`B=3`)** | **11.2 avg / 13.06 peak** | **+17% avg / +37% peak** vs `llama.cpp` MTP |
+| **`lunatic-local` plain** | **6.89** | **+17.2%** vs `llama.cpp` plain |
+| `llama.cpp` `b94959a` Vulkan + MTP (`n_max=3`) | 9.56 | baseline |
+| `llama.cpp` `b94959a` Vulkan plain (`-ngl 99 -fa 1`) | 5.88 | baseline |
 
-- **Vulkan over CPU:** 1.4× prompt, 1.5× generation.
-- **MTP speculative decoding:** 1.45–1.6× generation (draft acceptance 0.62–0.66,
-  mean accepted run 2.85–2.97 tokens). This is the single biggest win.
+## Accuracy Validation
 
-### Prompt processing vs ubatch
+Validated against clean upstream `llama.cpp` (`779b413` / `b94959a`) and CPU F32 reference oracles:
 
-| `-ub` | pp512 (t/s) |
-|---|---:|
-| 256 | 240.4 |
-| 512 | 277.8 |
-| 1024 | 279.8 |
-| 2048 | 282.5 |
+- **Short greedy fixtures:** 24/24 bit-identical tokens on Inkling 2 Mini (both plain and DSpark)
+  and 24/24 bit-identical tokens on Qwen3.8-27B.
+- **Long-horizon lossless DSpark parity (5 realistic prompts, ~500 tokens):** 5/5 prompts
+  (1,603/1,603 characters) bit-identical between `lunatic-local` plain and DSpark across ~150
+  verify/rollback rounds; 4/5 prompts 100% bit-identical to upstream `llama.cpp` (5th diverges
+  after 136 identical chars on a near-tie phrasing choice).
+- **Perplexity & SWA ring-wrap (`pos = 0..1400`, crossing `pos = 1024` SWA + `tau` boundary):**
+  - `lunatic-local` PPL: **`3.5164`** overall (`3.6214` for `pos < 1024`, `3.2450` for `pos >= 1024`)
+    vs upstream `llama.cpp` `3.4534 ± 0.2285` (~0.018 nats/tok, expected int8-activation dp4a floor).
+  - Top-5 logprobs at `pos = 511`: 5/5 exact token rank match (`Δlogp = 0.0001` on top-1).
+  - Top-5 logprobs at `pos = 1399` (post-SWA wrap): top-3 exact token rank match (`Δlogp = 0.03–0.09`).
 
-`pp4096` = 263.1 t/s, so prompt throughput is essentially flat ~260–283 t/s.
+## Workspace Structure
 
-### MTP draft depth (`--spec-draft-n-max`)
+```
+crates/
+  gguf/       Zero-copy GGUF parser and metadata/tensor reader
+  quant/      De/quantization tables, dp4a reference GEMV, canonical layouts
+  sidecar/    Aligned .qsc weight-relayout cache builder & mmap loader
+  vk/         Vulkan device/buffer/pipeline cache, pre-recorded command buffers, GLSL shaders
+  kernels/    SPIR-V build script, kernel wrappers, GPU-vs-CPU parity tests
+  model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen35, dspark)
+  tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
+  serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, SSE streaming)
+  cli/        `lunatic-local` CLI binary + benchmark/profiling tools
+```
 
-| n-max | tg (t/s), 256-token gen |
-|---|---:|
-| 2 | 9.11 |
-| **3 (default)** | **9.56** |
-| 4 | 8.63 |
-| 6 | 7.21 |
-
-### Things that did NOT help
-
-| Change | Result |
-|---|---|
-| `-t 4 / 8 / 16` | 5.80 / 5.48 / 5.80 tg — threads are irrelevant, it's GPU-bound |
-| `-lm none` | 267 pp / 5.78 tg (worse) |
-| `-lm mlock` | 283 pp / 4.72 tg (worse tg) |
-| `--no-host 1` | 177 pp / 3.81 tg (much worse) |
-| `-fa 0` | 172 pp / 5.15 tg (worse) |
-| `--spec-draft-n-min 2` | 9.29 tg (≈ default) |
-
-## Why ~5.9 t/s is near the ceiling
-
-Each generated token streams the whole 13.36 GiB of weights:
-
-    13.36 GiB × 5.88 /s ≈ 82 GB/s effective
-
-A multithreaded streaming-read test on this machine tops out at **105 GB/s**
-(16 threads). So plain decode is already at ~78 % of achievable memory
-bandwidth — there is no big win left in the non-speculative path. The gain has
-to come from emitting more tokens per weight pass, which is exactly what MTP
-does.
-
-## Recommended configuration
+## Development & Testing
 
 ```bash
-./run.sh                 # ctx 8192, port 8080, MTP enabled
-CTX=32768 ./run.sh       # max usable context
+# Unit & synthetic GPU kernel tests (no large model files required)
+cargo test --workspace
+
+# GPU-vs-CPU kernel parity tests (synthetic tensors, runs on local Vulkan GPU)
+cargo test --release -p kernels --test inkling_ops -- --nocapture
+
+# Hardware model parity gates (require GGUF + .qsc sidecar in models/)
+cargo test --release -p model --test inkling_gpu -- --ignored --nocapture --test-threads=1
+cargo test --release -p model --test dspark_gpu  -- --ignored --nocapture --test-threads=1
+cargo test --release -p model --test gpu_decode gpu_graph_reproduces_llama_fixtures -- --ignored --nocapture
+
+# Benchmarks & perplexity evaluation
+cargo build --release --bin perf_inkling
+./target/release/perf_inkling --iters 128
+./target/release/perf_inkling --draft models/dspark-Inkling-2-Mini-Q8_0.gguf --n-draft 3 --iters 128
+./target/release/perf_inkling --ppl README.md --draft models/dspark-Inkling-2-Mini-Q8_0.gguf
 ```
 
-Equivalent to:
+### Upstream `llama.cpp` baseline
 
-```bash
-./build-vulkan/bin/llama-server \
-  -m models/Qwen3.8-27B-UD-IQ4_XS.gguf \
-  -ngl 99 -fa 1 -t 8 -ub 1024 -c 8192 \
-  --spec-type draft-mtp --spec-draft-n-max 3
-```
-
-## Gotchas found along the way
-
-1. **Page cache is load-bearing.** The GGUF is mmap'd and read by the iGPU. If
-   its 14.3 GB get evicted, `pp512` falls from 284 to 185 t/s. With only 30 GiB
-   of RAM this happens after a few large-context runs. `bench.sh` warms the file
-   (`cat model > /dev/null`) before measuring. Close memory-hungry apps too.
-2. **Max full-offload context is 32768.** The model is 14.3 GB against a ~15.4 GB
-   GTT limit, leaving little for KV + compute buffers. `-c 49152` and `-c 65536`
-   fail with `failed to fit params to free device memory`. For longer context,
-   either drop `-ngl` below 99 (partial offload) or use a smaller quant.
-3. **Flash Attention gets silently disabled on this model** when the context is
-   large enough: `resolve_fused_ops: Flash Attention over K/V rows not supported,
-   set to disabled`. It is a hybrid SSM/attention model and some K/V work is
-   pinned to CPU. Impact is small for this model (FA off: 5.15 vs 5.88 tg).
-4. **The MTP tensors (`blk.64.nextn.*`) are "unused"** warnings unless
-   `--spec-type draft-mtp` is set. Harmless, but it means the head is dead weight
-   until you enable MTP.
-5. `-fa` and `-no-cnv` flag names changed in this build — use `-fa 1` / `-fa 0`.
-
-## Raw llama-bench reference
-
-```
-qwen35 27B IQ4_XS - 4.25 bpw | 13.36 GiB | 27.32 B | Vulkan | 99 | fa 1
-  pp512   283.67 ± 0.45 t/s
-  tg128     5.88 ± 0.02 t/s
-```
-
-## Inkling 2 Mini (`UD-IQ4_XS`) — upstream `llama.cpp` baseline
-
-Model: `unsloth/Inkling-2-Mini-GGUF` (`Inkling-2-Mini-UD-IQ4_XS.gguf`, 15.73 GB, 26.07 B total,
-`inkling2_loop`: 24 physical layers with layers 6–17 looped 3× → 48 logical layer visits/token,
-128 experts / 8 active, 40 NVFP4 expert tensors with per-expert F32 `.scale`, hybrid SWA-1024 +
-full attention with relative-position bias & sink logits, causal short conv, depth-attention
-residuals, loop controllers, SiTU activation).
-
-- **Active bytes / token:** **3.766 GB** (46.1% MoE, 36.2% attn, 10.1% lm_head, 6.0% loop ctrl, 1.6% other)
-  → **27.1 tok/s theoretical decode ceiling** at Arc B390's measured 102 GB/s ceiling (36.9 ms/tok).
-- **Upstream `llama.cpp`:** `779b413` (2026-11-30, includes PR #29791 fixing the 90-split NVFP4
-  scaled-matmul CPU fallback that previously capped Vulkan at 8.80 tok/s / 35.85 pp512).
-- **Placement @ ctx 2048:** 14,524 MiB weights on `Vulkan0` + 469 MiB `token_embd` on `Vulkan_Host`
-  + 304 MiB KV + 3.7 MiB conv state + 788 MiB compute ≈ 16.1 GiB total; `10,468` nodes/tok, `2` splits.
-- **Thermal caveat:** package heats from `43.8 °C → 73.8 °C` over 5 bench runs (throttles to ~10.8 tok/s
-  if run hot immediately after a build). Numbers below measured after cooldown (`43.8 °C`), page cache warmed.
-
-| Backend / config | pp512 (t/s) | tg128 (t/s) | ms / tok (tg) |
-|---|---:|---:|---:|
-| **`lunatic-local` + DSpark `n_draft=3` (batched `M=4` verify + MoE dedup)** | **52.54** (`M=4`) | **36.82** (**+89.5%** vs `llama.cpp` DSpark, **+126%** vs plain!) | **27.16 ms** |
-| **`lunatic-local` + DSpark `n_draft=2` (batched `M=3` verify)** | 44.5 (`M=3`) | **34.14** (`86.2%` accept, 2.72 tok/round) | **29.29 ms** |
-| **`lunatic-local` plain (custom Rust + Vulkan, `crates/*`)** | **52.54** (`M=4`) | **23.34** (+43.5% vs `llama.cpp` plain) | **42.85 ms** |
-| `llama.cpp` `779b413` Vulkan + DSpark (`-np 1`, `n_max=3`, 70.5% accept) | 34.2 (short chat) | 19.43 (3.10 tok/round) | 51.47 ms |
-| `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 1 -t 8`) | **259.50 ± 19.94** | 16.27 ± 0.07 | 61.50 ms |
-| `llama.cpp` `779b413` Vulkan (`-ngl 99 -fa 0 -t 8`) | 246.16 ± 0.44 | 16.19 ± 0.01 | 61.80 ms |
-| `llama.cpp` `918fe46` Vulkan before #29791 (90 splits) | 35.85 ± 0.46 | 8.80 ± 0.08 | 113.6 ms |
-| `llama.cpp` CPU (`-ngl 0 -t 16`) | 46.72 | 7.57 | 132.1 ms |
-| **Arc B390 single-token bandwidth ceiling (102 GB/s)** | ~400+ | **27.1** | **36.9 ms** |
-
-**`lunatic-local` Inkling 2 Mini implementation highlights:**
-- **DSpark speculative decoding (`models/dspark-Inkling-2-Mini-Q8_0.gguf`, 36.82 tok/s):** 3-layer Q8_0 block-diffusion drafter + per-layer `ctx_mix` KV injection tapping Inkling logical visits `[5, 23, 41, 48]` + fused BF16 Markov RNN head (`markov_w2` + bias + base logits + 256-WG argmax in one streaming pass, `markov_w1` pinned in host RAM, borrowing target `token_embd` and `output.weight`). Fits in **14.82 GiB GPU** (`< 15.4 GiB` GTT limit); `10.7 ms/round` draft + `0.48 ms/round` inject + `82.3 ms/round` batched `M=4` verify with static-grid `OP_ROUTER_DEDUP` MoE expert deduplication and 36 µs per-slot `conv_state` rollback (`80.2%` accept / `3.41` tok/round on Python binary-search chat prompt).
-- **1,316 dispatches/token** (down from 1,692; vs `llama.cpp`'s 10,468 nodes), **14.43 GiB GPU footprint** plain (+ 469 MiB pinned host `token_embd`), **0.01 ms/tok CPU overhead** (pre-recorded static `VkCommandBuffer` + GPU frame buffer + `Gpu::pipe_cache` pipeline dedup/skip). Paired warm `tg128` A-B-A-B: `45.52 ms/tok (21.97 tok/s)` vs prior 1,692-dispatch build `46.44 ms/tok (21.53 tok/s)`; cool `40.8 °C`: **42.85 ms/tok (23.34 tok/s, 86% of the 27.1 tok/s DRAM ceiling)**.
-- **`dp4a` everywhere (98% of 102 GB/s ceiling across all 3.53 GB/tok quantized weights)**: `gemv_q8` (100 GB/s, spec-const `M`), `gemv_nvfp4_id` (96–97 GB/s, scalar-register `M<=4` deduplicated expert GEMM, paired E2M1 LDS unpack + inline `ue4m3` + folded `.scale` + folded routing weight), `gemv_kq` (`lm_head` 100 GB/s, contiguous `M`), `gemv_id_misc` (5 non-NVFP4 expert formats).
-- **Fused Inkling-2 ops (spec-constant specialized per op in `ink_ops` / `ink_attn` / `dspark_ops`)**: scalar-register `DEPTH_MIX` fused with `DEPTH_MIX_NORM_Q` and `OP_LOOP_PRE` (zero Mesa scratch spills), `ink_kv_prep` (16-WG K/V conv + K clip + V norm + f16 KV append + `M`-step rollback snapshots in 1 dispatch), `ink_attn` (`uvec2` contiguous f16 KV + on-the-fly relative-position bias + zero-sink online softmax + fused `sigmoid(gate)*out` Q8 epilogue), 32-lane butterfly top-8 router + static-grid `OP_ROUTER_DEDUP`, fused SiTU+Q8 quant, 2-stage 64-WG argmax.
-- **Accuracy:** 24/24 exact greedy parity on short fixtures, 5/5 (1,603/1,603 chars) lossless DSpark vs plain parity, 4/5 bit-identical long-horizon chat matches vs upstream `llama.cpp`, and PPL `3.5164` vs `llama.cpp` `3.4534 ± 0.2285` across `pos = 0..1400` (verified past `pos = 1024` SWA ring wrap + `tau(pos)`).
-- **Serve:** `./target/release/lunatic-local serve models/Inkling-2-Mini-UD-IQ4_XS.gguf --draft models/dspark-Inkling-2-Mini-Q8_0.gguf --port 8080 --ctx 2048` (auto-detects model architecture, serves `/v1/chat/completions` + `/v1/messages` with SSE streaming).
-
-## Engine architecture (`crates/`)
-
-`lunatic-local` is a from-scratch Rust + Vulkan inference engine built to saturate
-device memory bandwidth on decode (`100–103.5 GB/s`, 97–100% of the measured streaming
-ceiling) with faithful sidecar weight relayout, dp4a quantized GEMVs, fused transformer
-kernels, pre-recorded command buffers, and native speculative decoding (MTP and DSpark).
+`llama.cpp/` is kept as an unmodified upstream checkout solely for benchmarking and parity
+verification (`build-vulkan/bin/llama-{bench,server,perplexity}`). Note that on thermally
+constrained laptops (e.g., 35 W PL1), sustained back-to-back runs will heat the package and
+throttle clocks; let the device cool before collecting comparison benchmarks.
