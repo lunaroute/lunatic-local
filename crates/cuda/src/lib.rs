@@ -1,0 +1,14 @@
+//! Native `sm_120a` Blackwell CUDA backend & HuggingFace safetensors loader for `lunatic-local`.
+
+include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
+
+pub mod config;
+pub mod safetensors;
+pub mod toy_ckpt;
+
+#[cfg(feature = "cuda")]
+pub mod cublas;
+#[cfg(feature = "cuda")]
+pub mod params;
+#[cfg(feature = "cuda")]
+pub mod runtime;

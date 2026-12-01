@@ -1,0 +1,22 @@
+[package]
+name = "cuda"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+cuda = ["dep:cudarc"]
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+cudarc = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

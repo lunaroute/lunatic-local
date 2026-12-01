@@ -1,0 +1,621 @@
+//! Lean CUDA driver, memory, stream, module, ELF cubin registry, and CUDA Graph wrappers.
+
+use crate::params::KernelArgs;
+use crate::{BUILD_SM, CUBINS, CUBINS_EXTRA, EXTRA_SM};
+use anyhow::{anyhow, bail, Result};
+use cudarc::driver::sys;
+use std::collections::HashMap;
+use std::ffi::{c_void, CStr, CString};
+use std::marker::PhantomData;
+use std::sync::{Arc, OnceLock};
+
+#[inline]
+pub fn check(r: sys::CUresult, what: &str) -> Result<()> {
+    if r == sys::CUresult::CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(anyhow!("{what}: {r:?}"))
+    }
+}
+
+static INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+
+pub fn init() -> Result<()> {
+    let res = INIT.get_or_init(|| {
+        if !unsafe { sys::is_culib_present() } {
+            return Err("libcuda.so.1 not found".into());
+        }
+        check(unsafe { sys::cuInit(0) }, "cuInit").map_err(|e| e.to_string())
+    });
+    res.clone().map_err(|e| anyhow!("{e}"))
+}
+
+pub(crate) struct CtxGuard(());
+impl CtxGuard {
+    pub(crate) fn push(ctx: sys::CUcontext) -> Result<Self> {
+        check(unsafe { sys::cuCtxPushCurrent_v2(ctx) }, "cuCtxPushCurrent_v2")?;
+        Ok(Self(()))
+    }
+}
+impl Drop for CtxGuard {
+    fn drop(&mut self) {
+        let mut popped: sys::CUcontext = std::ptr::null_mut();
+        let _ = unsafe { sys::cuCtxPopCurrent_v2(&mut popped) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sm {
+    Sm100a,
+    Sm103a,
+    Sm120a,
+    Other(u32),
+}
+
+impl Sm {
+    pub fn from_cc(cc: (i32, i32)) -> Self {
+        match cc {
+            (10, 0) => Self::Sm100a,
+            (10, 3) => Self::Sm103a,
+            (12, 0) => Self::Sm120a,
+            (a, b) => Self::Other((a.max(0) * 10 + b.max(0)) as u32),
+        }
+    }
+
+    pub fn arch_name(&self) -> String {
+        match self {
+            Self::Sm100a => "sm_100a".into(),
+            Self::Sm103a => "sm_103a".into(),
+            Self::Sm120a => "sm_120a".into(),
+            Self::Other(n) => format!("sm_{n}"),
+        }
+    }
+
+    pub fn has_clusters(&self) -> bool {
+        match self {
+            Self::Sm100a | Self::Sm103a | Self::Sm120a => true,
+            Self::Other(n) => *n >= 90,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Device {
+    ordinal: usize,
+    raw: sys::CUdevice,
+}
+
+impl Device {
+    pub fn get(ordinal: usize) -> Result<Self> {
+        init()?;
+        let mut count = 0i32;
+        check(unsafe { sys::cuDeviceGetCount(&mut count) }, "cuDeviceGetCount")?;
+        if ordinal >= count.max(0) as usize {
+            bail!("CUDA device ordinal {ordinal} out of range (count {count})");
+        }
+        let mut raw: sys::CUdevice = 0;
+        check(unsafe { sys::cuDeviceGet(&mut raw, ordinal as i32) }, "cuDeviceGet")?;
+        Ok(Self { ordinal, raw })
+    }
+
+    pub fn name(&self) -> Result<String> {
+        let mut buf = [0 as std::ffi::c_char; 256];
+        check(unsafe { sys::cuDeviceGetName(buf.as_mut_ptr(), 256, self.raw) }, "cuDeviceGetName")?;
+        buf[255] = 0;
+        Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+    }
+
+    fn attr(&self, a: sys::CUdevice_attribute) -> Result<i32> {
+        let mut v = 0i32;
+        check(unsafe { sys::cuDeviceGetAttribute(&mut v, a, self.raw) }, "cuDeviceGetAttribute")?;
+        Ok(v)
+    }
+
+    pub fn compute_capability(&self) -> Result<(i32, i32)> {
+        use sys::CUdevice_attribute::*;
+        Ok((
+            self.attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
+            self.attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
+        ))
+    }
+
+    pub fn sm_count(&self) -> Result<i32> {
+        self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    }
+}
+
+struct CtxInner {
+    raw: sys::CUcontext,
+    dev: Device,
+}
+unsafe impl Send for CtxInner {}
+unsafe impl Sync for CtxInner {}
+impl Drop for CtxInner {
+    fn drop(&mut self) {
+        let _ = unsafe { sys::cuDevicePrimaryCtxRelease_v2(self.dev.raw) };
+    }
+}
+
+#[derive(Clone)]
+pub struct Context {
+    inner: Arc<CtxInner>,
+}
+
+impl Context {
+    pub fn primary(dev: &Device) -> Result<Self> {
+        let mut raw: sys::CUcontext = std::ptr::null_mut();
+        check(unsafe { sys::cuDevicePrimaryCtxRetain(&mut raw, dev.raw) }, "cuDevicePrimaryCtxRetain")?;
+        check(unsafe { sys::cuCtxSetCurrent(raw) }, "cuCtxSetCurrent")?;
+        Ok(Self { inner: Arc::new(CtxInner { raw, dev: *dev }) })
+    }
+
+    pub fn bind(&self) -> Result<()> {
+        check(unsafe { sys::cuCtxSetCurrent(self.inner.raw) }, "cuCtxSetCurrent")
+    }
+
+    pub fn raw(&self) -> sys::CUcontext {
+        self.inner.raw
+    }
+
+    pub fn device(&self) -> Device {
+        self.inner.dev
+    }
+
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        let _g = CtxGuard::push(self.inner.raw)?;
+        let (mut free, mut total) = (0usize, 0usize);
+        check(unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) }, "cuMemGetInfo_v2")?;
+        Ok((free, total))
+    }
+}
+
+pub struct Stream {
+    raw: sys::CUstream,
+    ctx: Context,
+}
+unsafe impl Send for Stream {}
+unsafe impl Sync for Stream {}
+
+impl Stream {
+    pub fn new(ctx: &Context, priority: i32) -> Result<Self> {
+        let _g = CtxGuard::push(ctx.raw())?;
+        let (mut least, mut greatest) = (0i32, 0i32);
+        check(unsafe { sys::cuCtxGetStreamPriorityRange(&mut least, &mut greatest) }, "cuCtxGetStreamPriorityRange")?;
+        let p = priority.clamp(greatest.min(least), least.max(greatest));
+        let mut raw: sys::CUstream = std::ptr::null_mut();
+        check(
+            unsafe { sys::cuStreamCreateWithPriority(&mut raw, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32, p) },
+            "cuStreamCreateWithPriority",
+        )?;
+        Ok(Self { raw, ctx: ctx.clone() })
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuStreamSynchronize(self.raw) }, "cuStreamSynchronize")
+    }
+
+    pub fn context(&self) -> &Context {
+        &self.ctx
+    }
+
+    pub fn raw(&self) -> sys::CUstream {
+        self.raw
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+            let _ = unsafe { sys::cuStreamDestroy_v2(self.raw) };
+        }
+    }
+}
+
+pub struct DeviceBuffer {
+    ptr: u64,
+    len: usize,
+    ctx: Context,
+}
+unsafe impl Send for DeviceBuffer {}
+unsafe impl Sync for DeviceBuffer {}
+
+impl DeviceBuffer {
+    pub fn alloc(ctx: &Context, bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Ok(Self { ptr: 0, len: 0, ctx: ctx.clone() });
+        }
+        let _g = CtxGuard::push(ctx.raw())?;
+        let mut ptr: sys::CUdeviceptr = 0;
+        check(unsafe { sys::cuMemAlloc_v2(&mut ptr, bytes) }, "cuMemAlloc_v2")?;
+        Ok(Self { ptr, len: bytes, ctx: ctx.clone() })
+    }
+
+    pub fn ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn zero(&self) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuMemsetD8_v2(self.ptr, 0, self.len) }, "cuMemsetD8_v2")?;
+        check(unsafe { sys::cuStreamSynchronize(std::ptr::null_mut()) }, "cuStreamSynchronize")
+    }
+
+    pub fn zero_async(&self, stream: &Stream) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuMemsetD8Async(self.ptr, 0, self.len, stream.raw()) }, "cuMemsetD8Async")
+    }
+
+    pub fn write(&self, off: usize, src: &[u8]) -> Result<()> {
+        if off.checked_add(src.len()).is_none_or(|e| e > self.len) {
+            bail!("DeviceBuffer::write {off}+{} > {}", src.len(), self.len);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuMemcpyHtoD_v2(self.ptr + off as u64, src.as_ptr() as *const c_void, src.len()) }, "cuMemcpyHtoD_v2")?;
+        check(unsafe { sys::cuStreamSynchronize(std::ptr::null_mut()) }, "cuStreamSynchronize")
+    }
+
+    pub fn write_async(&self, off: usize, src: &[u8], stream: &Stream) -> Result<()> {
+        if off.checked_add(src.len()).is_none_or(|e| e > self.len) {
+            bail!("DeviceBuffer::write_async {off}+{} > {}", src.len(), self.len);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(
+            unsafe { sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src.as_ptr() as *const c_void, src.len(), stream.raw()) },
+            "cuMemcpyHtoDAsync_v2",
+        )
+    }
+
+    pub fn read(&self, off: usize, dst: &mut [u8]) -> Result<()> {
+        if off.checked_add(dst.len()).is_none_or(|e| e > self.len) {
+            bail!("DeviceBuffer::read {off}+{} > {}", dst.len(), self.len);
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, self.ptr + off as u64, dst.len()) }, "cuMemcpyDtoH_v2")
+    }
+}
+
+impl Drop for DeviceBuffer {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+                let _ = unsafe { sys::cuCtxSynchronize() };
+                let _ = unsafe { sys::cuMemFree_v2(self.ptr) };
+            }
+        }
+    }
+}
+
+pub fn copy_dtod_async(dst: u64, src: u64, bytes: usize, stream: &Stream) -> Result<()> {
+    if bytes == 0 || dst == src {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    check(unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, stream.raw()) }, "cuMemcpyDtoDAsync_v2")
+}
+
+struct ModInner {
+    raw: sys::CUmodule,
+    ctx: Context,
+}
+unsafe impl Send for ModInner {}
+unsafe impl Sync for ModInner {}
+impl Drop for ModInner {
+    fn drop(&mut self) {
+        if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+            let _ = unsafe { sys::cuModuleUnload(self.raw) };
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Module {
+    inner: Arc<ModInner>,
+}
+
+impl Module {
+    pub fn from_cubin(ctx: &Context, image: &[u8]) -> Result<Self> {
+        if image.is_empty() {
+            bail!("empty cubin image");
+        }
+        let mut aligned = vec![0u64; image.len().div_ceil(8) + 1];
+        unsafe { std::ptr::copy_nonoverlapping(image.as_ptr(), aligned.as_mut_ptr() as *mut u8, image.len()) };
+        let _g = CtxGuard::push(ctx.raw())?;
+        let mut raw: sys::CUmodule = std::ptr::null_mut();
+        check(unsafe { sys::cuModuleLoadData(&mut raw, aligned.as_ptr() as *const c_void) }, "cuModuleLoadData")?;
+        Ok(Self { inner: Arc::new(ModInner { raw, ctx: ctx.clone() }) })
+    }
+
+    pub fn function(&self, name: &str) -> Result<Function> {
+        let cname = CString::new(name)?;
+        let _g = CtxGuard::push(self.inner.ctx.raw())?;
+        let mut raw: sys::CUfunction = std::ptr::null_mut();
+        check(unsafe { sys::cuModuleGetFunction(&mut raw, self.inner.raw, cname.as_ptr()) }, name)?;
+        Ok(Function { raw, _mod: self.inner.clone() })
+    }
+}
+
+#[derive(Clone)]
+pub struct Function {
+    raw: sys::CUfunction,
+    _mod: Arc<ModInner>,
+}
+unsafe impl Send for Function {}
+unsafe impl Sync for Function {}
+
+impl Function {
+    pub fn allow_nonportable_cluster(&self) -> Result<()> {
+        let _g = CtxGuard::push(self._mod.ctx.raw())?;
+        check(
+            unsafe {
+                sys::cuFuncSetAttribute(
+                    self.raw,
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+                    1,
+                )
+            },
+            "CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED",
+        )
+    }
+
+    pub fn set_max_dyn_smem(&self, bytes: u32) -> Result<()> {
+        let _g = CtxGuard::push(self._mod.ctx.raw())?;
+        check(
+            unsafe {
+                sys::cuFuncSetAttribute(
+                    self.raw,
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    bytes as i32,
+                )
+            },
+            "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES",
+        )
+    }
+}
+
+pub struct LaunchConfig<'a> {
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub cluster: Option<[u32; 3]>,
+    pub smem: u32,
+    pub pdl: bool,
+    pub stream: &'a Stream,
+}
+
+impl<'a> LaunchConfig<'a> {
+    pub fn new(grid: [u32; 3], block: [u32; 3], stream: &'a Stream) -> Self {
+        Self { grid, block, cluster: None, smem: 0, pdl: false, stream }
+    }
+}
+
+fn kernel_names_from_elf(image: &[u8]) -> Result<Vec<String>> {
+    if image.len() < 0x40 || image[..4] != [0x7f, b'E', b'L', b'F'] || image[4] != 2 || image[5] != 1 {
+        bail!("invalid ELF64 LE cubin");
+    }
+    let u16_at = |o: usize| u16::from_le_bytes(image[o..o + 2].try_into().unwrap()) as usize;
+    let u32_at = |o: usize| u32::from_le_bytes(image[o..o + 4].try_into().unwrap()) as usize;
+    let u64_at = |o: usize| u64::from_le_bytes(image[o..o + 8].try_into().unwrap()) as usize;
+    let shoff = u64_at(0x28);
+    let shentsize = u16_at(0x3A);
+    let shnum = u16_at(0x3C);
+    let shstrndx = u16_at(0x3E);
+    let hdr = |i: usize| shoff + i * shentsize;
+    let str_off = u64_at(hdr(shstrndx) + 0x18);
+    let str_size = u64_at(hdr(shstrndx) + 0x20);
+    let strtab = &image[str_off..str_off + str_size];
+    let mut names = Vec::new();
+    for i in 0..shnum {
+        let noff = u32_at(hdr(i));
+        let rest = &strtab[noff..];
+        let len = rest.iter().position(|&c| c == 0).unwrap_or(0);
+        let s = std::str::from_utf8(&rest[..len])?;
+        if let Some(k) = s.strip_prefix(".text.") {
+            if !k.is_empty() {
+                names.push(k.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
+pub struct Kernels {
+    ctx: Context,
+    pub sm: Sm,
+    _modules: Vec<Module>,
+    funcs: HashMap<String, Function>,
+}
+
+impl Kernels {
+    /// Automatically selects `CUBINS` (`BUILD_SM`, e.g. `sm_120a`) or `CUBINS_EXTRA` (`EXTRA_SM`, e.g. `sm_75`).
+    pub fn load_auto(ctx: &Context, sm: Sm) -> Result<Self> {
+        let arch = sm.arch_name();
+        let table = if BUILD_SM == arch {
+            CUBINS
+        } else if EXTRA_SM == arch && !CUBINS_EXTRA.is_empty() {
+            CUBINS_EXTRA
+        } else {
+            bail!(
+                "no embedded cubins for device {arch} (BUILD_SM={BUILD_SM:?}, EXTRA_SM={EXTRA_SM:?}); rebuild with CUDA_SM={arch} or CUDA_EXTRA_ARCH={arch}"
+            );
+        };
+        let mut modules = Vec::with_capacity(table.len());
+        let mut funcs = HashMap::new();
+        for &(stem, bytes) in table {
+            let names = kernel_names_from_elf(bytes)?;
+            let m = Module::from_cubin(ctx, bytes).map_err(|e| anyhow!("load cubin {stem}: {e}"))?;
+            for name in names {
+                let f = m.function(&name)?;
+                if sm.has_clusters() {
+                    let _ = f.allow_nonportable_cluster();
+                }
+                funcs.insert(name, f);
+            }
+            modules.push(m);
+        }
+        Ok(Self { ctx: ctx.clone(), sm, _modules: modules, funcs })
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.funcs.contains_key(name)
+    }
+
+    pub fn function(&self, name: &str) -> Result<&Function> {
+        self.funcs.get(name).ok_or_else(|| anyhow!("missing CUDA kernel {name}"))
+    }
+
+    /// # Safety
+    /// Caller guarantees `args` pointers are valid on `self.ctx` for the duration of kernel execution / graph replay.
+    pub unsafe fn launch<A: KernelArgs>(&self, name: &str, cfg: &LaunchConfig, args: &mut A) -> Result<()> {
+        if cfg.grid.contains(&0) || cfg.block.contains(&0) {
+            bail!("zero grid/block dim for {name}: grid={:?} block={:?}", cfg.grid, cfg.block);
+        }
+        let f = self.function(name)?;
+        let mut attrs = Vec::with_capacity(2);
+        if cfg.pdl && self.sm.has_clusters() {
+            let mut a: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
+            a.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+            a.value.programmaticStreamSerializationAllowed = 1;
+            attrs.push(a);
+        }
+        if let Some([x, y, z]) = cfg.cluster {
+            let mut a: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
+            a.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+            a.value.clusterDim = sys::CUlaunchAttributeValue_union__bindgen_ty_1 { x, y, z };
+            attrs.push(a);
+        }
+        let raw_cfg = sys::CUlaunchConfig {
+            gridDimX: cfg.grid[0],
+            gridDimY: cfg.grid[1],
+            gridDimZ: cfg.grid[2],
+            blockDimX: cfg.block[0],
+            blockDimY: cfg.block[1],
+            blockDimZ: cfg.block[2],
+            sharedMemBytes: cfg.smem,
+            hStream: cfg.stream.raw(),
+            attrs: if attrs.is_empty() { std::ptr::null_mut() } else { attrs.as_mut_ptr() },
+            numAttrs: attrs.len() as u32,
+        };
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        let mut params = [args as *mut A as *mut c_void];
+        check(unsafe { sys::cuLaunchKernelEx(&raw_cfg, f.raw, params.as_mut_ptr(), std::ptr::null_mut()) }, name)
+    }
+}
+
+struct GraphRoot(sys::CUgraph);
+unsafe impl Send for GraphRoot {}
+unsafe impl Sync for GraphRoot {}
+impl Drop for GraphRoot {
+    fn drop(&mut self) {
+        let _ = unsafe { sys::cuGraphDestroy(self.0) };
+    }
+}
+
+pub struct Graph {
+    raw: sys::CUgraph,
+    _root: Arc<GraphRoot>,
+    ctx: Context,
+}
+unsafe impl Send for Graph {}
+
+impl Graph {
+    pub fn begin_capture_relaxed(stream: &Stream) -> Result<Capture<'_>> {
+        let _g = CtxGuard::push(stream.context().raw())?;
+        check(
+            unsafe { sys::cuStreamBeginCapture_v2(stream.raw(), sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED) },
+            "cuStreamBeginCapture_v2",
+        )?;
+        Ok(Capture { stream, done: false, _thread: PhantomData })
+    }
+
+    pub fn instantiate(&self, flags: u64) -> Result<GraphExec> {
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        let mut raw: sys::CUgraphExec = std::ptr::null_mut();
+        check(unsafe { sys::cuGraphInstantiateWithFlags(&mut raw, self.raw, flags) }, "cuGraphInstantiateWithFlags")?;
+        Ok(GraphExec { raw, ctx: self.ctx.clone() })
+    }
+}
+
+pub struct Capture<'s> {
+    stream: &'s Stream,
+    done: bool,
+    _thread: PhantomData<*const ()>,
+}
+
+impl Capture<'_> {
+    pub fn end(mut self) -> Result<Graph> {
+        let _g = CtxGuard::push(self.stream.context().raw())?;
+        self.done = true;
+        let mut raw: sys::CUgraph = std::ptr::null_mut();
+        let r = unsafe { sys::cuStreamEndCapture(self.stream.raw(), &mut raw) };
+        if let Err(e) = check(r, "cuStreamEndCapture") {
+            if !raw.is_null() {
+                let _ = unsafe { sys::cuGraphDestroy(raw) };
+            }
+            return Err(e);
+        }
+        Ok(Graph { raw, _root: Arc::new(GraphRoot(raw)), ctx: self.stream.context().clone() })
+    }
+}
+
+impl Drop for Capture<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Ok(_g) = CtxGuard::push(self.stream.context().raw()) {
+                let mut raw: sys::CUgraph = std::ptr::null_mut();
+                if unsafe { sys::cuStreamEndCapture(self.stream.raw(), &mut raw) } == sys::CUresult::CUDA_SUCCESS && !raw.is_null() {
+                    let _ = unsafe { sys::cuGraphDestroy(raw) };
+                }
+            }
+        }
+    }
+}
+
+pub struct GraphExec {
+    raw: sys::CUgraphExec,
+    ctx: Context,
+}
+unsafe impl Send for GraphExec {}
+unsafe impl Sync for GraphExec {}
+
+impl GraphExec {
+    pub fn upload(&self, s: &Stream) -> Result<()> {
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuGraphUpload(self.raw, s.raw()) }, "cuGraphUpload")
+    }
+
+    pub fn launch(&self, s: &Stream) -> Result<()> {
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuGraphLaunch(self.raw, s.raw()) }, "cuGraphLaunch")
+    }
+}
+
+impl Drop for GraphExec {
+    fn drop(&mut self) {
+        if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+            let _ = unsafe { sys::cuGraphExecDestroy(self.raw) };
+        }
+    }
+}

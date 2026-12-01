@@ -1,0 +1,364 @@
+//! Inkling 2 (`inkling2` and `inkling2_loop`) config & `hf_quant_config.json` schema.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::Path;
+
+pub const INKLING2_PAD_TOKEN_ID: u32 = 199_999;
+pub const INKLING2_EOS_TOKEN_ID: u32 = 200_006;
+pub const INKLING2_END_MESSAGE_TOKEN_ID: u32 = 200_010;
+pub const INKLING2_IMAGE_TOKEN_ID: u32 = 200_054;
+
+fn default_true() -> bool {
+    true
+}
+fn default_image_token_id() -> u32 {
+    INKLING2_IMAGE_TOKEN_ID
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Inkling2LoopConfig {
+    pub core_start: usize,
+    pub core_end: usize,
+    pub num_passes: usize,
+    pub gate_rank: usize,
+    #[serde(default)]
+    pub is_varloop: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Inkling2TextConfig {
+    #[serde(default)]
+    pub model_max_length: usize,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub vocab_size: usize,
+    pub unpadded_vocab_size: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub d_rel: usize,
+    pub rel_extent: usize,
+    #[serde(default)]
+    pub q_bias: bool,
+    #[serde(default)]
+    pub o_bias: bool,
+    pub log_scaling_n_floor: Option<usize>,
+    #[serde(default)]
+    pub log_scaling_alpha: f32,
+    pub rms_norm_eps: f32,
+    #[serde(default)]
+    pub pre_norm_pre_affine: bool,
+    #[serde(default)]
+    pub final_norm_pre_affine: bool,
+    #[serde(default = "default_true")]
+    pub use_value_norm_no_gamma: bool,
+    pub qk_l2_clip_threshold: f32,
+    pub rel_l2_clip_threshold: f32,
+    pub local_layer_ids: Vec<usize>,
+    pub sconv_kernel_size: usize,
+    pub final_logit_softcapping: f32,
+    pub swa_head_dim: usize,
+    pub swa_num_attention_heads: usize,
+    pub swa_num_key_value_heads: usize,
+    pub sliding_window_size: usize,
+    pub n_layers_per_attn_res_block: usize,
+    #[serde(default = "default_true")]
+    pub attn_res_normalize_values: bool,
+    pub n_routed_experts: usize,
+    pub num_experts_per_tok: usize,
+    #[serde(default)]
+    pub n_shared_experts: usize,
+    pub intermediate_size: usize,
+    pub mlp_gate_softcap: f32,
+    pub mlp_up_softcap: f32,
+    pub route_scale: f32,
+    #[serde(default = "default_true")]
+    pub use_gate_bias: bool,
+    #[serde(default)]
+    pub loop_config: Option<Inkling2LoopConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Inkling2MtpConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_size: usize,
+    #[serde(default)]
+    pub q_bias: bool,
+    #[serde(default)]
+    pub o_bias: bool,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
+    pub local_layer_ids: Vec<usize>,
+    pub sliding_window_size: usize,
+    pub block_size: usize,
+    pub markov_rank: usize,
+    pub markov_head_type: String,
+    pub target_layer_ids: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Inkling2Config {
+    pub model_type: String,
+    pub eos_token_id: u32,
+    #[serde(default = "default_image_token_id")]
+    pub image_token_id: u32,
+    #[serde(rename = "text_config")]
+    pub text: Inkling2TextConfig,
+    #[serde(rename = "mtp_config", default)]
+    pub mtp: Option<Inkling2MtpConfig>,
+}
+
+impl Inkling2Config {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("config.json");
+        let s = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let cfg: Self = serde_json::from_str(&s).with_context(|| format!("parse {}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(self.model_type.as_str(), "inkling2" | "inkling2_loop") {
+            bail!("unsupported model_type {:?}", self.model_type);
+        }
+        let t = &self.text;
+        if t.hidden_size == 0 || t.num_hidden_layers == 0 {
+            bail!("hidden_size and num_hidden_layers must be > 0");
+        }
+        if t.unpadded_vocab_size == 0 || t.unpadded_vocab_size > t.vocab_size {
+            bail!("invalid unpadded_vocab_size {} vs vocab_size {}", t.unpadded_vocab_size, t.vocab_size);
+        }
+        if t.num_attention_heads % t.num_key_value_heads != 0 {
+            bail!("num_attention_heads must be a multiple of num_key_value_heads");
+        }
+        if t.swa_head_dim != t.head_dim
+            || t.swa_num_attention_heads != t.num_attention_heads
+            || t.swa_num_key_value_heads != t.num_key_value_heads
+        {
+            bail!("SWA head geometry must match global head geometry");
+        }
+        if t.q_bias || t.o_bias {
+            bail!("Inkling2 q_bias / o_bias are not supported");
+        }
+        if t.n_shared_experts != 0 {
+            bail!("Inkling2 n_shared_experts must be 0");
+        }
+        if t.num_experts_per_tok == 0 || t.num_experts_per_tok > t.n_routed_experts {
+            bail!("invalid num_experts_per_tok");
+        }
+        if t.n_layers_per_attn_res_block == 0 || t.n_layers_per_attn_res_block > t.num_hidden_layers {
+            bail!("invalid n_layers_per_attn_res_block");
+        }
+        if t.sconv_kernel_size < 2 {
+            bail!("sconv_kernel_size must be >= 2");
+        }
+        if let Some(lc) = &t.loop_config {
+            if lc.core_start >= lc.core_end || lc.core_end > t.num_hidden_layers || lc.num_passes == 0 || lc.gate_rank == 0 {
+                bail!("invalid loop_config: {lc:?}");
+            }
+            if lc.core_start % t.n_layers_per_attn_res_block != 0 || lc.core_end % t.n_layers_per_attn_res_block != 0 {
+                bail!("loop core [{}, {}) must align to attn_res block size {}", lc.core_start, lc.core_end, t.n_layers_per_attn_res_block);
+            }
+        }
+        if let Some(m) = &self.mtp {
+            let visits = t.num_visits();
+            if m.hidden_size != t.hidden_size || m.block_size < 2 || m.markov_rank == 0 || m.markov_head_type != "rnn_hidden" {
+                bail!("invalid mtp_config");
+            }
+            if m.target_layer_ids.is_empty() || *m.target_layer_ids.last().unwrap() != visits {
+                bail!("mtp target_layer_ids {:?} must end at num_visits={visits}", m.target_layer_ids);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Inkling2TextConfig {
+    pub fn is_local_layer(&self, layer_id: usize) -> bool {
+        self.local_layer_ids.contains(&layer_id)
+    }
+
+    pub fn is_core_layer(&self, layer_id: usize) -> bool {
+        self.loop_config
+            .as_ref()
+            .is_some_and(|lc| layer_id >= lc.core_start && layer_id < lc.core_end)
+    }
+
+    pub fn num_visits(&self) -> usize {
+        match &self.loop_config {
+            None => self.num_hidden_layers,
+            Some(lc) => {
+                let core = lc.core_end - lc.core_start;
+                self.num_hidden_layers + core * (lc.num_passes - 1)
+            }
+        }
+    }
+
+    pub fn visit_index(&self, layer_id: usize, pass_idx: usize) -> usize {
+        match &self.loop_config {
+            None => layer_id,
+            Some(lc) => {
+                if layer_id < lc.core_start {
+                    layer_id
+                } else if layer_id < lc.core_end {
+                    lc.core_start + pass_idx * (lc.core_end - lc.core_start) + (layer_id - lc.core_start)
+                } else {
+                    let core = lc.core_end - lc.core_start;
+                    lc.core_start + lc.num_passes * core + (layer_id - lc.core_end)
+                }
+            }
+        }
+    }
+
+    pub fn visit_to_layer_pass(&self, visit: usize) -> (usize, usize) {
+        match &self.loop_config {
+            None => (visit, 0),
+            Some(lc) => {
+                let core = lc.core_end - lc.core_start;
+                let coda_start = lc.core_start + lc.num_passes * core;
+                if visit < lc.core_start {
+                    (visit, 0)
+                } else if visit < coda_start {
+                    let rel = visit - lc.core_start;
+                    (lc.core_start + rel % core, rel / core)
+                } else {
+                    (lc.core_end + (visit - coda_start), 0)
+                }
+            }
+        }
+    }
+
+    pub fn is_local_visit(&self, visit: usize) -> bool {
+        let (layer_id, _) = self.visit_to_layer_pass(visit);
+        self.is_local_layer(layer_id)
+    }
+
+    pub fn global_visit_ordinal(&self, visit: usize) -> Option<usize> {
+        if visit >= self.num_visits() || self.is_local_visit(visit) {
+            return None;
+        }
+        Some((0..visit).filter(|&v| !self.is_local_visit(v)).count())
+    }
+
+    pub fn num_global_visits(&self) -> usize {
+        (0..self.num_visits()).filter(|&v| !self.is_local_visit(v)).count()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertPrecision {
+    Bf16,
+    Nvfp4,
+    Mxfp8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inkling2QuantConfig {
+    layer_precision: Vec<ExpertPrecision>,
+    pub unembed_f32_output: bool,
+}
+
+impl Inkling2QuantConfig {
+    pub fn load_optional(dir: &Path, num_layers: usize) -> Result<Option<Self>> {
+        let path = dir.join("hf_quant_config.json");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        Self::from_json_str(&text, num_layers).map(Some)
+    }
+
+    pub fn from_json_str(s: &str, num_layers: usize) -> Result<Self> {
+        let root: Value = serde_json::from_str(s).context("parse hf_quant_config.json")?;
+        let groups = root
+            .get("model")
+            .and_then(|m| m.get("parameter_groups"))
+            .and_then(Value::as_array)
+            .context("hf_quant_config.json: missing model.parameter_groups")?;
+
+        let mut layer_map: HashMap<usize, ExpertPrecision> = HashMap::new();
+        let mut unembed_f32_output = false;
+
+        for group in groups {
+            let compute = group.get("compute_dtype").and_then(Value::as_str).unwrap_or("");
+            let output = group.get("output_dtype").and_then(Value::as_str).unwrap_or("");
+            let tensors = group
+                .get("tensors")
+                .and_then(Value::as_array)
+                .context("hf_quant_config.json: group missing tensors array")?;
+            if group.get("fwd_output_dtype").and_then(Value::as_str) == Some("float32") {
+                unembed_f32_output = true;
+            }
+            match compute {
+                "float32" if output == "float32" => {}
+                "bfloat16" if output == "bfloat16" => {}
+                "nvfp4" if output == "uint8" => {
+                    let act = group.get("required_activation_quantization");
+                    let fmt = act.and_then(|a| a.get("format")).and_then(Value::as_str);
+                    let rule = act.and_then(|a| a.get("scale_selection_rule")).and_then(Value::as_str);
+                    let blk = act.and_then(|a| a.get("block_size")).and_then(Value::as_u64);
+                    if fmt != Some("nvfp4_e2m1") || rule != Some("fouroversix_mae") || blk != Some(16) {
+                        bail!("unsupported nvfp4 activation quant spec: {act:?}");
+                    }
+                    for t in tensors {
+                        if let Some(l) = parse_expert_layer(t.as_str().unwrap_or("")) {
+                            if let Some(prev) = layer_map.insert(l, ExpertPrecision::Nvfp4) {
+                                if prev != ExpertPrecision::Nvfp4 {
+                                    bail!("conflicting precision on layer {l}");
+                                }
+                            }
+                        }
+                    }
+                }
+                "mxfp8" if output == "float8_e4m3fn" => {
+                    let act = group.get("required_activation_quantization");
+                    let fmt = act.and_then(|a| a.get("format")).and_then(Value::as_str);
+                    let sc = act.and_then(|a| a.get("scale_dtype")).and_then(Value::as_str);
+                    let blk = act.and_then(|a| a.get("block_size")).and_then(Value::as_u64);
+                    if fmt != Some("mxfp8_e4m3") || sc != Some("ue8m0") || blk != Some(32) {
+                        bail!("unsupported mxfp8 activation quant spec: {act:?}");
+                    }
+                    for t in tensors {
+                        if let Some(l) = parse_expert_layer(t.as_str().unwrap_or("")) {
+                            if let Some(prev) = layer_map.insert(l, ExpertPrecision::Mxfp8) {
+                                if prev != ExpertPrecision::Mxfp8 {
+                                    bail!("conflicting precision on layer {l}");
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => bail!("hf_quant_config.json: unsupported compute_dtype={compute:?} output_dtype={output:?}"),
+            }
+        }
+
+        let mut layer_precision = vec![ExpertPrecision::Bf16; num_layers];
+        for (l, p) in layer_map {
+            if l < num_layers {
+                layer_precision[l] = p;
+            }
+        }
+        Ok(Self { layer_precision, unembed_f32_output })
+    }
+
+    pub fn expert_precision(&self, layer_id: usize) -> ExpertPrecision {
+        self.layer_precision.get(layer_id).copied().unwrap_or(ExpertPrecision::Bf16)
+    }
+}
+
+fn parse_expert_layer(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("model.llm.layers.")?;
+    let (idx, tail) = rest.split_once('.')?;
+    if tail.starts_with("mlp.experts.") || tail.starts_with("mlp.w") {
+        idx.parse().ok()
+    } else {
+        None
+    }
+}
