@@ -129,3 +129,32 @@ fn sampled_generate_stream_rejects_ctx_overflow_cleanly_and_skips_mtp_taps() -> 
     assert_eq!(gpu.mtp_len(), 0, "sampled temp>0 turn should not run MTP commit_taps");
     Ok(())
 }
+
+#[test]
+fn fp8_global_kv_dspark_bs8_rollback_is_bit_identical() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let prompt: Vec<u32> = vec![11, 34, 77, 120, 199, 42, 8, 91, 15, 63];
+
+    let mut spec = InklingCuda::open_with_opts(dir.path(), 256, 32, true, false, false, true)?;
+    assert!(spec.kv_fp8());
+    let (spec_zero, _) = spec.generate_stream(&prompt, 45, None, &mut |_| true)?;
+
+    spec.reset()?;
+    let (spec_full, full_stats) = spec.generate_scripted_bs8_for_test(&prompt, 45, &spec_zero, 0)?;
+    assert_eq!(spec_full, spec_zero, "FP8-KV full 8-tok/step verify diverged");
+    assert!(full_stats.accepted >= 35);
+
+    spec.reset()?;
+    let (spec_p3, p3_stats) = spec.generate_scripted_bs8_for_test(&prompt, 45, &spec_zero, 3)?;
+    assert_eq!(spec_p3, spec_zero, "FP8-KV partial k=2 rollback diverged");
+    assert!(p3_stats.accepted >= 20);
+
+    spec.reset()?;
+    spec.perturb_mtp_for_test(&spec_zero[1..18])?;
+    let (spec_live, live_stats) = spec.generate_stream(&prompt, 45, None, &mut |_| true)?;
+    println!("FP8-KV live perturbed MTP: rounds={} accepted={}", live_stats.rounds, live_stats.accepted);
+    assert_eq!(spec_live, spec_zero, "FP8-KV live perturbed MTP DSpark diverged");
+    assert!(live_stats.accepted >= 2);
+    Ok(())
+}

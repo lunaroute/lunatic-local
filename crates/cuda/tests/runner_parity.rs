@@ -100,3 +100,65 @@ fn invalid_token_id_returns_err_without_poisoning_cuda_context() -> Result<()> {
     assert!((ok_tok as usize) < cfg.text.unpadded_vocab_size);
     Ok(())
 }
+
+#[test]
+fn fp8_global_kv_prefill_tc_and_splitk_decode_match_bf16_kv() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, false)?;
+
+    // 72-token chunk exercises ink2_gqa_prefill_tc (n_rows >= 64) + 14-token tail chunk + 6 decode steps!
+    let seq: Vec<u32> = (0..92u32).map(|i| (i * 11 + 5) % 240).collect();
+
+    let mut bf16_gpu = InklingCuda::open_with_opts(dir.path(), 256, 72, false, false, false, false)?;
+    assert!(!bf16_gpu.kv_fp8());
+    let _ = bf16_gpu.prefill(&seq[..86], false)?;
+
+    let mut fp8_gpu = InklingCuda::open_with_opts(dir.path(), 256, 72, false, false, false, true)?;
+    assert!(fp8_gpu.kv_fp8());
+    let _ = fp8_gpu.prefill(&seq[..86], false)?;
+
+    let mut fp8_eager_preds = Vec::new();
+    for pos in 86..92usize {
+        let tok = seq[pos];
+        let (_, bf_logits) = bf16_gpu.step_logits(tok, pos)?;
+        let (fp_tok, fp_logits) = fp8_gpu.step_logits(tok, pos)?;
+        let max_diff = bf_logits
+            .iter()
+            .zip(&fp_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let cos = cos_sim(&fp_logits, &bf_logits);
+        println!("FP8-KV pos={pos} cos={cos:.6} max_diff={max_diff:.5}");
+        assert!(cos > 0.99 && max_diff < 0.35, "pos={pos} FP8-KV diverged: cos={cos} max_diff={max_diff}");
+        fp8_eager_preds.push(fp_tok);
+    }
+
+    // Verify CUDA-graphed step_m1 matches eager step_logits bit-identically under kv_fp8=true!
+    fp8_gpu.reset()?;
+    let _ = fp8_gpu.prefill(&seq[..86], false)?;
+    let mut fp8_graph_preds = Vec::new();
+    for pos in 86..92usize {
+        fp8_graph_preds.push(fp8_gpu.step_m1(seq[pos], pos)?);
+    }
+    assert_eq!(fp8_graph_preds, fp8_eager_preds, "FP8-KV CUDA-graphed step_m1 diverged from eager");
+    drop(fp8_gpu);
+    drop(bf16_gpu);
+
+    // Also test group == 3 (6 Q heads, 2 KV heads) so 32-split ink2_gqa_verify_tc_splitk FP8-KV read is exercised directly!
+    let dir_g3 = tempfile::tempdir()?;
+    let mut cfg_g3 = cuda::toy_ckpt::toy_inkling2_config(false, false);
+    cfg_g3.text.num_attention_heads = 6;
+    cfg_g3.text.swa_num_attention_heads = 6;
+    cuda::toy_ckpt::write_toy_checkpoint_with_cfg(dir_g3.path(), &cfg_g3)?;
+    let mut g3_bf16 = InklingCuda::open_with_opts(dir_g3.path(), 512, 72, false, false, false, false)?;
+    let mut g3_fp8 = InklingCuda::open_with_opts(dir_g3.path(), 512, 72, false, false, false, true)?;
+    let _ = g3_bf16.prefill(&seq[..86], false)?;
+    let _ = g3_fp8.prefill(&seq[..86], false)?;
+    // step_logits sets use_pos_ptr = true -> triggers ink2_gqa_verify_tc_splitk with 32 global splits!
+    let (_, l_bf) = g3_bf16.step_logits(seq[86], 86)?;
+    let (_, l_fp) = g3_fp8.step_logits(seq[86], 86)?;
+    let g3_cos = cos_sim(&l_fp, &l_bf);
+    println!("FP8-KV group=3 Split-KV (32 splits) cos={g3_cos:.6}");
+    assert!(g3_cos > 0.99, "group=3 32-split Split-KV FP8-KV diverged: cos={g3_cos}");
+    Ok(())
+}

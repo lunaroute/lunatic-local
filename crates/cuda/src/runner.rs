@@ -38,8 +38,10 @@ pub(crate) fn env_flag(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
+pub const AUTO_FP8_KV_CTX_THRESHOLD: usize = 196_608;
+
 pub(crate) struct VisitSlot {
-    pub cache_is_ring: bool,
+    pub cache_mode: i32,
     pub cache_cap: usize,
     pub k_ptr: u64,
     pub v_ptr: u64,
@@ -80,11 +82,12 @@ pub(crate) struct SingleSlot {
 }
 
 impl SingleSlot {
-    pub fn allocate(ctx: &Context, cfg: &Inkling2Config, ctx_cap: usize, max_rows: usize) -> Result<Self> {
+    pub fn allocate(ctx: &Context, cfg: &Inkling2Config, ctx_cap: usize, max_rows: usize, has_mtp: bool, kv_fp8: bool) -> Result<Self> {
         let t = &cfg.text;
         let h = t.hidden_size;
         let kv_dim = t.num_key_value_heads * t.head_dim;
-        let kv_row_bytes = kv_dim * 2;
+        let bf16_row_bytes = kv_dim * 2;
+        let global_row_bytes = if kv_fp8 { kv_dim } else { bf16_row_bytes };
         let hist = t.sconv_kernel_size - 1;
         let ring_cap = t.sliding_window_size + max_rows + 16;
 
@@ -93,19 +96,26 @@ impl SingleSlot {
             cursor += align256(hist * kv_dim * 2) * 2 + align256(hist * h * 2) * 2;
         }
         let mtp_h = cfg.mtp.as_ref().map_or(h, |m| m.hidden_size);
-        cursor += align256(mtp_h * 2);
+        if has_mtp {
+            cursor += align256(mtp_h * 2);
+        }
         let reset_zero_bytes = cursor;
 
         for v in 0..t.num_visits() {
-            let cap = if t.is_local_visit(v) { ring_cap } else { ctx_cap };
-            cursor += align256(cap * kv_row_bytes) * 2;
+            if t.is_local_visit(v) {
+                cursor += align256(ring_cap * bf16_row_bytes) * 2;
+            } else {
+                cursor += align256(ctx_cap * global_row_bytes) * 2;
+            }
         }
-        if let Some(m) = &cfg.mtp {
-            let m_kv_row_bytes = m.num_key_value_heads * m.head_dim * 2;
-            let m_ring_cap = m.sliding_window_size + max_rows + 16;
-            for l in 0..m.num_hidden_layers {
-                let cap = if m.local_layer_ids.contains(&l) { m_ring_cap } else { ctx_cap };
-                cursor += align256(cap * m_kv_row_bytes) * 2;
+        if has_mtp {
+            if let Some(m) = &cfg.mtp {
+                let m_kv_row_bytes = m.num_key_value_heads * m.head_dim * 2;
+                let m_ring_cap = m.sliding_window_size + max_rows + 16;
+                for l in 0..m.num_hidden_layers {
+                    let cap = if m.local_layer_ids.contains(&l) { m_ring_cap } else { ctx_cap };
+                    cursor += align256(cap * m_kv_row_bytes) * 2;
+                }
             }
         }
 
@@ -126,18 +136,24 @@ impl SingleSlot {
             let mc = bump(base_ptr, &mut off, hist * h * 2);
             conv_ptrs.push((kc, vc, ac, mc));
         }
-        let d_mtp_f_rnn_ptr = bump(base_ptr, &mut off, mtp_h * 2);
+        let d_mtp_f_rnn_ptr = if has_mtp { bump(base_ptr, &mut off, mtp_h * 2) } else { 0 };
         debug_assert_eq!(off, reset_zero_bytes);
         arena.write(0, &vec![0u8; reset_zero_bytes])?;
 
         let mut visits = Vec::with_capacity(t.num_visits());
         for (v, &(k_conv_ptr, v_conv_ptr, attn_conv_ptr, mlp_conv_ptr)) in conv_ptrs.iter().enumerate() {
             let is_local = t.is_local_visit(v);
-            let cache_cap = if is_local { ring_cap } else { ctx_cap };
-            let k_ptr = bump(base_ptr, &mut off, cache_cap * kv_row_bytes);
-            let v_ptr = bump(base_ptr, &mut off, cache_cap * kv_row_bytes);
+            let (cache_mode, cache_cap, row_bytes) = if is_local {
+                (1i32, ring_cap, bf16_row_bytes)
+            } else if kv_fp8 {
+                (2i32, ctx_cap, global_row_bytes)
+            } else {
+                (0i32, ctx_cap, bf16_row_bytes)
+            };
+            let k_ptr = bump(base_ptr, &mut off, cache_cap * row_bytes);
+            let v_ptr = bump(base_ptr, &mut off, cache_cap * row_bytes);
             visits.push(VisitSlot {
-                cache_is_ring: is_local,
+                cache_mode,
                 cache_cap,
                 k_ptr,
                 v_ptr,
@@ -149,15 +165,17 @@ impl SingleSlot {
         }
 
         let mut mtp_layers = Vec::new();
-        if let Some(m) = &cfg.mtp {
-            let m_kv_row_bytes = m.num_key_value_heads * m.head_dim * 2;
-            let m_ring_cap = m.sliding_window_size + max_rows + 16;
-            for l in 0..m.num_hidden_layers {
-                let is_local = m.local_layer_ids.contains(&l);
-                let cache_cap = if is_local { m_ring_cap } else { ctx_cap };
-                let k_ptr = bump(base_ptr, &mut off, cache_cap * m_kv_row_bytes);
-                let v_ptr = bump(base_ptr, &mut off, cache_cap * m_kv_row_bytes);
-                mtp_layers.push(MtpLayerSlot { cache_is_ring: is_local, cache_cap, k_ptr, v_ptr });
+        if has_mtp {
+            if let Some(m) = &cfg.mtp {
+                let m_kv_row_bytes = m.num_key_value_heads * m.head_dim * 2;
+                let m_ring_cap = m.sliding_window_size + max_rows + 16;
+                for l in 0..m.num_hidden_layers {
+                    let is_local = m.local_layer_ids.contains(&l);
+                    let cache_cap = if is_local { m_ring_cap } else { ctx_cap };
+                    let k_ptr = bump(base_ptr, &mut off, cache_cap * m_kv_row_bytes);
+                    let v_ptr = bump(base_ptr, &mut off, cache_cap * m_kv_row_bytes);
+                    mtp_layers.push(MtpLayerSlot { cache_is_ring: is_local, cache_cap, k_ptr, v_ptr });
+                }
             }
         }
 
@@ -247,7 +265,7 @@ pub(crate) struct Scratch {
 }
 
 impl Scratch {
-    pub fn allocate(ctx: &Context, cfg: &Inkling2Config, max_rows: usize) -> Result<Self> {
+    pub fn allocate(ctx: &Context, cfg: &Inkling2Config, max_rows: usize, has_mtp: bool) -> Result<Self> {
         let t = &cfg.text;
         let h = t.hidden_size;
         let q_dim = t.num_attention_heads * t.head_dim;
@@ -259,7 +277,7 @@ impl Scratch {
         let inter = t.intermediate_size;
         let gate_rank = t.loop_config.as_ref().map_or(64, |lc| lc.gate_rank);
         let verify_max_rows = cfg.mtp.as_ref().map_or(8, |m| m.block_size);
-        let n_taps = cfg.mtp.as_ref().map_or(4, |m| m.target_layer_ids.len());
+        let n_taps = if has_mtp { cfg.mtp.as_ref().map_or(0, |m| m.target_layer_ids.len()) } else { 0 };
 
         let alloc = |bytes: usize| DeviceBuffer::alloc(ctx, bytes.max(16));
 
@@ -279,20 +297,24 @@ impl Scratch {
         }
 
         let per_visit_vconv = align256(verify_max_rows * kv_dim * 2) * 2 + align256(verify_max_rows * h * 2) * 2;
-        let d_verify_conv_arena = alloc((t.num_visits() * per_visit_vconv).max(256))?;
+        let d_verify_conv_arena = alloc(if has_mtp { (t.num_visits() * per_visit_vconv).max(256) } else { 256 })?;
         let vc_base = d_verify_conv_arena.ptr();
         let mut vc_cur = 0usize;
         let mut verify_conv_ptrs = Vec::with_capacity(t.num_visits());
         for _ in 0..t.num_visits() {
-            let p0 = vc_base + vc_cur as u64;
-            vc_cur += align256(verify_max_rows * kv_dim * 2);
-            let p1 = vc_base + vc_cur as u64;
-            vc_cur += align256(verify_max_rows * kv_dim * 2);
-            let p2 = vc_base + vc_cur as u64;
-            vc_cur += align256(verify_max_rows * h * 2);
-            let p3 = vc_base + vc_cur as u64;
-            vc_cur += align256(verify_max_rows * h * 2);
-            verify_conv_ptrs.push([p0, p1, p2, p3]);
+            if has_mtp {
+                let p0 = vc_base + vc_cur as u64;
+                vc_cur += align256(verify_max_rows * kv_dim * 2);
+                let p1 = vc_base + vc_cur as u64;
+                vc_cur += align256(verify_max_rows * kv_dim * 2);
+                let p2 = vc_base + vc_cur as u64;
+                vc_cur += align256(verify_max_rows * h * 2);
+                let p3 = vc_base + vc_cur as u64;
+                vc_cur += align256(verify_max_rows * h * 2);
+                verify_conv_ptrs.push([p0, p1, p2, p3]);
+            } else {
+                verify_conv_ptrs.push([0; 4]);
+            }
         }
 
         let full_pack_rows = q_dim + r_dim + q_dim + t.num_attention_heads + 2 * (kv_dim + t.num_key_value_heads * sc);
@@ -344,7 +366,7 @@ impl Scratch {
             d_part: alloc(
                 (max_rows * top_k * h * 4)
                     .max(max_rows * t.num_attention_heads * 18 * 130 * 4)
-                    .max(verify_max_rows * t.num_attention_heads * 32 * 130 * 4),
+                    .max(64 * t.num_attention_heads * 32 * 130 * 4),
             )?,
             d_moe_out: alloc(max_rows * h * 2)?,
             d_final_norm: alloc(max_rows * h * 2)?,
@@ -402,11 +424,23 @@ pub struct InklingCuda {
     pub(crate) slot: SingleSlot,
     pub(crate) scratch: Scratch,
     pub chunk: usize,
+    pub(crate) kv_fp8: bool,
 }
 
 impl InklingCuda {
     pub fn open(ckpt_dir: &Path, ctx_len: usize, chunk: usize, load_mtp: bool) -> Result<Self> {
-        Self::open_with_fp8(ckpt_dir, ctx_len, chunk, load_mtp, env_flag("INK_FP8_MTP"), env_flag("INK_FP8_UNEMBED"))
+        let auto_long = ctx_len > AUTO_FP8_KV_CTX_THRESHOLD;
+        let eff_chunk = if auto_long { chunk.min(1024) } else { chunk };
+        let kv_fp8 = auto_long || env_flag("INK_KV_FP8");
+        Self::open_with_opts(
+            ckpt_dir,
+            ctx_len,
+            eff_chunk,
+            load_mtp,
+            env_flag("INK_FP8_MTP"),
+            env_flag("INK_FP8_UNEMBED"),
+            kv_fp8,
+        )
     }
 
     pub fn open_with_fp8(
@@ -416,6 +450,19 @@ impl InklingCuda {
         load_mtp: bool,
         fp8_mtp: bool,
         fp8_unembed: bool,
+    ) -> Result<Self> {
+        let kv_fp8 = ctx_len > AUTO_FP8_KV_CTX_THRESHOLD || env_flag("INK_KV_FP8");
+        Self::open_with_opts(ckpt_dir, ctx_len, chunk, load_mtp, fp8_mtp, fp8_unembed, kv_fp8)
+    }
+
+    pub fn open_with_opts(
+        ckpt_dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        load_mtp: bool,
+        fp8_mtp: bool,
+        fp8_unembed: bool,
+        kv_fp8: bool,
     ) -> Result<Self> {
         if ctx_len < 16 {
             bail!("ctx must be >= 16, got {ctx_len}");
@@ -451,26 +498,33 @@ impl InklingCuda {
             }
         }
 
-        let scratch = Scratch::allocate(&ctx, &cfg, max_rows)?;
-        let slot = SingleSlot::allocate(&ctx, &cfg, ctx_len, max_rows)?;
-        let mut sconv_pairs = Vec::with_capacity(cfg.text.num_visits() * 4 * 2);
-        for visit in 0..cfg.text.num_visits() {
-            let vs = &slot.visits[visit];
-            let vcp = scratch.verify_conv_ptrs[visit];
-            for (vx_ptr, cache_ptr) in [
-                (vcp[0], vs.k_conv_ptr),
-                (vcp[1], vs.v_conv_ptr),
-                (vcp[2], vs.attn_conv_ptr),
-                (vcp[3], vs.mlp_conv_ptr),
-            ] {
-                sconv_pairs.push(vx_ptr);
-                sconv_pairs.push(cache_ptr);
+        let has_mtp = mtp.is_some();
+        let scratch = Scratch::allocate(&ctx, &cfg, max_rows, has_mtp)?;
+        let slot = SingleSlot::allocate(&ctx, &cfg, ctx_len, max_rows, has_mtp, kv_fp8)?;
+        if has_mtp {
+            let mut sconv_pairs = Vec::with_capacity(cfg.text.num_visits() * 4 * 2);
+            for visit in 0..cfg.text.num_visits() {
+                let vs = &slot.visits[visit];
+                let vcp = scratch.verify_conv_ptrs[visit];
+                for (vx_ptr, cache_ptr) in [
+                    (vcp[0], vs.k_conv_ptr),
+                    (vcp[1], vs.v_conv_ptr),
+                    (vcp[2], vs.attn_conv_ptr),
+                    (vcp[3], vs.mlp_conv_ptr),
+                ] {
+                    sconv_pairs.push(vx_ptr);
+                    sconv_pairs.push(cache_ptr);
+                }
             }
+            slot.d_sconv_ptrs.write(0, bytemuck::cast_slice(&sconv_pairs))?;
         }
-        slot.d_sconv_ptrs.write(0, bytemuck::cast_slice(&sconv_pairs))?;
         stream.synchronize()?;
 
-        Ok(Self { ctx, dev, sm, stream, blas, kernels, cfg, weights, mtp, slot, scratch, chunk })
+        Ok(Self { ctx, dev, sm, stream, blas, kernels, cfg, weights, mtp, slot, scratch, chunk, kv_fp8 })
+    }
+
+    pub fn kv_fp8(&self) -> bool {
+        self.kv_fp8
     }
 
     pub fn device_name(&self) -> String {
@@ -1418,7 +1472,7 @@ impl InklingCuda {
             has_packed_kv: i32::from(same_qkv_src),
             start_pos: start_pos as i32,
             log_floor,
-            cache_is_ring: i32::from(vslot.cache_is_ring),
+            cache_is_ring: vslot.cache_mode,
             cache_cap: vslot.cache_cap as i32,
             log_alpha: t_cfg.log_scaling_alpha,
             qk_clip: t_cfg.qk_l2_clip_threshold,
@@ -1479,16 +1533,16 @@ impl InklingCuda {
             rel_extent: lw.rel_extent as i32,
             is_local: i32::from(is_local),
             sliding_window: t_cfg.sliding_window_size as i32,
-            cache_is_ring: i32::from(vslot.cache_is_ring),
+            cache_is_ring: vslot.cache_mode,
             cache_cap: vslot.cache_cap as i32,
             qk_clip: t_cfg.qk_l2_clip_threshold,
             rms_eps: t_cfg.rms_norm_eps,
             _pad: if fast_gqa { 1 } else { 2 },
         };
-        if fast_gqa && n_rows >= 64 {
+        if fast_gqa && t_cfg.d_rel <= 16 && n_rows >= 64 {
             self.launch("ink2_gqa_prefill_tc", [(n_rows as u32).div_ceil(64), t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
         } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows * group <= 64 && (use_pos_ptr || start_pos + n_rows >= 256) {
-            let num_splits: u32 = if is_local { 8 } else { 16 };
+            let num_splits: u32 = if is_local { 8 } else { 32 };
             gqa.k_conv = self.scratch.d_part.ptr();
             gqa._pad = num_splits as i32;
             self.launch("ink2_gqa_verify_tc_splitk", [t_cfg.num_key_value_heads as u32, num_splits, 1], [128, 1, 1], &mut gqa)?;

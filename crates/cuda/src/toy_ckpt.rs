@@ -286,9 +286,14 @@ fn make_mxfp8_expert_tensors(
 }
 
 pub fn write_toy_checkpoint(dir: &Path, looped: bool, with_mtp: bool) -> Result<Inkling2Config> {
-    std::fs::create_dir_all(dir)?;
     let cfg = toy_inkling2_config(looped, with_mtp);
-    std::fs::write(dir.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+    write_toy_checkpoint_with_cfg(dir, &cfg)?;
+    Ok(cfg)
+}
+
+pub fn write_toy_checkpoint_with_cfg(dir: &Path, cfg: &Inkling2Config) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("config.json"), serde_json::to_string_pretty(cfg)?)?;
 
     let mut f32_names = vec!["model.llm.attn_res.output_query".to_string()];
     for l in 1..cfg.text.num_hidden_layers {
@@ -552,5 +557,5 @@ pub fn write_toy_checkpoint(dir: &Path, looped: bool, with_mtp: bool) -> Result<
     });
     std::fs::write(dir.join("tokenizer.json"), serde_json::to_string(&tok_json)?)?;
 
-    Ok(cfg)
+    Ok(())
 }
