@@ -1042,6 +1042,7 @@ impl CpuInkling2 {
         out
     }
 
+    #[allow(dead_code)]
     pub fn argmax(logits: &[f32]) -> u32 {
         logits
             .iter()

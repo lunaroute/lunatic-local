@@ -406,6 +406,17 @@ pub struct InklingCuda {
 
 impl InklingCuda {
     pub fn open(ckpt_dir: &Path, ctx_len: usize, chunk: usize, load_mtp: bool) -> Result<Self> {
+        Self::open_with_fp8(ckpt_dir, ctx_len, chunk, load_mtp, env_flag("INK_FP8_MTP"), env_flag("INK_FP8_UNEMBED"))
+    }
+
+    pub fn open_with_fp8(
+        ckpt_dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        load_mtp: bool,
+        fp8_mtp: bool,
+        fp8_unembed: bool,
+    ) -> Result<Self> {
         if ctx_len < 16 {
             bail!("ctx must be >= 16, got {ctx_len}");
         }
@@ -423,8 +434,6 @@ impl InklingCuda {
 
         let mut weights = InklingWeights::load(&ctx, &st, &cfg, quant.as_ref())?;
         let max_rows = chunk.max(cfg.mtp.as_ref().map_or(8, |m| m.block_size));
-        let fp8_mtp = env_flag("INK_FP8_MTP");
-        let fp8_unembed = env_flag("INK_FP8_UNEMBED");
 
         let mtp = if load_mtp {
             let LinearWeight::Bf16(ref unembed_bf16) = weights.unembed_w else {
@@ -673,6 +682,309 @@ impl InklingCuda {
         self.scratch.d_logits.read(0, &mut raw)?;
         let logits: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         Ok((pred, logits))
+    }
+
+    pub fn perturb_mtp_for_test(&mut self, favored: &[u32]) -> Result<()> {
+        self.stream.synchronize()?;
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.perturb_for_test(&self.ctx, favored)?;
+        }
+        Ok(())
+    }
+
+    /// Test helper: run `bs = 8` verify rounds with caller-supplied draft continuations (`corrupt_every = 0` -> full 7/7 accepts;
+    /// `corrupt_every = 3` -> partial `k = 2` rollback every round) to prove exact ShortConv & KV rollback on identical `m = 8` cuBLAS tiles.
+    pub fn generate_scripted_bs8_for_test(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        truth: &[u32],
+        corrupt_every: usize,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        let mut stats = CudaSpecStats::default();
+        let mut anchor = self.prefill(ids, self.mtp.is_some())?;
+        let mut out = vec![anchor];
+        let bs = self.cfg.mtp.as_ref().map_or(8, |m| m.block_size);
+        let gamma = bs - 1;
+
+        while out.len() + 1 < max_new && self.slot.pos + bs <= self.slot.ctx_cap {
+            self.ctx.bind()?;
+            let mut blk = vec![anchor as i32; bs];
+            for j in 0..gamma {
+                let idx = out.len() + j;
+                let mut cand = truth.get(idx).copied().unwrap_or(0);
+                if corrupt_every > 0 && (j + 1) % corrupt_every == 0 {
+                    cand = (cand + 1) % (self.cfg.text.unpadded_vocab_size as u32);
+                }
+                blk[1 + j] = cand as i32;
+            }
+            let pos_i32 = self.slot.pos as i32;
+            self.slot.d_draft_toks.write_async(0, bytemuck::cast_slice(&blk), &self.stream)?;
+            self.slot.d_pos.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
+
+            if let Some(exec) = self.slot.graph_verify_bs8.as_ref() {
+                exec.launch(&self.stream)?;
+            } else if !self.slot.verify_warmed {
+                self.verify_bs8_device_body(bs)?;
+                self.slot.verify_warmed = true;
+            } else {
+                self.slot.graph_verify_bs8 = try_capture_graph(&self.stream, || self.verify_bs8_device_body(bs))?;
+            }
+            self.stream.synchronize()?;
+
+            let mut raw_ids = vec![0u8; bs * 4];
+            self.scratch.d_argmax_ids.read(0, &mut raw_ids)?;
+            let preds: Vec<u32> = raw_ids.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32).collect();
+
+            stats.rounds += 1;
+            stats.drafted += gamma;
+            let mut n_acc = 0usize;
+            for j in 0..gamma {
+                if preds[j] == blk[1 + j] as u32 {
+                    n_acc += 1;
+                } else {
+                    break;
+                }
+            }
+            stats.accepted += n_acc;
+
+            let mut emitted = 0usize;
+            let mut done = false;
+            for j in 0..n_acc {
+                out.push(blk[1 + j] as u32);
+                emitted += 1;
+                if out.len() >= max_new {
+                    done = true;
+                    break;
+                }
+            }
+            if !done {
+                let bonus = preds[n_acc];
+                out.push(bonus);
+                emitted += 1;
+                anchor = bonus;
+                if out.len() >= max_new {
+                    done = true;
+                }
+            }
+            self.commit_verify_round(emitted)?;
+            if done {
+                break;
+            }
+        }
+        while out.len() < max_new && self.slot.pos < self.slot.ctx_cap {
+            let pos = self.slot.pos;
+            anchor = self.step_m1(anchor, pos)?;
+            out.push(anchor);
+        }
+        Ok((out, stats))
+    }
+
+    fn verify_bs8_device_body(&self, bs: usize) -> Result<()> {
+        let h = self.cfg.text.hidden_size;
+        let v = self.cfg.text.vocab_size;
+        let n_unpad = self.cfg.text.unpadded_vocab_size;
+        let num_parts = 64.min(n_unpad.max(1));
+        let mut emb = Ink2EmbedArgs {
+            tokens: self.slot.d_draft_toks.ptr(),
+            embed_w: self.weights.embed_w.ptr(),
+            norm_w: self.weights.embed_norm_w.ptr(),
+            out: self.scratch.d_partial.ptr(),
+            num_tokens: bs as i32,
+            hidden: h as i32,
+            eps: self.cfg.text.rms_norm_eps,
+            _pad: 0,
+        };
+        self.launch("ink2_embed_lookup", [bs as u32, 1, 1], [256, 1, 1], &mut emb)?;
+        self.forward_post_embed_body(bs, 0, true, false, true, true, bs)?;
+        let mut vra = Ink2VocabRedArgs {
+            logits: self.scratch.d_logits.ptr(),
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: self.scratch.d_vocab_pvals.ptr(),
+            part_idxs: self.scratch.d_vocab_pidxs.ptr(),
+            out_tok: self.scratch.d_argmax_ids.ptr(),
+            temp_ptr: 0,
+            rng_ptr: 0,
+            rows: bs as i32,
+            vocab_size: v as i32,
+            unpadded_vocab: n_unpad as i32,
+            num_parts: num_parts as i32,
+        };
+        self.launch("ink2_argmax_stage1", [bs as u32, num_parts as u32, 1], [256, 1, 1], &mut vra)?;
+        self.launch("ink2_argmax_stage2", [bs as u32, 1, 1], [64, 1, 1], &mut vra)
+    }
+
+    fn commit_verify_round(&mut self, committed: usize) -> Result<()> {
+        if committed == 0 {
+            return Ok(());
+        }
+        let t_cfg = &self.cfg.text;
+        let h = t_cfg.hidden_size;
+        let kv_dim = t_cfg.num_key_value_heads * t_cfg.head_dim;
+        let sconv_count = (t_cfg.num_visits() * 4) as i32;
+        let mut sc = Ink2SconvCommitArgs {
+            verify_x: self.slot.d_sconv_ptrs.ptr(),
+            cache: 0,
+            accepted: committed as i32,
+            dim: h as i32,
+            kernel: t_cfg.sconv_kernel_size as i32,
+            _pad: ((kv_dim as i32) << 16) | sconv_count,
+        };
+        self.launch(
+            "ink2_sconv_commit_batched",
+            [(h.max(kv_dim) as u32).div_ceil(256), sconv_count as u32, 1],
+            [256, 1, 1],
+            &mut sc,
+        )?;
+        self.slot.pos += committed;
+        if let Some(mtp) = self.mtp.as_ref() {
+            mtp.commit_taps(&mut self.slot, &self.scratch.d_captured_taps, committed, &self.stream, &self.blas, &self.kernels)?;
+        }
+        Ok(())
+    }
+
+    /// Generate up to `max_new` tokens using 8-token DSpark speculative verify+draft when greedy & MTP loaded,
+    /// falling back cleanly to `m = 1` near `ctx` limits, when `--no-draft`, or when `temp > 0.0`.
+    pub fn generate_stream(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        let mut stats = CudaSpecStats::default();
+        if ids.is_empty() || max_new == 0 {
+            return Ok((Vec::new(), stats));
+        }
+        let greedy = sample.is_none_or(|(sc, _)| sc.temp <= 0.0);
+        let use_spec = greedy && self.mtp.is_some();
+        let mut rng = sample.map_or(1u64, |(_, seed)| seed.max(1));
+
+        let t_pre = std::time::Instant::now();
+        let mut anchor = if greedy {
+            self.prefill(ids, use_spec)?
+        } else {
+            // Prefill all-but-last, then step_logits on last token to sample with SampleCfg
+            if ids.len() > 1 {
+                let _ = self.prefill(&ids[..ids.len() - 1], false)?;
+            }
+            let (_, logits) = self.step_logits(ids[ids.len() - 1], ids.len() - 1)?;
+            sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+        };
+        stats.prefill_secs = t_pre.elapsed().as_secs_f64();
+
+        let mut out = Vec::with_capacity(max_new);
+        out.push(anchor);
+        if !sink(anchor) || out.len() >= max_new || self.slot.pos >= self.slot.ctx_cap {
+            return Ok((out, stats));
+        }
+
+        let bs = self.cfg.mtp.as_ref().map_or(8, |m| m.block_size);
+        let gamma = bs.saturating_sub(1);
+
+        while out.len() < max_new && self.slot.pos < self.slot.ctx_cap {
+            let rem_toks = max_new - out.len();
+            let rem_ctx = self.slot.ctx_cap - self.slot.pos;
+
+            if !use_spec || rem_toks <= 1 || rem_ctx < bs || (anchor as usize) >= self.cfg.text.unpadded_vocab_size {
+                let t_v = std::time::Instant::now();
+                let pos = self.slot.pos;
+                let tok = if greedy {
+                    let t = self.step_m1(anchor, pos)?;
+                    t
+                } else {
+                    let (_, logits) = self.step_logits(anchor, pos)?;
+                    sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+                };
+                stats.verify_secs += t_v.elapsed().as_secs_f64();
+                out.push(tok);
+                if !sink(tok) {
+                    break;
+                }
+                anchor = tok;
+                continue;
+            }
+
+            self.ctx.bind()?;
+            let t_d = std::time::Instant::now();
+            self.mtp.as_ref().unwrap().propose_bs8_async(
+                &mut self.slot,
+                anchor,
+                &self.weights,
+                self.cfg.text.rms_norm_eps,
+                &self.stream,
+                &self.blas,
+                &self.kernels,
+            )?;
+            let pos_i32 = self.slot.pos as i32;
+            self.slot.d_pos.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
+            stats.draft_secs += t_d.elapsed().as_secs_f64();
+
+            let t_v = std::time::Instant::now();
+            if let Some(exec) = self.slot.graph_verify_bs8.as_ref() {
+                exec.launch(&self.stream)?;
+            } else if !self.slot.verify_warmed {
+                self.verify_bs8_device_body(bs)?;
+                self.slot.verify_warmed = true;
+            } else {
+                self.slot.graph_verify_bs8 = try_capture_graph(&self.stream, || self.verify_bs8_device_body(bs))?;
+            }
+            self.stream.synchronize()?;
+
+            let mut raw_blk = vec![0u8; bs * 4];
+            self.slot.d_draft_toks.read(0, &mut raw_blk)?;
+            let drafts: Vec<u32> = raw_blk[4..]
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+                .collect();
+
+            let mut raw_ids = vec![0u8; bs * 4];
+            self.scratch.d_argmax_ids.read(0, &mut raw_ids)?;
+            let preds: Vec<u32> = raw_ids
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+                .collect();
+
+            stats.rounds += 1;
+            stats.drafted += gamma;
+
+            let mut n_acc = 0usize;
+            for i in 0..gamma {
+                if preds[i] == drafts[i] {
+                    n_acc += 1;
+                } else {
+                    break;
+                }
+            }
+            stats.accepted += n_acc;
+
+            let mut emitted_this_round = 0usize;
+            let mut stopped = false;
+            for &d in &drafts[..n_acc] {
+                out.push(d);
+                emitted_this_round += 1;
+                if !sink(d) || out.len() >= max_new {
+                    stopped = true;
+                    break;
+                }
+            }
+            if !stopped {
+                let bonus = preds[n_acc];
+                out.push(bonus);
+                emitted_this_round += 1;
+                if !sink(bonus) || out.len() >= max_new {
+                    stopped = true;
+                }
+                anchor = bonus;
+            }
+            self.commit_verify_round(emitted_this_round)?;
+            stats.verify_secs += t_v.elapsed().as_secs_f64();
+            if stopped {
+                break;
+            }
+        }
+        Ok((out, stats))
     }
 
     pub(crate) fn forward_post_embed_body(
@@ -1477,4 +1789,76 @@ impl InklingCuda {
         }
         Ok(())
     }
+}
+
+fn xorshift_f64(state: &mut u64) -> f64 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / (1u64 << 53) as f64
+}
+
+fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
+    if cfg.temp <= 0.0 {
+        return logits
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map_or(0, |(i, _)| i as u32);
+    }
+    let k = if cfg.top_k == 0 { 64 } else { cfg.top_k.min(64) };
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        if top.len() < k {
+            top.push((v, i as u32));
+            if top.len() == k {
+                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            }
+        } else if v > top[k - 1].0 {
+            top[k - 1] = (v, i as u32);
+            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        }
+    }
+    if top.is_empty() {
+        return 0;
+    }
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let max = top[0].0;
+    let mut probs: Vec<f32> = top.iter().map(|&(v, _)| ((v - max) / cfg.temp).exp()).collect();
+    if cfg.min_p > 0.0 {
+        let floor = probs[0] * cfg.min_p;
+        let keep = probs.iter().take_while(|&&p| p >= floor).count().max(1);
+        probs.truncate(keep);
+    }
+    let mut n = probs.len();
+    let mut sum: f32 = probs.iter().sum();
+    if cfg.top_p < 1.0 && sum > 0.0 {
+        let mut cum = 0.0f32;
+        let mut keep = n;
+        for (j, &p) in probs.iter().enumerate() {
+            cum += p / sum;
+            if cum >= cfg.top_p {
+                keep = j + 1;
+                break;
+            }
+        }
+        n = keep.min(n);
+        probs.truncate(n);
+        sum = probs.iter().sum();
+    }
+    let r = xorshift_f64(rng) as f32 * sum;
+    let mut acc = 0.0f32;
+    for (j, &p) in probs.iter().enumerate() {
+        acc += p;
+        if r <= acc {
+            return top[j].1;
+        }
+    }
+    top[n - 1].1
 }

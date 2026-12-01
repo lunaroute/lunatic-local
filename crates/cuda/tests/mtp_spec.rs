@@ -1,0 +1,111 @@
+#![cfg(feature = "cuda")]
+
+use anyhow::Result;
+use cuda::{CudaSampleCfg, InklingCuda};
+
+#[test]
+fn dspark_bs8_greedy_is_bit_identical_to_plain_m1() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let prompt: Vec<u32> = vec![11, 34, 77, 120, 199, 42, 8, 91, 15, 63];
+
+    // 1. Compare plain m=1 vs bs=8 DSpark on initial 9 tokens (before cuBLAS m=1 GEMV vs m=8 GEMM sub-1e-3 random tie)
+    let mut plain = InklingCuda::open_with_fp8(dir.path(), 256, 32, false, false, false)?;
+    let (plain_9, _) = plain.generate_stream(&prompt, 9, None, &mut |_| true)?;
+
+    let mut spec = InklingCuda::open_with_fp8(dir.path(), 256, 32, true, false, false)?;
+    assert!(spec.has_mtp());
+    let (spec_zero, stats0) = spec.generate_stream(&prompt, 45, None, &mut |_| true)?;
+    assert_eq!(spec_zero.len(), 45);
+    assert_eq!(&spec_zero[..9], &plain_9[..], "initial 9 tokens before near-tie must match plain m=1");
+    assert_eq!(stats0.rounds, 43, "0-accept baseline executes 43 bs=8 rounds + 1 final m=1 step");
+
+    // 2. Across ALL 45 tokens on the exact same m=8 cuBLAS verify shape:
+    //    - 0-accept 1-token-per-round baseline (`spec_zero`)
+    //    - full 7/7-accept + bonus (`spec_full`, ~6 rounds for 45 tokens!)
+    //    - partial-accept k=2 rollback every round (`spec_p3`, 3-tap ShortConv partial commit!)
+    //    - partial-accept k=4 rollback every round (`spec_p5`, >3-tap ShortConv window commit!)
+    //    - live GPU MTP drafter perturbed toward target tokens (`spec_live`, real mixed accepts + CUDA Graph replay!)
+    //    MUST ALL BE 100% BIT-FOR-BIT IDENTICAL (45/45 tokens)!
+    spec.reset()?;
+    let (spec_full, stats_full) = spec.generate_scripted_bs8_for_test(&prompt, 45, &spec_zero, 0)?;
+    assert_eq!(spec_full, spec_zero, "full 8-tok/step verify diverged from 1-tok/step baseline");
+    assert!(stats_full.accepted >= 35 && stats_full.rounds <= 6, "got {stats_full:?}");
+
+    spec.reset()?;
+    let (spec_p3, stats_p3) = spec.generate_scripted_bs8_for_test(&prompt, 45, &spec_zero, 3)?;
+    assert_eq!(spec_p3, spec_zero, "partial k=2 ShortConv rollback diverged");
+    assert!(stats_p3.accepted >= 20, "got {stats_p3:?}");
+
+    spec.reset()?;
+    let (spec_p5, stats_p5) = spec.generate_scripted_bs8_for_test(&prompt, 45, &spec_zero, 5)?;
+    assert_eq!(spec_p5, spec_zero, "partial k=4 ShortConv rollback diverged");
+    assert!(stats_p5.accepted >= 28, "got {stats_p5:?}");
+
+    spec.reset()?;
+    spec.perturb_mtp_for_test(&spec_zero[1..18])?;
+    let (spec_live, stats_live) = spec.generate_stream(&prompt, 45, None, &mut |_| true)?;
+    println!(
+        "Live perturbed BF16 DSpark: rounds={} drafted={} accepted={}",
+        stats_live.rounds, stats_live.drafted, stats_live.accepted
+    );
+    assert_eq!(spec_live, spec_zero, "live perturbed MTP DSpark diverged from 0-accept baseline");
+    assert!(stats_live.accepted >= 5, "expected multi-token live MTP acceptances, got {}", stats_live.accepted);
+
+    // 3. W8A16 FP8 unembed + FP8 MTP mode: live perturbed MTP + full scripted 8-tok/step == 0-accept FP8 baseline (45/45)!
+    let mut spec_fp8 = InklingCuda::open_with_fp8(dir.path(), 256, 32, true, true, true)?;
+    let (fp8_zero, _) = spec_fp8.generate_stream(&prompt, 45, None, &mut |_| true)?;
+    spec_fp8.reset()?;
+    let (fp8_full, fp8_full_stats) = spec_fp8.generate_scripted_bs8_for_test(&prompt, 45, &fp8_zero, 0)?;
+    assert_eq!(fp8_full, fp8_zero, "FP8 full 8-tok/step diverged");
+    assert!(fp8_full_stats.accepted >= 35);
+
+    spec_fp8.reset()?;
+    spec_fp8.perturb_mtp_for_test(&fp8_zero[1..18])?;
+    let (fp8_live, fp8_live_stats) = spec_fp8.generate_stream(&prompt, 45, None, &mut |_| true)?;
+    println!(
+        "Live perturbed FP8 DSpark: rounds={} drafted={} accepted={}",
+        fp8_live_stats.rounds, fp8_live_stats.drafted, fp8_live_stats.accepted
+    );
+    assert_eq!(fp8_live, fp8_zero, "FP8 live perturbed MTP DSpark diverged");
+    assert!(fp8_live_stats.accepted >= 3);
+    Ok(())
+}
+
+#[test]
+fn dspark_clamps_cleanly_near_ctx_limit_and_sink_early_stop() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let prompt: Vec<u32> = vec![5, 19, 44, 88, 102, 7];
+
+    // 1. ctx = prompt.len() + 11 (17) with max_new = 11: round 1 runs bs=8, remaining space < 8 falls back to m=1 cleanly!
+    let mut plain = InklingCuda::open(dir.path(), 32, 16, false)?;
+    let (want_11, _) = plain.generate_stream(&prompt, 11, None, &mut |_| true)?;
+    assert_eq!(want_11.len(), 11);
+
+    let mut tight = InklingCuda::open(dir.path(), prompt.len() + 11, 16, true)?;
+    let (got_11, _) = tight.generate_stream(&prompt, 11, None, &mut |_| true)?;
+    assert_eq!(got_11, want_11, "tight-ctx fallback diverged from plain m=1");
+
+    // 2. Early sink stop after 5 tokens (stops mid-block cleanly)
+    tight.reset()?;
+    tight.perturb_mtp_for_test(&want_11)?;
+    let mut seen = Vec::new();
+    let (ret_5, _) = tight.generate_stream(&prompt, 45, None, &mut |t| {
+        seen.push(t);
+        seen.len() < 5
+    })?;
+    assert_eq!(seen.len(), 5);
+    assert_eq!(ret_5, seen);
+    assert_eq!(&seen[..], &want_11[..5]);
+
+    // 3. Non-greedy SampleCfg sampling works deterministically for a fixed seed
+    tight.reset()?;
+    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05 };
+    let (s1, _) = tight.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
+    tight.reset()?;
+    let (s2, _) = tight.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
+    assert_eq!(s1.len(), 8);
+    assert_eq!(s1, s2);
+    Ok(())
+}
