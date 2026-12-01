@@ -1287,14 +1287,19 @@ impl InklingGpu {
             return Ok((out, stats));
         }
 
-        // 3. Speculative loop (falls back cleanly to M=1 when remaining tokens <= 1 or near ctx end)
+        // 3. Speculative loop (falls back cleanly to M=1 when remaining tokens <= 1, near ctx end, or anchor >= draft vocab)
         let mut batch = Vec::with_capacity(verify_m);
         while out.len() < max_new && pos + 1 < self.ctx as usize {
             let rem_toks = max_new - out.len();
             let rem_ctx = self.ctx as usize - pos;
-            if self.batch_m != verify_m || rem_toks <= 1 || rem_ctx <= verify_m {
+            if self.batch_m != verify_m
+                || rem_toks <= 1
+                || rem_ctx <= verify_m
+                || (anchor as usize) >= draft.cfg.vocab_unpadded
+            {
                 let (tok, s) = self.step(gpu, g, anchor, pos as u32)?;
                 stats.verify_secs += s;
+                stats.inject_secs += draft.inject(gpu, pos as u32, 1)?;
                 out.push(tok);
                 if !sink(tok) {
                     break;

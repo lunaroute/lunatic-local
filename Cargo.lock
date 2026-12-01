@@ -418,6 +418,7 @@ dependencies = [
  "quant",
  "serve",
  "sidecar",
+ "tokenizer",
  "tokio",
  "vk",
 ]

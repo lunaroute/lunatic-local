@@ -461,8 +461,13 @@ impl DsparkGpu {
         let mut w1_row = vec![0.0f32; rank];
         let mut drafts = Vec::with_capacity(self.n_draft);
         for slot in 0..self.n_draft {
-            let off = prev as usize * rank * 2;
-            dequant_row(Canonical::Bf16, &self.markov_w1_bytes[off..off + rank * 2], &mut w1_row);
+            crate::dspark::read_markov_w1_row(
+                &self.markov_w1_bytes,
+                rank,
+                self.cfg.vocab_unpadded,
+                prev,
+                &mut w1_row,
+            )?;
             gpu.write_buf_at(&self.keep[self.i_state_w1], (rank * 4) as u64, bytemuck::cast_slice(&w1_row))?;
             secs += gpu.submit_recorded(&self.cmd_markov[slot])?;
             let mut tok_out = [0u32; 1];

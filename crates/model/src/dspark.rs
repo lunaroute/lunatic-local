@@ -115,6 +115,24 @@ pub fn apply_rope_neox(v: &mut [f32], n_heads: usize, head_dim: usize, pos: usiz
     }
 }
 
+/// Bounds-checked BF16 row lookup into `markov_w1.weight` (`[rank, vocab_unpadded]`).
+/// Returns `Err` instead of panicking if target emits a special token ID `>= vocab_unpadded` (e.g. 200058..200063).
+pub fn read_markov_w1_row(
+    w1_bytes: &[u8],
+    rank: usize,
+    vocab_unpadded: usize,
+    tok: u32,
+    out: &mut [f32],
+) -> Result<()> {
+    let idx = tok as usize;
+    ensure!(idx < vocab_unpadded, "markov_w1 token {tok} >= draft vocab_unpadded {vocab_unpadded}");
+    let row_bytes = rank * 2;
+    let off = idx * row_bytes;
+    ensure!(off + row_bytes <= w1_bytes.len(), "markov_w1 byte range out of bounds");
+    quant::dequant_row(Canonical::Bf16, &w1_bytes[off..off + row_bytes], out);
+    Ok(())
+}
+
 /// Single step of the DSpark Markov RNN head (`llama.cpp/src/models/dspark.cpp:360-380`).
 /// `joint_w` is row-major `[3*rank, 2*rank + 2*n_embd]`.
 pub fn markov_rnn_step(

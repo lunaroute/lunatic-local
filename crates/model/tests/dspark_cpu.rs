@@ -39,6 +39,14 @@ fn dspark_rope_and_markov_rnn_math() {
     let c0 = 1.0f32.tanh();
     assert!((new_st[0] - (g0 * 0.5 + (1.0 - g0) * c0)).abs() < 1e-6);
     assert!((markov[0] - 0.5f32.tanh()).abs() < 1e-6);
+
+    // 3. markov_w1_row_f32 bounds guard: in-range reads BF16, out-of-range returns Err (never panics)
+    let w1_bytes = [0x80u8, 0x3F, 0x00, 0x40]; // [1.0, 2.0] in BF16 (1 row of rank=2)
+    let mut row = [0.0f32; 2];
+    model::dspark::read_markov_w1_row(&w1_bytes, 2, 1, 0, &mut row).unwrap();
+    assert!((row[0] - 1.0).abs() < 1e-6 && (row[1] - 2.0).abs() < 1e-6);
+    assert!(model::dspark::read_markov_w1_row(&w1_bytes, 2, 1, 1, &mut row).is_err());
+    assert!(model::dspark::read_markov_w1_row(&w1_bytes, 2, 1, 200_063, &mut row).is_err());
 }
 
 #[test]
