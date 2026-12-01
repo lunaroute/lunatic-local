@@ -48,3 +48,61 @@ fn inkling_fixtures_token_exact() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn hf_dir_parses_string_and_array_merges_and_specials() -> Result<()> {
+    for array_merges in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let merges = if array_merges {
+            serde_json::json!([["Ġ", "t"], ["Ġt", "h"], ["e", "!"]])
+        } else {
+            serde_json::json!(["Ġ t", "Ġt h", "e !"])
+        };
+        let tok_json = serde_json::json!({
+            "model": {
+                "type": "BPE",
+                "ignore_merges": true,
+                "vocab": {
+                    "Ġ": 0,
+                    "t": 1,
+                    "h": 2,
+                    "e": 3,
+                    "!": 4,
+                    "Ġt": 5,
+                    "Ġth": 6,
+                    "Ġthe": 7,
+                    "Ã": 8,
+                    "©": 9
+                },
+                "merges": merges
+            },
+            "added_tokens": [
+                { "id": 10, "content": "<|content_model_end_sampling|>", "special": true },
+                { "id": 11, "content": "<|message_user|>", "special": true },
+                { "id": 12, "content": "<|content_text|>", "special": true },
+                { "id": 13, "content": "<|end_message|>", "special": true }
+            ]
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), serde_json::to_string(&tok_json)?)?;
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "inkling2_loop", "eos_token_id": 10}"#,
+        )?;
+
+        let tok = tokenizer::Tokenizer::from_hf_dir(dir.path())?;
+        assert_eq!(tok.bos(), None);
+        assert_eq!(tok.eos(), 10);
+
+        let text = "<|message_user|><|content_text|> the th!é<|end_message|>";
+        let ids = tok.encode(text)?;
+        assert_eq!(ids, vec![11, 12, 7, 6, 4, 8, 9, 13]);
+        assert_eq!(tok.decode(&ids)?, text);
+    }
+    Ok(())
+}
+
+#[test]
+fn hf_dir_missing_tokenizer_json_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(tokenizer::Tokenizer::from_hf_dir(dir.path()).is_err());
+}

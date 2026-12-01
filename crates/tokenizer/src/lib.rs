@@ -62,6 +62,109 @@ impl Tokenizer {
         Ok(Self { id_of, rank_of, specials, tok_text: tokens, bos, eos, pre, ignore_merges })
     }
 
+    /// Load a HuggingFace `tokenizer.json` (+ optional `config.json`) directory.
+    pub fn from_hf_dir(dir: &std::path::Path) -> Result<Self> {
+        use anyhow::Context;
+        let raw = std::fs::read_to_string(dir.join("tokenizer.json"))
+            .with_context(|| format!("missing {}/tokenizer.json", dir.display()))?;
+        let root: serde_json::Value = serde_json::from_str(&raw).context("parse tokenizer.json")?;
+        let model = root.get("model").context("tokenizer.json missing model")?;
+        let vocab = model
+            .get("vocab")
+            .and_then(|v| v.as_object())
+            .context("tokenizer.json missing model.vocab")?;
+
+        let added = root.get("added_tokens").and_then(|v| v.as_array());
+        let mut max_id = 0usize;
+        for (_, v) in vocab {
+            let id = v.as_u64().context("non-u64 vocab id")? as usize;
+            max_id = max_id.max(id);
+        }
+        if let Some(arr) = added {
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                    max_id = max_id.max(id as usize);
+                }
+            }
+        }
+
+        let mut tok_text = vec![String::new(); max_id + 1];
+        let mut id_of = HashMap::with_capacity(max_id + 1);
+        for (tok, v) in vocab {
+            let id = v.as_u64().unwrap() as u32;
+            tok_text[id as usize] = tok.clone();
+            id_of.insert(tok.clone(), id);
+        }
+
+        let mut specials = Vec::new();
+        if let Some(arr) = added {
+            for item in arr {
+                let id = item.get("id").and_then(|v| v.as_u64()).context("added_token missing id")? as u32;
+                let content = item.get("content").and_then(|v| v.as_str()).context("added_token missing content")?;
+                let is_special = item.get("special").and_then(|v| v.as_bool()).unwrap_or(false);
+                tok_text[id as usize] = content.to_string();
+                id_of.insert(content.to_string(), id);
+                if is_special && content.len() > 2 {
+                    specials.push((content.to_string(), id));
+                }
+            }
+        }
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut rank_of = HashMap::new();
+        if let Some(merges) = model.get("merges").and_then(|v| v.as_array()) {
+            for (i, entry) in merges.iter().enumerate() {
+                if let Some(s) = entry.as_str() {
+                    if let Some(sep) = s.as_bytes().get(1..).and_then(|b| b.iter().position(|&c| c == b' ')) {
+                        let sep = sep + 1;
+                        rank_of.insert((s[..sep].to_string(), s[sep + 1..].to_string()), i as u32);
+                    }
+                } else if let Some(pair) = entry.as_array() {
+                    if pair.len() == 2 {
+                        let l = pair[0].as_str().context("merge[0] not str")?;
+                        let r = pair[1].as_str().context("merge[1] not str")?;
+                        rank_of.insert((l.to_string(), r.to_string()), i as u32);
+                    }
+                }
+            }
+        }
+
+        let cfg_val: Option<serde_json::Value> = std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let model_type = cfg_val
+            .as_ref()
+            .and_then(|c| c.get("model_type").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let is_inkling = model_type.starts_with("inkling2") || id_of.contains_key("<|end_message|>");
+
+        let parse_id = |v: &serde_json::Value| -> Option<u32> {
+            v.as_u64()
+                .map(|n| n as u32)
+                .or_else(|| v.as_array()?.first()?.as_u64().map(|n| n as u32))
+        };
+        let cfg_eos = cfg_val.as_ref().and_then(|c| {
+            c.get("eos_token_id")
+                .and_then(parse_id)
+                .or_else(|| c.get("text_config").and_then(|t| t.get("eos_token_id")).and_then(parse_id))
+        });
+        let cfg_bos = cfg_val.as_ref().and_then(|c| {
+            c.get("bos_token_id")
+                .and_then(parse_id)
+                .or_else(|| c.get("text_config").and_then(|t| t.get("bos_token_id")).and_then(parse_id))
+        });
+
+        let (pre, ignore_merges, bos, eos) = if is_inkling {
+            let fallback_eos = id_of.get("<|content_model_end_sampling|>").copied().unwrap_or(200_006);
+            (PRE_GPT4O, true, None, cfg_eos.unwrap_or(fallback_eos))
+        } else {
+            let ign = model.get("ignore_merges").and_then(|v| v.as_bool()).unwrap_or(false);
+            (PRE_QWEN35, ign, cfg_bos, cfg_eos.unwrap_or(2))
+        };
+
+        Ok(Self { id_of, rank_of, specials, tok_text, bos, eos, pre, ignore_merges })
+    }
+
     pub fn bos(&self) -> Option<u32> { self.bos }
     pub fn eos(&self) -> u32 { self.eos }
 
