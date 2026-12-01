@@ -3,6 +3,7 @@
 //!   ./target/release/perf_inkling [--iters N] [--profile]
 //!   ./target/release/perf_inkling --draft models/dspark-Inkling-2-Mini-Q8_0.gguf [--n-draft 3] [--iters 128]
 //!   ./target/release/perf_inkling --pp 512 [--batch-m 4]
+//!   ./target/release/perf_inkling --ppl <text_file> [--draft <dspark.gguf>]
 use gguf::Gguf;
 use model::dspark::DsparkConfig;
 use model::dspark_gpu::DsparkGpu;
@@ -28,6 +29,7 @@ fn main() -> anyhow::Result<()> {
     let n_iters = flag_u32("--iters", 128);
     let n_draft = flag_u32("--n-draft", 3) as usize;
     let draft_path = flag_str("--draft");
+    let ppl_path = flag_str("--ppl");
     let pp_len = flag_u32("--pp", 0) as usize;
     let batch_m = flag_u32("--batch-m", if draft_path.is_some() { (n_draft + 1) as u32 } else { 4 }) as usize;
     let do_prof = args.iter().any(|a| a == "--profile");
@@ -41,6 +43,86 @@ fn main() -> anyhow::Result<()> {
     let mut graph = InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, 2048, batch_m)?;
     if std::env::var_os("INK_FULL_BAR").is_some() {
         graph.elide_barriers = false;
+    }
+
+    if let Some(pf) = ppl_path {
+        let text = std::fs::read_to_string(&pf)?;
+        let tok = Tokenizer::from_gguf(&g)?;
+        let mut ids = tok.encode(&text)?;
+        if ids.len() > 1400 { ids.truncate(1400); }
+        let n = ids.len();
+        println!("PPL eval on {pf}: {n} tokens (crossing SWA-1024 + tau boundary!)");
+        graph.reset_state(&gpu)?;
+        let mut nll_all = 0.0f64;
+        let mut nll_pre = 0.0f64; let mut c_pre = 0usize;
+        let mut nll_post = 0.0f64; let mut c_post = 0usize;
+        let mut top1_hits = 0usize;
+        for pos in 0..n - 1 {
+            let (pred, _) = graph.step(&gpu, &g, ids[pos], pos as u32)?;
+            let logits = graph.read_softcapped_logits(&gpu)?;
+            let target_id = ids[pos + 1] as usize;
+            if pred as usize == target_id { top1_hits += 1; }
+            let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let lse: f64 = logits.iter().map(|&v| ((v - mx) as f64).exp()).sum::<f64>().ln() + mx as f64;
+            let nll = lse - logits[target_id] as f64;
+            nll_all += nll;
+            if pos < 1024 { nll_pre += nll; c_pre += 1; } else { nll_post += nll; c_post += 1; }
+            if pos == 511 {
+                let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let top5: Vec<(usize, f64)> = pairs[..5].iter().map(|&(i, v)| (i, ((v as f64 - lse) * 1e4).round() / 1e4)).collect();
+                println!("lunatic pos=511  top-5: {top5:?}");
+            }
+        }
+        println!(
+            "lunatic local PPL ({} predicted toks): overall = {:.4} | pos<1024 ({c_pre}) = {:.4} | pos>=1024 ({c_post}) = {:.4} | top1 = {:.2}%",
+            n - 1,
+            (nll_all / (n - 1) as f64).exp(),
+            (nll_pre / c_pre.max(1) as f64).exp(),
+            (nll_post / c_post.max(1) as f64).exp(),
+            100.0 * top1_hits as f64 / (n - 1) as f64,
+        );
+        // Continue 32 tokens past pos>=1024 with plain M=1 AND (if --draft) DSpark -> verify SWA ring wrap!
+        let (last_tok, _) = graph.step(&gpu, &g, ids[n - 1], (n - 1) as u32)?;
+        {
+            let logits = graph.read_softcapped_logits(&gpu)?;
+            let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let lse: f64 = logits.iter().map(|&v| ((v - mx) as f64).exp()).sum::<f64>().ln() + mx as f64;
+            let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let top5: Vec<(usize, f64)> = pairs[..5].iter().map(|&(i, v)| (i, ((v as f64 - lse) * 1e4).round() / 1e4)).collect();
+            println!("lunatic pos={} top-5: {top5:?}", n - 1);
+        }
+        let mut plain_cont = vec![last_tok];
+        let mut cur = last_tok;
+        for i in 0..31usize {
+            let (nt, _) = graph.step(&gpu, &g, cur, (n + i) as u32)?;
+            plain_cont.push(nt);
+            cur = nt;
+        }
+        println!("post-{} plain continuation (32 tok): {:?}", n, plain_cont);
+        println!("post-{} plain text: {:?}", n, tok.decode(&plain_cont));
+        if let Some(dp) = draft_path {
+            let g_dft = Gguf::open(Path::new(&dp))?;
+            let dcfg = DsparkConfig::from_gguf(&g_dft)?;
+            let mut dspark = DsparkGpu::new(&g_dft, &dcfg, &graph, &gpu, 2048, n_draft)?;
+            graph.reset_state(&gpu)?;
+            dspark.reset(&gpu)?;
+            let (spec_cont, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &ids, 32, &mut |_| true)?;
+            println!(
+                "post-{} DSpark continuation match: {} (accept {}/{} = {:.1}%)",
+                n,
+                spec_cont == plain_cont,
+                stats.accepted,
+                stats.drafted,
+                if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 },
+            );
+            if spec_cont != plain_cont {
+                println!("  PLAIN : {plain_cont:?}");
+                println!("  DSPARK: {spec_cont:?}");
+            }
+        }
+        return Ok(());
     }
 
     if let Some(dp) = draft_path {
