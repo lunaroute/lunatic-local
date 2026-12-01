@@ -129,15 +129,22 @@ fn run_cuda(
             "Write a Rust function that merges two sorted slices into a Vec<i32> without extra sorting.",
             "Summarize the trade-off between B-trees and LSM-trees for write-heavy storage engines.",
         ];
+        let mut spec_outs = Vec::with_capacity(prompts.len());
+        for p in &prompts {
+            let rendered = serve::Engine::render_chat_inkling(None, &[("user".into(), (*p).into())]);
+            let ids = tok.encode(&rendered)?;
+            runner.reset()?;
+            spec_outs.push(runner.generate_stream(&ids, 96, None, &mut |t| t != tok.eos() && t != 200_010)?);
+        }
+        drop(runner);
+
         let mut plain_runner = cuda::InklingCuda::open(model_dir, ctx, chunk, false)?;
         let mut exact_matches = 0usize;
-        for (pi, p) in prompts.iter().enumerate() {
+        for (pi, (p, (s_out, stats))) in prompts.iter().zip(spec_outs).enumerate() {
             let rendered = serve::Engine::render_chat_inkling(None, &[("user".into(), (*p).into())]);
             let ids = tok.encode(&rendered)?;
             plain_runner.reset()?;
             let (p_out, _) = plain_runner.generate_stream(&ids, 96, None, &mut |t| t != tok.eos() && t != 200_010)?;
-            runner.reset()?;
-            let (s_out, stats) = runner.generate_stream(&ids, 96, None, &mut |t| t != tok.eos() && t != 200_010)?;
             let same = p_out == s_out;
             if same {
                 exact_matches += 1;

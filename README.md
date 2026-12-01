@@ -9,9 +9,9 @@ kernels, native speculative decoding, and zero-bloat serving.
 
 | Platform | Backend | Status |
 |---|---|---|
+| **NVIDIA Blackwell** (RTX 5090, `sm_120a`, 32 GB GDDR7) | CUDA (native FP4/FP8 MMA + CUDA Graphs) | **Supported** (tuned & benchmarked) |
 | **Intel Panther Lake** (Arc B390 / Xe3 iGPU, UMA) | Vulkan compute | **Supported** (tuned & benchmarked) |
 | **AMD Strix Halo** (RDNA 3.5 unified-memory APU) | Vulkan compute | **Planned** (next) |
-| **NVIDIA GPUs** | CUDA (native) + Vulkan | **Planned** |
 | **AMD discrete GPUs** | Vulkan / ROCm | **Planned** |
 | **Apple Silicon (Mac)** | Metal | **Planned** |
 
@@ -40,13 +40,20 @@ kernels, native speculative decoding, and zero-bloat serving.
 ### Build
 
 ```bash
+# Default Vulkan build (Intel/AMD/Linux with glslc)
 cargo build --release --bin lunatic-local
+
+# Native NVIDIA Blackwell CUDA build (sm_120a, no glslc/Vulkan required)
+CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bins
 ```
 
 ### Serve a model
 
 ```bash
-# First run automatically builds the faithful .qsc sidecar cache if missing
+# NVIDIA RTX 5090 (CUDA sm_120a): loads Thinking Machines' native NVFP4+MXFP8+BF16 safetensors + 8-token mtp.safetensors directly
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
+
+# Vulkan (Intel/AMD): first run automatically builds the faithful .qsc sidecar cache if missing
 ./target/release/lunatic-local serve models/Inkling-2-Mini-UD-IQ4_XS.gguf \
   --draft models/dspark-Inkling-2-Mini-Q8_0.gguf \
   --port 8080 --ctx 2048
@@ -74,6 +81,29 @@ lunatic-local info <model.gguf> [--ctx N] [--slots N]
 lunatic-local bench <model.gguf> [--iters N]
 lunatic-local serve <model.gguf> [--draft <dspark.gguf>] [--n-draft N] [--port N] [--ctx N]
 ```
+
+## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
+
+Measured on NVIDIA GeForce RTX 5090 (32 GB GDDR7 @ 1,792 GB/s, CC `12.0` / `sm_120a`, PCIe Gen5 x16,
+driver `610.57.04`, CUDA `13.1`, `ctx = 32,768`) loading Thinking Machines' untouched native
+checkpoint (`thinkingmachines/Inkling-2-Mini`: L0–19 `NVFP4` experts + L20–23 `MXFP8` experts + `BF16`
+dense + native 8-token `mtp.safetensors` DSpark) against clean upstream `llama.cpp` `a1973da`
+(`2026-12-01`, `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120`, `BLACKWELL_NATIVE_FP4=1`, `USE_GRAPHS=1`)
+on `ggml-org/Inkling-2-Mini-GGUF:NVFP4` (`Inkling-2-Mini-NVFP4.gguf` + `dspark-Inkling-2-Mini-Q8_0.gguf`).
+
+| Engine / mode | `pp512` (t/s) | `pp4096` (t/s) | `tg128` (t/s) | `tg512` code HTTP (t/s) | PPL (`README.md`) | VRAM (`ctx=32K`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`lunatic-local` CUDA + DSpark (`bs=8`, BF16 default)** | **10,214.2** | **11,029.1** | **358.38** *(2.79 ms/tok)* | **410.80** *(1.246 s E2E)* | **3.4053** | 23.14 GiB |
+| **`lunatic-local` CUDA + DSpark (`bs=8`, `INK_FP8_UNEMBED=1`)** | 10,214.2 | 11,029.1 | **377.40** *(2.65 ms/tok)* | — | **3.4033** | 22.42 GiB |
+| **`lunatic-local` CUDA plain (`m=1`, `--no-draft`)** | **10,214.2** | **11,029.1** | **138.46** *(144.17 FP8)* | 133.60 *(139.69 CLI)* | **3.4053** | 22.39 GiB |
+| `llama.cpp` `a1973da` CUDA + DSpark (`llama-server`, `n_max=3`) | 7,405.3 | 6,070.3 | 173.68 *(163.99 wall)* | 213.24 *(217.28 dec)* | 3.5431 ± 0.2009 | 19.54 GiB |
+| `llama.cpp` `a1973da` CUDA + DSpark (`llama-server`, `n_max=7`) | 7,405.3 | 6,070.3 | 142.34 *(136.19 wall)* | 193.87 *(197.18 dec)* | 3.5431 ± 0.2009 | 19.55 GiB |
+| `llama.cpp` `a1973da` CUDA plain (`llama-bench -ngl 99 -fa 1`) | 7,405.3 | 6,070.3 | 128.82 | 129.21 | 3.5431 ± 0.2009 | ~19.0 GiB |
+
+Key RTX 5090 highlights vs latest `llama.cpp` CUDA (`sm_120`):
+- **`2.06×–2.17×` faster `tg128` decode** (`358.4–377.4` vs `173.7 tok/s`) and **`1.93×` faster 512-token end-to-end HTTP coding throughput** (`410.8` vs `213.2 tok/s`) with native 8-token CUDA-graphed DSpark (`0.1 ms` draft cost, `5.04 tok/round` mean acceptance).
+- **`+37.9%` faster `pp512` (`10,214 tok/s`) and `+81.7%` faster `pp4096` (`11,029 tok/s`)** via `HMMA.16816` `cp.async` FlashAttention-2 + hardware `OMMA.SF.16864` NVFP4 & `QMMA.SF.16832` MXFP8 grouped MoE.
+- **Lower perplexity (`3.4053` vs `3.5431`)** across the `pos = 0..1400` SWA-1024 wrap (`3.1223` post-1024) by running Thinking Machines' untouched `MXFP8` L20–23 experts and `BF16` dense weights directly without GGUF `Q8_0` re-quantization.
 
 ## Benchmarks (Intel Panther Lake — Arc B390 iGPU)
 
@@ -122,6 +152,7 @@ Validated against clean upstream `llama.cpp` (`779b413` / `b94959a`) and CPU F32
 
 ```
 crates/
+  cuda/       Native sm_120a Blackwell CUDA runtime, NVFP4/MXFP8 MMA kernels, safetensors loader, InklingCuda + 8-token MtpCuda
   gguf/       Zero-copy GGUF parser and metadata/tensor reader
   quant/      De/quantization tables, dp4a reference GEMV, canonical layouts
   sidecar/    Aligned .qsc weight-relayout cache builder & mmap loader
