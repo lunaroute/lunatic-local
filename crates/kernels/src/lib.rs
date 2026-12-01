@@ -1,7 +1,7 @@
 //! GPU decode kernels over the sidecar's two streams.
 //!
 //! Two shaders:
-//! - `gemv_l4t` — the dp4a IQ4_XS kernel ported from qwen-engine v2, measured
+//! - `gemv_l4t` — dp4a IQ4_XS decode GEMV kernel, measured
 //!   at 100-103.5 GB/s at grid scale (llama.cpp: 82). Used for the flagship
 //!   format, which is 56% of this model's bytes.
 //! - `gemv` — the generic decode-then-dot kernel for every other format.

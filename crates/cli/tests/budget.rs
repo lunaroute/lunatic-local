@@ -1,4 +1,4 @@
-use qwen_cli::budget::{report, Hparams};
+use lunatic_local::budget::{report, Hparams};
 
 const MODEL: &str = "../../models/Qwen3.8-27B-UD-IQ4_XS.gguf";
 

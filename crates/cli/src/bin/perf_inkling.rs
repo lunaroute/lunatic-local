@@ -1,4 +1,4 @@
-//! Warm/cool GPU benchmark for Inkling 2 Mini in lunatic local (plain, batched prefill, and DSpark speculative).
+//! Warm/cool GPU benchmark for Inkling 2 Mini in lunatic-local (plain, batched prefill, and DSpark speculative).
 //! Run:
 //!   ./target/release/perf_inkling [--iters N] [--profile]
 //!   ./target/release/perf_inkling --draft models/dspark-Inkling-2-Mini-Q8_0.gguf [--n-draft 3] [--iters 128]
@@ -71,11 +71,11 @@ fn main() -> anyhow::Result<()> {
                 let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
                 pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
                 let top5: Vec<(usize, f64)> = pairs[..5].iter().map(|&(i, v)| (i, ((v as f64 - lse) * 1e4).round() / 1e4)).collect();
-                println!("lunatic pos=511  top-5: {top5:?}");
+                println!("lunatic-local pos=511  top-5: {top5:?}");
             }
         }
         println!(
-            "lunatic local PPL ({} predicted toks): overall = {:.4} | pos<1024 ({c_pre}) = {:.4} | pos>=1024 ({c_post}) = {:.4} | top1 = {:.2}%",
+            "lunatic-local PPL ({} predicted toks): overall = {:.4} | pos<1024 ({c_pre}) = {:.4} | pos>=1024 ({c_post}) = {:.4} | top1 = {:.2}%",
             n - 1,
             (nll_all / (n - 1) as f64).exp(),
             (nll_pre / c_pre.max(1) as f64).exp(),
@@ -91,7 +91,7 @@ fn main() -> anyhow::Result<()> {
             let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
             pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
             let top5: Vec<(usize, f64)> = pairs[..5].iter().map(|&(i, v)| (i, ((v as f64 - lse) * 1e4).round() / 1e4)).collect();
-            println!("lunatic pos={} top-5: {top5:?}", n - 1);
+            println!("lunatic-local pos={} top-5: {top5:?}", n - 1);
         }
         let mut plain_cont = vec![last_tok];
         let mut cur = last_tok;
@@ -159,7 +159,7 @@ fn main() -> anyhow::Result<()> {
         let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
         let mean_len = if stats.rounds > 0 { (stats.accepted + stats.rounds) as f64 / stats.rounds as f64 } else { 1.0 };
         println!(
-            "lunatic local DSpark (n_draft={n_draft}, {n_gen} tok, prompt={} tok): \
+            "lunatic-local DSpark (n_draft={n_draft}, {n_gen} tok, prompt={} tok): \
              decode = {:.2} tok/s ({:.2} ms/tok) | total = {:.2} tok/s",
             prompt.len(),
             n_gen as f64 / decode_wall,
@@ -212,7 +212,7 @@ fn main() -> anyhow::Result<()> {
             pos += 1;
         }
         let secs = t_pp.elapsed().as_secs_f64();
-        println!("lunatic local prefill (pp{pp_len}, batch_m={batch_m}): {:.2} tok/s ({:.2} ms/tok, {:.1} ms total)", pp_len as f64 / secs, 1000.0 * secs / pp_len as f64, secs * 1000.0);
+        println!("lunatic-local prefill (pp{pp_len}, batch_m={batch_m}): {:.2} tok/s ({:.2} ms/tok, {:.1} ms total)", pp_len as f64 / secs, 1000.0 * secs / pp_len as f64, secs * 1000.0);
         if do_prof {
             graph.profile_batch_categories(&gpu, &g, 371, 64)?;
         }
@@ -242,7 +242,7 @@ fn main() -> anyhow::Result<()> {
     }
     let wall = t_wall.elapsed().as_secs_f64();
     println!(
-        "lunatic local decode ({n_iters} tok): wall = {:.2} ms/tok ({:.2} tok/s) | gpu = {:.2} ms/tok ({:.2} tok/s)",
+        "lunatic-local decode ({n_iters} tok): wall = {:.2} ms/tok ({:.2} tok/s) | gpu = {:.2} ms/tok ({:.2} tok/s)",
         1000.0 * wall / n_iters as f64,
         n_iters as f64 / wall,
         1000.0 * gpu_secs / n_iters as f64,

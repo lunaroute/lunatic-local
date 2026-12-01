@@ -1,5 +1,5 @@
 #version 450
-// IQ4_XS decode GEMV via dp4a -- ported verbatim from qwen-engine v2, the
+// IQ4_XS decode GEMV via dp4a (subgroup-butterfly reduction, 4 lanes/sub-block).
 // kernel measured at 100-103.5 GB/s at grid scale (llama.cpp: 82). The sidecar
 // stores Iq4Xs in exactly the two-stream layout this kernel expects:
 //   codes  : n_blocks * 128 B per row, block-aligned

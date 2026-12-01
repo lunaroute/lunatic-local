@@ -1,6 +1,6 @@
-//! The local inference server (**lunatic local**): /v1/chat/completions +
-//! /v1/messages over hyper, one request at a time, supporting both Qwen3.5 (MTP)
-//! and Inkling 2 Mini (`inkling2_loop`) automatically by `general.architecture`.
+//! The `lunatic-local` inference server: `/v1/chat/completions` +
+//! `/v1/messages` over hyper, one request at a time, auto-detecting model
+//! architecture from `general.architecture`.
 
 use anyhow::Result;
 use model::dspark::DsparkConfig;

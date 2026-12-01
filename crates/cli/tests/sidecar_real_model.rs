@@ -1,4 +1,4 @@
-//! Real-model checks. Run with: cargo test -p qwen -- --ignored --nocapture
+//! Real-model checks. Run with: cargo test -p lunatic-local -- --ignored --nocapture
 const MODEL: &str = "../../models/Qwen3.8-27B-UD-IQ4_XS.gguf";
 
 #[test]

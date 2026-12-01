@@ -1,6 +1,5 @@
-//! Model graph: hyperparameters, block kinds, and the complete tensor
-//! inventory for the qwen35 architecture (48 GDN + 16 gated-attention trunk
-//! blocks + 1 MTP layer), ported from llama.cpp/src/models/qwen35.cpp.
+//! Model graphs, hyperparameters, CPU reference oracles, and Vulkan decode
+//! engines for `lunatic-local` (`qwen35`, `inkling2_loop`, and `dflash`/DSpark).
 pub mod blocks;
 pub mod config;
 pub mod cpu;

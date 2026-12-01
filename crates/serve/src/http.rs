@@ -67,7 +67,7 @@ fn sse_resp(rx: mpsc::UnboundedReceiver<String>) -> Response<Body> {
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    eprintln!("lunatic serve: http://{addr} (/v1/chat/completions, /v1/messages)");
+    eprintln!("lunatic-local serve: http://{addr} (/v1/chat/completions, /v1/messages)");
     loop {
         let (stream, _) = listener.accept().await?;
         let engine = engine.clone();

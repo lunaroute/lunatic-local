@@ -30,10 +30,10 @@ fn open_or_build(model: &Path, align: u64) -> Result<sidecar::Sidecar> {
 fn usage() -> ! {
     eprintln!(
         "usage:
-  lunatic sidecar build <model.gguf> [--align N]
-  lunatic info <model.gguf> [--ctx N] [--slots N]
-  lunatic bench <model.gguf> [--iters N]
-  lunatic serve <model.gguf> [--draft <dspark.gguf>] [--n-draft N] [--port N] [--ctx N]"
+  lunatic-local sidecar build <model.gguf> [--align N]
+  lunatic-local info <model.gguf> [--ctx N] [--slots N]
+  lunatic-local bench <model.gguf> [--iters N]
+  lunatic-local serve <model.gguf> [--draft <dspark.gguf>] [--n-draft N] [--port N] [--ctx N]"
     );
     std::process::exit(2)
 }
@@ -86,7 +86,7 @@ fn main() -> Result<()> {
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?.as_str());
             let g = gguf::Gguf::open(model)?;
-            let hp = qwen_cli::budget::Hparams::from_model(&g)?;
+            let hp = lunatic_local::budget::Hparams::from_model(&g)?;
             let ctx = flag("--ctx", 8192) as u32;
             let slots = flag("--slots", 1) as u32;
             println!(
@@ -104,7 +104,7 @@ fn main() -> Result<()> {
                 hp.ssm_layers,
                 g.meta.get_u32("qwen35.embedding_length").unwrap_or(0)
             );
-            let b = qwen_cli::budget::report(&hp, ctx, slots);
+            let b = lunatic_local::budget::report(&hp, ctx, slots);
             println!(
                 "\n  ctx {} x {} slot(s)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB   (soft limit {:.2} GiB)",
                 ctx, slots, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib

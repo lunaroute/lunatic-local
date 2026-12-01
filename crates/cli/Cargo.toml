@@ -1,18 +1,14 @@
 [package]
-name = "qwen"
+name = "lunatic-local"
 version.workspace = true
 edition.workspace = true
 
 [lib]
-name = "qwen_cli"
+name = "lunatic_local"
 path = "src/lib.rs"
 
 [[bin]]
-name = "qwen"
-path = "src/main.rs"
-
-[[bin]]
-name = "lunatic"
+name = "lunatic-local"
 path = "src/main.rs"
 
 [dependencies]

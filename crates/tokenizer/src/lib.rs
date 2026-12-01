@@ -1,5 +1,5 @@
-//! Qwen tokenizer: gpt2-style byte-level BPE with the qwen35 pre-tokenizer,
-//! reproducing llama.cpp's `tokenize` for this model exactly.
+//! Byte-level BPE tokenizer for `lunatic-local` supporting multiple model
+//! pre-tokenizers with exact `llama.cpp` parity.
 
 use anyhow::Result;
 use std::collections::HashMap;

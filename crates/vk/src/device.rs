@@ -37,7 +37,7 @@ impl Gpu {
         unsafe {
             let entry = ash::Entry::load()?;
             let app_info = vk::ApplicationInfo::default()
-                .application_name(c"qwen-engine")
+                .application_name(c"lunatic-local")
                 .api_version(vk::make_api_version(0, 1, 3, 0));
             let instance = entry.create_instance(
                 &vk::InstanceCreateInfo::default().application_info(&app_info),
