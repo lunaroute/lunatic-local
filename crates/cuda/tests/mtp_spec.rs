@@ -109,3 +109,23 @@ fn dspark_clamps_cleanly_near_ctx_limit_and_sink_early_stop() -> Result<()> {
     assert_eq!(s1, s2);
     Ok(())
 }
+
+#[test]
+fn sampled_generate_stream_rejects_ctx_overflow_cleanly_and_skips_mtp_taps() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let mut gpu = InklingCuda::open(dir.path(), 16, 16, true)?;
+    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05 };
+
+    // 17-token prompt on ctx=16 with temp=0.7 must fail BEFORE mutating slot.pos!
+    let too_long: Vec<u32> = (0..17u32).collect();
+    assert!(gpu.generate_stream(&too_long, 4, Some((&scfg, 7)), &mut |_| true).is_err());
+    assert_eq!(gpu.pos(), 0, "failed sampled prefill must not advance slot.pos");
+
+    // Valid sampled turn must NOT advance mtp_len (no wasted MTP KV GEMMs when temp > 0)!
+    let ok_prompt: Vec<u32> = vec![1, 2, 3, 4, 5, 6];
+    let (out, _) = gpu.generate_stream(&ok_prompt, 5, Some((&scfg, 7)), &mut |_| true)?;
+    assert_eq!(out.len(), 5);
+    assert_eq!(gpu.mtp_len(), 0, "sampled temp>0 turn should not run MTP commit_taps");
+    Ok(())
+}

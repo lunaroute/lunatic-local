@@ -489,6 +489,14 @@ impl InklingCuda {
         self.mtp.is_some()
     }
 
+    pub fn pos(&self) -> usize {
+        self.slot.pos
+    }
+
+    pub fn mtp_len(&self) -> usize {
+        self.slot.mtp_len
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.ctx.bind()?;
         self.slot.pos = 0;
@@ -532,6 +540,10 @@ impl InklingCuda {
     pub fn prefill(&mut self, ids: &[u32], capture_taps: bool) -> Result<u32> {
         if ids.is_empty() {
             bail!("prefill requires at least 1 token");
+        }
+        let vocab_cap = self.cfg.text.vocab_size;
+        if let Some(&bad) = ids.iter().find(|&&t| (t as usize) >= vocab_cap) {
+            bail!("prefill token id {bad} out of range (vocab_size={vocab_cap})");
         }
         if self.slot.pos + ids.len() > self.slot.ctx_cap {
             bail!("prefill pos {} + len {} exceeds ctx {}", self.slot.pos, ids.len(), self.slot.ctx_cap);
@@ -621,6 +633,9 @@ impl InklingCuda {
 
     /// CUDA-graphed single-token greedy decode step (`m = 1`).
     pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
+        if (tok as usize) >= self.cfg.text.vocab_size {
+            bail!("step_m1 token id {tok} out of range (vocab_size={})", self.cfg.text.vocab_size);
+        }
         if pos + 1 > self.slot.ctx_cap {
             bail!("step_m1 pos {pos} + 1 exceeds ctx {}", self.slot.ctx_cap);
         }
@@ -648,6 +663,14 @@ impl InklingCuda {
 
     /// Teacher-forced 1-token step returning `(argmax, softcapped_logits[..unpadded_vocab_size])`.
     pub fn step_logits(&mut self, tok: u32, pos: usize) -> Result<(u32, Vec<f32>)> {
+        let cap_taps = self.mtp.is_some() && self.slot.mtp_len == pos;
+        self.step_logits_inner(tok, pos, cap_taps)
+    }
+
+    fn step_logits_inner(&mut self, tok: u32, pos: usize, capture_taps: bool) -> Result<(u32, Vec<f32>)> {
+        if (tok as usize) >= self.cfg.text.vocab_size {
+            bail!("step_logits token id {tok} out of range (vocab_size={})", self.cfg.text.vocab_size);
+        }
         if pos + 1 > self.slot.ctx_cap {
             bail!("step_logits pos {pos} + 1 exceeds ctx {}", self.slot.ctx_cap);
         }
@@ -656,7 +679,7 @@ impl InklingCuda {
         let pos_i32 = pos as i32;
         self.scratch.d_tokens.write_async(0, &tok_i32.to_le_bytes(), &self.stream)?;
         self.slot.d_pos.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
-        let cap_taps = self.mtp.is_some();
+        let cap_taps = capture_taps && self.mtp.is_some();
         let h = self.cfg.text.hidden_size;
         let mut emb = Ink2EmbedArgs {
             tokens: self.scratch.d_tokens.ptr(),
@@ -857,19 +880,26 @@ impl InklingCuda {
         if ids.is_empty() || max_new == 0 {
             return Ok((Vec::new(), stats));
         }
+        let vocab_cap = self.cfg.text.vocab_size;
+        if let Some(&bad) = ids.iter().find(|&&t| (t as usize) >= vocab_cap) {
+            bail!("prompt token id {bad} out of range (vocab_size={vocab_cap})");
+        }
+        if self.slot.pos + ids.len() > self.slot.ctx_cap {
+            bail!("prompt pos {} + len {} exceeds ctx {}", self.slot.pos, ids.len(), self.slot.ctx_cap);
+        }
         let greedy = sample.is_none_or(|(sc, _)| sc.temp <= 0.0);
-        let use_spec = greedy && self.mtp.is_some();
+        let use_spec = greedy && self.mtp.is_some() && self.slot.mtp_len == self.slot.pos;
         let mut rng = sample.map_or(1u64, |(_, seed)| seed.max(1));
 
         let t_pre = std::time::Instant::now();
         let mut anchor = if greedy {
             self.prefill(ids, use_spec)?
         } else {
-            // Prefill all-but-last, then step_logits on last token to sample with SampleCfg
             if ids.len() > 1 {
                 let _ = self.prefill(&ids[..ids.len() - 1], false)?;
             }
-            let (_, logits) = self.step_logits(ids[ids.len() - 1], ids.len() - 1)?;
+            let pos = self.slot.pos;
+            let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], pos, false)?;
             sample_host_logits(&logits, sample.unwrap().0, &mut rng)
         };
         stats.prefill_secs = t_pre.elapsed().as_secs_f64();
@@ -891,10 +921,9 @@ impl InklingCuda {
                 let t_v = std::time::Instant::now();
                 let pos = self.slot.pos;
                 let tok = if greedy {
-                    let t = self.step_m1(anchor, pos)?;
-                    t
+                    self.step_m1(anchor, pos)?
                 } else {
-                    let (_, logits) = self.step_logits(anchor, pos)?;
+                    let (_, logits) = self.step_logits_inner(anchor, pos, false)?;
                     sample_host_logits(&logits, sample.unwrap().0, &mut rng)
                 };
                 stats.verify_secs += t_v.elapsed().as_secs_f64();

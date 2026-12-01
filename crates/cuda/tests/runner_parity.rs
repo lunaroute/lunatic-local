@@ -82,3 +82,21 @@ fn ctx_overflow_returns_err_before_gpu_write() -> Result<()> {
     assert!(gpu.step_m1(tok, 16).is_err());
     Ok(())
 }
+
+#[test]
+fn invalid_token_id_returns_err_without_poisoning_cuda_context() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, false)?;
+    let mut gpu = InklingCuda::open(dir.path(), 32, 16, false)?;
+    let bad = cfg.text.vocab_size as u32;
+
+    assert!(gpu.prefill(&[1, bad, 2], false).is_err());
+    assert!(gpu.prefill(&[u32::MAX], false).is_err());
+    assert!(gpu.step_m1(bad, 0).is_err());
+    assert!(gpu.step_logits(u32::MAX, 0).is_err());
+
+    // Context must remain healthy for subsequent valid work!
+    let ok_tok = gpu.prefill(&[1, 2, 3], false)?;
+    assert!((ok_tok as usize) < cfg.text.unpadded_vocab_size);
+    Ok(())
+}

@@ -363,6 +363,7 @@ name = "lunatic-local"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cuda",
  "gguf",
  "half",
  "kernels",
@@ -542,6 +543,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "cuda",
  "futures-core",
  "gguf",
  "http-body-util",
@@ -550,6 +552,7 @@ dependencies = [
  "model",
  "serde_json",
  "sidecar",
+ "tempfile",
  "tokenizer",
  "tokio",
  "vk",

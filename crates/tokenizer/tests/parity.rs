@@ -106,3 +106,26 @@ fn hf_dir_missing_tokenizer_json_errors() {
     let dir = tempfile::tempdir().unwrap();
     assert!(tokenizer::Tokenizer::from_hf_dir(dir.path()).is_err());
 }
+
+#[test]
+fn hf_dir_decodes_non_ascii_added_tokens_without_panic() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tok_json = serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "ignore_merges": true,
+            "vocab": { "a": 0 },
+            "merges": []
+        },
+        "added_tokens": [
+            { "id": 1, "content": "<|end_message|>", "special": true },
+            { "id": 2, "content": "🎉🚀", "special": true }
+        ]
+    });
+    std::fs::write(dir.path().join("tokenizer.json"), serde_json::to_string(&tok_json)?)?;
+    let tok = tokenizer::Tokenizer::from_hf_dir(dir.path())?;
+    let ids = tok.encode("a🎉🚀<|end_message|>")?;
+    assert_eq!(ids, vec![0, 2, 1]);
+    assert_eq!(tok.decode(&ids)?, "a🎉🚀<|end_message|>");
+    Ok(())
+}

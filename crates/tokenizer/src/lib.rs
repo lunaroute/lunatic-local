@@ -102,8 +102,9 @@ impl Tokenizer {
                 let id = item.get("id").and_then(|v| v.as_u64()).context("added_token missing id")? as u32;
                 let content = item.get("content").and_then(|v| v.as_str()).context("added_token missing content")?;
                 let is_special = item.get("special").and_then(|v| v.as_bool()).unwrap_or(false);
-                tok_text[id as usize] = content.to_string();
-                id_of.insert(content.to_string(), id);
+                let encoded = Self::byte_encode(content.as_bytes());
+                tok_text[id as usize] = encoded.clone();
+                id_of.insert(encoded, id);
                 if is_special && content.len() > 2 {
                     specials.push((content.to_string(), id));
                 }
