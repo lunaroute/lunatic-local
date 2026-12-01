@@ -158,3 +158,14 @@ fn fp8_global_kv_dspark_bs8_rollback_is_bit_identical() -> Result<()> {
     assert!(live_stats.accepted >= 2);
     Ok(())
 }
+
+#[test]
+fn scripted_bs8_rejects_runner_without_mtp_instead_of_panicking() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let mut no_mtp = InklingCuda::open_with_opts(dir.path(), 128, 32, false, false, false, true)?;
+    assert!(!no_mtp.has_mtp());
+    let res = no_mtp.generate_scripted_bs8_for_test(&[1, 2, 3], 12, &[4; 12], 0);
+    assert!(res.is_err(), "expected clean Err when MTP is disabled, not panic or success");
+    Ok(())
+}

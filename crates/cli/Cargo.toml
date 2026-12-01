@@ -73,3 +73,6 @@ serve = { path = "../serve", default-features = false }
 tokenizer = { path = "../tokenizer" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 half.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

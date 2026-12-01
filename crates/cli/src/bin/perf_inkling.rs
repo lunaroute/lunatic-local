@@ -10,6 +10,27 @@ use std::path::Path;
 use tokenizer::Tokenizer;
 
 #[cfg(feature = "cuda")]
+fn open_plain_for_parity(model_dir: &Path, ctx: usize, chunk: usize, fp8_unembed: bool, eff_kv_fp8: bool) -> Result<cuda::InklingCuda> {
+    cuda::InklingCuda::open_with_opts(model_dir, ctx, chunk, false, false, fp8_unembed, eff_kv_fp8)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_parity_plain_runner_preserves_kv_fp8_and_chunk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, true)?;
+        let plain = open_plain_for_parity(dir.path(), 512, 64, false, true)?;
+        assert!(!plain.has_mtp());
+        assert!(plain.kv_fp8());
+        assert_eq!(plain.chunk, 64);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn run_cuda(
     model_dir: &Path,
@@ -271,7 +292,7 @@ fn run_cuda(
         }
         drop(runner);
 
-        let mut plain_runner = cuda::InklingCuda::open(model_dir, ctx, chunk, false)?;
+        let mut plain_runner = open_plain_for_parity(model_dir, ctx, chunk, fp8_unembed, eff_kv_fp8)?;
         let mut exact_matches = 0usize;
         for (pi, (p, (s_out, stats))) in prompts.iter().zip(spec_outs).enumerate() {
             let rendered = serve::Engine::render_chat_inkling(None, &[("user".into(), (*p).into())]);

@@ -118,5 +118,11 @@ fn cuda_engine_supports_kv_fp8_and_chunk_opts() -> anyhow::Result<()> {
         true
     })?;
     assert_eq!(toks.len(), 8);
+    drop(eng);
+
+    // Also verify ctx > 196_608 auto-enables kv_fp8 and n_draft == 0 skips MTP cleanly!
+    let eng_auto = Engine::open_with_draft(dir.path(), None, 0, 196_609)?;
+    assert!(!eng_auto.has_draft());
+    assert!(eng_auto.kv_fp8());
     Ok(())
 }

@@ -187,6 +187,7 @@ impl SingleSlot {
         let d_draft_toks = DeviceBuffer::alloc(ctx, (bs * 4).max(32))?;
         d_draft_toks.zero()?;
         let d_sconv_ptrs = DeviceBuffer::alloc(ctx, (t.num_visits() * 4 * 2 * 8).max(64))?;
+        d_sconv_ptrs.zero()?;
 
         Ok(Self {
             ctx_cap,
@@ -778,6 +779,9 @@ impl InklingCuda {
         truth: &[u32],
         corrupt_every: usize,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        if !self.has_mtp() {
+            bail!("generate_scripted_bs8_for_test requires MTP loaded (load_mtp = true)");
+        }
         let mut stats = CudaSpecStats::default();
         let mut anchor = self.prefill(ids, self.mtp.is_some())?;
         let mut out = vec![anchor];
@@ -1082,7 +1086,7 @@ impl InklingCuda {
     ) -> Result<()> {
         let t_cfg = self.cfg.text.clone();
         let h = t_cfg.hidden_size;
-        let tap_visits: Vec<usize> = if capture_taps {
+        let tap_visits: Vec<usize> = if capture_taps && self.mtp.is_some() {
             self.cfg.mtp.as_ref().map(|m| m.target_layer_ids.clone()).unwrap_or_default()
         } else {
             Vec::new()
