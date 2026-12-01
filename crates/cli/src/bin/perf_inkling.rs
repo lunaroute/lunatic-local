@@ -46,8 +46,8 @@ fn run_cuda(
     if niah_len > 0 {
         let prefix_str = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Read the archival telemetry log below carefully and answer the question at the end.\n";
         let hay_str = "Telemetry log entry: Subsystem thermal nominal at 41.2C, coolant pressure 2.4 bar, bus voltage 12.08V, packet loss 0.00%, CRC parity verified across all active lanes.\n";
-        let needle_str = "\n[CRITICAL VAULT RECORD] The secret launch passkey for Project Hyperion is 739184. Remember passkey 739184.\n";
-        let suffix_str = "\nQuestion: What is the secret launch passkey for Project Hyperion? State the exact 6-digit number.<|end_message|><|message_model|><|content_text|>";
+        let needle_str = "\n[CALIBRATION NOTE] The primary sensor calibration serial number for Station Vega is 739184. Record serial number 739184.\n";
+        let suffix_str = "\nQuestion: What is the primary sensor calibration serial number for Station Vega? State the exact 6-digit number.<|end_message|><|message_model|><|content_text|>";
 
         let p_ids = tok.encode(prefix_str)?;
         let h_ids = tok.encode(hay_str)?;
