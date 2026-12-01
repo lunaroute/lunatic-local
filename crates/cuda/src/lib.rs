@@ -9,6 +9,15 @@ pub mod toy_ckpt;
 #[cfg(feature = "cuda")]
 pub mod cublas;
 #[cfg(feature = "cuda")]
+pub mod mtp;
+#[cfg(feature = "cuda")]
 pub mod params;
 #[cfg(feature = "cuda")]
+pub mod runner;
+#[cfg(feature = "cuda")]
 pub mod runtime;
+#[cfg(feature = "cuda")]
+pub mod weights;
+
+#[cfg(feature = "cuda")]
+pub use runner::{CudaSampleCfg, CudaSpecStats, InklingCuda};
