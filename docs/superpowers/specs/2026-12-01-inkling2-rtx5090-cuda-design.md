@@ -1,7 +1,7 @@
 # Inkling 2 Mini Native 4-Bit (`sm_120a` CUDA) Support on RTX 5090 (`lunatic-local`)
 
 **Date:** 2026-12-01  
-**Status:** Draft (pending user approval)
+**Status:** Approved
 
 ## 1. Intent & Why
 
@@ -60,11 +60,14 @@ crates/
   cuda/        [NEW] CUDA driver/stream/graph/cuBLAS wrappers, nvcc build.rs + cu/*.cu,
                      safetensors mmap reader, CPU toy oracle, single-slot InklingCuda + MtpCuda
   tokenizer/   [MOD] Add Tokenizer::from_hf_dir(&Path) reading tokenizer.json + config.json
-  serve/       [MOD] Optional `cuda` feature; Engine holds Backend::Vulkan | Backend::Cuda
-  cli/         [MOD] Optional `cuda` feature forwarded to serve/cuda; wire directory checkpoints
-                     into `lunatic-local serve` and `perf_inkling`
+  model/       [MOD] Gate `vk`/`kernels` GPU modules behind `default = ["vulkan"]` so pure-CUDA
+                     hosts without `glslc` compile `SampleCfg`/pure types cleanly
+  serve/       [MOD] Features `default = ["vulkan"]`, `cuda`; Engine holds Backend::Vulkan | Backend::Cuda
+  cli/         [MOD] Features `default = ["vulkan"]`, `cuda`; wire directory checkpoints into
+                     `lunatic-local serve` and `perf_inkling`
 ```
-- Building without `--features cuda` compiles zero CUDA crates and preserves existing behavior on Intel/AMD/Linux machines without `nvcc`.
+- Building with default features (`cargo build` / `cargo test --workspace` on Vulkan dev boxes with `glslc`) compiles zero CUDA crates and preserves existing behavior 100%.
+- Building with `--no-default-features --features cuda` compiles `lunatic-local` and `perf_inkling` on CUDA-only hosts (including this machine and headless Vast.ai containers) with **zero `glslc` or `libvulkan` build/runtime dependency**; `--features vulkan,cuda` enables both backends together when both toolchains are installed.
 - `crates/cuda/build.rs` compiles `cu/*.cu` into `$OUT_DIR/cubins/*.cubin` for `CUDA_SM` (default `sm_120a`) using `NVCC` (probing `/usr/local/cuda-13.1/bin/nvcc`, then `/usr/local/cuda/bin/nvcc`, then `nvcc`), and optionally compiles `$OUT_DIR/cubins-extra/*.cubin` when `CUDA_EXTRA_ARCH` (e.g. `sm_75`) is set.
 
 ### 5.2 CUDA Kernels (`crates/cuda/cu/`)
@@ -97,7 +100,7 @@ Strips all multi-slot / VMM / PrefixCache / scheduler machinery down to clean si
   - When `is_dir()` under `--features cuda`, opens `Tokenizer::from_hf_dir(model_path)` and `InklingCuda::open(model_path, ctx, 4096, use_mtp)` without touching `gguf`, `sidecar`, or `vk::Gpu`.
   - Without `--features cuda`, passing a directory returns a clear error instructing to build with `--features cuda`.
 - `crates/cli`:
-  - `lunatic-local serve <path> [--no-draft] [--port N] [--ctx N]` supports both `.gguf` and HF checkpoint directories.
+  - `lunatic-local serve <path> [--no-draft] [--port N] [--ctx N]` supports both `.gguf` and HF checkpoint directories (fixing `main.rs`'s positional parser so boolean `--no-draft` does not consume the next positional arg, and also treating `--n-draft 0` as plain `m = 1`).
   - `perf_inkling` accepts `--model <path>` (default `models/Inkling-2-Mini-UD-IQ4_XS.gguf`, or HF directory `/path/to/Inkling-2-Mini` under `--features cuda`), `--no-draft`, `--ctx <N>`, `--chunk <N>`, `--pp <N>`, `--iters <N>`, and `--ppl <file>`.
 
 ## 6. Verification & RTX 5090 Benchmark Plan
