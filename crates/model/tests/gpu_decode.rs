@@ -1,3 +1,4 @@
+#![cfg(feature = "vulkan")]
 //! The end-to-end gate: the GPU decode graph must reproduce llama.cpp's
 //! greedy tokens from the recorded fixtures — the same gate the CPU
 //! reference passed. Run with -- --ignored --nocapture (needs the model,

@@ -55,3 +55,49 @@ fn boundary_empty_and_ascii() {
     assert_eq!(serve::http::utf8_boundary(b""), 0);
     assert_eq!(serve::http::utf8_boundary(b"abc"), 3);
 }
+
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn dir_model_without_cuda_feature_gives_clear_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = match Engine::open(dir.path(), 512) {
+        Ok(_) => panic!("expected error opening directory without --features cuda"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("--features cuda"), "unexpected error: {err}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_toy_engine_serves_greedy_and_sampled_tokens_without_vulkan() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let mut eng = Engine::open(dir.path(), 512)?;
+    assert!(eng.is_inkling());
+
+    let prompt = eng.render_for_model(None, &[("user".into(), "hi".into())]);
+    let ids = eng.tok.encode(&prompt)?;
+    let eos = eng.tok.eos();
+
+    let mut greedy_toks = Vec::new();
+    let n1 = eng.chat_tokens(&ids, 12, None, &mut |t| {
+        if t == eos || t == 256 {
+            return false;
+        }
+        greedy_toks.push(t);
+        true
+    })?;
+    assert!(!greedy_toks.is_empty() && n1 >= greedy_toks.len());
+
+    let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9 };
+    let mut sampled_toks = Vec::new();
+    let _ = eng.chat_tokens(&ids, 8, Some((&scfg, 42)), &mut |t| {
+        if t == eos || t == 256 {
+            return false;
+        }
+        sampled_toks.push(t);
+        true
+    })?;
+    assert!(!sampled_toks.is_empty());
+    Ok(())
+}

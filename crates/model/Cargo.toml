@@ -3,12 +3,16 @@ name = "model"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["vulkan"]
+vulkan = ["dep:vk", "dep:kernels"]
+
 [dependencies]
 gguf = { path = "../gguf" }
 quant = { path = "../quant" }
-kernels = { path = "../kernels" }
+kernels = { path = "../kernels", optional = true }
 sidecar = { path = "../sidecar" }
-vk = { path = "../vk" }
+vk = { path = "../vk", optional = true }
 anyhow = "1"
 half.workspace = true
 bytemuck = "1"

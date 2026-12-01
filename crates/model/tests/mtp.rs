@@ -1,3 +1,4 @@
+#![cfg(feature = "vulkan")]
 //! MTP speculative decoding gate: the greedy sequence must be IDENTICAL to
 //! plain decode (speculative decoding is exact by construction — any
 //! divergence is a bug). Also prints accept rate and tok/s.

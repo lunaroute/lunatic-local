@@ -1,3 +1,4 @@
+#![cfg(feature = "vulkan")]
 //! End-to-end GPU decode parity gate for Inkling 2 Mini (`inkling2_loop`).
 //! Run: cargo test --release -p model --test inkling_gpu -- --ignored --nocapture
 use gguf::Gguf;

@@ -7,19 +7,69 @@ edition.workspace = true
 name = "lunatic_local"
 path = "src/lib.rs"
 
+[features]
+default = ["vulkan"]
+vulkan = ["dep:vk", "dep:kernels", "model/vulkan", "serve/vulkan"]
+cuda = ["serve/cuda", "dep:cuda", "cuda/cuda"]
+
 [[bin]]
 name = "lunatic-local"
 path = "src/main.rs"
 
+[[bin]]
+name = "perf_inkling"
+path = "src/bin/perf_inkling.rs"
+
+[[bin]]
+name = "cpu_gemv"
+path = "src/bin/cpu_gemv.rs"
+required-features = ["vulkan"]
+
+[[bin]]
+name = "ctx_probe"
+path = "src/bin/ctx_probe.rs"
+required-features = ["vulkan"]
+
+[[bin]]
+name = "flag_probe"
+path = "src/bin/flag_probe.rs"
+required-features = ["vulkan"]
+
+[[bin]]
+name = "lane_bisect"
+path = "src/bin/lane_bisect.rs"
+required-features = ["vulkan"]
+
+[[bin]]
+name = "memprobe"
+path = "src/bin/memprobe.rs"
+required-features = ["vulkan"]
+
+[[bin]]
+name = "perf_graph"
+path = "src/bin/perf_graph.rs"
+required-features = ["vulkan"]
+
+[[bin]]
+name = "perf_mtp"
+path = "src/bin/perf_mtp.rs"
+required-features = ["vulkan"]
+
+[[bin]]
+name = "perf_verify"
+path = "src/bin/perf_verify.rs"
+required-features = ["vulkan"]
+
 [dependencies]
 anyhow.workspace = true
+cuda = { path = "../cuda", optional = true }
 gguf = { path = "../gguf" }
 quant = { path = "../quant" }
-model = { path = "../model" }
+model = { path = "../model", default-features = false }
 sidecar = { path = "../sidecar" }
-kernels = { path = "../kernels" }
-vk = { path = "../vk" }
-serve = { path = "../serve" }
+kernels = { path = "../kernels", optional = true }
+vk = { path = "../vk", optional = true }
+serve = { path = "../serve", default-features = false }
 tokenizer = { path = "../tokenizer" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 half.workspace = true

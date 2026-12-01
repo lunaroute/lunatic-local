@@ -1,3 +1,4 @@
+#![cfg(feature = "vulkan")]
 //! The B=3 verify graph must reproduce three sequential plain steps exactly:
 //! same KV/SSM evolution, same logits. Teacher-force [t0, t1, t2] from
 //! fixture prompts and compare all three greedy choices against the plain

@@ -1,3 +1,4 @@
+#![cfg(feature = "vulkan")]
 //! End-to-end GPU parity gate for DSpark (3-layer drafter + Inkling 2 Mini batched verify).
 //! Run: cargo test --release -p model --test dspark_gpu -- --ignored --nocapture --test-threads=1
 use gguf::Gguf;

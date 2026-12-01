@@ -1,31 +1,35 @@
 //! The `lunatic-local` inference server: `/v1/chat/completions` +
 //! `/v1/messages` over hyper, one request at a time, auto-detecting model
-//! architecture from `general.architecture`.
+//! architecture and backend (`.gguf` -> Vulkan, HF checkpoint dir -> CUDA).
 
-use anyhow::Result;
-use model::dspark::DsparkConfig;
-use model::dspark_gpu::DsparkGpu;
-use model::gpu::GpuDecode;
-use model::inkling::InklingConfig;
-use model::inkling_gpu::InklingGpu;
+use anyhow::{bail, Result};
 use model::sample::SampleCfg;
-use model::Config;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-
-pub mod http;
 use tokenizer::Tokenizer;
 
+pub mod http;
+
+#[cfg(feature = "vulkan")]
 pub enum ModelGraph {
-    Qwen(Config, GpuDecode),
-    Inkling(InklingGpu, Option<DsparkGpu>),
+    Qwen(model::Config, model::gpu::GpuDecode),
+    Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
+}
+
+pub enum Backend {
+    #[cfg(feature = "vulkan")]
+    Vulkan {
+        g: gguf::Gguf,
+        sc: sidecar::Sidecar,
+        gpu: vk::Gpu,
+        graph: ModelGraph,
+    },
+    #[cfg(feature = "cuda")]
+    Cuda(cuda::InklingCuda),
 }
 
 pub struct Engine {
-    pub g: gguf::Gguf,
-    sc: sidecar::Sidecar,
-    pub gpu: vk::Gpu,
-    pub graph: ModelGraph,
+    pub backend: Backend,
     pub tok: Arc<Tokenizer>,
     pub model_name: String,
     extra_stops: Vec<u32>,
@@ -37,38 +41,97 @@ impl Engine {
     }
 
     pub fn open_with_draft(model: &Path, draft_path: Option<&Path>, n_draft: usize, ctx: u32) -> Result<Self> {
-        let g = gguf::Gguf::open(model)?;
-        let sc = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
-        let gpu = vk::Gpu::new()?;
-        let tok = Arc::new(Tokenizer::from_gguf(&g)?);
-        let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
-        let (graph, extra_stops) = if arch == "inkling2_loop" {
-            let cfg = InklingConfig::from_gguf(&g)?;
-            let batch_m = if draft_path.is_some() { n_draft + 1 } else { 4 };
-            let ig = InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, ctx, batch_m)?;
-            let dspark = if let Some(dp) = draft_path {
-                let gd = gguf::Gguf::open(dp)?;
-                let dcfg = DsparkConfig::from_gguf(&gd)?;
-                Some(DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, n_draft)?)
-            } else {
-                None
-            };
-            let mut stops = Vec::new();
-            if let Ok(v) = tok.encode("<|end_message|>") {
-                if v.len() == 1 { stops.push(v[0]); }
+        if model.is_dir() {
+            #[cfg(feature = "cuda")]
+            {
+                let _ = draft_path;
+                let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
+                let runner = cuda::InklingCuda::open(model, ctx as usize, 4096, n_draft > 0)?;
+                let mut extra_stops = Vec::new();
+                if let Ok(v) = tok.encode("<|end_message|>") {
+                    if v.len() == 1 {
+                        extra_stops.push(v[0]);
+                    }
+                }
+                let model_name = model
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("inkling-2-mini")
+                    .to_string();
+                return Ok(Self {
+                    backend: Backend::Cuda(runner),
+                    tok,
+                    model_name,
+                    extra_stops,
+                });
             }
-            (ModelGraph::Inkling(ig, dspark), stops)
-        } else {
-            let cfg = Config::from_gguf(&g)?;
-            let qg = GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
-            (ModelGraph::Qwen(cfg, qg), Vec::new())
-        };
-        let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
-        Ok(Self { g, sc, gpu, graph, tok, model_name, extra_stops })
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (draft_path, n_draft, ctx);
+                bail!(
+                    "{} is a HuggingFace safetensors directory; rebuild with `--features cuda` to run on NVIDIA GPUs",
+                    model.display()
+                );
+            }
+        }
+
+        #[cfg(feature = "vulkan")]
+        {
+            let g = gguf::Gguf::open(model)?;
+            let sc = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
+            let gpu = vk::Gpu::new()?;
+            let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+            let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
+            let (graph, extra_stops) = if arch == "inkling2_loop" {
+                let cfg = model::inkling::InklingConfig::from_gguf(&g)?;
+                let batch_m = if draft_path.is_some() && n_draft > 0 { n_draft + 1 } else { 4 };
+                let ig = model::inkling_gpu::InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, ctx, batch_m)?;
+                let dspark = if let Some(dp) = draft_path.filter(|_| n_draft > 0) {
+                    let gd = gguf::Gguf::open(dp)?;
+                    let dcfg = model::dspark::DsparkConfig::from_gguf(&gd)?;
+                    Some(model::dspark_gpu::DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, n_draft)?)
+                } else {
+                    None
+                };
+                let mut stops = Vec::new();
+                if let Ok(v) = tok.encode("<|end_message|>") {
+                    if v.len() == 1 {
+                        stops.push(v[0]);
+                    }
+                }
+                (ModelGraph::Inkling(ig, dspark), stops)
+            } else {
+                let cfg = model::Config::from_gguf(&g)?;
+                let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
+                (ModelGraph::Qwen(cfg, qg), Vec::new())
+            };
+            let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
+            return Ok(Self {
+                backend: Backend::Vulkan { g, sc, gpu, graph },
+                tok,
+                model_name,
+                extra_stops,
+            });
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (draft_path, n_draft, ctx);
+            bail!(
+                "{} is a GGUF file; rebuild with `--features vulkan` (default) to serve GGUF models",
+                model.display()
+            );
+        }
     }
 
     pub fn is_inkling(&self) -> bool {
-        matches!(self.graph, ModelGraph::Inkling(_, _))
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Inkling(_, _)),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(_) => true,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
     }
 
     pub fn is_stop_token(&self, t: u32) -> bool {
@@ -84,8 +147,6 @@ impl Engine {
     }
 
     /// one request: reset, prefill ids, generate up to max_new tokens.
-    /// the sink receives each token id; returning false stops (eos,
-    /// max tokens, or client disconnect). Returns the token count.
     pub fn chat_tokens(
         &mut self,
         ids: &[u32],
@@ -98,29 +159,55 @@ impl Engine {
             count += 1;
             sink(t)
         };
-        match &mut self.graph {
-            ModelGraph::Qwen(_, graph) => {
-                graph.reset_state(&self.gpu)?;
-                graph.reset_draft_kv(&self.gpu)?;
-                let _ = graph.mtp_generate_stream(&self.gpu, &self.g, ids, max_new, sample, &mut s)?;
-            }
-            ModelGraph::Inkling(graph, dspark) => {
-                graph.reset_state(&self.gpu)?;
-                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                if let (true, Some(ds)) = (greedy, dspark.as_mut()) {
-                    ds.reset(&self.gpu)?;
-                    let _ = graph.generate_stream_spec(&self.gpu, &self.g, ds, ids, max_new, &mut s)?;
-                } else {
-                    let _ = graph.generate_stream(&self.gpu, &self.g, ids, max_new, sample, &mut s)?;
+        let _ = (ids, max_new, sample, &mut s);
+        #[allow(unreachable_code)]
+        {
+            match &mut self.backend {
+                #[cfg(feature = "vulkan")]
+                Backend::Vulkan { g, sc, gpu, graph } => {
+                    match graph {
+                        ModelGraph::Qwen(_, qg) => {
+                            qg.reset_state(gpu)?;
+                            qg.reset_draft_kv(gpu)?;
+                            let _ = qg.mtp_generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                        }
+                        ModelGraph::Inkling(ig, dspark) => {
+                            ig.reset_state(gpu)?;
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            if let (true, Some(ds)) = (greedy, dspark.as_mut()) {
+                                ds.reset(gpu)?;
+                                let _ = ig.generate_stream_spec(gpu, g, ds, ids, max_new, &mut s)?;
+                            } else {
+                                let _ = ig.generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                            }
+                        }
+                    }
+                    let _ = sc;
                 }
+                #[cfg(feature = "cuda")]
+                Backend::Cuda(runner) => {
+                    runner.reset()?;
+                    let cuda_sc = sample.map(|(sc, seed)| {
+                        (
+                            cuda::CudaSampleCfg {
+                                temp: sc.temp,
+                                top_k: sc.top_k as usize,
+                                top_p: sc.top_p,
+                                min_p: 0.0,
+                            },
+                            seed,
+                        )
+                    });
+                    let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
+                    let _ = runner.generate_stream(ids, max_new, sc_ref, &mut s)?;
+                }
+                #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+                _ => unreachable!(),
             }
+            Ok(count)
         }
-        let _ = &self.sc;
-        Ok(count)
     }
 
-    /// render the qwen3 chat shape (system + alternating turns + assistant
-    /// generation prompt). v1: text-only messages, no tools.
     pub fn render_chat(system: Option<&str>, messages: &[(String, String)]) -> String {
         let mut s = String::new();
         if let Some(sys) = system {
@@ -139,7 +226,6 @@ impl Engine {
         s
     }
 
-    /// render Inkling 2 chat shape (matches GGUF `tokenizer.chat_template`, effort=0 direct text).
     pub fn render_chat_inkling(system: Option<&str>, messages: &[(String, String)]) -> String {
         let mut s = String::new();
         if let Some(sys) = system {
@@ -172,7 +258,6 @@ impl Engine {
     }
 }
 
-/// shared request options both dialects reduce to
 pub struct GenReq {
     pub messages: Vec<(String, String)>,
     pub system: Option<String>,
@@ -183,9 +268,6 @@ pub struct GenReq {
 
 pub type SharedEngine = Arc<Mutex<Engine>>;
 
-/// generate on the engine (locking it for the whole request — the
-/// one-slot design), forwarding token ids to `tx`. the sink stops on
-/// eos, max tokens, or a dropped receiver (client disconnect).
 pub fn run_generation(
     engine: &SharedEngine,
     req: &GenReq,
