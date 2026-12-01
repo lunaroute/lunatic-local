@@ -9,8 +9,20 @@
 //! - All Inkling-2 chains fused in `ink_ops` + on-the-fly relative-bias zero-sink `ink_attn`.
 //! - Single Vulkan submission per token, zero CPU splits.
 
+use crate::dspark_gpu::DsparkGpu;
 use crate::inkling::InklingConfig;
 use crate::sample::{sample as sample_logits, Rng, SampleCfg};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SpecStats {
+    pub drafted: usize,
+    pub accepted: usize,
+    pub rounds: usize,
+    pub prefill_secs: f64,
+    pub draft_secs: f64,
+    pub inject_secs: f64,
+    pub verify_secs: f64,
+}
 use anyhow::{anyhow, bail, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::*;
@@ -252,6 +264,9 @@ impl InklingGpu {
         batch_m: usize,
     ) -> Result<Self> {
         let m_cap = batch_m.max(1);
+        if m_cap > 4 {
+            bail!("InklingGpu supports batch_m <= 4 (n_draft <= 3), got {batch_m}");
+        }
         let e = cfg.n_embd;
         let nh = cfg.n_head;
         let nkv = cfg.n_head_kv;
@@ -1223,5 +1238,119 @@ impl InklingGpu {
         }
         let _ = (&self.i_k_swa, &self.i_v_swa, &self.i_k_full, &self.i_v_full, &self.p_softcap);
         Ok(out)
+    }
+
+    /// Lossless greedy speculative streaming generation with DSpark + batched prefill.
+    /// Guarantees bit-identical output to greedy `generate_stream` including `max_new`,
+    /// `max_ctx`, and mid-block EOS/disconnect boundaries.
+    pub fn generate_stream_spec(
+        &self,
+        gpu: &Gpu,
+        g: &Gguf,
+        draft: &mut DsparkGpu,
+        prompt: &[u32],
+        max_new: usize,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, SpecStats)> {
+        let mut stats = SpecStats::default();
+        if prompt.is_empty() || max_new == 0 {
+            return Ok((Vec::new(), stats));
+        }
+        let n_draft = draft.n_draft;
+        let verify_m = n_draft + 1;
+
+        // 1. Batched prefill + inject taps into DSpark KV/f_rnn
+        let mut pos = 0usize;
+        let mut anchor = 0u32;
+        if self.batch_m > 1 {
+            while pos + self.batch_m <= prompt.len() {
+                let (preds, s) = self.step_batch(gpu, &prompt[pos..pos + self.batch_m], pos as u32)?;
+                self.commit_conv(gpu, self.batch_m)?;
+                stats.prefill_secs += s;
+                stats.inject_secs += draft.inject(gpu, pos as u32, self.batch_m)?;
+                anchor = preds[self.batch_m - 1];
+                pos += self.batch_m;
+            }
+        }
+        while pos < prompt.len() {
+            let (tok, s) = self.step(gpu, g, prompt[pos], pos as u32)?;
+            stats.prefill_secs += s;
+            stats.inject_secs += draft.inject(gpu, pos as u32, 1)?;
+            anchor = tok;
+            pos += 1;
+        }
+
+        // 2. Emit anchor token (first generated token from prompt's last position)
+        let mut out = Vec::with_capacity(max_new);
+        out.push(anchor);
+        if !sink(anchor) || out.len() == max_new || pos + 1 >= self.ctx as usize {
+            return Ok((out, stats));
+        }
+
+        // 3. Speculative loop (falls back cleanly to M=1 when remaining tokens <= 1 or near ctx end)
+        let mut batch = Vec::with_capacity(verify_m);
+        while out.len() < max_new && pos + 1 < self.ctx as usize {
+            let rem_toks = max_new - out.len();
+            let rem_ctx = self.ctx as usize - pos;
+            if self.batch_m != verify_m || rem_toks <= 1 || rem_ctx <= verify_m {
+                let (tok, s) = self.step(gpu, g, anchor, pos as u32)?;
+                stats.verify_secs += s;
+                out.push(tok);
+                if !sink(tok) {
+                    break;
+                }
+                anchor = tok;
+                pos += 1;
+                continue;
+            }
+
+            let (drafts, ds) = draft.draft(gpu, self, anchor, pos)?;
+            stats.draft_secs += ds;
+            stats.drafted += n_draft;
+            stats.rounds += 1;
+
+            batch.clear();
+            batch.push(anchor);
+            batch.extend_from_slice(&drafts);
+            let (preds, vs) = self.step_batch(gpu, &batch, pos as u32)?;
+            stats.verify_secs += vs;
+
+            let mut n_acc = 0usize;
+            for i in 0..n_draft {
+                if preds[i] == drafts[i] {
+                    n_acc += 1;
+                } else {
+                    break;
+                }
+            }
+            stats.accepted += n_acc;
+            let n_commit = n_acc + 1;
+            self.commit_conv(gpu, n_commit)?;
+            stats.inject_secs += draft.inject(gpu, pos as u32, n_commit)?;
+
+            let mut stopped = false;
+            for &d in &drafts[..n_acc] {
+                if out.len() >= max_new {
+                    stopped = true;
+                    break;
+                }
+                out.push(d);
+                if !sink(d) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped || out.len() >= max_new {
+                break;
+            }
+            let bonus = preds[n_acc];
+            out.push(bonus);
+            if !sink(bonus) {
+                break;
+            }
+            anchor = bonus;
+            pos += n_commit;
+        }
+        Ok((out, stats))
     }
 }

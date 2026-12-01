@@ -33,7 +33,7 @@ fn usage() -> ! {
   lunatic sidecar build <model.gguf> [--align N]
   lunatic info <model.gguf> [--ctx N] [--slots N]
   lunatic bench <model.gguf> [--iters N]
-  lunatic serve <model.gguf> [--port N] [--ctx N]"
+  lunatic serve <model.gguf> [--draft <dspark.gguf>] [--n-draft N] [--port N] [--ctx N]"
     );
     std::process::exit(2)
 }
@@ -52,7 +52,25 @@ fn main() -> Result<()> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
     };
-    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let flag_str = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let mut positional: Vec<&String> = Vec::new();
+    let mut skip_next = false;
+    for a in &args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a.starts_with("--") {
+            skip_next = true;
+            continue;
+        }
+        positional.push(a);
+    }
 
     match positional.first().map(|s| s.as_str()) {
         Some("sidecar") => {
@@ -193,16 +211,23 @@ fn main() -> Result<()> {
             let port = flag("--port", 8080);
             // f16 KV: 2048 fits the same envelope 512 did at f32
             let ctx = flag("--ctx", 2048);
+            let draft = flag_str("--draft");
+            let n_draft = flag("--n-draft", 3) as usize;
             let engine = {
                 // build the sidecar if missing, exactly like the other commands
                 let sc = open_or_build(Path::new(model.as_str()), 4096)?;
                 drop(sc);
-                let eng = serve::Engine::open(Path::new(model.as_str()), ctx as u32)?;
-                eng
+                serve::Engine::open_with_draft(
+                    Path::new(model.as_str()),
+                    draft.as_deref().map(Path::new),
+                    n_draft,
+                    ctx as u32,
+                )?
             };
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
-                "serving on 127.0.0.1:{port} (ctx {ctx}; /v1/chat/completions, /v1/messages)"
+                "serving on 127.0.0.1:{port} (ctx {ctx}{}; /v1/chat/completions, /v1/messages)",
+                draft.as_ref().map(|d| format!(", dspark={d} n_draft={n_draft}")).unwrap_or_default()
             );
             tokio_main(port, engine)?;
         }

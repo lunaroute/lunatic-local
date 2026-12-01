@@ -3,6 +3,8 @@
 //! and Inkling 2 Mini (`inkling2_loop`) automatically by `general.architecture`.
 
 use anyhow::Result;
+use model::dspark::DsparkConfig;
+use model::dspark_gpu::DsparkGpu;
 use model::gpu::GpuDecode;
 use model::inkling::InklingConfig;
 use model::inkling_gpu::InklingGpu;
@@ -16,7 +18,7 @@ use tokenizer::Tokenizer;
 
 pub enum ModelGraph {
     Qwen(Config, GpuDecode),
-    Inkling(InklingGpu),
+    Inkling(InklingGpu, Option<DsparkGpu>),
 }
 
 pub struct Engine {
@@ -31,6 +33,10 @@ pub struct Engine {
 
 impl Engine {
     pub fn open(model: &Path, ctx: u32) -> Result<Self> {
+        Self::open_with_draft(model, None, 3, ctx)
+    }
+
+    pub fn open_with_draft(model: &Path, draft_path: Option<&Path>, n_draft: usize, ctx: u32) -> Result<Self> {
         let g = gguf::Gguf::open(model)?;
         let sc = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
         let gpu = vk::Gpu::new()?;
@@ -38,12 +44,20 @@ impl Engine {
         let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
         let (graph, extra_stops) = if arch == "inkling2_loop" {
             let cfg = InklingConfig::from_gguf(&g)?;
-            let ig = InklingGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+            let batch_m = if draft_path.is_some() { n_draft + 1 } else { 4 };
+            let ig = InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, ctx, batch_m)?;
+            let dspark = if let Some(dp) = draft_path {
+                let gd = gguf::Gguf::open(dp)?;
+                let dcfg = DsparkConfig::from_gguf(&gd)?;
+                Some(DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, n_draft)?)
+            } else {
+                None
+            };
             let mut stops = Vec::new();
             if let Ok(v) = tok.encode("<|end_message|>") {
                 if v.len() == 1 { stops.push(v[0]); }
             }
-            (ModelGraph::Inkling(ig), stops)
+            (ModelGraph::Inkling(ig, dspark), stops)
         } else {
             let cfg = Config::from_gguf(&g)?;
             let qg = GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -54,7 +68,7 @@ impl Engine {
     }
 
     pub fn is_inkling(&self) -> bool {
-        matches!(self.graph, ModelGraph::Inkling(_))
+        matches!(self.graph, ModelGraph::Inkling(_, _))
     }
 
     pub fn is_stop_token(&self, t: u32) -> bool {
@@ -84,15 +98,21 @@ impl Engine {
             count += 1;
             sink(t)
         };
-        match &self.graph {
+        match &mut self.graph {
             ModelGraph::Qwen(_, graph) => {
                 graph.reset_state(&self.gpu)?;
                 graph.reset_draft_kv(&self.gpu)?;
                 let _ = graph.mtp_generate_stream(&self.gpu, &self.g, ids, max_new, sample, &mut s)?;
             }
-            ModelGraph::Inkling(graph) => {
+            ModelGraph::Inkling(graph, dspark) => {
                 graph.reset_state(&self.gpu)?;
-                let _ = graph.generate_stream(&self.gpu, &self.g, ids, max_new, sample, &mut s)?;
+                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                if let (true, Some(ds)) = (greedy, dspark.as_mut()) {
+                    ds.reset(&self.gpu)?;
+                    let _ = graph.generate_stream_spec(&self.gpu, &self.g, ds, ids, max_new, &mut s)?;
+                } else {
+                    let _ = graph.generate_stream(&self.gpu, &self.g, ids, max_new, sample, &mut s)?;
+                }
             }
         }
         let _ = &self.sc;

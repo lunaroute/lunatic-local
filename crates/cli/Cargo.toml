@@ -24,5 +24,6 @@ sidecar = { path = "../sidecar" }
 kernels = { path = "../kernels" }
 vk = { path = "../vk" }
 serve = { path = "../serve" }
+tokenizer = { path = "../tokenizer" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 half.workspace = true

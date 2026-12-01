@@ -128,7 +128,7 @@ impl DsparkGpu {
         ctx: u32,
         n_draft: usize,
     ) -> Result<Self> {
-        ensure!(n_draft >= 1 && n_draft < cfg.block_size, "n_draft must be in 1..{}", cfg.block_size);
+        ensure!(n_draft >= 1 && n_draft <= 3 && n_draft < cfg.block_size, "n_draft must be in 1..=3");
         ensure!(cfg.head_dim == 128 && cfg.n_embd == 2304 && cfg.markov_rank == 256, "unexpected DSpark dims");
         let e = cfg.n_embd;
         let nh = cfg.n_head;

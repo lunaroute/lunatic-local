@@ -130,3 +130,52 @@ fn dspark_gpu_matches_dspark_cpu_and_target_exact() {
     );
     assert!(saw_partial_or_zero && saw_multi, "expected both partial/zero and multi-token accepts");
 }
+
+#[test]
+#[ignore = "requires Inkling-2-Mini + dspark-Inkling-2-Mini-Q8_0 GGUFs and Arc B390 GPU"]
+fn dspark_spec_boundary_and_eos_cases() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tgt_path = root.join("models/Inkling-2-Mini-UD-IQ4_XS.gguf");
+    let dft_path = root.join("models/dspark-Inkling-2-Mini-Q8_0.gguf");
+    let g_tgt = Gguf::open(&tgt_path).unwrap();
+    let g_dft = Gguf::open(&dft_path).unwrap();
+    let cfg_tgt = InklingConfig::from_gguf(&g_tgt).unwrap();
+    let cfg_dft = DsparkConfig::from_gguf(&g_dft).unwrap();
+    let sc = sidecar::Sidecar::open(&tgt_path.with_extension("qsc")).unwrap();
+
+    let gpu = vk::Gpu::new().unwrap();
+    let target = InklingGpu::new_with_batch(&g_tgt, &cfg_tgt, &sc, &gpu, 2048, 4).unwrap();
+    let mut draft = DsparkGpu::new(&g_dft, &cfg_dft, &target, &gpu, 2048, 3).unwrap();
+    let fixtures: Vec<Fixture> =
+        serde_json::from_str(include_str!("fixtures/inkling_llama_parity.json")).unwrap();
+    let fx = &fixtures[1]; // def fibonacci(n):
+
+    // 1. max_new = 1, 2, 7 (non-multiples of n_draft=3) must emit exact length & tokens
+    for max_new in [1usize, 2, 7] {
+        target.reset_state(&gpu).unwrap();
+        draft.reset(&gpu).unwrap();
+        let mut streamed = Vec::new();
+        let (out, _stats) = target
+            .generate_stream_spec(&gpu, &g_tgt, &mut draft, &fx.prompt_tokens, max_new, &mut |t| {
+                streamed.push(t);
+                true
+            })
+            .unwrap();
+        assert_eq!(out, fx.generated[..max_new], "max_new={max_new} mismatch");
+        assert_eq!(streamed, out, "max_new={max_new} sink mismatch");
+    }
+
+    // 2. Mid-block sink stop (return false on token index 2 = golden[2]) must stop immediately
+    target.reset_state(&gpu).unwrap();
+    draft.reset(&gpu).unwrap();
+    let stop_tok = fx.generated[2];
+    let mut streamed = Vec::new();
+    let (out, _stats) = target
+        .generate_stream_spec(&gpu, &g_tgt, &mut draft, &fx.prompt_tokens, 8, &mut |t| {
+            streamed.push(t);
+            t != stop_tok
+        })
+        .unwrap();
+    assert_eq!(out, fx.generated[..3], "mid-block stop emitted extra tokens past stop_tok");
+    assert_eq!(streamed, out);
+}
