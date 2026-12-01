@@ -12,3 +12,5 @@ deps-spirv-build/
 deps-spirv-headers/
 deps-spirv/
 /target/
+/.worktrees/
+/.superpowers/
