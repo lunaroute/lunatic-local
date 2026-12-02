@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -48,6 +52,7 @@ jobs:
           set -euo pipefail
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+          echo "/usr/local/cuda/bin" >> "${GITHUB_PATH}"
 
       - uses: Swatinem/rust-cache@v2
 
