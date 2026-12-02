@@ -1,4 +1,6 @@
-use anyhow::{bail, Context, Result};
+#[cfg(not(feature = "vulkan"))]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 fn sidecar_path(model: &Path) -> PathBuf {

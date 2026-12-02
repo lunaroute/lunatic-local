@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag for dry-run packaging (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux-x86_64:
+    name: Build & Package Linux x86_64 Binary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: nvidia/cuda:13.1.2-devel-ubuntu22.04
+    env:
+      CARGO_TERM_COLOR: always
+      CUDA_SM: sm_120a
+      TARGET_TRIPLE: x86_64-unknown-linux-gnu
+      SHADERC_DEB_URL: https://packages.lunarg.com/vulkan/1.4.313/pool/main/s/shaderc/shaderc_2025.2~rc1-1lunarg22.04-1_amd64.deb
+      SHADERC_DEB_SHA256: 53a024e2939e13e86caa49930450f38fdfbc528e129d8ecffc142d7e5ff27d5c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies & glslc
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates curl git binutils pkg-config >/dev/null
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          curl -fsSL "${SHADERC_DEB_URL}" -o /tmp/shaderc.deb
+          echo "${SHADERC_DEB_SHA256}  /tmp/shaderc.deb" | sha256sum -c -
+          dpkg -i /tmp/shaderc.deb && rm -f /tmp/shaderc.deb
+          glslc --version
+          /usr/local/cuda/bin/nvcc --version
+
+      - name: Install Rust stable toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & ELF kernel verification tests
+        run: cargo test --workspace --locked --features vulkan,cuda
+
+      - name: Build unified release binaries (Vulkan + CUDA sm_120a)
+        run: cargo build --release --locked --features vulkan,cuda --bin lunatic-local --bin perf_inkling
+
+      - name: Package & verify Linux x86_64 release archive
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+          else
+            release_tag="${{ inputs.tag || 'v0.1.0' }}"
+          fi
+          CHECK_GLIBC_MAX=2.35 bash scripts/package-linux-release.sh "${release_tag}" "${TARGET_TRIPLE}"
+
+      - name: Upload Linux x86_64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lunatic-local-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-linux-x86_64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lunatic-local-linux-x86_64
+          path: dist
+
+      - name: Verify SHA-256 checksum & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c ./*.sha256)
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256 --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256 \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              --verify-tag
+          fi

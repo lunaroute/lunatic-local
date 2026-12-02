@@ -37,7 +37,18 @@ kernels, native speculative decoding, and zero-bloat serving.
 
 ## Quick Start
 
-### Build
+### Prebuilt Linux Release (`x86_64`, Vulkan + CUDA `sm_120a` in one binary)
+
+Every `v*` git tag builds and publishes `lunatic-local-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`
+(`glibc >= 2.35`; Vulkan and CUDA are loaded dynamically at runtime via `dlopen`, so no GPU SDK
+libraries are required at startup unless used):
+
+```bash
+# Tagging a new release (bumps Cargo.toml [workspace.package] version first)
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+### Build from source
 
 ```bash
 # Default Vulkan build (Intel/AMD/Linux with glslc)

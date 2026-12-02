@@ -14,3 +14,4 @@ deps-spirv/
 /target/
 /.worktrees/
 /.superpowers/
+/dist/

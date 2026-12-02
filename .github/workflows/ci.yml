@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    name: Build & Test (Linux x86_64 — Vulkan + CUDA sm_120a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    container:
+      image: nvidia/cuda:13.1.2-devel-ubuntu22.04
+    env:
+      CARGO_TERM_COLOR: always
+      CUDA_SM: sm_120a
+      SHADERC_DEB_URL: https://packages.lunarg.com/vulkan/1.4.313/pool/main/s/shaderc/shaderc_2025.2~rc1-1lunarg22.04-1_amd64.deb
+      SHADERC_DEB_SHA256: 53a024e2939e13e86caa49930450f38fdfbc528e129d8ecffc142d7e5ff27d5c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies & glslc
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates curl git binutils pkg-config >/dev/null
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          curl -fsSL "${SHADERC_DEB_URL}" -o /tmp/shaderc.deb
+          echo "${SHADERC_DEB_SHA256}  /tmp/shaderc.deb" | sha256sum -c -
+          dpkg -i /tmp/shaderc.deb && rm -f /tmp/shaderc.deb
+          glslc --version
+          /usr/local/cuda/bin/nvcc --version
+
+      - name: Install Rust stable toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & ELF kernel verification tests
+        run: cargo test --workspace --locked --features vulkan,cuda
+
+      - name: Build unified release binaries (Vulkan + CUDA sm_120a)
+        run: cargo build --release --locked --features vulkan,cuda --bins
+
+      - name: Verify portable Linux binary packaging (dlopen-only & GLIBC <= 2.35)
+        run: |
+          set -euo pipefail
+          pkg_ver="$(cargo pkgid -p lunatic-local | sed -E 's/.*[@#]([0-9]+\.[0-9]+\.[0-9]+.*)$/\1/')"
+          CHECK_GLIBC_MAX=2.35 bash scripts/package-linux-release.sh "v${pkg_ver}"

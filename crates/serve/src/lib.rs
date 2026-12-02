@@ -2,7 +2,9 @@
 //! `/v1/messages` over hyper, one request at a time, auto-detecting model
 //! architecture and backend (`.gguf` -> Vulkan, HF checkpoint dir -> CUDA).
 
-use anyhow::{bail, Result};
+#[cfg(not(all(feature = "vulkan", feature = "cuda")))]
+use anyhow::bail;
+use anyhow::Result;
 use model::sample::SampleCfg;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
