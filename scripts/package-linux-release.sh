@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 
 TAG="${1:-}"
 TARGET_TRIPLE="${2:-x86_64-unknown-linux-gnu}"
@@ -28,7 +29,12 @@ for bin in lunatic-local perf_inkling; do
     exit 1
   fi
 
-  mapfile -t needed < <(readelf -d "${bin_path}" | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p')
+  dyn_out="$(readelf -d "${bin_path}")"
+  mapfile -t needed < <(sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p' <<<"${dyn_out}")
+  if [[ "${#needed[@]}" -eq 0 ]]; then
+    echo "${bin}: failed to parse DT_NEEDED entries from readelf -d" >&2
+    exit 1
+  fi
   for lib in "${needed[@]}"; do
     if [[ ! "${lib}" =~ ${ALLOWED_LIBS_REGEX} ]]; then
       echo "${bin}: disallowed dynamic library dependency '${lib}' (GPU drivers must be dlopen'd at runtime)" >&2
@@ -36,8 +42,17 @@ for bin in lunatic-local perf_inkling; do
     fi
   done
 
-  if [[ "${CHECK_GLIBC_MAX:-}" == "2.35" ]]; then
-    if objdump -T "${bin_path}" | grep -E 'GLIBC_2\.(3[6-9]|[4-9][0-9])' >&2; then
+  if [[ -n "${CHECK_GLIBC_MAX:-}" ]]; then
+    if [[ "${CHECK_GLIBC_MAX}" != "2.35" ]]; then
+      echo "unsupported CHECK_GLIBC_MAX='${CHECK_GLIBC_MAX}' (expected '2.35')" >&2
+      exit 1
+    fi
+    sym_out="$(objdump -T "${bin_path}")"
+    if ! grep -q 'GLIBC_' <<<"${sym_out}"; then
+      echo "${bin}: no GLIBC dynamic symbol versions found in objdump -T output" >&2
+      exit 1
+    fi
+    if grep -E 'GLIBC_([3-9]\.|2\.(3[6-9]|[4-9][0-9]|[1-9][0-9]{2,}))' <<<"${sym_out}" >&2; then
       echo "${bin}: references GLIBC > 2.35 symbols; build on Ubuntu 22.04 container for portable Linux compatibility" >&2
       exit 1
     fi

@@ -64,12 +64,14 @@ jobs:
         run: cargo build --release --locked --features vulkan,cuda --bin lunatic-local --bin perf_inkling
 
       - name: Package & verify Linux x86_64 release archive
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             release_tag="${GITHUB_REF_NAME}"
           else
-            release_tag="${{ inputs.tag || 'v0.1.0' }}"
+            release_tag="${INPUT_TAG:-v0.1.0}"
           fi
           CHECK_GLIBC_MAX=2.35 bash scripts/package-linux-release.sh "${release_tag}" "${TARGET_TRIPLE}"
 
@@ -85,7 +87,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: build-linux-x86_64
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
