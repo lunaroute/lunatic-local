@@ -68,6 +68,36 @@ fn safetensors_rejects_truncated_and_oob_offsets() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 #[test]
+fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> Result<()> {
+    assert_eq!(cuda::BUILD_SM, "sm_120a");
+    assert_eq!(cuda::CUBINS.len(), 5, "expected 5 compiled sm_120a cubin modules");
+    let mut all_names = std::collections::HashSet::new();
+    for &(stem, bytes) in cuda::CUBINS {
+        let names = cuda::runtime::cubin_kernel_names(bytes)?;
+        assert!(!names.is_empty(), "cubin {stem} had no .text.* kernels");
+        all_names.extend(names);
+    }
+    for req in [
+        "ink2_rms_norm_bf16",
+        "ink2_moe_prep_fused",
+        "ink2_nvfp4_w13_swiglu",
+        "ink2_nvfp4_w2",
+        "ink2_mxfp8_w13_swiglu",
+        "ink2_mxfp8_w2",
+        "ink2_gqa_prefill_tc",
+        "ink2_gqa_verify_tc_splitk",
+        "ink2_sconv_2d_fwd",
+        "ink2_sconv_commit_batched",
+        "ink2_mtp_mix_rmsnorm",
+        "ink2_mtp_rnn_fused_step",
+    ] {
+        assert!(all_names.contains(req), "sm_120a ELF cubins missing {req}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
 fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()> {
     use cuda::params::{Ink2MoeMxfp8Args, Ink2MoeNvfp4Args, Ink2MoePrepFusedArgs, Ink2RmsNormArgs};
     use cuda::runtime::{Context, Device, DeviceBuffer, Graph, Kernels, LaunchConfig, Sm, Stream};
@@ -75,6 +105,10 @@ fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()>
 
     assert_eq!(cuda::BUILD_SM, "sm_120a");
     assert!(!cuda::CUBINS.is_empty(), "sm_120a cubins must be embedded");
+    if !cuda::runtime::has_cuda_gpu() {
+        eprintln!("skipping CUDA device launch in kernels_smoke: no CUDA GPU");
+        return Ok(());
+    }
 
     let dev = Device::get(0)?;
     let sm = Sm::from_cc(dev.compute_capability()?);

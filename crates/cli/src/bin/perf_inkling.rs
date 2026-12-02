@@ -20,6 +20,9 @@ mod tests {
 
     #[test]
     fn verify_parity_plain_runner_preserves_kv_fp8_and_chunk() -> Result<()> {
+        if !cuda::runtime::has_cuda_gpu() {
+            return Ok(());
+        }
         let dir = tempfile::tempdir()?;
         cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, true)?;
         let plain = open_plain_for_parity(dir.path(), 512, 64, false, true)?;

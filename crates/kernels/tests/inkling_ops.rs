@@ -83,9 +83,25 @@ fn det_bytes(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
+fn try_vk_gpu() -> Option<Gpu> {
+    if std::env::var_os("LUNATIC_FORCE_NO_GPU").is_some() {
+        return None;
+    }
+    match Gpu::new() {
+        Ok(g) => Some(g),
+        Err(e) => {
+            if std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1") {
+                panic!("LUNATIC_REQUIRE_GPU=1 but vk::Gpu::new() failed: {e}");
+            }
+            eprintln!("skipping Vulkan kernel test: {e}");
+            None
+        }
+    }
+}
+
 #[test]
 fn gemv_q8_and_nvfp4_id_and_misc_match_cpu_ref() {
-    let gpu = Gpu::new().unwrap();
+    let Some(gpu) = try_vk_gpu() else { return };
 
     // 1. gemv_q8 (k=256, rows=19 — tests non-multiple-of-8 rows too!)
     {
@@ -260,7 +276,7 @@ fn gemv_q8_and_nvfp4_id_and_misc_match_cpu_ref() {
 
 #[test]
 fn ink_ops_and_attn_match_cpu_ref() {
-    let gpu = Gpu::new().unwrap();
+    let Some(gpu) = try_vk_gpu() else { return };
     let dummy = buf_f32(&gpu, &[0.0; 4]);
 
     // 1. OP_DEPTH_MIX (n=2304, 2 blocks + cur, 3 queries)
@@ -528,7 +544,7 @@ fn ink_ops_and_attn_match_cpu_ref() {
 
 #[test]
 fn batched_m4_kernels_and_moe_dedup_match_cpu_ref() {
-    let gpu = Gpu::new().expect("vulkan device");
+    let Some(gpu) = try_vk_gpu() else { return };
     let dummy = buf_f32(&gpu, &[0.0; 16]);
     let buf_bytes = |gpu: &Gpu, data: &[u8]| -> Buf {
         let b = gpu.alloc((data.len().max(4) as u64).next_multiple_of(4)).unwrap();

@@ -2,6 +2,10 @@
 
 pub mod budget;
 
+pub fn version_string() -> String {
+    format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Extract positional arguments while honoring boolean flags (which do not consume the next arg).
 pub fn parse_positional<'a>(args: &'a [String], bool_flags: &[&str]) -> Vec<&'a str> {
     let mut positional = Vec::new();
@@ -32,5 +36,10 @@ mod tests {
             .collect();
         let pos = super::parse_positional(&args, &["--no-draft", "--kv-fp8"]);
         assert_eq!(pos, vec!["serve", "/models/Inkling-2-Mini"]);
+    }
+
+    #[test]
+    fn version_string_matches_pkg_version() {
+        assert_eq!(super::version_string(), format!("lunatic-local {}", env!("CARGO_PKG_VERSION")));
     }
 }

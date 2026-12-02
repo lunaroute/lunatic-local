@@ -411,6 +411,21 @@ impl<'a> LaunchConfig<'a> {
     }
 }
 
+pub fn cubin_kernel_names(image: &[u8]) -> Result<Vec<String>> {
+    kernel_names_from_elf(image)
+}
+
+pub fn has_cuda_gpu() -> bool {
+    if std::env::var_os("LUNATIC_FORCE_NO_GPU").is_some() {
+        return false;
+    }
+    let ok = Device::get(0).is_ok();
+    if !ok && std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1") {
+        panic!("LUNATIC_REQUIRE_GPU=1 but no CUDA device is available");
+    }
+    ok
+}
+
 fn kernel_names_from_elf(image: &[u8]) -> Result<Vec<String>> {
     if image.len() < 0x40 || image[..4] != [0x7f, b'E', b'L', b'F'] || image[4] != 2 || image[5] != 1 {
         bail!("invalid ELF64 LE cubin");

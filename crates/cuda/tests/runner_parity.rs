@@ -17,6 +17,10 @@ fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn toy_looped_prefill_decode_and_swa_wrap_match_cpu_oracle() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        eprintln!("skipping: no CUDA GPU");
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     let cfg = cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, false)?;
     // Inject an extra unknown vision_config block into config.json to verify loader ignores it cleanly
@@ -69,6 +73,9 @@ fn toy_looped_prefill_decode_and_swa_wrap_match_cpu_oracle() -> Result<()> {
 
 #[test]
 fn ctx_overflow_returns_err_before_gpu_write() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, false)?;
     let mut gpu = InklingCuda::open(dir.path(), 16, 16, false)?;
@@ -85,6 +92,9 @@ fn ctx_overflow_returns_err_before_gpu_write() -> Result<()> {
 
 #[test]
 fn invalid_token_id_returns_err_without_poisoning_cuda_context() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     let cfg = cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, false)?;
     let mut gpu = InklingCuda::open(dir.path(), 32, 16, false)?;
@@ -103,6 +113,9 @@ fn invalid_token_id_returns_err_without_poisoning_cuda_context() -> Result<()> {
 
 #[test]
 fn fp8_global_kv_prefill_tc_and_splitk_decode_match_bf16_kv() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, false)?;
 

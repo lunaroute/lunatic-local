@@ -70,6 +70,9 @@ fn dir_model_without_cuda_feature_gives_clear_error() {
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_toy_engine_serves_greedy_and_sampled_tokens_without_vulkan() -> anyhow::Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let mut eng = Engine::open(dir.path(), 512)?;
@@ -105,6 +108,9 @@ fn cuda_toy_engine_serves_greedy_and_sampled_tokens_without_vulkan() -> anyhow::
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_engine_supports_kv_fp8_and_chunk_opts() -> anyhow::Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let mut eng = Engine::open_with_cuda_opts(dir.path(), None, 3, 512, Some(32), true)?;

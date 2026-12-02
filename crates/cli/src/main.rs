@@ -39,6 +39,10 @@ fn tokio_main(port: u64, engine: std::sync::Arc<std::sync::Mutex<serve::Engine>>
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{}", lunatic_local::version_string());
+        return Ok(());
+    }
     let flag_opt = |name: &str| -> Option<u64> {
         args.iter()
             .position(|a| a == name)

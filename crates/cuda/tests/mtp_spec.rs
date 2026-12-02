@@ -5,6 +5,9 @@ use cuda::{CudaSampleCfg, InklingCuda};
 
 #[test]
 fn dspark_bs8_greedy_is_bit_identical_to_plain_m1() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let prompt: Vec<u32> = vec![11, 34, 77, 120, 199, 42, 8, 91, 15, 63];
@@ -74,6 +77,9 @@ fn dspark_bs8_greedy_is_bit_identical_to_plain_m1() -> Result<()> {
 
 #[test]
 fn dspark_clamps_cleanly_near_ctx_limit_and_sink_early_stop() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let prompt: Vec<u32> = vec![5, 19, 44, 88, 102, 7];
@@ -112,6 +118,9 @@ fn dspark_clamps_cleanly_near_ctx_limit_and_sink_early_stop() -> Result<()> {
 
 #[test]
 fn sampled_generate_stream_rejects_ctx_overflow_cleanly_and_skips_mtp_taps() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let mut gpu = InklingCuda::open(dir.path(), 16, 16, true)?;
@@ -132,6 +141,9 @@ fn sampled_generate_stream_rejects_ctx_overflow_cleanly_and_skips_mtp_taps() -> 
 
 #[test]
 fn fp8_global_kv_dspark_bs8_rollback_is_bit_identical() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let prompt: Vec<u32> = vec![11, 34, 77, 120, 199, 42, 8, 91, 15, 63];
@@ -161,6 +173,9 @@ fn fp8_global_kv_dspark_bs8_rollback_is_bit_identical() -> Result<()> {
 
 #[test]
 fn scripted_bs8_rejects_runner_without_mtp_instead_of_panicking() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let mut no_mtp = InklingCuda::open_with_opts(dir.path(), 128, 32, false, false, false, true)?;
