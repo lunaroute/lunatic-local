@@ -61,12 +61,12 @@ pub struct DevLayerWeights {
     pub k_input_norm: Option<DeviceBuffer>,
     pub v_input_norm: Option<DeviceBuffer>,
     pub mlp_norm: DeviceBuffer,
-    pub q_all_pack: DeviceBuffer,
+    pub q_all_pack: LinearWeight,
     pub q_only_pack_rows: usize,
     pub kv_pack_rows: usize,
     pub full_pack_rows: usize,
-    pub wk_offset_bytes: u64,
-    pub wv_offset_bytes: u64,
+    pub wk_row_offset: usize,
+    pub wv_row_offset: usize,
     pub wo: DeviceBuffer,
     pub q_clip_scale: DeviceBuffer,
     pub rel_clip_scale: DeviceBuffer,
@@ -90,7 +90,120 @@ pub enum LinearWeight {
     },
 }
 
+#[derive(Clone, Copy)]
+pub enum LinearWeightRef<'a> {
+    Bf16 {
+        ptr: u64,
+        _lt: std::marker::PhantomData<&'a ()>,
+    },
+    Fp8 {
+        codes_ptr: u64,
+        scales_ptr: u64,
+        _lt: std::marker::PhantomData<&'a ()>,
+    },
+}
+
+impl<'a> LinearWeightRef<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn launch_w8a16(
+        codes_ptr: u64,
+        scales_ptr: u64,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        mode: i32,
+        softcap: f32,
+        unpadded_n: i32,
+    ) -> Result<()> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let mut ga = Ink2W8A16GemmArgs {
+            x_bf16: x_ptr,
+            w_codes: codes_ptr,
+            w_scales: scales_ptr,
+            out: out_ptr,
+            m: m as i32,
+            n: n as i32,
+            k: k as i32,
+            mode,
+            softcap,
+            _pad: unpadded_n,
+        };
+        let (kname, grid) = if m <= 16 {
+            ("ink2_w8a16_gemm_m16", [(n as u32).div_ceil(16), 1, 1])
+        } else {
+            ("ink2_w8a16_gemm_m64", [(n as u32).div_ceil(64), (m as u32).div_ceil(64), 1])
+        };
+        unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut ga) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16(&self, blas: &Blas, kernels: &Kernels, stream: &Stream, x_ptr: u64, out_ptr: u64, m: usize, n: usize, k: usize) -> Result<()> {
+        match *self {
+            Self::Bf16 { ptr, .. } => blas.gemm_bf16_to_bf16(x_ptr, ptr, out_ptr, m, n, k),
+            Self::Fp8 { codes_ptr, scales_ptr, .. } => Self::launch_w8a16(codes_ptr, scales_ptr, kernels, stream, x_ptr, out_ptr, m, n, k, 0, 0.0, 0),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f32(&self, blas: &Blas, kernels: &Kernels, stream: &Stream, x_ptr: u64, out_ptr: u64, m: usize, n: usize, k: usize) -> Result<()> {
+        match *self {
+            Self::Bf16 { ptr, .. } => blas.gemm_bf16_to_f32(x_ptr, ptr, out_ptr, m, n, k),
+            Self::Fp8 { codes_ptr, scales_ptr, .. } => Self::launch_w8a16(codes_ptr, scales_ptr, kernels, stream, x_ptr, out_ptr, m, n, k, 1, 0.0, 0),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_softcap_f32(
+        &self,
+        blas: &Blas,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        softcap: f32,
+        unpadded_n: usize,
+    ) -> Result<bool> {
+        match *self {
+            Self::Bf16 { ptr, .. } => {
+                blas.gemm_bf16_to_f32(x_ptr, ptr, out_ptr, m, n, k)?;
+                Ok(false)
+            }
+            Self::Fp8 { codes_ptr, scales_ptr, .. } => {
+                Self::launch_w8a16(codes_ptr, scales_ptr, kernels, stream, x_ptr, out_ptr, m, n, k, 2, softcap, unpadded_n as i32)?;
+                Ok(true)
+            }
+        }
+    }
+}
+
 impl LinearWeight {
+    pub fn as_ref(&self) -> LinearWeightRef<'_> {
+        self.slice_rows(0, 0)
+    }
+
+    pub fn slice_rows(&self, row0: usize, cols: usize) -> LinearWeightRef<'_> {
+        match self {
+            Self::Bf16(w) => LinearWeightRef::Bf16 {
+                ptr: w.ptr() + (row0 * cols * 2) as u64,
+                _lt: std::marker::PhantomData,
+            },
+            Self::Fp8 { codes, scales } => LinearWeightRef::Fp8 {
+                codes_ptr: codes.ptr() + (row0 * cols) as u64,
+                scales_ptr: scales.ptr() + (row0 * 4) as u64,
+                _lt: std::marker::PhantomData,
+            },
+        }
+    }
+
     pub fn quantize_from_bf16(
         ctx: &Context,
         stream: &Stream,
@@ -133,57 +246,13 @@ impl LinearWeight {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_w8a16(
-        codes: &DeviceBuffer,
-        scales: &DeviceBuffer,
-        kernels: &Kernels,
-        stream: &Stream,
-        x_ptr: u64,
-        out_ptr: u64,
-        m: usize,
-        n: usize,
-        k: usize,
-        mode: i32,
-        softcap: f32,
-        unpadded_n: i32,
-    ) -> Result<()> {
-        if m == 0 || n == 0 {
-            return Ok(());
-        }
-        let mut ga = Ink2W8A16GemmArgs {
-            x_bf16: x_ptr,
-            w_codes: codes.ptr(),
-            w_scales: scales.ptr(),
-            out: out_ptr,
-            m: m as i32,
-            n: n as i32,
-            k: k as i32,
-            mode,
-            softcap,
-            _pad: unpadded_n,
-        };
-        let (kname, grid) = if m <= 16 {
-            ("ink2_w8a16_gemm_m16", [(n as u32).div_ceil(16), 1, 1])
-        } else {
-            ("ink2_w8a16_gemm_m64", [(n as u32).div_ceil(64), (m as u32).div_ceil(64), 1])
-        };
-        unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut ga) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn gemm_bf16(&self, blas: &Blas, kernels: &Kernels, stream: &Stream, x_ptr: u64, out_ptr: u64, m: usize, n: usize, k: usize) -> Result<()> {
-        match self {
-            Self::Bf16(w) => blas.gemm_bf16_to_bf16(x_ptr, w.ptr(), out_ptr, m, n, k),
-            Self::Fp8 { codes, scales } => Self::launch_w8a16(codes, scales, kernels, stream, x_ptr, out_ptr, m, n, k, 0, 0.0, 0),
-        }
+        self.as_ref().gemm_bf16(blas, kernels, stream, x_ptr, out_ptr, m, n, k)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_f32(&self, blas: &Blas, kernels: &Kernels, stream: &Stream, x_ptr: u64, out_ptr: u64, m: usize, n: usize, k: usize) -> Result<()> {
-        match self {
-            Self::Bf16(w) => blas.gemm_bf16_to_f32(x_ptr, w.ptr(), out_ptr, m, n, k),
-            Self::Fp8 { codes, scales } => Self::launch_w8a16(codes, scales, kernels, stream, x_ptr, out_ptr, m, n, k, 1, 0.0, 0),
-        }
+        self.as_ref().gemm_f32(blas, kernels, stream, x_ptr, out_ptr, m, n, k)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -200,16 +269,7 @@ impl LinearWeight {
         softcap: f32,
         unpadded_n: usize,
     ) -> Result<bool> {
-        match self {
-            Self::Bf16(w) => {
-                blas.gemm_bf16_to_f32(x_ptr, w.ptr(), out_ptr, m, n, k)?;
-                Ok(false)
-            }
-            Self::Fp8 { codes, scales } => {
-                Self::launch_w8a16(codes, scales, kernels, stream, x_ptr, out_ptr, m, n, k, 2, softcap, unpadded_n as i32)?;
-                Ok(true)
-            }
-        }
+        self.as_ref().gemm_softcap_f32(blas, kernels, stream, x_ptr, out_ptr, m, n, k, softcap, unpadded_n)
     }
 }
 
@@ -227,7 +287,15 @@ pub struct InklingWeights {
 }
 
 impl InklingWeights {
-    pub fn load(ctx: &Context, st: &Safetensors, cfg: &Inkling2Config, quant: Option<&Inkling2QuantConfig>) -> Result<Self> {
+    pub fn load(
+        ctx: &Context,
+        stream: &Stream,
+        kernels: &Kernels,
+        st: &Safetensors,
+        cfg: &Inkling2Config,
+        quant: Option<&Inkling2QuantConfig>,
+        fp8_dense_in: bool,
+    ) -> Result<Self> {
         let t = &cfg.text;
         let h = t.hidden_size;
         let q_dim = t.num_attention_heads * t.head_dim;
@@ -377,6 +445,8 @@ impl InklingWeights {
                 },
             };
 
+            let q_pack_bf16 = upload_bytes(ctx, &pack_bytes)?;
+            let q_all_pack = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, q_pack_bf16, full_pack_rows, h, fp8_dense_in)?;
             layers.push(DevLayerWeights {
                 is_local,
                 attn_norm,
@@ -384,12 +454,12 @@ impl InklingWeights {
                 k_input_norm,
                 v_input_norm,
                 mlp_norm: upload_bytes(ctx, st.get(&format!("{p}.mlp_norm.weight"), Dtype::Bf16, &[h])?)?,
-                q_all_pack: upload_bytes(ctx, &pack_bytes)?,
+                q_all_pack,
                 q_only_pack_rows,
                 kv_pack_rows,
                 full_pack_rows,
-                wk_offset_bytes: (q_only_pack_rows * h * 2) as u64,
-                wv_offset_bytes: ((q_only_pack_rows + kv_pack_rows) * h * 2) as u64,
+                wk_row_offset: q_only_pack_rows,
+                wv_row_offset: q_only_pack_rows + kv_pack_rows,
                 wo: upload_bytes(ctx, st.get(&format!("{p}.attn.wo_ud.weight"), Dtype::Bf16, &[h, q_dim])?)?,
                 q_clip_scale: upload_bytes(ctx, st.get(&format!("{p}.attn.q_l2_clip.scale"), Dtype::Bf16, &[t.num_attention_heads, t.head_dim])?)?,
                 rel_clip_scale: upload_bytes(ctx, st.get(&format!("{p}.attn.rel_l2_clip.scale"), Dtype::Bf16, &[t.num_attention_heads, t.d_rel])?)?,

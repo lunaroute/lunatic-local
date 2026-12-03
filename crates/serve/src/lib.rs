@@ -54,6 +54,20 @@ impl Engine {
         chunk: Option<usize>,
         kv_fp8: bool,
     ) -> Result<Self> {
+        Self::open_with_cuda_flags(model, draft_path, n_draft, ctx, chunk, false, false, kv_fp8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_cuda_flags(
+        model: &Path,
+        draft_path: Option<&Path>,
+        n_draft: usize,
+        ctx: u32,
+        chunk: Option<usize>,
+        bf16: bool,
+        kv_bf16: bool,
+        _kv_fp8_compat: bool,
+    ) -> Result<Self> {
         if model.is_dir() {
             #[cfg(feature = "cuda")]
             {
@@ -62,18 +76,18 @@ impl Engine {
                 let ctx_usize = ctx as usize;
                 let auto_long = ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
                 let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 4096 });
-                let eff_kv_fp8 = kv_fp8 || auto_long || std::env::var("INK_KV_FP8").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                let fp8_mtp = std::env::var("INK_FP8_MTP").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                let fp8_unembed = std::env::var("INK_FP8_UNEMBED").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                let runner = cuda::InklingCuda::open_with_opts(
-                    model,
-                    ctx_usize,
-                    eff_chunk,
-                    n_draft > 0,
-                    fp8_mtp,
-                    fp8_unembed,
-                    eff_kv_fp8,
-                )?;
+                let mut opts = cuda::CudaOpts::fast(n_draft > 0);
+                if bf16 {
+                    opts.fp8_dense_in = false;
+                    opts.fp8_unembed = false;
+                    opts.fp8_mtp = false;
+                    opts.fp8_prefill_attn_auto = false;
+                }
+                if kv_bf16 {
+                    opts.kv_fp8 = false;
+                    opts.fp8_prefill_attn_auto = false;
+                }
+                let runner = cuda::InklingCuda::open_with_cuda_opts(model, ctx_usize, eff_chunk, opts)?;
                 let mut extra_stops = Vec::new();
                 if let Ok(v) = tok.encode("<|end_message|>") {
                     if v.len() == 1 {
@@ -94,7 +108,7 @@ impl Engine {
             }
             #[cfg(not(feature = "cuda"))]
             {
-                let _ = (draft_path, n_draft, ctx, chunk, kv_fp8);
+                let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat);
                 bail!(
                     "{} is a HuggingFace safetensors directory; rebuild with `--features cuda` to run on NVIDIA GPUs",
                     model.display()
@@ -142,7 +156,7 @@ impl Engine {
         }
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (draft_path, n_draft, ctx, chunk, kv_fp8);
+            let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat);
             bail!(
                 "{} is a GGUF file; rebuild with `--features vulkan` (default) to serve GGUF models",
                 model.display()

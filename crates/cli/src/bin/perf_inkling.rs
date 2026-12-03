@@ -10,8 +10,8 @@ use std::path::Path;
 use tokenizer::Tokenizer;
 
 #[cfg(feature = "cuda")]
-fn open_plain_for_parity(model_dir: &Path, ctx: usize, chunk: usize, fp8_unembed: bool, eff_kv_fp8: bool) -> Result<cuda::InklingCuda> {
-    cuda::InklingCuda::open_with_opts(model_dir, ctx, chunk, false, false, fp8_unembed, eff_kv_fp8)
+fn open_plain_for_parity(model_dir: &Path, ctx: usize, chunk: usize, opts: cuda::CudaOpts) -> Result<cuda::InklingCuda> {
+    cuda::InklingCuda::open_with_cuda_opts(model_dir, ctx, chunk, opts.with_mtp(false))
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -19,14 +19,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verify_parity_plain_runner_preserves_kv_fp8_and_chunk() -> Result<()> {
+    fn verify_parity_plain_runner_preserves_all_cuda_opts_and_chunk() -> Result<()> {
         if !cuda::runtime::has_cuda_gpu() {
             return Ok(());
         }
         let dir = tempfile::tempdir()?;
         cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, true)?;
-        let plain = open_plain_for_parity(dir.path(), 512, 64, false, true)?;
+        let opts = cuda::CudaOpts::fast(true);
+        let plain = open_plain_for_parity(dir.path(), 512, 64, opts)?;
         assert!(!plain.has_mtp());
+        assert_eq!(plain.opts(), opts.with_mtp(false));
         assert!(plain.kv_fp8());
         assert_eq!(plain.chunk, 64);
         Ok(())
@@ -39,7 +41,8 @@ fn run_cuda(
     model_dir: &Path,
     n_iters: u32,
     no_draft: bool,
-    kv_fp8: bool,
+    bf16: bool,
+    kv_bf16: bool,
     ctx: usize,
     chunk: usize,
     pp_len: usize,
@@ -49,20 +52,29 @@ fn run_cuda(
 ) -> Result<()> {
     let tok = Tokenizer::from_hf_dir(model_dir)?;
     let t0 = std::time::Instant::now();
-    let fp8_mtp = std::env::var("INK_FP8_MTP").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let fp8_unembed = std::env::var("INK_FP8_UNEMBED").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let eff_kv_fp8 = kv_fp8 || ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD || std::env::var("INK_KV_FP8").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let mut runner = cuda::InklingCuda::open_with_opts(model_dir, ctx, chunk, !no_draft, fp8_mtp, fp8_unembed, eff_kv_fp8)?;
+    let mut opts = cuda::CudaOpts::fast(!no_draft);
+    if bf16 {
+        opts.fp8_dense_in = false;
+        opts.fp8_unembed = false;
+        opts.fp8_mtp = false;
+        opts.fp8_prefill_attn_auto = false;
+    }
+    if kv_bf16 {
+        opts.kv_fp8 = false;
+        opts.fp8_prefill_attn_auto = false;
+    }
+    let mut runner = cuda::InklingCuda::open_with_cuda_opts(model_dir, ctx, chunk, opts)?;
     let load_s = t0.elapsed().as_secs_f64();
     let vram_gib = runner.vram_used_bytes() as f64 / (1u64 << 30) as f64;
     println!(
-        "InklingCuda loaded in {:.2}s on {} ({:?}) | ctx={} chunk={} mtp={} kv_fp8={} | VRAM={:.2} GiB",
+        "InklingCuda loaded in {:.2}s on {} ({:?}) | ctx={} chunk={} mtp={} fp8_in={} kv_fp8={} | VRAM={:.2} GiB",
         load_s,
         runner.device_name(),
         runner.sm(),
         ctx,
         chunk,
         runner.has_mtp(),
+        runner.opts().fp8_dense_in,
         runner.kv_fp8(),
         vram_gib
     );
@@ -295,7 +307,7 @@ fn run_cuda(
         }
         drop(runner);
 
-        let mut plain_runner = open_plain_for_parity(model_dir, ctx, chunk, fp8_unembed, eff_kv_fp8)?;
+        let mut plain_runner = open_plain_for_parity(model_dir, ctx, chunk, opts)?;
         let mut exact_matches = 0usize;
         for (pi, (p, (s_out, stats))) in prompts.iter().zip(spec_outs).enumerate() {
             let rendered = serve::Engine::render_chat_inkling(None, &[("user".into(), (*p).into())]);
@@ -416,7 +428,9 @@ fn main() -> Result<()> {
     let model = Path::new(&model_str);
     let n_iters = flag_u32("--iters", 128);
     let no_draft = args.iter().any(|a| a == "--no-draft");
-    let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    let bf16 = args.iter().any(|a| a == "--bf16");
+    let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
+    let _kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
     let ppl_path = flag_str("--ppl");
     let pp_len = flag_u32("--pp", 0) as usize;
     let niah_len = flag_u32("--niah", 0) as usize;
@@ -429,11 +443,11 @@ fn main() -> Result<()> {
             let ctx = flag_u32("--ctx", default_ctx as u32) as usize;
             let default_chunk = if ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD { 1024 } else { 4096 };
             let chunk = flag_u32("--chunk", default_chunk as u32) as usize;
-            return run_cuda(model, n_iters, no_draft, kv_fp8, ctx, chunk, pp_len, niah_len, ppl_path, verify_parity);
+            return run_cuda(model, n_iters, no_draft, bf16, kv_bf16, ctx, chunk, pp_len, niah_len, ppl_path, verify_parity);
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (n_iters, no_draft, kv_fp8, ppl_path, pp_len, niah_len, verify_parity);
+            let _ = (n_iters, no_draft, bf16, kv_bf16, ppl_path, pp_len, niah_len, verify_parity);
             bail!("{} is a directory; rebuild perf_inkling with `--features cuda`", model.display());
         }
     }

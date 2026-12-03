@@ -34,8 +34,10 @@ fn toy_looped_prefill_decode_and_swa_wrap_match_cpu_oracle() -> Result<()> {
     let cpu = CpuInkling2::load(&st, &loaded_cfg, qcfg.as_ref())?;
     let mut cpu_st = cpu.new_state();
 
-    let mut gpu = InklingCuda::open(dir.path(), 128, 16, false)?;
+    let mut gpu = InklingCuda::open_with_cuda_opts(dir.path(), 128, 16, cuda::CudaOpts::bf16(false))?;
     assert!(!gpu.has_mtp());
+    assert!(!gpu.opts().fp8_dense_in);
+    assert!(!gpu.kv_fp8());
     assert!(gpu.vram_used_bytes() > 0);
 
     // 69-token prefill (chunk=16) + token 69 via step_logits crosses sliding_window_size=64 SWA ring wrap & tau!
@@ -173,5 +175,46 @@ fn fp8_global_kv_prefill_tc_and_splitk_decode_match_bf16_kv() -> Result<()> {
     let g3_cos = cos_sim(&l_fp, &l_bf);
     println!("FP8-KV group=3 Split-KV (32 splits) cos={g3_cos:.6}");
     assert!(g3_cos > 0.99, "group=3 32-split Split-KV FP8-KV diverged: cos={g3_cos}");
+    Ok(())
+}
+
+#[test]
+fn fast_default_profile_looped_swa_and_modulated_qpack_slices_match_oracle() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let cfg = cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, false)?;
+    let st = Safetensors::open_dir(dir.path())?;
+    let qcfg = Inkling2QuantConfig::load_optional(dir.path(), cfg.text.num_hidden_layers)?;
+    let loaded_cfg = Inkling2Config::load(dir.path())?;
+    let cpu = CpuInkling2::load(&st, &loaded_cfg, qcfg.as_ref())?;
+    let mut cpu_st = cpu.new_state();
+
+    let mut gpu = InklingCuda::open(dir.path(), 128, 16, false)?;
+    assert!(gpu.opts().fp8_dense_in);
+    assert!(gpu.opts().fp8_unembed);
+    assert!(gpu.kv_fp8());
+
+    let seq: Vec<u32> = (0..76u32).map(|i| (i * 7 + 3) % 240).collect();
+    let _ = cpu.forward_tokens(&seq[..69], &mut cpu_st);
+    let _ = gpu.prefill(&seq[..69], false)?;
+
+    for pos in 69..76usize {
+        let tok = seq[pos];
+        let cpu_logits = cpu.forward_tokens(&[tok], &mut cpu_st);
+        let (_, got_logits) = gpu.step_logits(tok, pos)?;
+        let max_diff = cpu_logits
+            .iter()
+            .zip(&got_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let cos = cos_sim(&got_logits, &cpu_logits);
+        println!("Fast-FP8 pos={pos} cos={cos:.6} max_diff={max_diff:.5}");
+        assert!(
+            cos > 0.975 && max_diff < 0.75,
+            "Fast-FP8 pos={pos} diverged: cos={cos} max_diff={max_diff}"
+        );
+    }
     Ok(())
 }

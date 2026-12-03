@@ -20,4 +20,4 @@ pub mod runtime;
 pub mod weights;
 
 #[cfg(feature = "cuda")]
-pub use runner::{CudaSampleCfg, CudaSpecStats, InklingCuda};
+pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};

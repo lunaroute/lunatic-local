@@ -40,6 +40,47 @@ pub(crate) fn env_flag(name: &str) -> bool {
 
 pub const AUTO_FP8_KV_CTX_THRESHOLD: usize = 196_608;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CudaOpts {
+    pub load_mtp: bool,
+    pub fp8_dense_in: bool,
+    pub fp8_unembed: bool,
+    pub fp8_mtp: bool,
+    pub kv_fp8: bool,
+    pub fp8_prefill_attn_auto: bool,
+}
+
+impl CudaOpts {
+    pub fn fast(load_mtp: bool) -> Self {
+        let bf16 = env_flag("INK_BF16");
+        let kv_bf16 = env_flag("INK_KV_BF16");
+        Self {
+            load_mtp,
+            fp8_dense_in: !bf16,
+            fp8_unembed: !bf16,
+            fp8_mtp: !bf16,
+            kv_fp8: !kv_bf16,
+            fp8_prefill_attn_auto: !bf16 && !kv_bf16,
+        }
+    }
+
+    pub fn bf16(load_mtp: bool) -> Self {
+        Self {
+            load_mtp,
+            fp8_dense_in: false,
+            fp8_unembed: false,
+            fp8_mtp: false,
+            kv_fp8: false,
+            fp8_prefill_attn_auto: false,
+        }
+    }
+
+    pub fn with_mtp(mut self, load_mtp: bool) -> Self {
+        self.load_mtp = load_mtp;
+        self
+    }
+}
+
 pub(crate) struct VisitSlot {
     pub cache_mode: i32,
     pub cache_cap: usize,
@@ -425,23 +466,13 @@ pub struct InklingCuda {
     pub(crate) slot: SingleSlot,
     pub(crate) scratch: Scratch,
     pub chunk: usize,
-    pub(crate) kv_fp8: bool,
+    pub(crate) opts: CudaOpts,
 }
 
 impl InklingCuda {
     pub fn open(ckpt_dir: &Path, ctx_len: usize, chunk: usize, load_mtp: bool) -> Result<Self> {
-        let auto_long = ctx_len > AUTO_FP8_KV_CTX_THRESHOLD;
-        let eff_chunk = if auto_long { chunk.min(1024) } else { chunk };
-        let kv_fp8 = auto_long || env_flag("INK_KV_FP8");
-        Self::open_with_opts(
-            ckpt_dir,
-            ctx_len,
-            eff_chunk,
-            load_mtp,
-            env_flag("INK_FP8_MTP"),
-            env_flag("INK_FP8_UNEMBED"),
-            kv_fp8,
-        )
+        let eff_chunk = if ctx_len > AUTO_FP8_KV_CTX_THRESHOLD { chunk.min(1024) } else { chunk };
+        Self::open_with_cuda_opts(ckpt_dir, ctx_len, eff_chunk, CudaOpts::fast(load_mtp))
     }
 
     pub fn open_with_fp8(
@@ -465,6 +496,27 @@ impl InklingCuda {
         fp8_unembed: bool,
         kv_fp8: bool,
     ) -> Result<Self> {
+        Self::open_with_cuda_opts(
+            ckpt_dir,
+            ctx_len,
+            chunk,
+            CudaOpts {
+                load_mtp,
+                fp8_dense_in: false,
+                fp8_unembed,
+                fp8_mtp,
+                kv_fp8,
+                fp8_prefill_attn_auto: false,
+            },
+        )
+    }
+
+    pub fn open_with_cuda_opts(
+        ckpt_dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+    ) -> Result<Self> {
         if ctx_len < 16 {
             bail!("ctx must be >= 16, got {ctx_len}");
         }
@@ -480,19 +532,19 @@ impl InklingCuda {
         let blas = Blas::new(&ctx, &stream)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
 
-        let mut weights = InklingWeights::load(&ctx, &st, &cfg, quant.as_ref())?;
+        let mut weights = InklingWeights::load(&ctx, &stream, &kernels, &st, &cfg, quant.as_ref(), opts.fp8_dense_in)?;
         let max_rows = chunk.max(cfg.mtp.as_ref().map_or(8, |m| m.block_size));
 
-        let mtp = if load_mtp {
+        let mtp = if opts.load_mtp {
             let LinearWeight::Bf16(ref unembed_bf16) = weights.unembed_w else {
                 unreachable!("unembed starts as Bf16 before MTP fold");
             };
-            crate::mtp::MtpCuda::load_optional(ckpt_dir, &ctx, &stream, &blas, &kernels, &cfg, unembed_bf16, max_rows, fp8_mtp)?
+            crate::mtp::MtpCuda::load_optional(ckpt_dir, &ctx, &stream, &blas, &kernels, &cfg, unembed_bf16, max_rows, opts.fp8_mtp)?
         } else {
             None
         };
 
-        if fp8_unembed {
+        if opts.fp8_unembed {
             let old = std::mem::replace(&mut weights.unembed_w, LinearWeight::Bf16(DeviceBuffer::alloc(&ctx, 16)?));
             if let LinearWeight::Bf16(bf) = old {
                 weights.unembed_w = LinearWeight::quantize_from_bf16(&ctx, &stream, &kernels, bf, cfg.text.vocab_size, cfg.text.hidden_size)?;
@@ -501,7 +553,7 @@ impl InklingCuda {
 
         let has_mtp = mtp.is_some();
         let scratch = Scratch::allocate(&ctx, &cfg, max_rows, has_mtp)?;
-        let slot = SingleSlot::allocate(&ctx, &cfg, ctx_len, max_rows, has_mtp, kv_fp8)?;
+        let slot = SingleSlot::allocate(&ctx, &cfg, ctx_len, max_rows, has_mtp, opts.kv_fp8)?;
         if has_mtp {
             let mut sconv_pairs = Vec::with_capacity(cfg.text.num_visits() * 4 * 2);
             for visit in 0..cfg.text.num_visits() {
@@ -521,11 +573,15 @@ impl InklingCuda {
         }
         stream.synchronize()?;
 
-        Ok(Self { ctx, dev, sm, stream, blas, kernels, cfg, weights, mtp, slot, scratch, chunk, kv_fp8 })
+        Ok(Self { ctx, dev, sm, stream, blas, kernels, cfg, weights, mtp, slot, scratch, chunk, opts })
+    }
+
+    pub fn opts(&self) -> CudaOpts {
+        self.opts
     }
 
     pub fn kv_fp8(&self) -> bool {
-        self.kv_fp8
+        self.opts.kv_fp8
     }
 
     pub fn device_name(&self) -> String {
@@ -1427,11 +1483,11 @@ impl InklingCuda {
         let k_src_ptr = if same_qkv_src { self.scratch.d_q_src.ptr() } else { self.scratch.d_k_src.ptr() };
         let v_src_ptr = if same_qkv_src { self.scratch.d_q_src.ptr() } else { self.scratch.d_v_src.ptr() };
         if same_qkv_src {
-            self.blas.gemm_bf16_to_bf16(self.scratch.d_q_src.ptr(), lw.q_all_pack.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h)?;
+            lw.q_all_pack.gemm_bf16(&self.blas, &self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h)?;
         } else {
-            self.blas.gemm_bf16_to_bf16(self.scratch.d_q_src.ptr(), lw.q_all_pack.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h)?;
-            self.blas.gemm_bf16_to_bf16(k_src_ptr, lw.q_all_pack.ptr() + lw.wk_offset_bytes, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h)?;
-            self.blas.gemm_bf16_to_bf16(v_src_ptr, lw.q_all_pack.ptr() + lw.wv_offset_bytes, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h)?;
+            lw.q_all_pack.gemm_bf16(&self.blas, &self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h)?;
+            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16(&self.blas, &self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h)?;
+            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16(&self.blas, &self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h)?;
         }
 
         let vslot = &self.slot.visits[visit];

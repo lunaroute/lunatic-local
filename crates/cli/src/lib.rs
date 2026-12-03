@@ -29,12 +29,21 @@ pub fn parse_positional<'a>(args: &'a [String], bool_flags: &[&str]) -> Vec<&'a 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn parse_positional_handles_no_draft_bool_flag() {
-        let args: Vec<String> = ["serve", "--no-draft", "--kv-fp8", "/models/Inkling-2-Mini", "--port", "8080"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let pos = super::parse_positional(&args, &["--no-draft", "--kv-fp8"]);
+    fn parse_positional_handles_no_draft_and_bf16_bool_flags() {
+        let args: Vec<String> = [
+            "serve",
+            "--no-draft",
+            "--bf16",
+            "--kv-bf16",
+            "--kv-fp8",
+            "/models/Inkling-2-Mini",
+            "--port",
+            "8080",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let pos = super::parse_positional(&args, &["--no-draft", "--bf16", "--kv-bf16", "--kv-fp8"]);
         assert_eq!(pos, vec!["serve", "/models/Inkling-2-Mini"]);
     }
 

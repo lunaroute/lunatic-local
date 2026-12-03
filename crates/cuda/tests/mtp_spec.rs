@@ -184,3 +184,39 @@ fn scripted_bs8_rejects_runner_without_mtp_instead_of_panicking() -> Result<()> 
     assert!(res.is_err(), "expected clean Err when MTP is disabled, not panic or success");
     Ok(())
 }
+
+#[test]
+fn fast_default_profile_speculative_bs8_is_bit_exact_with_plain_m1() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let prompt: Vec<u32> = vec![11, 34, 77, 120, 199, 42, 8, 91, 15, 63];
+
+    let mut plain = InklingCuda::open(dir.path(), 256, 32, false)?;
+    let mut spec = InklingCuda::open(dir.path(), 256, 32, true)?;
+    assert_eq!(plain.opts(), spec.opts().with_mtp(false));
+    assert!(spec.opts().fp8_dense_in && spec.opts().fp8_unembed && spec.opts().fp8_mtp && spec.kv_fp8());
+
+    let (plain_8, _) = plain.generate_stream(&prompt, 8, None, &mut |_| true)?;
+    let (spec_zero, _) = spec.generate_stream(&prompt, 40, None, &mut |_| true)?;
+    assert_eq!(&spec_zero[..8], &plain_8[..]);
+
+    spec.reset()?;
+    let (spec_full, full_stats) = spec.generate_scripted_bs8_for_test(&prompt, 40, &spec_zero, 0)?;
+    assert_eq!(spec_full, spec_zero);
+    assert!(full_stats.accepted >= 30);
+
+    spec.reset()?;
+    let (spec_p3, p3_stats) = spec.generate_scripted_bs8_for_test(&prompt, 40, &spec_zero, 3)?;
+    assert_eq!(spec_p3, spec_zero);
+    assert!(p3_stats.accepted >= 18);
+
+    spec.reset()?;
+    spec.perturb_mtp_for_test(&spec_zero[1..18])?;
+    let (spec_live, live_stats) = spec.generate_stream(&prompt, 40, None, &mut |_| true)?;
+    assert_eq!(spec_live, spec_zero);
+    assert!(live_stats.accepted >= 2);
+    Ok(())
+}
