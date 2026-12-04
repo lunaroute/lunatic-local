@@ -218,3 +218,47 @@ fn fast_default_profile_looped_swa_and_modulated_qpack_slices_match_oracle() -> 
     }
     Ok(())
 }
+
+#[test]
+fn gqa_g3_12warp_bf16_and_forced_fp8_fa2_match_cpu_oracle() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut cfg = cuda::toy_ckpt::toy_inkling2_config(true, false);
+    cfg.text.num_attention_heads = 6;
+    cfg.text.swa_num_attention_heads = 6;
+    cuda::toy_ckpt::write_toy_checkpoint_with_cfg(dir.path(), &cfg)?;
+
+    let st = Safetensors::open_dir(dir.path())?;
+    let qcfg = Inkling2QuantConfig::load_optional(dir.path(), cfg.text.num_hidden_layers)?;
+    let loaded_cfg = Inkling2Config::load(dir.path())?;
+    let cpu = CpuInkling2::load(&st, &loaded_cfg, qcfg.as_ref())?;
+    let mut cpu_st = cpu.new_state();
+
+    // 144-token prefill in chunks of 72 (non-multiple of 64, crossing sliding_window=64 wrap!)
+    let seq: Vec<u32> = (0..146u32).map(|i| (i * 13 + 7) % 240).collect();
+    let _ = cpu.forward_tokens(&seq[..144], &mut cpu_st);
+    let cpu_144 = cpu.forward_tokens(&[seq[144]], &mut cpu_st);
+
+    // 1. 12-warp 3:1 GQA BF16 FA2 (kv_fp8 = true, <=16K so auto stays on 12-warp BF16 FA2)
+    let mut opts_bf_fa = cuda::CudaOpts::bf16(false);
+    opts_bf_fa.kv_fp8 = true;
+    opts_bf_fa.fp8_prefill_attn_auto = true;
+    let mut gpu_bf_fa = InklingCuda::open_with_cuda_opts(dir.path(), 256, 72, opts_bf_fa)?;
+    let _ = gpu_bf_fa.prefill(&seq[..144], false)?;
+    let (_, got_bf_fa) = gpu_bf_fa.step_logits(seq[144], 144)?;
+    let cos_bf = cos_sim(&got_bf_fa, &cpu_144);
+    println!("12-warp GQA-3 BF16 FA2 cos={cos_bf:.6}");
+    assert!(cos_bf > 0.985, "12-warp GQA-3 BF16 FA2 diverged: cos={cos_bf}");
+
+    // 2. 12-warp 3:1 GQA FP8 QMMA.SF.16832 FA2 (forced via force_fp8_prefill_attn_for_test)
+    let mut gpu_fp8_fa = InklingCuda::open_with_cuda_opts(dir.path(), 256, 72, opts_bf_fa)?;
+    gpu_fp8_fa.set_force_fp8_prefill_attn_for_test(true);
+    let _ = gpu_fp8_fa.prefill(&seq[..144], false)?;
+    let (_, got_fp8_fa) = gpu_fp8_fa.step_logits(seq[144], 144)?;
+    let cos_fp8 = cos_sim(&got_fp8_fa, &cpu_144);
+    println!("12-warp GQA-3 FP8 QMMA FA2 cos={cos_fp8:.6}");
+    assert!(cos_fp8 > 0.98, "12-warp GQA-3 FP8 QMMA FA2 diverged: cos={cos_fp8}");
+    Ok(())
+}

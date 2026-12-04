@@ -315,7 +315,12 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
     for &(_, bytes) in cuda::CUBINS {
         all_names.extend(cuda::runtime::cubin_kernel_names(bytes)?);
     }
-    for req in ["ink2_w8a16_gemv_m1", "ink2_w8a16_gemm_m16", "ink2_fp8_tc_gemm_128x128"] {
+    for req in [
+        "ink2_w8a16_gemv_m1",
+        "ink2_w8a16_gemm_m16",
+        "ink2_fp8_tc_gemm_128x128",
+        "ink2_gqa_prefill_fp8_tc",
+    ] {
         assert!(all_names.contains(req), "sm_120a cubins missing {req}");
     }
     if !cuda::runtime::has_cuda_gpu() {
@@ -428,5 +433,251 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
             assert!(cos2 > 0.998, "mode=2 ({m},{n},{k}) cos={cos2}");
         }
     }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn moe_64tok_staged_prefill_matches_decode_path() -> Result<()> {
+    use cuda::params::{Ink2MoeBuildOffsetsArgs, Ink2MoeMxfp8Args, Ink2MoeNvfp4Args, Ink2RouteArgs};
+    use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+    use half::bf16;
+
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let dir = tempfile::tempdir()?;
+    let cfg = cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, false)?;
+    let st = cuda::safetensors::Safetensors::open_dir(dir.path())?;
+    let h = cfg.text.hidden_size;
+    let inter = cfg.text.intermediate_size;
+    let n_exp = cfg.text.n_routed_experts;
+    let top_k = cfg.text.num_experts_per_tok;
+    let tokens = 220usize; // ~55..75 tokens/expert across 8 experts -> crosses 64-tok chunk boundary!
+    let pairs = tokens * top_k;
+
+    let upload = |bytes: &[u8]| -> Result<DeviceBuffer> {
+        let b = DeviceBuffer::alloc(&ctx, bytes.len().max(16))?;
+        b.write(0, bytes)?;
+        Ok(b)
+    };
+
+    let x_host: Vec<u16> = (0..tokens * h)
+        .map(|i| bf16::from_f32((((i * 23 + 5) % 101) as f32 - 50.0) * 0.02).to_bits())
+        .collect();
+    let rlog_host: Vec<f32> = (0..tokens * n_exp)
+        .map(|i| {
+            // Bias first 150 tokens toward expert 0 & 1 so expert 0 exceeds 80 routed tokens (> 64)!
+            let r = i / n_exp;
+            let e = i % n_exp;
+            if r < 90 && e < 2 { 4.0 } else { (((i * 7 + 1) % 31) as f32 - 15.0) * 0.1 }
+        })
+        .collect();
+
+    let d_x = upload(bytemuck::cast_slice(&x_host))?;
+    let d_rlog = upload(bytemuck::cast_slice(&rlog_host))?;
+    let d_ids = DeviceBuffer::alloc(&ctx, pairs * 4)?;
+    let d_wts = DeviceBuffer::alloc(&ctx, pairs * 4)?;
+    let d_dst2src = DeviceBuffer::alloc(&ctx, pairs * 4)?;
+    let d_eoff = DeviceBuffer::alloc(&ctx, (n_exp + 4) * 4)?;
+
+    let mut rtr = Ink2RouteArgs {
+        logits: d_rlog.ptr(),
+        bias: 0,
+        out_ids: d_ids.ptr(),
+        out_weights: d_wts.ptr(),
+        tokens: tokens as i32,
+        n_experts: n_exp as i32,
+        top_k: top_k as i32,
+        logits_is_bf16: 0,
+        route_scale: cfg.text.route_scale,
+        _pad: 0,
+    };
+    unsafe { kernels.launch("ink2_route_topk8", &LaunchConfig::new([tokens as u32, 1, 1], [64, 1, 1], &stream), &mut rtr)? };
+    let mut bo = Ink2MoeBuildOffsetsArgs {
+        ids: d_ids.ptr(),
+        dst2src: d_dst2src.ptr(),
+        expert_offsets: d_eoff.ptr(),
+        total_pairs: pairs as i32,
+        n_experts: n_exp as i32,
+    };
+    unsafe { kernels.launch("ink2_moe_build_offsets", &LaunchConfig::new([1, 1, 1], [1024, 1, 1], &stream), &mut bo)? };
+
+    let d_xq = DeviceBuffer::alloc(&ctx, tokens * h)?;
+    let d_xs = DeviceBuffer::alloc(&ctx, tokens * (h / 16))?;
+    let d_xa = DeviceBuffer::alloc(&ctx, tokens * 4)?;
+    let d_mbf = DeviceBuffer::alloc(&ctx, pairs * inter * 2)?;
+    let d_mq = DeviceBuffer::alloc(&ctx, pairs * inter)?;
+    let d_ms = DeviceBuffer::alloc(&ctx, pairs * (inter / 16))?;
+    let d_ma = DeviceBuffer::alloc(&ctx, pairs * 4)?;
+    let d_part_batched = DeviceBuffer::alloc(&ctx, pairs * h * 4)?;
+    let d_out_batched = DeviceBuffer::alloc(&ctx, tokens * h * 2)?;
+    let d_out_single = DeviceBuffer::alloc(&ctx, tokens * h * 2)?;
+
+    // 1. NVFP4 (layer 0): compare tokens=220 (64-tok smem prefill path) vs 220 x tokens=1 (decode path)
+    let d_w13_nv = upload(st.get("model.llm.layers.0.mlp.experts.w13_weight", cuda::safetensors::Dtype::U8, &[n_exp, 2 * inter, h / 2])?)?;
+    let d_s13_nv = upload(st.get("model.llm.layers.0.mlp.experts.w13_weight_scale", cuda::safetensors::Dtype::F8E4M3, &[n_exp, 2 * inter, h / 16])?)?;
+    let d_a13_nv = upload(st.get("model.llm.layers.0.mlp.experts.w13_weight_amax", cuda::safetensors::Dtype::F32, &[n_exp])?)?;
+    let d_d13_nv = upload(st.get("model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator", cuda::safetensors::Dtype::F32, &[1])?)?;
+    let d_w2_nv = upload(st.get("model.llm.layers.0.mlp.experts.w2_weight", cuda::safetensors::Dtype::U8, &[n_exp, h, inter / 2])?)?;
+    let d_s2_nv = upload(st.get("model.llm.layers.0.mlp.experts.w2_weight_scale", cuda::safetensors::Dtype::F8E4M3, &[n_exp, h, inter / 16])?)?;
+    let d_a2_nv = upload(st.get("model.llm.layers.0.mlp.experts.w2_weight_amax", cuda::safetensors::Dtype::F32, &[n_exp])?)?;
+    let d_d2_nv = upload(st.get("model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator", cuda::safetensors::Dtype::F32, &[1])?)?;
+
+    let m13_blocks = ((2 * inter) as u32).div_ceil(64);
+    let m2_blocks = (h as u32).div_ceil(64);
+    let mut nv = Ink2MoeNvfp4Args {
+        x: d_x.ptr(),
+        ids: d_ids.ptr(),
+        weights: d_wts.ptr(),
+        dst2src: d_dst2src.ptr(),
+        expert_offsets: d_eoff.ptr(),
+        w13: d_w13_nv.ptr(),
+        w13_scale: d_s13_nv.ptr(),
+        w13_amax: d_a13_nv.ptr(),
+        w13_denom: d_d13_nv.ptr(),
+        w2: d_w2_nv.ptr(),
+        w2_scale: d_s2_nv.ptr(),
+        w2_amax: d_a2_nv.ptr(),
+        w2_denom: d_d2_nv.ptr(),
+        x_q: d_xq.ptr(),
+        x_scale: d_xs.ptr(),
+        x_amax: d_xa.ptr(),
+        mid_bf16: d_mbf.ptr(),
+        mid_q: d_mq.ptr(),
+        mid_scale: d_ms.ptr(),
+        mid_amax: d_ma.ptr(),
+        partials: d_part_batched.ptr(),
+        out: d_out_batched.ptr(),
+        tokens: tokens as i32,
+        hidden: h as i32,
+        inter: inter as i32,
+        top_k: top_k as i32,
+        n_experts: n_exp as i32,
+        gate_cap: cfg.text.mlp_gate_softcap,
+        up_cap: cfg.text.mlp_up_softcap,
+        _pad: 0,
+    };
+    unsafe {
+        kernels.launch("ink2_nvfp4_quant_x", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut nv)?;
+        kernels.launch("ink2_nvfp4_w13_swiglu", &LaunchConfig::new([256, m13_blocks, 1], [128, 1, 1], &stream), &mut nv)?;
+        kernels.launch("ink2_nvfp4_quant_mid", &LaunchConfig::new([pairs as u32, 1, 1], [256, 1, 1], &stream), &mut nv)?;
+        kernels.launch("ink2_nvfp4_w2", &LaunchConfig::new([256, m2_blocks, 1], [128, 1, 1], &stream), &mut nv)?;
+        kernels.launch("ink2_moe_combine_partials", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut nv)?;
+    }
+
+    // Compare against 22 chunks of 10 tokens (tokens=10 <= 16 -> uses small-batch n_sb<=1 reference path!)
+    for c0 in (0..tokens).step_by(10) {
+        let sub_t = 10usize;
+        let sub_p = sub_t * top_k;
+        let mut bo_sub = Ink2MoeBuildOffsetsArgs {
+            ids: d_ids.ptr() + (c0 * top_k * 4) as u64,
+            dst2src: d_dst2src.ptr(),
+            expert_offsets: d_eoff.ptr(),
+            total_pairs: sub_p as i32,
+            n_experts: n_exp as i32,
+        };
+        unsafe { kernels.launch("ink2_moe_build_offsets", &LaunchConfig::new([1, 1, 1], [1024, 1, 1], &stream), &mut bo_sub)? };
+        let mut nv_s = Ink2MoeNvfp4Args {
+            x: d_x.ptr() + (c0 * h * 2) as u64,
+            ids: d_ids.ptr() + (c0 * top_k * 4) as u64,
+            weights: d_wts.ptr() + (c0 * top_k * 4) as u64,
+            out: d_out_single.ptr() + (c0 * h * 2) as u64,
+            tokens: sub_t as i32,
+            ..nv
+        };
+        unsafe {
+            kernels.launch("ink2_nvfp4_quant_x", &LaunchConfig::new([sub_t as u32, 1, 1], [256, 1, 1], &stream), &mut nv_s)?;
+            kernels.launch("ink2_nvfp4_w13_swiglu", &LaunchConfig::new([64, m13_blocks, 1], [128, 1, 1], &stream), &mut nv_s)?;
+            kernels.launch("ink2_nvfp4_quant_mid", &LaunchConfig::new([sub_p as u32, 1, 1], [256, 1, 1], &stream), &mut nv_s)?;
+            kernels.launch("ink2_nvfp4_w2", &LaunchConfig::new([64, m2_blocks, 1], [128, 1, 1], &stream), &mut nv_s)?;
+            kernels.launch("ink2_moe_combine_partials", &LaunchConfig::new([sub_t as u32, 1, 1], [256, 1, 1], &stream), &mut nv_s)?;
+        }
+    }
+    stream.synchronize()?;
+    let mut got_nv = vec![0u16; tokens * h];
+    let mut ref_nv = vec![0u16; tokens * h];
+    d_out_batched.read(0, bytemuck::cast_slice_mut(&mut got_nv))?;
+    d_out_single.read(0, bytemuck::cast_slice_mut(&mut ref_nv))?;
+    assert_eq!(got_nv, ref_nv, "NVFP4 64-tok staged prefill must be bit-identical to small-batch path");
+
+    // 2. MXFP8 (layer 4): compare tokens=220 vs 22 x tokens=10
+    unsafe { kernels.launch("ink2_moe_build_offsets", &LaunchConfig::new([1, 1, 1], [1024, 1, 1], &stream), &mut bo)? };
+    let d_w13_mx = upload(st.get("model.llm.layers.4.mlp.experts.w13_weight", cuda::safetensors::Dtype::F8E4M3, &[n_exp, 2 * inter, h])?)?;
+    let d_s13_mx = upload(st.get("model.llm.layers.4.mlp.experts.w13_weight_scale", cuda::safetensors::Dtype::U8, &[n_exp, 2 * inter, h / 32])?)?;
+    let d_w2_mx = upload(st.get("model.llm.layers.4.mlp.experts.w2_weight", cuda::safetensors::Dtype::F8E4M3, &[n_exp, h, inter])?)?;
+    let d_s2_mx = upload(st.get("model.llm.layers.4.mlp.experts.w2_weight_scale", cuda::safetensors::Dtype::U8, &[n_exp, h, inter / 32])?)?;
+    let mut mx = Ink2MoeMxfp8Args {
+        x: d_x.ptr(),
+        ids: d_ids.ptr(),
+        weights: d_wts.ptr(),
+        dst2src: d_dst2src.ptr(),
+        expert_offsets: d_eoff.ptr(),
+        w13: d_w13_mx.ptr(),
+        w13_scale: d_s13_mx.ptr(),
+        w2: d_w2_mx.ptr(),
+        w2_scale: d_s2_mx.ptr(),
+        x_q: d_xq.ptr(),
+        x_scale: d_xs.ptr(),
+        mid_bf16: d_mbf.ptr(),
+        mid_q: d_mq.ptr(),
+        mid_scale: d_ms.ptr(),
+        partials: d_part_batched.ptr(),
+        out: d_out_batched.ptr(),
+        tokens: tokens as i32,
+        hidden: h as i32,
+        inter: inter as i32,
+        top_k: top_k as i32,
+        n_experts: n_exp as i32,
+        gate_cap: cfg.text.mlp_gate_softcap,
+        up_cap: cfg.text.mlp_up_softcap,
+        _pad: 0,
+    };
+    unsafe {
+        kernels.launch("ink2_mxfp8_quant_x", &LaunchConfig::new([tokens as u32, 1, 1], [128, 1, 1], &stream), &mut mx)?;
+        kernels.launch("ink2_mxfp8_w13_swiglu", &LaunchConfig::new([256, m13_blocks, 1], [128, 1, 1], &stream), &mut mx)?;
+        kernels.launch("ink2_mxfp8_quant_mid", &LaunchConfig::new([pairs as u32, 1, 1], [128, 1, 1], &stream), &mut mx)?;
+        kernels.launch("ink2_mxfp8_w2", &LaunchConfig::new([256, m2_blocks, 1], [128, 1, 1], &stream), &mut mx)?;
+        kernels.launch("ink2_mxfp8_combine_partials", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut mx)?;
+    }
+    for c0 in (0..tokens).step_by(10) {
+        let sub_t = 10usize;
+        let sub_p = sub_t * top_k;
+        let mut bo_sub = Ink2MoeBuildOffsetsArgs {
+            ids: d_ids.ptr() + (c0 * top_k * 4) as u64,
+            dst2src: d_dst2src.ptr(),
+            expert_offsets: d_eoff.ptr(),
+            total_pairs: sub_p as i32,
+            n_experts: n_exp as i32,
+        };
+        unsafe { kernels.launch("ink2_moe_build_offsets", &LaunchConfig::new([1, 1, 1], [1024, 1, 1], &stream), &mut bo_sub)? };
+        let mut mx_s = Ink2MoeMxfp8Args {
+            x: d_x.ptr() + (c0 * h * 2) as u64,
+            ids: d_ids.ptr() + (c0 * top_k * 4) as u64,
+            weights: d_wts.ptr() + (c0 * top_k * 4) as u64,
+            out: d_out_single.ptr() + (c0 * h * 2) as u64,
+            tokens: sub_t as i32,
+            ..mx
+        };
+        unsafe {
+            kernels.launch("ink2_mxfp8_quant_x", &LaunchConfig::new([sub_t as u32, 1, 1], [128, 1, 1], &stream), &mut mx_s)?;
+            kernels.launch("ink2_mxfp8_w13_swiglu", &LaunchConfig::new([64, m13_blocks, 1], [128, 1, 1], &stream), &mut mx_s)?;
+            kernels.launch("ink2_mxfp8_quant_mid", &LaunchConfig::new([sub_p as u32, 1, 1], [128, 1, 1], &stream), &mut mx_s)?;
+            kernels.launch("ink2_mxfp8_w2", &LaunchConfig::new([64, m2_blocks, 1], [128, 1, 1], &stream), &mut mx_s)?;
+            kernels.launch("ink2_mxfp8_combine_partials", &LaunchConfig::new([sub_t as u32, 1, 1], [256, 1, 1], &stream), &mut mx_s)?;
+        }
+    }
+    stream.synchronize()?;
+    let mut got_mx = vec![0u16; tokens * h];
+    let mut ref_mx = vec![0u16; tokens * h];
+    d_out_batched.read(0, bytemuck::cast_slice_mut(&mut got_mx))?;
+    d_out_single.read(0, bytemuck::cast_slice_mut(&mut ref_mx))?;
+    assert_eq!(got_mx, ref_mx, "MXFP8 64-tok staged prefill must be bit-identical to small-batch path");
     Ok(())
 }

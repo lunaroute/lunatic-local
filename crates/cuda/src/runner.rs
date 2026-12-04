@@ -39,6 +39,7 @@ pub(crate) fn env_flag(name: &str) -> bool {
 }
 
 pub const AUTO_FP8_KV_CTX_THRESHOLD: usize = 196_608;
+pub const FP8_PREFILL_ATTN_KEY_THRESHOLD: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CudaOpts {
@@ -485,6 +486,7 @@ pub struct InklingCuda {
     pub(crate) scratch: Scratch,
     pub chunk: usize,
     pub(crate) opts: CudaOpts,
+    pub(crate) force_fp8_prefill_attn: bool,
 }
 
 impl InklingCuda {
@@ -591,7 +593,27 @@ impl InklingCuda {
         }
         stream.synchronize()?;
 
-        Ok(Self { ctx, dev, sm, stream, blas, kernels, cfg, weights, mtp, slot, scratch, chunk, opts })
+        let force_fp8_prefill_attn = env_flag("INK_FORCE_FP8_FA");
+        Ok(Self {
+            ctx,
+            dev,
+            sm,
+            stream,
+            blas,
+            kernels,
+            cfg,
+            weights,
+            mtp,
+            slot,
+            scratch,
+            chunk,
+            opts,
+            force_fp8_prefill_attn,
+        })
+    }
+
+    pub fn set_force_fp8_prefill_attn_for_test(&mut self, force: bool) {
+        self.force_fp8_prefill_attn = force;
     }
 
     pub fn opts(&self) -> CudaOpts {
@@ -1671,7 +1693,33 @@ impl InklingCuda {
             _pad: if fast_gqa { 1 } else { 2 },
         };
         if fast_gqa && t_cfg.d_rel <= 16 && n_rows >= 64 {
-            self.launch("ink2_gqa_prefill_tc", [(n_rows as u32).div_ceil(64), t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
+            let use_fp8_fa = self.opts.fp8_prefill_attn_auto
+                && !is_local
+                && vslot.cache_mode == 2
+                && group == 3
+                && (start_pos + n_rows > FP8_PREFILL_ATTN_KEY_THRESHOLD || self.force_fp8_prefill_attn);
+            if use_fp8_fa {
+                self.launch(
+                    "ink2_gqa_prefill_fp8_tc",
+                    [(n_rows as u32).div_ceil(64), t_cfg.num_key_value_heads as u32, 1],
+                    [384, 1, 1],
+                    &mut gqa,
+                )?;
+            } else if group == 3 {
+                self.launch(
+                    "ink2_gqa_prefill_tc",
+                    [(n_rows as u32).div_ceil(64), t_cfg.num_key_value_heads as u32, 1],
+                    [384, 1, 1],
+                    &mut gqa,
+                )?;
+            } else {
+                self.launch(
+                    "ink2_gqa_prefill_tc",
+                    [(n_rows as u32).div_ceil(64), t_cfg.num_attention_heads as u32, 1],
+                    [128, 1, 1],
+                    &mut gqa,
+                )?;
+            }
         } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows * group <= 64 && (use_pos_ptr || start_pos + n_rows >= 256) {
             let num_splits: u32 = if is_local { 8 } else { 32 };
             gqa.k_conv = self.scratch.d_part.ptr();
