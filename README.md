@@ -45,7 +45,7 @@ libraries are required at startup unless used):
 
 ```bash
 # Tagging a new release (bumps Cargo.toml [workspace.package] version first)
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 ### Build from source

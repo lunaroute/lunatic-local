@@ -17,12 +17,12 @@ Step-by-step recipe to run Thinking Machines' native **Inkling 2 Mini** checkpoi
 ## 1. Download Prebuilt `lunatic-local` Binary
 
 ```bash
-curl -fLO https://github.com/lunaroute/lunatic-local/releases/download/v0.1.0/lunatic-local-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-curl -fLO https://github.com/lunaroute/lunatic-local/releases/download/v0.1.0/lunatic-local-v0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+curl -fLO https://github.com/lunaroute/lunatic-local/releases/download/v0.2.0/lunatic-local-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/lunaroute/lunatic-local/releases/download/v0.2.0/lunatic-local-v0.2.0-x86_64-unknown-linux-gnu.tar.gz.sha256
 
-sha256sum -c lunatic-local-v0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf lunatic-local-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-cd lunatic-local-v0.1.0-x86_64-unknown-linux-gnu
+sha256sum -c lunatic-local-v0.2.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf lunatic-local-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+cd lunatic-local-v0.2.0-x86_64-unknown-linux-gnu
 ./lunatic-local --version
 ```
 
