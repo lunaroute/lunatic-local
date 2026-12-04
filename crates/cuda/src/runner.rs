@@ -1978,10 +1978,10 @@ impl InklingCuda {
                     _pad: 0,
                 };
                 if !fused_moe_prep {
-                    self.launch("ink2_mxfp8_quant_x", [n_rows as u32, 1, 1], [128, 1, 1], &mut mx)?;
+                    self.launch("ink2_mxfp8_quant_x", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;
                 }
                 self.launch("ink2_mxfp8_w13_swiglu", [grid_batches, m13_blocks, 1], [128, 1, 1], &mut mx)?;
-                self.launch("ink2_mxfp8_quant_mid", [total_pairs as u32, 1, 1], [128, 1, 1], &mut mx)?;
+                self.launch("ink2_mxfp8_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut mx)?;
                 self.launch("ink2_mxfp8_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut mx)?;
                 if !fuse_combine_sconv {
                     self.launch("ink2_mxfp8_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;

@@ -655,7 +655,6 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
         qf[ks][3] = ldq(qb, 16 * ks + 2 * t + 8);
     }
 
-    // Cache `r_clipped` for `qa` and `qb` directly in registers (zero shared-memory bank conflicts!)
     uint4 r_qa[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
     uint4 r_qb[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
     auto load_rq = [&](int qi, uint4 (&dst)[2]) {
@@ -784,28 +783,41 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
         }
 
         float m_tile[2] = {-FLT_MAX, -FLT_MAX};
+        bool fast_far = (!a.is_local) && (qa < a.tokens) && (qb < a.tokens) && (k0 + 31 <= q_pos_min - a.rel_extent);
+        if (fast_far) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+            for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                int kp = k0 + 8 * nt + 2 * t + (c & 1);
-                int r = c >> 1;
-                int qi = (r == 0) ? qa : qb;
-                int q_pos = base_pos + qi;
-                bool valid = (qi < a.tokens) && (kp <= q_pos) && (!a.is_local || (q_pos - kp < a.sliding_window));
-                if (!valid) {
-                    s[nt][c] = -FLT_MAX;
-                } else {
-                    int dist = q_pos - kp;
-                    float rb = 0.f;
-                    if (dist < a.rel_extent) {
-                        int di = dist - d_base;
-                        uint4 rp[2] = {s_rp4[di][0], s_rp4[di][1]};
-                        rb = ink2_dot16_rp(r == 0 ? r_qa : r_qb, rp, a.d_rel);
-                    }
-                    float val = s[nt][c] * sm_scale + rb;
+                for (int c = 0; c < 4; ++c) {
+                    float val = s[nt][c] * sm_scale;
                     s[nt][c] = val;
-                    m_tile[r] = fmaxf(m_tile[r], val);
+                    m_tile[c >> 1] = fmaxf(m_tile[c >> 1], val);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    int kp = k0 + 8 * nt + 2 * t + (c & 1);
+                    int r = c >> 1;
+                    int qi = (r == 0) ? qa : qb;
+                    int q_pos = base_pos + qi;
+                    bool valid = (qi < a.tokens) && (kp <= q_pos) && (!a.is_local || (q_pos - kp < a.sliding_window));
+                    if (!valid) {
+                        s[nt][c] = -FLT_MAX;
+                    } else {
+                        int dist = q_pos - kp;
+                        float rb = 0.f;
+                        if (dist < a.rel_extent) {
+                            int di = dist - d_base;
+                            uint4 rp[2] = {s_rp4[di][0], s_rp4[di][1]};
+                            rb = ink2_dot16_rp(r == 0 ? r_qa : r_qb, rp, a.d_rel);
+                        }
+                        float val = s[nt][c] * sm_scale + rb;
+                        s[nt][c] = val;
+                        m_tile[r] = fmaxf(m_tile[r], val);
+                    }
                 }
             }
         }
@@ -823,7 +835,7 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
         for (int r = 0; r < 2; ++r) {
             float m_new = fmaxf(M[r], m_tile[r]);
             if (m_new > -FLT_MAX) {
-                float alpha = (M[r] == -FLT_MAX) ? 0.f : expf(M[r] - m_new);
+                float alpha = (M[r] == -FLT_MAX) ? 0.f : __expf(M[r] - m_new);
                 l[r] *= alpha;
 #pragma unroll
                 for (int dp = 0; dp < 16; ++dp) {
@@ -840,7 +852,7 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
             for (int c = 0; c < 4; ++c) {
                 int r = c >> 1;
                 float sv = s[nt][c];
-                float pv = (sv > -FLT_MAX) ? expf(sv - M[r]) : 0.f;
+                float pv = (sv > -FLT_MAX) ? __expf(sv - M[r]) : 0.f;
                 // Round P to BF16 before summing `l`? Keep exact `pv` sum in `l` (or `lf_rbf(pv)` so sum(P) == 1!).
                 s[nt][c] = pv;
                 p_sum[r] += pv;
@@ -1080,15 +1092,23 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
 #endif
         __syncthreads();
 
-        for (int idx = tid; idx < 1024; idx += 384) {
-            int dim = idx >> 3;
-            int grp4 = (idx & 7) * 4;
+        // Bank-conflict-free 4x4 __byte_perm V -> V^T transpose in shuffle-free key order (1 iter/thread!)
+        if (tid < 256) {
+            int dim4 = (tid & 31) * 4;
+            int grp4 = (tid >> 5) * 4;
             int k0_p = (grp4 & 16) + 2 * ((grp4 >> 2) & 3);
-            uint32_t packed = (uint32_t)s_v[cur][k0_p][dim]
-                | ((uint32_t)s_v[cur][k0_p + 1][dim] << 8)
-                | ((uint32_t)s_v[cur][k0_p + 8][dim] << 16)
-                | ((uint32_t)s_v[cur][k0_p + 9][dim] << 24);
-            *(uint32_t*)&s_vt[dim][grp4] = packed;
+            uint32_t v0 = *(const uint32_t*)&s_v[cur][k0_p][dim4];
+            uint32_t v1 = *(const uint32_t*)&s_v[cur][k0_p + 1][dim4];
+            uint32_t v2 = *(const uint32_t*)&s_v[cur][k0_p + 8][dim4];
+            uint32_t v3 = *(const uint32_t*)&s_v[cur][k0_p + 9][dim4];
+            uint32_t t01_lo = __byte_perm(v0, v1, 0x5140u);
+            uint32_t t01_hi = __byte_perm(v0, v1, 0x7362u);
+            uint32_t t23_lo = __byte_perm(v2, v3, 0x5140u);
+            uint32_t t23_hi = __byte_perm(v2, v3, 0x7362u);
+            *(uint32_t*)&s_vt[dim4 + 0][grp4] = __byte_perm(t01_lo, t23_lo, 0x5410u);
+            *(uint32_t*)&s_vt[dim4 + 1][grp4] = __byte_perm(t01_lo, t23_lo, 0x7632u);
+            *(uint32_t*)&s_vt[dim4 + 2][grp4] = __byte_perm(t01_hi, t23_hi, 0x5410u);
+            *(uint32_t*)&s_vt[dim4 + 3][grp4] = __byte_perm(t01_hi, t23_hi, 0x7632u);
         }
 
         float s[4][4];
@@ -1112,28 +1132,41 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
         __syncthreads();
 
         float m_tile[2] = {-FLT_MAX, -FLT_MAX};
+        bool fast_far = (!a.is_local) && (qa < a.tokens) && (qb < a.tokens) && (k0 + 31 <= q_pos_min - a.rel_extent);
+        if (fast_far) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+            for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                int kp = k0 + 8 * nt + 2 * t + (c & 1);
-                int r = c >> 1;
-                int qi = (r == 0) ? qa : qb;
-                int q_pos = base_pos + qi;
-                bool valid = (qi < a.tokens) && (kp <= q_pos) && (!a.is_local || (q_pos - kp < a.sliding_window));
-                if (!valid) {
-                    s[nt][c] = -FLT_MAX;
-                } else {
-                    int dist = q_pos - kp;
-                    float rb = 0.f;
-                    if (dist < a.rel_extent) {
-                        int di = dist - d_base;
-                        uint4 rp[2] = {s_rp4[di][0], s_rp4[di][1]};
-                        rb = ink2_dot16_rp(r == 0 ? r_qa : r_qb, rp, a.d_rel);
-                    }
-                    float val = s[nt][c] * sm_scale + rb;
+                for (int c = 0; c < 4; ++c) {
+                    float val = s[nt][c] * sm_scale;
                     s[nt][c] = val;
-                    m_tile[r] = fmaxf(m_tile[r], val);
+                    m_tile[c >> 1] = fmaxf(m_tile[c >> 1], val);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    int kp = k0 + 8 * nt + 2 * t + (c & 1);
+                    int r = c >> 1;
+                    int qi = (r == 0) ? qa : qb;
+                    int q_pos = base_pos + qi;
+                    bool valid = (qi < a.tokens) && (kp <= q_pos) && (!a.is_local || (q_pos - kp < a.sliding_window));
+                    if (!valid) {
+                        s[nt][c] = -FLT_MAX;
+                    } else {
+                        int dist = q_pos - kp;
+                        float rb = 0.f;
+                        if (dist < a.rel_extent) {
+                            int di = dist - d_base;
+                            uint4 rp[2] = {s_rp4[di][0], s_rp4[di][1]};
+                            rb = ink2_dot16_rp(r == 0 ? r_qa : r_qb, rp, a.d_rel);
+                        }
+                        float val = s[nt][c] * sm_scale + rb;
+                        s[nt][c] = val;
+                        m_tile[r] = fmaxf(m_tile[r], val);
+                    }
                 }
             }
         }
@@ -1148,7 +1181,7 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
         for (int r = 0; r < 2; ++r) {
             float m_new = fmaxf(M[r], m_tile[r]);
             if (m_new > -FLT_MAX) {
-                float alpha = (M[r] == -FLT_MAX) ? 0.f : expf(M[r] - m_new);
+                float alpha = (M[r] == -FLT_MAX) ? 0.f : __expf(M[r] - m_new);
                 l[r] *= alpha;
 #pragma unroll
                 for (int dp = 0; dp < 16; ++dp) {
@@ -1164,7 +1197,7 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
             for (int c = 0; c < 4; ++c) {
                 int r = c >> 1;
                 float sv = s[nt][c];
-                float pv = (sv > -FLT_MAX) ? expf(sv - M[r]) : 0.f;
+                float pv = (sv > -FLT_MAX) ? __expf(sv - M[r]) : 0.f;
                 s[nt][c] = pv * 256.f;
                 p_sum[r] += pv;
             }

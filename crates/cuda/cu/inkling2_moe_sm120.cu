@@ -972,12 +972,27 @@ LF_KERNEL(ink2_moe_combine_partials, Ink2MoeNvfp4Args) {
         lf_pdl_launch();
         return;
     }
-    for (int c = threadIdx.x; c < a.hidden; c += blockDim.x) {
-        float sum = 0.f;
-        for (int k = 0; k < a.top_k; ++k) {
-            sum += a.partials[((int64_t)tok * a.top_k + k) * a.hidden + c];
+    if ((a.hidden & 3) == 0) {
+        int h4 = a.hidden >> 2;
+        for (int c4 = threadIdx.x; c4 < h4; c4 += blockDim.x) {
+            float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int k = 0; k < a.top_k; ++k) {
+                float4 p = __ldg(((const float4*)a.partials) + ((int64_t)tok * a.top_k + k) * h4 + c4);
+                sum.x += p.x; sum.y += p.y; sum.z += p.z; sum.w += p.w;
+            }
+            uint2 out_u;
+            bf16_t* dst = (bf16_t*)&out_u;
+            dst[0] = lf_tobf(sum.x); dst[1] = lf_tobf(sum.y); dst[2] = lf_tobf(sum.z); dst[3] = lf_tobf(sum.w);
+            ((uint2*)(a.out + (int64_t)tok * a.hidden))[c4] = out_u;
         }
-        a.out[(int64_t)tok * a.hidden + c] = lf_tobf(sum);
+    } else {
+        for (int c = threadIdx.x; c < a.hidden; c += blockDim.x) {
+            float sum = 0.f;
+            for (int k = 0; k < a.top_k; ++k) {
+                sum += a.partials[((int64_t)tok * a.top_k + k) * a.hidden + c];
+            }
+            a.out[(int64_t)tok * a.hidden + c] = lf_tobf(sum);
+        }
     }
     lf_pdl_launch();
 }
@@ -992,18 +1007,16 @@ LF_KERNEL(ink2_mxfp8_quant_x, Ink2MoeMxfp8Args) {
         return;
     }
     const bf16_t* src = a.x + (int64_t)row * a.hidden;
-    int n_blks = a.hidden / 32;
+    int n_blks = a.hidden >> 5;
     uint8_t* dst_q = a.x_q + (int64_t)row * a.hidden;
     uint8_t* dst_s = a.x_scale + (int64_t)row * n_blks;
 
-    for (int b = threadIdx.x; b < n_blks; b += blockDim.x) {
-        float v[32];
-        float bmax = 0.f;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            v[i] = lf_bf(src[b * 32 + i]);
-            bmax = fmaxf(bmax, fabsf(v[i]));
-        }
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int nwarps = blockDim.x >> 5;
+    for (int b = wid; b < n_blks; b += nwarps) {
+        float val = lf_bf(__ldg(src + b * 32 + lane));
+        float bmax = lf_warp_max(fabsf(val));
         uint8_t ue = 0;
         float inv = 0.f;
         if (bmax > 0.f) {
@@ -1011,11 +1024,8 @@ LF_KERNEL(ink2_mxfp8_quant_x, Ink2MoeMxfp8Args) {
             ue = lf_e8m0_from_pow2(p2);
             inv = 1.f / p2;
         }
-        dst_s[b] = ue;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            dst_q[b * 32 + i] = lf_e4m3_from_f32(v[i] * inv);
-        }
+        if (lane == 0) dst_s[b] = ue;
+        dst_q[b * 32 + lane] = lf_e4m3_from_f32(val * inv);
     }
     lf_pdl_launch();
 }
@@ -1299,18 +1309,16 @@ LF_KERNEL(ink2_mxfp8_quant_mid, Ink2MoeMxfp8Args) {
         return;
     }
     const bf16_t* src = a.mid_bf16 + (int64_t)pid * a.inter;
-    int n_blks = a.inter / 32;
+    int n_blks = a.inter >> 5;
     uint8_t* dst_q = a.mid_q + (int64_t)pid * a.inter;
     uint8_t* dst_s = a.mid_scale + (int64_t)pid * n_blks;
 
-    for (int b = threadIdx.x; b < n_blks; b += blockDim.x) {
-        float v[32];
-        float bmax = 0.f;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            v[i] = lf_bf(src[b * 32 + i]);
-            bmax = fmaxf(bmax, fabsf(v[i]));
-        }
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int nwarps = blockDim.x >> 5;
+    for (int b = wid; b < n_blks; b += nwarps) {
+        float val = lf_bf(__ldg(src + b * 32 + lane));
+        float bmax = lf_warp_max(fabsf(val));
         uint8_t ue = 0;
         float inv = 0.f;
         if (bmax > 0.f) {
@@ -1318,11 +1326,8 @@ LF_KERNEL(ink2_mxfp8_quant_mid, Ink2MoeMxfp8Args) {
             ue = lf_e8m0_from_pow2(p2);
             inv = 1.f / p2;
         }
-        dst_s[b] = ue;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            dst_q[b * 32 + i] = lf_e4m3_from_f32(v[i] * inv);
-        }
+        if (lane == 0) dst_s[b] = ue;
+        dst_q[b * 32 + lane] = lf_e4m3_from_f32(val * inv);
     }
     lf_pdl_launch();
 }
@@ -1560,12 +1565,27 @@ LF_KERNEL(ink2_mxfp8_combine_partials, Ink2MoeMxfp8Args) {
         lf_pdl_launch();
         return;
     }
-    for (int c = threadIdx.x; c < a.hidden; c += blockDim.x) {
-        float sum = 0.f;
-        for (int k = 0; k < a.top_k; ++k) {
-            sum += a.partials[((int64_t)tok * a.top_k + k) * a.hidden + c];
+    if ((a.hidden & 3) == 0) {
+        int h4 = a.hidden >> 2;
+        for (int c4 = threadIdx.x; c4 < h4; c4 += blockDim.x) {
+            float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int k = 0; k < a.top_k; ++k) {
+                float4 p = __ldg(((const float4*)a.partials) + ((int64_t)tok * a.top_k + k) * h4 + c4);
+                sum.x += p.x; sum.y += p.y; sum.z += p.z; sum.w += p.w;
+            }
+            uint2 out_u;
+            bf16_t* dst = (bf16_t*)&out_u;
+            dst[0] = lf_tobf(sum.x); dst[1] = lf_tobf(sum.y); dst[2] = lf_tobf(sum.z); dst[3] = lf_tobf(sum.w);
+            ((uint2*)(a.out + (int64_t)tok * a.hidden))[c4] = out_u;
         }
-        a.out[(int64_t)tok * a.hidden + c] = lf_tobf(sum);
+    } else {
+        for (int c = threadIdx.x; c < a.hidden; c += blockDim.x) {
+            float sum = 0.f;
+            for (int k = 0; k < a.top_k; ++k) {
+                sum += a.partials[((int64_t)tok * a.top_k + k) * a.hidden + c];
+            }
+            a.out[(int64_t)tok * a.hidden + c] = lf_tobf(sum);
+        }
     }
     lf_pdl_launch();
 }

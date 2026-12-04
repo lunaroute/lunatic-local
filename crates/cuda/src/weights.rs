@@ -134,7 +134,7 @@ impl<'a> LinearWeightRef<'a> {
                     ..Default::default()
                 };
                 unsafe {
-                    kernels.launch("ink2_mxfp8_quant_x", &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], stream), &mut qx)?;
+                    kernels.launch("ink2_mxfp8_quant_x", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], stream), &mut qx)?;
                 }
                 let mut tc = Ink2Fp8TcGemmArgs {
                     x_q: xq_ptr,

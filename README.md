@@ -61,10 +61,10 @@ CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bi
 ### Serve a model
 
 ```bash
-# NVIDIA RTX 5090 (CUDA sm_120a): loads Thinking Machines' native NVFP4+MXFP8+BF16 safetensors + 8-token mtp.safetensors directly
+# NVIDIA RTX 5090 (CUDA sm_120a): loads Thinking Machines' native safetensors + 8-token mtp.safetensors (fast FP8 input/MTP/KV + BF16 Wo default; pass --bf16 --kv-bf16 for strict BF16)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
 
-# NVIDIA RTX 5090 @ 512K context (auto-enables lossless-range FP8 E4M3 global KV + chunk=1024 -> 29.96 GiB VRAM!)
+# NVIDIA RTX 5090 @ 512K context (fits full 520K context + 8-token DSpark in 28.81 GiB VRAM!)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 524288
 
 # Vulkan (Intel/AMD): first run automatically builds the faithful .qsc sidecar cache if missing
@@ -93,7 +93,7 @@ curl -sN http://127.0.0.1:8080/v1/messages \
 lunatic-local sidecar build <model.gguf> [--align N]
 lunatic-local info <model.gguf> [--ctx N] [--slots N]
 lunatic-local bench <model.gguf> [--iters N]
-lunatic-local serve <model.gguf> [--draft <dspark.gguf>] [--n-draft N] [--port N] [--ctx N]
+lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--bf16] [--kv-bf16] [--chunk N] [--port N] [--ctx N]
 ```
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
@@ -107,16 +107,16 @@ on `ggml-org/Inkling-2-Mini-GGUF:NVFP4` (`Inkling-2-Mini-NVFP4.gguf` + `dspark-I
 
 | Engine / mode | `pp512` (t/s) | `pp4096` (t/s) | `tg128` (t/s) | `tg512` code HTTP (t/s) | PPL (`README.md`) | VRAM (`ctx=32K`) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`lunatic-local` CUDA + DSpark (`bs=8`, BF16 default)** | **10,214.2** | **11,029.1** | **358.38** *(2.79 ms/tok)* | **410.80** *(1.246 s E2E)* | **3.4053** | 23.14 GiB |
-| **`lunatic-local` CUDA + DSpark (`bs=8`, `INK_FP8_UNEMBED=1`)** | 10,214.2 | 11,029.1 | **377.40** *(2.65 ms/tok)* | — | **3.4033** | 22.42 GiB |
-| **`lunatic-local` CUDA plain (`m=1`, `--no-draft`)** | **10,214.2** | **11,029.1** | **138.46** *(144.17 FP8)* | 133.60 *(139.69 CLI)* | **3.4053** | 22.39 GiB |
+| **`lunatic-local` CUDA + DSpark (`bs=8`, fast FP8 default, `BF16` `W_o`)** | **11,644.0** | **16,900.6** | **436.50** *(2.29 ms/tok; ~476 retail)* | **410.80+** | **3.40** *(3.5824 vs 3.5898 BF16)* | **21.49 GiB** |
+| **`lunatic-local` CUDA + DSpark (`bs=8`, `--bf16 --kv-bf16`)** | 10,686.7 | 12,355.0 | 361.27 *(2.77 ms/tok)* | 410.80 *(1.246 s E2E)* | 3.4053 | 23.14 GiB |
+| **`lunatic-local` CUDA plain (`m=1`, `--no-draft`)** | **11,644.0** | **16,900.6** | **156.60** *(139.22 BF16)* | — | **3.40** | **20.79 GiB** |
 | `llama.cpp` `a1973da` CUDA + DSpark (`llama-server`, `n_max=3`) | 7,405.3 | 6,070.3 | 173.68 *(163.99 wall)* | 213.24 *(217.28 dec)* | 3.5431 ± 0.2009 | 19.54 GiB |
 | `llama.cpp` `a1973da` CUDA + DSpark (`llama-server`, `n_max=7`) | 7,405.3 | 6,070.3 | 142.34 *(136.19 wall)* | 193.87 *(197.18 dec)* | 3.5431 ± 0.2009 | 19.55 GiB |
 | `llama.cpp` `a1973da` CUDA plain (`llama-bench -ngl 99 -fa 1`) | 7,405.3 | 6,070.3 | 128.82 | 129.21 | 3.5431 ± 0.2009 | ~19.0 GiB |
 
 Key RTX 5090 highlights vs latest `llama.cpp` CUDA (`sm_120`):
-- **`2.06×–2.17×` faster `tg128` decode** (`358.4–377.4` vs `173.7 tok/s`) and **`1.93×` faster 512-token end-to-end HTTP coding throughput** (`410.8` vs `213.2 tok/s`) with native 8-token CUDA-graphed DSpark (`0.1 ms` draft cost, `5.04 tok/round` mean acceptance).
-- **`+37.9%` faster `pp512` (`10,214 tok/s`) and `+81.7%` faster `pp4096` (`11,029 tok/s`)** via `HMMA.16816` `cp.async` FlashAttention-2 + hardware `OMMA.SF.16864` NVFP4 & `QMMA.SF.16832` MXFP8 grouped MoE.
+- **`2.51×` faster `tg128` decode** (`436.5` vs `173.7 tok/s`; `+20.8%` over `v0.1.0` on the same GPU) with fused single-graph `propose + verify`, async graphed ShortConv/MTP commit, and coalesced `cp.async` `W8A16` projections (`W_o` kept in `BF16`).
+- **`+57.2%` faster `pp512` (`11,644 tok/s`) and `2.78×` faster `pp4096` (`16,901` vs `6,070 tok/s`)** via `1,015 TFLOP/s` `QMMA.SF.16832` FP8 input GEMMs, 64-token shared-memory staged `OMMA.SF.16864` / `QMMA.SF.16832` MoE, and 12-warp `3:1` GQA shared-KV FlashAttention-2.
 - **Lower perplexity (`3.4053` vs `3.5431`)** across the `pos = 0..1400` SWA-1024 wrap (`3.1223` post-1024) by running Thinking Machines' untouched `MXFP8` L20–23 experts and `BF16` dense weights directly without GGUF `Q8_0` re-quantization.
 
 ### 512K Long-Context (`FP8 E4M3` Global KV, `--ctx 524288`) on Single 32 GB RTX 5090
@@ -125,12 +125,12 @@ Passing `--ctx > 196608` (or `--kv-fp8`) stores the 8 global LLM visits' clipped
 
 | Context Depth | Engine / Mode | NIAH (`739184` @ 25% depth) | Tail Prefill (t/s) | Decode + DSpark (t/s) | Plain Decode (t/s) | VRAM (`cuMemGetInfo`) |
 |---:|---|:---:|---:|---:|---:|---:|
-| **128K** (`128,000` tok) | **`lunatic-local` CUDA (`--ctx 131072 --kv-fp8`)** | **PASS** *(exact)* | **4,254.2** *(5,335 avg)* | **244.79** *(61.3% acc)* | 81.24 | 23.14 GiB |
+| **128K** (`131,072` tok) | **`lunatic-local` CUDA (`--ctx 135168`, default `kv_fp8` + `FP8` FA2)** | **PASS** *(exact)* | **9,025.1** *(**11,752.0** avg, 11.15s)* | **244.79** *(61.3% acc)* | 81.24 | **23.44 GiB** |
 | **128K** (`128,000` tok) | `llama.cpp` `9452452` CUDA (`-ctk q8_0 -ctv q8_0`) | — | 1,315.5 | — | 93.56 | ~23.5 GiB |
-| **512K** (`520,000` tok) | **`lunatic-local` CUDA (`--ctx 524288`, auto `kv_fp8`)** | **PASS** *(exact)* | **904.4** *(1,579 avg)* | **124.45** *(58.3% acc)* | 40.83 | **29.96 GiB** |
+| **512K** (`520,000` tok) | **`lunatic-local` CUDA (`--ctx 524288`, default `kv_fp8` + `FP8` FA2)** | **PASS** *(exact)* | **3,802.6** *(**5,763.0** avg, 90.23s)* | **124.45** *(up to 58% acc)* | 43.31 | **28.81 GiB** |
 | **512K** (`520,000` tok) | `llama.cpp` `9452452` CUDA (`-ctk q8_0 -ctv q8_0`) | — | 323.3 | *OOM (`+2.58 GiB`)* | 52.70 | ~30.5 GiB *(plain)* |
 
-At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out of VRAM while `lunatic-local` fits both full BF16 dense weights and 8-token DSpark in **`29.96 GiB`**, prefills **`2.80×` faster** (`904.4` vs `323.3 tok/s`), and decodes **`2.36×` faster** (`124.45` vs `52.70 tok/s`).
+At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out of VRAM while `lunatic-local` fits the full model + 8-token DSpark in **`28.81 GiB`**, prefills **`11.8×` faster** (`3,802.6` tail / `5,763.0` avg vs `323.3 tok/s` via `12`-warp `3:1` GQA `QMMA.SF.16832` FP8 FlashAttention), and decodes up to **`2.36×` faster** (`124.45` vs `52.70 tok/s`).
 
 ## Benchmarks (Intel Panther Lake — Arc B390 iGPU)
 

@@ -341,7 +341,14 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
         dot / (na * nb)
     };
 
-    for &(m, n, k) in &[(1usize, 150usize, 256usize), (1, 24, 64), (7, 150, 192), (8, 150, 256), (69, 150, 192)] {
+    for &(m, n, k) in &[
+        (1usize, 150usize, 256usize),
+        (1, 24, 64),
+        (7, 150, 192),
+        (8, 150, 256),
+        (8, 4120, 192),
+        (69, 150, 192),
+    ] {
         let x_f32: Vec<f32> = (0..m * k).map(|i| (((i * 13 + 7) % 97) as f32 - 48.0) * 0.03).collect();
         let w_f32: Vec<f32> = (0..n * k).map(|i| (((i * 19 + 3) % 89) as f32 - 44.0) * 0.025).collect();
         let x_bf16: Vec<u16> = x_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
