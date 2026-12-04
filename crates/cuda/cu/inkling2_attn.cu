@@ -920,10 +920,10 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
     int group = a.n_heads / a.n_kv_heads;
     if (q_tile0 >= a.tokens || kh >= a.n_kv_heads || group != 3 || a.head_dim != 128 || a.d_rel > 16 || a.cache_is_ring != 2) return;
 
-    __shared__ __align__(128) uint8_t s_k[2][32][144];
-    __shared__ __align__(128) uint8_t s_v[2][32][144];
-    __shared__ __align__(128) uint8_t s_vt[128][48];
-    __shared__ __align__(16) uint4 s_rp4[96][3];
+    __shared__ __align__(128) uint8_t s_k[2][64][144];
+    __shared__ __align__(128) uint8_t s_v[2][64][128];
+    __shared__ __align__(128) uint8_t s_vt[128][72];
+    __shared__ __align__(16) uint4 s_rp4[128][2];
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
@@ -1012,7 +1012,7 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
     int q_pos_max = base_pos + q_max_tok;
     int k_lo = a.is_local ? max(0, q_pos_min + 1 - a.sliding_window) : 0;
     int k_hi = q_pos_max;
-    int n_tiles = (k_hi - k_lo) / 32 + 1;
+    int n_tiles = (k_hi - k_lo) / 64 + 1;
     float sm_scale = rsqrtf(128.f);
 
     float M[2] = {-FLT_MAX, -FLT_MAX};
@@ -1024,9 +1024,9 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
     }
 
     auto stage_kv = [&](int st, int k0) {
-        if (tid < 256) {
-            int kr = tid >> 3;
-            int c16 = (tid & 7) * 16;
+        for (int i = tid; i < 512; i += 384) {
+            int kr = i >> 3;
+            int c16 = (i & 7) * 16;
             int kp = k0 + kr;
             const uint8_t* gk = (const uint8_t*)a.k_cache + (int64_t)kp * kv_dim + kh * 128 + c16;
             const uint8_t* gv = (const uint8_t*)a.v_cache + (int64_t)kp * kv_dim + kh * 128 + c16;
@@ -1058,12 +1058,12 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
     stage_kv(0, k_lo);
     for (int ti = 0; ti < n_tiles; ++ti) {
         int cur = ti & 1;
-        int k0 = k_lo + ti * 32;
+        int k0 = k_lo + ti * 64;
         if (ti + 1 < n_tiles) {
-            stage_kv((ti + 1) & 1, k_lo + (ti + 1) * 32);
+            stage_kv((ti + 1) & 1, k_lo + (ti + 1) * 64);
         }
 
-        int d_base = max(0, q_pos_min - (k0 + 31));
+        int d_base = max(0, q_pos_min - (k0 + 63));
         int d_end = min(a.rel_extent, q_pos_max - k0 + 1);
         int d_span = max(0, d_end - d_base);
         if (d_span > 0) {
@@ -1092,11 +1092,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
 #endif
         __syncthreads();
 
-        // Bank-conflict-free 4x4 __byte_perm V -> V^T transpose in shuffle-free key order (1 iter/thread!)
-        if (tid < 256) {
-            int dim4 = (tid & 31) * 4;
-            int grp4 = (tid >> 5) * 4;
-            int k0_p = (grp4 & 16) + 2 * ((grp4 >> 2) & 3);
+        // Bank-conflict-free 4x4 __byte_perm V -> V^T transpose across 64 keys (512 4x4 blocks)
+        for (int idx = tid; idx < 512; idx += 384) {
+            int dim4 = (idx & 31) * 4;
+            int grp4 = (idx >> 5) * 4;
+            int k0_p = (grp4 & 48) + 2 * ((grp4 >> 2) & 3);
             uint32_t v0 = *(const uint32_t*)&s_v[cur][k0_p][dim4];
             uint32_t v1 = *(const uint32_t*)&s_v[cur][k0_p + 1][dim4];
             uint32_t v2 = *(const uint32_t*)&s_v[cur][k0_p + 8][dim4];
@@ -1111,16 +1111,16 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
             *(uint32_t*)&s_vt[dim4 + 3][grp4] = __byte_perm(t01_hi, t23_hi, 0x7632u);
         }
 
-        float s[4][4];
+        float s[8][4];
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < 8; ++nt) {
             s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
         }
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             int k_off = ks * 32;
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
+            for (int nt = 0; nt < 8; ++nt) {
                 int kr = nt * 8 + g;
                 uint32_t kb[2] = {
                     *(const uint32_t*)&s_k[cur][kr][k_off + 4 * t],
@@ -1132,10 +1132,10 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
         __syncthreads();
 
         float m_tile[2] = {-FLT_MAX, -FLT_MAX};
-        bool fast_far = (!a.is_local) && (qa < a.tokens) && (qb < a.tokens) && (k0 + 31 <= q_pos_min - a.rel_extent);
+        bool fast_far = (!a.is_local) && (qa < a.tokens) && (qb < a.tokens) && (k0 + 63 <= q_pos_min - a.rel_extent);
         if (fast_far) {
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
+            for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     float val = s[nt][c] * sm_scale;
@@ -1145,7 +1145,7 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
             }
         } else {
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
+            for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     int kp = k0 + 8 * nt + 2 * t + (c & 1);
@@ -1192,7 +1192,7 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
             }
         }
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 int r = c >> 1;
@@ -1209,20 +1209,31 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
             l[r] += p_sum[r];
         }
 
-        uint32_t pa[4] = {
+        uint32_t pa0[4] = {
             ink2_pack_e4m3x4(s[0][0], s[0][1], s[1][0], s[1][1]),
             ink2_pack_e4m3x4(s[0][2], s[0][3], s[1][2], s[1][3]),
             ink2_pack_e4m3x4(s[2][0], s[2][1], s[3][0], s[3][1]),
             ink2_pack_e4m3x4(s[2][2], s[2][3], s[3][2], s[3][3]),
         };
+        uint32_t pa1[4] = {
+            ink2_pack_e4m3x4(s[4][0], s[4][1], s[5][0], s[5][1]),
+            ink2_pack_e4m3x4(s[4][2], s[4][3], s[5][2], s[5][3]),
+            ink2_pack_e4m3x4(s[6][0], s[6][1], s[7][0], s[7][1]),
+            ink2_pack_e4m3x4(s[6][2], s[6][3], s[7][2], s[7][3]),
+        };
 #pragma unroll
         for (int dp = 0; dp < 16; ++dp) {
             int dim = dp * 8 + g;
-            uint32_t vb[2] = {
+            uint32_t vb0[2] = {
                 *(const uint32_t*)&s_vt[dim][4 * t],
                 *(const uint32_t*)&s_vt[dim][16 + 4 * t],
             };
-            ink2_mma_mxfp8_m16n8k32(o[dp], pa, vb, 0x77777777u, 0x7A7A7A7Au);
+            uint32_t vb1[2] = {
+                *(const uint32_t*)&s_vt[dim][32 + 4 * t],
+                *(const uint32_t*)&s_vt[dim][48 + 4 * t],
+            };
+            ink2_mma_mxfp8_m16n8k32(o[dp], pa0, vb0, 0x77777777u, 0x7A7A7A7Au);
+            ink2_mma_mxfp8_m16n8k32(o[dp], pa1, vb1, 0x77777777u, 0x7A7A7A7Au);
         }
         __syncthreads();
     }

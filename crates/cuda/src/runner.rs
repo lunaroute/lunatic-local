@@ -40,6 +40,7 @@ pub(crate) fn env_flag(name: &str) -> bool {
 
 pub const AUTO_FP8_KV_CTX_THRESHOLD: usize = 196_608;
 pub const FP8_PREFILL_ATTN_KEY_THRESHOLD: usize = 16_384;
+pub const FP8_FA_KEY_TILE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CudaOpts {
