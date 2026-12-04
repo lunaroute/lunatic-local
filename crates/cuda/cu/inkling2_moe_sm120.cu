@@ -599,6 +599,7 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
                     }
                 }
             }
+            __syncthreads();
         } else {
             int my_tok[4];
 #pragma unroll
@@ -908,6 +909,7 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
                     }
                 }
             }
+            __syncthreads();
         } else {
             int my_pid[4];
 #pragma unroll
@@ -1230,6 +1232,7 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
                     }
                 }
             }
+            __syncthreads();
         } else {
             int my_tok[4];
 #pragma unroll
@@ -1502,6 +1505,7 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
                     }
                 }
             }
+            __syncthreads();
         } else {
             int my_pid[4];
 #pragma unroll

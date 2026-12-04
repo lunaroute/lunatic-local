@@ -1739,6 +1739,7 @@ LF_KERNEL(ink2_w8a16_gemm_m16, Ink2W8A16GemmArgs) {
                     ink2_mma_f16_m16n8k16(acc1, af, b2, b3);
                 }
             }
+            __syncthreads();
         }
     } else {
         for (int k0 = 0; k0 < K; k0 += 128) {
@@ -1936,6 +1937,7 @@ LF_KERNEL(ink2_fp8_tc_gemm_128x128, Ink2Fp8TcGemmArgs) {
                 }
             }
         }
+        __syncthreads();
     }
 
 #pragma unroll

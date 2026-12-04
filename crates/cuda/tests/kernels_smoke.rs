@@ -346,8 +346,10 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
         (1, 24, 64),
         (7, 150, 192),
         (8, 150, 256),
+        (8, 150, 384),
         (8, 4120, 192),
         (69, 150, 192),
+        (69, 150, 384),
     ] {
         let x_f32: Vec<f32> = (0..m * k).map(|i| (((i * 13 + 7) % 97) as f32 - 48.0) * 0.03).collect();
         let w_f32: Vec<f32> = (0..n * k).map(|i| (((i * 19 + 3) % 89) as f32 - 44.0) * 0.025).collect();
@@ -573,9 +575,9 @@ fn moe_64tok_staged_prefill_matches_decode_path() -> Result<()> {
     };
     unsafe {
         kernels.launch("ink2_nvfp4_quant_x", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut nv)?;
-        kernels.launch("ink2_nvfp4_w13_swiglu", &LaunchConfig::new([256, m13_blocks, 1], [128, 1, 1], &stream), &mut nv)?;
+        kernels.launch("ink2_nvfp4_w13_swiglu", &LaunchConfig::new([4, m13_blocks, 1], [128, 1, 1], &stream), &mut nv)?;
         kernels.launch("ink2_nvfp4_quant_mid", &LaunchConfig::new([pairs as u32, 1, 1], [256, 1, 1], &stream), &mut nv)?;
-        kernels.launch("ink2_nvfp4_w2", &LaunchConfig::new([256, m2_blocks, 1], [128, 1, 1], &stream), &mut nv)?;
+        kernels.launch("ink2_nvfp4_w2", &LaunchConfig::new([4, m2_blocks, 1], [128, 1, 1], &stream), &mut nv)?;
         kernels.launch("ink2_moe_combine_partials", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut nv)?;
     }
 
@@ -648,9 +650,9 @@ fn moe_64tok_staged_prefill_matches_decode_path() -> Result<()> {
     };
     unsafe {
         kernels.launch("ink2_mxfp8_quant_x", &LaunchConfig::new([tokens as u32, 1, 1], [128, 1, 1], &stream), &mut mx)?;
-        kernels.launch("ink2_mxfp8_w13_swiglu", &LaunchConfig::new([256, m13_blocks, 1], [128, 1, 1], &stream), &mut mx)?;
+        kernels.launch("ink2_mxfp8_w13_swiglu", &LaunchConfig::new([4, m13_blocks, 1], [128, 1, 1], &stream), &mut mx)?;
         kernels.launch("ink2_mxfp8_quant_mid", &LaunchConfig::new([pairs as u32, 1, 1], [128, 1, 1], &stream), &mut mx)?;
-        kernels.launch("ink2_mxfp8_w2", &LaunchConfig::new([256, m2_blocks, 1], [128, 1, 1], &stream), &mut mx)?;
+        kernels.launch("ink2_mxfp8_w2", &LaunchConfig::new([4, m2_blocks, 1], [128, 1, 1], &stream), &mut mx)?;
         kernels.launch("ink2_mxfp8_combine_partials", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut mx)?;
     }
     for c0 in (0..tokens).step_by(10) {
