@@ -146,6 +146,139 @@ LF_DEV void ink2_mma_nvfp4_m16n8k64(
 
 // ink2_mma_mxfp8_m16n8k32 is defined in inkling2_common.cuh.
 
+// Load NVFP4 MMA weight & scale tile (either warp-coalesced repacked `(a._pad & 1) != 0` or raw row-major).
+LF_DEV void ink2_load_nvfp4_w_mma(
+    uint32_t (&ra)[4],
+    uint32_t& sfa,
+    const uint8_t* w_exp,
+    const uint8_t* ws_exp,
+    int m_tile,
+    int ks,
+    int k64_steps,
+    int K,
+    int lane,
+    int g,
+    int t0,
+    int m_sf,
+    bool repacked
+) {
+    if (repacked) {
+        int64_t tile_idx = (int64_t)(m_tile >> 4) * k64_steps + ks;
+        uint4 q = __ldg(((const uint4*)w_exp) + tile_idx * 32 + lane);
+        ra[0] = q.x;
+        ra[1] = q.y;
+        ra[2] = q.z;
+        ra[3] = q.w;
+        sfa = __ldg(((const uint32_t*)ws_exp) + tile_idx * 16 + m_sf);
+    } else {
+        const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * (K / 2) + ks * 32;
+        const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * (K / 2) + ks * 32;
+        ra[0] = __ldg((const uint32_t*)(wr0 + t0 * 4));
+        ra[1] = __ldg((const uint32_t*)(wr1 + t0 * 4));
+        ra[2] = __ldg((const uint32_t*)(wr0 + 16 + t0 * 4));
+        ra[3] = __ldg((const uint32_t*)(wr1 + 16 + t0 * 4));
+        sfa = __ldg((const uint32_t*)(ws_exp + (int64_t)(m_tile + m_sf) * (K / 16) + ks * 4));
+    }
+}
+
+// Load MXFP8 MMA weight & scale tile (either warp-coalesced repacked `(a._pad & 1) != 0` or raw row-major).
+LF_DEV void ink2_load_mxfp8_w_mma(
+    uint32_t (&ra)[4],
+    uint32_t& sfa,
+    const uint8_t* w_exp,
+    const uint8_t* ws_exp,
+    int m_tile,
+    int ks,
+    int k32_steps,
+    int K,
+    int lane,
+    int g,
+    int t0,
+    int m_sf,
+    bool repacked
+) {
+    if (repacked) {
+        int64_t tile_idx = (int64_t)(m_tile >> 4) * k32_steps + ks;
+        uint4 q = __ldg(((const uint4*)w_exp) + tile_idx * 32 + lane);
+        ra[0] = q.x;
+        ra[1] = q.y;
+        ra[2] = q.z;
+        ra[3] = q.w;
+        int64_t pair_idx = (int64_t)(m_tile >> 4) * (k32_steps >> 1) + (ks >> 1);
+        uint16_t sp = __ldg(((const uint16_t*)ws_exp) + pair_idx * 16 + m_sf);
+        sfa = (ks & 1) ? (uint32_t)(sp >> 8) : (uint32_t)(sp & 0xFFu);
+    } else {
+        const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * K + ks * 32;
+        const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * K + ks * 32;
+        ra[0] = __ldg((const uint32_t*)(wr0 + t0 * 4));
+        ra[1] = __ldg((const uint32_t*)(wr1 + t0 * 4));
+        ra[2] = __ldg((const uint32_t*)(wr0 + 16 + t0 * 4));
+        ra[3] = __ldg((const uint32_t*)(wr1 + 16 + t0 * 4));
+        sfa = (uint32_t)__ldg(ws_exp + (int64_t)(m_tile + m_sf) * k32_steps + ks);
+    }
+}
+
+// Repack `[n_experts, rows, row_bytes]` (`rows % 16 == 0, row_bytes % 32 == 0`) into
+// warp-coalesced `[n_experts, rows / 16, row_bytes / 32, 32] uint4` MMA tiles (`grid = [(rows/16)*(row_bytes/32), n_experts, 1], block = [32, 1, 1]`).
+LF_KERNEL(ink2_repack_moe_codes_mma, Ink2MoeRepackArgs) {
+    int m_tiles = a.rows >> 4;
+    int k_steps = a.row_bytes >> 5;
+    int tile_idx = (int)blockIdx.x;
+    int eid = (int)blockIdx.y;
+    int lane = (int)threadIdx.x;
+    if (eid >= a.n_experts || tile_idx >= m_tiles * k_steps || lane >= 32) return;
+
+    int mt = tile_idx / k_steps;
+    int ks = tile_idx % k_steps;
+    int m_tile = mt << 4;
+    int g = lane >> 2;
+    int t0 = lane & 3;
+    const uint8_t* exp_base = a.src + (int64_t)eid * a.rows * a.row_bytes;
+    const uint8_t* wr0 = exp_base + (int64_t)(m_tile + g) * a.row_bytes + ks * 32;
+    const uint8_t* wr1 = exp_base + (int64_t)(m_tile + g + 8) * a.row_bytes + ks * 32;
+    uint4 out_q = make_uint4(
+        *(const uint32_t*)(wr0 + t0 * 4),
+        *(const uint32_t*)(wr1 + t0 * 4),
+        *(const uint32_t*)(wr0 + 16 + t0 * 4),
+        *(const uint32_t*)(wr1 + 16 + t0 * 4)
+    );
+    ((uint4*)a.dst)[((int64_t)eid * m_tiles * k_steps + tile_idx) * 32 + lane] = out_q;
+}
+
+// Repack NVFP4 scales `[n_experts, rows, scale_cols]` (`rows % 16 == 0, scale_cols % 4 == 0`) into
+// `[n_experts, rows / 16, scale_cols / 4, 16] uint32_t` (`grid = [(rows/16)*(scale_cols/4), n_experts, 1], block = [32, 1, 1]`).
+LF_KERNEL(ink2_repack_nvfp4_scales_mma, Ink2MoeRepackArgs) {
+    int m_tiles = a.rows >> 4;
+    int k_steps = a.row_bytes >> 2;
+    int tile_idx = (int)blockIdx.x;
+    int eid = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (eid >= a.n_experts || tile_idx >= m_tiles * k_steps || tid >= 16) return;
+
+    int mt = tile_idx / k_steps;
+    int ks = tile_idx % k_steps;
+    int r = (mt << 4) + tid;
+    const uint8_t* src_p = a.src + ((int64_t)eid * a.rows + r) * a.row_bytes + ks * 4;
+    ((uint32_t*)a.dst)[((int64_t)eid * m_tiles * k_steps + tile_idx) * 16 + tid] = *(const uint32_t*)src_p;
+}
+
+// Repack MXFP8 scales `[n_experts, rows, scale_cols]` (`rows % 16 == 0, scale_cols % 2 == 0`) into
+// `[n_experts, rows / 16, scale_cols / 2, 16] uint16_t` (`grid = [(rows/16)*(scale_cols/2), n_experts, 1], block = [32, 1, 1]`).
+LF_KERNEL(ink2_repack_mxfp8_scales_mma, Ink2MoeRepackArgs) {
+    int m_tiles = a.rows >> 4;
+    int k_pairs = a.row_bytes >> 1;
+    int pair_idx = (int)blockIdx.x;
+    int eid = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (eid >= a.n_experts || pair_idx >= m_tiles * k_pairs || tid >= 16) return;
+
+    int mt = pair_idx / k_pairs;
+    int kp = pair_idx % k_pairs;
+    int r = (mt << 4) + tid;
+    const uint8_t* src_p = a.src + ((int64_t)eid * a.rows + r) * a.row_bytes + kp * 2;
+    ((uint16_t*)a.dst)[((int64_t)eid * m_tiles * k_pairs + pair_idx) * 16 + tid] = *(const uint16_t*)src_p;
+}
+
 LF_KERNEL(ink2_route_topk8, Ink2RouteArgs) {
     int tok = blockIdx.x;
     if (tok >= a.tokens) return;
@@ -421,6 +554,7 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
     int k64_steps = K / 64;
     float rcp13 = 1.f / (1536.f * a.w13_denom[0]);
     const uint32_t zero_u32 = 0u;
+    const bool repacked = (a._pad & 1) != 0;
 
     for (int batch_idx = blockIdx.x; batch_idx < total_batches; batch_idx += gridDim.x) {
         int rem = batch_idx;
@@ -455,14 +589,9 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
                 int m_sf = ((lane & 1) << 3) | g;
 #pragma unroll 4
                 for (int ks = 0; ks < k64_steps; ++ks) {
-                    const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * (K / 2) + ks * 32;
-                    const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * (K / 2) + ks * 32;
-                    uint32_t ra[4] = {
-                        __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                    };
+                    uint32_t ra[4];
+                    uint32_t sfa;
+                    ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k64_steps, K, lane, g, t0, m_sf, repacked);
                     uint32_t rb[2] = {zero_u32, zero_u32};
                     uint32_t sfb = 0u;
                     if (g < cnt) {
@@ -471,7 +600,6 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
                         rb[1] = __ldg((const uint32_t*)(xr + 16 + t0 * 4));
                         sfb = __ldg((const uint32_t*)(a.x_scale + (int64_t)tok_idx[g] * (K / 16) + ks * 4));
                     }
-                    uint32_t sfa = __ldg((const uint32_t*)(ws_exp + (int64_t)(m_tile + m_sf) * (K / 16) + ks * 4));
                     ink2_mma_nvfp4_m16n8k64(d, ra, rb, sfa, sfb);
                 }
                 float partner0 = __shfl_xor_sync(0xffffffffu, d[0], 4);
@@ -542,15 +670,9 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
 #pragma unroll
                         for (int sub = 0; sub < 2; ++sub) {
                             int ks = ks0 + sub;
-                            const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * (K / 2) + ks * 32;
-                            const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * (K / 2) + ks * 32;
-                            uint32_t ra[4] = {
-                                __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                            };
-                            uint32_t sfa = __ldg((const uint32_t*)(ws_exp + (int64_t)(m_tile + m_sf) * (K / 16) + ks * 4));
+                            uint32_t ra[4];
+                            uint32_t sfa;
+                            ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k64_steps, K, lane, g, t0, m_sf, repacked);
 #pragma unroll
                             for (int sb = 0; sb < 8; ++sb) {
                                 if (sb < n_sb) {
@@ -615,15 +737,9 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
                 int m_sf = ((lane & 1) << 3) | g;
 #pragma unroll 2
                 for (int ks = 0; ks < k64_steps; ++ks) {
-                    const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * (K / 2) + ks * 32;
-                    const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * (K / 2) + ks * 32;
-                    uint32_t ra[4] = {
-                        __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                    };
-                    uint32_t sfa = __ldg((const uint32_t*)(ws_exp + (int64_t)(m_tile + m_sf) * (K / 16) + ks * 4));
+                    uint32_t ra[4];
+                    uint32_t sfa;
+                    ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k64_steps, K, lane, g, t0, m_sf, repacked);
 #pragma unroll
                     for (int sb = 0; sb < 4; ++sb) {
                         if (sb < n_sb) {
@@ -762,6 +878,7 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
     int M_total = a.hidden;
     int k64_steps = K / 64;
     float rcp2 = 1.f / (1536.f * a.w2_denom[0]);
+    const bool repacked = (a._pad & 1) != 0;
 
     for (int batch_idx = blockIdx.x; batch_idx < total_batches; batch_idx += gridDim.x) {
         int rem = batch_idx;
@@ -793,14 +910,9 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
                 int m_sf = ((lane & 1) << 3) | g;
 #pragma unroll 4
                 for (int ks = 0; ks < k64_steps; ++ks) {
-                    const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * (K / 2) + ks * 32;
-                    const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * (K / 2) + ks * 32;
-                    uint32_t ra[4] = {
-                        __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                    };
+                    uint32_t ra[4];
+                    uint32_t sfa;
+                    ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k64_steps, K, lane, g, t0, m_sf, repacked);
                     uint32_t rb[2] = {0u, 0u};
                     uint32_t sfb = 0u;
                     if (g < cnt) {
@@ -809,7 +921,6 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
                         rb[1] = __ldg((const uint32_t*)(mr + 16 + t0 * 4));
                         sfb = __ldg((const uint32_t*)(a.mid_scale + (int64_t)pair_idx[g] * (K / 16) + ks * 4));
                     }
-                    uint32_t sfa = __ldg((const uint32_t*)(ws_exp + (int64_t)(m_tile + m_sf) * (K / 16) + ks * 4));
                     ink2_mma_nvfp4_m16n8k64(d, ra, rb, sfa, sfb);
                 }
                 for (int col_off = 0; col_off < 2; ++col_off) {
@@ -866,15 +977,9 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
 #pragma unroll
                         for (int sub = 0; sub < 2; ++sub) {
                             int ks = ks0 + sub;
-                            const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * (K / 2) + ks * 32;
-                            const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * (K / 2) + ks * 32;
-                            uint32_t ra[4] = {
-                                __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                            };
-                            uint32_t sfa = __ldg((const uint32_t*)(ws_exp + (int64_t)(m_tile + m_sf) * (K / 16) + ks * 4));
+                            uint32_t ra[4];
+                            uint32_t sfa;
+                            ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k64_steps, K, lane, g, t0, m_sf, repacked);
 #pragma unroll
                             for (int sb = 0; sb < 8; ++sb) {
                                 if (sb < n_sb) {
@@ -924,15 +1029,9 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
                 int m_sf = ((lane & 1) << 3) | g;
 #pragma unroll 2
                 for (int ks = 0; ks < k64_steps; ++ks) {
-                    const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * (K / 2) + ks * 32;
-                    const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * (K / 2) + ks * 32;
-                    uint32_t ra[4] = {
-                        __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                    };
-                    uint32_t sfa = __ldg((const uint32_t*)(ws_exp + (int64_t)(m_tile + m_sf) * (K / 16) + ks * 4));
+                    uint32_t ra[4];
+                    uint32_t sfa;
+                    ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k64_steps, K, lane, g, t0, m_sf, repacked);
 #pragma unroll
                     for (int sb = 0; sb < 4; ++sb) {
                         if (sb < n_sb) {
@@ -1058,6 +1157,7 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
     int K = a.hidden;
     int M_total = 2 * a.inter;
     int k32_steps = K / 32;
+    const bool repacked = (a._pad & 1) != 0;
 
     for (int batch_idx = blockIdx.x; batch_idx < total_batches; batch_idx += gridDim.x) {
         int rem = batch_idx;
@@ -1091,14 +1191,9 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
                 int m_sf = ((lane & 1) << 3) | g;
 #pragma unroll 4
                 for (int ks = 0; ks < k32_steps; ++ks) {
-                    const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * K + ks * 32;
-                    const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * K + ks * 32;
-                    uint32_t ra[4] = {
-                        __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                    };
+                    uint32_t ra[4];
+                    uint32_t sfa;
+                    ink2_load_mxfp8_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k32_steps, K, lane, g, t0, m_sf, repacked);
                     uint32_t rb[2] = {0u, 0u};
                     uint32_t sfb = 0u;
                     if (g < cnt) {
@@ -1107,7 +1202,6 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
                         rb[1] = __ldg((const uint32_t*)(xr + 16 + t0 * 4));
                         sfb = (uint32_t)__ldg(a.x_scale + (int64_t)tok_idx[g] * k32_steps + ks);
                     }
-                    uint32_t sfa = (uint32_t)__ldg(ws_exp + (int64_t)(m_tile + m_sf) * k32_steps + ks);
                     ink2_mma_mxfp8_m16n8k32(d, ra, rb, sfa, sfb);
                 }
                 float partner0 = __shfl_xor_sync(0xffffffffu, d[0], 4);
@@ -1177,15 +1271,9 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
 #pragma unroll
                         for (int sub = 0; sub < 2; ++sub) {
                             int ks = ks0 + sub;
-                            const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * K + ks * 32;
-                            const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * K + ks * 32;
-                            uint32_t ra[4] = {
-                                __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                            };
-                            uint32_t sfa = (uint32_t)__ldg(ws_exp + (int64_t)(m_tile + m_sf) * k32_steps + ks);
+                            uint32_t ra[4];
+                            uint32_t sfa;
+                            ink2_load_mxfp8_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k32_steps, K, lane, g, t0, m_sf, repacked);
 #pragma unroll
                             for (int sb = 0; sb < 8; ++sb) {
                                 if (sb < n_sb) {
@@ -1248,15 +1336,9 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
                 int m_sf = ((lane & 1) << 3) | g;
 #pragma unroll 2
                 for (int ks = 0; ks < k32_steps; ++ks) {
-                    const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * K + ks * 32;
-                    const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * K + ks * 32;
-                    uint32_t ra[4] = {
-                        __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                    };
-                    uint32_t sfa = (uint32_t)__ldg(ws_exp + (int64_t)(m_tile + m_sf) * k32_steps + ks);
+                    uint32_t ra[4];
+                    uint32_t sfa;
+                    ink2_load_mxfp8_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k32_steps, K, lane, g, t0, m_sf, repacked);
 #pragma unroll
                     for (int sb = 0; sb < 4; ++sb) {
                         if (sb < n_sb) {
@@ -1361,6 +1443,7 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
     int K = a.inter;
     int M_total = a.hidden;
     int k32_steps = K / 32;
+    const bool repacked = (a._pad & 1) != 0;
 
     for (int batch_idx = blockIdx.x; batch_idx < total_batches; batch_idx += gridDim.x) {
         int rem = batch_idx;
@@ -1391,14 +1474,9 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
                 int m_sf = ((lane & 1) << 3) | g;
 #pragma unroll 4
                 for (int ks = 0; ks < k32_steps; ++ks) {
-                    const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * K + ks * 32;
-                    const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * K + ks * 32;
-                    uint32_t ra[4] = {
-                        __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                    };
+                    uint32_t ra[4];
+                    uint32_t sfa;
+                    ink2_load_mxfp8_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k32_steps, K, lane, g, t0, m_sf, repacked);
                     uint32_t rb[2] = {0u, 0u};
                     uint32_t sfb = 0u;
                     if (g < cnt) {
@@ -1407,7 +1485,6 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
                         rb[1] = __ldg((const uint32_t*)(mr + 16 + t0 * 4));
                         sfb = (uint32_t)__ldg(a.mid_scale + (int64_t)pair_idx[g] * k32_steps + ks);
                     }
-                    uint32_t sfa = (uint32_t)__ldg(ws_exp + (int64_t)(m_tile + m_sf) * k32_steps + ks);
                     ink2_mma_mxfp8_m16n8k32(d, ra, rb, sfa, sfb);
                 }
                 for (int col_off = 0; col_off < 2; ++col_off) {
@@ -1463,15 +1540,9 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
 #pragma unroll
                         for (int sub = 0; sub < 2; ++sub) {
                             int ks = ks0 + sub;
-                            const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * K + ks * 32;
-                            const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * K + ks * 32;
-                            uint32_t ra[4] = {
-                                __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                                __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                            };
-                            uint32_t sfa = (uint32_t)__ldg(ws_exp + (int64_t)(m_tile + m_sf) * k32_steps + ks);
+                            uint32_t ra[4];
+                            uint32_t sfa;
+                            ink2_load_mxfp8_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k32_steps, K, lane, g, t0, m_sf, repacked);
 #pragma unroll
                             for (int sb = 0; sb < 8; ++sb) {
                                 if (sb < n_sb) {
@@ -1520,15 +1591,9 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
                 int m_sf = ((lane & 1) << 3) | g;
 #pragma unroll 2
                 for (int ks = 0; ks < k32_steps; ++ks) {
-                    const uint8_t* wr0 = w_exp + (int64_t)(m_tile + g) * K + ks * 32;
-                    const uint8_t* wr1 = w_exp + (int64_t)(m_tile + g + 8) * K + ks * 32;
-                    uint32_t ra[4] = {
-                        __ldg((const uint32_t*)(wr0 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr0 + 16 + t0 * 4)),
-                        __ldg((const uint32_t*)(wr1 + 16 + t0 * 4)),
-                    };
-                    uint32_t sfa = (uint32_t)__ldg(ws_exp + (int64_t)(m_tile + m_sf) * k32_steps + ks);
+                    uint32_t ra[4];
+                    uint32_t sfa;
+                    ink2_load_mxfp8_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks, k32_steps, K, lane, g, t0, m_sf, repacked);
 #pragma unroll
                     for (int sb = 0; sb < 4; ++sb) {
                         if (sb < n_sb) {

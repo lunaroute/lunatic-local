@@ -1907,7 +1907,7 @@ impl InklingCuda {
         let fuse_combine_sconv = n_rows <= 16;
 
         match &lw.experts {
-            DevExperts::Nvfp4 { w13, w13_scale, w13_amax, w13_denom, w2, w2_scale, w2_amax, w2_denom } => {
+            DevExperts::Nvfp4 { w13, w13_scale, w13_amax, w13_denom, w2, w2_scale, w2_amax, w2_denom, repacked } => {
                 let mut nv = Ink2MoeNvfp4Args {
                     x: self.scratch.d_mlp_normed.ptr(),
                     ids: self.scratch.d_rtr_ids.ptr(),
@@ -1938,7 +1938,7 @@ impl InklingCuda {
                     n_experts: t_cfg.n_routed_experts as i32,
                     gate_cap: t_cfg.mlp_gate_softcap,
                     up_cap: t_cfg.mlp_up_softcap,
-                    _pad: 0,
+                    _pad: i32::from(*repacked),
                 };
                 if !fused_moe_prep {
                     self.launch("ink2_nvfp4_quant_x", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
@@ -1950,7 +1950,7 @@ impl InklingCuda {
                     self.launch("ink2_moe_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
                 }
             }
-            DevExperts::Mxfp8 { w13, w13_scale, w2, w2_scale } => {
+            DevExperts::Mxfp8 { w13, w13_scale, w2, w2_scale, repacked } => {
                 let mut mx = Ink2MoeMxfp8Args {
                     x: self.scratch.d_mlp_normed.ptr(),
                     ids: self.scratch.d_rtr_ids.ptr(),
@@ -1975,7 +1975,7 @@ impl InklingCuda {
                     n_experts: t_cfg.n_routed_experts as i32,
                     gate_cap: t_cfg.mlp_gate_softcap,
                     up_cap: t_cfg.mlp_up_softcap,
-                    _pad: 0,
+                    _pad: i32::from(*repacked),
                 };
                 if !fused_moe_prep {
                     self.launch("ink2_mxfp8_quant_x", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;

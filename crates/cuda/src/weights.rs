@@ -2,7 +2,7 @@
 
 use crate::config::{ExpertPrecision, Inkling2Config, Inkling2QuantConfig};
 use crate::cublas::Blas;
-use crate::params::{Ink2Fp8QuantArgs, Ink2Fp8TcGemmArgs, Ink2MoeMxfp8Args, Ink2W8A16GemmArgs};
+use crate::params::{Ink2Fp8QuantArgs, Ink2Fp8TcGemmArgs, Ink2MoeMxfp8Args, Ink2MoeRepackArgs, Ink2W8A16GemmArgs};
 use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use crate::safetensors::{Dtype, Safetensors};
 use anyhow::Result;
@@ -41,17 +41,47 @@ pub enum DevExperts {
         w2_scale: DeviceBuffer,
         w2_amax: DeviceBuffer,
         w2_denom: DeviceBuffer,
+        repacked: bool,
     },
     Mxfp8 {
         w13: DeviceBuffer,
         w13_scale: DeviceBuffer,
         w2: DeviceBuffer,
         w2_scale: DeviceBuffer,
+        repacked: bool,
     },
     Bf16 {
         w13: DeviceBuffer,
         w2: DeviceBuffer,
     },
+}
+
+fn repack_moe_buf(
+    ctx: &Context,
+    stream: &Stream,
+    kernels: &Kernels,
+    kname: &str,
+    src_bytes: &[u8],
+    n_experts: usize,
+    rows: usize,
+    row_bytes: usize,
+    col_div: usize,
+) -> Result<DeviceBuffer> {
+    let raw = upload_bytes(ctx, src_bytes)?;
+    let dst = DeviceBuffer::alloc(ctx, src_bytes.len().max(16))?;
+    let mut rp = Ink2MoeRepackArgs {
+        src: raw.ptr(),
+        dst: dst.ptr(),
+        n_experts: n_experts as i32,
+        rows: rows as i32,
+        row_bytes: row_bytes as i32,
+        _pad: 0,
+    };
+    let grid = [((rows / 16) * (row_bytes / col_div)) as u32, n_experts as u32, 1];
+    unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [32, 1, 1], stream), &mut rp)? };
+    stream.synchronize()?;
+    drop(raw);
+    Ok(dst)
 }
 
 pub struct DevLayerWeights {
@@ -508,22 +538,62 @@ impl InklingWeights {
             let inter = t.intermediate_size;
             let prec = quant.map_or(ExpertPrecision::Bf16, |q| q.expert_precision(l));
             let experts = match prec {
-                ExpertPrecision::Nvfp4 => DevExperts::Nvfp4 {
-                    w13: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::U8, &[e, 2 * inter, h / 2])?)?,
-                    w13_scale: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::F8E4M3, &[e, 2 * inter, h / 16])?)?,
-                    w13_amax: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight_amax"), Dtype::F32, &[e])?)?,
-                    w13_denom: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight_outer_scale_denominator"), Dtype::F32, &[1])?)?,
-                    w2: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::U8, &[e, h, inter / 2])?)?,
-                    w2_scale: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::F8E4M3, &[e, h, inter / 16])?)?,
-                    w2_amax: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight_amax"), Dtype::F32, &[e])?)?,
-                    w2_denom: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight_outer_scale_denominator"), Dtype::F32, &[1])?)?,
-                },
-                ExpertPrecision::Mxfp8 => DevExperts::Mxfp8 {
-                    w13: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::F8E4M3, &[e, 2 * inter, h])?)?,
-                    w13_scale: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::U8, &[e, 2 * inter, h / 32])?)?,
-                    w2: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::F8E4M3, &[e, h, inter])?)?,
-                    w2_scale: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::U8, &[e, h, inter / 32])?)?,
-                },
+                ExpertPrecision::Nvfp4 => {
+                    let w13_b = st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::U8, &[e, 2 * inter, h / 2])?;
+                    let s13_b = st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::F8E4M3, &[e, 2 * inter, h / 16])?;
+                    let w2_b = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::U8, &[e, h, inter / 2])?;
+                    let s2_b = st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::F8E4M3, &[e, h, inter / 16])?;
+                    let can_repack = (2 * inter).is_multiple_of(16)
+                        && h.is_multiple_of(64)
+                        && inter.is_multiple_of(64);
+                    let (w13, w13_scale, w2, w2_scale) = if can_repack {
+                        (
+                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_moe_codes_mma", w13_b, e, 2 * inter, h / 2, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_nvfp4_scales_mma", s13_b, e, 2 * inter, h / 16, 4)?,
+                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_moe_codes_mma", w2_b, e, h, inter / 2, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_nvfp4_scales_mma", s2_b, e, h, inter / 16, 4)?,
+                        )
+                    } else {
+                        (upload_bytes(ctx, w13_b)?, upload_bytes(ctx, s13_b)?, upload_bytes(ctx, w2_b)?, upload_bytes(ctx, s2_b)?)
+                    };
+                    DevExperts::Nvfp4 {
+                        w13,
+                        w13_scale,
+                        w13_amax: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight_amax"), Dtype::F32, &[e])?)?,
+                        w13_denom: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight_outer_scale_denominator"), Dtype::F32, &[1])?)?,
+                        w2,
+                        w2_scale,
+                        w2_amax: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight_amax"), Dtype::F32, &[e])?)?,
+                        w2_denom: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight_outer_scale_denominator"), Dtype::F32, &[1])?)?,
+                        repacked: can_repack,
+                    }
+                }
+                ExpertPrecision::Mxfp8 => {
+                    let w13_b = st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::F8E4M3, &[e, 2 * inter, h])?;
+                    let s13_b = st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::U8, &[e, 2 * inter, h / 32])?;
+                    let w2_b = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::F8E4M3, &[e, h, inter])?;
+                    let s2_b = st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::U8, &[e, h, inter / 32])?;
+                    let can_repack = (2 * inter).is_multiple_of(16)
+                        && h.is_multiple_of(64)
+                        && inter.is_multiple_of(64);
+                    let (w13, w13_scale, w2, w2_scale) = if can_repack {
+                        (
+                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_moe_codes_mma", w13_b, e, 2 * inter, h, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_mxfp8_scales_mma", s13_b, e, 2 * inter, h / 32, 2)?,
+                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_moe_codes_mma", w2_b, e, h, inter, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_mxfp8_scales_mma", s2_b, e, h, inter / 32, 2)?,
+                        )
+                    } else {
+                        (upload_bytes(ctx, w13_b)?, upload_bytes(ctx, s13_b)?, upload_bytes(ctx, w2_b)?, upload_bytes(ctx, s2_b)?)
+                    };
+                    DevExperts::Mxfp8 {
+                        w13,
+                        w13_scale,
+                        w2,
+                        w2_scale,
+                        repacked: can_repack,
+                    }
+                }
                 ExpertPrecision::Bf16 => DevExperts::Bf16 {
                     w13: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::Bf16, &[e, 2 * inter, h])?)?,
                     w2: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::Bf16, &[e, h, inter])?)?,

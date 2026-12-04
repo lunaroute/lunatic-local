@@ -690,3 +690,221 @@ fn moe_64tok_staged_prefill_matches_decode_path() -> Result<()> {
     assert_eq!(got_mx, ref_mx, "MXFP8 64-tok staged prefill must be bit-identical to small-batch path");
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn moe_repacked_mma_layout_is_bit_exact_for_decode_and_prefill() -> Result<()> {
+    use cuda::params::{Ink2MoeBuildOffsetsArgs, Ink2MoeMxfp8Args, Ink2MoeNvfp4Args, Ink2MoeRepackArgs, Ink2RouteArgs};
+    use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+    use half::bf16;
+
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let dir = tempfile::tempdir()?;
+    let cfg = cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, false)?;
+    let st = cuda::safetensors::Safetensors::open_dir(dir.path())?;
+    let h = cfg.text.hidden_size;
+    let inter = cfg.text.intermediate_size;
+    let n_exp = cfg.text.n_routed_experts;
+    let top_k = cfg.text.num_experts_per_tok;
+
+    let upload = |bytes: &[u8]| -> Result<DeviceBuffer> {
+        let b = DeviceBuffer::alloc(&ctx, bytes.len().max(16))?;
+        b.write(0, bytes)?;
+        Ok(b)
+    };
+    let repack = |kname: &str, src: &DeviceBuffer, rows: usize, row_bytes: usize, div: usize| -> Result<DeviceBuffer> {
+        let dst = DeviceBuffer::alloc(&ctx, (n_exp * rows * row_bytes).max(16))?;
+        let mut rp = Ink2MoeRepackArgs {
+            src: src.ptr(),
+            dst: dst.ptr(),
+            n_experts: n_exp as i32,
+            rows: rows as i32,
+            row_bytes: row_bytes as i32,
+            _pad: 0,
+        };
+        let grid = [((rows / 16) * (row_bytes / div)) as u32, n_exp as u32, 1];
+        unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [32, 1, 1], &stream), &mut rp)? };
+        Ok(dst)
+    };
+
+    // NVFP4 raw + repacked
+    let d_w13_nv = upload(st.get("model.llm.layers.0.mlp.experts.w13_weight", cuda::safetensors::Dtype::U8, &[n_exp, 2 * inter, h / 2])?)?;
+    let d_s13_nv = upload(st.get("model.llm.layers.0.mlp.experts.w13_weight_scale", cuda::safetensors::Dtype::F8E4M3, &[n_exp, 2 * inter, h / 16])?)?;
+    let d_a13_nv = upload(st.get("model.llm.layers.0.mlp.experts.w13_weight_amax", cuda::safetensors::Dtype::F32, &[n_exp])?)?;
+    let d_d13_nv = upload(st.get("model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator", cuda::safetensors::Dtype::F32, &[1])?)?;
+    let d_w2_nv = upload(st.get("model.llm.layers.0.mlp.experts.w2_weight", cuda::safetensors::Dtype::U8, &[n_exp, h, inter / 2])?)?;
+    let d_s2_nv = upload(st.get("model.llm.layers.0.mlp.experts.w2_weight_scale", cuda::safetensors::Dtype::F8E4M3, &[n_exp, h, inter / 16])?)?;
+    let d_a2_nv = upload(st.get("model.llm.layers.0.mlp.experts.w2_weight_amax", cuda::safetensors::Dtype::F32, &[n_exp])?)?;
+    let d_d2_nv = upload(st.get("model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator", cuda::safetensors::Dtype::F32, &[1])?)?;
+
+    let d_w13_nv_r = repack("ink2_repack_moe_codes_mma", &d_w13_nv, 2 * inter, h / 2, 32)?;
+    let d_s13_nv_r = repack("ink2_repack_nvfp4_scales_mma", &d_s13_nv, 2 * inter, h / 16, 4)?;
+    let d_w2_nv_r = repack("ink2_repack_moe_codes_mma", &d_w2_nv, h, inter / 2, 32)?;
+    let d_s2_nv_r = repack("ink2_repack_nvfp4_scales_mma", &d_s2_nv, h, inter / 16, 4)?;
+
+    // MXFP8 raw + repacked
+    let d_w13_mx = upload(st.get("model.llm.layers.4.mlp.experts.w13_weight", cuda::safetensors::Dtype::F8E4M3, &[n_exp, 2 * inter, h])?)?;
+    let d_s13_mx = upload(st.get("model.llm.layers.4.mlp.experts.w13_weight_scale", cuda::safetensors::Dtype::U8, &[n_exp, 2 * inter, h / 32])?)?;
+    let d_w2_mx = upload(st.get("model.llm.layers.4.mlp.experts.w2_weight", cuda::safetensors::Dtype::F8E4M3, &[n_exp, h, inter])?)?;
+    let d_s2_mx = upload(st.get("model.llm.layers.4.mlp.experts.w2_weight_scale", cuda::safetensors::Dtype::U8, &[n_exp, h, inter / 32])?)?;
+
+    let d_w13_mx_r = repack("ink2_repack_moe_codes_mma", &d_w13_mx, 2 * inter, h, 32)?;
+    let d_s13_mx_r = repack("ink2_repack_mxfp8_scales_mma", &d_s13_mx, 2 * inter, h / 32, 2)?;
+    let d_w2_mx_r = repack("ink2_repack_moe_codes_mma", &d_w2_mx, h, inter, 32)?;
+    let d_s2_mx_r = repack("ink2_repack_mxfp8_scales_mma", &d_s2_mx, h, inter / 32, 2)?;
+
+    let max_toks = 220usize;
+    let max_pairs = max_toks * top_k;
+    let x_host: Vec<u16> = (0..max_toks * h).map(|i| bf16::from_f32((((i * 29 + 3) % 97) as f32 - 48.0) * 0.02).to_bits()).collect();
+    let rlog_host: Vec<f32> = (0..max_toks * n_exp).map(|i| if (i / n_exp) < 90 && (i % n_exp) < 2 { 4.0 } else { ((i % 23) as f32 - 11.0) * 0.1 }).collect();
+    let d_x = upload(bytemuck::cast_slice(&x_host))?;
+    let d_rlog = upload(bytemuck::cast_slice(&rlog_host))?;
+    let d_ids = DeviceBuffer::alloc(&ctx, max_pairs * 4)?;
+    let d_wts = DeviceBuffer::alloc(&ctx, max_pairs * 4)?;
+    let d_dst2src = DeviceBuffer::alloc(&ctx, max_pairs * 4)?;
+    let d_eoff = DeviceBuffer::alloc(&ctx, (n_exp + 4) * 4)?;
+    let d_xq = DeviceBuffer::alloc(&ctx, max_toks * h)?;
+    let d_xs = DeviceBuffer::alloc(&ctx, max_toks * (h / 16))?;
+    let d_xa = DeviceBuffer::alloc(&ctx, max_toks * 4)?;
+    let d_mbf = DeviceBuffer::alloc(&ctx, max_pairs * inter * 2)?;
+    let d_mq = DeviceBuffer::alloc(&ctx, max_pairs * inter)?;
+    let d_ms = DeviceBuffer::alloc(&ctx, max_pairs * (inter / 16))?;
+    let d_ma = DeviceBuffer::alloc(&ctx, max_pairs * 4)?;
+    let d_part = DeviceBuffer::alloc(&ctx, max_pairs * h * 4)?;
+    let d_out_raw = DeviceBuffer::alloc(&ctx, max_toks * h * 2)?;
+    let d_out_rep = DeviceBuffer::alloc(&ctx, max_toks * h * 2)?;
+
+    let m13_blocks = ((2 * inter) as u32).div_ceil(64);
+    let m2_blocks = (h as u32).div_ceil(64);
+
+    for &tokens in &[1usize, 8, 220] {
+        let pairs = tokens * top_k;
+        let mut rtr = Ink2RouteArgs {
+            logits: d_rlog.ptr(),
+            bias: 0,
+            out_ids: d_ids.ptr(),
+            out_weights: d_wts.ptr(),
+            tokens: tokens as i32,
+            n_experts: n_exp as i32,
+            top_k: top_k as i32,
+            logits_is_bf16: 0,
+            route_scale: cfg.text.route_scale,
+            _pad: 0,
+        };
+        unsafe { kernels.launch("ink2_route_topk8", &LaunchConfig::new([tokens as u32, 1, 1], [64, 1, 1], &stream), &mut rtr)? };
+        let mut bo = Ink2MoeBuildOffsetsArgs {
+            ids: d_ids.ptr(),
+            dst2src: d_dst2src.ptr(),
+            expert_offsets: d_eoff.ptr(),
+            total_pairs: pairs as i32,
+            n_experts: n_exp as i32,
+        };
+        unsafe { kernels.launch("ink2_moe_build_offsets", &LaunchConfig::new([1, 1, 1], [1024, 1, 1], &stream), &mut bo)? };
+
+        let gb = if tokens > 16 { 4u32 } else { 16u32 };
+        // NVFP4 raw vs repacked
+        for (rep, w13p, s13p, w2p, s2p, outp) in [
+            (0i32, d_w13_nv.ptr(), d_s13_nv.ptr(), d_w2_nv.ptr(), d_s2_nv.ptr(), d_out_raw.ptr()),
+            (1i32, d_w13_nv_r.ptr(), d_s13_nv_r.ptr(), d_w2_nv_r.ptr(), d_s2_nv_r.ptr(), d_out_rep.ptr()),
+        ] {
+            let mut nv = Ink2MoeNvfp4Args {
+                x: d_x.ptr(),
+                ids: d_ids.ptr(),
+                weights: d_wts.ptr(),
+                dst2src: d_dst2src.ptr(),
+                expert_offsets: d_eoff.ptr(),
+                w13: w13p,
+                w13_scale: s13p,
+                w13_amax: d_a13_nv.ptr(),
+                w13_denom: d_d13_nv.ptr(),
+                w2: w2p,
+                w2_scale: s2p,
+                w2_amax: d_a2_nv.ptr(),
+                w2_denom: d_d2_nv.ptr(),
+                x_q: d_xq.ptr(),
+                x_scale: d_xs.ptr(),
+                x_amax: d_xa.ptr(),
+                mid_bf16: d_mbf.ptr(),
+                mid_q: d_mq.ptr(),
+                mid_scale: d_ms.ptr(),
+                mid_amax: d_ma.ptr(),
+                partials: d_part.ptr(),
+                out: outp,
+                tokens: tokens as i32,
+                hidden: h as i32,
+                inter: inter as i32,
+                top_k: top_k as i32,
+                n_experts: n_exp as i32,
+                gate_cap: cfg.text.mlp_gate_softcap,
+                up_cap: cfg.text.mlp_up_softcap,
+                _pad: rep,
+            };
+            unsafe {
+                kernels.launch("ink2_nvfp4_quant_x", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut nv)?;
+                kernels.launch("ink2_nvfp4_w13_swiglu", &LaunchConfig::new([gb, m13_blocks, 1], [128, 1, 1], &stream), &mut nv)?;
+                kernels.launch("ink2_nvfp4_quant_mid", &LaunchConfig::new([pairs as u32, 1, 1], [256, 1, 1], &stream), &mut nv)?;
+                kernels.launch("ink2_nvfp4_w2", &LaunchConfig::new([gb, m2_blocks, 1], [128, 1, 1], &stream), &mut nv)?;
+                kernels.launch("ink2_moe_combine_partials", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut nv)?;
+            }
+        }
+        stream.synchronize()?;
+        let mut raw_v = vec![0u16; tokens * h];
+        let mut rep_v = vec![0u16; tokens * h];
+        d_out_raw.read(0, bytemuck::cast_slice_mut(&mut raw_v))?;
+        d_out_rep.read(0, bytemuck::cast_slice_mut(&mut rep_v))?;
+        assert_eq!(rep_v, raw_v, "NVFP4 repacked diverged at tokens={tokens}");
+
+        // MXFP8 raw vs repacked
+        for (rep, w13p, s13p, w2p, s2p, outp) in [
+            (0i32, d_w13_mx.ptr(), d_s13_mx.ptr(), d_w2_mx.ptr(), d_s2_mx.ptr(), d_out_raw.ptr()),
+            (1i32, d_w13_mx_r.ptr(), d_s13_mx_r.ptr(), d_w2_mx_r.ptr(), d_s2_mx_r.ptr(), d_out_rep.ptr()),
+        ] {
+            let mut mx = Ink2MoeMxfp8Args {
+                x: d_x.ptr(),
+                ids: d_ids.ptr(),
+                weights: d_wts.ptr(),
+                dst2src: d_dst2src.ptr(),
+                expert_offsets: d_eoff.ptr(),
+                w13: w13p,
+                w13_scale: s13p,
+                w2: w2p,
+                w2_scale: s2p,
+                x_q: d_xq.ptr(),
+                x_scale: d_xs.ptr(),
+                mid_bf16: d_mbf.ptr(),
+                mid_q: d_mq.ptr(),
+                mid_scale: d_ms.ptr(),
+                partials: d_part.ptr(),
+                out: outp,
+                tokens: tokens as i32,
+                hidden: h as i32,
+                inter: inter as i32,
+                top_k: top_k as i32,
+                n_experts: n_exp as i32,
+                gate_cap: cfg.text.mlp_gate_softcap,
+                up_cap: cfg.text.mlp_up_softcap,
+                _pad: rep,
+            };
+            unsafe {
+                kernels.launch("ink2_mxfp8_quant_x", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut mx)?;
+                kernels.launch("ink2_mxfp8_w13_swiglu", &LaunchConfig::new([gb, m13_blocks, 1], [128, 1, 1], &stream), &mut mx)?;
+                kernels.launch("ink2_mxfp8_quant_mid", &LaunchConfig::new([pairs as u32, 1, 1], [256, 1, 1], &stream), &mut mx)?;
+                kernels.launch("ink2_mxfp8_w2", &LaunchConfig::new([gb, m2_blocks, 1], [128, 1, 1], &stream), &mut mx)?;
+                kernels.launch("ink2_mxfp8_combine_partials", &LaunchConfig::new([tokens as u32, 1, 1], [256, 1, 1], &stream), &mut mx)?;
+            }
+        }
+        stream.synchronize()?;
+        d_out_raw.read(0, bytemuck::cast_slice_mut(&mut raw_v))?;
+        d_out_rep.read(0, bytemuck::cast_slice_mut(&mut rep_v))?;
+        assert_eq!(rep_v, raw_v, "MXFP8 repacked diverged at tokens={tokens}");
+    }
+    Ok(())
+}
