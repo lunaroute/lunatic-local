@@ -220,3 +220,46 @@ fn fast_default_profile_speculative_bs8_is_bit_exact_with_plain_m1() -> Result<(
     assert!(live_stats.accepted >= 2);
     Ok(())
 }
+
+#[test]
+fn graphed_spec_round_and_commit_survive_multi_turn_reset_and_partial_rollback() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+
+    let mut spec = InklingCuda::open(dir.path(), 256, 32, true)?;
+    assert_eq!(spec.spec_graph_captured_for_test(), (false, 0));
+
+    for (turn, plen) in [19usize, 37, 53].into_iter().enumerate() {
+        let prompt: Vec<u32> = (0..plen as u32).map(|i| (i * 17 + (turn as u32) * 13 + 5) % 220).collect();
+
+        spec.reset()?;
+        if turn == 0 {
+            // Unperturbed baseline on same m=8 verify shape
+            let (want, _) = spec.generate_stream(&prompt, 36, None, &mut |_| true)?;
+            let (has_round_graph, n_commit_graphs) = spec.spec_graph_captured_for_test();
+            assert!(has_round_graph, "expected fused graph_spec_round to be captured");
+            assert!(n_commit_graphs >= 1, "expected at least 1 graph_commit bucket captured");
+
+            spec.reset()?;
+            let (scripted_p3, st_p3) = spec.generate_scripted_bs8_for_test(&prompt, 36, &want, 3)?;
+            assert_eq!(scripted_p3, want, "turn {turn} partial rollback diverged");
+            assert!(st_p3.accepted >= 14);
+        } else {
+            // Re-establish m=8 unperturbed truth with fresh MTP perturbation restored, then test live accepts across reset!
+            let mut ref_spec = InklingCuda::open(dir.path(), 256, 32, true)?;
+            let (want, _) = ref_spec.generate_stream(&prompt, 36, None, &mut |_| true)?;
+
+            spec.perturb_mtp_for_test(&want[1..20])?;
+            let (got, st) = spec.generate_stream(&prompt, 36, None, &mut |_| true)?;
+            assert_eq!(got, want, "turn {turn} post-reset graphed spec_round diverged");
+            assert!(st.accepted >= 2, "turn {turn} expected multi-token accepts, got {st:?}");
+        }
+    }
+    let (has_round_graph, n_commit_graphs) = spec.spec_graph_captured_for_test();
+    assert!(has_round_graph);
+    assert!(n_commit_graphs >= 2, "expected multiple commit bucket graphs captured, got {n_commit_graphs}");
+    Ok(())
+}

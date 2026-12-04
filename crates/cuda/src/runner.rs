@@ -109,17 +109,39 @@ pub(crate) struct SingleSlot {
     pub reset_zero_bytes: usize,
     pub visits: Vec<VisitSlot>,
     pub mtp_layers: Vec<MtpLayerSlot>,
-    pub d_pos: DeviceBuffer,         // [1] i32
-    pub d_mtp_pos: DeviceBuffer,     // [1] i32
+    pub d_round_io: DeviceBuffer,    // [pos, mtp_pos, draft_toks[0..bs], spec_argmax[0..bs]] i32
     pub d_mtp_f_rnn_ptr: u64,        // [hidden] BF16 inside arena
-    pub d_draft_toks: DeviceBuffer,  // [8] i32
     pub d_sconv_ptrs: DeviceBuffer,  // [num_visits * 4 * 2] u64
     pub decode_m1_warmed: bool,
     pub graph_decode_m1: Option<GraphExec>,
     pub verify_warmed: bool,
     pub graph_verify_bs8: Option<GraphExec>,
-    pub draft_warmed: bool,
-    pub graph_mtp_draft: Option<GraphExec>,
+    pub spec_round_warmed: bool,
+    pub graph_spec_round: Option<GraphExec>,
+    pub commit_warmed: [bool; 8],
+    pub graph_commit: [Option<GraphExec>; 8],
+}
+
+impl SingleSlot {
+    #[inline]
+    pub fn pos_ptr(&self) -> u64 {
+        self.d_round_io.ptr()
+    }
+
+    #[inline]
+    pub fn mtp_pos_ptr(&self) -> u64 {
+        self.d_round_io.ptr() + 4
+    }
+
+    #[inline]
+    pub fn draft_toks_ptr(&self) -> u64 {
+        self.d_round_io.ptr() + 8
+    }
+
+    #[inline]
+    pub fn spec_argmax_ptr(&self, bs: usize) -> u64 {
+        self.d_round_io.ptr() + (8 + bs * 4) as u64
+    }
 }
 
 impl SingleSlot {
@@ -221,12 +243,8 @@ impl SingleSlot {
         }
 
         let bs = cfg.mtp.as_ref().map_or(8, |m| m.block_size);
-        let d_pos = DeviceBuffer::alloc(ctx, 16)?;
-        d_pos.zero()?;
-        let d_mtp_pos = DeviceBuffer::alloc(ctx, 16)?;
-        d_mtp_pos.zero()?;
-        let d_draft_toks = DeviceBuffer::alloc(ctx, (bs * 4).max(32))?;
-        d_draft_toks.zero()?;
+        let d_round_io = DeviceBuffer::alloc(ctx, ((2 + 2 * bs).max(64)) * 4)?;
+        d_round_io.zero()?;
         let d_sconv_ptrs = DeviceBuffer::alloc(ctx, (t.num_visits() * 4 * 2 * 8).max(64))?;
         d_sconv_ptrs.zero()?;
 
@@ -238,17 +256,17 @@ impl SingleSlot {
             reset_zero_bytes,
             visits,
             mtp_layers,
-            d_pos,
-            d_mtp_pos,
+            d_round_io,
             d_mtp_f_rnn_ptr,
-            d_draft_toks,
             d_sconv_ptrs,
             decode_m1_warmed: false,
             graph_decode_m1: None,
             verify_warmed: false,
             graph_verify_bs8: None,
-            draft_warmed: false,
-            graph_mtp_draft: None,
+            spec_round_warmed: false,
+            graph_spec_round: None,
+            commit_warmed: [false; 8],
+            graph_commit: std::array::from_fn(|_| None),
         })
     }
 }
@@ -608,12 +626,18 @@ impl InklingCuda {
         self.slot.mtp_len
     }
 
+    pub fn spec_graph_captured_for_test(&self) -> (bool, usize) {
+        (
+            self.slot.graph_spec_round.is_some(),
+            self.slot.graph_commit.iter().flatten().count(),
+        )
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.ctx.bind()?;
         self.slot.pos = 0;
         self.slot.mtp_len = 0;
-        self.slot.d_pos.zero_async(&self.stream)?;
-        self.slot.d_mtp_pos.zero_async(&self.stream)?;
+        self.slot.d_round_io.zero_async(&self.stream)?;
         crate::runtime::check(
             unsafe {
                 cudarc::driver::sys::cuMemsetD8Async(
@@ -754,7 +778,7 @@ impl InklingCuda {
         let tok_i32 = tok as i32;
         let pos_i32 = pos as i32;
         self.scratch.d_tokens.write_async(0, &tok_i32.to_le_bytes(), &self.stream)?;
-        self.slot.d_pos.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
+        self.slot.d_round_io.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
 
         if let Some(exec) = self.slot.graph_decode_m1.as_ref() {
             exec.launch(&self.stream)?;
@@ -789,7 +813,7 @@ impl InklingCuda {
         let tok_i32 = tok as i32;
         let pos_i32 = pos as i32;
         self.scratch.d_tokens.write_async(0, &tok_i32.to_le_bytes(), &self.stream)?;
-        self.slot.d_pos.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
+        self.slot.d_round_io.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
         let cap_taps = capture_taps && self.mtp.is_some();
         let h = self.cfg.text.hidden_size;
         let mut emb = Ink2EmbedArgs {
@@ -855,9 +879,11 @@ impl InklingCuda {
                 }
                 blk[1 + j] = cand as i32;
             }
-            let pos_i32 = self.slot.pos as i32;
-            self.slot.d_draft_toks.write_async(0, bytemuck::cast_slice(&blk), &self.stream)?;
-            self.slot.d_pos.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
+            let mut upload_hdr = Vec::with_capacity(2 + bs);
+            upload_hdr.push(self.slot.pos as i32);
+            upload_hdr.push(self.slot.mtp_len as i32);
+            upload_hdr.extend_from_slice(&blk);
+            self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&upload_hdr), &self.stream)?;
 
             if let Some(exec) = self.slot.graph_verify_bs8.as_ref() {
                 exec.launch(&self.stream)?;
@@ -870,7 +896,7 @@ impl InklingCuda {
             self.stream.synchronize()?;
 
             let mut raw_ids = vec![0u8; bs * 4];
-            self.scratch.d_argmax_ids.read(0, &mut raw_ids)?;
+            self.slot.d_round_io.read(8 + bs * 4, &mut raw_ids)?;
             let preds: Vec<u32> = raw_ids.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32).collect();
 
             stats.rounds += 1;
@@ -923,7 +949,7 @@ impl InklingCuda {
         let n_unpad = self.cfg.text.unpadded_vocab_size;
         let num_parts = 64.min(n_unpad.max(1));
         let mut emb = Ink2EmbedArgs {
-            tokens: self.slot.d_draft_toks.ptr(),
+            tokens: self.slot.draft_toks_ptr(),
             embed_w: self.weights.embed_w.ptr(),
             norm_w: self.weights.embed_norm_w.ptr(),
             out: self.scratch.d_partial.ptr(),
@@ -940,7 +966,7 @@ impl InklingCuda {
             anchor_tok: 0,
             part_vals: self.scratch.d_vocab_pvals.ptr(),
             part_idxs: self.scratch.d_vocab_pidxs.ptr(),
-            out_tok: self.scratch.d_argmax_ids.ptr(),
+            out_tok: self.slot.spec_argmax_ptr(bs),
             temp_ptr: 0,
             rng_ptr: 0,
             rows: bs as i32,
@@ -952,10 +978,19 @@ impl InklingCuda {
         self.launch("ink2_argmax_stage2", [bs as u32, 1, 1], [64, 1, 1], &mut vra)
     }
 
-    fn commit_verify_round(&mut self, committed: usize) -> Result<()> {
-        if committed == 0 {
-            return Ok(());
-        }
+    fn spec_round_device_body(&self, bs: usize) -> Result<()> {
+        self.mtp.as_ref().unwrap().propose_device_body(
+            &self.slot,
+            &self.weights,
+            self.cfg.text.rms_norm_eps,
+            &self.stream,
+            &self.blas,
+            &self.kernels,
+        )?;
+        self.verify_bs8_device_body(bs)
+    }
+
+    fn commit_verify_round_device_body(&self, committed: usize, use_mtp_pos_ptr: bool) -> Result<()> {
         let t_cfg = &self.cfg.text;
         let h = t_cfg.hidden_size;
         let kv_dim = t_cfg.num_key_value_heads * t_cfg.head_dim;
@@ -974,9 +1009,48 @@ impl InklingCuda {
             [256, 1, 1],
             &mut sc,
         )?;
-        self.slot.pos += committed;
         if let Some(mtp) = self.mtp.as_ref() {
-            mtp.commit_taps(&mut self.slot, &self.scratch.d_captured_taps, committed, &self.stream, &self.blas, &self.kernels)?;
+            mtp.commit_taps_device_body(
+                &self.slot,
+                &self.scratch.d_captured_taps,
+                committed,
+                use_mtp_pos_ptr,
+                &self.stream,
+                &self.blas,
+                &self.kernels,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn commit_verify_round(&mut self, committed: usize) -> Result<()> {
+        if committed == 0 {
+            return Ok(());
+        }
+        let can_graph = (1..=8).contains(&committed)
+            && self.mtp.as_ref().is_none_or(|m| m.can_graph_commit(committed));
+        if can_graph {
+            let idx = committed - 1;
+            if let Some(exec) = self.slot.graph_commit[idx].as_ref() {
+                exec.launch(&self.stream)?;
+            } else if !self.slot.commit_warmed[idx] {
+                self.commit_verify_round_device_body(committed, true)?;
+                self.slot.commit_warmed[idx] = true;
+            } else {
+                self.slot.graph_commit[idx] = try_capture_graph(&self.stream, || {
+                    self.commit_verify_round_device_body(committed, true)
+                })?;
+            }
+            self.slot.pos += committed;
+            if self.mtp.is_some() && !self.slot.mtp_layers.is_empty() {
+                self.slot.mtp_len += committed;
+            }
+            return Ok(());
+        }
+        self.commit_verify_round_device_body(committed, false)?;
+        self.slot.pos += committed;
+        if self.mtp.is_some() && !self.slot.mtp_layers.is_empty() {
+            self.slot.mtp_len += committed;
         }
         Ok(())
     }
@@ -1050,41 +1124,35 @@ impl InklingCuda {
             }
 
             self.ctx.bind()?;
-            let t_d = std::time::Instant::now();
-            self.mtp.as_ref().unwrap().propose_bs8_async(
-                &mut self.slot,
-                anchor,
-                &self.weights,
-                self.cfg.text.rms_norm_eps,
-                &self.stream,
-                &self.blas,
-                &self.kernels,
-            )?;
-            let pos_i32 = self.slot.pos as i32;
-            self.slot.d_pos.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
-            stats.draft_secs += t_d.elapsed().as_secs_f64();
-
             let t_v = std::time::Instant::now();
-            if let Some(exec) = self.slot.graph_verify_bs8.as_ref() {
+            let hdr = [self.slot.pos as i32, self.slot.mtp_len as i32, anchor as i32];
+            self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr), &self.stream)?;
+
+            if let Some(exec) = self.slot.graph_spec_round.as_ref() {
                 exec.launch(&self.stream)?;
-            } else if !self.slot.verify_warmed {
-                self.verify_bs8_device_body(bs)?;
-                self.slot.verify_warmed = true;
+            } else if !self.slot.spec_round_warmed {
+                self.spec_round_device_body(bs)?;
+                self.slot.spec_round_warmed = true;
             } else {
-                self.slot.graph_verify_bs8 = try_capture_graph(&self.stream, || self.verify_bs8_device_body(bs))?;
+                self.slot.graph_spec_round = try_capture_graph(&self.stream, || self.spec_round_device_body(bs))?;
             }
             self.stream.synchronize()?;
 
-            let mut raw_blk = vec![0u8; bs * 4];
-            self.slot.d_draft_toks.read(0, &mut raw_blk)?;
-            let drafts: Vec<u32> = raw_blk[4..]
+            let mut raw_stack = [0u8; 64];
+            let mut raw_vec;
+            let raw_io: &[u8] = if bs * 8 <= 64 {
+                self.slot.d_round_io.read(8, &mut raw_stack[..bs * 8])?;
+                &raw_stack[..bs * 8]
+            } else {
+                raw_vec = vec![0u8; bs * 8];
+                self.slot.d_round_io.read(8, &mut raw_vec)?;
+                &raw_vec
+            };
+            let drafts: Vec<u32> = raw_io[4..bs * 4]
                 .chunks_exact(4)
                 .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
                 .collect();
-
-            let mut raw_ids = vec![0u8; bs * 4];
-            self.scratch.d_argmax_ids.read(0, &mut raw_ids)?;
-            let preds: Vec<u32> = raw_ids
+            let preds: Vec<u32> = raw_io[bs * 4..bs * 8]
                 .chunks_exact(4)
                 .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
                 .collect();
@@ -1494,7 +1562,7 @@ impl InklingCuda {
         }
 
         let vslot = &self.slot.visits[visit];
-        let pos_ptr = if use_pos_ptr { self.slot.d_pos.ptr() } else { 0 };
+        let pos_ptr = if use_pos_ptr { self.slot.pos_ptr() } else { 0 };
         let log_floor = if !is_local { t_cfg.log_scaling_n_floor.unwrap_or(0) as i32 } else { 0 };
         let (save_k_ptr, save_v_ptr) = if save_verify_conv {
             (self.scratch.verify_conv_ptrs[visit][0], self.scratch.verify_conv_ptrs[visit][1])

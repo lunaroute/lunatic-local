@@ -3,7 +3,7 @@
 use crate::config::{Inkling2Config, Inkling2MtpConfig};
 use crate::cublas::Blas;
 use crate::params::*;
-use crate::runner::{try_capture_graph, SingleSlot};
+use crate::runner::SingleSlot;
 use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use crate::safetensors::{Dtype, Safetensors};
 use crate::weights::{InklingWeights, LinearWeight};
@@ -266,11 +266,17 @@ impl MtpCuda {
         unsafe { kernels.launch(name, &LaunchConfig::new(grid, block, stream), args) }
     }
 
-    pub(crate) fn commit_taps(
+    pub(crate) fn can_graph_commit(&self, n_rows: usize) -> bool {
+        (1..=8).contains(&n_rows) && self.cfg.sliding_window_size + 16 >= n_rows
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_taps_device_body(
         &self,
-        slot: &mut SingleSlot,
+        slot: &SingleSlot,
         taps: &[DeviceBuffer],
         n_rows: usize,
+        use_pos_ptr: bool,
         stream: &Stream,
         blas: &Blas,
         kernels: &Kernels,
@@ -292,6 +298,7 @@ impl MtpCuda {
                 n_rows
             };
             let skip = n_rows - keep;
+            debug_assert!(!use_pos_ptr || skip == 0);
             let row_off = (skip * h * 2) as u64;
             let mut layer_taps = [0u64; 8];
             for (i, t) in taps.iter().enumerate() {
@@ -322,8 +329,8 @@ impl MtpCuda {
                 ctx_k: ml.k_ptr,
                 ctx_v: ml.v_ptr,
                 out: 0,
-                pos_ptr: 0,
-                ctx_len: (slot.mtp_len + skip) as i32,
+                pos_ptr: if use_pos_ptr { slot.mtp_pos_ptr() } else { 0 },
+                ctx_len: if use_pos_ptr { 0 } else { (slot.mtp_len + skip) as i32 },
                 bs: keep as i32,
                 n_q: self.cfg.num_attention_heads as i32,
                 n_kv: n_kv as i32,
@@ -357,11 +364,27 @@ impl MtpCuda {
             _pad: 0,
         };
         Self::launch(kernels, stream, "ink2_mtp_mix_rmsnorm", [1, 1, 1], [256, 1, 1], &mut head_mix)?;
+        Ok(())
+    }
+
+    pub(crate) fn commit_taps(
+        &self,
+        slot: &mut SingleSlot,
+        taps: &[DeviceBuffer],
+        n_rows: usize,
+        stream: &Stream,
+        blas: &Blas,
+        kernels: &Kernels,
+    ) -> Result<()> {
+        if n_rows == 0 || slot.mtp_layers.is_empty() {
+            return Ok(());
+        }
+        self.commit_taps_device_body(slot, taps, n_rows, false, stream, blas, kernels)?;
         slot.mtp_len += n_rows;
         Ok(())
     }
 
-    fn propose_device_body(
+    pub(crate) fn propose_device_body(
         &self,
         slot: &SingleSlot,
         weights: &InklingWeights,
@@ -381,7 +404,7 @@ impl MtpCuda {
         let r = self.cfg.markov_rank;
 
         let mut init_args = Ink2MtpHeadArgs {
-            anchor_tok: slot.d_draft_toks.ptr(),
+            anchor_tok: slot.draft_toks_ptr(),
             embed_w: weights.embed_w.ptr(),
             embed_norm_w: weights.embed_norm_w.ptr(),
             mask_embed: self.mask_embed.ptr(),
@@ -419,7 +442,7 @@ impl MtpCuda {
                 ctx_k: ml.k_ptr,
                 ctx_v: ml.v_ptr,
                 out: self.scratch.d_blk_qkv.ptr(),
-                pos_ptr: slot.d_mtp_pos.ptr(),
+                pos_ptr: slot.mtp_pos_ptr(),
                 ctx_len: 0,
                 bs: bs as i32,
                 n_q: n_q as i32,
@@ -543,7 +566,7 @@ impl MtpCuda {
                 let mut fused = Ink2MtpRnnFusedArgs {
                     state_in: st_in,
                     state_out: st_out,
-                    prev_tok: slot.d_draft_toks.ptr() + ((s - 1) * 4) as u64,
+                    prev_tok: slot.draft_toks_ptr() + ((s - 1) * 4) as u64,
                     markov_w1: self.markov_w1.ptr(),
                     h_norm: h_norm_ptr,
                     f_rnn: slot.d_mtp_f_rnn_ptr,
@@ -567,7 +590,7 @@ impl MtpCuda {
             } else {
                 let mut pack = Ink2MtpRnnArgs {
                     state: self.scratch.d_rnn_state.ptr(),
-                    prev_tok: slot.d_draft_toks.ptr() + ((s - 1) * 4) as u64,
+                    prev_tok: slot.draft_toks_ptr() + ((s - 1) * 4) as u64,
                     markov_w1: self.markov_w1.ptr(),
                     h_norm: h_norm_ptr,
                     f_rnn: slot.d_mtp_f_rnn_ptr,
@@ -603,7 +626,7 @@ impl MtpCuda {
                 out_logits: 0,
                 part_vals: self.scratch.d_fold_pvals.ptr(),
                 part_idxs: self.scratch.d_fold_pidxs.ptr(),
-                out_tok: slot.d_draft_toks.ptr() + (s * 4) as u64,
+                out_tok: slot.draft_toks_ptr() + (s * 4) as u64,
                 temp_ptr: self.scratch.d_temp.ptr(),
                 rng_ptr: self.scratch.d_rng.ptr(),
                 vocab_size: self.vocab_size as i32,
@@ -650,34 +673,7 @@ impl MtpCuda {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn propose_bs8_async(
-        &self,
-        slot: &mut SingleSlot,
-        anchor_tok: u32,
-        weights: &InklingWeights,
-        text_rms_eps: f32,
-        stream: &Stream,
-        blas: &Blas,
-        kernels: &Kernels,
-    ) -> Result<()> {
-        let anchor_i32 = anchor_tok as i32;
-        let mtp_pos_i32 = slot.mtp_len as i32;
-        slot.d_draft_toks.write_async(0, &anchor_i32.to_le_bytes(), stream)?;
-        slot.d_mtp_pos.write_async(0, &mtp_pos_i32.to_le_bytes(), stream)?;
 
-        if let Some(exec) = slot.graph_mtp_draft.as_ref() {
-            exec.launch(stream)?;
-        } else if !slot.draft_warmed {
-            self.propose_device_body(slot, weights, text_rms_eps, stream, blas, kernels)?;
-            slot.draft_warmed = true;
-        } else {
-            slot.graph_mtp_draft = try_capture_graph(stream, || {
-                self.propose_device_body(slot, weights, text_rms_eps, stream, blas, kernels)
-            })?;
-        }
-        Ok(())
-    }
 
     pub fn perturb_for_test(&mut self, ctx: &Context, favored: &[u32]) -> Result<()> {
         ctx.bind()?;
