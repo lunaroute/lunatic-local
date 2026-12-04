@@ -472,6 +472,12 @@ where
     Ok(Some(exec))
 }
 
+impl Drop for InklingCuda {
+    fn drop(&mut self) {
+        let _ = self.stream.synchronize();
+    }
+}
+
 pub struct InklingCuda {
     pub(crate) ctx: Context,
     pub(crate) dev: Device,

@@ -302,7 +302,6 @@ impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         if self.ptr != 0 {
             if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
-                let _ = unsafe { sys::cuCtxSynchronize() };
                 let _ = unsafe { sys::cuMemFree_v2(self.ptr) };
             }
         }

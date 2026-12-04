@@ -56,10 +56,12 @@ pub enum DevExperts {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repack_moe_buf(
     ctx: &Context,
     stream: &Stream,
     kernels: &Kernels,
+    staging: &DeviceBuffer,
     kname: &str,
     src_bytes: &[u8],
     n_experts: usize,
@@ -67,10 +69,11 @@ fn repack_moe_buf(
     row_bytes: usize,
     col_div: usize,
 ) -> Result<DeviceBuffer> {
-    let raw = upload_bytes(ctx, src_bytes)?;
+    ctx.bind()?;
+    staging.write_async(0, src_bytes, stream)?;
     let dst = DeviceBuffer::alloc(ctx, src_bytes.len().max(16))?;
     let mut rp = Ink2MoeRepackArgs {
-        src: raw.ptr(),
+        src: staging.ptr(),
         dst: dst.ptr(),
         n_experts: n_experts as i32,
         rows: rows as i32,
@@ -79,8 +82,6 @@ fn repack_moe_buf(
     };
     let grid = [((rows / 16) * (row_bytes / col_div)) as u32, n_experts as u32, 1];
     unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [32, 1, 1], stream), &mut rp)? };
-    stream.synchronize()?;
-    drop(raw);
     Ok(dst)
 }
 
@@ -500,6 +501,7 @@ impl InklingWeights {
             }
         }
 
+        let repack_staging = DeviceBuffer::alloc(ctx, (t.n_routed_experts * 2 * t.intermediate_size * h).max(16))?;
         let mut layers = Vec::with_capacity(t.num_hidden_layers);
         for l in 0..t.num_hidden_layers {
             let p = format!("model.llm.layers.{l}");
@@ -586,10 +588,10 @@ impl InklingWeights {
                         && inter.is_multiple_of(64);
                     let (w13, w13_scale, w2, w2_scale) = if can_repack {
                         (
-                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_moe_codes_mma", w13_b, e, 2 * inter, h / 2, 32)?,
-                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_nvfp4_scales_mma", s13_b, e, 2 * inter, h / 16, 4)?,
-                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_moe_codes_mma", w2_b, e, h, inter / 2, 32)?,
-                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_nvfp4_scales_mma", s2_b, e, h, inter / 16, 4)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", w13_b, e, 2 * inter, h / 2, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", s13_b, e, 2 * inter, h / 16, 4)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", w2_b, e, h, inter / 2, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", s2_b, e, h, inter / 16, 4)?,
                         )
                     } else {
                         (upload_bytes(ctx, w13_b)?, upload_bytes(ctx, s13_b)?, upload_bytes(ctx, w2_b)?, upload_bytes(ctx, s2_b)?)
@@ -616,10 +618,10 @@ impl InklingWeights {
                         && inter.is_multiple_of(64);
                     let (w13, w13_scale, w2, w2_scale) = if can_repack {
                         (
-                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_moe_codes_mma", w13_b, e, 2 * inter, h, 32)?,
-                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_mxfp8_scales_mma", s13_b, e, 2 * inter, h / 32, 2)?,
-                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_moe_codes_mma", w2_b, e, h, inter, 32)?,
-                            repack_moe_buf(ctx, stream, kernels, "ink2_repack_mxfp8_scales_mma", s2_b, e, h, inter / 32, 2)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", w13_b, e, 2 * inter, h, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_mxfp8_scales_mma", s13_b, e, 2 * inter, h / 32, 2)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", w2_b, e, h, inter, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_mxfp8_scales_mma", s2_b, e, h, inter / 32, 2)?,
                         )
                     } else {
                         (upload_bytes(ctx, w13_b)?, upload_bytes(ctx, s13_b)?, upload_bytes(ctx, w2_b)?, upload_bytes(ctx, s2_b)?)
@@ -673,6 +675,8 @@ impl InklingWeights {
             });
         }
 
+        stream.synchronize()?;
+        drop(repack_staging);
         Ok(Self {
             embed_w,
             embed_norm_w,

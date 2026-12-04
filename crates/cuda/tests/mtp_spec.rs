@@ -263,3 +263,32 @@ fn graphed_spec_round_and_commit_survive_multi_turn_reset_and_partial_rollback()
     assert!(n_commit_graphs >= 2, "expected multiple commit bucket graphs captured, got {n_commit_graphs}");
     Ok(())
 }
+
+#[test]
+fn concurrent_runners_open_and_capture_graphs_safely() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = std::sync::Arc::new(tempfile::tempdir()?);
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+
+    std::thread::scope(|s| -> Result<()> {
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let d = dir.clone();
+            handles.push(s.spawn(move || -> Result<()> {
+                for iter in 0..2usize {
+                    let mut gpu = InklingCuda::open(d.path(), 128, 16, true)?;
+                    let prompt: Vec<u32> = (0..12u32).map(|i| (i * 7 + (t + iter) as u32) % 200).collect();
+                    let (out, _) = gpu.generate_stream(&prompt, 24, None, &mut |_| true)?;
+                    assert_eq!(out.len(), 24);
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker panicked")?;
+        }
+        Ok(())
+    })
+}
