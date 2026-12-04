@@ -525,6 +525,7 @@ LF_KERNEL(ink2_nvfp4_quant_x, Ink2MoeNvfp4Args) {
 // Block = 128 threads (4 warps). Each CTA loops over `(expert, n8_batch)` work items dynamically from `expert_offsets`!
 LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
     __shared__ int32_t s_off[513];
+    lf_pdl_wait();
     for (int e = threadIdx.x; e <= a.n_experts; e += blockDim.x) {
         s_off[e] = a.expert_offsets[e];
     }
@@ -786,6 +787,7 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
             }
         }
     }
+    lf_pdl_launch();
 }
 
 LF_KERNEL(ink2_nvfp4_quant_mid, Ink2MoeNvfp4Args) {
@@ -856,6 +858,7 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
     __shared__ __align__(16) uint8_t s_bq[64][80];
     __shared__ __align__(16) uint32_t s_bs[64][2];
     __shared__ int32_t s_pid[64];
+    lf_pdl_wait();
     for (int e = threadIdx.x; e <= a.n_experts; e += blockDim.x) {
         s_off[e] = a.expert_offsets[e];
     }
@@ -1064,6 +1067,7 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
             }
         }
     }
+    lf_pdl_launch();
 }
 
 LF_KERNEL(ink2_moe_combine_partials, Ink2MoeNvfp4Args) {
@@ -1136,6 +1140,7 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
     __shared__ __align__(16) uint8_t s_bq[64][80];
     __shared__ __align__(16) uint8_t s_bs[64][4];
     __shared__ int32_t s_tok[64];
+    lf_pdl_wait();
     for (int e = threadIdx.x; e <= a.n_experts; e += blockDim.x) {
         s_off[e] = a.expert_offsets[e];
     }
@@ -1383,6 +1388,7 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
             }
         }
     }
+    lf_pdl_launch();
 }
 
 LF_KERNEL(ink2_mxfp8_quant_mid, Ink2MoeMxfp8Args) {
@@ -1422,6 +1428,7 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
     __shared__ __align__(16) uint8_t s_bq[64][80];
     __shared__ __align__(16) uint8_t s_bs[64][4];
     __shared__ int32_t s_pid[64];
+    lf_pdl_wait();
     for (int e = threadIdx.x; e <= a.n_experts; e += blockDim.x) {
         s_off[e] = a.expert_offsets[e];
     }
@@ -1625,6 +1632,7 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
             }
         }
     }
+    lf_pdl_launch();
 }
 
 LF_KERNEL(ink2_mxfp8_combine_partials, Ink2MoeMxfp8Args) {
@@ -2147,17 +2155,15 @@ LF_KERNEL(ink2_moe_prep_fused, Ink2MoePrepFusedArgs) {
         const int row = blk;
         const bf16_t* src = a.x + (int64_t)row * a.hidden;
         if (a.is_mxfp8 != 0) {
-            const int n_blks = a.hidden / 32;
+            const int n_blks = a.hidden >> 5;
             uint8_t* dst_q = a.x_q + (int64_t)row * a.hidden;
             uint8_t* dst_s = a.x_scale + (int64_t)row * n_blks;
-            for (int b = tid; b < n_blks; b += (int)blockDim.x) {
-                float v[32];
-                float bmax = 0.f;
-#pragma unroll
-                for (int i = 0; i < 32; ++i) {
-                    v[i] = lf_bf(src[b * 32 + i]);
-                    bmax = fmaxf(bmax, fabsf(v[i]));
-                }
+            const int wid_q = tid >> 5;
+            const int lane_q = tid & 31;
+            const int nwarps_q = (int)blockDim.x >> 5;
+            for (int b = wid_q; b < n_blks; b += nwarps_q) {
+                float val = lf_bf(__ldg(src + b * 32 + lane_q));
+                float bmax = lf_warp_max(fabsf(val));
                 uint8_t ue = 0;
                 float inv = 0.f;
                 if (bmax > 0.f) {
@@ -2165,11 +2171,8 @@ LF_KERNEL(ink2_moe_prep_fused, Ink2MoePrepFusedArgs) {
                     ue = lf_e8m0_from_pow2(p2);
                     inv = 1.f / p2;
                 }
-                dst_s[b] = ue;
-#pragma unroll
-                for (int i = 0; i < 32; ++i) {
-                    dst_q[b * 32 + i] = lf_e4m3_from_f32(v[i] * inv);
-                }
+                if (lane_q == 0) dst_s[b] = ue;
+                dst_q[b * 32 + lane_q] = lf_e4m3_from_f32(val * inv);
             }
         } else {
             __shared__ float s_red_q[32];

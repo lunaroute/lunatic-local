@@ -487,6 +487,7 @@ pub struct InklingCuda {
     pub chunk: usize,
     pub(crate) opts: CudaOpts,
     pub(crate) force_fp8_prefill_attn: bool,
+    pub(crate) use_pdl: bool,
 }
 
 impl InklingCuda {
@@ -594,6 +595,7 @@ impl InklingCuda {
         stream.synchronize()?;
 
         let force_fp8_prefill_attn = env_flag("INK_FORCE_FP8_FA");
+        let use_pdl = !env_flag("INK_NO_PDL");
         Ok(Self {
             ctx,
             dev,
@@ -609,6 +611,7 @@ impl InklingCuda {
             chunk,
             opts,
             force_fp8_prefill_attn,
+            use_pdl,
         })
     }
 
@@ -676,6 +679,12 @@ impl InklingCuda {
 
     pub(crate) fn launch<A: KernelArgs>(&self, name: &str, grid: [u32; 3], block: [u32; 3], args: &mut A) -> Result<()> {
         let cfg = LaunchConfig::new(grid, block, &self.stream);
+        unsafe { self.kernels.launch(name, &cfg, args) }
+    }
+
+    pub(crate) fn launch_pdl<A: KernelArgs>(&self, name: &str, grid: [u32; 3], block: [u32; 3], args: &mut A) -> Result<()> {
+        let mut cfg = LaunchConfig::new(grid, block, &self.stream);
+        cfg.pdl = self.use_pdl;
         unsafe { self.kernels.launch(name, &cfg, args) }
     }
 
@@ -1499,6 +1508,9 @@ impl InklingCuda {
                     };
                     self.launch("ink2_ctrl_apply_gates_rmsnorm", [n_rows as u32, 1, 1], [256, 1, 1], &mut ap)?;
                 }
+            } else if h <= 4096 {
+                self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 3], [256, 1, 1], &mut cba)?;
+                self.launch("ink2_ctrl_up_rmsnorm_batched", [n_rows as u32, 1, 3], [256, 1, 1], &mut cba)?;
             } else {
                 self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 3], [256, 1, 1], &mut cba)?;
                 self.launch("ink2_ctrl_up_batched", [n_rows as u32, (h as u32).div_ceil(16), 3], [256, 1, 1], &mut cba)?;
@@ -1836,6 +1848,9 @@ impl InklingCuda {
                 self.blas.gemm_bf16_to_f32(self.scratch.d_ctrl_lat.ptr(), cbm.gain_ws[0], self.scratch.d_ctrl_out_f32.ptr(), n_rows, h, lc.gate_rank)?;
                 self.blas.gemm_bf16_to_f32(self.scratch.d_ctrl_lat.ptr(), cbm.forget_ws[0], self.scratch.d_ctrl_out_f32.ptr() + gf_bytes, n_rows, h, lc.gate_rank)?;
                 self.launch("ink2_ctrl_apply_gates_rmsnorm", [n_rows as u32, 1, 1], [256, 1, 1], &mut cbm)?;
+            } else if h <= 4096 {
+                self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 1], [256, 1, 1], &mut cbm)?;
+                self.launch("ink2_ctrl_up_rmsnorm_batched", [n_rows as u32, 1, 1], [256, 1, 1], &mut cbm)?;
             } else {
                 self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 1], [256, 1, 1], &mut cbm)?;
                 self.launch("ink2_ctrl_up_batched", [n_rows as u32, (h as u32).div_ceil(16), 1], [256, 1, 1], &mut cbm)?;
@@ -1953,11 +1968,11 @@ impl InklingCuda {
                 if !fused_moe_prep {
                     self.launch("ink2_nvfp4_quant_x", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
                 }
-                self.launch("ink2_nvfp4_w13_swiglu", [grid_batches, m13_blocks, 1], [128, 1, 1], &mut nv)?;
-                self.launch("ink2_nvfp4_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut nv)?;
-                self.launch("ink2_nvfp4_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut nv)?;
+                self.launch_pdl("ink2_nvfp4_w13_swiglu", [grid_batches, m13_blocks, 1], [128, 1, 1], &mut nv)?;
+                self.launch_pdl("ink2_nvfp4_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut nv)?;
+                self.launch_pdl("ink2_nvfp4_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut nv)?;
                 if !fuse_combine_sconv {
-                    self.launch("ink2_moe_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
+                    self.launch_pdl("ink2_moe_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
                 }
             }
             DevExperts::Mxfp8 { w13, w13_scale, w2, w2_scale, repacked } => {
@@ -1990,11 +2005,11 @@ impl InklingCuda {
                 if !fused_moe_prep {
                     self.launch("ink2_mxfp8_quant_x", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;
                 }
-                self.launch("ink2_mxfp8_w13_swiglu", [grid_batches, m13_blocks, 1], [128, 1, 1], &mut mx)?;
-                self.launch("ink2_mxfp8_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut mx)?;
-                self.launch("ink2_mxfp8_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut mx)?;
+                self.launch_pdl("ink2_mxfp8_w13_swiglu", [grid_batches, m13_blocks, 1], [128, 1, 1], &mut mx)?;
+                self.launch_pdl("ink2_mxfp8_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut mx)?;
+                self.launch_pdl("ink2_mxfp8_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut mx)?;
                 if !fuse_combine_sconv {
-                    self.launch("ink2_mxfp8_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;
+                    self.launch_pdl("ink2_mxfp8_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;
                 }
             }
             DevExperts::Bf16 { .. } => bail!("unquantized BF16 experts not enabled"),
@@ -2029,7 +2044,7 @@ impl InklingCuda {
                 kernel: ((t_cfg.num_experts_per_tok as i32) << 16) | (t_cfg.sconv_kernel_size as i32),
                 is_boundary: i32::from(is_boundary),
             };
-            self.launch("ink2_moe_combine_sconv_2d", [(h as u32).div_ceil(16), 1, 1], [256, 1, 1], &mut ms2d)?;
+            self.launch_pdl("ink2_moe_combine_sconv_2d", [(h as u32).div_ceil(16), 1, 1], [256, 1, 1], &mut ms2d)?;
         } else {
             let mut ms2d = Ink2Sconv2dArgs {
                 x: self.scratch.d_moe_out.ptr(),

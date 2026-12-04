@@ -991,3 +991,99 @@ fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
     stream.synchronize()?;
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn fused_ctrl_up_rmsnorm_matches_two_kernel_reference() -> Result<()> {
+    use cuda::params::Ink2CtrlBatchArgs;
+    use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+    use half::bf16;
+
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let tokens = 8usize;
+    let h = 256usize;
+    let rank = 64usize;
+    let n_mods = 3usize;
+
+    let alloc_f32 = |vals: &[f32]| -> Result<DeviceBuffer> {
+        let b = DeviceBuffer::alloc(&ctx, vals.len() * 4)?;
+        b.write(0, bytemuck::cast_slice(vals))?;
+        Ok(b)
+    };
+    let alloc_bf16 = |vals: &[f32]| -> Result<DeviceBuffer> {
+        let bits: Vec<u16> = vals.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        let b = DeviceBuffer::alloc(&ctx, bits.len() * 2)?;
+        b.write(0, bytemuck::cast_slice(&bits))?;
+        Ok(b)
+    };
+
+    let dest_v: Vec<f32> = (0..n_mods * tokens * h).map(|i| (((i * 13 + 7) % 83) as f32 - 41.0) * 0.05).collect();
+    let msg_v: Vec<f32> = (0..n_mods * tokens * h).map(|i| (((i * 19 + 3) % 79) as f32 - 39.0) * 0.04).collect();
+    let lat_v: Vec<f32> = (0..n_mods * tokens * rank).map(|i| (((i * 7 + 11) % 53) as f32 - 26.0) * 0.06).collect();
+    let gw_v: Vec<f32> = (0..n_mods * h * rank).map(|i| (((i * 11 + 5) % 61) as f32 - 30.0) * 0.03).collect();
+    let fw_v: Vec<f32> = (0..n_mods * h * rank).map(|i| (((i * 17 + 9) % 59) as f32 - 29.0) * 0.03).collect();
+    let nw_v: Vec<f32> = (0..n_mods * h).map(|i| 1.0 + (((i * 5 + 1) % 29) as f32 - 14.0) * 0.02).collect();
+
+    let d_dest = alloc_f32(&dest_v)?;
+    let d_msg = alloc_f32(&msg_v)?;
+    let d_lat = alloc_bf16(&lat_v)?;
+    let d_gw = alloc_bf16(&gw_v)?;
+    let d_fw = alloc_bf16(&fw_v)?;
+    let d_nw = alloc_bf16(&nw_v)?;
+    let d_ctrl_out = DeviceBuffer::alloc(&ctx, n_mods * tokens * h * 4)?;
+    let d_ref_out = DeviceBuffer::alloc(&ctx, n_mods * tokens * h * 2)?;
+    let d_got_out = DeviceBuffer::alloc(&ctx, n_mods * tokens * h * 2)?;
+
+    let f32_stride = (tokens * h * 4) as u64;
+    let w_stride = (h * rank * 2) as u64;
+    let nw_stride = (h * 2) as u64;
+    let out_stride = (tokens * h * 2) as u64;
+
+    let mut ref_args = Ink2CtrlBatchArgs {
+        dests: [d_dest.ptr(), d_dest.ptr() + f32_stride, d_dest.ptr() + 2 * f32_stride],
+        msgs: [d_msg.ptr(), d_msg.ptr() + f32_stride, d_msg.ptr() + 2 * f32_stride],
+        down_ws: [0; 3],
+        gain_ws: [d_gw.ptr(), d_gw.ptr() + w_stride, d_gw.ptr() + 2 * w_stride],
+        forget_ws: [d_fw.ptr(), d_fw.ptr() + w_stride, d_fw.ptr() + 2 * w_stride],
+        norm_ws: [d_nw.ptr(), d_nw.ptr() + nw_stride, d_nw.ptr() + 2 * nw_stride],
+        norm_cats: 0,
+        scratch_hs: d_lat.ptr(),
+        ctrl_outs: d_ctrl_out.ptr(),
+        norm_outs: [d_ref_out.ptr(), d_ref_out.ptr() + out_stride, d_ref_out.ptr() + 2 * out_stride],
+        tokens: tokens as i32,
+        hidden: h as i32,
+        rank: rank as i32,
+        n_mods: n_mods as i32,
+        ctrl_eps: 1e-6,
+        norm_eps: 1e-6,
+    };
+    unsafe {
+        kernels.launch("ink2_ctrl_up_batched", &LaunchConfig::new([tokens as u32, (h as u32).div_ceil(16), n_mods as u32], [256, 1, 1], &stream), &mut ref_args)?;
+        kernels.launch("ink2_rms_norm_batched3", &LaunchConfig::new([tokens as u32, 1, n_mods as u32], [256, 1, 1], &stream), &mut ref_args)?;
+    }
+
+    let mut got_args = Ink2CtrlBatchArgs {
+        ctrl_outs: 0,
+        norm_outs: [d_got_out.ptr(), d_got_out.ptr() + out_stride, d_got_out.ptr() + 2 * out_stride],
+        ..ref_args
+    };
+    unsafe {
+        kernels.launch("ink2_ctrl_up_rmsnorm_batched", &LaunchConfig::new([tokens as u32, 1, n_mods as u32], [256, 1, 1], &stream), &mut got_args)?;
+    }
+    stream.synchronize()?;
+
+    let mut ref_bits = vec![0u16; n_mods * tokens * h];
+    let mut got_bits = vec![0u16; n_mods * tokens * h];
+    d_ref_out.read(0, bytemuck::cast_slice_mut(&mut ref_bits))?;
+    d_got_out.read(0, bytemuck::cast_slice_mut(&mut got_bits))?;
+    assert_eq!(got_bits, ref_bits, "fused ctrl_up_rmsnorm diverged from two-kernel reference");
+    Ok(())
+}

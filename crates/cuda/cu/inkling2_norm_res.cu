@@ -1056,6 +1056,89 @@ LF_KERNEL(ink2_rms_norm_batched3, Ink2CtrlBatchArgs) {
     }
 }
 
+// Fused `ctrl_up_batched` + `rms_norm_batched3` (`grid = [tokens, 1, n_mods], block = [256, 1, 1]`, `hidden <= 4096`):
+// Loads `s_lat[0..rank]` ONCE per `(tok, mi)`, computes mixed controller output into shared `s_mix`, and writes BF16 RMSNorm directly.
+LF_KERNEL(ink2_ctrl_up_rmsnorm_batched, Ink2CtrlBatchArgs) {
+    int tok = blockIdx.x;
+    int mi = blockIdx.z;
+    int h = a.hidden;
+    if (tok >= a.tokens || mi >= a.n_mods || h <= 0 || h > 4096) return;
+
+    __shared__ float s_lat[128];
+    __shared__ __align__(16) float s_mix[4096];
+    __shared__ float s_red[32];
+
+    int r = a.rank;
+    const bf16_t* h_in = a.scratch_hs + ((int64_t)mi * a.tokens + tok) * r;
+    for (int ri = threadIdx.x; ri < r; ri += blockDim.x) {
+        s_lat[ri] = lf_bf(__ldg(h_in + ri));
+    }
+    __syncthreads();
+
+    int hw = threadIdx.x >> 4;
+    int sub = threadIdx.x & 15;
+    int nhw = blockDim.x >> 4;
+    const float* d_row = a.dests[mi] + (int64_t)tok * h;
+    const float* m_row = a.msgs[mi] + (int64_t)tok * h;
+    const bf16_t* gw_base = a.gain_ws[mi];
+    const bf16_t* fw_base = a.forget_ws[mi];
+
+    for (int c = hw; c < h; c += nhw) {
+        const bf16_t* gw = gw_base + (int64_t)c * r;
+        const bf16_t* fw = fw_base + (int64_t)c * r;
+        float g_acc = 0.f, f_acc = 0.f;
+        if (r == 64) {
+            uint2 gu = __ldg(((const uint2*)gw) + sub);
+            uint2 fu = __ldg(((const uint2*)fw) + sub);
+            const bf16_t* gp = (const bf16_t*)&gu;
+            const bf16_t* fp = (const bf16_t*)&fu;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float hv = s_lat[sub * 4 + j];
+                g_acc = fmaf(hv, lf_bf(gp[j]), g_acc);
+                f_acc = fmaf(hv, lf_bf(fp[j]), f_acc);
+            }
+        } else {
+            for (int ri = sub; ri < r; ri += 16) {
+                float hv = s_lat[ri];
+                g_acc = fmaf(hv, lf_bf(gw[ri]), g_acc);
+                f_acc = fmaf(hv, lf_bf(fw[ri]), f_acc);
+            }
+        }
+#pragma unroll
+        for (int mask = 8; mask > 0; mask >>= 1) {
+            g_acc += __shfl_xor_sync(0xffffffffu, g_acc, mask);
+            f_acc += __shfl_xor_sync(0xffffffffu, f_acc, mask);
+        }
+        if (sub == 0) {
+            s_mix[c] = (1.f - tanhf(f_acc)) * d_row[c] + tanhf(g_acc) * m_row[c];
+        }
+    }
+    __syncthreads();
+
+    float sq = 0.f;
+    if ((h & 3) == 0) {
+        const float4* x4 = (const float4*)s_mix;
+        int h4 = h >> 2;
+        for (int i = threadIdx.x; i < h4; i += blockDim.x) {
+            float4 v = x4[i];
+            sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (int c = threadIdx.x; c < h; c += blockDim.x) {
+            sq += s_mix[c] * s_mix[c];
+        }
+    }
+    float rstd = rsqrtf(ink2_block_sum(sq, s_red) / (float)h + a.norm_eps);
+    const bf16_t* w = a.norm_ws[mi];
+    bf16_t* dst = a.norm_outs[mi] + (int64_t)tok * h;
+    for (int c = threadIdx.x; c < h; c += blockDim.x) {
+        float y = s_mix[c] * rstd;
+        if (w) y *= lf_bf(__ldg(w + c));
+        dst[c] = lf_tobf(y);
+    }
+}
+
 // Prefill controller epilogue (`grid = [tokens, 1, 1], block = [256, 1, 1]`):
 // Reads `gain_f32 = a.ctrl_outs [tokens, hidden]`, `forget_f32 = a.ctrl_outs + tokens * hidden`,
 // `dest = a.dests[0]`, `msg = a.msgs[0]`, computes `mixed = (1 - tanh(forget)) * dest + tanh(gain) * msg`,
