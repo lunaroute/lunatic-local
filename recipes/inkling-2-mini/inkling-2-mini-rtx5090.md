@@ -1,6 +1,6 @@
 # Running Inkling 2 Mini on NVIDIA RTX 5090 (`lunatic-local`)
 
-Step-by-step recipe to run Thinking Machines' native **Inkling 2 Mini** checkpoint (`NVFP4` + `MXFP8` + `BF16` + 8-token `mtp.safetensors` DSpark speculative decoding) on a single **NVIDIA GeForce RTX 5090 (32 GB GDDR7, `sm_120a`)** at **~436–476 tok/s** decode, **~16,900 tok/s** `pp4096` prefill, and up to **512K context**.
+Step-by-step recipe to run Thinking Machines' native **Inkling 2 Mini** checkpoint (`NVFP4` + `MXFP8` + `BF16` + 8-token `mtp.safetensors` DSpark speculative decoding) on a single **NVIDIA GeForce RTX 5090 (32 GB GDDR7, `sm_120a`)** at **~459–502 tok/s** decode, **~18,580 tok/s** `pp4096` prefill, and up to **512K context**.
 
 ---
 
@@ -46,8 +46,8 @@ HF_HUB_ENABLE_HF_TRANSFER=1 hf download thinkingmachines/Inkling-2-Mini \
 
 `lunatic-local serve` exposes both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` on `127.0.0.1:<port>`. *(On multi-GPU machines, prefix with `CUDA_VISIBLE_DEVICES=0` to select the RTX 5090.)*
 
-### Standard Fast Mode (`32K` context — ~436–476 tok/s `tg128`, `21.5 GiB` VRAM)
-Out-of-the-box, `lunatic-local` quantizes attention input projections, LM head, and MTP projections to row-wise `FP8 E4M3` (keeping `W_o` in `BF16`), stores global KV in exact-scale `FP8 E4M3`, and switches global prefill attention past 16K keys to `sm_120a` `QMMA.SF.16832` FP8 Tensor Cores:
+### Standard Fast Mode (`32K` context — ~459–502 tok/s `tg128`, `21.5 GiB` VRAM)
+Out-of-the-box, `lunatic-local` pre-swizzles MoE weights/scales into warp-coalesced MMA tiles, quantizes attention input projections, LM head, and MTP projections to row-wise `FP8 E4M3` (keeping `W_o` in `BF16`), stores global KV in exact-scale `FP8 E4M3`, and switches global prefill attention past 16K keys to 64-key `sm_120a` `QMMA.SF.16832` FP8 Tensor Cores:
 ```bash
 ./lunatic-local serve ./models/Inkling-2-Mini --port 8080 --ctx 32768
 ```
@@ -57,7 +57,7 @@ Out-of-the-box, `lunatic-local` quantizes attention input projections, LM head, 
 ./lunatic-local serve ./models/Inkling-2-Mini --bf16 --kv-bf16 --port 8080 --ctx 32768
 ```
 
-### 512K Long-Context Mode (`524,288` tokens — 5,763 tok/s prefill, `28.81 GiB` VRAM)
+### 512K Long-Context Mode (`524,288` tokens — 6,280 tok/s prefill, 126 tok/s decode, `28.81 GiB` VRAM)
 ```bash
 ./lunatic-local serve ./models/Inkling-2-Mini --port 8080 --ctx 524288
 ```
@@ -91,7 +91,7 @@ curl -sN http://127.0.0.1:8080/v1/messages \
   }'
 ```
 
-> **Note:** `temperature: 0.0` runs the 8-token CUDA-graphed DSpark speculative pipeline (~436–476 tok/s at 32K). `temperature > 0` falls back to standard sampled decoding (~157 tok/s).
+> **Note:** `temperature: 0.0` runs the 8-token CUDA-graphed DSpark speculative pipeline (~459–502 tok/s at 32K, ~126 tok/s at 507K). `temperature > 0` falls back to standard sampled decoding (~159 tok/s).
 
 ---
 
@@ -103,10 +103,10 @@ The release archive also includes `perf_inkling` for offline throughput, perplex
 # 8-token DSpark decode throughput (128 tokens)
 ./perf_inkling --model ./models/Inkling-2-Mini --iters 128
 
-# 4096-token prefill throughput (~16,900 tok/s on RTX 5090)
+# 4096-token prefill throughput (~18,580 tok/s on RTX 5090)
 ./perf_inkling --model ./models/Inkling-2-Mini --pp 4096
 
-# 128K prefill (~11,750 tok/s) & 512K Needle-in-a-Haystack retrieval (90s prefill, 28.8 GiB VRAM)
+# 128K prefill (~12,826 tok/s) & 512K Needle-in-a-Haystack retrieval (82.8s prefill, 28.8 GiB VRAM)
 ./perf_inkling --model ./models/Inkling-2-Mini --ctx 135168 --pp 131072
 ./perf_inkling --model ./models/Inkling-2-Mini --ctx 524288 --niah 520000
 ```

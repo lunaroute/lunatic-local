@@ -1515,9 +1515,6 @@ impl InklingCuda {
                     };
                     self.launch("ink2_ctrl_apply_gates_rmsnorm", [n_rows as u32, 1, 1], [256, 1, 1], &mut ap)?;
                 }
-            } else if h <= 4096 {
-                self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 3], [256, 1, 1], &mut cba)?;
-                self.launch("ink2_ctrl_up_rmsnorm_batched", [n_rows as u32, 1, 3], [256, 1, 1], &mut cba)?;
             } else {
                 self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 3], [256, 1, 1], &mut cba)?;
                 self.launch("ink2_ctrl_up_batched", [n_rows as u32, (h as u32).div_ceil(16), 3], [256, 1, 1], &mut cba)?;
@@ -1749,17 +1746,21 @@ impl InklingCuda {
             self.launch("ink2_gqa_rel_sink_fwd", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [if fast_gqa { 256 } else { 128 }, 1, 1], &mut gqa)?;
         }
 
-        crate::weights::launch_bf16_linear(
-            &self.blas,
-            &self.kernels,
-            &self.stream,
-            self.scratch.d_gqa_out.ptr(),
-            lw.wo.ptr(),
-            self.scratch.d_attn_proj.ptr(),
-            n_rows,
-            h,
-            q_dim,
-        )?;
+        if env_flag("INK_FAST_WO") {
+            crate::weights::launch_bf16_linear(
+                &self.blas,
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_gqa_out.ptr(),
+                lw.wo.ptr(),
+                self.scratch.d_attn_proj.ptr(),
+                n_rows,
+                h,
+                q_dim,
+            )?;
+        } else {
+            self.blas.gemm_bf16_to_bf16(self.scratch.d_gqa_out.ptr(), lw.wo.ptr(), self.scratch.d_attn_proj.ptr(), n_rows, h, q_dim)?;
+        }
 
         let mut as2d = Ink2Sconv2dArgs {
             x: self.scratch.d_attn_proj.ptr(),
@@ -1855,9 +1856,6 @@ impl InklingCuda {
                 self.blas.gemm_bf16_to_f32(self.scratch.d_ctrl_lat.ptr(), cbm.gain_ws[0], self.scratch.d_ctrl_out_f32.ptr(), n_rows, h, lc.gate_rank)?;
                 self.blas.gemm_bf16_to_f32(self.scratch.d_ctrl_lat.ptr(), cbm.forget_ws[0], self.scratch.d_ctrl_out_f32.ptr() + gf_bytes, n_rows, h, lc.gate_rank)?;
                 self.launch("ink2_ctrl_apply_gates_rmsnorm", [n_rows as u32, 1, 1], [256, 1, 1], &mut cbm)?;
-            } else if h <= 4096 {
-                self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 1], [256, 1, 1], &mut cbm)?;
-                self.launch("ink2_ctrl_up_rmsnorm_batched", [n_rows as u32, 1, 1], [256, 1, 1], &mut cbm)?;
             } else {
                 self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 1], [256, 1, 1], &mut cbm)?;
                 self.launch("ink2_ctrl_up_batched", [n_rows as u32, (h as u32).div_ceil(16), 1], [256, 1, 1], &mut cbm)?;
