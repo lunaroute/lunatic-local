@@ -1730,7 +1730,17 @@ impl InklingCuda {
             self.launch("ink2_gqa_rel_sink_fwd", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [if fast_gqa { 256 } else { 128 }, 1, 1], &mut gqa)?;
         }
 
-        self.blas.gemm_bf16_to_bf16(self.scratch.d_gqa_out.ptr(), lw.wo.ptr(), self.scratch.d_attn_proj.ptr(), n_rows, h, q_dim)?;
+        crate::weights::launch_bf16_linear(
+            &self.blas,
+            &self.kernels,
+            &self.stream,
+            self.scratch.d_gqa_out.ptr(),
+            lw.wo.ptr(),
+            self.scratch.d_attn_proj.ptr(),
+            n_rows,
+            h,
+            q_dim,
+        )?;
 
         let mut as2d = Ink2Sconv2dArgs {
             x: self.scratch.d_attn_proj.ptr(),

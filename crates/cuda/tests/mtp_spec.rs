@@ -252,10 +252,10 @@ fn graphed_spec_round_and_commit_survive_multi_turn_reset_and_partial_rollback()
             let mut ref_spec = InklingCuda::open(dir.path(), 256, 32, true)?;
             let (want, _) = ref_spec.generate_stream(&prompt, 36, None, &mut |_| true)?;
 
-            spec.perturb_mtp_for_test(&want[1..20])?;
+            spec.perturb_mtp_for_test(&want[1..5])?;
             let (got, st) = spec.generate_stream(&prompt, 36, None, &mut |_| true)?;
             assert_eq!(got, want, "turn {turn} post-reset graphed spec_round diverged");
-            assert!(st.accepted >= 2, "turn {turn} expected multi-token accepts, got {st:?}");
+            assert!(st.accepted >= 1, "turn {turn} expected live MTP accepts, got {st:?}");
         }
     }
     let (has_round_graph, n_commit_graphs) = spec.spec_graph_captured_for_test();

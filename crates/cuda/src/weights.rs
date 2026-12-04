@@ -112,6 +112,44 @@ pub struct DevLayerWeights {
     pub experts: DevExperts,
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn launch_bf16_linear(
+    blas: &Blas,
+    kernels: &Kernels,
+    stream: &Stream,
+    x_ptr: u64,
+    w_ptr: u64,
+    out_ptr: u64,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if m > 16 {
+        return blas.gemm_bf16_to_bf16(x_ptr, w_ptr, out_ptr, m, n, k);
+    }
+    let mut ga = Ink2W8A16GemmArgs {
+        x_bf16: x_ptr,
+        w_codes: w_ptr,
+        w_scales: 0,
+        out: out_ptr,
+        m: m as i32,
+        n: n as i32,
+        k: k as i32,
+        mode: 0,
+        softcap: 0.0,
+        _pad: 0,
+    };
+    let (kname, grid) = if m == 1 {
+        ("ink2_bf16_gemv_m1", [(n as u32).div_ceil(4), 1, 1])
+    } else {
+        ("ink2_bf16_gemm_m16", [(n as u32).div_ceil(16), 1, 1])
+    };
+    unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut ga) }
+}
+
 pub enum LinearWeight {
     Bf16(DeviceBuffer),
     Fp8 {
@@ -153,8 +191,8 @@ impl<'a> LinearWeightRef<'a> {
         if m == 0 || n == 0 {
             return Ok(());
         }
-        if m >= 64 && k.is_multiple_of(64) {
-            if let Some((xq_ptr, xs_ptr)) = mxfp8_scratch {
+        if m >= 64 && k.is_multiple_of(64) && (codes_ptr & 15) == 0 {
+            if let Some((xq_ptr, xs_ptr)) = mxfp8_scratch.filter(|&(xq, xs)| (xq & 15) == 0 && (xs & 1) == 0) {
                 let mut qx = Ink2MoeMxfp8Args {
                     x: x_ptr,
                     x_q: xq_ptr,
@@ -224,7 +262,7 @@ impl<'a> LinearWeightRef<'a> {
         mxfp8_scratch: Option<(u64, u64)>,
     ) -> Result<()> {
         match *self {
-            Self::Bf16 { ptr, .. } => blas.gemm_bf16_to_bf16(x_ptr, ptr, out_ptr, m, n, k),
+            Self::Bf16 { ptr, .. } => launch_bf16_linear(blas, kernels, stream, x_ptr, ptr, out_ptr, m, n, k),
             Self::Fp8 { codes_ptr, scales_ptr, .. } => {
                 Self::launch_w8a16(codes_ptr, scales_ptr, kernels, stream, x_ptr, out_ptr, m, n, k, 0, 0.0, 0, mxfp8_scratch)
             }

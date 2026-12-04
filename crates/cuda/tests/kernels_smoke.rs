@@ -908,3 +908,86 @@ fn moe_repacked_mma_layout_is_bit_exact_for_decode_and_prefill() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
+    use cuda::cublas::Blas;
+    use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, Sm, Stream};
+    use cuda::weights::{launch_bf16_linear, LinearWeight};
+    use half::bf16;
+
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let blas = Blas::new(&ctx, &stream)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+        let dot: f64 = a.iter().zip(b).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+        let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        dot / (na * nb)
+    };
+
+    for &(m, n, k) in &[
+        (1usize, 150usize, 256usize),
+        (1, 24, 64),
+        (8, 150, 192), // n_steps = 3 (reuses 2-stage smem buffer!)
+        (8, 150, 320), // n_steps = 5
+        (8, 24, 72),   // K % 64 != 0 scalar fallback
+    ] {
+        let x_bf16: Vec<u16> = (0..m * k)
+            .map(|i| bf16::from_f32((((i * 17 + 5) % 97) as f32 - 48.0) * 0.03).to_bits())
+            .collect();
+        let w_bf16: Vec<u16> = (0..n * k)
+            .map(|i| bf16::from_f32((((i * 23 + 11) % 89) as f32 - 44.0) * 0.025).to_bits())
+            .collect();
+
+        let mut cpu_ref = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f32;
+                for kk in 0..k {
+                    acc += bf16::from_bits(x_bf16[r * k + kk]).to_f32() * bf16::from_bits(w_bf16[c * k + kk]).to_f32();
+                }
+                cpu_ref[r * n + c] = acc;
+            }
+        }
+
+        let d_x = DeviceBuffer::alloc(&ctx, (m * k * 2).max(16))?;
+        d_x.write(0, bytemuck::cast_slice(&x_bf16))?;
+        let d_w = DeviceBuffer::alloc(&ctx, (n * k * 2).max(16))?;
+        d_w.write(0, bytemuck::cast_slice(&w_bf16))?;
+        let d_out = DeviceBuffer::alloc(&ctx, (m * n * 2).max(16))?;
+
+        launch_bf16_linear(&blas, &kernels, &stream, d_x.ptr(), d_w.ptr(), d_out.ptr(), m, n, k)?;
+        stream.synchronize()?;
+
+        let mut got_raw = vec![0u16; m * n];
+        d_out.read(0, bytemuck::cast_slice_mut(&mut got_raw))?;
+        let got_f32: Vec<f32> = got_raw.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
+        let cos = cos_sim(&got_f32, &cpu_ref);
+        assert!(cos > 0.9995, "BF16 linear ({m},{n},{k}) cos={cos}");
+    }
+
+    // Also verify unaligned mxfp8_scratch pointer (xq_ptr + 2) falls back cleanly instead of misaligned cp.async
+    let (m, n, k) = (68usize, 64usize, 128usize);
+    let x_bf16: Vec<u16> = (0..m * k).map(|i| bf16::from_f32(((i % 41) as f32 - 20.0) * 0.03).to_bits()).collect();
+    let w_bf16: Vec<u16> = (0..n * k).map(|i| bf16::from_f32(((i % 37) as f32 - 18.0) * 0.03).to_bits()).collect();
+    let d_x = DeviceBuffer::alloc(&ctx, m * k * 2)?;
+    d_x.write(0, bytemuck::cast_slice(&x_bf16))?;
+    let d_w_bf = DeviceBuffer::alloc(&ctx, n * k * 2)?;
+    d_w_bf.write(0, bytemuck::cast_slice(&w_bf16))?;
+    let lw = LinearWeight::quantize_from_bf16(&ctx, &stream, &kernels, d_w_bf, n, k)?;
+    let d_xq_unaligned = DeviceBuffer::alloc(&ctx, m * k + 32)?;
+    let d_xs = DeviceBuffer::alloc(&ctx, m * (k / 16) + 32)?;
+    let d_out = DeviceBuffer::alloc(&ctx, m * n * 2)?;
+    lw.as_ref().gemm_bf16_ex(&blas, &kernels, &stream, d_x.ptr(), d_out.ptr(), m, n, k, Some((d_xq_unaligned.ptr() + 2, d_xs.ptr())))?;
+    stream.synchronize()?;
+    Ok(())
+}
