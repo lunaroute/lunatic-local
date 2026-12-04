@@ -2,7 +2,7 @@
 
 use crate::config::{ExpertPrecision, Inkling2Config, Inkling2QuantConfig};
 use crate::cublas::Blas;
-use crate::params::{Ink2Fp8QuantArgs, Ink2W8A16GemmArgs};
+use crate::params::{Ink2Fp8QuantArgs, Ink2Fp8TcGemmArgs, Ink2MoeMxfp8Args, Ink2W8A16GemmArgs};
 use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use crate::safetensors::{Dtype, Safetensors};
 use anyhow::Result;
@@ -118,9 +118,40 @@ impl<'a> LinearWeightRef<'a> {
         mode: i32,
         softcap: f32,
         unpadded_n: i32,
+        mxfp8_scratch: Option<(u64, u64)>,
     ) -> Result<()> {
         if m == 0 || n == 0 {
             return Ok(());
+        }
+        if m >= 64 && k.is_multiple_of(64) {
+            if let Some((xq_ptr, xs_ptr)) = mxfp8_scratch {
+                let mut qx = Ink2MoeMxfp8Args {
+                    x: x_ptr,
+                    x_q: xq_ptr,
+                    x_scale: xs_ptr,
+                    tokens: m as i32,
+                    hidden: k as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    kernels.launch("ink2_mxfp8_quant_x", &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], stream), &mut qx)?;
+                }
+                let mut tc = Ink2Fp8TcGemmArgs {
+                    x_q: xq_ptr,
+                    x_scale: xs_ptr,
+                    w_codes: codes_ptr,
+                    w_scales: scales_ptr,
+                    out: out_ptr,
+                    m: m as i32,
+                    n: n as i32,
+                    k: k as i32,
+                    mode,
+                    softcap,
+                    unpadded_n,
+                };
+                let grid = [(n as u32).div_ceil(128), (m as u32).div_ceil(128), 1];
+                return unsafe { kernels.launch("ink2_fp8_tc_gemm_128x128", &LaunchConfig::new(grid, [256, 1, 1], stream), &mut tc) };
+            }
         }
         let mut ga = Ink2W8A16GemmArgs {
             x_bf16: x_ptr,
@@ -134,7 +165,9 @@ impl<'a> LinearWeightRef<'a> {
             softcap,
             _pad: unpadded_n,
         };
-        let (kname, grid) = if m <= 16 {
+        let (kname, grid) = if m == 1 {
+            ("ink2_w8a16_gemv_m1", [(n as u32).div_ceil(4), 1, 1])
+        } else if m <= 16 {
             ("ink2_w8a16_gemm_m16", [(n as u32).div_ceil(16), 1, 1])
         } else {
             ("ink2_w8a16_gemm_m64", [(n as u32).div_ceil(64), (m as u32).div_ceil(64), 1])
@@ -144,9 +177,27 @@ impl<'a> LinearWeightRef<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_bf16(&self, blas: &Blas, kernels: &Kernels, stream: &Stream, x_ptr: u64, out_ptr: u64, m: usize, n: usize, k: usize) -> Result<()> {
+        self.gemm_bf16_ex(blas, kernels, stream, x_ptr, out_ptr, m, n, k, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_ex(
+        &self,
+        blas: &Blas,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        mxfp8_scratch: Option<(u64, u64)>,
+    ) -> Result<()> {
         match *self {
             Self::Bf16 { ptr, .. } => blas.gemm_bf16_to_bf16(x_ptr, ptr, out_ptr, m, n, k),
-            Self::Fp8 { codes_ptr, scales_ptr, .. } => Self::launch_w8a16(codes_ptr, scales_ptr, kernels, stream, x_ptr, out_ptr, m, n, k, 0, 0.0, 0),
+            Self::Fp8 { codes_ptr, scales_ptr, .. } => {
+                Self::launch_w8a16(codes_ptr, scales_ptr, kernels, stream, x_ptr, out_ptr, m, n, k, 0, 0.0, 0, mxfp8_scratch)
+            }
         }
     }
 
@@ -154,7 +205,9 @@ impl<'a> LinearWeightRef<'a> {
     pub fn gemm_f32(&self, blas: &Blas, kernels: &Kernels, stream: &Stream, x_ptr: u64, out_ptr: u64, m: usize, n: usize, k: usize) -> Result<()> {
         match *self {
             Self::Bf16 { ptr, .. } => blas.gemm_bf16_to_f32(x_ptr, ptr, out_ptr, m, n, k),
-            Self::Fp8 { codes_ptr, scales_ptr, .. } => Self::launch_w8a16(codes_ptr, scales_ptr, kernels, stream, x_ptr, out_ptr, m, n, k, 1, 0.0, 0),
+            Self::Fp8 { codes_ptr, scales_ptr, .. } => {
+                Self::launch_w8a16(codes_ptr, scales_ptr, kernels, stream, x_ptr, out_ptr, m, n, k, 1, 0.0, 0, None)
+            }
         }
     }
 
@@ -172,13 +225,45 @@ impl<'a> LinearWeightRef<'a> {
         softcap: f32,
         unpadded_n: usize,
     ) -> Result<bool> {
+        self.gemm_softcap_f32_ex(blas, kernels, stream, x_ptr, out_ptr, m, n, k, softcap, unpadded_n, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_softcap_f32_ex(
+        &self,
+        blas: &Blas,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        softcap: f32,
+        unpadded_n: usize,
+        mxfp8_scratch: Option<(u64, u64)>,
+    ) -> Result<bool> {
         match *self {
             Self::Bf16 { ptr, .. } => {
                 blas.gemm_bf16_to_f32(x_ptr, ptr, out_ptr, m, n, k)?;
                 Ok(false)
             }
             Self::Fp8 { codes_ptr, scales_ptr, .. } => {
-                Self::launch_w8a16(codes_ptr, scales_ptr, kernels, stream, x_ptr, out_ptr, m, n, k, 2, softcap, unpadded_n as i32)?;
+                Self::launch_w8a16(
+                    codes_ptr,
+                    scales_ptr,
+                    kernels,
+                    stream,
+                    x_ptr,
+                    out_ptr,
+                    m,
+                    n,
+                    k,
+                    2,
+                    softcap,
+                    unpadded_n as i32,
+                    mxfp8_scratch,
+                )?;
                 Ok(true)
             }
         }

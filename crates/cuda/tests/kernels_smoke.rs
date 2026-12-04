@@ -302,3 +302,131 @@ fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()>
 
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
+    use cuda::cublas::Blas;
+    use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, Sm, Stream};
+    use cuda::weights::LinearWeight;
+    use half::bf16;
+
+    let mut all_names = std::collections::HashSet::new();
+    for &(_, bytes) in cuda::CUBINS {
+        all_names.extend(cuda::runtime::cubin_kernel_names(bytes)?);
+    }
+    for req in ["ink2_w8a16_gemv_m1", "ink2_w8a16_gemm_m16", "ink2_fp8_tc_gemm_128x128"] {
+        assert!(all_names.contains(req), "sm_120a cubins missing {req}");
+    }
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let blas = Blas::new(&ctx, &stream)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+        let dot: f64 = a.iter().zip(b).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+        let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        dot / (na * nb)
+    };
+
+    for &(m, n, k) in &[(1usize, 150usize, 256usize), (1, 24, 64), (7, 150, 192), (8, 150, 256), (69, 150, 192)] {
+        let x_f32: Vec<f32> = (0..m * k).map(|i| (((i * 13 + 7) % 97) as f32 - 48.0) * 0.03).collect();
+        let w_f32: Vec<f32> = (0..n * k).map(|i| (((i * 19 + 3) % 89) as f32 - 44.0) * 0.025).collect();
+        let x_bf16: Vec<u16> = x_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        let w_bf16: Vec<u16> = w_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+
+        let mut cpu_ref = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f32;
+                for kk in 0..k {
+                    acc += bf16::from_bits(x_bf16[r * k + kk]).to_f32() * bf16::from_bits(w_bf16[c * k + kk]).to_f32();
+                }
+                cpu_ref[r * n + c] = acc;
+            }
+        }
+
+        let d_x = DeviceBuffer::alloc(&ctx, (m * k * 2).max(16))?;
+        d_x.write(0, bytemuck::cast_slice(&x_bf16))?;
+        let d_w_bf16 = DeviceBuffer::alloc(&ctx, (n * k * 2).max(16))?;
+        d_w_bf16.write(0, bytemuck::cast_slice(&w_bf16))?;
+        let lw_fp8 = LinearWeight::quantize_from_bf16(&ctx, &stream, &kernels, d_w_bf16, n, k)?;
+
+        let d_xq = DeviceBuffer::alloc(&ctx, (m * k).max(64))?;
+        let d_xs = DeviceBuffer::alloc(&ctx, (m * (k / 16).max(4)).max(64))?;
+
+        // mode 0: BF16 output
+        let d_out_bf = DeviceBuffer::alloc(&ctx, (m * n * 2).max(16))?;
+        lw_fp8.as_ref().gemm_bf16_ex(
+            &blas,
+            &kernels,
+            &stream,
+            d_x.ptr(),
+            d_out_bf.ptr(),
+            m,
+            n,
+            k,
+            Some((d_xq.ptr(), d_xs.ptr())),
+        )?;
+        stream.synchronize()?;
+        let mut got_bf_raw = vec![0u16; m * n];
+        d_out_bf.read(0, bytemuck::cast_slice_mut(&mut got_bf_raw))?;
+        let got_bf: Vec<f32> = got_bf_raw.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
+        let cos0 = cos_sim(&got_bf, &cpu_ref);
+        assert!(cos0 > 0.998, "mode=0 ({m},{n},{k}) cos={cos0}");
+
+        // mode 1: F32 output
+        let d_out_f32 = DeviceBuffer::alloc(&ctx, (m * n * 4).max(16))?;
+        lw_fp8.as_ref().gemm_f32(&blas, &kernels, &stream, d_x.ptr(), d_out_f32.ptr(), m, n, k)?;
+        stream.synchronize()?;
+        let mut got_f32 = vec![0.0f32; m * n];
+        d_out_f32.read(0, bytemuck::cast_slice_mut(&mut got_f32))?;
+        let cos1 = cos_sim(&got_f32, &cpu_ref);
+        assert!(cos1 > 0.998, "mode=1 ({m},{n},{k}) cos={cos1}");
+
+        // mode 2: softcap + unpadded_n tail -INFINITY
+        if n >= 150 {
+            let unpad = 140usize;
+            let softcap = 30.0f32;
+            d_out_f32.zero()?;
+            let fused = lw_fp8.as_ref().gemm_softcap_f32_ex(
+                &blas,
+                &kernels,
+                &stream,
+                d_x.ptr(),
+                d_out_f32.ptr(),
+                m,
+                n,
+                k,
+                softcap,
+                unpad,
+                Some((d_xq.ptr(), d_xs.ptr())),
+            )?;
+            assert!(fused);
+            stream.synchronize()?;
+            d_out_f32.read(0, bytemuck::cast_slice_mut(&mut got_f32))?;
+            for r in 0..m {
+                for c in unpad..n {
+                    assert_eq!(got_f32[r * n + c], f32::NEG_INFINITY, "row {r} col {c} must be -INF");
+                }
+            }
+            let want_sc: Vec<f32> = (0..m)
+                .flat_map(|r| (0..unpad).map({
+                    let cref = &cpu_ref;
+                    move |c| softcap * (cref[r * n + c] / softcap).tanh()
+                }))
+                .collect();
+            let got_sc: Vec<f32> = (0..m).flat_map(|r| got_f32[r * n..r * n + unpad].iter().copied()).collect();
+            let cos2 = cos_sim(&got_sc, &want_sc);
+            assert!(cos2 > 0.998, "mode=2 ({m},{n},{k}) cos={cos2}");
+        }
+    }
+    Ok(())
+}

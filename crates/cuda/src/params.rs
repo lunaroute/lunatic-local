@@ -830,5 +830,23 @@ impl_kargs!(
     Ink2MtpFoldFp8Args,
     Ink2Fp8QuantArgs,
     Ink2W8A16GemmArgs,
+    Ink2Fp8TcGemmArgs,
     Ink2VocabRedArgs,
 );
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2Fp8TcGemmArgs {
+    pub x_q: DPtr,
+    pub x_scale: DPtr,
+    pub w_codes: DPtr,
+    pub w_scales: DPtr,
+    pub out: DPtr,
+    pub m: i32,
+    pub n: i32,
+    pub k: i32,
+    pub mode: i32,
+    pub softcap: f32,
+    pub unpadded_n: i32,
+}
+const _: () = assert!(std::mem::size_of::<Ink2Fp8TcGemmArgs>() == 64);

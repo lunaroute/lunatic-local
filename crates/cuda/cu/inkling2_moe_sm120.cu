@@ -144,61 +144,7 @@ LF_DEV void ink2_mma_nvfp4_m16n8k64(
 #endif
 }
 
-// SM120 hardware `QMMA.SF.16832` (`m16n8k32` E4M3 × E4M3 + UE8M0 1X scales) with portable fallback.
-LF_DEV void ink2_mma_mxfp8_m16n8k32(
-    float (&d)[4],
-    const uint32_t (&ra)[4],
-    const uint32_t (&rb)[2],
-    uint32_t sfa,
-    uint32_t sfb
-) {
-#if LF_ARCH >= 1200
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X."
-        "f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
-        "{%0, %1, %2, %3}, {%10}, {0, 0}, {%11}, {0, 0};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(ra[0]), "r"(ra[1]), "r"(ra[2]), "r"(ra[3]),
-          "r"(rb[0]), "r"(rb[1]),
-          "r"(sfa), "r"(sfb)
-    );
-#else
-    int lane = threadIdx.x & 31;
-    int t0 = lane & 3;
-    int g = lane >> 2;
-    uint32_t sfa_m0 = __shfl_sync(0xffffffffu, sfa, g << 2) & 0xFFu;
-    uint32_t sfa_m1 = __shfl_sync(0xffffffffu, sfa, (g << 2) | 1) & 0xFFu;
-    float sa0 = lf_e8m0_value((uint8_t)sfa_m0);
-    float sa1 = lf_e8m0_value((uint8_t)sfa_m1);
-
-    for (int col_off = 0; col_off < 2; ++col_off) {
-        int n = 2 * t0 + col_off;
-        int src_lane_base = n << 2;
-        uint32_t sfb_n = __shfl_sync(0xffffffffu, sfb, src_lane_base) & 0xFFu;
-        float sb = lf_e8m0_value((uint8_t)sfb_n);
-        float blk0 = 0.f, blk1 = 0.f;
-        bool b_all_zero = (sfb_n == 0);
-        for (int v2 = 0; v2 < 2; ++v2) {
-            for (int kt = 0; kt < 4; ++kt) {
-                uint32_t a_w0 = __shfl_sync(0xffffffffu, v2 == 0 ? ra[0] : ra[2], (g << 2) | kt);
-                uint32_t a_w1 = __shfl_sync(0xffffffffu, v2 == 0 ? ra[1] : ra[3], (g << 2) | kt);
-                uint32_t b_w  = __shfl_sync(0xffffffffu, v2 == 0 ? rb[0] : rb[1], src_lane_base | kt);
-                if ((b_w & 0x7f7f7f7fu) != 0) b_all_zero = false;
-                for (int byte_i = 0; byte_i < 4; ++byte_i) {
-                    float bv = lf_e4m3_to_f32((b_w >> (8 * byte_i)) & 0xFFu);
-                    blk0 += lf_e4m3_to_f32((a_w0 >> (8 * byte_i)) & 0xFFu) * bv;
-                    blk1 += lf_e4m3_to_f32((a_w1 >> (8 * byte_i)) & 0xFFu) * bv;
-                }
-            }
-        }
-        if (!b_all_zero) {
-            d[col_off] += blk0 * sa0 * sb;
-            d[2 + col_off] += blk1 * sa1 * sb;
-        }
-    }
-#endif
-}
+// ink2_mma_mxfp8_m16n8k32 is defined in inkling2_common.cuh.
 
 LF_KERNEL(ink2_route_topk8, Ink2RouteArgs) {
     int tok = blockIdx.x;

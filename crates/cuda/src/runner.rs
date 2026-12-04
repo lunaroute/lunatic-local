@@ -1258,7 +1258,8 @@ impl InklingCuda {
 
             if tail_logits > 0 {
                 let unembed_in = final_dst + ((norm_rows - tail_logits) * h * 2) as u64;
-                let fused_softcap = self.weights.unembed_w.gemm_softcap_f32(
+                let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
+                let fused_softcap = self.weights.unembed_w.as_ref().gemm_softcap_f32_ex(
                     &self.blas,
                     &self.kernels,
                     &self.stream,
@@ -1269,6 +1270,7 @@ impl InklingCuda {
                     h,
                     t_cfg.final_logit_softcapping,
                     t_cfg.unpadded_vocab_size,
+                    mx_scr,
                 )?;
                 if !fused_softcap {
                     let total_logits = (tail_logits * t_cfg.vocab_size) as u32;
@@ -1482,12 +1484,13 @@ impl InklingCuda {
 
         let k_src_ptr = if same_qkv_src { self.scratch.d_q_src.ptr() } else { self.scratch.d_k_src.ptr() };
         let v_src_ptr = if same_qkv_src { self.scratch.d_q_src.ptr() } else { self.scratch.d_v_src.ptr() };
+        let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
         if same_qkv_src {
-            lw.q_all_pack.gemm_bf16(&self.blas, &self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h)?;
+            lw.q_all_pack.as_ref().gemm_bf16_ex(&self.blas, &self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h, mx_scr)?;
         } else {
-            lw.q_all_pack.gemm_bf16(&self.blas, &self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h)?;
-            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16(&self.blas, &self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h)?;
-            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16(&self.blas, &self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h)?;
+            lw.q_all_pack.as_ref().gemm_bf16_ex(&self.blas, &self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h, mx_scr)?;
+            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16_ex(&self.blas, &self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
+            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16_ex(&self.blas, &self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
         }
 
         let vslot = &self.slot.visits[visit];
