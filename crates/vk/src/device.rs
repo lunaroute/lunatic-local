@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::sync::Mutex;
 
-pub(crate) type PipeKey = (u64, usize, u32, u32, Vec<(u32, u32)>);
+pub(crate) type PipeKey = (u64, usize, u32, u32, Option<u32>, Vec<(u32, u32)>);
 
 pub struct Gpu {
     pub entry: ash::Entry,
@@ -18,6 +18,16 @@ pub struct Gpu {
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub subgroup: (u32, u32, u32),
+    pub has_ssc: bool,
+    pub required_subgroup_size: Option<u32>,
+    pub compute_full_subgroups: bool,
+    /// True when VK_KHR_cooperative_matrix supports 16x16x16 F16xF16+F32->F32 at Subgroup scope.
+    pub coop_mat_f16: bool,
+    /// True on AMD RDNA 3 / 3.5 GPUs when VK_KHR_cooperative_matrix supports 16x16x16 S8xS8+S32->S32 (Wave32).
+    pub coop_mat_i8_rdna3: bool,
+    /// True when VK_EXT_shader_atomic_float supports shaderBufferFloat32AtomicAdd.
+    pub atomic_f32_add: bool,
+    pub max_mem_alloc_size: u64,
     /// total bytes requested through alloc() — the footprint we own
     pub allocated: std::sync::atomic::AtomicU64,
     /// shared compiled compute pipelines (1 per unique shader+spec instead of 1 per tensor!)
@@ -64,24 +74,173 @@ impl Gpu {
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut ssc);
                 instance.get_physical_device_properties2(physical, &mut p2);
             }
+            let mut m3 = vk::PhysicalDeviceMaintenance3Properties::default();
+            {
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m3);
+                instance.get_physical_device_properties2(physical, &mut p2);
+            }
             let subgroup = (sub.subgroup_size, ssc.min_subgroup_size, ssc.max_subgroup_size);
 
+            let exts = instance.enumerate_device_extension_properties(physical)?;
+            let has_ext = |target: &CStr| {
+                exts.iter().any(|e| {
+                    CStr::from_ptr(e.extension_name.as_ptr()) == target
+                })
+            };
+            let has_coop_ext = has_ext(ash::khr::cooperative_matrix::NAME);
+            let has_atomic_f32_ext = has_ext(ash::ext::shader_atomic_float::NAME);
+
+            let mut v11_avail = vk::PhysicalDeviceVulkan11Features::default();
+            let mut v12_avail = vk::PhysicalDeviceVulkan12Features::default();
+            let mut v13_avail = vk::PhysicalDeviceVulkan13Features::default();
+            let mut cm_avail = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+            let mut af_avail = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
+            if props.api_version >= vk::API_VERSION_1_3 {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut v11_avail)
+                    .push_next(&mut v12_avail)
+                    .push_next(&mut v13_avail);
+                if has_coop_ext {
+                    f2 = f2.push_next(&mut cm_avail);
+                }
+                if has_atomic_f32_ext {
+                    f2 = f2.push_next(&mut af_avail);
+                }
+                instance.get_physical_device_features2(physical, &mut f2);
+            }
+            let atomic_f32_add = has_atomic_f32_ext
+                && af_avail.shader_buffer_float32_atomic_add == vk::TRUE
+                && std::env::var("LUNATIC_ATOMIC_F32").ok().as_deref() != Some("0");
+            let has_ssc = v13_avail.subgroup_size_control == vk::TRUE
+                && ssc.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+            let has_full_sg = has_ssc && v13_avail.compute_full_subgroups == vk::TRUE;
+            let has_f16 = v12_avail.shader_float16 == vk::TRUE
+                && v11_avail.storage_buffer16_bit_access == vk::TRUE
+                && v12_avail.vulkan_memory_model == vk::TRUE
+                && v12_avail.vulkan_memory_model_device_scope == vk::TRUE;
+            let has_i8 = v12_avail.shader_int8 == vk::TRUE
+                && v12_avail.storage_buffer8_bit_access == vk::TRUE
+                && v12_avail.vulkan_memory_model == vk::TRUE
+                && v12_avail.vulkan_memory_model_device_scope == vk::TRUE;
+            let enable_coop = has_coop_ext
+                && (has_f16 || has_i8)
+                && cm_avail.cooperative_matrix == vk::TRUE
+                && std::env::var("LUNATIC_WMMA").ok().as_deref() != Some("0");
+
+            let (coop_mat_f16, coop_mat_i8_rdna3) = if enable_coop {
+                let cm_inst = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+                let cprops = cm_inst
+                    .get_physical_device_cooperative_matrix_properties(physical)
+                    .unwrap_or_default();
+                let f16_ok = has_f16
+                    && cprops.iter().any(|p| {
+                        p.m_size == 16
+                            && p.n_size == 16
+                            && p.k_size == 16
+                            && p.a_type == vk::ComponentTypeKHR::FLOAT16
+                            && p.b_type == vk::ComponentTypeKHR::FLOAT16
+                            && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                            && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                            && p.scope == vk::ScopeKHR::SUBGROUP
+                    });
+                let dev_name = cstr(&props.device_name);
+                let is_rdna4 = dev_name.contains("GFX12")
+                    || dev_name.contains("gfx12")
+                    || dev_name.contains("9070")
+                    || dev_name.contains("9060");
+                let i8_ok = has_i8
+                    && props.vendor_id == 0x1002
+                    && !is_rdna4
+                    && has_ssc
+                    && ssc.min_subgroup_size <= 32
+                    && cprops.iter().any(|p| {
+                        p.m_size == 16
+                            && p.n_size == 16
+                            && p.k_size == 16
+                            && p.a_type == vk::ComponentTypeKHR::SINT8
+                            && p.b_type == vk::ComponentTypeKHR::SINT8
+                            && p.c_type == vk::ComponentTypeKHR::SINT32
+                            && p.result_type == vk::ComponentTypeKHR::SINT32
+                            && p.scope == vk::ScopeKHR::SUBGROUP
+                    });
+                (f16_ok, i8_ok)
+            } else {
+                (false, false)
+            };
+
+            // Use driver native subgroup size by default (Wave64 on AMD RDNA 3/3.5 gives +8-15%
+            // higher throughput than forced Wave32, and all shaders use Wave64-safe 32-lane
+            // butterfly reductions). LUNATIC_VK_SUBGROUP_SIZE={32,64} overrides for A/B tuning.
+            let wanted_sg: Option<u32> = match std::env::var("LUNATIC_VK_SUBGROUP_SIZE").ok().as_deref() {
+                Some("0") | Some("auto") | None => None,
+                Some(v) => v.parse::<u32>().ok(),
+            };
+            let required_subgroup_size = wanted_sg.filter(|&sz| {
+                has_ssc && sz >= ssc.min_subgroup_size && sz <= ssc.max_subgroup_size && sz.is_power_of_two()
+            });
+
             let families = instance.get_physical_device_queue_family_properties(physical);
-            let queue_family = families
-                .iter()
-                .enumerate()
-                .position(|(_, f)| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            let prefer_ace = std::env::var("LUNATIC_VK_GFX_QUEUE").ok().as_deref() != Some("1");
+            let ace_family = if prefer_ace {
+                families.iter().enumerate().position(|(_, f)| {
+                    f.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                        && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                })
+            } else {
+                None
+            };
+            let queue_family = ace_family
+                .or_else(|| {
+                    families
+                        .iter()
+                        .enumerate()
+                        .position(|(_, f)| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                })
                 .ok_or_else(|| anyhow!("no compute queue"))? as u32;
 
             let priorities = [1.0f32];
             let queue_info = vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
                 .queue_priorities(&priorities);
-            let device = instance.create_device(
-                physical,
-                &vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&queue_info)),
-                None,
-            )?;
+            let mut enabled_exts: Vec<*const c_char> = Vec::new();
+            if coop_mat_f16 || coop_mat_i8_rdna3 {
+                enabled_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            }
+            if atomic_f32_add {
+                enabled_exts.push(ash::ext::shader_atomic_float::NAME.as_ptr());
+            }
+            let mut v11_enable = vk::PhysicalDeviceVulkan11Features::default()
+                .storage_buffer16_bit_access(v11_avail.storage_buffer16_bit_access == vk::TRUE);
+            let mut v12_enable = vk::PhysicalDeviceVulkan12Features::default()
+                .shader_float16(v12_avail.shader_float16 == vk::TRUE)
+                .shader_int8(v12_avail.shader_int8 == vk::TRUE)
+                .storage_buffer8_bit_access(v12_avail.storage_buffer8_bit_access == vk::TRUE)
+                .vulkan_memory_model(v12_avail.vulkan_memory_model == vk::TRUE)
+                .vulkan_memory_model_device_scope(v12_avail.vulkan_memory_model_device_scope == vk::TRUE);
+            let mut v13_enable = vk::PhysicalDeviceVulkan13Features::default()
+                .subgroup_size_control(has_ssc)
+                .compute_full_subgroups(has_full_sg)
+                .shader_integer_dot_product(v13_avail.shader_integer_dot_product == vk::TRUE);
+            let mut cm_enable = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default()
+                .cooperative_matrix(true);
+            let mut af_enable = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
+                .shader_buffer_float32_atomic_add(true);
+            let mut dev_info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(std::slice::from_ref(&queue_info))
+                .enabled_extension_names(&enabled_exts);
+            if props.api_version >= vk::API_VERSION_1_3 {
+                dev_info = dev_info
+                    .push_next(&mut v11_enable)
+                    .push_next(&mut v12_enable)
+                    .push_next(&mut v13_enable);
+                if coop_mat_f16 || coop_mat_i8_rdna3 {
+                    dev_info = dev_info.push_next(&mut cm_enable);
+                }
+                if atomic_f32_add {
+                    dev_info = dev_info.push_next(&mut af_enable);
+                }
+            }
+            let device = instance.create_device(physical, &dev_info, None)?;
             let queue = device.get_device_queue(queue_family, 0);
 
             let cmd_pool = device.create_command_pool(
@@ -102,6 +261,13 @@ impl Gpu {
                 props,
                 mem_props,
                 subgroup,
+                has_ssc,
+                required_subgroup_size,
+                compute_full_subgroups: has_full_sg,
+                coop_mat_f16,
+                coop_mat_i8_rdna3,
+                atomic_f32_add,
+                max_mem_alloc_size: m3.max_memory_allocation_size,
                 allocated: std::sync::atomic::AtomicU64::new(0),
                 pipe_cache: Mutex::new(HashMap::new()),
             })
@@ -115,12 +281,15 @@ impl Gpu {
             vk::api_version_major(self.props.api_version),
             vk::api_version_minor(self.props.api_version),
             vk::api_version_patch(self.props.api_version));
-        s += &format!("subgroup: size={} min={} max={}\n",
-            self.subgroup.0, self.subgroup.1, self.subgroup.2);
+        s += &format!("subgroup: size={} min={} max={} required={:?} full={} coop_mat_f16={} coop_mat_i8_rdna3={}\n",
+            self.subgroup.0, self.subgroup.1, self.subgroup.2,
+            self.required_subgroup_size, self.compute_full_subgroups, self.coop_mat_f16, self.coop_mat_i8_rdna3);
         s += &format!("compute units / mp: {}\n", self.props.limits.max_compute_work_group_count[0]);
         s += &format!("max workgroup: {:?} invocations={}\n",
             self.props.limits.max_compute_work_group_size, self.props.limits.max_compute_work_group_invocations);
-        s += &format!("max storage range: {} MiB\n", self.props.limits.max_storage_buffer_range / (1 << 20));
+        s += &format!("max storage range: {} MiB, max mem alloc: {:.2} GiB\n",
+            self.props.limits.max_storage_buffer_range / (1 << 20),
+            self.max_mem_alloc_size as f64 / (1u64 << 30) as f64);
         for (i, h) in self.mem_props.memory_heaps.iter().enumerate() {
             if h.size > 0 {
                 s += &format!("heap[{}]: {:.2} GiB flags=0x{:x}\n", i, h.size as f64 / (1u64 << 30) as f64, h.flags.as_raw());
@@ -132,6 +301,23 @@ impl Gpu {
             s += &format!("  type[{}] heap={} flags=0x{:x}\n", i, t.heap_index, t.property_flags.as_raw());
         }
         s
+    }
+
+    /// Largest DEVICE_LOCAL memory heap in bytes (used for dynamic memory budgeting).
+    pub fn device_local_heap_bytes(&self) -> u64 {
+        (0..self.mem_props.memory_heap_count as usize)
+            .map(|i| self.mem_props.memory_heaps[i])
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Total GPU-addressable memory across all Vulkan heaps in bytes.
+    pub fn total_heap_bytes(&self) -> u64 {
+        (0..self.mem_props.memory_heap_count as usize)
+            .map(|i| self.mem_props.memory_heaps[i].size)
+            .sum()
     }
 
     pub fn find_memory_type(&self, type_bits: u32, want: vk::MemoryPropertyFlags, avoid: vk::MemoryPropertyFlags) -> Result<u32> {

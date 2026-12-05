@@ -1,14 +1,10 @@
 #version 450
-// Q8_0 decode GEMV via dp4a (Inkling 2 Mini attention projections: 36% of active bytes).
+// Q8_0 decode/verify GEMV via dp4a (64-bit ivec2 weight/act loads, zero barrier, zero LDS).
 // Sidecar Q8 layout:
-//   codes  : n_blocks * 32 B per row (8 u32s per 32-weight block)
+//   codes  : n_blocks * 32 B per row (4 ivec2s per 32-weight block)
 //   params : n_blocks * 2 B per row (f16 scale per block, 2 per u32)
 // One subgroup (32 lanes) per output row, 8 rows per WG.
-// 4 lanes per 32-elem block (2 u32s = 8 weights per lane) => 8 blocks = 256 weights/iter.
-// Zero barrier(), zero idiv in hot loop, butterfly subgroupShuffleXor reduction.
-//
-// Bindings: 0 codes, 1 params, 2 int8 acts, 3 act scales, 4 out.
-// Push: {n_rows, n_blocks, mode} (mode 0 = store acc; mode 1 = out[r] *= sigmoid(acc))
+// 4 lanes per 32-elem block (1 ivec2 = 8 weights per lane) => 8 blocks = 256 weights/iter.
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -16,10 +12,10 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint M = 1;
 
-layout(binding = 0) readonly buffer Cd { int codes[]; } c;
-layout(binding = 1) readonly buffer Pr { uint params[]; } p;
-layout(binding = 2) readonly buffer A  { int a[]; } act;
-layout(binding = 3) readonly buffer S  { float s[]; } asc;
+layout(binding = 0) readonly buffer Cd2 { ivec2 codes2[]; } c2;
+layout(binding = 1) readonly buffer Pr  { uint params[]; } p;
+layout(binding = 2) readonly buffer A2  { ivec2 a2[]; } act2;
+layout(binding = 3) readonly buffer S   { float s[]; } asc;
 layout(binding = 4) buffer O { float outv[]; } o;
 
 layout(push_constant) uniform PC {
@@ -29,8 +25,8 @@ layout(push_constant) uniform PC {
 } pc;
 
 float h16_idx(uint idx) {
-    uint w = p.params[idx >> 1u];
-    return unpackHalf2x16(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u)).x;
+    vec2 hp = unpackHalf2x16(p.params[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? hp.x : hp.y;
 }
 
 void main() {
@@ -40,8 +36,8 @@ void main() {
     if (row >= pc.n_rows) { return; }
 
     uint lb = lane >> 2u;   // 0..7 blocks per warp iter
-    uint sub = lane & 3u;   // 0..3 quarter of 32-elem block (2 u32s = 8 weights)
-    uint cbase = row * pc.n_blocks * 8u;
+    uint sub = lane & 3u;   // 0..3 quarter of 32-elem block (1 ivec2 = 8 weights)
+    uint cbase2 = row * pc.n_blocks * 4u;
     uint pbase = row * pc.n_blocks;
 
     float acc[M];
@@ -49,15 +45,12 @@ void main() {
     for (uint base = 0u; base < pc.n_blocks; base += 8u) {
         uint blk = base + lb;
         if (blk < pc.n_blocks) {
-            uint coff = cbase + blk * 8u + sub * 2u;
-            int w0 = c.codes[coff];
-            int w1 = c.codes[coff + 1u];
+            ivec2 w = c2.codes2[cbase2 + blk * 4u + sub];
             float d = h16_idx(pbase + blk);
             for (uint m = 0u; m < M; ++m) {
                 uint m_blk = m * pc.n_blocks + blk;
-                uint aoff = m_blk * 8u + sub * 2u;
-                int dot = dotPacked4x8EXT(w0, act.a[aoff])
-                        + dotPacked4x8EXT(w1, act.a[aoff + 1u]);
+                ivec2 av = act2.a2[m_blk * 4u + sub];
+                int dot = dotPacked4x8EXT(w.x, av.x) + dotPacked4x8EXT(w.y, av.y);
                 acc[m] += float(dot) * d * asc.s[m_blk];
             }
         }

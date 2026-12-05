@@ -35,6 +35,31 @@ const uint ATTEND = 1u;
 
 shared float sm[256];
 
+// Exact IEEE-754 f32 -> f16 Round-to-Nearest-Even (avoids AMD RADV v_cvt_pkrtz RTZ bias).
+uint f32_to_f16_rne(float x) {
+    uint b = floatBitsToUint(x);
+    uint sign = (b >> 16u) & 0x8000u;
+    uint mag = b & 0x7FFFFFFFu;
+    if (mag >= 0x47800000u) {
+        return sign | ((mag > 0x7F800000u) ? 0x7E00u : 0x7C00u);
+    }
+    if (mag < 0x38800000u) {
+        int shift = 126 - int(mag >> 23u);
+        if (shift > 24) { return sign; }
+        uint mant = (mag & 0x007FFFFFu) | 0x00800000u;
+        uint half_ulp = 1u << (shift - 1);
+        uint rem = mant & ((1u << shift) - 1u);
+        uint res = mant >> shift;
+        if (rem > half_ulp || (rem == half_ulp && (res & 1u) != 0u)) { res += 1u; }
+        return sign | res;
+    }
+    return sign | (((mag - 0x38000000u) + 0x0FFFu + ((mag >> 13u) & 1u)) >> 13u);
+}
+
+uint pack_f16x2_rne(float a, float b) {
+    return f32_to_f16_rne(a) | (f32_to_f16_rne(b) << 16u);
+}
+
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint g = gl_WorkGroupID.x;
@@ -49,8 +74,8 @@ void main() {
         // kvw is even (n_kv * hd), so pairs never straddle rows.
         uint i = gl_GlobalInvocationID.x;
         if (i < kvw / 2u) {
-            K[pc.pos * (kvw / 2u) + i] = packHalf2x16(vec2(A[2u * i], A[2u * i + 1u]));
-            V[pc.pos * (kvw / 2u) + i] = packHalf2x16(vec2(B[2u * i], B[2u * i + 1u]));
+            K[pc.pos * (kvw / 2u) + i] = pack_f16x2_rne(A[2u * i], A[2u * i + 1u]);
+            V[pc.pos * (kvw / 2u) + i] = pack_f16x2_rne(B[2u * i], B[2u * i + 1u]);
         }
         return;
     }

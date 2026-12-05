@@ -10,9 +10,9 @@ kernels, native speculative decoding, and zero-bloat serving.
 | Platform | Backend | Status |
 |---|---|---|
 | **NVIDIA Blackwell** (RTX 5090, `sm_120a`, 32 GB GDDR7) | CUDA (native FP4/FP8 MMA + CUDA Graphs) | **Supported** (tuned & benchmarked) |
+| **AMD RDNA 3.5 APUs** (Radeon 890M `gfx1150` / Strix Halo `gfx1151`, UMA) | Vulkan compute (`RADV`, INT8/FP16 WMMA + ACE) | **Supported** (tuned & benchmarked) |
 | **Intel Panther Lake** (Arc B390 / Xe3 iGPU, UMA) | Vulkan compute | **Supported** (tuned & benchmarked) |
-| **AMD Strix Halo** (RDNA 3.5 unified-memory APU) | Vulkan compute | **Planned** (next) |
-| **AMD discrete GPUs** | Vulkan / ROCm | **Planned** |
+| **AMD discrete GPUs** (RDNA 3 / RDNA 4) | Vulkan compute (`RADV`) | **Supported** (Wave32 WMMA + Wave64 GEMV) |
 | **Apple Silicon (Mac)** | Metal | **Planned** |
 
 ## Features
@@ -20,17 +20,28 @@ kernels, native speculative decoding, and zero-bloat serving.
 - **GGUF + faithful `.qsc` sidecar relayout:** Loads standard GGUF checkpoints directly and
   builds an aligned `.qsc` sidecar cache once per model (weight values are never altered;
   GGUF remains authoritative).
-- **Bandwidth-saturated quantized kernels:** `dp4a` kernels for `NVFP4`, `IQ4_XS`, `IQ4_NL`,
-  `IQ3_XXS`/`IQ3_S`, `Q8_0`, `Q5_0`, and K-quants (`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`), fused
-  attention/normalization/activation/conv ops, and pre-recorded static command buffers
-  (`~0.01 ms/tok` CPU overhead).
-- **Native speculative decoding:**
-  - **DSpark** parallel block-diffusion drafter (`dflash` / Markov RNN head) with batched
-    `M`-token verification, static-grid MoE expert deduplication, and exact conv-state rollback.
+- **Bandwidth-saturated quantized kernels & hardware WMMA prefill:**
+  - Decode/verify `dp4a` kernels for `NVFP4`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`/`IQ3_S`, `Q8_0`,
+    `Q5_0`, and K-quants (`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`), reaching **90.2%** of raw GPU
+    DRAM streaming ceiling end-to-end across 1,100+ dispatches/tok on RDNA 3.5.
+  - Wave32 `VK_KHR_cooperative_matrix` (`16×16×16` `s8×s8→s32` INT8 WMMA + FP16 WMMA
+    FlashAttention-2 prefill) with fused `gate+up→SiTU→Q8` MoE epilogues, dedicated Async
+    Compute Engine (`ACE`) queue selection, and automatic portable `dp4a` fallback (`LUNATIC_WMMA=0`).
+- **Native lossless speculative decoding:**
+  - **Adaptive DSpark** parallel block-diffusion drafter (`dflash` / Markov RNN head) with
+    GPU-resident `markov_w1`, online-softmax `p_top1` confidence gating, batched `M=2..8`
+    verification, static-grid MoE expert deduplication, and exact conv-state rollback.
+  - **Prompt Lookup Decoding (`PLD`):** Exact prompt/output n-gram suffix matcher paired with
+    `M<=64` INT8-WMMA burst verification and non-destructive `conv_state` snapshots (`90–127 tok/s`
+    lossless single-stream bursts on code edits and JSON updates).
   - **MTP** (Multi-Token Prediction) speculative decoding with batched verification.
-- **Drop-in local HTTP server:** Single binary serving both OpenAI `/v1/chat/completions`
-  and Anthropic `/v1/messages` with SSE streaming, sampling (`temperature`, `top_p`, `top_k`,
-  `min_p`), per-request state reset, disconnect cancellation, and automatic architecture
+- **Multi-slot continuous batching (`--slots N`):** Ragged INT8-WMMA multi-prompt prefill +
+    lockstep multi-stream decode up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a
+    16-CU laptop iGPU).
+- **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/models`
+  and Anthropic `/v1/messages` with SSE streaming (`stream_options.include_usage`),
+  `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
+  (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
   detection (`inkling2_loop`, `qwen35`).
 - **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
   fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
@@ -70,7 +81,11 @@ CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bi
 # Vulkan (Intel/AMD): first run automatically builds the faithful .qsc sidecar cache if missing
 ./target/release/lunatic-local serve models/Inkling-2-Mini-UD-IQ4_XS.gguf \
   --draft models/dspark-Inkling-2-Mini-Q8_0.gguf \
-  --port 8080 --ctx 2048
+  --port 8080 --ctx 4096
+
+# Vulkan multi-slot continuous batching (up to 53 concurrent GPU KV slots on 36+ GiB UMA APUs)
+./target/release/lunatic-local serve models/Inkling-2-Mini-UD-IQ4_XS.gguf \
+  --no-draft --slots 48 --port 8080 --ctx 2048
 ```
 
 ### Query the server
@@ -93,7 +108,7 @@ curl -sN http://127.0.0.1:8080/v1/messages \
 lunatic-local sidecar build <model.gguf> [--align N]
 lunatic-local info <model.gguf> [--ctx N] [--slots N]
 lunatic-local bench <model.gguf> [--iters N]
-lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--bf16] [--kv-bf16] [--chunk N] [--port N] [--ctx N]
+lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--port N] [--ctx N]
 ```
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
@@ -131,6 +146,62 @@ By default (`--kv-bf16` to opt out; `--ctx > 196608` also auto-clamps default `c
 | **512K** (`520,000` tok) | `llama.cpp` `9452452` CUDA (`-ctk q8_0 -ctv q8_0`) | — | 323.3 | *OOM (`+2.58 GiB`)* | 52.70 | ~30.5 GiB *(plain)* |
 
 At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out of VRAM while `lunatic-local` fits the full model + 8-token DSpark in **`28.81 GiB`**, prefills **`12.8×` faster** (`4,133.2` tail / `6,279.7` avg vs `323.3 tok/s` via `12`-warp `3:1` GQA `KT=64` `QMMA.SF.16832` FP8 FlashAttention), and decodes **`2.39×` faster** (`126.02` vs `52.70 tok/s`).
+
+## Benchmarks (AMD RDNA 3.5 — Radeon 890M `gfx1150`, RADV Vulkan)
+
+Measured on **AMD Ryzen AI 9 HX 370 w/ Radeon 890M** (`gfx1150`, RDNA 3.5, 16 CUs, DDR5-5600 =
+`89.6 GB/s` pin ceiling / `81.6 GB/s` GPU pure-read ceiling, `36.29 GiB` `DEVICE_LOCAL|HOST_VISIBLE`
++ `18.14 GiB` GTT, Mesa `RADV STRIX1` Vulkan `1.4.363`) running `Inkling-2-Mini-UD-IQ4_XS.gguf`
+(`15.73 GB`, `3.762 GB` active weights/tok) + `dspark-Inkling-2-Mini-Q8_0.gguf` (`481 MiB`) against
+clean upstream `llama.cpp` `e339c7d` built natively for **both ROCm/HIP (`gfx1150`) and Vulkan** on
+the same 6-prompt `bench.py` panel (`temp=0`, `max_tokens=512`, `17*19=323` exact math gate).
+
+> **Strix Halo (`gfx1151`, Radeon 8060S, 40 CUs, `230 GB/s`) scaling note:** Radeon 890M has
+> `2.819×` lower pure-read memory bandwidth and `2.50×` fewer CUs than Strix Halo. On the identical
+> 6-prompt panel where `AMD loom 0.3.0 r8` scores `61.24 tok/s` on Strix Halo, `lunatic-local`'s
+> `23.62–24.56 tok/s` on Radeon 890M corresponds to **`66.6–69.2 tok/s` bandwidth-normalized**
+> (`+8.7%` to `+13.0%` higher efficiency per GB/s).
+
+### Single-Stream Decode, Prefill & TTFT (`UD-IQ4_XS`, 100% Lossless)
+
+| Engine / Mode | `ttft_short` | `pp512` (t/s) | `pp2048` (t/s) | `pp4096` (t/s) | Cold `bench.py` Median | Code (`tg128`) | PLD Edit / JSON |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`lunatic-local` Vulkan + Adaptive DSpark + `PLD`** | **264 ms** | **566.1** | **656.9** *(660.2 atomic)* | **633.6** *(646.1 atomic)* | **23.62 – 24.56 t/s** | **29.3 – 35.2 t/s** | **88.7 – 126.9 t/s** |
+| **`lunatic-local` Vulkan plain (`M=1`, `--no-draft`)** | **264 ms** | **566.1** | **656.9** | **633.6** | **19.32 – 19.42 t/s** *(90.2% DRAM ceiling)* | 19.42 t/s | — |
+| `llama.cpp` `e339c7d` ROCm/HIP (`gfx1150`) + DSpark `d3` | 412 ms | 239.0 | 218.0 | 213.0 | 15.77 t/s | — | — |
+| `llama.cpp` `e339c7d` ROCm/HIP (`gfx1150`) plain (`d0`) | 412 ms | 239.0 | 218.0 | 213.0 | 17.07 t/s | 17.07 t/s | — |
+| `llama.cpp` `e339c7d` Vulkan (`RADV`) + DSpark `d3` | 495 ms | 239.0 | 232.0 | 227.0 | 13.87 t/s | — | — |
+| `llama.cpp` `e339c7d` Vulkan (`RADV`) plain (`d0`) | 495 ms | 239.0 | 232.0 | 227.0 | 16.59 t/s | 16.59 t/s | — |
+
+Key RDNA 3.5 architectural highlights:
+- **`3.03×` faster long-prompt prefill (`657–660 tok/s` vs `213–232 tok/s`) and `1.56–1.88×` lower TTFT (`264 ms`)** via Wave32 `16×16×16` `s8×s8→s32` RDNA3 INT8 WMMA (`0x4B400000` magic float-bias FMA + `ds_write_b128` staging + coalesced `sh_c` LDS transpose epilogues), FP16 WMMA FlashAttention-2 (`Br=64, Bc=32`, hardware RNE + post-WMMA `kq_scale`), and fused paired `gate+up→SiTU→Q8` MoE epilogues (eliminating `16.4 GB` of F32 DRAM round-trip at `T=2048` and `151 MB` VRAM).
+- **`90.2%` of raw DDR5-5600 GPU DRAM ceiling on `M=1` decode (`73.6 GB/s` across `3.762 GB` active weights in `51.1 ms`)** via dedicated Async Compute Engine (`ACE`, `QueueFamily[1]`) submission, LDS-pinned Q8 activations + 64-bit `uvec2` NVFP4 weight loads, and Wave64-safe 5-step `subgroupShuffleXor` reductions.
+- **`+50%` to `+77%` faster cold speculative decode than `llama.cpp` ROCm/Vulkan DSpark** via GPU-resident `markov_w1`, single-submit fused `draft_body + markov`, and calibrated `p_top1` early-stopping, plus **`88.7–126.9 tok/s` 100% lossless single-stream bursts** on code/JSON edits via `PLD` + `M<=64` WMMA verification.
+
+### Multi-Slot Continuous Batching (`--slots N`, Ragged WMMA Prefill + Lockstep Decode)
+
+On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simultaneous GPU KV slots** at `--ctx 1024..2048` (`40` slots at `--ctx 4096`, `~23 GiB` total VRAM) within Vulkan's `4.00 GiB` `maxStorageBufferRange`:
+
+| Concurrency | Aggregate Decode | End-to-End (incl. Prefill) | Per-Stream Speed | Max TTFT |
+|---:|---:|---:|---:|---:|
+| **`c = 4`** | **53.5 tok/s** | 50.5 tok/s | **13.4 tok/s** | 419 ms |
+| **`c = 8`** | **80.8 tok/s** | 76.3 tok/s | **10.1 tok/s** | 564 ms |
+| **`c = 16`** | **99.7 tok/s** | 95.8 tok/s | **6.3 tok/s** | 1.23 s |
+| **`c = 32`** | **144.2 tok/s** | 141.0 tok/s | **4.8 tok/s** | 2.04 s |
+| **`c = 48`** | **190.6 – 203.9 tok/s** | **187.6 – 203.9 tok/s** | **4.4 tok/s** | 2.95 s |
+| **`c = 64`** *(53 active + 11 queued)* | **171.0 tok/s** | 168.4 tok/s | **5.0 tok/s** | 24.6 s *(wave 2)* |
+
+### Vulkan Environment Tuning Knobs
+
+| Variable | Default | Description |
+|---|---|---|
+| `LUNATIC_WMMA` | `1` *(when supported)* | Set `0` to force portable `dp4a` / scalar prefill shaders instead of `VK_KHR_cooperative_matrix`. |
+| `LUNATIC_PLD` | `1` | Prompt Lookup Decoding (`>=10`-tok suffix match + `M<=64` WMMA burst verify; `0` disables). |
+| `LUNATIC_ADAPTIVE_DRAFT` | `1` | Confidence-gated DSpark early-stopping (`0` forces fixed `n_draft` depth). |
+| `LUNATIC_SLOTS` | `1` *(or `--slots N`)* | Number of concurrent sequence KV/conv slots (`1..64`, auto-capped to `maxStorageBufferRange`). |
+| `LUNATIC_ATOMIC_F32` | `0` *(opt-in `1`)* | Set `1` to enable hardware GL2 `atomicAdd` MoE down-projection accumulation in prefill. |
+| `LUNATIC_VK_GFX_QUEUE` | `0` | Set `1` to use the Graphics+Compute queue instead of the dedicated Async Compute (`ACE`) queue. |
+| `LUNATIC_PREFILL_CHUNK` | `auto` (`2048` on ≥24G WMMA) | Override maximum prefill token chunk size. |
 
 ## Benchmarks (Intel Panther Lake — Arc B390 iGPU)
 

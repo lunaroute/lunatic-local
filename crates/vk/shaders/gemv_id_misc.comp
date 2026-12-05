@@ -1,12 +1,16 @@
 #version 450
-// Expert-indexed dp4a GEMV for the 8 non-NVFP4 expert tensors in Inkling 2 Mini:
+// Expert-indexed dp4a GEMV for non-NVFP4 expert tensors in Inkling 2 Mini:
 //   FMT 0 = Q5_0   (be=32,  cb=16,  pb=6)
 //   FMT 1 = IQ4_NL (be=32,  cb=16,  pb=2)
 //   FMT 2 = IQ4_XS (be=256, cb=128, pb=8)
 //   FMT 3 = Q4_K   (be=256, cb=128, pb=16)
 //   FMT 4 = Q5_K   (be=256, cb=160, pb=16)
-// Shares the exact same activation/output/ids/r_weight interface as gemv_nvfp4_id.
-// Dispatch: (ceil(n_rows / 8), n_expert_used, 1), local_size_x = 256.
+//   FMT 5 = Q8_0   (be=32,  cb=32,  pb=2)
+//   FMT 6 = Q6_K   (be=256, cb=192, pb=18)
+// Spec const M: 1 = direct ids[slot]; >1 = static-grid deduplicated expert table (up to M=8)
+// sharing one weight sweep per unique active expert across all hitting slots.
+// Explicit scalar registers (no local arrays) so Mesa ANV & RADV never spill to scratch.
+// Dispatch: (ceil(n_rows / 8), M * n_expert_used, 1), local_size_x = 256.
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -14,6 +18,7 @@
 layout(local_size_x = 256) in;
 
 layout(constant_id = 0) const uint FMT = 0;
+layout(constant_id = 1) const uint M = 1;
 
 layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -26,8 +31,8 @@ layout(binding = 6) writeonly buffer O { float outv[]; } o;
 layout(push_constant) uniform PC {
     uint n_rows;         // rows per expert
     uint n_blocks;       // k / block_elems
-    uint act_stride_u32; // 0 for gate_up, k/4 for down
-    uint sa_stride;      // 0 for gate_up, k/32 for down
+    uint act_stride_u32; // 0 for M=1 gate_up, k/4 for down or M>1 gate_up
+    uint sa_stride;      // 0 for M=1 gate_up, k/32 for down or M>1 gate_up
     uint apply_rw;       // 0 for gate_up, 1 for down
 } pc;
 
@@ -38,8 +43,8 @@ shared int iq4_lut[16];
 
 const uint ONES = 0x01010101u;
 
-uint c8(uint off) { return (c.codes[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
 uint p8(uint off) { return (p.params[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
+float pi8f(uint v) { return float(int(v) - (int(v & 0x80u) << 1)); }
 float h16_p(uint off) {
     uint lo = p8(off);
     uint hi = p8(off + 1u);
@@ -63,31 +68,83 @@ int iq4_pack4(uint nibs) {
     return int(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
 }
 
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+#define FOR_SLOTS(OP) \
+    OP(0) \
+    if (M > 1u && cnt > 1u) { OP(1) } \
+    if (M > 2u && cnt > 2u) { OP(2) } \
+    if (M > 3u && cnt > 3u) { OP(3) } \
+    if (M > 4u && cnt > 4u) { OP(4) } \
+    if (M > 5u && cnt > 5u) { OP(5) } \
+    if (M > 6u && cnt > 6u) { OP(6) } \
+    if (M > 7u && cnt > 7u) { OP(7) }
+
 void main() {
-    if (gl_LocalInvocationIndex < 16u) {
-        iq4_lut[gl_LocalInvocationIndex] = IQ4NL_C[gl_LocalInvocationIndex];
+    if (M > 1u && gl_WorkGroupID.y >= idb.ids[0]) { return; }
+
+    if (FMT == 1u || FMT == 2u) {
+        if (gl_LocalInvocationIndex < 16u) {
+            iq4_lut[gl_LocalInvocationIndex] = IQ4NL_C[gl_LocalInvocationIndex];
+        }
+        barrier();
     }
-    barrier();
 
     uint lane = gl_LocalInvocationIndex & 31u;
     uint warp = gl_LocalInvocationIndex >> 5u;
     uint row = gl_WorkGroupID.x * 8u + warp;
     if (row >= pc.n_rows) { return; }
 
-    uint slot = gl_WorkGroupID.y;
-    uint eid = idb.ids[slot];
-    uint total_row = eid * pc.n_rows + row;
-    // For gate_up (apply_rw=0), 8 slots per token share activation tok = slot >> 3;
-    // for down (apply_rw=1), each slot has its own activation (works for M=1 and M>1!).
-    uint act_slot = (pc.apply_rw == 0u) ? (slot >> 3u) : slot;
-    uint a_off = act_slot * pc.act_stride_u32;
-    uint sa_off = act_slot * pc.sa_stride;
+    uint eid, cnt;
+    uint sl0, sl1 = 0u, sl2 = 0u, sl3 = 0u, sl4 = 0u, sl5 = 0u, sl6 = 0u, sl7 = 0u;
+    if (M == 1u) {
+        sl0 = gl_WorkGroupID.y;
+        eid = idb.ids[sl0];
+        cnt = 1u;
+    } else {
+        uint ubase = 1u + gl_WorkGroupID.y * (2u + M);
+        eid = idb.ids[ubase];
+        cnt = idb.ids[ubase + 1u];
+        sl0 = idb.ids[ubase + 2u];
+        sl1 = (M > 1u && cnt > 1u) ? idb.ids[ubase + 3u] : 0u;
+        sl2 = (M > 2u && cnt > 2u) ? idb.ids[ubase + 4u] : 0u;
+        sl3 = (M > 3u && cnt > 3u) ? idb.ids[ubase + 5u] : 0u;
+        sl4 = (M > 4u && cnt > 4u) ? idb.ids[ubase + 6u] : 0u;
+        sl5 = (M > 5u && cnt > 5u) ? idb.ids[ubase + 7u] : 0u;
+        sl6 = (M > 6u && cnt > 6u) ? idb.ids[ubase + 8u] : 0u;
+        sl7 = (M > 7u && cnt > 7u) ? idb.ids[ubase + 9u] : 0u;
+    }
 
-    float acc = 0.0;
+    uint as0 = (pc.apply_rw == 0u) ? (sl0 >> 3u) : sl0;
+    uint as1 = (pc.apply_rw == 0u) ? (sl1 >> 3u) : sl1;
+    uint as2 = (pc.apply_rw == 0u) ? (sl2 >> 3u) : sl2;
+    uint as3 = (pc.apply_rw == 0u) ? (sl3 >> 3u) : sl3;
+    uint as4 = (pc.apply_rw == 0u) ? (sl4 >> 3u) : sl4;
+    uint as5 = (pc.apply_rw == 0u) ? (sl5 >> 3u) : sl5;
+    uint as6 = (pc.apply_rw == 0u) ? (sl6 >> 3u) : sl6;
+    uint as7 = (pc.apply_rw == 0u) ? (sl7 >> 3u) : sl7;
+
+    uint ao0 = as0 * pc.act_stride_u32, so0 = as0 * pc.sa_stride;
+    uint ao1 = as1 * pc.act_stride_u32, so1 = as1 * pc.sa_stride;
+    uint ao2 = as2 * pc.act_stride_u32, so2 = as2 * pc.sa_stride;
+    uint ao3 = as3 * pc.act_stride_u32, so3 = as3 * pc.sa_stride;
+    uint ao4 = as4 * pc.act_stride_u32, so4 = as4 * pc.sa_stride;
+    uint ao5 = as5 * pc.act_stride_u32, so5 = as5 * pc.sa_stride;
+    uint ao6 = as6 * pc.act_stride_u32, so6 = as6 * pc.sa_stride;
+    uint ao7 = as7 * pc.act_stride_u32, so7 = as7 * pc.sa_stride;
+
+    uint total_row = eid * pc.n_rows + row;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
 
     if (FMT == 0u) {
-        // Q5_0: 32 elems/block, codes = 16 B (4 u32), params = 6 B (f16 d, u32 qh).
-        // 1 lane = 1 block => 32 blocks per warp iter.
         uint cbase = total_row * pc.n_blocks * 4u;
         uint pbase = total_row * pc.n_blocks * 6u;
         for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
@@ -95,46 +152,52 @@ void main() {
             float d = h16_p(pb);
             uint qh = u32_p(pb + 2u);
             uint cb = cbase + blk * 4u;
-            uint ao = a_off + blk * 8u;
-            int dot = 0;
-            int asum = 0;
+            uint a_rel = blk * 8u;
+            int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
+            int d4 = 0, s4 = 0, d5 = 0, s5 = 0, d6 = 0, s6 = 0, d7 = 0, s7 = 0;
             for (uint j = 0u; j < 4u; ++j) {
                 uint vui = c.codes[cb + j];
                 uint qh_lo = (qh >> (j * 4u)) & 0xFu;
                 uint qh_hi = (qh >> (16u + j * 4u)) & 0xFu;
-                // bit i (0..3) -> byte i bit 4
                 uint h0 = ((qh_lo & 1u) << 4u) | (((qh_lo >> 1u) & 1u) << 12u)
                         | (((qh_lo >> 2u) & 1u) << 20u) | (((qh_lo >> 3u) & 1u) << 28u);
                 uint h1 = ((qh_hi & 1u) << 4u) | (((qh_hi >> 1u) & 1u) << 12u)
                         | (((qh_hi >> 2u) & 1u) << 20u) | (((qh_hi >> 3u) & 1u) << 28u);
                 int w0 = int((vui & 0x0F0F0F0Fu) | h0);
                 int w1 = int(((vui >> 4u) & 0x0F0F0F0Fu) | h1);
-                int a0 = act.a[ao + j];
-                int a1 = act.a[ao + 4u + j];
-                dot += dotPacked4x8EXT(w0, a0) + dotPacked4x8EXT(w1, a1);
-                asum += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES));
+                #define Q50_STEP(K) { \
+                    int a0 = act.a[ao##K + a_rel + j], a1 = act.a[ao##K + a_rel + 4u + j]; \
+                    d##K += dotPacked4x8EXT(w0, a0) + dotPacked4x8EXT(w1, a1); \
+                    s##K += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES)); \
+                }
+                FOR_SLOTS(Q50_STEP)
+                #undef Q50_STEP
             }
-            acc += asc.s[sa_off + blk] * d * float(dot - 16 * asum);
+            #define Q50_FIN(K) acc##K += asc.s[so##K + blk] * d * float(d##K - 16 * s##K);
+            FOR_SLOTS(Q50_FIN)
+            #undef Q50_FIN
         }
     } else if (FMT == 1u) {
-        // IQ4_NL: 32 elems/block, codes = 16 B (4 u32), params = 2 B (f16 d).
         uint cbase = total_row * pc.n_blocks * 4u;
         uint pbase = total_row * pc.n_blocks * 2u;
         for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
             float d = h16_p(pbase + blk * 2u);
             uint cb = cbase + blk * 4u;
-            uint ao = a_off + blk * 8u;
-            int dot = 0;
+            uint a_rel = blk * 8u;
+            int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
             for (uint j = 0u; j < 4u; ++j) {
                 uint vui = c.codes[cb + j];
-                dot += dotPacked4x8EXT(iq4_pack4(vui & 0x0F0F0F0Fu), act.a[ao + j])
-                     + dotPacked4x8EXT(iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu), act.a[ao + 4u + j]);
+                int w0 = iq4_pack4(vui & 0x0F0F0F0Fu);
+                int w1 = iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu);
+                #define IQ4_STEP(K) d##K += dotPacked4x8EXT(w0, act.a[ao##K + a_rel + j]) + dotPacked4x8EXT(w1, act.a[ao##K + a_rel + 4u + j]);
+                FOR_SLOTS(IQ4_STEP)
+                #undef IQ4_STEP
             }
-            acc += asc.s[sa_off + blk] * d * float(dot);
+            #define IQ4_FIN(K) acc##K += asc.s[so##K + blk] * d * float(d##K);
+            FOR_SLOTS(IQ4_FIN)
+            #undef IQ4_FIN
         }
     } else if (FMT == 2u) {
-        // IQ4_XS: 256 elems/block, codes = 128 B (32 u32), params = 8 B (2 u32).
-        // 8 lanes per block (ib = lane & 7), 4 blocks per warp iter.
         uint ib = lane & 7u;
         uint lb = lane >> 3u;
         uint cbase = total_row * pc.n_blocks * 32u;
@@ -149,18 +212,23 @@ void main() {
                         | ((((u0 >> 16u) >> (2u * ib)) & 3u) << 4u);
                 float dl = d * float(int(ls) - 32);
                 uint cb = cbase + blk * 32u + ib * 4u;
-                uint ao = a_off + (blk * 8u + ib) * 8u;
-                int dot = 0;
+                uint sb_idx = blk * 8u + ib;
+                uint a_rel = sb_idx * 8u;
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
                 for (uint j = 0u; j < 4u; ++j) {
                     uint vui = c.codes[cb + j];
-                    dot += dotPacked4x8EXT(iq4_pack4(vui & 0x0F0F0F0Fu), act.a[ao + j])
-                         + dotPacked4x8EXT(iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu), act.a[ao + 4u + j]);
+                    int w0 = iq4_pack4(vui & 0x0F0F0F0Fu);
+                    int w1 = iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu);
+                    #define IQ4X_STEP(K) d##K += dotPacked4x8EXT(w0, act.a[ao##K + a_rel + j]) + dotPacked4x8EXT(w1, act.a[ao##K + a_rel + 4u + j]);
+                    FOR_SLOTS(IQ4X_STEP)
+                    #undef IQ4X_STEP
                 }
-                acc += asc.s[sa_off + blk * 8u + ib] * dl * float(dot);
+                #define IQ4X_FIN(K) acc##K += asc.s[so##K + sb_idx] * dl * float(d##K);
+                FOR_SLOTS(IQ4X_FIN)
+                #undef IQ4X_FIN
             }
         }
-    } else {
-        // FMT 3 = Q4_K (CB=128, PB=16), FMT 4 = Q5_K (CB=160, PB=16).
+    } else if (FMT == 3u || FMT == 4u) {
         uint CB = (FMT == 3u) ? 128u : 160u;
         uint ib = lane & 7u;
         uint lb = lane >> 3u;
@@ -175,45 +243,150 @@ void main() {
                 float dmin = h16_p(pb + 2u);
                 uint sc, mn;
                 scale_min_k4(ib, pb + 4u, sc, mn);
-                uint ao = a_off + (blk * 8u + ib) * 8u;
-                float sag = asc.s[sa_off + blk * 8u + ib];
+                float dsc = d * float(sc);
+                float dmn = dmin * float(mn);
+                uint sb_idx = blk * 8u + ib;
+                uint a_rel = sb_idx * 8u;
                 uint sh = (ib & 1u) * 4u;
-                int dot = 0;
-                int asum = 0;
-                if (FMT == 3u) {
-                    uint qoff = (cb + (ib >> 1u) * 32u) >> 2u;
-                    for (uint j = 0u; j < 8u; ++j) {
-                        uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
-                        int av = act.a[ao + j];
-                        dot += dotPacked4x8EXT(int(w4), av);
-                        asum += dotPacked4x8EXT(av, int(ONES));
-                    }
-                } else {
-                    uint qoff = (cb + 32u + (ib >> 1u) * 32u) >> 2u;
-                    uint hoff = cb >> 2u;
-                    for (uint j = 0u; j < 8u; ++j) {
-                        uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
+                uint qoff = (cb + ((FMT == 4u) ? 32u : 0u) + (ib >> 1u) * 32u) >> 2u;
+                uint hoff = cb >> 2u;
+                int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
+                int d4 = 0, s4 = 0, d5 = 0, s5 = 0, d6 = 0, s6 = 0, d7 = 0, s7 = 0;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
+                    if (FMT == 4u) {
                         uint hb = (c.codes[hoff + j] >> ib) & 0x01010101u;
-                        int av = act.a[ao + j];
-                        dot += dotPacked4x8EXT(int(w4 | (hb << 4u)), av);
-                        asum += dotPacked4x8EXT(av, int(ONES));
+                        w4 |= (hb << 4u);
                     }
+                    int wi = int(w4);
+                    #define K45_STEP(K) { \
+                        int av = act.a[ao##K + a_rel + j]; \
+                        d##K += dotPacked4x8EXT(wi, av); \
+                        s##K += dotPacked4x8EXT(av, int(ONES)); \
+                    }
+                    FOR_SLOTS(K45_STEP)
+                    #undef K45_STEP
                 }
-                acc += sag * (d * float(sc) * float(dot) - dmin * float(mn) * float(asum));
+                #define K45_FIN(K) acc##K += asc.s[so##K + sb_idx] * (dsc * float(d##K) - dmn * float(s##K));
+                FOR_SLOTS(K45_FIN)
+                #undef K45_FIN
+            }
+        }
+    } else if (FMT == 5u) {
+        uint lb = lane >> 2u;
+        uint sub = lane & 3u;
+        uint cbase = total_row * pc.n_blocks * 8u;
+        uint pbase = total_row * pc.n_blocks;
+        for (uint base = 0u; base < pc.n_blocks; base += 8u) {
+            uint blk = base + lb;
+            if (blk < pc.n_blocks) {
+                uint coff = cbase + blk * 8u + sub * 2u;
+                int w0 = int(c.codes[coff]);
+                int w1 = int(c.codes[coff + 1u]);
+                uint pidx = pbase + blk;
+                uint pw = p.params[pidx >> 1u];
+                float d = unpackHalf2x16(((pidx & 1u) == 0u) ? (pw & 0xFFFFu) : (pw >> 16u)).x;
+                uint a_rel = blk * 8u + sub * 2u;
+                #define Q8_STEP(K) { \
+                    int dot = dotPacked4x8EXT(w0, act.a[ao##K + a_rel]) + dotPacked4x8EXT(w1, act.a[ao##K + a_rel + 1u]); \
+                    acc##K += float(dot) * d * asc.s[so##K + blk]; \
+                }
+                FOR_SLOTS(Q8_STEP)
+                #undef Q8_STEP
+            }
+        }
+    } else if (FMT == 6u) {
+        uint ib = lane & 7u;
+        uint lb = lane >> 3u;
+        uint cbase = total_row * pc.n_blocks * 192u;
+        uint pbase = total_row * pc.n_blocks * 18u;
+        uint n = (ib >> 2u) * 128u;
+        uint r = ib & 3u;
+        uint sh = (r >= 2u) ? 4u : 0u;
+        uint bsh = 2u * r;
+        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+            uint blk = base + lb;
+            if (blk < pc.n_blocks) {
+                uint cb = cbase + blk * 192u;
+                uint pb = pbase + blk * 18u;
+                float d = h16_p(pb + 16u);
+                uint so_p = pb + (n >> 4u);
+                float sc0 = pi8f(p8(so_p + 2u * r));
+                float sc1 = pi8f(p8(so_p + 2u * r + 1u));
+                uint qlo = (cb + (n >> 1u) + (r & 1u) * 32u) >> 2u;
+                uint qho = (cb + 128u + (n >> 2u)) >> 2u;
+                uint sb_idx = blk * 8u + ib;
+                uint a_rel = sb_idx * 8u;
+                int da0 = 0, db0 = 0, ha0 = 0, hb0 = 0, da1 = 0, db1 = 0, ha1 = 0, hb1 = 0;
+                int da2 = 0, db2 = 0, ha2 = 0, hb2 = 0, da3 = 0, db3 = 0, ha3 = 0, hb3 = 0;
+                int da4 = 0, db4 = 0, ha4 = 0, hb4 = 0, da5 = 0, db5 = 0, ha5 = 0, hb5 = 0;
+                int da6 = 0, db6 = 0, ha6 = 0, hb6 = 0, da7 = 0, db7 = 0, ha7 = 0, hb7 = 0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    int w0 = int(((c.codes[qlo + j] >> sh) & 0x0F0F0F0Fu) | (((c.codes[qho + j] >> bsh) & 0x03030303u) << 4u));
+                    int w1 = int(((c.codes[qlo + 4u + j] >> sh) & 0x0F0F0F0Fu) | (((c.codes[qho + 4u + j] >> bsh) & 0x03030303u) << 4u));
+                    #define Q6K_STEP(K) { \
+                        int a0 = act.a[ao##K + a_rel + j], a1 = act.a[ao##K + a_rel + 4u + j]; \
+                        da##K += dotPacked4x8EXT(w0, a0); ha##K += dotPacked4x8EXT(a0, int(ONES)); \
+                        db##K += dotPacked4x8EXT(w1, a1); hb##K += dotPacked4x8EXT(a1, int(ONES)); \
+                    }
+                    FOR_SLOTS(Q6K_STEP)
+                    #undef Q6K_STEP
+                }
+                #define Q6K_FIN(K) acc##K += asc.s[so##K + sb_idx] * d * (sc0 * (float(da##K) - 32.0 * float(ha##K)) + sc1 * (float(db##K) - 32.0 * float(hb##K)));
+                FOR_SLOTS(Q6K_FIN)
+                #undef Q6K_FIN
+            }
+        }
+    } else {
+        // FMT == 7u: Q2_K (64B codes + 20B params per 256-elem block)
+        uint ib = lane & 7u;
+        uint lb = lane >> 3u;
+        uint cbase = total_row * pc.n_blocks * 64u;
+        uint pbase = total_row * pc.n_blocks * 20u;
+        uint sh = (ib & 3u) * 2u;
+        uint half_off = (ib >> 2u) * 32u;
+        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+            uint blk = base + lb;
+            if (blk < pc.n_blocks) {
+                uint qo = (cbase + blk * 64u + half_off) >> 2u;
+                uint pb = pbase + blk * 20u;
+                float d = h16_p(pb + 16u);
+                float dmin = h16_p(pb + 18u);
+                uint sc0 = p8(pb + ib * 2u);
+                uint sc1 = p8(pb + ib * 2u + 1u);
+                float dl0 = d * float(sc0 & 15u), ml0 = dmin * float(sc0 >> 4u);
+                float dl1 = d * float(sc1 & 15u), ml1 = dmin * float(sc1 >> 4u);
+                uint sb_idx = blk * 8u + ib;
+                uint a_rel = sb_idx * 8u;
+                int da0 = 0, db0 = 0, ha0 = 0, hb0 = 0, da1 = 0, db1 = 0, ha1 = 0, hb1 = 0;
+                int da2 = 0, db2 = 0, ha2 = 0, hb2 = 0, da3 = 0, db3 = 0, ha3 = 0, hb3 = 0;
+                int da4 = 0, db4 = 0, ha4 = 0, hb4 = 0, da5 = 0, db5 = 0, ha5 = 0, hb5 = 0;
+                int da6 = 0, db6 = 0, ha6 = 0, hb6 = 0, da7 = 0, db7 = 0, ha7 = 0, hb7 = 0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    int w0 = int((c.codes[qo + j] >> sh) & 0x03030303u);
+                    int w1 = int((c.codes[qo + 4u + j] >> sh) & 0x03030303u);
+                    #define Q2K_STEP(K) { \
+                        int a0 = act.a[ao##K + a_rel + j], a1 = act.a[ao##K + a_rel + 4u + j]; \
+                        da##K += dotPacked4x8EXT(w0, a0); ha##K += dotPacked4x8EXT(a0, int(ONES)); \
+                        db##K += dotPacked4x8EXT(w1, a1); hb##K += dotPacked4x8EXT(a1, int(ONES)); \
+                    }
+                    FOR_SLOTS(Q2K_STEP)
+                    #undef Q2K_STEP
+                }
+                #define Q2K_FIN(K) acc##K += asc.s[so##K + sb_idx] * ((dl0 * float(da##K) - ml0 * float(ha##K)) + (dl1 * float(db##K) - ml1 * float(hb##K)));
+                FOR_SLOTS(Q2K_FIN)
+                #undef Q2K_FIN
             }
         }
     }
 
-    acc += subgroupShuffleXor(acc, 16u);
-    acc += subgroupShuffleXor(acc, 8u);
-    acc += subgroupShuffleXor(acc, 4u);
-    acc += subgroupShuffleXor(acc, 2u);
-    acc += subgroupShuffleXor(acc, 1u);
-
-    if (lane == 0u) {
-        if (pc.apply_rw != 0u) {
-            acc *= rwb.rw[slot];
-        }
-        o.outv[slot * pc.n_rows + row] = acc;
+    #define EMIT_SLOT(K) { \
+        float v = warp_sum(acc##K); \
+        if (lane == 0u) { \
+            if (pc.apply_rw != 0u) { v *= rwb.rw[sl##K]; } \
+            o.outv[sl##K * pc.n_rows + row] = v; \
+        } \
     }
+    FOR_SLOTS(EMIT_SLOT)
+    #undef EMIT_SLOT
 }

@@ -10,6 +10,7 @@ pub enum Item<'a> {
     /// 2D compute dispatch (groups_x, groups_y, barrier_before)
     Dispatch2(&'a Pipe, &'a [u8], u32, u32, bool),
     Copy(&'a Buf, u64, &'a Buf, u64, u64),
+    Fill(&'a Buf, u64, u64, u32, bool),
 }
 
 /// Pre-recorded reusable Vulkan command buffer (zero per-token recording overhead).
@@ -49,6 +50,10 @@ impl Drop for Buf {
 }
 
 impl Buf {
+    pub fn raw_handle(&self) -> u64 {
+        vk::Handle::as_raw(self.buffer)
+    }
+
     /// # Safety
     /// caller must ensure no GPU work is in flight on this buffer
     pub unsafe fn as_slice_mut<'a>(&self, len: usize) -> &'a mut [u8] {
@@ -106,7 +111,7 @@ impl Gpu {
         // write-through-visible. GPU->CPU visibility is handled by the
         // publish kernel's scalar stores, not the memory type.
         let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
-        let (idx, host_visible) = match self.find_memory_type(req.memory_type_bits, want, vk::MemoryPropertyFlags::empty()) {
+        let (idx, host_visible) = match self.find_memory_type(req.memory_type_bits, want, vk::MemoryPropertyFlags::HOST_CACHED) {
             Ok(i) => (i, true),
             Err(_) => (
                 self.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())?,
@@ -116,7 +121,23 @@ impl Gpu {
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(idx);
-        let mem = self.device.allocate_memory(&alloc, None)?;
+        let (mem, host_visible) = match self.device.allocate_memory(&alloc, None) {
+            Ok(m) => (m, host_visible),
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {
+                // On unified-memory APUs (e.g. RADV), DEVICE_LOCAL heap may cap below total GTT;
+                // fall back to HOST_VISIBLE | HOST_COHERENT non-DEVICE_LOCAL GTT heap.
+                let fb_idx = self.find_memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    vk::MemoryPropertyFlags::HOST_CACHED | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )?;
+                let fb_alloc = vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(fb_idx);
+                (self.device.allocate_memory(&fb_alloc, None)?, true)
+            }
+            Err(e) => return Err(e.into()),
+        };
         self.device.bind_buffer_memory(buffer, mem, 0)?;
         Ok((buffer, mem, host_visible))
     }
@@ -168,8 +189,27 @@ impl Gpu {
         local_size: u32,
         spec: &[(u32, u32)],
     ) -> Result<Pipe> {
+        self.new_pipe_sg(spv, bufs, push_size, local_size, spec, self.required_subgroup_size)
+    }
+
+    pub fn new_pipe_sg(
+        &self,
+        spv: &[u8],
+        bufs: &[&Buf],
+        push_size: u32,
+        local_size: u32,
+        spec: &[(u32, u32)],
+        req_sg_override: Option<u32>,
+    ) -> Result<Pipe> {
         unsafe {
-            let key = (fnv64(spv), spv.len(), bufs.len() as u32, push_size, spec.to_vec());
+            let use_req_sg = req_sg_override.filter(|&sz| {
+                self.has_ssc
+                    && sz >= self.subgroup.1
+                    && sz <= self.subgroup.2
+                    && local_size >= sz
+                    && local_size % sz == 0
+            });
+            let key = (fnv64(spv), spv.len(), bufs.len() as u32, push_size, use_req_sg, spec.to_vec());
             let (ds_layout, layout, pipeline) = {
                 let mut cache = self.pipe_cache.lock().unwrap();
                 if let Some(&cached) = cache.get(&key) {
@@ -209,11 +249,19 @@ impl Gpu {
                     let spec_info = vk::SpecializationInfo::default()
                         .map_entries(&spec_entries)
                         .data(bytemuck::cast_slice(&spec_data));
-                    let stage = vk::PipelineShaderStageCreateInfo::default()
+                    let mut req_sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+                    let mut stage = vk::PipelineShaderStageCreateInfo::default()
                         .stage(vk::ShaderStageFlags::COMPUTE)
                         .module(module)
                         .name(c"main")
                         .specialization_info(&spec_info);
+                    if let Some(sz) = use_req_sg {
+                        req_sg = req_sg.required_subgroup_size(sz);
+                        stage = stage.push_next(&mut req_sg);
+                        if self.compute_full_subgroups {
+                            stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+                        }
+                    }
                     let push_range = [vk::PushConstantRange::default()
                         .stage_flags(vk::ShaderStageFlags::COMPUTE)
                         .offset(0)
@@ -298,7 +346,7 @@ impl Gpu {
             for i in 0..iters {
                 for (n, it) in items.iter().enumerate() {
                     let need_bar = match it {
-                        Item::Dispatch2(_, _, _, _, bar) => *bar,
+                        Item::Dispatch2(_, _, _, _, bar) | Item::Fill(_, _, _, _, bar) => *bar,
                         _ => true,
                     };
                     if (i > 0 || n > 0) && need_bar {
@@ -366,6 +414,11 @@ impl Gpu {
                                 .dst_offset(*dst_off)
                                 .size(*size);
                             self.device.cmd_copy_buffer(cmd, src.buffer, dst.buffer, &[region]);
+                            cur_pipe = vk::Pipeline::null();
+                        }
+                        Item::Fill(dst, dst_off, size, data, _) => {
+                            self.device.cmd_fill_buffer(cmd, dst.buffer, *dst_off, *size, *data);
+                            cur_pipe = vk::Pipeline::null();
                         }
                     }
                 }
@@ -394,7 +447,7 @@ impl Gpu {
             let mut cur_pipe = vk::Pipeline::null();
             for (n, it) in items.iter().enumerate() {
                 let need_bar = match it {
-                    Item::Dispatch2(_, _, _, _, bar) => *bar,
+                    Item::Dispatch2(_, _, _, _, bar) | Item::Fill(_, _, _, _, bar) => *bar,
                     _ => true,
                 };
                 if n > 0 && need_bar {
@@ -433,6 +486,11 @@ impl Gpu {
                     Item::Copy(src, src_off, dst, dst_off, size) => {
                         let region = vk::BufferCopy::default().src_offset(*src_off).dst_offset(*dst_off).size(*size);
                         self.device.cmd_copy_buffer(cmd, src.buffer, dst.buffer, &[region]);
+                        cur_pipe = vk::Pipeline::null();
+                    }
+                    Item::Fill(dst, dst_off, size, data, _) => {
+                        self.device.cmd_fill_buffer(cmd, dst.buffer, *dst_off, *size, *data);
+                        cur_pipe = vk::Pipeline::null();
                     }
                 }
             }
@@ -578,9 +636,7 @@ impl Gpu {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        unsafe {
-            let _ = &self.gpu;
-            // Pipelines/layouts are leaked deliberately; process exits after benchmarks.
-        }
+        let _ = &self.gpu;
+        // Pipelines/layouts are leaked deliberately; process exits after benchmarks.
     }
 }

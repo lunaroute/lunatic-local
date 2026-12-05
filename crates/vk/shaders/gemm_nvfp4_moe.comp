@@ -1,0 +1,201 @@
+#version 450
+// Expert-grouped tiled dp4a GEMM for NVFP4 MoE experts during chunked prefill (128-bit ivec4 LDS/global loads).
+// Consumes the flat tile worklist built by OP_MOE_GROUP (tile_m = 32):
+//   tiles[0] = n_tiles; tiles[1 + ti*3 + {0,1,2}] = {eid, start_in_sorted, tile_len (1..=32)}.
+// Tile: BN=64 rows x BM=32 slots, BK=32 (half an NVFP4 64-block = 1 Q8_0 block).
+// 128 threads = 16x8: 1 uvec2 NVFP4 load -> 1 ds_write_b128; 1 ivec4 act load -> 1 ds_write_b128;
+// 4x4 = 16 outputs/thread via ds_read_b128 (8 dp4a / LDS op, 6.1 KB LDS).
+// Dispatch: (ceil(n_rows / 64), max_tiles, 1), local_size_x = 128.
+// Bindings:
+//   0 codes, 1 params, 2 int8 acts, 3 act scales,
+//   4 tiles (u32[]), 5 sorted_slots (u32[]), 6 w_scale (f32[128]), 7 r_weight (f32[T*8]), 8 out (f32[T*8][n_rows])
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer Cd2 { uvec2 codes2[]; } c2;
+layout(binding = 1) readonly buffer Pr  { uint params[]; } p;
+layout(binding = 2) readonly buffer A4  { ivec4 a4[]; } act4;
+layout(binding = 3) readonly buffer S   { float s[]; } asc;
+layout(binding = 4) readonly buffer Tl  { uint t[]; } tlb;
+layout(binding = 5) readonly buffer Sl  { uint s[]; } slb;
+layout(binding = 6) readonly buffer Ws  { float ws[]; } wsb;
+layout(binding = 7) readonly buffer Rw  { float rw[]; } rwb;
+layout(binding = 8) writeonly buffer O  { float outv[]; } o;
+
+layout(push_constant) uniform PC {
+    uint n_rows;         // rows per expert
+    uint n_blocks64;     // k / 64
+    uint act_stride_u32; // k / 4
+    uint sa_stride;      // k / 32
+    uint apply_rw;       // 0 for gate_up (act_row = slot>>3), 1 for down (act_row = slot)
+} pc;
+
+const int E2M1_C[16] = int[16](
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12
+);
+
+shared int   pair_tab[256];
+shared uint  sh_sl[32];
+shared uint  sh_as[32];
+shared ivec4 sh_w[64][3];
+shared float sh_ds0[64];
+shared float sh_ds1[64];
+shared ivec4 sh_a[32][3];
+shared float sh_sa[32];
+
+float ue4m3_half(uint u) {
+    if (u == 0u || u == 0x7Fu) { return 0.0; }
+    uint e = (u >> 3u) & 15u;
+    uint m = u & 7u;
+    if (e == 0u) { return float(m) * (1.0 / 1024.0); }
+    return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+}
+
+int e2m1_pack4(uint nibs) {
+    uint i01 = (nibs & 15u) | (((nibs >> 8u) & 15u) << 4u);
+    uint i23 = ((nibs >> 16u) & 15u) | (((nibs >> 24u) & 15u) << 4u);
+    uint p01 = uint(pair_tab[i01]) & 0xFFFFu;
+    uint p23 = uint(pair_tab[i23]) & 0xFFFFu;
+    return int(p01 | (p23 << 16u));
+}
+
+int dp16(ivec4 w, ivec4 a) {
+    return dotPacked4x8EXT(w.x, a.x)
+         + dotPacked4x8EXT(w.y, a.y)
+         + dotPacked4x8EXT(w.z, a.z)
+         + dotPacked4x8EXT(w.w, a.w);
+}
+
+void main() {
+    uint ti = gl_WorkGroupID.y;
+    if (ti >= tlb.t[0]) { return; }
+
+    uint t = gl_LocalInvocationID.x;
+    uint i0 = t;
+    uint i1 = t + 128u;
+    pair_tab[i0] = int((uint(E2M1_C[i0 & 15u]) & 0xFFu) | ((uint(E2M1_C[i0 >> 4u]) & 0xFFu) << 8u));
+    pair_tab[i1] = int((uint(E2M1_C[i1 & 15u]) & 0xFFu) | ((uint(E2M1_C[i1 >> 4u]) & 0xFFu) << 8u));
+
+    uint tb = 1u + ti * 3u;
+    uint eid = tlb.t[tb];
+    uint start = tlb.t[tb + 1u];
+    uint tlen = tlb.t[tb + 2u];
+    if (t < 32u) {
+        uint sl = (t < tlen) ? slb.s[start + t] : 0u;
+        sh_sl[t] = sl;
+        sh_as[t] = (pc.apply_rw == 0u) ? (sl >> 3u) : sl;
+    }
+    barrier();
+
+    uint tx = t & 15u; // 0..15 -> 4 rows (tx + 0,16,32,48)
+    uint ty = t >> 4u; // 0..7  -> 4 slots (ty + 0,8,16,24)
+    uint row0 = gl_WorkGroupID.x * 64u;
+    uint n_rows = pc.n_rows;
+    uint nb64 = pc.n_blocks64;
+    uint exp_row_base = eid * n_rows;
+    uint act_stride4 = pc.act_stride_u32 >> 2u;
+
+    uint lr = t >> 1u; // 0..63
+    uint lh = t & 1u;  // 0..1
+    uint r_load = row0 + lr;
+
+    float c00 = 0.0, c01 = 0.0, c02 = 0.0, c03 = 0.0;
+    float c10 = 0.0, c11 = 0.0, c12 = 0.0, c13 = 0.0;
+    float c20 = 0.0, c21 = 0.0, c22 = 0.0, c23 = 0.0;
+    float c30 = 0.0, c31 = 0.0, c32 = 0.0, c33 = 0.0;
+
+    uint n_k32 = nb64 * 2u;
+    for (uint k32 = 0u; k32 < n_k32; ++k32) {
+        uint blk64 = k32 >> 1u;
+        uint half_b = k32 & 1u;
+
+        if (r_load < n_rows) {
+            uvec2 v2 = c2.codes2[(exp_row_base + r_load) * nb64 * 4u + blk64 * 4u + half_b * 2u + lh];
+            sh_w[lr][lh] = ivec4(
+                e2m1_pack4(v2.x & 0x0F0F0F0Fu),
+                e2m1_pack4(v2.y & 0x0F0F0F0Fu),
+                e2m1_pack4((v2.x >> 4u) & 0x0F0F0F0Fu),
+                e2m1_pack4((v2.y >> 4u) & 0x0F0F0F0Fu)
+            );
+            if (lh == 0u) {
+                uint pw = p.params[(exp_row_base + r_load) * nb64 + blk64];
+                uint sh0 = half_b * 16u;
+                sh_ds0[lr] = ue4m3_half((pw >> sh0) & 0xFFu);
+                sh_ds1[lr] = ue4m3_half((pw >> (sh0 + 8u)) & 0xFFu);
+            }
+        } else {
+            sh_w[lr][lh] = ivec4(0);
+            if (lh == 0u) { sh_ds0[lr] = 0.0; sh_ds1[lr] = 0.0; }
+        }
+
+        if (t < 64u) {
+            uint am = t >> 1u;
+            uint ah = t & 1u;
+            sh_a[am][ah] = (am < tlen) ? act4.a4[sh_as[am] * act_stride4 + k32 * 2u + ah] : ivec4(0);
+        } else if (t < 96u) {
+            uint sm = t - 64u;
+            sh_sa[sm] = (sm < tlen) ? asc.s[sh_as[sm] * pc.sa_stride + k32] : 0.0;
+        }
+        barrier();
+
+        float sa0 = sh_sa[ty], sa1 = sh_sa[ty + 8u], sa2 = sh_sa[ty + 16u], sa3 = sh_sa[ty + 24u];
+
+        {
+            ivec4 w0 = sh_w[tx][0], w1 = sh_w[tx + 16u][0], w2 = sh_w[tx + 32u][0], w3 = sh_w[tx + 48u][0];
+            ivec4 a0 = sh_a[ty][0], a1 = sh_a[ty + 8u][0],  a2 = sh_a[ty + 16u][0], a3 = sh_a[ty + 24u][0];
+            float p0 = sh_ds0[tx], p1 = sh_ds0[tx + 16u], p2 = sh_ds0[tx + 32u], p3 = sh_ds0[tx + 48u];
+            c00 += float(dp16(w0, a0)) * sa0 * p0; c01 += float(dp16(w0, a1)) * sa1 * p0;
+            c02 += float(dp16(w0, a2)) * sa2 * p0; c03 += float(dp16(w0, a3)) * sa3 * p0;
+            c10 += float(dp16(w1, a0)) * sa0 * p1; c11 += float(dp16(w1, a1)) * sa1 * p1;
+            c12 += float(dp16(w1, a2)) * sa2 * p1; c13 += float(dp16(w1, a3)) * sa3 * p1;
+            c20 += float(dp16(w2, a0)) * sa0 * p2; c21 += float(dp16(w2, a1)) * sa1 * p2;
+            c22 += float(dp16(w2, a2)) * sa2 * p2; c23 += float(dp16(w2, a3)) * sa3 * p2;
+            c30 += float(dp16(w3, a0)) * sa0 * p3; c31 += float(dp16(w3, a1)) * sa1 * p3;
+            c32 += float(dp16(w3, a2)) * sa2 * p3; c33 += float(dp16(w3, a3)) * sa3 * p3;
+        }
+        {
+            ivec4 w0 = sh_w[tx][1], w1 = sh_w[tx + 16u][1], w2 = sh_w[tx + 32u][1], w3 = sh_w[tx + 48u][1];
+            ivec4 a0 = sh_a[ty][1], a1 = sh_a[ty + 8u][1],  a2 = sh_a[ty + 16u][1], a3 = sh_a[ty + 24u][1];
+            float q0 = sh_ds1[tx], q1 = sh_ds1[tx + 16u], q2 = sh_ds1[tx + 32u], q3 = sh_ds1[tx + 48u];
+            c00 += float(dp16(w0, a0)) * sa0 * q0; c01 += float(dp16(w0, a1)) * sa1 * q0;
+            c02 += float(dp16(w0, a2)) * sa2 * q0; c03 += float(dp16(w0, a3)) * sa3 * q0;
+            c10 += float(dp16(w1, a0)) * sa0 * q1; c11 += float(dp16(w1, a1)) * sa1 * q1;
+            c12 += float(dp16(w1, a2)) * sa2 * q1; c13 += float(dp16(w1, a3)) * sa3 * q1;
+            c20 += float(dp16(w2, a0)) * sa0 * q2; c21 += float(dp16(w2, a1)) * sa1 * q2;
+            c22 += float(dp16(w2, a2)) * sa2 * q2; c23 += float(dp16(w2, a3)) * sa3 * q2;
+            c30 += float(dp16(w3, a0)) * sa0 * q3; c31 += float(dp16(w3, a1)) * sa1 * q3;
+            c32 += float(dp16(w3, a2)) * sa2 * q3; c33 += float(dp16(w3, a3)) * sa3 * q3;
+        }
+        barrier();
+    }
+
+    float ws = wsb.ws[eid];
+    uint m0 = ty, m1 = ty + 8u, m2 = ty + 16u, m3 = ty + 24u;
+    uint sl0 = (m0 < tlen) ? sh_sl[m0] : 0u;
+    uint sl1 = (m1 < tlen) ? sh_sl[m1] : 0u;
+    uint sl2 = (m2 < tlen) ? sh_sl[m2] : 0u;
+    uint sl3 = (m3 < tlen) ? sh_sl[m3] : 0u;
+    float s0 = ws * ((pc.apply_rw != 0u && m0 < tlen) ? rwb.rw[sl0] : 1.0);
+    float s1 = ws * ((pc.apply_rw != 0u && m1 < tlen) ? rwb.rw[sl1] : 1.0);
+    float s2 = ws * ((pc.apply_rw != 0u && m2 < tlen) ? rwb.rw[sl2] : 1.0);
+    float s3 = ws * ((pc.apply_rw != 0u && m3 < tlen) ? rwb.rw[sl3] : 1.0);
+
+    uint r0 = row0 + tx, r1 = r0 + 16u, r2 = r0 + 32u, r3 = r0 + 48u;
+
+#define EMIT_ROW(R, V0, V1, V2, V3) \
+    if (R < n_rows) { \
+        if (m0 < tlen) { o.outv[sl0 * n_rows + R] = V0 * s0; } \
+        if (m1 < tlen) { o.outv[sl1 * n_rows + R] = V1 * s1; } \
+        if (m2 < tlen) { o.outv[sl2 * n_rows + R] = V2 * s2; } \
+        if (m3 < tlen) { o.outv[sl3 * n_rows + R] = V3 * s3; } \
+    }
+
+    EMIT_ROW(r0, c00, c01, c02, c03)
+    EMIT_ROW(r1, c10, c11, c12, c13)
+    EMIT_ROW(r2, c20, c21, c22, c23)
+    EMIT_ROW(r3, c30, c31, c32, c33)
+#undef EMIT_ROW
+}

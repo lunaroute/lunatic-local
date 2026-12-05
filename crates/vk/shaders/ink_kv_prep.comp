@@ -25,6 +25,7 @@ layout(binding = 6) buffer St { float st[]; };
 layout(binding = 7) writeonly buffer Kc { uint k_cache[]; };
 layout(binding = 8) writeonly buffer Vc { uint v_cache[]; };
 layout(binding = 9) readonly buffer Fr { uint pos; float tau; } frame;
+layout(binding = 9) readonly buffer Fru { uint fu[]; };
 
 layout(push_constant) uniform PC {
     uint k_st_off;    // float offset into conv_state for K
@@ -41,6 +42,31 @@ layout(push_constant) uniform PC {
 
 shared float sm[4]; // 4 warps of 32 = 128 threads
 
+// Exact IEEE-754 f32 -> f16 Round-to-Nearest-Even (avoids AMD RADV v_cvt_pkrtz RTZ bias).
+uint f32_to_f16_rne(float x) {
+    uint b = floatBitsToUint(x);
+    uint sign = (b >> 16u) & 0x8000u;
+    uint mag = b & 0x7FFFFFFFu;
+    if (mag >= 0x47800000u) {
+        return sign | ((mag > 0x7F800000u) ? 0x7E00u : 0x7C00u);
+    }
+    if (mag < 0x38800000u) {
+        int shift = 126 - int(mag >> 23u);
+        if (shift > 24) { return sign; }
+        uint mant = (mag & 0x007FFFFFu) | 0x00800000u;
+        uint half_ulp = 1u << (shift - 1);
+        uint rem = mant & ((1u << shift) - 1u);
+        uint res = mant >> shift;
+        if (rem > half_ulp || (rem == half_ulp && (res & 1u) != 0u)) { res += 1u; }
+        return sign | res;
+    }
+    return sign | (((mag - 0x38000000u) + 0x0FFFu + ((mag >> 13u) & 1u)) >> 13u);
+}
+
+uint pack_f16x2_rne(float a, float b) {
+    return f32_to_f16_rne(a) | (f32_to_f16_rne(b) << 16u);
+}
+
 float warp_sum(float v) {
     v += subgroupShuffleXor(v, 16u);
     v += subgroupShuffleXor(v, 8u);
@@ -55,43 +81,64 @@ void main() {
     uint lane = t & 31u;
     uint warp = t >> 5u;
     uint wg = gl_WorkGroupID.x;
-    bool is_v = wg >= pc.n_kv;
-    uint h = is_v ? (wg - pc.n_kv) : wg;
+    uint n_kv = pc.n_kv & 0xFFu;
+    uint seq_kv_u32 = (pc.n_kv >> 8u) << 16u;
+    bool has_dyn = (pc.has_dyn & 1u) != 0u;
+    bool multi_seq = (pc.has_dyn & 2u) != 0u;
+
+    bool is_v = wg >= n_kv;
+    uint h = is_v ? (wg - n_kv) : wg;
     uint c = h * 128u + t;
 
     uint so = (is_v ? pc.v_st_off : pc.k_st_off) + c * 3u;
-    float x0 = st[so];
-    float x1 = st[so + 1u];
-    float x2 = st[so + 2u];
-    uint kv_dim = pc.n_kv * 128u;
+    float x0 = multi_seq ? 0.0 : st[so];
+    float x1 = multi_seq ? 0.0 : st[so + 1u];
+    float x2 = multi_seq ? 0.0 : st[so + 2u];
+    uint kv_dim = n_kv * 128u;
     uint wo = c * 4u;
-    uint kvw2 = pc.n_kv * 64u;
+    uint kvw2 = n_kv * 64u;
 
-    for (uint m = 0u; m < BATCH_M; ++m) {
+    uint n_tok = (BATCH_M == 0u) ? (pc.snap_stride & 0xFFFFu) : BATCH_M;
+    uint dyn_snap = (BATCH_M == 0u) ? ((pc.snap_stride >> 16u) * 64u) : pc.snap_stride;
+    for (uint m = 0u; m < n_tok; ++m) {
+        uint seq_id = 0u;
+        uint st_m = 0u;
+        if (multi_seq) {
+            seq_id = fu[4096u + m];
+            st_m = (1u + seq_id) * dyn_snap + so;
+            x0 = st[st_m];
+            x1 = st[st_m + 1u];
+            x2 = st[st_m + 2u];
+        }
         uint cm = m * kv_dim + c;
         float x3 = is_v ? v_raw[cm] : k_raw[cm];
         float y;
         if (is_v) {
             y = x0 * v_cw[wo] + x1 * v_cw[wo + 1u] + x2 * v_cw[wo + 2u] + x3 * v_cw[wo + 3u];
-            if (pc.has_dyn != 0u) {
-                uint d0 = (m * pc.n_kv + h) * 4u;
+            if (has_dyn) {
+                uint d0 = (m * n_kv + h) * 4u;
                 y += x3 * v_dyn[d0] + x2 * v_dyn[d0 + 1u] + x1 * v_dyn[d0 + 2u] + x0 * v_dyn[d0 + 3u];
             }
         } else {
             y = x0 * k_cw[wo] + x1 * k_cw[wo + 1u] + x2 * k_cw[wo + 2u] + x3 * k_cw[wo + 3u];
-            if (pc.has_dyn != 0u) {
-                uint d0 = (m * pc.n_kv + h) * 4u;
+            if (has_dyn) {
+                uint d0 = (m * n_kv + h) * 4u;
                 y += x3 * k_dyn[d0] + x2 * k_dyn[d0 + 1u] + x1 * k_dyn[d0 + 2u] + x0 * k_dyn[d0 + 3u];
             }
         }
         x0 = x1;
         x1 = x2;
         x2 = x3;
-        // BATCH_M == 1 updates live state in-place; BATCH_M > 1 writes rollback snapshot (m+1)*snap_stride
-        uint dst_so = (BATCH_M == 1u) ? so : ((m + 1u) * pc.snap_stride + so);
-        st[dst_so]      = x0;
-        st[dst_so + 1u] = x1;
-        st[dst_so + 2u] = x2;
+        if (multi_seq) {
+            st[st_m]      = x0;
+            st[st_m + 1u] = x1;
+            st[st_m + 2u] = x2;
+        } else if (dyn_snap != 0u) {
+            uint dst_so = (m + 1u) * dyn_snap + so;
+            st[dst_so]      = x0;
+            st[dst_so + 1u] = x1;
+            st[dst_so + 2u] = x2;
+        }
 
         float v = (x3 + y) * pc.conv_sc;
         float ss = warp_sum(v * v);
@@ -106,15 +153,22 @@ void main() {
 
         float pair_hi = subgroupShuffleXor(out_v, 1u);
         if ((t & 1u) == 0u) {
-            uint row = (frame.pos + m) & pc.ring_mask;
-            uint dst = pc.slot_base + row * kvw2 + h * 64u + (t >> 1u);
-            uint packed = packHalf2x16(vec2(out_v, pair_hi));
+            uint pos_m = multi_seq ? fu[2048u + m] : (frame.pos + m);
+            uint sbase = multi_seq ? (pc.slot_base + seq_id * seq_kv_u32) : pc.slot_base;
+            uint row = pos_m & pc.ring_mask;
+            uint dst = sbase + row * kvw2 + h * 64u + (t >> 1u);
+            uint packed = pack_f16x2_rne(out_v, pair_hi);
             if (is_v) {
                 v_cache[dst] = packed;
             } else {
                 k_cache[dst] = packed;
             }
         }
-        if (BATCH_M > 1u) { barrier(); }
+        if (BATCH_M != 1u) { barrier(); }
+    }
+    if (!multi_seq && dyn_snap == 0u) {
+        st[so]      = x0;
+        st[so + 1u] = x1;
+        st[so + 2u] = x2;
     }
 }

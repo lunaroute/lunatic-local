@@ -1,7 +1,7 @@
 //! GPU 3-layer DSpark drafter + Markov RNN head for Inkling 2 Mini.
 //!
 //! Footprint: ~390 MiB GPU (3 Q8_0 layers + BF16 joint_proj/markov_w2 + 24 MiB f16 KV @ ctx 2048)
-//! + 102 MiB pinned host `markov_w1.weight`. Borrows target `token_embd`, `output.weight`, and
+//! + 102 MiB GPU or pinned host `markov_w1.weight`. Borrows target `token_embd`, `output.weight`, and
 //! `taps_buf` (`[m][4][2304]`) with zero extra copies.
 use crate::dspark::DsparkConfig;
 use crate::inkling_gpu::InklingGpu;
@@ -13,25 +13,48 @@ use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 struct DsStep(usize, Vec<u8>, u32, u32, bool);
 
+struct DsChunkInject {
+    t_cap: usize,
+    taps_handle: u64,
+    _bufs: Vec<Buf>,
+    p_frnn: Pipe,
+    layers: Vec<(Pipe, Pipe, Pipe, Pipe)>, // (mix_q8, gemm_k, gemm_v, kv_inj_rope)
+}
+
 pub struct DsparkGpu {
     pub cfg: DsparkConfig,
     pub n_draft: usize,
     pub max_inject: usize,
+    ctx_pow2: u32,
+    ring_mask: u32,
     _pipes: Vec<Pipe>,
     keep: Vec<Buf>,
+    layers: Vec<DsLayerW>,
+    chunk_inj: Option<DsChunkInject>,
     /// Pre-recorded inject command buffers for n_tok = 1..=max_inject
     cmd_inject: Vec<RecordedCmd>,
     /// Pre-recorded 3-layer block diffusion + output_norm + shared target lm_head (on mask slots 1..=n_draft)
     cmd_draft_body: RecordedCmd,
+    /// Pre-recorded fused body + Markov slot 0 (1 submit for adaptive early-stop or n_draft=1!)
+    cmd_draft_plus_m0: Option<RecordedCmd>,
+    /// Pre-recorded fused body + all n_draft Markov slots (1 submit for fixed-depth drafting!)
+    cmd_draft_all: Option<RecordedCmd>,
     /// Pre-recorded Markov RNN + fused BF16 markov_w2 argmax per draft slot (0..n_draft)
     cmd_markov: Vec<RecordedCmd>,
+    use_gpu_w1: bool,
     // key buffers in `keep`
-    i_frame: usize,    // [pos0: u32, ...]
+    i_dummy: usize,
+    i_frame: usize,    // [pos0: u32, anchor_tok: u32, ...]
     i_hidden: usize,   // [block_len][E] f32 input block
+    i_k_cache: usize,
+    i_v_cache: usize,
+    i_f_rnn: usize,
+    i_m_ctx_mix: usize,
+    i_m_ctx_norm: usize,
     i_state_w1: usize, // [state(256), w1_prev(256)] f32
-    i_tok_out: usize,  // [1] u32 argmax output per Markov slot
-    // host-pinned tables (zero GTT cost!)
-    markov_w1_bytes: Vec<u8>, // [vocab_unpadded][markov_rank * 2] BF16 (102 MB)
+    i_tok_out: usize,  // [cur_tok, cur_p_bits, slot_tok[0..8], slot_p_bits[0..8]] u32[20]
+    // host-pinned tables (zero GTT cost on small-VRAM GPUs)
+    markov_w1_bytes: Vec<u8>, // [vocab_unpadded][markov_rank * 2] BF16 (102 MB; empty if GPU-resident)
     tok_norm_w: Vec<f32>,
     mask_embd: Vec<f32>,      // [block_size - 1][E]
 }
@@ -128,7 +151,7 @@ impl DsparkGpu {
         ctx: u32,
         n_draft: usize,
     ) -> Result<Self> {
-        ensure!(n_draft >= 1 && n_draft <= 3 && n_draft < cfg.block_size, "n_draft must be in 1..=3");
+        ensure!(n_draft >= 1 && n_draft < cfg.block_size, "n_draft must be in 1..{}", cfg.block_size);
         ensure!(cfg.head_dim == 128 && cfg.n_embd == 2304 && cfg.markov_rank == 256, "unexpected DSpark dims");
         let e = cfg.n_embd;
         let nh = cfg.n_head;
@@ -180,9 +203,11 @@ impl DsparkGpu {
         let i_markov = alloc_f32(&mut keep, gpu, rank)?;
         let i_am_val = alloc_f32(&mut keep, gpu, 256)?;
         let i_am_idx = alloc_f32(&mut keep, gpu, 256)?;
-        let i_tok_out = alloc_f32(&mut keep, gpu, 1)?;
+        let i_am_cap = alloc_f32(&mut keep, gpu, 256)?;
+        let i_am_lsum = alloc_f32(&mut keep, gpu, 256)?;
+        let i_tok_out = alloc_f32(&mut keep, gpu, 20)?;
 
-        // Upload DSpark weights (~389 MB GPU)
+        // Upload DSpark weights (~389 MB GPU + optional 102 MB markov_w1 on >= 18 GiB VRAM GPUs)
         let i_m_ctx_mix = upload_f32(&mut keep, gpu, &dequant_f32(g_dft, "markov_ctx_mix.weight")?)?;
         let i_m_ctx_norm = upload_f32(&mut keep, gpu, &dequant_f32(g_dft, "markov_ctx_norm.weight")?)?;
         let i_out_norm = upload_f32(&mut keep, gpu, &dequant_f32(g_dft, "output_norm.weight")?)?;
@@ -190,6 +215,12 @@ impl DsparkGpu {
         let i_joint_b = upload_f32(&mut keep, gpu, &dequant_f32(g_dft, "joint_proj.bias")?)?;
         let i_w2_w = upload_bytes(&mut keep, gpu, g_dft.tensor_bytes("markov_w2.weight")?)?;
         let i_w2_b = upload_f32(&mut keep, gpu, &dequant_f32(g_dft, "markov_w2.bias")?)?;
+        let use_gpu_w1 = gpu.device_local_heap_bytes() >= (18u64 << 30);
+        let (i_w1_gpu, markov_w1_bytes) = if use_gpu_w1 {
+            (upload_bytes(&mut keep, gpu, g_dft.tensor_bytes("markov_w1.weight")?)?, Vec::new())
+        } else {
+            (i_dummy, g_dft.tensor_bytes("markov_w1.weight")?.to_vec())
+        };
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
@@ -269,28 +300,24 @@ impl DsparkGpu {
         )?);
 
         for (il, lw) in layers.iter().enumerate() {
-            // RMSNorm -> Q8
             let p_an = push_pipe(&mut pipes, pipe_dspark_op(
                 gpu, DS_RMS_NORM_Q,
                 &keep[i_hidden], &keep[lw.attn_norm], &keep[i_dummy], &keep[i_q8], &keep[i_sa],
                 &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_frame],
             )?);
             dsteps.push(DsStep(p_an, dspark_op_push(e as u32, 0, 0, 0, 0, 0, eps, 0.0), 1, bm, true));
-            // Q, K, V projections (batched M = block_len, 0 barrier between!)
             let pq = push_pipe(&mut pipes, pipe_q8_m(gpu, bm, &keep[lw.wq.0], &keep[lw.wq.1], &keep[i_q8], &keep[i_sa], &keep[i_q])?);
             let pk = push_pipe(&mut pipes, pipe_q8_m(gpu, bm, &keep[lw.wk.0], &keep[lw.wk.1], &keep[i_q8], &keep[i_sa], &keep[i_k])?);
             let pv = push_pipe(&mut pipes, pipe_q8_m(gpu, bm, &keep[lw.wv.0], &keep[lw.wv.1], &keep[i_q8], &keep[i_sa], &keep[i_v])?);
             dsteps.push(DsStep(pq, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wq.3, n_blocks: lw.wq.2 / 32, mode: 0 }).to_vec(), lw.wq.3.div_ceil(8), 1, true));
             dsteps.push(DsStep(pk, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wk.3, n_blocks: lw.wk.2 / 32, mode: 0 }).to_vec(), lw.wk.3.div_ceil(8), 1, false));
             dsteps.push(DsStep(pv, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wv.3, n_blocks: lw.wv.2 / 32, mode: 0 }).to_vec(), lw.wv.3.div_ceil(8), 1, false));
-            // Q/K per-head RMSNorm + NeoX RoPE
             let p_qkr = push_pipe(&mut pipes, pipe_dspark_op(
                 gpu, DS_QK_NORM_ROPE,
                 &keep[i_q], &keep[i_k], &keep[lw.q_norm], &keep[lw.k_norm], &keep[i_dummy],
                 &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_frame],
             )?);
             dsteps.push(DsStep(p_qkr, dspark_op_push(nh as u32, nkv as u32, 0, 0, 0, 0, eps, rope_base), (nh + nkv) as u32, bm, true));
-            // Non-causal block + injected context KV attention -> fused Q8 quant!
             let p_att = push_pipe(&mut pipes, pipe_dspark_op(
                 gpu, DS_BLOCK_ATTN_Q,
                 &keep[i_q], &keep[i_k], &keep[i_k_cache], &keep[i_v_cache], &keep[i_v],
@@ -305,7 +332,6 @@ impl DsparkGpu {
                 bm,
                 true,
             ));
-            // wo -> fused res_add + ffn_norm + Q8 -> ffn_gate + ffn_up -> fused SwiGLU+Q8 -> ffn_down -> res_add
             let pwo = push_pipe(&mut pipes, pipe_q8_m(gpu, bm, &keep[lw.wo.0], &keep[lw.wo.1], &keep[i_q8_attn], &keep[i_sa_attn], &keep[i_wo])?);
             dsteps.push(DsStep(pwo, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wo.3, n_blocks: lw.wo.2 / 32, mode: 0 }).to_vec(), lw.wo.3.div_ceil(8), 1, true));
             let p_fn = push_pipe(&mut pipes, pipe_dspark_op(
@@ -325,7 +351,6 @@ impl DsparkGpu {
             dsteps.push(DsStep(p_res_add, dspark_op_push(e as u32, 0, 0, 0, 0, 0, 0.0, 0.0), (e as u32).div_ceil(256), bm, true));
         }
 
-        // Final output_norm on mask slots 1..=n_draft -> writes hidden_norm[1..=n_draft] AND (q8[0..n_draft], sa[0..n_draft])
         let p_on = push_pipe(&mut pipes, pipe_dspark_op(
             gpu, DS_RMS_NORM_Q,
             &keep[i_hidden], &keep[i_out_norm], &keep[i_hidden_norm], &keep[i_q8], &keep[i_sa],
@@ -333,11 +358,10 @@ impl DsparkGpu {
         )?);
         dsteps.push(DsStep(p_on, dspark_op_push(e as u32, 1, 1, 0, 0, 0, eps, 0.0), 1, n_draft as u32, true));
 
-        // Shared target lm_head on the n_draft mask slots (M = n_draft, single weight sweep!)
         let (lm_c, lm_p, lm_canon) = target.lm_head_bufs();
         let p_lm = push_pipe(&mut pipes, match lm_canon {
             Canonical::Q8 => pipe_q8_m(gpu, n_draft as u32, lm_c, lm_p, &keep[i_q8], &keep[i_sa], &keep[i_base_logits])?,
-            Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
+            Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
                 pipe_kq_contig_m(gpu, lm_canon, n_draft as u32, lm_c, lm_p, &keep[i_q8], &keep[i_sa], &keep[i_base_logits])?
             }
             other => bail!("unsupported target lm_head format {other:?} for DSpark"),
@@ -355,7 +379,7 @@ impl DsparkGpu {
         let p_joint = push_pipe(&mut pipes, pipe_dspark_op(
             gpu, DS_MARKOV_JOINT,
             &keep[i_joint_w], &keep[i_joint_b], &keep[i_state_w1], &keep[i_hidden_norm], &keep[i_f_rnn],
-            &keep[i_joint_out], &keep[i_dummy], &keep[i_dummy], &keep[i_frame],
+            &keep[i_joint_out], &keep[i_w1_gpu], &keep[i_tok_out], &keep[i_frame],
         )?);
         let p_supd = push_pipe(&mut pipes, pipe_dspark_op(
             gpu, DS_MARKOV_STATE_UPD,
@@ -365,20 +389,41 @@ impl DsparkGpu {
         let p_w2am = push_pipe(&mut pipes, pipe_dspark_op(
             gpu, DS_MARKOV_W2_ARGMAX,
             &keep[i_w2_w], &keep[i_w2_b], &keep[i_markov], &keep[i_base_logits], &keep[i_am_val],
-            &keep[i_am_idx], &keep[i_dummy], &keep[i_dummy], &keep[i_frame],
+            &keep[i_am_idx], &keep[i_am_cap], &keep[i_am_lsum], &keep[i_frame],
         )?);
         let p_red = push_pipe(&mut pipes, pipe_dspark_op(
             gpu, DS_ARGMAX_REDUCE256,
             &keep[i_tok_out], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_am_val],
-            &keep[i_am_idx], &keep[i_dummy], &keep[i_dummy], &keep[i_frame],
+            &keep[i_am_idx], &keep[i_am_cap], &keep[i_am_lsum], &keep[i_frame],
         )?);
 
+        let gpu_w1_flag = if use_gpu_w1 { 1u32 } else { 0u32 };
+        let softcap = cfg.softcap;
+        let mut markov_pushes: Vec<[Vec<u8>; 4]> = Vec::with_capacity(n_draft);
         let mut cmd_markov = Vec::with_capacity(n_draft);
         for slot in 1..=n_draft {
-            let p0 = dspark_op_push((3 * rank) as u32, slot as u32, e as u32, rank as u32, 0, 0, 0.0, 0.0);
-            let p1 = dspark_op_push(rank as u32, 0, 0, 0, 0, 0, 0.0, 0.0);
-            let p2 = dspark_op_push(cfg.vocab_unpadded as u32, ((slot - 1) * vocab_padded) as u32, 0, 0, 0, 0, 0.0, 0.0);
-            let p3 = dspark_op_push(256, 0, 0, 0, 0, 0, 0.0, 0.0);
+            let p0 = dspark_op_push(
+                (3 * rank) as u32,
+                slot as u32,
+                e as u32,
+                rank as u32,
+                gpu_w1_flag,
+                cfg.vocab_unpadded as u32,
+                0.0,
+                0.0,
+            );
+            let p1 = dspark_op_push(rank as u32, if use_gpu_w1 { slot as u32 } else { 0 }, 0, 0, 0, 0, 0.0, 0.0);
+            let p2 = dspark_op_push(
+                cfg.vocab_unpadded as u32,
+                ((slot - 1) * vocab_padded) as u32,
+                0,
+                0,
+                0,
+                0,
+                softcap,
+                0.0,
+            );
+            let p3 = dspark_op_push(256, (slot - 1) as u32, 0, 0, 0, 0, 0.0, 0.0);
             let items = [
                 Item::Dispatch2(&pipes[p_joint], &p0, ((3 * rank) as u32).div_ceil(8), 1, true),
                 Item::Dispatch2(&pipes[p_supd], &p1, 1, 1, true),
@@ -386,10 +431,34 @@ impl DsparkGpu {
                 Item::Dispatch2(&pipes[p_red], &p3, 1, 1, true),
             ];
             cmd_markov.push(gpu.record_items(&items)?);
+            markov_pushes.push([p0, p1, p2, p3]);
         }
 
-        // Pinned host lookup tables (zero GTT usage!)
-        let markov_w1_bytes = g_dft.tensor_bytes("markov_w1.weight")?.to_vec();
+        let (cmd_draft_plus_m0, cmd_draft_all) = if use_gpu_w1 {
+            let mut m0_items: Vec<Item> = dsteps
+                .iter()
+                .map(|DsStep(pi, p, gx, gy, b)| Item::Dispatch2(&pipes[*pi], p, *gx, *gy, *b))
+                .collect();
+            let mp0 = &markov_pushes[0];
+            m0_items.push(Item::Dispatch2(&pipes[p_joint], &mp0[0], ((3 * rank) as u32).div_ceil(8), 1, true));
+            m0_items.push(Item::Dispatch2(&pipes[p_supd], &mp0[1], 1, 1, true));
+            m0_items.push(Item::Dispatch2(&pipes[p_w2am], &mp0[2], 256, 1, true));
+            m0_items.push(Item::Dispatch2(&pipes[p_red], &mp0[3], 1, 1, true));
+            let c_m0 = gpu.record_items(&m0_items)?;
+
+            let mut all_items = m0_items;
+            for mp in &markov_pushes[1..] {
+                all_items.push(Item::Dispatch2(&pipes[p_joint], &mp[0], ((3 * rank) as u32).div_ceil(8), 1, true));
+                all_items.push(Item::Dispatch2(&pipes[p_supd], &mp[1], 1, 1, true));
+                all_items.push(Item::Dispatch2(&pipes[p_w2am], &mp[2], 256, 1, true));
+                all_items.push(Item::Dispatch2(&pipes[p_red], &mp[3], 1, 1, true));
+            }
+            let c_all = gpu.record_items(&all_items)?;
+            (Some(c_m0), Some(c_all))
+        } else {
+            (None, None)
+        };
+
         let tok_norm_w = dequant_f32(g_dft, "token_embd_norm.weight")?;
         let mask_embd = dequant_f32(g_dft, "mask_embd.weight")?;
 
@@ -397,13 +466,26 @@ impl DsparkGpu {
             cfg: cfg.clone(),
             n_draft,
             max_inject,
+            ctx_pow2,
+            ring_mask,
             _pipes: pipes,
             keep,
+            layers,
+            chunk_inj: None,
             cmd_inject,
             cmd_draft_body,
+            cmd_draft_plus_m0,
+            cmd_draft_all,
             cmd_markov,
+            use_gpu_w1,
+            i_dummy,
             i_frame,
             i_hidden,
+            i_k_cache,
+            i_v_cache,
+            i_f_rnn,
+            i_m_ctx_mix,
+            i_m_ctx_norm,
             i_state_w1,
             i_tok_out,
             markov_w1_bytes,
@@ -424,20 +506,102 @@ impl DsparkGpu {
         gpu.submit_recorded(&self.cmd_inject[n_tok - 1])
     }
 
-    /// Run one parallel 3-layer DSpark draft + chained Markov RNN head, returning `n_draft` token IDs.
-    pub fn draft(
-        &mut self,
+    /// Fast chunked tap injection from an arbitrary `[n_tok][4][E]` taps buffer (e.g. `InklingGpu`'s prefill taps)
+    /// using tiled `gemm_q8` (~2.5 ms for 256 tokens!).
+    pub fn inject_from_taps(&mut self, gpu: &Gpu, taps_buf: &Buf, pos0: u32, n_tok: usize) -> Result<f64> {
+        if n_tok == 0 {
+            return Ok(0.0);
+        }
+        let e = self.cfg.n_embd;
+        let nkv = self.cfg.n_head_kv;
+        let hd = self.cfg.head_dim;
+        let kvw2 = (nkv * hd) / 2;
+        let eps = self.cfg.rms_eps;
+        let rope_base = self.cfg.rope_freq_base;
+        let taps_handle = taps_buf.raw_handle();
+
+        let need_rebuild = match &self.chunk_inj {
+            Some(ci) => ci.t_cap < n_tok || ci.taps_handle != taps_handle,
+            None => true,
+        };
+        if need_rebuild {
+            let t_cap = n_tok.max(256);
+            let mut bufs: Vec<Buf> = Vec::new();
+            let i_q8 = alloc_f32(&mut bufs, gpu, t_cap * (e / 4))?;
+            let i_sa = alloc_f32(&mut bufs, gpu, t_cap * (e / 32))?;
+            let i_k = alloc_f32(&mut bufs, gpu, t_cap * nkv * hd)?;
+            let i_v = alloc_f32(&mut bufs, gpu, t_cap * nkv * hd)?;
+            let dummy = &self.keep[self.i_dummy];
+            let p_frnn = pipe_dspark_op(
+                gpu, DS_CTX_MIX_NORM_Q,
+                taps_buf, &self.keep[self.i_m_ctx_mix], &self.keep[self.i_m_ctx_norm], dummy, dummy,
+                &self.keep[self.i_f_rnn], dummy, dummy, &self.keep[self.i_frame],
+            )?;
+            let mut layer_pipes = Vec::with_capacity(self.layers.len());
+            for lw in &self.layers {
+                let p_mix = pipe_dspark_op(
+                    gpu, DS_CTX_MIX_NORM_Q,
+                    taps_buf, &self.keep[lw.ctx_mix], &self.keep[lw.ctx_norm], &bufs[i_q8], &bufs[i_sa],
+                    dummy, dummy, dummy, &self.keep[self.i_frame],
+                )?;
+                let pk = pipe_gemm_q8(gpu, &self.keep[lw.k_ctx.0], &self.keep[lw.k_ctx.1], &bufs[i_q8], &bufs[i_sa], &bufs[i_k])?;
+                let pv = pipe_gemm_q8(gpu, &self.keep[lw.v_ctx.0], &self.keep[lw.v_ctx.1], &bufs[i_q8], &bufs[i_sa], &bufs[i_v])?;
+                let p_inj = pipe_dspark_op(
+                    gpu, DS_KV_INJECT_ROPE,
+                    &bufs[i_k], &bufs[i_v], &self.keep[lw.k_ctx_norm], &self.keep[self.i_k_cache], &self.keep[self.i_v_cache],
+                    dummy, dummy, dummy, &self.keep[self.i_frame],
+                )?;
+                layer_pipes.push((p_mix, pk, pv, p_inj));
+            }
+            self.chunk_inj = Some(DsChunkInject {
+                t_cap,
+                taps_handle,
+                _bufs: bufs,
+                p_frnn,
+                layers: layer_pipes,
+            });
+        }
+
+        let ci = self.chunk_inj.as_ref().unwrap();
+        let frame = [pos0, 0u32, 0u32, 0u32];
+        gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
+
+        let m = n_tok as u32;
+        let gy_64 = m.div_ceil(64);
+        let f_cnt = n_tok.min(16) as u32;
+        let f_off = (n_tok - f_cnt as usize) as u32;
+        let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(1 + self.layers.len() * 4);
+        pushes.push(dspark_op_push(e as u32, 0, f_off, 0, 0, 0, eps, 0.0));
+        for (il, lw) in self.layers.iter().enumerate() {
+            pushes.push(dspark_op_push(e as u32, 1, 0, 0, 0, 0, eps, 0.0));
+            pushes.push(bytemuck::bytes_of(&PcGemm { n_rows: lw.k_ctx.3, n_blocks: lw.k_ctx.2 / 32, n_tok: m, pad: 0 }).to_vec());
+            pushes.push(bytemuck::bytes_of(&PcGemm { n_rows: lw.v_ctx.3, n_blocks: lw.v_ctx.2 / 32, n_tok: m, pad: 0 }).to_vec());
+            let slot_base = (il * self.ctx_pow2 as usize * kvw2) as u32;
+            pushes.push(dspark_op_push(self.ring_mask, slot_base, nkv as u32, 0, 0, 0, eps, rope_base));
+        }
+
+        let mut items: Vec<Item> = Vec::with_capacity(pushes.len());
+        let tn_q8 = gemm_q8_tile_n(gpu);
+        items.push(Item::Dispatch2(&ci.p_frnn, &pushes[0], 1, f_cnt, true));
+        for (il, ((p_mix, pk, pv, p_inj), lw)) in ci.layers.iter().zip(&self.layers).enumerate() {
+            let b = 1 + il * 4;
+            items.push(Item::Dispatch2(p_mix, &pushes[b], 1, m, true));
+            items.push(Item::Dispatch2(pk, &pushes[b + 1], lw.k_ctx.3.div_ceil(tn_q8), gy_64, true));
+            items.push(Item::Dispatch2(pv, &pushes[b + 2], lw.v_ctx.3.div_ceil(tn_q8), gy_64, false));
+            items.push(Item::Dispatch2(p_inj, &pushes[b + 3], nkv as u32, m, true));
+        }
+        gpu.run_items(&items, 1)
+    }
+
+    fn upload_draft_input(
+        &self,
         gpu: &Gpu,
         target: &InklingGpu,
         anchor_tok: u32,
         anchor_pos: usize,
-    ) -> Result<(Vec<u32>, f64)> {
-        ensure!(anchor_pos > 0, "anchor_pos must be > 0 (need injected context at anchor_pos-1)");
+    ) -> Result<()> {
         let e = self.cfg.n_embd;
-        let rank = self.cfg.markov_rank;
         let block_len = self.n_draft + 1;
-
-        // 1. Build input block: [rms_norm(tok_embd[anchor], tok_norm_w), mask_embd[0..n_draft]]
         let mut inp = vec![0.0f32; block_len * e];
         target.embed_token_raw(anchor_tok, &mut inp[..e]);
         let ss: f32 = inp[..e].iter().map(|v| v * v).sum();
@@ -447,19 +611,53 @@ impl DsparkGpu {
         }
         inp[e..].copy_from_slice(&self.mask_embd[..self.n_draft * e]);
         gpu.write_buf(&self.keep[self.i_hidden], bytemuck::cast_slice(&inp))?;
-        let frame = [anchor_pos as u32, 0u32, 0u32, 0u32];
+        let frame = [anchor_pos as u32, anchor_tok, 0u32, 0u32];
         gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
+        Ok(())
+    }
 
-        // 2. Run 3-layer block diffusion + output_norm + shared target lm_head
+    /// Run one parallel 3-layer DSpark draft + chained Markov RNN head, returning `n_draft` token IDs.
+    pub fn draft(
+        &mut self,
+        gpu: &Gpu,
+        target: &InklingGpu,
+        anchor_tok: u32,
+        anchor_pos: usize,
+    ) -> Result<(Vec<u32>, f64)> {
+        let (drafts, _probs, secs) = self.draft_with_probs(gpu, target, anchor_tok, anchor_pos)?;
+        Ok((drafts, secs))
+    }
+
+    /// Run full `n_draft` draft steps (single Vulkan submit when `markov_w1` is GPU-resident),
+    /// returning both token IDs and exact softcapped top-1 softmax probabilities `p[0..n_draft]`.
+    pub fn draft_with_probs(
+        &mut self,
+        gpu: &Gpu,
+        target: &InklingGpu,
+        anchor_tok: u32,
+        anchor_pos: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>, f64)> {
+        ensure!(anchor_pos > 0, "anchor_pos must be > 0 (need injected context at anchor_pos-1)");
+        self.upload_draft_input(gpu, target, anchor_tok, anchor_pos)?;
+
+        if let Some(ref cmd_all) = self.cmd_draft_all {
+            let secs = gpu.submit_recorded(cmd_all)?;
+            let mut out = [0u32; 20];
+            gpu.read_buf(&self.keep[self.i_tok_out], bytemuck::cast_slice_mut(&mut out))?;
+            let drafts = out[2..2 + self.n_draft].to_vec();
+            let probs = out[10..10 + self.n_draft].iter().map(|&b| f32::from_bits(b)).collect();
+            return Ok((drafts, probs, secs));
+        }
+
+        let rank = self.cfg.markov_rank;
         let mut secs = gpu.submit_recorded(&self.cmd_draft_body)?;
-
-        // 3. Zero Markov RNN state[0..256], then chain n_draft Markov steps
         let zero_st = vec![0.0f32; rank];
         gpu.write_buf_at(&self.keep[self.i_state_w1], 0, bytemuck::cast_slice(&zero_st))?;
 
         let mut prev = anchor_tok;
         let mut w1_row = vec![0.0f32; rank];
         let mut drafts = Vec::with_capacity(self.n_draft);
+        let mut probs = Vec::with_capacity(self.n_draft);
         for slot in 0..self.n_draft {
             crate::dspark::read_markov_w1_row(
                 &self.markov_w1_bytes,
@@ -470,12 +668,75 @@ impl DsparkGpu {
             )?;
             gpu.write_buf_at(&self.keep[self.i_state_w1], (rank * 4) as u64, bytemuck::cast_slice(&w1_row))?;
             secs += gpu.submit_recorded(&self.cmd_markov[slot])?;
-            let mut tok_out = [0u32; 1];
+            let mut tok_out = [0u32; 2];
             gpu.read_buf(&self.keep[self.i_tok_out], bytemuck::cast_slice_mut(&mut tok_out))?;
             prev = tok_out[0];
             drafts.push(prev);
+            probs.push(f32::from_bits(tok_out[1]));
+        }
+        Ok((drafts, probs, secs))
+    }
+
+    /// Confidence-gated adaptive drafting: fuses body + Markov slot 0 in 1 Vulkan submit, then
+    /// stops early whenever cumulative draft probability `prod(p_k)` falls below break-even,
+    /// avoiding both wasted Markov sweeps AND wasted `M > k+1` MoE expert loads!
+    pub fn draft_adaptive(
+        &mut self,
+        gpu: &Gpu,
+        target: &InklingGpu,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        p_keep: &[f32],
+        p_cont: &[f32],
+    ) -> Result<(Vec<u32>, Vec<f32>, f64)> {
+        ensure!(anchor_pos > 0, "anchor_pos must be > 0 (need injected context at anchor_pos-1)");
+        if !self.use_gpu_w1 {
+            let (mut drafts, mut probs, secs) = self.draft_with_probs(gpu, target, anchor_tok, anchor_pos)?;
+            let mut keep_n = 0usize;
+            let mut cum = 1.0f32;
+            for (i, &p) in probs.iter().enumerate() {
+                cum *= p;
+                if cum < *p_keep.get(i).unwrap_or(&0.0) {
+                    break;
+                }
+                keep_n = i + 1;
+            }
+            drafts.truncate(keep_n);
+            probs.truncate(keep_n);
+            return Ok((drafts, probs, secs));
         }
 
-        Ok((drafts, secs))
+        self.upload_draft_input(gpu, target, anchor_tok, anchor_pos)?;
+        let mut secs = gpu.submit_recorded(self.cmd_draft_plus_m0.as_ref().unwrap())?;
+        let mut out = [0u32; 2];
+        gpu.read_buf(&self.keep[self.i_tok_out], bytemuck::cast_slice_mut(&mut out))?;
+        let tok0 = out[0];
+        let p0 = f32::from_bits(out[1]);
+        let mut cum = p0;
+        if cum < *p_keep.first().unwrap_or(&0.0) {
+            return Ok((Vec::new(), Vec::new(), secs));
+        }
+
+        let mut drafts = Vec::with_capacity(self.n_draft);
+        let mut probs = Vec::with_capacity(self.n_draft);
+        drafts.push(tok0);
+        probs.push(p0);
+
+        for slot in 1..self.n_draft {
+            if cum < *p_cont.get(slot - 1).unwrap_or(&0.0) {
+                break;
+            }
+            secs += gpu.submit_recorded(&self.cmd_markov[slot])?;
+            gpu.read_buf(&self.keep[self.i_tok_out], bytemuck::cast_slice_mut(&mut out))?;
+            let tk = out[0];
+            let pk = f32::from_bits(out[1]);
+            cum *= pk;
+            if cum < *p_keep.get(slot).unwrap_or(&0.0) {
+                break;
+            }
+            drafts.push(tk);
+            probs.push(pk);
+        }
+        Ok((drafts, probs, secs))
     }
 }

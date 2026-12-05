@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::process::Command;
 
 fn main() {
@@ -12,6 +11,7 @@ fn main() {
         // the GEMV shaders need gemv_tables.inc spliced in first; the
         // kernels crate owns their compilation, and elementwise.comp with it
         if path.file_stem().and_then(|s| s.to_str()).unwrap_or("").starts_with("gemv")
+            || path.file_stem().and_then(|s| s.to_str()).unwrap_or("").starts_with("gemm")
             || path.file_stem().and_then(|s| s.to_str()).unwrap_or("") == "elementwise"
             || path.file_stem().and_then(|s| s.to_str()).unwrap_or("") == "deltarule"
             || path.file_stem().and_then(|s| s.to_str()).unwrap_or("") == "attn"

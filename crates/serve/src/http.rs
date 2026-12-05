@@ -1,6 +1,6 @@
 //! hyper wiring: routing, the two dialects, SSE bodies.
 
-use crate::{run_generation, Engine, GenReq, SharedEngine};
+use crate::{drain_generation_queue, GenReq, QueuedGenReq, SharedEngine};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -8,8 +8,10 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 type Body = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
@@ -64,18 +66,47 @@ fn sse_resp(rx: mpsc::UnboundedReceiver<String>) -> Response<Body> {
         .unwrap()
 }
 
+struct SrvCtx {
+    engine: SharedEngine,
+    tok: Arc<tokenizer::Tokenizer>,
+    model_name: String,
+    is_inkling: bool,
+    extra_stops: Vec<u32>,
+    queue: Mutex<VecDeque<QueuedGenReq>>,
+    worker_active: AtomicBool,
+}
+
+impl SrvCtx {
+    fn new(engine: SharedEngine) -> Arc<Self> {
+        let (tok, model_name, is_inkling, extra_stops) = {
+            let eng = engine.lock().unwrap();
+            (eng.tok.clone(), eng.model_name.clone(), eng.is_inkling(), eng.extra_stops.clone())
+        };
+        Arc::new(Self {
+            engine,
+            tok,
+            model_name,
+            is_inkling,
+            extra_stops,
+            queue: Mutex::new(VecDeque::new()),
+            worker_active: AtomicBool::new(false),
+        })
+    }
+}
+
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let ctx = SrvCtx::new(engine);
     eprintln!("lunatic-local serve: http://{addr} (/v1/chat/completions, /v1/messages)");
     loop {
         let (stream, _) = listener.accept().await?;
-        let engine = engine.clone();
+        let ctx = ctx.clone();
         let io = TokioIo::new(stream);
         tokio::spawn(async move {
             let svc = service_fn(move |req| {
-                let engine = engine.clone();
-                async move { handle(engine, req).await }
+                let ctx = ctx.clone();
+                async move { handle(ctx, req).await }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, svc)
@@ -84,7 +115,7 @@ pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
     }
 }
 
-async fn handle(engine: SharedEngine, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let body = match req.into_body().collect().await {
@@ -93,8 +124,11 @@ async fn handle(engine: SharedEngine, req: Request<Incoming>) -> Result<Response
     };
     let res = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => Ok(full_json(json!({"status":"ok"}))),
-        ("POST", "/v1/chat/completions") => chat_completions(engine, &body).await,
-        ("POST", "/v1/messages") => messages(engine, &body).await,
+        ("GET", "/v1/models") => {
+            Ok(full_json(json!({"object": "list", "data": [{"id": ctx.model_name, "object": "model"}]})))
+        }
+        ("POST", "/v1/chat/completions") => chat_completions(ctx, &body).await,
+        ("POST", "/v1/messages") => messages(ctx, &body).await,
         _ => Ok(err_resp("not found", StatusCode::NOT_FOUND)),
     };
     match res {
@@ -151,22 +185,65 @@ struct Job {
     model: String,
 }
 
-/// spawn generation on a blocking thread; tokens arrive on the receiver.
-/// the sender dies with the receiver, so a dropped client cancels the run.
-fn start(engine: SharedEngine, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
-    let (prompt, tok, model) = {
-        let eng = engine.lock().unwrap();
-        (eng.render_for_model(req.system.as_deref(), &req.messages), eng.tok.clone(), eng.model_name.clone())
+/// Enqueue generation without touching the GPU mutex; spawn scheduler worker if idle.
+fn start(ctx: Arc<SrvCtx>, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
+    let prompt = if ctx.is_inkling {
+        crate::Engine::render_chat_inkling_effort(
+            req.system.as_deref(),
+            &req.messages,
+            req.reasoning_effort.as_deref(),
+        )
+    } else {
+        crate::Engine::render_chat(req.system.as_deref(), &req.messages)
     };
-    let prompt_tokens = tok.encode(&prompt).map(|v| v.len()).unwrap_or(0);
+    let ids = ctx.tok.encode(&prompt).unwrap_or_default();
+    let prompt_tokens = ids.len();
     let max_new = req.max_new;
+    let thinking = !matches!(
+        req.reasoning_effort.as_deref().map(str::trim),
+        None | Some("none") | Some("0") | Some("0.0")
+    );
+    let mut stops = vec![ctx.tok.eos()];
+    if !thinking {
+        stops.extend_from_slice(&ctx.extra_stops);
+    }
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
-    let job = Arc::new(Job { max_new, prompt_tokens, tok, model });
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = run_generation(&engine, &req, tx) {
-            eprintln!("generation failed: {e:#}");
-        }
+    let job = Arc::new(Job {
+        max_new,
+        prompt_tokens,
+        tok: ctx.tok.clone(),
+        model: ctx.model_name.clone(),
     });
+    ctx.queue.lock().unwrap().push_back(QueuedGenReq {
+        ids,
+        max_new,
+        sample: req.sample,
+        stops,
+        tx,
+    });
+    if ctx
+        .worker_active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let ctx_w = ctx.clone();
+        tokio::task::spawn_blocking(move || {
+            loop {
+                drain_generation_queue(&ctx_w.engine, &ctx_w.queue);
+                ctx_w.worker_active.store(false, Ordering::Release);
+                if ctx_w.queue.lock().unwrap().is_empty() {
+                    break;
+                }
+                if ctx_w
+                    .worker_active
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
     (job, rx)
 }
 
@@ -235,7 +312,7 @@ pub fn utf8_boundary(b: &[u8]) -> usize {
 
 // ---- OpenAI /v1/chat/completions ----
 
-async fn chat_completions(engine: SharedEngine, body: &Bytes) -> anyhow::Result<Response<Body>> {
+async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -250,12 +327,18 @@ async fn chat_completions(engine: SharedEngine, body: &Bytes) -> anyhow::Result<
             .unwrap_or(512),
         sample: sample_of(&v),
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
+        reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
     };
     if req.messages.is_empty() {
         return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
     }
     let stream = req.stream;
-    let (job, mut rx) = start(engine, req);
+    let include_usage = v
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let (job, mut rx) = start(ctx, req);
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -264,7 +347,7 @@ async fn chat_completions(engine: SharedEngine, body: &Bytes) -> anyhow::Result<
         let id2 = id.clone();
         let model2 = model.to_string();
         tokio::spawn(async move {
-            sse_openai(j, rx, &sx, &id2, &model2).await;
+            sse_openai(j, rx, &sx, &id2, &model2, include_usage).await;
         });
         Ok(sse_resp(event_rx))
     } else {
@@ -287,13 +370,14 @@ async fn chat_completions(engine: SharedEngine, body: &Bytes) -> anyhow::Result<
     }
 }
 
-/// openai SSE: role chunk, content deltas, finish chunk, [DONE]
+/// openai SSE: role chunk, content deltas, finish chunk, optional usage chunk, [DONE]
 async fn sse_openai(
     job: Arc<Job>,
     rx: mpsc::UnboundedReceiver<u32>,
     sx: &mpsc::UnboundedSender<String>,
     id: &str,
     model: &str,
+    include_usage: bool,
 ) {
     let chunk = |delta: Value, finish: Option<&str>| {
         json!({"id": id, "object": "chat.completion.chunk", "created": unix_now(),
@@ -307,12 +391,19 @@ async fn sse_openai(
     .await;
     let finish = if n >= job.max_new { "length" } else { "stop" };
     let _ = sx.send(format!("data: {}\n\n", chunk(json!({}), Some(finish))));
+    if include_usage {
+        let usage = json!({"id": id, "object": "chat.completion.chunk", "created": unix_now(),
+                           "model": model, "choices": [],
+                           "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
+                                     "total_tokens": job.prompt_tokens + n}});
+        let _ = sx.send(format!("data: {usage}\n\n"));
+    }
     let _ = sx.send("data: [DONE]\n\n".to_string());
 }
 
 // ---- Anthropic /v1/messages ----
 
-async fn messages(engine: SharedEngine, body: &Bytes) -> anyhow::Result<Response<Body>> {
+async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -327,12 +418,13 @@ async fn messages(engine: SharedEngine, body: &Bytes) -> anyhow::Result<Response
         max_new,
         sample: sample_of(&v),
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
+        reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
     };
     if req.messages.is_empty() {
         return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
     }
     let stream = req.stream;
-    let (job, mut rx) = start(engine, req);
+    let (job, mut rx) = start(ctx, req);
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
     if stream {

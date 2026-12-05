@@ -147,10 +147,21 @@ fn every_op_matches_the_cpu_reference() {
         check("gated_norm_quant.out", &mid, &yw, 1e-5);
         let qbits = readback(&out, n2 / 4);
         let qb: Vec<u8> = qbits.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
-        let (qw, saw) = quant_ref(&yw);
-        let bad = qb.iter().zip(qw.iter()).filter(|(g, w)| (**g as i8) != **w).count();
-        assert!(bad == 0, "gated_norm_quant: {bad} q8 bytes differ");
-        println!("gated_norm_quant: ok (q8 exact)");
+        let (qw, _saw) = quant_ref(&yw);
+        // GLSL round() allows either round-half-to-even (RADV) or round-half-away-from-zero (ANV);
+        // accept exact match to either rounding mode on midpoints (e.g. 64.5 -> 64 or 65).
+        let bad_mid = qb.iter().enumerate().filter(|&(i, &g)| {
+            let grp = i / 32;
+            let amax = mid[grp * 32..(grp + 1) * 32].iter().fold(0f32, |m, v| m.max(v.abs()));
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            let scaled = mid[i] * inv;
+            let gi = g as i8;
+            gi != scaled.round() as i8 && gi != scaled.round_ties_even() as i8
+        }).count();
+        assert!(bad_mid == 0, "gated_norm_quant: {bad_mid} q8 bytes differ from GPU f32 output");
+        let bad = qb.iter().zip(qw.iter()).filter(|(g, w)| ((**g as i8) as i32 - **w as i32).abs() > 1).count();
+        assert!(bad == 0, "gated_norm_quant: {bad} q8 bytes differ by >1 LSB vs CPU f32");
+        println!("gated_norm_quant: ok (q8 exact vs GPU f32, within 1 LSB vs CPU)");
     }
 
     // SILU (in place on A)

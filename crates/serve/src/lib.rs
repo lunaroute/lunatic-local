@@ -126,7 +126,11 @@ impl Engine {
             let (graph, extra_stops) = if arch == "inkling2_loop" {
                 let cfg = model::inkling::InklingConfig::from_gguf(&g)?;
                 let batch_m = if draft_path.is_some() && n_draft > 0 { n_draft + 1 } else { 4 };
-                let ig = model::inkling_gpu::InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, ctx, batch_m)?;
+                let slots = std::env::var("LUNATIC_SLOTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let ig = model::inkling_gpu::InklingGpu::new_with_slots(&g, &cfg, &sc, &gpu, ctx, batch_m, slots)?;
                 let dspark = if let Some(dp) = draft_path.filter(|_| n_draft > 0) {
                     let gd = gguf::Gguf::open(dp)?;
                     let dcfg = model::dspark::DsparkConfig::from_gguf(&gd)?;
@@ -205,8 +209,17 @@ impl Engine {
     }
 
     pub fn render_for_model(&self, system: Option<&str>, messages: &[(String, String)]) -> String {
+        self.render_for_model_effort(system, messages, None)
+    }
+
+    pub fn render_for_model_effort(
+        &self,
+        system: Option<&str>,
+        messages: &[(String, String)],
+        reasoning_effort: Option<&str>,
+    ) -> String {
         if self.is_inkling() {
-            Self::render_chat_inkling(system, messages)
+            Self::render_chat_inkling_effort(system, messages, reasoning_effort)
         } else {
             Self::render_chat(system, messages)
         }
@@ -293,13 +306,32 @@ impl Engine {
     }
 
     pub fn render_chat_inkling(system: Option<&str>, messages: &[(String, String)]) -> String {
+        Self::render_chat_inkling_effort(system, messages, None)
+    }
+
+    pub fn render_chat_inkling_effort(
+        system: Option<&str>,
+        messages: &[(String, String)],
+        reasoning_effort: Option<&str>,
+    ) -> String {
+        let effort_str = match reasoning_effort.map(|s| s.trim()) {
+            None | Some("none") | Some("0") | Some("0.0") => "0",
+            Some("minimal") => "0.1",
+            Some("low") => "0.2",
+            Some("medium") => "0.7",
+            Some("high") => "0.9",
+            Some("xhigh") | Some("max") => "0.99",
+            Some(other) => other,
+        };
         let mut s = String::new();
         if let Some(sys) = system {
             s.push_str("<|message_system|><|content_text|>");
             s.push_str(sys);
             s.push_str("<|end_message|>");
         }
-        s.push_str("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>");
+        s.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+        s.push_str(effort_str);
+        s.push_str("<|end_message|>");
         for (role, content) in messages {
             match role.as_str() {
                 "assistant" => {
@@ -319,7 +351,11 @@ impl Engine {
                 }
             }
         }
-        s.push_str("<|message_model|><|content_text|>");
+        if effort_str == "0" {
+            s.push_str("<|message_model|><|content_text|>");
+        } else {
+            s.push_str("<|message_model|><|content_thinking|>");
+        }
         s
     }
 }
@@ -330,6 +366,7 @@ pub struct GenReq {
     pub max_new: usize,
     pub sample: Option<(SampleCfg, u64)>,
     pub stream: bool,
+    pub reasoning_effort: Option<String>,
 }
 
 pub type SharedEngine = Arc<Mutex<Engine>>;
@@ -340,10 +377,15 @@ pub fn run_generation(
     tx: tokio::sync::mpsc::UnboundedSender<u32>,
 ) -> Result<usize> {
     let mut eng = engine.lock().unwrap();
-    let prompt = eng.render_for_model(req.system.as_deref(), &req.messages);
+    let prompt = eng.render_for_model_effort(
+        req.system.as_deref(),
+        &req.messages,
+        req.reasoning_effort.as_deref(),
+    );
     let ids = eng.tok.encode(&prompt)?;
     let eos = eng.tok.eos();
-    let extra = eng.extra_stops.clone();
+    let thinking = !matches!(req.reasoning_effort.as_deref().map(str::trim), None | Some("none") | Some("0") | Some("0.0"));
+    let extra = if thinking { Vec::new() } else { eng.extra_stops.clone() };
     let max = req.max_new;
     let sample = req.sample.as_ref().map(|(c, s)| (c, *s));
     eng.chat_tokens(&ids, max, sample, &mut |t| {
@@ -352,4 +394,158 @@ pub fn run_generation(
         }
         tx.send(t).is_ok()
     })
+}
+
+pub struct QueuedGenReq {
+    pub ids: Vec<u32>,
+    pub max_new: usize,
+    pub sample: Option<(SampleCfg, u64)>,
+    pub stops: Vec<u32>,
+    pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
+}
+
+/// Drain `queue` continuously:
+/// - Single request alone -> runs full single-stream `chat_tokens` (adaptive DSpark + PLD!).
+/// - 2..=N concurrent requests -> packs them into `InklingGpu`'s multi-slot continuous batcher
+///   (ragged INT8-WMMA prefill + lockstep B=2..64 decode)!
+pub fn drain_generation_queue(
+    engine: &SharedEngine,
+    queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+) {
+    loop {
+        // Brief coalescing window when idle so simultaneous client bursts (c4/c8/c32) batch together
+        let init_len = { queue.lock().unwrap().len() };
+        if init_len == 0 {
+            break;
+        }
+        let mut eng = engine.lock().unwrap();
+        let max_slots = match &eng.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
+            _ => 1,
+        };
+        if max_slots > 1 && init_len < 4 {
+            drop(eng);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            eng = engine.lock().unwrap();
+        }
+
+        // Single-request fast path (preserves full DSpark + PLD speed on c1!)
+        let q_len = queue.lock().unwrap().len();
+        if q_len == 0 {
+            break;
+        }
+        if q_len == 1 || max_slots <= 1 {
+            let item = queue.lock().unwrap().pop_front().unwrap();
+            let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
+            let stops = item.stops;
+            let tx = item.tx;
+            let _ = eng.chat_tokens(&item.ids, item.max_new, sample_ref, &mut |t| {
+                if stops.contains(&t) {
+                    return false;
+                }
+                tx.send(t).is_ok()
+            });
+            continue;
+        }
+
+        // Multi-slot continuous batching path for InklingGpu!
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { gpu, graph: ModelGraph::Inkling(ig, _), .. } = &mut eng.backend {
+            struct SlotState {
+                slot: usize,
+                cur_tok: u32,
+                pos: u32,
+                emitted: usize,
+                max_new: usize,
+                stops: Vec<u32>,
+                tx: tokio::sync::mpsc::UnboundedSender<u32>,
+            }
+            let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
+            let mut active: Vec<SlotState> = Vec::with_capacity(max_slots);
+
+            loop {
+                // Admit any waiting greedy requests into free slots & ragged-prefill them together!
+                let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
+                {
+                    let mut q = queue.lock().unwrap();
+                    while !free_slots.is_empty() && !q.is_empty() {
+                        let req = q.pop_front().unwrap();
+                        if req.ids.is_empty() || req.max_new == 0 || req.ids.len() as u32 + 2 >= ig.ctx {
+                            continue;
+                        }
+                        let sl = free_slots.pop().unwrap();
+                        to_admit.push((sl, req));
+                    }
+                }
+
+                if !to_admit.is_empty() {
+                    let mut ok = true;
+                    for &(sl, _) in &to_admit {
+                        if let Err(e) = ig.reset_seq_slot(gpu, sl) {
+                            eprintln!("reset_seq_slot failed: {e:#}");
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let pairs: Vec<(usize, &[u32])> = to_admit.iter().map(|(sl, r)| (*sl, r.ids.as_slice())).collect();
+                        match ig.prefill_ragged_slots(gpu, &pairs) {
+                            Ok((first_toks, _)) => {
+                                for ((sl, req), tok0) in to_admit.into_iter().zip(first_toks) {
+                                    if req.stops.contains(&tok0) || !req.tx.send(tok0).is_ok() || req.max_new <= 1 {
+                                        free_slots.push(sl);
+                                    } else {
+                                        active.push(SlotState {
+                                            slot: sl,
+                                            cur_tok: tok0,
+                                            pos: req.ids.len() as u32,
+                                            emitted: 1,
+                                            max_new: req.max_new,
+                                            stops: req.stops,
+                                            tx: req.tx,
+                                        });
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("prefill_ragged_slots failed: {e:#}");
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if active.is_empty() {
+                    break;
+                }
+
+                let step_in: Vec<(usize, u32, u32)> = active.iter().map(|s| (s.slot, s.cur_tok, s.pos)).collect();
+                let preds = match ig.step_decode_slots(gpu, &step_in) {
+                    Ok((p, _)) => p,
+                    Err(e) => {
+                        eprintln!("step_decode_slots failed: {e:#}");
+                        break;
+                    }
+                };
+
+                let mut next_active = Vec::with_capacity(active.len());
+                for (mut st, tok) in active.into_iter().zip(preds) {
+                    st.pos += 1;
+                    if st.stops.contains(&tok) || !st.tx.send(tok).is_ok() {
+                        free_slots.push(st.slot);
+                        continue;
+                    }
+                    st.emitted += 1;
+                    if st.emitted >= st.max_new || st.pos + 1 >= ig.ctx {
+                        free_slots.push(st.slot);
+                        continue;
+                    }
+                    st.cur_tok = tok;
+                    next_active.push(st);
+                }
+                active = next_active;
+            }
+        }
+    }
 }

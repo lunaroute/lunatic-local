@@ -33,7 +33,8 @@ fn dspark_gpu_matches_dspark_cpu_and_target_exact() {
     let mut draft = DsparkGpu::new(&g_dft, &cfg_dft, &target, &gpu, 2048, n_draft).unwrap();
     let total_gib = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 30) as f64;
     println!("InklingGpu + DsparkGpu total GPU alloc = {total_gib:.2} GiB");
-    assert!(total_gib < 15.1, "total GPU alloc {total_gib:.2} GiB exceeds 15.1 GiB GTT budget");
+    let max_gib = if gpu.device_local_heap_bytes() >= (24u64 << 30) { 15.8 } else { 15.1 };
+    assert!(total_gib < max_gib, "total GPU alloc {total_gib:.2} GiB exceeds {max_gib:.1} GiB GTT budget");
 
     let fixtures: Vec<Fixture> =
         serde_json::from_str(include_str!("fixtures/inkling_llama_parity.json")).unwrap();

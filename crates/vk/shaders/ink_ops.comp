@@ -18,6 +18,7 @@ layout(binding = 1) buffer B1f { float f[]; } b1f;
 layout(binding = 1) buffer B1v4 { vec4 v4[]; } b1v4;
 layout(binding = 1) buffer B1u { uint  u[]; } b1u;
 layout(binding = 2) buffer B2f { float f[]; } b2f;
+layout(binding = 2) buffer B2v4 { vec4 v4[]; } b2v4;
 layout(binding = 3) buffer B3f { float f[]; } b3f;
 layout(binding = 3) buffer B3u { uint  u[]; } b3u;
 layout(binding = 3) buffer B3i { int   i[]; } b3i;
@@ -53,11 +54,17 @@ const uint OP_COPY_F32          = 13u;
 const uint OP_ARGMAX_REDUCE     = 14u;
 const uint OP_DEPTH_MIX_NORM_Q  = 15u;
 const uint OP_ROUTER_DEDUP      = 16u;
+const uint OP_MOE_GROUP         = 17u;
 
 shared float sm[8];
 shared float sm_mix[8][6];
 shared uint  sm_idx[8];
 shared int   sm_eid[128];
+shared uint  sm_cnt[128];
+shared uint  sm_off[128];
+shared float sh_f32_w[1088];
+shared float sh_f32_u[1088];
+shared float sh_f32_x[1088];
 
 float warp_sum(float v) {
     v += subgroupShuffleXor(v, 16u);
@@ -152,25 +159,37 @@ void main() {
         float cur_ss = r0*r0 + r1*r1 + r2*r2 + r3*r3 + r4*r4 + r5*r5 + r6*r6 + r7*r7 + r8*r8;
         float cur_dot = r0*q0 + r1*q1 + r2*q2 + r3*q3 + r4*q4 + r5*q5 + r6*q6 + r7*q7 + r8*q8;
         float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        float k0_0 = 0.0, k0_1 = 0.0, k0_2 = 0.0, k0_3 = 0.0, k0_4 = 0.0, k0_5 = 0.0, k0_6 = 0.0, k0_7 = 0.0, k0_8 = 0.0;
+        float k1_0 = 0.0, k1_1 = 0.0, k1_2 = 0.0, k1_3 = 0.0, k1_4 = 0.0, k1_5 = 0.0, k1_6 = 0.0, k1_7 = 0.0, k1_8 = 0.0;
+        float k2_0 = 0.0, k2_1 = 0.0, k2_2 = 0.0, k2_3 = 0.0, k2_4 = 0.0, k2_5 = 0.0, k2_6 = 0.0, k2_7 = 0.0, k2_8 = 0.0;
+        float k3_0 = 0.0, k3_1 = 0.0, k3_2 = 0.0, k3_3 = 0.0, k3_4 = 0.0, k3_5 = 0.0, k3_6 = 0.0, k3_7 = 0.0, k3_8 = 0.0;
         if (nb >= 1u) {
             uint b = blk_tok_base + bstart * 2304u;
-            d0 = b0f.f[b+i0]*q0 + b0f.f[b+i1]*q1 + b0f.f[b+i2]*q2 + b0f.f[b+i3]*q3 + b0f.f[b+i4]*q4
-               + b0f.f[b+i5]*q5 + b0f.f[b+i6]*q6 + b0f.f[b+i7]*q7 + b0f.f[b+i8]*q8;
+            k0_0 = b0f.f[b+i0]; k0_1 = b0f.f[b+i1]; k0_2 = b0f.f[b+i2];
+            k0_3 = b0f.f[b+i3]; k0_4 = b0f.f[b+i4]; k0_5 = b0f.f[b+i5];
+            k0_6 = b0f.f[b+i6]; k0_7 = b0f.f[b+i7]; k0_8 = b0f.f[b+i8];
+            d0 = k0_0*q0 + k0_1*q1 + k0_2*q2 + k0_3*q3 + k0_4*q4 + k0_5*q5 + k0_6*q6 + k0_7*q7 + k0_8*q8;
         }
         if (nb >= 2u) {
             uint b = blk_tok_base + (bstart + 1u) * 2304u;
-            d1 = b0f.f[b+i0]*q0 + b0f.f[b+i1]*q1 + b0f.f[b+i2]*q2 + b0f.f[b+i3]*q3 + b0f.f[b+i4]*q4
-               + b0f.f[b+i5]*q5 + b0f.f[b+i6]*q6 + b0f.f[b+i7]*q7 + b0f.f[b+i8]*q8;
+            k1_0 = b0f.f[b+i0]; k1_1 = b0f.f[b+i1]; k1_2 = b0f.f[b+i2];
+            k1_3 = b0f.f[b+i3]; k1_4 = b0f.f[b+i4]; k1_5 = b0f.f[b+i5];
+            k1_6 = b0f.f[b+i6]; k1_7 = b0f.f[b+i7]; k1_8 = b0f.f[b+i8];
+            d1 = k1_0*q0 + k1_1*q1 + k1_2*q2 + k1_3*q3 + k1_4*q4 + k1_5*q5 + k1_6*q6 + k1_7*q7 + k1_8*q8;
         }
         if (nb >= 3u) {
             uint b = blk_tok_base + (bstart + 2u) * 2304u;
-            d2 = b0f.f[b+i0]*q0 + b0f.f[b+i1]*q1 + b0f.f[b+i2]*q2 + b0f.f[b+i3]*q3 + b0f.f[b+i4]*q4
-               + b0f.f[b+i5]*q5 + b0f.f[b+i6]*q6 + b0f.f[b+i7]*q7 + b0f.f[b+i8]*q8;
+            k2_0 = b0f.f[b+i0]; k2_1 = b0f.f[b+i1]; k2_2 = b0f.f[b+i2];
+            k2_3 = b0f.f[b+i3]; k2_4 = b0f.f[b+i4]; k2_5 = b0f.f[b+i5];
+            k2_6 = b0f.f[b+i6]; k2_7 = b0f.f[b+i7]; k2_8 = b0f.f[b+i8];
+            d2 = k2_0*q0 + k2_1*q1 + k2_2*q2 + k2_3*q3 + k2_4*q4 + k2_5*q5 + k2_6*q6 + k2_7*q7 + k2_8*q8;
         }
         if (nb >= 4u) {
             uint b = blk_tok_base + (bstart + 3u) * 2304u;
-            d3 = b0f.f[b+i0]*q0 + b0f.f[b+i1]*q1 + b0f.f[b+i2]*q2 + b0f.f[b+i3]*q3 + b0f.f[b+i4]*q4
-               + b0f.f[b+i5]*q5 + b0f.f[b+i6]*q6 + b0f.f[b+i7]*q7 + b0f.f[b+i8]*q8;
+            k3_0 = b0f.f[b+i0]; k3_1 = b0f.f[b+i1]; k3_2 = b0f.f[b+i2];
+            k3_3 = b0f.f[b+i3]; k3_4 = b0f.f[b+i4]; k3_5 = b0f.f[b+i5];
+            k3_6 = b0f.f[b+i6]; k3_7 = b0f.f[b+i7]; k3_8 = b0f.f[b+i8];
+            d3 = k3_0*q0 + k3_1*q1 + k3_2*q2 + k3_3*q3 + k3_4*q4 + k3_5*q5 + k3_6*q6 + k3_7*q7 + k3_8*q8;
         }
         d0 = warp_sum(d0); d1 = warp_sum(d1); d2 = warp_sum(d2); d3 = warp_sum(d3);
         cur_dot = warp_sum(cur_dot); cur_ss = warp_sum(cur_ss);
@@ -217,28 +236,24 @@ void main() {
               o3 = pc_sc*r3, o4 = pc_sc*r4, o5 = pc_sc*r5,
               o6 = pc_sc*r6, o7 = pc_sc*r7, o8 = pc_sc*r8;
         if (nb >= 1u) {
-            uint b = blk_tok_base + bstart * 2304u;
-            o0 += p0*b0f.f[b+i0]; o1 += p0*b0f.f[b+i1]; o2 += p0*b0f.f[b+i2];
-            o3 += p0*b0f.f[b+i3]; o4 += p0*b0f.f[b+i4]; o5 += p0*b0f.f[b+i5];
-            o6 += p0*b0f.f[b+i6]; o7 += p0*b0f.f[b+i7]; o8 += p0*b0f.f[b+i8];
+            o0 += p0*k0_0; o1 += p0*k0_1; o2 += p0*k0_2;
+            o3 += p0*k0_3; o4 += p0*k0_4; o5 += p0*k0_5;
+            o6 += p0*k0_6; o7 += p0*k0_7; o8 += p0*k0_8;
         }
         if (nb >= 2u) {
-            uint b = blk_tok_base + (bstart + 1u) * 2304u;
-            o0 += p1*b0f.f[b+i0]; o1 += p1*b0f.f[b+i1]; o2 += p1*b0f.f[b+i2];
-            o3 += p1*b0f.f[b+i3]; o4 += p1*b0f.f[b+i4]; o5 += p1*b0f.f[b+i5];
-            o6 += p1*b0f.f[b+i6]; o7 += p1*b0f.f[b+i7]; o8 += p1*b0f.f[b+i8];
+            o0 += p1*k1_0; o1 += p1*k1_1; o2 += p1*k1_2;
+            o3 += p1*k1_3; o4 += p1*k1_4; o5 += p1*k1_5;
+            o6 += p1*k1_6; o7 += p1*k1_7; o8 += p1*k1_8;
         }
         if (nb >= 3u) {
-            uint b = blk_tok_base + (bstart + 2u) * 2304u;
-            o0 += p2*b0f.f[b+i0]; o1 += p2*b0f.f[b+i1]; o2 += p2*b0f.f[b+i2];
-            o3 += p2*b0f.f[b+i3]; o4 += p2*b0f.f[b+i4]; o5 += p2*b0f.f[b+i5];
-            o6 += p2*b0f.f[b+i6]; o7 += p2*b0f.f[b+i7]; o8 += p2*b0f.f[b+i8];
+            o0 += p2*k2_0; o1 += p2*k2_1; o2 += p2*k2_2;
+            o3 += p2*k2_3; o4 += p2*k2_4; o5 += p2*k2_5;
+            o6 += p2*k2_6; o7 += p2*k2_7; o8 += p2*k2_8;
         }
         if (nb >= 4u) {
-            uint b = blk_tok_base + (bstart + 3u) * 2304u;
-            o0 += p3*b0f.f[b+i0]; o1 += p3*b0f.f[b+i1]; o2 += p3*b0f.f[b+i2];
-            o3 += p3*b0f.f[b+i3]; o4 += p3*b0f.f[b+i4]; o5 += p3*b0f.f[b+i5];
-            o6 += p3*b0f.f[b+i6]; o7 += p3*b0f.f[b+i7]; o8 += p3*b0f.f[b+i8];
+            o0 += p3*k3_0; o1 += p3*k3_1; o2 += p3*k3_2;
+            o3 += p3*k3_3; o4 += p3*k3_4; o5 += p3*k3_5;
+            o6 += p3*k3_6; o7 += p3*k3_7; o8 += p3*k3_8;
         }
         uint out_q = tok_m * nq_wg + q;
         uint out_base = out_q * 2304u;
@@ -319,6 +334,88 @@ void main() {
         uint k4 = pc.a1 >> 2u;
         uint x_stride4 = ((pc.a4 != 0u) ? pc.a4 : pc.a1) >> 2u;
         uint xbase0 = pc.a2 >> 2u;
+        if (BATCH_M == 0u) {
+            // Tiled 64x64x16 F32 GEMM (16x16 threads, 4x4 outputs/thread, 64x weight reuse + L2 swizzle!)
+            uint n_rows = pc.a0;
+            uint n_tok = pc.a3 >> 1u;
+            uint gx = gl_NumWorkGroups.x;
+            uint gy = gl_NumWorkGroups.y;
+            uint lin = gl_WorkGroupID.y * gx + gl_WorkGroupID.x;
+            const uint GRP = 4u;
+            uint tpg = GRP * gy;
+            uint gid = lin / tpg;
+            uint first_r = gid * GRP;
+            uint gsz = min(gx - first_r, GRP);
+            uint in_g = lin - gid * tpg;
+            uint row0 = (first_r + (in_g % gsz)) * 64u;
+            uint tok0 = (in_g / gsz) * 64u;
+
+            uint tx = t & 15u;
+            uint ty = t >> 4u;
+            uint lr = t >> 2u;   // 0..63
+            uint lc4 = t & 3u;   // 0..3 (4 consecutive floats = 1 vec4)
+            uint r_load = row0 + lr;
+            uint m_load = tok0 + lr;
+            bool r_ok = (r_load < n_rows);
+            bool m_ok = (m_load < n_tok);
+
+            float c00 = 0.0, c01 = 0.0, c02 = 0.0, c03 = 0.0;
+            float c10 = 0.0, c11 = 0.0, c12 = 0.0, c13 = 0.0;
+            float c20 = 0.0, c21 = 0.0, c22 = 0.0, c23 = 0.0;
+            float c30 = 0.0, c31 = 0.0, c32 = 0.0, c33 = 0.0;
+
+            for (uint kb4 = 0u; kb4 < k4; kb4 += 4u) {
+                bool k_ok = (kb4 + lc4 < k4);
+                vec4 wv = (r_ok && k_ok) ? b0v4.v4[r_load * k4 + kb4 + lc4] : vec4(0.0);
+                vec4 xv = (m_ok && k_ok) ? b1v4.v4[m_load * x_stride4 + xbase0 + kb4 + lc4] : vec4(0.0);
+                uint cbase = lr * 17u + lc4 * 4u;
+                sh_f32_w[cbase]      = wv.x; sh_f32_w[cbase + 1u] = wv.y;
+                sh_f32_w[cbase + 2u] = wv.z; sh_f32_w[cbase + 3u] = wv.w;
+                sh_f32_x[cbase]      = xv.x; sh_f32_x[cbase + 1u] = xv.y;
+                sh_f32_x[cbase + 2u] = xv.z; sh_f32_x[cbase + 3u] = xv.w;
+                barrier();
+
+                for (uint kk = 0u; kk < 16u; ++kk) {
+                    float w0 = sh_f32_w[tx * 17u + kk],         w1 = sh_f32_w[(tx + 16u) * 17u + kk];
+                    float w2 = sh_f32_w[(tx + 32u) * 17u + kk], w3 = sh_f32_w[(tx + 48u) * 17u + kk];
+                    float x0 = sh_f32_x[ty * 17u + kk],         x1 = sh_f32_x[(ty + 16u) * 17u + kk];
+                    float x2 = sh_f32_x[(ty + 32u) * 17u + kk], x3 = sh_f32_x[(ty + 48u) * 17u + kk];
+                    c00 = fma(w0, x0, c00); c01 = fma(w0, x1, c01); c02 = fma(w0, x2, c02); c03 = fma(w0, x3, c03);
+                    c10 = fma(w1, x0, c10); c11 = fma(w1, x1, c11); c12 = fma(w1, x2, c12); c13 = fma(w1, x3, c13);
+                    c20 = fma(w2, x0, c20); c21 = fma(w2, x1, c21); c22 = fma(w2, x2, c22); c23 = fma(w2, x3, c23);
+                    c30 = fma(w3, x0, c30); c31 = fma(w3, x1, c31); c32 = fma(w3, x2, c32); c33 = fma(w3, x3, c33);
+                }
+                barrier();
+            }
+
+            uint r0 = row0 + tx, r1 = r0 + 16u, r2 = r0 + 32u, r3 = r0 + 48u;
+            uint m0 = tok0 + ty, m1 = m0 + 16u, m2 = m0 + 32u, m3 = m0 + 48u;
+            if (r0 < n_rows) {
+                if (m0 < n_tok) { b2f.f[m0 * n_rows + r0] = c00; }
+                if (m1 < n_tok) { b2f.f[m1 * n_rows + r0] = c01; }
+                if (m2 < n_tok) { b2f.f[m2 * n_rows + r0] = c02; }
+                if (m3 < n_tok) { b2f.f[m3 * n_rows + r0] = c03; }
+            }
+            if (r1 < n_rows) {
+                if (m0 < n_tok) { b2f.f[m0 * n_rows + r1] = c10; }
+                if (m1 < n_tok) { b2f.f[m1 * n_rows + r1] = c11; }
+                if (m2 < n_tok) { b2f.f[m2 * n_rows + r1] = c12; }
+                if (m3 < n_tok) { b2f.f[m3 * n_rows + r1] = c13; }
+            }
+            if (r2 < n_rows) {
+                if (m0 < n_tok) { b2f.f[m0 * n_rows + r2] = c20; }
+                if (m1 < n_tok) { b2f.f[m1 * n_rows + r2] = c21; }
+                if (m2 < n_tok) { b2f.f[m2 * n_rows + r2] = c22; }
+                if (m3 < n_tok) { b2f.f[m3 * n_rows + r2] = c23; }
+            }
+            if (r3 < n_rows) {
+                if (m0 < n_tok) { b2f.f[m0 * n_rows + r3] = c30; }
+                if (m1 < n_tok) { b2f.f[m1 * n_rows + r3] = c31; }
+                if (m2 < n_tok) { b2f.f[m2 * n_rows + r3] = c32; }
+                if (m3 < n_tok) { b2f.f[m3 * n_rows + r3] = c33; }
+            }
+            return;
+        }
         if (pc.a3 != 0u) {
             uint row = gl_WorkGroupID.x;
             if (row >= pc.a0) { return; }
@@ -361,6 +458,85 @@ void main() {
     }
 
     if (op == OP_LOOP_CTRL_UP) {
+        uint cur_slots = pc.a4 & 0xFFFFu;
+        uint dst_slots = pc.a4 >> 16u;
+        uint cur_stride = ((cur_slots != 0u) ? cur_slots : 1u) * pc.a0;
+        uint dst_stride = ((dst_slots != 0u) ? dst_slots : 1u) * pc.a0;
+        uint msg_stride = 4u * pc.a0;
+        if (BATCH_M == 0u) {
+            // Tiled 64 rows x 64 tokens dual-GEMM (K=64 = 4x16) + coalesced 256B LDS transpose epilogue!
+            uint n_rows = pc.a0;
+            uint n_tok = uint(pc.f0);
+            uint row0 = gl_WorkGroupID.x * 64u;
+            uint tok0 = gl_WorkGroupID.y * 64u;
+            uint lr = t >> 2u;   // 0..63
+            uint lc4 = t & 3u;   // 0..3
+            uint r_load = row0 + lr;
+            uint m_load = tok0 + lr;
+            bool r_ok = (r_load < n_rows);
+            bool m_ok = (m_load < n_tok);
+
+            uint tx = t & 15u;
+            uint ty = t >> 4u;
+            float g[4][4], f[4][4];
+            for (uint i = 0u; i < 4u; ++i) {
+                for (uint j = 0u; j < 4u; ++j) { g[i][j] = 0.0; f[i][j] = 0.0; }
+            }
+
+            for (uint kb4 = 0u; kb4 < 16u; kb4 += 4u) {
+                vec4 wgv = r_ok ? b0v4.v4[r_load * 16u + kb4 + lc4] : vec4(0.0);
+                vec4 wfv = r_ok ? b1v4.v4[r_load * 16u + kb4 + lc4] : vec4(0.0);
+                vec4 hv  = m_ok ? b2v4.v4[m_load * 16u + kb4 + lc4] : vec4(0.0);
+                uint cb = lr * 17u + lc4 * 4u;
+                sh_f32_w[cb] = wgv.x; sh_f32_w[cb + 1u] = wgv.y; sh_f32_w[cb + 2u] = wgv.z; sh_f32_w[cb + 3u] = wgv.w;
+                sh_f32_u[cb] = wfv.x; sh_f32_u[cb + 1u] = wfv.y; sh_f32_u[cb + 2u] = wfv.z; sh_f32_u[cb + 3u] = wfv.w;
+                sh_f32_x[cb] = hv.x;  sh_f32_x[cb + 1u] = hv.y;  sh_f32_x[cb + 2u] = hv.z;  sh_f32_x[cb + 3u] = hv.w;
+                barrier();
+
+                for (uint kk = 0u; kk < 16u; ++kk) {
+                    float x0 = sh_f32_x[ty * 17u + kk],         x1 = sh_f32_x[(ty + 16u) * 17u + kk];
+                    float x2 = sh_f32_x[(ty + 32u) * 17u + kk], x3 = sh_f32_x[(ty + 48u) * 17u + kk];
+                    for (uint i = 0u; i < 4u; ++i) {
+                        uint wi = (tx + i * 16u) * 17u + kk;
+                        float gw = sh_f32_w[wi];
+                        float fw = sh_f32_u[wi];
+                        g[i][0] = fma(gw, x0, g[i][0]); g[i][1] = fma(gw, x1, g[i][1]);
+                        g[i][2] = fma(gw, x2, g[i][2]); g[i][3] = fma(gw, x3, g[i][3]);
+                        f[i][0] = fma(fw, x0, f[i][0]); f[i][1] = fma(fw, x1, f[i][1]);
+                        f[i][2] = fma(fw, x2, f[i][2]); f[i][3] = fma(fw, x3, f[i][3]);
+                    }
+                }
+                barrier();
+            }
+
+            // Coalesced 16-token x 64-row LDS transpose epilogue (16 * 65 = 1040 <= 1088!)
+            uint r_out = t & 63u;
+            uint m_lane = t >> 6u; // 0..3
+            bool r_out_ok = (row0 + r_out < n_rows);
+            for (uint sp = 0u; sp < 4u; ++sp) {
+                uint m_base = tok0 + sp * 16u;
+                if (m_base >= n_tok) { break; }
+                for (uint i = 0u; i < 4u; ++i) {
+                    uint idx = ty * 65u + tx + i * 16u;
+                    sh_f32_w[idx] = tanh(g[i][sp]);
+                    sh_f32_u[idx] = tanh(f[i][sp]);
+                }
+                barrier();
+                uint m_lim = min(16u, n_tok - m_base);
+                if (r_out_ok) {
+                    for (uint mi = m_lane; mi < m_lim; mi += 4u) {
+                        uint m = m_base + mi;
+                        float cv = b3f.f[m * cur_stride + pc.a1 + row0 + r_out];
+                        float mv = b4f.f[m * msg_stride + pc.a2 + row0 + r_out];
+                        float tg = sh_f32_w[mi * 65u + r_out];
+                        float tf = sh_f32_u[mi * 65u + r_out];
+                        b5f.f[m * dst_stride + pc.a3 + row0 + r_out] = (cv - tf * cv) + tg * mv;
+                    }
+                }
+                barrier();
+            }
+            return;
+        }
         uint sub_row = lane >> 4u;
         uint sub_lane = lane & 15u;
         uint row = gl_WorkGroupID.x * 16u + warp * 2u + sub_row;
@@ -368,14 +544,8 @@ void main() {
         uint rbase4 = row * 16u + sub_lane;
         vec4 wgv = b0v4.v4[rbase4];
         vec4 wfv = b1v4.v4[rbase4];
-        uint cur_slots = pc.a4 & 0xFFFFu;
-        uint dst_slots = pc.a4 >> 16u;
-        uint cur_stride = ((cur_slots != 0u) ? cur_slots : 1u) * pc.a0;
-        uint dst_stride = ((dst_slots != 0u) ? dst_slots : 1u) * pc.a0;
-        uint msg_stride = 4u * pc.a0;
         for (uint m = 0u; m < BATCH_M; ++m) {
-            uint h0 = m * 64u + sub_lane * 4u;
-            vec4 hv = vec4(b2f.f[h0], b2f.f[h0 + 1u], b2f.f[h0 + 2u], b2f.f[h0 + 3u]);
+            vec4 hv = b2v4.v4[m * 16u + sub_lane];
             float g_acc = dot(wgv, hv);
             float f_acc = dot(wfv, hv);
             g_acc += subgroupShuffleXor(g_acc, 8u);
@@ -400,14 +570,100 @@ void main() {
         if (c >= pc.a0) { return; }
         uint ch = pc.a0;
         uint so = pc.a1 + c * 3u;
-        float x0 = b3f.f[so];
-        float x1 = b3f.f[so + 1u];
-        float x2 = b3f.f[so + 2u];
+        uint n_tok = (BATCH_M == 0u) ? pc.a4 : BATCH_M;
+        bool sum8 = ((pc.a3 & 4u) != 0u);
+
+        if ((pc.a3 & 16u) != 0u) {
+            // Multi-sequence ragged/batched conv: each token m updates its own sequence's conv_state!
+            // pc.f1 packs: low16 = sstride / 64, high16 = meta_slot_idx (meta_off = meta_slot_idx * sstride).
+            uint pk = floatBitsToUint(pc.f1);
+            uint sstride = (pk & 0xFFFFu) * 64u;
+            uint meta_off = (pk >> 16u) * sstride;
+            uint wo = c * 4u;
+            float w0 = b1f.f[wo], w1 = b1f.f[wo + 1u], w2 = b1f.f[wo + 2u], w3 = b1f.f[wo + 3u];
+            for (uint m = 0u; m < n_tok; ++m) {
+                uint seq_id = b3u.u[meta_off + m];
+                uint st_m = (1u + seq_id) * sstride + so;
+                float x0 = b3f.f[st_m], x1 = b3f.f[st_m + 1u], x2 = b3f.f[st_m + 2u];
+                float x3;
+                if (sum8) {
+                    uint base = m * 8u * ch + c;
+                    x3 = b0f.f[base] + b0f.f[base + ch] + b0f.f[base + 2u * ch] + b0f.f[base + 3u * ch]
+                       + b0f.f[base + 4u * ch] + b0f.f[base + 5u * ch] + b0f.f[base + 6u * ch] + b0f.f[base + 7u * ch];
+                } else {
+                    x3 = b0f.f[m * ch + c];
+                }
+                float y = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+                if ((pc.a3 & 1u) != 0u) {
+                    uint h = c >> pc.a2;
+                    uint d0 = (m * (ch >> pc.a2) + h) * 4u;
+                    y += x3 * b2f.f[d0] + x2 * b2f.f[d0 + 1u] + x1 * b2f.f[d0 + 2u] + x0 * b2f.f[d0 + 3u];
+                }
+                float o = (x3 + y) * pc.f0;
+                if ((pc.a3 & 2u) != 0u) { o += b4f.f[m * ch + c]; }
+                b5f.f[m * ch + c] = o;
+                b3f.f[st_m] = x1; b3f.f[st_m + 1u] = x2; b3f.f[st_m + 2u] = x3;
+            }
+            return;
+        }
+
+        if (BATCH_M == 0u && (pc.a3 & 8u) != 0u) {
+            // Fast state-commit pass for parallel prefill conv (gy=1).
+            // When pc.a2 == 0: updates live conv_state[so..so+2] from last 3 tokens.
+            // When pc.a2 != 0: writes rollback snapshots (m+1)*pc.a2 + so for m=0..n_tok without touching live state!
+            float s0 = b3f.f[so], s1 = b3f.f[so + 1u], s2 = b3f.f[so + 2u];
+            uint m_start = (pc.a2 == 0u && n_tok > 3u) ? (n_tok - 3u) : 0u;
+            for (uint m = m_start; m < n_tok; ++m) {
+                float xm;
+                if (sum8) {
+                    uint base = m * 8u * ch + c;
+                    xm = b0f.f[base] + b0f.f[base + ch] + b0f.f[base + 2u * ch] + b0f.f[base + 3u * ch]
+                       + b0f.f[base + 4u * ch] + b0f.f[base + 5u * ch] + b0f.f[base + 6u * ch] + b0f.f[base + 7u * ch];
+                } else {
+                    xm = b0f.f[m * ch + c];
+                }
+                s0 = s1; s1 = s2; s2 = xm;
+                if (pc.a2 != 0u) {
+                    uint dst_so = (m + 1u) * pc.a2 + so;
+                    b3f.f[dst_so] = s0; b3f.f[dst_so + 1u] = s1; b3f.f[dst_so + 2u] = s2;
+                }
+            }
+            if (pc.a2 == 0u) {
+                b3f.f[so] = s0; b3f.f[so + 1u] = s1; b3f.f[so + 2u] = s2;
+            }
+            return;
+        }
+
+        uint m_begin = (BATCH_M == 0u) ? (gl_WorkGroupID.y * 32u) : 0u;
+        uint m_end = (BATCH_M == 0u) ? min(m_begin + 32u, n_tok) : BATCH_M;
+        if (m_begin >= n_tok) { return; }
+
+        float x0, x1, x2;
+        if (m_begin == 0u) {
+            x0 = b3f.f[so];
+            x1 = b3f.f[so + 1u];
+            x2 = b3f.f[so + 2u];
+        } else {
+            uint ma = m_begin - 3u, mb = m_begin - 2u, mc = m_begin - 1u;
+            if (sum8) {
+                uint ba = ma * 8u * ch + c, bb = mb * 8u * ch + c, bc = mc * 8u * ch + c;
+                x0 = b0f.f[ba] + b0f.f[ba + ch] + b0f.f[ba + 2u*ch] + b0f.f[ba + 3u*ch]
+                   + b0f.f[ba + 4u*ch] + b0f.f[ba + 5u*ch] + b0f.f[ba + 6u*ch] + b0f.f[ba + 7u*ch];
+                x1 = b0f.f[bb] + b0f.f[bb + ch] + b0f.f[bb + 2u*ch] + b0f.f[bb + 3u*ch]
+                   + b0f.f[bb + 4u*ch] + b0f.f[bb + 5u*ch] + b0f.f[bb + 6u*ch] + b0f.f[bb + 7u*ch];
+                x2 = b0f.f[bc] + b0f.f[bc + ch] + b0f.f[bc + 2u*ch] + b0f.f[bc + 3u*ch]
+                   + b0f.f[bc + 4u*ch] + b0f.f[bc + 5u*ch] + b0f.f[bc + 6u*ch] + b0f.f[bc + 7u*ch];
+            } else {
+                x0 = b0f.f[ma * ch + c];
+                x1 = b0f.f[mb * ch + c];
+                x2 = b0f.f[mc * ch + c];
+            }
+        }
         uint wo = c * 4u;
         float w0 = b1f.f[wo], w1 = b1f.f[wo + 1u], w2 = b1f.f[wo + 2u], w3 = b1f.f[wo + 3u];
-        for (uint m = 0u; m < BATCH_M; ++m) {
+        for (uint m = m_begin; m < m_end; ++m) {
             float x3;
-            if ((pc.a3 & 4u) != 0u) {
+            if (sum8) {
                 uint base = m * 8u * ch + c;
                 x3 = b0f.f[base] + b0f.f[base + ch] + b0f.f[base + 2u * ch] + b0f.f[base + 3u * ch]
                    + b0f.f[base + 4u * ch] + b0f.f[base + 5u * ch] + b0f.f[base + 6u * ch] + b0f.f[base + 7u * ch];
@@ -424,8 +680,13 @@ void main() {
             if ((pc.a3 & 2u) != 0u) { o += b4f.f[m * ch + c]; }
             b5f.f[m * ch + c] = o;
             x0 = x1; x1 = x2; x2 = x3;
-            uint dst_so = (BATCH_M == 1u) ? so : ((m + 1u) * pc.a4 + so);
-            b3f.f[dst_so] = x0; b3f.f[dst_so + 1u] = x1; b3f.f[dst_so + 2u] = x2;
+            if (BATCH_M > 1u) {
+                uint dst_so = (m + 1u) * pc.a4 + so;
+                b3f.f[dst_so] = x0; b3f.f[dst_so + 1u] = x1; b3f.f[dst_so + 2u] = x2;
+            }
+        }
+        if (BATCH_M == 1u) {
+            b3f.f[so] = x0; b3f.f[so + 1u] = x1; b3f.f[so + 2u] = x2;
         }
         return;
     }
@@ -556,6 +817,42 @@ void main() {
                 }
             }
             b1u.u[0] = uniq;
+        }
+        return;
+    }
+
+    if (op == OP_MOE_GROUP) {
+        // Build CSR sorted_slots (b3u) + flat tile worklist (b1u: [n_tiles, (eid, start, len)*])
+        // from b0u = exp_ids[0..a0]. a1 = tile_m (32).
+        if (t < 128u) { sm_cnt[t] = 0u; }
+        barrier();
+        for (uint s = t; s < pc.a0; s += 256u) {
+            atomicAdd(sm_cnt[b0u.u[s]], 1u);
+        }
+        barrier();
+        if (t == 0u) {
+            uint off = 0u;
+            uint n_tiles = 0u;
+            uint tm = pc.a1;
+            for (uint e = 0u; e < 128u; ++e) {
+                uint cnt = sm_cnt[e];
+                sm_off[e] = off;
+                for (uint p = 0u; p < cnt; p += tm) {
+                    uint tb = 1u + n_tiles * 3u;
+                    b1u.u[tb]      = e;
+                    b1u.u[tb + 1u] = off + p;
+                    b1u.u[tb + 2u] = min(tm, cnt - p);
+                    n_tiles++;
+                }
+                off += cnt;
+            }
+            b1u.u[0] = n_tiles;
+        }
+        barrier();
+        for (uint s = t; s < pc.a0; s += 256u) {
+            uint e = b0u.u[s];
+            uint dst = atomicAdd(sm_off[e], 1u);
+            b3u.u[dst] = s;
         }
         return;
     }

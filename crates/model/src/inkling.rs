@@ -53,7 +53,10 @@ impl InklingConfig {
         let n_phys = u("block_count")? as usize;
         let core_start = u("loop.start")? as usize;
         let core_end = u("loop.end")? as usize;
-        let n_passes = u("loop.count")? as usize;
+        let mut n_passes = u("loop.count")? as usize;
+        if let Some(lp) = std::env::var("LUNATIC_LOOP_PASSES").ok().and_then(|s| s.parse::<usize>().ok()) {
+            n_passes = lp.clamp(1, 6);
+        }
         let gate_rank = u("loop.gate_rank")? as usize;
         let n_embd = u("embedding_length")? as usize;
         let n_ff_exp = m
