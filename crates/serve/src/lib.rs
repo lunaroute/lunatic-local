@@ -15,6 +15,8 @@ pub mod http;
 #[cfg(feature = "vulkan")]
 pub enum ModelGraph {
     Qwen(model::Config, model::gpu::GpuDecode),
+    Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
+    Flint(model::flint_gpu::FlintGpu),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
 }
 
@@ -121,17 +123,18 @@ impl Engine {
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             let (graph, extra_stops) = if arch == "inkling2_loop" {
+                let eff_nd = if n_draft == usize::MAX { 3 } else { n_draft };
                 let cfg = model::inkling::InklingConfig::from_gguf(&g)?;
-                let batch_m = if draft_path.is_some() && n_draft > 0 { n_draft + 1 } else { 4 };
+                let batch_m = if draft_path.is_some() && eff_nd > 0 { eff_nd + 1 } else { 4 };
                 let slots = std::env::var("LUNATIC_SLOTS")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1);
                 let ig = model::inkling_gpu::InklingGpu::new_with_slots(&g, &cfg, &sc, &gpu, ctx, batch_m, slots)?;
-                let dspark = if let Some(dp) = draft_path.filter(|_| n_draft > 0) {
+                let dspark = if let Some(dp) = draft_path.filter(|_| eff_nd > 0) {
                     let gd = gguf::Gguf::open(dp)?;
                     let dcfg = model::dspark::DsparkConfig::from_gguf(&gd)?;
-                    Some(model::dspark_gpu::DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, n_draft)?)
+                    Some(model::dspark_gpu::DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, eff_nd)?)
                 } else {
                     None
                 };
@@ -142,6 +145,32 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Inkling(ig, dspark), stops)
+            } else if arch == "qwen4exp" {
+                // Qwen4-35B-A3B sweet spot on UMA Vulkan is n_draft=1 (M=2 verify, ~80% accept, ~38 t/s).
+                let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
+                let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
+                let load_mtp = eff_nd > 0;
+                let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
+                let q4 = model::qwen4_gpu::Qwen4Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, None, load_mtp)?;
+                let mut stops = Vec::new();
+                if let Ok(v) = tok.encode("<|im_end|>") {
+                    if v.len() == 1 {
+                        stops.push(v[0]);
+                    }
+                }
+                (ModelGraph::Qwen4(q4, eff_nd), stops)
+            } else if arch == "flint" {
+                let cfg = model::flint::FlintConfig::from_gguf(&g)?;
+                let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+                let mut stops = Vec::new();
+                for s in ["<|end_of_text|>", "<|user|>", "<|observation|>"] {
+                    if let Ok(v) = tok.encode(s) {
+                        if v.len() == 1 {
+                            stops.push(v[0]);
+                        }
+                    }
+                }
+                (ModelGraph::Flint(fl), stops)
             } else {
                 let cfg = model::Config::from_gguf(&g)?;
                 let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -170,6 +199,8 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
+                ModelGraph::Qwen4(q4, nd) => q4.has_mtp && *nd > 0,
+                ModelGraph::Flint(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -201,6 +232,17 @@ impl Engine {
         }
     }
 
+    pub fn is_flint(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Flint(_)),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(_) => false,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
     pub fn is_stop_token(&self, t: u32) -> bool {
         t == self.tok.eos() || self.extra_stops.contains(&t)
     }
@@ -217,6 +259,8 @@ impl Engine {
     ) -> String {
         if self.is_inkling() {
             Self::render_chat_inkling_effort(system, messages, reasoning_effort)
+        } else if self.is_flint() {
+            Self::render_chat_flint(system, messages)
         } else {
             Self::render_chat(system, messages)
         }
@@ -246,6 +290,22 @@ impl Engine {
                             qg.reset_state(gpu)?;
                             qg.reset_draft_kv(gpu)?;
                             let _ = qg.mtp_generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                        }
+                        ModelGraph::Qwen4(q4, nd) => {
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            let use_mtp = greedy && q4.has_mtp && *nd > 0;
+                            let prefix = q4.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                            let suffix = &ids[prefix..];
+                            if use_mtp {
+                                let _ = q4.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                            } else {
+                                let _ = q4.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                            }
+                        }
+                        ModelGraph::Flint(fl) => {
+                            let prefix = fl.restore_prefix_or_reset(gpu, ids)?;
+                            let suffix = &ids[prefix..];
+                            let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
                         ModelGraph::Inkling(ig, dspark) => {
                             ig.reset_state(gpu)?;
@@ -299,6 +359,25 @@ impl Engine {
             s.push_str("<|im_end|>\n");
         }
         s.push_str("<|im_start|>assistant\n");
+        s
+    }
+
+    pub fn render_chat_flint(system: Option<&str>, messages: &[(String, String)]) -> String {
+        let mut s = String::new();
+        if let Some(sys) = system {
+            s.push_str("<|system|>");
+            s.push_str(sys);
+        }
+        for (role, content) in messages {
+            match role.as_str() {
+                "system" => { s.push_str("<|system|>"); s.push_str(content); }
+                "developer" => { s.push_str("<|developer|>"); s.push_str(content); }
+                "assistant" => { s.push_str("<|assistant|>"); s.push_str(content); }
+                "tool" => { s.push_str("<|observation|><tool_response>"); s.push_str(content); s.push_str("</tool_response>"); }
+                _ => { s.push_str("<|user|>"); s.push_str(content); }
+            }
+        }
+        s.push_str("<|assistant|>");
         s
     }
 

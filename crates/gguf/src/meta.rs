@@ -73,6 +73,13 @@ impl Meta {
         }
     }
 
+    pub fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        match self.map.get(key)? {
+            Value::Arr(items) => Some(items.iter().filter_map(|v| v.as_u64()).collect()),
+            _ => None,
+        }
+    }
+
     pub fn get_str(&self, key: &str) -> Option<&str> {
         match self.map.get(key)? { Value::Str(s) => Some(s), _ => None }
     }

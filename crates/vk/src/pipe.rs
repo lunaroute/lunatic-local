@@ -9,6 +9,8 @@ pub enum Item<'a> {
     Dispatch(&'a Pipe, &'a [u8], u32),
     /// 2D compute dispatch (groups_x, groups_y, barrier_before)
     Dispatch2(&'a Pipe, &'a [u8], u32, u32, bool),
+    /// 3D compute dispatch (groups_x, groups_y, groups_z, barrier_before)
+    Dispatch3(&'a Pipe, &'a [u8], u32, u32, u32, bool),
     Copy(&'a Buf, u64, &'a Buf, u64, u64),
     Fill(&'a Buf, u64, u64, u32, bool),
 }
@@ -192,6 +194,7 @@ impl Gpu {
         self.new_pipe_sg(spv, bufs, push_size, local_size, spec, self.required_subgroup_size)
     }
 
+    /// Create a compute pipeline with optional required subgroup size (`Some(16)` or `16` for Intel Xe2/Xe3 XMX, `Some(32)` for AMD WMMA).
     pub fn new_pipe_sg(
         &self,
         spv: &[u8],
@@ -199,9 +202,10 @@ impl Gpu {
         push_size: u32,
         local_size: u32,
         spec: &[(u32, u32)],
-        req_sg_override: Option<u32>,
+        req_sg_override: impl Into<Option<u32>>,
     ) -> Result<Pipe> {
         unsafe {
+            let req_sg_override = req_sg_override.into().filter(|&sz| sz > 0);
             let use_req_sg = req_sg_override.filter(|&sz| {
                 self.has_ssc
                     && sz >= self.subgroup.1
@@ -346,7 +350,9 @@ impl Gpu {
             for i in 0..iters {
                 for (n, it) in items.iter().enumerate() {
                     let need_bar = match it {
-                        Item::Dispatch2(_, _, _, _, bar) | Item::Fill(_, _, _, _, bar) => *bar,
+                        Item::Dispatch2(_, _, _, _, bar)
+                        | Item::Dispatch3(_, _, _, _, _, bar)
+                        | Item::Fill(_, _, _, _, bar) => *bar,
                         _ => true,
                     };
                     if (i > 0 || n > 0) && need_bar {
@@ -408,6 +414,28 @@ impl Gpu {
                             );
                             self.device.cmd_dispatch(cmd, *gx, *gy, 1);
                         }
+                        Item::Dispatch3(pipe, push, gx, gy, gz, _) => {
+                            if pipe.pipeline != cur_pipe {
+                                self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                                cur_pipe = pipe.pipeline;
+                            }
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                pipe.layout,
+                                0,
+                                &[pipe.set],
+                                &[],
+                            );
+                            self.device.cmd_push_constants(
+                                cmd,
+                                pipe.layout,
+                                vk::ShaderStageFlags::COMPUTE,
+                                0,
+                                push,
+                            );
+                            self.device.cmd_dispatch(cmd, *gx, *gy, *gz);
+                        }
                         Item::Copy(src, src_off, dst, dst_off, size) => {
                             let region = vk::BufferCopy::default()
                                 .src_offset(*src_off)
@@ -445,24 +473,67 @@ impl Gpu {
             let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
             self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
             let mut cur_pipe = vk::Pipeline::null();
+            let mut has_transfer_pending = false;
             for (n, it) in items.iter().enumerate() {
+                let is_copy = matches!(it, Item::Copy(..) | Item::Fill(..));
                 let need_bar = match it {
-                    Item::Dispatch2(_, _, _, _, bar) | Item::Fill(_, _, _, _, bar) => *bar,
+                    Item::Dispatch2(_, _, _, _, bar)
+                    | Item::Dispatch3(_, _, _, _, _, bar)
+                    | Item::Fill(_, _, _, _, bar) => *bar,
                     _ => true,
                 };
-                if n > 0 && need_bar {
-                    let bar = vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
-                    self.device.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[bar],
-                        &[],
-                        &[],
-                    );
+                if n > 0 && (need_bar || is_copy || has_transfer_pending) {
+                    if !is_copy && !has_transfer_pending {
+                        // Compute-only barrier: avoids full BLT/transfer flush on Intel Mesa ANV!
+                        let bar = vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                        self.device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[bar],
+                            &[],
+                            &[],
+                        );
+                    } else {
+                        let (src_stage, src_acc) = if has_transfer_pending {
+                            (
+                                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                                vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                            )
+                        } else {
+                            (vk::PipelineStageFlags::COMPUTE_SHADER, vk::AccessFlags::SHADER_WRITE)
+                        };
+                        let (dst_stage, dst_acc) = if is_copy {
+                            (
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                            )
+                        } else {
+                            (
+                                vk::PipelineStageFlags::COMPUTE_SHADER,
+                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                            )
+                        };
+                        let bar = vk::MemoryBarrier::default().src_access_mask(src_acc).dst_access_mask(dst_acc);
+                        self.device.cmd_pipeline_barrier(
+                            cmd,
+                            src_stage,
+                            dst_stage,
+                            vk::DependencyFlags::empty(),
+                            &[bar],
+                            &[],
+                            &[],
+                        );
+                        if !is_copy {
+                            has_transfer_pending = false;
+                        }
+                    }
+                }
+                if is_copy {
+                    has_transfer_pending = true;
                 }
                 match it {
                     Item::Dispatch(pipe, push, groups) => {
@@ -482,6 +553,15 @@ impl Gpu {
                         self.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set], &[]);
                         self.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
                         self.device.cmd_dispatch(cmd, *gx, *gy, 1);
+                    }
+                    Item::Dispatch3(pipe, push, gx, gy, gz, _) => {
+                        if pipe.pipeline != cur_pipe {
+                            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                            cur_pipe = pipe.pipeline;
+                        }
+                        self.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set], &[]);
+                        self.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+                        self.device.cmd_dispatch(cmd, *gx, *gy, *gz);
                     }
                     Item::Copy(src, src_off, dst, dst_off, size) => {
                         let region = vk::BufferCopy::default().src_offset(*src_off).dst_offset(*dst_off).size(*size);

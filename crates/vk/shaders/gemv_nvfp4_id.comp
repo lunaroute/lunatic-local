@@ -1,22 +1,24 @@
 #version 450
-// Expert-indexed NVFP4 decode GEMV via dp4a (LDS-pinned activations + 64-bit uvec2 weight loads + ue4m3 LUT).
-// Sidecar Nvfp4 layout:
-//   codes  : 32 B = 4 uvec2s per 64-weight block (1 uvec2 per 16-elem sub-block)
-//   params :  4 B = 1 u32    per 64-weight block (4 uint8 ue4m3 sub-scales)
-// 4 lanes per 64-weight block => 8 blocks (512 weights) per 32-lane warp iteration!
-// Activations + scales for all active slots (cnt <= M <= 8) are staged ONCE into LDS so 100% of
-// L0 vector cache and VMEM load bandwidth stays dedicated to streaming NVFP4 expert weights!
+// Expert-indexed NVFP4 decode GEMV via dp4a (`uvec2` codes + `ivec4` acts).
+// - M == 1: direct streaming with spec-const SWAR/pair_tab, 1-in-4 params shuffle, optional 2-row/warp MLP,
+//   and arbitrary K (handles Flint w_o K=4096 and w_down K=6144 with zero LDS overhead).
+// - M > 1 (up to M=8): LDS-pinned activations + scales (`sh_act`, `sh_sa`) + `ue4m3_tab` LUT so 100% of
+//   VMEM bandwidth stays dedicated to streaming shared NVFP4 expert weights across deduplicated slots.
 //
-// Dispatch: (ceil(n_rows / 8), n_expert_used, 1), local_size_x = 256.
+// Dispatch: (ceil(n_rows / (TWO_ROWS!=0 && M==1 ? 16 : 8)), n_expert_used or uniq_cnt, 1), local_size_x = 256.
 // Bindings:
 //   0 codes (uvec2), 1 params, 2 int8 acts (ivec4), 3 act scales,
-//   4 ids/dedup, 5 w_scale (f32[128]), 6 r_weight, 7 out
+//   4 ids/dedup, 5 w_scale, 6 r_weight, 7 out
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint M = 1;
+// Spec const USE_SWAR: 1 = pure register SWAR E2M1 (zero SLM/barrier, best for K<=2048); 0 = 256-entry pair_tab.
+layout(constant_id = 1) const uint USE_SWAR = 0;
+// Spec const TWO_ROWS: 1 = 2 rows/warp (2x MLP, 16 rows/WG) for M==1 short-K large grids (e.g. Flint moe_down K=512).
+layout(constant_id = 2) const uint TWO_ROWS = 0;
 
 layout(binding = 0) readonly buffer Cd2 { uvec2 codes2[]; } c2;
 layout(binding = 1) readonly buffer Pr  { uint params[]; } p;
@@ -28,8 +30,8 @@ layout(binding = 6) readonly buffer Rw  { float rw[]; } rwb;
 layout(binding = 7) writeonly buffer O  { float outv[]; } o;
 
 layout(push_constant) uniform PC {
-    uint n_rows;         // rows per expert (2304)
-    uint n_blocks64;     // k / 64 (36 for gate_up, 18 for down)
+    uint n_rows;         // rows per expert
+    uint n_blocks64;     // k / 64
     uint act_stride_u32; // 0 for M=1 gate_up, k/4 otherwise
     uint sa_stride;      // 0 for M=1 gate_up, k/32 otherwise
     uint apply_rw;       // 0 for gate_up, 1 for down
@@ -40,12 +42,16 @@ const int E2M1_C[16] = int[16](
     0, -1, -2, -3, -4, -6, -8, -12
 );
 
-shared int   pair_tab[256];
-shared float ue4m3_tab[256];
-shared ivec4 sh_act[M][144]; // up to k=2304 (144 ivec4s = 2.25 KB per slot)
-shared float sh_sa[M][72];   // up to 72 Q8 scales per slot
+const uint SH_ACT_SZ = (M > 1u) ? 144u : 1u;
+const uint SH_SA_SZ  = (M > 1u) ? 72u : 1u;
+const uint UE4_SZ    = (M > 1u) ? 256u : 1u;
 
-float ue4m3_half_build(uint u) {
+shared int   pair_tab[256];
+shared float ue4m3_tab[UE4_SZ];
+shared ivec4 sh_act[M][SH_ACT_SZ];
+shared float sh_sa[M][SH_SA_SZ];
+
+float ue4m3_half(uint u) {
     if (u == 0u || u == 0x7Fu) { return 0.0; }
     uint e = (u >> 3u) & 15u;
     uint m = u & 7u;
@@ -54,6 +60,16 @@ float ue4m3_half_build(uint u) {
 }
 
 int e2m1_pack4(uint nibs) {
+    if (M == 1u && USE_SWAR != 0u) {
+        uint m = nibs & 0x07070707u;
+        uint ge5 = ((m + 0x03030303u) >> 3u) & 0x01010101u;
+        uint ge6 = ((m + 0x02020202u) >> 3u) & 0x01010101u;
+        uint eq7 = ((m + 0x01010101u) >> 3u) & 0x01010101u;
+        uint mag = m + ge5 + ge6 + eq7 * 3u;
+        uint nz  = ((m + 0x07070707u) >> 3u) & 0x01010101u;
+        uint s   = ((nibs >> 3u) & 0x01010101u) & nz;
+        return int((mag ^ (s * 0xFFu)) + s);
+    }
     uint i01 = (nibs & 15u) | (((nibs >> 8u) & 15u) << 4u);
     uint i23 = ((nibs >> 16u) & 15u) | (((nibs >> 24u) & 15u) << 4u);
     uint p01 = uint(pair_tab[i01]) & 0xFFFFu;
@@ -69,45 +85,134 @@ int dp16(ivec4 w, ivec4 a) {
 }
 
 void main() {
-    if (M > 1u && gl_WorkGroupID.y >= idb.ids[0]) { return; }
-
     uint t = gl_LocalInvocationIndex;
-    pair_tab[t] = int((uint(E2M1_C[t & 15u]) & 0xFFu) | ((uint(E2M1_C[t >> 4u]) & 0xFFu) << 8u));
-    ue4m3_tab[t] = ue4m3_half_build(t);
 
-    uint eid, cnt;
-    uint sl0, sl1 = 0u, sl2 = 0u, sl3 = 0u, sl4 = 0u, sl5 = 0u, sl6 = 0u, sl7 = 0u;
     if (M == 1u) {
-        sl0 = gl_WorkGroupID.y;
-        eid = idb.ids[sl0];
-        cnt = 1u;
-    } else {
-        uint ubase = 1u + gl_WorkGroupID.y * (2u + M);
-        eid = idb.ids[ubase];
-        cnt = idb.ids[ubase + 1u];
-        sl0 = idb.ids[ubase + 2u];
-        sl1 = (M > 1u && cnt > 1u) ? idb.ids[ubase + 3u] : 0u;
-        sl2 = (M > 2u && cnt > 2u) ? idb.ids[ubase + 4u] : 0u;
-        sl3 = (M > 3u && cnt > 3u) ? idb.ids[ubase + 5u] : 0u;
-        sl4 = (M > 4u && cnt > 4u) ? idb.ids[ubase + 6u] : 0u;
-        sl5 = (M > 5u && cnt > 5u) ? idb.ids[ubase + 7u] : 0u;
-        sl6 = (M > 6u && cnt > 6u) ? idb.ids[ubase + 8u] : 0u;
-        sl7 = (M > 7u && cnt > 7u) ? idb.ids[ubase + 9u] : 0u;
+        if (USE_SWAR == 0u) {
+            pair_tab[t] = int((uint(E2M1_C[t & 15u]) & 0xFFu) | ((uint(E2M1_C[t >> 4u]) & 0xFFu) << 8u));
+            barrier();
+        }
+        uint lane = t & 31u;
+        uint warp = t >> 5u;
+        uint lb = lane >> 2u;
+        uint sub = lane & 3u;
+        uint leader = lane & ~3u;
+
+        if (TWO_ROWS != 0u) {
+            uint row0 = (gl_WorkGroupID.x * 8u + warp) * 2u;
+            if (row0 >= pc.n_rows) { return; }
+            uint row1 = row0 + 1u;
+            bool has1 = row1 < pc.n_rows;
+            uint slot = gl_WorkGroupID.y;
+            uint eid = idb.ids[slot];
+            uint tr0 = eid * pc.n_rows + row0;
+            uint tr1 = has1 ? (tr0 + 1u) : tr0;
+            uint cb0 = tr0 * pc.n_blocks64 * 4u;
+            uint cb1 = tr1 * pc.n_blocks64 * 4u;
+            uint pb0 = tr0 * pc.n_blocks64;
+            uint pb1 = tr1 * pc.n_blocks64;
+            uint a4_off = (slot * pc.act_stride_u32) >> 2u;
+            uint sa_off = slot * pc.sa_stride;
+
+            float acc0 = 0.0, acc1 = 0.0;
+            for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
+                uint blk = base + lb;
+                uint p0_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pb0 + blk] : 0u;
+                uint p1_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pb1 + blk] : 0u;
+                uint pw0 = subgroupShuffle(p0_own, leader);
+                uint pw1 = subgroupShuffle(p1_own, leader);
+                if (blk < pc.n_blocks64) {
+                    uvec2 v0 = c2.codes2[cb0 + blk * 4u + sub];
+                    uvec2 v1 = c2.codes2[cb1 + blk * 4u + sub];
+                    ivec4 av = act4.a4[a4_off + blk * 4u + sub];
+                    uint q8_blk = blk * 2u + (sub >> 1u);
+                    float sa = asc.s[sa_off + q8_blk];
+                    float ds0 = ue4m3_half((pw0 >> (sub * 8u)) & 0xFFu);
+                    float ds1 = ue4m3_half((pw1 >> (sub * 8u)) & 0xFFu);
+                    ivec4 w0 = ivec4(e2m1_pack4(v0.x & 0x0F0F0F0Fu), e2m1_pack4(v0.y & 0x0F0F0F0Fu),
+                                     e2m1_pack4((v0.x >> 4u) & 0x0F0F0F0Fu), e2m1_pack4((v0.y >> 4u) & 0x0F0F0F0Fu));
+                    ivec4 w1 = ivec4(e2m1_pack4(v1.x & 0x0F0F0F0Fu), e2m1_pack4(v1.y & 0x0F0F0F0Fu),
+                                     e2m1_pack4((v1.x >> 4u) & 0x0F0F0F0Fu), e2m1_pack4((v1.y >> 4u) & 0x0F0F0F0Fu));
+                    acc0 += float(dp16(w0, av)) * (sa * ds0);
+                    acc1 += float(dp16(w1, av)) * (sa * ds1);
+                }
+            }
+            acc0 += subgroupShuffleXor(acc0, 16u); acc0 += subgroupShuffleXor(acc0, 8u);
+            acc0 += subgroupShuffleXor(acc0, 4u);  acc0 += subgroupShuffleXor(acc0, 2u);
+            acc0 += subgroupShuffleXor(acc0, 1u);
+            acc1 += subgroupShuffleXor(acc1, 16u); acc1 += subgroupShuffleXor(acc1, 8u);
+            acc1 += subgroupShuffleXor(acc1, 4u);  acc1 += subgroupShuffleXor(acc1, 2u);
+            acc1 += subgroupShuffleXor(acc1, 1u);
+            if (lane == 0u) {
+                float sc = wsb.ws[eid] * ((pc.apply_rw != 0u) ? rwb.rw[slot] : 1.0);
+                o.outv[slot * pc.n_rows + row0] = acc0 * sc;
+                if (has1) { o.outv[slot * pc.n_rows + row1] = acc1 * sc; }
+            }
+            return;
+        }
+
+        uint row = gl_WorkGroupID.x * 8u + warp;
+        if (row >= pc.n_rows) { return; }
+        uint slot = gl_WorkGroupID.y;
+        uint eid = idb.ids[slot];
+        uint total_row = eid * pc.n_rows + row;
+        uint cbase = total_row * pc.n_blocks64 * 4u;
+        uint pbase = total_row * pc.n_blocks64;
+        uint a4_off = (slot * pc.act_stride_u32) >> 2u;
+        uint sa_off = slot * pc.sa_stride;
+
+        float acc = 0.0;
+        for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
+            uint blk = base + lb;
+            uint p_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pbase + blk] : 0u;
+            uint p_word = subgroupShuffle(p_own, leader);
+            if (blk < pc.n_blocks64) {
+                uvec2 v = c2.codes2[cbase + blk * 4u + sub];
+                float ds = ue4m3_half((p_word >> (sub * 8u)) & 0xFFu);
+                uint q8_blk = blk * 2u + (sub >> 1u);
+                ivec4 av = act4.a4[a4_off + blk * 4u + sub];
+                ivec4 w4 = ivec4(e2m1_pack4(v.x & 0x0F0F0F0Fu), e2m1_pack4(v.y & 0x0F0F0F0Fu),
+                                 e2m1_pack4((v.x >> 4u) & 0x0F0F0F0Fu), e2m1_pack4((v.y >> 4u) & 0x0F0F0F0Fu));
+                acc += float(dp16(w4, av)) * asc.s[sa_off + q8_blk] * ds;
+            }
+        }
+        acc += subgroupShuffleXor(acc, 16u); acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);  acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+        if (lane == 0u) {
+            float y = acc * wsb.ws[eid];
+            if (pc.apply_rw != 0u) { y *= rwb.rw[slot]; }
+            o.outv[slot * pc.n_rows + row] = y;
+        }
+        return;
     }
 
-    // Cooperatively pin active slot activations + scales into LDS once per workgroup!
+    // M > 1: LDS-pinned deduplicated expert GEMM (up to M = 8, k <= 2304).
+    if (gl_WorkGroupID.y >= idb.ids[0]) { return; }
+
+    pair_tab[t] = int((uint(E2M1_C[t & 15u]) & 0xFFu) | ((uint(E2M1_C[t >> 4u]) & 0xFFu) << 8u));
+    ue4m3_tab[t] = ue4m3_half(t);
+
+    uint ubase = 1u + gl_WorkGroupID.y * (2u + M);
+    uint eid = idb.ids[ubase];
+    uint cnt = idb.ids[ubase + 1u];
+    uint sl0 = idb.ids[ubase + 2u];
+    uint sl1 = (M > 1u && cnt > 1u) ? idb.ids[ubase + 3u] : 0u;
+    uint sl2 = (M > 2u && cnt > 2u) ? idb.ids[ubase + 4u] : 0u;
+    uint sl3 = (M > 3u && cnt > 3u) ? idb.ids[ubase + 5u] : 0u;
+    uint sl4 = (M > 4u && cnt > 4u) ? idb.ids[ubase + 6u] : 0u;
+    uint sl5 = (M > 5u && cnt > 5u) ? idb.ids[ubase + 7u] : 0u;
+    uint sl6 = (M > 6u && cnt > 6u) ? idb.ids[ubase + 8u] : 0u;
+    uint sl7 = (M > 7u && cnt > 7u) ? idb.ids[ubase + 9u] : 0u;
+
     uint n_a4 = pc.n_blocks64 * 4u;
     uint n_sa = pc.n_blocks64 * 2u;
     uint stride4 = pc.act_stride_u32 >> 2u;
     uint slots[8] = uint[8](sl0, sl1, sl2, sl3, sl4, sl5, sl6, sl7);
     for (uint s = 0u; s < cnt; ++s) {
-        uint as_idx = (M == 1u) ? sl0 : ((pc.apply_rw == 0u) ? (slots[s] >> 3u) : slots[s]);
-        if (t < n_a4) {
-            sh_act[s][t] = act4.a4[as_idx * stride4 + t];
-        }
-        if (t < n_sa) {
-            sh_sa[s][t] = asc.s[as_idx * pc.sa_stride + t];
-        }
+        uint as_idx = (pc.apply_rw == 0u) ? (slots[s] >> 3u) : slots[s];
+        if (t < n_a4) { sh_act[s][t] = act4.a4[as_idx * stride4 + t]; }
+        if (t < n_sa) { sh_sa[s][t] = asc.s[as_idx * pc.sa_stride + t]; }
     }
     barrier();
 
@@ -116,10 +221,8 @@ void main() {
     uint row = gl_WorkGroupID.x * 8u + warp;
     if (row >= pc.n_rows) { return; }
 
-    // 4 lanes per 64-weight block => 8 blocks (512 weights) per 32-lane warp iteration!
-    uint sub = lane & 3u;  // 0..3 (16-elem sub-block)
-    uint lb  = lane >> 2u; // 0..7 (block within warp iteration)
-
+    uint sub = lane & 3u;
+    uint lb  = lane >> 2u;
     uint total_row = eid * pc.n_rows + row;
     uint cbase4 = total_row * pc.n_blocks64 * 4u;
     uint pbase  = total_row * pc.n_blocks64;

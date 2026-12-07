@@ -7,7 +7,9 @@
 //! - `gemv` — the generic decode-then-dot kernel for every other format.
 
 pub mod elementwise;
+pub mod flint;
 pub mod inkling;
+pub mod qwen4;
 
 use anyhow::{anyhow, Result};
 use quant::Canonical;

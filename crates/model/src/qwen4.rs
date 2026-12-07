@@ -1,0 +1,848 @@
+//! Qwen4 (`qwen4exp`, e.g. Qwen4-35B-A3B) configuration, lazy SSD PLE n-gram table,
+//! and pure-Rust CPU reference oracles for verifying Vulkan kernels.
+
+use anyhow::{anyhow, bail, Context, Result};
+use gguf::Gguf;
+use quant::{dequant_row, Canonical};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct Qwen4Config {
+    pub n_embd: u32,
+    pub block_count: u32,      // trunk + nextn (41)
+    pub nextn_layers: u32,     // 1
+    pub n_ff_exp: u32,         // 512
+    pub n_ff_shexp: u32,       // 512
+    pub n_expert: u32,         // 256
+    pub n_expert_used: u32,    // 8
+    pub expert_weights_scale: f32,
+    pub head_count: u32,       // 16
+    pub head_count_kv: u32,    // 2
+    pub head_dim: u32,         // 256
+    pub rms_eps: f32,          // 1e-6
+    pub rope_dims: u32,        // 64
+    pub rope_base: f32,        // 1e7
+    pub d_inner: u32,          // 4096
+    pub d_state: u32,          // 128
+    pub conv_kernel: u32,      // 4
+    pub n_group: u32,          // 16 (n_k_heads)
+    pub dt_rank: u32,          // 32 (n_v_heads)
+    pub hc_mult: u32,          // 4
+    pub hc_low_rank: u32,      // 256
+    pub idx_n_head: u32,       // 4
+    pub idx_head_dim: u32,     // 128
+    pub idx_top_k: u32,        // 2048
+    pub idx_kpool: u32,        // 4
+    pub is_recr: Vec<bool>,    // len = block_count
+    pub compress_ratios: Vec<u32>,
+    // PLE n-gram embedding (single layer, e.g. layer 1)
+    pub ple_layer: Option<u32>,
+    pub ple_ngram_size: u32,
+    pub ple_heads_per_ngram: u32,
+    pub ple_n_heads: u32,
+    pub ple_head_dim: u32,
+    pub ple_conv_kernel: u32,
+    pub ple_eos_token_id: u32,
+    pub ple_layer_multipliers: Vec<u64>,
+    pub ple_head_offsets: Vec<u32>,
+    pub ple_head_vocab_sizes: Vec<u32>,
+    pub vocab_size: u32,
+    pub ctx_len: u32,
+}
+
+impl Qwen4Config {
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let arch = g
+            .meta
+            .get_str("general.architecture")
+            .context("missing general.architecture")?;
+        if arch != "qwen4exp" {
+            bail!("unsupported architecture {arch:?}: expected qwen4exp");
+        }
+        let m = &g.meta;
+        let req = |k: &str| -> Result<u32> {
+            m.get_u32(&format!("qwen4exp.{k}"))
+                .with_context(|| format!("missing qwen4exp.{k}"))
+        };
+
+        let block_count = req("block_count")?;
+        let nextn_layers = m.get_u32("qwen4exp.nextn_predict_layers").unwrap_or(0);
+        if block_count < nextn_layers {
+            bail!("block_count {block_count} < nextn_layers {nextn_layers}");
+        }
+        let n_layer = block_count - nextn_layers;
+
+        let n_embd = req("embedding_length")?;
+        let head_dim = req("attention.key_length")?;
+        let value_len = req("attention.value_length")?;
+        if head_dim != value_len {
+            bail!("key_length {head_dim} != value_length {value_len}");
+        }
+        let d_inner = req("ssm.inner_size")?;
+        let d_state = req("ssm.state_size")?;
+        let dt_rank = req("ssm.time_step_rank")?;
+        if d_inner != dt_rank * d_state {
+            bail!("ssm.inner_size {d_inner} != dt_rank {dt_rank} * d_state {d_state}");
+        }
+
+        let is_recr = if let Some(arr) = m.get_bool_array("qwen4exp.attention.recurrent_layers") {
+            if arr.len() < block_count as usize {
+                let mut v = arr;
+                v.resize(block_count as usize, false);
+                v
+            } else {
+                arr[..block_count as usize].to_vec()
+            }
+        } else {
+            let interval = m.get_u32("qwen4exp.full_attention_interval").unwrap_or(4).max(1);
+            (0..block_count)
+                .map(|i| i < n_layer && (i + 1) % interval != 0)
+                .collect()
+        };
+
+        let compress_ratios = m
+            .get_u32_array("qwen4exp.attention.compress_ratios")
+            .unwrap_or_else(|| vec![0; block_count as usize]);
+        let idx_kpool = compress_ratios.iter().copied().find(|&r| r > 0).unwrap_or(4);
+
+        let ple_layers = m.get_u32_array("qwen4exp.ple.layers").unwrap_or_default();
+        let ple_layer = ple_layers.first().copied();
+        let (
+            ple_ngram_size,
+            ple_heads_per_ngram,
+            ple_n_heads,
+            ple_head_dim,
+            ple_conv_kernel,
+            ple_eos_token_id,
+            ple_layer_multipliers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
+        ) = if ple_layer.is_some() {
+            let ngram = req("ple.ngram_size")?;
+            let hpn = req("ple.heads_per_ngram")?;
+            let n_heads = (ngram - 1) * hpn;
+            let hdim = req("embedding_length_per_layer_input")?;
+            let ck = req("ple.conv_kernel")?;
+            let eos = req("ple.eos_token_id")?;
+            let mults = m
+                .get_u64_array("qwen4exp.ple.layer_multipliers")
+                .context("missing qwen4exp.ple.layer_multipliers")?;
+            let offs: Vec<u32> = m
+                .get_u64_array("qwen4exp.ple.head_offsets")
+                .context("missing qwen4exp.ple.head_offsets")?
+                .into_iter()
+                .map(|x| x as u32)
+                .collect();
+            let vocabs: Vec<u32> = m
+                .get_u64_array("qwen4exp.ple.head_vocab_sizes")
+                .context("missing qwen4exp.ple.head_vocab_sizes")?
+                .into_iter()
+                .map(|x| x as u32)
+                .collect();
+            (ngram, hpn, n_heads, hdim, ck, eos, mults, offs, vocabs)
+        } else {
+            (0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new())
+        };
+
+        let vocab_size = g
+            .tensors
+            .iter()
+            .find(|t| t.name == "output.weight" || t.name == "token_embd.weight")
+            .and_then(|t| t.dims.get(1).copied())
+            .map(|v| v as u32)
+            .context("cannot determine vocab_size")?;
+
+        Ok(Self {
+            n_embd,
+            block_count,
+            nextn_layers,
+            n_ff_exp: m.get_u32("qwen4exp.expert_feed_forward_length").unwrap_or(512),
+            n_ff_shexp: m.get_u32("qwen4exp.expert_shared_feed_forward_length").unwrap_or(512),
+            n_expert: m.get_u32("qwen4exp.expert_count").unwrap_or(256),
+            n_expert_used: m.get_u32("qwen4exp.expert_used_count").unwrap_or(8),
+            expert_weights_scale: m.get_f32("qwen4exp.expert_weights_scale").unwrap_or(1.0),
+            head_count: req("attention.head_count")?,
+            head_count_kv: req("attention.head_count_kv")?,
+            head_dim,
+            rms_eps: m.get_f32("qwen4exp.attention.layer_norm_rms_epsilon").unwrap_or(1e-6),
+            rope_dims: req("rope.dimension_count")?,
+            rope_base: m.get_f32("qwen4exp.rope.freq_base").unwrap_or(10_000_000.0),
+            d_inner,
+            d_state,
+            conv_kernel: req("ssm.conv_kernel")?,
+            n_group: req("ssm.group_count")?,
+            dt_rank,
+            hc_mult: req("hyper_connection.count")?,
+            hc_low_rank: req("hyper_connection.low_rank")?,
+            idx_n_head: req("attention.indexer.head_count")?,
+            idx_head_dim: req("attention.indexer.key_length")?,
+            idx_top_k: req("attention.indexer.top_k")?,
+            idx_kpool,
+            is_recr,
+            compress_ratios,
+            ple_layer,
+            ple_ngram_size,
+            ple_heads_per_ngram,
+            ple_n_heads,
+            ple_head_dim,
+            ple_conv_kernel,
+            ple_eos_token_id,
+            ple_layer_multipliers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
+            vocab_size,
+            ctx_len: m.get_u32("qwen4exp.context_length").unwrap_or(1_048_576),
+        })
+    }
+
+    pub fn n_layer(&self) -> u32 {
+        self.block_count - self.nextn_layers
+    }
+
+    pub fn hc_dim(&self) -> u32 {
+        self.hc_mult * self.n_embd
+    }
+
+    pub fn key_dim(&self) -> u32 {
+        self.d_state * self.n_group
+    }
+
+    pub fn value_dim(&self) -> u32 {
+        self.d_inner
+    }
+
+    pub fn conv_dim(&self) -> u32 {
+        2 * self.key_dim() + self.value_dim()
+    }
+
+    pub fn n_gdn_layers(&self) -> u32 {
+        self.is_recr[..self.n_layer() as usize].iter().filter(|&&r| r).count() as u32
+    }
+
+    pub fn n_qsa_layers(&self) -> u32 {
+        self.n_layer() - self.n_gdn_layers()
+    }
+
+    pub fn ple_emb_dim(&self) -> u32 {
+        self.ple_n_heads * self.ple_head_dim
+    }
+
+    pub fn ple_conv_hist(&self) -> u32 {
+        (self.ple_conv_kernel - 1) * self.ple_ngram_size
+    }
+
+    /// Compute the `ple_n_heads` row indices in `per_layer_token_embd.weight` for a token
+    /// given the preceding token history (most-recent last, NOT including `cur_tok`).
+    /// Matches `llm_graph_input_qwen4exp_ple::set_input` in llama.cpp bit-for-bit.
+    pub fn ple_row_indices(&self, cur_tok: u32, prev_tokens: &[u32]) -> Vec<u32> {
+        let n_gram = self.ple_ngram_size as usize;
+        let per_gram = self.ple_heads_per_ngram as usize;
+        let n_heads = self.ple_n_heads as usize;
+        let eos = self.ple_eos_token_id;
+        let mut ctx = vec![0u64; n_gram];
+        ctx[0] = cur_tok as u64;
+        let mut cut = false;
+        for s in 1..n_gram {
+            let t = if cut || prev_tokens.len() < s {
+                None
+            } else {
+                Some(prev_tokens[prev_tokens.len() - s])
+            };
+            match t {
+                Some(tok) if tok != eos => ctx[s] = tok as u64,
+                _ => {
+                    cut = true;
+                    ctx[s] = eos as u64;
+                }
+            }
+        }
+        let mut out = vec![0u32; n_heads];
+        for n in 2..=n_gram {
+            let mut mixed = ctx[0].wrapping_mul(self.ple_layer_multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx[j].wrapping_mul(self.ple_layer_multipliers[j]);
+            }
+            let base = (n - 2) * per_gram;
+            for g in 0..per_gram {
+                let h_i = base + g;
+                out[h_i] = (mixed % self.ple_head_vocab_sizes[h_i] as u64) as u32
+                    + self.ple_head_offsets[h_i];
+            }
+        }
+        out
+    }
+}
+
+/// Resolve the sibling shard-2 GGUF path holding `per_layer_token_embd.weight`,
+/// e.g. `foo-00001-of-00002.gguf` -> `foo-00002-of-00002.gguf`.
+pub fn default_ple_path(shard1: &Path) -> Option<PathBuf> {
+    let name = shard1.file_name()?.to_str()?;
+    if name.contains("-00001-of-") {
+        let cand = shard1.with_file_name(name.replace("-00001-of-", "-00002-of-"));
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Persistent worker pool with one dedicated channel per worker so all 16 NVMe `pread`s
+/// issue simultaneously with zero lock contention (0.5 ms vs 3.5 ms serialized!).
+struct PreadPool {
+    txs: Vec<std::sync::mpsc::Sender<Vec<(u64, usize)>>>,
+    done: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    // Background prefetch job (optional, overlaps NVMe I/O with GPU MTP draft steps!)
+    bg_rows: Vec<(u64, usize)>,
+    bg_buf: Vec<u8>,
+    bg_in_flight: bool,
+}
+
+impl PreadPool {
+    fn new(file: std::sync::Arc<File>, data_offset: u64, row_bytes: usize, n_workers: usize) -> Self {
+        use std::sync::{Arc, Condvar, Mutex};
+        let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let mut txs = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, usize)>>();
+            txs.push(tx);
+            let f_c = Arc::clone(&file);
+            let done_c = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while let Ok(items) = rx.recv() {
+                    for (r, addr) in items {
+                        let slice = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, row_bytes) };
+                        let _ = f_c.read_exact_at(slice, data_offset + r * row_bytes as u64);
+                    }
+                    let (lock, cv) = &*done_c;
+                    let mut rem = lock.lock().unwrap();
+                    *rem -= 1;
+                    if *rem == 0 {
+                        cv.notify_all();
+                    }
+                }
+            });
+        }
+        Self { txs, done, bg_rows: Vec::new(), bg_buf: Vec::new(), bg_in_flight: false }
+    }
+
+    fn dispatch(&self, rows: &[(u64, usize)], buf: &mut [u8], row_bytes: usize) {
+        if rows.is_empty() {
+            return;
+        }
+        let nw = rows.len().min(self.txs.len());
+        let chunk = rows.len().div_ceil(nw);
+        let base_addr = buf.as_mut_ptr() as usize;
+        let mut jobs = Vec::with_capacity(nw);
+        let mut start = 0usize;
+        while start < rows.len() {
+            let cnt = chunk.min(rows.len() - start);
+            let mut batch = Vec::with_capacity(cnt);
+            for k in start..start + cnt {
+                batch.push((rows[k].0, base_addr + k * row_bytes));
+            }
+            jobs.push(batch);
+            start += cnt;
+        }
+        let (lock, _) = &*self.done;
+        *lock.lock().unwrap() = jobs.len();
+        for (i, j) in jobs.into_iter().enumerate() {
+            let _ = self.txs[i].send(j);
+        }
+    }
+
+    fn wait(&self) {
+        let (lock, cv) = &*self.done;
+        let mut rem = lock.lock().unwrap();
+        while *rem > 0 {
+            rem = cv.wait(rem).unwrap();
+        }
+    }
+}
+
+/// RAII guard that keeps the NVMe controller in PS0 (0.5 ms vs 4.0 ms APST PS3 wakeup)
+/// ONLY while an active token-generation call is running (zero disk I/O when idle!).
+pub struct PleActiveGuard {
+    active: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Drop for PleActiveGuard {
+    fn drop(&mut self) {
+        let (lock, _) = &*self.active;
+        *lock.lock().unwrap() = false;
+    }
+}
+
+/// Bounded SSD-backed `per_layer_token_embd.weight` table using persistent parallel `pread`
+/// workers + direct-mapped host RAM cache (zero mmap of the 11.52 GB file, keeping host RSS flat).
+pub struct PleTable {
+    file: std::sync::Arc<File>,
+    data_offset: u64,
+    row_bytes: usize,
+    row_elems: usize,
+    n_rows: u64,
+    canon: Canonical,
+    scale: f32,
+    /// Direct-mapped cache: `cache_mask + 1` slots holding raw quantized row bytes.
+    cache_mask: usize,
+    tags: Vec<u64>,
+    vals: Vec<u8>,
+    pool: PreadPool,
+    keepalive: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    sync_tmp: Vec<u8>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl PleTable {
+    pub fn open(path: &Path, cache_mib: usize) -> Result<Self> {
+        let (_meta, tensors, data_start) = Gguf::open_header_only(path)?;
+        let t = tensors
+            .iter()
+            .find(|t| t.name == "per_layer_token_embd.weight")
+            .ok_or_else(|| anyhow!("no per_layer_token_embd.weight in {}", path.display()))?;
+        let ty = t.ty.ok_or_else(|| anyhow!("unsupported PLE type id {}", t.ty_raw))?;
+        let canon = Canonical::from_ggml(ty)
+            .ok_or_else(|| anyhow!("unsupported PLE canonical type {}", ty.name()))?;
+        let row_elems = *t.dims.first().context("empty PLE dims")? as usize;
+        let n_rows = *t.dims.get(1).context("missing PLE row count")?;
+        let row_bytes = ty.nbytes(&[row_elems as u64]) as usize;
+
+        let file = std::sync::Arc::new(File::open(path)?);
+        // Disable Linux's default 128 KiB sequential readahead on random 72-byte PLE preads (3x faster on NVMe+LUKS!).
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+            }
+        }
+        let mut scale = 1.0f32;
+        if let Some(st) = tensors.iter().find(|t| t.name == "per_layer_token_embd.scale") {
+            let mut sb = [0u8; 4];
+            file.read_exact_at(&mut sb, data_start + st.offset)?;
+            scale = f32::from_le_bytes(sb);
+        }
+
+        // Power-of-two direct-mapped cache bounded by `cache_mib`.
+        let budget = cache_mib.max(1) * (1024 * 1024);
+        let slot_cost = row_bytes + 8;
+        let raw_slots = (budget / slot_cost).max(1024);
+        let n_slots = (raw_slots.next_power_of_two() >> 1).max(1024);
+
+        let data_offset = data_start + t.offset;
+        let pool = PreadPool::new(std::sync::Arc::clone(&file), data_offset, row_bytes, 16);
+
+        // Lightweight NVMe PS0 keepalive thread: sleeps idle on Condvar between requests;
+        // during active decode, touches 1 uncached 4K page every 6 ms (below Linux NVMe APST's
+        // 10 ms PS3 idle threshold) and immediately drops it via POSIX_FADV_DONTNEED.
+        let keepalive = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        {
+            let ka_c = std::sync::Arc::clone(&keepalive);
+            let f_c = std::sync::Arc::clone(&file);
+            let total_bytes = n_rows.saturating_mul(row_bytes as u64).max(8192);
+            std::thread::spawn(move || {
+                use std::os::unix::io::AsRawFd;
+                let fd = f_c.as_raw_fd();
+                let mut b = [0u8; 1];
+                let mut pos = 0u64;
+                let (lock, cv) = &*ka_c;
+                loop {
+                    {
+                        let mut active = lock.lock().unwrap();
+                        while !*active {
+                            active = cv.wait(active).unwrap();
+                        }
+                    }
+                    // Poke 1 byte from a fresh page every 6 ms while active, then evict that page.
+                    while *lock.lock().unwrap() {
+                        let off = data_offset + (pos % (total_bytes - 4096));
+                        let _ = f_c.read_exact_at(&mut b, off);
+                        unsafe {
+                            libc::posix_fadvise(fd, (off & !4095) as libc::off_t, 4096, libc::POSIX_FADV_DONTNEED);
+                        }
+                        pos = pos.wrapping_add(4096 * 97);
+                        std::thread::sleep(std::time::Duration::from_millis(6));
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            file,
+            data_offset,
+            row_bytes,
+            row_elems,
+            n_rows,
+            canon,
+            scale,
+            cache_mask: n_slots - 1,
+            tags: vec![u64::MAX; n_slots],
+            vals: vec![0u8; n_slots * row_bytes],
+            pool,
+            keepalive,
+            sync_tmp: Vec::new(),
+            hits: 0,
+            misses: 0,
+        })
+    }
+
+    pub fn enter_active(&self) -> PleActiveGuard {
+        let (lock, cv) = &*self.keepalive;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        PleActiveGuard { active: std::sync::Arc::clone(&self.keepalive) }
+    }
+
+    pub fn row_elems(&self) -> usize {
+        self.row_elems
+    }
+
+    /// Flush any background prefetch into the cache (must be called before reading cache or starting a new prefetch).
+    pub fn finish_prefetch(&mut self) {
+        if !self.pool.bg_in_flight {
+            return;
+        }
+        self.pool.wait();
+        let rb = self.row_bytes;
+        for (k, &(r, slot)) in self.pool.bg_rows.iter().enumerate() {
+            let off = slot * rb;
+            self.vals[off..off + rb].copy_from_slice(&self.pool.bg_buf[k * rb..(k + 1) * rb]);
+            self.tags[slot] = r;
+        }
+        self.pool.bg_rows.clear();
+        self.pool.bg_in_flight = false;
+    }
+
+    /// Start non-blocking background NVMe pread for `rows` so I/O overlaps with GPU work (e.g. MTP drafting).
+    pub fn start_prefetch(&mut self, rows: &[u32]) {
+        self.finish_prefetch();
+        self.pool.bg_rows.clear();
+        for &r_u32 in rows {
+            let r = r_u32 as u64;
+            if r >= self.n_rows { continue; }
+            let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
+            if self.tags[slot] != r && !self.pool.bg_rows.iter().any(|&(mr, _)| mr == r) {
+                self.pool.bg_rows.push((r, slot));
+            }
+        }
+        if self.pool.bg_rows.is_empty() {
+            return;
+        }
+        self.misses += self.pool.bg_rows.len() as u64;
+        let need = self.pool.bg_rows.len() * self.row_bytes;
+        if self.pool.bg_buf.len() < need {
+            self.pool.bg_buf.resize(need, 0);
+        }
+        let rows_copy = std::mem::take(&mut self.pool.bg_rows);
+        let mut buf_copy = std::mem::take(&mut self.pool.bg_buf);
+        self.pool.dispatch(&rows_copy, &mut buf_copy, self.row_bytes);
+        self.pool.bg_rows = rows_copy;
+        self.pool.bg_buf = buf_copy;
+        self.pool.bg_in_flight = true;
+    }
+
+    /// Gather and dequantize `rows` into `out` (`rows.len() * row_elems` f32s).
+    /// Issues all cache-miss `pread`s in parallel across the persistent 16-worker pool!
+    pub fn gather_into(&mut self, rows: &[u32], out: &mut [f32]) -> Result<()> {
+        debug_assert_eq!(out.len(), rows.len() * self.row_elems);
+        self.finish_prefetch();
+        let mut misses: Vec<(u64, usize)> = Vec::new();
+        for &r_u32 in rows {
+            let r = r_u32 as u64;
+            if r >= self.n_rows {
+                bail!("PLE row {r} out of range (n_rows={})", self.n_rows);
+            }
+            let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
+            if self.tags[slot] == r {
+                self.hits += 1;
+            } else {
+                self.misses += 1;
+                if !misses.iter().any(|&(mr, _)| mr == r) {
+                    misses.push((r, slot));
+                }
+            }
+        }
+
+        let rb = self.row_bytes;
+        if !misses.is_empty() {
+            let need = misses.len() * rb;
+            if self.sync_tmp.len() < need {
+                self.sync_tmp.resize(need, 0);
+            }
+            if misses.len() == 1 {
+                let (r, _) = misses[0];
+                self.file.read_exact_at(&mut self.sync_tmp[..rb], self.data_offset + r * rb as u64)?;
+            } else {
+                self.pool.dispatch(&misses, &mut self.sync_tmp[..need], rb);
+                self.pool.wait();
+            }
+            for (k, &(r, slot)) in misses.iter().enumerate() {
+                let off = slot * rb;
+                self.vals[off..off + rb].copy_from_slice(&self.sync_tmp[k * rb..(k + 1) * rb]);
+                self.tags[slot] = r;
+            }
+        }
+
+        let mut scratch = [0u8; 512];
+        for (i, &r_u32) in rows.iter().enumerate() {
+            let r = r_u32 as u64;
+            let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
+            let dst = &mut out[i * self.row_elems..(i + 1) * self.row_elems];
+            if self.tags[slot] == r {
+                let off = slot * rb;
+                dequant_row(self.canon, &self.vals[off..off + rb], dst);
+            } else {
+                self.file.read_exact_at(&mut scratch[..rb], self.data_offset + r * rb as u64)?;
+                dequant_row(self.canon, &scratch[..rb], dst);
+            }
+            if self.scale != 1.0 {
+                for v in dst.iter_mut() {
+                    *v *= self.scale;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ======================= Pure-Rust CPU Reference Oracles =======================
+
+#[inline]
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+pub fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+#[inline]
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
+/// Grouped RMSNorm over `hc` streams of width `n_embd` (`x` and `w` are `[hc * n_embd]`).
+pub fn grouped_rms_norm_ref(x: &[f32], w: &[f32], hc: usize, n_embd: usize, eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; hc * n_embd];
+    for s in 0..hc {
+        let xs = &x[s * n_embd..(s + 1) * n_embd];
+        let ws = &w[s * n_embd..(s + 1) * n_embd];
+        let os = &mut out[s * n_embd..(s + 1) * n_embd];
+        let ss: f32 = xs.iter().map(|&v| v * v).sum();
+        let sc = 1.0 / (ss / n_embd as f32 + eps).sqrt();
+        for i in 0..n_embd {
+            os[i] = xs[i] * sc * ws[i];
+        }
+    }
+    out
+}
+
+/// Reference hyper-connection mix given `xn = grouped_rms_norm(res_hc, w_norm)` and
+/// `lo_inject = w_down_inject @ xn`, `gate = w_up @ silu(lo_inject[..lr] / hc)`.
+/// Returns `(cur [n_embd], inject_w [hc])` where `inject_w = 2 * sigmoid(inject / hc)`.
+pub fn hc_gate_mix_ref(xn: &[f32], gate: &[f32], hc: usize, n_embd: usize) -> Vec<f32> {
+    let inv_hc = 1.0 / hc as f32;
+    let mut cur = vec![0.0f32; n_embd];
+    for s in 0..hc {
+        let xs = &xn[s * n_embd..(s + 1) * n_embd];
+        let gs = &gate[s * n_embd..(s + 1) * n_embd];
+        for i in 0..n_embd {
+            cur[i] += xs[i] * sigmoid(gs[i]);
+        }
+    }
+    for v in &mut cur {
+        *v *= inv_hc;
+    }
+    cur
+}
+
+pub fn hc_combine_ref(res_hc: &mut [f32], block_out: &[f32], inject_w: &[f32], hc: usize, n_embd: usize) {
+    for s in 0..hc {
+        let w = inject_w[s];
+        let rs = &mut res_hc[s * n_embd..(s + 1) * n_embd];
+        for i in 0..n_embd {
+            rs[i] += block_out[i] * w;
+        }
+    }
+}
+
+/// Reference PLE update at layer `ple_layer`: given `key = ple_key @ emb` (`[hc_dim]`) and
+/// `val = ple_value @ emb` (`[n_embd]`), updates `conv_hist [hist, hc_dim]` and `res_hc [hc_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_apply_ref(
+    res_hc: &mut [f32],
+    key: &[f32],
+    val: &[f32],
+    w_norm_key: &[f32],
+    w_norm_query: &[f32],
+    w_norm_conv: &[f32],
+    conv_w: &[f32],      // [hc_dim * kern] (row c has kern weights k=0..kern)
+    conv_hist: &mut [f32], // [hc_dim * hist] (oldest first: slot 0 = t-hist, ..., slot hist-1 = t-1)
+    hc: usize,
+    n_embd: usize,
+    kern: usize,
+    dil: usize,
+    eps: f32,
+) {
+    let hc_dim = hc * n_embd;
+    let hist = (kern - 1) * dil;
+    let key_n = grouped_rms_norm_ref(key, w_norm_key, hc, n_embd, eps);
+    let qry_n = grouped_rms_norm_ref(res_hc, w_norm_query, hc, n_embd, eps);
+
+    let mut gated = vec![0.0f32; hc_dim];
+    let inv_sqrt = 1.0 / (n_embd as f32).sqrt();
+    for s in 0..hc {
+        let dot: f32 = (0..n_embd)
+            .map(|i| key_n[s * n_embd + i] * qry_n[s * n_embd + i])
+            .sum::<f32>()
+            * inv_sqrt;
+        let sgn = if dot > 0.0 { 1.0 } else if dot < 0.0 { -1.0 } else { 0.0 };
+        let g = sigmoid(sgn * dot.abs().max(1e-6).sqrt());
+        for i in 0..n_embd {
+            gated[s * n_embd + i] = val[i] * g;
+        }
+    }
+
+    let normed = grouped_rms_norm_ref(&gated, w_norm_conv, hc, n_embd, eps);
+
+    let mut conv_out = vec![0.0f32; hc_dim];
+    for c in 0..hc_dim {
+        let h_slice = &mut conv_hist[c * hist..(c + 1) * hist];
+        let w_slice = &conv_w[c * kern..(c + 1) * kern];
+        let cur_x = normed[c];
+        let mut acc = 0.0f32;
+        for k in 0..kern {
+            let idx = k * dil;
+            let tap = if idx < hist { h_slice[idx] } else { cur_x };
+            acc += tap * w_slice[k];
+        }
+        conv_out[c] = silu(acc);
+        // shift history left by 1 and push cur_x
+        h_slice.copy_within(1..hist, 0);
+        h_slice[hist - 1] = cur_x;
+    }
+
+    for c in 0..hc_dim {
+        res_hc[c] += gated[c] + conv_out[c];
+    }
+}
+
+/// Reference Qwen4 router: softmax over `n_expert` (256), top-8 descending (tie -> lower id),
+/// normalize selected weights by `max(sum, 6.103515625e-5) * scale`.
+pub fn router_top8_softmax_ref(logits: &[f32], k: usize, scale: f32) -> (Vec<u32>, Vec<f32>) {
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<f32> = logits.iter().map(|&v| (v - max_l).exp()).collect();
+    let sum_e: f32 = probs.iter().sum();
+    for p in &mut probs {
+        *p /= sum_e;
+    }
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+    idx.truncate(k);
+    let ids: Vec<u32> = idx.iter().map(|&i| i as u32).collect();
+    let mut ws: Vec<f32> = idx.iter().map(|&i| probs[i]).collect();
+    let wsum: f32 = ws.iter().sum::<f32>().max(6.103515625e-5);
+    for w in &mut ws {
+        *w = (*w / wsum) * scale;
+    }
+    (ids, ws)
+}
+
+/// Partial NeoX RoPE (in-place on `head[0..rope_dims]`, leaving `rope_dims..` unchanged).
+pub fn rope_neox_partial_ref(v: &mut [f32], pos: u32, rope_dims: usize, base: f32) {
+    let half = rope_dims / 2;
+    let p = pos as f32;
+    for i in 0..half {
+        let freq = base.powf(-2.0 * (i as f32) / (rope_dims as f32));
+        let ang = p * freq;
+        let (s, c) = ang.sin_cos();
+        let x0 = v[i];
+        let x1 = v[i + half];
+        v[i] = x0 * c - x1 * s;
+        v[i + half] = x0 * s + x1 * c;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> Qwen4Config {
+        Qwen4Config {
+            n_embd: 16,
+            block_count: 5,
+            nextn_layers: 1,
+            n_ff_exp: 8,
+            n_ff_shexp: 8,
+            n_expert: 16,
+            n_expert_used: 4,
+            expert_weights_scale: 1.0,
+            head_count: 4,
+            head_count_kv: 2,
+            head_dim: 16,
+            rms_eps: 1e-6,
+            rope_dims: 8,
+            rope_base: 10_000_000.0,
+            d_inner: 32,
+            d_state: 8,
+            conv_kernel: 4,
+            n_group: 2,
+            dt_rank: 4,
+            hc_mult: 4,
+            hc_low_rank: 8,
+            idx_n_head: 2,
+            idx_head_dim: 8,
+            idx_top_k: 8,
+            idx_kpool: 4,
+            is_recr: vec![true, true, true, false, false],
+            compress_ratios: vec![0, 0, 0, 4, 4],
+            ple_layer: Some(1),
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_n_heads: 4,
+            ple_head_dim: 4,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 99,
+            ple_layer_multipliers: vec![17, 31, 53],
+            ple_head_offsets: vec![0, 100, 200, 300],
+            ple_head_vocab_sizes: vec![97, 101, 103, 107],
+            vocab_size: 128,
+            ctx_len: 1024,
+        }
+    }
+
+    #[test]
+    fn ple_hash_eos_reset_semantics() {
+        let cfg = test_cfg();
+        // Position 0: no predecessors -> both prev slots become EOS (99).
+        let r0 = cfg.ple_row_indices(10, &[]);
+        let r0_eos = cfg.ple_row_indices(10, &[99]);
+        let r0_eos2 = cfg.ple_row_indices(10, &[42, 99]);
+        assert_eq!(r0, r0_eos);
+        assert_eq!(r0, r0_eos2);
+        // EOS as current token does NOT cut its own predecessors:
+        let r_cur_eos = cfg.ple_row_indices(99, &[7, 8]);
+        let r_cur_eos_empty = cfg.ple_row_indices(99, &[]);
+        assert_ne!(r_cur_eos, r_cur_eos_empty);
+        // Normal trigram differs from bigram-only (EOS at t-2)
+        let r_tri = cfg.ple_row_indices(10, &[7, 8]);
+        let r_bi = cfg.ple_row_indices(10, &[99, 8]);
+        assert_eq!(&r_tri[0..2], &r_bi[0..2]); // bigram heads identical
+        assert_ne!(&r_tri[2..4], &r_bi[2..4]); // trigram heads differ
+    }
+
+    #[test]
+    fn router_top8_softmax_normalized() {
+        let logits: Vec<f32> = (0..256).map(|i| (i as f32) * 0.01).collect();
+        let (ids, ws) = router_top8_softmax_ref(&logits, 8, 1.0);
+        assert_eq!(ids, vec![255, 254, 253, 252, 251, 250, 249, 248]);
+        let sum: f32 = ws.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+    }
+}
