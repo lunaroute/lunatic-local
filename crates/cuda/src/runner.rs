@@ -1,11 +1,13 @@
 //! Single-slot 48-visit Inkling 2 (`sm_120a` Blackwell CUDA) runner with CUDA Graph decode.
 
 use crate::config::{Inkling2Config, Inkling2QuantConfig};
-use crate::cublas::Blas;
 use crate::params::*;
-use crate::runtime::{Context, Device, DeviceBuffer, Graph, GraphExec, Kernels, LaunchConfig, Sm, Stream};
+use crate::runtime::{Context, Device, DeviceBuffer, Event, Graph, GraphExec, Kernels, LaunchConfig, Sm, Stream};
 use crate::safetensors::Safetensors;
-use crate::weights::{DevExperts, DevLayerWeights, InklingWeights, LinearWeight};
+use crate::weights::{
+    launch_bf16_linear, launch_bf16_linear_f32, DevExperts, DevLayerWeights, InklingWeights,
+    LinearWeight, LinearWeightRef,
+};
 use anyhow::{bail, Result};
 use std::path::Path;
 
@@ -39,30 +41,37 @@ pub(crate) fn env_flag(name: &str) -> bool {
 }
 
 pub const AUTO_FP8_KV_CTX_THRESHOLD: usize = 196_608;
-pub const FP8_PREFILL_ATTN_KEY_THRESHOLD: usize = 16_384;
+pub const FP8_PREFILL_ATTN_KEY_THRESHOLD: usize = 2_048;
 pub const FP8_FA_KEY_TILE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CudaOpts {
     pub load_mtp: bool,
     pub fp8_dense_in: bool,
+    pub mxfp8_wo: bool,
     pub fp8_unembed: bool,
     pub fp8_mtp: bool,
     pub kv_fp8: bool,
     pub fp8_prefill_attn_auto: bool,
+    pub adaptive_spec: bool,
 }
 
 impl CudaOpts {
     pub fn fast(load_mtp: bool) -> Self {
         let bf16 = env_flag("INK_BF16");
         let kv_bf16 = env_flag("INK_KV_BF16");
+        let wo_bf16 = bf16 || env_flag("INK_BF16_WO");
+        let adaptive_env = std::env::var("LUNATIC_ADAPTIVE_DRAFT")
+            .map_or(true, |v| v != "0" && v.to_ascii_lowercase() != "false");
         Self {
             load_mtp,
             fp8_dense_in: !bf16,
+            mxfp8_wo: !wo_bf16,
             fp8_unembed: !bf16,
             fp8_mtp: !bf16,
             kv_fp8: !kv_bf16,
             fp8_prefill_attn_auto: !bf16 && !kv_bf16,
+            adaptive_spec: !bf16 && !env_flag("INK_NO_ADAPTIVE_SPEC") && adaptive_env,
         }
     }
 
@@ -70,11 +79,22 @@ impl CudaOpts {
         Self {
             load_mtp,
             fp8_dense_in: false,
+            mxfp8_wo: false,
             fp8_unembed: false,
             fp8_mtp: false,
             kv_fp8: false,
             fp8_prefill_attn_auto: false,
+            adaptive_spec: false,
         }
+    }
+
+    pub fn disable_fp8_weights(&mut self) {
+        self.fp8_dense_in = false;
+        self.mxfp8_wo = false;
+        self.fp8_unembed = false;
+        self.fp8_mtp = false;
+        self.fp8_prefill_attn_auto = false;
+        self.adaptive_spec = false;
     }
 
     pub fn with_mtp(mut self, load_mtp: bool) -> Self {
@@ -96,10 +116,249 @@ pub(crate) struct VisitSlot {
 
 #[allow(dead_code)]
 pub(crate) struct MtpLayerSlot {
-    pub cache_is_ring: bool,
+    pub cache_mode: i32,
     pub cache_cap: usize,
     pub k_ptr: u64,
     pub v_ptr: u64,
+}
+
+pub const ADAPTIVE_WIDTH_BUCKETS: [usize; 6] = [1, 2, 3, 4, 6, 8];
+
+#[allow(dead_code)]
+pub(crate) struct PrefixCache {
+    pub enabled: bool,
+    pub valid: bool,
+    pub has_mtp: bool,
+    pub tokens: Vec<u32>,
+    pub host_buf: Option<crate::runtime::HostMappedBuffer>,
+}
+
+pub const MAX_SPEC_WIDTH: usize = 16;
+pub const MAX_BATCH_SLOTS: usize = 64;
+const MSLOT_BUCKETS: [usize; 6] = [2, 4, 8, 16, 32, 64];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchMode {
+    SingleSlot,
+    MultiSlotDecode,
+    RaggedPrefill { num_segs: usize },
+}
+
+pub(crate) struct MultiSlotPool {
+    pub n_slots: usize,
+    pub total_slots: usize, // `n_slots + 1` (`total_slots - 1` is the dummy padding sink slot)
+    pub slot_ctx_cap: usize,
+    pub ring_cap: usize,
+    pub local_cache_mode: i32,
+    pub global_cache_mode: i32,
+    pub local_row_bytes: usize,
+    pub global_row_bytes: usize,
+    pub conv_bytes: usize,
+    pub slot_arena_stride: usize,
+    pub visit_is_local: Vec<bool>,
+    pub visit_rel_offs: Vec<[usize; 6]>, // [k_conv, v_conv, attn_conv, mlp_conv, k_cache, v_cache]
+    pub arena: DeviceBuffer,
+    pub d_zero_conv: DeviceBuffer,
+    pub d_base_and_stride: DeviceBuffer, // [num_visits * 12] u64
+    pub d_visit_ptrs: DeviceBuffer,      // [num_visits * 6 * 64] u64
+    pub d_batch_io: DeviceBuffer,        // [toks(256B), slots(256B), pos(256B), cfgs(1024B), seeds(512B), out(256B)]
+    pub d_ragged_meta: DeviceBuffer,     // [seg_starts(max_rows*4), tok_slot_pos(max_rows*8), seg_bounds(512)]
+    pub max_ragged_rows: usize,
+    pub mslot_warmed: [bool; 6],
+    pub graph_mslot: [Option<GraphExec>; 6],
+}
+
+impl MultiSlotPool {
+    pub fn allocate(
+        ctx: &Context,
+        cfg: &Inkling2Config,
+        req_ctx_cap: usize,
+        max_rows: usize,
+        n_slots: usize,
+        kv_fp8: bool,
+    ) -> Result<Self> {
+        let t = &cfg.text;
+        let h = t.hidden_size;
+        let kv_dim = t.num_key_value_heads * t.head_dim;
+        let hist = t.sconv_kernel_size - 1;
+        let ring_cap = t.sliding_window_size + 64;
+        let local_cache_mode = if kv_fp8 { 3 } else { 1 };
+        let global_cache_mode = if kv_fp8 { 2 } else { 0 };
+        let local_row_bytes = if kv_fp8 { kv_dim } else { kv_dim * 2 };
+        let global_row_bytes = if kv_fp8 { kv_dim } else { kv_dim * 2 };
+
+        let mut visit_is_local = Vec::with_capacity(t.num_visits());
+        let mut num_local = 0usize;
+        let mut num_global = 0usize;
+        let mut count_layer = |l: usize| {
+            let loc = t.is_local_layer(l);
+            visit_is_local.push(loc);
+            if loc {
+                num_local += 1;
+            } else {
+                num_global += 1;
+            }
+        };
+        if let Some(lc) = &t.loop_config {
+            for l in 0..lc.core_start {
+                count_layer(l);
+            }
+            for _ in 0..lc.num_passes {
+                for l in lc.core_start..lc.core_end {
+                    count_layer(l);
+                }
+            }
+            for l in lc.core_end..t.num_hidden_layers {
+                count_layer(l);
+            }
+        } else {
+            for l in 0..t.num_hidden_layers {
+                count_layer(l);
+            }
+        }
+
+        let per_visit_conv = align256(hist * kv_dim * 2) * 2 + align256(hist * h * 2) * 2;
+        let conv_bytes = t.num_visits() * per_visit_conv;
+        let per_local_kv = align256(ring_cap * local_row_bytes) * 2;
+        let fixed_per_slot = conv_bytes + num_local * per_local_kv;
+        let total_slots = n_slots + 1;
+
+        let slot_ctx_cap = if let Ok((free_bytes, _total_bytes)) = ctx.mem_info() {
+            let reserve = (1152usize) << 20; // leave 1.125 GiB headroom for CUDA Graphs & driver
+            let avail = free_bytes.saturating_sub(reserve);
+            let avail_per_slot = avail / total_slots.max(1);
+            let global_budget = avail_per_slot.saturating_sub(fixed_per_slot);
+            let bytes_per_global_tok = (num_global.max(1)) * global_row_bytes * 2;
+            let max_afford = (global_budget / bytes_per_global_tok.max(1)) & !63usize;
+            req_ctx_cap.min(max_afford.max(128))
+        } else {
+            req_ctx_cap
+        };
+
+        let mut cursor = 0usize;
+        let mut visit_rel_offs = vec![[0usize; 6]; t.num_visits()];
+        for offs in &mut visit_rel_offs {
+            offs[0] = cursor;
+            cursor += align256(hist * kv_dim * 2);
+            offs[1] = cursor;
+            cursor += align256(hist * kv_dim * 2);
+            offs[2] = cursor;
+            cursor += align256(hist * h * 2);
+            offs[3] = cursor;
+            cursor += align256(hist * h * 2);
+        }
+        debug_assert_eq!(cursor, conv_bytes);
+        for (v, &loc) in visit_is_local.iter().enumerate() {
+            if loc {
+                let b = align256(ring_cap * local_row_bytes);
+                visit_rel_offs[v][4] = cursor;
+                cursor += b;
+                visit_rel_offs[v][5] = cursor;
+                cursor += b;
+            }
+        }
+        for (v, &loc) in visit_is_local.iter().enumerate() {
+            if !loc {
+                let b = align256(slot_ctx_cap * global_row_bytes);
+                visit_rel_offs[v][4] = cursor;
+                cursor += b;
+                visit_rel_offs[v][5] = cursor;
+                cursor += b;
+            }
+        }
+        let slot_arena_stride = align256(cursor.max(256));
+        let arena = DeviceBuffer::alloc(ctx, total_slots * slot_arena_stride)?;
+        let d_zero_conv = DeviceBuffer::alloc(ctx, conv_bytes.max(256))?;
+        d_zero_conv.zero()?;
+
+        let base0 = arena.ptr();
+        let mut host_bs = Vec::with_capacity(t.num_visits() * 12);
+        for offs in &visit_rel_offs {
+            for &rel in offs {
+                host_bs.push(base0 + rel as u64);
+                host_bs.push(slot_arena_stride as u64);
+            }
+        }
+        let d_base_and_stride = DeviceBuffer::alloc(ctx, (host_bs.len() * 8).max(64))?;
+        d_base_and_stride.write(0, bytemuck::cast_slice(&host_bs))?;
+
+        let d_visit_ptrs = DeviceBuffer::alloc(ctx, (t.num_visits() * 6 * MAX_BATCH_SLOTS * 8).max(256))?;
+        d_visit_ptrs.zero()?;
+        let d_batch_io = DeviceBuffer::alloc(ctx, 4096)?;
+        d_batch_io.zero()?;
+        let max_ragged_rows = max_rows.max(MAX_BATCH_SLOTS);
+        let d_ragged_meta = DeviceBuffer::alloc(ctx, (max_ragged_rows * 12 + 1024).max(2048))?;
+        d_ragged_meta.zero()?;
+
+        Ok(Self {
+            n_slots,
+            total_slots,
+            slot_ctx_cap,
+            ring_cap,
+            local_cache_mode,
+            global_cache_mode,
+            local_row_bytes,
+            global_row_bytes,
+            conv_bytes,
+            slot_arena_stride,
+            visit_is_local,
+            visit_rel_offs,
+            arena,
+            d_zero_conv,
+            d_base_and_stride,
+            d_visit_ptrs,
+            d_batch_io,
+            d_ragged_meta,
+            max_ragged_rows,
+            mslot_warmed: [false; 6],
+            graph_mslot: std::array::from_fn(|_| None),
+        })
+    }
+
+    #[inline]
+    pub fn toks_ptr(&self) -> u64 {
+        self.d_batch_io.ptr()
+    }
+    #[inline]
+    pub fn slot_ids_ptr(&self) -> u64 {
+        self.d_batch_io.ptr() + 256
+    }
+    #[inline]
+    pub fn pos_ptr(&self) -> u64 {
+        self.d_batch_io.ptr() + 512
+    }
+    #[inline]
+    pub fn sample_cfgs_ptr(&self) -> u64 {
+        self.d_batch_io.ptr() + 768
+    }
+    #[inline]
+    pub fn rng_seeds_ptr(&self) -> u64 {
+        self.d_batch_io.ptr() + 1792
+    }
+    #[inline]
+    pub fn out_toks_ptr(&self) -> u64 {
+        self.d_batch_io.ptr() + 2304
+    }
+    #[inline]
+    pub fn visit_ptr_array(&self, visit: usize, kind: usize) -> u64 {
+        self.d_visit_ptrs.ptr() + ((visit * 6 + kind) * MAX_BATCH_SLOTS * 8) as u64
+    }
+    #[inline]
+    pub fn ragged_seg_starts_ptr(&self) -> u64 {
+        self.d_ragged_meta.ptr()
+    }
+    #[inline]
+    pub fn ragged_tok_slot_pos_ptr(&self) -> u64 {
+        self.d_ragged_meta.ptr() + (self.max_ragged_rows * 4) as u64
+    }
+    #[inline]
+    pub fn ragged_seg_bounds_ptr(&self) -> u64 {
+        self.d_ragged_meta.ptr() + (self.max_ragged_rows * 12) as u64
+    }
+    #[inline]
+    pub fn slot_base_ptr(&self, slot: usize) -> u64 {
+        self.arena.ptr() + (slot * self.slot_arena_stride) as u64
+    }
 }
 
 #[allow(dead_code)]
@@ -109,15 +368,23 @@ pub(crate) struct SingleSlot {
     pub mtp_len: usize,
     pub arena: DeviceBuffer,
     pub reset_zero_bytes: usize,
+    pub local_state_bytes: usize,
     pub visits: Vec<VisitSlot>,
     pub mtp_layers: Vec<MtpLayerSlot>,
-    pub d_round_io: DeviceBuffer,    // [pos, mtp_pos, draft_toks[0..bs], spec_argmax[0..bs]] i32
+    pub d_round_io: DeviceBuffer,    // [pos, mtp_pos, draft_toks[0..bs], spec_argmax[0..bs], draft_confs[0..bs], emitted, emitted_toks[0..bs], old_mtp_len, last_row_idx]
     pub d_mtp_f_rnn_ptr: u64,        // [hidden] BF16 inside arena
     pub d_sconv_ptrs: DeviceBuffer,  // [num_visits * 4 * 2] u64
     pub decode_m1_warmed: bool,
     pub graph_decode_m1: Option<GraphExec>,
-    pub verify_warmed: bool,
-    pub graph_verify_bs8: Option<GraphExec>,
+    pub decode_m1_taps_warmed: bool,
+    pub graph_decode_m1_taps: Option<GraphExec>,
+    pub verify_warmed: [bool; 6],
+    pub graph_verify_w: [Option<GraphExec>; 6],
+    pub round_w_warmed: [bool; MAX_SPEC_WIDTH],
+    pub graph_round_w: [Option<GraphExec>; MAX_SPEC_WIDTH],
+    pub measured_round_ms: [f32; MAX_SPEC_WIDTH],
+    pub propose_warmed: bool,
+    pub graph_propose: Option<GraphExec>,
     pub spec_round_warmed: bool,
     pub graph_spec_round: Option<GraphExec>,
     pub commit_warmed: [bool; 8],
@@ -142,7 +409,32 @@ impl SingleSlot {
 
     #[inline]
     pub fn spec_argmax_ptr(&self, bs: usize) -> u64 {
-        self.d_round_io.ptr() + (8 + bs * 4) as u64
+        let cap = bs.max(MAX_SPEC_WIDTH);
+        self.d_round_io.ptr() + (8 + cap * 4) as u64
+    }
+
+    #[inline]
+    pub fn draft_confs_ptr(&self, bs: usize) -> u64 {
+        let cap = bs.max(MAX_SPEC_WIDTH);
+        self.d_round_io.ptr() + (8 + 2 * cap * 4) as u64
+    }
+
+    #[inline]
+    pub fn spec_emitted_ptr(&self, bs: usize) -> u64 {
+        let cap = bs.max(MAX_SPEC_WIDTH);
+        self.d_round_io.ptr() + ((2 + 3 * cap) * 4) as u64
+    }
+
+    #[inline]
+    pub fn spec_old_mtp_len_ptr(&self, bs: usize) -> u64 {
+        let cap = bs.max(MAX_SPEC_WIDTH);
+        self.d_round_io.ptr() + ((3 + 4 * cap) * 4) as u64
+    }
+
+    #[inline]
+    pub fn spec_last_row_idx_ptr(&self, bs: usize) -> u64 {
+        let cap = bs.max(MAX_SPEC_WIDTH);
+        self.d_round_io.ptr() + ((4 + 4 * cap) * 4) as u64
     }
 }
 
@@ -154,7 +446,7 @@ impl SingleSlot {
         let bf16_row_bytes = kv_dim * 2;
         let global_row_bytes = if kv_fp8 { kv_dim } else { bf16_row_bytes };
         let hist = t.sconv_kernel_size - 1;
-        let ring_cap = t.sliding_window_size + max_rows + 16;
+        let ring_cap = t.sliding_window_size + max_rows.max(MAX_SPEC_WIDTH) + 16;
 
         let mut cursor = 0usize;
         for _ in 0..t.num_visits() {
@@ -166,20 +458,40 @@ impl SingleSlot {
         }
         let reset_zero_bytes = cursor;
 
+        // Layout `arena` as `[conv_ptrs + mtp_f_rnn (0..reset_zero_bytes), local SWA rings + MTP local rings (..local_state_bytes), global KV caches (..cursor)]`
+        // so chunk-boundary `PrefixCache` snapshots/restores all mutable local state in ONE contiguous DMA copy while global KV stays in-place!
         for v in 0..t.num_visits() {
             if t.is_local_visit(v) {
                 cursor += align256(ring_cap * bf16_row_bytes) * 2;
-            } else {
+            }
+        }
+        if has_mtp {
+            if let Some(m) = &cfg.mtp {
+                let m_kv_dim = m.num_key_value_heads * m.head_dim;
+                let m_ring_cap = m.sliding_window_size + max_rows + 16;
+                for l in 0..m.num_hidden_layers {
+                    if m.local_layer_ids.contains(&l) {
+                        cursor += align256(m_ring_cap * m_kv_dim * 2) * 2;
+                    }
+                }
+            }
+        }
+        let local_state_bytes = cursor;
+
+        for v in 0..t.num_visits() {
+            if !t.is_local_visit(v) {
                 cursor += align256(ctx_cap * global_row_bytes) * 2;
             }
         }
         if has_mtp {
             if let Some(m) = &cfg.mtp {
-                let m_kv_row_bytes = m.num_key_value_heads * m.head_dim * 2;
-                let m_ring_cap = m.sliding_window_size + max_rows + 16;
+                let m_kv_dim = m.num_key_value_heads * m.head_dim;
+                let mtp_kv_fp8 = kv_fp8 && ctx_cap > AUTO_FP8_KV_CTX_THRESHOLD;
                 for l in 0..m.num_hidden_layers {
-                    let cap = if m.local_layer_ids.contains(&l) { m_ring_cap } else { ctx_cap };
-                    cursor += align256(cap * m_kv_row_bytes) * 2;
+                    if !m.local_layer_ids.contains(&l) {
+                        let row_b = if mtp_kv_fp8 { m_kv_dim } else { m_kv_dim * 2 };
+                        cursor += align256(ctx_cap * row_b) * 2;
+                    }
                 }
             }
         }
@@ -205,18 +517,60 @@ impl SingleSlot {
         debug_assert_eq!(off, reset_zero_bytes);
         arena.write(0, &vec![0u8; reset_zero_bytes])?;
 
+        // 1. Bump all local SWA rings (target + MTP) first so `0..local_state_bytes` is contiguous
+        let mut visit_kv_ptrs = vec![(0u64, 0u64, 0i32, 0usize); t.num_visits()];
+        for (v, dst) in visit_kv_ptrs.iter_mut().enumerate() {
+            if t.is_local_visit(v) {
+                let k_ptr = bump(base_ptr, &mut off, ring_cap * bf16_row_bytes);
+                let v_ptr = bump(base_ptr, &mut off, ring_cap * bf16_row_bytes);
+                *dst = (k_ptr, v_ptr, 1i32, ring_cap);
+            }
+        }
+        let mut mtp_layers = Vec::new();
+        if has_mtp {
+            if let Some(m) = &cfg.mtp {
+                let m_kv_dim = m.num_key_value_heads * m.head_dim;
+                let m_ring_cap = m.sliding_window_size + max_rows + 16;
+                for l in 0..m.num_hidden_layers {
+                    if m.local_layer_ids.contains(&l) {
+                        let k_ptr = bump(base_ptr, &mut off, m_ring_cap * m_kv_dim * 2);
+                        let v_ptr = bump(base_ptr, &mut off, m_ring_cap * m_kv_dim * 2);
+                        mtp_layers.push(MtpLayerSlot { cache_mode: 1, cache_cap: m_ring_cap, k_ptr, v_ptr });
+                    } else {
+                        mtp_layers.push(MtpLayerSlot { cache_mode: 0, cache_cap: 0, k_ptr: 0, v_ptr: 0 });
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(off, local_state_bytes);
+
+        // 2. Bump all global KV caches (target + MTP) after `local_state_bytes`
+        for (v, dst) in visit_kv_ptrs.iter_mut().enumerate() {
+            if !t.is_local_visit(v) {
+                let cache_mode = if kv_fp8 { 2i32 } else { 0i32 };
+                let k_ptr = bump(base_ptr, &mut off, ctx_cap * global_row_bytes);
+                let v_ptr = bump(base_ptr, &mut off, ctx_cap * global_row_bytes);
+                *dst = (k_ptr, v_ptr, cache_mode, ctx_cap);
+            }
+        }
+        if has_mtp {
+            if let Some(m) = &cfg.mtp {
+                let m_kv_dim = m.num_key_value_heads * m.head_dim;
+                let mtp_kv_fp8 = kv_fp8 && ctx_cap > AUTO_FP8_KV_CTX_THRESHOLD;
+                for (l, slot_m) in mtp_layers.iter_mut().enumerate() {
+                    if !m.local_layer_ids.contains(&l) {
+                        let (cache_mode, row_b) = if mtp_kv_fp8 { (2i32, m_kv_dim) } else { (0i32, m_kv_dim * 2) };
+                        let k_ptr = bump(base_ptr, &mut off, ctx_cap * row_b);
+                        let v_ptr = bump(base_ptr, &mut off, ctx_cap * row_b);
+                        *slot_m = MtpLayerSlot { cache_mode, cache_cap: ctx_cap, k_ptr, v_ptr };
+                    }
+                }
+            }
+        }
+
         let mut visits = Vec::with_capacity(t.num_visits());
         for (v, &(k_conv_ptr, v_conv_ptr, attn_conv_ptr, mlp_conv_ptr)) in conv_ptrs.iter().enumerate() {
-            let is_local = t.is_local_visit(v);
-            let (cache_mode, cache_cap, row_bytes) = if is_local {
-                (1i32, ring_cap, bf16_row_bytes)
-            } else if kv_fp8 {
-                (2i32, ctx_cap, global_row_bytes)
-            } else {
-                (0i32, ctx_cap, bf16_row_bytes)
-            };
-            let k_ptr = bump(base_ptr, &mut off, cache_cap * row_bytes);
-            let v_ptr = bump(base_ptr, &mut off, cache_cap * row_bytes);
+            let (k_ptr, v_ptr, cache_mode, cache_cap) = visit_kv_ptrs[v];
             visits.push(VisitSlot {
                 cache_mode,
                 cache_cap,
@@ -229,23 +583,8 @@ impl SingleSlot {
             });
         }
 
-        let mut mtp_layers = Vec::new();
-        if has_mtp {
-            if let Some(m) = &cfg.mtp {
-                let m_kv_row_bytes = m.num_key_value_heads * m.head_dim * 2;
-                let m_ring_cap = m.sliding_window_size + max_rows + 16;
-                for l in 0..m.num_hidden_layers {
-                    let is_local = m.local_layer_ids.contains(&l);
-                    let cache_cap = if is_local { m_ring_cap } else { ctx_cap };
-                    let k_ptr = bump(base_ptr, &mut off, cache_cap * m_kv_row_bytes);
-                    let v_ptr = bump(base_ptr, &mut off, cache_cap * m_kv_row_bytes);
-                    mtp_layers.push(MtpLayerSlot { cache_is_ring: is_local, cache_cap, k_ptr, v_ptr });
-                }
-            }
-        }
-
-        let bs = cfg.mtp.as_ref().map_or(8, |m| m.block_size);
-        let d_round_io = DeviceBuffer::alloc(ctx, ((2 + 2 * bs).max(64)) * 4)?;
+        let bs = cfg.mtp.as_ref().map_or(8, |m| m.block_size).max(MAX_SPEC_WIDTH);
+        let d_round_io = DeviceBuffer::alloc(ctx, ((6 + 4 * bs).max(256)) * 4)?;
         d_round_io.zero()?;
         let d_sconv_ptrs = DeviceBuffer::alloc(ctx, (t.num_visits() * 4 * 2 * 8).max(64))?;
         d_sconv_ptrs.zero()?;
@@ -256,6 +595,7 @@ impl SingleSlot {
             mtp_len: 0,
             arena,
             reset_zero_bytes,
+            local_state_bytes,
             visits,
             mtp_layers,
             d_round_io,
@@ -263,8 +603,18 @@ impl SingleSlot {
             d_sconv_ptrs,
             decode_m1_warmed: false,
             graph_decode_m1: None,
-            verify_warmed: false,
-            graph_verify_bs8: None,
+            decode_m1_taps_warmed: false,
+            graph_decode_m1_taps: None,
+            verify_warmed: [false; 6],
+            graph_verify_w: std::array::from_fn(|_| None),
+            round_w_warmed: [false; MAX_SPEC_WIDTH],
+            graph_round_w: std::array::from_fn(|_| None),
+            measured_round_ms: [
+                2.85, 3.55, 4.15, 4.65, 5.10, 5.55, 5.95, 6.35,
+                6.80, 7.15, 7.50, 7.85, 8.20, 8.55, 8.90, 9.25,
+            ],
+            propose_warmed: false,
+            graph_propose: None,
             spec_round_warmed: false,
             graph_spec_round: None,
             commit_warmed: [false; 8],
@@ -273,6 +623,19 @@ impl SingleSlot {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PtrSlice(pub u64);
+
+impl PtrSlice {
+    #[inline]
+    pub fn ptr(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Phase-aliased activation scratch (`-1.6 GiB` VRAM vs unaliased `v0.2.0`):
+/// - Persistent cross-visit buffers (`d_blocks`, `d_prelude_blocks`, `d_bank`, `d_captured_taps`, `d_partial`, `d_attn_out`, `d_qkv_mlp_src`, `d_xq/xs/xa`) never alias.
+/// - Disjoint within-visit sub-phases (`Controller`, `Attention`, `MoE`, `Logits`) share a single `d_transient` `DeviceBuffer`.
 #[allow(dead_code)]
 pub(crate) struct Scratch {
     pub max_rows: usize,
@@ -283,51 +646,67 @@ pub(crate) struct Scratch {
     pub d_blocks: Vec<DeviceBuffer>,
     pub d_prelude_blocks: Vec<DeviceBuffer>,
     pub d_bank: Vec<DeviceBuffer>,
-    pub d_ares_f32: DeviceBuffer,
-    pub d_loop_msgs_f32: DeviceBuffer,
-    pub d_ctrl_out_f32: DeviceBuffer,
-    pub d_ctrl_norm_cat: DeviceBuffer,
-    pub d_ctrl_lat: DeviceBuffer,
-    pub d_q_src: DeviceBuffer,
-    pub d_k_src: DeviceBuffer,
-    pub d_v_src: DeviceBuffer,
-    pub d_qpack_tmp: DeviceBuffer,
-    pub d_k_raw: DeviceBuffer,
-    pub d_v_raw: DeviceBuffer,
-    pub d_gate_raw: DeviceBuffer,
-    pub d_sink_raw: DeviceBuffer,
-    pub d_q_clip: DeviceBuffer,
-    pub d_r_clip: DeviceBuffer,
-    pub d_gqa_out: DeviceBuffer,
-    pub d_attn_proj: DeviceBuffer,
     pub d_attn_out: DeviceBuffer,
-    pub d_mlp_normed: DeviceBuffer,
-    pub d_rtr_logits: DeviceBuffer,
-    pub d_rtr_ids: DeviceBuffer,
-    pub d_rtr_wts: DeviceBuffer,
-    pub d_dst2src: DeviceBuffer,
+    pub _d_qkv_src_arena: DeviceBuffer,
+    pub d_q_src: PtrSlice,
+    pub d_k_src: PtrSlice,
+    pub d_v_src: PtrSlice,
+    pub d_mlp_normed: PtrSlice,
+    pub d_transient: DeviceBuffer,
+    pub logits_byte_off: usize,
+    // Phase A: Loop controllers
+    pub d_ares_f32: PtrSlice,
+    pub d_loop_msgs_f32: PtrSlice,
+    pub d_ctrl_out_f32: PtrSlice,
+    pub d_ctrl_norm_cat: PtrSlice,
+    pub d_ctrl_lat: PtrSlice,
+    // Phase B: Attention body
+    pub d_qpack_tmp: PtrSlice,
+    pub d_k_raw: PtrSlice,
+    pub d_v_raw: PtrSlice,
+    pub d_gate_raw: PtrSlice,
+    pub d_sink_raw: PtrSlice,
+    pub d_q_clip: PtrSlice,
+    pub d_r_clip: PtrSlice,
+    pub d_gqa_out: PtrSlice,
+    pub d_attn_proj: PtrSlice,
+    pub d_attn_splitk: PtrSlice,
+    // Phase C: MoE body
+    pub d_rtr_logits: PtrSlice,
+    pub d_rtr_ids: PtrSlice,
+    pub d_rtr_wts: PtrSlice,
+    pub d_dst2src: PtrSlice,
+    pub d_mbf: PtrSlice,
+    pub d_mq: PtrSlice,
+    pub d_ms: PtrSlice,
+    pub d_ma: PtrSlice,
+    pub d_part: PtrSlice,
+    pub d_moe_out: PtrSlice,
+    // Phase D: Final unembed / logits
+    pub d_final_norm: PtrSlice,
+    pub d_logits: PtrSlice,
+    pub d_vocab_pvals: PtrSlice,
+    pub d_vocab_pidxs: PtrSlice,
+    // Dedicated small state / counters
     pub d_eoff: DeviceBuffer,
+    pub d_splitk_ctrs: DeviceBuffer,
     pub d_xq: DeviceBuffer,
     pub d_xs: DeviceBuffer,
     pub d_xa: DeviceBuffer,
-    pub d_mbf: DeviceBuffer,
-    pub d_mq: DeviceBuffer,
-    pub d_ms: DeviceBuffer,
-    pub d_ma: DeviceBuffer,
-    pub d_part: DeviceBuffer,
-    pub d_moe_out: DeviceBuffer,
-    pub d_final_norm: DeviceBuffer,
-    pub d_logits: DeviceBuffer,
-    pub d_vocab_pvals: DeviceBuffer,
-    pub d_vocab_pidxs: DeviceBuffer,
     pub d_argmax_ids: DeviceBuffer,
+    pub d_pass_msgs_f32: DeviceBuffer,
+    pub d_pass_msgs_norm: DeviceBuffer,
     pub d_captured_taps: Vec<DeviceBuffer>,
     pub _d_verify_conv_arena: DeviceBuffer,
     pub verify_conv_ptrs: Vec<[u64; 4]>,
 }
 
 impl Scratch {
-    pub fn allocate(ctx: &Context, cfg: &Inkling2Config, max_rows: usize, has_mtp: bool) -> Result<Self> {
+    pub fn read_logits(&self, dst: &mut [u8]) -> Result<()> {
+        self.d_transient.read(self.logits_byte_off, dst)
+    }
+
+    pub fn allocate(ctx: &Context, cfg: &Inkling2Config, max_rows: usize, has_mtp: bool, multi_slot: bool) -> Result<Self> {
         let t = &cfg.text;
         let h = t.hidden_size;
         let q_dim = t.num_attention_heads * t.head_dim;
@@ -338,7 +717,9 @@ impl Scratch {
         let top_k = t.num_experts_per_tok;
         let inter = t.intermediate_size;
         let gate_rank = t.loop_config.as_ref().map_or(64, |lc| lc.gate_rank);
-        let verify_max_rows = cfg.mtp.as_ref().map_or(8, |m| m.block_size);
+        let verify_max_rows = cfg.mtp.as_ref().map_or(8, |m| m.block_size.max(MAX_SPEC_WIDTH));
+        let max_logit_rows = if multi_slot { MAX_BATCH_SLOTS } else { verify_max_rows.max(16) };
+        let max_rows = max_rows.max(max_logit_rows);
         let n_taps = if has_mtp { cfg.mtp.as_ref().map_or(0, |m| m.target_layer_ids.len()) } else { 0 };
 
         let alloc = |bytes: usize| DeviceBuffer::alloc(ctx, bytes.max(16));
@@ -379,11 +760,81 @@ impl Scratch {
             }
         }
 
-        let full_pack_rows = q_dim + r_dim + q_dim + t.num_attention_heads + 2 * (kv_dim + t.num_key_value_heads * sc);
-        let max_logit_rows = verify_max_rows.max(16);
+        let qkv_step = align256(max_rows * h * 2);
+        let d_qkv_src_arena = alloc(3 * qkv_step)?;
+        let qkv_base = d_qkv_src_arena.ptr();
+        let d_q_src = PtrSlice(qkv_base);
+        let d_k_src = PtrSlice(qkv_base + qkv_step as u64);
+        let d_v_src = PtrSlice(qkv_base + (2 * qkv_step) as u64);
+        let d_mlp_normed = PtrSlice(qkv_base); // `d_q_src` is dead before pre-MLP norm writes `d_mlp_normed`!
+
+        let kv_pack_rows = kv_dim + t.num_key_value_heads * sc;
+        let full_pack_rows = q_dim + r_dim + q_dim + t.num_attention_heads + 2 * kv_pack_rows;
         let vocab_parts = 64usize;
-        let d_eoff = alloc((n_exp + 4) * 4)?;
+
+        // Compute exact byte sizes for each disjoint sub-phase inside `d_transient`:
+        let bump_off = |cur: &mut usize, bytes: usize| -> usize {
+            let o = *cur;
+            *cur += align256(bytes.max(16));
+            o
+        };
+
+        // Phase A: Loop controllers
+        let mut cur_a = 0usize;
+        let off_ares = bump_off(&mut cur_a, 3 * max_rows * h * 4);
+        let off_msgs = bump_off(&mut cur_a, 3 * max_rows * h * 4);
+        let off_cout = bump_off(&mut cur_a, 3 * max_rows * h * 4);
+        let off_ncat = bump_off(&mut cur_a, 3 * max_rows * 2 * h * 2);
+        let off_clat = bump_off(&mut cur_a, 3 * max_rows * gate_rank * 2);
+
+        // Phase B: Attention body (`d_attn_splitk` only used when `n_rows * group <= 64`, i.e. `<= 64` total Qs!)
+        let mut cur_b = 0usize;
+        let off_qpack = bump_off(&mut cur_b, max_rows * full_pack_rows * 2);
+        let off_kraw = bump_off(&mut cur_b, max_rows * kv_pack_rows * 2);
+        let off_vraw = bump_off(&mut cur_b, max_rows * kv_pack_rows * 2);
+        let off_gate = bump_off(&mut cur_b, max_rows * q_dim * 2);
+        let off_sink = bump_off(&mut cur_b, max_rows * t.num_attention_heads * 2);
+        let off_qclip = bump_off(&mut cur_b, max_rows * q_dim * 2);
+        let off_rclip = bump_off(&mut cur_b, max_rows * r_dim * 2);
+        let off_gqa = bump_off(&mut cur_b, max_rows * q_dim * 2);
+        let off_aproj = bump_off(&mut cur_b, max_rows * h * 2);
+        let off_splitk = bump_off(&mut cur_b, 64 * t.num_attention_heads.max(8) * 32 * 130 * 4);
+
+        // Phase C: MoE body
+        let mut cur_c = 0usize;
+        let off_rlog = bump_off(&mut cur_c, max_rows * n_exp * 4);
+        let off_rids = bump_off(&mut cur_c, max_rows * top_k * 4);
+        let off_rwts = bump_off(&mut cur_c, max_rows * top_k * 4);
+        let off_d2s = bump_off(&mut cur_c, max_rows * top_k * 4);
+        let off_mbf = bump_off(&mut cur_c, max_rows * top_k * inter * 2);
+        let off_mq = bump_off(&mut cur_c, max_rows * top_k * inter);
+        let off_ms = bump_off(&mut cur_c, max_rows * top_k * (inter / 16).max(1));
+        let off_ma = bump_off(&mut cur_c, max_rows * top_k * 4);
+        let off_part = bump_off(&mut cur_c, max_rows * top_k * h * 4);
+        let off_mout = bump_off(&mut cur_c, max_rows * h * 2);
+
+        // Phase D: Final norm + unembed logits + argmax scratch
+        let mut cur_d = 0usize;
+        let off_fnorm = bump_off(&mut cur_d, max_logit_rows * h * 2);
+        let off_logits = bump_off(&mut cur_d, max_logit_rows * t.vocab_size * 4);
+        let off_vpvals = bump_off(&mut cur_d, max_logit_rows * vocab_parts * 4 * 4);
+        let off_vpidxs = bump_off(&mut cur_d, max_logit_rows * vocab_parts * 4);
+
+        let transient_bytes = cur_a.max(cur_b).max(cur_c).max(cur_d).max(256);
+        let d_transient = alloc(transient_bytes)?;
+        let tb = d_transient.ptr();
+        let ps = |off: usize| PtrSlice(tb + off as u64);
+
+        let d_eoff = alloc((n_exp + 1024) * 4)?;
         d_eoff.zero()?;
+        let d_splitk_ctrs = alloc((256 + 256 * 256).max(t.num_key_value_heads * 16) * 4)?;
+        d_splitk_ctrs.zero()?;
+        let max_mx_k = h.max(q_dim).max(2 * h);
+        let d_xq = alloc((max_rows * max_mx_k).max(4 * 16 * 4608 * 4 + 4096))?;
+        d_xq.zero()?;
+        let pass_msg_slots = t.loop_config.as_ref().map_or(1, |lc| 4 * (lc.core_end - lc.core_start));
+        let d_pass_msgs_f32 = alloc(pass_msg_slots * max_logit_rows * h * 4)?;
+        let d_pass_msgs_norm = alloc(pass_msg_slots * max_logit_rows * h * 2)?;
 
         Ok(Self {
             max_rows,
@@ -394,48 +845,51 @@ impl Scratch {
             d_blocks,
             d_prelude_blocks,
             d_bank,
-            d_ares_f32: alloc(3 * max_rows * h * 4)?,
-            d_loop_msgs_f32: alloc(3 * max_rows * h * 4)?,
-            d_ctrl_out_f32: alloc(3 * max_rows * h * 4)?,
-            d_ctrl_norm_cat: alloc(3 * max_rows * 2 * h * 2)?,
-            d_ctrl_lat: alloc(3 * max_rows * gate_rank * 2)?,
-            d_q_src: alloc(max_rows * h * 2)?,
-            d_k_src: alloc(max_rows * h * 2)?,
-            d_v_src: alloc(max_rows * h * 2)?,
-            d_qpack_tmp: alloc(max_rows * full_pack_rows * 2)?,
-            d_k_raw: alloc(max_rows * (kv_dim + t.num_key_value_heads * sc) * 2)?,
-            d_v_raw: alloc(max_rows * (kv_dim + t.num_key_value_heads * sc) * 2)?,
-            d_gate_raw: alloc(max_rows * q_dim * 2)?,
-            d_sink_raw: alloc(max_rows * t.num_attention_heads * 2)?,
-            d_q_clip: alloc(max_rows * q_dim * 2)?,
-            d_r_clip: alloc(max_rows * r_dim * 2)?,
-            d_gqa_out: alloc(max_rows * q_dim * 2)?,
-            d_attn_proj: alloc(max_rows * h * 2)?,
             d_attn_out: alloc(max_rows * h * 2)?,
-            d_mlp_normed: alloc(max_rows * h * 2)?,
-            d_rtr_logits: alloc(max_rows * n_exp * 4)?,
-            d_rtr_ids: alloc(max_rows * top_k * 4)?,
-            d_rtr_wts: alloc(max_rows * top_k * 4)?,
-            d_dst2src: alloc(max_rows * top_k * 4)?,
+            _d_qkv_src_arena: d_qkv_src_arena,
+            d_q_src,
+            d_k_src,
+            d_v_src,
+            d_mlp_normed,
+            d_transient,
+            logits_byte_off: off_logits,
+            d_ares_f32: ps(off_ares),
+            d_loop_msgs_f32: ps(off_msgs),
+            d_ctrl_out_f32: ps(off_cout),
+            d_ctrl_norm_cat: ps(off_ncat),
+            d_ctrl_lat: ps(off_clat),
+            d_qpack_tmp: ps(off_qpack),
+            d_k_raw: ps(off_kraw),
+            d_v_raw: ps(off_vraw),
+            d_gate_raw: ps(off_gate),
+            d_sink_raw: ps(off_sink),
+            d_q_clip: ps(off_qclip),
+            d_r_clip: ps(off_rclip),
+            d_gqa_out: ps(off_gqa),
+            d_attn_proj: ps(off_aproj),
+            d_attn_splitk: ps(off_splitk),
+            d_rtr_logits: ps(off_rlog),
+            d_rtr_ids: ps(off_rids),
+            d_rtr_wts: ps(off_rwts),
+            d_dst2src: ps(off_d2s),
+            d_mbf: ps(off_mbf),
+            d_mq: ps(off_mq),
+            d_ms: ps(off_ms),
+            d_ma: ps(off_ma),
+            d_part: ps(off_part),
+            d_moe_out: ps(off_mout),
+            d_final_norm: ps(off_fnorm),
+            d_logits: ps(off_logits),
+            d_vocab_pvals: ps(off_vpvals),
+            d_vocab_pidxs: ps(off_vpidxs),
             d_eoff,
-            d_xq: alloc(max_rows * h)?,
-            d_xs: alloc(max_rows * (h / 16).max(1))?,
+            d_splitk_ctrs,
+            d_xq,
+            d_xs: alloc(max_rows * (max_mx_k / 16).max(4))?,
             d_xa: alloc(max_rows * 4)?,
-            d_mbf: alloc(max_rows * top_k * inter * 2)?,
-            d_mq: alloc(max_rows * top_k * inter)?,
-            d_ms: alloc(max_rows * top_k * (inter / 16).max(1))?,
-            d_ma: alloc(max_rows * top_k * 4)?,
-            d_part: alloc(
-                (max_rows * top_k * h * 4)
-                    .max(max_rows * t.num_attention_heads * 18 * 130 * 4)
-                    .max(64 * t.num_attention_heads * 32 * 130 * 4),
-            )?,
-            d_moe_out: alloc(max_rows * h * 2)?,
-            d_final_norm: alloc(max_rows * h * 2)?,
-            d_logits: alloc(max_logit_rows * t.vocab_size * 4)?,
-            d_vocab_pvals: alloc(max_logit_rows * vocab_parts * 4 * 4)?,
-            d_vocab_pidxs: alloc(max_logit_rows * vocab_parts * 4)?,
             d_argmax_ids: alloc(max_logit_rows.max(32) * 4)?,
+            d_pass_msgs_f32,
+            d_pass_msgs_norm,
             d_captured_taps,
             _d_verify_conv_arena: d_verify_conv_arena,
             verify_conv_ptrs,
@@ -476,6 +930,7 @@ where
 impl Drop for InklingCuda {
     fn drop(&mut self) {
         let _ = self.stream.synchronize();
+        let _ = self.prefetch_stream.synchronize();
     }
 }
 
@@ -484,17 +939,26 @@ pub struct InklingCuda {
     pub(crate) dev: Device,
     pub(crate) sm: Sm,
     pub(crate) stream: Stream,
-    pub(crate) blas: Blas,
+    pub(crate) prefetch_stream: Stream,
+    pub(crate) ev_fork: Event,
+    pub(crate) ev_join: Event,
     pub(crate) kernels: Kernels,
     pub cfg: Inkling2Config,
     pub(crate) weights: InklingWeights,
     pub(crate) mtp: Option<crate::mtp::MtpCuda>,
     pub(crate) slot: SingleSlot,
+    pub(crate) mslot: Option<MultiSlotPool>,
     pub(crate) scratch: Scratch,
+    pub(crate) prefix_cache: PrefixCache,
     pub chunk: usize,
     pub(crate) opts: CudaOpts,
     pub(crate) force_fp8_prefill_attn: bool,
     pub(crate) use_pdl: bool,
+    pub(crate) use_cluster_ctrl: bool,
+    pub(crate) use_persist_moe: bool,
+    pub(crate) use_l2_prefetch: bool,
+    pub(crate) nvfp4_persist_ctas: u32,
+    pub(crate) mxfp8_persist_ctas: u32,
 }
 
 impl InklingCuda {
@@ -531,10 +995,12 @@ impl InklingCuda {
             CudaOpts {
                 load_mtp,
                 fp8_dense_in: false,
+                mxfp8_wo: false,
                 fp8_unembed,
                 fp8_mtp,
                 kv_fp8,
                 fp8_prefill_attn_auto: false,
+                adaptive_spec: false,
             },
         )
     }
@@ -545,6 +1011,22 @@ impl InklingCuda {
         chunk: usize,
         opts: CudaOpts,
     ) -> Result<Self> {
+        let env_slots = std::env::var("LUNATIC_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_BATCH_SLOTS);
+        Self::open_with_slots(ckpt_dir, ctx_len, chunk, opts, env_slots)
+    }
+
+    pub fn open_with_slots(
+        ckpt_dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        n_slots: usize,
+    ) -> Result<Self> {
+        let n_slots = n_slots.clamp(1, MAX_BATCH_SLOTS);
         if ctx_len < 16 {
             bail!("ctx must be >= 16, got {ctx_len}");
         }
@@ -557,30 +1039,40 @@ impl InklingCuda {
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
         let stream = Stream::new(&ctx, 0)?;
-        let blas = Blas::new(&ctx, &stream)?;
+        let prefetch_stream = Stream::new(&ctx, 1)?;
+        let ev_fork = Event::new_disable_timing(&ctx)?;
+        let ev_join = Event::new_disable_timing(&ctx)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
 
-        let mut weights = InklingWeights::load(&ctx, &stream, &kernels, &st, &cfg, quant.as_ref(), opts.fp8_dense_in)?;
+        let mut weights = InklingWeights::load(&ctx, &stream, &kernels, &st, &cfg, quant.as_ref(), opts.fp8_dense_in, opts.mxfp8_wo)?;
         let max_rows = chunk.max(cfg.mtp.as_ref().map_or(8, |m| m.block_size));
 
-        let mtp = if opts.load_mtp {
+        let mtp = if opts.fp8_unembed {
+            let old = std::mem::replace(&mut weights.unembed_w, LinearWeight::Bf16(DeviceBuffer::alloc(&ctx, 16)?));
+            let LinearWeight::Bf16(unembed_bf16) = old else {
+                unreachable!("unembed starts as Bf16");
+            };
+            let unembed_fp8 = LinearWeight::quantize_ref_bf16(&ctx, &stream, &kernels, &unembed_bf16, cfg.text.vocab_size, cfg.text.hidden_size)?;
+            let loaded_mtp = if opts.load_mtp {
+                crate::mtp::MtpCuda::load_optional(ckpt_dir, &ctx, &stream, &kernels, &cfg, &unembed_bf16, &unembed_fp8, max_rows, opts.fp8_mtp)?
+            } else {
+                None
+            };
+            drop(unembed_bf16);
+            weights.unembed_w = unembed_fp8;
+            loaded_mtp
+        } else if opts.load_mtp {
             let LinearWeight::Bf16(ref unembed_bf16) = weights.unembed_w else {
                 unreachable!("unembed starts as Bf16 before MTP fold");
             };
-            crate::mtp::MtpCuda::load_optional(ckpt_dir, &ctx, &stream, &blas, &kernels, &cfg, unembed_bf16, max_rows, opts.fp8_mtp)?
+            crate::mtp::MtpCuda::load_optional(ckpt_dir, &ctx, &stream, &kernels, &cfg, unembed_bf16, &weights.unembed_w, max_rows, opts.fp8_mtp)?
         } else {
             None
         };
 
-        if opts.fp8_unembed {
-            let old = std::mem::replace(&mut weights.unembed_w, LinearWeight::Bf16(DeviceBuffer::alloc(&ctx, 16)?));
-            if let LinearWeight::Bf16(bf) = old {
-                weights.unembed_w = LinearWeight::quantize_from_bf16(&ctx, &stream, &kernels, bf, cfg.text.vocab_size, cfg.text.hidden_size)?;
-            }
-        }
-
         let has_mtp = mtp.is_some();
-        let scratch = Scratch::allocate(&ctx, &cfg, max_rows, has_mtp)?;
+        let multi_slot = n_slots > 1;
+        let scratch = Scratch::allocate(&ctx, &cfg, max_rows, has_mtp, multi_slot)?;
         let slot = SingleSlot::allocate(&ctx, &cfg, ctx_len, max_rows, has_mtp, opts.kv_fp8)?;
         if has_mtp {
             let mut sconv_pairs = Vec::with_capacity(cfg.text.num_visits() * 4 * 2);
@@ -599,27 +1091,188 @@ impl InklingCuda {
             }
             slot.d_sconv_ptrs.write(0, bytemuck::cast_slice(&sconv_pairs))?;
         }
+        let mslot = if multi_slot {
+            Some(MultiSlotPool::allocate(&ctx, &cfg, ctx_len, scratch.max_rows, n_slots, opts.kv_fp8)?)
+        } else {
+            None
+        };
         stream.synchronize()?;
 
         let force_fp8_prefill_attn = env_flag("INK_FORCE_FP8_FA");
         let use_pdl = !env_flag("INK_NO_PDL");
-        Ok(Self {
+        let use_cluster_ctrl = sm.has_clusters() && env_flag("INK_CLUSTER_CTRL");
+        let sm80_plus = matches!(sm, Sm::Sm100a | Sm::Sm103a | Sm::Sm120a)
+            || matches!(sm, Sm::Other(n) if n >= 80);
+        let use_persist_moe = sm80_plus && env_flag("INK_PERSIST_MOE");
+        let use_l2_prefetch = sm.has_clusters() && !env_flag("INK_NO_L2_PREFETCH");
+        let nvfp4_persist_ctas = if use_persist_moe && kernels.has("ink2_nvfp4_mlp_persistent") {
+            kernels.persistent_cta_grid("ink2_nvfp4_mlp_persistent", 128, 3)?
+        } else {
+            1
+        };
+        let mxfp8_persist_ctas = if use_persist_moe && kernels.has("ink2_mxfp8_mlp_persistent") {
+            kernels.persistent_cta_grid("ink2_mxfp8_mlp_persistent", 128, 3)?
+        } else {
+            1
+        };
+        let pf_enabled = !env_flag("INK_NO_PREFIX_CACHE");
+        let pf_host_buf = if pf_enabled && ctx_len >= chunk * 2 {
+            crate::runtime::HostMappedBuffer::alloc_zeroed(&ctx, slot.local_state_bytes).ok()
+        } else {
+            None
+        };
+        let prefix_cache = PrefixCache {
+            enabled: pf_enabled,
+            valid: false,
+            has_mtp: false,
+            tokens: Vec::new(),
+            host_buf: pf_host_buf,
+        };
+        let mut runner = Self {
             ctx,
             dev,
             sm,
             stream,
-            blas,
+            prefetch_stream,
+            ev_fork,
+            ev_join,
             kernels,
             cfg,
             weights,
             mtp,
             slot,
+            mslot,
             scratch,
+            prefix_cache,
             chunk,
             opts,
             force_fp8_prefill_attn,
             use_pdl,
-        })
+            use_cluster_ctrl,
+            use_persist_moe,
+            use_l2_prefetch,
+            nvfp4_persist_ctas,
+            mxfp8_persist_ctas,
+        };
+        if runner.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
+            runner.warmup_and_capture_graphs()?;
+        }
+        Ok(runner)
+    }
+
+    fn warmup_and_capture_graphs(&mut self) -> Result<()> {
+        self.ctx.bind()?;
+        // 1. Pre-warm & capture `graph_decode_m1`
+        let _ = self.step_m1(1, 0)?;
+        let _ = self.step_m1(1, 1)?;
+        self.reset()?;
+
+        // 2. Pre-warm, capture & time `graph_propose` + `graph_round_w` (`w = 1..=8, 12, 16, 24, 32`)!
+        let bs = self.cfg.mtp.as_ref().map_or(8, |m| m.block_size);
+        if self.mtp.is_some() && self.opts.adaptive_spec && bs == 8 && self.slot.ctx_cap >= 64 {
+            let max_id = (self.cfg.text.unpadded_vocab_size.saturating_sub(1)).max(1) as i32;
+            let hdr = [
+                8i32,
+                8i32,
+                17i32.min(max_id),
+                503i32.min(max_id),
+                2089i32.min(max_id),
+                8191i32.min(max_id),
+                19937i32.min(max_id),
+                45123i32.min(max_id),
+                98317i32.min(max_id),
+                165001i32.min(max_id),
+                17i32.min(max_id),
+                503i32.min(max_id),
+                2089i32.min(max_id),
+                8191i32.min(max_id),
+                19937i32.min(max_id),
+                45123i32.min(max_id),
+                98317i32.min(max_id),
+                165001i32.min(max_id),
+            ];
+            self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr[..10]), &self.stream)?;
+            self.propose_only_device_body()?;
+            self.slot.propose_warmed = true;
+            self.slot.graph_propose = try_capture_graph(&self.stream, || self.propose_only_device_body())?;
+            self.stream.synchronize()?;
+
+            let mut real_hdr = hdr;
+            let mut prop_bytes = [0u8; 32];
+            if self.slot.d_round_io.read(8, &mut prop_bytes).is_ok() {
+                for (i, c) in prop_bytes.chunks_exact(4).enumerate() {
+                    let t = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    if t >= 0 && t <= max_id {
+                        real_hdr[2 + i] = t;
+                    }
+                }
+            }
+            // Mirror realistic repeated-context suffix correlation across slots `8..24` so `w = 10..24`
+            // graph timing measures correlated MoE expert activation rather than uniform random routing!
+            for k in 8..MAX_SPEC_WIDTH {
+                real_hdr[2 + k] = real_hdr[2 + (k % 8)];
+            }
+
+            let warm_widths: &[usize] = if env_flag("INK_NO_W16") {
+                &[1, 2, 3, 4, 5, 6, 7, 8]
+            } else {
+                &[1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16]
+            };
+            for &w in warm_widths {
+                let idx = w - 1;
+                self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&real_hdr), &self.stream)?;
+                self.pipelined_spec_round_body(w, bs)?;
+                self.slot.round_w_warmed[idx] = true;
+                self.slot.graph_round_w[idx] =
+                    try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs))?;
+                self.stream.synchronize()?;
+                if let Some(exec) = self.slot.graph_round_w[idx].as_ref() {
+                    let t0 = std::time::Instant::now();
+                    self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&real_hdr), &self.stream)?;
+                    exec.launch(&self.stream)?;
+                    self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&real_hdr), &self.stream)?;
+                    exec.launch(&self.stream)?;
+                    self.stream.synchronize()?;
+                    self.slot.measured_round_ms[idx] = (t0.elapsed().as_secs_f32() * 500.0).max(0.5);
+                }
+            }
+            if !env_flag("INK_NO_W16") {
+                let anchors = [(8usize, 10usize), (10, 12), (12, 16)];
+                for &(lo, hi) in &anchors {
+                    let clo = self.slot.measured_round_ms[lo - 1];
+                    let chi = self.slot.measured_round_ms[hi - 1];
+                    for w in (lo + 1)..hi {
+                        let f = (w - lo) as f32 / (hi - lo) as f32;
+                        self.slot.measured_round_ms[w - 1] = clo + f * (chi - clo);
+                    }
+                }
+            }
+            self.reset()?;
+        }
+
+        // 3. Pre-warm & capture multi-slot continuous batching graphs (`[2, 4, 8, 16, 32, 64] <= n_slots`)!
+        if let Some(n_slots) = self.mslot.as_ref().map(|m| m.n_slots) {
+            for (b_idx, &bucket) in MSLOT_BUCKETS.iter().enumerate() {
+                if bucket > n_slots && b_idx > 0 && MSLOT_BUCKETS[b_idx - 1] >= n_slots {
+                    break;
+                }
+                let dummy = self.mslot.as_ref().unwrap().total_slots as i32 - 1;
+                let mut hdr_u8 = [0u8; 2304];
+                let h_toks = [1i32; MAX_BATCH_SLOTS];
+                let h_slots = [dummy; MAX_BATCH_SLOTS];
+                let h_pos = [1i32; MAX_BATCH_SLOTS];
+                hdr_u8[0..256].copy_from_slice(bytemuck::cast_slice(&h_toks));
+                hdr_u8[256..512].copy_from_slice(bytemuck::cast_slice(&h_slots));
+                hdr_u8[512..768].copy_from_slice(bytemuck::cast_slice(&h_pos));
+                self.mslot.as_ref().unwrap().d_batch_io.write_async(0, &hdr_u8, &self.stream)?;
+                self.mslot_step_device_body(bucket)?;
+                self.mslot.as_mut().unwrap().mslot_warmed[b_idx] = true;
+                let captured = try_capture_graph(&self.stream, || self.mslot_step_device_body(bucket))?;
+                self.mslot.as_mut().unwrap().graph_mslot[b_idx] = captured;
+                self.stream.synchronize()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn set_force_fp8_prefill_attn_for_test(&mut self, force: bool) {
@@ -650,6 +1303,573 @@ impl InklingCuda {
         self.mtp.is_some()
     }
 
+    pub fn num_slots(&self) -> usize {
+        self.mslot.as_ref().map_or(1, |m| m.n_slots)
+    }
+
+    pub fn slot_ctx_cap(&self) -> usize {
+        self.mslot.as_ref().map_or(self.slot.ctx_cap, |m| m.slot_ctx_cap)
+    }
+
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        let Some(ms) = self.mslot.as_ref() else {
+            if slot == 0 {
+                return self.reset();
+            }
+            bail!("slot {slot} out of range for single-slot runner");
+        };
+        if slot >= ms.n_slots {
+            bail!("slot {slot} out of range 0..{}", ms.n_slots);
+        }
+        self.ctx.bind()?;
+        crate::runtime::copy_dtod_async(ms.slot_base_ptr(slot), ms.d_zero_conv.ptr(), ms.conv_bytes, &self.stream)
+    }
+
+    pub fn clone_seq_slot(&mut self, src_slot: usize, dst_slot: usize, len: usize) -> Result<()> {
+        let Some(ms) = self.mslot.as_ref() else {
+            bail!("clone_seq_slot requires multi-slot runner (n_slots > 1)");
+        };
+        if src_slot >= ms.n_slots || dst_slot >= ms.n_slots {
+            bail!("clone_seq_slot({src_slot} -> {dst_slot}) out of range 0..{}", ms.n_slots);
+        }
+        if src_slot == dst_slot {
+            return Ok(());
+        }
+        self.ctx.bind()?;
+        let src_base = ms.slot_base_ptr(src_slot);
+        let dst_base = ms.slot_base_ptr(dst_slot);
+        crate::runtime::copy_dtod_async(dst_base, src_base, ms.conv_bytes, &self.stream)?;
+        for (v, &loc) in ms.visit_is_local.iter().enumerate() {
+            let rows = if loc { len.min(ms.ring_cap) } else { len.min(ms.slot_ctx_cap) };
+            let bytes = rows * if loc { ms.local_row_bytes } else { ms.global_row_bytes };
+            if bytes > 0 {
+                for kind in [4usize, 5usize] {
+                    let rel = ms.visit_rel_offs[v][kind];
+                    crate::runtime::copy_dtod_async(dst_base + rel as u64, src_base + rel as u64, bytes, &self.stream)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mslot_step_device_body(&self, bucket: usize) -> Result<()> {
+        let ms = self.mslot.as_ref().expect("mslot allocated");
+        let num_visits = self.cfg.text.num_visits();
+        let h = self.cfg.text.hidden_size;
+        let v = self.cfg.text.vocab_size;
+        let n_unpad = self.cfg.text.unpadded_vocab_size;
+
+        let mut bind = Ink2VisElemArgs {
+            x: ms.d_visit_ptrs.ptr(),
+            y: ms.d_base_and_stride.ptr(),
+            z: ms.slot_ids_ptr(),
+            out: 0,
+            rows: bucket as i32,
+            width: ms.total_slots as i32,
+            ..Default::default()
+        };
+        self.launch_pdl("ink2_mslot_bind_step", [num_visits as u32, 1, 1], [64, 1, 1], &mut bind)?;
+
+        let mut emb = Ink2EmbedArgs {
+            tokens: ms.toks_ptr(),
+            embed_w: self.weights.embed_w.ptr(),
+            norm_w: self.weights.embed_norm_w.ptr(),
+            out: self.scratch.d_partial.ptr(),
+            num_tokens: bucket as i32,
+            hidden: h as i32,
+            eps: self.cfg.text.rms_norm_eps,
+            _pad: 0,
+        };
+        self.launch("ink2_embed_lookup", [bucket as u32, 1, 1], [256, 1, 1], &mut emb)?;
+
+        self.forward_post_embed_mode(bucket, 0, false, true, false, false, bucket, None, BatchMode::MultiSlotDecode)?;
+
+        let mut samp = Ink2VocabRedArgs {
+            logits: self.scratch.d_logits.ptr(),
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: ms.out_toks_ptr(),
+            temp_ptr: ms.sample_cfgs_ptr(),
+            rng_ptr: ms.rng_seeds_ptr(),
+            rows: bucket as i32,
+            vocab_size: v as i32,
+            unpadded_vocab: n_unpad as i32,
+            num_parts: 0,
+        };
+        self.launch_pdl("ink2_sample_rows_f32", [bucket as u32, 1, 1], [256, 1, 1], &mut samp)
+    }
+
+    pub fn step_batched_slots(
+        &mut self,
+        slots: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+        samples: &[Option<(CudaSampleCfg, u64)>],
+    ) -> Result<Vec<u32>> {
+        let b = slots.len();
+        if b == 0 {
+            return Ok(Vec::new());
+        }
+        if toks.len() != b || positions.len() != b || samples.len() != b || b > MAX_BATCH_SLOTS {
+            bail!("step_batched_slots length mismatch or b={b} > {MAX_BATCH_SLOTS}");
+        }
+        let Some(ms_n) = self.mslot.as_ref().map(|m| (m.n_slots, m.slot_ctx_cap, m.total_slots)) else {
+            bail!("step_batched_slots requires multi-slot runner (n_slots > 1)");
+        };
+        let (n_slots, slot_ctx_cap, total_slots) = ms_n;
+        let unpadded = self.cfg.text.unpadded_vocab_size;
+        for i in 0..b {
+            if slots[i] >= n_slots {
+                bail!("slot {} >= n_slots {}", slots[i], n_slots);
+            }
+            if positions[i] >= slot_ctx_cap {
+                bail!("slot {} pos {} >= slot_ctx_cap {}", slots[i], positions[i], slot_ctx_cap);
+            }
+            if (toks[i] as usize) >= unpadded {
+                bail!("invalid token id {} >= {}", toks[i], unpadded);
+            }
+        }
+
+        let (b_idx, bucket) = MSLOT_BUCKETS
+            .iter()
+            .enumerate()
+            .find(|&(_, &cap)| cap >= b)
+            .map_or((MSLOT_BUCKETS.len() - 1, MAX_BATCH_SLOTS), |(idx, &cap)| (idx, cap));
+        let dummy_slot = (total_slots - 1) as i32;
+
+        // Pack fixed-layout `2304`-byte upload buffer `[toks(256), slots(256), pos(256), cfgs(1024), seeds(512)]`!
+        let mut hdr_u8 = [0u8; 2304];
+        let mut h_toks = [0i32; MAX_BATCH_SLOTS];
+        let mut h_slots = [dummy_slot; MAX_BATCH_SLOTS];
+        let mut h_pos = [0i32; MAX_BATCH_SLOTS];
+        let mut h_cfgs = [0.0_f32; MAX_BATCH_SLOTS * 4];
+        let mut h_seeds = [0u64; MAX_BATCH_SLOTS];
+        for i in 0..b {
+            h_toks[i] = toks[i] as i32;
+            h_slots[i] = slots[i] as i32;
+            h_pos[i] = positions[i] as i32;
+            if let Some((cfg, seed)) = samples[i] {
+                h_cfgs[i * 4] = cfg.temp;
+                h_cfgs[i * 4 + 1] = cfg.top_p;
+                h_cfgs[i * 4 + 2] = cfg.min_p;
+                h_cfgs[i * 4 + 3] = cfg.top_k as f32;
+                h_seeds[i] = seed;
+            }
+        }
+        hdr_u8[0..256].copy_from_slice(bytemuck::cast_slice(&h_toks));
+        hdr_u8[256..512].copy_from_slice(bytemuck::cast_slice(&h_slots));
+        hdr_u8[512..768].copy_from_slice(bytemuck::cast_slice(&h_pos));
+        hdr_u8[768..1792].copy_from_slice(bytemuck::cast_slice(&h_cfgs));
+        hdr_u8[1792..2304].copy_from_slice(bytemuck::cast_slice(&h_seeds));
+
+        self.ctx.bind()?;
+        self.mslot.as_ref().unwrap().d_batch_io.write_async(0, &hdr_u8, &self.stream)?;
+
+        if let Some(exec) = self.mslot.as_ref().unwrap().graph_mslot[b_idx].as_ref() {
+            exec.launch(&self.stream)?;
+        } else if !self.mslot.as_ref().unwrap().mslot_warmed[b_idx] {
+            self.mslot_step_device_body(bucket)?;
+            self.mslot.as_mut().unwrap().mslot_warmed[b_idx] = true;
+        } else {
+            let captured = try_capture_graph(&self.stream, || self.mslot_step_device_body(bucket))?;
+            self.mslot.as_mut().unwrap().graph_mslot[b_idx] = captured;
+        }
+        self.stream.synchronize()?;
+
+        let mut out_raw = [0u8; MAX_BATCH_SLOTS * 4];
+        self.mslot.as_ref().unwrap().d_batch_io.read(2304, &mut out_raw[..b * 4])?;
+        Ok(out_raw[..b * 4]
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+            .collect())
+    }
+
+    pub fn prefill_ragged_slots(
+        &mut self,
+        reqs: &[(usize, &[u32], Option<(CudaSampleCfg, u64)>)],
+    ) -> Result<Vec<u32>> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some((n_slots, slot_ctx_cap, max_ragged_rows)) = self
+            .mslot
+            .as_ref()
+            .map(|m| (m.n_slots, m.slot_ctx_cap, m.max_ragged_rows))
+        else {
+            bail!("prefill_ragged_slots requires multi-slot runner (n_slots > 1)");
+        };
+        let unpadded = self.cfg.text.unpadded_vocab_size;
+        for &(sl, ids, _) in reqs {
+            if sl >= n_slots {
+                bail!("slot {sl} >= n_slots {n_slots}");
+            }
+            if ids.is_empty() || ids.len() >= slot_ctx_cap {
+                bail!("prompt len {} invalid for slot_ctx_cap {slot_ctx_cap}", ids.len());
+            }
+            for &id in ids {
+                if (id as usize) >= unpadded {
+                    bail!("invalid token id {id} >= {unpadded}");
+                }
+            }
+        }
+
+        // Deduplicate identical prompts in the burst: prefill each unique prompt ONCE in a ragged Tensor-Core pass,
+        // then DtoD-clone its KV + ShortConv state to followers and sample each follower with its own RNG seed!
+        let mut results = vec![0u32; reqs.len()];
+        let mut leaders: Vec<usize> = Vec::with_capacity(reqs.len());
+        let mut followers_of: Vec<Vec<usize>> = Vec::with_capacity(reqs.len());
+        for (ri, &(_, ids, _)) in reqs.iter().enumerate() {
+            if let Some(li) = leaders.iter().position(|&l_ri| reqs[l_ri].1 == ids) {
+                followers_of[li].push(ri);
+            } else {
+                leaders.push(ri);
+                followers_of.push(Vec::new());
+            }
+        }
+
+        self.ctx.bind()?;
+        let h = self.cfg.text.hidden_size;
+        let v = self.cfg.text.vocab_size;
+        let num_visits = self.cfg.text.num_visits();
+
+        let mut cur = 0usize;
+        while cur < leaders.len() {
+            // If leader prompt exceeds `max_ragged_rows` (`> 4096` tokens), chunk-prefill that single slot!
+            let first_ri = leaders[cur];
+            let first_ids = reqs[first_ri].1;
+            if first_ids.len() > max_ragged_rows {
+                let (lead_slot, _, lead_samp) = reqs[first_ri];
+                self.prefill_single_mslot_long(lead_slot, first_ids)?;
+                // Sample leader + followers from `d_logits` row 0!
+                let group_len = 1 + followers_of[cur].len();
+                let mut cfgs = vec![0.0_f32; group_len * 4];
+                let mut seeds = vec![0u64; group_len];
+                let fill_cfg = |dst_i: usize, samp_opt: Option<(CudaSampleCfg, u64)>, cfgs: &mut [f32], seeds: &mut [u64]| {
+                    if let Some((c, s)) = samp_opt {
+                        cfgs[dst_i * 4] = c.temp;
+                        cfgs[dst_i * 4 + 1] = c.top_p;
+                        cfgs[dst_i * 4 + 2] = c.min_p;
+                        cfgs[dst_i * 4 + 3] = c.top_k as f32;
+                        seeds[dst_i] = s;
+                    }
+                };
+                fill_cfg(0, lead_samp, &mut cfgs, &mut seeds);
+                for (fi, &f_ri) in followers_of[cur].iter().enumerate() {
+                    self.clone_seq_slot(lead_slot, reqs[f_ri].0, first_ids.len())?;
+                    fill_cfg(1 + fi, reqs[f_ri].2, &mut cfgs, &mut seeds);
+                    // Broadcast row 0 of `d_logits` to row `1 + fi` if `1 + fi < MAX_BATCH_SLOTS`
+                    if 1 + fi < MAX_BATCH_SLOTS {
+                        crate::runtime::copy_dtod_async(
+                            self.scratch.d_logits.ptr() + ((1 + fi) * v * 4) as u64,
+                            self.scratch.d_logits.ptr(),
+                            v * 4,
+                            &self.stream,
+                        )?;
+                    }
+                }
+                let eff_g = group_len.min(MAX_BATCH_SLOTS);
+                let ms = self.mslot.as_ref().unwrap();
+                ms.d_batch_io.write_async(768, bytemuck::cast_slice(&cfgs[..eff_g * 4]), &self.stream)?;
+                ms.d_batch_io.write_async(1792, bytemuck::cast_slice(&seeds[..eff_g]), &self.stream)?;
+                let mut samp = Ink2VocabRedArgs {
+                    logits: self.scratch.d_logits.ptr(),
+                    out_tok: ms.out_toks_ptr(),
+                    temp_ptr: ms.sample_cfgs_ptr(),
+                    rng_ptr: ms.rng_seeds_ptr(),
+                    rows: eff_g as i32,
+                    vocab_size: v as i32,
+                    unpadded_vocab: unpadded as i32,
+                    ..Default::default()
+                };
+                self.launch("ink2_sample_rows_f32", [eff_g as u32, 1, 1], [256, 1, 1], &mut samp)?;
+                self.stream.synchronize()?;
+                let mut out_raw = vec![0u8; eff_g * 4];
+                self.mslot.as_ref().unwrap().d_batch_io.read(2304, &mut out_raw)?;
+                results[first_ri] = i32::from_le_bytes([out_raw[0], out_raw[1], out_raw[2], out_raw[3]]) as u32;
+                for (fi, &f_ri) in followers_of[cur].iter().enumerate() {
+                    let src_k = (1 + fi).min(eff_g - 1);
+                    let o = src_k * 4;
+                    results[f_ri] = i32::from_le_bytes([out_raw[o], out_raw[o + 1], out_raw[o + 2], out_raw[o + 3]]) as u32;
+                }
+                cur += 1;
+                continue;
+            }
+
+            // Pack as many leader prompts as fit inside `max_ragged_rows` (`<= 4096` tokens) and `<= 64` segments!
+            let mut batch_end = cur;
+            let mut tot_toks = 0usize;
+            while batch_end < leaders.len() && (batch_end - cur) < MAX_BATCH_SLOTS {
+                let len = reqs[leaders[batch_end]].1.len();
+                if tot_toks + len > max_ragged_rows {
+                    break;
+                }
+                tot_toks += len;
+                batch_end += 1;
+            }
+            let num_segs = batch_end - cur;
+
+            let mut flat_ids: Vec<i32> = Vec::with_capacity(tot_toks);
+            let mut seg_starts: Vec<i32> = Vec::with_capacity(tot_toks);
+            let mut tok_slot_pos: Vec<i32> = Vec::with_capacity(tot_toks * 2);
+            let mut seg_bounds: Vec<i32> = Vec::with_capacity(num_segs * 2);
+            let mut h_slots = [0i32; MAX_BATCH_SLOTS];
+            let mut h_cfgs = [0.0_f32; MAX_BATCH_SLOTS * 4];
+            let mut h_seeds = [0u64; MAX_BATCH_SLOTS];
+
+            for (b_i, &ri) in leaders[cur..batch_end].iter().enumerate() {
+                let (sl, ids, samp_opt) = reqs[ri];
+                let s0 = flat_ids.len() as i32;
+                for (lp, &tok) in ids.iter().enumerate() {
+                    flat_ids.push(tok as i32);
+                    seg_starts.push(s0);
+                    tok_slot_pos.push(b_i as i32);
+                    tok_slot_pos.push(lp as i32);
+                }
+                let s1 = flat_ids.len() as i32;
+                seg_bounds.push(s0);
+                seg_bounds.push(s1);
+                h_slots[b_i] = sl as i32;
+                if let Some((c, s)) = samp_opt {
+                    h_cfgs[b_i * 4] = c.temp;
+                    h_cfgs[b_i * 4 + 1] = c.top_p;
+                    h_cfgs[b_i * 4 + 2] = c.min_p;
+                    h_cfgs[b_i * 4 + 3] = c.top_k as f32;
+                    h_seeds[b_i] = s;
+                }
+            }
+
+            {
+                let ms = self.mslot.as_ref().unwrap();
+                self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&flat_ids), &self.stream)?;
+                ms.d_batch_io.write_async(256, bytemuck::cast_slice(&h_slots), &self.stream)?;
+                ms.d_batch_io.write_async(768, bytemuck::cast_slice(&h_cfgs), &self.stream)?;
+                ms.d_batch_io.write_async(1792, bytemuck::cast_slice(&h_seeds), &self.stream)?;
+                ms.d_ragged_meta.write_async(0, bytemuck::cast_slice(&seg_starts), &self.stream)?;
+                ms.d_ragged_meta.write_async(ms.max_ragged_rows * 4, bytemuck::cast_slice(&tok_slot_pos), &self.stream)?;
+                ms.d_ragged_meta.write_async(ms.max_ragged_rows * 12, bytemuck::cast_slice(&seg_bounds), &self.stream)?;
+
+                let mut bind = Ink2VisElemArgs {
+                    x: ms.d_visit_ptrs.ptr(),
+                    y: ms.d_base_and_stride.ptr(),
+                    z: ms.slot_ids_ptr(),
+                    out: 0,
+                    rows: num_segs as i32,
+                    width: ms.total_slots as i32,
+                    ..Default::default()
+                };
+                self.launch("ink2_mslot_bind_step", [num_visits as u32, 1, 1], [64, 1, 1], &mut bind)?;
+            }
+
+            let mut emb = Ink2EmbedArgs {
+                tokens: self.scratch.d_tokens.ptr(),
+                embed_w: self.weights.embed_w.ptr(),
+                norm_w: self.weights.embed_norm_w.ptr(),
+                out: self.scratch.d_partial.ptr(),
+                num_tokens: tot_toks as i32,
+                hidden: h as i32,
+                eps: self.cfg.text.rms_norm_eps,
+                _pad: 0,
+            };
+            self.launch("ink2_embed_lookup", [tot_toks as u32, 1, 1], [256, 1, 1], &mut emb)?;
+
+            self.forward_post_embed_mode(
+                tot_toks,
+                0,
+                false,
+                true,
+                false,
+                false,
+                num_segs,
+                None,
+                BatchMode::RaggedPrefill { num_segs },
+            )?;
+
+            {
+                let ms = self.mslot.as_ref().unwrap();
+                let mut samp = Ink2VocabRedArgs {
+                    logits: self.scratch.d_logits.ptr(),
+                    out_tok: ms.out_toks_ptr(),
+                    temp_ptr: ms.sample_cfgs_ptr(),
+                    rng_ptr: ms.rng_seeds_ptr(),
+                    rows: num_segs as i32,
+                    vocab_size: v as i32,
+                    unpadded_vocab: unpadded as i32,
+                    ..Default::default()
+                };
+                self.launch("ink2_sample_rows_f32", [num_segs as u32, 1, 1], [256, 1, 1], &mut samp)?;
+            }
+            self.stream.synchronize()?;
+
+            let mut out_raw = [0u8; MAX_BATCH_SLOTS * 4];
+            self.mslot.as_ref().unwrap().d_batch_io.read(2304, &mut out_raw[..num_segs * 4])?;
+            for (b_i, &ri) in leaders[cur..batch_end].iter().enumerate() {
+                let o = b_i * 4;
+                results[ri] = i32::from_le_bytes([out_raw[o], out_raw[o + 1], out_raw[o + 2], out_raw[o + 3]]) as u32;
+            }
+
+            // Clone KV + ShortConv state to any duplicate-prompt followers and sample each follower independently!
+            for (b_i, li) in (cur..batch_end).enumerate() {
+                if followers_of[li].is_empty() {
+                    continue;
+                }
+                let lead_ri = leaders[li];
+                let (lead_slot, lead_ids, _) = reqs[lead_ri];
+                let lead_logit_ptr = self.scratch.d_logits.ptr() + (b_i * v * 4) as u64;
+                for f_chunk in followers_of[li].chunks(MAX_BATCH_SLOTS) {
+                    let nf = f_chunk.len();
+                    let mut f_cfgs = [0.0_f32; MAX_BATCH_SLOTS * 4];
+                    let mut f_seeds = [0u64; MAX_BATCH_SLOTS];
+                    for (fi, &f_ri) in f_chunk.iter().enumerate() {
+                        let (dst_slot, _, f_samp) = reqs[f_ri];
+                        self.clone_seq_slot(lead_slot, dst_slot, lead_ids.len())?;
+                        // Materialize leader's logit vector at row `fi` if `fi != b_i`
+                        let dst_logit_ptr = self.scratch.d_logits.ptr() + (fi * v * 4) as u64;
+                        if dst_logit_ptr != lead_logit_ptr {
+                            crate::runtime::copy_dtod_async(dst_logit_ptr, lead_logit_ptr, v * 4, &self.stream)?;
+                        }
+                        if let Some((c, s)) = f_samp {
+                            f_cfgs[fi * 4] = c.temp;
+                            f_cfgs[fi * 4 + 1] = c.top_p;
+                            f_cfgs[fi * 4 + 2] = c.min_p;
+                            f_cfgs[fi * 4 + 3] = c.top_k as f32;
+                            f_seeds[fi] = s;
+                        }
+                    }
+                    let ms = self.mslot.as_ref().unwrap();
+                    ms.d_batch_io.write_async(768, bytemuck::cast_slice(&f_cfgs[..nf * 4]), &self.stream)?;
+                    ms.d_batch_io.write_async(1792, bytemuck::cast_slice(&f_seeds[..nf]), &self.stream)?;
+                    let mut samp = Ink2VocabRedArgs {
+                        logits: self.scratch.d_logits.ptr(),
+                        out_tok: ms.out_toks_ptr(),
+                        temp_ptr: ms.sample_cfgs_ptr(),
+                        rng_ptr: ms.rng_seeds_ptr(),
+                        rows: nf as i32,
+                        vocab_size: v as i32,
+                        unpadded_vocab: unpadded as i32,
+                        ..Default::default()
+                    };
+                    self.launch("ink2_sample_rows_f32", [nf as u32, 1, 1], [256, 1, 1], &mut samp)?;
+                    self.stream.synchronize()?;
+                    let mut f_raw = [0u8; MAX_BATCH_SLOTS * 4];
+                    self.mslot.as_ref().unwrap().d_batch_io.read(2304, &mut f_raw[..nf * 4])?;
+                    for (fi, &f_ri) in f_chunk.iter().enumerate() {
+                        let o = fi * 4;
+                        results[f_ri] = i32::from_le_bytes([f_raw[o], f_raw[o + 1], f_raw[o + 2], f_raw[o + 3]]) as u32;
+                    }
+                }
+            }
+
+            cur = batch_end;
+        }
+        Ok(results)
+    }
+
+    fn prefill_single_mslot_long(&mut self, slot: usize, ids: &[u32]) -> Result<()> {
+        self.reset_seq_slot(slot)?;
+        let max_r = self.scratch.max_rows;
+        let h = self.cfg.text.hidden_size;
+        let num_visits = self.cfg.text.num_visits();
+        {
+            let ms = self.mslot.as_ref().unwrap();
+            let mut h_slots = [0i32; MAX_BATCH_SLOTS];
+            h_slots[0] = slot as i32;
+            ms.d_batch_io.write_async(256, bytemuck::cast_slice(&h_slots), &self.stream)?;
+            let mut bind = Ink2VisElemArgs {
+                x: ms.d_visit_ptrs.ptr(),
+                y: ms.d_base_and_stride.ptr(),
+                z: ms.slot_ids_ptr(),
+                out: 0,
+                rows: 1,
+                width: ms.total_slots as i32,
+                ..Default::default()
+            };
+            self.launch("ink2_mslot_bind_step", [num_visits as u32, 1, 1], [64, 1, 1], &mut bind)?;
+        }
+        let mut cursor = 0usize;
+        while cursor < ids.len() {
+            let step = (ids.len() - cursor).min(max_r);
+            let is_last = cursor + step == ids.len();
+            let i32_toks: Vec<i32> = ids[cursor..cursor + step].iter().map(|&t| t as i32).collect();
+            self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&i32_toks), &self.stream)?;
+            if step == 1 {
+                let pos_arr = [cursor as i32; MAX_BATCH_SLOTS];
+                self.mslot.as_ref().unwrap().d_batch_io.write_async(512, bytemuck::cast_slice(&pos_arr), &self.stream)?;
+                let mut emb = Ink2EmbedArgs {
+                    tokens: self.scratch.d_tokens.ptr(),
+                    embed_w: self.weights.embed_w.ptr(),
+                    norm_w: self.weights.embed_norm_w.ptr(),
+                    out: self.scratch.d_partial.ptr(),
+                    num_tokens: 1,
+                    hidden: h as i32,
+                    eps: self.cfg.text.rms_norm_eps,
+                    _pad: 0,
+                };
+                self.launch("ink2_embed_lookup", [1, 1, 1], [256, 1, 1], &mut emb)?;
+                self.forward_post_embed_mode(1, cursor, false, true, false, false, usize::from(is_last), None, BatchMode::MultiSlotDecode)?;
+            } else if cursor == 0 {
+                let seg_starts = vec![0i32; step];
+                let mut tsp = Vec::with_capacity(step * 2);
+                for lp in 0..step {
+                    tsp.push(0i32);
+                    tsp.push(lp as i32);
+                }
+                let bounds = [0i32, step as i32];
+                let ms = self.mslot.as_ref().unwrap();
+                ms.d_ragged_meta.write_async(0, bytemuck::cast_slice(&seg_starts), &self.stream)?;
+                ms.d_ragged_meta.write_async(ms.max_ragged_rows * 4, bytemuck::cast_slice(&tsp), &self.stream)?;
+                ms.d_ragged_meta.write_async(ms.max_ragged_rows * 12, bytemuck::cast_slice(&bounds), &self.stream)?;
+                let mut emb = Ink2EmbedArgs {
+                    tokens: self.scratch.d_tokens.ptr(),
+                    embed_w: self.weights.embed_w.ptr(),
+                    norm_w: self.weights.embed_norm_w.ptr(),
+                    out: self.scratch.d_partial.ptr(),
+                    num_tokens: step as i32,
+                    hidden: h as i32,
+                    eps: self.cfg.text.rms_norm_eps,
+                    _pad: 0,
+                };
+                self.launch("ink2_embed_lookup", [step as u32, 1, 1], [256, 1, 1], &mut emb)?;
+                self.forward_post_embed_mode(
+                    step,
+                    0,
+                    false,
+                    true,
+                    false,
+                    false,
+                    usize::from(is_last),
+                    None,
+                    BatchMode::RaggedPrefill { num_segs: 1 },
+                )?;
+            } else {
+                // Subsequent chunks of a >4K prompt step token-by-token? Better: step 1 at a time only if residual, or step via MultiSlotDecode
+                for lp in 0..step {
+                    let pos_i = (cursor + lp) as i32;
+                    let tok_i = ids[cursor + lp] as i32;
+                    let ms = self.mslot.as_ref().unwrap();
+                    ms.d_batch_io.write_async(0, &tok_i.to_le_bytes(), &self.stream)?;
+                    ms.d_batch_io.write_async(512, &pos_i.to_le_bytes(), &self.stream)?;
+                    let mut emb = Ink2EmbedArgs {
+                        tokens: ms.toks_ptr(),
+                        embed_w: self.weights.embed_w.ptr(),
+                        norm_w: self.weights.embed_norm_w.ptr(),
+                        out: self.scratch.d_partial.ptr(),
+                        num_tokens: 1,
+                        hidden: h as i32,
+                        eps: self.cfg.text.rms_norm_eps,
+                        _pad: 0,
+                    };
+                    self.launch("ink2_embed_lookup", [1, 1, 1], [256, 1, 1], &mut emb)?;
+                    let want_l = usize::from(is_last && lp + 1 == step);
+                    self.forward_post_embed_mode(1, cursor + lp, false, true, false, false, want_l, None, BatchMode::MultiSlotDecode)?;
+                }
+            }
+            cursor += step;
+        }
+        Ok(())
+    }
+
     pub fn pos(&self) -> usize {
         self.slot.pos
     }
@@ -660,8 +1880,8 @@ impl InklingCuda {
 
     pub fn spec_graph_captured_for_test(&self) -> (bool, usize) {
         (
-            self.slot.graph_spec_round.is_some(),
-            self.slot.graph_commit.iter().flatten().count(),
+            self.slot.graph_spec_round.is_some() || self.slot.graph_round_w.iter().any(Option::is_some),
+            self.slot.graph_commit.iter().flatten().count() + self.slot.graph_round_w.iter().flatten().count(),
         )
     }
 
@@ -670,6 +1890,8 @@ impl InklingCuda {
         self.slot.pos = 0;
         self.slot.mtp_len = 0;
         self.slot.d_round_io.zero_async(&self.stream)?;
+        self.scratch.d_splitk_ctrs.zero_async(&self.stream)?;
+        self.scratch.d_eoff.zero_async(&self.stream)?;
         crate::runtime::check(
             unsafe {
                 cudarc::driver::sys::cuMemsetD8Async(
@@ -685,8 +1907,39 @@ impl InklingCuda {
     }
 
     pub(crate) fn launch<A: KernelArgs>(&self, name: &str, grid: [u32; 3], block: [u32; 3], args: &mut A) -> Result<()> {
-        let cfg = LaunchConfig::new(grid, block, &self.stream);
+        let mut cfg = LaunchConfig::new(grid, block, &self.stream);
+        cfg.pdl = self.use_pdl && kernel_supports_pdl(name);
         unsafe { self.kernels.launch(name, &cfg, args) }
+    }
+
+    pub(crate) fn launch_cluster8<A: KernelArgs>(&self, name: &str, grid: [u32; 3], block: [u32; 3], args: &mut A) -> Result<()> {
+        let mut cfg = LaunchConfig::new(grid, block, &self.stream);
+        cfg.cluster = Some([grid[0], 1, 1]);
+        cfg.pdl = self.use_pdl && kernel_supports_pdl(name);
+        unsafe { self.kernels.launch(name, &cfg, args) }
+    }
+
+    pub(crate) fn launch_l2_prefetch(&self, ptrs: [(u64, u32); 4]) -> Result<bool> {
+        if !self.use_l2_prefetch || ptrs.iter().all(|&(p, s)| p == 0 || s == 0) {
+            return Ok(false);
+        }
+        self.ev_fork.record(&self.stream)?;
+        self.ev_fork.wait_on(&self.prefetch_stream)?;
+        let mut pa = Ink2PrefetchL2Args {
+            ptrs: [ptrs[0].0, ptrs[1].0, ptrs[2].0, ptrs[3].0],
+            sizes: [ptrs[0].1, ptrs[1].1, ptrs[2].1, ptrs[3].1],
+        };
+        let cfg = LaunchConfig::new([8, 1, 1], [32, 1, 1], &self.prefetch_stream);
+        unsafe { self.kernels.launch("ink2_l2_prefetch_paced", &cfg, &mut pa)? };
+        Ok(true)
+    }
+
+    pub(crate) fn join_l2_prefetch(&self, active: bool) -> Result<()> {
+        if active {
+            self.ev_join.record(&self.prefetch_stream)?;
+            self.ev_join.wait_on(&self.stream)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn launch_pdl<A: KernelArgs>(&self, name: &str, grid: [u32; 3], block: [u32; 3], args: &mut A) -> Result<()> {
@@ -724,6 +1977,54 @@ impl InklingCuda {
         self.ctx.bind()?;
         let cap_taps = capture_taps && self.mtp.is_some();
         let mut cursor = 0usize;
+        let was_at_zero = self.slot.pos == 0;
+        if was_at_zero {
+            let can_hit = self.prefix_cache.enabled
+                && self.prefix_cache.valid
+                && (!cap_taps || self.prefix_cache.has_mtp)
+                && !self.prefix_cache.tokens.is_empty()
+                && ids.len() > self.prefix_cache.tokens.len()
+                && ids[..self.prefix_cache.tokens.len()] == self.prefix_cache.tokens[..];
+            if can_hit {
+                if let Some(hm) = &self.prefix_cache.host_buf {
+                    let cached_len = self.prefix_cache.tokens.len();
+                    crate::runtime::copy_uva_async(
+                        self.slot.arena.ptr(),
+                        hm.ptr(),
+                        self.slot.local_state_bytes,
+                        &self.stream,
+                    )?;
+                    self.slot.pos = cached_len;
+                    if cap_taps {
+                        self.slot.mtp_len = cached_len;
+                    }
+                    cursor = cached_len;
+                } else {
+                    self.prefix_cache.valid = false;
+                }
+            } else {
+                self.prefix_cache.valid = false;
+            }
+            if cap_taps {
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.reset_shortlist_async(&self.stream)?;
+                    let tail = &ids[ids.len().saturating_sub(8192)..];
+                    mtp.note_tokens_async(tail, &self.weights, &self.stream, &self.kernels)?;
+                }
+            }
+        } else if cap_taps {
+            if let Some(mtp) = self.mtp.as_mut() {
+                let tail = &ids[ids.len().saturating_sub(8192)..];
+                mtp.note_tokens_async(tail, &self.weights, &self.stream, &self.kernels)?;
+            }
+        }
+
+        let save_boundary = if was_at_zero && ids.len() > self.chunk {
+            ((ids.len() - 1) / self.chunk) * self.chunk
+        } else {
+            0
+        };
+
         while cursor < ids.len() {
             let step = (ids.len() - cursor).min(self.chunk);
             let is_last = cursor + step == ids.len();
@@ -745,16 +2046,63 @@ impl InklingCuda {
             };
             self.launch("ink2_embed_lookup", [step as u32, 1, 1], [256, 1, 1], &mut emb)?;
             let start_pos = self.slot.pos;
-            self.forward_post_embed_body(step, start_pos, false, true, false, cap_taps, usize::from(is_last))?;
+            let greedy_tail_out = if is_last && self.cfg.text.vocab_size > 16384 {
+                Some(self.scratch.d_argmax_ids.ptr())
+            } else {
+                None
+            };
+            self.forward_post_embed_body_ex(step, start_pos, false, true, false, cap_taps, usize::from(is_last), greedy_tail_out)?;
             self.slot.pos += step;
+            let next_cursor = cursor + step;
             if cap_taps {
                 if let Some(mtp) = self.mtp.as_ref() {
-                    mtp.commit_taps(&mut self.slot, &self.scratch.d_captured_taps, step, &self.stream, &self.blas, &self.kernels)?;
+                    let rem_end = ids.len() - next_cursor;
+                    let rem_safe = if self.prefix_cache.enabled && save_boundary >= self.chunk {
+                        if next_cursor < save_boundary {
+                            (save_boundary - next_cursor).min(rem_end)
+                        } else if next_cursor == save_boundary {
+                            0
+                        } else {
+                            rem_end
+                        }
+                    } else {
+                        rem_end
+                    };
+                    let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
+                    mtp.commit_taps_prefill(&mut self.slot, &self.scratch.d_captured_taps, step, rem_safe, mx_scr, &self.stream, &self.kernels)?;
                 }
             }
-            cursor += step;
+            cursor = next_cursor;
+
+            if self.prefix_cache.enabled && save_boundary >= self.chunk && cursor == save_boundary {
+                if self.prefix_cache.host_buf.is_none() {
+                    match crate::runtime::HostMappedBuffer::alloc_zeroed(&self.ctx, self.slot.local_state_bytes) {
+                        Ok(hm) => self.prefix_cache.host_buf = Some(hm),
+                        Err(_) => self.prefix_cache.enabled = false,
+                    }
+                }
+                if let Some(hm) = &self.prefix_cache.host_buf {
+                    crate::runtime::copy_uva_async(
+                        hm.ptr(),
+                        self.slot.arena.ptr(),
+                        self.slot.local_state_bytes,
+                        &self.stream,
+                    )?;
+                    self.prefix_cache.tokens.clear();
+                    self.prefix_cache.tokens.extend_from_slice(&ids[..save_boundary]);
+                    self.prefix_cache.has_mtp = cap_taps;
+                    self.prefix_cache.valid = true;
+                }
+            }
         }
-        self.argmax_row0()
+        if self.cfg.text.vocab_size > 16384 {
+            self.stream.synchronize()?;
+            let mut id_bytes = [0u8; 4];
+            self.scratch.d_argmax_ids.read(0, &mut id_bytes)?;
+            Ok(i32::from_le_bytes(id_bytes) as u32)
+        } else {
+            self.argmax_row0()
+        }
     }
 
     pub(crate) fn launch_argmax_row0(&self) -> Result<()> {
@@ -800,8 +2148,59 @@ impl InklingCuda {
             _pad: 0,
         };
         self.launch("ink2_embed_lookup", [1, 1, 1], [256, 1, 1], &mut emb)?;
-        self.forward_post_embed_body(1, 0, true, true, false, false, 1)?;
-        self.launch_argmax_row0()
+        if self.cfg.text.vocab_size > 16384 {
+            self.forward_post_embed_body_ex(1, 0, true, true, false, false, 1, Some(self.scratch.d_argmax_ids.ptr()))
+        } else {
+            self.forward_post_embed_body(1, 0, true, true, false, false, 1)?;
+            self.launch_argmax_row0()
+        }
+    }
+
+    fn decode_m1_taps_device_body(&self) -> Result<()> {
+        let h = self.cfg.text.hidden_size;
+        let mut emb = Ink2EmbedArgs {
+            tokens: self.slot.draft_toks_ptr(),
+            embed_w: self.weights.embed_w.ptr(),
+            norm_w: self.weights.embed_norm_w.ptr(),
+            out: self.scratch.d_partial.ptr(),
+            num_tokens: 1,
+            hidden: h as i32,
+            eps: self.cfg.text.rms_norm_eps,
+            _pad: 0,
+        };
+        self.launch("ink2_embed_lookup", [1, 1, 1], [256, 1, 1], &mut emb)?;
+        if self.cfg.text.vocab_size > 16384 {
+            self.forward_post_embed_body_ex(1, 0, true, true, false, true, 1, Some(self.scratch.d_argmax_ids.ptr()))?;
+        } else {
+            self.forward_post_embed_body(1, 0, true, true, false, true, 1)?;
+            self.launch_argmax_row0()?;
+        }
+        if let Some(mtp) = self.mtp.as_ref() {
+            let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
+            mtp.commit_taps_device_body(&self.slot, &self.scratch.d_captured_taps, 1, true, mx_scr, &self.stream, &self.kernels)?;
+        }
+        Ok(())
+    }
+
+    fn step_m1_taps(&mut self, tok: u32) -> Result<u32> {
+        let hdr = [self.slot.pos as i32, self.slot.mtp_len as i32, tok as i32];
+        self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr), &self.stream)?;
+        if let Some(exec) = self.slot.graph_decode_m1_taps.as_ref() {
+            exec.launch(&self.stream)?;
+        } else if !self.slot.decode_m1_taps_warmed {
+            self.decode_m1_taps_device_body()?;
+            self.slot.decode_m1_taps_warmed = true;
+        } else {
+            self.slot.graph_decode_m1_taps = try_capture_graph(&self.stream, || self.decode_m1_taps_device_body())?;
+        }
+        self.slot.pos += 1;
+        if self.mtp.is_some() && !self.slot.mtp_layers.is_empty() {
+            self.slot.mtp_len += 1;
+        }
+        self.stream.synchronize()?;
+        let mut id_bytes = [0u8; 4];
+        self.scratch.d_argmax_ids.read(0, &mut id_bytes)?;
+        Ok(i32::from_le_bytes(id_bytes) as u32)
     }
 
     /// CUDA-graphed single-token greedy decode step (`m = 1`).
@@ -811,6 +2210,9 @@ impl InklingCuda {
         }
         if pos + 1 > self.slot.ctx_cap {
             bail!("step_m1 pos {pos} + 1 exceeds ctx {}", self.slot.ctx_cap);
+        }
+        if pos == 0 {
+            self.prefix_cache.valid = false;
         }
         self.ctx.bind()?;
         let tok_i32 = tok as i32;
@@ -847,6 +2249,9 @@ impl InklingCuda {
         if pos + 1 > self.slot.ctx_cap {
             bail!("step_logits pos {pos} + 1 exceeds ctx {}", self.slot.ctx_cap);
         }
+        if pos == 0 {
+            self.prefix_cache.valid = false;
+        }
         self.ctx.bind()?;
         let tok_i32 = tok as i32;
         let pos_i32 = pos as i32;
@@ -869,19 +2274,27 @@ impl InklingCuda {
         self.slot.pos = pos + 1;
         if cap_taps {
             if let Some(mtp) = self.mtp.as_ref() {
-                mtp.commit_taps(&mut self.slot, &self.scratch.d_captured_taps, 1, &self.stream, &self.blas, &self.kernels)?;
+                let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
+                mtp.commit_taps(&mut self.slot, &self.scratch.d_captured_taps, 1, mx_scr, &self.stream, &self.kernels)?;
             }
         }
         let pred = self.argmax_row0()?;
         let unpad = self.cfg.text.unpadded_vocab_size;
         let mut raw = vec![0u8; unpad * 4];
-        self.scratch.d_logits.read(0, &mut raw)?;
+        self.scratch.read_logits(&mut raw)?;
         let logits: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         Ok((pred, logits))
     }
 
     pub fn perturb_mtp_for_test(&mut self, favored: &[u32]) -> Result<()> {
         self.stream.synchronize()?;
+        self.slot.graph_spec_round = None;
+        self.slot.graph_propose = None;
+        self.slot.graph_round_w = std::array::from_fn(|_| None);
+        self.slot.spec_round_warmed = false;
+        self.slot.propose_warmed = false;
+        self.slot.round_w_warmed = [false; MAX_SPEC_WIDTH];
+        self.prefix_cache.valid = false;
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.perturb_for_test(&self.ctx, favored)?;
         }
@@ -923,18 +2336,18 @@ impl InklingCuda {
             upload_hdr.extend_from_slice(&blk);
             self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&upload_hdr), &self.stream)?;
 
-            if let Some(exec) = self.slot.graph_verify_bs8.as_ref() {
+            if let Some(exec) = self.slot.graph_verify_w[3].as_ref() {
                 exec.launch(&self.stream)?;
-            } else if !self.slot.verify_warmed {
-                self.verify_bs8_device_body(bs)?;
-                self.slot.verify_warmed = true;
+            } else if !self.slot.verify_warmed[3] {
+                self.verify_bs_device_body(bs, bs)?;
+                self.slot.verify_warmed[3] = true;
             } else {
-                self.slot.graph_verify_bs8 = try_capture_graph(&self.stream, || self.verify_bs8_device_body(bs))?;
+                self.slot.graph_verify_w[3] = try_capture_graph(&self.stream, || self.verify_bs_device_body(bs, bs))?;
             }
             self.stream.synchronize()?;
 
             let mut raw_ids = vec![0u8; bs * 4];
-            self.slot.d_round_io.read(8 + bs * 4, &mut raw_ids)?;
+            self.slot.d_round_io.read(8 + bs.max(MAX_SPEC_WIDTH) * 4, &mut raw_ids)?;
             let preds: Vec<u32> = raw_ids.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32).collect();
 
             stats.rounds += 1;
@@ -981,7 +2394,7 @@ impl InklingCuda {
         Ok((out, stats))
     }
 
-    fn verify_bs8_device_body(&self, bs: usize) -> Result<()> {
+    fn verify_bs_device_body(&self, width: usize, max_bs: usize) -> Result<()> {
         let h = self.cfg.text.hidden_size;
         let v = self.cfg.text.vocab_size;
         let n_unpad = self.cfg.text.unpadded_vocab_size;
@@ -991,41 +2404,101 @@ impl InklingCuda {
             embed_w: self.weights.embed_w.ptr(),
             norm_w: self.weights.embed_norm_w.ptr(),
             out: self.scratch.d_partial.ptr(),
-            num_tokens: bs as i32,
+            num_tokens: width as i32,
             hidden: h as i32,
             eps: self.cfg.text.rms_norm_eps,
             _pad: 0,
         };
-        self.launch("ink2_embed_lookup", [bs as u32, 1, 1], [256, 1, 1], &mut emb)?;
-        self.forward_post_embed_body(bs, 0, true, false, true, true, bs)?;
+        self.launch("ink2_embed_lookup", [width as u32, 1, 1], [256, 1, 1], &mut emb)?;
+        if v > 16384 && width <= MAX_SPEC_WIDTH {
+            return self.forward_post_embed_body_ex(
+                width,
+                0,
+                true,
+                false,
+                true,
+                true,
+                width,
+                Some(self.slot.spec_argmax_ptr(max_bs)),
+            );
+        }
+        self.forward_post_embed_body(width, 0, true, false, true, true, width)?;
         let mut vra = Ink2VocabRedArgs {
             logits: self.scratch.d_logits.ptr(),
             draft_logits: 0,
             anchor_tok: 0,
             part_vals: self.scratch.d_vocab_pvals.ptr(),
             part_idxs: self.scratch.d_vocab_pidxs.ptr(),
-            out_tok: self.slot.spec_argmax_ptr(bs),
+            out_tok: self.slot.spec_argmax_ptr(max_bs),
             temp_ptr: 0,
             rng_ptr: 0,
-            rows: bs as i32,
+            rows: width as i32,
             vocab_size: v as i32,
             unpadded_vocab: n_unpad as i32,
             num_parts: num_parts as i32,
         };
-        self.launch("ink2_argmax_stage1", [bs as u32, num_parts as u32, 1], [256, 1, 1], &mut vra)?;
-        self.launch("ink2_argmax_stage2", [bs as u32, 1, 1], [64, 1, 1], &mut vra)
+        self.launch("ink2_argmax_stage1", [width as u32, num_parts as u32, 1], [256, 1, 1], &mut vra)?;
+        self.launch("ink2_argmax_stage2", [width as u32, 1, 1], [64, 1, 1], &mut vra)
     }
 
-    fn spec_round_device_body(&self, bs: usize) -> Result<()> {
+    fn propose_only_device_body(&self) -> Result<()> {
         self.mtp.as_ref().unwrap().propose_device_body(
             &self.slot,
             &self.weights,
             self.cfg.text.rms_norm_eps,
             &self.stream,
-            &self.blas,
             &self.kernels,
+        )
+    }
+
+    fn spec_round_device_body(&self, bs: usize) -> Result<()> {
+        self.propose_only_device_body()?;
+        self.verify_bs_device_body(bs, bs)
+    }
+
+    fn pipelined_spec_round_body(&self, width: usize, bs: usize) -> Result<()> {
+        let io_cap = bs.max(MAX_SPEC_WIDTH);
+        self.verify_bs_device_body(width, io_cap)?;
+        let mut sa = Ink2SpecAcceptArgs {
+            round_io: self.slot.d_round_io.ptr(),
+            bs: io_cap as i32,
+            width: width as i32,
+        };
+        self.launch_pdl("ink2_spec_accept_advance", [1, 1, 1], [32, 1, 1], &mut sa)?;
+
+        let t_cfg = &self.cfg.text;
+        let h = t_cfg.hidden_size;
+        let kv_dim = t_cfg.num_key_value_heads * t_cfg.head_dim;
+        let sconv_count = (t_cfg.num_visits() * 4) as i32;
+        let mut sc = Ink2SconvCommitArgs {
+            verify_x: self.slot.d_sconv_ptrs.ptr(),
+            cache: self.slot.spec_emitted_ptr(bs),
+            accepted: sconv_count,
+            dim: h as i32,
+            kernel: t_cfg.sconv_kernel_size as i32,
+            _pad: ((kv_dim as i32) << 16) | sconv_count,
+        };
+        self.launch_pdl(
+            "ink2_sconv_commit_batched",
+            [(h.max(kv_dim) as u32).div_ceil(256), sconv_count as u32, 1],
+            [256, 1, 1],
+            &mut sc,
         )?;
-        self.verify_bs8_device_body(bs)
+
+        if let Some(mtp) = self.mtp.as_ref() {
+            let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
+            mtp.commit_taps_device_body_ex(
+                &self.slot,
+                &self.scratch.d_captured_taps,
+                width,
+                Some(self.slot.spec_old_mtp_len_ptr(bs)),
+                Some((self.slot.spec_emitted_ptr(bs), self.slot.spec_last_row_idx_ptr(bs))),
+                mx_scr,
+                &self.stream,
+                &self.kernels,
+            )?;
+        }
+        self.propose_only_device_body()
     }
 
     fn commit_verify_round_device_body(&self, committed: usize, use_mtp_pos_ptr: bool) -> Result<()> {
@@ -1048,13 +2521,14 @@ impl InklingCuda {
             &mut sc,
         )?;
         if let Some(mtp) = self.mtp.as_ref() {
+            let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
             mtp.commit_taps_device_body(
                 &self.slot,
                 &self.scratch.d_captured_taps,
                 committed,
                 use_mtp_pos_ptr,
+                mx_scr,
                 &self.stream,
-                &self.blas,
                 &self.kernels,
             )?;
         }
@@ -1138,6 +2612,258 @@ impl InklingCuda {
 
         let bs = self.cfg.mtp.as_ref().map_or(8, |m| m.block_size);
         let gamma = bs.saturating_sub(1);
+        let adaptive_spec = self.opts.adaptive_spec && bs == 8;
+
+        if use_spec && adaptive_spec && max_new > 1 && self.slot.pos + bs <= self.slot.ctx_cap && (anchor as usize) < self.cfg.text.unpadded_vocab_size {
+            self.ctx.bind()?;
+            if let Some(mtp) = self.mtp.as_mut() {
+                mtp.note_tokens_async(std::slice::from_ref(&anchor), &self.weights, &self.stream, &self.kernels)?;
+            }
+            let hdr = [self.slot.pos as i32, self.slot.mtp_len as i32, anchor as i32];
+            self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr), &self.stream)?;
+            let t_d0 = std::time::Instant::now();
+            if let Some(exec) = self.slot.graph_propose.as_ref() {
+                exec.launch(&self.stream)?;
+            } else if !self.slot.propose_warmed {
+                self.propose_only_device_body()?;
+                self.slot.propose_warmed = true;
+            } else {
+                self.slot.graph_propose = try_capture_graph(&self.stream, || self.propose_only_device_body())?;
+            }
+            self.stream.synchronize()?;
+            stats.draft_secs += t_d0.elapsed().as_secs_f64();
+
+            let io_cap = bs.max(MAX_SPEC_WIDTH);
+            let mut init_io = [0u8; (2 * MAX_SPEC_WIDTH + 8) * 4];
+            let init_read_len = (2 * io_cap + gamma) * 4;
+            self.slot.d_round_io.read(8, &mut init_io[..init_read_len])?;
+            let mut draft_toks = [0u32; MAX_SPEC_WIDTH];
+            for (i, c) in init_io[..bs * 4].chunks_exact(4).enumerate() {
+                draft_toks[i] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32;
+            }
+            let mut confs = [0.0_f32; 7];
+            for (j, c) in init_io[2 * io_cap * 4..(2 * io_cap + gamma) * 4].chunks_exact(4).enumerate() {
+                confs[j] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            let mut calibration = SpecCalibration::new(self.cfg.text.vocab_size > 65_536);
+            let use_pld = env_flag("INK_PLD");
+            let use_w16 = !env_flag("INK_NO_W16");
+            let unpadded_v = self.cfg.text.unpadded_vocab_size;
+            let mut ctx_hist = Vec::with_capacity(ids.len() + max_new);
+            ctx_hist.extend_from_slice(ids);
+            ctx_hist.push(anchor);
+            let mut sfx_index = SuffixHashTable::new();
+            sfx_index.ingest_from(&ctx_hist, 0);
+
+            let mut w_hist = [0u32; MAX_SPEC_WIDTH + 1];
+            while out.len() < max_new && self.slot.pos < self.slot.ctx_cap {
+                let rem_toks = max_new - out.len();
+                let rem_ctx = self.slot.ctx_cap - self.slot.pos;
+                if rem_toks <= 1 || rem_ctx < bs || (anchor as usize) >= unpadded_v {
+                    let t_v = std::time::Instant::now();
+                    let pos = self.slot.pos;
+                    let tok = self.step_m1(anchor, pos)?;
+                    stats.verify_secs += t_v.elapsed().as_secs_f64();
+                    out.push(tok);
+                    let prev_len = ctx_hist.len();
+                    ctx_hist.push(tok);
+                    sfx_index.ingest_from(&ctx_hist, prev_len);
+                    if !sink(tok) {
+                        break;
+                    }
+                    anchor = tok;
+                    continue;
+                }
+
+                let raw_mtp_confs = confs;
+                let mut cal_confs = if env_flag("INK_RAW_SPEC") {
+                    let mut out_c = [0.0_f32; 7];
+                    out_c.copy_from_slice(&confs[..gamma]);
+                    out_c
+                } else {
+                    calibration.apply(&confs[..gamma])
+                };
+                let pld_from = if use_pld {
+                    let mut d8 = [0u32; 8];
+                    d8.copy_from_slice(&draft_toks[..8]);
+                    let r = try_pld_splice(&ctx_hist, anchor, &mut d8, &mut cal_confs, unpadded_v);
+                    draft_toks[..8].copy_from_slice(&d8);
+                    r
+                } else {
+                    None
+                };
+                let (mut w_idx, mut w) = pick_calibrated_verify_width(
+                    &cal_confs[..gamma],
+                    &self.slot.measured_round_ms,
+                    rem_toks,
+                    rem_ctx,
+                );
+                let mut sfx_patch_from: Option<usize> = pld_from.map(|s_j| s_j + 1);
+                if use_w16 && pld_from.is_none() && rem_toks > w && rem_ctx >= MAX_SPEC_WIDTH {
+                    if let Some(w_ext) = sfx_index.try_extend_w16(
+                        &ctx_hist,
+                        anchor,
+                        &mut draft_toks,
+                        w,
+                        &cal_confs[..gamma],
+                        &self.slot.measured_round_ms,
+                        rem_toks,
+                        rem_ctx,
+                        unpadded_v,
+                    ) {
+                        sfx_patch_from = Some(w);
+                        w = w_ext;
+                        w_idx = w_ext - 1;
+                    }
+                }
+                w_hist[w.min(MAX_SPEC_WIDTH)] += 1;
+                if env_flag("INK_PROSE_BURST") && self.cfg.text.vocab_size > 10_000 && w == 1 && confs[0] < 0.08 && rem_toks >= 4 && rem_ctx >= bs + 4 {
+                    let mut burst_stopped = false;
+                    let mut burst_toks = [0u32; 4];
+                    let mut burst_len = 0usize;
+                    let t_b = std::time::Instant::now();
+                    for slot_t in &mut burst_toks {
+                        let next_tok = self.step_m1_taps(anchor)?;
+                        *slot_t = next_tok;
+                        burst_len += 1;
+                        stats.rounds += 1;
+                        out.push(next_tok);
+                        let prev_len = ctx_hist.len();
+                        ctx_hist.push(next_tok);
+                        sfx_index.ingest_from(&ctx_hist, prev_len);
+                        anchor = next_tok;
+                        if !sink(next_tok) || out.len() >= max_new || self.slot.pos + bs > self.slot.ctx_cap {
+                            burst_stopped = true;
+                            break;
+                        }
+                    }
+                    stats.verify_secs += t_b.elapsed().as_secs_f64();
+                    if let Some(mtp) = self.mtp.as_mut() {
+                        mtp.note_tokens_async(&burst_toks[..burst_len], &self.weights, &self.stream, &self.kernels)?;
+                    }
+                    if burst_stopped {
+                        break;
+                    }
+                    let hdr = [self.slot.pos as i32, self.slot.mtp_len as i32, anchor as i32];
+                    self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr), &self.stream)?;
+                    let t_p = std::time::Instant::now();
+                    if let Some(exec) = self.slot.graph_propose.as_ref() {
+                        exec.launch(&self.stream)?;
+                    } else if !self.slot.propose_warmed {
+                        self.propose_only_device_body()?;
+                        self.slot.propose_warmed = true;
+                    } else {
+                        self.slot.graph_propose = try_capture_graph(&self.stream, || self.propose_only_device_body())?;
+                    }
+                    self.stream.synchronize()?;
+                    stats.draft_secs += t_p.elapsed().as_secs_f64();
+                    self.slot.d_round_io.read(8, &mut init_io[..init_read_len])?;
+                    for (i, c) in init_io[..bs * 4].chunks_exact(4).enumerate() {
+                        draft_toks[i] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32;
+                    }
+                    for (j, c) in init_io[2 * io_cap * 4..(2 * io_cap + gamma) * 4].chunks_exact(4).enumerate() {
+                        confs[j] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                    continue;
+                }
+                if let Some(patch_start) = sfx_patch_from {
+                    if w > patch_start {
+                        let mut patch = [0i32; MAX_SPEC_WIDTH];
+                        let n_patch = w - patch_start;
+                        for k in 0..n_patch {
+                            patch[k] = draft_toks[patch_start + k] as i32;
+                        }
+                        self.slot.d_round_io.write_async(
+                            8 + (patch_start * 4),
+                            bytemuck::cast_slice(&patch[..n_patch]),
+                            &self.stream,
+                        )?;
+                    }
+                }
+                let t_v = std::time::Instant::now();
+                if let Some(exec) = self.slot.graph_round_w[w_idx].as_ref() {
+                    exec.launch(&self.stream)?;
+                } else if !self.slot.round_w_warmed[w_idx] {
+                    self.pipelined_spec_round_body(w, bs)?;
+                    self.slot.round_w_warmed[w_idx] = true;
+                } else {
+                    self.slot.graph_round_w[w_idx] = try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs))?;
+                }
+                self.stream.synchronize()?;
+                stats.verify_secs += t_v.elapsed().as_secs_f64();
+
+                // Read contiguous `[draft_toks[0..io_cap], spec_argmax[0..io_cap], confs[0..io_cap], emitted, emitted_toks[0..io_cap]]`!
+                let mut full_io = [0u8; (4 * MAX_SPEC_WIDTH + 1) * 4];
+                let read_len = (4 * io_cap + 1) * 4;
+                self.slot.d_round_io.read(8, &mut full_io[..read_len])?;
+                let emit_off = 3 * io_cap * 4;
+                let emitted = i32::from_le_bytes([
+                    full_io[emit_off],
+                    full_io[emit_off + 1],
+                    full_io[emit_off + 2],
+                    full_io[emit_off + 3],
+                ]) as usize;
+                let emitted = emitted.clamp(1, w);
+                let n_acc = emitted - 1;
+                let cal_len = sfx_patch_from.map_or(gamma, |ps| ps.saturating_sub(1)).min(gamma);
+                let cal_w = (cal_len + 1).min(w);
+                if cal_w > 1 {
+                    calibration.record(&raw_mtp_confs[..cal_len], cal_w, n_acc.min(cal_len));
+                }
+                for (i, c) in full_io[..bs * 4].chunks_exact(4).enumerate() {
+                    draft_toks[i] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32;
+                }
+                for (j, c) in full_io[2 * io_cap * 4..(2 * io_cap + gamma) * 4].chunks_exact(4).enumerate() {
+                    confs[j] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+                stats.rounds += 1;
+                stats.drafted += w - 1;
+                stats.accepted += n_acc;
+                self.slot.pos += emitted;
+                if !self.slot.mtp_layers.is_empty() {
+                    self.slot.mtp_len += emitted;
+                }
+
+                let mut emitted_toks = [0u32; MAX_SPEC_WIDTH];
+                for i in 0..emitted {
+                    let o = emit_off + 4 + i * 4;
+                    emitted_toks[i] = i32::from_le_bytes([full_io[o], full_io[o + 1], full_io[o + 2], full_io[o + 3]]) as u32;
+                }
+                let prev_hist_len = ctx_hist.len();
+                ctx_hist.extend_from_slice(&emitted_toks[..emitted]);
+                sfx_index.ingest_from(&ctx_hist, prev_hist_len);
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.note_tokens_async(&emitted_toks[..emitted], &self.weights, &self.stream, &self.kernels)?;
+                }
+
+                let mut stopped = false;
+                for &t in &emitted_toks[..emitted] {
+                    out.push(t);
+                    anchor = t;
+                    if !sink(t) || out.len() >= max_new {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+            }
+            if env_flag("INK_LOG_SPEC") {
+                eprintln!(
+                    "[spec] out={} rounds={} drafted={} accepted={} ({:.2} tok/rnd) v_ms={:.1} w_hist={:?} costs={:?}",
+                    out.len(),
+                    stats.rounds,
+                    stats.drafted,
+                    stats.accepted,
+                    (out.len().saturating_sub(1) as f64) / (stats.rounds.max(1) as f64),
+                    stats.verify_secs * 1000.0,
+                    &w_hist[1..=MAX_SPEC_WIDTH],
+                    self.slot.measured_round_ms,
+                );
+            }
+            return Ok((out, stats));
+        }
 
         while out.len() < max_new && self.slot.pos < self.slot.ctx_cap {
             let rem_toks = max_new - out.len();
@@ -1162,10 +2888,10 @@ impl InklingCuda {
             }
 
             self.ctx.bind()?;
-            let t_v = std::time::Instant::now();
             let hdr = [self.slot.pos as i32, self.slot.mtp_len as i32, anchor as i32];
             self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr), &self.stream)?;
 
+            let t_v = std::time::Instant::now();
             if let Some(exec) = self.slot.graph_spec_round.as_ref() {
                 exec.launch(&self.stream)?;
             } else if !self.slot.spec_round_warmed {
@@ -1176,13 +2902,15 @@ impl InklingCuda {
             }
             self.stream.synchronize()?;
 
-            let mut raw_stack = [0u8; 64];
+            let io_cap = bs.max(MAX_SPEC_WIDTH);
+            let need_bytes = (io_cap + bs) * 4;
+            let mut raw_stack = [0u8; 160];
             let mut raw_vec;
-            let raw_io: &[u8] = if bs * 8 <= 64 {
-                self.slot.d_round_io.read(8, &mut raw_stack[..bs * 8])?;
-                &raw_stack[..bs * 8]
+            let raw_io: &[u8] = if need_bytes <= raw_stack.len() {
+                self.slot.d_round_io.read(8, &mut raw_stack[..need_bytes])?;
+                &raw_stack[..need_bytes]
             } else {
-                raw_vec = vec![0u8; bs * 8];
+                raw_vec = vec![0u8; need_bytes];
                 self.slot.d_round_io.read(8, &mut raw_vec)?;
                 &raw_vec
             };
@@ -1190,16 +2918,18 @@ impl InklingCuda {
                 .chunks_exact(4)
                 .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
                 .collect();
-            let preds: Vec<u32> = raw_io[bs * 4..bs * 8]
+            let preds: Vec<u32> = raw_io[io_cap * 4..(io_cap + bs) * 4]
                 .chunks_exact(4)
                 .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
                 .collect();
+            stats.verify_secs += t_v.elapsed().as_secs_f64();
 
+            let drafted_this_round = bs.saturating_sub(1);
             stats.rounds += 1;
-            stats.drafted += gamma;
+            stats.drafted += drafted_this_round;
 
             let mut n_acc = 0usize;
-            for i in 0..gamma {
+            for i in 0..drafted_this_round {
                 if preds[i] == drafts[i] {
                     n_acc += 1;
                 } else {
@@ -1208,6 +2938,7 @@ impl InklingCuda {
             }
             stats.accepted += n_acc;
 
+            let t_c = std::time::Instant::now();
             let mut emitted_this_round = 0usize;
             let mut stopped = false;
             for &d in &drafts[..n_acc] {
@@ -1228,7 +2959,7 @@ impl InklingCuda {
                 anchor = bonus;
             }
             self.commit_verify_round(emitted_this_round)?;
-            stats.verify_secs += t_v.elapsed().as_secs_f64();
+            stats.verify_secs += t_c.elapsed().as_secs_f64();
             if stopped {
                 break;
             }
@@ -1236,6 +2967,7 @@ impl InklingCuda {
         Ok((out, stats))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_post_embed_body(
         &self,
         n_rows: usize,
@@ -1246,6 +2978,56 @@ impl InklingCuda {
         capture_taps: bool,
         logit_tail_rows: usize,
     ) -> Result<()> {
+        self.forward_post_embed_body_ex(
+            n_rows,
+            start_pos,
+            use_pos_ptr,
+            commit_conv,
+            save_verify_conv,
+            capture_taps,
+            logit_tail_rows,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_post_embed_body_ex(
+        &self,
+        n_rows: usize,
+        start_pos: usize,
+        use_pos_ptr: bool,
+        commit_conv: bool,
+        save_verify_conv: bool,
+        capture_taps: bool,
+        logit_tail_rows: usize,
+        greedy_argmax_out_ptr: Option<u64>,
+    ) -> Result<()> {
+        self.forward_post_embed_mode(
+            n_rows,
+            start_pos,
+            use_pos_ptr,
+            commit_conv,
+            save_verify_conv,
+            capture_taps,
+            logit_tail_rows,
+            greedy_argmax_out_ptr,
+            BatchMode::SingleSlot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_post_embed_mode(
+        &self,
+        n_rows: usize,
+        start_pos: usize,
+        use_pos_ptr: bool,
+        commit_conv: bool,
+        save_verify_conv: bool,
+        capture_taps: bool,
+        logit_tail_rows: usize,
+        greedy_argmax_out_ptr: Option<u64>,
+        batch_mode: BatchMode,
+    ) -> Result<()> {
         let t_cfg = self.cfg.text.clone();
         let h = t_cfg.hidden_size;
         let tap_visits: Vec<usize> = if capture_taps && self.mtp.is_some() {
@@ -1255,92 +3037,245 @@ impl InklingCuda {
         };
         let mut next_tap_slot = 0usize;
         let row_elems_h = n_rows * h;
-        let mut num_blocks = 0usize;
+        let mut cur_partial = self.scratch.d_partial.ptr();
+        let mut cur_blocks: Vec<u64> = Vec::with_capacity(10);
+        let mut cur_bank: Vec<u64> = Vec::with_capacity(4);
+        let mut block_pool_cursor = 0usize;
+
+        let pick_next_partial = |cur_p: u64,
+                                 next_visit: usize,
+                                 is_prelude_last: bool,
+                                 pass_end_slot: Option<usize>,
+                                 tap_slot: &mut usize|
+         -> u64 {
+            if tap_visits.get(*tap_slot) == Some(&next_visit) {
+                let p = self.scratch.d_captured_taps[*tap_slot].ptr();
+                *tap_slot += 1;
+                return p;
+            }
+            if is_prelude_last {
+                return self.scratch.d_prelude_partial.ptr();
+            }
+            if let Some(bi) = pass_end_slot {
+                return self.scratch.d_bank[bi].ptr();
+            }
+            if cur_p == self.scratch.d_partial.ptr() {
+                self.scratch.d_prelude_blocks[0].ptr()
+            } else {
+                self.scratch.d_partial.ptr()
+            }
+        };
+
+        if tap_visits.get(next_tap_slot) == Some(&0) {
+            self.copy_bf16_device(self.scratch.d_captured_taps[next_tap_slot].ptr(), cur_partial, row_elems_h)?;
+            next_tap_slot += 1;
+        }
+
+        let mut pending_pf = if batch_mode == BatchMode::SingleSlot && n_rows <= MAX_SPEC_WIDTH && !self.weights.layers.is_empty() {
+            let lw0 = &self.weights.layers[0];
+            let wo_pb = if !env_flag("INK_NO_PREFETCH_WO") { lw0.wo.main_ptr_and_bytes() } else { (0, 0) };
+            self.launch_l2_prefetch([
+                lw0.q_all_pack.main_ptr_and_bytes(),
+                wo_pb,
+                (lw0.gate_w.ptr(), lw0.gate_w.len().min(u32::MAX as usize) as u32),
+                (0, 0),
+            ])?
+        } else {
+            false
+        };
 
         if let Some(lc) = t_cfg.loop_config.clone() {
             for l in 0..lc.core_start {
-                if tap_visits.get(next_tap_slot) == Some(&l) {
-                    self.copy_bf16_device(self.scratch.d_captured_taps[next_tap_slot].ptr(), self.scratch.d_partial.ptr(), row_elems_h)?;
-                    next_tap_slot += 1;
-                }
-                self.run_layer_gpu(l, l, n_rows, start_pos, use_pos_ptr, &mut num_blocks, 0, commit_conv, save_verify_conv)?;
+                let next_v = if l + 1 < lc.core_start { l + 1 } else { t_cfg.visit_index(lc.core_start, 0) };
+                let next_l = if l + 1 < lc.core_start { Some(l + 1) } else { Some(lc.core_start) };
+                let out_p = pick_next_partial(cur_partial, next_v, l + 1 == lc.core_start, None, &mut next_tap_slot);
+                self.run_layer_gpu(
+                    l,
+                    l,
+                    next_l,
+                    n_rows,
+                    start_pos,
+                    use_pos_ptr,
+                    cur_partial,
+                    out_p,
+                    &mut cur_blocks,
+                    &mut block_pool_cursor,
+                    &[],
+                    false,
+                    commit_conv,
+                    save_verify_conv,
+                    &mut pending_pf,
+                    batch_mode,
+                )?;
+                cur_partial = out_p;
             }
 
-            let prelude_blocks_len = num_blocks;
-            self.copy_bf16_device(self.scratch.d_prelude_partial.ptr(), self.scratch.d_partial.ptr(), row_elems_h)?;
-            for bi in 0..prelude_blocks_len {
-                self.copy_bf16_device(self.scratch.d_prelude_blocks[bi].ptr(), self.scratch.d_blocks[bi].ptr(), row_elems_h)?;
-            }
+            let prelude_partial_ptr = cur_partial;
+            let prelude_blocks = cur_blocks.clone();
 
-            let mut bank_len = 0usize;
             for pass_idx in 0..lc.num_passes {
+                let mut precomp_bank = false;
                 if pass_idx > 0 {
-                    bank_len = 0;
-                    for bi in (prelude_blocks_len + 1)..num_blocks {
-                        self.copy_bf16_device(self.scratch.d_bank[bank_len].ptr(), self.scratch.d_blocks[bi].ptr(), row_elems_h)?;
-                        bank_len += 1;
-                    }
-                    self.copy_bf16_device(self.scratch.d_bank[bank_len].ptr(), self.scratch.d_partial.ptr(), row_elems_h)?;
-                    bank_len += 1;
+                    cur_bank.clear();
+                    cur_bank.extend_from_slice(&cur_blocks[prelude_blocks.len() + 1..]);
+                    cur_bank.push(cur_partial);
+                    cur_partial = prelude_partial_ptr;
+                    cur_blocks.clear();
+                    cur_blocks.extend_from_slice(&prelude_blocks);
 
-                    self.copy_bf16_device(self.scratch.d_partial.ptr(), self.scratch.d_prelude_partial.ptr(), row_elems_h)?;
-                    for bi in 0..prelude_blocks_len {
-                        self.copy_bf16_device(self.scratch.d_blocks[bi].ptr(), self.scratch.d_prelude_blocks[bi].ptr(), row_elems_h)?;
+                    if n_rows <= self.scratch.max_logit_rows
+                        && t_cfg.attn_res_normalize_values
+                        && !env_flag("INK_NO_PASS_BANK")
+                    {
+                        if let Some(all_q) = self.weights.loop_pass_all_queries.as_ref() {
+                            let core = lc.core_end - lc.core_start;
+                            let num_msgs = 4 * core;
+                            let mut bsrcs = [0u64; 4];
+                            for (bi, &bp) in cur_bank.iter().enumerate().take(4) {
+                                bsrcs[bi] = bp;
+                            }
+                            let mut lba = Ink2LoopBankPassArgs {
+                                bank_sources: bsrcs,
+                                all_queries: all_q.ptr(),
+                                msg_f32_out: self.scratch.d_pass_msgs_f32.ptr(),
+                                msg_norm_out: self.scratch.d_pass_msgs_norm.ptr(),
+                                num_bank_sources: cur_bank.len() as i32,
+                                num_msgs: num_msgs as i32,
+                                tokens: n_rows as i32,
+                                hidden: h as i32,
+                                ares_eps: t_cfg.rms_norm_eps,
+                                ctrl_eps: t_cfg.rms_norm_eps,
+                            };
+                            self.launch(
+                                "ink2_loop_bank_msgs_pass",
+                                [n_rows as u32, (num_msgs as u32).div_ceil(3), 1],
+                                [256, 1, 1],
+                                &mut lba,
+                            )?;
+                            precomp_bank = true;
+                        }
                     }
-                    num_blocks = prelude_blocks_len;
                 }
 
                 for l in lc.core_start..lc.core_end {
                     let visit = t_cfg.visit_index(l, pass_idx);
-                    if tap_visits.get(next_tap_slot) == Some(&visit) {
-                        self.copy_bf16_device(self.scratch.d_captured_taps[next_tap_slot].ptr(), self.scratch.d_partial.ptr(), row_elems_h)?;
-                        next_tap_slot += 1;
-                    }
+                    let is_pass_last = l + 1 == lc.core_end;
+                    let (next_v, next_l) = if !is_pass_last {
+                        (t_cfg.visit_index(l + 1, pass_idx), Some(l + 1))
+                    } else if pass_idx + 1 < lc.num_passes {
+                        (t_cfg.visit_index(lc.core_start, pass_idx + 1), Some(lc.core_start))
+                    } else if lc.core_end < t_cfg.num_hidden_layers {
+                        (t_cfg.visit_index(lc.core_end, 0), Some(lc.core_end))
+                    } else {
+                        (usize::MAX, None)
+                    };
+                    let pass_end_slot = if is_pass_last && pass_idx + 1 < lc.num_passes {
+                        Some(pass_idx)
+                    } else {
+                        None
+                    };
+                    let out_p = pick_next_partial(cur_partial, next_v, false, pass_end_slot, &mut next_tap_slot);
                     self.run_layer_gpu(
                         l,
                         visit,
+                        next_l,
                         n_rows,
                         start_pos,
                         use_pos_ptr,
-                        &mut num_blocks,
-                        if pass_idx > 0 { bank_len } else { 0 },
+                        cur_partial,
+                        out_p,
+                        &mut cur_blocks,
+                        &mut block_pool_cursor,
+                        if pass_idx > 0 { &cur_bank } else { &[] },
+                        precomp_bank,
                         commit_conv,
                         save_verify_conv,
+                        &mut pending_pf,
+                        batch_mode,
                     )?;
+                    cur_partial = out_p;
                 }
             }
 
             for l in lc.core_end..t_cfg.num_hidden_layers {
                 let visit = t_cfg.visit_index(l, 0);
-                if tap_visits.get(next_tap_slot) == Some(&visit) {
-                    self.copy_bf16_device(self.scratch.d_captured_taps[next_tap_slot].ptr(), self.scratch.d_partial.ptr(), row_elems_h)?;
-                    next_tap_slot += 1;
-                }
-                self.run_layer_gpu(l, visit, n_rows, start_pos, use_pos_ptr, &mut num_blocks, 0, commit_conv, save_verify_conv)?;
+                let (next_v, next_l) = if l + 1 < t_cfg.num_hidden_layers {
+                    (t_cfg.visit_index(l + 1, 0), Some(l + 1))
+                } else {
+                    (usize::MAX, None)
+                };
+                let out_p = pick_next_partial(cur_partial, next_v, false, None, &mut next_tap_slot);
+                self.run_layer_gpu(
+                    l,
+                    visit,
+                    next_l,
+                    n_rows,
+                    start_pos,
+                    use_pos_ptr,
+                    cur_partial,
+                    out_p,
+                    &mut cur_blocks,
+                    &mut block_pool_cursor,
+                    &[],
+                    false,
+                    commit_conv,
+                    save_verify_conv,
+                    &mut pending_pf,
+                    batch_mode,
+                )?;
+                cur_partial = out_p;
             }
         } else {
             for l in 0..t_cfg.num_hidden_layers {
-                if tap_visits.get(next_tap_slot) == Some(&l) {
-                    self.copy_bf16_device(self.scratch.d_captured_taps[next_tap_slot].ptr(), self.scratch.d_partial.ptr(), row_elems_h)?;
-                    next_tap_slot += 1;
-                }
-                self.run_layer_gpu(l, l, n_rows, start_pos, use_pos_ptr, &mut num_blocks, 0, commit_conv, save_verify_conv)?;
+                let (next_v, next_l) = if l + 1 < t_cfg.num_hidden_layers {
+                    (l + 1, Some(l + 1))
+                } else {
+                    (usize::MAX, None)
+                };
+                let out_p = pick_next_partial(cur_partial, next_v, false, None, &mut next_tap_slot);
+                self.run_layer_gpu(
+                    l,
+                    l,
+                    next_l,
+                    n_rows,
+                    start_pos,
+                    use_pos_ptr,
+                    cur_partial,
+                    out_p,
+                    &mut cur_blocks,
+                    &mut block_pool_cursor,
+                    &[],
+                    false,
+                    commit_conv,
+                    save_verify_conv,
+                    &mut pending_pf,
+                    batch_mode,
+                )?;
+                cur_partial = out_p;
             }
         }
 
         let num_visits = t_cfg.num_visits();
         let need_tap_final = tap_visits.get(next_tap_slot) == Some(&num_visits);
-        let tail_logits = logit_tail_rows.min(n_rows).min(self.scratch.max_logit_rows);
+        let is_ragged_pf = matches!(batch_mode, BatchMode::RaggedPrefill { .. });
+        let tail_logits = if let BatchMode::RaggedPrefill { num_segs } = batch_mode {
+            if logit_tail_rows > 0 { num_segs.min(self.scratch.max_logit_rows) } else { 0 }
+        } else {
+            logit_tail_rows.min(n_rows).min(self.scratch.max_logit_rows)
+        };
 
         if need_tap_final || tail_logits > 0 {
-            let norm_rows = if need_tap_final { n_rows } else { tail_logits };
+            let norm_rows = if is_ragged_pf || need_tap_final { n_rows } else { tail_logits };
             let src_row_off = ((n_rows - norm_rows) * h * 2) as u64;
+            let num_blocks = cur_blocks.len();
             let mut sources = [0u64; 10];
-            for bi in 0..num_blocks {
-                sources[bi] = self.scratch.d_blocks[bi].ptr() + src_row_off;
+            for (bi, &bp) in cur_blocks.iter().enumerate() {
+                sources[bi] = bp + src_row_off;
             }
-            sources[num_blocks] = self.scratch.d_partial.ptr() + src_row_off;
-            let final_dst = if need_tap_final {
+            sources[num_blocks] = cur_partial + src_row_off;
+            let final_dst = if is_ragged_pf {
+                self.scratch.d_q_src.ptr()
+            } else if need_tap_final {
                 self.scratch.d_captured_taps[next_tap_slot].ptr()
             } else {
                 self.scratch.d_final_norm.ptr()
@@ -1360,24 +3295,91 @@ impl InklingCuda {
                 norm_eps: t_cfg.rms_norm_eps,
                 _pad: 0,
             };
-            self.launch("ink2_attn_res_rmsnorm_fwd", [norm_rows as u32, 1, 1], [256, 1, 1], &mut out_arn)?;
+            let use_288 = h == 2304 && !env_flag("INK_ARES_256");
+            self.launch(
+                if use_288 { "ink2_attn_res_rmsnorm_2304" } else { "ink2_attn_res_rmsnorm_fwd" },
+                [norm_rows as u32, 1, 1],
+                [if use_288 { 288 } else { 256 }, 1, 1],
+                &mut out_arn,
+            )?;
+            self.join_l2_prefetch(pending_pf)?;
+            pending_pf = false;
 
             if tail_logits > 0 {
-                let unembed_in = final_dst + ((norm_rows - tail_logits) * h * 2) as u64;
+                let unembed_in = if let BatchMode::RaggedPrefill { num_segs } = batch_mode {
+                    let ms = self.mslot.as_ref().unwrap();
+                    let mut g = Ink2VisElemArgs {
+                        x: 0,
+                        y: final_dst,
+                        z: ms.ragged_seg_bounds_ptr(),
+                        out: self.scratch.d_final_norm.ptr(),
+                        rows: num_segs as i32,
+                        width: h as i32,
+                        ..Default::default()
+                    };
+                    self.launch_pdl(
+                        "ink2_gather_rows_bf16",
+                        [num_segs as u32, (h as u32).div_ceil(256), 1],
+                        [256, 1, 1],
+                        &mut g,
+                    )?;
+                    self.scratch.d_final_norm.ptr()
+                } else {
+                    final_dst + ((norm_rows - tail_logits) * h * 2) as u64
+                };
+                if let Some(out_tok_ptr) = greedy_argmax_out_ptr.filter(|_| tail_logits <= MAX_SPEC_WIDTH) {
+                    let spec_margin = if tail_logits > 1 {
+                        std::env::var("INK_SPEC_MARGIN")
+                            .ok()
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                            .max(0.0)
+                    } else {
+                        0.0
+                    };
+                    return self.weights.unembed_w.as_ref().launch_greedy_argmax_with_margin(
+                        &self.kernels,
+                        &self.stream,
+                        unembed_in,
+                        self.scratch.d_logits.ptr(),
+                        out_tok_ptr,
+                        if spec_margin > 0.0 { self.slot.draft_toks_ptr() } else { 0 },
+                        spec_margin,
+                        tail_logits,
+                        t_cfg.vocab_size,
+                        h,
+                        t_cfg.final_logit_softcapping,
+                        t_cfg.unpadded_vocab_size,
+                    );
+                }
                 let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
-                let fused_softcap = self.weights.unembed_w.as_ref().gemm_softcap_f32_ex(
-                    &self.blas,
-                    &self.kernels,
-                    &self.stream,
-                    unembed_in,
-                    self.scratch.d_logits.ptr(),
-                    tail_logits,
-                    t_cfg.vocab_size,
-                    h,
-                    t_cfg.final_logit_softcapping,
-                    t_cfg.unpadded_vocab_size,
-                    mx_scr,
-                )?;
+                let fused_softcap = if save_verify_conv {
+                    self.weights.unembed_w.as_ref().gemm_softcap_f32_verify(
+                        &self.kernels,
+                        &self.stream,
+                        unembed_in,
+                        self.scratch.d_logits.ptr(),
+                        tail_logits,
+                        t_cfg.vocab_size,
+                        h,
+                        t_cfg.final_logit_softcapping,
+                        t_cfg.unpadded_vocab_size,
+                        mx_scr,
+                    )?
+                } else {
+                    self.weights.unembed_w.as_ref().gemm_softcap_f32_ex(
+                        &self.kernels,
+                        &self.stream,
+                        unembed_in,
+                        self.scratch.d_logits.ptr(),
+                        tail_logits,
+                        t_cfg.vocab_size,
+                        h,
+                        t_cfg.final_logit_softcapping,
+                        t_cfg.unpadded_vocab_size,
+                        mx_scr,
+                    )?
+                };
                 if !fused_softcap {
                     let total_logits = (tail_logits * t_cfg.vocab_size) as u32;
                     let mut sc_args = Ink2SoftcapLogitsArgs {
@@ -1394,6 +3396,7 @@ impl InklingCuda {
                 }
             }
         }
+        self.join_l2_prefetch(pending_pf)?;
         Ok(())
     }
 
@@ -1402,13 +3405,20 @@ impl InklingCuda {
         &self,
         layer_id: usize,
         visit: usize,
+        next_layer_id: Option<usize>,
         n_rows: usize,
         start_pos: usize,
         use_pos_ptr: bool,
-        num_blocks: &mut usize,
-        bank_len: usize,
+        in_partial_ptr: u64,
+        out_partial_ptr: u64,
+        cur_blocks: &mut Vec<u64>,
+        block_pool_cursor: &mut usize,
+        bank_ptrs: &[u64],
+        precomp_bank: bool,
         commit_conv: bool,
         save_verify_conv: bool,
+        pending_pf: &mut bool,
+        batch_mode: BatchMode,
     ) -> Result<()> {
         let t_cfg = &self.cfg.text;
         let h = t_cfg.hidden_size;
@@ -1417,23 +3427,26 @@ impl InklingCuda {
         let lw: &DevLayerWeights = &self.weights.layers[layer_id];
         let is_local = lw.is_local;
         let stream_f32_bytes = (n_rows * h * 4) as u64;
+        let stream_bf16_bytes = (n_rows * h * 2) as u64;
+        let bank_len = bank_ptrs.len();
+        let n_cur_blocks = cur_blocks.len();
+        let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
 
-        let has_blocks = *num_blocks > 0;
+        let has_blocks = n_cur_blocks > 0;
         let same_qkv_src: bool;
         if bank_len > 0 && lw.controllers.is_some() && t_cfg.loop_config.is_some() {
             let ctrls = lw.controllers.as_ref().unwrap();
             let lc = t_cfg.loop_config.as_ref().unwrap();
             same_qkv_src = false;
             let mut sources = [0u64; 10];
-            for bi in 0..*num_blocks {
-                sources[bi] = self.scratch.d_blocks[bi].ptr();
+            for (bi, &bp) in cur_blocks.iter().enumerate() {
+                sources[bi] = bp;
             }
-            sources[*num_blocks] = self.scratch.d_partial.ptr();
+            sources[n_cur_blocks] = in_partial_ptr;
             let c_idx = layer_id - lc.core_start;
             let n_dest_q = if is_local { 1 } else { 3 };
             let d0 = self.scratch.d_ares_f32.ptr();
             let dests = if is_local { [d0, d0, d0] } else { [d0, d0 + stream_f32_bytes, d0 + 2 * stream_f32_bytes] };
-            let m0 = self.scratch.d_loop_msgs_f32.ptr();
             let norms = if is_local {
                 let an = lw.attn_norm.as_ref().unwrap().ptr();
                 [an, an, an]
@@ -1444,28 +3457,18 @@ impl InklingCuda {
                     lw.v_input_norm.as_ref().unwrap().ptr(),
                 ]
             };
-            let mut cba = Ink2CtrlBatchArgs {
-                dests,
-                msgs: [m0, m0 + stream_f32_bytes, m0 + 2 * stream_f32_bytes],
-                down_ws: [ctrls[0].down.ptr(), ctrls[1].down.ptr(), ctrls[2].down.ptr()],
-                gain_ws: [ctrls[0].gain.ptr(), ctrls[1].gain.ptr(), ctrls[2].gain.ptr()],
-                forget_ws: [ctrls[0].forget.ptr(), ctrls[1].forget.ptr(), ctrls[2].forget.ptr()],
-                norm_ws: norms,
-                norm_cats: self.scratch.d_ctrl_norm_cat.ptr(),
-                scratch_hs: self.scratch.d_ctrl_lat.ptr(),
-                ctrl_outs: self.scratch.d_ctrl_out_f32.ptr(),
-                norm_outs: [self.scratch.d_q_src.ptr(), self.scratch.d_k_src.ptr(), self.scratch.d_v_src.ptr()],
-                tokens: n_rows as i32,
-                hidden: h as i32,
-                rank: lc.gate_rank as i32,
-                n_mods: 3,
-                ctrl_eps: t_cfg.rms_norm_eps,
-                norm_eps: t_cfg.rms_norm_eps,
+            let norm_outs = [self.scratch.d_q_src.ptr(), self.scratch.d_k_src.ptr(), self.scratch.d_v_src.ptr()];
+            let fp8_ctrl = ctrls[0].down.fp8_ptrs().is_some();
+            let fast_ctrl_rows = if lc.gate_rank == 64 {
+                if batch_mode == BatchMode::MultiSlotDecode { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH }
+            } else {
+                8
             };
+            let use_precomp = precomp_bank && n_rows <= fast_ctrl_rows;
 
             let mut bank_srcs = [0u64; 4];
-            for (bi, dst) in bank_srcs.iter_mut().enumerate().take(bank_len) {
-                *dst = self.scratch.d_bank[bi].ptr();
+            for (bi, &bp) in bank_ptrs.iter().enumerate().take(4) {
+                bank_srcs[bi] = bp;
             }
             let mut dual = Ink2AttnResDualNormCatArgs {
                 dest_sources: sources,
@@ -1476,8 +3479,8 @@ impl InklingCuda {
                 dest_out: self.scratch.d_ares_f32.ptr(),
                 msg_out: self.scratch.d_loop_msgs_f32.ptr(),
                 norm_cats_out: self.scratch.d_ctrl_norm_cat.ptr(),
-                num_dest_sources: (*num_blocks + 1) as i32,
-                num_bank_sources: bank_len as i32,
+                num_dest_sources: (n_cur_blocks + 1) as i32,
+                num_bank_sources: if use_precomp { 0 } else { bank_len as i32 },
                 n_dest_q,
                 n_mods: 3,
                 tokens: n_rows as i32,
@@ -1485,29 +3488,122 @@ impl InklingCuda {
                 normalize_values: i32::from(t_cfg.attn_res_normalize_values),
                 ares_eps: t_cfg.rms_norm_eps,
                 ctrl_eps: t_cfg.rms_norm_eps,
-                _pad: 0,
+                _pad: i32::from(use_precomp),
             };
-            self.launch("ink2_attn_res_dual_norm_cat", [n_rows as u32, 2, 1], [256, 1, 1], &mut dual)?;
+            let dual_gy = if use_precomp { 1 } else { 2 };
+            let use_288 = h == 2304 && !env_flag("INK_ARES_256");
+            self.launch(
+                if use_288 { "ink2_attn_res_dual_2304" } else { "ink2_attn_res_dual_norm_cat" },
+                [n_rows as u32, dual_gy, 1],
+                [if use_288 { 288 } else { 256 }, 1, 1],
+                &mut dual,
+            )?;
 
-            if n_rows > 128 {
+            if fp8_ctrl && n_rows <= fast_ctrl_rows {
+                let nc_base = self.scratch.d_ctrl_norm_cat.ptr();
+                let (dest_norms, dest_stride, msgs, msg_norms, msg_stride) = if use_precomp {
+                    let dn = if is_local {
+                        [nc_base, nc_base, nc_base]
+                    } else {
+                        [nc_base, nc_base + stream_bf16_bytes, nc_base + 2 * stream_bf16_bytes]
+                    };
+                    let s0 = 4 * c_idx;
+                    let mf_base = self.scratch.d_pass_msgs_f32.ptr();
+                    let mn_base = self.scratch.d_pass_msgs_norm.ptr();
+                    (
+                        dn,
+                        h as i32,
+                        [
+                            mf_base + (s0 as u64) * stream_f32_bytes,
+                            mf_base + ((s0 + 1) as u64) * stream_f32_bytes,
+                            mf_base + ((s0 + 2) as u64) * stream_f32_bytes,
+                        ],
+                        [
+                            mn_base + (s0 as u64) * stream_bf16_bytes,
+                            mn_base + ((s0 + 1) as u64) * stream_bf16_bytes,
+                            mn_base + ((s0 + 2) as u64) * stream_bf16_bytes,
+                        ],
+                        h as i32,
+                    )
+                } else {
+                    let cat_step = 2 * stream_bf16_bytes;
+                    let m0 = self.scratch.d_loop_msgs_f32.ptr();
+                    (
+                        [nc_base, nc_base + cat_step, nc_base + 2 * cat_step],
+                        (2 * h) as i32,
+                        [m0, m0 + stream_f32_bytes, m0 + 2 * stream_f32_bytes],
+                        [
+                            nc_base + (h * 2) as u64,
+                            nc_base + cat_step + (h * 2) as u64,
+                            nc_base + 2 * cat_step + (h * 2) as u64,
+                        ],
+                        (2 * h) as i32,
+                    )
+                };
+                let (dc0, ds0) = ctrls[0].down.fp8_ptrs().unwrap();
+                let (dc1, ds1) = ctrls[1].down.fp8_ptrs().unwrap();
+                let (dc2, ds2) = ctrls[2].down.fp8_ptrs().unwrap();
+                let (gc0, gs0) = ctrls[0].gain_forget.fp8_ptrs().unwrap();
+                let (gc1, gs1) = ctrls[1].gain_forget.fp8_ptrs().unwrap();
+                let (gc2, gs2) = ctrls[2].gain_forget.fp8_ptrs().unwrap();
+                let mut cf = Ink2CtrlClusterFp8Args {
+                    dests,
+                    dest_norms,
+                    msgs,
+                    msg_norms,
+                    down_codes: [dc0, dc1, dc2],
+                    down_scales: [ds0, ds1, ds2],
+                    gf_codes: [gc0, gc1, gc2],
+                    gf_scales: [gs0, gs1, gs2],
+                    norm_ws: norms,
+                    norm_outs,
+                    scratch_hs: self.scratch.d_ctrl_lat.ptr(),
+                    ctrl_outs: self.scratch.d_ctrl_out_f32.ptr(),
+                    ctrs: self.scratch.d_splitk_ctrs.ptr(),
+                    dest_norm_stride: dest_stride,
+                    msg_norm_stride: msg_stride,
+                    tokens: n_rows as i32,
+                    hidden: h as i32,
+                    rank: lc.gate_rank as i32,
+                    n_mods: 3,
+                    norm_eps: t_cfg.rms_norm_eps,
+                    _pad: 0,
+                };
+                if self.use_cluster_ctrl && n_rows <= 8 && lc.gate_rank == 64 && h <= 4096 {
+                    let c_w = if env_flag("INK_CLUSTER8") { 8 } else { 16 };
+                    self.launch_cluster8("ink2_ctrl_cluster8_fp8", [c_w, 1, 3], [256, 1, 1], &mut cf)?;
+                } else if h == 2304 && lc.gate_rank == 64 && n_rows <= 16 && n_rows * 3 <= 64 && env_flag("INK_WEIGHT_ONCE_CTRL") {
+                    self.launch("ink2_ctrl_down_rows8_fp8", [1, 8, 3], [256, 1, 1], &mut cf)?;
+                    self.launch("ink2_ctrl_up_rows8_fp8", [1, 36, 3], [256, 1, 1], &mut cf)?;
+                } else {
+                    let down_gy = (lc.gate_rank as u32).div_ceil(8).max(1);
+                    let up_gy = if lc.gate_rank == 64 && n_rows * 3 <= 256 && (h as u32).div_ceil(16) <= 256 {
+                        (h as u32).div_ceil(16).max(1)
+                    } else {
+                        1
+                    };
+                    self.launch("ink2_ctrl_down_rows8_fp8", [n_rows as u32, down_gy, 3], [256, 1, 1], &mut cf)?;
+                    self.launch("ink2_ctrl_up_rows8_fp8", [n_rows as u32, up_gy, 3], [256, 1, 1], &mut cf)?;
+                }
+            } else if fp8_ctrl {
+                let m0 = self.scratch.d_loop_msgs_f32.ptr();
+                let msgs = [m0, m0 + stream_f32_bytes, m0 + 2 * stream_f32_bytes];
                 let nc_bytes = (n_rows * 2 * h * 2) as u64;
                 let sh_bytes = (n_rows * lc.gate_rank * 2) as u64;
-                let gf_bytes = (n_rows * h * 4) as u64;
                 for mi in 0..3 {
                     let nc_ptr = self.scratch.d_ctrl_norm_cat.ptr() + (mi as u64) * nc_bytes;
                     let sh_ptr = self.scratch.d_ctrl_lat.ptr() + (mi as u64) * sh_bytes;
-                    self.blas.gemm_bf16_to_bf16(nc_ptr, cba.down_ws[mi], sh_ptr, n_rows, lc.gate_rank, 2 * h)?;
-                    self.blas.gemm_bf16_to_f32(sh_ptr, cba.gain_ws[mi], self.scratch.d_ctrl_out_f32.ptr(), n_rows, h, lc.gate_rank)?;
-                    self.blas.gemm_bf16_to_f32(sh_ptr, cba.forget_ws[mi], self.scratch.d_ctrl_out_f32.ptr() + gf_bytes, n_rows, h, lc.gate_rank)?;
+                    ctrls[mi].down.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, nc_ptr, sh_ptr, n_rows, lc.gate_rank, 2 * h, mx_scr)?;
+                    ctrls[mi].gain_forget.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, sh_ptr, self.scratch.d_ctrl_out_f32.ptr(), n_rows, 2 * h, lc.gate_rank, mx_scr)?;
                     let mut ap = Ink2CtrlBatchArgs {
-                        dests: [cba.dests[mi], 0, 0],
-                        msgs: [cba.msgs[mi], 0, 0],
-                        norm_ws: [cba.norm_ws[mi], 0, 0],
+                        dests: [dests[mi], 0, 0],
+                        msgs: [msgs[mi], 0, 0],
+                        norm_ws: [norms[mi], 0, 0],
                         ctrl_outs: self.scratch.d_ctrl_out_f32.ptr(),
-                        norm_outs: [cba.norm_outs[mi], 0, 0],
+                        norm_outs: [norm_outs[mi], 0, 0],
                         tokens: n_rows as i32,
                         hidden: h as i32,
-                        rank: lc.gate_rank as i32,
+                        rank: -1,
                         n_mods: 1,
                         ctrl_eps: t_cfg.rms_norm_eps,
                         norm_eps: t_cfg.rms_norm_eps,
@@ -1516,16 +3612,105 @@ impl InklingCuda {
                     self.launch("ink2_ctrl_apply_gates_rmsnorm", [n_rows as u32, 1, 1], [256, 1, 1], &mut ap)?;
                 }
             } else {
-                self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 3], [256, 1, 1], &mut cba)?;
-                self.launch("ink2_ctrl_up_batched", [n_rows as u32, (h as u32).div_ceil(16), 3], [256, 1, 1], &mut cba)?;
-                self.launch("ink2_rms_norm_batched3", [n_rows as u32, 1, 3], [256, 1, 1], &mut cba)?;
+                let nc_base = self.scratch.d_ctrl_norm_cat.ptr();
+                let m0 = self.scratch.d_loop_msgs_f32.ptr();
+                let (msgs, pre_dn, pre_mn) = if use_precomp {
+                    let dn = if is_local {
+                        [nc_base, nc_base, nc_base]
+                    } else {
+                        [nc_base, nc_base + stream_bf16_bytes, nc_base + 2 * stream_bf16_bytes]
+                    };
+                    let s0 = 4 * c_idx;
+                    let mf_base = self.scratch.d_pass_msgs_f32.ptr();
+                    let mn_base = self.scratch.d_pass_msgs_norm.ptr();
+                    (
+                        [
+                            mf_base + (s0 as u64) * stream_f32_bytes,
+                            mf_base + ((s0 + 1) as u64) * stream_f32_bytes,
+                            mf_base + ((s0 + 2) as u64) * stream_f32_bytes,
+                        ],
+                        dn,
+                        [
+                            mn_base + (s0 as u64) * stream_bf16_bytes,
+                            mn_base + ((s0 + 1) as u64) * stream_bf16_bytes,
+                            mn_base + ((s0 + 2) as u64) * stream_bf16_bytes,
+                        ],
+                    )
+                } else {
+                    ([m0, m0 + stream_f32_bytes, m0 + 2 * stream_f32_bytes], [0; 3], [0; 3])
+                };
+                let gain_ptrs = [ctrls[0].bf16_gain_ptr().unwrap(), ctrls[1].bf16_gain_ptr().unwrap(), ctrls[2].bf16_gain_ptr().unwrap()];
+                let forget_ptrs = [ctrls[0].bf16_forget_ptr().unwrap(), ctrls[1].bf16_forget_ptr().unwrap(), ctrls[2].bf16_forget_ptr().unwrap()];
+                let mut cba = Ink2CtrlBatchArgs {
+                    dests,
+                    msgs,
+                    down_ws: [ctrls[0].bf16_down_ptr().unwrap(), ctrls[1].bf16_down_ptr().unwrap(), ctrls[2].bf16_down_ptr().unwrap()],
+                    gain_ws: if use_precomp { pre_mn } else { [0; 3] },
+                    forget_ws: if use_precomp { pre_dn } else { [0; 3] },
+                    norm_ws: norms,
+                    norm_cats: nc_base,
+                    scratch_hs: self.scratch.d_ctrl_lat.ptr(),
+                    ctrl_outs: self.scratch.d_ctrl_out_f32.ptr(),
+                    norm_outs,
+                    tokens: n_rows as i32,
+                    hidden: h as i32,
+                    rank: lc.gate_rank as i32,
+                    n_mods: 3,
+                    ctrl_eps: t_cfg.rms_norm_eps,
+                    norm_eps: t_cfg.rms_norm_eps,
+                };
+                if n_rows > 128 {
+                    let nc_bytes = (n_rows * 2 * h * 2) as u64;
+                    let sh_bytes = (n_rows * lc.gate_rank * 2) as u64;
+                    for mi in 0..3 {
+                        let nc_ptr = nc_base + (mi as u64) * nc_bytes;
+                        let sh_ptr = self.scratch.d_ctrl_lat.ptr() + (mi as u64) * sh_bytes;
+                        launch_bf16_linear(&self.kernels, &self.stream, nc_ptr, cba.down_ws[mi], sh_ptr, n_rows, lc.gate_rank, 2 * h)?;
+                        launch_bf16_linear(&self.kernels, &self.stream, sh_ptr, gain_ptrs[mi], self.scratch.d_ctrl_out_f32.ptr(), n_rows, 2 * h, lc.gate_rank)?;
+                        let mut ap = Ink2CtrlBatchArgs {
+                            dests: [cba.dests[mi], 0, 0],
+                            msgs: [cba.msgs[mi], 0, 0],
+                            norm_ws: [cba.norm_ws[mi], 0, 0],
+                            ctrl_outs: self.scratch.d_ctrl_out_f32.ptr(),
+                            norm_outs: [cba.norm_outs[mi], 0, 0],
+                            tokens: n_rows as i32,
+                            hidden: h as i32,
+                            rank: -1,
+                            n_mods: 1,
+                            ctrl_eps: t_cfg.rms_norm_eps,
+                            norm_eps: t_cfg.rms_norm_eps,
+                            ..Default::default()
+                        };
+                        self.launch("ink2_ctrl_apply_gates_rmsnorm", [n_rows as u32, 1, 1], [256, 1, 1], &mut ap)?;
+                    }
+                } else if self.use_cluster_ctrl && n_rows <= 8 && lc.gate_rank == 64 && h <= 4096 {
+                    cba.gain_ws = gain_ptrs;
+                    cba.forget_ws = forget_ptrs;
+                    self.launch_cluster8("ink2_ctrl_fused_cluster8", [8, 1, 3], [256, 1, 1], &mut cba)?;
+                } else if n_rows <= 16 && (h as u32).div_ceil(16) <= 256 {
+                    self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 3], [256, 1, 1], &mut cba)?;
+                    cba.gain_ws = gain_ptrs;
+                    cba.forget_ws = forget_ptrs;
+                    cba.down_ws[0] = self.scratch.d_splitk_ctrs.ptr();
+                    let up_gy = (h as u32).div_ceil(16).max(1);
+                    self.launch("ink2_ctrl_up_batched", [n_rows as u32, up_gy, 3], [256, 1, 1], &mut cba)?;
+                } else {
+                    cba.gain_ws = [0; 3];
+                    cba.forget_ws = [0; 3];
+                    self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 3], [256, 1, 1], &mut cba)?;
+                    cba.gain_ws = gain_ptrs;
+                    cba.forget_ws = forget_ptrs;
+                    cba.down_ws[0] = 0;
+                    self.launch("ink2_ctrl_up_batched", [n_rows as u32, (h as u32).div_ceil(16), 3], [256, 1, 1], &mut cba)?;
+                    self.launch("ink2_rms_norm_batched3", [n_rows as u32, 1, 3], [256, 1, 1], &mut cba)?;
+                }
             }
         } else if has_blocks {
             let mut sources = [0u64; 10];
-            for bi in 0..*num_blocks {
-                sources[bi] = self.scratch.d_blocks[bi].ptr();
+            for (bi, &bp) in cur_blocks.iter().enumerate() {
+                sources[bi] = bp;
             }
-            sources[*num_blocks] = self.scratch.d_partial.ptr();
+            sources[n_cur_blocks] = in_partial_ptr;
             same_qkv_src = is_local;
             let (norm_ws, norm_outs, n_q) = if is_local {
                 ([lw.attn_norm.as_ref().unwrap().ptr(), 0, 0], [self.scratch.d_q_src.ptr(), 0, 0], 1)
@@ -1546,7 +3731,7 @@ impl InklingCuda {
                 queries: self.weights.attn_queries_scaled[layer_id - 1].ptr(),
                 norm_weights: norm_ws,
                 norm_outs,
-                num_sources: (*num_blocks + 1) as i32,
+                num_sources: (n_cur_blocks + 1) as i32,
                 n_q,
                 tokens: n_rows as i32,
                 hidden: h as i32,
@@ -1555,11 +3740,17 @@ impl InklingCuda {
                 norm_eps: t_cfg.rms_norm_eps,
                 _pad: 0,
             };
-            self.launch("ink2_attn_res_rmsnorm_fwd", [n_rows as u32, 1, 1], [256, 1, 1], &mut arn)?;
+            let use_288 = h == 2304 && !env_flag("INK_ARES_256");
+            self.launch(
+                if use_288 { "ink2_attn_res_rmsnorm_2304" } else { "ink2_attn_res_rmsnorm_fwd" },
+                [n_rows as u32, 1, 1],
+                [if use_288 { 288 } else { 256 }, 1, 1],
+                &mut arn,
+            )?;
         } else if is_local {
             same_qkv_src = true;
             let mut rn = Ink2RmsNormArgs {
-                x: self.scratch.d_partial.ptr(),
+                x: in_partial_ptr,
                 weight: lw.attn_norm.as_ref().unwrap().ptr(),
                 out: self.scratch.d_q_src.ptr(),
                 rows: n_rows as i32,
@@ -1571,7 +3762,7 @@ impl InklingCuda {
         } else {
             same_qkv_src = false;
             let mut cba = Ink2CtrlBatchArgs {
-                norm_cats: self.scratch.d_partial.ptr(),
+                norm_cats: in_partial_ptr,
                 ctrl_outs: 0,
                 norm_ws: [
                     lw.q_input_norm.as_ref().unwrap().ptr(),
@@ -1590,26 +3781,88 @@ impl InklingCuda {
 
         let k_src_ptr = if same_qkv_src { self.scratch.d_q_src.ptr() } else { self.scratch.d_k_src.ptr() };
         let v_src_ptr = if same_qkv_src { self.scratch.d_q_src.ptr() } else { self.scratch.d_v_src.ptr() };
-        let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
         if same_qkv_src {
-            lw.q_all_pack.as_ref().gemm_bf16_ex(&self.blas, &self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h, mx_scr)?;
+            if save_verify_conv {
+                lw.q_all_pack.as_ref().gemm_bf16_verify(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h, mx_scr)?;
+            } else {
+                lw.q_all_pack.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h, mx_scr)?;
+            }
+        } else if n_rows <= MAX_SPEC_WIDTH && h >= 128 && (h & 127) == 0 && !env_flag("INK_NO_SEG_GEMM") {
+            // Single-launch 3-segment `ink2_rows_gemm` (`q_only_pack + wk_pack + wv_pack`, `-180` launches/pass!)
+            let s0 = lw.q_all_pack.as_ref().rows_gemm_seg(self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), lw.q_only_pack_rows, 0, false);
+            let s1 = lw.q_all_pack.slice_rows(lw.wk_row_offset, h).rows_gemm_seg(k_src_ptr, self.scratch.d_k_raw.ptr(), lw.kv_pack_rows, s0.tile_end, false);
+            let s2 = lw.q_all_pack.slice_rows(lw.wv_row_offset, h).rows_gemm_seg(v_src_ptr, self.scratch.d_v_raw.ptr(), lw.kv_pack_rows, s1.tile_end, false);
+            LinearWeightRef::launch_rows_gemm_segments(&[s0, s1, s2], &self.kernels, &self.stream, n_rows, h, 0, 0.0, 0, 0)?;
+        } else if save_verify_conv {
+            lw.q_all_pack.as_ref().gemm_bf16_verify(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h, mx_scr)?;
+            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16_verify(&self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
+            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16_verify(&self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
         } else {
-            lw.q_all_pack.as_ref().gemm_bf16_ex(&self.blas, &self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h, mx_scr)?;
-            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16_ex(&self.blas, &self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
-            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16_ex(&self.blas, &self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
+            lw.q_all_pack.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h, mx_scr)?;
+            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16_ex(&self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
+            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16_ex(&self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
         }
 
+        let fuse_combine_sconv = t_cfg.sconv_kernel_size <= 8;
+        let is_mslot_dec = batch_mode == BatchMode::MultiSlotDecode;
+        let ragged_segs = match batch_mode {
+            BatchMode::RaggedPrefill { num_segs } => Some(num_segs),
+            _ => None,
+        };
+        let inline_m1_commit = commit_conv && (n_rows == 1 || is_mslot_dec) && t_cfg.head_dim <= 128 && fuse_combine_sconv;
         let vslot = &self.slot.visits[visit];
-        let pos_ptr = if use_pos_ptr { self.slot.pos_ptr() } else { 0 };
+        let (k_conv_ptr, v_conv_ptr, attn_conv_ptr, mlp_conv_ptr, k_cache_ptr, v_cache_ptr, eff_cache_mode, eff_cache_cap, pos_ptr) =
+            if is_mslot_dec || ragged_segs.is_some() {
+                let ms = self.mslot.as_ref().expect("mslot");
+                let cm = if is_local { ms.local_cache_mode } else { ms.global_cache_mode };
+                let cc = if is_local { ms.ring_cap } else { ms.slot_ctx_cap };
+                let pp = if ragged_segs.is_some() {
+                    ms.ragged_tok_slot_pos_ptr()
+                } else {
+                    ms.pos_ptr()
+                };
+                (
+                    ms.visit_ptr_array(visit, 0),
+                    ms.visit_ptr_array(visit, 1),
+                    ms.visit_ptr_array(visit, 2),
+                    ms.visit_ptr_array(visit, 3),
+                    ms.visit_ptr_array(visit, 4),
+                    ms.visit_ptr_array(visit, 5),
+                    cm,
+                    cc,
+                    pp,
+                )
+            } else {
+                (
+                    vslot.k_conv_ptr,
+                    vslot.v_conv_ptr,
+                    vslot.attn_conv_ptr,
+                    vslot.mlp_conv_ptr,
+                    vslot.k_ptr,
+                    vslot.v_ptr,
+                    vslot.cache_mode,
+                    vslot.cache_cap,
+                    if use_pos_ptr { self.slot.pos_ptr() } else { 0 },
+                )
+            };
         let log_floor = if !is_local { t_cfg.log_scaling_n_floor.unwrap_or(0) as i32 } else { 0 };
         let (save_k_ptr, save_v_ptr) = if save_verify_conv {
             (self.scratch.verify_conv_ptrs[visit][0], self.scratch.verify_conv_ptrs[visit][1])
-        } else if commit_conv && same_qkv_src {
+        } else if (commit_conv && !inline_m1_commit && same_qkv_src) || (ragged_segs.is_some() && same_qkv_src) {
             (self.scratch.d_k_raw.ptr(), self.scratch.d_v_raw.ptr())
         } else {
             (0, 0)
         };
 
+        let prep_pad = if ragged_segs.is_some() {
+            0x20000
+        } else if is_mslot_dec {
+            0x10000 | 1
+        } else if inline_m1_commit {
+            0x10000
+        } else {
+            0
+        };
         let mut prep = Ink2AttnPrepArgs {
             qpack: self.scratch.d_qpack_tmp.ptr(),
             k_in: if same_qkv_src { 0 } else { self.scratch.d_k_raw.ptr() },
@@ -1620,8 +3873,8 @@ impl InklingCuda {
             v_sconv_w: lw.v_sconv_w.ptr(),
             k_dyn_w: 0,
             v_dyn_w: 0,
-            k_conv_cache: vslot.k_conv_ptr,
-            v_conv_cache: vslot.v_conv_ptr,
+            k_conv_cache: k_conv_ptr,
+            v_conv_cache: v_conv_ptr,
             pos_ptr,
             q_clipped: self.scratch.d_q_clip.ptr(),
             r_clipped: self.scratch.d_r_clip.ptr(),
@@ -1629,8 +3882,8 @@ impl InklingCuda {
             sink_out: self.scratch.d_sink_raw.ptr(),
             save_k: save_k_ptr,
             save_v: save_v_ptr,
-            k_cache: vslot.k_ptr,
-            v_cache: vslot.v_ptr,
+            k_cache: k_cache_ptr,
+            v_cache: v_cache_ptr,
             tokens: n_rows as i32,
             n_heads: t_cfg.num_attention_heads as i32,
             n_kv_heads: t_cfg.num_key_value_heads as i32,
@@ -1641,23 +3894,42 @@ impl InklingCuda {
             has_packed_kv: i32::from(same_qkv_src),
             start_pos: start_pos as i32,
             log_floor,
-            cache_is_ring: vslot.cache_mode,
-            cache_cap: vslot.cache_cap as i32,
+            cache_is_ring: eff_cache_mode,
+            cache_cap: eff_cache_cap as i32,
             log_alpha: t_cfg.log_scaling_alpha,
             qk_clip: t_cfg.qk_l2_clip_threshold,
             rel_clip: t_cfg.rel_l2_clip_threshold,
             clip_eps: 1e-6,
             rms_eps: t_cfg.rms_norm_eps,
-            _pad: 0,
+            _pad: prep_pad,
         };
-        self.launch(
+        self.launch_pdl(
             "ink2_attn_prep_fused",
             [n_rows as u32, (t_cfg.num_attention_heads + t_cfg.num_key_value_heads) as u32, 1],
             [128, 1, 1],
             &mut prep,
         )?;
 
-        if commit_conv {
+        if let Some(nsegs) = ragged_segs {
+            let ms = self.mslot.as_ref().unwrap();
+            let sconv_in_stride = if same_qkv_src { 0 } else { lw.kv_pack_rows as i32 };
+            let mut kc = Ink2VisElemArgs {
+                x: k_conv_ptr,
+                y: self.scratch.d_k_raw.ptr(),
+                z: ms.ragged_seg_bounds_ptr(),
+                out: 0,
+                rows: nsegs as i32,
+                width: kv_dim as i32,
+                h_super: t_cfg.sconv_kernel_size as i32,
+                w_super: sconv_in_stride,
+                ..Default::default()
+            };
+            self.launch_pdl("ink2_sconv_commit_ragged", [(kv_dim as u32).div_ceil(256), nsegs as u32, 1], [256, 1, 1], &mut kc)?;
+            let mut vc = kc;
+            vc.x = v_conv_ptr;
+            vc.y = self.scratch.d_v_raw.ptr();
+            self.launch_pdl("ink2_sconv_commit_ragged", [(kv_dim as u32).div_ceil(256), nsegs as u32, 1], [256, 1, 1], &mut vc)?;
+        } else if commit_conv && !inline_m1_commit {
             let sconv_in_stride = if same_qkv_src { 0 } else { lw.kv_pack_rows as i32 };
             let mut kc = Ink2SconvCommitArgs {
                 verify_x: self.scratch.d_k_raw.ptr(),
@@ -1689,8 +3961,8 @@ impl InklingCuda {
             rel_proj: lw.rel_proj.ptr(),
             gate_raw: self.scratch.d_gate_raw.ptr(),
             sink_raw: self.scratch.d_sink_raw.ptr(),
-            k_cache: vslot.k_ptr,
-            v_cache: vslot.v_ptr,
+            k_cache: k_cache_ptr,
+            v_cache: v_cache_ptr,
             out: self.scratch.d_gqa_out.ptr(),
             pos_ptr,
             start_pos: start_pos as i32,
@@ -1702,13 +3974,32 @@ impl InklingCuda {
             rel_extent: lw.rel_extent as i32,
             is_local: i32::from(is_local),
             sliding_window: t_cfg.sliding_window_size as i32,
-            cache_is_ring: vslot.cache_mode,
-            cache_cap: vslot.cache_cap as i32,
+            cache_is_ring: eff_cache_mode,
+            cache_cap: eff_cache_cap as i32,
             qk_clip: t_cfg.qk_l2_clip_threshold,
             rms_eps: t_cfg.rms_norm_eps,
-            _pad: if fast_gqa { 1 } else { 2 },
+            _pad: if ragged_segs.is_some() { -2 } else if is_mslot_dec { 101 } else if fast_gqa { 1 } else { 2 },
         };
-        if fast_gqa && t_cfg.d_rel <= 16 && n_rows >= 64 {
+        if is_mslot_dec && fast_gqa && group == 3 && t_cfg.d_rel <= 16 {
+            let num_splits: u32 = if is_local { 4 } else { 8 };
+            gqa.k_conv = self.scratch.d_attn_splitk.ptr();
+            gqa.v_conv = 0;
+            gqa._pad = 0x10000 | (num_splits as i32);
+            self.launch_pdl(
+                "ink2_gqa_verify_tc_splitk",
+                [t_cfg.num_key_value_heads as u32, num_splits, n_rows as u32],
+                [64, 1, 1],
+                &mut gqa,
+            )?;
+            self.launch_pdl("ink2_gqa_splitk_reduce", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
+        } else if ragged_segs.is_some() {
+            self.launch_pdl(
+                "ink2_gqa_rel_sink_fwd",
+                [n_rows as u32, t_cfg.num_attention_heads as u32, 1],
+                [if fast_gqa { 256 } else { 128 }, 1, 1],
+                &mut gqa,
+            )?;
+        } else if fast_gqa && t_cfg.d_rel <= 16 && n_rows >= 64 {
             let use_fp8_fa = self.opts.fp8_prefill_attn_auto
                 && !is_local
                 && vslot.cache_mode == 2
@@ -1736,98 +4027,154 @@ impl InklingCuda {
                     &mut gqa,
                 )?;
             }
-        } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows * group <= 64 && (use_pos_ptr || start_pos + n_rows >= 256) {
-            let num_splits: u32 = if is_local { 8 } else { 32 };
-            gqa.k_conv = self.scratch.d_part.ptr();
+        } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows * group <= 96 && (use_pos_ptr || start_pos + n_rows >= 256) {
+            let num_splits: u32 = if is_local || self.slot.ctx_cap <= 40_960 {
+                16
+            } else {
+                32
+            };
+            let inline_gqa = n_rows <= 8 && env_flag("INK_INLINE_GQA");
+            let gqa_blk: u32 = if n_rows * group <= 32 {
+                64
+            } else if n_rows * group <= 64 {
+                128
+            } else {
+                192
+            };
+            gqa.k_conv = self.scratch.d_attn_splitk.ptr();
+            gqa.v_conv = if inline_gqa {
+                self.scratch.d_splitk_ctrs.ptr() + (48 * 4)
+            } else {
+                0
+            };
             gqa._pad = num_splits as i32;
-            self.launch("ink2_gqa_verify_tc_splitk", [t_cfg.num_key_value_heads as u32, num_splits, 1], [128, 1, 1], &mut gqa)?;
-            self.launch("ink2_gqa_splitk_reduce", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
+            self.launch_pdl("ink2_gqa_verify_tc_splitk", [t_cfg.num_key_value_heads as u32, num_splits, 1], [gqa_blk, 1, 1], &mut gqa)?;
+            if !inline_gqa {
+                self.launch_pdl("ink2_gqa_splitk_reduce", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
+            }
         } else {
             self.launch("ink2_gqa_rel_sink_fwd", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [if fast_gqa { 256 } else { 128 }, 1, 1], &mut gqa)?;
         }
 
-        if env_flag("INK_FAST_WO") {
-            crate::weights::launch_bf16_linear(
-                &self.blas,
-                &self.kernels,
-                &self.stream,
-                self.scratch.d_gqa_out.ptr(),
-                lw.wo.ptr(),
-                self.scratch.d_attn_proj.ptr(),
-                n_rows,
-                h,
-                q_dim,
-            )?;
+        let is_boundary = layer_id.is_multiple_of(t_cfg.n_layers_per_attn_res_block);
+        let num_m_src = if is_boundary { n_cur_blocks + 2 } else { n_cur_blocks + 1 };
+        let fuse_post_attn_sconv = batch_mode == BatchMode::SingleSlot
+            && n_rows <= MAX_SPEC_WIDTH
+            && t_cfg.sconv_kernel_size == 4
+            && (h & 3) == 0
+            && h <= 2304
+            && num_m_src <= 7
+            && (!commit_conv || inline_m1_commit)
+            && !env_flag("INK_NO_INLINE_ATTN_SCONV");
+        let wo_dst = if save_verify_conv && self.scratch.verify_conv_ptrs[visit][2] != 0 {
+            self.scratch.verify_conv_ptrs[visit][2]
         } else {
-            self.blas.gemm_bf16_to_bf16(self.scratch.d_gqa_out.ptr(), lw.wo.ptr(), self.scratch.d_attn_proj.ptr(), n_rows, h, q_dim)?;
+            self.scratch.d_attn_proj.ptr()
+        };
+
+        if save_verify_conv {
+            lw.wo.as_ref().gemm_bf16_verify(&self.kernels, &self.stream, self.scratch.d_gqa_out.ptr(), wo_dst, n_rows, h, q_dim, mx_scr)?;
+        } else {
+            lw.wo.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_gqa_out.ptr(), wo_dst, n_rows, h, q_dim, mx_scr)?;
         }
 
-        let mut as2d = Ink2Sconv2dArgs {
-            x: self.scratch.d_attn_proj.ptr(),
-            weight: lw.attn_sconv_w.ptr(),
-            cache: vslot.attn_conv_ptr,
-            out: self.scratch.d_attn_out.ptr(),
-            save_x: if save_verify_conv { self.scratch.verify_conv_ptrs[visit][2] } else { 0 },
-            partial_prev: 0,
-            attn_in: 0,
-            partial_out: 0,
-            save_block_out: 0,
-            tokens: n_rows as i32,
-            dim: h as i32,
-            kernel: t_cfg.sconv_kernel_size as i32,
-            is_boundary: 0,
-        };
-        self.launch("ink2_sconv_2d_fwd", [n_rows as u32, (h as u32).div_ceil(256), 1], [256, 1, 1], &mut as2d)?;
-        if commit_conv {
-            let mut ac = Ink2SconvCommitArgs {
-                verify_x: self.scratch.d_attn_proj.ptr(),
-                cache: vslot.attn_conv_ptr,
-                accepted: n_rows as i32,
+        if !fuse_post_attn_sconv {
+            let as_cache = if ragged_segs.is_some() {
+                self.mslot.as_ref().unwrap().ragged_seg_starts_ptr()
+            } else {
+                attn_conv_ptr
+            };
+            let as_flags = if ragged_segs.is_some() {
+                4
+            } else if is_mslot_dec {
+                (1 << 8) | 2
+            } else if inline_m1_commit {
+                2
+            } else {
+                0
+            };
+            let mut as2d = Ink2Sconv2dArgs {
+                x: wo_dst,
+                weight: lw.attn_sconv_w.ptr(),
+                cache: as_cache,
+                out: self.scratch.d_attn_out.ptr(),
+                save_x: if save_verify_conv && wo_dst != self.scratch.verify_conv_ptrs[visit][2] {
+                    self.scratch.verify_conv_ptrs[visit][2]
+                } else {
+                    0
+                },
+                partial_prev: 0,
+                attn_in: 0,
+                partial_out: 0,
+                save_block_out: 0,
+                tokens: n_rows as i32,
                 dim: h as i32,
                 kernel: t_cfg.sconv_kernel_size as i32,
-                _pad: 0,
+                is_boundary: as_flags,
             };
-            self.launch("ink2_sconv_commit", [(h as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut ac)?;
+            self.launch_pdl("ink2_sconv_2d_fwd", [n_rows as u32, (h as u32).div_ceil(256), 1], [256, 1, 1], &mut as2d)?;
+            if let Some(nsegs) = ragged_segs {
+                let ms = self.mslot.as_ref().unwrap();
+                let mut ac = Ink2VisElemArgs {
+                    x: attn_conv_ptr,
+                    y: wo_dst,
+                    z: ms.ragged_seg_bounds_ptr(),
+                    out: 0,
+                    rows: nsegs as i32,
+                    width: h as i32,
+                    h_super: t_cfg.sconv_kernel_size as i32,
+                    w_super: 0,
+                    ..Default::default()
+                };
+                self.launch_pdl("ink2_sconv_commit_ragged", [(h as u32).div_ceil(256), nsegs as u32, 1], [256, 1, 1], &mut ac)?;
+            } else if commit_conv && !inline_m1_commit {
+                let mut ac = Ink2SconvCommitArgs {
+                    verify_x: wo_dst,
+                    cache: vslot.attn_conv_ptr,
+                    accepted: n_rows as i32,
+                    dim: h as i32,
+                    kernel: t_cfg.sconv_kernel_size as i32,
+                    _pad: 0,
+                };
+                self.launch("ink2_sconv_commit", [(h as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut ac)?;
+            }
         }
 
-        let is_boundary = layer_id.is_multiple_of(t_cfg.n_layers_per_attn_res_block);
         let mut m_sources = [0u64; 10];
-        for bi in 0..*num_blocks {
-            m_sources[bi] = self.scratch.d_blocks[bi].ptr();
+        for (bi, &bp) in cur_blocks.iter().enumerate() {
+            m_sources[bi] = bp;
         }
-        m_sources[*num_blocks] = self.scratch.d_partial.ptr();
-        let (num_m_src, addend_ptr) = if is_boundary {
-            m_sources[*num_blocks + 1] = self.scratch.d_attn_out.ptr();
-            (*num_blocks + 2, 0)
+        m_sources[n_cur_blocks] = in_partial_ptr;
+        let addend_ptr = if is_boundary {
+            m_sources[n_cur_blocks + 1] = self.scratch.d_attn_out.ptr();
+            0
         } else {
-            (*num_blocks + 1, self.scratch.d_attn_out.ptr())
+            self.scratch.d_attn_out.ptr()
+        };
+        let sc_pad_flags = if fuse_post_attn_sconv {
+            m_sources[7] = wo_dst;
+            m_sources[8] = lw.attn_sconv_w.ptr();
+            m_sources[9] = vslot.attn_conv_ptr;
+            2 | if inline_m1_commit { 4 } else { 0 }
+        } else {
+            0
         };
 
         if bank_len > 0 && lw.controllers.is_some() && t_cfg.loop_config.is_some() {
             let ctrls = lw.controllers.as_ref().unwrap();
             let lc = t_cfg.loop_config.as_ref().unwrap();
             let c_idx = layer_id - lc.core_start;
-            let mut cbm = Ink2CtrlBatchArgs {
-                dests: [self.scratch.d_ares_f32.ptr(), 0, 0],
-                msgs: [self.scratch.d_loop_msgs_f32.ptr(), 0, 0],
-                down_ws: [ctrls[3].down.ptr(), 0, 0],
-                gain_ws: [ctrls[3].gain.ptr(), 0, 0],
-                forget_ws: [ctrls[3].forget.ptr(), 0, 0],
-                norm_ws: [lw.mlp_norm.ptr(), 0, 0],
-                norm_cats: self.scratch.d_ctrl_norm_cat.ptr(),
-                scratch_hs: self.scratch.d_ctrl_lat.ptr(),
-                ctrl_outs: self.scratch.d_ctrl_out_f32.ptr(),
-                norm_outs: [self.scratch.d_mlp_normed.ptr(), 0, 0],
-                tokens: n_rows as i32,
-                hidden: h as i32,
-                rank: lc.gate_rank as i32,
-                n_mods: 1,
-                ctrl_eps: t_cfg.rms_norm_eps,
-                norm_eps: t_cfg.rms_norm_eps,
+            let fp8_ctrl = ctrls[3].down.fp8_ptrs().is_some();
+            let fast_ctrl_rows = if lc.gate_rank == 64 {
+                if is_mslot_dec { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH }
+            } else {
+                8
             };
+            let use_precomp = precomp_bank && n_rows <= fast_ctrl_rows;
+
             let mut bank_srcs = [0u64; 4];
-            for (bi, dst) in bank_srcs.iter_mut().enumerate().take(bank_len) {
-                *dst = self.scratch.d_bank[bi].ptr();
+            for (bi, &bp) in bank_ptrs.iter().enumerate().take(4) {
+                bank_srcs[bi] = bp;
             }
             let mut dual = Ink2AttnResDualNormCatArgs {
                 dest_sources: m_sources,
@@ -1839,7 +4186,7 @@ impl InklingCuda {
                 msg_out: self.scratch.d_loop_msgs_f32.ptr(),
                 norm_cats_out: self.scratch.d_ctrl_norm_cat.ptr(),
                 num_dest_sources: num_m_src as i32,
-                num_bank_sources: bank_len as i32,
+                num_bank_sources: if use_precomp { 0 } else { bank_len as i32 },
                 n_dest_q: 1,
                 n_mods: 1,
                 tokens: n_rows as i32,
@@ -1847,19 +4194,153 @@ impl InklingCuda {
                 normalize_values: i32::from(t_cfg.attn_res_normalize_values),
                 ares_eps: t_cfg.rms_norm_eps,
                 ctrl_eps: t_cfg.rms_norm_eps,
-                _pad: 0,
+                _pad: i32::from(use_precomp) | sc_pad_flags,
             };
-            self.launch("ink2_attn_res_dual_norm_cat", [n_rows as u32, 2, 1], [256, 1, 1], &mut dual)?;
-            if n_rows > 128 {
-                let gf_bytes = (n_rows * h * 4) as u64;
-                self.blas.gemm_bf16_to_bf16(self.scratch.d_ctrl_norm_cat.ptr(), cbm.down_ws[0], self.scratch.d_ctrl_lat.ptr(), n_rows, lc.gate_rank, 2 * h)?;
-                self.blas.gemm_bf16_to_f32(self.scratch.d_ctrl_lat.ptr(), cbm.gain_ws[0], self.scratch.d_ctrl_out_f32.ptr(), n_rows, h, lc.gate_rank)?;
-                self.blas.gemm_bf16_to_f32(self.scratch.d_ctrl_lat.ptr(), cbm.forget_ws[0], self.scratch.d_ctrl_out_f32.ptr() + gf_bytes, n_rows, h, lc.gate_rank)?;
-                self.launch("ink2_ctrl_apply_gates_rmsnorm", [n_rows as u32, 1, 1], [256, 1, 1], &mut cbm)?;
+            let dual_gy = if use_precomp { 1 } else { 2 };
+            let use_288 = h == 2304 && !env_flag("INK_ARES_256");
+            self.launch(
+                if use_288 { "ink2_attn_res_dual_2304" } else { "ink2_attn_res_dual_norm_cat" },
+                [n_rows as u32, dual_gy, 1],
+                [if use_288 { 288 } else { 256 }, 1, 1],
+                &mut dual,
+            )?;
+
+            if fp8_ctrl && n_rows <= fast_ctrl_rows {
+                let nc_base = self.scratch.d_ctrl_norm_cat.ptr();
+                let (dest_stride, msg_f32, msg_norm, msg_stride) = if use_precomp {
+                    let s3 = 4 * c_idx + 3;
+                    (
+                        h as i32,
+                        self.scratch.d_pass_msgs_f32.ptr() + (s3 as u64) * stream_f32_bytes,
+                        self.scratch.d_pass_msgs_norm.ptr() + (s3 as u64) * stream_bf16_bytes,
+                        h as i32,
+                    )
+                } else {
+                    (
+                        (2 * h) as i32,
+                        self.scratch.d_loop_msgs_f32.ptr(),
+                        nc_base + (h * 2) as u64,
+                        (2 * h) as i32,
+                    )
+                };
+                let (dc3, ds3) = ctrls[3].down.fp8_ptrs().unwrap();
+                let (gc3, gs3) = ctrls[3].gain_forget.fp8_ptrs().unwrap();
+                let mut cf = Ink2CtrlClusterFp8Args {
+                    dests: [self.scratch.d_ares_f32.ptr(), 0, 0],
+                    dest_norms: [nc_base, 0, 0],
+                    msgs: [msg_f32, 0, 0],
+                    msg_norms: [msg_norm, 0, 0],
+                    down_codes: [dc3, 0, 0],
+                    down_scales: [ds3, 0, 0],
+                    gf_codes: [gc3, 0, 0],
+                    gf_scales: [gs3, 0, 0],
+                    norm_ws: [lw.mlp_norm.ptr(), 0, 0],
+                    norm_outs: [self.scratch.d_mlp_normed.ptr(), 0, 0],
+                    scratch_hs: self.scratch.d_ctrl_lat.ptr(),
+                    ctrl_outs: self.scratch.d_ctrl_out_f32.ptr(),
+                    ctrs: self.scratch.d_splitk_ctrs.ptr(),
+                    dest_norm_stride: dest_stride,
+                    msg_norm_stride: msg_stride,
+                    tokens: n_rows as i32,
+                    hidden: h as i32,
+                    rank: lc.gate_rank as i32,
+                    n_mods: 1,
+                    norm_eps: t_cfg.rms_norm_eps,
+                    _pad: 0,
+                };
+                if self.use_cluster_ctrl && n_rows <= 8 && lc.gate_rank == 64 && h <= 4096 {
+                    let c_w = if env_flag("INK_CLUSTER8") { 8 } else { 16 };
+                    self.launch_cluster8("ink2_ctrl_cluster8_fp8", [c_w, 1, 1], [256, 1, 1], &mut cf)?;
+                } else if h == 2304 && lc.gate_rank == 64 && n_rows <= 16 && env_flag("INK_WEIGHT_ONCE_CTRL") {
+                    self.launch("ink2_ctrl_down_rows8_fp8", [1, 8, 1], [256, 1, 1], &mut cf)?;
+                    self.launch("ink2_ctrl_up_rows8_fp8", [1, 36, 1], [256, 1, 1], &mut cf)?;
+                } else {
+                    let down_gy = (lc.gate_rank as u32).div_ceil(8).max(1);
+                    let up_gy = if lc.gate_rank == 64 && n_rows <= 64 && (h as u32).div_ceil(16) <= 256 {
+                        (h as u32).div_ceil(16).max(1)
+                    } else {
+                        1
+                    };
+                    self.launch("ink2_ctrl_down_rows8_fp8", [n_rows as u32, down_gy, 1], [256, 1, 1], &mut cf)?;
+                    self.launch("ink2_ctrl_up_rows8_fp8", [n_rows as u32, up_gy, 1], [256, 1, 1], &mut cf)?;
+                }
+            } else if fp8_ctrl {
+                ctrls[3].down.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_ctrl_norm_cat.ptr(), self.scratch.d_ctrl_lat.ptr(), n_rows, lc.gate_rank, 2 * h, mx_scr)?;
+                ctrls[3].gain_forget.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_ctrl_lat.ptr(), self.scratch.d_ctrl_out_f32.ptr(), n_rows, 2 * h, lc.gate_rank, mx_scr)?;
+                let mut ap = Ink2CtrlBatchArgs {
+                    dests: [self.scratch.d_ares_f32.ptr(), 0, 0],
+                    msgs: [self.scratch.d_loop_msgs_f32.ptr(), 0, 0],
+                    norm_ws: [lw.mlp_norm.ptr(), 0, 0],
+                    ctrl_outs: self.scratch.d_ctrl_out_f32.ptr(),
+                    norm_outs: [self.scratch.d_mlp_normed.ptr(), 0, 0],
+                    tokens: n_rows as i32,
+                    hidden: h as i32,
+                    rank: -1,
+                    n_mods: 1,
+                    ctrl_eps: t_cfg.rms_norm_eps,
+                    norm_eps: t_cfg.rms_norm_eps,
+                    ..Default::default()
+                };
+                self.launch("ink2_ctrl_apply_gates_rmsnorm", [n_rows as u32, 1, 1], [256, 1, 1], &mut ap)?;
             } else {
-                self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 1], [256, 1, 1], &mut cbm)?;
-                self.launch("ink2_ctrl_up_batched", [n_rows as u32, (h as u32).div_ceil(16), 1], [256, 1, 1], &mut cbm)?;
-                self.launch("ink2_rms_norm_batched3", [n_rows as u32, 1, 1], [256, 1, 1], &mut cbm)?;
+                let nc_base = self.scratch.d_ctrl_norm_cat.ptr();
+                let s3 = 4 * c_idx + 3;
+                let msg_f32 = if use_precomp {
+                    self.scratch.d_pass_msgs_f32.ptr() + (s3 as u64) * stream_f32_bytes
+                } else {
+                    self.scratch.d_loop_msgs_f32.ptr()
+                };
+                let msg_norm = if use_precomp {
+                    self.scratch.d_pass_msgs_norm.ptr() + (s3 as u64) * stream_bf16_bytes
+                } else {
+                    0
+                };
+                let gain_ptr3 = ctrls[3].bf16_gain_ptr().unwrap();
+                let forget_ptr3 = ctrls[3].bf16_forget_ptr().unwrap();
+                let mut cbm = Ink2CtrlBatchArgs {
+                    dests: [self.scratch.d_ares_f32.ptr(), 0, 0],
+                    msgs: [msg_f32, 0, 0],
+                    down_ws: [ctrls[3].bf16_down_ptr().unwrap(), 0, 0],
+                    gain_ws: [if use_precomp { msg_norm } else { 0 }, 0, 0],
+                    forget_ws: [if use_precomp { nc_base } else { 0 }, 0, 0],
+                    norm_ws: [lw.mlp_norm.ptr(), 0, 0],
+                    norm_cats: nc_base,
+                    scratch_hs: self.scratch.d_ctrl_lat.ptr(),
+                    ctrl_outs: self.scratch.d_ctrl_out_f32.ptr(),
+                    norm_outs: [self.scratch.d_mlp_normed.ptr(), 0, 0],
+                    tokens: n_rows as i32,
+                    hidden: h as i32,
+                    rank: lc.gate_rank as i32,
+                    n_mods: 1,
+                    ctrl_eps: t_cfg.rms_norm_eps,
+                    norm_eps: t_cfg.rms_norm_eps,
+                };
+                if n_rows > 128 {
+                    launch_bf16_linear(&self.kernels, &self.stream, nc_base, cbm.down_ws[0], self.scratch.d_ctrl_lat.ptr(), n_rows, lc.gate_rank, 2 * h)?;
+                    launch_bf16_linear(&self.kernels, &self.stream, self.scratch.d_ctrl_lat.ptr(), gain_ptr3, self.scratch.d_ctrl_out_f32.ptr(), n_rows, 2 * h, lc.gate_rank)?;
+                    cbm.rank = -1;
+                    self.launch("ink2_ctrl_apply_gates_rmsnorm", [n_rows as u32, 1, 1], [256, 1, 1], &mut cbm)?;
+                } else if self.use_cluster_ctrl && n_rows <= 8 && lc.gate_rank == 64 && h <= 4096 {
+                    cbm.gain_ws[0] = gain_ptr3;
+                    cbm.forget_ws[0] = forget_ptr3;
+                    self.launch_cluster8("ink2_ctrl_fused_cluster8", [8, 1, 1], [256, 1, 1], &mut cbm)?;
+                } else if n_rows <= 16 && (h as u32).div_ceil(16) <= 256 {
+                    self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 1], [256, 1, 1], &mut cbm)?;
+                    cbm.gain_ws[0] = gain_ptr3;
+                    cbm.forget_ws[0] = forget_ptr3;
+                    cbm.down_ws[0] = self.scratch.d_splitk_ctrs.ptr();
+                    let up_gy = (h as u32).div_ceil(16).max(1);
+                    self.launch("ink2_ctrl_up_batched", [n_rows as u32, up_gy, 1], [256, 1, 1], &mut cbm)?;
+                } else {
+                    cbm.gain_ws[0] = 0;
+                    cbm.forget_ws[0] = 0;
+                    self.launch("ink2_ctrl_down_batched", [n_rows as u32, (lc.gate_rank as u32).div_ceil(8), 1], [256, 1, 1], &mut cbm)?;
+                    cbm.gain_ws[0] = gain_ptr3;
+                    cbm.forget_ws[0] = forget_ptr3;
+                    cbm.down_ws[0] = 0;
+                    self.launch("ink2_ctrl_up_batched", [n_rows as u32, (h as u32).div_ceil(16), 1], [256, 1, 1], &mut cbm)?;
+                    self.launch("ink2_rms_norm_batched3", [n_rows as u32, 1, 1], [256, 1, 1], &mut cbm)?;
+                }
             }
         } else {
             let mut mlp_arn = Ink2AttnResNormArgs {
@@ -1875,15 +4356,37 @@ impl InklingCuda {
                 normalize_values: i32::from(t_cfg.attn_res_normalize_values),
                 ares_eps: t_cfg.rms_norm_eps,
                 norm_eps: t_cfg.rms_norm_eps,
-                _pad: 0,
+                _pad: sc_pad_flags,
             };
-            self.launch("ink2_attn_res_rmsnorm_fwd", [n_rows as u32, 1, 1], [256, 1, 1], &mut mlp_arn)?;
+            let use_288 = h == 2304 && !env_flag("INK_ARES_256");
+            self.launch(
+                if use_288 { "ink2_attn_res_rmsnorm_2304" } else { "ink2_attn_res_rmsnorm_fwd" },
+                [n_rows as u32, 1, 1],
+                [if use_288 { 288 } else { 256 }, 1, 1],
+                &mut mlp_arn,
+            )?;
         }
 
         let total_pairs = n_rows * t_cfg.num_experts_per_tok;
         let bias_ptr = lw.gate_b.as_ref().map_or(0, DeviceBuffer::ptr);
         let is_mxfp8_layer = matches!(&lw.experts, DevExperts::Mxfp8 { .. });
-        let fused_moe_prep = n_rows <= 16 && t_cfg.n_routed_experts <= 256;
+        let is_repacked_moe = match &lw.experts {
+            DevExperts::Nvfp4 { repacked, .. } | DevExperts::Mxfp8 { repacked, .. } => *repacked,
+            DevExperts::Bf16 { .. } => false,
+        };
+        let run_persist_moe = self.use_persist_moe
+            && n_rows <= 8
+            && is_repacked_moe
+            && total_pairs <= 128
+            && fuse_combine_sconv;
+        let fast_moe_row_cap = if is_mslot_dec { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH };
+        let run_fast_m8_moe = !run_persist_moe
+            && n_rows <= fast_moe_row_cap
+            && total_pairs <= 512
+            && t_cfg.n_routed_experts <= 256
+            && fuse_combine_sconv
+            && !env_flag("INK_NO_FAST_M8_MOE");
+        let fused_moe_prep = n_rows <= fast_moe_row_cap && t_cfg.n_routed_experts <= 256;
         if fused_moe_prep {
             let mut pf = Ink2MoePrepFusedArgs {
                 x: self.scratch.d_mlp_normed.ptr(),
@@ -1902,12 +4405,21 @@ impl InklingCuda {
                 n_experts: t_cfg.n_routed_experts as i32,
                 top_k: t_cfg.num_experts_per_tok as i32,
                 route_scale: t_cfg.route_scale,
-                is_mxfp8: i32::from(is_mxfp8_layer),
+                is_mxfp8: i32::from(is_mxfp8_layer)
+                    | if run_persist_moe { 2 } else { 0 }
+                    | if run_fast_m8_moe { 4 } else { 0 },
             };
-            let rtr_ctas = (n_rows as u32) * (t_cfg.n_routed_experts as u32).div_ceil(8);
+            // Weight-once `32` split-K router CTAs (`2` warps/expert) supports `1..=32` tokens in 1 warp!
+            let rtr_ctas = if t_cfg.n_routed_experts == 128 && h == 2304 && n_rows <= 16 && env_flag("INK_TC_RTR") {
+                8
+            } else if t_cfg.n_routed_experts == 128 && h == 2304 && !env_flag("INK_OLD_RTR") {
+                32
+            } else {
+                (t_cfg.n_routed_experts as u32).div_ceil(8)
+            };
             self.launch("ink2_moe_prep_fused", [n_rows as u32 + rtr_ctas, 1, 1], [256, 1, 1], &mut pf)?;
         } else {
-            self.blas.gemm_bf16_to_f32(self.scratch.d_mlp_normed.ptr(), lw.gate_w.ptr(), self.scratch.d_rtr_logits.ptr(), n_rows, t_cfg.n_routed_experts, h)?;
+            launch_bf16_linear_f32(&self.kernels, &self.stream, self.scratch.d_mlp_normed.ptr(), lw.gate_w.ptr(), self.scratch.d_rtr_logits.ptr(), n_rows, t_cfg.n_routed_experts, h)?;
             let mut rtr = Ink2RouteArgs {
                 logits: self.scratch.d_rtr_logits.ptr(),
                 bias: bias_ptr,
@@ -1931,10 +4443,13 @@ impl InklingCuda {
             self.launch("ink2_moe_build_offsets", [1, 1, 1], [1024, 1, 1], &mut bo)?;
         }
 
-        let grid_batches = if n_rows > 16 { 256u32 } else { total_pairs.clamp(1, 64) as u32 };
+        // Join previous visit's post-MoE side-stream L2 prefetch BEFORE experts saturate GDDR7!
+        self.join_l2_prefetch(*pending_pf)?;
+        *pending_pf = false;
+
+        let grid_batches = if n_rows > fast_moe_row_cap { 256u32 } else { total_pairs.clamp(1, 512) as u32 };
         let m13_blocks = ((2 * t_cfg.intermediate_size) as u32).div_ceil(64);
         let m2_blocks = (h as u32).div_ceil(64);
-        let fuse_combine_sconv = n_rows <= 16;
 
         match &lw.experts {
             DevExperts::Nvfp4 { w13, w13_scale, w13_amax, w13_denom, w2, w2_scale, w2_amax, w2_denom, repacked } => {
@@ -1970,14 +4485,39 @@ impl InklingCuda {
                     up_cap: t_cfg.mlp_up_softcap,
                     _pad: i32::from(*repacked),
                 };
-                if !fused_moe_prep {
-                    self.launch("ink2_nvfp4_quant_x", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
-                }
-                self.launch_pdl("ink2_nvfp4_w13_swiglu", [grid_batches, m13_blocks, 1], [128, 1, 1], &mut nv)?;
-                self.launch_pdl("ink2_nvfp4_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut nv)?;
-                self.launch_pdl("ink2_nvfp4_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut nv)?;
-                if !fuse_combine_sconv {
-                    self.launch_pdl("ink2_moe_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
+                if run_persist_moe {
+                    self.launch_pdl("ink2_nvfp4_mlp_persistent", [self.nvfp4_persist_ctas, 1, 1], [128, 1, 1], &mut nv)?;
+                } else if run_fast_m8_moe
+                    && (2 * t_cfg.intermediate_size).is_multiple_of(16)
+                    && h.is_multiple_of(16)
+                    && env_flag("INK_FUSED_M8_MOE")
+                {
+                    let fused_ctas = (n_rows as u32 * 256).clamp(340, 1024);
+                    self.launch_pdl("ink2_nvfp4_mlp_fused_m8", [fused_ctas, 1, 1], [128, 1, 1], &mut nv)?;
+                } else if run_fast_m8_moe {
+                    let m13_b2 = ((2 * t_cfg.intermediate_size) as u32).div_ceil(128);
+                    let m2_b2 = (h as u32).div_ceil(128);
+                    let inline_qmid = *repacked
+                        && t_cfg.intermediate_size == 1152
+                        && env_flag("INK_INLINE_QMID");
+                    if inline_qmid {
+                        nv._pad |= 2;
+                    }
+                    self.launch_pdl("ink2_nvfp4_w13_m8", [grid_batches, m13_b2, 1], [128, 1, 1], &mut nv)?;
+                    if !inline_qmid {
+                        self.launch_pdl("ink2_nvfp4_quant_mid", [total_pairs as u32, 1, 1], [128, 1, 1], &mut nv)?;
+                    }
+                    self.launch_pdl("ink2_nvfp4_w2_m8", [grid_batches, m2_b2, 1], [128, 1, 1], &mut nv)?;
+                } else {
+                    if !fused_moe_prep {
+                        self.launch("ink2_nvfp4_quant_x", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
+                    }
+                    self.launch_pdl("ink2_nvfp4_w13_swiglu", [grid_batches, m13_blocks, 1], [128, 1, 1], &mut nv)?;
+                    self.launch_pdl("ink2_nvfp4_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut nv)?;
+                    self.launch_pdl("ink2_nvfp4_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut nv)?;
+                    if !fuse_combine_sconv {
+                        self.launch_pdl("ink2_moe_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
+                    }
                 }
             }
             DevExperts::Mxfp8 { w13, w13_scale, w2, w2_scale, repacked } => {
@@ -2007,68 +4547,135 @@ impl InklingCuda {
                     up_cap: t_cfg.mlp_up_softcap,
                     _pad: i32::from(*repacked),
                 };
-                if !fused_moe_prep {
-                    self.launch("ink2_mxfp8_quant_x", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;
-                }
-                self.launch_pdl("ink2_mxfp8_w13_swiglu", [grid_batches, m13_blocks, 1], [128, 1, 1], &mut mx)?;
-                self.launch_pdl("ink2_mxfp8_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut mx)?;
-                self.launch_pdl("ink2_mxfp8_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut mx)?;
-                if !fuse_combine_sconv {
-                    self.launch_pdl("ink2_mxfp8_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;
+                if run_persist_moe && t_cfg.intermediate_size.is_multiple_of(32) {
+                    self.launch_pdl("ink2_mxfp8_mlp_persistent", [self.mxfp8_persist_ctas, 1, 1], [128, 1, 1], &mut mx)?;
+                } else if run_fast_m8_moe
+                    && t_cfg.intermediate_size.is_multiple_of(32)
+                    && h.is_multiple_of(16)
+                    && env_flag("INK_FUSED_M8_MOE")
+                {
+                    let fused_ctas = (n_rows as u32 * 256).clamp(340, 1024);
+                    self.launch_pdl("ink2_mxfp8_mlp_fused_m8", [fused_ctas, 1, 1], [128, 1, 1], &mut mx)?;
+                } else if run_fast_m8_moe && t_cfg.intermediate_size.is_multiple_of(32) {
+                    let grp32 = (t_cfg.intermediate_size as u32) / 32;
+                    self.launch_pdl("ink2_mxfp8_w13_m8", [grid_batches, grp32, 1], [128, 1, 1], &mut mx)?;
+                    self.launch_pdl("ink2_mxfp8_w2_m8", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut mx)?;
+                } else {
+                    if !fused_moe_prep {
+                        self.launch("ink2_mxfp8_quant_x", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;
+                    }
+                    self.launch_pdl("ink2_mxfp8_w13_swiglu", [grid_batches, m13_blocks, 1], [128, 1, 1], &mut mx)?;
+                    self.launch_pdl("ink2_mxfp8_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut mx)?;
+                    self.launch_pdl("ink2_mxfp8_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut mx)?;
+                    if !fuse_combine_sconv {
+                        self.launch_pdl("ink2_mxfp8_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;
+                    }
                 }
             }
             DevExperts::Bf16 { .. } => bail!("unquantized BF16 experts not enabled"),
         }
 
+        // Fork side-stream L2 prefetch RIGHT AFTER experts finish, overlapping `combine_sconv -> depth_attn -> ctrl -> QKV`!
+        if batch_mode == BatchMode::SingleSlot && n_rows <= MAX_SPEC_WIDTH {
+            if let Some(nl) = next_layer_id {
+                let nlw = &self.weights.layers[nl];
+                let wo_pb = if !env_flag("INK_NO_PREFETCH_WO") { nlw.wo.main_ptr_and_bytes() } else { (0, 0) };
+                *pending_pf = self.launch_l2_prefetch([
+                    nlw.q_all_pack.main_ptr_and_bytes(),
+                    wo_pb,
+                    (nlw.gate_w.ptr(), nlw.gate_w.len().min(u32::MAX as usize) as u32),
+                    (0, 0),
+                ])?;
+            } else {
+                let (up, usz) = self.weights.unembed_w.main_ptr_and_bytes();
+                *pending_pf = self.launch_l2_prefetch([
+                    (up, usz.min(32 * 1024 * 1024)),
+                    (0, 0),
+                    (0, 0),
+                    (0, 0),
+                ])?;
+            }
+        }
+
         let save_block_ptr = if is_boundary {
-            let p = self.scratch.d_blocks[*num_blocks].ptr();
-            *num_blocks += 1;
+            let p = self.scratch.d_blocks[*block_pool_cursor].ptr();
+            *block_pool_cursor += 1;
+            cur_blocks.push(p);
             p
         } else {
             0
         };
+        let ms_cache = if ragged_segs.is_some() {
+            self.mslot.as_ref().unwrap().ragged_seg_starts_ptr()
+        } else {
+            mlp_conv_ptr
+        };
+        let ms_flags = i32::from(is_boundary)
+            | if ragged_segs.is_some() {
+                4
+            } else if is_mslot_dec {
+                (1 << 8) | 2
+            } else if inline_m1_commit {
+                2
+            } else {
+                0
+            };
         if fuse_combine_sconv {
             let mut ms2d = Ink2Sconv2dArgs {
                 x: self.scratch.d_part.ptr(),
                 weight: lw.mlp_sconv_w.ptr(),
-                cache: vslot.mlp_conv_ptr,
+                cache: ms_cache,
                 out: 0,
                 save_x: if save_verify_conv {
                     self.scratch.verify_conv_ptrs[visit][3]
-                } else if commit_conv {
+                } else if ragged_segs.is_some() || (commit_conv && !inline_m1_commit) {
                     self.scratch.d_moe_out.ptr()
                 } else {
                     0
                 },
-                partial_prev: self.scratch.d_partial.ptr(),
+                partial_prev: in_partial_ptr,
                 attn_in: self.scratch.d_attn_out.ptr(),
-                partial_out: self.scratch.d_partial.ptr(),
+                partial_out: out_partial_ptr,
                 save_block_out: save_block_ptr,
                 tokens: n_rows as i32,
                 dim: h as i32,
                 kernel: ((t_cfg.num_experts_per_tok as i32) << 16) | (t_cfg.sconv_kernel_size as i32),
-                is_boundary: i32::from(is_boundary),
+                is_boundary: ms_flags,
             };
-            self.launch_pdl("ink2_moe_combine_sconv_2d", [(h as u32).div_ceil(16), 1, 1], [256, 1, 1], &mut ms2d)?;
+            self.launch_pdl("ink2_moe_combine_sconv_2d", [(h as u32).div_ceil(16), (n_rows as u32).div_ceil(16), 1], [256, 1, 1], &mut ms2d)?;
         } else {
             let mut ms2d = Ink2Sconv2dArgs {
                 x: self.scratch.d_moe_out.ptr(),
                 weight: lw.mlp_sconv_w.ptr(),
-                cache: vslot.mlp_conv_ptr,
+                cache: ms_cache,
                 out: 0,
                 save_x: if save_verify_conv { self.scratch.verify_conv_ptrs[visit][3] } else { 0 },
-                partial_prev: self.scratch.d_partial.ptr(),
+                partial_prev: in_partial_ptr,
                 attn_in: self.scratch.d_attn_out.ptr(),
-                partial_out: self.scratch.d_partial.ptr(),
+                partial_out: out_partial_ptr,
                 save_block_out: save_block_ptr,
                 tokens: n_rows as i32,
                 dim: h as i32,
                 kernel: t_cfg.sconv_kernel_size as i32,
-                is_boundary: i32::from(is_boundary),
+                is_boundary: ms_flags,
             };
-            self.launch("ink2_sconv_2d_fwd", [n_rows as u32, (h as u32).div_ceil(256), 1], [256, 1, 1], &mut ms2d)?;
+            self.launch_pdl("ink2_sconv_2d_fwd", [n_rows as u32, (h as u32).div_ceil(256), 1], [256, 1, 1], &mut ms2d)?;
         }
-        if commit_conv {
+        if let Some(nsegs) = ragged_segs {
+            let ms = self.mslot.as_ref().unwrap();
+            let mut mc = Ink2VisElemArgs {
+                x: mlp_conv_ptr,
+                y: self.scratch.d_moe_out.ptr(),
+                z: ms.ragged_seg_bounds_ptr(),
+                out: 0,
+                rows: nsegs as i32,
+                width: h as i32,
+                h_super: t_cfg.sconv_kernel_size as i32,
+                w_super: 0,
+                ..Default::default()
+            };
+            self.launch_pdl("ink2_sconv_commit_ragged", [(h as u32).div_ceil(256), nsegs as u32, 1], [256, 1, 1], &mut mc)?;
+        } else if commit_conv && !inline_m1_commit {
             let mut mc = Ink2SconvCommitArgs {
                 verify_x: self.scratch.d_moe_out.ptr(),
                 cache: vslot.mlp_conv_ptr,
@@ -2153,4 +4760,546 @@ fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32
         }
     }
     top[n - 1].1
+}
+
+fn kernel_supports_pdl(name: &str) -> bool {
+    matches!(
+        name,
+        "ink2_attn_prep_fused"
+            | "ink2_gqa_prefill_tc"
+            | "ink2_gqa_splitk_reduce"
+            | "ink2_gqa_verify_tc_splitk"
+            | "ink2_nvfp4_quant_x"
+            | "ink2_nvfp4_w13_swiglu"
+            | "ink2_nvfp4_quant_mid"
+            | "ink2_nvfp4_w2"
+            | "ink2_moe_combine_partials"
+            | "ink2_mxfp8_quant_x"
+            | "ink2_mxfp8_w13_swiglu"
+            | "ink2_mxfp8_quant_mid"
+            | "ink2_mxfp8_w2"
+            | "ink2_mxfp8_combine_partials"
+            | "ink2_moe_pack_b_tc"
+            | "ink2_moe_prep_fused"
+            | "ink2_mtp_mix_rmsnorm"
+            | "ink2_mtp_rope1d_qknorm"
+            | "ink2_mtp_gqa_block_splitk"
+            | "ink2_mtp_gqa_splitk_reduce"
+            | "ink2_mtp_swiglu"
+            | "ink2_mtp_rnn_fused_step"
+            | "ink2_mtp_init_block"
+            | "ink2_mtp_norm_skip0"
+            | "ink2_mtp_fold_stage1"
+            | "ink2_mtp_base_max"
+            | "ink2_mtp_fold_stage2"
+            | "ink2_argmax_stage1"
+            | "ink2_argmax_stage2"
+            | "ink2_bf16_gemv_m1"
+            | "ink2_bf16_gemm_m16"
+            | "ink2_w8a16_gemv_m1"
+            | "ink2_w8a16_gemm_m16"
+            | "ink2_w8a16_splitk_reduce"
+            | "ink2_mxfp8_gemv_m1"
+            | "ink2_mtp_fold_stage1_fp8"
+            | "ink2_spec_accept_advance"
+            | "ink2_mtp_shortlist_gather"
+            | "ink2_sample_rows_f32"
+            | "ink2_mslot_bind_step"
+            | "ink2_gather_rows_bf16"
+            | "ink2_sconv_commit_ragged"
+            | "ink2_gqa_rel_sink_fwd"
+            | "ink2_embed_lookup"
+            | "ink2_rms_norm_bf16"
+            | "ink2_qk_l2_clip"
+            | "ink2_attn_res_fwd"
+            | "ink2_unpack_qpack"
+            | "ink2_argmax_rows"
+            | "ink2_residual_add_bf16"
+            | "ink2_res_rmsnorm_bf16"
+            | "ink2_softcap_logits"
+            | "ink2_attn_res_rmsnorm_fwd"
+            | "ink2_attn_res_rmsnorm_2304"
+            | "ink2_ctrl_norm_cat"
+            | "ink2_ctrl_down_batched"
+            | "ink2_ctrl_up_batched"
+            | "ink2_rms_norm_batched3"
+            | "ink2_ctrl_apply_gates_rmsnorm"
+            | "ink2_attn_res_dual_norm_cat"
+            | "ink2_attn_res_dual_2304"
+            | "ink2_sconv_fwd"
+            | "ink2_sconv_commit"
+            | "ink2_sconv_commit_batched"
+            | "ink2_sconv_2d_fwd"
+            | "ink2_moe_combine_sconv_2d"
+            | "ink2_rows_gemm"
+            | "ink2_rows_gemm_s2"
+            | "ink2_rows_gemm_s3"
+            | "ink2_rows_gemm_s4"
+            | "ink2_rows_gemm_s6"
+            | "ink2_rows_gemm_s8"
+            | "ink2_rows_gemm_nt1"
+            | "ink2_rows_gemm_nt2"
+            | "ink2_rows_gemm_nt3"
+            | "ink2_rows_gemm_nt4"
+            | "ink2_rows_gemm_nt128_1"
+            | "ink2_rows_gemm_nt128_2"
+            | "ink2_rows_gemm_nt128_3"
+            | "ink2_rows_gemm_nt128_4"
+            | "ink2_rows_gemv_m1"
+            | "ink2_rows_gemv_m2"
+            | "ink2_rows_gemm8_s3"
+            | "ink2_rows_gemm8_s4"
+            | "ink2_rows_gemm8_s6"
+            | "ink2_vocab_argmax_stage2"
+            | "ink2_loop_bank_msgs_pass"
+            | "ink2_ctrl_cluster8_fp8"
+            | "ink2_ctrl_fused_fp8_nocluster"
+            | "ink2_ctrl_down_rows8_fp8"
+            | "ink2_ctrl_up_rows8_fp8"
+            | "ink2_ctrl_fused_cluster8"
+            | "ink2_nvfp4_mlp_persistent"
+            | "ink2_mxfp8_mlp_persistent"
+            | "ink2_nvfp4_mlp_fused_m8"
+            | "ink2_mxfp8_mlp_fused_m8"
+            | "ink2_nvfp4_w13_m8"
+            | "ink2_nvfp4_w2_m8"
+            | "ink2_mxfp8_w13_m8"
+            | "ink2_mxfp8_w2_m8"
+    )
+}
+
+#[derive(Clone, Debug, Default)]
+struct SpecCalibration {
+    kept: [f64; 10],
+    verified: [f64; 10],
+    has_shortlist: bool,
+}
+
+impl SpecCalibration {
+    const PRIOR: f64 = 3.5;
+
+    fn new(has_shortlist: bool) -> Self {
+        Self {
+            kept: [0.0; 10],
+            verified: [0.0; 10],
+            has_shortlist,
+        }
+    }
+
+    #[inline]
+    fn bin(conf: f32) -> usize {
+        let c = if conf.is_finite() { conf.clamp(0.0, 1.0) } else { 0.0 };
+        ((c * 10.0) as usize).min(9)
+    }
+
+    fn apply(&self, confs: &[f32]) -> [f32; 7] {
+        let mut out = [0.0_f32; 7];
+        for (j, &c) in confs.iter().take(7).enumerate() {
+            let p = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
+            let b = Self::bin(p);
+            let sc = if !self.has_shortlist || p >= 0.78 {
+                1.0
+            } else if j == 0 {
+                0.90
+            } else {
+                0.80
+            };
+            let prior_p = f64::from(p) * sc;
+            out[j] = ((self.kept[b] + Self::PRIOR * prior_p) / (self.verified[b] + Self::PRIOR)) as f32;
+        }
+        out
+    }
+
+    fn record(&mut self, confs: &[f32], width: usize, kept: usize) {
+        let reached = (kept + 1).min(width.saturating_sub(1)).min(confs.len()).min(7);
+        for (j, &c) in confs[..reached].iter().enumerate() {
+            let b = Self::bin(c);
+            self.verified[b] += 1.0;
+            if j < kept {
+                self.kept[b] += 1.0;
+            }
+            if self.verified[b] > 64.0 {
+                self.verified[b] *= 0.5;
+                self.kept[b] *= 0.5;
+            }
+        }
+    }
+}
+
+/// Lossless Hybrid Context Suffix Lookup (`PLD`) splice:
+/// When calibrated MTP confidence at draft step `j` (`0..6`) drops below `0.45`, scans the most recent
+/// `6,144` tokens of `[prompt + generated]` for an exact `4`-gram (or `3`-gram if `< 0.30`) suffix match
+/// ending at `chain[j]`, splicing the matched continuation into `draft_toks[j+1..8]`.
+fn try_pld_splice(
+    ctx_hist: &[u32],
+    anchor: u32,
+    draft_toks: &mut [u32; 8],
+    cal_confs: &mut [f32; 7],
+    unpadded_vocab: usize,
+) -> Option<usize> {
+    let h_len = ctx_hist.len();
+    if h_len < 6 {
+        return None;
+    }
+    let mut chain = [0u32; 8];
+    chain[0] = anchor;
+    chain[1..8].copy_from_slice(&draft_toks[1..8]);
+
+    let token_at = |rel: isize| -> u32 {
+        if rel >= 0 {
+            chain[rel as usize]
+        } else {
+            // `ctx_hist[h_len - 1]` == `anchor` == `chain[0]`
+            ctx_hist[(h_len as isize - 1 + rel) as usize]
+        }
+    };
+
+    let win_lo = h_len.saturating_sub(6144);
+    let search = &ctx_hist[win_lo..h_len - 1];
+
+    for j in 0..6usize {
+        if cal_confs[j] >= 0.45 {
+            continue;
+        }
+        let j_is = j as isize;
+        let t0 = token_at(j_is);
+        let t1 = token_at(j_is - 1);
+        let t2 = token_at(j_is - 2);
+        let t3 = token_at(j_is - 3);
+
+        // 1. Try exact 4-gram suffix match `[t3, t2, t1, t0]` (most recent first)
+        let max_end = search.len().saturating_sub(2);
+        let mut hit_end: Option<usize> = None;
+        if search.len() >= 5 {
+            for idx in (3..=max_end).rev() {
+                if search[idx] == t0
+                    && search[idx - 1] == t1
+                    && search[idx - 2] == t2
+                    && search[idx - 3] == t3
+                {
+                    let cand = search[idx + 1];
+                    if (cand as usize) < unpadded_vocab {
+                        hit_end = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+        // 2. Fallback to exact 3-gram suffix match `[t2, t1, t0]` when MTP confidence is very low (`< 0.30`)
+        if hit_end.is_none() && cal_confs[j] < 0.30 && search.len() >= 4 {
+            for idx in (2..=max_end).rev() {
+                if search[idx] == t0 && search[idx - 1] == t1 && search[idx - 2] == t2 {
+                    let cand = search[idx + 1];
+                    if (cand as usize) < unpadded_vocab {
+                        hit_end = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(end_idx) = hit_end {
+            let mut wrote_any = false;
+            let mut p = 0.72_f32;
+            for step in 0..(7 - j) {
+                let src_pos = end_idx + 1 + step;
+                if src_pos >= search.len() {
+                    break;
+                }
+                let cand = search[src_pos];
+                if (cand as usize) >= unpadded_vocab {
+                    break;
+                }
+                if draft_toks[j + 1 + step] != cand {
+                    draft_toks[j + 1 + step] = cand;
+                    wrote_any = true;
+                }
+                cal_confs[j + step] = cal_confs[j + step].max(p);
+                p *= 0.85;
+            }
+            if wrote_any {
+                return Some(j);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+struct SuffixHashTable {
+    // 2-way associative latest-position indices for BOTH 4-grams AND 3-grams (`64 KiB` total, O(1) lookup & insert).
+    slots4: Box<[[u32; 2]; 4096]>,
+    slots3: Box<[[u32; 2]; 4096]>,
+}
+
+impl SuffixHashTable {
+    fn new() -> Self {
+        Self {
+            slots4: Box::new([[u32::MAX; 2]; 4096]),
+            slots3: Box::new([[u32::MAX; 2]; 4096]),
+        }
+    }
+
+    #[inline]
+    fn hash4(a: u32, b: u32, c: u32, d: u32) -> usize {
+        let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= (d as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        ((h ^ (h >> 32)) as usize) & 4095
+    }
+
+    #[inline]
+    fn hash3(a: u32, b: u32, c: u32) -> usize {
+        let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((h ^ (h >> 32)) as usize) & 4095
+    }
+
+    fn ingest_from(&mut self, hist: &[u32], prev_len: usize) {
+        let n = hist.len();
+        if n >= 4 {
+            let start3 = prev_len.saturating_sub(3);
+            for i in start3..(n - 3) {
+                let b3 = Self::hash3(hist[i], hist[i + 1], hist[i + 2]);
+                let e3 = &mut self.slots3[b3];
+                if e3[0] != i as u32 {
+                    e3[1] = e3[0];
+                    e3[0] = i as u32;
+                }
+            }
+        }
+        if n >= 5 {
+            let start4 = prev_len.saturating_sub(4);
+            for i in start4..(n - 4) {
+                let b4 = Self::hash4(hist[i], hist[i + 1], hist[i + 2], hist[i + 3]);
+                let e4 = &mut self.slots4[b4];
+                if e4[0] != i as u32 {
+                    e4[1] = e4[0];
+                    e4[0] = i as u32;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_extend_w16(
+        &self,
+        hist: &[u32],
+        anchor: u32,
+        draft_toks: &mut [u32; MAX_SPEC_WIDTH],
+        w_mtp: usize,
+        cal_confs: &[f32],
+        round_costs: &[f32; MAX_SPEC_WIDTH],
+        rem_toks: usize,
+        rem_ctx: usize,
+        unpadded_vocab: usize,
+    ) -> Option<usize> {
+        let max_w = rem_toks.min(rem_ctx).min(MAX_SPEC_WIDTH);
+        if w_mtp < 1 || max_w <= w_mtp || hist.len() < 6 {
+            return None;
+        }
+        draft_toks[0] = anchor;
+        let h_prefix = hist.len() - 1; // `hist[h_prefix] == anchor == draft_toks[0]`
+        let total_chain = h_prefix + w_mtp;
+        if total_chain < 4 {
+            return None;
+        }
+        let chain_at = |idx: usize| -> u32 {
+            if idx < h_prefix {
+                hist[idx]
+            } else {
+                draft_toks[idx - h_prefix]
+            }
+        };
+        let k0 = chain_at(total_chain - 4);
+        let k1 = chain_at(total_chain - 3);
+        let k2 = chain_at(total_chain - 2);
+        let k3 = chain_at(total_chain - 1);
+        let prev1: Option<u32> = (total_chain >= 5).then(|| chain_at(total_chain - 5));
+        let prev2: Option<u32> = (total_chain >= 6).then(|| chain_at(total_chain - 6));
+
+        // Compute MTP prefix survival first (`surv == 1.0` when `w_mtp == 1`, i.e., 100% target-verified suffix!)
+        let mut surv = 1.0_f32;
+        let mut exp_mtp = 1.0_f32;
+        for j in 0..(w_mtp - 1) {
+            let p = cal_confs.get(j).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            surv *= p;
+            exp_mtp += surv;
+        }
+        if surv < 0.14 {
+            return None;
+        }
+
+        // Priority 1: 6-gram (`0.93` decay, allowed even at `w_mtp <= 3` and up to `w = 32`!),
+        //             5-gram (`0.88` decay, `w_mtp >= 4`, up to `w = 24`),
+        //             4-gram (`0.82` decay, `w_mtp >= 6`, up to `w = 16`).
+        let b4 = Self::hash4(k0, k1, k2, k3);
+        let cands4 = self.slots4[b4];
+        let mut match_cont: Option<(usize, f32, usize)> = None;
+        for &pos_u32 in &cands4 {
+            let pos = pos_u32 as usize;
+            if pos == u32::MAX as usize || pos + 5 > hist.len() {
+                continue;
+            }
+            if hist[pos] == k0 && hist[pos + 1] == k1 && hist[pos + 2] == k2 && hist[pos + 3] == k3 {
+                let ok5 = prev1.is_some_and(|p1| pos >= 1 && hist[pos - 1] == p1);
+                let ok6 = ok5 && prev2.is_some_and(|p2| pos >= 2 && hist[pos - 2] == p2);
+                if ok6 {
+                    match_cont = Some((pos + 4, 0.93, 16));
+                    break;
+                } else if ok5 && w_mtp >= 4 {
+                    match_cont = Some((pos + 4, 0.86, 16));
+                    break;
+                } else if w_mtp >= 6 {
+                    match_cont = Some((pos + 4, 0.80, 16));
+                    break;
+                }
+            }
+        }
+
+        // Priority 2: Unambiguous or consistent 3-gram `[k1, k2, k3]` when `w_mtp >= 6` (`up to w = 16`)
+        if match_cont.is_none() && w_mtp >= 6 {
+            let b3 = Self::hash3(k1, k2, k3);
+            let cands3 = self.slots3[b3];
+            let p0 = cands3[0] as usize;
+            let p1 = cands3[1] as usize;
+            if p0 != u32::MAX as usize && p0 + 4 <= hist.len()
+                && hist[p0] == k1 && hist[p0 + 1] == k2 && hist[p0 + 2] == k3
+            {
+                let unique = p1 == u32::MAX as usize;
+                let consistent = !unique
+                    && p1 + 4 <= hist.len()
+                    && hist[p1] == k1 && hist[p1 + 1] == k2 && hist[p1 + 2] == k3
+                    && hist[p0 + 3] == hist[p1 + 3];
+                if unique || consistent {
+                    match_cont = Some((p0 + 3, 0.78, 16));
+                }
+            }
+        }
+
+        let (cont_idx, step_decay, cap_w) = match_cont?;
+        let eff_max_w = max_w.min(cap_w);
+        if eff_max_w <= w_mtp {
+            return None;
+        }
+        let avail_ext = (hist.len() - cont_idx).min(eff_max_w - w_mtp);
+        if avail_ext == 0 {
+            return None;
+        }
+
+        let mut filled = w_mtp;
+        for step in 0..avail_ext {
+            let cand = hist[cont_idx + step];
+            if (cand as usize) >= unpadded_vocab {
+                break;
+            }
+            draft_toks[w_mtp + step] = cand;
+            filled += 1;
+        }
+        if filled <= w_mtp || (w_mtp >= 4 && filled <= 8) {
+            return None;
+        }
+
+        let base_rate = exp_mtp / round_costs[w_mtp - 1].max(0.1);
+        let mut best_w = w_mtp;
+        let mut best_rate = base_rate * 1.03;
+        for &cand_w in &[8usize, 10, 12, 16] {
+            let eff_w = cand_w.min(filled);
+            if eff_w <= w_mtp || eff_w <= best_w {
+                continue;
+            }
+            let mut s = surv;
+            let mut exp_w = exp_mtp;
+            for _ in w_mtp..eff_w {
+                s *= step_decay;
+                exp_w += s;
+            }
+            let rate = exp_w / round_costs[eff_w - 1].max(0.1);
+            if rate > best_rate {
+                best_rate = rate;
+                best_w = eff_w;
+            }
+        }
+        if best_w > w_mtp { Some(best_w) } else { None }
+    }
+}
+
+fn pick_calibrated_verify_width(
+    confs: &[f32],
+    round_costs: &[f32; MAX_SPEC_WIDTH],
+    rem_toks: usize,
+    rem_ctx: usize,
+) -> (usize, usize) {
+    const WIDTHS: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let max_w = rem_toks.min(rem_ctx).clamp(1, 8);
+    let mut cum_expected = [1.0_f32; 9];
+    let mut surv = 1.0_f32;
+    for (j, &c) in confs.iter().take(7).enumerate() {
+        let p = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
+        surv *= p;
+        cum_expected[j + 2] = cum_expected[j + 1] + surv;
+    }
+    for j in (confs.len().min(7) + 2)..=8 {
+        cum_expected[j] = cum_expected[j - 1];
+    }
+
+    let mut best_w = 1usize;
+    let mut best_rate = cum_expected[1] / round_costs[0].max(0.1);
+    for &w in &WIDTHS[1..] {
+        if w > max_w {
+            if max_w > best_w {
+                let rate = cum_expected[max_w] / round_costs[max_w - 1].max(0.1);
+                if rate > best_rate {
+                    best_w = max_w;
+                }
+            }
+            break;
+        }
+        let rate = cum_expected[w] / round_costs[w - 1].max(0.1);
+        if rate > best_rate {
+            best_rate = rate;
+            best_w = w;
+        }
+    }
+    (best_w - 1, best_w)
+}
+
+/// Choose `(bucket_idx, verify_width)` from `ADAPTIVE_WIDTH_BUCKETS = [1, 2, 3, 4, 6, 8]` maximizing expected
+/// `emitted_tokens / round_ms` given `confs[0..7]` (`s_j = prod_{i <= j} conf[i]`, matching Siphon's `WidthPolicy`).
+pub fn pick_adaptive_verify_width(confs: &[f32], rem_toks: usize, rem_ctx: usize) -> (usize, usize) {
+    const BUCKETS: [(usize, usize, f32); 6] = [
+        (0, 1, 3.30),
+        (1, 2, 4.15),
+        (2, 3, 4.75),
+        (3, 4, 5.15),
+        (4, 6, 6.10),
+        (5, 8, 7.05),
+    ];
+    let max_w = rem_toks.min(rem_ctx).clamp(1, 8);
+    let mut cum_expected = [1.0_f32; 9];
+    let mut surv = 1.0_f32;
+    for (j, &c) in confs.iter().take(7).enumerate() {
+        let p = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
+        surv *= p;
+        cum_expected[j + 2] = cum_expected[j + 1] + surv;
+    }
+    for j in (confs.len().min(7) + 2)..=8 {
+        cum_expected[j] = cum_expected[j - 1];
+    }
+
+    let mut best = (BUCKETS[0].0, BUCKETS[0].1);
+    let mut best_rate = cum_expected[1] / BUCKETS[0].2;
+    for &(idx, w, cost_ms) in &BUCKETS[1..] {
+        if w > max_w {
+            break;
+        }
+        let rate = cum_expected[w] / cost_ms;
+        if rate > best_rate {
+            best_rate = rate;
+            best = (idx, w);
+        }
+    }
+    best
 }

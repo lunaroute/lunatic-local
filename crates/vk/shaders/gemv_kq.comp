@@ -16,7 +16,7 @@
 // weight sweep: the M loop is spec-const so accumulators stay in registers.
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256) in;
 
@@ -90,7 +90,36 @@ void main() {
             for (uint m = 0u; m < M; ++m) {
                 sag[m] = asc.s[m * ABs + b * 8u + ib];
             }
-            if (FORMAT == 5u) {
+            if (FORMAT == 2u) {
+                // Q2_K: params = scales[16] (lo4=sc, hi4=m) + fp16 d (off 16) + fp16 dmin (off 18);
+                // codes = qs[64] (two 32-byte 128-elem halves). Sub-block ib: half = ib>>2, shift = (ib&3)*2.
+                float d = h16_at(pb + 16u);
+                float dmin = h16_at(pb + 18u);
+                uint sc0 = p8(pb + ib * 2u);
+                uint sc1 = p8(pb + ib * 2u + 1u);
+                float dl0 = d * float(sc0 & 15u), ml0 = dmin * float(sc0 >> 4u);
+                float dl1 = d * float(sc1 & 15u), ml1 = dmin * float(sc1 >> 4u);
+                uint qo = (cb + (ib >> 2u) * 32u) >> 2u;
+                uint sh = (ib & 3u) * 2u;
+                int da[M], db[M], sa0[M], sa1[M];
+                for (uint m2 = 0u; m2 < M; ++m2) { da[m2] = 0; db[m2] = 0; sa0[m2] = 0; sa1[m2] = 0; }
+                for (uint j = 0u; j < 4u; ++j) {
+                    int w0 = int((c.codes[qo + j] >> sh) & 0x03030303u);
+                    int w1 = int((c.codes[qo + 4u + j] >> sh) & 0x03030303u);
+                    for (uint m2 = 0u; m2 < M; ++m2) {
+                        int a0 = act.a[m2 * AB + ao + j];
+                        int a1 = act.a[m2 * AB + ao + 4u + j];
+                        da[m2]  += dotPacked4x8EXT(w0, a0);
+                        db[m2]  += dotPacked4x8EXT(w1, a1);
+                        sa0[m2] += dotPacked4x8EXT(a0, int(ONES));
+                        sa1[m2] += dotPacked4x8EXT(a1, int(ONES));
+                    }
+                }
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    acc[m2] += sag[m2] * ((dl0 * float(da[m2]) - ml0 * float(sa0[m2]))
+                                        + (dl1 * float(db[m2]) - ml1 * float(sa1[m2])));
+                }
+            } else if (FORMAT == 5u) {
                 // Q4_K: qs bytes [32*pair .. +32); nibble = lo for even ib,
                 // hi for odd ib. codes = 128 B of qs (u32s 0..32).
                 float d = h16_at(pb);
@@ -252,7 +281,11 @@ void main() {
         }
     }
     for (uint m2 = 0u; m2 < M; ++m2) {
-        acc[m2] = subgroupAdd(acc[m2]);
+        acc[m2] += subgroupShuffleXor(acc[m2], 16u);
+        acc[m2] += subgroupShuffleXor(acc[m2], 8u);
+        acc[m2] += subgroupShuffleXor(acc[m2], 4u);
+        acc[m2] += subgroupShuffleXor(acc[m2], 2u);
+        acc[m2] += subgroupShuffleXor(acc[m2], 1u);
     }
     if (lane == 0u) {
         for (uint m2 = 0u; m2 < M; ++m2) {

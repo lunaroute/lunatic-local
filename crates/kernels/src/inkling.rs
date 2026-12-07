@@ -8,8 +8,19 @@ use vk::{Buf, Gpu, Pipe};
 pub const GEMV_Q8_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_q8.spv"));
 pub const GEMV_NVFP4_ID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_nvfp4_id.spv"));
 pub const GEMV_ID_MISC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_id_misc.spv"));
+pub const GEMM_F32_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32.spv"));
+pub const GEMM_Q8_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8.spv"));
+pub const GEMM_Q8_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_wmma.spv"));
+pub const GEMM_KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq.spv"));
+pub const GEMM_KQ_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_wmma.spv"));
+pub const GEMM_NVFP4_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe.spv"));
+pub const GEMM_NVFP4_MOE_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe_wmma.spv"));
+pub const GEMM_MISC_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_misc_moe.spv"));
+pub const GEMM_MISC_MOE_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_misc_moe_wmma.spv"));
 pub const INK_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_ops.spv"));
 pub const INK_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_attn.spv"));
+pub const INK_ATTN_PREFILL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_attn_prefill.spv"));
+pub const INK_ATTN_PREFILL_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_attn_prefill_wmma.spv"));
 pub const INK_KV_PREP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_kv_prep.spv"));
 pub const DSPARK_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dspark_ops.spv"));
 
@@ -44,6 +55,7 @@ pub const OP_COPY_F32: u32 = 13;
 pub const OP_ARGMAX_REDUCE: u32 = 14;
 pub const OP_DEPTH_MIX_NORM_Q: u32 = 15;
 pub const OP_ROUTER_DEDUP: u32 = 16;
+pub const OP_MOE_GROUP: u32 = 17;
 
 // gemv_id_misc.comp FMT spec-const values
 pub const MISC_Q5_0: u32 = 0;
@@ -51,6 +63,9 @@ pub const MISC_IQ4_NL: u32 = 1;
 pub const MISC_IQ4_XS: u32 = 2;
 pub const MISC_Q4_K: u32 = 3;
 pub const MISC_Q5_K: u32 = 4;
+pub const MISC_Q8_0: u32 = 5;
+pub const MISC_Q6_K: u32 = 6;
+pub const MISC_Q2_K: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -58,6 +73,25 @@ pub struct PcQ8 {
     pub n_rows: u32,
     pub n_blocks: u32,
     pub mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcGemmF32 {
+    pub n_rows: u32,
+    pub k: u32,
+    pub x_off: u32,
+    pub n_tok: u32,
+    pub x_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcGemm {
+    pub n_rows: u32,
+    pub n_blocks: u32,
+    pub n_tok: u32,
+    pub pad: u32,
 }
 
 #[repr(C)]
@@ -113,7 +147,7 @@ pub struct PcInkAttn {
 }
 
 /// Contiguous `[M][n_rows]` batched K-quant GEMV (`gemv_kq.comp` with `CONTIG=1`).
-/// Supports `Q3K`, `Q4K`, `Q5K`, `Q6K` (used for Inkling `lm_head` and KQ attention projections).
+/// Supports `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K` (used for Inkling `lm_head` and KQ attention projections).
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_kq_contig_m(
     gpu: &Gpu,
@@ -126,6 +160,7 @@ pub fn pipe_kq_contig_m(
     out: &Buf,
 ) -> Result<Pipe> {
     let (fmt, cb, pb) = match canon {
+        quant::Canonical::Q2K => (2u32, 64u32, 20u32),
         quant::Canonical::Q3K => (3u32, 96u32, 14u32),
         quant::Canonical::Q4K => (5, 128, 16),
         quant::Canonical::Q5K => (6, 160, 16),
@@ -139,6 +174,136 @@ pub fn pipe_kq_contig_m(
         256,
         &[(0, fmt), (1, cb), (2, pb), (3, m), (4, 1)],
     )
+}
+
+pub fn gemm_q8_tile_n(_gpu: &Gpu) -> u32 {
+    64
+}
+
+pub fn gemm_nvfp4_tile_n(_gpu: &Gpu) -> u32 {
+    64
+}
+
+pub fn pipe_gemm_f32(gpu: &Gpu, w: &Buf, x: &Buf, out: &Buf) -> Result<Pipe> {
+    gpu.new_pipe(GEMM_F32_SPV, &[w, x, out], 20, 128, &[])
+}
+
+pub fn pipe_gemm_q8(gpu: &Gpu, codes: &Buf, params: &Buf, q8: &Buf, sa: &Buf, out: &Buf) -> Result<Pipe> {
+    if gpu.coop_mat_i8_rdna3 {
+        gpu.new_pipe_sg(GEMM_Q8_WMMA_SPV, &[codes, params, q8, sa, out], 16, 128, &[], Some(32))
+    } else {
+        gpu.new_pipe(GEMM_Q8_SPV, &[codes, params, q8, sa, out], 16, 256, &[])
+    }
+}
+
+pub fn pipe_gemm_kq_dp4a(
+    gpu: &Gpu,
+    canon: quant::Canonical,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    let (fmt, cb, pb) = match canon {
+        quant::Canonical::Q2K => (2u32, 64u32, 20u32),
+        quant::Canonical::Q3K => (3u32, 96u32, 14u32),
+        quant::Canonical::Q4K => (5, 128, 16),
+        quant::Canonical::Q5K => (6, 160, 16),
+        quant::Canonical::Q6K => (7, 192, 18),
+        other => anyhow::bail!("pipe_gemm_kq_dp4a: unsupported format {other:?}"),
+    };
+    gpu.new_pipe(GEMM_KQ_SPV, &[codes, params, q8, sa, out], 16, 256, &[(0, fmt), (1, cb), (2, pb)])
+}
+
+pub fn pipe_gemm_kq(
+    gpu: &Gpu,
+    canon: quant::Canonical,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    let (fmt, cb, pb) = match canon {
+        quant::Canonical::Q2K => (2u32, 64u32, 20u32),
+        quant::Canonical::Q3K => (3u32, 96u32, 14u32),
+        quant::Canonical::Q4K => (5, 128, 16),
+        quant::Canonical::Q5K => (6, 160, 16),
+        quant::Canonical::Q6K => (7, 192, 18),
+        other => anyhow::bail!("pipe_gemm_kq: unsupported format {other:?}"),
+    };
+    if gpu.coop_mat_i8_rdna3 {
+        gpu.new_pipe_sg(GEMM_KQ_WMMA_SPV, &[codes, params, q8, sa, out], 16, 128, &[(0, fmt), (1, cb), (2, pb)], Some(32))
+    } else {
+        gpu.new_pipe(GEMM_KQ_SPV, &[codes, params, q8, sa, out], 16, 256, &[(0, fmt), (1, cb), (2, pb)])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_gemm_nvfp4_moe(
+    gpu: &Gpu,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    tiles: &Buf,
+    sorted_slots: &Buf,
+    w_scale: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    if gpu.coop_mat_i8_rdna3 {
+        gpu.new_pipe_sg(
+            GEMM_NVFP4_MOE_WMMA_SPV,
+            &[codes, params, q8, sa, tiles, sorted_slots, w_scale, r_weight, out],
+            20,
+            256,
+            &[],
+            Some(32),
+        )
+    } else {
+        gpu.new_pipe(
+            GEMM_NVFP4_MOE_SPV,
+            &[codes, params, q8, sa, tiles, sorted_slots, w_scale, r_weight, out],
+            20,
+            128,
+            &[],
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_gemm_misc_moe(
+    gpu: &Gpu,
+    fmt: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    tiles: &Buf,
+    sorted_slots: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    if gpu.coop_mat_i8_rdna3 {
+        gpu.new_pipe_sg(
+            GEMM_MISC_MOE_WMMA_SPV,
+            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
+            20,
+            128,
+            &[(0, fmt)],
+            Some(32),
+        )
+    } else {
+        gpu.new_pipe(
+            GEMM_MISC_MOE_SPV,
+            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
+            20,
+            256,
+            &[(0, fmt)],
+        )
+    }
 }
 
 pub fn pipe_q8(gpu: &Gpu, codes: &Buf, params: &Buf, q8: &Buf, sa: &Buf, out: &Buf) -> Result<Pipe> {
@@ -233,12 +398,28 @@ pub fn pipe_id_misc(
     r_weight: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
+    pipe_id_misc_m(gpu, fmt, 1, codes, params, q8, sa, ids, r_weight, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
     gpu.new_pipe(
         GEMV_ID_MISC_SPV,
-        &[codes, params, q8, sa, ids, r_weight, out],
+        &[codes, params, q8, sa, ids_or_dedup, r_weight, out],
         20,
         256,
-        &[(0, fmt)],
+        &[(0, fmt), (1, m)],
     )
 }
 
@@ -384,4 +565,27 @@ pub fn pipe_ink_attn_spec(
         256,
         &[(0, op)],
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_ink_attn_prefill(
+    gpu: &Gpu,
+    b0: &Buf,
+    b1: &Buf,
+    k_cache: &Buf,
+    v_cache: &Buf,
+    rel_bias: &Buf,
+    sinks: &Buf,
+    out: &Buf,
+    frame: &Buf,
+    gate: &Buf,
+    q8_out: &Buf,
+    sa_out: &Buf,
+) -> Result<Pipe> {
+    let bufs = [b0, b1, k_cache, v_cache, rel_bias, sinks, out, frame, gate, q8_out, sa_out];
+    if gpu.coop_mat_f16 && gpu.coop_mat_i8_rdna3 {
+        gpu.new_pipe_sg(INK_ATTN_PREFILL_WMMA_SPV, &bufs, 40, 128, &[], Some(32))
+    } else {
+        gpu.new_pipe(INK_ATTN_PREFILL_SPV, &bufs, 40, 256, &[])
+    }
 }

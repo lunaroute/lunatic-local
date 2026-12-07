@@ -1,47 +1,56 @@
 #version 450
-// Expert-indexed NVFP4 decode GEMV via dp4a (`uvec2` codes + `ivec4` acts + pure SWAR E2M1, ZERO SLM / ZERO barrier!).
-// Sidecar Nvfp4 layout:
-//   codes  : 32 B = 8 u32s = 4 uvec2s per 64-weight block (4 sub-blocks of 16 weights = 1 uvec2 each)
-//   params :  4 B = 1 u32 per 64-weight block (4 uint8 ue4m3 sub-scales)
-// 1 lane owns 1 full 16-weight sub-block -> 4 lanes/block -> 8 blocks (512 weights) per warp iteration!
-//   - 4x fewer params loads (1-in-4 lane load + subgroupShuffle broadcast)
-//   - 2x fewer ue4m3_half / act-scale loads / FMA reductions
-//   - 100% lane utilization on K=512 (exact 1 iteration) and K=2048 (4 iterations)!
+// Expert-indexed NVFP4 decode GEMV via dp4a (`uvec2` codes + `ivec4` acts).
+// - M == 1: direct streaming with spec-const SWAR/pair_tab, 1-in-4 params shuffle, optional 2-row/warp MLP,
+//   and arbitrary K (handles Flint w_o K=4096 and w_down K=6144 with zero LDS overhead).
+// - M > 1 (up to M=8): LDS-pinned activations + scales (`sh_act`, `sh_sa`) + `ue4m3_tab` LUT so 100% of
+//   VMEM bandwidth stays dedicated to streaming shared NVFP4 expert weights across deduplicated slots.
 //
-// Dispatch: (ceil(n_rows / 8), n_expert_used, 1), local_size_x = 256.
+// Dispatch: (ceil(n_rows / (TWO_ROWS!=0 && M==1 ? 16 : 8)), n_expert_used or uniq_cnt, 1), local_size_x = 256.
 // Bindings:
-//   0 codes, 1 params, 2 int8 acts, 3 act scales,
-//   4 ids (u32[8]), 5 w_scale (f32[256]), 6 r_weight (f32[8]), 7 out (f32[8][n_rows])
+//   0 codes (uvec2), 1 params, 2 int8 acts (ivec4), 3 act scales,
+//   4 ids/dedup, 5 w_scale, 6 r_weight, 7 out
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256) in;
-// Spec const M: 1 = direct ids[slot]; >1 = deduplicated expert table in binding 4.
 layout(constant_id = 0) const uint M = 1;
-// Spec const USE_SWAR: 1 = pure register SWAR E2M1 (zero SLM/barrier, best for K<=2048); 0 = 256-entry pair_tab (best for K>=4096).
+// Spec const USE_SWAR: 1 = pure register SWAR E2M1 (zero SLM/barrier, best for K<=2048); 0 = 256-entry pair_tab.
 layout(constant_id = 1) const uint USE_SWAR = 0;
-// Spec const TWO_ROWS: 1 = 2 rows/warp (2x MLP, half act/scale loads, 16 rows/WG) for M==1 large grids.
+// Spec const TWO_ROWS: 1 = 2 rows/warp (2x MLP, 16 rows/WG) for M==1 short-K large grids (e.g. Flint moe_down K=512).
 layout(constant_id = 2) const uint TWO_ROWS = 0;
 
-layout(binding = 0) readonly buffer Cd { uvec2 codes2[]; } c;
-layout(binding = 1) readonly buffer Pr { uint  params[]; } p;
-layout(binding = 2) readonly buffer A  { ivec4 a4[]; } act;
-layout(binding = 3) readonly buffer S  { float s[]; } asc;
-layout(binding = 4) readonly buffer Id { uint  ids[]; } idb;
-layout(binding = 5) readonly buffer Ws { float ws[]; } wsb;
-layout(binding = 6) readonly buffer Rw { float rw[]; } rwb;
-layout(binding = 7) writeonly buffer O { float outv[]; } o;
+layout(binding = 0) readonly buffer Cd2 { uvec2 codes2[]; } c2;
+layout(binding = 1) readonly buffer Pr  { uint params[]; } p;
+layout(binding = 2) readonly buffer A4  { ivec4 a4[]; } act4;
+layout(binding = 3) readonly buffer S   { float s[]; } asc;
+layout(binding = 4) readonly buffer Id  { uint ids[]; } idb;
+layout(binding = 5) readonly buffer Ws  { float ws[]; } wsb;
+layout(binding = 6) readonly buffer Rw  { float rw[]; } rwb;
+layout(binding = 7) writeonly buffer O  { float outv[]; } o;
 
 layout(push_constant) uniform PC {
     uint n_rows;         // rows per expert
     uint n_blocks64;     // k / 64
-    uint act_stride_u32; // 0 for gate_up (shared), k/4 for down
-    uint sa_stride;      // 0 for gate_up, k/32 for down
+    uint act_stride_u32; // 0 for M=1 gate_up, k/4 otherwise
+    uint sa_stride;      // 0 for M=1 gate_up, k/32 otherwise
     uint apply_rw;       // 0 for gate_up, 1 for down
 } pc;
 
-// Exact match to ggml_ue4m3_to_fp32 (folds *0.5 compensating for doubled E2M1).
+const int E2M1_C[16] = int[16](
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12
+);
+
+const uint SH_ACT_SZ = (M > 1u) ? 144u : 1u;
+const uint SH_SA_SZ  = (M > 1u) ? 72u : 1u;
+const uint UE4_SZ    = (M > 1u) ? 256u : 1u;
+
+shared int   pair_tab[256];
+shared float ue4m3_tab[UE4_SZ];
+shared ivec4 sh_act[M][SH_ACT_SZ];
+shared float sh_sa[M][SH_SA_SZ];
+
 float ue4m3_half(uint u) {
     if (u == 0u || u == 0x7Fu) { return 0.0; }
     uint e = (u >> 3u) & 15u;
@@ -50,14 +59,8 @@ float ue4m3_half(uint u) {
     return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
 }
 
-const int E2M1_C[16] = int[16](
-    0, 1, 2, 3, 4, 6, 8, 12,
-    0, -1, -2, -3, -4, -6, -8, -12
-);
-shared int pair_tab[256];
-
 int e2m1_pack4(uint nibs) {
-    if (USE_SWAR != 0u) {
+    if (M == 1u && USE_SWAR != 0u) {
         uint m = nibs & 0x07070707u;
         uint ge5 = ((m + 0x03030303u) >> 3u) & 0x01010101u;
         uint ge6 = ((m + 0x02020202u) >> 3u) & 0x01010101u;
@@ -74,82 +77,82 @@ int e2m1_pack4(uint nibs) {
     return int(p01 | (p23 << 16u));
 }
 
+int dp16(ivec4 w, ivec4 a) {
+    return dotPacked4x8EXT(w.x, a.x)
+         + dotPacked4x8EXT(w.y, a.y)
+         + dotPacked4x8EXT(w.z, a.z)
+         + dotPacked4x8EXT(w.w, a.w);
+}
+
 void main() {
-    if (USE_SWAR == 0u) {
-        uint i_init = gl_LocalInvocationIndex;
-        pair_tab[i_init] = int((uint(E2M1_C[i_init & 15u]) & 0xFFu) | ((uint(E2M1_C[i_init >> 4u]) & 0xFFu) << 8u));
-        barrier();
-    }
-
-    uint lane = gl_LocalInvocationIndex & 31u;
-    uint warp = gl_LocalInvocationIndex >> 5u;
-
-    // 4 lanes per 64-weight block => 8 blocks (512 weights) per warp iteration!
-    uint lb = lane >> 2u;          // 0..7 block in iter
-    uint sub = lane & 3u;          // 0..3 16-elem sub-block
-    uint leader = lane & ~3u;      // first lane of this 64-weight block
-
-    if (M == 1u && TWO_ROWS != 0u) {
-        uint row0 = (gl_WorkGroupID.x * 8u + warp) * 2u;
-        if (row0 >= pc.n_rows) { return; }
-        uint row1 = row0 + 1u;
-        bool has1 = row1 < pc.n_rows;
-        uint slot = gl_WorkGroupID.y;
-        uint eid = idb.ids[slot];
-        uint tr0 = eid * pc.n_rows + row0;
-        uint tr1 = has1 ? (tr0 + 1u) : tr0;
-        uint cb0 = tr0 * pc.n_blocks64 * 4u;
-        uint cb1 = tr1 * pc.n_blocks64 * 4u;
-        uint pb0 = tr0 * pc.n_blocks64;
-        uint pb1 = tr1 * pc.n_blocks64;
-        uint a4_off = (slot * pc.act_stride_u32) >> 2u;
-        uint sa_off = slot * pc.sa_stride;
-
-        float acc0 = 0.0, acc1 = 0.0;
-        for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
-            uint blk = base + lb;
-            uint p0_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pb0 + blk] : 0u;
-            uint p1_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pb1 + blk] : 0u;
-            uint pw0 = subgroupShuffle(p0_own, leader);
-            uint pw1 = subgroupShuffle(p1_own, leader);
-            if (blk < pc.n_blocks64) {
-                uvec2 v0 = c.codes2[cb0 + blk * 4u + sub];
-                uvec2 v1 = c.codes2[cb1 + blk * 4u + sub];
-                ivec4 av = act.a4[a4_off + blk * 4u + sub];
-                uint q8_blk = blk * 2u + (sub >> 1u);
-                float sa = asc.s[sa_off + q8_blk];
-                float ds0 = ue4m3_half((pw0 >> (sub * 8u)) & 0xFFu);
-                float ds1 = ue4m3_half((pw1 >> (sub * 8u)) & 0xFFu);
-                int d0 = dotPacked4x8EXT(e2m1_pack4(v0.x & 0x0F0F0F0Fu), av.x)
-                       + dotPacked4x8EXT(e2m1_pack4(v0.y & 0x0F0F0F0Fu), av.y)
-                       + dotPacked4x8EXT(e2m1_pack4((v0.x >> 4u) & 0x0F0F0F0Fu), av.z)
-                       + dotPacked4x8EXT(e2m1_pack4((v0.y >> 4u) & 0x0F0F0F0Fu), av.w);
-                int d1 = dotPacked4x8EXT(e2m1_pack4(v1.x & 0x0F0F0F0Fu), av.x)
-                       + dotPacked4x8EXT(e2m1_pack4(v1.y & 0x0F0F0F0Fu), av.y)
-                       + dotPacked4x8EXT(e2m1_pack4((v1.x >> 4u) & 0x0F0F0F0Fu), av.z)
-                       + dotPacked4x8EXT(e2m1_pack4((v1.y >> 4u) & 0x0F0F0F0Fu), av.w);
-                acc0 += float(d0) * (sa * ds0);
-                acc1 += float(d1) * (sa * ds1);
-            }
-        }
-        acc0 += subgroupShuffleXor(acc0, 16u); acc0 += subgroupShuffleXor(acc0, 8u);
-        acc0 += subgroupShuffleXor(acc0, 4u);  acc0 += subgroupShuffleXor(acc0, 2u);
-        acc0 += subgroupShuffleXor(acc0, 1u);
-        acc1 += subgroupShuffleXor(acc1, 16u); acc1 += subgroupShuffleXor(acc1, 8u);
-        acc1 += subgroupShuffleXor(acc1, 4u);  acc1 += subgroupShuffleXor(acc1, 2u);
-        acc1 += subgroupShuffleXor(acc1, 1u);
-        if (lane == 0u) {
-            float sc = wsb.ws[eid] * ((pc.apply_rw != 0u) ? rwb.rw[slot] : 1.0);
-            o.outv[slot * pc.n_rows + row0] = acc0 * sc;
-            if (has1) { o.outv[slot * pc.n_rows + row1] = acc1 * sc; }
-        }
-        return;
-    }
-
-    uint row = gl_WorkGroupID.x * 8u + warp;
-    if (row >= pc.n_rows) { return; }
+    uint t = gl_LocalInvocationIndex;
 
     if (M == 1u) {
+        if (USE_SWAR == 0u) {
+            pair_tab[t] = int((uint(E2M1_C[t & 15u]) & 0xFFu) | ((uint(E2M1_C[t >> 4u]) & 0xFFu) << 8u));
+            barrier();
+        }
+        uint lane = t & 31u;
+        uint warp = t >> 5u;
+        uint lb = lane >> 2u;
+        uint sub = lane & 3u;
+        uint leader = lane & ~3u;
+
+        if (TWO_ROWS != 0u) {
+            uint row0 = (gl_WorkGroupID.x * 8u + warp) * 2u;
+            if (row0 >= pc.n_rows) { return; }
+            uint row1 = row0 + 1u;
+            bool has1 = row1 < pc.n_rows;
+            uint slot = gl_WorkGroupID.y;
+            uint eid = idb.ids[slot];
+            uint tr0 = eid * pc.n_rows + row0;
+            uint tr1 = has1 ? (tr0 + 1u) : tr0;
+            uint cb0 = tr0 * pc.n_blocks64 * 4u;
+            uint cb1 = tr1 * pc.n_blocks64 * 4u;
+            uint pb0 = tr0 * pc.n_blocks64;
+            uint pb1 = tr1 * pc.n_blocks64;
+            uint a4_off = (slot * pc.act_stride_u32) >> 2u;
+            uint sa_off = slot * pc.sa_stride;
+
+            float acc0 = 0.0, acc1 = 0.0;
+            for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
+                uint blk = base + lb;
+                uint p0_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pb0 + blk] : 0u;
+                uint p1_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pb1 + blk] : 0u;
+                uint pw0 = subgroupShuffle(p0_own, leader);
+                uint pw1 = subgroupShuffle(p1_own, leader);
+                if (blk < pc.n_blocks64) {
+                    uvec2 v0 = c2.codes2[cb0 + blk * 4u + sub];
+                    uvec2 v1 = c2.codes2[cb1 + blk * 4u + sub];
+                    ivec4 av = act4.a4[a4_off + blk * 4u + sub];
+                    uint q8_blk = blk * 2u + (sub >> 1u);
+                    float sa = asc.s[sa_off + q8_blk];
+                    float ds0 = ue4m3_half((pw0 >> (sub * 8u)) & 0xFFu);
+                    float ds1 = ue4m3_half((pw1 >> (sub * 8u)) & 0xFFu);
+                    ivec4 w0 = ivec4(e2m1_pack4(v0.x & 0x0F0F0F0Fu), e2m1_pack4(v0.y & 0x0F0F0F0Fu),
+                                     e2m1_pack4((v0.x >> 4u) & 0x0F0F0F0Fu), e2m1_pack4((v0.y >> 4u) & 0x0F0F0F0Fu));
+                    ivec4 w1 = ivec4(e2m1_pack4(v1.x & 0x0F0F0F0Fu), e2m1_pack4(v1.y & 0x0F0F0F0Fu),
+                                     e2m1_pack4((v1.x >> 4u) & 0x0F0F0F0Fu), e2m1_pack4((v1.y >> 4u) & 0x0F0F0F0Fu));
+                    acc0 += float(dp16(w0, av)) * (sa * ds0);
+                    acc1 += float(dp16(w1, av)) * (sa * ds1);
+                }
+            }
+            acc0 += subgroupShuffleXor(acc0, 16u); acc0 += subgroupShuffleXor(acc0, 8u);
+            acc0 += subgroupShuffleXor(acc0, 4u);  acc0 += subgroupShuffleXor(acc0, 2u);
+            acc0 += subgroupShuffleXor(acc0, 1u);
+            acc1 += subgroupShuffleXor(acc1, 16u); acc1 += subgroupShuffleXor(acc1, 8u);
+            acc1 += subgroupShuffleXor(acc1, 4u);  acc1 += subgroupShuffleXor(acc1, 2u);
+            acc1 += subgroupShuffleXor(acc1, 1u);
+            if (lane == 0u) {
+                float sc = wsb.ws[eid] * ((pc.apply_rw != 0u) ? rwb.rw[slot] : 1.0);
+                o.outv[slot * pc.n_rows + row0] = acc0 * sc;
+                if (has1) { o.outv[slot * pc.n_rows + row1] = acc1 * sc; }
+            }
+            return;
+        }
+
+        uint row = gl_WorkGroupID.x * 8u + warp;
+        if (row >= pc.n_rows) { return; }
         uint slot = gl_WorkGroupID.y;
         uint eid = idb.ids[slot];
         uint total_row = eid * pc.n_rows + row;
@@ -164,139 +167,112 @@ void main() {
             uint p_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pbase + blk] : 0u;
             uint p_word = subgroupShuffle(p_own, leader);
             if (blk < pc.n_blocks64) {
-                uvec2 v = c.codes2[cbase + blk * 4u + sub];
+                uvec2 v = c2.codes2[cbase + blk * 4u + sub];
                 float ds = ue4m3_half((p_word >> (sub * 8u)) & 0xFFu);
                 uint q8_blk = blk * 2u + (sub >> 1u);
-                ivec4 av = act.a4[a4_off + blk * 4u + sub];
-                int dot = dotPacked4x8EXT(e2m1_pack4(v.x & 0x0F0F0F0Fu), av.x)
-                        + dotPacked4x8EXT(e2m1_pack4(v.y & 0x0F0F0F0Fu), av.y)
-                        + dotPacked4x8EXT(e2m1_pack4((v.x >> 4u) & 0x0F0F0F0Fu), av.z)
-                        + dotPacked4x8EXT(e2m1_pack4((v.y >> 4u) & 0x0F0F0F0Fu), av.w);
-                acc += float(dot) * asc.s[sa_off + q8_blk] * ds;
+                ivec4 av = act4.a4[a4_off + blk * 4u + sub];
+                ivec4 w4 = ivec4(e2m1_pack4(v.x & 0x0F0F0F0Fu), e2m1_pack4(v.y & 0x0F0F0F0Fu),
+                                 e2m1_pack4((v.x >> 4u) & 0x0F0F0F0Fu), e2m1_pack4((v.y >> 4u) & 0x0F0F0F0Fu));
+                acc += float(dp16(w4, av)) * asc.s[sa_off + q8_blk] * ds;
             }
         }
-
-        acc += subgroupShuffleXor(acc, 16u);
-        acc += subgroupShuffleXor(acc, 8u);
-        acc += subgroupShuffleXor(acc, 4u);
-        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 16u); acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);  acc += subgroupShuffleXor(acc, 2u);
         acc += subgroupShuffleXor(acc, 1u);
-
         if (lane == 0u) {
             float y = acc * wsb.ws[eid];
-            if (pc.apply_rw != 0u) {
-                y *= rwb.rw[slot];
-            }
+            if (pc.apply_rw != 0u) { y *= rwb.rw[slot]; }
             o.outv[slot * pc.n_rows + row] = y;
         }
         return;
     }
 
-    // M > 1: static-grid deduplicated expert GEMM (1 weight sweep per unique active expert!)
-    uint u = gl_WorkGroupID.y;
-    if (u >= idb.ids[0]) { return; }
-    uint ubase = 1u + u * (2u + M);
+    // M > 1: LDS-pinned deduplicated expert GEMM (up to M = 8, k <= 2304).
+    if (gl_WorkGroupID.y >= idb.ids[0]) { return; }
+
+    pair_tab[t] = int((uint(E2M1_C[t & 15u]) & 0xFFu) | ((uint(E2M1_C[t >> 4u]) & 0xFFu) << 8u));
+    ue4m3_tab[t] = ue4m3_half(t);
+
+    uint ubase = 1u + gl_WorkGroupID.y * (2u + M);
     uint eid = idb.ids[ubase];
     uint cnt = idb.ids[ubase + 1u];
-
     uint sl0 = idb.ids[ubase + 2u];
     uint sl1 = (M > 1u && cnt > 1u) ? idb.ids[ubase + 3u] : 0u;
     uint sl2 = (M > 2u && cnt > 2u) ? idb.ids[ubase + 4u] : 0u;
     uint sl3 = (M > 3u && cnt > 3u) ? idb.ids[ubase + 5u] : 0u;
+    uint sl4 = (M > 4u && cnt > 4u) ? idb.ids[ubase + 6u] : 0u;
+    uint sl5 = (M > 5u && cnt > 5u) ? idb.ids[ubase + 7u] : 0u;
+    uint sl6 = (M > 6u && cnt > 6u) ? idb.ids[ubase + 8u] : 0u;
+    uint sl7 = (M > 7u && cnt > 7u) ? idb.ids[ubase + 9u] : 0u;
 
-    uint as0 = (pc.apply_rw == 0u) ? (sl0 >> 3u) : sl0;
-    uint as1 = (pc.apply_rw == 0u) ? (sl1 >> 3u) : sl1;
-    uint as2 = (pc.apply_rw == 0u) ? (sl2 >> 3u) : sl2;
-    uint as3 = (pc.apply_rw == 0u) ? (sl3 >> 3u) : sl3;
+    uint n_a4 = pc.n_blocks64 * 4u;
+    uint n_sa = pc.n_blocks64 * 2u;
+    uint stride4 = pc.act_stride_u32 >> 2u;
+    uint slots[8] = uint[8](sl0, sl1, sl2, sl3, sl4, sl5, sl6, sl7);
+    for (uint s = 0u; s < cnt; ++s) {
+        uint as_idx = (pc.apply_rw == 0u) ? (slots[s] >> 3u) : slots[s];
+        if (t < n_a4) { sh_act[s][t] = act4.a4[as_idx * stride4 + t]; }
+        if (t < n_sa) { sh_sa[s][t] = asc.s[as_idx * pc.sa_stride + t]; }
+    }
+    barrier();
 
-    uint ao0 = (as0 * pc.act_stride_u32) >> 2u, so0 = as0 * pc.sa_stride;
-    uint ao1 = (as1 * pc.act_stride_u32) >> 2u, so1 = as1 * pc.sa_stride;
-    uint ao2 = (as2 * pc.act_stride_u32) >> 2u, so2 = as2 * pc.sa_stride;
-    uint ao3 = (as3 * pc.act_stride_u32) >> 2u, so3 = as3 * pc.sa_stride;
+    uint lane = t & 31u;
+    uint warp = t >> 5u;
+    uint row = gl_WorkGroupID.x * 8u + warp;
+    if (row >= pc.n_rows) { return; }
+
+    uint sub = lane & 3u;
+    uint lb  = lane >> 2u;
+    uint total_row = eid * pc.n_rows + row;
+    uint cbase4 = total_row * pc.n_blocks64 * 4u;
+    uint pbase  = total_row * pc.n_blocks64;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-
-    uint total_row = eid * pc.n_rows + row;
-    uint cbase = total_row * pc.n_blocks64 * 4u;
-    uint pbase = total_row * pc.n_blocks64;
+    float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
 
     for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
         uint blk = base + lb;
-        uint p_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pbase + blk] : 0u;
-        uint p_word = subgroupShuffle(p_own, leader);
         if (blk < pc.n_blocks64) {
-            uvec2 v = c.codes2[cbase + blk * 4u + sub];
-            float ds = ue4m3_half((p_word >> (sub * 8u)) & 0xFFu);
-            uint q8_blk = blk * 2u + (sub >> 1u);
-            uint a_rel = blk * 4u + sub;
-            int w0 = e2m1_pack4(v.x & 0x0F0F0F0Fu);
-            int w1 = e2m1_pack4(v.y & 0x0F0F0F0Fu);
-            int w2 = e2m1_pack4((v.x >> 4u) & 0x0F0F0F0Fu);
-            int w3 = e2m1_pack4((v.y >> 4u) & 0x0F0F0F0Fu);
-            {
-                ivec4 av = act.a4[ao0 + a_rel];
-                int dot = dotPacked4x8EXT(w0, av.x) + dotPacked4x8EXT(w1, av.y)
-                        + dotPacked4x8EXT(w2, av.z) + dotPacked4x8EXT(w3, av.w);
-                acc0 += float(dot) * asc.s[so0 + q8_blk] * ds;
-            }
-            if (M > 1u && cnt > 1u) {
-                ivec4 av = act.a4[ao1 + a_rel];
-                int dot = dotPacked4x8EXT(w0, av.x) + dotPacked4x8EXT(w1, av.y)
-                        + dotPacked4x8EXT(w2, av.z) + dotPacked4x8EXT(w3, av.w);
-                acc1 += float(dot) * asc.s[so1 + q8_blk] * ds;
-            }
-            if (M > 2u && cnt > 2u) {
-                ivec4 av = act.a4[ao2 + a_rel];
-                int dot = dotPacked4x8EXT(w0, av.x) + dotPacked4x8EXT(w1, av.y)
-                        + dotPacked4x8EXT(w2, av.z) + dotPacked4x8EXT(w3, av.w);
-                acc2 += float(dot) * asc.s[so2 + q8_blk] * ds;
-            }
-            if (M > 3u && cnt > 3u) {
-                ivec4 av = act.a4[ao3 + a_rel];
-                int dot = dotPacked4x8EXT(w0, av.x) + dotPacked4x8EXT(w1, av.y)
-                        + dotPacked4x8EXT(w2, av.z) + dotPacked4x8EXT(w3, av.w);
-                acc3 += float(dot) * asc.s[so3 + q8_blk] * ds;
-            }
+            uvec2 v2 = c2.codes2[cbase4 + blk * 4u + sub];
+            float ds = ue4m3_tab[(p.params[pbase + blk] >> (sub * 8u)) & 0xFFu];
+            ivec4 w4 = ivec4(
+                e2m1_pack4(v2.x & 0x0F0F0F0Fu),
+                e2m1_pack4(v2.y & 0x0F0F0F0Fu),
+                e2m1_pack4((v2.x >> 4u) & 0x0F0F0F0Fu),
+                e2m1_pack4((v2.y >> 4u) & 0x0F0F0F0Fu)
+            );
+            uint a4_idx = blk * 4u + sub;
+            uint sa_idx = blk * 2u + (sub >> 1u);
+
+            acc0 += float(dp16(w4, sh_act[0][a4_idx])) * sh_sa[0][sa_idx] * ds;
+            if (M > 1u && cnt > 1u) { acc1 += float(dp16(w4, sh_act[min(1u, M - 1u)][a4_idx])) * sh_sa[min(1u, M - 1u)][sa_idx] * ds; }
+            if (M > 2u && cnt > 2u) { acc2 += float(dp16(w4, sh_act[min(2u, M - 1u)][a4_idx])) * sh_sa[min(2u, M - 1u)][sa_idx] * ds; }
+            if (M > 3u && cnt > 3u) { acc3 += float(dp16(w4, sh_act[min(3u, M - 1u)][a4_idx])) * sh_sa[min(3u, M - 1u)][sa_idx] * ds; }
+            if (M > 4u && cnt > 4u) { acc4 += float(dp16(w4, sh_act[min(4u, M - 1u)][a4_idx])) * sh_sa[min(4u, M - 1u)][sa_idx] * ds; }
+            if (M > 5u && cnt > 5u) { acc5 += float(dp16(w4, sh_act[min(5u, M - 1u)][a4_idx])) * sh_sa[min(5u, M - 1u)][sa_idx] * ds; }
+            if (M > 6u && cnt > 6u) { acc6 += float(dp16(w4, sh_act[min(6u, M - 1u)][a4_idx])) * sh_sa[min(6u, M - 1u)][sa_idx] * ds; }
+            if (M > 7u && cnt > 7u) { acc7 += float(dp16(w4, sh_act[min(7u, M - 1u)][a4_idx])) * sh_sa[min(7u, M - 1u)][sa_idx] * ds; }
         }
     }
 
     float ws = wsb.ws[eid];
-    acc0 += subgroupShuffleXor(acc0, 16u); acc0 += subgroupShuffleXor(acc0, 8u);
-    acc0 += subgroupShuffleXor(acc0, 4u);  acc0 += subgroupShuffleXor(acc0, 2u);
-    acc0 += subgroupShuffleXor(acc0, 1u);
-    if (lane == 0u) {
-        float y = acc0 * ws;
-        if (pc.apply_rw != 0u) { y *= rwb.rw[sl0]; }
-        o.outv[sl0 * pc.n_rows + row] = y;
+#define NVFP4_EMIT(ACC, SL) \
+    ACC += subgroupShuffleXor(ACC, 16u); ACC += subgroupShuffleXor(ACC, 8u); \
+    ACC += subgroupShuffleXor(ACC, 4u);  ACC += subgroupShuffleXor(ACC, 2u); \
+    ACC += subgroupShuffleXor(ACC, 1u); \
+    if (lane == 0u) { \
+        float y = ACC * ws; \
+        if (pc.apply_rw != 0u) { y *= rwb.rw[SL]; } \
+        o.outv[SL * pc.n_rows + row] = y; \
     }
-    if (M > 1u && cnt > 1u) {
-        acc1 += subgroupShuffleXor(acc1, 16u); acc1 += subgroupShuffleXor(acc1, 8u);
-        acc1 += subgroupShuffleXor(acc1, 4u);  acc1 += subgroupShuffleXor(acc1, 2u);
-        acc1 += subgroupShuffleXor(acc1, 1u);
-        if (lane == 0u) {
-            float y = acc1 * ws;
-            if (pc.apply_rw != 0u) { y *= rwb.rw[sl1]; }
-            o.outv[sl1 * pc.n_rows + row] = y;
-        }
-    }
-    if (M > 2u && cnt > 2u) {
-        acc2 += subgroupShuffleXor(acc2, 16u); acc2 += subgroupShuffleXor(acc2, 8u);
-        acc2 += subgroupShuffleXor(acc2, 4u);  acc2 += subgroupShuffleXor(acc2, 2u);
-        acc2 += subgroupShuffleXor(acc2, 1u);
-        if (lane == 0u) {
-            float y = acc2 * ws;
-            if (pc.apply_rw != 0u) { y *= rwb.rw[sl2]; }
-            o.outv[sl2 * pc.n_rows + row] = y;
-        }
-    }
-    if (M > 3u && cnt > 3u) {
-        acc3 += subgroupShuffleXor(acc3, 16u); acc3 += subgroupShuffleXor(acc3, 8u);
-        acc3 += subgroupShuffleXor(acc3, 4u);  acc3 += subgroupShuffleXor(acc3, 2u);
-        acc3 += subgroupShuffleXor(acc3, 1u);
-        if (lane == 0u) {
-            float y = acc3 * ws;
-            if (pc.apply_rw != 0u) { y *= rwb.rw[sl3]; }
-            o.outv[sl3 * pc.n_rows + row] = y;
-        }
-    }
+
+    NVFP4_EMIT(acc0, sl0)
+    if (M > 1u && cnt > 1u) { NVFP4_EMIT(acc1, sl1) }
+    if (M > 2u && cnt > 2u) { NVFP4_EMIT(acc2, sl2) }
+    if (M > 3u && cnt > 3u) { NVFP4_EMIT(acc3, sl3) }
+    if (M > 4u && cnt > 4u) { NVFP4_EMIT(acc4, sl4) }
+    if (M > 5u && cnt > 5u) { NVFP4_EMIT(acc5, sl5) }
+    if (M > 6u && cnt > 6u) { NVFP4_EMIT(acc6, sl6) }
+    if (M > 7u && cnt > 7u) { NVFP4_EMIT(acc7, sl7) }
+#undef NVFP4_EMIT
 }

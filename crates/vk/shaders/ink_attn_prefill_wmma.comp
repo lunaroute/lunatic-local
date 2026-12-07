@@ -1,0 +1,339 @@
+#version 450
+// Hardware FP16 WMMA (VK_KHR_cooperative_matrix 16x16x16 f16xf16->f32, AMD RDNA 3 / 3.5 Wave32)
+// FlashAttention-2 prefill for Inkling 2 Mini.
+// Tile: Br=64 queries/WG (4 Wave32 subgroups x 16 queries/subgroup), Bc=32 KV/tile in LDS.
+// Q[16][128] stays in coopmat registers for the entire KV loop; K/V are copied as raw 128-bit
+// uvec4 directly from the f16 KV cache (ZERO unpack, ZERO transpose!) -> Q*K^T (16 WMMAs) +
+// on-the-fly rel_bias + zero-sink online softmax + P*V (16 WMMAs) + fused sigmoid(gate)->Q8.
+// Total LDS = 30.2 KB (< 32 KB -> 2 WGs/CU on 64 KB RDNA 3.5 LDS!).
+// Dispatch: (nh=24, ceil(n_tok / 64), 1), local_size_x = 128, required_subgroup_size = 32.
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer B0  { float q_buf[]; };
+layout(binding = 0) readonly buffer B0v4 { vec4 q4[]; };
+layout(binding = 1) readonly buffer B1v4 { vec4 r4[]; };
+layout(binding = 2) readonly buffer Kb4 { uvec4 K4[]; };
+layout(binding = 3) readonly buffer Vb4 { uvec4 V4[]; };
+layout(binding = 4) readonly buffer Rb4 { vec4 rb4[]; };
+layout(binding = 5) readonly buffer Sk  { float sinks[]; };
+layout(binding = 6) writeonly buffer Ou { float outv[]; };
+layout(binding = 7) readonly buffer Fr  { uint pos; float tau; } frame;
+layout(binding = 8) readonly buffer Gt  { float gate[]; };
+layout(binding = 9) writeonly buffer Q8 { int q8[]; };
+layout(binding = 10) writeonly buffer Sa { float sa[]; };
+
+layout(push_constant) uniform PC {
+    uint op;        // 1 = outv (f32), 2 = fused sigmoid(gate)*out -> (q8, sa)
+    uint use_frame; // 1 = read base_pos from frame.pos; pc.pos holds n_tok
+    uint pos;       // n_tok in this prefill chunk
+    uint ring_mask;
+    uint window;
+    uint extent;
+    uint slot_base; // in u32s (converted to uvec4 offset via >> 2)
+    uint n_kv;
+    uint gqa_rep;
+    float kq_scale;
+} pc;
+
+const uint HD = 128u;
+const uint N_REL = 16u;
+const uint BR = 64u;
+const uint BC = 32u;
+const uint KV_STRIDE = 17u; // 16 uvec4 (128 f16s) + 1 uvec4 pad
+
+shared uvec4 sh_K[BC * KV_STRIDE]; // 8.7 KB (also temp Q staging during init!)
+shared uvec4 sh_V[BC * KV_STRIDE]; // 8.7 KB
+shared float sh_S[4u][16u * 32u];  // 8.2 KB
+shared uvec4 sh_P[4u][16u * 4u];   // 4.1 KB (4 uvec4 = 32 f16s/row)
+shared float sh_alpha[4u][16u];    // 0.25 KB
+shared float sh_l[4u][16u];        // 0.25 KB
+
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float warp_max(float v) {
+    v = max(v, subgroupShuffleXor(v, 16u));
+    v = max(v, subgroupShuffleXor(v, 8u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+
+// Hardware RNE f32->f16x2 pack via v_cvt_f16_f32 (avoids RADV packHalf2x16 RTZ bias).
+uint pack_f16x2_hw_rne(float a, float b) {
+    uint lo = uint(float16BitsToUint16(float16_t(a)));
+    uint hi = uint(float16BitsToUint16(float16_t(b)));
+    return lo | (hi << 16u);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;             // 0..3 (Wave32)
+    uint lane = gl_SubgroupInvocationID; // 0..31
+
+    uint h = gl_WorkGroupID.x;
+    uint nh = gl_NumWorkGroups.x;
+    uint n_tok = pc.pos;
+    uint q_blk = gl_WorkGroupID.y * BR;
+    if (q_blk >= n_tok) { return; }
+
+    uint base_pos = frame.pos;
+    uint kvh = h / pc.gqa_rep;
+    uint kvw8 = pc.n_kv * 16u;     // uvec4s per f16 KV row
+    uint slot_base8 = pc.slot_base >> 2u;
+    uint kvh8 = kvh * 16u;
+
+    uint q_sg = q_blk + sg * 16u;
+    bool sg_valid = (q_sg < n_tok);
+
+    // 1. Stage Q[64][128] (scaled by kq_scale) into sh_K (32 rows) and sh_V (32 rows) as f16 uvec4,
+    //    then load each subgroup's Q[16][128] into 8 persistent coopmat registers!
+    //    128 threads = 16 uvec4/row x 8 rows per pass, 4 passes = 32 rows for each half.
+    uint qr_in = t >> 4u; // 0..7
+    uint qc_in = t & 15u; // 0..15 (each uvec4 = 8 floats -> 8 f16s)
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        uint r0 = qr_in + pass * 8u;
+        uint tok_lo = q_blk + r0;
+        uvec4 packed_lo = uvec4(0u);
+        if (tok_lo < n_tok) {
+            uint qo4 = (tok_lo * nh + h) * 32u + qc_in * 2u;
+            vec4 a = q4[qo4];
+            vec4 b = q4[qo4 + 1u];
+            packed_lo = uvec4(pack_f16x2_hw_rne(a.x, a.y), pack_f16x2_hw_rne(a.z, a.w),
+                              pack_f16x2_hw_rne(b.x, b.y), pack_f16x2_hw_rne(b.z, b.w));
+        }
+        sh_K[r0 * KV_STRIDE + qc_in] = packed_lo;
+
+        uint tok_hi = q_blk + 32u + r0;
+        uvec4 packed_hi = uvec4(0u);
+        if (tok_hi < n_tok) {
+            uint qo4 = (tok_hi * nh + h) * 32u + qc_in * 2u;
+            vec4 a = q4[qo4];
+            vec4 b = q4[qo4 + 1u];
+            packed_hi = uvec4(pack_f16x2_hw_rne(a.x, a.y), pack_f16x2_hw_rne(a.z, a.w),
+                              pack_f16x2_hw_rne(b.x, b.y), pack_f16x2_hw_rne(b.z, b.w));
+        }
+        sh_V[r0 * KV_STRIDE + qc_in] = packed_hi;
+    }
+    barrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_mat[8];
+    if (sg < 2u) {
+        uint off = (sg * 16u) * KV_STRIDE;
+        for (uint d = 0u; d < 8u; ++d) {
+            coopMatLoad(q_mat[d], sh_K, off + d * 2u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    } else {
+        uint off = ((sg - 2u) * 16u) * KV_STRIDE;
+        for (uint d = 0u; d < 8u; ++d) {
+            coopMatLoad(q_mat[d], sh_V, off + d * 2u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    barrier();
+
+    // Per-subgroup persistent softmax state for its 16 query rows (zero-sink init: m=0, l=1)
+    float m_row[16];
+    float l_row[16];
+    float sink_row[16];
+    uint  q_pos[16];
+    uint  q_start[16];
+    for (uint r = 0u; r < 16u; ++r) {
+        m_row[r] = 0.0;
+        l_row[r] = 1.0;
+        uint qt = q_sg + r;
+        uint qp = base_pos + qt;
+        q_pos[r] = qp;
+        q_start[r] = (qp + 1u > pc.window) ? (qp + 1u - pc.window) : 0u;
+        sink_row[r] = (qt < n_tok) ? sinks[qt * nh + h] : 0.0;
+    }
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o_mat[8];
+    for (uint d = 0u; d < 8u; ++d) {
+        o_mat[d] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    uint q_min_pos = base_pos + q_blk;
+    uint q_max_pos = base_pos + min(q_blk + BR - 1u, n_tok - 1u);
+    uint k_start = (q_min_pos + 1u > pc.window) ? (q_min_pos + 1u - pc.window) : 0u;
+    uint k_end = q_max_pos + 1u;
+
+    uint sg_min_pos = base_pos + q_sg;
+    uint sg_max_pos = base_pos + min(q_sg + 15u, n_tok - 1u);
+    uint sg_k_start = (sg_min_pos + 1u > pc.window) ? (sg_min_pos + 1u - pc.window) : 0u;
+    uint row_half = lane >> 4u;
+
+    // 2. Main FlashAttention-2 KV tile loop (Bc = 32)
+    for (uint kb = k_start; kb < k_end; kb += BC) {
+        uint k_len = min(BC, k_end - kb);
+        // Cooperative 128-bit uvec4 copy of K[32][128] and V[32][128] into LDS (ZERO unpack!)
+        for (uint rr = 0u; rr < 4u; ++rr) {
+            uint j = qr_in + rr * 8u;
+            if (j < k_len) {
+                uint row = (kb + j) & pc.ring_mask;
+                uint off = slot_base8 + row * kvw8 + kvh8 + qc_in;
+                sh_K[j * KV_STRIDE + qc_in] = K4[off];
+                sh_V[j * KV_STRIDE + qc_in] = V4[off];
+            } else {
+                sh_K[j * KV_STRIDE + qc_in] = uvec4(0u);
+                sh_V[j * KV_STRIDE + qc_in] = uvec4(0u);
+            }
+        }
+        barrier();
+
+        // Skip entire Bc=32 tile if outside this subgroup's causal or SWA window
+        bool sg_hit = sg_valid && (kb <= sg_max_pos) && (kb + k_len > sg_k_start);
+        if (sg_hit) {
+            // 2a. S0 = Q[16x128] * K[0..15]^T (8 WMMAs), S1 = Q[16x128] * K[16..31]^T (8 WMMAs)
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s1 =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            bool has_k1 = (k_len > 16u);
+            for (uint d = 0u; d < 8u; ++d) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> k0;
+                coopMatLoad(k0, sh_K, d * 2u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                s0 = coopMatMulAdd(q_mat[d], k0, s0);
+                if (has_k1) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> k1;
+                    coopMatLoad(k1, sh_K, 16u * KV_STRIDE + d * 2u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    s1 = coopMatMulAdd(q_mat[d], k1, s1);
+                }
+            }
+            coopMatStore(s0, sh_S[sg], 0u,  32u, gl_CooperativeMatrixLayoutRowMajor);
+            if (has_k1) {
+                coopMatStore(s1, sh_S[sg], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+            // 2b. Per-row rel_bias + mask + online softmax + f16 P packing (lane 0..31 = keys 0..31!)
+            uint kp = kb + lane;
+            uint r_lim = min(16u, n_tok - q_sg);
+            for (uint r = 0u; r < 16u; ++r) {
+                float p_val = 0.0;
+                float alpha = 1.0;
+                if (r < r_lim) {
+                    bool valid = (lane < k_len) && (kp >= q_start[r]) && (kp <= q_pos[r]);
+                    float sc = -3.4e38;
+                    if (valid) {
+                        sc = sh_S[sg][r * 32u + lane] * pc.kq_scale - sink_row[r];
+                        uint dist = q_pos[r] - kp;
+                        if (dist < pc.extent) {
+                            uint roff4 = ((q_sg + r) * nh + h) * 4u;
+                            uint boff4 = dist * 4u;
+                            sc += dot(r4[roff4],      rb4[boff4])
+                                + dot(r4[roff4 + 1u], rb4[boff4 + 1u])
+                                + dot(r4[roff4 + 2u], rb4[boff4 + 2u])
+                                + dot(r4[roff4 + 3u], rb4[boff4 + 3u]);
+                        }
+                    }
+                    float row_max = warp_max(sc);
+                    float m_new = max(m_row[r], row_max);
+                    alpha = exp(m_row[r] - m_new);
+                    p_val = valid ? exp(sc - m_new) : 0.0;
+                    float row_sum = warp_sum(p_val);
+                    l_row[r] = l_row[r] * alpha + row_sum;
+                    m_row[r] = m_new;
+                }
+                if (lane == 0u) { sh_alpha[sg][r] = alpha; }
+
+                // Pack 32 f32 p_val across the 32 lanes into 4 uvec4s (32 f16s) in sh_P[sg][r * 4 + 0..3]
+                float p1 = subgroupShuffleXor(p_val, 1u);
+                uint h01 = pack_f16x2_hw_rne(p_val, p1);
+                uint h23 = subgroupShuffleXor(h01, 2u);
+                uint h45 = subgroupShuffleXor(h01, 4u);
+                uint h67 = subgroupShuffleXor(h23, 4u);
+                if ((lane & 7u) == 0u) {
+                    sh_P[sg][r * 4u + (lane >> 3u)] = uvec4(h01, h23, h45, h67);
+                }
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+            // 2c. Rescale O accumulators in registers (RDNA 3 / 3.5 Wave32 row layout: row_half + 2*e)
+            for (uint e = 0u; e < 8u; ++e) {
+                float a = sh_alpha[sg][row_half + 2u * e];
+                o_mat[0][e] *= a; o_mat[1][e] *= a; o_mat[2][e] *= a; o_mat[3][e] *= a;
+                o_mat[4][e] *= a; o_mat[5][e] *= a; o_mat[6][e] *= a; o_mat[7][e] *= a;
+            }
+
+            // 2d. O += P[16x32] * V[32x128] (8 WMMAs for V[0..15] + 8 WMMAs for V[16..31])
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p0;
+            coopMatLoad(p0, sh_P[sg], 0u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint d = 0u; d < 8u; ++d) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> v0;
+                coopMatLoad(v0, sh_V, d * 2u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                o_mat[d] = coopMatMulAdd(p0, v0, o_mat[d]);
+            }
+            if (has_k1) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p1;
+                coopMatLoad(p1, sh_P[sg], 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                for (uint d = 0u; d < 8u; ++d) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> v1;
+                    coopMatLoad(v1, sh_V, 16u * KV_STRIDE + d * 2u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    o_mat[d] = coopMatMulAdd(p1, v1, o_mat[d]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // 3. Epilogue: normalize O / l, apply sigmoid(gate), and quantize 4 Q8 groups of 32 dims
+    if (!sg_valid) { return; }
+    if (lane < 16u) {
+        sh_l[sg][lane] = 1.0 / l_row[lane];
+    }
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    for (uint e = 0u; e < 8u; ++e) {
+        float inv_l = sh_l[sg][row_half + 2u * e];
+        o_mat[0][e] *= inv_l; o_mat[1][e] *= inv_l; o_mat[2][e] *= inv_l; o_mat[3][e] *= inv_l;
+        o_mat[4][e] *= inv_l; o_mat[5][e] *= inv_l; o_mat[6][e] *= inv_l; o_mat[7][e] *= inv_l;
+    }
+
+    uint r_lim = min(16u, n_tok - q_sg);
+    for (uint g = 0u; g < 4u; ++g) {
+        coopMatStore(o_mat[g * 2u],      sh_S[sg], 0u,  32u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(o_mat[g * 2u + 1u], sh_S[sg], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        for (uint r = 0u; r < r_lim; ++r) {
+            uint gh = (q_sg + r) * nh + h;
+            uint d = g * 32u + lane;
+            float val = sh_S[sg][r * 32u + lane];
+            if (pc.op == 1u) {
+                outv[gh * HD + d] = val;
+            } else {
+                val /= (1.0 + exp(-gate[gh * HD + d]));
+                float amax = warp_max(abs(val));
+                float sc = amax / 127.0;
+                float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                int q = clamp(int(round(val * inv)), -127, 127);
+                int q1 = subgroupShuffleXor(q, 1u);
+                int q2 = subgroupShuffleXor(q, 2u);
+                int q3 = subgroupShuffleXor(q1, 2u);
+                uint grp = gh * 4u + g;
+                if ((lane & 3u) == 0u) {
+                    uint packed = (uint(q) & 0xFFu)
+                                | ((uint(q1) & 0xFFu) << 8u)
+                                | ((uint(q2) & 0xFFu) << 16u)
+                                | ((uint(q3) & 0xFFu) << 24u);
+                    q8[grp * 8u + (lane >> 2u)] = int(packed);
+                }
+                if (lane == 0u) { sa[grp] = sc; }
+            }
+        }
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    }
+}

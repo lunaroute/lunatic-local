@@ -308,12 +308,155 @@ impl Drop for DeviceBuffer {
     }
 }
 
+/// Page-locked host buffer mapped into the CUDA device address space (`CU_MEMHOSTALLOC_DEVICEMAP`).
+/// Saves `0.86 GiB` VRAM on `embed.weight` while keeping a stable `CUdeviceptr` across CUDA Graphs.
+pub struct HostMappedBuffer {
+    host_ptr: *mut c_void,
+    dev_ptr: u64,
+    len: usize,
+    ctx: Context,
+}
+unsafe impl Send for HostMappedBuffer {}
+unsafe impl Sync for HostMappedBuffer {}
+
+impl HostMappedBuffer {
+    pub fn alloc_zeroed(ctx: &Context, len: usize) -> Result<Self> {
+        let alloc_len = len.max(256);
+        let _g = CtxGuard::push(ctx.raw())?;
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        let flags = sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE;
+        check(unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, flags) }, "cuMemHostAlloc")?;
+        unsafe {
+            std::ptr::write_bytes(host_ptr as *mut u8, 0, alloc_len);
+        }
+        let mut dev_ptr: sys::CUdeviceptr = 0;
+        if let Err(e) = check(
+            unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr, host_ptr, 0) },
+            "cuMemHostGetDevicePointer_v2",
+        ) {
+            let _ = unsafe { sys::cuMemFreeHost(host_ptr) };
+            return Err(e);
+        }
+        Ok(Self {
+            host_ptr,
+            dev_ptr,
+            len,
+            ctx: ctx.clone(),
+        })
+    }
+
+    pub fn from_bytes(ctx: &Context, src: &[u8]) -> Result<Self> {
+        let alloc_len = src.len().max(256);
+        let _g = CtxGuard::push(ctx.raw())?;
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        let flags = sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE;
+        check(unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, flags) }, "cuMemHostAlloc")?;
+        unsafe {
+            if !src.is_empty() {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), host_ptr as *mut u8, src.len());
+            }
+            if alloc_len > src.len() {
+                std::ptr::write_bytes((host_ptr as *mut u8).add(src.len()), 0, alloc_len - src.len());
+            }
+        }
+        let mut dev_ptr: sys::CUdeviceptr = 0;
+        if let Err(e) = check(
+            unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr, host_ptr, 0) },
+            "cuMemHostGetDevicePointer_v2",
+        ) {
+            let _ = unsafe { sys::cuMemFreeHost(host_ptr) };
+            return Err(e);
+        }
+        Ok(Self {
+            host_ptr,
+            dev_ptr,
+            len: src.len(),
+            ctx: ctx.clone(),
+        })
+    }
+
+    pub fn ptr(&self) -> u64 {
+        self.dev_ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for HostMappedBuffer {
+    fn drop(&mut self) {
+        if !self.host_ptr.is_null() {
+            if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+                let _ = unsafe { sys::cuMemFreeHost(self.host_ptr) };
+            }
+        }
+    }
+}
+
+/// Device-accessible weight buffer backed either by pinned host RAM (`HostMapped`) or GPU VRAM (`Device`).
+pub enum MemBuffer {
+    Device(DeviceBuffer),
+    HostMapped(HostMappedBuffer),
+}
+
+impl MemBuffer {
+    /// Attempts `CU_MEMHOSTALLOC_DEVICEMAP` pinned allocation first (unless `INK_DEVICE_EMBED=1`),
+    /// falling back cleanly to `DeviceBuffer` if `RLIMIT_MEMLOCK` is restricted (e.g. unprivileged Docker).
+    pub fn upload_host_mapped_or_device(ctx: &Context, bytes: &[u8]) -> Result<Self> {
+        if !crate::runner::env_flag("INK_DEVICE_EMBED") {
+            if let Ok(hm) = HostMappedBuffer::from_bytes(ctx, bytes) {
+                return Ok(Self::HostMapped(hm));
+            }
+        }
+        let b = DeviceBuffer::alloc(ctx, bytes.len().max(16))?;
+        if !bytes.is_empty() {
+            b.write(0, bytes)?;
+        }
+        Ok(Self::Device(b))
+    }
+
+    pub fn ptr(&self) -> u64 {
+        match self {
+            Self::Device(b) => b.ptr(),
+            Self::HostMapped(b) => b.ptr(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Device(b) => b.len(),
+            Self::HostMapped(b) => b.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_host_mapped(&self) -> bool {
+        matches!(self, Self::HostMapped(_))
+    }
+}
+
 pub fn copy_dtod_async(dst: u64, src: u64, bytes: usize, stream: &Stream) -> Result<()> {
     if bytes == 0 || dst == src {
         return Ok(());
     }
     let _g = CtxGuard::push(stream.context().raw())?;
     check(unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, stream.raw()) }, "cuMemcpyDtoDAsync_v2")
+}
+
+pub fn copy_uva_async(dst: u64, src: u64, bytes: usize, stream: &Stream) -> Result<()> {
+    if bytes == 0 || dst == src {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    check(unsafe { sys::cuMemcpyAsync(dst, src, bytes, stream.raw()) }, "cuMemcpyAsync")
 }
 
 struct ModInner {
@@ -392,6 +535,60 @@ impl Function {
             },
             "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES",
         )
+    }
+
+    pub fn max_active_blocks_per_sm(&self, block_size: u32, dyn_smem: usize) -> Result<u32> {
+        let _g = CtxGuard::push(self._mod.ctx.raw())?;
+        let mut n = 0i32;
+        check(
+            unsafe {
+                sys::cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &mut n,
+                    self.raw,
+                    block_size as i32,
+                    dyn_smem,
+                )
+            },
+            "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+        )?;
+        Ok(n.max(1) as u32)
+    }
+}
+
+pub struct Event {
+    raw: sys::CUevent,
+    ctx: Context,
+}
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
+impl Event {
+    pub fn new_disable_timing(ctx: &Context) -> Result<Self> {
+        let _g = CtxGuard::push(ctx.raw())?;
+        let mut raw: sys::CUevent = std::ptr::null_mut();
+        check(
+            unsafe { sys::cuEventCreate(&mut raw, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) },
+            "cuEventCreate",
+        )?;
+        Ok(Self { raw, ctx: ctx.clone() })
+    }
+
+    pub fn record(&self, stream: &Stream) -> Result<()> {
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuEventRecord(self.raw, stream.raw()) }, "cuEventRecord")
+    }
+
+    pub fn wait_on(&self, stream: &Stream) -> Result<()> {
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuStreamWaitEvent(stream.raw(), self.raw, 0) }, "cuStreamWaitEvent")
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+            let _ = unsafe { sys::cuEventDestroy_v2(self.raw) };
+        }
     }
 }
 
@@ -485,6 +682,9 @@ impl Kernels {
                 if sm.has_clusters() {
                     let _ = f.allow_nonportable_cluster();
                 }
+                if name.starts_with("ink2_rows_gemm_nt") || name.starts_with("ink2_rows_gemv_") {
+                    let _ = f.set_max_dyn_smem(98_304).or_else(|_| f.set_max_dyn_smem(65_536));
+                }
                 funcs.insert(name, f);
             }
             modules.push(m);
@@ -498,6 +698,13 @@ impl Kernels {
 
     pub fn function(&self, name: &str) -> Result<&Function> {
         self.funcs.get(name).ok_or_else(|| anyhow!("missing CUDA kernel {name}"))
+    }
+
+    /// Returns a hardware-guaranteed co-resident CTA count (`sm_count * min(max_active_blocks, cap_per_sm)`).
+    pub fn persistent_cta_grid(&self, name: &str, block_size: u32, cap_per_sm: u32) -> Result<u32> {
+        let sms = self.ctx.device().sm_count()?.max(1) as u32;
+        let max_b = self.function(name)?.max_active_blocks_per_sm(block_size, 0)?;
+        Ok((sms * max_b.min(cap_per_sm.max(1))).max(1))
     }
 
     /// # Safety

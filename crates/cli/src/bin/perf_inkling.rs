@@ -54,10 +54,7 @@ fn run_cuda(
     let t0 = std::time::Instant::now();
     let mut opts = cuda::CudaOpts::fast(!no_draft);
     if bf16 {
-        opts.fp8_dense_in = false;
-        opts.fp8_unembed = false;
-        opts.fp8_mtp = false;
-        opts.fp8_prefill_attn_auto = false;
+        opts.disable_fp8_weights();
     }
     if kv_bf16 {
         opts.kv_fp8 = false;
@@ -435,6 +432,9 @@ fn main() -> Result<()> {
     let pp_len = flag_u32("--pp", 0) as usize;
     let niah_len = flag_u32("--niah", 0) as usize;
     let verify_parity = args.iter().any(|a| a == "--verify-parity");
+    if let Some(sm) = flag_str("--spec-margin") {
+        std::env::set_var("INK_SPEC_MARGIN", sm);
+    }
 
     if model.is_dir() {
         #[cfg(feature = "cuda")]
@@ -462,6 +462,7 @@ fn main() -> Result<()> {
 
         let n_draft = if no_draft { 0 } else { flag_u32("--n-draft", 3) as usize };
         let draft_path = if no_draft { None } else { flag_str("--draft") };
+        let ctx = flag_u32("--ctx", 2048);
         let batch_m = flag_u32("--batch-m", if draft_path.is_some() { (n_draft + 1) as u32 } else { 4 }) as usize;
         let do_prof = args.iter().any(|a| a == "--profile");
 
@@ -471,7 +472,7 @@ fn main() -> Result<()> {
         let gpu = vk::Gpu::new()?;
 
         let t0 = std::time::Instant::now();
-        let mut graph = InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, 2048, batch_m)?;
+        let mut graph = InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, ctx, batch_m)?;
         if std::env::var_os("INK_FULL_BAR").is_some() {
             graph.elide_barriers = false;
         }
@@ -536,17 +537,23 @@ fn main() -> Result<()> {
             if let Some(dp) = draft_path {
                 let g_dft = Gguf::open(Path::new(&dp))?;
                 let dcfg = DsparkConfig::from_gguf(&g_dft)?;
-                let mut dspark = DsparkGpu::new(&g_dft, &dcfg, &graph, &gpu, 2048, n_draft)?;
+                let mut dspark = DsparkGpu::new(&g_dft, &dcfg, &graph, &gpu, ctx, n_draft)?;
                 graph.reset_state(&gpu)?;
                 dspark.reset(&gpu)?;
                 let (spec_cont, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &ids, 32, &mut |_| true)?;
+                let common = spec_cont.iter().zip(&plain_cont).take_while(|(a, b)| a == b).count();
                 println!(
-                    "post-{n} DSpark continuation match: {} (accept {}/{} = {:.1}%)",
+                    "post-{n} DSpark continuation match: {} (common={common}/32, accept {}/{} = {:.1}%, prefill {:.1} tok/s)",
                     spec_cont == plain_cont,
                     stats.accepted,
                     stats.drafted,
                     if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 },
+                    n as f64 / stats.prefill_secs.max(1e-6),
                 );
+                if spec_cont != plain_cont {
+                    println!("  plain: {:?}", tok.decode(&plain_cont)?);
+                    println!("  spec : {:?}", tok.decode(&spec_cont)?);
+                }
             }
             return Ok(());
         }
@@ -554,7 +561,7 @@ fn main() -> Result<()> {
         if let Some(dp) = draft_path {
             let g_dft = Gguf::open(Path::new(&dp))?;
             let dcfg = DsparkConfig::from_gguf(&g_dft)?;
-            let mut dspark = DsparkGpu::new(&g_dft, &dcfg, &graph, &gpu, 2048, n_draft)?;
+            let mut dspark = DsparkGpu::new(&g_dft, &dcfg, &graph, &gpu, ctx, n_draft)?;
             println!(
                 "InklingGpu + DsparkGpu built in {:?} (n_draft={n_draft}, batch_m={batch_m}, {:.2} GiB GPU)",
                 t0.elapsed(),
@@ -609,26 +616,22 @@ fn main() -> Result<()> {
         if pp_len > 0 {
             let prompt: Vec<u32> = (0..pp_len).map(|i| 371 + (i as u32 % 100)).collect();
             graph.reset_state(&gpu)?;
-            let _ = graph.step_batch(&gpu, &prompt[..batch_m], 0)?;
+            let _ = graph.prefill(&gpu, &prompt[..pp_len.min(64)], 0, false)?;
             graph.reset_state(&gpu)?;
             let t_pp = std::time::Instant::now();
-            let mut pos = 0usize;
-            while pos + batch_m <= pp_len {
-                let _ = graph.step_batch(&gpu, &prompt[pos..pos + batch_m], pos as u32)?;
-                graph.commit_conv(&gpu, batch_m)?;
-                pos += batch_m;
-            }
-            while pos < pp_len {
-                let _ = graph.step(&gpu, &g, prompt[pos], pos as u32)?;
-                pos += 1;
-            }
+            let (_, gpu_secs) = graph.prefill(&gpu, &prompt, 0, true)?;
             let secs = t_pp.elapsed().as_secs_f64();
             println!(
-                "lunatic-local prefill (pp{pp_len}, batch_m={batch_m}): {:.2} tok/s ({:.2} ms/tok, {:.1} ms total)",
+                "lunatic-local prefill (pp{pp_len}, tiled GEMM): {:.2} tok/s ({:.2} ms/tok, {:.1} ms wall / {:.1} ms gpu)",
                 pp_len as f64 / secs,
                 1000.0 * secs / pp_len as f64,
-                secs * 1000.0
+                secs * 1000.0,
+                gpu_secs * 1000.0
             );
+            if do_prof {
+                graph.reset_state(&gpu)?;
+                graph.profile_prefill(&gpu, &prompt)?;
+            }
             return Ok(());
         }
 

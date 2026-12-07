@@ -15,7 +15,7 @@
 // halves and no shift/pack sequence is needed.
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256) in;
 
@@ -124,7 +124,11 @@ void main() {
     }
 
     for (uint m2 = 0u; m2 < M; ++m2) {
-        acc[m2] = subgroupAdd(acc[m2]);
+        acc[m2] += subgroupShuffleXor(acc[m2], 16u);
+        acc[m2] += subgroupShuffleXor(acc[m2], 8u);
+        acc[m2] += subgroupShuffleXor(acc[m2], 4u);
+        acc[m2] += subgroupShuffleXor(acc[m2], 2u);
+        acc[m2] += subgroupShuffleXor(acc[m2], 1u);
     }
     if (lane == 0u) {
         for (uint m2 = 0u; m2 < M; ++m2) {

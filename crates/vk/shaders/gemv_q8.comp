@@ -1,5 +1,8 @@
 #version 450
-// Q8_0 decode GEMV via dp4a with ivec2 64-bit loads and explicit scalar accumulators.
+// Q8_0 decode/verify GEMV via dp4a (64-bit ivec2 weight/act loads, explicit scalar accumulators).
+// Sidecar Q8 layout:
+//   codes  : n_blocks * 32 B per row (4 ivec2s per 32-weight block)
+//   params : n_blocks * 2 B per row (f16 scale per block, 2 per u32)
 // Spec consts:
 //   M (id=0): batch size (1..=4 scalar fast path; >4 array fallback)
 //   ONE_ROW (id=1): 0 = 8 rows/WG (1 warp/row, dispatch ceil(n_rows/8))
@@ -30,8 +33,8 @@ shared float sm2[8];
 shared float sm3[8];
 
 float h16_idx(uint idx) {
-    uint w = p.params[idx >> 1u];
-    return unpackHalf2x16(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u)).x;
+    vec2 hp = unpackHalf2x16(p.params[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? hp.x : hp.y;
 }
 
 float warp_sum(float v) {

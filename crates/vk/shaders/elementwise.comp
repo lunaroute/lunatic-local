@@ -233,6 +233,7 @@ void main() {
         float scale = 1.0 / sqrt(red[0] / float(pc.n) + pc.p0);
         // a1 = O offset (eh_proj concat: e_norm at 0, h_norm at n)
         for (uint i = t; i < pc.n; i += 256u) { O[pc.a1 + i] = A[pc.a2 + i] * scale * W[i]; }
+        memoryBarrierBuffer();
         barrier();
         QPASS(O, B, V, pc.a1, pc.a0, pc.n)
     } else if (pc.op == QUANT) {
@@ -271,16 +272,19 @@ void main() {
             float scale = 1.0 / sqrt(red[0] / float(hd) + pc.p0);
             A[g * hd + t] = A[g * hd + t] * scale * W[t] * silu(B[g * hd + t]);
         }
+        memoryBarrierBuffer();
         barrier();
         QPASS(A, O, V, g * hd, pc.a2, hd)
     } else if (pc.op == SILU_MUL_QUANT) {
         // SILU_MUL (A in place) then in-dispatch QUANT: O = q8, V = sa.
         if (gt < pc.n) { A[gt] = silu(A[gt]) * B[gt]; }
+        memoryBarrierBuffer();
         barrier();
         QPASS(A, O, V, g * 256u, pc.a0, 256u)
     } else if (pc.op == SIGMUL_QUANT) {
         // SIGMUL (A in place) then in-dispatch QUANT: O = q8, V = sa.
         if (gt < pc.n) { A[gt] = A[gt] * sigmoid(B[pc.a2 + gt]); }
+        memoryBarrierBuffer();
         barrier();
         QPASS(A, O, V, g * 256u, pc.a0, 256u)
     } else if (pc.op == CONV) {

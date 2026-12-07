@@ -634,6 +634,7 @@ pub struct Ink2W8A16GemmArgs {
     pub w_codes: DPtr,      // const u8* [n, k] (e4m3)
     pub w_scales: DPtr,     // const f32* [n]
     pub out: DPtr,          // bf16* (mode 0) or f32* (mode 1, 2) [m, n]
+    pub scratch: DPtr,      // optional split-K partials + self-resetting arrival counters
     pub m: i32,
     pub n: i32,
     pub k: i32,
@@ -832,7 +833,42 @@ impl_kargs!(
     Ink2W8A16GemmArgs,
     Ink2Fp8TcGemmArgs,
     Ink2VocabRedArgs,
+    Ink2SpecAcceptArgs,
+    Ink2ShortlistGatherArgs,
+    Ink2RowsGemmArgs,
+    Ink2LoopBankPassArgs,
+    Ink2CtrlClusterFp8Args,
+    Ink2PrefetchL2Args,
 );
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2SpecAcceptArgs {
+    pub round_io: DPtr,
+    pub bs: i32,
+    pub width: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2ShortlistGatherArgs {
+    pub pairs: DPtr,
+    pub sl_ids: DPtr,
+    pub src_u_codes: DPtr,
+    pub src_u_scales: DPtr,
+    pub dst_u_codes: DPtr,
+    pub dst_u_scales: DPtr,
+    pub src_f_codes: DPtr,
+    pub src_f_scales: DPtr,
+    pub src_f_bias: DPtr,
+    pub dst_f_codes: DPtr,
+    pub dst_f_scales: DPtr,
+    pub dst_f_bias: DPtr,
+    pub count: i32,
+    pub hidden: i32,
+    pub rank: i32,
+    pub vocab_size: i32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -850,3 +886,82 @@ pub struct Ink2Fp8TcGemmArgs {
     pub unpadded_n: i32,
 }
 const _: () = assert!(std::mem::size_of::<Ink2Fp8TcGemmArgs>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2RowsGemmSeg {
+    pub w_codes: DPtr,
+    pub w_scales: DPtr,
+    pub x_bf16: DPtr,
+    pub out: DPtr,
+    pub n: i32,
+    pub tile_end: i32,
+    pub flags: i32, // bit0 = is_mxfp8, bit1 = is_bf16_w, bit2 = evict_first
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Ink2RowsGemmSeg>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2RowsGemmArgs {
+    pub seg: [Ink2RowsGemmSeg; 3],
+    pub argmax_idxs: DPtr,
+    pub seg_count: i32,
+    pub m: i32,
+    pub k: i32,
+    pub mode: i32, // 0 = bf16, 1 = f32, 2 = softcap f32, 3 = tile argmax
+    pub softcap: f32,
+    pub unpadded_n: i32,
+}
+const _: () = assert!(std::mem::size_of::<Ink2RowsGemmArgs>() == 176);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2LoopBankPassArgs {
+    pub bank_sources: [DPtr; 4],
+    pub all_queries: DPtr,
+    pub msg_f32_out: DPtr,
+    pub msg_norm_out: DPtr,
+    pub num_bank_sources: i32,
+    pub num_msgs: i32,
+    pub tokens: i32,
+    pub hidden: i32,
+    pub ares_eps: f32,
+    pub ctrl_eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Ink2LoopBankPassArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2CtrlClusterFp8Args {
+    pub dests: [DPtr; 3],
+    pub dest_norms: [DPtr; 3],
+    pub msgs: [DPtr; 3],
+    pub msg_norms: [DPtr; 3],
+    pub down_codes: [DPtr; 3],
+    pub down_scales: [DPtr; 3],
+    pub gf_codes: [DPtr; 3],
+    pub gf_scales: [DPtr; 3],
+    pub norm_ws: [DPtr; 3],
+    pub norm_outs: [DPtr; 3],
+    pub scratch_hs: DPtr,
+    pub ctrl_outs: DPtr,
+    pub ctrs: DPtr,
+    pub dest_norm_stride: i32,
+    pub msg_norm_stride: i32,
+    pub tokens: i32,
+    pub hidden: i32,
+    pub rank: i32,
+    pub n_mods: i32,
+    pub norm_eps: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Ink2CtrlClusterFp8Args>() == 296);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2PrefetchL2Args {
+    pub ptrs: [DPtr; 4],
+    pub sizes: [u32; 4],
+}
+const _: () = assert!(std::mem::size_of::<Ink2PrefetchL2Args>() == 48);

@@ -18,6 +18,7 @@ layout(binding = 4) readonly buffer Rb { float rel_bias[]; };
 layout(binding = 5) readonly buffer Sk { float sinks[]; };
 layout(binding = 6) writeonly buffer Ou { float outv[]; };
 layout(binding = 7) readonly buffer Fr { uint pos; float tau; } frame;
+layout(binding = 7) readonly buffer Fru { uint fu[]; };
 layout(binding = 8) readonly buffer Gt { float gate[]; };
 layout(binding = 9) writeonly buffer Q8 { int q8[]; };
 layout(binding = 10) writeonly buffer Sa { float sa[]; };
@@ -43,6 +44,31 @@ shared float sh_r[N_REL];
 shared float sh_m[8];
 shared float sh_l[8];
 shared float sh_o[8][HD];
+
+// Exact IEEE-754 f32 -> f16 Round-to-Nearest-Even (avoids AMD RADV v_cvt_pkrtz RTZ bias).
+uint f32_to_f16_rne(float x) {
+    uint b = floatBitsToUint(x);
+    uint sign = (b >> 16u) & 0x8000u;
+    uint mag = b & 0x7FFFFFFFu;
+    if (mag >= 0x47800000u) {
+        return sign | ((mag > 0x7F800000u) ? 0x7E00u : 0x7C00u);
+    }
+    if (mag < 0x38800000u) {
+        int shift = 126 - int(mag >> 23u);
+        if (shift > 24) { return sign; }
+        uint mant = (mag & 0x007FFFFFu) | 0x00800000u;
+        uint half_ulp = 1u << (shift - 1);
+        uint rem = mant & ((1u << shift) - 1u);
+        uint res = mant >> shift;
+        if (rem > half_ulp || (rem == half_ulp && (res & 1u) != 0u)) { res += 1u; }
+        return sign | res;
+    }
+    return sign | (((mag - 0x38000000u) + 0x0FFFu + ((mag >> 13u) & 1u)) >> 13u);
+}
+
+uint pack_f16x2_rne(float a, float b) {
+    return f32_to_f16_rne(a) | (f32_to_f16_rne(b) << 16u);
+}
 
 float warp_sum(float v) {
     v += subgroupShuffleXor(v, 16u);
@@ -73,8 +99,8 @@ void main() {
         if (i < kvw2) {
             uint row = cur_pos & pc.ring_mask;
             uint dst = pc.slot_base + row * kvw2 + i;
-            K[dst] = packHalf2x16(vec2(q_or_k[2u * i], q_or_k[2u * i + 1u]));
-            V[dst] = packHalf2x16(vec2(r_or_v[2u * i], r_or_v[2u * i + 1u]));
+            K[dst] = pack_f16x2_rne(q_or_k[2u * i], q_or_k[2u * i + 1u]);
+            V[dst] = pack_f16x2_rne(r_or_v[2u * i], r_or_v[2u * i + 1u]);
         }
         return;
     }
@@ -83,10 +109,17 @@ void main() {
     uint tok_m = gl_WorkGroupID.y;
     uint nh = gl_NumWorkGroups.x;
     uint gh = tok_m * nh + h;
-    cur_pos += tok_m;
+    uint slot_base_eff = pc.slot_base;
+    if ((pc.use_frame & 2u) != 0u) {
+        cur_pos = fu[2048u + tok_m];
+        uint seq_id = fu[4096u + tok_m];
+        slot_base_eff += seq_id * (pc.pos << 16u);
+    } else {
+        cur_pos += tok_m;
+    }
     uint kvh = h / pc.gqa_rep;
     uint kvw4 = kvw2 >> 1u;             // uvec2s per KV row (256 for n_kv=8, HD=128)
-    uint slot_base4 = pc.slot_base >> 1u;
+    uint slot_base4 = slot_base_eff >> 1u;
     uint kvh4 = kvh * 32u;              // 32 uvec2s = 128 f16s per KV head
     uint lane = t & 31u;
     uint warp = t >> 5u;

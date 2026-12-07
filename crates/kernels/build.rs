@@ -9,8 +9,10 @@ fn main() {
     // compiles only its harness shaders (bw_read, probe).
     let owned = [
         "gemv", "gemv_l4t", "gemv_iq3", "elementwise", "deltarule", "attn", "gemv_kq",
-        "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_attn", "ink_kv_prep",
-        "dspark_ops", "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
+        "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_attn", "ink_attn_prefill",
+        "ink_attn_prefill_wmma", "ink_kv_prep", "dspark_ops", "gemm_f32", "gemm_q8", "gemm_q8_wmma",
+        "gemm_kq", "gemm_kq_wmma", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_wmma",
+        "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
         "qwen4_gdn_chunk", "qwen4_qsa_fa", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
         "flint_ops", "flint_attn",
     ];

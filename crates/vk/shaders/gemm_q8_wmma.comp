@@ -1,0 +1,215 @@
+#version 450
+// Hardware INT8 WMMA (VK_KHR_cooperative_matrix 16x16x16 s8xs8->s32, AMD RDNA 3 / 3.5 Wave32)
+// tiled GEMM for Q8_0 dense weights during chunked prefill.
+// Tile: BN=64 rows x BM=64 tokens, BK=64 (2 Q8_0 blocks = 4 WMMA K-steps per barrier).
+// 128 threads (4 Wave32 subgroups in 2x2 grid), 10.8 KB LDS (6 WGs/CU!) + L2 GRP=4 swizzle.
+// Dispatch: (ceil(n_rows / 64), ceil(n_tok / 64), 1), local_size_x = 128, required_subgroup_size = 32.
+// Bindings: 0 codes (ivec4), 1 params, 2 int8 acts (ivec4), 3 act scales, 4 out [T][n_rows].
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer Cd4 { ivec4 codes4[]; } c4;
+layout(binding = 1) readonly buffer Pr  { uint params[]; } p;
+layout(binding = 2) readonly buffer A4  { ivec4 a4[]; } act4;
+layout(binding = 3) readonly buffer S   { float s[]; } asc;
+layout(binding = 4) writeonly buffer O  { float outv[]; } o;
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint n_blocks; // k / 32
+    uint n_tok;    // T
+    uint pad;
+} pc;
+
+const uint QPITCH = 5u; // 4 ivec4 (64 int8s) + 1 ivec4 pad
+const int  ACC_BIAS_BITS = 0x4B400000;
+const float ACC_BIAS_F   = 12582912.0;
+
+shared ivec4 sh_w[64u * QPITCH]; // 5.1 KB
+shared ivec4 sh_a[64u * QPITCH]; // 5.1 KB
+shared float sh_dw[2u][64u];     // 0.5 KB
+shared float sh_sa[2u][64u];     // 0.5 KB
+shared float sh_c[32u][65u];     // 8.3 KB (bank-conflict-free coalesced C transpose!)
+
+float h16_idx(uint idx) {
+    uint w = p.params[idx >> 1u];
+    return unpackHalf2x16(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u)).x;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;              // 0..3 (Wave32)
+    uint lane = gl_SubgroupInvocationID;  // 0..31
+    uint sn = sg & 1u;                    // 0..1 -> 32 rows (2x16)
+    uint sm = sg >> 1u;                   // 0..1 -> 32 tokens (2x16)
+
+    uint elem_col = lane & 15u;
+    uint row_half = lane >> 4u;
+
+    // L2-friendly workgroup swizzle: GRP=4 row-tiles (256 rows = 590 KB) across ALL token tiles!
+    uint gx = gl_NumWorkGroups.x;
+    uint gy = gl_NumWorkGroups.y;
+    uint lin = gl_WorkGroupID.y * gx + gl_WorkGroupID.x;
+    const uint GRP = 4u;
+    uint tiles_per_grp = GRP * gy;
+    uint gid = lin / tiles_per_grp;
+    uint first_r = gid * GRP;
+    uint gsz = min(gx - first_r, GRP);
+    uint in_g = lin - gid * tiles_per_grp;
+    uint row0 = (first_r + (in_g % gsz)) * 64u;
+    uint tok0 = (in_g / gsz) * 64u;
+
+    uint nb = pc.n_blocks;
+    uint n_rows = pc.n_rows;
+    uint n_tok = pc.n_tok;
+
+    uint lr = t >> 1u; // 0..63
+    uint lh = t & 1u;  // 0..1
+    uint r_load = row0 + lr;
+    uint m_load = tok0 + lr;
+    bool r_valid = (r_load < n_rows);
+    bool m_valid = (m_load < n_tok);
+
+    float s00[8], s01[8], s10[8], s11[8];
+    for (uint e = 0u; e < 8u; ++e) {
+        s00[e] = 0.0; s01[e] = 0.0; s10[e] = 0.0; s11[e] = 0.0;
+    }
+
+    uint w_r0 = sn * 32u;
+    uint w_r1 = w_r0 + 16u;
+    uint a_c0 = sm * 32u;
+    uint a_c1 = a_c0 + 16u;
+
+    ivec4 pw0 = ivec4(0), pw1 = ivec4(0), pa0 = ivec4(0), pa1 = ivec4(0);
+    float dw0 = 0.0, dw1 = 0.0, sa0 = 0.0, sa1 = 0.0;
+    if (nb > 0u) {
+        if (r_valid) {
+            pw0 = c4.codes4[(r_load * nb + 0u) * 2u + lh];
+            if (lh == 0u) { dw0 = h16_idx(r_load * nb + 0u); }
+        }
+        if (m_valid) {
+            pa0 = act4.a4[(m_load * nb + 0u) * 2u + lh];
+            if (lh == 0u) { sa0 = asc.s[m_load * nb + 0u]; }
+        }
+        if (nb > 1u) {
+            if (r_valid) {
+                pw1 = c4.codes4[(r_load * nb + 1u) * 2u + lh];
+                if (lh == 0u) { dw1 = h16_idx(r_load * nb + 1u); }
+            }
+            if (m_valid) {
+                pa1 = act4.a4[(m_load * nb + 1u) * 2u + lh];
+                if (lh == 0u) { sa1 = asc.s[m_load * nb + 1u]; }
+            }
+        }
+    }
+
+    for (uint blk = 0u; blk < nb; blk += 2u) {
+        sh_w[lr * QPITCH + lh]      = pw0;
+        sh_w[lr * QPITCH + 2u + lh] = pw1;
+        sh_a[lr * QPITCH + lh]      = pa0;
+        sh_a[lr * QPITCH + 2u + lh] = pa1;
+        if (lh == 0u) {
+            sh_dw[0][lr] = dw0; sh_dw[1][lr] = dw1;
+            sh_sa[0][lr] = sa0; sh_sa[1][lr] = sa1;
+        }
+        barrier();
+
+        uint nblk = blk + 2u;
+        if (nblk < nb) {
+            if (r_valid) {
+                pw0 = c4.codes4[(r_load * nb + nblk) * 2u + lh];
+                if (lh == 0u) { dw0 = h16_idx(r_load * nb + nblk); }
+            }
+            if (m_valid) {
+                pa0 = act4.a4[(m_load * nb + nblk) * 2u + lh];
+                if (lh == 0u) { sa0 = asc.s[m_load * nb + nblk]; }
+            }
+            if (nblk + 1u < nb) {
+                if (r_valid) {
+                    pw1 = c4.codes4[(r_load * nb + nblk + 1u) * 2u + lh];
+                    if (lh == 0u) { dw1 = h16_idx(r_load * nb + nblk + 1u); }
+                }
+                if (m_valid) {
+                    pa1 = act4.a4[(m_load * nb + nblk + 1u) * 2u + lh];
+                    if (lh == 0u) { sa1 = asc.s[m_load * nb + nblk + 1u]; }
+                }
+            } else {
+                pw1 = ivec4(0); pa1 = ivec4(0); dw1 = 0.0; sa1 = 0.0;
+            }
+        }
+
+        for (uint hb = 0u; hb < 2u; ++hb) {
+            uint kb = hb * 2u;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0_0, a0_1, a1_0, a1_1;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0_0, b0_1, b1_0, b1_1;
+            coopMatLoad(a0_0, sh_w, w_r0 * QPITCH + kb,      QPITCH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a0_1, sh_w, w_r0 * QPITCH + kb + 1u, QPITCH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1_0, sh_w, w_r1 * QPITCH + kb,      QPITCH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1_1, sh_w, w_r1 * QPITCH + kb + 1u, QPITCH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0_0, sh_a, a_c0 * QPITCH + kb,      QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b0_1, sh_a, a_c0 * QPITCH + kb + 1u, QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1_0, sh_a, a_c1 * QPITCH + kb,      QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1_1, sh_a, a_c1 * QPITCH + kb + 1u, QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 =
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(ACC_BIAS_BITS);
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 =
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(ACC_BIAS_BITS);
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c10 =
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(ACC_BIAS_BITS);
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c11 =
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(ACC_BIAS_BITS);
+
+            c00 = coopMatMulAdd(a0_0, b0_0, c00); c00 = coopMatMulAdd(a0_1, b0_1, c00);
+            c01 = coopMatMulAdd(a0_0, b1_0, c01); c01 = coopMatMulAdd(a0_1, b1_1, c01);
+            c10 = coopMatMulAdd(a1_0, b0_0, c10); c10 = coopMatMulAdd(a1_1, b0_1, c10);
+            c11 = coopMatMulAdd(a1_0, b1_0, c11); c11 = coopMatMulAdd(a1_1, b1_1, c11);
+
+            float sb0 = sh_sa[hb][a_c0 + elem_col];
+            float sb1 = sh_sa[hb][a_c1 + elem_col];
+            for (uint e = 0u; e < 8u; ++e) {
+                uint er = row_half + 2u * e;
+                float da0 = sh_dw[hb][w_r0 + er];
+                float nb0 = -ACC_BIAS_F * da0;
+                float da1 = sh_dw[hb][w_r1 + er];
+                float nb1 = -ACC_BIAS_F * da1;
+                s00[e] = fma(fma(intBitsToFloat(c00[e]), da0, nb0), sb0, s00[e]);
+                s01[e] = fma(fma(intBitsToFloat(c01[e]), da0, nb0), sb1, s01[e]);
+                s10[e] = fma(fma(intBitsToFloat(c10[e]), da1, nb1), sb0, s10[e]);
+                s11[e] = fma(fma(intBitsToFloat(c11[e]), da1, nb1), sb1, s11[e]);
+            }
+        }
+        barrier();
+    }
+
+    // Coalesced LDS transpose epilogue: 64 consecutive threads write 64 consecutive floats (256 B = 4 cache lines)!
+    uint r_out = t & 63u;
+    uint m_lane = t >> 6u; // 0..1 (128 threads = 2 token rows per step)
+    bool r_out_ok = (row0 + r_out < n_rows);
+    for (uint sp = 0u; sp < 2u; ++sp) {
+        uint tok_base = tok0 + sp * 32u;
+        if (tok_base >= n_tok) { break; }
+        if (sm == sp) {
+            for (uint e = 0u; e < 8u; ++e) {
+                uint er = row_half + 2u * e;
+                sh_c[elem_col][w_r0 + er]       = s00[e];
+                sh_c[elem_col][w_r1 + er]       = s10[e];
+                sh_c[16u + elem_col][w_r0 + er] = s01[e];
+                sh_c[16u + elem_col][w_r1 + er] = s11[e];
+            }
+        }
+        barrier();
+        uint m_lim = min(32u, n_tok - tok_base);
+        if (r_out_ok) {
+            for (uint m = m_lane; m < m_lim; m += 2u) {
+                o.outv[(tok_base + m) * n_rows + row0 + r_out] = sh_c[m][r_out];
+            }
+        }
+        barrier();
+    }
+}

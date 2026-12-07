@@ -569,26 +569,3 @@ pub fn pipe_q4_qsa_kv(
         &[(0, spec_op), (1, batch_m), (2, kv_q8 as u32)],
     )
 }
-
-/// Expert-indexed dp4a GEMV (`gemv_id_misc.comp`) with optional `M > 1` static-grid deduplication.
-#[allow(clippy::too_many_arguments)]
-pub fn pipe_id_misc_m(
-    gpu: &Gpu,
-    fmt: u32,
-    m: u32,
-    codes: &Buf,
-    params: &Buf,
-    q8: &Buf,
-    sa: &Buf,
-    ids_or_dedup: &Buf,
-    r_weight: &Buf,
-    out: &Buf,
-) -> Result<Pipe> {
-    gpu.new_pipe(
-        crate::inkling::GEMV_ID_MISC_SPV,
-        &[codes, params, q8, sa, ids_or_dedup, r_weight, out],
-        20,
-        256,
-        &[(0, fmt), (1, m)],
-    )
-}

@@ -176,3 +176,95 @@ fn inkling_gpu_batch_matches_sequential_and_rollback() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs Inkling-2-Mini GGUF, sidecar, and GPU"]
+fn inkling_gpu_prefill_matches_sequential_exact() {
+    let model = Path::new("../../models/Inkling-2-Mini-UD-IQ4_XS.gguf");
+    let g = Gguf::open(model).unwrap();
+    let cfg = InklingConfig::from_gguf(&g).unwrap();
+    let sc = sidecar::Sidecar::open(&model.with_extension("qsc")).unwrap();
+    let gpu = vk::Gpu::new().unwrap();
+    let graph = InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, 2048, 4).unwrap();
+    let fixtures: Vec<Fixture> =
+        serde_json::from_str(include_str!("fixtures/inkling_llama_parity.json")).unwrap();
+
+    // 1. All 3 fixtures: chunked GEMM prefill + sequential decode matches golden (23-24/24; any diff must be < 0.1 logit tie!)
+    for fx in &fixtures {
+        graph.reset_state(&gpu).unwrap();
+        let (first_tok, _) = graph.prefill(&gpu, &fx.prompt_tokens, 0, true).unwrap();
+        let mut got = Vec::new();
+        let mut next = first_tok.unwrap();
+        let mut pos = fx.prompt_tokens.len() as u32;
+        for step_i in 0..fx.generated.len() {
+            got.push(next);
+            if next != fx.generated[step_i] {
+                let ls = graph.read_softcapped_logits(&gpu).unwrap();
+                let gap = (ls[next as usize] - ls[fx.generated[step_i] as usize]).abs();
+                println!("  near-tie at step {step_i}: got {next} ({:.4}) vs want {} ({:.4}), gap={gap:.4}",
+                    ls[next as usize], fx.generated[step_i], ls[fx.generated[step_i] as usize]);
+                assert!(gap < 0.25, "prefill diverged on {} at step {step_i} with large logit gap {gap:.4}", fx.prompt);
+            }
+            let (tok, _) = graph.step(&gpu, &g, next, pos).unwrap();
+            next = tok;
+            pos += 1;
+        }
+        let n_match = got.iter().zip(&fx.generated).take_while(|(a, b)| a == b).count();
+        println!("prefill {}: {n_match}/{} exact ({got:?})", fx.prompt, fx.generated.len());
+        assert!(n_match >= fx.generated.len() - 1, "prefill diverged early on {}", fx.prompt);
+    }
+
+    // 2. Single-token prefill matches F32 CPU reference oracle on all 4 taps and logits!
+    {
+        let tok0 = fixtures[0].prompt_tokens[0];
+        let mut st_cpu = model::inkling::InklingCpuState::new(&cfg);
+        let (cpu_taps, cpu_logits) = model::inkling::forward_token_cpu_with_taps(&g, &cfg, &mut st_cpu, tok0, 0).unwrap();
+        graph.reset_state(&gpu).unwrap();
+        let mut pt = vec![0.0f32; 4 * cfg.n_embd];
+        let (pre_tok, _) = graph.prefill_with_hook(&gpu, &[tok0], 0, true, Some(|tb: &vk::Buf, _, _| {
+            gpu.read_buf(tb, bytemuck::cast_slice_mut(&mut pt))?;
+            Ok(())
+        })).unwrap();
+        let pre_logits = graph.read_softcapped_logits(&gpu).unwrap();
+        for ti in 0..4 {
+            let p = &pt[ti * cfg.n_embd..(ti + 1) * cfg.n_embd];
+            let c = &cpu_taps[ti];
+            let sc = c.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let rel = p.iter().zip(c).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) / sc;
+            println!("  T=1 prefill tap[{ti}] vs CPU rel = {rel:.3e}");
+            assert!(rel < 1e-2, "tap[{ti}] prefill err {rel:.3e} vs CPU");
+        }
+        let mean_l = pre_logits.iter().zip(&cpu_logits).map(|(a, b)| (a - b).abs()).sum::<f32>() / pre_logits.len() as f32;
+        println!("  T=1 prefill logits vs CPU mean={mean_l:.3e} tok={pre_tok:?}");
+        assert!(mean_l < 0.05, "T=1 prefill mean logit diff {mean_l:.3e} vs CPU");
+    }
+
+    // 3. Multi-chunk prefill (600 tokens crossing the 512-token chunk boundary) is chunk-size invariant
+    //    (0.000e0 bit-identical across chunk boundaries) and matches sequential top-1!
+    let mut ids = Vec::with_capacity(600);
+    while ids.len() < 600 {
+        for fx in &fixtures {
+            ids.extend_from_slice(&fx.prompt_tokens);
+            ids.extend_from_slice(&fx.generated);
+        }
+    }
+    ids.truncate(600);
+
+    graph.reset_state(&gpu).unwrap();
+    let (pre_last, pre_s) = graph.prefill(&gpu, &ids, 0, true).unwrap();
+    let pre_logits = graph.read_softcapped_logits(&gpu).unwrap();
+
+    // Feed the exact same 600 tokens as two explicit manual chunks (200 + 400) -> must be bit-identical!
+    graph.reset_state(&gpu).unwrap();
+    let _ = graph.prefill(&gpu, &ids[..200], 0, false).unwrap();
+    let (split_last, _) = graph.prefill(&gpu, &ids[200..], 200, true).unwrap();
+    let split_logits = graph.read_softcapped_logits(&gpu).unwrap();
+    let chunk_diff = pre_logits.iter().zip(&split_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!(
+        "600-tok multi-chunk prefill ({:.1} tok/s): pre={pre_last:?} split={split_last:?} chunk_boundary_diff={chunk_diff:.3e}",
+        ids.len() as f64 / pre_s
+    );
+    assert_eq!(pre_last, split_last);
+    let tol = if std::env::var("LUNATIC_ATOMIC_F32").ok().as_deref() == Some("1") { 10.0 } else { 0.0 };
+    assert!(chunk_diff <= tol, "chunked prefill diverged across chunk boundaries: {chunk_diff:.3e} > {tol:.3e}");
+}

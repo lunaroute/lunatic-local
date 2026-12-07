@@ -29,14 +29,18 @@ fn usage() -> ! {
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local info <model.gguf> [--ctx N] [--slots N]
   lunatic-local bench <model.gguf> [--iters N]
-  lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--port N] [--ctx N]"
+  lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--spec-margin F] [--reasoning-effort <level>] [--host <ip>] [--port N] [--ctx N]"
     );
     std::process::exit(2)
 }
 
-fn tokio_main(port: u64, engine: std::sync::Arc<std::sync::Mutex<serve::Engine>>) -> Result<()> {
+fn tokio_main(
+    addr: std::net::SocketAddr,
+    default_effort: Option<String>,
+    engine: std::sync::Arc<std::sync::Mutex<serve::Engine>>,
+) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    rt.block_on(serve::http::serve(engine, port as u16))
+    rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort))
 }
 
 fn main() -> Result<()> {
@@ -71,11 +75,27 @@ fn main() -> Result<()> {
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
             let g = gguf::Gguf::open(model)?;
+            let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             let hp = lunatic_local::budget::Hparams::from_model(&g)?;
             let ctx = flag("--ctx", 8192) as u32;
             let slots = flag("--slots", 1) as u32;
+            let hidden = g.meta.get_u32(&format!("{arch}.embedding_length")).unwrap_or(0);
+            let limit_gib = {
+                #[cfg(feature = "vulkan")]
+                {
+                    vk::Gpu::new()
+                        .ok()
+                        .map(|gpu| gpu.device_local_heap_bytes() as f64 / (1u64 << 30) as f64)
+                        .filter(|&v| v > 1.0)
+                        .unwrap_or(lunatic_local::budget::LIMIT_GIB)
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    lunatic_local::budget::LIMIT_GIB
+                }
+            };
             println!(
-                "{}: {} blocks ({} full-attention, {} linear), hidden {}",
+                "{}: {} blocks ({} full-attention, {} linear), hidden {}, arch {}",
                 model.display(),
                 g.tensors
                     .iter()
@@ -87,11 +107,12 @@ fn main() -> Result<()> {
                     .unwrap_or(0),
                 hp.full_attn,
                 hp.ssm_layers,
-                g.meta.get_u32("qwen35.embedding_length").unwrap_or(0)
+                hidden,
+                arch,
             );
-            let b = lunatic_local::budget::report(&hp, ctx, slots);
+            let b = lunatic_local::budget::report_gguf(&g, ctx, slots, limit_gib)?;
             println!(
-                "\n  ctx {} x {} slot(s)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB   (soft limit {:.2} GiB)",
+                "\n  ctx {} x {} slot(s)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB   (GPU heap {:.2} GiB)",
                 ctx, slots, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib
             );
             if b.warn {
@@ -181,10 +202,22 @@ fn main() -> Result<()> {
         Some("serve") => {
             let model_str = positional.get(1).context("model path required")?;
             let model_path = Path::new(model_str);
+            let host_str = flag_str("--host").unwrap_or_else(|| "127.0.0.1".to_string());
+            let host_ip: std::net::IpAddr = host_str
+                .parse()
+                .with_context(|| format!("invalid --host IP address '{host_str}'"))?;
             let port = flag("--port", 8080);
+            let bind_addr = std::net::SocketAddr::new(host_ip, port as u16);
+            let default_effort = flag_str("--reasoning-effort");
             let default_ctx = if model_path.is_dir() { 32_768 } else { 2048 };
             let ctx = flag("--ctx", default_ctx);
             let chunk = flag_opt("--chunk").map(|c| c as usize);
+            if let Some(sl) = flag_opt("--slots") {
+                std::env::set_var("LUNATIC_SLOTS", sl.to_string());
+            }
+            if let Some(sm) = flag_str("--spec-margin") {
+                std::env::set_var("INK_SPEC_MARGIN", sm);
+            }
             let draft = flag_str("--draft");
             let n_draft_opt = flag_opt("--n-draft").map(|v| v as usize);
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
@@ -199,7 +232,7 @@ fn main() -> Result<()> {
             let is_kv_fp8 = engine.kv_fp8();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
-                "serving on 127.0.0.1:{port} (ctx {ctx}{}; /v1/chat/completions, /v1/messages)",
+                "serving on {bind_addr} (ctx {ctx}{}; /v1/chat/completions, /v1/messages)",
                 if model_path.is_dir() {
                     format!(
                         ", cuda {}, kv={}",
@@ -210,7 +243,7 @@ fn main() -> Result<()> {
                     draft.as_ref().map(|d| format!(", dspark={d} n_draft={n_draft}")).unwrap_or_default()
                 }
             );
-            tokio_main(port, engine)?;
+            tokio_main(bind_addr, default_effort, engine)?;
         }
         _ => usage(),
     }
