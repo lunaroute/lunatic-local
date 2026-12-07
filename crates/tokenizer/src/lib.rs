@@ -5,9 +5,15 @@ use anyhow::Result;
 use std::collections::HashMap;
 
 /// QWEN35 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_QWEN35)
-const PRE_QWEN35: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const PRE_QWEN35: &[&str] = &["(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"];
 /// GPT4O / inkling2 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_GPT4O)
-const PRE_GPT4O: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const PRE_GPT4O: &[&str] = &["[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"];
+/// FLINT 3-stage sequential pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_FLINT)
+const PRE_FLINT: &[&str] = &[
+    "\\p{N}{1,3}",
+    "[一-龥぀-ゟ゠-ヿ]+",
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+];
 
 pub struct Tokenizer {
     /// byte-encoded token text -> id
@@ -19,7 +25,7 @@ pub struct Tokenizer {
     tok_text: Vec<String>,
     bos: Option<u32>,
     eos: u32,
-    pre: &'static str,
+    pre: &'static [&'static str],
     ignore_merges: bool,
 }
 
@@ -56,9 +62,15 @@ impl Tokenizer {
         let (pre, ignore_merges) = match pre_name {
             "inkling2" | "gpt-4o" => (PRE_GPT4O, true),
             "qwen4" => (PRE_QWEN35, true),
+            "flint" => (PRE_FLINT, false),
             _ => (PRE_QWEN35, false),
         };
-        let bos = if matches!(pre_name, "inkling2" | "qwen4") { None } else { m.get_u32("tokenizer.ggml.bos_token_id") };
+        let add_bos = m.get_bool("tokenizer.ggml.add_bos_token");
+        let bos = if matches!(pre_name, "inkling2" | "qwen4" | "flint") || add_bos == Some(false) {
+            None
+        } else {
+            m.get_u32("tokenizer.ggml.bos_token_id")
+        };
         let eos = m.get_u32("tokenizer.ggml.eos_token_id").unwrap_or(2);
         Ok(Self { id_of, rank_of, specials, tok_text: tokens, bos, eos, pre, ignore_merges })
     }
@@ -212,15 +224,19 @@ impl Tokenizer {
 
     /// tokenize raw text; specials (like <|im_start|>) become single ids
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let re = fancy_regex::Regex::new(self.pre)?;
+        let res: Vec<fancy_regex::Regex> = self
+            .pre
+            .iter()
+            .map(|p| fancy_regex::Regex::new(p))
+            .collect::<std::result::Result<_, _>>()?;
         let mut out = Vec::new();
         let mut rest = text;
         while let Some((s, e, id)) = self.find_special(rest) {
-            self.encode_plain(&rest[..s], &re, &mut out)?;
+            self.encode_plain(&rest[..s], &res, &mut out)?;
             out.push(id);
             rest = &rest[e..];
         }
-        self.encode_plain(rest, &re, &mut out)?;
+        self.encode_plain(rest, &res, &mut out)?;
         Ok(out)
     }
 
@@ -241,9 +257,41 @@ impl Tokenizer {
         best
     }
 
-    fn encode_plain(&self, text: &str, re: &fancy_regex::Regex, out: &mut Vec<u32>) -> Result<()> {
-        for m in re.find_iter(text).filter_map(|r| r.ok()) {
-            let word = Self::byte_encode(m.as_str().as_bytes());
+    fn encode_plain(&self, text: &str, res: &[fancy_regex::Regex], out: &mut Vec<u32>) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        // Apply regexes sequentially like llama.cpp unicode_regex_split: matched spans are kept
+        // as finalized pieces, unmatched gaps are passed to the next regex.
+        let mut pieces: Vec<(&str, bool)> = vec![(text, false)];
+        for re in res {
+            let mut next = Vec::with_capacity(pieces.len() * 2);
+            for (seg, done) in pieces {
+                if done || seg.is_empty() {
+                    if !seg.is_empty() {
+                        next.push((seg, true));
+                    }
+                    continue;
+                }
+                let mut last = 0usize;
+                for m in re.find_iter(seg).filter_map(|r| r.ok()) {
+                    if m.start() > last {
+                        next.push((&seg[last..m.start()], false));
+                    }
+                    next.push((m.as_str(), true));
+                    last = m.end();
+                }
+                if last < seg.len() {
+                    next.push((&seg[last..], false));
+                }
+            }
+            pieces = next;
+        }
+        for (seg, _) in pieces {
+            if seg.is_empty() {
+                continue;
+            }
+            let word = Self::byte_encode(seg.as_bytes());
             if self.ignore_merges {
                 if let Some(&id) = self.id_of.get(&word) {
                     out.push(id);

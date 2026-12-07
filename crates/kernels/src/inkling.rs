@@ -165,9 +165,11 @@ pub fn pipe_nvfp4_id(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn pipe_nvfp4_id_m(
+pub fn pipe_nvfp4_id_m_opt(
     gpu: &Gpu,
     m: u32,
+    use_swar: bool,
+    two_rows: bool,
     codes: &Buf,
     params: &Buf,
     q8: &Buf,
@@ -182,8 +184,41 @@ pub fn pipe_nvfp4_id_m(
         &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
         20,
         256,
-        &[(0, m)],
+        &[(0, m), (1, use_swar as u32), (2, two_rows as u32)],
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_nvfp4_id_m_swar(
+    gpu: &Gpu,
+    m: u32,
+    use_swar: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    w_scale: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    pipe_nvfp4_id_m_opt(gpu, m, use_swar, false, codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_nvfp4_id_m(
+    gpu: &Gpu,
+    m: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    w_scale: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    pipe_nvfp4_id_m_swar(gpu, m, false, codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out)
 }
 
 #[allow(clippy::too_many_arguments)]

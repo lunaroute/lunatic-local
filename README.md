@@ -31,7 +31,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 - **Drop-in local HTTP server:** Single binary serving both OpenAI `/v1/chat/completions`
   and Anthropic `/v1/messages` with SSE streaming, sampling (`temperature`, `top_p`, `top_k`,
   `min_p`), per-request state reset, disconnect cancellation, and automatic architecture
-  detection (`inkling2_loop`, `qwen4exp`, `qwen35`).
+  detection (`inkling2_loop`, `qwen4exp`, `flint`, `qwen35`).
 - **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
   fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
 
@@ -80,6 +80,11 @@ CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bi
 # Qwen4-35B-A3B @ 128K context on 32 GB UMA (auto-enables Q8_0 KV -> fits in 21.14 GiB GPU!)
 ./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --port 8080 --ctx 131072
+
+# RecursiveSI Flint v1.1 (39.8B / 2.5B active NVFP4 MoE, 35 SWA-513 + 14 Global NoPE + learned attn_sinks):
+# Q8_0 KV default fits up to 128K context (--ctx 131072) on 32 GB UMA with XMX CoopMat prefill & multi-turn prefix cache
+./target/release/lunatic-local serve models/Flint-v1.1-NVFP4/Flint-v1.1-NVFP4.gguf \
+  --port 8080 --ctx 32768
 ```
 
 ### Query the server
@@ -162,6 +167,15 @@ with active-only NVMe PS0 keepalive) against clean upstream `llama.cpp` `e339c7d
 | `llama.cpp` `e339c7d` Vulkan + MTP (`--spec-draft-n-max 1`) | 66.0 *(short chat)* | — | — | 30.18 | best stock `llama.cpp` MTP setting (`58/68` acc) |
 | `llama.cpp` `e339c7d` Vulkan plain (`llama-bench` / `llama-server`) | 706.28 | 652.11 | — / 316 / — / 132 | 21.67 / 22.04 | same 35W Arc B390 laptop, same `UD-IQ4_XS` file (`32K`/`128K` from 64 GB B390 `Strata#8448`) |
 
+### RecursiveSI Flint v1.1 (`Flint-v1.1-NVFP4.gguf`, 39.8B / ~2.5B active MoE, `flint`, 1.45 GB active/tok)
+
+49 layers (2 dense lead + 47 MoE: 256 routed experts, top-6 sigmoid sum-norm + shared expert; 35 SWA-513 RoPE + 14 Global NoPE with learned `attn_sinks`, GQA-8 `32Q/4KV × 128`), `Q8_0` KV cache (`14.9 KiB/tok` global -> fits up to `ctx = 131,072` on 32 GB UMA).
+
+| Engine / mode | `pp512` (t/s) | `pp2048` (t/s) | `pp` @ `16K / 32K / 64K` (t/s) | `tg` @ `short / 2K / 16K / 32K / 64K` (t/s) | Notes |
+|---|---:|---:|---:|---:|---|
+| **`lunatic-local` Vulkan + XMX CoopMat (`kv=q8_0`)** | **1,132.4** | **1,827.8** *(2,173.7 GPU)* | **1,111.2 / 611.3 / 309.4** | **50.1–53.8 / 47.4–50.5 / 38.6 / 32.4 / 24.0** | **1.78× `pp512`**, **3.05× `pp2048`**, **6.46× `16K` prefill**, **+34%–+65% decode** vs `llama.cpp` Vulkan; `uvec2`+`ivec4` SWAR/`pair_tab` NVFP4 dp4a (`99.4 GB/s` peak on LM head), hardware `F16_ACC` NVFP4 XMX dense GEMM, BF16-intermediate FP32-acc NVFP4 grouped MoE XMX, 4-way K-split `SK=8` GQA-8 XMX attention + collision-free SWA-513 ring, GPU-resident prefix cache (**`121 ms` @ 2K [11×]**, **`156 ms` @ 16K [94×]** TTFT); `ctx=131,072` loads cleanly in 9.6s |
+| `llama.cpp` `e339c7d` Vulkan (`-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`) | 635.42 | 599.87 | 172.10 / *timeout >300s* / — | 36.7–37.4 / 33.7 / 23.4 / — / — | same 35W Arc B390 laptop, same `ggml-org/Flint-v1.1-GGUF` file |
+
 ### Inkling 2 Mini (`UD-IQ4_XS`, 26.1B MoE, `inkling2_loop`, 3.77 GB active/tok)
 
 | Engine / mode | `pp512` (t/s) | `tg128` (t/s) | ms/tok (`tg`) | Notes |
@@ -187,10 +201,16 @@ with active-only NVMe PS0 keepalive) against clean upstream `llama.cpp` `e339c7d
 
 Validated against clean upstream `llama.cpp` (`779b413` / `b94959a`) and CPU F32 reference oracles:
 
-- **Short greedy fixtures:** 24/24 bit-identical tokens on Qwen4-35B-A3B (plain & MTP vs `llama.cpp`
+- **Short greedy fixtures:** 32/32 bit-identical tokens on RecursiveSI Flint v1.1 (`Flint-v1.1-NVFP4.gguf`
+  on both short `pp9` and `pp77` XMX prefill + decode vs `llama.cpp` `e339c7d` Vulkan `-ctk q8_0 -ctv q8_0`),
+  24/24 bit-identical tokens on Qwen4-35B-A3B (plain & MTP vs `llama.cpp`
   `e339c7d`, 16/16 `pp64` XMX prefill vs serial `M=1`, 128/128 bit-identical plain-vs-MTP parity, and
   exact 25/64 `39.06%` top-1 match on `README.md`), 24/24 bit-identical tokens on Inkling 2 Mini (both
   plain and DSpark), and 24/24 bit-identical tokens on Qwen3.8-27B.
+- **Flint long-context NIAH & prefix-cache parity (`4K` / `16K` / `32K` / `64K`):** 100% verbatim
+  passphrase recall (`AMBER-QUARTZ-94812`) across 35 SWA-513 RoPE + 14 Global NoPE layers with learned
+  `attn_sinks` and `Q8_0` KV up to `61K` tokens, plus 16/16 bit-identical multi-turn prefix-cache
+  parity (`121 ms` @ 2K, `156 ms` @ 16K TTFT) and live `/v1/chat/completions` multi-turn serving.
 - **Qwen4 long-context Needle-in-a-Haystack & prefix-cache parity (`4K` / `16K` / `32K` / `64K` / `125K`):**
   100% verbatim recall of a 6-digit calibration ID + bench metadata across sparse QSA (`pos > 2050`) and
   `Q8_0` KV at every depth up to `125,000` tokens (`ctx=131,072`), plus exact multi-turn prefix-cached
@@ -215,7 +235,7 @@ crates/
   sidecar/    Aligned .qsc weight-relayout cache builder & mmap loader
   vk/         Vulkan device/buffer/pipeline cache, pre-recorded command buffers, GLSL shaders
   kernels/    SPIR-V build script, kernel wrappers, GPU-vs-CPU parity tests
-  model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen4exp, qwen35, dspark)
+  model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen4exp, flint, qwen35, dspark)
   tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
   serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, SSE streaming)
   cli/        `lunatic-local` CLI binary + benchmark/profiling tools

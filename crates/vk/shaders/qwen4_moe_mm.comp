@@ -21,6 +21,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 256) in;
 
@@ -28,6 +29,7 @@ layout(constant_id = 0) const uint MODE = 0u;
 layout(constant_id = 1) const uint FMT = 0u;
 layout(constant_id = 2) const uint BN = 64u;
 layout(constant_id = 3) const uint OUT_F16 = 1u;
+layout(constant_id = 4) const uint F16_ACC = 0u;
 
 layout(binding = 0) readonly buffer Cd { uint codes[]; } cd;
 layout(binding = 1) readonly buffer Pr { uint params[]; } pr;
@@ -38,6 +40,7 @@ layout(binding = 5) readonly buffer Af { float f[]; } af;
 layout(binding = 5) readonly buffer Au { uint  u[]; } au;
 layout(binding = 6) writeonly buffer Of { float f[]; } of;
 layout(binding = 6) writeonly buffer Ou { uint  u[]; } ou;
+layout(binding = 7) readonly buffer Ws  { float f[]; } ws;
 
 layout(push_constant) uniform PC {
     uint M;     // 512 (gate/up) or 2048 (down)
@@ -57,7 +60,21 @@ const float IQ4NL_F[16] = float[16](
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
        1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
 );
+float e2m1_f(uint nib) {
+    uint mag = nib & 7u;
+    uint e = mag >> 1u;
+    int iv = (e == 0u) ? int(mag) : ((2 + int(mag & 1u)) << (e - 1u));
+    return float(((nib & 8u) != 0u) ? -iv : iv);
+}
 shared float iq4_lut[16];
+
+float ue4m3_half(uint u) {
+    if (u == 0u || u == 0x7Fu) { return 0.0; }
+    uint e = (u >> 3u) & 15u;
+    uint m = u & 7u;
+    if (e == 0u) { return float(m) * (1.0 / 1024.0); }
+    return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+}
 
 // Total SLM:
 //   BN=32: 8.5 + 4.25 + 1.0 + 0.13 = 13.9 KiB (< 16 KiB -> 3 WGs/Xe3 core!)
@@ -66,6 +83,7 @@ shared f16vec2 sh_a[BM * STRIDE2];
 shared f16vec2 sh_b[BN * STRIDE2];
 shared uint sh_p[BM * 4u];
 shared uint sh_tok_or_slot[BN];
+shared float sh_xsc[BN];
 
 uint sp8(uint r_loc, uint byte_off) {
     uint w = sh_p[r_loc * 4u + (byte_off >> 2u)];
@@ -178,7 +196,7 @@ void load_w64(uint eid, uint r_base, uint b256, uint q64) {
             sh_a[dst_row + j * 2u + 1u]  = f16vec2(vec2(float((wlo >> 16u) & 15u), float((wlo >> 24u) & 15u)) * ds0 - dm0);
             sh_a[dst_row + 16u + j * 2u] = f16vec2(vec2(float(whi & 15u),         float((whi >>  8u) & 15u)) * ds1 - dm1);
             sh_a[dst_row + 17u + j * 2u] = f16vec2(vec2(float((whi >> 16u) & 15u), float((whi >> 24u) & 15u)) * ds1 - dm1);
-        } else {
+        } else if (FMT == 2u) {
             // Q5_K: 1 pair = 64 elems = 32B qs + 32B qh (j=0..7)
             float ds = 0.0, dm = 0.0;
             if (j < 2u) {
@@ -205,6 +223,21 @@ void load_w64(uint eid, uint r_base, uint b256, uint q64) {
             sh_a[dst_row + j * 2u + 1u]  = f16vec2(vec2(float((wlo >> 16u) & 31u), float((wlo >> 24u) & 31u)) * ds0 - dm0);
             sh_a[dst_row + 16u + j * 2u] = f16vec2(vec2(float(whi & 31u),         float((whi >>  8u) & 31u)) * ds1 - dm1);
             sh_a[dst_row + 17u + j * 2u] = f16vec2(vec2(float((whi >> 16u) & 31u), float((whi >> 24u) & 31u)) * ds1 - dm1);
+        } else if (FMT == 3u) {
+            // NVFP4: 1 block = 64 elems = 8 u32s (j=0..7 -> 32B coalesced!) + 1 u32 param in sh_p[r_loc*4 + q64]
+            uint sb = j >> 1u;
+            uint hsub = j & 1u;
+            uint dbyte = (sh_p[r_loc * 4u + q64] >> (sb * 8u)) & 0xFFu;
+            float d = ue4m3_half(dbyte);
+            if (F16_ACC != 0u) { d *= ws.f[eid] * 32.0; }
+            uint raw = cd.codes[(total_row * n_blk256 + b256) * 32u + q64 * 8u + j];
+            uint nlo = raw & 0x0F0F0F0Fu;
+            uint nhi = (raw >> 4u) & 0x0F0F0F0Fu;
+            uint sb_dst = dst_row + sb * 8u;
+            sh_a[sb_dst + hsub * 2u + 0u]      = f16vec2(vec2(e2m1_f(nlo & 15u),         e2m1_f((nlo >>  8u) & 15u)) * d);
+            sh_a[sb_dst + hsub * 2u + 1u]      = f16vec2(vec2(e2m1_f((nlo >> 16u) & 15u), e2m1_f((nlo >> 24u) & 15u)) * d);
+            sh_a[sb_dst + 4u + hsub * 2u + 0u] = f16vec2(vec2(e2m1_f(nhi & 15u),         e2m1_f((nhi >>  8u) & 15u)) * d);
+            sh_a[sb_dst + 4u + hsub * 2u + 1u] = f16vec2(vec2(e2m1_f((nhi >> 16u) & 15u), e2m1_f((nhi >> 24u) & 15u)) * d);
         }
     }
 }
@@ -222,8 +255,16 @@ void load_x64(uint start_idx, uint cnt, uint k0) {
         }
         uint row_idx = (MODE < 2u) ? (sh_tok_or_slot[n_loc] / pc.k_exp) : (start_idx + n_loc);
         uint base_u = (row_idx * pc.K + k0) >> 1u;
-        sh_b[dst + lane]       = f16vec2(unpackHalf2x16(xu.u[base_u + lane]));
-        sh_b[dst + 16u + lane] = f16vec2(unpackHalf2x16(xu.u[base_u + 16u + lane]));
+        if (FMT == 3u && MODE == 2u) {
+            float inv_sc = 1.0 / sh_xsc[n_loc];
+            uint u0 = xu.u[base_u + lane];
+            uint u1 = xu.u[base_u + 16u + lane];
+            sh_b[dst + lane]       = f16vec2(vec2(uintBitsToFloat((u0 & 0xFFFFu) << 16u), uintBitsToFloat(u0 & 0xFFFF0000u)) * inv_sc);
+            sh_b[dst + 16u + lane] = f16vec2(vec2(uintBitsToFloat((u1 & 0xFFFFu) << 16u), uintBitsToFloat(u1 & 0xFFFF0000u)) * inv_sc);
+        } else {
+            sh_b[dst + lane]       = f16vec2(unpackHalf2x16(xu.u[base_u + lane]));
+            sh_b[dst + 16u + lane] = f16vec2(unpackHalf2x16(xu.u[base_u + 16u + lane]));
+        }
     }
 }
 
@@ -240,16 +281,122 @@ void main() {
     uint cnt = ttab.u[tb + 2u];
     if (tid < BN) {
         sh_tok_or_slot[tid] = (tid < cnt) ? sslots.u[start_idx + tid] : 0u;
+        sh_xsc[tid] = 1.0;
     }
     barrier();
 
     uint r_base = gl_WorkGroupID.x * BM;
     uint sg = tid >> 4u;    // 0..15
     uint lane = tid & 15u;  // 0..15
+    // For NVFP4 MODE==2 (moe_down), input xu holds BF16 moe_mid (full FP32 exponent range: no >65504 overflow & no <6e-5 underflow!).
+    // Compute per-slot scale = amax/256 in 1 fast pass so every FP16 sh_b entry sits cleanly in [-256, +256]!
+    if (FMT == 3u && MODE == 2u) {
+        uint k2 = pc.K >> 1u;
+        for (uint n_loc = sg; n_loc < cnt; n_loc += 16u) {
+            uint row_base = (start_idx + n_loc) * k2;
+            float am = 0.0;
+            for (uint p = lane; p < k2; p += 16u) {
+                uint u = xu.u[row_base + p];
+                am = max(am, max(abs(uintBitsToFloat((u & 0xFFFFu) << 16u)), abs(uintBitsToFloat(u & 0xFFFF0000u))));
+            }
+            am = subgroupMax(am);
+            if (lane == 0u) {
+                float tgt = (F16_ACC != 0u) ? (1.0 / 16.0) : (1.0 / 256.0);
+                sh_xsc[n_loc] = (am > 0.0) ? (am * tgt) : 1.0;
+            }
+        }
+        barrier();
+    }
     uint sg_m = sg % SG_M;
     uint sg_n = sg / SG_M;
     uint m_off = sg_m * (RM * 8u);
     uint n_off = sg_n * (CN * 16u);
+    uint n_blk256 = pc.K >> 8u;
+
+    // 2x-throughput hardware FP16-accumulator path (for NVFP4 prescaled by ws[eid]*32.0 + hardware coopMatStore!)
+    if (F16_ACC != 0u && FMT == 3u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc16[RM * CN];
+        [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
+            acc16[i] = coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(float16_t(0.0));
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma[RM];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+
+        for (uint b256 = 0u; b256 < n_blk256; ++b256) {
+            load_b256_params(eid, r_base, b256);
+            barrier();
+            [[unroll]] for (uint q64 = 0u; q64 < 4u; ++q64) {
+                uint k0 = b256 * 256u + q64 * 64u;
+                load_w64(eid, r_base, b256, q64);
+                load_x64(start_idx, cnt, k0);
+                barrier();
+                [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+                    uint ko = ks * 8u;
+                    [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                        coopMatLoad(ma[r], sh_a, (m_off + r * 8u) * STRIDE2 + ko, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+                        coopMatLoad(mb, sh_b, (n_off + c2 * 16u) * STRIDE2 + ko, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+                        [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                            acc16[c2 * RM + r] = coopMatMulAdd(ma[r], mb, acc16[c2 * RM + r]);
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+
+        // Hardware coopMatStore into dead sh_a (16 sgs * 64 f16vec2 = 1024 <= 128*34 = 4352; ZERO WG barriers!)
+        uint sg_ep_base = sg * 64u;
+        float post_sc = 1.0 / 32.0;
+        [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+            uint n_loc = n_off + c2 * 16u + lane;
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                uint idx = c2 * RM + r;
+                coopMatStore(acc16[idx], sh_a, sg_ep_base, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                subgroupMemoryBarrierShared();
+                if (n_loc < cnt) {
+                    uint row0 = r_base + m_off + r * 8u;
+                    if (row0 < pc.M) {
+                        uint sidx = start_idx + n_loc;
+                        uint col_base = sg_ep_base + lane * 4u;
+                        float w_r = ((MODE == 2u) ? (af.f[sh_tok_or_slot[n_loc]] * sh_xsc[n_loc]) : 1.0) * post_sc;
+                        if (MODE == 0u) {
+                            uint op = (sidx * pc.M + row0) >> 1u;
+                            [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
+                                ou.u[op + p2] = packHalf2x16(clamp(vec2(sh_a[col_base + p2]) * post_sc, vec2(-65504.0), vec2(65504.0)));
+                            }
+                        } else if (MODE == 1u) {
+                            uint op = (sidx * pc.M + row0) >> 1u;
+                            [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
+                                vec2 u_v = vec2(sh_a[col_base + p2]) * post_sc;
+                                vec2 g_v = unpackHalf2x16(au.u[op + p2]);
+                                vec2 mv = (g_v / (1.0 + exp(-g_v))) * u_v;
+                                uint b0 = (floatBitsToUint(mv.x) + 0x7FFFu + ((floatBitsToUint(mv.x) >> 16u) & 1u)) >> 16u;
+                                uint b1 = (floatBitsToUint(mv.y) + 0x7FFFu + ((floatBitsToUint(mv.y) >> 16u) & 1u)) >> 16u;
+                                ou.u[op + p2] = (b0 & 0xFFFFu) | (b1 << 16u);
+                            }
+                        } else if (OUT_F16 == 0u) {
+                            uint ob = sidx * pc.M + row0;
+                            [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
+                                vec2 v = vec2(sh_a[col_base + p2]) * w_r;
+                                if (row0 + p2 * 2u      < pc.M) { of.f[ob + p2 * 2u]      = v.x; }
+                                if (row0 + p2 * 2u + 1u < pc.M) { of.f[ob + p2 * 2u + 1u] = v.y; }
+                            }
+                        } else {
+                            uint op = (sidx * pc.M + row0) >> 1u;
+                            [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
+                                if (row0 + p2 * 2u + 1u < pc.M) {
+                                    ou.u[op + p2] = packHalf2x16(clamp(vec2(sh_a[col_base + p2]) * w_r, vec2(-65504.0), vec2(65504.0)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     // FP32 accumulators: RM*CN = 4 tiles (BN=64) or 2 tiles (BN=32) -> direct register store, zero epilogue barriers!
     coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc[RM * CN];
@@ -259,7 +406,6 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma[RM];
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
 
-    uint n_blk256 = pc.K >> 8u;
     for (uint b256 = 0u; b256 < n_blk256; ++b256) {
         load_b256_params(eid, r_base, b256);
         barrier();
@@ -284,12 +430,14 @@ void main() {
         }
     }
 
-    // Zero-barrier direct epilogue from FP32 coopmat registers!
+    // Zero-barrier direct epilogue from FP32 coopmat registers (+ per-expert scale ws[eid] for NVFP4!).
+    // For NVFP4 (FMT==3), MODE==1 writes BF16 moe_mid (exact FP32 exponent range!) and MODE==2 multiplies back sh_xsc[n_loc].
+    float e_sc = (FMT == 3u) ? ws.f[eid] : 1.0;
     [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
         uint n_loc = n_off + c2 * 16u + lane;
         if (n_loc < cnt) {
             uint sidx = start_idx + n_loc;
-            float w_r = (MODE == 2u) ? af.f[sh_tok_or_slot[n_loc]] : 1.0;
+            float w_r = ((MODE == 2u) ? (af.f[sh_tok_or_slot[n_loc]] * ((FMT == 3u) ? sh_xsc[n_loc] : 1.0)) : 1.0) * e_sc;
             [[unroll]] for (uint r = 0u; r < RM; ++r) {
                 uint row0 = r_base + m_off + r * 8u;
                 if (row0 >= pc.M) { continue; }
@@ -297,14 +445,21 @@ void main() {
                 if (MODE == 0u) {
                     uint op = (sidx * pc.M + row0) >> 1u;
                     [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
-                        ou.u[op + p2] = packHalf2x16(vec2(acc[idx][p2 * 2u], acc[idx][p2 * 2u + 1u]));
+                        ou.u[op + p2] = packHalf2x16(clamp(vec2(acc[idx][p2 * 2u], acc[idx][p2 * 2u + 1u]) * e_sc, vec2(-65504.0), vec2(65504.0)));
                     }
                 } else if (MODE == 1u) {
                     uint op = (sidx * pc.M + row0) >> 1u;
                     [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
-                        vec2 u_v = vec2(acc[idx][p2 * 2u], acc[idx][p2 * 2u + 1u]);
+                        vec2 u_v = vec2(acc[idx][p2 * 2u], acc[idx][p2 * 2u + 1u]) * e_sc;
                         vec2 g_v = unpackHalf2x16(au.u[op + p2]);
-                        ou.u[op + p2] = packHalf2x16((g_v / (1.0 + exp(-g_v))) * u_v);
+                        vec2 mv = (g_v / (1.0 + exp(-g_v))) * u_v;
+                        if (FMT == 3u) {
+                            uint b0 = (floatBitsToUint(mv.x) + 0x7FFFu + ((floatBitsToUint(mv.x) >> 16u) & 1u)) >> 16u;
+                            uint b1 = (floatBitsToUint(mv.y) + 0x7FFFu + ((floatBitsToUint(mv.y) >> 16u) & 1u)) >> 16u;
+                            ou.u[op + p2] = (b0 & 0xFFFFu) | (b1 << 16u);
+                        } else {
+                            ou.u[op + p2] = packHalf2x16(clamp(mv, vec2(-65504.0), vec2(65504.0)));
+                        }
                     }
                 } else if (OUT_F16 == 0u) {
                     uint ob = sidx * pc.M + row0;
@@ -315,7 +470,7 @@ void main() {
                     uint op = (sidx * pc.M + row0) >> 1u;
                     [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
                         if (row0 + p2 * 2u + 1u < pc.M) {
-                            ou.u[op + p2] = packHalf2x16(vec2(acc[idx][p2 * 2u], acc[idx][p2 * 2u + 1u]) * w_r);
+                            ou.u[op + p2] = packHalf2x16(clamp(vec2(acc[idx][p2 * 2u], acc[idx][p2 * 2u + 1u]) * w_r, vec2(-65504.0), vec2(65504.0)));
                         }
                     }
                 }

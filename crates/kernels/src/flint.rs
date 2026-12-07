@@ -1,0 +1,77 @@
+//! RecursiveSI Flint (`flint`) Vulkan kernels: fused elementwise/router/MoE ops and
+//! XMX GQA-8 attention with learned `attn_sinks`, SWA-513 ring, and NoPE global KV.
+
+use anyhow::Result;
+use vk::{Buf, Gpu, Pipe};
+
+pub const FLINT_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_ops.spv"));
+pub const FLINT_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_attn.spv"));
+
+pub const FL_OP_RMSNORM_Q: u32 = 0;
+pub const FL_OP_RES_ADD_RMSNORM_Q: u32 = 1;
+pub const FL_OP_QK_NORM_ROPE_KV: u32 = 2;
+pub const FL_OP_ROUTER_SIGMOID_TOP6: u32 = 3;
+pub const FL_OP_SWIGLU_Q: u32 = 4;
+pub const FL_OP_MOE_SHEXP_ADD_NORM_Q: u32 = 5;
+pub const FL_OP_RMSNORM_F16: u32 = 6;
+pub const FL_OP_RES_ADD_RMSNORM_F16: u32 = 7;
+pub const FL_OP_SWIGLU_F16: u32 = 8;
+pub const FL_OP_MOE_SHEXP_COMBINE_NORM_F16: u32 = 9;
+pub const FL_OP_COPY_LAST: u32 = 10;
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_flint_op(
+    gpu: &Gpu,
+    spec_op: u32,
+    kv_q8: bool,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(
+        FLINT_OPS_SPV,
+        &[b0, b1, b2, b3, b4, b5, b6, b7],
+        32,
+        256,
+        &[(0, spec_op), (1, kv_q8 as u32)],
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcFlintAttn {
+    pub layer: u32,
+    pub kv_len: u32,
+    pub n_head: u32,
+    pub n_kv: u32,
+    pub n_swa: u32,
+    pub split_k: u32,
+    pub scale: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_flint_attn(
+    gpu: &Gpu,
+    spec_op: u32,
+    kv_q8: bool,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+) -> Result<Pipe> {
+    let wg = if spec_op == 2 { 256u32 } else { 128u32 };
+    gpu.new_pipe_sg(
+        FLINT_ATTN_SPV,
+        &[b0, b1, b2, b3, b4],
+        28,
+        wg,
+        &[(0, spec_op), (1, kv_q8 as u32), (2, wg)],
+        16,
+    )
+}

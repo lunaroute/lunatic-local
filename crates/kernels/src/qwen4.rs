@@ -252,6 +252,7 @@ pub fn pipe_q4_gdn_chunk_opt(
 pub const Q4_MOE_IQ4XS: u32 = 0;
 pub const Q4_MOE_Q4K: u32 = 1;
 pub const Q4_MOE_Q5K: u32 = 2;
+pub const Q4_MOE_NVFP4: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -276,12 +277,51 @@ pub fn pipe_q4_moe_mm(
     aux_in: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
+    pipe_q4_moe_mm_ws(gpu, mode, fmt, bn, out_f16, codes, params, x_f16, sorted_slots, tile_table, aux_in, out, aux_in)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_moe_mm_ws(
+    gpu: &Gpu,
+    mode: u32,
+    fmt: u32,
+    bn: u32,
+    out_f16: bool,
+    codes: &Buf,
+    params: &Buf,
+    x_f16: &Buf,
+    sorted_slots: &Buf,
+    tile_table: &Buf,
+    aux_in: &Buf,
+    out: &Buf,
+    exp_scales: &Buf,
+) -> Result<Pipe> {
+    pipe_q4_moe_mm_ws_acc(gpu, mode, fmt, bn, out_f16, false, codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_moe_mm_ws_acc(
+    gpu: &Gpu,
+    mode: u32,
+    fmt: u32,
+    bn: u32,
+    out_f16: bool,
+    f16_acc: bool,
+    codes: &Buf,
+    params: &Buf,
+    x_f16: &Buf,
+    sorted_slots: &Buf,
+    tile_table: &Buf,
+    aux_in: &Buf,
+    out: &Buf,
+    exp_scales: &Buf,
+) -> Result<Pipe> {
     gpu.new_pipe_sg(
         QWEN4_MOE_MM_SPV,
-        &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out],
+        &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales],
         12,
         256,
-        &[(0, mode), (1, fmt), (2, bn), (3, out_f16 as u32)],
+        &[(0, mode), (1, fmt), (2, bn), (3, out_f16 as u32), (4, f16_acc as u32)],
         16,
     )
 }
@@ -294,6 +334,7 @@ pub const Q4_MM_Q6K: u32 = 3;
 pub const Q4_MM_BF16: u32 = 4;
 pub const Q4_MM_F32: u32 = 5;
 pub const Q4_MM_F16: u32 = 6;
+pub const Q4_MM_NVFP4: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

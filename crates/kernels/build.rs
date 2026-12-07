@@ -12,6 +12,7 @@ fn main() {
         "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_attn", "ink_kv_prep",
         "dspark_ops", "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
         "qwen4_gdn_chunk", "qwen4_qsa_fa", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
+        "flint_ops", "flint_attn",
     ];
     for s in &owned {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{s}.comp")).display());

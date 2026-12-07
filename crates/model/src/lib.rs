@@ -7,6 +7,9 @@ pub mod cpu_lane;
 pub mod dspark;
 #[cfg(feature = "vulkan")]
 pub mod dspark_gpu;
+pub mod flint;
+#[cfg(feature = "vulkan")]
+pub mod flint_gpu;
 pub mod forward;
 #[cfg(feature = "vulkan")]
 pub mod gpu;

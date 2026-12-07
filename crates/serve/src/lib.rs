@@ -16,6 +16,7 @@ pub mod http;
 pub enum ModelGraph {
     Qwen(model::Config, model::gpu::GpuDecode),
     Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
+    Flint(model::flint_gpu::FlintGpu),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
 }
 
@@ -157,6 +158,18 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Qwen4(q4, eff_nd), stops)
+            } else if arch == "flint" {
+                let cfg = model::flint::FlintConfig::from_gguf(&g)?;
+                let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+                let mut stops = Vec::new();
+                for s in ["<|end_of_text|>", "<|user|>", "<|observation|>"] {
+                    if let Ok(v) = tok.encode(s) {
+                        if v.len() == 1 {
+                            stops.push(v[0]);
+                        }
+                    }
+                }
+                (ModelGraph::Flint(fl), stops)
             } else {
                 let cfg = model::Config::from_gguf(&g)?;
                 let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -186,6 +199,7 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
                 ModelGraph::Qwen4(q4, nd) => q4.has_mtp && *nd > 0,
+                ModelGraph::Flint(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -217,6 +231,17 @@ impl Engine {
         }
     }
 
+    pub fn is_flint(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Flint(_)),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(_) => false,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
     pub fn is_stop_token(&self, t: u32) -> bool {
         t == self.tok.eos() || self.extra_stops.contains(&t)
     }
@@ -224,6 +249,8 @@ impl Engine {
     pub fn render_for_model(&self, system: Option<&str>, messages: &[(String, String)]) -> String {
         if self.is_inkling() {
             Self::render_chat_inkling(system, messages)
+        } else if self.is_flint() {
+            Self::render_chat_flint(system, messages)
         } else {
             Self::render_chat(system, messages)
         }
@@ -264,6 +291,11 @@ impl Engine {
                             } else {
                                 let _ = q4.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                             }
+                        }
+                        ModelGraph::Flint(fl) => {
+                            let prefix = fl.restore_prefix_or_reset(gpu, ids)?;
+                            let suffix = &ids[prefix..];
+                            let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
                         ModelGraph::Inkling(ig, dspark) => {
                             ig.reset_state(gpu)?;
@@ -317,6 +349,25 @@ impl Engine {
             s.push_str("<|im_end|>\n");
         }
         s.push_str("<|im_start|>assistant\n");
+        s
+    }
+
+    pub fn render_chat_flint(system: Option<&str>, messages: &[(String, String)]) -> String {
+        let mut s = String::new();
+        if let Some(sys) = system {
+            s.push_str("<|system|>");
+            s.push_str(sys);
+        }
+        for (role, content) in messages {
+            match role.as_str() {
+                "system" => { s.push_str("<|system|>"); s.push_str(content); }
+                "developer" => { s.push_str("<|developer|>"); s.push_str(content); }
+                "assistant" => { s.push_str("<|assistant|>"); s.push_str(content); }
+                "tool" => { s.push_str("<|observation|><tool_response>"); s.push_str(content); s.push_str("</tool_response>"); }
+                _ => { s.push_str("<|user|>"); s.push_str(content); }
+            }
+        }
+        s.push_str("<|assistant|>");
         s
     }
 

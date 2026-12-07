@@ -43,7 +43,8 @@ layout(binding = 2) readonly buffer Xf { float f[]; } xf;
 layout(binding = 2) readonly buffer Xu { uint  u[]; } xu;
 layout(binding = 3) buffer Yf { float f[]; } yf;
 layout(binding = 3) buffer Yu { uint  u[]; } yu;
-layout(binding = 4) readonly buffer AuxIn  { uint u[]; } aux_in;
+layout(binding = 4) readonly buffer AuxIn  { uint  u[]; } aux_in;
+layout(binding = 4) readonly buffer AuxInF { float f[]; } aux_in_f;
 layout(binding = 5) writeonly buffer AuxOut { uint u[]; } aux_out;
 
 layout(push_constant) uniform PC {
@@ -72,6 +73,20 @@ float h16_idx(uint idx) {
     uint w = p.params[idx >> 1u];
     return unpackHalf2x16(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u)).x;
 }
+float e2m1_f(uint nib) {
+    uint mag = nib & 7u;
+    uint e = mag >> 1u;
+    int iv = (e == 0u) ? int(mag) : ((2 + int(mag & 1u)) << (e - 1u));
+    return float(((nib & 8u) != 0u) ? -iv : iv);
+}
+float ue4m3_half(uint u) {
+    if (u == 0u || u == 0x7Fu) { return 0.0; }
+    uint e = (u >> 3u) & 15u;
+    uint m = u & 7u;
+    if (e == 0u) { return float(m) * (1.0 / 1024.0); }
+    return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+}
+
 void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
     if (j < 4u) { sc = p8(s + j) & 63u; mn = p8(s + j + 4u) & 63u; }
     else {
@@ -200,6 +215,25 @@ void load_w_tile(uint r_base, uint k0, uint total_rows) {
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                 sh_a[dst + j] = f16vec2(unpackHalf2x16(c.codes[off + k2_loc + j]));
             }
+        } else if (FMT == 7u) {
+            uint n_b64 = pc.K >> 6u;
+            uint b64 = k0 >> 6u;
+            uint half64 = (k0 >> 5u) & 1u;
+            uint sb_loc = sub >> 1u;
+            uint hsub = sub & 1u;
+            uint sb = half64 * 2u + sb_loc;
+            uint dbyte = (p.params[row * n_b64 + b64] >> (sb * 8u)) & 0xFFu;
+            float d = ue4m3_half(dbyte);
+            // When F16_ACC!=0, prescale weights by w_scale*32.0 so FP16 accumulators stay strictly in normal range!
+            if (F16_ACC != 0u) { d *= aux_in_f.f[0] * 32.0; }
+            uint raw = c.codes[(row * n_b64 + b64) * 8u + sb * 2u + hsub];
+            uint nlo = raw & 0x0F0F0F0Fu;
+            uint nhi = (raw >> 4u) & 0x0F0F0F0Fu;
+            uint sb_dst = r_loc * STRIDE2 + sb_loc * 8u;
+            sh_a[sb_dst + hsub * 2u + 0u]      = f16vec2(vec2(e2m1_f(nlo & 15u),         e2m1_f((nlo >>  8u) & 15u)) * d);
+            sh_a[sb_dst + hsub * 2u + 1u]      = f16vec2(vec2(e2m1_f((nlo >> 16u) & 15u), e2m1_f((nlo >> 24u) & 15u)) * d);
+            sh_a[sb_dst + 4u + hsub * 2u + 0u] = f16vec2(vec2(e2m1_f(nhi & 15u),         e2m1_f((nhi >>  8u) & 15u)) * d);
+            sh_a[sb_dst + 4u + hsub * 2u + 1u] = f16vec2(vec2(e2m1_f((nhi >> 16u) & 15u), e2m1_f((nhi >> 24u) & 15u)) * d);
         } else {
             uint off = row * pc.K + k0 + sub * 8u;
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
@@ -367,6 +401,7 @@ void main() {
         }
         uint sk_off = sk_id * pc.N * pc.M;
         uint sg_ep_base = sg * 64u;
+        float post_sc = (FMT == 7u) ? (1.0 / 32.0) : 1.0;
         // Hardware coopMatStore into dead sh_a (each subgroup owns its own 64-f16vec2 slice:
         // 32 sgs * 64 = 2048 <= 128*18=2304; 8 sgs * 64 = 512 <= 32*18=576! Zero WG barriers!).
         [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
@@ -381,7 +416,7 @@ void main() {
                     if (OUT_MODE == 0u) {
                         uint obase = sk_off + tok * pc.M + row0;
                         [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
-                            vec2 v = vec2(sh_a[col_base + p2]);
+                            vec2 v = vec2(sh_a[col_base + p2]) * post_sc;
                             if (row0 + p2 * 2u      < pc.M) { yf.f[obase + p2 * 2u]      = v.x; }
                             if (row0 + p2 * 2u + 1u < pc.M) { yf.f[obase + p2 * 2u + 1u] = v.y; }
                         }
@@ -389,7 +424,7 @@ void main() {
                         uint out_p = (sk_off + tok * pc.M + row0) >> 1u;
                         [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
                             if (row0 + p2 * 2u + 1u < pc.M) {
-                                yu.u[out_p + p2] = packHalf2x16(vec2(sh_a[col_base + p2]));
+                                yu.u[out_p + p2] = packHalf2x16(vec2(sh_a[col_base + p2]) * post_sc);
                             }
                         }
                     }
@@ -421,6 +456,13 @@ void main() {
             }
         }
         barrier();
+    }
+
+    if (FMT == 7u) {
+        float ws = aux_in_f.f[0];
+        [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
+            sums[i] *= ws;
+        }
     }
 
     uint sk_off = sk_id * pc.N * pc.M;
