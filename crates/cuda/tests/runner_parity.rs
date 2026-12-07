@@ -265,3 +265,35 @@ fn gqa_g3_12warp_bf16_and_forced_fp8_fa2_match_cpu_oracle() -> Result<()> {
     assert!(cos_fp8 > 0.98 && cos_bf_vs_fp8 > 0.995, "KT=64 FP8 FA2 diverged: cos={cos_fp8} vs_bf={cos_bf_vs_fp8}");
     Ok(())
 }
+
+#[test]
+fn mxfp8_wo_in_kernel_splitk_and_aliased_scratch_match_oracle() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut cfg = cuda::toy_ckpt::toy_inkling2_config(true, false);
+    cfg.text.num_attention_heads = 6;
+    cfg.text.swa_num_attention_heads = 6;
+    cuda::toy_ckpt::write_toy_checkpoint_with_cfg(dir.path(), &cfg)?;
+
+    let st = Safetensors::open_dir(dir.path())?;
+    let qcfg = Inkling2QuantConfig::load_optional(dir.path(), cfg.text.num_hidden_layers)?;
+    let loaded_cfg = Inkling2Config::load(dir.path())?;
+    let cpu = CpuInkling2::load(&st, &loaded_cfg, qcfg.as_ref())?;
+    let mut cpu_st = cpu.new_state();
+
+    let mut gpu = InklingCuda::open(dir.path(), 512, 72, false)?;
+    assert!(gpu.opts().mxfp8_wo);
+    let seq: Vec<u32> = (0..265u32).map(|i| (i * 19 + 3) % 240).collect();
+    let _ = cpu.forward_tokens(&seq[..260], &mut cpu_st);
+    let _ = gpu.prefill(&seq[..260], false)?;
+
+    for pos in 260..265usize {
+        let cpu_l = cpu.forward_tokens(&[seq[pos]], &mut cpu_st);
+        let (_, gpu_l) = gpu.step_logits(seq[pos], pos)?;
+        let cos = cos_sim(&gpu_l, &cpu_l);
+        assert!(cos > 0.960, "pos={pos} MXFP8 Wo + in-kernel Split-K diverged: cos={cos}");
+    }
+    Ok(())
+}

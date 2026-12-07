@@ -46,7 +46,19 @@ fn inkling_chat_render_shape() {
         "<|message_system|><|content_text|>Be brief.<|end_message|>\
          <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
          <|message_user|><|content_text|>2+2?<|end_message|>\
+         <|message_model|><|content_thinking|>Respond directly.<|end_message|>\
          <|message_model|><|content_text|>"
+    );
+    let s_high = Engine::render_chat_inkling_effort(
+        None,
+        &[("user".into(), "2+2?".into())],
+        Some("high"),
+    );
+    assert_eq!(
+        s_high,
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+         <|message_user|><|content_text|>2+2?<|end_message|>\
+         <|message_model|><|content_thinking|>"
     );
 }
 

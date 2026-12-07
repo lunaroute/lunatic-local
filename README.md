@@ -27,17 +27,25 @@ kernels, native speculative decoding, and zero-bloat serving.
   - Wave32 `VK_KHR_cooperative_matrix` (`16×16×16` `s8×s8→s32` INT8 WMMA + FP16 WMMA
     FlashAttention-2 prefill) with fused `gate+up→SiTU→Q8` MoE epilogues, dedicated Async
     Compute Engine (`ACE`) queue selection, and automatic portable `dp4a` fallback (`LUNATIC_WMMA=0`).
-- **Native lossless speculative decoding:**
-  - **Adaptive DSpark** parallel block-diffusion drafter (`dflash` / Markov RNN head) with
-    GPU-resident `markov_w1`, online-softmax `p_top1` confidence gating, batched `M=2..8`
-    verification, static-grid MoE expert deduplication, and exact conv-state rollback.
+- **Native lossless & near-lossless speculative decoding:**
+  - **Super-wide Adaptive DSpark + `SuffixHashTable` (`w <= 16` CUDA Graphs):** Parallel
+    block-diffusion drafter (`mtp.safetensors` / `dflash` with factored Markov RNN, ASCII/code-weighted
+    `32K` vocabulary shortlist, and 1-sync pipelined `verify(w) -> commit -> draft` CUDA Graphs across
+    `w ∈ {1..8, 10, 12, 16}`), extended on-the-fly up to `w = 16` by a 2-way associative O(1)
+    multi-order `SuffixHashTable` (`798.4 tok/s` lossless / `890.6–1,001.2 tok/s` with `--spec-margin 0.7`
+    on RTX 5090).
   - **Prompt Lookup Decoding (`PLD`):** Exact prompt/output n-gram suffix matcher paired with
     `M<=64` INT8-WMMA burst verification and non-destructive `conv_state` snapshots (`90–127 tok/s`
-    lossless single-stream bursts on code edits and JSON updates).
+    lossless single-stream bursts on code edits and JSON updates on RDNA 3.5).
   - **MTP** (Multi-Token Prediction) speculative decoding with batched verification.
-- **Multi-slot continuous batching (`--slots N`):** Ragged INT8-WMMA multi-prompt prefill +
-    lockstep multi-stream decode up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a
-    16-CU laptop iGPU).
+- **Multi-slot continuous batching (`--slots N`) across CUDA & Vulkan:**
+  - **CUDA Blackwell (`--slots 2..64`):** Uniform `MultiSlotPool` with FP8 E4M3 ring SWA + global KV
+    caches, ragged multi-prompt Tensor-Core prefill, sub-millisecond `DtoD` duplicate-prefix slot cloning,
+    bucketed `B ∈ {2, 4, 8, 16, 32, 64}` CUDA Graphs, and on-GPU `ink2_sample_rows_f32` stochastic
+    nucleus sampling (`1,692–1,835 tok/s` @ `temp=1.0, top_p=0.95` and `2,473–2,490 tok/s` greedy across
+    64 concurrent requests on a single RTX 5090, while preserving the `c = 1` DSpark fast path).
+  - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
+    up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
 - **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/models`
   and Anthropic `/v1/messages` with SSE streaming (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
@@ -56,7 +64,7 @@ libraries are required at startup unless used):
 
 ```bash
 # Tagging a new release (bumps Cargo.toml [workspace.package] version first)
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.3.0 && git push origin v0.3.0
 ```
 
 ### Build from source
@@ -72,10 +80,19 @@ CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bi
 ### Serve a model
 
 ```bash
-# NVIDIA RTX 5090 (CUDA sm_120a): loads Thinking Machines' native safetensors + 8-token mtp.safetensors (fast FP8 input/MTP/KV + BF16 Wo default; pass --bf16 --kv-bf16 for strict BF16)
+# NVIDIA RTX 5090 (CUDA sm_120a): loads Thinking Machines' native safetensors + mtp.safetensors (w<=16 DSpark + SuffixHashTable, zero-cuBLAS, 18.93 GiB / 19,380 MiB VRAM @ 32K default)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
 
-# NVIDIA RTX 5090 @ 512K context (fits full 520K context + 8-token DSpark in 28.81 GiB VRAM!)
+# NVIDIA RTX 5090 single-user near-lossless overdrive (700–1,001 tok/s on code/structured generation)
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768 --spec-margin 0.7
+
+# NVIDIA RTX 5090 high-concurrency continuous batching (64 concurrent slots x 4K ctx in 28.0 GiB VRAM -> 1,692–1,835 tok/s @ temp=1.0, 2,490 tok/s greedy)
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --slots 64 --ctx 4096 --host 0.0.0.0 --port 8080
+
+# Bind on all interfaces or override default reasoning effort ("0" | "low" | "medium" | "high" | "max")
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --host 0.0.0.0 --port 8080 --ctx 32768 --reasoning-effort high
+
+# NVIDIA RTX 5090 @ 512K context (fits full 520K context + DSpark in 26.57 GiB VRAM!)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 524288
 
 # Vulkan (Intel/AMD): first run automatically builds the faithful .qsc sidecar cache if missing
@@ -108,44 +125,91 @@ curl -sN http://127.0.0.1:8080/v1/messages \
 lunatic-local sidecar build <model.gguf> [--align N]
 lunatic-local info <model.gguf> [--ctx N] [--slots N]
 lunatic-local bench <model.gguf> [--iters N]
-lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--port N] [--ctx N]
+lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
 ```
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
 
 Measured on NVIDIA GeForce RTX 5090 (32 GB GDDR7 @ 1,792 GB/s, CC `12.0` / `sm_120a`, 575W power limit,
-driver `595.99.02`, CUDA `13.2`, `ctx = 32,768`) loading Thinking Machines' untouched native
-checkpoint (`thinkingmachines/Inkling-2-Mini`: L0–19 `NVFP4` experts + L20–23 `MXFP8` experts + `BF16`
-dense + native 8-token `mtp.safetensors` DSpark) against clean upstream `llama.cpp` `a1973da`
-(`2026-12-01`, `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120`, `BLACKWELL_NATIVE_FP4=1`, `USE_GRAPHS=1`)
-on `ggml-org/Inkling-2-Mini-GGUF:NVFP4` (`Inkling-2-Mini-NVFP4.gguf` + `dspark-Inkling-2-Mini-Q8_0.gguf`).
+CUDA `13.1`, `ctx = 32,768`) loading Thinking Machines' untouched native checkpoint
+(`thinkingmachines/Inkling-2-Mini`: L0–19 `NVFP4` experts + L20–23 `MXFP8` experts + `BF16` dense +
+native `mtp.safetensors` DSpark) against `siphon-engine 0.1.0` (`736589d`), `Saylek / Basalt`
+(`Qwen4-35B-A3B` + `DFlash 2`), and clean upstream `llama.cpp` `a1973da` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120`).
 
-| Engine / mode | `pp512` (t/s) | `pp4096` (t/s) | `tg128` (t/s) | `tg512` code HTTP (t/s) | PPL (`README.md`) | VRAM (`ctx=32K`) |
+### 1. Single-Stream Offline & `/v1/chat/completions` Streaming (`ctx = 32,768`)
+
+| Engine / Mode | `17.5K` Prefill (cold / warm) | `tg128` (`perf_inkling`) | `/v1/chat/completions` Lossless (`temp=0`) | `/v1/chat/completions` (`--spec-margin 0.7`) | PPL (`README.md` post-1024) | Serve VRAM (`ctx=32K`) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`lunatic-local` CUDA + DSpark (`bs=8`, fast FP8 default, `BF16` `W_o`)** | **12,999.8** | **18,579.9** | **459.03** *(2.18 ms/tok; ~502 retail)* | **410.80+** | **3.40** *(3.5824 vs 3.5898 BF16)* | **21.49 GiB** |
-| **`lunatic-local` CUDA + DSpark (`bs=8`, `--bf16 --kv-bf16`)** | 10,686.7 | 12,355.0 | 361.27 *(2.77 ms/tok)* | 410.80 *(1.246 s E2E)* | 3.4053 | 23.14 GiB |
-| **`lunatic-local` CUDA plain (`m=1`, `--no-draft`)** | **12,999.8** | **18,579.9** | **158.53** *(139.22 BF16)* | — | **3.40** | **20.79 GiB** |
-| `llama.cpp` `a1973da` CUDA + DSpark (`llama-server`, `n_max=3`) | 7,405.3 | 6,070.3 | 173.68 *(163.99 wall)* | 213.24 *(217.28 dec)* | 3.5431 ± 0.2009 | 19.54 GiB |
-| `llama.cpp` `a1973da` CUDA + DSpark (`llama-server`, `n_max=7`) | 7,405.3 | 6,070.3 | 142.34 *(136.19 wall)* | 193.87 *(197.18 dec)* | 3.5431 ± 0.2009 | 19.55 GiB |
-| `llama.cpp` `a1973da` CUDA plain (`llama-bench -ngl 99 -fa 1`) | 7,405.3 | 6,070.3 | 128.82 | 129.21 | 3.5431 ± 0.2009 | ~19.0 GiB |
+| **`lunatic-local` CUDA (`w<=16` DSpark + `SuffixHashTable` + `PrefixCache`)** | **16,411** / **92,868–220,034 t/s** | **571.9–597.2 t/s** *(1.67 ms/tok)* | **252.4–798.4 t/s** *(effort=high: **285.9–379.7**)* | **341.0–890.6 t/s** *(sustained **1,001.2 t/s**)* | **3.5832** | **18.93 GiB** *(19,380 MiB)* |
+| **`lunatic-local` CUDA plain (`m=1`, `--no-draft`)** | **16,411** / **92,868–220,034 t/s** | **222.3–226.6 t/s** *(4.41 ms/tok)* | 222.3 t/s | — | **3.5832** | **17.77 GiB** |
+| `siphon-engine 0.1.0` (`736589d`, native CUDA `sm_120a`) | 15,820 t/s *(no prefix cache)* | ~490 t/s | 238–462 t/s | — | ~3.60 | 18.95 GiB *(19,400 MiB)* |
+| `llama.cpp` `a1973da` CUDA + DSpark (`llama-server`, `n_max=3`) | 6,070.3 t/s *(pp4096)* | 173.68 t/s | 213.24 t/s *(code)* | — | 3.5431 ± 0.2009 | 19.54 GiB |
+| `llama.cpp` `a1973da` CUDA plain (`llama-bench -ngl 99 -fa 1`) | 6,070.3 t/s *(pp4096)* | 128.82 t/s | 129.21 t/s | — | 3.5431 ± 0.2009 | ~19.0 GiB |
 
-Key RTX 5090 highlights vs latest `llama.cpp` CUDA (`sm_120`):
-- **`2.64×` faster `tg128` decode** (`459.0` vs `173.7 tok/s`; `+27.5%` over `v0.1.0` on the same GPU) with load-time MMA-swizzled MoE weights/scales, Programmatic Dependent Launch (`PDL`), fused single-graph `propose + verify`, async graphed ShortConv/MTP commit, and coalesced `cp.async` `W8A16` projections (`W_o` kept in `BF16`).
-- **`+75.5%` faster `pp512` (`13,000 tok/s`) and `3.06×` faster `pp4096` (`18,580` vs `6,070 tok/s`)** via `1,015 TFLOP/s` `QMMA.SF.16832` FP8 input GEMMs, 64-token shared-memory staged + MMA-repacked `OMMA.SF.16864` / `QMMA.SF.16832` MoE, and 12-warp `3:1` GQA shared-KV FlashAttention-2.
-- **Lower perplexity (`3.4053` vs `3.5431`)** across the `pos = 0..1400` SWA-1024 wrap (`3.1223` post-1024) by running Thinking Machines' untouched `MXFP8` L20–23 experts and `BF16` dense weights directly without GGUF `Q8_0` re-quantization.
+#### Per-Prompt `/v1/chat/completions` Single-User Breakdown (`ctx = 32,768`, `TCP_NODELAY` SSE)
 
-### 512K Long-Context (`FP8 E4M3` Global KV, `--ctx 524288`) on Single 32 GB RTX 5090
+| Workload | Lossless Default (`--spec-margin 0.0`) | Opt-In Margin (`--spec-margin 0.7..0.8`) | Notes |
+|---|---:|---:|---|
+| **Code Edit / Refactoring (`768` tok, `effort=0`)** | **798.4 tok/s** *(8.92 tok/rnd)* | **890.6 tok/s** *(9.73 tok/rnd)* | `w <= 16` MTP + O(1) `SuffixHashTable` continuation |
+| **Rust LRU Cache + Unit Tests (`1,024` tok, `effort=0`)** | **568.5 tok/s** *(5.33 tok/rnd)* | **700.7 tok/s** *(**1,001.2 tok/s** across tok `512..1024`, `12.80 tok/rnd`)* | Crosses `1,000+ tok/s` single-user sustained in structured test blocks |
+| **Python LRU Cache (`512` tok, `effort=0`)** | **494.7–498.9 tok/s** | **539.0–557.5 tok/s** | ASCII/code-weighted `32K` MTP shortlist (`68.9–73.6%` accept) |
+| **Structured Fact List (`512` tok, `effort=0`)** | **301.3 tok/s** | **649.6–735.1 tok/s** | Zero-VRAM 1-row FP8 unembed dot check (`~0.15 us`) |
+| **Technical Explainer (`512` tok, `effort=0`)** | **284.0 tok/s** | **364.7–384.4 tok/s** | `5/5` bit-exact greedy parity when `--spec-margin 0.0` |
+| **Creative Short Story (`512` tok, `effort=0`)** | **252.4 tok/s** | **341.0–375.2 tok/s** | Open-ended high-entropy narrative |
+| **Code (`512` tok, `effort=high`)** | **379.7 tok/s** | **502.2–511.7 tok/s** | Full `<\|content_thinking\|>` chain-of-thought reasoning |
+| **Fact List (`512` tok, `effort=high`)** | **285.9 tok/s** | **350.2–370.3 tok/s** | Full `<\|content_thinking\|>` chain-of-thought reasoning |
+
+### 2. High-Concurrency Continuous Batching (`--slots 64 --ctx 4096`, `64 × 256 = 16,384` Tokens/Burst)
+
+Measured with 64 simultaneous async streaming `/v1/chat/completions` clients against a single RTX 5090
+(`28,670 MiB / 32,607 MiB` VRAM = `3.9 GiB` free headroom, `~326 W` board power), matching Saylek's exact
+64-request × 256-token methodology (`temperature = 1.0, top_p = 0.95`, `reasoning_effort = "none"`):
+
+| Workload (`64` concurrent × `256` tok) | **`lunatic-local` (`temp=1.0, top_p=0.95`)** | **`lunatic-local` (`temp=0.0` greedy)** | Saylek (`Basalt` + `Qwen4-35B-A3B` + `DFlash 2`, `temp=1.0, top_p=0.95`) | vs Saylek (`temp=1.0`) |
+|---|---:|---:|---:|---:|
+| **Code: Python LRU cache + tests** | **1,834.6 tok/s** *(1,826.7 e2e, **76 ms** TTFT p50)* | **2,490.1 tok/s** *(16,384 tok in 6.63s)* | 1,323 tok/s | **+38.7%** *(+512 tok/s)* |
+| **JSON: 25 customer records** | **1,692.1 tok/s** *(1,684.7 e2e, **135 ms** TTFT p50)* | **2,472.8 tok/s** *(16,384 tok in 6.66s)* | 1,251 tok/s | **+35.3%** *(+441 tok/s)* |
+| **Prose: 400-word reflective essay** | **1,808.0 tok/s** *(1,799.2 e2e, **92 ms** TTFT p50)* | **2,486.5 tok/s** *(16,384 tok in 6.64s)* | 1,181 tok/s | **+53.1%** *(+627 tok/s)* |
+| **64 *Distinct* Coding Prompts (no shared prefix)** | **1,592.2 tok/s** *(1,572.7 e2e, **180 ms** TTFT p50)* | — | — | Ragged Tensor-Core prefill |
+
+#### Concurrency Scaling on the Same `--slots 64` Server (`Distinct Prompts`, `temp=1.0, top_p=0.95`)
+
+| Concurrency | Aggregate Decode | End-to-End Wall | Per-User Speed | Median TTFT (`p50`) |
+|---:|---:|---:|---:|---:|
+| **`c = 1`** *(greedy DSpark fast path)* | **470.8 tok/s** *(512 tok)* | **452.0 tok/s** | **470.8 tok/s** | **47 ms** |
+| **`c = 4`** *(distinct, `temp=1.0`)* | **330.2 tok/s** | 325.8 tok/s | **82.6 tok/s** | **103 ms** |
+| **`c = 8`** *(distinct, `temp=1.0`)* | **519.1 tok/s** | 513.8 tok/s | **64.9 tok/s** | **112 ms** |
+| **`c = 16`** *(distinct, `temp=1.0`)* | **794.9 tok/s** | 785.0 tok/s | **49.7 tok/s** | **86 ms** |
+| **`c = 32`** *(distinct, `temp=1.0`)* | **1,046.7 tok/s** | 1,032.4 tok/s | **32.7 tok/s** | **141 ms** |
+| **`c = 64`** *(64 distinct prompts, `temp=1.0`)* | **1,592.2 tok/s** | 1,572.7 tok/s | **24.9 tok/s** | **180 ms** |
+
+Key RTX 5090 `sm_120a` architectural highlights:
+- **`3.44×` faster `tg128` (`597.2` vs `173.7 tok/s`), up to `798.4 tok/s` lossless (`890.6–1,001.2 tok/s` with `--spec-margin 0.7`) single-user streaming, and `19,380 MiB` Serve VRAM** via pre-captured `w ∈ {1..8, 10, 12, 16}` 1-sync `verify(w) -> commit -> draft` CUDA Graphs (`w = 16` verifies 2× tokens in `10.16 ms` vs `8.29 ms` at `w = 8`), O(1) 2-way associative `SuffixHashTable`, dedicated 9-warp `ink2_attn_res_dual_2304` (`REG:96, STACK:0`) with register-fused `ShortConv`, cluster-free parallel-token FP8 loop controllers (`8.9 us`), post-MoE side-stream L2 prefetch (`ink2_l2_prefetch_paced`), factored `[768, 5120]` MTP Markov RNN (`0.40 ms` draft), and ASCII/code-weighted `32K` shortlist.
+- **`1,692–1,835 tok/s` (`temp=1.0`) and `2,473–2,490 tok/s` (`temp=0.0`) at `c = 64` concurrent requests in `28.0 GiB` VRAM** via uniform FP8 E4M3 ring SWA (`cache_mode = 3`, `-50%` per-slot SWA memory), `ink2_mslot_bind_step` CUDA-graphed slot pointer binding, 512-pair `SM120` Tensor-Core MoE (`ink2_moe_prep_fused` + `NVFP4`/`MXFP8` `m8`), `DtoD` duplicate-prefix slot cloning, and on-GPU 256-candidate bitonic nucleus sampling (`ink2_sample_rows_f32`, `STACK:0`).
+- **Zero `cuBLAS` / zero CUDA Toolkit runtime dependency (`glibc <= 2.35`)**: 100% self-contained embedded `sm_120a` cubins talking directly to `dlopen("libcuda.so.1")`.
+
+### 3. 512K Long-Context (`FP8 E4M3` Global KV, `--ctx 524288`) on Single 32 GB RTX 5090
 
 By default (`--kv-bf16` to opt out; `--ctx > 196608` also auto-clamps default `chunk` to `1024`), `lunatic-local` stores the 8 global LLM visits' clipped K (`16× K`) and RMS-normed V (`32× V`) in hardware `FP8 E4M3` (`20 KiB/tok` total incl. MTP, zero saturation) and switches global prefill attention past 16,384 keys to double-buffered 64-key `QMMA.SF.16832` FP8 Tensor Cores:
 
 | Context Depth | Engine / Mode | NIAH (`739184` @ 25% depth) | Tail Prefill (t/s) | Decode + DSpark (t/s) | Plain Decode (t/s) | VRAM (`cuMemGetInfo`) |
 |---:|---|:---:|---:|---:|---:|---:|
-| **128K** (`131,072` tok) | **`lunatic-local` CUDA (`--ctx 135168`, default `kv_fp8` + `FP8` FA2)** | **PASS** *(exact)* | **9,894.7** *(**12,826.3** avg, 10.22s)* | **244.79** *(61.3% acc)* | 81.24 | **23.44 GiB** |
+| **128K** (`131,072` tok) | **`lunatic-local` CUDA (`--ctx 135168`, default `kv_fp8` + `FP8` FA2)** | **PASS** *(exact)* | **9,360.5** *(**10,483.0** avg, 12.50s)* | **211.81** *(47.8% acc)* | **84.87** | **19.71 GiB** |
 | **128K** (`128,000` tok) | `llama.cpp` `9452452` CUDA (`-ctk q8_0 -ctv q8_0`) | — | 1,315.5 | — | 93.56 | ~23.5 GiB |
-| **512K** (`520,000` tok) | **`lunatic-local` CUDA (`--ctx 524288`, default `kv_fp8` + `FP8` FA2)** | **PASS** *(exact)* | **4,133.2** *(**6,279.7** avg, 82.81s)* | **126.02** *(54.9% acc)* | 43.22 | **28.81 GiB** |
+| **512K** (`520,000` tok) | **`lunatic-local` CUDA (`--ctx 524288`, default `kv_fp8` + `FP8` FA2)** | **PASS** *(exact)* | **4,048.3** *(**6,070.2** avg, 85.67s)* | **115.30** *(50.5% acc)* | **41.83** | **26.57 GiB** |
 | **512K** (`520,000` tok) | `llama.cpp` `9452452` CUDA (`-ctk q8_0 -ctv q8_0`) | — | 323.3 | *OOM (`+2.58 GiB`)* | 52.70 | ~30.5 GiB *(plain)* |
 
-At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out of VRAM while `lunatic-local` fits the full model + 8-token DSpark in **`28.81 GiB`**, prefills **`12.8×` faster** (`4,133.2` tail / `6,279.7` avg vs `323.3 tok/s` via `12`-warp `3:1` GQA `KT=64` `QMMA.SF.16832` FP8 FlashAttention), and decodes **`2.39×` faster** (`126.02` vs `52.70 tok/s`).
+At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out of VRAM while `lunatic-local` fits the full model + DSpark in **`26.57 GiB`** (`> 5.3 GiB` free headroom!), prefills **`12.5×` faster** (`4,048.3` tail / `6,070.2` avg vs `323.3 tok/s` via `12`-warp `3:1` GQA `KT=64` `QMMA.SF.16832` FP8 FlashAttention), and decodes **`2.19×` faster** (`115.30` vs `52.70 tok/s`).
+
+### CUDA CLI & Environment Tuning Knobs
+
+| Flag / Variable | Default | Description |
+|---|---|---|
+| `--slots N` / `LUNATIC_SLOTS` | `1` | Allocate `N` (`1..64`) concurrent KV + `ShortConv` sequence slots (auto-caps per-slot context to fit VRAM; preserves `c = 1` greedy DSpark fast path). |
+| `--spec-margin F` / `INK_SPEC_MARGIN` | `0.0` *(100% lossless)* | Accept draft tokens within `F` logits (`e.g. 0.7`) of greedy `max_logit` via 1-row FP8 unembed dot check (`700–1,001 tok/s` single-user). |
+| `INK_NO_PREFIX_CACHE` | `0` | Set `1` to disable pinned-host zero-VRAM chunk-boundary `PrefixCache`. |
+| `INK_NO_W16` | `0` | Set `1` to cap speculative verification graphs at `w <= 8` instead of super-wide `w <= 16` + `SuffixHashTable`. |
+| `INK_ASCII_SL_BONUS` | `1.10` | Score multiplier for printable ASCII/code byte-BPE tokens when building the `32K` `MtpShortlist` from `tokenizer.json`. |
 
 ## Benchmarks (AMD RDNA 3.5 — Radeon 890M `gfx1150`, RADV Vulkan)
 

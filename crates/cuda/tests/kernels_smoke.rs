@@ -79,17 +79,42 @@ fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> R
     }
     for req in [
         "ink2_rms_norm_bf16",
+        "ink2_ctrl_fused_cluster8",
         "ink2_moe_prep_fused",
         "ink2_nvfp4_w13_swiglu",
         "ink2_nvfp4_w2",
         "ink2_mxfp8_w13_swiglu",
         "ink2_mxfp8_w2",
         "ink2_gqa_prefill_tc",
+        "ink2_gqa_prefill_fp8_tc",
         "ink2_gqa_verify_tc_splitk",
         "ink2_sconv_2d_fwd",
         "ink2_sconv_commit_batched",
         "ink2_mtp_mix_rmsnorm",
         "ink2_mtp_rnn_fused_step",
+        "ink2_mtp_base_max",
+        "ink2_bf16_tc_gemm_64x64",
+        "ink2_mxfp8_gemv_m1",
+        "ink2_w8a16_warp_ring_m8",
+        "ink2_qmma_warp_ring_m8",
+        "ink2_fp8_tc_gemm_128x128",
+        "ink2_rows_gemm",
+        "ink2_vocab_argmax_stage2",
+        "ink2_nvfp4_mlp_persistent",
+        "ink2_mxfp8_mlp_persistent",
+        "ink2_loop_bank_msgs_pass",
+        "ink2_ctrl_cluster8_fp8",
+        "ink2_ctrl_fused_fp8_nocluster",
+        "ink2_ctrl_down_rows8_fp8",
+        "ink2_ctrl_up_rows8_fp8",
+        "ink2_attn_res_rmsnorm_2304",
+        "ink2_attn_res_dual_2304",
+        "ink2_res_rmsnorm_bf16",
+        "ink2_l2_prefetch_paced",
+        "ink2_mslot_bind_step",
+        "ink2_gather_rows_bf16",
+        "ink2_sconv_commit_ragged",
+        "ink2_sample_rows_f32",
     ] {
         assert!(all_names.contains(req), "sm_120a ELF cubins missing {req}");
     }
@@ -306,7 +331,6 @@ fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()>
 #[cfg(feature = "cuda")]
 #[test]
 fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
-    use cuda::cublas::Blas;
     use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, Sm, Stream};
     use cuda::weights::LinearWeight;
     use half::bf16;
@@ -318,6 +342,8 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
     for req in [
         "ink2_w8a16_gemv_m1",
         "ink2_w8a16_gemm_m16",
+        "ink2_qmma_warp_ring_m8",
+        "ink2_mxfp8_gemv_m1",
         "ink2_fp8_tc_gemm_128x128",
         "ink2_gqa_prefill_fp8_tc",
     ] {
@@ -331,7 +357,6 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
     let sm = Sm::from_cc(dev.compute_capability()?);
     let ctx = Context::primary(&dev)?;
     let stream = Stream::new(&ctx, 0)?;
-    let blas = Blas::new(&ctx, &stream)?;
     let kernels = Kernels::load_auto(&ctx, sm)?;
 
     let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
@@ -346,7 +371,8 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
         (1, 24, 64),
         (7, 150, 192),
         (8, 150, 256),
-        (8, 150, 384),
+        (8, 150, 512),  // exercises split_k = 4 + ink2_w8a16_splitk_reduce!
+        (8, 3100, 512), // exercises split_k = 2 + ink2_w8a16_splitk_reduce!
         (8, 4120, 192),
         (69, 150, 192),
         (69, 150, 384),
@@ -373,13 +399,13 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
         d_w_bf16.write(0, bytemuck::cast_slice(&w_bf16))?;
         let lw_fp8 = LinearWeight::quantize_from_bf16(&ctx, &stream, &kernels, d_w_bf16, n, k)?;
 
-        let d_xq = DeviceBuffer::alloc(&ctx, (m * k).max(64))?;
+        let d_xq = DeviceBuffer::alloc(&ctx, (m * k).max(4 * 16 * 4608 * 4 + 4096).max(64))?;
+        d_xq.zero()?;
         let d_xs = DeviceBuffer::alloc(&ctx, (m * (k / 16).max(4)).max(64))?;
 
         // mode 0: BF16 output
         let d_out_bf = DeviceBuffer::alloc(&ctx, (m * n * 2).max(16))?;
         lw_fp8.as_ref().gemm_bf16_ex(
-            &blas,
             &kernels,
             &stream,
             d_x.ptr(),
@@ -398,12 +424,44 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
 
         // mode 1: F32 output
         let d_out_f32 = DeviceBuffer::alloc(&ctx, (m * n * 4).max(16))?;
-        lw_fp8.as_ref().gemm_f32(&blas, &kernels, &stream, d_x.ptr(), d_out_f32.ptr(), m, n, k)?;
+        lw_fp8.as_ref().gemm_f32_ex(
+            &kernels,
+            &stream,
+            d_x.ptr(),
+            d_out_f32.ptr(),
+            m,
+            n,
+            k,
+            Some((d_xq.ptr(), d_xs.ptr())),
+        )?;
         stream.synchronize()?;
         let mut got_f32 = vec![0.0f32; m * n];
         d_out_f32.read(0, bytemuck::cast_slice_mut(&mut got_f32))?;
         let cos1 = cos_sim(&got_f32, &cpu_ref);
         assert!(cos1 > 0.998, "mode=1 ({m},{n},{k}) cos={cos1}");
+
+        // Also test MXFP8 weight quantization + warp-ring / 128x128 TC GEMM when k % 32 == 0!
+        if k.is_multiple_of(32) {
+            let d_w_mx_src = DeviceBuffer::alloc(&ctx, (n * k * 2).max(16))?;
+            d_w_mx_src.write(0, bytemuck::cast_slice(&w_bf16))?;
+            let lw_mx = LinearWeight::quantize_mxfp8_from_bf16(&ctx, &stream, &kernels, d_w_mx_src, n, k)?;
+            d_out_bf.zero()?;
+            lw_mx.as_ref().gemm_bf16_ex(
+                &kernels,
+                &stream,
+                d_x.ptr(),
+                d_out_bf.ptr(),
+                m,
+                n,
+                k,
+                Some((d_xq.ptr(), d_xs.ptr())),
+            )?;
+            stream.synchronize()?;
+            d_out_bf.read(0, bytemuck::cast_slice_mut(&mut got_bf_raw))?;
+            let got_mx: Vec<f32> = got_bf_raw.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
+            let cos_mx = cos_sim(&got_mx, &cpu_ref);
+            assert!(cos_mx > 0.998, "MXFP8 mode=0 ({m},{n},{k}) cos={cos_mx}");
+        }
 
         // mode 2: softcap + unpadded_n tail -INFINITY
         if n >= 150 {
@@ -411,7 +469,6 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
             let softcap = 30.0f32;
             d_out_f32.zero()?;
             let fused = lw_fp8.as_ref().gemm_softcap_f32_ex(
-                &blas,
                 &kernels,
                 &stream,
                 d_x.ptr(),
@@ -912,10 +969,24 @@ fn moe_repacked_mma_layout_is_bit_exact_for_decode_and_prefill() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
-    use cuda::cublas::Blas;
     use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, Sm, Stream};
-    use cuda::weights::{launch_bf16_linear, LinearWeight};
+    use cuda::weights::{launch_bf16_linear, launch_bf16_linear_f32, LinearWeight};
     use half::bf16;
+
+    // Pure host unit checks for `pick_adaptive_verify_width` + `FP8_PREFILL_ATTN_KEY_THRESHOLD`:
+    assert_eq!(cuda::runner::FP8_PREFILL_ATTN_KEY_THRESHOLD, 2_048);
+    // Very low-confidence prose (`conf = 0.02`) -> picks `w = 1` (`bucket 0`, 8 routed experts!)
+    assert_eq!(cuda::runner::pick_adaptive_verify_width(&[0.02; 7], 64, 1024), (0, 1));
+    // Single-token remaining budget -> clamps cleanly to `(0, 1)`!
+    assert_eq!(cuda::runner::pick_adaptive_verify_width(&[0.95; 7], 1, 1024), (0, 1));
+    // Moderate 1-3 token confidence (`[0.65, 0.50, 0.35, 0.05, ...]`) -> picks mid width `2..=4`!
+    let (_, w_mid) = cuda::runner::pick_adaptive_verify_width(&[0.65, 0.50, 0.35, 0.05, 0.02, 0.02, 0.02], 64, 1024);
+    assert!((2..=4).contains(&w_mid), "expected mid width 2..=4, got {w_mid}");
+    // High-confidence code (`conf = 0.90`) -> picks full `w = 8` (`bucket 5`)!
+    assert_eq!(cuda::runner::pick_adaptive_verify_width(&[0.90; 7], 64, 1024), (5, 8));
+    // Clamps cleanly to remaining token budget (`rem_toks = 3` -> `w <= 3`)!
+    let (_, w_clamped) = cuda::runner::pick_adaptive_verify_width(&[0.99; 7], 3, 1024);
+    assert!(w_clamped <= 3, "expected clamped width <= 3, got {w_clamped}");
 
     if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
@@ -924,7 +995,6 @@ fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
     let sm = Sm::from_cc(dev.compute_capability()?);
     let ctx = Context::primary(&dev)?;
     let stream = Stream::new(&ctx, 0)?;
-    let blas = Blas::new(&ctx, &stream)?;
     let kernels = Kernels::load_auto(&ctx, sm)?;
 
     let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
@@ -937,9 +1007,11 @@ fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
     for &(m, n, k) in &[
         (1usize, 150usize, 256usize),
         (1, 24, 64),
-        (8, 150, 192), // n_steps = 3 (reuses 2-stage smem buffer!)
-        (8, 150, 320), // n_steps = 5
-        (8, 24, 72),   // K % 64 != 0 scalar fallback
+        (8, 150, 192),  // n_steps = 3 (reuses 2-stage smem buffer!)
+        (8, 150, 320),  // n_steps = 5
+        (8, 24, 72),    // K % 64 != 0 scalar fallback
+        (72, 150, 192), // M > 16 pure-cubin ink2_bf16_tc_gemm_64x64 (replaces cuBLAS!)
+        (72, 24, 72),   // M > 16 & K % 64 != 0 fallback in ink2_bf16_tc_gemm_64x64!
     ] {
         let x_bf16: Vec<u16> = (0..m * k)
             .map(|i| bf16::from_f32((((i * 17 + 5) % 97) as f32 - 48.0) * 0.03).to_bits())
@@ -965,7 +1037,7 @@ fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
         d_w.write(0, bytemuck::cast_slice(&w_bf16))?;
         let d_out = DeviceBuffer::alloc(&ctx, (m * n * 2).max(16))?;
 
-        launch_bf16_linear(&blas, &kernels, &stream, d_x.ptr(), d_w.ptr(), d_out.ptr(), m, n, k)?;
+        launch_bf16_linear(&kernels, &stream, d_x.ptr(), d_w.ptr(), d_out.ptr(), m, n, k)?;
         stream.synchronize()?;
 
         let mut got_raw = vec![0u16; m * n];
@@ -973,6 +1045,14 @@ fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
         let got_f32: Vec<f32> = got_raw.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
         let cos = cos_sim(&got_f32, &cpu_ref);
         assert!(cos > 0.9995, "BF16 linear ({m},{n},{k}) cos={cos}");
+
+        let d_out_f32 = DeviceBuffer::alloc(&ctx, (m * n * 4).max(16))?;
+        launch_bf16_linear_f32(&kernels, &stream, d_x.ptr(), d_w.ptr(), d_out_f32.ptr(), m, n, k)?;
+        stream.synchronize()?;
+        let mut got_f32_direct = vec![0.0f32; m * n];
+        d_out_f32.read(0, bytemuck::cast_slice_mut(&mut got_f32_direct))?;
+        let cos_f32 = cos_sim(&got_f32_direct, &cpu_ref);
+        assert!(cos_f32 > 0.9995, "BF16->F32 linear ({m},{n},{k}) cos={cos_f32}");
     }
 
     // Also verify unaligned mxfp8_scratch pointer (xq_ptr + 2) falls back cleanly instead of misaligned cp.async
@@ -987,7 +1067,7 @@ fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
     let d_xq_unaligned = DeviceBuffer::alloc(&ctx, m * k + 32)?;
     let d_xs = DeviceBuffer::alloc(&ctx, m * (k / 16) + 32)?;
     let d_out = DeviceBuffer::alloc(&ctx, m * n * 2)?;
-    lw.as_ref().gemm_bf16_ex(&blas, &kernels, &stream, d_x.ptr(), d_out.ptr(), m, n, k, Some((d_xq_unaligned.ptr() + 2, d_xs.ptr())))?;
+    lw.as_ref().gemm_bf16_ex(&kernels, &stream, d_x.ptr(), d_out.ptr(), m, n, k, Some((d_xq_unaligned.ptr() + 2, d_xs.ptr())))?;
     stream.synchronize()?;
     Ok(())
 }

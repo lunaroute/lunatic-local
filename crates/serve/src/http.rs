@@ -72,12 +72,13 @@ struct SrvCtx {
     model_name: String,
     is_inkling: bool,
     extra_stops: Vec<u32>,
+    default_effort: Option<String>,
     queue: Mutex<VecDeque<QueuedGenReq>>,
     worker_active: AtomicBool,
 }
 
 impl SrvCtx {
-    fn new(engine: SharedEngine) -> Arc<Self> {
+    fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
         let (tok, model_name, is_inkling, extra_stops) = {
             let eng = engine.lock().unwrap();
             (eng.tok.clone(), eng.model_name.clone(), eng.is_inkling(), eng.extra_stops.clone())
@@ -88,6 +89,7 @@ impl SrvCtx {
             model_name,
             is_inkling,
             extra_stops,
+            default_effort,
             queue: Mutex::new(VecDeque::new()),
             worker_active: AtomicBool::new(false),
         })
@@ -95,12 +97,20 @@ impl SrvCtx {
 }
 
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None).await
+}
+
+pub async fn serve_with_opts(
+    engine: SharedEngine,
+    addr: std::net::SocketAddr,
+    default_effort: Option<String>,
+) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let ctx = SrvCtx::new(engine);
+    let ctx = SrvCtx::new(engine, default_effort);
     eprintln!("lunatic-local serve: http://{addr} (/v1/chat/completions, /v1/messages)");
     loop {
         let (stream, _) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
         let ctx = ctx.clone();
         let io = TokioIo::new(stream);
         tokio::spawn(async move {
@@ -187,11 +197,12 @@ struct Job {
 
 /// Enqueue generation without touching the GPU mutex; spawn scheduler worker if idle.
 fn start(ctx: Arc<SrvCtx>, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
+    let eff = req.reasoning_effort.as_deref().or(ctx.default_effort.as_deref());
     let prompt = if ctx.is_inkling {
         crate::Engine::render_chat_inkling_effort(
             req.system.as_deref(),
             &req.messages,
-            req.reasoning_effort.as_deref(),
+            eff,
         )
     } else {
         crate::Engine::render_chat(req.system.as_deref(), &req.messages)
@@ -200,7 +211,7 @@ fn start(ctx: Arc<SrvCtx>, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u3
     let prompt_tokens = ids.len();
     let max_new = req.max_new;
     let thinking = !matches!(
-        req.reasoning_effort.as_deref().map(str::trim),
+        eff.map(str::trim),
         None | Some("none") | Some("0") | Some("0.0")
     );
     let mut stops = vec![ctx.tok.eos()];
@@ -262,23 +273,23 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// accumulate ids, emit text deltas at utf-8 boundaries; returns token count
+/// O(1)-per-token incremental UTF-8 decoder: decodes each token's raw bytes once,
+/// holding back only incomplete trailing UTF-8 sequences across chunks.
 async fn deltas(
     job: &Job,
     mut rx: mpsc::UnboundedReceiver<u32>,
     emit: &mut (dyn FnMut(String) -> bool + Send),
 ) -> usize {
-    let mut ids: Vec<u32> = Vec::new();
-    let mut sent = 0usize;
+    let mut pending: Vec<u8> = Vec::with_capacity(64);
     let mut count = 0usize;
     while let Some(t) = rx.recv().await {
-        ids.push(t);
         count += 1;
-        if let Ok(bytes) = job.tok.decode_bytes(&ids) {
-            let end = utf8_boundary(&bytes);
-            if end > sent {
-                let delta = String::from_utf8_lossy(&bytes[sent..end]).into_owned();
-                sent = end;
+        if let Ok(bytes) = job.tok.decode_bytes(&[t]) {
+            pending.extend_from_slice(&bytes);
+            let end = utf8_boundary(&pending);
+            if end > 0 {
+                let delta = String::from_utf8_lossy(&pending[..end]).into_owned();
+                pending.drain(..end);
                 if !emit(delta) {
                     break;
                 }

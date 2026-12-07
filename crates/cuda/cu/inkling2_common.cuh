@@ -624,6 +624,7 @@ struct Ink2W8A16GemmArgs {
     const uint8_t* w_codes;
     const float* w_scales;
     void* out;
+    uint64_t scratch;
     int32_t m;
     int32_t n;
     int32_t k;
@@ -717,6 +718,123 @@ struct Ink2VocabRedArgs {
     int32_t unpadded_vocab;
     int32_t num_parts;
 };
+
+struct Ink2SpecAcceptArgs {
+    int32_t* round_io;
+    int32_t bs;
+    int32_t width;
+};
+
+struct Ink2ShortlistGatherArgs {
+    const int32_t* pairs;
+    int32_t* sl_ids;
+    const uint8_t* src_u_codes;
+    const float* src_u_scales;
+    uint8_t* dst_u_codes;
+    float* dst_u_scales;
+    const uint8_t* src_f_codes;
+    const float* src_f_scales;
+    const bf16_t* src_f_bias;
+    uint8_t* dst_f_codes;
+    float* dst_f_scales;
+    bf16_t* dst_f_bias;
+    int32_t count;
+    int32_t hidden;
+    int32_t rank;
+    int32_t vocab_size;
+};
+
+struct Ink2RowsGemmSeg {
+    const uint8_t* w_codes;
+    const void* w_scales;
+    const bf16_t* x_bf16;
+    void* out;
+    int32_t n;
+    int32_t tile_end;
+    int32_t flags; // bit0 = is_mxfp8, bit1 = is_bf16_w, bit2 = evict_first
+    int32_t _pad;
+};
+static_assert(sizeof(Ink2RowsGemmSeg) == 48, "Ink2RowsGemmSeg layout");
+
+struct Ink2RowsGemmArgs {
+    Ink2RowsGemmSeg seg[3];
+    int32_t* argmax_idxs;
+    int32_t seg_count;
+    int32_t m;
+    int32_t k;
+    int32_t mode; // 0 = bf16, 1 = f32, 2 = softcap f32, 3 = tile argmax
+    float softcap;
+    int32_t unpadded_n;
+};
+static_assert(sizeof(Ink2RowsGemmArgs) == 176, "Ink2RowsGemmArgs layout");
+
+struct Ink2LoopBankPassArgs {
+    const void* bank_sources[4];
+    const float* all_queries;
+    float* msg_f32_out;
+    bf16_t* msg_norm_out;
+    int32_t num_bank_sources;
+    int32_t num_msgs;
+    int32_t tokens;
+    int32_t hidden;
+    float ares_eps;
+    float ctrl_eps;
+};
+static_assert(sizeof(Ink2LoopBankPassArgs) == 80, "Ink2LoopBankPassArgs layout");
+
+struct Ink2CtrlClusterFp8Args {
+    const float* dests[3];
+    const bf16_t* dest_norms[3];
+    const float* msgs[3];
+    const bf16_t* msg_norms[3];
+    const uint8_t* down_codes[3];
+    const float* down_scales[3];
+    const uint8_t* gf_codes[3];
+    const float* gf_scales[3];
+    const bf16_t* norm_ws[3];
+    bf16_t* norm_outs[3];
+    bf16_t* scratch_hs;
+    float* ctrl_outs;
+    uint32_t* ctrs;
+    int32_t dest_norm_stride;
+    int32_t msg_norm_stride;
+    int32_t tokens;
+    int32_t hidden;
+    int32_t rank;
+    int32_t n_mods;
+    float norm_eps;
+    int32_t _pad;
+};
+static_assert(sizeof(Ink2CtrlClusterFp8Args) == 296, "Ink2CtrlClusterFp8Args layout");
+
+struct Ink2PrefetchL2Args {
+    const void* ptrs[4];
+    uint32_t sizes[4];
+};
+static_assert(sizeof(Ink2PrefetchL2Args) == 48, "Ink2PrefetchL2Args layout");
+
+LF_DEV uint64_t ink2_evict_first_policy() {
+    return 0ull;
+}
+
+LF_DEV void ink2_cp_async16_evict(void* smem, const void* g, uint64_t policy) {
+    (void)policy;
+#if LF_ARCH >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(lf_smem_u32(smem)), "l"(g) : "memory");
+#else
+    *(int4*)smem = *(const int4*)g;
+#endif
+}
+
+LF_DEV void ink2_prefetch_l2_bulk(const void* g, uint32_t bytes) {
+#if LF_ARCH >= 900
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(g), "r"(bytes) : "memory");
+#else
+    (void)g;
+    (void)bytes;
+#endif
+}
 
 // Block-wide sum reduction over up to 32 warps.
 LF_DEV float ink2_block_sum(float v, float* smem) {

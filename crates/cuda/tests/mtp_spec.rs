@@ -292,3 +292,172 @@ fn concurrent_runners_open_and_capture_graphs_safely() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn adaptive_verify_widths_and_cs_pruned_mtp_are_bit_identical_to_fixed_bs8() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let prompt: Vec<u32> = vec![11, 34, 77, 120, 199, 42, 8, 91, 15, 63];
+
+    // Fixed bs=8 reference vs adaptive verify (`w in {1, 2, 4, 8}`) on low-confidence prose + mixed high-confidence streak!
+    let mut fixed_opts = cuda::CudaOpts::fast(true);
+    fixed_opts.adaptive_spec = false;
+    let mut fixed_gpu = InklingCuda::open_with_cuda_opts(dir.path(), 256, 32, fixed_opts)?;
+    let (fixed_out, fixed_stats) = fixed_gpu.generate_stream(&prompt, 44, None, &mut |_| true)?;
+
+    let mut adap_gpu = InklingCuda::open_with_cuda_opts(dir.path(), 256, 32, cuda::CudaOpts::fast(true))?;
+    let (adap_out, adap_stats) = adap_gpu.generate_stream(&prompt, 44, None, &mut |_| true)?;
+    assert_eq!(adap_out, fixed_out, "adaptive w=1..8 verify diverged from fixed bs=8");
+    assert!(
+        adap_stats.drafted < fixed_stats.drafted,
+        "expected adaptive low-conf regime to draft fewer wasted tokens ({:?} vs {:?})",
+        adap_stats,
+        fixed_stats
+    );
+
+    // Perturb frequent continuation token `[234, 234, 112]` (`conf > 0.65` -> exercises adaptive `w = 2 -> w = 4/8` transitions!)
+    let hi_conf = [fixed_out[1], fixed_out[1], fixed_out[2]];
+    fixed_gpu.reset()?;
+    fixed_gpu.perturb_mtp_for_test(&hi_conf)?;
+    let (fixed_mix, _) = fixed_gpu.generate_stream(&prompt, 44, None, &mut |_| true)?;
+    assert_eq!(fixed_mix, fixed_out);
+
+    adap_gpu.reset()?;
+    adap_gpu.perturb_mtp_for_test(&hi_conf)?;
+    assert!(adap_gpu.opts().adaptive_spec);
+    let (adap_mix, mix_stats) = adap_gpu.generate_stream(&prompt, 44, None, &mut |_| true)?;
+    assert_eq!(adap_mix, fixed_out, "mixed low->high->low adaptive regime diverged");
+    assert!(mix_stats.accepted >= 3, "expected high-acc burst accepts, got {mix_stats:?}");
+    Ok(())
+}
+
+#[test]
+fn prefix_cache_chunk_boundary_hit_is_bit_identical_to_cold_prefill() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+
+    // chunk = 32, prompt = 77 tokens -> saves prefix cache at boundary = 64!
+    let prompt_a: Vec<u32> = (0..77u32).map(|i| (i * 19 + 7) % 210).collect();
+    let mut follow_up = prompt_a[..64].to_vec();
+    follow_up.extend((0..29u32).map(|i| (i * 31 + 11) % 210)); // 93 tokens sharing first 64 tokens!
+
+    // Cold reference runner (fresh open for follow_up)
+    let mut cold_gpu = InklingCuda::open(dir.path(), 256, 32, true)?;
+    let (cold_follow, _) = cold_gpu.generate_stream(&follow_up, 28, None, &mut |_| true)?;
+
+    // Cached runner: run prompt_a (saves @ 64), reset, run follow_up (hits @ 64!), reset, run unrelated short prompt (invalidates!), reset, run follow_up again!
+    let mut cached_gpu = InklingCuda::open(dir.path(), 256, 32, true)?;
+    let (out_a1, _) = cached_gpu.generate_stream(&prompt_a, 20, None, &mut |_| true)?;
+    cached_gpu.reset()?;
+    let (out_a2, _) = cached_gpu.generate_stream(&prompt_a, 20, None, &mut |_| true)?;
+    assert_eq!(out_a2, out_a1, "repeated prompt prefix-cache hit diverged from cold");
+
+    cached_gpu.reset()?;
+    let (hit_follow, _) = cached_gpu.generate_stream(&follow_up, 28, None, &mut |_| true)?;
+    assert_eq!(hit_follow, cold_follow, "follow-up turn prefix-cache hit diverged from cold prefill");
+
+    // Unrelated short prompt overwrites pos 0..12 -> must invalidate cache so subsequent follow_up recomputes cleanly!
+    cached_gpu.reset()?;
+    let short_unrelated: Vec<u32> = vec![201, 202, 203, 204, 205, 206];
+    let _ = cached_gpu.generate_stream(&short_unrelated, 8, None, &mut |_| true)?;
+    cached_gpu.reset()?;
+    let (recomputed_follow, _) = cached_gpu.generate_stream(&follow_up, 28, None, &mut |_| true)?;
+    assert_eq!(recomputed_follow, cold_follow, "post-invalidation prefill diverged from cold");
+    Ok(())
+}
+
+#[test]
+fn multi_slot_ragged_prefill_and_batched_decode_match_single_slot_oracle() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+
+    // 1. Strict bit-exactness check on unquantized BF16 dense weights (`prompts` up to `len = 58` so both
+    //    single-slot and ragged prefill use the exact same `ink2_gqa_rel_sink_fwd` F32 attention accumulator,
+    //    including `seq #3` crossing SWA `sliding_window = 64` during decode `pos = 58..72`!)
+    let bf16_opts = cuda::CudaOpts::bf16(false);
+
+    let prompts: Vec<Vec<u32>> = vec![
+        vec![7, 19, 43, 88, 102],
+        (0..18u32).map(|i| (i * 13 + 5) % 220).collect(),
+        vec![7, 19, 43, 88, 102], // duplicate of slot 0 -> exercises `clone_seq_slot`!
+        (0..58u32).map(|i| (i * 29 + 3) % 220).collect(), // crosses SWA sliding_window = 64 during decode!
+        vec![155, 12],
+        (0..33u32).map(|i| (i * 7 + 99) % 220).collect(),
+    ];
+
+    let mut single = InklingCuda::open_with_slots(dir.path(), 256, 128, bf16_opts, 1)?;
+    let mut expected: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+    for p in &prompts {
+        single.reset()?;
+        let (out, _) = single.generate_stream(p, 10, None, &mut |_| true)?;
+        expected.push(out);
+    }
+
+    let mut multi = InklingCuda::open_with_slots(dir.path(), 256, 128, bf16_opts, 8)?;
+    assert_eq!(multi.num_slots(), 8);
+    for sl in 0..prompts.len() {
+        multi.reset_seq_slot(sl)?;
+    }
+    let reqs: Vec<(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)> = prompts
+        .iter()
+        .enumerate()
+        .map(|(sl, p)| (sl, p.as_slice(), None))
+        .collect();
+    let first_toks = multi.prefill_ragged_slots(&reqs)?;
+    let mut actual: Vec<Vec<u32>> = first_toks.iter().map(|&t| vec![t]).collect();
+    let mut cur_toks = first_toks;
+    let mut positions: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    let slots: Vec<usize> = (0..prompts.len()).collect();
+    let no_samp: Vec<Option<(cuda::CudaSampleCfg, u64)>> = vec![None; prompts.len()];
+
+    // Run 9 batched decode steps (`step 0` warms bucket=8, `step 1` captures CUDA Graph, `steps 2..9` replay Graph!)
+    for _ in 1..10 {
+        let next = multi.step_batched_slots(&slots, &cur_toks, &positions, &no_samp)?;
+        for i in 0..prompts.len() {
+            actual[i].push(next[i]);
+            positions[i] += 1;
+        }
+        cur_toks = next;
+    }
+
+    for i in 0..prompts.len() {
+        assert_eq!(actual[i], expected[i], "multi-slot seq #{i} (len={}) diverged from single-slot", prompts[i].len());
+    }
+
+    // Also exercise default fast `kv_fp8 = true` (`cache_mode = 3` FP8 SWA ring) + stochastic on-GPU sampling (`temp=1.0, top_p=0.95`)!
+    let mut fast_multi = InklingCuda::open_with_slots(dir.path(), 256, 128, cuda::CudaOpts::fast(false), 8)?;
+    for sl in 0..4 {
+        fast_multi.reset_seq_slot(sl)?;
+    }
+    let scfg = cuda::CudaSampleCfg { temp: 1.0, top_k: 0, top_p: 0.95, min_p: 0.0 };
+    let s_reqs: Vec<(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)> = (0..4)
+        .map(|sl| (sl, prompts[0].as_slice(), Some((scfg, 1000 + sl as u64 * 7919))))
+        .collect();
+    let s_first = fast_multi.prefill_ragged_slots(&s_reqs)?;
+    assert_eq!(s_first.len(), 4);
+    assert!(s_first.iter().all(|&t| t < 250));
+    let s_next = fast_multi.step_batched_slots(
+        &[0, 1, 2, 3],
+        &s_first,
+        &[prompts[0].len(); 4],
+        &[
+            Some((scfg, 2001)),
+            Some((scfg, 2002)),
+            Some((scfg, 2003)),
+            Some((scfg, 2004)),
+        ],
+    )?;
+    assert_eq!(s_next.len(), 4);
+    assert!(s_next.iter().all(|&t| t < 250));
+    Ok(())
+}
+

@@ -7,8 +7,6 @@ pub mod safetensors;
 pub mod toy_ckpt;
 
 #[cfg(feature = "cuda")]
-pub mod cublas;
-#[cfg(feature = "cuda")]
 pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod params;

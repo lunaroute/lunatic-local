@@ -37,6 +37,10 @@ mod tests {
             "--kv-bf16",
             "--kv-fp8",
             "/models/Inkling-2-Mini",
+            "--host",
+            "0.0.0.0",
+            "--reasoning-effort",
+            "high",
             "--port",
             "8080",
         ]

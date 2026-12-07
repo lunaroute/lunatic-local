@@ -54,10 +54,7 @@ fn run_cuda(
     let t0 = std::time::Instant::now();
     let mut opts = cuda::CudaOpts::fast(!no_draft);
     if bf16 {
-        opts.fp8_dense_in = false;
-        opts.fp8_unembed = false;
-        opts.fp8_mtp = false;
-        opts.fp8_prefill_attn_auto = false;
+        opts.disable_fp8_weights();
     }
     if kv_bf16 {
         opts.kv_fp8 = false;
@@ -435,6 +432,9 @@ fn main() -> Result<()> {
     let pp_len = flag_u32("--pp", 0) as usize;
     let niah_len = flag_u32("--niah", 0) as usize;
     let verify_parity = args.iter().any(|a| a == "--verify-parity");
+    if let Some(sm) = flag_str("--spec-margin") {
+        std::env::set_var("INK_SPEC_MARGIN", sm);
+    }
 
     if model.is_dir() {
         #[cfg(feature = "cuda")]

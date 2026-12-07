@@ -75,13 +75,10 @@ impl Engine {
                 let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
                 let ctx_usize = ctx as usize;
                 let auto_long = ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
-                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 4096 });
+                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
                 let mut opts = cuda::CudaOpts::fast(n_draft > 0);
                 if bf16 {
-                    opts.fp8_dense_in = false;
-                    opts.fp8_unembed = false;
-                    opts.fp8_mtp = false;
-                    opts.fp8_prefill_attn_auto = false;
+                    opts.disable_fp8_weights();
                 }
                 if kv_bf16 {
                     opts.kv_fp8 = false;
@@ -352,7 +349,10 @@ impl Engine {
             }
         }
         if effort_str == "0" {
-            s.push_str("<|message_model|><|content_text|>");
+            s.push_str(
+                "<|message_model|><|content_thinking|>Respond directly.<|end_message|>\
+                 <|message_model|><|content_text|>",
+            );
         } else {
             s.push_str("<|message_model|><|content_thinking|>");
         }
@@ -422,20 +422,58 @@ pub fn drain_generation_queue(
         let max_slots = match &eng.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(runner) => runner.num_slots(),
+            #[allow(unreachable_patterns)]
             _ => 1,
         };
-        if max_slots > 1 && init_len < 4 {
+        if max_slots > 1 && init_len < max_slots {
             drop(eng);
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            let mut prev_len = init_len;
+            let mut quiet_ticks = 0u32;
+            for _ in 0..8 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                let cur_len = queue.lock().unwrap().len();
+                if cur_len >= max_slots {
+                    break;
+                }
+                if cur_len == prev_len {
+                    quiet_ticks += 1;
+                    // Give a 2nd request up to 6 ms (`3` ticks) to finish TCP accept, then stop immediately if idle
+                    let max_quiet = if cur_len <= 1 { 3 } else { 1 };
+                    if quiet_ticks >= max_quiet {
+                        break;
+                    }
+                } else {
+                    quiet_ticks = 0;
+                    prev_len = cur_len;
+                }
+            }
             eng = engine.lock().unwrap();
         }
 
-        // Single-request fast path (preserves full DSpark + PLD speed on c1!)
-        let q_len = queue.lock().unwrap().len();
+        // Single-request fast path (preserves full DSpark + Suffix speed on greedy `c = 1`;
+        // on CUDA `--slots > 1` with `temp > 0`, use continuous-batching slots so late arrivals join immediately!)
+        let (q_len, front_is_sampled_cuda) = {
+            let q = queue.lock().unwrap();
+            let sampled_cuda = {
+                #[cfg(feature = "cuda")]
+                {
+                    matches!(&eng.backend, Backend::Cuda(_))
+                        && max_slots > 1
+                        && q.front().is_some_and(|r| r.sample.is_some())
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    false
+                }
+            };
+            (q.len(), sampled_cuda)
+        };
         if q_len == 0 {
             break;
         }
-        if q_len == 1 || max_slots <= 1 {
+        if max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
             let item = queue.lock().unwrap().pop_front().unwrap();
             let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
             let stops = item.stops;
@@ -542,6 +580,143 @@ pub fn drain_generation_queue(
                         continue;
                     }
                     st.cur_tok = tok;
+                    next_active.push(st);
+                }
+                active = next_active;
+            }
+            continue;
+        }
+
+        // Multi-slot continuous batching path for `InklingCuda` (`--slots 2..64`, greedy & stochastic sampling)!
+        #[cfg(feature = "cuda")]
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Cuda(runner) = &mut eng.backend {
+            struct CudaSlotState {
+                slot: usize,
+                cur_tok: u32,
+                pos: usize,
+                emitted: usize,
+                max_new: usize,
+                sample: Option<(cuda::CudaSampleCfg, u64)>,
+                stops: Vec<u32>,
+                tx: tokio::sync::mpsc::UnboundedSender<u32>,
+            }
+            let slot_ctx_cap = runner.slot_ctx_cap();
+            let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
+            let mut active: Vec<CudaSlotState> = Vec::with_capacity(max_slots);
+
+            loop {
+                let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
+                {
+                    let mut q = queue.lock().unwrap();
+                    while !free_slots.is_empty() && !q.is_empty() {
+                        let req = q.pop_front().unwrap();
+                        if req.ids.is_empty() || req.max_new == 0 || req.ids.len() + 2 >= slot_ctx_cap {
+                            continue;
+                        }
+                        let sl = free_slots.pop().unwrap();
+                        to_admit.push((sl, req));
+                    }
+                }
+
+                if !to_admit.is_empty() {
+                    let mut ok = true;
+                    for &(sl, _) in &to_admit {
+                        if let Err(e) = runner.reset_seq_slot(sl) {
+                            eprintln!("cuda reset_seq_slot({sl}) failed: {e:#}");
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let admit_samples: Vec<Option<(cuda::CudaSampleCfg, u64)>> = to_admit
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, (sl, r))| {
+                                r.sample.as_ref().map(|(c, seed)| {
+                                    (
+                                        cuda::CudaSampleCfg {
+                                            temp: c.temp,
+                                            top_k: c.top_k as usize,
+                                            top_p: c.top_p,
+                                            min_p: 0.0,
+                                        },
+                                        seed.wrapping_add(((*sl as u64 + 1) ^ (idx as u64 * 0x9E37_79B9)).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                                    )
+                                })
+                            })
+                            .collect();
+                        let prefill_res = {
+                            let req_views: Vec<(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)> = to_admit
+                                .iter()
+                                .zip(&admit_samples)
+                                .map(|((sl, r), cs)| (*sl, r.ids.as_slice(), *cs))
+                                .collect();
+                            runner.prefill_ragged_slots(&req_views)
+                        };
+                        match prefill_res {
+                            Ok(first_toks) => {
+                                for (((sl, req), tok0), cs) in
+                                    to_admit.into_iter().zip(first_toks).zip(admit_samples)
+                                {
+                                    if req.stops.contains(&tok0) || req.tx.send(tok0).is_err() || req.max_new <= 1 {
+                                        free_slots.push(sl);
+                                    } else {
+                                        let next_cs = cs.map(|(cfg, s)| (cfg, s.wrapping_add(0x9E37_79B9_7F4A_7C15)));
+                                        active.push(CudaSlotState {
+                                            slot: sl,
+                                            cur_tok: tok0,
+                                            pos: req.ids.len(),
+                                            emitted: 1,
+                                            max_new: req.max_new,
+                                            sample: next_cs,
+                                            stops: req.stops,
+                                            tx: req.tx,
+                                        });
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("cuda prefill_ragged_slots failed: {e:#}");
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if active.is_empty() {
+                    break;
+                }
+
+                let b_slots: Vec<usize> = active.iter().map(|s| s.slot).collect();
+                let b_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
+                let b_pos: Vec<usize> = active.iter().map(|s| s.pos).collect();
+                let b_samp: Vec<Option<(cuda::CudaSampleCfg, u64)>> = active.iter().map(|s| s.sample).collect();
+
+                let preds = match runner.step_batched_slots(&b_slots, &b_toks, &b_pos, &b_samp) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("cuda step_batched_slots failed: {e:#}");
+                        break;
+                    }
+                };
+
+                let mut next_active = Vec::with_capacity(active.len());
+                for (mut st, tok) in active.into_iter().zip(preds) {
+                    st.pos += 1;
+                    if st.stops.contains(&tok) || st.tx.send(tok).is_err() {
+                        free_slots.push(st.slot);
+                        continue;
+                    }
+                    st.emitted += 1;
+                    if st.emitted >= st.max_new || st.pos + 1 >= slot_ctx_cap {
+                        free_slots.push(st.slot);
+                        continue;
+                    }
+                    st.cur_tok = tok;
+                    if let Some((_, ref mut seed)) = st.sample {
+                        *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    }
                     next_active.push(st);
                 }
                 active = next_active;
