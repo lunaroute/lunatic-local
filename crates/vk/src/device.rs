@@ -5,7 +5,18 @@ use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::sync::Mutex;
 
-pub(crate) type PipeKey = (u64, usize, u32, u32, Vec<(u32, u32)>);
+pub(crate) type PipeKey = (u64, usize, u32, u32, u32, Vec<(u32, u32)>);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CoopMatCaps {
+    pub supported: bool,
+    pub f16_m: u32,
+    pub f16_n: u32,
+    pub f16_k: u32,
+    pub i8_m: u32,
+    pub i8_n: u32,
+    pub i8_k: u32,
+}
 
 pub struct Gpu {
     pub entry: ash::Entry,
@@ -18,6 +29,8 @@ pub struct Gpu {
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub subgroup: (u32, u32, u32),
+    pub coopmat: CoopMatCaps,
+    pub coopmat_modes: Vec<String>,
     /// total bytes requested through alloc() — the footprint we own
     pub allocated: std::sync::atomic::AtomicU64,
     /// shared compiled compute pipelines (1 per unique shader+spec instead of 1 per tensor!)
@@ -73,15 +86,113 @@ impl Gpu {
                 .position(|(_, f)| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .ok_or_else(|| anyhow!("no compute queue"))? as u32;
 
+            // Probe extensions & Vulkan 1.1/1.2/1.3 + KHR_cooperative_matrix features
+            let ext_props = instance.enumerate_device_extension_properties(physical)?;
+            let has_ext = |name: &CStr| -> bool {
+                ext_props.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == name)
+            };
+            let has_coopmat = has_ext(ash::khr::cooperative_matrix::NAME);
+            let mut coopmat = CoopMatCaps::default();
+            let mut coopmat_modes = Vec::new();
+            if has_coopmat {
+                let cm_inst = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+                if let Ok(modes) = cm_inst.get_physical_device_cooperative_matrix_properties(physical) {
+                    for p in &modes {
+                        if p.scope == vk::ScopeKHR::SUBGROUP {
+                            let ctn = |t: vk::ComponentTypeKHR| -> String {
+                                match t {
+                                    vk::ComponentTypeKHR::FLOAT16 => "f16".into(),
+                                    vk::ComponentTypeKHR::FLOAT32 => "f32".into(),
+                                    vk::ComponentTypeKHR::SINT8 => "i8".into(),
+                                    vk::ComponentTypeKHR::UINT8 => "u8".into(),
+                                    vk::ComponentTypeKHR::SINT32 => "i32".into(),
+                                    vk::ComponentTypeKHR::UINT32 => "u32".into(),
+                                    o => format!("t{}", o.as_raw()),
+                                }
+                            };
+                            coopmat_modes.push(format!(
+                                "{}x{}x{} {}x{}+{}->{}",
+                                p.m_size, p.n_size, p.k_size, ctn(p.a_type), ctn(p.b_type), ctn(p.c_type), ctn(p.result_type)
+                            ));
+                            if p.a_type == vk::ComponentTypeKHR::FLOAT16
+                                && p.b_type == vk::ComponentTypeKHR::FLOAT16
+                                && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                                && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                                && coopmat.f16_m == 0
+                            {
+                                coopmat.supported = true;
+                                coopmat.f16_m = p.m_size;
+                                coopmat.f16_n = p.n_size;
+                                coopmat.f16_k = p.k_size;
+                            }
+                            if p.a_type == vk::ComponentTypeKHR::SINT8
+                                && p.b_type == vk::ComponentTypeKHR::SINT8
+                                && p.c_type == vk::ComponentTypeKHR::SINT32
+                                && p.result_type == vk::ComponentTypeKHR::SINT32
+                                && coopmat.i8_m == 0
+                            {
+                                coopmat.supported = true;
+                                coopmat.i8_m = p.m_size;
+                                coopmat.i8_n = p.n_size;
+                                coopmat.i8_k = p.k_size;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut feat11 = vk::PhysicalDeviceVulkan11Features::default();
+            let mut feat12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut feat13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut feat_cm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+            {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut feat11)
+                    .push_next(&mut feat12)
+                    .push_next(&mut feat13);
+                if has_coopmat {
+                    f2 = f2.push_next(&mut feat_cm);
+                }
+                instance.get_physical_device_features2(physical, &mut f2);
+            }
+            if !has_coopmat || feat_cm.cooperative_matrix == 0 {
+                coopmat = CoopMatCaps::default();
+            }
+
+            let mut en11 = vk::PhysicalDeviceVulkan11Features::default()
+                .storage_buffer16_bit_access(feat11.storage_buffer16_bit_access != 0);
+            let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
+                .shader_float16(feat12.shader_float16 != 0)
+                .shader_int8(feat12.shader_int8 != 0)
+                .storage_buffer8_bit_access(feat12.storage_buffer8_bit_access != 0)
+                .vulkan_memory_model(feat12.vulkan_memory_model != 0)
+                .vulkan_memory_model_device_scope(feat12.vulkan_memory_model_device_scope != 0);
+            let mut en13 = vk::PhysicalDeviceVulkan13Features::default()
+                .subgroup_size_control(feat13.subgroup_size_control != 0)
+                .compute_full_subgroups(feat13.compute_full_subgroups != 0)
+                .shader_integer_dot_product(feat13.shader_integer_dot_product != 0);
+            let mut en_cm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default()
+                .cooperative_matrix(coopmat.supported);
+
+            let mut enabled_exts: Vec<*const c_char> = Vec::new();
+            if coopmat.supported {
+                enabled_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            }
+
             let priorities = [1.0f32];
             let queue_info = vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
                 .queue_priorities(&priorities);
-            let device = instance.create_device(
-                physical,
-                &vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&queue_info)),
-                None,
-            )?;
+            let mut dev_info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(std::slice::from_ref(&queue_info))
+                .enabled_extension_names(&enabled_exts)
+                .push_next(&mut en11)
+                .push_next(&mut en12)
+                .push_next(&mut en13);
+            if coopmat.supported {
+                dev_info = dev_info.push_next(&mut en_cm);
+            }
+            let device = instance.create_device(physical, &dev_info, None)?;
             let queue = device.get_device_queue(queue_family, 0);
 
             let cmd_pool = device.create_command_pool(
@@ -102,6 +213,8 @@ impl Gpu {
                 props,
                 mem_props,
                 subgroup,
+                coopmat,
+                coopmat_modes,
                 allocated: std::sync::atomic::AtomicU64::new(0),
                 pipe_cache: Mutex::new(HashMap::new()),
             })
@@ -121,6 +234,11 @@ impl Gpu {
         s += &format!("max workgroup: {:?} invocations={}\n",
             self.props.limits.max_compute_work_group_size, self.props.limits.max_compute_work_group_invocations);
         s += &format!("max storage range: {} MiB\n", self.props.limits.max_storage_buffer_range / (1 << 20));
+        s += &format!("max shared memory: {} KiB\n", self.props.limits.max_compute_shared_memory_size / 1024);
+        s += &format!("coopmat: {:?}\n", self.coopmat);
+        for m in &self.coopmat_modes {
+            s += &format!("  cm: {m}\n");
+        }
         for (i, h) in self.mem_props.memory_heaps.iter().enumerate() {
             if h.size > 0 {
                 s += &format!("heap[{}]: {:.2} GiB flags=0x{:x}\n", i, h.size as f64 / (1u64 << 30) as f64, h.flags.as_raw());

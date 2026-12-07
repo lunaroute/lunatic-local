@@ -1,24 +1,20 @@
 #version 450
-// Q8_0 decode GEMV via dp4a (Inkling 2 Mini attention projections: 36% of active bytes).
-// Sidecar Q8 layout:
-//   codes  : n_blocks * 32 B per row (8 u32s per 32-weight block)
-//   params : n_blocks * 2 B per row (f16 scale per block, 2 per u32)
-// One subgroup (32 lanes) per output row, 8 rows per WG.
-// 4 lanes per 32-elem block (2 u32s = 8 weights per lane) => 8 blocks = 256 weights/iter.
-// Zero barrier(), zero idiv in hot loop, butterfly subgroupShuffleXor reduction.
-//
-// Bindings: 0 codes, 1 params, 2 int8 acts, 3 act scales, 4 out.
-// Push: {n_rows, n_blocks, mode} (mode 0 = store acc; mode 1 = out[r] *= sigmoid(acc))
+// Q8_0 decode GEMV via dp4a with ivec2 64-bit loads and explicit scalar accumulators.
+// Spec consts:
+//   M (id=0): batch size (1..=4 scalar fast path; >4 array fallback)
+//   ONE_ROW (id=1): 0 = 8 rows/WG (1 warp/row, dispatch ceil(n_rows/8))
+//                   1 = 1 row/WG (8 warps/row cooperating on K, dispatch n_rows) — 8x occupancy for small n_rows!
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint M = 1;
+layout(constant_id = 1) const uint ONE_ROW = 0;
 
-layout(binding = 0) readonly buffer Cd { int codes[]; } c;
+layout(binding = 0) readonly buffer Cd { ivec2 codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
-layout(binding = 2) readonly buffer A  { int a[]; } act;
+layout(binding = 2) readonly buffer A  { ivec2 a[]; } act;
 layout(binding = 3) readonly buffer S  { float s[]; } asc;
 layout(binding = 4) buffer O { float outv[]; } o;
 
@@ -28,57 +24,125 @@ layout(push_constant) uniform PC {
     uint mode;     // 0 = store, 1 = sigmoid_mul_inplace
 } pc;
 
+shared float sm0[8];
+shared float sm1[8];
+shared float sm2[8];
+shared float sm3[8];
+
 float h16_idx(uint idx) {
     uint w = p.params[idx >> 1u];
     return unpackHalf2x16(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u)).x;
 }
 
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
 void main() {
-    uint lane = gl_LocalInvocationIndex & 31u;
-    uint warp = gl_LocalInvocationIndex >> 5u;
-    uint row = gl_WorkGroupID.x * 8u + warp;
+    uint tid = gl_LocalInvocationIndex;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    uint row = (ONE_ROW != 0u) ? gl_WorkGroupID.x : (gl_WorkGroupID.x * 8u + warp);
     if (row >= pc.n_rows) { return; }
 
-    uint lb = lane >> 2u;   // 0..7 blocks per warp iter
-    uint sub = lane & 3u;   // 0..3 quarter of 32-elem block (2 u32s = 8 weights)
-    uint cbase = row * pc.n_blocks * 8u;
+    uint sub = tid & 3u;
+    uint blk0 = (ONE_ROW != 0u) ? (tid >> 2u) : (lane >> 2u);
+    uint blk_step = (ONE_ROW != 0u) ? 64u : 8u;
+    uint cbase = row * pc.n_blocks * 4u;
     uint pbase = row * pc.n_blocks;
+
+    if (M <= 4u) {
+        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+        for (uint blk = blk0; blk < pc.n_blocks; blk += blk_step) {
+            ivec2 wv = c.codes[cbase + blk * 4u + sub];
+            float d = h16_idx(pbase + blk);
+            {
+                ivec2 av = act.a[blk * 4u + sub];
+                acc0 += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[blk];
+            }
+            if (M > 1u) {
+                uint mb = pc.n_blocks + blk;
+                ivec2 av = act.a[mb * 4u + sub];
+                acc1 += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[mb];
+            }
+            if (M > 2u) {
+                uint mb = 2u * pc.n_blocks + blk;
+                ivec2 av = act.a[mb * 4u + sub];
+                acc2 += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[mb];
+            }
+            if (M > 3u) {
+                uint mb = 3u * pc.n_blocks + blk;
+                ivec2 av = act.a[mb * 4u + sub];
+                acc3 += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[mb];
+            }
+        }
+        acc0 = warp_sum(acc0);
+        if (M > 1u) { acc1 = warp_sum(acc1); }
+        if (M > 2u) { acc2 = warp_sum(acc2); }
+        if (M > 3u) { acc3 = warp_sum(acc3); }
+
+        if (ONE_ROW != 0u) {
+            if (lane == 0u) {
+                sm0[warp] = acc0;
+                if (M > 1u) { sm1[warp] = acc1; }
+                if (M > 2u) { sm2[warp] = acc2; }
+                if (M > 3u) { sm3[warp] = acc3; }
+            }
+            barrier();
+            if (tid == 0u) {
+                float s0 = sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7];
+                if (pc.mode == 1u) { o.outv[row] *= 1.0 / (1.0 + exp(-s0)); } else { o.outv[row] = s0; }
+                if (M > 1u) {
+                    float s1 = sm1[0]+sm1[1]+sm1[2]+sm1[3]+sm1[4]+sm1[5]+sm1[6]+sm1[7];
+                    if (pc.mode == 1u) { o.outv[pc.n_rows + row] *= 1.0 / (1.0 + exp(-s1)); } else { o.outv[pc.n_rows + row] = s1; }
+                }
+                if (M > 2u) {
+                    float s2 = sm2[0]+sm2[1]+sm2[2]+sm2[3]+sm2[4]+sm2[5]+sm2[6]+sm2[7];
+                    if (pc.mode == 1u) { o.outv[2u * pc.n_rows + row] *= 1.0 / (1.0 + exp(-s2)); } else { o.outv[2u * pc.n_rows + row] = s2; }
+                }
+                if (M > 3u) {
+                    float s3 = sm3[0]+sm3[1]+sm3[2]+sm3[3]+sm3[4]+sm3[5]+sm3[6]+sm3[7];
+                    if (pc.mode == 1u) { o.outv[3u * pc.n_rows + row] *= 1.0 / (1.0 + exp(-s3)); } else { o.outv[3u * pc.n_rows + row] = s3; }
+                }
+            }
+        } else if (lane == 0u) {
+            if (pc.mode == 1u) {
+                o.outv[row] *= 1.0 / (1.0 + exp(-acc0));
+                if (M > 1u) { o.outv[pc.n_rows + row] *= 1.0 / (1.0 + exp(-acc1)); }
+                if (M > 2u) { o.outv[2u * pc.n_rows + row] *= 1.0 / (1.0 + exp(-acc2)); }
+                if (M > 3u) { o.outv[3u * pc.n_rows + row] *= 1.0 / (1.0 + exp(-acc3)); }
+            } else {
+                o.outv[row] = acc0;
+                if (M > 1u) { o.outv[pc.n_rows + row] = acc1; }
+                if (M > 2u) { o.outv[2u * pc.n_rows + row] = acc2; }
+                if (M > 3u) { o.outv[3u * pc.n_rows + row] = acc3; }
+            }
+        }
+        return;
+    }
 
     float acc[M];
     for (uint m = 0u; m < M; ++m) { acc[m] = 0.0; }
-    for (uint base = 0u; base < pc.n_blocks; base += 8u) {
-        uint blk = base + lb;
-        if (blk < pc.n_blocks) {
-            uint coff = cbase + blk * 8u + sub * 2u;
-            int w0 = c.codes[coff];
-            int w1 = c.codes[coff + 1u];
-            float d = h16_idx(pbase + blk);
-            for (uint m = 0u; m < M; ++m) {
-                uint m_blk = m * pc.n_blocks + blk;
-                uint aoff = m_blk * 8u + sub * 2u;
-                int dot = dotPacked4x8EXT(w0, act.a[aoff])
-                        + dotPacked4x8EXT(w1, act.a[aoff + 1u]);
-                acc[m] += float(dot) * d * asc.s[m_blk];
-            }
+    for (uint blk = blk0; blk < pc.n_blocks; blk += blk_step) {
+        ivec2 wv = c.codes[cbase + blk * 4u + sub];
+        float d = h16_idx(pbase + blk);
+        for (uint m = 0u; m < M; ++m) {
+            uint m_blk = m * pc.n_blocks + blk;
+            ivec2 av = act.a[m_blk * 4u + sub];
+            acc[m] += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[m_blk];
         }
     }
-
-    for (uint m = 0u; m < M; ++m) {
-        acc[m] += subgroupShuffleXor(acc[m], 16u);
-        acc[m] += subgroupShuffleXor(acc[m], 8u);
-        acc[m] += subgroupShuffleXor(acc[m], 4u);
-        acc[m] += subgroupShuffleXor(acc[m], 2u);
-        acc[m] += subgroupShuffleXor(acc[m], 1u);
-    }
-
+    for (uint m = 0u; m < M; ++m) { acc[m] = warp_sum(acc[m]); }
     if (lane == 0u) {
         for (uint m = 0u; m < M; ++m) {
             uint oidx = m * pc.n_rows + row;
-            if (pc.mode == 1u) {
-                o.outv[oidx] *= 1.0 / (1.0 + exp(-acc[m]));
-            } else {
-                o.outv[oidx] = acc[m];
-            }
+            if (pc.mode == 1u) { o.outv[oidx] *= 1.0 / (1.0 + exp(-acc[m])); }
+            else { o.outv[oidx] = acc[m]; }
         }
     }
 }

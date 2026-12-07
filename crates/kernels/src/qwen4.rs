@@ -1,0 +1,553 @@
+//! Qwen4 (`qwen4exp`) Vulkan kernels: fused HC/PLE/GDN/MoE/BF16/MTP ops,
+//! parameterized Gated DeltaNet state updates, and Qwen Sparse Attention (QSA).
+
+use anyhow::Result;
+use vk::{Buf, Gpu, Pipe};
+
+pub const QWEN4_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_ops.spv"));
+pub const QWEN4_GDN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn.spv"));
+pub const QWEN4_QSA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa.spv"));
+pub const QWEN4_MM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm.spv"));
+pub const QWEN4_MOE_MM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_moe_mm.spv"));
+pub const QWEN4_GDN_CHUNK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn_chunk.spv"));
+pub const QWEN4_QSA_FA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa.spv"));
+pub const QWEN4_QSA_FA_SPARSE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_sparse.spv"));
+pub const QWEN4_QSA_DEC_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_dec_xmx.spv"));
+pub const QWEN4_QSA_IDX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_idx.spv"));
+pub const QWEN4_PF_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_pf_ops.spv"));
+
+// qwen4_pf_ops.comp op codes
+pub const PF_OP_HC_NORM_F16: u32 = 0;
+pub const PF_OP_HC_LO_SILU_F16: u32 = 1;
+pub const PF_OP_PLE_CONV_ADD: u32 = 2;
+pub const PF_OP_GDN_CONV_SILU: u32 = 3;
+pub const PF_OP_GDN_NORM_GATE_F16: u32 = 4;
+pub const PF_OP_IDX_K_POOL: u32 = 5;
+pub const PF_OP_MOE_SORT_TILES: u32 = 6;
+pub const PF_OP_SWIGLU_F16: u32 = 7;
+pub const PF_OP_MOE_SHEXP_COMBINE: u32 = 8;
+pub const PF_OP_COPY_LAST_RES: u32 = 9;
+pub const PF_OP_F32_TO_F16: u32 = 10;
+pub const PF_OP_MTP_PREP_F16: u32 = 11;
+pub const PF_OP_HC_COMBINE_NORM_F16: u32 = 12;
+pub const PF_OP_IDX_Q_PREP_F16: u32 = 13;
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_pf_op(
+    gpu: &Gpu,
+    spec_op: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+) -> Result<Pipe> {
+    pipe_q4_pf_op8(gpu, spec_op, b0, b1, b2, b3, b4, b5, b5, b5)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_pf_op8(
+    gpu: &Gpu,
+    spec_op: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(
+        QWEN4_PF_OPS_SPV,
+        &[b0, b1, b2, b3, b4, b5, b6, b7],
+        32,
+        256,
+        &[(0, spec_op)],
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4QsaFa {
+    pub layer: u32,
+    pub ctx: u32,
+    pub n_head: u32,
+    pub n_kv: u32,
+    pub n_tokens: u32,
+    pub scale: f32,
+    pub mask_stride: u32,
+    pub tmask_stride: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_qsa_fa_opt(
+    gpu: &Gpu,
+    kv_q8: bool,
+    sparse: bool,
+    q_buf: &Buf,
+    gate: &Buf,
+    kv_cache: &Buf,
+    out_f16: &Buf,
+    frame: &Buf,
+    smask: &Buf,
+    tmask: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(
+        QWEN4_QSA_FA_SPV,
+        &[q_buf, gate, kv_cache, out_f16, frame, smask, tmask],
+        32,
+        256,
+        &[(0, kv_q8 as u32), (1, sparse as u32)],
+        16,
+    )
+}
+
+pub fn pipe_q4_qsa_fa(
+    gpu: &Gpu,
+    q_buf: &Buf,
+    gate: &Buf,
+    kv_cache: &Buf,
+    out_f16: &Buf,
+    frame: &Buf,
+) -> Result<Pipe> {
+    pipe_q4_qsa_fa_opt(gpu, false, false, q_buf, gate, kv_cache, out_f16, frame, frame, frame)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4QsaFaSparse {
+    pub layer: u32,
+    pub ctx: u32,
+    pub n_head: u32,
+    pub n_kv: u32,
+    pub n_tokens: u32,
+    pub top_blk: u32,
+    pub scale: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_qsa_fa_sparse(
+    gpu: &Gpu,
+    kv_q8: bool,
+    q_buf: &Buf,
+    gate: &Buf,
+    kv_cache: &Buf,
+    out_f16: &Buf,
+    frame: &Buf,
+    union_blks: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(
+        QWEN4_QSA_FA_SPARSE_SPV,
+        &[q_buf, gate, kv_cache, out_f16, frame, union_blks],
+        28,
+        256,
+        &[(0, kv_q8 as u32)],
+        16,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4QsaDecXmx {
+    pub layer: u32,
+    pub ctx: u32,
+    pub n_head: u32,
+    pub n_kv: u32,
+    pub top_blk: u32,
+    pub split_k: u32,
+    pub scale: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_qsa_dec_xmx(
+    gpu: &Gpu,
+    spec_op: u32,
+    kv_q8: bool,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+) -> Result<Pipe> {
+    let wg = if spec_op == 0 { 128u32 } else { 256u32 };
+    gpu.new_pipe_sg(
+        QWEN4_QSA_DEC_XMX_SPV,
+        &[b0, b1, b2, b3, b4, b5],
+        28,
+        wg,
+        &[(0, spec_op), (1, kv_q8 as u32), (2, wg)],
+        16,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4QsaIdx {
+    pub layer: u32,
+    pub max_pool: u32,
+    pub q_off: u32,
+    pub q_cnt: u32,
+    pub top_blk: u32,
+    pub scale: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_qsa_idx(
+    gpu: &Gpu,
+    spec_op: u32,
+    idx_q_f16: &Buf,
+    idx_pool: &Buf,
+    scores_f16: &Buf,
+    sel_blocks: &Buf,
+    frame: &Buf,
+) -> Result<Pipe> {
+    let wg = if spec_op == 0 { 128u32 } else { 256u32 };
+    gpu.new_pipe_sg(
+        QWEN4_QSA_IDX_SPV,
+        &[idx_q_f16, idx_pool, scores_f16, sel_blocks, frame],
+        24,
+        wg,
+        &[(0, spec_op), (1, wg)],
+        16,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4GdnChunk {
+    pub block: u32,
+    pub n_v_heads: u32,
+    pub n_k_heads: u32,
+    pub conv_dim: u32,
+    pub snap_stride: u32,
+    pub n_tokens: u32,
+}
+
+pub fn pipe_q4_gdn_chunk(
+    gpu: &Gpu,
+    qkv: &Buf,
+    gb: &Buf,
+    state: &Buf,
+    out: &Buf,
+    frame: &Buf,
+) -> Result<Pipe> {
+    pipe_q4_gdn_chunk_opt(gpu, false, qkv, gb, state, out, frame)
+}
+
+pub fn pipe_q4_gdn_chunk_opt(
+    gpu: &Gpu,
+    qkv_f16: bool,
+    qkv: &Buf,
+    gb: &Buf,
+    state: &Buf,
+    out: &Buf,
+    frame: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(QWEN4_GDN_CHUNK_SPV, &[qkv, gb, state, out, frame], 24, 256, &[(0, qkv_f16 as u32)], 16)
+}
+
+pub const Q4_MOE_IQ4XS: u32 = 0;
+pub const Q4_MOE_Q4K: u32 = 1;
+pub const Q4_MOE_Q5K: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4MoeMm {
+    pub m: u32,
+    pub k: u32,
+    pub k_exp: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_moe_mm(
+    gpu: &Gpu,
+    mode: u32,
+    fmt: u32,
+    bn: u32,
+    out_f16: bool,
+    codes: &Buf,
+    params: &Buf,
+    x_f16: &Buf,
+    sorted_slots: &Buf,
+    tile_table: &Buf,
+    aux_in: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(
+        QWEN4_MOE_MM_SPV,
+        &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out],
+        12,
+        256,
+        &[(0, mode), (1, fmt), (2, bn), (3, out_f16 as u32)],
+        16,
+    )
+}
+
+// qwen4_mm.comp FMT codes
+pub const Q4_MM_Q8: u32 = 0;
+pub const Q4_MM_Q4K: u32 = 1;
+pub const Q4_MM_Q5K: u32 = 2;
+pub const Q4_MM_Q6K: u32 = 3;
+pub const Q4_MM_BF16: u32 = 4;
+pub const Q4_MM_F32: u32 = 5;
+pub const Q4_MM_F16: u32 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4Mm {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub split_k: u32,
+    pub hc: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_mm(
+    gpu: &Gpu,
+    fmt: u32,
+    x_f16: bool,
+    out_mode: u32,
+    bm: u32,
+    bn: u32,
+    codes: &Buf,
+    params: &Buf,
+    x: &Buf,
+    y: &Buf,
+    aux_in: &Buf,
+    aux_out: &Buf,
+) -> Result<Pipe> {
+    pipe_q4_mm_acc(gpu, fmt, x_f16, out_mode, bm, bn, false, codes, params, x, y, aux_in, aux_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_mm_acc(
+    gpu: &Gpu,
+    fmt: u32,
+    x_f16: bool,
+    out_mode: u32,
+    bm: u32,
+    bn: u32,
+    f16_acc: bool,
+    codes: &Buf,
+    params: &Buf,
+    x: &Buf,
+    y: &Buf,
+    aux_in: &Buf,
+    aux_out: &Buf,
+) -> Result<Pipe> {
+    let wg = if (bm == 128 || bm == 64) && bn == 256 { 512u32 } else { 128u32 };
+    let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
+    gpu.new_pipe_sg(
+        QWEN4_MM_SPV,
+        &[codes, params, x, y, aux_in, aux_out],
+        20,
+        wg,
+        &[(0, fmt), (1, x_f16 as u32), (2, out_mode), (3, bm), (4, bn), (5, wg), (6, f16_acc as u32), (7, sg_m)],
+        16,
+    )
+}
+
+// qwen4_ops.comp op codes
+pub const Q4_OP_HC_NORM_Q: u32 = 0;
+pub const Q4_OP_HC_LO_SILU_Q: u32 = 1;
+pub const Q4_OP_HC_GATE_MIX_Q: u32 = 2;
+pub const Q4_OP_HC_COMBINE: u32 = 3;
+pub const Q4_OP_PLE_GATE_NORM: u32 = 4;
+pub const Q4_OP_PLE_CONV_ADD: u32 = 5;
+pub const Q4_OP_GDN_CONV_SILU: u32 = 6;
+pub const Q4_OP_GDN_QK_NORM_GB: u32 = 7;
+pub const Q4_OP_GDN_NORM_GATE_Q: u32 = 8;
+pub const Q4_OP_ROUTER_TOP8: u32 = 9;
+pub const Q4_OP_ROUTER_DEDUP: u32 = 10;
+pub const Q4_OP_SWIGLU_Q: u32 = 11;
+pub const Q4_OP_MOE_SHEXP_COMBINE: u32 = 12;
+pub const Q4_OP_GEMV_BF16: u32 = 13;
+pub const Q4_OP_MTP_PREP_Q: u32 = 14;
+pub const Q4_OP_HC_COMBINE_NORM_Q: u32 = 15;
+
+// qwen4_qsa.comp op codes
+pub const QSA_OP_PREP: u32 = 0;
+pub const QSA_OP_IDX_PREP: u32 = 1;
+pub const QSA_OP_IDX_SCORE: u32 = 2;
+pub const QSA_OP_IDX_TOPK: u32 = 3;
+pub const QSA_OP_ATTN_GATE_Q: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4Op {
+    pub op: u32,
+    pub a0: u32,
+    pub a1: u32,
+    pub a2: u32,
+    pub a3: u32,
+    pub a4: u32,
+    pub f0: f32,
+    pub f1: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn q4_op_push(op: u32, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, f0: f32, f1: f32) -> Vec<u8> {
+    bytemuck::bytes_of(&PcQ4Op { op, a0, a1, a2, a3, a4, f0, f1 }).to_vec()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4Gdn {
+    pub block: u32,
+    pub n_v_heads: u32,
+    pub n_k_heads: u32,
+    pub s_v: u32,
+    pub conv_dim: u32,
+    pub snap_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4Qsa {
+    pub op: u32,
+    pub layer: u32,
+    pub ctx: u32,
+    pub n_head: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub n_rot: u32,
+    pub top_blk: u32,
+    pub f0: f32,
+    pub f1: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_op(
+    gpu: &Gpu,
+    spec_op: u32,
+    batch_m: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+) -> Result<Pipe> {
+    pipe_q4_op7(gpu, spec_op, batch_m, b0, b1, b2, b3, b4, b5, b5)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_op7(
+    gpu: &Gpu,
+    spec_op: u32,
+    batch_m: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(
+        QWEN4_OPS_SPV,
+        &[b0, b1, b2, b3, b4, b5, b6],
+        32,
+        256,
+        &[(0, spec_op), (1, batch_m)],
+    )
+}
+
+pub fn pipe_q4_gdn(
+    gpu: &Gpu,
+    batch_m: u32,
+    qkv: &Buf,
+    gb: &Buf,
+    state: &Buf,
+    out: &Buf,
+    frame: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(QWEN4_GDN_SPV, &[qkv, gb, state, out, frame], 24, 128, &[(0, batch_m)])
+}
+
+pub fn pipe_q8_m_opt(
+    gpu: &Gpu,
+    m: u32,
+    one_row: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(
+        crate::inkling::GEMV_Q8_SPV,
+        &[codes, params, q8, sa, out],
+        12,
+        256,
+        &[(0, m), (1, one_row as u32)],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_qsa(
+    gpu: &Gpu,
+    spec_op: u32,
+    batch_m: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+) -> Result<Pipe> {
+    pipe_q4_qsa_kv(gpu, spec_op, batch_m, false, b0, b1, b2, b3, b4, b5, b6, b7)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_qsa_kv(
+    gpu: &Gpu,
+    spec_op: u32,
+    batch_m: u32,
+    kv_q8: bool,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(
+        QWEN4_QSA_SPV,
+        &[b0, b1, b2, b3, b4, b5, b6, b7],
+        40,
+        256,
+        &[(0, spec_op), (1, batch_m), (2, kv_q8 as u32)],
+    )
+}
+
+/// Expert-indexed dp4a GEMV (`gemv_id_misc.comp`) with optional `M > 1` static-grid deduplication.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(
+        crate::inkling::GEMV_ID_MISC_SPV,
+        &[codes, params, q8, sa, ids_or_dedup, r_weight, out],
+        20,
+        256,
+        &[(0, fmt), (1, m)],
+    )
+}

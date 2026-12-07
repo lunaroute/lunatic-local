@@ -1,0 +1,365 @@
+#version 450
+// Split-K (SK=8) GQA-8 XMX Cooperative Matrix (`8x16x16 f16xf16->f32`, SIMD16) Decode Attention
+// for Qwen4 QSA (both dense `n_pool <= 512` and sparse `n_pool > 512`!).
+//
+// Reads every K/V row ONCE across all 8 GQA query heads (8x less KV bandwidth: 356 MB -> 44 MB for M=2!)
+// and splits 512 blocks across SK=8 WGs (32 WGs for M=2 -> saturates all 12 Xe3 cores with only 8 loop iters!).
+//
+// Spec consts:
+//   0: SPEC_OP (0 = Split-K XMX partials, 1 = Reduce SK partials + sigmoid(gate) + int8 quant)
+//   1: KV_Q8   (0 = packed F16 KV, 1 = Q8_0 KV)
+//   2: WG_SIZE (128 for op 0, 256 for op 1)
+//
+// Bindings (op 0):
+//   0: q_buf    [M, n_head * 256] f32
+//   1: kv_u32   [n_qsa, ctx, 2, n_kv, head_u32]
+//   2: sel      [M, top_blk u32]
+//   3: part_o   [M, SK, n_head, 256] f32
+//   4: part_ml  [M, SK, n_head, 2] f32   ([m, l])
+//   5: frame    [pos0]
+// Bindings (op 1):
+//   0: gate     [M, n_head * 256] f32
+//   1: part_o   [M, SK, n_head, 256] f32
+//   2: part_ml  [M, SK, n_head, 2] f32
+//   3: out_q8   [M, n_head * 64 u32]
+//   4: out_sa   [M, n_head * 8] f32
+//   5: frame    [pos0]
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+
+layout(local_size_x_id = 2) in;
+
+layout(constant_id = 0) const uint SPEC_OP = 0u;
+layout(constant_id = 1) const uint KV_Q8   = 0u;
+layout(constant_id = 2) const uint WG_SIZE = 128u;
+
+layout(binding = 0) readonly buffer B0f { float f[]; } b0f;
+layout(binding = 1) readonly buffer B1u { uint  u[]; } b1u;
+layout(binding = 1) readonly buffer B1f { float f[]; } b1f;
+layout(binding = 2) readonly buffer B2u { uint  u[]; } b2u;
+layout(binding = 2) readonly buffer B2f { float f[]; } b2f;
+layout(binding = 3) buffer B3f          { float f[]; } b3f;
+layout(binding = 3) writeonly buffer B3u { uint u[]; } b3u;
+layout(binding = 4) buffer B4f          { float f[]; } b4f;
+layout(binding = 5) readonly buffer B5u { uint  u[]; } b5u;
+
+layout(push_constant) uniform PC {
+    uint layer;
+    uint ctx;
+    uint n_head;   // 16
+    uint n_kv;     // 2
+    uint top_blk;  // 512
+    uint split_k;  // 8
+    float scale;   // 1/sqrt(256)
+} pc;
+
+const uint HD  = 256u;
+const uint HD2 = 128u;
+const uint SD  = 130u;
+const uint SC  = 18u;
+const uint SCF = 34u;
+
+const uint DEC_Q_SZ  = (SPEC_OP == 0u) ? (8u * SD) : 1u;
+const uint DEC_KV_SZ = (SPEC_OP == 0u) ? (32u * SD) : 1u;
+
+shared f16vec2 sh_q[DEC_Q_SZ];
+shared f16vec2 sh_kv[DEC_KV_SZ];
+shared float   sh_s[8u * SCF];
+shared f16vec2 sh_p[8u * SC];
+shared float   sh_m[8];
+shared float   sh_l[8];
+shared float   sh_alpha[8];
+shared uint    sh_kpos[32];
+
+void load_kv_row_sg(uint kb, uint dst, uint lane) {
+    if (KV_Q8 == 0u) {
+        [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+            uint k2 = p * 16u + lane;
+            sh_kv[dst + k2] = f16vec2(unpackHalf2x16(b1u.u[kb + k2]));
+        }
+    } else {
+        uint sw = (lane < 4u) ? b1u.u[kb + lane] : 0u;
+        vec2 sc01 = unpackHalf2x16(subgroupShuffle(sw, 0u));
+        vec2 sc23 = unpackHalf2x16(subgroupShuffle(sw, 1u));
+        vec2 sc45 = unpackHalf2x16(subgroupShuffle(sw, 2u));
+        vec2 sc67 = unpackHalf2x16(subgroupShuffle(sw, 3u));
+        float d0 = (lane < 8u) ? sc01.x : sc01.y;
+        float d1 = (lane < 8u) ? sc23.x : sc23.y;
+        float d2 = (lane < 8u) ? sc45.x : sc45.y;
+        float d3 = (lane < 8u) ? sc67.x : sc67.y;
+        uint w0 = b1u.u[kb + 4u + 0u * 16u + lane];
+        uint w1 = b1u.u[kb + 4u + 1u * 16u + lane];
+        uint w2 = b1u.u[kb + 4u + 2u * 16u + lane];
+        uint w3 = b1u.u[kb + 4u + 3u * 16u + lane];
+        sh_kv[dst + (0u * 16u + lane) * 2u + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 0, 8)),  float(bitfieldExtract(int(w0), 8, 8)))  * d0);
+        sh_kv[dst + (0u * 16u + lane) * 2u + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 16, 8)), float(bitfieldExtract(int(w0), 24, 8))) * d0);
+        sh_kv[dst + (1u * 16u + lane) * 2u + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 0, 8)),  float(bitfieldExtract(int(w1), 8, 8)))  * d1);
+        sh_kv[dst + (1u * 16u + lane) * 2u + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 16, 8)), float(bitfieldExtract(int(w1), 24, 8))) * d1);
+        sh_kv[dst + (2u * 16u + lane) * 2u + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w2), 0, 8)),  float(bitfieldExtract(int(w2), 8, 8)))  * d2);
+        sh_kv[dst + (2u * 16u + lane) * 2u + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w2), 16, 8)), float(bitfieldExtract(int(w2), 24, 8))) * d2);
+        sh_kv[dst + (3u * 16u + lane) * 2u + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w3), 0, 8)),  float(bitfieldExtract(int(w3), 8, 8)))  * d3);
+        sh_kv[dst + (3u * 16u + lane) * 2u + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w3), 16, 8)), float(bitfieldExtract(int(w3), 24, 8))) * d3);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // ---- OP 1: Reduce SK partials + sigmoid(gate) + int8 quant (256 threads = 1 WG per head per token!) ----
+    if (SPEC_OP == 1u) {
+        uint h = gl_WorkGroupID.x;
+        uint tok_m = gl_WorkGroupID.y;
+        uint sk = pc.split_k;
+
+        // Load m[0..sk] and l[0..sk] for (tok_m, h)
+        float m_tot = -3.4e38;
+        float ms[8];
+        float ls[8];
+        for (uint s = 0u; s < sk; ++s) {
+            uint ml_off = ((tok_m * sk + s) * pc.n_head + h) * 2u;
+            ms[s] = b2f.f[ml_off];
+            ls[s] = b2f.f[ml_off + 1u];
+            if (ls[s] > 0.0) { m_tot = max(m_tot, ms[s]); }
+        }
+        float l_tot = 0.0;
+        float o_tot = 0.0;
+        for (uint s = 0u; s < sk; ++s) {
+            if (ls[s] > 0.0) {
+                float w = exp(ms[s] - m_tot);
+                l_tot += ls[s] * w;
+                uint o_off = ((tok_m * sk + s) * pc.n_head + h) * HD + tid;
+                o_tot += b1f.f[o_off] * w;
+            }
+        }
+        uint g_off = (tok_m * pc.n_head + h) * HD + tid;
+        float out_v = (l_tot > 0.0) ? ((o_tot / l_tot) / (1.0 + exp(-b0f.f[g_off]))) : 0.0;
+
+        // Quantize 8 groups of 32 elements (note: sg size is 16 here! Use sh_s to reduce pairs of 16-lane subgroups into 32-elem Q8 blocks!)
+        uint grp32 = tid >> 5u;   // 0..7
+        uint sub16 = (tid >> 4u) & 1u;
+        uint lane16 = tid & 15u;
+        float amax16 = subgroupMax(abs(out_v));
+        if (lane16 == 0u) { sh_s[grp32 * 2u + sub16] = amax16; }
+        barrier();
+        float amax = max(sh_s[grp32 * 2u], sh_s[grp32 * 2u + 1u]);
+        float d = amax / 127.0;
+        float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        int q = clamp(int(round(out_v * inv)), -127, 127);
+        int q1 = subgroupShuffleXor(q, 1u);
+        int q2 = subgroupShuffleXor(q, 2u);
+        int q3 = subgroupShuffleXor(q1, 2u);
+        uint qblk = (tok_m * pc.n_head + h) * 8u + grp32;
+        if ((tid & 3u) == 0u) {
+            uint packed = (uint(q) & 0xFFu)
+                        | ((uint(q1) & 0xFFu) << 8u)
+                        | ((uint(q2) & 0xFFu) << 16u)
+                        | ((uint(q3) & 0xFFu) << 24u);
+            b3u.u[qblk * 8u + ((tid & 31u) >> 2u)] = packed;
+        }
+        if ((tid & 31u) == 0u) {
+            b4f.f[qblk] = d;
+        }
+        return;
+    }
+
+    // ---- OP 0: Split-K GQA-8 XMX Attention (Dispatch: (split_k, M * n_kv, 1)) ----
+    uint sk_id = gl_WorkGroupID.x;
+    uint tok_m = gl_WorkGroupID.y / pc.n_kv;
+    uint kvh = gl_WorkGroupID.y - tok_m * pc.n_kv;
+    uint sg = tid >> 4u;    // 0..7
+    uint lane = tid & 15u;  // 0..15
+
+    uint q_pos = b5u.u[0] + tok_m;
+    uint n_pool = (q_pos + 1u) >> 2u;
+    bool is_sparse = n_pool > pc.top_blk;
+
+    // Determine key-iteration range for this split_k slice!
+    uint iter_start = 0u;
+    uint iter_end = 0u;
+    bool do_tail = false;
+    uint n_tail = 0u;
+    if (is_sparse) {
+        // 512 selected blocks -> 64 iterations of 8 blocks (32 keys), divided evenly across SK!
+        uint total_blk_iters = (pc.top_blk + 7u) >> 3u;
+        uint per_sk = (total_blk_iters + pc.split_k - 1u) / pc.split_k;
+        iter_start = sk_id * per_sk;
+        iter_end = min((sk_id + 1u) * per_sk, total_blk_iters);
+        n_tail = q_pos + 1u - (n_pool << 2u);
+        do_tail = (sk_id == pc.split_k - 1u) && (n_tail > 0u);
+    } else {
+        // Dense: 0..=q_pos in 32-key tiles, divided across SK!
+        uint total_tiles = (q_pos + 1u + 31u) >> 5u;
+        uint per_sk = (total_tiles + pc.split_k - 1u) / pc.split_k;
+        iter_start = sk_id * per_sk;
+        iter_end = min((sk_id + 1u) * per_sk, total_tiles);
+    }
+
+    uint h0 = kvh * 8u;
+    // Empty split fast exit!
+    if (iter_start >= iter_end && !do_tail) {
+        if (tid < 8u) {
+            uint ml_off = ((tok_m * pc.split_k + sk_id) * pc.n_head + h0 + tid) * 2u;
+            b4f.f[ml_off] = -3.4e38;
+            b4f.f[ml_off + 1u] = 0.0;
+        }
+        return;
+    }
+
+    uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
+    uint slot_stride = 2u * pc.n_kv * head_u32;
+    uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
+
+    // Load 8 GQA query heads (pre-scaled by 1/sqrt(256)) into sh_q
+    {
+        uint qb_base = ((tok_m * pc.n_head) + h0 + sg) * HD;
+        uint dst = sg * SD;
+        [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+            uint k2 = p * 16u + lane;
+            sh_q[dst + k2] = f16vec2(vec2(b0f.f[qb_base + k2 * 2u], b0f.f[qb_base + k2 * 2u + 1u]) * pc.scale);
+        }
+    }
+    if (tid < 8u) {
+        sh_m[tid] = -3.4e38;
+        sh_l[tid] = 0.0;
+        sh_alpha[tid] = 1.0;
+    }
+    barrier();
+
+    uint d0 = sg * 32u;
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> o0 =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> o1 =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+
+    uint sel_base = tok_m * pc.top_blk;
+    uint n_loop = (iter_end > iter_start ? (iter_end - iter_start) : 0u) + (do_tail ? 1u : 0u);
+    uint n_main = (iter_end > iter_start) ? (iter_end - iter_start) : 0u;
+
+    for (uint step = 0u; step < n_loop; ++step) {
+        if (tid < 32u) {
+            if (is_sparse) {
+                if (step < n_main) {
+                    uint bi = (iter_start + step) * 8u + (tid >> 2u);
+                    if (bi < pc.top_blk) {
+                        uint blk = b2u.u[sel_base + bi];
+                        sh_kpos[tid] = (blk << 2u) + (tid & 3u);
+                    } else {
+                        sh_kpos[tid] = 0xFFFFFFFFu;
+                    }
+                } else {
+                    sh_kpos[tid] = (tid < n_tail) ? ((n_pool << 2u) + tid) : 0xFFFFFFFFu;
+                }
+            } else {
+                uint kp = (iter_start + step) * 32u + tid;
+                sh_kpos[tid] = (kp <= q_pos) ? kp : 0xFFFFFFFFu;
+            }
+        }
+        barrier();
+
+        for (uint c = sg; c < 32u; c += 8u) {
+            uint dst = c * SD;
+            uint kp = sh_kpos[c];
+            if (kp != 0xFFFFFFFFu) {
+                load_kv_row_sg(kv_layer_base + kp * slot_stride + kvh * head_u32, dst, lane);
+            } else {
+                [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+                    sh_kv[dst + p * 16u + lane] = f16vec2(0.0);
+                }
+            }
+        }
+        barrier();
+
+        if (sg < 2u) {
+            uint c0 = sg * 16u;
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s_tile =
+                coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint ks = 0u; ks < 16u; ++ks) {
+                coopMatLoad(ma, sh_q,  ks * 8u, SD, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, sh_kv, c0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutColumnMajor);
+                s_tile = coopMatMulAdd(ma, mb, s_tile);
+            }
+            uint col = c0 + lane;
+            bool valid_k = sh_kpos[col] != 0xFFFFFFFFu;
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                sh_s[e * SCF + col] = valid_k ? s_tile[e] : -3.4e38;
+            }
+        }
+        barrier();
+
+        {
+            uint sb = sg * SCF;
+            float s0 = sh_s[sb + lane * 2u];
+            float s1 = sh_s[sb + lane * 2u + 1u];
+            float m_blk = subgroupMax(max(s0, s1));
+            float m_old = sh_m[sg];
+            if (m_blk > -1e30) {
+                float m_new = max(m_old, m_blk);
+                float alpha = (m_old > -1e30) ? exp(m_old - m_new) : 0.0;
+                float p0 = (s0 > -1e30) ? exp(s0 - m_new) : 0.0;
+                float p1 = (s1 > -1e30) ? exp(s1 - m_new) : 0.0;
+                float l_blk = subgroupAdd(p0 + p1);
+                sh_p[sg * SC + lane] = f16vec2(p0, p1);
+                if (lane == 0u) {
+                    sh_alpha[sg] = alpha;
+                    sh_l[sg] = sh_l[sg] * alpha + l_blk;
+                    sh_m[sg] = m_new;
+                }
+            } else {
+                sh_p[sg * SC + lane] = f16vec2(0.0);
+                if (lane == 0u) { sh_alpha[sg] = 1.0; }
+            }
+        }
+        barrier();
+
+        for (uint c = sg; c < 32u; c += 8u) {
+            uint dst = c * SD;
+            uint kp = sh_kpos[c];
+            if (kp != 0xFFFFFFFFu) {
+                load_kv_row_sg(kv_layer_base + kp * slot_stride + (pc.n_kv + kvh) * head_u32, dst, lane);
+            } else {
+                [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+                    sh_kv[dst + p * 16u + lane] = f16vec2(0.0);
+                }
+            }
+        }
+        barrier();
+
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            float a = sh_alpha[e];
+            o0[e] *= a;
+            o1[e] *= a;
+        }
+        [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+            coopMatLoad(ma, sh_p, ks * 8u, SC, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb, sh_kv, (ks * 16u) * SD + (d0 >> 1u),        SD, gl_CooperativeMatrixLayoutRowMajor);
+            o0 = coopMatMulAdd(ma, mb, o0);
+            coopMatLoad(mb, sh_kv, (ks * 16u) * SD + ((d0 + 16u) >> 1u), SD, gl_CooperativeMatrixLayoutRowMajor);
+            o1 = coopMatMulAdd(ma, mb, o1);
+        }
+        barrier();
+    }
+
+    // Write unnormalized partial O[8, 256] and (m, l) for this split_k slice!
+    uint col0 = d0 + lane;
+    uint col1 = d0 + 16u + lane;
+    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+        uint h = h0 + e;
+        uint ob = ((tok_m * pc.split_k + sk_id) * pc.n_head + h) * HD;
+        b3f.f[ob + col0] = o0[e];
+        b3f.f[ob + col1] = o1[e];
+    }
+    if (tid < 8u) {
+        uint ml_off = ((tok_m * pc.split_k + sk_id) * pc.n_head + h0 + tid) * 2u;
+        b4f.f[ml_off] = sh_m[tid];
+        b4f.f[ml_off + 1u] = sh_l[tid];
+    }
+}

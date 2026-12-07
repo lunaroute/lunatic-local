@@ -8,6 +8,7 @@
 
 pub mod elementwise;
 pub mod inkling;
+pub mod qwen4;
 
 use anyhow::{anyhow, Result};
 use quant::Canonical;

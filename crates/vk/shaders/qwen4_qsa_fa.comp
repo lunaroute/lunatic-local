@@ -1,0 +1,293 @@
+#version 450
+// Intel Xe3 XMX Cooperative Matrix (`8x16x16 f16xf16->f32`, SIMD16) Causal FlashAttention-2
+// for Qwen4 QSA prefill (hd = 256, Br = 32, Bc = 32, GQA-8) fused with sigmoid(gate) -> FP16!
+//
+// Spec consts:
+//   0: KV_Q8  (0 = packed F16 KV [128 u32/head], 1 = Q8_0 KV [4 u32 scales + 64 u32 codes = 68 u32/head])
+//   1: SPARSE (0 = dense causal, 1 = sparse top-512 4-token block mask + Bc=32 tile skip!)
+//
+// Dispatch: (ceil(N / 32), n_head, 1), local_size_x = 256 (16 subgroups of 16).
+//
+// Bindings:
+//   0: q_buf   [N, n_head * 256] f32
+//   1: gate    [N, n_head * 256] f32
+//   2: kv_u32  [n_qsa, ctx, 2(K/V), n_kv, head_u32]
+//   3: out_u32 [N, n_head * 128 u32] packed f16
+//   4: frame   [pos0, live_slot, n_slots, N_tokens]
+//   5: smask   [N, mask_stride u32] (1 bit per 4-token pooled block, SPARSE=1)
+//   6: tmask   [ceil(N/32), tmask_stride u32] (1 bit per Bc=32 KV tile, SPARSE=1)
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint KV_Q8  = 0u;
+layout(constant_id = 1) const uint SPARSE = 0u;
+
+layout(binding = 0) readonly buffer Qb  { float f[]; } qb;
+layout(binding = 1) readonly buffer Gb  { float f[]; } gb;
+layout(binding = 2) readonly buffer Kv  { uint  u[]; } kv;
+layout(binding = 3) writeonly buffer Ou { uint  u[]; } ou;
+layout(binding = 4) readonly buffer Fr  { uint  u[]; } fr;
+layout(binding = 5) readonly buffer Sm  { uint  u[]; } smask;
+layout(binding = 6) readonly buffer Tm  { uint  u[]; } tmask;
+
+layout(push_constant) uniform PC {
+    uint layer;
+    uint ctx;
+    uint n_head;       // 16
+    uint n_kv;         // 2
+    uint n_tokens;     // N (if 0, read fr.u[3])
+    float scale;       // 1/sqrt(256) = 0.0625
+    uint mask_stride;  // u32s per query row in smask
+    uint tmask_stride; // u32s per q_blk in tmask
+} pc;
+
+const uint BR = 32u;
+const uint BC = 32u;
+const uint HD = 256u;
+const uint HD2 = 128u;
+const uint SD = 130u;  // 128 f16vec2 (256 f16s) + 2 pad (520 B)
+const uint SC = 18u;   // 16 f16vec2 (32 f16s) + 2 pad
+const uint SCF = 34u;  // 32 floats + 2 pad
+
+// SLM: sh_q (16.6 KiB) + sh_kv (16.6 KiB) + sh_s (4.35 KiB) + sh_p (2.3 KiB) + row stats = 40.3 KiB < 48 KiB!
+shared f16vec2 sh_q[BR * SD];
+shared f16vec2 sh_kv[BC * SD];
+shared float   sh_s[BR * SCF];
+shared f16vec2 sh_p[BR * SC];
+shared float   sh_m[BR];
+shared float   sh_l[BR];
+shared float   sh_alpha[BR];
+
+// Load one KV row (256 elems -> 128 f16vec2) into sh_kv[dst..dst+128] across one 16-lane subgroup.
+void load_kv_row_sg(uint kb, uint dst, uint lane) {
+    if (KV_Q8 == 0u) {
+        [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+            uint k2 = p * 16u + lane;
+            sh_kv[dst + k2] = f16vec2(unpackHalf2x16(kv.u[kb + k2]));
+        }
+    } else {
+        // 4 u32 scales (8 f16s) + 64 u32 int8 codes (4 bytes/u32 = 2 f16vec2s!)
+        uint sw = (lane < 4u) ? kv.u[kb + lane] : 0u;
+        vec2 sc01 = unpackHalf2x16(subgroupShuffle(sw, 0u));
+        vec2 sc23 = unpackHalf2x16(subgroupShuffle(sw, 1u));
+        vec2 sc45 = unpackHalf2x16(subgroupShuffle(sw, 2u));
+        vec2 sc67 = unpackHalf2x16(subgroupShuffle(sw, 3u));
+        // p = 0..3 -> 16 u32s = 64 elems = 2 blocks of 32 per p! (lane < 8 -> even blk, lane >= 8 -> odd blk)
+        float d0 = (lane < 8u) ? sc01.x : sc01.y;
+        float d1 = (lane < 8u) ? sc23.x : sc23.y;
+        float d2 = (lane < 8u) ? sc45.x : sc45.y;
+        float d3 = (lane < 8u) ? sc67.x : sc67.y;
+        uint w0 = kv.u[kb + 4u + 0u * 16u + lane];
+        uint w1 = kv.u[kb + 4u + 1u * 16u + lane];
+        uint w2 = kv.u[kb + 4u + 2u * 16u + lane];
+        uint w3 = kv.u[kb + 4u + 3u * 16u + lane];
+        sh_kv[dst + (0u * 16u + lane) * 2u + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 0, 8)),  float(bitfieldExtract(int(w0), 8, 8)))  * d0);
+        sh_kv[dst + (0u * 16u + lane) * 2u + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 16, 8)), float(bitfieldExtract(int(w0), 24, 8))) * d0);
+        sh_kv[dst + (1u * 16u + lane) * 2u + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 0, 8)),  float(bitfieldExtract(int(w1), 8, 8)))  * d1);
+        sh_kv[dst + (1u * 16u + lane) * 2u + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 16, 8)), float(bitfieldExtract(int(w1), 24, 8))) * d1);
+        sh_kv[dst + (2u * 16u + lane) * 2u + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w2), 0, 8)),  float(bitfieldExtract(int(w2), 8, 8)))  * d2);
+        sh_kv[dst + (2u * 16u + lane) * 2u + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w2), 16, 8)), float(bitfieldExtract(int(w2), 24, 8))) * d2);
+        sh_kv[dst + (3u * 16u + lane) * 2u + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w3), 0, 8)),  float(bitfieldExtract(int(w3), 8, 8)))  * d3);
+        sh_kv[dst + (3u * 16u + lane) * 2u + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w3), 16, 8)), float(bitfieldExtract(int(w3), 24, 8))) * d3);
+    }
+}
+
+void main() {
+    uint q_blk = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 4u;    // 0..15
+    uint lane = tid & 15u;  // 0..15
+
+    uint pos0 = fr.u[0];
+    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : fr.u[3];
+    uint q_start = q_blk * BR;
+    if (q_start >= N) { return; }
+    uint q_len = min(BR, N - q_start);
+
+    uint gqa_rep = pc.n_head / pc.n_kv;
+    uint kvh = h / gqa_rep;
+    uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
+    uint slot_stride = 2u * pc.n_kv * head_u32;
+    uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
+
+    // 1. Load Q[q_start..q_start+q_len, h, 0..256] (pre-scaled by 1/sqrt(256)) into sh_q
+    for (uint r = sg; r < BR; r += 16u) {
+        uint dst = r * SD;
+        if (r < q_len) {
+            uint base = ((q_start + r) * pc.n_head + h) * HD;
+            [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+                uint k2 = p * 16u + lane;
+                sh_q[dst + k2] = f16vec2(vec2(qb.f[base + k2 * 2u], qb.f[base + k2 * 2u + 1u]) * pc.scale);
+            }
+        } else {
+            [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+                sh_q[dst + p * 16u + lane] = f16vec2(0.0);
+            }
+        }
+    }
+    if (tid < BR) {
+        sh_m[tid] = -3.4e38;
+        sh_l[tid] = 0.0;
+        sh_alpha[tid] = 1.0;
+    }
+    barrier();
+
+    uint sg_m = sg & 3u;
+    uint sg_d = sg >> 2u;
+    uint r0 = sg_m * 8u;
+    uint d0 = sg_d * 64u;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> o_reg[4];
+    [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+        o_reg[d] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+
+    uint max_k_pos = pos0 + q_start + q_len;
+    uint tail_safe_limit = (pos0 + q_start) & ~3u; // tiles strictly before this have zero incomplete-tail keys!
+
+    for (uint k_start = 0u; k_start < max_k_pos; k_start += BC) {
+        if (SPARSE != 0u && (k_start + BC) <= tail_safe_limit) {
+            uint k_tile = k_start >> 5u;
+            if ((tmask.u[q_blk * pc.tmask_stride + (k_tile >> 5u)] & (1u << (k_tile & 31u))) == 0u) {
+                continue;
+            }
+        }
+        uint k_len = min(BC, max_k_pos - k_start);
+
+        // 2. Load K[k_start..k_start+k_len] into sh_kv
+        for (uint c = sg; c < BC; c += 16u) {
+            uint dst = c * SD;
+            if (c < k_len) {
+                uint kb = kv_layer_base + (k_start + c) * slot_stride + kvh * head_u32;
+                load_kv_row_sg(kb, dst, lane);
+            } else {
+                [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+                    sh_kv[dst + p * 16u + lane] = f16vec2(0.0);
+                }
+            }
+        }
+        barrier();
+
+        // 3. Compute S[32, 32] = Q @ K^T via XMX + causal & exact per-query sparse top-512 block mask!
+        if (sg_d < 2u) {
+            uint c0 = sg_d * 16u;
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s_tile =
+                coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint ks = 0u; ks < 16u; ++ks) {
+                coopMatLoad(ma, sh_q,  r0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, sh_kv, c0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutColumnMajor);
+                s_tile = coopMatMulAdd(ma, mb, s_tile);
+            }
+            uint col = c0 + lane;
+            uint k_pos = k_start + col;
+            uint blk = k_pos >> 2u;
+            uint bw = blk >> 5u;
+            uint bbit = 1u << (blk & 31u);
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                uint r = r0 + e;
+                uint q_pos = pos0 + q_start + r;
+                bool keep = (r < q_len && col < k_len && k_pos <= q_pos);
+                if (SPARSE != 0u && keep) {
+                    uint n_pool = (q_pos + 1u) >> 2u;
+                    if (n_pool > 512u && k_pos < (n_pool << 2u)) {
+                        keep = (smask.u[(q_start + r) * pc.mask_stride + bw] & bbit) != 0u;
+                    }
+                }
+                sh_s[r * SCF + col] = keep ? s_tile[e] : -3.4e38;
+            }
+        }
+        barrier();
+
+        // 4. Online softmax over BC=32 keys (handles all-masked rows cleanly with zero NaNs!)
+        if (tid < BR) {
+            uint r = tid;
+            float m_old = sh_m[r];
+            float m_blk = -3.4e38;
+            uint sb = r * SCF;
+            for (uint c = 0u; c < k_len; ++c) {
+                m_blk = max(m_blk, sh_s[sb + c]);
+            }
+            if (m_blk > -1e30) {
+                float m_new = max(m_old, m_blk);
+                float alpha = (m_old > -1e30) ? exp(m_old - m_new) : 0.0;
+                float l_blk = 0.0;
+                for (uint c2 = 0u; c2 < 16u; ++c2) {
+                    uint c = c2 * 2u;
+                    float s0 = sh_s[sb + c];
+                    float s1 = sh_s[sb + c + 1u];
+                    float p0 = (c < k_len && s0 > -1e30) ? exp(s0 - m_new) : 0.0;
+                    float p1 = (c + 1u < k_len && s1 > -1e30) ? exp(s1 - m_new) : 0.0;
+                    l_blk += p0 + p1;
+                    sh_p[r * SC + c2] = f16vec2(p0, p1);
+                }
+                sh_alpha[r] = alpha;
+                sh_l[r] = sh_l[r] * alpha + l_blk;
+                sh_m[r] = m_new;
+            } else {
+                sh_alpha[r] = 1.0;
+                for (uint c2 = 0u; c2 < 16u; ++c2) {
+                    sh_p[r * SC + c2] = f16vec2(0.0);
+                }
+            }
+        }
+        barrier();
+
+        // Load V[k_start..k_start+k_len] into sh_kv
+        for (uint c = sg; c < BC; c += 16u) {
+            uint dst = c * SD;
+            if (c < k_len) {
+                uint vb = kv_layer_base + (k_start + c) * slot_stride + (pc.n_kv + kvh) * head_u32;
+                load_kv_row_sg(vb, dst, lane);
+            } else {
+                [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+                    sh_kv[dst + p * 16u + lane] = f16vec2(0.0);
+                }
+            }
+        }
+        barrier();
+
+        // 5. Rescale o_reg by alpha[r] and accumulate O += P @ V via XMX!
+        [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                o_reg[d][e] *= sh_alpha[r0 + e];
+            }
+        }
+        [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+            coopMatLoad(ma, sh_p, r0 * SC + ks * 8u, SC, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+                coopMatLoad(mb, sh_kv, (ks * 16u) * SD + ((d0 + d * 16u) >> 1u), SD, gl_CooperativeMatrixLayoutRowMajor);
+                o_reg[d] = coopMatMulAdd(ma, mb, o_reg[d]);
+            }
+        }
+        barrier();
+    }
+
+    // 6. Epilogue: O / l * sigmoid(gate) -> packed F16 out_u32[tok, h * 128 + col/2]!
+    [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+        uint col = d0 + d * 16u + lane;
+        uint col2 = col >> 1u;
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            uint r = r0 + e;
+            if (r < q_len) {
+                uint tok = q_start + r;
+                float g_val = gb.f[(tok * pc.n_head + h) * HD + col];
+                float v0 = (o_reg[d][e] / sh_l[r]) / (1.0 + exp(-g_val));
+                float v1 = subgroupShuffleXor(v0, 1u);
+                if ((lane & 1u) == 0u) {
+                    ou.u[(tok * pc.n_head + h) * HD2 + col2] = packHalf2x16(vec2(v0, v1));
+                }
+            }
+        }
+    }
+}

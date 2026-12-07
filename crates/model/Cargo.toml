@@ -15,6 +15,7 @@ sidecar = { path = "../sidecar" }
 vk = { path = "../vk", optional = true }
 anyhow = "1"
 half.workspace = true
+libc.workspace = true
 bytemuck = "1"
 
 [dev-dependencies]

@@ -1,12 +1,14 @@
 #version 450
-// Expert-indexed dp4a GEMV for the 8 non-NVFP4 expert tensors in Inkling 2 Mini:
+// Expert-indexed dp4a GEMV for quantized MoE expert tensors:
 //   FMT 0 = Q5_0   (be=32,  cb=16,  pb=6)
 //   FMT 1 = IQ4_NL (be=32,  cb=16,  pb=2)
-//   FMT 2 = IQ4_XS (be=256, cb=128, pb=8)
-//   FMT 3 = Q4_K   (be=256, cb=128, pb=16)
-//   FMT 4 = Q5_K   (be=256, cb=160, pb=16)
-// Shares the exact same activation/output/ids/r_weight interface as gemv_nvfp4_id.
-// Dispatch: (ceil(n_rows / 8), n_expert_used, 1), local_size_x = 256.
+//   FMT 2 = IQ4_XS (be=256, cb=128, pb=8)  -- 256-entry pair LUT + hoisted cnt==1 fast path
+//   FMT 3 = Q4_K   (be=256, cb=128, pb=16) -- full-warp 100% util for n_blocks==2 + hoisted cnt==1 fast path
+//   FMT 4 = Q5_K   (be=256, cb=160, pb=16) -- full-warp 100% util for n_blocks==2 + hoisted cnt==1 fast path
+// Spec const M (id=1):
+//   M == 1: direct idb.ids[slot], dispatch (ceil(n_rows/8), n_expert_used, 1)
+//   M >  1: static-grid deduplicated expert table in binding 4 ([uniq_cnt, (eid, cnt, sl[0..M])*]),
+//           dispatch (ceil(n_rows/8), M * n_expert_used, 1) — reads each unique expert ONCE!
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -14,6 +16,7 @@
 layout(local_size_x = 256) in;
 
 layout(constant_id = 0) const uint FMT = 0;
+layout(constant_id = 1) const uint M = 1;
 
 layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -26,19 +29,18 @@ layout(binding = 6) writeonly buffer O { float outv[]; } o;
 layout(push_constant) uniform PC {
     uint n_rows;         // rows per expert
     uint n_blocks;       // k / block_elems
-    uint act_stride_u32; // 0 for gate_up, k/4 for down
-    uint sa_stride;      // 0 for gate_up, k/32 for down
-    uint apply_rw;       // 0 for gate_up, 1 for down
+    uint act_stride_u32; // k/4 (for gate/up: tok = slot >> 3; for down: act_slot = slot)
+    uint sa_stride;      // k/32
+    uint apply_rw;       // 0 for gate/up, 1 for down
 } pc;
 
 const int IQ4NL_C[16] = int[16](
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 );
-shared int iq4_lut[16];
+shared int iq4_pair[256];
 
 const uint ONES = 0x01010101u;
 
-uint c8(uint off) { return (c.codes[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
 uint p8(uint off) { return (p.params[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
 float h16_p(uint off) {
     uint lo = p8(off);
@@ -56,38 +58,202 @@ void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
     }
 }
 int iq4_pack4(uint nibs) {
-    uint b0 = uint(iq4_lut[ nibs        & 15u]) & 0xFFu;
-    uint b1 = uint(iq4_lut[(nibs >>  8u) & 15u]) & 0xFFu;
-    uint b2 = uint(iq4_lut[(nibs >> 16u) & 15u]) & 0xFFu;
-    uint b3 = uint(iq4_lut[(nibs >> 24u) & 15u]) & 0xFFu;
-    return int(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+    uint i01 = (nibs & 15u) | (((nibs >> 8u) & 15u) << 4u);
+    uint i23 = ((nibs >> 16u) & 15u) | (((nibs >> 24u) & 15u) << 4u);
+    uint p01 = uint(iq4_pair[i01]) & 0xFFFFu;
+    uint p23 = uint(iq4_pair[i23]) & 0xFFFFu;
+    return int(p01 | (p23 << 16u));
+}
+
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
 }
 
 void main() {
-    if (gl_LocalInvocationIndex < 16u) {
-        iq4_lut[gl_LocalInvocationIndex] = IQ4NL_C[gl_LocalInvocationIndex];
+    if (FMT == 1u || FMT == 2u) {
+        uint ii = gl_LocalInvocationIndex;
+        iq4_pair[ii] = int((uint(IQ4NL_C[ii & 15u]) & 0xFFu) | ((uint(IQ4NL_C[ii >> 4u]) & 0xFFu) << 8u));
+        barrier();
     }
-    barrier();
 
     uint lane = gl_LocalInvocationIndex & 31u;
     uint warp = gl_LocalInvocationIndex >> 5u;
     uint row = gl_WorkGroupID.x * 8u + warp;
     if (row >= pc.n_rows) { return; }
 
-    uint slot = gl_WorkGroupID.y;
-    uint eid = idb.ids[slot];
-    uint total_row = eid * pc.n_rows + row;
-    // For gate_up (apply_rw=0), 8 slots per token share activation tok = slot >> 3;
-    // for down (apply_rw=1), each slot has its own activation (works for M=1 and M>1!).
-    uint act_slot = (pc.apply_rw == 0u) ? (slot >> 3u) : slot;
-    uint a_off = act_slot * pc.act_stride_u32;
-    uint sa_off = act_slot * pc.sa_stride;
+    uint eid;
+    uint cnt = 1u;
+    uint sl0 = 0u, sl1 = 0u, sl2 = 0u, sl3 = 0u;
+    if (M == 1u) {
+        sl0 = gl_WorkGroupID.y;
+        eid = idb.ids[sl0];
+    } else {
+        uint u = gl_WorkGroupID.y;
+        if (u >= idb.ids[0]) { return; }
+        uint ubase = 1u + u * (2u + M);
+        eid = idb.ids[ubase];
+        cnt = idb.ids[ubase + 1u];
+        sl0 = idb.ids[ubase + 2u];
+        if (M > 1u && cnt > 1u) { sl1 = idb.ids[ubase + 3u]; }
+        if (M > 2u && cnt > 2u) { sl2 = idb.ids[ubase + 4u]; }
+        if (M > 3u && cnt > 3u) { sl3 = idb.ids[ubase + 5u]; }
+    }
 
-    float acc = 0.0;
+    uint as0 = (pc.apply_rw == 0u) ? (sl0 >> 3u) : sl0;
+    uint ao0 = as0 * pc.act_stride_u32;
+    uint so0 = as0 * pc.sa_stride;
+    uint total_row = eid * pc.n_rows + row;
+
+    // Fast hoisted single-slot path (~85% of unique active experts even when M > 1!):
+    // Zero inner-loop branches and minimal GRF pressure on Intel Xe3.
+    if (M == 1u || cnt == 1u) {
+        float acc = 0.0;
+        if (FMT == 0u) {
+            uint cbase = total_row * pc.n_blocks * 4u;
+            uint pbase = total_row * pc.n_blocks * 6u;
+            for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
+                uint pb = pbase + blk * 6u;
+                float d = h16_p(pb);
+                uint qh = u32_p(pb + 2u);
+                uint cb = cbase + blk * 4u;
+                int dot = 0, asum = 0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint vui = c.codes[cb + j];
+                    uint qh_lo = (qh >> (j * 4u)) & 0xFu;
+                    uint qh_hi = (qh >> (16u + j * 4u)) & 0xFu;
+                    uint h0 = ((qh_lo & 1u) << 4u) | (((qh_lo >> 1u) & 1u) << 12u)
+                            | (((qh_lo >> 2u) & 1u) << 20u) | (((qh_lo >> 3u) & 1u) << 28u);
+                    uint h1 = ((qh_hi & 1u) << 4u) | (((qh_hi >> 1u) & 1u) << 12u)
+                            | (((qh_hi >> 2u) & 1u) << 20u) | (((qh_hi >> 3u) & 1u) << 28u);
+                    int a0 = act.a[ao0 + blk * 8u + j];
+                    int a1 = act.a[ao0 + blk * 8u + 4u + j];
+                    dot += dotPacked4x8EXT(int((vui & 0x0F0F0F0Fu) | h0), a0)
+                         + dotPacked4x8EXT(int(((vui >> 4u) & 0x0F0F0F0Fu) | h1), a1);
+                    asum += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES));
+                }
+                acc += asc.s[so0 + blk] * d * float(dot - 16 * asum);
+            }
+        } else if (FMT == 1u) {
+            uint cbase = total_row * pc.n_blocks * 4u;
+            uint pbase = total_row * pc.n_blocks * 2u;
+            for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
+                float d = h16_p(pbase + blk * 2u);
+                uint cb = cbase + blk * 4u;
+                int dot = 0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint vui = c.codes[cb + j];
+                    dot += dotPacked4x8EXT(iq4_pack4(vui & 0x0F0F0F0Fu), act.a[ao0 + blk * 8u + j])
+                         + dotPacked4x8EXT(iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu), act.a[ao0 + blk * 8u + 4u + j]);
+                }
+                acc += asc.s[so0 + blk] * d * float(dot);
+            }
+        } else if (FMT == 2u) {
+            uint ib = lane & 7u;
+            uint lb = lane >> 3u;
+            uint cbase = total_row * pc.n_blocks * 32u;
+            uint pbase = total_row * pc.n_blocks * 2u;
+            for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+                uint blk = base + lb;
+                if (blk < pc.n_blocks) {
+                    uint u0 = p.params[pbase + blk * 2u];
+                    uint u1 = p.params[pbase + blk * 2u + 1u];
+                    float d = unpackHalf2x16(u0 & 0xFFFFu).x;
+                    uint ls = ((u1 >> (8u * (ib >> 1u) + 4u * (ib & 1u))) & 0xFu)
+                            | ((((u0 >> 16u) >> (2u * ib)) & 3u) << 4u);
+                    float dl = d * float(int(ls) - 32);
+                    uint cb = cbase + blk * 32u + ib * 4u;
+                    uint sb = blk * 8u + ib;
+                    uint a0b = ao0 + sb * 8u;
+                    int dot = 0;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        uint vui = c.codes[cb + j];
+                        dot += dotPacked4x8EXT(iq4_pack4(vui & 0x0F0F0F0Fu), act.a[a0b + j])
+                             + dotPacked4x8EXT(iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu), act.a[a0b + 4u + j]);
+                    }
+                    acc += asc.s[so0 + sb] * dl * float(dot);
+                }
+            }
+        } else {
+            uint CB = (FMT == 3u) ? 128u : 160u;
+            uint cbase = total_row * pc.n_blocks * CB;
+            uint pbase = total_row * pc.n_blocks * 16u;
+            if (pc.n_blocks == 2u) {
+                uint blk = lane >> 4u;
+                uint ib = (lane >> 1u) & 7u;
+                uint h2 = lane & 1u;
+                uint cb = cbase + blk * CB;
+                uint pb = pbase + blk * 16u;
+                float d = h16_p(pb);
+                float dmin = h16_p(pb + 2u);
+                uint sc, mn;
+                scale_min_k4(ib, pb + 4u, sc, mn);
+                uint sb = blk * 8u + ib;
+                uint a0b = ao0 + sb * 8u + h2 * 4u;
+                uint sh = (ib & 1u) * 4u;
+                uint qoff = ((FMT == 3u) ? ((cb + (ib >> 1u) * 32u) >> 2u) : ((cb + 32u + (ib >> 1u) * 32u) >> 2u)) + h2 * 4u;
+                uint hoff = (cb >> 2u) + h2 * 4u;
+                int dot = 0, asum = 0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
+                    int w = (FMT == 3u) ? int(w4) : int(w4 | (((c.codes[hoff + j] >> ib) & 0x01010101u) << 4u));
+                    int av = act.a[a0b + j];
+                    dot += dotPacked4x8EXT(w, av);
+                    asum += dotPacked4x8EXT(av, int(ONES));
+                }
+                acc = asc.s[so0 + sb] * (d * float(sc) * float(dot) - dmin * float(mn) * float(asum));
+            } else {
+                uint ib = lane & 7u;
+                uint lb = lane >> 3u;
+                for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+                    uint blk = base + lb;
+                    if (blk < pc.n_blocks) {
+                        uint cb = cbase + blk * CB;
+                        uint pb = pbase + blk * 16u;
+                        float d = h16_p(pb);
+                        float dmin = h16_p(pb + 2u);
+                        uint sc, mn;
+                        scale_min_k4(ib, pb + 4u, sc, mn);
+                        uint sb = blk * 8u + ib;
+                        uint a0b = ao0 + sb * 8u;
+                        uint sh = (ib & 1u) * 4u;
+                        uint qoff = (FMT == 3u) ? ((cb + (ib >> 1u) * 32u) >> 2u) : ((cb + 32u + (ib >> 1u) * 32u) >> 2u);
+                        uint hoff = cb >> 2u;
+                        int dot = 0, asum = 0;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
+                            int w = (FMT == 3u) ? int(w4) : int(w4 | (((c.codes[hoff + j] >> ib) & 0x01010101u) << 4u));
+                            int av = act.a[a0b + j];
+                            dot += dotPacked4x8EXT(w, av);
+                            asum += dotPacked4x8EXT(av, int(ONES));
+                        }
+                        acc += asc.s[so0 + sb] * (d * float(sc) * float(dot) - dmin * float(mn) * float(asum));
+                    }
+                }
+            }
+        }
+        acc = warp_sum(acc);
+        if (lane == 0u) {
+            if (pc.apply_rw != 0u) { acc *= rwb.rw[sl0]; }
+            o.outv[sl0 * pc.n_rows + row] = acc;
+        }
+        return;
+    }
+
+    // Multi-slot shared-weight path (cnt >= 2, M > 1): reads weights ONCE for up to 4 active tokens!
+    uint as1 = (pc.apply_rw == 0u) ? (sl1 >> 3u) : sl1;
+    uint as2 = (pc.apply_rw == 0u) ? (sl2 >> 3u) : sl2;
+    uint as3 = (pc.apply_rw == 0u) ? (sl3 >> 3u) : sl3;
+    uint ao1 = as1 * pc.act_stride_u32, so1 = as1 * pc.sa_stride;
+    uint ao2 = as2 * pc.act_stride_u32, so2 = as2 * pc.sa_stride;
+    uint ao3 = as3 * pc.act_stride_u32, so3 = as3 * pc.sa_stride;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
 
     if (FMT == 0u) {
-        // Q5_0: 32 elems/block, codes = 16 B (4 u32), params = 6 B (f16 d, u32 qh).
-        // 1 lane = 1 block => 32 blocks per warp iter.
         uint cbase = total_row * pc.n_blocks * 4u;
         uint pbase = total_row * pc.n_blocks * 6u;
         for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
@@ -95,46 +261,59 @@ void main() {
             float d = h16_p(pb);
             uint qh = u32_p(pb + 2u);
             uint cb = cbase + blk * 4u;
-            uint ao = a_off + blk * 8u;
-            int dot = 0;
-            int asum = 0;
+            int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
             for (uint j = 0u; j < 4u; ++j) {
                 uint vui = c.codes[cb + j];
                 uint qh_lo = (qh >> (j * 4u)) & 0xFu;
                 uint qh_hi = (qh >> (16u + j * 4u)) & 0xFu;
-                // bit i (0..3) -> byte i bit 4
                 uint h0 = ((qh_lo & 1u) << 4u) | (((qh_lo >> 1u) & 1u) << 12u)
                         | (((qh_lo >> 2u) & 1u) << 20u) | (((qh_lo >> 3u) & 1u) << 28u);
                 uint h1 = ((qh_hi & 1u) << 4u) | (((qh_hi >> 1u) & 1u) << 12u)
                         | (((qh_hi >> 2u) & 1u) << 20u) | (((qh_hi >> 3u) & 1u) << 28u);
                 int w0 = int((vui & 0x0F0F0F0Fu) | h0);
                 int w1 = int(((vui >> 4u) & 0x0F0F0F0Fu) | h1);
-                int a0 = act.a[ao + j];
-                int a1 = act.a[ao + 4u + j];
-                dot += dotPacked4x8EXT(w0, a0) + dotPacked4x8EXT(w1, a1);
-                asum += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES));
+                { int a0 = act.a[ao0 + blk * 8u + j]; int a1 = act.a[ao0 + blk * 8u + 4u + j];
+                  d0 += dotPacked4x8EXT(w0, a0) + dotPacked4x8EXT(w1, a1);
+                  s0 += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES)); }
+                { int a0 = act.a[ao1 + blk * 8u + j]; int a1 = act.a[ao1 + blk * 8u + 4u + j];
+                  d1 += dotPacked4x8EXT(w0, a0) + dotPacked4x8EXT(w1, a1);
+                  s1 += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES)); }
+                if (M > 2u && cnt > 2u) {
+                  int a0 = act.a[ao2 + blk * 8u + j]; int a1 = act.a[ao2 + blk * 8u + 4u + j];
+                  d2 += dotPacked4x8EXT(w0, a0) + dotPacked4x8EXT(w1, a1);
+                  s2 += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES)); }
+                if (M > 3u && cnt > 3u) {
+                  int a0 = act.a[ao3 + blk * 8u + j]; int a1 = act.a[ao3 + blk * 8u + 4u + j];
+                  d3 += dotPacked4x8EXT(w0, a0) + dotPacked4x8EXT(w1, a1);
+                  s3 += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES)); }
             }
-            acc += asc.s[sa_off + blk] * d * float(dot - 16 * asum);
+            acc0 += asc.s[so0 + blk] * d * float(d0 - 16 * s0);
+            acc1 += asc.s[so1 + blk] * d * float(d1 - 16 * s1);
+            if (M > 2u && cnt > 2u) { acc2 += asc.s[so2 + blk] * d * float(d2 - 16 * s2); }
+            if (M > 3u && cnt > 3u) { acc3 += asc.s[so3 + blk] * d * float(d3 - 16 * s3); }
         }
     } else if (FMT == 1u) {
-        // IQ4_NL: 32 elems/block, codes = 16 B (4 u32), params = 2 B (f16 d).
         uint cbase = total_row * pc.n_blocks * 4u;
         uint pbase = total_row * pc.n_blocks * 2u;
         for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
             float d = h16_p(pbase + blk * 2u);
             uint cb = cbase + blk * 4u;
-            uint ao = a_off + blk * 8u;
-            int dot = 0;
+            int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
             for (uint j = 0u; j < 4u; ++j) {
                 uint vui = c.codes[cb + j];
-                dot += dotPacked4x8EXT(iq4_pack4(vui & 0x0F0F0F0Fu), act.a[ao + j])
-                     + dotPacked4x8EXT(iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu), act.a[ao + 4u + j]);
+                int w0 = iq4_pack4(vui & 0x0F0F0F0Fu);
+                int w1 = iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu);
+                d0 += dotPacked4x8EXT(w0, act.a[ao0 + blk * 8u + j]) + dotPacked4x8EXT(w1, act.a[ao0 + blk * 8u + 4u + j]);
+                d1 += dotPacked4x8EXT(w0, act.a[ao1 + blk * 8u + j]) + dotPacked4x8EXT(w1, act.a[ao1 + blk * 8u + 4u + j]);
+                if (M > 2u && cnt > 2u) { d2 += dotPacked4x8EXT(w0, act.a[ao2 + blk * 8u + j]) + dotPacked4x8EXT(w1, act.a[ao2 + blk * 8u + 4u + j]); }
+                if (M > 3u && cnt > 3u) { d3 += dotPacked4x8EXT(w0, act.a[ao3 + blk * 8u + j]) + dotPacked4x8EXT(w1, act.a[ao3 + blk * 8u + 4u + j]); }
             }
-            acc += asc.s[sa_off + blk] * d * float(dot);
+            acc0 += asc.s[so0 + blk] * d * float(d0);
+            acc1 += asc.s[so1 + blk] * d * float(d1);
+            if (M > 2u && cnt > 2u) { acc2 += asc.s[so2 + blk] * d * float(d2); }
+            if (M > 3u && cnt > 3u) { acc3 += asc.s[so3 + blk] * d * float(d3); }
         }
     } else if (FMT == 2u) {
-        // IQ4_XS: 256 elems/block, codes = 128 B (32 u32), params = 8 B (2 u32).
-        // 8 lanes per block (ib = lane & 7), 4 blocks per warp iter.
         uint ib = lane & 7u;
         uint lb = lane >> 3u;
         uint cbase = total_row * pc.n_blocks * 32u;
@@ -149,71 +328,110 @@ void main() {
                         | ((((u0 >> 16u) >> (2u * ib)) & 3u) << 4u);
                 float dl = d * float(int(ls) - 32);
                 uint cb = cbase + blk * 32u + ib * 4u;
-                uint ao = a_off + (blk * 8u + ib) * 8u;
-                int dot = 0;
+                uint sb = blk * 8u + ib;
+                uint ar = sb * 8u;
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
                 for (uint j = 0u; j < 4u; ++j) {
                     uint vui = c.codes[cb + j];
-                    dot += dotPacked4x8EXT(iq4_pack4(vui & 0x0F0F0F0Fu), act.a[ao + j])
-                         + dotPacked4x8EXT(iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu), act.a[ao + 4u + j]);
+                    int w0 = iq4_pack4(vui & 0x0F0F0F0Fu);
+                    int w1 = iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu);
+                    d0 += dotPacked4x8EXT(w0, act.a[ao0 + ar + j]) + dotPacked4x8EXT(w1, act.a[ao0 + ar + 4u + j]);
+                    d1 += dotPacked4x8EXT(w0, act.a[ao1 + ar + j]) + dotPacked4x8EXT(w1, act.a[ao1 + ar + 4u + j]);
+                    if (M > 2u && cnt > 2u) { d2 += dotPacked4x8EXT(w0, act.a[ao2 + ar + j]) + dotPacked4x8EXT(w1, act.a[ao2 + ar + 4u + j]); }
+                    if (M > 3u && cnt > 3u) { d3 += dotPacked4x8EXT(w0, act.a[ao3 + ar + j]) + dotPacked4x8EXT(w1, act.a[ao3 + ar + 4u + j]); }
                 }
-                acc += asc.s[sa_off + blk * 8u + ib] * dl * float(dot);
+                acc0 += asc.s[so0 + sb] * dl * float(d0);
+                acc1 += asc.s[so1 + sb] * dl * float(d1);
+                if (M > 2u && cnt > 2u) { acc2 += asc.s[so2 + sb] * dl * float(d2); }
+                if (M > 3u && cnt > 3u) { acc3 += asc.s[so3 + sb] * dl * float(d3); }
             }
         }
     } else {
-        // FMT 3 = Q4_K (CB=128, PB=16), FMT 4 = Q5_K (CB=160, PB=16).
         uint CB = (FMT == 3u) ? 128u : 160u;
-        uint ib = lane & 7u;
-        uint lb = lane >> 3u;
         uint cbase = total_row * pc.n_blocks * CB;
         uint pbase = total_row * pc.n_blocks * 16u;
-        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
-            uint blk = base + lb;
-            if (blk < pc.n_blocks) {
-                uint cb = cbase + blk * CB;
-                uint pb = pbase + blk * 16u;
-                float d = h16_p(pb);
-                float dmin = h16_p(pb + 2u);
-                uint sc, mn;
-                scale_min_k4(ib, pb + 4u, sc, mn);
-                uint ao = a_off + (blk * 8u + ib) * 8u;
-                float sag = asc.s[sa_off + blk * 8u + ib];
-                uint sh = (ib & 1u) * 4u;
-                int dot = 0;
-                int asum = 0;
-                if (FMT == 3u) {
-                    uint qoff = (cb + (ib >> 1u) * 32u) >> 2u;
-                    for (uint j = 0u; j < 8u; ++j) {
-                        uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
-                        int av = act.a[ao + j];
-                        dot += dotPacked4x8EXT(int(w4), av);
-                        asum += dotPacked4x8EXT(av, int(ONES));
-                    }
-                } else {
-                    uint qoff = (cb + 32u + (ib >> 1u) * 32u) >> 2u;
+        if (pc.n_blocks == 2u) {
+            uint blk = lane >> 4u;
+            uint ib = (lane >> 1u) & 7u;
+            uint h2 = lane & 1u;
+            uint cb = cbase + blk * CB;
+            uint pb = pbase + blk * 16u;
+            float d = h16_p(pb);
+            float dmin = h16_p(pb + 2u);
+            uint sc, mn;
+            scale_min_k4(ib, pb + 4u, sc, mn);
+            uint sb = blk * 8u + ib;
+            uint ar = sb * 8u + h2 * 4u;
+            uint sh = (ib & 1u) * 4u;
+            uint qoff = ((FMT == 3u) ? ((cb + (ib >> 1u) * 32u) >> 2u) : ((cb + 32u + (ib >> 1u) * 32u) >> 2u)) + h2 * 4u;
+            uint hoff = (cb >> 2u) + h2 * 4u;
+            int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
+                int w = (FMT == 3u) ? int(w4) : int(w4 | (((c.codes[hoff + j] >> ib) & 0x01010101u) << 4u));
+                { int av = act.a[ao0 + ar + j]; d0 += dotPacked4x8EXT(w, av); s0 += dotPacked4x8EXT(av, int(ONES)); }
+                { int av = act.a[ao1 + ar + j]; d1 += dotPacked4x8EXT(w, av); s1 += dotPacked4x8EXT(av, int(ONES)); }
+                if (M > 2u && cnt > 2u) { int av = act.a[ao2 + ar + j]; d2 += dotPacked4x8EXT(w, av); s2 += dotPacked4x8EXT(av, int(ONES)); }
+                if (M > 3u && cnt > 3u) { int av = act.a[ao3 + ar + j]; d3 += dotPacked4x8EXT(w, av); s3 += dotPacked4x8EXT(av, int(ONES)); }
+            }
+            float ds = d * float(sc);
+            float dm = dmin * float(mn);
+            acc0 = asc.s[so0 + sb] * (ds * float(d0) - dm * float(s0));
+            acc1 = asc.s[so1 + sb] * (ds * float(d1) - dm * float(s1));
+            if (M > 2u && cnt > 2u) { acc2 = asc.s[so2 + sb] * (ds * float(d2) - dm * float(s2)); }
+            if (M > 3u && cnt > 3u) { acc3 = asc.s[so3 + sb] * (ds * float(d3) - dm * float(s3)); }
+        } else {
+            uint ib = lane & 7u;
+            uint lb = lane >> 3u;
+            for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+                uint blk = base + lb;
+                if (blk < pc.n_blocks) {
+                    uint cb = cbase + blk * CB;
+                    uint pb = pbase + blk * 16u;
+                    float d = h16_p(pb);
+                    float dmin = h16_p(pb + 2u);
+                    uint sc, mn;
+                    scale_min_k4(ib, pb + 4u, sc, mn);
+                    uint sb = blk * 8u + ib;
+                    uint ar = sb * 8u;
+                    uint sh = (ib & 1u) * 4u;
+                    int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
+                    uint qoff = (FMT == 3u) ? ((cb + (ib >> 1u) * 32u) >> 2u) : ((cb + 32u + (ib >> 1u) * 32u) >> 2u);
                     uint hoff = cb >> 2u;
                     for (uint j = 0u; j < 8u; ++j) {
                         uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
-                        uint hb = (c.codes[hoff + j] >> ib) & 0x01010101u;
-                        int av = act.a[ao + j];
-                        dot += dotPacked4x8EXT(int(w4 | (hb << 4u)), av);
-                        asum += dotPacked4x8EXT(av, int(ONES));
+                        int w = (FMT == 3u) ? int(w4) : int(w4 | (((c.codes[hoff + j] >> ib) & 0x01010101u) << 4u));
+                        { int av = act.a[ao0 + ar + j]; d0 += dotPacked4x8EXT(w, av); s0 += dotPacked4x8EXT(av, int(ONES)); }
+                        { int av = act.a[ao1 + ar + j]; d1 += dotPacked4x8EXT(w, av); s1 += dotPacked4x8EXT(av, int(ONES)); }
+                        if (M > 2u && cnt > 2u) { int av = act.a[ao2 + ar + j]; d2 += dotPacked4x8EXT(w, av); s2 += dotPacked4x8EXT(av, int(ONES)); }
+                        if (M > 3u && cnt > 3u) { int av = act.a[ao3 + ar + j]; d3 += dotPacked4x8EXT(w, av); s3 += dotPacked4x8EXT(av, int(ONES)); }
                     }
+                    float ds = d * float(sc);
+                    float dm = dmin * float(mn);
+                    acc0 += asc.s[so0 + sb] * (ds * float(d0) - dm * float(s0));
+                    acc1 += asc.s[so1 + sb] * (ds * float(d1) - dm * float(s1));
+                    if (M > 2u && cnt > 2u) { acc2 += asc.s[so2 + sb] * (ds * float(d2) - dm * float(s2)); }
+                    if (M > 3u && cnt > 3u) { acc3 += asc.s[so3 + sb] * (ds * float(d3) - dm * float(s3)); }
                 }
-                acc += sag * (d * float(sc) * float(dot) - dmin * float(mn) * float(asum));
             }
         }
     }
 
-    acc += subgroupShuffleXor(acc, 16u);
-    acc += subgroupShuffleXor(acc, 8u);
-    acc += subgroupShuffleXor(acc, 4u);
-    acc += subgroupShuffleXor(acc, 2u);
-    acc += subgroupShuffleXor(acc, 1u);
+    acc0 = warp_sum(acc0);
+    acc1 = warp_sum(acc1);
+    if (M > 2u && cnt > 2u) { acc2 = warp_sum(acc2); }
+    if (M > 3u && cnt > 3u) { acc3 = warp_sum(acc3); }
 
     if (lane == 0u) {
         if (pc.apply_rw != 0u) {
-            acc *= rwb.rw[slot];
+            acc0 *= rwb.rw[sl0];
+            acc1 *= rwb.rw[sl1];
+            if (M > 2u && cnt > 2u) { acc2 *= rwb.rw[sl2]; }
+            if (M > 3u && cnt > 3u) { acc3 *= rwb.rw[sl3]; }
         }
-        o.outv[slot * pc.n_rows + row] = acc;
+        o.outv[sl0 * pc.n_rows + row] = acc0;
+        o.outv[sl1 * pc.n_rows + row] = acc1;
+        if (M > 2u && cnt > 2u) { o.outv[sl2 * pc.n_rows + row] = acc2; }
+        if (M > 3u && cnt > 3u) { o.outv[sl3 * pc.n_rows + row] = acc3; }
     }
 }

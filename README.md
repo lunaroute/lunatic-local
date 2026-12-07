@@ -31,7 +31,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 - **Drop-in local HTTP server:** Single binary serving both OpenAI `/v1/chat/completions`
   and Anthropic `/v1/messages` with SSE streaming, sampling (`temperature`, `top_p`, `top_k`,
   `min_p`), per-request state reset, disconnect cancellation, and automatic architecture
-  detection (`inkling2_loop`, `qwen35`).
+  detection (`inkling2_loop`, `qwen4exp`, `qwen35`).
 - **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
   fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
 
@@ -71,6 +71,15 @@ CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bi
 ./target/release/lunatic-local serve models/Inkling-2-Mini-UD-IQ4_XS.gguf \
   --draft models/dspark-Inkling-2-Mini-Q8_0.gguf \
   --port 8080 --ctx 2048
+
+# Qwen4-35B-A3B (Intel Arc B390 with raised GTT, e.g. ttm.pages_limit=5997757):
+# automatically loads sibling shard-2 PLE table via lazy parallel pread (zero 11.5 GB mmap!) + native MTP + multi-turn prefix cache
+./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --port 8080 --ctx 32768
+
+# Qwen4-35B-A3B @ 128K context on 32 GB UMA (auto-enables Q8_0 KV -> fits in 21.14 GiB GPU!)
+./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --port 8080 --ctx 131072
 ```
 
 ### Query the server
@@ -138,6 +147,21 @@ Measured on Core Ultra X7 358H / Arc B390 iGPU (30 GiB unified RAM, ~15.4 GiB GT
 102 GB/s measured streaming ceiling, Mesa 26.2.5, kernel 7.2.15) against clean upstream
 `llama.cpp` Vulkan baselines (`-ngl 99 -fa 1`).
 
+### Qwen4-35B-A3B (`UD-IQ4_XS`, 35B MoE + 20.5B SSD PLE + 2B MTP, `qwen4exp`, 2.65 GB active/tok)
+
+Measured on the same Core Ultra X7 358H / Arc B390 (`ttm.pages_limit=5997757` -> 23.16 GiB Vulkan heap,
+35W PL1 laptop) on `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` (`19.74 GiB` GPU @ `ctx=4096`, `21.14 GiB` @ `ctx=131072`
+with auto `Q8_0` KV, `11.52 GB` Engram streamed via parallel `POSIX_FADV_RANDOM` `pread` behind a 512 MiB host cache
+with active-only NVMe PS0 keepalive) against clean upstream `llama.cpp` `e339c7d` Vulkan
+(`-ngl 99 -fa 1 -lm mmap -lzm on -ot per_layer_token_embd=CPU`):
+
+| Engine / mode | `pp512` (t/s) | `pp2048` (t/s) | `16K / 32K / 64K / 125K` `pp` | `tg128` wall (t/s) | Notes |
+|---|---:|---:|---:|---:|---|
+| **`lunatic-local` + MTP (`n_draft=1`, `M=2`, default)** | **982.6** *(995.8 GPU)* | **1,314.5** *(1,352.7–1,408.7 GPU)* | **1,191 *(1,277/2K)* / 1,205 / 1,103 / 1,034–1,094** | **45.88–47.89** *(45–48 @ 16K–32K, **42.4–43.6 @ 125K**)* | **128K ctx (`ctx=131072`) fits in 21.14 GiB** on 32 GB laptop (`Q8_0` KV + 11 MiB `idx_raw` ring); Split-K=8 GQA-8 XMX decode (**`0.82 ms`/10L @ 32K**, 20× faster); 4-query union 2-way K-split Sparse XMX FA2 + zero-skip radix top-512; F16 GDN `qkvz`/`qkv_silu`; fused decode `HC_COMBINE_NORM_Q` & `ROUTER_TOP8+DEDUP` (1,182 steps/tok); GPU-resident multi-turn prefix cache (**`182–188 ms` TTFT @ 16K–125K**, 99.9–100% hit); draft-only `Q4_K` 98K LM head; fused 2-submit `sync+draft`; NVMe PS0 keepalive |
+| **`lunatic-local` plain (`M=1`, `--no-draft`)** | **984.1** *(1,000.7 GPU)* | **1,328.4** *(1,365.7–1,408.7 GPU)* | **1,200+ / 1,205+ / 1,105+ / 1,095+** | **30.76** *(31.56 GPU)* | **2.1× `pp2048`**, **3.8× `32K`**, **8.3× `128K`** vs stock `llama.cpp`; `PF_CHUNK=2048`, `BM=128/BN=64` MoE CoopMat, fused `COMBINE_NORM`, in-reg GDN Q/K norm, compute-only barriers |
+| `llama.cpp` `e339c7d` Vulkan + MTP (`--spec-draft-n-max 1`) | 66.0 *(short chat)* | — | — | 30.18 | best stock `llama.cpp` MTP setting (`58/68` acc) |
+| `llama.cpp` `e339c7d` Vulkan plain (`llama-bench` / `llama-server`) | 706.28 | 652.11 | — / 316 / — / 132 | 21.67 / 22.04 | same 35W Arc B390 laptop, same `UD-IQ4_XS` file (`32K`/`128K` from 64 GB B390 `Strata#8448`) |
+
 ### Inkling 2 Mini (`UD-IQ4_XS`, 26.1B MoE, `inkling2_loop`, 3.77 GB active/tok)
 
 | Engine / mode | `pp512` (t/s) | `tg128` (t/s) | ms/tok (`tg`) | Notes |
@@ -163,8 +187,14 @@ Measured on Core Ultra X7 358H / Arc B390 iGPU (30 GiB unified RAM, ~15.4 GiB GT
 
 Validated against clean upstream `llama.cpp` (`779b413` / `b94959a`) and CPU F32 reference oracles:
 
-- **Short greedy fixtures:** 24/24 bit-identical tokens on Inkling 2 Mini (both plain and DSpark)
-  and 24/24 bit-identical tokens on Qwen3.8-27B.
+- **Short greedy fixtures:** 24/24 bit-identical tokens on Qwen4-35B-A3B (plain & MTP vs `llama.cpp`
+  `e339c7d`, 16/16 `pp64` XMX prefill vs serial `M=1`, 128/128 bit-identical plain-vs-MTP parity, and
+  exact 25/64 `39.06%` top-1 match on `README.md`), 24/24 bit-identical tokens on Inkling 2 Mini (both
+  plain and DSpark), and 24/24 bit-identical tokens on Qwen3.8-27B.
+- **Qwen4 long-context Needle-in-a-Haystack & prefix-cache parity (`4K` / `16K` / `32K` / `64K` / `125K`):**
+  100% verbatim recall of a 6-digit calibration ID + bench metadata across sparse QSA (`pos > 2050`) and
+  `Q8_0` KV at every depth up to `125,000` tokens (`ctx=131,072`), plus exact multi-turn prefix-cached
+  Turn-2 token parity against cold re-prefill (`182–188 ms` cached TTFT at `16K–125K`).
 - **Long-horizon lossless DSpark parity (5 realistic prompts, ~500 tokens):** 5/5 prompts
   (1,603/1,603 characters) bit-identical between `lunatic-local` plain and DSpark across ~150
   verify/rollback rounds; 4/5 prompts 100% bit-identical to upstream `llama.cpp` (5th diverges
@@ -185,7 +215,7 @@ crates/
   sidecar/    Aligned .qsc weight-relayout cache builder & mmap loader
   vk/         Vulkan device/buffer/pipeline cache, pre-recorded command buffers, GLSL shaders
   kernels/    SPIR-V build script, kernel wrappers, GPU-vs-CPU parity tests
-  model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen35, dspark)
+  model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen4exp, qwen35, dspark)
   tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
   serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, SSE streaming)
   cli/        `lunatic-local` CLI binary + benchmark/profiling tools

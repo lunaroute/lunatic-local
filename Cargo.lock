@@ -212,6 +212,7 @@ name = "gguf"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "libc",
  "memmap2",
  "sha2",
 ]
@@ -412,6 +413,7 @@ dependencies = [
  "gguf",
  "half",
  "kernels",
+ "libc",
  "quant",
  "serde",
  "serde_json",

@@ -15,6 +15,7 @@ pub mod http;
 #[cfg(feature = "vulkan")]
 pub enum ModelGraph {
     Qwen(model::Config, model::gpu::GpuDecode),
+    Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
 }
 
@@ -124,13 +125,14 @@ impl Engine {
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             let (graph, extra_stops) = if arch == "inkling2_loop" {
+                let eff_nd = if n_draft == usize::MAX { 3 } else { n_draft };
                 let cfg = model::inkling::InklingConfig::from_gguf(&g)?;
-                let batch_m = if draft_path.is_some() && n_draft > 0 { n_draft + 1 } else { 4 };
+                let batch_m = if draft_path.is_some() && eff_nd > 0 { eff_nd + 1 } else { 4 };
                 let ig = model::inkling_gpu::InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, ctx, batch_m)?;
-                let dspark = if let Some(dp) = draft_path.filter(|_| n_draft > 0) {
+                let dspark = if let Some(dp) = draft_path.filter(|_| eff_nd > 0) {
                     let gd = gguf::Gguf::open(dp)?;
                     let dcfg = model::dspark::DsparkConfig::from_gguf(&gd)?;
-                    Some(model::dspark_gpu::DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, n_draft)?)
+                    Some(model::dspark_gpu::DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, eff_nd)?)
                 } else {
                     None
                 };
@@ -141,6 +143,20 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Inkling(ig, dspark), stops)
+            } else if arch == "qwen4exp" {
+                // Qwen4-35B-A3B sweet spot on UMA Vulkan is n_draft=1 (M=2 verify, ~80% accept, ~38 t/s).
+                let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
+                let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
+                let load_mtp = eff_nd > 0;
+                let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
+                let q4 = model::qwen4_gpu::Qwen4Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, None, load_mtp)?;
+                let mut stops = Vec::new();
+                if let Ok(v) = tok.encode("<|im_end|>") {
+                    if v.len() == 1 {
+                        stops.push(v[0]);
+                    }
+                }
+                (ModelGraph::Qwen4(q4, eff_nd), stops)
             } else {
                 let cfg = model::Config::from_gguf(&g)?;
                 let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -169,6 +185,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
+                ModelGraph::Qwen4(q4, nd) => q4.has_mtp && *nd > 0,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -236,6 +253,17 @@ impl Engine {
                             qg.reset_state(gpu)?;
                             qg.reset_draft_kv(gpu)?;
                             let _ = qg.mtp_generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                        }
+                        ModelGraph::Qwen4(q4, nd) => {
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            let use_mtp = greedy && q4.has_mtp && *nd > 0;
+                            let prefix = q4.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                            let suffix = &ids[prefix..];
+                            if use_mtp {
+                                let _ = q4.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                            } else {
+                                let _ = q4.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                            }
                         }
                         ModelGraph::Inkling(ig, dspark) => {
                             ig.reset_state(gpu)?;

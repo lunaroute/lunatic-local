@@ -55,9 +55,10 @@ impl Tokenizer {
         let pre_name = m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35");
         let (pre, ignore_merges) = match pre_name {
             "inkling2" | "gpt-4o" => (PRE_GPT4O, true),
+            "qwen4" => (PRE_QWEN35, true),
             _ => (PRE_QWEN35, false),
         };
-        let bos = if pre_name == "inkling2" { None } else { m.get_u32("tokenizer.ggml.bos_token_id") };
+        let bos = if matches!(pre_name, "inkling2" | "qwen4") { None } else { m.get_u32("tokenizer.ggml.bos_token_id") };
         let eos = m.get_u32("tokenizer.ggml.eos_token_id").unwrap_or(2);
         Ok(Self { id_of, rank_of, specials, tok_text: tokens, bos, eos, pre, ignore_merges })
     }

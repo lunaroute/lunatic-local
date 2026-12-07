@@ -186,7 +186,8 @@ fn main() -> Result<()> {
             let ctx = flag("--ctx", default_ctx);
             let chunk = flag_opt("--chunk").map(|c| c as usize);
             let draft = flag_str("--draft");
-            let n_draft = if no_draft { 0 } else { flag("--n-draft", 3) as usize };
+            let n_draft_opt = flag_opt("--n-draft").map(|v| v as usize);
+            let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
             let engine = {
                 if !model_path.is_dir() {
                     let sc = open_or_build(model_path, 4096)?;

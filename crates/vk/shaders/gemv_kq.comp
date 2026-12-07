@@ -87,13 +87,8 @@ void main() {
             // this sub-block's 32 acts: u32s [ao .. ao+8), per token m
             uint ao = (b * 256u + ib * 32u) / 4u;
             float sag[M];
-            int asum[M];
             for (uint m = 0u; m < M; ++m) {
                 sag[m] = asc.s[m * ABs + b * 8u + ib];
-                asum[m] = 0;
-                for (uint j = 0u; j < 8u; ++j) {
-                    asum[m] += dotPacked4x8EXT(act.a[m * AB + ao + j], int(ONES));
-                }
             }
             if (FORMAT == 5u) {
                 // Q4_K: qs bytes [32*pair .. +32); nibble = lo for even ib,
@@ -103,19 +98,22 @@ void main() {
                 uint sc, mn;
                 scale_min_k4(ib, pb + 4u, sc, mn);
                 float ls = float(sc);
-                float m = float(mn);
+                float fmn = float(mn);
                 uint qbase = cb + (ib / 2u) * 32u;
                 uint sh = (ib & 1u) * 4u;
                 int dot[M];
-                for (uint m2 = 0u; m2 < M; ++m2) { dot[m2] = 0; }
+                int asum[M];
+                for (uint m2 = 0u; m2 < M; ++m2) { dot[m2] = 0; asum[m2] = 0; }
                 for (uint j = 0u; j < 8u; ++j) {
                     uint w4 = (c.codes[(qbase / 4u) + j] >> sh) & 0x0F0F0F0Fu;
                     for (uint m2 = 0u; m2 < M; ++m2) {
-                        dot[m2] += dotPacked4x8EXT(int(w4), act.a[m2 * AB + ao + j]);
+                        int av = act.a[m2 * AB + ao + j];
+                        dot[m2] += dotPacked4x8EXT(int(w4), av);
+                        asum[m2] += dotPacked4x8EXT(av, int(ONES));
                     }
                 }
                 for (uint m2 = 0u; m2 < M; ++m2) {
-                    acc[m2] += sag[m2] * (d * ls * float(dot[m2]) - dmin * m * float(asum[m2]));
+                    acc[m2] += sag[m2] * (d * ls * float(dot[m2]) - dmin * fmn * float(asum[m2]));
                 }
             } else if (FORMAT == 6u) {
                 // Q5_K: codes = qh(32) then qs(128); params = d, dmin,
@@ -126,23 +124,24 @@ void main() {
                 uint sc, mn;
                 scale_min_k4(ib, pb + 4u, sc, mn);
                 float ls = float(sc);
-                float m = float(mn);
+                float fmn = float(mn);
                 uint sh = (ib & 1u) * 4u;
                 uint qbase = cb + 32u + (ib / 2u) * 32u;
-                int dotn[M];
-                int dotb[M];
-                for (uint m2 = 0u; m2 < M; ++m2) { dotn[m2] = 0; dotb[m2] = 0; }
+                int dot[M];
+                int asum[M];
+                for (uint m2 = 0u; m2 < M; ++m2) { dot[m2] = 0; asum[m2] = 0; }
                 for (uint j = 0u; j < 8u; ++j) {
                     uint w4 = (c.codes[(qbase / 4u) + j] >> sh) & 0x0F0F0F0Fu;
                     uint b4 = (c.codes[(cb / 4u) + j] >> ib) & 0x01010101u;
+                    int w5 = int(w4 | (b4 << 4u));
                     for (uint m2 = 0u; m2 < M; ++m2) {
-                        dotn[m2] += dotPacked4x8EXT(int(w4), act.a[m2 * AB + ao + j]);
-                        dotb[m2] += dotPacked4x8EXT(int(b4), act.a[m2 * AB + ao + j]);
+                        int av = act.a[m2 * AB + ao + j];
+                        dot[m2] += dotPacked4x8EXT(w5, av);
+                        asum[m2] += dotPacked4x8EXT(av, int(ONES));
                     }
                 }
                 for (uint m2 = 0u; m2 < M; ++m2) {
-                    acc[m2] += sag[m2] * (d * ls * (float(dotn[m2]) + 16.0 * float(dotb[m2]))
-                                          - dmin * m * float(asum[m2]));
+                    acc[m2] += sag[m2] * (d * ls * float(dot[m2]) - dmin * fmn * float(asum[m2]));
                 }
             } else if (FORMAT == 3u) {
                 // Q3_K: codes = hmask(32) then qs(64); params = 12 packed
