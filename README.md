@@ -46,8 +46,10 @@ kernels, native speculative decoding, and zero-bloat serving.
     64 concurrent requests on a single RTX 5090, while preserving the `c = 1` DSpark fast path).
   - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
     up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
-- **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/models`
-  and Anthropic `/v1/messages` with SSE streaming (`stream_options.include_usage`),
+- **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/decisions`,
+  `/v1/models`, TypeSafe Jev `/v1/systemone` (JSON + `multipart/form-data`, calibrated single-pass
+  logit scoring reusing the loaded model with shared-state prefix caching), and Anthropic `/v1/messages`
+  with SSE streaming (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
   (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
   detection (`inkling2_loop`, `qwen4exp`, `flint`, `qwen35`).
@@ -131,6 +133,16 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 curl -sN http://127.0.0.1:8080/v1/messages \
   -H 'Content-Type: application/json' \
   -d '{"model":"local","messages":[{"role":"user","content":"Explain TLS handshakes briefly."}],"max_tokens":128,"temperature":0.0,"stream":true}'
+
+# OpenAI Decisions /v1/decisions (single-pass calibrated probabilities, reuses loaded model)
+curl -s http://127.0.0.1:8080/v1/decisions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local","input":"I was charged twice for my order.","questions":[{"type":"predicate","name":"billing","instructions":"Is this a billing issue?"},{"type":"choice","name":"dept","instructions":"Route ticket","choices":[{"value":"billing","description":"Payments/refunds"},{"value":"tech","description":"Bugs"}]},{"type":"score","name":"urgency","instructions":"Urgency","levels":[{"label":"low"},{"label":"medium"},{"label":"high"}]}]}'
+
+# TypeSafe Jev / System One /v1/systemone (noul / choice / score; JSON or multipart/form-data)
+curl -s http://127.0.0.1:8080/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"jev-latest","state":{"message":"Minor typo in tooltip, no rush"},"questions":{"is_billing":{"type":"noul","instructions":"About billing?"},"dept":{"type":"choice","criteria":{"billing":"Payments","engineering":"UI bugs"}},"urgency":{"type":"score","criteria":["Low","Medium","High"]}}}'
 ```
 
 ### CLI commands

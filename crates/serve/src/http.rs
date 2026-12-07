@@ -1,6 +1,10 @@
 //! hyper wiring: routing, the two dialects, SSE bodies.
 
-use crate::{drain_generation_queue, GenReq, QueuedGenReq, SharedEngine};
+use crate::decisions::{
+    evaluate_decisions, format_openai_response, format_systemone_response, parse_openai_decision,
+    parse_systemone_request, DecisionErr,
+};
+use crate::{drain_generation_queue, GenReq, ModelDialect, QueuedGenReq, SharedEngine};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -70,7 +74,8 @@ struct SrvCtx {
     engine: SharedEngine,
     tok: Arc<tokenizer::Tokenizer>,
     model_name: String,
-    is_inkling: bool,
+    dialect: ModelDialect,
+    supports_vision: bool,
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
     queue: Mutex<VecDeque<QueuedGenReq>>,
@@ -79,15 +84,22 @@ struct SrvCtx {
 
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
-        let (tok, model_name, is_inkling, extra_stops) = {
+        let (tok, model_name, dialect, supports_vision, extra_stops) = {
             let eng = engine.lock().unwrap();
-            (eng.tok.clone(), eng.model_name.clone(), eng.is_inkling(), eng.extra_stops.clone())
+            (
+                eng.tok.clone(),
+                eng.model_name.clone(),
+                eng.model_dialect(),
+                eng.supports_vision(),
+                eng.extra_stops.clone(),
+            )
         };
         Arc::new(Self {
             engine,
             tok,
             model_name,
-            is_inkling,
+            dialect,
+            supports_vision,
             extra_stops,
             default_effort,
             queue: Mutex::new(VecDeque::new()),
@@ -107,7 +119,7 @@ pub async fn serve_with_opts(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let ctx = SrvCtx::new(engine, default_effort);
-    eprintln!("lunatic-local serve: http://{addr} (/v1/chat/completions, /v1/messages)");
+    eprintln!("lunatic-local serve: http://{addr} (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)");
     loop {
         let (stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
@@ -128,17 +140,43 @@ pub async fn serve_with_opts(
 async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let content_type = req
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let danger_zone_images = req
+        .headers()
+        .get("typesafe-danger-zone-images")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(_) => Bytes::new(),
     };
     let res = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => Ok(full_json(json!({"status":"ok"}))),
-        ("GET", "/v1/models") => {
-            Ok(full_json(json!({"object": "list", "data": [{"id": ctx.model_name, "object": "model"}]})))
-        }
+        ("GET", "/health") => Ok(full_json(json!({
+            "status": "ok",
+            "model": ctx.model_name,
+            "vision": ctx.supports_vision,
+        }))),
+        ("GET", "/v1/models") => Ok(full_json(json!({
+            "object": "list",
+            "data": [{
+                "id": ctx.model_name,
+                "object": "model",
+                "surfaces": ["chat", "decisions", "systemone"],
+                "vision": ctx.supports_vision,
+            }]
+        }))),
         ("POST", "/v1/chat/completions") => chat_completions(ctx, &body).await,
         ("POST", "/v1/messages") => messages(ctx, &body).await,
+        ("POST", "/v1/decisions") | ("POST", "/decisions") => decisions_openai(ctx, &body).await,
+        ("POST", "/v1/systemone") | ("POST", "/systemone") => {
+            decisions_systemone(ctx, &content_type, danger_zone_images, &body).await
+        }
         _ => Ok(err_resp("not found", StatusCode::NOT_FOUND)),
     };
     match res {
@@ -198,14 +236,14 @@ struct Job {
 /// Enqueue generation without touching the GPU mutex; spawn scheduler worker if idle.
 fn start(ctx: Arc<SrvCtx>, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let eff = req.reasoning_effort.as_deref().or(ctx.default_effort.as_deref());
-    let prompt = if ctx.is_inkling {
-        crate::Engine::render_chat_inkling_effort(
+    let prompt = match ctx.dialect {
+        ModelDialect::Inkling => crate::Engine::render_chat_inkling_effort(
             req.system.as_deref(),
             &req.messages,
             eff,
-        )
-    } else {
-        crate::Engine::render_chat(req.system.as_deref(), &req.messages)
+        ),
+        ModelDialect::Flint => crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages),
+        ModelDialect::Qwen => crate::Engine::render_chat(req.system.as_deref(), &req.messages),
     };
     let ids = ctx.tok.encode(&prompt).unwrap_or_default();
     let prompt_tokens = ids.len();
@@ -508,4 +546,89 @@ async fn sse_anthropic(
                "usage": {"output_tokens": n}}),
     );
     let _ = send("message_stop", json!({"type": "message_stop"}));
+}
+
+// ---- Decision endpoints: OpenAI `/v1/decisions` & TypeSafe Jev `/v1/systemone` ----
+
+fn decision_err_resp(e: DecisionErr) -> Response<Body> {
+    Response::builder()
+        .status(e.status)
+        .header("content-type", "application/json")
+        .body(full_body(Bytes::from(e.body.to_string())))
+        .unwrap()
+}
+
+async fn decisions_openai(ctx: Arc<SrvCtx>, body: &[u8]) -> anyhow::Result<Response<Body>> {
+    let parsed = match parse_openai_decision(body) {
+        Ok(p) => p,
+        Err(e) => return Ok(decision_err_resp(e)),
+    };
+    let engine = ctx.engine.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        evaluate_decisions(&engine, &parsed.input, &parsed.questions, false).map(|m| (parsed, m))
+    })
+    .await?;
+    match res {
+        Ok((parsed, m)) => {
+            let resp_model = parsed.requested_model.as_deref().unwrap_or(&m.model_name);
+            let payload = format_openai_response(
+                resp_model,
+                &parsed.questions,
+                &m.answers,
+                m.input_tokens,
+                m.cached_tokens,
+            );
+            Ok(Response::builder()
+                .header("content-type", "application/json")
+                .header("x-openjev-model", &m.model_name)
+                .header("x-openjev-cached-tokens", m.cached_tokens.to_string())
+                .header("server-timing", format!("inference;dur={:.1}", m.inference_ms))
+                .body(full_body(Bytes::from(payload.to_string())))
+                .unwrap())
+        }
+        Err(e) => Ok(decision_err_resp(e)),
+    }
+}
+
+async fn decisions_systemone(
+    ctx: Arc<SrvCtx>,
+    content_type: &str,
+    danger_zone_images: bool,
+    body: &[u8],
+) -> anyhow::Result<Response<Body>> {
+    let t_req = std::time::Instant::now();
+    let parsed = match parse_systemone_request(content_type, danger_zone_images, body) {
+        Ok(p) => p,
+        Err(e) => return Ok(decision_err_resp(e)),
+    };
+    let engine = ctx.engine.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        evaluate_decisions(&engine, &parsed.input, &parsed.questions, true).map(|m| (parsed, m))
+    })
+    .await?;
+    let total_ms = t_req.elapsed().as_secs_f64() * 1e3;
+    match res {
+        Ok((parsed, m)) => {
+            let payload = format_systemone_response(
+                &m.model_name,
+                &parsed.questions,
+                &m.answers,
+                m.input_tokens,
+                parsed.questions.len(),
+            );
+            Ok(Response::builder()
+                .header("content-type", "application/json")
+                .header("x-typesafe-request-id", format!("req_{}", rand_id()))
+                .header("x-openjev-model", &m.model_name)
+                .header("x-openjev-cached-tokens", m.cached_tokens.to_string())
+                .header("x-openjev-processing-ms", format!("{total_ms:.1}"))
+                .header(
+                    "server-timing",
+                    format!("inference;dur={:.1}, total;dur={total_ms:.1}", m.inference_ms),
+                )
+                .body(full_body(Bytes::from(payload.to_string())))
+                .unwrap())
+        }
+        Err(e) => Ok(decision_err_resp(e)),
+    }
 }

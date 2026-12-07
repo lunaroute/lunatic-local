@@ -10,7 +10,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokenizer::Tokenizer;
 
+pub mod decisions;
 pub mod http;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelDialect {
+    Qwen,
+    Flint,
+    Inkling,
+}
 
 #[cfg(feature = "vulkan")]
 pub enum ModelGraph {
@@ -238,6 +246,59 @@ impl Engine {
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Flint(_)),
             #[cfg(feature = "cuda")]
             Backend::Cuda(_) => false,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn model_dialect(&self) -> ModelDialect {
+        if self.is_inkling() {
+            ModelDialect::Inkling
+        } else if self.is_flint() {
+            ModelDialect::Flint
+        } else {
+            ModelDialect::Qwen
+        }
+    }
+
+    /// True when the active engine has a vision encoder (`mmproj`) loaded.
+    /// Currently false across all text-only engines; flips to true once Vulkan/CUDA `mmproj` is wired.
+    pub fn supports_vision(&self) -> bool {
+        false
+    }
+
+    /// Prime the GPU-resident prefix cache (no-op on architectures without prefix snapshots).
+    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        let _ = prefix;
+        #[allow(unreachable_code)]
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { gpu, graph, .. } => match graph {
+                ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
+                ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
+                _ => Ok(0),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(_) => Ok(0),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    /// Evaluate `ids` in one forward pass and return `(final_step_logits, cached_prefix_tokens)`.
+    pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        let _ = ids;
+        #[allow(unreachable_code)]
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { g, gpu, graph, .. } => match graph {
+                ModelGraph::Qwen(_, qg) => qg.eval_logits(gpu, g, ids),
+                ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
+                ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
+                ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(runner) => runner.eval_logits(ids),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }

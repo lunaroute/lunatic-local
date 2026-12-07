@@ -1020,6 +1020,48 @@ impl FlintGpu {
         Ok((pred[0], total_gpu_secs))
     }
 
+    /// Prime the GPU-resident prefix cache with `prefix` (reused across all questions in a multi-question decision request).
+    pub fn prime_prefix(&mut self, gpu: &Gpu, prefix: &[u32]) -> Result<usize> {
+        if prefix.len() < 16 {
+            return Ok(0);
+        }
+        let hit = self.restore_prefix_or_reset(gpu, prefix)?;
+        let suffix = &prefix[hit..];
+        if !suffix.is_empty() {
+            let pos0 = self.tok_hist.len() as u32;
+            if self.prefill.is_some() && suffix.len() >= 8 && std::env::var("FLINT_NO_PREFILL").is_err() {
+                let _ = self.prefill_fast(gpu, suffix)?;
+            } else {
+                for (i, &tok) in suffix.iter().enumerate() {
+                    let _ = self.step(gpu, tok, pos0 + i as u32)?;
+                }
+            }
+            let _ = self.save_prefix_ckpt(gpu);
+        }
+        Ok(hit)
+    }
+
+    /// Single-pass evaluation returning `(final_step_logits[..vocab_size], cached_prefix_tokens)`.
+    /// Does not overwrite saved prefix checkpoints so repeated questions over the same `state` hit 100% of the primed prefix.
+    pub fn eval_logits(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        if ids.is_empty() {
+            bail!("empty prompt");
+        }
+        let hit = self.restore_prefix_or_reset(gpu, ids)?;
+        let suffix = &ids[hit..];
+        let pos0 = self.tok_hist.len() as u32;
+        if self.prefill.is_some() && suffix.len() >= 8 && std::env::var("FLINT_NO_PREFILL").is_err() {
+            let _ = self.prefill_fast(gpu, suffix)?;
+        } else {
+            for (i, &tok) in suffix.iter().enumerate() {
+                let _ = self.step(gpu, tok, pos0 + i as u32)?;
+            }
+        }
+        let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
+        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+        Ok((logits, hit))
+    }
+
     pub fn generate_stream(
         &mut self,
         gpu: &Gpu,

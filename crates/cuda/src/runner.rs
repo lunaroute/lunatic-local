@@ -2242,6 +2242,19 @@ impl InklingCuda {
         self.step_logits_inner(tok, pos, cap_taps)
     }
 
+    /// Single-pass evaluation returning `(softcapped_final_logits[..unpadded_vocab_size], cached_tokens=0)`.
+    pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        if ids.is_empty() {
+            bail!("empty prompt");
+        }
+        self.reset()?;
+        if ids.len() > 1 {
+            let _ = self.prefill(&ids[..ids.len() - 1], false)?;
+        }
+        let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], ids.len() - 1, false)?;
+        Ok((logits, 0))
+    }
+
     fn step_logits_inner(&mut self, tok: u32, pos: usize, capture_taps: bool) -> Result<(u32, Vec<f32>)> {
         if (tok as usize) >= self.cfg.text.vocab_size {
             bail!("step_logits token id {tok} out of range (vocab_size={})", self.cfg.text.vocab_size);

@@ -1945,6 +1945,49 @@ impl Qwen4Gpu {
         Ok(stats)
     }
 
+    /// Prime the GPU-resident prefix cache with `prefix` (reused across all questions in a multi-question decision request).
+    pub fn prime_prefix(&mut self, gpu: &Gpu, prefix: &[u32]) -> Result<usize> {
+        if prefix.len() < 16 {
+            return Ok(0);
+        }
+        let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
+        let hit = self.restore_prefix_or_reset(gpu, prefix, false)?;
+        let suffix = &prefix[hit..];
+        if !suffix.is_empty() {
+            let pos0 = self.tok_hist.len() as u32;
+            if self.prefill.is_some() && suffix.len() >= 8 {
+                let _ = self.prefill_fast(gpu, suffix, false)?;
+            } else {
+                for (i, &tok) in suffix.iter().enumerate() {
+                    let _ = self.step(gpu, tok, pos0 + i as u32)?;
+                }
+            }
+            let _ = self.save_prefix_ckpt(gpu, false);
+        }
+        Ok(hit)
+    }
+
+    /// Single-pass evaluation returning `(final_step_logits[..vocab_size], cached_prefix_tokens)`.
+    pub fn eval_logits(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        if ids.is_empty() {
+            bail!("empty prompt");
+        }
+        let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
+        let hit = self.restore_prefix_or_reset(gpu, ids, false)?;
+        let suffix = &ids[hit..];
+        let pos0 = self.tok_hist.len() as u32;
+        if self.prefill.is_some() && suffix.len() >= 8 {
+            let _ = self.prefill_fast(gpu, suffix, false)?;
+        } else {
+            for (i, &tok) in suffix.iter().enumerate() {
+                let _ = self.step(gpu, tok, pos0 + i as u32)?;
+            }
+        }
+        let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
+        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+        Ok((logits, hit))
+    }
+
     /// Lossless greedy MTP speculative streaming generation (`K = batch_m - 1` draft tokens per round,
     /// `M = batch_m` batched target verification with static-grid 256-expert deduplication,
     /// zero-copy circular state commit, and GPU-resident MTP hidden handoff).

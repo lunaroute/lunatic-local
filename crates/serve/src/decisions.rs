@@ -1,0 +1,1328 @@
+//! Decision APIs (`POST /v1/decisions` OpenAI Decisions + `POST /v1/systemone` TypeSafe Jev / OpenJev).
+//!
+//! Single-pass calibrated logit scoring over the already-loaded model (zero duplicate weights)
+//! with shared-prefix KV caching across multi-question requests (`Qwen4` / `Flint`) and full
+//! multimodal request parsing + image validation (ready for future `mmproj` vision encoders).
+
+use crate::{ModelDialect, SharedEngine};
+use hyper::StatusCode;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
+use tokenizer::Tokenizer;
+
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MIN_IMG_DIM: u32 = 280;
+const MAX_IMG_DIM: u32 = 1568;
+const MIN_IMG_PIXELS: u64 = 78_400;
+const MAX_IMG_PIXELS: u64 = 2_458_624;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageAsset {
+    pub name: Option<String>,
+    pub format: ImageFormat,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecisionInput {
+    pub rendered_state: String,
+    pub images: Vec<ImageAsset>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChoiceOption {
+    /// Original JSON value (string or bool for OpenAI; string key for System One).
+    pub value: Value,
+    /// Display key (used in System One map or OpenAI prompt).
+    pub key: String,
+    /// Optional human description (`None` when omitted or null).
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScoreLevel {
+    pub label: String,
+    pub description: Option<String>,
+    /// Original System One criterion value (echoed verbatim in `legend`).
+    pub raw_criterion: Value,
+}
+
+#[derive(Debug, Clone)]
+pub enum QuestionKind {
+    Boolean {
+        instructions: Option<String>,
+        true_crit: Option<String>,
+        false_crit: Option<String>,
+    },
+    Choice {
+        instructions: Option<String>,
+        options: Vec<ChoiceOption>,
+        show_key_always: bool,
+    },
+    Score {
+        instructions: Option<String>,
+        levels: Vec<ScoreLevel>,
+    },
+    Box {
+        instructions: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DecisionQuestion {
+    pub id: Option<String>,
+    pub kind: QuestionKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum DecisionAnswer {
+    Boolean {
+        prob_true: f64,
+    },
+    Choice {
+        winner_idx: usize,
+        confidence: f64,
+        probs: Vec<f64>,
+    },
+    Score {
+        expected: f64,
+        confidence: f64,
+        probs: Vec<f64>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DecisionErr {
+    pub status: StatusCode,
+    pub body: Value,
+}
+
+impl DecisionErr {
+    pub fn openai(status: StatusCode, msg: impl Into<String>) -> Self {
+        Self { status, body: json!({ "error": { "message": msg.into() } }) }
+    }
+
+    pub fn systemone_bad(status: StatusCode, detail: impl Into<String>) -> Self {
+        Self { status, body: json!({ "detail": detail.into() }) }
+    }
+
+    pub fn systemone_val(loc: &[&str], msg: impl Into<String>, ty: &str) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: json!({
+                "detail": [{
+                    "loc": loc,
+                    "msg": msg.into(),
+                    "type": ty,
+                }]
+            }),
+        }
+    }
+}
+
+// ---- Math helpers (numerically stable, unit-tested) ----
+
+pub fn logsumexp(xs: &[f64]) -> f64 {
+    let mx = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !mx.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let s: f64 = xs.iter().map(|&x| (x - mx).exp()).sum();
+    mx + s.ln()
+}
+
+pub fn softmax(logits: &[f64]) -> Vec<f64> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let mx = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !mx.is_finite() {
+        return vec![1.0 / logits.len() as f64; logits.len()];
+    }
+    let mut exps: Vec<f64> = logits.iter().map(|&x| (x - mx).exp()).collect();
+    let sum: f64 = exps.iter().sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return vec![1.0 / logits.len() as f64; logits.len()];
+    }
+    for v in &mut exps {
+        *v /= sum;
+    }
+    exps
+}
+
+/// Normalized negative entropy `1 - H(p)/ln(n)` in `[0, 1]`, matching TypeSafe / OpenJev spec.
+pub fn confidence_from_probs(probs: &[f64]) -> f64 {
+    let n = probs.len();
+    if n <= 1 {
+        return 1.0;
+    }
+    let h: f64 = probs
+        .iter()
+        .filter(|&&p| p > 0.0)
+        .map(|&p| -p * p.ln())
+        .sum();
+    (1.0 - h / (n as f64).ln()).clamp(0.0, 1.0)
+}
+
+fn round6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+// ---- Minimal zero-dep Base64, PNG/JPEG/WebP header check, and multipart/form-data parser ----
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("invalid base64 byte 0x{b:02x}")),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub fn probe_image(bytes: &[u8]) -> Result<(ImageFormat, u32, u32), String> {
+    // PNG: 8-byte signature + IHDR chunk (width at 16..20, height at 20..24)
+    if bytes.len() >= 24 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Ok((ImageFormat::Png, w, h));
+    }
+    // JPEG: SOI (FF D8), scan SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            while i < bytes.len() && bytes[i] != 0xFF {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return Ok((ImageFormat::Jpeg, w, h));
+            }
+            i += seg_len;
+        }
+        return Err("JPEG missing SOF dimensions".into());
+    }
+    // WebP: RIFF....WEBP (VP8/VP8L/VP8X)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let tag = &bytes[12..16];
+        if tag == b"VP8X" && bytes.len() >= 30 {
+            let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+            let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+            return Ok((ImageFormat::Webp, w, h));
+        }
+        if tag == b"VP8 " && bytes.len() >= 30 {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            return Ok((ImageFormat::Webp, w, h));
+        }
+        if tag == b"VP8L" && bytes.len() >= 25 {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return Ok((ImageFormat::Webp, w, h));
+        }
+        return Ok((ImageFormat::Webp, 0, 0));
+    }
+    Err("unsupported image format (expected PNG, JPEG, or WebP)".into())
+}
+
+fn decode_data_url_image(url: &str, name: Option<String>, enforce_typesafe_limits: bool) -> Result<ImageAsset, DecisionErr> {
+    let rest = url.strip_prefix("data:").ok_or_else(|| {
+        DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, "only inline base64 data: URLs are supported for images")
+    })?;
+    let (meta, payload) = rest.split_once(',').ok_or_else(|| {
+        DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, "malformed image data URL")
+    })?;
+    if !meta.contains(";base64") {
+        return Err(DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, "image data URL must be base64-encoded"));
+    }
+    let bytes = decode_base64(payload)
+        .map_err(|e| DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, format!("invalid base64 image: {e}")))?;
+    validate_image_bytes(bytes, name, enforce_typesafe_limits)
+}
+
+fn validate_image_bytes(bytes: Vec<u8>, name: Option<String>, enforce_typesafe_limits: bool) -> Result<ImageAsset, DecisionErr> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(DecisionErr::systemone_bad(StatusCode::PAYLOAD_TOO_LARGE, "image exceeds 16 MiB limit"));
+    }
+    let (format, width, height) = probe_image(&bytes)
+        .map_err(|e| DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, e))?;
+    if enforce_typesafe_limits {
+        if format == ImageFormat::Webp {
+            return Err(DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, "System One assets only allow PNG or JPEG"));
+        }
+        let px = width as u64 * height as u64;
+        if width < MIN_IMG_DIM || height < MIN_IMG_DIM || px < MIN_IMG_PIXELS {
+            return Err(DecisionErr::systemone_bad(
+                StatusCode::BAD_REQUEST,
+                format!("image {width}x{height} below minimum {MIN_IMG_DIM}x{MIN_IMG_DIM}"),
+            ));
+        }
+        if width > MAX_IMG_DIM || height > MAX_IMG_DIM || px > MAX_IMG_PIXELS {
+            return Err(DecisionErr::systemone_bad(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("image {width}x{height} exceeds maximum {MAX_IMG_DIM}x{MAX_IMG_DIM}"),
+            ));
+        }
+    }
+    Ok(ImageAsset { name, format, width, height, bytes })
+}
+
+/// Minimal RFC 2046 `multipart/form-data` parser returning `name -> body_bytes`.
+pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let boundary = content_type
+        .split(';')
+        .find_map(|p| {
+            let t = p.trim();
+            t.strip_prefix("boundary=")
+                .map(|v| v.trim_matches('"').to_string())
+        })
+        .ok_or_else(|| "multipart/form-data missing boundary".to_string())?;
+    let delim = format!("--{boundary}").into_bytes();
+    let mut parts = Vec::new();
+    let mut pos = 0usize;
+    while let Some(idx) = find_subslice(&body[pos..], &delim) {
+        let start = pos + idx + delim.len();
+        if start + 2 <= body.len() && &body[start..start + 2] == b"--" {
+            break;
+        }
+        let hdr_start = if start + 2 <= body.len() && &body[start..start + 2] == b"\r\n" {
+            start + 2
+        } else if start + 1 <= body.len() && body[start] == b'\n' {
+            start + 1
+        } else {
+            start
+        };
+        let next_delim = find_subslice(&body[hdr_start..], &delim)
+            .ok_or_else(|| "unterminated multipart boundary".to_string())?;
+        let chunk = &body[hdr_start..hdr_start + next_delim];
+        let (hdr_end, sep_len) = if let Some(p) = find_subslice(chunk, b"\r\n\r\n") {
+            (p, 4)
+        } else if let Some(p) = find_subslice(chunk, b"\n\n") {
+            (p, 2)
+        } else {
+            return Err("multipart part missing header separator".into());
+        };
+        let hdr_str = std::str::from_utf8(&chunk[..hdr_end]).map_err(|_| "invalid multipart headers".to_string())?;
+        let mut name = None;
+        for line in hdr_str.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("content-disposition:") {
+                if let Some(ni) = line.find("name=\"") {
+                    let rest = &line[ni + 6..];
+                    if let Some(endq) = rest.find('"') {
+                        name = Some(rest[..endq].to_string());
+                    }
+                }
+            }
+        }
+        let mut data = &chunk[hdr_end + sep_len..];
+        if let Some(d) = data.strip_suffix(b"\r\n") {
+            data = d;
+        } else if let Some(d) = data.strip_suffix(b"\n") {
+            data = d;
+        }
+        if let Some(n) = name {
+            parts.push((n, data.to_vec()));
+        }
+        pos = hdr_start + next_delim;
+    }
+    Ok(parts)
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+// ---- Serialization helpers ----
+
+fn stringify_val(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn json_contains_placeholder(v: &Value, key: &str) -> bool {
+    match v {
+        Value::String(s) => s.contains(key),
+        Value::Array(a) => a.iter().any(|x| json_contains_placeholder(x, key)),
+        Value::Object(m) => m.values().any(|x| json_contains_placeholder(x, key)),
+        _ => false,
+    }
+}
+
+// ---- OpenAI Decisions (`/v1/decisions`) parser & response formatter ----
+
+pub struct ParsedOpenAiDecision {
+    pub requested_model: Option<String>,
+    pub input: DecisionInput,
+    pub questions: Vec<DecisionQuestion>,
+}
+
+pub fn parse_openai_decision(body: &[u8]) -> Result<ParsedOpenAiDecision, DecisionErr> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(DecisionErr::openai(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 32 MiB"));
+    }
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+    if v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false) {
+        return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, "stream: true is not supported on /v1/decisions"));
+    }
+    let requested_model = v.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
+    let input_val = v.get("input").ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, "missing field: input"))?;
+
+    let mut images = Vec::new();
+    let rendered_state = render_openai_input(input_val, &mut images)?;
+
+    let q_arr = v
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, "missing or non-array field: questions"))?;
+    if q_arr.is_empty() || q_arr.len() > 400 {
+        return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, "questions must contain 1..=400 items"));
+    }
+
+    let mut questions = Vec::with_capacity(q_arr.len());
+    for (qi, qv) in q_arr.iter().enumerate() {
+        let qtype = qv
+            .get("type")
+            .and_then(|t| t.as_str())
+            .ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].type is required")))?;
+        let name = qv.get("name").and_then(|n| n.as_str()).map(|s| s.to_string());
+        let instructions = match qv.get("instructions") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Array(parts)) => {
+                let mut buf = String::new();
+                for p in parts {
+                    let pt = p.get("type").and_then(|x| x.as_str()).unwrap_or("input_text");
+                    match pt {
+                        "input_text" | "text" => {
+                            if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                                if !buf.is_empty() { buf.push('\n'); }
+                                buf.push_str(t);
+                            }
+                        }
+                        "input_image" | "image_url" => {
+                            let url = extract_image_url(p).ok_or_else(|| {
+                                DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}] image part missing image_url"))
+                            })?;
+                            images.push(decode_data_url_image(url, None, false).map_err(|e| {
+                                DecisionErr::openai(e.status, e.body["detail"].as_str().unwrap_or("invalid image"))
+                            })?);
+                            if !buf.is_empty() { buf.push('\n'); }
+                            buf.push_str("[image]");
+                        }
+                        other => {
+                            return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("unsupported question part type: {other}")));
+                        }
+                    }
+                }
+                Some(buf)
+            }
+            Some(other) => Some(stringify_val(other)),
+        };
+
+        let kind = match qtype {
+            "predicate" => {
+                if instructions.as_deref().unwrap_or("").is_empty() {
+                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].instructions is required for predicate")));
+                }
+                QuestionKind::Boolean { instructions, true_crit: None, false_crit: None }
+            }
+            "choice" => {
+                let carr = qv
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].choices is required")))?;
+                if carr.len() < 2 || carr.len() > 255 {
+                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].choices must have 2..=255 items")));
+                }
+                let mut seen = HashSet::new();
+                let mut options = Vec::with_capacity(carr.len());
+                for (ci, cv) in carr.iter().enumerate() {
+                    let val = cv.get("value").cloned().ok_or_else(|| {
+                        DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].choices[{ci}].value is required"))
+                    })?;
+                    let (key, typed_tag) = match &val {
+                        Value::String(s) => (s.clone(), format!("s:{s}")),
+                        Value::Bool(b) => (b.to_string(), format!("b:{b}")),
+                        _ => {
+                            return Err(DecisionErr::openai(
+                                StatusCode::BAD_REQUEST,
+                                format!("questions[{qi}].choices[{ci}].value must be string or boolean"),
+                            ));
+                        }
+                    };
+                    if !seen.insert(typed_tag) {
+                        return Err(DecisionErr::openai(
+                            StatusCode::BAD_REQUEST,
+                            format!("questions[{qi}].choices contains duplicate value {val}"),
+                        ));
+                    }
+                    let description = cv.get("description").and_then(|d| if d.is_null() { None } else { Some(stringify_val(d)) });
+                    options.push(ChoiceOption { value: val, key, description });
+                }
+                QuestionKind::Choice { instructions, options, show_key_always: true }
+            }
+            "score" => {
+                let larr = qv
+                    .get("levels")
+                    .and_then(|l| l.as_array())
+                    .ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels is required")))?;
+                if larr.len() < 2 || larr.len() > 64 {
+                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels must have 2..=64 items")));
+                }
+                let mut levels = Vec::with_capacity(larr.len());
+                for (li, lv) in larr.iter().enumerate() {
+                    let label = match lv {
+                        Value::String(s) => s.clone(),
+                        Value::Object(m) => m
+                            .get("label")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                            .ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels[{li}].label is required")))?,
+                        _ => return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels[{li}] must be object or string"))),
+                    };
+                    let description = lv
+                        .get("description")
+                        .and_then(|d| if d.is_null() { None } else { Some(stringify_val(d)) });
+                    levels.push(ScoreLevel { label, description, raw_criterion: lv.clone() });
+                }
+                QuestionKind::Score { instructions, levels }
+            }
+            "box" => QuestionKind::Box { instructions },
+            other => {
+                return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("unsupported question type: {other}")));
+            }
+        };
+        questions.push(DecisionQuestion { id: name, kind });
+    }
+
+    Ok(ParsedOpenAiDecision {
+        requested_model,
+        input: DecisionInput { rendered_state, images },
+        questions,
+    })
+}
+
+fn extract_image_url(p: &Value) -> Option<&str> {
+    match p.get("image_url") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Object(m)) => m.get("url").and_then(|u| u.as_str()),
+        _ => None,
+    }
+}
+
+fn render_openai_input(input: &Value, images: &mut Vec<ImageAsset>) -> Result<String, DecisionErr> {
+    match input {
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(items) => {
+            let mut out = String::new();
+            for item in items {
+                let itype = item.get("type").and_then(|t| t.as_str()).unwrap_or("message");
+                match itype {
+                    "function_call" | "custom_tool_call" => {
+                        let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
+                        let args = item.get("arguments").or_else(|| item.get("input")).map(stringify_val).unwrap_or_default();
+                        if !out.is_empty() { out.push('\n'); }
+                        out.push_str(&format!("[tool_call {name}]: {args}"));
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        let cid = item.get("call_id").and_then(|x| x.as_str()).unwrap_or("");
+                        let body = item.get("output").map(stringify_val).unwrap_or_default();
+                        if !out.is_empty() { out.push('\n'); }
+                        out.push_str(&format!("[tool_output {cid}]: {body}"));
+                    }
+                    _ => {
+                        let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                        let mut text = String::new();
+                        match item.get("content") {
+                            Some(Value::String(s)) => text.push_str(s),
+                            Some(Value::Array(parts)) => {
+                                for p in parts {
+                                    let pt = p.get("type").and_then(|t| t.as_str()).unwrap_or("input_text");
+                                    match pt {
+                                        "input_text" | "output_text" | "text" => {
+                                            if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                                                if !text.is_empty() { text.push('\n'); }
+                                                text.push_str(t);
+                                            }
+                                        }
+                                        "refusal" => {
+                                            if let Some(r) = p.get("refusal").and_then(|x| x.as_str()) {
+                                                if !text.is_empty() { text.push('\n'); }
+                                                text.push_str(r);
+                                            }
+                                        }
+                                        "input_json" => {
+                                            if let Some(d) = p.get("data") {
+                                                if !text.is_empty() { text.push('\n'); }
+                                                text.push_str(&serde_json::to_string(d).unwrap_or_default());
+                                            }
+                                        }
+                                        "input_image" | "image_url" => {
+                                            let url = extract_image_url(p).ok_or_else(|| {
+                                                DecisionErr::openai(StatusCode::BAD_REQUEST, "input_image missing image_url")
+                                            })?;
+                                            if !url.starts_with("data:") {
+                                                return Err(DecisionErr::openai(
+                                                    StatusCode::UNPROCESSABLE_ENTITY,
+                                                    "remote image URLs are not supported; pass inline base64 data: URLs (vision requires mmproj)",
+                                                ));
+                                            }
+                                            images.push(decode_data_url_image(url, None, false).map_err(|e| {
+                                                DecisionErr::openai(e.status, e.body["detail"].as_str().unwrap_or("invalid image"))
+                                            })?);
+                                            if !text.is_empty() { text.push('\n'); }
+                                            text.push_str("[image]");
+                                        }
+                                        other => {
+                                            return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("unsupported content part type: {other}")));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if !out.is_empty() { out.push('\n'); }
+                        out.push_str(&format!("{role}: {text}"));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Ok(serde_json::to_string(other).unwrap_or_default()),
+    }
+}
+
+pub fn format_openai_response(
+    model_name: &str,
+    questions: &[DecisionQuestion],
+    answers: &[DecisionAnswer],
+    input_tokens: usize,
+    cached_tokens: usize,
+) -> Value {
+    let mut ans_arr = Vec::with_capacity(questions.len());
+    for (q, a) in questions.iter().zip(answers.iter()) {
+        let name_v = match &q.id {
+            Some(n) => Value::String(n.clone()),
+            None => Value::Null,
+        };
+        let obj = match (&q.kind, a) {
+            (QuestionKind::Boolean { .. }, DecisionAnswer::Boolean { prob_true }) => json!({
+                "type": "predicate",
+                "name": name_v,
+                "probability": round6(*prob_true),
+            }),
+            (QuestionKind::Choice { options, .. }, DecisionAnswer::Choice { winner_idx, confidence, probs }) => {
+                let plist: Vec<Value> = options
+                    .iter()
+                    .zip(probs.iter())
+                    .map(|(o, &p)| json!({"value": o.value, "probability": round6(p)}))
+                    .collect();
+                json!({
+                    "type": "choice",
+                    "name": name_v,
+                    "choice": options[*winner_idx].value,
+                    "confidence": round6(*confidence),
+                    "probabilities": plist,
+                })
+            }
+            (QuestionKind::Score { levels, .. }, DecisionAnswer::Score { expected, confidence, probs }) => {
+                let plist: Vec<Value> = levels
+                    .iter()
+                    .enumerate()
+                    .zip(probs.iter())
+                    .map(|((i, l), &p)| json!({"value": i, "label": l.label, "probability": round6(p)}))
+                    .collect();
+                json!({
+                    "type": "score",
+                    "name": name_v,
+                    "score": round6(*expected),
+                    "confidence": round6(*confidence),
+                    "probabilities": plist,
+                })
+            }
+            _ => json!({"type": "refusal", "name": name_v}),
+        };
+        ans_arr.push(obj);
+    }
+    json!({
+        "model": model_name,
+        "answers": ans_arr,
+        "usage": {
+            "input_tokens": input_tokens,
+            "input_tokens_details": {
+                "cached_tokens": cached_tokens,
+                "cache_write_tokens": input_tokens.saturating_sub(cached_tokens),
+            },
+            "output_tokens": 0,
+            "output_tokens_details": { "reasoning_tokens": 0 },
+            "total_tokens": input_tokens,
+        }
+    })
+}
+
+// ---- TypeSafe Jev / System One (`/v1/systemone`) parser & response formatter ----
+
+pub struct ParsedSystemOne {
+    pub requested_model: Option<String>,
+    pub input: DecisionInput,
+    pub questions: Vec<DecisionQuestion>,
+}
+
+pub fn parse_systemone_request(
+    content_type: &str,
+    danger_zone_images: bool,
+    body: &[u8],
+) -> Result<ParsedSystemOne, DecisionErr> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(DecisionErr::systemone_bad(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 32 MiB"));
+    }
+
+    let (json_bytes, mp_parts): (Vec<u8>, HashMap<String, Vec<u8>>) =
+        if content_type.to_ascii_lowercase().starts_with("multipart/form-data") {
+            let parts = parse_multipart(content_type, body)
+                .map_err(|e| DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, e))?;
+            if parts.is_empty() || parts[0].0 != "request" {
+                return Err(DecisionErr::systemone_bad(
+                    StatusCode::BAD_REQUEST,
+                    "multipart/form-data first part must be named 'request'",
+                ));
+            }
+            let req_bytes = parts[0].1.clone();
+            let mut map = HashMap::new();
+            for (name, data) in parts.into_iter().skip(1) {
+                if name.is_empty() || map.contains_key(&name) {
+                    return Err(DecisionErr::systemone_bad(
+                        StatusCode::BAD_REQUEST,
+                        "multipart image part names must be unique and non-empty",
+                    ));
+                }
+                map.insert(name, data);
+            }
+            (req_bytes, map)
+        } else {
+            (body.to_vec(), HashMap::new())
+        };
+
+    let v: Value = serde_json::from_slice(&json_bytes)
+        .map_err(|e| DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+    if !v.is_object() {
+        return Err(DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, "request body must be a JSON object"));
+    }
+
+    let requested_model = v.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
+    let state_val = v
+        .get("state")
+        .ok_or_else(|| DecisionErr::systemone_val(&["body", "state"], "Field required", "missing"))?;
+    let q_obj = v
+        .get("questions")
+        .and_then(|q| q.as_object())
+        .ok_or_else(|| DecisionErr::systemone_val(&["body", "questions"], "Field required", "missing"))?;
+    if q_obj.is_empty() {
+        return Err(DecisionErr::systemone_val(&["body", "questions"], "must contain at least 1 question", "too_short"));
+    }
+
+    let mut images = Vec::new();
+    let mut used_parts = HashSet::new();
+
+    // 1. Official TypeSafe `assets` map (requires `TypeSafe-Danger-Zone-Images: true`)
+    if let Some(assets_val) = v.get("assets") {
+        let a_obj = assets_val
+            .as_object()
+            .ok_or_else(|| DecisionErr::systemone_val(&["body", "assets"], "must be an object", "type_error"))?;
+        if !a_obj.is_empty() {
+            if !danger_zone_images {
+                return Err(DecisionErr::systemone_bad(
+                    StatusCode::BAD_REQUEST,
+                    "requests with assets require header TypeSafe-Danger-Zone-Images: true",
+                ));
+            }
+            for (placeholder, av) in a_obj {
+                let referenced = json_contains_placeholder(state_val, placeholder)
+                    || json_contains_placeholder(&Value::Object(q_obj.clone()), placeholder);
+                if !referenced {
+                    return Err(DecisionErr::systemone_bad(
+                        StatusCode::BAD_REQUEST,
+                        format!("asset placeholder '{placeholder}' is not referenced in state, instructions, or criteria"),
+                    ));
+                }
+                let raw_bytes = if let Some(part_name) = av.get("part").and_then(|p| p.as_str()) {
+                    let b = mp_parts.get(part_name).ok_or_else(|| {
+                        DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, format!("missing multipart part '{part_name}'"))
+                    })?;
+                    if !used_parts.insert(part_name.to_string()) {
+                        return Err(DecisionErr::systemone_bad(
+                            StatusCode::BAD_REQUEST,
+                            format!("multipart part '{part_name}' referenced more than once"),
+                        ));
+                    }
+                    b.clone()
+                } else if let Some(b64) = av.get("data_base64").and_then(|d| d.as_str()) {
+                    decode_base64(b64)
+                        .map_err(|e| DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, format!("asset '{placeholder}': {e}")))?
+                } else {
+                    return Err(DecisionErr::systemone_bad(
+                        StatusCode::BAD_REQUEST,
+                        format!("asset '{placeholder}' must provide data_base64 or part"),
+                    ));
+                };
+                images.push(validate_image_bytes(raw_bytes, Some(placeholder.clone()), true)?);
+            }
+        }
+    }
+    if used_parts.len() != mp_parts.len() {
+        return Err(DecisionErr::systemone_bad(
+            StatusCode::BAD_REQUEST,
+            "every multipart image part must be referenced by exactly one asset",
+        ));
+    }
+
+    // 2. OpenJev `images[]` top-level data-URL array extension
+    if let Some(img_arr) = v.get("images").and_then(|x| x.as_array()) {
+        for (i, iv) in img_arr.iter().enumerate() {
+            let url = iv.as_str().ok_or_else(|| {
+                DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, format!("images[{i}] must be a data URL string"))
+            })?;
+            images.push(decode_data_url_image(url, Some(format!("images[{i}]")), false)?);
+        }
+    }
+
+    // 3. Extract any OpenAI-style `image_url` parts embedded in `state` messages
+    let rendered_state = render_systemone_state(state_val, &mut images)?;
+
+    // 4. Parse questions map
+    let mut questions = Vec::with_capacity(q_obj.len());
+    for (qname, qv) in q_obj {
+        let qtype = qv.get("type").and_then(|t| t.as_str()).ok_or_else(|| {
+            DecisionErr::systemone_val(&["body", "questions", qname, "type"], "Field required", "missing")
+        })?;
+        let instructions = qv
+            .get("instructions")
+            .and_then(|x| if x.is_null() { None } else { Some(stringify_val(x)) });
+        let kind = match qtype {
+            "noul" => {
+                let (true_crit, false_crit) = match qv.get("criteria") {
+                    Some(Value::Object(m)) => (
+                        m.get("true").and_then(|x| if x.is_null() { None } else { Some(stringify_val(x)) }),
+                        m.get("false").and_then(|x| if x.is_null() { None } else { Some(stringify_val(x)) }),
+                    ),
+                    _ => (None, None),
+                };
+                if instructions.is_none() && true_crit.is_none() && false_crit.is_none() {
+                    return Err(DecisionErr::systemone_bad(
+                        StatusCode::BAD_REQUEST,
+                        format!("noul question '{qname}' requires instructions or criteria"),
+                    ));
+                }
+                QuestionKind::Boolean { instructions, true_crit, false_crit }
+            }
+            "choice" => {
+                let cobj = qv.get("criteria").and_then(|c| c.as_object()).ok_or_else(|| {
+                    DecisionErr::systemone_val(&["body", "questions", qname, "criteria"], "Field required", "missing")
+                })?;
+                if cobj.is_empty() || cobj.len() > 255 {
+                    return Err(DecisionErr::systemone_bad(
+                        StatusCode::BAD_REQUEST,
+                        format!("choice question '{qname}' criteria must have 1..=255 options"),
+                    ));
+                }
+                let mut options = Vec::with_capacity(cobj.len());
+                for (k, dv) in cobj {
+                    let desc = if dv.is_null() {
+                        None
+                    } else {
+                        let s = stringify_val(dv);
+                        if s.is_empty() { None } else { Some(s) }
+                    };
+                    options.push(ChoiceOption {
+                        value: Value::String(k.clone()),
+                        key: k.clone(),
+                        description: desc,
+                    });
+                }
+                QuestionKind::Choice { instructions, options, show_key_always: false }
+            }
+            "score" => {
+                let carr = qv.get("criteria").and_then(|c| c.as_array()).ok_or_else(|| {
+                    DecisionErr::systemone_val(&["body", "questions", qname, "criteria"], "Field required", "missing")
+                })?;
+                if carr.is_empty() || carr.len() > 64 {
+                    return Err(DecisionErr::systemone_bad(
+                        StatusCode::BAD_REQUEST,
+                        format!("score question '{qname}' criteria must have 1..=64 levels"),
+                    ));
+                }
+                let levels = carr
+                    .iter()
+                    .map(|cv| ScoreLevel {
+                        label: stringify_val(cv),
+                        description: None,
+                        raw_criterion: cv.clone(),
+                    })
+                    .collect();
+                QuestionKind::Score { instructions, levels }
+            }
+            "box" => {
+                if !danger_zone_images {
+                    return Err(DecisionErr::systemone_bad(
+                        StatusCode::BAD_REQUEST,
+                        "box questions require header TypeSafe-Danger-Zone-Images: true",
+                    ));
+                }
+                QuestionKind::Box { instructions }
+            }
+            other => {
+                return Err(DecisionErr::systemone_bad(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported question type '{other}' in '{qname}'"),
+                ));
+            }
+        };
+        questions.push(DecisionQuestion { id: Some(qname.clone()), kind });
+    }
+
+    Ok(ParsedSystemOne {
+        requested_model,
+        input: DecisionInput { rendered_state, images },
+        questions,
+    })
+}
+
+fn render_systemone_state(state: &Value, images: &mut Vec<ImageAsset>) -> Result<String, DecisionErr> {
+    match state {
+        Value::String(s) => Ok(s.clone()),
+        Value::Object(m) if m.len() == 1 && m.get("messages").is_some_and(|x| x.is_array()) => {
+            render_openai_input(m.get("messages").unwrap(), images)
+                .map_err(|e| DecisionErr::systemone_bad(e.status, e.body["error"]["message"].as_str().unwrap_or("invalid state")))
+        }
+        Value::Array(arr) if !arr.is_empty() && arr.iter().all(|x| x.get("role").is_some()) => {
+            render_openai_input(state, images)
+                .map_err(|e| DecisionErr::systemone_bad(e.status, e.body["error"]["message"].as_str().unwrap_or("invalid state")))
+        }
+        other => Ok(serde_json::to_string_pretty(other).unwrap_or_default()),
+    }
+}
+
+pub fn format_systemone_response(
+    model_name: &str,
+    questions: &[DecisionQuestion],
+    answers: &[DecisionAnswer],
+    input_tokens: usize,
+    output_tokens: usize,
+) -> Value {
+    let mut ans_map = Map::new();
+    for (q, a) in questions.iter().zip(answers.iter()) {
+        let qname = q.id.clone().unwrap_or_default();
+        let val = match (&q.kind, a) {
+            (QuestionKind::Boolean { .. }, DecisionAnswer::Boolean { prob_true }) => json!({
+                "type": "noul",
+                "noul": round6(*prob_true),
+            }),
+            (QuestionKind::Choice { options, .. }, DecisionAnswer::Choice { winner_idx, confidence, probs }) => {
+                let mut pmap = Map::new();
+                for (o, &p) in options.iter().zip(probs.iter()) {
+                    pmap.insert(o.key.clone(), json!(round6(p)));
+                }
+                json!({
+                    "type": "choice",
+                    "choice": options[*winner_idx].key,
+                    "confidence": round6(*confidence),
+                    "probabilities": pmap,
+                })
+            }
+            (QuestionKind::Score { levels, .. }, DecisionAnswer::Score { expected, confidence, probs }) => {
+                let mut legend = Map::new();
+                let mut pmap = Map::new();
+                for (i, (l, &p)) in levels.iter().zip(probs.iter()).enumerate() {
+                    let k = i.to_string();
+                    legend.insert(k.clone(), l.raw_criterion.clone());
+                    pmap.insert(k, json!(round6(p)));
+                }
+                json!({
+                    "type": "score",
+                    "score": round6(*expected),
+                    "confidence": round6(*confidence),
+                    "legend": legend,
+                    "probabilities": pmap,
+                })
+            }
+            _ => json!({"type": "error"}),
+        };
+        ans_map.insert(qname, val);
+    }
+    json!({
+        "model": model_name,
+        "answers": ans_map,
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }
+    })
+}
+
+// ---- Prompt builder & single-pass calibrated logit evaluator ----
+
+const SYSTEM_PROMPT: &str = "You are a precise classification and scoring engine. Read the provided content and answer the evaluation question by outputting ONLY the exact single answer token requested, with no explanation.";
+
+fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
+    match dialect {
+        ModelDialect::Inkling => format!(
+            "<|message_system|><|content_text|>{SYSTEM_PROMPT}<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+             <|message_user|><|content_text|>Content to evaluate:\n{rendered_state}\n\n"
+        ),
+        ModelDialect::Flint => format!(
+            "<|system|>{SYSTEM_PROMPT}<|user|>Content to evaluate:\n{rendered_state}\n\n"
+        ),
+        ModelDialect::Qwen => format!(
+            "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
+             <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
+        ),
+    }
+}
+
+fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
+    match dialect {
+        ModelDialect::Inkling => {
+            "<|end_message|><|message_model|><|content_thinking|>Respond directly.<|end_message|>\
+             <|message_model|><|content_text|>"
+        }
+        ModelDialect::Flint => "<|assistant|><think></think>",
+        ModelDialect::Qwen => "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    }
+}
+
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+fn choice_code(idx: usize) -> String {
+    if idx < CODE_ALPHABET.len() {
+        (CODE_ALPHABET[idx] as char).to_string()
+    } else {
+        format!("{}", idx + 1)
+    }
+}
+
+fn format_question_suffix(dialect: ModelDialect, q: &DecisionQuestion) -> (String, Vec<Vec<String>>) {
+    let mut s = String::new();
+    let mut label_variants: Vec<Vec<String>> = Vec::new();
+    match &q.kind {
+        QuestionKind::Boolean { instructions, true_crit, false_crit } => {
+            s.push_str("Question: ");
+            if let Some(inst) = instructions {
+                s.push_str(inst);
+            } else {
+                s.push_str("Does the True criterion apply to the content?");
+            }
+            if let Some(tc) = true_crit {
+                s.push_str("\n- Yes (true): ");
+                s.push_str(tc);
+            }
+            if let Some(fc) = false_crit {
+                s.push_str("\n- No (false): ");
+                s.push_str(fc);
+            }
+            s.push_str("\nAnswer with a single word, Yes or No.");
+            label_variants.push(vec!["Yes".into(), "yes".into(), "YES".into(), " Yes".into(), " yes".into(), "True".into(), "true".into()]);
+            label_variants.push(vec!["No".into(), "no".into(), "NO".into(), " No".into(), " no".into(), "False".into(), "false".into()]);
+        }
+        QuestionKind::Choice { instructions, options, show_key_always } => {
+            s.push_str("Question: ");
+            if let Some(inst) = instructions {
+                s.push_str(inst);
+            } else {
+                s.push_str("Select the single best option for the content.");
+            }
+            s.push_str("\nOptions:");
+            for (i, opt) in options.iter().enumerate() {
+                let code = choice_code(i);
+                s.push('\n');
+                s.push_str(&code);
+                s.push_str(": ");
+                match (&opt.description, *show_key_always) {
+                    (Some(desc), true) => {
+                        s.push_str(&opt.key);
+                        s.push_str(" — ");
+                        s.push_str(desc);
+                    }
+                    (Some(desc), false) => s.push_str(desc),
+                    (None, _) => s.push_str(&opt.key),
+                }
+                label_variants.push(vec![code.clone(), format!(" {code}")]);
+            }
+            let first = choice_code(0);
+            let last = choice_code(options.len().saturating_sub(1));
+            s.push_str(&format!("\nReply with ONLY the single option code ({first} to {last})."));
+        }
+        QuestionKind::Score { instructions, levels } => {
+            s.push_str("Question: ");
+            if let Some(inst) = instructions {
+                s.push_str(inst);
+            } else {
+                s.push_str("Rate the content on the following ordered scale.");
+            }
+            let use_digits = levels.len() <= 10;
+            s.push_str("\nLevels (lowest to highest):");
+            for (i, lv) in levels.iter().enumerate() {
+                let code = if use_digits { i.to_string() } else { choice_code(i) };
+                s.push('\n');
+                s.push_str(&code);
+                s.push_str(": ");
+                s.push_str(&lv.label);
+                if let Some(desc) = &lv.description {
+                    s.push_str(" — ");
+                    s.push_str(desc);
+                }
+                label_variants.push(vec![code.clone(), format!(" {code}")]);
+            }
+            if use_digits {
+                s.push_str(&format!("\nReply with ONLY the single integer score (0 to {}).", levels.len() - 1));
+            } else {
+                s.push_str(&format!(
+                    "\nReply with ONLY the single level code ({} to {}).",
+                    choice_code(0),
+                    choice_code(levels.len() - 1)
+                ));
+            }
+        }
+        QuestionKind::Box { .. } => {}
+    }
+    s.push_str(format_assistant_anchor(dialect));
+    (s, label_variants)
+}
+
+/// Score each candidate label group from `logits` by `logsumexp` over unique single-token encodings.
+pub fn score_label_groups(tok: &Tokenizer, logits: &[f32], groups: &[Vec<String>]) -> Vec<f64> {
+    let mut scores = Vec::with_capacity(groups.len());
+    let mut claimed = HashSet::new();
+    for variants in groups {
+        let mut class_logits = Vec::new();
+        for text in variants {
+            if let Ok(ids) = tok.encode(text) {
+                if ids.len() == 1 {
+                    let tid = ids[0] as usize;
+                    if tid < logits.len() && claimed.insert(tid) {
+                        class_logits.push(logits[tid] as f64);
+                    }
+                }
+            }
+        }
+        // Fallback: if all single-token variants collided, take first token of first variant
+        if class_logits.is_empty() {
+            if let Some(first) = variants.first() {
+                if let Ok(ids) = tok.encode(first) {
+                    if let Some(&tid) = ids.first() {
+                        if (tid as usize) < logits.len() {
+                            class_logits.push(logits[tid as usize] as f64);
+                        }
+                    }
+                }
+            }
+        }
+        scores.push(logsumexp(&class_logits));
+    }
+    softmax(&scores)
+}
+
+pub struct EvalMetrics {
+    pub model_name: String,
+    pub answers: Vec<DecisionAnswer>,
+    pub input_tokens: usize,
+    pub cached_tokens: usize,
+    pub inference_ms: f64,
+}
+
+/// Execute all questions in a decision request against the loaded `Engine`.
+/// Primes the shared `state`/`input` prefix once on prefix-caching engines (`Qwen4`, `Flint`),
+/// then runs a single forward pass per question and scores candidate label logits.
+pub fn evaluate_decisions(
+    engine: &SharedEngine,
+    input: &DecisionInput,
+    questions: &[DecisionQuestion],
+    is_systemone_err: bool,
+) -> Result<EvalMetrics, DecisionErr> {
+    let mk_err = |st: StatusCode, msg: String| {
+        if is_systemone_err {
+            DecisionErr::systemone_bad(st, msg)
+        } else {
+            DecisionErr::openai(st, msg)
+        }
+    };
+
+    let has_box = questions.iter().any(|q| matches!(q.kind, QuestionKind::Box { .. }));
+    let mut eng = engine.lock().unwrap();
+    if (!input.images.is_empty() || has_box) && !eng.supports_vision() {
+        return Err(mk_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "image assets and box questions require a vision-capable model (no mmproj vision encoder loaded)".into(),
+        ));
+    }
+
+    let t0 = Instant::now();
+    let dialect = eng.model_dialect();
+    let shared_prefix_str = format_shared_prefix(dialect, &input.rendered_state);
+    let shared_prefix_ids = eng
+        .tok
+        .encode(&shared_prefix_str)
+        .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize prefix: {e}")))?;
+
+    // Prime shared state once when there are >= 2 questions so every question hits 100% of state KV!
+    if questions.len() > 1 {
+        let _ = eng.prime_prefix(&shared_prefix_ids);
+    }
+
+    let mut total_input_tokens = 0usize;
+    let mut total_cached_tokens = 0usize;
+    let mut answers = Vec::with_capacity(questions.len());
+
+    for q in questions {
+        // Handle degenerate 1-option choice / 1-level score without touching the GPU
+        match &q.kind {
+            QuestionKind::Choice { options, .. } if options.len() == 1 => {
+                answers.push(DecisionAnswer::Choice { winner_idx: 0, confidence: 1.0, probs: vec![1.0] });
+                continue;
+            }
+            QuestionKind::Score { levels, .. } if levels.len() == 1 => {
+                answers.push(DecisionAnswer::Score { expected: 0.0, confidence: 1.0, probs: vec![1.0] });
+                continue;
+            }
+            _ => {}
+        }
+
+        let (q_suffix, label_groups) = format_question_suffix(dialect, q);
+        let suffix_ids = eng
+            .tok
+            .encode(&q_suffix)
+            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize question: {e}")))?;
+        let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len());
+        full_ids.extend_from_slice(&shared_prefix_ids);
+        full_ids.extend_from_slice(&suffix_ids);
+
+        let (logits, cached) = eng
+            .eval_logits(&full_ids)
+            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
+        total_input_tokens += full_ids.len();
+        total_cached_tokens += cached;
+
+        let probs = score_label_groups(&eng.tok, &logits, &label_groups);
+        let ans = match &q.kind {
+            QuestionKind::Boolean { .. } => DecisionAnswer::Boolean { prob_true: probs[0] },
+            QuestionKind::Choice { .. } => {
+                let winner_idx = probs
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                DecisionAnswer::Choice {
+                    winner_idx,
+                    confidence: confidence_from_probs(&probs),
+                    probs,
+                }
+            }
+            QuestionKind::Score { .. } => {
+                let expected: f64 = probs.iter().enumerate().map(|(i, &p)| i as f64 * p).sum();
+                DecisionAnswer::Score {
+                    expected,
+                    confidence: confidence_from_probs(&probs),
+                    probs,
+                }
+            }
+            QuestionKind::Box { .. } => {
+                return Err(mk_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "box questions require a vision-capable model (no mmproj vision encoder loaded)".into(),
+                ));
+            }
+        };
+        answers.push(ans);
+    }
+
+    Ok(EvalMetrics {
+        model_name: eng.model_name.clone(),
+        answers,
+        input_tokens: total_input_tokens,
+        cached_tokens: total_cached_tokens,
+        inference_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+/// Build an ordered JSON map of labels -> descriptions for diagnostics / tests.
+pub fn summarize_answers(questions: &[DecisionQuestion], answers: &[DecisionAnswer]) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for (i, (q, a)) in questions.iter().zip(answers.iter()).enumerate() {
+        let key = q.id.clone().unwrap_or_else(|| format!("q{i}"));
+        let desc = match (&q.kind, a) {
+            (QuestionKind::Boolean { .. }, DecisionAnswer::Boolean { prob_true }) => format!("p={prob_true:.3}"),
+            (QuestionKind::Choice { options, .. }, DecisionAnswer::Choice { winner_idx, confidence, .. }) => {
+                format!("{} (conf={confidence:.3})", options[*winner_idx].key)
+            }
+            (QuestionKind::Score { .. }, DecisionAnswer::Score { expected, confidence, .. }) => {
+                format!("{expected:.2} (conf={confidence:.3})")
+            }
+            _ => "n/a".into(),
+        };
+        m.insert(key, desc);
+    }
+    m
+}
