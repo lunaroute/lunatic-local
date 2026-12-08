@@ -207,6 +207,187 @@ fn qsc_tp2_submatrix_slicer_handles_aligned_and_straddled_256_superblock_splits(
 }
 
 #[test]
+fn inkling2_config_parses_looped_gguf_and_dflash_dspark_metadata_cleanly() -> Result<()> {
+    fn put_kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
+        put_str(out, k);
+        out.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        put_str(out, v);
+    }
+    fn put_kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
+        put_str(out, k);
+        out.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_kv_f32(out: &mut Vec<u8>, k: &str, v: f32) {
+        put_str(out, k);
+        out.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_kv_bool_arr(out: &mut Vec<u8>, k: &str, vals: &[bool]) {
+        put_str(out, k);
+        out.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        out.extend_from_slice(&7u32.to_le_bytes()); // BOOL
+        out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &b in vals {
+            out.push(u8::from(b));
+        }
+    }
+    fn put_kv_u32_arr(out: &mut Vec<u8>, k: &str, vals: &[u32]) {
+        put_str(out, k);
+        out.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        out.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let tgt_p = tmp.path().join("ink.gguf");
+    let mut tb = Vec::new();
+    tb.extend_from_slice(b"GGUF");
+    tb.extend_from_slice(&3u32.to_le_bytes());
+    tb.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor (`blk.0.exp_probs_b.bias`)
+    tb.extend_from_slice(&23u64.to_le_bytes()); // 23 KV pairs
+    put_kv_str(&mut tb, "general.architecture", "inkling2_loop");
+    put_kv_u32(&mut tb, "inkling2_loop.block_count", 24);
+    put_kv_u32(&mut tb, "inkling2_loop.loop.start", 6);
+    put_kv_u32(&mut tb, "inkling2_loop.loop.end", 18);
+    put_kv_u32(&mut tb, "inkling2_loop.loop.count", 3);
+    put_kv_u32(&mut tb, "inkling2_loop.loop.gate_rank", 64);
+    put_kv_u32(&mut tb, "inkling2_loop.embedding_length", 2304);
+    put_kv_u32(&mut tb, "inkling2_loop.expert_feed_forward_length", 1152);
+    put_kv_u32(&mut tb, "inkling2_loop.attention.head_count", 24);
+    put_kv_u32(&mut tb, "inkling2_loop.attention.head_count_kv", 8);
+    put_kv_u32(&mut tb, "inkling2_loop.attention.key_length", 128);
+    put_kv_u32(&mut tb, "inkling2_loop.expert_count", 128);
+    put_kv_u32(&mut tb, "inkling2_loop.expert_used_count", 8);
+    put_kv_f32(&mut tb, "inkling2_loop.expert_weights_scale", 2.5);
+    put_kv_f32(&mut tb, "inkling2_loop.attention.layer_norm_rms_epsilon", 1e-6);
+    put_kv_f32(&mut tb, "inkling2_loop.attention.qk_clip", 16.0);
+    put_kv_u32(&mut tb, "inkling2_loop.attn_res.block_size", 6);
+    put_kv_u32(&mut tb, "inkling2_loop.shortconv.l_cache", 4);
+    put_kv_u32(&mut tb, "inkling2_loop.attention.relative_length", 16);
+    put_kv_u32(&mut tb, "inkling2_loop.attention.relative_extent", 512);
+    put_kv_f32(&mut tb, "inkling2_loop.attention.relative_clip", 8.0);
+    put_kv_u32(&mut tb, "inkling2_loop.vocab_size", 200064);
+    put_kv_u32(&mut tb, "inkling2_loop.vocab_size_unpadded", 200058);
+    // rewrite KV count dynamically below:
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! add_kv {
+        ($e:expr) => {{
+            $e;
+            n_kv += 1;
+        }};
+    }
+    add_kv!(put_kv_str(&mut kv, "general.architecture", "inkling2_loop"));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.block_count", 24));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.loop.start", 6));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.loop.end", 18));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.loop.count", 3));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.loop.gate_rank", 64));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.embedding_length", 2304));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.expert_feed_forward_length", 1152));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.attention.head_count", 24));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.attention.head_count_kv", 8));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.attention.key_length", 128));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.expert_count", 128));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.expert_used_count", 8));
+    add_kv!(put_kv_f32(&mut kv, "inkling2_loop.expert_weights_scale", 2.5));
+    add_kv!(put_kv_f32(&mut kv, "inkling2_loop.attention.layer_norm_rms_epsilon", 1e-6));
+    add_kv!(put_kv_f32(&mut kv, "inkling2_loop.attention.qk_clip", 16.0));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.attn_res.block_size", 6));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.shortconv.l_cache", 4));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.attention.relative_length", 16));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.attention.relative_extent", 512));
+    add_kv!(put_kv_f32(&mut kv, "inkling2_loop.attention.relative_clip", 8.0));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.vocab_size", 200064));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.vocab_size_unpadded", 200058));
+    add_kv!(put_kv_f32(&mut kv, "inkling2_loop.activation.situ_beta", 4.0));
+    add_kv!(put_kv_f32(&mut kv, "inkling2_loop.activation.situ_linear_beta", 25.0));
+    add_kv!(put_kv_f32(&mut kv, "inkling2_loop.final_logit_softcapping", 30.0));
+    add_kv!(put_kv_u32(&mut kv, "inkling2_loop.attention.sliding_window", 1024));
+    let mut swa_pat = vec![true; 24];
+    swa_pat[5] = false;
+    swa_pat[11] = false;
+    swa_pat[17] = false;
+    swa_pat[23] = false;
+    add_kv!(put_kv_bool_arr(&mut kv, "inkling2_loop.attention.sliding_window_pattern", &swa_pat));
+
+    tb.clear();
+    tb.extend_from_slice(b"GGUF");
+    tb.extend_from_slice(&3u32.to_le_bytes());
+    tb.extend_from_slice(&1u64.to_le_bytes());
+    tb.extend_from_slice(&n_kv.to_le_bytes());
+    tb.extend_from_slice(&kv);
+    put_str(&mut tb, "blk.0.exp_probs_b.bias");
+    tb.extend_from_slice(&1u32.to_le_bytes());
+    tb.extend_from_slice(&128u64.to_le_bytes());
+    tb.extend_from_slice(&0u32.to_le_bytes()); // F32
+    tb.extend_from_slice(&0u64.to_le_bytes());
+    while tb.len() % 32 != 0 {
+        tb.push(0);
+    }
+    tb.extend_from_slice(&vec![0u8; 128 * 4]);
+    std::fs::write(&tgt_p, &tb)?;
+
+    // Build synthetic `dflash` DSpark GGUF
+    let dft_p = tmp.path().join("dspark.gguf");
+    let mut dkv = Vec::new();
+    let mut dn_kv = 0u64;
+    macro_rules! add_dkv {
+        ($e:expr) => {{
+            $e;
+            dn_kv += 1;
+        }};
+    }
+    add_dkv!(put_kv_str(&mut dkv, "general.architecture", "dflash"));
+    add_dkv!(put_kv_u32(&mut dkv, "dflash.block_count", 3));
+    add_dkv!(put_kv_u32(&mut dkv, "dflash.embedding_length", 2304));
+    add_dkv!(put_kv_u32(&mut dkv, "dflash.feed_forward_length", 9216));
+    add_dkv!(put_kv_u32(&mut dkv, "dflash.attention.head_count", 24));
+    add_dkv!(put_kv_u32(&mut dkv, "dflash.attention.head_count_kv", 8));
+    add_dkv!(put_kv_u32(&mut dkv, "dflash.attention.key_length", 128));
+    add_dkv!(put_kv_u32(&mut dkv, "dflash.attention.sliding_window", 1025));
+    add_dkv!(put_kv_bool_arr(&mut dkv, "dflash.attention.sliding_window_pattern", &[true, false, true]));
+    add_dkv!(put_kv_u32(&mut dkv, "dflash.block_size", 8));
+    add_dkv!(put_kv_u32_arr(&mut dkv, "dflash.target_layers", &[5, 23, 41, 48]));
+
+    let mut db = Vec::new();
+    db.extend_from_slice(b"GGUF");
+    db.extend_from_slice(&3u32.to_le_bytes());
+    db.extend_from_slice(&1u64.to_le_bytes()); // `markov_w1.weight`
+    db.extend_from_slice(&dn_kv.to_le_bytes());
+    db.extend_from_slice(&dkv);
+    put_str(&mut db, "markov_w1.weight");
+    db.extend_from_slice(&2u32.to_le_bytes());
+    db.extend_from_slice(&256u64.to_le_bytes());
+    db.extend_from_slice(&16u64.to_le_bytes());
+    db.extend_from_slice(&30u32.to_le_bytes()); // BF16
+    db.extend_from_slice(&0u64.to_le_bytes());
+    while db.len() % 32 != 0 {
+        db.push(0);
+    }
+    db.extend_from_slice(&vec![0u8; 256 * 16 * 2]);
+    std::fs::write(&dft_p, &db)?;
+
+    let g_tgt = gguf::Gguf::open(&tgt_p)?;
+    let g_dft = gguf::Gguf::open(&dft_p)?;
+    let full = cuda::config::Inkling2Config::from_gguf(&g_tgt, Some(&g_dft))?;
+    assert_eq!(full.text.num_visits(), 48);
+    assert!(full.text.use_gate_bias);
+    assert_eq!(full.mtp.as_ref().unwrap().markov_rank, 256);
+
+    let tp2_cfg = full.sharded(2)?;
+    assert_eq!(tp2_cfg.text.num_attention_heads, 12);
+    assert_eq!(tp2_cfg.text.num_key_value_heads, 4);
+    assert_eq!(tp2_cfg.text.intermediate_size, 576);
+    assert_eq!(tp2_cfg.mtp.as_ref().unwrap().num_attention_heads, 24);
+    Ok(())
+}
+
+#[test]
 fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> Result<()> {
     if !has_cuda_gpu() {
         eprintln!("skipping qsc GPU parity test: no CUDA GPU");
