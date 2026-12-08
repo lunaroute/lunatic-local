@@ -250,6 +250,182 @@ impl QscLinear {
         Ok(out)
     }
 
+    /// Concatenate multiple `(row0, n_rows)` slices from a `.qsc` entry (e.g. non-contiguous `TP=2` GDN heads).
+    pub fn upload_row_ranges(
+        ctx: &Context,
+        sc: &Sidecar,
+        name: &str,
+        row_ranges: &[(usize, usize)],
+        col0: usize,
+        n_cols: usize,
+        scalar_scale: Option<f32>,
+        dontneed: bool,
+    ) -> Result<Self> {
+        ensure!(!row_ranges.is_empty(), "{name}: empty row_ranges");
+        let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+        let total_cols = e.dims[0] as usize;
+        let mut canon_opt: Option<Canonical> = None;
+        let mut c_all = Vec::new();
+        let mut p_all = Vec::new();
+        let mut total_rows = 0usize;
+        for &(r0, nr) in row_ranges {
+            if nr == 0 {
+                continue;
+            }
+            let (c_sub, cb, pb) = slice_qsc_submatrix_host(sc, e, total_cols, r0, nr, col0, n_cols)?;
+            if let Some(prev) = canon_opt {
+                ensure!(prev == c_sub, "{name}: mismatched canonical across row ranges ({prev:?} vs {c_sub:?})");
+            } else {
+                canon_opt = Some(c_sub);
+            }
+            c_all.extend_from_slice(&cb);
+            p_all.extend_from_slice(&pb);
+            total_rows += nr;
+        }
+        let canon = canon_opt.unwrap_or(e.canonical);
+        let out = Self::from_host_streams(ctx, canon, &c_all, &p_all, total_rows, n_cols, scalar_scale)?;
+        if dontneed {
+            sc.advise_dontneed(e);
+        }
+        Ok(out)
+    }
+
+    /// Concatenate multiple block-aligned `(col0, n_cols)` `K`-ranges per row from a `.qsc` entry
+    /// (e.g. `TP=2` GDN `ssm_out` slicing `[0..1024) ∪ [2048..3072)` or `[1024..2048) ∪ [3072..4096)`).
+    pub fn upload_col_ranges(
+        ctx: &Context,
+        sc: &Sidecar,
+        name: &str,
+        row0: usize,
+        n_rows: usize,
+        col_ranges: &[(usize, usize)],
+        scalar_scale: Option<f32>,
+        dontneed: bool,
+    ) -> Result<Self> {
+        ensure!(!col_ranges.is_empty(), "{name}: empty col_ranges");
+        if col_ranges.len() == 1 {
+            let (c0, nc) = col_ranges[0];
+            return Self::upload_submatrix(ctx, sc, name, row0, n_rows, c0, nc, scalar_scale, dontneed);
+        }
+        let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+        let total_cols = e.dims[0] as usize;
+        let c = e.canonical;
+        let be = c.block_elems() as usize;
+        ensure!(total_cols % be == 0, "{name}: cols {total_cols} not divisible by {be}");
+        ensure!(row0 + n_rows <= e.rows as usize, "{name}: row slice out of range");
+
+        let total_slice_cols: usize = col_ranges.iter().map(|&(_, nc)| nc).sum();
+        let all_aligned = col_ranges.iter().all(|&(c0, nc)| c0 % be == 0 && nc % be == 0);
+        let (cpb, ppb) = stream_bytes_per_block(c);
+        let blocks_per_row = total_cols / be;
+        let src_c = sc.codes(e);
+        let src_p = sc.params(e);
+
+        let (out_canon, c_bytes, p_bytes) = if all_aligned {
+            let out_bpr = total_slice_cols / be;
+            let mut dst_c = Vec::with_capacity(n_rows * out_bpr * cpb);
+            let mut dst_p = Vec::with_capacity(n_rows * out_bpr * ppb);
+            let row_cs = blocks_per_row * cpb;
+            let row_ps = blocks_per_row * ppb;
+            for r in row0..(row0 + n_rows) {
+                for &(c0, nc) in col_ranges {
+                    let b0 = c0 / be;
+                    let nb = nc / be;
+                    let cs = r * row_cs + b0 * cpb;
+                    dst_c.extend_from_slice(&src_c[cs..cs + nb * cpb]);
+                    if ppb > 0 {
+                        let ps = r * row_ps + b0 * ppb;
+                        dst_p.extend_from_slice(&src_p[ps..ps + nb * ppb]);
+                    }
+                }
+            }
+            (c, dst_c, dst_p)
+        } else {
+            ensure!(total_slice_cols % 32 == 0, "{name}: unaligned col_ranges sum {total_slice_cols} % 32 != 0");
+            let bb = c.block_bytes() as usize;
+            let out_bpr = total_slice_cols / 32;
+            let mut dst_c = Vec::with_capacity(n_rows * out_bpr * 32);
+            let mut dst_p = Vec::with_capacity(n_rows * out_bpr * 2);
+            let mut raw_blk = vec![0u8; bb];
+            let mut row_f32 = vec![0.0f32; total_cols];
+            let mut cat_f32 = Vec::with_capacity(total_slice_cols);
+            for r in row0..(row0 + n_rows) {
+                for b in 0..blocks_per_row {
+                    let blk_idx = r * blocks_per_row + b;
+                    rebuild_ggml_block(c, src_c, blk_idx * cpb, src_p, blk_idx * ppb, &mut raw_blk);
+                    dequant_block(c, &raw_blk, &mut row_f32[b * be..(b + 1) * be]);
+                }
+                cat_f32.clear();
+                for &(c0, nc) in col_ranges {
+                    cat_f32.extend_from_slice(&row_f32[c0..c0 + nc]);
+                }
+                pack_f32_slice_to_q8(&cat_f32, &mut dst_c, &mut dst_p);
+            }
+            (Canonical::Q8, dst_c, dst_p)
+        };
+
+        let out = Self::from_host_streams(ctx, out_canon, &c_bytes, &p_bytes, n_rows, total_slice_cols, scalar_scale)?;
+        if dontneed {
+            sc.advise_dontneed(e);
+        }
+        Ok(out)
+    }
+
+    /// Launch using already-quantized `Q8_1_16` `(x_q8_ptr, x_ds_ptr)` (plus `x_bf16_ptr` for scalar weights),
+    /// eliminating redundant `qsc_quant_x_q8_1_16` launches when multiple projections share one input!
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_prequant(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        mode: i32,
+        softcap: f32,
+        unpadded_n: usize,
+    ) -> Result<()> {
+        if m == 0 || self.rows == 0 {
+            return Ok(());
+        }
+        let is_scalar = matches!(self.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16);
+        let (x_ptr, ds_ptr, x_is_q8) = if is_scalar {
+            if x_bf16_ptr != 0 {
+                (x_bf16_ptr, 0, 0)
+            } else {
+                (x_q8_ptr, x_ds_ptr, 1)
+            }
+        } else {
+            ensure!(self.cols % 16 == 0, "QscLinear cols {} must be divisible by 16", self.cols);
+            (x_q8_ptr, x_ds_ptr, 1)
+        };
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x: x_ptr,
+            x_q8_ds: ds_ptr,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            out: out_ptr,
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode,
+            softcap,
+            unpadded_n: unpadded_n as i32,
+            x_is_q8,
+        };
+        if m <= 8 {
+            let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+            unsafe { kernels.launch("qsc_gemv_dp4a", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
+        } else {
+            let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(32), 1];
+            unsafe { kernels.launch("qsc_gemm_imma_64x32", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn launch(
         &self,
@@ -431,6 +607,101 @@ impl QscMoeExperts {
         })
     }
 
+    /// Upload separate 3D `ffn_gate_exps.weight` (`[hidden, full_inter, n_experts]`) and
+    /// `ffn_up_exps.weight` (`[hidden, full_inter, n_experts]`) `.qsc` tensors (Qwen4 / Qwen3.5 MoE schema),
+    /// merging each expert's local shard into `[gate_local ; up_local]` so `qsc_moe_w13_act_*` runs unchanged!
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_split_gate_up(
+        ctx: &Context,
+        sc: &Sidecar,
+        gate_name: &str,
+        up_name: &str,
+        w13_scales: Option<&[f32]>,
+        down_name: &str,
+        w2_scales: Option<&[f32]>,
+        n_experts: usize,
+        full_inter: usize,
+        hidden: usize,
+        tp_rank: usize,
+        tp_size: usize,
+        dontneed: bool,
+    ) -> Result<Self> {
+        ensure!(tp_size == 1 || tp_size == 2, "unsupported tp_size {tp_size}");
+        ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
+        ensure!(full_inter % tp_size == 0, "inter {full_inter} not divisible by tp_size {tp_size}");
+
+        let eg = sc.tensor(gate_name).with_context(|| format!("missing .qsc tensor {gate_name}"))?;
+        let eu = sc.tensor(up_name).with_context(|| format!("missing .qsc tensor {up_name}"))?;
+        let e2 = sc.tensor(down_name).with_context(|| format!("missing .qsc tensor {down_name}"))?;
+        ensure!(
+            eg.canonical == eu.canonical,
+            "mismatched gate/up expert canonicals: {gate_name}={:?} vs {up_name}={:?}",
+            eg.canonical,
+            eu.canonical
+        );
+        let w13_canon = eg.canonical;
+        let local_inter = full_inter / tp_size;
+        let inter_off = tp_rank * local_inter;
+
+        let be13 = w13_canon.block_elems() as usize;
+        let (cpb13, ppb13) = stream_bytes_per_block(w13_canon);
+        let bpr13 = hidden / be13;
+        let rc13 = bpr13 * cpb13;
+        let rp13 = bpr13 * ppb13;
+        let gc_src = sc.codes(eg);
+        let gp_src = sc.params(eg);
+        let uc_src = sc.codes(eu);
+        let up_src = sc.params(eu);
+
+        let mut w13_c = Vec::with_capacity(n_experts * 2 * local_inter * rc13);
+        let mut w13_p = Vec::with_capacity(n_experts * 2 * local_inter * rp13);
+        for exp in 0..n_experts {
+            let base_r = exp * full_inter + inter_off;
+            let cs = base_r * rc13;
+            w13_c.extend_from_slice(&gc_src[cs..cs + local_inter * rc13]);
+            w13_c.extend_from_slice(&uc_src[cs..cs + local_inter * rc13]);
+            if rp13 > 0 {
+                let ps = base_r * rp13;
+                w13_p.extend_from_slice(&gp_src[ps..ps + local_inter * rp13]);
+                w13_p.extend_from_slice(&up_src[ps..ps + local_inter * rp13]);
+            }
+        }
+
+        let (w2_canon, w2_c, w2_p) = if tp_size == 1 {
+            (e2.canonical, sc.codes(e2).to_vec(), sc.params(e2).to_vec())
+        } else {
+            slice_qsc_submatrix_host(sc, e2, full_inter, 0, n_experts * hidden, inter_off, local_inter)?
+        };
+
+        if dontneed {
+            sc.advise_dontneed(eg);
+            sc.advise_dontneed(eu);
+            sc.advise_dontneed(e2);
+        }
+
+        if matches!(w13_canon, Canonical::F32 | Canonical::F16 | Canonical::Bf16)
+            || matches!(w2_canon, Canonical::F32 | Canonical::F16 | Canonical::Bf16)
+        {
+            bail!("QscMoeExperts expects quantized expert tensors, got ({w13_canon:?}, {w2_canon:?})");
+        }
+
+        Ok(Self {
+            w13_codes: upload_bytes(ctx, &w13_c)?,
+            w13_params: if !w13_p.is_empty() { Some(upload_bytes(ctx, &w13_p)?) } else { None },
+            w13_exp_scale: w13_scales.map(|s| upload_f32s(ctx, s)).transpose()?,
+            w13_canonical: w13_canon,
+            w13_fmt: canonical_id(w13_canon) as i32,
+            w2_codes: upload_bytes(ctx, &w2_c)?,
+            w2_params: if !w2_p.is_empty() { Some(upload_bytes(ctx, &w2_p)?) } else { None },
+            w2_exp_scale: w2_scales.map(|s| upload_f32s(ctx, s)).transpose()?,
+            w2_canonical: w2_canon,
+            w2_fmt: canonical_id(w2_canon) as i32,
+            n_experts,
+            inter: local_inter,
+            hidden,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn launch(
         &self,
@@ -467,6 +738,49 @@ impl QscMoeExperts {
                 &LaunchConfig::new([tokens as u32, 1, 1], [128, 1, 1], stream),
                 &mut qa,
             )?;
+        }
+        self.launch_prequant(
+            kernels,
+            stream,
+            x_bf16_ptr,
+            x_q8_ptr,
+            x_ds_ptr,
+            dst2src_ptr,
+            expert_offsets_ptr,
+            weights_ptr,
+            mid_q8_ptr,
+            mid_ds_ptr,
+            partials_ptr,
+            tokens,
+            top_k,
+            act_kind,
+            gate_cap,
+            up_cap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_prequant(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        dst2src_ptr: u64,
+        expert_offsets_ptr: u64,
+        weights_ptr: u64,
+        mid_q8_ptr: u64,
+        mid_ds_ptr: u64,
+        partials_ptr: u64,
+        tokens: usize,
+        top_k: usize,
+        act_kind: i32,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> Result<()> {
+        if tokens == 0 {
+            return Ok(());
         }
 
         let total_pairs = tokens * top_k;

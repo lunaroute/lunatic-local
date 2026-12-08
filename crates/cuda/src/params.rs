@@ -845,6 +845,12 @@ impl_kargs!(
     Tp2StepArgs,
     Tp2AllReduceArgs,
     Tp2VocabRedArgs,
+    Q4HcArgs,
+    Q4PleArgs,
+    Q4GdnArgs,
+    Q4QsaArgs,
+    Q4MoeArgs,
+    Q4ArgmaxArgs,
 );
 
 #[repr(C)]
@@ -1086,5 +1092,173 @@ pub struct Tp2VocabRedArgs {
     pub _pad: i32,
 }
 const _: () = assert!(std::mem::size_of::<Tp2VocabRedArgs>() == 96);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4HcArgs {
+    pub tokens: DPtr,
+    pub embed_w: DPtr,
+    pub res_hc: DPtr,
+    pub sub_in: DPtr,
+    pub norm_w: DPtr,
+    pub inject_w: DPtr,
+    pub out_f32: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub m: i32,
+    pub n_embd: i32,
+    pub hc: i32,
+    pub low_rank: i32,
+    pub stride: i32,
+    pub flags: i32,
+    pub eps: f32,
+    pub inv_hc: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4HcArgs>() == 112);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4PleArgs {
+    pub row_indices: DPtr,
+    pub ple_codes: DPtr,
+    pub ple_params: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub ple_key: DPtr,
+    pub ple_val: DPtr,
+    pub res_hc: DPtr,
+    pub norms_cat: DPtr,
+    pub conv_w: DPtr,
+    pub conv_state: DPtr,
+    pub gated: DPtr,
+    pub normed: DPtr,
+    pub frame: DPtr,
+    pub m: i32,
+    pub n_embd: i32,
+    pub hc: i32,
+    pub local_heads: i32,
+    pub head_dim: i32,
+    pub row_offset: i32,
+    pub fmt_and_flags: i32,
+    pub _pad: i32,
+    pub scale: f32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4PleArgs>() == 160);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4GdnArgs {
+    pub qkvz: DPtr,
+    pub ba: DPtr,
+    pub conv_w: DPtr,
+    pub conv_state: DPtr,
+    pub ssm_dt: DPtr,
+    pub ssm_a: DPtr,
+    pub ssm_norm: DPtr,
+    pub qkv_silu: DPtr,
+    pub gb: DPtr,
+    pub gdn_state: DPtr,
+    pub delta_out: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub frame: DPtr,
+    pub m: i32,
+    pub gdn_idx: i32,
+    pub n_gdn: i32,
+    pub n_k_heads: i32,
+    pub n_v_heads: i32,
+    pub d_state: i32,
+    pub flags: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4GdnArgs>() == 152);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4QsaArgs {
+    pub q_gate: DPtr,
+    pub k_in: DPtr,
+    pub v_in: DPtr,
+    pub qk_norms: DPtr,
+    pub q_out: DPtr,
+    pub gate_out: DPtr,
+    pub kv_cache: DPtr,
+    pub idx_q: DPtr,
+    pub idx_k_in: DPtr,
+    pub idx_norms: DPtr,
+    pub idx_raw: DPtr,
+    pub idx_pool: DPtr,
+    pub idx_scores: DPtr,
+    pub idx_sel: DPtr,
+    pub part_o: DPtr,
+    pub part_ml: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub frame: DPtr,
+    pub m: i32,
+    pub layer: i32,
+    pub ctx: i32,
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub hd: i32,
+    pub n_rot: i32,
+    pub idx_n_head: i32,
+    pub idx_hd: i32,
+    pub top_blk: i32,
+    pub split_k_and_flags: i32,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub kq_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4QsaArgs>() == 216);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4MoeArgs {
+    pub router_logits: DPtr,
+    pub out_ids: DPtr,
+    pub out_weights: DPtr,
+    pub expert_offsets: DPtr,
+    pub dst2src: DPtr,
+    pub sh_gate: DPtr,
+    pub sh_up: DPtr,
+    pub sh_bf16: DPtr,
+    pub sh_q8: DPtr,
+    pub sh_ds: DPtr,
+    pub exp_partials: DPtr,
+    pub sh_down: DPtr,
+    pub cur_f32: DPtr,
+    pub shexp_gate_w: DPtr,
+    pub inject_w: DPtr,
+    pub res_hc_or_bf16: DPtr,
+    pub m: i32,
+    pub n_embd: i32,
+    pub n_experts: i32,
+    pub top_k: i32,
+    pub sh_inter: i32,
+    pub hc: i32,
+    pub write_bf16_partial: i32,
+    pub route_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4MoeArgs>() == 160);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4ArgmaxArgs {
+    pub logits: DPtr,
+    pub part_vals: DPtr,
+    pub part_idxs: DPtr,
+    pub out_toks: DPtr,
+    pub m: i32,
+    pub vocab: i32,
+    pub num_parts: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Q4ArgmaxArgs>() == 48);
 
 
