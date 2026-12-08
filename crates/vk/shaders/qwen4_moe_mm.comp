@@ -142,7 +142,11 @@ void load_w64(uint eid, uint r_base, uint b256, uint q64) {
     uint tid = gl_LocalInvocationID.x;
     uint r_grp = tid >> 3u;     // 0..31
     uint j = tid & 7u;          // 0..7 (8 lanes per row)
+#ifdef RDNA3_WMMA
+    uint half_leader = (tid & 31u) & ~7u; // 0, 8, 16, or 24 inside Wave32 subgroup
+#else
     uint half_leader = (tid & 15u) & 8u; // 0 or 8 inside SIMD16 subgroup
+#endif
     uint n_blk256 = pc.K >> 8u;
     uint ib0 = q64 * 2u;
 
