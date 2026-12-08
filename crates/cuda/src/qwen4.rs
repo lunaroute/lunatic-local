@@ -2532,9 +2532,18 @@ impl Qwen4Cuda {
                         self.kernels.launch("q4_qsa_idx_topk", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
                     }
                 }
+                let gqa_rep = nh / nkv;
+                let dense_tc = m > 4 && (self.tok_hist.len() + m) <= (top_blk as usize) * 4;
                 unsafe {
-                    self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, QSA_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
-                    self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                    if dense_tc {
+                        self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
+                    } else if gqa_rep <= 8 {
+                        self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, QSA_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                    } else {
+                        self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, QSA_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                    }
                 }
                 w_out.launch_prequant(
                     &self.kernels,

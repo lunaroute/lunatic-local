@@ -1178,10 +1178,18 @@ impl Qwen35Cuda {
                         kq_scale: (hd as f32).sqrt().recip(),
                         ..Default::default()
                     };
+                    let gqa_rep = nh / nkv;
                     unsafe {
                         self.kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
-                        self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, Q35_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa)?;
-                        self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+                        if m > 4 {
+                            self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa)?;
+                        } else if gqa_rep <= 8 {
+                            self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, Q35_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa)?;
+                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+                        } else {
+                            self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, Q35_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa)?;
+                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+                        }
                     }
                     w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
                 }
@@ -1436,9 +1444,14 @@ impl Qwen35Cuda {
             kq_scale: (hd as f32).sqrt().recip(),
             ..Default::default()
         };
+        let gqa_rep = nh / nkv;
         unsafe {
             self.kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, 1, 1], [256, 1, 1], &self.stream), &mut qa)?;
-            self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, Q35_SPLIT_K as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+            if gqa_rep <= 8 {
+                self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, Q35_SPLIT_K as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+            } else {
+                self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, Q35_SPLIT_K as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+            }
             self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, 1, 1], [256, 1, 1], &self.stream), &mut qa)?;
         }
         mtp.w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), 1, partial_mode, 0.0, 0)?;
