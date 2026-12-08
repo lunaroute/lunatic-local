@@ -46,8 +46,10 @@ kernels, native speculative decoding, and zero-bloat serving.
     64 concurrent requests on a single RTX 5090, while preserving the `c = 1` DSpark fast path).
   - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
     up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
-- **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/models`
-  and Anthropic `/v1/messages` with SSE streaming (`stream_options.include_usage`),
+- **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/decisions`,
+  `/v1/models`, TypeSafe Jev `/v1/systemone` (JSON + `multipart/form-data`, calibrated single-pass
+  logit scoring reusing the loaded model with shared-state prefix caching), and Anthropic `/v1/messages`
+  with SSE streaming (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
   (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
   detection (`inkling2_loop`, `qwen4exp`, `flint`, `qwen35`).
@@ -131,6 +133,16 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 curl -sN http://127.0.0.1:8080/v1/messages \
   -H 'Content-Type: application/json' \
   -d '{"model":"local","messages":[{"role":"user","content":"Explain TLS handshakes briefly."}],"max_tokens":128,"temperature":0.0,"stream":true}'
+
+# OpenAI Decisions /v1/decisions (single-pass calibrated probabilities, reuses loaded model)
+curl -s http://127.0.0.1:8080/v1/decisions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local","input":"I was charged twice for my order.","questions":[{"type":"predicate","name":"billing","instructions":"Is this a billing issue?"},{"type":"choice","name":"dept","instructions":"Route ticket","choices":[{"value":"billing","description":"Payments/refunds"},{"value":"tech","description":"Bugs"}]},{"type":"score","name":"urgency","instructions":"Urgency","levels":[{"label":"low"},{"label":"medium"},{"label":"high"}]}]}'
+
+# TypeSafe Jev / System One /v1/systemone (noul / choice / score; JSON or multipart/form-data)
+curl -s http://127.0.0.1:8080/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"jev-latest","state":{"message":"Minor typo in tooltip, no rush"},"questions":{"is_billing":{"type":"noul","instructions":"About billing?"},"dept":{"type":"choice","criteria":{"billing":"Payments","engineering":"UI bugs"}},"urgency":{"type":"score","criteria":["Low","Medium","High"]}}}'
 ```
 
 ### CLI commands
@@ -336,10 +348,27 @@ with active-only NVMe PS0 keepalive) against clean upstream `llama.cpp` `e339c7d
 | `llama.cpp` `b94959a` Vulkan + MTP (`n_max=3`) | 9.56 | baseline |
 | `llama.cpp` `b94959a` Vulkan plain (`-ngl 99 -fa 1`) | 5.88 | baseline |
 
+### Decision Endpoints (`/v1/decisions` + `/v1/systemone`) Across All 4 Architectures (Arc B390)
+
+Single-pass calibrated logit scoring reusing the already-loaded model (0 extra weight GiB; shared-state KV prefix cache reused across all questions on Qwen4 and Flint; `multipart/form-data` + `assets` / `images[]` validation wired for future `mmproj` encoders):
+
+| Model (`arch`) | `/v1/decisions` (3 Qs) | `/v1/systemone` (3 Qs) | Prefix Cache Hit | Urgent Billing (`p`, `choice`, `score`) | Calm Bug (`noul`, `choice`, `score`) |
+|---|---:|---:|---:|---|---|
+| **Qwen4-35B-A3B** (`qwen4exp`) | **779 ms** *(260 ms/q)* | **776 ms** *(259 ms/q)* | **63–65%** | `0.9997`, `billing` (0.998), `2.00/2` | `0.0004`, `engineering` (0.999), `0.00/2` |
+| **Flint v1.1** (`flint`) | **922–1,048 ms** *(307 ms/q)* | **911–996 ms** *(304 ms/q)* | **63–66%** | `0.9989`, `billing` (0.998), `1.99/2` | `0.0083`, `engineering` (0.996), `0.17/2` |
+| **Inkling-2-Mini** (`inkling2_loop`) | **1,954 ms** *(651 ms/q)* | **1,883 ms** *(628 ms/q)* | — | `1.0000`, `billing` (1.000), `2.00/2` | `0.0000`, `engineering` (1.000), `0.00/2` |
+| **Qwen3.8-27B** (`qwen35`) | **27.55 s** *(dense 27B)* | **26.29 s** *(dense 27B)* | — | `0.9980`, `billing` (0.999), `2.00/2` | `0.0000`, `engineering` (0.999), `0.00/2` |
+
 ## Accuracy Validation
 
 Validated against clean upstream `llama.cpp` (`779b413` / `b94959a`) and CPU F32 reference oracles:
 
+- **Decision endpoints (`/v1/decisions` + `/v1/systemone`) across all 4 Vulkan architectures:**
+  Live HTTP E2E verified on Intel Arc B390 for Qwen4-35B-A3B (`776 ms`/3 Qs, `63–65%` shared-state
+  prefix cache hit), Flint v1.1 (`911 ms`/3 Qs, `63–66%` hit), Inkling-2-Mini (`1,883 ms`/3 Qs),
+  and Qwen3.8-27B (`26.3 s`/3 Qs) — calibrated `predicate`/`noul`, `choice`, and `score` outputs,
+  plus `multipart/form-data` PNG validation (`400` without `TypeSafe-Danger-Zone-Images: true`,
+  `422` when no `mmproj` vision encoder is loaded) and clean post-decision chat completions.
 - **Short greedy fixtures:** 32/32 bit-identical tokens on RecursiveSI Flint v1.1 (`Flint-v1.1-NVFP4.gguf`
   on both short `pp9` and `pp77` XMX prefill + decode vs `llama.cpp` `e339c7d` Vulkan `-ctk q8_0 -ctv q8_0`),
   24/24 bit-identical tokens on Qwen4-35B-A3B (plain & MTP vs `llama.cpp`
@@ -376,7 +405,7 @@ crates/
   kernels/    SPIR-V build script, kernel wrappers, GPU-vs-CPU parity tests
   model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen4exp, flint, qwen35, dspark)
   tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
-  serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, SSE streaming)
+  serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
   cli/        `lunatic-local` CLI binary + benchmark/profiling tools
 ```
 

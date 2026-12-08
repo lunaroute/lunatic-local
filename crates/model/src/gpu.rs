@@ -2487,4 +2487,30 @@ impl GpuDecode {
         let gen_secs = gen_t0.elapsed().as_secs_f64();
         Ok((out, accepted, iterations, gen_secs))
     }
+
+    /// Single-pass evaluation of `ids` returning `(final_step_logits[..vocab_size], cached_tokens=0)`.
+    /// Uses 3-token batched `verify_run` chunks (~3x faster than 1-token steps) and reads the final lane's logits.
+    pub fn eval_logits(&self, gpu: &Gpu, g: &Gguf, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        if ids.is_empty() {
+            anyhow::bail!("empty prompt");
+        }
+        self.reset_state(gpu)?;
+        let mut ppos = 0usize;
+        let mut last_lane = 0usize;
+        for ch in ids.chunks(3) {
+            let l = ch.len();
+            let trio = [
+                ch[0],
+                if l > 1 { ch[1] } else { ch[0] },
+                if l > 2 { ch[2] } else { ch[l - 1] },
+            ];
+            let _ = self.verify_run(gpu, g, &self.v, &trio, ppos as u32)?;
+            if l < 3 {
+                self.restore_level(gpu, &self.v, (l - 1) as u32)?;
+            }
+            last_lane = l - 1;
+            ppos += l;
+        }
+        Ok((self.read_vrole(gpu, "logits", last_lane)?, 0))
+    }
 }

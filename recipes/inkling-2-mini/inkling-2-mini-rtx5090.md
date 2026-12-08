@@ -47,7 +47,7 @@ HF_HUB_ENABLE_HF_TRANSFER=1 hf download thinkingmachines/Inkling-2-Mini \
 
 ## 3. Start the Local HTTP Server
 
-`lunatic-local serve` exposes both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` on `127.0.0.1:<port>` (pass `--host 0.0.0.0` to listen externally, and `--reasoning-effort high` to default omitted `reasoning_effort` to `<|content_thinking|>`). *(On multi-GPU machines, prefix with `CUDA_VISIBLE_DEVICES=0` to select the RTX 5090.)*
+`lunatic-local serve` exposes OpenAI `/v1/chat/completions`, `/v1/decisions`, TypeSafe Jev `/v1/systemone`, and Anthropic `/v1/messages` on `127.0.0.1:<port>` (pass `--host 0.0.0.0` to listen externally, and `--reasoning-effort high` to default omitted `reasoning_effort` to `<|content_thinking|>`). *(On multi-GPU machines, prefix with `CUDA_VISIBLE_DEVICES=0` to select the RTX 5090.)*
 
 ### Standard Lossless Mode (`32K` context — 572–597 tok/s `tg128`, up to 798 tok/s HTTP, `18.93 GiB` VRAM)
 Out-of-the-box, `lunatic-local` maps `embed.weight` and a chunk-boundary `PrefixCache` (`93K–220K tok/s` warm TTFT) into pinned host memory (`0` extra VRAM), pre-swizzles MoE weights/scales into warp-coalesced MMA tiles with 4-stage `cp.async` decode rings, uses 1-sync pipelined `verify(w) -> commit -> draft` CUDA Graphs (`w ∈ {1..8, 10, 12, 16}`) extended by an O(1) `SuffixHashTable` and ASCII/code-weighted `32K` MTP shortlist, and runs 64-key `sm_120a` `QMMA.SF.16832` FP8 FlashAttention:

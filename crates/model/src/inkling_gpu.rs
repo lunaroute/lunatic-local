@@ -2525,6 +2525,34 @@ impl InklingGpu {
         self.prefill_with_hook::<fn(&Buf, u32, usize) -> Result<()>>(gpu, tokens, pos0, need_logits, None)
     }
 
+    /// Single-pass evaluation returning `(softcapped_final_logits[..vocab_unpadded], cached_tokens=0)`.
+    pub fn eval_logits(&self, gpu: &Gpu, g: &Gguf, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        if ids.is_empty() {
+            bail!("empty prompt");
+        }
+        self.reset_state(gpu)?;
+        let mut last_slot = 0usize;
+        if ids.len() >= 16 {
+            let _ = self.prefill(gpu, ids, 0, true)?;
+        } else {
+            let mut pos = 0usize;
+            if self.batch_m > 1 {
+                while pos + self.batch_m <= ids.len() {
+                    let _ = self.step_batch(gpu, &ids[pos..pos + self.batch_m], pos as u32)?;
+                    self.commit_conv(gpu, self.batch_m)?;
+                    last_slot = self.batch_m - 1;
+                    pos += self.batch_m;
+                }
+            }
+            while pos < ids.len() {
+                let _ = self.step(gpu, g, ids[pos], pos as u32)?;
+                last_slot = 0;
+                pos += 1;
+            }
+        }
+        Ok((self.read_softcapped_logits_slot(gpu, last_slot)?, 0))
+    }
+
     /// Streaming generation (chunked GEMM prefill + decode) matching `GpuDecode`'s sink interface for `crates/serve`.
     pub fn generate_stream(
         &self,
