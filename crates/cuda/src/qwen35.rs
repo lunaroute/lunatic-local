@@ -740,6 +740,7 @@ pub struct Qwen35Cuda {
     scratch: Qwen35Scratch,
     tp_ep: Option<TpRankEndpoints>,
     // Recurrent + KV state
+    gdn_fp16: bool,
     d_conv_state: DeviceBuffer,
     d_gdn_state: DeviceBuffer,
     conv_slot_bytes: usize,
@@ -892,8 +893,9 @@ impl Qwen35Cuda {
         let nkv = local_cfg.head_count_kv as usize;
         let hd = local_cfg.head_dim as usize;
 
+        let gdn_fp16 = std::env::var("LUNATIC_GDN_FP16_STATE").map(|v| v == "1").unwrap_or(false);
         let conv_slot_bytes = (n_gdn * cd * 3 * 4).max(16);
-        let gdn_slot_bytes = (n_gdn * nv * ds * ds * 4).max(16);
+        let gdn_slot_bytes = (n_gdn * nv * ds * ds * if gdn_fp16 { 2 } else { 4 }).max(16);
         let d_conv_state = DeviceBuffer::alloc(&ctx, conv_slot_bytes * n_slots)?;
         let d_gdn_state = DeviceBuffer::alloc(&ctx, gdn_slot_bytes * n_slots)?;
         d_conv_state.zero()?;
@@ -941,6 +943,7 @@ impl Qwen35Cuda {
             weights,
             scratch,
             tp_ep,
+            gdn_fp16,
             d_conv_state,
             d_gdn_state,
             conv_slot_bytes,
@@ -1112,8 +1115,9 @@ impl Qwen35Cuda {
             eps,
             ..Default::default()
         };
+        let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
         unsafe {
-            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut norm0)?;
+            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [norm_tpb, 1, 1], &self.stream), &mut norm0)?;
         }
 
         // 2. All trunk layers
@@ -1153,6 +1157,7 @@ impl Qwen35Cuda {
                         }
                     };
 
+                    let fp16_flag = if self.gdn_fp16 { 0x20000 } else { 0 };
                     let mut ga = Q4GdnArgs {
                         qkvz: self.scratch.d_qkv.ptr(),
                         ba: self.scratch.d_ba.ptr(),
@@ -1178,19 +1183,29 @@ impl Qwen35Cuda {
                         eps,
                         flags: 0,
                     };
-                    unsafe {
-                        self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
-                        ga.d_state = 128 | if split_ba { 0x10000 } else { 0 };
-                        self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
-                        ga.d_state = 128;
-                        self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
-                    }
-                    // GDN norm + SiLU(z) gate (`eps = -eps` selects SiLU gate for qwen35!)
-                    ga.qkvz = if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() };
-                    ga.d_state = 128 | if split_qkvz { 0x10000 } else { 0 };
-                    ga.eps = -eps;
-                    unsafe {
-                        self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    if m == 1 {
+                        unsafe {
+                            self.kernels.launch("q4_gdn_prep_m1", &LaunchConfig::new([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            ga.qkvz = if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() };
+                            ga.d_state = 128 | if split_qkvz { 0x10000 } else { 0 } | fp16_flag;
+                            ga.eps = -eps;
+                            self.kernels.launch("q4_gdn_state_norm_gate_m1", &LaunchConfig::new([nv as u32, 1, 1], [512, 1, 1], &self.stream), &mut ga)?;
+                        }
+                    } else {
+                        unsafe {
+                            self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                            ga.d_state = 128 | if split_ba { 0x10000 } else { 0 };
+                            self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            ga.d_state = 128 | fp16_flag;
+                            self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        }
+                        // GDN norm + SiLU(z) gate (`eps = -eps` selects SiLU gate for qwen35!)
+                        ga.qkvz = if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() };
+                        ga.d_state = 128 | if split_qkvz { 0x10000 } else { 0 };
+                        ga.eps = -eps;
+                        unsafe {
+                            self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        }
                     }
                     w_ssm_out.launch_prequant(&self.kernels, &self.stream, self.scratch.d_gdn_bf16.ptr(), self.scratch.d_gdn_q8.ptr(), self.scratch.d_gdn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
                 }
@@ -1394,8 +1409,9 @@ impl Qwen35Cuda {
             eps,
             ..Default::default()
         };
+        let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
         unsafe {
-            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add)
+            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [norm_tpb, 1, 1], &self.stream), &mut add)
         }
     }
 

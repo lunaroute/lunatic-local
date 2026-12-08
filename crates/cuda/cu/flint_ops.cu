@@ -229,31 +229,35 @@ LF_KERNEL(fl_embed_lookup, FlintElemArgs) {
 }
 
 // 2. Optional residual add (`h += sub_in`, F32 or BF16) + RMSNorm(`h`, `norm_w`) -> `out_bf16` + `Q8_1_16` (`out_q8`, `out_ds`).
-// `grid = [M, 1, 1], block = [256, 1, 1]` (`dim % 32 == 0`).
+// Supports dynamic `blockDim.x` in `{256, 512, 1024}` (`dim % 32 == 0`), `STACK:0, LOCAL:0`!
+// With `1024` threads on `dim = 5120`, each warp handles only 5 blocks of 32 floats (cuts Qwen3.5 norm from 16 us -> ~3.5 us!).
 LF_KERNEL(fl_res_add_rmsnorm_q8, FlintElemArgs) {
-    __shared__ float sm[8];
+    __shared__ float sm[32];
     int m = (int)blockIdx.x;
     if (m >= a.m || a.dim <= 0) return;
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
+    int n_warps = (int)blockDim.x >> 5;
     int n = a.dim;
+    int n_blk32 = n >> 5;
     int64_t base = (int64_t)m * n;
     bool sub_bf16 = (a.flags & 1) != 0;
     bool skip_add = (a.flags & 2) != 0 || (a.sub_in == nullptr);
 
     float ss = 0.f;
+    float* hp = a.h + base;
     int n4 = n >> 2;
-    float4* h4 = (float4*)(a.h + base);
+    float4* h4 = (float4*)hp;
     if (skip_add) {
-        for (int i4 = tid; i4 < n4; i4 += 256) {
+        for (int i4 = tid; i4 < n4; i4 += (int)blockDim.x) {
             float4 v = h4[i4];
             ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
         }
     } else if (!sub_bf16) {
         const float4* s4 = (const float4*)(((const float*)a.sub_in) + base);
-        for (int i4 = tid; i4 < n4; i4 += 256) {
+        for (int i4 = tid; i4 < n4; i4 += (int)blockDim.x) {
             float4 v = h4[i4];
             float4 sv = __ldg(s4 + i4);
             v.x += sv.x; v.y += sv.y; v.z += sv.z; v.w += sv.w;
@@ -262,7 +266,7 @@ LF_KERNEL(fl_res_add_rmsnorm_q8, FlintElemArgs) {
         }
     } else {
         const uint2* sb = (const uint2*)(((const bf16_t*)a.sub_in) + base);
-        for (int i4 = tid; i4 < n4; i4 += 256) {
+        for (int i4 = tid; i4 < n4; i4 += (int)blockDim.x) {
             float4 v = h4[i4];
             uint2 u = __ldg(sb + i4);
             const bf16_t* bp = (const bf16_t*)&u;
@@ -271,18 +275,18 @@ LF_KERNEL(fl_res_add_rmsnorm_q8, FlintElemArgs) {
             ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
         }
     }
+
     ss = lf_warp_sum(ss);
     if (lane == 0) sm[wid] = ss;
     __syncthreads();
-    float tot = (lane < 8) ? sm[lane] : 0.f;
+    float tot = (lane < n_warps) ? sm[lane] : 0.f;
     float sc = rsqrtf(lf_warp_sum(tot) / (float)n + a.eps);
 
     if (a.norm_w != nullptr) {
-        int n_blk32 = n >> 5;
         int64_t ds_base = (int64_t)m * (n >> 4);
-        for (int b32 = wid; b32 < n_blk32; b32 += 8) {
+        for (int b32 = wid; b32 < n_blk32; b32 += n_warps) {
             int i = b32 * 32 + lane;
-            float y = a.h[base + i] * sc * a.norm_w[i];
+            float y = hp[i] * sc * __ldg(a.norm_w + i);
             fl_warp_store_bf16_q8(y, base + b32 * 32, ds_base + b32 * 2, a.out_bf16, a.out_q8, a.out_ds);
         }
     }

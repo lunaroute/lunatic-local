@@ -516,11 +516,21 @@ impl QscLinear {
             x_is_q8,
         };
         if m <= 8 {
-            if is_scalar && self.canonical == Canonical::Bf16 && m <= 4 && x_is_q8 == 0 && (self.cols & 7) == 0 {
-                let grid = [(self.rows as u32).div_ceil(4), 1, 1];
-                return unsafe {
-                    kernels.launch("qsc_gemv_bf16_m4", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+            if is_scalar && m <= 4 && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
+                let k_sc = match self.canonical {
+                    Canonical::Bf16 => Some("qsc_gemv_bf16_m4"),
+                    Canonical::F32 => Some("qsc_gemv_f32_m4"),
+                    _ => None,
                 };
+                if let Some(kname) = k_sc {
+                    la.x = x_bf16_ptr;
+                    la.x_q8_ds = 0;
+                    la.x_is_q8 = 0;
+                    let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
             }
             // 2-row/warp ILP M=1 specialized GEMV (`8` rows/CTA, 2x less x_q8 L1 traffic, 2x GDDR6X MLP!)
             // Gate on `rows >= 512` (or `>= 256` for long-K `>= 2048`) so tiny matrices keep high CTA count!
@@ -574,6 +584,7 @@ impl QscLinear {
                     Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_q8_128x128"),
                     Canonical::Bf16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_bf16_128x128"),
                     Canonical::F16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_f16_128x128"),
+                    Canonical::F32 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_f32_128x128"),
                     _ => None,
                 };
                 if let Some(kname) = khmma {
@@ -666,11 +677,21 @@ impl QscLinear {
             x_is_q8,
         };
         if m <= 8 {
-            if is_scalar && self.canonical == Canonical::Bf16 && m <= 4 && x_is_q8 == 0 && (self.cols & 7) == 0 {
-                let grid = [(self.rows as u32).div_ceil(4), 1, 1];
-                return unsafe {
-                    kernels.launch("qsc_gemv_bf16_m4", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+            if is_scalar && m <= 4 && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
+                let k_sc = match self.canonical {
+                    Canonical::Bf16 => Some("qsc_gemv_bf16_m4"),
+                    Canonical::F32 => Some("qsc_gemv_f32_m4"),
+                    _ => None,
                 };
+                if let Some(kname) = k_sc {
+                    la.x = x_bf16_ptr;
+                    la.x_q8_ds = 0;
+                    la.x_is_q8 = 0;
+                    let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
             }
             if m == 1 && !is_scalar && (self.cols & 31) == 0 && (self.rows >= 512 || (self.rows >= 256 && self.cols >= 2048)) {
                 let k2row = match self.canonical {
@@ -720,6 +741,7 @@ impl QscLinear {
                     Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_q8_128x128"),
                     Canonical::Bf16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_bf16_128x128"),
                     Canonical::F16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_f16_128x128"),
+                    Canonical::F32 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_f32_128x128"),
                     _ => None,
                 };
                 if let Some(kname) = khmma {

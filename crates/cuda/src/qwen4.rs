@@ -1527,6 +1527,7 @@ pub struct Qwen4Cuda {
     scratch: Q4Scratch,
     tp_ep: Option<TpRankEndpoints>,
     // Persistent recurrent & KV caches
+    gdn_fp16: bool,
     n_state_slots: usize,
     live_slot: usize,
     d_gdn_state: DeviceBuffer,
@@ -1779,7 +1780,8 @@ impl Qwen4Cuda {
         let nkv_full = full_cfg.head_count_kv as usize;
         let idx_hd = full_cfg.idx_head_dim as usize;
 
-        let gdn_state_bytes = (n_gdn * nv * ds * ds * 4).max(16);
+        let gdn_fp16 = std::env::var("LUNATIC_GDN_FP16_STATE").map(|v| v == "1").unwrap_or(false);
+        let gdn_state_bytes = (n_gdn * nv * ds * ds * if gdn_fp16 { 2 } else { 4 }).max(16);
         let d_gdn_state = DeviceBuffer::alloc(&ctx, n_state_slots * gdn_state_bytes)?;
         let gdn_conv_bytes = (n_gdn * conv_dim * (full_cfg.conv_kernel as usize - 1) * 4).max(16);
         let d_gdn_conv = DeviceBuffer::alloc(&ctx, n_state_slots * gdn_conv_bytes)?;
@@ -1841,6 +1843,7 @@ impl Qwen4Cuda {
             ple,
             scratch,
             tp_ep,
+            gdn_fp16,
             n_state_slots,
             live_slot: 0,
             d_gdn_state,
@@ -2367,6 +2370,7 @@ impl Qwen4Cuda {
                 let nk = b_cfg.n_group as i32;
                 let nv = b_cfg.dt_rank as i32;
                 let ds = b_cfg.d_state as i32;
+                let fp16_flag = if self.gdn_fp16 { 0x20000 } else { 0 };
                 let conv_dim = b_cfg.conv_dim();
                 let mut ga = Q4GdnArgs {
                     qkvz: self.scratch.d_qkvz.ptr(),
@@ -2389,15 +2393,22 @@ impl Qwen4Cuda {
                     n_gdn: b_cfg.n_gdn_layers() as i32,
                     n_k_heads: nk,
                     n_v_heads: nv,
-                    d_state: ds,
+                    d_state: ds | fp16_flag,
                     flags: 0,
                     eps,
                 };
-                unsafe {
-                    self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([conv_dim.div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
-                    self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
-                    self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
-                    self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                if m == 1 && ds == 128 {
+                    unsafe {
+                        self.kernels.launch("q4_gdn_prep_m1", &LaunchConfig::new([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_state_norm_gate_m1", &LaunchConfig::new([nv as u32, 1, 1], [512, 1, 1], &self.stream), &mut ga)?;
+                    }
+                } else {
+                    unsafe {
+                        self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([conv_dim.div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    }
                 }
                 w_out.launch_prequant(
                     &self.kernels,
@@ -2728,7 +2739,8 @@ impl Qwen4Cuda {
         }
 
         unsafe {
-            self.kernels.launch("q4_moe_shexp_combine", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut ma)?;
+            let comb_tpb: u32 = if e >= 2048 { 512 } else { 256 };
+            self.kernels.launch("q4_moe_shexp_combine", &LaunchConfig::new([1, m as u32, 1], [comb_tpb, 1, 1], &self.stream), &mut ma)?;
         }
 
         // AllReduce #2 (MoE + ShExp combined output at TP=2) + HC Combine

@@ -648,6 +648,83 @@ LF_DEV void qsc_gemv_2row_m1_impl(const QscLinearArgs& a) {
 }
 
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_iq4xs_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_IQ4XS>(a); }
+
+// 4-row/warp ILP `M == 1` `IQ4_XS` GEMV (`grid = [ceil(n / 16), 1, 1], block = [128, 1, 1]`):
+// Loads `x_q8` ONCE per 4 output rows -> halves L1 activation traffic & doubles GDDR6X memory-level parallelism
+// on large dense `IQ4_XS` layers (Qwen3.5-27B `5120x17408` / `17408x5120`)!
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq4xs_m1_4row(const __grid_constant__ QscLinearArgs a) {
+    if (a.m != 1 || a.k <= 0) return;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int r0 = (int)blockIdx.x * 16 + wid * 4;
+    if (r0 >= a.n) return;
+
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    int n_blocks = a.k >> 8;
+    int n_b32 = a.k >> 5;
+    int64_t rc_stride = (int64_t)n_blocks * 128;
+    int64_t rp_stride = (int64_t)n_blocks * 8;
+    const int32_t* xq4 = (const int32_t*)a.x;
+    const float2* xds = a.x_q8_ds;
+
+    const uint8_t* rc[4];
+    const uint8_t* rp[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int rj = min(r0 + j, a.n - 1);
+        rc[j] = a.codes + (int64_t)rj * rc_stride;
+        rp[j] = a.params + (int64_t)rj * rp_stride;
+    }
+
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    int n_b32_round = (n_b32 + 31) & ~31;
+    int src_lane = lane & ~7;
+    int ib = lane & 7;
+
+    for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
+        int blk = b32 >> 3;
+        uint2 p[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            p[j] = (ib == 0 && b32 < n_b32) ? __ldg((const uint2*)(rp[j] + (int64_t)blk * 8)) : make_uint2(0u, 0u);
+            p[j].x = __shfl_sync(0xffffffffu, p[j].x, src_lane);
+            p[j].y = __shfl_sync(0xffffffffu, p[j].y, src_lane);
+        }
+        if (b32 < n_b32) {
+            int4 xlo = __ldg((const int4*)(xq4 + b32 * 8));
+            int4 xhi = __ldg((const int4*)(xq4 + b32 * 8 + 4));
+            float dx = __ldg(xds + b32 * 2).x * tsc;
+            int64_t coff = (int64_t)blk * 128 + ib * 16;
+            uint4 raw[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) raw[j] = __ldg((const uint4*)(rc[j] + coff));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float d = __half2float(__ushort_as_half((uint16_t)(p[j].x & 0xFFFFu)));
+                uint32_t ls = ((p[j].y >> (4 * ib)) & 0xFu) | ((((p[j].x >> 16) >> (2 * ib)) & 3u) << 4);
+                float dl = d * ((float)ls - 32.f);
+                int id = __dp4a((int)qsc_iq4nl_4(raw[j].x & 0x0F0F0F0Fu), xlo.x,
+                         __dp4a((int)qsc_iq4nl_4(raw[j].y & 0x0F0F0F0Fu), xlo.y,
+                         __dp4a((int)qsc_iq4nl_4(raw[j].z & 0x0F0F0F0Fu), xlo.z,
+                         __dp4a((int)qsc_iq4nl_4(raw[j].w & 0x0F0F0F0Fu), xlo.w, 0))));
+                id = __dp4a((int)qsc_iq4nl_4((raw[j].x >> 4) & 0x0F0F0F0Fu), xhi.x,
+                     __dp4a((int)qsc_iq4nl_4((raw[j].y >> 4) & 0x0F0F0F0Fu), xhi.y,
+                     __dp4a((int)qsc_iq4nl_4((raw[j].z >> 4) & 0x0F0F0F0Fu), xhi.z,
+                     __dp4a((int)qsc_iq4nl_4((raw[j].w >> 4) & 0x0F0F0F0Fu), xhi.w, id))));
+                acc[j] = fmaf(dl * dx, (float)id, acc[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float sum = lf_warp_sum(acc[j]);
+        if (lane == 0 && r0 + j < a.n) {
+            qsc_write_out_elem(a.out, r0 + j, r0 + j, sum, a.mode, a.softcap, a.unpadded_n);
+        }
+    }
+}
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_nvfp4_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_NVFP4>(a); }
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q8_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_Q8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q4k_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_Q4K>(a); }
@@ -685,6 +762,48 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_bf16_m4(const __gr
             float s = acc[m];
 #pragma unroll
             for (int j = 0; j < 8; ++j) s = fmaf(wf[j], lf_bf(xp[j]), s);
+            acc[m] = s;
+        }
+    }
+    for (int m = 0; m < a.m; ++m) {
+        float sum = lf_warp_sum(acc[m]) * tsc;
+        if (lane == 0) {
+            qsc_write_out_elem(a.out, (int64_t)m * a.n + row, row, sum, a.mode, a.softcap, a.unpadded_n);
+        }
+    }
+}
+
+// Vectorized 128-bit `float4` F32 GEMV for small `M <= 4` (e.g. Qwen4 `w_router` `[256, 2048]` F32!).
+// `grid = [ceil(n / 4), 1, 1], block = [128, 1, 1]` (`k % 8 == 0`, `x` is BF16).
+extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_m4(const __grid_constant__ QscLinearArgs a) {
+    if (a.m <= 0 || a.m > 4 || a.k <= 0) return;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int row = (int)blockIdx.x * 4 + wid;
+    if (row >= a.n) return;
+
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    int k8 = a.k >> 3;
+    const float4* wrow = ((const float4*)a.codes) + (int64_t)row * (k8 * 2);
+    const uint4* xall = (const uint4*)a.x;
+
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int i8 = lane; i8 < k8; i8 += 32) {
+        float4 w0 = __ldg(wrow + i8 * 2);
+        float4 w1 = __ldg(wrow + i8 * 2 + 1);
+        for (int m = 0; m < a.m; ++m) {
+            uint4 xv = __ldg(xall + (int64_t)m * k8 + i8);
+            const bf16_t* xp = (const bf16_t*)&xv;
+            float s = acc[m];
+            s = fmaf(w0.x, lf_bf(xp[0]), s);
+            s = fmaf(w0.y, lf_bf(xp[1]), s);
+            s = fmaf(w0.z, lf_bf(xp[2]), s);
+            s = fmaf(w0.w, lf_bf(xp[3]), s);
+            s = fmaf(w1.x, lf_bf(xp[4]), s);
+            s = fmaf(w1.y, lf_bf(xp[5]), s);
+            s = fmaf(w1.z, lf_bf(xp[6]), s);
+            s = fmaf(w1.w, lf_bf(xp[7]), s);
             acc[m] = s;
         }
     }

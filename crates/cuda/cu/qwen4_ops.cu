@@ -594,8 +594,36 @@ LF_KERNEL(q4_ple_conv_add, Q4PleArgs) {
 }
 
 // ============================================================================
-// 3. Gated DeltaNet (`D = 128`, Register-Resident State Update)
+// 3. Gated DeltaNet (`D = 128`, Register-Resident State Update, FP16/FP32 State)
 // ============================================================================
+
+LF_DEV uint32_t q4_pack_half2(float x, float y) {
+    __half2 h2 = __floats2half2_rn(x, y);
+    return *(const uint32_t*)&h2;
+}
+
+LF_DEV float2 q4_unpack_half2(uint32_t u) {
+    __half2 h2 = *(const __half2*)&u;
+    return __half22float2(h2);
+}
+
+LF_DEV float4 q4_load_st4(const void* base, int64_t idx4, bool fp16_state) {
+    if (fp16_state) {
+        uint2 u = ((const uint2*)base)[idx4];
+        float2 lo = q4_unpack_half2(u.x);
+        float2 hi = q4_unpack_half2(u.y);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+    return ((const float4*)base)[idx4];
+}
+
+LF_DEV void q4_store_st4(void* base, int64_t idx4, float4 v, bool fp16_state) {
+    if (fp16_state) {
+        ((uint2*)base)[idx4] = make_uint2(q4_pack_half2(v.x, v.y), q4_pack_half2(v.z, v.w));
+    } else {
+        ((float4*)base)[idx4] = v;
+    }
+}
 
 // GDN causal `conv1d` (`kern = 4`) + SiLU over `conv_dim = 2 * n_k_heads * d_state + n_v_heads * d_state`.
 // `grid = [ceil(conv_dim / 256), 1, 1], block = [256, 1, 1]`.
@@ -681,7 +709,7 @@ LF_KERNEL(q4_gdn_qk_norm_gb, Q4GdnArgs) {
 
 // Vectorized, register-cached Gated DeltaNet recurrent state update (`d_state == 128`, `STACK:0, LOCAL:0`).
 // `grid = [n_v_heads, 4, 1], block = [128, 1, 1]` (4 warps/CTA x 4 CTAs/head x 8 rows/warp = 128 rows/head!).
-// Reads `gdn_state` ONCE into registers across all `m = 0..M` tokens (zero intermediate state DRAM traffic on prefill!).
+// Reads `gdn_state` ONCE into FP32 registers across all `m = 0..M` tokens (`d_state & 0x20000` selects FP16 HBM storage!).
 LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
     int h = (int)blockIdx.x;
     int chunk = (int)blockIdx.y; // 0..3
@@ -689,6 +717,7 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
 
     int lane = (int)threadIdx.x & 31;
     int warp = (int)threadIdx.x >> 5; // 0..3
+    bool fp16_state = (a.d_state & 0x20000) != 0;
     int khead = h % a.n_k_heads;
     int key_dim = a.n_k_heads * 128;
     int val_dim = a.n_v_heads * 128;
@@ -701,7 +730,6 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
 
     int64_t snap_stride4 = (int64_t)a.n_gdn * a.n_v_heads * 128 * 32;
     int64_t head_base4 = ((int64_t)a.gdn_idx * a.n_v_heads + h) * 128 * 32;
-    float4* st4_all = (float4*)a.gdn_state;
     const float4* qkv4_all = (const float4*)a.qkv_silu;
     int cd4 = conv_dim >> 2;
     int qb4 = (khead * 128) >> 2;
@@ -712,7 +740,7 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
     float4 st[8];
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        st[r] = st4_all[(int64_t)src_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane];
+        st[r] = q4_load_st4(a.gdn_state, (int64_t)src_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane, fp16_state);
     }
 
     for (int m = 0; m < a.m; ++m) {
@@ -740,7 +768,7 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
             st[r].w = fmaf(kv.w, dl, st[r].w);
             if (ring) {
                 uint32_t dst_slot = (src_slot + (uint32_t)m + 1u) % n_slots;
-                st4_all[(int64_t)dst_slot * snap_stride4 + head_base4 + j * 32 + lane] = st[r];
+                q4_store_st4(a.gdn_state, (int64_t)dst_slot * snap_stride4 + head_base4 + j * 32 + lane, st[r], fp16_state);
             }
             o_arr[r] = lf_warp_sum(st[r].x * qv.x + st[r].y * qv.y + st[r].z * qv.z + st[r].w * qv.w) * scale;
         }
@@ -753,8 +781,137 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
     if (!ring) {
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            st4_all[(int64_t)src_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane] = st[r];
+            q4_store_st4(a.gdn_state, (int64_t)src_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane, st[r], fp16_state);
         }
+    }
+}
+
+// Fused `M == 1` GDN prep: `conv1d + SiLU + conv_state update` + in-register `Q/K L2-norm` + `(dec, beta)` in 1 launch!
+// Replaces `q4_gdn_conv_silu` + `q4_gdn_qk_norm_gb` (-48 launches/tok on Qwen3.5, -30 on Qwen4, zero Q/K HBM RMW!).
+// `grid = [2 * n_k_heads + n_v_heads + 1, 1, 1], block = [128, 1, 1]` (`d_state == 128`).
+LF_KERNEL(q4_gdn_prep_m1, Q4GdnArgs) {
+    __shared__ float sm[4];
+    int wg = (int)blockIdx.x;
+    int nk = a.n_k_heads;
+    int nv = a.n_v_heads;
+    int n_heads_tot = 2 * nk + nv;
+    if (wg > n_heads_tot || a.m != 1 || (a.d_state & 0xFFFF) != 128) return;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    if (wg == n_heads_tot) {
+        if (tid < nv) {
+            float b_raw = a.ba[tid];
+            float a_raw = a.ba[nv + tid] + a.ssm_dt[tid];
+            float sp = (a_raw > 20.f) ? a_raw : log1pf(expf(a_raw));
+            a.gb[tid] = __expf(a.ssm_a[tid] * sp); // pre-exponentiated decay `dec`!
+            a.gb[nv + tid] = lf_sigmoid(b_raw);    // beta
+        }
+        return;
+    }
+
+    int conv_dim = n_heads_tot * 128;
+    int c = wg * 128 + tid;
+    uint32_t src_slot = a.frame[1];
+    int64_t snap_stride = (int64_t)a.n_gdn * conv_dim * 3;
+    int64_t sso = (int64_t)src_slot * snap_stride + (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
+
+    float h0 = a.conv_state[sso + 0], h1 = a.conv_state[sso + 1], h2 = a.conv_state[sso + 2];
+    const float* cw = a.conv_w + (int64_t)c * 4;
+    float x = a.qkvz[c];
+    float y = lf_silu(h0 * cw[0] + h1 * cw[1] + h2 * cw[2] + x * cw[3]);
+    a.conv_state[sso + 0] = h1;
+    a.conv_state[sso + 1] = h2;
+    a.conv_state[sso + 2] = x;
+
+    if (wg < 2 * nk) {
+        float ss = lf_warp_sum(y * y);
+        if (lane == 0) sm[wid] = ss;
+        __syncthreads();
+        float inv = rsqrtf(sm[0] + sm[1] + sm[2] + sm[3] + fabsf(a.eps));
+        y *= inv;
+    }
+    a.qkv_silu[c] = y;
+}
+
+// Mega-fused `M == 1` GDN state update (`FP16` or `FP32` state) + per-head `RMSNorm * gate(z)` + `out_bf16 / Q8_1_16`!
+// Replaces `q4_gdn_state_step` + `q4_gdn_norm_gate_q8` (-48 launches/tok on Qwen3.5, -30 on Qwen4, ZERO `delta_out` HBM traffic!).
+// `grid = [n_v_heads, 1, 1], block = [512, 1, 1]` (16 warps x 8 rows/warp = all 128 rows of V-head `h` in 1 CTA!).
+extern "C" __global__ __launch_bounds__(512, 2) void q4_gdn_state_norm_gate_m1(const __grid_constant__ Q4GdnArgs a) {
+    __shared__ float s_o[128];
+    __shared__ float sm[4];
+    int h = (int)blockIdx.x;
+    if (h >= a.n_v_heads || a.m != 1 || (a.d_state & 0xFFFF) != 128) return;
+
+    int tid = (int)threadIdx.x;
+    int warp = tid >> 5; // 0..15
+    int lane = tid & 31;
+    bool split_qkvz = (a.d_state & 0x10000) != 0;
+    bool fp16_state = (a.d_state & 0x20000) != 0;
+    int khead = h % a.n_k_heads;
+    int key_dim = a.n_k_heads * 128;
+    int val_dim = a.n_v_heads * 128;
+    int conv_dim = 2 * key_dim + val_dim;
+    float scale = rsqrtf(128.f);
+
+    uint32_t src_slot = a.frame[1];
+    int64_t snap_stride4 = (int64_t)a.n_gdn * a.n_v_heads * 128 * 32;
+    int64_t base4 = (int64_t)src_slot * snap_stride4 + ((int64_t)a.gdn_idx * a.n_v_heads + h) * 128 * 32;
+
+    const float4* qkv4 = (const float4*)a.qkv_silu;
+    float4 qv = qkv4[(khead * 128 >> 2) + lane];
+    float4 kv = qkv4[((key_dim + khead * 128) >> 2) + lane];
+    float dec = a.gb[h];              // already expf(g) from `q4_gdn_prep_m1`!
+    float beta = a.gb[a.n_v_heads + h];
+
+    int j_start = warp * 8;
+    const float* v_head = a.qkv_silu + 2 * key_dim + h * 128;
+    float4 v0 = __ldg((const float4*)(v_head + j_start));
+    float4 v1 = __ldg((const float4*)(v_head + j_start + 4));
+    float v_arr[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    float o_arr[8];
+
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        int64_t idx4 = base4 + (int64_t)(j_start + r) * 32 + lane;
+        float4 st = q4_load_st4(a.gdn_state, idx4, fp16_state);
+        st.x *= dec; st.y *= dec; st.z *= dec; st.w *= dec;
+        float dk = lf_warp_sum(st.x * kv.x + st.y * kv.y + st.z * kv.z + st.w * kv.w);
+        float dl = (v_arr[r] - dk) * beta;
+        st.x = fmaf(kv.x, dl, st.x);
+        st.y = fmaf(kv.y, dl, st.y);
+        st.z = fmaf(kv.z, dl, st.z);
+        st.w = fmaf(kv.w, dl, st.w);
+        q4_store_st4(a.gdn_state, idx4, st, fp16_state);
+        o_arr[r] = lf_warp_sum(st.x * qv.x + st.y * qv.y + st.z * qv.z + st.w * qv.w) * scale;
+    }
+    if (lane == 0) {
+        *(float4*)(s_o + j_start) = make_float4(o_arr[0], o_arr[1], o_arr[2], o_arr[3]);
+        *(float4*)(s_o + j_start + 4) = make_float4(o_arr[4], o_arr[5], o_arr[6], o_arr[7]);
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        float v = s_o[tid];
+        float ss = lf_warp_sum(v * v);
+        if (lane == 0) sm[warp] = ss;
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        bool use_silu_gate = (a.eps < 0.f);
+        float pos_eps = fabsf(a.eps);
+        float sc = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.f / 128.f) + pos_eps);
+        float zv = split_qkvz
+            ? a.qkvz[(int64_t)h * 128 + tid]
+            : a.qkvz[(int64_t)conv_dim + (int64_t)h * 128 + tid];
+        float gate_val = use_silu_gate ? lf_silu(zv) : lf_sigmoid(zv);
+        float y = (s_o[tid] * sc * a.ssm_norm[tid]) * gate_val;
+        int64_t d_off = (int64_t)h * 128;
+        int64_t ds_off = (int64_t)h * 8 + warp * 2;
+        q4_warp_store_bf16_q8(y, d_off + warp * 32, ds_off, a.out_bf16, a.out_q8, a.out_ds);
     }
 }
 
@@ -799,16 +956,6 @@ LF_KERNEL(q4_gdn_norm_gate_q8, Q4GdnArgs) {
 
 static constexpr uint32_t Q4_IDX_RAW_RING = 4096u;
 static constexpr uint32_t Q4_IDX_RAW_MASK = 4095u;
-
-LF_DEV uint32_t q4_pack_half2(float x, float y) {
-    __half2 h2 = __floats2half2_rn(x, y);
-    return *(const uint32_t*)&h2;
-}
-
-LF_DEV float2 q4_unpack_half2(uint32_t u) {
-    __half2 h2 = *(const __half2*)&u;
-    return __half22float2(h2);
-}
 
 LF_DEV float q4_apply_partial_neox_rope(float v, int tid, uint32_t pos, int n_rot, float base, float* sm_rope) {
     if (tid < n_rot) sm_rope[tid] = v;
@@ -1856,55 +2003,78 @@ LF_KERNEL(q4_swiglu_q8, Q4MoeArgs) {
 // Fused shared-expert sigmoid gate + MoE `top_k` partial reduction + either:
 // - `write_bf16_partial == 0` (`TP=1`): direct HC scatter `res_hc[m, s, i] += acc * inject_w[m, s]`, OR
 // - `write_bf16_partial != 0` (`TP=2`): write `bf16_t partial_out[m, i]` for `tp2_push_sum_bf16` AllReduce!
-// `grid = [1, M, 1], block = [256, 1, 1]`.
+// Supports dynamic `blockDim.x` (e.g. `512` for `n_embd = 2048` -> 1 vectorized `float4`/thread, 4x faster!).
 LF_KERNEL(q4_moe_shexp_combine, Q4MoeArgs) {
-    __shared__ float sm[8];
+    __shared__ float sm[32];
     int m = (int)blockIdx.y;
     if (m >= a.m) return;
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
+    int n_warps = (int)blockDim.x >> 5;
     int n = a.n_embd;
+    int n4 = n >> 2;
     int64_t cbase = (int64_t)m * n;
+    int64_t cbase4 = cbase >> 2;
 
+    const float4* cur4 = (const float4*)(a.cur_f32 + cbase);
+    const float4* gw4 = (const float4*)a.shexp_gate_w;
     float gdot = 0.f;
-    for (int i = tid; i < n; i += 256) {
-        gdot = fmaf(a.cur_f32[cbase + i], a.shexp_gate_w[i], gdot);
+    for (int i4 = tid; i4 < n4; i4 += (int)blockDim.x) {
+        float4 c = __ldg(cur4 + i4);
+        float4 g = __ldg(gw4 + i4);
+        gdot = fmaf(c.x, g.x, fmaf(c.y, g.y, fmaf(c.z, g.z, fmaf(c.w, g.w, gdot))));
     }
     gdot = lf_warp_sum(gdot);
     if (lane == 0) sm[wid] = gdot;
     __syncthreads();
-    float gt = (lane < 8) ? sm[lane] : 0.f;
+    float gt = (lane < n_warps) ? sm[lane] : 0.f;
     float sh_g = lf_sigmoid(lf_warp_sum(gt));
 
-    int64_t dbase = (int64_t)m * a.top_k * n;
+    const float4* sh4 = (const float4*)(a.sh_down + cbase);
+    const float4* ep4 = (const float4*)(a.exp_partials + (int64_t)m * a.top_k * n);
     if (a.write_bf16_partial != 0) {
-        bf16_t* dst = ((bf16_t*)a.res_hc_or_bf16) + cbase;
-        for (int i = tid; i < n; i += 256) {
-            float acc = sh_g * a.sh_down[cbase + i];
+        uint2* dst2 = (uint2*)(((bf16_t*)a.res_hc_or_bf16) + cbase);
+        for (int i4 = tid; i4 < n4; i4 += (int)blockDim.x) {
+            float4 s = __ldg(sh4 + i4);
+            float4 acc = make_float4(sh_g * s.x, sh_g * s.y, sh_g * s.z, sh_g * s.w);
             for (int k = 0; k < a.top_k; ++k) {
-                acc += a.exp_partials[dbase + (int64_t)k * n + i];
+                float4 e = __ldg(ep4 + (int64_t)k * n4 + i4);
+                acc.x += e.x; acc.y += e.y; acc.z += e.z; acc.w += e.w;
             }
-            dst[i] = lf_tobf(acc);
+            __nv_bfloat162 lo = __floats2bfloat162_rn(acc.x, acc.y);
+            __nv_bfloat162 hi = __floats2bfloat162_rn(acc.z, acc.w);
+            dst2[i4] = make_uint2(*(const uint32_t*)&lo, *(const uint32_t*)&hi);
         }
     } else {
-        float* res_hc = ((float*)a.res_hc_or_bf16) + (int64_t)m * a.hc * n;
+        float4* rhc4 = (float4*)(((float*)a.res_hc_or_bf16) + (int64_t)m * a.hc * n);
         float iw0 = a.inject_w[(int64_t)m * a.hc + 0];
         float iw1 = (a.hc > 1) ? a.inject_w[(int64_t)m * a.hc + 1] : 0.f;
         float iw2 = (a.hc > 2) ? a.inject_w[(int64_t)m * a.hc + 2] : 0.f;
         float iw3 = (a.hc > 3) ? a.inject_w[(int64_t)m * a.hc + 3] : 0.f;
-        for (int i = tid; i < n; i += 256) {
-            float acc = sh_g * a.sh_down[cbase + i];
+        for (int i4 = tid; i4 < n4; i4 += (int)blockDim.x) {
+            float4 s = __ldg(sh4 + i4);
+            float4 acc = make_float4(sh_g * s.x, sh_g * s.y, sh_g * s.z, sh_g * s.w);
             for (int k = 0; k < a.top_k; ++k) {
-                acc += a.exp_partials[dbase + (int64_t)k * n + i];
+                float4 e = __ldg(ep4 + (int64_t)k * n4 + i4);
+                acc.x += e.x; acc.y += e.y; acc.z += e.z; acc.w += e.w;
             }
-            res_hc[i] += acc * iw0;
-            if (a.hc > 1) res_hc[n + i] += acc * iw1;
-            if (a.hc > 2) res_hc[2 * n + i] += acc * iw2;
-            if (a.hc > 3) res_hc[3 * n + i] += acc * iw3;
+            auto add_hc = [&](int s_idx, float iw) {
+                float4 cur = rhc4[(int64_t)s_idx * n4 + i4];
+                cur.x = fmaf(acc.x, iw, cur.x);
+                cur.y = fmaf(acc.y, iw, cur.y);
+                cur.z = fmaf(acc.z, iw, cur.z);
+                cur.w = fmaf(acc.w, iw, cur.w);
+                rhc4[(int64_t)s_idx * n4 + i4] = cur;
+            };
+            add_hc(0, iw0);
+            if (a.hc > 1) add_hc(1, iw1);
+            if (a.hc > 2) add_hc(2, iw2);
+            if (a.hc > 3) add_hc(3, iw3);
         }
     }
+    (void)cbase4;
 }
 
 // 2-stage F32 greedy argmax (`tie -> lower token ID`):

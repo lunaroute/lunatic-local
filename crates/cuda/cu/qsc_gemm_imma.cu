@@ -1620,6 +1620,19 @@ LF_DEV void qsc_dequant32_to_bf16(
             o.x = h2b(u.x); o.y = h2b(u.y); o.z = h2b(u.z); o.w = h2b(u.w);
             *(uint4*)(dst32 + j * 8) = o;
         }
+    } else if constexpr (FMT == QSC_FMT_F32) {
+        const float4* fp = (const float4*)rc + (int64_t)b32 * 8;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4 a0 = __ldg(fp + j * 2);
+            float4 a1 = __ldg(fp + j * 2 + 1);
+            uint4 o;
+            o.x = qsc_bf16x2_u32(a0.x * tsc, a0.y * tsc);
+            o.y = qsc_bf16x2_u32(a0.z * tsc, a0.w * tsc);
+            o.z = qsc_bf16x2_u32(a1.x * tsc, a1.y * tsc);
+            o.w = qsc_bf16x2_u32(a1.z * tsc, a1.w * tsc);
+            *(uint4*)(dst32 + j * 8) = o;
+        }
     }
 }
 
@@ -1800,6 +1813,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_hmma_bf16_q5k_128x
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_hmma_bf16_q8_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_hmma_bf16_128x128_impl<QSC_FMT_Q8>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_hmma_bf16_bf16_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_hmma_bf16_128x128_impl<QSC_FMT_BF16>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_hmma_bf16_f16_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_hmma_bf16_128x128_impl<QSC_FMT_F16>(a); }
+extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_hmma_bf16_f32_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_hmma_bf16_128x128_impl<QSC_FMT_F32>(a); }
 
 // Pure `HMMA.16816.F32.BF16` Grouped MoE `w13` (`BN = 64 [32 gate + 32 up], BM = 32 pairs, BK = 64`, `128` threads):
 // 100% 32-byte HBM sector utilization (`BK = 64`), ZERO duplicate `IQ4_XS`/`NVFP4` loads, half as many barriers!
