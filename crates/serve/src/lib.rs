@@ -2,9 +2,7 @@
 //! `/v1/decisions` (OpenAI Decisions), and `/v1/systemone` (TypeSafe Jev / OpenJev)
 //! over hyper, auto-detecting model architecture and backend (`.gguf` -> Vulkan, HF dir -> CUDA).
 
-#[cfg(not(all(feature = "vulkan", feature = "cuda")))]
-use anyhow::bail;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use model::sample::SampleCfg;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
