@@ -139,6 +139,7 @@ fn misc_fmt(c: Canonical) -> Result<u32> {
         Canonical::Q6K => MISC_Q6_K,
         Canonical::Q2K => MISC_Q2_K,
         Canonical::Iq3S => MISC_IQ3_S,
+        Canonical::Q3K => MISC_Q3_K,
         other => bail!("unsupported Qwen3.5/3.6 expert quant {other:?}"),
     })
 }

@@ -42,6 +42,7 @@ fn moe_fmt(c: Canonical) -> Result<u32> {
         Canonical::Q6K => Q4_MOE_Q6K,
         Canonical::Q8 => Q4_MOE_Q8,
         Canonical::Iq3S => Q4_MOE_IQ3S,
+        Canonical::Q3K => Q4_MOE_Q3K,
         other => bail!("qwen35moe prefill unsupported expert quant {other:?}"),
     })
 }

@@ -259,6 +259,7 @@ pub const Q4_MOE_NVFP4: u32 = 3;
 pub const Q4_MOE_Q6K: u32 = 4;
 pub const Q4_MOE_Q8: u32 = 5;
 pub const Q4_MOE_IQ3S: u32 = 6;
+pub const Q4_MOE_Q3K: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
