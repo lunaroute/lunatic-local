@@ -32,6 +32,7 @@ pub const IMAGE_SENTINEL: &str = "\u{E000}LUNATIC_IMG\u{E001}";
 #[cfg(feature = "vulkan")]
 pub enum ModelGraph {
     Qwen(model::Config, model::gpu::GpuDecode),
+    Qwen35(model::qwen35_gpu::Qwen35Gpu, usize),
     Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
     Flint(model::flint_gpu::FlintGpu),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
@@ -228,6 +229,27 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Flint(fl), stops)
+            } else if arch == "qwen35moe" || (arch == "qwen35" && gpu.coopmat.supported) {
+                let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
+                // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode
+                // (while still getting full XMX CoopMat prefill + prefix cache!). Explicit `--n-draft N` always overrides.
+                let dense_iq4xs = !cfg.is_moe()
+                    && sc.tensor("blk.0.ffn_gate.weight").is_some_and(|e| e.canonical.name().starts_with("IQ"));
+                let eff_nd = if n_draft == usize::MAX {
+                    if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
+                } else {
+                    n_draft
+                };
+                let load_mtp = eff_nd > 0 && cfg.has_mtp_block();
+                let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
+                let q35 = model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?;
+                let mut stops = Vec::new();
+                if let Ok(v) = tok.encode("<|im_end|>") {
+                    if v.len() == 1 {
+                        stops.push(v[0]);
+                    }
+                }
+                (ModelGraph::Qwen35(q35, eff_nd), stops)
             } else {
                 let cfg = model::Config::from_gguf(&g)?;
                 let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -243,6 +265,7 @@ impl Engine {
             let vision = if let Some(ref mp) = resolved_mmproj {
                 let expected_proj_dim = match &graph {
                     ModelGraph::Qwen(cfg, _) => cfg.n_embd,
+                    ModelGraph::Qwen35(q35, _) => q35.cfg.n_embd,
                     ModelGraph::Qwen4(q4, _) => q4.cfg.n_embd,
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
                     ModelGraph::Flint(_) => 0,
@@ -307,6 +330,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
+                ModelGraph::Qwen35(q35, nd) => q35.has_mtp && *nd > 0,
                 ModelGraph::Qwen4(q4, nd) => q4.has_mtp && *nd > 0,
                 ModelGraph::Flint(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
@@ -458,6 +482,7 @@ impl Engine {
                 }
                 return match graph {
                     ModelGraph::Qwen(_, qg) => qg.eval_logits_mm(gpu, g, &segs),
+                    ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                     ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                     ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
@@ -500,6 +525,7 @@ impl Engine {
                 }
                 return match graph {
                     ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
+                    ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|_| 0),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
@@ -518,6 +544,7 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { gpu, graph, .. } => match graph {
+                ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 _ => Ok(0),
@@ -537,6 +564,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
                 ModelGraph::Qwen(_, qg) => qg.eval_logits(gpu, g, ids),
+                ModelGraph::Qwen35(q35, _) => q35.eval_logits(gpu, ids),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
@@ -595,6 +623,17 @@ impl Engine {
                             qg.reset_state(gpu)?;
                             qg.reset_draft_kv(gpu)?;
                             let _ = qg.mtp_generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                        }
+                        ModelGraph::Qwen35(q35, nd) => {
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            let use_mtp = greedy && q35.has_mtp && *nd > 0;
+                            let prefix = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                            let suffix = &ids[prefix..];
+                            if use_mtp {
+                                let _ = q35.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                            } else {
+                                let _ = q35.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                            }
                         }
                         ModelGraph::Qwen4(q4, nd) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
