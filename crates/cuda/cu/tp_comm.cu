@@ -180,6 +180,92 @@ LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) {
 
     // 4. Coherent `ld.global.cv` sum (+ optional residual + optional single-CTA fused RMSNorm/Q8_1_16)
     const uint4* peer_u4 = (const uint4*)loc_buf;
+    if (a.eps < 0.f && gridDim.x == 1) {
+        // F32 in-place residual (`float* h = (float*)a.sum_out`) + optional F32 `norm_w` RMSNorm -> `norm_out` + `Q8_1_16`!
+        int wid = tid >> 5;
+        int lane = tid & 31;
+        int nwarps = (int)blockDim.x >> 5;
+        float pos_eps = -a.eps;
+        float* h_all = (float*)a.sum_out;
+        const float* nw = (const float*)a.norm_w;
+        for (int r = 0; r < a.rows; ++r) {
+            int64_t row_off = (int64_t)r * a.hidden;
+            float* h = h_all + row_off;
+            float sq = 0.f;
+            int n_u4_row = a.hidden >> 3;
+            const uint4* l_u4 = (const uint4*)(a.local_in + row_off);
+            const uint4* p_u4 = (const uint4*)(loc_buf + row_off);
+            float4* h4 = (float4*)h;
+            for (int i8 = tid; i8 < n_u4_row; i8 += (int)blockDim.x) {
+                uint4 lv = l_u4[i8];
+                uint4 pv = tp2_ld_cv_u4(p_u4 + i8);
+                const bf16_t* lp = (const bf16_t*)&lv;
+                const bf16_t* pp = (const bf16_t*)&pv;
+                float4 h_lo = h4[i8 * 2];
+                float4 h_hi = h4[i8 * 2 + 1];
+                h_lo.x += lf_bf(lp[0]) + lf_bf(pp[0]);
+                h_lo.y += lf_bf(lp[1]) + lf_bf(pp[1]);
+                h_lo.z += lf_bf(lp[2]) + lf_bf(pp[2]);
+                h_lo.w += lf_bf(lp[3]) + lf_bf(pp[3]);
+                h_hi.x += lf_bf(lp[4]) + lf_bf(pp[4]);
+                h_hi.y += lf_bf(lp[5]) + lf_bf(pp[5]);
+                h_hi.z += lf_bf(lp[6]) + lf_bf(pp[6]);
+                h_hi.w += lf_bf(lp[7]) + lf_bf(pp[7]);
+                h4[i8 * 2] = h_lo;
+                h4[i8 * 2 + 1] = h_hi;
+                sq = fmaf(h_lo.x, h_lo.x, fmaf(h_lo.y, h_lo.y, fmaf(h_lo.z, h_lo.z, fmaf(h_lo.w, h_lo.w, sq))));
+                sq = fmaf(h_hi.x, h_hi.x, fmaf(h_hi.y, h_hi.y, fmaf(h_hi.z, h_hi.z, fmaf(h_hi.w, h_hi.w, sq))));
+            }
+            for (int c = (n_u4_row << 3) + tid; c < a.hidden; c += (int)blockDim.x) {
+                uint16_t p_bits = tp2_ld_cv_u16(((const uint16_t*)loc_buf) + row_off + c);
+                float pv = lf_bf(*(const bf16_t*)&p_bits);
+                float lv = lf_bf(a.local_in[row_off + c]);
+                float hv = h[c] + lv + pv;
+                h[c] = hv;
+                sq = fmaf(hv, hv, sq);
+            }
+            if (nw != nullptr) {
+                sq = lf_warp_sum(sq);
+                if (lane == 0) s_red[wid] = sq;
+                __syncthreads();
+                float tot_sq = (lane < nwarps) ? s_red[lane] : 0.f;
+                tot_sq = lf_warp_sum(tot_sq);
+                float rstd = rsqrtf(tot_sq / (float)a.hidden + pos_eps);
+                __syncthreads();
+
+                if (a.q8_out != nullptr && (a.hidden % 32) == 0) {
+                    for (int b32 = wid; b32 < a.hidden / 32; b32 += nwarps) {
+                        int c = b32 * 32 + lane;
+                        bf16_t n_bf = lf_tobf(h[c] * rstd * nw[c]);
+                        if (a.norm_out) a.norm_out[row_off + c] = n_bf;
+                        float nv = lf_bf(n_bf);
+                        float amax = lf_warp_max(fabsf(nv));
+                        float d = amax / 127.f;
+                        float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
+                        int q = max(-127, min(127, __float2int_rn(nv * inv)));
+                        a.q8_out[row_off + c] = (int8_t)q;
+                        int s16 = q;
+#pragma unroll
+                        for (int off = 8; off > 0; off >>= 1) {
+                            s16 += __shfl_xor_sync(0xffffffffu, s16, off);
+                        }
+                        if (lane == 0) {
+                            a.q8_ds_out[(int64_t)r * (a.hidden / 16) + b32 * 2] = make_float2(d, d * (float)s16);
+                        } else if (lane == 16) {
+                            a.q8_ds_out[(int64_t)r * (a.hidden / 16) + b32 * 2 + 1] = make_float2(d, d * (float)s16);
+                        }
+                    }
+                } else if (a.norm_out != nullptr) {
+                    for (int c = tid; c < a.hidden; c += (int)blockDim.x) {
+                        a.norm_out[row_off + c] = lf_tobf(h[c] * rstd * nw[c]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
     if (a.norm_w != nullptr && gridDim.x == 1) {
         int wid = tid >> 5;
         int lane = tid & 31;
@@ -287,13 +373,26 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
         const float* lrow = a.local_logits + (int64_t)r * a.local_vocab;
         float best_v = -INFINITY;
         int32_t best_i = a.vocab_offset;
-        for (int c = tid; c < a.local_vocab; c += 256) {
-            int glob_id = a.vocab_offset + c;
-            if (a.unpadded_vocab > 0 && glob_id >= a.unpadded_vocab) continue;
-            float v = lrow[c];
-            if (v > best_v || (v == best_v && glob_id < best_i)) {
-                best_v = v;
-                best_i = glob_id;
+        if (a._pad == 2 && a.draft_toks != nullptr) {
+            // Fast path: `local_logits` = stage1 part_vals[local_vocab], `draft_toks` = stage1 part_idxs[local_vocab]!
+            const int32_t* idx_row = a.draft_toks + (int64_t)r * a.local_vocab;
+            for (int c = tid; c < a.local_vocab; c += 256) {
+                int glob_id = a.vocab_offset + idx_row[c];
+                float v = lrow[c];
+                if (v > best_v || (v == best_v && glob_id < best_i)) {
+                    best_v = v;
+                    best_i = glob_id;
+                }
+            }
+        } else {
+            for (int c = tid; c < a.local_vocab; c += 256) {
+                int glob_id = a.vocab_offset + c;
+                if (a.unpadded_vocab > 0 && glob_id >= a.unpadded_vocab) continue;
+                float v = lrow[c];
+                if (v > best_v || (v == best_v && glob_id < best_i)) {
+                    best_v = v;
+                    best_i = glob_id;
+                }
             }
         }
         // Warp reduce (tie-break toward smaller token ID!)
@@ -325,7 +424,7 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
             }
             if (lane == 0) {
                 float dv = -INFINITY;
-                if (a.draft_toks != nullptr) {
+                if (a._pad != 2 && a.draft_toks != nullptr) {
                     int dt = a.draft_toks[r];
                     if (dt >= a.vocab_offset && dt < a.vocab_offset + a.local_vocab) {
                         dv = lrow[dt - a.vocab_offset];
@@ -365,7 +464,7 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
                 best_v = pp.max_val;
                 best_i = pp.best_tok;
             }
-            if (a.draft_toks != nullptr && a.spec_margin > 0.f && (a._pad == 0 || r + 1 < rows)) {
+            if (a._pad != 2 && a.draft_toks != nullptr && a.spec_margin > 0.f && (a._pad == 0 || r + 1 < rows)) {
                 int dt = a.draft_toks[r];
                 float dv = fmaxf(lp.draft_val, pp.draft_val);
                 if (dt >= 0 && (a.unpadded_vocab <= 0 || dt < a.unpadded_vocab) && isfinite(dv)) {

@@ -129,7 +129,7 @@ fn build_toy_flint(path: &Path) -> Result<()> {
     kv!(put_kv_u32(&mut kv, "flint.context_length", 512));
 
     let mut tensors = Vec::<TensorDef>::new();
-    let mut seed = 700u64;
+    let mut seed = 701u64;
     let push_f32 = |ts: &mut Vec<TensorDef>, sd: &mut u64, name: String, dims: Vec<u64>, scale: f32, bias: f32| {
         let ne: usize = dims.iter().product::<u64>() as usize;
         *sd += 1;
@@ -228,6 +228,15 @@ fn tp1_and_tp2_flint_nvfp4_scales_swa_prefix_cache_and_early_stop_match() -> Res
     let cos = dot / (n1 * n2);
     let max_d = l1.iter().zip(&l2).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(cos > 0.9995 && max_d < 0.2, "Flint TP1 vs TP2 logits: cos={cos:.6} max_diff={max_d:.5}");
+
+    // 1b. Single-token M=1 decode logits parity (verifies fl_attn_decode_gqa8_part + qsc_moe_*_nvfp4_m1 + qsc_gemv_bf16_m4!)
+    let (_, m1_l1) = eng_tp1.step_logits(17, prompt.len())?;
+    let (_, m1_l2) = eng_tp2.step_logits(17, prompt.len())?;
+    let m1_dot: f64 = m1_l1.iter().zip(&m1_l2).map(|(&a, &b)| a as f64 * b as f64).sum();
+    let m1_n1: f64 = m1_l1.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+    let m1_n2: f64 = m1_l2.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+    let m1_cos = m1_dot / (m1_n1 * m1_n2);
+    assert!(m1_cos > 0.9995, "Flint TP1 vs TP2 M=1 decode logits: cos={m1_cos:.6}");
 
     // 2. Greedy multi-step generation parity across captured M=1 CUDA Graphs
     eng_tp1.reset()?;

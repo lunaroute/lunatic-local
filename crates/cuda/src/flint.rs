@@ -23,9 +23,10 @@ use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
 use std::sync::Arc;
 
-pub const FLINT_DEFAULT_CHUNK_TP1: usize = 256;
+pub const FLINT_DEFAULT_CHUNK_TP1: usize = 512;
 pub const FLINT_DEFAULT_CHUNK_TP2: usize = 512;
-const FLINT_SPLIT_K: usize = 8;
+const FLINT_SPLIT_K_SWA: usize = 16;
+const FLINT_SPLIT_K_GLOB: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct FlintCudaConfig {
@@ -225,17 +226,32 @@ fn read_expert_scales(g: &Gguf, weight_name: &str, n_expert: usize) -> Result<Op
     Ok(None)
 }
 
-enum DevFlintFfn {
-    Dense {
+enum DevQkv {
+    Fused(QscLinear),
+    Split {
+        w_q: QscLinear,
+        w_k: QscLinear,
+        w_v: QscLinear,
+    },
+}
+
+enum DevGu {
+    Fused(QscLinear),
+    Split {
         w_gate: QscLinear,
         w_up: QscLinear,
+    },
+}
+
+enum DevFlintFfn {
+    Dense {
+        w_gu: DevGu,
         w_down: QscLinear,
     },
     Moe {
         w_router: QscLinear,
         experts: QscMoeExperts,
-        w_sh_gate: QscLinear,
-        w_sh_up: QscLinear,
+        w_sh_gu: DevGu,
         w_sh_down: QscLinear,
     },
 }
@@ -245,9 +261,7 @@ struct DevFlintLayer {
     use_rope: bool,
     kv_slot: u32,
     attn_norm: DeviceBuffer,
-    w_q: QscLinear,
-    w_k: QscLinear,
-    w_v: QscLinear,
+    w_qkv: DevQkv,
     qk_norms: DeviceBuffer,
     sinks: DeviceBuffer,
     w_o: QscLinear,
@@ -328,20 +342,50 @@ impl FlintWeights {
             let v_sc = read_weight_scale_scalar(g, &v_name)?;
             let o_sc = read_weight_scale_scalar(g, &o_name)?;
 
-            let (w_q, w_k, w_v, w_o) = if tp_size == 1 {
-                (
-                    QscLinear::upload_full(ctx, sc, &q_name, q_sc, dontneed)?,
-                    QscLinear::upload_full(ctx, sc, &k_name, k_sc, dontneed)?,
-                    QscLinear::upload_full(ctx, sc, &v_name, v_sc, dontneed)?,
-                    QscLinear::upload_full(ctx, sc, &o_name, o_sc, dontneed)?,
-                )
+            let scales_eq = |a: Option<f32>, b: Option<f32>| match (a, b) {
+                (None, None) => true,
+                (Some(x), Some(y)) => (x - y).abs() <= 1e-12 * x.abs().max(y.abs()).max(1.0),
+                (Some(x), None) | (None, Some(x)) => (x - 1.0).abs() <= 1e-7,
+            };
+
+            let w_qkv = if scales_eq(q_sc, k_sc) && scales_eq(q_sc, v_sc) {
+                let parts = [
+                    (q_name.as_str(), tp_rank * lnh * hd, lnh * hd),
+                    (k_name.as_str(), tp_rank * lnkv * hd, lnkv * hd),
+                    (v_name.as_str(), tp_rank * lnkv * hd, lnkv * hd),
+                ];
+                if let Some(fused) = QscLinear::upload_merged_rows(ctx, sc, &parts, h, q_sc, dontneed)? {
+                    DevQkv::Fused(fused)
+                } else if tp_size == 1 {
+                    DevQkv::Split {
+                        w_q: QscLinear::upload_full(ctx, sc, &q_name, q_sc, dontneed)?,
+                        w_k: QscLinear::upload_full(ctx, sc, &k_name, k_sc, dontneed)?,
+                        w_v: QscLinear::upload_full(ctx, sc, &v_name, v_sc, dontneed)?,
+                    }
+                } else {
+                    DevQkv::Split {
+                        w_q: QscLinear::upload_submatrix(ctx, sc, &q_name, tp_rank * lnh * hd, lnh * hd, 0, h, q_sc, dontneed)?,
+                        w_k: QscLinear::upload_submatrix(ctx, sc, &k_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, k_sc, dontneed)?,
+                        w_v: QscLinear::upload_submatrix(ctx, sc, &v_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, v_sc, dontneed)?,
+                    }
+                }
+            } else if tp_size == 1 {
+                DevQkv::Split {
+                    w_q: QscLinear::upload_full(ctx, sc, &q_name, q_sc, dontneed)?,
+                    w_k: QscLinear::upload_full(ctx, sc, &k_name, k_sc, dontneed)?,
+                    w_v: QscLinear::upload_full(ctx, sc, &v_name, v_sc, dontneed)?,
+                }
             } else {
-                (
-                    QscLinear::upload_submatrix(ctx, sc, &q_name, tp_rank * lnh * hd, lnh * hd, 0, h, q_sc, dontneed)?,
-                    QscLinear::upload_submatrix(ctx, sc, &k_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, k_sc, dontneed)?,
-                    QscLinear::upload_submatrix(ctx, sc, &v_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, v_sc, dontneed)?,
-                    QscLinear::upload_submatrix(ctx, sc, &o_name, 0, h, tp_rank * lnh * hd, lnh * hd, o_sc, dontneed)?,
-                )
+                DevQkv::Split {
+                    w_q: QscLinear::upload_submatrix(ctx, sc, &q_name, tp_rank * lnh * hd, lnh * hd, 0, h, q_sc, dontneed)?,
+                    w_k: QscLinear::upload_submatrix(ctx, sc, &k_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, k_sc, dontneed)?,
+                    w_v: QscLinear::upload_submatrix(ctx, sc, &v_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, v_sc, dontneed)?,
+                }
+            };
+            let w_o = if tp_size == 1 {
+                QscLinear::upload_full(ctx, sc, &o_name, o_sc, dontneed)?
+            } else {
+                QscLinear::upload_submatrix(ctx, sc, &o_name, 0, h, tp_rank * lnh * hd, lnh * hd, o_sc, dontneed)?
             };
 
             let mut qkn = gguf_f32(g, &pfx("attn_q_norm.weight"))?;
@@ -359,24 +403,49 @@ impl FlintWeights {
                 let u_sc = read_weight_scale_scalar(g, &u_name)?;
                 let d_sc = read_weight_scale_scalar(g, &d_name)?;
                 let lff = local_cfg.n_ff as usize;
-                let (w_gate, w_up, w_down) = if tp_size == 1 {
-                    (
-                        QscLinear::upload_full(ctx, sc, &g_name, g_sc, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &u_name, u_sc, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &d_name, d_sc, dontneed)?,
-                    )
+                let w_gu = if scales_eq(g_sc, u_sc) {
+                    let parts = [(g_name.as_str(), tp_rank * lff, lff), (u_name.as_str(), tp_rank * lff, lff)];
+                    if let Some(fused) = QscLinear::upload_merged_rows(ctx, sc, &parts, h, g_sc, dontneed)? {
+                        DevGu::Fused(fused)
+                    } else if tp_size == 1 {
+                        DevGu::Split {
+                            w_gate: QscLinear::upload_full(ctx, sc, &g_name, g_sc, dontneed)?,
+                            w_up: QscLinear::upload_full(ctx, sc, &u_name, u_sc, dontneed)?,
+                        }
+                    } else {
+                        DevGu::Split {
+                            w_gate: QscLinear::upload_submatrix(ctx, sc, &g_name, tp_rank * lff, lff, 0, h, g_sc, dontneed)?,
+                            w_up: QscLinear::upload_submatrix(ctx, sc, &u_name, tp_rank * lff, lff, 0, h, u_sc, dontneed)?,
+                        }
+                    }
+                } else if tp_size == 1 {
+                    DevGu::Split {
+                        w_gate: QscLinear::upload_full(ctx, sc, &g_name, g_sc, dontneed)?,
+                        w_up: QscLinear::upload_full(ctx, sc, &u_name, u_sc, dontneed)?,
+                    }
                 } else {
-                    (
-                        QscLinear::upload_submatrix(ctx, sc, &g_name, tp_rank * lff, lff, 0, h, g_sc, dontneed)?,
-                        QscLinear::upload_submatrix(ctx, sc, &u_name, tp_rank * lff, lff, 0, h, u_sc, dontneed)?,
-                        QscLinear::upload_submatrix(ctx, sc, &d_name, 0, h, tp_rank * lff, lff, d_sc, dontneed)?,
-                    )
+                    DevGu::Split {
+                        w_gate: QscLinear::upload_submatrix(ctx, sc, &g_name, tp_rank * lff, lff, 0, h, g_sc, dontneed)?,
+                        w_up: QscLinear::upload_submatrix(ctx, sc, &u_name, tp_rank * lff, lff, 0, h, u_sc, dontneed)?,
+                    }
                 };
-                DevFlintFfn::Dense { w_gate, w_up, w_down }
+                let w_down = if tp_size == 1 {
+                    QscLinear::upload_full(ctx, sc, &d_name, d_sc, dontneed)?
+                } else {
+                    QscLinear::upload_submatrix(ctx, sc, &d_name, 0, h, tp_rank * lff, lff, d_sc, dontneed)?
+                };
+                DevFlintFfn::Dense { w_gu, w_down }
             } else {
                 let r_name = pfx("ffn_gate_inp.weight");
                 let r_sc = read_weight_scale_scalar(g, &r_name)?;
-                let w_router = QscLinear::upload_full(ctx, sc, &r_name, r_sc, dontneed)?;
+                // Upload F32 router `[256, 2048]` as BF16 -> 2x lower VRAM BW + vectorized `qsc_gemv_bf16_m4`!
+                let r_bf16 = gguf_2d_bf16(g, &r_name)?;
+                let w_router = QscLinear::from_host_streams(ctx, Canonical::Bf16, &r_bf16, &[], n_exp, h, r_sc)?;
+                if dontneed {
+                    if let Some(re) = sc.tensor(&r_name) {
+                        sc.advise_dontneed(re);
+                    }
+                }
 
                 let ge_name = pfx("ffn_gate_exps.weight");
                 let ue_name = pfx("ffn_up_exps.weight");
@@ -408,24 +477,41 @@ impl FlintWeights {
                 let su_sc = read_weight_scale_scalar(g, &su_name)?;
                 let sd_sc = read_weight_scale_scalar(g, &sd_name)?;
                 let lsh = local_cfg.n_ff_shexp as usize;
-                let (w_sh_gate, w_sh_up, w_sh_down) = if tp_size == 1 {
-                    (
-                        QscLinear::upload_full(ctx, sc, &sg_name, sg_sc, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &su_name, su_sc, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &sd_name, sd_sc, dontneed)?,
-                    )
+                let w_sh_gu = if scales_eq(sg_sc, su_sc) {
+                    let parts = [(sg_name.as_str(), tp_rank * lsh, lsh), (su_name.as_str(), tp_rank * lsh, lsh)];
+                    if let Some(fused) = QscLinear::upload_merged_rows(ctx, sc, &parts, h, sg_sc, dontneed)? {
+                        DevGu::Fused(fused)
+                    } else if tp_size == 1 {
+                        DevGu::Split {
+                            w_gate: QscLinear::upload_full(ctx, sc, &sg_name, sg_sc, dontneed)?,
+                            w_up: QscLinear::upload_full(ctx, sc, &su_name, su_sc, dontneed)?,
+                        }
+                    } else {
+                        DevGu::Split {
+                            w_gate: QscLinear::upload_submatrix(ctx, sc, &sg_name, tp_rank * lsh, lsh, 0, h, sg_sc, dontneed)?,
+                            w_up: QscLinear::upload_submatrix(ctx, sc, &su_name, tp_rank * lsh, lsh, 0, h, su_sc, dontneed)?,
+                        }
+                    }
+                } else if tp_size == 1 {
+                    DevGu::Split {
+                        w_gate: QscLinear::upload_full(ctx, sc, &sg_name, sg_sc, dontneed)?,
+                        w_up: QscLinear::upload_full(ctx, sc, &su_name, su_sc, dontneed)?,
+                    }
                 } else {
-                    (
-                        QscLinear::upload_submatrix(ctx, sc, &sg_name, tp_rank * lsh, lsh, 0, h, sg_sc, dontneed)?,
-                        QscLinear::upload_submatrix(ctx, sc, &su_name, tp_rank * lsh, lsh, 0, h, su_sc, dontneed)?,
-                        QscLinear::upload_submatrix(ctx, sc, &sd_name, 0, h, tp_rank * lsh, lsh, sd_sc, dontneed)?,
-                    )
+                    DevGu::Split {
+                        w_gate: QscLinear::upload_submatrix(ctx, sc, &sg_name, tp_rank * lsh, lsh, 0, h, sg_sc, dontneed)?,
+                        w_up: QscLinear::upload_submatrix(ctx, sc, &su_name, tp_rank * lsh, lsh, 0, h, su_sc, dontneed)?,
+                    }
+                };
+                let w_sh_down = if tp_size == 1 {
+                    QscLinear::upload_full(ctx, sc, &sd_name, sd_sc, dontneed)?
+                } else {
+                    QscLinear::upload_submatrix(ctx, sc, &sd_name, 0, h, tp_rank * lsh, lsh, sd_sc, dontneed)?
                 };
                 DevFlintFfn::Moe {
                     w_router,
                     experts,
-                    w_sh_gate,
-                    w_sh_up,
+                    w_sh_gu,
                     w_sh_down,
                 }
             };
@@ -435,9 +521,7 @@ impl FlintWeights {
                 use_rope,
                 kv_slot,
                 attn_norm,
-                w_q,
-                w_k,
-                w_v,
+                w_qkv,
                 qk_norms,
                 sinks,
                 w_o,
@@ -541,10 +625,10 @@ impl FlintScratch {
             d_xn_q8: alloc(max_rows * e)?,
             d_xn_ds: alloc(max_rows * (e / 16) * 8)?,
             d_q: alloc(max_rows * nh * hd * 4)?,
-            d_k: alloc(max_rows * nkv * hd * 4)?,
+            d_k: alloc(max_rows * (nh + 2 * nkv) * hd * 4)?, // holds separate K OR fused `[Q ; K ; V]`
             d_v: alloc(max_rows * nkv * hd * 4)?,
-            d_part_o: alloc(max_rows * FLINT_SPLIT_K * nh * hd * 4)?,
-            d_part_ml: alloc(max_rows * FLINT_SPLIT_K * nh * 8)?,
+            d_part_o: alloc(FLINT_SPLIT_K_GLOB * nh * hd * 4)?,
+            d_part_ml: alloc(FLINT_SPLIT_K_GLOB * nh * 8)?,
             d_attn_bf16: alloc(max_rows * nh * hd * 2)?,
             d_attn_q8: alloc(max_rows * nh * hd)?,
             d_attn_ds: alloc(max_rows * (nh * hd / 16) * 8)?,
@@ -557,7 +641,7 @@ impl FlintScratch {
             d_mid_q8: alloc(max_rows * top_k * inter)?,
             d_mid_ds: alloc(max_rows * top_k * (inter / 16).max(1) * 8)?,
             d_exp_partials: alloc(max_rows * top_k * e * 4)?,
-            d_ffn_gate: alloc(max_rows * lff_max * 4)?,
+            d_ffn_gate: alloc(max_rows * 2 * lff_max * 4)?,   // holds separate gate OR fused `[gate ; up]`
             d_ffn_up: alloc(max_rows * lff_max * 4)?,
             d_ffn_bf16: alloc(max_rows * lff_max * 2)?,
             d_ffn_q8: alloc(max_rows * lff_max)?,
@@ -734,7 +818,7 @@ impl FlintCuda {
         d_kv_swa.zero()?;
         d_kv_glob.zero()?;
 
-        let n_prefix_slots = if tp_ep.is_some() && ctx_aligned <= 65_536 { 2 } else { 1 };
+        let n_prefix_slots = 2usize; // ~39 MiB/slot on TP=1, ~19 MiB/slot on TP=2 (holds both prompt & turn-end snapshots!)
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(FlintPrefixSlot {
@@ -920,20 +1004,31 @@ impl FlintCuda {
 
         // 2. All 49 Transformer layers
         for (il, lw) in self.weights.layers.iter().enumerate() {
-            // Q, K, V projections
-            lw.w_q.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q.ptr(), m, 1, 0.0, 0)?;
-            lw.w_k.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0)?;
-            lw.w_v.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), m, 1, 0.0, 0)?;
+            // Q, K, V projections (single fused launch when scales match!)
+            let fused_qkv = match &lw.w_qkv {
+                DevQkv::Fused(w_qkv) => {
+                    w_qkv.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0)?;
+                    true
+                }
+                DevQkv::Split { w_q, w_k, w_v } => {
+                    w_q.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q.ptr(), m, 1, 0.0, 0)?;
+                    w_k.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0)?;
+                    w_v.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), m, 1, 0.0, 0)?;
+                    false
+                }
+            };
 
-            // Q/K RMSNorm + conditional RoPE + KV write + Split-K GQA-8 Attention + learned attn_sinks
+            // Q/K RMSNorm + conditional RoPE + KV write + GQA-8 Attention + learned attn_sinks
             let (kv_ptr, kv_len, n_swa) = if lw.is_swa {
                 (self.d_kv_swa.ptr(), self.swa_ring_len as i32, self.full_cfg.n_swa as i32)
             } else {
                 (self.d_kv_glob.ptr(), self.ctx_cap as i32, 0i32)
             };
-            let sk_flags = (FLINT_SPLIT_K as i32)
+            let split_k = if lw.is_swa { FLINT_SPLIT_K_SWA } else { FLINT_SPLIT_K_GLOB };
+            let sk_flags = (split_k as i32)
                 | if self.kv_q8 { 0x10000 } else { 0 }
-                | if lw.use_rope { 0x20000 } else { 0 };
+                | if lw.use_rope { 0x20000 } else { 0 }
+                | if fused_qkv { 0x40000 } else { 0 };
             let mut aa = FlintAttnArgs {
                 q: self.scratch.d_q.ptr(),
                 k_in: self.scratch.d_k.ptr(),
@@ -958,32 +1053,76 @@ impl FlintCuda {
                 rope_base: self.full_cfg.rope_base,
                 kq_scale: (hd as f32).sqrt().recip(),
             };
+            let gqa_rep = nh / nkv;
             unsafe {
                 self.kernels.launch("fl_qk_norm_rope_kv", &LaunchConfig::new([(nh + nkv) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut aa)?;
-                self.kernels.launch("fl_attn_splitk_part", &LaunchConfig::new([nh as u32, FLINT_SPLIT_K as u32, m as u32], [128, 1, 1], &self.stream), &mut aa)?;
-                self.kernels.launch("fl_attn_reduce_sink_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut aa)?;
+                if m == 1 && gqa_rep <= 8 {
+                    self.kernels.launch("fl_attn_decode_gqa8_part", &LaunchConfig::new([nkv as u32, split_k as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
+                    self.kernels.launch("fl_attn_reduce_sink_q8", &LaunchConfig::new([nh as u32, 1, 1], [128, 1, 1], &self.stream), &mut aa)?;
+                } else if m > 1 && gqa_rep <= 64 && (64 % gqa_rep) == 0 {
+                    let toks_per_cta = (64 / gqa_rep).max(1);
+                    self.kernels.launch("fl_attn_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(toks_per_cta as u32), nkv as u32, 1], [128, 1, 1], &self.stream), &mut aa)?;
+                } else {
+                    self.kernels.launch("fl_attn_splitk_part", &LaunchConfig::new([nh as u32, split_k as u32, m as u32], [128, 1, 1], &self.stream), &mut aa)?;
+                    self.kernels.launch("fl_attn_reduce_sink_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut aa)?;
+                }
             }
 
-            // Output projection `W_o` (+ TP=2 AllReduce #1) + fused `h += attn_out` + `ffn_norm`
+            // Output projection `W_o` (+ TP=2 AllReduce #1, fused with F32 residual + ffn_norm at M=1!)
             lw.w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_attn_out.ptr(), m, partial_mode, 0.0, 0)?;
             if let Some(ep) = &self.tp_ep {
-                ep.launch_allreduce_bf16(&self.kernels, &self.stream, (2 * il) as i32, self.scratch.d_attn_out.ptr(), 0, 0, self.scratch.d_attn_out.ptr(), 0, 0, 0, m, e, eps)?;
-            }
-            let mut add_fn = FlintElemArgs {
-                h: self.scratch.d_h.ptr(),
-                sub_in: self.scratch.d_attn_out.ptr(),
-                norm_w: lw.ffn_norm.ptr(),
-                out_bf16: self.scratch.d_xn_bf16.ptr(),
-                out_q8: self.scratch.d_xn_q8.ptr(),
-                out_ds: self.scratch.d_xn_ds.ptr(),
-                m: m as i32,
-                dim: e as i32,
-                flags: i32::from(is_tp),
-                eps,
-                ..Default::default()
-            };
-            unsafe {
-                self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_fn)?;
+                if m == 1 {
+                    ep.launch_allreduce_bf16(
+                        &self.kernels,
+                        &self.stream,
+                        (2 * il) as i32,
+                        self.scratch.d_attn_out.ptr(),
+                        0,
+                        lw.ffn_norm.ptr(),
+                        self.scratch.d_h.ptr(),
+                        self.scratch.d_xn_bf16.ptr(),
+                        self.scratch.d_xn_q8.ptr(),
+                        self.scratch.d_xn_ds.ptr(),
+                        1,
+                        e,
+                        -eps, // negative eps => F32 in-place residual + F32 norm_w fusion!
+                    )?;
+                } else {
+                    ep.launch_allreduce_bf16(&self.kernels, &self.stream, (2 * il) as i32, self.scratch.d_attn_out.ptr(), 0, 0, self.scratch.d_attn_out.ptr(), 0, 0, 0, m, e, eps)?;
+                    let mut add_fn = FlintElemArgs {
+                        h: self.scratch.d_h.ptr(),
+                        sub_in: self.scratch.d_attn_out.ptr(),
+                        norm_w: lw.ffn_norm.ptr(),
+                        out_bf16: self.scratch.d_xn_bf16.ptr(),
+                        out_q8: self.scratch.d_xn_q8.ptr(),
+                        out_ds: self.scratch.d_xn_ds.ptr(),
+                        m: m as i32,
+                        dim: e as i32,
+                        flags: 1,
+                        eps,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_fn)?;
+                    }
+                }
+            } else {
+                let mut add_fn = FlintElemArgs {
+                    h: self.scratch.d_h.ptr(),
+                    sub_in: self.scratch.d_attn_out.ptr(),
+                    norm_w: lw.ffn_norm.ptr(),
+                    out_bf16: self.scratch.d_xn_bf16.ptr(),
+                    out_q8: self.scratch.d_xn_q8.ptr(),
+                    out_ds: self.scratch.d_xn_ds.ptr(),
+                    m: m as i32,
+                    dim: e as i32,
+                    flags: 0,
+                    eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_fn)?;
+                }
             }
 
             // FFN (Dense lead or MoE + Shared Expert) + next norm
@@ -996,10 +1135,19 @@ impl FlintCuda {
             };
 
             match &lw.ffn {
-                DevFlintFfn::Dense { w_gate, w_up, w_down } => {
+                DevFlintFfn::Dense { w_gu, w_down } => {
                     let lff = self.local_cfg.n_ff as usize;
-                    w_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
-                    w_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0)?;
+                    let fused_gu = match w_gu {
+                        DevGu::Fused(w) => {
+                            w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
+                            true
+                        }
+                        DevGu::Split { w_gate, w_up } => {
+                            w_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
+                            w_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0)?;
+                            false
+                        }
+                    };
                     let mut sw = FlintMoeArgs {
                         gate_in: self.scratch.d_ffn_gate.ptr(),
                         up_in: self.scratch.d_ffn_up.ptr(),
@@ -1008,6 +1156,7 @@ impl FlintCuda {
                         sw_ds: self.scratch.d_ffn_ds.ptr(),
                         m: m as i32,
                         dim: lff as i32,
+                        gating_and_flags: if fused_gu { 0x400 } else { 0 },
                         ..Default::default()
                     };
                     unsafe {
@@ -1015,30 +1164,74 @@ impl FlintCuda {
                     }
                     w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, partial_mode, 0.0, 0)?;
                     if let Some(ep) = &self.tp_ep {
-                        ep.launch_allreduce_bf16(&self.kernels, &self.stream, (2 * il + 1) as i32, self.scratch.d_ffn_down.ptr(), 0, 0, self.scratch.d_ffn_down.ptr(), 0, 0, 0, m, e, eps)?;
-                    }
-                    let mut add_next = FlintElemArgs {
-                        h: self.scratch.d_h.ptr(),
-                        sub_in: self.scratch.d_ffn_down.ptr(),
-                        norm_w: next_norm_ptr,
-                        out_bf16: self.scratch.d_xn_bf16.ptr(),
-                        out_q8: self.scratch.d_xn_q8.ptr(),
-                        out_ds: self.scratch.d_xn_ds.ptr(),
-                        m: m as i32,
-                        dim: e as i32,
-                        flags: i32::from(is_tp),
-                        eps,
-                        ..Default::default()
-                    };
-                    unsafe {
-                        self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_next)?;
+                        if m == 1 {
+                            ep.launch_allreduce_bf16(
+                                &self.kernels,
+                                &self.stream,
+                                (2 * il + 1) as i32,
+                                self.scratch.d_ffn_down.ptr(),
+                                0,
+                                next_norm_ptr,
+                                self.scratch.d_h.ptr(),
+                                self.scratch.d_xn_bf16.ptr(),
+                                self.scratch.d_xn_q8.ptr(),
+                                self.scratch.d_xn_ds.ptr(),
+                                1,
+                                e,
+                                -eps,
+                            )?;
+                        } else {
+                            ep.launch_allreduce_bf16(&self.kernels, &self.stream, (2 * il + 1) as i32, self.scratch.d_ffn_down.ptr(), 0, 0, self.scratch.d_ffn_down.ptr(), 0, 0, 0, m, e, eps)?;
+                            let mut add_next = FlintElemArgs {
+                                h: self.scratch.d_h.ptr(),
+                                sub_in: self.scratch.d_ffn_down.ptr(),
+                                norm_w: next_norm_ptr,
+                                out_bf16: self.scratch.d_xn_bf16.ptr(),
+                                out_q8: self.scratch.d_xn_q8.ptr(),
+                                out_ds: self.scratch.d_xn_ds.ptr(),
+                                m: m as i32,
+                                dim: e as i32,
+                                flags: 1,
+                                eps,
+                                ..Default::default()
+                            };
+                            unsafe {
+                                self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_next)?;
+                            }
+                        }
+                    } else {
+                        let mut add_next = FlintElemArgs {
+                            h: self.scratch.d_h.ptr(),
+                            sub_in: self.scratch.d_ffn_down.ptr(),
+                            norm_w: next_norm_ptr,
+                            out_bf16: self.scratch.d_xn_bf16.ptr(),
+                            out_q8: self.scratch.d_xn_q8.ptr(),
+                            out_ds: self.scratch.d_xn_ds.ptr(),
+                            m: m as i32,
+                            dim: e as i32,
+                            flags: 0,
+                            eps,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_next)?;
+                        }
                     }
                 }
-                DevFlintFfn::Moe { w_router, experts, w_sh_gate, w_sh_up, w_sh_down } => {
+                DevFlintFfn::Moe { w_router, experts, w_sh_gu, w_sh_down } => {
                     let lsh = self.local_cfg.n_ff_shexp as usize;
                     w_router.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_router.ptr(), m, 1, 0.0, 0)?;
-                    w_sh_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
-                    w_sh_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0)?;
+                    let fused_gu = match w_sh_gu {
+                        DevGu::Fused(w) => {
+                            w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
+                            true
+                        }
+                        DevGu::Split { w_gate, w_up } => {
+                            w_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
+                            w_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0)?;
+                            false
+                        }
+                    };
 
                     let mut ma = FlintMoeArgs {
                         router_logits: self.scratch.d_router.ptr(),
@@ -1064,12 +1257,18 @@ impl FlintCuda {
                         top_k: self.full_cfg.n_expert_used as i32,
                         gating_and_flags: (self.full_cfg.expert_gating_func as i32)
                             | if self.full_cfg.expert_weights_norm { 0x100 } else { 0 }
-                            | if is_tp { 0x200 } else { 0 },
+                            | if is_tp { 0x200 } else { 0 }
+                            | if fused_gu { 0x400 } else { 0 },
                         route_scale: self.full_cfg.expert_weights_scale,
                         eps,
                     };
                     unsafe {
-                        self.kernels.launch("fl_router_topk", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                        if m <= 8 {
+                            self.kernels.launch("fl_router_topk", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                        } else {
+                            self.kernels.launch("fl_router_topk_stage1", &LaunchConfig::new([(m as u32).div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                            self.kernels.launch("fl_router_topk_stage2", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                        }
                         self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([(lsh as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut ma)?;
                     }
                     experts.launch_prequant(
@@ -1086,7 +1285,7 @@ impl FlintCuda {
                         self.scratch.d_exp_partials.ptr(),
                         m,
                         self.full_cfg.n_expert_used as usize,
-                        1, // SwiGLU
+                        if m == 1 { 1 | 0x100 } else { 1 }, // SwiGLU + M=1 O(1) direct expert_offsets lookup!
                         0.0,
                         0.0,
                     )?;
@@ -1097,22 +1296,40 @@ impl FlintCuda {
                         self.kernels.launch("fl_moe_shexp_combine", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
                     }
                     if let Some(ep) = &self.tp_ep {
-                        ep.launch_allreduce_bf16(&self.kernels, &self.stream, (2 * il + 1) as i32, self.scratch.d_moe_bf16_part.ptr(), 0, 0, self.scratch.d_moe_bf16_part.ptr(), 0, 0, 0, m, e, eps)?;
-                        let mut add_next = FlintElemArgs {
-                            h: self.scratch.d_h.ptr(),
-                            sub_in: self.scratch.d_moe_bf16_part.ptr(),
-                            norm_w: next_norm_ptr,
-                            out_bf16: self.scratch.d_xn_bf16.ptr(),
-                            out_q8: self.scratch.d_xn_q8.ptr(),
-                            out_ds: self.scratch.d_xn_ds.ptr(),
-                            m: m as i32,
-                            dim: e as i32,
-                            flags: 1, // BF16 sub_in
-                            eps,
-                            ..Default::default()
-                        };
-                        unsafe {
-                            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_next)?;
+                        if m == 1 {
+                            ep.launch_allreduce_bf16(
+                                &self.kernels,
+                                &self.stream,
+                                (2 * il + 1) as i32,
+                                self.scratch.d_moe_bf16_part.ptr(),
+                                0,
+                                next_norm_ptr,
+                                self.scratch.d_h.ptr(),
+                                self.scratch.d_xn_bf16.ptr(),
+                                self.scratch.d_xn_q8.ptr(),
+                                self.scratch.d_xn_ds.ptr(),
+                                1,
+                                e,
+                                -eps,
+                            )?;
+                        } else {
+                            ep.launch_allreduce_bf16(&self.kernels, &self.stream, (2 * il + 1) as i32, self.scratch.d_moe_bf16_part.ptr(), 0, 0, self.scratch.d_moe_bf16_part.ptr(), 0, 0, 0, m, e, eps)?;
+                            let mut add_next = FlintElemArgs {
+                                h: self.scratch.d_h.ptr(),
+                                sub_in: self.scratch.d_moe_bf16_part.ptr(),
+                                norm_w: next_norm_ptr,
+                                out_bf16: self.scratch.d_xn_bf16.ptr(),
+                                out_q8: self.scratch.d_xn_q8.ptr(),
+                                out_ds: self.scratch.d_xn_ds.ptr(),
+                                m: m as i32,
+                                dim: e as i32,
+                                flags: 1,
+                                eps,
+                                ..Default::default()
+                            };
+                            unsafe {
+                                self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_next)?;
+                            }
                         }
                     }
                 }
@@ -1138,18 +1355,33 @@ impl FlintCuda {
                 0,
             )?;
             if let Some(ep) = &self.tp_ep {
-                ep.launch_vocab_argmax(
+                let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
+                let mut aa = Q4ArgmaxArgs {
+                    logits: self.scratch.d_logits.ptr(),
+                    part_vals: self.scratch.d_am_vals.ptr(),
+                    part_idxs: self.scratch.d_am_idxs.ptr(),
+                    out_toks: self.scratch.d_argmax.ptr(),
+                    m: 1,
+                    vocab: self.weights.local_vocab as i32,
+                    num_parts,
+                    _pad: 0,
+                };
+                unsafe {
+                    self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, 1, 1], [256, 1, 1], &self.stream), &mut aa)?;
+                }
+                ep.launch_vocab_argmax_ex(
                     &self.kernels,
                     &self.stream,
                     (2 * n_layer) as i32,
-                    self.scratch.d_logits.ptr(),
-                    0,
+                    self.scratch.d_am_vals.ptr(),
+                    self.scratch.d_am_idxs.ptr(),
                     self.scratch.d_argmax.ptr(),
                     1,
-                    self.weights.local_vocab,
+                    num_parts as usize,
                     self.weights.vocab_offset,
                     self.full_cfg.vocab_size as usize,
                     0.0,
+                    2, // pre-reduced stage1 (part_vals, part_idxs) fast path!
                 )?;
             } else {
                 let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;

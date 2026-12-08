@@ -421,6 +421,211 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq4xs_m4(const __g
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_nvfp4_m4(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<QSC_FMT_NVFP4, 4>(a); }
 extern "C" __global__ __launch_bounds__(128, 2) void qsc_gemv_dp4a(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<-1, 8>(a); }
 
+// Vectorized 128-bit `uint4` (`8 x bf16`) scalar BF16 GEMV for small `M <= 4` (e.g. Flint `w_router` `[256, 2048]`).
+// `grid = [ceil(n / 4), 1, 1], block = [128, 1, 1]` (`k % 8 == 0`, `x` is BF16).
+extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_bf16_m4(const __grid_constant__ QscLinearArgs a) {
+    if (a.m <= 0 || a.m > 4 || a.k <= 0) return;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int row = (int)blockIdx.x * 4 + wid;
+    if (row >= a.n) return;
+
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    int k8 = a.k >> 3;
+    const uint4* wrow = ((const uint4*)a.codes) + (int64_t)row * k8;
+    const uint4* xall = (const uint4*)a.x;
+
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int i8 = lane; i8 < k8; i8 += 32) {
+        uint4 wv = __ldg(wrow + i8);
+        const bf16_t* wp = (const bf16_t*)&wv;
+        float wf[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = lf_bf(wp[j]);
+        for (int m = 0; m < a.m; ++m) {
+            uint4 xv = __ldg(xall + (int64_t)m * k8 + i8);
+            const bf16_t* xp = (const bf16_t*)&xv;
+            float s = acc[m];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s = fmaf(wf[j], lf_bf(xp[j]), s);
+            acc[m] = s;
+        }
+    }
+    for (int m = 0; m < a.m; ++m) {
+        float sum = lf_warp_sum(acc[m]) * tsc;
+        if (lane == 0) {
+            qsc_write_out_elem(a.out, (int64_t)m * a.n + row, row, sum, a.mode, a.softcap, a.unpadded_n);
+        }
+    }
+}
+
+// Fast `M == 1` NVFP4 MoE `w13`: `16` inter channels/CTA, `256` threads (`4` warps gate + `4` warps up = only `4` rows/warp!),
+// O(1) direct `expert_offsets[n_experts + 1 + pid]` lookup when `(a.act_kind & 0x100) != 0` (ZERO 256-entry scan!),
+// fallback to ballot compaction otherwise.
+// `grid = [top_k, inter / 16, 1], block = [256, 1, 1]`.
+extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_nvfp4_m1(const __grid_constant__ QscMoeArgs a) {
+    __shared__ float s_gate[16];
+    __shared__ float s_up[16];
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;   // 0..7
+    int lane = tid & 31;
+    int act_idx = (int)blockIdx.x;
+    int act_kind = a.act_kind & 0xFF;
+    int exp_id = -1;
+    int pid = act_idx;
+
+    if ((a.act_kind & 0x100) != 0) {
+        if (act_idx >= a.top_k) return;
+        exp_id = __ldg(a.expert_offsets + a.n_experts + 1 + act_idx);
+    } else {
+        __shared__ int32_t s_off[513];
+        __shared__ int32_t s_exp_list[128];
+        __shared__ int32_t s_warp_cnt[8];
+        __shared__ int32_t s_warp_off[8];
+        __shared__ int32_t s_num_active;
+        qsc_compact_active_experts(a.expert_offsets, a.n_experts, s_off, s_exp_list, s_warp_cnt, s_warp_off, s_num_active);
+        if (act_idx >= s_num_active) return;
+        exp_id = s_exp_list[act_idx];
+        pid = a.dst2src[s_off[exp_id]];
+    }
+
+    int is_up = wid >> 2;  // 0 = gate (warps 0..3), 1 = up (warps 4..7)
+    int w4 = wid & 3;      // 0..3
+    int inter_base = (int)blockIdx.y * 16;
+    float exp_sc = a.w13_exp_scale ? __ldg(a.w13_exp_scale + is_up * a.n_experts + exp_id) : 1.f;
+
+    int n_blocks = a.hidden >> 6;
+    int64_t rc_stride = (int64_t)n_blocks * 32;
+    int64_t rp_stride = (int64_t)n_blocks * 4;
+    int64_t exp_rows = 2LL * a.inter;
+    const uint8_t* exp_c = a.w13_codes + (int64_t)exp_id * exp_rows * rc_stride;
+    const uint8_t* exp_p = a.w13_params + (int64_t)exp_id * exp_rows * rp_stride;
+
+    int n_b32 = a.hidden >> 5;
+    int n_sub16 = a.hidden >> 4;
+    int k4 = a.hidden >> 2;
+    const int32_t* xq4 = (const int32_t*)a.x_q8;
+    int tok0 = 0;
+
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        int loc_ch = step * 4 + w4;
+        int ch = inter_base + loc_ch;
+        if (ch < a.inter) {
+            int r_in_exp = is_up * a.inter + ch;
+            const uint8_t* rc = exp_c + (int64_t)r_in_exp * rc_stride;
+            const uint8_t* rp = exp_p + (int64_t)r_in_exp * rp_stride;
+            float acc[1] = {0.f};
+            for (int b32 = lane; b32 < n_b32; b32 += 32) {
+                qsc_accum_b32_spec<QSC_FMT_NVFP4, 1>(QSC_FMT_NVFP4, rc, rp, b32, exp_sc, xq4, a.x_ds, k4, n_sub16, &tok0, 1, acc);
+            }
+            float val = lf_warp_sum(acc[0]);
+            if (lane == 0) {
+                if (is_up) s_up[loc_ch] = val; else s_gate[loc_ch] = val;
+            }
+        } else if (lane == 0) {
+            if (is_up) s_up[loc_ch] = 0.f; else s_gate[loc_ch] = 0.f;
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < 16) {
+        int col = inter_base + lane;
+        float v = (col < a.inter) ? qsc_moe_act(s_gate[lane], s_up[lane], act_kind, a.gate_cap, a.up_cap) : 0.f;
+        float amax = fabsf(v);
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFu, amax, off));
+        float d = amax / 127.f;
+        float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
+        int q = max(-127, min(127, __float2int_rn(v * inv)));
+        if (col < a.inter) a.mid_q8[(int64_t)pid * a.inter + col] = (int8_t)q;
+        int s16 = q;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) s16 += __shfl_xor_sync(0xFFFFu, s16, off);
+        if (lane == 0) {
+            a.mid_ds[(int64_t)pid * (a.inter >> 4) + (inter_base >> 4)] = make_float2(d, d * (float)s16);
+        }
+    }
+}
+
+// Fast `M == 1` NVFP4 MoE `w2`: O(1) direct `exp_id` when `(a.act_kind & 0x100) != 0` (ZERO smem scan/barriers!).
+// `grid = [top_k, ceil(hidden / w2_rows_per_cta), 1], block = [256, 1, 1]`.
+extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_nvfp4_m1(const __grid_constant__ QscMoeArgs a) {
+    int tid = (int)threadIdx.x;
+    int act_idx = (int)blockIdx.x;
+    int exp_id = -1;
+    int pid = act_idx;
+
+    if ((a.act_kind & 0x100) != 0) {
+        if (act_idx >= a.top_k) return;
+        exp_id = __ldg(a.expert_offsets + a.n_experts + 1 + act_idx);
+    } else {
+        __shared__ int32_t s_off[513];
+        __shared__ int32_t s_exp_list[128];
+        __shared__ int32_t s_warp_cnt[8];
+        __shared__ int32_t s_warp_off[8];
+        __shared__ int32_t s_num_active;
+        qsc_compact_active_experts(a.expert_offsets, a.n_experts, s_off, s_exp_list, s_warp_cnt, s_warp_off, s_num_active);
+        if (act_idx >= s_num_active) return;
+        exp_id = s_exp_list[act_idx];
+        pid = a.dst2src[s_off[exp_id]];
+    }
+    float rw = a.weights[pid];
+
+    int n_b32 = a.inter >> 5;
+    int grp_lanes = (n_b32 <= 8) ? 8 : ((n_b32 <= 16) ? 16 : 32);
+    int rows_per_cta = 256 / grp_lanes;
+    int local_r = tid / grp_lanes;
+    int glane = tid & (grp_lanes - 1);
+    int row = (int)blockIdx.y * rows_per_cta + local_r;
+    if (row >= a.hidden) return;
+
+    float exp_sc = a.w2_exp_scale ? __ldg(a.w2_exp_scale + exp_id) : 1.f;
+    int n_blocks = a.inter >> 6;
+    const uint8_t* rc = a.w2_codes + ((int64_t)exp_id * a.hidden + row) * n_blocks * 32;
+    const uint8_t* rp = a.w2_params + ((int64_t)exp_id * a.hidden + row) * n_blocks * 4;
+
+    int n_sub16 = a.inter >> 4;
+    int k4 = a.inter >> 2;
+    const int32_t* mq4 = (const int32_t*)a.mid_q8 + (int64_t)pid * k4;
+    const float2* mds = a.mid_ds + (int64_t)pid * n_sub16;
+
+    auto pack4 = [](uint32_t nibs) -> uint32_t {
+        uint32_t p = (nibs & 0x000F000Fu) | ((nibs >> 4) & 0x00F000F0u);
+        return (p & 0xFFu) | ((p >> 8) & 0xFF00u);
+    };
+
+    float acc = 0.f;
+    for (int b32 = glane; b32 < n_b32; b32 += grp_lanes) {
+        int s0 = b32 * 2;
+        int blk = b32 >> 1;
+        int half32 = b32 & 1;
+        const uint8_t* pp = rp + (int64_t)blk * 4 + half32 * 2;
+        uint4 raw = __ldg((const uint4*)(rc + (int64_t)blk * 32 + half32 * 16));
+        const int32_t* xm = mq4 + s0 * 4;
+
+        float d0 = qsc_ue4m3_half(pp[0]) * exp_sc * mds[s0].x;
+        uint32_t w0 = lf_unpack_e2m1x4_to_s8x4(pack4(raw.x & 0x0F0F0F0Fu));
+        uint32_t w1 = lf_unpack_e2m1x4_to_s8x4(pack4(raw.y & 0x0F0F0F0Fu));
+        uint32_t w2 = lf_unpack_e2m1x4_to_s8x4(pack4((raw.x >> 4) & 0x0F0F0F0Fu));
+        uint32_t w3 = lf_unpack_e2m1x4_to_s8x4(pack4((raw.y >> 4) & 0x0F0F0F0Fu));
+        int id0 = __dp4a((int)w0, xm[0], __dp4a((int)w1, xm[1], __dp4a((int)w2, xm[2], __dp4a((int)w3, xm[3], 0))));
+
+        float d1 = qsc_ue4m3_half(pp[1]) * exp_sc * mds[s0 + 1].x;
+        w0 = lf_unpack_e2m1x4_to_s8x4(pack4(raw.z & 0x0F0F0F0Fu));
+        w1 = lf_unpack_e2m1x4_to_s8x4(pack4(raw.w & 0x0F0F0F0Fu));
+        w2 = lf_unpack_e2m1x4_to_s8x4(pack4((raw.z >> 4) & 0x0F0F0F0Fu));
+        w3 = lf_unpack_e2m1x4_to_s8x4(pack4((raw.w >> 4) & 0x0F0F0F0Fu));
+        int id1 = __dp4a((int)w0, xm[4], __dp4a((int)w1, xm[5], __dp4a((int)w2, xm[6], __dp4a((int)w3, xm[7], 0))));
+
+        acc = fmaf(d0, (float)id0, fmaf(d1, (float)id1, acc));
+    }
+    float sum = qsc_subwarp_sum(acc, grp_lanes);
+    if (glane == 0) a.partials[(int64_t)pid * a.hidden + row] = rw * sum;
+}
+
 template <int FMT, int MAX_P>
 LF_DEV void qsc_moe_w13_act_dp4a_impl(const QscMoeArgs& a) {
     __shared__ int32_t s_off[513];
