@@ -80,11 +80,12 @@ float e2m1_f(uint nib) {
     return float(((nib & 8u) != 0u) ? -iv : iv);
 }
 float ue4m3_half(uint u) {
-    if (u == 0u || u == 0x7Fu) { return 0.0; }
     uint e = (u >> 3u) & 15u;
     uint m = u & 7u;
-    if (e == 0u) { return float(m) * (1.0 / 1024.0); }
-    return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+    float sub = float(m) * (1.0 / 1024.0);
+    float norm = uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+    float val = (e == 0u) ? sub : norm;
+    return (u == 0x7Fu) ? 0.0 : val;
 }
 
 void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {

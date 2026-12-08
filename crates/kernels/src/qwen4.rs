@@ -388,7 +388,13 @@ pub fn pipe_q4_mm_acc(
     let use_w32 = gpu.coopmat.f16_m == 16;
     if use_w32 {
         // On RDNA 3 / 3.5 Wave32, keep RM*CN <= 8 (<=64 VGPRs -> zero scratch spill, 4+ waves/SIMD!).
-        let wg_w32 = if bm >= 128 && bn >= 128 { 256u32 } else { wg.max(128) };
+        let wg_w32 = if bm >= 128 && bn >= 256 {
+            512u32
+        } else if bm >= 128 && bn >= 128 {
+            256u32
+        } else {
+            wg.max(128)
+        };
         let n_sg = wg_w32 / 32;
         let m16 = (bm / 16).max(1);
         let n16 = (bn / 16).max(1);

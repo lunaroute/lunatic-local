@@ -891,8 +891,6 @@ impl FlintGpu {
                       bn_lg: u32,
                       bar: bool|
          -> Result<()> {
-            let bn = if is_rdna3 { bn.min(128) } else { bn };
-            let bn_lg = if is_rdna3 { bn_lg.min(128) } else { bn_lg };
             let fmt = w.mm_fmt()?;
             let ws_buf = &keep[w.i_ws];
             // Use 2x-throughput hardware FP16 accumulators on NVFP4 (prescaled w_scale*32) and F16!
