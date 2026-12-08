@@ -11,6 +11,109 @@ use std::sync::{Arc, Mutex};
 use tokenizer::Tokenizer;
 
 pub mod http;
+pub mod qwen4_chat;
+
+#[cfg(feature = "cuda")]
+pub enum CudaGraph {
+    Inkling(cuda::InklingCuda),
+    Qwen4(Box<cuda::Qwen4Cuda>),
+}
+
+#[cfg(feature = "cuda")]
+impl CudaGraph {
+    pub fn reset(&mut self) -> Result<()> {
+        match self {
+            Self::Inkling(r) => r.reset(),
+            Self::Qwen4(r) => r.reset(),
+        }
+    }
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        match self {
+            Self::Inkling(r) => r.reset_seq_slot(slot),
+            Self::Qwen4(r) => r.reset_seq_slot(slot),
+        }
+    }
+    pub fn has_draft(&self) -> bool {
+        match self {
+            Self::Inkling(r) => r.has_mtp(),
+            Self::Qwen4(r) => r.has_draft(),
+        }
+    }
+    pub fn kv_fp8(&self) -> bool {
+        match self {
+            Self::Inkling(r) => r.kv_fp8(),
+            Self::Qwen4(r) => r.kv_fp8(),
+        }
+    }
+    pub fn is_inkling(&self) -> bool {
+        matches!(self, Self::Inkling(_))
+    }
+    pub fn is_qwen4(&self) -> bool {
+        matches!(self, Self::Qwen4(_))
+    }
+    pub fn num_slots(&self) -> usize {
+        match self {
+            Self::Inkling(r) => r.num_slots(),
+            Self::Qwen4(r) => r.num_slots(),
+        }
+    }
+    pub fn slot_ctx_cap(&self) -> usize {
+        match self {
+            Self::Inkling(r) => r.slot_ctx_cap(),
+            Self::Qwen4(r) => r.slot_ctx_cap(),
+        }
+    }
+    pub fn generate_stream(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&cuda::CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<cuda::CudaSpecStats> {
+        match self {
+            Self::Inkling(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
+            Self::Qwen4(r) => r.generate_stream(ids, max_new, sample, sink),
+        }
+    }
+    pub fn prefill_ragged_slots(
+        &mut self,
+        reqs: &[(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)],
+    ) -> Result<Vec<u32>> {
+        match self {
+            Self::Inkling(r) => r.prefill_ragged_slots(reqs),
+            Self::Qwen4(r) => r.prefill_ragged_slots(reqs),
+        }
+    }
+    pub fn step_batched_slots(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+        samples: &[Option<(cuda::CudaSampleCfg, u64)>],
+    ) -> Result<Vec<u32>> {
+        match self {
+            Self::Inkling(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
+            Self::Qwen4(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
+        }
+    }
+    pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
+        match self {
+            Self::Inkling(_) => false,
+            Self::Qwen4(r) => r.can_batched_spec(slot_ids, positions),
+        }
+    }
+    pub fn step_batched_spec_slots(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+    ) -> Result<Vec<Vec<u32>>> {
+        match self {
+            Self::Inkling(_) => anyhow::bail!("batched spec not supported for Inkling"),
+            Self::Qwen4(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
+        }
+    }
+}
 
 #[cfg(feature = "vulkan")]
 pub enum ModelGraph {
@@ -27,7 +130,7 @@ pub enum Backend {
         graph: ModelGraph,
     },
     #[cfg(feature = "cuda")]
-    Cuda(cuda::InklingCuda),
+    Cuda(CudaGraph),
 }
 
 pub struct Engine {
@@ -71,11 +174,9 @@ impl Engine {
         if model.is_dir() {
             #[cfg(feature = "cuda")]
             {
-                let _ = draft_path;
                 let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
                 let ctx_usize = ctx as usize;
                 let auto_long = ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
-                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
                 let mut opts = cuda::CudaOpts::fast(n_draft > 0);
                 if bf16 {
                     opts.disable_fp8_weights();
@@ -84,6 +185,23 @@ impl Engine {
                     opts.kv_fp8 = false;
                     opts.fp8_prefill_attn_auto = false;
                 }
+                if cuda::qwen4_config::Qwen4HfConfig::is_qwen4_dir(model) {
+                    let eff_chunk = chunk.unwrap_or(2048);
+                    let runner = cuda::Qwen4Cuda::open(model, draft_path, ctx_usize, eff_chunk, opts)?;
+                    let extra_stops = tok.extra_stops().to_vec();
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("qwen4-35b-a3b")
+                        .to_string();
+                    return Ok(Self {
+                        backend: Backend::Cuda(CudaGraph::Qwen4(Box::new(runner))),
+                        tok,
+                        model_name,
+                        extra_stops,
+                    });
+                }
+                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
                 let runner = cuda::InklingCuda::open_with_cuda_opts(model, ctx_usize, eff_chunk, opts)?;
                 let mut extra_stops = Vec::new();
                 if let Ok(v) = tok.encode("<|end_message|>") {
@@ -97,7 +215,7 @@ impl Engine {
                     .unwrap_or("inkling-2-mini")
                     .to_string();
                 return Ok(Self {
-                    backend: Backend::Cuda(runner),
+                    backend: Backend::Cuda(CudaGraph::Inkling(runner)),
                     tok,
                     model_name,
                     extra_stops,
@@ -173,7 +291,7 @@ impl Engine {
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
-            Backend::Cuda(r) => r.has_mtp(),
+            Backend::Cuda(r) => r.has_draft(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -195,7 +313,18 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Inkling(_, _)),
             #[cfg(feature = "cuda")]
-            Backend::Cuda(_) => true,
+            Backend::Cuda(r) => r.is_inkling(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn is_qwen4(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { .. } => self.tok.is_qwen4(),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(r) => r.is_qwen4(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -217,6 +346,8 @@ impl Engine {
     ) -> String {
         if self.is_inkling() {
             Self::render_chat_inkling_effort(system, messages, reasoning_effort)
+        } else if self.is_qwen4() {
+            qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
         } else {
             Self::render_chat(system, messages)
         }
@@ -604,6 +735,8 @@ pub fn drain_generation_queue(
             let slot_ctx_cap = runner.slot_ctx_cap();
             let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
             let mut active: Vec<CudaSlotState> = Vec::with_capacity(max_slots);
+            let mut spec_cooldown: usize = 0;
+            let mut spec_low_streak: usize = 0;
 
             loop {
                 let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
@@ -692,7 +825,53 @@ pub fn drain_generation_queue(
                 let b_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
                 let b_pos: Vec<usize> = active.iter().map(|s| s.pos).collect();
                 let b_samp: Vec<Option<(cuda::CudaSampleCfg, u64)>> = active.iter().map(|s| s.sample).collect();
+                let all_greedy = b_samp.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
 
+                if all_greedy && spec_cooldown == 0 && runner.can_batched_spec(&b_slots, &b_pos) {
+                    let multi_preds = match runner.step_batched_spec_slots(&b_slots, &b_toks, &b_pos) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("cuda step_batched_spec_slots failed: {e:#}");
+                            break;
+                        }
+                    };
+                    let tot_prod: usize = multi_preds.iter().map(|v| v.len()).sum();
+                    if tot_prod * 10 < multi_preds.len() * 19 {
+                        spec_low_streak += 1;
+                        if spec_low_streak >= 3 {
+                            spec_cooldown = 16;
+                            spec_low_streak = 0;
+                        }
+                    } else {
+                        spec_low_streak = 0;
+                    }
+                    let mut next_active = Vec::with_capacity(active.len());
+                    for (mut st, toks) in active.into_iter().zip(multi_preds) {
+                        let mut done = false;
+                        for tok in toks {
+                            st.pos += 1;
+                            if st.stops.contains(&tok) || st.tx.send(tok).is_err() {
+                                done = true;
+                                break;
+                            }
+                            st.emitted += 1;
+                            st.cur_tok = tok;
+                            if st.emitted >= st.max_new || st.pos + 1 >= slot_ctx_cap {
+                                done = true;
+                                break;
+                            }
+                        }
+                        if done {
+                            free_slots.push(st.slot);
+                        } else {
+                            next_active.push(st);
+                        }
+                    }
+                    active = next_active;
+                    continue;
+                }
+
+                spec_cooldown = spec_cooldown.saturating_sub(1);
                 let preds = match runner.step_batched_slots(&b_slots, &b_toks, &b_pos, &b_samp) {
                     Ok(p) => p,
                     Err(e) => {

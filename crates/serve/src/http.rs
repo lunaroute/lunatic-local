@@ -71,6 +71,7 @@ struct SrvCtx {
     tok: Arc<tokenizer::Tokenizer>,
     model_name: String,
     is_inkling: bool,
+    is_qwen4: bool,
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
     queue: Mutex<VecDeque<QueuedGenReq>>,
@@ -79,15 +80,22 @@ struct SrvCtx {
 
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
-        let (tok, model_name, is_inkling, extra_stops) = {
+        let (tok, model_name, is_inkling, is_qwen4, extra_stops) = {
             let eng = engine.lock().unwrap();
-            (eng.tok.clone(), eng.model_name.clone(), eng.is_inkling(), eng.extra_stops.clone())
+            (
+                eng.tok.clone(),
+                eng.model_name.clone(),
+                eng.is_inkling(),
+                eng.is_qwen4(),
+                eng.extra_stops.clone(),
+            )
         };
         Arc::new(Self {
             engine,
             tok,
             model_name,
             is_inkling,
+            is_qwen4,
             extra_stops,
             default_effort,
             queue: Mutex::new(VecDeque::new()),
@@ -178,14 +186,15 @@ fn parse_messages(v: &Value) -> Vec<(String, String)> {
 fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
     let temp = v.get("temperature").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
     if temp <= 0.0 {
-        return None; // greedy MTP, the fast path
+        return None; // greedy speculative fast path
     }
     let top_p = v.get("top_p").and_then(|t| t.as_f64()).unwrap_or(1.0) as f32;
+    let top_k = v.get("top_k").and_then(|t| t.as_u64()).unwrap_or(40) as u32;
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(1);
-    Some((model::sample::SampleCfg { temp, top_k: 40, top_p }, seed))
+    Some((model::sample::SampleCfg { temp, top_k, top_p }, seed))
 }
 
 struct Job {
@@ -193,37 +202,84 @@ struct Job {
     prompt_tokens: usize,
     tok: Arc<tokenizer::Tokenizer>,
     model: String,
+    is_qwen4: bool,
+    qwen4_thinking_open: bool,
 }
 
 /// Enqueue generation without touching the GPU mutex; spawn scheduler worker if idle.
-fn start(ctx: Arc<SrvCtx>, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
+fn start_with_raw(
+    ctx: Arc<SrvCtx>,
+    req: GenReq,
+    raw_body: Option<&Value>,
+) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let eff = req.reasoning_effort.as_deref().or(ctx.default_effort.as_deref());
-    let prompt = if ctx.is_inkling {
-        crate::Engine::render_chat_inkling_effort(
-            req.system.as_deref(),
-            &req.messages,
+    let (ids, stops, qwen4_thinking_open) = if ctx.is_qwen4 {
+        let enable_thinking = raw_body
+            .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
+            .and_then(|b| b.as_bool());
+        let rich = if let Some(v) = raw_body {
+            crate::qwen4_chat::parse_rich_messages(req.system.as_deref(), &v["messages"])
+        } else {
+            let mut r = Vec::new();
+            if let Some(sys) = &req.system {
+                r.push(crate::qwen4_chat::Qwen4Message {
+                    role: "system".to_string(),
+                    content: vec![crate::qwen4_chat::Qwen4ContentPart::Text(sys.clone())],
+                    ..Default::default()
+                });
+            }
+            for (role, content) in &req.messages {
+                r.push(crate::qwen4_chat::Qwen4Message {
+                    role: role.clone(),
+                    content: vec![crate::qwen4_chat::Qwen4ContentPart::Text(content.clone())],
+                    ..Default::default()
+                });
+            }
+            r
+        };
+        let tools = raw_body.and_then(|v| v.get("tools"));
+        let (ids, norm_eff) = crate::qwen4_chat::render_qwen4_tokens(
+            &ctx.tok,
+            &rich,
+            tools,
+            enable_thinking,
             eff,
         )
+        .unwrap_or_else(|_| (Vec::new(), "high"));
+        let mut stops = vec![ctx.tok.eos()];
+        stops.extend_from_slice(&ctx.extra_stops);
+        (ids, stops, norm_eff != "off")
     } else {
-        crate::Engine::render_chat(req.system.as_deref(), &req.messages)
+        let prompt = if ctx.is_inkling {
+            crate::Engine::render_chat_inkling_effort(
+                req.system.as_deref(),
+                &req.messages,
+                eff,
+            )
+        } else {
+            crate::Engine::render_chat(req.system.as_deref(), &req.messages)
+        };
+        let ids = ctx.tok.encode(&prompt).unwrap_or_default();
+        let thinking = !matches!(
+            eff.map(str::trim),
+            None | Some("none") | Some("0") | Some("0.0")
+        );
+        let mut stops = vec![ctx.tok.eos()];
+        if !thinking {
+            stops.extend_from_slice(&ctx.extra_stops);
+        }
+        (ids, stops, false)
     };
-    let ids = ctx.tok.encode(&prompt).unwrap_or_default();
     let prompt_tokens = ids.len();
     let max_new = req.max_new;
-    let thinking = !matches!(
-        eff.map(str::trim),
-        None | Some("none") | Some("0") | Some("0.0")
-    );
-    let mut stops = vec![ctx.tok.eos()];
-    if !thinking {
-        stops.extend_from_slice(&ctx.extra_stops);
-    }
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
     let job = Arc::new(Job {
         max_new,
         prompt_tokens,
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
+        is_qwen4: ctx.is_qwen4,
+        qwen4_thinking_open,
     });
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
         ids,
@@ -349,7 +405,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         .and_then(|o| o.get("include_usage"))
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let (job, mut rx) = start(ctx, req);
+    let (job, mut rx) = start_with_raw(ctx, req, Some(&v));
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -366,8 +422,47 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         while let Some(t) = rx.recv().await {
             ids.push(t);
         }
-        let text = job.tok.decode(&ids).unwrap_or_default();
         let finish = if ids.len() >= job.max_new { "length" } else { "stop" };
+        if job.is_qwen4 {
+            let parsed = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+            let mut msg = json!({"role": "assistant", "content": parsed.content});
+            if let Some(rc) = parsed.reasoning_content {
+                if !rc.is_empty() {
+                    msg["reasoning_content"] = Value::String(rc);
+                }
+            }
+            let fin = if !parsed.tool_calls.is_empty() {
+                let tcs: Vec<Value> = parsed
+                    .tool_calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (name, args))| {
+                        json!({
+                            "id": format!("call_{}_{}", rand_id(), idx),
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": Value::Object(args).to_string()
+                            }
+                        })
+                    })
+                    .collect();
+                msg["tool_calls"] = Value::Array(tcs);
+                "tool_calls"
+            } else {
+                finish
+            };
+            return Ok(full_json(json!({
+                "id": id,
+                "object": "chat.completion",
+                "created": unix_now(),
+                "model": model,
+                "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
+                "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": ids.len(),
+                          "total_tokens": job.prompt_tokens + ids.len()}
+            })));
+        }
+        let text = job.tok.decode(&ids).unwrap_or_default();
         Ok(full_json(json!({
             "id": id,
             "object": "chat.completion",
@@ -435,7 +530,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
     }
     let stream = req.stream;
-    let (job, mut rx) = start(ctx, req);
+    let (job, mut rx) = start_with_raw(ctx, req, Some(&v));
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
     if stream {

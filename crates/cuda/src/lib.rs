@@ -3,6 +3,7 @@
 include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 
 pub mod config;
+pub mod qwen4_config;
 pub mod safetensors;
 pub mod toy_ckpt;
 
@@ -11,11 +12,19 @@ pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod params;
 #[cfg(feature = "cuda")]
+pub mod qwen4_dflash2;
+#[cfg(feature = "cuda")]
+pub mod qwen4_runner;
+#[cfg(feature = "cuda")]
+pub mod qwen4_weights;
+#[cfg(feature = "cuda")]
 pub mod runner;
 #[cfg(feature = "cuda")]
 pub mod runtime;
 #[cfg(feature = "cuda")]
 pub mod weights;
 
+#[cfg(feature = "cuda")]
+pub use qwen4_runner::Qwen4Cuda;
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};

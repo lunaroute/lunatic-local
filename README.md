@@ -41,16 +41,19 @@ kernels, native speculative decoding, and zero-bloat serving.
 - **Multi-slot continuous batching (`--slots N`) across CUDA & Vulkan:**
   - **CUDA Blackwell (`--slots 2..64`):** Uniform `MultiSlotPool` with FP8 E4M3 ring SWA + global KV
     caches, ragged multi-prompt Tensor-Core prefill, sub-millisecond `DtoD` duplicate-prefix slot cloning,
-    bucketed `B ∈ {2, 4, 8, 16, 32, 64}` CUDA Graphs, and on-GPU `ink2_sample_rows_f32` stochastic
-    nucleus sampling (`1,692–1,835 tok/s` @ `temp=1.0, top_p=0.95` and `2,473–2,490 tok/s` greedy across
-    64 concurrent requests on a single RTX 5090, while preserving the `c = 1` DSpark fast path).
+    bucketed `B ∈ {2, 4, 8, 16, 32, 64}` CUDA Graphs, on-GPU `ink2_sample_rows_f32` stochastic nucleus
+    sampling, and **dual-graphed Batched Speculative DFlash2 + `SuffixHashTable`** for **Qwen4-35B-A3B**
+    (**`6,511.0 tok/s`** lossless JSON / **`4,094.6 tok/s`** code / **`2,836.2 tok/s`** prose across 64
+    concurrent SSE streams on a single RTX 5090, plus **`1,092–1,130 tok/s`** `c = 1` structured decode
+    and **64K NIAH PASS** at `12,133 tok/s` prefill — see
+    [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md)).
   - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
     up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
 - **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/models`
   and Anthropic `/v1/messages` with SSE streaming (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
   (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
-  detection (`inkling2_loop`, `qwen35`).
+  detection (`qwen4`, `inkling2_loop`, `qwen35`).
 - **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
   fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
 

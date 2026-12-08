@@ -576,6 +576,11 @@ impl<'a> LinearWeightRef<'a> {
                     softcap,
                     unpadded_n,
                 };
+                let ctas_128 = (n as u32).div_ceil(128) * (m as u32).div_ceil(128);
+                if ctas_128 < 128 && !crate::runner::env_flag("INK_NO_TC64") {
+                    let grid = [(n as u32).div_ceil(64), (m as u32).div_ceil(64), 1];
+                    return unsafe { kernels.launch("ink2_fp8_tc_gemm_64x64", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut tc) };
+                }
                 let grid = [(n as u32).div_ceil(128), (m as u32).div_ceil(128), 1];
                 return unsafe { kernels.launch("ink2_fp8_tc_gemm_128x128", &LaunchConfig::new(grid, [256, 1, 1], stream), &mut tc) };
             }
@@ -744,6 +749,59 @@ impl<'a> LinearWeightRef<'a> {
                 Self::launch_w8a16(codes_ptr, scales_ptr, true, kernels, stream, x_ptr, out_ptr, m, n, k, 1, 0.0, 0, mxfp8_scratch)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f32_splitk_ex(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        split_k: u32,
+        mxfp8_scratch: Option<(u64, u64)>,
+    ) -> Result<bool> {
+        if split_k <= 1 || m <= 16 || (k & 63) != 0 {
+            return Ok(false);
+        }
+        let Some((xq_ptr, xs_ptr)) = mxfp8_scratch else {
+            return Ok(false);
+        };
+        let (codes_ptr, scales_ptr, w_flag) = match *self {
+            Self::Fp8 { codes_ptr, scales_ptr, .. } => (codes_ptr, scales_ptr, 0i32),
+            Self::Mxfp8 { codes_ptr, scales_ptr, .. } => (codes_ptr, scales_ptr, 16i32),
+            Self::Bf16 { .. } => return Ok(false),
+        };
+        let mut qx = Ink2MoeMxfp8Args {
+            x: x_ptr,
+            x_q: xq_ptr,
+            x_scale: xs_ptr,
+            tokens: m as i32,
+            hidden: k as i32,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch("ink2_mxfp8_quant_x", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], stream), &mut qx)?;
+        }
+        let mut tc = Ink2Fp8TcGemmArgs {
+            x_q: xq_ptr,
+            x_scale: xs_ptr,
+            w_codes: codes_ptr,
+            w_scales: scales_ptr,
+            out: out_ptr,
+            m: m as i32,
+            n: n as i32,
+            k: k as i32,
+            mode: 1 | w_flag,
+            softcap: 0.0,
+            unpadded_n: 0,
+        };
+        let grid = [(n as u32).div_ceil(64), (m as u32).div_ceil(64), split_k];
+        unsafe { kernels.launch("ink2_fp8_tc_gemm_64x64", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut tc)? };
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
