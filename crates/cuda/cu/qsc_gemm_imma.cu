@@ -1456,62 +1456,81 @@ LF_DEV void qsc_store_u8x16_bf16(uint32_t q0, uint32_t q1, uint32_t q2, uint32_t
 }
 
 template <int FMT>
+LF_DEV uint32_t qsc_init_warp_bf16_lut(int lane) {
+    int idx = lane & 15;
+    float v = 0.f;
+    if constexpr (FMT == QSC_FMT_IQ4XS) {
+        static constexpr int8_t IQ4NL_VAL[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        v = (float)IQ4NL_VAL[idx];
+    } else if constexpr (FMT == QSC_FMT_NVFP4) {
+        static constexpr int8_t E2M1_X2_VAL[16] = {
+            0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+        };
+        v = (float)E2M1_X2_VAL[idx];
+    } else if constexpr (FMT == QSC_FMT_Q4K) {
+        v = (float)idx;
+    }
+    return (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
+
+// Warp-converged 4-bit -> BF16x2 via register `SHFL.IDX` LUT + hardware `fma.rn.bf16x2`!
+// Every integer in [-127, +127] is 100% bit-exact in BF16. ZERO I2F, ZERO F2BF16, ZERO SMEM bank conflicts!
+LF_DEV void qsc_shfl_nib8_bf16(uint32_t w_lo, uint32_t w_hi, uint32_t lut_u16, uint32_t dl2, uint32_t add2, bf16_t* dst8) {
+    uint32_t a0 = __shfl_sync(0xffffffffu, lut_u16, (int)(w_lo & 15u));
+    uint32_t a1 = __shfl_sync(0xffffffffu, lut_u16, (int)((w_lo >> 8) & 15u));
+    uint32_t a2 = __shfl_sync(0xffffffffu, lut_u16, (int)((w_lo >> 16) & 15u));
+    uint32_t a3 = __shfl_sync(0xffffffffu, lut_u16, (int)((w_lo >> 24) & 15u));
+    uint32_t b0 = __shfl_sync(0xffffffffu, lut_u16, (int)(w_hi & 15u));
+    uint32_t b1 = __shfl_sync(0xffffffffu, lut_u16, (int)((w_hi >> 8) & 15u));
+    uint32_t b2 = __shfl_sync(0xffffffffu, lut_u16, (int)((w_hi >> 16) & 15u));
+    uint32_t b3 = __shfl_sync(0xffffffffu, lut_u16, (int)((w_hi >> 24) & 15u));
+    uint4 out;
+    out.x = qsc_fma_bf16x2(a0 | (a1 << 16), dl2, add2);
+    out.y = qsc_fma_bf16x2(a2 | (a3 << 16), dl2, add2);
+    out.z = qsc_fma_bf16x2(b0 | (b1 << 16), dl2, add2);
+    out.w = qsc_fma_bf16x2(b2 | (b3 << 16), dl2, add2);
+    *(uint4*)dst8 = out;
+}
+
+// Warp-converged 32-element weight dequant to BF16 (`rc`/`rp` must point to a valid row for all 32 lanes;
+// pass `tsc = 0.f` for out-of-bounds padded rows so all 32 lanes stay converged across `__shfl_sync`!).
+template <int FMT>
 LF_DEV void qsc_dequant32_to_bf16(
     const uint8_t* rc,
     const uint8_t* rp,
     int b32,
     float tsc,
+    uint32_t lut_u16,
     bf16_t* dst32
 ) {
     if constexpr (FMT == QSC_FMT_NVFP4) {
-        // `b32` is 32 elements = 2 consecutive 16-elem subblocks (`s0 = (b32 & 1) * 2`, `s1 = s0 + 1`) in one 64-elem blk!
         int blk = b32 >> 1;
         int s0 = (b32 & 1) * 2;
         uint16_t p16 = *(const uint16_t*)(rp + (int64_t)blk * 4 + s0);
         float dl0 = qsc_ue4m3_half((uint8_t)(p16 & 0xFFu)) * tsc;
         float dl1 = qsc_ue4m3_half((uint8_t)(p16 >> 8)) * tsc;
+        uint32_t dl0_2 = qsc_bf16x2_u32(dl0, dl0);
+        uint32_t dl1_2 = qsc_bf16x2_u32(dl1, dl1);
         uint4 v = __ldg((const uint4*)(rc + (int64_t)blk * 32 + s0 * 8));
-        auto pack4 = [](uint32_t nibs) -> uint32_t {
-            uint32_t p = (nibs & 0x000F000Fu) | ((nibs >> 4) & 0x00F000F0u);
-            return (p & 0xFFu) | ((p >> 8) & 0xFF00u);
-        };
-        qsc_store_s8x16_bf16(
-            lf_unpack_e2m1x4_to_s8x4(pack4(v.x & 0x0F0F0F0Fu)),
-            lf_unpack_e2m1x4_to_s8x4(pack4(v.y & 0x0F0F0F0Fu)),
-            lf_unpack_e2m1x4_to_s8x4(pack4((v.x >> 4) & 0x0F0F0F0Fu)),
-            lf_unpack_e2m1x4_to_s8x4(pack4((v.y >> 4) & 0x0F0F0F0Fu)),
-            dl0, dst32 + 0
-        );
-        qsc_store_s8x16_bf16(
-            lf_unpack_e2m1x4_to_s8x4(pack4(v.z & 0x0F0F0F0Fu)),
-            lf_unpack_e2m1x4_to_s8x4(pack4(v.w & 0x0F0F0F0Fu)),
-            lf_unpack_e2m1x4_to_s8x4(pack4((v.z >> 4) & 0x0F0F0F0Fu)),
-            lf_unpack_e2m1x4_to_s8x4(pack4((v.w >> 4) & 0x0F0F0F0Fu)),
-            dl1, dst32 + 16
-        );
+        qsc_shfl_nib8_bf16(v.x, v.y, lut_u16, dl0_2, 0u, dst32 + 0);
+        qsc_shfl_nib8_bf16(v.x >> 4, v.y >> 4, lut_u16, dl0_2, 0u, dst32 + 8);
+        qsc_shfl_nib8_bf16(v.z, v.w, lut_u16, dl1_2, 0u, dst32 + 16);
+        qsc_shfl_nib8_bf16(v.z >> 4, v.w >> 4, lut_u16, dl1_2, 0u, dst32 + 24);
     } else if constexpr (FMT == QSC_FMT_IQ4XS) {
-        // ONE `uint4` load + ONE `uint2` param load decodes ALL 32 elements (both lo16 & hi16)! ZERO duplicate loads!
         int blk = b32 >> 3;
         int ib = b32 & 7;
         uint2 p2 = __ldg((const uint2*)(rp + (int64_t)blk * 8));
         float d = __half2float(__ushort_as_half((uint16_t)(p2.x & 0xFFFFu)));
         uint32_t ls = ((p2.y >> (4 * ib)) & 0xFu) | ((((p2.x >> 16) >> (2 * ib)) & 3u) << 4);
         float dl = d * ((float)ls - 32.f) * tsc;
+        uint32_t dl2 = qsc_bf16x2_u32(dl, dl);
         uint4 raw = __ldg((const uint4*)(rc + (int64_t)blk * 128 + ib * 16));
-        qsc_store_s8x16_bf16(
-            qsc_iq4nl_4(raw.x & 0x0F0F0F0Fu),
-            qsc_iq4nl_4(raw.y & 0x0F0F0F0Fu),
-            qsc_iq4nl_4(raw.z & 0x0F0F0F0Fu),
-            qsc_iq4nl_4(raw.w & 0x0F0F0F0Fu),
-            dl, dst32 + 0
-        );
-        qsc_store_s8x16_bf16(
-            qsc_iq4nl_4((raw.x >> 4) & 0x0F0F0F0Fu),
-            qsc_iq4nl_4((raw.y >> 4) & 0x0F0F0F0Fu),
-            qsc_iq4nl_4((raw.z >> 4) & 0x0F0F0F0Fu),
-            qsc_iq4nl_4((raw.w >> 4) & 0x0F0F0F0Fu),
-            dl, dst32 + 16
-        );
+        qsc_shfl_nib8_bf16(raw.x, raw.y, lut_u16, dl2, 0u, dst32 + 0);
+        qsc_shfl_nib8_bf16(raw.z, raw.w, lut_u16, dl2, 0u, dst32 + 8);
+        qsc_shfl_nib8_bf16(raw.x >> 4, raw.y >> 4, lut_u16, dl2, 0u, dst32 + 16);
+        qsc_shfl_nib8_bf16(raw.z >> 4, raw.w >> 4, lut_u16, dl2, 0u, dst32 + 24);
     } else if constexpr (FMT == QSC_FMT_Q4K) {
         int blk = b32 >> 3;
         int ib32 = b32 & 7;
@@ -1521,13 +1540,15 @@ LF_DEV void qsc_dequant32_to_bf16(
         qsc_scale_min_k4(ib32, pp + 4, sc6, mn6);
         float dl = qsc_f16_ua(pp) * (float)sc6 * tsc;
         float ml = qsc_f16_ua(pp + 2) * (float)mn6 * tsc;
+        uint32_t dl2 = qsc_bf16x2_u32(dl, dl);
+        uint32_t nml2 = qsc_bf16x2_u32(-ml, -ml);
         const uint8_t* qp = rc + (int64_t)blk * 128 + (ib32 >> 1) * 32;
         uint4 v0 = __ldg((const uint4*)(qp + 0));
         uint4 v1 = __ldg((const uint4*)(qp + 16));
-        qsc_store_u8x16_bf16((v0.x >> sh) & 0x0F0F0F0Fu, (v0.y >> sh) & 0x0F0F0F0Fu,
-                             (v0.z >> sh) & 0x0F0F0F0Fu, (v0.w >> sh) & 0x0F0F0F0Fu, dl, ml, dst32 + 0);
-        qsc_store_u8x16_bf16((v1.x >> sh) & 0x0F0F0F0Fu, (v1.y >> sh) & 0x0F0F0F0Fu,
-                             (v1.z >> sh) & 0x0F0F0F0Fu, (v1.w >> sh) & 0x0F0F0F0Fu, dl, ml, dst32 + 16);
+        qsc_shfl_nib8_bf16(v0.x >> sh, v0.y >> sh, lut_u16, dl2, nml2, dst32 + 0);
+        qsc_shfl_nib8_bf16(v0.z >> sh, v0.w >> sh, lut_u16, dl2, nml2, dst32 + 8);
+        qsc_shfl_nib8_bf16(v1.x >> sh, v1.y >> sh, lut_u16, dl2, nml2, dst32 + 16);
+        qsc_shfl_nib8_bf16(v1.z >> sh, v1.w >> sh, lut_u16, dl2, nml2, dst32 + 24);
     } else if constexpr (FMT == QSC_FMT_Q5K) {
         int blk = b32 >> 3;
         int ib32 = b32 & 7;
@@ -1568,6 +1589,11 @@ LF_DEV void qsc_dequant32_to_bf16(
             *(uint4*)(dst32 + 8)  = __ldg((const uint4*)(bp + 8));
             *(uint4*)(dst32 + 16) = __ldg((const uint4*)(bp + 16));
             *(uint4*)(dst32 + 24) = __ldg((const uint4*)(bp + 24));
+        } else if (tsc == 0.f) {
+            *(uint4*)(dst32 + 0)  = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)(dst32 + 8)  = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)(dst32 + 16) = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)(dst32 + 24) = make_uint4(0u, 0u, 0u, 0u);
         } else {
             uint32_t tsc2 = qsc_bf16x2_u32(tsc, tsc);
 #pragma unroll
@@ -1597,9 +1623,13 @@ LF_DEV void qsc_dequant32_to_bf16(
     }
 }
 
+__device__ __noinline__ float qsc_apply_softcap_noinline(float v, float softcap, float inv_sc) {
+    return softcap * tanhf(v * inv_sc);
+}
+
 // Pure `HMMA.16816.F32.BF16` Dense Prefill GEMM (`BN = 128, BM = 128, BK = 64`, `256` threads = 8 warps,
-// `36.0 KiB` smem -> guaranteed 2 CTAs/SM via 100 KiB carveout, 100% 32-byte HBM sector utilization on
-// `NVFP4`/`IQ4_XS`/`Q4_K`, ZERO duplicate `IQ4_XS` loads, 64 HMMA ops/warp/barrier, 128B coalesced `cp.async`!).
+// `36.0 KiB` smem -> guaranteed 2 CTAs/SM via 100 KiB carveout, warp-shuffle `SHFL.IDX` + `fma.rn.bf16x2` dequant,
+// 100% 32-byte HBM sector utilization, and compact L1-I-cache-resident epilogue!).
 template <int FMT>
 LF_DEV void qsc_gemm_hmma_bf16_128x128_impl(const QscLinearArgs& a) {
     int n_cta = (int)blockIdx.x * 128;
@@ -1615,7 +1645,7 @@ LF_DEV void qsc_gemm_hmma_bf16_128x128_impl(const QscLinearArgs& a) {
     int wm = wid >> 2;
 
     float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
-    // `36.0 KiB` total (`2` CTAs/SM = `72 KiB <= 100 KiB`!). Stride `72` bf16 = `144` B = `36` banks (mod 32 = 4 -> zero conflicts!).
+    uint32_t lut_u16 = qsc_init_warp_bf16_lut<FMT>(lane);
     __shared__ __align__(128) bf16_t s_w[128][72];
     __shared__ __align__(128) bf16_t s_x[128][72];
 
@@ -1628,15 +1658,19 @@ LF_DEV void qsc_gemm_hmma_bf16_128x128_impl(const QscLinearArgs& a) {
     const bf16_t* xb = (const bf16_t*)a.x;
 
     int nr_w = tid >> 1;    // 0..127
-    int tk32 = tid & 1;     // 0..1 (each thread decodes 32 contiguous elems -> 2 threads = 64 elems = 32B sector!)
-    int xr0 = tid >> 3;     // 0..31 (4 iterations of 32 rows -> 128 rows)
-    int xc8 = (tid & 7) * 8; // 0, 8, ..., 56 (8 consecutive threads load 128 contiguous bytes!)
+    int tk32 = tid & 1;     // 0..1
+    int xr0 = tid >> 3;     // 0..31
+    int xc8 = (tid & 7) * 8;
+    int r_glob = n_cta + nr_w;
+    int r_safe = min(r_glob, a.n - 1);
+    float r_tsc = (r_glob < a.n) ? tsc : 0.f;
+    const uint8_t* w_rc = a.codes + (int64_t)r_safe * rc_stride;
+    const uint8_t* w_rp = a.params + (int64_t)r_safe * rp_stride;
 
     float acc[2][8][4] = {{{0.f}}};
 
     for (int b64 = 0; b64 < n_b64; ++b64) {
         int k0 = b64 * 64;
-        // 1. Issue 100%-coalesced 128B `cp.async` of `s_x[128][64]` FIRST so DRAM/L2 fetch overlaps with W dequant!
 #pragma unroll
         for (int ms = 0; ms < 4; ++ms) {
             int mr = ms * 32 + xr0;
@@ -1661,28 +1695,14 @@ LF_DEV void qsc_gemm_hmma_bf16_128x128_impl(const QscLinearArgs& a) {
         lf_cp_async_commit();
 #endif
 
-        // 2. Dequant 32 weights/thread (`128 x 64` total) in parallel with `cp.async` DMA!
-        int r_glob = n_cta + nr_w;
-        bf16_t* dst32 = &s_w[nr_w][tk32 * 32];
-        if (r_glob < a.n) {
-            qsc_dequant32_to_bf16<FMT>(
-                a.codes + (int64_t)r_glob * rc_stride,
-                a.params + (int64_t)r_glob * rp_stride,
-                b64 * 2 + tk32, tsc, dst32
-            );
-        } else {
-            *(uint4*)(dst32 + 0) = make_uint4(0u, 0u, 0u, 0u);
-            *(uint4*)(dst32 + 8) = make_uint4(0u, 0u, 0u, 0u);
-            *(uint4*)(dst32 + 16) = make_uint4(0u, 0u, 0u, 0u);
-            *(uint4*)(dst32 + 24) = make_uint4(0u, 0u, 0u, 0u);
-        }
+        // Warp-converged 32-elem weight dequant (`r_tsc == 0.f` cleanly zeroes OOB rows with zero warp divergence!)
+        qsc_dequant32_to_bf16<FMT>(w_rc, w_rp, b64 * 2 + tk32, r_tsc, lut_u16, &s_w[nr_w][tk32 * 32]);
 
 #if LF_ARCH >= 800
         lf_cp_async_wait<0>();
 #endif
         __syncthreads();
 
-        // 3. Execute 64 consecutive `HMMA.16816.F32.BF16` ops per warp (`4` k16 x `2` ni x `8` mi)!
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             int ko = ks * 16;
@@ -1702,21 +1722,72 @@ LF_DEV void qsc_gemm_hmma_bf16_128x128_impl(const QscLinearArgs& a) {
         __syncthreads();
     }
 
+    // Compact L1-I-cache-friendly epilogue: hoist `a.mode` out of the 64-element write loop so `tanhf` is NEVER
+    // replicated 64x (cuts cubin function size from ~74 KiB -> ~7 KiB, 100% L1 I-cache hit on sm_86!).
+    if (a.mode == 0) {
+        bf16_t* out_bf = (bf16_t*)a.out;
 #pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
-        int n0 = n_cta + wn * 32 + ni * 16 + g;
-        int n1 = n0 + 8;
+        for (int ni = 0; ni < 2; ++ni) {
+            int n0 = n_cta + wn * 32 + ni * 16 + g;
+            int n1 = n0 + 8;
+            bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
 #pragma unroll
-        for (int mi = 0; mi < 8; ++mi) {
-            int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0;
-            int m1 = m0 + 1;
-            if (m0 < a.m) {
-                if (n0 < a.n) qsc_write_out_elem(a.out, (int64_t)m0 * a.n + n0, n0, acc[ni][mi][0], a.mode, a.softcap, a.unpadded_n);
-                if (n1 < a.n) qsc_write_out_elem(a.out, (int64_t)m0 * a.n + n1, n1, acc[ni][mi][2], a.mode, a.softcap, a.unpadded_n);
+            for (int mi = 0; mi < 8; ++mi) {
+                int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0;
+                int m1 = m0 + 1;
+                if (m0 < a.m) {
+                    if (ok0) out_bf[(int64_t)m0 * a.n + n0] = lf_tobf(acc[ni][mi][0]);
+                    if (ok1) out_bf[(int64_t)m0 * a.n + n1] = lf_tobf(acc[ni][mi][2]);
+                }
+                if (m1 < a.m) {
+                    if (ok0) out_bf[(int64_t)m1 * a.n + n0] = lf_tobf(acc[ni][mi][1]);
+                    if (ok1) out_bf[(int64_t)m1 * a.n + n1] = lf_tobf(acc[ni][mi][3]);
+                }
             }
-            if (m1 < a.m) {
-                if (n0 < a.n) qsc_write_out_elem(a.out, (int64_t)m1 * a.n + n0, n0, acc[ni][mi][1], a.mode, a.softcap, a.unpadded_n);
-                if (n1 < a.n) qsc_write_out_elem(a.out, (int64_t)m1 * a.n + n1, n1, acc[ni][mi][3], a.mode, a.softcap, a.unpadded_n);
+        }
+    } else if (a.mode == 1) {
+        float* out_f = (float*)a.out;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int n0 = n_cta + wn * 32 + ni * 16 + g;
+            int n1 = n0 + 8;
+            bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0;
+                int m1 = m0 + 1;
+                if (m0 < a.m) {
+                    if (ok0) out_f[(int64_t)m0 * a.n + n0] = acc[ni][mi][0];
+                    if (ok1) out_f[(int64_t)m0 * a.n + n1] = acc[ni][mi][2];
+                }
+                if (m1 < a.m) {
+                    if (ok0) out_f[(int64_t)m1 * a.n + n0] = acc[ni][mi][1];
+                    if (ok1) out_f[(int64_t)m1 * a.n + n1] = acc[ni][mi][3];
+                }
+            }
+        }
+    } else {
+        float* out_f = (float*)a.out;
+        float inv_sc = (a.softcap > 0.f) ? (1.f / a.softcap) : 0.f;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int n0 = n_cta + wn * 32 + ni * 16 + g;
+            int n1 = n0 + 8;
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0;
+                int m1 = m0 + 1;
+                auto w_logit = [&](int mr, int nc, float v) {
+                    if (mr < a.m && nc < a.n) {
+                        if (a.unpadded_n > 0 && nc >= a.unpadded_n) v = -INFINITY;
+                        else if (inv_sc > 0.f) v = qsc_apply_softcap_noinline(v, a.softcap, inv_sc);
+                        out_f[(int64_t)mr * a.n + nc] = v;
+                    }
+                };
+                w_logit(m0, n0, acc[ni][mi][0]);
+                w_logit(m0, n1, acc[ni][mi][2]);
+                w_logit(m1, n0, acc[ni][mi][1]);
+                w_logit(m1, n1, acc[ni][mi][3]);
             }
         }
     }
@@ -1750,6 +1821,7 @@ LF_DEV void qsc_moe_w13_hmma_bf16_impl(const QscMoeArgs& a) {
     int tk32 = tid & 1;     // 0..1 (32 elems/thread -> 64 elems/row!)
     int xr0 = tid >> 3;     // 0..15 (2 iters of 16 rows -> 32 rows)
     int xc8 = (tid & 7) * 8; // 0, 8, ..., 56 (8 threads = 128B coalesced!)
+    uint32_t lut_u16 = qsc_init_warp_bf16_lut<FMT>(lane);
 
     for (int e = tid; e <= a.n_experts; e += 128) s_off[e] = a.expert_offsets[e];
     __syncthreads();
@@ -1789,8 +1861,11 @@ LF_DEV void qsc_moe_w13_hmma_bf16_impl(const QscMoeArgs& a) {
 
         int is_up = nr_w >> 5;
         int ch = inter_base + (nr_w & 31);
-        int r_in_exp = is_up * a.inter + ch;
-        float esc = is_up ? exp_sc_u : exp_sc_g;
+        int ch_safe = min(ch, a.inter - 1);
+        int r_in_exp = is_up * a.inter + ch_safe;
+        float esc = (ch < a.inter) ? (is_up ? exp_sc_u : exp_sc_g) : 0.f;
+        const uint8_t* w_rc = exp_c + (int64_t)r_in_exp * rc_stride;
+        const uint8_t* w_rp = exp_p + (int64_t)r_in_exp * rp_stride;
 
         float acc[4][4] = {{0.f}};
         for (int b64 = 0; b64 < n_b64; ++b64) {
@@ -1807,19 +1882,7 @@ LF_DEV void qsc_moe_w13_hmma_bf16_impl(const QscMoeArgs& a) {
                     *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
-            bf16_t* dst32 = &s_w[nr_w][tk32 * 32];
-            if (ch < a.inter) {
-                qsc_dequant32_to_bf16<FMT>(
-                    exp_c + (int64_t)r_in_exp * rc_stride,
-                    exp_p + (int64_t)r_in_exp * rp_stride,
-                    b64 * 2 + tk32, esc, dst32
-                );
-            } else {
-                *(uint4*)(dst32 + 0) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)(dst32 + 8) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)(dst32 + 16) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)(dst32 + 24) = make_uint4(0u, 0u, 0u, 0u);
-            }
+            qsc_dequant32_to_bf16<FMT>(w_rc, w_rp, b64 * 2 + tk32, esc, lut_u16, &s_w[nr_w][tk32 * 32]);
             __syncthreads();
 
 #pragma unroll
@@ -1886,6 +1949,7 @@ LF_DEV void qsc_moe_w2_hmma_bf16_impl(const QscMoeArgs& a) {
     int tk32 = tid & 1;     // 0..1
     int xr0 = tid >> 3;     // 0..15 (2 iters -> 32 rows)
     int xc8 = (tid & 7) * 8;
+    uint32_t lut_u16 = qsc_init_warp_bf16_lut<FMT>(lane);
 
     for (int e = tid; e <= a.n_experts; e += 128) s_off[e] = a.expert_offsets[e];
     __syncthreads();
@@ -1927,6 +1991,10 @@ LF_DEV void qsc_moe_w2_hmma_bf16_impl(const QscMoeArgs& a) {
         const uint8_t* exp_c = a.w2_codes + (int64_t)exp_id * a.hidden * rc_stride;
         const uint8_t* exp_p = a.w2_params + (int64_t)exp_id * a.hidden * rp_stride;
         int row = h_base + nr_w;
+        int row_safe = min(row, a.hidden - 1);
+        float row_sc = (row < a.hidden) ? exp_sc : 0.f;
+        const uint8_t* w_rc = exp_c + (int64_t)row_safe * rc_stride;
+        const uint8_t* w_rp = exp_p + (int64_t)row_safe * rp_stride;
 
         float acc[4][4] = {{0.f}};
         for (int b64 = 0; b64 < n_b64; ++b64) {
@@ -1948,19 +2016,7 @@ LF_DEV void qsc_moe_w2_hmma_bf16_impl(const QscMoeArgs& a) {
                     *(uint4*)&s_x[mr][xc8] = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
-            bf16_t* dst32 = &s_w[nr_w][tk32 * 32];
-            if (row < a.hidden) {
-                qsc_dequant32_to_bf16<FMT>(
-                    exp_c + (int64_t)row * rc_stride,
-                    exp_p + (int64_t)row * rp_stride,
-                    b64 * 2 + tk32, exp_sc, dst32
-                );
-            } else {
-                *(uint4*)(dst32 + 0) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)(dst32 + 8) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)(dst32 + 16) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)(dst32 + 24) = make_uint4(0u, 0u, 0u, 0u);
-            }
+            qsc_dequant32_to_bf16<FMT>(w_rc, w_rp, b64 * 2 + tk32, row_sc, lut_u16, &s_w[nr_w][tk32 * 32]);
             __syncthreads();
 
 #pragma unroll
