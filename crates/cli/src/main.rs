@@ -27,9 +27,9 @@ fn usage() -> ! {
     eprintln!(
         "usage:
   lunatic-local sidecar build <model.gguf> [--align N]
-  lunatic-local info <model.gguf> [--ctx N] [--slots N]
+  lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
   lunatic-local bench <model.gguf> [--iters N]
-  lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--spec-margin F] [--reasoning-effort <level>] [--host <ip>] [--port N] [--ctx N]"
+  lunatic-local serve <model.gguf | ckpt_dir> [--tp 1|2] [--devices <d0[,d1]>] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--spec-margin F] [--reasoning-effort <level>] [--host <ip>] [--port N] [--ctx N]"
     );
     std::process::exit(2)
 }
@@ -79,20 +79,31 @@ fn main() -> Result<()> {
             let hp = lunatic_local::budget::Hparams::from_model(&g)?;
             let ctx = flag("--ctx", 8192) as u32;
             let slots = flag("--slots", 1) as u32;
+            let tp = flag("--tp", 1).max(1) as u32;
             let hidden = g.meta.get_u32(&format!("{arch}.embedding_length")).unwrap_or(0);
             let limit_gib = {
-                #[cfg(feature = "vulkan")]
+                let mut detected: Option<f64> = None;
+                #[cfg(feature = "cuda")]
                 {
-                    vk::Gpu::new()
+                    if let Ok(dev) = cuda::runtime::Device::get(0) {
+                        if let Ok(c) = cuda::runtime::Context::primary(&dev) {
+                            if let Ok((_, total)) = c.mem_info() {
+                                let gib = total as f64 / (1u64 << 30) as f64;
+                                if gib > 1.0 {
+                                    detected = Some(gib);
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "vulkan")]
+                if detected.is_none() {
+                    detected = vk::Gpu::new()
                         .ok()
                         .map(|gpu| gpu.device_local_heap_bytes() as f64 / (1u64 << 30) as f64)
-                        .filter(|&v| v > 1.0)
-                        .unwrap_or(lunatic_local::budget::LIMIT_GIB)
+                        .filter(|&v| v > 1.0);
                 }
-                #[cfg(not(feature = "vulkan"))]
-                {
-                    lunatic_local::budget::LIMIT_GIB
-                }
+                detected.unwrap_or(lunatic_local::budget::LIMIT_GIB)
             };
             println!(
                 "{}: {} blocks ({} full-attention, {} linear), hidden {}, arch {}",
@@ -110,10 +121,10 @@ fn main() -> Result<()> {
                 hidden,
                 arch,
             );
-            let b = lunatic_local::budget::report_gguf(&g, ctx, slots, limit_gib)?;
+            let b = lunatic_local::budget::report_gguf_tp(&g, ctx, slots, tp, limit_gib)?;
             println!(
-                "\n  ctx {} x {} slot(s)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB   (GPU heap {:.2} GiB)",
-                ctx, slots, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib
+                "\n  ctx {} x {} slot(s) @ TP={} (per-card footprint)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
+                ctx, slots, tp, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib
             );
             if b.warn {
                 println!("  warning: over the soft limit; this may still load, but it may not");
@@ -212,6 +223,11 @@ fn main() -> Result<()> {
             let default_ctx = if model_path.is_dir() { 32_768 } else { 2048 };
             let ctx = flag("--ctx", default_ctx);
             let chunk = flag_opt("--chunk").map(|c| c as usize);
+            let tp = flag_opt("--tp")
+                .map(|v| v as usize)
+                .or_else(|| std::env::var("LUNATIC_TP").ok().and_then(|s| s.parse().ok()))
+                .unwrap_or(1);
+            let devices_spec = flag_str("--devices").or_else(|| std::env::var("LUNATIC_DEVICES").ok());
             if let Some(sl) = flag_opt("--slots") {
                 std::env::set_var("LUNATIC_SLOTS", sl.to_string());
             }
@@ -226,22 +242,23 @@ fn main() -> Result<()> {
                     let sc = open_or_build(model_path, 4096)?;
                     drop(sc);
                 }
-                serve::Engine::open_with_cuda_flags(model_path, draft.as_deref().map(Path::new), n_draft, ctx as u32, chunk, bf16, kv_bf16, kv_fp8)?
+                serve::Engine::open_with_cuda_tp_flags(
+                    model_path,
+                    draft.as_deref().map(Path::new),
+                    n_draft,
+                    ctx as u32,
+                    chunk,
+                    bf16,
+                    kv_bf16,
+                    kv_fp8,
+                    tp,
+                    devices_spec.as_deref(),
+                )?
             };
-            let has_draft = engine.has_draft();
-            let is_kv_fp8 = engine.kv_fp8();
+            let summary = engine.backend_summary();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
-                "serving on {bind_addr} (ctx {ctx}{}; /v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)",
-                if model_path.is_dir() {
-                    format!(
-                        ", cuda {}, kv={}",
-                        if has_draft { "dspark bs=8" } else { "plain m=1" },
-                        if is_kv_fp8 { "fp8" } else { "bf16" }
-                    )
-                } else {
-                    draft.as_ref().map(|d| format!(", dspark={d} n_draft={n_draft}")).unwrap_or_default()
-                }
+                "serving on {bind_addr} (ctx {ctx}, {summary}; /v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)",
             );
             tokio_main(bind_addr, default_effort, engine)?;
         }

@@ -1,4 +1,4 @@
-use lunatic_local::budget::{report, Hparams};
+use lunatic_local::budget::{report, report_with_limit, Hparams};
 
 const MODEL: &str = "../../models/Qwen3.8-27B-UD-IQ4_XS.gguf";
 
@@ -34,4 +34,24 @@ fn kv_scales_with_context_and_state_with_slots() {
     assert!((b.kv_gib - 2.0 * a.kv_gib).abs() < 1e-6, "KV doubles with context");
     assert!((c.state_gib - 2.0 * a.state_gib).abs() < 1e-6, "state scales per slot");
     assert!((c.kv_gib - 2.0 * b.kv_gib).abs() < 1e-6, "KV scales per slot");
+
+    let heavy = Hparams {
+        full_attn: 14,
+        ssm_layers: 0,
+        kv_heads: 4,
+        key_len: 128,
+        value_len: 128,
+        ssm_inner: 0,
+        ssm_state: 0,
+        weights_bytes: 23_400_000_000,
+    };
+    assert!(report_with_limit(&heavy, 65536, 1, 24.0).warn);
+    let tp2_per_card = Hparams {
+        weights_bytes: heavy.weights_bytes / 2,
+        kv_heads: heavy.kv_heads / 2,
+        ..heavy
+    };
+    let rtx3090_tp2 = report_with_limit(&tp2_per_card, 65536, 1, 24.0);
+    assert!(!rtx3090_tp2.warn);
+    assert!(rtx3090_tp2.total_gib < 14.0);
 }

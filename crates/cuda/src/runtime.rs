@@ -520,7 +520,7 @@ impl Drop for HostMappedBuffer {
 /// Device-accessible weight buffer backed either by pinned host RAM (`HostMapped`) or GPU VRAM (`Device`).
 pub enum MemBuffer {
     Device(DeviceBuffer),
-    HostMapped(HostMappedBuffer),
+    HostMapped(Arc<HostMappedBuffer>, u64),
 }
 
 impl MemBuffer {
@@ -529,7 +529,8 @@ impl MemBuffer {
     pub fn upload_host_mapped_or_device(ctx: &Context, bytes: &[u8]) -> Result<Self> {
         if !crate::runner::env_flag("INK_DEVICE_EMBED") {
             if let Ok(hm) = HostMappedBuffer::from_bytes(ctx, bytes) {
-                return Ok(Self::HostMapped(hm));
+                let p = hm.ptr();
+                return Ok(Self::HostMapped(Arc::new(hm), p));
             }
         }
         let b = DeviceBuffer::alloc(ctx, bytes.len().max(16))?;
@@ -539,24 +540,36 @@ impl MemBuffer {
         Ok(Self::Device(b))
     }
 
+    /// Maps an existing portable `HostMapped` buffer into `other_ctx` with zero host RAM duplication,
+    /// or uploads `fallback_bytes` into `other_ctx` VRAM if `self` is device-backed.
+    pub fn share_for_context(&self, other_ctx: &Context, fallback_bytes: &[u8]) -> Result<Self> {
+        match self {
+            Self::HostMapped(hm, _) => {
+                let p = hm.device_ptr_for(other_ctx)?;
+                Ok(Self::HostMapped(Arc::clone(hm), p))
+            }
+            Self::Device(_) => Self::upload_host_mapped_or_device(other_ctx, fallback_bytes),
+        }
+    }
+
     pub fn ptr(&self) -> u64 {
         match self {
             Self::Device(b) => b.ptr(),
-            Self::HostMapped(b) => b.ptr(),
+            Self::HostMapped(_, p) => *p,
         }
     }
 
     pub fn ptr_for(&self, ctx: &Context) -> Result<u64> {
         match self {
             Self::Device(b) => Ok(b.ptr()),
-            Self::HostMapped(b) => b.device_ptr_for(ctx),
+            Self::HostMapped(b, _) => b.device_ptr_for(ctx),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
             Self::Device(b) => b.len(),
-            Self::HostMapped(b) => b.len(),
+            Self::HostMapped(b, _) => b.len(),
         }
     }
 
@@ -565,7 +578,7 @@ impl MemBuffer {
     }
 
     pub fn is_host_mapped(&self) -> bool {
-        matches!(self, Self::HostMapped(_))
+        matches!(self, Self::HostMapped(_, _))
     }
 }
 

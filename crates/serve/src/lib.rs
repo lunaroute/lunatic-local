@@ -37,7 +37,7 @@ pub enum Backend {
         graph: ModelGraph,
     },
     #[cfg(feature = "cuda")]
-    Cuda(cuda::InklingCuda),
+    Cuda(cuda::CudaEngine),
 }
 
 pub struct Engine {
@@ -78,6 +78,38 @@ impl Engine {
         kv_bf16: bool,
         _kv_fp8_compat: bool,
     ) -> Result<Self> {
+        let tp_size = std::env::var("LUNATIC_TP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
+        let devs = std::env::var("LUNATIC_DEVICES").ok();
+        Self::open_with_cuda_tp_flags(
+            model,
+            draft_path,
+            n_draft,
+            ctx,
+            chunk,
+            bf16,
+            kv_bf16,
+            _kv_fp8_compat,
+            tp_size,
+            devs.as_deref(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_cuda_tp_flags(
+        model: &Path,
+        draft_path: Option<&Path>,
+        n_draft: usize,
+        ctx: u32,
+        chunk: Option<usize>,
+        bf16: bool,
+        kv_bf16: bool,
+        _kv_fp8_compat: bool,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
         if model.is_dir() {
             #[cfg(feature = "cuda")]
             {
@@ -86,6 +118,10 @@ impl Engine {
                 let ctx_usize = ctx as usize;
                 let auto_long = ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
                 let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
+                let slots = std::env::var("LUNATIC_SLOTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
                 let mut opts = cuda::CudaOpts::fast(n_draft > 0);
                 if bf16 {
                     opts.disable_fp8_weights();
@@ -94,7 +130,16 @@ impl Engine {
                     opts.kv_fp8 = false;
                     opts.fp8_prefill_attn_auto = false;
                 }
-                let runner = cuda::InklingCuda::open_with_cuda_opts(model, ctx_usize, eff_chunk, opts)?;
+                let runner = cuda::CudaEngine::open_auto(
+                    model,
+                    None,
+                    ctx_usize,
+                    eff_chunk,
+                    opts,
+                    slots,
+                    tp_size,
+                    devices_spec,
+                )?;
                 let mut extra_stops = Vec::new();
                 if let Ok(v) = tok.encode("<|end_message|>") {
                     if v.len() == 1 {
@@ -115,11 +160,64 @@ impl Engine {
             }
             #[cfg(not(feature = "cuda"))]
             {
-                let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat);
+                let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat, tp_size, devices_spec);
                 bail!(
                     "{} is a HuggingFace safetensors directory; rebuild with `--features cuda` to run on NVIDIA GPUs",
                     model.display()
                 );
+            }
+        }
+
+        // Native CUDA `.gguf` + `.qsc` path (used automatically on pure-CUDA builds, when `--tp > 1`,
+        // or whenever an NVIDIA CUDA GPU is available for supported CUDA architectures!)
+        #[cfg(feature = "cuda")]
+        {
+            let prefer_cuda = !cfg!(feature = "vulkan") || tp_size > 1 || cuda::runtime::has_cuda_gpu();
+            if prefer_cuda {
+                let g = gguf::Gguf::open(model)?;
+                let arch = g.meta.get_str("general.architecture").unwrap_or("");
+                if matches!(arch, "inkling2_loop" | "inkling2") || !cfg!(feature = "vulkan") || tp_size > 1 {
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
+                    drop(g);
+                    let ctx_usize = ctx as usize;
+                    let auto_long = ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
+                    let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 2048 });
+                    let slots = std::env::var("LUNATIC_SLOTS")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let mut opts = cuda::CudaOpts::fast(n_draft > 0 && draft_path.is_some());
+                    if bf16 {
+                        opts.disable_fp8_weights();
+                    }
+                    if kv_bf16 {
+                        opts.kv_fp8 = false;
+                        opts.fp8_prefill_attn_auto = false;
+                    }
+                    let runner = cuda::CudaEngine::open_auto(
+                        model,
+                        draft_path,
+                        ctx_usize,
+                        eff_chunk,
+                        opts,
+                        slots,
+                        tp_size,
+                        devices_spec,
+                    )?;
+                    let mut extra_stops = Vec::new();
+                    if let Ok(v) = tok.encode("<|end_message|>") {
+                        if v.len() == 1 {
+                            extra_stops.push(v[0]);
+                        }
+                    }
+                    return Ok(Self {
+                        backend: Backend::Cuda(runner),
+                        tok,
+                        model_name,
+                        extra_stops,
+                    });
+                }
             }
         }
 
@@ -194,11 +292,27 @@ impl Engine {
         }
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat);
+            let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat, tp_size, devices_spec);
             bail!(
-                "{} is a GGUF file; rebuild with `--features vulkan` (default) to serve GGUF models",
+                "{} is a GGUF file; rebuild with `--features vulkan` or `--features cuda` to serve GGUF models",
                 model.display()
             );
+        }
+    }
+
+    pub fn backend_summary(&self) -> String {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { .. } => "vulkan".into(),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(r) => format!(
+                "cuda {}, {}, kv={}",
+                r.device_summary(),
+                if r.has_mtp() { "dspark bs=8" } else { "plain m=1" },
+                if r.kv_fp8() { "fp8" } else { "bf16" }
+            ),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
         }
     }
 

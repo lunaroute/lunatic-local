@@ -365,7 +365,7 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
                 best_v = pp.max_val;
                 best_i = pp.best_tok;
             }
-            if (a.draft_toks != nullptr && a.spec_margin > 0.f) {
+            if (a.draft_toks != nullptr && a.spec_margin > 0.f && (a._pad == 0 || r + 1 < rows)) {
                 int dt = a.draft_toks[r];
                 float dv = fmaxf(lp.draft_val, pp.draft_val);
                 if (dt >= 0 && (a.unpadded_vocab <= 0 || dt < a.unpadded_vocab) && isfinite(dv)) {

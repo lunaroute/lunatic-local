@@ -7,6 +7,8 @@ pub mod safetensors;
 pub mod toy_ckpt;
 
 #[cfg(feature = "cuda")]
+pub mod engine;
+#[cfg(feature = "cuda")]
 pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod params;
@@ -21,5 +23,7 @@ pub mod tp;
 #[cfg(feature = "cuda")]
 pub mod weights;
 
+#[cfg(feature = "cuda")]
+pub use engine::CudaEngine;
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};

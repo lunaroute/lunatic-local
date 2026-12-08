@@ -310,6 +310,36 @@ impl Inkling2Config {
         Ok(cfg)
     }
 
+    /// Returns a per-rank `Inkling2Config` for `tp_size ∈ {1, 2}` (sharding Q/KV heads and MoE `intermediate_size`
+    /// while keeping `mtp` unsharded/replicated so 8-token DSpark drafting runs with zero cross-GPU syncs).
+    pub fn sharded(&self, tp_size: usize) -> Result<Self> {
+        if tp_size <= 1 {
+            return Ok(self.clone());
+        }
+        if tp_size != 2 {
+            bail!("unsupported tp_size {tp_size} (expected 1 or 2)");
+        }
+        let t = &self.text;
+        if !t.num_attention_heads.is_multiple_of(tp_size)
+            || !t.num_key_value_heads.is_multiple_of(tp_size)
+            || !t.intermediate_size.is_multiple_of(tp_size)
+        {
+            bail!(
+                "Inkling2 dimensions (n_head={}, n_kv={}, inter={}) are not divisible by tp_size={tp_size}",
+                t.num_attention_heads,
+                t.num_key_value_heads,
+                t.intermediate_size
+            );
+        }
+        let mut out = self.clone();
+        out.text.num_attention_heads /= tp_size;
+        out.text.swa_num_attention_heads /= tp_size;
+        out.text.num_key_value_heads /= tp_size;
+        out.text.swa_num_key_value_heads /= tp_size;
+        out.text.intermediate_size /= tp_size;
+        Ok(out)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !matches!(self.model_type.as_str(), "inkling2" | "inkling2_loop") {
             bail!("unsupported model_type {:?}", self.model_type);

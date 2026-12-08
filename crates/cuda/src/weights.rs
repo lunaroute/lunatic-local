@@ -1029,6 +1029,42 @@ pub struct InklingWeights {
     pub layers: Vec<DevLayerWeights>,
 }
 
+fn slice_rows_bytes<'a>(src: &'a [u8], row0: usize, n_rows: usize, row_bytes: usize) -> &'a [u8] {
+    &src[row0 * row_bytes..(row0 + n_rows) * row_bytes]
+}
+
+fn slice_cols_bytes(src: &[u8], rows: usize, full_row_bytes: usize, col_byte0: usize, col_bytes: usize) -> Vec<u8> {
+    if col_byte0 == 0 && col_bytes == full_row_bytes {
+        return src[..rows * full_row_bytes].to_vec();
+    }
+    let mut out = Vec::with_capacity(rows * col_bytes);
+    for r in 0..rows {
+        let base = r * full_row_bytes + col_byte0;
+        out.extend_from_slice(&src[base..base + col_bytes]);
+    }
+    out
+}
+
+fn slice_moe_w13_bytes(
+    src: &[u8],
+    n_experts: usize,
+    full_inter: usize,
+    inter0: usize,
+    local_inter: usize,
+    row_bytes: usize,
+) -> Vec<u8> {
+    if inter0 == 0 && local_inter == full_inter {
+        return src.to_vec();
+    }
+    let mut out = Vec::with_capacity(n_experts * 2 * local_inter * row_bytes);
+    for exp in 0..n_experts {
+        let exp_base = exp * 2 * full_inter;
+        out.extend_from_slice(slice_rows_bytes(src, exp_base + inter0, local_inter, row_bytes));
+        out.extend_from_slice(slice_rows_bytes(src, exp_base + full_inter + inter0, local_inter, row_bytes));
+    }
+    out
+}
+
 impl InklingWeights {
     #[allow(clippy::too_many_arguments)]
     pub fn load(
@@ -1041,16 +1077,50 @@ impl InklingWeights {
         fp8_dense_in: bool,
         mxfp8_wo: bool,
     ) -> Result<Self> {
-        let t = &cfg.text;
+        Self::load_sharded(ctx, stream, kernels, st, cfg, quant, fp8_dense_in, mxfp8_wo, None, 0, 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_sharded(
+        ctx: &Context,
+        stream: &Stream,
+        kernels: &Kernels,
+        st: &Safetensors,
+        full_cfg: &Inkling2Config,
+        quant: Option<&Inkling2QuantConfig>,
+        fp8_dense_in: bool,
+        mxfp8_wo: bool,
+        shared_embed: Option<&MemBuffer>,
+        tp_rank: usize,
+        tp_size: usize,
+    ) -> Result<Self> {
+        anyhow::ensure!(tp_size == 1 || tp_size == 2, "unsupported tp_size {tp_size}");
+        anyhow::ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
+        let local_cfg = full_cfg.sharded(tp_size)?;
+        let ft = &full_cfg.text;
+        let t = &local_cfg.text;
         let h = t.hidden_size;
-        let q_dim = t.num_attention_heads * t.head_dim;
-        let kv_dim = t.num_key_value_heads * t.head_dim;
+        let hd = t.head_dim;
+        let full_q_dim = ft.num_attention_heads * hd;
+        let full_kv_dim = ft.num_key_value_heads * hd;
+        let full_r_dim = ft.num_attention_heads * ft.d_rel;
+        let q_dim = t.num_attention_heads * hd;
+        let kv_dim = t.num_key_value_heads * hd;
         let r_dim = t.num_attention_heads * t.d_rel;
+        let qh0 = tp_rank * t.num_attention_heads;
+        let kvh0 = tp_rank * t.num_key_value_heads;
+        let full_inter = ft.intermediate_size;
+        let inter = t.intermediate_size;
+        let inter0 = tp_rank * inter;
         let sc = t.sconv_kernel_size;
         let inv_sqrt_h = (h as f32).sqrt().recip();
 
         let unembed_name = if st.has("model.llm.unembed.weight") { "model.llm.unembed.weight" } else { "lm_head.weight" };
-        let embed_w = MemBuffer::upload_host_mapped_or_device(ctx, st.get("model.llm.embed.weight", Dtype::Bf16, &[t.vocab_size, h])?)?;
+        let raw_emb = st.get("model.llm.embed.weight", Dtype::Bf16, &[t.vocab_size, h])?;
+        let embed_w = match shared_embed {
+            Some(existing) => existing.share_for_context(ctx, raw_emb)?,
+            None => MemBuffer::upload_host_mapped_or_device(ctx, raw_emb)?,
+        };
         let embed_norm_w = upload_bytes(ctx, st.get("model.llm.embed_norm.weight", Dtype::Bf16, &[h])?)?;
         let norm_w = upload_bytes(ctx, st.get("model.llm.norm.weight", Dtype::Bf16, &[h])?)?;
         let unembed_w = LinearWeight::Bf16(upload_bytes(ctx, st.get(unembed_name, Dtype::Bf16, &[t.vocab_size, h])?)?);
@@ -1097,43 +1167,50 @@ impl InklingWeights {
             loop_pass_all_queries = Some(upload_f32s(ctx, &all_pass_q)?);
         }
 
-        let repack_staging = DeviceBuffer::alloc(ctx, (t.n_routed_experts * 2 * t.intermediate_size * h).max(16))?;
+        let repack_staging = DeviceBuffer::alloc(ctx, (t.n_routed_experts * 2 * inter * h).max(16))?;
         let mut layers = Vec::with_capacity(t.num_hidden_layers);
         for l in 0..t.num_hidden_layers {
             let p = format!("model.llm.layers.{l}");
             let is_local = t.is_local_layer(l);
+            let full_dyn_cols = ft.num_key_value_heads * sc;
             let dyn_cols = t.num_key_value_heads * sc;
             let (attn_norm, q_input_norm, k_input_norm, v_input_norm, k_sconv_w, k_sconv_proj_b, v_sconv_w, v_sconv_proj_b) =
                 if is_local {
+                    let kw_full = st.get(&format!("{p}.attn.k_sconv.weight"), Dtype::Bf16, &[full_kv_dim, 1, sc])?;
+                    let vw_full = st.get(&format!("{p}.attn.v_sconv.weight"), Dtype::Bf16, &[full_kv_dim, 1, sc])?;
                     (
                         Some(upload_bytes(ctx, st.get(&format!("{p}.attn_norm.weight"), Dtype::Bf16, &[h])?)?),
                         None,
                         None,
                         None,
-                        upload_bytes(ctx, st.get(&format!("{p}.attn.k_sconv.weight"), Dtype::Bf16, &[kv_dim, 1, sc])?)?,
+                        upload_bytes(ctx, slice_rows_bytes(kw_full, kvh0 * hd, kv_dim, sc * 2))?,
                         None,
-                        upload_bytes(ctx, st.get(&format!("{p}.attn.v_sconv.weight"), Dtype::Bf16, &[kv_dim, 1, sc])?)?,
+                        upload_bytes(ctx, slice_rows_bytes(vw_full, kvh0 * hd, kv_dim, sc * 2))?,
                         None,
                     )
                 } else {
+                    let kw_full = st.get(&format!("{p}.attn.k_sconv.static_w"), Dtype::Bf16, &[sc, full_kv_dim])?;
+                    let vw_full = st.get(&format!("{p}.attn.v_sconv.static_w"), Dtype::Bf16, &[sc, full_kv_dim])?;
+                    let kp_full = st.get(&format!("{p}.attn.k_sconv.weight_proj"), Dtype::Bf16, &[full_dyn_cols, h])?;
+                    let vp_full = st.get(&format!("{p}.attn.v_sconv.weight_proj"), Dtype::Bf16, &[full_dyn_cols, h])?;
                     (
                         None,
                         Some(upload_bytes(ctx, st.get(&format!("{p}.q_input_norm.weight"), Dtype::Bf16, &[h])?)?),
                         Some(upload_bytes(ctx, st.get(&format!("{p}.k_input_norm.weight"), Dtype::Bf16, &[h])?)?),
                         Some(upload_bytes(ctx, st.get(&format!("{p}.v_input_norm.weight"), Dtype::Bf16, &[h])?)?),
-                        upload_bytes(ctx, st.get(&format!("{p}.attn.k_sconv.static_w"), Dtype::Bf16, &[sc, kv_dim])?)?,
-                        Some(st.get(&format!("{p}.attn.k_sconv.weight_proj"), Dtype::Bf16, &[dyn_cols, h])?),
-                        upload_bytes(ctx, st.get(&format!("{p}.attn.v_sconv.static_w"), Dtype::Bf16, &[sc, kv_dim])?)?,
-                        Some(st.get(&format!("{p}.attn.v_sconv.weight_proj"), Dtype::Bf16, &[dyn_cols, h])?),
+                        upload_bytes(ctx, &slice_cols_bytes(kw_full, sc, full_kv_dim * 2, kvh0 * hd * 2, kv_dim * 2))?,
+                        Some(slice_rows_bytes(kp_full, kvh0 * sc, dyn_cols, h * 2)),
+                        upload_bytes(ctx, &slice_cols_bytes(vw_full, sc, full_kv_dim * 2, kvh0 * hd * 2, kv_dim * 2))?,
+                        Some(slice_rows_bytes(vp_full, kvh0 * sc, dyn_cols, h * 2)),
                     )
                 };
 
-            let wq_b = st.get(&format!("{p}.attn.wq_du.weight"), Dtype::Bf16, &[q_dim, h])?;
-            let wk_b = st.get(&format!("{p}.attn.wk_dv.weight"), Dtype::Bf16, &[kv_dim, h])?;
-            let wv_b = st.get(&format!("{p}.attn.wv_dv.weight"), Dtype::Bf16, &[kv_dim, h])?;
-            let wr_b = st.get(&format!("{p}.attn.wr_du.weight"), Dtype::Bf16, &[r_dim, h])?;
-            let gate_b = st.get(&format!("{p}.attn.gate_attn.weight"), Dtype::Bf16, &[q_dim, h])?;
-            let sink_b = st.get(&format!("{p}.attn.attn_sink_proj.weight"), Dtype::Bf16, &[t.num_attention_heads, h])?;
+            let wq_b = slice_rows_bytes(st.get(&format!("{p}.attn.wq_du.weight"), Dtype::Bf16, &[full_q_dim, h])?, qh0 * hd, q_dim, h * 2);
+            let wk_b = slice_rows_bytes(st.get(&format!("{p}.attn.wk_dv.weight"), Dtype::Bf16, &[full_kv_dim, h])?, kvh0 * hd, kv_dim, h * 2);
+            let wv_b = slice_rows_bytes(st.get(&format!("{p}.attn.wv_dv.weight"), Dtype::Bf16, &[full_kv_dim, h])?, kvh0 * hd, kv_dim, h * 2);
+            let wr_b = slice_rows_bytes(st.get(&format!("{p}.attn.wr_du.weight"), Dtype::Bf16, &[full_r_dim, h])?, qh0 * t.d_rel, r_dim, h * 2);
+            let gate_b = slice_rows_bytes(st.get(&format!("{p}.attn.gate_attn.weight"), Dtype::Bf16, &[full_q_dim, h])?, qh0 * hd, q_dim, h * 2);
+            let sink_b = slice_rows_bytes(st.get(&format!("{p}.attn.attn_sink_proj.weight"), Dtype::Bf16, &[ft.num_attention_heads, h])?, qh0, t.num_attention_heads, h * 2);
 
             let q_only_pack_rows = q_dim + r_dim + q_dim + t.num_attention_heads;
             let kv_pack_rows = if is_local { kv_dim } else { kv_dim + dyn_cols };
@@ -1180,26 +1257,30 @@ impl InklingWeights {
             };
 
             let e = t.n_routed_experts;
-            let inter = t.intermediate_size;
             let prec = quant.map_or(ExpertPrecision::Bf16, |q| q.expert_precision(l));
             let experts = match prec {
                 ExpertPrecision::Nvfp4 => {
-                    let w13_b = st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::U8, &[e, 2 * inter, h / 2])?;
-                    let s13_b = st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::F8E4M3, &[e, 2 * inter, h / 16])?;
-                    let w2_b = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::U8, &[e, h, inter / 2])?;
-                    let s2_b = st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::F8E4M3, &[e, h, inter / 16])?;
+                    anyhow::ensure!(inter.is_multiple_of(16), "NVFP4 local inter {inter} must be divisible by 16");
+                    let w13_full = st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::U8, &[e, 2 * full_inter, h / 2])?;
+                    let s13_full = st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::F8E4M3, &[e, 2 * full_inter, h / 16])?;
+                    let w2_full = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::U8, &[e, h, full_inter / 2])?;
+                    let s2_full = st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::F8E4M3, &[e, h, full_inter / 16])?;
+                    let w13_v = slice_moe_w13_bytes(w13_full, e, full_inter, inter0, inter, h / 2);
+                    let s13_v = slice_moe_w13_bytes(s13_full, e, full_inter, inter0, inter, h / 16);
+                    let w2_v = slice_cols_bytes(w2_full, e * h, full_inter / 2, inter0 / 2, inter / 2);
+                    let s2_v = slice_cols_bytes(s2_full, e * h, full_inter / 16, inter0 / 16, inter / 16);
                     let can_repack = (2 * inter).is_multiple_of(16)
                         && h.is_multiple_of(64)
                         && inter.is_multiple_of(64);
                     let (w13, w13_scale, w2, w2_scale) = if can_repack {
                         (
-                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", w13_b, e, 2 * inter, h / 2, 32)?,
-                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", s13_b, e, 2 * inter, h / 16, 4)?,
-                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", w2_b, e, h, inter / 2, 32)?,
-                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", s2_b, e, h, inter / 16, 4)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", &w13_v, e, 2 * inter, h / 2, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", &s13_v, e, 2 * inter, h / 16, 4)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", &w2_v, e, h, inter / 2, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", &s2_v, e, h, inter / 16, 4)?,
                         )
                     } else {
-                        (upload_bytes(ctx, w13_b)?, upload_bytes(ctx, s13_b)?, upload_bytes(ctx, w2_b)?, upload_bytes(ctx, s2_b)?)
+                        (upload_bytes(ctx, &w13_v)?, upload_bytes(ctx, &s13_v)?, upload_bytes(ctx, &w2_v)?, upload_bytes(ctx, &s2_v)?)
                     };
                     DevExperts::Nvfp4 {
                         w13,
@@ -1214,22 +1295,27 @@ impl InklingWeights {
                     }
                 }
                 ExpertPrecision::Mxfp8 => {
-                    let w13_b = st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::F8E4M3, &[e, 2 * inter, h])?;
-                    let s13_b = st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::U8, &[e, 2 * inter, h / 32])?;
-                    let w2_b = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::F8E4M3, &[e, h, inter])?;
-                    let s2_b = st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::U8, &[e, h, inter / 32])?;
+                    anyhow::ensure!(inter.is_multiple_of(32), "MXFP8 local inter {inter} must be divisible by 32");
+                    let w13_full = st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::F8E4M3, &[e, 2 * full_inter, h])?;
+                    let s13_full = st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::U8, &[e, 2 * full_inter, h / 32])?;
+                    let w2_full = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::F8E4M3, &[e, h, full_inter])?;
+                    let s2_full = st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::U8, &[e, h, full_inter / 32])?;
+                    let w13_v = slice_moe_w13_bytes(w13_full, e, full_inter, inter0, inter, h);
+                    let s13_v = slice_moe_w13_bytes(s13_full, e, full_inter, inter0, inter, h / 32);
+                    let w2_v = slice_cols_bytes(w2_full, e * h, full_inter, inter0, inter);
+                    let s2_v = slice_cols_bytes(s2_full, e * h, full_inter / 32, inter0 / 32, inter / 32);
                     let can_repack = (2 * inter).is_multiple_of(16)
                         && h.is_multiple_of(64)
                         && inter.is_multiple_of(64);
                     let (w13, w13_scale, w2, w2_scale) = if can_repack {
                         (
-                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", w13_b, e, 2 * inter, h, 32)?,
-                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_mxfp8_scales_mma", s13_b, e, 2 * inter, h / 32, 2)?,
-                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", w2_b, e, h, inter, 32)?,
-                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_mxfp8_scales_mma", s2_b, e, h, inter / 32, 2)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", &w13_v, e, 2 * inter, h, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_mxfp8_scales_mma", &s13_v, e, 2 * inter, h / 32, 2)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", &w2_v, e, h, inter, 32)?,
+                            repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_mxfp8_scales_mma", &s2_v, e, h, inter / 32, 2)?,
                         )
                     } else {
-                        (upload_bytes(ctx, w13_b)?, upload_bytes(ctx, s13_b)?, upload_bytes(ctx, w2_b)?, upload_bytes(ctx, s2_b)?)
+                        (upload_bytes(ctx, &w13_v)?, upload_bytes(ctx, &s13_v)?, upload_bytes(ctx, &w2_v)?, upload_bytes(ctx, &s2_v)?)
                     };
                     DevExperts::Mxfp8 {
                         w13,
@@ -1239,16 +1325,23 @@ impl InklingWeights {
                         repacked: can_repack,
                     }
                 }
-                ExpertPrecision::Bf16 => DevExperts::Bf16 {
-                    w13: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::Bf16, &[e, 2 * inter, h])?)?,
-                    w2: upload_bytes(ctx, st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::Bf16, &[e, h, inter])?)?,
-                },
+                ExpertPrecision::Bf16 => {
+                    let w13_full = st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::Bf16, &[e, 2 * full_inter, h])?;
+                    let w2_full = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::Bf16, &[e, h, full_inter])?;
+                    DevExperts::Bf16 {
+                        w13: upload_bytes(ctx, &slice_moe_w13_bytes(w13_full, e, full_inter, inter0, inter, h * 2))?,
+                        w2: upload_bytes(ctx, &slice_cols_bytes(w2_full, e * h, full_inter * 2, inter0 * 2, inter * 2))?,
+                    }
+                }
             };
 
             let q_pack_bf16 = upload_bytes(ctx, &pack_bytes)?;
             let q_all_pack = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, q_pack_bf16, full_pack_rows, h, fp8_dense_in)?;
-            let wo_bf16 = upload_bytes(ctx, st.get(&format!("{p}.attn.wo_ud.weight"), Dtype::Bf16, &[h, q_dim])?)?;
+            let wo_full = st.get(&format!("{p}.attn.wo_ud.weight"), Dtype::Bf16, &[h, full_q_dim])?;
+            let wo_bf16 = upload_bytes(ctx, &slice_cols_bytes(wo_full, h, full_q_dim * 2, qh0 * hd * 2, q_dim * 2))?;
             let wo = LinearWeight::from_bf16_maybe_mxfp8(ctx, stream, kernels, wo_bf16, h, q_dim, mxfp8_wo)?;
+            let qc_full = st.get(&format!("{p}.attn.q_l2_clip.scale"), Dtype::Bf16, &[ft.num_attention_heads, hd])?;
+            let rc_full = st.get(&format!("{p}.attn.rel_l2_clip.scale"), Dtype::Bf16, &[ft.num_attention_heads, t.d_rel])?;
             layers.push(DevLayerWeights {
                 is_local,
                 attn_norm,
@@ -1263,8 +1356,8 @@ impl InklingWeights {
                 wk_row_offset: q_only_pack_rows,
                 wv_row_offset: q_only_pack_rows + kv_pack_rows,
                 wo,
-                q_clip_scale: upload_bytes(ctx, st.get(&format!("{p}.attn.q_l2_clip.scale"), Dtype::Bf16, &[t.num_attention_heads, t.head_dim])?)?,
-                rel_clip_scale: upload_bytes(ctx, st.get(&format!("{p}.attn.rel_l2_clip.scale"), Dtype::Bf16, &[t.num_attention_heads, t.d_rel])?)?,
+                q_clip_scale: upload_bytes(ctx, slice_rows_bytes(qc_full, qh0, t.num_attention_heads, hd * 2))?,
+                rel_clip_scale: upload_bytes(ctx, slice_rows_bytes(rc_full, qh0, t.num_attention_heads, t.d_rel * 2))?,
                 rel_proj: {
                     let rp_raw = st.get(&format!("{p}.attn.rel_logits_proj.proj"), Dtype::Bf16, &[t.d_rel, rel_extent])?;
                     if t.d_rel == 16 {
@@ -1327,9 +1420,10 @@ impl InklingWeights {
         kernels: &Kernels,
         g: &gguf::Gguf,
         sc: &sidecar::Sidecar,
-        cfg: &Inkling2Config,
+        full_cfg: &Inkling2Config,
         fp8_dense_in: bool,
         mxfp8_wo: bool,
+        shared_embed: Option<&MemBuffer>,
         tp_rank: usize,
         tp_size: usize,
     ) -> Result<Self> {
@@ -1398,19 +1492,38 @@ impl InklingWeights {
             Ok(out)
         }
 
-        let t = &cfg.text;
+        let local_cfg = full_cfg.sharded(tp_size)?;
+        let ft = &full_cfg.text;
+        let t = &local_cfg.text;
         let h = t.hidden_size;
-        let q_dim = t.num_attention_heads * t.head_dim;
-        let kv_dim = t.num_key_value_heads * t.head_dim;
+        let hd = t.head_dim;
+        let full_q_dim = ft.num_attention_heads * hd;
+        let full_kv_dim = ft.num_key_value_heads * hd;
+        let full_r_dim = ft.num_attention_heads * ft.d_rel;
+        let q_dim = t.num_attention_heads * hd;
+        let kv_dim = t.num_key_value_heads * hd;
         let r_dim = t.num_attention_heads * t.d_rel;
+        let qh0 = tp_rank * t.num_attention_heads;
+        let kvh0 = tp_rank * t.num_key_value_heads;
         let sc_k = t.sconv_kernel_size;
         let inv_sqrt_h = (h as f32).sqrt().recip();
+        let dontneed = tp_rank + 1 == tp_size;
 
-        let emb_bytes = gguf_2d_bf16_padded(g, "token_embd.weight", t.vocab_size, h)?;
-        let embed_w = MemBuffer::upload_host_mapped_or_device(ctx, &emb_bytes)?;
-        drop(emb_bytes);
-        if let Some(ee) = sc.tensor("token_embd.weight") {
-            sc.advise_dontneed(ee);
+        let embed_w = if let Some(existing) = shared_embed {
+            if existing.is_host_mapped() {
+                existing.share_for_context(ctx, &[])?
+            } else {
+                let emb_bytes = gguf_2d_bf16_padded(g, "token_embd.weight", t.vocab_size, h)?;
+                existing.share_for_context(ctx, &emb_bytes)?
+            }
+        } else {
+            let emb_bytes = gguf_2d_bf16_padded(g, "token_embd.weight", t.vocab_size, h)?;
+            MemBuffer::upload_host_mapped_or_device(ctx, &emb_bytes)?
+        };
+        if dontneed {
+            if let Some(ee) = sc.tensor("token_embd.weight") {
+                sc.advise_dontneed(ee);
+            }
         }
 
         let embed_norm_w = upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, "token_embd_norm.weight")?))?;
@@ -1418,8 +1531,10 @@ impl InklingWeights {
         let unembed_bytes = gguf_2d_bf16_padded(g, "output.weight", t.vocab_size, h)?;
         let unembed_w = LinearWeight::Bf16(upload_bytes(ctx, &unembed_bytes)?);
         drop(unembed_bytes);
-        if let Some(oe) = sc.tensor("output.weight") {
-            sc.advise_dontneed(oe);
+        if dontneed {
+            if let Some(oe) = sc.tensor("output.weight") {
+                sc.advise_dontneed(oe);
+            }
         }
 
         let mut attn_queries_scaled = Vec::with_capacity(t.num_hidden_layers - 1);
@@ -1466,85 +1581,92 @@ impl InklingWeights {
         let mut layers = Vec::with_capacity(t.num_hidden_layers);
         for l in 0..t.num_hidden_layers {
             let is_local = t.is_local_layer(l);
+            let full_dyn_cols = ft.num_key_value_heads * sc_k;
             let dyn_cols = t.num_key_value_heads * sc_k;
             let (attn_norm, q_input_norm, k_input_norm, v_input_norm, k_sconv_w, k_sconv_proj_b, v_sconv_w, v_sconv_proj_b) =
                 if is_local {
+                    let kw_full = f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_k_conv.weight"))?);
+                    let vw_full = f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_v_conv.weight"))?);
                     (
                         Some(upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_norm.weight"))?))?),
                         None,
                         None,
                         None,
-                        upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_k_conv.weight"))?))?,
+                        upload_bytes(ctx, slice_rows_bytes(&kw_full, kvh0 * hd, kv_dim, sc_k * 2))?,
                         None,
-                        upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_v_conv.weight"))?))?,
+                        upload_bytes(ctx, slice_rows_bytes(&vw_full, kvh0 * hd, kv_dim, sc_k * 2))?,
                         None,
                     )
                 } else {
-                    // GGUF stores `attn_{k|v}_conv.weight` as `[c][tap]` (`tap 0` = oldest `t-3`, `tap 3` = newest `t`).
-                    // `ink2_sconv_fwd` (`is_dynamic = 1`) indexes `weight[lag * kv_dim + c]` with `lag 0` = newest `t`!
                     let transpose_rev_sconv = |src: &[f32]| -> Vec<u8> {
                         let mut tr = vec![0.0f32; sc_k * kv_dim];
-                        for c in 0..kv_dim {
+                        for c_local in 0..kv_dim {
+                            let c_glob = kvh0 * hd + c_local;
                             for lag in 0..sc_k {
-                                tr[lag * kv_dim + c] = src[c * sc_k + (sc_k - 1 - lag)];
+                                tr[lag * kv_dim + c_local] = src[c_glob * sc_k + (sc_k - 1 - lag)];
                             }
                         }
                         f32s_to_bf16_bytes(&tr)
                     };
                     let kw = gguf_f32(g, &format!("blk.{l}.attn_k_conv.weight"))?;
                     let vw = gguf_f32(g, &format!("blk.{l}.attn_v_conv.weight"))?;
+                    let kp_full = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_k_conv_proj.weight"), full_dyn_cols, h)?;
+                    let vp_full = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_v_conv_proj.weight"), full_dyn_cols, h)?;
                     (
                         None,
                         Some(upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_q_inp_norm.weight"))?))?),
                         Some(upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_k_inp_norm.weight"))?))?),
                         Some(upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_v_inp_norm.weight"))?))?),
                         upload_bytes(ctx, &transpose_rev_sconv(&kw))?,
-                        Some(gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_k_conv_proj.weight"), dyn_cols, h)?),
+                        Some(slice_rows_bytes(&kp_full, kvh0 * sc_k, dyn_cols, h * 2).to_vec()),
                         upload_bytes(ctx, &transpose_rev_sconv(&vw))?,
-                        Some(gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_v_conv_proj.weight"), dyn_cols, h)?),
+                        Some(slice_rows_bytes(&vp_full, kvh0 * sc_k, dyn_cols, h * 2).to_vec()),
                     )
                 };
 
-            let wq_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_q.weight"), q_dim, h)?;
-            let wk_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_k.weight"), kv_dim, h)?;
-            let wv_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_v.weight"), kv_dim, h)?;
-            let wr_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_rel.weight"), r_dim, h)?;
-            let gate_b_attn = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_gate.weight"), q_dim, h)?;
-            let sink_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_sink_proj.weight"), t.num_attention_heads, h)?;
+            let wq_full = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_q.weight"), full_q_dim, h)?;
+            let wk_full = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_k.weight"), full_kv_dim, h)?;
+            let wv_full = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_v.weight"), full_kv_dim, h)?;
+            let wr_full = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_rel.weight"), full_r_dim, h)?;
+            let gate_full = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_gate.weight"), full_q_dim, h)?;
+            let sink_full = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_sink_proj.weight"), ft.num_attention_heads, h)?;
 
             let q_only_pack_rows = q_dim + r_dim + q_dim + t.num_attention_heads;
             let kv_pack_rows = if is_local { kv_dim } else { kv_dim + dyn_cols };
             let full_pack_rows = q_only_pack_rows + 2 * kv_pack_rows;
             let mut pack_bytes = Vec::with_capacity(full_pack_rows * h * 2);
-            pack_bytes.extend_from_slice(&wq_b);
-            pack_bytes.extend_from_slice(&wr_b);
-            pack_bytes.extend_from_slice(&gate_b_attn);
-            pack_bytes.extend_from_slice(&sink_b);
-            pack_bytes.extend_from_slice(&wk_b);
+            pack_bytes.extend_from_slice(slice_rows_bytes(&wq_full, qh0 * hd, q_dim, h * 2));
+            pack_bytes.extend_from_slice(slice_rows_bytes(&wr_full, qh0 * t.d_rel, r_dim, h * 2));
+            pack_bytes.extend_from_slice(slice_rows_bytes(&gate_full, qh0 * hd, q_dim, h * 2));
+            pack_bytes.extend_from_slice(slice_rows_bytes(&sink_full, qh0, t.num_attention_heads, h * 2));
+            pack_bytes.extend_from_slice(slice_rows_bytes(&wk_full, kvh0 * hd, kv_dim, h * 2));
             if let Some(ref kp) = k_sconv_proj_b {
                 pack_bytes.extend_from_slice(kp);
             }
-            pack_bytes.extend_from_slice(&wv_b);
+            pack_bytes.extend_from_slice(slice_rows_bytes(&wv_full, kvh0 * hd, kv_dim, h * 2));
             if let Some(ref vp) = v_sconv_proj_b {
                 pack_bytes.extend_from_slice(vp);
             }
-            for drop_name in [
-                format!("blk.{l}.attn_q.weight"),
-                format!("blk.{l}.attn_k.weight"),
-                format!("blk.{l}.attn_v.weight"),
-                format!("blk.{l}.attn_rel.weight"),
-                format!("blk.{l}.attn_gate.weight"),
-                format!("blk.{l}.attn_sink_proj.weight"),
-                format!("blk.{l}.attn_output.weight"),
-            ] {
-                if let Some(de) = sc.tensor(&drop_name) {
-                    sc.advise_dontneed(de);
+            if dontneed {
+                for drop_name in [
+                    format!("blk.{l}.attn_q.weight"),
+                    format!("blk.{l}.attn_k.weight"),
+                    format!("blk.{l}.attn_v.weight"),
+                    format!("blk.{l}.attn_rel.weight"),
+                    format!("blk.{l}.attn_gate.weight"),
+                    format!("blk.{l}.attn_sink_proj.weight"),
+                    format!("blk.{l}.attn_output.weight"),
+                ] {
+                    if let Some(de) = sc.tensor(&drop_name) {
+                        sc.advise_dontneed(de);
+                    }
                 }
             }
 
             let q_pack_bf16 = upload_bytes(ctx, &pack_bytes)?;
             let q_all_pack = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, q_pack_bf16, full_pack_rows, h, fp8_dense_in)?;
-            let wo_bf16 = upload_bytes(ctx, &gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_output.weight"), h, q_dim)?)?;
+            let wo_full = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_output.weight"), h, full_q_dim)?;
+            let wo_bf16 = upload_bytes(ctx, &slice_cols_bytes(&wo_full, h, full_q_dim * 2, qh0 * hd * 2, q_dim * 2))?;
             let wo = LinearWeight::from_bf16_maybe_mxfp8(ctx, stream, kernels, wo_bf16, h, q_dim, mxfp8_wo)?;
 
             let controllers = if let Some(lc) = &t.loop_config {
@@ -1575,8 +1697,6 @@ impl InklingWeights {
             };
 
             let rel_extent = if is_local { t.sliding_window_size } else { t.rel_extent };
-            // GGUF `attn_rel_bias.weight` is `[rel_extent, d_rel]` (`d_rel` contiguous per distance).
-            // CUDA expects `[d_rel, rel_extent]`, followed by `[rel_extent, d_rel]` when `d_rel == 16`.
             let rel_proj = {
                 let rb_er = gguf_f32(g, &format!("blk.{l}.attn_rel_bias.weight"))?;
                 let mut rp_de = vec![0.0f32; t.d_rel * rel_extent];
@@ -1601,11 +1721,11 @@ impl InklingWeights {
                 &format!("blk.{l}.ffn_down_exps.weight"),
                 dn_scales.as_deref(),
                 t.n_routed_experts,
-                t.intermediate_size,
+                ft.intermediate_size,
                 h,
                 tp_rank,
                 tp_size,
-                true,
+                dontneed,
             )?);
 
             let gate_b = if t.use_gate_bias {
@@ -1614,6 +1734,8 @@ impl InklingWeights {
                 None
             };
 
+            let qc_full = f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_q_clip.weight"))?);
+            let rc_full = f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_rel_clip.weight"))?);
             layers.push(DevLayerWeights {
                 is_local,
                 attn_norm,
@@ -1628,8 +1750,8 @@ impl InklingWeights {
                 wk_row_offset: q_only_pack_rows,
                 wv_row_offset: q_only_pack_rows + kv_pack_rows,
                 wo,
-                q_clip_scale: upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_q_clip.weight"))?))?,
-                rel_clip_scale: upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_rel_clip.weight"))?))?,
+                q_clip_scale: upload_bytes(ctx, slice_rows_bytes(&qc_full, qh0, t.num_attention_heads, hd * 2))?,
+                rel_clip_scale: upload_bytes(ctx, slice_rows_bytes(&rc_full, qh0, t.num_attention_heads, t.d_rel * 2))?,
                 rel_proj,
                 rel_extent,
                 k_sconv_w,

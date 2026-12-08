@@ -191,6 +191,38 @@ impl TpRankEndpoints {
         unpadded_vocab: usize,
         spec_margin: f32,
     ) -> Result<()> {
+        self.launch_vocab_argmax_ex(
+            kernels,
+            stream,
+            sync_idx,
+            local_logits,
+            draft_toks,
+            out_toks,
+            rows,
+            local_vocab,
+            vocab_offset,
+            unpadded_vocab,
+            spec_margin,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_vocab_argmax_ex(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        sync_idx: i32,
+        local_logits: u64,
+        draft_toks: u64,
+        out_toks: u64,
+        rows: usize,
+        local_vocab: usize,
+        vocab_offset: usize,
+        unpadded_vocab: usize,
+        spec_margin: f32,
+        verify_skip_last: i32,
+    ) -> Result<()> {
         let mut a = Tp2VocabRedArgs {
             state: self.state_ptr,
             local_logits,
@@ -207,7 +239,7 @@ impl TpRankEndpoints {
             sync_idx,
             syncs_per_step: self.syncs_per_step,
             spec_margin,
-            _pad: 0,
+            _pad: verify_skip_last,
         };
         unsafe { kernels.launch("tp2_vocab_argmax_reduce", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut a) }
     }
