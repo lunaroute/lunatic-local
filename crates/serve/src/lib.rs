@@ -1,6 +1,6 @@
-//! The `lunatic-local` inference server: `/v1/chat/completions` +
-//! `/v1/messages` over hyper, one request at a time, auto-detecting model
-//! architecture and backend (`.gguf` -> Vulkan, HF checkpoint dir -> CUDA).
+//! The `lunatic-local` inference server: `/v1/chat/completions`, `/v1/messages`,
+//! `/v1/decisions` (OpenAI Decisions), and `/v1/systemone` (TypeSafe Jev / OpenJev)
+//! over hyper, auto-detecting model architecture and backend (`.gguf` -> Vulkan, HF dir -> CUDA).
 
 #[cfg(not(all(feature = "vulkan", feature = "cuda")))]
 use anyhow::bail;

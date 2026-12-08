@@ -232,7 +232,7 @@ fn main() -> Result<()> {
             let is_kv_fp8 = engine.kv_fp8();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
-                "serving on {bind_addr} (ctx {ctx}{}; /v1/chat/completions, /v1/messages)",
+                "serving on {bind_addr} (ctx {ctx}{}; /v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)",
                 if model_path.is_dir() {
                     format!(
                         ", cuda {}, kv={}",
