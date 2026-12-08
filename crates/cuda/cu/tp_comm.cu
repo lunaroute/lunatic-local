@@ -1,0 +1,380 @@
+// Zero-NCCL PCIe-only `TP=2` In-Graph Full-Duplex Posted-Write Push AllReduce & Vocab Reducers (`sm_86` + `sm_120a`).
+// Capturable inside CUDA Graphs with zero per-token node updates (`uint64_t step_gen` monotonic sequence counter).
+#include "common.cuh"
+
+#define TP2_RING_SLOTS 4
+
+struct Tp2State {
+    uint64_t step_gen;
+    uint32_t cta_arrive[TP2_RING_SLOTS];
+    uint32_t _pad[2];
+};
+
+struct Tp2StepArgs {
+    Tp2State* state;
+};
+
+struct Tp2AllReduceArgs {
+    Tp2State* state;
+    const bf16_t* local_in;
+    const bf16_t* residual_in;  // optional (0 = none)
+    const bf16_t* norm_w;       // optional (0 = skip rmsnorm)
+    bf16_t* remote_inbox_base;  // [TP2_RING_SLOTS, slot_stride_elems]
+    const bf16_t* local_inbox_base;
+    uint64_t* remote_flags;     // [TP2_RING_SLOTS * 16] (128B cacheline stride: index = slot * 16)
+    const uint64_t* local_flags;
+    bf16_t* sum_out;            // written with `local + peer` (or `res + local + peer` if residual_in != 0)
+    bf16_t* norm_out;           // optional (written when norm_w != 0)
+    int8_t* q8_out;             // optional `Q8_1_16` codes (written when q8_out != 0 && norm_w != 0)
+    float2* q8_ds_out;          // optional `Q8_1_16` `(d, d*sum)`
+    int32_t rows;
+    int32_t hidden;
+    int32_t slot_stride_elems;
+    int32_t sync_idx;
+    int32_t syncs_per_step;
+    float eps;
+};
+
+struct Tp2VocabPacket {
+    float max_val;
+    int32_t best_tok;
+    float draft_val;
+    int32_t _pad;
+};
+
+struct Tp2VocabRedArgs {
+    Tp2State* state;
+    const float* local_logits;      // [rows, local_vocab]
+    const int32_t* draft_toks;      // optional [rows] (`anchor_tok[1..=rows]`, 0 = none)
+    Tp2VocabPacket* remote_pkt_base;// [TP2_RING_SLOTS, 64]
+    const Tp2VocabPacket* local_pkt_base;
+    uint64_t* remote_flags;
+    const uint64_t* local_flags;
+    int32_t* out_toks;              // [rows]
+    int32_t rows;
+    int32_t local_vocab;
+    int32_t vocab_offset;           // `0` on rank 0, `V / 2` on rank 1
+    int32_t unpadded_vocab;
+    int32_t sync_idx;
+    int32_t syncs_per_step;
+    float spec_margin;
+    int32_t _pad;
+};
+
+LF_DEV void tp2_st_release_sys_u64(uint64_t* p, uint64_t v) {
+#if LF_ARCH >= 700
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+#else
+    __threadfence_system();
+    *(volatile uint64_t*)p = v;
+#endif
+}
+
+LF_DEV uint64_t tp2_ld_acquire_sys_u64(const uint64_t* p) {
+#if LF_ARCH >= 700
+    uint64_t v;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+#else
+    uint64_t v = *(volatile const uint64_t*)p;
+    __threadfence_system();
+    return v;
+#endif
+}
+
+LF_DEV void tp2_st_wt_u4(uint4* dst, uint4 v) {
+#if LF_ARCH >= 700
+    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *dst = v;
+#endif
+}
+
+LF_DEV uint4 tp2_ld_cv_u4(const uint4* src) {
+#if LF_ARCH >= 700
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src) : "memory");
+    return v;
+#else
+    return *src;
+#endif
+}
+
+LF_DEV uint16_t tp2_ld_cv_u16(const uint16_t* src) {
+#if LF_ARCH >= 700
+    uint16_t v;
+    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(v) : "l"(src) : "memory");
+    return v;
+#else
+    return *(volatile const uint16_t*)src;
+#endif
+}
+
+// Increments `state->step_gen` once at the start of each forward pass / graph replay.
+LF_KERNEL(tp2_begin_step, Tp2StepArgs) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        a.state->step_gen += 1ull;
+    }
+}
+
+// Multi-CTA-safe (`1 <= gridDim.x <= 16`, guaranteed co-resident on 82+ SMs) full-duplex posted-write push + sum:
+// - Pushes `local_in[0..total_elems]` to `remote_inbox` via posted 16B `st.global.wt.v4.u32` PCIe writes.
+// - Releases `remote_flags[slot * 16] = seq`, acquires `local_flags[slot * 16] == seq` via thread 0 + `__syncthreads()`.
+// - Sums `local_in + peer_in (+ residual_in)` into `sum_out`, and when `gridDim.x == 1 && norm_w != nullptr`
+//   fuses per-row `RMSNorm` (+ optional `Q8_1_16` quant) in the same launch!
+LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) {
+    __shared__ float s_red[32];
+
+    int total = a.rows * a.hidden;
+    if (total <= 0) return;
+
+    int slot = a.sync_idx & (TP2_RING_SLOTS - 1);
+    uint64_t seq = a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
+
+    bf16_t* rem_buf = a.remote_inbox_base + (int64_t)slot * a.slot_stride_elems;
+    const bf16_t* loc_buf = a.local_inbox_base + (int64_t)slot * a.slot_stride_elems;
+    uint64_t* rem_flag = a.remote_flags + slot * 16;
+    const uint64_t* loc_flag = a.local_flags + slot * 16;
+
+    int tid = (int)threadIdx.x;
+    int gtid = (int)blockIdx.x * (int)blockDim.x + tid;
+    int gstride = (int)gridDim.x * (int)blockDim.x;
+
+    // 1. Coalesced 16-byte (`8 x bf16`) posted PCIe writes into peer/host inbox
+    int n_u4 = total >> 3;
+    const uint4* src_u4 = (const uint4*)a.local_in;
+    uint4* rem_u4 = (uint4*)rem_buf;
+    for (int i = gtid; i < n_u4; i += gstride) {
+        tp2_st_wt_u4(rem_u4 + i, src_u4[i]);
+    }
+    for (int i = (n_u4 << 3) + gtid; i < total; i += gstride) {
+        *(volatile uint16_t*)(rem_buf + i) = *(const uint16_t*)(a.local_in + i);
+    }
+
+    // 2. System-scope fence + single release store once all participating CTAs finish pushing
+    __syncthreads();
+    if (gridDim.x == 1) {
+        __threadfence_system();
+        if (tid == 0) {
+            tp2_st_release_sys_u64(rem_flag, seq);
+        }
+    } else {
+        __threadfence_system();
+        if (tid == 0) {
+            uint32_t prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+            if (prev + 1u == gridDim.x) {
+                a.state->cta_arrive[slot] = 0u;
+                __threadfence_system();
+                tp2_st_release_sys_u64(rem_flag, seq);
+            }
+        }
+    }
+
+    // 3. Thread 0 per CTA spins on local acquire flag, then broadcasts via `__syncthreads()`
+    if (tid == 0) {
+        while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
+    }
+    __syncthreads();
+
+    // 4. Coherent `ld.global.cv` sum (+ optional residual + optional single-CTA fused RMSNorm/Q8_1_16)
+    const uint4* peer_u4 = (const uint4*)loc_buf;
+    if (a.norm_w != nullptr && gridDim.x == 1) {
+        int wid = tid >> 5;
+        int lane = tid & 31;
+        int nwarps = (int)blockDim.x >> 5;
+        for (int r = 0; r < a.rows; ++r) {
+            int64_t row_off = (int64_t)r * a.hidden;
+            float sq = 0.f;
+            for (int c = tid; c < a.hidden; c += (int)blockDim.x) {
+                uint16_t p_bits = tp2_ld_cv_u16(((const uint16_t*)loc_buf) + row_off + c);
+                float pv = lf_bf(*(const bf16_t*)&p_bits);
+                float lv = lf_bf(a.local_in[row_off + c]);
+                float rv = a.residual_in ? lf_bf(a.residual_in[row_off + c]) : 0.f;
+                bf16_t h_bf = lf_tobf(rv + lv + pv);
+                a.sum_out[row_off + c] = h_bf;
+                float hv = lf_bf(h_bf);
+                sq = fmaf(hv, hv, sq);
+            }
+            sq = lf_warp_sum(sq);
+            if (lane == 0) s_red[wid] = sq;
+            __syncthreads();
+            float tot_sq = (lane < nwarps) ? s_red[lane] : 0.f;
+            tot_sq = lf_warp_sum(tot_sq);
+            float rstd = rsqrtf(tot_sq / (float)a.hidden + a.eps);
+            __syncthreads();
+
+            if (a.q8_out != nullptr && (a.hidden % 32) == 0) {
+                for (int b32 = wid; b32 < a.hidden / 32; b32 += nwarps) {
+                    int c = b32 * 32 + lane;
+                    bf16_t n_bf = lf_tobf(lf_bf(a.sum_out[row_off + c]) * rstd * lf_bf(a.norm_w[c]));
+                    if (a.norm_out) a.norm_out[row_off + c] = n_bf;
+                    float nv = lf_bf(n_bf);
+                    float amax = lf_warp_max(fabsf(nv));
+                    float d = amax / 127.f;
+                    float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
+                    int q = max(-127, min(127, __float2int_rn(nv * inv)));
+                    a.q8_out[row_off + c] = (int8_t)q;
+                    int s16 = q;
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) {
+                        s16 += __shfl_xor_sync(0xffffffffu, s16, off);
+                    }
+                    if (lane == 0) {
+                        a.q8_ds_out[(int64_t)r * (a.hidden / 16) + b32 * 2] = make_float2(d, d * (float)s16);
+                    } else if (lane == 16) {
+                        a.q8_ds_out[(int64_t)r * (a.hidden / 16) + b32 * 2 + 1] = make_float2(d, d * (float)s16);
+                    }
+                }
+            } else if (a.norm_out != nullptr) {
+                for (int c = tid; c < a.hidden; c += (int)blockDim.x) {
+                    a.norm_out[row_off + c] = lf_tobf(lf_bf(a.sum_out[row_off + c]) * rstd * lf_bf(a.norm_w[c]));
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    const uint4* res_u4 = (const uint4*)a.residual_in;
+    uint4* out_u4 = (uint4*)a.sum_out;
+    for (int i = gtid; i < n_u4; i += gstride) {
+        uint4 lv = src_u4[i];
+        uint4 pv = tp2_ld_cv_u4(peer_u4 + i);
+        uint4 rv = res_u4 ? res_u4[i] : make_uint4(0, 0, 0, 0);
+        const bf16_t* lp = (const bf16_t*)&lv;
+        const bf16_t* pp = (const bf16_t*)&pv;
+        const bf16_t* rp = (const bf16_t*)&rv;
+        uint4 ov;
+        bf16_t* op = (bf16_t*)&ov;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float sum = lf_bf(lp[k]) + lf_bf(pp[k]) + (res_u4 ? lf_bf(rp[k]) : 0.f);
+            op[k] = lf_tobf(sum);
+        }
+        out_u4[i] = ov;
+    }
+    for (int i = (n_u4 << 3) + gtid; i < total; i += gstride) {
+        uint16_t p_bits = tp2_ld_cv_u16(((const uint16_t*)loc_buf) + i);
+        float sum = lf_bf(a.local_in[i]) + lf_bf(*(const bf16_t*)&p_bits) + (a.residual_in ? lf_bf(a.residual_in[i]) : 0.f);
+        a.sum_out[i] = lf_tobf(sum);
+    }
+}
+
+// Vocab-parallel greedy + `--spec-margin` reducer (`grid = [1, 1, 1], block = [256, 1, 1]`, `rows <= 64`):
+// Each rank reduces its local `[rows, local_vocab]` slice, exchanges `16 bytes/row` (`Tp2VocabPacket`),
+// and deterministically picks the global argmax (with exact `--spec-margin` draft check) on both ranks!
+LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+    __shared__ Tp2VocabPacket my_pkts[64];
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int slot = a.sync_idx & (TP2_RING_SLOTS - 1);
+    uint64_t seq = a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
+
+    Tp2VocabPacket* rem_pkt = a.remote_pkt_base + slot * 64;
+    const Tp2VocabPacket* loc_pkt = a.local_pkt_base + slot * 64;
+    uint64_t* rem_flag = a.remote_flags + slot * 16;
+    const uint64_t* loc_flag = a.local_flags + slot * 16;
+
+    int rows = min(a.rows, 64);
+
+    for (int r = 0; r < rows; ++r) {
+        const float* lrow = a.local_logits + (int64_t)r * a.local_vocab;
+        float best_v = -INFINITY;
+        int32_t best_i = a.vocab_offset;
+        for (int c = tid; c < a.local_vocab; c += 256) {
+            int glob_id = a.vocab_offset + c;
+            if (a.unpadded_vocab > 0 && glob_id >= a.unpadded_vocab) continue;
+            float v = lrow[c];
+            if (v > best_v || (v == best_v && glob_id < best_i)) {
+                best_v = v;
+                best_i = glob_id;
+            }
+        }
+        // Warp reduce (tie-break toward smaller token ID!)
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            s_val[wid] = best_v;
+            s_idx[wid] = best_i;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float bv = (lane < 8) ? s_val[lane] : -INFINITY;
+            int32_t bi = (lane < 8) ? s_idx[lane] : 0x7fffffff;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                float dv = -INFINITY;
+                if (a.draft_toks != nullptr) {
+                    int dt = a.draft_toks[r];
+                    if (dt >= a.vocab_offset && dt < a.vocab_offset + a.local_vocab) {
+                        dv = lrow[dt - a.vocab_offset];
+                    }
+                }
+                Tp2VocabPacket p;
+                p.max_val = bv;
+                p.best_tok = bi;
+                p.draft_val = dv;
+                p._pad = 0;
+                my_pkts[r] = p;
+                tp2_st_wt_u4(((uint4*)rem_pkt) + r, *(const uint4*)&p);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        __threadfence_system();
+        tp2_st_release_sys_u64(rem_flag, seq);
+        while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
+    }
+    __syncthreads();
+
+    if (tid < rows) {
+        // Recompute/load local packet for row `tid`? Note `my_pkts[r]` was only populated on `tid == 0`!
+        // Let thread 0 merge all `rows` (`<= 64` = `< 0.5 us`!), zero register array pressure across 256 threads!
+    }
+    if (tid == 0) {
+        for (int r = 0; r < rows; ++r) {
+            Tp2VocabPacket lp = my_pkts[r];
+            uint4 pu4 = tp2_ld_cv_u4(((const uint4*)loc_pkt) + r);
+            Tp2VocabPacket pp = *(const Tp2VocabPacket*)&pu4;
+            float best_v = lp.max_val;
+            int32_t best_i = lp.best_tok;
+            if (pp.max_val > best_v || (pp.max_val == best_v && pp.best_tok < best_i)) {
+                best_v = pp.max_val;
+                best_i = pp.best_tok;
+            }
+            if (a.draft_toks != nullptr && a.spec_margin > 0.f) {
+                int dt = a.draft_toks[r];
+                float dv = fmaxf(lp.draft_val, pp.draft_val);
+                if (dt >= 0 && (a.unpadded_vocab <= 0 || dt < a.unpadded_vocab) && isfinite(dv)) {
+                    if (best_v - dv <= a.spec_margin) {
+                        best_i = dt;
+                    }
+                }
+            }
+            a.out_toks[r] = best_i;
+        }
+    }
+}

@@ -842,6 +842,9 @@ impl_kargs!(
     QscLinearArgs,
     QscQuantXArgs,
     QscMoeArgs,
+    Tp2StepArgs,
+    Tp2AllReduceArgs,
+    Tp2VocabRedArgs,
 );
 
 #[repr(C)]
@@ -1030,4 +1033,58 @@ pub struct QscMoeArgs {
     pub up_cap: f32,
 }
 const _: () = assert!(std::mem::size_of::<QscMoeArgs>() == 160);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tp2StepArgs {
+    pub state: DPtr,
+}
+const _: () = assert!(std::mem::size_of::<Tp2StepArgs>() == 8);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tp2AllReduceArgs {
+    pub state: DPtr,
+    pub local_in: DPtr,
+    pub residual_in: DPtr,
+    pub norm_w: DPtr,
+    pub remote_inbox_base: DPtr,
+    pub local_inbox_base: DPtr,
+    pub remote_flags: DPtr,
+    pub local_flags: DPtr,
+    pub sum_out: DPtr,
+    pub norm_out: DPtr,
+    pub q8_out: DPtr,
+    pub q8_ds_out: DPtr,
+    pub rows: i32,
+    pub hidden: i32,
+    pub slot_stride_elems: i32,
+    pub sync_idx: i32,
+    pub syncs_per_step: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Tp2AllReduceArgs>() == 120);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tp2VocabRedArgs {
+    pub state: DPtr,
+    pub local_logits: DPtr,
+    pub draft_toks: DPtr,
+    pub remote_pkt_base: DPtr,
+    pub local_pkt_base: DPtr,
+    pub remote_flags: DPtr,
+    pub local_flags: DPtr,
+    pub out_toks: DPtr,
+    pub rows: i32,
+    pub local_vocab: i32,
+    pub vocab_offset: i32,
+    pub unpadded_vocab: i32,
+    pub sync_idx: i32,
+    pub syncs_per_step: i32,
+    pub spec_margin: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Tp2VocabRedArgs>() == 96);
+
 

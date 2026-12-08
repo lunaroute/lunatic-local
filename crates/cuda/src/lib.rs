@@ -17,6 +17,8 @@ pub mod runner;
 #[cfg(feature = "cuda")]
 pub mod runtime;
 #[cfg(feature = "cuda")]
+pub mod tp;
+#[cfg(feature = "cuda")]
 pub mod weights;
 
 #[cfg(feature = "cuda")]
