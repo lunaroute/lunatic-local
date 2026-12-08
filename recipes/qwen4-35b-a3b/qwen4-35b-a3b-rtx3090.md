@@ -3,10 +3,10 @@
 Step-by-step recipe to run **Qwen4-35B-A3B** (`qwen4exp`, `35B` MoE + `20.5B` Engram PLE n-gram table + `2B` native `blk.40` MTP = `56.4B` total parameters, `UD-IQ4_XS` 2-shard GGUF) on **1× NVIDIA GeForce RTX 3090 (`TP=1`, 24 GB)** or **2× NVIDIA GeForce RTX 3090 over standard PCIe (`TP=2`, 48 GB, zero NVLink, zero NCCL, zero cuBLAS)**:
 
 - **1× RTX 3090 (`--tp 1`, `HostPread` 20.5B PLE — `0 GiB` extra VRAM)**:
-  - **Lossless Native MTP (`--n-draft 2`):** **137.16 tok/s** `tg128` (**134.52 tok/s** `--n-draft 1`, `99.8 tok/s` plain `m=1`, **1,442.9 tok/s** `pp512`, `128/128` bit-exact plain == MTP parity, `19.75 GiB` VRAM — faster than `llama.cpp` CUDA `sm_86`).
+  - **Lossless Native MTP (`--n-draft 2`):** **154.38 tok/s** `tg128` (**151.84 tok/s** `--n-draft 1`, `119.9 tok/s` plain `m=1`, **1,922.6 tok/s** `pp512`, **1,894.9 tok/s** `pp2048`, `24/24` vs `llama.cpp` & `128/128` bit-exact plain == MTP parity, `19.81 GiB` VRAM — **+17.5% faster** than `llama.cpp` CUDA `sm_86`).
   - **128K Sparse-QSA Long-Context (`--ctx 131072`, auto `Q8_0` KV):** **PASS** exact `125,000`-token NIAH (`"582139"`, **101.71 tok/s** decode, **128.8 ms** Turn-2 `100%`-hit GPU Prefix Cache TTFT, **`21.17 GiB`** VRAM — fits cleanly on a single 24 GB card!).
 - **2× RTX 3090 PCIe-Only (`--tp 2`, Auto `VramSharded` 20.5B PLE — ZERO NVMe I/O!)**:
-  - **Lossless Native MTP (`--n-draft 2`):** **154.43 tok/s** `tg128` (**151.79 tok/s** `--n-draft 1`, `116.1 tok/s` plain `m=1`, `24/24` vs `llama.cpp` & `128/128` bit-exact MTP parity, **`15.96 GiB / card` VRAM** — **+17.4% faster** than `llama.cpp` `2× RTX 3090` `-sm layer`, where `-sm row` fails to load).
+  - **Lossless Native MTP (`--n-draft 2`):** **185.11 tok/s** `tg128` (**180.94 tok/s** `--n-draft 1`, `143.1 tok/s` plain `m=1`, **1,614.8 tok/s** `pp512`, **1,586.1 tok/s** `pp2048`, **`15.96 GiB / card` VRAM** — **+40.7% faster** than `llama.cpp` `2× RTX 3090` `-sm layer`, where `-sm row` fails to load).
   - **128K Sparse-QSA Long-Context (`--tp 2 --ctx 131072`):** **PASS** exact `125,000`-token NIAH (`"582139"`, **`121.49 tok/s` depth decode @ `125K`**, **`105.3 ms` Turn-2 Prefix Cache TTFT**, **`16.75 GiB / card` VRAM** with **all 20.5B PLE parameters resident in VRAM!**).
   - **Live HTTP Serving (`/v1/chat/completions`, `/v1/messages`, `/v1/decisions`, `/v1/systemone`):** `133.8 tok/s` greedy / `90.0 tok/s` sampled, `360 ms` 3-question `/v1/decisions` (`120 ms/q` via GPU prefix caching).
 
