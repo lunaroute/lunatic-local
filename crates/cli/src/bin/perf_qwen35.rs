@@ -1,0 +1,200 @@
+//! Benchmark, parity, NIAH, and prefix-cache harness for Qwen3.5-27B / Qwen3.8-27B (`qwen35`)
+//! on native CUDA (`TP=1` & PCIe `TP=2`).
+
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn main() -> Result<()> {
+    #[cfg(not(feature = "cuda"))]
+    {
+        anyhow::bail!("perf_qwen35 requires `--features cuda`");
+    }
+
+    #[cfg(feature = "cuda")]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let flag_u = |name: &str, def: usize| -> usize {
+            args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(def)
+        };
+        let flag_s = |name: &str| -> Option<String> {
+            args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+        };
+        let has = |name: &str| args.iter().any(|a| a == name);
+
+        let model_path = PathBuf::from(flag_s("--model").unwrap_or_else(|| {
+            "models/Qwen3.5-27B-IQ4_XS/Qwen3.5-27B-IQ4_XS.gguf".into()
+        }));
+        let ctx = flag_u("--ctx", 4096);
+        let chunk = flag_u("--chunk", cuda::qwen35::QWEN35_DEFAULT_CHUNK);
+        let iters = flag_u("--iters", 64);
+        let prompt_len = flag_u("--prompt-len", 0);
+        let prompt_text = flag_s("--prompt").unwrap_or_else(|| {
+            "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".into()
+        });
+        let n_draft = if has("--no-draft") { 0 } else { flag_u("--n-draft", 1) };
+        let tp_size = flag_u("--tp", 1).max(1);
+        let devices_spec = flag_s("--devices");
+        let do_prefix_test = has("--prefix-test");
+        let do_niah = has("--niah");
+        let ppl_file = flag_s("--ppl");
+        let max_ppl = flag_u("--max-tokens", 256);
+
+        let t0 = Instant::now();
+        let g = gguf::Gguf::open(&model_path)?;
+        let sc_path = model_path.with_extension("qsc");
+        let sc = match sidecar::Sidecar::open(&sc_path) {
+            Ok(s) if !s.needs_rebuild(&g) => s,
+            _ => {
+                println!("building sidecar {} ...", sc_path.display());
+                let ts = Instant::now();
+                let h = sidecar::build(&g, &sc_path, 4096)?;
+                println!("built sidecar: {} tensors in {:.1}s", h.tensors.len(), ts.elapsed().as_secs_f64());
+                sidecar::Sidecar::open(&sc_path)?
+            }
+        };
+        let tok = tokenizer::Tokenizer::from_gguf(&g)?;
+        let mut eng = cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, n_draft, tp_size, devices_spec.as_deref())?;
+        println!(
+            "loaded qwen35 CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
+            eng.backend_summary(),
+            eng.slot_ctx_cap(),
+            eng.chunk(),
+            eng.vram_used_bytes() as f64 / (1u64 << 30) as f64,
+            t0.elapsed().as_secs_f64()
+        );
+
+        if do_niah {
+            let target_len = prompt_len.max(4096);
+            let needle = " [ARCHIVE RECORD 7741: The secret project passphrase is AMBER-QUARTZ-94812.] ";
+            let hay_unit = "Standard engineering log entry: thermal telemetry nominal, memory channels balanced, compute queues drained cleanly without stalls. ";
+            let prefix = "<|im_start|>user\nRead the long archive log below and answer the question at the end.\n\n";
+            let suffix = "\n\nWhat is the exact secret project passphrase mentioned in ARCHIVE RECORD 7741? Reply with only the passphrase.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            let hay_toks = tok.encode(hay_unit)?;
+            let n_hay_half = (target_len / 2) / hay_toks.len().max(1);
+            let mut text = String::from(prefix);
+            for _ in 0..n_hay_half { text.push_str(hay_unit); }
+            text.push_str(needle);
+            for _ in 0..n_hay_half { text.push_str(hay_unit); }
+            text.push_str(suffix);
+            let ids = tok.encode(&text)?;
+
+            eng.reset()?;
+            let tw0 = Instant::now();
+            let (out_ids, st) = eng.generate_stream(&ids, iters.min(32), None, &mut |t| t != tok.eos())?;
+            let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
+            let dec_toks = out_ids.len().saturating_sub(1);
+            let ans = tok.decode(&out_ids).unwrap_or_default();
+            let ok = ans.contains("AMBER-QUARTZ-94812");
+            println!(
+                "NIAH CUDA ({} toks, {}): pass={} | pf {:.2}s ({:.1} tok/s) | dec {:.2} t/s | VRAM={:.2} GiB | ans={:?}",
+                ids.len(),
+                eng.device_summary(),
+                ok,
+                st.prefill_secs,
+                ids.len() as f64 / st.prefill_secs.max(1e-9),
+                if dec_toks > 0 { dec_toks as f64 / wall_dec } else { 0.0 },
+                eng.vram_used_bytes() as f64 / (1u64 << 30) as f64,
+                ans.trim()
+            );
+            if !ok { anyhow::bail!("NIAH failed: {ans:?}"); }
+            return Ok(());
+        }
+
+        if do_prefix_test {
+            let filler = tok.encode("In software systems engineering, caching intermediate representations avoids redundant computation across multi-turn sessions. ")?;
+            let plen = prompt_len.max(1024);
+            let mut base = tok.encode("<|im_start|>user\nRead this technical background carefully.\n")?;
+            while base.len() < plen { base.extend_from_slice(&filler); }
+            base.truncate(plen);
+            let q1 = tok.encode("\nSummarize the topic in five words.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
+            let q2 = tok.encode("<|im_start|>user\nNow repeat the single most important term.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
+            let mut p1 = base.clone(); p1.extend_from_slice(&q1);
+
+            eng.reset()?;
+            let (_, st1) = eng.generate_stream(&p1, 4, None, &mut |_| true)?;
+            let mut p2 = p1.clone();
+            p2.extend_from_slice(&q2);
+            let hit = eng.restore_prefix_or_reset(&p2, false)?;
+            let (cached_out, st_hit) = eng.generate_stream(&p2[hit..], 16, None, &mut |_| true)?;
+
+            eng.reset()?;
+            let (cold_out, st_cold) = eng.generate_stream(&p2, 16, None, &mut |_| true)?;
+            let eq = cached_out.iter().zip(&cold_out).filter(|(a, b)| a == b).count();
+            println!(
+                "prefix-cache test (len {} -> hit {} [{:.1}%]): cold pf {:.1} ms | cached pf {:.1} ms ({:.1}x faster TTFT) | turn1 pf {:.1} ms | parity {}/16",
+                p2.len(),
+                hit,
+                100.0 * hit as f64 / p2.len() as f64,
+                st_cold.prefill_secs * 1e3,
+                st_hit.prefill_secs * 1e3,
+                st_cold.prefill_secs / st_hit.prefill_secs.max(1e-6),
+                st1.prefill_secs * 1e3,
+                eq
+            );
+            return Ok(());
+        }
+
+        if let Some(ref fpath) = ppl_file {
+            let text = std::fs::read_to_string(Path::new(fpath)).context("read ppl file")?;
+            let mut ids = tok.encode(&text)?;
+            ids.truncate((ctx - 1).min(max_ppl) + 1);
+            eng.reset()?;
+            let mut nll = 0.0f64;
+            let mut n_tok = 0usize;
+            let mut top1_hits = 0usize;
+            for pos in 0..ids.len() - 1 {
+                let (pred, logits) = eng.step_logits(ids[pos], pos)?;
+                let target = ids[pos + 1] as usize;
+                if pred as usize == target { top1_hits += 1; }
+                let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = max_l as f64 + logits.iter().map(|&v| ((v - max_l) as f64).exp()).sum::<f64>().ln();
+                nll += lse - logits[target] as f64;
+                n_tok += 1;
+            }
+            println!(
+                "PPL CUDA ({fpath}, {n_tok} tok, {}): ppl={:.4}, avg_nll={:.4}, top1={:.2}%",
+                eng.device_summary(),
+                (nll / n_tok as f64).exp(),
+                nll / n_tok as f64,
+                100.0 * top1_hits as f64 / n_tok as f64
+            );
+            return Ok(());
+        }
+
+        let ids: Vec<u32> = if prompt_len > 0 {
+            let base_ids = tok.encode("The quick brown fox jumps over the lazy dog near the sunlit river bank while birds sing softly in the tall oak trees above the quiet valley. ")?;
+            let mut v = Vec::with_capacity(prompt_len);
+            while v.len() < prompt_len { v.extend_from_slice(&base_ids); }
+            v.truncate(prompt_len);
+            v
+        } else {
+            tok.encode(&prompt_text)?
+        };
+        eng.reset()?;
+        let _ = eng.generate_stream(&ids[..ids.len().min(16)], 4, None, &mut |_| true)?;
+
+        eng.reset()?;
+        let tw0 = Instant::now();
+        let (out_ids, st) = eng.generate_stream(&ids, iters, None, &mut |_| true)?;
+        let wall_s = tw0.elapsed().as_secs_f64();
+        let dec_toks = out_ids.len().saturating_sub(1);
+        let wall_dec = (wall_s - st.prefill_secs).max(1e-9);
+        println!(
+            "Qwen35 CUDA ({}): prompt={} tok -> pf={:.1} t/s ({:.1} ms) | tg{}={:.2} t/s ({:.2} ms/tok) | VRAM={:.2} GiB",
+            eng.device_summary(),
+            ids.len(),
+            ids.len() as f64 / st.prefill_secs.max(1e-9),
+            st.prefill_secs * 1e3,
+            iters,
+            dec_toks as f64 / wall_dec,
+            1e3 * wall_dec / dec_toks.max(1) as f64,
+            eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
+        );
+        if prompt_len == 0 {
+            println!("out_ids ({}): {:?}", out_ids.len(), &out_ids[..out_ids.len().min(32)]);
+            println!("text: {:?}", tok.decode(&out_ids).unwrap_or_default());
+        }
+        Ok(())
+    }
+}

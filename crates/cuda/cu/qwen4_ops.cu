@@ -601,10 +601,12 @@ LF_KERNEL(q4_ple_conv_add, Q4PleArgs) {
 // `grid = [ceil(conv_dim / 256), 1, 1], block = [256, 1, 1]`.
 LF_KERNEL(q4_gdn_conv_silu, Q4GdnArgs) {
     int c = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    int key_dim = a.n_k_heads * a.d_state;
-    int val_dim = a.n_v_heads * a.d_state;
+    int d_state = a.d_state & 0xFFFF;
+    bool split_qkvz = (a.d_state & 0x10000) != 0;
+    int key_dim = a.n_k_heads * d_state;
+    int val_dim = a.n_v_heads * d_state;
     int conv_dim = 2 * key_dim + val_dim;
-    int qkvz_dim = conv_dim + val_dim;
+    int qkvz_dim = split_qkvz ? conv_dim : (conv_dim + val_dim);
     if (c >= conv_dim || a.m <= 0) return;
 
     uint32_t src_slot = a.frame[1];
@@ -647,7 +649,8 @@ LF_KERNEL(q4_gdn_qk_norm_gb, Q4GdnArgs) {
     int lane = tid & 31;
     int nk = a.n_k_heads;
     int nv = a.n_v_heads;
-    int hd = a.d_state;
+    int hd = a.d_state & 0xFFFF;
+    bool split_ba = (a.d_state & 0x10000) != 0;
     int conv_dim = (2 * nk + nv) * hd;
 
     if (wg < 2 * nk) {
@@ -660,12 +663,19 @@ LF_KERNEL(q4_gdn_qk_norm_gb, Q4GdnArgs) {
         float inv = rsqrtf(tot + a.eps);
         if (tid < hd) a.qkv_silu[off + tid] = v * inv;
     } else if (tid < nv) {
-        int64_t ba_off = (int64_t)m * (2 * nv);
-        float b_raw = a.ba[ba_off + tid];
-        float a_raw = a.ba[ba_off + nv + tid] + a.ssm_dt[tid];
+        float b_raw, a_raw;
+        if (split_ba) {
+            b_raw = a.ba[(int64_t)m * nv + tid];
+            a_raw = a.ba[(int64_t)(a.m + m) * nv + tid] + a.ssm_dt[tid];
+        } else {
+            int64_t ba_off = (int64_t)m * (2 * nv);
+            b_raw = a.ba[ba_off + tid];
+            a_raw = a.ba[ba_off + nv + tid] + a.ssm_dt[tid];
+        }
+        int64_t gb_off = (int64_t)m * (2 * nv);
         float sp = (a_raw > 20.f) ? a_raw : log1pf(expf(a_raw));
-        a.gb[ba_off + tid] = a.ssm_a[tid] * sp;       // g[0..nv]
-        a.gb[ba_off + nv + tid] = lf_sigmoid(b_raw);  // beta[nv..2*nv]
+        a.gb[gb_off + tid] = a.ssm_a[tid] * sp;       // g[0..nv]
+        a.gb[gb_off + nv + tid] = lf_sigmoid(b_raw);  // beta[nv..2*nv]
     }
 }
 
@@ -675,7 +685,7 @@ LF_KERNEL(q4_gdn_qk_norm_gb, Q4GdnArgs) {
 LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
     int h = (int)blockIdx.x;
     int chunk = (int)blockIdx.y; // 0..3
-    if (h >= a.n_v_heads || chunk >= 4 || a.d_state != 128 || a.m <= 0) return;
+    if (h >= a.n_v_heads || chunk >= 4 || (a.d_state & 0xFFFF) != 128 || a.m <= 0) return;
 
     int lane = (int)threadIdx.x & 31;
     int warp = (int)threadIdx.x >> 5; // 0..3
@@ -746,13 +756,14 @@ LF_KERNEL(q4_gdn_norm_gate_q8, Q4GdnArgs) {
     __shared__ float sm[4];
     int h = (int)blockIdx.x;
     int m = (int)blockIdx.y;
-    if (h >= a.n_v_heads || m >= a.m || a.d_state != 128) return;
+    if (h >= a.n_v_heads || m >= a.m || (a.d_state & 0xFFFF) != 128) return;
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
     int key_dim = a.n_k_heads * 128;
     int val_dim = a.n_v_heads * 128;
+    bool split_qkvz = (a.d_state & 0x10000) != 0;
     int conv_dim = 2 * key_dim + val_dim;
     int qkvz_dim = conv_dim + val_dim;
 
@@ -761,10 +772,15 @@ LF_KERNEL(q4_gdn_norm_gate_q8, Q4GdnArgs) {
     float ss = lf_warp_sum(v * v);
     if (lane == 0) sm[wid] = ss;
     __syncthreads();
-    float sc = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.f / 128.f) + a.eps);
+    bool use_silu_gate = (a.eps < 0.f);
+    float pos_eps = fabsf(a.eps);
+    float sc = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.f / 128.f) + pos_eps);
 
-    float zv = a.qkvz[(int64_t)m * qkvz_dim + conv_dim + h * 128 + tid];
-    float y = (v * sc * a.ssm_norm[tid]) * lf_sigmoid(zv);
+    float zv = split_qkvz
+        ? a.qkvz[((int64_t)m * a.n_v_heads + h) * 128 + tid]
+        : a.qkvz[(int64_t)m * qkvz_dim + conv_dim + h * 128 + tid];
+    float gate_val = use_silu_gate ? lf_silu(zv) : lf_sigmoid(zv);
+    float y = (v * sc * a.ssm_norm[tid]) * gate_val;
     int64_t ds_off = ((int64_t)m * a.n_v_heads + h) * 8 + wid * 2;
     q4_warp_store_bf16_q8(y, d_off + wid * 32, ds_off, a.out_bf16, a.out_q8, a.out_ds);
 }

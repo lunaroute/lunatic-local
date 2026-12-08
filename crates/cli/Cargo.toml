@@ -29,6 +29,10 @@ name = "perf_flint"
 path = "src/bin/perf_flint.rs"
 
 [[bin]]
+name = "perf_qwen35"
+path = "src/bin/perf_qwen35.rs"
+
+[[bin]]
 name = "cpu_gemv"
 path = "src/bin/cpu_gemv.rs"
 required-features = ["vulkan"]

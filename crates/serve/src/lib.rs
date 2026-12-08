@@ -176,11 +176,12 @@ impl Engine {
             if prefer_cuda {
                 let g = gguf::Gguf::open(model)?;
                 let arch = g.meta.get_str("general.architecture").unwrap_or("");
-                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint") || !cfg!(feature = "vulkan") || tp_size > 1 {
+                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
                     let is_qwen4 = arch == "qwen4exp";
                     let is_flint = arch == "flint";
+                    let is_qwen35 = arch == "qwen35";
                     drop(g);
                     let ctx_usize = ctx as usize;
                     let runner = if is_qwen4 {
@@ -204,6 +205,10 @@ impl Engine {
                         };
                         let eff_chunk = chunk.unwrap_or(def_ch);
                         cuda::CudaEngine::open_flint(model, ctx_usize, eff_chunk, tp_size, devices_spec)?
+                    } else if is_qwen35 {
+                        let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
+                        let eff_chunk = chunk.unwrap_or(cuda::qwen35::QWEN35_DEFAULT_CHUNK);
+                        cuda::CudaEngine::open_qwen35(model, ctx_usize, eff_chunk, eff_nd, tp_size, devices_spec)?
                     } else {
                         let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
                         let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 2048 });
@@ -231,7 +236,7 @@ impl Engine {
                         )?
                     };
                     let mut extra_stops = Vec::new();
-                    let stop_strs: &[&str] = if is_qwen4 {
+                    let stop_strs: &[&str] = if is_qwen4 || is_qwen35 {
                         &["<|im_end|>"]
                     } else if is_flint {
                         &["<|end_of_text|>", "<|user|>", "<|observation|>"]

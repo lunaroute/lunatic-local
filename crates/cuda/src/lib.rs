@@ -17,6 +17,8 @@ pub mod params;
 #[cfg(feature = "cuda")]
 pub mod qsc_cuda;
 #[cfg(feature = "cuda")]
+pub mod qwen35;
+#[cfg(feature = "cuda")]
 pub mod qwen4;
 #[cfg(feature = "cuda")]
 pub mod runner;
@@ -31,6 +33,8 @@ pub mod weights;
 pub use engine::CudaEngine;
 #[cfg(feature = "cuda")]
 pub use flint::{FlintCuda, FlintCudaConfig};
+#[cfg(feature = "cuda")]
+pub use qwen35::{Qwen35Cuda, Qwen35CudaConfig};
 #[cfg(feature = "cuda")]
 pub use qwen4::{PleModePref, Qwen4Cuda, Qwen4CudaConfig};
 #[cfg(feature = "cuda")]
