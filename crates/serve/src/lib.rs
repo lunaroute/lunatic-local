@@ -116,7 +116,7 @@ impl Engine {
                 let _ = draft_path;
                 let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
                 let ctx_usize = ctx as usize;
-                let auto_long = ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
+                let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
                 let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
                 let slots = std::env::var("LUNATIC_SLOTS")
                     .ok()
@@ -181,7 +181,7 @@ impl Engine {
                     let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
                     drop(g);
                     let ctx_usize = ctx as usize;
-                    let auto_long = ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
+                    let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
                     let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 2048 });
                     let slots = std::env::var("LUNATIC_SLOTS")
                         .ok()

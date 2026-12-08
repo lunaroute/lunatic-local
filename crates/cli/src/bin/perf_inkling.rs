@@ -486,7 +486,7 @@ fn main() -> Result<()> {
         {
             let default_ctx = if niah_len > 32_768 { niah_len + 4096 } else { 32_768 };
             let ctx = flag_u32("--ctx", default_ctx as u32) as usize;
-            let default_chunk = if ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD { 1024 } else { 4096 };
+            let default_chunk = if tp_size <= 1 && ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD { 1024 } else { 4096 };
             let chunk = flag_u32("--chunk", default_chunk as u32) as usize;
             return run_cuda(
                 model,

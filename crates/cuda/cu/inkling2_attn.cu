@@ -32,6 +32,19 @@ LF_DEV uint4 ink2_load_fp8x8_to_bf16(const void* base, int64_t idx, float inv_sc
     uint2 raw = *(const uint2*)((const uint8_t*)base + idx);
     uint32_t words[2] = {raw.x, raw.y};
     uint32_t out_u32[4];
+#if LF_ARCH >= 800
+    __nv_bfloat162 sc2 = __float2bfloat162_rn(inv_scale);
+    uint32_t sc_u = *(const uint32_t*)&sc2;
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        uint32_t u = words[w];
+        uint32_t b01 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(u & 0xFFFFu));
+        uint32_t b23 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(u >> 16));
+        uint32_t z = 0u;
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(out_u32[2 * w + 0]) : "r"(b01), "r"(sc_u), "r"(z));
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(out_u32[2 * w + 1]) : "r"(b23), "r"(sc_u), "r"(z));
+    }
+#else
 #pragma unroll
     for (int w = 0; w < 2; ++w) {
         uint32_t u = words[w];
@@ -44,6 +57,7 @@ LF_DEV uint4 ink2_load_fp8x8_to_bf16(const void* base, int64_t idx, float inv_sc
         out_u32[2 * w + 0] = *(const uint32_t*)&b01;
         out_u32[2 * w + 1] = *(const uint32_t*)&b23;
     }
+#endif
     return make_uint4(out_u32[0], out_u32[1], out_u32[2], out_u32[3]);
 }
 

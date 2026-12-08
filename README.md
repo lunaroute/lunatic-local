@@ -10,6 +10,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 | Platform | Backend | Status |
 |---|---|---|
 | **NVIDIA Blackwell** (RTX 5090, `sm_120a`, 32 GB GDDR7) | CUDA (native FP4/FP8 MMA + CUDA Graphs) | **Supported** (tuned & benchmarked) |
+| **NVIDIA Ampere** (1× or 2× RTX 3090 PCIe `TP=1\|2`, `sm_86`, 24/48 GB GDDR6X) | CUDA (native `IMMA.16816` `2*E2M1` + zero-NCCL PCIe `TP=2` CUDA Graphs) | **Supported** (tuned & benchmarked) |
 | **AMD RDNA 3.5 APUs** (Radeon 890M `gfx1150` / Strix Halo `gfx1151`, UMA) | Vulkan compute (`RADV`, INT8/FP16 WMMA + ACE) | **Supported** (tuned & benchmarked) |
 | **Intel Panther Lake** (Arc B390 / Xe3 iGPU, UMA) | Vulkan compute | **Supported** (tuned & benchmarked) |
 | **AMD discrete GPUs** (RDNA 3 / RDNA 4) | Vulkan compute (`RADV`) | **Supported** (Wave32 WMMA + Wave64 GEMV) |
@@ -75,8 +76,8 @@ git tag v0.3.0 && git push origin v0.3.0
 # Default Vulkan build (Intel/AMD/Linux with glslc)
 cargo build --release --bin lunatic-local
 
-# Native NVIDIA Blackwell CUDA build (sm_120a, no glslc/Vulkan required)
-CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bins
+# Native NVIDIA Blackwell + Ampere dual-arch CUDA build (embeds both sm_120a & sm_86 cubins, zero cuBLAS/NCCL, no glslc/Vulkan required)
+cargo build --release --no-default-features --features cuda --bins
 ```
 
 ### Serve a model
@@ -96,6 +97,16 @@ CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bi
 
 # NVIDIA RTX 5090 @ 512K context (fits full 520K context + DSpark in 26.57 GiB VRAM!)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 524288
+
+# 1x NVIDIA RTX 3090 (24 GB, sm_86, TP=1): native HF (246.6 tok/s tg128, 19.14 GiB) or GGUF + DSpark (206.1 tok/s tg128, 17.63 GiB)
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 1 --port 8080 --ctx 32768
+./target/release/lunatic-local serve models/Inkling-2-Mini-UD-IQ4_XS.gguf --draft models/dspark-Inkling-2-Mini-Q8_0.gguf --tp 1 --port 8080 --ctx 32768
+
+# 2x NVIDIA RTX 3090 over PCIe (48 GB, sm_86, TP=2, zero NVLink / zero NCCL):
+# 287.4 tok/s tg128 (10.90 GiB/card), full 512K context (15.52 GiB/card), or 64-slot concurrent serving (667.1 tok/s, 15.14 GiB/card)
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --port 8080 --ctx 32768
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --port 8080 --ctx 524288
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --slots 64 --ctx 4096 --host 0.0.0.0 --port 8080
 
 # Vulkan (Intel/AMD): first run automatically builds the faithful .qsc sidecar cache if missing
 ./target/release/lunatic-local serve models/Inkling-2-Mini-UD-IQ4_XS.gguf \
@@ -149,9 +160,9 @@ curl -s http://127.0.0.1:8080/v1/systemone \
 
 ```
 lunatic-local sidecar build <model.gguf> [--align N]
-lunatic-local info <model.gguf> [--ctx N] [--slots N]
+lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
 lunatic-local bench <model.gguf> [--iters N]
-lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
+lunatic-local serve <model.gguf | ckpt_dir> [--tp 1|2] [--devices <d0[,d1]>] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
 ```
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
@@ -236,6 +247,38 @@ At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out 
 | `INK_NO_PREFIX_CACHE` | `0` | Set `1` to disable pinned-host zero-VRAM chunk-boundary `PrefixCache`. |
 | `INK_NO_W16` | `0` | Set `1` to cap speculative verification graphs at `w <= 8` instead of super-wide `w <= 16` + `SuffixHashTable`. |
 | `INK_ASCII_SL_BONUS` | `1.10` | Score multiplier for printable ASCII/code byte-BPE tokens when building the `32K` `MtpShortlist` from `tokenizer.json`. |
+| `--tp 1\|2` / `LUNATIC_TP` | `1` | Shard inference across `1` or `2` CUDA GPUs via zero-NCCL PCIe posted-write CUDA Graphs (`PeerBarPush` / `HostMappedPush`). |
+| `--devices d0[,d1]` / `LUNATIC_DEVICES` | *auto co-quadrant* | Explicit CUDA device ordinals (defaults to auto-detecting a co-root-complex PCIe GPU pair when `--tp 2`). |
+
+## Benchmarks (NVIDIA GeForce RTX 3090 — 1× 24 GB `TP=1` & 2× 48 GB PCIe-Only `TP=2`, `sm_86` CUDA)
+
+Measured on an AMD EPYC 7262 PCIe Gen4 host with **NVIDIA GeForce RTX 3090** GPUs (24 GB GDDR6X @ `936 GB/s` each, CC `8.6` / `sm_86`, standard `NODE` Root Complex PCIe topology with **no NVLink and no P2P BAR access**, driver `620.70.10`, CUDA `13.5`) across **both** native HuggingFace safetensors (`thinkingmachines/Inkling-2-Mini` + `mtp.safetensors`) and `.gguf`/`.qsc` (`unsloth/Inkling-2-Mini-GGUF`: `Inkling-2-Mini-UD-IQ4_XS.gguf` + `dspark-Inkling-2-Mini-Q8_0.gguf`) against clean upstream `llama.cpp` `65c9b15` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`). See [`recipes/inkling-2-mini/inkling-2-mini-rtx3090.md`](recipes/inkling-2-mini/inkling-2-mini-rtx3090.md) for reproduction commands.
+
+### 1. Single-Card (`1× RTX 3090`, `TP=1`) & Dual-Card PCIe (`2× RTX 3090`, `TP=2`) Decode, Prefill & PPL (`ctx = 32,768`)
+
+| GPUs | Engine / Checkpoint | `pp512` (t/s) | `pp4096` (t/s) | `tg128` Lossless | `tg512` Lossless | Plain (`m=1`) | PPL (`README.md` 1400 tok) | VRAM / Card |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| **1× 3090** (`TP=1`) | **`lunatic-local` CUDA (HF native + `mtp.safetensors`)** | **2,059.6** | **2,610.6** | **246.62 t/s** *(**270.74** `--spec-margin 0.7`)* | **161.83 t/s** | **92.54 t/s** | **6.5916** *(5/5 exact)* | **19.14 GiB** |
+| **1× 3090** (`TP=1`) | **`lunatic-local` CUDA (`UD-IQ4_XS.gguf` + `dspark-Q8_0.gguf`)** | **1,582.0** | **1,993.5** | **206.14 t/s** *(4.85 ms/tok)* | **134.11 t/s** | **90.12 t/s** | **6.5286** *(5/5 exact)* | **17.63 GiB** |
+| **1× 3090** | `llama.cpp` `65c9b15` CUDA + DSpark (`llama-server`, best `n_max=3`) | 2,506.1 | 2,233.9 | 112.63 t/s *(83.12 @ `n_max=8`)* | — | 88.24 t/s | ~6.53 | ~19.8 GiB |
+| **2× 3090** (`TP=2` PCIe) | **`lunatic-local` CUDA (`HostMappedPush`, HF native + `mtp`)** | **1,769.9** | **2,158.5** | **287.39 t/s** *(3.48 ms/tok)* | **218.99 t/s** | **107.19 t/s** | **6.6135** | **10.90 GiB** |
+| **2× 3090** (`TP=2` PCIe) | **`lunatic-local` CUDA (`HostMappedPush`, `UD-IQ4_XS.gguf` + `dspark`)** | **1,460.2** | **1,883.4** | **262.42 t/s** *(3.81 ms/tok)* | **160.24 t/s** | **105.23 t/s** | **6.5462** *(5/5 exact)* | **10.16 GiB** |
+| **2× 3090** (PCIe) | `llama.cpp` `65c9b15` CUDA (`-sm row` tensor parallel) | *Fails to load* | *Fails to load* | *`CUDA0 does not support split buffers`* | — | — | — | — |
+| **2× 3090** (PCIe) | `llama.cpp` `65c9b15` CUDA (`-sm layer` pipeline split) | 543.2 | 521.9 | *OOM w/ DSpark @ 32K* | — | 27.98 t/s | — | ~11.5 GiB |
+
+### 2. Long-Context NIAH (`128K` on `1× 3090` & `512K` on `2× 3090`) and Multi-Slot Serving
+
+| Configuration | Workload | Result / Accuracy | Throughput | VRAM / Card |
+|---|---|---|---|---:|
+| **1× RTX 3090 (`--tp 1 --ctx 135168`)** | **128K NIAH (`131,072` tok, `kv_fp8`)** | **PASS** (`"739184"`) | **2,054.1 t/s** prefill, **121.63 t/s** `tg128` (`46.3 t/s` plain) | **21.09 GiB** |
+| **2× RTX 3090 (`--tp 2 --ctx 524288`)** | **512K NIAH (`520,000` tok, `kv_fp8`)** | **PASS** (`"739184"`) | **1,314.9 t/s** avg prefill, **57.23 t/s** `tg128` @ `507K` (`21.0 t/s` plain) | **15.52 GiB** |
+| **1× RTX 3090 (`--tp 1 --slots 16 --ctx 4096`)** | **16-Concurrent HTTP `/v1/chat/completions`** | `16 × 128 = 2,048` tok | **522.6 tok/s** e2e wall-clock | **20.75 GiB** *(21,251 MiB)* |
+| **2× RTX 3090 (`--tp 2 --slots 64 --ctx 4096`)** | **64-Concurrent HTTP `/v1/chat/completions`** | `64 × 128 = 8,192` tok | **667.1 tok/s** (`temp=1.0, top_p=0.95`) / **633.2 tok/s** (`temp=0.0`) | **15.14 GiB** *(15,505 MiB)* |
+
+Key RTX 3090 (`sm_86`) & PCIe `TP=2` architectural highlights:
+- **Lossless `2 * E2M1 -> int8` Ampere `IMMA.16816` (`284 TOPS`) + branchless SIMD `E4M3x2 -> F16x2/BF16x2`**: Evaluates `NVFP4` MoE weights (`L0..19` in both HF safetensors and `UD-IQ4_XS.gguf`) at full integer Tensor Core rate with dual-tile `b`-operand reuse (`102 µs` `w13_m8`, `54 µs` `w2_m8`) and zero-shuffle shared-memory `HMMA.16816` prefill (`STACK:0, LOCAL:0` across every `sm_86` kernel).
+- **Zero-NCCL 1-Shot Posted-Write PCIe `TP=2` Inside CUDA Graphs (`tp_comm.cu`)**: Auto-detects co-quadrant PCIe GPU pairs and benchmarks P2P BAR (`PeerBarPush`) vs portable pinned host DRAM (`HostMappedPush`), executing all 96 per-step BF16 all-reduces + 16-byte vocab-parallel argmax packet reduction completely inside captured `w <= 16` CUDA Graphs with zero per-layer host CPU syncs (`0` Hazards under `compute-sanitizer --tool racecheck`).
+- **Lossless Sub-Block `K`-Splitting for GGUF Superblocks**: Automatically re-packs `256`-element `IQ4_XS` rows into lossless `32`-element `IQ4_NL` blocks whenever a `TP=2` `K`-dimension split (`1152 / 2 = 576`) straddles a 256-element superblock boundary (`5/5` bit-exact greedy parity, `PPL = 6.5462` vs `6.5286`).
 
 ## Benchmarks (AMD RDNA 3.5 — Radeon 890M `gfx1150`, RADV Vulkan)
 

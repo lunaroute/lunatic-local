@@ -498,7 +498,7 @@ impl QscMoeExperts {
             up_cap,
         };
 
-        if total_pairs <= 16 {
+        if total_pairs <= 128 {
             let g13 = [total_pairs as u32, (self.inter as u32).div_ceil(32), 1];
             let g2 = [total_pairs as u32, (self.hidden as u32).div_ceil(8), 1];
             unsafe {

@@ -432,6 +432,13 @@ impl CudaEngine {
         }
     }
 
+    pub fn debug_read_captured_taps(&self, row: usize) -> Result<Vec<Vec<f32>>> {
+        match self {
+            Self::InklingTp1(r) => r.debug_read_captured_taps(row),
+            Self::InklingTp2(tp) => tp.rank0.debug_read_captured_taps(row),
+        }
+    }
+
     pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
         match self {
             Self::InklingTp1(r) => r.step_m1(tok, pos),

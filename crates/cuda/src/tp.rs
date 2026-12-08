@@ -167,11 +167,11 @@ impl TpRankEndpoints {
             syncs_per_step: self.syncs_per_step,
             eps,
         };
-        // Single CTA for decode/verify (`total <= 65,536` or fused RMSNorm); up to 16 co-resident CTAs for large prefill!
+        // Single CTA for decode/verify (`total <= 65,536` or fused RMSNorm); up to 64 co-resident CTAs for large prefill!
         let ctas = if norm_w != 0 || total <= 65_536 {
             1u32
         } else {
-            (total as u32).div_ceil(8 * 256 * 8).clamp(1, 16)
+            (total as u32).div_ceil(8 * 256 * 2).clamp(1, 64)
         };
         unsafe { kernels.launch("tp2_push_sum_bf16", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut a) }
     }

@@ -2605,6 +2605,21 @@ impl InklingCuda {
         self.step_logits_inner(tok, pos, cap_taps)
     }
 
+    pub fn debug_read_captured_taps(&self, row: usize) -> Result<Vec<Vec<f32>>> {
+        let h = self.cfg.text.hidden_size;
+        let mut out = Vec::with_capacity(self.scratch.d_captured_taps.len());
+        for buf in &self.scratch.d_captured_taps {
+            let mut raw = vec![0u8; h * 2];
+            buf.read(row * h * 2, &mut raw)?;
+            let v: Vec<f32> = raw
+                .chunks_exact(2)
+                .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                .collect();
+            out.push(v);
+        }
+        Ok(out)
+    }
+
     /// Single-pass evaluation returning `(softcapped_final_logits[..unpadded_vocab_size], cached_tokens=0)`.
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() {
@@ -4236,7 +4251,7 @@ impl InklingCuda {
             BatchMode::RaggedPrefill { num_segs } => Some(num_segs),
             _ => None,
         };
-        let inline_m1_commit = commit_conv && (n_rows == 1 || is_mslot_dec) && t_cfg.head_dim <= 128 && fuse_combine_sconv;
+        let inline_m1_commit = commit_conv && (n_rows == 1 || is_mslot_dec) && t_cfg.head_dim <= 128 && t_cfg.sconv_kernel_size <= 8;
         let vslot = &self.slot.visits[visit];
         let (k_conv_ptr, v_conv_ptr, attn_conv_ptr, mlp_conv_ptr, k_cache_ptr, v_cache_ptr, eff_cache_mode, eff_cache_cap, pos_ptr) =
             if is_mslot_dec || ragged_segs.is_some() {
@@ -4427,7 +4442,8 @@ impl InklingCuda {
                 &mut gqa,
             )?;
         } else if fast_gqa && t_cfg.d_rel <= 16 && n_rows >= 64 {
-            let use_fp8_fa = self.opts.fp8_prefill_attn_auto
+            let use_fp8_fa = (self.sm.has_fp8_hw() || self.force_fp8_prefill_attn)
+                && self.opts.fp8_prefill_attn_auto
                 && !is_local
                 && vslot.cache_mode == 2
                 && group == 3
@@ -4814,6 +4830,7 @@ impl InklingCuda {
         let total_pairs = n_rows * t_cfg.num_experts_per_tok;
         let bias_ptr = lw.gate_b.as_ref().map_or(0, DeviceBuffer::ptr);
         let is_mxfp8_layer = matches!(&lw.experts, DevExperts::Mxfp8 { .. });
+        let is_qsc_layer = matches!(&lw.experts, DevExperts::Qsc(_));
         let is_repacked_moe = match &lw.experts {
             DevExperts::Nvfp4 { repacked, .. } | DevExperts::Mxfp8 { repacked, .. } => *repacked,
             DevExperts::Bf16 { .. } | DevExperts::Qsc(_) => false,
@@ -4825,6 +4842,7 @@ impl InklingCuda {
             && fuse_combine_sconv;
         let fast_moe_row_cap = if is_mslot_dec { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH };
         let run_fast_m8_moe = !run_persist_moe
+            && !is_qsc_layer
             && n_rows <= fast_moe_row_cap
             && total_pairs <= 512
             && t_cfg.n_routed_experts <= 256

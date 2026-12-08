@@ -1712,20 +1712,158 @@ impl InklingWeights {
 
             let gu_scales = gguf_f32(g, &format!("blk.{l}.ffn_gate_up_exps.scale")).ok();
             let dn_scales = gguf_f32(g, &format!("blk.{l}.ffn_down_exps.scale")).ok();
-            let experts = DevExperts::Qsc(crate::qsc_cuda::QscMoeExperts::upload(
-                ctx,
-                sc,
-                &format!("blk.{l}.ffn_gate_up_exps.weight"),
-                gu_scales.as_deref(),
-                &format!("blk.{l}.ffn_down_exps.weight"),
-                dn_scales.as_deref(),
-                t.n_routed_experts,
-                ft.intermediate_size,
-                h,
-                tp_rank,
-                tp_size,
-                dontneed,
-            )?);
+            let gu_name = format!("blk.{l}.ffn_gate_up_exps.weight");
+            let dn_name = format!("blk.{l}.ffn_down_exps.weight");
+            let e13_opt = sc.tensor(&gu_name);
+            let e2_opt = sc.tensor(&dn_name);
+            let full_inter = ft.intermediate_size;
+            let inter = t.intermediate_size;
+            let inter0 = tp_rank * inter;
+            let e_cnt = t.n_routed_experts;
+            let can_fast_nvfp4 = !crate::runner::env_flag("INK_FORCE_QSC_NVFP4")
+                && inter.is_multiple_of(16)
+                && h.is_multiple_of(16)
+                && e13_opt.is_some_and(|e| e.canonical == Canonical::Nvfp4)
+                && e2_opt.is_some_and(|e| e.canonical == Canonical::Nvfp4);
+
+            let experts = if can_fast_nvfp4 {
+                let e13 = e13_opt.unwrap();
+                let e2 = e2_opt.unwrap();
+                let repack_8b = |src8: &[u8], dst8: &mut [u8]| {
+                    for j in 0..4 {
+                        let a = src8[2 * j];
+                        let b = src8[2 * j + 1];
+                        dst8[j] = (a & 0x0F) | ((b & 0x0F) << 4);
+                        dst8[4 + j] = (a >> 4) | (b & 0xF0);
+                    }
+                };
+                let c13_src = sc.codes(e13);
+                let p13_src = sc.params(e13);
+                let rc13 = h / 2;
+                let rp13 = h / 16;
+                let mut w13_v = vec![0u8; e_cnt * 2 * inter * rc13];
+                let mut s13_v = vec![0u8; e_cnt * 2 * inter * rp13];
+                std::thread::scope(|scope| {
+                    let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(1, 16);
+                    let exp_per = e_cnt.div_ceil(n_thr).max(1);
+                    let mut w_rest = w13_v.as_mut_slice();
+                    let mut s_rest = s13_v.as_mut_slice();
+                    for tid in 0..n_thr {
+                        let e0 = tid * exp_per;
+                        if e0 >= e_cnt {
+                            break;
+                        }
+                        let ec = (e_cnt - e0).min(exp_per);
+                        let (wc, wn) = w_rest.split_at_mut(ec * 2 * inter * rc13);
+                        let (sc_sl, sn) = s_rest.split_at_mut(ec * 2 * inter * rp13);
+                        w_rest = wn;
+                        s_rest = sn;
+                        scope.spawn(move || {
+                            for le in 0..ec {
+                                let exp = e0 + le;
+                                let src_exp_base = exp * 2 * full_inter;
+                                for r in 0..inter {
+                                    for (pair_off, src_r) in [(0usize, src_exp_base + inter0 + r), (1usize, src_exp_base + full_inter + inter0 + r)] {
+                                        let dst_r = (le * 2 * inter) + 2 * r + pair_off;
+                                        let sc_in = &c13_src[src_r * rc13..(src_r + 1) * rc13];
+                                        let sc_out = &mut wc[dst_r * rc13..(dst_r + 1) * rc13];
+                                        for (chunk_in, chunk_out) in sc_in.chunks_exact(8).zip(sc_out.chunks_exact_mut(8)) {
+                                            repack_8b(chunk_in, chunk_out);
+                                        }
+                                        sc_sl[dst_r * rp13..(dst_r + 1) * rp13]
+                                            .copy_from_slice(&p13_src[src_r * rp13..(src_r + 1) * rp13]);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let c2_src = sc.codes(e2);
+                let p2_src = sc.params(e2);
+                let full_rc2 = full_inter / 2;
+                let full_rp2 = full_inter / 16;
+                let rc2 = inter / 2;
+                let rp2 = inter / 16;
+                let c2_off = inter0 / 2;
+                let p2_off = inter0 / 16;
+                let tot_r2 = e_cnt * h;
+                let mut w2_v = vec![0u8; tot_r2 * rc2];
+                let mut s2_v = vec![0u8; tot_r2 * rp2];
+                std::thread::scope(|scope| {
+                    let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(1, 16);
+                    let row_per = tot_r2.div_ceil(n_thr).max(1);
+                    let mut w_rest = w2_v.as_mut_slice();
+                    let mut s_rest = s2_v.as_mut_slice();
+                    for tid in 0..n_thr {
+                        let r0 = tid * row_per;
+                        if r0 >= tot_r2 {
+                            break;
+                        }
+                        let rc = (tot_r2 - r0).min(row_per);
+                        let (wc, wn) = w_rest.split_at_mut(rc * rc2);
+                        let (sc_sl, sn) = s_rest.split_at_mut(rc * rp2);
+                        w_rest = wn;
+                        s_rest = sn;
+                        scope.spawn(move || {
+                            for lr in 0..rc {
+                                let gr = r0 + lr;
+                                let sc_in = &c2_src[gr * full_rc2 + c2_off..gr * full_rc2 + c2_off + rc2];
+                                let sc_out = &mut wc[lr * rc2..(lr + 1) * rc2];
+                                for (chunk_in, chunk_out) in sc_in.chunks_exact(8).zip(sc_out.chunks_exact_mut(8)) {
+                                    repack_8b(chunk_in, chunk_out);
+                                }
+                                sc_sl[lr * rp2..(lr + 1) * rp2]
+                                    .copy_from_slice(&p2_src[gr * full_rp2 + p2_off..gr * full_rp2 + p2_off + rp2]);
+                            }
+                        });
+                    }
+                });
+                if dontneed {
+                    sc.advise_dontneed(e13);
+                    sc.advise_dontneed(e2);
+                }
+
+                let can_repack = (2 * inter).is_multiple_of(16) && h.is_multiple_of(64) && inter.is_multiple_of(64);
+                let (w13, w13_scale, w2, w2_scale) = if can_repack {
+                    let repack_staging = DeviceBuffer::alloc(ctx, (e_cnt * 2 * inter * rc13).max(e_cnt * h * rc2).max(16))?;
+                    (
+                        repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", &w13_v, e_cnt, 2 * inter, rc13, 32)?,
+                        repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", &s13_v, e_cnt, 2 * inter, rp13, 4)?,
+                        repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", &w2_v, e_cnt, h, rc2, 32)?,
+                        repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", &s2_v, e_cnt, h, rp2, 4)?,
+                    )
+                } else {
+                    (upload_bytes(ctx, &w13_v)?, upload_bytes(ctx, &s13_v)?, upload_bytes(ctx, &w2_v)?, upload_bytes(ctx, &s2_v)?)
+                };
+                let ones_e = vec![1.0f32; e_cnt];
+                DevExperts::Nvfp4 {
+                    w13,
+                    w13_scale,
+                    w13_amax: upload_f32s(ctx, gu_scales.as_deref().unwrap_or(&ones_e))?,
+                    w13_denom: upload_f32s(ctx, &[1.0f32])?,
+                    w2,
+                    w2_scale,
+                    w2_amax: upload_f32s(ctx, dn_scales.as_deref().unwrap_or(&ones_e))?,
+                    w2_denom: upload_f32s(ctx, &[1.0f32])?,
+                    repacked: can_repack,
+                }
+            } else {
+                DevExperts::Qsc(crate::qsc_cuda::QscMoeExperts::upload(
+                    ctx,
+                    sc,
+                    &gu_name,
+                    gu_scales.as_deref(),
+                    &dn_name,
+                    dn_scales.as_deref(),
+                    t.n_routed_experts,
+                    ft.intermediate_size,
+                    h,
+                    tp_rank,
+                    tp_size,
+                    dontneed,
+                )?)
+            };
 
             let gate_b = if t.use_gate_bias {
                 Some(upload_f32s(ctx, &gguf_f32(g, &format!("blk.{l}.exp_probs_b.bias"))?)?)

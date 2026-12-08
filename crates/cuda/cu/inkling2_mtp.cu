@@ -3977,6 +3977,51 @@ LF_KERNEL(ink2_fp8_tc_gemm_128x128, Ink2Fp8TcGemmArgs) {
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             int k_off = ks * 32;
+#if LF_ARCH >= 800 && LF_ARCH < 1200
+            uint32_t ha[2][4];
+            float sa0[2], sa1[2];
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                int nr = wn * 32 + ni * 16;
+                ha[ni][0] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + g][k_off + 2 * t0]);
+                ha[ni][1] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + 8 + g][k_off + 2 * t0]);
+                ha[ni][2] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + g][k_off + 8 + 2 * t0]);
+                ha[ni][3] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + 8 + g][k_off + 8 + 2 * t0]);
+                sa0[ni] = is_mxfp8_w ? lf_e8m0_value(s_ws[cur][nr + g][ks]) : 1.f;
+                sa1[ni] = is_mxfp8_w ? lf_e8m0_value(s_ws[cur][nr + 8 + g][ks]) : 1.f;
+            }
+            uint32_t ha_hi[2][4];
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                int nr = wn * 32 + ni * 16;
+                ha_hi[ni][0] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + g][k_off + 16 + 2 * t0]);
+                ha_hi[ni][1] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + 8 + g][k_off + 16 + 2 * t0]);
+                ha_hi[ni][2] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + g][k_off + 24 + 2 * t0]);
+                ha_hi[ni][3] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + 8 + g][k_off + 24 + 2 * t0]);
+            }
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                int mr = wm * 64 + mi * 8;
+                uint32_t hb0 = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_x[cur][mr + g][k_off + 2 * t0]);
+                uint32_t hb1 = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_x[cur][mr + g][k_off + 8 + 2 * t0]);
+                uint32_t hb2 = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_x[cur][mr + g][k_off + 16 + 2 * t0]);
+                uint32_t hb3 = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_x[cur][mr + g][k_off + 24 + 2 * t0]);
+                uint8_t sfb_u0 = s_xs[cur][mr + 2 * t0][ks];
+                uint8_t sfb_u1 = s_xs[cur][mr + 2 * t0 + 1][ks];
+                float sb0 = (sfb_u0 == 0u) ? 0.f : lf_e8m0_value(sfb_u0);
+                float sb1 = (sfb_u1 == 0u) ? 0.f : lf_e8m0_value(sfb_u1);
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    float raw[4] = {0.f, 0.f, 0.f, 0.f};
+                    ink2_mma_f16_m16n8k16(raw, ha[ni], hb0, hb1);
+                    ink2_mma_f16_m16n8k16(raw, ha_hi[ni], hb2, hb3);
+                    acc[ni][mi][0] += (raw[0] * sa0[ni]) * sb0;
+                    acc[ni][mi][1] += (raw[1] * sa0[ni]) * sb1;
+                    acc[ni][mi][2] += (raw[2] * sa1[ni]) * sb0;
+                    acc[ni][mi][3] += (raw[3] * sa1[ni]) * sb1;
+                }
+            }
+#else
             uint32_t ra[2][4];
             uint32_t sfa[2];
 #pragma unroll
@@ -4001,6 +4046,7 @@ LF_KERNEL(ink2_fp8_tc_gemm_128x128, Ink2Fp8TcGemmArgs) {
                     ink2_mma_mxfp8_m16n8k32(acc[ni][mi], ra[ni], rb, sfa[ni], sfb);
                 }
             }
+#endif
         }
         __syncthreads();
     }
