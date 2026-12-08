@@ -130,6 +130,7 @@ dependencies = [
  "half",
  "libc",
  "memmap2",
+ "model",
  "quant",
  "serde",
  "serde_json",
