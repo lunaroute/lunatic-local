@@ -472,6 +472,25 @@ impl QscLinear {
                     kernels.launch("qsc_gemv_bf16_m4", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
                 };
             }
+            // 2-row/warp ILP M=1 specialized GEMV (`8` rows/CTA, 2x less x_q8 L1 traffic, 2x GDDR6X MLP!)
+            // Gate on `rows >= 512` (or `>= 256` for long-K `>= 2048`) so tiny matrices keep high CTA count!
+            if m == 1 && !is_scalar && (self.cols & 31) == 0 && (self.rows >= 512 || (self.rows >= 256 && self.cols >= 2048)) {
+                let k2row = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m1"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_m1"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m1"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m1"),
+                    Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m1"),
+                    Canonical::Q8 => Some("qsc_gemv_q8_m1"),
+                    _ => None,
+                };
+                if let Some(kname) = k2row {
+                    let grid = [(self.rows as u32).div_ceil(8), 1, 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
+            }
             let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 {
                 let nb32 = self.cols / 32;
                 if nb32 <= 8 { 16 } else if nb32 <= 16 { 8 } else { 4 }
@@ -479,17 +498,7 @@ impl QscLinear {
                 4
             };
             let grid = [(self.rows as u32).div_ceil(rows_per_cta), 1, 1];
-            let kname = if m == 1 && (self.cols & 255) == 0 && rows_per_cta == 4 {
-                match self.canonical {
-                    Canonical::Iq4Xs => "qsc_gemv_iq4xs_m1",
-                    Canonical::Q5K => "qsc_gemv_q5k_m1",
-                    Canonical::Q6K => "qsc_gemv_q6k_m1",
-                    Canonical::Q8 => "qsc_gemv_q8_m4",
-                    Canonical::Q4K => "qsc_gemv_q4k_m4",
-                    Canonical::Nvfp4 => "qsc_gemv_nvfp4_m4",
-                    _ => "qsc_gemv_dp4a",
-                }
-            } else if m <= 4 && (self.cols & 31) == 0 {
+            let kname = if m <= 4 && (self.cols & 31) == 0 {
                 match self.canonical {
                     Canonical::Q8 => "qsc_gemv_q8_m4",
                     Canonical::Q4K => "qsc_gemv_q4k_m4",
@@ -504,11 +513,21 @@ impl QscLinear {
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         } else {
-            if self.canonical == Canonical::Iq4Xs && (self.cols & 255) == 0 && m >= 64 {
-                let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(128), 1];
-                return unsafe {
-                    kernels.launch("qsc_gemm_imma_iq4xs_64x128", &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+            if m >= 64 {
+                let k128 = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma_iq4xs_64x128"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_nvfp4_64x128"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q4k_64x128"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q5k_64x128"),
+                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_q8_64x128"),
+                    _ => None,
                 };
+                if let Some(kname) = k128 {
+                    let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(128), 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+                    };
+                }
             }
             let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(32), 1];
             let kname = match self.canonical {
@@ -580,6 +599,23 @@ impl QscLinear {
                     kernels.launch("qsc_gemv_bf16_m4", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
                 };
             }
+            if m == 1 && !is_scalar && (self.cols & 31) == 0 && (self.rows >= 512 || (self.rows >= 256 && self.cols >= 2048)) {
+                let k2row = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m1"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_m1"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m1"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m1"),
+                    Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m1"),
+                    Canonical::Q8 => Some("qsc_gemv_q8_m1"),
+                    _ => None,
+                };
+                if let Some(kname) = k2row {
+                    let grid = [(self.rows as u32).div_ceil(8), 1, 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
+            }
             let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 {
                 let nb32 = self.cols / 32;
                 if nb32 <= 8 { 16 } else if nb32 <= 16 { 8 } else { 4 }
@@ -587,17 +623,7 @@ impl QscLinear {
                 4
             };
             let grid = [(self.rows as u32).div_ceil(rows_per_cta), 1, 1];
-            let kname = if m == 1 && (self.cols & 255) == 0 && rows_per_cta == 4 {
-                match self.canonical {
-                    Canonical::Iq4Xs => "qsc_gemv_iq4xs_m1",
-                    Canonical::Q5K => "qsc_gemv_q5k_m1",
-                    Canonical::Q6K => "qsc_gemv_q6k_m1",
-                    Canonical::Q8 => "qsc_gemv_q8_m4",
-                    Canonical::Q4K => "qsc_gemv_q4k_m4",
-                    Canonical::Nvfp4 => "qsc_gemv_nvfp4_m4",
-                    _ => "qsc_gemv_dp4a",
-                }
-            } else if m <= 4 && (self.cols & 31) == 0 {
+            let kname = if m <= 4 && (self.cols & 31) == 0 {
                 match self.canonical {
                     Canonical::Q8 => "qsc_gemv_q8_m4",
                     Canonical::Q4K => "qsc_gemv_q4k_m4",
@@ -612,11 +638,21 @@ impl QscLinear {
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         } else {
-            if self.canonical == Canonical::Iq4Xs && (self.cols & 255) == 0 && m >= 64 {
-                let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(128), 1];
-                return unsafe {
-                    kernels.launch("qsc_gemm_imma_iq4xs_64x128", &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+            if m >= 64 {
+                let k128 = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma_iq4xs_64x128"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_nvfp4_64x128"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q4k_64x128"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q5k_64x128"),
+                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_q8_64x128"),
+                    _ => None,
                 };
+                if let Some(kname) = k128 {
+                    let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(128), 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+                    };
+                }
             }
             let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(32), 1];
             let kname = match self.canonical {
@@ -977,9 +1013,23 @@ impl QscMoeExperts {
             up_cap,
         };
 
+        let m1_k13 = match self.w13_canonical {
+            Canonical::Nvfp4 => Some("qsc_moe_w13_nvfp4_m1"),
+            Canonical::Iq4Xs => Some("qsc_moe_w13_iq4xs_m1"),
+            Canonical::Q4K => Some("qsc_moe_w13_q4k_m1"),
+            Canonical::Q5K => Some("qsc_moe_w13_q5k_m1"),
+            _ => None,
+        };
+        let m1_k2 = match self.w2_canonical {
+            Canonical::Nvfp4 => Some("qsc_moe_w2_nvfp4_m1"),
+            Canonical::Iq4Xs => Some("qsc_moe_w2_iq4xs_m1"),
+            Canonical::Q4K => Some("qsc_moe_w2_q4k_m1"),
+            Canonical::Q5K => Some("qsc_moe_w2_q5k_m1"),
+            _ => None,
+        };
         if tokens == 1
-            && self.w13_canonical == Canonical::Nvfp4
-            && self.w2_canonical == Canonical::Nvfp4
+            && m1_k13.is_some()
+            && m1_k2.is_some()
             && (self.inter & 31) == 0
             && (self.hidden & 31) == 0
         {
@@ -988,8 +1038,8 @@ impl QscMoeExperts {
             let g13 = [top_k as u32, (self.inter as u32) / 16, 1];
             let g2 = [top_k as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
             unsafe {
-                kernels.launch("qsc_moe_w13_nvfp4_m1", &LaunchConfig::new(g13, [256, 1, 1], stream), &mut ma)?;
-                kernels.launch("qsc_moe_w2_nvfp4_m1", &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;
+                kernels.launch(m1_k13.unwrap(), &LaunchConfig::new(g13, [256, 1, 1], stream), &mut ma)?;
+                kernels.launch(m1_k2.unwrap(), &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;
             }
         } else if total_pairs <= 128 {
             let nb32_w2 = self.inter / 32;
@@ -1016,15 +1066,15 @@ impl QscMoeExperts {
             let grid_batches = total_pairs.clamp(32, 256) as u32;
             let g13 = [grid_batches, (self.inter as u32).div_ceil(32), 1];
             let g2 = [grid_batches, (self.hidden as u32).div_ceil(64), 1];
-            let k13 = if self.w13_canonical == Canonical::Nvfp4 {
-                "qsc_moe_w13_nvfp4_imma"
-            } else {
-                "qsc_moe_w13_act_imma"
+            let k13 = match self.w13_canonical {
+                Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
+                Canonical::Iq4Xs if (self.hidden & 255) == 0 => "qsc_moe_w13_iq4xs_imma",
+                _ => "qsc_moe_w13_act_imma",
             };
-            let k2 = if self.w2_canonical == Canonical::Nvfp4 {
-                "qsc_moe_w2_nvfp4_imma"
-            } else {
-                "qsc_moe_w2_imma"
+            let k2 = match self.w2_canonical {
+                Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
+                Canonical::Q4K if (self.inter & 255) == 0 => "qsc_moe_w2_q4k_imma",
+                _ => "qsc_moe_w2_imma",
             };
             unsafe {
                 kernels.launch(k13, &LaunchConfig::new(g13, [128, 1, 1], stream), &mut ma)?;
