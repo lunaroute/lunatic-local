@@ -1,0 +1,48 @@
+//! Vision Transformer (`vit_ops.comp` + `vit_fa_xmx.comp`) Vulkan kernel wrappers for `qwen3vl` and `inkling2v`.
+
+use anyhow::Result;
+use vk::{Buf, Gpu, Pipe};
+
+pub const VIT_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vit_ops.spv"));
+pub const VIT_FA_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vit_fa_xmx.spv"));
+
+pub const VIT_OP_LAYERNORM_F16: u32 = 0;
+pub const VIT_OP_BIAS_ROPE_QKV: u32 = 1;
+pub const VIT_OP_ATTN_BIDIR_F16: u32 = 2;
+pub const VIT_OP_BIAS_LS_RES_LN_F16: u32 = 3;
+pub const VIT_OP_BIAS_GELU_F16: u32 = 4;
+pub const VIT_OP_MERGE_F16: u32 = 5;
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_vit_op(
+    gpu: &Gpu,
+    spec_op: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(
+        VIT_OPS_SPV,
+        &[b0, b1, b2, b3, b4, b5, b6, b7],
+        32,
+        256,
+        &[(0, spec_op)],
+        Some(32),
+    )
+}
+
+/// Hardware Xe2/Xe3 8x16x16 XMX Cooperative Matrix bidirectional FlashAttention-2 (`d_head <= 80`).
+pub fn pipe_vit_fa_xmx(
+    gpu: &Gpu,
+    q: &Buf,
+    k: &Buf,
+    v: &Buf,
+    out_f16: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(VIT_FA_XMX_SPV, &[q, k, v, out_f16], 32, 128, &[], Some(16))
+}

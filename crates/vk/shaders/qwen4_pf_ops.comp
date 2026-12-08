@@ -221,7 +221,7 @@ void main() {
         uint c = gl_GlobalInvocationID.x;
         uint ch = pc.a0;
         if (c >= ch) { return; }
-        uint N = (pc.a2 > 0u) ? pc.a2 : b5u.u[3];
+        uint N = (pc.a2 > 0u) ? pc.a2 : (b5u.u[3] & 0x7FFFFFFFu);
         uint slot = b5u.u[1];
         uint so = slot * pc.a1 + c * 9u;
         float h0 = b2f.f[so + 0u], h1 = b2f.f[so + 1u], h2 = b2f.f[so + 2u];
@@ -251,7 +251,7 @@ void main() {
         uint c = gl_GlobalInvocationID.x;
         uint ch = pc.a0;
         if (c >= ch) { return; }
-        uint N = (pc.a4 > 0u) ? pc.a4 : b5u.u[3];
+        uint N = (pc.a4 > 0u) ? pc.a4 : (b5u.u[3] & 0x7FFFFFFFu);
         uint slot = b5u.u[1];
         uint so = slot * pc.a3 + pc.a1 + c * 3u;
         float h0 = b2f.f[so], h1 = b2f.f[so + 1u], h2 = b2f.f[so + 2u];
@@ -316,7 +316,7 @@ void main() {
         uint hd = pc.a2;
         uint hd2 = hd >> 1u;
         uint pos0 = b4u.u[0];
-        uint N = b4u.u[3];
+        uint N = b4u.u[3] & 0x7FFFFFFFu;
         uint raw_layer_off = pc.a0 * 4096u * hd2;
         if (pc.a4 == 0u) {
             uint m = gl_WorkGroupID.x;
@@ -354,7 +354,16 @@ void main() {
         if (t < pc.a3) {
             uint half_r = pc.a3 >> 1u;
             uint pair = (t < half_r) ? t : (t - half_r);
-            float ang = float(b_start) * pow(pc.f1, -2.0 * float(pair) / float(pc.a3));
+            uint pt = b_start, py = b_start, px = b_start;
+            if ((b4u.u[3] & 0x80000000u) != 0u && b4u.u[4] == 2u && b_start >= b4u.u[0]) {
+                uint tk = b_start - b4u.u[0];
+                pt = b4u.u[8u + tk * 3u];
+                py = b4u.u[8u + tk * 3u + 1u];
+                px = b4u.u[8u + tk * 3u + 2u];
+            }
+            uint r = pair % 3u;
+            uint p_eff = (r == 1u && pair < 33u) ? py : ((r == 2u && pair < 30u) ? px : pt);
+            float ang = float(p_eff) * pow(pc.f1, -2.0 * float(pair) / float(pc.a3));
             float s = sin(ang), c = cos(ang);
             float x0 = sm_rope[pair], x1 = sm_rope[pair + half_r];
             avg = (t < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
@@ -389,7 +398,15 @@ void main() {
         if (t < pc.a2) {
             uint half_r = pc.a2 >> 1u;
             uint pair = (t < half_r) ? t : (t - half_r);
-            float ang = float(pos) * pow(pc.f1, -2.0 * float(pair) / float(pc.a2));
+            uint pt = pos, py = pos, px = pos;
+            if ((b3u.u[3] & 0x80000000u) != 0u && b3u.u[4] == 2u) {
+                pt = b3u.u[8u + tok * 3u];
+                py = b3u.u[8u + tok * 3u + 1u];
+                px = b3u.u[8u + tok * 3u + 2u];
+            }
+            uint r = pair % 3u;
+            uint p_eff = (r == 1u && pair < 33u) ? py : ((r == 2u && pair < 30u) ? px : pt);
+            float ang = float(p_eff) * pow(pc.f1, -2.0 * float(pair) / float(pc.a2));
             float s = sin(ang), c = cos(ang);
             float x0 = sm_rope[pair], x1 = sm_rope[pair + half_r];
             qv = (t < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);

@@ -22,6 +22,8 @@ pub mod qwen4_gpu;
 #[cfg(feature = "vulkan")]
 mod qwen4_prefill;
 pub mod sample;
+#[cfg(feature = "vulkan")]
+pub mod vision;
 
 pub use blocks::{validate, BlockKind, Inventory};
 pub use config::Config;

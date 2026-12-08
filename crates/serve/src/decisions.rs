@@ -100,6 +100,13 @@ pub enum DecisionAnswer {
         confidence: f64,
         probs: Vec<f64>,
     },
+    Box {
+        top: f64,
+        bottom: f64,
+        left: f64,
+        right: f64,
+        confidence: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -633,7 +640,7 @@ fn render_openai_input(input: &Value, images: &mut Vec<ImageAsset>) -> Result<St
                                                 DecisionErr::openai(e.status, e.body["detail"].as_str().unwrap_or("invalid image"))
                                             })?);
                                             if !text.is_empty() { text.push('\n'); }
-                                            text.push_str("[image]");
+                                            text.push_str(crate::IMAGE_SENTINEL);
                                         }
                                         other => {
                                             return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("unsupported content part type: {other}")));
@@ -1007,6 +1014,19 @@ pub fn format_systemone_response(
                     "probabilities": pmap,
                 })
             }
+            (
+                QuestionKind::Box { .. },
+                DecisionAnswer::Box { top, bottom, left, right, confidence },
+            ) => json!({
+                "type": "box",
+                "box": {
+                    "top": round6(*top),
+                    "bottom": round6(*bottom),
+                    "left": round6(*left),
+                    "right": round6(*right),
+                },
+                "confidence": confidence.map(round6),
+            }),
             _ => json!({"type": "error"}),
         };
         ans_map.insert(qname, val);
@@ -1145,10 +1165,113 @@ fn format_question_suffix(dialect: ModelDialect, q: &DecisionQuestion) -> (Strin
                 ));
             }
         }
-        QuestionKind::Box { .. } => {}
+        QuestionKind::Box { instructions } => {
+            s.push_str("Locate the requested target in the image and reply with ONLY a JSON object with normalized coordinates in [0.0, 1.0] (or 0 to 1000): {\"top\": y1, \"left\": x1, \"bottom\": y2, \"right\": x2}.");
+            if let Some(inst) = instructions {
+                s.push_str("\nTarget: ");
+                s.push_str(inst);
+            }
+        }
     }
     s.push_str(format_assistant_anchor(dialect));
     (s, label_variants)
+}
+
+/// Parse normalized `(top, bottom, left, right)` coordinates in `[0.0, 1.0]` from VLM JSON or array output.
+/// Auto-normalizes Qwen-VL `0..1000` integer coordinates when any coordinate exceeds `1.0`.
+pub fn parse_box_coords(text: &str) -> Option<(f64, f64, f64, f64)> {
+    let normalize = |vals: [f64; 4]| -> Option<(f64, f64, f64, f64)> {
+        if vals.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let scale = if vals.iter().any(|&v| v > 2.0) { 1000.0 } else { 1.0 };
+        let mut t = (vals[0] / scale).clamp(0.0, 1.0);
+        let mut b = (vals[1] / scale).clamp(0.0, 1.0);
+        let mut l = (vals[2] / scale).clamp(0.0, 1.0);
+        let mut r = (vals[3] / scale).clamp(0.0, 1.0);
+        if t > b { std::mem::swap(&mut t, &mut b); }
+        if l > r { std::mem::swap(&mut l, &mut r); }
+        Some((round6(t), round6(b), round6(l), round6(r)))
+    };
+
+    // 1. Try JSON object with top/bottom/left/right or bbox_2d:[x1,y1,x2,y2]
+    if let (Some(s), Some(e)) = (text.find('{'), text.rfind('}')) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text[s..=e]) {
+            let num = |k: &str| v.get(k).and_then(|x| x.as_f64());
+            if let (Some(t), Some(b), Some(l), Some(r)) = (num("top"), num("bottom"), num("left"), num("right")) {
+                return normalize([t, b, l, r]);
+            }
+            if let (Some(y1), Some(x1), Some(y2), Some(x2)) = (num("y1"), num("x1"), num("y2"), num("x2")) {
+                return normalize([y1, y2, x1, x2]);
+            }
+            if let Some(arr) = v.get("bbox_2d").or_else(|| v.get("box_2d")).and_then(|x| x.as_array()) {
+                if arr.len() >= 4 {
+                    let nums: Vec<f64> = arr.iter().take(4).filter_map(|x| x.as_f64()).collect();
+                    if nums.len() == 4 {
+                        // Qwen-VL bbox_2d is [x1, y1, x2, y2]
+                        return normalize([nums[1], nums[3], nums[0], nums[2]]);
+                    }
+                }
+            }
+        }
+    }
+    // 2. Fallback: first 4-number bracket array `[x1, y1, x2, y2]`
+    if let (Some(s), Some(e)) = (text.find('['), text.rfind(']')) {
+        if let Ok(arr) = serde_json::from_str::<Vec<f64>>(&text[s..=e]) {
+            if arr.len() >= 4 {
+                return normalize([arr[1], arr[3], arr[0], arr[2]]);
+            }
+        }
+    }
+    None
+}
+
+/// Insert `IMAGE_SENTINEL` markers for every image in `input.images` if not already placed inline.
+fn render_state_with_image_sentinels(input: &DecisionInput) -> String {
+    if input.images.is_empty() {
+        return input.rendered_state.clone();
+    }
+    let existing = input.rendered_state.matches(crate::IMAGE_SENTINEL).count();
+    if existing == input.images.len() {
+        return input.rendered_state.clone();
+    }
+    let mut s = input.rendered_state.clone();
+    let mut placed = existing;
+    for img in &input.images {
+        if placed >= input.images.len() {
+            break;
+        }
+        if let Some(name) = &img.name {
+            if let Some(pos) = s.find(name.as_str()) {
+                s.replace_range(pos..pos + name.len(), crate::IMAGE_SENTINEL);
+                placed += 1;
+            }
+        }
+    }
+    if placed < input.images.len() {
+        let mut prefix = String::new();
+        for _ in placed..input.images.len() {
+            prefix.push_str(crate::IMAGE_SENTINEL);
+            prefix.push('\n');
+        }
+        prefix.push_str(&s);
+        return prefix;
+    }
+    s
+}
+
+/// Decode inline base64 data URL or raw base64 image string into validated PNG/JPEG/WebP bytes.
+pub fn decode_chat_image_data_url(url: &str) -> Result<Vec<u8>, DecisionErr> {
+    decode_data_url_image(url, None, false).map(|a| a.bytes)
+}
+
+/// Decode raw base64 image string (Anthropic `source.type == "base64"`) into validated PNG/JPEG/WebP bytes.
+pub fn decode_chat_image_raw_base64(b64: &str) -> Result<Vec<u8>, DecisionErr> {
+    let raw = decode_base64(b64)
+        .map_err(|m| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("invalid base64 image: {m}")))?;
+    let _ = probe_image(&raw)
+        .map_err(|m| DecisionErr::openai(StatusCode::UNPROCESSABLE_ENTITY, m))?;
+    Ok(raw)
 }
 
 /// Score each candidate label group from `logits` by `logsumexp` over unique single-token encodings.
@@ -1220,16 +1343,36 @@ pub fn evaluate_decisions(
 
     let t0 = Instant::now();
     let dialect = eng.model_dialect();
-    let shared_prefix_str = format_shared_prefix(dialect, &input.rendered_state);
-    let shared_prefix_ids = eng
-        .tok
-        .encode(&shared_prefix_str)
-        .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize prefix: {e}")))?;
+    let has_images = !input.images.is_empty();
+    let encoded_images = if has_images {
+        let mut enc = Vec::with_capacity(input.images.len());
+        for img in &input.images {
+            enc.push(
+                eng.encode_image_bytes(&img.bytes)
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("vision encode: {e}")))?,
+            );
+        }
+        enc
+    } else {
+        Vec::new()
+    };
+    let image_tok_count: usize = encoded_images.iter().map(|i| i.n_tokens).sum();
 
-    // Prime shared state once when there are >= 2 questions so every question hits 100% of state KV!
-    if questions.len() > 1 {
-        let _ = eng.prime_prefix(&shared_prefix_ids);
-    }
+    let rendered_state_eff = render_state_with_image_sentinels(input);
+    let shared_prefix_str = format_shared_prefix(dialect, &rendered_state_eff);
+    let shared_prefix_ids = if !has_images {
+        let ids = eng
+            .tok
+            .encode(&shared_prefix_str)
+            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize prefix: {e}")))?;
+        // Prime shared state once when there are >= 2 text-only questions so every question hits 100% of state KV!
+        if questions.len() > 1 {
+            let _ = eng.prime_prefix(&ids);
+        }
+        ids
+    } else {
+        Vec::new()
+    };
 
     let mut total_input_tokens = 0usize;
     let mut total_cached_tokens = 0usize;
@@ -1250,18 +1393,74 @@ pub fn evaluate_decisions(
         }
 
         let (q_suffix, label_groups) = format_question_suffix(dialect, q);
-        let suffix_ids = eng
-            .tok
-            .encode(&q_suffix)
-            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize question: {e}")))?;
-        let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len());
-        full_ids.extend_from_slice(&shared_prefix_ids);
-        full_ids.extend_from_slice(&suffix_ids);
 
-        let (logits, cached) = eng
-            .eval_logits(&full_ids)
-            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
-        total_input_tokens += full_ids.len();
+        // Box questions generate normalized `[top, bottom, left, right]` coordinates via VLM decode
+        if matches!(&q.kind, QuestionKind::Box { .. }) {
+            if !has_images {
+                return Err(mk_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "box question requires at least one image asset".into(),
+                ));
+            }
+            let full_prompt = format!("{shared_prefix_str}{q_suffix}");
+            let chunks = eng
+                .split_prompt_with_images(&full_prompt, encoded_images.len())
+                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize box prompt: {e}")))?;
+            let text_toks: usize = chunks.iter().map(|c| c.len()).sum();
+            total_input_tokens += text_toks + image_tok_count;
+            let tok_arc = eng.tok.clone();
+            let eos = tok_arc.eos();
+            let extra = eng.extra_stops.clone();
+            let mut gen_ids = Vec::new();
+            eng.chat_tokens_mm(&chunks, &encoded_images, 64, None, &mut |t| {
+                if t == eos || extra.contains(&t) {
+                    return false;
+                }
+                gen_ids.push(t);
+                // Early stop once closing brace is produced
+                if gen_ids.len() >= 8 {
+                    if let Ok(s) = tok_arc.decode(&gen_ids) {
+                        if s.contains('}') {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("box generate: {e}")))?;
+            let gen_text = tok_arc.decode(&gen_ids).unwrap_or_default();
+            let (top, bottom, left, right) = parse_box_coords(&gen_text).unwrap_or((0.0, 1.0, 0.0, 1.0));
+            answers.push(DecisionAnswer::Box {
+                top,
+                bottom,
+                left,
+                right,
+                confidence: None,
+            });
+            continue;
+        }
+
+        let (logits, cached) = if has_images {
+            let full_prompt = format!("{shared_prefix_str}{q_suffix}");
+            let chunks = eng
+                .split_prompt_with_images(&full_prompt, encoded_images.len())
+                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize mm prompt: {e}")))?;
+            let text_toks: usize = chunks.iter().map(|c| c.len()).sum();
+            total_input_tokens += text_toks + image_tok_count;
+            eng.eval_logits_mm(&chunks, &encoded_images)
+                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_mm: {e}")))?
+        } else {
+            let suffix_ids = eng
+                .tok
+                .encode(&q_suffix)
+                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize question: {e}")))?;
+            let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len());
+            full_ids.extend_from_slice(&shared_prefix_ids);
+            full_ids.extend_from_slice(&suffix_ids);
+            total_input_tokens += full_ids.len();
+            eng.eval_logits(&full_ids)
+                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?
+        };
         total_cached_tokens += cached;
 
         let probs = score_label_groups(&eng.tok, &logits, &label_groups);
@@ -1288,12 +1487,7 @@ pub fn evaluate_decisions(
                     probs,
                 }
             }
-            QuestionKind::Box { .. } => {
-                return Err(mk_err(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "box questions require a vision-capable model (no mmproj vision encoder loaded)".into(),
-                ));
-            }
+            QuestionKind::Box { .. } => unreachable!(),
         };
         answers.push(ans);
     }

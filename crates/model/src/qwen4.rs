@@ -45,6 +45,7 @@ pub struct Qwen4Config {
     pub ple_head_dim: u32,
     pub ple_conv_kernel: u32,
     pub ple_eos_token_id: u32,
+    pub ple_image_token_id: u32,
     pub ple_layer_multipliers: Vec<u64>,
     pub ple_head_offsets: Vec<u32>,
     pub ple_head_vocab_sizes: Vec<u32>,
@@ -116,6 +117,7 @@ impl Qwen4Config {
             ple_head_dim,
             ple_conv_kernel,
             ple_eos_token_id,
+            ple_image_token_id,
             ple_layer_multipliers,
             ple_head_offsets,
             ple_head_vocab_sizes,
@@ -126,6 +128,7 @@ impl Qwen4Config {
             let hdim = req("embedding_length_per_layer_input")?;
             let ck = req("ple.conv_kernel")?;
             let eos = req("ple.eos_token_id")?;
+            let img_tok = m.get_u32("qwen4exp.ple.image_token_id").filter(|&v| v != 0).unwrap_or(eos);
             let mults = m
                 .get_u64_array("qwen4exp.ple.layer_multipliers")
                 .context("missing qwen4exp.ple.layer_multipliers")?;
@@ -141,9 +144,9 @@ impl Qwen4Config {
                 .into_iter()
                 .map(|x| x as u32)
                 .collect();
-            (ngram, hpn, n_heads, hdim, ck, eos, mults, offs, vocabs)
+            (ngram, hpn, n_heads, hdim, ck, eos, img_tok, mults, offs, vocabs)
         } else {
-            (0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new())
+            (0, 0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new())
         };
 
         let vocab_size = g
@@ -189,6 +192,7 @@ impl Qwen4Config {
             ple_head_dim,
             ple_conv_kernel,
             ple_eos_token_id,
+            ple_image_token_id,
             ple_layer_multipliers,
             ple_head_offsets,
             ple_head_vocab_sizes,
@@ -809,6 +813,7 @@ mod tests {
             ple_head_dim: 4,
             ple_conv_kernel: 4,
             ple_eos_token_id: 99,
+            ple_image_token_id: 99,
             ple_layer_multipliers: vec![17, 31, 53],
             ple_head_offsets: vec![0, 100, 200, 300],
             ple_head_vocab_sizes: vec![97, 101, 103, 107],

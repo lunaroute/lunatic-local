@@ -190,27 +190,73 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
 
 // ---- shared parsing ----
 
-/// messages: [{role, content}] — content: string or blocks [{type:"text"...}]
-fn parse_messages(v: &Value) -> Vec<(String, String)> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| {
-                    let role = m.get("role")?.as_str()?.to_string();
-                    let content = match m.get("content") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(Value::Array(blocks)) => blocks
-                            .iter()
-                            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                            .collect::<Vec<_>>()
-                            .join(""),
-                        _ => String::new(),
-                    };
-                    Some((role, content))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// messages: [{role, content}] — supports text, OpenAI `image_url` (`data:` URL), and Anthropic `image` (base64).
+fn parse_messages_mm(v: &Value) -> Result<(Vec<(String, String)>, Vec<Vec<u8>>), (StatusCode, String)> {
+    let Some(arr) = v.as_array() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut msgs = Vec::with_capacity(arr.len());
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    for m in arr {
+        let Some(role) = m.get("role").and_then(|r| r.as_str()) else { continue };
+        let mut content = String::new();
+        match m.get("content") {
+            Some(Value::String(s)) => content.push_str(s),
+            Some(Value::Array(blocks)) => {
+                for b in blocks {
+                    let bty = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                    match bty {
+                        "text" | "input_text" => {
+                            if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                                content.push_str(t);
+                            }
+                        }
+                        "image_url" | "input_image" => {
+                            let url = b
+                                .get("image_url")
+                                .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|s| s.as_str())))
+                                .or_else(|| b.get("url").and_then(|s| s.as_str()))
+                                .ok_or_else(|| (StatusCode::BAD_REQUEST, "image_url block missing url".to_string()))?;
+                            if !url.starts_with("data:") {
+                                return Err((
+                                    StatusCode::UNPROCESSABLE_ENTITY,
+                                    "remote image URLs are not supported; pass inline base64 data:image/... URLs".to_string(),
+                                ));
+                            }
+                            let bytes = crate::decisions::decode_chat_image_data_url(url)
+                                .map_err(|e| (e.status, e.body["detail"].as_str().unwrap_or("invalid image").to_string()))?;
+                            images.push(bytes);
+                            content.push_str(crate::IMAGE_SENTINEL);
+                        }
+                        "image" => {
+                            // Anthropic Messages API: {"type":"image","source":{"type":"base64","media_type":"...","data":"..."}}
+                            let src = b.get("source").ok_or_else(|| {
+                                (StatusCode::BAD_REQUEST, "image block missing source".to_string())
+                            })?;
+                            let sty = src.get("type").and_then(|s| s.as_str()).unwrap_or("");
+                            if sty != "base64" {
+                                return Err((
+                                    StatusCode::UNPROCESSABLE_ENTITY,
+                                    "only base64 image sources are supported".to_string(),
+                                ));
+                            }
+                            let data = src.get("data").and_then(|s| s.as_str()).ok_or_else(|| {
+                                (StatusCode::BAD_REQUEST, "image source missing base64 data".to_string())
+                            })?;
+                            let bytes = crate::decisions::decode_chat_image_raw_base64(data)
+                                .map_err(|e| (e.status, e.body["error"]["message"].as_str().unwrap_or("invalid image").to_string()))?;
+                            images.push(bytes);
+                            content.push_str(crate::IMAGE_SENTINEL);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        msgs.push((role.to_string(), content));
+    }
+    Ok((msgs, images))
 }
 
 fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
@@ -234,7 +280,7 @@ struct Job {
 }
 
 /// Enqueue generation without touching the GPU mutex; spawn scheduler worker if idle.
-fn start(ctx: Arc<SrvCtx>, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
+fn start(ctx: Arc<SrvCtx>, req: GenReq, images: Vec<Vec<u8>>) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let eff = req.reasoning_effort.as_deref().or(ctx.default_effort.as_deref());
     let prompt = match ctx.dialect {
         ModelDialect::Inkling => crate::Engine::render_chat_inkling_effort(
@@ -245,7 +291,12 @@ fn start(ctx: Arc<SrvCtx>, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u3
         ModelDialect::Flint => crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages),
         ModelDialect::Qwen => crate::Engine::render_chat(req.system.as_deref(), &req.messages),
     };
-    let ids = ctx.tok.encode(&prompt).unwrap_or_default();
+    let (ids, mm) = if images.is_empty() {
+        (ctx.tok.encode(&prompt).unwrap_or_default(), None)
+    } else {
+        let est_ids = ctx.tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
+        (est_ids, Some((prompt, images)))
+    };
     let prompt_tokens = ids.len();
     let max_new = req.max_new;
     let thinking = !matches!(
@@ -265,6 +316,7 @@ fn start(ctx: Arc<SrvCtx>, req: GenReq) -> (Arc<Job>, mpsc::UnboundedReceiver<u3
     });
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
         ids,
+        mm,
         max_new,
         sample: req.sample,
         stops,
@@ -366,8 +418,18 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    let (msgs, images) = match parse_messages_mm(&v["messages"]) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    if !images.is_empty() && !ctx.supports_vision {
+        return Ok(err_resp(
+            "image inputs require a vision-capable model (no mmproj vision encoder loaded)",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
     let req = GenReq {
-        messages: parse_messages(&v["messages"]),
+        messages: msgs,
         system: None, // openai carries system inside messages
         max_new: v.get("max_tokens")
             .or_else(|| v.get("max_completion_tokens"))
@@ -387,7 +449,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         .and_then(|o| o.get("include_usage"))
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let (job, mut rx) = start(ctx, req);
+    let (job, mut rx) = start(ctx, req, images);
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -461,8 +523,18 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Some(m) => m as usize,
         None => return Ok(err_resp("max_tokens required", StatusCode::BAD_REQUEST)),
     };
+    let (msgs, images) = match parse_messages_mm(&v["messages"]) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    if !images.is_empty() && !ctx.supports_vision {
+        return Ok(err_resp(
+            "image inputs require a vision-capable model (no mmproj vision encoder loaded)",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
     let req = GenReq {
-        messages: parse_messages(&v["messages"]),
+        messages: msgs,
         system: v.get("system").and_then(|s| s.as_str()).map(|s| s.to_string()),
         max_new,
         sample: sample_of(&v),
@@ -473,7 +545,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
     }
     let stream = req.stream;
-    let (job, mut rx) = start(ctx, req);
+    let (job, mut rx) = start(ctx, req, images);
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
     if stream {
