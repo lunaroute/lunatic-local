@@ -40,7 +40,7 @@ layout(constant_id = 0) const uint SPEC_OP = 0u;
 layout(constant_id = 1) const uint KV_Q8   = 0u;
 layout(constant_id = 2) const uint WG_SIZE = 128u;
 
-layout(binding = 0) readonly buffer B0f { float f[]; } b0f;
+layout(binding = 0) buffer B0f { float f[]; } b0f;
 layout(binding = 1) readonly buffer B1u { uint  u[]; } b1u;
 layout(binding = 1) readonly buffer B1f { float f[]; } b1f;
 layout(binding = 2) readonly buffer B2u { uint  u[]; } b2u;
@@ -140,6 +140,7 @@ void main() {
         }
         uint g_off = (tok_m * pc.n_head + h) * HD + tid;
         float out_v = (l_tot > 0.0) ? ((o_tot / l_tot) / (1.0 + exp(-b0f.f[g_off]))) : 0.0;
+        if (pc.top_blk == 0x7FFFFFFFu) { b0f.f[g_off] = out_v; }
 
         // Quantize 8 groups of 32 elements (note: sg size is 16 here! Use sh_s to reduce pairs of 16-lane subgroups into 32-elem Q8 blocks!)
         uint grp32 = tid >> 5u;   // 0..7

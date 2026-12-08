@@ -622,12 +622,18 @@ void main() {
         return;
     }
 
-    // 10: Pack F32 [N, K] -> packed F16 [N, K/2 u32] (for PLE emb -> ple_key/val).
-    // Dispatch: (ceil(total_pairs / 256), 1, 1). b0=src_f32, b1u=dst_f16. Push: a0=total_pairs.
+    // 10: Pack F32 [N, K] -> packed F16 [N, K/2 u32] (a1==0) OR unpack F16 -> F32 (a1!=0).
+    // Dispatch: (ceil(total_pairs / 256), 1, 1). b0=src, b1=dst. Push: a0=total_pairs, a1=unpack_f16(0|1).
     if (op == PF_OP_F32_TO_F16) {
         uint p = gl_GlobalInvocationID.x;
         if (p < pc.a0) {
-            b1u.u[p] = packHalf2x16(vec2(b0f.f[p * 2u], b0f.f[p * 2u + 1u]));
+            if (pc.a1 != 0u) {
+                vec2 v = unpackHalf2x16(b0u.u[p]);
+                b1f.f[p * 2u] = v.x;
+                b1f.f[p * 2u + 1u] = v.y;
+            } else {
+                b1u.u[p] = packHalf2x16(vec2(b0f.f[p * 2u], b0f.f[p * 2u + 1u]));
+            }
         }
         return;
     }

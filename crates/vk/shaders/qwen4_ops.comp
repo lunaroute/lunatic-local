@@ -400,6 +400,7 @@ void main() {
             float zv = b1f.f[tok_m * pc.a3 + pc.a2 + h * hd + t];
             float gate_v = (pc.a4 != 0u) ? (zv / (1.0 + exp(-zv))) : (1.0 / (1.0 + exp(-zv)));
             float y = (v * sc * b2f.f[t]) * gate_v;
+            if ((pc.a4 & 2u) != 0u) { b5f.f[d_off + t] = y; }
             uint g = (tok_m * nv + h) * (hd >> 5u) + warp;
             warp_quant_store_b3_b4(y, g, g);
         }
@@ -573,6 +574,7 @@ void main() {
             uv = b1f.f[off];
         }
         float y = (gv / (1.0 + exp(-gv))) * uv;
+        if (pc.a3 != 0u) { b2f.f[slot * pc.a0 + i] = y; }
         uint qblk = slot * pc.a1 + g;
         warp_quant_store_b3_b4(y, qblk, qblk);
         return;
@@ -724,6 +726,10 @@ void main() {
             uint i = g * 32u + lane;
             float ye = b0f.f[i] * sce * b2f.f[i];
             float yh = b1f.f[sbase + i] * sch * b2f.f[n + sbase + i];
+            if (pc.a2 != 0u) {
+                b5f.f[s * (2u * n) + i] = ye;
+                b5f.f[s * (2u * n) + n + i] = yh;
+            }
             warp_quant_store_b3_b4(ye, g_base + g, g_base + g);
             warp_quant_store_b3_b4(yh, g_base + n_grp + g, g_base + n_grp + g);
         }
