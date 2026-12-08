@@ -1331,6 +1331,7 @@ LF_KERNEL(q4_router_top8_softmax, Q4MoeArgs) {
             }
             if (lane == 0) {
                 a.out_ids[(int64_t)m * k_sel + r] = best_e;
+                if (a.m == 1) a.expert_offsets[ne + 1 + r] = best_e;
                 atomicAdd(&s_counts[best_e], 1);
                 sel_w[r] = best_p;
                 wsum += best_p;

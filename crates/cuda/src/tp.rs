@@ -167,13 +167,28 @@ impl TpRankEndpoints {
             syncs_per_step: self.syncs_per_step,
             eps,
         };
-        // Single CTA for decode/verify (`total <= 65,536` or fused RMSNorm); up to 64 co-resident CTAs for large prefill!
-        let ctas = if norm_w != 0 || total <= 65_536 {
+        // Use block-scaled FP8 E4M3 PCIe AllReduce (`1.88x` less PCIe traffic!) for large `M >= 8` payloads
+        // without fused RMSNorm (opt out with `LUNATIC_TP_BF16_AR=1`).
+        let use_fp8 = norm_w == 0
+            && eps >= 0.0
+            && (total & 31) == 0
+            && total >= 16_384
+            && std::env::var("LUNATIC_TP_BF16_AR").ok().as_deref() != Some("1");
+        if use_fp8 {
+            let n_b32 = (total / 32) as u32;
+            let ctas = n_b32.div_ceil(8 * 4).clamp(1, 64);
+            return unsafe {
+                kernels.launch("tp2_push_sum_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut a)
+            };
+        }
+        // Single CTA for decode/verify (`total <= 65,536` or fused RMSNorm); 512 threads for wide `H >= 4096` decode!
+        let ctas = if norm_w != 0 || eps < 0.0 || total <= 65_536 {
             1u32
         } else {
             (total as u32).div_ceil(8 * 256 * 2).clamp(1, 64)
         };
-        unsafe { kernels.launch("tp2_push_sum_bf16", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut a) }
+        let tpb = if ctas == 1 && rows == 1 && hidden >= 4096 { 512u32 } else { 256u32 };
+        unsafe { kernels.launch("tp2_push_sum_bf16", &LaunchConfig::new([ctas, 1, 1], [tpb, 1, 1], stream), &mut a) }
     }
 
     #[allow(clippy::too_many_arguments)]

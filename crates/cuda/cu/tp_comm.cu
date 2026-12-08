@@ -348,6 +348,104 @@ LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) {
     }
 }
 
+// Block-scaled 32-element `FP8 E4M3` PCIe AllReduce (`1.0625 B/elem` vs `2.0 B/elem` BF16 = `1.88x` less PCIe traffic!).
+// Used for `M >= 8` verify & prefill chunks (`norm_w == 0 && (total % 32) == 0`), reusing the exact same ring slots:
+//   - `[0 .. total)` bytes: `E4M3` payload (`total / 16` `uint4`s, 100% coalesced `st.global.wt.v4` / `ld.global.cv.v4`)
+//   - `[align16(total) .. +2*(total/32))` bytes: `f16` per-32-elem scales
+// `grid = [1..64, 1, 1], block = [256, 1, 1]`.
+LF_KERNEL(tp2_push_sum_fp8, Tp2AllReduceArgs) {
+    int total = a.rows * a.hidden;
+    int n_b32 = total >> 5;
+    if (n_b32 <= 0) return;
+
+    int slot = a.sync_idx & (TP2_RING_SLOTS - 1);
+    uint64_t seq = a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
+
+    uint8_t* rem_raw = (uint8_t*)(a.remote_inbox_base + (int64_t)slot * a.slot_stride_elems);
+    const uint8_t* loc_raw = (const uint8_t*)(a.local_inbox_base + (int64_t)slot * a.slot_stride_elems);
+    int64_t scale_byte_off = ((int64_t)total + 15LL) & ~15LL;
+    uint16_t* rem_sc = (uint16_t*)(rem_raw + scale_byte_off);
+    const uint16_t* loc_sc = (const uint16_t*)(loc_raw + scale_byte_off);
+    uint64_t* rem_flag = a.remote_flags + slot * 16;
+    const uint64_t* loc_flag = a.local_flags + slot * 16;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int gwid = (int)blockIdx.x * ((int)blockDim.x >> 5) + wid;
+    int gwstride = (int)gridDim.x * ((int)blockDim.x >> 5);
+
+    // 1. Warp-quantize each 32-element BF16 block -> 32B E4M3 + 2B f16 scale via posted PCIe writes
+    for (int b32 = gwid; b32 < n_b32; b32 += gwstride) {
+        float v = lf_bf(a.local_in[(int64_t)b32 * 32 + lane]);
+        float amax = lf_warp_max(fabsf(v));
+        __half d_h = __float2half(amax * (1.f / 448.f));
+        float d = __half2float(d_h);
+        float inv = (d > 0.f) ? (1.f / d) : 0.f;
+        uint32_t q = (uint32_t)lf_e4m3_from_f32(v * inv);
+        uint32_t q1 = __shfl_xor_sync(0xffffffffu, q, 1);
+        uint32_t q2 = __shfl_xor_sync(0xffffffffu, q, 2);
+        uint32_t q3 = __shfl_xor_sync(0xffffffffu, q1, 2);
+        uint32_t pk4 = q | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        uint32_t w0 = __shfl_sync(0xffffffffu, pk4, (lane & 16) + 0);
+        uint32_t w1 = __shfl_sync(0xffffffffu, pk4, (lane & 16) + 4);
+        uint32_t w2 = __shfl_sync(0xffffffffu, pk4, (lane & 16) + 8);
+        uint32_t w3 = __shfl_sync(0xffffffffu, pk4, (lane & 16) + 12);
+        if (lane == 0 || lane == 16) {
+            tp2_st_wt_u4(((uint4*)rem_raw) + (int64_t)b32 * 2 + (lane >> 4), make_uint4(w0, w1, w2, w3));
+        }
+        if (lane == 0) {
+            *(volatile uint16_t*)(rem_sc + b32) = __half_as_ushort(d_h);
+        }
+    }
+
+    // 2. System fence + release flag + acquire peer flag
+    __syncthreads();
+    if (gridDim.x == 1) {
+        __threadfence_system();
+        if (tid == 0) tp2_st_release_sys_u64(rem_flag, seq);
+    } else {
+        __threadfence_system();
+        if (tid == 0) {
+            uint32_t prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+            if (prev + 1u == gridDim.x) {
+                a.state->cta_arrive[slot] = 0u;
+                __threadfence_system();
+                tp2_st_release_sys_u64(rem_flag, seq);
+            }
+        }
+    }
+    if (tid == 0) {
+        while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
+    }
+    __syncthreads();
+
+    // 3. Coherent `ld.global.cv` E4M3 dequant + sum (+ optional residual) -> `sum_out`
+    const uint4* peer_c4 = (const uint4*)loc_raw;
+    for (int b32 = gwid; b32 < n_b32; b32 += gwstride) {
+        uint16_t sc_u16 = (lane == 0) ? tp2_ld_cv_u16(loc_sc + b32) : 0u;
+        sc_u16 = (uint16_t)__shfl_sync(0xffffffffu, (uint32_t)sc_u16, 0);
+        float d = __half2float(__ushort_as_half(sc_u16));
+
+        uint4 p0 = (lane == 0) ? tp2_ld_cv_u4(peer_c4 + (int64_t)b32 * 2) : make_uint4(0, 0, 0, 0);
+        uint4 p1 = (lane == 16) ? tp2_ld_cv_u4(peer_c4 + (int64_t)b32 * 2 + 1) : make_uint4(0, 0, 0, 0);
+        uint4 pv = (lane < 16)
+            ? make_uint4(__shfl_sync(0xffffffffu, p0.x, 0), __shfl_sync(0xffffffffu, p0.y, 0),
+                         __shfl_sync(0xffffffffu, p0.z, 0), __shfl_sync(0xffffffffu, p0.w, 0))
+            : make_uint4(__shfl_sync(0xffffffffu, p1.x, 16), __shfl_sync(0xffffffffu, p1.y, 16),
+                         __shfl_sync(0xffffffffu, p1.z, 16), __shfl_sync(0xffffffffu, p1.w, 16));
+        int w_idx = (lane >> 2) & 3;
+        uint32_t word = (w_idx == 0) ? pv.x : ((w_idx == 1) ? pv.y : ((w_idx == 2) ? pv.z : pv.w));
+        uint8_t code = (uint8_t)((word >> (8 * (lane & 3))) & 0xFFu);
+        float peer_v = lf_e4m3_to_f32(code) * d;
+
+        int64_t idx = (int64_t)b32 * 32 + lane;
+        float loc_v = lf_bf(a.local_in[idx]);
+        float res_v = a.residual_in ? lf_bf(a.residual_in[idx]) : 0.f;
+        a.sum_out[idx] = lf_tobf(res_v + loc_v + peer_v);
+    }
+}
+
 // Vocab-parallel greedy + `--spec-margin` reducer (`grid = [1, 1, 1], block = [256, 1, 1]`, `rows <= 64`):
 // Each rank reduces its local `[rows, local_vocab]` slice, exchanges `16 bytes/row` (`Tp2VocabPacket`),
 // and deterministically picks the global argmax (with exact `--spec-margin` draft check) on both ranks!

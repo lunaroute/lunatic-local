@@ -1254,50 +1254,34 @@ impl Qwen35Cuda {
                 0,
             )?;
             if let Some(ep) = &self.tp_ep {
-                if head_m == 1 {
-                    let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
-                    let mut aa = Q4ArgmaxArgs {
-                        logits: self.scratch.d_logits.ptr(),
-                        part_vals: self.scratch.d_am_vals.ptr(),
-                        part_idxs: self.scratch.d_am_idxs.ptr(),
-                        out_toks: self.scratch.d_argmax.ptr(),
-                        m: 1,
-                        vocab: self.weights.local_vocab as i32,
-                        num_parts,
-                        _pad: 0,
-                    };
-                    unsafe {
-                        self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, 1, 1], [256, 1, 1], &self.stream), &mut aa)?;
-                    }
-                    ep.launch_vocab_argmax_ex(
-                        &self.kernels,
-                        &self.stream,
-                        (2 * n_layer) as i32,
-                        self.scratch.d_am_vals.ptr(),
-                        self.scratch.d_am_idxs.ptr(),
-                        self.scratch.d_argmax.ptr(),
-                        1,
-                        num_parts as usize,
-                        self.weights.vocab_offset,
-                        self.full_cfg.vocab_size as usize,
-                        0.0,
-                        2,
-                    )?;
-                } else {
-                    ep.launch_vocab_argmax(
-                        &self.kernels,
-                        &self.stream,
-                        (2 * n_layer) as i32,
-                        self.scratch.d_logits.ptr(),
-                        0,
-                        self.scratch.d_argmax.ptr(),
-                        head_m,
-                        self.weights.local_vocab,
-                        self.weights.vocab_offset,
-                        self.full_cfg.vocab_size as usize,
-                        0.0,
-                    )?;
+                let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
+                let mut aa = Q4ArgmaxArgs {
+                    logits: self.scratch.d_logits.ptr(),
+                    part_vals: self.scratch.d_am_vals.ptr(),
+                    part_idxs: self.scratch.d_am_idxs.ptr(),
+                    out_toks: self.scratch.d_argmax.ptr(),
+                    m: head_m as i32,
+                    vocab: self.weights.local_vocab as i32,
+                    num_parts,
+                    _pad: 0,
+                };
+                unsafe {
+                    self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
                 }
+                ep.launch_vocab_argmax_ex(
+                    &self.kernels,
+                    &self.stream,
+                    (2 * n_layer) as i32,
+                    self.scratch.d_am_vals.ptr(),
+                    self.scratch.d_am_idxs.ptr(),
+                    self.scratch.d_argmax.ptr(),
+                    head_m,
+                    num_parts as usize,
+                    self.weights.vocab_offset,
+                    self.full_cfg.vocab_size as usize,
+                    0.0,
+                    2,
+                )?;
             } else {
                 let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
                 let mut aa = Q4ArgmaxArgs {

@@ -2676,7 +2676,7 @@ impl Qwen4Cuda {
             self.scratch.d_exp_partials.ptr(),
             m,
             self.full_cfg.n_expert_used as usize,
-            1, // Standard SwiGLU
+            if m == 1 { 1 | 0x100 } else { 1 }, // Standard SwiGLU + M=1 O(1) direct expert_offsets lookup!
             0.0,
             0.0,
         )?;
@@ -2802,18 +2802,33 @@ impl Qwen4Cuda {
             0,
         )?;
         if let Some(ep) = &self.tp_ep {
-            ep.launch_vocab_argmax(
+            let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
+            let mut aa = Q4ArgmaxArgs {
+                logits: self.scratch.d_logits.ptr(),
+                part_vals: self.scratch.d_am_vals.ptr(),
+                part_idxs: self.scratch.d_am_idxs.ptr(),
+                out_toks: self.scratch.d_argmax.ptr(),
+                m: tail_rows as i32,
+                vocab: self.weights.local_vocab as i32,
+                num_parts,
+                _pad: 0,
+            };
+            unsafe {
+                self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, tail_rows as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
+            }
+            ep.launch_vocab_argmax_ex(
                 &self.kernels,
                 &self.stream,
                 (2 + 2 * self.full_cfg.n_layer() as usize) as i32,
-                self.scratch.d_logits.ptr(),
-                0,
+                self.scratch.d_am_vals.ptr(),
+                self.scratch.d_am_idxs.ptr(),
                 self.scratch.d_argmax.ptr(),
                 tail_rows,
-                self.weights.local_vocab,
+                num_parts as usize,
                 self.weights.vocab_offset,
                 self.full_cfg.vocab_size as usize,
                 0.0,
+                2,
             )
         } else {
             let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
