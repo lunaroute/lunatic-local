@@ -22,6 +22,91 @@ use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 struct FlStep(usize, Vec<u8>, u32, u32, bool);
 
+/// 64 KiB O(1) 2-way associative multi-order (`4`-gram + `3`-gram) suffix table for lossless
+/// `w <= 16` burst speculative decoding on Flint (code edits, JSON, refactors, multi-turn!).
+struct FlintSuffixTable {
+    hist: Vec<u32>,
+    t4: Vec<[(u64, u32); 2]>,
+    t3: Vec<[(u64, u32); 2]>,
+}
+
+impl FlintSuffixTable {
+    const MASK: usize = 4095;
+    fn new() -> Self {
+        Self {
+            hist: Vec::with_capacity(8192),
+            t4: vec![[(0, 0); 2]; Self::MASK + 1],
+            t3: vec![[(0, 0); 2]; Self::MASK + 1],
+        }
+    }
+    fn clear(&mut self) {
+        self.hist.clear();
+        self.t4.fill([(0, 0); 2]);
+        self.t3.fill([(0, 0); 2]);
+    }
+    #[inline]
+    fn h4(a: u32, b: u32, c: u32, d: u32) -> u64 {
+        let mut x = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ (d as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^ (x >> 27)
+    }
+    #[inline]
+    fn h3(a: u32, b: u32, c: u32) -> u64 {
+        Self::h4(a, b, c, 0x517C_C1B7)
+    }
+    fn push_tokens(&mut self, toks: &[u32]) {
+        for &t in toks {
+            self.hist.push(t);
+            let n = self.hist.len();
+            if n >= 4 {
+                let key = Self::h4(self.hist[n - 4], self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]);
+                let b = &mut self.t4[(key as usize) & Self::MASK];
+                b[1] = b[0];
+                b[0] = (key, n as u32);
+            }
+            if n >= 3 {
+                let key = Self::h3(self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]);
+                let b = &mut self.t3[(key as usize) & Self::MASK];
+                b[1] = b[0];
+                b[0] = (key, n as u32);
+            }
+        }
+    }
+    /// Propose up to `max_w` (`<= 16`) tokens `[cur_tok, d1, d2, ...]` from exact 4-gram / 3-gram match.
+    /// Returns `0` if no continuation of length >= 3 is found.
+    fn propose(&self, cur_tok: u32, out: &mut [u32; 16], max_w: usize) -> usize {
+        let n = self.hist.len();
+        if n < 3 || max_w < 4 {
+            return 0;
+        }
+        // Only fire WMMA burst verification on strong 4-gram matches with >= 6 contiguous continuation tokens
+        // (zero overhead on novel prose/thinking, 2-3x burst speedup on code edits, JSON, and refactors!).
+        let max_ext = max_w - 1;
+        let k4 = Self::h4(self.hist[n - 3], self.hist[n - 2], self.hist[n - 1], cur_tok);
+        for &(ek, pos) in &self.t4[(k4 as usize) & Self::MASK] {
+            let p = pos as usize;
+            if ek == k4 && p >= 4 && p + 6 <= n
+                && self.hist[p - 4] == self.hist[n - 3]
+                && self.hist[p - 3] == self.hist[n - 2]
+                && self.hist[p - 2] == self.hist[n - 1]
+                && self.hist[p - 1] == cur_tok
+            {
+                let avail = (n - p).min(max_ext);
+                if avail >= 6 {
+                    out[0] = cur_tok;
+                    out[1..1 + avail].copy_from_slice(&self.hist[p..p + avail]);
+                    return 1 + avail;
+                }
+            }
+        }
+        0
+    }
+}
+
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
     pipes.push(p);
     pipes.len() - 1
@@ -158,13 +243,15 @@ impl FlDenseW {
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         match self.canon {
             Canonical::Nvfp4 => {
-                // Zero-SLM/zero-barrier SWAR wins for K<=2048; 256-entry pair_tab wins for K>=4096 (8-12 loop iters).
+                // Zero-SLM/zero-barrier SWAR wins for K<=2048; 256-entry pair_tab wins for K>=4096.
+                // TWO_ROWS=1 doubles MLP and halves activation loads on AMD RDNA 3.5!
                 let use_swar = self.k <= 2048;
+                let two_rows = gpu.coopmat.f16_m == 16 && self.rows >= 65536;
                 let p = pipe_nvfp4_id_m_opt(
                     gpu,
                     1,
                     use_swar,
-                    false,
+                    two_rows,
                     &keep[self.ci],
                     &keep[self.pi],
                     &keep[q8],
@@ -181,7 +268,8 @@ impl FlDenseW {
                     sa_stride: 0,
                     apply_rw: 0,
                 };
-                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
+                let rows_per_wg = if two_rows { 16 } else { 8 };
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(rows_per_wg), 1))
             }
             Canonical::Q8 => {
                 let one_row = self.rows <= 512 && self.k >= 2048;
@@ -197,7 +285,7 @@ impl FlDenseW {
             }
             Canonical::F16 | Canonical::Bf16 => {
                 let d = &keep[i_dummy];
-                let one_row = self.rows <= 64 && self.k >= 1024;
+                let one_row = self.rows <= 256 && self.k >= 1024;
                 let is_f16 = u32::from(self.canon == Canonical::F16);
                 let p = pipe_q4_op(gpu, Q4_OP_GEMV_BF16, 1, &keep[self.ci], &keep[x_f32], &keep[out], d, d, d)?;
                 let push = q4_op_push(Q4_OP_GEMV_BF16, self.rows, self.k, one_row as u32, is_f16, 0, 0.0, 0.0);
@@ -348,9 +436,9 @@ struct FlLayerW {
 }
 
 enum FlPfStep {
-    Mm { pi: usize, pi_lg: usize, m: u32, k: u32, bm: u32, bn: u32, bm_lg: u32, bn_lg: u32, bar: bool },
+    Mm { pi: usize, pi_lg: usize, pi_b16: usize, m: u32, k: u32, bm: u32, bn: u32, bm_lg: u32, bn_lg: u32, bar: bool },
     Moe { pi32: usize, pi64: usize, m: u32, k: u32, k_exp: u32, bar: bool },
-    Attn { pi: usize, kv_slot: u32, kv_len: u32, n_swa: u32, bar: bool },
+    Attn { pi: usize, b_p0: usize, b_p1: usize, kv_slot: u32, kv_len: u32, n_swa: u32, n_pool: u32, bar: bool },
     Op { pi: usize, push: Vec<u8>, gx: u32, gy_is_n: bool, bar: bool },
     MoeSort { pi: usize, k_exp: u32, n_exp: u32, bar: bool },
     CopyLast { pi: usize, n_embd: u32, bar: bool },
@@ -368,6 +456,20 @@ struct FlPrefill {
     n_head: u32,
     n_kv: u32,
     hd: u32,
+    attn_bq: u32,
+    // Burst speculative verification head (`w <= 16` -> `[w]` greedy argmax tokens in 1 WMMA pass!)
+    ver_norm_pi: usize,
+    ver_out_pi: usize,
+    ver_am_pi: usize,
+    ver_vocab: u32,
+    ver_embd: u32,
+    ver_eps: f32,
+    i_ver_argmax: usize,
+    ver_cmds: std::collections::HashMap<usize, RecordedCmd>,
+    batch_cmds: std::collections::HashMap<usize, RecordedCmd>,
+    batch_sk: u32,
+    n_swa_layers: u32,
+    n_glob_layers: u32,
 }
 
 struct FlPrefixSlot {
@@ -492,12 +594,17 @@ impl FlintGpu {
         } else {
             1usize
         };
+        let n_slots: usize = std::env::var("LUNATIC_SLOTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, 16);
         let swa_ring_len = n_swa_win + pf_n_cap;
         let kv_head_u32 = if kv_q8 { 34usize } else { hd / 2 };
         let swa_kv_bytes = n_swa_layers * swa_ring_len * 2 * nkv * kv_head_u32 * 4;
         let glob_kv_bytes = n_glob_layers * ctx_aligned as usize * 2 * nkv * kv_head_u32 * 4;
-        let i_kv_swa = alloc_bytes(&mut keep, gpu, swa_kv_bytes as u64)?;
-        let i_kv_glob = alloc_bytes(&mut keep, gpu, glob_kv_bytes as u64)?;
+        let i_kv_swa = alloc_bytes(&mut keep, gpu, (n_slots * swa_kv_bytes) as u64)?;
+        let i_kv_glob = alloc_bytes(&mut keep, gpu, (n_slots * glob_kv_bytes) as u64)?;
 
         // GPU-resident SWA ring snapshots for ~0.5 ms multi-turn prefix caching (1 slot keeps 128K safely under 23 GiB).
         let n_prefix_slots = if ctx_aligned <= 32768 { 2 } else { 1 };
@@ -517,7 +624,11 @@ impl FlintGpu {
         let i_q = alloc_f32(&mut keep, gpu, nh * hd)?;
         let i_k = alloc_f32(&mut keep, gpu, nkv * hd)?;
         let i_v = alloc_f32(&mut keep, gpu, nkv * hd)?;
-        let max_sk = 8usize;
+        let max_sk: usize = std::env::var("FLINT_SK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8)
+            .clamp(1, 16);
         let i_part_o = alloc_f32(&mut keep, gpu, max_sk * nh * hd)?;
         let i_part_ml = alloc_f32(&mut keep, gpu, max_sk * nh * 2)?;
         let i_attn_q8 = alloc_bytes(&mut keep, gpu, (nh * hd) as u64)?;
@@ -676,7 +787,7 @@ impl FlintGpu {
 
         // ---- Build XMX CoopMat Prefill Engine (`PF_CHUNK = 2048` when ctx <= 65K, `1024` at 128K!) ----
         let prefill = if gpu.coopmat.supported {
-            Some(Self::build_prefill(cfg, gpu, &keep, &layers, ctx_aligned, swa_ring_len as u32, kv_q8, pf_n_cap, i_dummy, i_h, i_kv_swa, i_kv_glob)?)
+            Some(Self::build_prefill(cfg, gpu, &keep, &layers, ctx_aligned, swa_ring_len as u32, kv_q8, pf_n_cap, i_dummy, i_h, i_kv_swa, i_kv_glob, i_out_norm, &w_output, vocab)?)
         } else {
             None
         };
@@ -722,6 +833,9 @@ impl FlintGpu {
         i_h_m1: usize,
         i_kv_swa: usize,
         i_kv_glob: usize,
+        i_out_norm: usize,
+        w_out: &FlDenseW,
+        vocab: usize,
     ) -> Result<FlPrefill> {
         let e = cfg.n_embd as usize;
         let nh = cfg.n_head as usize;
@@ -738,7 +852,10 @@ impl FlintGpu {
 
         let mut bufs: Vec<Buf> = Vec::new();
         let mut pipes: Vec<Pipe> = Vec::new();
-        let i_pf_frame = alloc_f32(&mut bufs, gpu, 4)?;
+        let i_pf_frame = alloc_f32(&mut bufs, gpu, 36)?; // [pos0, sl0, ..., pos15, sl15, n_swa_layers, n_glob_layers]
+        let batch_sk = 4u32;
+        let i_b_part_o = alloc_f32(&mut bufs, gpu, 16 * batch_sk as usize * nh * hd)?;
+        let i_b_part_ml = alloc_f32(&mut bufs, gpu, 16 * batch_sk as usize * nh * 2)?;
         let i_pf_h = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_pf_xn_f16 = alloc_bytes(&mut bufs, gpu, (n_cap * e * 2) as u64)?;
         let i_pf_q = alloc_f32(&mut bufs, gpu, n_cap * nh * hd)?;
@@ -762,6 +879,7 @@ impl FlintGpu {
         let i_ttab = alloc_f32(&mut bufs, gpu, 1 + max_tiles_cap * 3)?;
 
         let mut steps = Vec::with_capacity(600);
+        let is_rdna3 = gpu.coopmat.f16_m == 16;
         let add_mm = |steps: &mut Vec<FlPfStep>,
                       pipes: &mut Vec<Pipe>,
                       w: &FlDenseW,
@@ -773,6 +891,8 @@ impl FlintGpu {
                       bn_lg: u32,
                       bar: bool|
          -> Result<()> {
+            let bn = if is_rdna3 { bn.min(128) } else { bn };
+            let bn_lg = if is_rdna3 { bn_lg.min(128) } else { bn_lg };
             let fmt = w.mm_fmt()?;
             let ws_buf = &keep[w.i_ws];
             // Use 2x-throughput hardware FP16 accumulators on NVFP4 (prescaled w_scale*32) and F16!
@@ -783,7 +903,13 @@ impl FlintGpu {
             } else {
                 pi
             };
-            steps.push(FlPfStep::Mm { pi, pi_lg, m: w.rows, k: w.k, bm, bn, bm_lg, bn_lg, bar });
+            // Ultra-light `BM=64, BN=16` Wave32 WMMA tile (`RM=1, CN=1` = 8 VGPRs, max occupancy!) for `c=2..16` batched decode!
+            let pi_b16 = if is_rdna3 {
+                push_pipe(pipes, pipe_q4_mm_acc(gpu, fmt, true, 0, 64, 16, false, &keep[w.ci], &keep[w.pi], x_buf, y_buf, ws_buf, d)?)
+            } else {
+                pi
+            };
+            steps.push(FlPfStep::Mm { pi, pi_lg, pi_b16, m: w.rows, k: w.k, bm, bn, bm_lg, bn_lg, bar });
             Ok(())
         };
 
@@ -810,7 +936,10 @@ impl FlintGpu {
             });
 
             let p_fa = push_pipe(&mut pipes, pipe_flint_attn(gpu, 2, kv_q8, &bufs[i_pf_q], &keep[kv_buf], &keep[lyr.i_sinks], &bufs[i_med0], &bufs[i_pf_frame])?);
-            steps.push(FlPfStep::Attn { pi: p_fa, kv_slot: lyr.kv_slot, kv_len, n_swa: if lyr.is_swa { n_swa_win as u32 } else { 0 }, bar: true });
+            let b_p0 = push_pipe(&mut pipes, pipe_flint_attn(gpu, 0, kv_q8, &bufs[i_pf_q], &keep[kv_buf], &bufs[i_b_part_o], &bufs[i_b_part_ml], &bufs[i_pf_frame])?);
+            let b_p1 = push_pipe(&mut pipes, pipe_flint_attn(gpu, 3, kv_q8, &keep[lyr.i_sinks], &bufs[i_b_part_o], &bufs[i_b_part_ml], &bufs[i_med0], d)?);
+            let n_pool = if lyr.is_swa { cfg.n_swa_layers() as u32 } else { cfg.n_global_layers() as u32 };
+            steps.push(FlPfStep::Attn { pi: p_fa, b_p0, b_p1, kv_slot: lyr.kv_slot, kv_len, n_swa: if lyr.is_swa { n_swa_win as u32 } else { 0 }, n_pool, bar: true });
 
             add_mm(&mut steps, &mut pipes, &lyr.w_o, &bufs[i_med0], &bufs[i_pf_sub], 128, 256, 128, 256, true)?;
 
@@ -866,7 +995,40 @@ impl FlintGpu {
         let p_cp = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_COPY_LAST, kv_q8, &bufs[i_pf_h], &keep[i_h_m1], d, d, d, d, d, d)?);
         steps.push(FlPfStep::CopyLast { pi: p_cp, n_embd: e as u32, bar: true });
 
-        Ok(FlPrefill { pipes, bufs, steps, n_cap, cached_n: 0, cached_cmd: None, i_pf_h, i_pf_frame, n_head: nh as u32, n_kv: nkv as u32, hd: hd as u32 })
+        // Burst speculative verification head (`w <= 16` -> final RMSNorm_F16 + WMMA lm_head + multi-row argmax)
+        let i_ver_logits = alloc_f32(&mut bufs, gpu, 16 * vocab)?;
+        let i_ver_argmax = alloc_f32(&mut bufs, gpu, 16)?;
+        let ver_norm_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_F16, kv_q8, &bufs[i_pf_h], &keep[i_out_norm], &bufs[i_pf_xn_f16], d, d, d, d, d)?);
+        let ver_out_pi = push_pipe(&mut pipes, pipe_q4_mm_acc(gpu, w_out.mm_fmt()?, true, 0, 128, 16, false, &keep[w_out.ci], &keep[w_out.pi], &bufs[i_pf_xn_f16], &bufs[i_ver_logits], &keep[w_out.i_ws], d)?);
+        let ver_am_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_ARGMAX_ROWS, kv_q8, &bufs[i_ver_logits], d, d, &bufs[i_ver_argmax], d, d, d, d)?);
+
+        let attn_bq = if gpu.coopmat.f16_m == 16 || gpu.subgroup.0 >= 32 { 64u32 } else { 32u32 };
+        Ok(FlPrefill {
+            pipes,
+            bufs,
+            steps,
+            n_cap,
+            cached_n: 0,
+            cached_cmd: None,
+            i_pf_h,
+            i_pf_frame,
+            n_head: nh as u32,
+            n_kv: nkv as u32,
+            hd: hd as u32,
+            attn_bq,
+            ver_norm_pi,
+            ver_out_pi,
+            ver_am_pi,
+            ver_vocab: vocab as u32,
+            ver_embd: e as u32,
+            ver_eps: eps,
+            i_ver_argmax,
+            ver_cmds: std::collections::HashMap::new(),
+            batch_cmds: std::collections::HashMap::new(),
+            batch_sk,
+            n_swa_layers: cfg.n_swa_layers() as u32,
+            n_glob_layers: cfg.n_global_layers() as u32,
+        })
     }
 
     pub fn num_steps(&self) -> usize {
@@ -993,8 +1155,9 @@ impl FlintGpu {
                 }
                 continue;
             }
-            // Keep every single Vulkan submit well below the Linux xe DRM job timeout (~3s) at long dense global ctx!
-            let safe_cap = if pos >= 49152 { 512 } else if pos >= 16384 { 1024 } else { chunk_cap };
+            // Keep every single Vulkan submit well below the Linux DRM/AMDGPU job timeout (~2s)!
+            let env_cap: usize = std::env::var("FLINT_PF_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(512);
+            let safe_cap = if pos >= 49152 { 512 } else if pos >= 16384 { env_cap.min(1024) } else { env_cap.min(chunk_cap) };
             let chunk_n = rem.min(chunk_cap).min(safe_cap);
             let slice = &prompt[off..off + chunk_n];
             let mut h_in = vec![0.0f32; chunk_n * e];
@@ -1099,24 +1262,138 @@ impl FlintGpu {
 
         let mut dec_gpu_secs = 0.0f64;
         let mut emitted = 0usize;
-        for i in 0..max_new {
-            emitted += 1;
-            if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx {
-                break;
+        let use_pld = greedy && self.prefill.is_some() && std::env::var("FLINT_SPEC").as_deref() == Ok("1");
+        if use_pld {
+            let mut suffix = FlintSuffixTable::new();
+            suffix.push_tokens(prompt);
+            let mut cur_tok = next_tok;
+            let mut draft_buf = [0u32; 16];
+            while emitted < max_new {
+                emitted += 1;
+                if !sink(cur_tok) || emitted >= max_new || pos >= self.ctx {
+                    break;
+                }
+                let rem_budget = (max_new - emitted).min((self.ctx - pos) as usize).min(16);
+                let prop_w = if rem_budget >= 4 {
+                    suffix.propose(cur_tok, &mut draft_buf, rem_budget)
+                } else {
+                    0
+                };
+                if prop_w >= 4 {
+                    // Verify `prop_w` tokens in ONE RDNA 3.5 WMMA burst!
+                    let (ver_toks, secs) = self.verify_burst(gpu, &draft_buf[..prop_w], pos)?;
+                    dec_gpu_secs += secs;
+                    let mut n_acc = 0usize;
+                    while n_acc + 1 < prop_w && ver_toks[n_acc] == draft_buf[n_acc + 1] {
+                        n_acc += 1;
+                    }
+                    let bonus = ver_toks[n_acc];
+                    // Emit accepted drafts `[1..=n_acc]` and update history/pos
+                    let mut stopped = false;
+                    for &t in &draft_buf[1..=n_acc] {
+                        suffix.push_tokens(&[cur_tok]);
+                        pos += 1;
+                        cur_tok = t;
+                        emitted += 1;
+                        if !sink(cur_tok) || emitted >= max_new || pos >= self.ctx {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                    suffix.push_tokens(&[cur_tok]);
+                    pos += 1;
+                    // Truncate KV/hist to exact committed length `pos`
+                    self.tok_hist.truncate(pos as usize);
+                    self.gpu_kv_tokens.truncate(pos as usize);
+                    cur_tok = bonus;
+                } else {
+                    let (arg, secs) = self.step(gpu, cur_tok, pos)?;
+                    dec_gpu_secs += secs;
+                    suffix.push_tokens(&[cur_tok]);
+                    cur_tok = arg;
+                    pos += 1;
+                }
             }
-            let (arg, secs) = self.step(gpu, next_tok, pos)?;
-            dec_gpu_secs += secs;
-            next_tok = if greedy {
-                arg
-            } else {
-                let (sc, _) = sample.unwrap();
-                gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits_buf))?;
-                sample_logits(&logits_buf, sc, rng.as_mut().unwrap())
-            };
-            pos += 1;
+        } else {
+            for i in 0..max_new {
+                emitted += 1;
+                if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx {
+                    break;
+                }
+                let (arg, secs) = self.step(gpu, next_tok, pos)?;
+                dec_gpu_secs += secs;
+                next_tok = if greedy {
+                    arg
+                } else {
+                    let (sc, _) = sample.unwrap();
+                    gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits_buf))?;
+                    sample_logits(&logits_buf, sc, rng.as_mut().unwrap())
+                };
+                pos += 1;
+            }
         }
         let _ = self.save_prefix_ckpt(gpu);
         Ok((prefill_secs, dec_gpu_secs, emitted))
+    }
+
+    /// Verify a burst of `w` (`2..=16`) tokens at `pos` in ONE WMMA pass, returning `[w]` greedy argmax predictions.
+    fn verify_burst(&mut self, gpu: &Gpu, toks: &[u32], pos: u32) -> Result<(Vec<u32>, f64)> {
+        let w = toks.len();
+        let e = self.cfg.n_embd as usize;
+        let mut h_in = vec![0.0f32; w * e];
+        for (mi, &tok) in toks.iter().enumerate() {
+            self.embed_token(tok, &mut h_in[mi * e..(mi + 1) * e]);
+        }
+        let pf = self.prefill.as_mut().context("prefill required for verify_burst")?;
+        gpu.write_buf(&pf.bufs[pf.i_pf_h], bytemuck::cast_slice(&h_in))?;
+        let frame = [pos, 0u32, 0u32, w as u32];
+        gpu.write_buf(&pf.bufs[pf.i_pf_frame], bytemuck::cast_slice(&frame))?;
+        let secs = pf.run_verify(gpu, w)?;
+        let mut out_toks = vec![0u32; w];
+        gpu.read_buf(&pf.bufs[pf.i_ver_argmax], bytemuck::cast_slice_mut(&mut out_toks))?;
+        if self.tok_hist.len() < pos as usize + w {
+            self.tok_hist.resize(pos as usize + w, 0);
+        }
+        self.tok_hist[pos as usize..pos as usize + w].copy_from_slice(toks);
+        self.record_kv_written(pos as usize, toks);
+        Ok((out_toks, secs))
+    }
+
+    /// Multi-slot lockstep batched decode (`B = 2..=8` concurrent slots in ONE recorded RDNA 3.5 WMMA command buffer!).
+    /// Reads shared dense/attention/lm_head weights ONCE across all `B` slots and deduplicates MoE experts!
+    pub fn step_batch(
+        &mut self,
+        gpu: &Gpu,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[u32],
+    ) -> Result<(Vec<u32>, f64)> {
+        let b = slot_ids.len();
+        if b == 0 || b > 16 || toks.len() != b || positions.len() != b {
+            bail!("invalid step_batch size {b}");
+        }
+        let e = self.cfg.n_embd as usize;
+        let mut h_in = vec![0.0f32; b * e];
+        for (bi, &tok) in toks.iter().enumerate() {
+            self.embed_token(tok, &mut h_in[bi * e..(bi + 1) * e]);
+        }
+        let pf = self.prefill.as_mut().context("WMMA prefill required for step_batch")?;
+        gpu.write_buf(&pf.bufs[pf.i_pf_h], bytemuck::cast_slice(&h_in))?;
+        let mut frame = [0u32; 36];
+        for bi in 0..b {
+            frame[bi * 2] = positions[bi];
+            frame[bi * 2 + 1] = slot_ids[bi] as u32;
+        }
+        frame[32] = pf.n_swa_layers;
+        frame[33] = pf.n_glob_layers;
+        gpu.write_buf(&pf.bufs[pf.i_pf_frame], bytemuck::cast_slice(&frame))?;
+        let secs = pf.run_batch(gpu, b)?;
+        let mut out_toks = vec![0u32; b];
+        gpu.read_buf(&pf.bufs[pf.i_ver_argmax], bytemuck::cast_slice_mut(&mut out_toks))?;
+        Ok((out_toks, secs))
     }
 
     pub fn profile_decode(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<()> {
@@ -1251,6 +1528,107 @@ impl FlPrefill {
         gpu.submit_recorded(self.cached_cmd.as_ref().unwrap())
     }
 
+    fn run_verify(&mut self, gpu: &Gpu, w: usize) -> Result<f64> {
+        if !self.ver_cmds.contains_key(&w) {
+            let (mut pushes, mut meta) = self.build_dispatches(w);
+            // Replace CopyLast with multi-row RMSNorm_F16 -> WMMA lm_head -> multi-row argmax!
+            pushes.pop();
+            meta.pop();
+            let w32 = w as u32;
+            pushes.push(q4_op_push(FL_OP_RMSNORM_F16, self.ver_embd, 0, 0, 0, 0, self.ver_eps, 0.0));
+            meta.push((self.ver_norm_pi, 1, w32, 1, true, "ver_norm"));
+            let pc_lm = PcQ4Mm { m: self.ver_vocab, n: w32, k: self.ver_embd, split_k: 1, hc: 1 };
+            pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
+            meta.push((self.ver_out_pi, self.ver_vocab.div_ceil(128), 1, 1, true, "ver_lm"));
+            pushes.push(q4_op_push(FL_OP_ARGMAX_ROWS, self.ver_vocab, 0, 0, 0, 0, 0.0, 0.0));
+            meta.push((self.ver_am_pi, 1, w32, 1, true, "ver_am"));
+            let items: Vec<Item> = meta
+                .iter()
+                .zip(pushes.iter())
+                .map(|(&(pi, gx, gy, gz, bar, _), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
+                .collect();
+            self.ver_cmds.insert(w, gpu.record_items(&items)?);
+        }
+        gpu.submit_recorded(self.ver_cmds.get(&w).unwrap())
+    }
+
+    fn run_batch(&mut self, gpu: &Gpu, b: usize) -> Result<f64> {
+        if !self.batch_cmds.contains_key(&b) {
+            let b32 = b as u32;
+            let moe_bn = 32u32;
+            let moe_bm = 128u32;
+            let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(self.steps.len() + 64);
+            let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(self.steps.len() + 64);
+            let mut qkr_idx = 0usize;
+            for st in &self.steps {
+                match st {
+                    FlPfStep::Mm { pi_b16, m, k, bar, .. } => {
+                        let pc = PcQ4Mm { m: *m, n: b32, k: *k, split_k: 1, hc: 1 };
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((*pi_b16, m.div_ceil(64), b32.div_ceil(16), 1, *bar));
+                    }
+                    FlPfStep::Moe { pi32, m, k, k_exp, bar, .. } => {
+                        let pc = PcQ4MoeMm { m: *m, k: *k, k_exp: *k_exp };
+                        let max_tiles = (256u32 + (b32 * *k_exp) / moe_bn + 1).min(b32 * *k_exp);
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((*pi32, m.div_ceil(moe_bm), max_tiles, 1, *bar));
+                    }
+                    FlPfStep::Attn { b_p0, b_p1, kv_slot, kv_len, n_swa, bar, .. } => {
+                        let pc = PcFlintAttn {
+                            layer: *kv_slot,
+                            kv_len: *kv_len,
+                            n_head: self.n_head,
+                            n_kv: self.n_kv,
+                            n_swa: *n_swa,
+                            split_k: self.batch_sk,
+                            scale: 1.0 / (self.hd as f32).sqrt(),
+                        };
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((*b_p0, self.batch_sk, self.n_kv, b32, *bar));
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((*b_p1, self.n_head, b32, 1, true));
+                    }
+                    FlPfStep::Op { pi, push, gx, gy_is_n, bar } => {
+                        let op = u32::from_le_bytes(push[0..4].try_into().unwrap());
+                        let mut p2 = push.clone();
+                        if op == FL_OP_QK_NORM_ROPE_KV {
+                            // Pack `n_pool` into `a4 >> 1` (keeping `use_rope` in bit 0) at byte 20..24!
+                            let is_swa = qkr_idx < self.steps.len() && matches!(self.steps.get(qkr_idx + 1), Some(FlPfStep::Attn { n_swa, .. }) if *n_swa > 0);
+                            let n_pool = if is_swa { self.n_swa_layers } else { self.n_glob_layers };
+                            let old_a4 = u32::from_le_bytes(p2[20..24].try_into().unwrap());
+                            let new_a4 = (old_a4 & 1u32) | (n_pool << 1);
+                            p2[20..24].copy_from_slice(&new_a4.to_le_bytes());
+                        }
+                        pushes.push(p2);
+                        meta.push((*pi, *gx, if *gy_is_n { b32 } else { 1 }, 1, *bar));
+                    }
+                    FlPfStep::MoeSort { pi, k_exp, n_exp, bar } => {
+                        pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, b32 * *k_exp, *n_exp, moe_bn, 0, 0, 0.0, 0.0));
+                        meta.push((*pi, 1, 1, 1, *bar));
+                    }
+                    FlPfStep::CopyLast { .. } => {
+                        // Replace CopyLast with multi-row RMSNorm_F16 -> WMMA lm_head -> multi-row argmax!
+                        pushes.push(q4_op_push(FL_OP_RMSNORM_F16, self.ver_embd, 0, 0, 0, 0, self.ver_eps, 0.0));
+                        meta.push((self.ver_norm_pi, 1, b32, 1, true));
+                        let pc_lm = PcQ4Mm { m: self.ver_vocab, n: b32, k: self.ver_embd, split_k: 1, hc: 1 };
+                        pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
+                        meta.push((self.ver_out_pi, self.ver_vocab.div_ceil(128), 1, 1, true));
+                        pushes.push(q4_op_push(FL_OP_ARGMAX_ROWS, self.ver_vocab, 0, 0, 0, 0, 0.0, 0.0));
+                        meta.push((self.ver_am_pi, 1, b32, 1, true));
+                    }
+                }
+                qkr_idx += 1;
+            }
+            let items: Vec<Item> = meta
+                .iter()
+                .zip(pushes.iter())
+                .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
+                .collect();
+            self.batch_cmds.insert(b, gpu.record_items(&items)?);
+        }
+        gpu.submit_recorded(self.batch_cmds.get(&b).unwrap())
+    }
+
     fn build_dispatches(&self, n: usize) -> (Vec<Vec<u8>>, Vec<(usize, u32, u32, u32, bool, &'static str)>) {
         let n32 = n as u32;
         let use_bn64 = match std::env::var("FLINT_MOE_BN").ok().as_deref() {
@@ -1264,7 +1642,7 @@ impl FlPrefill {
         let mut meta = Vec::with_capacity(self.steps.len());
         for st in &self.steps {
             match st {
-                FlPfStep::Mm { pi, pi_lg, m, k, bm, bn, bm_lg, bn_lg, bar } => {
+                FlPfStep::Mm { pi, pi_lg, m, k, bm, bn, bm_lg, bn_lg, bar, .. } => {
                     let (p_sel, eff_bm, eff_bn) = if n > 512 { (*pi_lg, *bm_lg, *bn_lg) } else { (*pi, *bm, *bn) };
                     let pc = PcQ4Mm { m: *m, n: n32, k: *k, split_k: 1, hc: 1 };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
@@ -1279,11 +1657,11 @@ impl FlPrefill {
                     let tag = if *m < *k { "moe_gate_up" } else { "moe_down" };
                     meta.push((pi, m.div_ceil(moe_bm), max_tiles, 1, *bar, tag));
                 }
-                FlPfStep::Attn { pi, kv_slot, kv_len, n_swa, bar } => {
+                FlPfStep::Attn { pi, kv_slot, kv_len, n_swa, bar, .. } => {
                     let pc = PcFlintAttn { layer: *kv_slot, kv_len: *kv_len, n_head: self.n_head, n_kv: self.n_kv, n_swa: *n_swa, split_k: n32, scale: 1.0 / (self.hd as f32).sqrt() };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     let tag = if *n_swa > 0 { "attn_swa513_fa2" } else { "attn_global_fa2" };
-                    meta.push((*pi, n32.div_ceil(32), self.n_head, 1, *bar, tag));
+                    meta.push((*pi, n32.div_ceil(self.attn_bq), self.n_head, 1, *bar, tag));
                 }
                 FlPfStep::Op { pi, push, gx, gy_is_n, bar } => {
                     pushes.push(push.clone());

@@ -6,6 +6,7 @@ use vk::{Buf, Gpu, Pipe};
 
 pub const FLINT_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_ops.spv"));
 pub const FLINT_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_attn.spv"));
+pub const FLINT_ATTN_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_attn_wmma.spv"));
 
 pub const FL_OP_RMSNORM_Q: u32 = 0;
 pub const FL_OP_RES_ADD_RMSNORM_Q: u32 = 1;
@@ -18,6 +19,7 @@ pub const FL_OP_RES_ADD_RMSNORM_F16: u32 = 7;
 pub const FL_OP_SWIGLU_F16: u32 = 8;
 pub const FL_OP_MOE_SHEXP_COMBINE_NORM_F16: u32 = 9;
 pub const FL_OP_COPY_LAST: u32 = 10;
+pub const FL_OP_ARGMAX_ROWS: u32 = 11;
 
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_flint_op(
@@ -33,13 +35,24 @@ pub fn pipe_flint_op(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(
-        FLINT_OPS_SPV,
-        &[b0, b1, b2, b3, b4, b5, b6, b7],
-        32,
-        256,
-        &[(0, spec_op), (1, kv_q8 as u32)],
-    )
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            FLINT_OPS_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6, b7],
+            32,
+            256,
+            &[(0, spec_op), (1, kv_q8 as u32)],
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            FLINT_OPS_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6, b7],
+            32,
+            256,
+            &[(0, spec_op), (1, kv_q8 as u32)],
+        )
+    }
 }
 
 #[repr(C)]
@@ -65,13 +78,26 @@ pub fn pipe_flint_attn(
     b3: &Buf,
     b4: &Buf,
 ) -> Result<Pipe> {
-    let wg = if spec_op == 2 { 256u32 } else { 128u32 };
-    gpu.new_pipe_sg(
-        FLINT_ATTN_SPV,
-        &[b0, b1, b2, b3, b4],
-        28,
-        wg,
-        &[(0, spec_op), (1, kv_q8 as u32), (2, wg)],
-        16,
-    )
+    let use_w32 = gpu.coopmat.f16_m == 16 || gpu.subgroup.0 >= 32;
+    if use_w32 {
+        let wg = if spec_op == 0 { 256u32 } else { 128u32 };
+        gpu.new_pipe_sg(
+            FLINT_ATTN_WMMA_SPV,
+            &[b0, b1, b2, b3, b4],
+            28,
+            wg,
+            &[(0, spec_op), (1, kv_q8 as u32), (2, wg)],
+            32,
+        )
+    } else {
+        let wg = if spec_op == 2 { 256u32 } else { 128u32 };
+        gpu.new_pipe_sg(
+            FLINT_ATTN_SPV,
+            &[b0, b1, b2, b3, b4],
+            28,
+            wg,
+            &[(0, spec_op), (1, kv_q8 as u32), (2, wg)],
+            16,
+        )
+    }
 }

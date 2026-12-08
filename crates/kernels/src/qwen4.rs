@@ -8,7 +8,9 @@ pub const QWEN4_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4
 pub const QWEN4_GDN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn.spv"));
 pub const QWEN4_QSA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa.spv"));
 pub const QWEN4_MM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm.spv"));
+pub const QWEN4_MM_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_wmma.spv"));
 pub const QWEN4_MOE_MM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_moe_mm.spv"));
+pub const QWEN4_MOE_MM_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_moe_mm_wmma.spv"));
 pub const QWEN4_GDN_CHUNK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn_chunk.spv"));
 pub const QWEN4_QSA_FA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa.spv"));
 pub const QWEN4_QSA_FA_SPARSE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_sparse.spv"));
@@ -316,13 +318,14 @@ pub fn pipe_q4_moe_mm_ws_acc(
     out: &Buf,
     exp_scales: &Buf,
 ) -> Result<Pipe> {
+    let use_w32 = gpu.coopmat.f16_m == 16;
     gpu.new_pipe_sg(
-        QWEN4_MOE_MM_SPV,
+        if use_w32 { QWEN4_MOE_MM_WMMA_SPV } else { QWEN4_MOE_MM_SPV },
         &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales],
         12,
         256,
-        &[(0, mode), (1, fmt), (2, bn), (3, out_f16 as u32), (4, f16_acc as u32)],
-        16,
+        &[(0, mode), (1, fmt), (2, bn), (3, out_f16 as u32), (4, if use_w32 { 0 } else { f16_acc as u32 })],
+        if use_w32 { 32 } else { 16 },
     )
 }
 
@@ -382,6 +385,31 @@ pub fn pipe_q4_mm_acc(
 ) -> Result<Pipe> {
     let wg = if (bm == 128 || bm == 64) && bn == 256 { 512u32 } else { 128u32 };
     let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
+    let use_w32 = gpu.coopmat.f16_m == 16;
+    if use_w32 {
+        // On RDNA 3 / 3.5 Wave32, keep RM*CN <= 8 (<=64 VGPRs -> zero scratch spill, 4+ waves/SIMD!).
+        let wg_w32 = if bm >= 128 && bn >= 128 { 256u32 } else { wg.max(128) };
+        let n_sg = wg_w32 / 32;
+        let m16 = (bm / 16).max(1);
+        let n16 = (bn / 16).max(1);
+        let sg_m_w32 = if m16 >= 4 && n_sg >= 4 && n16 >= (n_sg / 4) && n16 % (n_sg / 4) == 0 {
+            4
+        } else if m16 >= 2 && n_sg >= 2 && n16 >= (n_sg / 2) && n16 % (n_sg / 2) == 0 {
+            2
+        } else if m16 >= n_sg {
+            n_sg
+        } else {
+            1
+        };
+        return gpu.new_pipe_sg(
+            QWEN4_MM_WMMA_SPV,
+            &[codes, params, x, y, aux_in, aux_out],
+            20,
+            wg_w32,
+            &[(0, fmt), (1, x_f16 as u32), (2, out_mode), (3, bm), (4, bn), (5, wg_w32), (6, 0u32), (7, sg_m_w32)],
+            32,
+        );
+    }
     gpu.new_pipe_sg(
         QWEN4_MM_SPV,
         &[codes, params, x, y, aux_in, aux_out],
@@ -489,13 +517,24 @@ pub fn pipe_q4_op7(
     b5: &Buf,
     b6: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(
-        QWEN4_OPS_SPV,
-        &[b0, b1, b2, b3, b4, b5, b6],
-        32,
-        256,
-        &[(0, spec_op), (1, batch_m)],
-    )
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            QWEN4_OPS_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6],
+            32,
+            256,
+            &[(0, spec_op), (1, batch_m)],
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            QWEN4_OPS_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6],
+            32,
+            256,
+            &[(0, spec_op), (1, batch_m)],
+        )
+    }
 }
 
 pub fn pipe_q4_gdn(
