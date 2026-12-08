@@ -822,25 +822,45 @@ impl Qwen35Gpu {
             };
             steps.push(Q35Step(p_prep, bytemuck::bytes_of(&pc_prep).to_vec(), (nh + nkv) as u32, m, true));
 
-            let p_sk0 = push_pipe(
-                pipes,
-                pipe_q4_qsa_dec_xmx(gpu, 0, kv_q8, &keep[i_q_buf], &keep[i_kv_cache], &keep[i_dummy], &keep[i_part_o], &keep[i_part_ml], &keep[frame_buf])?,
-            );
-            let p_sk1 = push_pipe(
-                pipes,
-                pipe_q4_qsa_dec_xmx(gpu, 1, kv_q8, &keep[i_gate_buf], &keep[i_part_o], &keep[i_part_ml], &keep[i_attn_q8], &keep[i_attn_sa], &keep[frame_buf])?,
-            );
-            let pc_xmx = PcQ4QsaDecXmx {
-                layer: kv_layer,
-                ctx,
-                n_head: nh as u32,
-                n_kv: nkv as u32,
-                top_blk: 0x7FFF_FFFF,
-                split_k: DEC_SPLIT_K,
-                scale: (hd as f32).sqrt().recip(),
-            };
-            steps.push(Q35Step(p_sk0, bytemuck::bytes_of(&pc_xmx).to_vec(), DEC_SPLIT_K, m * (nkv * q_blks) as u32, true));
-            steps.push(Q35Step(p_sk1, bytemuck::bytes_of(&pc_xmx).to_vec(), nh as u32, m, true));
+            if gpu.coopmat.supported {
+                let p_sk0 = push_pipe(
+                    pipes,
+                    pipe_q4_qsa_dec_xmx(gpu, 0, kv_q8, &keep[i_q_buf], &keep[i_kv_cache], &keep[i_dummy], &keep[i_part_o], &keep[i_part_ml], &keep[frame_buf])?,
+                );
+                let p_sk1 = push_pipe(
+                    pipes,
+                    pipe_q4_qsa_dec_xmx(gpu, 1, kv_q8, &keep[i_gate_buf], &keep[i_part_o], &keep[i_part_ml], &keep[i_attn_q8], &keep[i_attn_sa], &keep[frame_buf])?,
+                );
+                let pc_xmx = PcQ4QsaDecXmx {
+                    layer: kv_layer,
+                    ctx,
+                    n_head: nh as u32,
+                    n_kv: nkv as u32,
+                    top_blk: 0x7FFF_FFFF,
+                    split_k: DEC_SPLIT_K,
+                    scale: (hd as f32).sqrt().recip(),
+                };
+                steps.push(Q35Step(p_sk0, bytemuck::bytes_of(&pc_xmx).to_vec(), DEC_SPLIT_K, m * (nkv * q_blks) as u32, true));
+                steps.push(Q35Step(p_sk1, bytemuck::bytes_of(&pc_xmx).to_vec(), nh as u32, m, true));
+            } else {
+                let p_fb = push_pipe(
+                    pipes,
+                    pipe_q4_qsa_kv(gpu, QSA_OP_ATTN_GATE_Q, m, kv_q8, &keep[i_q_buf], &keep[i_gate_buf], &keep[i_kv_cache], &keep[i_dummy], &keep[i_dummy], &keep[frame_buf], &keep[i_attn_q8], &keep[i_attn_sa])?,
+                );
+                let pc_fb = PcQ4Qsa {
+                    op: QSA_OP_ATTN_GATE_Q,
+                    layer: kv_layer,
+                    ctx,
+                    n_head: nh as u32,
+                    n_kv: nkv as u32,
+                    hd: hd as u32,
+                    n_rot: cfg.rope_dims,
+                    top_blk: 0x7FFF_FFFF,
+                    f0: (hd as f32).sqrt().recip(),
+                    f1: cfg.rope_base,
+                };
+                steps.push(Q35Step(p_fb, bytemuck::bytes_of(&pc_fb).to_vec(), nh as u32, m, true));
+            }
 
             let (po, puo, gxo, gyo) = w_out.pipe_m(gpu, &keep, pipes, m, i_gate_buf, i_attn_q8, i_attn_sa, i_sub, i_dummy, i_tab)?;
             steps.push(Q35Step(po, puo, gxo, gyo, true));
@@ -1224,8 +1244,11 @@ impl Qwen35Gpu {
 
     fn prefill_fast(&mut self, gpu: &Gpu, tokens: &[u32], with_mtp: bool) -> Result<(u32, f64)> {
         let e = self.cfg.n_embd as usize;
-        let chunk_cap = self.prefill.as_ref().unwrap().chunk_cap();
         let mut pos = self.tok_hist.len();
+        if pos + tokens.len() > self.ctx as usize {
+            bail!("prompt length {} exceeds ctx {}", pos + tokens.len(), self.ctx);
+        }
+        let chunk_cap = self.prefill.as_ref().unwrap().chunk_cap();
         let mut off = 0usize;
         let mut total_secs = 0.0;
         while off < tokens.len() {
@@ -1373,15 +1396,13 @@ impl Qwen35Gpu {
             let mut p = 0u32;
             for (i, &tok) in suffix.iter().enumerate() {
                 let cur_pos = pos0 + i as u32;
-                // Keep MTP KV synchronized via 1-token draft pass on previous h_norm
-                if cur_pos > 0 {
-                    let mut emb = vec![0.0f32; e];
-                    self.embed_token(tok, &mut emb);
-                    gpu.write_buf(&self.keep[self.i_mtp_tok_emb], bytemuck::cast_slice(&emb))?;
-                    let mf = [cur_pos, 0, 1, 0, 0, 0, 0, 0];
-                    gpu.write_buf(&self.keep[self.i_mtp_frame], bytemuck::cast_slice(&mf))?;
-                    let _ = gpu.submit_recorded(self.cmd_mtp_draft.as_ref().unwrap())?;
-                }
+                // Keep MTP KV synchronized (including slot 0 using zeroed i_mtp_h_in!)
+                let mut emb = vec![0.0f32; e];
+                self.embed_token(tok, &mut emb);
+                gpu.write_buf(&self.keep[self.i_mtp_tok_emb], bytemuck::cast_slice(&emb))?;
+                let mf = [cur_pos, 0, 1, 0, 0, 0, 0, 0];
+                gpu.write_buf(&self.keep[self.i_mtp_frame], bytemuck::cast_slice(&mf))?;
+                let _ = gpu.submit_recorded(self.cmd_mtp_draft.as_ref().unwrap())?;
                 let (arg, _) = self.step(gpu, tok, cur_pos)?;
                 gpu.run_items(&[Item::Copy(&self.keep[self.i_h_norm], 0, &self.keep[self.i_mtp_h_in], 0, e_bytes)], 1)?;
                 p = arg;

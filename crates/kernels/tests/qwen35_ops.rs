@@ -198,6 +198,11 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         eprintln!("gemv.comp batched {canon:?} (gy={n_tok}) max_abs={max_err:.6}");
         assert!(max_err < 2e-3, "gemv batched {canon:?} err {max_err}");
     }
+    // Finding #2: gemv_generic_pipe must reject formats > 14 (Bf16, Q5_0, Nvfp4) instead of silently zeroing!
+    for unsup in [Canonical::Bf16, Canonical::Q5_0, Canonical::Nvfp4] {
+        let res = kernels::gemv_generic_pipe(&gpu, unsup, 32, 256, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &b_tab_moe);
+        assert!(res.is_err(), "gemv_generic_pipe must reject unsupported format {unsup:?}");
+    }
 
     // 4. Dynamic-GQA Split-K XMX dense decode (`qwen4_qsa_dec_xmx.comp`, KV_Q8=1) for 4:1, 6:1, 8:1, 16:1!
     for &(nh, nkv) in &[(8usize, 2usize), (24usize, 4usize), (16usize, 2usize), (32usize, 2usize)] {
@@ -276,6 +281,38 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         }
         eprintln!("qwen4_qsa_dec_xmx GQA {nh}/{nkv} ({gqa}:1) KV_Q8 max_abs={max_err:.6}");
         assert!(max_err < 2e-2, "GQA {nh}/{nkv} err {max_err}");
+
+        // Finding #3: non-XMX fallback `QSA_OP_ATTN_GATE_Q` must match CPU & mirror f32 output into b1f (gate) when top_blk=0x7FFFFFFF!
+        if nh == 8 && nkv == 2 {
+            let b_g_fb = gpu.alloc((gate.len() * 4) as u64).unwrap();
+            gpu.write_buf(&b_g_fb, bytemuck::cast_slice(&gate)).unwrap();
+            let p_fb = pipe_q4_qsa_kv(&gpu, QSA_OP_ATTN_GATE_Q, 1, true, &b_q, &b_g_fb, &b_kv, &dummy, &dummy, &b_fr, &b_oq8, &b_osa).unwrap();
+            let pc_fb = PcQ4Qsa { op: QSA_OP_ATTN_GATE_Q, layer: 0, ctx: ctx as u32, n_head: nh as u32, n_kv: nkv as u32, hd: hd as u32, n_rot: 64, top_blk: 0x7FFF_FFFF, f0: scale, f1: 1e7 };
+            gpu.run_items(&[Item::Dispatch3(&p_fb, bytemuck::bytes_of(&pc_fb), nh as u32, 1, 1, false)], 1).unwrap();
+            let mut got_f32 = vec![0.0f32; nh * hd];
+            gpu.read_buf(&b_g_fb, bytemuck::cast_slice_mut(&mut got_f32)).unwrap();
+            let mut max_fb_err = 0.0f32;
+            for h in 0..nh {
+                let kh = h / gqa;
+                let mut sc = vec![0.0f64; seq_len];
+                let mut mx = f64::NEG_INFINITY;
+                for p in 0..seq_len {
+                    let mut d = 0.0f64;
+                    for j in 0..hd { d += q[h * hd + j] as f64 * k_all[(p * nkv + kh) * hd + j] as f64; }
+                    sc[p] = d * scale as f64;
+                    mx = mx.max(sc[p]);
+                }
+                let mut denom = 0.0f64;
+                for s in &mut sc { *s = (*s - mx).exp(); denom += *s; }
+                for j in 0..hd {
+                    let mut acc = 0.0f64;
+                    for p in 0..seq_len { acc += (sc[p] / denom) * v_all[(p * nkv + kh) * hd + j] as f64; }
+                    let ref_v = acc as f32 / (1.0 + (-gate[h * hd + j]).exp());
+                    max_fb_err = max_fb_err.max((ref_v - got_f32[h * hd + j]).abs());
+                }
+            }
+            assert!(max_fb_err < 2e-2, "QSA_OP_ATTN_GATE_Q non-XMX fallback f32 mirror err {max_fb_err}");
+        }
     }
 
     // 5. Q4_OP_RMS_NORM_Q, PF_OP_RMS_NORM_F16, fused gate_up SwiGLU, and silu(z) GDN norm gate

@@ -238,3 +238,123 @@ fn qwen35moe_fused_and_split_config_parsing() {
         }
     }
 }
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn qwen35_gpu_prefill_ctx_bounds_and_short_mtp_slot0() {
+    use model::qwen35_gpu::Qwen35Gpu;
+    // Tiny real Vulkan synthetic 2-layer + 1-MTP dense qwen35 (e=256, ff=256, hd=256, nh=2, nkv=1, ds=128, nk=1, nv=2)
+    let (e, ff, vocab, hd, nh, nkv, ds, nk, nv) = (256u64, 256u64, 16u64, 256u64, 2u64, 1u64, 128u64, 1u64, 2u64);
+    let d_inner = ds * nv; // 256
+    let conv_dim = nk * ds * 2 + d_inner; // 512
+    let kvs = vec![
+        kv_str("general.architecture", "qwen35"),
+        kv_u32("qwen35.block_count", 3),
+        kv_u32("qwen35.nextn_predict_layers", 1),
+        kv_u32("qwen35.embedding_length", e as u32),
+        kv_u32("qwen35.feed_forward_length", ff as u32),
+        kv_u32("qwen35.attention.head_count", nh as u32),
+        kv_u32("qwen35.attention.head_count_kv", nkv as u32),
+        kv_u32("qwen35.attention.key_length", hd as u32),
+        kv_u32("qwen35.attention.value_length", hd as u32),
+        kv_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6),
+        kv_u32("qwen35.rope.dimension_count", 64),
+        kv_f32("qwen35.rope.freq_base", 10_000_000.0),
+        kv_i32_arr("qwen35.rope.dimension_sections", &[11, 11, 10, 0]),
+        kv_u32("qwen35.ssm.inner_size", d_inner as u32),
+        kv_u32("qwen35.ssm.state_size", ds as u32),
+        kv_u32("qwen35.ssm.conv_kernel", 4),
+        kv_u32("qwen35.ssm.group_count", nk as u32),
+        kv_u32("qwen35.ssm.time_step_rank", nv as u32),
+        kv_bool_arr("qwen35.attention.recurrent_layers", &[true, false, false]),
+    ];
+    let f32s = |n: u64, val: f32| -> Vec<u8> {
+        let v: Vec<f32> = (0..n).map(|i| val * (1.0 + ((i % 7) as f32 - 3.0) * 0.05)).collect();
+        bytemuck::cast_slice(&v).to_vec()
+    };
+    let tok_e = f32s(e * vocab, 0.15);
+    let norm_e = f32s(e, 1.0);
+    let norm_hd = f32s(hd, 1.0);
+    let norm_ds = f32s(ds, 1.0);
+    let w_qkv = f32s(e * conv_dim, 0.01);
+    let w_gate = f32s(e * d_inner, 0.01);
+    let w_conv = f32s(4 * conv_dim, 0.05);
+    let w_dt = f32s(nv, 0.1);
+    let w_a = f32s(nv, -0.5);
+    let w_ab = f32s(e * nv, 0.01);
+    let w_so = f32s(d_inner * e, 0.01);
+    let w_q = f32s(e * nh * hd * 2, 0.01);
+    let w_kv = f32s(e * nkv * hd, 0.01);
+    let w_ao = f32s(nh * hd * e, 0.01);
+    let w_gu = f32s(e * ff, 0.01);
+    let w_dn = f32s(ff * e, 0.01);
+    let w_eh = f32s(2 * e * e, 0.01);
+    let tensors: Vec<(&str, Vec<u64>, u32, &[u8])> = vec![
+        ("token_embd.weight", vec![e, vocab], 0, &tok_e),
+        ("output_norm.weight", vec![e], 0, &norm_e),
+        ("blk.0.attn_norm.weight", vec![e], 0, &norm_e),
+        ("blk.0.post_attention_norm.weight", vec![e], 0, &norm_e),
+        ("blk.0.attn_qkv.weight", vec![e, conv_dim], 0, &w_qkv),
+        ("blk.0.attn_gate.weight", vec![e, d_inner], 0, &w_gate),
+        ("blk.0.ssm_conv1d.weight", vec![4, conv_dim], 0, &w_conv),
+        ("blk.0.ssm_dt.bias", vec![nv], 0, &w_dt),
+        ("blk.0.ssm_a", vec![nv], 0, &w_a),
+        ("blk.0.ssm_alpha.weight", vec![e, nv], 0, &w_ab),
+        ("blk.0.ssm_beta.weight", vec![e, nv], 0, &w_ab),
+        ("blk.0.ssm_norm.weight", vec![ds], 0, &norm_ds),
+        ("blk.0.ssm_out.weight", vec![d_inner, e], 0, &w_so),
+        ("blk.0.ffn_gate.weight", vec![e, ff], 0, &w_gu),
+        ("blk.0.ffn_up.weight", vec![e, ff], 0, &w_gu),
+        ("blk.0.ffn_down.weight", vec![ff, e], 0, &w_dn),
+        ("blk.1.attn_norm.weight", vec![e], 0, &norm_e),
+        ("blk.1.post_attention_norm.weight", vec![e], 0, &norm_e),
+        ("blk.1.attn_q.weight", vec![e, nh * hd * 2], 0, &w_q),
+        ("blk.1.attn_k.weight", vec![e, nkv * hd], 0, &w_kv),
+        ("blk.1.attn_v.weight", vec![e, nkv * hd], 0, &w_kv),
+        ("blk.1.attn_q_norm.weight", vec![hd], 0, &norm_hd),
+        ("blk.1.attn_k_norm.weight", vec![hd], 0, &norm_hd),
+        ("blk.1.attn_output.weight", vec![nh * hd, e], 0, &w_ao),
+        ("blk.1.ffn_gate.weight", vec![e, ff], 0, &w_gu),
+        ("blk.1.ffn_up.weight", vec![e, ff], 0, &w_gu),
+        ("blk.1.ffn_down.weight", vec![ff, e], 0, &w_dn),
+        ("blk.2.nextn.enorm.weight", vec![e], 0, &norm_e),
+        ("blk.2.nextn.hnorm.weight", vec![e], 0, &norm_e),
+        ("blk.2.nextn.eh_proj.weight", vec![2 * e, e], 0, &w_eh),
+        ("blk.2.attn_norm.weight", vec![e], 0, &norm_e),
+        ("blk.2.post_attention_norm.weight", vec![e], 0, &norm_e),
+        ("blk.2.attn_q.weight", vec![e, nh * hd * 2], 0, &w_q),
+        ("blk.2.attn_k.weight", vec![e, nkv * hd], 0, &w_kv),
+        ("blk.2.attn_v.weight", vec![e, nkv * hd], 0, &w_kv),
+        ("blk.2.attn_q_norm.weight", vec![hd], 0, &norm_hd),
+        ("blk.2.attn_k_norm.weight", vec![hd], 0, &norm_hd),
+        ("blk.2.attn_output.weight", vec![nh * hd, e], 0, &w_ao),
+        ("blk.2.ffn_gate.weight", vec![e, ff], 0, &w_gu),
+        ("blk.2.ffn_up.weight", vec![e, ff], 0, &w_gu),
+        ("blk.2.ffn_down.weight", vec![ff, e], 0, &w_dn),
+    ];
+    let f = write_gguf(&kvs, &tensors);
+    let g = Gguf::open(f.path()).unwrap();
+    let sc_path = f.path().with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096).unwrap();
+    let sc = sidecar::Sidecar::open(&sc_path).unwrap();
+    let gpu = vk::Gpu::new().unwrap();
+    let cfg = Qwen35Config::from_gguf(&g).unwrap();
+    let mut q35 = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 16, 2, true).unwrap();
+
+    // Finding #1: eval_logits / prefill_fast MUST return Err when prompt exceeds ctx=16!
+    let err = q35.eval_logits(&gpu, &[0u32; 20]);
+    assert!(err.is_err(), "expected error when prompt len 20 exceeds ctx 16");
+
+    // Finding #4: short-prompt (< 8 toks) MTP must populate MTP KV slot 0 and match plain M=1 even after dirty KV!
+    q35.reset_state(&gpu).unwrap();
+    let mut dummy_out = Vec::new();
+    q35.generate_stream_mtp(&gpu, &[15, 14, 13, 12, 11, 10, 9, 8, 7, 6], 2, 1, &mut |t| { dummy_out.push(t); true }).unwrap();
+    q35.reset_state(&gpu).unwrap();
+    let mut short_mtp = Vec::new();
+    q35.generate_stream_mtp(&gpu, &[1, 2, 3], 4, 1, &mut |t| { short_mtp.push(t); true }).unwrap();
+    q35.reset_state(&gpu).unwrap();
+    let mut short_plain = Vec::new();
+    q35.generate_stream(&gpu, &[1, 2, 3], 4, None, &mut |t| { short_plain.push(t); true }).unwrap();
+    assert_eq!(short_mtp, short_plain, "short-prompt MTP diverged from plain M=1");
+    let _ = std::fs::remove_file(&sc_path);
+}

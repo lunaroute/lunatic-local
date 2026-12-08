@@ -85,7 +85,8 @@ pub fn gemv_generic_pipe(
     tab: &Buf,
 ) -> Result<(Pipe, Vec<u8>, u32)> {
     let (fmt, cb, pb, we) = layout(canon)
-        .ok_or_else(|| anyhow::anyhow!("unsupported gemv format {canon:?}"))?;
+        .filter(|&(fmt, _, _, _)| fmt <= 14)
+        .ok_or_else(|| anyhow::anyhow!("gemv.comp unsupported format {canon:?}"))?;
     let pipe = gpu.new_pipe_sg(
         GEMV_SPV,
         &[codes, params, x_f32, out_f32, q8_dummy, sa_dummy, tab],
