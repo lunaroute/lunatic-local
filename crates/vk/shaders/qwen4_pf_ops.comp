@@ -46,6 +46,7 @@ const uint PF_OP_F32_TO_F16        = 10u;
 const uint PF_OP_MTP_PREP_F16      = 11u;
 const uint PF_OP_HC_COMBINE_NORM_F16 = 12u;
 const uint PF_OP_IDX_Q_PREP_F16    = 13u;
+const uint PF_OP_RMS_NORM_F16      = 14u;
 
 shared float sm0[8];
 shared float sm1[8];
@@ -296,9 +297,15 @@ void main() {
         float y = 0.0;
         if (t < hd) {
             uint z_idx = tok * pc.a3 + pc.a2 + h * hd + t;
-            vec2 zp = unpackHalf2x16(b1u.u[z_idx >> 1u]);
-            float zv = ((t & 1u) != 0u) ? zp.y : zp.x;
-            y = (v * sc * b2f.f[t]) / (1.0 + exp(-zv));
+            float zv;
+            if (pc.a4 == 2u) {
+                zv = b1f.f[z_idx];
+            } else {
+                vec2 zp = unpackHalf2x16(b1u.u[z_idx >> 1u]);
+                zv = ((t & 1u) != 0u) ? zp.y : zp.x;
+            }
+            float gate_v = (pc.a4 != 0u) ? (zv / (1.0 + exp(-zv))) : (1.0 / (1.0 + exp(-zv)));
+            y = (v * sc * b2f.f[t]) * gate_v;
         }
         float y1 = subgroupShuffleXor(y, 1u);
         if (t < hd && (t & 1u) == 0u) {
@@ -468,17 +475,33 @@ void main() {
         return;
     }
 
-    // 7: Shared-expert SwiGLU -> packed F16 `sh_mid_f16 [N, n_ff/2 u32]`.
-    // Dispatch: (ceil((n_ff/2) / 256), N, 1). b0=sh_gate, b1=sh_up, b2u=sh_mid_f16. Push: a0=n_ff.
+    // 7: SwiGLU -> packed F16 `mid_f16 [N, n_ff/2 u32]`.
+    // Dispatch: (ceil((n_ff/2) / 256), N, 1).
+    // a2 == 0: b0=gate [N, n_ff], b1=up [N, n_ff], b2u=mid_f16.
+    // a2 != 0: b0=fused gate_up [N, 2*n_ff], b2u=mid_f16. Push: a0=n_ff, a2=fused_gu(0|1).
     if (op == PF_OP_SWIGLU_F16) {
         uint p = gl_WorkGroupID.x * 256u + t;
         uint n2 = pc.a0 >> 1u;
         if (p >= n2) { return; }
         uint tok = gl_WorkGroupID.y;
-        uint i = tok * pc.a0 + p * 2u;
-        float g0 = b0f.f[i], g1 = b0f.f[i + 1u];
-        float y0 = (g0 / (1.0 + exp(-g0))) * b1f.f[i];
-        float y1 = (g1 / (1.0 + exp(-g1))) * b1f.f[i + 1u];
+        float g0, g1, u0, u1;
+        if (pc.a2 == 2u) {
+            uint base2 = tok * pc.a0;
+            vec2 gp = unpackHalf2x16(b0u.u[base2 + p]);
+            vec2 up = unpackHalf2x16(b0u.u[base2 + n2 + p]);
+            g0 = gp.x; g1 = gp.y; u0 = up.x; u1 = up.y;
+        } else if (pc.a2 != 0u) {
+            uint base = tok * (2u * pc.a0);
+            uint o = p * 2u;
+            g0 = b0f.f[base + o];            g1 = b0f.f[base + o + 1u];
+            u0 = b0f.f[base + pc.a0 + o];    u1 = b0f.f[base + pc.a0 + o + 1u];
+        } else {
+            uint i = tok * pc.a0 + p * 2u;
+            g0 = b0f.f[i]; g1 = b0f.f[i + 1u];
+            u0 = b1f.f[i]; u1 = b1f.f[i + 1u];
+        }
+        float y0 = (g0 / (1.0 + exp(-g0))) * u0;
+        float y1 = (g1 / (1.0 + exp(-g1))) * u1;
         b2u.u[tok * n2 + p] = packHalf2x16(vec2(y0, y1));
         return;
     }
@@ -599,12 +622,18 @@ void main() {
         return;
     }
 
-    // 10: Pack F32 [N, K] -> packed F16 [N, K/2 u32] (for PLE emb -> ple_key/val).
-    // Dispatch: (ceil(total_pairs / 256), 1, 1). b0=src_f32, b1u=dst_f16. Push: a0=total_pairs.
+    // 10: Pack F32 [N, K] -> packed F16 [N, K/2 u32] (a1==0) OR unpack F16 -> F32 (a1!=0).
+    // Dispatch: (ceil(total_pairs / 256), 1, 1). b0=src, b1=dst. Push: a0=total_pairs, a1=unpack_f16(0|1).
     if (op == PF_OP_F32_TO_F16) {
         uint p = gl_GlobalInvocationID.x;
         if (p < pc.a0) {
-            b1u.u[p] = packHalf2x16(vec2(b0f.f[p * 2u], b0f.f[p * 2u + 1u]));
+            if (pc.a1 != 0u) {
+                vec2 v = unpackHalf2x16(b0u.u[p]);
+                b1f.f[p * 2u] = v.x;
+                b1f.f[p * 2u + 1u] = v.y;
+            } else {
+                b1u.u[p] = packHalf2x16(vec2(b0f.f[p * 2u], b0f.f[p * 2u + 1u]));
+            }
         }
         return;
     }
@@ -645,6 +674,49 @@ void main() {
             float h1 = ((tok > 0u) ? b1f.f[hbase + i + 1u] : b2f.f[hbase + i + 1u]) * sch * b3f.f[n + sbase + i + 1u];
             b4u.u[obase + p]      = packHalf2x16(vec2(e0, e1));
             b4u.u[obase + n2 + p] = packHalf2x16(vec2(h0, h1));
+        }
+        return;
+    }
+
+    // 14: Plain 1-stream prefill RMSNorm (optional residual add `b0 += b1`) -> packed F16 (b3u) + optional F32 (b4f).
+    // Dispatch: (1, N, 1).
+    // b0=h [N, E], b1=sub_opt [N, E], b2=norm_w [E], b3u=out_f16 [N, E/2 u32], b4f=out_f32_opt [N, E].
+    // Push: a0=E, a1=add_sub(0|1), a2=write_f32(0|1), a3=add_only(0|1), f0=eps.
+    if (op == PF_OP_RMS_NORM_F16) {
+        uint tok = gl_WorkGroupID.y;
+        uint n = pc.a0;
+        uint base = tok * n;
+        if (pc.a3 != 0u) {
+            for (uint i = t; i < n; i += 256u) {
+                b0f.f[base + i] += b1f.f[base + i];
+            }
+            return;
+        }
+        float ss = 0.0;
+        for (uint i = t; i < n; i += 256u) {
+            float v = b0f.f[base + i];
+            if (pc.a1 != 0u) {
+                v += b1f.f[base + i];
+                b0f.f[base + i] = v;
+            }
+            ss += v * v;
+        }
+        ss = warp_sum(ss);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(n) + pc.f0);
+        uint n2 = n >> 1u;
+        uint obase = tok * n2;
+        for (uint p = t; p < n2; p += 256u) {
+            uint i0 = p * 2u;
+            uint i1 = i0 + 1u;
+            float y0 = b0f.f[base + i0] * sc * b2f.f[i0];
+            float y1 = b0f.f[base + i1] * sc * b2f.f[i1];
+            b3u.u[obase + p] = packHalf2x16(vec2(y0, y1));
+            if (pc.a2 != 0u) {
+                b4f.f[base + i0] = y0;
+                b4f.f[base + i1] = y1;
+            }
         }
         return;
     }

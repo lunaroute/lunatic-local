@@ -16,6 +16,11 @@ pub mod gpu;
 pub mod inkling;
 #[cfg(feature = "vulkan")]
 pub mod inkling_gpu;
+pub mod qwen35;
+#[cfg(feature = "vulkan")]
+pub mod qwen35_gpu;
+#[cfg(feature = "vulkan")]
+mod qwen35_prefill;
 pub mod qwen4;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_gpu;

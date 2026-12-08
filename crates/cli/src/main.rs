@@ -29,7 +29,7 @@ fn usage() -> ! {
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local info <model.gguf> [--ctx N] [--slots N]
   lunatic-local bench <model.gguf> [--iters N]
-  lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--spec-margin F] [--reasoning-effort <level>] [--host <ip>] [--port N] [--ctx N]"
+  lunatic-local serve <model.gguf | ckpt_dir> [--mmproj <mmproj.gguf>] [--no-mmproj] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--spec-margin F] [--reasoning-effort <level>] [--host <ip>] [--port N] [--ctx N]"
     );
     std::process::exit(2)
 }
@@ -63,7 +63,7 @@ fn main() -> Result<()> {
     let bf16 = args.iter().any(|a| a == "--bf16");
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
-    let positional = lunatic_local::parse_positional(&args, &["--no-draft", "--bf16", "--kv-bf16", "--kv-fp8"]);
+    let positional = lunatic_local::parse_positional(&args, lunatic_local::BOOL_FLAGS);
 
     match positional.first().copied() {
         Some("sidecar") => {

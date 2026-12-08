@@ -49,7 +49,7 @@ kernels, native speculative decoding, and zero-bloat serving.
     [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md)).
   - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
     up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
-- **Vulkan XMX Vision (`mmproj`) across 3 multimodal models (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `Qwen3.8-27B`):**
+- **Vulkan XMX Vision (`mmproj`) across all vision-capable architectures (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`, `Qwen3.5` 0.8B–35B, `Qwen3.8-27B`, `Inkling-2-Mini`):**
   Hardware Intel Xe2/Xe3 `8×16×16` XMX Cooperative Matrix ViT encoder (`vit_fa_xmx.comp` bidirectional
   FlashAttention-2 + `vit_ops.comp` + `qwen4_mm.comp`, `76–222 ms` per image on Arc B390) supporting
   both `qwen3vl` (3D interleaved M-RoPE + `ple_image_token_id`) and `inkling2v` (CLS + LayerScale +
@@ -63,7 +63,7 @@ kernels, native speculative decoding, and zero-bloat serving.
   with SSE streaming (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
   (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
-  detection (`qwen4`/`qwen4exp`, `inkling2_loop`, `flint`, `qwen35`).
+  detection (`qwen4`/`qwen4exp`, `qwen35moe`, `qwen35`, `inkling2_loop`, `flint`).
 - **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
   fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
 
@@ -125,6 +125,14 @@ CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bi
 # Qwen4-35B-A3B @ 128K context on 32 GB UMA (auto-enables Q8_0 KV -> fits in 21.14 GiB GPU!)
 ./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --port 8080 --ctx 131072
+
+# Qwen3.6-35B-A3B / Qwen3.5-35B-A3B (`qwen35moe`, 128K ctx + auto-detected mmproj-F16.gguf on 32 GB UMA!)
+./target/release/lunatic-local serve models/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf \
+  --port 8080 --ctx 131072
+
+# Qwen3.5 Dense (0.8B / 2B / 4B / 9B / 27B) & Qwen3.6 / Qwen3.8 27B (`qwen35`, unified XMX engine + vision)
+./target/release/lunatic-local serve models/Qwen3.5-4B/Qwen3.5-4B-Q4_K_M.gguf \
+  --port 8080 --ctx 32768
 
 # RecursiveSI Flint v1.1 (39.8B / 2.5B active NVFP4 MoE, 35 SWA-513 + 14 Global NoPE + learned attn_sinks):
 # Q8_0 KV default fits up to 128K context (--ctx 131072) on 32 GB UMA with XMX CoopMat prefill & multi-turn prefix cache
@@ -407,31 +415,49 @@ with active-only NVMe PS0 keepalive) against clean upstream `llama.cpp` `e339c7d
 | `llama.cpp` `b94959a` Vulkan + MTP (`n_max=3`) | 9.56 | baseline |
 | `llama.cpp` `b94959a` Vulkan plain (`-ngl 99 -fa 1`) | 5.88 | baseline |
 
-### Decision Endpoints (`/v1/decisions` + `/v1/systemone`) Across All 4 Architectures (Arc B390)
+### Qwen 3.6 & Qwen 3.5 Unified XMX Engine (`qwen35moe` + `qwen35` dense on Arc B390)
+
+One unified Vulkan XMX engine (`Qwen35Gpu`) serves every dense (`qwen35`: 0.8B / 2B / 4B / 9B / 27B,
+including tied embeddings and `nextn_layers == 0`) and MoE (`qwen35moe`: 35B-A3B / 122B-A10B, both
+split and fused `gate_up_exps` + Unsloth Dynamic `IQ3_S`/`IQ4_XS`/`Q6_K`/`Q8_0`) model with XMX
+chunkwise GDN, dynamic-GQA Split-K XMX decode (`4:1`, `6:1`, `8:1`, `16:1`), `Q8_0` KV (fits 128K +
+`mmproj` simultaneously on 32 GB UMA), prefix caching, optional MTP, and `qwen3vl` vision:
+
+| Model (`arch`) | `pp512` / `pp2048` (t/s) | `tg128` e2e (t/s) | Text `/v1/decisions` (3 Qs, 66% cached) | Vision Chat (`test-1.jpeg`) | Vision `/v1/decisions` (2 Qs) | Vision `/v1/systemone` (`noul`+`choice`+`box`) |
+|---|---:|---:|---:|---:|---:|---|
+| **Qwen3.6-35B-A3B** (`qwen35moe`, `UD-IQ4_XS`, `@ ctx=131072`) | **1,021.3 / 1,206.4** | **31.6** *(plain M=1)* | **687 ms** *(229 ms/q)* | **1.18 s** *(exact OCR)* | **1.20 s** (`0.998`, NYT) | **2.61 s** (`noul=0.989`, `moon_landing`, `box=[0.50..0.91]`) |
+| **Qwen3.5-4B** (`qwen35`, `Q4_K_M`, tied embd, `nextn=0`) | XMX | XMX | **577 ms** *(192 ms/q)* | **1.54 s** *(exact OCR)* | **947 ms** (`0.997`, NYT) | **2.29 s** (`noul=0.974`, `moon_landing`, `box=[0.58..0.75]`) |
+| **Qwen3.8-27B** (`qwen35`, `UD-IQ4_XS`, 64L dense) | XMX *(3.4× vs legacy)* | **6.89** *(11.2 MTP)* | **8.04 s** *(was 27.55 s)* | exact | **28.13 s** *(was 50.37 s)* | **34.46 s** *(was 62.55 s, `box=[0.465..0.952]`)* |
+
+### Decision Endpoints (`/v1/decisions` + `/v1/systemone`) Across All 5 Architectures (Arc B390)
 
 Single-pass calibrated logit scoring reusing the already-loaded model (0 extra weight GiB; shared-state
-KV prefix cache reused across text questions on Qwen4 and Flint; when a vision `mmproj` encoder is
-loaded, both endpoints also evaluate inline images and System One `box` grounding directly):
+KV prefix cache reused across text questions on Qwen4, Qwen3.5/3.6, and Flint; when a vision `mmproj`
+encoder is loaded, both endpoints also evaluate inline images and System One `box` grounding directly):
 
 | Model (`arch`) | `/v1/decisions` (3 Qs) | `/v1/systemone` (3 Qs) | Prefix Cache Hit | Urgent Billing (`p`, `choice`, `score`) | Calm Bug (`noul`, `choice`, `score`) |
 |---|---:|---:|---:|---|---|
+| **Qwen3.5-4B** (`qwen35`) | **577 ms** *(192 ms/q)* | **~580 ms** | **66%** | `0.9881`, `billing`, `2.00/2` | — |
+| **Qwen3.6-35B-A3B** (`qwen35moe`) | **687 ms** *(229 ms/q)* | **~690 ms** | **66%** | `0.9999`, `billing`, `1.98/2` | — |
 | **Qwen4-35B-A3B** (`qwen4exp`) | **779 ms** *(260 ms/q)* | **776 ms** *(259 ms/q)* | **63–65%** | `0.9997`, `billing` (0.998), `2.00/2` | `0.0004`, `engineering` (0.999), `0.00/2` |
 | **Flint v1.1** (`flint`) | **922–1,048 ms** *(307 ms/q)* | **911–996 ms** *(304 ms/q)* | **63–66%** | `0.9989`, `billing` (0.998), `1.99/2` | `0.0083`, `engineering` (0.996), `0.17/2` |
 | **Inkling-2-Mini** (`inkling2_loop`) | **1,954 ms** *(651 ms/q)* | **1,883 ms** *(628 ms/q)* | — | `1.0000`, `billing` (1.000), `2.00/2` | `0.0000`, `engineering` (1.000), `0.00/2` |
-| **Qwen3.8-27B** (`qwen35`) | **27.55 s** *(dense 27B)* | **26.29 s** *(dense 27B)* | — | `0.9980`, `billing` (0.999), `2.00/2` | `0.0000`, `engineering` (0.999), `0.00/2` |
+| **Qwen3.8-27B** (`qwen35` XMX) | **8.04 s** *(was 27.55 s)* | **~8.0 s** | **66%** | `0.9976`, `billing` (0.999), `1.93/2` | `0.0000`, `engineering` (0.999), `0.00/2` |
 
 ### Vulkan XMX Vision (`mmproj`) on Intel Arc B390
 
 Sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` projectors load automatically on Vulkan (override
-with `--mmproj <path>` or disable with `--no-mmproj`) with zero `.qsc` sidecar needed. All 3 vision
+with `--mmproj <path>` or disable with `--no-mmproj`) with zero `.qsc` sidecar needed. All vision
 architectures use hardware `8×16×16` XMX Cooperative Matrix patch embedding, projections, and
 bidirectional FlashAttention-2 (`vit_fa_xmx.comp`, `10–16×` faster than scalar attention):
 
 | Model (`mmproj-F16.gguf`) | ViT Arch | Vision Tokens (`640×488` JPEG) | XMX ViT Encode | Live `/v1/decisions` (2 Qs + image) | Live `/v1/systemone` (`noul` + `choice` + `box`) |
 |---|---|---:|---:|---:|---|
+| **Qwen3.5-4B** | `qwen3vl` (24L) | 300 × 2560 | **~180 ms** | **947 ms** (`0.997`, `The New York Times`) | **2.29 s** (`noul=0.974`, `moon_landing`, `box=[0.58..0.75]`) |
+| **Qwen3.6-35B-A3B** | `qwen3vl` (27L) | 300 × 2048 | **~215 ms** | **1.20 s** (`0.998`, `The New York Times`) | **2.61 s** (`noul=0.989`, `moon_landing`, `box=[0.50..0.91]`) |
 | **Inkling-2-Mini** | `inkling2v` (23L) | 208 × 2304 | **76.0 ms** | **2.17 s** (`1.0`, `The New York Times`) | **4.89 s** (`noul=1.0`, `moon_landing`, `box=[0.556..0.934]`) |
 | **Qwen4-35B-A3B** | `qwen3vl` (27L) | 300 × 2048 | **214.2 ms** | **2.19 s** (`0.982`, `The New York Times`) | **4.21 s** (`noul=0.999`, `moon_landing`, `box=[0.520..0.826]`) |
-| **Qwen3.8-27B** | `qwen3vl` (27L) | 300 × 5120 | **221.9 ms** | 50.37 s (`0.997`, `The New York Times`) | 62.55 s (`noul=0.997`, `box=[0.475..0.950]`) |
+| **Qwen3.8-27B** | `qwen3vl` (27L) | 300 × 5120 | **221.9 ms** | **28.13 s** (`0.996`, `The New York Times`) | **34.46 s** (`noul=0.999`, `box=[0.465..0.952]`) |
 | **Flint v1.1** *(text-only)* | — | — | — | `422` (`vision: false`) | `422` on image/`box`; text-only `200` |
 
 ## Accuracy Validation

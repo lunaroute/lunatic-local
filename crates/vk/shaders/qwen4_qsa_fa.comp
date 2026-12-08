@@ -108,7 +108,7 @@ void main() {
     uint lane = tid & 15u;  // 0..15
 
     uint pos0 = fr.u[0];
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : fr.u[3];
+    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x7FFFFFFFu);
     uint q_start = q_blk * BR;
     if (q_start >= N) { return; }
     uint q_len = min(BR, N - q_start);

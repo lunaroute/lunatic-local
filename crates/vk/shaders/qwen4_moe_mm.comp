@@ -41,6 +41,7 @@ layout(binding = 5) readonly buffer Au { uint  u[]; } au;
 layout(binding = 6) writeonly buffer Of { float f[]; } of;
 layout(binding = 6) writeonly buffer Ou { uint  u[]; } ou;
 layout(binding = 7) readonly buffer Ws  { float f[]; } ws;
+layout(binding = 7) readonly buffer Tb  { uint tab[]; };
 
 layout(push_constant) uniform PC {
     uint M;     // 512 (gate/up) or 2048 (down)
@@ -128,6 +129,9 @@ void load_b256_params(uint eid, uint r_base, uint b256) {
         uint po = (total_row * n_blk256 + b256) * 2u;
         sh_p[tid * 4u + 0u] = pr.params[po];
         sh_p[tid * 4u + 1u] = pr.params[po + 1u];
+    } else if (FMT == 4u || FMT == 6u) {
+        // Q6_K (18B) & IQ3_S (46B) params are not 16B-aligned; read directly in load_w64!
+        return;
     } else {
         uint po = (total_row * n_blk256 + b256) * 4u;
         sh_p[tid * 4u + 0u] = pr.params[po];
@@ -135,6 +139,14 @@ void load_b256_params(uint eid, uint r_base, uint b256) {
         sh_p[tid * 4u + 2u] = pr.params[po + 2u];
         sh_p[tid * 4u + 3u] = pr.params[po + 3u];
     }
+}
+
+uint pr8(uint byte_off) {
+    return (pr.params[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+float pr_i8(uint v) { return float(int(v) - (int(v & 0x80u) << 1)); }
+float pr_h16(uint byte_off) {
+    return unpackHalf2x16(pr8(byte_off) | (pr8(byte_off + 1u) << 8u)).x;
 }
 
 // Load 128 rows x 64 weights into sh_a (32 row-groups of 8 lanes x 4 iters = 128 rows; 32B coalesced bursts!).
@@ -250,6 +262,78 @@ void load_w64(uint eid, uint r_base, uint b256, uint q64) {
             sh_a[sb_dst + hsub * 2u + 1u]      = f16vec2(vec2(e2m1_f((nlo >> 16u) & 15u), e2m1_f((nlo >> 24u) & 15u)) * d);
             sh_a[sb_dst + 4u + hsub * 2u + 0u] = f16vec2(vec2(e2m1_f(nhi & 15u),         e2m1_f((nhi >>  8u) & 15u)) * d);
             sh_a[sb_dst + 4u + hsub * 2u + 1u] = f16vec2(vec2(e2m1_f((nhi >> 16u) & 15u), e2m1_f((nhi >> 24u) & 15u)) * d);
+        } else if (FMT == 4u) {
+            // Q6_K: 256-elem superblock, 192B codes + 18B params. Quarter q64 = 2 sub-blocks of 32 (ib0, ib0+1).
+            // j=0..3 -> sub-block ib0 (32 elems = 4*8); j=4..7 -> sub-block ib0+1!
+            uint sb_loc = j >> 2u; // 0 or 1
+            uint sub = j & 3u;     // 0..3 (8 elems per lane)
+            uint ib = ib0 + sb_loc;
+            uint n = (ib >> 2u) * 128u;
+            uint r = ib & 3u;
+            uint pb = (total_row * n_blk256 + b256) * 18u;
+            float d = pr_h16(pb + 16u);
+            uint so = pb + (n >> 4u);
+            float sc_half = d * pr_i8(pr8(so + 2u * r + (sub >> 1u)));
+            uint cb = (total_row * n_blk256 + b256) * 192u;
+            uint qlo = ((cb + (n >> 1u) + (r & 1u) * 32u) >> 2u) + sub * 2u;
+            uint qho = ((cb + 128u + (n >> 2u)) >> 2u) + sub * 2u;
+            uint sh = (r >= 2u) ? 4u : 0u;
+            uint bsh = 2u * r;
+            uint w0 = ((cd.codes[qlo] >> sh) & 0x0F0F0F0Fu) | (((cd.codes[qho] >> bsh) & 0x03030303u) << 4u);
+            uint w1 = ((cd.codes[qlo + 1u] >> sh) & 0x0F0F0F0Fu) | (((cd.codes[qho + 1u] >> bsh) & 0x03030303u) << 4u);
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            sh_a[dst + 0u] = f16vec2(vec2(float(int(w0 & 63u) - 32),         float(int((w0 >>  8u) & 63u) - 32)) * sc_half);
+            sh_a[dst + 1u] = f16vec2(vec2(float(int((w0 >> 16u) & 63u) - 32), float(int((w0 >> 24u) & 63u) - 32)) * sc_half);
+            sh_a[dst + 2u] = f16vec2(vec2(float(int(w1 & 63u) - 32),         float(int((w1 >>  8u) & 63u) - 32)) * sc_half);
+            sh_a[dst + 3u] = f16vec2(vec2(float(int((w1 >> 16u) & 63u) - 32), float(int((w1 >> 24u) & 63u) - 32)) * sc_half);
+        } else if (FMT == 5u) {
+            // Q8_0: 8 sub-blocks of 32 per 256 elems; 4 u32 f16 scales already in sh_p[r_loc*4..+4]!
+            uint sb_loc = j >> 2u; // 0 or 1
+            uint sub = j & 3u;     // 0..3 (8 int8s = 2 u32s per lane)
+            uint ib = ib0 + sb_loc;
+            uint pw = sh_p[r_loc * 4u + (ib >> 1u)];
+            vec2 sp = unpackHalf2x16(pw);
+            float d = ((ib & 1u) != 0u) ? sp.y : sp.x;
+            uint cb = (total_row * n_blk256 + b256) * 64u + ib * 8u + sub * 2u;
+            uint w0 = cd.codes[cb];
+            uint w1 = cd.codes[cb + 1u];
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            sh_a[dst + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 0, 8)),  float(bitfieldExtract(int(w0), 8, 8)))  * d);
+            sh_a[dst + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 16, 8)), float(bitfieldExtract(int(w0), 24, 8))) * d);
+            sh_a[dst + 2u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 0, 8)),  float(bitfieldExtract(int(w1), 8, 8)))  * d);
+            sh_a[dst + 3u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 16, 8)), float(bitfieldExtract(int(w1), 24, 8))) * d);
+        } else if (FMT == 6u) {
+            // IQ3_S: 64B codes + 46B params per 256-elem block; grid in binding 7 tab[3976..4488]!
+            // j=0..3 -> sub-block ib0 (l = 0..3 -> 8 elems per lane); j=4..7 -> sub-block ib0+1!
+            uint sb_loc = j >> 2u;
+            uint l = j & 3u;
+            uint ib = ib0 + sb_loc;
+            uint pb = (total_row * n_blk256 + b256) * 46u;
+            float d = pr_h16(pb);
+            uint sc_b = pr8(pb + 42u + (ib >> 1u));
+            float db = d * float(1 + 2 * int(((ib & 1u) == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u)));
+            uint qhb = pr8(pb + 2u + ib);
+            uint cb = (total_row * n_blk256 + b256) * 64u;
+            uint cw = cd.codes[(cb + ib * 8u + l * 2u) >> 2u];
+            uint b_pair = ((l & 1u) == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
+            uint i1 = (b_pair & 0xFFu) | ((qhb << (8u - 2u * l)) & 0x100u);
+            uint i2 = (b_pair >> 8u)   | ((qhb << (7u - 2u * l)) & 0x100u);
+            uint signs = pr8(pb + 10u + ib * 4u + l);
+            uint g1 = tab[3976u + i1];
+            uint g2 = tab[3976u + i2];
+            float v0 = float(g1 & 0xFFu)          * (((signs &   1u) != 0u) ? -db : db);
+            float v1 = float((g1 >>  8u) & 0xFFu) * (((signs &   2u) != 0u) ? -db : db);
+            float v2 = float((g1 >> 16u) & 0xFFu) * (((signs &   4u) != 0u) ? -db : db);
+            float v3 = float((g1 >> 24u) & 0xFFu) * (((signs &   8u) != 0u) ? -db : db);
+            float v4 = float(g2 & 0xFFu)          * (((signs &  16u) != 0u) ? -db : db);
+            float v5 = float((g2 >>  8u) & 0xFFu) * (((signs &  32u) != 0u) ? -db : db);
+            float v6 = float((g2 >> 16u) & 0xFFu) * (((signs &  64u) != 0u) ? -db : db);
+            float v7 = float((g2 >> 24u) & 0xFFu) * (((signs & 128u) != 0u) ? -db : db);
+            uint dst = dst_row + sb_loc * 16u + l * 4u;
+            sh_a[dst + 0u] = f16vec2(v0, v1);
+            sh_a[dst + 1u] = f16vec2(v2, v3);
+            sh_a[dst + 2u] = f16vec2(v4, v5);
+            sh_a[dst + 3u] = f16vec2(v6, v7);
         }
     }
 }

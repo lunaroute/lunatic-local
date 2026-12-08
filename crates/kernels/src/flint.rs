@@ -78,7 +78,7 @@ pub fn pipe_flint_attn(
     b3: &Buf,
     b4: &Buf,
 ) -> Result<Pipe> {
-    let use_w32 = gpu.coopmat.f16_m == 16 || gpu.subgroup.0 >= 32;
+    let use_w32 = gpu.coopmat.f16_m == 16 || (gpu.coopmat.f16_m != 8 && gpu.subgroup.0 >= 32);
     if use_w32 {
         let wg = if spec_op == 0 { 256u32 } else { 128u32 };
         gpu.new_pipe_sg(

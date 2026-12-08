@@ -68,6 +68,41 @@ pub struct PcL4t {
 /// buffer because dynamic indexing of GLSL const arrays makes the compiler
 /// copy the whole table into per-thread scratch — 4.5 MB per workgroup —
 /// which faults the GPU under real load.
+/// Build a generic `gemv.comp` pipeline supporting ALL 15 canonical GGML formats with `gl_WorkGroupID.y = tok` batching.
+/// Used as a 0-VRAM-overhead prefill fallback for rare Unsloth Dynamic tensors (`IQ3_S`, `IQ3_XXS`, `IQ2_*`, `Q3_K`, `Q2_K`, `IQ4_NL`).
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_generic_pipe(
+    gpu: &Gpu,
+    canon: Canonical,
+    n_rows: u32,
+    k: u32,
+    codes: &Buf,
+    params: &Buf,
+    x_f32: &Buf,
+    out_f32: &Buf,
+    q8_dummy: &Buf,
+    sa_dummy: &Buf,
+    tab: &Buf,
+) -> Result<(Pipe, Vec<u8>, u32)> {
+    let (fmt, cb, pb, we) = layout(canon)
+        .filter(|&(fmt, _, _, _)| fmt <= 14)
+        .ok_or_else(|| anyhow::anyhow!("gemv.comp unsupported format {canon:?}"))?;
+    let pipe = gpu.new_pipe_sg(
+        GEMV_SPV,
+        &[codes, params, x_f32, out_f32, q8_dummy, sa_dummy, tab],
+        12,
+        256,
+        &[(0, fmt), (1, cb), (2, pb)],
+        Some(32),
+    )?;
+    let pc = Pc {
+        n_rows,
+        blocks_per_row: k / we,
+        weights_per_row: k,
+    };
+    Ok((pipe, bytemuck::bytes_of(&pc).to_vec(), n_rows.div_ceil(8)))
+}
+
 pub fn tables_u32() -> Vec<u32> {
     use quant::ggml_tables as t;
     let mut v: Vec<u32> = Vec::with_capacity(4488);
@@ -208,7 +243,7 @@ impl Resident {
         })
     }
 
-    /// Dispatch `iters` times; returns seconds per iteration.
+/// Dispatch `iters` times; returns seconds per iteration.
     pub fn run(&self, gpu: &Gpu, iters: u32) -> Result<f64> {
         gpu.run(&self.pipe, &self.push, self.groups, iters)
     }
