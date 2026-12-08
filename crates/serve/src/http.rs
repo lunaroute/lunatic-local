@@ -1,6 +1,10 @@
 //! hyper wiring: routing, the two dialects, SSE bodies.
 
-use crate::{drain_generation_queue, GenReq, QueuedGenReq, SharedEngine};
+use crate::decisions::{
+    evaluate_decisions, format_openai_response, format_systemone_response, parse_openai_decision,
+    parse_systemone_request, DecisionErr,
+};
+use crate::{drain_generation_queue, GenReq, ModelDialect, QueuedGenReq, SharedEngine};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -70,7 +74,8 @@ struct SrvCtx {
     engine: SharedEngine,
     tok: Arc<tokenizer::Tokenizer>,
     model_name: String,
-    is_inkling: bool,
+    dialect: ModelDialect,
+    supports_vision: bool,
     is_qwen4: bool,
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
@@ -80,12 +85,13 @@ struct SrvCtx {
 
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
-        let (tok, model_name, is_inkling, is_qwen4, extra_stops) = {
+        let (tok, model_name, dialect, supports_vision, is_qwen4, extra_stops) = {
             let eng = engine.lock().unwrap();
             (
                 eng.tok.clone(),
                 eng.model_name.clone(),
-                eng.is_inkling(),
+                eng.model_dialect(),
+                eng.supports_vision(),
                 eng.is_qwen4(),
                 eng.extra_stops.clone(),
             )
@@ -94,7 +100,8 @@ impl SrvCtx {
             engine,
             tok,
             model_name,
-            is_inkling,
+            dialect,
+            supports_vision,
             is_qwen4,
             extra_stops,
             default_effort,
@@ -115,7 +122,7 @@ pub async fn serve_with_opts(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let ctx = SrvCtx::new(engine, default_effort);
-    eprintln!("lunatic-local serve: http://{addr} (/v1/chat/completions, /v1/messages)");
+    eprintln!("lunatic-local serve: http://{addr} (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)");
     loop {
         let (stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
@@ -136,17 +143,43 @@ pub async fn serve_with_opts(
 async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let content_type = req
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let danger_zone_images = req
+        .headers()
+        .get("typesafe-danger-zone-images")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(_) => Bytes::new(),
     };
     let res = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => Ok(full_json(json!({"status":"ok"}))),
-        ("GET", "/v1/models") => {
-            Ok(full_json(json!({"object": "list", "data": [{"id": ctx.model_name, "object": "model"}]})))
-        }
+        ("GET", "/health") => Ok(full_json(json!({
+            "status": "ok",
+            "model": ctx.model_name,
+            "vision": ctx.supports_vision,
+        }))),
+        ("GET", "/v1/models") => Ok(full_json(json!({
+            "object": "list",
+            "data": [{
+                "id": ctx.model_name,
+                "object": "model",
+                "surfaces": ["chat", "decisions", "systemone"],
+                "vision": ctx.supports_vision,
+            }]
+        }))),
         ("POST", "/v1/chat/completions") => chat_completions(ctx, &body).await,
         ("POST", "/v1/messages") => messages(ctx, &body).await,
+        ("POST", "/v1/decisions") | ("POST", "/decisions") => decisions_openai(ctx, &body).await,
+        ("POST", "/v1/systemone") | ("POST", "/systemone") => {
+            decisions_systemone(ctx, &content_type, danger_zone_images, &body).await
+        }
         _ => Ok(err_resp("not found", StatusCode::NOT_FOUND)),
     };
     match res {
@@ -160,27 +193,73 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
 
 // ---- shared parsing ----
 
-/// messages: [{role, content}] — content: string or blocks [{type:"text"...}]
-fn parse_messages(v: &Value) -> Vec<(String, String)> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| {
-                    let role = m.get("role")?.as_str()?.to_string();
-                    let content = match m.get("content") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(Value::Array(blocks)) => blocks
-                            .iter()
-                            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                            .collect::<Vec<_>>()
-                            .join(""),
-                        _ => String::new(),
-                    };
-                    Some((role, content))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// messages: [{role, content}] — supports text, OpenAI `image_url` (`data:` URL), and Anthropic `image` (base64).
+fn parse_messages_mm(v: &Value) -> Result<(Vec<(String, String)>, Vec<Vec<u8>>), (StatusCode, String)> {
+    let Some(arr) = v.as_array() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut msgs = Vec::with_capacity(arr.len());
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    for m in arr {
+        let Some(role) = m.get("role").and_then(|r| r.as_str()) else { continue };
+        let mut content = String::new();
+        match m.get("content") {
+            Some(Value::String(s)) => content.push_str(s),
+            Some(Value::Array(blocks)) => {
+                for b in blocks {
+                    let bty = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                    match bty {
+                        "text" | "input_text" => {
+                            if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                                content.push_str(t);
+                            }
+                        }
+                        "image_url" | "input_image" => {
+                            let url = b
+                                .get("image_url")
+                                .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|s| s.as_str())))
+                                .or_else(|| b.get("url").and_then(|s| s.as_str()))
+                                .ok_or_else(|| (StatusCode::BAD_REQUEST, "image_url block missing url".to_string()))?;
+                            if !url.starts_with("data:") {
+                                return Err((
+                                    StatusCode::UNPROCESSABLE_ENTITY,
+                                    "remote image URLs are not supported; pass inline base64 data:image/... URLs".to_string(),
+                                ));
+                            }
+                            let bytes = crate::decisions::decode_chat_image_data_url(url)
+                                .map_err(|e| (e.status, e.body["detail"].as_str().unwrap_or("invalid image").to_string()))?;
+                            images.push(bytes);
+                            content.push_str(crate::IMAGE_SENTINEL);
+                        }
+                        "image" => {
+                            // Anthropic Messages API: {"type":"image","source":{"type":"base64","media_type":"...","data":"..."}}
+                            let src = b.get("source").ok_or_else(|| {
+                                (StatusCode::BAD_REQUEST, "image block missing source".to_string())
+                            })?;
+                            let sty = src.get("type").and_then(|s| s.as_str()).unwrap_or("");
+                            if sty != "base64" {
+                                return Err((
+                                    StatusCode::UNPROCESSABLE_ENTITY,
+                                    "only base64 image sources are supported".to_string(),
+                                ));
+                            }
+                            let data = src.get("data").and_then(|s| s.as_str()).ok_or_else(|| {
+                                (StatusCode::BAD_REQUEST, "image source missing base64 data".to_string())
+                            })?;
+                            let bytes = crate::decisions::decode_chat_image_raw_base64(data)
+                                .map_err(|e| (e.status, e.body["error"]["message"].as_str().unwrap_or("invalid image").to_string()))?;
+                            images.push(bytes);
+                            content.push_str(crate::IMAGE_SENTINEL);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        msgs.push((role.to_string(), content));
+    }
+    Ok((msgs, images))
 }
 
 fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
@@ -210,10 +289,11 @@ struct Job {
 fn start_with_raw(
     ctx: Arc<SrvCtx>,
     req: GenReq,
+    images: Vec<Vec<u8>>,
     raw_body: Option<&Value>,
 ) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let eff = req.reasoning_effort.as_deref().or(ctx.default_effort.as_deref());
-    let (ids, stops, qwen4_thinking_open) = if ctx.is_qwen4 {
+    let (ids, mm, stops, qwen4_thinking_open) = if ctx.is_qwen4 && images.is_empty() {
         let enable_thinking = raw_body
             .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
             .and_then(|b| b.as_bool());
@@ -248,18 +328,23 @@ fn start_with_raw(
         .unwrap_or_else(|_| (Vec::new(), "high"));
         let mut stops = vec![ctx.tok.eos()];
         stops.extend_from_slice(&ctx.extra_stops);
-        (ids, stops, norm_eff != "off")
+        (ids, None, stops, norm_eff != "off")
     } else {
-        let prompt = if ctx.is_inkling {
-            crate::Engine::render_chat_inkling_effort(
+        let prompt = match ctx.dialect {
+            ModelDialect::Inkling => crate::Engine::render_chat_inkling_effort(
                 req.system.as_deref(),
                 &req.messages,
                 eff,
-            )
-        } else {
-            crate::Engine::render_chat(req.system.as_deref(), &req.messages)
+            ),
+            ModelDialect::Flint => crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages),
+            ModelDialect::Qwen => crate::Engine::render_chat(req.system.as_deref(), &req.messages),
         };
-        let ids = ctx.tok.encode(&prompt).unwrap_or_default();
+        let (ids, mm) = if images.is_empty() {
+            (ctx.tok.encode(&prompt).unwrap_or_default(), None)
+        } else {
+            let est_ids = ctx.tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
+            (est_ids, Some((prompt, images)))
+        };
         let thinking = !matches!(
             eff.map(str::trim),
             None | Some("none") | Some("0") | Some("0.0")
@@ -268,7 +353,7 @@ fn start_with_raw(
         if !thinking {
             stops.extend_from_slice(&ctx.extra_stops);
         }
-        (ids, stops, false)
+        (ids, mm, stops, false)
     };
     let prompt_tokens = ids.len();
     let max_new = req.max_new;
@@ -283,6 +368,7 @@ fn start_with_raw(
     });
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
         ids,
+        mm,
         max_new,
         sample: req.sample,
         stops,
@@ -384,8 +470,18 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    let (msgs, images) = match parse_messages_mm(&v["messages"]) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    if !images.is_empty() && !ctx.supports_vision {
+        return Ok(err_resp(
+            "image inputs require a vision-capable model (no mmproj vision encoder loaded)",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
     let req = GenReq {
-        messages: parse_messages(&v["messages"]),
+        messages: msgs,
         system: None, // openai carries system inside messages
         max_new: v.get("max_tokens")
             .or_else(|| v.get("max_completion_tokens"))
@@ -405,7 +501,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         .and_then(|o| o.get("include_usage"))
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let (job, mut rx) = start_with_raw(ctx, req, Some(&v));
+    let (job, mut rx) = start_with_raw(ctx, req, images, Some(&v));
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -518,8 +614,18 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Some(m) => m as usize,
         None => return Ok(err_resp("max_tokens required", StatusCode::BAD_REQUEST)),
     };
+    let (msgs, images) = match parse_messages_mm(&v["messages"]) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    if !images.is_empty() && !ctx.supports_vision {
+        return Ok(err_resp(
+            "image inputs require a vision-capable model (no mmproj vision encoder loaded)",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
     let req = GenReq {
-        messages: parse_messages(&v["messages"]),
+        messages: msgs,
         system: v.get("system").and_then(|s| s.as_str()).map(|s| s.to_string()),
         max_new,
         sample: sample_of(&v),
@@ -530,7 +636,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
     }
     let stream = req.stream;
-    let (job, mut rx) = start_with_raw(ctx, req, Some(&v));
+    let (job, mut rx) = start_with_raw(ctx, req, images, Some(&v));
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -603,4 +709,89 @@ async fn sse_anthropic(
                "usage": {"output_tokens": n}}),
     );
     let _ = send("message_stop", json!({"type": "message_stop"}));
+}
+
+// ---- Decision endpoints: OpenAI `/v1/decisions` & TypeSafe Jev `/v1/systemone` ----
+
+fn decision_err_resp(e: DecisionErr) -> Response<Body> {
+    Response::builder()
+        .status(e.status)
+        .header("content-type", "application/json")
+        .body(full_body(Bytes::from(e.body.to_string())))
+        .unwrap()
+}
+
+async fn decisions_openai(ctx: Arc<SrvCtx>, body: &[u8]) -> anyhow::Result<Response<Body>> {
+    let parsed = match parse_openai_decision(body) {
+        Ok(p) => p,
+        Err(e) => return Ok(decision_err_resp(e)),
+    };
+    let engine = ctx.engine.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        evaluate_decisions(&engine, &parsed.input, &parsed.questions, false).map(|m| (parsed, m))
+    })
+    .await?;
+    match res {
+        Ok((parsed, m)) => {
+            let resp_model = parsed.requested_model.as_deref().unwrap_or(&m.model_name);
+            let payload = format_openai_response(
+                resp_model,
+                &parsed.questions,
+                &m.answers,
+                m.input_tokens,
+                m.cached_tokens,
+            );
+            Ok(Response::builder()
+                .header("content-type", "application/json")
+                .header("x-openjev-model", &m.model_name)
+                .header("x-openjev-cached-tokens", m.cached_tokens.to_string())
+                .header("server-timing", format!("inference;dur={:.1}", m.inference_ms))
+                .body(full_body(Bytes::from(payload.to_string())))
+                .unwrap())
+        }
+        Err(e) => Ok(decision_err_resp(e)),
+    }
+}
+
+async fn decisions_systemone(
+    ctx: Arc<SrvCtx>,
+    content_type: &str,
+    danger_zone_images: bool,
+    body: &[u8],
+) -> anyhow::Result<Response<Body>> {
+    let t_req = std::time::Instant::now();
+    let parsed = match parse_systemone_request(content_type, danger_zone_images, body) {
+        Ok(p) => p,
+        Err(e) => return Ok(decision_err_resp(e)),
+    };
+    let engine = ctx.engine.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        evaluate_decisions(&engine, &parsed.input, &parsed.questions, true).map(|m| (parsed, m))
+    })
+    .await?;
+    let total_ms = t_req.elapsed().as_secs_f64() * 1e3;
+    match res {
+        Ok((parsed, m)) => {
+            let payload = format_systemone_response(
+                &m.model_name,
+                &parsed.questions,
+                &m.answers,
+                m.input_tokens,
+                parsed.questions.len(),
+            );
+            Ok(Response::builder()
+                .header("content-type", "application/json")
+                .header("x-typesafe-request-id", format!("req_{}", rand_id()))
+                .header("x-openjev-model", &m.model_name)
+                .header("x-openjev-cached-tokens", m.cached_tokens.to_string())
+                .header("x-openjev-processing-ms", format!("{total_ms:.1}"))
+                .header(
+                    "server-timing",
+                    format!("inference;dur={:.1}, total;dur={total_ms:.1}", m.inference_ms),
+                )
+                .body(full_body(Bytes::from(payload.to_string())))
+                .unwrap())
+        }
+        Err(e) => Ok(decision_err_resp(e)),
+    }
 }

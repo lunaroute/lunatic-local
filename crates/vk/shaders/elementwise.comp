@@ -189,11 +189,18 @@ void main() {
         }
     } else if (pc.op == ROPE) {
         // workgroup per head, a1 = rope_dims, n = head_dim, p0 = base,
-        // p1 = position: pairs (x[j], x[j+rd/2]) rotate by pos*base^(-2j/rd).
+        // p1 = position_t. When (a2 & 0x80000000) != 0, apply Qwen3.5/3.8 interleaved 3D M-RoPE
+        // (sections [11, 11, 10, 0]): py = (a2 >> 15) & 0x7FFF, px = a2 & 0x7FFF!
         uint rd = pc.a1;
         uint hf = rd / 2u;
         if (t < hf) {
-            float theta = pc.p1 * pow(pc.p0, -2.0 * float(t) / float(rd));
+            float pos_eff = pc.p1;
+            if ((pc.a2 & 0x80000000u) != 0u) {
+                uint r = t % 3u;
+                if (r == 1u && t < 33u) { pos_eff = float((pc.a2 >> 15u) & 0x7FFFu); }
+                else if (r == 2u && t < 30u) { pos_eff = float(pc.a2 & 0x7FFFu); }
+            }
+            float theta = pos_eff * pow(pc.p0, -2.0 * float(t) / float(rd));
             float c = cos(theta), s = sin(theta);
             uint j = g * pc.n + t;
             uint j2 = j + hf;

@@ -1,15 +1,14 @@
-//! The `lunatic-local` inference server: `/v1/chat/completions` +
-//! `/v1/messages` over hyper, one request at a time, auto-detecting model
-//! architecture and backend (`.gguf` -> Vulkan, HF checkpoint dir -> CUDA).
+//! The `lunatic-local` inference server: `/v1/chat/completions`, `/v1/messages`,
+//! `/v1/decisions` (OpenAI Decisions), and `/v1/systemone` (TypeSafe Jev / OpenJev)
+//! over hyper, auto-detecting model architecture and backend (`.gguf` -> Vulkan, HF dir -> CUDA).
 
-#[cfg(not(all(feature = "vulkan", feature = "cuda")))]
-use anyhow::bail;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use model::sample::SampleCfg;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokenizer::Tokenizer;
 
+pub mod decisions;
 pub mod http;
 pub mod qwen4_chat;
 
@@ -115,9 +114,29 @@ impl CudaGraph {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelDialect {
+    Qwen,
+    Flint,
+    Inkling,
+}
+
+#[cfg(feature = "vulkan")]
+pub type VisionImage = model::vision::EncodedImage;
+
+#[cfg(not(feature = "vulkan"))]
+pub struct VisionImage {
+    pub n_tokens: usize,
+}
+
+/// Sentinel inserted into rendered prompts where an encoded image's token embeddings go.
+pub const IMAGE_SENTINEL: &str = "\u{E000}LUNATIC_IMG\u{E001}";
+
 #[cfg(feature = "vulkan")]
 pub enum ModelGraph {
     Qwen(model::Config, model::gpu::GpuDecode),
+    Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
+    Flint(model::flint_gpu::FlintGpu),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
 }
 
@@ -128,9 +147,32 @@ pub enum Backend {
         sc: sidecar::Sidecar,
         gpu: vk::Gpu,
         graph: ModelGraph,
+        vision: Option<model::vision::VisionEncoder>,
     },
     #[cfg(feature = "cuda")]
     Cuda(CudaGraph),
+}
+
+/// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`).
+#[cfg(feature = "vulkan")]
+fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
+    let dir = model.parent()?;
+    let stem = model.file_stem()?.to_str()?;
+    // Strip shard suffix (`-00001-of-00002`) and quant suffix (`-UD-...`, `-IQ...`, `-Q4...`, `-Q8...`, `-F16`, `-BF16`)
+    let mut base = stem;
+    for marker in ["-00001-of-", "-UD-", "-IQ", "-Q2_", "-Q3_", "-Q4_", "-Q5_", "-Q6_", "-Q8_", "-BF16", "-F16", "-NVFP4"] {
+        if let Some(idx) = base.find(marker) {
+            base = &base[..idx];
+        }
+    }
+    let candidates = [
+        dir.join(format!("{base}-mmproj-F16.gguf")),
+        dir.join(format!("{base}-mmproj-BF16.gguf")),
+        dir.join("mmproj-F16.gguf"),
+        dir.join("mmproj-BF16.gguf"),
+        dir.join("mmproj-model-f16.gguf"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub struct Engine {
@@ -171,6 +213,23 @@ impl Engine {
         kv_bf16: bool,
         _kv_fp8_compat: bool,
     ) -> Result<Self> {
+        Self::open_with_mmproj(model, draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_mmproj(
+        model: &Path,
+        draft_path: Option<&Path>,
+        n_draft: usize,
+        ctx: u32,
+        chunk: Option<usize>,
+        bf16: bool,
+        kv_bf16: bool,
+        _kv_fp8_compat: bool,
+        mmproj_path: Option<&Path>,
+        no_mmproj: bool,
+    ) -> Result<Self> {
+        let _ = (mmproj_path, no_mmproj);
         if model.is_dir() {
             #[cfg(feature = "cuda")]
             {
@@ -239,17 +298,18 @@ impl Engine {
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             let (graph, extra_stops) = if arch == "inkling2_loop" {
+                let eff_nd = if n_draft == usize::MAX { 3 } else { n_draft };
                 let cfg = model::inkling::InklingConfig::from_gguf(&g)?;
-                let batch_m = if draft_path.is_some() && n_draft > 0 { n_draft + 1 } else { 4 };
+                let batch_m = if draft_path.is_some() && eff_nd > 0 { eff_nd + 1 } else { 4 };
                 let slots = std::env::var("LUNATIC_SLOTS")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1);
                 let ig = model::inkling_gpu::InklingGpu::new_with_slots(&g, &cfg, &sc, &gpu, ctx, batch_m, slots)?;
-                let dspark = if let Some(dp) = draft_path.filter(|_| n_draft > 0) {
+                let dspark = if let Some(dp) = draft_path.filter(|_| eff_nd > 0) {
                     let gd = gguf::Gguf::open(dp)?;
                     let dcfg = model::dspark::DsparkConfig::from_gguf(&gd)?;
-                    Some(model::dspark_gpu::DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, n_draft)?)
+                    Some(model::dspark_gpu::DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, eff_nd)?)
                 } else {
                     None
                 };
@@ -260,14 +320,91 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Inkling(ig, dspark), stops)
+            } else if arch == "qwen4exp" {
+                // Qwen4-35B-A3B sweet spot on UMA Vulkan is n_draft=1 (M=2 verify, ~80% accept, ~38 t/s).
+                let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
+                let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
+                let load_mtp = eff_nd > 0;
+                let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
+                let q4 = model::qwen4_gpu::Qwen4Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, None, load_mtp)?;
+                let mut stops = Vec::new();
+                if let Ok(v) = tok.encode("<|im_end|>") {
+                    if v.len() == 1 {
+                        stops.push(v[0]);
+                    }
+                }
+                (ModelGraph::Qwen4(q4, eff_nd), stops)
+            } else if arch == "flint" {
+                let cfg = model::flint::FlintConfig::from_gguf(&g)?;
+                let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+                let mut stops = Vec::new();
+                for s in ["<|end_of_text|>", "<|user|>", "<|observation|>"] {
+                    if let Ok(v) = tok.encode(s) {
+                        if v.len() == 1 {
+                            stops.push(v[0]);
+                        }
+                    }
+                }
+                (ModelGraph::Flint(fl), stops)
             } else {
                 let cfg = model::Config::from_gguf(&g)?;
                 let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
                 (ModelGraph::Qwen(cfg, qg), Vec::new())
             };
+            let resolved_mmproj = if no_mmproj || arch == "flint" {
+                None
+            } else if let Some(p) = mmproj_path {
+                Some(p.to_path_buf())
+            } else {
+                discover_mmproj(model)
+            };
+            let vision = if let Some(ref mp) = resolved_mmproj {
+                let expected_proj_dim = match &graph {
+                    ModelGraph::Qwen(cfg, _) => cfg.n_embd,
+                    ModelGraph::Qwen4(q4, _) => q4.cfg.n_embd,
+                    ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
+                    ModelGraph::Flint(_) => 0,
+                };
+                match model::vision::VisionEncoder::open(mp, &gpu) {
+                    Ok(v) if expected_proj_dim == 0 || v.cfg.proj_dim == expected_proj_dim as usize => {
+                        eprintln!(
+                            "lunatic-local: loaded vision encoder {} ({:?}, {}L, proj_dim={})",
+                            mp.display(),
+                            v.cfg.arch,
+                            v.cfg.n_layer,
+                            v.cfg.proj_dim
+                        );
+                        Some(v)
+                    }
+                    Ok(v) => {
+                        if mmproj_path.is_some() {
+                            bail!(
+                                "mmproj {} proj_dim={} does not match model n_embd={expected_proj_dim}",
+                                mp.display(),
+                                v.cfg.proj_dim
+                            );
+                        }
+                        eprintln!(
+                            "lunatic-local: ignoring sibling {} (proj_dim={} != model n_embd={expected_proj_dim})",
+                            mp.display(),
+                            v.cfg.proj_dim
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        if mmproj_path.is_some() {
+                            return Err(e);
+                        }
+                        eprintln!("lunatic-local: skipping auto-discovered {}: {e:#}", mp.display());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
             return Ok(Self {
-                backend: Backend::Vulkan { g, sc, gpu, graph },
+                backend: Backend::Vulkan { g, sc, gpu, graph, vision },
                 tok,
                 model_name,
                 extra_stops,
@@ -288,6 +425,8 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
+                ModelGraph::Qwen4(q4, nd) => q4.has_mtp && *nd > 0,
+                ModelGraph::Flint(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -330,6 +469,214 @@ impl Engine {
         }
     }
 
+    pub fn is_flint(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Flint(_)),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(_) => false,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn model_dialect(&self) -> ModelDialect {
+        if self.is_inkling() {
+            ModelDialect::Inkling
+        } else if self.is_flint() {
+            ModelDialect::Flint
+        } else {
+            ModelDialect::Qwen
+        }
+    }
+
+    /// True when the active engine has a vision encoder (`mmproj`) loaded.
+    pub fn supports_vision(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { vision, .. } => vision.is_some(),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(_) => false,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => false,
+        }
+    }
+
+    /// Encode raw PNG/JPEG/WebP image bytes through the loaded Vulkan `mmproj` ViT encoder.
+    pub fn encode_image_bytes(&self, bytes: &[u8]) -> Result<VisionImage> {
+        let _ = bytes;
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { gpu, vision: Some(v), .. } = &self.backend {
+            return v.encode_image_bytes(gpu, bytes);
+        }
+        anyhow::bail!("no vision encoder (mmproj) loaded")
+    }
+
+    /// Split a rendered prompt containing `n_images` occurrences of `IMAGE_SENTINEL` into `n_images + 1`
+    /// tokenized text chunks with model-specific image start/end markers attached cleanly.
+    pub fn split_prompt_with_images(&self, prompt: &str, n_images: usize) -> Result<Vec<Vec<u32>>> {
+        let dialect = self.model_dialect();
+        let parts: Vec<&str> = prompt.split(IMAGE_SENTINEL).collect();
+        let mut text_strs: Vec<String> = Vec::with_capacity(n_images + 1);
+        if parts.len() == n_images + 1 {
+            for p in parts {
+                text_strs.push(p.to_string());
+            }
+        } else {
+            // Fallback: place all images at the first sentinel or right after the user header
+            let clean = prompt.replace(IMAGE_SENTINEL, "");
+            text_strs.push(clean);
+            for _ in 0..n_images {
+                text_strs.push(String::new());
+            }
+        }
+        // Attach architecture-native vision delimiters around each image slot:
+        // - Qwen4 / Qwen3.8: `<|vision_start|>` [IMG] `<|vision_end|>`
+        // - Inkling-2-Mini:  `<|content_image|>` [IMG] `<|end_message|><|message_user|><|content_text|>`
+        for i in 0..n_images {
+            match dialect {
+                ModelDialect::Qwen => {
+                    text_strs[i].push_str("<|vision_start|>");
+                    text_strs[i + 1].insert_str(0, "<|vision_end|>");
+                }
+                ModelDialect::Inkling => {
+                    if text_strs[i].ends_with("<|content_text|>") {
+                        let new_len = text_strs[i].len() - "<|content_text|>".len();
+                        text_strs[i].truncate(new_len);
+                        text_strs[i].push_str("<|content_image|>");
+                    } else {
+                        text_strs[i].push_str("<|end_message|><|message_user|><|content_image|>");
+                    }
+                    if !text_strs[i + 1].starts_with("<|end_message|>") {
+                        text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
+                    }
+                }
+                ModelDialect::Flint => {}
+            }
+        }
+        let mut out = Vec::with_capacity(text_strs.len());
+        for s in &text_strs {
+            out.push(if s.is_empty() { Vec::new() } else { self.tok.encode(s)? });
+        }
+        Ok(out)
+    }
+
+    /// Multimodal single-pass logits evaluation (`text_chunks.len() == images.len() + 1`).
+    pub fn eval_logits_mm(
+        &mut self,
+        text_chunks: &[Vec<u32>],
+        images: &[VisionImage],
+    ) -> Result<(Vec<f32>, usize)> {
+        let _ = (text_chunks, images);
+        #[cfg(feature = "vulkan")]
+        match &mut self.backend {
+            Backend::Vulkan { g, gpu, graph, .. } => {
+                let mut segs: Vec<model::vision::InputSegment<'_>> = Vec::with_capacity(text_chunks.len() + images.len());
+                for (i, img) in images.iter().enumerate() {
+                    if let Some(tc) = text_chunks.get(i) {
+                        if !tc.is_empty() {
+                            segs.push(model::vision::InputSegment::Text(tc));
+                        }
+                    }
+                    segs.push(model::vision::InputSegment::Image(img));
+                }
+                if let Some(tail) = text_chunks.get(images.len()) {
+                    if !tail.is_empty() {
+                        segs.push(model::vision::InputSegment::Text(tail));
+                    }
+                }
+                return match graph {
+                    ModelGraph::Qwen(_, qg) => qg.eval_logits_mm(gpu, g, &segs),
+                    ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
+                    ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
+                    ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
+                };
+            }
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+        anyhow::bail!("multimodal inference requires Vulkan + mmproj")
+    }
+
+    /// Multimodal streaming generation (`text_chunks.len() == images.len() + 1`).
+    pub fn chat_tokens_mm(
+        &mut self,
+        text_chunks: &[Vec<u32>],
+        images: &[VisionImage],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        let _ = (text_chunks, images, max_new, sample);
+        #[cfg(not(feature = "vulkan"))]
+        let _ = sink;
+        #[cfg(feature = "vulkan")]
+        match &mut self.backend {
+            Backend::Vulkan { g, gpu, graph, .. } => {
+                let mut segs: Vec<model::vision::InputSegment<'_>> = Vec::with_capacity(text_chunks.len() + images.len());
+                for (i, img) in images.iter().enumerate() {
+                    if let Some(tc) = text_chunks.get(i) {
+                        if !tc.is_empty() {
+                            segs.push(model::vision::InputSegment::Text(tc));
+                        }
+                    }
+                    segs.push(model::vision::InputSegment::Image(img));
+                }
+                if let Some(tail) = text_chunks.get(images.len()) {
+                    if !tail.is_empty() {
+                        segs.push(model::vision::InputSegment::Text(tail));
+                    }
+                }
+                return match graph {
+                    ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
+                    ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
+                    ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|_| 0),
+                    ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
+                };
+            }
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+        anyhow::bail!("multimodal inference requires Vulkan + mmproj")
+    }
+
+    /// Prime the GPU-resident prefix cache (no-op on architectures without prefix snapshots).
+    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        let _ = prefix;
+        #[allow(unreachable_code)]
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { gpu, graph, .. } => match graph {
+                ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
+                ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
+                _ => Ok(0),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(_) => Ok(0),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    /// Evaluate `ids` in one forward pass and return `(final_step_logits, cached_prefix_tokens)`.
+    pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        let _ = ids;
+        #[allow(unreachable_code)]
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { g, gpu, graph, .. } => match graph {
+                ModelGraph::Qwen(_, qg) => qg.eval_logits(gpu, g, ids),
+                ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
+                ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
+                ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(runner) => runner.eval_logits(ids),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
     pub fn is_stop_token(&self, t: u32) -> bool {
         t == self.tok.eos() || self.extra_stops.contains(&t)
     }
@@ -348,6 +695,8 @@ impl Engine {
             Self::render_chat_inkling_effort(system, messages, reasoning_effort)
         } else if self.is_qwen4() {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
+        } else if self.is_flint() {
+            Self::render_chat_flint(system, messages)
         } else {
             Self::render_chat(system, messages)
         }
@@ -371,12 +720,28 @@ impl Engine {
         {
             match &mut self.backend {
                 #[cfg(feature = "vulkan")]
-                Backend::Vulkan { g, sc, gpu, graph } => {
+                Backend::Vulkan { g, sc, gpu, graph, .. } => {
                     match graph {
                         ModelGraph::Qwen(_, qg) => {
                             qg.reset_state(gpu)?;
                             qg.reset_draft_kv(gpu)?;
                             let _ = qg.mtp_generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                        }
+                        ModelGraph::Qwen4(q4, nd) => {
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            let use_mtp = greedy && q4.has_mtp && *nd > 0;
+                            let prefix = q4.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                            let suffix = &ids[prefix..];
+                            if use_mtp {
+                                let _ = q4.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                            } else {
+                                let _ = q4.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                            }
+                        }
+                        ModelGraph::Flint(fl) => {
+                            let prefix = fl.restore_prefix_or_reset(gpu, ids)?;
+                            let suffix = &ids[prefix..];
+                            let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
                         ModelGraph::Inkling(ig, dspark) => {
                             ig.reset_state(gpu)?;
@@ -430,6 +795,25 @@ impl Engine {
             s.push_str("<|im_end|>\n");
         }
         s.push_str("<|im_start|>assistant\n");
+        s
+    }
+
+    pub fn render_chat_flint(system: Option<&str>, messages: &[(String, String)]) -> String {
+        let mut s = String::new();
+        if let Some(sys) = system {
+            s.push_str("<|system|>");
+            s.push_str(sys);
+        }
+        for (role, content) in messages {
+            match role.as_str() {
+                "system" => { s.push_str("<|system|>"); s.push_str(content); }
+                "developer" => { s.push_str("<|developer|>"); s.push_str(content); }
+                "assistant" => { s.push_str("<|assistant|>"); s.push_str(content); }
+                "tool" => { s.push_str("<|observation|><tool_response>"); s.push_str(content); s.push_str("</tool_response>"); }
+                _ => { s.push_str("<|user|>"); s.push_str(content); }
+            }
+        }
+        s.push_str("<|assistant|>");
         s
     }
 
@@ -529,6 +913,8 @@ pub fn run_generation(
 
 pub struct QueuedGenReq {
     pub ids: Vec<u32>,
+    /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
+    pub mm: Option<(String, Vec<Vec<u8>>)>,
     pub max_new: usize,
     pub sample: Option<(SampleCfg, u64)>,
     pub stops: Vec<u32>,
@@ -585,8 +971,9 @@ pub fn drain_generation_queue(
 
         // Single-request fast path (preserves full DSpark + Suffix speed on greedy `c = 1`;
         // on CUDA `--slots > 1` with `temp > 0`, use continuous-batching slots so late arrivals join immediately!)
-        let (q_len, front_is_sampled_cuda) = {
+        let (q_len, front_is_mm, front_is_sampled_cuda) = {
             let q = queue.lock().unwrap();
+            let is_mm = q.front().is_some_and(|r| r.mm.is_some());
             let sampled_cuda = {
                 #[cfg(feature = "cuda")]
                 {
@@ -599,16 +986,35 @@ pub fn drain_generation_queue(
                     false
                 }
             };
-            (q.len(), sampled_cuda)
+            (q.len(), is_mm, sampled_cuda)
         };
         if q_len == 0 {
             break;
         }
-        if max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
+        if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
             let item = queue.lock().unwrap().pop_front().unwrap();
             let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
             let stops = item.stops;
             let tx = item.tx;
+            if let Some((prompt_str, img_bytes_list)) = item.mm {
+                let res = (|| -> Result<usize> {
+                    let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
+                    for b in &img_bytes_list {
+                        enc_imgs.push(eng.encode_image_bytes(b)?);
+                    }
+                    let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
+                    eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
+                        if stops.contains(&t) {
+                            return false;
+                        }
+                        tx.send(t).is_ok()
+                    })
+                })();
+                if let Err(e) = res {
+                    eprintln!("multimodal chat error: {e:#}");
+                }
+                continue;
+            }
             let _ = eng.chat_tokens(&item.ids, item.max_new, sample_ref, &mut |t| {
                 if stops.contains(&t) {
                     return false;

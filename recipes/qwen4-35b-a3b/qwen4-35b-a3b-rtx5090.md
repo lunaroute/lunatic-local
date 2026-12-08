@@ -8,7 +8,7 @@ no `libcublas`, no Python, no PyTorch, no checkpoint repacking).
 ## Verified Live 575 W RTX 5090 Benchmarks
 
 Measured live on a stock 575 W NVIDIA GeForce RTX 5090 (32 GB GDDR7) over `/v1/chat/completions`
-SSE and `perf_qwen4` using `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`:
+SSE and `perf_qwen4_cuda` using `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`:
 
 | Workload | Config | Throughput | Avg TTFT | VRAM | Notes |
 |---|---|---:|---:|---:|---|
@@ -38,7 +38,7 @@ huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-
 ### 2. Build (CUDA `sm_120a` only)
 
 ```bash
-LUNATIC_CUDA_ARCH=sm_120a cargo build --release --no-default-features --features cuda --bin lunatic-local --bin perf_qwen4
+LUNATIC_CUDA_ARCH=sm_120a cargo build --release --no-default-features --features cuda --bin lunatic-local --bin perf_qwen4_cuda
 ```
 
 ### 3. Serve OpenAI / Anthropic HTTP API
@@ -63,11 +63,11 @@ LUNATIC_SLOTS=64 ./target/release/lunatic-local serve ./Qwen4-35B-A3B-NVFP4 \
 
 ```bash
 # Bit-exact greedy parity (speculative vs plain m=1)
-./target/release/perf_qwen4 --model ./Qwen4-35B-A3B-NVFP4 --draft ./Qwen4-35B-A3B-Dflash2 --ctx 32768 --verify-parity
+./target/release/perf_qwen4_cuda --model ./Qwen4-35B-A3B-NVFP4 --draft ./Qwen4-35B-A3B-Dflash2 --ctx 32768 --verify-parity
 
 # Prefill & 64K NIAH
-./target/release/perf_qwen4 --model ./Qwen4-35B-A3B-NVFP4 --no-draft --ctx 32768 --chunk 4096 --pp 16384
-./target/release/perf_qwen4 --model ./Qwen4-35B-A3B-NVFP4 --no-draft --ctx 66000 --chunk 4096 --niah 64000
+./target/release/perf_qwen4_cuda --model ./Qwen4-35B-A3B-NVFP4 --no-draft --ctx 32768 --chunk 4096 --pp 16384
+./target/release/perf_qwen4_cuda --model ./Qwen4-35B-A3B-NVFP4 --no-draft --ctx 66000 --chunk 4096 --niah 64000
 ```
 
 ## Architecture Highlights

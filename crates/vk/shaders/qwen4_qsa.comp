@@ -1,0 +1,551 @@
+#version 450
+// Qwen4 Sparse Attention (QSA) kernels with dynamic `frame[0] = pos0` for static pre-recorded cmdbufs:
+//   QSA_OP_PREP        (0): de-interleave [q|gate], RMSNorm q/k, partial NeoX RoPE (64/256), store f16 K/V.
+//   QSA_OP_IDX_PREP    (1): RMSNorm + partial NeoX RoPE idx_q; store raw f16 idx_k & pool completed 4-tok blocks.
+//   QSA_OP_IDX_SCORE   (2): score pooled blocks when n_pool > top_blocks (512).
+//   QSA_OP_IDX_TOPK    (3): select top-512 block indices via parallel float threshold search.
+//   QSA_OP_ATTN_GATE_Q (4): online-softmax GQA-8 attention (dense for n_pool<=512, sparse top-512+tail past 2050)
+//                           fused with sigmoid(gate) and int8 activation quantization for attn_output!
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SPEC_OP = 255u;
+layout(constant_id = 1) const uint BATCH_M = 1u;
+layout(constant_id = 2) const uint KV_Q8   = 0u;
+
+layout(binding = 0) buffer B0f { float f[]; } b0f;
+layout(binding = 0) buffer B0u { uint  u[]; } b0u;
+layout(binding = 1) buffer B1f { float f[]; } b1f;
+layout(binding = 1) buffer B1u { uint  u[]; } b1u;
+layout(binding = 2) buffer B2f { float f[]; } b2f;
+layout(binding = 2) buffer B2u { uint  u[]; } b2u;
+layout(binding = 3) buffer B3f { float f[]; } b3f;
+layout(binding = 3) buffer B3u { uint  u[]; } b3u;
+layout(binding = 3) buffer B3i { int   i[]; } b3i;
+layout(binding = 4) buffer B4f { float f[]; } b4f;
+layout(binding = 4) buffer B4u { uint  u[]; } b4u;
+layout(binding = 5) buffer B5f { float f[]; } b5f;
+layout(binding = 5) buffer B5u { uint  u[]; } b5u;
+layout(binding = 6) buffer B6f { float f[]; } b6f;
+layout(binding = 6) buffer B6u { uint  u[]; } b6u;
+layout(binding = 7) buffer B7f { float f[]; } b7f;
+layout(binding = 7) buffer B7u { uint  u[]; } b7u;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint layer;    // QSA layer slot 0..n_qsa
+    uint ctx;      // KV cache max length
+    uint n_head;   // 16 (or idx_n_head=4)
+    uint n_kv;     // 2
+    uint hd;       // 256 (or idx_hd=128)
+    uint n_rot;    // 64
+    uint top_blk;  // 512 (top_k / 4)
+    float f0;      // eps or kq_scale
+    float f1;      // rope_base (1e7) or inv_sqrt_idx
+} pc;
+
+const uint QSA_OP_PREP        = 0u;
+const uint QSA_OP_IDX_PREP    = 1u;
+const uint QSA_OP_IDX_SCORE   = 2u;
+const uint QSA_OP_IDX_TOPK    = 3u;
+const uint QSA_OP_ATTN_GATE_Q = 4u;
+const uint IDX_RAW_RING       = 4096u;
+const uint IDX_RAW_MASK       = 4095u;
+
+shared float sm[8];
+shared float sm1[8];
+shared float sm2[8];
+shared float sm3[8];
+shared float sm_rope[64];
+shared uint  sm_hist[256];
+shared uint  sm_piv_hi;
+shared uint  sm_rem_hi;
+shared uint  sm_piv_u16;
+shared uint  sm_need_ties;
+shared uint  sm_wr;
+
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float warp_max(float v) {
+    v = max(v, subgroupShuffleXor(v, 16u));
+    v = max(v, subgroupShuffleXor(v, 8u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+
+// Store 256 floats across 256 threads into Q8_0 head slot (4 u32 scales + 64 u32 int8 codes = 68 u32s).
+void store_kv_q8_b6(uint head_base, float val, uint t, uint warp, uint lane) {
+    float amax = warp_max(abs(val));
+    float d = amax / 127.0;
+    float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    int q = clamp(int(round(val * inv)), -127, 127);
+    int q1 = subgroupShuffleXor(q, 1u);
+    int q2 = subgroupShuffleXor(q, 2u);
+    int q3 = subgroupShuffleXor(q1, 2u);
+    if ((lane & 3u) == 0u) {
+        uint packed = (uint(q) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8u)
+                    | ((uint(q2) & 0xFFu) << 16u)
+                    | ((uint(q3) & 0xFFu) << 24u);
+        b6u.u[head_base + 4u + warp * 8u + (lane >> 2u)] = packed;
+    }
+    if (lane == 0u) { sm[warp] = d; }
+    barrier();
+    if (t < 4u) {
+        b6u.u[head_base + t] = packHalf2x16(vec2(sm[t * 2u], sm[t * 2u + 1u]));
+    }
+    barrier();
+}
+
+float load_kv_b2(uint head_base, uint t, uint warp) {
+    if (KV_Q8 == 0u) {
+        vec2 p = unpackHalf2x16(b2u.u[head_base + (t >> 1u)]);
+        return ((t & 1u) != 0u) ? p.y : p.x;
+    }
+    vec2 ds = unpackHalf2x16(b2u.u[head_base + (warp >> 1u)]);
+    float d = ((warp & 1u) != 0u) ? ds.y : ds.x;
+    int q = bitfieldExtract(int(b2u.u[head_base + 4u + (t >> 2u)]), int((t & 3u) * 8u), 8);
+    return float(q) * d;
+}
+
+float apply_partial_imrope(float v, uint t, uint pt, uint py, uint px, uint n_rot, float base) {
+    if (t < n_rot) { sm_rope[t] = v; }
+    barrier();
+    float out_v = v;
+    if (t < n_rot) {
+        uint half_r = n_rot >> 1u;
+        uint pair = (t < half_r) ? t : (t - half_r);
+        uint r = pair % 3u;
+        uint p = (r == 1u && pair < 33u) ? py : ((r == 2u && pair < 30u) ? px : pt);
+        float freq = pow(base, -2.0 * float(pair) / float(n_rot));
+        float ang = float(p) * freq;
+        float s = sin(ang);
+        float c = cos(ang);
+        float x0 = sm_rope[pair];
+        float x1 = sm_rope[pair + half_r];
+        out_v = (t < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+    }
+    barrier();
+    return out_v;
+}
+
+uvec3 read_mrope_b7(uint tok_m, uint kv_pos) {
+    if ((b7u.u[3] & 0x80000000u) != 0u) {
+        uint mode = b7u.u[4];
+        if (mode == 1u) {
+            uint rp = b7u.u[5] + tok_m;
+            return uvec3(rp, rp, rp);
+        } else if (mode == 2u) {
+            uint base = 8u + tok_m * 3u;
+            return uvec3(b7u.u[base], b7u.u[base + 1u], b7u.u[base + 2u]);
+        }
+    }
+    return uvec3(kv_pos, kv_pos, kv_pos);
+}
+
+void warp_quant_store_b6_b7(float val, uint q8_blk_idx, uint sa_idx) {
+    uint lane = gl_LocalInvocationIndex & 31u;
+    float amax = warp_max(abs(val));
+    float d = amax / 127.0;
+    float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    int q = clamp(int(round(val * inv)), -127, 127);
+    int q1 = subgroupShuffleXor(q, 1u);
+    int q2 = subgroupShuffleXor(q, 2u);
+    int q3 = subgroupShuffleXor(q1, 2u);
+    if ((lane & 3u) == 0u) {
+        uint packed = (uint(q) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8u)
+                    | ((uint(q2) & 0xFFu) << 16u)
+                    | ((uint(q3) & 0xFFu) << 24u);
+        b6u.u[q8_blk_idx * 8u + (lane >> 2u)] = packed;
+    }
+    if (lane == 0u) {
+        b7f.f[sa_idx] = d;
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 31u;
+    uint warp = t >> 5u;
+    uint op = (SPEC_OP < 255u) ? SPEC_OP : pc.op;
+
+    // 0: QSA Q/Gate/K/V prep: de-interleave, RMSNorm, partial NeoX RoPE, f16 KV cache append.
+    // Dispatch: (n_head + n_kv, BATCH_M, 1).
+    // b0=q_gate [M, n_head*2*hd], b1=k_in [M, n_kv*hd], b2=v_in [M, n_kv*hd],
+    // b3=qk_norms_cat [q_norm(hd) | k_norm(hd)],
+    // b4=q_out [M, n_head*hd], b5=gate_out [M, n_head*hd],
+    // b6u=kv_cache [n_qsa, ctx, 2(K/V), n_kv, hd/2 u32], b7u=frame ([pos0]).
+    if (op == QSA_OP_PREP) {
+        uint wg = gl_WorkGroupID.x;
+        uint tok_m = gl_WorkGroupID.y;
+        uint pos = b7u.u[0] + tok_m;
+        uint hd = pc.hd;
+        if (wg < pc.n_head) {
+            uint h = wg;
+            uint in_base = (tok_m * pc.n_head + h) * (2u * hd);
+            uint out_base = (tok_m * pc.n_head + h) * hd;
+            float qv = b0f.f[in_base + t];
+            b5f.f[out_base + t] = b0f.f[in_base + hd + t];
+            float ss = warp_sum(qv * qv);
+            if (lane == 0u) { sm[warp] = ss; }
+            barrier();
+            float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7]) / float(hd) + pc.f0);
+            qv = qv * sc * b3f.f[t];
+            uvec3 rp = read_mrope_b7(tok_m, pos);
+            qv = apply_partial_imrope(qv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
+            b4f.f[out_base + t] = qv;
+        } else {
+            uint h = wg - pc.n_head;
+            uint in_base = (tok_m * pc.n_kv + h) * hd;
+            float kv = b1f.f[in_base + t];
+            float vv = b2f.f[in_base + t];
+            float ss = warp_sum(kv * kv);
+            if (lane == 0u) { sm[warp] = ss; }
+            barrier();
+            float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7]) / float(hd) + pc.f0);
+            kv = kv * sc * b3f.f[hd + t];
+            uvec3 rp = read_mrope_b7(tok_m, pos);
+            kv = apply_partial_imrope(kv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
+            if (KV_Q8 == 0u) {
+                float kv_hi = subgroupShuffleXor(kv, 1u);
+                float vv_hi = subgroupShuffleXor(vv, 1u);
+                if ((t & 1u) == 0u) {
+                    uint hd2 = hd >> 1u;
+                    uint slot_stride = 2u * pc.n_kv * hd2;
+                    uint base = (pc.layer * pc.ctx + pos) * slot_stride;
+                    b6u.u[base + h * hd2 + (t >> 1u)] = packHalf2x16(vec2(kv, kv_hi));
+                    b6u.u[base + (pc.n_kv + h) * hd2 + (t >> 1u)] = packHalf2x16(vec2(vv, vv_hi));
+                }
+            } else {
+                uint head_u32 = 68u;
+                uint slot_stride = 2u * pc.n_kv * head_u32;
+                uint base = (pc.layer * pc.ctx + pos) * slot_stride;
+                store_kv_q8_b6(base + h * head_u32, kv, t, warp, lane);
+                store_kv_q8_b6(base + (pc.n_kv + h) * head_u32, vv, t, warp, lane);
+            }
+        }
+        return;
+    }
+
+    // 1: Indexer prep: RMSNorm + RoPE idx_q; store raw f16 idx_k and pool completed 4-token blocks.
+    // Dispatch: (idx_n_head + 1, 1, 1) — loops sequentially over m=0..BATCH_M so block pooling is race-free!
+    // b0=idx_q [M, idx_n_head*idx_hd] (in-place!), b1=idx_k_raw_in [M, idx_hd],
+    // b2=idx_norms_cat [idx_q_norm(idx_hd) | idx_k_norm(idx_hd)],
+    // b3u=idx_raw_cache [n_qsa, ctx, idx_hd/2 u32],
+    // b4u=idx_pool_cache [n_qsa, ctx/4, idx_hd/2 u32],
+    // b7u=frame ([pos0]).
+    if (op == QSA_OP_IDX_PREP) {
+        uint wg = gl_WorkGroupID.x;
+        uint hd = pc.hd; // 128
+        uint hd2 = hd >> 1u;
+        uint pos0 = b7u.u[0];
+        if (wg < pc.n_head) {
+            uint h = wg;
+            for (uint m = 0u; m < BATCH_M; ++m) {
+                uint pos = pos0 + m;
+                uint off = (m * pc.n_head + h) * hd;
+                float qv = (t < hd) ? b0f.f[off + t] : 0.0;
+                float ss = warp_sum(qv * qv);
+                if (lane == 0u) { sm[warp] = ss; }
+                barrier();
+                float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]) / float(hd) + pc.f0);
+                if (t < hd) { qv = qv * sc * b2f.f[t]; }
+                uvec3 rp = read_mrope_b7(m, pos);
+                qv = apply_partial_imrope(qv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
+                if (t < hd) { b0f.f[off + t] = qv; }
+            }
+        } else {
+            uint raw_layer_off = pc.layer * IDX_RAW_RING * hd2;
+            uint pool_layer_off = pc.layer * (pc.ctx >> 2u) * hd2;
+            for (uint m = 0u; m < BATCH_M; ++m) {
+                uint pos = pos0 + m;
+                float kv = (t < hd) ? b1f.f[m * hd + t] : 0.0;
+                float kv_hi = subgroupShuffleXor(kv, 1u);
+                if (t < hd && (t & 1u) == 0u) {
+                    b3u.u[raw_layer_off + (pos & IDX_RAW_MASK) * hd2 + (t >> 1u)] = packHalf2x16(vec2(kv, kv_hi));
+                }
+                memoryBarrierBuffer();
+                barrier();
+                if ((pos & 3u) == 3u) {
+                    uint b_start = pos - 3u;
+                    float avg = 0.0;
+                    if (t < hd) {
+                        uint pair_idx = t >> 1u;
+                        bool is_hi = (t & 1u) != 0u;
+                        for (uint k = 0u; k < 4u; ++k) {
+                            vec2 p = unpackHalf2x16(b3u.u[raw_layer_off + ((b_start + k) & IDX_RAW_MASK) * hd2 + pair_idx]);
+                            avg += is_hi ? p.y : p.x;
+                        }
+                        avg *= 0.25;
+                    }
+                    float ss = warp_sum(avg * avg);
+                    if (lane == 0u) { sm[warp] = ss; }
+                    barrier();
+                    float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]) / float(hd) + pc.f0);
+                    if (t < hd) { avg = avg * sc * b2f.f[hd + t]; }
+                    uvec3 rp = read_mrope_b7(m, pos);
+                    uint bp = (rp.x >= 3u) ? (rp.x - 3u) : b_start;
+                    avg = apply_partial_imrope(avg, t, bp, bp, bp, pc.n_rot, pc.f1);
+                    float a_hi = subgroupShuffleXor(avg, 1u);
+                    if (t < hd && (t & 1u) == 0u) {
+                        b4u.u[pool_layer_off + (b_start >> 2u) * hd2 + (t >> 1u)] = packHalf2x16(vec2(avg, a_hi));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // 2: Score pooled blocks across ALL BATCH_M tokens sharing ONE idx_pool load!
+    // Dispatch: (ceil((ctx/4) / 8), 1, 1). 1 warp = 1 pooled block, 8 blocks/WG.
+    if (op == QSA_OP_IDX_SCORE) {
+        uint pos_max = b7u.u[0] + BATCH_M - 1u;
+        uint n_pool_max = (pos_max + 1u) >> 2u;
+        if (n_pool_max <= pc.top_blk) { return; }
+        uint blk = gl_WorkGroupID.x * 8u + warp;
+        if (blk >= n_pool_max) { return; }
+        uint hd = pc.hd; // 128
+        uint hd2 = hd >> 1u;
+        uint max_pool = pc.ctx >> 2u;
+        uint k_off = (pc.layer * max_pool + blk) * hd2 + lane * 2u;
+        vec2 kp0 = unpackHalf2x16(b1u.u[k_off]);
+        vec2 kp1 = unpackHalf2x16(b1u.u[k_off + 1u]);
+        for (uint tok_m = 0u; tok_m < BATCH_M; ++tok_m) {
+            uint n_pool = (b7u.u[0] + tok_m + 1u) >> 2u;
+            if (n_pool > pc.top_blk && blk < n_pool) {
+                float score = 0.0;
+                for (uint h = 0u; h < pc.n_head; ++h) {
+                    uint q_off = (tok_m * pc.n_head + h) * hd + lane * 4u;
+                    float d = b0f.f[q_off] * kp0.x + b0f.f[q_off + 1u] * kp0.y
+                            + b0f.f[q_off + 2u] * kp1.x + b0f.f[q_off + 3u] * kp1.y;
+                    d = warp_sum(d);
+                    score += max(d, 0.0);
+                }
+                if (lane == 0u) {
+                    b2f.f[tok_m * max_pool + blk] = score * pc.f1;
+                }
+            }
+        }
+        return;
+    }
+
+    // 3: O(N) 3-Pass FP16 Radix Top-K block selection (K = pc.top_blk = 512) — 10x faster than 28-iter binary search at 32K-128K!
+    // Dispatch: (1, BATCH_M, 1). Early-exit if n_pool <= top_blk!
+    // b0=scores [M, ctx/4] f32 (>= 0), b1u=sel_blocks [M, top_blk], b7u=frame.
+    if (op == QSA_OP_IDX_TOPK) {
+        uint tok_m = gl_WorkGroupID.y;
+        uint pos = b7u.u[0] + tok_m;
+        uint n_pool = (pos + 1u) >> 2u;
+        if (n_pool <= pc.top_blk) { return; }
+        uint max_pool = pc.ctx >> 2u;
+        uint sbase = tok_m * max_pool;
+
+        // Pass 1: 8-bit coarse histogram on non-negative f16 bits [14:7] (skip zeros to avoid 256-way atomic contention!)
+        sm_hist[t] = 0u;
+        barrier();
+        uint local_nz = 0u;
+        for (uint b = t; b < n_pool; b += 256u) {
+            uint h16 = packHalf2x16(vec2(max(b0f.f[sbase + b], 0.0), 0.0)) & 0x7FFFu;
+            if (h16 != 0u) {
+                atomicAdd(sm_hist[h16 >> 7u], 1u);
+                local_nz += 1u;
+            }
+        }
+        barrier();
+        if (t == 0u) {
+            uint nz_tot = 0u;
+            for (uint i = 0u; i < 256u; ++i) { nz_tot += sm_hist[i]; }
+            sm_hist[0] += (n_pool - nz_tot);
+            uint acc = 0u;
+            uint piv = 0u;
+            for (int i = 255; i >= 0; --i) {
+                uint c = sm_hist[i];
+                if (acc + c >= pc.top_blk) { piv = uint(i); break; }
+                acc += c;
+            }
+            sm_piv_hi = piv;
+            sm_rem_hi = pc.top_blk - acc;
+        }
+        barrier();
+        uint piv_hi = sm_piv_hi;
+        uint rem_hi = sm_rem_hi;
+
+        // Pass 2: 7-bit fine histogram on bits [6:0] inside piv_hi (skip exact 0 when piv_hi == 0!)
+        if (t < 128u) { sm_hist[t] = 0u; }
+        barrier();
+        for (uint b = t; b < n_pool; b += 256u) {
+            uint h16 = packHalf2x16(vec2(max(b0f.f[sbase + b], 0.0), 0.0)) & 0x7FFFu;
+            if (h16 != 0u && (h16 >> 7u) == piv_hi) { atomicAdd(sm_hist[h16 & 127u], 1u); }
+        }
+        barrier();
+        if (t == 0u) {
+            if (piv_hi == 0u) {
+                uint nz0 = 0u;
+                for (uint i = 1u; i < 128u; ++i) { nz0 += sm_hist[i]; }
+                sm_hist[0] = n_pool; // exact count of zeros >= rem_hi
+                uint acc = 0u;
+                uint piv_lo = 0u;
+                for (int i = 127; i >= 0; --i) {
+                    uint c = sm_hist[i];
+                    if (acc + c >= rem_hi) { piv_lo = uint(i); break; }
+                    acc += c;
+                }
+                sm_piv_u16 = piv_lo;
+            } else {
+                uint acc = 0u;
+                uint piv_lo = 0u;
+                for (int i = 127; i >= 0; --i) {
+                    uint c = sm_hist[i];
+                    if (acc + c >= rem_hi) { piv_lo = uint(i); break; }
+                    acc += c;
+                }
+                sm_piv_u16 = (piv_hi << 7u) | piv_lo;
+            }
+            sm_wr = 0u;
+        }
+        barrier();
+        uint piv = sm_piv_u16;
+        uint obase = tok_m * pc.top_blk;
+
+        // Pass 3a: strictly above pivot
+        for (uint b = t; b < n_pool; b += 256u) {
+            uint h16 = packHalf2x16(vec2(max(b0f.f[sbase + b], 0.0), 0.0)) & 0x7FFFu;
+            if (h16 > piv) {
+                uint idx = atomicAdd(sm_wr, 1u);
+                if (idx < pc.top_blk) { b1u.u[obase + idx] = b; }
+            }
+        }
+        barrier();
+        // Pass 3b: fill remaining tie slots at pivot
+        if (sm_wr < pc.top_blk) {
+            for (uint b = t; b < n_pool; b += 256u) {
+                uint h16 = packHalf2x16(vec2(max(b0f.f[sbase + b], 0.0), 0.0)) & 0x7FFFu;
+                if (h16 == piv) {
+                    uint idx = atomicAdd(sm_wr, 1u);
+                    if (idx < pc.top_blk) { b1u.u[obase + idx] = b; }
+                }
+            }
+        }
+        return;
+    }
+
+    // 4: Online-softmax GQA-8 attention (dense for n_pool<=top_blk, sparse past 2050)
+    //    fused with sigmoid(gate) and int8 quantization for attn_output!
+    // Dispatch: (n_head, BATCH_M, 1), local_size_x = 256 (hd = 256).
+    // b0=q [M, n_head*256], b1=gate [M, n_head*256], b2u=kv_cache [n_qsa, ctx, 2, n_kv, 128 u32],
+    // b3u=sel_blocks [M, top_blk], b5u=frame ([pos0]),
+    // b6u=out_q8 [M, n_head*256/4], b7f=out_sa [M, n_head*256/32].
+    if (op == QSA_OP_ATTN_GATE_Q) {
+        uint h = gl_WorkGroupID.x;
+        uint tok_m = gl_WorkGroupID.y;
+        uint pos = b5u.u[0] + tok_m;
+        uint hd = pc.hd; // 256
+        uint hd2 = hd >> 1u;
+        uint gqa_rep = pc.n_head / pc.n_kv;
+        uint kvh = h / gqa_rep;
+        uint q_off = (tok_m * pc.n_head + h) * hd;
+        float qv = b0f.f[q_off + t] * pc.f0; // pre-scale q by 1/sqrt(hd)
+
+        uint head_u32 = (KV_Q8 != 0u) ? 68u : hd2;
+        uint slot_stride = 2u * pc.n_kv * head_u32;
+        uint k_layer_base = pc.layer * pc.ctx * slot_stride + kvh * head_u32;
+        uint v_layer_base = pc.layer * pc.ctx * slot_stride + (pc.n_kv + kvh) * head_u32;
+
+        float m_max = -3.4e38;
+        float l_sum = 0.0;
+        float acc = 0.0;
+
+        uint n_pool = (pos + 1u) >> 2u;
+        if (n_pool <= pc.top_blk) {
+            // Dense causal attention over 0..=pos
+            for (uint p = 0u; p <= pos; ++p) {
+                uint p_off = p * slot_stride;
+                float kv = load_kv_b2(k_layer_base + p_off, t, warp);
+                float prod = warp_sum(qv * kv);
+                if (lane == 0u) { sm[warp] = prod; }
+                barrier();
+                float score = sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7];
+                float m_new = max(m_max, score);
+                float alpha = exp(m_max - m_new);
+                float w = exp(score - m_new);
+                float vv = load_kv_b2(v_layer_base + p_off, t, warp);
+                acc = acc * alpha + w * vv;
+                l_sum = l_sum * alpha + w;
+                m_max = m_new;
+                barrier();
+            }
+        } else {
+            // Sparse: attend top_blk selected 4-token blocks (4 keys/barrier = 4x fewer barriers!) + incomplete tail
+            uint sb_base = tok_m * pc.top_blk;
+            for (uint bi = 0u; bi < pc.top_blk; ++bi) {
+                uint p0 = b3u.u[sb_base + bi] << 2u;
+                uint o0 = p0 * slot_stride;
+                uint o1 = o0 + slot_stride;
+                uint o2 = o1 + slot_stride;
+                uint o3 = o2 + slot_stride;
+                float qk0 = warp_sum(qv * load_kv_b2(k_layer_base + o0, t, warp));
+                float qk1 = warp_sum(qv * load_kv_b2(k_layer_base + o1, t, warp));
+                float qk2 = warp_sum(qv * load_kv_b2(k_layer_base + o2, t, warp));
+                float qk3 = warp_sum(qv * load_kv_b2(k_layer_base + o3, t, warp));
+                if (lane == 0u) {
+                    sm[warp]  = qk0;
+                    sm1[warp] = qk1;
+                    sm2[warp] = qk2;
+                    sm3[warp] = qk3;
+                }
+                barrier();
+                float s0 = sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7];
+                float s1 = sm1[0]+sm1[1]+sm1[2]+sm1[3]+sm1[4]+sm1[5]+sm1[6]+sm1[7];
+                float s2 = sm2[0]+sm2[1]+sm2[2]+sm2[3]+sm2[4]+sm2[5]+sm2[6]+sm2[7];
+                float s3 = sm3[0]+sm3[1]+sm3[2]+sm3[3]+sm3[4]+sm3[5]+sm3[6]+sm3[7];
+                float m_new = max(m_max, max(max(s0, s1), max(s2, s3)));
+                float alpha = exp(m_max - m_new);
+                float w0 = exp(s0 - m_new);
+                float w1 = exp(s1 - m_new);
+                float w2 = exp(s2 - m_new);
+                float w3 = exp(s3 - m_new);
+                float v0 = load_kv_b2(v_layer_base + o0, t, warp);
+                float v1 = load_kv_b2(v_layer_base + o1, t, warp);
+                float v2 = load_kv_b2(v_layer_base + o2, t, warp);
+                float v3 = load_kv_b2(v_layer_base + o3, t, warp);
+                acc = acc * alpha + w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3;
+                l_sum = l_sum * alpha + (w0 + w1 + w2 + w3);
+                m_max = m_new;
+                barrier();
+            }
+            for (uint p = (n_pool << 2u); p <= pos; ++p) {
+                uint p_off = p * slot_stride;
+                float kv = load_kv_b2(k_layer_base + p_off, t, warp);
+                float prod = warp_sum(qv * kv);
+                if (lane == 0u) { sm[warp] = prod; }
+                barrier();
+                float score = sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7];
+                float m_new = max(m_max, score);
+                float alpha = exp(m_max - m_new);
+                float w = exp(score - m_new);
+                float vv = load_kv_b2(v_layer_base + p_off, t, warp);
+                acc = acc * alpha + w * vv;
+                l_sum = l_sum * alpha + w;
+                m_max = m_new;
+                barrier();
+            }
+        }
+
+        float gv = b1f.f[q_off + t];
+        float out_v = (acc / l_sum) / (1.0 + exp(-gv));
+        uint g = (tok_m * pc.n_head + h) * (hd >> 5u) + warp;
+        warp_quant_store_b6_b7(out_v, g, g);
+        return;
+    }
+}

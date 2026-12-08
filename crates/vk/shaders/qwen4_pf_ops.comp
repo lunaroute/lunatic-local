@@ -1,0 +1,651 @@
+#version 450
+// Batched prefill elementwise / conv / MoE-sort / combine ops for Qwen4 (`qwen4exp`) on Vulkan.
+// Spec const SPEC_OP (id=0) dead-code-eliminates all unused ops per pipeline.
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SPEC_OP = 255u;
+
+layout(binding = 0) buffer B0f { float f[]; } b0f;
+layout(binding = 0) buffer B0u { uint  u[]; } b0u;
+layout(binding = 1) buffer B1f { float f[]; } b1f;
+layout(binding = 1) buffer B1u { uint  u[]; } b1u;
+layout(binding = 2) buffer B2f { float f[]; } b2f;
+layout(binding = 2) buffer B2u { uint  u[]; } b2u;
+layout(binding = 3) buffer B3f { float f[]; } b3f;
+layout(binding = 3) buffer B3u { uint  u[]; } b3u;
+layout(binding = 4) buffer B4f { float f[]; } b4f;
+layout(binding = 4) buffer B4u { uint  u[]; } b4u;
+layout(binding = 5) buffer B5f { float f[]; } b5f;
+layout(binding = 5) buffer B5u { uint  u[]; } b5u;
+layout(binding = 6) readonly buffer B6f { float f[]; } b6f;
+layout(binding = 7) writeonly buffer B7u { uint u[]; } b7u;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint a0;
+    uint a1;
+    uint a2;
+    uint a3;
+    uint a4;
+    float f0;
+    float f1;
+} pc;
+
+const uint PF_OP_HC_NORM_F16       = 0u;
+const uint PF_OP_HC_LO_SILU_F16    = 1u;
+const uint PF_OP_PLE_CONV_ADD      = 2u;
+const uint PF_OP_GDN_CONV_SILU     = 3u;
+const uint PF_OP_GDN_NORM_GATE_F16 = 4u;
+const uint PF_OP_IDX_K_POOL        = 5u;
+const uint PF_OP_MOE_SORT_TILES    = 6u;
+const uint PF_OP_SWIGLU_F16        = 7u;
+const uint PF_OP_MOE_SHEXP_COMBINE = 8u;
+const uint PF_OP_COPY_LAST_RES     = 9u;
+const uint PF_OP_F32_TO_F16        = 10u;
+const uint PF_OP_MTP_PREP_F16      = 11u;
+const uint PF_OP_HC_COMBINE_NORM_F16 = 12u;
+const uint PF_OP_IDX_Q_PREP_F16    = 13u;
+
+shared float sm0[8];
+shared float sm1[8];
+shared float sm2[8];
+shared float sm3[8];
+shared float sm_rope[64];
+shared uint  sm_hist[256];
+shared uint  sm_off[256];
+shared uint  sm_cur[256];
+
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 31u;
+    uint warp = t >> 5u;
+    uint op = (SPEC_OP < 255u) ? SPEC_OP : pc.op;
+
+    // 0: Grouped RMSNorm over `hc` streams -> packed F16 `xn_f16 [N, hc, n_embd/2 u32]`.
+    // Register-caches the 8 elements/thread when n == 2048 (1x res_hc read instead of 2x!).
+    // Dispatch: (hc, N, 1). b0=res_hc, b1=w_norm, b2u=xn_f16. Push: a0=n_embd, a1=hc, f0=eps.
+    if (op == PF_OP_HC_NORM_F16) {
+        uint s = gl_WorkGroupID.x;
+        uint tok = gl_WorkGroupID.y;
+        uint n = pc.a0;
+        uint hc = pc.a1;
+        uint base = (tok * hc + s) * n;
+        uint wbase = s * n;
+        uint n2 = n >> 1u;
+        uint obase = (tok * hc + s) * n2;
+        if (n == 2048u) {
+            vec2 r0 = vec2(b0f.f[base + (0u * 256u + t) * 2u], b0f.f[base + (0u * 256u + t) * 2u + 1u]);
+            vec2 r1 = vec2(b0f.f[base + (1u * 256u + t) * 2u], b0f.f[base + (1u * 256u + t) * 2u + 1u]);
+            vec2 r2 = vec2(b0f.f[base + (2u * 256u + t) * 2u], b0f.f[base + (2u * 256u + t) * 2u + 1u]);
+            vec2 r3 = vec2(b0f.f[base + (3u * 256u + t) * 2u], b0f.f[base + (3u * 256u + t) * 2u + 1u]);
+            float ss = dot(r0, r0) + dot(r1, r1) + dot(r2, r2) + dot(r3, r3);
+            ss = warp_sum(ss);
+            if (lane == 0u) { sm0[warp] = ss; }
+            barrier();
+            float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) * (1.0 / 2048.0) + pc.f0);
+            uint p0 = 0u * 256u + t; b2u.u[obase + p0] = packHalf2x16(r0 * sc * vec2(b1f.f[wbase + p0*2u], b1f.f[wbase + p0*2u + 1u]));
+            uint p1 = 1u * 256u + t; b2u.u[obase + p1] = packHalf2x16(r1 * sc * vec2(b1f.f[wbase + p1*2u], b1f.f[wbase + p1*2u + 1u]));
+            uint p2 = 2u * 256u + t; b2u.u[obase + p2] = packHalf2x16(r2 * sc * vec2(b1f.f[wbase + p2*2u], b1f.f[wbase + p2*2u + 1u]));
+            uint p3 = 3u * 256u + t; b2u.u[obase + p3] = packHalf2x16(r3 * sc * vec2(b1f.f[wbase + p3*2u], b1f.f[wbase + p3*2u + 1u]));
+            return;
+        }
+        float ss = 0.0;
+        for (uint i = t; i < n; i += 256u) {
+            float v = b0f.f[base + i];
+            ss += v * v;
+        }
+        ss = warp_sum(ss);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(n) + pc.f0);
+        for (uint p = t; p < n2; p += 256u) {
+            uint i = p * 2u;
+            float y0 = b0f.f[base + i] * sc * b1f.f[wbase + i];
+            float y1 = b0f.f[base + i + 1u] * sc * b1f.f[wbase + i + 1u];
+            b2u.u[obase + p] = packHalf2x16(vec2(y0, y1));
+        }
+        return;
+    }
+
+    // 12: Fused HC_COMBINE (res_hc[s] += sub * inject_w[s]) + next HC_NORM_F16 -> xn_f16!
+    // Eliminates 2x full DRAM reads of res_hc and 40 dispatches per prefill chunk.
+    // Dispatch: (hc, N, 1). b0=res_hc, b1=sub [N, n_embd], b2=inject_w [N, hc], b3=w_norm [hc, n_embd], b4u=xn_f16.
+    // Push: a0=n_embd, a1=hc, f0=eps.
+    if (op == PF_OP_HC_COMBINE_NORM_F16) {
+        uint s = gl_WorkGroupID.x;
+        uint tok = gl_WorkGroupID.y;
+        uint n = pc.a0;
+        uint hc = pc.a1;
+        uint base = (tok * hc + s) * n;
+        uint sbase = tok * n;
+        uint wbase = s * n;
+        uint n2 = n >> 1u;
+        uint obase = (tok * hc + s) * n2;
+        float iw = b2f.f[tok * hc + s];
+        if (n == 2048u) {
+            uint p0 = 0u * 256u + t;
+            uint p1 = 1u * 256u + t;
+            uint p2 = 2u * 256u + t;
+            uint p3 = 3u * 256u + t;
+            vec2 r0 = vec2(b0f.f[base + p0*2u], b0f.f[base + p0*2u + 1u]) + vec2(b1f.f[sbase + p0*2u], b1f.f[sbase + p0*2u + 1u]) * iw;
+            vec2 r1 = vec2(b0f.f[base + p1*2u], b0f.f[base + p1*2u + 1u]) + vec2(b1f.f[sbase + p1*2u], b1f.f[sbase + p1*2u + 1u]) * iw;
+            vec2 r2 = vec2(b0f.f[base + p2*2u], b0f.f[base + p2*2u + 1u]) + vec2(b1f.f[sbase + p2*2u], b1f.f[sbase + p2*2u + 1u]) * iw;
+            vec2 r3 = vec2(b0f.f[base + p3*2u], b0f.f[base + p3*2u + 1u]) + vec2(b1f.f[sbase + p3*2u], b1f.f[sbase + p3*2u + 1u]) * iw;
+            b0f.f[base + p0*2u] = r0.x; b0f.f[base + p0*2u + 1u] = r0.y;
+            b0f.f[base + p1*2u] = r1.x; b0f.f[base + p1*2u + 1u] = r1.y;
+            b0f.f[base + p2*2u] = r2.x; b0f.f[base + p2*2u + 1u] = r2.y;
+            b0f.f[base + p3*2u] = r3.x; b0f.f[base + p3*2u + 1u] = r3.y;
+            float ss = dot(r0, r0) + dot(r1, r1) + dot(r2, r2) + dot(r3, r3);
+            ss = warp_sum(ss);
+            if (lane == 0u) { sm0[warp] = ss; }
+            barrier();
+            float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) * (1.0 / 2048.0) + pc.f0);
+            b4u.u[obase + p0] = packHalf2x16(r0 * sc * vec2(b3f.f[wbase + p0*2u], b3f.f[wbase + p0*2u + 1u]));
+            b4u.u[obase + p1] = packHalf2x16(r1 * sc * vec2(b3f.f[wbase + p1*2u], b3f.f[wbase + p1*2u + 1u]));
+            b4u.u[obase + p2] = packHalf2x16(r2 * sc * vec2(b3f.f[wbase + p2*2u], b3f.f[wbase + p2*2u + 1u]));
+            b4u.u[obase + p3] = packHalf2x16(r3 * sc * vec2(b3f.f[wbase + p3*2u], b3f.f[wbase + p3*2u + 1u]));
+            return;
+        }
+        float ss = 0.0;
+        for (uint i = t; i < n; i += 256u) {
+            float v = b0f.f[base + i] + b1f.f[sbase + i] * iw;
+            b0f.f[base + i] = v;
+            ss += v * v;
+        }
+        ss = warp_sum(ss);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(n) + pc.f0);
+        for (uint p = t; p < n2; p += 256u) {
+            uint i = p * 2u;
+            float y0 = b0f.f[base + i] * sc * b3f.f[wbase + i];
+            float y1 = b0f.f[base + i + 1u] * sc * b3f.f[wbase + i + 1u];
+            b4u.u[obase + p] = packHalf2x16(vec2(y0, y1));
+        }
+        return;
+    }
+
+    // 1: Reduce `split_k` partials of `lo_inject [sk, N, stride]` + scale(1/hc) + SiLU -> packed F16 `lo_f16 [N, lr/2 u32]`
+    //    plus `inject_w [N, hc] = 2 * sigmoid(inject / hc)`.
+    // Dispatch: (1, N, 1). b0=lo_part, b1=inject_w, b2u=lo_f16.
+    // Push: a0=lr(256), a1=stride(260), a2=hc(4), a3=split_k, a4=N, f0=1/hc.
+    if (op == PF_OP_HC_LO_SILU_F16) {
+        uint tok = gl_WorkGroupID.y;
+        uint lr = pc.a0;
+        uint stride = pc.a1;
+        uint hc = pc.a2;
+        uint sk = max(pc.a3, 1u);
+        uint N = pc.a4;
+        uint sk_stride = N * stride;
+        uint lr2 = lr >> 1u;
+        if (t < lr2) {
+            uint i0 = t * 2u;
+            float s0 = 0.0, s1 = 0.0;
+            for (uint k = 0u; k < sk; ++k) {
+                uint off = k * sk_stride + tok * stride + i0;
+                s0 += b0f.f[off];
+                s1 += b0f.f[off + 1u];
+            }
+            s0 *= pc.f0; s1 *= pc.f0;
+            float y0 = s0 / (1.0 + exp(-s0));
+            float y1 = s1 / (1.0 + exp(-s1));
+            b2u.u[tok * lr2 + t] = packHalf2x16(vec2(y0, y1));
+        }
+        if (hc != 0u && t < hc) {
+            float iv = 0.0;
+            for (uint k = 0u; k < sk; ++k) {
+                iv += b0f.f[k * sk_stride + tok * stride + lr + t];
+            }
+            iv *= pc.f0;
+            b1f.f[tok * hc + t] = 2.0 / (1.0 + exp(-iv));
+        }
+        return;
+    }
+
+    // 2: Batched PLE dilated causal conv (kern=4, dil=3, hist=9) + SiLU + res_hc += gated + conv_out over N tokens!
+    // Dispatch: (hc_dim / 256, 1, 1).
+    // b0=normed [N, hc_dim], b1=conv_w [hc_dim, 4], b2=ple_conv_state [n_slots, hc_dim, 9],
+    // b3=gated [N, hc_dim], b4=res_hc [N, hc_dim], b5u=frame ([pos0, live_slot, n_slots, N]).
+    // Push: a0=hc_dim, a1=snap_stride(hc_dim*9), a2=N (if 0 read b5u[3]).
+    if (op == PF_OP_PLE_CONV_ADD) {
+        uint c = gl_GlobalInvocationID.x;
+        uint ch = pc.a0;
+        if (c >= ch) { return; }
+        uint N = (pc.a2 > 0u) ? pc.a2 : (b5u.u[3] & 0x7FFFFFFFu);
+        uint slot = b5u.u[1];
+        uint so = slot * pc.a1 + c * 9u;
+        float h0 = b2f.f[so + 0u], h1 = b2f.f[so + 1u], h2 = b2f.f[so + 2u];
+        float h3 = b2f.f[so + 3u], h4 = b2f.f[so + 4u], h5 = b2f.f[so + 5u];
+        float h6 = b2f.f[so + 6u], h7 = b2f.f[so + 7u], h8 = b2f.f[so + 8u];
+        uint wo = c * 4u;
+        float w0 = b1f.f[wo], w1 = b1f.f[wo + 1u], w2 = b1f.f[wo + 2u], w3 = b1f.f[wo + 3u];
+        for (uint m = 0u; m < N; ++m) {
+            float x = b0f.f[m * ch + c];
+            float acc = h0 * w0 + h3 * w1 + h6 * w2 + x * w3;
+            float co = acc / (1.0 + exp(-acc));
+            b4f.f[m * ch + c] += b3f.f[m * ch + c] + co;
+            h0 = h1; h1 = h2; h2 = h3; h3 = h4; h4 = h5; h5 = h6; h6 = h7; h7 = h8; h8 = x;
+        }
+        b2f.f[so + 0u] = h0; b2f.f[so + 1u] = h1; b2f.f[so + 2u] = h2;
+        b2f.f[so + 3u] = h3; b2f.f[so + 4u] = h4; b2f.f[so + 5u] = h5;
+        b2f.f[so + 6u] = h6; b2f.f[so + 7u] = h7; b2f.f[so + 8u] = h8;
+        return;
+    }
+
+    // 3: Batched GDN causal conv1d (k=4) + SiLU over N tokens (packed F16 qkvz -> packed F16 qkv_silu: 2x less DRAM!).
+    // Dispatch: (conv_dim / 256, 1, 1).
+    // b0u=qkvz_f16 [N, qkvz_stride/2 u32], b1=ssm_conv1d [conv_dim, 4],
+    // b2=conv_states [n_slots, n_gdn, conv_dim, 3], b3u=qkv_silu_f16 [N, conv_dim/2 u32], b5u=frame.
+    // Push: a0=conv_dim(8192), a1=layer_state_off, a2=qkvz_stride(12288), a3=snap_stride, a4=N.
+    if (op == PF_OP_GDN_CONV_SILU) {
+        uint c = gl_GlobalInvocationID.x;
+        uint ch = pc.a0;
+        if (c >= ch) { return; }
+        uint N = (pc.a4 > 0u) ? pc.a4 : (b5u.u[3] & 0x7FFFFFFFu);
+        uint slot = b5u.u[1];
+        uint so = slot * pc.a3 + pc.a1 + c * 3u;
+        float h0 = b2f.f[so], h1 = b2f.f[so + 1u], h2 = b2f.f[so + 2u];
+        uint wo = c * 4u;
+        float w0 = b1f.f[wo], w1 = b1f.f[wo + 1u], w2 = b1f.f[wo + 2u], w3 = b1f.f[wo + 3u];
+        bool is_hi = (c & 1u) != 0u;
+        uint c2 = c >> 1u;
+        uint ch2 = ch >> 1u;
+        uint q2 = pc.a2 >> 1u;
+        for (uint m = 0u; m < N; ++m) {
+            vec2 xp = unpackHalf2x16(b0u.u[m * q2 + c2]);
+            float x = is_hi ? xp.y : xp.x;
+            float y = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+            float ys = y / (1.0 + exp(-y));
+            float ys_peer = subgroupShuffleXor(ys, 1u);
+            if (!is_hi) {
+                b3u.u[m * ch2 + c2] = packHalf2x16(vec2(ys, ys_peer));
+            }
+            h0 = h1; h1 = h2; h2 = x;
+        }
+        b2f.f[so] = h0; b2f.f[so + 1u] = h1; b2f.f[so + 2u] = h2;
+        return;
+    }
+
+    // 4: GDN per-head RMSNorm(delta_out, ssm_norm) * sigmoid(z_f16) -> packed F16 `attn_f16 [N, nv*hd/2 u32]`.
+    // Dispatch: (nv=32, N, 1).
+    // b0=delta_out [N, nv*hd], b1u=qkvz_f16 [N, qkvz_stride/2 u32], b2=ssm_norm [hd], b3u=attn_f16.
+    // Push: a0=hd(128), a1=nv(32), a2=z_off(8192), a3=qkvz_stride(12288), f0=eps.
+    if (op == PF_OP_GDN_NORM_GATE_F16) {
+        uint h = gl_WorkGroupID.x;
+        uint tok = gl_WorkGroupID.y;
+        uint hd = pc.a0;
+        uint nv = pc.a1;
+        uint d_off = (tok * nv + h) * hd;
+        float v = (t < hd) ? b0f.f[d_off + t] : 0.0;
+        float ss = warp_sum(v * v);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float tot = sm0[0] + sm0[1] + sm0[2] + sm0[3];
+        if (hd > 128u) { tot += sm0[4] + sm0[5] + sm0[6] + sm0[7]; }
+        float sc = inversesqrt(tot / float(hd) + pc.f0);
+        float y = 0.0;
+        if (t < hd) {
+            uint z_idx = tok * pc.a3 + pc.a2 + h * hd + t;
+            vec2 zp = unpackHalf2x16(b1u.u[z_idx >> 1u]);
+            float zv = ((t & 1u) != 0u) ? zp.y : zp.x;
+            y = (v * sc * b2f.f[t]) / (1.0 + exp(-zv));
+        }
+        float y1 = subgroupShuffleXor(y, 1u);
+        if (t < hd && (t & 1u) == 0u) {
+            b3u.u[(d_off + t) >> 1u] = packHalf2x16(vec2(y, y1));
+        }
+        return;
+    }
+
+    // 5: Batched QSA Indexer raw-K store & 4-token block pooling (keeps idx_raw & idx_pool caches up to date for long ctx!).
+    // Dispatch: (N, 1, 1) for pass 0 (raw store, a4=0) OR (ceil((pos0+N)/4), 1, 1) for pass 1 (pool, a4=1).
+    // b0=idx_k_in [N, hd], b1=idx_k_norm [2*hd] (k_norm at offset hd),
+    // b2u=idx_raw_cache [n_qsa, ctx, hd/2 u32], b3u=idx_pool_cache [n_qsa, ctx/4, hd/2 u32], b4u=frame.
+    // Push: a0=layer, a1=ctx, a2=hd(128), a3=n_rot(64), a4=pass(0=raw,1=pool), f0=eps, f1=rope_base.
+    if (op == PF_OP_IDX_K_POOL) {
+        uint hd = pc.a2;
+        uint hd2 = hd >> 1u;
+        uint pos0 = b4u.u[0];
+        uint N = b4u.u[3] & 0x7FFFFFFFu;
+        uint raw_layer_off = pc.a0 * 4096u * hd2;
+        if (pc.a4 == 0u) {
+            uint m = gl_WorkGroupID.x;
+            if (m >= N || t >= hd) { return; }
+            float kv = b0f.f[m * hd + t];
+            float kv1 = subgroupShuffleXor(kv, 1u);
+            if ((t & 1u) == 0u) {
+                b2u.u[raw_layer_off + ((pos0 + m) & 4095u) * hd2 + (t >> 1u)] = packHalf2x16(vec2(kv, kv1));
+            }
+            return;
+        }
+        // Pass 1: pool completed 4-token blocks touching [pos0 .. pos0+N)
+        uint blk_first = pos0 >> 2u;
+        uint blk_end = (pos0 + N) >> 2u; // exclusive (only completed 4-token blocks!)
+        uint blk = blk_first + gl_WorkGroupID.x;
+        if (blk >= blk_end) { return; }
+        uint b_start = blk << 2u;
+        float avg = 0.0;
+        if (t < hd) {
+            uint p_idx = t >> 1u;
+            bool is_hi = (t & 1u) != 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                vec2 p = unpackHalf2x16(b2u.u[raw_layer_off + ((b_start + k) & 4095u) * hd2 + p_idx]);
+                avg += is_hi ? p.y : p.x;
+            }
+            avg *= 0.25;
+        }
+        float ss = warp_sum(avg * avg);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0] + sm0[1] + sm0[2] + sm0[3]) / float(hd) + pc.f0);
+        if (t < hd) { avg = avg * sc * b1f.f[hd + t]; }
+        if (t < pc.a3) { sm_rope[t] = avg; }
+        barrier();
+        if (t < pc.a3) {
+            uint half_r = pc.a3 >> 1u;
+            uint pair = (t < half_r) ? t : (t - half_r);
+            uint pt = b_start, py = b_start, px = b_start;
+            if ((b4u.u[3] & 0x80000000u) != 0u && b4u.u[4] == 2u && b_start >= b4u.u[0]) {
+                uint tk = b_start - b4u.u[0];
+                pt = b4u.u[8u + tk * 3u];
+                py = b4u.u[8u + tk * 3u + 1u];
+                px = b4u.u[8u + tk * 3u + 2u];
+            }
+            uint r = pair % 3u;
+            uint p_eff = (r == 1u && pair < 33u) ? py : ((r == 2u && pair < 30u) ? px : pt);
+            float ang = float(p_eff) * pow(pc.f1, -2.0 * float(pair) / float(pc.a3));
+            float s = sin(ang), c = cos(ang);
+            float x0 = sm_rope[pair], x1 = sm_rope[pair + half_r];
+            avg = (t < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+        float avg1 = subgroupShuffleXor(avg, 1u);
+        if (t < hd && (t & 1u) == 0u) {
+            uint pool_layer_off = pc.a0 * (pc.a1 >> 2u) * hd2;
+            b3u.u[pool_layer_off + blk * hd2 + (t >> 1u)] = packHalf2x16(vec2(avg, avg1));
+        }
+        return;
+    }
+
+    // 13: Batched QSA Indexer Q prep: RMSNorm + partial NeoX RoPE -> packed F16 `idx_q_f16 [N, idx_h, hd/2 u32]`.
+    // Dispatch: (idx_h=4, N, 1).
+    // b0f=idx_q [N, idx_h*hd], b1f=idx_norms [2*hd] (q_norm at 0), b2u=idx_q_f16, b3u=frame ([pos0]).
+    // Push: a0=idx_h(4), a1=hd(128), a2=n_rot(64), f0=eps, f1=rope_base.
+    if (op == PF_OP_IDX_Q_PREP_F16) {
+        uint h = gl_WorkGroupID.x;
+        uint tok = gl_WorkGroupID.y;
+        uint hd = pc.a1;
+        uint hd2 = hd >> 1u;
+        uint pos = b3u.u[0] + tok;
+        uint off = (tok * pc.a0 + h) * hd;
+        float qv = (t < hd) ? b0f.f[off + t] : 0.0;
+        float ss = warp_sum(qv * qv);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0] + sm0[1] + sm0[2] + sm0[3]) / float(hd) + pc.f0);
+        if (t < hd) { qv = qv * sc * b1f.f[t]; }
+        if (t < pc.a2) { sm_rope[t] = qv; }
+        barrier();
+        if (t < pc.a2) {
+            uint half_r = pc.a2 >> 1u;
+            uint pair = (t < half_r) ? t : (t - half_r);
+            uint pt = pos, py = pos, px = pos;
+            if ((b3u.u[3] & 0x80000000u) != 0u && b3u.u[4] == 2u) {
+                pt = b3u.u[8u + tok * 3u];
+                py = b3u.u[8u + tok * 3u + 1u];
+                px = b3u.u[8u + tok * 3u + 2u];
+            }
+            uint r = pair % 3u;
+            uint p_eff = (r == 1u && pair < 33u) ? py : ((r == 2u && pair < 30u) ? px : pt);
+            float ang = float(p_eff) * pow(pc.f1, -2.0 * float(pair) / float(pc.a2));
+            float s = sin(ang), c = cos(ang);
+            float x0 = sm_rope[pair], x1 = sm_rope[pair + half_r];
+            qv = (t < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+        float qv1 = subgroupShuffleXor(qv, 1u);
+        if (t < hd && (t & 1u) == 0u) {
+            b2u.u[(tok * pc.a0 + h) * hd2 + (t >> 1u)] = packHalf2x16(vec2(qv, qv1));
+        }
+        return;
+    }
+
+    // 6: 256-expert counting sort + BN-tile builder + inverse slot map!
+    // Dispatch: (1, 1, 1).
+    // b0u=exp_ids [total_slots], b1u=sorted_slots [total_slots], b2u=inv_slots [total_slots], b3u=tile_table [1 + max_tiles*3].
+    // Push: a0=total_slots (N * k_exp), a1=n_expert(256), a2=BN(32).
+    if (op == PF_OP_MOE_SORT_TILES) {
+        uint total = pc.a0;
+        uint ne = pc.a1;
+        uint bn = pc.a2;
+        sm_hist[t] = 0u;
+        barrier();
+        for (uint s = t; s < total; s += 256u) {
+            uint e = b0u.u[s];
+            if (e < ne) { atomicAdd(sm_hist[e], 1u); }
+        }
+        barrier();
+        if (t == 0u) {
+            uint run = 0u;
+            uint n_tiles = 0u;
+            for (uint e = 0u; e < ne; ++e) {
+                uint cnt = sm_hist[e];
+                sm_off[e] = run;
+                sm_cur[e] = run;
+                uint rem = cnt;
+                uint pos = run;
+                while (rem > 0u) {
+                    uint c = min(rem, bn);
+                    uint tb = 1u + n_tiles * 3u;
+                    b3u.u[tb] = e;
+                    b3u.u[tb + 1u] = pos;
+                    b3u.u[tb + 2u] = c;
+                    n_tiles += 1u;
+                    pos += c;
+                    rem -= c;
+                }
+                run += cnt;
+            }
+            b3u.u[0] = n_tiles;
+        }
+        barrier();
+        for (uint s = t; s < total; s += 256u) {
+            uint e = b0u.u[s];
+            if (e < ne) {
+                uint dst = atomicAdd(sm_cur[e], 1u);
+                b1u.u[dst] = s;
+                b2u.u[pc.a3 + s] = dst;
+            }
+        }
+        return;
+    }
+
+    // 7: Shared-expert SwiGLU -> packed F16 `sh_mid_f16 [N, n_ff/2 u32]`.
+    // Dispatch: (ceil((n_ff/2) / 256), N, 1). b0=sh_gate, b1=sh_up, b2u=sh_mid_f16. Push: a0=n_ff.
+    if (op == PF_OP_SWIGLU_F16) {
+        uint p = gl_WorkGroupID.x * 256u + t;
+        uint n2 = pc.a0 >> 1u;
+        if (p >= n2) { return; }
+        uint tok = gl_WorkGroupID.y;
+        uint i = tok * pc.a0 + p * 2u;
+        float g0 = b0f.f[i], g1 = b0f.f[i + 1u];
+        float y0 = (g0 / (1.0 + exp(-g0))) * b1f.f[i];
+        float y1 = (g1 / (1.0 + exp(-g1))) * b1f.f[i + 1u];
+        b2u.u[tok * n2 + p] = packHalf2x16(vec2(y0, y1));
+        return;
+    }
+
+    // 8: Fused shared-expert sigmoid gate + gather-sum 8 linear FP16 `exp_down[inv_slots]` + HC scatter combine!
+    // Dispatch: (1, N, 1).
+    // b0u=exp_down_f16 [N*k_exp, n_embd/2 u32] (indexed by sorted_idx!),
+    // b1=sh_down [N, n_embd], b2=cur [N, n_embd], b3=shexp_gate_w [n_embd],
+    // b4=inject_w [N, hc] (at offset 0) | inv_slots [N*k_exp u32] -> wait: pass inv_slots via b4u?
+    // Clean 6 bindings:
+    //   b0u = exp_down_f16 [N*k_exp, n_embd/2 u32]
+    //   b1f = sh_down      [N, n_embd]
+    //   b2f = cur          [N, n_embd]
+    //   b3f = shexp_gate_w [n_embd]
+    //   b4u = inv_slots    [N*k_exp u32] (and inject_w packed? No: b4f = inject_w OR read cur from b2 & pack inv_slots in b4u?
+    //   Wait: we have 6 bindings b0..b5, and we need 7 arrays (`exp_down`, `sh_down`, `cur`, `shexp_gate_w`, `inv_slots`, `inject_w`, `res_hc`)!
+    //   SUPER CLEAN SOLUTION: `sh_down` is `[N, n_embd]` F32, `shexp_gate_w` is `[n_embd]` F32 -> pass `inject_w` appended right after `sh_down`?
+    //   NO, even cleaner: pre-multiply `sh_down` or compute `sh_g` in `b1`? No, just pack `inv_slots` (which is only 4096 u32s = 16 KB!)
+    //   at the tail of `inject_w` buffer (`b4f[0..N*hc]` = inject_w, `b4u[a3 .. a3 + N*k_exp]` = inv_slots) — ONE buffer, 6 bindings, ZERO extra pass!)
+    // Push: a0=n_embd(2048), a1=k_exp(8), a2=hc(4), a3=inv_slots_off_u32.
+    if (op == PF_OP_MOE_SHEXP_COMBINE) {
+        uint tok = gl_WorkGroupID.y;
+        uint n = pc.a0;
+        uint k_exp = pc.a1;
+        uint hc = pc.a2;
+        uint cbase = tok * n;
+        float gdot = 0.0;
+        for (uint i = t; i < n; i += 256u) {
+            gdot += b2f.f[cbase + i] * b3f.f[i];
+        }
+        gdot = warp_sum(gdot);
+        if (lane == 0u) { sm0[warp] = gdot; }
+        barrier();
+        float sh_g = 1.0 / (1.0 + exp(-(sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7])));
+
+        float iw0 = b4f.f[tok * hc + 0u];
+        float iw1 = (hc > 1u) ? b4f.f[tok * hc + 1u] : 0.0;
+        float iw2 = (hc > 2u) ? b4f.f[tok * hc + 2u] : 0.0;
+        float iw3 = (hc > 3u) ? b4f.f[tok * hc + 3u] : 0.0;
+
+        uint inv_base = pc.a3 + tok * k_exp;
+        uint s0 = b4u.u[inv_base + 0u];
+        uint s1 = b4u.u[inv_base + 1u];
+        uint s2 = b4u.u[inv_base + 2u];
+        uint s3 = b4u.u[inv_base + 3u];
+        uint s4 = b4u.u[inv_base + 4u];
+        uint s5 = b4u.u[inv_base + 5u];
+        uint s6 = b4u.u[inv_base + 6u];
+        uint s7 = b4u.u[inv_base + 7u];
+
+        uint n2 = n >> 1u;
+        uint rbase = tok * hc * n;
+        if (pc.a4 == 0u) {
+            for (uint p = t; p < n2; p += 256u) {
+                vec2 acc = vec2(b1f.f[cbase + p * 2u], b1f.f[cbase + p * 2u + 1u]) * sh_g;
+                acc += unpackHalf2x16(b0u.u[s0 * n2 + p]);
+                acc += unpackHalf2x16(b0u.u[s1 * n2 + p]);
+                acc += unpackHalf2x16(b0u.u[s2 * n2 + p]);
+                acc += unpackHalf2x16(b0u.u[s3 * n2 + p]);
+                acc += unpackHalf2x16(b0u.u[s4 * n2 + p]);
+                acc += unpackHalf2x16(b0u.u[s5 * n2 + p]);
+                acc += unpackHalf2x16(b0u.u[s6 * n2 + p]);
+                acc += unpackHalf2x16(b0u.u[s7 * n2 + p]);
+                uint i0 = rbase + p * 2u;
+                b5f.f[i0] += acc.x * iw0; b5f.f[i0 + 1u] += acc.y * iw0;
+                if (hc > 1u) { b5f.f[i0 + n]      += acc.x * iw1; b5f.f[i0 + n + 1u]      += acc.y * iw1; }
+                if (hc > 2u) { b5f.f[i0 + 2u * n] += acc.x * iw2; b5f.f[i0 + 2u * n + 1u] += acc.y * iw2; }
+                if (hc > 3u) { b5f.f[i0 + 3u * n] += acc.x * iw3; b5f.f[i0 + 3u * n + 1u] += acc.y * iw3; }
+            }
+            return;
+        }
+        // Fused next-layer HC_NORM_F16: compute updated res_hc[0..hc] + per-stream RMS + write xn_f16 (b7u)!
+        float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0, ss3 = 0.0;
+        for (uint p = t; p < n2; p += 256u) {
+            vec2 acc = vec2(b1f.f[cbase + p * 2u], b1f.f[cbase + p * 2u + 1u]) * sh_g;
+            acc += unpackHalf2x16(b0u.u[s0 * n2 + p]);
+            acc += unpackHalf2x16(b0u.u[s1 * n2 + p]);
+            acc += unpackHalf2x16(b0u.u[s2 * n2 + p]);
+            acc += unpackHalf2x16(b0u.u[s3 * n2 + p]);
+            acc += unpackHalf2x16(b0u.u[s4 * n2 + p]);
+            acc += unpackHalf2x16(b0u.u[s5 * n2 + p]);
+            acc += unpackHalf2x16(b0u.u[s6 * n2 + p]);
+            acc += unpackHalf2x16(b0u.u[s7 * n2 + p]);
+            uint i0 = rbase + p * 2u;
+            vec2 v0 = vec2(b5f.f[i0], b5f.f[i0 + 1u]) + acc * iw0;
+            b5f.f[i0] = v0.x; b5f.f[i0 + 1u] = v0.y; ss0 += dot(v0, v0);
+            if (hc > 1u) { vec2 v1 = vec2(b5f.f[i0 + n],      b5f.f[i0 + n + 1u])      + acc * iw1; b5f.f[i0 + n]      = v1.x; b5f.f[i0 + n + 1u]      = v1.y; ss1 += dot(v1, v1); }
+            if (hc > 2u) { vec2 v2 = vec2(b5f.f[i0 + 2u * n], b5f.f[i0 + 2u * n + 1u]) + acc * iw2; b5f.f[i0 + 2u * n] = v2.x; b5f.f[i0 + 2u * n + 1u] = v2.y; ss2 += dot(v2, v2); }
+            if (hc > 3u) { vec2 v3 = vec2(b5f.f[i0 + 3u * n], b5f.f[i0 + 3u * n + 1u]) + acc * iw3; b5f.f[i0 + 3u * n] = v3.x; b5f.f[i0 + 3u * n + 1u] = v3.y; ss3 += dot(v3, v3); }
+        }
+        ss0 = warp_sum(ss0); ss1 = warp_sum(ss1); ss2 = warp_sum(ss2); ss3 = warp_sum(ss3);
+        if (lane == 0u) { sm0[warp] = ss0; sm1[warp] = ss1; sm2[warp] = ss2; sm3[warp] = ss3; }
+        barrier();
+        float inv_n = 1.0 / float(n);
+        float sc0 = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) * inv_n + pc.f0);
+        float sc1 = inversesqrt((sm1[0]+sm1[1]+sm1[2]+sm1[3]+sm1[4]+sm1[5]+sm1[6]+sm1[7]) * inv_n + pc.f0);
+        float sc2 = inversesqrt((sm2[0]+sm2[1]+sm2[2]+sm2[3]+sm2[4]+sm2[5]+sm2[6]+sm2[7]) * inv_n + pc.f0);
+        float sc3 = inversesqrt((sm3[0]+sm3[1]+sm3[2]+sm3[3]+sm3[4]+sm3[5]+sm3[6]+sm3[7]) * inv_n + pc.f0);
+        uint obase = tok * hc * n2;
+        for (uint p = t; p < n2; p += 256u) {
+            uint i0 = rbase + p * 2u;
+            uint w0 = p * 2u;
+            b7u.u[obase + p] = packHalf2x16(vec2(b5f.f[i0], b5f.f[i0 + 1u]) * sc0 * vec2(b6f.f[w0], b6f.f[w0 + 1u]));
+            if (hc > 1u) { b7u.u[obase + n2 + p]      = packHalf2x16(vec2(b5f.f[i0 + n],      b5f.f[i0 + n + 1u])      * sc1 * vec2(b6f.f[n + w0],      b6f.f[n + w0 + 1u])); }
+            if (hc > 2u) { b7u.u[obase + 2u * n2 + p] = packHalf2x16(vec2(b5f.f[i0 + 2u * n], b5f.f[i0 + 2u * n + 1u]) * sc2 * vec2(b6f.f[2u * n + w0], b6f.f[2u * n + w0 + 1u])); }
+            if (hc > 3u) { b7u.u[obase + 3u * n2 + p] = packHalf2x16(vec2(b5f.f[i0 + 3u * n], b5f.f[i0 + 3u * n + 1u]) * sc3 * vec2(b6f.f[3u * n + w0], b6f.f[3u * n + w0 + 1u])); }
+        }
+        return;
+    }
+
+    // 9: Copy last token's res_hc (or any token index `a1`) from `pf_res_hc [N, hc_dim]` -> `dst [hc_dim]`.
+    // Dispatch: (hc_dim / 256, 1, 1). b0=src, b1=dst. Push: a0=hc_dim, a1=tok_idx.
+    if (op == PF_OP_COPY_LAST_RES) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < pc.a0) {
+            b1f.f[i] = b0f.f[pc.a1 * pc.a0 + i];
+        }
+        return;
+    }
+
+    // 10: Pack F32 [N, K] -> packed F16 [N, K/2 u32] (for PLE emb -> ple_key/val).
+    // Dispatch: (ceil(total_pairs / 256), 1, 1). b0=src_f32, b1u=dst_f16. Push: a0=total_pairs.
+    if (op == PF_OP_F32_TO_F16) {
+        uint p = gl_GlobalInvocationID.x;
+        if (p < pc.a0) {
+            b1u.u[p] = packHalf2x16(vec2(b0f.f[p * 2u], b0f.f[p * 2u + 1u]));
+        }
+        return;
+    }
+
+    // 11: Batched MTP prep: for each (tok, s in 0..hc), pairs tok_emb[tok] with
+    //     h_in = (tok == 0) ? prev_h : pf_res_hc[tok - 1], RMSNorms both, writes packed F16 [N*hc, 2*n_embd].
+    // Dispatch: (hc, N, 1).
+    // b0=pf_tok_emb [N, n], b1=pf_res_hc [N, hc*n], b2=prev_h [hc*n], b3=enorm_hnorm [n + hc*n], b4u=eh_f16 [N*hc, n u32].
+    // Push: a0=n_embd, a1=hc, f0=eps.
+    if (op == PF_OP_MTP_PREP_F16) {
+        uint s = gl_WorkGroupID.x;
+        uint tok = gl_WorkGroupID.y;
+        uint n = pc.a0;
+        uint hc = pc.a1;
+        uint ebase = tok * n;
+        uint sbase = s * n;
+        uint hbase = (tok > 0u) ? (((tok - 1u) * hc + s) * n) : sbase;
+        float sse = 0.0, ssh = 0.0;
+        for (uint i = t; i < n; i += 256u) {
+            float ev = b0f.f[ebase + i];
+            float hv = (tok > 0u) ? b1f.f[hbase + i] : b2f.f[hbase + i];
+            sse += ev * ev;
+            ssh += hv * hv;
+        }
+        sse = warp_sum(sse);
+        ssh = warp_sum(ssh);
+        if (lane == 0u) { sm0[warp] = sse; sm1[warp] = ssh; }
+        barrier();
+        float sce = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(n) + pc.f0);
+        float sch = inversesqrt((sm1[0]+sm1[1]+sm1[2]+sm1[3]+sm1[4]+sm1[5]+sm1[6]+sm1[7]) / float(n) + pc.f0);
+        uint n2 = n >> 1u;
+        uint obase = (tok * hc + s) * n; // 2*n f16s = n u32s
+        for (uint p = t; p < n2; p += 256u) {
+            uint i = p * 2u;
+            float e0 = b0f.f[ebase + i]      * sce * b3f.f[i];
+            float e1 = b0f.f[ebase + i + 1u] * sce * b3f.f[i + 1u];
+            float h0 = ((tok > 0u) ? b1f.f[hbase + i]      : b2f.f[hbase + i])      * sch * b3f.f[n + sbase + i];
+            float h1 = ((tok > 0u) ? b1f.f[hbase + i + 1u] : b2f.f[hbase + i + 1u]) * sch * b3f.f[n + sbase + i + 1u];
+            b4u.u[obase + p]      = packHalf2x16(vec2(e0, e1));
+            b4u.u[obase + n2 + p] = packHalf2x16(vec2(h0, h1));
+        }
+        return;
+    }
+}

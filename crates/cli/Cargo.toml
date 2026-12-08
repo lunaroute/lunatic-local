@@ -21,6 +21,16 @@ name = "perf_inkling"
 path = "src/bin/perf_inkling.rs"
 
 [[bin]]
+name = "perf_qwen4"
+path = "src/bin/perf_qwen4.rs"
+required-features = ["vulkan"]
+
+[[bin]]
+name = "perf_flint"
+path = "src/bin/perf_flint.rs"
+required-features = ["vulkan"]
+
+[[bin]]
 name = "cpu_gemv"
 path = "src/bin/cpu_gemv.rs"
 required-features = ["vulkan"]

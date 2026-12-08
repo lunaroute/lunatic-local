@@ -5,7 +5,7 @@ edition = "2021"
 
 [features]
 default = ["vulkan"]
-vulkan = ["dep:vk", "dep:kernels"]
+vulkan = ["dep:vk", "dep:kernels", "dep:image"]
 
 [dependencies]
 gguf = { path = "../gguf" }
@@ -15,6 +15,8 @@ sidecar = { path = "../sidecar" }
 vk = { path = "../vk", optional = true }
 anyhow = "1"
 half.workspace = true
+image = { workspace = true, optional = true }
+libc.workspace = true
 bytemuck = "1"
 
 [dev-dependencies]

@@ -7,13 +7,23 @@ pub mod cpu_lane;
 pub mod dspark;
 #[cfg(feature = "vulkan")]
 pub mod dspark_gpu;
+pub mod flint;
+#[cfg(feature = "vulkan")]
+pub mod flint_gpu;
 pub mod forward;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod inkling;
 #[cfg(feature = "vulkan")]
 pub mod inkling_gpu;
+pub mod qwen4;
+#[cfg(feature = "vulkan")]
+pub mod qwen4_gpu;
+#[cfg(feature = "vulkan")]
+mod qwen4_prefill;
 pub mod sample;
+#[cfg(feature = "vulkan")]
+pub mod vision;
 
 pub use blocks::{validate, BlockKind, Inventory};
 pub use config::Config;

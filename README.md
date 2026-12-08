@@ -49,11 +49,21 @@ kernels, native speculative decoding, and zero-bloat serving.
     [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md)).
   - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
     up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
-- **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/models`
-  and Anthropic `/v1/messages` with SSE streaming (`stream_options.include_usage`),
+- **Vulkan XMX Vision (`mmproj`) across 3 multimodal models (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `Qwen3.8-27B`):**
+  Hardware Intel Xe2/Xe3 `8×16×16` XMX Cooperative Matrix ViT encoder (`vit_fa_xmx.comp` bidirectional
+  FlashAttention-2 + `vit_ops.comp` + `qwen4_mm.comp`, `76–222 ms` per image on Arc B390) supporting
+  both `qwen3vl` (3D interleaved M-RoPE + `ple_image_token_id`) and `inkling2v` (CLS + LayerScale +
+  2D RoPE + `token_embd_norm` bypass). Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf`
+  (or override via `--mmproj <path>` / `--no-mmproj`) and powers image inputs across `/v1/chat/completions`,
+  `/v1/messages`, `/v1/decisions` (`input_image`), and `/v1/systemone` (`assets`, `images[]`, and
+  bounding-box `box` questions).
+- **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/decisions`,
+  `/v1/models`, TypeSafe Jev `/v1/systemone` (JSON + `multipart/form-data`, calibrated single-pass
+  logit scoring reusing the loaded model with shared-state prefix caching), and Anthropic `/v1/messages`
+  with SSE streaming (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
   (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
-  detection (`qwen4`, `inkling2_loop`, `qwen35`).
+  detection (`qwen4`/`qwen4exp`, `inkling2_loop`, `flint`, `qwen35`).
 - **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
   fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
 
@@ -106,20 +116,91 @@ CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bi
 # Vulkan multi-slot continuous batching (up to 53 concurrent GPU KV slots on 36+ GiB UMA APUs)
 ./target/release/lunatic-local serve models/Inkling-2-Mini-UD-IQ4_XS.gguf \
   --no-draft --slots 48 --port 8080 --ctx 2048
+
+# Qwen4-35B-A3B (Intel Arc B390 with raised GTT, e.g. ttm.pages_limit=5997757):
+# automatically loads sibling shard-2 PLE table via lazy parallel pread (zero 11.5 GB mmap!) + native MTP + multi-turn prefix cache
+./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --port 8080 --ctx 32768
+
+# Qwen4-35B-A3B @ 128K context on 32 GB UMA (auto-enables Q8_0 KV -> fits in 21.14 GiB GPU!)
+./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --port 8080 --ctx 131072
+
+# RecursiveSI Flint v1.1 (39.8B / 2.5B active NVFP4 MoE, 35 SWA-513 + 14 Global NoPE + learned attn_sinks):
+# Q8_0 KV default fits up to 128K context (--ctx 131072) on 32 GB UMA with XMX CoopMat prefill & multi-turn prefix cache
+./target/release/lunatic-local serve models/Flint-v1.1-NVFP4/Flint-v1.1-NVFP4.gguf \
+  --port 8080 --ctx 32768
 ```
 
 ### Query the server
 
+#### Chat & Vision (`/v1/chat/completions`, `/v1/messages`)
+
+When a vision-capable model (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `Qwen3.8-27B`) is served alongside a
+sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` (or explicit `--mmproj <path>`), `GET /v1/models`
+and `GET /health` report `"vision": true`, and inline PNG/JPEG/WebP images work across both regular
+chat and decision endpoints:
+
 ```bash
-# OpenAI-compatible /v1/chat/completions
+# OpenAI-compatible /v1/chat/completions (text)
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"local","messages":[{"role":"user","content":"Write a one-line Python factorial function."}],"max_tokens":128,"temperature":0.0}'
 
-# Anthropic-compatible /v1/messages (streaming SSE)
+# OpenAI-compatible /v1/chat/completions (image + text, streaming SSE or JSON)
+IMG_B64=$(base64 -w0 llama.cpp/tools/mtmd/test-1.jpeg)
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,$IMG_B64\"}},{\"type\":\"text\",\"text\":\"Describe this image in one sentence.\"}]}],\"max_tokens\":96,\"temperature\":0.0}"
+
+# Anthropic-compatible /v1/messages (streaming SSE; also accepts base64 image content blocks)
 curl -sN http://127.0.0.1:8080/v1/messages \
   -H 'Content-Type: application/json' \
   -d '{"model":"local","messages":[{"role":"user","content":"Explain TLS handshakes briefly."}],"max_tokens":128,"temperature":0.0,"stream":true}'
+```
+
+#### Decision Model Endpoints (`/v1/decisions`, `/v1/systemone`)
+
+`lunatic-local serve` exposes two calibrated single-pass decision surfaces that reuse the
+already-loaded model (0 extra weight VRAM, shared-state KV prefix caching across questions on Qwen4
+and Flint). **When the loaded model has vision (`"vision": true`), both endpoints automatically run
+decisions directly on images** (inline base64 PNG/JPEG/WebP or `multipart/form-data`); text-only
+models (e.g., Flint v1.1 or `--no-mmproj`) return `422` for image/`box` inputs while serving text
+decisions normally.
+
+- **OpenAI Decisions (`POST /v1/decisions`, alias `/decisions`):**
+  Supports `predicate` (calibrated probability), `choice` (multi-class winner, confidence, per-option
+  probabilities), and `score` (expected ordinal score + distribution). Pass text, JSON (`input_json`),
+  message arrays, or inline `input_image` data URLs when vision is loaded.
+- **TypeSafe Jev / System One (`POST /v1/systemone`, alias `/systemone`):**
+  Supports `noul` (boolean probability), `choice`, `score`, and (when vision is loaded) **`box`**
+  (normalized `[0.0, 1.0]` `{top, left, bottom, right}` bounding-box grounding). Accepts JSON or
+  `multipart/form-data` with `assets` (requires header `TypeSafe-Danger-Zone-Images: true`) or the
+  `images[]` data-URL array, and returns `x-typesafe-request-id` and `Server-Timing`.
+
+```bash
+# OpenAI Decisions /v1/decisions (text)
+curl -s http://127.0.0.1:8080/v1/decisions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local","input":"I was charged twice for my order.","questions":[{"type":"predicate","name":"billing","instructions":"Is this a billing issue?"},{"type":"choice","name":"dept","instructions":"Route ticket","choices":[{"value":"billing","description":"Payments/refunds"},{"value":"tech","description":"Bugs"}]},{"type":"score","name":"urgency","instructions":"Urgency","levels":[{"label":"low"},{"label":"medium"},{"label":"high"}]}]}'
+
+# OpenAI Decisions /v1/decisions (vision — runs automatically when mmproj is loaded)
+IMG_B64=$(base64 -w0 llama.cpp/tools/mtmd/test-1.jpeg)
+curl -s http://127.0.0.1:8080/v1/decisions \
+  -H 'Content-Type: application/json' \
+  -d "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,$IMG_B64\"},{\"type\":\"input_text\",\"text\":\"Inspect this image.\"}]}],\"questions\":[{\"type\":\"predicate\",\"name\":\"mentions_moon\",\"instructions\":\"Does the headline mention the moon?\"},{\"type\":\"choice\",\"name\":\"paper\",\"instructions\":\"Which newspaper?\",\"choices\":[{\"value\":\"The New York Times\"},{\"value\":\"USA Today\"}]}]}"
+
+# TypeSafe Jev / System One /v1/systemone (text)
+curl -s http://127.0.0.1:8080/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"jev-latest","state":{"message":"Minor typo in tooltip, no rush"},"questions":{"is_billing":{"type":"noul","instructions":"About billing?"},"dept":{"type":"choice","criteria":{"billing":"Payments","engineering":"UI bugs"}},"urgency":{"type":"score","criteria":["Low","Medium","High"]}}}'
+
+# TypeSafe Jev / System One /v1/systemone (vision: noul + choice + bounding box)
+IMG_B64=$(base64 -w0 llama.cpp/tools/mtmd/test-1.jpeg)
+curl -s http://127.0.0.1:8080/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -H 'TypeSafe-Danger-Zone-Images: true' \
+  -d "{\"state\":\"Inspect photo1.\",\"assets\":{\"photo1\":{\"data_base64\":\"$IMG_B64\"}},\"questions\":{\"is_newspaper\":{\"type\":\"noul\",\"instructions\":\"Is this a newspaper front page?\"},\"topic\":{\"type\":\"choice\",\"instructions\":\"Historic event?\",\"criteria\":{\"moon_landing\":\"Apollo 11 moon landing\",\"world_cup\":\"FIFA World Cup\"}},\"astronaut_box\":{\"type\":\"box\",\"instructions\":\"the photograph of the astronaut on the moon\"}}}"
 ```
 
 ### CLI commands
@@ -128,7 +209,7 @@ curl -sN http://127.0.0.1:8080/v1/messages \
 lunatic-local sidecar build <model.gguf> [--align N]
 lunatic-local info <model.gguf> [--ctx N] [--slots N]
 lunatic-local bench <model.gguf> [--iters N]
-lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
+lunatic-local serve <model.gguf | ckpt_dir> [--mmproj <mmproj.gguf>] [--no-mmproj] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
 ```
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
@@ -276,6 +357,34 @@ Measured on Core Ultra X7 358H / Arc B390 iGPU (30 GiB unified RAM, ~15.4 GiB GT
 102 GB/s measured streaming ceiling, Mesa 26.2.5, kernel 7.2.15) against clean upstream
 `llama.cpp` Vulkan baselines (`-ngl 99 -fa 1`).
 
+### Qwen4-35B-A3B (`UD-IQ4_XS`, 35B MoE + 20.5B SSD PLE + 2B MTP, `qwen4exp`, 2.65 GB active/tok)
+
+Measured on the same Core Ultra X7 358H / Arc B390 (`ttm.pages_limit=5997757` -> 23.16 GiB Vulkan heap,
+35W PL1 laptop) on `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` (`19.74 GiB` GPU @ `ctx=4096`, `21.14 GiB` @ `ctx=131072`
+with auto `Q8_0` KV, `11.52 GB` Engram streamed via parallel `POSIX_FADV_RANDOM` `pread` behind a 512 MiB host cache
+with active-only NVMe PS0 keepalive) against clean upstream `llama.cpp` `e339c7d` Vulkan
+(`-ngl 99 -fa 1 -lm mmap -lzm on -ot per_layer_token_embd=CPU`):
+
+| Engine / mode | `pp512` (t/s) | `pp2048` (t/s) | `16K / 32K / 64K / 125K` `pp` | `tg128` wall (t/s) | Notes |
+|---|---:|---:|---:|---:|---|
+| **`lunatic-local` + MTP (`n_draft=1`, `M=2`, default)** | **982.6** *(995.8 GPU)* | **1,314.5** *(1,352.7–1,408.7 GPU)* | **1,191 *(1,277/2K)* / 1,205 / 1,103 / 1,034–1,094** | **45.88–47.89** *(45–48 @ 16K–32K, **42.4–43.6 @ 125K**)* | **128K ctx (`ctx=131072`) fits in 21.14 GiB** on 32 GB laptop (`Q8_0` KV + 11 MiB `idx_raw` ring); Split-K=8 GQA-8 XMX decode (**`0.82 ms`/10L @ 32K**, 20× faster); 4-query union 2-way K-split Sparse XMX FA2 + zero-skip radix top-512; F16 GDN `qkvz`/`qkv_silu`; fused decode `HC_COMBINE_NORM_Q` & `ROUTER_TOP8+DEDUP` (1,182 steps/tok); GPU-resident multi-turn prefix cache (**`182–188 ms` TTFT @ 16K–125K**, 99.9–100% hit); draft-only `Q4_K` 98K LM head; fused 2-submit `sync+draft`; NVMe PS0 keepalive |
+| **`lunatic-local` plain (`M=1`, `--no-draft`)** | **984.1** *(1,000.7 GPU)* | **1,328.4** *(1,365.7–1,408.7 GPU)* | **1,200+ / 1,205+ / 1,105+ / 1,095+** | **30.76** *(31.56 GPU)* | **2.1× `pp2048`**, **3.8× `32K`**, **8.3× `128K`** vs stock `llama.cpp`; `PF_CHUNK=2048`, `BM=128/BN=64` MoE CoopMat, fused `COMBINE_NORM`, in-reg GDN Q/K norm, compute-only barriers |
+| `llama.cpp` `e339c7d` Vulkan + MTP (`--spec-draft-n-max 1`) | 66.0 *(short chat)* | — | — | 30.18 | best stock `llama.cpp` MTP setting (`58/68` acc) |
+| `llama.cpp` `e339c7d` Vulkan plain (`llama-bench` / `llama-server`) | 706.28 | 652.11 | — / 316 / — / 132 | 21.67 / 22.04 | same 35W Arc B390 laptop, same `UD-IQ4_XS` file (`32K`/`128K` from 64 GB B390 `Strata#8448`) |
+
+### RecursiveSI Flint v1.1 (`Flint-v1.1-NVFP4.gguf`, 39.8B / ~2.5B active MoE, `flint`, 1.45 GB active/tok)
+
+49 layers (2 dense lead + 47 MoE: 256 routed experts, top-6 sigmoid sum-norm + shared expert; 35 SWA-513 RoPE + 14 Global NoPE with learned `attn_sinks`, GQA-8 `32Q/4KV × 128`), `Q8_0` KV cache (`14.9 KiB/tok` global -> fits up to `ctx = 131,072` on 32 GB UMA).
+
+| Engine / mode | `pp512` (t/s) | `pp2048` (t/s) | `pp` @ `16K / 32K / 64K` (t/s) | `tg` @ `short / 2K / 16K / 32K / 64K` (t/s) | Notes |
+|---|---:|---:|---:|---:|---|
+| **`lunatic-local` Vulkan + XMX CoopMat (`kv=q8_0`)** | **1,132.4** | **1,827.8** *(2,173.7 GPU)* | **1,111.2 / 611.3 / 309.4** | **50.1–53.8 / 47.4–50.5 / 38.6 / 32.4 / 24.0** | **1.78× `pp512`**, **3.05× `pp2048`**, **6.46× `16K` prefill**, **+34%–+65% decode** vs `llama.cpp` Vulkan; `uvec2`+`ivec4` SWAR/`pair_tab` NVFP4 dp4a (`99.4 GB/s` peak on LM head), hardware `F16_ACC` NVFP4 XMX dense GEMM, BF16-intermediate FP32-acc NVFP4 grouped MoE XMX, 4-way K-split `SK=8` GQA-8 XMX attention + collision-free SWA-513 ring, GPU-resident prefix cache (**`121 ms` @ 2K [11×]**, **`156 ms` @ 16K [94×]** TTFT); `ctx=131,072` loads cleanly in 9.6s |
+| `llama.cpp` `e339c7d` Vulkan (`-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`) | 635.42 | 599.87 | 172.10 / *timeout >300s* / — | 36.7–37.4 / 33.7 / 23.4 / — / — | same 35W Arc B390 laptop, same `ggml-org/Flint-v1.1-GGUF` file |
+| `llama.cpp` on Intel Arc Pro B390 (X7 368H, 61 GB, `Q4_K_M`, `llm-bench.io`) | 260–289 *(chat)* | — | — | 22.5–37.0 *(median 29.8)* | highest published Arc Pro B390 result on `llm-bench.io` (`64K` ctx) |
+| ArifiLabs `llama.cpp` v1.2.2 Vulkan (Radeon 890M, 96 GB DDR5-5600, `NVFP4`) | — | 708.8 *(793.5 `Q4_K_M`)* | — / 404.0 *(36K)* / — | 39.4–40.9 / — / — / 21.3 *(36K)* / — | fastest published tuned Vulkan iGPU fork (`ArifiLabs/llama.cpp`) |
+| *Discrete Arc Pro B60 (456 GB/s, `llama.cpp b12017 SYCL`, `Q4_K_M`)* | — | — | *942 (12K)* | *67.8* | *4.5× memory bandwidth reference (`srmiles/local-llm-benchmarks`)* |
+| *Apple M1 Max 64 GB (400 GB/s, `llama.cpp b12588 Metal`, `Q4_K_M`)* | — | — | *397 (43K)* | *54.9* | *4× memory bandwidth reference (`local-ai-registry #557`)* |
+
 ### Inkling 2 Mini (`UD-IQ4_XS`, 26.1B MoE, `inkling2_loop`, 3.77 GB active/tok)
 
 | Engine / mode | `pp512` (t/s) | `tg128` (t/s) | ms/tok (`tg`) | Notes |
@@ -297,12 +406,64 @@ Measured on Core Ultra X7 358H / Arc B390 iGPU (30 GiB unified RAM, ~15.4 GiB GT
 | `llama.cpp` `b94959a` Vulkan + MTP (`n_max=3`) | 9.56 | baseline |
 | `llama.cpp` `b94959a` Vulkan plain (`-ngl 99 -fa 1`) | 5.88 | baseline |
 
+### Decision Endpoints (`/v1/decisions` + `/v1/systemone`) Across All 4 Architectures (Arc B390)
+
+Single-pass calibrated logit scoring reusing the already-loaded model (0 extra weight GiB; shared-state
+KV prefix cache reused across text questions on Qwen4 and Flint; when a vision `mmproj` encoder is
+loaded, both endpoints also evaluate inline images and System One `box` grounding directly):
+
+| Model (`arch`) | `/v1/decisions` (3 Qs) | `/v1/systemone` (3 Qs) | Prefix Cache Hit | Urgent Billing (`p`, `choice`, `score`) | Calm Bug (`noul`, `choice`, `score`) |
+|---|---:|---:|---:|---|---|
+| **Qwen4-35B-A3B** (`qwen4exp`) | **779 ms** *(260 ms/q)* | **776 ms** *(259 ms/q)* | **63–65%** | `0.9997`, `billing` (0.998), `2.00/2` | `0.0004`, `engineering` (0.999), `0.00/2` |
+| **Flint v1.1** (`flint`) | **922–1,048 ms** *(307 ms/q)* | **911–996 ms** *(304 ms/q)* | **63–66%** | `0.9989`, `billing` (0.998), `1.99/2` | `0.0083`, `engineering` (0.996), `0.17/2` |
+| **Inkling-2-Mini** (`inkling2_loop`) | **1,954 ms** *(651 ms/q)* | **1,883 ms** *(628 ms/q)* | — | `1.0000`, `billing` (1.000), `2.00/2` | `0.0000`, `engineering` (1.000), `0.00/2` |
+| **Qwen3.8-27B** (`qwen35`) | **27.55 s** *(dense 27B)* | **26.29 s** *(dense 27B)* | — | `0.9980`, `billing` (0.999), `2.00/2` | `0.0000`, `engineering` (0.999), `0.00/2` |
+
+### Vulkan XMX Vision (`mmproj`) on Intel Arc B390
+
+Sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` projectors load automatically on Vulkan (override
+with `--mmproj <path>` or disable with `--no-mmproj`) with zero `.qsc` sidecar needed. All 3 vision
+architectures use hardware `8×16×16` XMX Cooperative Matrix patch embedding, projections, and
+bidirectional FlashAttention-2 (`vit_fa_xmx.comp`, `10–16×` faster than scalar attention):
+
+| Model (`mmproj-F16.gguf`) | ViT Arch | Vision Tokens (`640×488` JPEG) | XMX ViT Encode | Live `/v1/decisions` (2 Qs + image) | Live `/v1/systemone` (`noul` + `choice` + `box`) |
+|---|---|---:|---:|---:|---|
+| **Inkling-2-Mini** | `inkling2v` (23L) | 208 × 2304 | **76.0 ms** | **2.17 s** (`1.0`, `The New York Times`) | **4.89 s** (`noul=1.0`, `moon_landing`, `box=[0.556..0.934]`) |
+| **Qwen4-35B-A3B** | `qwen3vl` (27L) | 300 × 2048 | **214.2 ms** | **2.19 s** (`0.982`, `The New York Times`) | **4.21 s** (`noul=0.999`, `moon_landing`, `box=[0.520..0.826]`) |
+| **Qwen3.8-27B** | `qwen3vl` (27L) | 300 × 5120 | **221.9 ms** | 50.37 s (`0.997`, `The New York Times`) | 62.55 s (`noul=0.997`, `box=[0.475..0.950]`) |
+| **Flint v1.1** *(text-only)* | — | — | — | `422` (`vision: false`) | `422` on image/`box`; text-only `200` |
+
 ## Accuracy Validation
 
 Validated against clean upstream `llama.cpp` (`779b413` / `b94959a`) and CPU F32 reference oracles:
 
-- **Short greedy fixtures:** 24/24 bit-identical tokens on Inkling 2 Mini (both plain and DSpark)
-  and 24/24 bit-identical tokens on Qwen3.8-27B.
+- **Vision (`mmproj`) kernels & live multimodal E2E across all 3 vision models:**
+  `vit_ops` & `vit_fa_xmx` GPU-vs-CPU FP64 parity (`max_abs = 0.00012–0.00049` across Qwen3VL `d_head=72`,
+  Inkling2v `d_head=64`, LayerScale+LN, 2×2 patch merge, and non-multiple `N=77`); live HTTP E2E on
+  `llama.cpp/tools/mtmd/test-1.jpeg` verified across `/v1/chat/completions` (SSE + non-streaming),
+  `/v1/messages`, `/v1/decisions`, and `/v1/systemone` (including `box` coordinate grounding) on
+  Qwen4-35B-A3B, Inkling-2-Mini, and Qwen3.8-27B, plus `422` rejection on text-only Flint v1.1.
+
+- **Decision endpoints (`/v1/decisions` + `/v1/systemone`) across all 4 Vulkan architectures:**
+  Live HTTP E2E verified on Intel Arc B390 for Qwen4-35B-A3B (`776 ms`/3 Qs, `63–65%` shared-state
+  prefix cache hit), Flint v1.1 (`911 ms`/3 Qs, `63–66%` hit), Inkling-2-Mini (`1,883 ms`/3 Qs),
+  and Qwen3.8-27B (`26.3 s`/3 Qs) — calibrated `predicate`/`noul`, `choice`, and `score` outputs,
+  plus `multipart/form-data` PNG validation (`400` without `TypeSafe-Danger-Zone-Images: true`,
+  `422` when no `mmproj` vision encoder is loaded) and clean post-decision chat completions.
+- **Short greedy fixtures:** 32/32 bit-identical tokens on RecursiveSI Flint v1.1 (`Flint-v1.1-NVFP4.gguf`
+  on both short `pp9` and `pp77` XMX prefill + decode vs `llama.cpp` `e339c7d` Vulkan `-ctk q8_0 -ctv q8_0`),
+  24/24 bit-identical tokens on Qwen4-35B-A3B (plain & MTP vs `llama.cpp`
+  `e339c7d`, 16/16 `pp64` XMX prefill vs serial `M=1`, 128/128 bit-identical plain-vs-MTP parity, and
+  exact 25/64 `39.06%` top-1 match on `README.md`), 24/24 bit-identical tokens on Inkling 2 Mini (both
+  plain and DSpark), and 24/24 bit-identical tokens on Qwen3.8-27B.
+- **Flint long-context NIAH & prefix-cache parity (`4K` / `16K` / `32K` / `64K`):** 100% verbatim
+  passphrase recall (`AMBER-QUARTZ-94812`) across 35 SWA-513 RoPE + 14 Global NoPE layers with learned
+  `attn_sinks` and `Q8_0` KV up to `61K` tokens, plus 16/16 bit-identical multi-turn prefix-cache
+  parity (`121 ms` @ 2K, `156 ms` @ 16K TTFT) and live `/v1/chat/completions` multi-turn serving.
+- **Qwen4 long-context Needle-in-a-Haystack & prefix-cache parity (`4K` / `16K` / `32K` / `64K` / `125K`):**
+  100% verbatim recall of a 6-digit calibration ID + bench metadata across sparse QSA (`pos > 2050`) and
+  `Q8_0` KV at every depth up to `125,000` tokens (`ctx=131,072`), plus exact multi-turn prefix-cached
+  Turn-2 token parity against cold re-prefill (`182–188 ms` cached TTFT at `16K–125K`).
 - **Long-horizon lossless DSpark parity (5 realistic prompts, ~500 tokens):** 5/5 prompts
   (1,603/1,603 characters) bit-identical between `lunatic-local` plain and DSpark across ~150
   verify/rollback rounds; 4/5 prompts 100% bit-identical to upstream `llama.cpp` (5th diverges
@@ -323,9 +484,9 @@ crates/
   sidecar/    Aligned .qsc weight-relayout cache builder & mmap loader
   vk/         Vulkan device/buffer/pipeline cache, pre-recorded command buffers, GLSL shaders
   kernels/    SPIR-V build script, kernel wrappers, GPU-vs-CPU parity tests
-  model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen35, dspark)
+  model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen4exp, flint, qwen35, dspark)
   tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
-  serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, SSE streaming)
+  serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
   cli/        `lunatic-local` CLI binary + benchmark/profiling tools
 ```
 

@@ -67,6 +67,36 @@ impl Sidecar {
         &self.mmap[e.params_off as usize..(e.params_off + e.params_len) as usize]
     }
 
+    /// Release OS page-cache pages backing a tensor after GPU upload (keeps RSS flat on 30 GiB UMA).
+    pub fn advise_dontneed(&self, e: &Entry) {
+        let drop_range = |off: u64, len: u64| {
+            if len == 0 { return; }
+            let start = (off as usize) & !4095usize;
+            let end = ((off + len) as usize).min(self.mmap.len());
+            if end > start {
+                unsafe {
+                    libc::madvise(
+                        self.mmap.as_ptr().add(start) as *mut libc::c_void,
+                        end - start,
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        };
+        drop_range(e.codes_off, e.codes_len);
+        drop_range(e.params_off, e.params_len);
+    }
+
+    pub fn advise_dontneed_all(&self) {
+        unsafe {
+            libc::madvise(
+                self.mmap.as_ptr() as *mut libc::c_void,
+                self.mmap.len(),
+                libc::MADV_DONTNEED,
+            );
+        }
+    }
+
     /// True when the cache no longer matches its source.
     pub fn needs_rebuild(&self, g: &Gguf) -> bool {
         let Ok(meta) = std::fs::metadata(&g.path) else {
