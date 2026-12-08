@@ -43,6 +43,10 @@ fn repack_canon_rows(canon: Canonical, rows: usize, k: usize, seed: usize) -> (V
                 Canonical::Iq3S | Canonical::Iq3Xxs => { raw[off..off + 2].copy_from_slice(&f16_small(r * nb + b, 0.001)); }
                 Canonical::Q6K => { raw[off + 208..off + 210].copy_from_slice(&f16_small(r * nb + b, 0.0005)); }
                 Canonical::Q3K => { raw[off + 108..off + 110].copy_from_slice(&f16_small(r * nb + b, 0.002)); }
+                Canonical::Q4K | Canonical::Q5K => {
+                    raw[off..off + 2].copy_from_slice(&f16_small(r * nb + b, 0.002));
+                    raw[off + 2..off + 4].copy_from_slice(&f16_small(r * nb + b + 3, 0.002));
+                }
                 _ => {}
             }
         }
@@ -117,6 +121,7 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         ("Q4_MOE_Q6K", Canonical::Q6K, Q4_MOE_Q6K),
         ("Q4_MOE_Q8", Canonical::Q8, Q4_MOE_Q8),
         ("Q4_MOE_IQ3S", Canonical::Iq3S, Q4_MOE_IQ3S),
+        ("Q4_MOE_Q3K", Canonical::Q3K, Q4_MOE_Q3K),
     ] {
         let (n_exp, m, k, n_tok, k_exp) = (4usize, 128usize, 256usize, 6usize, 2usize);
         let (codes, params, w_f32) = repack_canon_rows(canon, n_exp * m, k, fmt as usize + 7);
@@ -164,6 +169,53 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         }
         eprintln!("{name} max_abs={max_err:.6}");
         assert!(max_err < 2e-2, "{name} err {max_err}");
+    }
+
+    // 2b. Decode `gemv_id_misc.comp` parity for MISC_IQ3_S (8), MISC_Q3_K (9), and MISC_Q5_K (4, n_blocks=2!)
+    for (name, canon, fmt) in [
+        ("MISC_IQ3_S", Canonical::Iq3S, kernels::inkling::MISC_IQ3_S),
+        ("MISC_Q3_K", Canonical::Q3K, kernels::inkling::MISC_Q3_K),
+        ("MISC_Q5_K", Canonical::Q5K, kernels::inkling::MISC_Q5_K),
+    ] {
+        let (n_exp, rows, k) = (4usize, 64usize, 512usize);
+        let (codes, params, w_f32) = repack_canon_rows(canon, n_exp * rows, k, fmt as usize + 31);
+        let x: Vec<f32> = (0..k).map(|i| (((i * 23 + 7) % 67) as f32 - 33.0) * 0.03).collect();
+        let (q8_raw, sa_raw) = quant::quantize_acts(&x);
+        let ids: Vec<u32> = vec![2u32, 0u32];
+        let rw: Vec<f32> = vec![0.6f32, 0.4f32];
+        let b_c = gpu.alloc(codes.len().next_multiple_of(4) as u64).unwrap();
+        let mut p_pad = params.clone();
+        p_pad.resize(p_pad.len().next_multiple_of(4).max(4), 0);
+        let b_p = gpu.alloc(p_pad.len() as u64).unwrap();
+        let b_q8 = gpu.alloc(q8_raw.len() as u64).unwrap();
+        let b_sa = gpu.alloc((sa_raw.len() * 4) as u64).unwrap();
+        let b_ids = gpu.alloc(8).unwrap();
+        let b_rw = gpu.alloc(8).unwrap();
+        let b_out = gpu.alloc((2 * rows * 4) as u64).unwrap();
+        gpu.write_buf(&b_c, &codes).unwrap();
+        gpu.write_buf(&b_p, &p_pad).unwrap();
+        gpu.write_buf(&b_q8, bytemuck::cast_slice(&q8_raw)).unwrap();
+        gpu.write_buf(&b_sa, bytemuck::cast_slice(&sa_raw)).unwrap();
+        gpu.write_buf(&b_ids, bytemuck::cast_slice(&ids)).unwrap();
+        gpu.write_buf(&b_rw, bytemuck::cast_slice(&rw)).unwrap();
+        let p = kernels::inkling::pipe_id_misc_m_tab(&gpu, fmt, 1, &b_c, &b_p, &b_q8, &b_sa, &b_ids, &b_rw, &b_out, &b_tab_moe).unwrap();
+        let pc = kernels::inkling::PcIdMisc { n_rows: rows as u32, n_blocks: (k / 256) as u32, act_stride_u32: 0, sa_stride: 0, apply_rw: 0 };
+        gpu.run_items(&[Item::Dispatch3(&p, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), 2, 1, false)], 1).unwrap();
+        let mut got = vec![0.0f32; 2 * rows];
+        gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        let mut max_err = 0.0f32;
+        for (slot, &eid) in ids.iter().enumerate() {
+            for r in 0..rows {
+                let mut ref_v = 0.0f64;
+                for j in 0..k {
+                    let xq = q8_raw[j] as f64 * sa_raw[j / 32] as f64;
+                    ref_v += w_f32[(eid as usize * rows + r) * k + j] as f64 * xq;
+                }
+                max_err = max_err.max((ref_v as f32 - got[slot * rows + r]).abs());
+            }
+        }
+        eprintln!("{name} (gemv_id_misc M=1) max_abs={max_err:.6}");
+        assert!(max_err < 2e-3, "{name} err {max_err}");
     }
 
     // 3. Batched `gemv.comp` (gl_WorkGroupID.y = tok) on exotic UD formats (IQ4_NL, Q3_K, IQ3_S)

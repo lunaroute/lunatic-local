@@ -67,6 +67,7 @@ pub const MISC_Q8_0: u32 = 5;
 pub const MISC_Q6_K: u32 = 6;
 pub const MISC_Q2_K: u32 = 7;
 pub const MISC_IQ3_S: u32 = 8;
+pub const MISC_Q3_K: u32 = 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
