@@ -80,11 +80,12 @@ float e2m1_f(uint nib) {
     return float(((nib & 8u) != 0u) ? -iv : iv);
 }
 float ue4m3_half(uint u) {
-    if (u == 0u || u == 0x7Fu) { return 0.0; }
     uint e = (u >> 3u) & 15u;
     uint m = u & 7u;
-    if (e == 0u) { return float(m) * (1.0 / 1024.0); }
-    return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+    float sub = float(m) * (1.0 / 1024.0);
+    float norm = uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+    float val = (e == 0u) ? sub : norm;
+    return (u == 0x7Fu) ? 0.0 : val;
 }
 
 const float IQ4NL_LUT[16] = float[16](
@@ -103,7 +104,11 @@ void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
 void load_w_tile(uint r_base, uint k0, uint total_rows) {
     uint tid = gl_LocalInvocationID.x;
     uint sub = tid & 3u;           // 4 threads/row -> 4 f16vec2 (8 weights) per thread, 100% coalesced!
+#ifdef RDNA3_WMMA
+    uint leader = (tid & 31u) & ~3u;
+#else
     uint leader = (tid & 15u) & ~3u;
+#endif
     uint r_grp = tid >> 2u;
     uint r_step = WG_SIZE >> 2u;   // 128 for WG=512 (1 single iter!), 32 for WG=128
     uint k2_loc = sub * 4u;
@@ -303,8 +308,15 @@ void load_x_tile(uint n_base, uint k0) {
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+#ifdef RDNA3_WMMA
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint col = lane & 15u;
+    uint row_half = lane >> 4u;
+#else
     uint sg = tid >> 4u;
     uint lane = tid & 15u;
+#endif
 
     uint r_base = gl_WorkGroupID.x * BM;
     uint n_base = gl_WorkGroupID.y * BN;
@@ -316,6 +328,144 @@ void main() {
     uint k_start = (sk_id * k32_per) << 5u;
     uint k_end = min(((sk_id + 1u) * k32_per) << 5u, pc.K);
 
+#ifdef RDNA3_WMMA
+    const uint N_SG = WG_SIZE >> 5u;
+    const uint SG_N = N_SG / SG_M;
+    const uint RM = (BM / SG_M) / 16u;
+    const uint CN = (BN / SG_N) / 16u;
+    uint sg_m = sg % SG_M;
+    uint sg_n = sg / SG_M;
+    uint m_off = sg_m * (RM * 16u);
+    uint n_off = sg_n * (CN * 16u);
+
+    if (OUT_MODE == 2u) {
+        // Fused HC_UP_MIX (RDNA 3.5 Wave32 16x16x16 WMMA): zero sh_c staging!
+        uint n_embd = pc.M;
+        uint hc = pc.hc;
+        float inv_hc = 1.0 / float(hc);
+        float cur_acc[RM * CN * 8u];
+        [[unroll]] for (uint i = 0u; i < RM * CN * 8u; ++i) { cur_acc[i] = 0.0; }
+
+        for (uint s = 0u; s < hc; ++s) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[RM * CN];
+            [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
+                sums[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            }
+            uint s_r_base = s * n_embd + r_base;
+            uint total_rows = (s + 1u) * n_embd;
+            for (uint k0 = k_start; k0 < k_end; k0 += BK) {
+                load_w_tile(s_r_base, k0, total_rows);
+                load_x_tile(n_base, k0);
+                barrier();
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cache_a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cache_b;
+                [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+                    [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                        coopMatLoad(cache_a, sh_a, (m_off + r * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+                            coopMatLoad(cache_b, sh_b, (n_off + c2 * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+                            sums[c2 * RM + r] = coopMatMulAdd(cache_a, cache_b, sums[c2 * RM + r]);
+                        }
+                    }
+                }
+                barrier();
+            }
+
+            [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+                uint tok = n_base + n_off + c2 * 16u + col;
+                if (tok < pc.N) {
+                    [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                        uint row0 = r_base + m_off + r * 16u;
+                        uint xn_pair0 = ((tok * hc + s) * n_embd + row0) >> 1u;
+                        uint idx = c2 * RM + r;
+                        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                            vec2 xv = unpackHalf2x16(aux_in.u[xn_pair0 + e]);
+                            float x_el = (row_half == 0u) ? xv.x : xv.y;
+                            float g = sums[idx][e];
+                            cur_acc[idx * 8u + e] += x_el / (1.0 + exp(-g));
+                        }
+                    }
+                }
+            }
+        }
+
+        [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+            uint tok = n_base + n_off + c2 * 16u + col;
+            if (tok < pc.N) {
+                [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                    uint row0 = r_base + m_off + r * 16u;
+                    if (row0 + 16u <= n_embd) {
+                        uint idx = c2 * RM + r;
+                        uint f_base = tok * n_embd + row0;
+                        uint h_base = f_base >> 1u;
+                        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                            float v0 = cur_acc[idx * 8u + e] * inv_hc;
+                            float v1 = subgroupShuffleXor(v0, 16u);
+                            yf.f[f_base + row_half + 2u * e] = v0;
+                            if (row_half == 0u) {
+                                aux_out.u[h_base + e] = packHalf2x16(vec2(v0, v1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[RM * CN];
+    [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
+        sums[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cache_a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cache_b;
+    for (uint k0 = k_start; k0 < k_end; k0 += BK) {
+        load_w_tile(r_base, k0, pc.M);
+        load_x_tile(n_base, k0);
+        barrier();
+        [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                coopMatLoad(cache_a, sh_a, (m_off + r * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+                    coopMatLoad(cache_b, sh_b, (n_off + c2 * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+                    sums[c2 * RM + r] = coopMatMulAdd(cache_a, cache_b, sums[c2 * RM + r]);
+                }
+            }
+        }
+        barrier();
+    }
+    if (FMT == 7u) {
+        float ws = aux_in_f.f[0];
+        [[unroll]] for (uint i = 0u; i < RM * CN; ++i) { sums[i] *= ws; }
+    }
+    uint sk_off = sk_id * pc.N * pc.M;
+    [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+        uint tok = n_base + n_off + c2 * 16u + col;
+        if (tok < pc.N) {
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                uint row0 = r_base + m_off + r * 16u;
+                uint idx = c2 * RM + r;
+                if (OUT_MODE == 0u) {
+                    uint obase = sk_off + tok * pc.M + row0;
+                    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                        uint rr = row_half + 2u * e;
+                        if (row0 + rr < pc.M) { yf.f[obase + rr] = sums[idx][e]; }
+                    }
+                } else {
+                    uint out_p = (sk_off + tok * pc.M + row0) >> 1u;
+                    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                        float v0 = sums[idx][e];
+                        float v1 = subgroupShuffleXor(v0, 16u);
+                        if (row_half == 0u && row0 + 2u * e + 1u < pc.M) {
+                            yu.u[out_p + e] = packHalf2x16(vec2(v0, v1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return;
+#else
     const uint N_SG = WG_SIZE >> 4u;
     const uint SG_N = N_SG / SG_M;
     const uint RM = (BM / SG_M) / 8u;
@@ -526,4 +676,5 @@ void main() {
             }
         }
     }
+#endif
 }

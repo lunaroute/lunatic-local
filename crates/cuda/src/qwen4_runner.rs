@@ -1,0 +1,2706 @@
+//! Native `sm_120a` Blackwell CUDA runner for Qwen4 (`Qwen4-35B-A3B`) with:
+//!   - Single-slot (`ctx` up to 1M with FP8 KV + QSA Lightning k-pool Indexer)
+//!   - 1-sync CUDA-Graphed `w = 8` DFlash 2 speculative decode (`verify(8) -> accept -> commit_all -> draft`)
+//!   - CUDA-Graphed `m = 1` plain decode (`--no-draft` or stochastic sampling)
+//!   - Multi-slot continuous batching (`--slots 2..64`) with on-GPU nucleus sampling
+
+use crate::params::*;
+use crate::qwen4_config::{DFlash2Config, Qwen4HfConfig};
+use crate::qwen4_dflash2::Qwen4DFlash2;
+use crate::qwen4_weights::{Qwen4LayerWeights, Qwen4MixerWeights, Qwen4Weights};
+use crate::runner::{align256, env_flag, CudaOpts, CudaSampleCfg, CudaSpecStats};
+use crate::runtime::{
+    Context, Device, DeviceBuffer, Graph, GraphExec, HostMappedBuffer, Kernels, LaunchConfig, Sm, Stream,
+};
+use crate::weights::DevExperts;
+use anyhow::{bail, ensure, Result};
+use std::path::Path;
+
+const MAX_VERIFY_W: usize = 32;
+const SPEC_WIDTHS: [usize; 5] = [4, 8, 12, 16, 32];
+const BATCH_BUCKETS: [usize; 6] = [2, 4, 8, 16, 32, 64];
+const MAX_BATCH_SLOTS: usize = 64;
+
+/// 64 KiB O(1) 2-way associative multi-order (`4`-gram + `3`-gram) suffix table for lossless
+/// `w <= 16` speculative continuation on structured JSON, code, unit tests, and edits.
+#[derive(Clone)]
+struct SuffixHashTable {
+    buckets: Vec<[(u64, u32); 2]>, // (hash_key, next_pos_in_hist)
+    hist: Vec<u32>,
+}
+
+impl SuffixHashTable {
+    const MASK: usize = 4095; // 4096 buckets * 2 ways * 16B = 128 KiB (L2-resident)
+
+    fn new() -> Self {
+        Self {
+            buckets: vec![[(0, 0); 2]; Self::MASK + 1],
+            hist: Vec::with_capacity(8192),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.hist.clear();
+        for b in &mut self.buckets {
+            *b = [(0, 0); 2];
+        }
+    }
+
+    #[inline]
+    fn hash4(a: u32, b: u32, c: u32, d: u32) -> u64 {
+        let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = h.rotate_left(27).wrapping_add(c as u64);
+        h ^= (d as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (h ^ (h >> 31)) | 1
+    }
+
+    #[inline]
+    fn hash3(a: u32, b: u32, c: u32) -> u64 {
+        let mut h = (a as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= (b as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h = h.rotate_left(23).wrapping_add(c as u64);
+        (h ^ (h >> 29)) | 1
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, next_pos: u32) {
+        let bi = (key as usize) & Self::MASK;
+        let b = &mut self.buckets[bi];
+        if b[0].0 == key {
+            b[0].1 = next_pos;
+        } else {
+            b[1] = b[0];
+            b[0] = (key, next_pos);
+        }
+    }
+
+    fn push_tokens(&mut self, toks: &[u32]) {
+        for &t in toks {
+            let n = self.hist.len();
+            self.hist.push(t);
+            if n >= 3 {
+                let k3 = Self::hash3(self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]);
+                self.insert(k3, n as u32);
+            }
+            if n >= 4 {
+                let k4 = Self::hash4(self.hist[n - 4], self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]);
+                self.insert(k4, n as u32);
+            }
+        }
+    }
+
+    /// Try extending `block[0..8]` up to `MAX_VERIFY_W` (`16`) using an exact 4-gram (or 3-gram) match.
+    /// Returns the total extended width (`8`, `12`, or `16`).
+    fn try_extend(&self, block: &mut [u32; MAX_VERIFY_W], cur_len: usize) -> usize {
+        if cur_len < 4 || self.hist.len() < 8 {
+            return cur_len;
+        }
+        let mut out_len = cur_len;
+        // Prefer 4-gram match at the tail of DFlash2's 8-token block
+        let k4 = Self::hash4(block[cur_len - 4], block[cur_len - 3], block[cur_len - 2], block[cur_len - 1]);
+        let bi4 = (k4 as usize) & Self::MASK;
+        let mut matched_pos: Option<usize> = None;
+        for &(key, pos) in &self.buckets[bi4] {
+            let p = pos as usize;
+            if key == k4
+                && p >= 4
+                && p + 4 <= self.hist.len()
+                && self.hist[p - 4] == block[cur_len - 4]
+                && self.hist[p - 3] == block[cur_len - 3]
+                && self.hist[p - 2] == block[cur_len - 2]
+                && self.hist[p - 1] == block[cur_len - 1]
+            {
+                matched_pos = Some(p);
+                break;
+            }
+        }
+        if matched_pos.is_none() {
+            let k3 = Self::hash3(block[cur_len - 3], block[cur_len - 2], block[cur_len - 1]);
+            let bi3 = (k3 as usize) & Self::MASK;
+            for &(key, pos) in &self.buckets[bi3] {
+                let p = pos as usize;
+                if key == k3
+                    && p >= 3
+                    && p + 4 <= self.hist.len()
+                    && self.hist[p - 3] == block[cur_len - 3]
+                    && self.hist[p - 2] == block[cur_len - 2]
+                    && self.hist[p - 1] == block[cur_len - 1]
+                {
+                    matched_pos = Some(p);
+                    break;
+                }
+            }
+        }
+        if let Some(p) = matched_pos {
+            let avail = (self.hist.len() - p).min(MAX_VERIFY_W - cur_len);
+            if avail >= 8 {
+                for j in 0..8 {
+                    block[cur_len + j] = self.hist[p + j];
+                }
+                out_len = cur_len + 8;
+            } else if avail >= 4 {
+                for j in 0..4 {
+                    block[cur_len + j] = self.hist[p + j];
+                }
+                out_len = cur_len + 4;
+            }
+        }
+        out_len
+    }
+}
+
+struct QsaSlotBufs {
+    k_cache: DeviceBuffer,
+    v_cache: DeviceBuffer,
+    kv_scales: DeviceBuffer,
+    idx_k_tail: DeviceBuffer,
+    idx_k_pool_and_sc: DeviceBuffer, // [max_pools * idx_hd (u8) | max_pools * 2 (f16)]
+}
+
+struct GdnSlotBufs {
+    ssm_state: DeviceBuffer,
+    conv_state: DeviceBuffer,
+}
+
+struct SeqSlot {
+    ple_hist: DeviceBuffer,
+    gdn: Vec<GdnSlotBufs>,
+    qsa: Vec<QsaSlotBufs>,
+    ple_prev: [Option<u32>; 2],
+    pos: usize,
+    suffix: SuffixHashTable,
+}
+
+struct Qwen4Scratch {
+    tok_ids: DeviceBuffer,         // i32 [max_m]
+    res_hc: DeviceBuffer,          // bf16 [max_m, hc * H]
+    xn_hc: DeviceBuffer,           // bf16 [max_m, hc * H]
+    hc_lo_inj: DeviceBuffer,       // f32 [max_m, lr + hc]
+    hc_lo_bf16: DeviceBuffer,      // bf16 [max_m, lr]
+    hc_gate_bf16: DeviceBuffer,    // bf16 [max_m, hc * H] (used for prefill M > 16)
+    hc_inject: DeviceBuffer,       // f32 [max_m, hc]
+    mixed_bf16: DeviceBuffer,      // bf16 [max_m, H]
+    blk_out: DeviceBuffer,         // bf16 [max_m, H]
+    // PLE
+    ple_emb_host: HostMappedBuffer,// bf16 [max_m, ple_embed_dim] (pinned host staging)
+    ple_emb_dev: DeviceBuffer,     // bf16 [max_m, ple_embed_dim] (fast VRAM copy: 2us vs 2.3ms PCIe!)
+    ple_kv_out: DeviceBuffer,      // bf16 [max_m, (hc + 1) * H]
+    ple_gated: DeviceBuffer,       // bf16 [max_m, hc * H]
+    ple_normed: DeviceBuffer,      // bf16 [max_m, hc * H]
+    // GDN
+    gdn_qkvz: DeviceBuffer,        // bf16 [max_m, conv_dim + val_dim + 2 * n_v_heads]
+    gdn_q: DeviceBuffer,           // f32 [max_m, key_dim]
+    gdn_k: DeviceBuffer,           // f32 [max_m, key_dim]
+    gdn_v: DeviceBuffer,           // f32 [max_m, val_dim]
+    gdn_beta: DeviceBuffer,        // f32 [max_m, n_v_heads]
+    gdn_decay: DeviceBuffer,       // f32 [max_m, n_v_heads]
+    gdn_attn_raw: DeviceBuffer,    // f32 [max_m, val_dim]
+    gdn_gated: DeviceBuffer,       // bf16 [max_m, val_dim]
+    gdn_wy_w: DeviceBuffer,        // bf16 [max_m, val_dim]
+    gdn_wy_u: DeviceBuffer,        // bf16 [max_m, val_dim]
+    gdn_wy_ksc: DeviceBuffer,      // bf16 [max_m, val_dim]
+    gdn_wy_qk: DeviceBuffer,       // bf16 [n_v_heads, max_m/32, 1024]
+    gdn_wy_g: DeviceBuffer,        // f32 [n_v_heads, max_m]
+    // GDN speculative taps (`[n_gdn, MAX_VERIFY_W, ...]`)
+    gdn_tap_k: DeviceBuffer,
+    gdn_tap_v: DeviceBuffer,
+    gdn_tap_beta: DeviceBuffer,
+    gdn_tap_decay: DeviceBuffer,
+    gdn_tap_qkv: DeviceBuffer,
+    gdn_ssm_ptrs: DeviceBuffer,    // u64 [n_gdn] (slot 0)
+    gdn_conv_ptrs: DeviceBuffer,   // u64 [n_gdn] (slot 0)
+    // QSA
+    qsa_pack: DeviceBuffer,        // bf16 [max_m, qsa_pack_cols]
+    qsa_q: DeviceBuffer,           // bf16 [max_m, nh * hd]
+    qsa_gate: DeviceBuffer,        // bf16 [max_m, nh * hd]
+    qsa_idx_q: DeviceBuffer,       // bf16 [max_m, idx_nh * idx_hd]
+    qsa_attn_out: DeviceBuffer,    // bf16 [max_m, nh * hd]
+    qsa_pool_scores: DeviceBuffer, // f32 [max_m_qsa, max_pools]
+    qsa_sel_indices: DeviceBuffer, // i32 [max_m_qsa, top_k + kpool]
+    qsa_sel_counts: DeviceBuffer,  // i32 [max_m]
+    qsa_split_lse: DeviceBuffer,   // f32 [max_m_qsa, nh, max_splits, 2]
+    qsa_split_acc: DeviceBuffer,   // f32 [max_m_qsa, nh, max_splits, hd]
+    // MoE + Shared Expert
+    moe_logits: DeviceBuffer,      // f32 [max_m, n_experts]
+    moe_ids: DeviceBuffer,         // i32 [max_m * top_k]
+    moe_weights: DeviceBuffer,     // f32 [max_m * top_k]
+    moe_dst2src: DeviceBuffer,     // i32 [max_m * top_k]
+    moe_offsets: DeviceBuffer,     // i32 [n_experts + 640]
+    moe_xq: DeviceBuffer,          // u8 [max_m, H / 2]
+    moe_xs: DeviceBuffer,          // u8 [max_m, H / 16]
+    moe_xamax: DeviceBuffer,       // f32 [max_m]
+    moe_mid_bf16: DeviceBuffer,    // bf16 [max_m * top_k, inter]
+    moe_mid_q: DeviceBuffer,       // u8 [max_m * top_k, inter / 2]
+    moe_mid_s: DeviceBuffer,       // u8 [max_m * top_k, inter / 16]
+    moe_mid_amax: DeviceBuffer,    // f32 [max_m * top_k]
+    moe_partials: DeviceBuffer,    // f32 [max_m * top_k, H]
+    shexp_w13: DeviceBuffer,       // bf16 [max_m, 2 * inter_sh]
+    shexp_mid: DeviceBuffer,       // bf16 [max_m, inter_sh]
+    shexp_out: DeviceBuffer,       // bf16 [max_m, H]
+    // Prefill MXFP8 GEMM activation scratch
+    mxfp8_xq: DeviceBuffer,        // u8 [max_m, max_k]
+    mxfp8_xs: DeviceBuffer,        // u8 [max_m, max_k / 32]
+    // LM head + sampling
+    argmax_scratch: DeviceBuffer,  // vals + idxs for `launch_greedy_argmax`
+    out_toks: DeviceBuffer,        // i32 [MAX_BATCH_SLOTS]
+    logits_f32: DeviceBuffer,      // f32 [MAX_BATCH_SLOTS, vocab] (only for stochastic sampling!)
+    sample_temps: DeviceBuffer,    // f32 [MAX_BATCH_SLOTS * 4]
+    sample_seeds: DeviceBuffer,    // u64 [MAX_BATCH_SLOTS]
+    // DFlash2 taps + graphed round state
+    df2_taps: DeviceBuffer,        // bf16 [max_m, 5 * H]
+    d_pos: DeviceBuffer,           // i32 [1]
+    d_anchor: DeviceBuffer,        // i32 [1]
+    d_accepted: DeviceBuffer,      // i32 [1]
+    verify_toks_host: HostMappedBuffer, // i32 [256] ([anchor, d1..d7] x up to 32 slots, or 1 x w<=32)
+    round_out_host: HostMappedBuffer,   // i32 [512] (single-slot [64] or batched [32 x 16])
+    // Multi-slot batched step buffers
+    b_slot_ids: DeviceBuffer,      // i32 [MAX_BATCH_SLOTS]
+    b_slot_pos: DeviceBuffer,      // i32 [MAX_BATCH_SLOTS]
+    b_table_ple: DeviceBuffer,     // u64 [max_slots]
+    b_table_gdn_s: DeviceBuffer,   // u64 [n_gdn * max_slots]
+    b_table_gdn_c: DeviceBuffer,   // u64 [n_gdn * max_slots]
+    b_table_qsa: DeviceBuffer,     // u64 [n_qsa * max_slots * 5]
+    b_out_ple: DeviceBuffer,       // u64 [MAX_BATCH_SLOTS]
+    b_out_gdn_s: DeviceBuffer,     // u64 [n_gdn * MAX_BATCH_SLOTS]
+    b_out_gdn_c: DeviceBuffer,     // u64 [n_gdn * MAX_BATCH_SLOTS]
+    b_out_qsa: DeviceBuffer,       // u64 [n_qsa * MAX_BATCH_SLOTS * 5]
+    max_pools: usize,
+    qsa_scores_rows: usize,
+    logits_cap: usize,
+}
+
+pub struct Qwen4Cuda {
+    pub cfg: Qwen4HfConfig,
+    pub opts: CudaOpts,
+    pub ctx_cap: usize,
+    pub chunk: usize,
+    pub n_slots: usize,
+    pub slot_ctx_cap: usize,
+    device_name: String,
+    sm: Sm,
+    _ctx: Context,
+    stream: Stream,
+    kernels: Kernels,
+    weights: Qwen4Weights,
+    dflash2: Option<Qwen4DFlash2>,
+    slots: Vec<SeqSlot>,
+    scratch: Qwen4Scratch,
+    persistent_grid: u32,
+    graph_m1_short: Option<GraphExec>,
+    graph_m1_long: Option<GraphExec>,
+    graph_df2_short: [Option<GraphExec>; 5], // w in [4, 8, 12, 16, 32]
+    graph_df2_long: [Option<GraphExec>; 5],
+    graph_batch_short: [Option<GraphExec>; 6], // B in [2, 4, 8, 16, 32, 64]
+    graph_batch_spec: std::collections::HashMap<(usize, usize, bool), GraphExec>, // (B, W, short_ctx)
+    graph_batch_df2: std::collections::HashMap<usize, GraphExec>, // B in {8, 16, 32, 64}
+    suffix: SuffixHashTable,
+    cur_batch_spec_w: usize,
+    vram_used: usize,
+}
+
+impl Qwen4Cuda {
+    pub fn open(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+    ) -> Result<Self> {
+        let cfg = Qwen4HfConfig::load(dir)?;
+        let dev = Device::get(0)?;
+        let device_name = dev.name()?;
+        let sm = Sm::from_cc(dev.compute_capability()?);
+        let ctx = Context::primary(&dev)?;
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+
+        let (free_before, total_vram) = ctx.mem_info()?;
+        let weights = Qwen4Weights::load(
+            &ctx,
+            &stream,
+            &kernels,
+            dir,
+            &cfg,
+            opts.fp8_dense_in,
+            opts.fp8_unembed,
+        )?;
+
+        let n_slots = std::env::var("LUNATIC_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_BATCH_SLOTS);
+        let eff_chunk = chunk.clamp(64, if n_slots > 16 { 2048 } else { 4096 });
+
+        // Auto-load DFlash2 if enabled and found (bundled `dflash2/` or `--draft` or sibling `Qwen4-35B-A3B-Dflash2`)
+        let dflash2 = if opts.load_mtp {
+            if let Some(df_dir) = DFlash2Config::resolve_dir(dir, draft_path) {
+                let st_main = crate::safetensors::Safetensors::open_dir(dir)?;
+                let emb_name = if st_main.has("model.language_model.embed_tokens.weight") {
+                    "model.language_model.embed_tokens.weight"
+                } else {
+                    "model.embed_tokens.weight"
+                };
+                let emb_bytes = st_main.get(emb_name, crate::safetensors::Dtype::Bf16, &[cfg.vocab_size, cfg.hidden_size])?;
+                Some(Qwen4DFlash2::load(
+                    &ctx,
+                    &stream,
+                    &kernels,
+                    dir,
+                    &df_dir,
+                    emb_bytes,
+                    &weights.lm_head,
+                    cfg.vocab_size,
+                    eff_chunk,
+                    n_slots.min(64),
+                    opts.fp8_mtp,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Compute per-slot context capacity that safely fits remaining VRAM
+        let (free_after_w, _) = ctx.mem_info()?;
+        let n_gdn = cfg.num_gdn_layers();
+        let n_qsa = cfg.num_qsa_layers();
+        let state_is_bf16 = n_slots > 1 || env_flag("Q4_SSM_BF16");
+        let kv_fp8 = opts.kv_fp8;
+        let gdn_state_bytes_per_slot = n_gdn
+            * (cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_value_head_dim * if state_is_bf16 { 2 } else { 4 }
+                + (cfg.linear_conv_kernel_dim - 1) * cfg.gdn_conv_dim() * 2);
+        let ple_hist_bytes_per_slot = cfg.ple_hist_len() * cfg.hc_dim() * 2;
+        let kv_bytes_per_tok = n_qsa
+            * (2 * cfg.qsa_kv_dim() * if kv_fp8 { 1 } else { 2 }
+                + if kv_fp8 { 2 * cfg.num_key_value_heads * 2 } else { 0 }
+                + cfg.indexer_head_dim / cfg.indexer_compress_ratio
+                + 2);
+
+        // Reserve ~1.4 GiB for scratch + driver headroom
+        let scratch_reserve = 1_500_000_000usize;
+        let avail_for_slots = free_after_w.saturating_sub(scratch_reserve);
+        let fixed_per_slot = gdn_state_bytes_per_slot + ple_hist_bytes_per_slot + n_qsa * 32 * cfg.indexer_head_dim * 4;
+        let max_ctx_fit = if avail_for_slots > n_slots * fixed_per_slot {
+            ((avail_for_slots - n_slots * fixed_per_slot) / (n_slots * kv_bytes_per_tok.max(1))) & !63
+        } else {
+            2048
+        };
+        let slot_ctx_cap = ctx_len.min(max_ctx_fit.max(1024)).min(cfg.max_position_embeddings);
+        let max_pools = slot_ctx_cap.div_ceil(cfg.indexer_compress_ratio).max(64);
+        let tail_cap = if n_slots > 1 {
+            cfg.indexer_compress_ratio
+        } else {
+            (eff_chunk + cfg.indexer_compress_ratio).next_power_of_two()
+        };
+
+        let mut slots = Vec::with_capacity(n_slots);
+        for _ in 0..n_slots {
+            let ple_hist = DeviceBuffer::alloc(&ctx, ple_hist_bytes_per_slot.max(16))?;
+            ple_hist.zero()?;
+            let mut gdn = Vec::with_capacity(n_gdn);
+            for _ in 0..n_gdn {
+                let ssm_b = DeviceBuffer::alloc(
+                    &ctx,
+                    cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_value_head_dim * if state_is_bf16 { 2 } else { 4 },
+                )?;
+                let conv_b = DeviceBuffer::alloc(&ctx, (cfg.linear_conv_kernel_dim - 1) * cfg.gdn_conv_dim() * 2)?;
+                ssm_b.zero()?;
+                conv_b.zero()?;
+                gdn.push(GdnSlotBufs { ssm_state: ssm_b, conv_state: conv_b });
+            }
+            let mut qsa = Vec::with_capacity(n_qsa);
+            for _ in 0..n_qsa {
+                let kv_elem = if kv_fp8 { 1 } else { 2 };
+                let k_cache = DeviceBuffer::alloc(&ctx, slot_ctx_cap * cfg.qsa_kv_dim() * kv_elem)?;
+                let v_cache = DeviceBuffer::alloc(&ctx, slot_ctx_cap * cfg.qsa_kv_dim() * kv_elem)?;
+                let kv_scales = DeviceBuffer::alloc(&ctx, if kv_fp8 { slot_ctx_cap * 2 * cfg.num_key_value_heads * 2 } else { 16 })?;
+                let idx_k_tail = DeviceBuffer::alloc(&ctx, tail_cap * cfg.indexer_head_dim * 4)?;
+                let idx_k_pool_and_sc = DeviceBuffer::alloc(&ctx, max_pools * cfg.indexer_head_dim + max_pools * 2 + 64)?;
+                idx_k_tail.zero()?;
+                qsa.push(QsaSlotBufs {
+                    k_cache,
+                    v_cache,
+                    kv_scales,
+                    idx_k_tail,
+                    idx_k_pool_and_sc,
+                });
+            }
+            slots.push(SeqSlot {
+                ple_hist,
+                gdn,
+                qsa,
+                ple_prev: [None, None],
+                pos: 0,
+                suffix: SuffixHashTable::new(),
+            });
+        }
+
+        // Build slot pointer tables on device
+        let mut h_ple = Vec::with_capacity(n_slots);
+        let mut h_gdn_s = Vec::with_capacity(n_gdn * n_slots);
+        let mut h_gdn_c = Vec::with_capacity(n_gdn * n_slots);
+        let mut h_qsa = Vec::with_capacity(n_qsa * n_slots * 5);
+        for s in &slots {
+            h_ple.push(s.ple_hist.ptr());
+        }
+        for l in 0..n_gdn {
+            for s in &slots {
+                h_gdn_s.push(s.gdn[l].ssm_state.ptr());
+                h_gdn_c.push(s.gdn[l].conv_state.ptr());
+            }
+        }
+        for l in 0..n_qsa {
+            for s in &slots {
+                h_qsa.push(s.qsa[l].k_cache.ptr());
+                h_qsa.push(s.qsa[l].v_cache.ptr());
+                h_qsa.push(s.qsa[l].kv_scales.ptr());
+                h_qsa.push(s.qsa[l].idx_k_tail.ptr());
+                h_qsa.push(s.qsa[l].idx_k_pool_and_sc.ptr());
+            }
+        }
+        let s0_gdn_s: Vec<u64> = (0..n_gdn).map(|l| slots[0].gdn[l].ssm_state.ptr()).collect();
+        let s0_gdn_c: Vec<u64> = (0..n_gdn).map(|l| slots[0].gdn[l].conv_state.ptr()).collect();
+
+        let max_m = eff_chunk.max(MAX_BATCH_SLOTS);
+        let h = cfg.hidden_size;
+        let hc = cfg.hc_count;
+        let hc_dim = cfg.hc_dim();
+        let lr = cfg.hc_lowrank;
+        let cd = cfg.gdn_conv_dim();
+        let vd = cfg.gdn_val_dim();
+        let kd = cfg.gdn_key_dim();
+        let nv = cfg.linear_num_value_heads;
+        let qsa_pack_cols = cfg.qsa_q_dim() * 2 + 2 * cfg.qsa_kv_dim() + (cfg.indexer_n_heads + 1) * cfg.indexer_head_dim;
+        let top_k = cfg.num_experts_per_tok;
+        let inter = cfg.moe_intermediate_size;
+        let inter_sh = cfg.shared_expert_intermediate_size;
+        let max_splits = 16usize;
+        let qsa_scores_rows = MAX_BATCH_SLOTS.max(256); // sub-batch QSA indexer/attn in tiles of 256 during prefill!
+        let split_rows = MAX_BATCH_SLOTS.max(64); // split-K buffers only used when m < 128 (num_splits > 1)
+        let max_spec_m = if n_slots > 1 && dflash2.is_some() {
+            (n_slots.min(64) * 16).max(1024).max(MAX_VERIFY_W).max(MAX_BATCH_SLOTS)
+        } else {
+            MAX_VERIFY_W.max(MAX_BATCH_SLOTS)
+        };
+
+        let num_vocab_tiles = cfg.vocab_size.div_ceil(16);
+        let argmax_vals_b = align256(max_spec_m * num_vocab_tiles * 4);
+        let argmax_idxs_b = align256(max_spec_m * num_vocab_tiles * 4);
+
+        let scratch = Qwen4Scratch {
+            tok_ids: DeviceBuffer::alloc(&ctx, max_m * 4)?,
+            res_hc: DeviceBuffer::alloc(&ctx, max_m * hc_dim * 2)?,
+            xn_hc: DeviceBuffer::alloc(&ctx, max_m * hc_dim * 2)?,
+            hc_lo_inj: DeviceBuffer::alloc(&ctx, max_m * (lr + hc) * 4)?,
+            hc_lo_bf16: DeviceBuffer::alloc(&ctx, max_m * lr * 2)?,
+            hc_gate_bf16: DeviceBuffer::alloc(&ctx, max_m * hc_dim * 2)?,
+            hc_inject: DeviceBuffer::alloc(&ctx, max_m * hc * 4)?,
+            mixed_bf16: DeviceBuffer::alloc(&ctx, max_m * h * 2)?,
+            blk_out: DeviceBuffer::alloc(&ctx, max_m * h * 2)?,
+            ple_emb_host: HostMappedBuffer::alloc_zeroed(&ctx, max_m * cfg.ple_embed_dim.max(16) * 2)?,
+            ple_emb_dev: DeviceBuffer::alloc(&ctx, max_m * cfg.ple_embed_dim.max(16) * 2)?,
+            ple_kv_out: DeviceBuffer::alloc(&ctx, max_m * (hc + 1) * h * 2)?,
+            ple_gated: DeviceBuffer::alloc(&ctx, max_m * hc_dim * 2)?,
+            ple_normed: DeviceBuffer::alloc(&ctx, max_m * hc_dim * 2)?,
+            gdn_qkvz: DeviceBuffer::alloc(&ctx, max_m * (cd + vd + 2 * nv) * 2)?,
+            gdn_q: DeviceBuffer::alloc(&ctx, max_m * kd * 4)?,
+            gdn_k: DeviceBuffer::alloc(&ctx, max_m * kd * 4)?,
+            gdn_v: DeviceBuffer::alloc(&ctx, max_m * vd * 4)?,
+            gdn_beta: DeviceBuffer::alloc(&ctx, max_m * nv * 4)?,
+            gdn_decay: DeviceBuffer::alloc(&ctx, max_m * nv * 4)?,
+            gdn_attn_raw: DeviceBuffer::alloc(&ctx, max_m * vd * 4)?,
+            gdn_gated: DeviceBuffer::alloc(&ctx, max_m * vd * 2)?,
+            gdn_wy_w: DeviceBuffer::alloc(&ctx, max_m * vd * 2)?,
+            gdn_wy_u: DeviceBuffer::alloc(&ctx, max_m * vd * 2)?,
+            gdn_wy_ksc: DeviceBuffer::alloc(&ctx, max_m * vd * 2)?,
+            gdn_wy_qk: DeviceBuffer::alloc(&ctx, nv * max_m.div_ceil(32) * 1024 * 2)?,
+            gdn_wy_g: DeviceBuffer::alloc(&ctx, nv * max_m * 4)?,
+            gdn_tap_k: DeviceBuffer::alloc(&ctx, n_gdn * max_spec_m * kd * 4)?,
+            gdn_tap_v: DeviceBuffer::alloc(&ctx, n_gdn * max_spec_m * vd * 4)?,
+            gdn_tap_beta: DeviceBuffer::alloc(&ctx, n_gdn * max_spec_m * nv * 4)?,
+            gdn_tap_decay: DeviceBuffer::alloc(&ctx, n_gdn * max_spec_m * nv * 4)?,
+            gdn_tap_qkv: DeviceBuffer::alloc(&ctx, n_gdn * max_spec_m * (cd + vd + 2 * nv) * 2)?,
+            gdn_ssm_ptrs: crate::weights::upload_bytes(&ctx, bytemuck::cast_slice(&s0_gdn_s))?,
+            gdn_conv_ptrs: crate::weights::upload_bytes(&ctx, bytemuck::cast_slice(&s0_gdn_c))?,
+            qsa_pack: DeviceBuffer::alloc(&ctx, max_m * qsa_pack_cols * 2)?,
+            qsa_q: DeviceBuffer::alloc(&ctx, max_m * cfg.qsa_q_dim() * 2)?,
+            qsa_gate: DeviceBuffer::alloc(&ctx, max_m * cfg.qsa_q_dim() * 2)?,
+            qsa_idx_q: DeviceBuffer::alloc(&ctx, max_m * cfg.indexer_n_heads * cfg.indexer_head_dim * 2)?,
+            qsa_attn_out: DeviceBuffer::alloc(&ctx, max_m * cfg.qsa_q_dim() * 2)?,
+            qsa_pool_scores: DeviceBuffer::alloc(&ctx, qsa_scores_rows * max_pools * 4)?,
+            qsa_sel_indices: DeviceBuffer::alloc(&ctx, qsa_scores_rows * (cfg.indexer_budget + cfg.indexer_compress_ratio) * 4)?,
+            qsa_sel_counts: DeviceBuffer::alloc(&ctx, max_m * 4)?,
+            qsa_split_lse: DeviceBuffer::alloc(&ctx, split_rows * cfg.num_attention_heads * max_splits * 2 * 4)?,
+            qsa_split_acc: DeviceBuffer::alloc(&ctx, split_rows * cfg.num_attention_heads * max_splits * cfg.head_dim * 4)?,
+            moe_logits: DeviceBuffer::alloc(&ctx, max_m * cfg.num_experts * 4)?,
+            moe_ids: DeviceBuffer::alloc(&ctx, max_m * top_k * 4)?,
+            moe_weights: DeviceBuffer::alloc(&ctx, max_m * top_k * 4)?,
+            moe_dst2src: DeviceBuffer::alloc(&ctx, max_m * top_k * 4)?,
+            moe_offsets: {
+                let b = DeviceBuffer::alloc(&ctx, (cfg.num_experts + 640) * 4)?;
+                b.zero()?;
+                b
+            },
+            moe_xq: DeviceBuffer::alloc(&ctx, max_m * (h / 2))?,
+            moe_xs: DeviceBuffer::alloc(&ctx, max_m * (h / 16))?,
+            moe_xamax: DeviceBuffer::alloc(&ctx, max_m * 4)?,
+            moe_mid_bf16: DeviceBuffer::alloc(&ctx, max_m * top_k * inter * 2)?,
+            moe_mid_q: DeviceBuffer::alloc(&ctx, max_m * top_k * (inter / 2))?,
+            moe_mid_s: DeviceBuffer::alloc(&ctx, max_m * top_k * (inter / 16))?,
+            moe_mid_amax: DeviceBuffer::alloc(&ctx, max_m * top_k * 4)?,
+            moe_partials: DeviceBuffer::alloc(&ctx, max_m * top_k * h * 4)?,
+            shexp_w13: DeviceBuffer::alloc(&ctx, max_m * 2 * inter_sh * 2)?,
+            shexp_mid: DeviceBuffer::alloc(&ctx, max_m * inter_sh * 2)?,
+            shexp_out: DeviceBuffer::alloc(&ctx, max_m * h * 2)?,
+            mxfp8_xq: DeviceBuffer::alloc(&ctx, max_m * hc_dim.max(5 * h).max(cfg.qsa_q_dim()).max(vd))?,
+            mxfp8_xs: DeviceBuffer::alloc(&ctx, max_m * (hc_dim.max(5 * h).max(cfg.qsa_q_dim()).max(vd) / 32))?,
+            argmax_scratch: DeviceBuffer::alloc(&ctx, argmax_vals_b + argmax_idxs_b)?,
+            out_toks: DeviceBuffer::alloc(&ctx, max_spec_m * 4)?,
+            logits_f32: DeviceBuffer::alloc(&ctx, (if n_slots > 1 { 256 } else { MAX_BATCH_SLOTS }) * cfg.vocab_size * 4)?,
+            sample_temps: DeviceBuffer::alloc(&ctx, MAX_BATCH_SLOTS * 4 * 4)?,
+            sample_seeds: DeviceBuffer::alloc(&ctx, MAX_BATCH_SLOTS * 8)?,
+            df2_taps: DeviceBuffer::alloc(&ctx, max_m * 5 * h * 2)?,
+            d_pos: DeviceBuffer::alloc(&ctx, MAX_BATCH_SLOTS * 4)?,
+            d_anchor: DeviceBuffer::alloc(&ctx, MAX_BATCH_SLOTS * 4)?,
+            d_accepted: DeviceBuffer::alloc(&ctx, MAX_BATCH_SLOTS * 4)?,
+            verify_toks_host: HostMappedBuffer::alloc_zeroed(&ctx, max_spec_m * 4)?,
+            round_out_host: HostMappedBuffer::alloc_zeroed(&ctx, (MAX_BATCH_SLOTS * 64).max(64) * 4)?,
+            b_slot_ids: DeviceBuffer::alloc(&ctx, MAX_BATCH_SLOTS * 4)?,
+            b_slot_pos: DeviceBuffer::alloc(&ctx, max_spec_m * 4)?,
+            b_table_ple: crate::weights::upload_bytes(&ctx, bytemuck::cast_slice(&h_ple))?,
+            b_table_gdn_s: crate::weights::upload_bytes(&ctx, bytemuck::cast_slice(&h_gdn_s))?,
+            b_table_gdn_c: crate::weights::upload_bytes(&ctx, bytemuck::cast_slice(&h_gdn_c))?,
+            b_table_qsa: crate::weights::upload_bytes(&ctx, bytemuck::cast_slice(&h_qsa))?,
+            b_out_ple: DeviceBuffer::alloc(&ctx, MAX_BATCH_SLOTS * 8)?,
+            b_out_gdn_s: DeviceBuffer::alloc(&ctx, n_gdn * MAX_BATCH_SLOTS * 8)?,
+            b_out_gdn_c: DeviceBuffer::alloc(&ctx, n_gdn * MAX_BATCH_SLOTS * 8)?,
+            b_out_qsa: DeviceBuffer::alloc(&ctx, n_qsa * max_spec_m * 5 * 8)?,
+            max_pools,
+            qsa_scores_rows,
+            logits_cap: if n_slots > 1 { 256 } else { MAX_BATCH_SLOTS },
+        };
+
+        let persistent_grid = kernels.persistent_cta_grid("ink2_nvfp4_mlp_persistent", 128, 2).unwrap_or(170);
+        let (free_end, _) = ctx.mem_info()?;
+        let vram_used = total_vram.saturating_sub(free_end);
+        let _ = free_before;
+
+        Ok(Self {
+            cfg,
+            opts,
+            ctx_cap: slot_ctx_cap,
+            chunk: eff_chunk,
+            n_slots,
+            slot_ctx_cap,
+            device_name,
+            sm,
+            _ctx: ctx,
+            stream,
+            kernels,
+            weights,
+            dflash2,
+            slots,
+            scratch,
+            persistent_grid,
+            graph_m1_short: None,
+            graph_m1_long: None,
+            graph_df2_short: [None, None, None, None, None],
+            graph_df2_long: [None, None, None, None, None],
+            graph_batch_short: [None, None, None, None, None, None],
+            graph_batch_spec: std::collections::HashMap::new(),
+            graph_batch_df2: std::collections::HashMap::new(),
+            suffix: SuffixHashTable::new(),
+            cur_batch_spec_w: 8,
+            vram_used,
+        })
+    }
+
+    pub fn device_name(&self) -> &str { &self.device_name }
+    pub fn sm(&self) -> Sm { self.sm }
+    pub fn has_draft(&self) -> bool { self.dflash2.is_some() }
+    pub fn kv_fp8(&self) -> bool { self.opts.kv_fp8 }
+    pub fn num_slots(&self) -> usize { self.n_slots }
+    pub fn slot_ctx_cap(&self) -> usize { self.slot_ctx_cap }
+    pub fn vram_used_bytes(&self) -> usize { self.vram_used }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.reset_seq_slot(0)?;
+        self.suffix.clear();
+        if let Some(df2) = &mut self.dflash2 {
+            df2.reset(&self.stream)?;
+        }
+        self.stream.synchronize()
+    }
+
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        ensure!(slot < self.n_slots, "slot {slot} >= n_slots {}", self.n_slots);
+        let s = &mut self.slots[slot];
+        s.ple_hist.zero_async(&self.stream)?;
+        for g in &s.gdn {
+            g.ssm_state.zero_async(&self.stream)?;
+            g.conv_state.zero_async(&self.stream)?;
+        }
+        for q in &s.qsa {
+            q.idx_k_tail.zero_async(&self.stream)?;
+        }
+        s.ple_prev = [None, None];
+        s.pos = 0;
+        s.suffix.clear();
+        Ok(())
+    }
+
+    fn fill_ple_host_seq(&mut self, slot: usize, toks: &[u32], advance_prev: bool) {
+        let Some(ple) = &self.weights.ple_table else {
+            return;
+        };
+        let mut prev = self.slots[slot].ple_prev;
+        let dst_bytes = self.scratch.ple_emb_host.host_slice_mut();
+        let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
+        let ed = self.cfg.ple_embed_dim;
+        for (i, &tok) in toks.iter().enumerate() {
+            ple.gather_token_bf16(tok, &prev, &mut dst_u16[i * ed..(i + 1) * ed]);
+            prev = [Some(tok), prev[0]];
+        }
+        if advance_prev {
+            self.slots[slot].ple_prev = prev;
+        }
+    }
+
+    fn fill_ple_host_batched(&mut self, slot_ids: &[usize], toks: &[u32]) {
+        let Some(ple) = &self.weights.ple_table else {
+            return;
+        };
+        let dst_bytes = self.scratch.ple_emb_host.host_slice_mut();
+        let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
+        let ed = self.cfg.ple_embed_dim;
+        for (b, (&sl, &tok)) in slot_ids.iter().zip(toks.iter()).enumerate() {
+            let prev = self.slots[sl].ple_prev;
+            ple.gather_token_bf16(tok, &prev, &mut dst_u16[b * ed..(b + 1) * ed]);
+            self.slots[sl].ple_prev = [Some(tok), prev[0]];
+        }
+    }
+
+    /// Launch Hyper-Connection mix (`hc_down_inject -> silu_split -> hc_up_mix_fused` or prefill GEMM).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_hc_mix(
+        &self,
+        hc_w: &crate::qwen4_weights::Qwen4HcWeights,
+        m: usize,
+        tap_col_off: Option<usize>,
+        mxfp8_sc: Option<(u64, u64)>,
+    ) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let hc = self.cfg.hc_count;
+        let hc_dim = self.cfg.hc_dim();
+        let lr = self.cfg.hc_lowrank;
+        let down_rows = if hc_w.has_inject { lr + hc } else { lr };
+        let use_pdl = !env_flag("INK_NO_PDL");
+
+        // 1. `lo_inj_f32 = W_down_inject @ xn_hc`
+        // Split-K=8 Hardware FP8->F16 Tensor-Core `q4_hc_down_splitk_fp8` for `1 <= m <= 16, hc_dim == 8192`:
+        // Launches `17 * 8 = 136` CTAs (vs 17 CTAs in `ink2_rows_gemm_nt128_1`), cutting 81 `hc_down` calls by ~3X!
+        let split_k = if m == 1 && env_flag("Q4_HC_DOWN_M1") && hc_dim == 8192 && !env_flag("Q4_NO_HC_DOWN_SK") {
+            if let Some((wd_codes, wd_scales)) = hc_w.down_inject.fp8_ptrs() {
+                let mut da = Q4HcMixArgs {
+                    xn_bf16: self.scratch.xn_hc.ptr(),
+                    w_down_codes: wd_codes,
+                    w_down_scales: wd_scales,
+                    part_buf: self.scratch.hc_lo_inj.ptr(),
+                    m: 1,
+                    hidden: h as i32,
+                    hc: hc as i32,
+                    lr: lr as i32,
+                    has_inject: i32::from(hc_w.has_inject),
+                    ..Default::default()
+                };
+                let mut lcfg_d = LaunchConfig::new([(down_rows as u32).div_ceil(4), 2, 1], [128, 1, 1], &self.stream);
+                lcfg_d.pdl = use_pdl;
+                unsafe { self.kernels.launch("q4_hc_down_m1_fp8", &lcfg_d, &mut da)? };
+                2
+            } else {
+                hc_w.down_inject.as_ref().gemm_f32_ex(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.xn_hc.ptr(),
+                    self.scratch.hc_lo_inj.ptr(),
+                    m,
+                    down_rows,
+                    hc_dim,
+                    mxfp8_sc,
+                )?;
+                1
+            }
+        } else if m <= 16 && hc_dim == 8192 && !env_flag("Q4_NO_HC_DOWN_SK") {
+            if let Some((wd_codes, wd_scales)) = hc_w.down_inject.fp8_ptrs() {
+                let mut da = Q4HcMixArgs {
+                    xn_bf16: self.scratch.xn_hc.ptr(),
+                    w_down_codes: wd_codes,
+                    w_down_scales: wd_scales,
+                    part_buf: self.scratch.hc_lo_inj.ptr(),
+                    m: m as i32,
+                    hidden: h as i32,
+                    hc: hc as i32,
+                    lr: lr as i32,
+                    has_inject: i32::from(hc_w.has_inject),
+                    ..Default::default()
+                };
+                let mut lcfg_d = LaunchConfig::new([(down_rows as u32).div_ceil(16), 8, 1], [128, 1, 1], &self.stream);
+                lcfg_d.pdl = use_pdl;
+                unsafe { self.kernels.launch("q4_hc_down_splitk_fp8", &lcfg_d, &mut da)? };
+                8
+            } else {
+                hc_w.down_inject.as_ref().gemm_f32_ex(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.xn_hc.ptr(),
+                    self.scratch.hc_lo_inj.ptr(),
+                    m,
+                    down_rows,
+                    hc_dim,
+                    mxfp8_sc,
+                )?;
+                1
+            }
+        } else if m > 16 && m * 4 <= self.chunk && hc_dim == 8192 && !env_flag("Q4_NO_HC_DOWN_SK") {
+            let sk = if m <= 512 { 4u32 } else { 2u32 };
+            if hc_w.down_inject.as_ref().gemm_f32_splitk_ex(
+                &self.kernels,
+                &self.stream,
+                self.scratch.xn_hc.ptr(),
+                self.scratch.hc_lo_inj.ptr(),
+                m,
+                down_rows,
+                hc_dim,
+                sk,
+                mxfp8_sc,
+            )? {
+                sk as i32
+            } else {
+                hc_w.down_inject.as_ref().gemm_f32_ex(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.xn_hc.ptr(),
+                    self.scratch.hc_lo_inj.ptr(),
+                    m,
+                    down_rows,
+                    hc_dim,
+                    mxfp8_sc,
+                )?;
+                1
+            }
+        } else {
+            hc_w.down_inject.as_ref().gemm_f32_ex(
+                &self.kernels,
+                &self.stream,
+                self.scratch.xn_hc.ptr(),
+                self.scratch.hc_lo_inj.ptr(),
+                m,
+                down_rows,
+                hc_dim,
+                mxfp8_sc,
+            )?;
+            1
+        };
+
+        // 2. `lo_bf16 = silu(lo / hc)`, `inject = inj / hc`
+        let mut sa = Q4HcMixArgs {
+            part_buf: self.scratch.hc_lo_inj.ptr(),
+            lo_bf16: self.scratch.hc_lo_bf16.ptr(),
+            inject_out: if hc_w.has_inject { self.scratch.hc_inject.ptr() } else { 0 },
+            m: m as i32,
+            hidden: h as i32,
+            hc: hc as i32,
+            lr: lr as i32,
+            has_inject: i32::from(hc_w.has_inject),
+            is_mxfp8: split_k,
+            ..Default::default()
+        };
+        let mut lcfg_s = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream);
+        lcfg_s.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_hc_silu_split", &lcfg_s, &mut sa)? };
+
+        let (tap_out, tap_stride, tap_off) = match tap_col_off {
+            Some(off) => (self.scratch.df2_taps.ptr(), (5 * h) as i32, off as i32),
+            None => (0, 0, 0),
+        };
+
+        // 3. `mixed = mean_c(xn_hc[c] * sigmoid(W_up @ lo_bf16))`
+        // Fused hardware FP8->F16 Tensor-Core `q4_hc_up_mix_tc` for `1 <= m <= 16` (100% row-invariant bit-exact,
+        // eliminates 81 `[M, 8192]` DRAM round-trips and 81 `q4_hc_gate_mix` launches per step!).
+        if m <= 16 && lr == 256 && hc == 4 {
+            if let Some((wu_codes, wu_scales)) = hc_w.up.fp8_ptrs() {
+                let mut ua = Q4HcMixArgs {
+                    xn_bf16: self.scratch.xn_hc.ptr(),
+                    w_up_codes: wu_codes,
+                    w_up_scales: wu_scales,
+                    lo_bf16: self.scratch.hc_lo_bf16.ptr(),
+                    mixed_out: self.scratch.mixed_bf16.ptr(),
+                    tap_out,
+                    m: m as i32,
+                    hidden: h as i32,
+                    hc: hc as i32,
+                    lr: lr as i32,
+                    is_mxfp8: 0,
+                    tap_stride,
+                    tap_col_off: tap_off,
+                    ..Default::default()
+                };
+                let mut lcfg_u = LaunchConfig::new([(h as u32).div_ceil(16), 1, 1], [128, 1, 1], &self.stream);
+                lcfg_u.pdl = use_pdl;
+                return unsafe { self.kernels.launch("q4_hc_up_mix_tc", &lcfg_u, &mut ua) };
+            }
+        }
+        {
+            hc_w.up.as_ref().gemm_bf16_ex(
+                &self.kernels,
+                &self.stream,
+                self.scratch.hc_lo_bf16.ptr(),
+                self.scratch.hc_gate_bf16.ptr(),
+                m,
+                hc_dim,
+                lr,
+                mxfp8_sc,
+            )?;
+            let mut ga = Q4HcMixArgs {
+                xn_bf16: self.scratch.xn_hc.ptr(),
+                gate_f32: self.scratch.hc_gate_bf16.ptr(),
+                mixed_out: self.scratch.mixed_bf16.ptr(),
+                tap_out,
+                m: m as i32,
+                hidden: h as i32,
+                hc: hc as i32,
+                lr: lr as i32,
+                tap_stride,
+                tap_col_off: tap_off,
+                ..Default::default()
+            };
+            let mut lcfg_g = LaunchConfig::new([(h as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream);
+            lcfg_g.pdl = use_pdl;
+            unsafe { self.kernels.launch("q4_hc_gate_mix", &lcfg_g, &mut ga)? };
+        }
+        Ok(())
+    }
+
+    /// Launch MoE (256 experts, top-8 softmax) + Shared Expert for `m` tokens (`mixed_bf16 -> blk_out`).
+    fn launch_moe_and_shexp(
+        &self,
+        lw: &Qwen4LayerWeights,
+        m: usize,
+        mxfp8_sc: Option<(u64, u64)>,
+    ) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let e = self.cfg.num_experts;
+        let top_k = self.cfg.num_experts_per_tok;
+        let inter = self.cfg.moe_intermediate_size;
+        let inter_sh = self.cfg.shared_expert_intermediate_size;
+        let use_pdl = !env_flag("INK_NO_PDL");
+
+        // 1. Shared Expert (`w13 -> swiglu_gated -> down`)
+        lw.shexp_w13.as_ref().gemm_bf16_ex(
+            &self.kernels,
+            &self.stream,
+            self.scratch.mixed_bf16.ptr(),
+            self.scratch.shexp_w13.ptr(),
+            m,
+            2 * inter_sh,
+            h,
+            mxfp8_sc,
+        )?;
+        let mut sh_a = Q4ShexpArgs {
+            w13_out: self.scratch.shexp_w13.ptr(),
+            gate_inp_w: lw.shexp_gate_inp.ptr(),
+            x_in: self.scratch.mixed_bf16.ptr(),
+            mid_out: self.scratch.shexp_mid.ptr(),
+            m: m as i32,
+            hidden: h as i32,
+            inter: inter_sh as i32,
+            top_k: top_k as i32,
+            ..Default::default()
+        };
+        let mut lcfg_sh = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream);
+        lcfg_sh.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_shexp_swiglu_gated", &lcfg_sh, &mut sh_a)? };
+        lw.shexp_down.as_ref().gemm_bf16_ex(
+            &self.kernels,
+            &self.stream,
+            self.scratch.shexp_mid.ptr(),
+            self.scratch.shexp_out.ptr(),
+            m,
+            h,
+            inter_sh,
+            mxfp8_sc,
+        )?;
+
+        // 2. Routed MoE (`ink2_moe_prep_fused` for `m <= 64`, or `launch_bf16_linear_f32` + `route_topk8` + `build_offsets` + `quant_x` for prefill)
+        let DevExperts::Nvfp4 {
+            w13,
+            w13_scale,
+            w13_amax,
+            w13_denom,
+            w2,
+            w2_scale,
+            w2_amax,
+            w2_denom,
+            repacked,
+        } = &lw.experts
+        else {
+            bail!("Qwen4Cuda requires NVFP4 experts");
+        };
+
+        let use_m8 = m <= 64 && *repacked && !env_flag("Q4_NO_MOE_M8");
+        if m <= 64 {
+            let mut pf = Ink2MoePrepFusedArgs {
+                x: self.scratch.mixed_bf16.ptr(),
+                gate_w: lw.gate_w.ptr(),
+                bias: 0,
+                logits_scratch: self.scratch.moe_logits.ptr(),
+                out_ids: self.scratch.moe_ids.ptr(),
+                out_weights: self.scratch.moe_weights.ptr(),
+                dst2src: self.scratch.moe_dst2src.ptr(),
+                expert_offsets: self.scratch.moe_offsets.ptr(),
+                x_q: self.scratch.moe_xq.ptr(),
+                x_scale: self.scratch.moe_xs.ptr(),
+                x_amax: self.scratch.moe_xamax.ptr(),
+                tokens: m as i32,
+                hidden: h as i32,
+                n_experts: e as i32,
+                top_k: top_k as i32,
+                route_scale: 1.0,
+                is_mxfp8: (if use_m8 { 4 } else { 0 }) | 8, // bit 2 = want_bdesc, bit 3 = softmax_route!
+            };
+            let rtr_ctas = if e == 256 && h == 2048 {
+                64u32 // split2_q4_rtr: 64 CTAs saturating Blackwell SMs (-0.47ms/round!)
+            } else {
+                (e as u32).div_ceil(8)
+            };
+            let mut lcfg_pf = LaunchConfig::new([m as u32 + rtr_ctas, 1, 1], [256, 1, 1], &self.stream);
+            lcfg_pf.pdl = use_pdl;
+            unsafe { self.kernels.launch("ink2_moe_prep_fused", &lcfg_pf, &mut pf)? };
+        } else {
+            crate::weights::launch_bf16_linear_f32(
+                &self.kernels,
+                &self.stream,
+                self.scratch.mixed_bf16.ptr(),
+                lw.gate_w.ptr(),
+                self.scratch.moe_logits.ptr(),
+                m,
+                e,
+                h,
+            )?;
+            let mut ra = Ink2RouteArgs {
+                logits: self.scratch.moe_logits.ptr(),
+                bias: 0,
+                out_ids: self.scratch.moe_ids.ptr(),
+                out_weights: self.scratch.moe_weights.ptr(),
+                tokens: m as i32,
+                n_experts: e as i32,
+                top_k: top_k as i32,
+                logits_is_bf16: 2, // softmax routing!
+                route_scale: 1.0,
+                _pad: 0,
+            };
+            unsafe { self.kernels.launch("ink2_route_topk8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut ra)? };
+            let mut ba = Ink2MoeBuildOffsetsArgs {
+                ids: self.scratch.moe_ids.ptr(),
+                dst2src: self.scratch.moe_dst2src.ptr(),
+                expert_offsets: self.scratch.moe_offsets.ptr(),
+                total_pairs: (m * top_k) as i32,
+                n_experts: e as i32,
+            };
+            unsafe { self.kernels.launch("ink2_moe_build_offsets", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ba)? };
+            let mut qa = Ink2MoeNvfp4Args {
+                x: self.scratch.mixed_bf16.ptr(),
+                x_q: self.scratch.moe_xq.ptr(),
+                x_scale: self.scratch.moe_xs.ptr(),
+                x_amax: self.scratch.moe_xamax.ptr(),
+                tokens: m as i32,
+                hidden: h as i32,
+                ..Default::default()
+            };
+            unsafe { self.kernels.launch("ink2_nvfp4_quant_x", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut qa)? };
+        }
+
+        // 3. NVFP4 MoE W13 + SwiGLU + quant_mid + W2 (`_pad = repacked | 4` enables Qwen4 dual-amax + post-W2 router weight!)
+        let mut ma = Ink2MoeNvfp4Args {
+            x: self.scratch.mixed_bf16.ptr(),
+            ids: self.scratch.moe_ids.ptr(),
+            weights: self.scratch.moe_weights.ptr(),
+            dst2src: self.scratch.moe_dst2src.ptr(),
+            expert_offsets: self.scratch.moe_offsets.ptr(),
+            w13: w13.ptr(),
+            w13_scale: w13_scale.ptr(),
+            w13_amax: w13_amax.ptr(),
+            w13_denom: w13_denom.ptr(),
+            w2: w2.ptr(),
+            w2_scale: w2_scale.ptr(),
+            w2_amax: w2_amax.ptr(),
+            w2_denom: w2_denom.ptr(),
+            x_q: self.scratch.moe_xq.ptr(),
+            x_scale: self.scratch.moe_xs.ptr(),
+            x_amax: self.scratch.moe_xamax.ptr(),
+            mid_bf16: self.scratch.moe_mid_bf16.ptr(),
+            mid_q: self.scratch.moe_mid_q.ptr(),
+            mid_scale: self.scratch.moe_mid_s.ptr(),
+            mid_amax: self.scratch.moe_mid_amax.ptr(),
+            partials: self.scratch.moe_partials.ptr(),
+            out: self.scratch.blk_out.ptr(),
+            tokens: m as i32,
+            hidden: h as i32,
+            inter: inter as i32,
+            n_experts: e as i32,
+            top_k: top_k as i32,
+            gate_cap: 0.0,
+            up_cap: 0.0,
+            _pad: i32::from(*repacked) | 4, // bit 2 = qwen4_moe!
+        };
+
+        let split_m64 = use_m8 && m == 1;
+        ma._pad = i32::from(*repacked) | 4 | if split_m64 { 8 } else { 0 }; // bit 2 = qwen4_moe, bit 3 = 64 rows/CTA on m=1
+
+        if use_m8 {
+            let max_batches = (m * top_k).min(512) as u32;
+            let tile_rows = if split_m64 { 64 } else { 128 };
+            let groups_w13 = (2 * inter).div_ceil(tile_rows) as u32;
+            let mut lcfg_w13 = LaunchConfig::new([max_batches, groups_w13, 1], [128, 1, 1], &self.stream);
+            lcfg_w13.pdl = use_pdl;
+            unsafe { self.kernels.launch("ink2_nvfp4_w13_m8", &lcfg_w13, &mut ma)? };
+
+            let mut lcfg_qm = LaunchConfig::new([(m * top_k) as u32, 1, 1], [128, 1, 1], &self.stream);
+            lcfg_qm.pdl = use_pdl;
+            unsafe { self.kernels.launch("ink2_nvfp4_quant_mid", &lcfg_qm, &mut ma)? };
+
+            let groups_w2 = h.div_ceil(tile_rows) as u32;
+            let mut lcfg_w2 = LaunchConfig::new([max_batches, groups_w2, 1], [128, 1, 1], &self.stream);
+            lcfg_w2.pdl = use_pdl;
+            unsafe { self.kernels.launch("ink2_nvfp4_w2_m8", &lcfg_w2, &mut ma)? };
+        } else {
+            let grid_pool = self.persistent_grid.max(170);
+            let mut lcfg_w13 = LaunchConfig::new([grid_pool, 1, 1], [128, 1, 1], &self.stream);
+            lcfg_w13.pdl = use_pdl;
+            unsafe { self.kernels.launch("ink2_nvfp4_w13_swiglu", &lcfg_w13, &mut ma)? };
+
+            let mut lcfg_qm = LaunchConfig::new([(m * top_k) as u32, 1, 1], [128, 1, 1], &self.stream);
+            lcfg_qm.pdl = use_pdl;
+            unsafe { self.kernels.launch("ink2_nvfp4_quant_mid", &lcfg_qm, &mut ma)? };
+
+            unsafe { self.kernels.launch("ink2_nvfp4_w2", &lcfg_w13, &mut ma)? };
+        }
+        Ok(())
+    }
+
+    /// Core 40-layer forward pass (`tok_ids_ptr [m]` -> `mixed_bf16 [m, H]` ready for LM head).
+    /// - `batched == false`: single-slot `slot` (`m = 1`, `m = 8` verify, or `m = prefill chunk`).
+    ///   If `d_pos != 0`, uses device `*d_pos` (CUDA-Graph safe!).
+    ///   If `spec_verify`, leaves GDN/PLE state untouched and records GDN taps for `q4_gdn_commit_all`!
+    /// - `batched == true`: multi-slot batched decode (`m = B` independent slots of 1 token each).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_body(
+        &self,
+        slot: usize,
+        tok_ids_ptr: u64,
+        m: usize,
+        start_pos: usize,
+        d_pos: u64,
+        spec_verify: bool,
+        batched: bool,
+        capture_df2_taps: bool,
+        force_dense_qsa: bool,
+    ) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let hc = self.cfg.hc_count;
+        let hc_dim = self.cfg.hc_dim();
+        let use_pdl = !env_flag("INK_NO_PDL");
+        let mxfp8_sc = if m > 16 {
+            Some((self.scratch.mxfp8_xq.ptr(), self.scratch.mxfp8_xs.ptr()))
+        } else {
+            None
+        };
+        let state_is_bf16 = self.n_slots > 1 || env_flag("Q4_SSM_BF16");
+
+        // 1. Token embedding + 4-stream HC init
+        let mut ea = Q4EmbedHcArgs {
+            tokens: tok_ids_ptr,
+            embed_w: self.weights.embed_w.ptr(),
+            res_hc: self.scratch.res_hc.ptr(),
+            m: m as i32,
+            hidden: h as i32,
+            hc: hc as i32,
+            _pad: 0,
+        };
+        let mut lcfg_e = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream);
+        lcfg_e.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_embed_hc", &lcfg_e, &mut ea)? };
+
+        let df2_taps = self.dflash2.as_ref().map(|d| d.cfg.target_layer_ids.as_slice());
+
+        let mut gdn_idx = 0usize;
+        let mut qsa_idx = 0usize;
+
+        for (l, lw) in self.weights.layers.iter().enumerate() {
+            // Optional PLE at Layer 1 (before attn_hc!)
+            if let Some(ple_w) = &lw.ple {
+                // Fast 1-shot async UVA copy `ple_emb_host -> ple_emb_dev` (`2us` vs `2.32ms` repeated PCIe reads!)
+                crate::runtime::copy_uva_async(
+                    self.scratch.ple_emb_dev.ptr(),
+                    self.scratch.ple_emb_host.ptr(),
+                    m * self.cfg.ple_embed_dim * 2,
+                    &self.stream,
+                )?;
+                // Project `ple_emb_dev [m, ple_embed_dim]` -> `ple_kv_out [m, (hc+1)*H]`
+                ple_w.kv_proj.as_ref().gemm_bf16_ex(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.ple_emb_dev.ptr(),
+                    self.scratch.ple_kv_out.ptr(),
+                    m,
+                    (hc + 1) * h,
+                    self.cfg.ple_embed_dim,
+                    mxfp8_sc,
+                )?;
+                let mut pa = Q4PleArgs {
+                    res_hc: self.scratch.res_hc.ptr(),
+                    ple_kv: self.scratch.ple_kv_out.ptr(),
+                    norm_key: ple_w.norm_key.ptr(),
+                    norm_query: ple_w.norm_query.ptr(),
+                    norm_conv: ple_w.norm_conv.ptr(),
+                    conv1d_w: ple_w.conv1d.ptr(),
+                    conv_hist: if batched { 0 } else { self.slots[slot].ple_hist.ptr() },
+                    gated_buf: self.scratch.ple_gated.ptr(),
+                    normed_buf: self.scratch.ple_normed.ptr(),
+                    d_accepted: 0,
+                    slot_hist_ptrs: if batched { self.scratch.b_out_ple.ptr() } else { 0 },
+                    m: m as i32,
+                    hidden: h as i32,
+                    hc: hc as i32,
+                    kern: self.cfg.ple_conv_kernel_size as i32,
+                    dil: self.cfg.ngram_size as i32,
+                    accepted: if batched && spec_verify { self.cur_batch_spec_w as i32 } else { 0 },
+                    update_hist: i32::from(!spec_verify),
+                    eps: self.cfg.rms_norm_eps,
+                };
+                let mut lcfg_pg = LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream);
+                lcfg_pg.pdl = use_pdl;
+                unsafe { self.kernels.launch("q4_ple_gate_norm", &lcfg_pg, &mut pa)? };
+
+                let mut lcfg_pc = LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream);
+                lcfg_pc.pdl = use_pdl;
+                unsafe { self.kernels.launch("q4_ple_conv_add", &lcfg_pc, &mut pa)? };
+            }
+
+            // Attn HC norm (for l == 0 or PLE layer; for l > 0 non-PLE, fused with previous layer's MLP combine!)
+            if l == 0 || lw.ple.is_some() {
+                let mut na = Q4HcNormArgs {
+                    res_hc: self.scratch.res_hc.ptr(),
+                    blk_out: 0,
+                    shexp_out: 0,
+                    inject: 0,
+                    w_norm: lw.attn_hc.norm.ptr(),
+                    xn_out: self.scratch.xn_hc.ptr(),
+                    m: m as i32,
+                    hidden: h as i32,
+                    hc: hc as i32,
+                    eps: self.cfg.rms_norm_eps,
+                };
+                let mut lcfg_n = LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream);
+                lcfg_n.pdl = use_pdl;
+                unsafe { self.kernels.launch("q4_hc_combine_norm", &lcfg_n, &mut na)? };
+            }
+
+            // DFlash2 taps: layer `tid + 1`'s `attn_hc` mixed output (e.g. `l in [20, 24, 28, 32, 36]`)!
+            let tap_col_off = if capture_df2_taps && l > 0 {
+                df2_taps.and_then(|ids| ids.iter().position(|&tid| tid + 1 == l)).map(|ti| ti * h)
+            } else {
+                None
+            };
+            self.launch_hc_mix(&lw.attn_hc, m, tap_col_off, mxfp8_sc)?;
+
+            // Token Mixer: GDN or QSA
+            match &lw.mixer {
+                Qwen4MixerWeights::Gdn(gw) => {
+                    let cd = self.cfg.gdn_conv_dim();
+                    let vd = self.cfg.gdn_val_dim();
+                    let kd = self.cfg.gdn_key_dim();
+                    let nv = self.cfg.linear_num_value_heads;
+                    let nk = self.cfg.linear_num_key_heads;
+                    let ds = self.cfg.linear_value_head_dim;
+
+                    let seq_w = if batched && spec_verify { self.cur_batch_spec_w } else if batched { 1usize } else { m };
+                    let batch_b = if batched { m / seq_w } else { 1usize };
+                    let tap_layer_stride = if batched { m } else { MAX_VERIFY_W };
+                    let qkvz_stride = cd + vd + 2 * nv;
+                    let qkvz_dst = if spec_verify {
+                        self.scratch.gdn_tap_qkv.ptr() + (gdn_idx * tap_layer_stride * qkvz_stride * 2) as u64
+                    } else {
+                        self.scratch.gdn_qkvz.ptr()
+                    };
+                    gw.qkvz_ba.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.mixed_bf16.ptr(), qkvz_dst, m, qkvz_stride, h, mxfp8_sc)?;
+
+                    let (k_dst, v_dst, b_dst, d_dst) = if spec_verify {
+                        (
+                            self.scratch.gdn_tap_k.ptr() + (gdn_idx * tap_layer_stride * kd * 4) as u64,
+                            self.scratch.gdn_tap_v.ptr() + (gdn_idx * tap_layer_stride * vd * 4) as u64,
+                            self.scratch.gdn_tap_beta.ptr() + (gdn_idx * tap_layer_stride * nv * 4) as u64,
+                            self.scratch.gdn_tap_decay.ptr() + (gdn_idx * tap_layer_stride * nv * 4) as u64,
+                        )
+                    } else {
+                        (
+                            self.scratch.gdn_k.ptr(),
+                            self.scratch.gdn_v.ptr(),
+                            self.scratch.gdn_beta.ptr(),
+                            self.scratch.gdn_decay.ptr(),
+                        )
+                    };
+
+                    let mut gp = Q4GdnPrepArgs {
+                        qkvz: qkvz_dst,
+                        ba: 0, // packed at offset `cd + vd` inside `qkvz`!
+                        conv1d_w: gw.conv1d.ptr(),
+                        dt_bias: gw.dt_bias.ptr(),
+                        ssm_a: gw.ssm_a.ptr(),
+                        conv_state: if batched { 0 } else { self.slots[slot].gdn[gdn_idx].conv_state.ptr() },
+                        slot_conv_ptrs: if batched {
+                            self.scratch.b_out_gdn_c.ptr() + (gdn_idx * batch_b * 8) as u64
+                        } else {
+                            0
+                        },
+                        q_out: self.scratch.gdn_q.ptr(),
+                        k_out: k_dst,
+                        v_out: v_dst,
+                        beta_out: b_dst,
+                        decay_out: d_dst,
+                        m: m as i32,
+                        n_k_heads: nk as i32,
+                        n_v_heads: nv as i32,
+                        d_state: ds as i32,
+                        kern: self.cfg.linear_conv_kernel_dim as i32,
+                        update_conv: i32::from(!spec_verify),
+                        eps: self.cfg.rms_norm_eps,
+                        _pad: if batched && spec_verify { seq_w as i32 } else { 0 },
+                    };
+                    if !batched && m > 16 {
+                        let mut lcfg_gp = LaunchConfig::new([(2 * nk + nv + 1) as u32, (m as u32).div_ceil(16), 1], [128, 1, 1], &self.stream);
+                        lcfg_gp.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_gdn_prep_prefill", &lcfg_gp, &mut gp)? };
+                        if !spec_verify {
+                            let mut lcfg_ct = LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream);
+                            lcfg_ct.pdl = use_pdl;
+                            unsafe { self.kernels.launch("q4_gdn_conv_tail", &lcfg_ct, &mut gp)? };
+                        }
+                    } else {
+                        let mut lcfg_gp = LaunchConfig::new([(2 * nk + nv + 1) as u32, if batched { batch_b as u32 } else { 1 }, 1], [128, 1, 1], &self.stream);
+                        lcfg_gp.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_gdn_prep", &lcfg_gp, &mut gp)? };
+                    }
+
+                    let mut gd = Q4GdnDeltaArgs {
+                        q_in: self.scratch.gdn_q.ptr(),
+                        k_in: k_dst,
+                        v_in: v_dst,
+                        beta_in: b_dst,
+                        decay_in: d_dst,
+                        qkvz: qkvz_dst,
+                        ssm_norm: gw.ssm_norm.ptr(),
+                        ssm_state: if batched { 0 } else { self.slots[slot].gdn[gdn_idx].ssm_state.ptr() },
+                        slot_ssm_ptrs: if batched {
+                            self.scratch.b_out_gdn_s.ptr() + (gdn_idx * batch_b * 8) as u64
+                        } else {
+                            0
+                        },
+                        attn_raw: self.scratch.gdn_attn_raw.ptr(),
+                        gated_out: self.scratch.gdn_gated.ptr(),
+                        seq_tokens: seq_w as i32,
+                        batch_b: batch_b as i32,
+                        n_k_heads: nk as i32,
+                        n_v_heads: nv as i32,
+                        d_state: ds as i32,
+                        state_is_bf16: i32::from(state_is_bf16),
+                        update_state: i32::from(!spec_verify),
+                        sigmoid_gate: i32::from(self.cfg.gdn_sigmoid_gate),
+                        eps: self.cfg.rms_norm_eps,
+                        _pad: (2 * nv) as i32,
+                    };
+                    if !batched && m >= 32 && !env_flag("Q4_NO_GDN_CHUNK32") {
+                        let n_chunks = m.div_ceil(32) as u32;
+                        let mut wy_p = Q4GdnDeltaArgs {
+                            q_in: self.scratch.gdn_q.ptr(),
+                            k_in: k_dst,
+                            v_in: v_dst,
+                            beta_in: b_dst,
+                            decay_in: d_dst,
+                            qkvz: self.scratch.gdn_wy_ksc.ptr(),
+                            ssm_norm: 0,
+                            ssm_state: self.scratch.gdn_wy_w.ptr(),
+                            slot_ssm_ptrs: self.scratch.gdn_wy_qk.ptr(),
+                            attn_raw: self.scratch.gdn_wy_g.ptr(),
+                            gated_out: self.scratch.gdn_wy_u.ptr(),
+                            seq_tokens: m as i32,
+                            batch_b: 1,
+                            n_k_heads: nk as i32,
+                            n_v_heads: nv as i32,
+                            d_state: ds as i32,
+                            state_is_bf16: i32::from(state_is_bf16),
+                            update_state: i32::from(!spec_verify),
+                            sigmoid_gate: i32::from(self.cfg.gdn_sigmoid_gate),
+                            eps: self.cfg.rms_norm_eps,
+                            _pad: (2 * nv) as i32,
+                        };
+                        let mut lcfg_wyp = LaunchConfig::new([nv as u32, n_chunks, 1], [256, 1, 1], &self.stream);
+                        lcfg_wyp.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_gdn_wy_prep_chunk32", &lcfg_wyp, &mut wy_p)? };
+
+                        let mut wy_r = gd;
+                        wy_r.k_in = self.scratch.gdn_wy_w.ptr();
+                        wy_r.v_in = self.scratch.gdn_wy_u.ptr();
+                        wy_r.beta_in = self.scratch.gdn_wy_g.ptr();
+                        wy_r.decay_in = self.scratch.gdn_wy_qk.ptr();
+                        wy_r.qkvz = self.scratch.gdn_wy_ksc.ptr();
+                        let mut lcfg_gd = LaunchConfig::new([nv as u32, 8, 1], [64, 1, 1], &self.stream);
+                        lcfg_gd.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_gdn_prefill_chunk32", &lcfg_gd, &mut wy_r)? };
+
+                        let mut lcfg_ng = LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream);
+                        lcfg_ng.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_gdn_norm_gate", &lcfg_ng, &mut gd)? };
+                    } else if seq_w >= 4 {
+                        let mut lcfg_gd = LaunchConfig::new([nv as u32, batch_b as u32, 1], [512, 1, 1], &self.stream);
+                        lcfg_gd.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_gdn_deltarule_fast", &lcfg_gd, &mut gd)? };
+                        let mut lcfg_ng = LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream);
+                        lcfg_ng.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_gdn_norm_gate", &lcfg_ng, &mut gd)? };
+                    } else {
+                        let mut lcfg_gd = LaunchConfig::new([nv as u32, if batched { m as u32 } else { 1 }, 1], [512, 1, 1], &self.stream);
+                        lcfg_gd.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_gdn_deltarule", &lcfg_gd, &mut gd)? };
+                    }
+
+                    gw.out_proj.as_ref().gemm_bf16_ex(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.gdn_gated.ptr(),
+                        self.scratch.blk_out.ptr(),
+                        m,
+                        h,
+                        vd,
+                        mxfp8_sc,
+                    )?;
+                    gdn_idx += 1;
+                }
+                Qwen4MixerWeights::Qsa(qw) => {
+                    let nh = self.cfg.num_attention_heads;
+                    let nkv = self.cfg.num_key_value_heads;
+                    let hd = self.cfg.head_dim;
+                    let inh = self.cfg.indexer_n_heads;
+                    let ihd = self.cfg.indexer_head_dim;
+                    let kp = self.cfg.indexer_compress_ratio;
+                    let qsa_pack_cols = nh * 2 * hd + 2 * nkv * hd + (inh + 1) * ihd;
+
+                    qw.qkv_idx.as_ref().gemm_bf16_ex(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.mixed_bf16.ptr(),
+                        self.scratch.qsa_pack.ptr(),
+                        m,
+                        qsa_pack_cols,
+                        h,
+                        mxfp8_sc,
+                    )?;
+
+                    let qs = &self.slots[slot].qsa[qsa_idx];
+                    let pool_ptr = qs.idx_k_pool_and_sc.ptr();
+                    let pscale_ptr = pool_ptr + (self.scratch.max_pools * ihd) as u64;
+                    let tail_cap = if batched {
+                        self.scratch.max_pools
+                    } else if self.n_slots > 1 {
+                        kp
+                    } else {
+                        (self.chunk + kp).next_power_of_two()
+                    };
+
+                    let mut qp = Q4QsaPrepArgs {
+                        qkv_idx: self.scratch.qsa_pack.ptr(),
+                        q_norm: qw.q_norm.ptr(),
+                        k_norm: qw.k_norm.ptr(),
+                        idx_q_norm: qw.idx_q_norm.ptr(),
+                        idx_k_norm: qw.idx_k_norm.ptr(),
+                        k_cache: qs.k_cache.ptr(),
+                        v_cache: qs.v_cache.ptr(),
+                        kv_scales: qs.kv_scales.ptr(),
+                        idx_k_tail: qs.idx_k_tail.ptr(),
+                        idx_k_pool: pool_ptr,
+                        idx_k_pscale: pscale_ptr,
+                        q_out: self.scratch.qsa_q.ptr(),
+                        gate_out: self.scratch.qsa_gate.ptr(),
+                        idx_q_out: self.scratch.qsa_idx_q.ptr(),
+                        d_pos: if batched { self.scratch.b_slot_pos.ptr() } else { d_pos },
+                        slot_kv_base: if batched {
+                            self.scratch.b_out_qsa.ptr() + (qsa_idx * m * 5 * 8) as u64
+                        } else {
+                            0
+                        },
+                        m: m as i32,
+                        start_pos: start_pos as i32,
+                        nh: nh as i32,
+                        nkv: nkv as i32,
+                        hd: hd as i32,
+                        idx_nh: inh as i32,
+                        idx_hd: ihd as i32,
+                        rotary_dim: self.cfg.rotary_dim as i32,
+                        kpool: kp as i32,
+                        tail_cap: tail_cap as i32,
+                        kv_fp8: i32::from(self.opts.kv_fp8),
+                        batched: i32::from(batched),
+                        rope_theta: self.cfg.rope_theta,
+                        eps: self.cfg.rms_norm_eps,
+                    };
+                    let mut lcfg_qp = LaunchConfig::new([(nh + nkv + inh + 1) as u32, m as u32, 1], [256, 1, 1], &self.stream);
+                    lcfg_qp.pdl = use_pdl;
+                    unsafe { self.kernels.launch("q4_qsa_prep_append", &lcfg_qp, &mut qp)? };
+
+                    let mut lcfg_pu = LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &self.stream);
+                    lcfg_pu.pdl = use_pdl;
+                    unsafe { self.kernels.launch("q4_qsa_pool_update", &lcfg_pu, &mut qp)? };
+
+                    // Fast Tensor-Core FlashAttention-2 prefill for dense causal prefix (`pos < indexer_budget`)!
+                    let dense_m = if !batched && d_pos == 0 && hd == 256 && start_pos < self.cfg.indexer_budget {
+                        let avail = (self.cfg.indexer_budget - start_pos).min(m);
+                        if avail > 16 { avail } else { 0 }
+                    } else {
+                        0
+                    };
+                    if dense_m > 0 {
+                        let mut fa = Q4QsaAttendArgs {
+                            q_in: self.scratch.qsa_q.ptr(),
+                            gate_in: self.scratch.qsa_gate.ptr(),
+                            idx_q_in: 0,
+                            k_cache: qs.k_cache.ptr(),
+                            v_cache: qs.v_cache.ptr(),
+                            kv_scales: qs.kv_scales.ptr(),
+                            idx_k_pool: 0,
+                            idx_k_pscale: 0,
+                            pool_scores: 0,
+                            sel_indices: 0,
+                            sel_counts: 0,
+                            split_lse: 0,
+                            split_acc: 0,
+                            d_pos: 0,
+                            slot_kv_base: 0,
+                            out_bf16: self.scratch.qsa_attn_out.ptr(),
+                            m: dense_m as i32,
+                            start_pos: start_pos as i32,
+                            nh: nh as i32,
+                            nkv: nkv as i32,
+                            hd: hd as i32,
+                            idx_nh: inh as i32,
+                            idx_hd: ihd as i32,
+                            kpool: kp as i32,
+                            top_pools: (self.cfg.indexer_budget / kp) as i32,
+                            scores_stride: 0,
+                            sel_stride: 0,
+                            num_splits: 1,
+                            kv_fp8: i32::from(self.opts.kv_fp8),
+                            batched: 0,
+                        };
+                        let mut lcfg_fa = LaunchConfig::new([nh as u32, (dense_m as u32).div_ceil(64), 1], [128, 1, 1], &self.stream);
+                        lcfg_fa.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_qsa_prefill_fa2", &lcfg_fa, &mut fa)? };
+                    }
+                    if dense_m < m {
+                    // Sub-batch QSA indexer + attention in tiles of `qsa_scores_rows` (`256`) so prefill VRAM stays tiny!
+                    let top_pools = self.cfg.indexer_budget / kp;
+                    let sel_stride = self.cfg.indexer_budget + kp;
+                    let max_pools_vis = if force_dense_qsa {
+                        0
+                    } else if d_pos != 0 || batched {
+                        self.scratch.max_pools
+                    } else {
+                        ((start_pos + m) / kp).min(self.scratch.max_pools)
+                    };
+                    let rem_m = m - dense_m;
+                    let num_splits = if rem_m <= 16 {
+                        if force_dense_qsa { 4 } else { 8 }
+                    } else if rem_m < 128 && !force_dense_qsa {
+                        4
+                    } else {
+                        1 // >= 128 tokens -> 512 CTAs, direct out_bf16 epilogue, zero splitk_reduce!
+                    };
+
+                    for sub0 in (dense_m..m).step_by(self.scratch.qsa_scores_rows) {
+                        let sub_m = (m - sub0).min(self.scratch.qsa_scores_rows);
+                        let mut qa = Q4QsaAttendArgs {
+                            q_in: self.scratch.qsa_q.ptr() + (sub0 * nh * hd * 2) as u64,
+                            gate_in: self.scratch.qsa_gate.ptr() + (sub0 * nh * hd * 2) as u64,
+                            idx_q_in: self.scratch.qsa_idx_q.ptr() + (sub0 * inh * ihd * 2) as u64,
+                            k_cache: qs.k_cache.ptr(),
+                            v_cache: qs.v_cache.ptr(),
+                            kv_scales: qs.kv_scales.ptr(),
+                            idx_k_pool: pool_ptr,
+                            idx_k_pscale: pscale_ptr,
+                            pool_scores: self.scratch.qsa_pool_scores.ptr(),
+                            sel_indices: self.scratch.qsa_sel_indices.ptr(),
+                            sel_counts: self.scratch.qsa_sel_counts.ptr() + (sub0 * 4) as u64,
+                            split_lse: self.scratch.qsa_split_lse.ptr(),
+                            split_acc: self.scratch.qsa_split_acc.ptr(),
+                            d_pos: if batched {
+                                self.scratch.b_slot_pos.ptr() + (sub0 * 4) as u64
+                            } else {
+                                d_pos
+                            },
+                            slot_kv_base: if batched {
+                                self.scratch.b_out_qsa.ptr() + ((qsa_idx * m + sub0) * 5 * 8) as u64
+                            } else {
+                                0
+                            },
+                            out_bf16: self.scratch.qsa_attn_out.ptr() + (sub0 * nh * hd * 2) as u64,
+                            m: sub_m as i32,
+                            start_pos: (start_pos + sub0) as i32,
+                            nh: nh as i32,
+                            nkv: nkv as i32,
+                            hd: hd as i32,
+                            idx_nh: inh as i32,
+                            idx_hd: ihd as i32,
+                            kpool: kp as i32,
+                            top_pools: top_pools as i32,
+                            scores_stride: self.scratch.max_pools as i32,
+                            sel_stride: sel_stride as i32,
+                            num_splits: num_splits as i32,
+                            kv_fp8: i32::from(self.opts.kv_fp8),
+                            batched: i32::from(batched),
+                        };
+
+                        if !force_dense_qsa && (max_pools_vis > top_pools || d_pos != 0 || batched) {
+                            let grid_p = (max_pools_vis.max(1) as u32).div_ceil(8);
+                            let mut lcfg_sc = LaunchConfig::new([grid_p, sub_m as u32, 1], [256, 1, 1], &self.stream);
+                            lcfg_sc.pdl = use_pdl;
+                            unsafe { self.kernels.launch("q4_qsa_indexer_score", &lcfg_sc, &mut qa)? };
+
+                            let mut lcfg_tk = LaunchConfig::new([sub_m as u32, 1, 1], [256, 1, 1], &self.stream);
+                            lcfg_tk.pdl = use_pdl;
+                            unsafe { self.kernels.launch("q4_qsa_indexer_topk", &lcfg_tk, &mut qa)? };
+                        } else {
+                            // Dense causal fast path (`sel_counts = NULL` inside kernel!)
+                            qa.sel_counts = 0;
+                        }
+
+                        if self.opts.kv_fp8 && hd == 256 && nh / nkv == 8 && !env_flag("Q4_NO_QSA_TC") {
+                            let mut lcfg_at = LaunchConfig::new([(nkv * num_splits) as u32, sub_m as u32, 1], [128, 1, 1], &self.stream);
+                            lcfg_at.pdl = use_pdl;
+                            unsafe { self.kernels.launch("q4_qsa_attend_tc_splitk", &lcfg_at, &mut qa)? };
+                        } else {
+                            let mut lcfg_at = LaunchConfig::new([(nkv * num_splits) as u32, sub_m as u32, 1], [256, 1, 1], &self.stream);
+                            lcfg_at.pdl = use_pdl;
+                            unsafe { self.kernels.launch("q4_qsa_attend_splitk", &lcfg_at, &mut qa)? };
+                        }
+
+                        if num_splits > 1 {
+                            let mut lcfg_rd = LaunchConfig::new([nh as u32, sub_m as u32, 1], [256, 1, 1], &self.stream);
+                            lcfg_rd.pdl = use_pdl;
+                            unsafe { self.kernels.launch("q4_qsa_splitk_reduce", &lcfg_rd, &mut qa)? };
+                        }
+                    }
+                    }
+
+                    qw.o_proj.as_ref().gemm_bf16_ex(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.qsa_attn_out.ptr(),
+                        self.scratch.blk_out.ptr(),
+                        m,
+                        h,
+                        nh * hd,
+                        mxfp8_sc,
+                    )?;
+                    qsa_idx += 1;
+                }
+            }
+
+            // Fused Attn Combine + MLP HC Norm!
+            let mut mna = Q4HcNormArgs {
+                res_hc: self.scratch.res_hc.ptr(),
+                blk_out: self.scratch.blk_out.ptr(),
+                shexp_out: 0,
+                inject: self.scratch.hc_inject.ptr(),
+                w_norm: lw.mlp_hc.norm.ptr(),
+                xn_out: self.scratch.xn_hc.ptr(),
+                m: m as i32,
+                hidden: h as i32,
+                hc: hc as i32,
+                eps: self.cfg.rms_norm_eps,
+            };
+            let mut lcfg_mn = LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream);
+            lcfg_mn.pdl = use_pdl;
+            unsafe { self.kernels.launch("q4_hc_combine_norm", &lcfg_mn, &mut mna)? };
+
+            self.launch_hc_mix(&lw.mlp_hc, m, None, mxfp8_sc)?;
+            self.launch_moe_and_shexp(lw, m, mxfp8_sc)?;
+
+            // Fused MoE Partials + Shared Expert + MLP Combine + next layer's Attn HC Norm (or final `head_hc.norm`)!
+            let next_norm_ptr = if l + 1 < self.weights.layers.len() {
+                if self.weights.layers[l + 1].ple.is_some() {
+                    0 // PLE runs before next layer's attn_hc.norm!
+                } else {
+                    self.weights.layers[l + 1].attn_hc.norm.ptr()
+                }
+            } else {
+                self.weights.head_hc.norm.ptr()
+            };
+            let mut fna = Q4HcNormArgs {
+                res_hc: self.scratch.res_hc.ptr(),
+                blk_out: self.scratch.moe_partials.ptr(),
+                shexp_out: self.scratch.shexp_out.ptr(),
+                inject: self.scratch.hc_inject.ptr(),
+                w_norm: next_norm_ptr,
+                xn_out: if next_norm_ptr != 0 { self.scratch.xn_hc.ptr() } else { 0 },
+                m: m as i32,
+                hidden: h as i32,
+                hc: hc as i32,
+                eps: self.cfg.rms_norm_eps,
+            };
+            unsafe { self.kernels.launch("q4_moe_hc_combine_norm", &lcfg_mn, &mut fna)? };
+        }
+
+        // Final HC head mixer (`has_inject = false`) -> `mixed_bf16 [m, H]`
+        self.launch_hc_mix(&self.weights.head_hc, m, None, mxfp8_sc)?;
+        Ok(())
+    }
+
+    fn launch_lm_head_greedy(&self, x_ptr: u64, m: usize, out_tok_ptr: u64) -> Result<()> {
+        let spec_margin: f32 = std::env::var("INK_SPEC_MARGIN")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0)
+            .max(0.0);
+        if m > 16 && spec_margin <= 0.0 {
+            let mxfp8_sc = Some((self.scratch.mxfp8_xq.ptr(), self.scratch.mxfp8_xs.ptr()));
+            let h = self.cfg.hidden_size;
+            let step_rows = self.scratch.logits_cap;
+            for row0 in (0..m).step_by(step_rows) {
+                let sub_m = (m - row0).min(step_rows);
+                self.weights.lm_head.as_ref().gemm_f32_ex(
+                    &self.kernels,
+                    &self.stream,
+                    x_ptr + (row0 * h * 2) as u64,
+                    self.scratch.logits_f32.ptr(),
+                    sub_m,
+                    self.cfg.vocab_size,
+                    h,
+                    mxfp8_sc,
+                )?;
+                let mut sa = Ink2VocabRedArgs {
+                    logits: self.scratch.logits_f32.ptr(),
+                    draft_logits: 0,
+                    anchor_tok: 0,
+                    part_vals: 0,
+                    part_idxs: 0,
+                    out_tok: out_tok_ptr + (row0 * 4) as u64,
+                    temp_ptr: 0,
+                    rng_ptr: 0,
+                    rows: sub_m as i32,
+                    vocab_size: self.cfg.vocab_size as i32,
+                    unpadded_vocab: self.cfg.vocab_size as i32,
+                    num_parts: 0,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "ink2_sample_rows_f32",
+                        &LaunchConfig::new([sub_m as u32, 1, 1], [256, 1, 1], &self.stream),
+                        &mut sa,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        if spec_margin > 0.0 && m > 1 {
+            self.weights.lm_head.as_ref().launch_greedy_argmax_with_margin(
+                &self.kernels,
+                &self.stream,
+                x_ptr,
+                self.scratch.argmax_scratch.ptr(),
+                out_tok_ptr,
+                self.scratch.verify_toks_host.ptr(),
+                spec_margin,
+                m,
+                self.cfg.vocab_size,
+                self.cfg.hidden_size,
+                0.0,
+                self.cfg.vocab_size,
+            )
+        } else {
+            self.weights.lm_head.as_ref().launch_greedy_argmax(
+                &self.kernels,
+                &self.stream,
+                x_ptr,
+                self.scratch.argmax_scratch.ptr(),
+                out_tok_ptr,
+                m,
+                self.cfg.vocab_size,
+                self.cfg.hidden_size,
+                0.0,
+                self.cfg.vocab_size,
+            )
+        }
+    }
+
+    fn sample_logits_gpu(&self, x_ptr: u64, m: usize, cfgs: &[Option<(CudaSampleCfg, u64)>]) -> Result<Vec<u32>> {
+        let any_sampled = cfgs.iter().any(|c| c.is_some_and(|(s, _)| s.temp > 0.0));
+        if !any_sampled {
+            self.launch_lm_head_greedy(x_ptr, m, self.scratch.out_toks.ptr())?;
+            self.stream.synchronize()?;
+            let mut raw = vec![0i32; m];
+            self.scratch.out_toks.read(0, bytemuck::cast_slice_mut(&mut raw))?;
+            return Ok(raw.into_iter().map(|v| v as u32).collect());
+        }
+        self.weights.lm_head.as_ref().gemm_f32(
+            &self.kernels,
+            &self.stream,
+            x_ptr,
+            self.scratch.logits_f32.ptr(),
+            m,
+            self.cfg.vocab_size,
+            self.cfg.hidden_size,
+        )?;
+        let mut params = vec![0.0f32; m * 4];
+        let mut seeds = vec![0u64; m];
+        for (i, c) in cfgs.iter().enumerate() {
+            if let Some((sc, sd)) = c {
+                params[i * 4 + 0] = sc.temp;
+                params[i * 4 + 1] = sc.top_p;
+                params[i * 4 + 2] = sc.min_p;
+                params[i * 4 + 3] = sc.top_k as f32;
+                seeds[i] = *sd;
+            }
+        }
+        self.scratch.sample_temps.write_async(0, bytemuck::cast_slice(&params), &self.stream)?;
+        self.scratch.sample_seeds.write_async(0, bytemuck::cast_slice(&seeds), &self.stream)?;
+        let mut sa = Ink2VocabRedArgs {
+            logits: self.scratch.logits_f32.ptr(),
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: self.scratch.out_toks.ptr(),
+            temp_ptr: self.scratch.sample_temps.ptr(),
+            rng_ptr: self.scratch.sample_seeds.ptr(),
+            rows: m as i32,
+            vocab_size: self.cfg.vocab_size as i32,
+            unpadded_vocab: self.cfg.vocab_size as i32,
+            num_parts: 0,
+        };
+        unsafe {
+            self.kernels.launch("ink2_sample_rows_f32", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut sa)?;
+        }
+        self.stream.synchronize()?;
+        let mut raw = vec![0i32; m];
+        self.scratch.out_toks.read(0, bytemuck::cast_slice_mut(&mut raw))?;
+        Ok(raw.into_iter().map(|v| v as u32).collect())
+    }
+
+    /// Prefill a prompt into `slot` (chunked), optionally feeding DFlash2 context rings, and return first token.
+    pub fn prefill_slot(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        sample: Option<(&CudaSampleCfg, u64)>,
+        feed_df2: bool,
+    ) -> Result<u32> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        ensure!(prompt.len() < self.slot_ctx_cap, "prompt {} >= ctx {}", prompt.len(), self.slot_ctx_cap);
+        if feed_df2 {
+            if let Some(df2) = &mut self.dflash2 {
+                df2.note_tokens_async(&self.stream, &self.kernels, &self.weights.lm_head, prompt)?;
+            }
+        }
+        let mut pos = self.slots[slot].pos;
+        let mut last_m = 0usize;
+        for ch in prompt.chunks(self.chunk) {
+            let m = ch.len();
+            self.fill_ple_host_seq(slot, ch, true);
+            let ch_i32: Vec<i32> = ch.iter().map(|&t| t as i32).collect();
+            self.scratch.tok_ids.write_async(0, bytemuck::cast_slice(&ch_i32), &self.stream)?;
+            self.forward_body(slot, self.scratch.tok_ids.ptr(), m, pos, 0, false, false, feed_df2, pos + m <= self.cfg.indexer_budget)?;
+            if feed_df2 {
+                if let Some(df2) = &self.dflash2 {
+                    let mxfp8_sc = if m > 16 {
+                        Some((self.scratch.mxfp8_xq.ptr(), self.scratch.mxfp8_xs.ptr()))
+                    } else {
+                        None
+                    };
+                    df2.commit_context_batch(&self.stream, &self.kernels, self.scratch.df2_taps.ptr(), m, 1, slot, pos, 0, 0, 0, mxfp8_sc)?;
+                }
+            }
+            pos += m;
+            last_m = m;
+        }
+        self.slots[slot].pos = pos;
+        self.slots[slot].suffix.push_tokens(prompt);
+        let last_h_ptr = self.scratch.mixed_bf16.ptr() + ((last_m - 1) * self.cfg.hidden_size * 2) as u64;
+        let tok0 = self.sample_logits_gpu(last_h_ptr, 1, &[sample.map(|(c, s)| (*c, s))])?[0];
+        Ok(tok0)
+    }
+
+    fn ensure_graph_m1(&mut self, short_ctx: bool) -> Result<()> {
+        if env_flag("Q4_NO_GRAPH") {
+            return Ok(());
+        }
+        if (short_ctx && self.graph_m1_short.is_some()) || (!short_ctx && self.graph_m1_long.is_some()) {
+            return Ok(());
+        }
+        let cap = Graph::begin_capture_relaxed(&self.stream)?;
+        self.forward_body(0, self.scratch.verify_toks_host.ptr(), 1, 0, self.scratch.d_pos.ptr(), false, false, false, short_ctx)?;
+        self.launch_lm_head_greedy(self.scratch.mixed_bf16.ptr(), 1, self.scratch.out_toks.ptr())?;
+        let g = cap.end()?;
+        let exec = g.instantiate(0)?;
+        exec.upload(&self.stream)?;
+        self.stream.synchronize()?;
+        if short_ctx {
+            self.graph_m1_short = Some(exec);
+        } else {
+            self.graph_m1_long = Some(exec);
+        }
+        Ok(())
+    }
+
+    fn ensure_graph_df2_round(&mut self, w_idx: usize, short_ctx: bool) -> Result<()> {
+        if self.dflash2.is_none() || env_flag("Q4_NO_GRAPH") {
+            return Ok(());
+        }
+        let already = if short_ctx {
+            self.graph_df2_short[w_idx].is_some()
+        } else {
+            self.graph_df2_long[w_idx].is_some()
+        };
+        if already {
+            return Ok(());
+        }
+        let w = SPEC_WIDTHS[w_idx];
+        let use_pdl = !env_flag("INK_NO_PDL");
+        let n_gdn = self.cfg.num_gdn_layers();
+        let cap = Graph::begin_capture_relaxed(&self.stream)?;
+
+        // 1. Target verify(w) without mutating GDN/PLE state, recording GDN & DFlash2 taps!
+        self.forward_body(0, self.scratch.verify_toks_host.ptr(), w, 0, self.scratch.d_pos.ptr(), true, false, true, short_ctx)?;
+        self.launch_lm_head_greedy(self.scratch.mixed_bf16.ptr(), w, self.scratch.out_toks.ptr())?;
+
+        // 2. Compare target argmax against drafts -> update d_accepted, d_anchor, d_pos, round_out_host!
+        let mut acc_a = Q4Df2SelectArgs {
+            top_ids: self.scratch.out_toks.ptr(),
+            d_anchor: self.scratch.d_anchor.ptr(),
+            d_accepted: self.scratch.d_accepted.ptr(),
+            d_pos: self.scratch.d_pos.ptr(),
+            d_verify_toks: self.scratch.verify_toks_host.ptr(),
+            round_out_host: self.scratch.round_out_host.ptr(),
+            steps: w as i32,
+            ..Default::default()
+        };
+        let mut lcfg_acc = LaunchConfig::new([1, 1, 1], [1, 1, 1], &self.stream);
+        lcfg_acc.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_df2_accept_advance", &lcfg_acc, &mut acc_a)? };
+
+        // 3. Single-launch commit across all 30 GDN layers!
+        let state_is_bf16 = self.n_slots > 1 || env_flag("Q4_SSM_BF16");
+        let mut gca = Q4GdnCommitAllArgs {
+            k_taps: self.scratch.gdn_tap_k.ptr(),
+            v_taps: self.scratch.gdn_tap_v.ptr(),
+            beta_taps: self.scratch.gdn_tap_beta.ptr(),
+            decay_taps: self.scratch.gdn_tap_decay.ptr(),
+            qkv_taps: self.scratch.gdn_tap_qkv.ptr(),
+            ssm_ptrs: self.scratch.gdn_ssm_ptrs.ptr(),
+            conv_ptrs: self.scratch.gdn_conv_ptrs.ptr(),
+            d_accepted: self.scratch.d_accepted.ptr(),
+            max_w: MAX_VERIFY_W as i32,
+            qkvz_stride: (self.cfg.gdn_conv_dim() + self.cfg.gdn_val_dim() + 2 * self.cfg.linear_num_value_heads) as i32,
+            n_k_heads: self.cfg.linear_num_key_heads as i32,
+            n_v_heads: self.cfg.linear_num_value_heads as i32,
+            d_state: self.cfg.linear_value_head_dim as i32,
+            kern: self.cfg.linear_conv_kernel_dim as i32,
+            state_is_bf16: i32::from(state_is_bf16),
+            _pad: 0,
+        };
+        let mut lcfg_gc = LaunchConfig::new([(self.cfg.linear_num_value_heads + 1) as u32, n_gdn as u32, 1], [512, 1, 1], &self.stream);
+        lcfg_gc.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_gdn_commit_all", &lcfg_gc, &mut gca)? };
+
+        // 4. Commit PLE conv history by `*d_accepted`
+        if self.cfg.ple_layer.is_some() {
+            let mut pca = Q4PleArgs {
+                conv_hist: self.slots[0].ple_hist.ptr(),
+                normed_buf: self.scratch.ple_normed.ptr(),
+                d_accepted: self.scratch.d_accepted.ptr(),
+                hidden: self.cfg.hidden_size as i32,
+                hc: self.cfg.hc_count as i32,
+                kern: self.cfg.ple_conv_kernel_size as i32,
+                dil: self.cfg.ngram_size as i32,
+                ..Default::default()
+            };
+            let mut lcfg_pc = LaunchConfig::new([(self.cfg.hc_dim() as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream);
+            lcfg_pc.pdl = use_pdl;
+            unsafe { self.kernels.launch("q4_ple_commit_hist", &lcfg_pc, &mut pca)? };
+        }
+
+        // 5. Commit accepted DFlash2 context K/V + propose next block of 8 (`[new_anchor, d1..d7]`)!
+        if let Some(df2) = &self.dflash2 {
+            df2.commit_ctx_async(
+                &self.stream,
+                &self.kernels,
+                self.scratch.df2_taps.ptr(),
+                w,
+                0,
+                self.scratch.d_pos.ptr(),
+                self.scratch.d_accepted.ptr(),
+                None,
+            )?;
+            df2.propose_block8_async(
+                &self.stream,
+                &self.kernels,
+                self.weights.embed_w.ptr(),
+                &self.weights.lm_head,
+                self.scratch.d_pos.ptr(),
+                self.scratch.d_anchor.ptr(),
+                self.scratch.verify_toks_host.ptr(),
+            )?;
+        }
+
+        let g = cap.end()?;
+        let exec = g.instantiate(0)?;
+        exec.upload(&self.stream)?;
+        self.stream.synchronize()?;
+        if short_ctx {
+            self.graph_df2_short[w_idx] = Some(exec);
+        } else {
+            self.graph_df2_long[w_idx] = Some(exec);
+        }
+        Ok(())
+    }
+
+    /// Single-stream generation with automatic 1-sync CUDA-Graphed DFlash2 speculation (greedy)
+    /// or CUDA-Graphed `m = 1` decode (plain / stochastic).
+    pub fn generate_stream(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats::default();
+        if max_new == 0 {
+            return Ok(stats);
+        }
+        let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
+        let use_df2 = greedy && self.dflash2.is_some();
+
+        let t_pf = std::time::Instant::now();
+        let tok0 = self.prefill_slot(0, prompt, sample, use_df2)?;
+        stats.prefill_secs = t_pf.elapsed().as_secs_f64();
+
+        if !sink(tok0) || max_new <= 1 {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+
+        if use_df2 {
+            self.suffix.push_tokens(prompt);
+            self.suffix.push_tokens(&[tok0]);
+            let allow_w16 = !env_flag("Q4_NO_W16");
+
+            // Seed `d_pos = slots[0].pos`, `d_anchor = tok0`, and run initial DFlash2 propose!
+            let init_pos = [self.slots[0].pos as i32];
+            let init_anc = [tok0 as i32];
+            self.scratch.d_pos.write_async(0, bytemuck::cast_slice(&init_pos), &self.stream)?;
+            self.scratch.d_anchor.write_async(0, bytemuck::cast_slice(&init_anc), &self.stream)?;
+            if let Some(df2) = &self.dflash2 {
+                df2.propose_block8_async(
+                    &self.stream,
+                    &self.kernels,
+                    self.weights.embed_w.ptr(),
+                    &self.weights.lm_head,
+                    self.scratch.d_pos.ptr(),
+                    self.scratch.d_anchor.ptr(),
+                    self.scratch.verify_toks_host.ptr(),
+                )?;
+            }
+            self.stream.synchronize()?;
+
+            let mut ema_acc = 3.5f32;
+            let t_dec = std::time::Instant::now();
+            while emitted < max_new && self.slots[0].pos + MAX_VERIFY_W + 2 < self.slot_ctx_cap {
+                // Read `[anchor, d1..d7]` from pinned `verify_toks_host`
+                let mut block = [0u32; MAX_VERIFY_W];
+                {
+                    let hs: &[i32] = bytemuck::cast_slice(self.scratch.verify_toks_host.host_slice());
+                    for i in 0..8 {
+                        block[i] = hs[i] as u32;
+                    }
+                }
+                // Try O(1) SuffixHashTable extension from w=8 -> w=12, w=16, or w=32!
+                let ext_w = if allow_w16 && ema_acc >= 2.0 {
+                    self.suffix.try_extend(&mut block, 8)
+                } else {
+                    8
+                };
+                let (w_idx, w) = if ext_w >= 28 {
+                    (4usize, 32usize)
+                } else if ext_w >= 16 {
+                    (3usize, 16usize)
+                } else if ext_w >= 12 {
+                    (2usize, 12usize)
+                } else if ema_acc < 2.15 {
+                    (0usize, 4usize)
+                } else {
+                    (1usize, 8usize)
+                };
+                if w > 8 {
+                    let hs_mut: &mut [i32] = bytemuck::cast_slice_mut(self.scratch.verify_toks_host.host_slice_mut());
+                    for i in 8..w {
+                        hs_mut[i] = if i < ext_w { block[i] as i32 } else { 0 };
+                    }
+                }
+
+                let short_ctx = self.slots[0].pos + w <= self.cfg.indexer_budget;
+                self.ensure_graph_df2_round(w_idx, short_ctx)?;
+                self.fill_ple_host_seq(0, &block[..w], false);
+
+                // Launch 1-sync graphed `verify(w) -> accept -> commit_all -> draft`!
+                let g_opt = if short_ctx {
+                    &self.graph_df2_short[w_idx]
+                } else {
+                    &self.graph_df2_long[w_idx]
+                };
+                if let Some(g) = g_opt {
+                    g.launch(&self.stream)?;
+                }
+                self.stream.synchronize()?;
+
+                let (produced, out_toks, new_pos) = {
+                    let rh: &[i32] = bytemuck::cast_slice(self.scratch.round_out_host.host_slice());
+                    let prod = (rh[0] as usize).clamp(1, w);
+                    let mut toks = [0u32; MAX_VERIFY_W];
+                    for i in 0..prod {
+                        toks[i] = rh[1 + i] as u32;
+                    }
+                    (prod, toks, rh[63] as usize)
+                };
+
+                // Advance CPU `ple_prev` & `SuffixHashTable`!
+                for &t in &block[..produced] {
+                    self.slots[0].ple_prev = [Some(t), self.slots[0].ple_prev[0]];
+                }
+                self.suffix.push_tokens(&out_toks[..produced]);
+                self.slots[0].pos = new_pos;
+
+                let n_acc = produced.saturating_sub(1);
+                ema_acc = 0.7 * ema_acc + 0.3 * (n_acc as f32);
+                stats.rounds += 1;
+                stats.drafted += w - 1;
+                stats.accepted += n_acc;
+
+                let mut stopped = false;
+                for &t in &out_toks[..produced] {
+                    if emitted >= max_new || !sink(t) {
+                        stopped = true;
+                        break;
+                    }
+                    emitted += 1;
+                }
+                if stopped {
+                    break;
+                }
+            }
+            stats.verify_secs = t_dec.elapsed().as_secs_f64();
+            return Ok(stats);
+        }
+
+        // Plain `m = 1` decode (CUDA-Graphed for greedy, direct for stochastic sampling)
+        let mut cur_tok = tok0;
+        let mut seed = sample.map_or(1u64, |(_, s)| s);
+        let t_dec = std::time::Instant::now();
+        while emitted < max_new && self.slots[0].pos + 2 < self.slot_ctx_cap {
+            let short_ctx = self.slots[0].pos + 1 <= self.cfg.indexer_budget;
+            if greedy {
+                self.ensure_graph_m1(short_ctx)?;
+            }
+            self.fill_ple_host_seq(0, &[cur_tok], true);
+            {
+                let hs: &mut [i32] = bytemuck::cast_slice_mut(self.scratch.verify_toks_host.host_slice_mut());
+                hs[0] = cur_tok as i32;
+            }
+            let pos_arr = [self.slots[0].pos as i32];
+            self.scratch.d_pos.write_async(0, bytemuck::cast_slice(&pos_arr), &self.stream)?;
+
+            let next_tok = if greedy {
+                let g_opt = if short_ctx { &self.graph_m1_short } else { &self.graph_m1_long };
+                if let Some(g) = g_opt {
+                    g.launch(&self.stream)?;
+                } else {
+                    self.forward_body(0, self.scratch.verify_toks_host.ptr(), 1, self.slots[0].pos, 0, false, false, false, short_ctx)?;
+                    self.launch_lm_head_greedy(self.scratch.mixed_bf16.ptr(), 1, self.scratch.out_toks.ptr())?;
+                }
+                self.stream.synchronize()?;
+                let mut raw = [0i32; 1];
+                self.scratch.out_toks.read(0, bytemuck::cast_slice_mut(&mut raw))?;
+                raw[0] as u32
+            } else {
+                self.forward_body(0, self.scratch.verify_toks_host.ptr(), 1, self.slots[0].pos, 0, false, false, false, short_ctx)?;
+                seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let sc = sample.map(|(c, _)| (*c, seed));
+                self.sample_logits_gpu(self.scratch.mixed_bf16.ptr(), 1, &[sc])?[0]
+            };
+
+            self.slots[0].pos += 1;
+            if !sink(next_tok) {
+                break;
+            }
+            cur_tok = next_tok;
+            emitted += 1;
+        }
+        stats.verify_secs = t_dec.elapsed().as_secs_f64();
+        Ok(stats)
+    }
+
+    /// Sub-millisecond `DtoD` clone of a prefilled sequence slot (GDN + PLE + QSA KV/indexer)
+    /// so duplicate prompts in a 64-slot burst prefill ONCE instead of 64 times!
+    fn clone_seq_slot(&mut self, dst: usize, src: usize) -> Result<()> {
+        if dst == src {
+            return Ok(());
+        }
+        let pos = self.slots[src].pos;
+        let kv_elem = if self.opts.kv_fp8 { 1 } else { 2 };
+        let kv_bytes = pos * self.cfg.qsa_kv_dim() * kv_elem;
+        let sc_bytes = if self.opts.kv_fp8 { pos * 2 * self.cfg.num_key_value_heads * 2 } else { 0 };
+        let n_pools = pos / self.cfg.indexer_compress_ratio;
+        let ihd = self.cfg.indexer_head_dim;
+
+        crate::runtime::copy_dtod_async(
+            self.slots[dst].ple_hist.ptr(),
+            self.slots[src].ple_hist.ptr(),
+            self.slots[src].ple_hist.len(),
+            &self.stream,
+        )?;
+        for l in 0..self.slots[src].gdn.len() {
+            crate::runtime::copy_dtod_async(
+                self.slots[dst].gdn[l].ssm_state.ptr(),
+                self.slots[src].gdn[l].ssm_state.ptr(),
+                self.slots[src].gdn[l].ssm_state.len(),
+                &self.stream,
+            )?;
+            crate::runtime::copy_dtod_async(
+                self.slots[dst].gdn[l].conv_state.ptr(),
+                self.slots[src].gdn[l].conv_state.ptr(),
+                self.slots[src].gdn[l].conv_state.len(),
+                &self.stream,
+            )?;
+        }
+        for l in 0..self.slots[src].qsa.len() {
+            crate::runtime::copy_dtod_async(
+                self.slots[dst].qsa[l].k_cache.ptr(),
+                self.slots[src].qsa[l].k_cache.ptr(),
+                kv_bytes,
+                &self.stream,
+            )?;
+            crate::runtime::copy_dtod_async(
+                self.slots[dst].qsa[l].v_cache.ptr(),
+                self.slots[src].qsa[l].v_cache.ptr(),
+                kv_bytes,
+                &self.stream,
+            )?;
+            if sc_bytes > 0 {
+                crate::runtime::copy_dtod_async(
+                    self.slots[dst].qsa[l].kv_scales.ptr(),
+                    self.slots[src].qsa[l].kv_scales.ptr(),
+                    sc_bytes,
+                    &self.stream,
+                )?;
+            }
+            crate::runtime::copy_dtod_async(
+                self.slots[dst].qsa[l].idx_k_tail.ptr(),
+                self.slots[src].qsa[l].idx_k_tail.ptr(),
+                self.slots[src].qsa[l].idx_k_tail.len(),
+                &self.stream,
+            )?;
+            if n_pools > 0 {
+                crate::runtime::copy_dtod_async(
+                    self.slots[dst].qsa[l].idx_k_pool_and_sc.ptr(),
+                    self.slots[src].qsa[l].idx_k_pool_and_sc.ptr(),
+                    n_pools * ihd,
+                    &self.stream,
+                )?;
+                let sc_off = (self.scratch.max_pools * ihd) as u64;
+                crate::runtime::copy_dtod_async(
+                    self.slots[dst].qsa[l].idx_k_pool_and_sc.ptr() + sc_off,
+                    self.slots[src].qsa[l].idx_k_pool_and_sc.ptr() + sc_off,
+                    n_pools * 2,
+                    &self.stream,
+                )?;
+            }
+        }
+        if let Some(df2) = &self.dflash2 {
+            if src < df2.max_slots && dst < df2.max_slots {
+                let ring_bytes = df2.cfg.sliding_window * df2.cfg.num_key_value_heads * df2.cfg.head_dim * 2;
+                let src_off = (src * ring_bytes) as u64;
+                let dst_off = (dst * ring_bytes) as u64;
+                for l in 0..df2.k_rings.len() {
+                    crate::runtime::copy_dtod_async(df2.k_rings[l].ptr() + dst_off, df2.k_rings[l].ptr() + src_off, ring_bytes, &self.stream)?;
+                    crate::runtime::copy_dtod_async(df2.v_rings[l].ptr() + dst_off, df2.v_rings[l].ptr() + src_off, ring_bytes, &self.stream)?;
+                }
+            }
+        }
+        self.slots[dst].ple_prev = self.slots[src].ple_prev;
+        self.slots[dst].pos = pos;
+        self.slots[dst].suffix = self.slots[src].suffix.clone();
+        Ok(())
+    }
+
+    /// Multi-slot prefill with automatic sub-millisecond `DtoD` duplicate-prefix slot cloning!
+    pub fn prefill_ragged_slots(
+        &mut self,
+        reqs: &[(usize, &[u32], Option<(CudaSampleCfg, u64)>)],
+    ) -> Result<Vec<u32>> {
+        let mut first_toks = vec![0u32; reqs.len()];
+        let mut groups: Vec<(&[u32], Vec<usize>)> = Vec::new();
+        for (idx, &(_, ids, _)) in reqs.iter().enumerate() {
+            if let Some(g) = groups.iter_mut().find(|(p, _)| *p == ids) {
+                g.1.push(idx);
+            } else {
+                groups.push((ids, vec![idx]));
+            }
+        }
+        let max_df_slots = self.dflash2.as_ref().map_or(0, |d| d.max_slots);
+        for (ids, idxs) in groups {
+            let lead_i = idxs[0];
+            let lead_sl = reqs[lead_i].0;
+            let lead_samp = reqs[lead_i].2;
+            let prime_df2 = lead_sl < max_df_slots;
+            let t0 = self.prefill_slot(lead_sl, ids, lead_samp.as_ref().map(|(c, s)| (c, *s)), prime_df2)?;
+            first_toks[lead_i] = t0;
+            if idxs.len() > 1 {
+                let last_m = ((ids.len() - 1) % self.chunk) + 1;
+                let last_h_ptr = self.scratch.mixed_bf16.ptr() + ((last_m - 1) * self.cfg.hidden_size * 2) as u64;
+                for &dup_i in &idxs[1..] {
+                    let dup_sl = reqs[dup_i].0;
+                    self.clone_seq_slot(dup_sl, lead_sl)?;
+                    let dup_samp = reqs[dup_i].2;
+                    first_toks[dup_i] = if dup_samp.is_none_or(|(c, _)| c.temp <= 0.0) && lead_samp.is_none_or(|(c, _)| c.temp <= 0.0) {
+                        t0
+                    } else {
+                        self.sample_logits_gpu(last_h_ptr, 1, &[dup_samp])?[0]
+                    };
+                }
+            }
+        }
+        Ok(first_toks)
+    }
+
+    fn ensure_graph_batch_short(&mut self, b_idx: usize) -> Result<()> {
+        if self.graph_batch_short[b_idx].is_some() || env_flag("Q4_NO_GRAPH") {
+            return Ok(());
+        }
+        let b = BATCH_BUCKETS[b_idx];
+        let cap = Graph::begin_capture_relaxed(&self.stream)?;
+        let mut bind_a = Q4MslotBindArgs {
+            slot_ids: self.scratch.b_slot_ids.ptr(),
+            table_ple: self.scratch.b_table_ple.ptr(),
+            table_gdn_s: self.scratch.b_table_gdn_s.ptr(),
+            table_gdn_c: self.scratch.b_table_gdn_c.ptr(),
+            table_qsa: self.scratch.b_table_qsa.ptr(),
+            out_ple: self.scratch.b_out_ple.ptr(),
+            out_gdn_s: self.scratch.b_out_gdn_s.ptr(),
+            out_gdn_c: self.scratch.b_out_gdn_c.ptr(),
+            out_qsa: self.scratch.b_out_qsa.ptr(),
+            batch_b: b as i32,
+            max_slots: self.n_slots as i32,
+            n_gdn: self.cfg.num_gdn_layers() as i32,
+            n_qsa: self.cfg.num_qsa_layers() as i32,
+        };
+        unsafe {
+            self.kernels.launch("q4_mslot_bind", &LaunchConfig::new([1, 1, 1], [128, 1, 1], &self.stream), &mut bind_a)?;
+        }
+        self.forward_body(0, self.scratch.tok_ids.ptr(), b, 0, 0, false, true, false, true)?;
+        let g = cap.end()?;
+        let exec = g.instantiate(0)?;
+        exec.upload(&self.stream)?;
+        self.stream.synchronize()?;
+        self.graph_batch_short[b_idx] = Some(exec);
+        Ok(())
+    }
+
+    /// Lockstep batched decode across `B` (`1..=64`) concurrent sequence slots with CUDA Graphs!
+    pub fn step_batched_slots(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+        samples: &[Option<(CudaSampleCfg, u64)>],
+    ) -> Result<Vec<u32>> {
+        let b = slot_ids.len();
+        ensure!(b > 0 && b <= self.n_slots, "invalid batch size {b} (n_slots={})", self.n_slots);
+        self.fill_ple_host_batched(slot_ids, toks);
+
+        let sl_i32: Vec<i32> = slot_ids.iter().map(|&s| s as i32).collect();
+        let pos_i32: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+        let tok_i32: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+        self.scratch.b_slot_ids.write_async(0, bytemuck::cast_slice(&sl_i32), &self.stream)?;
+        self.scratch.b_slot_pos.write_async(0, bytemuck::cast_slice(&pos_i32), &self.stream)?;
+        self.scratch.tok_ids.write_async(0, bytemuck::cast_slice(&tok_i32), &self.stream)?;
+
+        let max_p = positions.iter().copied().max().unwrap_or(0);
+        let short_ctx = max_p < self.cfg.indexer_budget;
+        let bucket_idx = if short_ctx {
+            BATCH_BUCKETS.iter().position(|&bk| bk == b)
+        } else {
+            None
+        };
+
+        if let Some(bi) = bucket_idx {
+            self.ensure_graph_batch_short(bi)?;
+            if let Some(g) = &self.graph_batch_short[bi] {
+                g.launch(&self.stream)?;
+            }
+        } else {
+            let mut bind_a = Q4MslotBindArgs {
+                slot_ids: self.scratch.b_slot_ids.ptr(),
+                table_ple: self.scratch.b_table_ple.ptr(),
+                table_gdn_s: self.scratch.b_table_gdn_s.ptr(),
+                table_gdn_c: self.scratch.b_table_gdn_c.ptr(),
+                table_qsa: self.scratch.b_table_qsa.ptr(),
+                out_ple: self.scratch.b_out_ple.ptr(),
+                out_gdn_s: self.scratch.b_out_gdn_s.ptr(),
+                out_gdn_c: self.scratch.b_out_gdn_c.ptr(),
+                out_qsa: self.scratch.b_out_qsa.ptr(),
+                batch_b: b as i32,
+                max_slots: self.n_slots as i32,
+                n_gdn: self.cfg.num_gdn_layers() as i32,
+                n_qsa: self.cfg.num_qsa_layers() as i32,
+            };
+            unsafe {
+                self.kernels.launch("q4_mslot_bind", &LaunchConfig::new([1, 1, 1], [128, 1, 1], &self.stream), &mut bind_a)?;
+            }
+            self.forward_body(0, self.scratch.tok_ids.ptr(), b, 0, 0, false, true, false, short_ctx)?;
+        }
+
+        for (&sl, &p) in slot_ids.iter().zip(positions.iter()) {
+            self.slots[sl].pos = p + 1;
+        }
+        self.sample_logits_gpu(self.scratch.mixed_bf16.ptr(), b, samples)
+    }
+
+    /// Returns true if all active slots can run lossless batched DFlash2 speculation (`W = 8`, `B <= 32`).
+    pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
+        if env_flag("Q4_NO_BATCH_SPEC") {
+            return false;
+        }
+        let Some(df2) = &self.dflash2 else {
+            return false;
+        };
+        let b = slot_ids.len();
+        let max_p = self.slot_ctx_cap.min(self.cfg.indexer_budget);
+        b >= 2
+            && b <= df2.max_slots
+            && slot_ids.iter().all(|&s| s < df2.max_slots)
+            && positions.iter().all(|&p| p + 18 <= max_p)
+    }
+
+    fn launch_batch_spec_verify_commit(&self, b: usize, w: usize, short_ctx: bool) -> Result<()> {
+        let m = b * w;
+        let use_pdl = !env_flag("INK_NO_PDL");
+        let mxfp8_sc = if m > 16 {
+            Some((self.scratch.mxfp8_xq.ptr(), self.scratch.mxfp8_xs.ptr()))
+        } else {
+            None
+        };
+
+        // 1. GPU-side pointer bind (`b_out_ple`, `b_out_gdn_*`, `b_out_qsa [n_qsa * B * W * 5]`) + position expand (`b_slot_pos [B * W]`)!
+        let mut bind_a = Q4MslotBindArgs {
+            slot_ids: self.scratch.b_slot_ids.ptr(),
+            table_ple: self.scratch.b_table_ple.ptr(),
+            table_gdn_s: self.scratch.b_table_gdn_s.ptr(),
+            table_gdn_c: self.scratch.b_table_gdn_c.ptr(),
+            table_qsa: self.scratch.b_table_qsa.ptr(),
+            out_ple: self.scratch.b_out_ple.ptr(),
+            out_gdn_s: self.scratch.b_out_gdn_s.ptr(),
+            out_gdn_c: self.scratch.b_out_gdn_c.ptr(),
+            out_qsa: self.scratch.b_out_qsa.ptr(),
+            batch_b: b as i32,
+            max_slots: self.n_slots as i32,
+            n_gdn: self.cfg.num_gdn_layers() as i32,
+            n_qsa: self.cfg.num_qsa_layers() as i32,
+        };
+        let mut lcfg_b = LaunchConfig::new([1, w as u32, 1], [256, 1, 1], &self.stream);
+        lcfg_b.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_mslot_bind_spec", &lcfg_b, &mut bind_a)? };
+
+        let mut pe_a = Q4Df2SelectArgs {
+            d_pos: self.scratch.d_pos.ptr(),
+            d_verify_toks: self.scratch.b_slot_pos.ptr(),
+            steps: w as i32,
+            top_k: b as i32,
+            ..Default::default()
+        };
+        let mut lcfg_pe = LaunchConfig::new([(m as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream);
+        lcfg_pe.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_mslot_pos_expand", &lcfg_pe, &mut pe_a)? };
+
+        // 2. Verify ALL `M = B * W` tokens in ONE Blackwell Tensor-Core target forward pass!
+        self.forward_body(0, self.scratch.verify_toks_host.ptr(), m, 0, 0, true, true, true, short_ctx)?;
+        self.launch_lm_head_greedy(self.scratch.mixed_bf16.ptr(), m, self.scratch.out_toks.ptr())?;
+
+        // 3. Accept + Commit ALL `B` slots in parallel on GPU!
+        let mut acc_a = Q4Df2SelectArgs {
+            top_ids: self.scratch.out_toks.ptr(),
+            d_accepted: self.scratch.d_accepted.ptr(),
+            d_anchor: self.scratch.d_anchor.ptr(),
+            d_pos: self.scratch.d_pos.ptr(),
+            d_verify_toks: self.scratch.verify_toks_host.ptr(),
+            round_out_host: self.scratch.round_out_host.ptr(),
+            steps: w as i32,
+            ..Default::default()
+        };
+        let mut lcfg_acc = LaunchConfig::new([b as u32, 1, 1], [32, 1, 1], &self.stream);
+        lcfg_acc.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_df2_accept_advance", &lcfg_acc, &mut acc_a)? };
+
+        let state_is_bf16 = self.n_slots > 1 || env_flag("Q4_SSM_BF16");
+        let n_gdn = self.cfg.num_gdn_layers();
+        let nv = self.cfg.linear_num_value_heads;
+        let nk = self.cfg.linear_num_key_heads;
+        let ds = self.cfg.linear_value_head_dim;
+        let qkvz_stride = self.cfg.gdn_conv_dim() + self.cfg.gdn_val_dim() + 2 * nv;
+        let mut gca = Q4GdnCommitAllArgs {
+            ssm_ptrs: self.scratch.b_out_gdn_s.ptr(),
+            conv_ptrs: self.scratch.b_out_gdn_c.ptr(),
+            k_taps: self.scratch.gdn_tap_k.ptr(),
+            v_taps: self.scratch.gdn_tap_v.ptr(),
+            beta_taps: self.scratch.gdn_tap_beta.ptr(),
+            decay_taps: self.scratch.gdn_tap_decay.ptr(),
+            qkv_taps: self.scratch.gdn_tap_qkv.ptr(),
+            d_accepted: self.scratch.d_accepted.ptr(),
+            max_w: w as i32,
+            n_k_heads: nk as i32,
+            n_v_heads: nv as i32,
+            d_state: ds as i32,
+            kern: self.cfg.linear_conv_kernel_dim as i32,
+            qkvz_stride: qkvz_stride as i32,
+            state_is_bf16: i32::from(state_is_bf16),
+            _pad: 0,
+        };
+        let mut lcfg_gc = LaunchConfig::new([(nv + 1) as u32, n_gdn as u32, b as u32], [512, 1, 1], &self.stream);
+        lcfg_gc.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_gdn_commit_all", &lcfg_gc, &mut gca)? };
+
+        let mut pca = Q4PleArgs {
+            conv_hist: 0,
+            normed_buf: self.scratch.ple_normed.ptr(),
+            d_accepted: self.scratch.d_accepted.ptr(),
+            slot_hist_ptrs: self.scratch.b_out_ple.ptr(),
+            m: w as i32,
+            hidden: self.cfg.hidden_size as i32,
+            hc: self.cfg.hc_count as i32,
+            kern: self.cfg.ple_conv_kernel_size as i32,
+            dil: self.cfg.ngram_size as i32,
+            ..Default::default()
+        };
+        let mut lcfg_pc = LaunchConfig::new([(self.cfg.hc_dim() as u32).div_ceil(256), b as u32, 1], [256, 1, 1], &self.stream);
+        lcfg_pc.pdl = use_pdl;
+        unsafe { self.kernels.launch("q4_ple_commit_hist", &lcfg_pc, &mut pca)? };
+
+        if let Some(df2) = &self.dflash2 {
+            df2.commit_context_batch(
+                &self.stream,
+                &self.kernels,
+                self.scratch.df2_taps.ptr(),
+                w,
+                b,
+                0,
+                0,
+                self.scratch.d_pos.ptr(),
+                self.scratch.d_accepted.ptr(),
+                self.scratch.b_slot_ids.ptr(),
+                mxfp8_sc,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_graph_batch_df2(&mut self, b: usize) -> Result<()> {
+        if env_flag("Q4_NO_GRAPH") || self.graph_batch_df2.contains_key(&b) {
+            return Ok(());
+        }
+        let df_mxfp8_sc = if b * 8 > 16 {
+            Some((self.scratch.mxfp8_xq.ptr(), self.scratch.mxfp8_xs.ptr()))
+        } else {
+            None
+        };
+        let cap = Graph::begin_capture_relaxed(&self.stream)?;
+        if let Some(df2) = &self.dflash2 {
+            df2.propose_block8_batch_async(
+                &self.stream,
+                &self.kernels,
+                self.weights.embed_w.ptr(),
+                &self.weights.lm_head,
+                b,
+                self.scratch.d_pos.ptr(),
+                self.scratch.d_anchor.ptr(),
+                self.scratch.b_slot_ids.ptr(),
+                self.scratch.verify_toks_host.ptr(),
+                df_mxfp8_sc,
+            )?;
+        }
+        let g = cap.end()?;
+        let exec = g.instantiate(0)?;
+        exec.upload(&self.stream)?;
+        self.stream.synchronize()?;
+        self.graph_batch_df2.insert(b, exec);
+        Ok(())
+    }
+
+    fn ensure_graph_batch_spec(&mut self, b: usize, w: usize, short_ctx: bool) -> Result<()> {
+        if env_flag("Q4_NO_GRAPH") || self.graph_batch_spec.contains_key(&(b, w, short_ctx)) {
+            return Ok(());
+        }
+        let cap = Graph::begin_capture_relaxed(&self.stream)?;
+        self.launch_batch_spec_verify_commit(b, w, short_ctx)?;
+        let g = cap.end()?;
+        let exec = g.instantiate(0)?;
+        exec.upload(&self.stream)?;
+        self.stream.synchronize()?;
+        self.graph_batch_spec.insert((b, w, short_ctx), exec);
+        Ok(())
+    }
+
+    /// Batched lossless speculative decode (`B <= 64` slots x `W = 8` or `W = 16` via SuffixHashTable = up to `1024` tokens verified in ONE CUDA-Graphed Blackwell Tensor-Core pass!).
+    pub fn step_batched_spec_slots(
+        &mut self,
+        slot_ids: &[usize],
+        cur_toks: &[u32],
+        positions: &[usize],
+    ) -> Result<Vec<Vec<u32>>> {
+        let b = slot_ids.len();
+        let df_mxfp8_sc = if b * 8 > 16 {
+            Some((self.scratch.mxfp8_xq.ptr(), self.scratch.mxfp8_xs.ptr()))
+        } else {
+            None
+        };
+
+        // 1. Upload slot_ids, positions, anchor tokens -> run ONE batched DFlash2 draft (`[B, 8]`) for ALL `B` slots!
+        let sl_i32: Vec<i32> = slot_ids.iter().map(|&s| s as i32).collect();
+        let pos_i32: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+        let anc_i32: Vec<i32> = cur_toks.iter().map(|&t| t as i32).collect();
+        self.scratch.b_slot_ids.write_async(0, bytemuck::cast_slice(&sl_i32), &self.stream)?;
+        self.scratch.d_pos.write_async(0, bytemuck::cast_slice(&pos_i32), &self.stream)?;
+        self.scratch.d_anchor.write_async(0, bytemuck::cast_slice(&anc_i32), &self.stream)?;
+
+        let use_graph_b = matches!(b, 8 | 16 | 32 | 64) && !env_flag("Q4_NO_GRAPH");
+        if use_graph_b {
+            self.ensure_graph_batch_df2(b)?;
+            if let Some(g) = self.graph_batch_df2.get(&b) {
+                g.launch(&self.stream)?;
+            }
+        } else if let Some(df2) = &self.dflash2 {
+            df2.propose_block8_batch_async(
+                &self.stream,
+                &self.kernels,
+                self.weights.embed_w.ptr(),
+                &self.weights.lm_head,
+                b,
+                self.scratch.d_pos.ptr(),
+                self.scratch.d_anchor.ptr(),
+                self.scratch.b_slot_ids.ptr(),
+                self.scratch.verify_toks_host.ptr(),
+                df_mxfp8_sc,
+            )?;
+        }
+        self.stream.synchronize()?;
+
+        // 2. Read `[B, 8]` drafted tokens, try per-slot SuffixHashTable extension to `W = 16`!
+        let mut blocks = vec![[0u32; MAX_VERIFY_W]; b];
+        {
+            let hs: &[i32] = bytemuck::cast_slice(self.scratch.verify_toks_host.host_slice());
+            for bi in 0..b {
+                for t in 0..8 {
+                    blocks[bi][t] = hs[bi * 8 + t] as u32;
+                }
+            }
+        }
+        let max_p = positions.iter().copied().max().unwrap_or(0);
+        let mut ext16_hits = 0usize;
+        if b <= 64 && max_p + 16 <= self.cfg.indexer_budget && !env_flag("Q4_NO_W16") {
+            for bi in 0..b {
+                let ext = self.slots[slot_ids[bi]].suffix.try_extend(&mut blocks[bi], 8);
+                if ext >= 16 {
+                    ext16_hits += 1;
+                }
+            }
+        }
+        let w = if b <= 64 && ext16_hits * 4 >= b * 3 {
+            16usize
+        } else {
+            8usize
+        };
+        let m = b * w;
+        self.cur_batch_spec_w = w;
+
+        let mut all_toks = vec![0u32; m];
+        for bi in 0..b {
+            for t in 0..w {
+                all_toks[bi * w + t] = blocks[bi][t];
+            }
+        }
+        if w > 8 {
+            let hs_mut: &mut [i32] = bytemuck::cast_slice_mut(self.scratch.verify_toks_host.host_slice_mut());
+            for i in 0..m {
+                hs_mut[i] = all_toks[i] as i32;
+            }
+        }
+        // Fill `ple_emb_host` for all `B * W` tokens without mutating `ple_prev` yet
+        if let Some(ple) = &self.weights.ple_table {
+            let ple_dim = self.cfg.ple_embed_dim;
+            let dst_all: &mut [u16] = bytemuck::cast_slice_mut(self.scratch.ple_emb_host.host_slice_mut());
+            for bi in 0..b {
+                let sl = slot_ids[bi];
+                let mut prev = self.slots[sl].ple_prev;
+                for t in 0..w {
+                    let row = bi * w + t;
+                    let tok = all_toks[row];
+                    ple.gather_token_bf16(tok, &prev, &mut dst_all[row * ple_dim..(row + 1) * ple_dim]);
+                    prev = [Some(tok), prev[0]];
+                }
+            }
+        }
+
+        // 3. Launch ONE CUDA Graph (for B in {8, 16, 32, 64}) or direct GPU-bound verify + commit!
+        let short_ctx = max_p + w <= self.cfg.indexer_budget;
+        let use_graph = matches!(b, 8 | 16 | 32 | 64) && !env_flag("Q4_NO_GRAPH");
+        if use_graph {
+            self.ensure_graph_batch_spec(b, w, short_ctx)?;
+            if let Some(g) = self.graph_batch_spec.get(&(b, w, short_ctx)) {
+                g.launch(&self.stream)?;
+            }
+        } else {
+            self.launch_batch_spec_verify_commit(b, w, short_ctx)?;
+        }
+        self.stream.synchronize()?;
+
+        // 4. Read per-slot accepted tokens & update CPU `ple_prev` / `pos` / `suffix`
+        let rh: &[i32] = bytemuck::cast_slice(self.scratch.round_out_host.host_slice());
+        let mut out = Vec::with_capacity(b);
+        for bi in 0..b {
+            let sl = slot_ids[bi];
+            let base = bi * 64;
+            let prod = (rh[base] as usize).clamp(1, w);
+            let new_pos = rh[base + 63] as usize;
+            let mut toks = Vec::with_capacity(prod);
+            for k in 0..prod {
+                toks.push(rh[base + 1 + k] as u32);
+            }
+            for t in 0..prod {
+                let tok = all_toks[bi * w + t];
+                self.slots[sl].ple_prev = [Some(tok), self.slots[sl].ple_prev[0]];
+            }
+            self.slots[sl].suffix.push_tokens(&toks);
+            self.slots[sl].pos = new_pos;
+            out.push(toks);
+        }
+        Ok(out)
+    }
+}

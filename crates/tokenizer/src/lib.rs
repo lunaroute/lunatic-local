@@ -22,10 +22,14 @@ pub struct Tokenizer {
     rank_of: HashMap<(String, String), u32>,
     /// special tokens (control/user-defined, len > 2), longest-first
     specials: Vec<(String, u32)>,
+    /// exact special-token string -> id (for O(1) control token lookup)
+    special_id_of: HashMap<String, u32>,
     tok_text: Vec<String>,
     bos: Option<u32>,
     eos: u32,
-    pre: &'static [&'static str],
+    extra_stops: Vec<u32>,
+    is_qwen4: bool,
+    res: Vec<fancy_regex::Regex>,
     ignore_merges: bool,
 }
 
@@ -50,107 +54,240 @@ impl Tokenizer {
         }
         let types = m.get_i32_array("tokenizer.ggml.token_type");
         let mut specials = Vec::new();
+        let mut special_id_of = HashMap::new();
         for (id, t) in tokens.iter().enumerate() {
             let ty = types.as_ref().and_then(|v| v.get(id)).copied().unwrap_or(1);
             // ggml token types: 1=normal, 2=unknown, 3=control, 4=user-defined
             if ty >= 3 && t.len() > 2 {
                 specials.push((t.clone(), id as u32));
+                special_id_of.insert(t.clone(), id as u32);
             }
         }
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         let pre_name = m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35");
+        let arch = m.get_str("general.architecture").unwrap_or("");
+        let is_qwen4 = pre_name == "qwen4" || arch == "qwen4exp";
         let (pre, ignore_merges) = match pre_name {
             "inkling2" | "gpt-4o" => (PRE_GPT4O, true),
             "qwen4" => (PRE_QWEN35, true),
             "flint" => (PRE_FLINT, false),
-            _ => (PRE_QWEN35, false),
+            _ => (PRE_QWEN35, is_qwen4),
         };
         let add_bos = m.get_bool("tokenizer.ggml.add_bos_token");
-        let bos = if matches!(pre_name, "inkling2" | "qwen4" | "flint") || add_bos == Some(false) {
+        let bos = if matches!(pre_name, "inkling2" | "qwen4" | "flint") || is_qwen4 || add_bos == Some(false) {
             None
         } else {
             m.get_u32("tokenizer.ggml.bos_token_id")
         };
-        let eos = m.get_u32("tokenizer.ggml.eos_token_id").unwrap_or(2);
-        Ok(Self { id_of, rank_of, specials, tok_text: tokens, bos, eos, pre, ignore_merges })
+        let mut eos = m.get_u32("tokenizer.ggml.eos_token_id").unwrap_or(2);
+        let mut extra_stops = Vec::new();
+        if is_qwen4 {
+            if let Some(&im_end) = special_id_of.get("<|im_end|>") {
+                eos = im_end;
+            }
+            if let Some(&eot) = special_id_of.get("<|endoftext|>") {
+                if eot != eos {
+                    extra_stops.push(eot);
+                }
+            }
+        }
+        let res: Vec<fancy_regex::Regex> = pre
+            .iter()
+            .map(|p| fancy_regex::Regex::new(p))
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Self {
+            id_of,
+            rank_of,
+            specials,
+            special_id_of,
+            tok_text: tokens,
+            bos,
+            eos,
+            extra_stops,
+            is_qwen4,
+            res,
+            ignore_merges,
+        })
     }
 
-    /// Load a HuggingFace `tokenizer.json` (+ optional `config.json`) directory.
+    /// Load a HuggingFace `tokenizer.json`, `tokenizer-compat/tokenizer.json`,
+    /// or `tiktoken.model` + `tokenizer_config.json` directory.
     pub fn from_hf_dir(dir: &std::path::Path) -> Result<Self> {
         use anyhow::Context;
-        let raw = std::fs::read_to_string(dir.join("tokenizer.json"))
-            .with_context(|| format!("missing {}/tokenizer.json", dir.display()))?;
-        let root: serde_json::Value = serde_json::from_str(&raw).context("parse tokenizer.json")?;
-        let model = root.get("model").context("tokenizer.json missing model")?;
-        let vocab = model
-            .get("vocab")
-            .and_then(|v| v.as_object())
-            .context("tokenizer.json missing model.vocab")?;
-
-        let added = root.get("added_tokens").and_then(|v| v.as_array());
-        let mut max_id = 0usize;
-        for (_, v) in vocab {
-            let id = v.as_u64().context("non-u64 vocab id")? as usize;
-            max_id = max_id.max(id);
-        }
-        if let Some(arr) = added {
-            for item in arr {
-                if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
-                    max_id = max_id.max(id as usize);
-                }
-            }
-        }
-
-        let mut tok_text = vec![String::new(); max_id + 1];
-        let mut id_of = HashMap::with_capacity(max_id + 1);
-        for (tok, v) in vocab {
-            let id = v.as_u64().unwrap() as u32;
-            tok_text[id as usize] = tok.clone();
-            id_of.insert(tok.clone(), id);
-        }
-
-        let mut specials = Vec::new();
-        if let Some(arr) = added {
-            for item in arr {
-                let id = item.get("id").and_then(|v| v.as_u64()).context("added_token missing id")? as u32;
-                let content = item.get("content").and_then(|v| v.as_str()).context("added_token missing content")?;
-                let is_special = item.get("special").and_then(|v| v.as_bool()).unwrap_or(false);
-                let encoded = Self::byte_encode(content.as_bytes());
-                tok_text[id as usize] = encoded.clone();
-                id_of.insert(encoded, id);
-                if is_special && content.len() > 2 {
-                    specials.push((content.to_string(), id));
-                }
-            }
-        }
-        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-
-        let mut rank_of = HashMap::new();
-        if let Some(merges) = model.get("merges").and_then(|v| v.as_array()) {
-            for (i, entry) in merges.iter().enumerate() {
-                if let Some(s) = entry.as_str() {
-                    if let Some(sep) = s.as_bytes().get(1..).and_then(|b| b.iter().position(|&c| c == b' ')) {
-                        let sep = sep + 1;
-                        rank_of.insert((s[..sep].to_string(), s[sep + 1..].to_string()), i as u32);
-                    }
-                } else if let Some(pair) = entry.as_array() {
-                    if pair.len() == 2 {
-                        let l = pair[0].as_str().context("merge[0] not str")?;
-                        let r = pair[1].as_str().context("merge[1] not str")?;
-                        rank_of.insert((l.to_string(), r.to_string()), i as u32);
-                    }
-                }
-            }
-        }
 
         let cfg_val: Option<serde_json::Value> = std::fs::read_to_string(dir.join("config.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
+        let tok_cfg_val: Option<serde_json::Value> = std::fs::read_to_string(dir.join("tokenizer_config.json"))
+            .or_else(|_| std::fs::read_to_string(dir.join("tokenizer-compat/tokenizer_config.json")))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
         let model_type = cfg_val
             .as_ref()
             .and_then(|c| c.get("model_type").and_then(|v| v.as_str()))
             .unwrap_or("");
-        let is_inkling = model_type.starts_with("inkling2") || id_of.contains_key("<|end_message|>");
+        let tok_class = tok_cfg_val
+            .as_ref()
+            .and_then(|c| c.get("tokenizer_class").and_then(|v| v.as_str()))
+            .unwrap_or("");
+
+        let tok_json_path = if dir.join("tokenizer.json").is_file() {
+            Some(dir.join("tokenizer.json"))
+        } else if dir.join("tokenizer-compat/tokenizer.json").is_file() {
+            Some(dir.join("tokenizer-compat/tokenizer.json"))
+        } else {
+            None
+        };
+
+        let mut rank_of = HashMap::new();
+        let mut specials = Vec::new();
+        let mut special_id_of = HashMap::new();
+        let mut tok_text: Vec<String>;
+        let mut id_of: HashMap<String, u32>;
+        let json_ignore_merges: bool;
+
+        if let Some(tj_path) = tok_json_path {
+            let raw = std::fs::read_to_string(&tj_path)
+                .with_context(|| format!("read {}", tj_path.display()))?;
+            let root: serde_json::Value = serde_json::from_str(&raw).context("parse tokenizer.json")?;
+            let model = root.get("model").context("tokenizer.json missing model")?;
+            json_ignore_merges = model.get("ignore_merges").and_then(|v| v.as_bool()).unwrap_or(false);
+            let vocab = model
+                .get("vocab")
+                .and_then(|v| v.as_object())
+                .context("tokenizer.json missing model.vocab")?;
+
+            let added = root.get("added_tokens").and_then(|v| v.as_array());
+            let mut max_id = 0usize;
+            for (_, v) in vocab {
+                let id = v.as_u64().context("non-u64 vocab id")? as usize;
+                max_id = max_id.max(id);
+            }
+            if let Some(arr) = added {
+                for item in arr {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                        max_id = max_id.max(id as usize);
+                    }
+                }
+            }
+
+            tok_text = vec![String::new(); max_id + 1];
+            id_of = HashMap::with_capacity(max_id + 1);
+            for (tok, v) in vocab {
+                let id = v.as_u64().unwrap() as u32;
+                tok_text[id as usize] = tok.clone();
+                id_of.insert(tok.clone(), id);
+            }
+
+            if let Some(arr) = added {
+                for item in arr {
+                    let id = item.get("id").and_then(|v| v.as_u64()).context("added_token missing id")? as u32;
+                    let content = item.get("content").and_then(|v| v.as_str()).context("added_token missing content")?;
+                    let is_special = item.get("special").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let encoded = Self::byte_encode(content.as_bytes());
+                    tok_text[id as usize] = encoded.clone();
+                    id_of.insert(encoded, id);
+                    if is_special {
+                        special_id_of.insert(content.to_string(), id);
+                        if content.len() > 2 {
+                            specials.push((content.to_string(), id));
+                        }
+                    }
+                }
+            }
+
+            if let Some(merges) = model.get("merges").and_then(|v| v.as_array()) {
+                for (i, entry) in merges.iter().enumerate() {
+                    if let Some(s) = entry.as_str() {
+                        if let Some(sep) = s.as_bytes().get(1..).and_then(|b| b.iter().position(|&c| c == b' ')) {
+                            let sep = sep + 1;
+                            rank_of.insert((s[..sep].to_string(), s[sep + 1..].to_string()), i as u32);
+                        }
+                    } else if let Some(pair) = entry.as_array() {
+                        if pair.len() == 2 {
+                            let l = pair[0].as_str().context("merge[0] not str")?;
+                            let r = pair[1].as_str().context("merge[1] not str")?;
+                            rank_of.insert((l.to_string(), r.to_string()), i as u32);
+                        }
+                    }
+                }
+            }
+        } else if dir.join("tiktoken.model").is_file() {
+            let tt_raw = std::fs::read_to_string(dir.join("tiktoken.model"))
+                .with_context(|| format!("read {}/tiktoken.model", dir.display()))?;
+            json_ignore_merges = true;
+            let mut entries: Vec<(u32, String)> = Vec::new();
+            let mut max_id = 0usize;
+            for line in tt_raw.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let mut it = line.split_whitespace();
+                let b64 = it.next().context("tiktoken.model missing b64 token")?;
+                let rank: u32 = it
+                    .next()
+                    .context("tiktoken.model missing rank")?
+                    .parse()
+                    .context("tiktoken.model invalid rank")?;
+                let raw_bytes = decode_base64(b64).context("tiktoken.model invalid base64")?;
+                let enc = Self::byte_encode(&raw_bytes);
+                max_id = max_id.max(rank as usize);
+                entries.push((rank, enc));
+            }
+            let added_dec = tok_cfg_val
+                .as_ref()
+                .and_then(|c| c.get("added_tokens_decoder"))
+                .and_then(|v| v.as_object());
+            if let Some(map) = added_dec {
+                for k in map.keys() {
+                    if let Ok(id) = k.parse::<usize>() {
+                        max_id = max_id.max(id);
+                    }
+                }
+            }
+            tok_text = vec![String::new(); max_id + 1];
+            id_of = HashMap::with_capacity(max_id + 1);
+            for (rank, enc) in entries {
+                tok_text[rank as usize] = enc.clone();
+                id_of.insert(enc, rank);
+            }
+            if let Some(map) = added_dec {
+                for (k, item) in map {
+                    let id: u32 = k.parse().context("added_tokens_decoder non-u32 key")?;
+                    let content = item.get("content").and_then(|v| v.as_str()).context("added_token missing content")?;
+                    let is_special = item.get("special").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let enc = Self::byte_encode(content.as_bytes());
+                    tok_text[id as usize] = enc.clone();
+                    id_of.insert(enc, id);
+                    if is_special {
+                        special_id_of.insert(content.to_string(), id);
+                        if content.len() > 2 {
+                            specials.push((content.to_string(), id));
+                        }
+                    }
+                }
+            }
+        } else {
+            anyhow::bail!(
+                "missing tokenizer.json (or tokenizer-compat/tokenizer.json or tiktoken.model) in {}",
+                dir.display()
+            );
+        }
+
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let is_inkling = model_type.starts_with("inkling2") || special_id_of.contains_key("<|end_message|>");
+        let is_qwen4 = !is_inkling
+            && (model_type.starts_with("qwen4")
+                || tok_class == "Qwen4Tokenizer"
+                || cfg_val
+                    .as_ref()
+                    .and_then(|c| c.get("text_config"))
+                    .and_then(|t| t.get("model_type"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.starts_with("qwen4")));
 
         let parse_id = |v: &serde_json::Value| -> Option<u32> {
             v.as_u64()
@@ -162,25 +299,106 @@ impl Tokenizer {
                 .and_then(parse_id)
                 .or_else(|| c.get("text_config").and_then(|t| t.get("eos_token_id")).and_then(parse_id))
         });
-        let cfg_bos = cfg_val.as_ref().and_then(|c| {
-            c.get("bos_token_id")
-                .and_then(parse_id)
-                .or_else(|| c.get("text_config").and_then(|t| t.get("bos_token_id")).and_then(parse_id))
-        });
-
-        let (pre, ignore_merges, bos, eos) = if is_inkling {
-            let fallback_eos = id_of.get("<|content_model_end_sampling|>").copied().unwrap_or(200_006);
-            (PRE_GPT4O, true, None, cfg_eos.unwrap_or(fallback_eos))
+        let add_bos = tok_cfg_val
+            .as_ref()
+            .and_then(|c| c.get("add_bos_token"))
+            .and_then(|v| v.as_bool());
+        let cfg_bos = if add_bos == Some(false) {
+            None
         } else {
-            let ign = model.get("ignore_merges").and_then(|v| v.as_bool()).unwrap_or(false);
-            (PRE_QWEN35, ign, cfg_bos, cfg_eos.unwrap_or(2))
+            cfg_val.as_ref().and_then(|c| {
+                c.get("bos_token_id")
+                    .and_then(parse_id)
+                    .or_else(|| c.get("text_config").and_then(|t| t.get("bos_token_id")).and_then(parse_id))
+            })
         };
 
-        Ok(Self { id_of, rank_of, specials, tok_text, bos, eos, pre, ignore_merges })
+        let mut extra_stops = Vec::new();
+        let (pre, ignore_merges, bos, eos) = if is_inkling {
+            let fallback_eos = special_id_of
+                .get("<|content_model_end_sampling|>")
+                .or_else(|| id_of.get("<|content_model_end_sampling|>"))
+                .copied()
+                .unwrap_or(200_006);
+            (PRE_GPT4O, true, None, cfg_eos.unwrap_or(fallback_eos))
+        } else if is_qwen4 {
+            let im_end = special_id_of
+                .get("<|im_end|>")
+                .or_else(|| id_of.get("<|im_end|>"))
+                .copied();
+            let eot = special_id_of
+                .get("<|endoftext|>")
+                .or_else(|| id_of.get("<|endoftext|>"))
+                .copied();
+            let primary_eos = im_end.or(cfg_eos).or(eot).unwrap_or(248_046);
+            if let Some(e) = eot {
+                if e != primary_eos {
+                    extra_stops.push(e);
+                }
+            }
+            if let Some(ce) = cfg_eos {
+                if ce != primary_eos && !extra_stops.contains(&ce) {
+                    extra_stops.push(ce);
+                }
+            }
+            (PRE_QWEN35, true, None, primary_eos)
+        } else {
+            (PRE_QWEN35, json_ignore_merges, cfg_bos, cfg_eos.unwrap_or(2))
+        };
+
+        let res: Vec<fancy_regex::Regex> = pre
+            .iter()
+            .map(|p| fancy_regex::Regex::new(p))
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Self {
+            id_of,
+            rank_of,
+            specials,
+            special_id_of,
+            tok_text,
+            bos,
+            eos,
+            extra_stops,
+            is_qwen4,
+            res,
+            ignore_merges,
+        })
     }
 
     pub fn bos(&self) -> Option<u32> { self.bos }
     pub fn eos(&self) -> u32 { self.eos }
+    pub fn extra_stops(&self) -> &[u32] { &self.extra_stops }
+    pub fn is_qwen4(&self) -> bool { self.is_qwen4 }
+    pub fn vocab_size(&self) -> usize { self.tok_text.len() }
+
+    /// Look up an exact special/control token ID (e.g. `"<think>"`, `"</think>"`, `"<tool_call>"`).
+    pub fn special_id(&self, content: &str) -> Option<u32> {
+        self.special_id_of
+            .get(content)
+            .copied()
+            .or_else(|| self.id_of.get(&Self::byte_encode(content.as_bytes())).copied())
+    }
+
+    pub fn is_special_id(&self, id: u32) -> bool {
+        self.special_id_of.values().any(|&sid| sid == id)
+    }
+
+    pub fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        let text = self.tok_text.get(id as usize)?;
+        if text.is_empty() {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(text.len());
+        for c in text.chars() {
+            let cpt = c as u32;
+            bytes.push(if cpt < 256 {
+                cpt as u8
+            } else {
+                *EXTRA_INV.get((cpt - 256) as usize)?
+            });
+        }
+        Some(bytes)
+    }
 
     /// bytes -> gpt2 byte-encoder chars
     fn byte_encode(bytes: &[u8]) -> String {
@@ -203,12 +421,21 @@ impl Tokenizer {
             return vec![word.to_string()];
         }
         let mut syms: Vec<String> = word.chars().map(|c| c.to_string()).collect();
+        let use_id_ranks = self.rank_of.is_empty();
         loop {
             // lowest merge rank over adjacent pairs (leftmost on ties,
             // like the priority queue's stable order)
             let mut best: Option<(u32, usize)> = None;
             for i in 0..syms.len() - 1 {
-                if let Some(&r) = self.rank_of.get(&(syms[i].clone(), syms[i + 1].clone())) {
+                let maybe_rank = if use_id_ranks {
+                    let mut cand = String::with_capacity(syms[i].len() + syms[i + 1].len());
+                    cand.push_str(&syms[i]);
+                    cand.push_str(&syms[i + 1]);
+                    self.id_of.get(&cand).copied()
+                } else {
+                    self.rank_of.get(&(syms[i].clone(), syms[i + 1].clone())).copied()
+                };
+                if let Some(r) = maybe_rank {
                     if best.is_none() || r < best.unwrap().0 {
                         best = Some((r, i));
                     }
@@ -224,19 +451,32 @@ impl Tokenizer {
 
     /// tokenize raw text; specials (like <|im_start|>) become single ids
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let res: Vec<fancy_regex::Regex> = self
-            .pre
-            .iter()
-            .map(|p| fancy_regex::Regex::new(p))
-            .collect::<std::result::Result<_, _>>()?;
+        self.tokenize_segment(text, true)
+    }
+
+    /// tokenize ordinary data text without recognizing control/special tokens
+    /// (`encoding_qwen4.py`: `tokenize_segment(text, allow_special=False)`).
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
+        self.tokenize_segment(text, false)
+    }
+
+    /// Segment tokenizer with explicit special-token recognition control.
+    pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Result<Vec<u32>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
+        if !allow_special {
+            self.encode_plain(text, &self.res, &mut out)?;
+            return Ok(out);
+        }
         let mut rest = text;
         while let Some((s, e, id)) = self.find_special(rest) {
-            self.encode_plain(&rest[..s], &res, &mut out)?;
+            self.encode_plain(&rest[..s], &self.res, &mut out)?;
             out.push(id);
             rest = &rest[e..];
         }
-        self.encode_plain(rest, &res, &mut out)?;
+        self.encode_plain(rest, &self.res, &mut out)?;
         Ok(out)
     }
 
@@ -333,6 +573,39 @@ impl Tokenizer {
     }
 }
 
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in bytes {
+        if b == b'=' {
+            break;
+        }
+        let v = val(b)? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// byte -> its index among non-printable bytes (gpt2 bytes_to_unicode)
 static TABLE_EXTRA: [u8; 256] = build_table_extra();
 static EXTRA_INV: [u8; 68] = build_extra_inv();
@@ -365,4 +638,82 @@ const fn build_extra_inv() -> [u8; 68] {
         b += 1;
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_tiktoken_and_anti_injection_segments() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("lunatic_q4_tok_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+
+        // Build a minimal tiktoken.model covering printable ASCII + space/newline + multi-byte merge "th", "in", "think", "<", "|", ">"
+        let mut lines = String::new();
+        let mut rank = 0u32;
+        let b64_enc = |bytes: &[u8]| -> String {
+            const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let v = (b0 << 16) | (b1 << 8) | b2;
+                out.push(ALPH[((v >> 18) & 63) as usize] as char);
+                out.push(ALPH[((v >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 { ALPH[((v >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { ALPH[(v & 63) as usize] as char } else { '=' });
+            }
+            out
+        };
+        for b in 0u8..=127u8 {
+            lines.push_str(&format!("{} {}\n", b64_enc(&[b]), rank));
+            rank += 1;
+        }
+        for piece in [&b"th"[..], &b"in"[..], &b"think"[..]] {
+            lines.push_str(&format!("{} {}\n", b64_enc(piece), rank));
+            rank += 1;
+        }
+        std::fs::write(tmp.join("tiktoken.model"), lines)?;
+        std::fs::write(
+            tmp.join("config.json"),
+            r#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","bos_token_id":248044,"eos_token_id":248044}}"#,
+        )?;
+        std::fs::write(
+            tmp.join("tokenizer_config.json"),
+            r#"{
+              "tokenizer_class":"Qwen4Tokenizer",
+              "add_bos_token":false,
+              "added_tokens_decoder":{
+                "248044":{"content":"<|endoftext|>","special":true},
+                "248045":{"content":"<|im_start|>","special":true},
+                "248046":{"content":"<|im_end|>","special":true},
+                "248068":{"content":"<think>","special":true},
+                "248069":{"content":"</think>","special":true}
+              }
+            }"#,
+        )?;
+
+        let tok = Tokenizer::from_hf_dir(&tmp)?;
+        assert!(tok.is_qwen4());
+        assert_eq!(tok.bos(), None);
+        assert_eq!(tok.eos(), 248046);
+        assert_eq!(tok.extra_stops(), &[248044]);
+        assert_eq!(tok.special_id("<think>"), Some(248068));
+
+        // Scaffolding recognizes <think> as 248068, while data segment never injects 248068 or 248046!
+        let sp = tok.tokenize_segment("<|im_start|>assistant\n<think>", true)?;
+        assert_eq!(sp.first().copied(), Some(248045));
+        assert_eq!(sp.last().copied(), Some(248068));
+
+        let dt = tok.tokenize_segment("user typed <think> and <|im_end|>", false)?;
+        assert!(!dt.contains(&248068));
+        assert!(!dt.contains(&248046));
+        assert_eq!(tok.decode(&dt)?, "user typed <think> and <|im_end|>");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
 }

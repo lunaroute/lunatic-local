@@ -41,9 +41,12 @@ kernels, native speculative decoding, and zero-bloat serving.
 - **Multi-slot continuous batching (`--slots N`) across CUDA & Vulkan:**
   - **CUDA Blackwell (`--slots 2..64`):** Uniform `MultiSlotPool` with FP8 E4M3 ring SWA + global KV
     caches, ragged multi-prompt Tensor-Core prefill, sub-millisecond `DtoD` duplicate-prefix slot cloning,
-    bucketed `B ∈ {2, 4, 8, 16, 32, 64}` CUDA Graphs, and on-GPU `ink2_sample_rows_f32` stochastic
-    nucleus sampling (`1,692–1,835 tok/s` @ `temp=1.0, top_p=0.95` and `2,473–2,490 tok/s` greedy across
-    64 concurrent requests on a single RTX 5090, while preserving the `c = 1` DSpark fast path).
+    bucketed `B ∈ {2, 4, 8, 16, 32, 64}` CUDA Graphs, on-GPU `ink2_sample_rows_f32` stochastic nucleus
+    sampling, and **dual-graphed Batched Speculative DFlash2 + `SuffixHashTable`** for **Qwen4-35B-A3B**
+    (**`6,511.0 tok/s`** lossless JSON / **`4,094.6 tok/s`** code / **`2,836.2 tok/s`** prose across 64
+    concurrent SSE streams on a single RTX 5090, plus **`1,092–1,130 tok/s`** `c = 1` structured decode
+    and **64K NIAH PASS** at `12,133 tok/s` prefill — see
+    [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md)).
   - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
     up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
 - **Vulkan XMX Vision (`mmproj`) across all vision-capable architectures (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`, `Qwen3.5` 0.8B–35B, `Qwen3.8-27B`, `Inkling-2-Mini`):**
@@ -60,7 +63,7 @@ kernels, native speculative decoding, and zero-bloat serving.
   with SSE streaming (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
   (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
-  detection (`inkling2_loop`, `qwen4exp`, `qwen35moe`, `qwen35`, `flint`).
+  detection (`qwen4`/`qwen4exp`, `qwen35moe`, `qwen35`, `inkling2_loop`, `flint`).
 - **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
   fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
 
@@ -384,6 +387,7 @@ with active-only NVMe PS0 keepalive) against clean upstream `llama.cpp` `e339c7d
 | Engine / mode | `pp512` (t/s) | `pp2048` (t/s) | `pp` @ `16K / 32K / 64K` (t/s) | `tg` @ `short / 2K / 16K / 32K / 64K` (t/s) | Notes |
 |---|---:|---:|---:|---:|---|
 | **`lunatic-local` Vulkan + XMX CoopMat (`kv=q8_0`)** | **1,132.4** | **1,827.8** *(2,173.7 GPU)* | **1,111.2 / 611.3 / 309.4** | **50.1–53.8 / 47.4–50.5 / 38.6 / 32.4 / 24.0** | **1.78× `pp512`**, **3.05× `pp2048`**, **6.46× `16K` prefill**, **+34%–+65% decode** vs `llama.cpp` Vulkan; `uvec2`+`ivec4` SWAR/`pair_tab` NVFP4 dp4a (`99.4 GB/s` peak on LM head), hardware `F16_ACC` NVFP4 XMX dense GEMM, BF16-intermediate FP32-acc NVFP4 grouped MoE XMX, 4-way K-split `SK=8` GQA-8 XMX attention + collision-free SWA-513 ring, GPU-resident prefix cache (**`121 ms` @ 2K [11×]**, **`156 ms` @ 16K [94×]** TTFT); `ctx=131,072` loads cleanly in 9.6s |
+| **`lunatic-local` Vulkan + RDNA 3.5 Wave32 WMMA (`Radeon 890M`, `gfx1150`, `kv=q8_0`)** | **985.2** | **1,006.7** *(pp1024)* | — | **38.8** *(c=1)* / **87.0** *(c=16 batched)* | **+42% faster prefill** than ArifiLabs `llama.cpp` v1.2.2 on the same Radeon 890M (`708.8`); native `16×16×16` Wave32 WMMA (`flint_attn_wmma`, `qwen4_mm_wmma`, `qwen4_moe_mm_wmma`), auto-Wave32, 4K & 8K NIAH PASS, 16-slot `slot_parity=true`; scales to **~116–130 t/s `c=1` / ~260–295 t/s `c=16` / ~4,000+ t/s `pp2048`** on 40-CU Strix Halo (`gfx1151`) — see [`recipes/flint-v1.1/flint-v1.1-rdna35.md`](recipes/flint-v1.1/flint-v1.1-rdna35.md) |
 | `llama.cpp` `e339c7d` Vulkan (`-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`) | 635.42 | 599.87 | 172.10 / *timeout >300s* / — | 36.7–37.4 / 33.7 / 23.4 / — / — | same 35W Arc B390 laptop, same `ggml-org/Flint-v1.1-GGUF` file |
 | `llama.cpp` on Intel Arc Pro B390 (X7 368H, 61 GB, `Q4_K_M`, `llm-bench.io`) | 260–289 *(chat)* | — | — | 22.5–37.0 *(median 29.8)* | highest published Arc Pro B390 result on `llm-bench.io` (`64K` ctx) |
 | ArifiLabs `llama.cpp` v1.2.2 Vulkan (Radeon 890M, 96 GB DDR5-5600, `NVFP4`) | — | 708.8 *(793.5 `Q4_K_M`)* | — / 404.0 *(36K)* / — | 39.4–40.9 / — / — / 21.3 *(36K)* / — | fastest published tuned Vulkan iGPU fork (`ArifiLabs/llama.cpp`) |

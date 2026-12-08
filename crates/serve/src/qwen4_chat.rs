@@ -1,0 +1,746 @@
+//! Qwen4 (`encoding_qwen4.py`) segment-exact chat protocol encoder and token-ID response parser.
+//!
+//! Ensures protocol delimiters (`<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`,
+//! `<tool_call>`, `</tool_call>`) are tokenized with `allow_special = true` while all
+//! user/system/assistant/tool data payloads are tokenized with `allow_special = false`
+//! (zero control-token injection and zero cross-segment BPE merges).
+
+use anyhow::Result;
+use serde_json::{json, Map, Value};
+use tokenizer::Tokenizer;
+
+pub const IM_START: &str = "<|im_start|>";
+pub const IM_END: &str = "<|im_end|>";
+pub const THINK_O: &str = "<think>";
+pub const THINK_C: &str = "</think>";
+pub const TOOL_CALL_O: &str = "<tool_call>";
+pub const TOOL_CALL_C: &str = "</tool_call>";
+pub const VISION_START: &str = "<|vision_start|>";
+pub const VISION_END: &str = "<|vision_end|>";
+pub const IMAGE_PAD: &str = "<|image_pad|>";
+pub const VIDEO_PAD: &str = "<|video_pad|>";
+pub const AUDIO_START: &str = "<|audio_start|>";
+pub const AUDIO_END: &str = "<|audio_end|>";
+pub const AUDIO_PAD: &str = "<|audio_pad|>";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeSegment {
+    pub text: String,
+    pub allow_special: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Qwen4ToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    /// Ordered `(key, value)` pairs
+    pub arguments: Vec<(String, Value)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Qwen4Message {
+    pub role: String,
+    pub content: Vec<Qwen4ContentPart>,
+    pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<Qwen4ToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Qwen4ContentPart {
+    Text(String),
+    Image,
+    Video,
+    Audio,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedAssistantResponse {
+    pub reasoning_content: Option<String>,
+    pub content: Option<String>,
+    pub tool_calls: Vec<(String, Map<String, Value>)>,
+}
+
+/// Normalize `(enable_thinking, reasoning_effort)` to Qwen4's canonical `"off" | "low" | "high" | "xhigh"`.
+pub fn normalize_qwen4_effort(enable_thinking: Option<bool>, reasoning_effort: Option<&str>) -> &'static str {
+    if enable_thinking == Some(false) {
+        return "off";
+    }
+    match reasoning_effort.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "none" | "0" | "0.0" | "false") => "off",
+        Some("low" | "minimal" | "0.1" | "0.2") => "low",
+        Some("medium" | "high" | "0.7" | "0.9") => "high",
+        Some("xhigh" | "max" | "0.99" | "1" | "1.0") => "xhigh",
+        _ => "high",
+    }
+}
+
+fn sp(segs: &mut Vec<EncodeSegment>, text: &str) {
+    if !text.is_empty() {
+        segs.push(EncodeSegment {
+            text: text.to_string(),
+            allow_special: true,
+        });
+    }
+}
+
+fn dt(segs: &mut Vec<EncodeSegment>, text: &str) {
+    if !text.is_empty() {
+        segs.push(EncodeSegment {
+            text: text.to_string(),
+            allow_special: false,
+        });
+    }
+}
+
+fn as_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        _ => serde_json::to_string(v).unwrap_or_default(),
+    }
+}
+
+fn parse_tool_arguments(v: Option<&Value>) -> Vec<(String, Value)> {
+    let Some(v) = v else { return Vec::new() };
+    match v {
+        Value::Null => Vec::new(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Vec::new();
+            }
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                map.into_iter().collect()
+            } else {
+                vec![(String::new(), Value::String(s.clone()))]
+            }
+        }
+        Value::Object(map) => map.iter().map(|(k, val)| (k.clone(), val.clone())).collect(),
+        Value::Array(arr) => {
+            let mut out = Vec::new();
+            for item in arr {
+                if let Value::Object(map) = item {
+                    for (k, val) in map {
+                        out.push((k.clone(), val.clone()));
+                    }
+                }
+            }
+            out
+        }
+        other => vec![(String::new(), other.clone())],
+    }
+}
+
+/// Parse OpenAI `/v1/chat/completions` or Anthropic `/v1/messages` JSON messages into `Qwen4Message`s.
+pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Vec<Qwen4Message> {
+    let mut out = Vec::new();
+    if let Some(sys) = system_top {
+        if !sys.is_empty() {
+            out.push(Qwen4Message {
+                role: "system".to_string(),
+                content: vec![Qwen4ContentPart::Text(sys.to_string())],
+                ..Default::default()
+            });
+        }
+    }
+    let Some(arr) = messages_val.as_array() else { return out };
+    for m in arr {
+        let raw_role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        let role = if raw_role == "developer" { "system" } else { raw_role };
+
+        let reasoning_content = m
+            .get("reasoning_content")
+            .or_else(|| m.get("reasoning"))
+            .and_then(|r| match r {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(parts) => {
+                    let s: String = parts
+                        .iter()
+                        .filter_map(|p| p.as_str().map(str::to_string).or_else(|| p.get("text")?.as_str().map(str::to_string)))
+                        .collect();
+                    Some(s)
+                }
+                _ => None,
+            });
+
+        let mut content = Vec::new();
+        let mut tool_calls = Vec::new();
+        let tool_call_id = m
+            .get("tool_call_id")
+            .or_else(|| m.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        match m.get("content") {
+            Some(Value::String(s)) => {
+                if !s.is_empty() {
+                    content.push(Qwen4ContentPart::Text(s.clone()));
+                }
+            }
+            Some(Value::Array(blocks)) => {
+                let mut anthropic_thinking = String::new();
+                for b in blocks {
+                    if let Some(s) = b.as_str() {
+                        content.push(Qwen4ContentPart::Text(s.to_string()));
+                        continue;
+                    }
+                    let btype = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                    match btype {
+                        "text" => {
+                            if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                                content.push(Qwen4ContentPart::Text(t.to_string()));
+                            }
+                        }
+                        "thinking" => {
+                            if let Some(t) = b.get("thinking").and_then(|t| t.as_str()) {
+                                anthropic_thinking.push_str(t);
+                            }
+                        }
+                        "tool_use" => {
+                            let name = b.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                            let id = b.get("id").and_then(|i| i.as_str()).map(str::to_string);
+                            let arguments = parse_tool_arguments(b.get("input"));
+                            tool_calls.push(Qwen4ToolCall { id, name, arguments });
+                        }
+                        "tool_result" => {
+                            let tcid = b.get("tool_use_id").and_then(|i| i.as_str()).map(str::to_string);
+                            let res_txt = match b.get("content") {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(Value::Array(arr)) => arr
+                                    .iter()
+                                    .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join(""),
+                                Some(other) => as_text(other),
+                                None => String::new(),
+                            };
+                            out.push(Qwen4Message {
+                                role: "tool".to_string(),
+                                content: vec![Qwen4ContentPart::Text(res_txt)],
+                                tool_call_id: tcid,
+                                ..Default::default()
+                            });
+                        }
+                        "image" | "image_url" => content.push(Qwen4ContentPart::Image),
+                        "video" | "video_url" => content.push(Qwen4ContentPart::Video),
+                        "audio" | "audio_url" => content.push(Qwen4ContentPart::Audio),
+                        _ => {}
+                    }
+                }
+                if !anthropic_thinking.is_empty() && reasoning_content.is_none() {
+                    let rc = Some(anthropic_thinking);
+                    if let Some(tcs) = m.get("tool_calls").and_then(|t| t.as_array()) {
+                        for tc in tcs {
+                            let (name, args) = if let Some(f) = tc.get("function") {
+                                (
+                                    f.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+                                    parse_tool_arguments(f.get("arguments")),
+                                )
+                            } else {
+                                (
+                                    tc.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+                                    parse_tool_arguments(tc.get("arguments")),
+                                )
+                            };
+                            let id = tc.get("id").and_then(|i| i.as_str()).map(str::to_string);
+                            tool_calls.push(Qwen4ToolCall { id, name, arguments: args });
+                        }
+                    }
+                    if !content.is_empty() || !tool_calls.is_empty() || rc.is_some() {
+                        out.push(Qwen4Message {
+                            role: role.to_string(),
+                            content,
+                            reasoning_content: rc,
+                            tool_calls,
+                            tool_call_id,
+                        });
+                    }
+                    continue;
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(tcs) = m.get("tool_calls").and_then(|t| t.as_array()) {
+            for tc in tcs {
+                let (name, args) = if let Some(f) = tc.get("function") {
+                    (
+                        f.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+                        parse_tool_arguments(f.get("arguments")),
+                    )
+                } else {
+                    (
+                        tc.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+                        parse_tool_arguments(tc.get("arguments")),
+                    )
+                };
+                let id = tc.get("id").and_then(|i| i.as_str()).map(str::to_string);
+                tool_calls.push(Qwen4ToolCall { id, name, arguments: args });
+            }
+        }
+
+        if role == "user" && content.is_empty() && tool_calls.is_empty() {
+            // Pure Anthropic tool_result user turn already emitted `tool` messages above.
+            if m.get("content")
+                .and_then(|c| c.as_array())
+                .is_some_and(|a| !a.is_empty() && a.iter().all(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result")))
+            {
+                continue;
+            }
+        }
+
+        out.push(Qwen4Message {
+            role: role.to_string(),
+            content,
+            reasoning_content,
+            tool_calls,
+            tool_call_id,
+        });
+    }
+    out
+}
+
+fn normalize_tools(tools: Option<&Value>) -> Vec<Value> {
+    let Some(Value::Array(arr)) = tools else { return Vec::new() };
+    let mut out = Vec::with_capacity(arr.len());
+    for t in arr {
+        if t.get("type").and_then(|x| x.as_str()) == Some("function") && t.get("function").is_some() {
+            out.push(t.clone());
+        } else if let Some(f) = t.get("function") {
+            out.push(json!({"type": "function", "function": f}));
+        } else if let Some(inp_schema) = t.get("input_schema") {
+            // Anthropic tool format -> OpenAI function schema
+            let mut fn_obj = Map::new();
+            if let Some(n) = t.get("name") {
+                fn_obj.insert("name".to_string(), n.clone());
+            }
+            if let Some(d) = t.get("description") {
+                fn_obj.insert("description".to_string(), d.clone());
+            }
+            fn_obj.insert("parameters".to_string(), inp_schema.clone());
+            out.push(json!({"type": "function", "function": Value::Object(fn_obj)}));
+        } else if t.is_object() {
+            out.push(json!({"type": "function", "function": t}));
+        }
+    }
+    out
+}
+
+fn reorder_tool_results(msgs: Vec<Qwen4Message>) -> Vec<Qwen4Message> {
+    let mut out = Vec::with_capacity(msgs.len());
+    let mut id_index: Vec<(String, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < msgs.len() {
+        let role = msgs[i].role.as_str();
+        if role == "assistant" {
+            id_index.clear();
+            for (pos, tc) in msgs[i].tool_calls.iter().enumerate() {
+                if let Some(id) = &tc.id {
+                    if !id_index.iter().any(|(k, _)| k == id) {
+                        id_index.push((id.clone(), pos));
+                    }
+                }
+            }
+            out.push(msgs[i].clone());
+            i += 1;
+            continue;
+        }
+        if role != "tool" {
+            out.push(msgs[i].clone());
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut run: Vec<(Option<usize>, usize, Qwen4Message)> = Vec::new();
+        let mut unresolved = false;
+        while i < msgs.len() && msgs[i].role == "tool" {
+            let off = i - start;
+            let matched = msgs[i]
+                .tool_call_id
+                .as_ref()
+                .and_then(|cid| id_index.iter().find(|(k, _)| k == cid).map(|(_, p)| *p));
+            if matched.is_none() {
+                unresolved = true;
+            }
+            run.push((matched, off, msgs[i].clone()));
+            i += 1;
+        }
+        if !unresolved {
+            run.sort_by_key(|(p, off, _)| (p.unwrap_or(usize::MAX), *off));
+        }
+        for (_, _, m) in run {
+            out.push(m);
+        }
+    }
+    out
+}
+
+fn render_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart]) {
+    for part in parts {
+        match part {
+            Qwen4ContentPart::Text(t) => dt(segs, t),
+            Qwen4ContentPart::Image => sp(segs, &format!("{VISION_START}{IMAGE_PAD}{VISION_END}")),
+            Qwen4ContentPart::Video => sp(segs, &format!("{VISION_START}{VIDEO_PAD}{VISION_END}")),
+            Qwen4ContentPart::Audio => sp(segs, &format!("{AUDIO_START}{AUDIO_PAD}{AUDIO_END}")),
+        }
+    }
+}
+
+fn render_tools_block(segs: &mut Vec<EncodeSegment>, tools_norm: &[Value]) {
+    sp(
+        segs,
+        "# Tools\n\n\
+         You may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n\
+         <tools>\n",
+    );
+    for t in tools_norm {
+        dt(segs, &serde_json::to_string(t).unwrap_or_default());
+        sp(segs, "\n");
+    }
+    sp(
+        segs,
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+    );
+    sp(segs, &format!("{TOOL_CALL_O}\n"));
+    dt(
+        segs,
+        "<function={function-name}>\n\
+         <parameter={parameter-name}>\n\
+         {parameter-value}\n\
+         </parameter>\n\
+         </function>\n",
+    );
+    sp(segs, TOOL_CALL_C);
+}
+
+/// Build the exact `EncodeSegment` sequence matching `Qwen4ChatEncoder.encode`.
+pub fn encode_qwen4_segments(
+    messages: &[Qwen4Message],
+    tools: Option<&Value>,
+    add_generation_prompt: bool,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+    preserve_thinking: bool,
+) -> (Vec<EncodeSegment>, &'static str) {
+    let effort = normalize_qwen4_effort(enable_thinking, reasoning_effort);
+    let mut msgs = messages.to_vec();
+
+    if !preserve_thinking {
+        if let Some(last_user) = msgs.iter().rposition(|m| m.role == "user") {
+            for m in &mut msgs[..last_user] {
+                if m.role == "assistant" {
+                    m.reasoning_content = None;
+                }
+            }
+        }
+    }
+    msgs = reorder_tool_results(msgs);
+
+    let tools_norm = normalize_tools(tools);
+    msgs.insert(
+        0,
+        Qwen4Message {
+            role: "system".to_string(),
+            content: vec![Qwen4ContentPart::Text(format!("Reasoning effort is set to {effort}."))],
+            ..Default::default()
+        },
+    );
+    let tools_target = if !tools_norm.is_empty() { Some(0usize) } else { None };
+
+    let mut segs = Vec::with_capacity(msgs.len() * 6 + 8);
+    for (i, m) in msgs.iter().enumerate() {
+        match m.role.as_str() {
+            "system" => {
+                sp(&mut segs, &format!("{IM_START}system\n"));
+                let mut content_segs = Vec::new();
+                render_content_parts(&mut content_segs, &m.content);
+                let has_text = content_segs.iter().any(|s| !s.text.is_empty());
+                segs.extend(content_segs);
+                if tools_target == Some(i) {
+                    if has_text {
+                        sp(&mut segs, "\n\n");
+                    }
+                    render_tools_block(&mut segs, &tools_norm);
+                }
+                sp(&mut segs, &format!("{IM_END}\n"));
+            }
+            "user" => {
+                sp(&mut segs, &format!("{IM_START}user\n"));
+                render_content_parts(&mut segs, &m.content);
+                sp(&mut segs, &format!("{IM_END}\n"));
+            }
+            "tool" => {
+                sp(&mut segs, &format!("{IM_START}tool\n"));
+                render_content_parts(&mut segs, &m.content);
+                sp(&mut segs, &format!("\n{IM_END}\n"));
+            }
+            "assistant" => {
+                sp(&mut segs, &format!("{IM_START}assistant\n"));
+                let mut content_block = Vec::new();
+                render_content_parts(&mut content_block, &m.content);
+                for seg in &mut content_block {
+                    if seg.text.is_empty() {
+                        continue;
+                    }
+                    if seg.allow_special {
+                        break;
+                    }
+                    seg.text = seg.text.trim_start().to_string();
+                    if !seg.text.is_empty() {
+                        break;
+                    }
+                }
+                for seg in content_block.iter_mut().rev() {
+                    if seg.text.is_empty() {
+                        continue;
+                    }
+                    if seg.allow_special {
+                        break;
+                    }
+                    seg.text = seg.text.trim_end().to_string();
+                    if !seg.text.is_empty() {
+                        break;
+                    }
+                }
+
+                let reasoning_text = m.reasoning_content.as_deref().unwrap_or("").trim();
+                sp(&mut segs, THINK_O);
+                dt(&mut segs, reasoning_text);
+                sp(&mut segs, THINK_C);
+
+                for seg in content_block {
+                    if !seg.text.is_empty() {
+                        segs.push(seg);
+                    }
+                }
+                for tc in &m.tool_calls {
+                    let mut body = String::new();
+                    body.push_str("<function=");
+                    body.push_str(&tc.name);
+                    body.push_str(">\n");
+                    for (k, v) in &tc.arguments {
+                        body.push_str("<parameter=");
+                        body.push_str(k);
+                        body.push_str(">\n");
+                        body.push_str(&as_text(v));
+                        body.push_str("\n</parameter>\n");
+                    }
+                    body.push_str("</function>\n");
+                    sp(&mut segs, &format!("{TOOL_CALL_O}\n"));
+                    dt(&mut segs, &body);
+                    sp(&mut segs, TOOL_CALL_C);
+                }
+                sp(&mut segs, IM_END);
+                sp(&mut segs, "\n");
+            }
+            _ => {
+                sp(&mut segs, &format!("{IM_START}user\n"));
+                render_content_parts(&mut segs, &m.content);
+                sp(&mut segs, &format!("{IM_END}\n"));
+            }
+        }
+    }
+
+    if add_generation_prompt {
+        sp(&mut segs, &format!("{IM_START}assistant\n"));
+        sp(&mut segs, THINK_O);
+        if effort == "off" {
+            sp(&mut segs, THINK_C);
+        }
+    }
+    (segs, effort)
+}
+
+pub fn render_qwen4_tokens(
+    tok: &Tokenizer,
+    messages: &[Qwen4Message],
+    tools: Option<&Value>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+) -> Result<(Vec<u32>, &'static str)> {
+    let (segs, effort) = encode_qwen4_segments(messages, tools, true, enable_thinking, reasoning_effort, true);
+    let mut ids = Vec::new();
+    for s in &segs {
+        ids.extend(tok.tokenize_segment(&s.text, s.allow_special)?);
+    }
+    Ok((ids, effort))
+}
+
+pub fn render_qwen4_simple_string(
+    system: Option<&str>,
+    messages: &[(String, String)],
+    reasoning_effort: Option<&str>,
+) -> String {
+    let mut rich = Vec::with_capacity(messages.len() + 1);
+    if let Some(sys) = system {
+        if !sys.is_empty() {
+            rich.push(Qwen4Message {
+                role: "system".to_string(),
+                content: vec![Qwen4ContentPart::Text(sys.to_string())],
+                ..Default::default()
+            });
+        }
+    }
+    for (role, content) in messages {
+        rich.push(Qwen4Message {
+            role: role.clone(),
+            content: vec![Qwen4ContentPart::Text(content.clone())],
+            ..Default::default()
+        });
+    }
+    let (segs, _) = encode_qwen4_segments(&rich, None, true, None, reasoning_effort, true);
+    segs.into_iter().map(|s| s.text).collect()
+}
+
+/// Parse one XML-ish `<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>` tool-call body.
+pub fn parse_tool_call_markup(raw: &str) -> Option<(String, Map<String, Value>)> {
+    let s = raw.trim_start_matches(['\r', '\n']);
+    let rest = s.strip_prefix("<function=")?;
+    let nl = rest.find('>')?;
+    let name = rest[..nl].trim().to_string();
+    let after_header = rest[nl + 1..].strip_prefix("\r\n").or_else(|| rest[nl + 1..].strip_prefix('\n'))?;
+    let close_fn = after_header.rfind("</function>")?;
+    let body = &after_header[..close_fn];
+
+    let mut args = Map::new();
+    let mut cur = body;
+    while let Some(p_idx) = cur.find("<parameter=") {
+        let after_p = &cur[p_idx + "<parameter=".len()..];
+        let Some(gt) = after_p.find('>') else { break };
+        let key = after_p[..gt].to_string();
+        let after_gt = &after_p[gt + 1..];
+        let val_start = after_gt
+            .strip_prefix("\r\n")
+            .or_else(|| after_gt.strip_prefix('\n'))
+            .unwrap_or(after_gt);
+        let Some(end_tag) = val_start.find("</parameter>") else { break };
+        let raw_val = val_start[..end_tag]
+            .strip_suffix("\r\n")
+            .or_else(|| val_start[..end_tag].strip_suffix('\n'))
+            .unwrap_or(&val_start[..end_tag]);
+        let parsed_val = serde_json::from_str::<Value>(raw_val).unwrap_or_else(|_| Value::String(raw_val.to_string()));
+        args.insert(key, parsed_val);
+        cur = &val_start[end_tag + "</parameter>".len()..];
+    }
+    Some((name, args))
+}
+
+/// Parse generated Qwen4 assistant token IDs (where `<think>` was already prefilled in the prompt
+/// when `thinking_prefilled_open == true`) into `(reasoning_content, content, tool_calls)`.
+pub fn parse_qwen4_generated_ids(
+    tok: &Tokenizer,
+    gen_ids: &[u32],
+    thinking_prefilled_open: bool,
+) -> ParsedAssistantResponse {
+    let id_think_o = tok.special_id(THINK_O);
+    let id_think_c = tok.special_id(THINK_C);
+    let id_tc_o = tok.special_id(TOOL_CALL_O);
+    let id_tc_c = tok.special_id(TOOL_CALL_C);
+    let id_im_end = tok.special_id(IM_END);
+    let id_eot = tok.special_id("<|endoftext|>");
+
+    let end = gen_ids
+        .iter()
+        .position(|&t| Some(t) == id_im_end || Some(t) == id_eot)
+        .unwrap_or(gen_ids.len());
+    let ids = &gen_ids[..end];
+
+    let mut pos = 0usize;
+    let mut reasoning_content = None;
+    if thinking_prefilled_open {
+        if let Some(close_idx) = ids.iter().position(|&t| Some(t) == id_think_c) {
+            reasoning_content = Some(tok.decode(&ids[..close_idx]).unwrap_or_default());
+            pos = close_idx + 1;
+        } else {
+            // Generation hit max_tokens inside thinking block before `</think>`
+            reasoning_content = Some(tok.decode(ids).unwrap_or_default());
+            return ParsedAssistantResponse {
+                reasoning_content,
+                content: None,
+                tool_calls: Vec::new(),
+            };
+        }
+    } else if !ids.is_empty() && Some(ids[0]) == id_think_o {
+        if let Some(close_rel) = ids[1..].iter().position(|&t| Some(t) == id_think_c) {
+            let close_idx = 1 + close_rel;
+            reasoning_content = Some(tok.decode(&ids[1..close_idx]).unwrap_or_default());
+            pos = close_idx + 1;
+        }
+    }
+
+    let first_tc = ids[pos..]
+        .iter()
+        .position(|&t| Some(t) == id_tc_o)
+        .map(|off| pos + off)
+        .unwrap_or(ids.len());
+    let content_str = tok.decode(&ids[pos..first_tc]).unwrap_or_default();
+    let content = if content_str.is_empty() { None } else { Some(content_str) };
+
+    let mut tool_calls = Vec::new();
+    let mut cur = first_tc;
+    while cur < ids.len() {
+        if Some(ids[cur]) != id_tc_o {
+            cur += 1;
+            continue;
+        }
+        let body_start = cur + 1;
+        if let Some(close_off) = ids[body_start..].iter().position(|&t| Some(t) == id_tc_c) {
+            let close_idx = body_start + close_off;
+            let raw_body = tok.decode(&ids[body_start..close_idx]).unwrap_or_default();
+            if let Some(parsed) = parse_tool_call_markup(&raw_body) {
+                tool_calls.push(parsed);
+            }
+            cur = close_idx + 1;
+        } else {
+            break;
+        }
+    }
+
+    ParsedAssistantResponse {
+        reasoning_content,
+        content,
+        tool_calls,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_encoder_matches_official_protocol_strings_and_tool_parsing() {
+        let msgs = vec![
+            Qwen4Message {
+                role: "user".to_string(),
+                content: vec![Qwen4ContentPart::Text("What is 17 * 19? <think>".to_string())],
+                ..Default::default()
+            },
+        ];
+        let (segs_high, eff) = encode_qwen4_segments(&msgs, None, true, None, None, true);
+        assert_eq!(eff, "high");
+        let rendered_high: String = segs_high.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            rendered_high,
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>user\nWhat is 17 * 19? <think><|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+        // User's `<think>` must be in an `allow_special == false` segment!
+        let user_seg = segs_high.iter().find(|s| s.text.contains("17 * 19")).unwrap();
+        assert!(!user_seg.allow_special);
+
+        let (segs_off, eff_off) = encode_qwen4_segments(&msgs, None, true, Some(false), None, true);
+        assert_eq!(eff_off, "off");
+        let rendered_off: String = segs_off.iter().map(|s| s.text.as_str()).collect();
+        assert!(rendered_off.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let parsed = parse_tool_call_markup(
+            "\n<function=read_file>\n<parameter=path>\ncrates/cuda/src/lib.rs\n</parameter>\n<parameter=limit>\n100\n</parameter>\n</function>\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.0, "read_file");
+        assert_eq!(parsed.1.get("path").unwrap(), "crates/cuda/src/lib.rs");
+        assert_eq!(parsed.1.get("limit").unwrap(), &json!(100));
+    }
+}

@@ -345,13 +345,24 @@ pub fn pipe_nvfp4_id_m_opt(
     r_weight: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(
-        GEMV_NVFP4_ID_SPV,
-        &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
-        20,
-        256,
-        &[(0, m), (1, use_swar as u32), (2, two_rows as u32)],
-    )
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            GEMV_NVFP4_ID_SPV,
+            &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
+            20,
+            256,
+            &[(0, m), (1, use_swar as u32), (2, two_rows as u32)],
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            GEMV_NVFP4_ID_SPV,
+            &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
+            20,
+            256,
+            &[(0, m), (1, use_swar as u32), (2, two_rows as u32)],
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

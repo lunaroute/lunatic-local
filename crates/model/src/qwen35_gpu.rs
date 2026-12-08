@@ -822,7 +822,8 @@ impl Qwen35Gpu {
             };
             steps.push(Q35Step(p_prep, bytemuck::bytes_of(&pc_prep).to_vec(), (nh + nkv) as u32, m, true));
 
-            if gpu.coopmat.supported {
+            let intel_xmx = gpu.coopmat.supported && gpu.coopmat.f16_m == 8;
+            if intel_xmx {
                 let p_sk0 = push_pipe(
                     pipes,
                     pipe_q4_qsa_dec_xmx(gpu, 0, kv_q8, &keep[i_q_buf], &keep[i_kv_cache], &keep[i_dummy], &keep[i_part_o], &keep[i_part_ml], &keep[frame_buf])?,
@@ -995,7 +996,8 @@ impl Qwen35Gpu {
 
         // Batched XMX prefill engine (adaptive chunk cap so every single Vulkan submit stays well under ~3s xe DRM timeout!)
         let pf_cap = if !is_moe && e >= 4096 { 128 } else { 1024 };
-        let prefill = if gpu.coopmat.supported {
+        let intel_xmx = gpu.coopmat.supported && gpu.coopmat.f16_m == 8;
+        let prefill = if intel_xmx {
             Some(Qwen35Prefill::new(
                 cfg,
                 gpu,
