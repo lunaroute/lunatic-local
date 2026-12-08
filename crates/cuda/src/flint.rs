@@ -24,7 +24,7 @@ use sidecar::Sidecar;
 use std::sync::Arc;
 
 pub const FLINT_DEFAULT_CHUNK_TP1: usize = 512;
-pub const FLINT_DEFAULT_CHUNK_TP2: usize = 512;
+pub const FLINT_DEFAULT_CHUNK_TP2: usize = 1024;
 const FLINT_SPLIT_K_SWA: usize = 16;
 const FLINT_SPLIT_K_GLOB: usize = 32;
 

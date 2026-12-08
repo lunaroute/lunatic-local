@@ -563,6 +563,27 @@ impl QscLinear {
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         } else {
+            // Pure `HMMA.16816.F32.BF16` (`128x128`, `BK=32`, double-buffered `cp.async`, ZERO inner-loop FP32 scaling!):
+            // Eliminates per-16/per-32 `I2F + FFMA` Tensor-Core starvation across all hot quantized formats!
+            if m >= 32 && x_bf16_ptr != 0 {
+                let khmma = match self.canonical {
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_nvfp4_128x128"),
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_iq4xs_128x128"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q4k_128x128"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q5k_128x128"),
+                    Canonical::Q8 if (self.cols & 31) == 0 => Some("qsc_gemm_hmma_bf16_q8_128x128"),
+                    _ => None,
+                };
+                if let Some(kname) = khmma {
+                    la.x = x_bf16_ptr;
+                    la.x_q8_ds = 0;
+                    la.x_is_q8 = 0;
+                    let grid = [(self.rows as u32).div_ceil(128), (m as u32).div_ceil(128), 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+                    };
+                }
+            }
             if m >= 64 {
                 let k128 = match self.canonical {
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma_iq4xs_64x128"),
@@ -688,6 +709,25 @@ impl QscLinear {
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         } else {
+            if m >= 32 && x_bf16_ptr != 0 {
+                let khmma = match self.canonical {
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_nvfp4_128x128"),
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_iq4xs_128x128"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q4k_128x128"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q5k_128x128"),
+                    Canonical::Q8 if (self.cols & 31) == 0 => Some("qsc_gemm_hmma_bf16_q8_128x128"),
+                    _ => None,
+                };
+                if let Some(kname) = khmma {
+                    la.x = x_bf16_ptr;
+                    la.x_q8_ds = 0;
+                    la.x_is_q8 = 0;
+                    let grid = [(self.rows as u32).div_ceil(128), (m as u32).div_ceil(128), 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+                    };
+                }
+            }
             if m >= 64 {
                 let k128 = match self.canonical {
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma_iq4xs_64x128"),
@@ -1116,15 +1156,36 @@ impl QscMoeExperts {
             let grid_batches = total_pairs.clamp(32, 256) as u32;
             let g13 = [grid_batches, (self.inter as u32).div_ceil(32), 1];
             let g2 = [grid_batches, (self.hidden as u32).div_ceil(64), 1];
-            let k13 = match self.w13_canonical {
-                Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
-                Canonical::Iq4Xs if (self.hidden & 255) == 0 => "qsc_moe_w13_iq4xs_imma",
-                _ => "qsc_moe_w13_act_imma",
+            let use_hmma = x_bf16_ptr != 0;
+            let k13 = if use_hmma {
+                match self.w13_canonical {
+                    Canonical::Nvfp4 if (self.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_hmma",
+                    Canonical::Iq4Xs if (self.hidden & 255) == 0 => "qsc_moe_w13_iq4xs_hmma",
+                    Canonical::Q4K if (self.hidden & 255) == 0 => "qsc_moe_w13_q4k_hmma",
+                    Canonical::Q5K if (self.hidden & 255) == 0 => "qsc_moe_w13_q5k_hmma",
+                    _ => "qsc_moe_w13_act_imma",
+                }
+            } else {
+                match self.w13_canonical {
+                    Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
+                    Canonical::Iq4Xs if (self.hidden & 255) == 0 => "qsc_moe_w13_iq4xs_imma",
+                    _ => "qsc_moe_w13_act_imma",
+                }
             };
-            let k2 = match self.w2_canonical {
-                Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
-                Canonical::Q4K if (self.inter & 255) == 0 => "qsc_moe_w2_q4k_imma",
-                _ => "qsc_moe_w2_imma",
+            let k2 = if use_hmma {
+                match self.w2_canonical {
+                    Canonical::Nvfp4 if (self.inter & 63) == 0 => "qsc_moe_w2_nvfp4_hmma",
+                    Canonical::Iq4Xs if (self.inter & 255) == 0 => "qsc_moe_w2_iq4xs_hmma",
+                    Canonical::Q4K if (self.inter & 255) == 0 => "qsc_moe_w2_q4k_hmma",
+                    Canonical::Q5K if (self.inter & 255) == 0 => "qsc_moe_w2_q5k_hmma",
+                    _ => "qsc_moe_w2_imma",
+                }
+            } else {
+                match self.w2_canonical {
+                    Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
+                    Canonical::Q4K if (self.inter & 255) == 0 => "qsc_moe_w2_q4k_imma",
+                    _ => "qsc_moe_w2_imma",
+                }
             };
             unsafe {
                 kernels.launch(k13, &LaunchConfig::new(g13, [128, 1, 1], stream), &mut ma)?;

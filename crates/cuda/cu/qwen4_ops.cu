@@ -718,17 +718,22 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
     for (int m = 0; m < a.m; ++m) {
         float4 qv = qkv4_all[(int64_t)m * cd4 + qb4 + lane];
         float4 kv = qkv4_all[(int64_t)m * cd4 + kb4 + lane];
-        float dec = expf(a.gb[(int64_t)m * 2 * a.n_v_heads + h]);
+        float dec = __expf(a.gb[(int64_t)m * 2 * a.n_v_heads + h]);
         float beta = a.gb[(int64_t)m * 2 * a.n_v_heads + a.n_v_heads + h];
         const float* v_tok = a.qkv_silu + (int64_t)m * conv_dim + v_head_off;
         float* o_tok = a.delta_out + (int64_t)m * val_dim + h * 128;
+
+        float4 v0 = __ldg((const float4*)(v_tok + j_start));
+        float4 v1 = __ldg((const float4*)(v_tok + j_start + 4));
+        float v_arr[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        float o_arr[8];
 
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
             int j = j_start + r;
             st[r].x *= dec; st[r].y *= dec; st[r].z *= dec; st[r].w *= dec;
             float dk = lf_warp_sum(st[r].x * kv.x + st[r].y * kv.y + st[r].z * kv.z + st[r].w * kv.w);
-            float dl = (v_tok[j] - dk) * beta;
+            float dl = (v_arr[r] - dk) * beta;
             st[r].x = fmaf(kv.x, dl, st[r].x);
             st[r].y = fmaf(kv.y, dl, st[r].y);
             st[r].z = fmaf(kv.z, dl, st[r].z);
@@ -737,8 +742,11 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
                 uint32_t dst_slot = (src_slot + (uint32_t)m + 1u) % n_slots;
                 st4_all[(int64_t)dst_slot * snap_stride4 + head_base4 + j * 32 + lane] = st[r];
             }
-            float dq = lf_warp_sum(st[r].x * qv.x + st[r].y * qv.y + st[r].z * qv.z + st[r].w * qv.w);
-            if (lane == 0) o_tok[j] = dq * scale;
+            o_arr[r] = lf_warp_sum(st[r].x * qv.x + st[r].y * qv.y + st[r].z * qv.z + st[r].w * qv.w) * scale;
+        }
+        if (lane == 0) {
+            *(float4*)(o_tok + j_start) = make_float4(o_arr[0], o_arr[1], o_arr[2], o_arr[3]);
+            *(float4*)(o_tok + j_start + 4) = make_float4(o_arr[4], o_arr[5], o_arr[6], o_arr[7]);
         }
     }
 
