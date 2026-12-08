@@ -885,7 +885,7 @@ impl Scratch {
             d_eoff,
             d_splitk_ctrs,
             d_xq,
-            d_xs: alloc(max_rows * (max_mx_k / 16).max(4))?,
+            d_xs: alloc(max_rows * (max_mx_k / 16).max(4) * 8)?,
             d_xa: alloc(max_rows * 4)?,
             d_argmax_ids: alloc(max_logit_rows.max(32) * 4)?,
             d_pass_msgs_f32,
@@ -1071,6 +1071,139 @@ impl InklingCuda {
         };
 
         let has_mtp = mtp.is_some();
+        Self::finish_open(
+            dev,
+            sm,
+            ctx,
+            stream,
+            prefetch_stream,
+            ev_fork,
+            ev_join,
+            kernels,
+            cfg,
+            weights,
+            mtp,
+            ctx_len,
+            chunk,
+            max_rows,
+            opts,
+            n_slots,
+            has_mtp,
+        )
+    }
+
+    /// Open an `inkling2_loop` GGUF + `.qsc` sidecar (+ optional `dspark-*.gguf` drafter) on CUDA (`sm_86` / `sm_120a`).
+    pub fn open_gguf_with_slots(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        dspark_g: Option<&gguf::Gguf>,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        n_slots: usize,
+    ) -> Result<Self> {
+        let n_slots = n_slots.clamp(1, MAX_BATCH_SLOTS);
+        if ctx_len < 16 {
+            bail!("ctx must be >= 16, got {ctx_len}");
+        }
+        let chunk = chunk.clamp(16, 4096);
+        let eff_dspark = if opts.load_mtp { dspark_g } else { None };
+        let cfg = Inkling2Config::from_gguf(g, eff_dspark)?;
+
+        let dev = Device::get(0)?;
+        let sm = Sm::from_cc(dev.compute_capability()?);
+        let ctx = Context::primary(&dev)?;
+        let stream = Stream::new(&ctx, 0)?;
+        let prefetch_stream = Stream::new(&ctx, 1)?;
+        let ev_fork = Event::new_disable_timing(&ctx)?;
+        let ev_join = Event::new_disable_timing(&ctx)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+
+        let mut weights = InklingWeights::load_gguf_qsc(
+            &ctx,
+            &stream,
+            &kernels,
+            g,
+            sc,
+            &cfg,
+            opts.fp8_dense_in,
+            opts.mxfp8_wo,
+            0,
+            1,
+        )?;
+        let max_rows = chunk.max(cfg.mtp.as_ref().map_or(8, |m| m.block_size));
+
+        if opts.fp8_unembed {
+            let old = std::mem::replace(&mut weights.unembed_w, LinearWeight::Bf16(DeviceBuffer::alloc(&ctx, 16)?));
+            let LinearWeight::Bf16(unembed_bf16) = old else {
+                unreachable!("unembed starts as Bf16");
+            };
+            weights.unembed_w = LinearWeight::quantize_from_bf16(
+                &ctx,
+                &stream,
+                &kernels,
+                unembed_bf16,
+                cfg.text.vocab_size,
+                cfg.text.hidden_size,
+            )?;
+        }
+        let mtp = if let Some(gd) = eff_dspark {
+            crate::mtp::MtpCuda::load_dspark_gguf(
+                g,
+                gd,
+                &ctx,
+                &stream,
+                &kernels,
+                &cfg,
+                &weights.unembed_w,
+                max_rows,
+                opts.fp8_mtp,
+            )?
+        } else {
+            None
+        };
+        let has_mtp = mtp.is_some();
+        Self::finish_open(
+            dev,
+            sm,
+            ctx,
+            stream,
+            prefetch_stream,
+            ev_fork,
+            ev_join,
+            kernels,
+            cfg,
+            weights,
+            mtp,
+            ctx_len,
+            chunk,
+            max_rows,
+            opts,
+            n_slots,
+            has_mtp,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_open(
+        dev: Device,
+        sm: Sm,
+        ctx: Context,
+        stream: Stream,
+        prefetch_stream: Stream,
+        ev_fork: Event,
+        ev_join: Event,
+        kernels: Kernels,
+        cfg: Inkling2Config,
+        weights: InklingWeights,
+        mtp: Option<crate::mtp::MtpCuda>,
+        ctx_len: usize,
+        chunk: usize,
+        max_rows: usize,
+        opts: CudaOpts,
+        n_slots: usize,
+        has_mtp: bool,
+    ) -> Result<Self> {
         let multi_slot = n_slots > 1;
         let scratch = Scratch::allocate(&ctx, &cfg, max_rows, has_mtp, multi_slot)?;
         let slot = SingleSlot::allocate(&ctx, &cfg, ctx_len, max_rows, has_mtp, opts.kv_fp8)?;
@@ -4385,7 +4518,7 @@ impl InklingCuda {
         let is_mxfp8_layer = matches!(&lw.experts, DevExperts::Mxfp8 { .. });
         let is_repacked_moe = match &lw.experts {
             DevExperts::Nvfp4 { repacked, .. } | DevExperts::Mxfp8 { repacked, .. } => *repacked,
-            DevExperts::Bf16 { .. } => false,
+            DevExperts::Bf16 { .. } | DevExperts::Qsc(_) => false,
         };
         let run_persist_moe = self.use_persist_moe
             && n_rows <= 8
@@ -4583,6 +4716,37 @@ impl InklingCuda {
                     if !fuse_combine_sconv {
                         self.launch_pdl("ink2_mxfp8_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut mx)?;
                     }
+                }
+            }
+            DevExperts::Qsc(qsc_exp) => {
+                qsc_exp.launch(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_mlp_normed.ptr(),
+                    self.scratch.d_xq.ptr(),
+                    self.scratch.d_xs.ptr(),
+                    self.scratch.d_dst2src.ptr(),
+                    self.scratch.d_eoff.ptr(),
+                    self.scratch.d_rtr_wts.ptr(),
+                    self.scratch.d_mq.ptr(),
+                    self.scratch.d_mbf.ptr(),
+                    self.scratch.d_part.ptr(),
+                    n_rows,
+                    t_cfg.num_experts_per_tok,
+                    0, // Inkling SiTU
+                    t_cfg.mlp_gate_softcap,
+                    t_cfg.mlp_up_softcap,
+                )?;
+                if !fuse_combine_sconv {
+                    let mut nv = Ink2MoeNvfp4Args {
+                        partials: self.scratch.d_part.ptr(),
+                        out: self.scratch.d_moe_out.ptr(),
+                        tokens: n_rows as i32,
+                        hidden: h as i32,
+                        top_k: t_cfg.num_experts_per_tok as i32,
+                        ..Default::default()
+                    };
+                    self.launch_pdl("ink2_moe_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
                 }
             }
             DevExperts::Bf16 { .. } => bail!("unquantized BF16 experts not enabled"),

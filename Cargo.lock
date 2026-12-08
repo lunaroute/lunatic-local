@@ -126,11 +126,14 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "cudarc",
+ "gguf",
  "half",
  "libc",
  "memmap2",
+ "quant",
  "serde",
  "serde_json",
+ "sidecar",
  "tempfile",
 ]
 

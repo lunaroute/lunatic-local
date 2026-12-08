@@ -124,6 +124,192 @@ impl Inkling2Config {
         Ok(cfg)
     }
 
+    /// Build `Inkling2Config` directly from an `inkling2_loop` GGUF and optional `dflash` DSpark GGUF.
+    pub fn from_gguf(g: &gguf::Gguf, dspark: Option<&gguf::Gguf>) -> Result<Self> {
+        let m = &g.meta;
+        let arch = m.get_str("general.architecture").context("missing general.architecture")?;
+        if arch != "inkling2_loop" && arch != "inkling2" {
+            bail!("expected general.architecture = inkling2_loop, got {arch}");
+        }
+        let u = |k: &str| m.get_u32(&format!("{arch}.{k}")).with_context(|| format!("missing {arch}.{k}"));
+        let f = |k: &str| m.get_f32(&format!("{arch}.{k}")).with_context(|| format!("missing {arch}.{k}"));
+
+        let n_phys = u("block_count")? as usize;
+        let n_embd = u("embedding_length")? as usize;
+        let inter = m
+            .get_u32(&format!("{arch}.expert_feed_forward_length"))
+            .or_else(|| m.get_u32_array(&format!("{arch}.expert_feed_forward_length")).and_then(|v| v.first().copied()))
+            .context("missing expert_feed_forward_length")? as usize;
+        let n_head = m
+            .get_u32(&format!("{arch}.attention.head_count"))
+            .or_else(|| m.get_u32_array(&format!("{arch}.attention.head_count")).and_then(|v| v.first().copied()))
+            .context("missing head_count")? as usize;
+        let n_head_kv = m
+            .get_u32(&format!("{arch}.attention.head_count_kv"))
+            .or_else(|| m.get_u32_array(&format!("{arch}.attention.head_count_kv")).and_then(|v| v.first().copied()))
+            .context("missing head_count_kv")? as usize;
+        let head_dim = u("attention.key_length")? as usize;
+        let n_expert = u("expert_count")? as usize;
+        let n_expert_used = u("expert_used_count")? as usize;
+        let route_scale = f("expert_weights_scale").unwrap_or(1.0);
+        let rms_eps = f("attention.layer_norm_rms_epsilon")?;
+        let qk_clip = f("attention.qk_clip")?;
+        let attn_res_block_size = u("attn_res.block_size")? as usize;
+        let n_conv = u("shortconv.l_cache")? as usize;
+        let d_rel = u("attention.relative_length")? as usize;
+        let rel_extent = u("attention.relative_extent")? as usize;
+        let rel_clip = f("attention.relative_clip")?;
+        let log_floor = u("attention.log_scale_floor").ok().map(|v| v as usize);
+        let log_alpha = f("attention.log_scale_alpha").unwrap_or(0.0);
+        let vocab_padded = u("vocab_size")? as usize;
+        let vocab_unpadded = u("vocab_size_unpadded")? as usize;
+        let gate_cap = f("activation.situ_beta")?;
+        let up_cap = f("activation.situ_linear_beta").unwrap_or(0.0);
+        let final_softcap = f("final_logit_softcapping").unwrap_or(0.0);
+        let swa = u("attention.sliding_window")? as usize;
+        let is_swa = m
+            .get_bool_array(&format!("{arch}.attention.sliding_window_pattern"))
+            .context("missing sliding_window_pattern")?;
+        let local_layer_ids: Vec<usize> = is_swa
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| if b { Some(i) } else { None })
+            .collect();
+
+        let loop_config = if arch == "inkling2_loop" {
+            let core_start = u("loop.start")? as usize;
+            let core_end = u("loop.end")? as usize;
+            let mut num_passes = u("loop.count")? as usize;
+            if let Some(lp) = std::env::var("LUNATIC_LOOP_PASSES").ok().and_then(|s| s.parse::<usize>().ok()) {
+                num_passes = lp.clamp(1, 6);
+            }
+            let gate_rank = u("loop.gate_rank")? as usize;
+            Some(Inkling2LoopConfig {
+                core_start,
+                core_end,
+                num_passes,
+                gate_rank,
+                is_varloop: false,
+            })
+        } else {
+            None
+        };
+
+        let use_gate_bias = g.tensors.iter().any(|t| t.name == "blk.0.exp_probs_b.bias");
+        let eos_token_id = m.get_u32("tokenizer.ggml.eos_token_id").unwrap_or(INKLING2_EOS_TOKEN_ID);
+        let model_max_length = m.get_u32(&format!("{arch}.context_length")).unwrap_or(524_288) as usize;
+
+        let text = Inkling2TextConfig {
+            model_max_length,
+            hidden_size: n_embd,
+            num_hidden_layers: n_phys,
+            vocab_size: vocab_padded,
+            unpadded_vocab_size: vocab_unpadded,
+            num_attention_heads: n_head,
+            num_key_value_heads: n_head_kv,
+            head_dim,
+            d_rel,
+            rel_extent,
+            q_bias: false,
+            o_bias: false,
+            log_scaling_n_floor: log_floor,
+            log_scaling_alpha: log_alpha,
+            rms_norm_eps: rms_eps,
+            pre_norm_pre_affine: false,
+            final_norm_pre_affine: false,
+            use_value_norm_no_gamma: true,
+            qk_l2_clip_threshold: qk_clip,
+            rel_l2_clip_threshold: rel_clip,
+            local_layer_ids,
+            sconv_kernel_size: n_conv,
+            final_logit_softcapping: final_softcap,
+            swa_head_dim: head_dim,
+            swa_num_attention_heads: n_head,
+            swa_num_key_value_heads: n_head_kv,
+            sliding_window_size: swa,
+            n_layers_per_attn_res_block: attn_res_block_size,
+            attn_res_normalize_values: true,
+            n_routed_experts: n_expert,
+            num_experts_per_tok: n_expert_used,
+            n_shared_experts: 0,
+            intermediate_size: inter,
+            mlp_gate_softcap: gate_cap,
+            mlp_up_softcap: up_cap,
+            route_scale,
+            use_gate_bias,
+            loop_config,
+        };
+
+        let mtp = if let Some(gd) = dspark {
+            let dm = &gd.meta;
+            let darch = dm.get_str("general.architecture").unwrap_or("");
+            if darch != "dflash" {
+                bail!("expected DSpark GGUF general.architecture=dflash, got {darch:?}");
+            }
+            let n_layer = dm.get_u32("dflash.block_count").context("dflash.block_count")? as usize;
+            let dh = dm.get_u32("dflash.embedding_length").context("dflash.embedding_length")? as usize;
+            let dff = dm.get_u32("dflash.feed_forward_length").context("dflash.feed_forward_length")? as usize;
+            let dnh = dm.get_u32("dflash.attention.head_count").context("dflash.attention.head_count")? as usize;
+            let dnkv = dm.get_u32("dflash.attention.head_count_kv").context("dflash.attention.head_count_kv")? as usize;
+            let dhd = dm.get_u32("dflash.attention.key_length").unwrap_or(128) as usize;
+            let deps = dm.get_f32("dflash.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
+            let drope = dm.get_f32("dflash.rope.freq_base").unwrap_or(1_000_000.0);
+            let dswa = dm.get_u32("dflash.attention.sliding_window").unwrap_or(0) as usize;
+            let dis_swa = dm
+                .get_bool_array("dflash.sliding_window_pattern")
+                .or_else(|| dm.get_bool_array("dflash.attention.sliding_window_pattern"))
+                .unwrap_or_else(|| vec![false; n_layer]);
+            let dlocal: Vec<usize> = dis_swa
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| if b { Some(i) } else { None })
+                .collect();
+            let bs = dm.get_u32("dflash.block_size").unwrap_or(8) as usize;
+            let target_layer_ids: Vec<usize> = dm
+                .get_u32_array("dflash.target_layers")
+                .context("dflash.target_layers")?
+                .into_iter()
+                .map(|x| x as usize)
+                .collect();
+            let w1 = gd
+                .tensors
+                .iter()
+                .find(|t| t.name == "markov_w1.weight")
+                .context("missing markov_w1.weight")?;
+            let markov_rank = w1.dims[0] as usize;
+            Some(Inkling2MtpConfig {
+                hidden_size: dh,
+                num_hidden_layers: n_layer,
+                num_attention_heads: dnh,
+                num_key_value_heads: dnkv,
+                head_dim: dhd,
+                intermediate_size: dff,
+                q_bias: false,
+                o_bias: false,
+                rms_norm_eps: deps,
+                rope_theta: drope,
+                local_layer_ids: dlocal,
+                sliding_window_size: dswa,
+                block_size: bs,
+                markov_rank,
+                markov_head_type: "rnn_hidden".to_string(),
+                target_layer_ids,
+            })
+        } else {
+            None
+        };
+
+        let cfg = Self {
+            model_type: arch.to_string(),
+            eos_token_id,
+            image_token_id: INKLING2_IMAGE_TOKEN_ID,
+            text,
+            mtp,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !matches!(self.model_type.as_str(), "inkling2" | "inkling2_loop") {
             bail!("unsupported model_type {:?}", self.model_type);

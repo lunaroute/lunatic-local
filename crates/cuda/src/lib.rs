@@ -11,6 +11,8 @@ pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod params;
 #[cfg(feature = "cuda")]
+pub mod qsc_cuda;
+#[cfg(feature = "cuda")]
 pub mod runner;
 #[cfg(feature = "cuda")]
 pub mod runtime;

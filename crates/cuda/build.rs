@@ -65,6 +65,8 @@ fn compile_all_archs(
                 let stem = src.file_stem().unwrap().to_str().unwrap();
                 let mut inc = OsString::from("-I");
                 inc.push(cu_dir);
+                let mut inc_out = OsString::from("-I");
+                inc_out.push(out_root);
                 let args: Vec<OsString> = vec![
                     format!("-arch={arch}").into(),
                     "-cubin".into(),
@@ -72,6 +74,7 @@ fn compile_all_archs(
                     "-std=c++17".into(),
                     "-lineinfo".into(),
                     inc,
+                    inc_out,
                     "-diag-suppress".into(),
                     "177".into(),
                     src.as_os_str().to_owned(),
@@ -165,6 +168,67 @@ fn resolve_target_archs() -> Vec<String> {
     archs
 }
 
+fn generate_qsc_tables_header(manifest: &Path, out: &Path) {
+    let rs_path = manifest.join("../quant/src/ggml_tables.rs");
+    println!("cargo:rerun-if-changed={}", rs_path.display());
+    let src = std::fs::read_to_string(&rs_path).expect("read ../quant/src/ggml_tables.rs");
+    let mut hdr = String::from("// Auto-generated from crates/quant/src/ggml_tables.rs by build.rs — do not edit.\n#pragma once\n#include <stdint.h>\n\n");
+    let mut in_array = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if t.starts_with("//") || t.is_empty() {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("pub const ") {
+            // Format: `NAME: [ty; LEN] = [`
+            let (name, after_name) = rest.split_once(':').expect("const colon");
+            let (ty_part, _) = after_name.split_once('=').expect("const eq");
+            let inner = ty_part.trim().trim_start_matches('[').trim_end_matches(']');
+            let (rty, rlen) = inner.split_once(';').expect("array semi");
+            let cty = match rty.trim() {
+                "i8" => "int8_t",
+                "u8" => "uint8_t",
+                "u32" => "uint32_t",
+                "u64" => "uint64_t",
+                other => panic!("unexpected ggml_tables type {other}"),
+            };
+            hdr.push_str(&format!(
+                "__device__ __constant__ {cty} QSC_{}[{}] = {{\n",
+                name.trim(),
+                rlen.trim()
+            ));
+            in_array = true;
+        } else if in_array {
+            if t == "];" {
+                hdr.push_str("};\n\n");
+                in_array = false;
+            } else {
+                // Append `ULL` to 64-bit hex literals for C++17 cleanliness
+                let converted = if t.contains("0x") && t.split(',').next().is_some_and(|tok| tok.trim().len() == 18) {
+                    t.replace("0x", "0x")
+                        .split(',')
+                        .map(|tok| {
+                            let s = tok.trim();
+                            if s.starts_with("0x") && s.len() == 18 {
+                                format!("{s}ULL")
+                            } else {
+                                s.to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    t.to_string()
+                };
+                hdr.push_str("    ");
+                hdr.push_str(&converted);
+                hdr.push('\n');
+            }
+        }
+    }
+    std::fs::write(out.join("qsc_tables.cuh"), hdr).expect("write qsc_tables.cuh");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=cu");
     for v in ["NVCC", "CUDA_ARCHS", "CUDA_SM", "CUDA_EXTRA_ARCH", "NUM_JOBS"] {
@@ -178,6 +242,7 @@ fn main() {
         }
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    generate_qsc_tables_header(&manifest, &out);
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
         let stub = format!(
             "pub const BUILD_SM: &str = \"\";\n{}pub const EXTRA_SM: &str = \"\";\n{}pub const CUBIN_TABLES: &[(&str, &[(&str, &[u8])])] = &[];\n",

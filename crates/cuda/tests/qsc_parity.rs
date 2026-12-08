@@ -1,0 +1,304 @@
+#![cfg(feature = "cuda")]
+
+use anyhow::Result;
+use cuda::qsc_cuda::{slice_qsc_submatrix_host, QscLinear};
+use cuda::runtime::{cubin_kernel_names, cubins_for_arch, has_cuda_gpu, Context, Device, DeviceBuffer, Kernels, Sm, Stream};
+use half::{bf16, f16};
+use quant::{gemv_ref, gemv_ref_f32, Canonical};
+use std::collections::HashSet;
+use std::path::Path;
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn make_gguf(path: &Path, tensors: &[(&str, &[u64], u32, Vec<u8>)]) {
+    const ALIGN: u64 = 32;
+    let mut offs = Vec::new();
+    let mut off = 0u64;
+    for (_, _, _, data) in tensors {
+        offs.push(off);
+        off = (off + data.len() as u64).div_ceil(ALIGN) * ALIGN;
+    }
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    put_str(&mut buf, "general.alignment");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&(ALIGN as u32).to_le_bytes());
+    for ((name, dims, ty, _), o) in tensors.iter().zip(&offs) {
+        put_str(&mut buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims.iter() {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&o.to_le_bytes());
+    }
+    while buf.len() as u64 % ALIGN != 0 {
+        buf.push(0);
+    }
+    let data_start = buf.len() as u64;
+    for ((_, _, _, data), o) in tensors.iter().zip(&offs) {
+        while buf.len() as u64 - data_start < *o {
+            buf.push(0);
+        }
+        buf.extend_from_slice(data);
+    }
+    std::fs::write(path, buf).unwrap();
+}
+
+/// Deterministic finite block generator (clamps embedded FP16 scale headers to normal small magnitudes so no random Inf/NaN scales occur).
+fn finite_quant_blocks(c: Canonical, n_blocks: usize, seed: u64) -> Vec<u8> {
+    let bb = c.block_bytes() as usize;
+    let mut s = seed | 1;
+    let mut out = vec![0u8; n_blocks * bb];
+    for b in out.iter_mut() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *b = (s >> 24) as u8;
+    }
+    let scale_bits = f16::from_f32(0.03125).to_bits().to_le_bytes();
+    let min_bits = f16::from_f32(0.015625).to_bits().to_le_bytes();
+    for blk in out.chunks_exact_mut(bb) {
+        match c {
+            Canonical::Q8 | Canonical::Q5_0 | Canonical::Iq4Nl | Canonical::Iq4Xs
+            | Canonical::Iq2Xxs | Canonical::Iq2Xs | Canonical::Iq2S
+            | Canonical::Iq3Xxs | Canonical::Iq3S => {
+                blk[0..2].copy_from_slice(&scale_bits);
+            }
+            Canonical::Q4K | Canonical::Q5K => {
+                blk[0..2].copy_from_slice(&scale_bits);
+                blk[2..4].copy_from_slice(&min_bits);
+            }
+            Canonical::Q2K => {
+                blk[80..82].copy_from_slice(&scale_bits);
+                blk[82..84].copy_from_slice(&min_bits);
+            }
+            Canonical::Q3K => {
+                blk[108..110].copy_from_slice(&scale_bits);
+            }
+            Canonical::Q6K => {
+                blk[208..210].copy_from_slice(&scale_bits);
+            }
+            Canonical::Nvfp4 => {
+                for j in 0..4 {
+                    blk[j] = (blk[j] & 0x3F).max(0x10);
+                }
+            }
+            Canonical::F16 => {
+                for ch in blk.chunks_exact_mut(2) {
+                    ch.copy_from_slice(&scale_bits);
+                }
+            }
+            Canonical::Bf16 => {
+                let b16 = bf16::from_f32(0.125).to_bits().to_le_bytes();
+                for ch in blk.chunks_exact_mut(2) {
+                    ch.copy_from_slice(&b16);
+                }
+            }
+            Canonical::F32 => {
+                for ch in blk.chunks_exact_mut(4) {
+                    ch.copy_from_slice(&0.125f32.to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn qsc_cuda_kernels_are_embedded_for_both_sm86_and_sm120a() -> Result<()> {
+    for arch in ["sm_86", "sm_120a"] {
+        let (matched, tbl) = cubins_for_arch(arch).expect("arch cubins embedded");
+        assert_eq!(matched, arch);
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        for req in [
+            "qsc_quant_x_q8_1_16",
+            "qsc_gemv_dp4a",
+            "qsc_gemm_imma_64x32",
+            "qsc_moe_w13_act_dp4a",
+            "qsc_moe_w2_dp4a",
+            "qsc_moe_w13_act_imma",
+            "qsc_moe_w2_imma",
+        ] {
+            assert!(names.contains(req), "{arch} missing {req}");
+        }
+    }
+    Ok(())
+}
+
+fn ggml_type_id(c: Canonical) -> u32 {
+    let want = c.ggml();
+    (0..=50u32)
+        .find(|&id| gguf::GgufType::from_u32(id) == Some(want))
+        .expect("ggml type id")
+}
+
+#[test]
+fn qsc_tp2_submatrix_slicer_handles_aligned_and_straddled_256_superblock_splits() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("split.gguf");
+    let qsc_path = tmp.path().join("split.qsc");
+
+    // `K = 512` (`512 / 2 = 256` -> exact 256-superblock boundary!) and
+    // `K = 768` (`768 / 2 = 384` -> cuts straight through superblock #1 at element 128 -> auto Q8_0 repack!)
+    let rows = 8u64;
+    make_gguf(
+        &gguf_path,
+        &[
+            ("aligned_512.weight", &[512, rows], ggml_type_id(Canonical::Iq4Xs), finite_quant_blocks(Canonical::Iq4Xs, (rows * 512 / 256) as usize, 11)),
+            ("straddled_768.weight", &[768, rows], ggml_type_id(Canonical::Iq4Xs), finite_quant_blocks(Canonical::Iq4Xs, (rows * 768 / 256) as usize, 29)),
+        ],
+    );
+    let g = gguf::Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&qsc_path)?;
+
+    // 1. Aligned K=512 -> 256 + 256 keeps `Canonical::Iq4Xs` with zero re-quantization
+    let e512 = sc.tensor("aligned_512.weight").unwrap();
+    let x512: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.13).sin() * 0.8).collect();
+    let ref512 = gemv_ref_f32(e512.canonical, sc.codes(e512), sc.params(e512), rows, 512, &x512);
+    let (c0, cd0, pd0) = slice_qsc_submatrix_host(&sc, e512, 512, 0, rows as usize, 0, 256)?;
+    let (c1, cd1, pd1) = slice_qsc_submatrix_host(&sc, e512, 512, 0, rows as usize, 256, 256)?;
+    assert_eq!(c0, Canonical::Iq4Xs);
+    assert_eq!(c1, Canonical::Iq4Xs);
+    let y0 = gemv_ref_f32(c0, &cd0, &pd0, rows, 256, &x512[..256]);
+    let y1 = gemv_ref_f32(c1, &cd1, &pd1, rows, 256, &x512[256..]);
+    for r in 0..rows as usize {
+        let diff = (y0[r] + y1[r] - ref512[r]).abs();
+        let rel = diff / ref512[r].abs().max(1.0);
+        assert!(rel < 1e-5, "row {r} aligned 512 split rel {rel} (diff {diff})");
+    }
+
+    // 2. Straddled K=768 -> 384 + 384 slices `Iq4Xs` sub-blocks directly into 4.5-bpw `Canonical::Iq4Nl`!
+    let e768 = sc.tensor("straddled_768.weight").unwrap();
+    let x768: Vec<f32> = (0..768).map(|i| ((i as f32) * 0.07).cos() * 0.9).collect();
+    let ref768 = gemv_ref_f32(e768.canonical, sc.codes(e768), sc.params(e768), rows, 768, &x768);
+    let (s0_c, s0_cd, s0_pd) = slice_qsc_submatrix_host(&sc, e768, 768, 0, rows as usize, 0, 384)?;
+    let (s1_c, s1_cd, s1_pd) = slice_qsc_submatrix_host(&sc, e768, 768, 0, rows as usize, 384, 384)?;
+    assert_eq!(s0_c, Canonical::Iq4Nl);
+    assert_eq!(s1_c, Canonical::Iq4Nl);
+    let sy0 = gemv_ref_f32(s0_c, &s0_cd, &s0_pd, rows, 384, &x768[..384]);
+    let sy1 = gemv_ref_f32(s1_c, &s1_cd, &s1_pd, rows, 384, &x768[384..]);
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for r in 0..rows as usize {
+        let got_r = sy0[r] + sy1[r];
+        let want_r = ref768[r];
+        dot += (got_r as f64) * (want_r as f64);
+        na += (got_r as f64) * (got_r as f64);
+        nb += (want_r as f64) * (want_r as f64);
+        let diff = (got_r - want_r).abs();
+        let rel = diff / want_r.abs().max(1.0);
+        assert!(rel < 5e-3, "row {r} straddled 768 split rel_err {rel} (got {got_r}, want {want_r})");
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(cos > 0.99999, "straddled 768 Q8_0 repack cosine {cos}");
+    Ok(())
+}
+
+#[test]
+fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping qsc GPU parity test: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let formats = [
+        Canonical::Q8,
+        Canonical::Nvfp4,
+        Canonical::Iq4Xs,
+        Canonical::Iq4Nl,
+        Canonical::Q5_0,
+        Canonical::Q2K,
+        Canonical::Q3K,
+        Canonical::Q4K,
+        Canonical::Q5K,
+        Canonical::Q6K,
+        Canonical::Iq2Xxs,
+        Canonical::Iq2Xs,
+        Canonical::Iq2S,
+        Canonical::Iq3Xxs,
+        Canonical::Iq3S,
+    ];
+    let k = 256usize;
+    let rows = 36usize;
+    let tmp = tempfile::tempdir()?;
+    let mut specs = Vec::new();
+    for (idx, &c) in formats.iter().enumerate() {
+        let n_blks = rows * k / (c.block_elems() as usize);
+        specs.push((format!("w_{idx}.weight"), c, finite_quant_blocks(c, n_blks, 100 + idx as u64)));
+    }
+    let tensor_refs: Vec<(&str, &[u64], u32, Vec<u8>)> = specs
+        .iter()
+        .map(|(n, c, b)| (n.as_str(), &[256u64, 36u64][..], ggml_type_id(*c), b.clone()))
+        .collect();
+    let gguf_path = tmp.path().join("all.gguf");
+    let qsc_path = tmp.path().join("all.qsc");
+    make_gguf(&gguf_path, &tensor_refs);
+    let g = gguf::Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&qsc_path)?;
+
+    // Test both `M = 4` (`qsc_gemv_dp4a`) and `M = 16` (`qsc_gemm_imma_64x32`)
+    for m in [4usize, 16usize] {
+        let mut x_bf16 = Vec::with_capacity(m * k * 2);
+        let mut x_f32_rows = Vec::with_capacity(m);
+        for r in 0..m {
+            let mut row = Vec::with_capacity(k);
+            for c_i in 0..k {
+                let bf = bf16::from_f32((((r * 37 + c_i) as f32) * 0.09).sin() * 1.25);
+                x_bf16.extend_from_slice(&bf.to_bits().to_le_bytes());
+                row.push(bf.to_f32());
+            }
+            x_f32_rows.push(row);
+        }
+        let d_x = DeviceBuffer::alloc(&ctx, x_bf16.len())?;
+        d_x.write(0, &x_bf16)?;
+        let d_xq = DeviceBuffer::alloc(&ctx, m * k)?;
+        let d_xds = DeviceBuffer::alloc(&ctx, m * (k / 16) * 8)?;
+        let d_out = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+
+        for (idx, &canon) in formats.iter().enumerate() {
+            let name = format!("w_{idx}.weight");
+            let e = sc.tensor(&name).unwrap();
+            let ql = QscLinear::upload_full(&ctx, &sc, &name, None, false)?;
+            ql.launch(&kernels, &stream, d_x.ptr(), (d_xq.ptr(), d_xds.ptr()), d_out.ptr(), m, 1, 0.0, 0)?;
+            stream.synchronize()?;
+            let mut raw = vec![0u8; m * rows * 4];
+            d_out.read(0, &mut raw)?;
+            let got: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+
+            for mr in 0..m {
+                let want = gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, k as u64, &x_f32_rows[mr]);
+                for c_i in 0..rows {
+                    let g_v = got[mr * rows + c_i];
+                    let w_v = want[c_i];
+                    let diff = (g_v - w_v).abs();
+                    assert!(
+                        diff < 1e-2,
+                        "fmt {canon:?} m={m} row={mr} col={c_i}: got {g_v}, want {w_v} (diff {diff})"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

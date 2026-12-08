@@ -839,6 +839,9 @@ impl_kargs!(
     Ink2LoopBankPassArgs,
     Ink2CtrlClusterFp8Args,
     Ink2PrefetchL2Args,
+    QscLinearArgs,
+    QscQuantXArgs,
+    QscMoeArgs,
 );
 
 #[repr(C)]
@@ -965,3 +968,66 @@ pub struct Ink2PrefetchL2Args {
     pub sizes: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<Ink2PrefetchL2Args>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscLinearArgs {
+    pub codes: DPtr,
+    pub params: DPtr,
+    pub x: DPtr,
+    pub x_q8_ds: DPtr,
+    pub tensor_sc: DPtr,
+    pub out: DPtr,
+    pub m: i32,
+    pub n: i32,
+    pub k: i32,
+    pub fmt: i32,
+    pub mode: i32,
+    pub softcap: f32,
+    pub unpadded_n: i32,
+    pub x_is_q8: i32,
+}
+const _: () = assert!(std::mem::size_of::<QscLinearArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscQuantXArgs {
+    pub x_bf16: DPtr,
+    pub x_q8: DPtr,
+    pub x_ds: DPtr,
+    pub rows: i32,
+    pub cols: i32,
+}
+const _: () = assert!(std::mem::size_of::<QscQuantXArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscMoeArgs {
+    pub x_bf16: DPtr,
+    pub x_q8: DPtr,
+    pub x_ds: DPtr,
+    pub dst2src: DPtr,
+    pub expert_offsets: DPtr,
+    pub weights: DPtr,
+    pub w13_codes: DPtr,
+    pub w13_params: DPtr,
+    pub w13_exp_scale: DPtr,
+    pub w2_codes: DPtr,
+    pub w2_params: DPtr,
+    pub w2_exp_scale: DPtr,
+    pub mid_q8: DPtr,
+    pub mid_ds: DPtr,
+    pub partials: DPtr,
+    pub tokens: i32,
+    pub hidden: i32,
+    pub inter: i32,
+    pub top_k: i32,
+    pub n_experts: i32,
+    pub w13_fmt: i32,
+    pub w2_fmt: i32,
+    pub act_kind: i32,
+    pub gate_cap: f32,
+    pub up_cap: f32,
+}
+const _: () = assert!(std::mem::size_of::<QscMoeArgs>() == 160);
+

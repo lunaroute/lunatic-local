@@ -83,6 +83,7 @@ pub enum DevExperts {
         w13: DeviceBuffer,
         w2: DeviceBuffer,
     },
+    Qsc(crate::qsc_cuda::QscMoeExperts),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1299,6 +1300,350 @@ impl InklingWeights {
 
         stream.synchronize()?;
         drop(repack_staging);
+        Ok(Self {
+            embed_w,
+            embed_norm_w,
+            norm_w,
+            unembed_w,
+            attn_queries_scaled,
+            mlp_queries_scaled,
+            output_query_scaled,
+            loop_attn_kv_queries,
+            loop_mlp_queries,
+            loop_pass_all_queries,
+            layers,
+        })
+    }
+
+    /// Load `InklingWeights` from an `inkling2_loop` GGUF + faithful `.qsc` sidecar:
+    /// - `token_embd.weight` is dequantized once in parallel into `HostMappedBuffer` (`0 MB` VRAM!).
+    /// - MoE experts (`ffn_gate_up_exps` + `ffn_down_exps`, `~90%` of model bytes) stay untouched in `.qsc`
+    ///   (`IQ4_XS`, `NVFP4` w/ `.scale`, `K-quants`, `Q8_0`, `IQ3_*`) via `DevExperts::Qsc` (`dp4a` + `284 TOPS` `IMMA.16816`).
+    /// - Dense attention, loop controllers, and `output.weight` pack into `InklingCuda`'s fused `Fp8`/`Mxfp8`/`Bf16` layouts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_gguf_qsc(
+        ctx: &Context,
+        stream: &Stream,
+        kernels: &Kernels,
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        cfg: &Inkling2Config,
+        fp8_dense_in: bool,
+        mxfp8_wo: bool,
+        tp_rank: usize,
+        tp_size: usize,
+    ) -> Result<Self> {
+        use anyhow::Context as _;
+        use half::bf16;
+        use quant::{dequant_row, Canonical};
+
+        fn gguf_f32(g: &gguf::Gguf, name: &str) -> Result<Vec<f32>> {
+            let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing GGUF tensor {name}"))?;
+            let ne: usize = t.dims.iter().product::<u64>() as usize;
+            let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped ggml type")?;
+            let mut out = vec![0.0f32; ne];
+            dequant_row(canon, g.tensor_bytes(name)?, &mut out);
+            Ok(out)
+        }
+
+        fn f32s_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                out.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+            }
+            out
+        }
+
+        fn gguf_2d_bf16_padded(g: &gguf::Gguf, name: &str, pad_rows: usize, cols: usize) -> Result<Vec<u8>> {
+            let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing GGUF tensor {name}"))?;
+            let src_cols = t.dims[0] as usize;
+            let src_rows = t.dims.get(1).copied().unwrap_or(1) as usize;
+            if src_cols != cols || src_rows > pad_rows {
+                anyhow::bail!("{name}: unexpected dims [{src_cols}, {src_rows}] vs [{cols}, <={pad_rows}]");
+            }
+            let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped ggml type")?;
+            let be = canon.block_elems() as usize;
+            let bb = canon.block_bytes() as usize;
+            let src_row_bytes = (cols / be) * bb;
+            let raw = g.tensor_bytes(name)?;
+            let mut out = vec![0u8; pad_rows * cols * 2];
+            let copy_rows = src_rows.min(pad_rows);
+            let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16).max(1);
+            let chunk_rows = copy_rows.div_ceil(n_threads).max(1);
+            std::thread::scope(|scope| {
+                let mut rest = &mut out[..copy_rows * cols * 2];
+                for tid in 0..n_threads {
+                    let r0 = tid * chunk_rows;
+                    if r0 >= copy_rows {
+                        break;
+                    }
+                    let rc = (copy_rows - r0).min(chunk_rows);
+                    let (dst_chunk, next_rest) = rest.split_at_mut(rc * cols * 2);
+                    rest = next_rest;
+                    let src_chunk = &raw[r0 * src_row_bytes..(r0 + rc) * src_row_bytes];
+                    scope.spawn(move || {
+                        let mut frow = vec![0.0f32; cols];
+                        for r in 0..rc {
+                            dequant_row(canon, &src_chunk[r * src_row_bytes..(r + 1) * src_row_bytes], &mut frow);
+                            let dst_r = &mut dst_chunk[r * cols * 2..(r + 1) * cols * 2];
+                            for (c, &v) in frow.iter().enumerate() {
+                                let b = bf16::from_f32(v).to_bits().to_le_bytes();
+                                dst_r[c * 2] = b[0];
+                                dst_r[c * 2 + 1] = b[1];
+                            }
+                        }
+                    });
+                }
+            });
+            Ok(out)
+        }
+
+        let t = &cfg.text;
+        let h = t.hidden_size;
+        let q_dim = t.num_attention_heads * t.head_dim;
+        let kv_dim = t.num_key_value_heads * t.head_dim;
+        let r_dim = t.num_attention_heads * t.d_rel;
+        let sc_k = t.sconv_kernel_size;
+        let inv_sqrt_h = (h as f32).sqrt().recip();
+
+        let emb_bytes = gguf_2d_bf16_padded(g, "token_embd.weight", t.vocab_size, h)?;
+        let embed_w = MemBuffer::upload_host_mapped_or_device(ctx, &emb_bytes)?;
+        drop(emb_bytes);
+        if let Some(ee) = sc.tensor("token_embd.weight") {
+            sc.advise_dontneed(ee);
+        }
+
+        let embed_norm_w = upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, "token_embd_norm.weight")?))?;
+        let norm_w = upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, "output_norm.weight")?))?;
+        let unembed_bytes = gguf_2d_bf16_padded(g, "output.weight", t.vocab_size, h)?;
+        let unembed_w = LinearWeight::Bf16(upload_bytes(ctx, &unembed_bytes)?);
+        drop(unembed_bytes);
+        if let Some(oe) = sc.tensor("output.weight") {
+            sc.advise_dontneed(oe);
+        }
+
+        let mut attn_queries_scaled = Vec::with_capacity(t.num_hidden_layers - 1);
+        for l in 1..t.num_hidden_layers {
+            let scaled: Vec<f32> = gguf_f32(g, &format!("blk.{l}.attn_res_query.weight"))?
+                .into_iter()
+                .map(|v| v * inv_sqrt_h)
+                .collect();
+            attn_queries_scaled.push(upload_f32s(ctx, &scaled)?);
+        }
+        let mut mlp_queries_scaled = Vec::with_capacity(t.num_hidden_layers);
+        for l in 0..t.num_hidden_layers {
+            let scaled: Vec<f32> = gguf_f32(g, &format!("blk.{l}.ffn_res_query.weight"))?
+                .into_iter()
+                .map(|v| v * inv_sqrt_h)
+                .collect();
+            mlp_queries_scaled.push(upload_f32s(ctx, &scaled)?);
+        }
+        let out_q: Vec<f32> = gguf_f32(g, "output_res_query.weight")?
+            .into_iter()
+            .map(|v| v * inv_sqrt_h)
+            .collect();
+        let output_query_scaled = upload_f32s(ctx, &out_q)?;
+
+        let mut loop_attn_kv_queries = Vec::new();
+        let mut loop_mlp_queries = Vec::new();
+        let mut loop_pass_all_queries = None;
+        if let Some(lc) = &t.loop_config {
+            let core = lc.core_end - lc.core_start;
+            let mut all_pass_q = Vec::with_capacity(4 * core * h);
+            for c in 0..core {
+                let ip = lc.core_start + c;
+                let mq: Vec<f32> = gguf_f32(g, &format!("blk.{ip}.loop_msg_query.weight"))?
+                    .into_iter()
+                    .map(|v| v * inv_sqrt_h)
+                    .collect();
+                loop_attn_kv_queries.push(upload_f32s(ctx, &mq[..3 * h])?);
+                loop_mlp_queries.push(upload_f32s(ctx, &mq[3 * h..4 * h])?);
+                all_pass_q.extend_from_slice(&mq);
+            }
+            loop_pass_all_queries = Some(upload_f32s(ctx, &all_pass_q)?);
+        }
+
+        let mut layers = Vec::with_capacity(t.num_hidden_layers);
+        for l in 0..t.num_hidden_layers {
+            let is_local = t.is_local_layer(l);
+            let dyn_cols = t.num_key_value_heads * sc_k;
+            let (attn_norm, q_input_norm, k_input_norm, v_input_norm, k_sconv_w, k_sconv_proj_b, v_sconv_w, v_sconv_proj_b) =
+                if is_local {
+                    (
+                        Some(upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_norm.weight"))?))?),
+                        None,
+                        None,
+                        None,
+                        upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_k_conv.weight"))?))?,
+                        None,
+                        upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_v_conv.weight"))?))?,
+                        None,
+                    )
+                } else {
+                    // GGUF stores `attn_{k|v}_conv.weight` as `[c][tap]` (`tap 0` = oldest `t-3`, `tap 3` = newest `t`).
+                    // `ink2_sconv_fwd` (`is_dynamic = 1`) indexes `weight[lag * kv_dim + c]` with `lag 0` = newest `t`!
+                    let transpose_rev_sconv = |src: &[f32]| -> Vec<u8> {
+                        let mut tr = vec![0.0f32; sc_k * kv_dim];
+                        for c in 0..kv_dim {
+                            for lag in 0..sc_k {
+                                tr[lag * kv_dim + c] = src[c * sc_k + (sc_k - 1 - lag)];
+                            }
+                        }
+                        f32s_to_bf16_bytes(&tr)
+                    };
+                    let kw = gguf_f32(g, &format!("blk.{l}.attn_k_conv.weight"))?;
+                    let vw = gguf_f32(g, &format!("blk.{l}.attn_v_conv.weight"))?;
+                    (
+                        None,
+                        Some(upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_q_inp_norm.weight"))?))?),
+                        Some(upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_k_inp_norm.weight"))?))?),
+                        Some(upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_v_inp_norm.weight"))?))?),
+                        upload_bytes(ctx, &transpose_rev_sconv(&kw))?,
+                        Some(gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_k_conv_proj.weight"), dyn_cols, h)?),
+                        upload_bytes(ctx, &transpose_rev_sconv(&vw))?,
+                        Some(gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_v_conv_proj.weight"), dyn_cols, h)?),
+                    )
+                };
+
+            let wq_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_q.weight"), q_dim, h)?;
+            let wk_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_k.weight"), kv_dim, h)?;
+            let wv_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_v.weight"), kv_dim, h)?;
+            let wr_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_rel.weight"), r_dim, h)?;
+            let gate_b_attn = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_gate.weight"), q_dim, h)?;
+            let sink_b = gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_sink_proj.weight"), t.num_attention_heads, h)?;
+
+            let q_only_pack_rows = q_dim + r_dim + q_dim + t.num_attention_heads;
+            let kv_pack_rows = if is_local { kv_dim } else { kv_dim + dyn_cols };
+            let full_pack_rows = q_only_pack_rows + 2 * kv_pack_rows;
+            let mut pack_bytes = Vec::with_capacity(full_pack_rows * h * 2);
+            pack_bytes.extend_from_slice(&wq_b);
+            pack_bytes.extend_from_slice(&wr_b);
+            pack_bytes.extend_from_slice(&gate_b_attn);
+            pack_bytes.extend_from_slice(&sink_b);
+            pack_bytes.extend_from_slice(&wk_b);
+            if let Some(ref kp) = k_sconv_proj_b {
+                pack_bytes.extend_from_slice(kp);
+            }
+            pack_bytes.extend_from_slice(&wv_b);
+            if let Some(ref vp) = v_sconv_proj_b {
+                pack_bytes.extend_from_slice(vp);
+            }
+            for drop_name in [
+                format!("blk.{l}.attn_q.weight"),
+                format!("blk.{l}.attn_k.weight"),
+                format!("blk.{l}.attn_v.weight"),
+                format!("blk.{l}.attn_rel.weight"),
+                format!("blk.{l}.attn_gate.weight"),
+                format!("blk.{l}.attn_sink_proj.weight"),
+                format!("blk.{l}.attn_output.weight"),
+            ] {
+                if let Some(de) = sc.tensor(&drop_name) {
+                    sc.advise_dontneed(de);
+                }
+            }
+
+            let q_pack_bf16 = upload_bytes(ctx, &pack_bytes)?;
+            let q_all_pack = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, q_pack_bf16, full_pack_rows, h, fp8_dense_in)?;
+            let wo_bf16 = upload_bytes(ctx, &gguf_2d_bf16_padded(g, &format!("blk.{l}.attn_output.weight"), h, q_dim)?)?;
+            let wo = LinearWeight::from_bf16_maybe_mxfp8(ctx, stream, kernels, wo_bf16, h, q_dim, mxfp8_wo)?;
+
+            let controllers = if let Some(lc) = &t.loop_config {
+                if t.is_core_layer(l) {
+                    let load_c = |m_tag: &str| -> Result<DevController> {
+                        let d_bytes = gguf_2d_bf16_padded(g, &format!("blk.{l}.loop_{m_tag}_ctrl_down.weight"), lc.gate_rank, 2 * h)?;
+                        let g_bytes = gguf_2d_bf16_padded(g, &format!("blk.{l}.loop_{m_tag}_ctrl_gain.weight"), h, lc.gate_rank)?;
+                        let f_bytes = gguf_2d_bf16_padded(g, &format!("blk.{l}.loop_{m_tag}_ctrl_forget.weight"), h, lc.gate_rank)?;
+                        let mut gf = Vec::with_capacity(g_bytes.len() + f_bytes.len());
+                        gf.extend_from_slice(&g_bytes);
+                        gf.extend_from_slice(&f_bytes);
+                        let d_bf16 = upload_bytes(ctx, &d_bytes)?;
+                        let gf_bf16 = upload_bytes(ctx, &gf)?;
+                        let quant_ctrl = fp8_dense_in && !crate::runner::env_flag("INK_BF16_CTRL");
+                        Ok(DevController {
+                            down: LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, d_bf16, lc.gate_rank, 2 * h, quant_ctrl)?,
+                            gain_forget: LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, gf_bf16, 2 * h, lc.gate_rank, quant_ctrl)?,
+                            forget_rows: h,
+                            rank: lc.gate_rank,
+                        })
+                    };
+                    Some([load_c("q")?, load_c("k")?, load_c("v")?, load_c("ffn")?])
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let rel_extent = if is_local { t.sliding_window_size } else { t.rel_extent };
+            // GGUF `attn_rel_bias.weight` is `[rel_extent, d_rel]` (`d_rel` contiguous per distance).
+            // CUDA expects `[d_rel, rel_extent]`, followed by `[rel_extent, d_rel]` when `d_rel == 16`.
+            let rel_proj = {
+                let rb_er = gguf_f32(g, &format!("blk.{l}.attn_rel_bias.weight"))?;
+                let mut rp_de = vec![0.0f32; t.d_rel * rel_extent];
+                for col in 0..rel_extent {
+                    for d in 0..t.d_rel {
+                        rp_de[d * rel_extent + col] = rb_er[col * t.d_rel + d];
+                    }
+                }
+                if t.d_rel == 16 {
+                    rp_de.extend_from_slice(&rb_er);
+                }
+                upload_bytes(ctx, &f32s_to_bf16_bytes(&rp_de))?
+            };
+
+            let gu_scales = gguf_f32(g, &format!("blk.{l}.ffn_gate_up_exps.scale")).ok();
+            let dn_scales = gguf_f32(g, &format!("blk.{l}.ffn_down_exps.scale")).ok();
+            let experts = DevExperts::Qsc(crate::qsc_cuda::QscMoeExperts::upload(
+                ctx,
+                sc,
+                &format!("blk.{l}.ffn_gate_up_exps.weight"),
+                gu_scales.as_deref(),
+                &format!("blk.{l}.ffn_down_exps.weight"),
+                dn_scales.as_deref(),
+                t.n_routed_experts,
+                t.intermediate_size,
+                h,
+                tp_rank,
+                tp_size,
+                true,
+            )?);
+
+            let gate_b = if t.use_gate_bias {
+                Some(upload_f32s(ctx, &gguf_f32(g, &format!("blk.{l}.exp_probs_b.bias"))?)?)
+            } else {
+                None
+            };
+
+            layers.push(DevLayerWeights {
+                is_local,
+                attn_norm,
+                q_input_norm,
+                k_input_norm,
+                v_input_norm,
+                mlp_norm: upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.ffn_norm.weight"))?))?,
+                q_all_pack,
+                q_only_pack_rows,
+                kv_pack_rows,
+                full_pack_rows,
+                wk_row_offset: q_only_pack_rows,
+                wv_row_offset: q_only_pack_rows + kv_pack_rows,
+                wo,
+                q_clip_scale: upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_q_clip.weight"))?))?,
+                rel_clip_scale: upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_rel_clip.weight"))?))?,
+                rel_proj,
+                rel_extent,
+                k_sconv_w,
+                v_sconv_w,
+                attn_sconv_w: upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.attn_post_conv.weight"))?))?,
+                mlp_sconv_w: upload_bytes(ctx, &f32s_to_bf16_bytes(&gguf_f32(g, &format!("blk.{l}.ffn_post_conv.weight"))?))?,
+                controllers,
+                gate_w: upload_bytes(ctx, &gguf_2d_bf16_padded(g, &format!("blk.{l}.ffn_gate_inp.weight"), t.n_routed_experts, h)?)?,
+                gate_b,
+                experts,
+            });
+        }
+
+        stream.synchronize()?;
         Ok(Self {
             embed_w,
             embed_norm_w,
