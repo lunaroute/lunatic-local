@@ -31,6 +31,7 @@ pub const PF_OP_F32_TO_F16: u32 = 10;
 pub const PF_OP_MTP_PREP_F16: u32 = 11;
 pub const PF_OP_HC_COMBINE_NORM_F16: u32 = 12;
 pub const PF_OP_IDX_Q_PREP_F16: u32 = 13;
+pub const PF_OP_RMS_NORM_F16: u32 = 14;
 
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_pf_op(
@@ -253,6 +254,8 @@ pub const Q4_MOE_IQ4XS: u32 = 0;
 pub const Q4_MOE_Q4K: u32 = 1;
 pub const Q4_MOE_Q5K: u32 = 2;
 pub const Q4_MOE_NVFP4: u32 = 3;
+pub const Q4_MOE_Q6K: u32 = 4;
+pub const Q4_MOE_Q8: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -335,6 +338,7 @@ pub const Q4_MM_BF16: u32 = 4;
 pub const Q4_MM_F32: u32 = 5;
 pub const Q4_MM_F16: u32 = 6;
 pub const Q4_MM_NVFP4: u32 = 7;
+pub const Q4_MM_IQ4XS: u32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -409,6 +413,7 @@ pub const Q4_OP_MOE_SHEXP_COMBINE: u32 = 12;
 pub const Q4_OP_GEMV_BF16: u32 = 13;
 pub const Q4_OP_MTP_PREP_Q: u32 = 14;
 pub const Q4_OP_HC_COMBINE_NORM_Q: u32 = 15;
+pub const Q4_OP_RMS_NORM_Q: u32 = 16;
 
 // qwen4_qsa.comp op codes
 pub const QSA_OP_PREP: u32 = 0;

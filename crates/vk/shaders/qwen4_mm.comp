@@ -87,6 +87,11 @@ float ue4m3_half(uint u) {
     return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
 }
 
+const float IQ4NL_LUT[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
 void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
     if (j < 4u) { sc = p8(s + j) & 63u; mn = p8(s + j + 4u) & 63u; }
     else {
@@ -234,6 +239,26 @@ void load_w_tile(uint r_base, uint k0, uint total_rows) {
             sh_a[sb_dst + hsub * 2u + 1u]      = f16vec2(vec2(e2m1_f((nlo >> 16u) & 15u), e2m1_f((nlo >> 24u) & 15u)) * d);
             sh_a[sb_dst + 4u + hsub * 2u + 0u] = f16vec2(vec2(e2m1_f(nhi & 15u),         e2m1_f((nhi >>  8u) & 15u)) * d);
             sh_a[sb_dst + 4u + hsub * 2u + 1u] = f16vec2(vec2(e2m1_f((nhi >> 16u) & 15u), e2m1_f((nhi >> 24u) & 15u)) * d);
+        } else if (FMT == 8u) {
+            // IQ4_XS: 256-elem superblock, 8x32 sub-blocks, 128B codes (32 u32) + 8B params (2 u32)
+            uint n_blk256 = pc.K >> 8u;
+            uint b256 = blk32 >> 3u;
+            uint ib = blk32 & 7u;
+            uint po = (row * n_blk256 + b256) * 2u;
+            uint u0 = p.params[po];
+            uint u1 = p.params[po + 1u];
+            float d = unpackHalf2x16(u0 & 0xFFFFu).x;
+            uint ls = ((u1 >> (8u * (ib >> 1u) + 4u * (ib & 1u))) & 0xFu)
+                    | ((((u0 >> 16u) >> (2u * ib)) & 3u) << 4u);
+            float dl = d * float(int(ls) - 32);
+            uint raw = c.codes[(row * n_blk256 + b256) * 32u + ib * 4u + sub];
+            uint nlo = raw & 0x0F0F0F0Fu;
+            uint nhi = (raw >> 4u) & 0x0F0F0F0Fu;
+            uint sb_dst = r_loc * STRIDE2 + (k2_loc & ~15u);
+            sh_a[sb_dst + sub * 2u + 0u]      = f16vec2(vec2(IQ4NL_LUT[nlo & 15u],         IQ4NL_LUT[(nlo >>  8u) & 15u]) * dl);
+            sh_a[sb_dst + sub * 2u + 1u]      = f16vec2(vec2(IQ4NL_LUT[(nlo >> 16u) & 15u], IQ4NL_LUT[(nlo >> 24u) & 15u]) * dl);
+            sh_a[sb_dst + 8u + sub * 2u + 0u] = f16vec2(vec2(IQ4NL_LUT[nhi & 15u],         IQ4NL_LUT[(nhi >>  8u) & 15u]) * dl);
+            sh_a[sb_dst + 8u + sub * 2u + 1u] = f16vec2(vec2(IQ4NL_LUT[(nhi >> 16u) & 15u], IQ4NL_LUT[(nhi >> 24u) & 15u]) * dl);
         } else {
             uint off = row * pc.K + k0 + sub * 8u;
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
