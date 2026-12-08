@@ -12,7 +12,7 @@ use crate::params::{FlintAttnArgs, FlintElemArgs, FlintMoeArgs, Q4ArgmaxArgs};
 use crate::qsc_cuda::{QscLinear, QscMoeExperts};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, Context, Device, DeviceBuffer, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
+    copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
 };
 use crate::tp::{Tp2Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
@@ -666,6 +666,9 @@ pub struct FlintCuda {
     pub sm: Sm,
     pub ctx: Context,
     pub stream: Stream,
+    stream_aux: Stream,
+    ev_fork: Event,
+    ev_join: Event,
     pub kernels: Kernels,
     pub full_cfg: FlintCudaConfig,
     pub local_cfg: FlintCudaConfig,
@@ -828,12 +831,18 @@ impl FlintCuda {
         }
 
         let scratch = FlintScratch::allocate(&ctx, &full_cfg, &local_cfg, eff_chunk, weights.local_vocab)?;
+        let stream_aux = Stream::new(&ctx, 0)?;
+        let ev_fork = Event::new_disable_timing(&ctx)?;
+        let ev_join = Event::new_disable_timing(&ctx)?;
 
         Ok(Self {
             dev,
             sm,
             ctx,
             stream,
+            stream_aux,
+            ev_fork,
+            ev_join,
             kernels,
             full_cfg,
             local_cfg,
@@ -1220,15 +1229,26 @@ impl FlintCuda {
                 }
                 DevFlintFfn::Moe { w_router, experts, w_sh_gu, w_sh_down } => {
                     let lsh = self.local_cfg.n_ff_shexp as usize;
+                    // Fork shared expert (`w_sh_gu` -> `fl_swiglu_q8` -> `w_sh_down`) onto `stream_aux` so it runs
+                    // in parallel with `w_router` -> `fl_router_topk` -> `experts` (captured as a parallel CUDA Graph DAG)!
+                    let use_aux = !env_flag("FLINT_NO_AUX_STREAM");
+                    let sh_stream = if use_aux {
+                        self.ev_fork.record(&self.stream)?;
+                        self.ev_fork.wait_on(&self.stream_aux)?;
+                        &self.stream_aux
+                    } else {
+                        &self.stream
+                    };
+
                     w_router.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_router.ptr(), m, 1, 0.0, 0)?;
                     let fused_gu = match w_sh_gu {
                         DevGu::Fused(w) => {
-                            w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
+                            w.launch_prequant(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
                             true
                         }
                         DevGu::Split { w_gate, w_up } => {
-                            w_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
-                            w_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0)?;
+                            w_gate.launch_prequant(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
+                            w_up.launch_prequant(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0)?;
                             false
                         }
                     };
@@ -1263,13 +1283,19 @@ impl FlintCuda {
                         eps,
                     };
                     unsafe {
+                        self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([(lsh as u32).div_ceil(256), m as u32, 1], [256, 1, 1], sh_stream), &mut ma)?;
+                    }
+                    w_sh_down.launch_prequant(&self.kernels, sh_stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, 1, 0.0, 0)?;
+                    if use_aux {
+                        self.ev_join.record(&self.stream_aux)?;
+                    }
+                    unsafe {
                         if m <= 8 {
                             self.kernels.launch("fl_router_topk", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
                         } else {
                             self.kernels.launch("fl_router_topk_stage1", &LaunchConfig::new([(m as u32).div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
                             self.kernels.launch("fl_router_topk_stage2", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
                         }
-                        self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([(lsh as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut ma)?;
                     }
                     experts.launch_prequant(
                         &self.kernels,
@@ -1289,7 +1315,9 @@ impl FlintCuda {
                         0.0,
                         0.0,
                     )?;
-                    w_sh_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, 1, 0.0, 0)?;
+                    if use_aux {
+                        self.ev_join.wait_on(&self.stream)?;
+                    }
 
                     ma.dim = e as i32;
                     unsafe {

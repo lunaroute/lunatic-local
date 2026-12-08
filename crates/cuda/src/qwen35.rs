@@ -241,13 +241,21 @@ enum DevQ35Gu {
     Split { w_gate: QscLinear, w_up: QscLinear },
 }
 
+enum DevQ35GdnQkvz {
+    Fused(QscLinear),
+    Split { w_qkv: QscLinear, w_gate: QscLinear },
+}
+
+enum DevQ35GdnBa {
+    Fused(QscLinear),
+    Split { w_beta: QscLinear, w_alpha: QscLinear },
+}
+
 enum DevQ35Attn {
     Gdn {
         gdn_idx: u32,
-        w_qkv: QscLinear,
-        w_gate: QscLinear,
-        w_beta: QscLinear,
-        w_alpha: QscLinear,
+        w_qkvz: DevQ35GdnQkvz,
+        w_ba: DevQ35GdnBa,
         conv_w: DeviceBuffer,
         ssm_dt: DeviceBuffer,
         ssm_a: DeviceBuffer,
@@ -385,22 +393,46 @@ impl Qwen35Weights {
             let attn = if !full_cfg.is_attn_layer(il) {
                 let gi = gdn_idx;
                 gdn_idx += 1;
-                let (w_qkv, w_gate, w_beta, w_alpha, w_ssm_out) = if tp_size == 1 {
-                    (
-                        QscLinear::upload_full(ctx, sc, &pfx("attn_qkv.weight"), None, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &pfx("attn_gate.weight"), None, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &pfx("ssm_beta.weight"), None, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &pfx("ssm_alpha.weight"), None, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &pfx("ssm_out.weight"), None, dontneed)?,
-                    )
+                let qkv_name = pfx("attn_qkv.weight");
+                let gate_name = pfx("attn_gate.weight");
+                let beta_name = pfx("ssm_beta.weight");
+                let alpha_name = pfx("ssm_alpha.weight");
+                let out_name = pfx("ssm_out.weight");
+
+                let qkv_parts: [(&str, &[(usize, usize)]); 2] = [(&qkv_name, &qkv_dim_ranges), (&gate_name, &v_dim_ranges)];
+                let w_qkvz = if let Some(fused) = QscLinear::upload_merged_row_ranges(ctx, sc, &qkv_parts, h, None, dontneed)? {
+                    DevQ35GdnQkvz::Fused(fused)
+                } else if tp_size == 1 {
+                    DevQ35GdnQkvz::Split {
+                        w_qkv: QscLinear::upload_full(ctx, sc, &qkv_name, None, dontneed)?,
+                        w_gate: QscLinear::upload_full(ctx, sc, &gate_name, None, dontneed)?,
+                    }
                 } else {
-                    (
-                        QscLinear::upload_row_ranges(ctx, sc, &pfx("attn_qkv.weight"), &qkv_dim_ranges, 0, h, None, dontneed)?,
-                        QscLinear::upload_row_ranges(ctx, sc, &pfx("attn_gate.weight"), &v_dim_ranges, 0, h, None, dontneed)?,
-                        QscLinear::upload_row_ranges(ctx, sc, &pfx("ssm_beta.weight"), &v_head_ranges, 0, h, None, dontneed)?,
-                        QscLinear::upload_row_ranges(ctx, sc, &pfx("ssm_alpha.weight"), &v_head_ranges, 0, h, None, dontneed)?,
-                        QscLinear::upload_col_ranges(ctx, sc, &pfx("ssm_out.weight"), 0, h, &v_dim_ranges, None, dontneed)?,
-                    )
+                    DevQ35GdnQkvz::Split {
+                        w_qkv: QscLinear::upload_row_ranges(ctx, sc, &qkv_name, &qkv_dim_ranges, 0, h, None, dontneed)?,
+                        w_gate: QscLinear::upload_row_ranges(ctx, sc, &gate_name, &v_dim_ranges, 0, h, None, dontneed)?,
+                    }
+                };
+
+                let ba_parts: [(&str, &[(usize, usize)]); 2] = [(&beta_name, &v_head_ranges), (&alpha_name, &v_head_ranges)];
+                let w_ba = if let Some(fused) = QscLinear::upload_merged_row_ranges(ctx, sc, &ba_parts, h, None, dontneed)? {
+                    DevQ35GdnBa::Fused(fused)
+                } else if tp_size == 1 {
+                    DevQ35GdnBa::Split {
+                        w_beta: QscLinear::upload_full(ctx, sc, &beta_name, None, dontneed)?,
+                        w_alpha: QscLinear::upload_full(ctx, sc, &alpha_name, None, dontneed)?,
+                    }
+                } else {
+                    DevQ35GdnBa::Split {
+                        w_beta: QscLinear::upload_row_ranges(ctx, sc, &beta_name, &v_head_ranges, 0, h, None, dontneed)?,
+                        w_alpha: QscLinear::upload_row_ranges(ctx, sc, &alpha_name, &v_head_ranges, 0, h, None, dontneed)?,
+                    }
+                };
+
+                let w_ssm_out = if tp_size == 1 {
+                    QscLinear::upload_full(ctx, sc, &out_name, None, dontneed)?
+                } else {
+                    QscLinear::upload_col_ranges(ctx, sc, &out_name, 0, h, &v_dim_ranges, None, dontneed)?
                 };
                 let conv_full = gguf_f32(g, &pfx("ssm_conv1d.weight"))?;
                 let conv_w = upload_f32s(ctx, &slice_f32_ranges(&conv_full, full_cfg.conv_kernel as usize, &qkv_dim_ranges))?;
@@ -411,10 +443,8 @@ impl Qwen35Weights {
                 let ssm_norm = upload_f32s(ctx, &gguf_f32(g, &pfx("ssm_norm.weight"))?)?;
                 DevQ35Attn::Gdn {
                     gdn_idx: gi,
-                    w_qkv,
-                    w_gate,
-                    w_beta,
-                    w_alpha,
+                    w_qkvz,
+                    w_ba,
                     conv_w,
                     ssm_dt,
                     ssm_a,
@@ -646,7 +676,7 @@ impl Qwen35Scratch {
             d_xn_bf16: alloc(max_rows * e * 2)?,
             d_xn_q8: alloc(max_rows * e)?,
             d_xn_ds: alloc(max_rows * (e / 16) * 8)?,
-            d_qkv: alloc(max_rows * cd * 4)?,
+            d_qkv: alloc(max_rows * (cd + vd) * 4)?, // holds fused `[qkv | z]` OR separate `qkv`
             d_z: alloc(max_rows * vd * 4)?,
             d_ba: alloc(max_rows * 2 * nv * 4)?,
             d_gb: alloc(max_rows * 2 * nv * 4)?,
@@ -1091,21 +1121,37 @@ impl Qwen35Cuda {
             match &lw.attn {
                 DevQ35Attn::Gdn {
                     gdn_idx,
-                    w_qkv,
-                    w_gate,
-                    w_beta,
-                    w_alpha,
+                    w_qkvz,
+                    w_ba,
                     conv_w,
                     ssm_dt,
                     ssm_a,
                     ssm_norm,
                     w_ssm_out,
                 } => {
-                    w_qkv.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_qkv.ptr(), m, 1, 0.0, 0)?;
-                    w_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_z.ptr(), m, 1, 0.0, 0)?;
-                    let alpha_ptr = self.scratch.d_ba.ptr() + (m * nv * 4) as u64;
-                    w_beta.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ba.ptr(), m, 1, 0.0, 0)?;
-                    w_alpha.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), alpha_ptr, m, 1, 0.0, 0)?;
+                    let split_qkvz = match w_qkvz {
+                        DevQ35GdnQkvz::Fused(w) => {
+                            w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_qkv.ptr(), m, 1, 0.0, 0)?;
+                            false
+                        }
+                        DevQ35GdnQkvz::Split { w_qkv, w_gate } => {
+                            w_qkv.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_qkv.ptr(), m, 1, 0.0, 0)?;
+                            w_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_z.ptr(), m, 1, 0.0, 0)?;
+                            true
+                        }
+                    };
+                    let split_ba = match w_ba {
+                        DevQ35GdnBa::Fused(w) => {
+                            w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ba.ptr(), m, 1, 0.0, 0)?;
+                            false
+                        }
+                        DevQ35GdnBa::Split { w_beta, w_alpha } => {
+                            let alpha_ptr = self.scratch.d_ba.ptr() + (m * nv * 4) as u64;
+                            w_beta.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ba.ptr(), m, 1, 0.0, 0)?;
+                            w_alpha.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), alpha_ptr, m, 1, 0.0, 0)?;
+                            true
+                        }
+                    };
 
                     let mut ga = Q4GdnArgs {
                         qkvz: self.scratch.d_qkv.ptr(),
@@ -1128,17 +1174,20 @@ impl Qwen35Cuda {
                         n_gdn,
                         n_k_heads: nk as i32,
                         n_v_heads: nv as i32,
-                        d_state: 128 | 0x10000, // split d_qkv/d_z and d_beta/d_alpha!
+                        d_state: 128 | if split_qkvz { 0x10000 } else { 0 },
                         eps,
                         flags: 0,
                     };
                     unsafe {
                         self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                        ga.d_state = 128 | if split_ba { 0x10000 } else { 0 };
                         self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        ga.d_state = 128;
                         self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
                     }
                     // GDN norm + SiLU(z) gate (`eps = -eps` selects SiLU gate for qwen35!)
-                    ga.qkvz = self.scratch.d_z.ptr();
+                    ga.qkvz = if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() };
+                    ga.d_state = 128 | if split_qkvz { 0x10000 } else { 0 };
                     ga.eps = -eps;
                     unsafe {
                         self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;

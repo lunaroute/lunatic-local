@@ -298,6 +298,56 @@ impl QscLinear {
         )?))
     }
 
+    /// Merge multiple multi-range row-sliced `.qsc` tensors of identical `(Canonical, cols)` into one contiguous `QscLinear`
+    /// (e.g. Qwen3.5 GDN `[attn_qkv ; attn_gate]` and `[ssm_beta ; ssm_alpha]` with modulo TP=2 head ranges).
+    pub fn upload_merged_row_ranges(
+        ctx: &Context,
+        sc: &Sidecar,
+        parts: &[(&str, &[(usize, usize)])],
+        cols: usize,
+        scalar_scale: Option<f32>,
+        dontneed: bool,
+    ) -> Result<Option<Self>> {
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let first_e = sc.tensor(parts[0].0).with_context(|| format!("missing .qsc tensor {}", parts[0].0))?;
+        let canon = first_e.canonical;
+        for &(name, _) in &parts[1..] {
+            let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            if e.canonical != canon || e.dims[0] as usize != cols {
+                return Ok(None);
+            }
+        }
+        let mut all_c = Vec::new();
+        let mut all_p = Vec::new();
+        let mut total_rows = 0usize;
+        for &(name, ranges) in parts {
+            let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            for &(row0, n_rows) in ranges {
+                let (c, cb, pb) = slice_qsc_submatrix_host(sc, e, cols, row0, n_rows, 0, cols)?;
+                if c != canon {
+                    return Ok(None);
+                }
+                all_c.extend_from_slice(&cb);
+                all_p.extend_from_slice(&pb);
+                total_rows += n_rows;
+            }
+            if dontneed {
+                sc.advise_dontneed(e);
+            }
+        }
+        Ok(Some(Self::from_host_streams(
+            ctx,
+            canon,
+            &all_c,
+            &all_p,
+            total_rows,
+            cols,
+            scalar_scale,
+        )?))
+    }
+
     /// Concatenate multiple `(row0, n_rows)` slices from a `.qsc` entry (e.g. non-contiguous `TP=2` GDN heads).
     pub fn upload_row_ranges(
         ctx: &Context,

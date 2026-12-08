@@ -16,7 +16,7 @@ use crate::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4PleArgs, Q4Q
 use crate::qsc_cuda::{stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, Context, Device, DeviceBuffer, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
+    copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
 };
 use crate::tp::{Tp2Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
@@ -1509,6 +1509,9 @@ pub struct Qwen4Cuda {
     pub sm: Sm,
     pub ctx: Context,
     pub stream: Stream,
+    stream_aux: Stream,
+    ev_fork: Event,
+    ev_join: Event,
     pub kernels: Kernels,
     pub full_cfg: Qwen4CudaConfig,
     pub local_cfg: Qwen4CudaConfig,
@@ -1812,12 +1815,18 @@ impl Qwen4Cuda {
         }
 
         let scratch = Q4Scratch::allocate(&ctx, &full_cfg, &local_cfg, ctx_aligned, max_rows, weights.local_vocab, mtp_vocab)?;
+        let stream_aux = Stream::new(&ctx, 0)?;
+        let ev_fork = Event::new_disable_timing(&ctx)?;
+        let ev_join = Event::new_disable_timing(&ctx)?;
 
         let mut this = Self {
             dev,
             sm,
             ctx,
             stream,
+            stream_aux,
+            ev_fork,
+            ev_join,
             kernels,
             full_cfg,
             local_cfg,
@@ -2601,7 +2610,15 @@ impl Qwen4Cuda {
         }
         self.launch_hc_mix(m, res_ptr, blk.hc_ffn_norm.ptr(), &blk.w_hc_ffn_down, &blk.w_hc_ffn_up, true, true)?;
 
-        // 5. MoE Router + Shared Expert Gate/Up + Experts + Shared Expert Down
+        // 5. MoE Router + Experts overlapped with Shared Expert (`stream_aux` parallel DAG inside CUDA Graph!)
+        let use_aux = !env_flag("QWEN4_NO_AUX_STREAM");
+        let sh_stream = if use_aux {
+            self.ev_fork.record(&self.stream)?;
+            self.ev_fork.wait_on(&self.stream_aux)?;
+            &self.stream_aux
+        } else {
+            &self.stream
+        };
         blk.w_router.launch_prequant(
             &self.kernels,
             &self.stream,
@@ -2616,7 +2633,7 @@ impl Qwen4Cuda {
         )?;
         blk.w_sh_gate.launch_prequant(
             &self.kernels,
-            &self.stream,
+            sh_stream,
             self.scratch.d_cur_bf16.ptr(),
             self.scratch.d_cur_q8.ptr(),
             self.scratch.d_cur_ds.ptr(),
@@ -2628,7 +2645,7 @@ impl Qwen4Cuda {
         )?;
         blk.w_sh_up.launch_prequant(
             &self.kernels,
-            &self.stream,
+            sh_stream,
             self.scratch.d_cur_bf16.ptr(),
             self.scratch.d_cur_q8.ptr(),
             self.scratch.d_cur_ds.ptr(),
@@ -2667,8 +2684,25 @@ impl Qwen4Cuda {
             route_scale: self.full_cfg.expert_weights_scale,
         };
         unsafe {
+            self.kernels.launch("q4_swiglu_q8", &LaunchConfig::new([(sh_inter as u32).div_ceil(256), m as u32, 1], [256, 1, 1], sh_stream), &mut ma)?;
+        }
+        blk.w_sh_down.launch_prequant(
+            &self.kernels,
+            sh_stream,
+            self.scratch.d_sh_bf16.ptr(),
+            self.scratch.d_sh_q8.ptr(),
+            self.scratch.d_sh_ds.ptr(),
+            self.scratch.d_sh_down.ptr(),
+            m,
+            1,
+            0.0,
+            0,
+        )?;
+        if use_aux {
+            self.ev_join.record(&self.stream_aux)?;
+        }
+        unsafe {
             self.kernels.launch("q4_router_top8_softmax", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
-            self.kernels.launch("q4_swiglu_q8", &LaunchConfig::new([(sh_inter as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut ma)?;
         }
 
         blk.experts.launch_prequant(
@@ -2689,18 +2723,9 @@ impl Qwen4Cuda {
             0.0,
             0.0,
         )?;
-        blk.w_sh_down.launch_prequant(
-            &self.kernels,
-            &self.stream,
-            self.scratch.d_sh_bf16.ptr(),
-            self.scratch.d_sh_q8.ptr(),
-            self.scratch.d_sh_ds.ptr(),
-            self.scratch.d_sh_down.ptr(),
-            m,
-            1,
-            0.0,
-            0,
-        )?;
+        if use_aux {
+            self.ev_join.wait_on(&self.stream)?;
+        }
 
         unsafe {
             self.kernels.launch("q4_moe_shexp_combine", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut ma)?;
