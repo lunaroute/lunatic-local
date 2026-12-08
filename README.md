@@ -49,14 +49,15 @@ kernels, native speculative decoding, and zero-bloat serving.
     [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md)).
   - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
     up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
-- **Vulkan XMX Vision (`mmproj`) across all vision-capable architectures (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`, `Qwen3.5` 0.8B–35B, `Qwen3.8-27B`, `Inkling-2-Mini`):**
+- **Vulkan XMX Vision (`mmproj`) across all vision-capable architectures (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`, `Qwen3.5` 0.8B–35B, `Qwen3.6-27B`, `Qwen3.8-27B`, `Inkling-2-Mini`):**
   Hardware Intel Xe2/Xe3 `8×16×16` XMX Cooperative Matrix ViT encoder (`vit_fa_xmx.comp` bidirectional
   FlashAttention-2 + `vit_ops.comp` + `qwen4_mm.comp`, `76–222 ms` per image on Arc B390) supporting
   both `qwen3vl` (3D interleaved M-RoPE + `ple_image_token_id`) and `inkling2v` (CLS + LayerScale +
   2D RoPE + `token_embd_norm` bypass). Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf`
   (or override via `--mmproj <path>` / `--no-mmproj`) and powers image inputs across `/v1/chat/completions`,
   `/v1/messages`, `/v1/decisions` (`input_image`), and `/v1/systemone` (`assets`, `images[]`, and
-  bounding-box `box` questions).
+  bounding-box `box` questions — see
+  [`recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md`](recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
 - **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/decisions`,
   `/v1/models`, TypeSafe Jev `/v1/systemone` (JSON + `multipart/form-data`, calibrated single-pass
   logit scoring reusing the loaded model with shared-state prefix caching), and Anthropic `/v1/messages`
@@ -441,9 +442,11 @@ encoder is loaded, both endpoints also evaluate inline images and System One `bo
 |---|---:|---:|---:|---|---|
 | **Qwen3.5-4B** (`qwen35`) | **577 ms** *(192 ms/q)* | **~580 ms** | **66%** | `0.9881`, `billing`, `2.00/2` | — |
 | **Qwen3.6-35B-A3B** (`qwen35moe`) | **687 ms** *(229 ms/q)* | **~690 ms** | **66%** | `0.9999`, `billing`, `1.98/2` | — |
+| **Qwen3.5-35B-A3B-MTP** (`qwen35moe`) | **697 ms** *(232 ms/q)* | **~700 ms** | **66%** | `0.9965`, `billing`, `1.98/2` | — |
 | **Qwen4-35B-A3B** (`qwen4exp`) | **779 ms** *(260 ms/q)* | **776 ms** *(259 ms/q)* | **63–65%** | `0.9997`, `billing` (0.998), `2.00/2` | `0.0004`, `engineering` (0.999), `0.00/2` |
 | **Flint v1.1** (`flint`) | **922–1,048 ms** *(307 ms/q)* | **911–996 ms** *(304 ms/q)* | **63–66%** | `0.9989`, `billing` (0.998), `1.99/2` | `0.0083`, `engineering` (0.996), `0.17/2` |
 | **Inkling-2-Mini** (`inkling2_loop`) | **1,954 ms** *(651 ms/q)* | **1,883 ms** *(628 ms/q)* | — | `1.0000`, `billing` (1.000), `2.00/2` | `0.0000`, `engineering` (1.000), `0.00/2` |
+| **Qwen3.6-27B** (`qwen35` XMX) | **3.52 s** *(1.17 s/q)* | **~3.5 s** | **66%** | `0.9999`, `billing`, `2.00/2` | — |
 | **Qwen3.8-27B** (`qwen35` XMX) | **8.04 s** *(was 27.55 s)* | **~8.0 s** | **66%** | `0.9976`, `billing` (0.999), `1.93/2` | `0.0000`, `engineering` (0.999), `0.00/2` |
 
 ### Vulkan XMX Vision (`mmproj`) on Intel Arc B390
@@ -456,9 +459,11 @@ bidirectional FlashAttention-2 (`vit_fa_xmx.comp`, `10–16×` faster than scala
 | Model (`mmproj-F16.gguf`) | ViT Arch | Vision Tokens (`640×488` JPEG) | XMX ViT Encode | Live `/v1/decisions` (2 Qs + image) | Live `/v1/systemone` (`noul` + `choice` + `box`) |
 |---|---|---:|---:|---:|---|
 | **Qwen3.5-4B** | `qwen3vl` (24L) | 300 × 2560 | **~180 ms** | **947 ms** (`0.997`, `The New York Times`) | **2.29 s** (`noul=0.974`, `moon_landing`, `box=[0.58..0.75]`) |
+| **Qwen3.5-35B-A3B-MTP** | `qwen3vl` (27L) | 300 × 2048 | **~215 ms** | **1.17 s** (`0.998`, `The New York Times`) | **2.60 s** (`noul=0.996`, `moon_landing`, `box=[0.49..0.88]`) |
 | **Qwen3.6-35B-A3B** | `qwen3vl` (27L) | 300 × 2048 | **~215 ms** | **1.20 s** (`0.998`, `The New York Times`) | **2.61 s** (`noul=0.989`, `moon_landing`, `box=[0.50..0.91]`) |
 | **Inkling-2-Mini** | `inkling2v` (23L) | 208 × 2304 | **76.0 ms** | **2.17 s** (`1.0`, `The New York Times`) | **4.89 s** (`noul=1.0`, `moon_landing`, `box=[0.556..0.934]`) |
 | **Qwen4-35B-A3B** | `qwen3vl` (27L) | 300 × 2048 | **214.2 ms** | **2.19 s** (`0.982`, `The New York Times`) | **4.21 s** (`noul=0.999`, `moon_landing`, `box=[0.520..0.826]`) |
+| **Qwen3.6-27B** | `qwen3vl` (27L) | 300 × 5120 | **~220 ms** | **7.95 s** (`0.999`, `The New York Times`) | **16.43 s** (`noul=1.000`, `moon_landing`, `box=[0.53..0.96]`) |
 | **Qwen3.8-27B** | `qwen3vl` (27L) | 300 × 5120 | **221.9 ms** | **28.13 s** (`0.996`, `The New York Times`) | **34.46 s** (`noul=0.999`, `box=[0.465..0.952]`) |
 | **Flint v1.1** *(text-only)* | — | — | — | `422` (`vision: false`) | `422` on image/`box`; text-only `200` |
 
@@ -466,19 +471,29 @@ bidirectional FlashAttention-2 (`vit_fa_xmx.comp`, `10–16×` faster than scala
 
 Validated against clean upstream `llama.cpp` (`779b413` / `b94959a`) and CPU F32 reference oracles:
 
-- **Vision (`mmproj`) kernels & live multimodal E2E across all 3 vision models:**
+- **Unified Qwen 3.5 & Qwen 3.6 (`qwen35` dense + `qwen35moe` MoE) kernels & live parity:**
+  `qwen35_ops` GPU-vs-CPU FP64 parity across `Q4_MM_IQ4XS` (`max_abs=0.0041`), `Q4_MOE_{Q6K,Q8,IQ3S,Q3K}`
+  (`0.0010–0.0098`), `MISC_{IQ3_S,Q3_K,Q5_K}` (`0.000000–0.000010`), batched `gemv.comp` UD fallback
+  (`0.000001–0.000002`), and dynamic-GQA Split-K XMX decode (`4:1, 6:1, 8:1, 16:1`, `0.00055–0.00069`).
+  Live Arc B390 parity verified across **Qwen3.8-27B** (`24/24` bit-exact vs legacy `GpuDecode` + `8/8`
+  prefix-cache parity), **Qwen3.6-27B** (CPU oracle `cos=0.9989/0.9995`, 2/2 exact top-1), **Qwen3.5-4B**
+  (tied embd, `nextn=0`, CPU oracle `cos=0.9976/0.9996`, 2/2 exact top-1), **Qwen3.6-35B-A3B** (CPU oracle
+  `cos=0.9913/0.9897`, 2/2 exact top-1), and **Qwen3.5-35B-A3B-MTP** (`96/96` bit-identical MTP `M=2` vs
+  plain `M=1` at `38.1 t/s`).
+- **Vision (`mmproj`) kernels & live multimodal E2E across all 7 vision models:**
   `vit_ops` & `vit_fa_xmx` GPU-vs-CPU FP64 parity (`max_abs = 0.00012–0.00049` across Qwen3VL `d_head=72`,
   Inkling2v `d_head=64`, LayerScale+LN, 2×2 patch merge, and non-multiple `N=77`); live HTTP E2E on
   `llama.cpp/tools/mtmd/test-1.jpeg` verified across `/v1/chat/completions` (SSE + non-streaming),
   `/v1/messages`, `/v1/decisions`, and `/v1/systemone` (including `box` coordinate grounding) on
-  Qwen4-35B-A3B, Inkling-2-Mini, and Qwen3.8-27B, plus `422` rejection on text-only Flint v1.1.
-
-- **Decision endpoints (`/v1/decisions` + `/v1/systemone`) across all 4 Vulkan architectures:**
-  Live HTTP E2E verified on Intel Arc B390 for Qwen4-35B-A3B (`776 ms`/3 Qs, `63–65%` shared-state
-  prefix cache hit), Flint v1.1 (`911 ms`/3 Qs, `63–66%` hit), Inkling-2-Mini (`1,883 ms`/3 Qs),
-  and Qwen3.8-27B (`26.3 s`/3 Qs) — calibrated `predicate`/`noul`, `choice`, and `score` outputs,
-  plus `multipart/form-data` PNG validation (`400` without `TypeSafe-Danger-Zone-Images: true`,
-  `422` when no `mmproj` vision encoder is loaded) and clean post-decision chat completions.
+  Qwen3.6-35B-A3B, Qwen3.5-35B-A3B-MTP, Qwen3.5-4B, Qwen3.6-27B, Qwen3.8-27B, Qwen4-35B-A3B, and
+  Inkling-2-Mini, plus `422` rejection on text-only Flint v1.1.
+- **Decision endpoints (`/v1/decisions` + `/v1/systemone`) across all 5 Vulkan architectures:**
+  Live HTTP E2E verified on Intel Arc B390 for Qwen3.5-4B (`577 ms`/3 Qs, `66%` hit), Qwen3.6-35B-A3B
+  (`687 ms`/3 Qs, `66%` hit), Qwen3.5-35B-A3B-MTP (`697 ms`/3 Qs, `66%` hit), Qwen4-35B-A3B (`776 ms`/3 Qs,
+  `63–65%` hit), Flint v1.1 (`911 ms`/3 Qs, `63–66%` hit), Inkling-2-Mini (`1,883 ms`/3 Qs), Qwen3.6-27B
+  (`3.52 s`/3 Qs, `66%` hit), and Qwen3.8-27B (`8.04 s`/3 Qs, `66%` hit) — calibrated `predicate`/`noul`,
+  `choice`, `score`, and `box` outputs, plus `multipart/form-data` PNG validation (`400` without
+  `TypeSafe-Danger-Zone-Images: true`, `422` when no `mmproj` vision encoder is loaded).
 - **Short greedy fixtures:** 32/32 bit-identical tokens on RecursiveSI Flint v1.1 (`Flint-v1.1-NVFP4.gguf`
   on both short `pp9` and `pp77` XMX prefill + decode vs `llama.cpp` `e339c7d` Vulkan `-ctk q8_0 -ctv q8_0`),
   24/24 bit-identical tokens on Qwen4-35B-A3B (plain & MTP vs `llama.cpp`
@@ -513,7 +528,7 @@ crates/
   sidecar/    Aligned .qsc weight-relayout cache builder & mmap loader
   vk/         Vulkan device/buffer/pipeline cache, pre-recorded command buffers, GLSL shaders
   kernels/    SPIR-V build script, kernel wrappers, GPU-vs-CPU parity tests
-  model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen4exp, flint, qwen35, dspark)
+  model/      Model configs, CPU reference oracles, Vulkan XMX vision encoder (`qwen3vl`, `inkling2v`), GPU engines (`inkling2_loop`, `qwen4exp`, `qwen35moe`, `qwen35`, `flint`, `dspark`)
   tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
   serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
   cli/        `lunatic-local` CLI binary + benchmark/profiling tools
@@ -526,7 +541,7 @@ crates/
 cargo test --workspace
 
 # GPU-vs-CPU kernel parity tests (synthetic tensors, runs on local Vulkan GPU)
-cargo test --release -p kernels --test inkling_ops -- --nocapture
+cargo test --release -p kernels --test inkling_ops --test qwen35_ops --test vit_ops --test flint_ops -- --nocapture
 
 # Hardware model parity gates (require GGUF + .qsc sidecar in models/)
 cargo test --release -p model --test inkling_gpu -- --ignored --nocapture --test-threads=1
