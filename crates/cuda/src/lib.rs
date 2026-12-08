@@ -9,6 +9,8 @@ pub mod toy_ckpt;
 #[cfg(feature = "cuda")]
 pub mod engine;
 #[cfg(feature = "cuda")]
+pub mod flint;
+#[cfg(feature = "cuda")]
 pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod params;
@@ -27,6 +29,8 @@ pub mod weights;
 
 #[cfg(feature = "cuda")]
 pub use engine::CudaEngine;
+#[cfg(feature = "cuda")]
+pub use flint::{FlintCuda, FlintCudaConfig};
 #[cfg(feature = "cuda")]
 pub use qwen4::{PleModePref, Qwen4Cuda, Qwen4CudaConfig};
 #[cfg(feature = "cuda")]

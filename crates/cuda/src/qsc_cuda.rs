@@ -628,10 +628,19 @@ impl QscMoeExperts {
             bail!("QscMoeExperts expects quantized expert tensors, got ({w13_canon:?}, {w2_canon:?})");
         }
 
+        let w13_exp_scale = if let Some(s) = w13_scales {
+            let mut both = Vec::with_capacity(2 * n_experts);
+            both.extend_from_slice(s);
+            both.extend_from_slice(s);
+            Some(upload_f32s(ctx, &both)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             w13_codes: upload_bytes(ctx, &w13_c)?,
             w13_params: if !w13_p.is_empty() { Some(upload_bytes(ctx, &w13_p)?) } else { None },
-            w13_exp_scale: w13_scales.map(|s| upload_f32s(ctx, s)).transpose()?,
+            w13_exp_scale,
             w13_canonical: w13_canon,
             w13_fmt: canonical_id(w13_canon) as i32,
             w2_codes: upload_bytes(ctx, &w2_c)?,
@@ -654,7 +663,8 @@ impl QscMoeExperts {
         sc: &Sidecar,
         gate_name: &str,
         up_name: &str,
-        w13_scales: Option<&[f32]>,
+        gate_scales: Option<&[f32]>,
+        up_scales: Option<&[f32]>,
         down_name: &str,
         w2_scales: Option<&[f32]>,
         n_experts: usize,
@@ -723,10 +733,27 @@ impl QscMoeExperts {
             bail!("QscMoeExperts expects quantized expert tensors, got ({w13_canon:?}, {w2_canon:?})");
         }
 
+        let w13_exp_scale = if gate_scales.is_some() || up_scales.is_some() {
+            let mut both = Vec::with_capacity(2 * n_experts);
+            if let Some(gs) = gate_scales {
+                both.extend_from_slice(gs);
+            } else {
+                both.resize(n_experts, 1.0f32);
+            }
+            if let Some(us) = up_scales {
+                both.extend_from_slice(us);
+            } else {
+                both.resize(2 * n_experts, 1.0f32);
+            }
+            Some(upload_f32s(ctx, &both)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             w13_codes: upload_bytes(ctx, &w13_c)?,
             w13_params: if !w13_p.is_empty() { Some(upload_bytes(ctx, &w13_p)?) } else { None },
-            w13_exp_scale: w13_scales.map(|s| upload_f32s(ctx, s)).transpose()?,
+            w13_exp_scale,
             w13_canonical: w13_canon,
             w13_fmt: canonical_id(w13_canon) as i32,
             w2_codes: upload_bytes(ctx, &w2_c)?,

@@ -304,7 +304,8 @@ LF_KERNEL(qsc_moe_w13_act_imma, QscMoeArgs) {
         }
         __syncthreads();
 
-        float exp_sc = a.w13_exp_scale ? __ldg(a.w13_exp_scale + exp_id) : 1.f;
+        float exp_sc_g = a.w13_exp_scale ? __ldg(a.w13_exp_scale + exp_id) : 1.f;
+        float exp_sc_u = a.w13_exp_scale ? __ldg(a.w13_exp_scale + a.n_experts + exp_id) : 1.f;
         int64_t exp_rows = 2LL * a.inter;
         const uint8_t* exp_c = a.w13_codes + (int64_t)exp_id * exp_rows * rc_stride;
         const uint8_t* exp_p = (ppb > 0) ? (a.w13_params + (int64_t)exp_id * exp_rows * rp_stride) : nullptr;
@@ -324,7 +325,7 @@ LF_KERNEL(qsc_moe_w13_act_imma, QscMoeArgs) {
                     const uint8_t* rp = exp_p ? (exp_p + (int64_t)r_in_exp * rp_stride) : nullptr;
                     uint32_t q4[4];
                     float d_16, m_16;
-                    qsc_unpack_sub16_s8(a.w13_fmt, rc, rp, s16, exp_sc, q4, d_16, m_16);
+                    qsc_unpack_sub16_s8(a.w13_fmt, rc, rp, s16, (gu == 0) ? exp_sc_g : exp_sc_u, q4, d_16, m_16);
                     s_wq[nr][sub_g * 4 + 0] = q4[0];
                     s_wq[nr][sub_g * 4 + 1] = q4[1];
                     s_wq[nr][sub_g * 4 + 2] = q4[2];

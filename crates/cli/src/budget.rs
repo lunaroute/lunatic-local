@@ -191,6 +191,54 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
             warn: total_gib > limit_gib * MARGIN,
         });
     }
+    if arch == "flint" {
+        let cfg = model::flint::FlintConfig::from_gguf(g)?;
+        let mut sharded_weights = 0u64;
+        let mut replicated_weights = 0u64;
+        for t in &g.tensors {
+            if t.name == "token_embd.weight" {
+                continue; // host-mapped portable buffer -> 0 VRAM!
+            }
+            let is_sharded = t.name == "output.weight"
+                || t.name.ends_with("attn_q.weight")
+                || t.name.ends_with("attn_k.weight")
+                || t.name.ends_with("attn_v.weight")
+                || t.name.ends_with("attn_output.weight")
+                || t.name.ends_with("ffn_gate.weight")
+                || t.name.ends_with("ffn_up.weight")
+                || t.name.ends_with("ffn_down.weight")
+                || t.name.ends_with("ffn_gate_exps.weight")
+                || t.name.ends_with("ffn_up_exps.weight")
+                || t.name.ends_with("ffn_down_exps.weight")
+                || t.name.ends_with("ffn_gate_shexp.weight")
+                || t.name.ends_with("ffn_up_shexp.weight")
+                || t.name.ends_with("ffn_down_shexp.weight");
+            if is_sharded {
+                sharded_weights += t.nbytes;
+            } else {
+                replicated_weights += t.nbytes;
+            }
+        }
+        let kv_bytes_per_head = 34.0 * 4.0; // Q8_0 KV default (`hd=128`)
+        let local_nkv = cfg.n_kv as f64 / tp_f;
+        let swa_ring = cfg.n_swa as f64 + if tp <= 1 { 256.0 } else { 512.0 };
+        let swa_kv = (cfg.n_swa_layers() as f64) * swa_ring * 2.0 * local_nkv * kv_bytes_per_head;
+        let glob_kv = (cfg.n_global_layers() as f64) * (ctx as f64) * 2.0 * local_nkv * kv_bytes_per_head;
+        let weights_gib = (sharded_weights as f64 / tp_f + replicated_weights as f64) / GIB;
+        let kv_gib = (swa_kv + glob_kv) * slots as f64 / GIB;
+        let state_gib = swa_kv / GIB; // GPU SWA-ring prefix slot
+        let fixed_gib = DRIVER_GIB;
+        let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
+        return Ok(Budget {
+            weights_gib,
+            kv_gib,
+            state_gib,
+            fixed_gib,
+            total_gib,
+            limit_gib,
+            warn: total_gib > limit_gib * MARGIN,
+        });
+    }
     if arch != "inkling2_loop" {
         let hp = Hparams::from_model(g)?;
         let mut b = report_with_limit(&hp, ctx, slots, limit_gib);

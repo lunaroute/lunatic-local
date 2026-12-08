@@ -176,10 +176,11 @@ impl Engine {
             if prefer_cuda {
                 let g = gguf::Gguf::open(model)?;
                 let arch = g.meta.get_str("general.architecture").unwrap_or("");
-                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp") || !cfg!(feature = "vulkan") || tp_size > 1 {
+                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
                     let is_qwen4 = arch == "qwen4exp";
+                    let is_flint = arch == "flint";
                     drop(g);
                     let ctx_usize = ctx as usize;
                     let runner = if is_qwen4 {
@@ -195,6 +196,14 @@ impl Engine {
                             tp_size,
                             devices_spec,
                         )?
+                    } else if is_flint {
+                        let def_ch = if tp_size <= 1 {
+                            cuda::flint::FLINT_DEFAULT_CHUNK_TP1
+                        } else {
+                            cuda::flint::FLINT_DEFAULT_CHUNK_TP2
+                        };
+                        let eff_chunk = chunk.unwrap_or(def_ch);
+                        cuda::CudaEngine::open_flint(model, ctx_usize, eff_chunk, tp_size, devices_spec)?
                     } else {
                         let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
                         let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 2048 });
@@ -222,10 +231,18 @@ impl Engine {
                         )?
                     };
                     let mut extra_stops = Vec::new();
-                    let stop_tok = if is_qwen4 { "<|im_end|>" } else { "<|end_message|>" };
-                    if let Ok(v) = tok.encode(stop_tok) {
-                        if v.len() == 1 {
-                            extra_stops.push(v[0]);
+                    let stop_strs: &[&str] = if is_qwen4 {
+                        &["<|im_end|>"]
+                    } else if is_flint {
+                        &["<|end_of_text|>", "<|user|>", "<|observation|>"]
+                    } else {
+                        &["<|end_message|>"]
+                    };
+                    for s in stop_strs {
+                        if let Ok(v) = tok.encode(s) {
+                            if v.len() == 1 {
+                                extra_stops.push(v[0]);
+                            }
                         }
                     }
                     return Ok(Self {
@@ -371,7 +388,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Flint(_)),
             #[cfg(feature = "cuda")]
-            Backend::Cuda(_) => false,
+            Backend::Cuda(r) => r.is_flint(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }

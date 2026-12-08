@@ -1158,6 +1158,7 @@ impl Qwen4Weights {
                 &pfx("ffn_gate_exps.weight"),
                 &pfx("ffn_up_exps.weight"),
                 None,
+                None,
                 &pfx("ffn_down_exps.weight"),
                 None,
                 full_cfg.n_expert as usize,

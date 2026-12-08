@@ -851,6 +851,9 @@ impl_kargs!(
     Q4QsaArgs,
     Q4MoeArgs,
     Q4ArgmaxArgs,
+    FlintElemArgs,
+    FlintAttnArgs,
+    FlintMoeArgs,
 );
 
 #[repr(C)]
@@ -1260,5 +1263,81 @@ pub struct Q4ArgmaxArgs {
     pub _pad: i32,
 }
 const _: () = assert!(std::mem::size_of::<Q4ArgmaxArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlintElemArgs {
+    pub tokens: DPtr,
+    pub embed_w: DPtr,
+    pub h: DPtr,
+    pub sub_in: DPtr,
+    pub norm_w: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub m: i32,
+    pub dim: i32,
+    pub flags: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<FlintElemArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlintAttnArgs {
+    pub q: DPtr,
+    pub k_in: DPtr,
+    pub v_in: DPtr,
+    pub qk_norms: DPtr,
+    pub sinks: DPtr,
+    pub kv_cache: DPtr,
+    pub part_o: DPtr,
+    pub part_ml: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub frame: DPtr,
+    pub m: i32,
+    pub layer_slot: i32,
+    pub kv_len: i32,
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub n_swa: i32,
+    pub split_k_and_flags: i32,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub kq_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<FlintAttnArgs>() == 136);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlintMoeArgs {
+    pub router_logits: DPtr,
+    pub out_ids: DPtr,
+    pub out_weights: DPtr,
+    pub expert_offsets: DPtr,
+    pub dst2src: DPtr,
+    pub gate_in: DPtr,
+    pub up_in: DPtr,
+    pub sw_bf16: DPtr,
+    pub sw_q8: DPtr,
+    pub sw_ds: DPtr,
+    pub exp_partials: DPtr,
+    pub sh_down: DPtr,
+    pub h_or_bf16: DPtr,
+    pub next_norm_w: DPtr,
+    pub next_bf16: DPtr,
+    pub next_q8: DPtr,
+    pub next_ds: DPtr,
+    pub m: i32,
+    pub dim: i32,
+    pub n_experts: i32,
+    pub top_k: i32,
+    pub gating_and_flags: i32,
+    pub route_scale: f32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<FlintMoeArgs>() == 168);
 
 

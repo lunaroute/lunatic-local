@@ -447,7 +447,7 @@ LF_DEV void qsc_moe_w13_act_dp4a_impl(const QscMoeArgs& a) {
     int is_up = wid >> 2;
     int w4 = wid & 3;
     int inter_base = (int)blockIdx.y * 32;
-    float exp_sc = a.w13_exp_scale ? __ldg(a.w13_exp_scale + exp_id) : 1.f;
+    float exp_sc = a.w13_exp_scale ? __ldg(a.w13_exp_scale + is_up * a.n_experts + exp_id) : 1.f;
 
     int be, cpb, ppb;
     qsc_fmt_geom((FMT >= 0) ? FMT : a.w13_fmt, be, cpb, ppb);

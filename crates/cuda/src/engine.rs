@@ -2,6 +2,7 @@
 //! HuggingFace safetensors directories (`Inkling-2-Mini`) and `.gguf` + `.qsc` sidecar checkpoints
 //! (`Inkling-2-Mini`, `Qwen4-35B-A3B`).
 
+use crate::flint::{FlintCuda, FLINT_DEFAULT_CHUNK_TP1, FLINT_DEFAULT_CHUNK_TP2};
 use crate::qwen4::{PleModePref, Qwen4Cuda, QWEN4_DEFAULT_CHUNK};
 use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 use crate::runtime::{Context, Device, Sm};
@@ -400,11 +401,181 @@ impl Drop for Tp2Qwen4 {
     }
 }
 
+// ======================= Flint TP=2 Lockstep Coordinator =======================
+
+enum FlRank1Cmd {
+    Reset,
+    Prefill { ids: Vec<u32> },
+    StepM1 { tok: u32, pos: usize },
+    StepLogits { tok: u32, pos: usize },
+    EvalLogits { ids: Vec<u32> },
+    PrimePrefix { prefix: Vec<u32> },
+    RestorePrefixOrReset { prompt: Vec<u32> },
+    SavePrefixCkpt,
+    ReadLocalLogits,
+    GenerateGreedy { ids: Vec<u32>, max_new: usize, gate: Arc<TpSinkGate> },
+    VramUsed,
+    Shutdown,
+}
+
+enum FlRank1Ack {
+    Ok,
+    Vram(usize),
+    Logits(Vec<f32>),
+    Err(String),
+}
+
+pub struct Tp2Flint {
+    rank0: FlintCuda,
+    cmd_tx: mpsc::SyncSender<FlRank1Cmd>,
+    ack_rx: mpsc::Receiver<FlRank1Ack>,
+    worker: Option<JoinHandle<()>>,
+    comm: Arc<Tp2Comm>,
+    dev_names: [String; 2],
+}
+
+impl Tp2Flint {
+    fn spawn(rank0: FlintCuda, mut rank1: FlintCuda, comm: Arc<Tp2Comm>) -> Self {
+        let dev_names = [rank0.device_name(), rank1.device_name()];
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<FlRank1Cmd>(2);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<FlRank1Ack>(2);
+        let worker = std::thread::Builder::new()
+            .name("lunatic-flint-tp-rank1".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    let res: Result<FlRank1Ack> = match cmd {
+                        FlRank1Cmd::Shutdown => break,
+                        FlRank1Cmd::Reset => rank1.reset().map(|()| FlRank1Ack::Ok),
+                        FlRank1Cmd::Prefill { ids } => rank1.prefill(&ids).map(|_| FlRank1Ack::Ok),
+                        FlRank1Cmd::StepM1 { tok, pos } => rank1.step_m1(tok, pos).map(|_| FlRank1Ack::Ok),
+                        FlRank1Cmd::StepLogits { tok, pos } => {
+                            rank1.step_logits(tok, pos).map(|(_, l)| FlRank1Ack::Logits(l))
+                        }
+                        FlRank1Cmd::EvalLogits { ids } => {
+                            rank1.eval_local_logits(&ids).map(|(l, _)| FlRank1Ack::Logits(l))
+                        }
+                        FlRank1Cmd::PrimePrefix { prefix } => {
+                            rank1.prime_prefix(&prefix).map(|_| FlRank1Ack::Ok)
+                        }
+                        FlRank1Cmd::RestorePrefixOrReset { prompt } => {
+                            rank1.restore_prefix_or_reset(&prompt).map(|_| FlRank1Ack::Ok)
+                        }
+                        FlRank1Cmd::SavePrefixCkpt => rank1.save_prefix_ckpt().map(|()| FlRank1Ack::Ok),
+                        FlRank1Cmd::ReadLocalLogits => rank1.read_local_logits().map(FlRank1Ack::Logits),
+                        FlRank1Cmd::GenerateGreedy { ids, max_new, gate } => {
+                            let mut seq = 0u64;
+                            rank1
+                                .generate_stream(&ids, max_new, None, &mut |_t| {
+                                    seq += 1;
+                                    gate.wait(seq)
+                                })
+                                .map(|_| FlRank1Ack::Ok)
+                        }
+                        FlRank1Cmd::VramUsed => Ok(FlRank1Ack::Vram(rank1.vram_used_bytes())),
+                    };
+                    let msg = match res {
+                        Ok(a) => a,
+                        Err(e) => FlRank1Ack::Err(format!("{e:#}")),
+                    };
+                    if ack_tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn Flint TP rank1 thread");
+
+        Self {
+            rank0,
+            cmd_tx,
+            ack_rx,
+            worker: Some(worker),
+            comm,
+            dev_names,
+        }
+    }
+
+    fn wait_ok(&self) -> Result<()> {
+        match self.ack_rx.recv().context("Flint TP rank 1 disconnected")? {
+            FlRank1Ack::Ok | FlRank1Ack::Vram(_) | FlRank1Ack::Logits(_) => Ok(()),
+            FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
+        }
+    }
+
+    fn wait_logits(&self) -> Result<Vec<f32>> {
+        match self.ack_rx.recv().context("Flint TP rank 1 disconnected")? {
+            FlRank1Ack::Logits(v) => Ok(v),
+            FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
+            _ => bail!("unexpected Flint TP rank 1 ack (expected logits)"),
+        }
+    }
+
+    fn read_full_logits(&self) -> Result<Vec<f32>> {
+        self.cmd_tx.send(FlRank1Cmd::ReadLocalLogits)?;
+        let mut l0 = self.rank0.read_local_logits()?;
+        let l1 = self.wait_logits()?;
+        l0.extend_from_slice(&l1);
+        Ok(l0)
+    }
+
+    fn generate_sampled(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        cfg: &CudaSampleCfg,
+        mut rng: u64,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        self.cmd_tx.send(FlRank1Cmd::Prefill { ids: prompt.to_vec() })?;
+        let r0 = self.rank0.prefill(prompt);
+        self.wait_ok()?;
+        let _ = r0?;
+        let logits0 = self.read_full_logits()?;
+        let mut next_tok = sample_host_logits(&logits0, cfg, &mut rng);
+        self.cmd_tx.send(FlRank1Cmd::SavePrefixCkpt)?;
+        let _ = self.rank0.save_prefix_ckpt();
+        let _ = self.wait_ok();
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        let mut pos = self.rank0.pos();
+        for i in 0..max_new {
+            if !sink(next_tok) || i + 1 >= max_new || pos >= self.rank0.ctx_cap {
+                break;
+            }
+            let tv = std::time::Instant::now();
+            self.cmd_tx.send(FlRank1Cmd::StepLogits { tok: next_tok, pos })?;
+            let (_, mut l0) = self.rank0.step_logits(next_tok, pos)?;
+            let l1 = self.wait_logits()?;
+            l0.extend_from_slice(&l1);
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            next_tok = sample_host_logits(&l0, cfg, &mut rng);
+            pos += 1;
+        }
+        self.cmd_tx.send(FlRank1Cmd::SavePrefixCkpt)?;
+        let _ = self.rank0.save_prefix_ckpt();
+        let _ = self.wait_ok();
+        Ok(stats)
+    }
+}
+
+impl Drop for Tp2Flint {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(FlRank1Cmd::Shutdown);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub enum CudaEngine {
     InklingTp1(InklingCuda),
     InklingTp2(Box<Tp2Inkling>),
     Qwen4Tp1 { runner: Box<Qwen4Cuda>, n_draft: usize },
     Qwen4Tp2(Box<Tp2Qwen4>),
+    FlintTp1(Box<FlintCuda>),
+    FlintTp2(Box<Tp2Flint>),
 }
 
 impl CudaEngine {
@@ -454,9 +625,15 @@ impl CudaEngine {
             return Self::open_qwen4_from_loaded(&g, &sc, ctx_len, eff_chunk, n_draft, None, ple_pref, tp_size, devices_spec);
         }
 
+        if arch == "flint" {
+            let def_ch = if tp_size <= 1 { FLINT_DEFAULT_CHUNK_TP1 } else { FLINT_DEFAULT_CHUNK_TP2 };
+            let eff_chunk = chunk.min(def_ch).max(16);
+            return Self::open_flint_from_loaded(&g, &sc, ctx_len, eff_chunk, tp_size, devices_spec);
+        }
+
         if arch != "inkling2_loop" && arch != "inkling2" {
             bail!(
-                "GGUF architecture {arch:?} CUDA runner is scheduled for Milestone 3/4 (currently supported on CUDA: inkling2_loop, inkling2, qwen4exp)"
+                "GGUF architecture {arch:?} CUDA runner is scheduled for Milestone 4 (currently supported on CUDA: inkling2_loop, inkling2, qwen4exp, flint)"
             );
         }
         let dspark_g = match draft_path.filter(|_| opts.load_mtp) {
@@ -583,6 +760,48 @@ impl CudaEngine {
         Ok(Self::Qwen4Tp2(Box::new(Tp2Qwen4::spawn(r0, r1, comm, n_draft))))
     }
 
+    pub fn open_flint(
+        model_path: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let g = gguf::Gguf::open(model_path)?;
+        let sc_path = model_path.with_extension("qsc");
+        let sc = sidecar::Sidecar::open(&sc_path)
+            .with_context(|| format!("open sidecar {}", sc_path.display()))?;
+        Self::open_flint_from_loaded(&g, &sc, ctx_len, chunk, tp_size, devices_spec)
+    }
+
+    pub fn open_flint_from_loaded(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let devs = resolve_tp_devices(tp_size, devices_spec)?;
+        if tp_size == 1 {
+            let runner = FlintCuda::open_on_device(devs[0], g, sc, ctx_len, chunk)?;
+            return Ok(Self::FlintTp1(Box::new(runner)));
+        }
+        let (r0, r1, comm) = FlintCuda::open_tp2([devs[0], devs[1]], g, sc, ctx_len, chunk)?;
+        Ok(Self::FlintTp2(Box::new(Tp2Flint::spawn(r0, r1, comm))))
+    }
+
+    pub fn open_flint_tp2_simulated_on_single_gpu(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        dev: Device,
+        ctx_len: usize,
+        chunk: usize,
+    ) -> Result<Self> {
+        let (r0, r1, comm) = FlintCuda::open_tp2([dev, dev], g, sc, ctx_len, chunk)?;
+        Ok(Self::FlintTp2(Box::new(Tp2Flint::spawn(r0, r1, comm))))
+    }
+
     pub fn is_inkling(&self) -> bool {
         matches!(self, Self::InklingTp1(_) | Self::InklingTp2(_))
     }
@@ -591,18 +810,23 @@ impl CudaEngine {
         matches!(self, Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_))
     }
 
+    pub fn is_flint(&self) -> bool {
+        matches!(self, Self::FlintTp1(_) | Self::FlintTp2(_))
+    }
+
     pub fn tp_size(&self) -> usize {
         match self {
-            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } => 1,
-            Self::InklingTp2(_) | Self::Qwen4Tp2(_) => 2,
+            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) => 1,
+            Self::InklingTp2(_) | Self::Qwen4Tp2(_) | Self::FlintTp2(_) => 2,
         }
     }
 
     pub fn transport_mode(&self) -> Option<TpTransportMode> {
         match self {
-            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } => None,
+            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) => None,
             Self::InklingTp2(tp) => Some(tp.comm.mode),
             Self::Qwen4Tp2(tp) => Some(tp.comm.mode),
+            Self::FlintTp2(tp) => Some(tp.comm.mode),
         }
     }
 
@@ -612,6 +836,8 @@ impl CudaEngine {
             Self::InklingTp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
             Self::Qwen4Tp1 { runner, .. } => format!("TP=1 ({})", runner.device_name()),
             Self::Qwen4Tp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
+            Self::FlintTp1(r) => format!("TP=1 ({})", r.device_name()),
+            Self::FlintTp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
         }
     }
 
@@ -637,6 +863,16 @@ impl CudaEngine {
                 tp.rank0.ple_mode_label(),
                 if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
             ),
+            Self::FlintTp1(r) => format!(
+                "cuda {}, flint nvfp4, kv={}",
+                self.device_summary(),
+                if r.kv_q8 { "q8_0" } else { "f16" }
+            ),
+            Self::FlintTp2(tp) => format!(
+                "cuda {}, flint nvfp4, kv={}",
+                self.device_summary(),
+                if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
+            ),
         }
     }
 
@@ -654,6 +890,8 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.sm(),
             Self::Qwen4Tp1 { runner, .. } => runner.sm,
             Self::Qwen4Tp2(tp) => tp.rank0.sm,
+            Self::FlintTp1(r) => r.sm,
+            Self::FlintTp2(tp) => tp.rank0.sm,
         }
     }
 
@@ -663,6 +901,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.opts(),
             Self::Qwen4Tp1 { runner, .. } => CudaOpts::fast(runner.has_mtp),
             Self::Qwen4Tp2(tp) => CudaOpts::fast(tp.rank0.has_mtp),
+            Self::FlintTp1(_) | Self::FlintTp2(_) => CudaOpts::fast(false),
         }
     }
 
@@ -672,6 +911,8 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.chunk,
             Self::Qwen4Tp1 { runner, .. } => runner.chunk,
             Self::Qwen4Tp2(tp) => tp.rank0.chunk,
+            Self::FlintTp1(r) => r.chunk,
+            Self::FlintTp2(tp) => tp.rank0.chunk,
         }
     }
 
@@ -681,6 +922,8 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.pos(),
             Self::Qwen4Tp1 { runner, .. } => runner.pos(),
             Self::Qwen4Tp2(tp) => tp.rank0.pos(),
+            Self::FlintTp1(r) => r.pos(),
+            Self::FlintTp2(tp) => tp.rank0.pos(),
         }
     }
 
@@ -697,6 +940,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.has_mtp(),
             Self::Qwen4Tp1 { runner, n_draft } => runner.has_mtp && *n_draft > 0,
             Self::Qwen4Tp2(tp) => tp.rank0.has_mtp && tp.n_draft > 0,
+            Self::FlintTp1(_) | Self::FlintTp2(_) => false,
         }
     }
 
@@ -706,6 +950,8 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.kv_fp8(),
             Self::Qwen4Tp1 { runner, .. } => runner.kv_q8,
             Self::Qwen4Tp2(tp) => tp.rank0.kv_q8,
+            Self::FlintTp1(r) => r.kv_q8,
+            Self::FlintTp2(tp) => tp.rank0.kv_q8,
         }
     }
 
@@ -713,7 +959,7 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.num_slots(),
             Self::InklingTp2(tp) => tp.rank0.num_slots(),
-            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => 1,
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) | Self::FlintTp1(_) | Self::FlintTp2(_) => 1,
         }
     }
 
@@ -723,6 +969,8 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.slot_ctx_cap(),
             Self::Qwen4Tp1 { runner, .. } => runner.ctx_cap,
             Self::Qwen4Tp2(tp) => tp.rank0.ctx_cap,
+            Self::FlintTp1(r) => r.ctx_cap,
+            Self::FlintTp2(tp) => tp.rank0.ctx_cap,
         }
     }
 
@@ -750,6 +998,17 @@ impl CudaEngine {
                 };
                 Ok(vec![v0, v1])
             }
+            Self::FlintTp1(r) => Ok(vec![r.vram_used_bytes()]),
+            Self::FlintTp2(tp) => {
+                tp.cmd_tx.send(FlRank1Cmd::VramUsed)?;
+                let v0 = tp.rank0.vram_used_bytes();
+                let v1 = match tp.ack_rx.recv()? {
+                    FlRank1Ack::Vram(v) => v,
+                    FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
+                    _ => 0,
+                };
+                Ok(vec![v0, v1])
+            }
         }
     }
 
@@ -769,6 +1028,13 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r0.and(r1)
             }
+            Self::FlintTp1(r) => r.reset(),
+            Self::FlintTp2(tp) => {
+                tp.cmd_tx.send(FlRank1Cmd::Reset)?;
+                let r0 = tp.rank0.reset();
+                let r1 = tp.wait_ok();
+                r0.and(r1)
+            }
         }
     }
 
@@ -778,6 +1044,14 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, .. } => runner.prime_prefix(prefix),
             Self::Qwen4Tp2(tp) => {
                 tp.cmd_tx.send(Q4Rank1Cmd::PrimePrefix { prefix: prefix.to_vec() })?;
+                let r0 = tp.rank0.prime_prefix(prefix);
+                let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
+            Self::FlintTp1(r) => r.prime_prefix(prefix),
+            Self::FlintTp2(tp) => {
+                tp.cmd_tx.send(FlRank1Cmd::PrimePrefix { prefix: prefix.to_vec() })?;
                 let r0 = tp.rank0.prime_prefix(prefix);
                 let r1 = tp.wait_ok();
                 r1?;
@@ -799,6 +1073,14 @@ impl CudaEngine {
                     need_mtp,
                 })?;
                 let r0 = tp.rank0.restore_prefix_or_reset(prompt, need_mtp);
+                let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
+            Self::FlintTp1(r) => r.restore_prefix_or_reset(prompt),
+            Self::FlintTp2(tp) => {
+                tp.cmd_tx.send(FlRank1Cmd::RestorePrefixOrReset { prompt: prompt.to_vec() })?;
+                let r0 = tp.rank0.restore_prefix_or_reset(prompt);
                 let r1 = tp.wait_ok();
                 r1?;
                 r0
@@ -830,6 +1112,14 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::FlintTp1(r) => r.prefill(ids),
+            Self::FlintTp2(tp) => {
+                tp.cmd_tx.send(FlRank1Cmd::Prefill { ids: ids.to_vec() })?;
+                let r0 = tp.rank0.prefill(ids);
+                let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
         }
     }
 
@@ -851,6 +1141,14 @@ impl CudaEngine {
                 l0.extend_from_slice(&l1);
                 Ok((arg, l0))
             }
+            Self::FlintTp1(r) => r.step_logits(tok, pos),
+            Self::FlintTp2(tp) => {
+                tp.cmd_tx.send(FlRank1Cmd::StepLogits { tok, pos })?;
+                let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
+                let l1 = tp.wait_logits()?;
+                l0.extend_from_slice(&l1);
+                Ok((arg, l0))
+            }
         }
     }
 
@@ -858,7 +1156,7 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.debug_read_captured_taps(row),
             Self::InklingTp2(tp) => tp.rank0.debug_read_captured_taps(row),
-            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => Ok(Vec::new()),
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) | Self::FlintTp1(_) | Self::FlintTp2(_) => Ok(Vec::new()),
         }
     }
 
@@ -875,6 +1173,14 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, .. } => runner.step_m1(tok, pos),
             Self::Qwen4Tp2(tp) => {
                 tp.cmd_tx.send(Q4Rank1Cmd::StepM1 { tok, pos })?;
+                let r0 = tp.rank0.step_m1(tok, pos);
+                let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
+            Self::FlintTp1(r) => r.step_m1(tok, pos),
+            Self::FlintTp2(tp) => {
+                tp.cmd_tx.send(FlRank1Cmd::StepM1 { tok, pos })?;
                 let r0 = tp.rank0.step_m1(tok, pos);
                 let r1 = tp.wait_ok();
                 r1?;
@@ -901,11 +1207,19 @@ impl CudaEngine {
                 l0.extend_from_slice(&l1);
                 Ok((l0, hit))
             }
+            Self::FlintTp1(r) => r.eval_local_logits(ids),
+            Self::FlintTp2(tp) => {
+                tp.cmd_tx.send(FlRank1Cmd::EvalLogits { ids: ids.to_vec() })?;
+                let (mut l0, hit) = tp.rank0.eval_local_logits(ids)?;
+                let l1 = tp.wait_logits()?;
+                l0.extend_from_slice(&l1);
+                Ok((l0, hit))
+            }
         }
     }
 
     /// High-level chat entry point: resets Inkling (preserving pinned-host PrefixCache) or restores
-    /// Qwen4's GPU recurrent PrefixSlot, then streams generation (using MTP when greedy + enabled).
+    /// Qwen4/Flint's GPU PrefixSlot, then streams generation.
     pub fn chat_stream(
         &mut self,
         ids: &[u32],
@@ -918,7 +1232,7 @@ impl CudaEngine {
                 self.reset()?;
                 self.generate_stream(ids, max_new, sample, sink)
             }
-            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => {
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) | Self::FlintTp1(_) | Self::FlintTp2(_) => {
                 let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                 let use_mtp = greedy && self.has_mtp();
                 let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
@@ -1020,6 +1334,43 @@ impl CudaEngine {
                     Ok((out, r0?))
                 }
             }
+            Self::FlintTp1(r) => {
+                let mut out = Vec::with_capacity(max_new.min(256));
+                let stats = r.generate_stream(ids, max_new, sample, &mut |t| {
+                    out.push(t);
+                    sink(t)
+                })?;
+                Ok((out, stats))
+            }
+            Self::FlintTp2(tp) => {
+                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let mut out = Vec::with_capacity(max_new.min(256));
+                if !greedy {
+                    let (cfg, seed) = sample.unwrap();
+                    let stats = tp.generate_sampled(ids, max_new, cfg, seed, &mut |t| {
+                        out.push(t);
+                        sink(t)
+                    })?;
+                    return Ok((out, stats));
+                }
+                let gate = Arc::new(TpSinkGate::new());
+                tp.cmd_tx.send(FlRank1Cmd::GenerateGreedy {
+                    ids: ids.to_vec(),
+                    max_new,
+                    gate: Arc::clone(&gate),
+                })?;
+                let mut seq = 0u64;
+                let r0 = tp.rank0.generate_stream(ids, max_new, None, &mut |t| {
+                    out.push(t);
+                    let ok = sink(t);
+                    seq += 1;
+                    gate.publish(seq, ok);
+                    ok
+                });
+                let r1 = tp.wait_ok();
+                r1?;
+                Ok((out, r0?))
+            }
         }
     }
 
@@ -1071,7 +1422,7 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r0.and(r1)
             }
-            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => self.reset(),
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) | Self::FlintTp1(_) | Self::FlintTp2(_) => self.reset(),
         }
     }
 
@@ -1092,7 +1443,7 @@ impl CudaEngine {
                 r1?;
                 r0
             }
-            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => {
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) | Self::FlintTp1(_) | Self::FlintTp2(_) => {
                 bail!("multi-slot ragged prefill is only supported on InklingCuda")
             }
         }
@@ -1119,7 +1470,7 @@ impl CudaEngine {
                 r1?;
                 r0
             }
-            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => {
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) | Self::FlintTp1(_) | Self::FlintTp2(_) => {
                 bail!("multi-slot batched decode is only supported on InklingCuda")
             }
         }
