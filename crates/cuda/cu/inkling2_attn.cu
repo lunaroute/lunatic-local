@@ -1781,7 +1781,7 @@ LF_KERNEL(ink2_gqa_splitk_reduce, Ink2GqaArgs) {
 // Packs all `tokens * group` (`<= 64`, e.g. `8 * 3 = 24`) query vectors for KV head `kh` into one CTA,
 // reading each `32`-key KV tile ONCE from GDDR7/L2 and evaluating all 24 queries on `mma.m16n8k16` Tensor Cores!
 // Writes `(M, l, o[128])` (`130` floats) into `(float*)a.k_conv` for `ink2_gqa_splitk_reduce` (or directly to `a.out` when `num_splits == 1`).
-LF_KERNEL(ink2_gqa_verify_tc_splitk, Ink2GqaArgs) {
+extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(const __grid_constant__ Ink2GqaArgs a) {
     int kh = blockIdx.x;
     int split = blockIdx.y;
     int b_slot = blockIdx.z;

@@ -1099,12 +1099,12 @@ impl InklingCuda {
         stream.synchronize()?;
 
         let force_fp8_prefill_attn = env_flag("INK_FORCE_FP8_FA");
-        let use_pdl = !env_flag("INK_NO_PDL");
+        let use_pdl = sm.has_pdl() && !env_flag("INK_NO_PDL");
         let use_cluster_ctrl = sm.has_clusters() && env_flag("INK_CLUSTER_CTRL");
-        let sm80_plus = matches!(sm, Sm::Sm100a | Sm::Sm103a | Sm::Sm120a)
-            || matches!(sm, Sm::Other(n) if n >= 80);
+        let sm80_plus = sm.has_cp_async();
         let use_persist_moe = sm80_plus && env_flag("INK_PERSIST_MOE");
-        let use_l2_prefetch = sm.has_clusters() && !env_flag("INK_NO_L2_PREFETCH");
+        let l2_bytes = dev.l2_cache_bytes().unwrap_or(0);
+        let use_l2_prefetch = sm.has_clusters() && l2_bytes >= (32 << 20) && !env_flag("INK_NO_L2_PREFETCH");
         let nvfp4_persist_ctas = if use_persist_moe && kernels.has("ink2_nvfp4_mlp_persistent") {
             kernels.persistent_cta_grid("ink2_nvfp4_mlp_persistent", 128, 3)?
         } else {

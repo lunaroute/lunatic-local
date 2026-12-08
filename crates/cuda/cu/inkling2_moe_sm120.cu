@@ -81,7 +81,9 @@ LF_DEV void ink2_quant_nvfp4_blk16_hoisted(
     }
 }
 
-// SM120 hardware `OMMA.SF.16864` (`m16n8k64` E2M1 × E2M1 + UE4M3 4X scales) with portable fallback.
+// SM120 hardware `OMMA.SF.16864` (`m16n8k64` E2M1 × E2M1 + UE4M3 4X scales),
+// SM80/SM86 Ampere `4 x IMMA.16816` (`284 TOPS` exact lossless `2*E2M1` int8 Tensor Cores),
+// and portable fallback.
 LF_DEV void ink2_mma_nvfp4_m16n8k64(
     float (&d)[4],
     const uint32_t (&ra)[4],
@@ -100,6 +102,37 @@ LF_DEV void ink2_mma_nvfp4_m16n8k64(
           "r"(rb[0]), "r"(rb[1]),
           "r"(sfa), "r"(sfb)
     );
+#elif LF_ARCH >= 800
+    int lane = threadIdx.x & 31;
+    int t0 = lane & 3;
+    int g = lane >> 2;
+    int sh = (t0 & 1) * 16;
+
+    uint32_t sfa_m0 = __shfl_sync(0xffffffffu, sfa, g << 2);
+    uint32_t sfa_m1 = __shfl_sync(0xffffffffu, sfa, (g << 2) | 1);
+    uint32_t sfb_n0 = __shfl_sync(0xffffffffu, sfb, (2 * t0) << 2);
+    uint32_t sfb_n1 = __shfl_sync(0xffffffffu, sfb, (2 * t0 + 1) << 2);
+
+#pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        int v2 = sub >> 1;
+        int src_lane = (g << 2) | ((sub & 1) * 2 + (t0 >> 1));
+        uint32_t a0_s8 = lf_unpack_e2m1x4_to_s8x4((__shfl_sync(0xffffffffu, v2 == 0 ? ra[0] : ra[2], src_lane) >> sh) & 0xffffu);
+        uint32_t a1_s8 = lf_unpack_e2m1x4_to_s8x4((__shfl_sync(0xffffffffu, v2 == 0 ? ra[1] : ra[3], src_lane) >> sh) & 0xffffu);
+        uint32_t b0_s8 = lf_unpack_e2m1x4_to_s8x4((__shfl_sync(0xffffffffu, v2 == 0 ? rb[0] : rb[1], src_lane) >> sh) & 0xffffu);
+
+        int c[4] = {0, 0, 0, 0};
+        lf_imma_m16n8k16_s8(c, a0_s8, a1_s8, b0_s8);
+
+        float sa0 = lf_e4m3_to_f32((uint8_t)((sfa_m0 >> (8 * sub)) & 0xFFu)) * 0.25f;
+        float sa1 = lf_e4m3_to_f32((uint8_t)((sfa_m1 >> (8 * sub)) & 0xFFu)) * 0.25f;
+        float sb0 = lf_e4m3_to_f32((uint8_t)((sfb_n0 >> (8 * sub)) & 0xFFu));
+        float sb1 = lf_e4m3_to_f32((uint8_t)((sfb_n1 >> (8 * sub)) & 0xFFu));
+        d[0] += ((float)c[0] * sa0) * sb0;
+        d[1] += ((float)c[1] * sa0) * sb1;
+        d[2] += ((float)c[2] * sa1) * sb0;
+        d[3] += ((float)c[3] * sa1) * sb1;
+    }
 #else
     // Portable software mirror of SM120_16x8x64_TN_VS layout via warp shuffles (sm_75 tests).
     int lane = threadIdx.x & 31;

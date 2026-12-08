@@ -166,6 +166,111 @@ fn embedded_sm86_cubins_compile_by_default_and_match_capability_matrix() -> Resu
     Ok(())
 }
 
+#[test]
+fn sm86_simd_e4m3x2_and_e2m1x4_bit_formulas_are_exhaustive_exact() {
+    use cuda::toy_ckpt::{e2m1_to_f32, e4m3_to_f32};
+    use half::{bf16, f16};
+
+    fn prmt_b32(a: u32, b: u32, sel: u32) -> u32 {
+        let bytes = [
+            (a & 0xff) as u8,
+            ((a >> 8) & 0xff) as u8,
+            ((a >> 16) & 0xff) as u8,
+            ((a >> 24) & 0xff) as u8,
+            (b & 0xff) as u8,
+            ((b >> 8) & 0xff) as u8,
+            ((b >> 16) & 0xff) as u8,
+            ((b >> 24) & 0xff) as u8,
+        ];
+        let mut out = 0u32;
+        for i in 0..4 {
+            let ctl = (sel >> (4 * i)) & 0xf;
+            let v = bytes[(ctl & 7) as usize];
+            let res = if (ctl & 8) != 0 {
+                if (v & 0x80) != 0 { 0xffu8 } else { 0x00u8 }
+            } else {
+                v
+            };
+            out |= (res as u32) << (8 * i);
+        }
+        out
+    }
+
+    fn sub_rn_f16x2(a: u32, b: u32) -> u32 {
+        let a0 = f16::from_bits((a & 0xffff) as u16).to_f32();
+        let a1 = f16::from_bits((a >> 16) as u16).to_f32();
+        let b0 = f16::from_bits((b & 0xffff) as u16).to_f32();
+        let b1 = f16::from_bits((b >> 16) as u16).to_f32();
+        let r0 = f16::from_f32(a0 - b0).to_bits() as u32;
+        let r1 = f16::from_f32(a1 - b1).to_bits() as u32;
+        r0 | (r1 << 16)
+    }
+
+    fn sim_e4m3x2_to_f16x2(pair: u16) -> u32 {
+        let w = prmt_b32(pair as u32, 0, 0x5140);
+        let s = (w & 0x0080_0080) << 8;
+        let u = w & 0x007f_007f;
+        let nz = (((u & 0x0078_0078) + 0x0078_0078) >> 7) & 0x0001_0001;
+        let ez = 0x0001_0001 - nz;
+        let raw = (u << 7) + 0x2000_2000 + (ez << 10);
+        let sub = ez * 0x2400;
+        let mut mag = sub_rn_f16x2(raw, sub);
+        let is_nan = ((u + 0x0001_0001) >> 7) & 0x0001_0001;
+        mag |= is_nan * 0x7e00;
+        s | mag
+    }
+
+    fn sim_e4m3x2_to_bf16x2(pair: u16) -> u32 {
+        let h2 = sim_e4m3x2_to_f16x2(pair);
+        let s = h2 & 0x8000_8000;
+        let m = h2 & 0x7fff_7fff;
+        let nz = ((m + 0x7fff_7fff) & 0x8000_8000) >> 15;
+        let bf = (m >> 3) + (nz * 0x3800);
+        let is_nan = (((m & 0x7c00_7c00) + 0x0400_0400) >> 15) & 0x0001_0001;
+        s | (bf | (is_nan * 0x7fc0))
+    }
+
+    // Verify all 256 E4M3 codes in both low and high lanes (including cross-lane carry checks!)
+    for hi in 0..=255u16 {
+        for lo in 0..=255u16 {
+            let pair = lo | (hi << 8);
+            let f16x2 = sim_e4m3x2_to_f16x2(pair);
+            let bf16x2 = sim_e4m3x2_to_bf16x2(pair);
+            for (lane, c) in [(0, lo as u8), (1, hi as u8)] {
+                let h_bits = ((f16x2 >> (16 * lane)) & 0xffff) as u16;
+                let b_bits = ((bf16x2 >> (16 * lane)) & 0xffff) as u16;
+                let h_val = f16::from_bits(h_bits).to_f32();
+                let b_val = bf16::from_bits(b_bits).to_f32();
+                if (c & 0x7f) == 0x7f {
+                    assert!(h_val.is_nan(), "expected f16 NaN for E4M3 0x{c:02x}, got 0x{h_bits:04x}");
+                    assert!(b_val.is_nan(), "expected bf16 NaN for E4M3 0x{c:02x}, got 0x{b_bits:04x}");
+                } else {
+                    let want = e4m3_to_f32(c);
+                    assert_eq!(h_val.to_bits(), want.to_bits(), "f16 mismatch for E4M3 0x{c:02x} in pair 0x{pair:04x}");
+                    assert_eq!(b_val.to_bits(), want.to_bits(), "bf16 mismatch for E4M3 0x{c:02x} in pair 0x{pair:04x}");
+                }
+            }
+        }
+    }
+
+    // Verify all 65,536 4-nibble E2M1 patterns unpack to exact `2 * e2m1` signed int8 bytes
+    for nib4 in 0..=0xffffu32 {
+        let mag = nib4 & 0x7777;
+        let pos = prmt_b32(0x0302_0100, 0x0c08_0604, mag);
+        let neg = prmt_b32(0xfdfe_ff00, 0xf4f8_fafc, mag);
+        let sgn = nib4 & 0x8888;
+        let ctl = sgn | ((sgn ^ 0x8888) >> 3);
+        let msk = prmt_b32(0x0000_0080, 0, ctl);
+        let packed_s8 = (pos & !msk) | (neg & msk);
+        for i in 0..4 {
+            let nib = ((nib4 >> (4 * i)) & 0xf) as u8;
+            let got_s8 = ((packed_s8 >> (8 * i)) & 0xff) as u8 as i8;
+            let want = (e2m1_to_f32(nib) * 2.0) as i8;
+            assert_eq!(got_s8, want, "E2M1 nibble 0x{nib:x} in 0x{nib4:04x}");
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()> {

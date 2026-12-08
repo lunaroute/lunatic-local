@@ -2,18 +2,7 @@
 #include "inkling2_common.cuh"
 
 LF_DEV uint32_t ink2_e4m3x2_to_f16x2_early(uint16_t packed_e4m3x2) {
-#if LF_ARCH >= 890
-    uint32_t out;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(packed_e4m3x2));
-    return out;
-#else
-    __half h0 = lf_e4m3_to_f16((uint8_t)(packed_e4m3x2 & 0xFFu));
-    __half h1 = lf_e4m3_to_f16((uint8_t)(packed_e4m3x2 >> 8));
-    __half2 h2 = __halves2half2(h0, h1);
-    uint32_t out;
-    memcpy(&out, &h2, sizeof(out));
-    return out;
-#endif
+    return lf_e4m3x2_to_f16x2_u32(packed_e4m3x2);
 }
 
 LF_DEV uint2 ink2_mtp_load_fp8x4_to_bf16(const void* base, int64_t elem_off) {
@@ -1744,16 +1733,7 @@ LF_KERNEL(ink2_mtp_verify_stochastic_fast, Ink2VocabRedArgs) {
 // =========================================================================
 
 LF_DEV uint32_t ink2_e4m3x2_to_f16x2(uint16_t pair) {
-#if LF_ARCH >= 890
-    uint32_t r;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(pair));
-    return r;
-#else
-    __half2 h2 = __floats2half2_rn(
-        lf_e4m3_to_f32_soft((uint8_t)(pair & 0xffu)),
-        lf_e4m3_to_f32_soft((uint8_t)(pair >> 8)));
-    return *(const uint32_t*)&h2;
-#endif
+    return lf_e4m3x2_to_f16x2_u32(pair);
 }
 
 LF_DEV void ink2_mma_f16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -2413,21 +2393,7 @@ LF_KERNEL(ink2_w8a16_splitk_reduce, Ink2W8A16GemmArgs) {
 
 // Lossless branch-free conversion of 2 packed E4M3 codes into packed `bf16x2` (`HMMA.16816.BF16`).
 LF_DEV uint32_t ink2_e4m3x2_to_bf16x2(uint16_t pair) {
-#if LF_ARCH >= 890
-    uint32_t h2 = ink2_e4m3x2_to_f16x2(pair);
-    uint32_t s = h2 & 0x80008000u;
-    uint32_t m = h2 & 0x7fff7fffu;
-    uint32_t nz = ((m + 0x7fff7fffu) & 0x80008000u) >> 15;
-    return s | ((m >> 3) + (nz * 0x3800u));
-#else
-    bf16_t b0 = lf_tobf(lf_e4m3_to_f32_soft((uint8_t)(pair & 0xffu)));
-    bf16_t b1 = lf_tobf(lf_e4m3_to_f32_soft((uint8_t)(pair >> 8)));
-    uint32_t out;
-    bf16_t* dst = (bf16_t*)&out;
-    dst[0] = b0;
-    dst[1] = b1;
-    return out;
-#endif
+    return lf_e4m3x2_to_bf16x2_u32(pair);
 }
 
 // 4x4 in-warp butterfly transpose across `t = lane & 3` turning one coalesced 16B `uint4` row load

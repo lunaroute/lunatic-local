@@ -94,13 +94,65 @@ LF_DEV float lf_e4m3_to_f32_soft(uint8_t c) {
     if (e == 0) return __uint_as_float(__float_as_uint((float)m * 0.001953125f) | s);  // m * 2^-9
     return __uint_as_float(s | ((e - 7 + 127) << 23) | (m << 20));
 }
-// Same values through the hardware E4M3 → f16 conversion (exact: every E4M3 value, subnormals
-// included, is an f16) and f16 → f32; the NaN codes keep the soft decoder's payload. The soft
-// form's branches and I2F cost ~80 cycles per call — it sat in every activation quantizer.
-LF_DEV float lf_e4m3_to_f32(uint8_t c) {
+
+// Fast branchless packed 2x E4M3 -> packed f16x2 (`uint32_t`):
+// - `sm_89+`: 1 hardware `cvt.rn.f16x2.e4m3x2` instruction.
+// - `sm_80..86` (Ampere RTX 3090): 8-op branchless SIMD-in-a-register + 1 `sub.rn.f16x2` instruction,
+//   bit-exact across all 65,536 `uint16_t` pairs (normals, subnormals, +-0, and +-NaN).
+LF_DEV uint32_t lf_e4m3x2_to_f16x2_u32(uint16_t pair) {
 #if LF_ARCH >= 890
-    uint32_t h;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((unsigned short)c));
+    uint32_t r;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(pair));
+    return r;
+#elif LF_ARCH >= 800
+    uint32_t w = __byte_perm((uint32_t)pair, 0u, 0x5140u);
+    uint32_t s = (w & 0x00800080u) << 8;
+    uint32_t u = w & 0x007f007fu;
+    uint32_t nz = (((u & 0x00780078u) + 0x00780078u) >> 7) & 0x00010001u;
+    uint32_t ez = 0x00010001u - nz;
+    uint32_t raw = (u << 7) + 0x20002000u + (ez << 10);
+    uint32_t sub = ez * 0x2400u;
+    uint32_t mag;
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(mag) : "r"(raw), "r"(sub));
+    uint32_t is_nan = ((u + 0x00010001u) >> 7) & 0x00010001u;
+    mag |= is_nan * 0x7e00u;
+    return s | mag;
+#else
+    __half2 h2 = __floats2half2_rn(
+        lf_e4m3_to_f32_soft((uint8_t)(pair & 0xffu)),
+        lf_e4m3_to_f32_soft((uint8_t)(pair >> 8)));
+    uint32_t out;
+    *(uint32_t*)&out = *(const uint32_t*)&h2;
+    return out;
+#endif
+}
+
+// Fast branchless packed 2x E4M3 -> packed bf16x2 (`uint32_t`), lossless for all finite E4M3 values.
+LF_DEV uint32_t lf_e4m3x2_to_bf16x2_u32(uint16_t pair) {
+#if LF_ARCH >= 800
+    uint32_t h2 = lf_e4m3x2_to_f16x2_u32(pair);
+    uint32_t s = h2 & 0x80008000u;
+    uint32_t m = h2 & 0x7fff7fffu;
+    uint32_t nz = ((m + 0x7fff7fffu) & 0x80008000u) >> 15;
+    uint32_t bf = (m >> 3) + (nz * 0x3800u);
+    uint32_t is_nan = (((m & 0x7c007c00u) + 0x04000400u) >> 15) & 0x00010001u;
+    return s | (bf | (is_nan * 0x7fc0u));
+#else
+    bf16_t b0 = lf_tobf(lf_e4m3_to_f32_soft((uint8_t)(pair & 0xffu)));
+    bf16_t b1 = lf_tobf(lf_e4m3_to_f32_soft((uint8_t)(pair >> 8)));
+    uint32_t out;
+    bf16_t* dst = (bf16_t*)&out;
+    dst[0] = b0;
+    dst[1] = b1;
+    return out;
+#endif
+}
+
+// Same values through the hardware/SIMD E4M3 → f16 conversion (exact: every E4M3 value, subnormals
+// included, is an f16) and f16 → f32; the NaN codes keep the soft decoder's payload.
+LF_DEV float lf_e4m3_to_f32(uint8_t c) {
+#if LF_ARCH >= 800
+    uint32_t h = lf_e4m3x2_to_f16x2_u32((uint16_t)c);
     const float v = __half2float(__ushort_as_half((unsigned short)(h & 0xffffu)));
     return (c & 0x7f) == 0x7f ? __uint_as_float(0x7fc00000u | ((uint32_t)(c & 0x80) << 24)) : v;
 #else
@@ -108,14 +160,67 @@ LF_DEV float lf_e4m3_to_f32(uint8_t c) {
 #endif
 }
 LF_DEV __half lf_e4m3_to_f16(uint8_t c) {  // exact (= __float2half_rn(lf_e4m3_to_f32(c)))
-#if LF_ARCH >= 890
+#if LF_ARCH >= 800
     if ((c & 0x7f) != 0x7f) {
-        uint32_t h;
-        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((unsigned short)c));
+        uint32_t h = lf_e4m3x2_to_f16x2_u32((uint16_t)c);
         return __ushort_as_half((unsigned short)(h & 0xffffu));
     }
 #endif
     return __float2half_rn(lf_e4m3_to_f32(c));
+}
+
+// Exact lossless unpack of 4 packed E2M1 nibbles (`bits 0..15`) into 4 signed int8 bytes (`2 * e2m1 in [-12, +12]`).
+// Uses 3 `prmt.b32` ops + `lop3` with zero branches and maps `-0` (`0x8`) cleanly to `0x00`.
+LF_DEV uint32_t lf_unpack_e2m1x4_to_s8x4(uint32_t nib4) {
+    uint32_t mag = nib4 & 0x7777u;
+    uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, mag);
+    uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, mag);
+    uint32_t sgn = nib4 & 0x8888u;
+    uint32_t ctl = sgn | ((sgn ^ 0x8888u) >> 3);
+    uint32_t msk = __byte_perm(0x00000080u, 0u, ctl);
+    return (pos & ~msk) | (neg & msk);
+}
+
+LF_DEV void lf_unpack_e2m1x8_to_s8x8(uint32_t packed8, uint32_t& lo_s8x4, uint32_t& hi_s8x4) {
+    lo_s8x4 = lf_unpack_e2m1x4_to_s8x4(packed8 & 0xffffu);
+    hi_s8x4 = lf_unpack_e2m1x4_to_s8x4(packed8 >> 16);
+}
+
+// Ampere+ (`sm_80+`, 284 TOPS on RTX 3090) `m16n8k16` and `m16n8k32` `s8 x s8 -> s32` Tensor-Core MMA helpers.
+LF_DEV void lf_imma_m16n8k16_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+#if LF_ARCH >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+#else
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    for (int col_off = 0; col_off < 2; ++col_off) {
+        int n = 2 * t + col_off;
+        int sum0 = 0, sum1 = 0;
+        for (int kt = 0; kt < 4; ++kt) {
+            int aw0 = (int)__shfl_sync(0xffffffffu, a0, (g << 2) | kt);
+            int aw1 = (int)__shfl_sync(0xffffffffu, a1, (g << 2) | kt);
+            int bw  = (int)__shfl_sync(0xffffffffu, b0, (n << 2) | kt);
+            sum0 = __dp4a(aw0, bw, sum0);
+            sum1 = __dp4a(aw1, bw, sum1);
+        }
+        d[col_off] += sum0;
+        d[2 + col_off] += sum1;
+    }
+#endif
+}
+
+LF_DEV void lf_imma_m16n8k32_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if LF_ARCH >= 800
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    lf_imma_m16n8k16_s8(d, a[0], a[1], b0);
+    lf_imma_m16n8k16_s8(d, a[2], a[3], b1);
+#endif
 }
 
 // ---------------------------------------------------------------- E2M1 (02 §2)
