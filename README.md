@@ -131,26 +131,73 @@ CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bi
 
 ### Query the server
 
+#### Chat & Vision (`/v1/chat/completions`, `/v1/messages`)
+
+When a vision-capable model (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `Qwen3.8-27B`) is served alongside a
+sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` (or explicit `--mmproj <path>`), `GET /v1/models`
+and `GET /health` report `"vision": true`, and inline PNG/JPEG/WebP images work across both regular
+chat and decision endpoints:
+
 ```bash
-# OpenAI-compatible /v1/chat/completions
+# OpenAI-compatible /v1/chat/completions (text)
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"local","messages":[{"role":"user","content":"Write a one-line Python factorial function."}],"max_tokens":128,"temperature":0.0}'
 
-# Anthropic-compatible /v1/messages (streaming SSE)
+# OpenAI-compatible /v1/chat/completions (image + text, streaming SSE or JSON)
+IMG_B64=$(base64 -w0 llama.cpp/tools/mtmd/test-1.jpeg)
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,$IMG_B64\"}},{\"type\":\"text\",\"text\":\"Describe this image in one sentence.\"}]}],\"max_tokens\":96,\"temperature\":0.0}"
+
+# Anthropic-compatible /v1/messages (streaming SSE; also accepts base64 image content blocks)
 curl -sN http://127.0.0.1:8080/v1/messages \
   -H 'Content-Type: application/json' \
   -d '{"model":"local","messages":[{"role":"user","content":"Explain TLS handshakes briefly."}],"max_tokens":128,"temperature":0.0,"stream":true}'
+```
 
-# OpenAI Decisions /v1/decisions (single-pass calibrated probabilities, reuses loaded model)
+#### Decision Model Endpoints (`/v1/decisions`, `/v1/systemone`)
+
+`lunatic-local serve` exposes two calibrated single-pass decision surfaces that reuse the
+already-loaded model (0 extra weight VRAM, shared-state KV prefix caching across questions on Qwen4
+and Flint). **When the loaded model has vision (`"vision": true`), both endpoints automatically run
+decisions directly on images** (inline base64 PNG/JPEG/WebP or `multipart/form-data`); text-only
+models (e.g., Flint v1.1 or `--no-mmproj`) return `422` for image/`box` inputs while serving text
+decisions normally.
+
+- **OpenAI Decisions (`POST /v1/decisions`, alias `/decisions`):**
+  Supports `predicate` (calibrated probability), `choice` (multi-class winner, confidence, per-option
+  probabilities), and `score` (expected ordinal score + distribution). Pass text, JSON (`input_json`),
+  message arrays, or inline `input_image` data URLs when vision is loaded.
+- **TypeSafe Jev / System One (`POST /v1/systemone`, alias `/systemone`):**
+  Supports `noul` (boolean probability), `choice`, `score`, and (when vision is loaded) **`box`**
+  (normalized `[0.0, 1.0]` `{top, left, bottom, right}` bounding-box grounding). Accepts JSON or
+  `multipart/form-data` with `assets` (requires header `TypeSafe-Danger-Zone-Images: true`) or the
+  `images[]` data-URL array, and returns `x-typesafe-request-id` and `Server-Timing`.
+
+```bash
+# OpenAI Decisions /v1/decisions (text)
 curl -s http://127.0.0.1:8080/v1/decisions \
   -H 'Content-Type: application/json' \
   -d '{"model":"local","input":"I was charged twice for my order.","questions":[{"type":"predicate","name":"billing","instructions":"Is this a billing issue?"},{"type":"choice","name":"dept","instructions":"Route ticket","choices":[{"value":"billing","description":"Payments/refunds"},{"value":"tech","description":"Bugs"}]},{"type":"score","name":"urgency","instructions":"Urgency","levels":[{"label":"low"},{"label":"medium"},{"label":"high"}]}]}'
 
-# TypeSafe Jev / System One /v1/systemone (noul / choice / score; JSON or multipart/form-data)
+# OpenAI Decisions /v1/decisions (vision — runs automatically when mmproj is loaded)
+IMG_B64=$(base64 -w0 llama.cpp/tools/mtmd/test-1.jpeg)
+curl -s http://127.0.0.1:8080/v1/decisions \
+  -H 'Content-Type: application/json' \
+  -d "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,$IMG_B64\"},{\"type\":\"input_text\",\"text\":\"Inspect this image.\"}]}],\"questions\":[{\"type\":\"predicate\",\"name\":\"mentions_moon\",\"instructions\":\"Does the headline mention the moon?\"},{\"type\":\"choice\",\"name\":\"paper\",\"instructions\":\"Which newspaper?\",\"choices\":[{\"value\":\"The New York Times\"},{\"value\":\"USA Today\"}]}]}"
+
+# TypeSafe Jev / System One /v1/systemone (text)
 curl -s http://127.0.0.1:8080/v1/systemone \
   -H 'Content-Type: application/json' \
   -d '{"model":"jev-latest","state":{"message":"Minor typo in tooltip, no rush"},"questions":{"is_billing":{"type":"noul","instructions":"About billing?"},"dept":{"type":"choice","criteria":{"billing":"Payments","engineering":"UI bugs"}},"urgency":{"type":"score","criteria":["Low","Medium","High"]}}}'
+
+# TypeSafe Jev / System One /v1/systemone (vision: noul + choice + bounding box)
+IMG_B64=$(base64 -w0 llama.cpp/tools/mtmd/test-1.jpeg)
+curl -s http://127.0.0.1:8080/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -H 'TypeSafe-Danger-Zone-Images: true' \
+  -d "{\"state\":\"Inspect photo1.\",\"assets\":{\"photo1\":{\"data_base64\":\"$IMG_B64\"}},\"questions\":{\"is_newspaper\":{\"type\":\"noul\",\"instructions\":\"Is this a newspaper front page?\"},\"topic\":{\"type\":\"choice\",\"instructions\":\"Historic event?\",\"criteria\":{\"moon_landing\":\"Apollo 11 moon landing\",\"world_cup\":\"FIFA World Cup\"}},\"astronaut_box\":{\"type\":\"box\",\"instructions\":\"the photograph of the astronaut on the moon\"}}}"
 ```
 
 ### CLI commands
@@ -159,7 +206,7 @@ curl -s http://127.0.0.1:8080/v1/systemone \
 lunatic-local sidecar build <model.gguf> [--align N]
 lunatic-local info <model.gguf> [--ctx N] [--slots N]
 lunatic-local bench <model.gguf> [--iters N]
-lunatic-local serve <model.gguf | ckpt_dir> [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
+lunatic-local serve <model.gguf | ckpt_dir> [--mmproj <mmproj.gguf>] [--no-mmproj] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
 ```
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
@@ -358,7 +405,9 @@ with active-only NVMe PS0 keepalive) against clean upstream `llama.cpp` `e339c7d
 
 ### Decision Endpoints (`/v1/decisions` + `/v1/systemone`) Across All 4 Architectures (Arc B390)
 
-Single-pass calibrated logit scoring reusing the already-loaded model (0 extra weight GiB; shared-state KV prefix cache reused across all questions on Qwen4 and Flint; `multipart/form-data` + `assets` / `images[]` validation wired for future `mmproj` encoders):
+Single-pass calibrated logit scoring reusing the already-loaded model (0 extra weight GiB; shared-state
+KV prefix cache reused across text questions on Qwen4 and Flint; when a vision `mmproj` encoder is
+loaded, both endpoints also evaluate inline images and System One `box` grounding directly):
 
 | Model (`arch`) | `/v1/decisions` (3 Qs) | `/v1/systemone` (3 Qs) | Prefix Cache Hit | Urgent Billing (`p`, `choice`, `score`) | Calm Bug (`noul`, `choice`, `score`) |
 |---|---:|---:|---:|---|---|
