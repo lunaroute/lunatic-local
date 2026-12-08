@@ -1075,7 +1075,7 @@ impl Qwen4Gpu {
                     }
 
                     // Split-K (SK=8) GQA-8 XMX Decode Attention (8x less KV reads + 32x fewer barriers!) + Reduce/Gate/Quant!
-                    if gpu.coopmat.supported {
+                    if gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
                         let p_dec0 = push_pipe(
                             pipes,
                             pipe_q4_qsa_dec_xmx(gpu, 0, kv_q8, &keep[i_q_buf], &keep[i_kv_cache], &keep[i_idx_sel], &keep[i_qsa_part_o], &keep[i_qsa_part_ml], &keep[frame_buf])?,
@@ -1251,7 +1251,7 @@ impl Qwen4Gpu {
             oh_steps.push(Q4Step(p_am2, ink_op_push(OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0), 1, 1, true));
             record_steps(&oh_steps, &pipes)?
         };
-        let prefill = if gpu.coopmat.supported {
+        let prefill = if gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
             Some(Qwen4Prefill::new(
                 cfg,
                 gpu,

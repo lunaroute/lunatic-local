@@ -552,7 +552,11 @@ pub fn pipe_q4_gdn(
     out: &Buf,
     frame: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(QWEN4_GDN_SPV, &[qkv, gb, state, out, frame], 24, 128, &[(0, batch_m)])
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(QWEN4_GDN_SPV, &[qkv, gb, state, out, frame], 24, 128, &[(0, batch_m)], 32)
+    } else {
+        gpu.new_pipe(QWEN4_GDN_SPV, &[qkv, gb, state, out, frame], 24, 128, &[(0, batch_m)])
+    }
 }
 
 pub fn pipe_q8_m_opt(
@@ -565,13 +569,24 @@ pub fn pipe_q8_m_opt(
     sa: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(
-        crate::inkling::GEMV_Q8_SPV,
-        &[codes, params, q8, sa, out],
-        12,
-        256,
-        &[(0, m), (1, one_row as u32)],
-    )
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            crate::inkling::GEMV_Q8_SPV,
+            &[codes, params, q8, sa, out],
+            12,
+            256,
+            &[(0, m), (1, one_row as u32)],
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            crate::inkling::GEMV_Q8_SPV,
+            &[codes, params, q8, sa, out],
+            12,
+            256,
+            &[(0, m), (1, one_row as u32)],
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -606,11 +621,22 @@ pub fn pipe_q4_qsa_kv(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(
-        QWEN4_QSA_SPV,
-        &[b0, b1, b2, b3, b4, b5, b6, b7],
-        40,
-        256,
-        &[(0, spec_op), (1, batch_m), (2, kv_q8 as u32)],
-    )
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            QWEN4_QSA_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6, b7],
+            40,
+            256,
+            &[(0, spec_op), (1, batch_m), (2, kv_q8 as u32)],
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            QWEN4_QSA_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6, b7],
+            40,
+            256,
+            &[(0, spec_op), (1, batch_m), (2, kv_q8 as u32)],
+        )
+    }
 }
