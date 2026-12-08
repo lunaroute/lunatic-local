@@ -578,8 +578,8 @@ LF_DEV void qsc_gemv_2row_m1_impl(const QscLinearArgs& a) {
                 int blk = b32 >> 3;
                 int ib32 = b32 & 7;
                 int sh = (ib32 & 1) * 4;
-                int64_t qloff = (int64_t)blk * 160 + (ib32 >> 1) * 32;
-                int64_t qhoff = (int64_t)blk * 160 + 128;
+                int64_t qhoff = (int64_t)blk * 160;
+                int64_t qloff = (int64_t)blk * 160 + 32 + (ib32 >> 1) * 32;
                 int64_t poff = (int64_t)blk * 16;
                 auto eval_q5k = [&](const uint8_t* rc, const uint8_t* rp) -> float {
                     float d = qsc_f16_ua(rp);
@@ -614,9 +614,9 @@ LF_DEV void qsc_gemv_2row_m1_impl(const QscLinearArgs& a) {
                 int sc_i0 = half128 * 8 + q4_id * 2;
                 int64_t poff = (int64_t)blk * 18;
                 auto eval_q6k = [&](const uint8_t* rc, const uint8_t* rp) -> float {
-                    float d = qsc_f16_ua(rp) * tsc;
-                    float d0 = d * (float)(int8_t)rp[2 + sc_i0];
-                    float d1 = d * (float)(int8_t)rp[2 + sc_i0 + 1];
+                    float d = qsc_f16_ua(rp + 16) * tsc;
+                    float d0 = d * (float)(int8_t)rp[sc_i0];
+                    float d1 = d * (float)(int8_t)rp[sc_i0 + 1];
                     const uint8_t* qlp = rc + (int64_t)blk * 192 + ql_off;
                     const uint8_t* qhp = rc + (int64_t)blk * 192 + qh_off;
                     uint4 ql0 = __ldg((const uint4*)(qlp + 0));
@@ -913,8 +913,8 @@ LF_DEV void qsc_moe_w2_m1_impl(const QscMoeArgs& a) {
             int ib32 = b32 & 7;
             int sh = (ib32 & 1) * 4;
             const uint8_t* pp = rp + (int64_t)blk * 16;
-            const uint8_t* ql = rc + (int64_t)blk * 160 + (ib32 >> 1) * 32;
-            const uint8_t* qh = rc + (int64_t)blk * 160 + 128;
+            const uint8_t* qh = rc + (int64_t)blk * 160;
+            const uint8_t* ql = rc + (int64_t)blk * 160 + 32 + (ib32 >> 1) * 32;
             float d = qsc_f16_ua(pp);
             float mn = qsc_f16_ua(pp + 2);
             uint8_t sc6, mn6;

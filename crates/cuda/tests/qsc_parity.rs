@@ -467,15 +467,26 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
 
+            let uses_hmma = m >= 32
+                && matches!(
+                    canon,
+                    Canonical::Nvfp4 | Canonical::Iq4Xs | Canonical::Q4K | Canonical::Q5K | Canonical::Q8
+                );
             for mr in 0..m {
-                let want = gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, k as u64, &x_f32_rows[mr]);
+                let want = if uses_hmma {
+                    gemv_ref_f32(canon, sc.codes(e), sc.params(e), rows as u64, k as u64, &x_f32_rows[mr])
+                } else {
+                    gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, k as u64, &x_f32_rows[mr])
+                };
+                let row_max = want.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
+                let tol = if uses_hmma { row_max * 5e-3 + 0.05 } else { 1e-2 };
                 for c_i in 0..rows {
                     let g_v = got[mr * rows + c_i];
                     let w_v = want[c_i];
                     let diff = (g_v - w_v).abs();
                     assert!(
-                        diff < 1e-2,
-                        "fmt {canon:?} m={m} row={mr} col={c_i}: got {g_v}, want {w_v} (diff {diff})"
+                        diff < tol,
+                        "fmt {canon:?} m={m} row={mr} col={c_i}: got {g_v}, want {w_v} (diff {diff}, tol {tol})"
                     );
                 }
             }

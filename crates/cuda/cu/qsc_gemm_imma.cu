@@ -713,8 +713,8 @@ LF_DEV void qsc_gemm_imma_64x128_impl(const QscLinearArgs& a) {
                     int ib32 = b32 & 7;
                     int sh = (ib32 & 1) * 4;
                     const uint8_t* pp = rp + (int64_t)blk * 16;
-                    const uint8_t* ql = rc + (int64_t)blk * 160 + (ib32 >> 1) * 32;
-                    const uint8_t* qh = rc + (int64_t)blk * 160 + 128;
+                    const uint8_t* qh = rc + (int64_t)blk * 160;
+                    const uint8_t* ql = rc + (int64_t)blk * 160 + 32 + (ib32 >> 1) * 32;
                     uint8_t sc6, mn6;
                     qsc_scale_min_k4(ib32, pp + 4, sc6, mn6);
                     s_wd[nr_w][b32_g] = qsc_f16_ua(pp) * (float)sc6 * tsc;
@@ -1474,8 +1474,8 @@ LF_DEV void qsc_dequant16_to_bf16(
         qsc_scale_min_k4(ib32, pp + 4, sc6, mn6);
         float dl = qsc_f16_ua(pp) * (float)sc6 * tsc;
         float ml = qsc_f16_ua(pp + 2) * (float)mn6 * tsc;
-        uint4 v = __ldg((const uint4*)(rc + (int64_t)blk * 160 + (ib32 >> 1) * 32 + hi16 * 16));
-        uint4 h = __ldg((const uint4*)(rc + (int64_t)blk * 160 + 128 + hi16 * 16));
+        uint4 h = __ldg((const uint4*)(rc + (int64_t)blk * 160 + hi16 * 16));
+        uint4 v = __ldg((const uint4*)(rc + (int64_t)blk * 160 + 32 + (ib32 >> 1) * 32 + hi16 * 16));
         qsc_store_u8x16_bf16(
             ((v.x >> sh) & 0x0F0F0F0Fu) | (((h.x >> ib32) & 0x01010101u) << 4),
             ((v.y >> sh) & 0x0F0F0F0Fu) | (((h.y >> ib32) & 0x01010101u) << 4),
