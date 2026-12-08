@@ -109,8 +109,15 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         assert!(max_err < 2e-2, "Q4_MM_IQ4XS err {max_err}");
     }
 
-    // 2. Q4_MOE_Q6K (FMT=4) and Q4_MOE_Q8 (FMT=5) grouped XMX MoE GEMM parity
-    for (name, canon, fmt) in [("Q4_MOE_Q6K", Canonical::Q6K, Q4_MOE_Q6K), ("Q4_MOE_Q8", Canonical::Q8, Q4_MOE_Q8)] {
+    // 2. Q4_MOE_Q6K (FMT=4), Q4_MOE_Q8 (FMT=5), and Q4_MOE_IQ3S (FMT=6) grouped XMX MoE GEMM parity
+    let tab_u32 = kernels::tables_u32();
+    let b_tab_moe = gpu.alloc((tab_u32.len() * 4) as u64).unwrap();
+    gpu.write_buf(&b_tab_moe, bytemuck::cast_slice(&tab_u32)).unwrap();
+    for (name, canon, fmt) in [
+        ("Q4_MOE_Q6K", Canonical::Q6K, Q4_MOE_Q6K),
+        ("Q4_MOE_Q8", Canonical::Q8, Q4_MOE_Q8),
+        ("Q4_MOE_IQ3S", Canonical::Iq3S, Q4_MOE_IQ3S),
+    ] {
         let (n_exp, m, k, n_tok, k_exp) = (4usize, 128usize, 256usize, 6usize, 2usize);
         let (codes, params, w_f32) = repack_canon_rows(canon, n_exp * m, k, fmt as usize + 7);
         let x: Vec<f32> = (0..n_tok * k).map(|i| (((i * 29 + 5) % 61) as f32 - 30.0) * 0.02).collect();
@@ -131,7 +138,7 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         gpu.write_buf(&b_x, bytemuck::cast_slice(&x_f16)).unwrap();
         gpu.write_buf(&b_eids, bytemuck::cast_slice(&exp_ids)).unwrap();
         let p_sort = pipe_q4_pf_op(&gpu, PF_OP_MOE_SORT_TILES, &b_eids, &b_sslots, &b_inv, &b_ttab, &dummy, &dummy).unwrap();
-        let p_mm = pipe_q4_moe_mm(&gpu, 0, fmt, 32, false, &b_c, &b_p, &b_x, &b_sslots, &b_ttab, &dummy, &b_out).unwrap();
+        let p_mm = pipe_q4_moe_mm_ws(&gpu, 0, fmt, 32, false, &b_c, &b_p, &b_x, &b_sslots, &b_ttab, &dummy, &b_out, &b_tab_moe).unwrap();
         let push_sort = q4_op_push(PF_OP_MOE_SORT_TILES, (n_tok * k_exp) as u32, n_exp as u32, 32, 0, 0, 0.0, 0.0);
         let pc_mm = PcQ4MoeMm { m: m as u32, k: k as u32, k_exp: k_exp as u32 };
         gpu.run_items(&[

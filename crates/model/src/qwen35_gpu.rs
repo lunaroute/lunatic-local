@@ -138,6 +138,7 @@ fn misc_fmt(c: Canonical) -> Result<u32> {
         Canonical::Q8 => MISC_Q8_0,
         Canonical::Q6K => MISC_Q6_K,
         Canonical::Q2K => MISC_Q2_K,
+        Canonical::Iq3S => MISC_IQ3_S,
         other => bail!("unsupported Qwen3.5/3.6 expert quant {other:?}"),
     })
 }
@@ -295,10 +296,11 @@ impl ExpsW {
         out: usize,
         apply_rw: u32,
         k_exp: u32,
+        i_tab: usize,
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         let fmt = misc_fmt(self.canon)?;
         let nb = self.k / self.canon.block_elems() as u32;
-        let p = pipe_id_misc_m(
+        let p = pipe_id_misc_m_tab(
             gpu,
             fmt,
             m,
@@ -309,6 +311,7 @@ impl ExpsW {
             &keep[ids_or_dedup],
             &keep[rw],
             &keep[out],
+            &keep[i_tab],
         )?;
         let pc = PcIdMisc {
             n_rows: self.rows,
@@ -751,15 +754,15 @@ impl Qwen35Gpu {
 
                     let ids_idx = if m > 1 { i_exp_dedup } else { i_exp_ids };
                     if let Some(gu) = w_gate_up_exps {
-                        let (pgu, pugu, gxgu, gygu) = gu.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32)?;
+                        let (pgu, pugu, gxgu, gygu) = gu.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32, i_tab)?;
                         steps.push(Q35Step(pgu, pugu, gxgu, gygu, true));
                         let p_esw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_ff_gate], d, d, &keep[i_ff_q8], &keep[i_ff_sa], d)?);
                         steps.push(Q35Step(p_esw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_exp as u32, (n_ff_exp / 32) as u32, 1, 0, 0, 0.0, 0.0), (n_ff_exp as u32).div_ceil(256), m * k_exp as u32, true));
                     } else {
                         let ge = w_gate_exps.as_ref().unwrap();
                         let ue = w_up_exps.as_ref().unwrap();
-                        let (pge, puge, gxge, gyge) = ge.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32)?;
-                        let (pue, puue, gxue, gyue) = ue.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_up, 0, k_exp as u32)?;
+                        let (pge, puge, gxge, gyge) = ge.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32, i_tab)?;
+                        let (pue, puue, gxue, gyue) = ue.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_up, 0, k_exp as u32, i_tab)?;
                         steps.push(Q35Step(pge, puge, gxge, gyge, true));
                         steps.push(Q35Step(pue, puue, gxue, gyue, false));
                         let p_esw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_ff_gate], &keep[i_ff_up], d, &keep[i_ff_q8], &keep[i_ff_sa], d)?);
@@ -770,7 +773,7 @@ impl Qwen35Gpu {
                         let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_gate, i_sh_q8, i_sh_sa, i_sh_down, i_dummy, i_tab)?;
                         steps.push(Q35Step(psd, pusd, gxsd, gysd, false));
                     }
-                    let (pde, pude, gxde, gyde) = w_down_exps.pipe_m(gpu, &keep, pipes, m, i_ff_q8, i_ff_sa, ids_idx, i_exp_rw, i_exp_down, 1, k_exp as u32)?;
+                    let (pde, pude, gxde, gyde) = w_down_exps.pipe_m(gpu, &keep, pipes, m, i_ff_q8, i_ff_sa, ids_idx, i_exp_rw, i_exp_down, 1, k_exp as u32, i_tab)?;
                     steps.push(Q35Step(pde, pude, gxde, gyde, true));
 
                     let sh_gw = shexp.as_ref().map(|s| &keep[s.i_gate_inp]).unwrap_or(d);
@@ -970,8 +973,8 @@ impl Qwen35Gpu {
             None
         };
 
-        // Batched XMX prefill engine (adaptive chunk cap so scratch stays <= ~400 MiB even on 27B dense!)
-        let pf_cap = if e >= 4096 { 512 } else { 1024 };
+        // Batched XMX prefill engine (adaptive chunk cap so every single Vulkan submit stays well under ~3s xe DRM timeout!)
+        let pf_cap = if !is_moe && e >= 4096 { 128 } else { 1024 };
         let prefill = if gpu.coopmat.supported {
             Some(Qwen35Prefill::new(
                 cfg,

@@ -41,6 +41,7 @@ fn moe_fmt(c: Canonical) -> Result<u32> {
         Canonical::Nvfp4 => Q4_MOE_NVFP4,
         Canonical::Q6K => Q4_MOE_Q6K,
         Canonical::Q8 => Q4_MOE_Q8,
+        Canonical::Iq3S => Q4_MOE_IQ3S,
         other => bail!("qwen35moe prefill unsupported expert quant {other:?}"),
     })
 }
@@ -344,8 +345,8 @@ impl Qwen35Prefill {
                     // Grouped MoE XMX CoopMat: either fused gate_up (`MODE=0` -> `PF_OP_SWIGLU_F16(a2=2)`) or split (`MODE=0` + `MODE=1`)!
                     if let Some(gu) = w_gate_up_exps {
                         let fmt_gu = moe_fmt(gu.canon)?;
-                        let p32 = push_pipe(pipes, pipe_q4_moe_mm(gpu, 0, fmt_gu, PF_MOE_BN_SMALL, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2])?);
-                        let p64 = push_pipe(pipes, pipe_q4_moe_mm(gpu, 0, fmt_gu, PF_MOE_BN_LARGE, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2])?);
+                        let p32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_SMALL, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], tab)?);
+                        let p64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_LARGE, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], tab)?);
                         steps.push(PfStep::MoeMm { pi_sm: p32, pi_lg: p64, m: 2 * n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                         let p_sw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_big2], dummy, &bufs[i_med0_f16], dummy, dummy, dummy)?);
                         steps.push(PfStep::OpScaled {
@@ -360,16 +361,16 @@ impl Qwen35Prefill {
                         let ue = w_up_exps.as_ref().unwrap();
                         let fg = moe_fmt(ge.canon)?;
                         let fu = moe_fmt(ue.canon)?;
-                        let pg32 = push_pipe(pipes, pipe_q4_moe_mm(gpu, 0, fg, PF_MOE_BN_SMALL, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2])?);
-                        let pg64 = push_pipe(pipes, pipe_q4_moe_mm(gpu, 0, fg, PF_MOE_BN_LARGE, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2])?);
-                        let pu32 = push_pipe(pipes, pipe_q4_moe_mm(gpu, 1, fu, PF_MOE_BN_SMALL, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16])?);
-                        let pu64 = push_pipe(pipes, pipe_q4_moe_mm(gpu, 1, fu, PF_MOE_BN_LARGE, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16])?);
+                        let pg32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_SMALL, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], tab)?);
+                        let pg64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_LARGE, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], tab)?);
+                        let pu32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_SMALL, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], tab)?);
+                        let pu64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_LARGE, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], tab)?);
                         steps.push(PfStep::MoeMm { pi_sm: pg32, pi_lg: pg64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                         steps.push(PfStep::MoeMm { pi_sm: pu32, pi_lg: pu64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                     }
                     let fd = moe_fmt(w_down_exps.canon)?;
-                    let pd32 = push_pipe(pipes, pipe_q4_moe_mm(gpu, 2, fd, PF_MOE_BN_SMALL, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0])?);
-                    let pd64 = push_pipe(pipes, pipe_q4_moe_mm(gpu, 2, fd, PF_MOE_BN_LARGE, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0])?);
+                    let pd32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_SMALL, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], tab)?);
+                    let pd64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_LARGE, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], tab)?);
                     steps.push(PfStep::MoeMm { pi_sm: pd32, pi_lg: pd64, m: e as u32, k: n_ff_exp as u32, k_exp: k_exp as u32, bar: true });
 
                     // Combine routed MoE + sigmoid-gated shared expert directly onto `h_buf` (hc=1)!

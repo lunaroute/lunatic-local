@@ -27,6 +27,7 @@ layout(binding = 3) readonly buffer S  { float s[]; } asc;
 layout(binding = 4) readonly buffer Id { uint ids[]; } idb;
 layout(binding = 5) readonly buffer Rw { float rw[]; } rwb;
 layout(binding = 6) writeonly buffer O { float outv[]; } o;
+layout(binding = 7) readonly buffer Tb { uint tab[]; };
 
 layout(push_constant) uniform PC {
     uint n_rows;         // rows per expert
@@ -512,7 +513,7 @@ void main() {
                 #undef Q6K_FIN
             }
         }
-    } else {
+    } else if (FMT == 7u) {
         // FMT == 7u: Q2_K (64B codes + 20B params per 256-elem block)
         uint ib = lane & 7u;
         uint lb = lane >> 3u;
@@ -551,6 +552,56 @@ void main() {
                 #define Q2K_FIN(K) acc##K += asc.s[so##K + sb_idx] * ((dl0 * float(da##K) - ml0 * float(ha##K)) + (dl1 * float(db##K) - ml1 * float(hb##K)));
                 FOR_SLOTS(Q2K_FIN)
                 #undef Q2K_FIN
+            }
+        }
+    } else {
+        // FMT == 8u: IQ3_S (64B codes + 46B params per 256-elem block; grid table in tab[3976..4488])
+        uint ib = lane & 7u;
+        uint lb = lane >> 3u;
+        uint cbase = total_row * pc.n_blocks * 64u;
+        uint pbase = total_row * pc.n_blocks * 46u;
+        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+            uint blk = base + lb;
+            if (blk < pc.n_blocks) {
+                uint cb = cbase + blk * 64u;
+                uint pb = pbase + blk * 46u;
+                float d = h16_p(pb);
+                uint hi = ib >> 1u;
+                uint hf = ib & 1u;
+                uint sc_b = p8(pb + 42u + hi);
+                float db = d * float(1 + 2 * int((hf == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u)));
+                uint qhb = p8(pb + 2u + ib);
+                uint sb_idx = blk * 8u + ib;
+                uint a_rel = sb_idx * 8u;
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+                for (uint l = 0u; l < 4u; ++l) {
+                    uint cw = c.codes[(cb + ib * 8u + l * 2u) >> 2u];
+                    uint b_pair = ((l & 1u) == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
+                    uint i1 = (b_pair & 0xFFu) | ((qhb << (8u - 2u * l)) & 0x100u);
+                    uint i2 = (b_pair >> 8u)   | ((qhb << (7u - 2u * l)) & 0x100u);
+                    uint signs = p8(pb + 10u + ib * 4u + l);
+                    uint g1 = tab[3976u + i1];
+                    uint g2 = tab[3976u + i2];
+                    uint sm1 = ((signs & 1u) != 0u ? 0x000000FFu : 0u) | ((signs & 2u) != 0u ? 0x0000FF00u : 0u)
+                             | ((signs & 4u) != 0u ? 0x00FF0000u : 0u) | ((signs & 8u) != 0u ? 0xFF000000u : 0u);
+                    uint am1 = ((signs & 1u) != 0u ? 0x00000001u : 0u) | ((signs & 2u) != 0u ? 0x00000100u : 0u)
+                             | ((signs & 4u) != 0u ? 0x00010000u : 0u) | ((signs & 8u) != 0u ? 0x01000000u : 0u);
+                    uint sm2 = ((signs & 16u) != 0u ? 0x000000FFu : 0u) | ((signs & 32u) != 0u ? 0x0000FF00u : 0u)
+                             | ((signs & 64u) != 0u ? 0x00FF0000u : 0u) | ((signs & 128u) != 0u ? 0xFF000000u : 0u);
+                    uint am2 = ((signs & 16u) != 0u ? 0x00000001u : 0u) | ((signs & 32u) != 0u ? 0x00000100u : 0u)
+                             | ((signs & 64u) != 0u ? 0x00010000u : 0u) | ((signs & 128u) != 0u ? 0x01000000u : 0u);
+                    int w1 = int((g1 ^ sm1) + am1);
+                    int w2 = int((g2 ^ sm2) + am2);
+                    #define IQ3S_STEP(K) { \
+                        d##K += dotPacked4x8EXT(w1, act.a[ao##K + a_rel + l * 2u]); \
+                        d##K += dotPacked4x8EXT(w2, act.a[ao##K + a_rel + l * 2u + 1u]); \
+                    }
+                    FOR_SLOTS(IQ3S_STEP)
+                    #undef IQ3S_STEP
+                }
+                #define IQ3S_FIN(K) acc##K += asc.s[so##K + sb_idx] * db * float(d##K);
+                FOR_SLOTS(IQ3S_FIN)
+                #undef IQ3S_FIN
             }
         }
     }
