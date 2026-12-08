@@ -23,7 +23,6 @@ path = "src/bin/perf_inkling.rs"
 [[bin]]
 name = "perf_qwen4"
 path = "src/bin/perf_qwen4.rs"
-required-features = ["vulkan"]
 
 [[bin]]
 name = "perf_flint"

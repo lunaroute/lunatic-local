@@ -176,37 +176,54 @@ impl Engine {
             if prefer_cuda {
                 let g = gguf::Gguf::open(model)?;
                 let arch = g.meta.get_str("general.architecture").unwrap_or("");
-                if matches!(arch, "inkling2_loop" | "inkling2") || !cfg!(feature = "vulkan") || tp_size > 1 {
+                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
+                    let is_qwen4 = arch == "qwen4exp";
                     drop(g);
                     let ctx_usize = ctx as usize;
-                    let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
-                    let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 2048 });
-                    let slots = std::env::var("LUNATIC_SLOTS")
-                        .ok()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(1);
-                    let mut opts = cuda::CudaOpts::fast(n_draft > 0 && draft_path.is_some());
-                    if bf16 {
-                        opts.disable_fp8_weights();
-                    }
-                    if kv_bf16 {
-                        opts.kv_fp8 = false;
-                        opts.fp8_prefill_attn_auto = false;
-                    }
-                    let runner = cuda::CudaEngine::open_auto(
-                        model,
-                        draft_path,
-                        ctx_usize,
-                        eff_chunk,
-                        opts,
-                        slots,
-                        tp_size,
-                        devices_spec,
-                    )?;
+                    let runner = if is_qwen4 {
+                        let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
+                        let eff_chunk = chunk.unwrap_or(cuda::qwen4::QWEN4_DEFAULT_CHUNK);
+                        cuda::CudaEngine::open_qwen4(
+                            model,
+                            ctx_usize,
+                            eff_chunk,
+                            eff_nd,
+                            None,
+                            cuda::PleModePref::from_env(),
+                            tp_size,
+                            devices_spec,
+                        )?
+                    } else {
+                        let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
+                        let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 2048 });
+                        let slots = std::env::var("LUNATIC_SLOTS")
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1);
+                        let mut opts = cuda::CudaOpts::fast(n_draft > 0 && draft_path.is_some());
+                        if bf16 {
+                            opts.disable_fp8_weights();
+                        }
+                        if kv_bf16 {
+                            opts.kv_fp8 = false;
+                            opts.fp8_prefill_attn_auto = false;
+                        }
+                        cuda::CudaEngine::open_auto(
+                            model,
+                            draft_path,
+                            ctx_usize,
+                            eff_chunk,
+                            opts,
+                            slots,
+                            tp_size,
+                            devices_spec,
+                        )?
+                    };
                     let mut extra_stops = Vec::new();
-                    if let Ok(v) = tok.encode("<|end_message|>") {
+                    let stop_tok = if is_qwen4 { "<|im_end|>" } else { "<|end_message|>" };
+                    if let Ok(v) = tok.encode(stop_tok) {
                         if v.len() == 1 {
                             extra_stops.push(v[0]);
                         }
@@ -305,12 +322,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { .. } => "vulkan".into(),
             #[cfg(feature = "cuda")]
-            Backend::Cuda(r) => format!(
-                "cuda {}, {}, kv={}",
-                r.device_summary(),
-                if r.has_mtp() { "dspark bs=8" } else { "plain m=1" },
-                if r.kv_fp8() { "fp8" } else { "bf16" }
-            ),
+            Backend::Cuda(r) => r.backend_summary(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -348,7 +360,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Inkling(_, _)),
             #[cfg(feature = "cuda")]
-            Backend::Cuda(_) => true,
+            Backend::Cuda(r) => r.is_inkling(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -393,7 +405,7 @@ impl Engine {
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
-            Backend::Cuda(_) => Ok(0),
+            Backend::Cuda(r) => r.prime_prefix(prefix),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -497,7 +509,6 @@ impl Engine {
                 }
                 #[cfg(feature = "cuda")]
                 Backend::Cuda(runner) => {
-                    runner.reset()?;
                     let cuda_sc = sample.map(|(sc, seed)| {
                         (
                             cuda::CudaSampleCfg {
@@ -510,7 +521,7 @@ impl Engine {
                         )
                     });
                     let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
-                    let _ = runner.generate_stream(ids, max_new, sc_ref, &mut s)?;
+                    let _ = runner.chat_stream(ids, max_new, sc_ref, &mut s)?;
                 }
                 #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
                 _ => unreachable!(),

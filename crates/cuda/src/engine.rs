@@ -1,7 +1,9 @@
 //! Unified multi-GPU (`TP=1` & PCIe `TP=2`) CUDA engine coordinator supporting both
-//! HuggingFace safetensors directories and `.gguf` + `.qsc` sidecar checkpoints.
+//! HuggingFace safetensors directories (`Inkling-2-Mini`) and `.gguf` + `.qsc` sidecar checkpoints
+//! (`Inkling-2-Mini`, `Qwen4-35B-A3B`).
 
-use crate::runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
+use crate::qwen4::{PleModePref, Qwen4Cuda, QWEN4_DEFAULT_CHUNK};
+use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 use crate::runtime::{Context, Device, Sm};
 use crate::tp::{resolve_tp_devices, Tp2Comm, TpTransportMode};
 use anyhow::{bail, Context as _, Result};
@@ -180,9 +182,229 @@ impl Drop for Tp2Inkling {
     }
 }
 
+// ======================= Qwen4 TP=2 Lockstep Coordinator =======================
+
+enum Q4Rank1Cmd {
+    Reset,
+    Prefill {
+        ids: Vec<u32>,
+        with_mtp: bool,
+    },
+    StepM1 {
+        tok: u32,
+        pos: usize,
+    },
+    StepLogits {
+        tok: u32,
+        pos: usize,
+    },
+    EvalLogits {
+        ids: Vec<u32>,
+    },
+    PrimePrefix {
+        prefix: Vec<u32>,
+    },
+    RestorePrefixOrReset {
+        prompt: Vec<u32>,
+        need_mtp: bool,
+    },
+    SavePrefixCkpt {
+        with_mtp: bool,
+    },
+    ReadLocalLogits,
+    GenerateGreedy {
+        ids: Vec<u32>,
+        max_new: usize,
+        gate: Arc<TpSinkGate>,
+    },
+    GenerateMtp {
+        ids: Vec<u32>,
+        max_new: usize,
+        n_draft: usize,
+        gate: Arc<TpSinkGate>,
+    },
+    VramUsed,
+    Shutdown,
+}
+
+enum Q4Rank1Ack {
+    Ok,
+    Vram(usize),
+    Logits(Vec<f32>),
+    Err(String),
+}
+
+pub struct Tp2Qwen4 {
+    rank0: Qwen4Cuda,
+    cmd_tx: mpsc::SyncSender<Q4Rank1Cmd>,
+    ack_rx: mpsc::Receiver<Q4Rank1Ack>,
+    worker: Option<JoinHandle<()>>,
+    comm: Arc<Tp2Comm>,
+    dev_names: [String; 2],
+    n_draft: usize,
+}
+
+impl Tp2Qwen4 {
+    fn spawn(rank0: Qwen4Cuda, mut rank1: Qwen4Cuda, comm: Arc<Tp2Comm>, n_draft: usize) -> Self {
+        let dev_names = [rank0.device_name(), rank1.device_name()];
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Q4Rank1Cmd>(2);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<Q4Rank1Ack>(2);
+        let worker = std::thread::Builder::new()
+            .name("lunatic-q4-tp-rank1".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    let res: Result<Q4Rank1Ack> = match cmd {
+                        Q4Rank1Cmd::Shutdown => break,
+                        Q4Rank1Cmd::Reset => rank1.reset().map(|()| Q4Rank1Ack::Ok),
+                        Q4Rank1Cmd::Prefill { ids, with_mtp } => {
+                            rank1.prefill(&ids, with_mtp).map(|_| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::StepM1 { tok, pos } => {
+                            rank1.step_m1(tok, pos).map(|_| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::StepLogits { tok, pos } => {
+                            rank1.step_logits(tok, pos).map(|(_, l)| Q4Rank1Ack::Logits(l))
+                        }
+                        Q4Rank1Cmd::EvalLogits { ids } => {
+                            rank1.eval_local_logits(&ids).map(|(l, _)| Q4Rank1Ack::Logits(l))
+                        }
+                        Q4Rank1Cmd::PrimePrefix { prefix } => {
+                            rank1.prime_prefix(&prefix).map(|_| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::RestorePrefixOrReset { prompt, need_mtp } => {
+                            rank1.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::SavePrefixCkpt { with_mtp } => {
+                            rank1.save_prefix_ckpt(with_mtp).map(|()| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::ReadLocalLogits => {
+                            rank1.read_local_logits().map(Q4Rank1Ack::Logits)
+                        }
+                        Q4Rank1Cmd::GenerateGreedy { ids, max_new, gate } => {
+                            let mut seq = 0u64;
+                            rank1
+                                .generate_stream(&ids, max_new, None, &mut |_t| {
+                                    seq += 1;
+                                    gate.wait(seq)
+                                })
+                                .map(|_| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::GenerateMtp { ids, max_new, n_draft, gate } => {
+                            let mut seq = 0u64;
+                            rank1
+                                .generate_stream_mtp(&ids, max_new, n_draft, &mut |_t| {
+                                    seq += 1;
+                                    gate.wait(seq)
+                                })
+                                .map(|_| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::VramUsed => Ok(Q4Rank1Ack::Vram(rank1.vram_used_bytes())),
+                    };
+                    let msg = match res {
+                        Ok(a) => a,
+                        Err(e) => Q4Rank1Ack::Err(format!("{e:#}")),
+                    };
+                    if ack_tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn Qwen4 TP rank1 thread");
+
+        Self {
+            rank0,
+            cmd_tx,
+            ack_rx,
+            worker: Some(worker),
+            comm,
+            dev_names,
+            n_draft,
+        }
+    }
+
+    fn wait_ok(&self) -> Result<()> {
+        match self.ack_rx.recv().context("Qwen4 TP rank 1 disconnected")? {
+            Q4Rank1Ack::Ok | Q4Rank1Ack::Vram(_) | Q4Rank1Ack::Logits(_) => Ok(()),
+            Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank 1 error: {e}"),
+        }
+    }
+
+    fn wait_logits(&self) -> Result<Vec<f32>> {
+        match self.ack_rx.recv().context("Qwen4 TP rank 1 disconnected")? {
+            Q4Rank1Ack::Logits(v) => Ok(v),
+            Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank 1 error: {e}"),
+            _ => bail!("unexpected Qwen4 TP rank 1 ack (expected logits)"),
+        }
+    }
+
+    fn read_full_logits(&self) -> Result<Vec<f32>> {
+        self.cmd_tx.send(Q4Rank1Cmd::ReadLocalLogits)?;
+        let mut l0 = self.rank0.read_local_logits()?;
+        let l1 = self.wait_logits()?;
+        l0.extend_from_slice(&l1);
+        Ok(l0)
+    }
+
+    fn generate_sampled(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        cfg: &CudaSampleCfg,
+        mut rng: u64,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        self.cmd_tx.send(Q4Rank1Cmd::Prefill {
+            ids: prompt.to_vec(),
+            with_mtp: false,
+        })?;
+        let r0 = self.rank0.prefill(prompt, false);
+        self.wait_ok()?;
+        let _ = r0?;
+        let logits0 = self.read_full_logits()?;
+        let mut next_tok = sample_host_logits(&logits0, cfg, &mut rng);
+        self.cmd_tx.send(Q4Rank1Cmd::SavePrefixCkpt { with_mtp: false })?;
+        let _ = self.rank0.save_prefix_ckpt(false);
+        let _ = self.wait_ok();
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        let mut pos = self.rank0.pos();
+        for i in 0..max_new {
+            if !sink(next_tok) || i + 1 >= max_new || pos >= self.rank0.ctx_cap {
+                break;
+            }
+            let tv = std::time::Instant::now();
+            self.cmd_tx.send(Q4Rank1Cmd::StepLogits { tok: next_tok, pos })?;
+            let (_, mut l0) = self.rank0.step_logits(next_tok, pos)?;
+            let l1 = self.wait_logits()?;
+            l0.extend_from_slice(&l1);
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            next_tok = sample_host_logits(&l0, cfg, &mut rng);
+            pos += 1;
+        }
+        self.cmd_tx.send(Q4Rank1Cmd::SavePrefixCkpt { with_mtp: false })?;
+        let _ = self.rank0.save_prefix_ckpt(false);
+        let _ = self.wait_ok();
+        Ok(stats)
+    }
+}
+
+impl Drop for Tp2Qwen4 {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(Q4Rank1Cmd::Shutdown);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub enum CudaEngine {
     InklingTp1(InklingCuda),
     InklingTp2(Box<Tp2Inkling>),
+    Qwen4Tp1 { runner: Box<Qwen4Cuda>, n_draft: usize },
+    Qwen4Tp2(Box<Tp2Qwen4>),
 }
 
 impl CudaEngine {
@@ -208,7 +430,6 @@ impl CudaEngine {
                         model_path, ctx_len, chunk, opts, n_slots,
                     )?));
                 }
-                // Bind explicit `--devices K` (`TP=1`) by opening directly on `d0`
                 let _ = Context::primary(&d0)?;
                 return Ok(Self::InklingTp1(InklingCuda::open_on_device_with_slots(
                     model_path, d0, ctx_len, chunk, opts, n_slots,
@@ -222,14 +443,22 @@ impl CudaEngine {
         // GGUF + `.qsc` checkpoint path
         let g = gguf::Gguf::open(model_path)?;
         let arch = g.meta.get_str("general.architecture").unwrap_or("");
-        if arch != "inkling2_loop" && arch != "inkling2" {
-            bail!(
-                "GGUF architecture {arch:?} CUDA runner is scheduled for Milestone 2/3 (currently supported on CUDA: inkling2_loop / inkling2)"
-            );
-        }
         let sc_path = model_path.with_extension("qsc");
         let sc = sidecar::Sidecar::open(&sc_path)
             .with_context(|| format!("open sidecar {}", sc_path.display()))?;
+
+        if arch == "qwen4exp" {
+            let n_draft = if opts.load_mtp { 1 } else { 0 };
+            let ple_pref = PleModePref::from_env();
+            let eff_chunk = chunk.clamp(16, QWEN4_DEFAULT_CHUNK.max(512));
+            return Self::open_qwen4_from_loaded(&g, &sc, ctx_len, eff_chunk, n_draft, None, ple_pref, tp_size, devices_spec);
+        }
+
+        if arch != "inkling2_loop" && arch != "inkling2" {
+            bail!(
+                "GGUF architecture {arch:?} CUDA runner is scheduled for Milestone 3/4 (currently supported on CUDA: inkling2_loop, inkling2, qwen4exp)"
+            );
+        }
         let dspark_g = match draft_path.filter(|_| opts.load_mtp) {
             Some(dp) => Some(gguf::Gguf::open(dp)?),
             None => None,
@@ -257,6 +486,54 @@ impl CudaEngine {
             n_slots,
         )?;
         Ok(Self::InklingTp2(Box::new(Tp2Inkling::spawn(r0, r1, comm))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen4(
+        model_path: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let g = gguf::Gguf::open(model_path)?;
+        let sc_path = model_path.with_extension("qsc");
+        let sc = sidecar::Sidecar::open(&sc_path)
+            .with_context(|| format!("open sidecar {}", sc_path.display()))?;
+        Self::open_qwen4_from_loaded(&g, &sc, ctx_len, chunk, n_draft, ple_path, ple_pref, tp_size, devices_spec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen4_from_loaded(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let devs = resolve_tp_devices(tp_size, devices_spec)?;
+        let load_mtp = n_draft > 0;
+        let batch_m = if load_mtp { (n_draft + 1).min(4) } else { 1 };
+        if tp_size == 1 {
+            let runner = Qwen4Cuda::open_on_device(
+                devs[0], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
+            )?;
+            return Ok(Self::Qwen4Tp1 {
+                runner: Box::new(runner),
+                n_draft,
+            });
+        }
+        let (r0, r1, comm) = Qwen4Cuda::open_tp2(
+            [devs[0], devs[1]], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
+        )?;
+        Ok(Self::Qwen4Tp2(Box::new(Tp2Qwen4::spawn(r0, r1, comm, n_draft))))
     }
 
     /// Construct a `TP=2` engine across two contexts on the SAME single GPU (for CI / single-GPU parity testing!).
@@ -288,27 +565,86 @@ impl CudaEngine {
         Ok(Self::InklingTp2(Box::new(Tp2Inkling::spawn(r0, r1, comm))))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen4_tp2_simulated_on_single_gpu(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        dev: Device,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+    ) -> Result<Self> {
+        let load_mtp = n_draft > 0;
+        let batch_m = if load_mtp { (n_draft + 1).min(4) } else { 1 };
+        let (r0, r1, comm) =
+            Qwen4Cuda::open_tp2([dev, dev], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp)?;
+        Ok(Self::Qwen4Tp2(Box::new(Tp2Qwen4::spawn(r0, r1, comm, n_draft))))
+    }
+
+    pub fn is_inkling(&self) -> bool {
+        matches!(self, Self::InklingTp1(_) | Self::InklingTp2(_))
+    }
+
+    pub fn is_qwen4(&self) -> bool {
+        matches!(self, Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_))
+    }
+
     pub fn tp_size(&self) -> usize {
         match self {
-            Self::InklingTp1(_) => 1,
-            Self::InklingTp2(_) => 2,
+            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } => 1,
+            Self::InklingTp2(_) | Self::Qwen4Tp2(_) => 2,
         }
     }
 
     pub fn transport_mode(&self) -> Option<TpTransportMode> {
         match self {
-            Self::InklingTp1(_) => None,
+            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } => None,
             Self::InklingTp2(tp) => Some(tp.comm.mode),
+            Self::Qwen4Tp2(tp) => Some(tp.comm.mode),
         }
     }
 
     pub fn device_summary(&self) -> String {
         match self {
             Self::InklingTp1(r) => format!("TP=1 ({})", r.device_name()),
-            Self::InklingTp2(tp) => format!(
-                "TP=2 ({} + {}, {:?})",
-                tp.dev_names[0], tp.dev_names[1], tp.comm.mode
+            Self::InklingTp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
+            Self::Qwen4Tp1 { runner, .. } => format!("TP=1 ({})", runner.device_name()),
+            Self::Qwen4Tp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
+        }
+    }
+
+    pub fn backend_summary(&self) -> String {
+        match self {
+            Self::InklingTp1(_) | Self::InklingTp2(_) => format!(
+                "cuda {}, {}, kv={}",
+                self.device_summary(),
+                if self.has_mtp() { "dspark bs=8" } else { "plain m=1" },
+                if self.kv_fp8() { "fp8" } else { "bf16" }
             ),
+            Self::Qwen4Tp1 { runner, n_draft } => format!(
+                "cuda {}, qwen4exp {}, ple={}, kv={}",
+                self.device_summary(),
+                if runner.has_mtp && *n_draft > 0 { format!("mtp n_draft={n_draft}") } else { "plain m=1".into() },
+                runner.ple_mode_label(),
+                if runner.kv_q8 { "q8_0" } else { "f16" }
+            ),
+            Self::Qwen4Tp2(tp) => format!(
+                "cuda {}, qwen4exp {}, ple={}, kv={}",
+                self.device_summary(),
+                if tp.rank0.has_mtp && tp.n_draft > 0 { format!("mtp n_draft={}", tp.n_draft) } else { "plain m=1".into() },
+                tp.rank0.ple_mode_label(),
+                if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
+            ),
+        }
+    }
+
+    pub fn ple_mode_label(&self) -> &'static str {
+        match self {
+            Self::Qwen4Tp1 { runner, .. } => runner.ple_mode_label(),
+            Self::Qwen4Tp2(tp) => tp.rank0.ple_mode_label(),
+            _ => "None",
         }
     }
 
@@ -316,6 +652,8 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.sm(),
             Self::InklingTp2(tp) => tp.rank0.sm(),
+            Self::Qwen4Tp1 { runner, .. } => runner.sm,
+            Self::Qwen4Tp2(tp) => tp.rank0.sm,
         }
     }
 
@@ -323,6 +661,8 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.opts(),
             Self::InklingTp2(tp) => tp.rank0.opts(),
+            Self::Qwen4Tp1 { runner, .. } => CudaOpts::fast(runner.has_mtp),
+            Self::Qwen4Tp2(tp) => CudaOpts::fast(tp.rank0.has_mtp),
         }
     }
 
@@ -330,6 +670,8 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.chunk,
             Self::InklingTp2(tp) => tp.rank0.chunk,
+            Self::Qwen4Tp1 { runner, .. } => runner.chunk,
+            Self::Qwen4Tp2(tp) => tp.rank0.chunk,
         }
     }
 
@@ -337,6 +679,8 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.pos(),
             Self::InklingTp2(tp) => tp.rank0.pos(),
+            Self::Qwen4Tp1 { runner, .. } => runner.pos(),
+            Self::Qwen4Tp2(tp) => tp.rank0.pos(),
         }
     }
 
@@ -351,6 +695,8 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.has_mtp(),
             Self::InklingTp2(tp) => tp.rank0.has_mtp(),
+            Self::Qwen4Tp1 { runner, n_draft } => runner.has_mtp && *n_draft > 0,
+            Self::Qwen4Tp2(tp) => tp.rank0.has_mtp && tp.n_draft > 0,
         }
     }
 
@@ -358,6 +704,8 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.kv_fp8(),
             Self::InklingTp2(tp) => tp.rank0.kv_fp8(),
+            Self::Qwen4Tp1 { runner, .. } => runner.kv_q8,
+            Self::Qwen4Tp2(tp) => tp.rank0.kv_q8,
         }
     }
 
@@ -365,6 +713,7 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.num_slots(),
             Self::InklingTp2(tp) => tp.rank0.num_slots(),
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => 1,
         }
     }
 
@@ -372,6 +721,8 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.slot_ctx_cap(),
             Self::InklingTp2(tp) => tp.rank0.slot_ctx_cap(),
+            Self::Qwen4Tp1 { runner, .. } => runner.ctx_cap,
+            Self::Qwen4Tp2(tp) => tp.rank0.ctx_cap,
         }
     }
 
@@ -388,6 +739,17 @@ impl CudaEngine {
                 };
                 Ok(vec![v0, v1])
             }
+            Self::Qwen4Tp1 { runner, .. } => Ok(vec![runner.vram_used_bytes()]),
+            Self::Qwen4Tp2(tp) => {
+                tp.cmd_tx.send(Q4Rank1Cmd::VramUsed)?;
+                let v0 = tp.rank0.vram_used_bytes();
+                let v1 = match tp.ack_rx.recv()? {
+                    Q4Rank1Ack::Vram(v) => v,
+                    Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank 1 error: {e}"),
+                    _ => 0,
+                };
+                Ok(vec![v0, v1])
+            }
         }
     }
 
@@ -400,6 +762,47 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r0.and(r1)
             }
+            Self::Qwen4Tp1 { runner, .. } => runner.reset(),
+            Self::Qwen4Tp2(tp) => {
+                tp.cmd_tx.send(Q4Rank1Cmd::Reset)?;
+                let r0 = tp.rank0.reset();
+                let r1 = tp.wait_ok();
+                r0.and(r1)
+            }
+        }
+    }
+
+    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        match self {
+            Self::InklingTp1(_) | Self::InklingTp2(_) => Ok(0),
+            Self::Qwen4Tp1 { runner, .. } => runner.prime_prefix(prefix),
+            Self::Qwen4Tp2(tp) => {
+                tp.cmd_tx.send(Q4Rank1Cmd::PrimePrefix { prefix: prefix.to_vec() })?;
+                let r0 = tp.rank0.prime_prefix(prefix);
+                let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
+        }
+    }
+
+    pub fn restore_prefix_or_reset(&mut self, prompt: &[u32], need_mtp: bool) -> Result<usize> {
+        match self {
+            Self::InklingTp1(_) | Self::InklingTp2(_) => {
+                self.reset()?;
+                Ok(0)
+            }
+            Self::Qwen4Tp1 { runner, .. } => runner.restore_prefix_or_reset(prompt, need_mtp),
+            Self::Qwen4Tp2(tp) => {
+                tp.cmd_tx.send(Q4Rank1Cmd::RestorePrefixOrReset {
+                    prompt: prompt.to_vec(),
+                    need_mtp,
+                })?;
+                let r0 = tp.rank0.restore_prefix_or_reset(prompt, need_mtp);
+                let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
         }
     }
 
@@ -410,6 +813,17 @@ impl CudaEngine {
                 tp.cmd_tx.send(Rank1Cmd::Prefill {
                     ids: ids.to_vec(),
                     capture_taps,
+                })?;
+                let r0 = tp.rank0.prefill(ids, capture_taps);
+                let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
+            Self::Qwen4Tp1 { runner, .. } => runner.prefill(ids, capture_taps),
+            Self::Qwen4Tp2(tp) => {
+                tp.cmd_tx.send(Q4Rank1Cmd::Prefill {
+                    ids: ids.to_vec(),
+                    with_mtp: capture_taps,
                 })?;
                 let r0 = tp.rank0.prefill(ids, capture_taps);
                 let r1 = tp.wait_ok();
@@ -429,6 +843,14 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Qwen4Tp1 { runner, .. } => runner.step_logits(tok, pos),
+            Self::Qwen4Tp2(tp) => {
+                tp.cmd_tx.send(Q4Rank1Cmd::StepLogits { tok, pos })?;
+                let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
+                let l1 = tp.wait_logits()?;
+                l0.extend_from_slice(&l1);
+                Ok((arg, l0))
+            }
         }
     }
 
@@ -436,6 +858,7 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.debug_read_captured_taps(row),
             Self::InklingTp2(tp) => tp.rank0.debug_read_captured_taps(row),
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => Ok(Vec::new()),
         }
     }
 
@@ -444,6 +867,14 @@ impl CudaEngine {
             Self::InklingTp1(r) => r.step_m1(tok, pos),
             Self::InklingTp2(tp) => {
                 tp.cmd_tx.send(Rank1Cmd::StepM1 { tok, pos })?;
+                let r0 = tp.rank0.step_m1(tok, pos);
+                let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
+            Self::Qwen4Tp1 { runner, .. } => runner.step_m1(tok, pos),
+            Self::Qwen4Tp2(tp) => {
+                tp.cmd_tx.send(Q4Rank1Cmd::StepM1 { tok, pos })?;
                 let r0 = tp.rank0.step_m1(tok, pos);
                 let r1 = tp.wait_ok();
                 r1?;
@@ -461,6 +892,38 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r1?;
                 r0
+            }
+            Self::Qwen4Tp1 { runner, .. } => runner.eval_local_logits(ids),
+            Self::Qwen4Tp2(tp) => {
+                tp.cmd_tx.send(Q4Rank1Cmd::EvalLogits { ids: ids.to_vec() })?;
+                let (mut l0, hit) = tp.rank0.eval_local_logits(ids)?;
+                let l1 = tp.wait_logits()?;
+                l0.extend_from_slice(&l1);
+                Ok((l0, hit))
+            }
+        }
+    }
+
+    /// High-level chat entry point: resets Inkling (preserving pinned-host PrefixCache) or restores
+    /// Qwen4's GPU recurrent PrefixSlot, then streams generation (using MTP when greedy + enabled).
+    pub fn chat_stream(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        match self {
+            Self::InklingTp1(_) | Self::InklingTp2(_) => {
+                self.reset()?;
+                self.generate_stream(ids, max_new, sample, sink)
+            }
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => {
+                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let use_mtp = greedy && self.has_mtp();
+                let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
+                let suffix = &ids[hit..];
+                self.generate_stream(suffix, max_new, sample, sink)
             }
         }
     }
@@ -493,6 +956,109 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Qwen4Tp1 { runner, n_draft } => {
+                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let mut out = Vec::with_capacity(max_new.min(256));
+                let mut wrapped = |t: u32| -> bool {
+                    out.push(t);
+                    sink(t)
+                };
+                let stats = if greedy && runner.has_mtp && *n_draft > 0 {
+                    runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
+                } else {
+                    runner.generate_stream(ids, max_new, sample, &mut wrapped)?
+                };
+                Ok((out, stats))
+            }
+            Self::Qwen4Tp2(tp) => {
+                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let mut out = Vec::with_capacity(max_new.min(256));
+                if !greedy {
+                    let (cfg, seed) = sample.unwrap();
+                    let stats = tp.generate_sampled(ids, max_new, cfg, seed, &mut |t| {
+                        out.push(t);
+                        sink(t)
+                    })?;
+                    return Ok((out, stats));
+                }
+                let gate = Arc::new(TpSinkGate::new());
+                let use_mtp = tp.rank0.has_mtp && tp.n_draft > 0;
+                if use_mtp {
+                    tp.cmd_tx.send(Q4Rank1Cmd::GenerateMtp {
+                        ids: ids.to_vec(),
+                        max_new,
+                        n_draft: tp.n_draft,
+                        gate: Arc::clone(&gate),
+                    })?;
+                    let mut seq = 0u64;
+                    let r0 = tp.rank0.generate_stream_mtp(ids, max_new, tp.n_draft, &mut |t| {
+                        out.push(t);
+                        let ok = sink(t);
+                        seq += 1;
+                        gate.publish(seq, ok);
+                        ok
+                    });
+                    let r1 = tp.wait_ok();
+                    r1?;
+                    Ok((out, r0?))
+                } else {
+                    tp.cmd_tx.send(Q4Rank1Cmd::GenerateGreedy {
+                        ids: ids.to_vec(),
+                        max_new,
+                        gate: Arc::clone(&gate),
+                    })?;
+                    let mut seq = 0u64;
+                    let r0 = tp.rank0.generate_stream(ids, max_new, None, &mut |t| {
+                        out.push(t);
+                        let ok = sink(t);
+                        seq += 1;
+                        gate.publish(seq, ok);
+                        ok
+                    });
+                    let r1 = tp.wait_ok();
+                    r1?;
+                    Ok((out, r0?))
+                }
+            }
+        }
+    }
+
+    pub fn generate_stream_plain_qwen4(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        match self {
+            Self::Qwen4Tp1 { runner, .. } => {
+                let mut out = Vec::with_capacity(max_new.min(256));
+                let stats = runner.generate_stream(ids, max_new, None, &mut |t| {
+                    out.push(t);
+                    sink(t)
+                })?;
+                Ok((out, stats))
+            }
+            Self::Qwen4Tp2(tp) => {
+                let gate = Arc::new(TpSinkGate::new());
+                tp.cmd_tx.send(Q4Rank1Cmd::GenerateGreedy {
+                    ids: ids.to_vec(),
+                    max_new,
+                    gate: Arc::clone(&gate),
+                })?;
+                let mut out = Vec::with_capacity(max_new.min(256));
+                let mut seq = 0u64;
+                let r0 = tp.rank0.generate_stream(ids, max_new, None, &mut |t| {
+                    out.push(t);
+                    let ok = sink(t);
+                    seq += 1;
+                    gate.publish(seq, ok);
+                    ok
+                });
+                let r1 = tp.wait_ok();
+                r1?;
+                Ok((out, r0?))
+            }
+            _ => self.generate_stream(ids, max_new, None, sink),
         }
     }
 
@@ -505,6 +1071,7 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r0.and(r1)
             }
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => self.reset(),
         }
     }
 
@@ -524,6 +1091,9 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r1?;
                 r0
+            }
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => {
+                bail!("multi-slot ragged prefill is only supported on InklingCuda")
             }
         }
     }
@@ -548,6 +1118,9 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r1?;
                 r0
+            }
+            Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) => {
+                bail!("multi-slot batched decode is only supported on InklingCuda")
             }
         }
     }

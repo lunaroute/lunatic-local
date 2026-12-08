@@ -119,6 +119,78 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
     let tp_f = tp.max(1) as f64;
     const GIB: f64 = 1_073_741_824.0;
     let arch = g.meta.get_str("general.architecture").unwrap_or("");
+    if arch == "qwen4exp" {
+        let cfg = model::qwen4::Qwen4Config::from_gguf(g)?;
+        let mut sharded_weights = 0u64;
+        let mut replicated_weights = 0u64;
+        let n_trunk = cfg.n_layer();
+        for t in &g.tensors {
+            if t.name == "token_embd.weight" {
+                continue; // pinned in host RAM
+            }
+            let is_mtp = t.name.starts_with(&format!("blk.{n_trunk}."));
+            let is_sharded = !is_mtp
+                && (t.name == "output.weight"
+                    || t.name.ends_with("attn_qkv_gate.weight")
+                    || t.name.ends_with("ssm_beta_alpha.weight")
+                    || t.name.ends_with("ssm_out.weight")
+                    || t.name.ends_with("attn_q.weight")
+                    || t.name.ends_with("attn_k.weight")
+                    || t.name.ends_with("attn_v.weight")
+                    || t.name.ends_with("attn_output.weight")
+                    || t.name.ends_with("ffn_gate_exps.weight")
+                    || t.name.ends_with("ffn_up_exps.weight")
+                    || t.name.ends_with("ffn_down_exps.weight")
+                    || t.name.ends_with("ffn_gate_shexp.weight")
+                    || t.name.ends_with("ffn_up_shexp.weight")
+                    || t.name.ends_with("ffn_down_shexp.weight"));
+            if is_sharded {
+                sharded_weights += t.nbytes;
+            } else {
+                replicated_weights += t.nbytes;
+            }
+        }
+        // Account for VramSharded shard-2 PLE at TP=2 when shard-2 exists next to shard-1 (~5.76 GiB/card).
+        let ple_vram_bytes = if tp >= 2 && std::env::var("LUNATIC_PLE_MODE").ok().as_deref() != Some("cpu") {
+            model::qwen4::default_ple_path(&g.path)
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len() / tp as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let kv_q8 = ctx > 8192;
+        let kv_bytes_per_head = if kv_q8 { 68.0 * 4.0 } else { cfg.head_dim as f64 * 2.0 };
+        let trunk_kv = (cfg.n_qsa_layers() as f64)
+            * (ctx as f64)
+            * 2.0
+            * (cfg.head_count_kv as f64 / tp_f)
+            * kv_bytes_per_head;
+        let mtp_kv = if cfg.nextn_layers > 0 {
+            (ctx as f64) * 2.0 * (cfg.head_count_kv as f64) * kv_bytes_per_head
+        } else {
+            0.0
+        };
+        let gdn_state = (cfg.n_gdn_layers() as f64)
+            * (cfg.d_inner as f64 / tp_f)
+            * (cfg.d_state as f64)
+            * 4.0
+            * 3.0; // ring slots
+        let weights_gib = (sharded_weights as f64 / tp_f + replicated_weights as f64 + ple_vram_bytes as f64) / GIB;
+        let kv_gib = (trunk_kv + mtp_kv) * slots as f64 / GIB;
+        let state_gib = gdn_state * slots as f64 / GIB;
+        let fixed_gib = DRIVER_GIB;
+        let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
+        return Ok(Budget {
+            weights_gib,
+            kv_gib,
+            state_gib,
+            fixed_gib,
+            total_gib,
+            limit_gib,
+            warn: total_gib > limit_gib * MARGIN,
+        });
+    }
     if arch != "inkling2_loop" {
         let hp = Hparams::from_model(g)?;
         let mut b = report_with_limit(&hp, ctx, slots, limit_gib);

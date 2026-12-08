@@ -15,6 +15,8 @@ pub mod params;
 #[cfg(feature = "cuda")]
 pub mod qsc_cuda;
 #[cfg(feature = "cuda")]
+pub mod qwen4;
+#[cfg(feature = "cuda")]
 pub mod runner;
 #[cfg(feature = "cuda")]
 pub mod runtime;
@@ -25,5 +27,7 @@ pub mod weights;
 
 #[cfg(feature = "cuda")]
 pub use engine::CudaEngine;
+#[cfg(feature = "cuda")]
+pub use qwen4::{PleModePref, Qwen4Cuda, Qwen4CudaConfig};
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
