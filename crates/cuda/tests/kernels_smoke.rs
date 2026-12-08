@@ -70,7 +70,7 @@ fn safetensors_rejects_truncated_and_oob_offsets() -> Result<()> {
 #[test]
 fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> Result<()> {
     assert_eq!(cuda::BUILD_SM, "sm_120a");
-    assert_eq!(cuda::CUBINS.len(), 5, "expected 5 compiled sm_120a cubin modules");
+    assert_eq!(cuda::CUBINS.len(), 9, "expected 9 compiled sm_120a cubin modules");
     let mut all_names = std::collections::HashSet::new();
     for &(stem, bytes) in cuda::CUBINS {
         let names = cuda::runtime::cubin_kernel_names(bytes)?;

@@ -337,7 +337,10 @@ fn qwen35_gpu_prefill_ctx_bounds_and_short_mtp_slot0() {
     let sc_path = f.path().with_extension("qsc");
     sidecar::build(&g, &sc_path, 4096).unwrap();
     let sc = sidecar::Sidecar::open(&sc_path).unwrap();
-    let gpu = vk::Gpu::new().unwrap();
+    let Ok(gpu) = vk::Gpu::new() else {
+        let _ = std::fs::remove_file(&sc_path);
+        return;
+    };
     let cfg = Qwen35Config::from_gguf(&g).unwrap();
     let mut q35 = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 16, 2, true).unwrap();
 

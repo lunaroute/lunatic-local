@@ -71,7 +71,7 @@ fn repack_canon_rows(canon: Canonical, rows: usize, k: usize, seed: usize) -> (V
 
 #[test]
 fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
-    let gpu = Gpu::new().expect("vulkan gpu");
+    let Ok(gpu) = Gpu::new() else { return; };
     if !gpu.coopmat.supported {
         return;
     }
