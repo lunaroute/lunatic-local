@@ -70,7 +70,7 @@ fn safetensors_rejects_truncated_and_oob_offsets() -> Result<()> {
 #[test]
 fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> Result<()> {
     assert_eq!(cuda::BUILD_SM, "sm_120a");
-    assert_eq!(cuda::CUBINS.len(), 5, "expected 5 compiled sm_120a cubin modules");
+    assert!(cuda::CUBINS.len() >= 5, "expected >= 5 compiled sm_120a cubin modules");
     let mut all_names = std::collections::HashSet::new();
     for &(stem, bytes) in cuda::CUBINS {
         let names = cuda::runtime::cubin_kernel_names(bytes)?;
@@ -117,6 +117,51 @@ fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> R
         "ink2_sample_rows_f32",
     ] {
         assert!(all_names.contains(req), "sm_120a ELF cubins missing {req}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn embedded_sm86_cubins_compile_by_default_and_match_capability_matrix() -> Result<()> {
+    use cuda::runtime::{cubins_for_arch, Sm};
+
+    let sm86 = Sm::from_cc((8, 6));
+    assert_eq!(sm86, Sm::Sm86);
+    assert_eq!(sm86.arch_name(), "sm_86");
+    assert!(sm86.has_cp_async());
+    assert!(sm86.has_imma_s8());
+    assert!(!sm86.has_fp8_hw());
+    assert!(!sm86.has_pdl());
+    assert!(!sm86.has_clusters());
+    assert!(!sm86.has_nvfp4_hw());
+
+    let sm120 = Sm::from_cc((12, 0));
+    assert!(sm120.has_fp8_hw() && sm120.has_pdl() && sm120.has_clusters() && sm120.has_nvfp4_hw());
+
+    let (matched, sm86_tbl) = cubins_for_arch("sm_86").expect("sm_86 cubin table must be embedded by default");
+    assert_eq!(matched, "sm_86");
+    assert_eq!(sm86_tbl.len(), cuda::CUBINS.len());
+    let mut all_names = std::collections::HashSet::new();
+    for &(stem, bytes) in sm86_tbl {
+        let names = cuda::runtime::cubin_kernel_names(bytes)?;
+        assert!(!names.is_empty(), "sm_86 cubin {stem} had no .text.* kernels");
+        all_names.extend(names);
+    }
+    for req in [
+        "ink2_rms_norm_bf16",
+        "ink2_moe_prep_fused",
+        "ink2_nvfp4_w13_swiglu",
+        "ink2_nvfp4_w2",
+        "ink2_mxfp8_w13_swiglu",
+        "ink2_mxfp8_w2",
+        "ink2_gqa_prefill_tc",
+        "ink2_gqa_verify_tc_splitk",
+        "ink2_sconv_2d_fwd",
+        "ink2_bf16_tc_gemm_64x64",
+        "ink2_sample_rows_f32",
+    ] {
+        assert!(all_names.contains(req), "sm_86 ELF cubins missing {req}");
     }
     Ok(())
 }

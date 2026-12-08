@@ -3135,9 +3135,14 @@ LF_DEV uint32_t ink2_e8m0_bf16x2(uint32_t e8) {
 }
 
 LF_DEV uint32_t ink2_bf16x2_mul_u32(uint32_t a, uint32_t b) {
-#if LF_ARCH >= 800
+#if LF_ARCH >= 900
     uint32_t d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    return d;
+#elif LF_ARCH >= 800
+    uint32_t d;
+    const uint32_t z = 0u;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(z));
     return d;
 #else
     const bf16_t* pa = (const bf16_t*)&a;
