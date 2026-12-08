@@ -167,13 +167,12 @@ impl TpRankEndpoints {
             syncs_per_step: self.syncs_per_step,
             eps,
         };
-        // Use block-scaled FP8 E4M3 PCIe AllReduce (`1.88x` less PCIe traffic!) for large `M >= 8` payloads
-        // without fused RMSNorm (opt out with `LUNATIC_TP_BF16_AR=1`).
+        // Optional block-scaled FP8 E4M3 PCIe AllReduce (`LUNATIC_TP_FP8_AR=1`); default is coalesced 128-bit BF16.
         let use_fp8 = norm_w == 0
             && eps >= 0.0
             && (total & 31) == 0
             && total >= 16_384
-            && std::env::var("LUNATIC_TP_BF16_AR").ok().as_deref() != Some("1");
+            && std::env::var("LUNATIC_TP_FP8_AR").ok().as_deref() == Some("1");
         if use_fp8 {
             let n_b32 = (total / 32) as u32;
             let ctas = n_b32.div_ceil(8 * 4).clamp(1, 64);

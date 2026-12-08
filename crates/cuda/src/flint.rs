@@ -1068,9 +1068,9 @@ impl FlintCuda {
                 if m == 1 && gqa_rep <= 8 {
                     self.kernels.launch("fl_attn_decode_gqa8_part", &LaunchConfig::new([nkv as u32, split_k as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
                     self.kernels.launch("fl_attn_reduce_sink_q8", &LaunchConfig::new([nh as u32, 1, 1], [128, 1, 1], &self.stream), &mut aa)?;
-                } else if m > 1 && gqa_rep <= 64 && (64 % gqa_rep) == 0 {
-                    let toks_per_cta = (64 / gqa_rep).max(1);
-                    self.kernels.launch("fl_attn_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(toks_per_cta as u32), nkv as u32, 1], [128, 1, 1], &self.stream), &mut aa)?;
+                } else if m > 1 && gqa_rep <= 128 && (128 % gqa_rep) == 0 {
+                    let toks_per_cta = (128 / gqa_rep).max(1);
+                    self.kernels.launch("fl_attn_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(toks_per_cta as u32), nkv as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
                 } else {
                     self.kernels.launch("fl_attn_splitk_part", &LaunchConfig::new([nh as u32, split_k as u32, m as u32], [128, 1, 1], &self.stream), &mut aa)?;
                     self.kernels.launch("fl_attn_reduce_sink_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut aa)?;

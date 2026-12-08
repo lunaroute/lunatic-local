@@ -635,6 +635,21 @@ impl Module {
         let _g = CtxGuard::push(self.inner.ctx.raw())?;
         let mut raw: sys::CUfunction = std::ptr::null_mut();
         check(unsafe { sys::cuModuleGetFunction(&mut raw, self.inner.raw, cname.as_ptr()) }, name)?;
+        if name.starts_with("qsc_gemm_hmma_bf16_")
+            || name.starts_with("qsc_moe_w13_")
+            || name.starts_with("qsc_moe_w2_")
+            || name == "q4_qsa_prefill_tc"
+            || name == "fl_attn_prefill_tc"
+        {
+            // Unlock full 100 KiB shared memory carveout on sm_86 so 40 KiB double-buffered HMMA tiles run at 2 CTAs/SM!
+            let _ = unsafe {
+                sys::cuFuncSetAttribute(
+                    raw,
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )
+            };
+        }
         Ok(Function { raw, _mod: self.inner.clone() })
     }
 }

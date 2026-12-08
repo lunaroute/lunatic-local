@@ -561,16 +561,17 @@ extern "C" __global__ __launch_bounds__(256, 6) void fl_attn_decode_gqa8_part(co
 }
 
 // 4c. GQA-Grouped FlashAttention-2 Tensor-Core (`HMMA.16816.F32.BF16`) Prefill with learned `attn_sinks[h]`
-// & fused `Q8_1_16` output quant! Packs `64` queries (`toks_per_cta * group`, e.g. `8 toks x 8 heads = 64`)
-// per CTA so `K` & `V` tiles are read ONCE per KV head (8x KV reuse + 142 TFLOPS Tensor Cores!).
-// `grid = [ceil(M / toks_per_cta), n_kv, 1], block = [128, 1, 1]` (`group` divides 64, e.g. 1, 2, 4, 8).
-extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __grid_constant__ FlintAttnArgs a) {
+// & fused `Q8_1_16` output quant! Packs `128` queries (`8` warps x `16` Q-rows = `16 toks x 8 heads` per CTA)
+// so `K` & `V` tiles are read ONCE per 16 tokens (16x KV reuse!), zero div/mod in the K loop, hardware `exp2f`
+// (`MUFU.EX2`) via `LOG2E`-prescaled Q, and branchless unmasked interior tiles!
+// `grid = [ceil(M / toks_per_cta), n_kv, 1], block = [256, 1, 1]` (`group` divides 128, e.g. 1, 2, 4, 8, 16).
+extern "C" __global__ __launch_bounds__(256, 2) void fl_attn_prefill_tc(const __grid_constant__ FlintAttnArgs a) {
     union SharedBuf {
         struct {
             bf16_t k[32][136];
             bf16_t v[32][136];
         } kv;
-        bf16_t out[64][128];
+        bf16_t out[128][128];
     };
     __shared__ __align__(128) SharedBuf sm;
 
@@ -578,14 +579,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __
     if (kh >= a.n_kv || a.m <= 0) return;
 
     int group = a.n_head / a.n_kv;
-    int toks_per_cta = max(1, 64 / group);
+    int toks_per_cta = max(1, 128 / group);
     int tok_base = (int)blockIdx.x * toks_per_cta;
     if (tok_base >= a.m) return;
     int n_toks = min(toks_per_cta, a.m - tok_base);
     int total_q = n_toks * group;
 
     int tid = (int)threadIdx.x;
-    int wid = tid >> 5;   // 0..3
+    int wid = tid >> 5;   // 0..7
     int lane = tid & 31;
     int g = lane >> 2;
     int t = lane & 3;
@@ -594,27 +595,36 @@ extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __
 
     int q_idx_a = wid * 16 + g;
     int q_idx_b = q_idx_a + 8;
+    // Hoist integer division OUT of the entire K loop (keep live reg count minimal -> STACK:0, 2 CTAs/SM!)
+    int q_pos_a = base_pos + (q_idx_a / group);
+    int q_pos_b = base_pos + (q_idx_b / group);
+    constexpr float LOG2E = 1.4426950408889634074f;
+    float q_sc = a.kq_scale * LOG2E;
 
     uint32_t qf[8][4];
-    auto load_q2 = [&](int qi, int d) -> uint32_t {
-        if (qi >= total_q) return 0u;
-        int tok_i = tok_base + (qi / group);
-        int head_i = kh * group + (qi % group);
-        const float* qr = a.q + ((int64_t)tok_i * a.n_head + head_i) * 128 + d;
-        return fl_pack_bf16x2(qr[0], qr[1]);
-    };
+    {
+        int q_tok_a = q_pos_a - base_pos;
+        int q_hd_a  = kh * group + (q_idx_a - q_tok_a * group);
+        int q_tok_b = q_pos_b - base_pos;
+        int q_hd_b  = kh * group + (q_idx_b - q_tok_b * group);
+        const float* qr_a = (q_idx_a < total_q) ? (a.q + ((int64_t)(tok_base + q_tok_a) * a.n_head + q_hd_a) * 128) : nullptr;
+        const float* qr_b = (q_idx_b < total_q) ? (a.q + ((int64_t)(tok_base + q_tok_b) * a.n_head + q_hd_b) * 128) : nullptr;
 #pragma unroll
-    for (int ks = 0; ks < 8; ++ks) {
-        qf[ks][0] = load_q2(q_idx_a, 16 * ks + 2 * t);
-        qf[ks][1] = load_q2(q_idx_b, 16 * ks + 2 * t);
-        qf[ks][2] = load_q2(q_idx_a, 16 * ks + 2 * t + 8);
-        qf[ks][3] = load_q2(q_idx_b, 16 * ks + 2 * t + 8);
+        for (int ks = 0; ks < 8; ++ks) {
+            int d0 = 16 * ks + 2 * t;
+            int d1 = d0 + 8;
+            qf[ks][0] = qr_a ? fl_pack_bf16x2(qr_a[d0], qr_a[d0 + 1]) : 0u;
+            qf[ks][1] = qr_b ? fl_pack_bf16x2(qr_b[d0], qr_b[d0 + 1]) : 0u;
+            qf[ks][2] = qr_a ? fl_pack_bf16x2(qr_a[d1], qr_a[d1 + 1]) : 0u;
+            qf[ks][3] = qr_b ? fl_pack_bf16x2(qr_b[d1], qr_b[d1 + 1]) : 0u;
+        }
     }
 
     int q_pos_min = base_pos;
     int q_pos_max = base_pos + n_toks - 1;
     int k_lo = (a.n_swa > 0 && q_pos_min + 1 > a.n_swa) ? (q_pos_min + 1 - a.n_swa) : 0;
     int k_hi = q_pos_max;
+    int k_slot = (a.n_swa > 0) ? (k_lo % a.kv_len) : k_lo;
 
     int head_u32 = kv_q8 ? 34 : 64;
     int64_t slot_stride = 2LL * a.n_kv * head_u32;
@@ -630,13 +640,21 @@ extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __
     }
 
     for (int k0 = k_lo; k0 <= k_hi; k0 += 32) {
-        // Cooperatively decode 32 K and 32 V rows (4 warps x 8 rows/warp, 100% coalesced!)
+        // Cooperatively decode 32 K and 32 V rows across 8 warps (only 4 rows/warp; zero modulo when kv_len >= 64!)
 #pragma unroll
-        for (int step = 0; step < 8; ++step) {
-            int kr = step * 4 + wid;
+        for (int step = 0; step < 4; ++step) {
+            int kr = step * 8 + wid;
             int kp = k0 + kr;
             if (kp <= k_hi) {
-                int slot = (a.n_swa > 0) ? (kp % a.kv_len) : kp;
+                int slot;
+                if (a.n_swa <= 0) {
+                    slot = kp;
+                } else if (a.kv_len >= 64) {
+                    slot = k_slot + kr;
+                    if (slot >= a.kv_len) slot -= a.kv_len;
+                } else {
+                    slot = kp % a.kv_len;
+                }
                 int64_t off = (int64_t)slot * slot_stride;
                 float kf[4], vf[4];
                 fl_warp_load_kv128_f4(k_layer + off, lane, kv_q8, kf);
@@ -647,6 +665,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __
                 *(uint2*)&sm.kv.k[kr][lane * 4] = make_uint2(0u, 0u);
                 *(uint2*)&sm.kv.v[kr][lane * 4] = make_uint2(0u, 0u);
             }
+        }
+        if (a.n_swa > 0 && a.kv_len >= 64) {
+            k_slot += 32;
+            if (k_slot >= a.kv_len) k_slot -= a.kv_len;
         }
         __syncthreads();
 
@@ -668,22 +690,34 @@ extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __
             }
 
             float m_tile[2] = {-FLT_MAX, -FLT_MAX};
+            bool full_interior = (q_idx_b < total_q) && (k0 + 31 <= q_pos_min)
+                && (a.n_swa <= 0 || (q_pos_max - k0 < a.n_swa));
+            if (full_interior) {
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
+                for (int nt = 0; nt < 4; ++nt) {
+                    s[nt][0] *= q_sc; s[nt][1] *= q_sc; s[nt][2] *= q_sc; s[nt][3] *= q_sc;
+                    m_tile[0] = fmaxf(m_tile[0], fmaxf(s[nt][0], s[nt][1]));
+                    m_tile[1] = fmaxf(m_tile[1], fmaxf(s[nt][2], s[nt][3]));
+                }
+            } else {
+                bool qv_a = (q_idx_a < total_q);
+                bool qv_b = (q_idx_b < total_q);
 #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    int kp = k0 + 8 * nt + 2 * t + (c & 1);
-                    int r = c >> 1;
-                    int qi = (r == 0) ? q_idx_a : q_idx_b;
-                    int tok_off = qi / group;
-                    int q_pos = base_pos + tok_off;
-                    bool valid = (qi < total_q) && (kp <= q_pos) && (a.n_swa <= 0 || (q_pos - kp < a.n_swa));
-                    if (!valid) {
-                        s[nt][c] = -FLT_MAX;
-                    } else {
-                        float val = s[nt][c] * a.kq_scale;
-                        s[nt][c] = val;
-                        m_tile[r] = fmaxf(m_tile[r], val);
+                for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        int kp = k0 + 8 * nt + 2 * t + (c & 1);
+                        int r = c >> 1;
+                        int qpos = (r == 0) ? q_pos_a : q_pos_b;
+                        bool qok = (r == 0) ? qv_a : qv_b;
+                        bool valid = qok && (kp <= qpos) && (a.n_swa <= 0 || (qpos - kp < a.n_swa));
+                        if (!valid) {
+                            s[nt][c] = -FLT_MAX;
+                        } else {
+                            float val = s[nt][c] * q_sc;
+                            s[nt][c] = val;
+                            m_tile[r] = fmaxf(m_tile[r], val);
+                        }
                     }
                 }
             }
@@ -696,7 +730,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __
             for (int r = 0; r < 2; ++r) {
                 float m_new = fmaxf(M[r], m_tile[r]);
                 if (m_new > -FLT_MAX) {
-                    float alpha = (M[r] == -FLT_MAX) ? 0.f : expf(M[r] - m_new);
+                    float alpha = (M[r] == -FLT_MAX) ? 0.f : exp2f(M[r] - m_new);
                     l[r] *= alpha;
 #pragma unroll
                     for (int dp = 0; dp < 16; ++dp) {
@@ -707,15 +741,28 @@ extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __
                 }
             }
             float p_sum[2] = {0.f, 0.f};
+            if (full_interior) {
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
+                for (int nt = 0; nt < 4; ++nt) {
+                    float p0 = exp2f(s[nt][0] - M[0]);
+                    float p1 = exp2f(s[nt][1] - M[0]);
+                    float p2 = exp2f(s[nt][2] - M[1]);
+                    float p3 = exp2f(s[nt][3] - M[1]);
+                    s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;
+                    p_sum[0] += p0 + p1;
+                    p_sum[1] += p2 + p3;
+                }
+            } else {
 #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    int r = c >> 1;
-                    float sv = s[nt][c];
-                    float pv = (sv > -FLT_MAX) ? expf(sv - M[r]) : 0.f;
-                    s[nt][c] = pv;
-                    p_sum[r] += pv;
+                for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        int r = c >> 1;
+                        float sv = s[nt][c];
+                        float pv = (sv > -FLT_MAX) ? exp2f(sv - M[r]) : 0.f;
+                        s[nt][c] = pv;
+                        p_sum[r] += pv;
+                    }
                 }
             }
 #pragma unroll
@@ -744,16 +791,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __
         __syncthreads();
     }
 
-    // Epilogue: fold learned `attn_sinks[head_i]` and stage BF16 output into `sm.out[64][128]`
+    // Epilogue: fold learned `attn_sinks[head_i]` (in log2 domain!) and stage BF16 output into `sm.out[128][128]`
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         int qi = (r == 0) ? q_idx_a : q_idx_b;
         if (qi < total_q) {
             int head_i = kh * group + (qi % group);
-            float sink = a.sinks[head_i];
-            float m_tot = (l[r] > 0.f) ? fmaxf(M[r], sink) : sink;
-            float sc_o = (l[r] > 0.f) ? expf(M[r] - m_tot) : 0.f;
-            float l_tot = l[r] * sc_o + expf(sink - m_tot);
+            float sink_l2 = a.sinks[head_i] * LOG2E;
+            float m_tot = (l[r] > 0.f) ? fmaxf(M[r], sink_l2) : sink_l2;
+            float sc_o = (l[r] > 0.f) ? exp2f(M[r] - m_tot) : 0.f;
+            float l_tot = l[r] * sc_o + exp2f(sink_l2 - m_tot);
             float inv_l = (l_tot > 0.f) ? (sc_o / l_tot) : 0.f;
 #pragma unroll
             for (int nt = 0; nt < 16; ++nt) {
@@ -767,8 +814,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void fl_attn_prefill_tc(const __
     }
     __syncthreads();
 
-    // Warp-coalesced store `out_bf16` + `Q8_1_16` (`out_q8`, `out_ds`)
-    for (int qi = wid; qi < total_q; qi += 4) {
+    // Warp-coalesced store `out_bf16` + `Q8_1_16` (`out_q8`, `out_ds`) across 8 warps
+    for (int qi = wid; qi < total_q; qi += 8) {
         int tok_i = tok_base + (qi / group);
         int head_i = kh * group + (qi % group);
         int64_t h_off = ((int64_t)tok_i * a.n_head + head_i) * 128;

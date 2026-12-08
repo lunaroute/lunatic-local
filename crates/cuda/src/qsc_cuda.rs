@@ -563,15 +563,17 @@ impl QscLinear {
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         } else {
-            // Pure `HMMA.16816.F32.BF16` (`128x128`, `BK=32`, double-buffered `cp.async`, ZERO inner-loop FP32 scaling!):
-            // Eliminates per-16/per-32 `I2F + FFMA` Tensor-Core starvation across all hot quantized formats!
+            // Pure `HMMA.16816.F32.BF16` (`128x128`, `BK=64`, 100%-coalesced 32B sectors, ZERO inner-loop FP32 scaling!):
+            // Eliminates per-16/per-32 `I2F + FFMA` Tensor-Core starvation across all hot quantized & dense formats!
             if m >= 32 && x_bf16_ptr != 0 {
                 let khmma = match self.canonical {
                     Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_nvfp4_128x128"),
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_iq4xs_128x128"),
                     Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q4k_128x128"),
                     Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q5k_128x128"),
-                    Canonical::Q8 if (self.cols & 31) == 0 => Some("qsc_gemm_hmma_bf16_q8_128x128"),
+                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_q8_128x128"),
+                    Canonical::Bf16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_bf16_128x128"),
+                    Canonical::F16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_f16_128x128"),
                     _ => None,
                 };
                 if let Some(kname) = khmma {
@@ -715,7 +717,9 @@ impl QscLinear {
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_iq4xs_128x128"),
                     Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q4k_128x128"),
                     Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q5k_128x128"),
-                    Canonical::Q8 if (self.cols & 31) == 0 => Some("qsc_gemm_hmma_bf16_q8_128x128"),
+                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_q8_128x128"),
+                    Canonical::Bf16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_bf16_128x128"),
+                    Canonical::F16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_f16_128x128"),
                     _ => None,
                 };
                 if let Some(kname) = khmma {
