@@ -30,7 +30,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
-pub const QWEN4_DEFAULT_CHUNK: usize = 256;
+pub const QWEN4_DEFAULT_CHUNK: usize = 512;
 const QSA_SPLIT_K: usize = 8;
 const IDX_RAW_RING: usize = 4096;
 
@@ -2403,10 +2403,20 @@ impl Qwen4Cuda {
                         self.kernels.launch("q4_gdn_state_norm_gate_m1", &LaunchConfig::new([nv as u32, 1, 1], [512, 1, 1], &self.stream), &mut ga)?;
                     }
                 } else {
+                    let use_chunk_tc = m >= 16 && ds == 128;
                     unsafe {
-                        self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([conv_dim.div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                        if use_chunk_tc {
+                            self.kernels.launch("q4_gdn_conv_silu_par", &LaunchConfig::new([conv_dim.div_ceil(256), (m as u32).div_ceil(16), 1], [256, 1, 1], &self.stream), &mut ga)?;
+                            self.kernels.launch("q4_gdn_conv_state_tail", &LaunchConfig::new([conv_dim.div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                        } else {
+                            self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([conv_dim.div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                        }
                         self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
-                        self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        if use_chunk_tc {
+                            self.kernels.launch("q4_gdn_chunk16_tc", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        } else {
+                            self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        }
                         self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                     }
                 }
@@ -2713,7 +2723,12 @@ impl Qwen4Cuda {
             self.ev_join.record(&self.stream_aux)?;
         }
         unsafe {
-            self.kernels.launch("q4_router_top8_softmax", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+            if m > 8 {
+                self.kernels.launch("q4_router_top8_stage1", &LaunchConfig::new([(m as u32).div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                self.kernels.launch("q4_router_top8_stage2", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+            } else {
+                self.kernels.launch("q4_router_top8_softmax", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+            }
         }
 
         blk.experts.launch_prequant(

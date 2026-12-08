@@ -470,7 +470,7 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
             let uses_hmma = m >= 32
                 && matches!(
                     canon,
-                    Canonical::Nvfp4 | Canonical::Iq4Xs | Canonical::Q4K | Canonical::Q5K | Canonical::Q8
+                    Canonical::Nvfp4 | Canonical::Q6K | Canonical::Bf16 | Canonical::F16 | Canonical::F32
                 );
             for mr in 0..m {
                 let want = if uses_hmma {

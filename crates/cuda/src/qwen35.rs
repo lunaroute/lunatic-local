@@ -1192,12 +1192,22 @@ impl Qwen35Cuda {
                             self.kernels.launch("q4_gdn_state_norm_gate_m1", &LaunchConfig::new([nv as u32, 1, 1], [512, 1, 1], &self.stream), &mut ga)?;
                         }
                     } else {
+                        let use_chunk_tc = m >= 16;
                         unsafe {
-                            self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                            if use_chunk_tc {
+                                self.kernels.launch("q4_gdn_conv_silu_par", &LaunchConfig::new([(cd as u32).div_ceil(256), (m as u32).div_ceil(16), 1], [256, 1, 1], &self.stream), &mut ga)?;
+                                self.kernels.launch("q4_gdn_conv_state_tail", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                            } else {
+                                self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                            }
                             ga.d_state = 128 | if split_ba { 0x10000 } else { 0 };
                             self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                             ga.d_state = 128 | fp16_flag;
-                            self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            if use_chunk_tc {
+                                self.kernels.launch("q4_gdn_chunk16_tc", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            } else {
+                                self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            }
                         }
                         // GDN norm + SiLU(z) gate (`eps = -eps` selects SiLU gate for qwen35!)
                         ga.qkvz = if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() };
@@ -1285,8 +1295,9 @@ impl Qwen35Cuda {
                 gating_and_flags: if fused_gu { 0x400 } else { 0 },
                 ..Default::default()
             };
+            let sw_gx = if m > 1 { (lff as u32).div_ceil(1024).max(1) } else { (lff as u32).div_ceil(256) };
             unsafe {
-                self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([(lff as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut sw)?;
+                self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([sw_gx, m as u32, 1], [256, 1, 1], &self.stream), &mut sw)?;
             }
             lw.w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
 

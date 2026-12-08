@@ -938,6 +938,7 @@ LF_KERNEL(fl_router_topk, FlintMoeArgs) {
                     best_e = oe;
                 }
             }
+            best_e = min(best_e, ne - 1);
             if ((best_e & 31) == lane) sv[best_e >> 5] = -1.f;
             if (lane == 0) {
                 a.out_ids[(int64_t)m * k_sel + r] = best_e;
@@ -1125,16 +1126,17 @@ LF_KERNEL(fl_swiglu_q8, FlintMoeArgs) {
     int wid = tid >> 5;
     int lane = tid & 31;
     int n_blk32 = a.dim >> 5;
-    int b32 = (int)blockIdx.x * 8 + wid;
-    if (b32 >= n_blk32) return;
-
-    int i = b32 * 32 + lane;
+    int step = (int)gridDim.x * 8;
     int64_t off = (int64_t)m * a.dim;
+    int64_t ds_row = (int64_t)m * (a.dim >> 4);
     bool fused_gu = (a.gating_and_flags & 0x400) != 0;
-    float g = fused_gu ? a.gate_in[off * 2 + i] : a.gate_in[off + i];
-    float u = fused_gu ? a.gate_in[off * 2 + a.dim + i] : a.up_in[off + i];
-    float y = lf_silu(g) * u;
-    fl_warp_store_bf16_q8(y, off + b32 * 32, (int64_t)m * (a.dim >> 4) + b32 * 2, a.sw_bf16, a.sw_q8, a.sw_ds);
+    for (int b32 = (int)blockIdx.x * 8 + wid; b32 < n_blk32; b32 += step) {
+        int i = b32 * 32 + lane;
+        float g = fused_gu ? __ldg(a.gate_in + off * 2 + i) : __ldg(a.gate_in + off + i);
+        float u = fused_gu ? __ldg(a.gate_in + off * 2 + a.dim + i) : __ldg(a.up_in + off + i);
+        float y = lf_silu(g) * u;
+        fl_warp_store_bf16_q8(y, off + b32 * 32, ds_row + b32 * 2, a.sw_bf16, a.sw_q8, a.sw_ds);
+    }
 }
 
 // 8. Vectorized `float4` MoE `top_k` partial sum + always-active `sh_down` + either:

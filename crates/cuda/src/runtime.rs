@@ -273,6 +273,7 @@ impl Context {
 pub struct Stream {
     raw: sys::CUstream,
     ctx: Context,
+    qsc_strip: std::sync::Mutex<Option<(u64, usize)>>,
 }
 unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
@@ -288,7 +289,7 @@ impl Stream {
             unsafe { sys::cuStreamCreateWithPriority(&mut raw, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32, p) },
             "cuStreamCreateWithPriority",
         )?;
-        Ok(Self { raw, ctx: ctx.clone() })
+        Ok(Self { raw, ctx: ctx.clone(), qsc_strip: std::sync::Mutex::new(None) })
     }
 
     pub fn synchronize(&self) -> Result<()> {
@@ -303,14 +304,49 @@ impl Stream {
     pub fn raw(&self) -> sys::CUstream {
         self.raw
     }
+
+    /// Returns a stream-private reusable device scratch buffer of at least `min_bytes` (for L2-resident
+    /// strip dequant -> pure BF16 HMMA prefill). Lazily allocated once per stream and freed on Drop;
+    /// stream-private so concurrent `stream` + `stream_aux` graphs never race on it.
+    pub fn qsc_strip_buf(&self, min_bytes: usize) -> Result<u64> {
+        let mut guard = self.qsc_strip.lock().unwrap();
+        if let Some((ptr, cap)) = *guard {
+            if cap >= min_bytes {
+                return Ok(ptr);
+            }
+            let _g = CtxGuard::push(self.ctx.raw())?;
+            let _ = unsafe { sys::cuStreamSynchronize(self.raw) };
+            let _ = unsafe { sys::cuMemFree_v2(ptr) };
+            *guard = None;
+        }
+        let alloc_bytes = min_bytes.max(10 * 1024 * 1024);
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        let mut ptr: u64 = 0;
+        check(unsafe { sys::cuMemAlloc_v2(&mut ptr, alloc_bytes) }, "cuMemAlloc_v2(qsc_strip)")?;
+        *guard = Some((ptr, alloc_bytes));
+        Ok(ptr)
+    }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+            if let Ok(mut guard) = self.qsc_strip.lock() {
+                if let Some((ptr, _)) = guard.take() {
+                    let _ = unsafe { sys::cuMemFree_v2(ptr) };
+                }
+            }
             let _ = unsafe { sys::cuStreamDestroy_v2(self.raw) };
         }
     }
+}
+
+pub fn memset_zero_async(ptr: u64, bytes: usize, stream: &Stream) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    check(unsafe { sys::cuMemsetD8Async(ptr, 0, bytes, stream.raw()) }, "cuMemsetD8Async")
 }
 
 pub struct DeviceBuffer {
@@ -636,8 +672,10 @@ impl Module {
         let mut raw: sys::CUfunction = std::ptr::null_mut();
         check(unsafe { sys::cuModuleGetFunction(&mut raw, self.inner.raw, cname.as_ptr()) }, name)?;
         if name.starts_with("qsc_gemm_hmma_bf16_")
+            || name.starts_with("qsc_gemm_imma32_")
             || name.starts_with("qsc_moe_w13_")
             || name.starts_with("qsc_moe_w2_")
+            || name == "q4_gdn_chunk16_tc"
             || name == "q4_qsa_prefill_tc"
             || name == "fl_attn_prefill_tc"
         {
