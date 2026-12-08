@@ -1045,7 +1045,7 @@ fn slice_cols_bytes(src: &[u8], rows: usize, full_row_bytes: usize, col_byte0: u
     out
 }
 
-fn slice_moe_w13_bytes(
+fn slice_moe_w13_interleaved_bytes(
     src: &[u8],
     n_experts: usize,
     full_inter: usize,
@@ -1059,8 +1059,7 @@ fn slice_moe_w13_bytes(
     let mut out = Vec::with_capacity(n_experts * 2 * local_inter * row_bytes);
     for exp in 0..n_experts {
         let exp_base = exp * 2 * full_inter;
-        out.extend_from_slice(slice_rows_bytes(src, exp_base + inter0, local_inter, row_bytes));
-        out.extend_from_slice(slice_rows_bytes(src, exp_base + full_inter + inter0, local_inter, row_bytes));
+        out.extend_from_slice(slice_rows_bytes(src, exp_base + 2 * inter0, 2 * local_inter, row_bytes));
     }
     out
 }
@@ -1265,8 +1264,8 @@ impl InklingWeights {
                     let s13_full = st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::F8E4M3, &[e, 2 * full_inter, h / 16])?;
                     let w2_full = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::U8, &[e, h, full_inter / 2])?;
                     let s2_full = st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::F8E4M3, &[e, h, full_inter / 16])?;
-                    let w13_v = slice_moe_w13_bytes(w13_full, e, full_inter, inter0, inter, h / 2);
-                    let s13_v = slice_moe_w13_bytes(s13_full, e, full_inter, inter0, inter, h / 16);
+                    let w13_v = slice_moe_w13_interleaved_bytes(w13_full, e, full_inter, inter0, inter, h / 2);
+                    let s13_v = slice_moe_w13_interleaved_bytes(s13_full, e, full_inter, inter0, inter, h / 16);
                     let w2_v = slice_cols_bytes(w2_full, e * h, full_inter / 2, inter0 / 2, inter / 2);
                     let s2_v = slice_cols_bytes(s2_full, e * h, full_inter / 16, inter0 / 16, inter / 16);
                     let can_repack = (2 * inter).is_multiple_of(16)
@@ -1300,8 +1299,8 @@ impl InklingWeights {
                     let s13_full = st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::U8, &[e, 2 * full_inter, h / 32])?;
                     let w2_full = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::F8E4M3, &[e, h, full_inter])?;
                     let s2_full = st.get(&format!("{p}.mlp.experts.w2_weight_scale"), Dtype::U8, &[e, h, full_inter / 32])?;
-                    let w13_v = slice_moe_w13_bytes(w13_full, e, full_inter, inter0, inter, h);
-                    let s13_v = slice_moe_w13_bytes(s13_full, e, full_inter, inter0, inter, h / 32);
+                    let w13_v = slice_moe_w13_interleaved_bytes(w13_full, e, full_inter, inter0, inter, h);
+                    let s13_v = slice_moe_w13_interleaved_bytes(s13_full, e, full_inter, inter0, inter, h / 32);
                     let w2_v = slice_cols_bytes(w2_full, e * h, full_inter, inter0, inter);
                     let s2_v = slice_cols_bytes(s2_full, e * h, full_inter / 32, inter0 / 32, inter / 32);
                     let can_repack = (2 * inter).is_multiple_of(16)
@@ -1329,7 +1328,7 @@ impl InklingWeights {
                     let w13_full = st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::Bf16, &[e, 2 * full_inter, h])?;
                     let w2_full = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::Bf16, &[e, h, full_inter])?;
                     DevExperts::Bf16 {
-                        w13: upload_bytes(ctx, &slice_moe_w13_bytes(w13_full, e, full_inter, inter0, inter, h * 2))?,
+                        w13: upload_bytes(ctx, &slice_moe_w13_interleaved_bytes(w13_full, e, full_inter, inter0, inter, h * 2))?,
                         w2: upload_bytes(ctx, &slice_cols_bytes(w2_full, e * h, full_inter * 2, inter0 * 2, inter * 2))?,
                     }
                 }

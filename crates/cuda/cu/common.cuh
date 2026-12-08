@@ -169,15 +169,21 @@ LF_DEV __half lf_e4m3_to_f16(uint8_t c) {  // exact (= __float2half_rn(lf_e4m3_t
     return __float2half_rn(lf_e4m3_to_f32(c));
 }
 
+LF_DEV uint32_t lf_prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
+    uint32_t d;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(sel));
+    return d;
+}
+
 // Exact lossless unpack of 4 packed E2M1 nibbles (`bits 0..15`) into 4 signed int8 bytes (`2 * e2m1 in [-12, +12]`).
-// Uses 3 `prmt.b32` ops + `lop3` with zero branches and maps `-0` (`0x8`) cleanly to `0x00`.
+// Uses 3 raw `prmt.b32` ops + `lop3` (bypassing CUDA `__byte_perm`'s `& 0x7777` mask!) and maps `-0` (`0x8`) cleanly to `0x00`.
 LF_DEV uint32_t lf_unpack_e2m1x4_to_s8x4(uint32_t nib4) {
     uint32_t mag = nib4 & 0x7777u;
-    uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, mag);
-    uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, mag);
+    uint32_t pos = lf_prmt_b32(0x03020100u, 0x0c080604u, mag);
+    uint32_t neg = lf_prmt_b32(0xfdfeff00u, 0xf4f8fafcu, mag);
     uint32_t sgn = nib4 & 0x8888u;
     uint32_t ctl = sgn | ((sgn ^ 0x8888u) >> 3);
-    uint32_t msk = __byte_perm(0x00000080u, 0u, ctl);
+    uint32_t msk = lf_prmt_b32(0x00000080u, 0u, ctl);
     return (pos & ~msk) | (neg & msk);
 }
 
