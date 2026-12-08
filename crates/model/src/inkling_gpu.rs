@@ -2525,6 +2525,155 @@ impl InklingGpu {
         self.prefill_with_hook::<fn(&Buf, u32, usize) -> Result<()>>(gpu, tokens, pos0, need_logits, None)
     }
 
+    /// Chunked tiled-GEMM prefill directly from precomputed `[n_tokens, n_embd]` embeddings
+    /// (used for multimodal input where text tokens are `embed_token_f32` normed while
+    /// projected `inkling2v` image embeddings bypass `token_embd_norm`).
+    pub fn prefill_embds(&self, gpu: &Gpu, embds: &[f32], pos0: u32, need_logits: bool) -> Result<(Option<u32>, f64)> {
+        let e = self.cfg.n_embd;
+        let n_tok = embds.len() / e;
+        if n_tok == 0 || embds.len() != n_tok * e {
+            return Ok((None, 0.0));
+        }
+        let p = self.ensure_prefill_plan(gpu)?;
+        let mut total_secs = 0.0f64;
+        let mut offset = 0usize;
+        let mut frame = Vec::new();
+        while offset < n_tok {
+            let t = (n_tok - offset).min(p.t_cap);
+            let cpos = pos0 + offset as u32;
+            let slice = &embds[offset * e..(offset + t) * e];
+            gpu.write_buf(&p.bufs[p.i_cur], bytemuck::cast_slice(slice))?;
+            frame.clear();
+            frame.push(cpos);
+            for i in 0..t {
+                frame.push(self.cfg.tau(cpos as usize + i).to_bits());
+            }
+            gpu.write_buf(&p.bufs[p.i_frame], bytemuck::cast_slice(&frame))?;
+            if t == p.t_cap {
+                for cmd in &p.cmd_full {
+                    total_secs += gpu.submit_recorded(cmd)?;
+                }
+            } else {
+                let pushes = p.build_pushes(t);
+                let items = p.build_items(&pushes, t);
+                let n_splits = if t > 1024 { 8 } else if t > 512 { 4 } else { 2 };
+                let step_sz = items.len().div_ceil(n_splits);
+                for chunk_items in items.chunks(step_sz) {
+                    total_secs += gpu.run_items(chunk_items, 1)?;
+                }
+            }
+            if offset + t == n_tok && need_logits {
+                let cur_off = ((t - 1) * e * 4) as u64;
+                let blk_off = ((t - 1) * 6 * e * 4) as u64;
+                total_secs += gpu.run_items(
+                    &[
+                        Item::Copy(&p.bufs[p.i_cur], cur_off, &self.keep[self.i_cur], 0, (e * 4) as u64),
+                        Item::Copy(&p.bufs[p.i_blocks], blk_off, &self.keep[self.i_blocks], 0, (6 * e * 4) as u64),
+                    ],
+                    1,
+                )?;
+                total_secs += gpu.submit_recorded(&self.cmd_out_head_m1)?;
+            }
+            offset += t;
+        }
+        if need_logits {
+            let mut tok_out = [0u32; 1];
+            gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut tok_out))?;
+            Ok((Some(tok_out[0]), total_secs))
+        } else {
+            Ok((None, total_secs))
+        }
+    }
+
+    fn build_mm_embds(&self, segs: &[crate::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        let e = self.cfg.n_embd;
+        let total: usize = segs
+            .iter()
+            .map(|s| match s {
+                crate::vision::InputSegment::Text(ids) => ids.len(),
+                crate::vision::InputSegment::Image(img) => img.n_tokens,
+            })
+            .sum();
+        let mut out = vec![0.0f32; total * e];
+        let mut cur = 0usize;
+        for seg in segs {
+            match seg {
+                crate::vision::InputSegment::Text(ids) => {
+                    for &tok in *ids {
+                        self.embed_token_f32(tok, &mut out[cur * e..(cur + 1) * e]);
+                        cur += 1;
+                    }
+                }
+                crate::vision::InputSegment::Image(img) => {
+                    if img.embds.len() != img.n_tokens * e {
+                        bail!("image embedding dim mismatch: got {} for {}x{e}", img.embds.len(), img.n_tokens);
+                    }
+                    // Inkling2v projected embeddings bypass `token_embd_norm`!
+                    out[cur * e..(cur + img.n_tokens) * e].copy_from_slice(&img.embds);
+                    cur += img.n_tokens;
+                }
+            }
+        }
+        Ok((out, total))
+    }
+
+    /// Multimodal single-pass logits evaluation for Inkling-2-Mini.
+    pub fn eval_logits_mm(&self, gpu: &Gpu, segs: &[crate::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        let (embds, total) = self.build_mm_embds(segs)?;
+        if total == 0 {
+            bail!("empty multimodal prompt");
+        }
+        self.reset_state(gpu)?;
+        let _ = self.prefill_embds(gpu, &embds, 0, true)?;
+        Ok((self.read_softcapped_logits(gpu)?, 0))
+    }
+
+    /// Multimodal streaming generation for Inkling-2-Mini (image+text prefill + autoregressive decode).
+    pub fn generate_stream_mm(
+        &self,
+        gpu: &Gpu,
+        g: &Gguf,
+        segs: &[crate::vision::InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
+        let (embds, total) = self.build_mm_embds(segs)?;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        self.reset_state(gpu)?;
+        let mut rng = Rng::new(sample.map(|(_, s)| s).unwrap_or(1));
+        let (tok_opt, _) = self.prefill_embds(gpu, &embds, 0, true)?;
+        let mut next = tok_opt.unwrap();
+        if let Some((sc, _)) = sample {
+            if sc.temp > 0.0 {
+                let logits = self.read_softcapped_logits(gpu)?;
+                next = sample_logits(&logits, sc, &mut rng);
+            }
+        }
+        let mut out = Vec::with_capacity(max_new);
+        let mut pos = total as u32;
+        for _ in 0..max_new {
+            out.push(next);
+            if !sink(next) {
+                break;
+            }
+            if out.len() == max_new || pos >= self.ctx {
+                break;
+            }
+            let (tok, _) = self.step(gpu, g, next, pos)?;
+            next = if let Some((sc, _)) = sample.filter(|(s, _)| s.temp > 0.0) {
+                let logits = self.read_softcapped_logits(gpu)?;
+                sample_logits(&logits, sc, &mut rng)
+            } else {
+                tok
+            };
+            pos += 1;
+        }
+        Ok(out)
+    }
+
     /// Single-pass evaluation returning `(softcapped_final_logits[..vocab_unpadded], cached_tokens=0)`.
     pub fn eval_logits(&self, gpu: &Gpu, g: &Gguf, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() {

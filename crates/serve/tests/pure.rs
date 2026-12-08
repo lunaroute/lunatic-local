@@ -214,6 +214,14 @@ fn systemone_json_multipart_and_image_validation() {
     assert_eq!(resp["answers"]["dept"]["choice"], "billing");
     assert_eq!(resp["answers"]["urg"]["legend"]["2"], "High");
     assert_eq!(resp["usage"]["output_tokens"], 3);
+
+    // Box coordinate parser & formatter (normalized JSON, Qwen-VL 0..1000 bbox_2d, bracket fallback, clamping)
+    use serve::decisions::parse_box_coords;
+    assert_eq!(parse_box_coords(r#"{"top": 0.1, "left": 0.2, "bottom": 0.8, "right": 0.9}"#), Some((0.1, 0.8, 0.2, 0.9)));
+    assert_eq!(parse_box_coords(r#"{"bbox_2d": [280, 520, 680, 750]}"#), Some((0.52, 0.75, 0.28, 0.68)));
+    assert_eq!(parse_box_coords("[250, 100, 750, 900]"), Some((0.1, 0.9, 0.25, 0.75)));
+    assert_eq!(parse_box_coords(r#"{"top": 0.9, "bottom": 0.2, "left": 1.2, "right": -0.1}"#), Some((0.2, 0.9, 0.0, 1.0)));
+    assert_eq!(parse_box_coords("not a bounding box"), None);
 }
 
 #[cfg(not(feature = "cuda"))]

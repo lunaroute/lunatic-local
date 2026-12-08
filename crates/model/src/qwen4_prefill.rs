@@ -178,7 +178,8 @@ impl Qwen4Prefill {
         let mut pipes: Vec<Pipe> = Vec::new();
 
         // Core prefill buffers (~420 MiB at n_cap=2048; unioned scratch!)
-        let i_pf_frame = alloc_f32(&mut bufs, gpu, 4)?;
+        // i_pf_frame holds [pos0, live_slot, n_state_slots, chunk_n | mrope_flag, mode, _, _, _, (t,y,x)*n_cap]!
+        let i_pf_frame = alloc_f32(&mut bufs, gpu, 8 + n_cap * 3)?;
         let i_pf_res_hc = alloc_f32(&mut bufs, gpu, n_cap * hc_dim)?;
         let i_pf_tok_emb = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_pf_ple_emb = alloc_f32(&mut bufs, gpu, n_cap * cfg.ple_emb_dim().max(1) as usize)?;

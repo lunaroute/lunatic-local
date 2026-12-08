@@ -219,6 +219,8 @@ fn main() -> Result<()> {
                 std::env::set_var("INK_SPEC_MARGIN", sm);
             }
             let draft = flag_str("--draft");
+            let mmproj = flag_str("--mmproj");
+            let no_mmproj = args.iter().any(|a| a == "--no-mmproj");
             let n_draft_opt = flag_opt("--n-draft").map(|v| v as usize);
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
             let engine = {
@@ -226,13 +228,25 @@ fn main() -> Result<()> {
                     let sc = open_or_build(model_path, 4096)?;
                     drop(sc);
                 }
-                serve::Engine::open_with_cuda_flags(model_path, draft.as_deref().map(Path::new), n_draft, ctx as u32, chunk, bf16, kv_bf16, kv_fp8)?
+                serve::Engine::open_with_mmproj(
+                    model_path,
+                    draft.as_deref().map(Path::new),
+                    n_draft,
+                    ctx as u32,
+                    chunk,
+                    bf16,
+                    kv_bf16,
+                    kv_fp8,
+                    mmproj.as_deref().map(Path::new),
+                    no_mmproj,
+                )?
             };
             let has_draft = engine.has_draft();
             let is_kv_fp8 = engine.kv_fp8();
+            let has_vision = engine.supports_vision();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
-                "serving on {bind_addr} (ctx {ctx}{}; /v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)",
+                "serving on {bind_addr} (ctx {ctx}{}{}; /v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)",
                 if model_path.is_dir() {
                     format!(
                         ", cuda {}, kv={}",
@@ -241,7 +255,8 @@ fn main() -> Result<()> {
                     )
                 } else {
                     draft.as_ref().map(|d| format!(", dspark={d} n_draft={n_draft}")).unwrap_or_default()
-                }
+                },
+                if has_vision { ", vision=mmproj" } else { "" },
             );
             tokio_main(bind_addr, default_effort, engine)?;
         }
