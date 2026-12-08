@@ -590,6 +590,150 @@ LF_KERNEL(qsc_moe_w2_imma, QscMoeArgs) {
     }
 }
 
+// High-arithmetic-intensity IQ4_XS-specialized `IMMA.16816` dense GEMM (`BN = 64, BM = 128, BK = 64`, `256` threads = 8 warps):
+// - 4x fewer weight DRAM reads & 4x less dequant work vs `64x32` (`13.5 KiB` smem -> high occupancy!)
+// - `wn = wid & 1` (2 x 16 = 32 N-rows/warp), `wm = wid >> 1` (4 x 8 = 32 M-rows/warp), `32` acc regs/thread!
+// - `grid = [ceil(n / 64), ceil(m / 128), 1], block = [256, 1, 1]`.
+extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma_iq4xs_64x128(const __grid_constant__ QscLinearArgs a) {
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;   // 0..7
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t0 = lane & 3;
+    int wn = wid & 1;     // 0..1 -> N tile [wn*32 .. wn*32+31]
+    int wm = wid >> 1;    // 0..3 -> M tile [wm*32 .. wm*32+31]
+
+    int n_cta = (int)blockIdx.x * 64;
+    int m_cta = (int)blockIdx.y * 128;
+    if (n_cta >= a.n || m_cta >= a.m || a.k <= 0) return;
+
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    __shared__ __align__(16) uint32_t s_wq[64][16];
+    __shared__ float s_wd[64][2];
+    __shared__ __align__(16) uint32_t s_xq[128][16];
+    __shared__ float s_xd[128][2];
+
+    int n_blocks = a.k >> 8;
+    int n_sub16 = a.k >> 4;
+    int n_b32 = a.k >> 5;
+    const uint32_t* xq_all = (const uint32_t*)a.x;
+    int k4 = a.k >> 2;
+    int64_t rc_stride = (int64_t)n_blocks * 128;
+    int64_t rp_stride = (int64_t)n_blocks * 8;
+
+    float acc[2][4][4] = {{{0.f}}};
+
+    int nr_w = tid >> 1;   // valid for tid < 128 -> 0..63
+    int b32_g = tid & 1;   // 0..1
+    int row_x0 = tid >> 2; // 0..63 (first 64 tokens; second 64 at row_x0 + 64)
+    int sub_x = tid & 3;   // 0..3
+
+    for (int b32_base = 0; b32_base < n_b32; b32_base += 2) {
+        if (tid < 128) {
+            int b32 = b32_base + b32_g;
+            int r_glob = n_cta + nr_w;
+            if (r_glob < a.n && b32 < n_b32) {
+                int blk = b32 >> 3;
+                int ib = b32 & 7;
+                uint2 p2 = __ldg((const uint2*)(a.params + (int64_t)r_glob * rp_stride + (int64_t)blk * 8));
+                float d = __half2float(__ushort_as_half((uint16_t)(p2.x & 0xFFFFu)));
+                uint32_t scales_h = p2.x >> 16;
+                uint32_t ls = ((p2.y >> (4 * ib)) & 0xFu) | (((scales_h >> (2 * ib)) & 3u) << 4);
+                s_wd[nr_w][b32_g] = d * ((float)ls - 32.f) * tsc;
+                uint4 raw = __ldg((const uint4*)(a.codes + (int64_t)r_glob * rc_stride + (int64_t)blk * 128 + ib * 16));
+                s_wq[nr_w][b32_g * 8 + 0] = qsc_iq4nl_4(raw.x & 0x0F0F0F0Fu);
+                s_wq[nr_w][b32_g * 8 + 1] = qsc_iq4nl_4(raw.y & 0x0F0F0F0Fu);
+                s_wq[nr_w][b32_g * 8 + 2] = qsc_iq4nl_4(raw.z & 0x0F0F0F0Fu);
+                s_wq[nr_w][b32_g * 8 + 3] = qsc_iq4nl_4(raw.w & 0x0F0F0F0Fu);
+                s_wq[nr_w][b32_g * 8 + 4] = qsc_iq4nl_4((raw.x >> 4) & 0x0F0F0F0Fu);
+                s_wq[nr_w][b32_g * 8 + 5] = qsc_iq4nl_4((raw.y >> 4) & 0x0F0F0F0Fu);
+                s_wq[nr_w][b32_g * 8 + 6] = qsc_iq4nl_4((raw.z >> 4) & 0x0F0F0F0Fu);
+                s_wq[nr_w][b32_g * 8 + 7] = qsc_iq4nl_4((raw.w >> 4) & 0x0F0F0F0Fu);
+            } else {
+                s_wd[nr_w][b32_g] = 0.f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s_wq[nr_w][b32_g * 8 + j] = 0u;
+            }
+        }
+
+        int s16 = b32_base * 2 + sub_x;
+#pragma unroll
+        for (int m_step = 0; m_step < 2; ++m_step) {
+            int mr = m_step * 64 + row_x0;
+            int m_glob = m_cta + mr;
+            if (m_glob < a.m && s16 < n_sub16) {
+                uint4 xv = __ldg((const uint4*)(xq_all + (int64_t)m_glob * k4 + s16 * 4));
+                s_xq[mr][sub_x * 4 + 0] = xv.x;
+                s_xq[mr][sub_x * 4 + 1] = xv.y;
+                s_xq[mr][sub_x * 4 + 2] = xv.z;
+                s_xq[mr][sub_x * 4 + 3] = xv.w;
+                if ((sub_x & 1) == 0) {
+                    s_xd[mr][sub_x >> 1] = __ldg(a.x_q8_ds + (int64_t)m_glob * n_sub16 + s16).x;
+                }
+            } else {
+                s_xq[mr][sub_x * 4 + 0] = 0u;
+                s_xq[mr][sub_x * 4 + 1] = 0u;
+                s_xq[mr][sub_x * 4 + 2] = 0u;
+                s_xq[mr][sub_x * 4 + 3] = 0u;
+                if ((sub_x & 1) == 0) s_xd[mr][sub_x >> 1] = 0.f;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int b2 = 0; b2 < 2; ++b2) {
+            uint32_t b_lo[4], b_hi[4];
+            float dx0[4], dx1[4];
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                int mr_base = wm * 32 + mi * 8;
+                b_lo[mi] = s_xq[mr_base + g][b2 * 8 + t0];
+                b_hi[mi] = s_xq[mr_base + g][b2 * 8 + 4 + t0];
+                dx0[mi] = s_xd[mr_base + 2 * t0 + 0][b2];
+                dx1[mi] = s_xd[mr_base + 2 * t0 + 1][b2];
+            }
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                int wr0 = (wn * 2 + ni) * 16 + g;
+                int wr1 = wr0 + 8;
+                uint32_t a0_lo = s_wq[wr0][b2 * 8 + t0],     a1_lo = s_wq[wr1][b2 * 8 + t0];
+                uint32_t a0_hi = s_wq[wr0][b2 * 8 + 4 + t0], a1_hi = s_wq[wr1][b2 * 8 + 4 + t0];
+                float wd0 = s_wd[wr0][b2], wd1 = s_wd[wr1][b2];
+#pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+                    int c[4] = {0, 0, 0, 0};
+                    lf_imma_m16n8k16_s8(c, a0_lo, a1_lo, b_lo[mi]);
+                    lf_imma_m16n8k16_s8(c, a0_hi, a1_hi, b_hi[mi]);
+                    acc[ni][mi][0] = fmaf(wd0 * dx0[mi], (float)c[0], acc[ni][mi][0]);
+                    acc[ni][mi][1] = fmaf(wd0 * dx1[mi], (float)c[1], acc[ni][mi][1]);
+                    acc[ni][mi][2] = fmaf(wd1 * dx0[mi], (float)c[2], acc[ni][mi][2]);
+                    acc[ni][mi][3] = fmaf(wd1 * dx1[mi], (float)c[3], acc[ni][mi][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        int n0 = n_cta + (wn * 2 + ni) * 16 + g;
+        int n1 = n0 + 8;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            int m0 = m_cta + wm * 32 + mi * 8 + 2 * t0;
+            int m1 = m0 + 1;
+            if (m0 < a.m) {
+                if (n0 < a.n) qsc_write_out_elem(a.out, (int64_t)m0 * a.n + n0, n0, acc[ni][mi][0], a.mode, a.softcap, a.unpadded_n);
+                if (n1 < a.n) qsc_write_out_elem(a.out, (int64_t)m0 * a.n + n1, n1, acc[ni][mi][2], a.mode, a.softcap, a.unpadded_n);
+            }
+            if (m1 < a.m) {
+                if (n0 < a.n) qsc_write_out_elem(a.out, (int64_t)m1 * a.n + n0, n0, acc[ni][mi][1], a.mode, a.softcap, a.unpadded_n);
+                if (n1 < a.n) qsc_write_out_elem(a.out, (int64_t)m1 * a.n + n1, n1, acc[ni][mi][3], a.mode, a.softcap, a.unpadded_n);
+            }
+        }
+    }
+}
+
 // Fast NVFP4-specialized `IMMA.16816` kernels (zero format switch, zero `s_wm` smem/FMA, higher occupancy!).
 LF_DEV void qsc_unpack_nvfp4_sub16(
     const uint8_t* row_codes,

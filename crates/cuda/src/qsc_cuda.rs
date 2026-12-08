@@ -479,7 +479,17 @@ impl QscLinear {
                 4
             };
             let grid = [(self.rows as u32).div_ceil(rows_per_cta), 1, 1];
-            let kname = if m <= 4 && (self.cols & 31) == 0 {
+            let kname = if m == 1 && (self.cols & 255) == 0 && rows_per_cta == 4 {
+                match self.canonical {
+                    Canonical::Iq4Xs => "qsc_gemv_iq4xs_m1",
+                    Canonical::Q5K => "qsc_gemv_q5k_m1",
+                    Canonical::Q6K => "qsc_gemv_q6k_m1",
+                    Canonical::Q8 => "qsc_gemv_q8_m4",
+                    Canonical::Q4K => "qsc_gemv_q4k_m4",
+                    Canonical::Nvfp4 => "qsc_gemv_nvfp4_m4",
+                    _ => "qsc_gemv_dp4a",
+                }
+            } else if m <= 4 && (self.cols & 31) == 0 {
                 match self.canonical {
                     Canonical::Q8 => "qsc_gemv_q8_m4",
                     Canonical::Q4K => "qsc_gemv_q4k_m4",
@@ -494,11 +504,16 @@ impl QscLinear {
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         } else {
+            if self.canonical == Canonical::Iq4Xs && (self.cols & 255) == 0 && m >= 64 {
+                let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(128), 1];
+                return unsafe {
+                    kernels.launch("qsc_gemm_imma_iq4xs_64x128", &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+                };
+            }
             let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(32), 1];
-            let kname = if self.canonical == Canonical::Nvfp4 {
-                "qsc_gemm_imma_nvfp4_64x32"
-            } else {
-                "qsc_gemm_imma_64x32"
+            let kname = match self.canonical {
+                Canonical::Nvfp4 => "qsc_gemm_imma_nvfp4_64x32",
+                _ => "qsc_gemm_imma_64x32",
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         }
@@ -572,7 +587,17 @@ impl QscLinear {
                 4
             };
             let grid = [(self.rows as u32).div_ceil(rows_per_cta), 1, 1];
-            let kname = if m <= 4 && (self.cols & 31) == 0 {
+            let kname = if m == 1 && (self.cols & 255) == 0 && rows_per_cta == 4 {
+                match self.canonical {
+                    Canonical::Iq4Xs => "qsc_gemv_iq4xs_m1",
+                    Canonical::Q5K => "qsc_gemv_q5k_m1",
+                    Canonical::Q6K => "qsc_gemv_q6k_m1",
+                    Canonical::Q8 => "qsc_gemv_q8_m4",
+                    Canonical::Q4K => "qsc_gemv_q4k_m4",
+                    Canonical::Nvfp4 => "qsc_gemv_nvfp4_m4",
+                    _ => "qsc_gemv_dp4a",
+                }
+            } else if m <= 4 && (self.cols & 31) == 0 {
                 match self.canonical {
                     Canonical::Q8 => "qsc_gemv_q8_m4",
                     Canonical::Q4K => "qsc_gemv_q4k_m4",
@@ -587,11 +612,16 @@ impl QscLinear {
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         } else {
+            if self.canonical == Canonical::Iq4Xs && (self.cols & 255) == 0 && m >= 64 {
+                let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(128), 1];
+                return unsafe {
+                    kernels.launch("qsc_gemm_imma_iq4xs_64x128", &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+                };
+            }
             let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(32), 1];
-            let kname = if self.canonical == Canonical::Nvfp4 {
-                "qsc_gemm_imma_nvfp4_64x32"
-            } else {
-                "qsc_gemm_imma_64x32"
+            let kname = match self.canonical {
+                Canonical::Nvfp4 => "qsc_gemm_imma_nvfp4_64x32",
+                _ => "qsc_gemm_imma_64x32",
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         }

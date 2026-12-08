@@ -22,7 +22,7 @@ use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
 use std::sync::Arc;
 
-pub const QWEN35_DEFAULT_CHUNK: usize = 256;
+pub const QWEN35_DEFAULT_CHUNK: usize = 512;
 const Q35_SPLIT_K: usize = 16;
 const Q35_STATE_SLOTS: usize = 5;
 

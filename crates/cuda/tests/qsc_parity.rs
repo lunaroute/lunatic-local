@@ -435,8 +435,8 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
     sidecar::build(&g, &qsc_path, 4096)?;
     let sc = sidecar::Sidecar::open(&qsc_path)?;
 
-    // Test both `M = 4` (`qsc_gemv_dp4a`) and `M = 16` (`qsc_gemm_imma_64x32`)
-    for m in [4usize, 16usize] {
+    // Test `M = 1` (`qsc_gemv_*_m1`), `M = 4` (`qsc_gemv_*_m4`), `M = 16` (`64x32`), and `M = 64` (`iq4xs_64x128`)
+    for m in [1usize, 4usize, 16usize, 64usize] {
         let mut x_bf16 = Vec::with_capacity(m * k * 2);
         let mut x_f32_rows = Vec::with_capacity(m);
         for r in 0..m {

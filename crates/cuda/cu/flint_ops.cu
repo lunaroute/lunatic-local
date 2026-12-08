@@ -244,14 +244,32 @@ LF_KERNEL(fl_res_add_rmsnorm_q8, FlintElemArgs) {
     bool skip_add = (a.flags & 2) != 0 || (a.sub_in == nullptr);
 
     float ss = 0.f;
-    for (int i = tid; i < n; i += 256) {
-        float v = a.h[base + i];
-        if (!skip_add) {
-            float sv = sub_bf16 ? lf_bf(((const bf16_t*)a.sub_in)[base + i]) : ((const float*)a.sub_in)[base + i];
-            v += sv;
-            a.h[base + i] = v;
+    int n4 = n >> 2;
+    float4* h4 = (float4*)(a.h + base);
+    if (skip_add) {
+        for (int i4 = tid; i4 < n4; i4 += 256) {
+            float4 v = h4[i4];
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
         }
-        ss = fmaf(v, v, ss);
+    } else if (!sub_bf16) {
+        const float4* s4 = (const float4*)(((const float*)a.sub_in) + base);
+        for (int i4 = tid; i4 < n4; i4 += 256) {
+            float4 v = h4[i4];
+            float4 sv = __ldg(s4 + i4);
+            v.x += sv.x; v.y += sv.y; v.z += sv.z; v.w += sv.w;
+            h4[i4] = v;
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+        }
+    } else {
+        const uint2* sb = (const uint2*)(((const bf16_t*)a.sub_in) + base);
+        for (int i4 = tid; i4 < n4; i4 += 256) {
+            float4 v = h4[i4];
+            uint2 u = __ldg(sb + i4);
+            const bf16_t* bp = (const bf16_t*)&u;
+            v.x += lf_bf(bp[0]); v.y += lf_bf(bp[1]); v.z += lf_bf(bp[2]); v.w += lf_bf(bp[3]);
+            h4[i4] = v;
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+        }
     }
     ss = lf_warp_sum(ss);
     if (lane == 0) sm[wid] = ss;

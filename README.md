@@ -310,6 +310,17 @@ Measured on the identical AMD EPYC 7262 + RTX 3090 PCIe host on `ggml-org/Flint-
 
 Live HTTP E2E verified on `2× RTX 3090` (`TP=2`, `11,361 MiB / card` @ `ctx=32K`): `/v1/chat/completions` (greedy + sampled + SSE early disconnect recovery), `/v1/messages` (`"Red Planet?" -> "Mars"`), `/v1/decisions` (`3` Qs in **`328.5 ms`**, `65.5%` shared-state prefix cache hit, `is_billing=0.9967`, `team=billing 0.9999`), and `/v1/systemone` (`3` Qs in **`329.1 ms`**, `team=engineering 0.9992`).
 
+### 5. Qwen3.5-27B / Qwen3.8-27B (`qwen35`, 26.9B Dense/GDN Hybrid, `IQ4_XS`) on `1×` & `2×` RTX 3090
+
+Measured on the identical AMD EPYC 7262 + RTX 3090 PCIe host on `unsloth/Qwen3.5-27B-GGUF:Qwen3.5-27B-IQ4_XS.gguf` (`13.94 GiB`) against clean upstream `llama.cpp` `0a59041` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -ngl 99 -fa 1`). Because `qwen35` is 100% dense (`64` layers = `48` GDN + `16` gated GQA-6 `hd=256`), PCIe `TP=2` delivers **`1.54×` real decode scaling** (**`72.20 t/s`**, **`1.41×` faster than `llama.cpp` `-sm layer`** at only `7.67 GiB / card`) while `llama.cpp -sm row` fails to load. See [`recipes/qwen35-27b/qwen35-27b-rtx3090.md`](recipes/qwen35-27b/qwen35-27b-rtx3090.md).
+
+| GPUs | Engine / Mode | `pp512` | `pp2048` | `tg` Short | `tg128 @ 512` | `tg128 @ 2048` | VRAM / Card |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| **1× 3090** (`TP=1`) | **`lunatic-local` CUDA (`qwen35`, `iq4xs_64x128` + `iq4xs_m1`)** | **706.7 t/s** | **388.2 t/s** *(`64x32`)* | **47.00 t/s** *(21.28 ms/tok)* | **45.66 t/s** | **42.82 t/s** | **14.98 GiB** |
+| **1× 3090** | `llama.cpp` `0a59041` CUDA (`llama-bench`) | 1,909.6 t/s | 1,886.9 t/s | 51.22 t/s | — | — | ~15.4 GiB |
+| **2× 3090** (`TP=2` PCIe) | **`lunatic-local` CUDA (`HostMappedPush`)** | **593.5 t/s** *(`64x32`)* | **494.4 t/s** *(`64x32`)* | **72.20 t/s** *(13.85 ms/tok, **1.54×** TP scaling)* | **67.24 t/s** | **60.38 t/s** | **7.67 GiB** |
+| **2× 3090** (PCIe) | `llama.cpp` `0a59041` CUDA (`-sm row` / `-sm layer`) | 1,907.1 t/s | 2,665.1 t/s | *`-sm row` fails to load* | 51.39 t/s *(0% scaling)* | — | ~7.9 GiB |
+
 ## Benchmarks (AMD RDNA 3.5 — Radeon 890M `gfx1150`, RADV Vulkan)
 
 Measured on **AMD Ryzen AI 9 HX 370 w/ Radeon 890M** (`gfx1150`, RDNA 3.5, 16 CUs, DDR5-5600 =

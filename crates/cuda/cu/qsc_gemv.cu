@@ -417,6 +417,65 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q8_m4(const __grid
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q4k_m4(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<QSC_FMT_Q4K, 4>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q5k_m4(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<QSC_FMT_Q5K, 4>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q6k_m4(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<QSC_FMT_Q6K, 4>(a); }
+extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_iq4xs_m1(const __grid_constant__ QscLinearArgs a) {
+    if (a.m != 1 || a.k <= 0) return;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int row = (int)blockIdx.x * 4 + wid;
+    if (row >= a.n) return;
+
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    int n_blocks = a.k >> 8; // 256 elems/block
+    int n_b32 = a.k >> 5;
+    const uint8_t* rc = a.codes + (int64_t)row * n_blocks * 128;
+    const uint8_t* rp = a.params + (int64_t)row * n_blocks * 8;
+    const int32_t* xq4 = (const int32_t*)a.x;
+    const float2* xds = a.x_q8_ds;
+
+    float acc = 0.f;
+    int n_b32_round = (n_b32 + 31) & ~31;
+    for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
+        int blk = b32 >> 3;
+        int ib = b32 & 7;
+        uint2 p2 = make_uint2(0u, 0u);
+        if (ib == 0 && b32 < n_b32) {
+            p2 = __ldg((const uint2*)(rp + (int64_t)blk * 8));
+        }
+        int src_lane = lane & ~7;
+        p2.x = __shfl_sync(0xffffffffu, p2.x, src_lane);
+        p2.y = __shfl_sync(0xffffffffu, p2.y, src_lane);
+
+        if (b32 < n_b32) {
+            float d = __half2float(__ushort_as_half((uint16_t)(p2.x & 0xFFFFu)));
+            uint32_t scales_h = p2.x >> 16;
+            uint32_t ls = ((p2.y >> (4 * ib)) & 0xFu) | (((scales_h >> (2 * ib)) & 3u) << 4);
+            float dl = d * ((float)ls - 32.f) * tsc;
+
+            uint4 raw = __ldg((const uint4*)(rc + (int64_t)blk * 128 + ib * 16));
+            const int32_t* xm = xq4 + b32 * 8;
+            uint32_t w0 = qsc_iq4nl_4(raw.x & 0x0F0F0F0Fu);
+            uint32_t w1 = qsc_iq4nl_4(raw.y & 0x0F0F0F0Fu);
+            uint32_t w2 = qsc_iq4nl_4(raw.z & 0x0F0F0F0Fu);
+            uint32_t w3 = qsc_iq4nl_4(raw.w & 0x0F0F0F0Fu);
+            int idot = __dp4a((int)w0, xm[0], __dp4a((int)w1, xm[1], __dp4a((int)w2, xm[2], __dp4a((int)w3, xm[3], 0))));
+            w0 = qsc_iq4nl_4((raw.x >> 4) & 0x0F0F0F0Fu);
+            w1 = qsc_iq4nl_4((raw.y >> 4) & 0x0F0F0F0Fu);
+            w2 = qsc_iq4nl_4((raw.z >> 4) & 0x0F0F0F0Fu);
+            w3 = qsc_iq4nl_4((raw.w >> 4) & 0x0F0F0F0Fu);
+            idot = __dp4a((int)w0, xm[4], __dp4a((int)w1, xm[5], __dp4a((int)w2, xm[6], __dp4a((int)w3, xm[7], idot))));
+            float dx = __ldg(xds + b32 * 2).x;
+            acc = fmaf(dl * dx, (float)idot, acc);
+        }
+    }
+    float sum = lf_warp_sum(acc);
+    if (lane == 0) {
+        qsc_write_out_elem(a.out, row, row, sum, a.mode, a.softcap, a.unpadded_n);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q5k_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<QSC_FMT_Q5K, 1>(a); }
+extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q6k_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<QSC_FMT_Q6K, 1>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq4xs_m4(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<QSC_FMT_IQ4XS, 4>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_nvfp4_m4(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<QSC_FMT_NVFP4, 4>(a); }
 extern "C" __global__ __launch_bounds__(128, 2) void qsc_gemv_dp4a(const __grid_constant__ QscLinearArgs a) { qsc_gemv_dp4a_impl<-1, 8>(a); }
