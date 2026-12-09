@@ -59,7 +59,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 
 ## Quick Start
 
-### Prebuilt Linux Release (`x86_64`, Vulkan + CUDA `sm_120a` in one binary)
+### Prebuilt Linux Release (`x86_64`, Vulkan + CUDA `sm_120a` + `sm_86` in one binary)
 
 Every `v*` git tag builds and publishes `lunatic-local-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`
 (`glibc >= 2.35`; Vulkan and CUDA are loaded dynamically at runtime via `dlopen`, so no GPU SDK

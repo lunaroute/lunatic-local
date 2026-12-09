@@ -1,7 +1,7 @@
 # NVIDIA RTX 3090 (`sm_86`) `TP=1` & PCIe `TP=2` Native CUDA Support Across All Models (`lunatic-local`)
 
 **Date:** 2026-12-08  
-**Status:** Draft for Review  
+**Status:** Implemented & Verified (Milestones 1–4 + Optimization Waves 1–7 + Steps 1–4 complete on live `1×` & `2×` RTX 3090 PCIe; 8/8 decode clean sweep and 5/8 full prefill+decode clean sweeps over `llama.cpp` CUDA `sm_86`, zero `cuBLAS` / zero `NCCL`, `0` `racecheck` hazards)  
 **Branch:** `feat/rtx3090-cuda-tp`
 
 ---
