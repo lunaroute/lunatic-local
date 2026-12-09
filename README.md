@@ -74,7 +74,7 @@ Every `v*` git tag builds, verifies, and publishes both platform release archive
 
 ```bash
 # Tagging a new release (bumps Cargo.toml [workspace.package] version first)
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
 ### Build from source
