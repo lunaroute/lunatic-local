@@ -31,6 +31,31 @@ pub enum TpBulkMode {
     HostDmaBf16,
 }
 
+/// Select the fastest bulk prefill AllReduce mode over `PeerBarPush` (NVLink 3.0 or PCIe P2P BAR)
+/// across all three candidates: SM `DirectPush` (exact BF16), `PeerDmaBf16` (exact BF16 `cuMemcpyPeerAsync`),
+/// and `PeerDmaFp8` (1.88x compressed `cuMemcpyPeerAsync`). Prefers exact BF16 whenever within 0.5 us of FP8.
+pub fn pick_peer_bulk_mode(
+    no_dma: bool,
+    force_bf16: bool,
+    direct_us: f64,
+    peer_bf16_us: Option<f64>,
+    peer_fp8_us: Option<f64>,
+) -> TpBulkMode {
+    if no_dma {
+        return TpBulkMode::DirectPush;
+    }
+    let bf16_t = peer_bf16_us.unwrap_or(f64::INFINITY);
+    let fp8_t = if force_bf16 { f64::INFINITY } else { peer_fp8_us.unwrap_or(f64::INFINITY) };
+    let best_dma = bf16_t.min(fp8_t);
+    if !best_dma.is_finite() || direct_us <= best_dma + 0.5 {
+        return TpBulkMode::DirectPush;
+    }
+    if bf16_t <= fp8_t + 0.5 {
+        TpBulkMode::PeerDmaBf16
+    } else {
+        TpBulkMode::PeerDmaFp8
+    }
+}
 /// Select bulk prefill AllReduce path independently from small-vector decode transport.
 pub fn pick_bulk_mode(
     transport: TpTransportMode,
@@ -47,12 +72,11 @@ pub fn pick_bulk_mode(
             if dma_bf16 { TpBulkMode::HostDmaBf16 } else { TpBulkMode::HostDmaFp8 }
         }
         TpTransportMode::PeerBarPush => {
-            if let Some(pd_us) = peer_dma_us {
-                if pd_us + 0.5 < direct_push_us {
-                    return if dma_bf16 { TpBulkMode::PeerDmaBf16 } else { TpBulkMode::PeerDmaFp8 };
-                }
+            if dma_bf16 {
+                pick_peer_bulk_mode(false, true, direct_push_us, peer_dma_us, None)
+            } else {
+                pick_peer_bulk_mode(false, false, direct_push_us, None, peer_dma_us)
             }
-            TpBulkMode::DirectPush
         }
     }
 }
@@ -129,7 +153,38 @@ pub fn pick_best_pcie_pair(candidates: &[(usize, String)]) -> Option<[usize; 2]>
     best.map(|(_, p)| p)
 }
 
-/// Resolve `[ordinal]` (`tp=1`) or `[ord0, ord1]` (`tp=2`) from optional `--devices` / `LUNATIC_DEVICES` or PCIe topology.
+/// Pick the best 2-GPU pair preferring direct NVLink/P2P (`p2p_ranks` lower = faster),
+/// breaking ties with PCIe bus proximity (`pcie_pair_affinity_score`).
+pub fn pick_best_tp2_pair(candidates: &[(usize, String)], p2p_ranks: &[(usize, usize, i32)]) -> Option<[usize; 2]> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    let find_rank = |a: usize, b: usize| -> Option<i32> {
+        p2p_ranks
+            .iter()
+            .find(|&&(x, y, _)| (x == a && y == b) || (x == b && y == a))
+            .map(|&(_, _, r)| r)
+    };
+    // Score tuple: (has_p2p, inverted_perf_rank, pcie_affinity) — maximize!
+    let mut best: Option<((u8, i32, u32), [usize; 2])> = None;
+    for i in 0..candidates.len() {
+        for j in (i + 1)..candidates.len() {
+            let (oa, ba) = (&candidates[i].0, &candidates[i].1);
+            let (ob, bb) = (&candidates[j].0, &candidates[j].1);
+            let pcie = pcie_pair_affinity_score(ba, bb);
+            let key = match find_rank(*oa, *ob) {
+                Some(r) => (1u8, i32::MAX.saturating_sub(r), pcie),
+                None => (0u8, 0i32, pcie),
+            };
+            if best.is_none_or(|(bk, _)| key > bk) {
+                best = Some((key, [*oa, *ob]));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Resolve `[ordinal]` (`tp=1`) or `[ord0, ord1]` (`tp=2`) from optional `--devices` / `LUNATIC_DEVICES` or NVLink/PCIe topology.
 pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Result<Vec<Device>> {
     ensure!(tp_size == 1 || tp_size == 2, "only TP=1 and TP=2 are supported (got TP={tp_size})");
     let env_devs = std::env::var("LUNATIC_DEVICES").ok();
@@ -158,15 +213,25 @@ pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Res
 
     let count = Device::count()?;
     ensure!(count >= 2, "--tp 2 requested, but only {count} CUDA GPU(s) detected");
+    let mut devs = Vec::with_capacity(count);
     let mut cands = Vec::with_capacity(count);
     for ord in 0..count {
         let d = Device::get(ord)?;
         if d.sm()?.cc_num() >= 80 {
             let bus = d.pci_bus_id().unwrap_or_default();
             cands.push((ord, bus));
+            devs.push(d);
         }
     }
-    let pair = pick_best_pcie_pair(&cands).unwrap_or([0, 1]);
+    let mut p2p_ranks = Vec::new();
+    for i in 0..devs.len() {
+        for j in (i + 1)..devs.len() {
+            if let Some(rank) = devs[i].p2p_perf_rank(&devs[j]) {
+                p2p_ranks.push((devs[i].ordinal(), devs[j].ordinal(), rank));
+            }
+        }
+    }
+    let pair = pick_best_tp2_pair(&cands, &p2p_ranks).unwrap_or([0, 1]);
     Ok(vec![Device::get(pair[0])?, Device::get(pair[1])?])
 }
 
@@ -750,19 +815,29 @@ impl Tp2Comm {
         let Some((bulk_rows, bulk_hidden)) = (!no_dma).then(|| bulk_bench_shape(slot_stride_elems, dma_min)).flatten() else {
             return Ok(TpBulkMode::DirectPush);
         };
-        let dma_cand_mode = if dma_bf16 { TpBulkMode::PeerDmaBf16 } else { TpBulkMode::PeerDmaFp8 };
         let direct_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, TpBulkMode::DirectPush)?;
         let direct_us = Self::bench_endpoints_shape(&direct_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 16, 32)
             .unwrap_or(f64::INFINITY) * 1e6;
         drop(direct_cand);
 
-        let peer_dma_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, dma_cand_mode)?;
-        let peer_dma_us = Self::bench_endpoints_shape(&peer_dma_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 16, 32)
+        let peer_bf16_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, TpBulkMode::PeerDmaBf16)?;
+        let peer_bf16_us = Self::bench_endpoints_shape(&peer_bf16_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 16, 32)
             .ok()
             .map(|s| s * 1e6);
-        drop(peer_dma_cand);
+        drop(peer_bf16_cand);
 
-        Ok(pick_bulk_mode(TpTransportMode::PeerBarPush, no_dma, dma_bf16, peer_dma_us, direct_us))
+        let peer_fp8_us = if dma_bf16 {
+            None
+        } else {
+            let peer_fp8_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, TpBulkMode::PeerDmaFp8)?;
+            let us = Self::bench_endpoints_shape(&peer_fp8_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 16, 32)
+                .ok()
+                .map(|s| s * 1e6);
+            drop(peer_fp8_cand);
+            us
+        };
+
+        Ok(pick_peer_bulk_mode(no_dma, dma_bf16, direct_us, peer_bf16_us, peer_fp8_us))
     }
 
     /// Open and auto-tune a `TP=2` PCIe communication ring between `(ctx0, ctx1)`.

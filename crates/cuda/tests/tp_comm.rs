@@ -232,6 +232,36 @@ fn bulk_bench_shape_and_ring_sync_idx_respect_dma_min_and_ring_slots() {
 }
 
 #[test]
+fn tp2_pair_picker_prefers_nvlink_rank_over_pcie_bus_and_3way_peer_bulk_selector() {
+    use cuda::tp::{pick_best_tp2_pair, pick_peer_bulk_mode, TpBulkMode};
+    // 4x A6000 where (0,1) share PCIe quadrant (`01`/`02`) with NO NVLink, while (2,3) have NVLink (rank 0)!
+    let cards = vec![
+        (0usize, "0000:01:00.0".to_string()),
+        (1usize, "0000:02:00.0".to_string()),
+        (2usize, "0000:41:00.0".to_string()),
+        (3usize, "0000:81:00.0".to_string()),
+    ];
+    // Without P2P ranks -> falls back identically to PCIe affinity (0, 1)
+    assert_eq!(pick_best_tp2_pair(&cards, &[]), Some([0, 1]));
+    // With NVLink (rank 0) between (2, 3) and PCIe P2P (rank 3) between (0, 1) -> picks NVLink pair [2, 3]!
+    assert_eq!(pick_best_tp2_pair(&cards, &[(0, 1, 3), (2, 3, 0)]), Some([2, 3]));
+    // Equal P2P ranks break ties by PCIe affinity
+    assert_eq!(pick_best_tp2_pair(&cards, &[(0, 1, 1), (2, 3, 1)]), Some([0, 1]));
+
+    // 3-way PeerBarPush bulk selector: DirectPush vs PeerDmaBf16 vs PeerDmaFp8
+    // NVLink: DirectPush fastest -> keeps exact BF16 DirectPush
+    assert_eq!(pick_peer_bulk_mode(false, false, 14.0, Some(18.0), Some(20.0)), TpBulkMode::DirectPush);
+    // NVLink: PeerDmaBf16 faster than DirectPush and within 0.5 us of FP8 -> exact BF16 PeerDmaBf16!
+    assert_eq!(pick_peer_bulk_mode(false, false, 24.0, Some(15.2), Some(15.0)), TpBulkMode::PeerDmaBf16);
+    // PCIe P2P BAR: PeerDmaFp8 clearly fastest -> PeerDmaFp8
+    assert_eq!(pick_peer_bulk_mode(false, false, 80.0, Some(48.0), Some(27.0)), TpBulkMode::PeerDmaFp8);
+    // Explicit BF16 DMA flag avoids FP8 even when FP8 is faster
+    assert_eq!(pick_peer_bulk_mode(false, true, 80.0, Some(48.0), Some(27.0)), TpBulkMode::PeerDmaBf16);
+    // Explicit NO_DMA always picks DirectPush
+    assert_eq!(pick_peer_bulk_mode(true, false, 80.0, Some(48.0), Some(27.0)), TpBulkMode::DirectPush);
+}
+
+#[test]
 fn tp2_peer_dma_bulk_allreduce_matches_cpu_reference() -> Result<()> {
     use cuda::tp::TpBulkMode;
     if !has_cuda_gpu() {

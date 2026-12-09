@@ -210,6 +210,40 @@ impl Device {
         )?;
         Ok(can != 0)
     }
+
+    /// Returns bidirectional P2P performance rank (`CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK`,
+    /// lower = faster, e.g. NVLink < PCIe P2P) if direct peer access is supported in both directions.
+    pub fn p2p_perf_rank(&self, peer: &Device) -> Option<i32> {
+        if self.raw == peer.raw {
+            return None;
+        }
+        if !self.can_access_peer(peer).ok()? || !peer.can_access_peer(self).ok()? {
+            return None;
+        }
+        let mut r01 = 0i32;
+        let mut r10 = 0i32;
+        let ok01 = unsafe {
+            sys::cuDeviceGetP2PAttribute(
+                &mut r01,
+                sys::CUdevice_P2PAttribute::CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK,
+                self.raw,
+                peer.raw,
+            )
+        } == sys::CUresult::CUDA_SUCCESS;
+        let ok10 = unsafe {
+            sys::cuDeviceGetP2PAttribute(
+                &mut r10,
+                sys::CUdevice_P2PAttribute::CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK,
+                peer.raw,
+                self.raw,
+            )
+        } == sys::CUresult::CUDA_SUCCESS;
+        if ok01 && ok10 {
+            Some(r01.max(r10))
+        } else {
+            None
+        }
+    }
 }
 
 struct CtxInner {
