@@ -553,7 +553,7 @@ impl<'a> LinearWeightRef<'a> {
         // 1a. Ampere (`!has_fp8_hw()`, e.g. sm_86 RTX A6000 / 3090): direct `W8(E4M3/MXFP8) x A16(BF16)`
         //     `128x128x64` `HMMA.16816.F32.BF16` — skips `ink2_mxfp8_quant_x` and inner-loop E4M3 dequant!
         if !kernels.sm.has_fp8_hw()
-            && m >= 32
+            && m >= 64
             && k.is_multiple_of(64)
             && (codes_ptr & 15) == 0
             && (x_ptr & 15) == 0
