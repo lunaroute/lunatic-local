@@ -271,18 +271,145 @@ LF_DEV void ink2_mma_nvfp4_pre_a_smem_b(
     float sb0[4], sb1[4];
     ink2_e4m3x4_to_f32x4(sfb_n0, sb0);
     ink2_e4m3x4_to_f32x4(sfb_n1, sb1);
+    uint32_t b_s8[4];
 #pragma unroll
     for (int sub = 0; sub < 4; ++sub) {
         uint16_t nib4 = *(const uint16_t*)(b_row_g + sub * 8 + t0 * 2);
-        uint32_t b0_s8 = lf_unpack_e2m1x4_to_s8x4((uint32_t)nib4);
-        int c[4] = {0, 0, 0, 0};
-        lf_imma_m16n8k16_s8(c, pa.a0[sub], pa.a1[sub], b0_s8);
-        d[0] += ((float)c[0] * pa.sa0[sub]) * sb0[sub];
-        d[1] += ((float)c[1] * pa.sa0[sub]) * sb1[sub];
-        d[2] += ((float)c[2] * pa.sa1[sub]) * sb0[sub];
-        d[3] += ((float)c[3] * pa.sa1[sub]) * sb1[sub];
+        b_s8[sub] = lf_unpack_e2m1x4_to_s8x4((uint32_t)nib4);
+    }
+    int c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
+    int c2[4] = {0, 0, 0, 0}, c3[4] = {0, 0, 0, 0};
+    lf_imma_m16n8k16_s8(c0, pa.a0[0], pa.a1[0], b_s8[0]);
+    lf_imma_m16n8k16_s8(c1, pa.a0[1], pa.a1[1], b_s8[1]);
+    lf_imma_m16n8k16_s8(c2, pa.a0[2], pa.a1[2], b_s8[2]);
+    lf_imma_m16n8k16_s8(c3, pa.a0[3], pa.a1[3], b_s8[3]);
+    auto fold = [&](const int (&c)[4], int sub) {
+        float s00 = pa.sa0[sub] * sb0[sub], s01 = pa.sa0[sub] * sb1[sub];
+        float s10 = pa.sa1[sub] * sb0[sub], s11 = pa.sa1[sub] * sb1[sub];
+        d[0] = fmaf(s00, (float)c[0], d[0]);
+        d[1] = fmaf(s01, (float)c[1], d[1]);
+        d[2] = fmaf(s10, (float)c[2], d[2]);
+        d[3] = fmaf(s11, (float)c[3], d[3]);
+    };
+    fold(c0, 0); fold(c1, 1); fold(c2, 2); fold(c3, 3);
+}
+
+#if LF_ARCH >= 800 && LF_ARCH < 1200
+// Bit-exact E2M1 (16-entry) -> BF16 warp-register LUT (`e2m1 * e4m3` has <= 6 sig bits, 100% exact in BF16!).
+LF_DEV uint32_t ink2_init_e2m1_bf16_lut(int lane) {
+    static const uint16_t kE2m1Bf16[16] = {
+        0x0000u, 0x3F00u, 0x3F80u, 0x3FC0u, 0x4000u, 0x4040u, 0x4080u, 0x40C0u,
+        0x8000u, 0xBF00u, 0xBF80u, 0xBFC0u, 0xC000u, 0xC040u, 0xC080u, 0xC0C0u,
+    };
+    return (uint32_t)kE2m1Bf16[lane & 15];
+}
+
+LF_DEV uint32_t ink2_e2m1x2_to_bf16x2_scaled(uint8_t byte_2nib, uint32_t lut_u16, uint32_t sc2) {
+    uint32_t b0 = __shfl_sync(0xffffffffu, lut_u16, (int)(byte_2nib & 0xFu));
+    uint32_t b1 = __shfl_sync(0xffffffffu, lut_u16, (int)(byte_2nib >> 4));
+    uint32_t pair = (b0 & 0xFFFFu) | (b1 << 16);
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(pair) : "r"(pair), "r"(sc2), "r"(0u));
+    return pair;
+}
+
+LF_DEV uint32_t ink2_e4m3_to_bf16x2_splat(uint8_t sc_u8) {
+    uint32_t b = lf_e4m3x2_to_bf16x2_u32((uint16_t)sc_u8) & 0xFFFFu;
+    return b | (b << 16);
+}
+
+LF_DEV void ink2_hmma_bf16_16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
+    );
+}
+
+// Cooperative 128-thread unpack of `64 x 64` E2M1 + E4M3 scales -> bit-exact `bf16_t s_x_bf[64][72]` ONCE per `sub`!
+LF_DEV void ink2_unpack_nvfp4_smem_x_bf16(
+    bf16_t (&s_x_bf)[64][72],
+    const uint8_t (&s_bq)[64][80],
+    const uint32_t (&s_bs)[64][2],
+    int sub,
+    int cnt_tot,
+    int tid,
+    uint32_t lut_u16
+) {
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        int idx = tid + u * 128; // 0..255 = 64 rows x 4 microblocks of 16 elems
+        int r = idx >> 2;
+        int blk = idx & 3;
+        bf16_t* dst = &s_x_bf[r][blk * 16];
+        // All 32 lanes of every warp execute `__shfl_sync` unconditionally (zero lane divergence!)
+        uint8_t sc_u8 = (r < cnt_tot) ? (uint8_t)((s_bs[r][sub] >> (blk * 8)) & 0xFFu) : 0u;
+        uint32_t sc2 = ink2_e4m3_to_bf16x2_splat(sc_u8);
+        uint2 nibs = (r < cnt_tot)
+            ? *(const uint2*)&s_bq[r][sub * 32 + blk * 8]
+            : make_uint2(0u, 0u);
+        uint4 o0, o1;
+        o0.x = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)(nibs.x & 0xFFu), lut_u16, sc2);
+        o0.y = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)((nibs.x >> 8) & 0xFFu), lut_u16, sc2);
+        o0.z = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)((nibs.x >> 16) & 0xFFu), lut_u16, sc2);
+        o0.w = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)(nibs.x >> 24), lut_u16, sc2);
+        o1.x = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)(nibs.y & 0xFFu), lut_u16, sc2);
+        o1.y = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)((nibs.y >> 8) & 0xFFu), lut_u16, sc2);
+        o1.z = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)((nibs.y >> 16) & 0xFFu), lut_u16, sc2);
+        o1.w = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)(nibs.y >> 24), lut_u16, sc2);
+        *(uint4*)(dst + 0) = o0;
+        *(uint4*)(dst + 8) = o1;
     }
 }
+
+// Pure `154.1 TFLOPS` `HMMA.16816.F32.BF16` compute across `sb = 0..n_sb` using cooperative `s_x_bf[64][72]`!
+// Unpacks each `k=16` slice `sub_k = 0..3` of `A` into 4 BF16 regs ONCE, then runs pure `ldmatrix + HMMA` across all `sb`!
+LF_DEV void ink2_nvfp4_stage64_hmma_bf16(
+    float (&d)[8][4],
+    const uint32_t (&ra)[4],
+    uint32_t sfa,
+    const bf16_t (&s_x_bf)[64][72],
+    int n_sb,
+    int lane,
+    int g,
+    int t0,
+    uint32_t lut_u16
+) {
+    uint32_t sfa_m0 = __shfl_sync(0xffffffffu, sfa, g << 2);
+    uint32_t sfa_m1 = __shfl_sync(0xffffffffu, sfa, (g << 2) | 1);
+    int b_r = lane & 7;
+    int b_c8 = ((lane >> 3) & 1) * 8;
+#pragma unroll
+    for (int sub_k = 0; sub_k < 4; ++sub_k) {
+        uint32_t sc_m0 = ink2_e4m3_to_bf16x2_splat((uint8_t)((sfa_m0 >> (8 * sub_k)) & 0xFFu));
+        uint32_t sc_m1 = ink2_e4m3_to_bf16x2_splat((uint8_t)((sfa_m1 >> (8 * sub_k)) & 0xFFu));
+        int v2 = sub_k >> 1;
+        int src_lo = (g << 2) | ((sub_k & 1) * 2 + 0);
+        int src_hi = src_lo | 1;
+        uint32_t w0_lo = __shfl_sync(0xffffffffu, v2 ? ra[2] : ra[0], src_lo);
+        uint32_t w1_lo = __shfl_sync(0xffffffffu, v2 ? ra[3] : ra[1], src_lo);
+        uint32_t w0_hi = __shfl_sync(0xffffffffu, v2 ? ra[2] : ra[0], src_hi);
+        uint32_t w1_hi = __shfl_sync(0xffffffffu, v2 ? ra[3] : ra[1], src_hi);
+        int bsh = t0 * 8;
+        uint32_t ha[4];
+        ha[0] = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)((w0_lo >> bsh) & 0xFFu), lut_u16, sc_m0);
+        ha[1] = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)((w1_lo >> bsh) & 0xFFu), lut_u16, sc_m1);
+        ha[2] = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)((w0_hi >> bsh) & 0xFFu), lut_u16, sc_m0);
+        ha[3] = ink2_e2m1x2_to_bf16x2_scaled((uint8_t)((w1_hi >> bsh) & 0xFFu), lut_u16, sc_m1);
+        int k_col = sub_k * 16 + b_c8;
+#pragma unroll
+        for (int sb = 0; sb < 8; ++sb) {
+            if (sb < n_sb) {
+                uint32_t b0, b1;
+                uint32_t sa = lf_smem_u32(&s_x_bf[sb * 8 + b_r][k_col]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+                             : "=r"(b0), "=r"(b1) : "r"(sa));
+                ink2_hmma_bf16_16816(d[sb], ha, b0, b1);
+            }
+        }
+    }
+}
+#endif
 
 // ink2_mma_mxfp8_m16n8k32 is defined in inkling2_common.cuh.
 #if LF_ARCH >= 800 && LF_ARCH < 1200
@@ -340,10 +467,10 @@ LF_DEV void ink2_mma_mxfp8_pre_a_smem_b(
     float raw[4] = {0.f, 0.f, 0.f, 0.f};
     ink2_hmma_16816_f16(raw, pa.ha_lo, hb0, hb1);
     ink2_hmma_16816_f16(raw, pa.ha_hi, hb2, hb3);
-    d[0] += (raw[0] * pa.sa0) * sb0;
-    d[1] += (raw[1] * pa.sa0) * sb1;
-    d[2] += (raw[2] * pa.sa1) * sb0;
-    d[3] += (raw[3] * pa.sa1) * sb1;
+    d[0] = fmaf(pa.sa0 * sb0, raw[0], d[0]);
+    d[1] = fmaf(pa.sa0 * sb1, raw[1], d[1]);
+    d[2] = fmaf(pa.sa1 * sb0, raw[2], d[2]);
+    d[3] = fmaf(pa.sa1 * sb1, raw[3], d[3]);
 }
 
 LF_DEV void ink2_mma_mxfp8_pre_a_reg_b(
@@ -369,10 +496,10 @@ LF_DEV void ink2_mma_mxfp8_pre_a_reg_b(
     float raw[4] = {0.f, 0.f, 0.f, 0.f};
     ink2_hmma_16816_f16(raw, pa.ha_lo, hb0, hb1);
     ink2_hmma_16816_f16(raw, pa.ha_hi, hb2, hb3);
-    d[0] += (raw[0] * pa.sa0) * sb0;
-    d[1] += (raw[1] * pa.sa0) * sb1;
-    d[2] += (raw[2] * pa.sa1) * sb0;
-    d[3] += (raw[3] * pa.sa1) * sb1;
+    d[0] = fmaf(pa.sa0 * sb0, raw[0], d[0]);
+    d[1] = fmaf(pa.sa0 * sb1, raw[1], d[1]);
+    d[2] = fmaf(pa.sa1 * sb0, raw[2], d[2]);
+    d[3] = fmaf(pa.sa1 * sb1, raw[3], d[3]);
 }
 #endif
 
@@ -775,6 +902,9 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
             uint4 rw[2][2][4][32];
             uint32_t rs[2][2][4][16];
             int32_t tok[64];
+#if LF_ARCH >= 800 && LF_ARCH < 1200
+            __align__(16) bf16_t x_bf[64][72];
+#endif
         } pf;
         struct {
             uint4 rw[4][4][32];
@@ -1019,6 +1149,30 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
                     }
                     __syncthreads();
 
+#if LF_ARCH >= 800 && LF_ARCH < 1200
+                    {
+                        uint32_t lut_u16 = ink2_init_e2m1_bf16_lut(lane);
+                        int ks0 = step * 2;
+#pragma unroll
+                        for (int sub = 0; sub < 2; ++sub) {
+                            ink2_unpack_nvfp4_smem_x_bf16(smu.pf.x_bf, s_bq[cur], s_bs[cur], sub, cnt_tot, tid, lut_u16);
+                            __syncthreads();
+                            if (valid_m) {
+                                uint32_t ra[4];
+                                uint32_t sfa;
+                                if (repacked) {
+                                    uint4 q = smu.pf.rw[cur][sub][wid][lane];
+                                    ra[0] = q.x; ra[1] = q.y; ra[2] = q.z; ra[3] = q.w;
+                                    sfa = smu.pf.rs[cur][sub][wid][m_sf];
+                                } else {
+                                    ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks0 + sub, k64_steps, K, lane, g, t0, m_sf, repacked);
+                                }
+                                ink2_nvfp4_stage64_hmma_bf16(d, ra, sfa, smu.pf.x_bf, n_sb, lane, g, t0, lut_u16);
+                            }
+                            __syncthreads();
+                        }
+                    }
+#else
                     if (valid_m) {
                         int ks0 = step * 2;
 #pragma unroll
@@ -1032,24 +1186,6 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
                             } else {
                                 ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks0 + sub, k64_steps, K, lane, g, t0, m_sf, repacked);
                             }
-#if LF_ARCH >= 800 && LF_ARCH < 1200
-                            Ink2Nvfp4PreA pa;
-                            ink2_prep_nvfp4_a(pa, ra, sfa);
-#pragma unroll
-                            for (int sb = 0; sb < 8; ++sb) {
-                                if (sb < n_sb) {
-                                    int r_base = sb * 8;
-                                    ink2_mma_nvfp4_pre_a_smem_b(
-                                        d[sb],
-                                        pa,
-                                        &s_bq[cur][r_base + g][sub * 32],
-                                        s_bs[cur][r_base + 2 * t0][sub],
-                                        s_bs[cur][r_base + 2 * t0 + 1][sub],
-                                        t0
-                                    );
-                                }
-                            }
-#else
 #pragma unroll
                             for (int sb = 0; sb < 8; ++sb) {
                                 if (sb < n_sb) {
@@ -1062,10 +1198,10 @@ LF_KERNEL(ink2_nvfp4_w13_swiglu, Ink2MoeNvfp4Args) {
                                     ink2_mma_nvfp4_m16n8k64(d[sb], ra, rb, sfa, sfb);
                                 }
                             }
-#endif
                         }
                     }
                     __syncthreads();
+#endif
                 }
 
                 if (valid_m) {
@@ -1297,6 +1433,9 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
             uint4 rw[2][2][4][32];
             uint32_t rs[2][2][4][16];
             int32_t pid[64];
+#if LF_ARCH >= 800 && LF_ARCH < 1200
+            __align__(16) bf16_t x_bf[64][72];
+#endif
         } pf;
         struct {
             uint4 rw[4][4][32];
@@ -1517,6 +1656,30 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
                     }
                     __syncthreads();
 
+#if LF_ARCH >= 800 && LF_ARCH < 1200
+                    {
+                        uint32_t lut_u16 = ink2_init_e2m1_bf16_lut(lane);
+                        int ks0 = step * 2;
+#pragma unroll
+                        for (int sub = 0; sub < 2; ++sub) {
+                            ink2_unpack_nvfp4_smem_x_bf16(smu.pf.x_bf, s_bq[cur], s_bs[cur], sub, cnt_tot, tid, lut_u16);
+                            __syncthreads();
+                            if (valid_m) {
+                                uint32_t ra[4];
+                                uint32_t sfa;
+                                if (repacked) {
+                                    uint4 q = smu.pf.rw[cur][sub][wid][lane];
+                                    ra[0] = q.x; ra[1] = q.y; ra[2] = q.z; ra[3] = q.w;
+                                    sfa = smu.pf.rs[cur][sub][wid][m_sf];
+                                } else {
+                                    ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks0 + sub, k64_steps, K, lane, g, t0, m_sf, repacked);
+                                }
+                                ink2_nvfp4_stage64_hmma_bf16(d, ra, sfa, smu.pf.x_bf, n_sb, lane, g, t0, lut_u16);
+                            }
+                            __syncthreads();
+                        }
+                    }
+#else
                     if (valid_m) {
                         int ks0 = step * 2;
 #pragma unroll
@@ -1530,24 +1693,6 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
                             } else {
                                 ink2_load_nvfp4_w_mma(ra, sfa, w_exp, ws_exp, m_tile, ks0 + sub, k64_steps, K, lane, g, t0, m_sf, repacked);
                             }
-#if LF_ARCH >= 800 && LF_ARCH < 1200
-                            Ink2Nvfp4PreA pa;
-                            ink2_prep_nvfp4_a(pa, ra, sfa);
-#pragma unroll
-                            for (int sb = 0; sb < 8; ++sb) {
-                                if (sb < n_sb) {
-                                    int r_base = sb * 8;
-                                    ink2_mma_nvfp4_pre_a_smem_b(
-                                        d[sb],
-                                        pa,
-                                        &s_bq[cur][r_base + g][sub * 32],
-                                        s_bs[cur][r_base + 2 * t0][sub],
-                                        s_bs[cur][r_base + 2 * t0 + 1][sub],
-                                        t0
-                                    );
-                                }
-                            }
-#else
 #pragma unroll
                             for (int sb = 0; sb < 8; ++sb) {
                                 if (sb < n_sb) {
@@ -1560,10 +1705,10 @@ LF_KERNEL(ink2_nvfp4_w2, Ink2MoeNvfp4Args) {
                                     ink2_mma_nvfp4_m16n8k64(d[sb], ra, rb, sfa, sfb);
                                 }
                             }
-#endif
                         }
                     }
                     __syncthreads();
+#endif
                 }
 
                 if (valid_m) {

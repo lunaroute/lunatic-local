@@ -861,6 +861,10 @@ impl Module {
             || name == "q4_qsa_prefill_tc"
             || name == "fl_attn_prefill_tc"
             || name == "ink2_w8a16_hmma_bf16_128x128"
+            || name == "ink2_nvfp4_w13_swiglu"
+            || name == "ink2_nvfp4_w2"
+            || name == "ink2_mxfp8_w13_swiglu"
+            || name == "ink2_mxfp8_w2"
         {
             // Unlock full 100 KiB shared memory carveout on sm_86 so 40 KiB double-buffered HMMA tiles run at 2 CTAs/SM!
             let _ = unsafe {
