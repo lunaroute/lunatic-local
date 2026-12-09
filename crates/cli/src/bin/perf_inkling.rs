@@ -441,6 +441,31 @@ fn run_cuda(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!(
+            "perf_inkling ({}) — Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness
+
+USAGE:
+  perf_inkling --model <MODEL.gguf | CKPT_DIR> [OPTIONS]
+
+OPTIONS:
+  --model <PATH>                  Path to Inkling-2 GGUF or HuggingFace safetensors directory
+  --draft <DSPARK.gguf>           Path to DSpark speculative draft GGUF
+  --no-draft                      Disable speculative decoding (`M=1` baseline)
+  --n-draft <N>                   Draft tokens per round
+  --spec-margin <FLOAT>           Near-lossless top-1 logit margin (e.g. 0.7)
+  --iters <N>                     Tokens to decode [default: 128]
+  --pp <N>                        Prompt prefill benchmark token count
+  --ctx <TOKENS>                  Context capacity [default: 32768 on CUDA]
+  --tp <1|2>                      CUDA tensor-parallel GPU count [default: 1]
+  --devices <d0[,d1]>             CUDA device ordinals
+  --ppl <TEXT_FILE>               Evaluate perplexity over a text file
+  --niah <TOKENS>                 Run long-context Needle-In-A-Haystack evaluation
+  --verify-parity                 Run greedy parity verification fixtures",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
     let flag_u32 = |name: &str, default: u32| -> u32 {
         args.iter()
             .position(|a| a == name)

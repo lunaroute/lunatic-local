@@ -68,7 +68,10 @@ for bin in lunatic-local perf_inkling; do
   cp "${BIN_DIR}/${bin}" "${STAGE_DIR}/${bin}"
   strip "${STAGE_DIR}/${bin}"
 done
+"${STAGE_DIR}/lunatic-local" --help >/dev/null
+"${STAGE_DIR}/perf_inkling" --help >/dev/null
 cp README.md "${STAGE_DIR}/README.md"
+cp AGENTS.md "${STAGE_DIR}/AGENTS.md"
 
 tar -C "${OUT_DIR}" -czf "${OUT_DIR}/${ASSET_BASE}.tar.gz" "${ASSET_BASE}"
 rm -rf "${STAGE_DIR}"

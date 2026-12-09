@@ -93,8 +93,12 @@ if [[ "${POST_STRIP_VER}" != "lunatic-local ${EXPECTED_VER}" ]]; then
   echo "post-strip version check failed: got '${POST_STRIP_VER}'" >&2
   exit 1
 fi
+"${STAGE_DIR}/lunatic-local" --help >/dev/null
+"${STAGE_DIR}/perf_graph" --help >/dev/null
+"${STAGE_DIR}/perf_inkling" --help >/dev/null
 
 cp README.md "${STAGE_DIR}/README.md"
+cp AGENTS.md "${STAGE_DIR}/AGENTS.md"
 
 COPYFILE_DISABLE=1 tar -C "${OUT_DIR}" -czf "${OUT_DIR}/${ASSET_BASE}.tar.gz" "${ASSET_BASE}"
 rm -rf "${STAGE_DIR}"

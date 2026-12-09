@@ -6,7 +6,210 @@ pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
 }
 
-pub const BOOL_FLAGS: &[&str] = &["--no-draft", "--no-mmproj", "--bf16", "--kv-bf16", "--kv-fp8", "--ple-gpu", "--ple-cpu"];
+pub const BOOL_FLAGS: &[&str] = &[
+    "--help",
+    "-h",
+    "--version",
+    "-V",
+    "--no-draft",
+    "--no-mmproj",
+    "--bf16",
+    "--kv-bf16",
+    "--kv-fp8",
+    "--ple-gpu",
+    "--ple-cpu",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpTopic {
+    Overview,
+    Serve,
+    Info,
+    Bench,
+    Sidecar,
+}
+
+fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
+    match cmd {
+        "serve" => Some(HelpTopic::Serve),
+        "info" => Some(HelpTopic::Info),
+        "bench" => Some(HelpTopic::Bench),
+        "sidecar" => Some(HelpTopic::Sidecar),
+        _ => None,
+    }
+}
+
+/// Detect `--help`, `-h`, or `help [command]` anywhere in `args` (excluding `argv[0]`).
+pub fn detect_help_topic(args: &[String]) -> Option<HelpTopic> {
+    let has_help_flag = args.iter().any(|a| a == "--help" || a == "-h");
+    let pos = parse_positional(args, BOOL_FLAGS);
+    if pos.first().copied() == Some("help") {
+        return Some(pos.get(1).and_then(|c| topic_from_cmd(c)).unwrap_or(HelpTopic::Overview));
+    }
+    if has_help_flag {
+        return Some(pos.first().and_then(|c| topic_from_cmd(c)).unwrap_or(HelpTopic::Overview));
+    }
+    None
+}
+
+pub fn render_help(topic: HelpTopic) -> String {
+    let ver = version_string();
+    match topic {
+        HelpTopic::Overview => format!(
+            "{ver} — High-throughput local LLM/VLM inference & calibrated decision server
+Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86 (Linux)
+Architectures: qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, inkling2_loop, flint, mmproj ViT
+
+USAGE:
+  lunatic-local <COMMAND> [OPTIONS]
+
+COMMANDS:
+  serve <model.gguf | ckpt_dir>   Start the local HTTP server (OpenAI, Anthropic & SystemOne APIs)
+  info <model.gguf>               Inspect model architecture & estimate GPU memory budget before loading
+  sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
+  bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
+  help [command]                  Show general help or detailed help for a specific command
+
+GLOBAL OPTIONS:
+  -h, --help                      Print help information (use `lunatic-local <COMMAND> --help` for details)
+  -V, --version                   Print version (`{ver}`)
+
+KEY `serve` OPTIONS:
+  --host <IP>                     Bind IP address [default: 127.0.0.1]
+  --port <PORT>                   Listen TCP port [default: 8080]
+  --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
+  --slots <N>                     Concurrent continuous-batching KV slots [default: 1]
+  --draft <DRAFT.gguf>            Speculative draft GGUF (DSpark / MTP drafter)
+  --no-draft                      Disable automatic speculative decoding / MTP
+  --n-draft <N>                   Override speculative draft depth per verification step
+  --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
+  --reasoning-effort <LEVEL>      Default reasoning effort: none | minimal | low | medium | high | xhigh | max
+  --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
+  --no-mmproj                     Disable automatic sibling mmproj vision loading
+  --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
+  --bf16                          Force BF16 compute path where supported
+  --chunk <TOKENS>                Prefill chunk size override
+  --tp <1|2>                      Tensor-parallel GPU count (CUDA TP=1 or PCIe TP=2) [default: 1]
+  --devices <d0[,d1]>             CUDA device ordinals (e.g. `0,1` for TP=2)
+  --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM or host pread
+
+HTTP ENDPOINTS (`lunatic-local serve`):
+  GET  /v1/models                 Active model ID, supported surfaces (`chat`, `decisions`, `systemone`), vision status
+  POST /v1/chat/completions       OpenAI Chat Completions (JSON & SSE `stream: true`, `reasoning_effort`, images)
+  POST /v1/messages               Anthropic Messages API (JSON & SSE streaming, `system`, base64 images)
+  POST /v1/systemone              TypeSafe Jev / SystemOne calibrated multi-question decisions (`noul`, `choice`, `score`, `box`)
+  POST /v1/decisions              OpenAI Decisions API (`predicate`, `choice`, `score`) with shared-prefix caching
+
+EXAMPLES:
+  # Check memory footprint for 8K context before serving
+  lunatic-local info Qwen3.5-4B-IQ4_XS.gguf --ctx 8192
+
+  # Serve a GGUF locally on port 8080 (auto-builds <model>.qsc sidecar on first run)
+  lunatic-local serve Qwen3.5-4B-IQ4_XS.gguf --port 8080 --ctx 8192
+
+  # Serve with reasoning disabled by default for low-latency direct replies
+  lunatic-local serve Qwen3.5-4B-IQ4_XS.gguf --port 8080 --ctx 8192 --reasoning-effort none
+
+  # Serve Inkling-2-Mini on NVIDIA CUDA (1x RTX 5090/3090 or 2x RTX 3090 PCIe TP=2)
+  lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
+  lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --devices 0,1 --port 8080 --ctx 32768
+
+See `AGENTS.md` (included in release archives) for complete HTTP JSON schemas and automation patterns.
+"
+        ),
+        HelpTopic::Serve => format!(
+            "{ver} — `serve` command
+
+USAGE:
+  lunatic-local serve <model.gguf | ckpt_dir> [OPTIONS]
+
+DESCRIPTION:
+  Loads a GGUF checkpoint (automatically building or reusing a lossless page-aligned `<model>.qsc`
+  sidecar) or a HuggingFace safetensors directory (CUDA) and starts an HTTP/1.1 server exposing
+  OpenAI, Anthropic, and SystemOne decision endpoints.
+
+OPTIONS:
+  --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
+  --port <PORT>                   TCP port [default: 8080]
+  --ctx <TOKENS>                  Context window per slot [default: 2048 for GGUF, 32768 for HF dir]
+  --slots <N>                     Concurrent KV slots for continuous batching [default: 1]
+  --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `max`)
+  --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
+  --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
+  --draft <PATH>                  Path to speculative draft `.gguf` (e.g. DSpark GGUF)
+  --no-draft                      Disable speculative decoding / built-in MTP
+  --n-draft <N>                   Draft tokens proposed per verification step
+  --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance
+  --chunk <TOKENS>                Prefill chunk size override
+  --bf16                          Prefer BF16 execution path
+  --kv-bf16 | --kv-fp8            KV cache precision override
+  --tp <1|2>                      CUDA tensor parallelism degree (1 or 2 GPUs) [default: 1]
+  --devices <d0[,d1]>             Explicit CUDA GPU indices (e.g. `0` or `0,1`)
+  --ple-gpu | --ple-cpu           Qwen4 PLE table placement override
+
+ENDPOINTS:
+  GET  /v1/models
+  POST /v1/chat/completions
+  POST /v1/messages
+  POST /v1/systemone   (also aliased at POST /systemone)
+  POST /v1/decisions   (also aliased at POST /decisions)
+"
+        ),
+        HelpTopic::Info => format!(
+            "{ver} — `info` command
+
+USAGE:
+  lunatic-local info <model.gguf> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2>]
+
+DESCRIPTION:
+  Reads GGUF metadata without loading full weights onto the GPU, prints layer composition
+  (full-attention vs linear/GDN blocks, hidden size, architecture), and estimates per-GPU
+  memory footprint (weights + KV cache + recurrent state + fixed scratch) against detected
+  GPU memory.
+
+OPTIONS:
+  --ctx <TOKENS>                  Context length to budget for [default: 8192]
+  --slots <N>                     Number of concurrent KV slots [default: 1]
+  --tp <1|2>                      Tensor-parallel shard count [default: 1]
+"
+        ),
+        HelpTopic::Sidecar => format!(
+            "{ver} — `sidecar` command
+
+USAGE:
+  lunatic-local sidecar build <model.gguf> [--align <BYTES>]
+
+DESCRIPTION:
+  Builds (or verifies freshness of) the lossless `<model>.qsc` sidecar file next to `<model>.gguf`.
+  The sidecar separates quantized codes and scale parameters into page-aligned contiguous streams
+  for zero-copy unified-memory / Vulkan host-pointer import without altering a single weight bit.
+  (`lunatic-local serve` also runs this automatically when `<model>.qsc` is missing or stale.)
+
+OPTIONS:
+  --align <BYTES>                 Stream alignment in bytes [default: 16384 on macOS, 4096 on Linux]
+"
+        ),
+        HelpTopic::Bench => format!(
+            "{ver} — `bench` command
+
+USAGE:
+  lunatic-local bench <model.gguf> [--iters <N>] [--chunk-gib <GIB>] [--align <BYTES>]
+
+DESCRIPTION:
+  Runs a raw GPU matrix-vector (`M=1` decode) memory-bandwidth sweep over all supported quantized
+  weight tensors in `<model.gguf>`, reporting composed throughput (GB/s and implied tok/s) plus
+  per-quantization-format bandwidth.
+  For full end-to-end prefill (`--pp`), decode, `--lookup`, and `--dflash` + Weaver speculative
+  benchmarks on macOS/Vulkan, use the companion `perf_graph` binary (`./perf_graph --help`).
+
+OPTIONS:
+  --iters <N>                     Timed iterations per chunk [default: 3]
+  --chunk-gib <GIB>               Max weight working set uploaded per sweep chunk [default: 8]
+  --align <BYTES>                 Sidecar alignment if building `.qsc` [default: 16384 macOS / 4096 Linux]
+"
+        ),
+    }
+}
 
 /// Extract positional arguments while honoring boolean flags (which do not consume the next arg).
 pub fn parse_positional<'a>(args: &'a [String], bool_flags: &[&str]) -> Vec<&'a str> {
@@ -15,6 +218,9 @@ pub fn parse_positional<'a>(args: &'a [String], bool_flags: &[&str]) -> Vec<&'a 
     for a in args {
         if skip_next {
             skip_next = false;
+            continue;
+        }
+        if a == "-h" || a == "-V" {
             continue;
         }
         if a.starts_with("--") {
@@ -66,5 +272,29 @@ mod tests {
     #[test]
     fn version_string_matches_pkg_version() {
         assert_eq!(super::version_string(), format!("lunatic-local {}", env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn help_detection_covers_top_level_and_subcommands() {
+        use super::{detect_help_topic, render_help, HelpTopic};
+        let v = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+
+        assert_eq!(detect_help_topic(&v(&["--help"])), Some(HelpTopic::Overview));
+        assert_eq!(detect_help_topic(&v(&["-h"])), Some(HelpTopic::Overview));
+        assert_eq!(detect_help_topic(&v(&["help"])), Some(HelpTopic::Overview));
+        assert_eq!(detect_help_topic(&v(&["serve", "--help"])), Some(HelpTopic::Serve));
+        assert_eq!(detect_help_topic(&v(&["serve", "-h"])), Some(HelpTopic::Serve));
+        assert_eq!(detect_help_topic(&v(&["--help", "serve"])), Some(HelpTopic::Serve));
+        assert_eq!(detect_help_topic(&v(&["help", "serve"])), Some(HelpTopic::Serve));
+        assert_eq!(detect_help_topic(&v(&["info", "--help"])), Some(HelpTopic::Info));
+        assert_eq!(detect_help_topic(&v(&["bench", "--help"])), Some(HelpTopic::Bench));
+        assert_eq!(detect_help_topic(&v(&["sidecar", "build", "--help"])), Some(HelpTopic::Sidecar));
+        assert_eq!(detect_help_topic(&v(&["serve", "m.gguf", "--port", "8080"])), None);
+
+        let overview = render_help(HelpTopic::Overview);
+        assert!(overview.contains("/v1/systemone"));
+        assert!(overview.contains("/v1/decisions"));
+        assert!(overview.contains("/v1/chat/completions"));
+        assert!(render_help(HelpTopic::Serve).contains("--reasoning-effort"));
     }
 }

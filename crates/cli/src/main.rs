@@ -28,10 +28,12 @@ fn open_or_build(model: &Path, align: u64) -> Result<sidecar::Sidecar> {
 fn usage() -> ! {
     eprintln!(
         "usage:
-  lunatic-local sidecar build <model.gguf> [--align N]
+  lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
+  lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
-  lunatic-local serve <model.gguf | ckpt_dir> [--tp 1|2] [--devices <d0[,d1]>] [--ple-gpu|--ple-cpu] [--mmproj <mmproj.gguf>] [--no-mmproj] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--spec-margin F] [--reasoning-effort <level>] [--host <ip>] [--port N] [--ctx N]"
+
+Run 'lunatic-local --help' or 'lunatic-local <command> --help' for full options and examples."
     );
     std::process::exit(2)
 }
@@ -47,6 +49,10 @@ fn tokio_main(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(topic) = lunatic_local::detect_help_topic(&args) {
+        print!("{}", lunatic_local::render_help(topic));
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{}", lunatic_local::version_string());
         return Ok(());

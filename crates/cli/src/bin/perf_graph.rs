@@ -6,13 +6,55 @@ use model::Config;
 use std::path::Path;
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!(
+            "perf_graph ({}) — Native Metal 4 / Vulkan prefill, M=1 decode & speculative benchmark harness
+
+USAGE:
+  perf_graph --model <MODEL.gguf> [MODE OPTIONS]
+
+MODES:
+  (default)                       Warm M=1 decode latency, RecordedCmd breakdown & bandwidth report
+  --pp <N>                        Hardware matrix prompt-prefill benchmark (e.g. `--pp 512`) + greedy check
+  --dflash <DFLASH.gguf>          Native DFlash + 2-branch Weaver block-diffusion speculative decoding
+  --lookup <PROMPT>               Empirical n-gram Prompt-Lookup (`PLD`) speculative decoding
+
+SPECULATIVE OPTIONS (`--dflash` / `--lookup`):
+  --prompt <TEXT>                 Raw prompt string (for `--dflash`, pass formatted ChatML prompt)
+  --n-gen <N>                     Tokens to generate [default: 128]
+  --p-min <FLOAT>                 Draft confidence threshold for main trunk vs Weaver alt-branch [default: 0.26]
+  --blk <2..16>                   Override DFlash block size [default: 16]
+
+EXAMPLES:
+  ./perf_graph --model Qwen3.5-4B-IQ4_XS.gguf --pp 512
+  ./perf_graph --model Qwen3.5-4B-IQ4_XS.gguf
+  ./perf_graph --model Qwen3.5-4B-IQ4_XS.gguf --dflash qwen35-4b-dflash-Q4_K_M.gguf --n-gen 256 --prompt \"<|im_start|>user\\nExplain induction.<|im_end|>\\n<|im_start|>assistant\\n<think>\\n</think>\\n\\n\"",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
     let mut model = Path::new("models/Qwen3.8-27B-UD-IQ4_XS.gguf").to_path_buf();
     if let Some(i) = std::env::args().position(|a| a == "--model") {
-        model = Path::new(&std::env::args().nth(i + 1).unwrap()).to_path_buf();
+        model = Path::new(
+            &std::env::args()
+                .nth(i + 1)
+                .ok_or_else(|| anyhow::anyhow!("--model requires a <MODEL.gguf> path"))?,
+        )
+        .to_path_buf();
     }
     let g = Gguf::open(&model)?;
     let cfg = Config::from_gguf(&g)?;
-    let sc = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
+    let sc_path = model.with_extension("qsc");
+    let req_align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+    let need_sc = match sidecar::Sidecar::open(&sc_path) {
+        Ok(s) => s.needs_rebuild(&g) || s.header().align < req_align,
+        Err(_) => true,
+    };
+    if need_sc {
+        eprintln!("building sidecar {} (align {req_align})...", sc_path.display());
+        sidecar::build(&g, &sc_path, req_align)?;
+    }
+    let sc = sidecar::Sidecar::open(&sc_path)?;
     let gpu = vk::Gpu::new()?;
 
     let t0 = std::time::Instant::now();
