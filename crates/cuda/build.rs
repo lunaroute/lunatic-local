@@ -67,12 +67,11 @@ fn compile_all_archs(
                 inc.push(cu_dir);
                 let mut inc_out = OsString::from("-I");
                 inc_out.push(out_root);
-                let args: Vec<OsString> = vec![
+                let mut args: Vec<OsString> = vec![
                     format!("-arch={arch}").into(),
                     "-cubin".into(),
                     "-O3".into(),
                     "-std=c++17".into(),
-                    "-lineinfo".into(),
                     inc,
                     inc_out,
                     "-diag-suppress".into(),
@@ -81,6 +80,9 @@ fn compile_all_archs(
                     "-o".into(),
                     out.as_os_str().to_owned(),
                 ];
+                if std::env::var_os("CUDA_LINEINFO").is_some() {
+                    args.insert(4, "-lineinfo".into());
+                }
                 match Command::new(nvcc).args(&args).output() {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => errors.lock().unwrap().push(format!(
@@ -231,7 +233,7 @@ fn generate_qsc_tables_header(manifest: &Path, out: &Path) {
 
 fn main() {
     println!("cargo:rerun-if-changed=cu");
-    for v in ["NVCC", "CUDA_ARCHS", "CUDA_SM", "CUDA_EXTRA_ARCH", "NUM_JOBS"] {
+    for v in ["NVCC", "CUDA_ARCHS", "CUDA_SM", "CUDA_EXTRA_ARCH", "CUDA_LINEINFO", "NUM_JOBS"] {
         println!("cargo:rerun-if-env-changed={v}");
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());

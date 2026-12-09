@@ -31,6 +31,7 @@ jobs:
       image: nvidia/cuda:13.1.2-devel-ubuntu22.04
     env:
       CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
       CUDA_ARCHS: sm_120a,sm_86
       TARGET_TRIPLE: x86_64-unknown-linux-gnu
       SHADERC_DEB_URL: https://packages.lunarg.com/vulkan/1.4.313/pool/main/s/shaderc/shaderc_2025.2~rc1-1lunarg22.04-1_amd64.deb
@@ -63,7 +64,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace unit & ELF kernel verification tests
-        run: cargo test --workspace --locked --features vulkan,cuda
+        run: |
+          cargo test --workspace --locked --features vulkan,cuda
+          rm -rf target/debug
 
       - name: Build unified release binaries (Vulkan + CUDA sm_120a + sm_86)
         run: cargo build --release --locked --features vulkan,cuda --bin lunatic-local --bin perf_inkling
