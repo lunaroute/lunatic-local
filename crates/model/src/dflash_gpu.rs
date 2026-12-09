@@ -4,7 +4,7 @@
 //! transformer pass conditioned on injected multi-layer target hidden states (`fc` + `enc.output_norm`),
 //! borrowing the target model's `token_embd.weight` / `output.weight` with zero duplicate VRAM.
 use crate::gpu::GpuDecode;
-use crate::qwen35_prefill::PfCmd;
+use crate::gpu_prefill::PfCmd;
 use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
 use kernels::elementwise::{self, Elem};

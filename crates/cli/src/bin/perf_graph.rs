@@ -31,7 +31,7 @@ fn main() -> anyhow::Result<()> {
             .nth(ppi + 1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(512);
-        let pf = model::qwen35_prefill::GpuPrefill::new(&graph, &g, &sc, &gpu, n_pp.min(512))?;
+        let pf = model::gpu_prefill::GpuPrefill::new(&graph, &g, &sc, &gpu, n_pp.min(512))?;
         // 1. Verify exact greedy continuation on real text prompt first!
         let tk = tokenizer::Tokenizer::from_gguf(&g)?;
         let test_p = "The capital of France is";
@@ -109,7 +109,7 @@ fn main() -> anyhow::Result<()> {
         let tk = tokenizer::Tokenizer::from_gguf(&g)?;
         let ids = tk.encode(&prompt)?;
         let max_pf = ids.len().max(64).min(512);
-        let mut pf = model::qwen35_prefill::GpuPrefill::new(&graph, &g, &sc, &gpu, max_pf)?;
+        let mut pf = model::gpu_prefill::GpuPrefill::new(&graph, &g, &sc, &gpu, max_pf)?;
         pf.init_dflash_taps(&gpu, cfg.n_embd as usize, &df_cfg.target_layers, ids.len().max(64))?;
         let mut dflash = model::dflash_gpu::DFlashGpu::new(
             &graph,
@@ -133,7 +133,7 @@ fn main() -> anyhow::Result<()> {
         init_sync.push(pending);
         let init_sl = dflash.stage_shortlist_tokens(&init_sync);
         let gpu_inj0 = {
-            use model::qwen35_prefill::PfCmd;
+            use model::gpu_prefill::PfCmd;
             let mut pushes = Vec::with_capacity(32);
             let mut pcmds = Vec::with_capacity(32 + init_sl.len() * 2);
             dflash.append_shortlist_copies(&graph, &init_sl, &mut pcmds);
@@ -299,7 +299,7 @@ fn main() -> anyhow::Result<()> {
                 }
             } else {
                 // Fused single-command-buffer `[restore_accepted_tree || shortlist_sync || dflash.inject] -> dflash.draft_block`!
-                use model::qwen35_prefill::PfCmd;
+                use model::gpu_prefill::PfCmd;
                 let next_adapt = if blk_override.is_some() || prev_acc >= 4 { blk_sz } else { 8.min(blk_sz) };
                 let next_b = next_adapt.min(next_rem + 1).max(2);
                 let sl_copies = dflash.stage_shortlist_tokens(&[pending]);
@@ -363,7 +363,7 @@ fn main() -> anyhow::Result<()> {
         let ids = tk.encode(&prompt)?;
         let lanes = 16usize;
         let n_draft = lanes - 1;
-        let pf = model::qwen35_prefill::GpuPrefill::new(&graph, &g, &sc, &gpu, ids.len().max(64).min(512))?;
+        let pf = model::gpu_prefill::GpuPrefill::new(&graph, &g, &sc, &gpu, ids.len().max(64).min(512))?;
         let _ = pf.run(&graph, &gpu, &g, &ids[..ids.len().min(8)], 0)?;
         graph.reset_state(&gpu)?;
         let t_pp = std::time::Instant::now();

@@ -16,7 +16,7 @@ pub mod forward;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 #[cfg(feature = "vulkan")]
-pub mod qwen35_prefill;
+pub mod gpu_prefill;
 pub mod inkling;
 #[cfg(feature = "vulkan")]
 pub mod inkling_gpu;
