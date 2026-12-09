@@ -593,6 +593,26 @@ impl Drop for HostMappedBuffer {
     }
 }
 
+/// Returns `true` when `token_embd` should reside in GPU VRAM rather than pinned host RAM:
+/// keeps 24/32 GiB cards host-mapped by default, promotes 48+ GiB cards (e.g. RTX A6000) when
+/// at least 24 GiB headroom remains after the embedding table, and honors `INK_HOST_EMBED`/`INK_DEVICE_EMBED`.
+pub fn should_prefer_device_embed(
+    total_vram_bytes: usize,
+    free_vram_bytes: usize,
+    embed_bytes: usize,
+    force_device: bool,
+    force_host: bool,
+) -> bool {
+    if force_host {
+        return false;
+    }
+    if force_device {
+        return true;
+    }
+    const GIB: usize = 1 << 30;
+    total_vram_bytes >= 40 * GIB && free_vram_bytes >= embed_bytes.saturating_add(24 * GIB)
+}
+
 /// Device-accessible weight buffer backed either by pinned host RAM (`HostMapped`) or GPU VRAM (`Device`).
 pub enum MemBuffer {
     Device(DeviceBuffer),
@@ -600,10 +620,19 @@ pub enum MemBuffer {
 }
 
 impl MemBuffer {
-    /// Attempts `CU_MEMHOSTALLOC_DEVICEMAP` pinned allocation first (unless `INK_DEVICE_EMBED=1`),
-    /// falling back cleanly to `DeviceBuffer` if `RLIMIT_MEMLOCK` is restricted (e.g. unprivileged Docker).
+    /// Places buffer in GPU VRAM when `should_prefer_device_embed` returns `true` (e.g. 48 GiB A6000
+    /// or `INK_DEVICE_EMBED=1`), otherwise attempts `CU_MEMHOSTALLOC_DEVICEMAP` pinned host RAM first,
+    /// falling back cleanly to `DeviceBuffer` if `RLIMIT_MEMLOCK` is restricted.
     pub fn upload_host_mapped_or_device(ctx: &Context, bytes: &[u8]) -> Result<Self> {
-        if !crate::runner::env_flag("INK_DEVICE_EMBED") {
+        let (free_vram, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let prefer_device = should_prefer_device_embed(
+            total_vram,
+            free_vram,
+            bytes.len(),
+            crate::runner::env_flag("INK_DEVICE_EMBED"),
+            crate::runner::env_flag("INK_HOST_EMBED"),
+        );
+        if !prefer_device {
             if let Ok(hm) = HostMappedBuffer::from_bytes(ctx, bytes) {
                 let p = hm.ptr();
                 return Ok(Self::HostMapped(Arc::new(hm), p));
@@ -887,6 +916,7 @@ pub fn kernel_names_from_elf(image: &[u8]) -> Result<Vec<String>> {
 pub struct Kernels {
     ctx: Context,
     pub sm: Sm,
+    pub sm_count: u32,
     _modules: Vec<Module>,
     funcs: HashMap<String, Function>,
 }
@@ -945,7 +975,8 @@ impl Kernels {
             }
             modules.push(m);
         }
-        Ok(Self { ctx: ctx.clone(), sm, _modules: modules, funcs })
+        let sm_count = ctx.device().sm_count().unwrap_or(82).max(1) as u32;
+        Ok(Self { ctx: ctx.clone(), sm, sm_count, _modules: modules, funcs })
     }
 
     pub fn has(&self, name: &str) -> bool {

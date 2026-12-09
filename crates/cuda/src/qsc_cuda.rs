@@ -180,6 +180,17 @@ pub struct QscLinear {
     pub cols: usize,
 }
 
+/// Choose Split-K factor for `128x128x64` prefill GEMM based on actual device `sm_count`
+/// (e.g. `82` on RTX 3090, `84` on RTX A6000, `170` on RTX 5090).
+pub fn compute_prefill_split_k(gn: u32, gm: u32, max_sk: u32, sm_count: u32, mode: i32) -> u32 {
+    let tiles = gn.saturating_mul(gm);
+    if mode == 1 && tiles > 0 && max_sk > 1 && tiles <= (sm_count / 2).max(32) {
+        sm_count.max(1).div_ceil(tiles).min(max_sk)
+    } else {
+        1
+    }
+}
+
 impl QscLinear {
     pub fn from_host_streams(
         ctx: &Context,
@@ -501,11 +512,7 @@ impl QscLinear {
                 let gn = (self.rows as u32).div_ceil(128);
                 let gm = (m as u32).div_ceil(128);
                 let max_sk = ((self.cols / 64) / 4).clamp(1, 4) as u32;
-                let split_k = if mode == 1 && gn * gm <= 32 && max_sk > 1 {
-                    (82u32.div_ceil(gn * gm)).min(max_sk)
-                } else {
-                    1
-                };
+                let split_k = compute_prefill_split_k(gn, gm, max_sk, kernels.sm_count, mode);
                 if split_k > 1 {
                     crate::runtime::memset_zero_async(out_ptr, m * self.rows * 4, stream)?;
                 }
@@ -537,11 +544,7 @@ impl QscLinear {
             let gn = (self.rows as u32).div_ceil(128);
             let gm = (m as u32).div_ceil(128);
             let max_sk = ((self.cols / 64) / 4).clamp(1, 4) as u32;
-            let split_k = if mode == 1 && gn * gm <= 32 && max_sk > 1 {
-                (82u32.div_ceil(gn * gm)).min(max_sk)
-            } else {
-                1
-            };
+            let split_k = compute_prefill_split_k(gn, gm, max_sk, kernels.sm_count, mode);
             if split_k > 1 {
                 crate::runtime::memset_zero_async(out_ptr, m * self.rows * 4, stream)?;
             }
