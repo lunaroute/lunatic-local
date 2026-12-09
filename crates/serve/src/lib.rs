@@ -10,6 +10,155 @@ use tokenizer::Tokenizer;
 
 pub mod decisions;
 pub mod http;
+pub mod qwen4_chat;
+
+#[cfg(feature = "cuda")]
+pub enum CudaGraph {
+    Engine(Box<cuda::CudaEngine>),
+    Qwen4Hf(Box<cuda::Qwen4Cuda>),
+}
+
+#[cfg(feature = "cuda")]
+impl CudaGraph {
+    pub fn reset(&mut self) -> Result<()> {
+        match self {
+            Self::Engine(r) => r.reset(),
+            Self::Qwen4Hf(r) => r.reset(),
+        }
+    }
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        match self {
+            Self::Engine(r) => r.reset_seq_slot(slot),
+            Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
+        }
+    }
+    pub fn has_draft(&self) -> bool {
+        match self {
+            Self::Engine(r) => r.has_mtp(),
+            Self::Qwen4Hf(r) => r.has_draft(),
+        }
+    }
+    pub fn kv_fp8(&self) -> bool {
+        match self {
+            Self::Engine(r) => r.kv_fp8(),
+            Self::Qwen4Hf(r) => r.kv_fp8(),
+        }
+    }
+    pub fn backend_summary(&self) -> String {
+        match self {
+            Self::Engine(r) => r.backend_summary(),
+            Self::Qwen4Hf(r) => format!(
+                "cuda qwen4-hf {}, kv={}",
+                if r.has_draft() { "dflash2" } else { "plain" },
+                if r.kv_fp8() { "fp8" } else { "bf16" }
+            ),
+        }
+    }
+    pub fn is_inkling(&self) -> bool {
+        match self {
+            Self::Engine(r) => r.is_inkling(),
+            Self::Qwen4Hf(_) => false,
+        }
+    }
+    pub fn is_qwen4(&self) -> bool {
+        match self {
+            Self::Engine(r) => r.is_qwen4(),
+            Self::Qwen4Hf(_) => true,
+        }
+    }
+    pub fn is_flint(&self) -> bool {
+        match self {
+            Self::Engine(r) => r.is_flint(),
+            Self::Qwen4Hf(_) => false,
+        }
+    }
+    pub fn num_slots(&self) -> usize {
+        match self {
+            Self::Engine(r) => r.num_slots(),
+            Self::Qwen4Hf(r) => r.num_slots(),
+        }
+    }
+    pub fn slot_ctx_cap(&self) -> usize {
+        match self {
+            Self::Engine(r) => r.slot_ctx_cap(),
+            Self::Qwen4Hf(r) => r.slot_ctx_cap(),
+        }
+    }
+    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        match self {
+            Self::Engine(r) => r.prime_prefix(prefix),
+            Self::Qwen4Hf(_) => Ok(0),
+        }
+    }
+    pub fn chat_stream(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&cuda::CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<cuda::CudaSpecStats> {
+        match self {
+            Self::Engine(r) => r.chat_stream(ids, max_new, sample, sink).map(|(_, st)| st),
+            Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
+        }
+    }
+    pub fn generate_stream(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&cuda::CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<cuda::CudaSpecStats> {
+        match self {
+            Self::Engine(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
+            Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
+        }
+    }
+    pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        match self {
+            Self::Engine(r) => r.eval_logits(ids),
+            Self::Qwen4Hf(_) => bail!("eval_logits is not yet implemented for CUDA Qwen4 HF"),
+        }
+    }
+    pub fn prefill_ragged_slots(
+        &mut self,
+        reqs: &[(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)],
+    ) -> Result<Vec<u32>> {
+        match self {
+            Self::Engine(r) => r.prefill_ragged_slots(reqs),
+            Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
+        }
+    }
+    pub fn step_batched_slots(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+        samples: &[Option<(cuda::CudaSampleCfg, u64)>],
+    ) -> Result<Vec<u32>> {
+        match self {
+            Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
+            Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
+        }
+    }
+    pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
+        match self {
+            Self::Engine(_) => false,
+            Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
+        }
+    }
+    pub fn step_batched_spec_slots(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+    ) -> Result<Vec<Vec<u32>>> {
+        match self {
+            Self::Engine(_) => anyhow::bail!("batched spec not supported for this CUDA engine"),
+            Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelDialect {
@@ -32,6 +181,7 @@ pub const IMAGE_SENTINEL: &str = "\u{E000}LUNATIC_IMG\u{E001}";
 #[cfg(feature = "vulkan")]
 pub enum ModelGraph {
     Qwen(model::Config, model::gpu::GpuDecode),
+    Qwen35(model::qwen35_gpu::Qwen35Gpu, usize),
     Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
     Flint(model::flint_gpu::FlintGpu),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
@@ -47,7 +197,7 @@ pub enum Backend {
         vision: Option<model::vision::VisionEncoder>,
     },
     #[cfg(feature = "cuda")]
-    Cuda(cuda::InklingCuda),
+    Cuda(CudaGraph),
 }
 
 /// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`).
@@ -110,7 +260,54 @@ impl Engine {
         kv_bf16: bool,
         _kv_fp8_compat: bool,
     ) -> Result<Self> {
-        Self::open_with_mmproj(model, draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat, None, false)
+        let tp_size = std::env::var("LUNATIC_TP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
+        let devs = std::env::var("LUNATIC_DEVICES").ok();
+        Self::open_with_all_opts(
+            model,
+            draft_path,
+            n_draft,
+            ctx,
+            chunk,
+            bf16,
+            kv_bf16,
+            _kv_fp8_compat,
+            tp_size,
+            devs.as_deref(),
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_cuda_tp_flags(
+        model: &Path,
+        draft_path: Option<&Path>,
+        n_draft: usize,
+        ctx: u32,
+        chunk: Option<usize>,
+        bf16: bool,
+        kv_bf16: bool,
+        kv_fp8_compat: bool,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        Self::open_with_all_opts(
+            model,
+            draft_path,
+            n_draft,
+            ctx,
+            chunk,
+            bf16,
+            kv_bf16,
+            kv_fp8_compat,
+            tp_size,
+            devices_spec,
+            None,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -122,7 +319,43 @@ impl Engine {
         chunk: Option<usize>,
         bf16: bool,
         kv_bf16: bool,
+        kv_fp8_compat: bool,
+        mmproj_path: Option<&Path>,
+        no_mmproj: bool,
+    ) -> Result<Self> {
+        let tp_size = std::env::var("LUNATIC_TP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
+        let devs = std::env::var("LUNATIC_DEVICES").ok();
+        Self::open_with_all_opts(
+            model,
+            draft_path,
+            n_draft,
+            ctx,
+            chunk,
+            bf16,
+            kv_bf16,
+            kv_fp8_compat,
+            tp_size,
+            devs.as_deref(),
+            mmproj_path,
+            no_mmproj,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_all_opts(
+        model: &Path,
+        draft_path: Option<&Path>,
+        n_draft: usize,
+        ctx: u32,
+        chunk: Option<usize>,
+        bf16: bool,
+        kv_bf16: bool,
         _kv_fp8_compat: bool,
+        tp_size: usize,
+        devices_spec: Option<&str>,
         mmproj_path: Option<&Path>,
         no_mmproj: bool,
     ) -> Result<Self> {
@@ -130,11 +363,13 @@ impl Engine {
         if model.is_dir() {
             #[cfg(feature = "cuda")]
             {
-                let _ = draft_path;
                 let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
                 let ctx_usize = ctx as usize;
-                let auto_long = ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
-                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
+                let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
+                let slots = std::env::var("LUNATIC_SLOTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
                 let mut opts = cuda::CudaOpts::fast(n_draft > 0);
                 if bf16 {
                     opts.disable_fp8_weights();
@@ -143,7 +378,33 @@ impl Engine {
                     opts.kv_fp8 = false;
                     opts.fp8_prefill_attn_auto = false;
                 }
-                let runner = cuda::InklingCuda::open_with_cuda_opts(model, ctx_usize, eff_chunk, opts)?;
+                if cuda::qwen4_config::Qwen4HfConfig::is_qwen4_dir(model) {
+                    let eff_chunk = chunk.unwrap_or(2048);
+                    let runner = cuda::Qwen4Cuda::open(model, draft_path, ctx_usize, eff_chunk, opts)?;
+                    let extra_stops = tok.extra_stops().to_vec();
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("qwen4-35b-a3b")
+                        .to_string();
+                    return Ok(Self {
+                        backend: Backend::Cuda(CudaGraph::Qwen4Hf(Box::new(runner))),
+                        tok,
+                        model_name,
+                        extra_stops,
+                    });
+                }
+                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
+                let runner = cuda::CudaEngine::open_auto(
+                    model,
+                    None,
+                    ctx_usize,
+                    eff_chunk,
+                    opts,
+                    slots,
+                    tp_size,
+                    devices_spec,
+                )?;
                 let mut extra_stops = Vec::new();
                 if let Ok(v) = tok.encode("<|end_message|>") {
                     if v.len() == 1 {
@@ -156,7 +417,7 @@ impl Engine {
                     .unwrap_or("inkling-2-mini")
                     .to_string();
                 return Ok(Self {
-                    backend: Backend::Cuda(runner),
+                    backend: Backend::Cuda(CudaGraph::Engine(Box::new(runner))),
                     tok,
                     model_name,
                     extra_stops,
@@ -164,11 +425,103 @@ impl Engine {
             }
             #[cfg(not(feature = "cuda"))]
             {
-                let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat);
+                let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat, tp_size, devices_spec);
                 bail!(
                     "{} is a HuggingFace safetensors directory; rebuild with `--features cuda` to run on NVIDIA GPUs",
                     model.display()
                 );
+            }
+        }
+
+        // Native CUDA `.gguf` + `.qsc` path (used automatically on pure-CUDA builds, when `--tp > 1`,
+        // or whenever an NVIDIA CUDA GPU is available for supported CUDA architectures!)
+        #[cfg(feature = "cuda")]
+        {
+            let prefer_cuda = !cfg!(feature = "vulkan") || tp_size > 1 || cuda::runtime::has_cuda_gpu();
+            if prefer_cuda {
+                let g = gguf::Gguf::open(model)?;
+                let arch = g.meta.get_str("general.architecture").unwrap_or("");
+                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35") || !cfg!(feature = "vulkan") || tp_size > 1 {
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
+                    let is_qwen4 = arch == "qwen4exp";
+                    let is_flint = arch == "flint";
+                    let is_qwen35 = arch == "qwen35";
+                    drop(g);
+                    let ctx_usize = ctx as usize;
+                    let runner = if is_qwen4 {
+                        let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
+                        let eff_chunk = chunk.unwrap_or(cuda::qwen4::QWEN4_DEFAULT_CHUNK);
+                        cuda::CudaEngine::open_qwen4(
+                            model,
+                            ctx_usize,
+                            eff_chunk,
+                            eff_nd,
+                            None,
+                            cuda::PleModePref::from_env(),
+                            tp_size,
+                            devices_spec,
+                        )?
+                    } else if is_flint {
+                        let def_ch = if tp_size <= 1 {
+                            cuda::flint::FLINT_DEFAULT_CHUNK_TP1
+                        } else {
+                            cuda::flint::FLINT_DEFAULT_CHUNK_TP2
+                        };
+                        let eff_chunk = chunk.unwrap_or(def_ch);
+                        cuda::CudaEngine::open_flint(model, ctx_usize, eff_chunk, tp_size, devices_spec)?
+                    } else if is_qwen35 {
+                        let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
+                        let eff_chunk = chunk.unwrap_or(cuda::qwen35::QWEN35_DEFAULT_CHUNK);
+                        cuda::CudaEngine::open_qwen35(model, ctx_usize, eff_chunk, eff_nd, tp_size, devices_spec)?
+                    } else {
+                        let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
+                        let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 2048 });
+                        let slots = std::env::var("LUNATIC_SLOTS")
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1);
+                        let mut opts = cuda::CudaOpts::fast(n_draft > 0 && draft_path.is_some());
+                        if bf16 {
+                            opts.disable_fp8_weights();
+                        }
+                        if kv_bf16 {
+                            opts.kv_fp8 = false;
+                            opts.fp8_prefill_attn_auto = false;
+                        }
+                        cuda::CudaEngine::open_auto(
+                            model,
+                            draft_path,
+                            ctx_usize,
+                            eff_chunk,
+                            opts,
+                            slots,
+                            tp_size,
+                            devices_spec,
+                        )?
+                    };
+                    let mut extra_stops = Vec::new();
+                    let stop_strs: &[&str] = if is_qwen4 || is_qwen35 {
+                        &["<|im_end|>"]
+                    } else if is_flint {
+                        &["<|end_of_text|>", "<|user|>", "<|observation|>"]
+                    } else {
+                        &["<|end_message|>"]
+                    };
+                    for s in stop_strs {
+                        if let Ok(v) = tok.encode(s) {
+                            if v.len() == 1 {
+                                extra_stops.push(v[0]);
+                            }
+                        }
+                    }
+                    return Ok(Self {
+                        backend: Backend::Cuda(CudaGraph::Engine(Box::new(runner))),
+                        tok,
+                        model_name,
+                        extra_stops,
+                    });
+                }
             }
         }
 
@@ -228,6 +581,27 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Flint(fl), stops)
+            } else if arch == "qwen35moe" || (arch == "qwen35" && gpu.coopmat.supported && gpu.coopmat.f16_m == 8) {
+                let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
+                // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode
+                // (while still getting full XMX CoopMat prefill + prefix cache!). Explicit `--n-draft N` always overrides.
+                let dense_iq4xs = !cfg.is_moe()
+                    && sc.tensor("blk.0.ffn_gate.weight").is_some_and(|e| e.canonical.name().starts_with("IQ"));
+                let eff_nd = if n_draft == usize::MAX {
+                    if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
+                } else {
+                    n_draft
+                };
+                let load_mtp = eff_nd > 0 && cfg.has_mtp_block();
+                let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
+                let q35 = model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?;
+                let mut stops = Vec::new();
+                if let Ok(v) = tok.encode("<|im_end|>") {
+                    if v.len() == 1 {
+                        stops.push(v[0]);
+                    }
+                }
+                (ModelGraph::Qwen35(q35, eff_nd), stops)
             } else {
                 let cfg = model::Config::from_gguf(&g)?;
                 let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -243,6 +617,7 @@ impl Engine {
             let vision = if let Some(ref mp) = resolved_mmproj {
                 let expected_proj_dim = match &graph {
                     ModelGraph::Qwen(cfg, _) => cfg.n_embd,
+                    ModelGraph::Qwen35(q35, _) => q35.cfg.n_embd,
                     ModelGraph::Qwen4(q4, _) => q4.cfg.n_embd,
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
                     ModelGraph::Flint(_) => 0,
@@ -294,11 +669,22 @@ impl Engine {
         }
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat);
+            let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat, tp_size, devices_spec);
             bail!(
-                "{} is a GGUF file; rebuild with `--features vulkan` (default) to serve GGUF models",
+                "{} is a GGUF file; rebuild with `--features vulkan` or `--features cuda` to serve GGUF models",
                 model.display()
             );
+        }
+    }
+
+    pub fn backend_summary(&self) -> String {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { .. } => "vulkan".into(),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(r) => r.backend_summary(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
         }
     }
 
@@ -307,12 +693,13 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
+                ModelGraph::Qwen35(q35, nd) => q35.has_mtp && *nd > 0,
                 ModelGraph::Qwen4(q4, nd) => q4.has_mtp && *nd > 0,
                 ModelGraph::Flint(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
-            Backend::Cuda(r) => r.has_mtp(),
+            Backend::Cuda(r) => r.has_draft(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -334,7 +721,18 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Inkling(_, _)),
             #[cfg(feature = "cuda")]
-            Backend::Cuda(_) => true,
+            Backend::Cuda(r) => r.is_inkling(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn is_qwen4(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { .. } => self.tok.is_qwen4(),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(r) => r.is_qwen4(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -345,7 +743,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Flint(_)),
             #[cfg(feature = "cuda")]
-            Backend::Cuda(_) => false,
+            Backend::Cuda(r) => r.is_flint(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -458,6 +856,7 @@ impl Engine {
                 }
                 return match graph {
                     ModelGraph::Qwen(_, qg) => qg.eval_logits_mm(gpu, g, &segs),
+                    ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                     ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                     ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
@@ -500,6 +899,7 @@ impl Engine {
                 }
                 return match graph {
                     ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
+                    ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|_| 0),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
@@ -518,12 +918,13 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { gpu, graph, .. } => match graph {
+                ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
-            Backend::Cuda(_) => Ok(0),
+            Backend::Cuda(r) => r.prime_prefix(prefix),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -537,6 +938,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
                 ModelGraph::Qwen(_, qg) => qg.eval_logits(gpu, g, ids),
+                ModelGraph::Qwen35(q35, _) => q35.eval_logits(gpu, ids),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
@@ -564,6 +966,8 @@ impl Engine {
     ) -> String {
         if self.is_inkling() {
             Self::render_chat_inkling_effort(system, messages, reasoning_effort)
+        } else if self.is_qwen4() {
+            qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
         } else if self.is_flint() {
             Self::render_chat_flint(system, messages)
         } else {
@@ -596,6 +1000,17 @@ impl Engine {
                             qg.reset_draft_kv(gpu)?;
                             let _ = qg.mtp_generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
                         }
+                        ModelGraph::Qwen35(q35, nd) => {
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            let use_mtp = greedy && q35.has_mtp && *nd > 0;
+                            let prefix = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                            let suffix = &ids[prefix..];
+                            if use_mtp {
+                                let _ = q35.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                            } else {
+                                let _ = q35.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                            }
+                        }
                         ModelGraph::Qwen4(q4, nd) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                             let use_mtp = greedy && q4.has_mtp && *nd > 0;
@@ -627,7 +1042,6 @@ impl Engine {
                 }
                 #[cfg(feature = "cuda")]
                 Backend::Cuda(runner) => {
-                    runner.reset()?;
                     let cuda_sc = sample.map(|(sc, seed)| {
                         (
                             cuda::CudaSampleCfg {
@@ -640,7 +1054,7 @@ impl Engine {
                         )
                     });
                     let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
-                    let _ = runner.generate_stream(ids, max_new, sc_ref, &mut s)?;
+                    let _ = runner.chat_stream(ids, max_new, sc_ref, &mut s)?;
                 }
                 #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
                 _ => unreachable!(),
@@ -1010,6 +1424,8 @@ pub fn drain_generation_queue(
             let slot_ctx_cap = runner.slot_ctx_cap();
             let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
             let mut active: Vec<CudaSlotState> = Vec::with_capacity(max_slots);
+            let mut spec_cooldown: usize = 0;
+            let mut spec_low_streak: usize = 0;
 
             loop {
                 let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
@@ -1098,7 +1514,53 @@ pub fn drain_generation_queue(
                 let b_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
                 let b_pos: Vec<usize> = active.iter().map(|s| s.pos).collect();
                 let b_samp: Vec<Option<(cuda::CudaSampleCfg, u64)>> = active.iter().map(|s| s.sample).collect();
+                let all_greedy = b_samp.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
 
+                if all_greedy && spec_cooldown == 0 && runner.can_batched_spec(&b_slots, &b_pos) {
+                    let multi_preds = match runner.step_batched_spec_slots(&b_slots, &b_toks, &b_pos) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("cuda step_batched_spec_slots failed: {e:#}");
+                            break;
+                        }
+                    };
+                    let tot_prod: usize = multi_preds.iter().map(|v| v.len()).sum();
+                    if tot_prod * 10 < multi_preds.len() * 19 {
+                        spec_low_streak += 1;
+                        if spec_low_streak >= 3 {
+                            spec_cooldown = 16;
+                            spec_low_streak = 0;
+                        }
+                    } else {
+                        spec_low_streak = 0;
+                    }
+                    let mut next_active = Vec::with_capacity(active.len());
+                    for (mut st, toks) in active.into_iter().zip(multi_preds) {
+                        let mut done = false;
+                        for tok in toks {
+                            st.pos += 1;
+                            if st.stops.contains(&tok) || st.tx.send(tok).is_err() {
+                                done = true;
+                                break;
+                            }
+                            st.emitted += 1;
+                            st.cur_tok = tok;
+                            if st.emitted >= st.max_new || st.pos + 1 >= slot_ctx_cap {
+                                done = true;
+                                break;
+                            }
+                        }
+                        if done {
+                            free_slots.push(st.slot);
+                        } else {
+                            next_active.push(st);
+                        }
+                    }
+                    active = next_active;
+                    continue;
+                }
+
+                spec_cooldown = spec_cooldown.saturating_sub(1);
                 let preds = match runner.step_batched_slots(&b_slots, &b_toks, &b_pos, &b_samp) {
                     Ok(p) => p,
                     Err(e) => {

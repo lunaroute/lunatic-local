@@ -109,14 +109,147 @@ pub fn report_with_limit(hp: &Hparams, ctx: u32, slots: u32, limit_gib: f64) -> 
     }
 }
 
-/// Accurate GPU memory budget for any supported GGUF (accounts for Inkling's SWA ring + pow2 full-attn KV
-/// and host-pinned `token_embd.weight`, as well as Qwen3.5's hybrid GDN+attention layout).
+/// Accurate GPU memory budget for any supported GGUF at `tp = 1` (single GPU).
 pub fn report_gguf(g: &Gguf, ctx: u32, slots: u32, limit_gib: f64) -> Result<Budget> {
+    report_gguf_tp(g, ctx, slots, 1, limit_gib)
+}
+
+/// Accurate **per-card** GPU memory budget for any supported GGUF across `tp ∈ {1, 2}` cards (`limit_gib` = per-card VRAM, e.g. `24.0` GiB on RTX 3090).
+pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -> Result<Budget> {
+    let tp_f = tp.max(1) as f64;
     const GIB: f64 = 1_073_741_824.0;
     let arch = g.meta.get_str("general.architecture").unwrap_or("");
+    if arch == "qwen4exp" {
+        let cfg = model::qwen4::Qwen4Config::from_gguf(g)?;
+        let mut sharded_weights = 0u64;
+        let mut replicated_weights = 0u64;
+        let n_trunk = cfg.n_layer();
+        for t in &g.tensors {
+            if t.name == "token_embd.weight" {
+                continue; // pinned in host RAM
+            }
+            let is_mtp = t.name.starts_with(&format!("blk.{n_trunk}."));
+            let is_sharded = !is_mtp
+                && (t.name == "output.weight"
+                    || t.name.ends_with("attn_qkv_gate.weight")
+                    || t.name.ends_with("ssm_beta_alpha.weight")
+                    || t.name.ends_with("ssm_out.weight")
+                    || t.name.ends_with("attn_q.weight")
+                    || t.name.ends_with("attn_k.weight")
+                    || t.name.ends_with("attn_v.weight")
+                    || t.name.ends_with("attn_output.weight")
+                    || t.name.ends_with("ffn_gate_exps.weight")
+                    || t.name.ends_with("ffn_up_exps.weight")
+                    || t.name.ends_with("ffn_down_exps.weight")
+                    || t.name.ends_with("ffn_gate_shexp.weight")
+                    || t.name.ends_with("ffn_up_shexp.weight")
+                    || t.name.ends_with("ffn_down_shexp.weight"));
+            if is_sharded {
+                sharded_weights += t.nbytes;
+            } else {
+                replicated_weights += t.nbytes;
+            }
+        }
+        // Account for VramSharded shard-2 PLE at TP=2 when shard-2 exists next to shard-1 (~5.76 GiB/card).
+        let ple_vram_bytes = if tp >= 2 && std::env::var("LUNATIC_PLE_MODE").ok().as_deref() != Some("cpu") {
+            model::qwen4::default_ple_path(&g.path)
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len() / tp as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let kv_q8 = ctx > 8192;
+        let kv_bytes_per_head = if kv_q8 { 68.0 * 4.0 } else { cfg.head_dim as f64 * 2.0 };
+        let trunk_kv = (cfg.n_qsa_layers() as f64)
+            * (ctx as f64)
+            * 2.0
+            * (cfg.head_count_kv as f64 / tp_f)
+            * kv_bytes_per_head;
+        let mtp_kv = if cfg.nextn_layers > 0 {
+            (ctx as f64) * 2.0 * (cfg.head_count_kv as f64) * kv_bytes_per_head
+        } else {
+            0.0
+        };
+        let gdn_state = (cfg.n_gdn_layers() as f64)
+            * (cfg.d_inner as f64 / tp_f)
+            * (cfg.d_state as f64)
+            * 4.0
+            * 3.0; // ring slots
+        let weights_gib = (sharded_weights as f64 / tp_f + replicated_weights as f64 + ple_vram_bytes as f64) / GIB;
+        let kv_gib = (trunk_kv + mtp_kv) * slots as f64 / GIB;
+        let state_gib = gdn_state * slots as f64 / GIB;
+        let fixed_gib = DRIVER_GIB;
+        let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
+        return Ok(Budget {
+            weights_gib,
+            kv_gib,
+            state_gib,
+            fixed_gib,
+            total_gib,
+            limit_gib,
+            warn: total_gib > limit_gib * MARGIN,
+        });
+    }
+    if arch == "flint" {
+        let cfg = model::flint::FlintConfig::from_gguf(g)?;
+        let mut sharded_weights = 0u64;
+        let mut replicated_weights = 0u64;
+        for t in &g.tensors {
+            if t.name == "token_embd.weight" {
+                continue; // host-mapped portable buffer -> 0 VRAM!
+            }
+            let is_sharded = t.name == "output.weight"
+                || t.name.ends_with("attn_q.weight")
+                || t.name.ends_with("attn_k.weight")
+                || t.name.ends_with("attn_v.weight")
+                || t.name.ends_with("attn_output.weight")
+                || t.name.ends_with("ffn_gate.weight")
+                || t.name.ends_with("ffn_up.weight")
+                || t.name.ends_with("ffn_down.weight")
+                || t.name.ends_with("ffn_gate_exps.weight")
+                || t.name.ends_with("ffn_up_exps.weight")
+                || t.name.ends_with("ffn_down_exps.weight")
+                || t.name.ends_with("ffn_gate_shexp.weight")
+                || t.name.ends_with("ffn_up_shexp.weight")
+                || t.name.ends_with("ffn_down_shexp.weight");
+            if is_sharded {
+                sharded_weights += t.nbytes;
+            } else {
+                replicated_weights += t.nbytes;
+            }
+        }
+        let kv_bytes_per_head = 34.0 * 4.0; // Q8_0 KV default (`hd=128`)
+        let local_nkv = cfg.n_kv as f64 / tp_f;
+        let swa_ring = cfg.n_swa as f64 + if tp <= 1 { 256.0 } else { 512.0 };
+        let swa_kv = (cfg.n_swa_layers() as f64) * swa_ring * 2.0 * local_nkv * kv_bytes_per_head;
+        let glob_kv = (cfg.n_global_layers() as f64) * (ctx as f64) * 2.0 * local_nkv * kv_bytes_per_head;
+        let weights_gib = (sharded_weights as f64 / tp_f + replicated_weights as f64) / GIB;
+        let kv_gib = (swa_kv + glob_kv) * slots as f64 / GIB;
+        let state_gib = swa_kv / GIB; // GPU SWA-ring prefix slot
+        let fixed_gib = DRIVER_GIB;
+        let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
+        return Ok(Budget {
+            weights_gib,
+            kv_gib,
+            state_gib,
+            fixed_gib,
+            total_gib,
+            limit_gib,
+            warn: total_gib > limit_gib * MARGIN,
+        });
+    }
     if arch != "inkling2_loop" {
         let hp = Hparams::from_model(g)?;
-        return Ok(report_with_limit(&hp, ctx, slots, limit_gib));
+        let mut b = report_with_limit(&hp, ctx, slots, limit_gib);
+        if tp > 1 {
+            b.weights_gib /= tp_f;
+            b.kv_gib /= tp_f;
+            b.state_gib /= tp_f;
+            b.total_gib = b.weights_gib + b.kv_gib + b.state_gib + b.fixed_gib;
+            b.warn = b.total_gib > limit_gib * MARGIN;
+        }
+        return Ok(b);
     }
     let cfg = model::inkling::InklingConfig::from_gguf(g)?;
     let sched = cfg.schedule();
@@ -124,19 +257,35 @@ pub fn report_gguf(g: &Gguf, ctx: u32, slots: u32, limit_gib: f64) -> Result<Bud
     let n_full_slots = sched.iter().filter(|&&(_, phys, _)| !cfg.is_swa[phys]).count() as f64;
     let swa_ring = (cfg.n_swa + 4).next_power_of_two() as f64;
     let ctx_pow2 = ctx.max(64).next_power_of_two() as f64;
-    let kv_bytes_per_pos = (cfg.n_head_kv * cfg.head_dim * 2 * 2) as f64; // K + V in f16
+    let kv_bytes_per_pos = ((cfg.n_head_kv * cfg.head_dim * 2 * 2) as f64) / tp_f; // K + V sharded by KV head!
     let kv_bytes = (n_swa_slots * swa_ring + n_full_slots * ctx_pow2) * kv_bytes_per_pos;
 
-    // token_embd.weight is pinned in host RAM, not GPU memory
-    let gpu_weights: u64 = g
-        .tensors
-        .iter()
-        .filter(|t| t.name != "token_embd.weight")
-        .map(|t| t.nbytes)
-        .sum();
-    let kv_dim = cfg.n_head_kv * cfg.head_dim;
-    let conv_bytes = (cfg.n_slots() * (kv_dim * 2 + cfg.n_embd * 2) * 3 * 5 * 4) as f64; // live + 4 snapshots
-    let weights_gib = gpu_weights as f64 / GIB;
+    // `token_embd.weight` is pinned in host RAM; sharded weights divide by `tp`, small replicated norms/router/controllers stay whole.
+    let mut sharded_weights = 0u64;
+    let mut replicated_weights = 0u64;
+    for t in &g.tensors {
+        if t.name == "token_embd.weight" {
+            continue;
+        }
+        let is_sharded = t.name == "output.weight"
+            || t.name.ends_with("ffn_gate_up_exps.weight")
+            || t.name.ends_with("ffn_down_exps.weight")
+            || t.name.ends_with("attn_q.weight")
+            || t.name.ends_with("attn_k.weight")
+            || t.name.ends_with("attn_v.weight")
+            || t.name.ends_with("attn_rel.weight")
+            || t.name.ends_with("attn_gate.weight")
+            || t.name.ends_with("attn_sink_proj.weight")
+            || t.name.ends_with("attn_output.weight");
+        if is_sharded {
+            sharded_weights += t.nbytes;
+        } else {
+            replicated_weights += t.nbytes;
+        }
+    }
+    let kv_dim_local = (cfg.n_head_kv as f64 / tp_f) * cfg.head_dim as f64;
+    let conv_bytes = (cfg.n_slots() as f64) * (kv_dim_local * 2.0 + (cfg.n_embd * 2) as f64) * 3.0 * 5.0 * 4.0;
+    let weights_gib = (sharded_weights as f64 / tp_f + replicated_weights as f64) / GIB;
     let kv_gib = kv_bytes * slots as f64 / GIB;
     let state_gib = conv_bytes * slots as f64 / GIB;
     let fixed_gib = DRIVER_GIB;

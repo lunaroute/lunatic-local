@@ -1,7 +1,7 @@
 //! Lean CUDA driver, memory, stream, module, ELF cubin registry, and CUDA Graph wrappers.
 
 use crate::params::KernelArgs;
-use crate::{BUILD_SM, CUBINS, CUBINS_EXTRA, EXTRA_SM};
+use crate::{BUILD_SM, CUBINS, CUBINS_EXTRA, CUBIN_TABLES, EXTRA_SM};
 use anyhow::{anyhow, bail, Result};
 use cudarc::driver::sys;
 use std::collections::HashMap;
@@ -46,6 +46,9 @@ impl Drop for CtxGuard {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sm {
+    Sm80,
+    Sm86,
+    Sm89,
     Sm100a,
     Sm103a,
     Sm120a,
@@ -55,6 +58,9 @@ pub enum Sm {
 impl Sm {
     pub fn from_cc(cc: (i32, i32)) -> Self {
         match cc {
+            (8, 0) => Self::Sm80,
+            (8, 6) => Self::Sm86,
+            (8, 9) => Self::Sm89,
             (10, 0) => Self::Sm100a,
             (10, 3) => Self::Sm103a,
             (12, 0) => Self::Sm120a,
@@ -62,8 +68,23 @@ impl Sm {
         }
     }
 
+    pub fn cc_num(&self) -> u32 {
+        match self {
+            Self::Sm80 => 80,
+            Self::Sm86 => 86,
+            Self::Sm89 => 89,
+            Self::Sm100a => 100,
+            Self::Sm103a => 103,
+            Self::Sm120a => 120,
+            Self::Other(n) => *n,
+        }
+    }
+
     pub fn arch_name(&self) -> String {
         match self {
+            Self::Sm80 => "sm_80".into(),
+            Self::Sm86 => "sm_86".into(),
+            Self::Sm89 => "sm_89".into(),
             Self::Sm100a => "sm_100a".into(),
             Self::Sm103a => "sm_103a".into(),
             Self::Sm120a => "sm_120a".into(),
@@ -71,11 +92,28 @@ impl Sm {
         }
     }
 
+    pub fn has_cp_async(&self) -> bool {
+        self.cc_num() >= 80
+    }
+
+    pub fn has_imma_s8(&self) -> bool {
+        self.cc_num() >= 80
+    }
+
+    pub fn has_fp8_hw(&self) -> bool {
+        self.cc_num() >= 89
+    }
+
+    pub fn has_pdl(&self) -> bool {
+        self.cc_num() >= 90
+    }
+
     pub fn has_clusters(&self) -> bool {
-        match self {
-            Self::Sm100a | Self::Sm103a | Self::Sm120a => true,
-            Self::Other(n) => *n >= 90,
-        }
+        self.cc_num() >= 90
+    }
+
+    pub fn has_nvfp4_hw(&self) -> bool {
+        self.cc_num() >= 100
     }
 }
 
@@ -86,11 +124,16 @@ pub struct Device {
 }
 
 impl Device {
-    pub fn get(ordinal: usize) -> Result<Self> {
+    pub fn count() -> Result<usize> {
         init()?;
         let mut count = 0i32;
         check(unsafe { sys::cuDeviceGetCount(&mut count) }, "cuDeviceGetCount")?;
-        if ordinal >= count.max(0) as usize {
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn get(ordinal: usize) -> Result<Self> {
+        let count = Self::count()?;
+        if ordinal >= count {
             bail!("CUDA device ordinal {ordinal} out of range (count {count})");
         }
         let mut raw: sys::CUdevice = 0;
@@ -98,10 +141,28 @@ impl Device {
         Ok(Self { ordinal, raw })
     }
 
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    pub fn raw(&self) -> sys::CUdevice {
+        self.raw
+    }
+
     pub fn name(&self) -> Result<String> {
         let mut buf = [0 as std::ffi::c_char; 256];
         check(unsafe { sys::cuDeviceGetName(buf.as_mut_ptr(), 256, self.raw) }, "cuDeviceGetName")?;
         buf[255] = 0;
+        Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+    }
+
+    pub fn pci_bus_id(&self) -> Result<String> {
+        let mut buf = [0 as std::ffi::c_char; 64];
+        check(
+            unsafe { sys::cuDeviceGetPCIBusId(buf.as_mut_ptr(), buf.len() as i32, self.raw) },
+            "cuDeviceGetPCIBusId",
+        )?;
+        buf[buf.len() - 1] = 0;
         Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
     }
 
@@ -119,8 +180,28 @@ impl Device {
         ))
     }
 
+    pub fn sm(&self) -> Result<Sm> {
+        Ok(Sm::from_cc(self.compute_capability()?))
+    }
+
     pub fn sm_count(&self) -> Result<i32> {
         self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    }
+
+    pub fn l2_cache_bytes(&self) -> Result<usize> {
+        Ok(self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?.max(0) as usize)
+    }
+
+    pub fn can_access_peer(&self, peer: &Device) -> Result<bool> {
+        if self.raw == peer.raw {
+            return Ok(true);
+        }
+        let mut can = 0i32;
+        check(
+            unsafe { sys::cuDeviceCanAccessPeer(&mut can, self.raw, peer.raw) },
+            "cuDeviceCanAccessPeer",
+        )?;
+        Ok(can != 0)
     }
 }
 
@@ -167,11 +248,32 @@ impl Context {
         check(unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) }, "cuMemGetInfo_v2")?;
         Ok((free, total))
     }
+
+    /// Enables direct P2P BAR access from `self` into `peer` if supported by hardware/PCIe root complex.
+    pub fn enable_peer_access(&self, peer: &Context) -> Result<bool> {
+        if self.inner.raw == peer.inner.raw {
+            return Ok(true);
+        }
+        if !self.inner.dev.can_access_peer(&peer.inner.dev)? {
+            return Ok(false);
+        }
+        let _g = CtxGuard::push(self.inner.raw)?;
+        let r = unsafe { sys::cuCtxEnablePeerAccess(peer.inner.raw, 0) };
+        match r {
+            sys::CUresult::CUDA_SUCCESS | sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => Ok(true),
+            sys::CUresult::CUDA_ERROR_PEER_ACCESS_UNSUPPORTED => Ok(false),
+            other => {
+                check(other, "cuCtxEnablePeerAccess")?;
+                Ok(true)
+            }
+        }
+    }
 }
 
 pub struct Stream {
     raw: sys::CUstream,
     ctx: Context,
+    qsc_strip: std::sync::Mutex<Option<(u64, usize)>>,
 }
 unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
@@ -187,7 +289,7 @@ impl Stream {
             unsafe { sys::cuStreamCreateWithPriority(&mut raw, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32, p) },
             "cuStreamCreateWithPriority",
         )?;
-        Ok(Self { raw, ctx: ctx.clone() })
+        Ok(Self { raw, ctx: ctx.clone(), qsc_strip: std::sync::Mutex::new(None) })
     }
 
     pub fn synchronize(&self) -> Result<()> {
@@ -202,14 +304,73 @@ impl Stream {
     pub fn raw(&self) -> sys::CUstream {
         self.raw
     }
+
+    /// Returns a stream-private reusable device scratch buffer of at least `min_bytes` (for L2-resident
+    /// strip dequant -> pure BF16 HMMA prefill). Lazily allocated once per stream and freed on Drop;
+    /// stream-private so concurrent `stream` + `stream_aux` graphs never race on it.
+    pub fn qsc_strip_buf(&self, min_bytes: usize) -> Result<u64> {
+        let mut guard = self.qsc_strip.lock().unwrap();
+        if let Some((ptr, cap)) = *guard {
+            if cap >= min_bytes {
+                return Ok(ptr);
+            }
+            let _g = CtxGuard::push(self.ctx.raw())?;
+            let _ = unsafe { sys::cuStreamSynchronize(self.raw) };
+            let _ = unsafe { sys::cuMemFree_v2(ptr) };
+            *guard = None;
+        }
+        let alloc_bytes = min_bytes.max(10 * 1024 * 1024);
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        let mut ptr: u64 = 0;
+        check(unsafe { sys::cuMemAlloc_v2(&mut ptr, alloc_bytes) }, "cuMemAlloc_v2(qsc_strip)")?;
+        *guard = Some((ptr, alloc_bytes));
+        Ok(ptr)
+    }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+            if let Ok(mut guard) = self.qsc_strip.lock() {
+                if let Some((ptr, _)) = guard.take() {
+                    let _ = unsafe { sys::cuMemFree_v2(ptr) };
+                }
+            }
             let _ = unsafe { sys::cuStreamDestroy_v2(self.raw) };
         }
     }
+}
+
+pub fn memset_zero_async(ptr: u64, bytes: usize, stream: &Stream) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    check(unsafe { sys::cuMemsetD8Async(ptr, 0, bytes, stream.raw()) }, "cuMemsetD8Async")
+}
+
+/// Async Device-to-Pinned-Host DMA copy using the hardware Copy Engine (`cuMemcpyDtoHAsync_v2`).
+pub unsafe fn copy_dtoh_raw_async(dst_host: *mut u8, src_dev: u64, bytes: usize, stream: &Stream) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    check(
+        unsafe { sys::cuMemcpyDtoHAsync_v2(dst_host as *mut c_void, src_dev, bytes, stream.raw()) },
+        "cuMemcpyDtoHAsync_v2",
+    )
+}
+
+/// Async Pinned-Host-to-Device DMA copy using the hardware Copy Engine (`cuMemcpyHtoDAsync_v2`).
+pub unsafe fn copy_htod_raw_async(dst_dev: u64, src_host: *const u8, bytes: usize, stream: &Stream) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    check(
+        unsafe { sys::cuMemcpyHtoDAsync_v2(dst_dev, src_host as *const c_void, bytes, stream.raw()) },
+        "cuMemcpyHtoDAsync_v2",
+    )
 }
 
 pub struct DeviceBuffer {
@@ -379,6 +540,40 @@ impl HostMappedBuffer {
         self.dev_ptr
     }
 
+    pub fn host_ptr(&self) -> *mut u8 {
+        self.host_ptr as *mut u8
+    }
+
+    /// Returns a `CUdeviceptr` mapped into `ctx`'s address space (valid across multiple GPUs via `CU_MEMHOSTALLOC_PORTABLE`).
+    pub fn device_ptr_for(&self, ctx: &Context) -> Result<u64> {
+        if ctx.raw() == self.ctx.raw() {
+            return Ok(self.dev_ptr);
+        }
+        let _g = CtxGuard::push(ctx.raw())?;
+        let mut dev_ptr: sys::CUdeviceptr = 0;
+        check(
+            unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr, self.host_ptr, 0) },
+            "cuMemHostGetDevicePointer_v2",
+        )?;
+        Ok(dev_ptr)
+    }
+
+    pub fn host_slice(&self) -> &[u8] {
+        if self.len == 0 || self.host_ptr.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.host_ptr as *const u8, self.len) }
+        }
+    }
+
+    pub fn host_slice_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 || self.host_ptr.is_null() {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.host_ptr as *mut u8, self.len) }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -401,7 +596,7 @@ impl Drop for HostMappedBuffer {
 /// Device-accessible weight buffer backed either by pinned host RAM (`HostMapped`) or GPU VRAM (`Device`).
 pub enum MemBuffer {
     Device(DeviceBuffer),
-    HostMapped(HostMappedBuffer),
+    HostMapped(Arc<HostMappedBuffer>, u64),
 }
 
 impl MemBuffer {
@@ -410,7 +605,8 @@ impl MemBuffer {
     pub fn upload_host_mapped_or_device(ctx: &Context, bytes: &[u8]) -> Result<Self> {
         if !crate::runner::env_flag("INK_DEVICE_EMBED") {
             if let Ok(hm) = HostMappedBuffer::from_bytes(ctx, bytes) {
-                return Ok(Self::HostMapped(hm));
+                let p = hm.ptr();
+                return Ok(Self::HostMapped(Arc::new(hm), p));
             }
         }
         let b = DeviceBuffer::alloc(ctx, bytes.len().max(16))?;
@@ -420,17 +616,36 @@ impl MemBuffer {
         Ok(Self::Device(b))
     }
 
+    /// Maps an existing portable `HostMapped` buffer into `other_ctx` with zero host RAM duplication,
+    /// or uploads `fallback_bytes` into `other_ctx` VRAM if `self` is device-backed.
+    pub fn share_for_context(&self, other_ctx: &Context, fallback_bytes: &[u8]) -> Result<Self> {
+        match self {
+            Self::HostMapped(hm, _) => {
+                let p = hm.device_ptr_for(other_ctx)?;
+                Ok(Self::HostMapped(Arc::clone(hm), p))
+            }
+            Self::Device(_) => Self::upload_host_mapped_or_device(other_ctx, fallback_bytes),
+        }
+    }
+
     pub fn ptr(&self) -> u64 {
         match self {
             Self::Device(b) => b.ptr(),
-            Self::HostMapped(b) => b.ptr(),
+            Self::HostMapped(_, p) => *p,
+        }
+    }
+
+    pub fn ptr_for(&self, ctx: &Context) -> Result<u64> {
+        match self {
+            Self::Device(b) => Ok(b.ptr()),
+            Self::HostMapped(b, _) => b.device_ptr_for(ctx),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
             Self::Device(b) => b.len(),
-            Self::HostMapped(b) => b.len(),
+            Self::HostMapped(b, _) => b.len(),
         }
     }
 
@@ -439,7 +654,7 @@ impl MemBuffer {
     }
 
     pub fn is_host_mapped(&self) -> bool {
-        matches!(self, Self::HostMapped(_))
+        matches!(self, Self::HostMapped(_, _))
     }
 }
 
@@ -496,6 +711,23 @@ impl Module {
         let _g = CtxGuard::push(self.inner.ctx.raw())?;
         let mut raw: sys::CUfunction = std::ptr::null_mut();
         check(unsafe { sys::cuModuleGetFunction(&mut raw, self.inner.raw, cname.as_ptr()) }, name)?;
+        if name.starts_with("qsc_gemm_hmma_bf16_")
+            || name.starts_with("qsc_gemm_imma32_")
+            || name.starts_with("qsc_moe_w13_")
+            || name.starts_with("qsc_moe_w2_")
+            || name == "q4_gdn_chunk16_tc"
+            || name == "q4_qsa_prefill_tc"
+            || name == "fl_attn_prefill_tc"
+        {
+            // Unlock full 100 KiB shared memory carveout on sm_86 so 40 KiB double-buffered HMMA tiles run at 2 CTAs/SM!
+            let _ = unsafe {
+                sys::cuFuncSetAttribute(
+                    raw,
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )
+            };
+        }
         Ok(Function { raw, _mod: self.inner.clone() })
     }
 }
@@ -622,7 +854,7 @@ pub fn has_cuda_gpu() -> bool {
     ok
 }
 
-fn kernel_names_from_elf(image: &[u8]) -> Result<Vec<String>> {
+pub fn kernel_names_from_elf(image: &[u8]) -> Result<Vec<String>> {
     if image.len() < 0x40 || image[..4] != [0x7f, b'E', b'L', b'F'] || image[4] != 2 || image[5] != 1 {
         bail!("invalid ELF64 LE cubin");
     }
@@ -659,17 +891,38 @@ pub struct Kernels {
     funcs: HashMap<String, Function>,
 }
 
+pub fn cubins_for_arch(arch: &str) -> Option<(&'static str, &'static [(&'static str, &'static [u8])])> {
+    if let Some(&(a, tbl)) = CUBIN_TABLES.iter().find(|&&(a, tbl)| a == arch && !tbl.is_empty()) {
+        return Some((a, tbl));
+    }
+    if BUILD_SM == arch && !CUBINS.is_empty() {
+        return Some((BUILD_SM, CUBINS));
+    }
+    if EXTRA_SM == arch && !CUBINS_EXTRA.is_empty() {
+        return Some((EXTRA_SM, CUBINS_EXTRA));
+    }
+    // Same-major Ampere/Ada binary compatibility fallback (e.g. `sm_89` / `sm_87` -> `sm_86` -> `sm_80`)
+    let fallbacks: &[&str] = match arch {
+        "sm_89" | "sm_87" => &["sm_86", "sm_80"],
+        "sm_86" => &["sm_80"],
+        _ => &[],
+    };
+    for &fb in fallbacks {
+        if let Some(&(a, tbl)) = CUBIN_TABLES.iter().find(|&&(a, tbl)| a == fb && !tbl.is_empty()) {
+            return Some((a, tbl));
+        }
+    }
+    None
+}
+
 impl Kernels {
-    /// Automatically selects `CUBINS` (`BUILD_SM`, e.g. `sm_120a`) or `CUBINS_EXTRA` (`EXTRA_SM`, e.g. `sm_75`).
+    /// Automatically selects the matching embedded ELF `.cubin` table from `CUBIN_TABLES` (e.g. `sm_86` or `sm_120a`).
     pub fn load_auto(ctx: &Context, sm: Sm) -> Result<Self> {
         let arch = sm.arch_name();
-        let table = if BUILD_SM == arch {
-            CUBINS
-        } else if EXTRA_SM == arch && !CUBINS_EXTRA.is_empty() {
-            CUBINS_EXTRA
-        } else {
+        let Some((_matched_arch, table)) = cubins_for_arch(&arch) else {
+            let avail: Vec<&str> = CUBIN_TABLES.iter().map(|&(a, _)| a).collect();
             bail!(
-                "no embedded cubins for device {arch} (BUILD_SM={BUILD_SM:?}, EXTRA_SM={EXTRA_SM:?}); rebuild with CUDA_SM={arch} or CUDA_EXTRA_ARCH={arch}"
+                "no embedded cubins for device {arch} (available={avail:?}, BUILD_SM={BUILD_SM:?}, EXTRA_SM={EXTRA_SM:?}); rebuild with CUDA_ARCHS={arch} or CUDA_SM={arch}"
             );
         };
         let mut modules = Vec::with_capacity(table.len());
@@ -682,7 +935,10 @@ impl Kernels {
                 if sm.has_clusters() {
                     let _ = f.allow_nonportable_cluster();
                 }
-                if name.starts_with("ink2_rows_gemm_nt") || name.starts_with("ink2_rows_gemv_") {
+                if name.starts_with("ink2_rows_gemm_nt")
+                    || name.starts_with("ink2_rows_gemv_")
+                    || name == "q4_gdn_prefill_chunk32"
+                {
                     let _ = f.set_max_dyn_smem(98_304).or_else(|_| f.set_max_dyn_smem(65_536));
                 }
                 funcs.insert(name, f);
@@ -715,13 +971,13 @@ impl Kernels {
         }
         let f = self.function(name)?;
         let mut attrs = Vec::with_capacity(2);
-        if cfg.pdl && self.sm.has_clusters() {
+        if cfg.pdl && self.sm.has_pdl() {
             let mut a: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
             a.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
             a.value.programmaticStreamSerializationAllowed = 1;
             attrs.push(a);
         }
-        if let Some([x, y, z]) = cfg.cluster {
+        if let Some([x, y, z]) = cfg.cluster.filter(|_| self.sm.has_clusters()) {
             let mut a: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
             a.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
             a.value.clusterDim = sys::CUlaunchAttributeValue_union__bindgen_ty_1 { x, y, z };

@@ -373,17 +373,19 @@ void main() {
     uint be = pc.weights_per_row / pc.blocks_per_row;   // weights per block
 
 
+    uint tok = gl_WorkGroupID.y;
+    uint x_off = tok * pc.weights_per_row;
     float acc = 0.0;
     if (row_ok) {
         for (uint b = lane; b < pc.blocks_per_row; b += 32u) {
             uint cb = cbase + b * CB;
             uint pb = pbase + b * PB;
-            uint ab = b * be;
+            uint ab = x_off + b * be;
             acc += dot_block(cb, pb, ab, be);
         }
     }
     // butterfly reduce: pure data shuffles, every lane executes every step
     // (subgroupAdd after the divergent b-loop loses lanes 16+ on this driver)
     for (uint off = 16u; off > 0u; off >>= 1u) { acc += subgroupShuffleXor(acc, off); }
-    if (lane == 0u && row_ok) { o.outv[row] = acc; }
+    if (lane == 0u && row_ok) { o.outv[tok * pc.n_rows + row] = acc; }
 }

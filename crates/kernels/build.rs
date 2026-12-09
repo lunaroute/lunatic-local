@@ -5,7 +5,7 @@ const OWNED: &[&str] = &[
     "gemm_kq", "gemm_kq_wmma", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_wmma",
     "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
     "qwen4_gdn_chunk", "qwen4_qsa_fa", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
-    "flint_ops", "flint_attn", "vit_ops", "vit_fa_xmx",
+    "flint_ops", "flint_attn", "flint_attn_wmma", "vit_ops", "vit_fa_xmx",
 ];
 
 #[cfg(not(target_os = "macos"))]
@@ -35,6 +35,19 @@ fn main() {
             .status()
             .expect("glslc");
         assert!(ok.success(), "glslc failed for {shader}");
+    }
+    // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm & qwen4_moe_mm!
+    for shader in ["qwen4_mm", "qwen4_moe_mm"] {
+        let tmp = format!("{out}/{shader}_combined.comp");
+        let ok = Command::new("glslc")
+            .args([
+                "--target-env=vulkan1.3", "-O", "-DRDNA3_WMMA=1",
+                "-o", &format!("{out}/{shader}_wmma.spv"),
+                &tmp,
+            ])
+            .status()
+            .expect("glslc");
+        assert!(ok.success(), "glslc failed for {shader}_wmma");
     }
 }
 
@@ -91,6 +104,13 @@ fn main() {
             };
             std::fs::write(&out_spv, blob).unwrap_or_else(|e| panic!("write {shader}.spv: {e}"));
             let _ = std::fs::write(&out_tag, h);
+        }
+    }
+    // Stub AMD RDNA 3.5 Wave32 (`_wmma`) variants referenced by `kernels::qwen4` (`use_w32` is false on Metal).
+    for w in ["qwen4_mm_wmma", "qwen4_moe_mm_wmma"] {
+        let p = format!("{out}/{w}.spv");
+        if !std::path::Path::new(&p).exists() {
+            std::fs::write(&p, pack_stub_metal()).unwrap_or_else(|e| panic!("write {w}.spv: {e}"));
         }
     }
 }

@@ -32,6 +32,7 @@ constexpr constant uint Q4_OP_MOE_SHEXP_COMBINE  = 12u;
 constexpr constant uint Q4_OP_GEMV_BF16          = 13u;
 constexpr constant uint Q4_OP_MTP_PREP_Q         = 14u;
 constexpr constant uint Q4_OP_HC_COMBINE_NORM_Q  = 15u;
+constexpr constant uint Q4_OP_RMS_NORM_Q         = 16u;
 
 struct Pc {
     uint  op;
@@ -435,7 +436,9 @@ kernel void main0(
         float sc = rsqrt(tot / float(hd) + pc.f0);
         if (t < hd) {
             float zv = b1f[tok_m * pc.a3 + pc.a2 + h * hd + t];
-            float y  = (v * sc * b2f[t]) / (1.0f + exp(-zv));
+            float gate_v = (pc.a4 != 0u) ? (zv / (1.0f + exp(-zv))) : (1.0f / (1.0f + exp(-zv)));
+            float y  = (v * sc * b2f[t]) * gate_v;
+            if ((pc.a4 & 2u) != 0u) { b5f[d_off + t] = y; }
             uint g   = (tok_m * nv + h) * (hd >> 5u) + warp;
             warp_quant_store(y, lane, g, g, b3i, b4f);
         }
@@ -564,10 +567,18 @@ kernel void main0(
         if (g >= pc.a1) return;
         uint slot = wg_id.y;
         uint i = g * 32u + lane;
-        uint off = slot * pc.a0 + i;
-        float gv = b0f[off];
-        float uv = b1f[off];
+        float gv, uv;
+        if (pc.a2 != 0u) {
+            uint base = slot * (2u * pc.a0);
+            gv = b0f[base + i];
+            uv = b0f[base + pc.a0 + i];
+        } else {
+            uint off = slot * pc.a0 + i;
+            gv = b0f[off];
+            uv = b1f[off];
+        }
         float y = (gv / (1.0f + exp(-gv))) * uv;
+        if (pc.a3 != 0u) { b2f[slot * pc.a0 + i] = y; }
         uint qblk = slot * pc.a1 + g;
         warp_quant_store(y, lane, qblk, qblk, b3i, b4f);
         return;
@@ -627,6 +638,10 @@ kernel void main0(
             uint i = g * 32u + lane;
             float ye = b0f[i] * sce * b2f[i];
             float yh = b1f[sbase + i] * sch * b2f[n + sbase + i];
+            if (pc.a2 != 0u) {
+                b5f[s * (2u * n) + i] = ye;
+                b5f[s * (2u * n) + n + i] = yh;
+            }
             warp_quant_store(ye, lane, g_base + g, g_base + g, b3i, b4f);
             warp_quant_store(yh, lane, g_base + n_grp + g, g_base + n_grp + g, b3i, b4f);
         }
@@ -657,6 +672,40 @@ kernel void main0(
             float y = b0f[base + i] * sc * b3f[wbase + i];
             b4f[base + i] = y;
             warp_quant_store(y, lane, g_base + g, g_base + g, b5i, b6f);
+        }
+        return;
+    }
+
+    if (op == Q4_OP_RMS_NORM_Q) {
+        uint tok_m = wg_id.y;
+        uint n = pc.a0;
+        uint base = tok_m * n;
+        if (pc.a2 != 0u) {
+            for (uint i = t; i < n; i += 256u) {
+                b0f[base + i] += b5f[base + i];
+            }
+            return;
+        }
+        float ss = 0.0f;
+        for (uint i = t; i < n; i += 256u) {
+            float v = b0f[base + i];
+            if (pc.a1 != 0u) {
+                v += b5f[base + i];
+                b0f[base + i] = v;
+            }
+            ss = fma(v, v, ss);
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) sm0[warp] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7])) / float(n) + pc.f0);
+        uint n_grp = n >> 5u;
+        uint g_base = tok_m * n_grp;
+        for (uint g = warp; g < n_grp; g += 8u) {
+            uint i = g * 32u + lane;
+            float y = b0f[base + i] * sc * b1f[i];
+            b2f[base + i] = y;
+            warp_quant_store(y, lane, g_base + g, g_base + g, b3i, b4f);
         }
         return;
     }

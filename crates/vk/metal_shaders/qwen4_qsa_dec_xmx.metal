@@ -64,7 +64,7 @@ inline void load_kv256_sg32(device const uint* kv_u, uint kb, uint dst_h2, uint 
 }
 
 kernel void main0(
-    device const float* b0f [[buffer(0)]],
+    device float*       b0f [[buffer(0)]],
     device const void*  b1_raw [[buffer(1)]],
     device const void*  b2_raw [[buffer(2)]],
     device void*        b3_raw [[buffer(3)]],
@@ -109,6 +109,7 @@ kernel void main0(
     }
     uint g_off = (tok_m * pc.n_head + h) * HD + tid;
     float out_v = (l_tot > 0.0f) ? ((o_tot / l_tot) / (1.0f + exp(-b0f[g_off]))) : 0.0f;
+    if (pc.top_blk == 0x7FFFFFFFu) { b0f[g_off] = out_v; }
 
     float amax = simd_max(abs(out_v));
     float d = amax / 127.0f;
@@ -142,8 +143,15 @@ kernel void main0(
     threadgroup half* sh_kvh = reinterpret_cast<threadgroup half*>(sh_kv);
 
     uint sk_id = tgid.x;
-    uint tok_m = tgid.y / pc.n_kv;
-    uint kvh   = tgid.y - tok_m * pc.n_kv;
+    uint gqa = pc.n_head / pc.n_kv;
+    uint q_blks = (gqa + 7u) >> 3u;
+    uint y_idx = tgid.y;
+    uint tok_m = y_idx / (pc.n_kv * q_blks);
+    uint rem_y = y_idx - tok_m * (pc.n_kv * q_blks);
+    uint kvh   = rem_y / q_blks;
+    uint q_blk = rem_y - kvh * q_blks;
+    uint h0    = kvh * gqa + q_blk * 8u;
+    uint gqa_n = min(8u, gqa - q_blk * 8u);
     uint q_pos = b5u[0] + tok_m;
     uint n_pool = (q_pos + 1u) >> 2u;
     bool is_sparse = n_pool > pc.top_blk;
@@ -164,9 +172,8 @@ kernel void main0(
         iter_end = min((sk_id + 1u) * per_sk, total_tiles);
     }
 
-    uint h0 = kvh * 8u;
     if (iter_start >= iter_end && !do_tail) {
-        if (tid < 8u) {
+        if (tid < gqa_n) {
             uint ml_off = ((tok_m * pc.split_k + sk_id) * pc.n_head + h0 + tid) * 2u;
             b4f[ml_off] = -3.4e38f;
             b4f[ml_off + 1u] = 0.0f;
@@ -178,16 +185,23 @@ kernel void main0(
     uint slot_stride = 2u * pc.n_kv * head_u32;
     uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
 
-    // Load 8 GQA query heads (2 heads per sg across 4 sgs)
+    // Load up to 8 GQA query heads (2 heads per sg across 4 sgs)
     #pragma unroll
     for (uint hh = 0u; hh < 2u; ++hh) {
         uint head_loc = sg * 2u + hh;
-        uint qb_base = ((tok_m * pc.n_head) + h0 + head_loc) * HD;
         uint dst = head_loc * SD2;
-        #pragma unroll
-        for (uint p = 0u; p < 4u; ++p) {
-            uint k2 = p * 32u + lane;
-            sh_q[dst + k2] = half2(float2(b0f[qb_base + k2 * 2u], b0f[qb_base + k2 * 2u + 1u]) * pc.scale);
+        if (head_loc < gqa_n) {
+            uint qb_base = ((tok_m * pc.n_head) + h0 + head_loc) * HD;
+            #pragma unroll
+            for (uint p = 0u; p < 4u; ++p) {
+                uint k2 = p * 32u + lane;
+                sh_q[dst + k2] = half2(float2(b0f[qb_base + k2 * 2u], b0f[qb_base + k2 * 2u + 1u]) * pc.scale);
+            }
+        } else {
+            #pragma unroll
+            for (uint p = 0u; p < 4u; ++p) {
+                sh_q[dst + p * 32u + lane] = half2(0.0h);
+            }
         }
     }
     if (tid < 8u) { sh_m[tid] = -3.4e38f; sh_l[tid] = 0.0f; sh_alpha[tid] = 1.0f; }
@@ -311,11 +325,27 @@ kernel void main0(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma unroll
-    for (uint j = 0u; j < 8u; ++j) {
-        simdgroup_store(o_reg[j], b3f + ((tok_m * pc.split_k + sk_id) * pc.n_head + h0) * HD + d0 + j * 8u, HD, ulong2(0, 0), false);
+    if (gqa_n == 8u) {
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            simdgroup_store(o_reg[j], b3f + ((tok_m * pc.split_k + sk_id) * pc.n_head + h0) * HD + d0 + j * 8u, HD, ulong2(0, 0), false);
+        }
+    } else {
+        // Safe guarded store when gqa_n < 8 (e.g. GQA 4:1 or 6:1) so trailing rows don't clobber next head!
+        threadgroup float* sg_stg = sh_s + sg * 64u;
+        uint r_loc = lane >> 3u;
+        uint c_loc = lane & 7u;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            simdgroup_store(o_reg[j], sg_stg, 8u, ulong2(0, 0), false);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint rr = r_loc; rr < gqa_n; rr += 4u) {
+                b3f[((tok_m * pc.split_k + sk_id) * pc.n_head + h0 + rr) * HD + d0 + j * 8u + c_loc] = sg_stg[rr * 8u + c_loc];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
-    if (tid < 8u) {
+    if (tid < gqa_n) {
         uint ml_off = ((tok_m * pc.split_k + sk_id) * pc.n_head + h0 + tid) * 2u;
         b4f[ml_off] = sh_m[tid];
         b4f[ml_off + 1u] = sh_l[tid];

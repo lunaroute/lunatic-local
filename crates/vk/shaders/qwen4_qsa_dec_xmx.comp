@@ -40,7 +40,7 @@ layout(constant_id = 0) const uint SPEC_OP = 0u;
 layout(constant_id = 1) const uint KV_Q8   = 0u;
 layout(constant_id = 2) const uint WG_SIZE = 128u;
 
-layout(binding = 0) readonly buffer B0f { float f[]; } b0f;
+layout(binding = 0) buffer B0f { float f[]; } b0f;
 layout(binding = 1) readonly buffer B1u { uint  u[]; } b1u;
 layout(binding = 1) readonly buffer B1f { float f[]; } b1f;
 layout(binding = 2) readonly buffer B2u { uint  u[]; } b2u;
@@ -140,6 +140,7 @@ void main() {
         }
         uint g_off = (tok_m * pc.n_head + h) * HD + tid;
         float out_v = (l_tot > 0.0) ? ((o_tot / l_tot) / (1.0 + exp(-b0f.f[g_off]))) : 0.0;
+        if (pc.top_blk == 0x7FFFFFFFu) { b0f.f[g_off] = out_v; }
 
         // Quantize 8 groups of 32 elements (note: sg size is 16 here! Use sh_s to reduce pairs of 16-lane subgroups into 32-elem Q8 blocks!)
         uint grp32 = tid >> 5u;   // 0..7
@@ -169,10 +170,17 @@ void main() {
         return;
     }
 
-    // ---- OP 0: Split-K GQA-8 XMX Attention (Dispatch: (split_k, M * n_kv, 1)) ----
+    // ---- OP 0: Split-K Dynamic-GQA XMX Attention (Dispatch: (split_k, M * n_kv * ceil(gqa/8), 1)) ----
     uint sk_id = gl_WorkGroupID.x;
-    uint tok_m = gl_WorkGroupID.y / pc.n_kv;
-    uint kvh = gl_WorkGroupID.y - tok_m * pc.n_kv;
+    uint gqa = pc.n_head / pc.n_kv;
+    uint q_blks = (gqa + 7u) >> 3u;
+    uint y_idx = gl_WorkGroupID.y;
+    uint tok_m = y_idx / (pc.n_kv * q_blks);
+    uint rem_y = y_idx - tok_m * (pc.n_kv * q_blks);
+    uint kvh = rem_y / q_blks;
+    uint q_blk = rem_y - kvh * q_blks;
+    uint h0 = kvh * gqa + q_blk * 8u;
+    uint gqa_n = min(8u, gqa - q_blk * 8u);
     uint sg = tid >> 4u;    // 0..7
     uint lane = tid & 15u;  // 0..15
 
@@ -201,10 +209,9 @@ void main() {
         iter_end = min((sk_id + 1u) * per_sk, total_tiles);
     }
 
-    uint h0 = kvh * 8u;
     // Empty split fast exit!
     if (iter_start >= iter_end && !do_tail) {
-        if (tid < 8u) {
+        if (tid < gqa_n) {
             uint ml_off = ((tok_m * pc.split_k + sk_id) * pc.n_head + h0 + tid) * 2u;
             b4f.f[ml_off] = -3.4e38;
             b4f.f[ml_off + 1u] = 0.0;
@@ -216,13 +223,19 @@ void main() {
     uint slot_stride = 2u * pc.n_kv * head_u32;
     uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
 
-    // Load 8 GQA query heads (pre-scaled by 1/sqrt(256)) into sh_q
+    // Load up to 8 GQA query heads (pre-scaled by 1/sqrt(256)) into sh_q
     {
-        uint qb_base = ((tok_m * pc.n_head) + h0 + sg) * HD;
         uint dst = sg * SD;
-        [[unroll]] for (uint p = 0u; p < 8u; ++p) {
-            uint k2 = p * 16u + lane;
-            sh_q[dst + k2] = f16vec2(vec2(b0f.f[qb_base + k2 * 2u], b0f.f[qb_base + k2 * 2u + 1u]) * pc.scale);
+        if (sg < gqa_n) {
+            uint qb_base = ((tok_m * pc.n_head) + h0 + sg) * HD;
+            [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+                uint k2 = p * 16u + lane;
+                sh_q[dst + k2] = f16vec2(vec2(b0f.f[qb_base + k2 * 2u], b0f.f[qb_base + k2 * 2u + 1u]) * pc.scale);
+            }
+        } else {
+            [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+                sh_q[dst + p * 16u + lane] = f16vec2(0.0);
+            }
         }
     }
     if (tid < 8u) {
@@ -348,16 +361,18 @@ void main() {
         barrier();
     }
 
-    // Write unnormalized partial O[8, 256] and (m, l) for this split_k slice!
+    // Write unnormalized partial O[gqa_n, 256] and (m, l) for this split_k slice!
     uint col0 = d0 + lane;
     uint col1 = d0 + 16u + lane;
     [[unroll]] for (uint e = 0u; e < 8u; ++e) {
-        uint h = h0 + e;
-        uint ob = ((tok_m * pc.split_k + sk_id) * pc.n_head + h) * HD;
-        b3f.f[ob + col0] = o0[e];
-        b3f.f[ob + col1] = o1[e];
+        if (e < gqa_n) {
+            uint h = h0 + e;
+            uint ob = ((tok_m * pc.split_k + sk_id) * pc.n_head + h) * HD;
+            b3f.f[ob + col0] = o0[e];
+            b3f.f[ob + col1] = o1[e];
+        }
     }
-    if (tid < 8u) {
+    if (tid < gqa_n) {
         uint ml_off = ((tok_m * pc.split_k + sk_id) * pc.n_head + h0 + tid) * 2u;
         b4f.f[ml_off] = sh_m[tid];
         b4f.f[ml_off + 1u] = sh_l[tid];

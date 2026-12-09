@@ -32,6 +32,19 @@ LF_DEV uint4 ink2_load_fp8x8_to_bf16(const void* base, int64_t idx, float inv_sc
     uint2 raw = *(const uint2*)((const uint8_t*)base + idx);
     uint32_t words[2] = {raw.x, raw.y};
     uint32_t out_u32[4];
+#if LF_ARCH >= 800
+    __nv_bfloat162 sc2 = __float2bfloat162_rn(inv_scale);
+    uint32_t sc_u = *(const uint32_t*)&sc2;
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        uint32_t u = words[w];
+        uint32_t b01 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(u & 0xFFFFu));
+        uint32_t b23 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(u >> 16));
+        uint32_t z = 0u;
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(out_u32[2 * w + 0]) : "r"(b01), "r"(sc_u), "r"(z));
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(out_u32[2 * w + 1]) : "r"(b23), "r"(sc_u), "r"(z));
+    }
+#else
 #pragma unroll
     for (int w = 0; w < 2; ++w) {
         uint32_t u = words[w];
@@ -44,6 +57,7 @@ LF_DEV uint4 ink2_load_fp8x8_to_bf16(const void* base, int64_t idx, float inv_sc
         out_u32[2 * w + 0] = *(const uint32_t*)&b01;
         out_u32[2 * w + 1] = *(const uint32_t*)&b23;
     }
+#endif
     return make_uint4(out_u32[0], out_u32[1], out_u32[2], out_u32[3]);
 }
 
@@ -1781,7 +1795,7 @@ LF_KERNEL(ink2_gqa_splitk_reduce, Ink2GqaArgs) {
 // Packs all `tokens * group` (`<= 64`, e.g. `8 * 3 = 24`) query vectors for KV head `kh` into one CTA,
 // reading each `32`-key KV tile ONCE from GDDR7/L2 and evaluating all 24 queries on `mma.m16n8k16` Tensor Cores!
 // Writes `(M, l, o[128])` (`130` floats) into `(float*)a.k_conv` for `ink2_gqa_splitk_reduce` (or directly to `a.out` when `num_splits == 1`).
-LF_KERNEL(ink2_gqa_verify_tc_splitk, Ink2GqaArgs) {
+extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(const __grid_constant__ Ink2GqaArgs a) {
     int kh = blockIdx.x;
     int split = blockIdx.y;
     int b_slot = blockIdx.z;

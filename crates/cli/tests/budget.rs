@@ -1,4 +1,4 @@
-use lunatic_local::budget::{report, Hparams};
+use lunatic_local::budget::{report, report_with_limit, Hparams};
 
 const MODEL: &str = "../../models/Qwen3.8-27B-UD-IQ4_XS.gguf";
 
@@ -34,4 +34,67 @@ fn kv_scales_with_context_and_state_with_slots() {
     assert!((b.kv_gib - 2.0 * a.kv_gib).abs() < 1e-6, "KV doubles with context");
     assert!((c.state_gib - 2.0 * a.state_gib).abs() < 1e-6, "state scales per slot");
     assert!((c.kv_gib - 2.0 * b.kv_gib).abs() < 1e-6, "KV scales per slot");
+
+    let heavy = Hparams {
+        full_attn: 14,
+        ssm_layers: 0,
+        kv_heads: 4,
+        key_len: 128,
+        value_len: 128,
+        ssm_inner: 0,
+        ssm_state: 0,
+        weights_bytes: 23_400_000_000,
+    };
+    assert!(report_with_limit(&heavy, 65536, 1, 24.0).warn);
+    let tp2_per_card = Hparams {
+        weights_bytes: heavy.weights_bytes / 2,
+        kv_heads: heavy.kv_heads / 2,
+        ..heavy
+    };
+    let rtx3090_tp2 = report_with_limit(&tp2_per_card, 65536, 1, 24.0);
+    assert!(!rtx3090_tp2.warn);
+    assert!(rtx3090_tp2.total_gib < 14.0);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore]
+fn diag_real_gguf_vs_cpu_oracle_tok0() {
+    std::env::set_var("INK_NO_WARMUP", "1");
+    let gg_path = std::path::Path::new("/home/eran/work/lunatic-local/models/Inkling-2-Mini-UD-IQ4_XS.gguf");
+    let ds_path = std::path::Path::new("/home/eran/work/lunatic-local/models/dspark-Inkling-2-Mini-Q8_0.gguf");
+    let g = gguf::Gguf::open(gg_path).unwrap();
+    let cpu_cfg = model::inkling::InklingConfig::from_gguf(&g).unwrap();
+    let mut cpu_st = model::inkling::InklingCpuState::new(&cpu_cfg);
+
+    let mut engine = cuda::CudaEngine::open_auto(
+        gg_path,
+        Some(ds_path),
+        128,
+        64,
+        cuda::runner::CudaOpts::bf16(true),
+        1,
+        1,
+        Some("2"),
+    )
+    .unwrap();
+
+    let cos_fn = |a: &[f32], b: &[f32]| -> (f64, f64, f64) {
+        let n = a.len().min(b.len());
+        let dot: f64 = (0..n).map(|i| a[i] as f64 * b[i] as f64).sum();
+        let na: f64 = (0..n).map(|i| (a[i] as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = (0..n).map(|i| (b[i] as f64).powi(2)).sum::<f64>().sqrt();
+        (dot / (na * nb), na, nb)
+    };
+
+    let (cpu_taps, cpu_logits) = model::inkling::forward_token_cpu_with_taps(&g, &cpu_cfg, &mut cpu_st, 100, 0).unwrap();
+    let (_pred, gpu_logits) = engine.step_logits(100, 0).unwrap();
+    let gpu_taps = engine.debug_read_captured_taps(0).unwrap();
+    for ti in 0..4 {
+        let (c, na, nb) = cos_fn(&cpu_taps[ti], &gpu_taps[ti]);
+        println!("tap[{ti}] cos={c:.6} norm_cpu={na:.3} norm_gpu={nb:.3} cpu0..3={:?} gpu0..3={:?}", &cpu_taps[ti][..3], &gpu_taps[ti][..3]);
+    }
+    let (cl, nla, nlb) = cos_fn(&cpu_logits, &gpu_logits);
+    println!("logits cos={cl:.6} norm_cpu={nla:.3} norm_gpu={nlb:.3}");
+    assert!(cl > 0.995, "real GGUF CUDA vs CPU oracle cosine {cl} < 0.995");
 }

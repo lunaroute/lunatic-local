@@ -1,4 +1,4 @@
-// LMTL_SLOTS: 0, 1, 2, 3, 4, 5, 6
+// LMTL_SLOTS: 0, 1, 2, 3, 4, 5, 6, 7
 // LMTL_PUSH: 30
 // Native Apple Silicon MSL kernel for quantized MoE expert decode & M<=8 verify (`gemv_id_misc.metal`)
 // - Zero-bank-conflict `SB_STRIDE = 17` (`gcd(17, 32) == 1`) `threadgroup half2 sh_af[128 * 17]`
@@ -62,6 +62,7 @@ kernel void main0(
     device const uint*  ids    [[buffer(4)]],
     device const float* rwb    [[buffer(5)]],
     device float*       outv   [[buffer(6)]],
+    device const uint*  tab    [[buffer(7)]],
     constant Pc&        pc     [[buffer(30)]],
     uint3               wg_id  [[threadgroup_position_in_grid]],
     uint                tid    [[thread_index_in_threadgroup]],
@@ -148,7 +149,7 @@ kernel void main0(
     if (row >= pc.n_rows) return;
     uint total_row = eid * pc.n_rows + row;
 
-    if (cnt == 1u) {
+    if (cnt == 1u && FMT <= 7u) {
         float acc = 0.0f;
 #if SPEC_0 == 2u
         uint sub16 = lane & 15u, ib = sub16 >> 1u, h = sub16 & 1u, lb2 = lane >> 4u;
@@ -609,7 +610,7 @@ kernel void main0(
             }
         }
     }
-#else
+#elif SPEC_0 == 7u
     uint ib = lane & 7u, lb = lane >> 3u;
     uint cbase = total_row * pc.n_blocks * 64u, pbase = total_row * pc.n_blocks * 20u;
     uint sh = (ib & 3u) * 2u, half_off = (ib >> 2u) * 32u;
@@ -632,6 +633,81 @@ kernel void main0(
                     ha += sum4_i8(a0); hb += sum4_i8(a1);
                 }
                 acc_m[k] += asc[so[k] + sb_idx] * ((dl0 * da - ml0 * float(ha)) + (dl1 * db - ml1 * float(hb)));
+            }
+        }
+    }
+#elif SPEC_0 == 8u
+    // FMT == 8u: IQ3_S (64B codes + 46B params per 256-elem block; grid table in tab[3976..4488])
+    uint ib = lane & 7u, lb = lane >> 3u;
+    uint cbase = total_row * pc.n_blocks * 64u, pbase = total_row * pc.n_blocks * 46u;
+    for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+        uint blk = base + lb;
+        if (blk < pc.n_blocks) {
+            uint cb = cbase + blk * 64u, pb = pbase + blk * 46u;
+            float d = h16_p(params, pb);
+            uint sc_b = p8(params, pb + 42u + (ib >> 1u));
+            float db = d * float(1 + 2 * int(((ib & 1u) == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u)));
+            uint qhb = p8(params, pb + 2u + ib);
+            uint sb_idx = blk * 8u + ib;
+            uint a_rel_base = sb_idx * 8u;
+            for (uint k = 0u; k < cnt; ++k) {
+                float dsum = 0.0f;
+                for (uint l = 0u; l < 4u; ++l) {
+                    uint cw = codes[(cb + ib * 8u + l * 2u) >> 2u];
+                    uint b_pair = ((l & 1u) == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
+                    uint i1 = (b_pair & 0xFFu) | ((qhb << (8u - 2u * l)) & 0x100u);
+                    uint i2 = (b_pair >> 8u)   | ((qhb << (7u - 2u * l)) & 0x100u);
+                    uint signs = p8(params, pb + 10u + ib * 4u + l);
+                    uchar4 g1 = as_type<uchar4>(tab[3976u + i1]);
+                    uchar4 g2 = as_type<uchar4>(tab[3976u + i2]);
+                    char4 a1 = as_type<char4>(act[ao[k] + a_rel_base + l * 2u]);
+                    char4 a2 = as_type<char4>(act[ao[k] + a_rel_base + l * 2u + 1u]);
+                    dsum += (((signs &   1u) != 0u) ? -float(g1.x) : float(g1.x)) * float(a1.x);
+                    dsum += (((signs &   2u) != 0u) ? -float(g1.y) : float(g1.y)) * float(a1.y);
+                    dsum += (((signs &   4u) != 0u) ? -float(g1.z) : float(g1.z)) * float(a1.z);
+                    dsum += (((signs &   8u) != 0u) ? -float(g1.w) : float(g1.w)) * float(a1.w);
+                    dsum += (((signs &  16u) != 0u) ? -float(g2.x) : float(g2.x)) * float(a2.x);
+                    dsum += (((signs &  32u) != 0u) ? -float(g2.y) : float(g2.y)) * float(a2.y);
+                    dsum += (((signs &  64u) != 0u) ? -float(g2.z) : float(g2.z)) * float(a2.z);
+                    dsum += (((signs & 128u) != 0u) ? -float(g2.w) : float(g2.w)) * float(a2.w);
+                }
+                acc_m[k] += asc[so[k] + sb_idx] * db * dsum;
+            }
+        }
+    }
+#else
+    // FMT == 9u: Q3_K (96B codes = hmask[32] + qs[64], 14B params = scales[12] + d[2] per 256-elem block)
+    uint ib = lane & 7u, lb = lane >> 3u;
+    uint cbase = total_row * pc.n_blocks * 96u, pbase = total_row * pc.n_blocks * 14u;
+    uint half_i = ib >> 2u, shift = (ib & 3u) * 2u;
+    for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+        uint blk = base + lb;
+        if (blk < pc.n_blocks) {
+            uint cb = cbase + blk * 96u, pb = pbase + blk * 14u;
+            float d_all = h16_p(params, pb + 12u);
+            uint sc0 = u32_p(params, pb), sc1 = u32_p(params, pb + 4u), tmp = u32_p(params, pb + 8u);
+            uint km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+            uint aux[4] = {
+                (sc0 & km2) | ((tmp & km1) << 4u),
+                (sc1 & km2) | (((tmp >> 2u) & km1) << 4u),
+                ((sc0 >> 4u) & km2) | (((tmp >> 4u) & km1) << 4u),
+                ((sc1 >> 4u) & km2) | (((tmp >> 6u) & km1) << 4u)
+            };
+            uint is0 = ib * 2u, is1 = is0 + 1u;
+            float dl0 = d_all * float(int((aux[is0 >> 2u] >> ((is0 & 3u) * 8u)) & 0xFFu) - 32);
+            float dl1 = d_all * float(int((aux[is1 >> 2u] >> ((is1 & 3u) * 8u)) & 0xFFu) - 32);
+            uint hb = cb >> 2u, qb = (cb + 32u + half_i * 32u) >> 2u;
+            uint sb_idx = blk * 8u + ib, a_rel = sb_idx * 8u;
+            for (uint k = 0u; k < cnt; ++k) {
+                float da = 0.0f, db = 0.0f; int ha = 0, hb_s = 0;
+                for (uint u = 0u; u < 4u; ++u) {
+                    uint w0 = ((codes[qb + u] >> shift) & 0x03030303u) | (((codes[hb + u] >> ib) & 0x01010101u) << 2u);
+                    uint w1 = ((codes[qb + 4u + u] >> shift) & 0x03030303u) | (((codes[hb + 4u + u] >> ib) & 0x01010101u) << 2u);
+                    int a0 = act[ao[k] + a_rel + u], a1 = act[ao[k] + a_rel + 4u + u];
+                    da += dot4_u8_i8(w0, a0); ha += sum4_i8(a0);
+                    db += dot4_u8_i8(w1, a1); hb_s += sum4_i8(a1);
+                }
+                acc_m[k] += asc[so[k] + sb_idx] * (dl0 * (da - 4.0f * float(ha)) + dl1 * (db - 4.0f * float(hb_s)));
             }
         }
     }

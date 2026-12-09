@@ -491,6 +491,7 @@ kernel void main0(
 
         float gv = b1f[q_off + t];
         float out_v = (acc / l_sum) / (1.0f + exp(-gv));
+        if (pc.top_blk == 0x7FFFFFFFu) { b1f[q_off + t] = out_v; }
         uint g = (tok_m * pc.n_head + h) * (hd >> 5u) + warp;
         warp_quant_store_b6_b7(out_v, lane, g, g, b6u, b7f);
         return;

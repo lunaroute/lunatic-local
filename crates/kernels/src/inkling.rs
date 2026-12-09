@@ -66,6 +66,8 @@ pub const MISC_Q5_K: u32 = 4;
 pub const MISC_Q8_0: u32 = 5;
 pub const MISC_Q6_K: u32 = 6;
 pub const MISC_Q2_K: u32 = 7;
+pub const MISC_IQ3_S: u32 = 8;
+pub const MISC_Q3_K: u32 = 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -344,13 +346,24 @@ pub fn pipe_nvfp4_id_m_opt(
     r_weight: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(
-        GEMV_NVFP4_ID_SPV,
-        &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
-        20,
-        256,
-        &[(0, m), (1, use_swar as u32), (2, two_rows as u32)],
-    )
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            GEMV_NVFP4_ID_SPV,
+            &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
+            20,
+            256,
+            &[(0, m), (1, use_swar as u32), (2, two_rows as u32)],
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            GEMV_NVFP4_ID_SPV,
+            &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
+            20,
+            256,
+            &[(0, m), (1, use_swar as u32), (2, two_rows as u32)],
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -414,9 +427,26 @@ pub fn pipe_id_misc_m(
     r_weight: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
+    pipe_id_misc_m_tab(gpu, fmt, m, codes, params, q8, sa, ids_or_dedup, r_weight, out, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m_tab(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+    tab: &Buf,
+) -> Result<Pipe> {
     gpu.new_pipe(
         GEMV_ID_MISC_SPV,
-        &[codes, params, q8, sa, ids_or_dedup, r_weight, out],
+        &[codes, params, q8, sa, ids_or_dedup, r_weight, out, tab],
         20,
         256,
         &[(0, fmt), (1, m)],

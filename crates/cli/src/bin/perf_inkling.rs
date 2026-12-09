@@ -10,8 +10,15 @@ use std::path::Path;
 use tokenizer::Tokenizer;
 
 #[cfg(feature = "cuda")]
-fn open_plain_for_parity(model_dir: &Path, ctx: usize, chunk: usize, opts: cuda::CudaOpts) -> Result<cuda::InklingCuda> {
-    cuda::InklingCuda::open_with_cuda_opts(model_dir, ctx, chunk, opts.with_mtp(false))
+fn open_plain_for_parity(
+    model_path: &Path,
+    ctx: usize,
+    chunk: usize,
+    opts: cuda::CudaOpts,
+    tp: usize,
+    devices: Option<&str>,
+) -> Result<cuda::CudaEngine> {
+    cuda::CudaEngine::open_auto(model_path, None, ctx, chunk, opts.with_mtp(false), 1, tp, devices)
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -26,11 +33,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, true)?;
         let opts = cuda::CudaOpts::fast(true);
-        let plain = open_plain_for_parity(dir.path(), 512, 64, opts)?;
+        let plain = open_plain_for_parity(dir.path(), 512, 64, opts, 1, None)?;
         assert!(!plain.has_mtp());
         assert_eq!(plain.opts(), opts.with_mtp(false));
         assert!(plain.kv_fp8());
-        assert_eq!(plain.chunk, 64);
+        assert_eq!(plain.chunk(), 64);
         Ok(())
     }
 }
@@ -38,7 +45,10 @@ mod tests {
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn run_cuda(
-    model_dir: &Path,
+    model_path: &Path,
+    draft_path: Option<&Path>,
+    tp_size: usize,
+    devices_spec: Option<&str>,
     n_iters: u32,
     no_draft: bool,
     bf16: bool,
@@ -50,9 +60,21 @@ fn run_cuda(
     ppl_path: Option<String>,
     verify_parity: bool,
 ) -> Result<()> {
-    let tok = Tokenizer::from_hf_dir(model_dir)?;
+    let tok = if model_path.is_dir() {
+        Tokenizer::from_hf_dir(model_path)?
+    } else {
+        let sc_path = model_path.with_extension("qsc");
+        let g = gguf::Gguf::open(model_path)?;
+        let stale = sidecar::Sidecar::open(&sc_path).map_or(true, |s| s.needs_rebuild(&g));
+        if stale {
+            println!("building sidecar {}...", sc_path.display());
+            sidecar::build(&g, &sc_path, 4096)?;
+        }
+        Tokenizer::from_gguf(&g)?
+    };
     let t0 = std::time::Instant::now();
-    let mut opts = cuda::CudaOpts::fast(!no_draft);
+    let want_mtp = !no_draft && (model_path.is_dir() || draft_path.is_some());
+    let mut opts = cuda::CudaOpts::fast(want_mtp);
     if bf16 {
         opts.disable_fp8_weights();
     }
@@ -60,13 +82,22 @@ fn run_cuda(
         opts.kv_fp8 = false;
         opts.fp8_prefill_attn_auto = false;
     }
-    let mut runner = cuda::InklingCuda::open_with_cuda_opts(model_dir, ctx, chunk, opts)?;
+    let mut runner = cuda::CudaEngine::open_auto(
+        model_path,
+        draft_path,
+        ctx,
+        chunk,
+        opts,
+        1,
+        tp_size,
+        devices_spec,
+    )?;
     let load_s = t0.elapsed().as_secs_f64();
     let vram_gib = runner.vram_used_bytes() as f64 / (1u64 << 30) as f64;
     println!(
-        "InklingCuda loaded in {:.2}s on {} ({:?}) | ctx={} chunk={} mtp={} fp8_in={} kv_fp8={} | VRAM={:.2} GiB",
+        "CudaEngine loaded in {:.2}s on {} ({:?}) | ctx={} chunk={} mtp={} fp8_in={} kv_fp8={} | max_rank_VRAM={:.2} GiB",
         load_s,
-        runner.device_name(),
+        runner.device_summary(),
         runner.sm(),
         ctx,
         chunk,
@@ -304,7 +335,7 @@ fn run_cuda(
         }
         drop(runner);
 
-        let mut plain_runner = open_plain_for_parity(model_dir, ctx, chunk, opts)?;
+        let mut plain_runner = open_plain_for_parity(model_path, ctx, chunk, opts, tp_size, devices_spec)?;
         let mut exact_matches = 0usize;
         for (pi, (p, (s_out, stats))) in prompts.iter().zip(spec_outs).enumerate() {
             let rendered = serve::Engine::render_chat_inkling(None, &[("user".into(), (*p).into())]);
@@ -432,23 +463,52 @@ fn main() -> Result<()> {
     let pp_len = flag_u32("--pp", 0) as usize;
     let niah_len = flag_u32("--niah", 0) as usize;
     let verify_parity = args.iter().any(|a| a == "--verify-parity");
+    let tp_size = flag_u32("--tp", 1).max(1) as usize;
+    let devices_spec = flag_str("--devices");
+    let draft_opt = flag_str("--draft");
     if let Some(sm) = flag_str("--spec-margin") {
         std::env::set_var("INK_SPEC_MARGIN", sm);
     }
 
-    if model.is_dir() {
+    let use_cuda_for_model = {
+        #[cfg(feature = "cuda")]
+        {
+            model.is_dir() || !cfg!(feature = "vulkan") || tp_size > 1 || cuda::runtime::has_cuda_gpu()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    };
+
+    if model.is_dir() || use_cuda_for_model {
         #[cfg(feature = "cuda")]
         {
             let default_ctx = if niah_len > 32_768 { niah_len + 4096 } else { 32_768 };
             let ctx = flag_u32("--ctx", default_ctx as u32) as usize;
-            let default_chunk = if ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD { 1024 } else { 4096 };
+            let default_chunk = if tp_size <= 1 && ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD { 1024 } else { 4096 };
             let chunk = flag_u32("--chunk", default_chunk as u32) as usize;
-            return run_cuda(model, n_iters, no_draft, bf16, kv_bf16, ctx, chunk, pp_len, niah_len, ppl_path, verify_parity);
+            return run_cuda(
+                model,
+                draft_opt.as_deref().map(Path::new),
+                tp_size,
+                devices_spec.as_deref(),
+                n_iters,
+                no_draft,
+                bf16,
+                kv_bf16,
+                ctx,
+                chunk,
+                pp_len,
+                niah_len,
+                ppl_path,
+                verify_parity,
+            );
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (n_iters, no_draft, bf16, kv_bf16, ppl_path, pp_len, niah_len, verify_parity);
-            bail!("{} is a directory; rebuild perf_inkling with `--features cuda`", model.display());
+            let _ = (tp_size, devices_spec, draft_opt, n_iters, no_draft, bf16, kv_bf16, ppl_path, pp_len, niah_len, verify_parity);
+            bail!("{} requires `--features cuda`", model.display());
         }
     }
 
