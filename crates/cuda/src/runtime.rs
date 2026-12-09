@@ -373,6 +373,41 @@ pub unsafe fn copy_htod_raw_async(dst_dev: u64, src_host: *const u8, bytes: usiz
     )
 }
 
+/// Async Peer-to-Peer Device DMA copy using the hardware Copy Engine (`cuMemcpyPeerAsync`, or
+/// `cuMemcpyDtoDAsync_v2` when both contexts are identical for single-GPU simulated TP=2 tests).
+pub unsafe fn copy_peer_raw_async(
+    dst_dev: u64,
+    dst_ctx_raw: usize,
+    src_dev: u64,
+    src_ctx_raw: usize,
+    bytes: usize,
+    stream: &Stream,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    if dst_ctx_raw == src_ctx_raw {
+        return check(
+            unsafe { sys::cuMemcpyDtoDAsync_v2(dst_dev, src_dev, bytes, stream.raw()) },
+            "cuMemcpyDtoDAsync_v2",
+        );
+    }
+    check(
+        unsafe {
+            sys::cuMemcpyPeerAsync(
+                dst_dev,
+                dst_ctx_raw as sys::CUcontext,
+                src_dev,
+                src_ctx_raw as sys::CUcontext,
+                bytes,
+                stream.raw(),
+            )
+        },
+        "cuMemcpyPeerAsync",
+    )
+}
+
 pub struct DeviceBuffer {
     ptr: u64,
     len: usize,

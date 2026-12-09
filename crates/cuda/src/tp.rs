@@ -17,6 +17,54 @@ pub enum TpTransportMode {
     HostMappedPush,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TpBulkMode {
+    /// SM posted-write AllReduce (`tp2_push_sum_bf16` / optional `tp2_push_sum_fp8`).
+    DirectPush,
+    /// Hardware Copy-Engine P2P DMA (`cuMemcpyPeerAsync`) with block-scaled FP8 E4M3 pack/unpack.
+    PeerDmaFp8,
+    /// Hardware Copy-Engine P2P DMA (`cuMemcpyPeerAsync`) with exact BF16 payloads.
+    PeerDmaBf16,
+    /// Hardware Copy-Engine Host-Staging DMA (`DtoH` -> flag -> `HtoD`) with FP8 E4M3 pack/unpack.
+    HostDmaFp8,
+    /// Hardware Copy-Engine Host-Staging DMA (`DtoH` -> flag -> `HtoD`) with exact BF16 payloads.
+    HostDmaBf16,
+}
+
+/// Select bulk prefill AllReduce path independently from small-vector decode transport.
+pub fn pick_bulk_mode(
+    transport: TpTransportMode,
+    no_dma: bool,
+    dma_bf16: bool,
+    peer_dma_us: Option<f64>,
+    direct_push_us: f64,
+) -> TpBulkMode {
+    if no_dma {
+        return TpBulkMode::DirectPush;
+    }
+    match transport {
+        TpTransportMode::HostMappedPush => {
+            if dma_bf16 { TpBulkMode::HostDmaBf16 } else { TpBulkMode::HostDmaFp8 }
+        }
+        TpTransportMode::PeerBarPush => {
+            if let Some(pd_us) = peer_dma_us {
+                if pd_us + 0.5 < direct_push_us {
+                    return if dma_bf16 { TpBulkMode::PeerDmaBf16 } else { TpBulkMode::PeerDmaFp8 };
+                }
+            }
+            TpBulkMode::DirectPush
+        }
+    }
+}
+
+fn default_dma_min_elems() -> usize {
+    std::env::var("LUNATIC_TP_DMA_MIN_ELEMS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.max(1024).next_multiple_of(32))
+        .unwrap_or(65_536)
+}
+
 /// Score PCIe proximity of two `"DDDD:BB:DD.F"` bus IDs (higher = closer on the same PCIe root complex / quadrant).
 pub fn pcie_pair_affinity_score(bus_a: &str, bus_b: &str) -> u32 {
     let parse_dom_bus = |s: &str| -> Option<(u32, u32)> {
@@ -103,6 +151,10 @@ pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Res
 pub struct TpRankEndpoints {
     pub rank: usize,
     pub mode: TpTransportMode,
+    pub bulk_mode: TpBulkMode,
+    pub dma_min_elems: usize,
+    pub local_ctx_raw: usize,
+    pub peer_ctx_raw: usize,
     pub state_ptr: u64,
     pub remote_inbox_base: u64,
     pub local_inbox_base: u64,
@@ -170,54 +222,105 @@ impl TpRankEndpoints {
             syncs_per_step: self.syncs_per_step,
             eps,
         };
-        // Hardware DMA Copy-Engine prefill AllReduce for `HostMappedPush` (`total >= 65,536`, non-graphed prefill):
-        // Uses dedicated PCIe DMA Copy Engines (`cuMemcpyDtoHAsync` + 1-thread GPU flag + `cuMemcpyHtoDAsync`)
-        // with coalesced block-scaled FP8 E4M3 (`~5.7x` faster than SM `ld.global.cv` BF16 reads!), or exact BF16
-        // via `LUNATIC_TP_DMA_BF16=1`, or opt-out via `LUNATIC_TP_NO_DMA=1`.
-        let use_dma = self.mode == TpTransportMode::HostMappedPush
+        // Hardware DMA Copy-Engine bulk prefill AllReduce (`total >= dma_min_elems`, non-graphed prefill):
+        // Strictly gated off for fused RMSNorm / F32-residual (`norm_w != 0 || eps < 0.0`) and decode/verify
+        // (`total < dma_min_elems`), so all CUDA-Graphed decode paths stay on single-CTA in-graph `tp2_push_sum_bf16`.
+        let can_dma = self.bulk_mode != TpBulkMode::DirectPush
             && norm_w == 0
             && eps >= 0.0
             && (total & 31) == 0
-            && total >= 65_536
-            && self.remote_inbox_host != 0
-            && self.local_inbox_host != 0
-            && self.dma_stage_ptr != 0
+            && total >= self.dma_min_elems
             && std::env::var("LUNATIC_TP_NO_DMA").ok().as_deref() != Some("1");
-        if use_dma {
-            let dma_bf16 = std::env::var("LUNATIC_TP_DMA_BF16").ok().as_deref() == Some("1");
+        if can_dma {
             let slot = (sync_idx as usize) & (TP2_RING_SLOTS - 1);
             let slot_byte_off = slot * self.slot_stride_elems * 2;
-            let rem_host = (self.remote_inbox_host + slot_byte_off) as *mut u8;
-            let loc_host = (self.local_inbox_host + slot_byte_off) as *const u8;
             let n_b32 = total / 32;
-            let ctas = (n_b32 as u32).div_ceil(8 * 4).clamp(1, 82);
+            let max_ctas = kernels.sm_count.max(1);
+            let ctas = (n_b32 as u32).div_ceil(8 * 4).clamp(1, max_ctas);
+            let c8 = ((total / 8) as u32).div_ceil(256).clamp(1, max_ctas);
+            let pack_bytes = ((n_b32 * 34) + 15) & !15;
 
-            if dma_bf16 {
-                let bytes = total * 2;
-                let mut sa = a;
-                sa.local_inbox_base = self.dma_stage_ptr;
-                unsafe {
-                    crate::runtime::copy_dtoh_raw_async(rem_host, local_in, bytes, stream)?;
-                    kernels.launch("tp2_dma_sync_flag", &LaunchConfig::new([1, 1, 1], [1, 1, 1], stream), &mut a)?;
-                    crate::runtime::copy_htod_raw_async(self.dma_stage_ptr, loc_host, bytes, stream)?;
-                    let c8 = ((total / 8) as u32).div_ceil(256).clamp(1, 82);
-                    kernels.launch("tp2_dma_sum_bf16", &LaunchConfig::new([c8, 1, 1], [256, 1, 1], stream), &mut sa)?;
+            match self.bulk_mode {
+                TpBulkMode::HostDmaBf16
+                    if self.remote_inbox_host != 0 && self.local_inbox_host != 0 && self.dma_stage_ptr != 0 =>
+                {
+                    let rem_host = (self.remote_inbox_host + slot_byte_off) as *mut u8;
+                    let loc_host = (self.local_inbox_host + slot_byte_off) as *const u8;
+                    let bytes = total * 2;
+                    let mut sa = a;
+                    sa.local_inbox_base = self.dma_stage_ptr;
+                    unsafe {
+                        crate::runtime::copy_dtoh_raw_async(rem_host, local_in, bytes, stream)?;
+                        kernels.launch("tp2_dma_sync_flag", &LaunchConfig::new([1, 1, 1], [1, 1, 1], stream), &mut a)?;
+                        crate::runtime::copy_htod_raw_async(self.dma_stage_ptr, loc_host, bytes, stream)?;
+                        kernels.launch("tp2_dma_sum_bf16", &LaunchConfig::new([c8, 1, 1], [256, 1, 1], stream), &mut sa)?;
+                    }
+                    return Ok(());
                 }
-            } else {
-                let pack_bytes = ((n_b32 * 34) + 15) & !15;
-                let mut pa = a;
-                pa.remote_inbox_base = self.dma_stage_ptr;
-                let mut ua = a;
-                ua.local_inbox_base = self.dma_stage_ptr;
-                unsafe {
-                    kernels.launch("tp2_dma_pack_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut pa)?;
-                    crate::runtime::copy_dtoh_raw_async(rem_host, self.dma_stage_ptr, pack_bytes, stream)?;
-                    kernels.launch("tp2_dma_sync_flag", &LaunchConfig::new([1, 1, 1], [1, 1, 1], stream), &mut a)?;
-                    crate::runtime::copy_htod_raw_async(self.dma_stage_ptr, loc_host, pack_bytes, stream)?;
-                    kernels.launch("tp2_dma_unpack_sum_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut ua)?;
+                TpBulkMode::HostDmaFp8
+                    if self.remote_inbox_host != 0 && self.local_inbox_host != 0 && self.dma_stage_ptr != 0 =>
+                {
+                    let rem_host = (self.remote_inbox_host + slot_byte_off) as *mut u8;
+                    let loc_host = (self.local_inbox_host + slot_byte_off) as *const u8;
+                    let mut pa = a;
+                    pa.remote_inbox_base = self.dma_stage_ptr;
+                    let mut ua = a;
+                    ua.local_inbox_base = self.dma_stage_ptr;
+                    unsafe {
+                        kernels.launch("tp2_dma_pack_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut pa)?;
+                        crate::runtime::copy_dtoh_raw_async(rem_host, self.dma_stage_ptr, pack_bytes, stream)?;
+                        kernels.launch("tp2_dma_sync_flag", &LaunchConfig::new([1, 1, 1], [1, 1, 1], stream), &mut a)?;
+                        crate::runtime::copy_htod_raw_async(self.dma_stage_ptr, loc_host, pack_bytes, stream)?;
+                        kernels.launch("tp2_dma_unpack_sum_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut ua)?;
+                    }
+                    return Ok(());
                 }
+                TpBulkMode::PeerDmaBf16 if self.peer_ctx_raw != 0 && self.local_ctx_raw != 0 => {
+                    let rem_slot = self.remote_inbox_base + slot_byte_off as u64;
+                    let loc_slot = self.local_inbox_base + slot_byte_off as u64;
+                    let bytes = total * 2;
+                    let mut sa = a;
+                    sa.local_inbox_base = loc_slot;
+                    unsafe {
+                        crate::runtime::copy_peer_raw_async(
+                            rem_slot,
+                            self.peer_ctx_raw,
+                            local_in,
+                            self.local_ctx_raw,
+                            bytes,
+                            stream,
+                        )?;
+                        kernels.launch("tp2_dma_sync_flag", &LaunchConfig::new([1, 1, 1], [1, 1, 1], stream), &mut a)?;
+                        kernels.launch("tp2_dma_sum_bf16", &LaunchConfig::new([c8, 1, 1], [256, 1, 1], stream), &mut sa)?;
+                    }
+                    return Ok(());
+                }
+                TpBulkMode::PeerDmaFp8
+                    if self.peer_ctx_raw != 0 && self.local_ctx_raw != 0 && self.dma_stage_ptr != 0 =>
+                {
+                    let rem_slot = self.remote_inbox_base + slot_byte_off as u64;
+                    let loc_slot = self.local_inbox_base + slot_byte_off as u64;
+                    let mut pa = a;
+                    pa.remote_inbox_base = self.dma_stage_ptr;
+                    let mut ua = a;
+                    ua.local_inbox_base = loc_slot;
+                    unsafe {
+                        kernels.launch("tp2_dma_pack_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut pa)?;
+                        crate::runtime::copy_peer_raw_async(
+                            rem_slot,
+                            self.peer_ctx_raw,
+                            self.dma_stage_ptr,
+                            self.local_ctx_raw,
+                            pack_bytes,
+                            stream,
+                        )?;
+                        kernels.launch("tp2_dma_sync_flag", &LaunchConfig::new([1, 1, 1], [1, 1, 1], stream), &mut a)?;
+                        kernels.launch("tp2_dma_unpack_sum_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut ua)?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
             }
-            return Ok(());
         }
 
         // Optional SM-polled block-scaled FP8 E4M3 PCIe AllReduce (`LUNATIC_TP_FP8_AR=1`).
@@ -320,6 +423,8 @@ enum TransportStorage {
         _flags1: DeviceBuffer,
         _pkts0: DeviceBuffer,
         _pkts1: DeviceBuffer,
+        _dma0: DeviceBuffer,
+        _dma1: DeviceBuffer,
     },
     HostMapped {
         _inbox0: HostMappedBuffer,
@@ -336,6 +441,7 @@ enum TransportStorage {
 /// Owns the shared `TP=2` communication rings across `(ctx0, ctx1)`.
 pub struct Tp2Comm {
     pub mode: TpTransportMode,
+    pub bulk_mode: TpBulkMode,
     pub endpoints: [TpRankEndpoints; 2],
     _states: [DeviceBuffer; 2],
     _storage: TransportStorage,
@@ -347,6 +453,7 @@ impl Tp2Comm {
         ctx1: &Context,
         slot_stride_elems: usize,
         syncs_per_step: i32,
+        bulk_mode: TpBulkMode,
     ) -> Result<(TpTransportMode, [TpRankEndpoints; 2], [DeviceBuffer; 2], TransportStorage)> {
         let inbox_bytes = TP2_RING_SLOTS * slot_stride_elems * 2;
         let flag_bytes = TP2_RING_SLOTS * 128; // 128B cacheline per flag
@@ -366,10 +473,15 @@ impl Tp2Comm {
         let dma_stage_bytes = (slot_stride_elems * 2).max(256);
         let dma0 = DeviceBuffer::alloc(ctx0, dma_stage_bytes)?;
         let dma1 = DeviceBuffer::alloc(ctx1, dma_stage_bytes)?;
+        let dma_min_elems = default_dma_min_elems();
 
         let ep0 = TpRankEndpoints {
             rank: 0,
             mode: TpTransportMode::HostMappedPush,
+            bulk_mode,
+            dma_min_elems,
+            local_ctx_raw: 0,
+            peer_ctx_raw: 0,
             state_ptr: st0.ptr(),
             remote_inbox_base: inbox0.device_ptr_for(ctx0)?,
             local_inbox_base: inbox1.device_ptr_for(ctx0)?,
@@ -386,6 +498,10 @@ impl Tp2Comm {
         let ep1 = TpRankEndpoints {
             rank: 1,
             mode: TpTransportMode::HostMappedPush,
+            bulk_mode,
+            dma_min_elems,
+            local_ctx_raw: 0,
+            peer_ctx_raw: 0,
             state_ptr: st1.ptr(),
             remote_inbox_base: inbox1.device_ptr_for(ctx1)?,
             local_inbox_base: inbox0.device_ptr_for(ctx1)?,
@@ -421,6 +537,7 @@ impl Tp2Comm {
         ctx1: &Context,
         slot_stride_elems: usize,
         syncs_per_step: i32,
+        bulk_mode: TpBulkMode,
     ) -> Result<(TpTransportMode, [TpRankEndpoints; 2], [DeviceBuffer; 2], TransportStorage)> {
         let inbox_bytes = TP2_RING_SLOTS * slot_stride_elems * 2;
         let flag_bytes = TP2_RING_SLOTS * 128;
@@ -443,16 +560,24 @@ impl Tp2Comm {
         pkts0.zero()?;
         let pkts1 = DeviceBuffer::alloc(ctx1, pkt_bytes)?;
         pkts1.zero()?;
+        let dma_stage_bytes = (slot_stride_elems * 2).max(256);
+        let dma0 = DeviceBuffer::alloc(ctx0, dma_stage_bytes)?;
+        let dma1 = DeviceBuffer::alloc(ctx1, dma_stage_bytes)?;
+        let dma_min_elems = default_dma_min_elems();
 
         let ep0 = TpRankEndpoints {
             rank: 0,
             mode: TpTransportMode::PeerBarPush,
+            bulk_mode,
+            dma_min_elems,
+            local_ctx_raw: ctx0.raw() as usize,
+            peer_ctx_raw: ctx1.raw() as usize,
             state_ptr: st0.ptr(),
             remote_inbox_base: inbox1.ptr(),
             local_inbox_base: inbox0.ptr(),
             remote_inbox_host: 0,
             local_inbox_host: 0,
-            dma_stage_ptr: 0,
+            dma_stage_ptr: dma0.ptr(),
             remote_flags: flags1.ptr(),
             local_flags: flags0.ptr(),
             remote_pkt_base: pkts1.ptr(),
@@ -463,12 +588,16 @@ impl Tp2Comm {
         let ep1 = TpRankEndpoints {
             rank: 1,
             mode: TpTransportMode::PeerBarPush,
+            bulk_mode,
+            dma_min_elems,
+            local_ctx_raw: ctx1.raw() as usize,
+            peer_ctx_raw: ctx0.raw() as usize,
             state_ptr: st1.ptr(),
             remote_inbox_base: inbox0.ptr(),
             local_inbox_base: inbox1.ptr(),
             remote_inbox_host: 0,
             local_inbox_host: 0,
-            dma_stage_ptr: 0,
+            dma_stage_ptr: dma1.ptr(),
             remote_flags: flags0.ptr(),
             local_flags: flags1.ptr(),
             remote_pkt_base: pkts0.ptr(),
@@ -487,51 +616,104 @@ impl Tp2Comm {
                 _flags1: flags1,
                 _pkts0: pkts0,
                 _pkts1: pkts1,
+                _dma0: dma0,
+                _dma1: dma1,
             },
         ))
     }
 
-    fn bench_endpoints(
+    fn bench_endpoints_shape(
         eps: &[TpRankEndpoints; 2],
         ctx0: &Context,
         ctx1: &Context,
         k0: &Kernels,
         k1: &Kernels,
+        rows: usize,
+        hidden: usize,
+        warmup: usize,
+        iters: usize,
     ) -> Result<f64> {
         let s0 = Stream::new(ctx0, 0)?;
         let s1 = Stream::new(ctx1, 0)?;
-        let n_elems = 2304usize; // 4.6 KiB decode vector
-        let b0 = DeviceBuffer::alloc(ctx0, n_elems * 2)?;
+        let total = rows * hidden;
+        let b0 = DeviceBuffer::alloc(ctx0, total * 2)?;
         b0.zero()?;
-        let b1 = DeviceBuffer::alloc(ctx1, n_elems * 2)?;
+        let b1 = DeviceBuffer::alloc(ctx1, total * 2)?;
         b1.zero()?;
 
-        let run_iters = |iters: usize| -> Result<()> {
+        let run_iters = |n: usize| -> Result<()> {
             std::thread::scope(|scope| -> Result<()> {
                 let h1 = scope.spawn(|| -> Result<()> {
-                    for _ in 0..iters {
+                    for _ in 0..n {
                         eps[1].launch_begin_step(k1, &s1)?;
-                        eps[1].launch_allreduce_bf16(k1, &s1, 0, b1.ptr(), 0, 0, b1.ptr(), 0, 0, 0, 1, n_elems, 1e-6)?;
+                        eps[1].launch_allreduce_bf16(k1, &s1, 0, b1.ptr(), 0, 0, b1.ptr(), 0, 0, 0, rows, hidden, 1e-6)?;
                     }
                     s1.synchronize()
                 });
-                for _ in 0..iters {
+                for _ in 0..n {
                     eps[0].launch_begin_step(k0, &s0)?;
-                    eps[0].launch_allreduce_bf16(k0, &s0, 0, b0.ptr(), 0, 0, b0.ptr(), 0, 0, 0, 1, n_elems, 1e-6)?;
+                    eps[0].launch_allreduce_bf16(k0, &s0, 0, b0.ptr(), 0, 0, b0.ptr(), 0, 0, 0, rows, hidden, 1e-6)?;
                 }
                 s0.synchronize()?;
                 h1.join().unwrap()
             })
         };
 
-        run_iters(8)?; // warmup
+        run_iters(warmup)?;
         let t0 = Instant::now();
-        run_iters(32)?;
-        Ok(t0.elapsed().as_secs_f64() / 32.0)
+        run_iters(iters)?;
+        Ok(t0.elapsed().as_secs_f64() / iters as f64)
+    }
+
+    /// Construct a `PeerBarPush` communicator with an explicit `TpBulkMode` (for parity & microbench tests).
+    pub fn open_peer_for_test(
+        ctx0: &Context,
+        ctx1: &Context,
+        max_rows: usize,
+        max_hidden: usize,
+        syncs_per_step: i32,
+        bulk_mode: TpBulkMode,
+    ) -> Result<Self> {
+        let slot_stride_elems = (max_rows.max(16) * max_hidden.max(256)).next_multiple_of(128);
+        let (mode, endpoints, _states, _storage) =
+            Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, bulk_mode)?;
+        Ok(Self { mode, bulk_mode, endpoints, _states, _storage })
+    }
+
+    fn tune_peer_bulk_mode(
+        ctx0: &Context,
+        ctx1: &Context,
+        k0: &Kernels,
+        k1: &Kernels,
+        slot_stride_elems: usize,
+        syncs_per_step: i32,
+        no_dma: bool,
+        dma_bf16: bool,
+    ) -> Result<TpBulkMode> {
+        let dma_min = default_dma_min_elems();
+        let bulk_rows = 64usize;
+        let bulk_hidden = 2048usize;
+        if no_dma || slot_stride_elems < (bulk_rows * bulk_hidden).max(dma_min) {
+            return Ok(TpBulkMode::DirectPush);
+        }
+        let dma_cand_mode = if dma_bf16 { TpBulkMode::PeerDmaBf16 } else { TpBulkMode::PeerDmaFp8 };
+        let direct_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, TpBulkMode::DirectPush)?;
+        let direct_us = Self::bench_endpoints_shape(&direct_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 4, 16)
+            .unwrap_or(f64::INFINITY) * 1e6;
+        drop(direct_cand);
+
+        let peer_dma_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, dma_cand_mode)?;
+        let peer_dma_us = Self::bench_endpoints_shape(&peer_dma_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 4, 16)
+            .ok()
+            .map(|s| s * 1e6);
+        drop(peer_dma_cand);
+
+        Ok(pick_bulk_mode(TpTransportMode::PeerBarPush, no_dma, dma_bf16, peer_dma_us, direct_us))
     }
 
     /// Open and auto-tune a `TP=2` PCIe communication ring between `(ctx0, ctx1)`.
-    /// Honors `LUNATIC_TP_MODE=p2p|host` for explicit testing/override.
+    /// Benchmarks decode latency (`4.6 KiB`) and bulk prefill (`256 KiB`) independently.
+    /// Honors `LUNATIC_TP_MODE=p2p|host`, `LUNATIC_TP_NO_DMA=1`, `LUNATIC_TP_DMA_BF16=1`, and `LUNATIC_TP_DMA_MIN_ELEMS`.
     pub fn open_auto(
         ctx0: &Context,
         ctx1: &Context,
@@ -545,6 +727,9 @@ impl Tp2Comm {
         let forced = std::env::var("LUNATIC_TP_MODE").ok();
         let force_host = forced.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("host"));
         let force_p2p = forced.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("p2p"));
+        let no_dma = std::env::var("LUNATIC_TP_NO_DMA").ok().as_deref() == Some("1");
+        let dma_bf16 = std::env::var("LUNATIC_TP_DMA_BF16").ok().as_deref() == Some("1");
+        let host_bulk = pick_bulk_mode(TpTransportMode::HostMappedPush, no_dma, dma_bf16, None, f64::INFINITY);
 
         let p2p_ok = !force_host && ctx0.enable_peer_access(ctx1)? && ctx1.enable_peer_access(ctx0)?;
         if force_p2p && !p2p_ok {
@@ -552,35 +737,36 @@ impl Tp2Comm {
         }
 
         if p2p_ok && force_p2p {
+            let bulk_mode = Self::tune_peer_bulk_mode(ctx0, ctx1, k0, k1, slot_stride_elems, syncs_per_step, no_dma, dma_bf16)?;
             let (mode, endpoints, _states, _storage) =
-                Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step)?;
-            return Ok(Self { mode, endpoints, _states, _storage });
+                Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, bulk_mode)?;
+            return Ok(Self { mode, bulk_mode, endpoints, _states, _storage });
         }
 
         if !p2p_ok {
             let (mode, endpoints, _states, _storage) =
-                Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step)?;
-            return Ok(Self { mode, endpoints, _states, _storage });
+                Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step, host_bulk)?;
+            return Ok(Self { mode, bulk_mode: host_bulk, endpoints, _states, _storage });
         }
 
-        // Both P2P BAR and HostMapped are available: time 32 decode syncs (~0.3 ms) and keep the faster transport!
-        let p2p_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step)?;
-        let p2p_us = Self::bench_endpoints(&p2p_cand.1, ctx0, ctx1, k0, k1).unwrap_or(f64::INFINITY) * 1e6;
+        // Both P2P BAR and HostMapped are available: time 32 decode syncs (~0.3 ms) and keep the faster decode transport!
+        let p2p_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, TpBulkMode::DirectPush)?;
+        let p2p_us = Self::bench_endpoints_shape(&p2p_cand.1, ctx0, ctx1, k0, k1, 1, 2304, 8, 32).unwrap_or(f64::INFINITY) * 1e6;
         drop(p2p_cand);
 
-        let host_cand = Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step);
+        let host_cand = Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step, host_bulk);
         if let Ok(hc) = host_cand {
-            let host_us = Self::bench_endpoints(&hc.1, ctx0, ctx1, k0, k1).unwrap_or(f64::INFINITY) * 1e6;
+            let host_us = Self::bench_endpoints_shape(&hc.1, ctx0, ctx1, k0, k1, 1, 2304, 8, 32).unwrap_or(f64::INFINITY) * 1e6;
             if host_us + 0.25 < p2p_us {
-                // Re-allocate fresh zeroed state counters after micro-bench
                 let (mode, endpoints, _states, _storage) =
-                    Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step)?;
-                return Ok(Self { mode, endpoints, _states, _storage });
+                    Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step, host_bulk)?;
+                return Ok(Self { mode, bulk_mode: host_bulk, endpoints, _states, _storage });
             }
         }
 
+        let bulk_mode = Self::tune_peer_bulk_mode(ctx0, ctx1, k0, k1, slot_stride_elems, syncs_per_step, no_dma, dma_bf16)?;
         let (mode, endpoints, _states, _storage) =
-            Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step)?;
-        Ok(Self { mode, endpoints, _states, _storage })
+            Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, bulk_mode)?;
+        Ok(Self { mode, bulk_mode, endpoints, _states, _storage })
     }
 }
