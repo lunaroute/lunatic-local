@@ -349,6 +349,30 @@ pub fn memset_zero_async(ptr: u64, bytes: usize, stream: &Stream) -> Result<()> 
     check(unsafe { sys::cuMemsetD8Async(ptr, 0, bytes, stream.raw()) }, "cuMemsetD8Async")
 }
 
+/// Async Device-to-Pinned-Host DMA copy using the hardware Copy Engine (`cuMemcpyDtoHAsync_v2`).
+pub unsafe fn copy_dtoh_raw_async(dst_host: *mut u8, src_dev: u64, bytes: usize, stream: &Stream) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    check(
+        unsafe { sys::cuMemcpyDtoHAsync_v2(dst_host as *mut c_void, src_dev, bytes, stream.raw()) },
+        "cuMemcpyDtoHAsync_v2",
+    )
+}
+
+/// Async Pinned-Host-to-Device DMA copy using the hardware Copy Engine (`cuMemcpyHtoDAsync_v2`).
+pub unsafe fn copy_htod_raw_async(dst_dev: u64, src_host: *const u8, bytes: usize, stream: &Stream) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    check(
+        unsafe { sys::cuMemcpyHtoDAsync_v2(dst_dev, src_host as *const c_void, bytes, stream.raw()) },
+        "cuMemcpyHtoDAsync_v2",
+    )
+}
+
 pub struct DeviceBuffer {
     ptr: u64,
     len: usize,

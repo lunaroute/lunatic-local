@@ -804,7 +804,8 @@ impl CudaEngine {
         if arch == "qwen4exp" {
             let n_draft = if opts.load_mtp { 1 } else { 0 };
             let ple_pref = PleModePref::from_env();
-            let eff_chunk = chunk.clamp(16, QWEN4_DEFAULT_CHUNK.max(512));
+            let def_ch = if tp_size <= 1 { QWEN4_DEFAULT_CHUNK } else { 1024 };
+            let eff_chunk = chunk.clamp(16, def_ch);
             return Self::open_qwen4_from_loaded(&g, &sc, ctx_len, eff_chunk, n_draft, None, ple_pref, tp_size, devices_spec);
         }
 

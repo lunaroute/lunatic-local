@@ -39,9 +39,9 @@ All runs measured on GPUs `2` (`TP=1`) and `2,3` (`TP=2`) with `Q8_0` KV cache (
 
 | GPUs | Engine / Mode | `pp512` (t/s) | `pp4096` (t/s) | `tg` Short | `tg128 @ 512` | `tg128 @ 4096` | `64K / 128K` NIAH | Turn-2 Prefix Cache (`4K`, 99.6% hit) | VRAM / Card |
 |---:|---|---:|---:|---:|---:|---:|---|---|---:|
-| **1× 3090** (`TP=1`) | **`lunatic-local` CUDA (`flint` NVFP4)** | **4,752.0** | **5,077.4** *(**+10.5%** vs `llama.cpp`!)* | **227.83 t/s** *(4.39 ms/tok, **+46%**)* | **210.82 t/s** | **188.45 t/s** | **64K PASS** (`72.2 t/s`, `21.90 GiB`) / **128K PASS** (`44.6 t/s`, `22.83 GiB`) | **58.7 ms** vs `1,415.2 ms` (**24.1× faster TTFT**) | **21.07 GiB** *(22.83 @ 128K)* |
+| **1× 3090** (`TP=1`) | **`lunatic-local` CUDA (`flint` NVFP4)** | **5,120.1** *(**+5.9%**!)* | **5,459.1** *(**+18.8%**!)* | **227.83 t/s** *(4.39 ms/tok, **+45.7%**)* | **211.33 t/s** | **189.39 t/s** | **64K PASS** (`72.2 t/s`, `21.90 GiB`) / **128K PASS** (`44.6 t/s`, `22.83 GiB`) | **58.7 ms** vs `1,415.2 ms` (**24.1× faster TTFT**) | **21.07 GiB** *(22.83 @ 128K)* |
 | **1× 3090** | `llama.cpp` `0a59041` CUDA (`llama-bench`) | 4,836.0 | 4,597.0 | 156.32 t/s | — | — | — | — | 21.07 GiB |
-| **2× 3090** (`TP=2` PCIe) | **`lunatic-local` CUDA (`HostMappedPush`)** | **2,897.4** | **3,596.5** | **239.25 t/s** *(4.18 ms/tok, **+53%**)* | **223.24 t/s** | **202.18 t/s** | **128K PASS** (`978.1 t/s` pf, `47.75 t/s` dec, `11.52 GiB/card`) | **52.6 ms** vs `1,803.8 ms` (**34.3× faster TTFT**, `48/48` TP1==TP2 exact) | **10.74 GiB** *(11.52 @ 128K)* |
+| **2× 3090** (`TP=2` PCIe) | **`lunatic-local` CUDA (`HostMappedPush` + DMA FP8)** | **5,768.5** *(**+21.7%**!)* | **7,638.5** *(**+22.6%**!)* | **239.36 t/s** *(4.18 ms/tok, **+53.7%**)* | **223.24 t/s** | **202.18 t/s** | **128K PASS** (`978.1 t/s` pf, `47.75 t/s` dec, `11.52 GiB/card`) | **52.6 ms** vs `1,803.8 ms` (**34.3× faster TTFT**, `48/48` exact) | **10.75 GiB** *(11.52 @ 128K)* |
 | **2× 3090** (PCIe) | `llama.cpp` `0a59041` CUDA (`-sm row`) | *Fails to load* | *Fails to load* | *`CUDA0 does not support split buffers`* | — | — | — | — | — |
 | **2× 3090** (PCIe) | `llama.cpp` `0a59041` CUDA (`-sm layer`) | 4,738.2 | 6,228.5 | 155.79 t/s *(0% scaling)* | — | — | — | — | ~11.0 GiB |
 

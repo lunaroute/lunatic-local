@@ -4,12 +4,12 @@ Step-by-step recipe to run Thinking Machines' **Inkling 2 Mini** (26.1B total / 
 
 - **1× RTX 3090 (`--tp 1 --ctx 32768`)**:
   - **Native HF + `mtp.safetensors`:** **246.6 tok/s** `tg128` lossless (**270.7 tok/s** with `--spec-margin 0.7`, `92.5 tok/s` plain `m=1`, **2,726.5 tok/s** `pp4096`, `106 ms` TTFT, `18.60–19.14 GiB` VRAM — **2.19×–2.40× faster** than `llama.cpp` CUDA `sm_86`).
-  - **GGUF `UD-IQ4_XS` + `dspark-Q8_0.gguf`:** **231.4 tok/s** `tg128` lossless (`90.1 tok/s` plain `m=1`, **2,031.7 tok/s** `pp512`, `17.09–17.63 GiB` VRAM, `5/5` bit-exact greedy parity — **2.05× faster** than `llama.cpp` on the identical GGUF files).
+  - **GGUF `UD-IQ4_XS` + `dspark-Q8_0.gguf`:** **231.4 tok/s** `tg128` lossless (`90.1 tok/s` plain `m=1`, **2,031.7 tok/s** `pp512`, **2,705.8 tok/s** `pp4096`, `17.09–17.63 GiB` VRAM, `5/5` bit-exact greedy parity — **2.05× faster** decode & `+21%` faster `pp4096` than `llama.cpp` on the identical GGUF files).
   - **128K Long-Context (`--ctx 135168`):** **PASS** exact `131,072`-token NIAH (`2,054.1 tok/s` avg prefill, **121.6 tok/s** `tg128` at `128K`, `21.09 GiB` VRAM).
   - **16-Concurrent Server (`--slots 16 --ctx 4096`):** **522.6 tok/s** aggregate HTTP completion throughput (`20.75 GiB` VRAM).
 - **2× RTX 3090 PCIe-Only (`--tp 2 --ctx 32768`, zero NVLink / zero NCCL)**:
-  - **Native HF + `mtp.safetensors`:** **287.4 tok/s** `tg128` lossless (**219.0 tok/s** `tg512`, **2,304.6 tok/s** `pp4096`, `107.2 tok/s` plain `m=1`, `92.5 ms` TTFT, **`10.57–10.90 GiB / card` VRAM** — **10.3× faster** than `llama.cpp` `2× RTX 3090` `-sm layer`, where `-sm row` fails to load).
-  - **GGUF `UD-IQ4_XS` + `dspark-Q8_0.gguf`:** **280.5 tok/s** `tg128` lossless (`160.2 tok/s` `tg512`, **1,734.3 tok/s** `pp512`, `105.2 tok/s` plain `m=1`, **`9.83–10.16 GiB / card` VRAM**, `5/5` bit-exact greedy parity).
+  - **Native HF + `mtp.safetensors`:** **287.4 tok/s** `tg128` lossless (**219.0 tok/s** `tg512`, **2,443.8 tok/s** `pp512`, **3,347.3 tok/s** `pp4096`, `107.2 tok/s` plain `m=1`, `92.5 ms` TTFT, **`10.59–10.90 GiB / card` VRAM** — **10.3× faster** decode & **6.4× faster** `pp4096` than `llama.cpp` `2× RTX 3090` `-sm layer`, where `-sm row` fails to load).
+  - **GGUF `UD-IQ4_XS` + `dspark-Q8_0.gguf`:** **280.5 tok/s** `tg128` lossless (`160.2 tok/s` `tg512`, **2,450.8 tok/s** `pp512`, **3,376.2 tok/s** `pp4096`, `105.2 tok/s` plain `m=1`, **`9.85–10.16 GiB / card` VRAM**, `5/5` bit-exact greedy parity).
   - **512K Long-Context (`--tp 2 --ctx 524288`):** **PASS** exact `520,000`-token NIAH (`1,314.9 tok/s` avg prefill, **57.2 tok/s** `tg128` at `507K` context, **`15.52 GiB / card` VRAM** — impossible on a single 24 GB card).
   - **64-Concurrent Server (`--tp 2 --slots 64 --ctx 4096`):** **667.1 tok/s** @ `temp=1.0, top_p=0.95` (**633.2 tok/s** greedy, **`15.14 GiB / card` / `15,505 MiB` VRAM**).
 

@@ -1637,7 +1637,7 @@ impl Qwen4Cuda {
         let k0 = Kernels::load_auto(&ctx0, sm0)?;
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
-        let eff_chunk = chunk.clamp(16, 512);
+        let eff_chunk = chunk.clamp(16, 1024);
         let max_rows = eff_chunk.max(batch_m.max(1));
         let syncs_per_step = (2 + 2 * full_cfg.n_layer() as usize + 8) as i32;
         let comm = Arc::new(Tp2Comm::open_auto(
@@ -1754,7 +1754,7 @@ impl Qwen4Cuda {
         free_before: usize,
     ) -> Result<Self> {
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
-        let eff_chunk = chunk.clamp(16, 512);
+        let eff_chunk = chunk.clamp(16, 1024);
         let m_cap = batch_m.clamp(1, 4);
         let max_rows = eff_chunk.max(m_cap);
         let has_mtp = weights.mtp.is_some();

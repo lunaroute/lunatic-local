@@ -150,5 +150,53 @@ fn tp2_graphed_allreduce_and_vocab_argmax_match_cpu_reference() -> Result<()> {
     let toks1: &[i32] = bytemuck::cast_slice(&t1_b);
     assert_eq!(toks0, &[17, 170, 9, 227]);
     assert_eq!(toks0, toks1);
+
+    // Also verify Hardware Copy-Engine DMA FP8 E4M3 prefill AllReduce (`total >= 65,536`, 6 ring wraps)!
+    let pf_rows = 64usize;
+    let pf_hidden = 2048usize;
+    let pf_total = pf_rows * pf_hidden;
+    let pf_comm = Tp2Comm::open_auto(&ctx0, &ctx1, &k0, &k1, pf_rows, pf_hidden, 16)?;
+    let px0: Vec<f32> = (0..pf_total).map(|i| (((i * 19 + 5) % 41) as f32 - 20.0) * 0.05).collect();
+    let px1: Vec<f32> = (0..pf_total).map(|i| (((i * 29 + 11) % 37) as f32 - 18.0) * 0.05).collect();
+    let d_px0 = DeviceBuffer::alloc(&ctx0, pf_total * 2)?;
+    let d_px1 = DeviceBuffer::alloc(&ctx1, pf_total * 2)?;
+    d_px0.write(0, &to_bf16_bytes(&px0))?;
+    d_px1.write(0, &to_bf16_bytes(&px1))?;
+    let d_po0 = DeviceBuffer::alloc(&ctx0, pf_total * 2)?;
+    let d_po1 = DeviceBuffer::alloc(&ctx1, pf_total * 2)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let h1 = scope.spawn(|| -> Result<()> {
+            pf_comm.endpoints[1].launch_begin_step(&k1, &s1)?;
+            for si in 0..6 {
+                pf_comm.endpoints[1].launch_allreduce_bf16(&k1, &s1, si, d_px1.ptr(), 0, 0, d_po1.ptr(), 0, 0, 0, pf_rows, pf_hidden, 1e-5)?;
+            }
+            s1.synchronize()
+        });
+        pf_comm.endpoints[0].launch_begin_step(&k0, &s0)?;
+        for si in 0..6 {
+            pf_comm.endpoints[0].launch_allreduce_bf16(&k0, &s0, si, d_px0.ptr(), 0, 0, d_po0.ptr(), 0, 0, 0, pf_rows, pf_hidden, 1e-5)?;
+        }
+        s0.synchronize()?;
+        h1.join().unwrap()
+    })?;
+    let mut po0_b = vec![0u8; pf_total * 2];
+    let mut po1_b = vec![0u8; pf_total * 2];
+    d_po0.read(0, &mut po0_b)?;
+    d_po1.read(0, &mut po1_b)?;
+    let mut dot = 0.0f64;
+    let mut n_got = 0.0f64;
+    let mut n_ref = 0.0f64;
+    let mut max_err = 0.0f32;
+    for i in 0..pf_total {
+        let g0 = bf16::from_bits(u16::from_le_bytes([po0_b[i * 2], po0_b[i * 2 + 1]])).to_f32();
+        let g1 = bf16::from_bits(u16::from_le_bytes([po1_b[i * 2], po1_b[i * 2 + 1]])).to_f32();
+        let want = px0[i] + px1[i];
+        dot += (g0 as f64) * (want as f64);
+        n_got += (g0 as f64) * (g0 as f64);
+        n_ref += (want as f64) * (want as f64);
+        max_err = max_err.max((g0 - want).abs()).max((g1 - want).abs());
+    }
+    let cos = dot / (n_got.sqrt() * n_ref.sqrt());
+    assert!(cos > 0.999 && max_err < 0.15, "DMA FP8 prefill AR mismatch: cos={cos:.6} max_err={max_err:.5}");
     Ok(())
 }
