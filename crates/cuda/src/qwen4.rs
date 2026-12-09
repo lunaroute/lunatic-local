@@ -1560,6 +1560,22 @@ pub struct Qwen4Cuda {
     vram_baseline_free: usize,
 }
 
+/// Returns `true` when `TP=1` `PleModePref::Auto` should upload the full shard-2 PLE table into
+/// GPU VRAM (zero NVMe `pread` I/O), requiring comfortable headroom after trunk weights (~22 GiB),
+/// PLE bytes, KV cache (~24 KiB/tok), and a 2 GiB safety margin (true on 48 GiB RTX A6000 <= 128K,
+/// false on 24 GiB RTX 3090, 32 GiB RTX 5090, or 512K context).
+pub fn should_auto_vram_ple_tp1(free_vram_bytes: usize, ple_file_bytes: u64, ctx_len: usize) -> bool {
+    if ple_file_bytes == 0 {
+        return false;
+    }
+    const BASE_PLUS_MARGIN_BYTES: u64 = 24 * (1u64 << 30);
+    let kv_est_bytes = (ctx_len as u64).saturating_mul(24_576);
+    let req = BASE_PLUS_MARGIN_BYTES
+        .saturating_add(ple_file_bytes)
+        .saturating_add(kv_est_bytes);
+    (free_vram_bytes as u64) >= req
+}
+
 impl Qwen4Cuda {
     #[allow(clippy::too_many_arguments)]
     pub fn open_on_device(
@@ -1583,6 +1599,10 @@ impl Qwen4Cuda {
         let ple_file = Self::resolve_ple_path(g, &full_cfg, ple_path)?;
         let use_vram_ple = match (ple_file.as_ref(), ple_pref) {
             (Some(_), PleModePref::GpuVram) => true,
+            (Some(p), PleModePref::Auto) => {
+                let ple_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                should_auto_vram_ple_tp1(free_before, ple_bytes, ctx_len)
+            }
             _ => false,
         };
         let ple = match ple_file {

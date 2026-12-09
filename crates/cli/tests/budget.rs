@@ -56,6 +56,16 @@ fn kv_scales_with_context_and_state_with_slots() {
     assert!(rtx3090_tp2.total_gib < 14.0);
 }
 
+#[test]
+fn qwen4_tp1_budget_policy_matches_48gib_ple_threshold() {
+    use lunatic_local::budget::should_auto_vram_ple_tp1_gib;
+    let ple_iq4xs = 12_370_000_000u64;
+    assert!(!should_auto_vram_ple_tp1_gib(24.0, ple_iq4xs, 131_072));
+    assert!(!should_auto_vram_ple_tp1_gib(32.0, ple_iq4xs, 32_768));
+    assert!(should_auto_vram_ple_tp1_gib(48.0, ple_iq4xs, 131_072));
+    assert!(!should_auto_vram_ple_tp1_gib(48.0, ple_iq4xs, 524_288));
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore]

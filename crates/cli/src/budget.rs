@@ -114,10 +114,24 @@ pub fn report_gguf(g: &Gguf, ctx: u32, slots: u32, limit_gib: f64) -> Result<Bud
     report_gguf_tp(g, ctx, slots, 1, limit_gib)
 }
 
+/// Mirrors `cuda::qwen4::should_auto_vram_ple_tp1` against a per-card GiB VRAM limit.
+pub fn should_auto_vram_ple_tp1_gib(limit_gib: f64, ple_file_bytes: u64, ctx: u32) -> bool {
+    if ple_file_bytes == 0 {
+        return false;
+    }
+    const GIB: f64 = 1_073_741_824.0;
+    let usable_bytes = ((limit_gib - 0.6).max(0.0) * GIB) as u64;
+    let req = (24u64 << 30)
+        .saturating_add(ple_file_bytes)
+        .saturating_add((ctx as u64).saturating_mul(24_576));
+    usable_bytes >= req
+}
+
 /// Accurate **per-card** GPU memory budget for any supported GGUF across `tp ∈ {1, 2}` cards (`limit_gib` = per-card VRAM, e.g. `24.0` GiB on RTX 3090).
 pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -> Result<Budget> {
     let tp_f = tp.max(1) as f64;
     const GIB: f64 = 1_073_741_824.0;
+    let embed_in_vram = limit_gib >= 40.0 && std::env::var("INK_HOST_EMBED").ok().as_deref() != Some("1");
     let arch = g.meta.get_str("general.architecture").unwrap_or("");
     if arch == "qwen4exp" {
         let cfg = model::qwen4::Qwen4Config::from_gguf(g)?;
@@ -126,7 +140,10 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
         let n_trunk = cfg.n_layer();
         for t in &g.tensors {
             if t.name == "token_embd.weight" {
-                continue; // pinned in host RAM
+                if embed_in_vram {
+                    replicated_weights += t.nbytes;
+                }
+                continue;
             }
             let is_mtp = t.name.starts_with(&format!("blk.{n_trunk}."));
             let is_sharded = !is_mtp
@@ -150,14 +167,25 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
                 replicated_weights += t.nbytes;
             }
         }
-        // Account for VramSharded shard-2 PLE at TP=2 when shard-2 exists next to shard-1 (~5.76 GiB/card).
-        let ple_vram_bytes = if tp >= 2 && std::env::var("LUNATIC_PLE_MODE").ok().as_deref() != Some("cpu") {
+        // Account for VRAM shard-2 PLE at TP=2 (~5.76 GiB/card) and TP=1 on 48+ GiB cards (~11.52 GiB).
+        let ple_env = std::env::var("LUNATIC_PLE_MODE").ok();
+        let ple_mode = ple_env.as_deref();
+        let ple_vram_bytes = if ple_mode == Some("cpu") || ple_mode == Some("pread") || ple_mode == Some("0") {
+            0
+        } else {
             model::qwen4::default_ple_path(&g.path)
                 .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len() / tp as u64)
+                .map(|m| {
+                    let force_gpu = matches!(ple_mode, Some("gpu") | Some("vram") | Some("1"));
+                    if tp >= 2 {
+                        m.len() / tp as u64
+                    } else if force_gpu || should_auto_vram_ple_tp1_gib(limit_gib, m.len(), ctx) {
+                        m.len()
+                    } else {
+                        0
+                    }
+                })
                 .unwrap_or(0)
-        } else {
-            0
         };
         let kv_q8 = ctx > 8192;
         let kv_bytes_per_head = if kv_q8 { 68.0 * 4.0 } else { cfg.head_dim as f64 * 2.0 };
@@ -197,7 +225,10 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
         let mut replicated_weights = 0u64;
         for t in &g.tensors {
             if t.name == "token_embd.weight" {
-                continue; // host-mapped portable buffer -> 0 VRAM!
+                if embed_in_vram {
+                    replicated_weights += t.nbytes;
+                }
+                continue;
             }
             let is_sharded = t.name == "output.weight"
                 || t.name.ends_with("attn_q.weight")
@@ -265,6 +296,9 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
     let mut replicated_weights = 0u64;
     for t in &g.tensors {
         if t.name == "token_embd.weight" {
+            if embed_in_vram {
+                replicated_weights += t.nbytes;
+            }
             continue;
         }
         let is_sharded = t.name == "output.weight"

@@ -384,6 +384,19 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
     )?;
     assert_eq!(eng_tp1.ple_mode_label(), "HostPread");
 
+    let mut eng_tp1_gpu = CudaEngine::open_qwen4_from_loaded(
+        &g,
+        &sc,
+        128,
+        32,
+        1,
+        Some(&shard2),
+        PleModePref::GpuVram,
+        1,
+        Some("0"),
+    )?;
+    assert_eq!(eng_tp1_gpu.ple_mode_label(), "VramSharded");
+
     let mut eng_tp2_cpu = if count >= 2 {
         CudaEngine::open_qwen4_from_loaded(&g, &sc, 128, 32, 1, Some(&shard2), PleModePref::CpuPread, 2, None)?
     } else {
@@ -401,9 +414,11 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
     // 1. Teacher-forced logits parity across 22 tokens (crosses sparse QSA threshold `top_k=16`!)
     let prompt: Vec<u32> = (0..22).map(|i| ((i * 7 + 5) % 90 + 2) as u32).collect();
     let (l_tp1, _) = eng_tp1.eval_logits(&prompt)?;
+    let (l_tp1_gpu, _) = eng_tp1_gpu.eval_logits(&prompt)?;
     let (l_tp2_cpu, _) = eng_tp2_cpu.eval_logits(&prompt)?;
     let (l_tp2_gpu, _) = eng_tp2_gpu.eval_logits(&prompt)?;
     assert_eq!(l_tp1.len(), 96);
+    assert_eq!(l_tp1_gpu.len(), 96);
     assert_eq!(l_tp2_cpu.len(), 96);
     assert_eq!(l_tp2_gpu.len(), 96);
 
@@ -415,6 +430,7 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
         let max_d = a.iter().zip(b).map(|(&x, &y)| (x - y).abs()).fold(0.0f32, f32::max);
         assert!(cos > 0.999 && max_d < 0.05, "{label}: cos={cos:.6} max_diff={max_d:.5}");
     };
+    check_cos("TP1(HostPread) vs TP1(VramSharded)", &l_tp1, &l_tp1_gpu);
     check_cos("TP1 vs TP2(HostPread)", &l_tp1, &l_tp2_cpu);
     check_cos("TP1 vs TP2(VramSharded)", &l_tp1, &l_tp2_gpu);
 
@@ -425,6 +441,10 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
     let (p1_mtp, st1) = eng_tp1.generate_stream(&prompt, 12, None, &mut |_| true)?;
     assert_eq!(p1_plain, p1_mtp, "TP=1 plain vs MTP mismatch");
     assert!(st1.drafted > 0);
+
+    eng_tp1_gpu.reset()?;
+    let (p1_gpu_plain, _) = eng_tp1_gpu.generate_stream_plain_qwen4(&prompt, 12, &mut |_| true)?;
+    assert_eq!(p1_plain, p1_gpu_plain, "TP=1 HostPread vs VramSharded greedy token mismatch");
 
     eng_tp2_gpu.reset()?;
     let (p2_plain, _) = eng_tp2_gpu.generate_stream_plain_qwen4(&prompt, 12, &mut |_| true)?;
@@ -460,3 +480,17 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
 
     Ok(())
 }
+
+#[test]
+fn auto_vram_ple_tp1_policy_fits_48gib_and_protects_24gib_and_512k() {
+    use cuda::qwen4::should_auto_vram_ple_tp1;
+    const GIB: usize = 1 << 30;
+    let ple_iq4xs = 12_370_000_000u64; // ~11.52 GiB shard-2 PLE
+    assert!(!should_auto_vram_ple_tp1(23 * GIB, ple_iq4xs, 32_768));  // RTX 3090
+    assert!(!should_auto_vram_ple_tp1(31 * GIB, ple_iq4xs, 32_768));  // RTX 5090
+    assert!(should_auto_vram_ple_tp1(47 * GIB, ple_iq4xs, 32_768));   // RTX A6000 @ 32K
+    assert!(should_auto_vram_ple_tp1(47 * GIB, ple_iq4xs, 131_072));  // RTX A6000 @ 128K
+    assert!(!should_auto_vram_ple_tp1(47 * GIB, ple_iq4xs, 524_288)); // RTX A6000 @ 512K -> safe fallback
+    assert!(!should_auto_vram_ple_tp1(47 * GIB, 24 * GIB as u64, 32_768)); // huge Q8 PLE -> safe fallback
+}
+
