@@ -662,7 +662,11 @@ impl Tp2Comm {
         run_iters(warmup)?;
         let t0 = Instant::now();
         run_iters(iters)?;
-        Ok(t0.elapsed().as_secs_f64() / iters as f64)
+        let p0 = t0.elapsed().as_secs_f64() / iters as f64;
+        let t1 = Instant::now();
+        run_iters(iters)?;
+        let p1 = t1.elapsed().as_secs_f64() / iters as f64;
+        Ok(p0.min(p1))
     }
 
     /// Construct a `PeerBarPush` communicator with an explicit `TpBulkMode` (for parity & microbench tests).
@@ -691,19 +695,19 @@ impl Tp2Comm {
         dma_bf16: bool,
     ) -> Result<TpBulkMode> {
         let dma_min = default_dma_min_elems();
-        let bulk_rows = 64usize;
         let bulk_hidden = 2048usize;
+        let bulk_rows = if slot_stride_elems >= 128 * bulk_hidden { 128usize } else { 64usize };
         if no_dma || slot_stride_elems < (bulk_rows * bulk_hidden).max(dma_min) {
             return Ok(TpBulkMode::DirectPush);
         }
         let dma_cand_mode = if dma_bf16 { TpBulkMode::PeerDmaBf16 } else { TpBulkMode::PeerDmaFp8 };
         let direct_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, TpBulkMode::DirectPush)?;
-        let direct_us = Self::bench_endpoints_shape(&direct_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 4, 16)
+        let direct_us = Self::bench_endpoints_shape(&direct_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 16, 32)
             .unwrap_or(f64::INFINITY) * 1e6;
         drop(direct_cand);
 
         let peer_dma_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, dma_cand_mode)?;
-        let peer_dma_us = Self::bench_endpoints_shape(&peer_dma_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 4, 16)
+        let peer_dma_us = Self::bench_endpoints_shape(&peer_dma_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 16, 32)
             .ok()
             .map(|s| s * 1e6);
         drop(peer_dma_cand);
@@ -712,7 +716,7 @@ impl Tp2Comm {
     }
 
     /// Open and auto-tune a `TP=2` PCIe communication ring between `(ctx0, ctx1)`.
-    /// Benchmarks decode latency (`4.6 KiB`) and bulk prefill (`256 KiB`) independently.
+    /// Benchmarks decode latency (`4.6 KiB`) and bulk prefill (`512 KiB`) independently.
     /// Honors `LUNATIC_TP_MODE=p2p|host`, `LUNATIC_TP_NO_DMA=1`, `LUNATIC_TP_DMA_BF16=1`, and `LUNATIC_TP_DMA_MIN_ELEMS`.
     pub fn open_auto(
         ctx0: &Context,
@@ -749,15 +753,16 @@ impl Tp2Comm {
             return Ok(Self { mode, bulk_mode: host_bulk, endpoints, _states, _storage });
         }
 
-        // Both P2P BAR and HostMapped are available: time 32 decode syncs (~0.3 ms) and keep the faster decode transport!
+        // Both P2P BAR and HostMapped are available: time warmed-up decode syncs (min of 2 passes) and keep PeerBarPush
+        // unless HostMapped decisively beats it (since PeerBarPush also unlocks 1-hop PeerDma bulk prefill!).
         let p2p_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, TpBulkMode::DirectPush)?;
-        let p2p_us = Self::bench_endpoints_shape(&p2p_cand.1, ctx0, ctx1, k0, k1, 1, 2304, 8, 32).unwrap_or(f64::INFINITY) * 1e6;
+        let p2p_us = Self::bench_endpoints_shape(&p2p_cand.1, ctx0, ctx1, k0, k1, 1, 2304, 32, 64).unwrap_or(f64::INFINITY) * 1e6;
         drop(p2p_cand);
 
         let host_cand = Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step, host_bulk);
         if let Ok(hc) = host_cand {
-            let host_us = Self::bench_endpoints_shape(&hc.1, ctx0, ctx1, k0, k1, 1, 2304, 8, 32).unwrap_or(f64::INFINITY) * 1e6;
-            if host_us + 0.25 < p2p_us {
+            let host_us = Self::bench_endpoints_shape(&hc.1, ctx0, ctx1, k0, k1, 1, 2304, 32, 64).unwrap_or(f64::INFINITY) * 1e6;
+            if host_us + 0.50 < p2p_us {
                 let (mode, endpoints, _states, _storage) =
                     Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step, host_bulk)?;
                 return Ok(Self { mode, bulk_mode: host_bulk, endpoints, _states, _storage });

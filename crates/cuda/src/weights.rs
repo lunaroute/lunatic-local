@@ -550,7 +550,36 @@ impl<'a> LinearWeightRef<'a> {
         let base_mode = mode & 15;
         let w_flag = if is_mxfp8 { 16 } else { 0 };
 
-        // 1. Prefill (`M > 16`) SM120 `QMMA.SF.16832` 128x128 Tensor-Core GEMM
+        // 1a. Ampere (`!has_fp8_hw()`, e.g. sm_86 RTX A6000 / 3090): direct `W8(E4M3/MXFP8) x A16(BF16)`
+        //     `128x128x64` `HMMA.16816.F32.BF16` — skips `ink2_mxfp8_quant_x` and inner-loop E4M3 dequant!
+        if !kernels.sm.has_fp8_hw()
+            && m >= 32
+            && k.is_multiple_of(64)
+            && (codes_ptr & 15) == 0
+            && (x_ptr & 15) == 0
+            && (!is_mxfp8 || (scales_ptr & 1) == 0)
+            && !crate::runner::env_flag("INK_NO_W8A16_HMMA")
+        {
+            let mut tc = Ink2Fp8TcGemmArgs {
+                x_q: x_ptr,
+                x_scale: 0,
+                w_codes: codes_ptr,
+                w_scales: scales_ptr,
+                out: out_ptr,
+                m: m as i32,
+                n: n as i32,
+                k: k as i32,
+                mode: base_mode | w_flag,
+                softcap,
+                unpadded_n,
+            };
+            let grid = [(m as u32).div_ceil(128), (n as u32).div_ceil(128), 1];
+            return unsafe {
+                kernels.launch("ink2_w8a16_hmma_bf16_128x128", &LaunchConfig::new(grid, [256, 1, 1], stream), &mut tc)
+            };
+        }
+
+        // 1b. Prefill (`M > 16`) SM120 `QMMA.SF.16832` 128x128 Tensor-Core GEMM
         if m > 16 && k.is_multiple_of(64) && (codes_ptr & 15) == 0 {
             if let Some((xq_ptr, xs_ptr)) = mxfp8_scratch.filter(|&(xq, xs)| (xq & 15) == 0 && (xs & 1) == 0 && (!is_mxfp8 || (scales_ptr & 1) == 0)) {
                 let mut qx = Ink2MoeMxfp8Args {

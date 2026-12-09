@@ -264,11 +264,7 @@ fn main() -> Result<()> {
     if use_cuda {
         #[cfg(feature = "cuda")]
         {
-            let def_ch = if tp_size <= 1 {
-                cuda::flint::FLINT_DEFAULT_CHUNK_TP1
-            } else {
-                cuda::flint::FLINT_DEFAULT_CHUNK_TP2
-            };
+            let def_ch = cuda::runtime::default_prefill_chunk(tp_size, cuda::runtime::first_device_total_vram_bytes());
             let chunk = flag_u("--chunk", def_ch);
             return run_cuda(
                 &model_path,

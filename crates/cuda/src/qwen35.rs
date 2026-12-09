@@ -877,7 +877,7 @@ impl Qwen35Cuda {
         free_before: usize,
     ) -> Result<Self> {
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
-        let eff_chunk = chunk.min(ctx_aligned).max(16);
+        let eff_chunk = chunk.min(ctx_aligned).clamp(16, 1024);
         let kv_q8 = match std::env::var("Q35_KV_Q8").ok().as_deref() {
             Some("1") | Some("true") => true,
             Some("0") | Some("false") => false,
@@ -915,8 +915,10 @@ impl Qwen35Cuda {
             None
         };
 
-        let mut prefix_slots = Vec::with_capacity(2);
-        for _ in 0..2 {
+        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
+        let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
+        for _ in 0..n_prefix_slots {
             prefix_slots.push(Q35PrefixSlot {
                 tokens: Vec::new(),
                 mtp_primed: false,

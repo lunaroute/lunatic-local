@@ -1650,14 +1650,15 @@ impl Qwen4Cuda {
         let sm1 = Sm::from_cc(devices[1].compute_capability()?);
         let ctx0 = Context::primary(&devices[0])?;
         let ctx1 = Context::primary(&devices[1])?;
-        let (free0_before, _) = ctx0.mem_info().unwrap_or((0, 0));
-        let (free1_before, _) = ctx1.mem_info().unwrap_or((0, 0));
+        let (free0_before, total0) = ctx0.mem_info().unwrap_or((0, 0));
+        let (free1_before, total1) = ctx1.mem_info().unwrap_or((0, 0));
         let s0 = Stream::new(&ctx0, 0)?;
         let s1 = Stream::new(&ctx1, 0)?;
         let k0 = Kernels::load_auto(&ctx0, sm0)?;
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
-        let eff_chunk = chunk.clamp(16, 1024);
+        let max_ch = if total0.min(total1) >= 40 * (1usize << 30) { 2048 } else { 1024 };
+        let eff_chunk = chunk.clamp(16, max_ch);
         let max_rows = eff_chunk.max(batch_m.max(1));
         let syncs_per_step = (2 + 2 * full_cfg.n_layer() as usize + 8) as i32;
         let comm = Arc::new(Tp2Comm::open_auto(
@@ -1774,7 +1775,9 @@ impl Qwen4Cuda {
         free_before: usize,
     ) -> Result<Self> {
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
-        let eff_chunk = chunk.clamp(16, 1024);
+        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let max_ch = if total_vram >= 40 * (1usize << 30) { 2048 } else { 1024 };
+        let eff_chunk = chunk.clamp(16, max_ch);
         let m_cap = batch_m.clamp(1, 4);
         let max_rows = eff_chunk.max(m_cap);
         let has_mtp = weights.mtp.is_some();
@@ -1820,7 +1823,8 @@ impl Qwen4Cuda {
         d_idx_raw.zero()?;
         d_idx_pool.zero()?;
 
-        let n_prefix_slots = if ctx_aligned <= 65_536 { 3 } else { 2 };
+        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let n_prefix_slots = crate::runtime::default_prefix_slots(total_vram, ctx_aligned);
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         let idx_tail_bytes = (n_qsa_total.max(1) * 4 * idx_hd * 2).max(16);
         for _ in 0..n_prefix_slots {

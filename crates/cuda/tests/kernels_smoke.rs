@@ -1257,3 +1257,24 @@ fn prefill_split_k_uses_dynamic_sm_count() {
     assert_eq!(compute_prefill_split_k(8, 8, 4, 84, 1), 1);  // gn*gm > 42 stays split_k=1
 }
 
+#[test]
+fn vram_aware_prefill_chunk_and_prefix_slot_defaults() {
+    use cuda::runtime::{default_prefill_chunk, default_prefix_slots};
+    const GIB: usize = 1 << 30;
+    // 24 GiB RTX 3090 and 32 GiB RTX 5090 keep 512 at TP=1, 1024 at TP=2
+    assert_eq!(default_prefill_chunk(1, 24 * GIB), 512);
+    assert_eq!(default_prefill_chunk(1, 32 * GIB), 512);
+    assert_eq!(default_prefill_chunk(2, 24 * GIB), 1024);
+    // 48 GiB RTX A6000 unlocks 2048 chunk (MoE prefill +38-41%; dense Qwen3.5 clamps at 1024)
+    assert_eq!(default_prefill_chunk(1, 48 * GIB), 2048);
+    assert_eq!(default_prefill_chunk(2, 48 * GIB), 2048);
+
+    // Prefix slots scale up to 4 on 48 GiB cards up to 128K ctx while keeping 24 GiB unchanged
+    assert_eq!(default_prefix_slots(24 * GIB, 32_768), 3);
+    assert_eq!(default_prefix_slots(24 * GIB, 131_072), 2);
+    assert_eq!(default_prefix_slots(48 * GIB, 32_768), 4);
+    assert_eq!(default_prefix_slots(48 * GIB, 131_072), 4);
+    assert_eq!(default_prefix_slots(48 * GIB, 262_144), 2);
+}
+
+

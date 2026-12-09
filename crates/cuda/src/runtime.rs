@@ -628,6 +628,41 @@ impl Drop for HostMappedBuffer {
     }
 }
 
+/// Default prefill chunk size: `2048` on 48+ GiB GPUs (e.g. RTX A6000, +38–41% MoE `pp2048`/`pp4096`
+/// for ~0.4–0.7 GiB scratch; dense `Qwen3.5` clamps to `1024`), `1024` on `TP >= 2` 24/32 GiB GPUs,
+/// and `512` on `TP=1` 24/32 GiB GPUs.
+pub fn default_prefill_chunk(tp_size: usize, total_vram_bytes: usize) -> usize {
+    if total_vram_bytes >= 40 * (1usize << 30) {
+        2048
+    } else if tp_size > 1 {
+        1024
+    } else {
+        512
+    }
+}
+
+/// Default GPU `PrefixSlot` count: scales up to `4` on 48+ GiB GPUs (up to 128K context)
+/// while keeping 24/32 GiB footprints unchanged (`3` <= 64K, `2` > 64K).
+pub fn default_prefix_slots(total_vram_bytes: usize, ctx_len: usize) -> usize {
+    if total_vram_bytes >= 40 * (1usize << 30) && ctx_len <= 131_072 {
+        4
+    } else if ctx_len <= 65_536 {
+        3
+    } else {
+        2
+    }
+}
+
+/// Query total VRAM in bytes for GPU `0` (returns `0` if no CUDA GPU is available).
+pub fn first_device_total_vram_bytes() -> usize {
+    Device::get(0)
+        .ok()
+        .and_then(|d| Context::primary(&d).ok())
+        .and_then(|c| c.mem_info().ok())
+        .map(|(_, total)| total)
+        .unwrap_or(0)
+}
+
 /// Returns `true` when `token_embd` should reside in GPU VRAM rather than pinned host RAM:
 /// keeps 24/32 GiB cards host-mapped by default, promotes 48+ GiB cards (e.g. RTX A6000) when
 /// at least 24 GiB headroom remains after the embedding table, and honors `INK_HOST_EMBED`/`INK_DEVICE_EMBED`.
@@ -782,6 +817,7 @@ impl Module {
             || name == "q4_gdn_chunk16_tc"
             || name == "q4_qsa_prefill_tc"
             || name == "fl_attn_prefill_tc"
+            || name == "ink2_w8a16_hmma_bf16_128x128"
         {
             // Unlock full 100 KiB shared memory carveout on sm_86 so 40 KiB double-buffered HMMA tiles run at 2 CTAs/SM!
             let _ = unsafe {

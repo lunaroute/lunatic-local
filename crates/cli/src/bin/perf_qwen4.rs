@@ -333,7 +333,7 @@ fn main() -> Result<()> {
             } else {
                 cuda::PleModePref::from_env()
             };
-            let def_chunk = if tp_size > 1 { 1024 } else { cuda::qwen4::QWEN4_DEFAULT_CHUNK as u64 };
+            let def_chunk = cuda::runtime::default_prefill_chunk(tp_size, cuda::runtime::first_device_total_vram_bytes()) as u64;
             let chunk = flag_u64("--chunk", def_chunk) as usize;
             let max_ppl = flag_u64("--max-tokens", 512) as usize;
             return run_cuda(
