@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <AvailabilityMacros.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <mach/mach_time.h>
@@ -8,6 +9,12 @@
 #include <cstring>
 #include <cstdio>
 #include "metal_rt.h"
+
+#if !defined(LUNATIC_FORCE_MTL3_SDK) && defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#define LUNATIC_HAS_MTL4_SDK 1
+#else
+#define LUNATIC_HAS_MTL4_SDK 0
+#endif
 
 static void set_err(char* out, size_t cap, const char* msg) {
     if (out && cap > 0) {
@@ -198,7 +205,7 @@ static void flush_residency_locked(LmtlDevice* dev) {
     }
 }
 
-static void ensure_dyn_push_locked(LmtlDevice* dev, uint64_t needed) {
+[[maybe_unused]] static void ensure_dyn_push_locked(LmtlDevice* dev, uint64_t needed) {
     if (needed <= dev->dyn_push_cap && dev->dyn_push_buf != nil) {
         return;
     }
@@ -215,7 +222,7 @@ static void ensure_dyn_push_locked(LmtlDevice* dev, uint64_t needed) {
     register_residency(dev, dev->dyn_push_buf);
 }
 
-static void wait_shared_event(LmtlDevice* dev, uint64_t target) {
+[[maybe_unused]] static void wait_shared_event(LmtlDevice* dev, uint64_t target) {
     // Fast user-space shared-page poll for ~150 us before sleeping on semaphore:
     // eliminates XPC/GCD wakeup latency on fast decode & micro-kernel launches.
     for (int spin = 0; spin < 6000; ++spin) {
@@ -242,6 +249,11 @@ static void wait_shared_event(LmtlDevice* dev, uint64_t target) {
 
 extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
     @autoreleasepool {
+        const char* no_gpu = std::getenv("LUNATIC_FORCE_NO_GPU");
+        if (no_gpu && std::strcmp(no_gpu, "0") != 0 && no_gpu[0] != '\0') {
+            set_err(err_out, err_cap, "LUNATIC_FORCE_NO_GPU active");
+            return nullptr;
+        }
         id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
         if (!mtl) {
             set_err(err_out, err_cap, "MTLCreateSystemDefaultDevice returned nil");
@@ -266,6 +278,18 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
             if ([mtl supportsFamily:gf]) {
                 fam = f;
                 break;
+            }
+        }
+        if (fam < 7) {
+            const char* pv = std::getenv("LUNATIC_ALLOW_PARAVIRT_GPU");
+            if (!(pv && std::strcmp(pv, "1") == 0)) {
+                set_err(
+                    err_out,
+                    err_cap,
+                    "Metal device lacks MTLGPUFamilyApple7 (paravirtualized/headless VM without hardware simdgroup_matrix)"
+                );
+                delete dev;
+                return nullptr;
             }
         }
         dev->info.apple_family = fam;
@@ -338,6 +362,7 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
         dev->event_seq = 0;
         const char* m4_env = std::getenv("LUNATIC_METAL4");
         bool want_m4 = !(m4_env && std::strcmp(m4_env, "0") == 0);
+#if LUNATIC_HAS_MTL4_SDK
         if (want_m4) {
             if (@available(macos 26.0, *)) {
                 if ([mtl respondsToSelector:@selector(newMTL4CommandQueue)]) {
@@ -369,6 +394,9 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
                 }
             }
         }
+#else
+        (void)want_m4;
+#endif
         flush_residency_locked(dev);
         return dev;
     }
@@ -511,11 +539,17 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
             return nullptr;
         }
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+#if LUNATIC_HAS_MTL4_SDK
         if (@available(macos 26.0, *)) {
             opts.languageVersion = MTLLanguageVersion4_0;
         } else if (@available(macos 14.0, *)) {
             opts.languageVersion = MTLLanguageVersion3_1;
         }
+#else
+        if (@available(macos 14.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
+#endif
 
         NSMutableDictionary<NSString*, NSObject*>* macros = [NSMutableDictionary dictionaryWithCapacity:n_specs * 2 + 2];
         macros[@"LUNATIC_APPLE_FAMILY"] = @(dev->info.apple_family);
@@ -706,6 +740,7 @@ static int execute_steps_locked(
     }
     flush_residency_locked(dev);
 
+#if LUNATIC_HAS_MTL4_SDK
     if (dev->use_metal4) {
         if (@available(macos 26.0, *)) {
             id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)dev->mtl4_queue;
@@ -823,6 +858,9 @@ static int execute_steps_locked(
             return 0;
         }
     }
+#else
+    (void)push_gpu_base;
+#endif
 
     // Metal 3 Concurrent Compute Encoder path (single compute pass, zero blit encoder splits!)
     id<MTLCommandBuffer> cb = [dev->queue3 commandBufferWithUnretainedReferences];
@@ -1084,6 +1122,7 @@ extern "C" int lmtl_submit_recorded(
         std::lock_guard<std::mutex> lk(dev->mu);
         if (rec->icb && rec->n_icb_cmds > 0) {
             flush_residency_locked(dev);
+#if LUNATIC_HAS_MTL4_SDK
             if (dev->use_metal4) {
                 if (@available(macos 26.0, *)) {
                     id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)dev->mtl4_queue;
@@ -1109,6 +1148,7 @@ extern "C" int lmtl_submit_recorded(
                     return 0;
                 }
             }
+#endif
             id<MTLCommandBuffer> cb = [dev->queue3 commandBufferWithUnretainedReferences];
             if (@available(macos 15.0, *)) {
                 if (dev->residency_set) [cb useResidencySet:dev->residency_set];

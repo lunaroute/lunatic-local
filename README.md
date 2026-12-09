@@ -66,11 +66,11 @@ kernels, native speculative decoding, and zero-bloat serving.
 
 ## Quick Start
 
-### Prebuilt Linux Release (`x86_64`, Vulkan + CUDA `sm_120a` in one binary)
+### Prebuilt Releases (Linux `x86_64` & macOS Apple Silicon `arm64`)
 
-Every `v*` git tag builds and publishes `lunatic-local-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`
-(`glibc >= 2.35`; Vulkan and CUDA are loaded dynamically at runtime via `dlopen`, so no GPU SDK
-libraries are required at startup unless used):
+Every `v*` git tag builds, verifies, and publishes both platform release archives with `.sha256` checksums:
+- **Linux (`x86_64`):** `lunatic-local-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` (`glibc >= 2.35`; Vulkan and CUDA `sm_120a` are loaded dynamically at runtime via `dlopen`).
+- **macOS (`Apple Silicon arm64`):** `lunatic-local-vX.Y.Z-aarch64-apple-darwin.tar.gz` (`macOS 15.0+` deployment target; links only Apple system frameworks, using native **Metal 4** on macOS 26+ and Metal 3 + `MTLResidencySet` on macOS 15, bundling `lunatic-local`, `perf_graph`, and `perf_inkling`).
 
 ```bash
 # Tagging a new release (bumps Cargo.toml [workspace.package] version first)
