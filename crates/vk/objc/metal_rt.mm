@@ -16,6 +16,16 @@
 #define LUNATIC_HAS_MTL4_SDK 0
 #endif
 
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
+static bool macos_at_least(NSInteger major) {
+    static NSInteger cached_major = 0;
+    if (cached_major == 0) {
+        cached_major = [[NSProcessInfo processInfo] operatingSystemVersion].majorVersion;
+    }
+    return cached_major >= major;
+}
+
 static void set_err(char* out, size_t cap, const char* msg) {
     if (out && cap > 0) {
         std::snprintf(out, cap, "%s", msg ? msg : "unknown Metal error");
@@ -159,7 +169,7 @@ struct LmtlDevice {
 
 static void register_residency_alloc(LmtlDevice* dev, id<MTLAllocation> alloc) {
     if (!alloc) return;
-    if (@available(macos 15.0, *)) {
+    if (macos_at_least(15)) {
         if (dev->residency_set) {
             [dev->residency_set addAllocation:alloc];
             dev->residency_dirty = true;
@@ -169,7 +179,7 @@ static void register_residency_alloc(LmtlDevice* dev, id<MTLAllocation> alloc) {
 
 static void unregister_residency_alloc(LmtlDevice* dev, id<MTLAllocation> alloc) {
     if (!alloc) return;
-    if (@available(macos 15.0, *)) {
+    if (macos_at_least(15)) {
         if (dev->residency_set) {
             [dev->residency_set removeAllocation:alloc];
             dev->residency_dirty = true;
@@ -186,7 +196,7 @@ static void unregister_residency(LmtlDevice* dev, id<MTLBuffer> buf) {
 }
 
 static void flush_residency_locked(LmtlDevice* dev) {
-    if (@available(macos 15.0, *)) {
+    if (macos_at_least(15)) {
         if (dev->residency_set && dev->residency_dirty) {
             [dev->residency_set commit];
             uint64_t alloc_sz = dev->residency_set.allocatedSize;
@@ -313,7 +323,7 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
         dev->residency_set = nil;
         dev->residency_dirty = false;
         dev->residency_requested = false;
-        if (@available(macos 15.0, *)) {
+        if (macos_at_least(15)) {
             NSError* rerr = nil;
             MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
             rdesc.label = @"lunatic-local-residency";
@@ -364,7 +374,7 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
         bool want_m4 = !(m4_env && std::strcmp(m4_env, "0") == 0);
 #if LUNATIC_HAS_MTL4_SDK
         if (want_m4) {
-            if (@available(macos 26.0, *)) {
+            if (macos_at_least(26)) {
                 if ([mtl respondsToSelector:@selector(newMTL4CommandQueue)]) {
                     id<MTL4CommandQueue> q4 = [mtl newMTL4CommandQueue];
                     id<MTL4CommandAllocator> a4 = [mtl newCommandAllocator];
@@ -405,7 +415,7 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
 extern "C" void lmtl_device_destroy(LmtlDevice* dev) {
     if (!dev) return;
     @autoreleasepool {
-        if (@available(macos 15.0, *)) {
+        if (macos_at_least(15)) {
             if (dev->residency_set && dev->residency_requested) {
                 [dev->residency_set endResidency];
             }
@@ -540,13 +550,13 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
         }
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
 #if LUNATIC_HAS_MTL4_SDK
-        if (@available(macos 26.0, *)) {
+        if (macos_at_least(26)) {
             opts.languageVersion = MTLLanguageVersion4_0;
-        } else if (@available(macos 14.0, *)) {
+        } else if (macos_at_least(14)) {
             opts.languageVersion = MTLLanguageVersion3_1;
         }
 #else
-        if (@available(macos 14.0, *)) {
+        if (macos_at_least(14)) {
             opts.languageVersion = MTLLanguageVersion3_1;
         }
 #endif
@@ -742,7 +752,7 @@ static int execute_steps_locked(
 
 #if LUNATIC_HAS_MTL4_SDK
     if (dev->use_metal4) {
-        if (@available(macos 26.0, *)) {
+        if (macos_at_least(26)) {
             id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)dev->mtl4_queue;
             id<MTL4CommandAllocator> a4 = (id<MTL4CommandAllocator>)dev->mtl4_alloc;
             id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)dev->mtl4_cmdbuf;
@@ -864,7 +874,7 @@ static int execute_steps_locked(
 
     // Metal 3 Concurrent Compute Encoder path (single compute pass, zero blit encoder splits!)
     id<MTLCommandBuffer> cb = [dev->queue3 commandBufferWithUnretainedReferences];
-    if (@available(macos 15.0, *)) {
+    if (macos_at_least(15)) {
         if (dev->residency_set) {
             [cb useResidencySet:dev->residency_set];
         }
@@ -1093,7 +1103,7 @@ extern "C" LmtlRecorded* lmtl_record_ops(
                         register_residency_alloc(dev, (id<MTLAllocation>)icb);
                         flush_residency_locked(dev);
                         id<MTLCommandBuffer> opt_cb = [dev->queue3 commandBuffer];
-                        if (@available(macos 15.0, *)) {
+                        if (macos_at_least(15)) {
                             if (dev->residency_set) [opt_cb useResidencySet:dev->residency_set];
                         }
                         id<MTLBlitCommandEncoder> blit = [opt_cb blitCommandEncoder];
@@ -1124,7 +1134,7 @@ extern "C" int lmtl_submit_recorded(
             flush_residency_locked(dev);
 #if LUNATIC_HAS_MTL4_SDK
             if (dev->use_metal4) {
-                if (@available(macos 26.0, *)) {
+                if (macos_at_least(26)) {
                     id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)dev->mtl4_queue;
                     id<MTL4CommandAllocator> a4 = (id<MTL4CommandAllocator>)dev->mtl4_alloc;
                     id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)dev->mtl4_cmdbuf;
@@ -1150,7 +1160,7 @@ extern "C" int lmtl_submit_recorded(
             }
 #endif
             id<MTLCommandBuffer> cb = [dev->queue3 commandBufferWithUnretainedReferences];
-            if (@available(macos 15.0, *)) {
+            if (macos_at_least(15)) {
                 if (dev->residency_set) [cb useResidencySet:dev->residency_set];
             }
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];

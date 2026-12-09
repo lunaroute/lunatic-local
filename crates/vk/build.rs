@@ -39,6 +39,7 @@ fn main() {
         .flag("-fobjc-arc")
         .flag("-std=c++20")
         .flag("-O3")
+        .flag("-Wno-unguarded-availability-new")
         .compile("lunatic_metal_rt");
 
     println!("cargo:rustc-link-lib=framework=Metal");
