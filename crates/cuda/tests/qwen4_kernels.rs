@@ -1,5 +1,5 @@
 use anyhow::Result;
-use cuda::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4PleArgs, Q4QsaArgs};
+use cuda::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs};
 use cuda::runtime::{cubins_for_arch, init, kernel_names_from_elf, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
 use half::bf16;
 
@@ -38,8 +38,8 @@ fn qwen4_ops_cubin_is_embedded_for_both_sm86_and_sm120a() -> Result<()> {
         "q4_hc_combine_norm_q8",
         "q4_mtp_prep_q8",
         "q4_ple_gather_vram",
-        "q4_ple_gate_norm",
-        "q4_ple_conv_add",
+        "q4_qsc_ple_gate_norm",
+        "q4_qsc_ple_conv_add",
         "q4_gdn_conv_silu",
         "q4_gdn_qk_norm_gb",
         "q4_gdn_state_step",
@@ -538,7 +538,7 @@ fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
         let d_fr = DeviceBuffer::alloc(&ctx, 16)?;
         d_fr.write(0, bytemuck::cast_slice(&[0u32, 0, 1, 0]))?;
 
-        let mut pa = Q4PleArgs {
+        let mut pa = Q4QscPleArgs {
             row_indices: d_ri.ptr(),
             ple_codes: d_pc.ptr(),
             ple_params: 0,
@@ -567,8 +567,8 @@ fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
         };
         unsafe {
             kernels.launch("q4_ple_gather_vram", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &stream), &mut pa)?;
-            kernels.launch("q4_ple_gate_norm", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &stream), &mut pa)?;
-            kernels.launch("q4_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut pa)?;
+            kernels.launch("q4_qsc_ple_gate_norm", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &stream), &mut pa)?;
+            kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut pa)?;
         }
         stream.synchronize()?;
 

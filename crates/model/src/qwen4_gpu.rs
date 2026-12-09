@@ -528,6 +528,7 @@ pub struct Qwen4Gpu {
     ple_table: Option<PleTable>,
     tok_hist: Vec<u32>,
     mtp_kv_len: u32,
+    mrope_delta: i32,
     pub ple_io_secs: f64,
     pub elide_barriers: bool,
 }
@@ -783,7 +784,7 @@ impl Qwen4Gpu {
             });
         }
 
-        let i_frame = alloc_f32(&mut keep, gpu, 4)?;
+        let i_frame = alloc_f32(&mut keep, gpu, 8)?;
         let i_res_hc = alloc_f32(&mut keep, gpu, m_cap * hc_dim)?;
         let i_ple_emb = alloc_f32(&mut keep, gpu, m_cap * cfg.ple_emb_dim().max(1) as usize)?;
         let i_ple_key = alloc_f32(&mut keep, gpu, m_cap * hc_dim)?;
@@ -1074,7 +1075,7 @@ impl Qwen4Gpu {
                     }
 
                     // Split-K (SK=8) GQA-8 XMX Decode Attention (8x less KV reads + 32x fewer barriers!) + Reduce/Gate/Quant!
-                    if gpu.coopmat.supported {
+                    if gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
                         let p_dec0 = push_pipe(
                             pipes,
                             pipe_q4_qsa_dec_xmx(gpu, 0, kv_q8, &keep[i_q_buf], &keep[i_kv_cache], &keep[i_idx_sel], &keep[i_qsa_part_o], &keep[i_qsa_part_ml], &keep[frame_buf])?,
@@ -1250,7 +1251,7 @@ impl Qwen4Gpu {
             oh_steps.push(Q4Step(p_am2, ink_op_push(OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0), 1, 1, true));
             record_steps(&oh_steps, &pipes)?
         };
-        let prefill = if gpu.coopmat.supported {
+        let prefill = if gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
             Some(Qwen4Prefill::new(
                 cfg,
                 gpu,
@@ -1426,6 +1427,7 @@ impl Qwen4Gpu {
             ple_table,
             tok_hist: Vec::new(),
             mtp_kv_len: 0,
+            mrope_delta: 0,
             ple_io_secs: 0.0,
             elide_barriers: true,
         };
@@ -1454,6 +1456,7 @@ impl Qwen4Gpu {
         self.gpu_kv_tokens.clear();
         self.gpu_mtp_kv_tokens.clear();
         self.mtp_kv_len = 0;
+        self.mrope_delta = 0;
         self.ple_io_secs = 0.0;
         self.last_prefix_hit = 0;
         for ps in &mut self.prefix_slots {
@@ -1665,7 +1668,12 @@ impl Qwen4Gpu {
             gpu.write_buf(&self.keep[self.i_ple_emb], bytemuck::cast_slice(&ple_buf))?;
         }
 
-        let frame = [pos0, self.live_slot as u32, self.n_state_slots as u32, 0u32];
+        let frame = if self.mrope_delta != 0 {
+            let rpos = (pos0 as i32 - self.mrope_delta).max(0) as u32;
+            [pos0, self.live_slot as u32, self.n_state_slots as u32, 0x8000_0000u32, 1u32, rpos, 0u32, 0u32]
+        } else {
+            [pos0, self.live_slot as u32, self.n_state_slots as u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        };
         gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
         Ok(())
     }
@@ -1986,6 +1994,173 @@ impl Qwen4Gpu {
         let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
         gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
         Ok((logits, hit))
+    }
+
+    /// Multimodal batched XMX prefill with 3D interleaved M-RoPE (`sections=[11,11,10,0]`)
+    /// and `ple_image_token_id` PLE lookups for image positions.
+    pub fn prefill_fast_mm(
+        &mut self,
+        gpu: &Gpu,
+        segs: &[crate::vision::InputSegment<'_>],
+    ) -> Result<(u32, usize)> {
+        let e = self.cfg.n_embd as usize;
+        let hc = self.cfg.hc_mult as usize;
+        let hc_dim = self.cfg.hc_dim() as usize;
+        let pe_dim = self.cfg.ple_emb_dim() as usize;
+        let img_ple_tok = self.cfg.ple_image_token_id;
+
+        // Flatten segments into embeddings, PLE token IDs, and 3D M-RoPE positions `(t, y, x)`
+        let mut all_embs: Vec<f32> = Vec::new();
+        let mut all_ple_toks: Vec<u32> = Vec::new();
+        let mut all_mrope: Vec<(u32, u32, u32)> = Vec::new();
+        let mut rpos = 0u32;
+        let mut emb_tmp = vec![0.0f32; e];
+        for seg in segs {
+            match seg {
+                crate::vision::InputSegment::Text(ids) => {
+                    for &tok in *ids {
+                        self.embed_token(tok, &mut emb_tmp);
+                        all_embs.extend_from_slice(&emb_tmp);
+                        all_ple_toks.push(tok);
+                        all_mrope.push((rpos, rpos, rpos));
+                        rpos += 1;
+                    }
+                }
+                crate::vision::InputSegment::Image(img) => {
+                    if img.embds.len() != img.n_tokens * e {
+                        bail!("qwen4 image embd dim mismatch: {} vs {}*{e}", img.embds.len(), img.n_tokens);
+                    }
+                    all_embs.extend_from_slice(&img.embds);
+                    let base = rpos;
+                    for i in 0..img.n_tokens {
+                        let iy = (i / img.nx) as u32;
+                        let ix = (i % img.nx) as u32;
+                        all_ple_toks.push(img_ple_tok);
+                        all_mrope.push((base, base + iy, base + ix));
+                    }
+                    rpos += img.nx.max(img.ny) as u32;
+                }
+            }
+        }
+        let total = all_ple_toks.len();
+        if total == 0 {
+            bail!("empty multimodal prompt");
+        }
+        if total > self.ctx as usize {
+            bail!("multimodal prompt len {total} exceeds ctx {}", self.ctx);
+        }
+        if self.prefill.is_none() {
+            bail!("Qwen4 multimodal prefill requires XMX CoopMat prefill");
+        }
+        self.reset_state(gpu)?;
+        let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
+        let chunk_cap = self.prefill.as_ref().unwrap().chunk_cap();
+
+        let mut pos = 0usize;
+        while pos < total {
+            let chunk_n = (total - pos).min(chunk_cap);
+            let mut res_in = vec![0.0f32; chunk_n * hc_dim];
+            for mi in 0..chunk_n {
+                let emb_sl = &all_embs[(pos + mi) * e..(pos + mi + 1) * e];
+                for s in 0..hc {
+                    let dst = (mi * hc + s) * e;
+                    res_in[dst..dst + e].copy_from_slice(emb_sl);
+                }
+            }
+            let ple_buf = if let Some(ref mut ple) = self.ple_table {
+                let mut buf = vec![0.0f32; chunk_n * pe_dim];
+                let mut tmp_hist: Vec<u32> = self.tok_hist[pos.saturating_sub(2)..pos].to_vec();
+                let mut all_rows = Vec::with_capacity(chunk_n * self.cfg.ple_n_heads as usize);
+                for &tok in &all_ple_toks[pos..pos + chunk_n] {
+                    all_rows.extend_from_slice(&self.cfg.ple_row_indices(tok, &tmp_hist));
+                    tmp_hist.push(tok);
+                }
+                ple.gather_into(&all_rows, &mut buf)?;
+                Some(buf)
+            } else {
+                None
+            };
+
+            let mut frame = vec![0u32; 8 + chunk_n * 3];
+            frame[0] = pos as u32;
+            frame[1] = self.live_slot as u32;
+            frame[2] = self.n_state_slots as u32;
+            frame[3] = (chunk_n as u32) | 0x8000_0000u32;
+            frame[4] = 2u32; // per-token 3D M-RoPE table at frame[8..]
+            for mi in 0..chunk_n {
+                let (pt, py, px) = all_mrope[pos + mi];
+                frame[8 + mi * 3] = pt;
+                frame[8 + mi * 3 + 1] = py;
+                frame[8 + mi * 3 + 2] = px;
+            }
+            {
+                let pf = self.prefill.as_mut().unwrap();
+                gpu.write_buf(pf.buf(pf.i_pf_res_hc), bytemuck::cast_slice(&res_in))?;
+                if let Some(ref pb) = ple_buf {
+                    gpu.write_buf(pf.buf(pf.i_pf_ple_emb), bytemuck::cast_slice(pb))?;
+                }
+                gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame))?;
+                let _ = pf.run_chunk(gpu, pos, chunk_n, false)?;
+            }
+            self.tok_hist.extend_from_slice(&all_ple_toks[pos..pos + chunk_n]);
+            pos += chunk_n;
+        }
+        self.mrope_delta = total as i32 - rpos as i32;
+        let _ = gpu.submit_recorded(&self.cmd_out_head)?;
+        let mut pred = [0u32; 1];
+        gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
+        Ok((pred[0], total))
+    }
+
+    /// Multimodal single-pass logits evaluation for Qwen4-35B-A3B.
+    pub fn eval_logits_mm(
+        &mut self,
+        gpu: &Gpu,
+        segs: &[crate::vision::InputSegment<'_>],
+    ) -> Result<(Vec<f32>, usize)> {
+        let (_, _) = self.prefill_fast_mm(gpu, segs)?;
+        let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
+        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+        Ok((logits, 0))
+    }
+
+    /// Multimodal streaming generation for Qwen4-35B-A3B (3D M-RoPE prefill + offset-adjusted decode).
+    pub fn generate_stream_mm(
+        &mut self,
+        gpu: &Gpu,
+        segs: &[crate::vision::InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let mut rng = sample.map(|(_, seed)| Rng::new(seed));
+        let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
+        let (mut next_tok, total) = self.prefill_fast_mm(gpu, segs)?;
+        if !greedy {
+            let (sc, _) = sample.unwrap();
+            gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits_buf))?;
+            next_tok = sample_logits(&logits_buf, sc, rng.as_mut().unwrap());
+        }
+        let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
+        let mut pos = total as u32;
+        let mut emitted = 0usize;
+        for i in 0..max_new {
+            emitted += 1;
+            if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx {
+                break;
+            }
+            let (arg, _) = self.step(gpu, next_tok, pos)?;
+            next_tok = if greedy {
+                arg
+            } else {
+                let (sc, _) = sample.unwrap();
+                gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits_buf))?;
+                sample_logits(&logits_buf, sc, rng.as_mut().unwrap())
+            };
+            pos += 1;
+        }
+        Ok(emitted)
     }
 
     /// Lossless greedy MTP speculative streaming generation (`K = batch_m - 1` draft tokens per round,

@@ -244,6 +244,10 @@ fn main() -> Result<()> {
     let max_ppl = flag_u("--max-tokens", 512);
     let tp_size = flag_u("--tp", 1).max(1);
     let devices_spec = flag_s("--devices");
+    let batch_b = flag_u("--batch", 0);
+    if batch_b > 1 {
+        std::env::set_var("LUNATIC_SLOTS", batch_b.to_string());
+    }
 
     let use_cuda = {
         #[cfg(feature = "cuda")]
@@ -299,6 +303,41 @@ fn main() -> Result<()> {
         let tok = tokenizer::Tokenizer::from_gguf(&g)?;
         let gpu = vk::Gpu::new()?;
         let mut fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+        if batch_b > 1 {
+            let p_ids = tok.encode(&prompt_text)?;
+            let slots: Vec<usize> = (0..batch_b).collect();
+            let mut cur_toks = vec![0u32; batch_b];
+            for (pi, &pt) in p_ids.iter().enumerate() {
+                let toks_in = vec![pt; batch_b];
+                let pos_in = vec![pi as u32; batch_b];
+                let (preds, _) = fl.step_batch(&gpu, &slots, &toks_in, &pos_in)?;
+                cur_toks = preds;
+            }
+            let mut outs: Vec<Vec<u32>> = (0..batch_b).map(|b| vec![cur_toks[b]]).collect();
+            let mut gpu_s = 0.0f64;
+            let tw0 = Instant::now();
+            for step_i in 0..iters.saturating_sub(1) {
+                let pos_in = vec![(p_ids.len() + step_i) as u32; batch_b];
+                let (preds, s) = fl.step_batch(&gpu, &slots, &cur_toks, &pos_in)?;
+                gpu_s += s;
+                cur_toks = preds;
+                for b in 0..batch_b {
+                    outs[b].push(cur_toks[b]);
+                }
+            }
+            let wall_s = tw0.elapsed().as_secs_f64();
+            let tot_toks = batch_b * iters.saturating_sub(1);
+            let all_eq = outs.iter().all(|o| o == &outs[0]);
+            println!(
+                "Flint batch c={batch_b} ({tot_toks} tok): GPU {:.2} tok/s ({:.2} ms/step) | wall {:.2} tok/s | slot_parity={} | sample={:?}",
+                tot_toks as f64 / gpu_s,
+                gpu_s * 1e3 / iters.saturating_sub(1) as f64,
+                tot_toks as f64 / wall_s,
+                all_eq,
+                tok.decode(&outs[0]).unwrap_or_default()
+            );
+            return Ok(());
+        }
         let ids = tok.encode(&prompt_text)?;
         fl.reset_state();
         let mut out_ids = Vec::new();

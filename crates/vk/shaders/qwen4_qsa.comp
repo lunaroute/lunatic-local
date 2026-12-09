@@ -118,15 +118,17 @@ float load_kv_b2(uint head_base, uint t, uint warp) {
     return float(q) * d;
 }
 
-float apply_partial_neox_rope(float v, uint t, uint pos, uint n_rot, float base) {
+float apply_partial_imrope(float v, uint t, uint pt, uint py, uint px, uint n_rot, float base) {
     if (t < n_rot) { sm_rope[t] = v; }
     barrier();
     float out_v = v;
     if (t < n_rot) {
         uint half_r = n_rot >> 1u;
         uint pair = (t < half_r) ? t : (t - half_r);
+        uint r = pair % 3u;
+        uint p = (r == 1u && pair < 33u) ? py : ((r == 2u && pair < 30u) ? px : pt);
         float freq = pow(base, -2.0 * float(pair) / float(n_rot));
-        float ang = float(pos) * freq;
+        float ang = float(p) * freq;
         float s = sin(ang);
         float c = cos(ang);
         float x0 = sm_rope[pair];
@@ -135,6 +137,20 @@ float apply_partial_neox_rope(float v, uint t, uint pos, uint n_rot, float base)
     }
     barrier();
     return out_v;
+}
+
+uvec3 read_mrope_b7(uint tok_m, uint kv_pos) {
+    if ((b7u.u[3] & 0x80000000u) != 0u) {
+        uint mode = b7u.u[4];
+        if (mode == 1u) {
+            uint rp = b7u.u[5] + tok_m;
+            return uvec3(rp, rp, rp);
+        } else if (mode == 2u) {
+            uint base = 8u + tok_m * 3u;
+            return uvec3(b7u.u[base], b7u.u[base + 1u], b7u.u[base + 2u]);
+        }
+    }
+    return uvec3(kv_pos, kv_pos, kv_pos);
 }
 
 void warp_quant_store_b6_b7(float val, uint q8_blk_idx, uint sa_idx) {
@@ -186,7 +202,8 @@ void main() {
             barrier();
             float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7]) / float(hd) + pc.f0);
             qv = qv * sc * b3f.f[t];
-            qv = apply_partial_neox_rope(qv, t, pos, pc.n_rot, pc.f1);
+            uvec3 rp = read_mrope_b7(tok_m, pos);
+            qv = apply_partial_imrope(qv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
             b4f.f[out_base + t] = qv;
         } else {
             uint h = wg - pc.n_head;
@@ -198,7 +215,8 @@ void main() {
             barrier();
             float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7]) / float(hd) + pc.f0);
             kv = kv * sc * b3f.f[hd + t];
-            kv = apply_partial_neox_rope(kv, t, pos, pc.n_rot, pc.f1);
+            uvec3 rp = read_mrope_b7(tok_m, pos);
+            kv = apply_partial_imrope(kv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
             if (KV_Q8 == 0u) {
                 float kv_hi = subgroupShuffleXor(kv, 1u);
                 float vv_hi = subgroupShuffleXor(vv, 1u);
@@ -243,7 +261,8 @@ void main() {
                 barrier();
                 float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]) / float(hd) + pc.f0);
                 if (t < hd) { qv = qv * sc * b2f.f[t]; }
-                qv = apply_partial_neox_rope(qv, t, pos, pc.n_rot, pc.f1);
+                uvec3 rp = read_mrope_b7(m, pos);
+                qv = apply_partial_imrope(qv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
                 if (t < hd) { b0f.f[off + t] = qv; }
             }
         } else {
@@ -275,7 +294,9 @@ void main() {
                     barrier();
                     float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]) / float(hd) + pc.f0);
                     if (t < hd) { avg = avg * sc * b2f.f[hd + t]; }
-                    avg = apply_partial_neox_rope(avg, t, b_start, pc.n_rot, pc.f1);
+                    uvec3 rp = read_mrope_b7(m, pos);
+                    uint bp = (rp.x >= 3u) ? (rp.x - 3u) : b_start;
+                    avg = apply_partial_imrope(avg, t, bp, bp, bp, pc.n_rot, pc.f1);
                     float a_hi = subgroupShuffleXor(avg, 1u);
                     if (t < hd && (t & 1u) == 0u) {
                         b4u.u[pool_layer_off + (b_start >> 2u) * hd2 + (t >> 1u)] = packHalf2x16(vec2(avg, a_hi));
@@ -523,6 +544,7 @@ void main() {
 
         float gv = b1f.f[q_off + t];
         float out_v = (acc / l_sum) / (1.0 + exp(-gv));
+        if (pc.top_blk == 0x7FFFFFFFu) { b1f.f[q_off + t] = out_v; }
         uint g = (tok_m * pc.n_head + h) * (hd >> 5u) + warp;
         warp_quant_store_b6_b7(out_v, g, g);
         return;

@@ -6,6 +6,8 @@ pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
 }
 
+pub const BOOL_FLAGS: &[&str] = &["--no-draft", "--no-mmproj", "--bf16", "--kv-bf16", "--kv-fp8", "--ple-gpu", "--ple-cpu"];
+
 /// Extract positional arguments while honoring boolean flags (which do not consume the next arg).
 pub fn parse_positional<'a>(args: &'a [String], bool_flags: &[&str]) -> Vec<&'a str> {
     let mut positional = Vec::new();
@@ -47,8 +49,18 @@ mod tests {
         .into_iter()
         .map(String::from)
         .collect();
-        let pos = super::parse_positional(&args, &["--no-draft", "--bf16", "--kv-bf16", "--kv-fp8"]);
+        let pos = super::parse_positional(&args, super::BOOL_FLAGS);
         assert_eq!(pos, vec!["serve", "/models/Inkling-2-Mini"]);
+    }
+
+    #[test]
+    fn parse_positional_handles_no_mmproj_before_model() {
+        let args: Vec<String> = ["serve", "--no-mmproj", "/models/Qwen3.6-35B-A3B.gguf", "--port", "8080"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let pos = super::parse_positional(&args, super::BOOL_FLAGS);
+        assert_eq!(pos, vec!["serve", "/models/Qwen3.6-35B-A3B.gguf"]);
     }
 
     #[test]

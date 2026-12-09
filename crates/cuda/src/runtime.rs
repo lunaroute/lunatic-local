@@ -558,6 +558,22 @@ impl HostMappedBuffer {
         Ok(dev_ptr)
     }
 
+    pub fn host_slice(&self) -> &[u8] {
+        if self.len == 0 || self.host_ptr.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.host_ptr as *const u8, self.len) }
+        }
+    }
+
+    pub fn host_slice_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 || self.host_ptr.is_null() {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.host_ptr as *mut u8, self.len) }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -919,7 +935,10 @@ impl Kernels {
                 if sm.has_clusters() {
                     let _ = f.allow_nonportable_cluster();
                 }
-                if name.starts_with("ink2_rows_gemm_nt") || name.starts_with("ink2_rows_gemv_") {
+                if name.starts_with("ink2_rows_gemm_nt")
+                    || name.starts_with("ink2_rows_gemv_")
+                    || name == "q4_gdn_prefill_chunk32"
+                {
                     let _ = f.set_max_dyn_smem(98_304).or_else(|_| f.set_max_dyn_smem(65_536));
                 }
                 funcs.insert(name, f);

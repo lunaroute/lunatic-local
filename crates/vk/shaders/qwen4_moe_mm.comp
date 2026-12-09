@@ -41,6 +41,7 @@ layout(binding = 5) readonly buffer Au { uint  u[]; } au;
 layout(binding = 6) writeonly buffer Of { float f[]; } of;
 layout(binding = 6) writeonly buffer Ou { uint  u[]; } ou;
 layout(binding = 7) readonly buffer Ws  { float f[]; } ws;
+layout(binding = 7) readonly buffer Tb  { uint tab[]; };
 
 layout(push_constant) uniform PC {
     uint M;     // 512 (gate/up) or 2048 (down)
@@ -51,10 +52,17 @@ layout(push_constant) uniform PC {
 const uint BM = 128u;
 const uint BK = 64u;
 const uint STRIDE2 = 34u; // 32 f16vec2 (64 f16s) + 2 pad (136 B/row)
+#ifdef RDNA3_WMMA
+const uint SG_M = (BN == 64u) ? 2u : 4u;
+const uint SG_N = 8u / SG_M;
+const uint RM = (BM / SG_M) / 16u; // 4 (64 rows/sg) for BN=64, 2 (32 rows/sg) for BN=32
+const uint CN = (BN / SG_N) / 16u; // 1 (16 cols/sg) for both! (BN=64: 2x4 sgs, BN=32: 4x2 sgs)
+#else
 const uint SG_M = (BN == 64u) ? 4u : 8u;
 const uint SG_N = 16u / SG_M;
 const uint RM = (BM / SG_M) / 8u; // 4 (32 rows/sg) for BN=64, 2 (16 rows/sg) for BN=32
 const uint CN = (BN / SG_N) / 16u; // 1 (16 cols/sg) for both! (BN=64: 4x4 sgs, BN=32: 8x2 sgs)
+#endif
 
 const float IQ4NL_F[16] = float[16](
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
@@ -69,11 +77,12 @@ float e2m1_f(uint nib) {
 shared float iq4_lut[16];
 
 float ue4m3_half(uint u) {
-    if (u == 0u || u == 0x7Fu) { return 0.0; }
     uint e = (u >> 3u) & 15u;
     uint m = u & 7u;
-    if (e == 0u) { return float(m) * (1.0 / 1024.0); }
-    return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+    float sub = float(m) * (1.0 / 1024.0);
+    float norm = uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+    float val = (e == 0u) ? sub : norm;
+    return (u == 0x7Fu) ? 0.0 : val;
 }
 
 // Total SLM:
@@ -120,6 +129,9 @@ void load_b256_params(uint eid, uint r_base, uint b256) {
         uint po = (total_row * n_blk256 + b256) * 2u;
         sh_p[tid * 4u + 0u] = pr.params[po];
         sh_p[tid * 4u + 1u] = pr.params[po + 1u];
+    } else if (FMT == 4u || FMT == 6u || FMT == 7u) {
+        // Q6_K (18B), IQ3_S (46B), Q3_K (14B) params are not 16B-aligned; read directly in load_w64!
+        return;
     } else {
         uint po = (total_row * n_blk256 + b256) * 4u;
         sh_p[tid * 4u + 0u] = pr.params[po];
@@ -129,12 +141,24 @@ void load_b256_params(uint eid, uint r_base, uint b256) {
     }
 }
 
+uint pr8(uint byte_off) {
+    return (pr.params[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+float pr_i8(uint v) { return float(int(v) - (int(v & 0x80u) << 1)); }
+float pr_h16(uint byte_off) {
+    return unpackHalf2x16(pr8(byte_off) | (pr8(byte_off + 1u) << 8u)).x;
+}
+
 // Load 128 rows x 64 weights into sh_a (32 row-groups of 8 lanes x 4 iters = 128 rows; 32B coalesced bursts!).
 void load_w64(uint eid, uint r_base, uint b256, uint q64) {
     uint tid = gl_LocalInvocationID.x;
     uint r_grp = tid >> 3u;     // 0..31
     uint j = tid & 7u;          // 0..7 (8 lanes per row)
+#ifdef RDNA3_WMMA
+    uint half_leader = (tid & 31u) & ~7u; // 0, 8, 16, or 24 inside Wave32 subgroup
+#else
     uint half_leader = (tid & 15u) & 8u; // 0 or 8 inside SIMD16 subgroup
+#endif
     uint n_blk256 = pc.K >> 8u;
     uint ib0 = q64 * 2u;
 
@@ -238,6 +262,109 @@ void load_w64(uint eid, uint r_base, uint b256, uint q64) {
             sh_a[sb_dst + hsub * 2u + 1u]      = f16vec2(vec2(e2m1_f((nlo >> 16u) & 15u), e2m1_f((nlo >> 24u) & 15u)) * d);
             sh_a[sb_dst + 4u + hsub * 2u + 0u] = f16vec2(vec2(e2m1_f(nhi & 15u),         e2m1_f((nhi >>  8u) & 15u)) * d);
             sh_a[sb_dst + 4u + hsub * 2u + 1u] = f16vec2(vec2(e2m1_f((nhi >> 16u) & 15u), e2m1_f((nhi >> 24u) & 15u)) * d);
+        } else if (FMT == 4u) {
+            // Q6_K: 256-elem superblock, 192B codes + 18B params. Quarter q64 = 2 sub-blocks of 32 (ib0, ib0+1).
+            // j=0..3 -> sub-block ib0 (32 elems = 4*8); j=4..7 -> sub-block ib0+1!
+            uint sb_loc = j >> 2u; // 0 or 1
+            uint sub = j & 3u;     // 0..3 (8 elems per lane)
+            uint ib = ib0 + sb_loc;
+            uint n = (ib >> 2u) * 128u;
+            uint r = ib & 3u;
+            uint pb = (total_row * n_blk256 + b256) * 18u;
+            float d = pr_h16(pb + 16u);
+            uint so = pb + (n >> 4u);
+            float sc_half = d * pr_i8(pr8(so + 2u * r + (sub >> 1u)));
+            uint cb = (total_row * n_blk256 + b256) * 192u;
+            uint qlo = ((cb + (n >> 1u) + (r & 1u) * 32u) >> 2u) + sub * 2u;
+            uint qho = ((cb + 128u + (n >> 2u)) >> 2u) + sub * 2u;
+            uint sh = (r >= 2u) ? 4u : 0u;
+            uint bsh = 2u * r;
+            uint w0 = ((cd.codes[qlo] >> sh) & 0x0F0F0F0Fu) | (((cd.codes[qho] >> bsh) & 0x03030303u) << 4u);
+            uint w1 = ((cd.codes[qlo + 1u] >> sh) & 0x0F0F0F0Fu) | (((cd.codes[qho + 1u] >> bsh) & 0x03030303u) << 4u);
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            sh_a[dst + 0u] = f16vec2(vec2(float(int(w0 & 63u) - 32),         float(int((w0 >>  8u) & 63u) - 32)) * sc_half);
+            sh_a[dst + 1u] = f16vec2(vec2(float(int((w0 >> 16u) & 63u) - 32), float(int((w0 >> 24u) & 63u) - 32)) * sc_half);
+            sh_a[dst + 2u] = f16vec2(vec2(float(int(w1 & 63u) - 32),         float(int((w1 >>  8u) & 63u) - 32)) * sc_half);
+            sh_a[dst + 3u] = f16vec2(vec2(float(int((w1 >> 16u) & 63u) - 32), float(int((w1 >> 24u) & 63u) - 32)) * sc_half);
+        } else if (FMT == 5u) {
+            // Q8_0: 8 sub-blocks of 32 per 256 elems; 4 u32 f16 scales already in sh_p[r_loc*4..+4]!
+            uint sb_loc = j >> 2u; // 0 or 1
+            uint sub = j & 3u;     // 0..3 (8 int8s = 2 u32s per lane)
+            uint ib = ib0 + sb_loc;
+            uint pw = sh_p[r_loc * 4u + (ib >> 1u)];
+            vec2 sp = unpackHalf2x16(pw);
+            float d = ((ib & 1u) != 0u) ? sp.y : sp.x;
+            uint cb = (total_row * n_blk256 + b256) * 64u + ib * 8u + sub * 2u;
+            uint w0 = cd.codes[cb];
+            uint w1 = cd.codes[cb + 1u];
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            sh_a[dst + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 0, 8)),  float(bitfieldExtract(int(w0), 8, 8)))  * d);
+            sh_a[dst + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 16, 8)), float(bitfieldExtract(int(w0), 24, 8))) * d);
+            sh_a[dst + 2u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 0, 8)),  float(bitfieldExtract(int(w1), 8, 8)))  * d);
+            sh_a[dst + 3u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 16, 8)), float(bitfieldExtract(int(w1), 24, 8))) * d);
+        } else if (FMT == 6u) {
+            // IQ3_S: 64B codes + 46B params per 256-elem block; grid in binding 7 tab[3976..4488]!
+            // j=0..3 -> sub-block ib0 (l = 0..3 -> 8 elems per lane); j=4..7 -> sub-block ib0+1!
+            uint sb_loc = j >> 2u;
+            uint l = j & 3u;
+            uint ib = ib0 + sb_loc;
+            uint pb = (total_row * n_blk256 + b256) * 46u;
+            float d = pr_h16(pb);
+            uint sc_b = pr8(pb + 42u + (ib >> 1u));
+            float db = d * float(1 + 2 * int(((ib & 1u) == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u)));
+            uint qhb = pr8(pb + 2u + ib);
+            uint cb = (total_row * n_blk256 + b256) * 64u;
+            uint cw = cd.codes[(cb + ib * 8u + l * 2u) >> 2u];
+            uint b_pair = ((l & 1u) == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
+            uint i1 = (b_pair & 0xFFu) | ((qhb << (8u - 2u * l)) & 0x100u);
+            uint i2 = (b_pair >> 8u)   | ((qhb << (7u - 2u * l)) & 0x100u);
+            uint signs = pr8(pb + 10u + ib * 4u + l);
+            uint g1 = tab[3976u + i1];
+            uint g2 = tab[3976u + i2];
+            float v0 = float(g1 & 0xFFu)          * (((signs &   1u) != 0u) ? -db : db);
+            float v1 = float((g1 >>  8u) & 0xFFu) * (((signs &   2u) != 0u) ? -db : db);
+            float v2 = float((g1 >> 16u) & 0xFFu) * (((signs &   4u) != 0u) ? -db : db);
+            float v3 = float((g1 >> 24u) & 0xFFu) * (((signs &   8u) != 0u) ? -db : db);
+            float v4 = float(g2 & 0xFFu)          * (((signs &  16u) != 0u) ? -db : db);
+            float v5 = float((g2 >>  8u) & 0xFFu) * (((signs &  32u) != 0u) ? -db : db);
+            float v6 = float((g2 >> 16u) & 0xFFu) * (((signs &  64u) != 0u) ? -db : db);
+            float v7 = float((g2 >> 24u) & 0xFFu) * (((signs & 128u) != 0u) ? -db : db);
+            uint dst = dst_row + sb_loc * 16u + l * 4u;
+            sh_a[dst + 0u] = f16vec2(v0, v1);
+            sh_a[dst + 1u] = f16vec2(v2, v3);
+            sh_a[dst + 2u] = f16vec2(v4, v5);
+            sh_a[dst + 3u] = f16vec2(v6, v7);
+        } else if (FMT == 7u) {
+            // Q3_K: 96B codes (hmask[32] + qs[64]) + 14B params (scales[12] + d[2]) per 256-elem block
+            uint sb_loc = j >> 2u; // 0 or 1
+            uint sub = j & 3u;     // 0..3 (8 elems = 2 u32s per lane)
+            uint ib = ib0 + sb_loc;
+            uint pb = (total_row * n_blk256 + b256) * 14u;
+            float d_all = pr_h16(pb + 12u);
+            uint sc0 = pr8(pb) | (pr8(pb+1u)<<8u) | (pr8(pb+2u)<<16u) | (pr8(pb+3u)<<24u);
+            uint sc1 = pr8(pb+4u) | (pr8(pb+5u)<<8u) | (pr8(pb+6u)<<16u) | (pr8(pb+7u)<<24u);
+            uint tmp = pr8(pb+8u) | (pr8(pb+9u)<<8u) | (pr8(pb+10u)<<16u) | (pr8(pb+11u)<<24u);
+            uint km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+            uint aux[4] = uint[4](
+                (sc0 & km2) | ((tmp & km1) << 4u),
+                (sc1 & km2) | (((tmp >> 2u) & km1) << 4u),
+                ((sc0 >> 4u) & km2) | (((tmp >> 4u) & km1) << 4u),
+                ((sc1 >> 4u) & km2) | (((tmp >> 6u) & km1) << 4u)
+            );
+            uint is_idx = ib * 2u + (sub >> 1u);
+            float dl = d_all * float(int((aux[is_idx >> 2u] >> ((is_idx & 3u) * 8u)) & 0xFFu) - 32);
+            uint cb = (total_row * n_blk256 + b256) * 96u;
+            uint half_i = ib >> 2u;
+            uint shift = (ib & 3u) * 2u;
+            uint hb = (cb >> 2u) + sub * 2u;
+            uint qb = ((cb + 32u + half_i * 32u) >> 2u) + sub * 2u;
+            uint w0 = ((cd.codes[qb]      >> shift) & 0x03030303u) | (((cd.codes[hb]      >> ib) & 0x01010101u) << 2u);
+            uint w1 = ((cd.codes[qb + 1u] >> shift) & 0x03030303u) | (((cd.codes[hb + 1u] >> ib) & 0x01010101u) << 2u);
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            sh_a[dst + 0u] = f16vec2(vec2(float(int(w0 & 7u) - 4),         float(int((w0 >>  8u) & 7u) - 4)) * dl);
+            sh_a[dst + 1u] = f16vec2(vec2(float(int((w0 >> 16u) & 7u) - 4), float(int((w0 >> 24u) & 7u) - 4)) * dl);
+            sh_a[dst + 2u] = f16vec2(vec2(float(int(w1 & 7u) - 4),         float(int((w1 >>  8u) & 7u) - 4)) * dl);
+            sh_a[dst + 3u] = f16vec2(vec2(float(int((w1 >> 16u) & 7u) - 4), float(int((w1 >> 24u) & 7u) - 4)) * dl);
         }
     }
 }
@@ -286,6 +413,122 @@ void main() {
     barrier();
 
     uint r_base = gl_WorkGroupID.x * BM;
+#ifdef RDNA3_WMMA
+    uint sg = tid >> 5u;    // 0..7
+    uint lane = tid & 31u;  // 0..31
+    uint col = lane & 15u;
+    uint row_half = lane >> 4u;
+    if (FMT == 3u && MODE == 2u) {
+        uint k2 = pc.K >> 1u;
+        for (uint n_loc = sg; n_loc < cnt; n_loc += 8u) {
+            uint row_base = (start_idx + n_loc) * k2;
+            float am = 0.0;
+            for (uint p = lane; p < k2; p += 32u) {
+                uint u = xu.u[row_base + p];
+                am = max(am, max(abs(uintBitsToFloat((u & 0xFFFFu) << 16u)), abs(uintBitsToFloat(u & 0xFFFF0000u))));
+            }
+            am = subgroupMax(am);
+            if (lane == 0u) {
+                sh_xsc[n_loc] = (am > 0.0) ? (am * (1.0 / 256.0)) : 1.0;
+            }
+        }
+        barrier();
+    }
+    uint sg_m = sg % SG_M;
+    uint sg_n = sg / SG_M;
+    uint m_off = sg_m * (RM * 16u);
+    uint n_off = sg_n * (CN * 16u);
+    uint n_blk256 = pc.K >> 8u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[RM * CN];
+    [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
+        acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[RM];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+
+    for (uint b256 = 0u; b256 < n_blk256; ++b256) {
+        load_b256_params(eid, r_base, b256);
+        barrier();
+        [[unroll]] for (uint q64 = 0u; q64 < 4u; ++q64) {
+            uint k0 = b256 * 256u + q64 * 64u;
+            load_w64(eid, r_base, b256, q64);
+            load_x64(start_idx, cnt, k0);
+            barrier();
+            [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+                uint ko = ks * 8u;
+                [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                    coopMatLoad(ma[r], sh_a, (m_off + r * 16u) * STRIDE2 + ko, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+                    coopMatLoad(mb, sh_b, (n_off + c2 * 16u) * STRIDE2 + ko, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                        acc[c2 * RM + r] = coopMatMulAdd(ma[r], mb, acc[c2 * RM + r]);
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    float e_sc = (FMT == 3u) ? ws.f[eid] : 1.0;
+    [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+        uint n_loc = n_off + c2 * 16u + col;
+        if (n_loc < cnt) {
+            uint sidx = start_idx + n_loc;
+            float w_r = ((MODE == 2u) ? (af.f[sh_tok_or_slot[n_loc]] * ((FMT == 3u) ? sh_xsc[n_loc] : 1.0)) : 1.0) * e_sc;
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                uint row0 = r_base + m_off + r * 16u;
+                if (row0 >= pc.M) { continue; }
+                uint idx = c2 * RM + r;
+                if (MODE == 0u) {
+                    uint op = (sidx * pc.M + row0) >> 1u;
+                    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                        float v0 = acc[idx][e] * e_sc;
+                        float v1 = subgroupShuffleXor(v0, 16u);
+                        if (row_half == 0u && row0 + 2u * e + 1u < pc.M) {
+                            ou.u[op + e] = packHalf2x16(clamp(vec2(v0, v1), vec2(-65504.0), vec2(65504.0)));
+                        }
+                    }
+                } else if (MODE == 1u) {
+                    uint op = (sidx * pc.M + row0) >> 1u;
+                    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                        float v0 = acc[idx][e] * e_sc;
+                        float v1 = subgroupShuffleXor(v0, 16u);
+                        if (row_half == 0u && row0 + 2u * e + 1u < pc.M) {
+                            vec2 u_v = vec2(v0, v1);
+                            vec2 g_v = unpackHalf2x16(au.u[op + e]);
+                            vec2 mv = (g_v / (1.0 + exp(-g_v))) * u_v;
+                            if (FMT == 3u) {
+                                uint b0 = (floatBitsToUint(mv.x) + 0x7FFFu + ((floatBitsToUint(mv.x) >> 16u) & 1u)) >> 16u;
+                                uint b1 = (floatBitsToUint(mv.y) + 0x7FFFu + ((floatBitsToUint(mv.y) >> 16u) & 1u)) >> 16u;
+                                ou.u[op + e] = (b0 & 0xFFFFu) | (b1 << 16u);
+                            } else {
+                                ou.u[op + e] = packHalf2x16(clamp(mv, vec2(-65504.0), vec2(65504.0)));
+                            }
+                        }
+                    }
+                } else if (OUT_F16 == 0u) {
+                    uint ob = sidx * pc.M + row0;
+                    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                        uint rr = row_half + 2u * e;
+                        if (row0 + rr < pc.M) { of.f[ob + rr] = acc[idx][e] * w_r; }
+                    }
+                } else {
+                    uint op = (sidx * pc.M + row0) >> 1u;
+                    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                        float v0 = acc[idx][e] * w_r;
+                        float v1 = subgroupShuffleXor(v0, 16u);
+                        if (row_half == 0u && row0 + 2u * e + 1u < pc.M) {
+                            ou.u[op + e] = packHalf2x16(clamp(vec2(v0, v1), vec2(-65504.0), vec2(65504.0)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return;
+#else
     uint sg = tid >> 4u;    // 0..15
     uint lane = tid & 15u;  // 0..15
     // For NVFP4 MODE==2 (moe_down), input xu holds BF16 moe_mid (full FP32 exponent range: no >65504 overflow & no <6e-5 underflow!).
@@ -477,4 +720,5 @@ void main() {
             }
         }
     }
+#endif
 }

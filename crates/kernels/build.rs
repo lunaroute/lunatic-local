@@ -14,7 +14,7 @@ fn main() {
         "gemm_kq", "gemm_kq_wmma", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_wmma",
         "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
         "qwen4_gdn_chunk", "qwen4_qsa_fa", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
-        "flint_ops", "flint_attn",
+        "flint_ops", "flint_attn", "flint_attn_wmma", "vit_ops", "vit_fa_xmx",
     ];
     for s in &owned {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{s}.comp")).display());
@@ -38,5 +38,18 @@ fn main() {
             .status()
             .expect("glslc");
         assert!(ok.success(), "glslc failed for {shader}");
+    }
+    // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm & qwen4_moe_mm!
+    for shader in ["qwen4_mm", "qwen4_moe_mm"] {
+        let tmp = format!("{out}/{shader}_combined.comp");
+        let ok = Command::new("glslc")
+            .args([
+                "--target-env=vulkan1.3", "-O", "-DRDNA3_WMMA=1",
+                "-o", &format!("{out}/{shader}_wmma.spv"),
+                &tmp,
+            ])
+            .status()
+            .expect("glslc");
+        assert!(ok.success(), "glslc failed for {shader}_wmma");
     }
 }

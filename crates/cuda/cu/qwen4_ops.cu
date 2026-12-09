@@ -28,7 +28,7 @@ struct Q4HcArgs {
     float inv_hc;
 };
 
-struct Q4PleArgs {
+struct Q4QscPleArgs {
     const int32_t* row_indices;
     const uint8_t* ple_codes;
     const uint8_t* ple_params;
@@ -158,7 +158,7 @@ struct Q4ArgmaxArgs {
 };
 
 static_assert(sizeof(Q4HcArgs) == 112, "Q4HcArgs ABI mismatch");
-static_assert(sizeof(Q4PleArgs) == 160, "Q4PleArgs ABI mismatch");
+static_assert(sizeof(Q4QscPleArgs) == 160, "Q4QscPleArgs ABI mismatch");
 static_assert(sizeof(Q4GdnArgs) == 152, "Q4GdnArgs ABI mismatch");
 static_assert(sizeof(Q4QsaArgs) == 216, "Q4QsaArgs ABI mismatch");
 static_assert(sizeof(Q4MoeArgs) == 160, "Q4MoeArgs ABI mismatch");
@@ -427,7 +427,7 @@ LF_KERNEL(q4_mtp_prep_q8, Q4HcArgs) {
 // `grid = [M, 1, 1], block = [256, 1, 1]`.
 // Gathers `local_heads` rows (`head_dim` elems each, `local_emb_dim = local_heads * head_dim`, `local_emb_dim % 32 == 0`)
 // from device-resident `(ple_codes, ple_params)` (any canonical `.qsc` format!) into `out_bf16` + `Q8_1_16` `(out_q8, out_ds)`.
-LF_KERNEL(q4_ple_gather_vram, Q4PleArgs) {
+LF_KERNEL(q4_ple_gather_vram, Q4QscPleArgs) {
     int m = (int)blockIdx.x;
     if (m >= a.m || a.local_heads <= 0 || a.head_dim <= 0) return;
 
@@ -477,7 +477,7 @@ LF_KERNEL(q4_ple_gather_vram, Q4PleArgs) {
 // PLE grouped RMSNorms + signed-sqrt gate + broadcast gated value + conv RMSNorm.
 // `fmt_and_flags & 0x10000`: `ple_key` / `ple_val` are `bf16_t*` (`TP=2` post-AllReduce) else `float*` (`TP=1`).
 // `grid = [hc, M, 1], block = [256, 1, 1]`.
-LF_KERNEL(q4_ple_gate_norm, Q4PleArgs) {
+LF_KERNEL(q4_qsc_ple_gate_norm, Q4QscPleArgs) {
     __shared__ float sm0[8];
     __shared__ float sm1[8];
     int s = (int)blockIdx.x;
@@ -554,7 +554,7 @@ LF_KERNEL(q4_ple_gate_norm, Q4PleArgs) {
 // When `commit_ring != 0` (`M > 1` MTP verify), writes intermediate snapshots `(live_slot + m + 1) % n_slots`;
 // when `commit_ring == 0` (`M == 1` or prefill), updates `live_slot` in-place once at the end!
 // `grid = [ceil(hc * n_embd / 256), 1, 1], block = [256, 1, 1]`.
-LF_KERNEL(q4_ple_conv_add, Q4PleArgs) {
+LF_KERNEL(q4_qsc_ple_conv_add, Q4QscPleArgs) {
     int c = (int)blockIdx.x * 256 + (int)threadIdx.x;
     int ch = a.hc * a.n_embd;
     if (c >= ch || a.m <= 0) return;

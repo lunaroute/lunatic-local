@@ -80,7 +80,7 @@ void main() {
     uint sg = tid >> 4u;    // 0..15
     uint lane = tid & 15u;  // 0..15
 
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : fr.u[3];
+    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x7FFFFFFFu);
     if (N == 0u) { return; }
 
     uint live_slot = fr.u[1];

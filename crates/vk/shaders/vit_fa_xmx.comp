@@ -1,0 +1,184 @@
+#version 450
+// Intel Xe2/Xe3 XMX Cooperative Matrix Bidirectional FlashAttention-2 for ViT (`qwen3vl` & `inkling2v`).
+// 1 WG = 8 SIMD16 subgroups = 64 Q-tokens x 1 head, tiling K/V in BK=32 blocks.
+// Uses hardware 8x16x16 FP16->FP32 XMX for BOTH `S = Q * K^T` and `PV = P * V`!
+// Supports any `d_head <= 80` (`d_head=64` for Inkling2v, `d_head=72` for Qwen3VL), zero-padded to D_PAD=80.
+//
+// Dispatch: (ceil(N / 64), n_head, 1).
+// Bindings: b0=Q [H, N, D] f32, b1=K [H, N, D] f32, b2=V [H, N, D] f32, b3=out_f16 [N, H*D/2] u32.
+// Push: same PcQ4Op layout -> a0=N, a1=n_head, a2=d_head, f0=scale (1/sqrt(D)).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly  buffer B0f { float f[]; } b0f;
+layout(binding = 1) readonly  buffer B1f { float f[]; } b1f;
+layout(binding = 2) readonly  buffer B2f { float f[]; } b2f;
+layout(binding = 3) writeonly buffer B3u { uint  u[]; } b3u;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint a0; // N
+    uint a1; // n_head
+    uint a2; // d_head (<= 80)
+    uint a3;
+    uint a4;
+    float f0; // scale = 1 / sqrt(d_head)
+    float f1;
+} pc;
+
+const uint BQ = 64u;
+const uint BK = 32u;
+const uint D_PAD = 80u;      // 5 * 16 (covers D=64 and D=72!)
+const uint D_STR = 88u;      // +8 f16 pad to avoid SLM bank conflicts
+
+// Total SLM = (64*88 + 32*88)*2 + (8*8*32)*4 + (8*8*32)*2 = 16.5 KiB + 8 KiB + 4 KiB = 28.5 KiB!
+shared float16_t sh_q[BQ * D_STR];
+shared float16_t sh_kv[BK * D_STR];
+shared float     sh_s[8u * 8u * BK];
+shared float16_t sh_p[8u * 8u * BK];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint sg = t >> 4u;    // 0..7 (each subgroup handles 8 Q rows!)
+    uint lane = t & 15u;  // 0..15
+
+    uint q0_blk = gl_WorkGroupID.x * BQ;
+    uint h = gl_WorkGroupID.y;
+    uint N = pc.a0;
+    uint H = pc.a1;
+    uint D = pc.a2;
+    uint h_base = h * N * D;
+    uint n_d_tiles = (D + 15u) >> 4u; // 4 for D=64, 5 for D=72
+
+    // 1. Cooperatively load Q[q0_blk..q0_blk+64, 0..D] pre-scaled by `f0` into sh_q (FP16)
+    for (uint idx = t; idx < BQ * D_PAD; idx += 128u) {
+        uint qr = idx / D_PAD;
+        uint d = idx - qr * D_PAD;
+        uint q_tok = q0_blk + qr;
+        float v = (q_tok < N && d < D) ? (b0f.f[h_base + q_tok * D + d] * pc.f0) : 0.0;
+        sh_q[qr * D_STR + d] = float16_t(v);
+    }
+    barrier();
+
+    // Per-subgroup running FlashAttention-2 state for its 8 Q rows (all 80 output dims in registers!)
+    float m_cur[8];
+    float l_cur[8];
+    float o_acc[8][5];
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        m_cur[r] = -3.4e38;
+        l_cur[r] = 0.0;
+        [[unroll]] for (uint j = 0u; j < 5u; ++j) {
+            o_acc[r][j] = 0.0;
+        }
+    }
+
+    uint q_row0 = sg * 8u;
+    uint s_base = sg * (8u * BK);
+    uint p_base = sg * (8u * BK);
+
+    for (uint k_start = 0u; k_start < N; k_start += BK) {
+        uint k_len = min(BK, N - k_start);
+
+        // 2a. Load K tile [BK, D_PAD] into sh_kv (FP16)
+        for (uint idx = t; idx < BK * D_PAD; idx += 128u) {
+            uint ki = idx / D_PAD;
+            uint d = idx - ki * D_PAD;
+            float v = (ki < k_len && d < D) ? b1f.f[h_base + (k_start + ki) * D + d] : 0.0;
+            sh_kv[ki * D_STR + d] = float16_t(v);
+        }
+        barrier();
+
+        // 2b. XMX S = Q[8, D] * K[32, D]^T -> two 8x16 FP32 accumulators!
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> ms0 =
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> ms1 =
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < n_d_tiles; ++kt) {
+            uint kd = kt * 16u;
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> mq;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mk0, mk1;
+            coopMatLoad(mq,  sh_q,  q_row0 * D_STR + kd,        D_STR, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mk0, sh_kv, 0u * D_STR + kd,            D_STR, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mk1, sh_kv, 16u * D_STR + kd,           D_STR, gl_CooperativeMatrixLayoutColumnMajor);
+            ms0 = coopMatMulAdd(mq, mk0, ms0);
+            ms1 = coopMatMulAdd(mq, mk1, ms1);
+        }
+        coopMatStore(ms0, sh_s, s_base + 0u,  BK, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(ms1, sh_s, s_base + 16u, BK, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+
+        // 2c. Online FlashAttention-2 softmax across the 8 rows of this subgroup!
+        float alpha_r[8];
+        [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+            uint ro = s_base + r * BK;
+            float s0 = (lane < k_len) ? sh_s[ro + lane] : -3.4e38;
+            float s1 = (lane + 16u < k_len) ? sh_s[ro + lane + 16u] : -3.4e38;
+            float m_blk = subgroupMax(max(s0, s1));
+            float m_new = max(m_cur[r], m_blk);
+            float alpha = exp(m_cur[r] - m_new);
+            float p0 = (lane < k_len) ? exp(s0 - m_new) : 0.0;
+            float p1 = (lane + 16u < k_len) ? exp(s1 - m_new) : 0.0;
+            l_cur[r] = l_cur[r] * alpha + subgroupAdd(p0 + p1);
+            m_cur[r] = m_new;
+            alpha_r[r] = alpha;
+            sh_p[p_base + r * BK + lane]       = float16_t(p0);
+            sh_p[p_base + r * BK + lane + 16u] = float16_t(p1);
+        }
+        barrier(); // all subgroups done reading K before overwriting sh_kv with V!
+
+        // 2d. Load V tile [BK, D_PAD] into sh_kv (FP16)
+        for (uint idx = t; idx < BK * D_PAD; idx += 128u) {
+            uint ki = idx / D_PAD;
+            uint d = idx - ki * D_PAD;
+            float v = (ki < k_len && d < D) ? b2f.f[h_base + (k_start + ki) * D + d] : 0.0;
+            sh_kv[ki * D_STR + d] = float16_t(v);
+        }
+        barrier();
+
+        // 2e. XMX PV = P[8, 32] * V[32, D_PAD] -> one 8x16 tile per j=0..n_d_tiles, rescale + accumulate into regs!
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> mp0, mp1;
+        coopMatLoad(mp0, sh_p, p_base + 0u,  BK, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mp1, sh_p, p_base + 16u, BK, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint j = 0u; j < n_d_tiles; ++j) {
+            uint dd = j * 16u;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mv0, mv1;
+            coopMatLoad(mv0, sh_kv, 0u * D_STR + dd,  D_STR, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mv1, sh_kv, 16u * D_STR + dd, D_STR, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> mpv =
+                coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            mpv = coopMatMulAdd(mp0, mv0, mpv);
+            mpv = coopMatMulAdd(mp1, mv1, mpv);
+            coopMatStore(mpv, sh_s, s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                o_acc[r][j] = o_acc[r][j] * alpha_r[r] + sh_s[s_base + r * 16u + lane];
+            }
+        }
+        barrier(); // all subgroups done reading V before next K tile!
+    }
+
+    // 3. Normalize by 1/l_cur and write packed F16 output [N, H*D/2 u32]
+    uint d2_stride = (H * D) >> 1u;
+    uint h_off2 = (h * D) >> 1u;
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        uint q_tok = q0_blk + q_row0 + r;
+        if (q_tok < N) {
+            float inv_l = 1.0 / l_cur[r];
+            uint op_base = q_tok * d2_stride + h_off2;
+            for (uint j = 0u; j < n_d_tiles; ++j) {
+                uint d = j * 16u + lane;
+                float v = o_acc[r][j] * inv_l;
+                float v_hi = subgroupShuffleXor(v, 1u);
+                if ((lane & 1u) == 0u && d < D) {
+                    b3u.u[op_base + (d >> 1u)] = packHalf2x16(vec2(v, v_hi));
+                }
+            }
+        }
+    }
+}

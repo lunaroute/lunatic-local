@@ -29,7 +29,7 @@ fn usage() -> ! {
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
   lunatic-local bench <model.gguf> [--iters N]
-  lunatic-local serve <model.gguf | ckpt_dir> [--tp 1|2] [--devices <d0[,d1]>] [--ple-gpu|--ple-cpu] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--spec-margin F] [--reasoning-effort <level>] [--host <ip>] [--port N] [--ctx N]"
+  lunatic-local serve <model.gguf | ckpt_dir> [--tp 1|2] [--devices <d0[,d1]>] [--ple-gpu|--ple-cpu] [--mmproj <mmproj.gguf>] [--no-mmproj] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--spec-margin F] [--reasoning-effort <level>] [--host <ip>] [--port N] [--ctx N]"
     );
     std::process::exit(2)
 }
@@ -70,10 +70,7 @@ fn main() -> Result<()> {
     } else if ple_cpu {
         std::env::set_var("LUNATIC_PLE_MODE", "cpu");
     }
-    let positional = lunatic_local::parse_positional(
-        &args,
-        &["--no-draft", "--bf16", "--kv-bf16", "--kv-fp8", "--ple-gpu", "--ple-cpu"],
-    );
+    let positional = lunatic_local::parse_positional(&args, lunatic_local::BOOL_FLAGS);
 
     match positional.first().copied() {
         Some("sidecar") => {
@@ -245,6 +242,8 @@ fn main() -> Result<()> {
                 std::env::set_var("INK_SPEC_MARGIN", sm);
             }
             let draft = flag_str("--draft");
+            let mmproj = flag_str("--mmproj");
+            let no_mmproj = args.iter().any(|a| a == "--no-mmproj");
             let n_draft_opt = flag_opt("--n-draft").map(|v| v as usize);
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
             let engine = {
@@ -252,7 +251,7 @@ fn main() -> Result<()> {
                     let sc = open_or_build(model_path, 4096)?;
                     drop(sc);
                 }
-                serve::Engine::open_with_cuda_tp_flags(
+                serve::Engine::open_with_all_opts(
                     model_path,
                     draft.as_deref().map(Path::new),
                     n_draft,
@@ -263,12 +262,16 @@ fn main() -> Result<()> {
                     kv_fp8,
                     tp,
                     devices_spec.as_deref(),
+                    mmproj.as_deref().map(Path::new),
+                    no_mmproj,
                 )?
             };
             let summary = engine.backend_summary();
+            let has_vision = engine.supports_vision();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
-                "serving on {bind_addr} (ctx {ctx}, {summary}; /v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)",
+                "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)",
+                if has_vision { ", vision=mmproj" } else { "" },
             );
             tokio_main(bind_addr, default_effort, engine)?;
         }

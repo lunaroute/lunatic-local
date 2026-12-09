@@ -12,7 +12,7 @@
 //! - Captured CUDA Graphs for `M=1` decode, `M=2..4` MTP verify, and `blk.40` draft/catch-up, plus GPU-resident
 //!   multi-turn `PrefixSlot` recurrent state caching (`~0.5 ms` restore).
 
-use crate::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4PleArgs, Q4QsaArgs, QscQuantXArgs};
+use crate::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
 use crate::qsc_cuda::{stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
@@ -2217,7 +2217,7 @@ impl Qwen4Cuda {
                     head_dim,
                     ..
                 }) => {
-                    let mut ga = Q4PleArgs {
+                    let mut ga = Q4QscPleArgs {
                         row_indices: self.scratch.d_ple_rows.ptr(),
                         ple_codes: codes.ptr(),
                         ple_params: params.as_ref().map_or(0, DeviceBuffer::ptr),
@@ -2313,7 +2313,7 @@ impl Qwen4Cuda {
                     eps,
                 )?;
             }
-            let mut pa = Q4PleArgs {
+            let mut pa = Q4QscPleArgs {
                 ple_key: self.scratch.d_ple_key.ptr(),
                 ple_val: self.scratch.d_ple_val.ptr(),
                 res_hc: res_ptr,
@@ -2331,8 +2331,8 @@ impl Qwen4Cuda {
                 ..Default::default()
             };
             unsafe {
-                self.kernels.launch("q4_ple_gate_norm", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut pa)?;
-                self.kernels.launch("q4_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pa)?;
+                self.kernels.launch("q4_qsc_ple_gate_norm", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut pa)?;
+                self.kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pa)?;
             }
         }
 

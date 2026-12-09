@@ -2513,4 +2513,258 @@ impl GpuDecode {
         }
         Ok((self.read_vrole(gpu, "logits", last_lane)?, 0))
     }
+
+    fn verify_run_embds_mrope(
+        &self,
+        gpu: &Gpu,
+        v: &Verify,
+        embds: &[&[f32]; 3],
+        kv_pos0: u32,
+        mrope_pos: &[(u32, u32, u32); 3],
+    ) -> Result<[u32; 3]> {
+        for (m, emb) in embds.iter().enumerate() {
+            gpu.write_buf(&v.keep[v.i_h[m]], bytemuck::cast_slice(emb))?;
+        }
+        let mut dyn_pushes: Vec<Vec<u8>> = Vec::new();
+        for st in &v.steps {
+            if let Step::Dyn(_, _, which, tok) = st {
+                let kv_pos = kv_pos0 + tok;
+                let (pt, py, px) = mrope_pos[*tok as usize];
+                let a2_mrope = if py == pt && px == pt {
+                    0u32
+                } else {
+                    0x8000_0000u32 | ((py & 0x7FFF) << 15) | (px & 0x7FFF)
+                };
+                dyn_pushes.push(match which {
+                    Dyn::RopeQ => elementwise::push(
+                        elementwise::ROPE, 256, self.cfg.rope_base, pt as f32,
+                        self.cfg.head_count, self.cfg.rope_dims, a2_mrope,
+                    ),
+                    Dyn::RopeK => elementwise::push(
+                        elementwise::ROPE, 256, self.cfg.rope_base, pt as f32,
+                        self.cfg.head_count_kv, self.cfg.rope_dims, a2_mrope,
+                    ),
+                    Dyn::Append => bytemuck::bytes_of(&AttnPush {
+                        op: 0, pos: kv_pos, ctx: self.ctx,
+                        n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
+                        hd: self.cfg.head_dim, scale: self.scale,
+                    }).to_vec(),
+                    Dyn::Attend => bytemuck::bytes_of(&AttnPush {
+                        op: 1, pos: kv_pos, ctx: self.ctx,
+                        n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
+                        hd: self.cfg.head_dim, scale: self.scale,
+                    }).to_vec(),
+                });
+            }
+        }
+        let mut di = 0usize;
+        let limit = v.debug_max_steps.unwrap_or(v.steps.len());
+        let mut items: Vec<vk::Item> = Vec::with_capacity(limit);
+        for st in v.steps.iter().take(limit) {
+            match st {
+                Step::Fixed(pi, pushb, groups) => items.push(vk::Item::Dispatch(&v.pipes[*pi], pushb, *groups)),
+                Step::Dyn(pi, groups, _, _) => {
+                    items.push(vk::Item::Dispatch(&v.pipes[*pi], &dyn_pushes[di], *groups));
+                    di += 1;
+                }
+                Step::Flag(..) | Step::Publish(..) => {}
+                Step::CopySsm(blk, level) => {
+                    let off = *blk as u64 * v.ssm_blk_bytes;
+                    items.push(vk::Item::Copy(
+                        &self.keep[v.ssm], off,
+                        &self.v.keep[self.v.snap_ssm[*level as usize]], off,
+                        v.ssm_blk_bytes,
+                    ));
+                }
+                Step::CopyConv(blk, level) => {
+                    let off = *blk as u64 * v.conv_blk_bytes;
+                    items.push(vk::Item::Copy(
+                        &self.keep[v.conv_state], off,
+                        &self.v.keep[self.v.snap_conv[*level as usize]], off,
+                        v.conv_blk_bytes,
+                    ));
+                }
+            }
+        }
+        let _ = gpu.run_items(&items, 1)?;
+        let mut out = [0u32; 3];
+        for (m, slot) in out.iter_mut().enumerate() {
+            let mut t = [0.0f32; 1];
+            gpu.read_buf(&v.keep[v.i_argmax[m]], bytemuck::cast_slice_mut(&mut t))?;
+            *slot = t[0] as u32;
+        }
+        Ok(out)
+    }
+
+    fn build_mm_embds_mrope(
+        &self,
+        g: &Gguf,
+        segs: &[crate::vision::InputSegment<'_>],
+    ) -> Result<(Vec<Vec<f32>>, Vec<(u32, u32, u32)>, u32)> {
+        let e = self.cfg.n_embd as usize;
+        let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
+        let bytes = g.tensor_bytes("token_embd.weight")?;
+        let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let blocks_per_row = e.div_ceil(be);
+
+        let mut embds = Vec::new();
+        let mut mrope = Vec::new();
+        let mut rpos = 0u32;
+        for seg in segs {
+            match seg {
+                crate::vision::InputSegment::Text(ids) => {
+                    for &tok in *ids {
+                        let start = tok as usize * blocks_per_row;
+                        let mut emb = vec![0f32; e];
+                        for (i, src) in bytes[start * bb..(start + blocks_per_row) * bb]
+                            .chunks_exact(bb)
+                            .take(blocks_per_row)
+                            .enumerate()
+                        {
+                            quant::dequant_block(canon, src, &mut emb[i * be..(i + 1) * be]);
+                        }
+                        embds.push(emb);
+                        mrope.push((rpos, rpos, rpos));
+                        rpos += 1;
+                    }
+                }
+                crate::vision::InputSegment::Image(img) => {
+                    if img.embds.len() != img.n_tokens * e {
+                        anyhow::bail!("qwen35 image embd dim mismatch: {} vs {}*{e}", img.embds.len(), img.n_tokens);
+                    }
+                    let base = rpos;
+                    for i in 0..img.n_tokens {
+                        let iy = (i / img.nx) as u32;
+                        let ix = (i % img.nx) as u32;
+                        embds.push(img.embds[i * e..(i + 1) * e].to_vec());
+                        mrope.push((base, base + iy, base + ix));
+                    }
+                    rpos += img.nx.max(img.ny) as u32;
+                }
+            }
+        }
+        Ok((embds, mrope, rpos))
+    }
+
+    /// Multimodal single-pass logits evaluation for Qwen3.8-27B (`qwen35`) with 3D interleaved M-RoPE.
+    pub fn eval_logits_mm(
+        &self,
+        gpu: &Gpu,
+        g: &Gguf,
+        segs: &[crate::vision::InputSegment<'_>],
+    ) -> Result<(Vec<f32>, usize)> {
+        let (embds, mrope, _) = self.build_mm_embds_mrope(g, segs)?;
+        if embds.is_empty() {
+            anyhow::bail!("empty multimodal prompt");
+        }
+        self.reset_state(gpu)?;
+        let mut kv_pos = 0usize;
+        let mut last_lane = 0usize;
+        for off in (0..embds.len()).step_by(3) {
+            let l = (embds.len() - off).min(3);
+            let e_trio = [
+                embds[off].as_slice(),
+                embds[if l > 1 { off + 1 } else { off }].as_slice(),
+                embds[if l > 2 { off + 2 } else { off + l - 1 }].as_slice(),
+            ];
+            let p_trio = [
+                mrope[off],
+                mrope[if l > 1 { off + 1 } else { off }],
+                mrope[if l > 2 { off + 2 } else { off + l - 1 }],
+            ];
+            let _ = self.verify_run_embds_mrope(gpu, &self.v, &e_trio, kv_pos as u32, &p_trio)?;
+            if l < 3 {
+                self.restore_level(gpu, &self.v, (l - 1) as u32)?;
+            }
+            last_lane = l - 1;
+            kv_pos += l;
+        }
+        Ok((self.read_vrole(gpu, "logits", last_lane)?, 0))
+    }
+
+    /// Multimodal streaming generation for Qwen3.8-27B (`qwen35`) with 3D M-RoPE prefill + offset-adjusted decode.
+    pub fn generate_stream_mm(
+        &self,
+        gpu: &Gpu,
+        g: &Gguf,
+        segs: &[crate::vision::InputSegment<'_>],
+        n_gen: usize,
+        sample: Option<(&sample::SampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
+        let (embds, mrope, mut rope_pos) = self.build_mm_embds_mrope(g, segs)?;
+        if embds.is_empty() || n_gen == 0 {
+            return Ok(Vec::new());
+        }
+        self.reset_state(gpu)?;
+        let mut kv_pos = 0usize;
+        let mut next = 0u32;
+        let mut last_lane = 0usize;
+        for off in (0..embds.len()).step_by(3) {
+            let l = (embds.len() - off).min(3);
+            let e_trio = [
+                embds[off].as_slice(),
+                embds[if l > 1 { off + 1 } else { off }].as_slice(),
+                embds[if l > 2 { off + 2 } else { off + l - 1 }].as_slice(),
+            ];
+            let p_trio = [
+                mrope[off],
+                mrope[if l > 1 { off + 1 } else { off }],
+                mrope[if l > 2 { off + 2 } else { off + l - 1 }],
+            ];
+            let c = self.verify_run_embds_mrope(gpu, &self.v, &e_trio, kv_pos as u32, &p_trio)?;
+            if l < 3 {
+                self.restore_level(gpu, &self.v, (l - 1) as u32)?;
+            }
+            next = c[l - 1];
+            last_lane = l - 1;
+            kv_pos += l;
+        }
+        if let Some((cfg, seed)) = sample.filter(|(s, _)| s.temp > 0.0) {
+            let logits = self.read_vrole(gpu, "logits", last_lane)?;
+            let mut rng = sample::Rng::new(seed);
+            next = sample::sample(&logits, cfg, &mut rng);
+        }
+
+        // Autoregressive 1-token decode using verify lane 0 with explicit `(kv_pos, rope_pos)`!
+        let e = self.cfg.n_embd as usize;
+        let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
+        let bytes = g.tensor_bytes("token_embd.weight")?;
+        let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let blocks_per_row = e.div_ceil(be);
+        let mut emb = vec![0f32; e];
+        let mut out = Vec::with_capacity(n_gen);
+        for step_i in 0..n_gen {
+            out.push(next);
+            if !sink(next) || step_i + 1 >= n_gen || kv_pos >= self.ctx as usize {
+                break;
+            }
+            let start = next as usize * blocks_per_row;
+            for (i, src) in bytes[start * bb..(start + blocks_per_row) * bb]
+                .chunks_exact(bb)
+                .take(blocks_per_row)
+                .enumerate()
+            {
+                quant::dequant_block(canon, src, &mut emb[i * be..(i + 1) * be]);
+            }
+            let e_trio = [emb.as_slice(), emb.as_slice(), emb.as_slice()];
+            let p_trio = [(rope_pos, rope_pos, rope_pos); 3];
+            let c = self.verify_run_embds_mrope(gpu, &self.v, &e_trio, kv_pos as u32, &p_trio)?;
+            self.restore_level(gpu, &self.v, 0)?;
+            next = if let Some((cfg, seed)) = sample.filter(|(s, _)| s.temp > 0.0) {
+                let logits = self.read_vrole(gpu, "logits", 0)?;
+                let mut rng = sample::Rng::new(seed ^ (step_i as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15));
+                sample::sample(&logits, cfg, &mut rng)
+            } else {
+                c[0]
+            };
+            kv_pos += 1;
+            rope_pos += 1;
+        }
+        Ok(out)
+    }
 }
