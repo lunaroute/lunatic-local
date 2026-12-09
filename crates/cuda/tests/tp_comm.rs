@@ -218,6 +218,20 @@ fn bulk_mode_picker_preserves_dma_for_pcie_p2p_and_host_mapped() {
 }
 
 #[test]
+fn bulk_bench_shape_and_ring_sync_idx_respect_dma_min_and_ring_slots() {
+    use cuda::tp::{bench_ring_sync_idx, bulk_bench_shape};
+    // Ring slot cycling prevents consecutive-iteration slot 0 races
+    let seq: Vec<i32> = (0..6).map(bench_ring_sync_idx).collect();
+    assert_eq!(seq, vec![0, 1, 2, 3, 0, 1]);
+
+    // Bulk bench payload always meets or exceeds `dma_min_elems` when slot capacity allows
+    assert_eq!(bulk_bench_shape(2_097_152, 65_536), Some((128, 2048)));
+    assert_eq!(bulk_bench_shape(2_097_152, 524_288), Some((256, 2048)));
+    assert_eq!(bulk_bench_shape(131_072, 65_536), Some((64, 2048)));
+    assert_eq!(bulk_bench_shape(131_072, 262_144), None);
+}
+
+#[test]
 fn tp2_peer_dma_bulk_allreduce_matches_cpu_reference() -> Result<()> {
     use cuda::tp::TpBulkMode;
     if !has_cuda_gpu() {

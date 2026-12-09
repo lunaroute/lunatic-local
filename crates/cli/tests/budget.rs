@@ -59,11 +59,15 @@ fn kv_scales_with_context_and_state_with_slots() {
 #[test]
 fn qwen4_tp1_budget_policy_matches_48gib_ple_threshold() {
     use lunatic_local::budget::should_auto_vram_ple_tp1_gib;
+    const GIB: u64 = 1 << 30;
+    let trunk_iq4xs = 19_500_000_000u64;
     let ple_iq4xs = 12_370_000_000u64;
-    assert!(!should_auto_vram_ple_tp1_gib(24.0, ple_iq4xs, 131_072));
-    assert!(!should_auto_vram_ple_tp1_gib(32.0, ple_iq4xs, 32_768));
-    assert!(should_auto_vram_ple_tp1_gib(48.0, ple_iq4xs, 131_072));
-    assert!(!should_auto_vram_ple_tp1_gib(48.0, ple_iq4xs, 524_288));
+    assert!(!should_auto_vram_ple_tp1_gib(24.0, trunk_iq4xs, ple_iq4xs, 131_072));
+    assert!(!should_auto_vram_ple_tp1_gib(32.0, trunk_iq4xs, ple_iq4xs, 32_768));
+    assert!(!should_auto_vram_ple_tp1_gib(32.0, 18 * GIB, 4 * GIB, 32_768));
+    assert!(should_auto_vram_ple_tp1_gib(48.0, trunk_iq4xs, ple_iq4xs, 131_072));
+    assert!(!should_auto_vram_ple_tp1_gib(48.0, trunk_iq4xs, ple_iq4xs, 524_288));
+    assert!(!should_auto_vram_ple_tp1_gib(48.0, 35 * GIB, 20 * GIB, 4_096));
 }
 
 #[cfg(feature = "cuda")]

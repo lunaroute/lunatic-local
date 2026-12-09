@@ -1561,16 +1561,25 @@ pub struct Qwen4Cuda {
 }
 
 /// Returns `true` when `TP=1` `PleModePref::Auto` should upload the full shard-2 PLE table into
-/// GPU VRAM (zero NVMe `pread` I/O), requiring comfortable headroom after trunk weights (~22 GiB),
-/// PLE bytes, KV cache (~24 KiB/tok), and a 2 GiB safety margin (true on 48 GiB RTX A6000 <= 128K,
-/// false on 24 GiB RTX 3090, 32 GiB RTX 5090, or 512K context).
-pub fn should_auto_vram_ple_tp1(free_vram_bytes: usize, ple_file_bytes: u64, ctx_len: usize) -> bool {
-    if ple_file_bytes == 0 {
+/// GPU VRAM (zero NVMe `pread` I/O). Requires a 48+ GiB card (`total_vram_bytes >= 40 GiB`) and
+/// comfortable free headroom after shard-1 trunk weights, PLE bytes, KV cache (~24 KiB/tok), and
+/// a 2 GiB safety margin — protecting 24/32 GiB cards, 512K contexts, and higher-quant (`Q6_K`/`Q8_0`) trunks.
+pub fn should_auto_vram_ple_tp1(
+    total_vram_bytes: usize,
+    free_vram_bytes: usize,
+    trunk_bytes: u64,
+    ple_file_bytes: u64,
+    ctx_len: usize,
+) -> bool {
+    const GIB: u64 = 1u64 << 30;
+    if (total_vram_bytes as u64) < 40 * GIB || ple_file_bytes == 0 {
         return false;
     }
-    const BASE_PLUS_MARGIN_BYTES: u64 = 24 * (1u64 << 30);
+    let trunk_est = trunk_bytes.max(22 * GIB);
+    let margin = 2 * GIB;
     let kv_est_bytes = (ctx_len as u64).saturating_mul(24_576);
-    let req = BASE_PLUS_MARGIN_BYTES
+    let req = trunk_est
+        .saturating_add(margin)
         .saturating_add(ple_file_bytes)
         .saturating_add(kv_est_bytes);
     (free_vram_bytes as u64) >= req
@@ -1591,17 +1600,23 @@ impl Qwen4Cuda {
     ) -> Result<Self> {
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
-        let (free_before, _) = ctx.mem_info().unwrap_or((0, 0));
+        let (free_before, total_vram) = ctx.mem_info().unwrap_or((0, 0));
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
         let full_cfg = Qwen4CudaConfig::from_gguf(g)?;
 
         let ple_file = Self::resolve_ple_path(g, &full_cfg, ple_path)?;
+        let trunk_bytes: u64 = g
+            .tensors
+            .iter()
+            .filter(|t| t.name != "token_embd.weight")
+            .map(|t| t.nbytes)
+            .sum();
         let use_vram_ple = match (ple_file.as_ref(), ple_pref) {
             (Some(_), PleModePref::GpuVram) => true,
             (Some(p), PleModePref::Auto) => {
                 let ple_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                should_auto_vram_ple_tp1(free_before, ple_bytes, ctx_len)
+                should_auto_vram_ple_tp1(total_vram, free_before, trunk_bytes, ple_bytes, ctx_len)
             }
             _ => false,
         };

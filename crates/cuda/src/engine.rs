@@ -801,7 +801,7 @@ impl CudaEngine {
         let sc = sidecar::Sidecar::open(&sc_path)
             .with_context(|| format!("open sidecar {}", sc_path.display()))?;
 
-        let vram0 = crate::runtime::first_device_total_vram_bytes();
+        let vram0 = devs.iter().filter_map(|d| d.total_mem().ok()).min().unwrap_or(0);
         if arch == "qwen4exp" {
             let n_draft = if opts.load_mtp { 1 } else { 0 };
             let ple_pref = PleModePref::from_env();

@@ -65,6 +65,30 @@ fn default_dma_min_elems() -> usize {
         .unwrap_or(65_536)
 }
 
+/// Ring slot index for micro-benchmark iteration `iter` (cycles `0..TP2_RING_SLOTS` so consecutive
+/// iterations never collide on the same peer inbox slot).
+pub fn bench_ring_sync_idx(iter: usize) -> i32 {
+    (iter & (TP2_RING_SLOTS - 1)) as i32
+}
+
+/// Choose `(rows, hidden)` for the startup bulk-prefill transport benchmark so the benchmarked
+/// payload always meets `>= dma_min_elems` and fits inside `slot_stride_elems`.
+pub fn bulk_bench_shape(slot_stride_elems: usize, dma_min_elems: usize) -> Option<(usize, usize)> {
+    const BULK_HIDDEN: usize = 2048;
+    let preferred = if slot_stride_elems >= 128 * BULK_HIDDEN {
+        128 * BULK_HIDDEN
+    } else {
+        64 * BULK_HIDDEN
+    };
+    let target = dma_min_elems.max(preferred);
+    let rows = target.div_ceil(BULK_HIDDEN).max(1);
+    if rows.saturating_mul(BULK_HIDDEN) <= slot_stride_elems {
+        Some((rows, BULK_HIDDEN))
+    } else {
+        None
+    }
+}
+
 /// Score PCIe proximity of two `"DDDD:BB:DD.F"` bus IDs (higher = closer on the same PCIe root complex / quadrant).
 pub fn pcie_pair_affinity_score(bus_a: &str, bus_b: &str) -> u32 {
     let parse_dom_bus = |s: &str| -> Option<(u32, u32)> {
@@ -644,15 +668,43 @@ impl Tp2Comm {
         let run_iters = |n: usize| -> Result<()> {
             std::thread::scope(|scope| -> Result<()> {
                 let h1 = scope.spawn(|| -> Result<()> {
-                    for _ in 0..n {
+                    for i in 0..n {
                         eps[1].launch_begin_step(k1, &s1)?;
-                        eps[1].launch_allreduce_bf16(k1, &s1, 0, b1.ptr(), 0, 0, b1.ptr(), 0, 0, 0, rows, hidden, 1e-6)?;
+                        eps[1].launch_allreduce_bf16(
+                            k1,
+                            &s1,
+                            bench_ring_sync_idx(i),
+                            b1.ptr(),
+                            0,
+                            0,
+                            b1.ptr(),
+                            0,
+                            0,
+                            0,
+                            rows,
+                            hidden,
+                            1e-6,
+                        )?;
                     }
                     s1.synchronize()
                 });
-                for _ in 0..n {
+                for i in 0..n {
                     eps[0].launch_begin_step(k0, &s0)?;
-                    eps[0].launch_allreduce_bf16(k0, &s0, 0, b0.ptr(), 0, 0, b0.ptr(), 0, 0, 0, rows, hidden, 1e-6)?;
+                    eps[0].launch_allreduce_bf16(
+                        k0,
+                        &s0,
+                        bench_ring_sync_idx(i),
+                        b0.ptr(),
+                        0,
+                        0,
+                        b0.ptr(),
+                        0,
+                        0,
+                        0,
+                        rows,
+                        hidden,
+                        1e-6,
+                    )?;
                 }
                 s0.synchronize()?;
                 h1.join().unwrap()
@@ -695,11 +747,9 @@ impl Tp2Comm {
         dma_bf16: bool,
     ) -> Result<TpBulkMode> {
         let dma_min = default_dma_min_elems();
-        let bulk_hidden = 2048usize;
-        let bulk_rows = if slot_stride_elems >= 128 * bulk_hidden { 128usize } else { 64usize };
-        if no_dma || slot_stride_elems < (bulk_rows * bulk_hidden).max(dma_min) {
+        let Some((bulk_rows, bulk_hidden)) = (!no_dma).then(|| bulk_bench_shape(slot_stride_elems, dma_min)).flatten() else {
             return Ok(TpBulkMode::DirectPush);
-        }
+        };
         let dma_cand_mode = if dma_bf16 { TpBulkMode::PeerDmaBf16 } else { TpBulkMode::PeerDmaFp8 };
         let direct_cand = Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, TpBulkMode::DirectPush)?;
         let direct_us = Self::bench_endpoints_shape(&direct_cand.1, ctx0, ctx1, k0, k1, bulk_rows, bulk_hidden, 16, 32)

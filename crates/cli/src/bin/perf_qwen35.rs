@@ -26,8 +26,12 @@ fn main() -> Result<()> {
             "models/Qwen3.5-27B-IQ4_XS/Qwen3.5-27B-IQ4_XS.gguf".into()
         }));
         let tp_size = flag_u("--tp", 1).max(1);
+        let devices_spec = flag_s("--devices");
         let ctx = flag_u("--ctx", 4096);
-        let def_chunk = cuda::runtime::default_prefill_chunk(tp_size, cuda::runtime::first_device_total_vram_bytes());
+        let def_chunk = cuda::runtime::default_prefill_chunk(
+            tp_size,
+            cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec.as_deref()),
+        );
         let chunk = flag_u("--chunk", def_chunk);
         let iters = flag_u("--iters", 64);
         let prompt_len = flag_u("--prompt-len", 0);
@@ -35,7 +39,6 @@ fn main() -> Result<()> {
             "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".into()
         });
         let n_draft = if has("--no-draft") { 0 } else { flag_u("--n-draft", 1) };
-        let devices_spec = flag_s("--devices");
         let do_prefix_test = has("--prefix-test");
         let do_niah = has("--niah");
         let ppl_file = flag_s("--ppl");

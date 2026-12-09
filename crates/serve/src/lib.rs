@@ -449,7 +449,7 @@ impl Engine {
                     let is_qwen35 = arch == "qwen35";
                     drop(g);
                     let ctx_usize = ctx as usize;
-                    let vram0 = cuda::runtime::first_device_total_vram_bytes();
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
                         let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };

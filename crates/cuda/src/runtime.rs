@@ -192,6 +192,13 @@ impl Device {
         Ok(self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?.max(0) as usize)
     }
 
+    /// Queries total device memory via `cuDeviceTotalMem_v2` without creating or retaining a CUDA context.
+    pub fn total_mem(&self) -> Result<usize> {
+        let mut bytes = 0usize;
+        check(unsafe { sys::cuDeviceTotalMem_v2(&mut bytes, self.raw) }, "cuDeviceTotalMem_v2")?;
+        Ok(bytes)
+    }
+
     pub fn can_access_peer(&self, peer: &Device) -> Result<bool> {
         if self.raw == peer.raw {
             return Ok(true);
@@ -653,13 +660,15 @@ pub fn default_prefix_slots(total_vram_bytes: usize, ctx_len: usize) -> usize {
     }
 }
 
-/// Query total VRAM in bytes for GPU `0` (returns `0` if no CUDA GPU is available).
-pub fn first_device_total_vram_bytes() -> usize {
-    Device::get(0)
-        .ok()
-        .and_then(|d| Context::primary(&d).ok())
-        .and_then(|c| c.mem_info().ok())
-        .map(|(_, total)| total)
+/// Query minimum total VRAM across the target `TP` device(s) using `cuDeviceTotalMem_v2`
+/// (zero CUDA context creation on excluded GPUs; honors `--devices` / `LUNATIC_DEVICES`).
+pub fn min_device_total_vram_bytes(tp_size: usize, explicit_devices: Option<&str>) -> usize {
+    let Ok(devs) = crate::tp::resolve_tp_devices(tp_size.max(1), explicit_devices) else {
+        return 0;
+    };
+    devs.iter()
+        .filter_map(|d| d.total_mem().ok())
+        .min()
         .unwrap_or(0)
 }
 

@@ -264,7 +264,10 @@ fn main() -> Result<()> {
     if use_cuda {
         #[cfg(feature = "cuda")]
         {
-            let def_ch = cuda::runtime::default_prefill_chunk(tp_size, cuda::runtime::first_device_total_vram_bytes());
+            let def_ch = cuda::runtime::default_prefill_chunk(
+                tp_size,
+                cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec.as_deref()),
+            );
             let chunk = flag_u("--chunk", def_ch);
             return run_cuda(
                 &model_path,

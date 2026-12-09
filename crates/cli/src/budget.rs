@@ -115,13 +115,16 @@ pub fn report_gguf(g: &Gguf, ctx: u32, slots: u32, limit_gib: f64) -> Result<Bud
 }
 
 /// Mirrors `cuda::qwen4::should_auto_vram_ple_tp1` against a per-card GiB VRAM limit.
-pub fn should_auto_vram_ple_tp1_gib(limit_gib: f64, ple_file_bytes: u64, ctx: u32) -> bool {
-    if ple_file_bytes == 0 {
+pub fn should_auto_vram_ple_tp1_gib(limit_gib: f64, trunk_bytes: u64, ple_file_bytes: u64, ctx: u32) -> bool {
+    if limit_gib < 40.0 || ple_file_bytes == 0 {
         return false;
     }
     const GIB: f64 = 1_073_741_824.0;
+    const GIB_U64: u64 = 1u64 << 30;
     let usable_bytes = ((limit_gib - 0.6).max(0.0) * GIB) as u64;
-    let req = (24u64 << 30)
+    let req = trunk_bytes
+        .max(22 * GIB_U64)
+        .saturating_add(2 * GIB_U64)
         .saturating_add(ple_file_bytes)
         .saturating_add((ctx as u64).saturating_mul(24_576));
     usable_bytes >= req
@@ -179,7 +182,9 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
                     let force_gpu = matches!(ple_mode, Some("gpu") | Some("vram") | Some("1"));
                     if tp >= 2 {
                         m.len() / tp as u64
-                    } else if force_gpu || should_auto_vram_ple_tp1_gib(limit_gib, m.len(), ctx) {
+                    } else if force_gpu
+                        || should_auto_vram_ple_tp1_gib(limit_gib, sharded_weights + replicated_weights, m.len(), ctx)
+                    {
                         m.len()
                     } else {
                         0

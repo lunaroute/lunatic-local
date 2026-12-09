@@ -1277,4 +1277,17 @@ fn vram_aware_prefill_chunk_and_prefix_slot_defaults() {
     assert_eq!(default_prefix_slots(48 * GIB, 262_144), 2);
 }
 
+#[test]
+fn device_total_mem_queries_without_context_creation() {
+    use cuda::runtime::{min_device_total_vram_bytes, Device};
+    if cuda::runtime::has_cuda_gpu() {
+        let d0 = Device::get(0).expect("device 0");
+        let tot = d0.total_mem().expect("cuDeviceTotalMem_v2");
+        assert!(tot > 0);
+        assert_eq!(min_device_total_vram_bytes(1, Some("0")), tot);
+    }
+    // Invalid device spec returns 0 safely instead of panicking or touching GPU 0
+    assert_eq!(min_device_total_vram_bytes(1, Some("999")), 0);
+}
+
 

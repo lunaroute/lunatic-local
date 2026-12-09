@@ -485,12 +485,18 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
 fn auto_vram_ple_tp1_policy_fits_48gib_and_protects_24gib_and_512k() {
     use cuda::qwen4::should_auto_vram_ple_tp1;
     const GIB: usize = 1 << 30;
-    let ple_iq4xs = 12_370_000_000u64; // ~11.52 GiB shard-2 PLE
-    assert!(!should_auto_vram_ple_tp1(23 * GIB, ple_iq4xs, 32_768));  // RTX 3090
-    assert!(!should_auto_vram_ple_tp1(31 * GIB, ple_iq4xs, 32_768));  // RTX 5090
-    assert!(should_auto_vram_ple_tp1(47 * GIB, ple_iq4xs, 32_768));   // RTX A6000 @ 32K
-    assert!(should_auto_vram_ple_tp1(47 * GIB, ple_iq4xs, 131_072));  // RTX A6000 @ 128K
-    assert!(!should_auto_vram_ple_tp1(47 * GIB, ple_iq4xs, 524_288)); // RTX A6000 @ 512K -> safe fallback
-    assert!(!should_auto_vram_ple_tp1(47 * GIB, 24 * GIB as u64, 32_768)); // huge Q8 PLE -> safe fallback
+    let trunk_iq4xs = 19_500_000_000u64; // ~18.2 GiB shard-1 trunk
+    let ple_iq4xs = 12_370_000_000u64;   // ~11.52 GiB shard-2 PLE
+    assert!(!should_auto_vram_ple_tp1(24 * GIB, 23 * GIB, trunk_iq4xs, ple_iq4xs, 32_768));  // RTX 3090
+    assert!(!should_auto_vram_ple_tp1(32 * GIB, 31 * GIB, trunk_iq4xs, ple_iq4xs, 32_768));  // RTX 5090
+    // 32 GiB GPU with small PLE (< 7 GiB) MUST still stay false (`total < 40 GiB` contract)
+    assert!(!should_auto_vram_ple_tp1(32 * GIB, 31 * GIB, 18 * GIB as u64, 4 * GIB as u64, 32_768));
+    // 48 GiB A6000 with IQ4_XS fits @ 32K & 128K
+    assert!(should_auto_vram_ple_tp1(48 * GIB, 47 * GIB, trunk_iq4xs, ple_iq4xs, 32_768));
+    assert!(should_auto_vram_ple_tp1(48 * GIB, 47 * GIB, trunk_iq4xs, ple_iq4xs, 131_072));
+    // 48 GiB A6000 @ 512K or with Q8_0 trunk (35 GiB) + Q8_0 PLE (20 GiB) -> safe HostPread fallback (no OOM!)
+    assert!(!should_auto_vram_ple_tp1(48 * GIB, 47 * GIB, trunk_iq4xs, ple_iq4xs, 524_288));
+    assert!(!should_auto_vram_ple_tp1(48 * GIB, 47 * GIB, 35 * GIB as u64, 20 * GIB as u64, 4_096));
+    assert!(!should_auto_vram_ple_tp1(48 * GIB, 47 * GIB, trunk_iq4xs, 24 * GIB as u64, 32_768));
 }
 
