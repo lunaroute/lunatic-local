@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag for dry-run packaging (e.g. v0.4.0)"
+        description: "Version tag for dry-run packaging (e.g. v0.4.1)"
         required: false
-        default: "v0.4.0"
+        default: "v0.4.1"
 
 permissions:
   contents: read
@@ -79,7 +79,7 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             release_tag="${GITHUB_REF_NAME}"
           else
-            release_tag="${INPUT_TAG:-v0.4.0}"
+            release_tag="${INPUT_TAG:-v0.4.1}"
           fi
           CHECK_GLIBC_MAX=2.35 bash scripts/package-linux-release.sh "${release_tag}" "${TARGET_TRIPLE}"
 
@@ -154,7 +154,7 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             release_tag="${GITHUB_REF_NAME}"
           else
-            release_tag="${INPUT_TAG:-v0.4.0}"
+            release_tag="${INPUT_TAG:-v0.4.1}"
           fi
           CHECK_MACOS_MIN=15.0 bash scripts/package-macos-release.sh "${release_tag}" "${TARGET_TRIPLE}"
 
