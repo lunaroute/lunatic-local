@@ -1,0 +1,1258 @@
+//! Canonical `.qsc` sidecar CUDA tensor uploaders, boundary-safe `TP=2` row/col slicers,
+//! and `dp4a` / `IMMA.16816` (`284 TOPS` on RTX 3090) kernel launchers.
+
+use crate::params::{QscLinearArgs, QscMoeArgs, QscQuantXArgs};
+use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
+use crate::weights::{upload_bytes, upload_f32s};
+use anyhow::{bail, ensure, Context as _, Result};
+use half::f16;
+use quant::{dequant_block, segments, Canonical, STREAM_CODES, STREAM_PARAMS};
+use sidecar::{canonical_id, Entry, Sidecar};
+
+pub fn stream_bytes_per_block(c: Canonical) -> (usize, usize) {
+    let mut cpb = 0usize;
+    let mut ppb = 0usize;
+    for &(st, _, len) in segments(c) {
+        if st == STREAM_CODES {
+            cpb += len as usize;
+        } else if st == STREAM_PARAMS {
+            ppb += len as usize;
+        }
+    }
+    (cpb, ppb)
+}
+
+/// Reassemble one on-disk ggml block `[0..block_bytes]` from split `(codes, params)` streams.
+fn rebuild_ggml_block(
+    c: Canonical,
+    codes: &[u8],
+    c_off: usize,
+    params: &[u8],
+    p_off: usize,
+    dst: &mut [u8],
+) {
+    let (mut co, mut po) = (0usize, 0usize);
+    for &(st, start, len) in segments(c) {
+        let len = len as usize;
+        let start = start as usize;
+        if st == STREAM_CODES {
+            dst[start..start + len].copy_from_slice(&codes[c_off + co..c_off + co + len]);
+            co += len;
+        } else {
+            dst[start..start + len].copy_from_slice(&params[p_off + po..p_off + po + len]);
+            po += len;
+        }
+    }
+}
+
+/// Pack a contiguous `f32` row slice (`len % 32 == 0`) into canonical `Canonical::Q8` (`Q8_0`: 32B codes + 2B f16 scale).
+pub fn pack_f32_slice_to_q8(vals: &[f32], out_codes: &mut Vec<u8>, out_params: &mut Vec<u8>) {
+    assert_eq!(vals.len() % 32, 0, "Q8_0 repack slice must be a multiple of 32");
+    for blk in vals.chunks_exact(32) {
+        let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let d_f16 = f16::from_f32(amax / 127.0);
+        let d = d_f16.to_f32();
+        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out_params.extend_from_slice(&d_f16.to_bits().to_le_bytes());
+        for &v in blk {
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            out_codes.push(q as u8);
+        }
+    }
+}
+
+/// Extract a `[row0..row0+n_rows, col0..col0+n_cols]` sub-matrix from a `.qsc` entry on host:
+/// - If `col0 % block_elems == 0 && n_cols % block_elems == 0`, performs an exact zero-requantization byte slice!
+/// - Otherwise (e.g. `TP=2` `K`-split cutting a 256-element `IQ4_XS`/`K-quant` superblock at 128), losslessly
+///   repacks into 32-element `Canonical::Q8` (`Q8_0`) blocks (`n_cols % 32 == 0`).
+pub fn slice_qsc_submatrix_host(
+    sc: &Sidecar,
+    e: &Entry,
+    total_cols: usize,
+    row0: usize,
+    n_rows: usize,
+    col0: usize,
+    n_cols: usize,
+) -> Result<(Canonical, Vec<u8>, Vec<u8>)> {
+    let c = e.canonical;
+    let be = c.block_elems() as usize;
+    ensure!(total_cols % be == 0, "{}: cols {} not divisible by block_elems {}", e.name, total_cols, be);
+    ensure!(col0 + n_cols <= total_cols, "{}: col slice {}+{} > {}", e.name, col0, n_cols, total_cols);
+    ensure!(row0 + n_rows <= e.rows as usize, "{}: row slice {}+{} > {}", e.name, row0, n_rows, e.rows);
+
+    let (cpb, ppb) = stream_bytes_per_block(c);
+    let blocks_per_row = total_cols / be;
+    let src_codes = sc.codes(e);
+    let src_params = sc.params(e);
+
+    if col0 % be == 0 && n_cols % be == 0 {
+        let b0 = col0 / be;
+        let nb = n_cols / be;
+        let row_c_stride = blocks_per_row * cpb;
+        let row_p_stride = blocks_per_row * ppb;
+        let slice_c_len = nb * cpb;
+        let slice_p_len = nb * ppb;
+
+        if b0 == 0 && nb == blocks_per_row {
+            let c_start = row0 * row_c_stride;
+            let p_start = row0 * row_p_stride;
+            return Ok((
+                c,
+                src_codes[c_start..c_start + n_rows * slice_c_len].to_vec(),
+                if ppb > 0 {
+                    src_params[p_start..p_start + n_rows * slice_p_len].to_vec()
+                } else {
+                    Vec::new()
+                },
+            ));
+        }
+
+        let mut dst_c = Vec::with_capacity(n_rows * slice_c_len);
+        let mut dst_p = Vec::with_capacity(n_rows * slice_p_len);
+        for r in row0..(row0 + n_rows) {
+            let cs = r * row_c_stride + b0 * cpb;
+            dst_c.extend_from_slice(&src_codes[cs..cs + slice_c_len]);
+            if ppb > 0 {
+                let ps = r * row_p_stride + b0 * ppb;
+                dst_p.extend_from_slice(&src_params[ps..ps + slice_p_len]);
+            }
+        }
+        return Ok((c, dst_c, dst_p));
+    }
+
+    // Fast exact 32-element sub-block slice for `Canonical::Iq4Xs` -> `Canonical::Iq4Nl` (4.5 bpw, verbatim 16B nibbles, ZERO rounding!)
+    if c == Canonical::Iq4Xs && col0 % 32 == 0 && n_cols % 32 == 0 {
+        let out_blks = n_cols / 32;
+        let mut dst_c = Vec::with_capacity(n_rows * out_blks * 16);
+        let mut dst_p = Vec::with_capacity(n_rows * out_blks * 2);
+        let sb0 = col0 / 32;
+        for r in row0..(row0 + n_rows) {
+            for sb in sb0..(sb0 + out_blks) {
+                let blk = sb / 8;
+                let ib = sb % 8;
+                let blk_idx = r * blocks_per_row + blk;
+                let pp = &src_params[blk_idx * ppb..(blk_idx + 1) * ppb];
+                let cp = &src_codes[blk_idx * cpb + ib * 16..blk_idx * cpb + (ib + 1) * 16];
+                let d = f16::from_bits(u16::from_le_bytes([pp[0], pp[1]])).to_f32();
+                let scales_h = u16::from_le_bytes([pp[2], pp[3]]);
+                let ls = (((pp[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) as u32)
+                    | ((((scales_h >> (2 * ib)) & 3) as u32) << 4);
+                let dl = f16::from_f32(d * (ls as f32 - 32.0));
+                dst_p.extend_from_slice(&dl.to_bits().to_le_bytes());
+                dst_c.extend_from_slice(cp);
+            }
+        }
+        return Ok((Canonical::Iq4Nl, dst_c, dst_p));
+    }
+
+    // General straddled 256-superblock boundary: dequantize affected rows and repack `[col0..col0+n_cols)` to 32-elem Q8_0.
+    ensure!(
+        n_cols % 32 == 0,
+        "{}: unaligned K-shard n_cols {} must be a multiple of 32 for Q8_0 repack",
+        e.name,
+        n_cols
+    );
+    let bb = c.block_bytes() as usize;
+    let out_blks = n_cols / 32;
+    let mut dst_c = Vec::with_capacity(n_rows * out_blks * 32);
+    let mut dst_p = Vec::with_capacity(n_rows * out_blks * 2);
+    let mut raw_blk = vec![0u8; bb];
+    let mut row_f32 = vec![0.0f32; total_cols];
+
+    for r in row0..(row0 + n_rows) {
+        for b in 0..blocks_per_row {
+            let blk_idx = r * blocks_per_row + b;
+            rebuild_ggml_block(c, src_codes, blk_idx * cpb, src_params, blk_idx * ppb, &mut raw_blk);
+            dequant_block(c, &raw_blk, &mut row_f32[b * be..(b + 1) * be]);
+        }
+        pack_f32_slice_to_q8(&row_f32[col0..col0 + n_cols], &mut dst_c, &mut dst_p);
+    }
+    Ok((Canonical::Q8, dst_c, dst_p))
+}
+
+pub struct QscLinear {
+    pub codes: DeviceBuffer,
+    pub params: Option<DeviceBuffer>,
+    pub tensor_scale: Option<DeviceBuffer>,
+    pub canonical: Canonical,
+    pub fmt: i32,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl QscLinear {
+    pub fn from_host_streams(
+        ctx: &Context,
+        canonical: Canonical,
+        codes_bytes: &[u8],
+        params_bytes: &[u8],
+        rows: usize,
+        cols: usize,
+        scalar_scale: Option<f32>,
+    ) -> Result<Self> {
+        let codes = upload_bytes(ctx, codes_bytes)?;
+        let params = if !params_bytes.is_empty() {
+            Some(upload_bytes(ctx, params_bytes)?)
+        } else {
+            None
+        };
+        let tensor_scale = match scalar_scale {
+            Some(s) if (s - 1.0).abs() > 1e-7 => Some(upload_f32s(ctx, &[s])?),
+            _ => None,
+        };
+        Ok(Self {
+            codes,
+            params,
+            tensor_scale,
+            canonical,
+            fmt: canonical_id(canonical) as i32,
+            rows,
+            cols,
+        })
+    }
+
+    pub fn upload_full(
+        ctx: &Context,
+        sc: &Sidecar,
+        name: &str,
+        scalar_scale: Option<f32>,
+        dontneed: bool,
+    ) -> Result<Self> {
+        let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+        let cols = e.dims[0] as usize;
+        let rows = e.rows as usize;
+        let out = Self::from_host_streams(ctx, e.canonical, sc.codes(e), sc.params(e), rows, cols, scalar_scale)?;
+        if dontneed {
+            sc.advise_dontneed(e);
+        }
+        Ok(out)
+    }
+
+    pub fn upload_submatrix(
+        ctx: &Context,
+        sc: &Sidecar,
+        name: &str,
+        row0: usize,
+        n_rows: usize,
+        col0: usize,
+        n_cols: usize,
+        scalar_scale: Option<f32>,
+        dontneed: bool,
+    ) -> Result<Self> {
+        let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+        let total_cols = e.dims[0] as usize;
+        let (canon, c_bytes, p_bytes) =
+            slice_qsc_submatrix_host(sc, e, total_cols, row0, n_rows, col0, n_cols)?;
+        let out = Self::from_host_streams(ctx, canon, &c_bytes, &p_bytes, n_rows, n_cols, scalar_scale)?;
+        if dontneed {
+            sc.advise_dontneed(e);
+        }
+        Ok(out)
+    }
+
+    /// Merge multiple row-sliced `.qsc` tensors of identical `(Canonical, cols)` into one contiguous `QscLinear`
+    /// (e.g. Flint `[Q ; K ; V]` or `[gate ; up]` when their `.scale` scalars match).
+    pub fn upload_merged_rows(
+        ctx: &Context,
+        sc: &Sidecar,
+        parts: &[(&str, usize, usize)], // (tensor_name, row0, n_rows)
+        cols: usize,
+        scalar_scale: Option<f32>,
+        dontneed: bool,
+    ) -> Result<Option<Self>> {
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let first_e = sc.tensor(parts[0].0).with_context(|| format!("missing .qsc tensor {}", parts[0].0))?;
+        let canon = first_e.canonical;
+        for &(name, _, _) in &parts[1..] {
+            let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            if e.canonical != canon || e.dims[0] as usize != cols {
+                return Ok(None);
+            }
+        }
+        let mut all_c = Vec::new();
+        let mut all_p = Vec::new();
+        let mut total_rows = 0usize;
+        for &(name, row0, n_rows) in parts {
+            let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            let (c, cb, pb) = slice_qsc_submatrix_host(sc, e, cols, row0, n_rows, 0, cols)?;
+            if c != canon {
+                return Ok(None);
+            }
+            all_c.extend_from_slice(&cb);
+            all_p.extend_from_slice(&pb);
+            total_rows += n_rows;
+            if dontneed {
+                sc.advise_dontneed(e);
+            }
+        }
+        Ok(Some(Self::from_host_streams(
+            ctx,
+            canon,
+            &all_c,
+            &all_p,
+            total_rows,
+            cols,
+            scalar_scale,
+        )?))
+    }
+
+    /// Merge multiple multi-range row-sliced `.qsc` tensors of identical `(Canonical, cols)` into one contiguous `QscLinear`
+    /// (e.g. Qwen3.5 GDN `[attn_qkv ; attn_gate]` and `[ssm_beta ; ssm_alpha]` with modulo TP=2 head ranges).
+    pub fn upload_merged_row_ranges(
+        ctx: &Context,
+        sc: &Sidecar,
+        parts: &[(&str, &[(usize, usize)])],
+        cols: usize,
+        scalar_scale: Option<f32>,
+        dontneed: bool,
+    ) -> Result<Option<Self>> {
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let first_e = sc.tensor(parts[0].0).with_context(|| format!("missing .qsc tensor {}", parts[0].0))?;
+        let canon = first_e.canonical;
+        for &(name, _) in &parts[1..] {
+            let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            if e.canonical != canon || e.dims[0] as usize != cols {
+                return Ok(None);
+            }
+        }
+        let mut all_c = Vec::new();
+        let mut all_p = Vec::new();
+        let mut total_rows = 0usize;
+        for &(name, ranges) in parts {
+            let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            for &(row0, n_rows) in ranges {
+                let (c, cb, pb) = slice_qsc_submatrix_host(sc, e, cols, row0, n_rows, 0, cols)?;
+                if c != canon {
+                    return Ok(None);
+                }
+                all_c.extend_from_slice(&cb);
+                all_p.extend_from_slice(&pb);
+                total_rows += n_rows;
+            }
+            if dontneed {
+                sc.advise_dontneed(e);
+            }
+        }
+        Ok(Some(Self::from_host_streams(
+            ctx,
+            canon,
+            &all_c,
+            &all_p,
+            total_rows,
+            cols,
+            scalar_scale,
+        )?))
+    }
+
+    /// Concatenate multiple `(row0, n_rows)` slices from a `.qsc` entry (e.g. non-contiguous `TP=2` GDN heads).
+    pub fn upload_row_ranges(
+        ctx: &Context,
+        sc: &Sidecar,
+        name: &str,
+        row_ranges: &[(usize, usize)],
+        col0: usize,
+        n_cols: usize,
+        scalar_scale: Option<f32>,
+        dontneed: bool,
+    ) -> Result<Self> {
+        ensure!(!row_ranges.is_empty(), "{name}: empty row_ranges");
+        let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+        let total_cols = e.dims[0] as usize;
+        let mut canon_opt: Option<Canonical> = None;
+        let mut c_all = Vec::new();
+        let mut p_all = Vec::new();
+        let mut total_rows = 0usize;
+        for &(r0, nr) in row_ranges {
+            if nr == 0 {
+                continue;
+            }
+            let (c_sub, cb, pb) = slice_qsc_submatrix_host(sc, e, total_cols, r0, nr, col0, n_cols)?;
+            if let Some(prev) = canon_opt {
+                ensure!(prev == c_sub, "{name}: mismatched canonical across row ranges ({prev:?} vs {c_sub:?})");
+            } else {
+                canon_opt = Some(c_sub);
+            }
+            c_all.extend_from_slice(&cb);
+            p_all.extend_from_slice(&pb);
+            total_rows += nr;
+        }
+        let canon = canon_opt.unwrap_or(e.canonical);
+        let out = Self::from_host_streams(ctx, canon, &c_all, &p_all, total_rows, n_cols, scalar_scale)?;
+        if dontneed {
+            sc.advise_dontneed(e);
+        }
+        Ok(out)
+    }
+
+    /// Concatenate multiple block-aligned `(col0, n_cols)` `K`-ranges per row from a `.qsc` entry
+    /// (e.g. `TP=2` GDN `ssm_out` slicing `[0..1024) ∪ [2048..3072)` or `[1024..2048) ∪ [3072..4096)`).
+    pub fn upload_col_ranges(
+        ctx: &Context,
+        sc: &Sidecar,
+        name: &str,
+        row0: usize,
+        n_rows: usize,
+        col_ranges: &[(usize, usize)],
+        scalar_scale: Option<f32>,
+        dontneed: bool,
+    ) -> Result<Self> {
+        ensure!(!col_ranges.is_empty(), "{name}: empty col_ranges");
+        if col_ranges.len() == 1 {
+            let (c0, nc) = col_ranges[0];
+            return Self::upload_submatrix(ctx, sc, name, row0, n_rows, c0, nc, scalar_scale, dontneed);
+        }
+        let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+        let total_cols = e.dims[0] as usize;
+        let c = e.canonical;
+        let be = c.block_elems() as usize;
+        ensure!(total_cols % be == 0, "{name}: cols {total_cols} not divisible by {be}");
+        ensure!(row0 + n_rows <= e.rows as usize, "{name}: row slice out of range");
+
+        let total_slice_cols: usize = col_ranges.iter().map(|&(_, nc)| nc).sum();
+        let all_aligned = col_ranges.iter().all(|&(c0, nc)| c0 % be == 0 && nc % be == 0);
+        let (cpb, ppb) = stream_bytes_per_block(c);
+        let blocks_per_row = total_cols / be;
+        let src_c = sc.codes(e);
+        let src_p = sc.params(e);
+
+        let (out_canon, c_bytes, p_bytes) = if all_aligned {
+            let out_bpr = total_slice_cols / be;
+            let mut dst_c = Vec::with_capacity(n_rows * out_bpr * cpb);
+            let mut dst_p = Vec::with_capacity(n_rows * out_bpr * ppb);
+            let row_cs = blocks_per_row * cpb;
+            let row_ps = blocks_per_row * ppb;
+            for r in row0..(row0 + n_rows) {
+                for &(c0, nc) in col_ranges {
+                    let b0 = c0 / be;
+                    let nb = nc / be;
+                    let cs = r * row_cs + b0 * cpb;
+                    dst_c.extend_from_slice(&src_c[cs..cs + nb * cpb]);
+                    if ppb > 0 {
+                        let ps = r * row_ps + b0 * ppb;
+                        dst_p.extend_from_slice(&src_p[ps..ps + nb * ppb]);
+                    }
+                }
+            }
+            (c, dst_c, dst_p)
+        } else {
+            ensure!(total_slice_cols % 32 == 0, "{name}: unaligned col_ranges sum {total_slice_cols} % 32 != 0");
+            let bb = c.block_bytes() as usize;
+            let out_bpr = total_slice_cols / 32;
+            let mut dst_c = Vec::with_capacity(n_rows * out_bpr * 32);
+            let mut dst_p = Vec::with_capacity(n_rows * out_bpr * 2);
+            let mut raw_blk = vec![0u8; bb];
+            let mut row_f32 = vec![0.0f32; total_cols];
+            let mut cat_f32 = Vec::with_capacity(total_slice_cols);
+            for r in row0..(row0 + n_rows) {
+                for b in 0..blocks_per_row {
+                    let blk_idx = r * blocks_per_row + b;
+                    rebuild_ggml_block(c, src_c, blk_idx * cpb, src_p, blk_idx * ppb, &mut raw_blk);
+                    dequant_block(c, &raw_blk, &mut row_f32[b * be..(b + 1) * be]);
+                }
+                cat_f32.clear();
+                for &(c0, nc) in col_ranges {
+                    cat_f32.extend_from_slice(&row_f32[c0..c0 + nc]);
+                }
+                pack_f32_slice_to_q8(&cat_f32, &mut dst_c, &mut dst_p);
+            }
+            (Canonical::Q8, dst_c, dst_p)
+        };
+
+        let out = Self::from_host_streams(ctx, out_canon, &c_bytes, &p_bytes, n_rows, total_slice_cols, scalar_scale)?;
+        if dontneed {
+            sc.advise_dontneed(e);
+        }
+        Ok(out)
+    }
+
+    /// Shared prefill Tensor-Core helper:
+    /// 1. Full-rate `284 TOPS` double-buffered `IMMA.16832.S32.S8` (`128x128x64`, L2-swizzled `[gm, gn, split_k]`)
+    ///    for 32-elem-subblock quantized formats (`IQ4_XS`, `Q4_K`, `Q5_K`, `Q8_0`) — 4x RTX 3090 peak vs BF16-F32!
+    /// 2. Exact FP32-accumulated `HMMA.16816.F32.BF16` (`128x128x64`, L2-swizzled `[gm, gn, split_k]`) for
+    ///    16-elem-subblock / dense formats (`NVFP4`, `Q6_K`, `BF16`, `F16`, `F32`) with zero overflow!
+    #[allow(clippy::too_many_arguments)]
+    fn try_launch_hmma_prefill(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        mode: i32,
+        mut la: QscLinearArgs,
+    ) -> Result<bool> {
+        if m < 32 {
+            return Ok(false);
+        }
+        // 1. Full-rate `284 TOPS` `IMMA.16832.S32.S8` (`128x128x64` double-buffered, exact INT32 acc!)
+        if la.x_is_q8 != 0 {
+            let kimma32 = match self.canonical {
+                Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_128x128"),
+                Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_128x128"),
+                Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_128x128"),
+                Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_128x128"),
+                _ => None,
+            };
+            if let Some(kname) = kimma32 {
+                let gn = (self.rows as u32).div_ceil(128);
+                let gm = (m as u32).div_ceil(128);
+                let max_sk = ((self.cols / 64) / 4).clamp(1, 4) as u32;
+                let split_k = if mode == 1 && gn * gm <= 32 && max_sk > 1 {
+                    (82u32.div_ceil(gn * gm)).min(max_sk)
+                } else {
+                    1
+                };
+                if split_k > 1 {
+                    crate::runtime::memset_zero_async(out_ptr, m * self.rows * 4, stream)?;
+                }
+                la.mode = mode | ((split_k as i32) << 8);
+                unsafe {
+                    kernels.launch(kname, &LaunchConfig::new([gm, gn, split_k], [256, 1, 1], stream), &mut la)?;
+                }
+                return Ok(true);
+            }
+        }
+
+        if x_bf16_ptr == 0 {
+            return Ok(false);
+        }
+        // 2. Exact FP32-acc `HMMA.16816.F32.BF16` (`128x128x64`, L2-swizzled `[gm, gn, split_k]`, zero overflow!)
+        let khmma = match self.canonical {
+            Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_nvfp4_128x128"),
+            Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_iq4xs_128x128"),
+            Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q4k_128x128"),
+            Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q5k_128x128"),
+            Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemm_hmma_bf16_q6k_128x128"),
+            Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_q8_128x128"),
+            Canonical::Bf16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_bf16_128x128"),
+            Canonical::F16 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_f16_128x128"),
+            Canonical::F32 if (self.cols & 63) == 0 => Some("qsc_gemm_hmma_bf16_f32_128x128"),
+            _ => None,
+        };
+        if let Some(kname) = khmma {
+            let gn = (self.rows as u32).div_ceil(128);
+            let gm = (m as u32).div_ceil(128);
+            let max_sk = ((self.cols / 64) / 4).clamp(1, 4) as u32;
+            let split_k = if mode == 1 && gn * gm <= 32 && max_sk > 1 {
+                (82u32.div_ceil(gn * gm)).min(max_sk)
+            } else {
+                1
+            };
+            if split_k > 1 {
+                crate::runtime::memset_zero_async(out_ptr, m * self.rows * 4, stream)?;
+            }
+            la.x = x_bf16_ptr;
+            la.x_q8_ds = 0;
+            la.x_is_q8 = 0;
+            la.mode = mode | ((split_k as i32) << 8);
+            unsafe {
+                kernels.launch(kname, &LaunchConfig::new([gm, gn, split_k], [256, 1, 1], stream), &mut la)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Launch using already-quantized `Q8_1_16` `(x_q8_ptr, x_ds_ptr)` (plus `x_bf16_ptr` for scalar weights),
+    /// eliminating redundant `qsc_quant_x_q8_1_16` launches when multiple projections share one input!
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_prequant(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        mode: i32,
+        softcap: f32,
+        unpadded_n: usize,
+    ) -> Result<()> {
+        if m == 0 || self.rows == 0 {
+            return Ok(());
+        }
+        let is_scalar = matches!(self.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16);
+        let (x_ptr, ds_ptr, x_is_q8) = if is_scalar {
+            if x_bf16_ptr != 0 {
+                (x_bf16_ptr, 0, 0)
+            } else {
+                (x_q8_ptr, x_ds_ptr, 1)
+            }
+        } else {
+            ensure!(self.cols % 16 == 0, "QscLinear cols {} must be divisible by 16", self.cols);
+            (x_q8_ptr, x_ds_ptr, 1)
+        };
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x: x_ptr,
+            x_q8_ds: ds_ptr,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            out: out_ptr,
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode,
+            softcap,
+            unpadded_n: unpadded_n as i32,
+            x_is_q8,
+        };
+        if m <= 8 {
+            if is_scalar && m <= 4 && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
+                let k_sc = match self.canonical {
+                    Canonical::Bf16 => Some("qsc_gemv_bf16_m4"),
+                    Canonical::F32 => Some("qsc_gemv_f32_m4"),
+                    _ => None,
+                };
+                if let Some(kname) = k_sc {
+                    la.x = x_bf16_ptr;
+                    la.x_q8_ds = 0;
+                    la.x_is_q8 = 0;
+                    let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
+            }
+            // 2-row/warp ILP M=1 specialized GEMV (`8` rows/CTA, 2x less x_q8 L1 traffic, 2x GDDR6X MLP!)
+            // Gate on `rows >= 512` (or `>= 256` for long-K `>= 2048`) so tiny matrices keep high CTA count!
+            if m == 1 && !is_scalar && (self.cols & 31) == 0 && (self.rows >= 512 || (self.rows >= 256 && self.cols >= 2048)) {
+                let k2row = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m1"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_m1"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m1"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m1"),
+                    Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m1"),
+                    Canonical::Q8 => Some("qsc_gemv_q8_m1"),
+                    _ => None,
+                };
+                if let Some(kname) = k2row {
+                    let grid = [(self.rows as u32).div_ceil(8), 1, 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
+            }
+            let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 {
+                let nb32 = self.cols / 32;
+                if nb32 <= 8 { 16 } else if nb32 <= 16 { 8 } else { 4 }
+            } else {
+                4
+            };
+            let grid = [(self.rows as u32).div_ceil(rows_per_cta), 1, 1];
+            let kname = if m <= 4 && (self.cols & 31) == 0 {
+                match self.canonical {
+                    Canonical::Q8 => "qsc_gemv_q8_m4",
+                    Canonical::Q4K => "qsc_gemv_q4k_m4",
+                    Canonical::Q5K => "qsc_gemv_q5k_m4",
+                    Canonical::Q6K => "qsc_gemv_q6k_m4",
+                    Canonical::Iq4Xs => "qsc_gemv_iq4xs_m4",
+                    Canonical::Nvfp4 => "qsc_gemv_nvfp4_m4",
+                    _ => "qsc_gemv_dp4a",
+                }
+            } else {
+                "qsc_gemv_dp4a"
+            };
+            unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
+        } else {
+            // Pure `HMMA.16816.F32.BF16` prefill (L2-strip pure BF16 DB HMMA + Split-K for narrow matrices!)
+            if self.try_launch_hmma_prefill(kernels, stream, x_bf16_ptr, out_ptr, m, mode, la)? {
+                return Ok(());
+            }
+            if m >= 64 {
+                let k128 = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma_iq4xs_64x128"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_nvfp4_64x128"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q4k_64x128"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q5k_64x128"),
+                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_q8_64x128"),
+                    _ => None,
+                };
+                if let Some(kname) = k128 {
+                    let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(128), 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+                    };
+                }
+            }
+            let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(32), 1];
+            let kname = match self.canonical {
+                Canonical::Nvfp4 => "qsc_gemm_imma_nvfp4_64x32",
+                _ => "qsc_gemm_imma_64x32",
+            };
+            unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        q8_scratch: (u64, u64), // (d_xq_ptr [M, K], d_xds_ptr [M, K/16] float2)
+        out_ptr: u64,
+        m: usize,
+        mode: i32,
+        softcap: f32,
+        unpadded_n: usize,
+    ) -> Result<()> {
+        if m == 0 || self.rows == 0 {
+            return Ok(());
+        }
+        let is_scalar = matches!(self.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16);
+        let (x_ptr, x_ds_ptr, x_is_q8) = if is_scalar {
+            (x_bf16_ptr, 0, 0)
+        } else {
+            ensure!(self.cols % 16 == 0, "QscLinear cols {} must be divisible by 16", self.cols);
+            let mut qa = QscQuantXArgs {
+                x_bf16: x_bf16_ptr,
+                x_q8: q8_scratch.0,
+                x_ds: q8_scratch.1,
+                rows: m as i32,
+                cols: self.cols as i32,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_quant_x_q8_1_16",
+                    &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], stream),
+                    &mut qa,
+                )?;
+            }
+            (q8_scratch.0, q8_scratch.1, 1)
+        };
+
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x: x_ptr,
+            x_q8_ds: x_ds_ptr,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            out: out_ptr,
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode,
+            softcap,
+            unpadded_n: unpadded_n as i32,
+            x_is_q8,
+        };
+        if m <= 8 {
+            if is_scalar && m <= 4 && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
+                let k_sc = match self.canonical {
+                    Canonical::Bf16 => Some("qsc_gemv_bf16_m4"),
+                    Canonical::F32 => Some("qsc_gemv_f32_m4"),
+                    _ => None,
+                };
+                if let Some(kname) = k_sc {
+                    la.x = x_bf16_ptr;
+                    la.x_q8_ds = 0;
+                    la.x_is_q8 = 0;
+                    let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
+            }
+            if m == 1 && !is_scalar && (self.cols & 31) == 0 && (self.rows >= 512 || (self.rows >= 256 && self.cols >= 2048)) {
+                let k2row = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m1"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_m1"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m1"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m1"),
+                    Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m1"),
+                    Canonical::Q8 => Some("qsc_gemv_q8_m1"),
+                    _ => None,
+                };
+                if let Some(kname) = k2row {
+                    let grid = [(self.rows as u32).div_ceil(8), 1, 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
+            }
+            let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 {
+                let nb32 = self.cols / 32;
+                if nb32 <= 8 { 16 } else if nb32 <= 16 { 8 } else { 4 }
+            } else {
+                4
+            };
+            let grid = [(self.rows as u32).div_ceil(rows_per_cta), 1, 1];
+            let kname = if m <= 4 && (self.cols & 31) == 0 {
+                match self.canonical {
+                    Canonical::Q8 => "qsc_gemv_q8_m4",
+                    Canonical::Q4K => "qsc_gemv_q4k_m4",
+                    Canonical::Q5K => "qsc_gemv_q5k_m4",
+                    Canonical::Q6K => "qsc_gemv_q6k_m4",
+                    Canonical::Iq4Xs => "qsc_gemv_iq4xs_m4",
+                    Canonical::Nvfp4 => "qsc_gemv_nvfp4_m4",
+                    _ => "qsc_gemv_dp4a",
+                }
+            } else {
+                "qsc_gemv_dp4a"
+            };
+            unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
+        } else {
+            if self.try_launch_hmma_prefill(kernels, stream, x_bf16_ptr, out_ptr, m, mode, la)? {
+                return Ok(());
+            }
+            if m >= 64 {
+                let k128 = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma_iq4xs_64x128"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_nvfp4_64x128"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q4k_64x128"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q5k_64x128"),
+                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_q8_64x128"),
+                    _ => None,
+                };
+                if let Some(kname) = k128 {
+                    let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(128), 1];
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
+                    };
+                }
+            }
+            let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(32), 1];
+            let kname = match self.canonical {
+                Canonical::Nvfp4 => "qsc_gemm_imma_nvfp4_64x32",
+                _ => "qsc_gemm_imma_64x32",
+            };
+            unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
+        }
+    }
+}
+
+pub struct QscMoeExperts {
+    pub w13_codes: DeviceBuffer,
+    pub w13_params: Option<DeviceBuffer>,
+    pub w13_exp_scale: Option<DeviceBuffer>,
+    pub w13_canonical: Canonical,
+    pub w13_fmt: i32,
+    pub w2_codes: DeviceBuffer,
+    pub w2_params: Option<DeviceBuffer>,
+    pub w2_exp_scale: Option<DeviceBuffer>,
+    pub w2_canonical: Canonical,
+    pub w2_fmt: i32,
+    pub n_experts: usize,
+    pub inter: usize,
+    pub hidden: usize,
+}
+
+impl QscMoeExperts {
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload(
+        ctx: &Context,
+        sc: &Sidecar,
+        w13_name: &str,
+        w13_scales: Option<&[f32]>,
+        w2_name: &str,
+        w2_scales: Option<&[f32]>,
+        n_experts: usize,
+        full_inter: usize,
+        hidden: usize,
+        tp_rank: usize,
+        tp_size: usize,
+        dontneed: bool,
+    ) -> Result<Self> {
+        ensure!(tp_size == 1 || tp_size == 2, "unsupported tp_size {tp_size}");
+        ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
+        ensure!(full_inter % tp_size == 0, "inter {full_inter} not divisible by tp_size {tp_size}");
+
+        let e13 = sc.tensor(w13_name).with_context(|| format!("missing .qsc tensor {w13_name}"))?;
+        let e2 = sc.tensor(w2_name).with_context(|| format!("missing .qsc tensor {w2_name}"))?;
+        let local_inter = full_inter / tp_size;
+        let inter_off = tp_rank * local_inter;
+
+        let (w13_canon, w13_c, w13_p, w2_canon, w2_c, w2_p) = if tp_size == 1 {
+            (
+                e13.canonical,
+                sc.codes(e13).to_vec(),
+                sc.params(e13).to_vec(),
+                e2.canonical,
+                sc.codes(e2).to_vec(),
+                sc.params(e2).to_vec(),
+            )
+        } else {
+            // 1. `w13` has shape `[hidden, 2 * full_inter, n_experts]` (`rows = 2 * full_inter * n_experts`).
+            //    For each expert `e`, take `gate` rows `[inter_off .. inter_off + local_inter)` and
+            //    `up` rows `[full_inter + inter_off .. full_inter + inter_off + local_inter)`.
+            let be13 = e13.canonical.block_elems() as usize;
+            let (cpb13, ppb13) = stream_bytes_per_block(e13.canonical);
+            let bpr13 = hidden / be13;
+            let rc13 = bpr13 * cpb13;
+            let rp13 = bpr13 * ppb13;
+            let src_c13 = sc.codes(e13);
+            let src_p13 = sc.params(e13);
+            let mut c13 = Vec::with_capacity(n_experts * 2 * local_inter * rc13);
+            let mut p13 = Vec::with_capacity(n_experts * 2 * local_inter * rp13);
+            for exp in 0..n_experts {
+                let exp_row_base = exp * 2 * full_inter;
+                for base_r in [exp_row_base + inter_off, exp_row_base + full_inter + inter_off] {
+                    let cs = base_r * rc13;
+                    c13.extend_from_slice(&src_c13[cs..cs + local_inter * rc13]);
+                    if rp13 > 0 {
+                        let ps = base_r * rp13;
+                        p13.extend_from_slice(&src_p13[ps..ps + local_inter * rp13]);
+                    }
+                }
+            }
+
+            // 2. `w2` has shape `[full_inter, hidden, n_experts]` (`rows = hidden * n_experts`, `cols = full_inter`).
+            //    Slice `K` columns `[inter_off .. inter_off + local_inter)` across all `hidden * n_experts` rows!
+            let (c2_canon, c2, p2) = slice_qsc_submatrix_host(
+                sc,
+                e2,
+                full_inter,
+                0,
+                n_experts * hidden,
+                inter_off,
+                local_inter,
+            )?;
+            (e13.canonical, c13, p13, c2_canon, c2, p2)
+        };
+
+        if dontneed {
+            sc.advise_dontneed(e13);
+            sc.advise_dontneed(e2);
+        }
+
+        if matches!(w13_canon, Canonical::F32 | Canonical::F16 | Canonical::Bf16)
+            || matches!(w2_canon, Canonical::F32 | Canonical::F16 | Canonical::Bf16)
+        {
+            bail!("QscMoeExperts expects quantized expert tensors, got ({w13_canon:?}, {w2_canon:?})");
+        }
+
+        let w13_exp_scale = if let Some(s) = w13_scales {
+            let mut both = Vec::with_capacity(2 * n_experts);
+            both.extend_from_slice(s);
+            both.extend_from_slice(s);
+            Some(upload_f32s(ctx, &both)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            w13_codes: upload_bytes(ctx, &w13_c)?,
+            w13_params: if !w13_p.is_empty() { Some(upload_bytes(ctx, &w13_p)?) } else { None },
+            w13_exp_scale,
+            w13_canonical: w13_canon,
+            w13_fmt: canonical_id(w13_canon) as i32,
+            w2_codes: upload_bytes(ctx, &w2_c)?,
+            w2_params: if !w2_p.is_empty() { Some(upload_bytes(ctx, &w2_p)?) } else { None },
+            w2_exp_scale: w2_scales.map(|s| upload_f32s(ctx, s)).transpose()?,
+            w2_canonical: w2_canon,
+            w2_fmt: canonical_id(w2_canon) as i32,
+            n_experts,
+            inter: local_inter,
+            hidden,
+        })
+    }
+
+    /// Upload separate 3D `ffn_gate_exps.weight` (`[hidden, full_inter, n_experts]`) and
+    /// `ffn_up_exps.weight` (`[hidden, full_inter, n_experts]`) `.qsc` tensors (Qwen4 / Qwen3.5 MoE schema),
+    /// merging each expert's local shard into `[gate_local ; up_local]` so `qsc_moe_w13_act_*` runs unchanged!
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_split_gate_up(
+        ctx: &Context,
+        sc: &Sidecar,
+        gate_name: &str,
+        up_name: &str,
+        gate_scales: Option<&[f32]>,
+        up_scales: Option<&[f32]>,
+        down_name: &str,
+        w2_scales: Option<&[f32]>,
+        n_experts: usize,
+        full_inter: usize,
+        hidden: usize,
+        tp_rank: usize,
+        tp_size: usize,
+        dontneed: bool,
+    ) -> Result<Self> {
+        ensure!(tp_size == 1 || tp_size == 2, "unsupported tp_size {tp_size}");
+        ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
+        ensure!(full_inter % tp_size == 0, "inter {full_inter} not divisible by tp_size {tp_size}");
+
+        let eg = sc.tensor(gate_name).with_context(|| format!("missing .qsc tensor {gate_name}"))?;
+        let eu = sc.tensor(up_name).with_context(|| format!("missing .qsc tensor {up_name}"))?;
+        let e2 = sc.tensor(down_name).with_context(|| format!("missing .qsc tensor {down_name}"))?;
+        ensure!(
+            eg.canonical == eu.canonical,
+            "mismatched gate/up expert canonicals: {gate_name}={:?} vs {up_name}={:?}",
+            eg.canonical,
+            eu.canonical
+        );
+        let w13_canon = eg.canonical;
+        let local_inter = full_inter / tp_size;
+        let inter_off = tp_rank * local_inter;
+
+        let be13 = w13_canon.block_elems() as usize;
+        let (cpb13, ppb13) = stream_bytes_per_block(w13_canon);
+        let bpr13 = hidden / be13;
+        let rc13 = bpr13 * cpb13;
+        let rp13 = bpr13 * ppb13;
+        let gc_src = sc.codes(eg);
+        let gp_src = sc.params(eg);
+        let uc_src = sc.codes(eu);
+        let up_src = sc.params(eu);
+
+        let mut w13_c = Vec::with_capacity(n_experts * 2 * local_inter * rc13);
+        let mut w13_p = Vec::with_capacity(n_experts * 2 * local_inter * rp13);
+        for exp in 0..n_experts {
+            let base_r = exp * full_inter + inter_off;
+            let cs = base_r * rc13;
+            w13_c.extend_from_slice(&gc_src[cs..cs + local_inter * rc13]);
+            w13_c.extend_from_slice(&uc_src[cs..cs + local_inter * rc13]);
+            if rp13 > 0 {
+                let ps = base_r * rp13;
+                w13_p.extend_from_slice(&gp_src[ps..ps + local_inter * rp13]);
+                w13_p.extend_from_slice(&up_src[ps..ps + local_inter * rp13]);
+            }
+        }
+
+        let (w2_canon, w2_c, w2_p) = if tp_size == 1 {
+            (e2.canonical, sc.codes(e2).to_vec(), sc.params(e2).to_vec())
+        } else {
+            slice_qsc_submatrix_host(sc, e2, full_inter, 0, n_experts * hidden, inter_off, local_inter)?
+        };
+
+        if dontneed {
+            sc.advise_dontneed(eg);
+            sc.advise_dontneed(eu);
+            sc.advise_dontneed(e2);
+        }
+
+        if matches!(w13_canon, Canonical::F32 | Canonical::F16 | Canonical::Bf16)
+            || matches!(w2_canon, Canonical::F32 | Canonical::F16 | Canonical::Bf16)
+        {
+            bail!("QscMoeExperts expects quantized expert tensors, got ({w13_canon:?}, {w2_canon:?})");
+        }
+
+        let w13_exp_scale = if gate_scales.is_some() || up_scales.is_some() {
+            let mut both = Vec::with_capacity(2 * n_experts);
+            if let Some(gs) = gate_scales {
+                both.extend_from_slice(gs);
+            } else {
+                both.resize(n_experts, 1.0f32);
+            }
+            if let Some(us) = up_scales {
+                both.extend_from_slice(us);
+            } else {
+                both.resize(2 * n_experts, 1.0f32);
+            }
+            Some(upload_f32s(ctx, &both)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            w13_codes: upload_bytes(ctx, &w13_c)?,
+            w13_params: if !w13_p.is_empty() { Some(upload_bytes(ctx, &w13_p)?) } else { None },
+            w13_exp_scale,
+            w13_canonical: w13_canon,
+            w13_fmt: canonical_id(w13_canon) as i32,
+            w2_codes: upload_bytes(ctx, &w2_c)?,
+            w2_params: if !w2_p.is_empty() { Some(upload_bytes(ctx, &w2_p)?) } else { None },
+            w2_exp_scale: w2_scales.map(|s| upload_f32s(ctx, s)).transpose()?,
+            w2_canonical: w2_canon,
+            w2_fmt: canonical_id(w2_canon) as i32,
+            n_experts,
+            inter: local_inter,
+            hidden,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        dst2src_ptr: u64,
+        expert_offsets_ptr: u64,
+        weights_ptr: u64,
+        mid_q8_ptr: u64,
+        mid_ds_ptr: u64,
+        partials_ptr: u64,
+        tokens: usize,
+        top_k: usize,
+        act_kind: i32,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> Result<()> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let mut qa = QscQuantXArgs {
+            x_bf16: x_bf16_ptr,
+            x_q8: x_q8_ptr,
+            x_ds: x_ds_ptr,
+            rows: tokens as i32,
+            cols: self.hidden as i32,
+        };
+        unsafe {
+            kernels.launch(
+                "qsc_quant_x_q8_1_16",
+                &LaunchConfig::new([tokens as u32, 1, 1], [128, 1, 1], stream),
+                &mut qa,
+            )?;
+        }
+        self.launch_prequant(
+            kernels,
+            stream,
+            x_bf16_ptr,
+            x_q8_ptr,
+            x_ds_ptr,
+            dst2src_ptr,
+            expert_offsets_ptr,
+            weights_ptr,
+            mid_q8_ptr,
+            mid_ds_ptr,
+            partials_ptr,
+            tokens,
+            top_k,
+            act_kind,
+            gate_cap,
+            up_cap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_prequant(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        dst2src_ptr: u64,
+        expert_offsets_ptr: u64,
+        weights_ptr: u64,
+        mid_q8_ptr: u64,
+        mid_ds_ptr: u64,
+        partials_ptr: u64,
+        tokens: usize,
+        top_k: usize,
+        act_kind: i32,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> Result<()> {
+        if tokens == 0 {
+            return Ok(());
+        }
+
+        let total_pairs = tokens * top_k;
+        let mut ma = QscMoeArgs {
+            x_bf16: x_bf16_ptr,
+            x_q8: x_q8_ptr,
+            x_ds: x_ds_ptr,
+            dst2src: dst2src_ptr,
+            expert_offsets: expert_offsets_ptr,
+            weights: weights_ptr,
+            w13_codes: self.w13_codes.ptr(),
+            w13_params: self.w13_params.as_ref().map_or(0, DeviceBuffer::ptr),
+            w13_exp_scale: self.w13_exp_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            w2_codes: self.w2_codes.ptr(),
+            w2_params: self.w2_params.as_ref().map_or(0, DeviceBuffer::ptr),
+            w2_exp_scale: self.w2_exp_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            mid_q8: mid_q8_ptr,
+            mid_ds: mid_ds_ptr,
+            partials: partials_ptr,
+            tokens: tokens as i32,
+            hidden: self.hidden as i32,
+            inter: self.inter as i32,
+            top_k: top_k as i32,
+            n_experts: self.n_experts as i32,
+            w13_fmt: self.w13_fmt,
+            w2_fmt: self.w2_fmt,
+            act_kind,
+            gate_cap,
+            up_cap,
+        };
+
+        let m1_k13 = match self.w13_canonical {
+            Canonical::Nvfp4 => Some("qsc_moe_w13_nvfp4_m1"),
+            Canonical::Iq4Xs => Some("qsc_moe_w13_iq4xs_m1"),
+            Canonical::Q4K => Some("qsc_moe_w13_q4k_m1"),
+            Canonical::Q5K => Some("qsc_moe_w13_q5k_m1"),
+            _ => None,
+        };
+        let m1_k2 = match self.w2_canonical {
+            Canonical::Nvfp4 => Some("qsc_moe_w2_nvfp4_m1"),
+            Canonical::Iq4Xs => Some("qsc_moe_w2_iq4xs_m1"),
+            Canonical::Q4K => Some("qsc_moe_w2_q4k_m1"),
+            Canonical::Q5K => Some("qsc_moe_w2_q5k_m1"),
+            _ => None,
+        };
+        if tokens == 1
+            && m1_k13.is_some()
+            && m1_k2.is_some()
+            && (self.inter & 31) == 0
+            && (self.hidden & 31) == 0
+        {
+            let nb32_w2 = self.inter / 32;
+            let w2_rows_per_cta: u32 = if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
+            let g13 = [top_k as u32, (self.inter as u32) / 16, 1];
+            let g2 = [top_k as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
+            unsafe {
+                kernels.launch(m1_k13.unwrap(), &LaunchConfig::new(g13, [256, 1, 1], stream), &mut ma)?;
+                kernels.launch(m1_k2.unwrap(), &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;
+            }
+        } else if total_pairs <= 128 {
+            let nb32_w2 = self.inter / 32;
+            let w2_rows_per_cta: u32 = if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
+            let g13 = [total_pairs as u32, (self.inter as u32).div_ceil(32), 1];
+            let g2 = [total_pairs as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
+            let k13 = match self.w13_canonical {
+                Canonical::Iq4Xs => "qsc_moe_w13_iq4xs_dp4a",
+                Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_dp4a",
+                Canonical::Q5K => "qsc_moe_w13_q5k_dp4a",
+                _ => "qsc_moe_w13_act_dp4a",
+            };
+            let k2 = match self.w2_canonical {
+                Canonical::Q4K => "qsc_moe_w2_q4k_dp4a",
+                Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_dp4a",
+                Canonical::Q5K => "qsc_moe_w2_q5k_dp4a",
+                _ => "qsc_moe_w2_dp4a",
+            };
+            unsafe {
+                kernels.launch(k13, &LaunchConfig::new(g13, [256, 1, 1], stream), &mut ma)?;
+                kernels.launch(k2, &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;
+            }
+        } else {
+            let grid_batches = total_pairs.clamp(32, 256) as u32;
+            let g13 = [grid_batches, (self.inter as u32).div_ceil(32), 1];
+            let g2 = [grid_batches, (self.hidden as u32).div_ceil(64), 1];
+            let use_hmma = x_bf16_ptr != 0;
+            let k13 = match self.w13_canonical {
+                Canonical::Iq4Xs if (self.hidden & 255) == 0 => "qsc_moe_w13_iq4xs_imma32",
+                Canonical::Q4K if (self.hidden & 255) == 0 => "qsc_moe_w13_q4k_imma32",
+                Canonical::Q5K if (self.hidden & 255) == 0 => "qsc_moe_w13_q5k_imma32",
+                Canonical::Nvfp4 if use_hmma && (self.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_hmma",
+                Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
+                _ => "qsc_moe_w13_act_imma",
+            };
+            let k2 = match self.w2_canonical {
+                Canonical::Iq4Xs if (self.inter & 255) == 0 => "qsc_moe_w2_iq4xs_imma32",
+                Canonical::Q4K if (self.inter & 255) == 0 => "qsc_moe_w2_q4k_imma32",
+                Canonical::Q5K if (self.inter & 255) == 0 => "qsc_moe_w2_q5k_imma32",
+                Canonical::Nvfp4 if use_hmma && (self.inter & 63) == 0 => "qsc_moe_w2_nvfp4_hmma",
+                Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
+                _ => "qsc_moe_w2_imma",
+            };
+            unsafe {
+                kernels.launch(k13, &LaunchConfig::new(g13, [128, 1, 1], stream), &mut ma)?;
+                kernels.launch(k2, &LaunchConfig::new(g2, [128, 1, 1], stream), &mut ma)?;
+            }
+        }
+        Ok(())
+    }
+}

@@ -19,14 +19,15 @@ concurrency:
 
 jobs:
   linux-x86_64:
-    name: Build & Test (Linux x86_64 — Vulkan + CUDA sm_120a)
+    name: Build & Test (Linux x86_64 — Vulkan + CUDA sm_120a + sm_86)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     container:
       image: nvidia/cuda:13.1.2-devel-ubuntu22.04
     env:
       CARGO_TERM_COLOR: always
-      CUDA_SM: sm_120a
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CUDA_ARCHS: sm_120a,sm_86
       SHADERC_DEB_URL: https://packages.lunarg.com/vulkan/1.4.313/pool/main/s/shaderc/shaderc_2025.2~rc1-1lunarg22.04-1_amd64.deb
       SHADERC_DEB_SHA256: 53a024e2939e13e86caa49930450f38fdfbc528e129d8ecffc142d7e5ff27d5c
     steps:
@@ -57,9 +58,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace unit & ELF kernel verification tests
-        run: cargo test --workspace --locked --features vulkan,cuda
+        run: |
+          cargo test --workspace --locked --features vulkan,cuda
+          rm -rf target/debug
 
-      - name: Build unified release binaries (Vulkan + CUDA sm_120a)
+      - name: Build unified release binaries (Vulkan + CUDA sm_120a + sm_86)
         run: cargo build --release --locked --features vulkan,cuda --bins
 
       - name: Verify portable Linux binary packaging (dlopen-only & GLIBC <= 2.35)

@@ -116,7 +116,8 @@ pub struct MtpShortlist {
 impl MtpShortlist {
     #[allow(clippy::too_many_arguments)]
     pub fn build(
-        ckpt_dir: &Path,
+        ckpt_dir: Option<&Path>,
+        gguf_tokens: Option<&[String]>,
         ctx: &Context,
         stream: &Stream,
         kernels: &Kernels,
@@ -135,8 +136,8 @@ impl MtpShortlist {
         let static_cnt = SHORTLIST_STATIC.min(n_valid);
         let ext_path = std::env::var_os("INK_SHORTLIST_FILE")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| ckpt_dir.join("shortlist.bin"));
-        let mut static_ids: Vec<u32> = if let Ok(raw) = std::fs::read(&ext_path) {
+            .or_else(|| ckpt_dir.map(|d| d.join("shortlist.bin")));
+        let mut static_ids: Vec<u32> = if let Some(raw) = ext_path.as_ref().and_then(|p| std::fs::read(p).ok()) {
             let mut seen = vec![false; vocab_size];
             let mut ids = Vec::with_capacity(static_cnt);
             for ch in raw.chunks_exact(4) {
@@ -154,7 +155,16 @@ impl MtpShortlist {
             let mut is_ascii_bpe = vec![false; n_valid];
             let mut pinned_tok = vec![false; n_valid];
             if !crate::runner::env_flag("INK_OLD_SHORTLIST") {
-                if let Ok(raw) = std::fs::read_to_string(ckpt_dir.join("tokenizer.json")) {
+                if let Some(toks) = gguf_tokens {
+                    for (id, tok) in toks.iter().enumerate().take(n_valid) {
+                        if tok.chars().count() <= 1 {
+                            pinned_tok[id] = true;
+                        }
+                        is_ascii_bpe[id] = tok.chars().all(|c| {
+                            matches!(c as u32, 0x21..=0x7E | 0x0109 | 0x010A | 0x0120)
+                        });
+                    }
+                } else if let Some(raw) = ckpt_dir.and_then(|d| std::fs::read_to_string(d.join("tokenizer.json")).ok()) {
                     if let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) {
                         if let Some(vocab) = root.get("model").and_then(|m| m.get("vocab")).and_then(|v| v.as_object()) {
                             for (tok, val) in vocab {
@@ -583,7 +593,8 @@ impl MtpCuda {
                 (&fold_weight, unembed_w_quant)
             {
                 Some(MtpShortlist::build(
-                    ckpt_dir,
+                    Some(ckpt_dir),
+                    None,
                     ctx,
                     stream,
                     kernels,
@@ -671,6 +682,311 @@ impl MtpCuda {
             rnn_proj_b,
             fold_weight,
             fold_row_l2,
+            fold_bias,
+            shortlist,
+            scratch,
+            fused_markov_rnn,
+            cs_prune,
+        }))
+    }
+
+    /// Load a `dflash` (`dspark-*.gguf`) speculative drafter directly into `MtpCuda`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_dspark_gguf(
+        g_target: &gguf::Gguf,
+        g_dspark: &gguf::Gguf,
+        ctx: &Context,
+        stream: &Stream,
+        kernels: &Kernels,
+        full_cfg: &Inkling2Config,
+        unembed_w_quant: &LinearWeight,
+        max_rows: usize,
+        fp8_mtp: bool,
+    ) -> Result<Option<Self>> {
+        use anyhow::Context as _;
+        use quant::{dequant_row, Canonical};
+
+        let Some(m) = &full_cfg.mtp else {
+            return Ok(None);
+        };
+        let h = m.hidden_size;
+        let qd = m.num_attention_heads * m.head_dim;
+        let kvd = m.num_key_value_heads * m.head_dim;
+        let n_taps = m.target_layer_ids.len();
+        let vocab_size = full_cfg.text.vocab_size;
+        let r = m.markov_rank;
+
+        fn dft_f32(g: &gguf::Gguf, name: &str) -> Result<Vec<f32>> {
+            let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing DSpark tensor {name}"))?;
+            let ne: usize = t.dims.iter().product::<u64>() as usize;
+            let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped ggml type")?;
+            let mut out = vec![0.0f32; ne];
+            dequant_row(canon, g.tensor_bytes(name)?, &mut out);
+            Ok(out)
+        }
+
+        fn f32_to_bf16(vals: &[f32]) -> Vec<u8> {
+            let mut b = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                b.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+            }
+            b
+        }
+
+        fn upload_dft_bf16_1d(ctx: &Context, g: &gguf::Gguf, name: &str, len: usize) -> Result<DeviceBuffer> {
+            let v = dft_f32(g, name)?;
+            let slice = &v[..len.min(v.len())];
+            let b = alloc_buf(ctx, slice.len() * 2)?;
+            b.write(0, &f32_to_bf16(slice))?;
+            Ok(b)
+        }
+
+        fn dft_2d_bf16_padded(g: &gguf::Gguf, name: &str, pad_rows: usize, cols: usize) -> Result<Vec<u8>> {
+            let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing DSpark tensor {name}"))?;
+            let src_cols = t.dims[0] as usize;
+            let src_rows = t.dims.get(1).copied().unwrap_or(1) as usize;
+            if src_cols != cols || src_rows > pad_rows {
+                anyhow::bail!("DSpark {name}: dims [{src_cols}, {src_rows}] != [{cols}, <={pad_rows}]");
+            }
+            let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped ggml type")?;
+            let be = canon.block_elems() as usize;
+            let bb = canon.block_bytes() as usize;
+            let row_bytes = (cols / be) * bb;
+            let raw = g.tensor_bytes(name)?;
+            let mut out = vec![0u8; pad_rows * cols * 2];
+            let mut frow = vec![0.0f32; cols];
+            for r_i in 0..src_rows {
+                dequant_row(canon, &raw[r_i * row_bytes..(r_i + 1) * row_bytes], &mut frow);
+                let dst = &mut out[r_i * cols * 2..(r_i + 1) * cols * 2];
+                for (c, &v) in frow.iter().enumerate() {
+                    let b = bf16::from_f32(v).to_bits().to_le_bytes();
+                    dst[c * 2] = b[0];
+                    dst[c * 2 + 1] = b[1];
+                }
+            }
+            Ok(out)
+        }
+
+        // `blk.{0..n_layer}.ctx_mix.weight` + `markov_ctx_mix.weight` are already post-softmax in GGUF!
+        let mut fuse_f32 = Vec::with_capacity((m.num_hidden_layers + 1) * n_taps);
+        for l in 0..m.num_hidden_layers {
+            fuse_f32.extend_from_slice(&dft_f32(g_dspark, &format!("blk.{l}.ctx_mix.weight"))?[..n_taps]);
+        }
+        if g_dspark.tensors.iter().any(|t| t.name == "markov_ctx_mix.weight") {
+            fuse_f32.extend_from_slice(&dft_f32(g_dspark, "markov_ctx_mix.weight")?[..n_taps]);
+        } else {
+            fuse_f32.extend(std::iter::repeat_n(0.0f32, n_taps));
+        }
+        let fuse_alpha_bytes = f32_to_bf16(&fuse_f32);
+        let fuse_alpha = alloc_buf(ctx, fuse_alpha_bytes.len())?;
+        fuse_alpha.write(0, &fuse_alpha_bytes)?;
+
+        let mask_embed = upload_dft_bf16_1d(ctx, g_dspark, "mask_embd.weight", h)?;
+        let norm = upload_dft_bf16_1d(ctx, g_dspark, "output_norm.weight", h)?;
+
+        let mut layers = Vec::with_capacity(m.num_hidden_layers);
+        for l in 0..m.num_hidden_layers {
+            let mut qkv = dft_2d_bf16_padded(g_dspark, &format!("blk.{l}.attn_q.weight"), qd, h)?;
+            qkv.extend_from_slice(&dft_2d_bf16_padded(g_dspark, &format!("blk.{l}.attn_k.weight"), kvd, h)?);
+            qkv.extend_from_slice(&dft_2d_bf16_padded(g_dspark, &format!("blk.{l}.attn_v.weight"), kvd, h)?);
+            let qkv_bf16 = alloc_buf(ctx, qkv.len())?;
+            qkv_bf16.write(0, &qkv)?;
+
+            let mut kv_ctx = dft_2d_bf16_padded(g_dspark, &format!("blk.{l}.attn_k_ctx.weight"), kvd, h)?;
+            kv_ctx.extend_from_slice(&dft_2d_bf16_padded(g_dspark, &format!("blk.{l}.attn_v_ctx.weight"), kvd, h)?);
+            let kv_ctx_bf16 = alloc_buf(ctx, kv_ctx.len())?;
+            kv_ctx_bf16.write(0, &kv_ctx)?;
+
+            let o_bytes = dft_2d_bf16_padded(g_dspark, &format!("blk.{l}.attn_output.weight"), h, qd)?;
+            let o_bf16 = alloc_buf(ctx, o_bytes.len())?;
+            o_bf16.write(0, &o_bytes)?;
+
+            let mut gu = dft_2d_bf16_padded(g_dspark, &format!("blk.{l}.ffn_gate.weight"), m.intermediate_size, h)?;
+            gu.extend_from_slice(&dft_2d_bf16_padded(g_dspark, &format!("blk.{l}.ffn_up.weight"), m.intermediate_size, h)?);
+            let gu_bf16 = alloc_buf(ctx, gu.len())?;
+            gu_bf16.write(0, &gu)?;
+
+            let dn_bytes = dft_2d_bf16_padded(g_dspark, &format!("blk.{l}.ffn_down.weight"), h, m.intermediate_size)?;
+            let down_bf16 = alloc_buf(ctx, dn_bytes.len())?;
+            down_bf16.write(0, &dn_bytes)?;
+
+            layers.push(MtpDevLayer {
+                dflare_norm: upload_dft_bf16_1d(ctx, g_dspark, &format!("blk.{l}.ctx_norm.weight"), h)?,
+                in_norm: upload_dft_bf16_1d(ctx, g_dspark, &format!("blk.{l}.attn_norm.weight"), h)?,
+                post_norm: upload_dft_bf16_1d(ctx, g_dspark, &format!("blk.{l}.ffn_norm.weight"), h)?,
+                qkv_proj: LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, qkv_bf16, qd + 2 * kvd, h, fp8_mtp)?,
+                kv_proj_ctx: LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, kv_ctx_bf16, 2 * kvd, h, fp8_mtp)?,
+                o_proj: LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, o_bf16, h, qd, fp8_mtp)?,
+                q_norm: upload_dft_bf16_1d(ctx, g_dspark, &format!("blk.{l}.attn_q_norm.weight"), m.head_dim)?,
+                k_norm: upload_dft_bf16_1d(ctx, g_dspark, &format!("blk.{l}.attn_k_norm.weight"), m.head_dim)?,
+                k_norm_ctx: upload_dft_bf16_1d(ctx, g_dspark, &format!("blk.{l}.attn_k_ctx_norm.weight"), m.head_dim)?,
+                gate_up_proj: LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, gu_bf16, 2 * m.intermediate_size, h, fp8_mtp)?,
+                down_proj: LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, down_bf16, h, m.intermediate_size, fp8_mtp)?,
+                is_local: m.local_layer_ids.contains(&l),
+            });
+        }
+
+        let head_dflare_norm = if g_dspark.tensors.iter().any(|t| t.name == "markov_ctx_norm.weight") {
+            upload_dft_bf16_1d(ctx, g_dspark, "markov_ctx_norm.weight", h)?
+        } else {
+            let ones = vec![1.0f32; h];
+            let b = alloc_buf(ctx, h * 2)?;
+            b.write(0, &f32_to_bf16(&ones))?;
+            b
+        };
+        let mw1_bytes = dft_2d_bf16_padded(g_dspark, "markov_w1.weight", vocab_size, r)?;
+        let markov_w1 = alloc_buf(ctx, mw1_bytes.len())?;
+        markov_w1.write(0, &mw1_bytes)?;
+
+        let rnn_full_bytes = dft_2d_bf16_padded(g_dspark, "joint_proj.weight", 3 * r, 2 * r + 2 * h)?;
+        let use_factored_rnn = fp8_mtp
+            && r == 256
+            && (h & 127) == 0
+            && !crate::runner::env_flag("INK_UNFUSED_RNN")
+            && !crate::runner::env_flag("INK_NO_FACTORED_RNN");
+        let (rnn_proj_w, rnn_rec_w, rnn_h_proj, rnn_f_proj) = if use_factored_rnn {
+            let full_cols = 2 * r + 2 * h;
+            let rec_cols = 2 * r;
+            let mut rec_bytes = Vec::with_capacity(3 * r * rec_cols * 2);
+            let mut h_bytes = Vec::with_capacity(3 * r * h * 2);
+            let mut f_bytes = Vec::with_capacity(3 * r * h * 2);
+            for row in 0..(3 * r) {
+                let r_off = row * full_cols * 2;
+                let h_off = r_off + rec_cols * 2;
+                let f_off = h_off + h * 2;
+                rec_bytes.extend_from_slice(&rnn_full_bytes[r_off..h_off]);
+                h_bytes.extend_from_slice(&rnn_full_bytes[h_off..f_off]);
+                f_bytes.extend_from_slice(&rnn_full_bytes[f_off..f_off + h * 2]);
+            }
+            let d_rec = alloc_buf(ctx, rec_bytes.len())?;
+            d_rec.write(0, &rec_bytes)?;
+            let d_h_bf16 = alloc_buf(ctx, h_bytes.len())?;
+            d_h_bf16.write(0, &h_bytes)?;
+            let d_f_bf16 = alloc_buf(ctx, f_bytes.len())?;
+            d_f_bf16.write(0, &f_bytes)?;
+            let h_fp8 = LinearWeight::quantize_from_bf16(ctx, stream, kernels, d_h_bf16, 3 * r, h)?;
+            let f_fp8 = LinearWeight::quantize_from_bf16(ctx, stream, kernels, d_f_bf16, 3 * r, h)?;
+            (alloc_buf(ctx, 16)?, Some(d_rec), Some(h_fp8), Some(f_fp8))
+        } else {
+            let d_full = alloc_buf(ctx, rnn_full_bytes.len())?;
+            d_full.write(0, &rnn_full_bytes)?;
+            (d_full, None, None, None)
+        };
+        let rnn_proj_b = upload_dft_bf16_1d(ctx, g_dspark, "joint_proj.bias", 3 * r)?;
+
+        // `markov_w2.weight` (`[vocab_unpadded, r]`) & `markov_w2.bias` (`[vocab_unpadded]`) are already pre-folded in GGUF!
+        let fw_bytes = dft_2d_bf16_padded(g_dspark, "markov_w2.weight", vocab_size, r)?;
+        let fold_weight_bf16 = alloc_buf(ctx, fw_bytes.len())?;
+        fold_weight_bf16.write(0, &fw_bytes)?;
+        drop(fw_bytes);
+
+        let mut fb_f32 = dft_f32(g_dspark, "markov_w2.bias")?;
+        fb_f32.resize(vocab_size, 0.0);
+        let fb_bytes = f32_to_bf16(&fb_f32);
+        let fold_bias = alloc_buf(ctx, fb_bytes.len())?;
+        fold_bias.write(0, &fb_bytes)?;
+
+        let use_shortlist = fp8_mtp
+            && vocab_size > 65_536
+            && r == 256
+            && unembed_w_quant.fp8_ptrs().is_some()
+            && !crate::runner::env_flag("INK_FULL_MTP");
+        let fold_weight = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, fold_weight_bf16, vocab_size, r, fp8_mtp)?;
+        let gguf_tokens = g_target.meta.get_str_array("tokenizer.ggml.tokens");
+        let shortlist = if use_shortlist {
+            if let (LinearWeight::Fp8 { codes: fc, scales: fs }, LinearWeight::Fp8 { codes: uc, scales: us }) =
+                (&fold_weight, unembed_w_quant)
+            {
+                Some(MtpShortlist::build(
+                    None,
+                    gguf_tokens.as_deref(),
+                    ctx,
+                    stream,
+                    kernels,
+                    &mw1_bytes,
+                    uc.ptr(),
+                    us,
+                    fc,
+                    fs,
+                    &fold_bias,
+                    vocab_size,
+                    full_cfg.text.unpadded_vocab_size,
+                    h,
+                    r,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let bs = m.block_size;
+        let gamma = bs - 1;
+        let active_vocab = if shortlist.is_some() { SHORTLIST_CAP } else { vocab_size };
+        let fold_parts = active_vocab.div_ceil(128).max(1);
+        let ctx_rows_cap = max_rows.max(bs).max(crate::runner::MAX_SPEC_WIDTH);
+        let max_mtp_k = h.max(qd).max(m.intermediate_size);
+        let d_temp = alloc_buf(ctx, 16)?;
+        d_temp.zero()?;
+        let d_rng = alloc_buf(ctx, 16)?;
+        d_rng.zero()?;
+        let d_base_max_idx = alloc_buf(ctx, bs.max(16) * 4)?;
+        d_base_max_idx.zero()?;
+
+        let d_xq = alloc_buf(ctx, (ctx_rows_cap * max_mtp_k).max(4 * 16 * 4608 * 4 + 4096))?;
+        d_xq.zero()?;
+        let scratch = MtpScratch {
+            d_ctx_mix: alloc_buf(ctx, ctx_rows_cap * h * 2)?,
+            d_ctx_kv: alloc_buf(ctx, ctx_rows_cap * (2 * kvd) * 2)?,
+            d_blk_hidden: alloc_buf(ctx, bs * h * 2)?,
+            d_blk_norm: alloc_buf(ctx, bs * h * 2)?,
+            d_blk_qkv: alloc_buf(ctx, bs * (qd + 2 * kvd) * 2)?,
+            d_blk_q: alloc_buf(ctx, bs * qd * 2)?,
+            d_blk_k: alloc_buf(ctx, bs * kvd * 2)?,
+            d_blk_v: alloc_buf(ctx, bs * kvd * 2)?,
+            d_blk_attn: alloc_buf(ctx, bs * qd * 2)?,
+            d_blk_proj: alloc_buf(ctx, bs * h * 2)?,
+            d_blk_gate_up: alloc_buf(ctx, bs * (2 * m.intermediate_size) * 2)?,
+            d_blk_act: alloc_buf(ctx, bs * m.intermediate_size * 2)?,
+            d_final_norm: alloc_buf(ctx, bs * h * 2)?,
+            d_gqa_splitk: alloc_buf(ctx, bs * m.num_attention_heads * 32 * 130 * 4)?,
+            d_rnn_state: alloc_buf(ctx, r * 2)?,
+            d_rnn_state_next: alloc_buf(ctx, r * 2)?,
+            d_rnn_in: alloc_buf(ctx, (2 * r + 2 * h) * 2)?,
+            d_rnn_proj: alloc_buf(ctx, 3 * r * 2)?,
+            d_rnn_ctx: alloc_buf(ctx, bs * 3 * r * 4)?,
+            d_latent: alloc_buf(ctx, r * 2)?,
+            d_base_logits: alloc_buf(ctx, gamma * active_vocab * 4)?,
+            d_base_max_idx,
+            d_fold_pvals: alloc_buf(ctx, 2 * fold_parts.max(64) * 4)?,
+            d_fold_pidxs: alloc_buf(ctx, fold_parts.max(64) * 4)?,
+            d_xq,
+            d_xs: alloc_buf(ctx, ctx_rows_cap * (max_mtp_k / 16).max(4) * 8)?,
+            d_temp,
+            d_rng,
+        };
+
+        let fused_markov_rnn = !crate::runner::env_flag("INK_UNFUSED_RNN");
+        let cs_prune = crate::runner::env_flag("INK_CS_PRUNE");
+        Ok(Some(Self {
+            cfg: m.clone(),
+            vocab_size,
+            unpadded_vocab: full_cfg.text.unpadded_vocab_size,
+            softcap: full_cfg.text.final_logit_softcapping,
+            fuse_alpha,
+            mask_embed,
+            norm,
+            layers,
+            head_dflare_norm,
+            markov_w1,
+            rnn_proj_w,
+            rnn_rec_w,
+            rnn_h_proj,
+            rnn_f_proj,
+            rnn_proj_b,
+            fold_weight,
+            fold_row_l2: None,
             fold_bias,
             shortlist,
             scratch,

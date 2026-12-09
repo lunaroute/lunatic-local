@@ -648,7 +648,8 @@ struct Ink2Fp8TcGemmArgs {
 };
 static_assert(sizeof(Ink2Fp8TcGemmArgs) == 64, "Ink2Fp8TcGemmArgs layout");
 
-// SM120 hardware `QMMA.SF.16832` (`m16n8k32` E4M3 × E4M3 + UE8M0 1X scales) with portable fallback.
+// SM120 hardware `QMMA.SF.16832` (`m16n8k32` E4M3 × E4M3 + UE8M0 1X scales),
+// SM80/SM86 Ampere `2 x HMMA.16816.F16` Tensor-Core acceleration, and portable fallback.
 LF_DEV void ink2_mma_mxfp8_m16n8k32(
     float (&d)[4],
     const uint32_t (&ra)[4],
@@ -667,6 +668,46 @@ LF_DEV void ink2_mma_mxfp8_m16n8k32(
           "r"(rb[0]), "r"(rb[1]),
           "r"(sfa), "r"(sfb)
     );
+#elif LF_ARCH >= 800
+    int lane = threadIdx.x & 31;
+    int t0 = lane & 3;
+    int g = lane >> 2;
+    int sh = (t0 & 1) * 16;
+    int src_lo = (g << 2) | (t0 >> 1);
+    int src_hi = (g << 2) | (2 + (t0 >> 1));
+
+    uint32_t sfa_m0 = __shfl_sync(0xffffffffu, sfa, g << 2) & 0xFFu;
+    uint32_t sfa_m1 = __shfl_sync(0xffffffffu, sfa, (g << 2) | 1) & 0xFFu;
+    uint32_t sfb_n0 = __shfl_sync(0xffffffffu, sfb, (2 * t0) << 2) & 0xFFu;
+    uint32_t sfb_n1 = __shfl_sync(0xffffffffu, sfb, (2 * t0 + 1) << 2) & 0xFFu;
+
+    float raw[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int v2 = 0; v2 < 2; ++v2) {
+        uint32_t a_r0 = v2 == 0 ? ra[0] : ra[2];
+        uint32_t a_r1 = v2 == 0 ? ra[1] : ra[3];
+        uint32_t b_c0 = v2 == 0 ? rb[0] : rb[1];
+
+        uint32_t ha0 = lf_e4m3x2_to_f16x2_u32((uint16_t)(__shfl_sync(0xffffffffu, a_r0, src_lo) >> sh));
+        uint32_t ha1 = lf_e4m3x2_to_f16x2_u32((uint16_t)(__shfl_sync(0xffffffffu, a_r1, src_lo) >> sh));
+        uint32_t ha2 = lf_e4m3x2_to_f16x2_u32((uint16_t)(__shfl_sync(0xffffffffu, a_r0, src_hi) >> sh));
+        uint32_t ha3 = lf_e4m3x2_to_f16x2_u32((uint16_t)(__shfl_sync(0xffffffffu, a_r1, src_hi) >> sh));
+        uint32_t hb0 = lf_e4m3x2_to_f16x2_u32((uint16_t)(__shfl_sync(0xffffffffu, b_c0, src_lo) >> sh));
+        uint32_t hb1 = lf_e4m3x2_to_f16x2_u32((uint16_t)(__shfl_sync(0xffffffffu, b_c0, src_hi) >> sh));
+
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(raw[0]), "+f"(raw[1]), "+f"(raw[2]), "+f"(raw[3])
+            : "r"(ha0), "r"(ha1), "r"(ha2), "r"(ha3), "r"(hb0), "r"(hb1));
+    }
+
+    float sa0 = lf_e8m0_value((uint8_t)sfa_m0);
+    float sa1 = lf_e8m0_value((uint8_t)sfa_m1);
+    float sb0 = (sfb_n0 == 0u) ? 0.f : lf_e8m0_value((uint8_t)sfb_n0);
+    float sb1 = (sfb_n1 == 0u) ? 0.f : lf_e8m0_value((uint8_t)sfb_n1);
+    d[0] += (raw[0] * sa0) * sb0;
+    d[1] += (raw[1] * sa0) * sb1;
+    d[2] += (raw[2] * sa1) * sb0;
+    d[3] += (raw[3] * sa1) * sb1;
 #else
     int lane = threadIdx.x & 31;
     int t0 = lane & 3;
@@ -830,6 +871,10 @@ LF_DEV void ink2_cp_async16_evict(void* smem, const void* g, uint64_t policy) {
 LF_DEV void ink2_prefetch_l2_bulk(const void* g, uint32_t bytes) {
 #if LF_ARCH >= 900
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(g), "r"(bytes) : "memory");
+#elif LF_ARCH >= 800
+    for (uint32_t off = 0; off < bytes; off += 128u) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"((const char*)g + off));
+    }
 #else
     (void)g;
     (void)bytes;

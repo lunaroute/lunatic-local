@@ -2,18 +2,7 @@
 #include "inkling2_common.cuh"
 
 LF_DEV uint32_t ink2_e4m3x2_to_f16x2_early(uint16_t packed_e4m3x2) {
-#if LF_ARCH >= 890
-    uint32_t out;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(packed_e4m3x2));
-    return out;
-#else
-    __half h0 = lf_e4m3_to_f16((uint8_t)(packed_e4m3x2 & 0xFFu));
-    __half h1 = lf_e4m3_to_f16((uint8_t)(packed_e4m3x2 >> 8));
-    __half2 h2 = __halves2half2(h0, h1);
-    uint32_t out;
-    memcpy(&out, &h2, sizeof(out));
-    return out;
-#endif
+    return lf_e4m3x2_to_f16x2_u32(packed_e4m3x2);
 }
 
 LF_DEV uint2 ink2_mtp_load_fp8x4_to_bf16(const void* base, int64_t elem_off) {
@@ -1744,16 +1733,7 @@ LF_KERNEL(ink2_mtp_verify_stochastic_fast, Ink2VocabRedArgs) {
 // =========================================================================
 
 LF_DEV uint32_t ink2_e4m3x2_to_f16x2(uint16_t pair) {
-#if LF_ARCH >= 890
-    uint32_t r;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(pair));
-    return r;
-#else
-    __half2 h2 = __floats2half2_rn(
-        lf_e4m3_to_f32_soft((uint8_t)(pair & 0xffu)),
-        lf_e4m3_to_f32_soft((uint8_t)(pair >> 8)));
-    return *(const uint32_t*)&h2;
-#endif
+    return lf_e4m3x2_to_f16x2_u32(pair);
 }
 
 LF_DEV void ink2_mma_f16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -2413,21 +2393,7 @@ LF_KERNEL(ink2_w8a16_splitk_reduce, Ink2W8A16GemmArgs) {
 
 // Lossless branch-free conversion of 2 packed E4M3 codes into packed `bf16x2` (`HMMA.16816.BF16`).
 LF_DEV uint32_t ink2_e4m3x2_to_bf16x2(uint16_t pair) {
-#if LF_ARCH >= 890
-    uint32_t h2 = ink2_e4m3x2_to_f16x2(pair);
-    uint32_t s = h2 & 0x80008000u;
-    uint32_t m = h2 & 0x7fff7fffu;
-    uint32_t nz = ((m + 0x7fff7fffu) & 0x80008000u) >> 15;
-    return s | ((m >> 3) + (nz * 0x3800u));
-#else
-    bf16_t b0 = lf_tobf(lf_e4m3_to_f32_soft((uint8_t)(pair & 0xffu)));
-    bf16_t b1 = lf_tobf(lf_e4m3_to_f32_soft((uint8_t)(pair >> 8)));
-    uint32_t out;
-    bf16_t* dst = (bf16_t*)&out;
-    dst[0] = b0;
-    dst[1] = b1;
-    return out;
-#endif
+    return lf_e4m3x2_to_bf16x2_u32(pair);
 }
 
 // 4x4 in-warp butterfly transpose across `t = lane & 3` turning one coalesced 16B `uint4` row load
@@ -3135,9 +3101,14 @@ LF_DEV uint32_t ink2_e8m0_bf16x2(uint32_t e8) {
 }
 
 LF_DEV uint32_t ink2_bf16x2_mul_u32(uint32_t a, uint32_t b) {
-#if LF_ARCH >= 800
+#if LF_ARCH >= 900
     uint32_t d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    return d;
+#elif LF_ARCH >= 800
+    uint32_t d;
+    const uint32_t z = 0u;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(z));
     return d;
 #else
     const bf16_t* pa = (const bf16_t*)&a;
@@ -4006,6 +3977,51 @@ LF_KERNEL(ink2_fp8_tc_gemm_128x128, Ink2Fp8TcGemmArgs) {
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             int k_off = ks * 32;
+#if LF_ARCH >= 800 && LF_ARCH < 1200
+            uint32_t ha[2][4];
+            float sa0[2], sa1[2];
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                int nr = wn * 32 + ni * 16;
+                ha[ni][0] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + g][k_off + 2 * t0]);
+                ha[ni][1] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + 8 + g][k_off + 2 * t0]);
+                ha[ni][2] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + g][k_off + 8 + 2 * t0]);
+                ha[ni][3] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + 8 + g][k_off + 8 + 2 * t0]);
+                sa0[ni] = is_mxfp8_w ? lf_e8m0_value(s_ws[cur][nr + g][ks]) : 1.f;
+                sa1[ni] = is_mxfp8_w ? lf_e8m0_value(s_ws[cur][nr + 8 + g][ks]) : 1.f;
+            }
+            uint32_t ha_hi[2][4];
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                int nr = wn * 32 + ni * 16;
+                ha_hi[ni][0] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + g][k_off + 16 + 2 * t0]);
+                ha_hi[ni][1] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + 8 + g][k_off + 16 + 2 * t0]);
+                ha_hi[ni][2] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + g][k_off + 24 + 2 * t0]);
+                ha_hi[ni][3] = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_w[cur][nr + 8 + g][k_off + 24 + 2 * t0]);
+            }
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                int mr = wm * 64 + mi * 8;
+                uint32_t hb0 = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_x[cur][mr + g][k_off + 2 * t0]);
+                uint32_t hb1 = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_x[cur][mr + g][k_off + 8 + 2 * t0]);
+                uint32_t hb2 = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_x[cur][mr + g][k_off + 16 + 2 * t0]);
+                uint32_t hb3 = lf_e4m3x2_to_f16x2_u32(*(const uint16_t*)&s_x[cur][mr + g][k_off + 24 + 2 * t0]);
+                uint8_t sfb_u0 = s_xs[cur][mr + 2 * t0][ks];
+                uint8_t sfb_u1 = s_xs[cur][mr + 2 * t0 + 1][ks];
+                float sb0 = (sfb_u0 == 0u) ? 0.f : lf_e8m0_value(sfb_u0);
+                float sb1 = (sfb_u1 == 0u) ? 0.f : lf_e8m0_value(sfb_u1);
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    float raw[4] = {0.f, 0.f, 0.f, 0.f};
+                    ink2_mma_f16_m16n8k16(raw, ha[ni], hb0, hb1);
+                    ink2_mma_f16_m16n8k16(raw, ha_hi[ni], hb2, hb3);
+                    acc[ni][mi][0] += (raw[0] * sa0[ni]) * sb0;
+                    acc[ni][mi][1] += (raw[1] * sa0[ni]) * sb1;
+                    acc[ni][mi][2] += (raw[2] * sa1[ni]) * sb0;
+                    acc[ni][mi][3] += (raw[3] * sa1[ni]) * sb1;
+                }
+            }
+#else
             uint32_t ra[2][4];
             uint32_t sfa[2];
 #pragma unroll
@@ -4030,6 +4046,7 @@ LF_KERNEL(ink2_fp8_tc_gemm_128x128, Ink2Fp8TcGemmArgs) {
                     ink2_mma_mxfp8_m16n8k32(acc[ni][mi], ra[ni], rb, sfa[ni], sfb);
                 }
             }
+#endif
         }
         __syncthreads();
     }

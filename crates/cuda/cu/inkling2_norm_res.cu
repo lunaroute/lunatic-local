@@ -1946,7 +1946,12 @@ LF_KERNEL(ink2_ctrl_apply_gates_rmsnorm, Ink2CtrlBatchArgs) {
 // - Overlaps `dest_sources[0 .. m - 2]` BEFORE `lf_pdl_wait()` (`up to 90%` of work hidden behind prior MoE/Wo!).
 // - When `a.num_bank_sources == 0`, skips bank `AttnRes` completely (using pass-precomputed `ink2_loop_bank_msgs_pass`!);
 //   and when `a._pad == 1`, packs `dest_norms` at stride `h` instead of `2 * h`!
-extern "C" __global__ __launch_bounds__(288, 2) void ink2_attn_res_dual_2304(const __grid_constant__ Ink2AttnResDualNormCatArgs a) {
+#if LF_ARCH >= 900
+#define INK2_DUAL2304_LB __launch_bounds__(288, 2)
+#else
+#define INK2_DUAL2304_LB __launch_bounds__(288, 1)
+#endif
+extern "C" __global__ INK2_DUAL2304_LB void ink2_attn_res_dual_2304(const __grid_constant__ Ink2AttnResDualNormCatArgs a) {
     const int tok = (int)blockIdx.x;
     if (tok >= a.tokens ||
         a.num_dest_sources < 1 || a.num_dest_sources > 10 ||
@@ -2717,16 +2722,10 @@ LF_DEV float ink2_dot8_e4m3_bf16(uint2 w8_e4m3, uint4 x8_bf16) {
     float acc = 0.f;
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
-#if LF_ARCH >= 890
-        uint32_t h2;
-        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(wp[p]));
+        uint32_t h2 = lf_e4m3x2_to_f16x2_u32(wp[p]);
         const __half* hp = (const __half*)&h2;
         acc = fmaf(__half2float(hp[0]), lf_bf(xb[2 * p]), acc);
         acc = fmaf(__half2float(hp[1]), lf_bf(xb[2 * p + 1]), acc);
-#else
-        acc = fmaf(lf_e4m3_to_f32((uint8_t)(wp[p] & 0xffu)), lf_bf(xb[2 * p]), acc);
-        acc = fmaf(lf_e4m3_to_f32((uint8_t)(wp[p] >> 8)), lf_bf(xb[2 * p + 1]), acc);
-#endif
     }
     return acc;
 }
@@ -2861,13 +2860,11 @@ LF_KERNEL(ink2_ctrl_cluster8_fp8, Ink2CtrlClusterFp8Args) {
         uint32_t gu = __ldg(((const uint32_t*)(gw_base + (int64_t)c * 64)) + sub);
         uint32_t fu = __ldg(((const uint32_t*)(fw_base + (int64_t)c * 64)) + sub);
         float gp0, gp1, gp2, gp3, fp0, fp1, fp2, fp3;
-#if LF_ARCH >= 890
         {
-            uint32_t gh0, gh1, fh0, fh1;
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(gh0) : "h"((uint16_t)(gu & 0xffffu)));
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(gh1) : "h"((uint16_t)(gu >> 16)));
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(fh0) : "h"((uint16_t)(fu & 0xffffu)));
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(fh1) : "h"((uint16_t)(fu >> 16)));
+            uint32_t gh0 = lf_e4m3x2_to_f16x2_u32((uint16_t)(gu & 0xffffu));
+            uint32_t gh1 = lf_e4m3x2_to_f16x2_u32((uint16_t)(gu >> 16));
+            uint32_t fh0 = lf_e4m3x2_to_f16x2_u32((uint16_t)(fu & 0xffffu));
+            uint32_t fh1 = lf_e4m3x2_to_f16x2_u32((uint16_t)(fu >> 16));
             const __half* g0p = (const __half*)&gh0;
             const __half* g1p = (const __half*)&gh1;
             const __half* f0p = (const __half*)&fh0;
@@ -2877,12 +2874,6 @@ LF_KERNEL(ink2_ctrl_cluster8_fp8, Ink2CtrlClusterFp8Args) {
             fp0 = __half2float(f0p[0]); fp1 = __half2float(f0p[1]);
             fp2 = __half2float(f1p[0]); fp3 = __half2float(f1p[1]);
         }
-#else
-        gp0 = lf_e4m3_to_f32((uint8_t)(gu & 0xffu)); gp1 = lf_e4m3_to_f32((uint8_t)((gu >> 8) & 0xffu));
-        gp2 = lf_e4m3_to_f32((uint8_t)((gu >> 16) & 0xffu)); gp3 = lf_e4m3_to_f32((uint8_t)(gu >> 24));
-        fp0 = lf_e4m3_to_f32((uint8_t)(fu & 0xffu)); fp1 = lf_e4m3_to_f32((uint8_t)((fu >> 8) & 0xffu));
-        fp2 = lf_e4m3_to_f32((uint8_t)((fu >> 16) & 0xffu)); fp3 = lf_e4m3_to_f32((uint8_t)(fu >> 24));
-#endif
         float g_sc = (sub == 0) ? __ldg(gs_base + c) : 0.f;
         float f_sc = (sub == 0) ? __ldg(fs_base + c) : 0.f;
 
@@ -3029,22 +3020,14 @@ LF_KERNEL(ink2_ctrl_fused_fp8_nocluster, Ink2CtrlClusterFp8Args) {
 
 // Paced side-stream L2 bulk prefetcher (`grid = [8, 1, 1], block = [32, 1, 1]`) for SM90+:
 __device__ __forceinline__ void ink2_unpack_e4m3x4(uint32_t u, float& f0, float& f1, float& f2, float& f3) {
-#if LF_ARCH >= 890
-    uint32_t h0, h1;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"((uint16_t)(u & 0xffffu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"((uint16_t)(u >> 16)));
+    uint32_t h0 = lf_e4m3x2_to_f16x2_u32((uint16_t)(u & 0xffffu));
+    uint32_t h1 = lf_e4m3x2_to_f16x2_u32((uint16_t)(u >> 16));
     const __half* p0 = (const __half*)&h0;
     const __half* p1 = (const __half*)&h1;
     f0 = __half2float(p0[0]);
     f1 = __half2float(p0[1]);
     f2 = __half2float(p1[0]);
     f3 = __half2float(p1[1]);
-#else
-    f0 = lf_e4m3_to_f32((uint8_t)(u & 0xffu));
-    f1 = lf_e4m3_to_f32((uint8_t)((u >> 8) & 0xffu));
-    f2 = lf_e4m3_to_f32((uint8_t)((u >> 16) & 0xffu));
-    f3 = lf_e4m3_to_f32((uint8_t)(u >> 24));
-#endif
 }
 
 // Cluster-free parallel-token FP8 MessageGate down-projection (`grid = [tokens, ceil(rank/8), n_mods], block = [256, 1, 1]`).

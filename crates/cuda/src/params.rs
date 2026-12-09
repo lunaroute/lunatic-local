@@ -839,6 +839,21 @@ impl_kargs!(
     Ink2LoopBankPassArgs,
     Ink2CtrlClusterFp8Args,
     Ink2PrefetchL2Args,
+    QscLinearArgs,
+    QscQuantXArgs,
+    QscMoeArgs,
+    Tp2StepArgs,
+    Tp2AllReduceArgs,
+    Tp2VocabRedArgs,
+    Q4HcArgs,
+    Q4QscPleArgs,
+    Q4GdnArgs,
+    Q4QsaArgs,
+    Q4MoeArgs,
+    Q4ArgmaxArgs,
+    FlintElemArgs,
+    FlintAttnArgs,
+    FlintMoeArgs,
     Q4EmbedHcArgs,
     Q4HcNormArgs,
     Q4HcMixArgs,
@@ -982,6 +997,145 @@ pub struct Ink2PrefetchL2Args {
 }
 const _: () = assert!(std::mem::size_of::<Ink2PrefetchL2Args>() == 48);
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscLinearArgs {
+    pub codes: DPtr,
+    pub params: DPtr,
+    pub x: DPtr,
+    pub x_q8_ds: DPtr,
+    pub tensor_sc: DPtr,
+    pub out: DPtr,
+    pub m: i32,
+    pub n: i32,
+    pub k: i32,
+    pub fmt: i32,
+    pub mode: i32,
+    pub softcap: f32,
+    pub unpadded_n: i32,
+    pub x_is_q8: i32,
+}
+const _: () = assert!(std::mem::size_of::<QscLinearArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscQuantXArgs {
+    pub x_bf16: DPtr,
+    pub x_q8: DPtr,
+    pub x_ds: DPtr,
+    pub rows: i32,
+    pub cols: i32,
+}
+const _: () = assert!(std::mem::size_of::<QscQuantXArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscMoeArgs {
+    pub x_bf16: DPtr,
+    pub x_q8: DPtr,
+    pub x_ds: DPtr,
+    pub dst2src: DPtr,
+    pub expert_offsets: DPtr,
+    pub weights: DPtr,
+    pub w13_codes: DPtr,
+    pub w13_params: DPtr,
+    pub w13_exp_scale: DPtr,
+    pub w2_codes: DPtr,
+    pub w2_params: DPtr,
+    pub w2_exp_scale: DPtr,
+    pub mid_q8: DPtr,
+    pub mid_ds: DPtr,
+    pub partials: DPtr,
+    pub tokens: i32,
+    pub hidden: i32,
+    pub inter: i32,
+    pub top_k: i32,
+    pub n_experts: i32,
+    pub w13_fmt: i32,
+    pub w2_fmt: i32,
+    pub act_kind: i32,
+    pub gate_cap: f32,
+    pub up_cap: f32,
+}
+const _: () = assert!(std::mem::size_of::<QscMoeArgs>() == 160);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tp2StepArgs {
+    pub state: DPtr,
+}
+const _: () = assert!(std::mem::size_of::<Tp2StepArgs>() == 8);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tp2AllReduceArgs {
+    pub state: DPtr,
+    pub local_in: DPtr,
+    pub residual_in: DPtr,
+    pub norm_w: DPtr,
+    pub remote_inbox_base: DPtr,
+    pub local_inbox_base: DPtr,
+    pub remote_flags: DPtr,
+    pub local_flags: DPtr,
+    pub sum_out: DPtr,
+    pub norm_out: DPtr,
+    pub q8_out: DPtr,
+    pub q8_ds_out: DPtr,
+    pub rows: i32,
+    pub hidden: i32,
+    pub slot_stride_elems: i32,
+    pub sync_idx: i32,
+    pub syncs_per_step: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Tp2AllReduceArgs>() == 120);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tp2VocabRedArgs {
+    pub state: DPtr,
+    pub local_logits: DPtr,
+    pub draft_toks: DPtr,
+    pub remote_pkt_base: DPtr,
+    pub local_pkt_base: DPtr,
+    pub remote_flags: DPtr,
+    pub local_flags: DPtr,
+    pub out_toks: DPtr,
+    pub rows: i32,
+    pub local_vocab: i32,
+    pub vocab_offset: i32,
+    pub unpadded_vocab: i32,
+    pub sync_idx: i32,
+    pub syncs_per_step: i32,
+    pub spec_margin: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Tp2VocabRedArgs>() == 96);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4HcArgs {
+    pub tokens: DPtr,
+    pub embed_w: DPtr,
+    pub res_hc: DPtr,
+    pub sub_in: DPtr,
+    pub norm_w: DPtr,
+    pub inject_w: DPtr,
+    pub out_f32: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub m: i32,
+    pub n_embd: i32,
+    pub hc: i32,
+    pub low_rank: i32,
+    pub stride: i32,
+    pub flags: i32,
+    pub eps: f32,
+    pub inv_hc: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4HcArgs>() == 112);
+
 // ===================== Qwen4 (`sm_120a`) Kernel Argument Structs =====================
 
 #[repr(C)]
@@ -1037,6 +1191,226 @@ pub struct Q4HcMixArgs {
     pub tap_col_off: i32,
 }
 const _: () = assert!(std::mem::size_of::<Q4HcMixArgs>() == 120);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4QscPleArgs {
+    pub row_indices: DPtr,
+    pub ple_codes: DPtr,
+    pub ple_params: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub ple_key: DPtr,
+    pub ple_val: DPtr,
+    pub res_hc: DPtr,
+    pub norms_cat: DPtr,
+    pub conv_w: DPtr,
+    pub conv_state: DPtr,
+    pub gated: DPtr,
+    pub normed: DPtr,
+    pub frame: DPtr,
+    pub m: i32,
+    pub n_embd: i32,
+    pub hc: i32,
+    pub local_heads: i32,
+    pub head_dim: i32,
+    pub row_offset: i32,
+    pub fmt_and_flags: i32,
+    pub _pad: i32,
+    pub scale: f32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4QscPleArgs>() == 160);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4GdnArgs {
+    pub qkvz: DPtr,
+    pub ba: DPtr,
+    pub conv_w: DPtr,
+    pub conv_state: DPtr,
+    pub ssm_dt: DPtr,
+    pub ssm_a: DPtr,
+    pub ssm_norm: DPtr,
+    pub qkv_silu: DPtr,
+    pub gb: DPtr,
+    pub gdn_state: DPtr,
+    pub delta_out: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub frame: DPtr,
+    pub m: i32,
+    pub gdn_idx: i32,
+    pub n_gdn: i32,
+    pub n_k_heads: i32,
+    pub n_v_heads: i32,
+    pub d_state: i32,
+    pub flags: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4GdnArgs>() == 152);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4QsaArgs {
+    pub q_gate: DPtr,
+    pub k_in: DPtr,
+    pub v_in: DPtr,
+    pub qk_norms: DPtr,
+    pub q_out: DPtr,
+    pub gate_out: DPtr,
+    pub kv_cache: DPtr,
+    pub idx_q: DPtr,
+    pub idx_k_in: DPtr,
+    pub idx_norms: DPtr,
+    pub idx_raw: DPtr,
+    pub idx_pool: DPtr,
+    pub idx_scores: DPtr,
+    pub idx_sel: DPtr,
+    pub part_o: DPtr,
+    pub part_ml: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub frame: DPtr,
+    pub m: i32,
+    pub layer: i32,
+    pub ctx: i32,
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub hd: i32,
+    pub n_rot: i32,
+    pub idx_n_head: i32,
+    pub idx_hd: i32,
+    pub top_blk: i32,
+    pub split_k_and_flags: i32,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub kq_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4QsaArgs>() == 216);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4MoeArgs {
+    pub router_logits: DPtr,
+    pub out_ids: DPtr,
+    pub out_weights: DPtr,
+    pub expert_offsets: DPtr,
+    pub dst2src: DPtr,
+    pub sh_gate: DPtr,
+    pub sh_up: DPtr,
+    pub sh_bf16: DPtr,
+    pub sh_q8: DPtr,
+    pub sh_ds: DPtr,
+    pub exp_partials: DPtr,
+    pub sh_down: DPtr,
+    pub cur_f32: DPtr,
+    pub shexp_gate_w: DPtr,
+    pub inject_w: DPtr,
+    pub res_hc_or_bf16: DPtr,
+    pub m: i32,
+    pub n_embd: i32,
+    pub n_experts: i32,
+    pub top_k: i32,
+    pub sh_inter: i32,
+    pub hc: i32,
+    pub write_bf16_partial: i32,
+    pub route_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<Q4MoeArgs>() == 160);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4ArgmaxArgs {
+    pub logits: DPtr,
+    pub part_vals: DPtr,
+    pub part_idxs: DPtr,
+    pub out_toks: DPtr,
+    pub m: i32,
+    pub vocab: i32,
+    pub num_parts: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Q4ArgmaxArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlintElemArgs {
+    pub tokens: DPtr,
+    pub embed_w: DPtr,
+    pub h: DPtr,
+    pub sub_in: DPtr,
+    pub norm_w: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub m: i32,
+    pub dim: i32,
+    pub flags: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<FlintElemArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlintAttnArgs {
+    pub q: DPtr,
+    pub k_in: DPtr,
+    pub v_in: DPtr,
+    pub qk_norms: DPtr,
+    pub sinks: DPtr,
+    pub kv_cache: DPtr,
+    pub part_o: DPtr,
+    pub part_ml: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub frame: DPtr,
+    pub m: i32,
+    pub layer_slot: i32,
+    pub kv_len: i32,
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub n_swa: i32,
+    pub split_k_and_flags: i32,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub kq_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<FlintAttnArgs>() == 136);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlintMoeArgs {
+    pub router_logits: DPtr,
+    pub out_ids: DPtr,
+    pub out_weights: DPtr,
+    pub expert_offsets: DPtr,
+    pub dst2src: DPtr,
+    pub gate_in: DPtr,
+    pub up_in: DPtr,
+    pub sw_bf16: DPtr,
+    pub sw_q8: DPtr,
+    pub sw_ds: DPtr,
+    pub exp_partials: DPtr,
+    pub sh_down: DPtr,
+    pub h_or_bf16: DPtr,
+    pub next_norm_w: DPtr,
+    pub next_bf16: DPtr,
+    pub next_q8: DPtr,
+    pub next_ds: DPtr,
+    pub m: i32,
+    pub dim: i32,
+    pub n_experts: i32,
+    pub top_k: i32,
+    pub gating_and_flags: i32,
+    pub route_scale: f32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<FlintMoeArgs>() == 168);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

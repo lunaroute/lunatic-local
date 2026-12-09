@@ -6,7 +6,7 @@ pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
 }
 
-pub const BOOL_FLAGS: &[&str] = &["--no-draft", "--no-mmproj", "--bf16", "--kv-bf16", "--kv-fp8"];
+pub const BOOL_FLAGS: &[&str] = &["--no-draft", "--no-mmproj", "--bf16", "--kv-bf16", "--kv-fp8", "--ple-gpu", "--ple-cpu"];
 
 /// Extract positional arguments while honoring boolean flags (which do not consume the next arg).
 pub fn parse_positional<'a>(args: &'a [String], bool_flags: &[&str]) -> Vec<&'a str> {
