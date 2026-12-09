@@ -5,12 +5,15 @@ use gguf::Gguf;
 use half::f16;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
 use std::path::Path;
 use std::thread;
 
 // per sub-block (32 weights, 16 qs bytes): dl = d*(ls-32); dot with acts
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn subblock_dot(qs: &[u8], acts: &[i8]) -> __m256i {
+fn subblock_dot_i32(qs: &[u8], acts: &[i8]) -> i32 {
     // exact s8 x s16 dot, AVX2: vpshufb LUT for the nibbles (lo -> w[j],
     // hi -> w[j+16], matching the raw GGUF value order), widen, pmaddwd
     unsafe {
@@ -29,13 +32,40 @@ fn subblock_dot(qs: &[u8], acts: &[i8]) -> __m256i {
             _mm256_cvtepi8_epi16(whi),
             _mm256_cvtepi8_epi16(a1),
         );
-        _mm256_add_epi32(dlo, dhi)
+        let v = _mm256_add_epi32(dlo, dhi);
+        let d = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        _mm_cvtsi128_si32(d)
+            .wrapping_add(_mm_extract_epi32(d, 1))
+            .wrapping_add(_mm_extract_epi32(d, 2))
+            .wrapping_add(_mm_extract_epi32(d, 3))
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn subblock_dot_i32_neon(qs: &[u8], acts: &[i8]) -> i32 {
+    let mask4 = vdupq_n_u8(0x0F);
+    let klut = vld1q_s8(K_LUT.as_ptr());
+    let q = vld1q_u8(qs.as_ptr());
+    let wlo = vqtbl1q_s8(klut, vandq_u8(q, mask4));
+    let whi = vqtbl1q_s8(klut, vshrq_n_u8::<4>(q));
+    let a0 = vld1q_s8(acts.as_ptr());
+    let a1 = vld1q_s8(acts.as_ptr().add(16));
+    let s0 = vdotq_s32(vdupq_n_s32(0), wlo, a0);
+    let s1 = vdotq_s32(s0, whi, a1);
+    vaddvq_s32(s1)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn subblock_dot_i32(qs: &[u8], acts: &[i8]) -> i32 {
+    unsafe { subblock_dot_i32_neon(qs, acts) }
 }
 
 const K_LUT: [i8; 16] = quant::ggml_tables::KVALUES_IQ4NL;
 
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,dotprod"))]
 unsafe fn main_body() -> anyhow::Result<()> {
     let model = Path::new("models/Qwen3.8-27B-UD-IQ4_XS.gguf");
     let sc_path = model.with_extension("qsc");
@@ -101,16 +131,7 @@ unsafe fn main_body() -> anyhow::Result<()> {
                                     let dot = subblock_scalar(&qs[ib * 16..ib * 16 + 16], &q8[b * be + ib * 32..b * be + ib * 32 + 32]);
                                     acc_f += dl * sa[b * 8 + ib] * dot as f32;
                                 } else {
-                                    // integer dot accumulated per sub-block (the
-                                    // float scale differs per sub-block, so the
-                                    // hsum must happen here — keep the 4-extract
-                                    // form but only once per sub-block)
-                                    let v = subblock_dot(&qs[ib * 16..ib * 16 + 16], &q8[b * be + ib * 32..b * be + ib * 32 + 32]);
-                                    let d = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-                                    let dot = _mm_cvtsi128_si32(d)
-                                        .wrapping_add(_mm_extract_epi32(d, 1))
-                                        .wrapping_add(_mm_extract_epi32(d, 2))
-                                        .wrapping_add(_mm_extract_epi32(d, 3));
+                                    let dot = subblock_dot_i32(&qs[ib * 16..ib * 16 + 16], &q8[b * be + ib * 32..b * be + ib * 32 + 32]);
                                     acc_f += dl * sa[b * 8 + ib] * dot as f32;
                                 }
                             }

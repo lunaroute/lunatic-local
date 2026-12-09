@@ -1,0 +1,849 @@
+use anyhow::{bail, Result};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
+
+#[repr(C)]
+struct LmtlDevice {
+    _priv: [u8; 0],
+}
+#[repr(C)]
+struct LmtlBuf {
+    _priv: [u8; 0],
+}
+#[repr(C)]
+struct LmtlPipeline {
+    _priv: [u8; 0],
+}
+#[repr(C)]
+struct LmtlRecorded {
+    _priv: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LmtlDeviceInfo {
+    name: [c_char; 128],
+    apple_family: u32,
+    has_metal4: u32,
+    has_nax: u32,
+    has_bfloat: u32,
+    max_threads_per_tg: u32,
+    max_tg_mem_bytes: u32,
+    recommended_ws: u64,
+    total_ram: u64,
+    max_buf_len: u64,
+    page_size: u64,
+}
+
+const LMTL_OP_DISPATCH: u32 = 0;
+const LMTL_OP_COPY: u32 = 1;
+const LMTL_OP_FILL: u32 = 2;
+
+#[repr(C)]
+struct LmtlOp {
+    kind: u32,
+    barrier_before: u32,
+    pipe: *mut LmtlPipeline,
+    bufs: *const *mut LmtlBuf,
+    n_bufs: u32,
+    push_ptr: *const u8,
+    push_len: u32,
+    push_slot: u32,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    lx: u32,
+    src: *mut LmtlBuf,
+    src_off: u64,
+    dst: *mut LmtlBuf,
+    dst_off: u64,
+    size: u64,
+    fill_val: u32,
+}
+
+extern "C" {
+    fn lmtl_device_create(err_out: *mut c_char, err_cap: usize) -> *mut LmtlDevice;
+    fn lmtl_device_destroy(dev: *mut LmtlDevice);
+    fn lmtl_device_get_info(dev: *mut LmtlDevice, out_info: *mut LmtlDeviceInfo);
+
+    fn lmtl_buf_alloc(dev: *mut LmtlDevice, size: u64, err_out: *mut c_char, err_cap: usize) -> *mut LmtlBuf;
+    fn lmtl_buf_import(
+        dev: *mut LmtlDevice,
+        host_ptr: *mut c_void,
+        size: u64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> *mut LmtlBuf;
+    fn lmtl_buf_subview(parent: *mut LmtlBuf, offset: u64, size: u64) -> *mut LmtlBuf;
+    fn lmtl_buf_destroy(dev: *mut LmtlDevice, buf: *mut LmtlBuf);
+    fn lmtl_buf_host_ptr(buf: *mut LmtlBuf) -> *mut u8;
+    fn lmtl_buf_gpu_addr(buf: *mut LmtlBuf) -> u64;
+
+    fn lmtl_pipeline_create(
+        dev: *mut LmtlDevice,
+        msl_src: *const c_char,
+        msl_len: usize,
+        entry_name: *const c_char,
+        spec_ids: *const u32,
+        spec_vals: *const u32,
+        n_specs: u32,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> *mut LmtlPipeline;
+    #[allow(dead_code)]
+    fn lmtl_pipeline_destroy(pipe: *mut LmtlPipeline);
+    #[allow(dead_code)]
+    fn lmtl_pipeline_max_threads(pipe: *mut LmtlPipeline) -> u32;
+    #[allow(dead_code)]
+    fn lmtl_pipeline_simd_width(pipe: *mut LmtlPipeline) -> u32;
+
+    fn lmtl_run_ops(
+        dev: *mut LmtlDevice,
+        ops: *const LmtlOp,
+        n_ops: usize,
+        iters: u32,
+        out_mean_secs: *mut f64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn lmtl_record_ops(
+        dev: *mut LmtlDevice,
+        ops: *const LmtlOp,
+        n_ops: usize,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> *mut LmtlRecorded;
+    fn lmtl_submit_recorded(
+        dev: *mut LmtlDevice,
+        rec: *mut LmtlRecorded,
+        out_secs: *mut f64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn lmtl_recorded_destroy(dev: *mut LmtlDevice, rec: *mut LmtlRecorded);
+}
+
+fn err_from_buf(buf: &[c_char]) -> String {
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CoopMatCaps {
+    pub supported: bool,
+    pub f16_m: u32,
+    pub f16_n: u32,
+    pub f16_k: u32,
+    pub i8_m: u32,
+    pub i8_n: u32,
+    pub i8_k: u32,
+}
+
+struct DevHandle(*mut LmtlDevice);
+unsafe impl Send for DevHandle {}
+unsafe impl Sync for DevHandle {}
+
+impl Drop for DevHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { lmtl_device_destroy(self.0) };
+        }
+    }
+}
+
+/// Cached whole-file zero-copy mmap parent buffer so thousands of `.qsc` tensors
+/// share ONE `newBufferWithBytesNoCopy` kernel wiring entry via `lmtl_buf_subview`.
+struct ImportedRegion {
+    base: usize,
+    aligned_len: u64,
+    raw_buf: *mut LmtlBuf,
+    dev: Arc<DevHandle>,
+}
+unsafe impl Send for ImportedRegion {}
+unsafe impl Sync for ImportedRegion {}
+
+impl Drop for ImportedRegion {
+    fn drop(&mut self) {
+        if !self.raw_buf.is_null() {
+            unsafe { lmtl_buf_destroy(self.dev.0, self.raw_buf) };
+        }
+    }
+}
+
+type PipeCacheKey = (u64, usize, Vec<(u32, u32)>);
+
+pub struct Gpu {
+    dev: Arc<DevHandle>,
+    info: LmtlDeviceInfo,
+    pub subgroup: (u32, u32, u32),
+    pub has_ssc: bool,
+    pub required_subgroup_size: Option<u32>,
+    pub compute_full_subgroups: bool,
+    pub coop_mat_f16: bool,
+    pub coop_mat_i8_rdna3: bool,
+    pub atomic_f32_add: bool,
+    pub max_mem_alloc_size: u64,
+    pub coopmat: CoopMatCaps,
+    pub coopmat_modes: Vec<String>,
+    pub allocated: AtomicU64,
+    pipe_cache: Mutex<HashMap<PipeCacheKey, usize>>,
+    region_cache: Mutex<Vec<Arc<ImportedRegion>>>,
+}
+
+unsafe impl Send for Gpu {}
+unsafe impl Sync for Gpu {}
+
+/// a dispatch or an offset device copy inside one submission
+pub enum Item<'a> {
+    Dispatch(&'a Pipe, &'a [u8], u32),
+    /// 2D compute dispatch (groups_x, groups_y, barrier_before)
+    Dispatch2(&'a Pipe, &'a [u8], u32, u32, bool),
+    /// 3D compute dispatch (groups_x, groups_y, groups_z, barrier_before)
+    Dispatch3(&'a Pipe, &'a [u8], u32, u32, u32, bool),
+    Copy(&'a Buf, u64, &'a Buf, u64, u64),
+    Fill(&'a Buf, u64, u64, u32, bool),
+}
+
+pub struct RecordedCmd {
+    raw: *mut LmtlRecorded,
+    dev: Arc<DevHandle>,
+}
+
+unsafe impl Send for RecordedCmd {}
+unsafe impl Sync for RecordedCmd {}
+
+impl Drop for RecordedCmd {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { lmtl_recorded_destroy(self.dev.0, self.raw) };
+        }
+    }
+}
+
+pub struct Buf {
+    raw: *mut LmtlBuf,
+    pub size: u64,
+    pub ptr: *mut u8,
+    pub host_visible: bool,
+    gpu_addr: u64,
+    dev: Arc<DevHandle>,
+    _parent_region: Option<Arc<ImportedRegion>>,
+}
+
+unsafe impl Send for Buf {}
+unsafe impl Sync for Buf {}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { lmtl_buf_destroy(self.dev.0, self.raw) };
+        }
+    }
+}
+
+impl Buf {
+    pub fn raw_handle(&self) -> u64 {
+        self.gpu_addr
+    }
+
+    /// # Safety
+    /// caller must ensure no GPU work is in flight on this buffer
+    pub unsafe fn as_slice_mut<'a>(&self, len: usize) -> &'a mut [u8] {
+        std::slice::from_raw_parts_mut(self.ptr, len)
+    }
+}
+
+pub struct Pipe {
+    raw: *mut LmtlPipeline,
+    slot_bufs: Vec<*mut LmtlBuf>,
+    pub push_size: u32,
+    push_slot: u32,
+    pub local_size: u32,
+    pub n_bufs: u32,
+    pub binds: Vec<(u64, usize, u64)>,
+    _dev: Arc<DevHandle>,
+}
+
+unsafe impl Send for Pipe {}
+unsafe impl Sync for Pipe {}
+
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+struct ParsedLmtl<'a> {
+    n_slots: usize,
+    push_slot: u32,
+    flags: u8,
+    slot_to_vk: [u8; 30],
+    msl_src: &'a [u8],
+}
+
+fn parse_lmtl(blob: &[u8]) -> Result<ParsedLmtl<'_>> {
+    if blob.len() < 38 || &blob[0..4] != b"LMTL" {
+        bail!("invalid Metal shader blob (missing LMTL header)");
+    }
+    let n_slots = (blob[4] as usize).min(30);
+    let push_slot = blob[5] as u32;
+    let flags = blob[6];
+    let mut slot_to_vk = [0u8; 30];
+    slot_to_vk.copy_from_slice(&blob[8..38]);
+    Ok(ParsedLmtl {
+        n_slots,
+        push_slot,
+        flags,
+        slot_to_vk,
+        msl_src: &blob[38..],
+    })
+}
+
+impl Gpu {
+    pub fn new() -> Result<Self> {
+        let mut err = [0 as c_char; 1024];
+        let raw_dev = unsafe { lmtl_device_create(err.as_mut_ptr(), err.len()) };
+        if raw_dev.is_null() {
+            bail!("Metal device init failed: {}", err_from_buf(&err));
+        }
+        let mut info: LmtlDeviceInfo = unsafe { std::mem::zeroed() };
+        unsafe { lmtl_device_get_info(raw_dev, &mut info) };
+        let dev = Arc::new(DevHandle(raw_dev));
+
+        let mut coopmat_modes = Vec::new();
+        if info.apple_family >= 7 {
+            coopmat_modes.push("8x8x8 f16xf16+f32->f32 (simdgroup_matrix)".to_string());
+        }
+        if info.has_bfloat != 0 {
+            coopmat_modes.push("8x8x8 bf16xbf16+f32->f32 (simdgroup_matrix)".to_string());
+        }
+        if info.has_nax != 0 {
+            coopmat_modes.push("64x32xK f16/bf16/i8/fp8/fp4->f32 (Metal 4 MPP matmul2d NAX)".to_string());
+        }
+
+        // Enable Apple hardware matrix CoopMat (`simdgroup_matrix` on M1-M4 / `matmul2d` NAX on M5+)
+        // by default (`LUNATIC_WMMA=0` opts out).
+        let enable_wmma = std::env::var("LUNATIC_WMMA").ok().as_deref() != Some("0") && info.apple_family >= 7;
+        let coopmat = if enable_wmma {
+            CoopMatCaps {
+                supported: true,
+                f16_m: 8,
+                f16_n: 16,
+                f16_k: 16,
+                i8_m: if info.has_nax != 0 { 32 } else { 0 },
+                i8_n: if info.has_nax != 0 { 32 } else { 0 },
+                i8_k: if info.has_nax != 0 { 32 } else { 0 },
+            }
+        } else {
+            CoopMatCaps::default()
+        };
+
+        let atomic_f32_add = info.apple_family >= 9
+            && std::env::var("LUNATIC_ATOMIC_F32").ok().as_deref() != Some("0");
+
+        Ok(Self {
+            dev,
+            info,
+            subgroup: (32, 32, 32),
+            has_ssc: false,
+            required_subgroup_size: Some(32),
+            compute_full_subgroups: true,
+            coop_mat_f16: enable_wmma,
+            coop_mat_i8_rdna3: false,
+            atomic_f32_add,
+            max_mem_alloc_size: info.max_buf_len,
+            coopmat,
+            coopmat_modes,
+            allocated: AtomicU64::new(0),
+            pipe_cache: Mutex::new(HashMap::new()),
+            region_cache: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn device_name(&self) -> String {
+        unsafe { CStr::from_ptr(self.info.name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn has_metal4(&self) -> bool {
+        self.info.has_metal4 != 0
+    }
+
+    pub fn has_nax(&self) -> bool {
+        self.info.has_nax != 0
+    }
+
+    pub fn apple_family(&self) -> u32 {
+        self.info.apple_family
+    }
+
+    pub fn info(&self) -> String {
+        let mut s = String::new();
+        s += &format!("device: {} (Apple{} family)\n", self.device_name(), self.info.apple_family);
+        s += &format!(
+            "backend: Metal {} (NAX={}, bfloat={})\n",
+            if self.info.has_metal4 != 0 { "4 (MTL4CommandQueue + MTL4ArgumentTable + MTLResidencySet)" } else { "3 (Concurrent Compute)" },
+            self.info.has_nax != 0,
+            self.info.has_bfloat != 0
+        );
+        s += &format!(
+            "subgroup: size=32 max_threads_per_tg={} shared={} KiB page={} KiB\n",
+            self.info.max_threads_per_tg,
+            self.info.max_tg_mem_bytes / 1024,
+            self.info.page_size / 1024
+        );
+        s += &format!(
+            "unified memory: recommended_ws={:.2} GiB, total_ram={:.2} GiB, max_buf={:.2} GiB\n",
+            self.info.recommended_ws as f64 / (1u64 << 30) as f64,
+            self.info.total_ram as f64 / (1u64 << 30) as f64,
+            self.info.max_buf_len as f64 / (1u64 << 30) as f64
+        );
+        s += &format!("coopmat: {:?}\n", self.coopmat);
+        for m in &self.coopmat_modes {
+            s += &format!("  cm: {m}\n");
+        }
+        s
+    }
+
+    pub fn device_local_heap_bytes(&self) -> u64 {
+        self.info.recommended_ws
+    }
+
+    pub fn total_heap_bytes(&self) -> u64 {
+        self.info.total_ram
+    }
+
+    pub fn min_import_align(&self) -> u64 {
+        self.info.page_size
+    }
+
+    pub fn alloc(&self, size: u64) -> Result<Buf> {
+        self.allocated.fetch_add(size, Ordering::Relaxed);
+        let mut err = [0 as c_char; 512];
+        let raw = unsafe { lmtl_buf_alloc(self.dev.0, size, err.as_mut_ptr(), err.len()) };
+        if raw.is_null() {
+            bail!("Metal alloc({size} B) failed: {}", err_from_buf(&err));
+        }
+        let ptr = unsafe { lmtl_buf_host_ptr(raw) };
+        let gpu_addr = unsafe { lmtl_buf_gpu_addr(raw) };
+        Ok(Buf {
+            raw,
+            size,
+            ptr,
+            host_visible: true,
+            gpu_addr,
+            dev: Arc::clone(&self.dev),
+            _parent_region: None,
+        })
+    }
+
+    /// Zero-copy page-aligned host-memory import (`newBufferWithBytesNoCopy`).
+    pub fn import(&self, ptr: *const u8, len: u64) -> Result<Buf> {
+        let mut err = [0 as c_char; 512];
+        let raw = unsafe {
+            lmtl_buf_import(self.dev.0, ptr as *mut c_void, len, err.as_mut_ptr(), err.len())
+        };
+        if raw.is_null() {
+            bail!("Metal zero-copy import failed: {}", err_from_buf(&err));
+        }
+        self.allocated.fetch_add(len, Ordering::Relaxed);
+        let host_ptr = unsafe { lmtl_buf_host_ptr(raw) };
+        let gpu_addr = unsafe { lmtl_buf_gpu_addr(raw) };
+        Ok(Buf {
+            raw,
+            size: len,
+            ptr: host_ptr,
+            host_visible: true,
+            gpu_addr,
+            dev: Arc::clone(&self.dev),
+            _parent_region: None,
+        })
+    }
+
+    /// Zero-copy sub-buffer view over a `MAP_SHARED` `.qsc` sidecar mmap!
+    /// Imports page-aligned windows (`<= 4 GiB`, always within `[device maxBufferLength]` even for
+    /// 15–40+ GiB sidecars on 16 GB Macs!) into Metal's `MTLResidencySet` and returns a lightweight
+    /// `(MTLBuffer, offset, gpuAddress + offset)` subview with zero bytes copied.
+    pub fn import_from_mmap(&self, mmap_bytes: &[u8], sub_off: u64, sub_len: u64) -> Result<Buf> {
+        if sub_len == 0 || (sub_off + sub_len) > mmap_bytes.len() as u64 {
+            bail!("invalid subview range {sub_off}..+ {sub_len} in {} B mmap", mmap_bytes.len());
+        }
+        let ps = self.info.page_size;
+        let mmap_base = mmap_bytes.as_ptr() as usize;
+        if (mmap_base as u64 & (ps - 1)) != 0 {
+            bail!("mmap base is not page-aligned");
+        }
+        // POSIX mmap maps whole hardware pages through the end of the file's final page.
+        let total_aligned_len = (mmap_bytes.len() as u64).next_multiple_of(ps);
+        let max_buf_aligned = (self.info.max_buf_len.max(ps)) & !(ps - 1);
+        let grid_win = (4u64 << 30).min(max_buf_aligned) & !(ps - 1);
+
+        let (win_off, win_len) = if total_aligned_len <= max_buf_aligned {
+            (0u64, total_aligned_len)
+        } else {
+            let sub_end = sub_off + sub_len;
+            let first_chunk = sub_off / grid_win;
+            let last_chunk = (sub_end - 1) / grid_win;
+            if first_chunk == last_chunk {
+                let wo = first_chunk * grid_win;
+                let wl = grid_win.min(total_aligned_len - wo);
+                (wo, wl)
+            } else {
+                // Tensor straddles a 4 GiB window boundary: map its exact page-aligned span!
+                let wo = sub_off & !(ps - 1);
+                let we = sub_end.next_multiple_of(ps).min(total_aligned_len);
+                if we - wo > max_buf_aligned {
+                    bail!("single tensor span ({} B) exceeds Metal maxBufferLength ({max_buf_aligned} B)", we - wo);
+                }
+                (wo, we - wo)
+            }
+        };
+
+        let base = mmap_base + (win_off as usize);
+        let aligned_len = win_len;
+        let rel_off = sub_off - win_off;
+
+        let region = {
+            let mut cache = self.region_cache.lock().unwrap();
+            if let Some(existing) = cache.iter().find(|r| r.base == base && r.aligned_len == aligned_len) {
+                Arc::clone(existing)
+            } else {
+                let mut err = [0 as c_char; 512];
+                let raw_parent = unsafe {
+                    lmtl_buf_import(
+                        self.dev.0,
+                        base as *mut c_void,
+                        aligned_len,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                if raw_parent.is_null() {
+                    bail!("Metal mmap region import failed: {}", err_from_buf(&err));
+                }
+                let reg = Arc::new(ImportedRegion {
+                    base,
+                    aligned_len,
+                    raw_buf: raw_parent,
+                    dev: Arc::clone(&self.dev),
+                });
+                cache.push(Arc::clone(&reg));
+                reg
+            }
+        };
+        let sub_raw = unsafe { lmtl_buf_subview(region.raw_buf, rel_off, sub_len) };
+        if sub_raw.is_null() {
+            bail!("lmtl_buf_subview failed");
+        }
+        self.allocated.fetch_add(sub_len, Ordering::Relaxed);
+        let ptr = unsafe { lmtl_buf_host_ptr(sub_raw) };
+        let gpu_addr = unsafe { lmtl_buf_gpu_addr(sub_raw) };
+        Ok(Buf {
+            raw: sub_raw,
+            size: sub_len,
+            ptr,
+            host_visible: true,
+            gpu_addr,
+            dev: Arc::clone(&self.dev),
+            _parent_region: Some(region),
+        })
+    }
+
+    pub fn write_buf(&self, buf: &Buf, data: &[u8]) -> Result<()> {
+        self.write_buf_at(buf, 0, data)
+    }
+
+    pub fn write_buf_at(&self, buf: &Buf, off: u64, data: &[u8]) -> Result<()> {
+        assert!(off + data.len() as u64 <= buf.size);
+        if !data.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr.add(off as usize), data.len());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_buf(&self, buf: &Buf, out: &mut [u8]) -> Result<()> {
+        assert!(out.len() as u64 <= buf.size);
+        if !out.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.ptr, out.as_mut_ptr(), out.len());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn new_pipe(
+        &self,
+        spv: &[u8],
+        bufs: &[&Buf],
+        push_size: u32,
+        local_size: u32,
+        spec: &[(u32, u32)],
+    ) -> Result<Pipe> {
+        self.new_pipe_sg(spv, bufs, push_size, local_size, spec, None)
+    }
+
+    pub fn new_pipe_sg(
+        &self,
+        spv: &[u8],
+        bufs: &[&Buf],
+        push_size: u32,
+        local_size: u32,
+        spec: &[(u32, u32)],
+        _req_sg_override: impl Into<Option<u32>>,
+    ) -> Result<Pipe> {
+        let parsed = parse_lmtl(spv)?;
+        let key: PipeCacheKey = (fnv64(parsed.msl_src), parsed.msl_src.len(), spec.to_vec());
+        let raw_pipe = {
+            let mut cache = self.pipe_cache.lock().unwrap();
+            if let Some(&p_addr) = cache.get(&key) {
+                p_addr as *mut LmtlPipeline
+            } else {
+                let spec_ids: Vec<u32> = spec.iter().map(|&(id, _)| id).collect();
+                let spec_vals: Vec<u32> = spec.iter().map(|&(_, v)| v).collect();
+                let entry = CString::new("main0").unwrap();
+                let mut err = [0 as c_char; 2048];
+                let compiled = unsafe {
+                    lmtl_pipeline_create(
+                        self.dev.0,
+                        parsed.msl_src.as_ptr() as *const c_char,
+                        parsed.msl_src.len(),
+                        entry.as_ptr(),
+                        spec_ids.as_ptr(),
+                        spec_vals.as_ptr(),
+                        spec.len() as u32,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                if compiled.is_null() {
+                    let preview = String::from_utf8_lossy(
+                        &parsed.msl_src[..parsed.msl_src.len().min(400)],
+                    );
+                    bail!(
+                        "Metal shader compile failed: {}\n--- shader preview ---\n{}",
+                        err_from_buf(&err),
+                        preview
+                    );
+                }
+                cache.insert(key, compiled as usize);
+                compiled
+            }
+        };
+
+        let mut slot_bufs = Vec::with_capacity(parsed.n_slots);
+        for slot in 0..parsed.n_slots {
+            let vk_idx = parsed.slot_to_vk[slot] as usize;
+            if vk_idx < bufs.len() {
+                slot_bufs.push(bufs[vk_idx].raw);
+            } else {
+                slot_bufs.push(std::ptr::null_mut());
+            }
+        }
+
+        // Flag bit 1: shaders ported from SIMD16 XMX where each 16-lane subgroup maps 1:1
+        // to one 32-lane Apple `simdgroup` (doubles `local_size`, capped at 1024).
+        let eff_local = if (parsed.flags & 2) != 0 {
+            (local_size * 2).min(self.info.max_threads_per_tg)
+        } else {
+            local_size
+        };
+
+        Ok(Pipe {
+            raw: raw_pipe,
+            slot_bufs,
+            push_size,
+            push_slot: parsed.push_slot,
+            local_size: eff_local,
+            n_bufs: bufs.len() as u32,
+            binds: bufs
+                .iter()
+                .map(|b| (b.gpu_addr, b.ptr as usize, b.size))
+                .collect(),
+            _dev: Arc::clone(&self.dev),
+        })
+    }
+
+    fn item_to_op(it: &Item<'_>, default_bar: bool) -> LmtlOp {
+        match it {
+            Item::Dispatch(pipe, push, gx) => LmtlOp {
+                kind: LMTL_OP_DISPATCH,
+                barrier_before: default_bar as u32,
+                pipe: pipe.raw,
+                bufs: pipe.slot_bufs.as_ptr(),
+                n_bufs: pipe.slot_bufs.len() as u32,
+                push_ptr: push.as_ptr(),
+                push_len: push.len() as u32,
+                push_slot: pipe.push_slot,
+                gx: *gx,
+                gy: 1,
+                gz: 1,
+                lx: pipe.local_size,
+                src: std::ptr::null_mut(),
+                src_off: 0,
+                dst: std::ptr::null_mut(),
+                dst_off: 0,
+                size: 0,
+                fill_val: 0,
+            },
+            Item::Dispatch2(pipe, push, gx, gy, bar) => LmtlOp {
+                kind: LMTL_OP_DISPATCH,
+                barrier_before: *bar as u32,
+                pipe: pipe.raw,
+                bufs: pipe.slot_bufs.as_ptr(),
+                n_bufs: pipe.slot_bufs.len() as u32,
+                push_ptr: push.as_ptr(),
+                push_len: push.len() as u32,
+                push_slot: pipe.push_slot,
+                gx: *gx,
+                gy: *gy,
+                gz: 1,
+                lx: pipe.local_size,
+                src: std::ptr::null_mut(),
+                src_off: 0,
+                dst: std::ptr::null_mut(),
+                dst_off: 0,
+                size: 0,
+                fill_val: 0,
+            },
+            Item::Dispatch3(pipe, push, gx, gy, gz, bar) => LmtlOp {
+                kind: LMTL_OP_DISPATCH,
+                barrier_before: *bar as u32,
+                pipe: pipe.raw,
+                bufs: pipe.slot_bufs.as_ptr(),
+                n_bufs: pipe.slot_bufs.len() as u32,
+                push_ptr: push.as_ptr(),
+                push_len: push.len() as u32,
+                push_slot: pipe.push_slot,
+                gx: *gx,
+                gy: *gy,
+                gz: *gz,
+                lx: pipe.local_size,
+                src: std::ptr::null_mut(),
+                src_off: 0,
+                dst: std::ptr::null_mut(),
+                dst_off: 0,
+                size: 0,
+                fill_val: 0,
+            },
+            Item::Copy(src, src_off, dst, dst_off, size) => LmtlOp {
+                kind: LMTL_OP_COPY,
+                barrier_before: 1,
+                pipe: std::ptr::null_mut(),
+                bufs: std::ptr::null(),
+                n_bufs: 0,
+                push_ptr: std::ptr::null(),
+                push_len: 0,
+                push_slot: 0xFF,
+                gx: 0,
+                gy: 0,
+                gz: 0,
+                lx: 0,
+                src: src.raw,
+                src_off: *src_off,
+                dst: dst.raw,
+                dst_off: *dst_off,
+                size: *size,
+                fill_val: 0,
+            },
+            Item::Fill(dst, dst_off, size, val, bar) => LmtlOp {
+                kind: LMTL_OP_FILL,
+                barrier_before: *bar as u32,
+                pipe: std::ptr::null_mut(),
+                bufs: std::ptr::null(),
+                n_bufs: 0,
+                push_ptr: std::ptr::null(),
+                push_len: 0,
+                push_slot: 0xFF,
+                gx: 0,
+                gy: 0,
+                gz: 0,
+                lx: 0,
+                src: std::ptr::null_mut(),
+                src_off: 0,
+                dst: dst.raw,
+                dst_off: *dst_off,
+                size: *size,
+                fill_val: *val,
+            },
+        }
+    }
+
+    pub fn run_items(&self, items: &[Item], iters: u32) -> Result<f64> {
+        let ops: Vec<LmtlOp> = items.iter().map(|it| Self::item_to_op(it, true)).collect();
+        let mut mean_secs = 0.0f64;
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_run_ops(
+                self.dev.0,
+                ops.as_ptr(),
+                ops.len(),
+                iters,
+                &mut mean_secs,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            bail!("Metal run_items failed: {}", err_from_buf(&err));
+        }
+        Ok(mean_secs)
+    }
+
+    pub fn record_items(&self, items: &[Item]) -> Result<RecordedCmd> {
+        let ops: Vec<LmtlOp> = items.iter().map(|it| Self::item_to_op(it, true)).collect();
+        let mut err = [0 as c_char; 1024];
+        let raw = unsafe {
+            lmtl_record_ops(self.dev.0, ops.as_ptr(), ops.len(), err.as_mut_ptr(), err.len())
+        };
+        if raw.is_null() {
+            bail!("Metal record_items failed: {}", err_from_buf(&err));
+        }
+        Ok(RecordedCmd {
+            raw,
+            dev: Arc::clone(&self.dev),
+        })
+    }
+
+    pub fn submit_recorded(&self, rec: &RecordedCmd) -> Result<f64> {
+        let mut secs = 0.0f64;
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_submit_recorded(self.dev.0, rec.raw, &mut secs, err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 {
+            bail!("Metal submit_recorded failed: {}", err_from_buf(&err));
+        }
+        Ok(secs)
+    }
+
+    pub fn run_many(&self, items: &[(&Pipe, &[u8], u32)], iters: u32) -> Result<f64> {
+        let wrapped: Vec<Item<'_>> = items
+            .iter()
+            .map(|&(p, push, gx)| Item::Dispatch(p, push, gx))
+            .collect();
+        self.run_items(&wrapped, iters)
+    }
+
+    pub fn copy(&self, src: &Buf, dst: &Buf, size: u64) -> Result<()> {
+        let items = [Item::Copy(src, 0, dst, 0, size)];
+        self.run_items(&items, 1)?;
+        Ok(())
+    }
+
+    pub fn run(&self, pipe: &Pipe, push: &[u8], groups: u32, iters: u32) -> Result<f64> {
+        let items = [Item::Dispatch(pipe, push, groups)];
+        self.run_items(&items, iters)
+    }
+}

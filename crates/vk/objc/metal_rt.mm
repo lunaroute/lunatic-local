@@ -1,0 +1,1158 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#include <mach/mach_time.h>
+#include <mutex>
+#include <vector>
+#include <cstring>
+#include <cstdio>
+#include "metal_rt.h"
+
+static void set_err(char* out, size_t cap, const char* msg) {
+    if (out && cap > 0) {
+        std::snprintf(out, cap, "%s", msg ? msg : "unknown Metal error");
+    }
+}
+
+static double now_secs() {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    return (double)mach_absolute_time() * (double)tb.numer / ((double)tb.denom * 1e9);
+}
+
+static const char* kBuiltinUtilMsl = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct FillPc {
+    uint count_u32;
+    uint val;
+};
+
+kernel void lunatic_fill_u32(
+    device uint* dst [[buffer(0)]],
+    constant FillPc& pc [[buffer(30)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < pc.count_u32) {
+        dst[gid] = pc.val;
+    }
+}
+
+struct CopyPc {
+    uint count_u32;
+    uint rem_bytes;
+};
+
+kernel void lunatic_copy_bytes(
+    device const uint* src [[buffer(0)]],
+    device uint* dst [[buffer(1)]],
+    constant CopyPc& pc [[buffer(30)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < pc.count_u32) {
+        dst[gid] = src[gid];
+    } else if (gid == pc.count_u32 && pc.rem_bytes > 0u) {
+        device const uchar* sb = reinterpret_cast<device const uchar*>(src) + pc.count_u32 * 4u;
+        device uchar* db = reinterpret_cast<device uchar*>(dst) + pc.count_u32 * 4u;
+        for (uint i = 0u; i < pc.rem_bytes; ++i) {
+            db[i] = sb[i];
+        }
+    }
+}
+)";
+
+struct LmtlBuf {
+    id<MTLBuffer> buf;
+    uint64_t offset;
+    uint64_t size;
+    uint8_t* host_ptr;
+    uint64_t gpu_addr;
+    bool owns_residency;
+};
+
+struct LmtlPipeline {
+    id<MTLComputePipelineState> pso;
+    uint32_t max_threads;
+    uint32_t simd_width;
+    bool icb_supported;
+};
+
+struct RecordedStep {
+    uint8_t kind;
+    uint8_t barrier_before;
+    uint8_t n_bufs;
+    uint8_t push_slot;
+    bool icb_ok;
+    id<MTLComputePipelineState> pso;
+    uint32_t push_off;
+    uint32_t push_len;
+    uint32_t gx, gy, gz, lx;
+    // Pre-resolved buffer bindings (up to 30 slots)
+    uint32_t buf_first;
+    // Copy / Fill
+    id<MTLBuffer> src_buf;
+    uint64_t src_off;
+    id<MTLBuffer> dst_buf;
+    uint64_t dst_off;
+    uint64_t size;
+    uint32_t fill_val;
+};
+
+struct BufRef {
+    id<MTLBuffer> buf;
+    uint64_t offset;
+    uint64_t gpu_addr;
+};
+
+struct LmtlRecorded {
+    std::vector<RecordedStep> steps;
+    std::vector<BufRef> buf_refs;
+    std::vector<uint8_t> push_bytes;
+    id<MTLBuffer> push_mtl_buf;
+    uint64_t push_gpu_base;
+    id<MTLIndirectCommandBuffer> icb;
+    uint32_t n_icb_cmds;
+};
+
+struct LmtlDevice {
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue3;
+    LmtlDeviceInfo info;
+
+    // Built-in utility kernels + dummy buffer for unbound trailing slots
+    id<MTLComputePipelineState> fill_pso;
+    id<MTLComputePipelineState> copy_pso;
+    id<MTLBuffer> dummy_buf;
+    uint64_t dummy_gpu_addr;
+
+    // Residency set (macOS 15+)
+    id<MTLResidencySet> residency_set;
+    bool residency_dirty;
+    bool residency_requested;
+
+    // Metal 4 objects (macOS 26+)
+    bool use_metal4;
+    id mtl4_queue;
+    id mtl4_alloc;
+    id mtl4_cmdbuf;
+    id mtl4_arg_table;
+    id<MTLBuffer> dyn_push_buf;
+    uint64_t dyn_push_cap;
+    id<MTLSharedEvent> shared_event;
+    MTLSharedEventListener* event_listener;
+    dispatch_queue_t event_dq;
+    uint64_t event_seq;
+
+    std::mutex mu;
+};
+
+static void register_residency_alloc(LmtlDevice* dev, id<MTLAllocation> alloc) {
+    if (!alloc) return;
+    if (@available(macos 15.0, *)) {
+        if (dev->residency_set) {
+            [dev->residency_set addAllocation:alloc];
+            dev->residency_dirty = true;
+        }
+    }
+}
+
+static void unregister_residency_alloc(LmtlDevice* dev, id<MTLAllocation> alloc) {
+    if (!alloc) return;
+    if (@available(macos 15.0, *)) {
+        if (dev->residency_set) {
+            [dev->residency_set removeAllocation:alloc];
+            dev->residency_dirty = true;
+        }
+    }
+}
+
+static void register_residency(LmtlDevice* dev, id<MTLBuffer> buf) {
+    register_residency_alloc(dev, (id<MTLAllocation>)buf);
+}
+
+static void unregister_residency(LmtlDevice* dev, id<MTLBuffer> buf) {
+    unregister_residency_alloc(dev, (id<MTLAllocation>)buf);
+}
+
+static void flush_residency_locked(LmtlDevice* dev) {
+    if (@available(macos 15.0, *)) {
+        if (dev->residency_set && dev->residency_dirty) {
+            [dev->residency_set commit];
+            uint64_t alloc_sz = dev->residency_set.allocatedSize;
+            uint64_t ws_cap = dev->info.recommended_ws > 0 ? dev->info.recommended_ws : ~0ull;
+            if (alloc_sz <= ws_cap) {
+                if (!dev->residency_requested) {
+                    [dev->residency_set requestResidency];
+                    dev->residency_requested = true;
+                }
+            } else if (dev->residency_requested) {
+                [dev->residency_set endResidency];
+                dev->residency_requested = false;
+            }
+            dev->residency_dirty = false;
+        }
+    }
+}
+
+static void ensure_dyn_push_locked(LmtlDevice* dev, uint64_t needed) {
+    if (needed <= dev->dyn_push_cap && dev->dyn_push_buf != nil) {
+        return;
+    }
+    uint64_t new_cap = dev->dyn_push_cap ? dev->dyn_push_cap : (1ull << 20);
+    while (new_cap < needed) {
+        new_cap *= 2;
+    }
+    if (dev->dyn_push_buf) {
+        unregister_residency(dev, dev->dyn_push_buf);
+    }
+    dev->dyn_push_buf = [dev->device newBufferWithLength:(NSUInteger)new_cap
+                                                 options:MTLResourceStorageModeShared];
+    dev->dyn_push_cap = new_cap;
+    register_residency(dev, dev->dyn_push_buf);
+}
+
+static void wait_shared_event(LmtlDevice* dev, uint64_t target) {
+    // Fast user-space shared-page poll for ~150 us before sleeping on semaphore:
+    // eliminates XPC/GCD wakeup latency on fast decode & micro-kernel launches.
+    for (int spin = 0; spin < 6000; ++spin) {
+        if (dev->shared_event.signaledValue >= target) {
+            return;
+        }
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+    if (dev->shared_event.signaledValue >= target) {
+        return;
+    }
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [dev->shared_event notifyListener:dev->event_listener
+                              atValue:target
+                                block:^(id<MTLSharedEvent> _Nonnull, uint64_t) {
+                                    dispatch_semaphore_signal(sem);
+                                }];
+    if (dev->shared_event.signaledValue < target) {
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    }
+}
+
+extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
+    @autoreleasepool {
+        id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
+        if (!mtl) {
+            set_err(err_out, err_cap, "MTLCreateSystemDefaultDevice returned nil");
+            return nullptr;
+        }
+        auto* dev = new LmtlDevice();
+        dev->device = mtl;
+        dev->queue3 = [mtl newCommandQueue];
+        if (!dev->queue3) {
+            set_err(err_out, err_cap, "newCommandQueue failed");
+            delete dev;
+            return nullptr;
+        }
+
+        std::memset(&dev->info, 0, sizeof(dev->info));
+        const char* nm = [[mtl name] UTF8String];
+        std::snprintf(dev->info.name, sizeof(dev->info.name), "%s", nm ? nm : "Apple Silicon GPU");
+
+        uint32_t fam = 0;
+        for (uint32_t f = 11; f >= 7; --f) {
+            MTLGPUFamily gf = (MTLGPUFamily)(1000 + f);
+            if ([mtl supportsFamily:gf]) {
+                fam = f;
+                break;
+            }
+        }
+        dev->info.apple_family = fam;
+        dev->info.has_bfloat = (fam >= 8) ? 1u : 0u;
+        dev->info.has_nax = (fam >= 10) ? 1u : 0u;
+        dev->info.max_threads_per_tg = (uint32_t)mtl.maxThreadsPerThreadgroup.width;
+        dev->info.max_tg_mem_bytes = (uint32_t)mtl.maxThreadgroupMemoryLength;
+        dev->info.recommended_ws = (uint64_t)mtl.recommendedMaxWorkingSetSize;
+        dev->info.max_buf_len = (uint64_t)mtl.maxBufferLength;
+        long ps = sysconf(_SC_PAGESIZE);
+        dev->info.page_size = (ps > 0) ? (uint64_t)ps : 16384ull;
+
+        uint64_t memsize = 0;
+        size_t mlen = sizeof(memsize);
+        if (sysctlbyname("hw.memsize", &memsize, &mlen, nullptr, 0) == 0 && memsize > 0) {
+            dev->info.total_ram = memsize;
+        } else {
+            dev->info.total_ram = dev->info.recommended_ws;
+        }
+
+        dev->residency_set = nil;
+        dev->residency_dirty = false;
+        dev->residency_requested = false;
+        if (@available(macos 15.0, *)) {
+            NSError* rerr = nil;
+            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.label = @"lunatic-local-residency";
+            rdesc.initialCapacity = 4096;
+            dev->residency_set = [mtl newResidencySetWithDescriptor:rdesc error:&rerr];
+        }
+
+        dev->dummy_buf = [mtl newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        std::memset(dev->dummy_buf.contents, 0, 256);
+        dev->dummy_gpu_addr = dev->dummy_buf.gpuAddress;
+        register_residency(dev, dev->dummy_buf);
+
+        // Compile built-in fill & copy utility pipelines
+        NSError* uerr = nil;
+        MTLCompileOptions* uopts = [[MTLCompileOptions alloc] init];
+        id<MTLLibrary> ulib = [mtl newLibraryWithSource:[NSString stringWithUTF8String:kBuiltinUtilMsl]
+                                                options:uopts
+                                                  error:&uerr];
+        if (!ulib) {
+            set_err(err_out, err_cap, uerr ? [[uerr localizedDescription] UTF8String] : "builtin util shader failed");
+            delete dev;
+            return nullptr;
+        }
+        id<MTLFunction> f_fill = [ulib newFunctionWithName:@"lunatic_fill_u32"];
+        id<MTLFunction> f_copy = [ulib newFunctionWithName:@"lunatic_copy_bytes"];
+        MTLComputePipelineDescriptor* fdesc = [[MTLComputePipelineDescriptor alloc] init];
+        fdesc.computeFunction = f_fill;
+        fdesc.supportIndirectCommandBuffers = YES;
+        dev->fill_pso = [mtl newComputePipelineStateWithDescriptor:fdesc options:MTLPipelineOptionNone reflection:nil error:&uerr];
+        MTLComputePipelineDescriptor* cdesc = [[MTLComputePipelineDescriptor alloc] init];
+        cdesc.computeFunction = f_copy;
+        cdesc.supportIndirectCommandBuffers = YES;
+        dev->copy_pso = [mtl newComputePipelineStateWithDescriptor:cdesc options:MTLPipelineOptionNone reflection:nil error:&uerr];
+        if (!dev->fill_pso || !dev->copy_pso) {
+            set_err(err_out, err_cap, "failed to create builtin fill/copy pipeline");
+            delete dev;
+            return nullptr;
+        }
+        register_residency_alloc(dev, (id<MTLAllocation>)dev->fill_pso);
+        register_residency_alloc(dev, (id<MTLAllocation>)dev->copy_pso);
+
+        // Check Metal 4 availability (macOS 26.0+) unless disabled via LUNATIC_METAL4=0
+        dev->use_metal4 = false;
+        dev->dyn_push_buf = nil;
+        dev->dyn_push_cap = 0;
+        dev->event_seq = 0;
+        const char* m4_env = std::getenv("LUNATIC_METAL4");
+        bool want_m4 = !(m4_env && std::strcmp(m4_env, "0") == 0);
+        if (want_m4) {
+            if (@available(macos 26.0, *)) {
+                if ([mtl respondsToSelector:@selector(newMTL4CommandQueue)]) {
+                    id<MTL4CommandQueue> q4 = [mtl newMTL4CommandQueue];
+                    id<MTL4CommandAllocator> a4 = [mtl newCommandAllocator];
+                    id<MTL4CommandBuffer> cb4 = [mtl newCommandBuffer];
+                    MTL4ArgumentTableDescriptor* atd = [[MTL4ArgumentTableDescriptor alloc] init];
+                    atd.maxBufferBindCount = 31;
+                    atd.initializeBindings = YES;
+                    NSError* aerr = nil;
+                    id<MTL4ArgumentTable> at4 = [mtl newArgumentTableWithDescriptor:atd error:&aerr];
+                    if (q4 && a4 && cb4 && at4) {
+                        if (dev->residency_set) {
+                            [q4 addResidencySet:dev->residency_set];
+                        }
+                        dev->mtl4_queue = q4;
+                        dev->mtl4_alloc = a4;
+                        dev->mtl4_cmdbuf = cb4;
+                        dev->mtl4_arg_table = at4;
+                        dev->shared_event = [mtl newSharedEvent];
+                        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+                            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+                        dev->event_dq = dispatch_queue_create("lunatic.metal4.event", attr);
+                        dev->event_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dev->event_dq];
+                        ensure_dyn_push_locked(dev, 2ull << 20);
+                        dev->use_metal4 = true;
+                        dev->info.has_metal4 = 1u;
+                    }
+                }
+            }
+        }
+        flush_residency_locked(dev);
+        return dev;
+    }
+}
+
+extern "C" void lmtl_device_destroy(LmtlDevice* dev) {
+    if (!dev) return;
+    @autoreleasepool {
+        if (@available(macos 15.0, *)) {
+            if (dev->residency_set && dev->residency_requested) {
+                [dev->residency_set endResidency];
+            }
+        }
+        delete dev;
+    }
+}
+
+extern "C" void lmtl_device_get_info(LmtlDevice* dev, LmtlDeviceInfo* out_info) {
+    if (dev && out_info) {
+        *out_info = dev->info;
+    }
+}
+
+extern "C" LmtlBuf* lmtl_buf_alloc(LmtlDevice* dev, uint64_t size, char* err_out, size_t err_cap) {
+    @autoreleasepool {
+        uint64_t alloc_sz = size > 0 ? size : 16ull;
+        // Align up to 16 bytes for vector loads
+        alloc_sz = (alloc_sz + 15ull) & ~15ull;
+        id<MTLBuffer> mb = [dev->device newBufferWithLength:(NSUInteger)alloc_sz
+                                                    options:MTLResourceStorageModeShared];
+        if (!mb) {
+            set_err(err_out, err_cap, "MTLDevice newBufferWithLength returned nil (out of wired GPU memory)");
+            return nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            register_residency(dev, mb);
+        }
+        auto* b = new LmtlBuf();
+        b->buf = mb;
+        b->offset = 0;
+        b->size = size;
+        b->host_ptr = (uint8_t*)mb.contents;
+        b->gpu_addr = mb.gpuAddress;
+        b->owns_residency = true;
+        return b;
+    }
+}
+
+extern "C" LmtlBuf* lmtl_buf_import(LmtlDevice* dev, void* host_ptr, uint64_t size, char* err_out, size_t err_cap) {
+    @autoreleasepool {
+        if (!host_ptr || size == 0) {
+            set_err(err_out, err_cap, "null or empty host pointer for zero-copy import");
+            return nullptr;
+        }
+        uint64_t ps = dev->info.page_size;
+        uintptr_t addr = (uintptr_t)host_ptr;
+        if ((addr & (ps - 1)) != 0 || (size & (ps - 1)) != 0) {
+            set_err(err_out, err_cap, "host pointer or size not page-aligned for newBufferWithBytesNoCopy");
+            return nullptr;
+        }
+        id<MTLBuffer> mb = [dev->device newBufferWithBytesNoCopy:host_ptr
+                                                          length:(NSUInteger)size
+                                                         options:MTLResourceStorageModeShared
+                                                     deallocator:nil];
+        if (!mb) {
+            set_err(err_out, err_cap, "newBufferWithBytesNoCopy rejected host mapping");
+            return nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            register_residency(dev, mb);
+        }
+        auto* b = new LmtlBuf();
+        b->buf = mb;
+        b->offset = 0;
+        b->size = size;
+        b->host_ptr = (uint8_t*)host_ptr;
+        b->gpu_addr = mb.gpuAddress;
+        b->owns_residency = true;
+        return b;
+    }
+}
+
+extern "C" LmtlBuf* lmtl_buf_subview(LmtlBuf* parent, uint64_t offset, uint64_t size) {
+    if (!parent || offset + size > parent->size) {
+        return nullptr;
+    }
+    auto* b = new LmtlBuf();
+    b->buf = parent->buf;
+    b->offset = parent->offset + offset;
+    b->size = size;
+    b->host_ptr = parent->host_ptr + offset;
+    b->gpu_addr = parent->gpu_addr + offset;
+    b->owns_residency = false;
+    return b;
+}
+
+extern "C" void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf) {
+    if (!buf) return;
+    @autoreleasepool {
+        if (dev && buf->owns_residency && buf->buf) {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            unregister_residency(dev, buf->buf);
+        }
+        buf->buf = nil;
+        delete buf;
+    }
+}
+
+extern "C" void* lmtl_buf_host_ptr(LmtlBuf* buf) {
+    return buf ? buf->host_ptr : nullptr;
+}
+
+extern "C" uint64_t lmtl_buf_gpu_addr(LmtlBuf* buf) {
+    return buf ? buf->gpu_addr : 0;
+}
+
+extern "C" uint64_t lmtl_buf_size(LmtlBuf* buf) {
+    return buf ? buf->size : 0;
+}
+
+extern "C" LmtlPipeline* lmtl_pipeline_create(
+    LmtlDevice* dev,
+    const char* msl_src,
+    size_t msl_len,
+    const char* entry_name,
+    const uint32_t* spec_ids,
+    const uint32_t* spec_vals,
+    uint32_t n_specs,
+    char* err_out,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        NSString* src = [[NSString alloc] initWithBytes:msl_src
+                                                 length:msl_len
+                                               encoding:NSUTF8StringEncoding];
+        if (!src) {
+            set_err(err_out, err_cap, "invalid UTF-8 MSL shader source");
+            return nullptr;
+        }
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        if (@available(macos 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+        } else if (@available(macos 14.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
+
+        NSMutableDictionary<NSString*, NSObject*>* macros = [NSMutableDictionary dictionaryWithCapacity:n_specs * 2 + 2];
+        macros[@"LUNATIC_APPLE_FAMILY"] = @(dev->info.apple_family);
+        macros[@"LUNATIC_HAS_NAX"] = @(dev->info.has_nax);
+
+        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+        for (uint32_t i = 0; i < n_specs; ++i) {
+            uint32_t cid = spec_ids[i];
+            uint32_t val = spec_vals[i];
+            NSString* val_str = [NSString stringWithFormat:@"%uu", val];
+            macros[[NSString stringWithFormat:@"SPEC_%u", cid]] = val_str;
+            macros[[NSString stringWithFormat:@"SPIRV_CROSS_CONSTANT_ID_%u", cid]] = val_str;
+            [fcv setConstantValue:&val type:MTLDataTypeUInt atIndex:cid];
+        }
+        opts.preprocessorMacros = macros;
+
+        NSError* err = nil;
+        id<MTLLibrary> lib = [dev->device newLibraryWithSource:src options:opts error:&err];
+        if (!lib) {
+            set_err(err_out, err_cap, err ? [[err localizedDescription] UTF8String] : "MSL compile failed");
+            return nullptr;
+        }
+        NSString* fn_name = [NSString stringWithUTF8String:entry_name ? entry_name : "main0"];
+        id<MTLFunction> fn = [lib newFunctionWithName:fn_name constantValues:fcv error:&err];
+        if (!fn) {
+            set_err(err_out, err_cap, err ? [[err localizedDescription] UTF8String] : "MSL entry function not found");
+            return nullptr;
+        }
+        const char* icb_env = std::getenv("LUNATIC_ICB");
+        bool want_icb = (icb_env && std::strcmp(icb_env, "1") == 0);
+        id<MTLComputePipelineState> pso = nil;
+        bool icb_ok = false;
+        if (want_icb) {
+            MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+            pdesc.computeFunction = fn;
+            pdesc.supportIndirectCommandBuffers = YES;
+            pso = [dev->device newComputePipelineStateWithDescriptor:pdesc
+                                                             options:MTLPipelineOptionNone
+                                                          reflection:nil
+                                                               error:&err];
+            icb_ok = (pso != nil && pso.supportIndirectCommandBuffers);
+        }
+        if (!pso) {
+            err = nil;
+            pso = [dev->device newComputePipelineStateWithFunction:fn error:&err];
+            icb_ok = false;
+        }
+        if (!pso) {
+            set_err(err_out, err_cap, err ? [[err localizedDescription] UTF8String] : "newComputePipelineState failed");
+            return nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            register_residency_alloc(dev, (id<MTLAllocation>)pso);
+        }
+        auto* p = new LmtlPipeline();
+        p->pso = pso;
+        p->max_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
+        p->simd_width = (uint32_t)pso.threadExecutionWidth;
+        p->icb_supported = icb_ok;
+        return p;
+    }
+}
+
+extern "C" void lmtl_pipeline_destroy(LmtlPipeline* pipe) {
+    if (!pipe) return;
+    @autoreleasepool {
+        pipe->pso = nil;
+        delete pipe;
+    }
+}
+
+extern "C" uint32_t lmtl_pipeline_max_threads(LmtlPipeline* pipe) {
+    return pipe ? pipe->max_threads : 0;
+}
+
+extern "C" uint32_t lmtl_pipeline_simd_width(LmtlPipeline* pipe) {
+    return pipe ? pipe->simd_width : 32;
+}
+
+static void build_recorded_steps(
+    LmtlDevice* dev,
+    const LmtlOp* ops,
+    size_t n_ops,
+    uint32_t iters,
+    std::vector<RecordedStep>& steps,
+    std::vector<BufRef>& refs,
+    std::vector<uint8_t>& push_bytes
+) {
+    steps.clear();
+    refs.clear();
+    push_bytes.clear();
+    steps.reserve(n_ops * iters);
+    refs.reserve(n_ops * 8);
+
+    // Note: pushes are deduplicated across `iters`! Only 1 copy of push constants needed!
+    std::vector<uint32_t> op_push_offs(n_ops, 0);
+    std::vector<uint32_t> op_buf_first(n_ops, 0);
+    for (size_t i = 0; i < n_ops; ++i) {
+        const LmtlOp& op = ops[i];
+        if (op.kind == LMTL_OP_DISPATCH) {
+            op_buf_first[i] = (uint32_t)refs.size();
+            for (uint32_t b = 0; b < op.n_bufs; ++b) {
+                LmtlBuf* lb = op.bufs[b];
+                if (lb && lb->buf) {
+                    refs.push_back(BufRef{lb->buf, lb->offset, lb->gpu_addr});
+                } else {
+                    refs.push_back(BufRef{dev->dummy_buf, 0, dev->dummy_gpu_addr});
+                }
+            }
+            if (op.push_len > 0 && op.push_ptr) {
+                uint32_t aligned = (uint32_t)((push_bytes.size() + 15ull) & ~15ull);
+                push_bytes.resize(aligned + ((op.push_len + 15u) & ~15u), 0);
+                std::memcpy(push_bytes.data() + aligned, op.push_ptr, op.push_len);
+                op_push_offs[i] = aligned;
+            }
+        } else if (op.kind == LMTL_OP_FILL) {
+            uint32_t aligned = (uint32_t)((push_bytes.size() + 15ull) & ~15ull);
+            push_bytes.resize(aligned + 16, 0);
+            uint32_t pc[2] = {(uint32_t)(op.size / 4ull), op.fill_val};
+            std::memcpy(push_bytes.data() + aligned, pc, 8);
+            op_push_offs[i] = aligned;
+        } else if (op.kind == LMTL_OP_COPY) {
+            uint32_t aligned = (uint32_t)((push_bytes.size() + 15ull) & ~15ull);
+            push_bytes.resize(aligned + 16, 0);
+            uint32_t pc[2] = {(uint32_t)(op.size / 4ull), (uint32_t)(op.size & 3ull)};
+            std::memcpy(push_bytes.data() + aligned, pc, 8);
+            op_push_offs[i] = aligned;
+        }
+    }
+
+    for (uint32_t it = 0; it < iters; ++it) {
+        for (size_t i = 0; i < n_ops; ++i) {
+            const LmtlOp& op = ops[i];
+            RecordedStep st{};
+            st.kind = (uint8_t)op.kind;
+            st.barrier_before = (it == 0 && i == 0) ? 0 : (uint8_t)(op.barrier_before ? 1 : 0);
+            if (op.kind == LMTL_OP_DISPATCH) {
+                st.pso = op.pipe->pso;
+                st.icb_ok = op.pipe->icb_supported;
+                st.n_bufs = (uint8_t)(op.n_bufs <= 30 ? op.n_bufs : 30);
+                st.push_slot = (uint8_t)op.push_slot;
+                st.push_off = op_push_offs[i];
+                st.push_len = op.push_len;
+                st.gx = op.gx ? op.gx : 1;
+                st.gy = op.gy ? op.gy : 1;
+                st.gz = op.gz ? op.gz : 1;
+                uint32_t lx = op.lx ? op.lx : 1;
+                if (lx > op.pipe->max_threads) {
+                    lx = op.pipe->max_threads;
+                }
+                st.lx = lx;
+                st.buf_first = op_buf_first[i];
+            } else if (op.kind == LMTL_OP_COPY) {
+                st.icb_ok = dev->copy_pso.supportIndirectCommandBuffers;
+                st.src_buf = op.src->buf;
+                st.src_off = op.src->offset + op.src_off;
+                st.dst_buf = op.dst->buf;
+                st.dst_off = op.dst->offset + op.dst_off;
+                st.size = op.size;
+                st.push_off = op_push_offs[i];
+            } else if (op.kind == LMTL_OP_FILL) {
+                st.icb_ok = dev->fill_pso.supportIndirectCommandBuffers;
+                st.dst_buf = op.dst->buf;
+                st.dst_off = op.dst->offset + op.dst_off;
+                st.size = op.size;
+                st.fill_val = op.fill_val;
+                st.push_off = op_push_offs[i];
+            }
+            steps.push_back(st);
+        }
+    }
+}
+
+static int execute_steps_locked(
+    LmtlDevice* dev,
+    const std::vector<RecordedStep>& steps,
+    const std::vector<BufRef>& refs,
+    const uint8_t* push_host,
+    uint64_t push_gpu_base,
+    double* out_total_secs,
+    char* err_out,
+    size_t err_cap
+) {
+    if (steps.empty()) {
+        if (out_total_secs) *out_total_secs = 0.0;
+        return 0;
+    }
+    flush_residency_locked(dev);
+
+    if (dev->use_metal4) {
+        if (@available(macos 26.0, *)) {
+            id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)dev->mtl4_queue;
+            id<MTL4CommandAllocator> a4 = (id<MTL4CommandAllocator>)dev->mtl4_alloc;
+            id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)dev->mtl4_cmdbuf;
+            id<MTL4ArgumentTable> at4 = (id<MTL4ArgumentTable>)dev->mtl4_arg_table;
+
+            [a4 reset];
+            [cb4 beginCommandBufferWithAllocator:a4];
+            if (dev->residency_set) {
+                [cb4 useResidencySet:dev->residency_set];
+            }
+            id<MTL4ComputeCommandEncoder> enc = [cb4 computeCommandEncoder];
+            if (!enc) {
+                set_err(err_out, err_cap, "MTL4CommandBuffer computeCommandEncoder returned nil");
+                return -1;
+            }
+            [enc setArgumentTable:at4];
+
+            id<MTLComputePipelineState> cur_pso = nil;
+            uint64_t cur_addr[31];
+            std::memset(cur_addr, 0, sizeof(cur_addr));
+            MTLStages prev_stage = (MTLStages)0;
+
+            for (size_t idx = 0; idx < steps.size(); ++idx) {
+                const RecordedStep& st = steps[idx];
+                bool is_uniform_fill = false;
+                uint8_t fill_byte = (uint8_t)(st.fill_val & 0xFFu);
+                if (st.kind == LMTL_OP_FILL && ((uint32_t)fill_byte * 0x01010101u == st.fill_val)) {
+                    is_uniform_fill = true;
+                }
+                bool is_blit = (st.kind == LMTL_OP_COPY) || (st.kind == LMTL_OP_FILL && is_uniform_fill);
+                MTLStages this_stage = is_blit ? MTLStageBlit : MTLStageDispatch;
+
+                if (idx > 0 && (st.barrier_before || is_blit || prev_stage == MTLStageBlit)) {
+                    // On Apple Silicon UMA, all GPU cores share coherent L2/SLC; compute->compute
+                    // ordering only needs an execution barrier (`MTL4VisibilityOptionNone`) without
+                    // flushing hot activations out of GPU L2! Blit <-> Compute flushes device cache.
+                    MTL4VisibilityOptions vis = (is_blit || prev_stage == MTLStageBlit)
+                        ? MTL4VisibilityOptionDevice
+                        : MTL4VisibilityOptionNone;
+                    [enc barrierAfterEncoderStages:prev_stage
+                               beforeEncoderStages:this_stage
+                                 visibilityOptions:vis];
+                }
+                prev_stage = this_stage;
+
+                if (st.kind == LMTL_OP_DISPATCH) {
+                    if (st.pso != cur_pso) {
+                        [enc setComputePipelineState:st.pso];
+                        cur_pso = st.pso;
+                    }
+                    const BufRef* br = refs.data() + st.buf_first;
+                    for (uint32_t b = 0; b < st.n_bufs; ++b) {
+                        uint64_t ga = br[b].gpu_addr;
+                        if (cur_addr[b] != ga) {
+                            [at4 setAddress:ga atIndex:b];
+                            cur_addr[b] = ga;
+                        }
+                    }
+                    if (st.push_slot < 31 && st.push_len > 0) {
+                        uint64_t pa = push_gpu_base + st.push_off;
+                        if (cur_addr[st.push_slot] != pa) {
+                            [at4 setAddress:pa atIndex:st.push_slot];
+                            cur_addr[st.push_slot] = pa;
+                        }
+                    }
+                    [enc dispatchThreadgroups:MTLSizeMake(st.gx, st.gy, st.gz)
+                        threadsPerThreadgroup:MTLSizeMake(st.lx, 1, 1)];
+                } else if (st.kind == LMTL_OP_COPY) {
+                    if (st.size > 0) {
+                        [enc copyFromBuffer:st.src_buf
+                               sourceOffset:(NSUInteger)st.src_off
+                                   toBuffer:st.dst_buf
+                          destinationOffset:(NSUInteger)st.dst_off
+                                       size:(NSUInteger)st.size];
+                    }
+                } else if (st.kind == LMTL_OP_FILL) {
+                    if (st.size > 0) {
+                        if (is_uniform_fill) {
+                            [enc fillBuffer:st.dst_buf
+                                      range:NSMakeRange((NSUInteger)st.dst_off, (NSUInteger)st.size)
+                                      value:fill_byte];
+                        } else {
+                            if (dev->fill_pso != cur_pso) {
+                                [enc setComputePipelineState:dev->fill_pso];
+                                cur_pso = dev->fill_pso;
+                            }
+                            uint64_t da = st.dst_buf.gpuAddress + st.dst_off;
+                            uint64_t pa = push_gpu_base + st.push_off;
+                            if (cur_addr[0] != da) { [at4 setAddress:da atIndex:0]; cur_addr[0] = da; }
+                            if (cur_addr[30] != pa) { [at4 setAddress:pa atIndex:30]; cur_addr[30] = pa; }
+                            uint32_t words = (uint32_t)(st.size / 4ull);
+                            uint32_t gx = (words + 255u) / 256u;
+                            if (gx > 0) {
+                                [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            }
+                        }
+                    }
+                }
+            }
+
+            [enc endEncoding];
+            [cb4 endCommandBuffer];
+
+            uint64_t target = ++dev->event_seq;
+            id<MTL4CommandBuffer> cbs[1] = { cb4 };
+            double t0 = now_secs();
+            [q4 commit:cbs count:1];
+            [q4 signalEvent:dev->shared_event value:target];
+            wait_shared_event(dev, target);
+            double t1 = now_secs();
+            if (out_total_secs) *out_total_secs = (t1 - t0);
+            return 0;
+        }
+    }
+
+    // Metal 3 Concurrent Compute Encoder path (single compute pass, zero blit encoder splits!)
+    id<MTLCommandBuffer> cb = [dev->queue3 commandBufferWithUnretainedReferences];
+    if (@available(macos 15.0, *)) {
+        if (dev->residency_set) {
+            [cb useResidencySet:dev->residency_set];
+        }
+    }
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    id<MTLComputePipelineState> cur_pso = nil;
+    id<MTLBuffer> cur_buf[31];
+    uint64_t cur_off[31];
+    for (int i = 0; i < 31; ++i) { cur_buf[i] = nil; cur_off[i] = ~0ull; }
+
+    for (size_t idx = 0; idx < steps.size(); ++idx) {
+        const RecordedStep& st = steps[idx];
+        if (idx > 0 && st.barrier_before) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        if (st.kind == LMTL_OP_DISPATCH) {
+            if (st.pso != cur_pso) {
+                [enc setComputePipelineState:st.pso];
+                cur_pso = st.pso;
+            }
+            const BufRef* br = refs.data() + st.buf_first;
+            for (uint32_t b = 0; b < st.n_bufs; ++b) {
+                if (cur_buf[b] != br[b].buf) {
+                    [enc setBuffer:br[b].buf offset:(NSUInteger)br[b].offset atIndex:b];
+                    cur_buf[b] = br[b].buf;
+                    cur_off[b] = br[b].offset;
+                } else if (cur_off[b] != br[b].offset) {
+                    [enc setBufferOffset:(NSUInteger)br[b].offset atIndex:b];
+                    cur_off[b] = br[b].offset;
+                }
+            }
+            if (st.push_slot < 31 && st.push_len > 0) {
+                [enc setBytes:(push_host + st.push_off) length:st.push_len atIndex:st.push_slot];
+                cur_buf[st.push_slot] = nil;
+                cur_off[st.push_slot] = ~0ull;
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(st.gx, st.gy, st.gz)
+                threadsPerThreadgroup:MTLSizeMake(st.lx, 1, 1)];
+        } else if (st.kind == LMTL_OP_COPY) {
+            if (st.size > 0) {
+                if (idx > 0 && !st.barrier_before) {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+                if (dev->copy_pso != cur_pso) {
+                    [enc setComputePipelineState:dev->copy_pso];
+                    cur_pso = dev->copy_pso;
+                }
+                [enc setBuffer:st.src_buf offset:(NSUInteger)st.src_off atIndex:0];
+                [enc setBuffer:st.dst_buf offset:(NSUInteger)st.dst_off atIndex:1];
+                [enc setBytes:(push_host + st.push_off) length:8 atIndex:30];
+                cur_buf[0] = nil; cur_buf[1] = nil; cur_buf[30] = nil;
+                uint32_t total_threads = (uint32_t)((st.size + 3ull) / 4ull);
+                uint32_t gx = (total_threads + 255u) / 256u;
+                [enc dispatchThreadgroups:MTLSizeMake(gx ? gx : 1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        } else if (st.kind == LMTL_OP_FILL) {
+            if (st.size > 0) {
+                if (dev->fill_pso != cur_pso) {
+                    [enc setComputePipelineState:dev->fill_pso];
+                    cur_pso = dev->fill_pso;
+                }
+                uint32_t pc[2] = {(uint32_t)(st.size / 4ull), st.fill_val};
+                [enc setBuffer:st.dst_buf offset:(NSUInteger)st.dst_off atIndex:0];
+                [enc setBytes:pc length:8 atIndex:30];
+                cur_buf[0] = nil; cur_buf[30] = nil;
+                uint32_t gx = (pc[0] + 255u) / 256u;
+                if (gx > 0) {
+                    [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
+        }
+    }
+    [enc endEncoding];
+    double t0 = now_secs();
+    [cb commit];
+    [cb waitUntilCompleted];
+    double t1 = now_secs();
+    if (cb.status == MTLCommandBufferStatusError) {
+        set_err(err_out, err_cap, cb.error ? [[cb.error localizedDescription] UTF8String] : "MTLCommandBuffer execution error");
+        return -1;
+    }
+    if (out_total_secs) {
+        double gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
+        *out_total_secs = (gpu_dt > 0.0) ? gpu_dt : (t1 - t0);
+    }
+    return 0;
+}
+
+extern "C" int lmtl_run_ops(
+    LmtlDevice* dev,
+    const LmtlOp* ops,
+    size_t n_ops,
+    uint32_t iters,
+    double* out_mean_secs,
+    char* err_out,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (iters == 0 || n_ops == 0) {
+            if (out_mean_secs) *out_mean_secs = 0.0;
+            return 0;
+        }
+        std::vector<RecordedStep> steps;
+        std::vector<BufRef> refs;
+        std::vector<uint8_t> push_bytes;
+        build_recorded_steps(dev, ops, n_ops, iters, steps, refs, push_bytes);
+
+        std::lock_guard<std::mutex> lk(dev->mu);
+        uint64_t push_gpu_base = 0;
+        if (dev->use_metal4 && !push_bytes.empty()) {
+            ensure_dyn_push_locked(dev, push_bytes.size());
+            std::memcpy(dev->dyn_push_buf.contents, push_bytes.data(), push_bytes.size());
+            push_gpu_base = dev->dyn_push_buf.gpuAddress;
+        }
+        double total = 0.0;
+        int rc = execute_steps_locked(dev, steps, refs, push_bytes.data(), push_gpu_base, &total, err_out, err_cap);
+        if (rc == 0 && out_mean_secs) {
+            *out_mean_secs = total / (double)iters;
+        }
+        return rc;
+    }
+}
+
+extern "C" LmtlRecorded* lmtl_record_ops(
+    LmtlDevice* dev,
+    const LmtlOp* ops,
+    size_t n_ops,
+    char* err_out,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        auto* rec = new LmtlRecorded();
+        rec->push_mtl_buf = nil;
+        rec->push_gpu_base = 0;
+        rec->icb = nil;
+        rec->n_icb_cmds = 0;
+        build_recorded_steps(dev, ops, n_ops, 1, rec->steps, rec->buf_refs, rec->push_bytes);
+        if (rec->push_bytes.empty()) {
+            rec->push_bytes.resize(16, 0);
+        }
+        id<MTLBuffer> pb = [dev->device newBufferWithBytes:rec->push_bytes.data()
+                                                    length:rec->push_bytes.size()
+                                                   options:MTLResourceStorageModeShared];
+        if (!pb) {
+            set_err(err_out, err_cap, "failed to allocate RecordedCmd push buffer");
+            delete rec;
+            return nullptr;
+        }
+        rec->push_mtl_buf = pb;
+        rec->push_gpu_base = pb.gpuAddress;
+        {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            register_residency(dev, pb);
+        }
+
+        const char* icb_env = std::getenv("LUNATIC_ICB");
+        bool want_icb = (icb_env && std::strcmp(icb_env, "1") == 0);
+        bool all_icb_ok = want_icb && !rec->steps.empty();
+        for (const auto& st : rec->steps) {
+            if (!st.icb_ok) { all_icb_ok = false; break; }
+            if (st.kind == LMTL_OP_FILL && (st.size & 3ull) != 0) { all_icb_ok = false; break; }
+        }
+        if (all_icb_ok) {
+            uint32_t cmd_count = 0;
+            for (const auto& st : rec->steps) {
+                if (st.kind == LMTL_OP_DISPATCH || st.size > 0) ++cmd_count;
+            }
+            if (cmd_count > 0) {
+                MTLIndirectCommandBufferDescriptor* idesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+                idesc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+                idesc.inheritPipelineState = NO;
+                idesc.inheritBuffers = NO;
+                idesc.maxKernelBufferBindCount = 31;
+                id<MTLIndirectCommandBuffer> icb = [dev->device newIndirectCommandBufferWithDescriptor:idesc
+                                                                                       maxCommandCount:cmd_count
+                                                                                               options:MTLResourceStorageModeShared];
+                if (icb) {
+                    uint32_t ci = 0;
+                    bool force_next_bar = false;
+                    for (size_t idx = 0; idx < rec->steps.size(); ++idx) {
+                        const RecordedStep& st = rec->steps[idx];
+                        if (st.kind != LMTL_OP_DISPATCH && st.size == 0) {
+                            if (st.barrier_before) force_next_bar = true;
+                            continue;
+                        }
+                        id<MTLIndirectComputeCommand> icmd = [icb indirectComputeCommandAtIndex:ci];
+                        bool need_bar = (ci > 0) && (st.barrier_before || force_next_bar || st.kind == LMTL_OP_COPY);
+                        force_next_bar = (st.kind == LMTL_OP_COPY);
+                        if (need_bar) [icmd setBarrier]; else [icmd clearBarrier];
+                        if (st.kind == LMTL_OP_DISPATCH) {
+                            [icmd setComputePipelineState:st.pso];
+                            const BufRef* br = rec->buf_refs.data() + st.buf_first;
+                            for (uint32_t b = 0; b < st.n_bufs; ++b) {
+                                [icmd setKernelBuffer:br[b].buf offset:(NSUInteger)br[b].offset atIndex:b];
+                            }
+                            if (st.push_slot < 31 && st.push_len > 0) {
+                                [icmd setKernelBuffer:rec->push_mtl_buf offset:(NSUInteger)st.push_off atIndex:st.push_slot];
+                            }
+                            [icmd concurrentDispatchThreadgroups:MTLSizeMake(st.gx, st.gy, st.gz)
+                                           threadsPerThreadgroup:MTLSizeMake(st.lx, 1, 1)];
+                        } else if (st.kind == LMTL_OP_COPY) {
+                            [icmd setComputePipelineState:dev->copy_pso];
+                            [icmd setKernelBuffer:st.src_buf offset:(NSUInteger)st.src_off atIndex:0];
+                            [icmd setKernelBuffer:st.dst_buf offset:(NSUInteger)st.dst_off atIndex:1];
+                            [icmd setKernelBuffer:rec->push_mtl_buf offset:(NSUInteger)st.push_off atIndex:30];
+                            uint32_t total_threads = (uint32_t)((st.size + 3ull) / 4ull);
+                            uint32_t gx = (total_threads + 255u) / 256u;
+                            [icmd concurrentDispatchThreadgroups:MTLSizeMake(gx ? gx : 1, 1, 1)
+                                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        } else if (st.kind == LMTL_OP_FILL) {
+                            [icmd setComputePipelineState:dev->fill_pso];
+                            [icmd setKernelBuffer:st.dst_buf offset:(NSUInteger)st.dst_off atIndex:0];
+                            [icmd setKernelBuffer:rec->push_mtl_buf offset:(NSUInteger)st.push_off atIndex:30];
+                            uint32_t words = (uint32_t)(st.size / 4ull);
+                            uint32_t gx = (words + 255u) / 256u;
+                            [icmd concurrentDispatchThreadgroups:MTLSizeMake(gx ? gx : 1, 1, 1)
+                                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        ++ci;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(dev->mu);
+                        register_residency_alloc(dev, (id<MTLAllocation>)icb);
+                        flush_residency_locked(dev);
+                        id<MTLCommandBuffer> opt_cb = [dev->queue3 commandBuffer];
+                        if (@available(macos 15.0, *)) {
+                            if (dev->residency_set) [opt_cb useResidencySet:dev->residency_set];
+                        }
+                        id<MTLBlitCommandEncoder> blit = [opt_cb blitCommandEncoder];
+                        [blit optimizeIndirectCommandBuffer:icb withRange:NSMakeRange(0, ci)];
+                        [blit endEncoding];
+                        [opt_cb commit];
+                        [opt_cb waitUntilCompleted];
+                    }
+                    rec->icb = icb;
+                    rec->n_icb_cmds = ci;
+                }
+            }
+        }
+        return rec;
+    }
+}
+
+extern "C" int lmtl_submit_recorded(
+    LmtlDevice* dev,
+    LmtlRecorded* rec,
+    double* out_secs,
+    char* err_out,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lk(dev->mu);
+        if (rec->icb && rec->n_icb_cmds > 0) {
+            flush_residency_locked(dev);
+            if (dev->use_metal4) {
+                if (@available(macos 26.0, *)) {
+                    id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)dev->mtl4_queue;
+                    id<MTL4CommandAllocator> a4 = (id<MTL4CommandAllocator>)dev->mtl4_alloc;
+                    id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)dev->mtl4_cmdbuf;
+                    [a4 reset];
+                    [cb4 beginCommandBufferWithAllocator:a4];
+                    if (dev->residency_set) {
+                        [cb4 useResidencySet:dev->residency_set];
+                    }
+                    id<MTL4ComputeCommandEncoder> enc = [cb4 computeCommandEncoder];
+                    [enc executeCommandsInBuffer:rec->icb withRange:NSMakeRange(0, rec->n_icb_cmds)];
+                    [enc endEncoding];
+                    [cb4 endCommandBuffer];
+                    uint64_t target = ++dev->event_seq;
+                    id<MTL4CommandBuffer> cbs[1] = { cb4 };
+                    double t0 = now_secs();
+                    [q4 commit:cbs count:1];
+                    [q4 signalEvent:dev->shared_event value:target];
+                    wait_shared_event(dev, target);
+                    double t1 = now_secs();
+                    if (out_secs) *out_secs = (t1 - t0);
+                    return 0;
+                }
+            }
+            id<MTLCommandBuffer> cb = [dev->queue3 commandBufferWithUnretainedReferences];
+            if (@available(macos 15.0, *)) {
+                if (dev->residency_set) [cb useResidencySet:dev->residency_set];
+            }
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            [enc executeCommandsInBuffer:rec->icb withRange:NSMakeRange(0, rec->n_icb_cmds)];
+            [enc endEncoding];
+            double t0 = now_secs();
+            [cb commit];
+            [cb waitUntilCompleted];
+            double t1 = now_secs();
+            if (cb.status == MTLCommandBufferStatusError) {
+                set_err(err_out, err_cap, cb.error ? [[cb.error localizedDescription] UTF8String] : "ICB command buffer failed");
+                return -1;
+            }
+            if (out_secs) {
+                double gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
+                *out_secs = (gpu_dt > 0.0) ? gpu_dt : (t1 - t0);
+            }
+            return 0;
+        }
+        return execute_steps_locked(
+            dev,
+            rec->steps,
+            rec->buf_refs,
+            rec->push_bytes.data(),
+            rec->push_gpu_base,
+            out_secs,
+            err_out,
+            err_cap
+        );
+    }
+}
+
+extern "C" void lmtl_recorded_destroy(LmtlDevice* dev, LmtlRecorded* rec) {
+    if (!rec) return;
+    @autoreleasepool {
+        if (dev) {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            if (rec->push_mtl_buf) unregister_residency(dev, rec->push_mtl_buf);
+            if (rec->icb) unregister_residency_alloc(dev, (id<MTLAllocation>)rec->icb);
+        }
+        rec->push_mtl_buf = nil;
+        rec->icb = nil;
+        delete rec;
+    }
+}

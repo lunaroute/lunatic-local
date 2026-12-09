@@ -10,14 +10,15 @@ use crate::sample;
 use anyhow::{Context, Result};
 use gguf::Gguf;
 use kernels::elementwise::{self, Elem};
-use kernels::{attn_pipe, delta_pipe, matvec_f32, AttnPush, DeltaPush};
+use kernels::{attn_pipe, delta_pipe, AttnPush, DeltaPush};
 use sidecar::Sidecar;
 use vk::{Buf, Gpu, Pipe};
 use std::collections::HashMap;
 
 #[derive(Clone)]
-enum Step {
+pub(crate) enum Step {
     Fixed(usize, Vec<u8>, u32),
+    FixedNoBar(usize, Vec<u8>, u32),
     /// CPU-lane wait (pi == flag_wait_pi): spin on flags[idx] == seq.
     Flag(u32, u32, u32),
     /// CPU-lane publish: copy-engine the wave's (plane, scales) to the
@@ -36,7 +37,7 @@ enum Step {
 }
 
 #[derive(Clone, Copy)]
-enum Dyn {
+pub(crate) enum Dyn {
     RopeQ,
     RopeK,
     Append,
@@ -44,22 +45,29 @@ enum Dyn {
 }
 
 pub struct GpuDecode {
-    cfg: Config,
+    pub(crate) cfg: Config,
     /// B=3 verify schedule sharing this graph's weights and trunk state
     pub v: Verify,
+    /// Fast M=8 zero-blit verify & prefill schedule on Metal 4
+    pub v8: Option<Verify>,
     /// MTP draft block (eh_proj + blk.64 attn + shared head)
     pub mtp: MtpDraft,
-    pipes: Vec<Pipe>,
-    steps: Vec<Step>,
-    i_h: usize,        // residual stream (host writes the embedding row here)
-    i_argmax: usize,   // [1]
-    keep: Vec<Buf>,    // every buffer: weights, states, scratch, KV, h, out
+    pub(crate) pipes: Vec<Pipe>,
+    pub(crate) steps: Vec<Step>,
+    pub(crate) i_h: usize,        // residual stream (host writes the embedding row here)
+    pub(crate) i_argmax: usize,   // [1]
+    i_pos_buf: usize,             // [4] u32 dynamic position buffer for pre-recorded Metal 4 `cmd_m1`
+    cmd_m1: Option<vk::RecordedCmd>,
+    pub(crate) keep: Vec<Buf>,    // every buffer: weights, states, scratch, KV, h, out
+    pub(crate) kv_idx: Vec<(usize, usize)>,
+    pub(crate) i_ssm: usize,
+    pub(crate) i_conv_state: usize,
     reset_idx: Vec<(usize, usize)>, // (keep index, BYTES) of per-sequence state
     matvec_pipes: Vec<usize>,
-    matvecs: Vec<kernels::MatvecMeta>, // keeps matvec buffers alive
-    scale: f32,
-    vocab: u32,
-    ctx: u32,
+    pub(crate) matvecs: Vec<kernels::MatvecMeta>, // keeps matvec buffers alive
+    pub(crate) scale: f32,
+    pub(crate) vocab: u32,
+    pub(crate) ctx: u32,
     /// debug: run only the first N dispatches (None = full pass)
     pub debug_max_steps: Option<usize>,
     /// debug: time only the matvec dispatches (garbage output, valid timing)
@@ -68,9 +76,11 @@ pub struct GpuDecode {
     /// `pipes`; seq is the per-token handshake number
     pub lane: Option<cpu_lane::CpuLane>,
     lane_plan: Option<&'static cpu_lane::LanePlan>,
+    #[allow(dead_code)]
     cs_pi: Option<[usize; 5]>,
     flag_wait_pi: usize,
     /// act-plane keep-idx -> (sa keep-idx, twin keep-idx, twin sa keep-idx)
+    #[allow(dead_code)]
     twin_of: std::collections::HashMap<usize, (usize, usize, usize)>,
     /// (out keep-idx, wave parity) -> staging keep-idx (CPU-written rows)
     staging_of: std::collections::HashMap<(usize, usize), usize>,
@@ -267,15 +277,26 @@ impl GpuDecode {
             (i_ssm, n_gdn * hv * sk * sk * 4),
             (i_conv_state, n_gdn * 3 * cd * 4),
         ];
+        let i_pos_buf = {
+            let b = gpu.alloc(16)?;
+            keep.push(b);
+            keep.len() - 1
+        };
+        let i_am_vals = {
+            let b = gpu.alloc(64 * 4)?;
+            keep.push(b);
+            keep.len() - 1
+        };
+        let i_am_idxs = {
+            let b = gpu.alloc(64 * 4)?;
+            keep.push(b);
+            keep.len() - 1
+        };
 
 
         let mut pipes: Vec<Pipe> = Vec::new();
         let mut matvecs: Vec<kernels::MatvecMeta> = Vec::new();
-        let mut mv_idx: HashMap<String, usize> = HashMap::new(); // into pipes
-        let mut add_pipe = |p: Pipe| -> usize {
-            pipes.push(p);
-            pipes.len() - 1
-        };
+        let mut mv_idx: HashMap<String, usize> = Vec::with_capacity(0).into_iter().collect();
 
         // per-block elementwise pipes
         let mut rms_idx = HashMap::new();
@@ -285,6 +306,9 @@ impl GpuDecode {
         let mut gated_idx = HashMap::new();
         let mut qnorm_idx = HashMap::new();
         let mut knorm_idx = HashMap::new();
+        let mut attn_prep_idx = HashMap::new();
+        let mut attend_fused_idx = HashMap::new();
+        let mut conv_ab_idx = HashMap::new();
         let mut append_idx = HashMap::new();
         let mut attend_idx = HashMap::new();
         let mut gdn_seen = 0usize;
@@ -300,7 +324,11 @@ impl GpuDecode {
                 keep.push(wb);
                 keep.len() - 1
             };
-            let p = Elem::new(gpu, b!(i_h), b!(q8_xn), b!(wi), b!(sa_xn), b!(i_xn))?.pipe;
+            let p = if cfg!(target_os = "macos") {
+                Elem::new_ext(gpu, b!(i_h), b!(q8_xn), b!(wi), b!(sa_xn), b!(i_xn), b!(i_y), b!(i_pos_buf))?.pipe
+            } else {
+                Elem::new(gpu, b!(i_h), b!(q8_xn), b!(wi), b!(sa_xn), b!(i_xn))?.pipe
+            };
             rms_idx.insert(il, push_pipe(&mut pipes, p));
             // post norm: A=h, W=post_attention_norm, O=h_normed
             let w = dequant_full(g, &format!("blk.{il}.post_attention_norm.weight"))?;
@@ -310,7 +338,11 @@ impl GpuDecode {
                 keep.push(wb);
                 keep.len() - 1
             };
-            let p = Elem::new(gpu, b!(i_h), b!(q8_hnorm), b!(wi2), b!(sa_hnorm), b!(i_hnorm))?.pipe;
+            let p = if cfg!(target_os = "macos") {
+                Elem::new_ext(gpu, b!(i_h), b!(q8_hnorm), b!(wi2), b!(sa_hnorm), b!(i_hnorm), b!(i_y), b!(i_pos_buf))?.pipe
+            } else {
+                Elem::new(gpu, b!(i_h), b!(q8_hnorm), b!(wi2), b!(sa_hnorm), b!(i_hnorm))?.pipe
+            };
             post_idx.insert(il, push_pipe(&mut pipes, p));
 
             match cfg.block_kind(il) {
@@ -336,16 +368,40 @@ impl GpuDecode {
                     };
                     let p = Elem::new(gpu, b!(i_alpha), b!(i_beta), b!(iw), b!(iv), b!(i_gb))?.pipe;
                     ab_idx.insert(il, push_pipe(&mut pipes, p));
-                    // CONV: A=qkv, B=conv_state, W=conv1d, O=conv_out
+                    // CONV: A=qkv, B=conv_state, W=conv1d, O=conv_out (+ fused CONV_AB on macOS!)
                     let w = dequant_full(g, &format!("blk.{il}.ssm_conv1d.weight"))?;
-                    let iw = {
+                    let iw_conv = {
                         let wb = gpu.alloc(w.len() as u64 * 4)?;
                         gpu.write_buf(&wb, bytemuck::cast_slice(&w))?;
                         keep.push(wb);
                         keep.len() - 1
                     };
-                    let p = Elem::new(gpu, b!(i_qkv), b!(i_conv_state), b!(iw), b!(i_dummy), b!(i_conv))?.pipe;
+                    let p = Elem::new(gpu, b!(i_qkv), b!(i_conv_state), b!(iw_conv), b!(i_dummy), b!(i_conv))?.pipe;
                     conv_idx.insert(il, push_pipe(&mut pipes, p));
+                    if cfg!(target_os = "macos") {
+                        let mut dtb_ssa = Vec::with_capacity(dtb.len() + av.len());
+                        dtb_ssa.extend_from_slice(&dtb);
+                        dtb_ssa.extend_from_slice(&av);
+                        let i_ds = {
+                            let wb = gpu.alloc(dtb_ssa.len() as u64 * 4)?;
+                            gpu.write_buf(&wb, bytemuck::cast_slice(&dtb_ssa))?;
+                            keep.push(wb);
+                            keep.len() - 1
+                        };
+                        let p_cab = Elem::new_ext8(
+                            gpu,
+                            b!(i_qkv),
+                            b!(i_conv_state),
+                            b!(iw_conv),
+                            b!(i_ds),
+                            b!(i_conv),
+                            b!(i_alpha),
+                            b!(i_beta),
+                            b!(i_gb),
+                        )?
+                        .pipe;
+                        conv_ab_idx.insert(il, push_pipe(&mut pipes, p_cab));
+                    }
                     let _ = blk;
                     // GATED_NORM: A=gdn_attn, B=z, W=ssm_norm (in place)
                     let w = dequant_full(g, &format!("blk.{il}.ssm_norm.weight"))?;
@@ -384,10 +440,53 @@ impl GpuDecode {
                     kv_idx.push((ikv, ivv));
                     reset_idx.push((ikv, ctx as usize * nkv * hd * 2));
                     reset_idx.push((ivv, ctx as usize * nkv * hd * 2));
-                    let pa = attn_pipe(gpu, b!(i_k), b!(i_v), b!(ikv), b!(ivv), b!(i_argmax), b!(i_scores))?;
-                    let pe = attn_pipe(gpu, b!(i_qg), b!(i_v), b!(ikv), b!(ivv), b!(i_attn), b!(i_scores))?;
+                    let pa = if cfg!(target_os = "macos") {
+                        kernels::attn_pipe_pos(gpu, b!(i_k), b!(i_v), b!(ikv), b!(ivv), b!(i_argmax), b!(i_scores), b!(i_pos_buf))?
+                    } else {
+                        attn_pipe(gpu, b!(i_k), b!(i_v), b!(ikv), b!(ivv), b!(i_argmax), b!(i_scores))?
+                    };
+                    let pe = if cfg!(target_os = "macos") {
+                        kernels::attn_pipe_pos(gpu, b!(i_qg), b!(i_v), b!(ikv), b!(ivv), b!(i_attn), b!(i_scores), b!(i_pos_buf))?
+                    } else {
+                        attn_pipe(gpu, b!(i_qg), b!(i_v), b!(ikv), b!(ivv), b!(i_attn), b!(i_scores))?
+                    };
                     append_idx.insert(il, push_pipe(&mut pipes, pa));
                     attend_idx.insert(il, push_pipe(&mut pipes, pe));
+                    if cfg!(target_os = "macos") {
+                        let mut qkw = Vec::with_capacity(qn.len() + kn.len());
+                        qkw.extend_from_slice(&qn);
+                        qkw.extend_from_slice(&kn);
+                        let iqkw = {
+                            let wb = gpu.alloc(qkw.len() as u64 * 4)?;
+                            gpu.write_buf(&wb, bytemuck::cast_slice(&qkw))?;
+                            keep.push(wb);
+                            keep.len() - 1
+                        };
+                        let p_prep = Elem::new_ext8(
+                            gpu,
+                            b!(i_qfull),
+                            b!(i_v),
+                            b!(iqkw),
+                            b!(ikv),
+                            b!(i_qg),
+                            b!(i_k),
+                            b!(i_pos_buf),
+                            b!(ivv),
+                        )?
+                        .pipe;
+                        attn_prep_idx.insert(il, push_pipe(&mut pipes, p_prep));
+                        let p_af = kernels::attn_pipe_pos(
+                            gpu,
+                            b!(i_qg),
+                            b!(i_attn),
+                            b!(ikv),
+                            b!(ivv),
+                            b!(q8_attn),
+                            b!(sa_attn),
+                            b!(i_pos_buf),
+                        )?;
+                        attend_fused_idx.insert(il, push_pipe(&mut pipes, p_af));
+                    }
                 }
                 BlockKind::Mtp => {}
             }
@@ -396,15 +495,34 @@ impl GpuDecode {
             add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ffn_up.weight"), i_hnorm, q8_hnorm, sa_hnorm, i_upf)?;
             add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &format!("blk.{il}.ffn_down.weight"), i_gatef, q8_ffnmid, sa_ffnmid, i_y)?;
         }
-        // lm head
-        add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &"output.weight".to_string(), i_hnorm, q8_hnorm, sa_hnorm, i_logits)?;
+        // lm head (supports both untied `output.weight` and tied `token_embd.weight`!)
+        let out_w_name = if sc.tensor("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        add_matvec(gpu, sc, &keep, &mut pipes, &mut mv_idx, &mut matvecs, &out_w_name.to_string(), i_hnorm, q8_hnorm, sa_hnorm, i_logits)?;
 
         // shared pipes
         let l2 = push_pipe(&mut pipes, Elem::new(gpu, b!(i_conv), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
         let delta = push_pipe(&mut pipes, delta_pipe(gpu, b!(i_conv), b!(i_conv), b!(i_conv), b!(i_gb), b!(i_ssm), b!(i_gdn))?);
         let unsplit = push_pipe(&mut pipes, Elem::new(gpu, b!(i_qfull), b!(i_y), b!(i_h), b!(i_dummy), b!(i_qg))?.pipe);
-        let rope = push_pipe(&mut pipes, Elem::new(gpu, b!(i_qg), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
-        let rope_k = push_pipe(&mut pipes, Elem::new(gpu, b!(i_k), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
+        let rope = push_pipe(
+            &mut pipes,
+            if cfg!(target_os = "macos") {
+                Elem::new_ext(gpu, b!(i_qg), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax), b!(i_y), b!(i_pos_buf))?.pipe
+            } else {
+                Elem::new(gpu, b!(i_qg), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe
+            },
+        );
+        let rope_k = push_pipe(
+            &mut pipes,
+            if cfg!(target_os = "macos") {
+                Elem::new_ext(gpu, b!(i_k), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax), b!(i_y), b!(i_pos_buf))?.pipe
+            } else {
+                Elem::new(gpu, b!(i_k), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe
+            },
+        );
         let sigmul = push_pipe(&mut pipes, Elem::new(gpu, b!(i_attn), b!(i_qg), b!(i_h), b!(sa_attn), b!(q8_attn))?.pipe);
         let add = push_pipe(&mut pipes, Elem::new(gpu, b!(i_h), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
         let silu_mul = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gatef), b!(i_upf), b!(i_h), b!(sa_ffnmid), b!(q8_ffnmid))?.pipe);
@@ -415,15 +533,30 @@ impl GpuDecode {
             keep.push(wb);
             keep.len() - 1
         };
-        let out_norm = push_pipe(&mut pipes, Elem::new(gpu, b!(i_h), b!(q8_hnorm), b!(i_onw), b!(sa_hnorm), b!(i_hnorm))?.pipe);
+        let out_norm = push_pipe(
+            &mut pipes,
+            if cfg!(target_os = "macos") {
+                Elem::new_ext(gpu, b!(i_h), b!(q8_hnorm), b!(i_onw), b!(sa_hnorm), b!(i_hnorm), b!(i_y), b!(i_pos_buf))?.pipe
+            } else {
+                Elem::new(gpu, b!(i_h), b!(q8_hnorm), b!(i_onw), b!(sa_hnorm), b!(i_hnorm))?.pipe
+            },
+        );
         let argmax = push_pipe(&mut pipes, Elem::new(gpu, b!(i_logits), b!(i_y), b!(i_h), b!(i_dummy), b!(i_argmax))?.pipe);
+        let p_am1 = push_pipe(
+            &mut pipes,
+            kernels::inkling::pipe_ink_op_spec(gpu, kernels::inkling::OP_SOFTCAP_ARGMAX, b!(i_logits), b!(i_am_vals), b!(i_dummy), b!(i_am_idxs), b!(i_dummy), b!(i_dummy))?,
+        );
+        let p_am2 = push_pipe(
+            &mut pipes,
+            kernels::inkling::pipe_ink_op_spec(gpu, kernels::inkling::OP_ARGMAX_REDUCE, b!(i_am_vals), b!(i_dummy), b!(i_dummy), b!(i_am_idxs), b!(i_argmax), b!(i_dummy))?,
+        );
 
         // QUANT pipes: A=role f32, W=dummy, V=sa, OUT=q8
-        let quant_xn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_xn), b!(i_y), b!(i_h), b!(sa_xn), b!(q8_xn))?.pipe);
-        let quant_gdn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gdn), b!(i_y), b!(i_h), b!(sa_gdn), b!(q8_gdn))?.pipe);
-        let quant_hnorm = push_pipe(&mut pipes, Elem::new(gpu, b!(i_hnorm), b!(i_y), b!(i_h), b!(sa_hnorm), b!(q8_hnorm))?.pipe);
-        let quant_ffnmid = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gatef), b!(i_y), b!(i_h), b!(sa_ffnmid), b!(q8_ffnmid))?.pipe);
-        let quant_attn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_attn), b!(i_y), b!(i_h), b!(sa_attn), b!(q8_attn))?.pipe);
+        let _quant_xn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_xn), b!(i_y), b!(i_h), b!(sa_xn), b!(q8_xn))?.pipe);
+        let _quant_gdn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gdn), b!(i_y), b!(i_h), b!(sa_gdn), b!(q8_gdn))?.pipe);
+        let _quant_hnorm = push_pipe(&mut pipes, Elem::new(gpu, b!(i_hnorm), b!(i_y), b!(i_h), b!(sa_hnorm), b!(q8_hnorm))?.pipe);
+        let _quant_ffnmid = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gatef), b!(i_y), b!(i_h), b!(sa_ffnmid), b!(q8_ffnmid))?.pipe);
+        let _quant_attn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_attn), b!(i_y), b!(i_h), b!(sa_attn), b!(q8_attn))?.pipe);
 
         // ---- CPU lane (v1: IQ4_XS row-split on the plain graph) ----
         let share: f32 = std::env::var("QWEN_CPU_SHARE")
@@ -465,7 +598,7 @@ impl GpuDecode {
                        staging: &std::collections::HashMap<(usize, usize), usize>|
          -> Option<cpu_lane::Wave> {
             let mut ts: Vec<cpu_lane::CpuTensor> = Vec::new();
-            for (name, q8i, sai, outi) in specs {
+            for (name, q8i, _sai, outi) in specs {
                 let e = sc.tensor(name)?;
                 // v1: only the format the CPU kernel implements
                 if e.canonical != quant::Canonical::Iq4Xs {
@@ -477,7 +610,7 @@ impl GpuDecode {
                 }
                 // the CPU reads the twin (copy-engine published), not the
                 // GPU's L2-buffered plane
-                let (sa_i, tw_i, tw_sa_i) = *twins.get(q8i).expect("wave plane has no twin");
+                let (_sa_i, tw_i, tw_sa_i) = *twins.get(q8i).expect("wave plane has no twin");
                 let t = cpu_lane::CpuTensor {
                     codes: sc.codes(e).as_ptr(),
                     params: sc.params(e).as_ptr(),
@@ -499,7 +632,7 @@ impl GpuDecode {
             if ts.is_empty() {
                 return None;
             }
-            let (sa_i, tw_i, tw_sa_i) = *twins.get(&plane).expect("wave plane has no twin");
+            let (_sa_i, tw_i, tw_sa_i) = *twins.get(&plane).expect("wave plane has no twin");
             Some(cpu_lane::Wave {
                 input_flag: w * 32,
                 done_flag: w * 32 + 16,
@@ -561,16 +694,22 @@ impl GpuDecode {
 
         // ---- schedule ----
         let eps = cfg.rms_eps;
-        let rd = cfg.rope_dims;
+        let _rd = cfg.rope_dims;
         let scale = 1.0 / (hd as f32).sqrt();
         let e256 = e.div_ceil(256) as u32;
         let mut steps: Vec<Step> = Vec::new();
         let mut gdn_no = 0usize;
         let push = elementwise::push;
 
+        let fuse_add_norm = cfg!(target_os = "macos") && !cpu_on;
         for il in 0..cfg.n_layer() {
+            let norm_op = if fuse_add_norm && il > 0 {
+                elementwise::ADD_RMS_NORM_QUANT
+            } else {
+                elementwise::RMS_NORM_QUANT
+            };
             steps.push(Step::Fixed(
-                rms_idx[&il], push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0), 1,
+                rms_idx[&il], push(norm_op, e as u32, eps, 0.0, 0, 0, 0), 1,
             ));
             match cfg.block_kind(il) {
                 BlockKind::Gdn => {
@@ -609,32 +748,53 @@ impl GpuDecode {
                             unreachable!("participating wave with no tensors")
                         }
                     }
-                    steps.push(Step::Fixed(
-                        ab_idx[&il],
-                        push(elementwise::ALPHA_BETA, 0, 0.0, 0.0, hv as u32, 0, 0),
-                        hv.div_ceil(256) as u32,
-                    ));
-                    steps.push(Step::Fixed(
-                        conv_idx[&il],
-                        push(elementwise::CONV, cd as u32, 0.0, 0.0, 4, 0, (blk * 3 * cd) as u32),
-                        cd.div_ceil(256) as u32,
-                    ));
-                    steps.push(Step::Fixed(
-                        l2, push(elementwise::L2_GROUP, 0, eps, 0.0, cfg.n_group, sk as u32, 0),
-                        cfg.n_group,
-                    ));
-                    steps.push(Step::Fixed(
-                        l2, push(elementwise::L2_GROUP, 0, eps, 0.0, cfg.n_group, sk as u32, kd as u32),
-                        cfg.n_group,
-                    ));
-                    steps.push(Step::Fixed(
-                        delta,
-                        bytemuck::bytes_of(&DeltaPush {
-                            block: blk as u32, s_v: sk as u32, n_k_heads: cfg.n_group,
-                            q_base: 0, k_base: kd as u32, v_base: (2 * kd) as u32,
-                        }).to_vec(),
-                        hv as u32,
-                    ));
+                    if fuse_add_norm && sk == 128 {
+                        steps.push(Step::Fixed(
+                            conv_ab_idx[&il],
+                            push(elementwise::CONV_AB, cd as u32, 0.0, 0.0, 4, hv as u32, (blk * 3 * cd) as u32),
+                            cd.div_ceil(256) as u32,
+                        ));
+                        steps.push(Step::Fixed(
+                            delta,
+                            bytemuck::bytes_of(&DeltaPush {
+                                block: blk as u32,
+                                s_v: (sk as u32) | 0x8000_0000,
+                                n_k_heads: cfg.n_group | 0x8000_0000,
+                                q_base: eps.to_bits(),
+                                k_base: kd as u32,
+                                v_base: (2 * kd) as u32,
+                            })
+                            .to_vec(),
+                            (hv * 4) as u32,
+                        ));
+                    } else {
+                        steps.push(Step::Fixed(
+                            ab_idx[&il],
+                            push(elementwise::ALPHA_BETA, 0, 0.0, 0.0, hv as u32, 0, 0),
+                            hv.div_ceil(256) as u32,
+                        ));
+                        steps.push(Step::FixedNoBar(
+                            conv_idx[&il],
+                            push(elementwise::CONV, cd as u32, 0.0, 0.0, 4, 0, (blk * 3 * cd) as u32),
+                            cd.div_ceil(256) as u32,
+                        ));
+                        steps.push(Step::Fixed(
+                            l2, push(elementwise::L2_GROUP, 0, eps, 0.0, cfg.n_group, sk as u32, 0),
+                            cfg.n_group,
+                        ));
+                        steps.push(Step::FixedNoBar(
+                            l2, push(elementwise::L2_GROUP, 0, eps, 0.0, cfg.n_group, sk as u32, kd as u32),
+                            cfg.n_group,
+                        ));
+                        steps.push(Step::Fixed(
+                            delta,
+                            bytemuck::bytes_of(&DeltaPush {
+                                block: blk as u32, s_v: sk as u32, n_k_heads: cfg.n_group,
+                                q_base: 0u32, k_base: kd as u32, v_base: (2 * kd) as u32,
+                            }).to_vec(),
+                            hv as u32,
+                        ));
+                    }
                     steps.push(Step::Fixed(
                         gated_idx[&il],
                         push(elementwise::GATED_NORM_QUANT, 0, eps, 0.0, hv as u32, sk as u32, 0),
@@ -670,6 +830,13 @@ impl GpuDecode {
                     let name = aq.clone();
                     let mi = matvecs.iter().position(|m| m.name == name).unwrap();
                     steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
+                    if !axn_part {
+                        // Launch `attn_k` and `attn_v` in parallel with `attn_q` (same read-only `q8_xn`, disjoint outputs)!
+                        for kname in [ak.clone(), av.clone()] {
+                            let mi = matvecs.iter().position(|m| m.name == kname).unwrap();
+                            steps.push(Step::Fixed(mv_idx[&kname], matvecs[mi].push.clone(), matvecs[mi].groups));
+                        }
+                    }
                     if axn_part {
                         steps.push(Step::Flag(flag_wait_pi as u32, wave_no * 32 + 16, 0));
                         let specs = [
@@ -685,34 +852,79 @@ impl GpuDecode {
                             unreachable!()
                         }
                     }
-                    steps.push(Step::Fixed(
-                        unsplit,
-                        push(elementwise::UNSPLIT, (nh * hd) as u32, 0.0, 0.0, 0, hd as u32, 0),
-                        (nh * hd).div_ceil(256) as u32,
-                    ));
-                    steps.push(Step::Fixed(
-                        qnorm_idx[&il],
-                        push(elementwise::HEAD_NORM, 0, eps, 0.0, nh as u32, hd as u32, 0),
-                        nh as u32,
-                    ));
-                    steps.push(Step::Dyn(rope, nh as u32, Dyn::RopeQ, 0));
-                    for name in [format!("blk.{il}.attn_k.weight"), format!("blk.{il}.attn_v.weight")] {
-                        let mi = matvecs.iter().position(|m| m.name == name).unwrap();
-                        steps.push(Step::Fixed(mv_idx[&name], matvecs[mi].push.clone(), matvecs[mi].groups));
+                    if fuse_add_norm && !axn_part && hd == 256 {
+                        steps.push(Step::Fixed(
+                            attn_prep_idx[&il],
+                            push(
+                                elementwise::M1_ATTN_PREP_KV,
+                                (hd as u32) | ((nkv as u32) << 16),
+                                eps,
+                                cfg.rope_base,
+                                nh as u32,
+                                cfg.rope_dims,
+                                0xFFFF_FFFF,
+                            ),
+                            (nh + nkv) as u32,
+                        ));
+                        steps.push(Step::Fixed(
+                            attend_fused_idx[&il],
+                            bytemuck::bytes_of(&AttnPush {
+                                op: 3,
+                                pos: 0xFFFF_FFFF,
+                                ctx,
+                                n_heads: cfg.head_count,
+                                n_kv: cfg.head_count_kv,
+                                hd: cfg.head_dim,
+                                scale,
+                            })
+                            .to_vec(),
+                            nh as u32,
+                        ));
+                    } else {
+                        steps.push(Step::Fixed(
+                            unsplit,
+                            push(elementwise::UNSPLIT, (nh * hd) as u32, 0.0, 0.0, 0, hd as u32, 0),
+                            (nh * hd).div_ceil(256) as u32,
+                        ));
+                        if axn_part {
+                            steps.push(Step::Fixed(
+                                qnorm_idx[&il],
+                                push(elementwise::HEAD_NORM, 0, eps, 0.0, nh as u32, hd as u32, 0),
+                                nh as u32,
+                            ));
+                            steps.push(Step::Dyn(rope, nh as u32, Dyn::RopeQ, 0));
+                            for kname in [ak, av] {
+                                let mi = matvecs.iter().position(|m| m.name == kname).unwrap();
+                                steps.push(Step::Fixed(mv_idx[&kname], matvecs[mi].push.clone(), matvecs[mi].groups));
+                            }
+                            steps.push(Step::Fixed(
+                                knorm_idx[&il],
+                                push(elementwise::HEAD_NORM, 0, eps, 0.0, nkv as u32, hd as u32, 0),
+                                nkv as u32,
+                            ));
+                            steps.push(Step::Dyn(rope_k, nkv as u32, Dyn::RopeK, 0));
+                        } else {
+                            steps.push(Step::FixedNoBar(
+                                knorm_idx[&il],
+                                push(elementwise::HEAD_NORM, 0, eps, 0.0, nkv as u32, hd as u32, 0),
+                                nkv as u32,
+                            ));
+                            steps.push(Step::Fixed(
+                                qnorm_idx[&il],
+                                push(elementwise::HEAD_NORM, 0, eps, 0.0, nh as u32, hd as u32, 0),
+                                nh as u32,
+                            ));
+                            steps.push(Step::Dyn(rope, nh as u32, Dyn::RopeQ, 0));
+                            steps.push(Step::Dyn(rope_k, nkv as u32, Dyn::RopeK, 0));
+                        }
+                        steps.push(Step::Dyn(append_idx[&il], (nkv * hd / 256) as u32, Dyn::Append, 0));
+                        steps.push(Step::Dyn(attend_idx[&il], nh as u32, Dyn::Attend, 0));
+                        steps.push(Step::Fixed(
+                            sigmul,
+                            push(elementwise::SIGMUL_QUANT, (nh * hd) as u32, 0.0, 0.0, 0, 0, (nh * hd) as u32),
+                            (nh * hd).div_ceil(256) as u32,
+                        ));
                     }
-                    steps.push(Step::Fixed(
-                        knorm_idx[&il],
-                        push(elementwise::HEAD_NORM, 0, eps, 0.0, nkv as u32, hd as u32, 0),
-                        nkv as u32,
-                    ));
-                    steps.push(Step::Dyn(rope_k, nkv as u32, Dyn::RopeK, 0));
-                    steps.push(Step::Dyn(append_idx[&il], (nkv * hd / 256) as u32, Dyn::Append, 0));
-                    steps.push(Step::Dyn(attend_idx[&il], nh as u32, Dyn::Attend, 0));
-                    steps.push(Step::Fixed(
-                        sigmul,
-                        push(elementwise::SIGMUL_QUANT, (nh * hd) as u32, 0.0, 0.0, 0, 0, (nh * hd) as u32),
-                        (nh * hd).div_ceil(256) as u32,
-                    ));
                     let name = format!("blk.{il}.attn_output.weight");
                     let mi = matvecs.iter().position(|m| m.name == name).unwrap();
                     let aout_part = cpu_on && part(&name);
@@ -734,10 +946,16 @@ impl GpuDecode {
                 }
                 BlockKind::Mtp => {}
             }
-            steps.push(Step::Fixed(add, push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256));
-            steps.push(Step::Fixed(
-                post_idx[&il], push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0), 1,
-            ));
+            if fuse_add_norm {
+                steps.push(Step::Fixed(
+                    post_idx[&il], push(elementwise::ADD_RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0), 1,
+                ));
+            } else {
+                steps.push(Step::Fixed(add, push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256));
+                steps.push(Step::Fixed(
+                    post_idx[&il], push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0), 1,
+                ));
+            }
             let fg = format!("blk.{il}.ffn_gate.weight");
             let fu = format!("blk.{il}.ffn_up.weight");
             let h_part = cpu_on && (part(&fg) || part(&fu));
@@ -784,36 +1002,130 @@ impl GpuDecode {
                     unreachable!()
                 }
             }
-            steps.push(Step::Fixed(add, push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256));
+            if !fuse_add_norm {
+                steps.push(Step::Fixed(add, push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256));
+            }
         }
+        let final_norm_op = if fuse_add_norm { elementwise::ADD_RMS_NORM_QUANT } else { elementwise::RMS_NORM_QUANT };
         steps.push(Step::Fixed(
-            out_norm, push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0), 1,
+            out_norm, push(final_norm_op, e as u32, eps, 0.0, 0, 0, 0), 1,
         ));
-        let mi = matvecs.iter().position(|m| m.name == "output.weight").unwrap();
+        let mi = matvecs.iter().position(|m| m.name == out_w_name).unwrap();
         steps.push(Step::Fixed(
-            mv_idx["output.weight"], matvecs[mi].push.clone(), matvecs[mi].groups,
+            mv_idx[out_w_name], matvecs[mi].push.clone(), matvecs[mi].groups,
         ));
-        steps.push(Step::Fixed(
-            argmax, push(elementwise::ARGMAX, vocab, 0.0, 0.0, 0, 0, 0), 1,
-        ));
+        if fuse_add_norm {
+            let _ = argmax;
+            steps.push(Step::Fixed(
+                p_am1,
+                kernels::inkling::ink_op_push(kernels::inkling::OP_SOFTCAP_ARGMAX, vocab, 0, vocab, 0, 0, 0.0, 0.0),
+                64,
+            ));
+            steps.push(Step::Fixed(
+                p_am2,
+                kernels::inkling::ink_op_push(kernels::inkling::OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0),
+                1,
+            ));
+        } else {
+            let _ = (p_am1, p_am2);
+            steps.push(Step::Fixed(
+                argmax, push(elementwise::ARGMAX, vocab, 0.0, 0.0, 0, 0, 0), 1,
+            ));
+        }
 
         if cpu_on {
             lane_plan = Some(Box::leak(Box::new(cpu_lane::LanePlan { seq: 0, waves })));
         }
-        let v = build_verify(g, cfg, sc, gpu, &keep, &matvecs, &kv_idx, i_ssm, i_conv_state, ctx, 3)?;
+        let v = build_verify(g, cfg, sc, gpu, &keep, &matvecs, &kv_idx, i_ssm, i_conv_state, ctx, 3, false)?;
+        let v8 = if fuse_add_norm {
+            Some(build_verify(g, cfg, sc, gpu, &keep, &matvecs, &kv_idx, i_ssm, i_conv_state, ctx, 8, true)?)
+        } else {
+            None
+        };
         let mtp = build_mtp(g, cfg, sc, gpu, &matvecs, ctx)?;
+
+        // Pre-record the entire static Metal 4 command buffer (`cmd_m1`) using `i_pos_buf` for dynamic RoPE/KV pos!
+        let matvec_set: std::collections::HashSet<usize> = mv_idx.values().copied().collect();
+        let cmd_m1 = if fuse_add_norm {
+            let mut rec_pushes: Vec<Vec<u8>> = Vec::new();
+            for s in &steps {
+                if let Step::Dyn(_, _, which, tok) = s {
+                    let sentinel_p1 = -1.0f32 - (*tok as f32);
+                    rec_pushes.push(match which {
+                        Dyn::RopeQ => elementwise::push(
+                            elementwise::ROPE, 256, cfg.rope_base, sentinel_p1,
+                            cfg.head_count, cfg.rope_dims, 0,
+                        ),
+                        Dyn::RopeK => elementwise::push(
+                            elementwise::ROPE, 256, cfg.rope_base, sentinel_p1,
+                            cfg.head_count_kv, cfg.rope_dims, 0,
+                        ),
+                        Dyn::Append => bytemuck::bytes_of(&AttnPush {
+                            op: 0, pos: 0xFFFF_FFFF, ctx,
+                            n_heads: cfg.head_count, n_kv: cfg.head_count_kv,
+                            hd: cfg.head_dim, scale,
+                        }).to_vec(),
+                        Dyn::Attend => bytemuck::bytes_of(&AttnPush {
+                            op: 1, pos: 0xFFFF_FFFF, ctx,
+                            n_heads: cfg.head_count, n_kv: cfg.head_count_kv,
+                            hd: cfg.head_dim, scale,
+                        }).to_vec(),
+                    });
+                }
+            }
+            let mut rdi = 0usize;
+            let mut prev_mv = false;
+            let mut prev_rope_q = false;
+            let mut rec_items: Vec<vk::Item> = Vec::with_capacity(steps.len());
+            for s in &steps {
+                match s {
+                    Step::Fixed(pi, pushb, groups) => {
+                        let is_mv = matvec_set.contains(pi);
+                        let bar = !(is_mv && prev_mv);
+                        rec_items.push(vk::Item::Dispatch2(&pipes[*pi], pushb, *groups, 1, bar));
+                        prev_mv = is_mv;
+                        prev_rope_q = false;
+                    }
+                    Step::FixedNoBar(pi, pushb, groups) => {
+                        rec_items.push(vk::Item::Dispatch2(&pipes[*pi], pushb, *groups, 1, false));
+                        prev_mv = false;
+                        prev_rope_q = false;
+                    }
+                    Step::Dyn(pi, groups, which, _) => {
+                        let bar = !(matches!(which, Dyn::RopeK) && prev_rope_q);
+                        rec_items.push(vk::Item::Dispatch2(&pipes[*pi], &rec_pushes[rdi], *groups, 1, bar));
+                        rdi += 1;
+                        prev_mv = false;
+                        prev_rope_q = matches!(which, Dyn::RopeQ);
+                    }
+                    _ => {
+                        prev_mv = false;
+                        prev_rope_q = false;
+                    }
+                }
+            }
+            Some(gpu.record_items(&rec_items)?)
+        } else {
+            None
+        };
 
         let graph = GpuDecode {
             cfg: cfg.clone(),
             v,
+            v8,
             mtp,
             pipes,
             steps,
             i_h,
             i_argmax,
+            i_pos_buf,
+            cmd_m1,
             reset_idx,
             matvec_pipes: mv_idx.values().copied().collect(),
             keep,
+            kv_idx,
+            i_ssm,
+            i_conv_state,
             matvecs,
             scale,
             vocab,
@@ -853,6 +1165,17 @@ impl GpuDecode {
                 quant::dequant_block(canon, src, &mut emb[i * be..(i + 1) * be]);
             }
             gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&emb))?;
+        }
+
+        if let Some(ref cmd) = self.cmd_m1 {
+            if self.debug_max_steps.is_none() && !self.debug_only_matvecs {
+                let pos_arr = [pos, 0u32, 0u32, 0u32];
+                gpu.write_buf(&self.keep[self.i_pos_buf], bytemuck::cast_slice(&pos_arr))?;
+                let secs = gpu.submit_recorded(cmd)?;
+                let mut out_tok = [0u32; 1];
+                gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut out_tok))?;
+                return Ok((out_tok[0], secs));
+            }
         }
 
         // the lane must see the same seq the schedule's flags will carry
@@ -904,13 +1227,27 @@ impl GpuDecode {
         let mut fi = 0usize;
         let limit = self.debug_max_steps.unwrap_or(self.steps.len());
         let mut items: Vec<vk::Item> = Vec::with_capacity(limit + 4);
+        let mut prev_was_mv = false;
         for s in self.steps.iter().take(limit) {
             match s {
                 Step::Fixed(pi, push, groups) => {
-                    if self.debug_only_matvecs && !self.is_matvec_pipe(*pi) {
+                    let is_mv = self.is_matvec_pipe(*pi);
+                    if self.debug_only_matvecs && !is_mv {
                         continue;
                     }
-                    items.push(vk::Item::Dispatch(&self.pipes[*pi], push, *groups));
+                    // Consecutive matvecs in `GpuDecode` always read the same activation plane
+                    // and write disjoint role buffers (`ffn_gate`+`ffn_up`, `attn_k`+`attn_v`, `ssm_*`),
+                    // so omitting the barrier between them eliminates ~100+ wave-drain bubbles/token!
+                    let bar = !(is_mv && prev_was_mv);
+                    items.push(vk::Item::Dispatch2(&self.pipes[*pi], push, *groups, 1, bar));
+                    prev_was_mv = is_mv;
+                }
+                Step::FixedNoBar(pi, push, groups) => {
+                    if self.debug_only_matvecs {
+                        continue;
+                    }
+                    items.push(vk::Item::Dispatch2(&self.pipes[*pi], push, *groups, 1, false));
+                    prev_was_mv = false;
                 }
                 Step::Dyn(pi, groups, _, _) => {
                     if self.debug_only_matvecs {
@@ -918,6 +1255,7 @@ impl GpuDecode {
                     }
                     items.push(vk::Item::Dispatch(&self.pipes[*pi], &dyn_pushes[di], *groups));
                     di += 1;
+                    prev_was_mv = false;
                 }
                 Step::Flag(pi, _idx, _) => {
                     if self.debug_only_matvecs {
@@ -925,6 +1263,7 @@ impl GpuDecode {
                     }
                     items.push(vk::Item::Dispatch(&self.pipes[*pi as usize], &flag_pushes[fi], 1));
                     fi += 1;
+                    prev_was_mv = false;
                 }
                 Step::Publish(plane, _words, _idx, cs) => {
                     if self.debug_only_matvecs {
@@ -933,6 +1272,7 @@ impl GpuDecode {
                     let _ = plane;
                     items.push(vk::Item::Dispatch(&self.pipes[*cs as usize], &flag_pushes[fi], 1));
                     fi += 1;
+                    prev_was_mv = false;
                 }
                 Step::CopySsm(_, _) | Step::CopyConv(_, _) => {}
             }
@@ -1003,7 +1343,7 @@ impl GpuDecode {
             .take(n)
             .enumerate()
             .map(|(i, s)| match s {
-                Step::Fixed(pi, push, g) => format!(
+                Step::Fixed(pi, push, g) | Step::FixedNoBar(pi, push, g) => format!(
                     "{i}: Fixed(pi={pi}, push={:02x?}, g={g})",
                     &push[..push.len().min(12)]
                 ),
@@ -1117,17 +1457,92 @@ fn add_matvec_b(
     let (codes, params, tab) = (&meta.keep[0], &meta.keep[1], &meta.keep[2]);
     let k = plan.weights_per_row;
     let dummy = &keep[i_dummy];
-    if plan.use_kq
+    if cfg!(target_os = "macos")
+        && (4..=16).contains(&lanes)
+        && k % 256 == 0
+        && matches!(
+            plan.canonical,
+            Canonical::Q2K
+                | Canonical::Q3K
+                | Canonical::Q4K
+                | Canonical::Q5K
+                | Canonical::Q6K
+                | Canonical::Iq4Xs
+                | Canonical::Iq2Xxs
+                | Canonical::Iq2Xs
+                | Canonical::Iq2S
+                | Canonical::Iq3Xxs
+                | Canonical::Iq3S
+        )
+    {
+        let fmt: u32 = match plan.canonical {
+            Canonical::Q2K => 2,
+            Canonical::Q3K => 3,
+            Canonical::Q4K => 5,
+            Canonical::Q5K => 6,
+            Canonical::Q6K => 7,
+            Canonical::Iq4Xs => 14,
+            Canonical::Iq2Xxs => 15,
+            Canonical::Iq2Xs => 16,
+            Canonical::Iq2S => 17,
+            Canonical::Iq3Xxs => 18,
+            _ => 19,
+        };
+        let mut binds: Vec<&Buf> = vec![codes, params, &keep[q8], &keep[sa], &keep[out[0]], tab];
+        for m in 1..16 {
+            binds.push(if m < out.len() { &keep[out[m]] } else { dummy });
+        }
+        let p = gpu.new_pipe(
+            kernels::inkling::GEMM_KQ_SPV,
+            &binds,
+            16,
+            128,
+            &[(0, fmt), (1, plan.cb), (2, plan.pb), (3, 1)],
+        )?;
+        let pc = kernels::inkling::PcGemm {
+            n_rows: plan.rows,
+            n_blocks: k / 256,
+            n_tok: lanes as u32,
+            pad: 0,
+        };
+        pipes.push(p);
+        bmv.insert(
+            name.to_string(),
+            (
+                pipes.len() - 1,
+                bytemuck::bytes_of(&pc).to_vec(),
+                plan.rows.div_ceil(32),
+            ),
+        );
+    } else if plan.use_kq
         || plan.canonical == Canonical::Iq4Xs
         || matches!(plan.canonical, Canonical::Iq3Xxs | Canonical::Iq3S)
+        || (cfg!(target_os = "macos")
+            && matches!(plan.canonical, Canonical::Iq2Xxs | Canonical::Iq2Xs | Canonical::Iq2S)
+            && k % 256 == 0)
     {
-        // M = lanes tokens per sweep (kernels proven at M <= 4)
+        // M = lanes tokens per sweep (`o0..o7` supported up to M <= 8 on Metal 4!)
         let mspec = lanes as u32;
         if std::env::var_os("QWEN_MV_DEBUG").is_some() {
             eprintln!("add_matvec_b {name}: canonical={:?} mspec={mspec} rows={} k={}", plan.canonical, plan.rows, k);
         }
         let (spv, specs, extra): (&[u8], Vec<(u32, u32)>, Vec<&Buf>) = match plan.canonical {
             Canonical::Iq4Xs => (L4T_SPV, vec![(0, mspec)], vec![dummy]),
+            Canonical::Iq2Xxs => (
+                IQ3_SPV,
+                vec![(0, 15), (1, plan.cb), (2, plan.pb), (3, mspec)],
+                vec![tab, dummy],
+            ),
+            Canonical::Iq2Xs => (
+                IQ3_SPV,
+                vec![(0, 16), (1, plan.cb), (2, plan.pb), (3, mspec)],
+                vec![tab, dummy],
+            ),
+            Canonical::Iq2S => (
+                IQ3_SPV,
+                vec![(0, 17), (1, plan.cb), (2, plan.pb), (3, mspec)],
+                vec![tab, dummy],
+            ),
             Canonical::Iq3Xxs => (
                 IQ3_SPV,
                 vec![(0, 18), (1, plan.cb), (2, plan.pb), (3, mspec)],
@@ -1159,22 +1574,23 @@ fn add_matvec_b(
                 vec![dummy],
             ),
         };
+        let n_bind = lanes.max(4);
         // iq3 keeps its grid tables at binding 5, between o0 and o1;
-        // unused out slots (lanes < 4) bind dummies
+        // unused out slots bind dummies / out[0]
         let binds: Vec<&Buf> = if spv.as_ptr() == IQ3_SPV.as_ptr() {
             let mut v = vec![codes, params, &keep[q8], &keep[sa], &keep[out[0]], extra[0]];
-            for m in 1..4 {
+            for m in 1..n_bind {
                 v.push(if m < out.len() { &keep[out[m]] } else { extra[1] });
             }
             v
         } else {
-            // A/B: bind exactly like the proven probe shape — real-sized
-            // buffer in the dead trailing slot, never the 4-byte dummy
             let mut v = vec![codes, params, &keep[q8], &keep[sa]];
-            for m in 0..4 {
+            for m in 0..n_bind {
                 v.push(if m < out.len() { &keep[out[m]] } else { &keep[out[0]] });
             }
-            v.push(&keep[out[0]]);
+            if n_bind <= 4 {
+                v.push(&keep[out[0]]);
+            }
             v
         };
         let p = gpu.new_pipe(spv, &binds, 8, 256, &specs)?;
@@ -1191,6 +1607,48 @@ fn add_matvec_b(
                 plan.rows.div_ceil(8),
             ),
         );
+    } else if cfg!(target_os = "macos")
+        && matches!(plan.canonical, Canonical::F16 | Canonical::Bf16)
+        && k % 4 == 0
+    {
+        let one_row = plan.rows <= 264;
+        let is_f16 = plan.canonical == Canonical::F16;
+        let groups = if one_row { plan.rows } else { plan.rows.div_ceil(8) };
+        let pushb = kernels::qwen4::q4_op_push(
+            kernels::qwen4::Q4_OP_GEMV_BF16,
+            plan.rows,
+            k,
+            one_row as u32,
+            is_f16 as u32,
+            0,
+            0.0,
+            0.0,
+        );
+        for m in 0..lanes {
+            let p = kernels::qwen4::pipe_q4_op7(
+                gpu,
+                kernels::qwen4::Q4_OP_GEMV_BF16,
+                1,
+                codes,
+                &keep[x[m]],
+                &keep[out[m]],
+                params,
+                params,
+                params,
+                params,
+            )?;
+            pipes.push(p);
+            bmv.insert(format!("{name}#{m}"), (pipes.len() - 1, pushb.clone(), groups));
+        }
+        bmv.insert(name.to_string(), (usize::MAX, vec![], 0));
+    } else if cfg!(target_os = "macos") && plan.canonical == Canonical::Q8 && k % 32 == 0 {
+        let pushb = elementwise::push(elementwise::GEMV_Q8_ROW, k / 32, 0.0, 0.0, 0, 0, 0);
+        for m in 0..lanes {
+            let p = Elem::new(gpu, codes, params, &keep[x[m]], dummy, &keep[out[m]])?.pipe;
+            pipes.push(p);
+            bmv.insert(format!("{name}#{m}"), (pipes.len() - 1, pushb.clone(), plan.rows));
+        }
+        bmv.insert(name.to_string(), (usize::MAX, vec![], 0));
     } else {
         for m in 0..lanes {
             let p = gpu.new_pipe(
@@ -1255,6 +1713,10 @@ pub struct Verify {
     conv_len: usize,
     ssm_blk_bytes: u64,
     conv_blk_bytes: u64,
+    pub matvec_pipes: std::collections::HashSet<usize>,
+    pub debug_only_matvecs: bool,
+    steps_nosnap: Vec<Step>,
+    delta_batch_pipe: Option<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1270,6 +1732,7 @@ fn build_verify(
     i_conv_state: usize,
     ctx: u32,
     lanes: usize,
+    fast_v8: bool,
 ) -> Result<Verify> {
     let l = lanes;
     let e = cfg.n_embd as usize;
@@ -1291,11 +1754,6 @@ fn build_verify(
         .dims[1] as usize;
 
     let mut keep: Vec<Buf> = Vec::new();
-    fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
-        let b = gpu.alloc(bytes)?;
-        keep.push(b);
-        Ok(keep.len() - 1)
-    }
 
     fn alloc(keep: &mut Vec<Buf>, gpu: &Gpu, n: usize) -> Result<usize> {
         let b = gpu.alloc((n * 4) as u64)?;
@@ -1329,6 +1787,15 @@ fn build_verify(
     let q8_attn = alloc(&mut keep, gpu, l * nh * hd / 4 + 4)?;
     let sa_attn = alloc(&mut keep, gpu, l * nh * hd / 32 + 4)?;
     let i_dummy = alloc(&mut keep, gpu, 4)?;
+    let ssm_len = n_gdn * hv * sk * sk;
+    let conv_len = n_gdn * 3 * cd;
+    // `fast_v8` uses a single pre-step `snap_ssm[0]` (48.3 MB instead of 724 MB!) + compact `conv_hist` & `gb_hist`!
+    let n_ssm_snaps = if fast_v8 { 1 } else { l.saturating_sub(1) };
+    let snap_ssm: Vec<usize> = (0..n_ssm_snaps).map(|_| alloc(&mut keep, gpu, ssm_len).unwrap()).collect();
+    let snap_conv: Vec<usize> = (0..l.saturating_sub(1)).map(|_| alloc(&mut keep, gpu, conv_len).unwrap()).collect();
+    let i_conv_hist = if fast_v8 { alloc(&mut keep, gpu, n_gdn * l * cd)? } else { i_dummy };
+    let i_gb_hist   = if fast_v8 { alloc(&mut keep, gpu, n_gdn * l * 2 * hv)? } else { i_dummy };
+    let i_gdn_all   = if fast_v8 { alloc(&mut keep, gpu, l * inner)? } else { i_dummy };
     macro_rules! b {
         ($i:expr) => {
             &keep[$i as usize]
@@ -1352,7 +1819,6 @@ fn build_verify(
     let mut gated_idx = HashMap::new();
     let mut qnorm_idx = HashMap::new();
     let mut knorm_idx = HashMap::new();
-    let mut kv_no = 0usize;
     for il in 0..cfg.n_layer() {
         let w = dequant_full(g, &format!("blk.{il}.attn_norm.weight"))?;
         let wi = wup(gpu, &mut keep, &w)?;
@@ -1382,7 +1848,8 @@ fn build_verify(
                 let iv = wup(gpu, &mut keep, &av)?;
                 let mut v = vec![0usize; l];
                 for m in 0..l {
-                    let p = Elem::new(gpu, b!(r("alpha", m)), b!(r("beta", m)), b!(iw), b!(iv), b!(r("gb", m)))?.pipe;
+                    let out_gb = if fast_v8 { i_gb_hist } else { r("gb", m) };
+                    let p = Elem::new(gpu, b!(r("alpha", m)), b!(r("beta", m)), b!(iw), b!(iv), b!(out_gb))?.pipe;
                     v[m] = push_pipe(&mut pipes, p);
                 }
                 ab_idx.insert(il, v);
@@ -1390,7 +1857,9 @@ fn build_verify(
                 let iw = wup(gpu, &mut keep, &w)?;
                 let mut v = vec![0usize; l];
                 for m in 0..l {
-                    let p = Elem::new(gpu, b!(r("qkv", m)), tb(i_conv_state), b!(iw), b!(i_dummy), b!(r("conv", m)))?.pipe;
+                    let snap_c = if fast_v8 && m + 1 < l { snap_conv[m] } else { i_dummy };
+                    let out_c  = if fast_v8 { i_conv_hist } else { r("conv", m) };
+                    let p = Elem::new(gpu, b!(r("qkv", m)), tb(i_conv_state), b!(iw), b!(snap_c), b!(out_c))?.pipe;
                     v[m] = push_pipe(&mut pipes, p);
                 }
                 conv_idx.insert(il, v);
@@ -1398,7 +1867,8 @@ fn build_verify(
                 let iw = wup(gpu, &mut keep, &w)?;
                 let mut v = vec![0usize; l];
                 for m in 0..l {
-                    let p = Elem::new(gpu, b!(r("gdn", m)), b!(r("z", m)), b!(iw), b!(sa_gdn), b!(q8_gdn))?.pipe;
+                    let in_gdn = if fast_v8 { i_gdn_all } else { r("gdn", m) };
+                    let p = Elem::new(gpu, b!(in_gdn), b!(r("z", m)), b!(iw), b!(sa_gdn), b!(q8_gdn))?.pipe;
                     v[m] = push_pipe(&mut pipes, p);
                 }
                 gated_idx.insert(il, v);
@@ -1425,7 +1895,6 @@ fn build_verify(
                     v[m] = push_pipe(&mut pipes, p);
                 }
                 knorm_idx.insert(il, v);
-                kv_no += 1;
             }
             BlockKind::Mtp => {}
         }
@@ -1433,7 +1902,12 @@ fn build_verify(
         add_matvec_b(gpu, sc, tmatvecs, &keep, &mut pipes, &mut bmv, i_dummy, l, &format!("blk.{il}.ffn_up.weight"), (0..l).map(|m| r("hnorm", m)).collect::<Vec<_>>().as_slice(), q8_hnorm, sa_hnorm, (0..l).map(|m| r("upf", m)).collect::<Vec<_>>().as_slice())?;
         add_matvec_b(gpu, sc, tmatvecs, &keep, &mut pipes, &mut bmv, i_dummy, l, &format!("blk.{il}.ffn_down.weight"), (0..l).map(|m| r("gatef", m)).collect::<Vec<_>>().as_slice(), q8_ffnmid, sa_ffnmid, (0..l).map(|m| r("y", m)).collect::<Vec<_>>().as_slice())?;
     }
-    add_matvec_b(gpu, sc, tmatvecs, &keep, &mut pipes, &mut bmv, i_dummy, l, "output.weight", (0..l).map(|m| r("hnorm", m)).collect::<Vec<_>>().as_slice(), q8_hnorm, sa_hnorm, (0..l).map(|m| r("logits", m)).collect::<Vec<_>>().as_slice())?;
+    let out_w_name = if sc.tensor("output.weight").is_some() {
+        "output.weight"
+    } else {
+        "token_embd.weight"
+    };
+    add_matvec_b(gpu, sc, tmatvecs, &keep, &mut pipes, &mut bmv, i_dummy, l, out_w_name, (0..l).map(|m| r("hnorm", m)).collect::<Vec<_>>().as_slice(), q8_hnorm, sa_hnorm, (0..l).map(|m| r("logits", m)).collect::<Vec<_>>().as_slice())?;
 
     // shared per-token pipes
     let mut l2_idx = vec![0usize; l];
@@ -1445,11 +1919,14 @@ fn build_verify(
     let mut add_idx = vec![0usize; l];
     let mut silu_idx = vec![0usize; l];
     let mut argmax_idx = vec![0usize; l];
+    let mut am1_idx = vec![0usize; l];
+    let mut am2_idx = vec![0usize; l];
     let mut append_idx = HashMap::new();
     let mut attend_idx = HashMap::new();
     for m in 0..l {
         l2_idx[m] = push_pipe(&mut pipes, Elem::new(gpu, b!(r("conv", m)), b!(i_dummy), b!(i_dummy), b!(i_dummy), b!(i_dummy))?.pipe);
-        delta_idx[m] = push_pipe(&mut pipes, delta_pipe(gpu, b!(r("conv", m)), b!(r("conv", m)), b!(r("conv", m)), b!(r("gb", m)), tb(i_ssm), b!(r("gdn", m)))?);
+        let snap_s = if !fast_v8 && m + 1 < l { snap_ssm[m] } else { i_dummy };
+        delta_idx[m] = push_pipe(&mut pipes, kernels::delta_pipe_snap(gpu, b!(r("conv", m)), b!(r("conv", m)), b!(r("conv", m)), b!(r("gb", m)), tb(i_ssm), b!(r("gdn", m)), b!(snap_s))?);
         unsplit_idx[m] = push_pipe(&mut pipes, Elem::new(gpu, b!(r("qfull", m)), b!(i_dummy), b!(i_dummy), b!(i_dummy), b!(r("qg", m)))?.pipe);
         rope_idx[m] = push_pipe(&mut pipes, Elem::new(gpu, b!(r("qg", m)), b!(i_dummy), b!(i_dummy), b!(i_dummy), b!(i_dummy))?.pipe);
         rope_k_idx[m] = push_pipe(&mut pipes, Elem::new(gpu, b!(r("k", m)), b!(i_dummy), b!(i_dummy), b!(i_dummy), b!(i_dummy))?.pipe);
@@ -1457,7 +1934,36 @@ fn build_verify(
         add_idx[m] = push_pipe(&mut pipes, Elem::new(gpu, b!(r("h", m)), b!(r("y", m)), b!(i_dummy), b!(i_dummy), b!(i_dummy))?.pipe);
         silu_idx[m] = push_pipe(&mut pipes, Elem::new(gpu, b!(r("gatef", m)), b!(r("upf", m)), b!(i_dummy), b!(sa_ffnmid), b!(q8_ffnmid))?.pipe);
         argmax_idx[m] = push_pipe(&mut pipes, Elem::new(gpu, b!(r("logits", m)), b!(i_dummy), b!(i_dummy), b!(i_dummy), b!(r("argmax", m)))?.pipe);
+        if fast_v8 {
+            let av = alloc(&mut keep, gpu, 64)?;
+            let ai = alloc(&mut keep, gpu, 64)?;
+            am1_idx[m] = push_pipe(
+                &mut pipes,
+                kernels::inkling::pipe_ink_op_spec(gpu, kernels::inkling::OP_SOFTCAP_ARGMAX, b!(r("logits", m)), b!(av), b!(i_dummy), b!(ai), b!(i_dummy), b!(i_dummy))?,
+            );
+            am2_idx[m] = push_pipe(
+                &mut pipes,
+                kernels::inkling::pipe_ink_op_spec(gpu, kernels::inkling::OP_ARGMAX_REDUCE, b!(av), b!(i_dummy), b!(i_dummy), b!(ai), b!(r("argmax", m)), b!(i_dummy))?,
+            );
+        }
     }
+    let delta_batch_pipe = if fast_v8 && sk == 128 {
+        Some(push_pipe(
+            &mut pipes,
+            kernels::delta_pipe_snap(
+                gpu,
+                b!(i_conv_hist),
+                b!(i_conv_hist),
+                b!(i_conv_hist),
+                b!(i_gb_hist),
+                tb(i_ssm),
+                b!(i_gdn_all),
+                b!(snap_ssm[0]),
+            )?,
+        ))
+    } else {
+        None
+    };
     let onw = dequant_full(g, "output_norm.weight")?;
     let i_onw = wup(gpu, &mut keep, &onw)?;
     let mut out_norm_idx = vec![0usize; l];
@@ -1484,6 +1990,20 @@ fn build_verify(
     let mut block_ends: Vec<usize> = Vec::new();
     let mut gdn_no = 0usize;
     let mut attn_no = 0usize;
+    let mut matvec_pipes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (pi, _, _) in bmv.values() {
+        if *pi != usize::MAX {
+            matvec_pipes.insert(*pi);
+        }
+    }
+    let mut steps_nosnap: Vec<Step> = Vec::new();
+    let push_lane = |steps: &mut Vec<Step>, m: usize, pi: usize, p: Vec<u8>, g: u32| {
+        if fast_v8 && m > 0 {
+            steps.push(Step::FixedNoBar(pi, p, g));
+        } else {
+            steps.push(Step::Fixed(pi, p, g));
+        }
+    };
     let bstep = |steps: &mut Vec<Step>, name: &str| {
         let (pi, pushb, groups) = &bmv[name];
         if *pi != usize::MAX {
@@ -1497,11 +2017,13 @@ fn build_verify(
     };
     for il in 0..cfg.n_layer() {
         for m in 0..l {
-            steps.push(Step::Fixed(
+            push_lane(
+                &mut steps,
+                m,
                 rms_idx[&il][m],
                 push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, (m * e) as u32, 0, 0),
                 1,
-            ));
+            );
         }
         match cfg.block_kind(il) {
             BlockKind::Gdn => {
@@ -1511,39 +2033,82 @@ fn build_verify(
                 bstep(&mut steps, &format!("blk.{il}.attn_gate.weight"));
                 bstep(&mut steps, &format!("blk.{il}.ssm_beta.weight"));
                 bstep(&mut steps, &format!("blk.{il}.ssm_alpha.weight"));
-                for m in 0..l {
-                    steps.push(Step::Fixed(
-                        ab_idx[&il][m],
-                        push(elementwise::ALPHA_BETA, 0, 0.0, 0.0, hv as u32, 0, 0),
-                        hv.div_ceil(256) as u32,
-                    ));
-                    let conv_push = push(elementwise::CONV, cd as u32, 0.0, 0.0, 4, 0, (blk * 3 * cd) as u32);
-                    steps.push(Step::Fixed(conv_idx[&il][m], conv_push.clone(), cd.div_ceil(256) as u32));
-                    marks.insert(format!("b{il}.conv{m}"), steps.len());
-                    if m + 1 < l {
-                        // capture block blk's post-token-m conv window
-                        steps.push(Step::CopyConv(blk, m as u32));
+                if fast_v8 {
+                    for m in 0..l {
+                        let gb_off = ((blk * l + m) * 2 * hv) as u32;
+                        push_lane(
+                            &mut steps,
+                            m,
+                            ab_idx[&il][m],
+                            push(elementwise::ALPHA_BETA, 0, 0.0, 0.0, hv as u32, gb_off, 0),
+                            hv.div_ceil(256) as u32,
+                        );
                     }
-                    let l2q = push(elementwise::L2_GROUP, 0, eps, 0.0, cfg.n_group, sk as u32, 0);
-                    let l2k = push(elementwise::L2_GROUP, 0, eps, 0.0, cfg.n_group, sk as u32, kd as u32);
-                    steps.push(Step::Fixed(l2_idx[m], l2q, cfg.n_group));
-                    steps.push(Step::Fixed(l2_idx[m], l2k, cfg.n_group));
+                    for m in 0..l {
+                        let save_m = (m + 1 < l) as u32;
+                        let c_off  = ((blk * l + m) * cd) as u32;
+                        let conv_a1 = (c_off << 1) | save_m;
+                        let conv_push = push(elementwise::CONV, cd as u32, 0.0, 0.0, 4, conv_a1, (blk * 3 * cd) as u32);
+                        steps.push(Step::Fixed(conv_idx[&il][m], conv_push, cd.div_ceil(256) as u32));
+                    }
+                    let dbi = delta_batch_pipe.expect("sk == 128 on Qwen3.5");
+                    let eff_nk = cfg.n_group
+                        | 0x8000_0000
+                        | 0x4000_0000
+                        | ((l as u32) << 16)
+                        | ((l as u32) << 24);
                     let dpush = bytemuck::bytes_of(&DeltaPush {
-                        block: blk as u32, s_v: sk as u32, n_k_heads: cfg.n_group,
-                        q_base: 0, k_base: kd as u32, v_base: (2 * kd) as u32,
-                    }).to_vec();
-                    steps.push(Step::Fixed(delta_idx[m], dpush.clone(), hv as u32));
-                    marks.insert(format!("b{il}.delta{m}"), steps.len());
-                    if m + 1 < l {
-                        // capture block blk's post-token-m SSM slice
-                        steps.push(Step::CopySsm(blk, m as u32));
+                        block: blk as u32,
+                        s_v: sk as u32,
+                        n_k_heads: eff_nk,
+                        q_base: eps.to_bits(),
+                        k_base: kd as u32,
+                        v_base: ((2 * kd) as u32) | 0x8000_0000,
+                    })
+                    .to_vec();
+                    steps.push(Step::Fixed(dbi, dpush, hv as u32));
+                    for m in 0..l {
+                        push_lane(
+                            &mut steps,
+                            m,
+                            gated_idx[&il][m],
+                            push(elementwise::GATED_NORM_QUANT, (m * inner) as u32, eps, 0.0, hv as u32, sk as u32, (m * inner) as u32),
+                            hv as u32,
+                        );
                     }
-                    steps.push(Step::Fixed(
-                        gated_idx[&il][m],
-                        push(elementwise::GATED_NORM_QUANT, 0, eps, 0.0, hv as u32, sk as u32, (m * inner) as u32),
-                        hv as u32,
-                    ));
-                    marks.insert(format!("b{il}.gated{m}"), steps.len());
+                } else {
+                    for m in 0..l {
+                        steps.push(Step::Fixed(
+                            ab_idx[&il][m],
+                            push(elementwise::ALPHA_BETA, 0, 0.0, 0.0, hv as u32, 0, 0),
+                            hv.div_ceil(256) as u32,
+                        ));
+                        let conv_push = push(elementwise::CONV, cd as u32, 0.0, 0.0, 4, 0, (blk * 3 * cd) as u32);
+                        steps.push(Step::Fixed(conv_idx[&il][m], conv_push.clone(), cd.div_ceil(256) as u32));
+                        marks.insert(format!("b{il}.conv{m}"), steps.len());
+                        if m + 1 < l {
+                            steps.push(Step::CopyConv(blk, m as u32));
+                        }
+                        let l2q = push(elementwise::L2_GROUP, 0, eps, 0.0, cfg.n_group, sk as u32, 0);
+                        let l2k = push(elementwise::L2_GROUP, 0, eps, 0.0, cfg.n_group, sk as u32, kd as u32);
+                        steps.push(Step::Fixed(l2_idx[m], l2q, cfg.n_group));
+                        steps.push(Step::Fixed(l2_idx[m], l2k, cfg.n_group));
+                        let dpush = bytemuck::bytes_of(&DeltaPush {
+                            block: blk as u32, s_v: sk as u32, n_k_heads: cfg.n_group,
+                            q_base: 0, k_base: kd as u32, v_base: (2 * kd) as u32,
+                        }).to_vec();
+                        steps.push(Step::Fixed(delta_idx[m], dpush.clone(), hv as u32));
+                        marks.insert(format!("b{il}.delta{m}"), steps.len());
+                        if m + 1 < l {
+                            steps.push(Step::CopySsm(blk, m as u32));
+                        }
+                        steps.push(Step::Fixed(
+                            gated_idx[&il][m],
+                            push(elementwise::GATED_NORM_QUANT, 0, eps, 0.0, hv as u32, sk as u32, (m * inner) as u32),
+                            hv as u32,
+                        ));
+                        marks.insert(format!("b{il}.gated{m}"), steps.len());
+                    }
                 }
                 bstep(&mut steps, &format!("blk.{il}.ssm_out.weight"));
                 marks.insert(format!("b{il}.ssmout"), steps.len());
@@ -1552,86 +2117,183 @@ fn build_verify(
                 let bi = attn_no;
                 attn_no += 1;
                 bstep(&mut steps, &format!("blk.{il}.attn_q.weight"));
-                for m in 0..l {
-                    steps.push(Step::Fixed(
-                        unsplit_idx[m],
-                        push(elementwise::UNSPLIT, (nh * hd) as u32, 0.0, 0.0, 0, hd as u32, 0),
-                        (nh * hd).div_ceil(256) as u32,
-                    ));
-                    steps.push(Step::Fixed(
-                        qnorm_idx[&il][m],
-                        push(elementwise::HEAD_NORM, 0, eps, 0.0, nh as u32, hd as u32, 0),
-                        nh as u32,
-                    ));
-                    steps.push(Step::Dyn(rope_idx[m], nh as u32, Dyn::RopeQ, m as u32));
-                }
-                bstep(&mut steps, &format!("blk.{il}.attn_k.weight"));
-                bstep(&mut steps, &format!("blk.{il}.attn_v.weight"));
-                for m in 0..l {
-                    steps.push(Step::Fixed(
-                        knorm_idx[&il][m],
-                        push(elementwise::HEAD_NORM, 0, eps, 0.0, nkv as u32, hd as u32, 0),
-                        nkv as u32,
-                    ));
-                    steps.push(Step::Dyn(rope_k_idx[m], nkv as u32, Dyn::RopeK, m as u32));
-                    steps.push(Step::Dyn(append_idx[&bi][m], (nkv * hd / 256) as u32, Dyn::Append, m as u32));
-                    steps.push(Step::Dyn(attend_idx[&bi][m], nh as u32, Dyn::Attend, m as u32));
-                    steps.push(Step::Fixed(
-                        sigmul_idx[m],
-                        push(elementwise::SIGMUL_QUANT, (nh * hd) as u32, 0.0, 0.0, (m * nh * hd) as u32, 0, (nh * hd) as u32),
-                        (nh * hd).div_ceil(256) as u32,
-                    ));
+                if fast_v8 {
+                    bstep(&mut steps, &format!("blk.{il}.attn_k.weight"));
+                    bstep(&mut steps, &format!("blk.{il}.attn_v.weight"));
+                    for m in 0..l {
+                        push_lane(
+                            &mut steps,
+                            m,
+                            unsplit_idx[m],
+                            push(elementwise::UNSPLIT, (nh * hd) as u32, 0.0, 0.0, 0, hd as u32, 0),
+                            (nh * hd).div_ceil(256) as u32,
+                        );
+                    }
+                    for m in 0..l {
+                        push_lane(
+                            &mut steps,
+                            m,
+                            qnorm_idx[&il][m],
+                            push(elementwise::HEAD_NORM, 0, eps, 0.0, nh as u32, hd as u32, 0),
+                            nh as u32,
+                        );
+                    }
+                    for m in 0..l {
+                        steps.push(Step::FixedNoBar(
+                            knorm_idx[&il][m],
+                            push(elementwise::HEAD_NORM, 0, eps, 0.0, nkv as u32, hd as u32, 0),
+                            nkv as u32,
+                        ));
+                    }
+                    for m in 0..l {
+                        steps.push(Step::Dyn(rope_idx[m], nh as u32, Dyn::RopeQ, m as u32));
+                        steps.push(Step::Dyn(rope_k_idx[m], nkv as u32, Dyn::RopeK, m as u32));
+                        steps.push(Step::Dyn(append_idx[&bi][m], (nkv * hd / 256) as u32, Dyn::Append, m as u32));
+                        steps.push(Step::Dyn(attend_idx[&bi][m], nh as u32, Dyn::Attend, m as u32));
+                    }
+                    for m in 0..l {
+                        push_lane(
+                            &mut steps,
+                            m,
+                            sigmul_idx[m],
+                            push(elementwise::SIGMUL_QUANT, (nh * hd) as u32, 0.0, 0.0, (m * nh * hd) as u32, 0, (nh * hd) as u32),
+                            (nh * hd).div_ceil(256) as u32,
+                        );
+                    }
+                } else {
+                    for m in 0..l {
+                        steps.push(Step::Fixed(
+                            unsplit_idx[m],
+                            push(elementwise::UNSPLIT, (nh * hd) as u32, 0.0, 0.0, 0, hd as u32, 0),
+                            (nh * hd).div_ceil(256) as u32,
+                        ));
+                        steps.push(Step::Fixed(
+                            qnorm_idx[&il][m],
+                            push(elementwise::HEAD_NORM, 0, eps, 0.0, nh as u32, hd as u32, 0),
+                            nh as u32,
+                        ));
+                        steps.push(Step::Dyn(rope_idx[m], nh as u32, Dyn::RopeQ, m as u32));
+                    }
+                    bstep(&mut steps, &format!("blk.{il}.attn_k.weight"));
+                    bstep(&mut steps, &format!("blk.{il}.attn_v.weight"));
+                    for m in 0..l {
+                        steps.push(Step::Fixed(
+                            knorm_idx[&il][m],
+                            push(elementwise::HEAD_NORM, 0, eps, 0.0, nkv as u32, hd as u32, 0),
+                            nkv as u32,
+                        ));
+                        steps.push(Step::Dyn(rope_k_idx[m], nkv as u32, Dyn::RopeK, m as u32));
+                        steps.push(Step::Dyn(append_idx[&bi][m], (nkv * hd / 256) as u32, Dyn::Append, m as u32));
+                        steps.push(Step::Dyn(attend_idx[&bi][m], nh as u32, Dyn::Attend, m as u32));
+                        steps.push(Step::Fixed(
+                            sigmul_idx[m],
+                            push(elementwise::SIGMUL_QUANT, (nh * hd) as u32, 0.0, 0.0, (m * nh * hd) as u32, 0, (nh * hd) as u32),
+                            (nh * hd).div_ceil(256) as u32,
+                        ));
+                    }
                 }
                 bstep(&mut steps, &format!("blk.{il}.attn_output.weight"));
             }
             BlockKind::Mtp => {}
         }
         for m in 0..l {
-            steps.push(Step::Fixed(add_idx[m], push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256));
-            steps.push(Step::Fixed(
+            push_lane(&mut steps, m, add_idx[m], push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256);
+        }
+        for m in 0..l {
+            push_lane(
+                &mut steps,
+                m,
                 post_idx[&il][m],
                 push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, (m * e) as u32, 0, 0),
                 1,
-            ));
+            );
         }
         marks.insert(format!("b{il}.post1"), steps.len());
         bstep(&mut steps, &format!("blk.{il}.ffn_gate.weight"));
         bstep(&mut steps, &format!("blk.{il}.ffn_up.weight"));
         marks.insert(format!("b{il}.ffnup"), steps.len());
         for m in 0..l {
-            steps.push(Step::Fixed(
+            push_lane(
+                &mut steps,
+                m,
                 silu_idx[m],
                 push(elementwise::SILU_MUL_QUANT, ffn as u32, 0.0, 0.0, (m * ffn) as u32, 0, 0),
                 ffn.div_ceil(256) as u32,
-            ));
+            );
             marks.insert(format!("b{il}.silu{m}"), steps.len());
         }
         bstep(&mut steps, &format!("blk.{il}.ffn_down.weight"));
         marks.insert(format!("b{il}.ffndown"), steps.len());
         for m in 0..l {
-            steps.push(Step::Fixed(add_idx[m], push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256));
+            push_lane(&mut steps, m, add_idx[m], push(elementwise::ADD, e as u32, 0.0, 0.0, 0, 0, 0), e256);
         }
         block_ends.push(steps.len());
         marks.insert(format!("b{il}.end"), steps.len());
     }
     for m in 0..l {
-        steps.push(Step::Fixed(
+        push_lane(
+            &mut steps,
+            m,
             out_norm_idx[m],
             push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, (m * e) as u32, 0, 0),
             1,
-        ));
+        );
     }
-    bstep(&mut steps, "output.weight");
-    for m in 0..l {
-        steps.push(Step::Fixed(argmax_idx[m], push(elementwise::ARGMAX, vocab as u32, 0.0, 0.0, 0, 0, 0), 1));
+    bstep(&mut steps, out_w_name);
+    if fast_v8 {
+        for m in 0..l {
+            push_lane(
+                &mut steps,
+                m,
+                am1_idx[m],
+                kernels::inkling::ink_op_push(kernels::inkling::OP_SOFTCAP_ARGMAX, vocab as u32, 0, vocab as u32, 0, 0, 0.0, 0.0),
+                64,
+            );
+        }
+        for m in 0..l {
+            push_lane(
+                &mut steps,
+                m,
+                am2_idx[m],
+                kernels::inkling::ink_op_push(kernels::inkling::OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0),
+                1,
+            );
+        }
+    } else {
+        for m in 0..l {
+            steps.push(Step::Fixed(argmax_idx[m], push(elementwise::ARGMAX, vocab as u32, 0.0, 0.0, 0, 0, 0), 1));
+        }
     }
     let _ = scale;
-
-    let ssm_len = n_gdn * hv * sk * sk;
-    let conv_len = n_gdn * 3 * cd;
-    // one snapshot level per lane boundary: lanes-1 levels
-    let snap_ssm: Vec<usize> = (0..l.saturating_sub(1)).map(|_| alloc(&mut keep, gpu, ssm_len).unwrap()).collect();
-    let snap_conv: Vec<usize> = (0..l.saturating_sub(1)).map(|_| alloc(&mut keep, gpu, conv_len).unwrap()).collect();
+    if fast_v8 {
+        let conv_pipes: std::collections::HashSet<usize> = conv_idx.values().flat_map(|v| v.iter().copied()).collect();
+        let mut delta_pipes: std::collections::HashSet<usize> = delta_idx.iter().copied().collect();
+        if let Some(dbi) = delta_batch_pipe {
+            delta_pipes.insert(dbi);
+        }
+        steps_nosnap = steps
+            .iter()
+            .map(|st| match st {
+                Step::Fixed(pi, pb, g) if conv_pipes.contains(pi) => {
+                    let mut p2 = pb.clone();
+                    if p2.len() >= 24 {
+                        let a1 = u32::from_le_bytes([p2[20], p2[21], p2[22], p2[23]]) & !1u32;
+                        p2[20..24].copy_from_slice(&a1.to_le_bytes());
+                    }
+                    Step::Fixed(*pi, p2, *g)
+                }
+                Step::Fixed(pi, pb, g) if delta_pipes.contains(pi) => {
+                    let mut p2 = pb.clone();
+                    if p2.len() >= 24 {
+                        let vb = u32::from_le_bytes([p2[20], p2[21], p2[22], p2[23]]) & 0x3FFF_FFFF;
+                        p2[20..24].copy_from_slice(&vb.to_le_bytes());
+                    }
+                    Step::Fixed(*pi, p2, *g)
+                }
+                other => other.clone(),
+            })
+            .collect();
+    }
 
     let mut q8_idx = HashMap::new();
     q8_idx.insert("xn".to_string(), (q8_xn, sa_xn));
@@ -1659,6 +2321,10 @@ fn build_verify(
         conv_len,
         ssm_blk_bytes: (hv * sk * sk * 4) as u64,
         conv_blk_bytes: (3 * cd * 4) as u64,
+        matvec_pipes,
+        debug_only_matvecs: false,
+        steps_nosnap,
+        delta_batch_pipe,
     })
 }
 
@@ -1675,11 +2341,11 @@ fn build_verify(
 pub struct MtpDraft {
     pub debug_max_steps: Option<usize>,
     /// pass A: through t_h_nextn (no lm head) — the chain step
-    pub steps_a: Vec<Step>,
+    pub(crate) steps_a: Vec<Step>,
     /// pass B: full pass with lm head + argmax
-    pub steps_b: Vec<Step>,
+    pub(crate) steps_b: Vec<Step>,
     /// pass C: like B but reads emb slot 2
-    pub steps_c: Vec<Step>,
+    pub(crate) steps_c: Vec<Step>,
     pub pipes: Vec<Pipe>,
     pub keep: Vec<Buf>,
     pub i_h: usize,
@@ -1727,7 +2393,7 @@ fn add_draft_mv(
     let is_dp4a = plan.use_kq || plan.canonical == Canonical::Iq4Xs;
 
     let (codes_ref, params_ref, tab_ref): (&Buf, &Buf, &Buf);
-    if name == "output.weight" {
+    if name == "output.weight" || name == "token_embd.weight" {
         let m: &kernels::MatvecMeta = tmatvecs
             .iter()
             .find(|m| m.name == name)
@@ -1737,12 +2403,9 @@ fn add_draft_mv(
         tab_ref = &m.keep[2];
     } else {
         let e2 = sc.tensor(name).unwrap().clone();
-        let codes = gpu.alloc(e2.codes_len)?;
-        gpu.write_buf(&codes, sc.codes(&e2))?;
+        let codes = kernels::upload_sidecar_stream(gpu, sc, e2.codes_off, sc.codes(&e2))?;
         let params = if e2.params_len > 0 {
-            let pb = gpu.alloc(e2.params_len)?;
-            gpu.write_buf(&pb, sc.params(&e2))?;
-            pb
+            kernels::upload_sidecar_stream(gpu, sc, e2.params_off, sc.params(&e2))?
         } else {
             gpu.alloc(4)?
         };
@@ -1842,7 +2505,26 @@ fn build_mtp(
     tmatvecs: &[kernels::MatvecMeta],
     ctx: u32,
 ) -> Result<MtpDraft> {
-    let il = 64;
+    if cfg.nextn_layers == 0 {
+        return Ok(MtpDraft {
+            debug_max_steps: None,
+            steps_a: Vec::new(),
+            steps_b: Vec::new(),
+            steps_c: Vec::new(),
+            pipes: Vec::new(),
+            keep: Vec::new(),
+            i_h: 0,
+            i_emb: 0,
+            i_argmax: 0,
+            i_concat: 0,
+            q8_concat: 0,
+            sa_concat: 0,
+            i_kv: 0,
+            i_vv: 0,
+            kv_floats: 0,
+        });
+    }
+    let il = (cfg.block_count - cfg.nextn_layers) as usize;
     let e = cfg.n_embd as usize;
     let ffn = cfg.n_ff as usize;
     let hd = cfg.head_dim as usize;
@@ -1923,7 +2605,7 @@ fn build_mtp(
         (format!("blk.{il}.ffn_gate.weight"), q8_head, sa_head, i_h, i_gatef),
         (format!("blk.{il}.ffn_up.weight"), q8_head, sa_head, i_h, i_upf),
         (format!("blk.{il}.ffn_down.weight"), q8_ffnmid, sa_ffnmid, i_gatef, i_y),
-        ("output.weight".to_string(), q8_head, sa_head, i_h, i_logits),
+        (if sc.tensor("output.weight").is_some() { "output.weight".to_string() } else { "token_embd.weight".to_string() }, q8_head, sa_head, i_h, i_logits),
     ] {
         add_draft_mv(gpu, sc, tmatvecs, &mut keep, &mut pipes, &mut mvmeta, i_dummy, &name, xq, xs, x, out)?;
     }
@@ -1985,7 +2667,8 @@ fn build_mtp(
     };
     let mut steps_b = steps_a.clone();
     steps_b[0] = Step::Fixed(p_e2, push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, e as u32), 1);
-    mv(&mut steps_b, "output.weight");
+    let out_w_name = if sc.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
+    mv(&mut steps_b, out_w_name);
     steps_b.push(Step::Fixed(p_argmax, push(elementwise::ARGMAX, vocab as u32, 0.0, 0.0, 0, 0, 0), 1));
     let mut steps_c = steps_b.clone();
     steps_c[0] = Step::Fixed(p_e3, push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, (2 * e) as u32), 1);
@@ -2017,8 +2700,85 @@ impl GpuDecode {
         Ok(([v[0], v[1], v[2]], secs))
     }
 
+    pub fn verify8_step(
+        &self,
+        gpu: &Gpu,
+        g: &Gguf,
+        tokens: &[u32],
+        pos: u32,
+        save_backup: bool,
+    ) -> Result<(Vec<u32>, f64)> {
+        let v8 = self.v8.as_ref().context("v8 only enabled on Metal 4")?;
+        let sched = if !save_backup && !v8.steps_nosnap.is_empty() {
+            &v8.steps_nosnap
+        } else {
+            &v8.steps
+        };
+        self.verify_run_steps(gpu, g, v8, sched, tokens, pos)
+    }
+
+    pub fn reject8_restore(&self, gpu: &Gpu, accepted_lanes: usize) -> Result<()> {
+        let v8 = self.v8.as_ref().context("v8 only enabled on Metal 4")?;
+        if accepted_lanes == 0 || accepted_lanes >= v8.lanes {
+            return Ok(());
+        }
+        if let Some(dbi) = v8.delta_batch_pipe {
+            let n_gdn = (0..self.cfg.block_count)
+                .filter(|i| self.cfg.block_kind(*i) == BlockKind::Gdn)
+                .count();
+            let kd = self.cfg.key_dim() as u32;
+            let hv = self.cfg.dt_rank;
+            let sk = self.cfg.d_state;
+            let eff_nk = self.cfg.n_group
+                | 0x8000_0000
+                | 0x4000_0000
+                | ((accepted_lanes as u32) << 16)
+                | ((v8.lanes as u32) << 24);
+            let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(n_gdn);
+            for blk in 0..n_gdn {
+                pushes.push(
+                    bytemuck::bytes_of(&DeltaPush {
+                        block: blk as u32,
+                        s_v: sk,
+                        n_k_heads: eff_nk,
+                        q_base: self.cfg.rms_eps.to_bits(),
+                        k_base: kd,
+                        v_base: (2 * kd) | 0x4000_0000,
+                    })
+                    .to_vec(),
+                );
+            }
+            let mut items: Vec<vk::Item> = Vec::with_capacity(1 + n_gdn);
+            items.push(vk::Item::Copy(
+                &v8.keep[v8.snap_conv[accepted_lanes - 1]],
+                0,
+                &self.keep[v8.conv_state],
+                0,
+                (v8.conv_len * 4) as u64,
+            ));
+            for p in &pushes {
+                items.push(vk::Item::Dispatch2(&v8.pipes[dbi], p, hv, 1, false));
+            }
+            let _ = gpu.run_items(&items, 1)?;
+            return Ok(());
+        }
+        self.restore_level(gpu, v8, (accepted_lanes - 1) as u32)
+    }
+
     /// run one sweep of `v` (any lane count) over `tokens` at `pos`
     pub fn verify_run(&self, gpu: &Gpu, g: &Gguf, v: &Verify, tokens: &[u32], pos: u32) -> Result<(Vec<u32>, f64)> {
+        self.verify_run_steps(gpu, g, v, &v.steps, tokens, pos)
+    }
+
+    fn verify_run_steps(
+        &self,
+        gpu: &Gpu,
+        g: &Gguf,
+        v: &Verify,
+        sched: &[Step],
+        tokens: &[u32],
+        pos: u32,
+    ) -> Result<(Vec<u32>, f64)> {
         let e = self.cfg.n_embd as usize;
         anyhow::ensure!(tokens.len() == v.lanes, "{} lanes requested, graph has {}", tokens.len(), v.lanes);
         for (m, tok) in tokens.iter().enumerate() {
@@ -2041,7 +2801,7 @@ impl GpuDecode {
         }
 
         let mut dyn_pushes: Vec<Vec<u8>> = Vec::new();
-        for st in &v.steps {
+        for st in sched {
             if let Step::Dyn(_, _, which, tok) = st {
                 let pos = pos + tok;
                 dyn_pushes.push(match which {
@@ -2067,16 +2827,39 @@ impl GpuDecode {
             }
         }
         let mut di = 0usize;
-        let limit = v.debug_max_steps.unwrap_or(v.steps.len());
+        let limit = v.debug_max_steps.unwrap_or(sched.len());
         let mut items: Vec<vk::Item> = Vec::with_capacity(limit);
-        for st in self.v.steps.iter().take(limit) {
+        let mut prev_mv = false;
+        let mut prev_rope_q = false;
+        for st in sched.iter().take(limit) {
             match st {
                 Step::Fixed(pi, pushb, groups) => {
-                    items.push(vk::Item::Dispatch(&v.pipes[*pi], pushb, *groups));
+                    let is_mv = v.matvec_pipes.contains(pi);
+                    if v.debug_only_matvecs && !is_mv {
+                        continue;
+                    }
+                    let bar = !(is_mv && prev_mv);
+                    items.push(vk::Item::Dispatch2(&v.pipes[*pi], pushb, *groups, 1, bar));
+                    prev_mv = is_mv;
+                    prev_rope_q = false;
                 }
-                Step::Dyn(pi, groups, _, _) => {
-                    items.push(vk::Item::Dispatch(&v.pipes[*pi], &dyn_pushes[di], *groups));
+                Step::FixedNoBar(pi, pushb, groups) => {
+                    if v.debug_only_matvecs {
+                        continue;
+                    }
+                    items.push(vk::Item::Dispatch2(&v.pipes[*pi], pushb, *groups, 1, false));
+                    prev_mv = false;
+                    prev_rope_q = false;
+                }
+                Step::Dyn(pi, groups, which, _) => {
+                    if v.debug_only_matvecs {
+                        continue;
+                    }
+                    let bar = !(matches!(which, Dyn::RopeK) && prev_rope_q);
+                    items.push(vk::Item::Dispatch2(&v.pipes[*pi], &dyn_pushes[di], *groups, 1, bar));
                     di += 1;
+                    prev_mv = false;
+                    prev_rope_q = matches!(which, Dyn::RopeQ);
                 }
                 Step::Flag(..) | Step::Publish(..) => {
                     // the plain-graph-only handshake never appears in a
@@ -2102,10 +2885,17 @@ impl GpuDecode {
         }
         let secs = gpu.run_items(&items, 1)?;
         let mut out = Vec::with_capacity(v.lanes);
+        let u32_argmax = cfg!(target_os = "macos") && !v.matvec_pipes.is_empty();
         for m in 0..v.lanes {
-            let mut t = vec![0f32; 1];
-            gpu.read_buf(&v.keep[v.i_argmax[m]], bytemuck::cast_slice_mut(&mut t))?;
-            out.push(t[0] as u32);
+            if u32_argmax {
+                let mut t = [0u32; 1];
+                gpu.read_buf(&v.keep[v.i_argmax[m]], bytemuck::cast_slice_mut(&mut t))?;
+                out.push(t[0]);
+            } else {
+                let mut t = [0f32; 1];
+                gpu.read_buf(&v.keep[v.i_argmax[m]], bytemuck::cast_slice_mut(&mut t))?;
+                out.push(t[0] as u32);
+            }
         }
         Ok((out, secs))
     }
@@ -2395,7 +3185,6 @@ impl GpuDecode {
             ppos += l;
             h_src = l as u8;
         }
-        let t0 = std::time::Instant::now();
         // h_src carries over from the prefill: 0 = plain hnorm,
         // 1..=3 = verify element (h_src - 1)
         let mut out: Vec<u32> = Vec::new();
@@ -2563,6 +3352,7 @@ impl GpuDecode {
         for st in v.steps.iter().take(limit) {
             match st {
                 Step::Fixed(pi, pushb, groups) => items.push(vk::Item::Dispatch(&v.pipes[*pi], pushb, *groups)),
+                Step::FixedNoBar(pi, pushb, groups) => items.push(vk::Item::Dispatch2(&v.pipes[*pi], pushb, *groups, 1, false)),
                 Step::Dyn(pi, groups, _, _) => {
                     items.push(vk::Item::Dispatch(&v.pipes[*pi], &dyn_pushes[di], *groups));
                     di += 1;

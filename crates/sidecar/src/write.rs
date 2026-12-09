@@ -161,9 +161,14 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
     std::fs::rename(&tmp, out)?;
 
     // 5. the source is no longer needed in cache; the sidecar is the hot file
+    #[cfg(target_os = "linux")]
     if let Ok(c) = std::ffi::CString::new(g.path.to_string_lossy().as_bytes()) {
         unsafe {
-            libc::posix_fadvise(libc::open(c.as_ptr(), libc::O_RDONLY), 0, 0, libc::POSIX_FADV_DONTNEED);
+            let fd = libc::open(c.as_ptr(), libc::O_RDONLY);
+            if fd >= 0 {
+                libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+                libc::close(fd);
+            }
         }
     }
 

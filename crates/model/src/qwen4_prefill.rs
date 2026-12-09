@@ -240,6 +240,11 @@ impl Qwen4Prefill {
                       aux_out: &Buf,
                       bar: bool|
          -> Result<()> {
+            let (bm, bn, bm_lg, bn_lg) = if cfg!(target_os = "macos") {
+                (bm.min(64), bn.min(64), bm_lg.min(64), bn_lg.min(64))
+            } else {
+                (bm, bn, bm_lg, bn_lg)
+            };
             let fmt = mm_fmt(w.canon)?;
             let eff_m = if out_mode == 2 { w.rows / hc_arg } else { w.rows };
             let p = pipe_q4_mm(gpu, fmt, x_f16, out_mode, bm, bn, &keep[w.ci], &keep[w.pi], x_buf, y_buf, aux_in, aux_out)?;
@@ -713,7 +718,7 @@ impl Qwen4Prefill {
                                 n_tokens: n32,
                             };
                             pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                            meta.push((*pi, self.n_v_heads, 2, 1, *bar));
+                            meta.push((*pi, self.n_v_heads, kernels::Q4_GDN_CHUNK_GY, 1, *bar));
                         }
                         PfStep::QsaFa { pi_dense, pi_sparse, pi_iq_mm, pi_iq_mm_lg, iq_m, iq_k, pi_iq_prep, pi_idx_sc, pi_idx_top, pi_idx_union, qsa_idx, bar } => {
                             if !use_sparse {
@@ -869,7 +874,7 @@ impl Qwen4Prefill {
                 PfStep::Gdn { pi, gdn_idx, bar } => {
                     let pc = PcQ4GdnChunk { block: *gdn_idx, n_v_heads: self.n_v_heads, n_k_heads: self.n_k_heads, conv_dim: self.conv_dim, snap_stride: self.gdn_state_elems, n_tokens: n32 };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                    tagged.push(("gdn_chunk_cm", *pi, self.n_v_heads, 2, 1, *bar));
+                    tagged.push(("gdn_chunk_cm", *pi, self.n_v_heads, kernels::Q4_GDN_CHUNK_GY, 1, *bar));
                 }
                 PfStep::QsaFa { pi_dense, pi_sparse, pi_iq_mm, pi_iq_mm_lg, iq_m, iq_k, pi_iq_prep, pi_idx_sc, pi_idx_top, pi_idx_union, qsa_idx, bar } => {
                     if !use_sparse {

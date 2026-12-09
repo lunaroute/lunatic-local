@@ -74,30 +74,12 @@ fn upload_sidecar_tensor(
     name: &str,
 ) -> Result<(usize, usize, Canonical, Vec<u64>)> {
     let e = sc.tensor(name).with_context(|| format!("no tensor {name} in sidecar"))?;
-    let c_len = e.codes_len.next_multiple_of(4);
-    let cb = gpu.alloc(c_len.max(4))?;
-    let codes = sc.codes(e);
-    if codes.len() as u64 == c_len {
-        gpu.write_buf(&cb, codes)?;
-    } else {
-        let mut padded = vec![0u8; c_len as usize];
-        padded[..codes.len()].copy_from_slice(codes);
-        gpu.write_buf(&cb, &padded)?;
-    }
+    let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
     keep.push(cb);
     let ci = keep.len() - 1;
 
     let pi = if e.params_len > 0 {
-        let p_len = e.params_len.next_multiple_of(4);
-        let pb = gpu.alloc(p_len)?;
-        let params = sc.params(e);
-        if params.len() as u64 == p_len {
-            gpu.write_buf(&pb, params)?;
-        } else {
-            let mut padded = vec![0u8; p_len as usize];
-            padded[..params.len()].copy_from_slice(params);
-            gpu.write_buf(&pb, &padded)?;
-        }
+        let pb = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
         keep.push(pb);
         keep.len() - 1
     } else {
@@ -773,6 +755,13 @@ impl FlintGpu {
                       bn_lg: u32,
                       bar: bool|
          -> Result<()> {
+            let (bm, bn, bm_lg, bn_lg) = if cfg!(target_os = "macos") {
+                // On Apple Silicon, 64x64 (WG=128, 10 KiB SLM) runs 3-4 staggered WGs/core,
+                // hiding dequantization barriers to reach 93-96% of hardware matrix clock peak!
+                (bm.min(64), bn.min(64), bm_lg.min(64), bn_lg.min(64))
+            } else {
+                (bm, bn, bm_lg, bn_lg)
+            };
             let fmt = w.mm_fmt()?;
             let ws_buf = &keep[w.i_ws];
             // Use 2x-throughput hardware FP16 accumulators on NVFP4 (prescaled w_scale*32) and F16!

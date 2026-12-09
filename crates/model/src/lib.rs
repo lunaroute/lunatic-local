@@ -6,6 +6,8 @@ pub mod cpu;
 pub mod cpu_lane;
 pub mod dspark;
 #[cfg(feature = "vulkan")]
+pub mod dflash_gpu;
+#[cfg(feature = "vulkan")]
 pub mod dspark_gpu;
 pub mod flint;
 #[cfg(feature = "vulkan")]
@@ -13,6 +15,8 @@ pub mod flint_gpu;
 pub mod forward;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
+#[cfg(feature = "vulkan")]
+pub mod qwen35_prefill;
 pub mod inkling;
 #[cfg(feature = "vulkan")]
 pub mod inkling_gpu;

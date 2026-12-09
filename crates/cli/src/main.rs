@@ -3,6 +3,8 @@ use anyhow::bail;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+const DEFAULT_SIDECAR_ALIGN: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+
 fn sidecar_path(model: &Path) -> PathBuf {
     model.with_extension("qsc")
 }
@@ -11,7 +13,7 @@ fn open_or_build(model: &Path, align: u64) -> Result<sidecar::Sidecar> {
     let g = gguf::Gguf::open(model)?;
     let sc = sidecar_path(model);
     let stale = match sidecar::Sidecar::open(&sc) {
-        Ok(s) => s.needs_rebuild(&g),
+        Ok(s) => s.needs_rebuild(&g) || s.header().align < align,
         Err(_) => true,
     };
     if stale {
@@ -68,7 +70,7 @@ fn main() -> Result<()> {
     match positional.first().copied() {
         Some("sidecar") => {
             let model = positional.get(2).context("model path required")?;
-            let align = flag("--align", 4096);
+            let align = flag("--align", DEFAULT_SIDECAR_ALIGN);
             let sc = open_or_build(Path::new(model), align)?;
             println!("ok: {} tensors, codes+params, align {}", sc.header().tensors.len(), sc.header().align);
         }
@@ -124,7 +126,7 @@ fn main() -> Result<()> {
             {
                 let model = Path::new(positional.get(1).context("model path required")?);
                 let _g = gguf::Gguf::open(model)?;
-                let sc = open_or_build(model, flag("--align", 4096))?;
+                let sc = open_or_build(model, flag("--align", DEFAULT_SIDECAR_ALIGN))?;
                 let gpu = vk::Gpu::new()?;
                 let iters = flag("--iters", 3) as u32;
                 let chunk_gib: u64 = flag("--chunk-gib", 8);
@@ -225,7 +227,7 @@ fn main() -> Result<()> {
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
             let engine = {
                 if !model_path.is_dir() {
-                    let sc = open_or_build(model_path, 4096)?;
+                    let sc = open_or_build(model_path, DEFAULT_SIDECAR_ALIGN)?;
                     drop(sc);
                 }
                 serve::Engine::open_with_mmproj(

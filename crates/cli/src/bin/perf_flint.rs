@@ -36,12 +36,13 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     let g = Gguf::open(&model_path)?;
     let sc_path = model_path.with_extension("qsc");
+    let sc_align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
     let sc = match Sidecar::open(&sc_path) {
-        Ok(s) if !s.needs_rebuild(&g) => s,
+        Ok(s) if !s.needs_rebuild(&g) && s.header().align >= sc_align => s,
         _ => {
-            println!("building sidecar {} ...", sc_path.display());
+            println!("building sidecar {} (align {sc_align}) ...", sc_path.display());
             let ts = Instant::now();
-            let h = sidecar::build(&g, &sc_path, 4096)?;
+            let h = sidecar::build(&g, &sc_path, sc_align)?;
             println!("built sidecar: {} tensors in {:.1}s", h.tensors.len(), ts.elapsed().as_secs_f64());
             Sidecar::open(&sc_path)?
         }

@@ -10,6 +10,7 @@ path = "src/lib.rs"
 [features]
 default = ["vulkan"]
 vulkan = ["dep:vk", "dep:kernels", "model/vulkan", "serve/vulkan"]
+metal = ["vulkan", "model/metal", "serve/metal"]
 cuda = ["serve/cuda", "dep:cuda", "cuda/cuda"]
 
 [[bin]]

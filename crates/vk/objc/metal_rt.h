@@ -1,0 +1,112 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct LmtlDevice LmtlDevice;
+typedef struct LmtlBuf LmtlBuf;
+typedef struct LmtlPipeline LmtlPipeline;
+typedef struct LmtlRecorded LmtlRecorded;
+
+typedef struct {
+    char name[128];
+    uint32_t apple_family;       // 7=M1, 8=M2, 9=M3/M4, 10=M5 (NAX), 11=M6+
+    uint32_t has_metal4;         // 1 when macOS 26+ MTL4CommandQueue is active
+    uint32_t has_nax;            // 1 on Apple10+ (M5 GPU Neural Accelerators)
+    uint32_t has_bfloat;         // 1 on Apple8+ (M2+)
+    uint32_t max_threads_per_tg; // 1024 on Apple Silicon
+    uint32_t max_tg_mem_bytes;   // 32768 on Apple Silicon
+    uint64_t recommended_ws;     // recommendedMaxWorkingSetSize
+    uint64_t total_ram;          // hw.memsize
+    uint64_t max_buf_len;        // maxBufferLength
+    uint64_t page_size;          // 16384 on Apple Silicon
+} LmtlDeviceInfo;
+
+enum {
+    LMTL_OP_DISPATCH = 0,
+    LMTL_OP_COPY     = 1,
+    LMTL_OP_FILL     = 2,
+};
+
+typedef struct {
+    uint32_t kind;
+    uint32_t barrier_before;
+    // Dispatch fields
+    LmtlPipeline* pipe;
+    LmtlBuf* const* bufs;
+    uint32_t n_bufs;
+    const uint8_t* push_ptr;
+    uint32_t push_len;
+    uint32_t push_slot; // 30 when active, 0xFF when unused
+    uint32_t gx;
+    uint32_t gy;
+    uint32_t gz;
+    uint32_t lx;
+    // Copy / Fill fields
+    LmtlBuf* src;
+    uint64_t src_off;
+    LmtlBuf* dst;
+    uint64_t dst_off;
+    uint64_t size;
+    uint32_t fill_val;
+} LmtlOp;
+
+LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap);
+void lmtl_device_destroy(LmtlDevice* dev);
+void lmtl_device_get_info(LmtlDevice* dev, LmtlDeviceInfo* out_info);
+
+LmtlBuf* lmtl_buf_alloc(LmtlDevice* dev, uint64_t size, char* err_out, size_t err_cap);
+LmtlBuf* lmtl_buf_import(LmtlDevice* dev, void* host_ptr, uint64_t size, char* err_out, size_t err_cap);
+LmtlBuf* lmtl_buf_subview(LmtlBuf* parent, uint64_t offset, uint64_t size);
+void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf);
+void* lmtl_buf_host_ptr(LmtlBuf* buf);
+uint64_t lmtl_buf_gpu_addr(LmtlBuf* buf);
+uint64_t lmtl_buf_size(LmtlBuf* buf);
+
+LmtlPipeline* lmtl_pipeline_create(
+    LmtlDevice* dev,
+    const char* msl_src,
+    size_t msl_len,
+    const char* entry_name,
+    const uint32_t* spec_ids,
+    const uint32_t* spec_vals,
+    uint32_t n_specs,
+    char* err_out,
+    size_t err_cap
+);
+void lmtl_pipeline_destroy(LmtlPipeline* pipe);
+uint32_t lmtl_pipeline_max_threads(LmtlPipeline* pipe);
+uint32_t lmtl_pipeline_simd_width(LmtlPipeline* pipe);
+
+int lmtl_run_ops(
+    LmtlDevice* dev,
+    const LmtlOp* ops,
+    size_t n_ops,
+    uint32_t iters,
+    double* out_mean_secs,
+    char* err_out,
+    size_t err_cap
+);
+
+LmtlRecorded* lmtl_record_ops(
+    LmtlDevice* dev,
+    const LmtlOp* ops,
+    size_t n_ops,
+    char* err_out,
+    size_t err_cap
+);
+int lmtl_submit_recorded(
+    LmtlDevice* dev,
+    LmtlRecorded* rec,
+    double* out_secs,
+    char* err_out,
+    size_t err_cap
+);
+void lmtl_recorded_destroy(LmtlDevice* dev, LmtlRecorded* rec);
+
+#ifdef __cplusplus
+}
+#endif

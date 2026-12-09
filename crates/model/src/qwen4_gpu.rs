@@ -208,30 +208,12 @@ fn upload_sidecar_tensor(
     name: &str,
 ) -> Result<(usize, usize, Canonical, Vec<u64>)> {
     let e = sc.tensor(name).with_context(|| format!("no tensor {name} in sidecar"))?;
-    let c_len = e.codes_len.next_multiple_of(4);
-    let cb = gpu.alloc(c_len.max(4))?;
-    let codes = sc.codes(e);
-    if codes.len() as u64 == c_len {
-        gpu.write_buf(&cb, codes)?;
-    } else {
-        let mut padded = vec![0u8; c_len as usize];
-        padded[..codes.len()].copy_from_slice(codes);
-        gpu.write_buf(&cb, &padded)?;
-    }
+    let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
     keep.push(cb);
     let ci = keep.len() - 1;
 
     let pi = if e.params_len > 0 {
-        let p_len = e.params_len.next_multiple_of(4);
-        let pb = gpu.alloc(p_len)?;
-        let params = sc.params(e);
-        if params.len() as u64 == p_len {
-            gpu.write_buf(&pb, params)?;
-        } else {
-            let mut padded = vec![0u8; p_len as usize];
-            padded[..params.len()].copy_from_slice(params);
-            gpu.write_buf(&pb, &padded)?;
-        }
+        let pb = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
         keep.push(pb);
         keep.len() - 1
     } else {
@@ -286,9 +268,13 @@ impl DenseW {
     ) -> Result<(usize, Vec<u8>, u32)> {
         match self.canon {
             Canonical::Q8 => {
-                // Use 1-row/WG (8 warps cooperating on K) for small-row Q8 matrices (hc_down_inject,
-                // ssm_beta_alpha, sh_gate/up, attn_k/v) to saturate all 12 Xe3 cores!
-                let one_row = self.rows <= 512 && self.k >= 2048;
+                // For M >= 2 on Apple Silicon, `one_row = false` caches both K=8192 Hyper-Connection
+                // activation vectors in 18 KiB threadgroup SRAM across 8 rows/WG (8x less activation traffic!).
+                let one_row = if cfg!(target_os = "macos") && m >= 2 {
+                    self.rows < 128 && self.k >= 2048
+                } else {
+                    self.rows <= 512 && self.k >= 2048
+                };
                 let p = pipe_q8_m_opt(gpu, m, one_row, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: 0 };
                 let gx = if one_row { self.rows } else { self.rows.div_ceil(8) };
@@ -317,7 +303,9 @@ impl DenseW {
             }
             Canonical::Bf16 | Canonical::F16 => {
                 let d = &keep[i_dummy];
-                let one_row = self.rows <= 256 && self.k >= 1024;
+                // Include `rows == 260` (`hc_low_rank=256 + hc_mult=4` in Qwen4 `w_hc_down`, K=8192)
+                // so all 82 Hyper-Connection down-projections launch 260 1-row WGs (zero 33-WG tail waste on 10c M4!).
+                let one_row = self.rows <= 264 && self.k >= 1024;
                 let is_f16 = u32::from(self.canon == Canonical::F16);
                 let p = pipe_q4_op(gpu, Q4_OP_GEMV_BF16, m, &keep[self.ci], &keep[x_f32], &keep[out], d, d, d)?;
                 let push = q4_op_push(Q4_OP_GEMV_BF16, self.rows, self.k, one_row as u32, is_f16, 0, 0.0, 0.0);

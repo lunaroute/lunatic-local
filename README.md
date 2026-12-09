@@ -13,7 +13,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 | **AMD RDNA 3.5 APUs** (Radeon 890M `gfx1150` / Strix Halo `gfx1151`, UMA) | Vulkan compute (`RADV`, INT8/FP16 WMMA + ACE) | **Supported** (tuned & benchmarked) |
 | **Intel Panther Lake** (Arc B390 / Xe3 iGPU, UMA) | Vulkan compute | **Supported** (tuned & benchmarked) |
 | **AMD discrete GPUs** (RDNA 3 / RDNA 4) | Vulkan compute (`RADV`) | **Supported** (Wave32 WMMA + Wave64 GEMV) |
-| **Apple Silicon (Mac)** | Metal | **Planned** |
+| **Apple Silicon (M1–M4 / M5+)** | Native **Metal 4** (`MTL4CommandQueue` + `MTL4ArgumentTable` + `MTLResidencySet` + `simdgroup_matrix` / M5 `NAX`) | **Supported** (tuned & benchmarked on 10-core Apple M4) |
 
 ## Features
 
@@ -80,8 +80,13 @@ git tag v0.3.0 && git push origin v0.3.0
 ### Build from source
 
 ```bash
-# Default Vulkan build (Intel/AMD/Linux with glslc)
+# Default build (macOS compiles the native Metal 4 backend + 27 hand-written MSL shaders via Xcode `metal`; Linux compiles Vulkan via `glslc`)
 cargo build --release --bin lunatic-local
+
+# Apple Silicon Metal 4 benchmark & speculative decoding harness (`--pp`, `M=1` decode, `--lookup`, `--dflash` + 2-branch Weaver tree)
+CARGO_PROFILE_RELEASE_LTO=thin cargo build --release --bin perf_graph
+./target/release/perf_graph --model models/Qwen3.5-4B-IQ4_XS.gguf --pp 512
+./target/release/perf_graph --model models/Qwen3.5-4B-IQ4_XS.gguf --dflash models/qwen35-4b-dflash-Q4_K_M.gguf --n-gen 256
 
 # Native NVIDIA Blackwell CUDA build (sm_120a, no glslc/Vulkan required)
 CUDA_SM=sm_120a cargo build --release --no-default-features --features cuda --bins
@@ -479,13 +484,34 @@ crates/
   gguf/       Zero-copy GGUF parser and metadata/tensor reader
   quant/      De/quantization tables, dp4a reference GEMV, canonical layouts
   sidecar/    Aligned .qsc weight-relayout cache builder & mmap loader
-  vk/         Vulkan device/buffer/pipeline cache, pre-recorded command buffers, GLSL shaders
-  kernels/    SPIR-V build script, kernel wrappers, GPU-vs-CPU parity tests
-  model/      Model configs, CPU reference oracles, GPU decode graphs (inkling2_loop, qwen4exp, flint, qwen35, dspark)
+  vk/         Vulkan (Linux) & native Metal 4 (macOS: MTL4CommandQueue/ArgumentTable/ResidencySet + 27 MSL shaders) runtime
+  kernels/    SPIR-V / Metal build script, kernel wrappers, GPU-vs-CPU parity & M4 silicon ceiling benchmarks
+  model/      Model configs, CPU reference oracles, GPU decode/prefill graphs (inkling2_loop, qwen4exp, flint, qwen35, dflash_gpu, dspark_gpu)
   tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
   serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
   cli/        `lunatic-local` CLI binary + benchmark/profiling tools
 ```
+
+## Verified Apple Silicon (10-Core Apple M4, 16 GiB UMA, Metal 4) Benchmarks
+
+Measured live head-to-head on a 10-core Apple M4 (`MTLGPUFamilyApple9`, `96.4 GB/s` measured streaming DRAM ceiling, `3.584 TFLOPS/s` FP32/FP16 matrix ceiling, macOS 26.6.2) using identical `.gguf` files:
+
+### Prompt Prefill (`pp512`) & Plain `M=1` Decode (`Qwen3.5-4B`, 436 dispatches/token)
+
+| Checkpoint | `lunatic-local` (Metal 4) | `llama.cpp` (Metal) | `Ollama 0.40.21` | `mistral.rs v0.9.5` | `mlx-lm 0.32.2` *(safetensors)* |
+|---|---|---|---|---|---|
+| `Qwen3.5-4B-Q4_K_M.gguf` (`pp512` / `tg`) | **`425.6 tok/s`** / **`33.91–34.81 tok/s`** | `392.7` / `32.25` | `312.0` / `31.86` | `358.4` / `30.60` | — |
+| `Qwen3.5-4B-IQ4_XS.gguf` (`pp512` / `tg`) | **`431.0 tok/s`** / **`37.35–39.02 tok/s`** | `406.9` / `35.73` | `368.9` / `35.50` | *(unsupported)* | `428.6` / `38.88` *(MLX-4bit)* |
+| `Qwen3.5-4B-UD-IQ3_XXS.gguf` (`pp512` / `tg`) | **`418.5 tok/s`** / **`41.15–43.25 tok/s`** | `408.4` / `38.06` | `357.5` / `37.66` | *(unsupported)* | `430.5` / `47.41` *(MLX-3bit)* |
+
+### Lossless Speculative Decoding (`--lookup` & Native Metal 4 `DFlash + Weaver` Block Diffusion)
+
+| Workload (`Qwen3.5-4B-IQ4_XS.gguf`) | `lunatic-local` (Metal 4) | `llama.cpp` (`llama-lookup` / `llama-cli -md`) | `uzu 0.7.7` *(mirai-m:4)* |
+|---|---|---|---|
+| **Code Refactor (`--lookup`, 96 tok)** | **`114.3–142.8 tok/s`** *(up to `209.0 tok/s` burst)* | `99.1–103.5 tok/s` | — |
+| **Open-Ended Math Derivation (`--dflash`, 256 tok)** | **`119.3 tok/s`** *(`7.76 tok/step`, `Q4_K_M`: `104.6 tok/s`)* | `67.1–67.8 tok/s` *(+76%)* | `108.8–113.1 tok/s` |
+| **Open-Ended Python Code (`--dflash`, 256 / 512 tok)** | **`95.2 tok/s`** *(`Q4_K_M` 512t: `98.9 tok/s`, Weaver 2-branch)* | `67.1 tok/s` *(+42%)* | — |
+| **Reasoning (`<think>`, `--dflash`, 128 / 256 tok)** | **`94.9 tok/s`** / **`59.6 tok/s`** *(Weaver 2-branch)* | `67.8 tok/s` / `55.2 tok/s` | — |
 
 ## Development & Testing
 

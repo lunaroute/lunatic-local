@@ -66,6 +66,7 @@ unsafe impl Send for LanePlan {}
 unsafe impl Sync for LanePlan {}
 
 pub struct CpuLane {
+    #[allow(dead_code)]
     n: u32,
     stop: Arc<AtomicBool>,
     armed_seq: Arc<AtomicU32>,
@@ -174,24 +175,32 @@ impl CpuLane {
                                 mine_chunks.push((ts, lo, hi));
                             }
                         }
-                        // push written rows to DRAM: GPU loads (shaders and
-                        // the copy engine alike) do not snoop CPU-LLC-dirty
-                        // lines; clflushopt is ~20 cycles per 64B line.
-                        for &(t, lo, hi) in &mine_chunks {
-                            let base = t.out as usize + lo as usize * 4;
-                            let end = t.out as usize + hi as usize * 4;
-                            let mut p = base & !63usize;
-                            while p < end {
-                                unsafe { std::arch::x86_64::_mm_clflush(p as *const u8) };
-                                p += 64;
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            // push written rows to DRAM: GPU loads (shaders and
+                            // the copy engine alike) do not snoop CPU-LLC-dirty
+                            // lines; clflushopt is ~20 cycles per 64B line.
+                            for &(t, lo, hi) in &mine_chunks {
+                                let base = t.out as usize + lo as usize * 4;
+                                let end = t.out as usize + hi as usize * 4;
+                                let mut p = base & !63usize;
+                                while p < end {
+                                    unsafe { std::arch::x86_64::_mm_clflush(p as *const u8) };
+                                    p += 64;
+                                }
                             }
+                            // every worker drains its WC buffers (the staging
+                            // row writes) before signaling completion — the
+                            // tail of a contiguous run would otherwise linger
+                            // in the write-combining buffer (only the last
+                            // 64B-aligned fragment flushes itself).
+                            unsafe { core::arch::asm!("sfence", options(nostack)) };
                         }
-                        // every worker drains its WC buffers (the staging
-                        // row writes) before signaling completion — the
-                        // tail of a contiguous run would otherwise linger
-                        // in the write-combining buffer (only the last
-                        // 64B-aligned fragment flushes itself).
-                        unsafe { core::arch::asm!("sfence", options(nostack)) };
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let _ = &mine_chunks;
+                            std::sync::atomic::fence(Ordering::SeqCst);
+                        }
                         // wave completion: the LAST worker writes the done flag
                         if std::env::var_os("QWEN_LANE_DEBUG").is_some() {
                             eprintln!("w{worker_id} wave{wave_no} done chunk");
@@ -201,11 +210,18 @@ impl CpuLane {
                             unsafe {
                                 let f = flags_addr as *mut u32;
                                 (f.add(wave.done_flag as usize)).write_volatile(seq);
-                                // WC-mapped flag: a lone 4-byte store
-                                // lingers in the write-combining buffer;
-                                // sfence pushes it to the LLC (streaming
-                                // row stores self-flush by line fill).
-                                core::arch::asm!("sfence", options(nostack));
+                                #[cfg(target_arch = "x86_64")]
+                                {
+                                    // WC-mapped flag: a lone 4-byte store
+                                    // lingers in the write-combining buffer;
+                                    // sfence pushes it to the LLC (streaming
+                                    // row stores self-flush by line fill).
+                                    core::arch::asm!("sfence", options(nostack));
+                                }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                {
+                                    std::sync::atomic::fence(Ordering::SeqCst);
+                                }
                             }
                         }
                         wave_no += 1;
@@ -270,8 +286,9 @@ fn chunk(split: u32, rows: u32, worker: u32, n: u32) -> Option<(u32, u32)> {
 /// cpu_gemv (worst rel 1.088e-6 vs the GPU's own M=1 sweep).
 ///
 /// Safety: t's pointers must be valid; rows within [split, rows).
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn iq4xs_rows_dbg(t: CpuTensor, lo: u32, hi: u32, dbg: bool, wid: u32) {
+unsafe fn iq4xs_rows_dbg(t: CpuTensor, lo: u32, hi: u32, dbg: bool, _wid: u32) {
     use std::arch::x86_64::*;
     const K_LUT: [i8; 16] = quant::ggml_tables::KVALUES_IQ4NL;
     let mask4 = _mm_set1_epi8(0xF);
@@ -318,6 +335,54 @@ unsafe fn iq4xs_rows_dbg(t: CpuTensor, lo: u32, hi: u32, dbg: bool, wid: u32) {
                 eprintln!(
                     "w? row {r} acc={acc_f:.4}",
                 );
+            }
+            *t.out.add(r as usize) = acc_f;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn iq4xs_rows_dbg(t: CpuTensor, lo: u32, hi: u32, dbg: bool, _wid: u32) {
+    use std::arch::aarch64::*;
+    const K_LUT: [i8; 16] = quant::ggml_tables::KVALUES_IQ4NL;
+    let mask4 = vdupq_n_u8(0x0F);
+    let klut = vld1q_s8(K_LUT.as_ptr());
+    let bb = 128usize;
+    let n_blocks = t.blocks_per_row as usize;
+    for r in lo..hi {
+        let crow = (r as usize) * (n_blocks * bb);
+        let prow = (r as usize) * (n_blocks * 8);
+        let mut acc_f = 0f32;
+        for b in 0..n_blocks {
+            let u0 = u32::from_le_bytes(std::ptr::read_unaligned(
+                (t.params as *const u8).add(prow + b * 8) as *const [u8; 4],
+            ));
+            let u1 = u32::from_le_bytes(std::ptr::read_unaligned(
+                (t.params as *const u8).add(prow + b * 8 + 4) as *const [u8; 4],
+            ));
+            let d = half::f16::from_bits((u0 & 0xFFFF) as u16).to_f32();
+            let qs = (t.codes as *const u8).add(crow + b * bb);
+            let sa = t.scales.add(b * 8);
+            for ib in 0..8 {
+                let ls = ((u1 >> (8 * (ib / 2) + 4 * (ib % 2))) & 0xF)
+                    | (((u0 >> 16) >> (2 * ib)) & 3) << 4;
+                let dl = d * (ls as f32 - 32.0);
+                let q = vld1q_u8(qs.add(ib * 16));
+                let wlo = vqtbl1q_s8(klut, vandq_u8(q, mask4));
+                let whi = vqtbl1q_s8(klut, vshrq_n_u8::<4>(q));
+                let acts = t.act.add(b * 64 + ib * 8) as *const i8;
+                let a0 = vld1q_s8(acts);
+                let a1 = vld1q_s8(acts.add(16));
+                let sum0 = vdotq_s32(vdupq_n_s32(0), wlo, a0);
+                let sum1 = vdotq_s32(sum0, whi, a1);
+                let dot = vaddvq_s32(sum1);
+                acc_f += dl * *sa.add(ib as usize) * dot as f32;
+            }
+        }
+        if std::env::var_os("QWEN_CPU_NOWRITE").is_none() {
+            if dbg && (r - lo) < 3 {
+                eprintln!("w? row {r} acc={acc_f:.4}");
             }
             *t.out.add(r as usize) = acc_f;
         }

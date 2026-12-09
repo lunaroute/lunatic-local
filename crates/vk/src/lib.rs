@@ -2,11 +2,20 @@
 //! The kernel-level bandwidth work here was measured at 100-103.5 GB/s on the
 //! Arc B390, against llama.cpp's 82 GB/s decode.
 
+#[cfg(not(target_os = "macos"))]
 mod device;
+#[cfg(not(target_os = "macos"))]
 mod pipe;
+#[cfg(target_os = "macos")]
+mod metal;
 
+#[cfg(not(target_os = "macos"))]
 pub use device::Gpu;
+#[cfg(not(target_os = "macos"))]
 pub use pipe::{Buf, Item, Pipe, RecordedCmd};
+
+#[cfg(target_os = "macos")]
+pub use metal::{Buf, CoopMatCaps, Gpu, Item, Pipe, RecordedCmd};
 
 const BW_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bw_read.spv"));
 pub const FLAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flag.spv"));

@@ -414,11 +414,16 @@ impl PleTable {
         let row_bytes = ty.nbytes(&[row_elems as u64]) as usize;
 
         let file = std::sync::Arc::new(File::open(path)?);
-        // Disable Linux's default 128 KiB sequential readahead on random 72-byte PLE preads (3x faster on NVMe+LUKS!).
+        // Disable OS sequential readahead on random 72-byte PLE preads (3x faster on NVMe+LUKS!).
         {
             use std::os::unix::io::AsRawFd;
+            #[cfg(target_os = "linux")]
             unsafe {
                 libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+            }
+            #[cfg(target_os = "macos")]
+            unsafe {
+                libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
             }
         }
         let mut scale = 1.0f32;
@@ -462,9 +467,12 @@ impl PleTable {
                     while *lock.lock().unwrap() {
                         let off = data_offset + (pos % (total_bytes - 4096));
                         let _ = f_c.read_exact_at(&mut b, off);
+                        #[cfg(target_os = "linux")]
                         unsafe {
                             libc::posix_fadvise(fd, (off & !4095) as libc::off_t, 4096, libc::POSIX_FADV_DONTNEED);
                         }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = fd;
                         pos = pos.wrapping_add(4096 * 97);
                         std::thread::sleep(std::time::Duration::from_millis(6));
                     }

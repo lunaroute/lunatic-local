@@ -80,7 +80,8 @@ fn qwen4_gdn_chunk_parity_and_speed() {
         let b_out = gpu.alloc((n_tok * nv * s * 4) as u64).unwrap();
         let p_ch = pipe_q4_gdn_chunk(&gpu, &b_qkv, &b_gb, &b_st_ch, &b_out, &b_fr).unwrap();
         let pc_ch = PcQ4GdnChunk { block: 0, n_v_heads: nv as u32, n_k_heads: nk as u32, conv_dim: conv_dim as u32, snap_stride: state_len as u32, n_tokens: n_tok as u32 };
-        gpu.run_items(&[Item::Dispatch2(&p_ch, bytemuck::bytes_of(&pc_ch), nv as u32, 2, false)], 1).unwrap();
+        let gy = kernels::Q4_GDN_CHUNK_GY;
+        gpu.run_items(&[Item::Dispatch2(&p_ch, bytemuck::bytes_of(&pc_ch), nv as u32, gy, false)], 1).unwrap();
         let mut out_ch = vec![0.0f32; n_tok * nv * s];
         let mut st_ch = vec![0.0f32; state_len];
         gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut out_ch)).unwrap();
@@ -106,8 +107,9 @@ fn qwen4_gdn_chunk_parity_and_speed() {
         let b_out = gpu.alloc((n_tok * nv * s * 4) as u64).unwrap();
         let p_ch = pipe_q4_gdn_chunk(&gpu, &b_qkv, &b_gb, &b_st, &b_out, &b_fr).unwrap();
         let pc_ch = PcQ4GdnChunk { block: 0, n_v_heads: nv as u32, n_k_heads: nk as u32, conv_dim: conv_dim as u32, snap_stride: state_len as u32, n_tokens: n_tok as u32 };
-        gpu.run_items(&[Item::Dispatch2(&p_ch, bytemuck::bytes_of(&pc_ch), nv as u32, 2, false)], 3).unwrap();
-        let secs = gpu.run_items(&[Item::Dispatch2(&p_ch, bytemuck::bytes_of(&pc_ch), nv as u32, 2, false)], 15).unwrap();
+        let gy = kernels::Q4_GDN_CHUNK_GY;
+        gpu.run_items(&[Item::Dispatch2(&p_ch, bytemuck::bytes_of(&pc_ch), nv as u32, gy, false)], 3).unwrap();
+        let secs = gpu.run_items(&[Item::Dispatch2(&p_ch, bytemuck::bytes_of(&pc_ch), nv as u32, gy, false)], 15).unwrap();
         eprintln!("BENCH GDN chunkwise N=512 (32 heads): {:7.1} us/layer -> 30L = {:.2} ms (vs llama.cpp 82.9 ms!)",
             secs * 1e6, secs * 30e3);
     }

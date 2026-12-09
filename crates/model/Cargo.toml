@@ -6,6 +6,7 @@ edition = "2021"
 [features]
 default = ["vulkan"]
 vulkan = ["dep:vk", "dep:kernels", "dep:image"]
+metal = ["vulkan"]
 
 [dependencies]
 gguf = { path = "../gguf" }

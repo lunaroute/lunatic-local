@@ -42,8 +42,19 @@ pub const RMS_NORM_QUANT: u32 = 19;
 pub const GATED_NORM_QUANT: u32 = 20;
 pub const SILU_MUL_QUANT: u32 = 21;
 pub const SIGMUL_QUANT: u32 = 22;
+pub const ADD_RMS_NORM_QUANT: u32 = 23;
+pub const GEMV_Q8_ROW: u32 = 24;
+pub const PF_RMS_NORM_F16: u32 = 25;
+pub const PF_GDN_AB_CONV: u32 = 26;
+pub const PF_GDN_GATE_F16: u32 = 27;
+pub const PF_SWIGLU_F16: u32 = 28;
+pub const PF_ATTN_PREP_KV: u32 = 29;
+pub const PF_BATCH_ARGMAX: u32 = 30;
+pub const M1_ATTN_PREP_KV: u32 = 31;
+pub const CONV_AB: u32 = 32;
+pub const PF_PACK_TAP_F16: u32 = 33;
 
-/// One pipeline with the five bindings fixed at creation: A, B, W, V, OUT.
+/// One pipeline with the five bindings fixed at creation: A, B, W, V, OUT (+ optional Y_add, pos_buf on Metal).
 pub struct Elem {
     pub pipe: Pipe,
 }
@@ -52,6 +63,19 @@ impl Elem {
     pub fn new(gpu: &Gpu, a: &Buf, b: &Buf, w: &Buf, v: &Buf, out: &Buf) -> Result<Self> {
         Ok(Elem {
             pipe: gpu.new_pipe(ELEM_SPV, &[a, b, w, v, out], 28, 256, &[])?,
+        })
+    }
+
+    pub fn new_ext(gpu: &Gpu, a: &Buf, b: &Buf, w: &Buf, v: &Buf, out: &Buf, y_add: &Buf, pos_buf: &Buf) -> Result<Self> {
+        Ok(Elem {
+            pipe: gpu.new_pipe(ELEM_SPV, &[a, b, w, v, out, y_add, pos_buf], 28, 256, &[])?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_ext8(gpu: &Gpu, a: &Buf, b: &Buf, w: &Buf, v: &Buf, out: &Buf, y_add: &Buf, pos_buf: &Buf, ext7: &Buf) -> Result<Self> {
+        Ok(Elem {
+            pipe: gpu.new_pipe(ELEM_SPV, &[a, b, w, v, out, y_add, pos_buf, ext7], 28, 256, &[])?,
         })
     }
 

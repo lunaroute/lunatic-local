@@ -11,6 +11,7 @@ pub mod flint;
 pub mod inkling;
 pub mod qwen4;
 pub mod vision;
+pub use qwen4::Q4_GDN_CHUNK_GY;
 
 use anyhow::{anyhow, Result};
 use quant::Canonical;
@@ -98,13 +99,40 @@ pub struct Resident {
     pub weights_per_row: u32,
     pub bytes: u64,
     pub canonical: Canonical,
+    #[allow(dead_code)]
     codes: Buf,
+    #[allow(dead_code)]
     params: Buf,
     out: Buf,
+    #[allow(dead_code)]
     tab: Buf,
     pipe: Pipe,
     push: Vec<u8>,
     groups: u32,
+}
+
+/// Zero-copy import a `.qsc` sidecar stream (`codes` or `params`) on Metal UMA when 4-byte aligned,
+/// falling back to device allocation + upload when unaligned or on discrete GPUs.
+pub fn upload_sidecar_stream(gpu: &Gpu, sc: &Sidecar, off: u64, bytes: &[u8]) -> Result<Buf> {
+    let raw_len = bytes.len() as u64;
+    let padded_len = raw_len.next_multiple_of(4).max(4);
+    if raw_len > 0 && (off & 15) == 0 && (off + padded_len) <= sc.raw_bytes().len() as u64 {
+        if let Ok(buf) = gpu.import_from_mmap(sc.raw_bytes(), off, padded_len) {
+            sc.mark_zero_copy_pinned();
+            return Ok(buf);
+        }
+    }
+    let b = gpu.alloc(padded_len)?;
+    if !bytes.is_empty() {
+        if raw_len == padded_len {
+            gpu.write_buf(&b, bytes)?;
+        } else {
+            let mut pad = vec![0u8; padded_len as usize];
+            pad[..bytes.len()].copy_from_slice(bytes);
+            gpu.write_buf(&b, &pad)?;
+        }
+    }
+    Ok(b)
 }
 
 impl Resident {
@@ -115,12 +143,9 @@ impl Resident {
             .clone();
         let k = plan.weights_per_row as u64;
 
-        let codes = gpu.alloc(e.codes_len)?;
-        gpu.write_buf(&codes, sc.codes(&e))?;
+        let codes = upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(&e))?;
         let params = if e.params_len > 0 {
-            let b = gpu.alloc(e.params_len)?;
-            gpu.write_buf(&b, sc.params(&e))?;
-            b
+            upload_sidecar_stream(gpu, sc, e.params_off, sc.params(&e))?
         } else {
             gpu.alloc(4)?
         };
@@ -171,6 +196,80 @@ impl Resident {
                 bytemuck::bytes_of(&pc).to_vec(),
                 plan.rows.div_ceil(8),
             )
+        } else if cfg!(target_os = "macos")
+            && matches!(
+                plan.canonical,
+                Canonical::Iq2Xxs
+                    | Canonical::Iq2Xs
+                    | Canonical::Iq2S
+                    | Canonical::Iq3Xxs
+                    | Canonical::Iq3S
+            )
+            && k % 256 == 0
+        {
+            let fmt: u32 = match plan.canonical {
+                Canonical::Iq2Xxs => 15,
+                Canonical::Iq2Xs => 16,
+                Canonical::Iq2S => 17,
+                Canonical::Iq3Xxs => 18,
+                _ => 19,
+            };
+            let pipe = gpu.new_pipe(
+                IQ3_SPV,
+                &[&codes, &params, &act.q8, &act.sa, &out, &tab],
+                8,
+                256,
+                &[(0, fmt), (1, plan.cb), (2, plan.pb)],
+            )?;
+            let pc = PcL4t {
+                n_rows: plan.rows,
+                n_blocks: (k / 256) as u32,
+            };
+            (
+                pipe,
+                bytemuck::bytes_of(&pc).to_vec(),
+                plan.rows.div_ceil(8),
+            )
+        } else if cfg!(target_os = "macos")
+            && matches!(plan.canonical, Canonical::F16 | Canonical::Bf16)
+            && k % 4 == 0
+        {
+            let one_row = plan.rows <= 264;
+            let is_f16 = plan.canonical == Canonical::F16;
+            let pipe = crate::qwen4::pipe_q4_op7(
+                gpu,
+                crate::qwen4::Q4_OP_GEMV_BF16,
+                1,
+                &codes,
+                &act.x,
+                &out,
+                &params,
+                &params,
+                &params,
+                &params,
+            )?;
+            let push = crate::qwen4::q4_op_push(
+                crate::qwen4::Q4_OP_GEMV_BF16,
+                plan.rows,
+                k as u32,
+                one_row as u32,
+                is_f16 as u32,
+                0,
+                0.0,
+                0.0,
+            );
+            let groups = if one_row { plan.rows } else { plan.rows.div_ceil(8) };
+            (pipe, push, groups)
+        } else if plan.canonical == Canonical::Q8 && k % 32 == 0 {
+            let one_row = plan.rows < 128 && k >= 2048;
+            let pipe = crate::qwen4::pipe_q8_m_opt(gpu, 1, one_row, &codes, &params, &act.q8, &act.sa, &out)?;
+            let pc = crate::inkling::PcQ8 {
+                n_rows: plan.rows,
+                n_blocks: (k / 32) as u32,
+                mode: 0,
+            };
+            let groups = if one_row { plan.rows } else { plan.rows.div_ceil(8) };
+            (pipe, bytemuck::bytes_of(&pc).to_vec(), groups)
         } else {
             let (fmt, cb, pb, we) = (plan.fmt, plan.cb, plan.pb, plan.we);
             let pipe = gpu.new_pipe(
@@ -273,12 +372,9 @@ pub fn gemv_m(gpu: &Gpu, sc: &Sidecar, name: &str, xs: &[Vec<f32>]) -> Result<Ve
         sa[mi * k / 32..(mi + 1) * k / 32].copy_from_slice(&sc_);
         xf[mi * k..(mi + 1) * k].copy_from_slice(&x[..k]);
     }
-    let codes = gpu.alloc(e.codes_len)?;
-    gpu.write_buf(&codes, sc.codes(&e))?;
+    let codes = upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(&e))?;
     let params = if e.params_len > 0 {
-        let b = gpu.alloc(e.params_len)?;
-        gpu.write_buf(&b, sc.params(&e))?;
-        b
+        upload_sidecar_stream(gpu, sc, e.params_off, sc.params(&e))?
     } else {
         gpu.alloc(4)?
     };
@@ -286,7 +382,7 @@ pub fn gemv_m(gpu: &Gpu, sc: &Sidecar, name: &str, xs: &[Vec<f32>]) -> Result<Ve
     gpu.write_buf(&q8b, bytemuck::cast_slice(&q8))?;
     let sab = gpu.alloc(sa.len() as u64 * 4)?;
     gpu.write_buf(&sab, bytemuck::cast_slice(&sa))?;
-    let out = gpu.alloc(m as u64 * e.rows * 4)?;
+    let _out = gpu.alloc(m as u64 * e.rows * 4)?;
     let specs: Vec<(u32, u32)> = match plan.canonical {
         Canonical::Iq4Xs => vec![(0, m)],
         Canonical::Iq3Xxs => vec![(0, 18), (1, plan.cb), (2, plan.pb), (3, m)],
@@ -369,12 +465,9 @@ impl WeightCache {
                 .tensor(name)
                 .ok_or_else(|| anyhow!("no tensor {name} in sidecar"))?
                 .clone();
-            let codes = gpu.alloc(e.codes_len)?;
-            gpu.write_buf(&codes, sc.codes(&e))?;
+            let codes = upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(&e))?;
             let params = if e.params_len > 0 {
-                let b = gpu.alloc(e.params_len)?;
-                gpu.write_buf(&b, sc.params(&e))?;
-                b
+                upload_sidecar_stream(gpu, sc, e.params_off, sc.params(&e))?
             } else {
                 gpu.alloc(4)?
             };
@@ -414,7 +507,8 @@ impl Resident {
             .ok_or_else(|| anyhow!("no tensor {name} in sidecar"))?
             .clone();
         let k = e.n_blocks * e.canonical.block_elems() / e.rows;
-        let use_l4t = e.canonical == Canonical::Iq4Xs && k % (256 * 4) == 0;
+        let l4t_align = if cfg!(target_os = "macos") { 256 * 2 } else { 256 * 4 };
+        let use_l4t = e.canonical == Canonical::Iq4Xs && k % l4t_align == 0;
         let use_kq = matches!(e.canonical, Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K) && k % 256 == 0;
         let (fmt, cb, pb, we) = match layout(e.canonical) {
             Some(v) => v,
@@ -471,7 +565,7 @@ pub struct AttnPush {
     pub scale: f32,
 }
 
-/// Bindings: A, K cache, V cache, OUT, scores.
+/// Bindings: A, K cache, V cache, OUT, scores (+ optional dynamic pos_buf at slot 6 on Metal).
 pub fn attn_pipe(
     gpu: &Gpu,
     a: &Buf,
@@ -482,6 +576,19 @@ pub fn attn_pipe(
     scores: &Buf,
 ) -> Result<Pipe> {
     gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores], 28, 256, &[])
+}
+
+pub fn attn_pipe_pos(
+    gpu: &Gpu,
+    a: &Buf,
+    b: &Buf,
+    k: &Buf,
+    v: &Buf,
+    out: &Buf,
+    scores: &Buf,
+    pos_buf: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores, pos_buf], 28, 256, &[])
 }
 
 /// A generic-f32 GEMV bound to caller-owned input/output buffers: the decode
@@ -512,12 +619,9 @@ pub fn matvec_auto(
         .tensor(&plan.name)
         .ok_or_else(|| anyhow!("no tensor {} in sidecar", plan.name))?
         .clone();
-    let codes = gpu.alloc(e.codes_len)?;
-    gpu.write_buf(&codes, sc.codes(&e))?;
+    let codes = upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(&e))?;
     let params = if e.params_len > 0 {
-        let b = gpu.alloc(e.params_len)?;
-        gpu.write_buf(&b, sc.params(&e))?;
-        b
+        upload_sidecar_stream(gpu, sc, e.params_off, sc.params(&e))?
     } else {
         gpu.alloc(4)?
     };
@@ -531,6 +635,7 @@ pub fn matvec_auto(
     if std::env::var_os("QWEN_MV_DEBUG").is_some() {
         eprintln!("mv {} {:?} kq={}", plan.name, plan.canonical, plan.use_kq);
     }
+    let mut groups = plan.rows.div_ceil(8);
     let (pipe, push) = if plan.use_kq {
         // gemv_kq's own format ids (layout()'s plan.fmt is the generic
         // kernel's numbering; only 5/6/7 coincide by luck)
@@ -550,9 +655,18 @@ pub fn matvec_auto(
         let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
         (p, bytemuck::bytes_of(&pc).to_vec())
     } else { match plan.canonical {
-        Canonical::Iq4Xs if k % 1024 == 0 => {
+        Canonical::Iq4Xs if k % (if cfg!(target_os = "macos") { 512 } else { 1024 }) == 0 => {
             let p = gpu.new_pipe(L4T_SPV, &[&codes, &params, q8, sa, out], 8, 256, &[])?;
             let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
+            (p, bytemuck::bytes_of(&pc).to_vec())
+        }
+        Canonical::Q8 if k % 32 == 0 => {
+            let one_row = plan.rows < 128 && k >= 2048;
+            if one_row {
+                groups = plan.rows;
+            }
+            let p = crate::qwen4::pipe_q8_m_opt(gpu, 1, one_row, &codes, &params, q8, sa, out)?;
+            let pc = crate::inkling::PcQ8 { n_rows: plan.rows, n_blocks: (k / 32) as u32, mode: 0 };
             (p, bytemuck::bytes_of(&pc).to_vec())
         }
         Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
@@ -568,6 +682,52 @@ pub fn matvec_auto(
                 8,
                 256,
                 &[(0, fmt), (1, cb), (2, pb)],
+            )?;
+            let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
+            (p, bytemuck::bytes_of(&pc).to_vec())
+        }
+        Canonical::F16 | Canonical::Bf16 if cfg!(target_os = "macos") && k % 4 == 0 => {
+            let one_row = plan.rows <= 264;
+            if one_row {
+                groups = plan.rows;
+            }
+            let is_f16 = plan.canonical == Canonical::F16;
+            let p = crate::qwen4::pipe_q4_op7(
+                gpu,
+                crate::qwen4::Q4_OP_GEMV_BF16,
+                1,
+                &codes,
+                x,
+                out,
+                &params,
+                &params,
+                &params,
+                &params,
+            )?;
+            let push = crate::qwen4::q4_op_push(
+                crate::qwen4::Q4_OP_GEMV_BF16,
+                plan.rows,
+                k,
+                one_row as u32,
+                is_f16 as u32,
+                0,
+                0.0,
+                0.0,
+            );
+            (p, push)
+        }
+        Canonical::Iq2Xxs | Canonical::Iq2Xs | Canonical::Iq2S if cfg!(target_os = "macos") && k % 256 == 0 => {
+            let fmt: u32 = match plan.canonical {
+                Canonical::Iq2Xxs => 15,
+                Canonical::Iq2Xs => 16,
+                _ => 17,
+            };
+            let p = gpu.new_pipe(
+                IQ3_SPV,
+                &[&codes, &params, q8, sa, out, &tab],
+                8,
+                256,
+                &[(0, fmt), (1, plan.cb), (2, plan.pb)],
             )?;
             let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
             (p, bytemuck::bytes_of(&pc).to_vec())
@@ -607,7 +767,7 @@ pub fn matvec_auto(
         MatvecMeta {
             name: plan.name.clone(),
             push,
-            groups: plan.rows.div_ceil(8),
+            groups,
             keep: vec![codes, params, tab],
         },
     ))
@@ -624,12 +784,9 @@ pub fn matvec_f32(
         .tensor(&plan.name)
         .ok_or_else(|| anyhow!("no tensor {} in sidecar", plan.name))?
         .clone();
-    let codes = gpu.alloc(e.codes_len)?;
-    gpu.write_buf(&codes, sc.codes(&e))?;
+    let codes = upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(&e))?;
     let params = if e.params_len > 0 {
-        let b = gpu.alloc(e.params_len)?;
-        gpu.write_buf(&b, sc.params(&e))?;
-        b
+        upload_sidecar_stream(gpu, sc, e.params_off, sc.params(&e))?
     } else {
         gpu.alloc(4)?
     };
@@ -664,5 +821,9 @@ pub fn matvec_f32(
 /// One pipeline per (q,k,v,gb,state,out) binding set; dispatch with
 /// groups = 48 (one workgroup per v-head).
 pub fn delta_pipe(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, gb: &Buf, state: &Buf, out: &Buf) -> Result<Pipe> {
-    gpu.new_pipe(DELTA_SPV, &[q, k, v, gb, state, out], 24, 128, &[])
+    gpu.new_pipe(DELTA_SPV, &[q, k, v, gb, state, out, out], 24, 128, &[])
+}
+
+pub fn delta_pipe_snap(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, gb: &Buf, state: &Buf, out: &Buf, snap: &Buf) -> Result<Pipe> {
+    gpu.new_pipe(DELTA_SPV, &[q, k, v, gb, state, out, snap], 24, 128, &[])
 }

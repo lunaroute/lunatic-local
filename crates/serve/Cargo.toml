@@ -6,6 +6,7 @@ edition.workspace = true
 [features]
 default = ["vulkan"]
 vulkan = ["dep:vk", "model/vulkan"]
+metal = ["vulkan", "model/metal"]
 cuda = ["dep:cuda", "cuda/cuda"]
 
 [dependencies]

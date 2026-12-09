@@ -1,0 +1,1176 @@
+//! Hardware `simdgroup_matrix` (`qwen4_mm.metal`, 3.34 TFLOPS/s) + parallel chunked Gated DeltaNet
+//! (`qwen4_gdn_chunk.metal`) batched prompt prefill AND dynamic `M <= 16` speculative verifier for `qwen35` (`GpuDecode`).
+use crate::blocks::BlockKind;
+use crate::gpu::{GpuDecode, Step};
+use anyhow::{bail, ensure, Context, Result};
+use gguf::Gguf;
+use kernels::elementwise::{self, Elem};
+use kernels::qwen4::{
+    pipe_q4_gdn_chunk_opt, pipe_q4_mm_acc, PcQ4GdnChunk, PcQ4Mm, Q4_MM_BF16, Q4_MM_F16, Q4_MM_F32,
+    Q4_MM_IQ2S, Q4_MM_IQ3S, Q4_MM_IQ3XXS, Q4_MM_IQ4XS, Q4_MM_Q4K, Q4_MM_Q5K, Q4_MM_Q6K, Q4_MM_Q8,
+};
+use kernels::{attn_pipe, delta_pipe_snap, upload_sidecar_stream, AttnPush, DeltaPush, Resident};
+use quant::Canonical;
+use sidecar::Sidecar;
+use vk::{Buf, Gpu, Item, Pipe};
+
+pub enum PfCmd<'a> {
+    Copy(&'a Buf, u64, &'a Buf, u64, u64),
+    Dispatch(&'a Pipe, usize, u32, u32, bool),
+}
+
+struct MmOp {
+    pipe: usize,
+    rows: u32,
+    k: u32,
+}
+
+type SpecTiers = [usize; 3]; // [n<=4 (4x4 superblock GEMV), n<=8 (32x8 MMA), n<=16 (32x16 MMA)]
+
+struct SpecGdnLayer {
+    mm_qkv_s: SpecTiers,
+    p_ab_spec: usize,
+    p_conv_spec: usize,
+    p_gdn_replay: usize,
+}
+
+struct SpecAttnLayer {
+    mm_q_s: SpecTiers,
+    mm_k_s: SpecTiers,
+    mm_v_s: SpecTiers,
+    mm_out_s: SpecTiers,
+    mm_fg_s: SpecTiers,
+    mm_fu_s: SpecTiers,
+    mm_fd_s: SpecTiers,
+}
+
+enum PfLayer {
+    Gdn {
+        blk: u32,
+        p_norm: usize,
+        mm_qkv: MmOp,
+        mm_gate: MmOp,
+        mm_beta: MmOp,
+        mm_alpha: MmOp,
+        p_ab: usize,
+        p_conv: usize,
+        p_gdn_chunk: usize,
+        p_gate_norm: usize,
+        mm_out: MmOp,
+        p_post_norm: usize,
+        mm_ffn_gate: MmOp,
+        mm_ffn_up: MmOp,
+        p_swiglu: usize,
+        mm_ffn_down: MmOp,
+        spec: SpecGdnLayer,
+        spec_mm: (SpecTiers, SpecTiers, SpecTiers, SpecTiers, SpecTiers, SpecTiers, SpecTiers),
+    },
+    Attn {
+        p_norm: usize,
+        mm_q: MmOp,
+        mm_k: MmOp,
+        mm_v: MmOp,
+        p_q_prep: usize,
+        p_k_prep: usize,
+        p_attend: usize,
+        mm_out: MmOp,
+        p_post_norm: usize,
+        mm_ffn_gate: MmOp,
+        mm_ffn_up: MmOp,
+        p_swiglu: usize,
+        mm_ffn_down: MmOp,
+        spec_mm: SpecAttnLayer,
+    },
+}
+
+struct PfTaps {
+    target_layers: Vec<usize>,
+    i_taps: usize,
+    p_pack: usize,
+    max_tok: usize,
+}
+
+pub struct GpuPrefill {
+    pub max_batch: usize,
+    pub max_spec: usize,
+    pipes: Vec<Pipe>,
+    keep: Vec<Buf>,
+    layers: Vec<PfLayer>,
+    i_h: usize,
+    p_copy_last: usize,
+    // Speculative `M <= 16` batch verify resources
+    p_out_norm_spec: usize,
+    mm_lm_spec: SpecTiers,
+    mm_lm_rows: u32,
+    mm_lm_k: u32,
+    p_am1_spec: usize,
+    p_am2_spec: usize,
+    i_spec_out: usize,
+    i_bak_ssm: usize,
+    i_bak_conv: usize,
+    ssm_bytes: u64,
+    conv_bytes: u64,
+    qkv_spec_bufs: Vec<usize>,
+    gb_spec_bufs: Vec<usize>,
+    taps: Option<PfTaps>,
+}
+
+fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
+    pipes.push(p);
+    pipes.len() - 1
+}
+
+fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
+    let b = gpu.alloc(bytes.max(16))?;
+    keep.push(b);
+    Ok(keep.len() - 1)
+}
+
+fn upload_f32(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[f32]) -> Result<usize> {
+    let b = gpu.alloc((data.len().max(1) * 4) as u64)?;
+    gpu.write_buf(&b, bytemuck::cast_slice(data))?;
+    keep.push(b);
+    Ok(keep.len() - 1)
+}
+
+fn dequant_1d(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing {name}"))?;
+    let bytes = g.tensor_bytes(name)?;
+    let canon = Canonical::from_ggml(t.ty.unwrap()).context("canon")?;
+    let n: usize = t.dims.iter().map(|&d| d as usize).product();
+    let be = canon.block_elems() as usize;
+    let bb = canon.block_bytes() as usize;
+    let mut out = vec![0f32; n];
+    for (i, chunk) in bytes.chunks_exact(bb).enumerate() {
+        quant::dequant_block(canon, chunk, &mut out[i * be..(i + 1) * be]);
+    }
+    Ok(out)
+}
+
+fn mm_fmt(c: Canonical) -> Result<u32> {
+    Ok(match c {
+        Canonical::Q8 => Q4_MM_Q8,
+        Canonical::Q4K => Q4_MM_Q4K,
+        Canonical::Q5K => Q4_MM_Q5K,
+        Canonical::Q6K => Q4_MM_Q6K,
+        Canonical::Bf16 => Q4_MM_BF16,
+        Canonical::F32 => Q4_MM_F32,
+        Canonical::F16 => Q4_MM_F16,
+        Canonical::Iq4Xs => Q4_MM_IQ4XS,
+        Canonical::Iq2S => Q4_MM_IQ2S,
+        Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
+        Canonical::Iq3S => Q4_MM_IQ3S,
+        other => bail!("qwen35_prefill: unsupported weight format {other:?} in qwen4_mm"),
+    })
+}
+
+impl GpuPrefill {
+    pub fn new(dec: &GpuDecode, g: &Gguf, sc: &Sidecar, gpu: &Gpu, max_batch: usize) -> Result<Self> {
+        let cfg = &dec.cfg;
+        let max_spec = 16usize;
+        let bmax = max_batch.max(max_spec);
+        let e = cfg.n_embd as usize;
+        let ffn = cfg.n_ff as usize;
+        let inner = cfg.value_dim() as usize;
+        let cd = cfg.conv_dim() as usize;
+        let hd = cfg.head_dim as usize;
+        let nh = cfg.head_count as usize;
+        let nkv = cfg.head_count_kv as usize;
+        let hv = cfg.dt_rank as usize;
+        let sk = cfg.d_state as usize;
+        let vocab = dec.vocab as usize;
+        let n_gdn = (0..cfg.n_layer()).filter(|&i| cfg.block_kind(i) == BlockKind::Gdn).count();
+
+        let mut keep: Vec<Buf> = Vec::new();
+        let mut pipes: Vec<Pipe> = Vec::new();
+
+        let i_h       = alloc_bytes(&mut keep, gpu, (bmax * e * 4) as u64)?;
+        let i_y       = alloc_bytes(&mut keep, gpu, (bmax * e * 2) as u64)?;
+        let i_x_f16   = alloc_bytes(&mut keep, gpu, (bmax * e * 2) as u64)?;
+        let i_qkv     = alloc_bytes(&mut keep, gpu, (bmax * cd * 2) as u64)?;
+        let i_conv16  = alloc_bytes(&mut keep, gpu, (bmax * cd * 2) as u64)?;
+        let i_z       = alloc_bytes(&mut keep, gpu, (bmax * inner * 2) as u64)?;
+        let i_beta    = alloc_bytes(&mut keep, gpu, (bmax * hv * 4) as u64)?;
+        let i_alpha   = alloc_bytes(&mut keep, gpu, (bmax * hv * 4) as u64)?;
+        let i_gb      = alloc_bytes(&mut keep, gpu, (bmax * 2 * hv * 4) as u64)?;
+        let i_gdn_out = alloc_bytes(&mut keep, gpu, (bmax * inner * 4) as u64)?;
+        let i_mid16   = alloc_bytes(&mut keep, gpu, (bmax * inner.max(nh * hd).max(ffn) * 2) as u64)?;
+        let i_q_full  = alloc_bytes(&mut keep, gpu, (bmax * 2 * nh * hd * 4) as u64)?;
+        let i_qg      = alloc_bytes(&mut keep, gpu, (bmax * 2 * nh * hd * 4) as u64)?;
+        let i_k       = alloc_bytes(&mut keep, gpu, (bmax * nkv * hd * 4) as u64)?;
+        let i_v       = alloc_bytes(&mut keep, gpu, (bmax * nkv * hd * 4) as u64)?;
+        let i_gate    = alloc_bytes(&mut keep, gpu, (bmax * 2 * ffn * 2) as u64)?;
+        let i_up      = alloc_bytes(&mut keep, gpu, (bmax * ffn * 2) as u64)?;
+        let i_dummy   = alloc_bytes(&mut keep, gpu, 64)?;
+        let i_frame   = {
+            let idx = alloc_bytes(&mut keep, gpu, 32)?;
+            gpu.write_buf(&keep[idx], bytemuck::cast_slice(&[0u32; 8]))?;
+            idx
+        };
+
+        // Speculative `M <= 16` buffers:
+        let ssm_bytes  = (n_gdn * hv * sk * sk * 4) as u64;
+        let conv_bytes = (n_gdn * 3 * cd * 4) as u64;
+        let i_bak_ssm  = alloc_bytes(&mut keep, gpu, ssm_bytes)?;
+        let i_bak_conv = alloc_bytes(&mut keep, gpu, conv_bytes)?;
+        let i_logits_spec = alloc_bytes(&mut keep, gpu, (max_spec * vocab * 4) as u64)?;
+        let i_am_val_spec = alloc_bytes(&mut keep, gpu, (max_spec * 32 * 4) as u64)?;
+        let i_am_idx_spec = alloc_bytes(&mut keep, gpu, (max_spec * 32 * 4) as u64)?;
+        let i_spec_out    = alloc_bytes(&mut keep, gpu, (max_spec * 4) as u64)?;
+        // Per-GDN-layer `[max_spec][cd] half` (`3.9 MB` total!) + `[max_spec][2*hv] f32` (`98 KB` total!) for 1-ms partial-accept replay!
+        let mut qkv_spec_bufs = Vec::with_capacity(n_gdn);
+        let mut conv_spec_bufs = Vec::with_capacity(n_gdn);
+        let mut gb_spec_bufs  = Vec::with_capacity(n_gdn);
+        for _ in 0..n_gdn {
+            qkv_spec_bufs.push(alloc_bytes(&mut keep, gpu, (max_spec * cd * 2) as u64)?);
+            conv_spec_bufs.push(alloc_bytes(&mut keep, gpu, (max_spec * cd * 2) as u64)?);
+            gb_spec_bufs.push(alloc_bytes(&mut keep, gpu, (max_spec * 2 * hv * 4) as u64)?);
+        }
+
+        let make_mm_bn = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, bn: u32| -> Result<MmOp> {
+            let plan = Resident::plan(sc, name)?;
+            let fmt = mm_fmt(plan.canonical)?;
+            let meta = dec.matvecs.iter().find(|m| m.name == name).with_context(|| format!("missing trunk matvec {name}"))?;
+            let (codes, params, tab) = (&meta.keep[0], &meta.keep[1], &meta.keep[2]);
+            let bm = if cfg!(target_os = "macos") && bn == 4 {
+                4
+            } else if cfg!(target_os = "macos") && bn <= 16 {
+                32
+            } else {
+                64
+            };
+            let p = pipe_q4_mm_acc(
+                gpu,
+                fmt,
+                true,
+                u32::from(out_f16),
+                bm,
+                bn,
+                false,
+                codes,
+                params,
+                &keep[x_idx],
+                &keep[y_idx],
+                tab,
+                &keep[i_dummy],
+            )?;
+            let pi = push_pipe(pipes, p);
+            Ok(MmOp {
+                pipe: pi,
+                rows: plan.rows,
+                k: plan.weights_per_row,
+            })
+        };
+        let make_mm_opt = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, _f16_acc: bool| -> Result<MmOp> {
+            make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 64)
+        };
+        let make_mm_tiers = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool| -> Result<(SpecTiers, u32, u32)> {
+            let p16 = make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 16)?;
+            let p8  = if cfg!(target_os = "macos") { make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 8)?.pipe } else { p16.pipe };
+            let p4  = if cfg!(target_os = "macos") { make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 4)?.pipe } else { p16.pipe };
+            Ok(([p4, p8, p16.pipe], p16.rows, p16.k))
+        };
+
+        let mut layers: Vec<PfLayer> = Vec::with_capacity(cfg.n_layer() as usize);
+        let mut gdn_no = 0u32;
+        let mut attn_no = 0usize;
+
+        for il in 0..cfg.n_layer() {
+            let anw = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.attn_norm.weight"))?)?;
+            let pnw = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.post_attention_norm.weight"))?)?;
+
+            let p_norm = push_pipe(
+                &mut pipes,
+                Elem::new_ext(gpu, &keep[i_h], &keep[i_dummy], &keep[anw], &keep[i_dummy], &keep[i_x_f16], &keep[i_y], &keep[i_dummy])?.pipe,
+            );
+            let p_post_norm = push_pipe(
+                &mut pipes,
+                Elem::new_ext(gpu, &keep[i_h], &keep[i_dummy], &keep[pnw], &keep[i_dummy], &keep[i_x_f16], &keep[i_y], &keep[i_dummy])?.pipe,
+            );
+
+            let g_name = format!("blk.{il}.ffn_gate.weight");
+            let u_name = format!("blk.{il}.ffn_up.weight");
+            let fused_gu = match (sc.tensor(&g_name), sc.tensor(&u_name)) {
+                (Some(eg), Some(eu))
+                    if cfg!(target_os = "macos")
+                        && eg.canonical == eu.canonical
+                        && eu.codes_off == eg.codes_off + eg.codes_len
+                        && eu.params_off == eg.params_off + eg.params_len =>
+                {
+                    let fmt = mm_fmt(eg.canonical)?;
+                    let plan_g = Resident::plan(sc, &g_name)?;
+                    let plan_u = Resident::plan(sc, &u_name)?;
+                    let tot_rows = plan_g.rows + plan_u.rows;
+                    let k = plan_g.weights_per_row;
+                    let raw = sc.raw_bytes();
+                    let cb = upload_sidecar_stream(
+                        gpu,
+                        sc,
+                        eg.codes_off,
+                        &raw[eg.codes_off as usize..(eu.codes_off + eu.codes_len) as usize],
+                    )?;
+                    keep.push(cb);
+                    let ci = keep.len() - 1;
+                    let pb = if eg.params_len + eu.params_len > 0 {
+                        upload_sidecar_stream(
+                            gpu,
+                            sc,
+                            eg.params_off,
+                            &raw[eg.params_off as usize..(eu.params_off + eu.params_len) as usize],
+                        )?
+                    } else {
+                        gpu.alloc(4)?
+                    };
+                    keep.push(pb);
+                    let pi = keep.len() - 1;
+                    let meta_g = dec.matvecs.iter().find(|m| m.name == g_name).context("missing trunk ffn_gate")?;
+                    let tab = &meta_g.keep[2];
+                    let p64 = push_pipe(
+                        &mut pipes,
+                        pipe_q4_mm_acc(gpu, fmt, true, 1, 64, 64, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                    );
+                    let p16 = push_pipe(
+                        &mut pipes,
+                        pipe_q4_mm_acc(gpu, fmt, true, 1, 32, 16, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                    );
+                    let p8 = push_pipe(
+                        &mut pipes,
+                        pipe_q4_mm_acc(gpu, fmt, true, 1, 32, 8, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                    );
+                    let p4 = push_pipe(
+                        &mut pipes,
+                        pipe_q4_mm_acc(gpu, fmt, true, 1, 4, 4, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                    );
+                    Some((MmOp { pipe: p64, rows: tot_rows, k }, [p4, p8, p16]))
+                }
+                _ => None,
+            };
+
+            let (mm_ffn_gate, mm_ffn_up, fused_fg_tiers) = if let Some((gu_op, gu_tiers)) = fused_gu {
+                (gu_op, MmOp { pipe: 0, rows: 0, k: 0 }, Some(gu_tiers))
+            } else {
+                (
+                    make_mm_opt(&mut pipes, &keep, &g_name, i_x_f16, i_gate, true, false)?,
+                    make_mm_opt(&mut pipes, &keep, &u_name, i_x_f16, i_up, true, false)?,
+                    None,
+                )
+            };
+            let p_swiglu = push_pipe(
+                &mut pipes,
+                Elem::new(gpu, &keep[i_gate], &keep[i_up], &keep[i_dummy], &keep[i_dummy], &keep[i_mid16])?.pipe,
+            );
+            let mm_ffn_down = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ffn_down.weight"), i_mid16, i_y, true, false)?;
+
+            match cfg.block_kind(il) {
+                BlockKind::Gdn => {
+                    let blk = gdn_no;
+                    let b_idx = blk as usize;
+                    gdn_no += 1;
+                    let mm_qkv   = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_qkv.weight"), i_x_f16, i_qkv, true, false)?;
+                    let mm_gate  = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_gate.weight"), i_x_f16, i_z, true, false)?;
+                    let mm_beta  = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ssm_beta.weight"), i_x_f16, i_beta, false, false)?;
+                    let mm_alpha = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ssm_alpha.weight"), i_x_f16, i_alpha, false, false)?;
+
+                    let dtb = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.ssm_dt.bias"))?)?;
+                    let ssa = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.ssm_a"))?)?;
+                    let cvw = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.ssm_conv1d.weight"))?)?;
+                    let snw = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.ssm_norm.weight"))?)?;
+
+                    let p_ab = push_pipe(
+                        &mut pipes,
+                        Elem::new(gpu, &keep[i_alpha], &keep[i_beta], &keep[dtb], &keep[ssa], &keep[i_gb])?.pipe,
+                    );
+                    let p_conv = push_pipe(
+                        &mut pipes,
+                        Elem::new(gpu, &keep[i_qkv], &dec.keep[dec.i_conv_state], &keep[cvw], &keep[i_dummy], &keep[i_conv16])?.pipe,
+                    );
+                    let p_gdn_chunk = push_pipe(
+                        &mut pipes,
+                        pipe_q4_gdn_chunk_opt(gpu, true, &keep[i_conv16], &keep[i_gb], &dec.keep[dec.i_ssm], &keep[i_gdn_out], &keep[i_frame])?,
+                    );
+                    let p_gate_norm = push_pipe(
+                        &mut pipes,
+                        Elem::new(gpu, &keep[i_gdn_out], &keep[i_z], &keep[snw], &keep[i_dummy], &keep[i_mid16])?.pipe,
+                    );
+                    let mm_out = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ssm_out.weight"), i_mid16, i_y, true, false)?;
+
+                    let mm_qkv_s   = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.attn_qkv.weight"), i_x_f16, qkv_spec_bufs[b_idx], true)?.0;
+                    let mm_gate_s  = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.attn_gate.weight"), i_x_f16, i_z, true)?.0;
+                    let mm_beta_s  = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ssm_beta.weight"), i_x_f16, i_beta, false)?.0;
+                    let mm_alpha_s = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ssm_alpha.weight"), i_x_f16, i_alpha, false)?.0;
+                    let mm_out_s   = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ssm_out.weight"), i_mid16, i_y, true)?.0;
+                    let (mm_fg_s, mm_fu_s) = if let Some(gu_t) = fused_fg_tiers {
+                        (gu_t, [0usize; 3])
+                    } else {
+                        (
+                            make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ffn_gate.weight"), i_x_f16, i_gate, true)?.0,
+                            make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ffn_up.weight"), i_x_f16, i_up, true)?.0,
+                        )
+                    };
+                    let mm_fd_s    = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ffn_down.weight"), i_mid16, i_y, true)?.0;
+                    let p_ab_spec = push_pipe(
+                        &mut pipes,
+                        Elem::new(gpu, &keep[i_alpha], &keep[i_beta], &keep[dtb], &keep[ssa], &keep[gb_spec_bufs[b_idx]])?.pipe,
+                    );
+                    let p_conv_spec = push_pipe(
+                        &mut pipes,
+                        Elem::new(gpu, &keep[qkv_spec_bufs[b_idx]], &dec.keep[dec.i_conv_state], &keep[cvw], &keep[i_dummy], &keep[conv_spec_bufs[b_idx]])?.pipe,
+                    );
+                    let p_gdn_replay = push_pipe(
+                        &mut pipes,
+                        if cfg!(target_os = "macos") && cfg.d_state == 128 {
+                            delta_pipe_snap(
+                                gpu,
+                                &keep[conv_spec_bufs[b_idx]],
+                                &keep[conv_spec_bufs[b_idx]],
+                                &keep[conv_spec_bufs[b_idx]],
+                                &keep[gb_spec_bufs[b_idx]],
+                                &dec.keep[dec.i_ssm],
+                                &keep[i_gdn_out],
+                                &keep[i_bak_ssm],
+                            )?
+                        } else {
+                            pipe_q4_gdn_chunk_opt(gpu, true, &keep[conv_spec_bufs[b_idx]], &keep[gb_spec_bufs[b_idx]], &dec.keep[dec.i_ssm], &keep[i_gdn_out], &keep[i_frame])?
+                        },
+                    );
+
+                    layers.push(PfLayer::Gdn {
+                        blk,
+                        p_norm,
+                        mm_qkv,
+                        mm_gate,
+                        mm_beta,
+                        mm_alpha,
+                        p_ab,
+                        p_conv,
+                        p_gdn_chunk,
+                        p_gate_norm,
+                        mm_out,
+                        p_post_norm,
+                        mm_ffn_gate,
+                        mm_ffn_up,
+                        p_swiglu,
+                        mm_ffn_down,
+                        spec: SpecGdnLayer {
+                            mm_qkv_s,
+                            p_ab_spec,
+                            p_conv_spec,
+                            p_gdn_replay,
+                        },
+                        spec_mm: (mm_gate_s, mm_beta_s, mm_alpha_s, mm_out_s, mm_fg_s, mm_fu_s, mm_fd_s),
+                    });
+                }
+                BlockKind::Attn => {
+                    let (ikv, ivv) = dec.kv_idx[attn_no];
+                    attn_no += 1;
+                    let mm_q = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_q.weight"), i_x_f16, i_q_full, false, false)?;
+                    let mm_k = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_k.weight"), i_x_f16, i_k, false, false)?;
+                    let mm_v = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_v.weight"), i_x_f16, i_v, false, false)?;
+
+                    let qnw = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.attn_q_norm.weight"))?)?;
+                    let knw = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.attn_k_norm.weight"))?)?;
+
+                    let p_q_prep = push_pipe(
+                        &mut pipes,
+                        Elem::new(gpu, &keep[i_q_full], &keep[i_dummy], &keep[qnw], &keep[i_dummy], &keep[i_qg])?.pipe,
+                    );
+                    let p_k_prep = push_pipe(
+                        &mut pipes,
+                        Elem::new(gpu, &keep[i_k], &keep[i_v], &keep[knw], &dec.keep[ikv], &dec.keep[ivv])?.pipe,
+                    );
+                    let p_attend = push_pipe(
+                        &mut pipes,
+                        attn_pipe(gpu, &keep[i_qg], &keep[i_v], &dec.keep[ikv], &dec.keep[ivv], &keep[i_mid16], &keep[i_dummy])?,
+                    );
+                    let mm_out = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_output.weight"), i_mid16, i_y, true, false)?;
+
+                    let (mm_fg_s, mm_fu_s) = if let Some(gu_t) = fused_fg_tiers {
+                        (gu_t, [0usize; 3])
+                    } else {
+                        (
+                            make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ffn_gate.weight"), i_x_f16, i_gate, true)?.0,
+                            make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ffn_up.weight"), i_x_f16, i_up, true)?.0,
+                        )
+                    };
+                    let spec_mm = SpecAttnLayer {
+                        mm_q_s: make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.attn_q.weight"), i_x_f16, i_q_full, false)?.0,
+                        mm_k_s: make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.attn_k.weight"), i_x_f16, i_k, false)?.0,
+                        mm_v_s: make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.attn_v.weight"), i_x_f16, i_v, false)?.0,
+                        mm_out_s: make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.attn_output.weight"), i_mid16, i_y, true)?.0,
+                        mm_fg_s,
+                        mm_fu_s,
+                        mm_fd_s: make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ffn_down.weight"), i_mid16, i_y, true)?.0,
+                    };
+
+                    layers.push(PfLayer::Attn {
+                        p_norm,
+                        mm_q,
+                        mm_k,
+                        mm_v,
+                        p_q_prep,
+                        p_k_prep,
+                        p_attend,
+                        mm_out,
+                        p_post_norm,
+                        mm_ffn_gate,
+                        mm_ffn_up,
+                        p_swiglu,
+                        mm_ffn_down,
+                        spec_mm,
+                    });
+                }
+                BlockKind::Mtp => {}
+            }
+        }
+
+        let p_copy_last = push_pipe(
+            &mut pipes,
+            Elem::new_ext(gpu, &keep[i_h], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &dec.keep[dec.i_h], &keep[i_y], &keep[i_dummy])?.pipe,
+        );
+        let onw = upload_f32(&mut keep, gpu, &dequant_1d(g, "output_norm.weight")?)?;
+        let p_out_norm_spec = push_pipe(
+            &mut pipes,
+            Elem::new_ext(gpu, &keep[i_h], &keep[i_dummy], &keep[onw], &keep[i_dummy], &keep[i_x_f16], &keep[i_y], &keep[i_dummy])?.pipe,
+        );
+        let out_w_name = if sc.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
+        let (mm_lm_spec, mm_lm_rows, mm_lm_k) = make_mm_tiers(&mut pipes, &keep, out_w_name, i_x_f16, i_logits_spec, cfg!(target_os = "macos"))?;
+        let p_am1_spec = push_pipe(
+            &mut pipes,
+            Elem::new(gpu, &keep[i_logits_spec], &keep[i_am_val_spec], &keep[i_dummy], &keep[i_dummy], &keep[i_am_idx_spec])?.pipe,
+        );
+        let p_am2_spec = push_pipe(
+            &mut pipes,
+            Elem::new(gpu, &keep[i_am_val_spec], &keep[i_am_idx_spec], &keep[i_dummy], &keep[i_dummy], &keep[i_spec_out])?.pipe,
+        );
+
+        Ok(Self {
+            max_batch: bmax,
+            max_spec,
+            pipes,
+            keep,
+            layers,
+            i_h,
+            p_copy_last,
+            p_out_norm_spec,
+            mm_lm_spec,
+            mm_lm_rows,
+            mm_lm_k,
+            p_am1_spec,
+            p_am2_spec,
+            i_spec_out,
+            i_bak_ssm,
+            i_bak_conv,
+            ssm_bytes,
+            conv_bytes,
+            qkv_spec_bufs,
+            gb_spec_bufs,
+            taps: None,
+        })
+    }
+
+    pub fn init_dflash_taps(&mut self, gpu: &Gpu, n_embd: usize, target_layers: &[usize], max_tok: usize) -> Result<()> {
+        let cap = max_tok.max(self.max_batch).max(self.max_spec);
+        let bytes = (cap * target_layers.len() * n_embd * 2) as u64;
+        let i_taps = alloc_bytes(&mut self.keep, gpu, bytes)?;
+        let p_pack = push_pipe(
+            &mut self.pipes,
+            Elem::new(gpu, &self.keep[self.i_h], &self.keep[0], &self.keep[0], &self.keep[0], &self.keep[i_taps])?.pipe,
+        );
+        self.taps = Some(PfTaps {
+            target_layers: target_layers.to_vec(),
+            i_taps,
+            p_pack,
+            max_tok: cap,
+        });
+        Ok(())
+    }
+
+    pub fn taps_buf(&self) -> Option<&Buf> {
+        self.taps.as_ref().map(|t| &self.keep[t.i_taps])
+    }
+
+    pub fn run(&self, dec: &GpuDecode, gpu: &Gpu, g: &Gguf, tokens: &[u32], pos0: u32) -> Result<(u32, f64)> {
+        ensure!(!tokens.is_empty(), "prefill tokens must be non-empty");
+        let cfg = &dec.cfg;
+        let e = cfg.n_embd as usize;
+        let ffn = cfg.n_ff;
+        let cd = cfg.conv_dim();
+        let hd = cfg.head_dim;
+        let nh = cfg.head_count;
+        let nkv = cfg.head_count_kv;
+        let hv = cfg.dt_rank;
+        let eps = cfg.rms_eps;
+
+        let t_emb = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
+        let emb_bytes = g.tensor_bytes("token_embd.weight")?;
+        let canon = Canonical::from_ggml(t_emb.ty.unwrap()).unwrap();
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let bpr = e.div_ceil(be);
+
+        let mut total_gpu = 0.0f64;
+        let mut cur_pos = pos0;
+        let mut offset = 0usize;
+
+        while offset < tokens.len() {
+            let chunk_len = (tokens.len() - offset).min(self.max_batch);
+            let is_last_chunk = offset + chunk_len == tokens.len();
+            let n_tok = chunk_len as u32;
+            let gy = n_tok.div_ceil(64);
+
+            let mut h_host = vec![0f32; chunk_len * e];
+            for (ti, &tok) in tokens[offset..offset + chunk_len].iter().enumerate() {
+                let start = tok as usize * bpr;
+                let dst = &mut h_host[ti * e..(ti + 1) * e];
+                for (bi, src) in emb_bytes[start * bb..(start + bpr) * bb].chunks_exact(bb).enumerate() {
+                    quant::dequant_block(canon, src, &mut dst[bi * be..(bi + 1) * be]);
+                }
+            }
+            gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&h_host))?;
+
+            let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(self.layers.len() * 14 + 6);
+            let mut cmds: Vec<(bool, usize, usize, u32, u32, bool)> = Vec::with_capacity(self.layers.len() * 14 + 6);
+
+            let mut add_pf = |pi: usize, p: Vec<u8>, gx: u32, gy: u32, bar: bool| {
+                let idx = pushes.len();
+                pushes.push(p);
+                cmds.push((false, pi, idx, gx, gy, bar));
+            };
+            let add_mm = |add_pf: &mut dyn FnMut(usize, Vec<u8>, u32, u32, bool), mm: &MmOp, bar: bool| {
+                let pc = PcQ4Mm { m: mm.rows, n: n_tok, k: mm.k, split_k: 1, hc: 0 };
+                add_pf(mm.pipe, bytemuck::bytes_of(&pc).to_vec(), mm.rows.div_ceil(64), gy, bar);
+            };
+
+            for (li, layer) in self.layers.iter().enumerate() {
+                let fuse_prev_add = u32::from(li > 0);
+                match layer {
+                    PfLayer::Gdn {
+                        blk,
+                        p_norm,
+                        mm_qkv,
+                        mm_gate,
+                        mm_beta,
+                        mm_alpha,
+                        p_ab,
+                        p_conv,
+                        p_gdn_chunk,
+                        p_gate_norm,
+                        mm_out,
+                        p_post_norm,
+                        mm_ffn_gate,
+                        mm_ffn_up,
+                        p_swiglu,
+                        mm_ffn_down,
+                        ..
+                    } => {
+                        add_pf(*p_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, fuse_prev_add, 1, 0), n_tok, 1, true);
+                        let mut tapped = false;
+                        if let Some(taps) = &self.taps {
+                            if offset + chunk_len <= taps.max_tok {
+                                if let Some(ti) = taps.target_layers.iter().position(|&tl| tl == li) {
+                                    let a1 = (taps.target_layers.len() as u32) | ((ti as u32) << 16);
+                                    add_pf(taps.p_pack, elementwise::push(elementwise::PF_PACK_TAP_F16, n_tok * e as u32, 0.0, 0.0, e as u32, a1, offset as u32), (n_tok * e as u32).div_ceil(256), 1, true);
+                                    tapped = true;
+                                }
+                            }
+                        }
+                        add_mm(&mut add_pf, mm_qkv, !tapped);
+                        add_mm(&mut add_pf, mm_gate, false);
+                        add_mm(&mut add_pf, mm_beta, false);
+                        add_mm(&mut add_pf, mm_alpha, false);
+
+                        add_pf(*p_ab, elementwise::push(elementwise::PF_GDN_AB_CONV, n_tok, 0.0, 0.0, hv, 0, 0), (n_tok * hv).div_ceil(256), 1, true);
+                        add_pf(*p_conv, elementwise::push(elementwise::PF_GDN_AB_CONV, cd, 0.0, 0.0, n_tok, 2, blk * 3 * cd), cd.div_ceil(256), 1, false);
+
+                        let gdn_pc = PcQ4GdnChunk {
+                            block: *blk,
+                            n_v_heads: hv,
+                            n_k_heads: cfg.n_group,
+                            conv_dim: cd,
+                            snap_stride: 0,
+                            n_tokens: n_tok,
+                        };
+                        add_pf(*p_gdn_chunk, bytemuck::bytes_of(&gdn_pc).to_vec(), hv, kernels::Q4_GDN_CHUNK_GY, true);
+                        add_pf(*p_gate_norm, elementwise::push(elementwise::PF_GDN_GATE_F16, 0, eps, 0.0, 1, cfg.d_state, 0), n_tok * hv, 1, true);
+                        add_mm(&mut add_pf, mm_out, true);
+
+                        add_pf(*p_post_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), n_tok, 1, true);
+                        add_mm(&mut add_pf, mm_ffn_gate, true);
+                        let swiglu_a1 = if mm_ffn_up.rows > 0 {
+                            add_mm(&mut add_pf, mm_ffn_up, false);
+                            0
+                        } else {
+                            ffn
+                        };
+                        add_pf(*p_swiglu, elementwise::push(elementwise::PF_SWIGLU_F16, n_tok * ffn, 0.0, 0.0, 1, swiglu_a1, 0), (n_tok * ffn).div_ceil(256), 1, true);
+                        add_mm(&mut add_pf, mm_ffn_down, true);
+                    }
+                    PfLayer::Attn {
+                        p_norm,
+                        mm_q,
+                        mm_k,
+                        mm_v,
+                        p_q_prep,
+                        p_k_prep,
+                        p_attend,
+                        mm_out,
+                        p_post_norm,
+                        mm_ffn_gate,
+                        mm_ffn_up,
+                        p_swiglu,
+                        mm_ffn_down,
+                        ..
+                    } => {
+                        add_pf(*p_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, fuse_prev_add, 1, 0), n_tok, 1, true);
+                        let mut tapped = false;
+                        if let Some(taps) = &self.taps {
+                            if offset + chunk_len <= taps.max_tok {
+                                if let Some(ti) = taps.target_layers.iter().position(|&tl| tl == li) {
+                                    let a1 = (taps.target_layers.len() as u32) | ((ti as u32) << 16);
+                                    add_pf(taps.p_pack, elementwise::push(elementwise::PF_PACK_TAP_F16, n_tok * e as u32, 0.0, 0.0, e as u32, a1, offset as u32), (n_tok * e as u32).div_ceil(256), 1, true);
+                                    tapped = true;
+                                }
+                            }
+                        }
+                        add_mm(&mut add_pf, mm_q, !tapped);
+                        add_mm(&mut add_pf, mm_k, false);
+                        add_mm(&mut add_pf, mm_v, false);
+
+                        add_pf(*p_q_prep, elementwise::push(elementwise::PF_ATTN_PREP_KV, hd, eps, cfg.rope_base, nh, cfg.rope_dims, cur_pos), n_tok * nh, 1, true);
+                        add_pf(*p_k_prep, elementwise::push(elementwise::PF_ATTN_PREP_KV, hd, eps, cfg.rope_base, nkv, cfg.rope_dims, cur_pos | 0x8000_0000), n_tok * nkv, 1, false);
+
+                        let ap = AttnPush {
+                            op: 2,
+                            pos: (cur_pos & 0xFFFF) | (n_tok << 16),
+                            ctx: dec.ctx,
+                            n_heads: nh,
+                            n_kv: nkv,
+                            hd,
+                            scale: dec.scale,
+                        };
+                        let att_gx = if hd == 256 { n_tok.div_ceil(32) * nh } else { n_tok * nh };
+                        add_pf(*p_attend, bytemuck::bytes_of(&ap).to_vec(), att_gx, 1, true);
+                        add_mm(&mut add_pf, mm_out, true);
+
+                        add_pf(*p_post_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), n_tok, 1, true);
+                        add_mm(&mut add_pf, mm_ffn_gate, true);
+                        let swiglu_a1 = if mm_ffn_up.rows > 0 {
+                            add_mm(&mut add_pf, mm_ffn_up, false);
+                            0
+                        } else {
+                            ffn
+                        };
+                        add_pf(*p_swiglu, elementwise::push(elementwise::PF_SWIGLU_F16, n_tok * ffn, 0.0, 0.0, 1, swiglu_a1, 0), (n_tok * ffn).div_ceil(256), 1, true);
+                        add_mm(&mut add_pf, mm_ffn_down, true);
+                    }
+                }
+            }
+
+            if is_last_chunk {
+                add_pf(self.p_copy_last, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 2, 1, n_tok - 1), 1, 1, true);
+                let n_st = dec.steps.len();
+                if let Step::Fixed(pi_on, _, g_on) = &dec.steps[n_st - 4] {
+                    let idx = pushes.len();
+                    pushes.push(elementwise::push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0));
+                    cmds.push((true, *pi_on, idx, *g_on, 1, true));
+                }
+                for st in &dec.steps[n_st - 3..] {
+                    if let Step::Fixed(pi, pb, gx) = st {
+                        let idx = pushes.len();
+                        pushes.push(pb.clone());
+                        cmds.push((true, *pi, idx, *gx, 1, true));
+                    }
+                }
+            }
+
+            let items: Vec<Item> = cmds
+                .iter()
+                .map(|&(is_dec, pi, push_i, gx, gy, bar)| {
+                    let pipe = if is_dec { &dec.pipes[pi] } else { &self.pipes[pi] };
+                    Item::Dispatch2(pipe, &pushes[push_i], gx, gy, bar)
+                })
+                .collect();
+            total_gpu += gpu.run_items(&items, 1)?;
+
+            cur_pos += n_tok;
+            offset += chunk_len;
+        }
+
+        let mut am = [0u32; 1];
+        gpu.read_buf(&dec.keep[dec.i_argmax], bytemuck::cast_slice_mut(&mut am))?;
+        Ok((am[0], total_gpu))
+    }
+
+    /// Dynamic `1 <= tokens.len() <= 16` speculative verify pass (linear chain wrapper around `verify_batch_tree`).
+    pub fn verify_batch(&self, dec: &GpuDecode, gpu: &Gpu, g: &Gguf, tokens: &[u32], pos0: u32) -> Result<(Vec<u32>, f64)> {
+        self.verify_batch_tree(dec, gpu, g, tokens, pos0, None)
+    }
+
+    /// Dynamic `1 <= tokens.len() <= 16` 2-branch `Weaver` tree speculative verify pass!
+    /// When `branch == Some((l_main, parent_b))` (`1 <= l_main < tokens.len()`, `parent_b + 1 < l_main`):
+    /// - `tokens[0..l_main]` is the primary trunk at positions `pos0 .. pos0 + l_main - 1`
+    /// - `tokens[l_main..]` is an alternate top-2 branch rooted at `tokens[parent_b]` (positions `pos0 + parent_b + 1 ..`)!
+    pub fn verify_batch_tree(
+        &self,
+        dec: &GpuDecode,
+        gpu: &Gpu,
+        g: &Gguf,
+        tokens: &[u32],
+        pos0: u32,
+        branch: Option<(usize, usize)>,
+    ) -> Result<(Vec<u32>, f64)> {
+        let n = tokens.len();
+        ensure!(n >= 1 && n <= self.max_spec, "verify_batch: len {n} out of 1..={}", self.max_spec);
+        let (tree_l_main, tree_parent) = if let Some((lm, pb)) = branch {
+            ensure!(cfg!(target_os = "macos") && lm >= 2 && lm < n && pb + 1 < lm, "invalid tree branch ({lm}, {pb}) for n={n}");
+            (lm as u32, pb as u32)
+        } else {
+            (0u32, 0u32)
+        };
+        let cfg = &dec.cfg;
+        let e = cfg.n_embd as usize;
+        let ffn = cfg.n_ff;
+        let cd = cfg.conv_dim();
+        let hd = cfg.head_dim;
+        let nh = cfg.head_count;
+        let nkv = cfg.head_count_kv;
+        let hv = cfg.dt_rank;
+        let eps = cfg.rms_eps;
+        let n_tok = n as u32;
+
+        let t_emb = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
+        let emb_bytes = g.tensor_bytes("token_embd.weight")?;
+        let canon = Canonical::from_ggml(t_emb.ty.unwrap()).unwrap();
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let bpr = e.div_ceil(be);
+
+        let mut h_host = vec![0f32; n * e];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            let start = tok as usize * bpr;
+            let dst = &mut h_host[ti * e..(ti + 1) * e];
+            for (bi, src) in emb_bytes[start * bb..(start + bpr) * bb].chunks_exact(bb).enumerate() {
+                quant::dequant_block(canon, src, &mut dst[bi * be..(bi + 1) * be]);
+            }
+        }
+        gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&h_host))?;
+
+        let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(self.layers.len() * 14 + 6);
+        let mut cmds: Vec<(usize, usize, u32, u32, bool)> = Vec::with_capacity(self.layers.len() * 14 + 6);
+        let mut add_pf = |pi: usize, p: Vec<u8>, gx: u32, gy: u32, bar: bool| {
+            let idx = pushes.len();
+            pushes.push(p);
+            cmds.push((pi, idx, gx, gy, bar));
+        };
+        let tier = if n <= 4 { 0usize } else if n <= 8 { 1usize } else { 2usize };
+        let spec_bm = if cfg!(target_os = "macos") {
+            if tier == 0 { 4u32 } else { 32u32 }
+        } else {
+            64u32
+        };
+        let add_mm_pipe = |add_pf: &mut dyn FnMut(usize, Vec<u8>, u32, u32, bool), pipes_t: SpecTiers, rows: u32, k: u32, bar: bool| {
+            let pc = PcQ4Mm { m: rows, n: n_tok, k, split_k: 1, hc: 0 };
+            add_pf(pipes_t[tier], bytemuck::bytes_of(&pc).to_vec(), rows.div_ceil(spec_bm), 1, bar);
+        };
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let fuse_prev_add = u32::from(li > 0);
+            match layer {
+                PfLayer::Gdn {
+                    blk,
+                    p_norm,
+                    mm_qkv,
+                    mm_gate,
+                    mm_beta,
+                    mm_alpha,
+                    p_gate_norm,
+                    mm_out,
+                    p_post_norm,
+                    mm_ffn_gate,
+                    mm_ffn_up,
+                    p_swiglu,
+                    mm_ffn_down,
+                    spec,
+                    spec_mm,
+                    ..
+                } => {
+                    let (mm_gate_s, mm_beta_s, mm_alpha_s, mm_out_s, mm_fg_s, mm_fu_s, mm_fd_s) = *spec_mm;
+                    add_pf(*p_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, fuse_prev_add, 1, 0), n_tok, 1, true);
+                    let mut tapped = false;
+                    if let Some(taps) = &self.taps {
+                        if let Some(ti) = taps.target_layers.iter().position(|&tl| tl == li) {
+                            let a1 = (taps.target_layers.len() as u32) | ((ti as u32) << 16);
+                            add_pf(taps.p_pack, elementwise::push(elementwise::PF_PACK_TAP_F16, n_tok * e as u32, 0.0, 0.0, e as u32, a1, 0), (n_tok * e as u32).div_ceil(256), 1, true);
+                            tapped = true;
+                        }
+                    }
+                    add_mm_pipe(&mut add_pf, spec.mm_qkv_s, mm_qkv.rows, mm_qkv.k, !tapped);
+                    add_mm_pipe(&mut add_pf, mm_gate_s, mm_gate.rows, mm_gate.k, false);
+                    add_mm_pipe(&mut add_pf, mm_beta_s, mm_beta.rows, mm_beta.k, false);
+                    add_mm_pipe(&mut add_pf, mm_alpha_s, mm_alpha.rows, mm_alpha.k, false);
+
+                    let conv_a0 = n_tok | (tree_l_main << 16) | (tree_parent << 24);
+                    add_pf(spec.p_ab_spec, elementwise::push(elementwise::PF_GDN_AB_CONV, n_tok, 0.0, 0.0, hv, 0, 0), (n_tok * hv).div_ceil(256), 1, true);
+                    add_pf(spec.p_conv_spec, elementwise::push(elementwise::PF_GDN_AB_CONV, cd, 0.0, 0.0, conv_a0, 2, blk * 3 * cd), cd.div_ceil(256), 1, false);
+
+                    if cfg!(target_os = "macos") && cfg.d_state == 128 {
+                        let kd = cfg.key_dim();
+                        let eff_nk = cfg.n_group | 0x8000_0000 | 0x4000_0000 | (n_tok << 16);
+                        let dp = DeltaPush {
+                            block: *blk | (tree_l_main << 16) | (tree_parent << 24),
+                            s_v: cfg.d_state | 0x8000_0000 | 0x4000_0000,
+                            n_k_heads: eff_nk,
+                            q_base: eps.to_bits(),
+                            k_base: kd,
+                            v_base: (2 * kd) | 0x8000_0000,
+                        };
+                        add_pf(spec.p_gdn_replay, bytemuck::bytes_of(&dp).to_vec(), hv * 4, 1, true);
+                    } else {
+                        let gdn_pc = PcQ4GdnChunk {
+                            block: *blk,
+                            n_v_heads: hv,
+                            n_k_heads: cfg.n_group,
+                            conv_dim: cd,
+                            snap_stride: 0,
+                            n_tokens: n_tok,
+                        };
+                        add_pf(spec.p_gdn_replay, bytemuck::bytes_of(&gdn_pc).to_vec(), hv, kernels::Q4_GDN_CHUNK_GY, true);
+                    }
+                    add_pf(*p_gate_norm, elementwise::push(elementwise::PF_GDN_GATE_F16, 0, eps, 0.0, 1, cfg.d_state, 0), n_tok * hv, 1, true);
+                    add_mm_pipe(&mut add_pf, mm_out_s, mm_out.rows, mm_out.k, true);
+
+                    add_pf(*p_post_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), n_tok, 1, true);
+                    add_mm_pipe(&mut add_pf, mm_fg_s, mm_ffn_gate.rows, mm_ffn_gate.k, true);
+                    let swiglu_a1 = if mm_ffn_up.rows > 0 {
+                        add_mm_pipe(&mut add_pf, mm_fu_s, mm_ffn_up.rows, mm_ffn_up.k, false);
+                        0
+                    } else {
+                        ffn
+                    };
+                    add_pf(*p_swiglu, elementwise::push(elementwise::PF_SWIGLU_F16, n_tok * ffn, 0.0, 0.0, 1, swiglu_a1, 0), (n_tok * ffn).div_ceil(256), 1, true);
+                    add_mm_pipe(&mut add_pf, mm_fd_s, mm_ffn_down.rows, mm_ffn_down.k, true);
+                }
+                PfLayer::Attn {
+                    p_norm,
+                    mm_q,
+                    mm_k,
+                    mm_v,
+                    p_q_prep,
+                    p_k_prep,
+                    p_attend,
+                    mm_out,
+                    p_post_norm,
+                    mm_ffn_gate,
+                    mm_ffn_up,
+                    p_swiglu,
+                    mm_ffn_down,
+                    spec_mm,
+                } => {
+                    add_pf(*p_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, fuse_prev_add, 1, 0), n_tok, 1, true);
+                    let mut tapped = false;
+                    if let Some(taps) = &self.taps {
+                        if let Some(ti) = taps.target_layers.iter().position(|&tl| tl == li) {
+                            let a1 = (taps.target_layers.len() as u32) | ((ti as u32) << 16);
+                            add_pf(taps.p_pack, elementwise::push(elementwise::PF_PACK_TAP_F16, n_tok * e as u32, 0.0, 0.0, e as u32, a1, 0), (n_tok * e as u32).div_ceil(256), 1, true);
+                            tapped = true;
+                        }
+                    }
+                    add_mm_pipe(&mut add_pf, spec_mm.mm_q_s, mm_q.rows, mm_q.k, !tapped);
+                    add_mm_pipe(&mut add_pf, spec_mm.mm_k_s, mm_k.rows, mm_k.k, false);
+                    add_mm_pipe(&mut add_pf, spec_mm.mm_v_s, mm_v.rows, mm_v.k, false);
+
+                    let rd_tree = cfg.rope_dims | (tree_l_main << 16) | (tree_parent << 24);
+                    add_pf(*p_q_prep, elementwise::push(elementwise::PF_ATTN_PREP_KV, hd, eps, cfg.rope_base, nh, rd_tree, pos0), n_tok * nh, 1, true);
+                    add_pf(*p_k_prep, elementwise::push(elementwise::PF_ATTN_PREP_KV, hd, eps, cfg.rope_base, nkv, rd_tree, pos0 | 0x8000_0000), n_tok * nkv, 1, false);
+
+                    let ap = AttnPush {
+                        op: 2,
+                        pos: (pos0 & 0xFFFF) | (n_tok << 16) | ((tree_l_main & 0xF) << 24) | ((tree_parent & 0xF) << 28),
+                        ctx: dec.ctx,
+                        n_heads: nh,
+                        n_kv: nkv,
+                        hd,
+                        scale: dec.scale,
+                    };
+                    let att_gx = if hd == 256 { n_tok.div_ceil(32) * nh } else { n_tok * nh };
+                    add_pf(*p_attend, bytemuck::bytes_of(&ap).to_vec(), att_gx, 1, true);
+                    add_mm_pipe(&mut add_pf, spec_mm.mm_out_s, mm_out.rows, mm_out.k, true);
+
+                    add_pf(*p_post_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), n_tok, 1, true);
+                    add_mm_pipe(&mut add_pf, spec_mm.mm_fg_s, mm_ffn_gate.rows, mm_ffn_gate.k, true);
+                    let swiglu_a1 = if mm_ffn_up.rows > 0 {
+                        add_mm_pipe(&mut add_pf, spec_mm.mm_fu_s, mm_ffn_up.rows, mm_ffn_up.k, false);
+                        0
+                    } else {
+                        ffn
+                    };
+                    add_pf(*p_swiglu, elementwise::push(elementwise::PF_SWIGLU_F16, n_tok * ffn, 0.0, 0.0, 1, swiglu_a1, 0), (n_tok * ffn).div_ceil(256), 1, true);
+                    add_mm_pipe(&mut add_pf, spec_mm.mm_fd_s, mm_ffn_down.rows, mm_ffn_down.k, true);
+                }
+            }
+        }
+
+        // Batched `output_norm` -> `LM head` (`qwen4_mm`) -> 2-stage `PF_BATCH_ARGMAX` across all `n_tok` tokens!
+        add_pf(self.p_out_norm_spec, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), n_tok, 1, true);
+        add_mm_pipe(&mut add_pf, self.mm_lm_spec, self.mm_lm_rows, self.mm_lm_k, true);
+        let lm_f16 = u32::from(cfg!(target_os = "macos"));
+        add_pf(self.p_am1_spec, elementwise::push(elementwise::PF_BATCH_ARGMAX, dec.vocab, 0.0, 0.0, 0, lm_f16, 0), n_tok * 32, 1, true);
+        add_pf(self.p_am2_spec, elementwise::push(elementwise::PF_BATCH_ARGMAX, dec.vocab, 0.0, 0.0, 1, 0, 0), n_tok, 1, true);
+
+        let use_fast_delta = cfg!(target_os = "macos") && cfg.d_state == 128;
+        let mut items: Vec<Item> = Vec::with_capacity(2 + cmds.len());
+        if !use_fast_delta {
+            items.push(Item::Copy(&dec.keep[dec.i_ssm], 0, &self.keep[self.i_bak_ssm], 0, self.ssm_bytes));
+        }
+        items.push(Item::Copy(&dec.keep[dec.i_conv_state], 0, &self.keep[self.i_bak_conv], 0, self.conv_bytes));
+        for &(pi, push_i, gx, gy, bar) in &cmds {
+            items.push(Item::Dispatch2(&self.pipes[pi], &pushes[push_i], gx, gy, bar));
+        }
+        let secs = gpu.run_items(&items, 1)?;
+
+        let mut preds = vec![0u32; n];
+        gpu.read_buf(&self.keep[self.i_spec_out], bytemuck::cast_slice_mut(&mut preds))?;
+        Ok((preds, secs))
+    }
+
+    /// Restore pre-step GDN/conv state and replay `accepted` (`1..n`) tokens from cached `qkv_spec` & `gb_spec` in ~0.7 ms!
+    pub fn restore_accepted(&self, dec: &GpuDecode, gpu: &Gpu, accepted: usize, total: usize) -> Result<()> {
+        self.restore_accepted_tree(dec, gpu, accepted, total, 0, None)
+    }
+
+    /// Append `restore_accepted_tree` copies & 2-barrier parallel GDN replay dispatches into `(pushes, out_cmds)`
+    /// so callers (e.g. `DFlashGpu`) can fuse `[restore_accepted_tree || dflash.inject] -> dflash.draft_block`
+    /// into ONE single Metal 4 command buffer! Returns `true` iff a blit `Copy` was emitted with no following compute barrier (`accepted == 0`).
+    pub fn append_restore_tree<'a>(
+        &'a self,
+        dec: &'a GpuDecode,
+        pushes: &mut Vec<Vec<u8>>,
+        out_cmds: &mut Vec<PfCmd<'a>>,
+        accepted: usize,
+        total: usize,
+        pos0: u32,
+        alt_hit: Option<(usize, usize, usize)>,
+    ) -> bool {
+        if accepted >= total && alt_hit.is_none() {
+            return false;
+        }
+        let cfg = &dec.cfg;
+        let cd = cfg.conv_dim();
+        let hv = cfg.dt_rank;
+        let n_acc = accepted as u32;
+        let use_fast_delta = cfg!(target_os = "macos") && cfg.d_state == 128;
+
+        if let Some((l_main, parent_b, k_alt)) = alt_hit {
+            let qkv_row = (cd as u64) * 2;
+            let gb_row = (2 * hv as u64) * 4;
+            let kv_row = (cfg.head_count_kv as u64) * (cfg.head_dim as u64) * 2;
+            let tap_row = self.taps.as_ref().map(|t| (t.target_layers.len() * cfg.n_embd as usize * 2) as u64).unwrap_or(0);
+            for j in 0..k_alt {
+                let s = (l_main + j) as u64;
+                let d = (parent_b + 1 + j) as u64;
+                for (&qi, &gi) in self.qkv_spec_bufs.iter().zip(&self.gb_spec_bufs) {
+                    out_cmds.push(PfCmd::Copy(&self.keep[qi], s * qkv_row, &self.keep[qi], d * qkv_row, qkv_row));
+                    out_cmds.push(PfCmd::Copy(&self.keep[gi], s * gb_row, &self.keep[gi], d * gb_row, gb_row));
+                }
+                if let Some(taps) = &self.taps {
+                    out_cmds.push(PfCmd::Copy(&self.keep[taps.i_taps], s * tap_row, &self.keep[taps.i_taps], d * tap_row, tap_row));
+                }
+                let ks = (pos0 as u64 + s) * kv_row;
+                let kd_off = (pos0 as u64 + d) * kv_row;
+                for &(ikv, ivv) in &dec.kv_idx {
+                    out_cmds.push(PfCmd::Copy(&dec.keep[ikv], ks, &dec.keep[ikv], kd_off, kv_row));
+                    out_cmds.push(PfCmd::Copy(&dec.keep[ivv], ks, &dec.keep[ivv], kd_off, kv_row));
+                }
+            }
+        }
+        if !use_fast_delta || n_acc == 0 {
+            out_cmds.push(PfCmd::Copy(&self.keep[self.i_bak_ssm], 0, &dec.keep[dec.i_ssm], 0, self.ssm_bytes));
+        }
+        out_cmds.push(PfCmd::Copy(&self.keep[self.i_bak_conv], 0, &dec.keep[dec.i_conv_state], 0, self.conv_bytes));
+
+        if n_acc == 0 {
+            return true;
+        }
+
+        if use_fast_delta {
+            // Wave 1: all 24 `p_conv_spec` dispatches in parallel (`1` post-blit barrier on the first!)
+            let mut first = true;
+            for layer in &self.layers {
+                if let PfLayer::Gdn { blk, spec, .. } = layer {
+                    let i0 = pushes.len();
+                    pushes.push(elementwise::push(elementwise::PF_GDN_AB_CONV, cd, 0.0, 0.0, n_acc, 2, blk * 3 * cd));
+                    out_cmds.push(PfCmd::Dispatch(&self.pipes[spec.p_conv_spec], i0, cd.div_ceil(256), 1, first));
+                    first = false;
+                }
+            }
+            // Wave 2: all 24 `p_gdn_replay` (`3,072` WGs) in parallel (`1` barrier after `p_conv_spec`!)
+            let kd = cfg.key_dim();
+            let eff_nk = cfg.n_group | 0x8000_0000 | 0x4000_0000 | (n_acc << 16);
+            let mut first_g = true;
+            for layer in &self.layers {
+                if let PfLayer::Gdn { blk, spec, .. } = layer {
+                    let i1 = pushes.len();
+                    let dp = DeltaPush {
+                        block: *blk,
+                        s_v: cfg.d_state | 0x8000_0000 | 0x4000_0000,
+                        n_k_heads: eff_nk,
+                        q_base: cfg.rms_eps.to_bits(),
+                        k_base: kd,
+                        v_base: (2 * kd) | 0x4000_0000,
+                    };
+                    pushes.push(bytemuck::bytes_of(&dp).to_vec());
+                    out_cmds.push(PfCmd::Dispatch(&self.pipes[spec.p_gdn_replay], i1, hv * 4, 1, first_g));
+                    first_g = false;
+                }
+            }
+        } else {
+            let mut first = true;
+            for layer in &self.layers {
+                if let PfLayer::Gdn { blk, spec, .. } = layer {
+                    let i0 = pushes.len();
+                    pushes.push(elementwise::push(elementwise::PF_GDN_AB_CONV, cd, 0.0, 0.0, n_acc, 2, blk * 3 * cd));
+                    out_cmds.push(PfCmd::Dispatch(&self.pipes[spec.p_conv_spec], i0, cd.div_ceil(256), 1, first));
+                    first = false;
+                    let i1 = pushes.len();
+                    let gdn_pc = PcQ4GdnChunk {
+                        block: *blk,
+                        n_v_heads: hv,
+                        n_k_heads: cfg.n_group,
+                        conv_dim: cd,
+                        snap_stride: 0,
+                        n_tokens: n_acc,
+                    };
+                    pushes.push(bytemuck::bytes_of(&gdn_pc).to_vec());
+                    out_cmds.push(PfCmd::Dispatch(&self.pipes[spec.p_gdn_replay], i1, hv, kernels::Q4_GDN_CHUNK_GY, true));
+                }
+            }
+        }
+        false
+    }
+
+    pub fn restore_accepted_tree(
+        &self,
+        dec: &GpuDecode,
+        gpu: &Gpu,
+        accepted: usize,
+        total: usize,
+        pos0: u32,
+        alt_hit: Option<(usize, usize, usize)>,
+    ) -> Result<()> {
+        if accepted >= total && alt_hit.is_none() {
+            return Ok(());
+        }
+        let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(52);
+        let mut pcmds: Vec<PfCmd> = Vec::with_capacity(112);
+        self.append_restore_tree(dec, &mut pushes, &mut pcmds, accepted, total, pos0, alt_hit);
+        let items: Vec<Item> = pcmds
+            .iter()
+            .map(|c| match *c {
+                PfCmd::Copy(src, so, dst, doff, len) => Item::Copy(src, so, dst, doff, len),
+                PfCmd::Dispatch(pipe, pi, gx, gy, bar) => Item::Dispatch2(pipe, &pushes[pi], gx, gy, bar),
+            })
+            .collect();
+        let _ = gpu.run_items(&items, 1)?;
+        Ok(())
+    }
+}

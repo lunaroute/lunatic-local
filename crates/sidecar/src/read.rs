@@ -14,15 +14,33 @@ use std::path::{Path, PathBuf};
 pub struct Sidecar {
     path: PathBuf,
     header: SidecarHeader,
-    mmap: memmap2::Mmap,
+    mmap: memmap2::MmapRaw,
+    /// Set true when the GPU backend imports `mmap` zero-copy in-place (e.g. Metal UMA `newBufferWithBytesNoCopy`),
+    /// so `advise_dontneed` does not evict GPU-wired weight pages.
+    zero_copy_pinned: std::sync::atomic::AtomicBool,
+}
+
+fn os_page_mask() -> usize {
+    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let align = if ps > 0 && (ps as usize).is_power_of_two() {
+        ps as usize
+    } else if cfg!(target_os = "macos") {
+        16384
+    } else {
+        4096
+    };
+    !(align - 1)
 }
 
 impl Sidecar {
     pub fn open(path: &Path) -> Result<Sidecar> {
         let f = File::open(path)
             .map_err(|e| anyhow::anyhow!("cannot open sidecar {}: {e}", path.display()))?;
-        let mmap = unsafe { memmap2::Mmap::map(&f)? };
-        let header = SidecarHeader::from_bytes(&mmap)?;
+        // Use MAP_SHARED read-only (`map_raw_read_only`) so macOS Metal `newBufferWithBytesNoCopy`
+        // wires file-backed unified memory pages directly in-place without MAP_PRIVATE COW duplication.
+        let mmap = memmap2::MmapOptions::new().map_raw_read_only(&f)?;
+        let bytes = unsafe { std::slice::from_raw_parts(mmap.as_ptr(), mmap.len()) };
+        let header = SidecarHeader::from_bytes(bytes)?;
 
         // a truncated or half-written file must never read as valid
         let len = mmap.len() as u64;
@@ -37,7 +55,12 @@ impl Sidecar {
                 bail!("sidecar truncated: {} params run past end of file", e.name);
             }
         }
-        Ok(Sidecar { path: path.to_path_buf(), header, mmap })
+        Ok(Sidecar {
+            path: path.to_path_buf(),
+            header,
+            mmap,
+            zero_copy_pinned: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -46,6 +69,14 @@ impl Sidecar {
 
     pub fn header(&self) -> &SidecarHeader {
         &self.header
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr(), self.mmap.len()) }
+    }
+
+    pub fn mark_zero_copy_pinned(&self) {
+        self.zero_copy_pinned.store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn tensors(&self) -> &[Entry] {
@@ -57,21 +88,25 @@ impl Sidecar {
     }
 
     pub fn codes(&self, e: &Entry) -> &[u8] {
-        &self.mmap[e.codes_off as usize..(e.codes_off + e.codes_len) as usize]
+        &self.raw_bytes()[e.codes_off as usize..(e.codes_off + e.codes_len) as usize]
     }
 
     pub fn params(&self, e: &Entry) -> &[u8] {
         if e.params_len == 0 {
             return &[];
         }
-        &self.mmap[e.params_off as usize..(e.params_off + e.params_len) as usize]
+        &self.raw_bytes()[e.params_off as usize..(e.params_off + e.params_len) as usize]
     }
 
     /// Release OS page-cache pages backing a tensor after GPU upload (keeps RSS flat on 30 GiB UMA).
     pub fn advise_dontneed(&self, e: &Entry) {
+        if self.zero_copy_pinned.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mask = os_page_mask();
         let drop_range = |off: u64, len: u64| {
             if len == 0 { return; }
-            let start = (off as usize) & !4095usize;
+            let start = (off as usize) & mask;
             let end = ((off + len) as usize).min(self.mmap.len());
             if end > start {
                 unsafe {
@@ -88,6 +123,9 @@ impl Sidecar {
     }
 
     pub fn advise_dontneed_all(&self) {
+        if self.zero_copy_pinned.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         unsafe {
             libc::madvise(
                 self.mmap.as_ptr() as *mut libc::c_void,

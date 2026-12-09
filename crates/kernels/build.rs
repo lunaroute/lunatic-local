@@ -1,29 +1,26 @@
-use std::process::Command;
+const OWNED: &[&str] = &[
+    "gemv", "gemv_l4t", "gemv_iq3", "elementwise", "deltarule", "attn", "gemv_kq",
+    "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_attn", "ink_attn_prefill",
+    "ink_attn_prefill_wmma", "ink_kv_prep", "dspark_ops", "gemm_f32", "gemm_q8", "gemm_q8_wmma",
+    "gemm_kq", "gemm_kq_wmma", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_wmma",
+    "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
+    "qwen4_gdn_chunk", "qwen4_qsa_fa", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
+    "flint_ops", "flint_attn", "vit_ops", "vit_fa_xmx",
+];
+
+#[cfg(not(target_os = "macos"))]
 fn main() {
+    use std::process::Command;
     let out = std::env::var("OUT_DIR").unwrap();
-    // rerun-if-changed paths outside the package are silently IGNORED by
-    // cargo when given as relative paths — canonicalize to absolute. A missed
-    // rebuild here once shipped a stale SPIR-V while the source said otherwise.
     let vk_shaders = std::path::Path::new("../vk/shaders").canonicalize().expect("shader dir");
-    // The kernels crate owns the GEMV + decode-graph shaders; vk's build.rs
-    // compiles only its harness shaders (bw_read, probe).
-    let owned = [
-        "gemv", "gemv_l4t", "gemv_iq3", "elementwise", "deltarule", "attn", "gemv_kq",
-        "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_attn", "ink_attn_prefill",
-        "ink_attn_prefill_wmma", "ink_kv_prep", "dspark_ops", "gemm_f32", "gemm_q8", "gemm_q8_wmma",
-        "gemm_kq", "gemm_kq_wmma", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_wmma",
-        "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
-        "qwen4_gdn_chunk", "qwen4_qsa_fa", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
-        "flint_ops", "flint_attn", "vit_ops", "vit_fa_xmx",
-    ];
-    for s in &owned {
+    for s in OWNED {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{s}.comp")).display());
     }
     println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv_tables.inc").display());
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in owned {
+    for shader in OWNED {
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
         let combined = src.replace("// TABLES-HERE", &tables);
@@ -39,4 +36,291 @@ fn main() {
             .expect("glslc");
         assert!(ok.success(), "glslc failed for {shader}");
     }
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    let vk_shaders = std::path::Path::new("../vk/shaders").canonicalize().expect("shader dir");
+    let metal_dir = std::path::Path::new("../vk/metal_shaders");
+    if let Ok(canon_m) = metal_dir.canonicalize() {
+        println!("cargo:rerun-if-changed={}", canon_m.display());
+    }
+    for s in OWNED {
+        println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{s}.comp")).display());
+        let mp = metal_dir.join(format!("{s}.metal"));
+        if mp.exists() {
+            println!("cargo:rerun-if-changed={}", mp.canonicalize().unwrap().display());
+        }
+    }
+    println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv_tables.inc").display());
+
+    let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
+        .expect("gemv_tables.inc");
+
+    for shader in OWNED {
+        let native_metal = metal_dir.join(format!("{shader}.metal"));
+        let out_spv = format!("{out}/{shader}.spv");
+        let out_tag = format!("{out}/{shader}.hash");
+        if native_metal.exists() {
+            let msl = std::fs::read_to_string(&native_metal)
+                .unwrap_or_else(|e| panic!("read {}: {e}", native_metal.display()));
+            let h = format!("native:{:016x}:{}", fnv64(msl.as_bytes()), msl.len());
+            if std::path::Path::new(&out_spv).exists()
+                && std::fs::read_to_string(&out_tag).ok().as_deref() == Some(h.as_str())
+            {
+                continue;
+            }
+            let blob = pack_native_metal(&msl);
+            std::fs::write(&out_spv, blob).unwrap_or_else(|e| panic!("write {shader}.spv: {e}"));
+            let _ = std::fs::write(&out_tag, h);
+        } else {
+            let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
+                .expect("shader source");
+            let combined = src.replace("// TABLES-HERE", &tables);
+            let h = format!("glsl:{:016x}:{}", fnv64(combined.as_bytes()), combined.len());
+            if std::path::Path::new(&out_spv).exists()
+                && std::fs::read_to_string(&out_tag).ok().as_deref() == Some(h.as_str())
+            {
+                continue;
+            }
+            let blob = if combined.contains("GL_KHR_cooperative_matrix") {
+                pack_stub_metal()
+            } else {
+                compile_glsl_to_lmtl(shader, &combined)
+            };
+            std::fs::write(&out_spv, blob).unwrap_or_else(|e| panic!("write {shader}.spv: {e}"));
+            let _ = std::fs::write(&out_tag, h);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[cfg(target_os = "macos")]
+fn pack_native_metal(src: &str) -> Vec<u8> {
+    let mut slots: Vec<u8> = Vec::new();
+    let mut push_slot: u8 = 30;
+    let mut flags: u8 = 1;
+    for line in src.lines().take(16) {
+        if let Some(rest) = line.trim().strip_prefix("// LMTL_SLOTS:") {
+            slots = rest
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u8>().ok())
+                .collect();
+        } else if let Some(rest) = line.trim().strip_prefix("// LMTL_PUSH:") {
+            let t = rest.trim();
+            push_slot = if t == "none" { 0xFF } else { t.parse::<u8>().unwrap_or(30) };
+        } else if let Some(rest) = line.trim().strip_prefix("// LMTL_FLAGS:") {
+            flags = rest.trim().parse::<u8>().unwrap_or(1);
+        }
+    }
+    // Auto-extract `[[buffer(N)]]` (N < 30) as identity slot mapping `0..=max_slot` when `// LMTL_SLOTS:` is omitted!
+    if slots.is_empty() {
+        let mut max_slot: Option<u8> = None;
+        let mut rest = src;
+        while let Some(pos) = rest.find("[[buffer(") {
+            rest = &rest[pos + 9..];
+            if let Some(end) = rest.find(")]]") {
+                if let Ok(n) = rest[..end].trim().parse::<u8>() {
+                    if n < 30 && n != push_slot {
+                        max_slot = Some(max_slot.map_or(n, |m| m.max(n)));
+                    }
+                }
+            }
+        }
+        if let Some(m) = max_slot {
+            slots = (0..=m).collect();
+        }
+    }
+    let mut hdr = vec![0u8; 38];
+    hdr[0..4].copy_from_slice(b"LMTL");
+    hdr[4] = (slots.len().min(30)) as u8;
+    hdr[5] = push_slot;
+    hdr[6] = flags;
+    for (i, &b) in slots.iter().take(30).enumerate() {
+        hdr[8 + i] = b;
+    }
+    hdr.extend_from_slice(src.as_bytes());
+    hdr
+}
+
+#[cfg(target_os = "macos")]
+fn pack_stub_metal() -> Vec<u8> {
+    let stub = "#include <metal_stdlib>\nusing namespace metal;\nkernel void main0() {}\n";
+    let mut hdr = vec![0u8; 38];
+    hdr[0..4].copy_from_slice(b"LMTL");
+    hdr[4] = 0;
+    hdr[5] = 0xFF;
+    hdr[6] = 1;
+    hdr.extend_from_slice(stub.as_bytes());
+    hdr
+}
+
+#[cfg(target_os = "macos")]
+fn preprocess_dp4a_for_msl(src: &str) -> String {
+    if !src.contains("dotPacked4x8EXT") && !src.contains("GL_EXT_integer_dot_product") {
+        return src.to_string();
+    }
+    let mut lines_out = Vec::new();
+    let mut last_directive_idx = 0usize;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("GL_EXT_integer_dot_product") {
+            continue;
+        }
+        lines_out.push(line.to_string());
+        if trimmed.starts_with("#version") || trimmed.starts_with("#extension") {
+            last_directive_idx = lines_out.len();
+        }
+    }
+    let helper = r#"
+int lunatic_s8_at(int v, int shift) {
+    int b = (v >> shift) & 255;
+    return b - ((b & 128) << 1);
+}
+int lunatic_dp4a(int a, int b) {
+    return lunatic_s8_at(a, 0) * lunatic_s8_at(b, 0)
+         + lunatic_s8_at(a, 8) * lunatic_s8_at(b, 8)
+         + lunatic_s8_at(a, 16) * lunatic_s8_at(b, 16)
+         + lunatic_s8_at(a, 24) * lunatic_s8_at(b, 24);
+}
+"#;
+    lines_out.insert(last_directive_idx, helper.to_string());
+    lines_out.join("\n").replace("dotPacked4x8EXT", "lunatic_dp4a")
+}
+
+#[cfg(target_os = "macos")]
+fn compile_glsl_to_lmtl(name: &str, raw_glsl: &str) -> Vec<u8> {
+    use glslang::{
+        Compiler as GlslCompiler, CompilerOptions as GlslOpts, ShaderInput, ShaderMessage,
+        ShaderSource, ShaderStage, SpirvVersion, Target, VulkanVersion,
+    };
+    use spirv_cross2::{
+        compile::{
+            msl::{BindTarget, MetalPlatform, MslVersion, ResourceBinding},
+            CompilableTarget,
+        },
+        reflect::{DecorationValue, ResourceType},
+        spirv, Compiler as SpvCompiler, Module,
+    };
+
+    let glsl = preprocess_dp4a_for_msl(raw_glsl);
+    let compiler = GlslCompiler::acquire().expect("glslang init");
+    let source = ShaderSource::from(glsl.as_str());
+    let g_opts = GlslOpts {
+        source_language: glslang::SourceLanguage::GLSL,
+        target: Target::Vulkan {
+            version: VulkanVersion::Vulkan1_3,
+            spirv_version: SpirvVersion::SPIRV1_5,
+        },
+        version_profile: None,
+        messages: ShaderMessage::DEFAULT | ShaderMessage::VULKAN_RULES | ShaderMessage::SPV_RULES,
+    };
+    let defines: &[(&str, Option<&str>)] = &[];
+    let input = ShaderInput::new(&source, ShaderStage::Compute, &g_opts, Some(defines), None)
+        .unwrap_or_else(|e| panic!("glslang input failed for {name}: {e:?}"));
+    let shader = compiler
+        .create_shader(input)
+        .unwrap_or_else(|e| panic!("glslang parse failed for {name}: {e}"));
+    let spv_words = shader
+        .compile()
+        .unwrap_or_else(|e| panic!("glslang compile failed for {name}: {e}"));
+
+    let module = Module::from_words(&spv_words);
+    let mut spvc = SpvCompiler::<spirv_cross2::targets::Msl>::new(module)
+        .unwrap_or_else(|e| panic!("spirv-cross init failed for {name}: {e}"));
+
+    let resources = spvc
+        .shader_resources()
+        .unwrap_or_else(|e| panic!("spirv-cross resources failed for {name}: {e}"));
+
+    let mut ssbos = Vec::new();
+    for res in resources
+        .resources_for_type(ResourceType::StorageBuffer)
+        .unwrap_or_else(|e| panic!("ssbo reflect {name}: {e}"))
+    {
+        let orig_bind = match spvc.decoration(res.id, spirv::Decoration::Binding).unwrap() {
+            Some(DecorationValue::Literal(b)) => b,
+            _ => 0,
+        };
+        ssbos.push((orig_bind, res.id));
+    }
+    ssbos.sort_by_key(|&(b, id)| (b, id.id()));
+    assert!(
+        ssbos.len() <= 28,
+        "shader {name} has {} SSBO variables (> 28 Metal buffer slots)",
+        ssbos.len()
+    );
+
+    let mut slot_to_vk = [0u8; 30];
+    for (slot_idx, &(orig_bind, var_id)) in ssbos.iter().enumerate() {
+        let slot = slot_idx as u32;
+        slot_to_vk[slot_idx] = orig_bind as u8;
+        spvc.set_decoration(var_id, spirv::Decoration::DescriptorSet, Some(0))
+            .unwrap();
+        spvc.set_decoration(var_id, spirv::Decoration::Binding, Some(slot))
+            .unwrap();
+        spvc.add_resource_binding(
+            spirv::ExecutionModel::GLCompute,
+            ResourceBinding::from_qualified(0, slot),
+            &BindTarget {
+                buffer: slot,
+                texture: 0,
+                sampler: 0,
+                count: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let has_push = resources
+        .resources_for_type(ResourceType::PushConstant)
+        .unwrap()
+        .next()
+        .is_some();
+    let push_slot: u8 = if has_push {
+        spvc.add_resource_binding(
+            spirv::ExecutionModel::GLCompute,
+            ResourceBinding::PushConstantBuffer,
+            &BindTarget {
+                buffer: 30,
+                texture: 0,
+                sampler: 0,
+                count: None,
+            },
+        )
+        .unwrap();
+        30
+    } else {
+        0xFF
+    };
+
+    let mut msl_opts = spirv_cross2::targets::Msl::options();
+    msl_opts.version = MslVersion::from((3, 1));
+    msl_opts.platform = MetalPlatform::MacOS;
+    msl_opts.swizzle_buffer_index = 29;
+    msl_opts.buffer_size_buffer_index = 28;
+
+    let artifact = spvc
+        .compile(&msl_opts)
+        .unwrap_or_else(|e| panic!("spirv-cross MSL compile failed for {name}: {e}"));
+    let msl_src = artifact.to_string();
+
+    let mut hdr = vec![0u8; 38];
+    hdr[0..4].copy_from_slice(b"LMTL");
+    hdr[4] = ssbos.len() as u8;
+    hdr[5] = push_slot;
+    hdr[6] = 0;
+    hdr[8..38].copy_from_slice(&slot_to_vk);
+    hdr.extend_from_slice(msl_src.as_bytes());
+    hdr
 }

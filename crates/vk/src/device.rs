@@ -476,4 +476,8 @@ impl Gpu {
             Ok(Buf { buffer, mem, size: len, ptr: ptr as *mut u8, host_visible: true, device: self.device.clone() })
         }
     }
+
+    pub fn import_from_mmap(&self, _mmap_bytes: &[u8], _sub_off: u64, _sub_len: u64) -> Result<Buf> {
+        Err(anyhow!("subview mmap import only supported on Metal UMA"))
+    }
 }

@@ -237,6 +237,8 @@ pub fn pipe_q4_gdn_chunk(
     pipe_q4_gdn_chunk_opt(gpu, false, qkv, gb, state, out, frame)
 }
 
+pub const Q4_GDN_CHUNK_GY: u32 = 2;
+
 pub fn pipe_q4_gdn_chunk_opt(
     gpu: &Gpu,
     qkv_f16: bool,
@@ -316,11 +318,12 @@ pub fn pipe_q4_moe_mm_ws_acc(
     out: &Buf,
     exp_scales: &Buf,
 ) -> Result<Pipe> {
+    let wg = if cfg!(target_os = "macos") && bn == 64 { 512u32 } else { 256u32 };
     gpu.new_pipe_sg(
         QWEN4_MOE_MM_SPV,
         &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales],
         12,
-        256,
+        wg,
         &[(0, mode), (1, fmt), (2, bn), (3, out_f16 as u32), (4, f16_acc as u32)],
         16,
     )
@@ -335,6 +338,10 @@ pub const Q4_MM_BF16: u32 = 4;
 pub const Q4_MM_F32: u32 = 5;
 pub const Q4_MM_F16: u32 = 6;
 pub const Q4_MM_NVFP4: u32 = 7;
+pub const Q4_MM_IQ4XS: u32 = 8;
+pub const Q4_MM_IQ2S: u32 = 9;
+pub const Q4_MM_IQ3XXS: u32 = 10;
+pub const Q4_MM_IQ3S: u32 = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -380,7 +387,18 @@ pub fn pipe_q4_mm_acc(
     aux_in: &Buf,
     aux_out: &Buf,
 ) -> Result<Pipe> {
-    let wg = if (bm == 128 || bm == 64) && bn == 256 { 512u32 } else { 128u32 };
+    let wg = if cfg!(target_os = "macos") {
+        match (bm, bn) {
+            (128, 256) | (64, 256) => 1024u32,
+            (128, 128) => 512u32,
+            (64, 128) | (128, 64) => 256u32,
+            _ => 128u32,
+        }
+    } else if (bm == 128 || bm == 64) && bn == 256 {
+        512u32
+    } else {
+        128u32
+    };
     let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
     gpu.new_pipe_sg(
         QWEN4_MM_SPV,

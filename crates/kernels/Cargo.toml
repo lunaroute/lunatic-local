@@ -15,3 +15,7 @@ bytemuck = { workspace = true, features = ["derive"] }
 tempfile.workspace = true
 half.workspace = true
 model = { path = "../model" }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+glslang = "0.9.1"
+spirv-cross2 = { version = "0.7.2", default-features = false, features = ["msl"] }

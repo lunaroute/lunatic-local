@@ -339,8 +339,9 @@ impl VisionEncoder {
             pipes.push(p);
             pipes.len() - 1
         };
+        const VIT_MM_TILE: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
         let mk_mm = |pipes: &mut Vec<Pipe>, keep: &[Buf], ci: usize, x_f16: usize, y_f32: usize| -> Result<usize> {
-            let p = pipe_q4_mm(gpu, Q4_MM_F16, true, 0, 128, 128, &keep[ci], &keep[i_dummy], &keep[x_f16], &keep[y_f32], &keep[i_dummy], &keep[i_dummy])?;
+            let p = pipe_q4_mm(gpu, Q4_MM_F16, true, 0, VIT_MM_TILE, VIT_MM_TILE, &keep[ci], &keep[i_dummy], &keep[x_f16], &keep[y_f32], &keep[i_dummy], &keep[i_dummy])?;
             Ok(push_p(pipes, p))
         };
         let pi_patch = mk_mm(&mut pipes, &keep, c_patch, i_xn_f16, i_sub)?;
@@ -550,9 +551,10 @@ impl VisionEncoder {
             meta.push((pi, gx, gy, 1, bar));
         };
         let add_mm = |pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>, pi: usize, m: u32, n: u32, k: u32, bar: bool| {
+            const VIT_MM_TILE: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
             let pc = PcQ4Mm { m, n, k, split_k: 1, hc: 1 };
             pushes.push(bytemuck::bytes_of(&pc).to_vec());
-            meta.push((pi, m.div_ceil(128), n.div_ceil(128), 1, bar));
+            meta.push((pi, m.div_ceil(VIT_MM_TILE), n.div_ceil(VIT_MM_TILE), 1, bar));
         };
 
         // 0. GPU XMX patch conv + fuse (patch_conv + patch_bias + pos_embd)!

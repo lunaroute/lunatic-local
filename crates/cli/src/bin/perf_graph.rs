@@ -16,23 +16,530 @@ fn main() -> anyhow::Result<()> {
     let gpu = vk::Gpu::new()?;
 
     let t0 = std::time::Instant::now();
-    let graph = GpuDecode::new(&g, &cfg, &sc, &gpu, 512)?;
+    let has_spec_cli = std::env::args().any(|a| a == "--lookup" || a == "--dflash");
+    let ctx_cap: u32 = std::env::args()
+        .position(|a| a == "--pp")
+        .and_then(|i| std::env::args().nth(i + 1))
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|p| (p + 256).max(1024))
+        .unwrap_or(if has_spec_cli { 2048 } else { 512 });
+    let graph = GpuDecode::new(&g, &cfg, &sc, &gpu, ctx_cap)?;
     println!("graph built in {:?} ({} dispatches/token)", t0.elapsed(), graph.steps());
 
+    if let Some(ppi) = std::env::args().position(|a| a == "--pp") {
+        let n_pp: usize = std::env::args()
+            .nth(ppi + 1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(512);
+        let pf = model::qwen35_prefill::GpuPrefill::new(&graph, &g, &sc, &gpu, n_pp.min(512))?;
+        // 1. Verify exact greedy continuation on real text prompt first!
+        let tk = tokenizer::Tokenizer::from_gguf(&g)?;
+        let test_p = "The capital of France is";
+        let test_ids = tk.encode(test_p)?;
+        graph.reset_state(&gpu)?;
+        let (mut next, _) = pf.run(&graph, &gpu, &g, &test_ids, 0)?;
+        let mut pos = test_ids.len() as u32;
+        let mut gen = vec![next];
+        for _ in 0..15 {
+            next = graph.step(&gpu, &g, next, pos)?.0;
+            pos += 1;
+            gen.push(next);
+        }
+        println!("prefill->decode greedy verify: {}{}", test_p, tk.decode(&gen)?);
+
+        // 2. Warmup + 3 timed `pp{n_pp}` trials (matching `llama-bench -p 512 -r 3` / `mlx_lm.benchmark -p 512 -n 3`)
+        let pp_tokens: Vec<u32> = (0..n_pp).map(|i| ((i % 1000) + 10) as u32).collect();
+        graph.reset_state(&gpu)?;
+        let _ = pf.run(&graph, &gpu, &g, &pp_tokens, 0)?;
+        let mut wall_tps = Vec::new();
+        let mut gpu_tps = Vec::new();
+        for tr in 1..=3 {
+            graph.reset_state(&gpu)?;
+            let tw = std::time::Instant::now();
+            let (_, gs) = pf.run(&graph, &gpu, &g, &pp_tokens, 0)?;
+            let ws = tw.elapsed().as_secs_f64();
+            let wt = n_pp as f64 / ws;
+            let gt = n_pp as f64 / gs;
+            wall_tps.push(wt);
+            gpu_tps.push(gt);
+            println!(
+                "pp{n_pp} trial {tr}: wall {:.1} ms ({wt:.2} tok/s) | gpu {:.1} ms ({gt:.2} tok/s)",
+                ws * 1e3,
+                gs * 1e3
+            );
+        }
+        let avg_w = wall_tps.iter().sum::<f64>() / wall_tps.len() as f64;
+        let avg_g = gpu_tps.iter().sum::<f64>() / gpu_tps.len() as f64;
+        println!("pp{n_pp} avg: wall {avg_w:.2} tok/s | gpu {avg_g:.2} tok/s");
+        return Ok(());
+    }
+
     let mut tok = 1u32;
+    if let Some(di) = std::env::args().position(|a| a == "--dflash") {
+        let dft_path = Path::new(&std::env::args().nth(di + 1).expect("--dflash <DRAFT.gguf>")).to_path_buf();
+        let prompt = std::env::args()
+            .position(|a| a == "--prompt")
+            .and_then(|i| std::env::args().nth(i + 1))
+            .unwrap_or_else(|| "<|im_start|>user\nExplain how Apple Silicon unified memory and hardware matrix engines accelerate local LLM inference.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".to_string());
+        let n_gen: usize = std::env::args()
+            .position(|a| a == "--n-gen")
+            .and_then(|i| std::env::args().nth(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let blk_override: Option<usize> = std::env::args()
+            .position(|a| a == "--block-size")
+            .and_then(|i| std::env::args().nth(i + 1))
+            .and_then(|s| s.parse().ok());
+        let p_min: f32 = std::env::args()
+            .position(|a| a == "--p-min")
+            .and_then(|i| std::env::args().nth(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.26);
+
+        let g_dft = Gguf::open(&dft_path)?;
+        let dft_qsc = dft_path.with_extension("qsc");
+        if !dft_qsc.exists() {
+            eprintln!("building DFlash sidecar {:?}...", dft_qsc);
+            sidecar::build(&g_dft, &dft_qsc, 16384)?;
+        }
+        let sc_dft = sidecar::Sidecar::open(&dft_qsc)?;
+        let df_cfg = model::dflash_gpu::DFlashConfig::from_gguf(&g_dft)?;
+        let blk_sz = blk_override.unwrap_or(df_cfg.block_size).clamp(2, 16);
+
+        let tk = tokenizer::Tokenizer::from_gguf(&g)?;
+        let ids = tk.encode(&prompt)?;
+        let max_pf = ids.len().max(64).min(512);
+        let mut pf = model::qwen35_prefill::GpuPrefill::new(&graph, &g, &sc, &gpu, max_pf)?;
+        pf.init_dflash_taps(&gpu, cfg.n_embd as usize, &df_cfg.target_layers, ids.len().max(64))?;
+        let mut dflash = model::dflash_gpu::DFlashGpu::new(
+            &graph,
+            pf.taps_buf().unwrap(),
+            &g,
+            &sc,
+            &g_dft,
+            &sc_dft,
+            &gpu,
+            ids.len().max(64),
+        )?;
+
+        // Warm clocks
+        let _ = pf.run(&graph, &gpu, &g, &ids[..ids.len().min(8)], 0)?;
+        graph.reset_state(&gpu)?;
+
+        let t_pp = std::time::Instant::now();
+        let (mut pending, gpu_pp) = pf.run(&graph, &gpu, &g, &ids, 0)?;
+        // Stage any rare prompt + initial bonus tokens into the dynamic GPU shortlist ring inside the initial inject pass!
+        let mut init_sync = ids.clone();
+        init_sync.push(pending);
+        let init_sl = dflash.stage_shortlist_tokens(&init_sync);
+        let gpu_inj0 = {
+            use model::qwen35_prefill::PfCmd;
+            let mut pushes = Vec::with_capacity(32);
+            let mut pcmds = Vec::with_capacity(32 + init_sl.len() * 2);
+            dflash.append_shortlist_copies(&graph, &init_sl, &mut pcmds);
+            dflash.append_inject(&mut pushes, &mut pcmds, 0, ids.len(), !init_sl.is_empty())?;
+            let items: Vec<vk::Item> = pcmds
+                .iter()
+                .map(|c| match *c {
+                    PfCmd::Copy(src, so, dst, doff, len) => vk::Item::Copy(src, so, dst, doff, len),
+                    PfCmd::Dispatch(pipe, pi, gx, gy, bar) => vk::Item::Dispatch2(pipe, &pushes[pi], gx, gy, bar),
+                })
+                .collect();
+            gpu.run_items(&items, 1)?
+        };
+        let pp_s = t_pp.elapsed().as_secs_f64();
+        let mut pos = ids.len() as u32;
+
+        let mut out: Vec<u32> = Vec::with_capacity(n_gen);
+        let mut steps = 0usize;
+        let mut accepted = 0usize;
+        let mut alt_hits = 0usize;
+        let mut alt_toks = 0usize;
+        let mut gpu_dft = 0.0f64;
+        let mut gpu_ver = 0.0f64;
+        let gpu_inj = 0.0f64;
+        let mut prev_acc = blk_sz;
+
+        let t_gen = std::time::Instant::now();
+        let mut cur_db: Option<model::dflash_gpu::DraftBlockOut> = None;
+        while out.len() < n_gen {
+            let rem = n_gen - out.len();
+            if rem == 1 {
+                out.push(pending);
+                break;
+            }
+            let db = if let Some(ready) = cur_db.take() {
+                ready
+            } else {
+                let adapt_b = if blk_override.is_some() || prev_acc >= 4 { blk_sz } else { 8.min(blk_sz) };
+                let b_cur = adapt_b.min(rem + 1).max(2);
+                let (d0, gd0) = dflash.draft_block(&graph, &gpu, &g, pending, pos, b_cur)?;
+                gpu_dft += gd0;
+                d0
+            };
+
+            let d_main = if p_min > 0.0 {
+                db.p1.iter().take_while(|&&p| p >= p_min).count()
+            } else {
+                db.top1.len()
+            };
+            // Free 2-branch `Weaver` tree packing inside the SAME verify tier (`<=4`, `<=8`, `<=16` -> 0.00 ms extra tier cost, never clipping high-confidence long bursts!):
+            let l_main = 1 + d_main;
+            let tier_cap = if l_main <= 4 { 4usize } else if l_main <= 8 { 8usize } else { 16usize };
+            let branch_cand = if d_main >= 1 && l_main < tier_cap {
+                let scan_hi = d_main.min(7);
+                (0..scan_hi)
+                    .filter(|&b| db.p2[b] >= 0.08 && db.top2[b] != db.top1[b])
+                    .max_by(|&a, &b| db.p2[a].partial_cmp(&db.p2[b]).unwrap_or(std::cmp::Ordering::Equal))
+            } else {
+                None
+            };
+
+            let mut req = Vec::with_capacity(tier_cap);
+            req.push(pending);
+            req.extend_from_slice(&db.top1[..d_main]);
+
+            let mut branch: Option<(usize, usize)> = None;
+            if cfg!(target_os = "macos") {
+                if let Some(b) = branch_cand {
+                    if b + 1 < l_main && l_main < tier_cap {
+                        let free = tier_cap - l_main;
+                        req.push(db.top2[b]);
+                        for k in 1..free {
+                            if b + k < db.top1.len() && (p_min <= 0.0 || db.p1[b + k] >= p_min) {
+                                req.push(db.top1[b + k]);
+                            } else {
+                                break;
+                            }
+                        }
+                        branch = Some((l_main, b));
+                    }
+                }
+            }
+
+            let ver_len = req.len();
+            let (preds, gv) = pf.verify_batch_tree(&graph, &gpu, &g, &req, pos, branch)?;
+            gpu_ver += gv;
+            steps += 1;
+
+            let mut k_acc = 0usize;
+            for j in 0..d_main {
+                if req[1 + j] == preds[j] {
+                    k_acc += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut restore_args: Option<(usize, Option<(usize, usize, usize)>)> = None;
+            let (produced, next_pending, step_acc) = if let Some((lm, pb)) = branch {
+                if k_acc == pb && preds[pb] == req[lm] {
+                    let l_alt = ver_len - lm;
+                    let mut k_alt = 1usize;
+                    for aj in 0..l_alt.saturating_sub(1) {
+                        if req[lm + 1 + aj] == preds[lm + aj] {
+                            k_alt += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    alt_hits += 1;
+                    alt_toks += k_alt;
+                    out.push(pending);
+                    for &dt in &req[1..1 + pb] {
+                        if out.len() < n_gen {
+                            out.push(dt);
+                        }
+                    }
+                    for &dt in &req[lm..lm + k_alt] {
+                        if out.len() < n_gen {
+                            out.push(dt);
+                        }
+                    }
+                    let prod = 1 + pb + k_alt;
+                    restore_args = Some((ver_len, Some((lm, pb, k_alt))));
+                    (prod, preds[lm + k_alt - 1], pb + k_alt)
+                } else {
+                    out.push(pending);
+                    for &dt in &req[1..1 + k_acc] {
+                        if out.len() < n_gen {
+                            out.push(dt);
+                        }
+                    }
+                    let prod = 1 + k_acc;
+                    if k_acc < d_main {
+                        restore_args = Some((l_main, None));
+                    }
+                    (prod, preds[k_acc], k_acc)
+                }
+            } else {
+                out.push(pending);
+                for &dt in &req[1..1 + k_acc] {
+                    if out.len() < n_gen {
+                        out.push(dt);
+                    }
+                }
+                let prod = 1 + k_acc;
+                if k_acc < d_main {
+                    restore_args = Some((l_main, None));
+                }
+                (prod, preds[k_acc], k_acc)
+            };
+
+            accepted += step_acc;
+            prev_acc = step_acc;
+            let old_pos = pos;
+            pending = next_pending;
+            pos += produced as u32;
+
+            let next_rem = n_gen.saturating_sub(out.len());
+            if next_rem <= 1 {
+                if let Some((tot, alt)) = restore_args {
+                    pf.restore_accepted_tree(&graph, &gpu, produced, tot, old_pos, alt)?;
+                }
+            } else {
+                // Fused single-command-buffer `[restore_accepted_tree || shortlist_sync || dflash.inject] -> dflash.draft_block`!
+                use model::qwen35_prefill::PfCmd;
+                let next_adapt = if blk_override.is_some() || prev_acc >= 4 { blk_sz } else { 8.min(blk_sz) };
+                let next_b = next_adapt.min(next_rem + 1).max(2);
+                let sl_copies = dflash.stage_shortlist_tokens(&[pending]);
+                dflash.prepare_draft_input(&gpu, &g, pending, next_b)?;
+
+                let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(160);
+                let mut pcmds: Vec<PfCmd> = Vec::with_capacity(224);
+                dflash.append_shortlist_copies(&graph, &sl_copies, &mut pcmds);
+                let mut need_bar = !sl_copies.is_empty();
+                if let Some((tot, alt)) = restore_args {
+                    if pf.append_restore_tree(&graph, &mut pushes, &mut pcmds, produced, tot, old_pos, alt) {
+                        need_bar = true;
+                    } else {
+                        // `append_restore_tree` emitted a post-blit barrier before `p_conv_spec[0]` (which also flushes `sl_copies`!),
+                        // so `dflash.inject` runs 100% concurrently in parallel with target GDN replay!
+                        need_bar = false;
+                    }
+                }
+                dflash.append_inject(&mut pushes, &mut pcmds, old_pos, produced, need_bar)?;
+                dflash.append_draft(&mut pushes, &mut pcmds, pos, next_b, true)?;
+
+                let items: Vec<vk::Item> = pcmds
+                    .iter()
+                    .map(|c| match *c {
+                        PfCmd::Copy(src, so, dst, doff, len) => vk::Item::Copy(src, so, dst, doff, len),
+                        PfCmd::Dispatch(pipe, pi, gx, gy, bar) => vk::Item::Dispatch2(pipe, &pushes[pi], gx, gy, bar),
+                    })
+                    .collect();
+                gpu_dft += gpu.run_items(&items, 1)?;
+                cur_db = Some(dflash.read_draft_out(&gpu, next_b)?);
+            }
+        }
+        let gen_s = t_gen.elapsed().as_secs_f64();
+        let st = steps.max(1) as f64;
+        println!(
+            "dflash+weaver(B={blk_sz}) prefill: {} tok in {:.1} ms (tgt {:.1} ms + inj {:.1} ms, {:.2} tok/s) | decode: {} tok in {:.1} ms = {:.2} tok/s ({:.2} tok/step, steps={steps}, acc={accepted}, weaver={alt_hits}/+{alt_toks}t, dft {:.2} ms + ver {:.2} ms + inj {:.2} ms/step)",
+            ids.len(),
+            pp_s * 1e3,
+            gpu_pp * 1e3,
+            gpu_inj0 * 1e3,
+            ids.len() as f64 / pp_s,
+            out.len(),
+            gen_s * 1e3,
+            out.len() as f64 / gen_s,
+            out.len() as f64 / st,
+            (gpu_dft * 1e3) / st,
+            (gpu_ver * 1e3) / st,
+            (gpu_inj * 1e3) / st,
+        );
+        println!("dflash text: {:?}", tk.decode(&out[..out.len().min(48)])?);
+        return Ok(());
+    }
+    if let Some(li) = std::env::args().position(|a| a == "--lookup") {
+        let prompt = std::env::args().nth(li + 1).unwrap_or_default();
+        let n_gen: usize = std::env::args()
+            .position(|a| a == "--n-gen")
+            .and_then(|i| std::env::args().nth(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let tk = tokenizer::Tokenizer::from_gguf(&g)?;
+        let ids = tk.encode(&prompt)?;
+        let lanes = 16usize;
+        let n_draft = lanes - 1;
+        let pf = model::qwen35_prefill::GpuPrefill::new(&graph, &g, &sc, &gpu, ids.len().max(64).min(512))?;
+        let _ = pf.run(&graph, &gpu, &g, &ids[..ids.len().min(8)], 0)?;
+        graph.reset_state(&gpu)?;
+        let t_pp = std::time::Instant::now();
+        let (mut pending, gpu_pp) = pf.run(&graph, &gpu, &g, &ids, 0)?;
+        let mut pos = ids.len() as u32;
+        let pp_s = t_pp.elapsed().as_secs_f64();
+
+        let mut hist: Vec<u32> = ids.clone();
+        let mut out: Vec<u32> = Vec::with_capacity(n_gen);
+        let mut rejected_2gram: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        let mut m1_steps = 0usize;
+        let mut v8_steps = 0usize;
+        let mut accepted = 0usize;
+        let mut gpu_v8 = 0.0f64;
+        let t_gen = std::time::Instant::now();
+        while out.len() < n_gen {
+            // Empirical n-gram consistency drafter (`ngram >= 3` to trigger a draft, `p_min >= 0.75` to extend up to 15 tokens):
+            let mut cand: Vec<u32> = Vec::with_capacity(n_draft);
+            let mut ctx_tail: Vec<u32> = Vec::with_capacity(hist.len() + 1 + n_draft);
+            ctx_tail.extend_from_slice(&hist);
+            ctx_tail.push(pending);
+            let search_len = hist.len();
+
+            while cand.len() < n_draft {
+                let clen = ctx_tail.len();
+                let prv = ctx_tail[clen - 1];
+                let mut picked: Option<u32> = None;
+                for ngram in [5usize, 4, 3, 2] {
+                    if cand.is_empty() && ngram < 3 {
+                        continue;
+                    }
+                    if clen < ngram || search_len <= ngram {
+                        continue;
+                    }
+                    let needle = &ctx_tail[clen - ngram..clen];
+                    let mut total = 0u32;
+                    let mut counts: Vec<(u32, u32)> = Vec::new();
+                    for i in (0..search_len - ngram).rev() {
+                        if &hist[i..i + ngram] == needle {
+                            let nxt = hist[i + ngram];
+                            total += 1;
+                            if let Some(entry) = counts.iter_mut().find(|e| e.0 == nxt) {
+                                entry.1 += 1;
+                            } else {
+                                counts.push((nxt, 1));
+                            }
+                        }
+                    }
+                    if total == 0 {
+                        continue;
+                    }
+                    let (best_tok, best_cnt) = counts.into_iter().max_by_key(|e| e.1).unwrap();
+                    // Require >= 75% empirical continuation consistency (and for 2-grams, either >= 2 consistent hits or already extending a >= 3-gram draft):
+                    let confident = best_cnt * 4 >= total * 3
+                        && (ngram >= 4 || (ngram == 3 && (best_cnt >= 2 || !cand.is_empty())) || (ngram == 2 && best_cnt >= 2));
+                    if confident && !rejected_2gram.contains(&(prv, best_tok)) {
+                        picked = Some(best_tok);
+                    }
+                    break;
+                }
+                if let Some(nt) = picked {
+                    cand.push(nt);
+                    ctx_tail.push(nt);
+                } else {
+                    break;
+                }
+            }
+            let draft = if cand.len() >= 2 { Some(cand) } else { None };
+            if let Some(d) = draft {
+                v8_steps += 1;
+                let d_len = d.len();
+                let (preds, gs, used_v8) = if 1 + d_len <= 8 && graph.v8.is_some() {
+                    let mut req8 = vec![pending; 8];
+                    req8[1..1 + d_len].copy_from_slice(&d);
+                    let (p8, gs) = graph.verify8_step(&gpu, &g, &req8, pos, true)?;
+                    (p8, gs, true)
+                } else {
+                    let mut req = Vec::with_capacity(1 + d_len);
+                    req.push(pending);
+                    req.extend_from_slice(&d);
+                    let (p16, gs) = pf.verify_batch(&graph, &gpu, &g, &req, pos)?;
+                    (p16, gs, false)
+                };
+                gpu_v8 += gs;
+                let mut k_acc = 0usize;
+                for j in 0..d_len {
+                    if d[j] == preds[j] {
+                        k_acc += 1;
+                    } else {
+                        let prev = if j == 0 { pending } else { d[j - 1] };
+                        rejected_2gram.insert((prev, d[j]));
+                        break;
+                    }
+                }
+                out.push(pending);
+                hist.push(pending);
+                for &dtok in &d[..k_acc] {
+                    if out.len() < n_gen {
+                        out.push(dtok);
+                        hist.push(dtok);
+                    }
+                }
+                accepted += k_acc;
+                pending = preds[k_acc];
+                pos += (1 + k_acc) as u32;
+                if used_v8 {
+                    if 1 + k_acc < 8 {
+                        graph.reject8_restore(&gpu, 1 + k_acc)?;
+                    }
+                } else if k_acc < d_len {
+                    pf.restore_accepted(&graph, &gpu, 1 + k_acc, 1 + d_len)?;
+                }
+            } else {
+                m1_steps += 1;
+                out.push(pending);
+                hist.push(pending);
+                pending = graph.step(&gpu, &g, pending, pos)?.0;
+                pos += 1;
+            }
+        }
+        let gen_s = t_gen.elapsed().as_secs_f64();
+        println!(
+            "lookup prefill: {} tok in {:.1} ms (gpu {:.1} ms, {:.2} tok/s) | lookup decode: {} tok in {:.1} ms = {:.2} tok/s (verify gpu avg {:.2} ms/step, m1={m1_steps}, v_steps={v8_steps}, acc={accepted})",
+            ids.len(),
+            pp_s * 1e3,
+            gpu_pp * 1e3,
+            ids.len() as f64 / pp_s,
+            out.len(),
+            gen_s * 1e3,
+            out.len() as f64 / gen_s,
+            (gpu_v8 * 1e3) / (v8_steps.max(1) as f64),
+        );
+        println!("lookup sample: {:?}", &tk.decode(&out[..out.len().min(40)])?);
+        return Ok(());
+    }
+    if let Some(pi) = std::env::args().position(|a| a == "--prompt") {
+        let prompt = std::env::args().nth(pi + 1).unwrap_or_default();
+        let tk = tokenizer::Tokenizer::from_gguf(&g)?;
+        let ids = tk.encode(&prompt)?;
+        let mut pos = 0u32;
+        let mut next = 0u32;
+        for &id in &ids {
+            next = graph.step(&gpu, &g, id, pos)?.0;
+            pos += 1;
+        }
+        let mut gen = vec![next];
+        for _ in 0..23 {
+            next = graph.step(&gpu, &g, next, pos)?.0;
+            pos += 1;
+            gen.push(next);
+        }
+        println!("greedy text: {}{}", prompt, tk.decode(&gen)?);
+        tok = pos + 1;
+    }
     // warm the GPU clocks, then measure
     for _ in 0..6 {
         let _ = graph.step(&gpu, &g, tok, tok);
         tok += 1;
     }
-    let n = 8u32;
+    let n = 32u32;
+    let mut gpu_sum = 0.0f64;
     let t = std::time::Instant::now();
     for _ in 0..n {
-        let _ = graph.step(&gpu, &g, tok, tok);
+        let (_, gs) = graph.step(&gpu, &g, tok, tok)?;
+        gpu_sum += gs;
         tok += 1;
     }
     let full = t.elapsed().as_secs_f64() / n as f64;
-    println!("full: {:.1} ms/token = {:.2} tok/s", full * 1e3, 1.0 / full);
+    let full_gpu = gpu_sum / n as f64;
+    println!(
+        "full (wall): {:.2} ms/token = {:.2} tok/s | full (gpu): {:.2} ms/token = {:.2} tok/s",
+        full * 1e3,
+        1.0 / full,
+        full_gpu * 1e3,
+        1.0 / full_gpu
+    );
     println!("llama.cpp plain decode: 5.88 tok/s");
 
     // reuse the same graph: flip the flag on a second build? No — the graph
