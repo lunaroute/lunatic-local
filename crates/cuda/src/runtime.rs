@@ -727,6 +727,7 @@ impl Module {
             || name.starts_with("qsc_moe_w13_")
             || name.starts_with("qsc_moe_w2_")
             || name == "q4_gdn_chunk16_tc"
+            || name.starts_with("q4_gdn_wy32_")
             || name == "q4_qsa_prefill_tc"
             || name == "fl_attn_prefill_tc"
         {

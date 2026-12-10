@@ -1203,7 +1203,22 @@ impl Qwen35Cuda {
                             ga.d_state = 128 | if split_ba { 0x10000 } else { 0 };
                             self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                             ga.d_state = 128 | fp16_flag;
-                            if use_chunk_tc {
+                            let n_wy_chunks = m.div_ceil(32);
+                            let wy_bytes = nv * n_wy_chunks * 9408 * 2;
+                            let use_wy32 = m >= 32
+                                && self.scratch.d_ffn_gate.len() >= wy_bytes
+                                && std::env::var("LUNATIC_GDN_C16").ok().as_deref() != Some("1");
+                            if use_wy32 {
+                                let saved_out = ga.out_bf16;
+                                ga.out_bf16 = self.scratch.d_ffn_gate.ptr();
+                                self.kernels.launch("q4_gdn_wy32_prep", &LaunchConfig::new([nv as u32, n_wy_chunks as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                                if nv >= 32 {
+                                    self.kernels.launch("q4_gdn_wy32_scan_ns2", &LaunchConfig::new([nv as u32, 2, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                                } else {
+                                    self.kernels.launch("q4_gdn_wy32_scan_ns4", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                                }
+                                ga.out_bf16 = saved_out;
+                            } else if use_chunk_tc {
                                 self.kernels.launch("q4_gdn_chunk16_tc", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
                             } else {
                                 self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
