@@ -42,6 +42,37 @@ fn mm_fmt(c: Canonical) -> Result<u32> {
         Canonical::Bf16 => Q4_MM_BF16,
         Canonical::F16 => Q4_MM_F16,
         Canonical::F32 => Q4_MM_F32,
+        Canonical::Nvfp4 => Q4_MM_NVFP4,
+        Canonical::Iq4Xs => Q4_MM_IQ4XS,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq2S => Q4_MM_IQ2S,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq3S => Q4_MM_IQ3S,
+        #[cfg(target_os = "macos")]
+        Canonical::Q2K => Q4_MM_Q2K,
+        #[cfg(target_os = "macos")]
+        Canonical::Q3K => Q4_MM_Q3K,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq2Xs => Q4_MM_IQ2XS,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq2Xxs => Q4_MM_IQ2XXS,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq1S => Q4_MM_IQ1S,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq1M => Q4_MM_IQ1M,
+        #[cfg(target_os = "macos")]
+        Canonical::Q4_0 => Q4_MM_Q4_0,
+        #[cfg(target_os = "macos")]
+        Canonical::Q4_1 => Q4_MM_Q4_1,
+        #[cfg(target_os = "macos")]
+        Canonical::Q5_0 => Q4_MM_Q5_0,
+        #[cfg(target_os = "macos")]
+        Canonical::Q5_1 => Q4_MM_Q5_1,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq4Nl => Q4_MM_IQ4NL,
+        #[cfg(not(target_os = "macos"))]
         other => bail!("qwen4_mm unsupported quant {other:?}"),
     })
 }
@@ -51,6 +82,39 @@ fn moe_fmt(c: Canonical) -> Result<u32> {
         Canonical::Iq4Xs => Q4_MOE_IQ4XS,
         Canonical::Q4K => Q4_MOE_Q4K,
         Canonical::Q5K => Q4_MOE_Q5K,
+        Canonical::Nvfp4 => Q4_MOE_NVFP4,
+        Canonical::Q6K => Q4_MOE_Q6K,
+        Canonical::Q8 => Q4_MOE_Q8,
+        Canonical::Iq3S => Q4_MOE_IQ3S,
+        Canonical::Q3K => Q4_MOE_Q3K,
+        #[cfg(target_os = "macos")]
+        Canonical::Q2K => Q4_MOE_Q2K,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq3Xxs => Q4_MOE_IQ3XXS,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq2S => Q4_MOE_IQ2S,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq2Xs => Q4_MOE_IQ2XS,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq2Xxs => Q4_MOE_IQ2XXS,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq1S => Q4_MOE_IQ1S,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq1M => Q4_MOE_IQ1M,
+        #[cfg(target_os = "macos")]
+        Canonical::Q4_0 => Q4_MOE_Q4_0,
+        #[cfg(target_os = "macos")]
+        Canonical::Q4_1 => Q4_MOE_Q4_1,
+        #[cfg(target_os = "macos")]
+        Canonical::Q5_0 => Q4_MOE_Q5_0,
+        #[cfg(target_os = "macos")]
+        Canonical::Q5_1 => Q4_MOE_Q5_1,
+        #[cfg(target_os = "macos")]
+        Canonical::Iq4Nl => Q4_MOE_IQ4NL,
+        #[cfg(target_os = "macos")]
+        Canonical::Bf16 => Q4_MOE_BF16,
+        #[cfg(target_os = "macos")]
+        Canonical::F16 => Q4_MOE_F16,
         other => bail!("qwen4_moe_mm unsupported quant {other:?}"),
     })
 }
@@ -218,6 +282,13 @@ impl Qwen4Prefill {
         let i_sslots = alloc_f32(&mut bufs, gpu, n_cap * k_exp)?;
         let max_tiles_cap = n_exp + (n_cap * k_exp) / PF_MOE_BN_SMALL as usize + 1;
         let i_ttab = alloc_f32(&mut bufs, gpu, 1 + max_tiles_cap * 3)?;
+        let i_pf_tab = {
+            let tab = kernels::tables_u32();
+            let b = gpu.alloc((tab.len() * 4) as u64)?;
+            gpu.write_buf(&b, bytemuck::cast_slice(&tab))?;
+            bufs.push(b);
+            bufs.len() - 1
+        };
 
         let dummy = &keep[i_dummy];
 
@@ -248,10 +319,11 @@ impl Qwen4Prefill {
             };
             let fmt = mm_fmt(w.canon)?;
             let eff_m = if out_mode == 2 { w.rows / hc_arg } else { w.rows };
-            let p = pipe_q4_mm(gpu, fmt, x_f16, out_mode, bm, bn, &keep[w.ci], &keep[w.pi], x_buf, y_buf, aux_in, aux_out)?;
+            let eff_aux_in = if out_mode == 2 { aux_in } else { &bufs[i_pf_tab] };
+            let p = pipe_q4_mm(gpu, fmt, x_f16, out_mode, bm, bn, &keep[w.ci], &keep[w.pi], x_buf, y_buf, eff_aux_in, aux_out)?;
             let pi = push_pipe(pipes, p);
             let pi_lg = if bm_lg != bm || bn_lg != bn {
-                let pl = pipe_q4_mm(gpu, fmt, x_f16, out_mode, bm_lg, bn_lg, &keep[w.ci], &keep[w.pi], x_buf, y_buf, aux_in, aux_out)?;
+                let pl = pipe_q4_mm(gpu, fmt, x_f16, out_mode, bm_lg, bn_lg, &keep[w.ci], &keep[w.pi], x_buf, y_buf, eff_aux_in, aux_out)?;
                 push_pipe(pipes, pl)
             } else {
                 pi
@@ -539,12 +611,13 @@ impl Qwen4Prefill {
             add_mm(&mut trunk_steps, &mut pipes, &blk.w_sh_down, &bufs[i_sh_mid_f16], &bufs[i_attn_out], true, 0, 64, 64, 64, 256, 1, false, 1, 1, dummy, dummy, false)?;
 
             // Grouped MoE CoopMat: zero-spill BM=128 BK=64 BN=32|64 gate -> up*SiLU(gate) -> down*rw!
-            let pg32 = push_pipe(&mut pipes, pipe_q4_moe_mm(gpu, 0, moe_fmt(blk.w_gate_exps.canon)?, PF_MOE_BN_SMALL, true, &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi], &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2])?);
-            let pg64 = push_pipe(&mut pipes, pipe_q4_moe_mm(gpu, 0, moe_fmt(blk.w_gate_exps.canon)?, PF_MOE_BN_LARGE, true, &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi], &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2])?);
-            let pu32 = push_pipe(&mut pipes, pipe_q4_moe_mm(gpu, 1, moe_fmt(blk.w_up_exps.canon)?, PF_MOE_BN_SMALL, true, &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi], &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0])?);
-            let pu64 = push_pipe(&mut pipes, pipe_q4_moe_mm(gpu, 1, moe_fmt(blk.w_up_exps.canon)?, PF_MOE_BN_LARGE, true, &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi], &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0])?);
-            let pd32 = push_pipe(&mut pipes, pipe_q4_moe_mm(gpu, 2, moe_fmt(blk.w_down_exps.canon)?, PF_MOE_BN_SMALL, true, &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi], &bufs[i_med0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0])?);
-            let pd64 = push_pipe(&mut pipes, pipe_q4_moe_mm(gpu, 2, moe_fmt(blk.w_down_exps.canon)?, PF_MOE_BN_LARGE, true, &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi], &bufs[i_med0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0])?);
+            let pf_tab = &bufs[i_pf_tab];
+            let pg32 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws(gpu, 0, moe_fmt(blk.w_gate_exps.canon)?, PF_MOE_BN_SMALL, true, &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi], &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], pf_tab)?);
+            let pg64 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws(gpu, 0, moe_fmt(blk.w_gate_exps.canon)?, PF_MOE_BN_LARGE, true, &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi], &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], pf_tab)?);
+            let pu32 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws(gpu, 1, moe_fmt(blk.w_up_exps.canon)?, PF_MOE_BN_SMALL, true, &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi], &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0], pf_tab)?);
+            let pu64 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws(gpu, 1, moe_fmt(blk.w_up_exps.canon)?, PF_MOE_BN_LARGE, true, &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi], &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0], pf_tab)?);
+            let pd32 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws(gpu, 2, moe_fmt(blk.w_down_exps.canon)?, PF_MOE_BN_SMALL, true, &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi], &bufs[i_med0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], pf_tab)?);
+            let pd64 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws(gpu, 2, moe_fmt(blk.w_down_exps.canon)?, PF_MOE_BN_LARGE, true, &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi], &bufs[i_med0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], pf_tab)?);
             trunk_steps.push(PfStep::Moe { pi32: pg32, pi64: pg64, m: n_ff as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
             trunk_steps.push(PfStep::Moe { pi32: pu32, pi64: pu64, m: n_ff as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
             trunk_steps.push(PfStep::Moe { pi32: pd32, pi64: pd64, m: e as u32, k: n_ff as u32, k_exp: k_exp as u32, bar: true });

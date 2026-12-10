@@ -45,6 +45,11 @@ pub fn layout(c: Canonical) -> Option<(u32, u32, u32, u32)> {
         Bf16 => (15, 64, 0, 32),
         Q5_0 => (16, 16, 6, 32),
         Nvfp4 => (17, 32, 4, 64),
+        Q4_0 => (18, 16, 2, 32),
+        Q4_1 => (19, 16, 4, 32),
+        Q5_1 => (20, 16, 8, 32),
+        Iq1S => (21, 32, 18, 256),
+        Iq1M => (22, 32, 24, 256),
     })
 }
 
@@ -106,7 +111,7 @@ pub fn gemv_generic_pipe(
 
 pub fn tables_u32() -> Vec<u32> {
     use quant::ggml_tables as t;
-    let mut v: Vec<u32> = Vec::with_capacity(4488);
+    let mut v: Vec<u32> = Vec::with_capacity(8584);
     v.extend(t::KMASK_IQ2XS.iter().map(|&b| b as u32));          // 8    @ 0
     v.extend(t::KSIGNS_IQ2XS.iter().map(|&b| b as u32));         // 128  @ 8
     v.extend(t::IQ2XXS_GRID.iter().map(|&g| g as u32));           // 256  @ 136
@@ -117,7 +122,9 @@ pub fn tables_u32() -> Vec<u32> {
     v.extend(t::IQ2S_GRID.iter().map(|&g| (g >> 32) as u32));    // 1024 @ 2696
     v.extend_from_slice(&t::IQ3XXS_GRID);                        // 256  @ 3720
     v.extend_from_slice(&t::IQ3S_GRID);                          // 512  @ 3976
-    debug_assert_eq!(v.len(), 4488);
+    v.extend(t::IQ1S_GRID.iter().map(|&g| g as u32));             // 2048 @ 4488
+    v.extend(t::IQ1S_GRID.iter().map(|&g| (g >> 32) as u32));    // 2048 @ 6536
+    debug_assert_eq!(v.len(), 8584);
     v
 }
 

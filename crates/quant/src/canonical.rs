@@ -30,6 +30,11 @@ pub fn segments(c: Canonical) -> &'static [(u8, u16, u16)] {
         Bf16 => &[(STREAM_CODES, 0, 2)],
         Q5_0 => &[(STREAM_PARAMS, 0, 6), (STREAM_CODES, 6, 16)],
         Nvfp4 => &[(STREAM_PARAMS, 0, 4), (STREAM_CODES, 4, 32)],
+        Q4_0 => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 16)],
+        Q4_1 => &[(STREAM_PARAMS, 0, 4), (STREAM_CODES, 4, 16)],
+        Q5_1 => &[(STREAM_PARAMS, 0, 8), (STREAM_CODES, 8, 16)],
+        Iq1S => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 32), (STREAM_PARAMS, 34, 16)],
+        Iq1M => &[(STREAM_CODES, 0, 32), (STREAM_PARAMS, 32, 24)],
     }
 }
 
@@ -42,6 +47,7 @@ pub enum Canonical {
     Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S,
     Iq4Nl, Iq4Xs,
     Bf16, Q5_0, Nvfp4,
+    Q4_0, Q4_1, Q5_1, Iq1S, Iq1M,
 }
 
 /// Which decoder/kernel shape a format needs. Kernels are written per family,
@@ -63,13 +69,14 @@ impl Canonical {
             G::F32 => F32,
             G::F16 => F16,
             G::Q8_0 => Q8,
+            G::Q4_0 => Q4_0, G::Q4_1 => Q4_1, G::Q5_0 => Q5_0, G::Q5_1 => Q5_1,
             G::Q2K => Q2K, G::Q3K => Q3K, G::Q4K => Q4K, G::Q5K => Q5K, G::Q6K => Q6K,
+            G::Iq1S => Iq1S, G::Iq1M => Iq1M,
             G::Iq2Xxs => Iq2Xxs, G::Iq2Xs => Iq2Xs, G::Iq2S => Iq2S,
             G::Iq3Xxs => Iq3Xxs, G::Iq3S => Iq3S,
             G::Iq4Nl => Iq4Nl, G::Iq4Xs => Iq4Xs,
-            G::Bf16 => Bf16, G::Q5_0 => Q5_0, G::Nvfp4 => Nvfp4,
-            // Q4_0/Q4_1/Q5_1/Q8_1/Q8_K/IQ1_S/MXFP4 are legal ggml types this
-            // build does not decode; refusing beats guessing.
+            G::Bf16 => Bf16, G::Nvfp4 => Nvfp4,
+            // Q8_1/Q8_K/MXFP4 are legal ggml types this build does not decode.
             _ => return None,
         })
     }
@@ -78,9 +85,9 @@ impl Canonical {
         use Canonical::*;
         match self {
             F32 | F16 | Bf16 => Family::Scalar,
-            Q8 | Q5_0 => Family::Q8,
+            Q8 | Q4_0 | Q4_1 | Q5_0 | Q5_1 => Family::Q8,
             Q2K | Q3K | Q4K | Q5K | Q6K => Family::KQuant,
-            Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S => Family::IqGrid,
+            Iq1S | Iq1M | Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S => Family::IqGrid,
             Iq4Nl | Iq4Xs | Nvfp4 => Family::Table4,
         }
     }
@@ -90,8 +97,10 @@ impl Canonical {
         use Canonical::*;
         use GgufType as G;
         match self {
-            F32 => G::F32, F16 => G::F16, Bf16 => G::Bf16, Q8 => G::Q8_0, Q5_0 => G::Q5_0,
+            F32 => G::F32, F16 => G::F16, Bf16 => G::Bf16, Q8 => G::Q8_0,
+            Q4_0 => G::Q4_0, Q4_1 => G::Q4_1, Q5_0 => G::Q5_0, Q5_1 => G::Q5_1,
             Q2K => G::Q2K, Q3K => G::Q3K, Q4K => G::Q4K, Q5K => G::Q5K, Q6K => G::Q6K,
+            Iq1S => G::Iq1S, Iq1M => G::Iq1M,
             Iq2Xxs => G::Iq2Xxs, Iq2Xs => G::Iq2Xs, Iq2S => G::Iq2S,
             Iq3Xxs => G::Iq3Xxs, Iq3S => G::Iq3S,
             Iq4Nl => G::Iq4Nl, Iq4Xs => G::Iq4Xs, Nvfp4 => G::Nvfp4,

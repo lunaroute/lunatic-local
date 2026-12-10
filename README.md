@@ -15,17 +15,21 @@ kernels, native speculative decoding, and zero-bloat serving.
 | **AMD RDNA 3.5 APUs** (Radeon 890M `gfx1150` / Strix Halo `gfx1151`, UMA) | Vulkan compute (`RADV`, INT8/FP16 WMMA + ACE) | **Supported** (tuned & benchmarked) |
 | **Intel Panther Lake** (Arc B390 / Xe3 iGPU, UMA) | Vulkan compute | **Supported** (tuned & benchmarked) |
 | **AMD discrete GPUs** (RDNA 3 / RDNA 4) | Vulkan compute (`RADV`) | **Supported** (Wave32 WMMA + Wave64 GEMV) |
-| **Apple Silicon (M1–M4 / M5+)** | Native **Metal 4** (`MTL4CommandQueue` + `MTL4ArgumentTable` + `MTLResidencySet` + `simdgroup_matrix` / M5 `NAX`) | **Supported** (tuned & benchmarked on 10-core Apple M4) |
+| **Apple Silicon (M1, M2, M3, M4 & M5+)** | Native **Metal 4** on macOS 26+ / **Metal 3 + `MTLResidencySet`** on macOS 15 (`simdgroup_matrix` across `Apple7..Apple10` + opt-in M5 `LUNATIC_ENABLE_NAX=1`) | **Supported** (tuned & benchmarked on 10-core Apple M4; full 23-format `.qsc` coverage) |
 
 ## Features
 
-- **GGUF + faithful `.qsc` sidecar relayout:** Loads standard GGUF checkpoints directly and
-  builds an aligned `.qsc` sidecar cache once per model (weight values are never altered;
-  GGUF remains authoritative).
-- **Bandwidth-saturated quantized kernels & hardware WMMA prefill:**
-  - Decode/verify `dp4a` kernels for `NVFP4`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`/`IQ3_S`, `Q8_0`,
-    `Q5_0`, and K-quants (`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`), reaching **90.2%** of raw GPU
-    DRAM streaming ceiling end-to-end across 1,100+ dispatches/tok on RDNA 3.5.
+- **GGUF + faithful `.qsc` sidecar relayout (single-file & multi-shard `-00001-of-0000N.gguf`):**
+  Loads standard single-file or split multi-shard GGUF checkpoints directly (`ggml-org`, `unsloth`,
+  `lmstudio-community`, `bartowski`, etc.) and builds an aligned `.qsc` sidecar cache once per model
+  (weight values are never altered; secondary-shard Qwen4 `per_layer_token_embd.weight` stays out of
+  `.qsc` and streams via `pread`).
+- **Bandwidth-saturated quantized kernels & hardware matrix prefill across all 23 canonical formats:**
+  - Full decode/verify and Apple Silicon `simdgroup_matrix` prefill coverage for `BF16`, `F16`, `F32`,
+    `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`,
+    `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, and `IQ1_S` (including mixed
+    `Q4_K`+`Q6_K` or unquantized `BF16` 3D MoE experts and external `mtp-*.gguf` sidecar heads),
+    reaching **99.8%** of M4's physical DRAM ceiling (`96.2 / 96.4 GB/s`) and **90.2%** on RDNA 3.5.
   - Wave32 `VK_KHR_cooperative_matrix` (`16×16×16` `s8×s8→s32` INT8 WMMA + FP16 WMMA
     FlashAttention-2 prefill) with fused `gate+up→SiTU→Q8` MoE epilogues, dedicated Async
     Compute Engine (`ACE`) queue selection, and automatic portable `dp4a` fallback (`LUNATIC_WMMA=0`).

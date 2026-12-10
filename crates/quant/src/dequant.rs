@@ -7,6 +7,7 @@ use crate::ggml_tables::*;
 use half::f16;
 
 const QK_K: usize = 256;
+const IQ1S_DELTA: f32 = 0.125;
 
 #[inline]
 fn h(b: &[u8], off: usize) -> f32 {
@@ -73,6 +74,25 @@ pub fn dequant_block(c: Canonical, src: &[u8], y: &mut [f32]) {
                 *o = f32::from_bits((u16a(src, j * 2) as u32) << 16);
             }
         }
+        Q4_0 => {
+            let d = h(src, 0);
+            for j in 0..16 {
+                let x0 = ((src[2 + j] & 0x0F) as i32) - 8;
+                let x1 = ((src[2 + j] >> 4) as i32) - 8;
+                y[j] = x0 as f32 * d;
+                y[j + 16] = x1 as f32 * d;
+            }
+        }
+        Q4_1 => {
+            let d = h(src, 0);
+            let m = h(src, 2);
+            for j in 0..16 {
+                let x0 = (src[4 + j] & 0x0F) as i32;
+                let x1 = (src[4 + j] >> 4) as i32;
+                y[j] = x0 as f32 * d + m;
+                y[j + 16] = x1 as f32 * d + m;
+            }
+        }
         Q5_0 => {
             let d = h(src, 0);
             let qh = u32a(src, 2);
@@ -83,6 +103,75 @@ pub fn dequant_block(c: Canonical, src: &[u8], y: &mut [f32]) {
                 let x1 = (((src[6 + j] >> 4) as u32 | xh1) as i32) - 16;
                 y[j] = x0 as f32 * d;
                 y[j + 16] = x1 as f32 * d;
+            }
+        }
+        Q5_1 => {
+            let d = h(src, 0);
+            let m = h(src, 2);
+            let qh = u32a(src, 4);
+            for j in 0..16 {
+                let xh0 = ((qh >> j) << 4) & 0x10;
+                let xh1 = (qh >> (j + 12)) & 0x10;
+                let x0 = ((src[8 + j] & 0x0F) as u32 | xh0) as i32;
+                let x1 = ((src[8 + j] >> 4) as u32 | xh1) as i32;
+                y[j] = x0 as f32 * d + m;
+                y[j + 16] = x1 as f32 * d + m;
+            }
+        }
+        Iq1S => {
+            let d = h(src, 0);
+            let qs = &src[2..34];
+            for ib in 0..8 {
+                let qh_ib = u16a(src, 34 + ib * 2);
+                let dl = d * (2 * ((qh_ib >> 12) & 7) + 1) as f32;
+                let delta = if (qh_ib & 0x8000) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+                for l in 0..4 {
+                    let idx = (qs[ib * 4 + l] as usize) | ((((qh_ib >> (3 * l)) & 7) as usize) << 8);
+                    let g = IQ1S_GRID[idx].to_le_bytes();
+                    let yb = &mut y[ib * 32 + l * 8..ib * 32 + l * 8 + 8];
+                    for j in 0..8 {
+                        yb[j] = dl * ((g[j] as i8 as f32) + delta);
+                    }
+                }
+            }
+        }
+        Iq1M => {
+            let qs = &src[0..32];
+            let qh = &src[32..48];
+            let sc0 = u16a(src, 48);
+            let sc1 = u16a(src, 50);
+            let sc2 = u16a(src, 52);
+            let sc3 = u16a(src, 54);
+            let sc = [sc0, sc1, sc2, sc3];
+            let d_bits = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000);
+            let d = f16::from_bits(d_bits).to_f32();
+            for ib in 0..8 {
+                let sw = sc[ib / 2];
+                let sh = 6 * (ib % 2);
+                let dl1 = d * (2 * ((sw >> sh) & 7) + 1) as f32;
+                let dl2 = d * (2 * ((sw >> (sh + 3)) & 7) + 1) as f32;
+                let qh0 = qh[ib * 2] as usize;
+                let qh1 = qh[ib * 2 + 1] as usize;
+                let idx = [
+                    (qs[ib * 4] as usize) | ((qh0 << 8) & 0x700),
+                    (qs[ib * 4 + 1] as usize) | ((qh0 << 4) & 0x700),
+                    (qs[ib * 4 + 2] as usize) | ((qh1 << 8) & 0x700),
+                    (qs[ib * 4 + 3] as usize) | ((qh1 << 4) & 0x700),
+                ];
+                let delta = [
+                    if (qh0 & 0x08) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                    if (qh0 & 0x80) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                    if (qh1 & 0x08) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                    if (qh1 & 0x80) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                ];
+                for l in 0..4 {
+                    let dl = if l < 2 { dl1 } else { dl2 };
+                    let g = IQ1S_GRID[idx[l]].to_le_bytes();
+                    let yb = &mut y[ib * 32 + l * 8..ib * 32 + l * 8 + 8];
+                    for j in 0..8 {
+                        yb[j] = dl * ((g[j] as i8 as f32) + delta[l]);
+                    }
+                }
             }
         }
         Nvfp4 => {

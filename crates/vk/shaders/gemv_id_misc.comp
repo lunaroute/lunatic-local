@@ -604,7 +604,7 @@ void main() {
                 #undef IQ3S_FIN
             }
         }
-    } else {
+    } else if (FMT == 9u) {
         // FMT == 9u: Q3_K (96B codes = hmask[32] + qs[64], 14B params = scales[12] + d[2] per 256-elem block)
         uint ib = lane & 7u;
         uint lb = lane >> 3u;
@@ -652,6 +652,268 @@ void main() {
                 #define Q3K_FIN(K) acc##K += asc.s[so##K + sb_idx] * (dl0 * float(da##K - 4 * ha##K) + dl1 * float(db##K - 4 * hb##K));
                 FOR_SLOTS(Q3K_FIN)
                 #undef Q3K_FIN
+            }
+        }
+    } else if (FMT == 10u || FMT == 11u) {
+        uint PB = (FMT == 10u) ? 2u : 4u;
+        uint cbase = total_row * pc.n_blocks * 4u;
+        uint pbase = total_row * pc.n_blocks * PB;
+        for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
+            uint pb = pbase + blk * PB;
+            float d = h16_p(pb);
+            float m_val = (FMT == 10u) ? (-8.0 * d) : h16_p(pb + 2u);
+            uint cb = cbase + blk * 4u;
+            uint a_rel = blk * 8u;
+            int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
+            int d4 = 0, s4 = 0, d5 = 0, s5 = 0, d6 = 0, s6 = 0, d7 = 0, s7 = 0;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint vui = c.codes[cb + j];
+                int w0 = int(vui & 0x0F0F0F0Fu);
+                int w1 = int((vui >> 4u) & 0x0F0F0F0Fu);
+                #define Q40_STEP(K) { \
+                    int a0 = act.a[ao##K + a_rel + j], a1 = act.a[ao##K + a_rel + 4u + j]; \
+                    d##K += dotPacked4x8EXT(w0, a0) + dotPacked4x8EXT(w1, a1); \
+                    s##K += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES)); \
+                }
+                FOR_SLOTS(Q40_STEP)
+                #undef Q40_STEP
+            }
+            #define Q40_FIN(K) acc##K += asc.s[so##K + blk] * (d * float(d##K) + m_val * float(s##K));
+            FOR_SLOTS(Q40_FIN)
+            #undef Q40_FIN
+        }
+    } else if (FMT == 12u) {
+        uint cbase = total_row * pc.n_blocks * 4u;
+        uint pbase = total_row * pc.n_blocks * 8u;
+        for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
+            uint pb = pbase + blk * 8u;
+            float d = h16_p(pb);
+            float m_val = h16_p(pb + 2u);
+            uint qh = u32_p(pb + 4u);
+            uint cb = cbase + blk * 4u;
+            uint a_rel = blk * 8u;
+            int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
+            int d4 = 0, s4 = 0, d5 = 0, s5 = 0, d6 = 0, s6 = 0, d7 = 0, s7 = 0;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint vui = c.codes[cb + j];
+                uint qh_lo = (qh >> (j * 4u)) & 0xFu;
+                uint qh_hi = (qh >> (16u + j * 4u)) & 0xFu;
+                uint h0 = ((qh_lo & 1u) << 4u) | (((qh_lo >> 1u) & 1u) << 12u)
+                        | (((qh_lo >> 2u) & 1u) << 20u) | (((qh_lo >> 3u) & 1u) << 28u);
+                uint h1 = ((qh_hi & 1u) << 4u) | (((qh_hi >> 1u) & 1u) << 12u)
+                        | (((qh_hi >> 2u) & 1u) << 20u) | (((qh_hi >> 3u) & 1u) << 28u);
+                int w0 = int((vui & 0x0F0F0F0Fu) | h0);
+                int w1 = int(((vui >> 4u) & 0x0F0F0F0Fu) | h1);
+                #define Q51_STEP(K) { \
+                    int a0 = act.a[ao##K + a_rel + j], a1 = act.a[ao##K + a_rel + 4u + j]; \
+                    d##K += dotPacked4x8EXT(w0, a0) + dotPacked4x8EXT(w1, a1); \
+                    s##K += dotPacked4x8EXT(a0, int(ONES)) + dotPacked4x8EXT(a1, int(ONES)); \
+                }
+                FOR_SLOTS(Q51_STEP)
+                #undef Q51_STEP
+            }
+            #define Q51_FIN(K) acc##K += asc.s[so##K + blk] * (d * float(d##K) + m_val * float(s##K));
+            FOR_SLOTS(Q51_FIN)
+            #undef Q51_FIN
+        }
+    } else if (FMT == 13u) {
+        uint ib = lane & 7u, lb = lane >> 3u;
+        uint cbase = total_row * pc.n_blocks * 96u, pbase = total_row * pc.n_blocks * 2u;
+        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+            uint blk = base + lb;
+            if (blk < pc.n_blocks) {
+                uint cb = cbase + blk * 96u, pb = pbase + blk * 2u;
+                float d = h16_p(pb);
+                uint aux = c.codes[(cb + 64u + 4u * ib) >> 2u];
+                float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+                uint sb_idx = blk * 8u + ib, a_rel = sb_idx * 8u;
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+                for (uint l = 0u; l < 4u; ++l) {
+                    uint cw = c.codes[(cb + 8u * ib + 2u * l) >> 2u];
+                    uint bp = ((l & 1u) == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
+                    uint signs = tab[8u + ((aux >> (7u * l)) & 127u)];
+                    uint g1 = tab[3720u + (bp & 0xFFu)], g2 = tab[3720u + (bp >> 8u)];
+                    uint sm1 = ((signs & 1u) != 0u ? 0x000000FFu : 0u) | ((signs & 2u) != 0u ? 0x0000FF00u : 0u)
+                             | ((signs & 4u) != 0u ? 0x00FF0000u : 0u) | ((signs & 8u) != 0u ? 0xFF000000u : 0u);
+                    uint am1 = ((signs & 1u) != 0u ? 0x00000001u : 0u) | ((signs & 2u) != 0u ? 0x00000100u : 0u)
+                             | ((signs & 4u) != 0u ? 0x00010000u : 0u) | ((signs & 8u) != 0u ? 0x01000000u : 0u);
+                    uint sm2 = ((signs & 16u) != 0u ? 0x000000FFu : 0u) | ((signs & 32u) != 0u ? 0x0000FF00u : 0u)
+                             | ((signs & 64u) != 0u ? 0x00FF0000u : 0u) | ((signs & 128u) != 0u ? 0xFF000000u : 0u);
+                    uint am2 = ((signs & 16u) != 0u ? 0x00000001u : 0u) | ((signs & 32u) != 0u ? 0x00000100u : 0u)
+                             | ((signs & 64u) != 0u ? 0x00010000u : 0u) | ((signs & 128u) != 0u ? 0x01000000u : 0u);
+                    int w1 = int((g1 ^ sm1) + am1), w2 = int((g2 ^ sm2) + am2);
+                    #define IQ3XXS_STEP(K) { \
+                        d##K += dotPacked4x8EXT(w1, act.a[ao##K + a_rel + l * 2u]); \
+                        d##K += dotPacked4x8EXT(w2, act.a[ao##K + a_rel + l * 2u + 1u]); \
+                    }
+                    FOR_SLOTS(IQ3XXS_STEP)
+                    #undef IQ3XXS_STEP
+                }
+                #define IQ3XXS_FIN(K) acc##K += asc.s[so##K + sb_idx] * db * float(d##K);
+                FOR_SLOTS(IQ3XXS_FIN)
+                #undef IQ3XXS_FIN
+            }
+        }
+    } else if (FMT == 14u || FMT == 15u || FMT == 16u) {
+        uint PB = (FMT == 14u) ? 18u : ((FMT == 15u) ? 10u : 2u);
+        uint GL = (FMT == 14u) ? 1672u : ((FMT == 15u) ? 648u : 136u);
+        uint GH = (FMT == 14u) ? 2696u : ((FMT == 15u) ? 1160u : 392u);
+        uint ib = lane & 7u, lb = lane >> 3u;
+        uint cbase = total_row * pc.n_blocks * 64u, pbase = total_row * pc.n_blocks * PB;
+        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+            uint blk = base + lb;
+            if (blk < pc.n_blocks) {
+                uint cb = cbase + blk * 64u, pb = pbase + blk * PB;
+                float d = h16_p(pb);
+                float db0, db1;
+                uint g_idx[4], g_sgn[4];
+                if (FMT == 14u) {
+                    uint scb = p8(pb + 10u + ib), qh = p8(pb + 2u + ib);
+                    db0 = d * (0.5 + float(scb & 0xFu)) * 0.25;
+                    db1 = d * (0.5 + float(scb >> 4u))  * 0.25;
+                    uint idx_w = c.codes[(cb + 4u * ib) >> 2u], sgn_w = c.codes[(cb + 32u + 4u * ib) >> 2u];
+                    for (uint l = 0u; l < 4u; ++l) {
+                        g_idx[l] = ((idx_w >> (8u * l)) & 0xFFu) | ((qh << (8u - 2u * l)) & 0x300u);
+                        g_sgn[l] = (sgn_w >> (8u * l)) & 0xFFu;
+                    }
+                } else if (FMT == 15u) {
+                    uint scb = p8(pb + 2u + ib);
+                    db0 = d * (0.5 + float(scb & 0xFu)) * 0.25;
+                    db1 = d * (0.5 + float(scb >> 4u))  * 0.25;
+                    uint u0 = c.codes[(cb + 8u * ib) >> 2u], u1 = c.codes[((cb + 8u * ib) >> 2u) + 1u];
+                    uint qv[4] = uint[4](u0 & 0xFFFFu, u0 >> 16u, u1 & 0xFFFFu, u1 >> 16u);
+                    for (uint l = 0u; l < 4u; ++l) {
+                        g_idx[l] = qv[l] & 511u;
+                        g_sgn[l] = tab[8u + (qv[l] >> 9u)];
+                    }
+                } else {
+                    uint u0 = c.codes[(cb + 8u * ib) >> 2u], u1 = c.codes[((cb + 8u * ib) >> 2u) + 1u];
+                    db0 = db1 = d * (0.5 + float(u1 >> 28u)) * 0.25;
+                    for (uint l = 0u; l < 4u; ++l) {
+                        g_idx[l] = (u0 >> (8u * l)) & 0xFFu;
+                        g_sgn[l] = tab[8u + ((u1 >> (7u * l)) & 127u)];
+                    }
+                }
+                uint sb_idx = blk * 8u + ib, a_rel = sb_idx * 8u;
+                int dl0 = 0, dh0 = 0, dl1 = 0, dh1 = 0, dl2 = 0, dh2 = 0, dl3 = 0, dh3 = 0;
+                int dl4 = 0, dh4 = 0, dl5 = 0, dh5 = 0, dl6 = 0, dh6 = 0, dl7 = 0, dh7 = 0;
+                for (uint l = 0u; l < 4u; ++l) {
+                    uint g1 = tab[GL + g_idx[l]], g2 = tab[GH + g_idx[l]], signs = g_sgn[l];
+                    uint sm1 = ((signs & 1u) != 0u ? 0x000000FFu : 0u) | ((signs & 2u) != 0u ? 0x0000FF00u : 0u)
+                             | ((signs & 4u) != 0u ? 0x00FF0000u : 0u) | ((signs & 8u) != 0u ? 0xFF000000u : 0u);
+                    uint am1 = ((signs & 1u) != 0u ? 0x00000001u : 0u) | ((signs & 2u) != 0u ? 0x00000100u : 0u)
+                             | ((signs & 4u) != 0u ? 0x00010000u : 0u) | ((signs & 8u) != 0u ? 0x01000000u : 0u);
+                    uint sm2 = ((signs & 16u) != 0u ? 0x000000FFu : 0u) | ((signs & 32u) != 0u ? 0x0000FF00u : 0u)
+                             | ((signs & 64u) != 0u ? 0x00FF0000u : 0u) | ((signs & 128u) != 0u ? 0xFF000000u : 0u);
+                    uint am2 = ((signs & 16u) != 0u ? 0x00000001u : 0u) | ((signs & 32u) != 0u ? 0x00000100u : 0u)
+                             | ((signs & 64u) != 0u ? 0x00010000u : 0u) | ((signs & 128u) != 0u ? 0x01000000u : 0u);
+                    int w1 = int((g1 ^ sm1) + am1), w2 = int((g2 ^ sm2) + am2);
+                    #define IQ2_STEP(K) { \
+                        int p = dotPacked4x8EXT(w1, act.a[ao##K + a_rel + l * 2u]) + dotPacked4x8EXT(w2, act.a[ao##K + a_rel + l * 2u + 1u]); \
+                        if (l < 2u) dl##K += p; else dh##K += p; \
+                    }
+                    FOR_SLOTS(IQ2_STEP)
+                    #undef IQ2_STEP
+                }
+                #define IQ2_FIN(K) acc##K += asc.s[so##K + sb_idx] * (db0 * float(dl##K) + db1 * float(dh##K));
+                FOR_SLOTS(IQ2_FIN)
+                #undef IQ2_FIN
+            }
+        }
+    } else if (FMT == 17u || FMT == 18u) {
+        uint PB = (FMT == 17u) ? 18u : 24u;
+        uint ib = lane & 7u, lb = lane >> 3u;
+        uint cbase = total_row * pc.n_blocks * 32u, pbase = total_row * pc.n_blocks * PB;
+        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+            uint blk = base + lb;
+            if (blk < pc.n_blocks) {
+                uint cb = cbase + blk * 32u, pb = pbase + blk * PB;
+                uint qs_w = c.codes[(cb + 4u * ib) >> 2u];
+                float dl1, dl2;
+                uint g_idx[4];
+                int dlt[4];
+                if (FMT == 17u) {
+                    float d = h16_p(pb);
+                    uint qh_ib = p8(pb + 2u + 2u * ib) | (p8(pb + 3u + 2u * ib) << 8u);
+                    dl1 = dl2 = d * float(2u * ((qh_ib >> 12u) & 7u) + 1u) * 0.125;
+                    int dv = ((qh_ib & 0x8000u) != 0u) ? -1 : 1;
+                    for (uint l = 0u; l < 4u; ++l) {
+                        g_idx[l] = ((qs_w >> (8u * l)) & 0xFFu) | (((qh_ib >> (3u * l)) & 7u) << 8u);
+                        dlt[l] = dv;
+                    }
+                } else {
+                    uint sc0 = p8(pb + 16u) | (p8(pb + 17u) << 8u);
+                    uint sc1 = p8(pb + 18u) | (p8(pb + 19u) << 8u);
+                    uint sc2 = p8(pb + 20u) | (p8(pb + 21u) << 8u);
+                    uint sc3 = p8(pb + 22u) | (p8(pb + 23u) << 8u);
+                    uint d_bits = (sc0 >> 12u) | ((sc1 >> 8u) & 0x00F0u) | ((sc2 >> 4u) & 0x0F00u) | (sc3 & 0xF000u);
+                    float d = unpackHalf2x16(d_bits).x;
+                    uint sw = ((ib >> 1u) == 0u) ? sc0 : (((ib >> 1u) == 1u) ? sc1 : (((ib >> 1u) == 2u) ? sc2 : sc3));
+                    uint sh = 6u * (ib & 1u);
+                    dl1 = d * float(2u * ((sw >> sh) & 7u) + 1u) * 0.125;
+                    dl2 = d * float(2u * ((sw >> (sh + 3u)) & 7u) + 1u) * 0.125;
+                    uint qh0 = p8(pb + 2u * ib), qh1 = p8(pb + 2u * ib + 1u);
+                    g_idx[0] = (qs_w & 0xFFu)         | ((qh0 << 8u) & 0x700u);
+                    g_idx[1] = ((qs_w >> 8u) & 0xFFu) | ((qh0 << 4u) & 0x700u);
+                    g_idx[2] = ((qs_w >> 16u)& 0xFFu) | ((qh1 << 8u) & 0x700u);
+                    g_idx[3] = ((qs_w >> 24u)& 0xFFu) | ((qh1 << 4u) & 0x700u);
+                    dlt[0] = ((qh0 & 0x08u) != 0u) ? -1 : 1;
+                    dlt[1] = ((qh0 & 0x80u) != 0u) ? -1 : 1;
+                    dlt[2] = ((qh1 & 0x08u) != 0u) ? -1 : 1;
+                    dlt[3] = ((qh1 & 0x80u) != 0u) ? -1 : 1;
+                }
+                uint sb_idx = blk * 8u + ib, a_rel = sb_idx * 8u;
+                int sl0 = 0, sh0 = 0, sl1 = 0, sh1 = 0, sl2 = 0, sh2 = 0, sl3 = 0, sh3 = 0;
+                int sl4 = 0, sh4 = 0, sl5 = 0, sh5 = 0, sl6 = 0, sh6 = 0, sl7 = 0, sh7 = 0;
+                for (uint l = 0u; l < 4u; ++l) {
+                    uint g1 = tab[4488u + g_idx[l]], g2 = tab[6536u + g_idx[l]];
+                    int w1 = 0, w2 = 0;
+                    for (uint b = 0u; b < 4u; ++b) {
+                        int t1 = int(int(g1 << (24u - 8u * b)) >> 24) * 8 + dlt[l];
+                        int t2 = int(int(g2 << (24u - 8u * b)) >> 24) * 8 + dlt[l];
+                        w1 |= (t1 & 0xFF) << int(8u * b);
+                        w2 |= (t2 & 0xFF) << int(8u * b);
+                    }
+                    #define IQ1_STEP(K) { \
+                        int p = dotPacked4x8EXT(w1, act.a[ao##K + a_rel + l * 2u]) + dotPacked4x8EXT(w2, act.a[ao##K + a_rel + l * 2u + 1u]); \
+                        if (l < 2u) sl##K += p; else sh##K += p; \
+                    }
+                    FOR_SLOTS(IQ1_STEP)
+                    #undef IQ1_STEP
+                }
+                #define IQ1_FIN(K) acc##K += asc.s[so##K + sb_idx] * (dl1 * float(sl##K) + dl2 * float(sh##K));
+                FOR_SLOTS(IQ1_FIN)
+                #undef IQ1_FIN
+            }
+        }
+    } else {
+        // FMT == 19u: BF16, FMT == 20u: F16 (32 elems = 16 u32 words per blk, 0B params)
+        uint lb = lane >> 2u, sub = lane & 3u;
+        uint cbase = total_row * pc.n_blocks * 16u;
+        for (uint base = 0u; base < pc.n_blocks; base += 8u) {
+            uint blk = base + lb;
+            if (blk < pc.n_blocks) {
+                uint co = cbase + blk * 16u + sub * 4u;
+                uint u0 = c.codes[co + 0u], u1 = c.codes[co + 1u], u2 = c.codes[co + 2u], u3 = c.codes[co + 3u];
+                vec4 w0, w1;
+                if (FMT == 19u) {
+                    w0 = vec4(uintBitsToFloat((u0 & 0xFFFFu) << 16u), uintBitsToFloat(u0 & 0xFFFF0000u),
+                              uintBitsToFloat((u1 & 0xFFFFu) << 16u), uintBitsToFloat(u1 & 0xFFFF0000u));
+                    w1 = vec4(uintBitsToFloat((u2 & 0xFFFFu) << 16u), uintBitsToFloat(u2 & 0xFFFF0000u),
+                              uintBitsToFloat((u3 & 0xFFFFu) << 16u), uintBitsToFloat(u3 & 0xFFFF0000u));
+                } else {
+                    vec2 h0 = unpackHalf2x16(u0), h1 = unpackHalf2x16(u1), h2 = unpackHalf2x16(u2), h3 = unpackHalf2x16(u3);
+                    w0 = vec4(h0.x, h0.y, h1.x, h1.y);
+                    w1 = vec4(h2.x, h2.y, h3.x, h3.y);
+                }
+                #define BF16_STEP(K) { \
+                    int a0 = act.a[ao##K + blk * 8u + sub * 2u], a1 = act.a[ao##K + blk * 8u + sub * 2u + 1u]; \
+                    vec4 fa0 = vec4(float(bitfieldExtract(a0, 0, 8)), float(bitfieldExtract(a0, 8, 8)), float(bitfieldExtract(a0, 16, 8)), float(bitfieldExtract(a0, 24, 8))); \
+                    vec4 fa1 = vec4(float(bitfieldExtract(a1, 0, 8)), float(bitfieldExtract(a1, 8, 8)), float(bitfieldExtract(a1, 16, 8)), float(bitfieldExtract(a1, 24, 8))); \
+                    acc##K += asc.s[so##K + blk] * (dot(w0, fa0) + dot(w1, fa1)); \
+                }
+                FOR_SLOTS(BF16_STEP)
+                #undef BF16_STEP
             }
         }
     }
