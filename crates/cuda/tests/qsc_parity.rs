@@ -467,7 +467,7 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
 
-            let uses_hmma = m >= 32
+            let uses_hmma = m >= 16
                 && matches!(
                     canon,
                     Canonical::Nvfp4 | Canonical::Q6K | Canonical::Bf16 | Canonical::F16 | Canonical::F32
@@ -489,6 +489,102 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
                         "fmt {canon:?} m={m} row={mr} col={c_i}: got {g_v}, want {w_v} (diff {diff}, tol {tol})"
                     );
                 }
+            }
+        }
+    }
+
+    // Verify Q6KP planar bit-plane repack + screened exact argmax (`m = 1` & `m = 3`) vs full exact `Q6_K`!
+    {
+        let (rows, k) = (16384usize, 512usize);
+        let nb = k / 256;
+        let mut raw_q6 = vec![0u8; rows * nb * 210];
+        let mut rng: u64 = 0x517cc1b727220a95;
+        for r in 0..rows {
+            for b in 0..nb {
+                let off = (r * nb + b) * 210;
+                for j in 0..192 {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    raw_q6[off + j] = (rng >> 32) as u8;
+                }
+                for j in 0..16 {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    raw_q6[off + 192 + j] = (((rng >> 40) % 31) as i8 - 15) as u8;
+                }
+                let d_bits = half::f16::from_f32(0.015 + (r % 7) as f32 * 0.002).to_bits().to_le_bytes();
+                raw_q6[off + 208] = d_bits[0];
+                raw_q6[off + 209] = d_bits[1];
+            }
+        }
+        // Build sidecar streams for Q6_K (`codes = 192B`, `params = 18B`)
+        let mut codes_b = Vec::with_capacity(rows * nb * 192);
+        let mut params_b = Vec::with_capacity(rows * nb * 18);
+        for rb in 0..(rows * nb) {
+            let off = rb * 210;
+            codes_b.extend_from_slice(&raw_q6[off..off + 192]);
+            params_b.extend_from_slice(&raw_q6[off + 192..off + 210]);
+        }
+        let mut lin_q6kp = QscLinear::from_host_streams(&ctx, Canonical::Q6K, &codes_b, &params_b, rows, k, None)?;
+        let lin_raw = QscLinear::from_host_streams(&ctx, Canonical::Q6K, &codes_b, &params_b, rows, k, None)?;
+        assert!(lin_q6kp.enable_q6kp_screen(&ctx, &kernels, &stream)?);
+
+        let d_xbf = DeviceBuffer::alloc(&ctx, 4 * k * 2)?;
+        let d_xq8 = DeviceBuffer::alloc(&ctx, 4 * k)?;
+        let d_xds = DeviceBuffer::alloc(&ctx, 4 * (k / 16) * 8)?;
+        let d_xabs = DeviceBuffer::alloc(&ctx, 4 * (k / 16) * 4)?;
+        let d_out_raw = DeviceBuffer::alloc(&ctx, 4 * rows * 4)?;
+        let d_out_q6kp = DeviceBuffer::alloc(&ctx, 4 * rows * 4)?;
+        let d_meta = DeviceBuffer::alloc(&ctx, 4 * 32)?;
+        let d_vals = DeviceBuffer::alloc(&ctx, 4 * 4)?;
+        let d_idxs = DeviceBuffer::alloc(&ctx, 4 * 4)?;
+
+        for m in [1usize, 3usize] {
+            let mut x_bf = vec![0u16; m * k];
+            for t in 0..m {
+                for c in 0..k {
+                    let v = (((t * 53 + c * 17) as f32) * 0.031).sin() * 1.25;
+                    x_bf[t * k + c] = bf16::from_f32(v).to_bits();
+                }
+            }
+            d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+            // Quantize x once via `qsc_quant_x_q8_1_16`
+            let mut qa = cuda::params::QscQuantXArgs {
+                x_bf16: d_xbf.ptr(),
+                x_q8: d_xq8.ptr(),
+                x_ds: d_xds.ptr(),
+                rows: m as i32,
+                cols: k as i32,
+            };
+            unsafe {
+                kernels.launch("qsc_quant_x_q8_1_16", &cuda::runtime::LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &stream), &mut qa)?;
+            }
+            lin_raw.launch_prequant(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_out_raw.ptr(), m, 1, 0.0, 0)?;
+            lin_q6kp.launch_prequant(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_out_q6kp.ptr(), m, 1, 0.0, 0)?;
+            stream.synchronize()?;
+
+            let mut raw_logits = vec![0.0f32; m * rows];
+            let mut q6kp_logits = vec![0.0f32; m * rows];
+            d_out_raw.read(0, bytemuck::cast_slice_mut(&mut raw_logits))?;
+            d_out_q6kp.read(0, bytemuck::cast_slice_mut(&mut q6kp_logits))?;
+            let max_diff = raw_logits.iter().zip(&q6kp_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "Q6KP full GEMV m={m} mismatch vs raw Q6_K: max_diff={max_diff}");
+
+            // Now run screened exact argmax and verify bit-exact winner + value!
+            lin_q6kp.launch_q6kp_screened_argmax(
+                &kernels, &stream, d_xq8.ptr(), d_xds.ptr(), d_xabs.ptr(),
+                d_out_q6kp.ptr(), d_meta.ptr(), d_vals.ptr(), d_idxs.ptr(), m, 1000,
+            )?;
+            stream.synchronize()?;
+            let mut got_vals = vec![0.0f32; m];
+            let mut got_idxs = vec![0u32; m];
+            d_vals.read(0, bytemuck::cast_slice_mut(&mut got_vals))?;
+            d_idxs.read(0, bytemuck::cast_slice_mut(&mut got_idxs))?;
+            for t in 0..m {
+                let row_slice = &raw_logits[t * rows..(t + 1) * rows];
+                let (want_idx, want_val) = row_slice.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                    if v > bv { (i, v) } else { (bi, bv) }
+                });
+                assert_eq!(got_idxs[t] as usize, want_idx + 1000, "Q6KP screened argmax m={m} t={t} mismatch");
+                assert!((got_vals[t] - want_val).abs() < 1e-4, "Q6KP screened val m={m} t={t} mismatch: {} vs {}", got_vals[t], want_val);
             }
         }
     }

@@ -1350,6 +1350,8 @@ struct Q4Scratch {
     d_am_vals: DeviceBuffer,
     d_am_idxs: DeviceBuffer,
     d_argmax: DeviceBuffer,
+    d_q6kp_xabs: DeviceBuffer,
+    d_q6kp_meta: DeviceBuffer,
     // MTP scratch
     d_mtp_tok: DeviceBuffer,
     d_mtp_frame: DeviceBuffer,
@@ -1480,6 +1482,8 @@ impl Q4Scratch {
             d_am_vals: alloc(max_logit_rows * 64 * 4)?,
             d_am_idxs: alloc(max_logit_rows * 64 * 4)?,
             d_argmax: alloc(max_logit_rows * 4)?,
+            d_q6kp_xabs: alloc(4 * (e / 16).max(1) * 4)?,
+            d_q6kp_meta: alloc(4 * 32)?,
             d_mtp_tok: alloc(16)?,
             d_mtp_frame: alloc(16)?,
             d_mtp_tok_emb: alloc(e * 4)?,
@@ -1781,7 +1785,7 @@ impl Qwen4Cuda {
         kernels: Kernels,
         full_cfg: Qwen4CudaConfig,
         local_cfg: Qwen4CudaConfig,
-        weights: Qwen4Weights,
+        mut weights: Qwen4Weights,
         ple: Option<CudaPleStore>,
         ctx_len: usize,
         chunk: usize,
@@ -1789,6 +1793,7 @@ impl Qwen4Cuda {
         tp_ep: Option<TpRankEndpoints>,
         free_before: usize,
     ) -> Result<Self> {
+        let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
         let max_ch = if total_vram >= 40 * (1usize << 30) { 2048 } else { 1024 };
@@ -2451,7 +2456,23 @@ impl Qwen4Cuda {
                             self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([conv_dim.div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
                         }
                         self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
-                        if use_chunk_tc {
+                        let n_wy_chunks = m.div_ceil(32);
+                        let wy_bytes = (nv as usize) * n_wy_chunks * 9408 * 2;
+                        let use_wy32 = use_chunk_tc
+                            && m >= 32
+                            && self.scratch.d_exp_partials.len() >= wy_bytes
+                            && std::env::var("LUNATIC_GDN_C16").ok().as_deref() != Some("1");
+                        if use_wy32 {
+                            let saved_out = ga.out_bf16;
+                            ga.out_bf16 = self.scratch.d_exp_partials.ptr();
+                            self.kernels.launch("q4_gdn_wy32_prep", &LaunchConfig::new([nv as u32, n_wy_chunks as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            if nv >= 32 {
+                                self.kernels.launch("q4_gdn_wy32_scan_ns2", &LaunchConfig::new([nv as u32, 2, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                            } else {
+                                self.kernels.launch("q4_gdn_wy32_scan_ns4", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            }
+                            ga.out_bf16 = saved_out;
+                        } else if use_chunk_tc {
                             self.kernels.launch("q4_gdn_chunk16_tc", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
                         } else {
                             self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
@@ -2889,6 +2910,51 @@ impl Qwen4Cuda {
             false,
             false,
         )?;
+        if self.weights.w_output.is_q6kp() && tail_rows <= 4 {
+            if let Some(ep) = &self.tp_ep {
+                self.weights.w_output.launch_q6kp_screened_argmax(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_q6kp_xabs.ptr(),
+                    self.scratch.d_logits.ptr(),
+                    self.scratch.d_q6kp_meta.ptr(),
+                    self.scratch.d_am_vals.ptr(),
+                    self.scratch.d_am_idxs.ptr(),
+                    tail_rows,
+                    0,
+                )?;
+                return ep.launch_vocab_argmax_ex(
+                    &self.kernels,
+                    &self.stream,
+                    (2 + 2 * self.full_cfg.n_layer() as usize) as i32,
+                    self.scratch.d_am_vals.ptr(),
+                    self.scratch.d_am_idxs.ptr(),
+                    self.scratch.d_argmax.ptr(),
+                    tail_rows,
+                    1,
+                    self.weights.vocab_offset,
+                    self.full_cfg.vocab_size as usize,
+                    0.0,
+                    2,
+                );
+            } else {
+                return self.weights.w_output.launch_q6kp_screened_argmax(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_q6kp_xabs.ptr(),
+                    self.scratch.d_logits.ptr(),
+                    self.scratch.d_q6kp_meta.ptr(),
+                    0,
+                    self.scratch.d_argmax.ptr(),
+                    tail_rows,
+                    0,
+                );
+            }
+        }
         self.weights.w_output.launch_prequant(
             &self.kernels,
             &self.stream,
@@ -3140,6 +3206,21 @@ impl Qwen4Cuda {
     /// Read back this rank's local logits (`[0..local_vocab]`) from the last executed head step.
     pub fn read_local_logits(&self) -> Result<Vec<f32>> {
         self.ctx.bind()?;
+        if self.weights.w_output.is_q6kp() {
+            self.weights.w_output.launch_prequant(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_cur_bf16.ptr(),
+                self.scratch.d_cur_q8.ptr(),
+                self.scratch.d_cur_ds.ptr(),
+                self.scratch.d_logits.ptr(),
+                1,
+                1,
+                0.0,
+                0,
+            )?;
+            self.stream.synchronize()?;
+        }
         let mut out = vec![0.0f32; self.weights.local_vocab];
         self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
         Ok(out)

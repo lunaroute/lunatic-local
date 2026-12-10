@@ -78,6 +78,25 @@ struct QscMoeArgs {
     float up_cap;
 };
 
+struct QscScreenArgs {
+    const uint8_t* hi4;
+    const uint8_t* lo2;
+    const uint8_t* params;
+    const int8_t* x_q8;
+    const float2* x_ds;
+    float* x_abs;
+    float* upper;
+    uint64_t* meta;
+    float* out_vals;
+    uint32_t* out_idxs;
+    const float* tensor_sc;
+    int32_t m;
+    int32_t n;
+    int32_t k;
+    int32_t vocab_off;
+};
+static_assert(sizeof(QscScreenArgs) == 104, "QscScreenArgs ABI mismatch");
+
 LF_DEV uint16_t qsc_u16_ua(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
@@ -145,16 +164,11 @@ LF_DEV void qsc_fmt_geom(int fmt, int& block_elems, int& cpb, int& ppb) {
 
 // Branchless in-register `prmt.b32` 4-element `KVALUES_IQ4NL` lookup (0 memory/constant-cache traffic!).
 LF_DEV uint32_t qsc_iq4nl_4(uint32_t nibs4) {
-    uint32_t s = nibs4 & 0x07070707u;
-    uint32_t p = (s & 0x000F000Fu) | ((s >> 4) & 0x00F000F0u);
-    uint32_t sel_lo = (p & 0xFFu) | ((p >> 8) & 0xFF00u);
-    uint32_t v_lo = lf_prmt_b32(0xBFAD9881u, 0xF6EADDCFu, sel_lo);
-    uint32_t v_hi = lf_prmt_b32(0x26190D01u, 0x71594535u, sel_lo);
-    uint32_t m = nibs4 & 0x08080808u;
-    m |= m >> 1;
-    m |= m >> 2;
-    m |= m << 4;
-    return (v_hi & m) | (v_lo & ~m);
+    uint32_t sel = lf_prmt_b32(nibs4 | (nibs4 >> 4), 0u, 0x0020u);
+    uint32_t sel7 = sel & 0x7777u;
+    uint32_t v_lo = lf_prmt_b32(0xBFAD9881u, 0xF6EADDCFu, sel7);
+    uint32_t v_hi = lf_prmt_b32(0x26190D01u, 0x71594535u, sel7);
+    return lf_prmt_b32(v_lo, v_hi, 0x3210u | ((sel & 0x8888u) >> 1));
 }
 
 // Branchless SIMD signed `u - 32` for 4 packed unsigned 6-bit integers (`0..63` -> `-32..+31`).

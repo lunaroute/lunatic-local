@@ -588,5 +588,105 @@ fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
         }
     }
 
+    // 6. Two-pass Chunk-32 WY Tensor-Core GDN (`q4_gdn_wy32_prep` + `scan_ns2` / `scan_ns4`) vs exact `q4_gdn_state_step` (`M = 77`)
+    {
+        let (m, nk, nv, ds) = (77usize, 2usize, 4usize, 128usize);
+        let key_dim = nk * ds;
+        let val_dim = nv * ds;
+        let conv_dim = 2 * key_dim + val_dim;
+        let n_chunks = m.div_ceil(32);
+
+        // Normalized Q/K and random V + realistic g <= 0, beta in (0, 1)
+        let mut qkv = vec![0.0f32; m * conv_dim];
+        for t in 0..m {
+            for kh in 0..nk {
+                let mut sq = 0.0f32;
+                let mut sk = 0.0f32;
+                for d in 0..ds {
+                    let qv = (((t * 17 + kh * 31 + d * 7) as f32) * 0.13).sin();
+                    let kv = (((t * 19 + kh * 23 + d * 11) as f32) * 0.11).cos();
+                    qkv[t * conv_dim + kh * ds + d] = qv;
+                    qkv[t * conv_dim + key_dim + kh * ds + d] = kv;
+                    sq += qv * qv;
+                    sk += kv * kv;
+                }
+                let iq = 1.0 / (sq + 1e-6).sqrt();
+                let ik = 1.0 / (sk + 1e-6).sqrt();
+                for d in 0..ds {
+                    qkv[t * conv_dim + kh * ds + d] *= iq;
+                    qkv[t * conv_dim + key_dim + kh * ds + d] *= ik;
+                }
+            }
+            for vh in 0..nv {
+                for d in 0..ds {
+                    qkv[t * conv_dim + 2 * key_dim + vh * ds + d] = (((t * 13 + vh * 29 + d * 5) as f32) * 0.09).sin() * 0.5;
+                }
+            }
+        }
+        let mut gb = vec![0.0f32; m * 2 * nv];
+        for t in 0..m {
+            for vh in 0..nv {
+                gb[t * 2 * nv + vh] = -0.05 - 0.12 * (((t * 7 + vh * 13) as f32) * 0.21).sin().abs();
+                gb[t * 2 * nv + nv + vh] = 0.2 + 0.5 * (((t * 11 + vh * 17) as f32) * 0.19).cos().abs();
+            }
+        }
+        let init_st: Vec<f32> = (0..nv * ds * ds).map(|i| ((i as f32) * 0.017).sin() * 0.1).collect();
+
+        let d_qkv = DeviceBuffer::alloc(&ctx, qkv.len() * 4)?;
+        d_qkv.write(0, bytemuck::cast_slice(&qkv))?;
+        let d_gb = DeviceBuffer::alloc(&ctx, gb.len() * 4)?;
+        d_gb.write(0, bytemuck::cast_slice(&gb))?;
+        let d_fr = DeviceBuffer::alloc(&ctx, 16)?;
+        d_fr.write(0, bytemuck::cast_slice(&[0u32, 0, 1, 0]))?;
+        let d_st_ref = DeviceBuffer::alloc(&ctx, init_st.len() * 4)?;
+        d_st_ref.write(0, bytemuck::cast_slice(&init_st))?;
+        let d_out_ref = DeviceBuffer::alloc(&ctx, m * val_dim * 4)?;
+        let d_ws = DeviceBuffer::alloc(&ctx, nv * n_chunks * 9408 * 2)?;
+
+        let mut ga = Q4GdnArgs {
+            qkvz: 0, ba: 0, conv_w: 0, conv_state: 0, ssm_dt: 0, ssm_a: 0, ssm_norm: 0,
+            qkv_silu: d_qkv.ptr(),
+            gb: d_gb.ptr(),
+            gdn_state: d_st_ref.ptr(),
+            delta_out: d_out_ref.ptr(),
+            out_bf16: d_ws.ptr(),
+            out_q8: 0, out_ds: 0,
+            frame: d_fr.ptr(),
+            m: m as i32, gdn_idx: 0, n_gdn: 1,
+            n_k_heads: nk as i32, n_v_heads: nv as i32, d_state: ds as i32,
+            flags: 0, eps: 1e-6,
+        };
+        unsafe {
+            kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &stream), &mut ga)?;
+        }
+        stream.synchronize()?;
+        let mut ref_out = vec![0.0f32; m * val_dim];
+        let mut ref_st = vec![0.0f32; init_st.len()];
+        d_out_ref.read(0, bytemuck::cast_slice_mut(&mut ref_out))?;
+        d_st_ref.read(0, bytemuck::cast_slice_mut(&mut ref_st))?;
+
+        for (scan_name, ns, nthreads) in [("q4_gdn_wy32_scan_ns2", 2u32, 256u32), ("q4_gdn_wy32_scan_ns4", 4u32, 128u32)] {
+            let d_st = DeviceBuffer::alloc(&ctx, init_st.len() * 4)?;
+            d_st.write(0, bytemuck::cast_slice(&init_st))?;
+            let d_out = DeviceBuffer::alloc(&ctx, m * val_dim * 4)?;
+            d_out.zero()?;
+            ga.gdn_state = d_st.ptr();
+            ga.delta_out = d_out.ptr();
+            unsafe {
+                kernels.launch("q4_gdn_wy32_prep", &LaunchConfig::new([nv as u32, n_chunks as u32, 1], [128, 1, 1], &stream), &mut ga)?;
+                kernels.launch(scan_name, &LaunchConfig::new([nv as u32, ns, 1], [nthreads, 1, 1], &stream), &mut ga)?;
+            }
+            stream.synchronize()?;
+            let mut got_out = vec![0.0f32; m * val_dim];
+            let mut got_st = vec![0.0f32; init_st.len()];
+            d_out.read(0, bytemuck::cast_slice_mut(&mut got_out))?;
+            d_st.read(0, bytemuck::cast_slice_mut(&mut got_st))?;
+            let max_o = ref_out.iter().zip(&got_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_s = ref_st.iter().zip(&got_st).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_o < 5e-3, "{scan_name} output max_err={max_o}");
+            assert!(max_s < 5e-3, "{scan_name} state max_err={max_s}");
+        }
+    }
+
     Ok(())
 }
