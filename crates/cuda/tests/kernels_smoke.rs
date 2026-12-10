@@ -1222,6 +1222,7 @@ fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 fn device_embed_policy_respects_vram_headroom_and_overrides() {
     use cuda::runtime::should_prefer_device_embed;
@@ -1245,6 +1246,7 @@ fn device_embed_policy_respects_vram_headroom_and_overrides() {
     assert!(!should_prefer_device_embed(48 * GIB, 47 * GIB, emb, true, true)); // force_host wins
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 fn prefill_split_k_uses_dynamic_sm_count() {
     use cuda::qsc_cuda::compute_prefill_split_k;
@@ -1257,6 +1259,7 @@ fn prefill_split_k_uses_dynamic_sm_count() {
     assert_eq!(compute_prefill_split_k(8, 8, 4, 84, 1), 1);  // gn*gm > 42 stays split_k=1
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 fn vram_aware_prefill_chunk_and_prefix_slot_defaults() {
     use cuda::runtime::{default_prefill_chunk, default_prefix_slots};
@@ -1277,6 +1280,7 @@ fn vram_aware_prefill_chunk_and_prefix_slot_defaults() {
     assert_eq!(default_prefix_slots(48 * GIB, 262_144), 2);
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 fn device_total_mem_queries_without_context_creation() {
     use cuda::runtime::{min_device_total_vram_bytes, Device};
