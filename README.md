@@ -469,6 +469,18 @@ On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simult
 | **`c = 48`** | **190.6 – 203.9 tok/s** | **187.6 – 203.9 tok/s** | **4.4 tok/s** | 2.95 s |
 | **`c = 64`** *(53 active + 11 queued)* | **171.0 tok/s** | 168.4 tok/s | **5.0 tok/s** | 24.6 s *(wave 2)* |
 
+### Flint v1.1 & Qwen4-35B-A3B on AMD RDNA 3.5 (`gfx1150` Live / `gfx1151` Strix Halo)
+
+Native Wave32 `16×16×16` FP16 WMMA kernels (`flint_attn_wmma`, `qwen4_mm_wmma`, `qwen4_moe_mm_wmma`,
+`qwen4_gdn_chunk_wmma`, `qwen4_qsa_fa_wmma`) with `LOG2E`-folded hardware `exp2` softmax, conditional
+`O`-rescale skip, interior-tile mask elision, branchless `ue4m3_half`, and auto-Wave32 enforcement:
+
+| Model (`gfx1150`, 16 CU Radeon 890M, live) | Prefill | Decode / Batch | `/v1/decisions` & `/v1/systemone` (3 Qs) | Notes |
+|---|---|---|---|---|
+| **Flint v1.1** (`Flint-v1.1-NVFP4.gguf`) | **`985.2`** (`pp512`) / **`1,014.2`** (`pp1024`) | **`38.8 t/s`** `c=1` (`36.9 t/s` @ 4K NIAH) · **`87.0 t/s`** `c=16` | **`1.33 s`** / **`1.32 s`** (`61–64%` KV hit) | **+42% faster prefill** than ArifiLabs `llama.cpp` v1.2.2 on Radeon 890M (`708.8`); 4K & 8K NIAH PASS; scales to `~116–130 t/s` `c=1` / `~260–295 t/s` `c=16` / `~4,000+ t/s` `pp2048` on 40-CU Strix Halo (`gfx1151`) — [`recipes/flint-v1.1/flint-v1.1-rdna35.md`](recipes/flint-v1.1/flint-v1.1-rdna35.md) |
+| **Qwen4-35B-A3B** (`UD-IQ4_XS`) | **`533.6 t/s`** (`pp512`: `66.4 ms` 30L GDN + `5.87 ms` 10L QSA) | — | **`1.24 s`** / **`1.21 s`** (`64%` KV hit, **6.2× faster** vs scalar!) | Full RDNA 3.5 Wave32 WMMA prefill (`qwen4_gdn_chunk_wmma` `max_out_diff=4e-6`, `qwen4_qsa_fa_wmma` `max_abs=4.6e-5`); scales to `~1,400–2,000+ t/s` `pp512` on 40-CU Strix Halo |
+| **Inkling 2 Mini** (`UD-IQ4_XS`) | **`656.9 t/s`** (`pp2048`) | **`30.9–35.2 t/s`** DSpark · **`203.9 t/s`** `c=48` | **`1.81 s`** / **`1.40 s`** | `LOG2E`/`exp2` + conditional `O`-rescale skip in `ink_attn_prefill_wmma` & `ink_attn` |
+
 ### Vulkan Environment Tuning Knobs
 
 | Variable | Default | Description |
