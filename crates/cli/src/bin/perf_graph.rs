@@ -220,44 +220,8 @@ EXAMPLES:
                 d0
             };
 
-            let d_main = if p_min > 0.0 {
-                db.p1.iter().take_while(|&&p| p >= p_min).count()
-            } else {
-                db.top1.len()
-            };
-            // Free 2-branch `Weaver` tree packing inside the SAME verify tier (`<=4`, `<=8`, `<=16` -> 0.00 ms extra tier cost, never clipping high-confidence long bursts!):
+            let (req, d_main, branch) = db.plan_weaver_tree(pending, p_min, cfg!(target_os = "macos"));
             let l_main = 1 + d_main;
-            let tier_cap = if l_main <= 4 { 4usize } else if l_main <= 8 { 8usize } else { 16usize };
-            let branch_cand = if d_main >= 1 && l_main < tier_cap {
-                let scan_hi = d_main.min(7);
-                (0..scan_hi)
-                    .filter(|&b| db.p2[b] >= 0.08 && db.top2[b] != db.top1[b])
-                    .max_by(|&a, &b| db.p2[a].partial_cmp(&db.p2[b]).unwrap_or(std::cmp::Ordering::Equal))
-            } else {
-                None
-            };
-
-            let mut req = Vec::with_capacity(tier_cap);
-            req.push(pending);
-            req.extend_from_slice(&db.top1[..d_main]);
-
-            let mut branch: Option<(usize, usize)> = None;
-            if cfg!(target_os = "macos") {
-                if let Some(b) = branch_cand {
-                    if b + 1 < l_main && l_main < tier_cap {
-                        let free = tier_cap - l_main;
-                        req.push(db.top2[b]);
-                        for k in 1..free {
-                            if b + k < db.top1.len() && (p_min <= 0.0 || db.p1[b + k] >= p_min) {
-                                req.push(db.top1[b + k]);
-                            } else {
-                                break;
-                            }
-                        }
-                        branch = Some((l_main, b));
-                    }
-                }
-            }
 
             let ver_len = req.len();
             let (preds, gv) = pf.verify_batch_tree(&graph, &gpu, &g, &req, pos, branch)?;
@@ -273,7 +237,7 @@ EXAMPLES:
                 }
             }
 
-            let mut restore_args: Option<(usize, Option<(usize, usize, usize)>)> = None;
+            let restore_args: Option<(usize, Option<(usize, usize, usize)>)>;
             let (produced, next_pending, step_acc) = if let Some((lm, pb)) = branch {
                 if k_acc == pb && preds[pb] == req[lm] {
                     let l_alt = ver_len - lm;
@@ -309,9 +273,7 @@ EXAMPLES:
                         }
                     }
                     let prod = 1 + k_acc;
-                    if k_acc < d_main {
-                        restore_args = Some((l_main, None));
-                    }
+                    restore_args = Some((l_main, None));
                     (prod, preds[k_acc], k_acc)
                 }
             } else {
@@ -322,9 +284,7 @@ EXAMPLES:
                     }
                 }
                 let prod = 1 + k_acc;
-                if k_acc < d_main {
-                    restore_args = Some((l_main, None));
-                }
+                restore_args = Some((l_main, None));
                 (prod, preds[k_acc], k_acc)
             };
 
@@ -515,7 +475,7 @@ EXAMPLES:
                     if 1 + k_acc < 8 {
                         graph.reject8_restore(&gpu, 1 + k_acc)?;
                     }
-                } else if k_acc < d_len {
+                } else {
                     pf.restore_accepted(&graph, &gpu, 1 + k_acc, 1 + d_len)?;
                 }
             } else {

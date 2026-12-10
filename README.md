@@ -80,7 +80,7 @@ Every `v*` git tag builds, verifies, and publishes both platform release archive
 
 ```bash
 # Tagging a new release (bumps Cargo.toml [workspace.package] version first)
-git tag v0.4.1 && git push origin v0.4.1
+git tag v0.4.2 && git push origin v0.4.2
 ```
 
 ### Build from source
@@ -679,14 +679,16 @@ Measured live head-to-head on a 10-core Apple M4 (`MTLGPUFamilyApple9`, `96.4 GB
 | `Qwen3.5-4B-IQ4_XS.gguf` (`pp512` / `tg`) | **`431.0 tok/s`** / **`37.35–39.02 tok/s`** | `406.9` / `35.73` | `368.9` / `35.50` | *(unsupported)* | `428.6` / `38.88` *(MLX-4bit)* |
 | `Qwen3.5-4B-UD-IQ3_XXS.gguf` (`pp512` / `tg`) | **`418.5 tok/s`** / **`41.15–43.25 tok/s`** | `408.4` / `38.06` | `357.5` / `37.66` | *(unsupported)* | `430.5` / `47.41` *(MLX-3bit)* |
 
-### Lossless Speculative Decoding (`--lookup` & Native Metal 4 `DFlash + Weaver` Block Diffusion)
+### Lossless Speculative Decoding & Live HTTP Serving (`--lookup`, `DFlash + Weaver`, `BurstEdit` & `/v1/systemone`)
 
-| Workload (`Qwen3.5-4B-IQ4_XS.gguf`) | `lunatic-local` (Metal 4) | `llama.cpp` (`llama-lookup` / `llama-cli -md`) | `uzu 0.7.7` *(mirai-m:4)* |
+| Workload (`Qwen3.5-4B-IQ4_XS.gguf`) | `lunatic-local` (Metal 4) | `llama.cpp` (`llama-cli` / `llama-server -md`) | `mlx-lm` / `uzu 0.7.7` |
 |---|---|---|---|
-| **Code Refactor (`--lookup`, 96 tok)** | **`114.3–142.8 tok/s`** *(up to `209.0 tok/s` burst)* | `99.1–103.5 tok/s` | — |
-| **Open-Ended Math Derivation (`--dflash`, 256 tok)** | **`119.3 tok/s`** *(`7.76 tok/step`, `Q4_K_M`: `104.6 tok/s`)* | `67.1–67.8 tok/s` *(+76%)* | `108.8–113.1 tok/s` |
-| **Open-Ended Python Code (`--dflash`, 256 / 512 tok)** | **`95.2 tok/s`** *(`Q4_K_M` 512t: `98.9 tok/s`, Weaver 2-branch)* | `67.1 tok/s` *(+42%)* | — |
-| **Reasoning (`<think>`, `--dflash`, 128 / 256 tok)** | **`94.9 tok/s`** / **`59.6 tok/s`** *(Weaver 2-branch)* | `67.8 tok/s` / `55.2 tok/s` | — |
+| **CLI Math Derivation (`--dflash`, 256 tok)** | **`117.9–120.2 tok/s`** *(`7.76 tok/step`, `ReplaySSM` + FP16 GDN)* | `67.1–67.8 tok/s` *(+77%)* | `uzu`: `108.8–113.1 tok/s` |
+| **CLI Code Refactor (`--lookup`, 96 tok)** | **`114.3–142.8 tok/s`** *(up to `209.0 tok/s` burst)* | `99.1–103.5 tok/s` | — |
+| **HTTP `serve` Greedy Math (`T = 0`, 192 / 256 tok e2e)** | **`95.5` / `109.5 tok/s`** *(auto-discovers sibling `dflash.gguf`)* | `61.1 tok/s` *(+56–79%)* | `mlx_lm.server`: `30.0 tok/s` |
+| **HTTP `serve` Sampled Code (`T = 0.7`, 192 / 256 tok e2e)** | **`54.5` / `71.4 tok/s`** *(exact Leviathan rejection spec)* | `55.1 tok/s` | `mlx_lm.server`: `29.5 tok/s` |
+| **HTTP `serve` Code Edit / JSON `write_file` (`BurstEdit`)** | **`101.1–115.0 tok/s`** *(`108.9 tok/s` even w/ `--no-draft`!)* | `61.1 tok/s` *(+66–88%)* | `mlx_lm.server`: `32.9 tok/s` |
+| **HTTP `POST /v1/systemone` (3-Question Enterprise Ticket)** | **`1.50 s` cold -> `5.6–7.0 ms` warm** *(`HybridPrefixCache`)* | *(unsupported)* | *(unsupported)* |
 
 ## Development & Testing
 

@@ -1,6 +1,7 @@
 //! Model graphs, hyperparameters, CPU reference oracles, and Vulkan decode
 //! engines for `lunatic-local` (`qwen35`, `inkling2_loop`, and `dflash`/DSpark).
 pub mod blocks;
+pub mod burst_draft;
 pub mod config;
 pub mod cpu;
 pub mod cpu_lane;
@@ -23,6 +24,8 @@ pub mod inkling_gpu;
 pub mod qwen35;
 #[cfg(feature = "vulkan")]
 pub mod qwen35_gpu;
+#[cfg(feature = "vulkan")]
+pub mod qwen35_metal;
 #[cfg(feature = "vulkan")]
 mod qwen35_prefill;
 pub mod qwen4;

@@ -179,8 +179,15 @@ pub struct VisionImage {
 pub const IMAGE_SENTINEL: &str = "\u{E000}LUNATIC_IMG\u{E001}";
 
 #[cfg(feature = "vulkan")]
+pub enum VisionSlot {
+    Loaded(model::vision::VisionEncoder),
+    Lazy(std::path::PathBuf),
+}
+
+#[cfg(feature = "vulkan")]
 pub enum ModelGraph {
     Qwen(model::Config, model::gpu::GpuDecode),
+    Qwen35Metal(Box<model::qwen35_metal::Qwen35MetalEngine>),
     Qwen35(model::qwen35_gpu::Qwen35Gpu, usize),
     Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
     Flint(model::flint_gpu::FlintGpu),
@@ -194,10 +201,45 @@ pub enum Backend {
         sc: sidecar::Sidecar,
         gpu: vk::Gpu,
         graph: ModelGraph,
-        vision: Option<model::vision::VisionEncoder>,
+        vision: Option<Mutex<VisionSlot>>,
     },
     #[cfg(feature = "cuda")]
     Cuda(CudaGraph),
+}
+
+/// Auto-discover a sibling `dflash` speculative drafter GGUF next to `model` (e.g. `qwen35-4b-dflash-Q4_K_M.gguf`).
+#[cfg(feature = "vulkan")]
+fn discover_dflash(model: &Path) -> Option<std::path::PathBuf> {
+    let dir = model.parent()?;
+    let stem = model.file_stem()?.to_str()?;
+    let mut base = stem;
+    for marker in ["-00001-of-", "-UD-", "-IQ", "-Q2_", "-Q3_", "-Q4_", "-Q5_", "-Q6_", "-Q8_", "-BF16", "-F16", "-NVFP4"] {
+        if let Some(idx) = base.find(marker) {
+            base = &base[..idx];
+        }
+    }
+    let norm = base.to_ascii_lowercase().replace('.', "");
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<std::path::PathBuf> = None;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("gguf") {
+            continue;
+        }
+        let Some(fname) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        let fl = fname.to_ascii_lowercase();
+        if !fl.contains("dflash") {
+            continue;
+        }
+        let fn_norm = fl.replace('.', "");
+        if fn_norm.contains(&norm) {
+            return Some(p);
+        }
+        if best.is_none() {
+            best = Some(p);
+        }
+    }
+    best
 }
 
 /// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`).
@@ -578,6 +620,22 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Flint(fl), stops)
+            } else if cfg!(target_os = "macos") && arch == "qwen35" {
+                let enable_spec = n_draft > 0;
+                let auto_df = if draft_path.is_none() && enable_spec {
+                    discover_dflash(model)
+                } else {
+                    None
+                };
+                let eff_df = draft_path.or(auto_df.as_deref());
+                let qm = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, eff_df, enable_spec)?;
+                let mut stops = Vec::new();
+                if let Ok(v) = tok.encode("<|im_end|>") {
+                    if v.len() == 1 {
+                        stops.push(v[0]);
+                    }
+                }
+                (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
             } else if arch == "qwen35moe" || (arch == "qwen35" && gpu.coopmat.supported && gpu.coopmat.f16_m == 8) {
                 let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
                 // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode
@@ -614,43 +672,83 @@ impl Engine {
             let vision = if let Some(ref mp) = resolved_mmproj {
                 let expected_proj_dim = match &graph {
                     ModelGraph::Qwen(cfg, _) => cfg.n_embd,
+                    ModelGraph::Qwen35Metal(qm) => qm.cfg.n_embd,
                     ModelGraph::Qwen35(q35, _) => q35.cfg.n_embd,
                     ModelGraph::Qwen4(q4, _) => q4.cfg.n_embd,
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
                     ModelGraph::Flint(_) => 0,
                 };
-                match model::vision::VisionEncoder::open(mp, &gpu) {
-                    Ok(v) if expected_proj_dim == 0 || v.cfg.proj_dim == expected_proj_dim as usize => {
-                        eprintln!(
-                            "lunatic-local: loaded vision encoder {} ({:?}, {}L, proj_dim={})",
-                            mp.display(),
-                            v.cfg.arch,
-                            v.cfg.n_layer,
-                            v.cfg.proj_dim
-                        );
-                        Some(v)
+                if cfg!(target_os = "macos") {
+                    // Lazy UMA vision residency: validate header & `proj_dim` now (<1 ms, 0 MB GPU wired memory),
+                    // materialize `VisionEncoder` GPU buffers only when the first image request arrives!
+                    match gguf::Gguf::open(mp).and_then(|vg| model::vision::VisionConfig::from_gguf(&vg)) {
+                        Ok(vcfg) if expected_proj_dim == 0 || vcfg.proj_dim == expected_proj_dim as usize => {
+                            eprintln!(
+                                "lunatic-local: registered lazy vision encoder {} ({:?}, {}L, proj_dim={}, 0 MB UMA until first image)",
+                                mp.display(),
+                                vcfg.arch,
+                                vcfg.n_layer,
+                                vcfg.proj_dim
+                            );
+                            Some(Mutex::new(VisionSlot::Lazy(mp.clone())))
+                        }
+                        Ok(vcfg) => {
+                            if mmproj_path.is_some() {
+                                bail!(
+                                    "mmproj {} proj_dim={} does not match model n_embd={expected_proj_dim}",
+                                    mp.display(),
+                                    vcfg.proj_dim
+                                );
+                            }
+                            eprintln!(
+                                "lunatic-local: ignoring sibling {} (proj_dim={} != model n_embd={expected_proj_dim})",
+                                mp.display(),
+                                vcfg.proj_dim
+                            );
+                            None
+                        }
+                        Err(e) => {
+                            if mmproj_path.is_some() {
+                                return Err(e);
+                            }
+                            eprintln!("lunatic-local: skipping auto-discovered {}: {e:#}", mp.display());
+                            None
+                        }
                     }
-                    Ok(v) => {
-                        if mmproj_path.is_some() {
-                            bail!(
-                                "mmproj {} proj_dim={} does not match model n_embd={expected_proj_dim}",
+                } else {
+                    match model::vision::VisionEncoder::open(mp, &gpu) {
+                        Ok(v) if expected_proj_dim == 0 || v.cfg.proj_dim == expected_proj_dim as usize => {
+                            eprintln!(
+                                "lunatic-local: loaded vision encoder {} ({:?}, {}L, proj_dim={})",
+                                mp.display(),
+                                v.cfg.arch,
+                                v.cfg.n_layer,
+                                v.cfg.proj_dim
+                            );
+                            Some(Mutex::new(VisionSlot::Loaded(v)))
+                        }
+                        Ok(v) => {
+                            if mmproj_path.is_some() {
+                                bail!(
+                                    "mmproj {} proj_dim={} does not match model n_embd={expected_proj_dim}",
+                                    mp.display(),
+                                    v.cfg.proj_dim
+                                );
+                            }
+                            eprintln!(
+                                "lunatic-local: ignoring sibling {} (proj_dim={} != model n_embd={expected_proj_dim})",
                                 mp.display(),
                                 v.cfg.proj_dim
                             );
+                            None
                         }
-                        eprintln!(
-                            "lunatic-local: ignoring sibling {} (proj_dim={} != model n_embd={expected_proj_dim})",
-                            mp.display(),
-                            v.cfg.proj_dim
-                        );
-                        None
-                    }
-                    Err(e) => {
-                        if mmproj_path.is_some() {
-                            return Err(e);
+                        Err(e) => {
+                            if mmproj_path.is_some() {
+                                return Err(e);
+                            }
+                            eprintln!("lunatic-local: skipping auto-discovered {}: {e:#}", mp.display());
+                            None
                         }
-                        eprintln!("lunatic-local: skipping auto-discovered {}: {e:#}", mp.display());
-                        None
                     }
                 }
             } else {
@@ -677,7 +775,21 @@ impl Engine {
     pub fn backend_summary(&self) -> String {
         match &self.backend {
             #[cfg(feature = "vulkan")]
-            Backend::Vulkan { .. } => "vulkan".into(),
+            Backend::Vulkan { gpu, graph, .. } => {
+                #[cfg(target_os = "macos")]
+                {
+                    let rt = if gpu.has_metal4() { "metal4" } else { "metal3" };
+                    if let ModelGraph::Qwen35Metal(qm) = graph {
+                        return format!("{rt} ({})", qm.mode_summary());
+                    }
+                    return rt.into();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (gpu, graph);
+                    "vulkan".into()
+                }
+            }
             #[cfg(feature = "cuda")]
             Backend::Cuda(r) => r.backend_summary(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
@@ -690,6 +802,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
+                ModelGraph::Qwen35Metal(qm) => qm.has_dflash(),
                 ModelGraph::Qwen35(q35, nd) => q35.has_mtp && *nd > 0,
                 ModelGraph::Qwen4(q4, nd) => q4.has_mtp && *nd > 0,
                 ModelGraph::Flint(_) => false,
@@ -768,12 +881,23 @@ impl Engine {
         }
     }
 
-    /// Encode raw PNG/JPEG/WebP image bytes through the loaded Vulkan `mmproj` ViT encoder.
+    /// Encode raw PNG/JPEG/WebP image bytes through the loaded Vulkan/Metal `mmproj` ViT encoder.
     pub fn encode_image_bytes(&self, bytes: &[u8]) -> Result<VisionImage> {
         let _ = bytes;
         #[cfg(feature = "vulkan")]
-        if let Backend::Vulkan { gpu, vision: Some(v), .. } = &self.backend {
-            return v.encode_image_bytes(gpu, bytes);
+        if let Backend::Vulkan { gpu, vision: Some(slot_mu), .. } = &self.backend {
+            let mut guard = slot_mu.lock().unwrap();
+            if let VisionSlot::Lazy(path) = &*guard {
+                let enc = model::vision::VisionEncoder::open(path, gpu)?;
+                eprintln!(
+                    "lunatic-local: materialized lazy vision encoder {} on first image request",
+                    path.display()
+                );
+                *guard = VisionSlot::Loaded(enc);
+            }
+            if let VisionSlot::Loaded(v) = &*guard {
+                return v.encode_image_bytes(gpu, bytes);
+            }
         }
         anyhow::bail!("no vision encoder (mmproj) loaded")
     }
@@ -853,6 +977,7 @@ impl Engine {
                 }
                 return match graph {
                     ModelGraph::Qwen(_, qg) => qg.eval_logits_mm(gpu, g, &segs),
+                    ModelGraph::Qwen35Metal(qm) => qm.dec.eval_logits_mm(gpu, g, &segs),
                     ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                     ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                     ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
@@ -896,6 +1021,7 @@ impl Engine {
                 }
                 return match graph {
                     ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
+                    ModelGraph::Qwen35Metal(qm) => qm.dec.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|_| 0),
@@ -914,7 +1040,8 @@ impl Engine {
         #[allow(unreachable_code)]
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
-            Backend::Vulkan { gpu, graph, .. } => match graph {
+            Backend::Vulkan { g, gpu, graph, .. } => match graph {
+                ModelGraph::Qwen35Metal(qm) => qm.prime_prefix(gpu, g, prefix),
                 ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
@@ -935,6 +1062,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
                 ModelGraph::Qwen(_, qg) => qg.eval_logits(gpu, g, ids),
+                ModelGraph::Qwen35Metal(qm) => qm.eval_logits(gpu, g, ids),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits(gpu, ids),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
@@ -968,7 +1096,7 @@ impl Engine {
         } else if self.is_flint() {
             Self::render_chat_flint(system, messages)
         } else {
-            Self::render_chat(system, messages)
+            Self::render_chat_effort(system, messages, reasoning_effort)
         }
     }
 
@@ -980,7 +1108,23 @@ impl Engine {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
+        self.chat_tokens_with_opts(ids, max_new, sample, None, &[], sink)
+            .map(|(n, _)| n)
+    }
+
+    /// Generate up to `max_new` tokens, returning `(generated_count, cached_prefix_tokens)`.
+    pub fn chat_tokens_with_opts(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(usize, usize)> {
+        let _ = (prediction_tokens, shadow_views);
         let mut count = 0usize;
+        let mut cached = 0usize;
         let mut s = |t: u32| -> bool {
             count += 1;
             sink(t)
@@ -997,10 +1141,24 @@ impl Engine {
                             qg.reset_draft_kv(gpu)?;
                             let _ = qg.mtp_generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
                         }
+                        ModelGraph::Qwen35Metal(qm) => {
+                            let (_, c_tok) = qm.generate_stream(
+                                gpu,
+                                g,
+                                ids,
+                                max_new,
+                                sample,
+                                prediction_tokens,
+                                shadow_views,
+                                &mut s,
+                            )?;
+                            cached = c_tok;
+                        }
                         ModelGraph::Qwen35(q35, nd) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                             let use_mtp = greedy && q35.has_mtp && *nd > 0;
                             let prefix = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                            cached = prefix;
                             let suffix = &ids[prefix..];
                             if use_mtp {
                                 let _ = q35.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
@@ -1012,6 +1170,7 @@ impl Engine {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                             let use_mtp = greedy && q4.has_mtp && *nd > 0;
                             let prefix = q4.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                            cached = prefix;
                             let suffix = &ids[prefix..];
                             if use_mtp {
                                 let _ = q4.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
@@ -1021,6 +1180,7 @@ impl Engine {
                         }
                         ModelGraph::Flint(fl) => {
                             let prefix = fl.restore_prefix_or_reset(gpu, ids)?;
+                            cached = prefix;
                             let suffix = &ids[prefix..];
                             let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
@@ -1056,11 +1216,19 @@ impl Engine {
                 #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
                 _ => unreachable!(),
             }
-            Ok(count)
+            Ok((count, cached))
         }
     }
 
     pub fn render_chat(system: Option<&str>, messages: &[(String, String)]) -> String {
+        Self::render_chat_effort(system, messages, None)
+    }
+
+    pub fn render_chat_effort(
+        system: Option<&str>,
+        messages: &[(String, String)],
+        reasoning_effort: Option<&str>,
+    ) -> String {
         let mut s = String::new();
         if let Some(sys) = system {
             s.push_str("<|im_start|>system\n");
@@ -1075,6 +1243,12 @@ impl Engine {
             s.push_str("<|im_end|>\n");
         }
         s.push_str("<|im_start|>assistant\n");
+        if matches!(
+            reasoning_effort.map(str::trim),
+            Some("none") | Some("off") | Some("0") | Some("0.0")
+        ) {
+            s.push_str("<think>\n</think>\n\n");
+        }
         s
     }
 
@@ -1195,6 +1369,9 @@ pub struct QueuedGenReq {
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
     pub mm: Option<(String, Vec<Vec<u8>>)>,
+    pub prediction_tokens: Option<Vec<u32>>,
+    pub shadow_views: Vec<Vec<u32>>,
+    pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub max_new: usize,
     pub sample: Option<(SampleCfg, u64)>,
     pub stops: Vec<u32>,
@@ -1295,12 +1472,23 @@ pub fn drain_generation_queue(
                 }
                 continue;
             }
-            let _ = eng.chat_tokens(&item.ids, item.max_new, sample_ref, &mut |t| {
-                if stops.contains(&t) {
-                    return false;
+            if let Ok((_, cached)) = eng.chat_tokens_with_opts(
+                &item.ids,
+                item.max_new,
+                sample_ref,
+                item.prediction_tokens.as_deref(),
+                &item.shadow_views,
+                &mut |t| {
+                    if stops.contains(&t) {
+                        return false;
+                    }
+                    tx.send(t).is_ok()
+                },
+            ) {
+                if let Some(ref c_out) = item.cached_out {
+                    c_out.store(cached, std::sync::atomic::Ordering::Release);
                 }
-                tx.send(t).is_ok()
-            });
+            }
             continue;
         }
 

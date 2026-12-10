@@ -101,6 +101,138 @@ pub fn argmax(logits: &[f32]) -> u32 {
     best
 }
 
+pub fn argmax_f16(logits_f16: &[u16]) -> u32 {
+    let mut best = 0u32;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, &bits) in logits_f16.iter().enumerate() {
+        let v = half::f16::from_bits(bits).to_f32();
+        if v > bv {
+            bv = v;
+            best = i as u32;
+        }
+    }
+    best
+}
+
+fn nucleus_from_f16(logits_f16: &[u16], cfg: &SampleCfg) -> (Vec<(f32, u32)>, Vec<f32>, f32) {
+    let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K).max(1);
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
+    let mut floor = f32::NEG_INFINITY;
+    for (i, &bits) in logits_f16.iter().enumerate() {
+        let v = half::f16::from_bits(bits).to_f32();
+        if top.len() < k {
+            top.push((v, i as u32));
+            if top.len() == k {
+                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                floor = top[k - 1].0;
+            }
+        } else if v > floor {
+            top[k - 1] = (v, i as u32);
+            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            floor = top[k - 1].0;
+        }
+    }
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let max = top[0].0;
+    let inv_t = 1.0 / cfg.temp.max(1e-6);
+    let mut probs: Vec<f32> = top.iter().map(|&(v, _)| ((v - max) * inv_t).exp()).collect();
+    let mut n = probs.len();
+    let mut sum: f32 = probs.iter().sum();
+    if cfg.top_p < 1.0 && sum > 0.0 {
+        let mut cum = 0.0f32;
+        let mut keep = n;
+        for (j, &p_) in probs.iter().enumerate() {
+            cum += p_ / sum;
+            if cum >= cfg.top_p {
+                keep = j + 1;
+                break;
+            }
+        }
+        n = keep.min(n).max(1);
+        top.truncate(n);
+        probs.truncate(n);
+        sum = probs.iter().sum();
+    }
+    (top, probs, sum)
+}
+
+/// Sample one token directly from unified-memory FP16 logits (`[vocab] u16`).
+pub fn sample_f16(logits_f16: &[u16], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
+    if cfg.temp <= 0.0 {
+        return argmax_f16(logits_f16);
+    }
+    let (top, probs, sum) = nucleus_from_f16(logits_f16, cfg);
+    if sum <= 0.0 {
+        return top[0].1;
+    }
+    let r = rng.next_f64() as f32 * sum;
+    let mut acc = 0.0f32;
+    for (j, &p_) in probs.iter().enumerate() {
+        acc += p_;
+        if r <= acc {
+            return top[j].1;
+        }
+    }
+    top[top.len() - 1].1
+}
+
+/// Exact Leviathan/Chen speculative rejection sampling for a deterministic point-mass draft (`q(draft_tok) = 1`):
+/// - Accepts `draft_tok` with probability `p(draft_tok)`.
+/// - On rejection, draws the replacement token from `norm(max(p - q, 0))` = `p` restricted to `x != draft_tok`.
+/// Returns `(accepted, emitted_token)` whose marginal distribution is algebraically identical to `sample_f16`.
+pub fn accept_or_resample_f16(
+    logits_f16: &[u16],
+    draft_tok: u32,
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+) -> (bool, u32) {
+    if cfg.temp <= 0.0 {
+        let win = argmax_f16(logits_f16);
+        return (win == draft_tok, win);
+    }
+    let (top, probs, sum) = nucleus_from_f16(logits_f16, cfg);
+    if sum <= 0.0 {
+        let win = top[0].1;
+        return (win == draft_tok, win);
+    }
+    let mut draft_idx = None;
+    for (j, &(_, tid)) in top.iter().enumerate() {
+        if tid == draft_tok {
+            draft_idx = Some(j);
+            break;
+        }
+    }
+    let p_draft = draft_idx.map(|j| probs[j] / sum).unwrap_or(0.0);
+    let u = rng.next_f64() as f32;
+    if u < p_draft {
+        return (true, draft_tok);
+    }
+    // Residual distribution `max(p - q, 0)` zeroes out `draft_tok` and renormalizes remaining nucleus mass.
+    let mut rem_sum = 0.0f32;
+    for (j, &w) in probs.iter().enumerate() {
+        if Some(j) != draft_idx {
+            rem_sum += w;
+        }
+    }
+    if rem_sum <= 0.0 {
+        return (true, draft_tok);
+    }
+    let r = rng.next_f64() as f32 * rem_sum;
+    let mut acc = 0.0f32;
+    let mut last_valid = top[0].1;
+    for (j, &w) in probs.iter().enumerate() {
+        if Some(j) == draft_idx {
+            continue;
+        }
+        last_valid = top[j].1;
+        acc += w;
+        if r <= acc {
+            return (false, top[j].1);
+        }
+    }
+    (false, last_valid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +305,35 @@ mod tests {
         let mut b = Rng::new(123);
         for _ in 0..10 {
             assert_eq!(sample(&l, &cfg, &mut a), sample(&l, &cfg, &mut b));
+        }
+    }
+
+    #[test]
+    fn exact_speculative_rejection_sampling_matches_target_distribution() {
+        let raw = [2.4f32, 1.9, 1.3, 0.8, 0.1, -0.7, -2.0, -4.0];
+        let f16_row: Vec<u16> = raw.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+        let cfg = SampleCfg { temp: 0.85, top_k: 6, top_p: 0.92 };
+        let trials = 40_000usize;
+
+        let mut base_counts = [0usize; 8];
+        let mut rng_base = Rng::new(0xA5A5_1234);
+        for _ in 0..trials {
+            base_counts[sample_f16(&f16_row, &cfg, &mut rng_base) as usize] += 1;
+        }
+
+        // Test drafting the top token (0), a mid-probability token (2), and an out-of-nucleus token (7):
+        for draft in [0u32, 2, 7] {
+            let mut spec_counts = [0usize; 8];
+            let mut rng_spec = Rng::new(0x5A5A_9876 ^ (draft as u64));
+            for _ in 0..trials {
+                let (_, tok) = accept_or_resample_f16(&f16_row, draft, &cfg, &mut rng_spec);
+                spec_counts[tok as usize] += 1;
+            }
+            let tvd: f64 = (0..8)
+                .map(|i| (base_counts[i] as f64 - spec_counts[i] as f64).abs() / trials as f64)
+                .sum::<f64>()
+                * 0.5;
+            assert!(tvd < 0.015, "draft={draft} empirical TVD {tvd:.4} too large ({base_counts:?} vs {spec_counts:?})");
         }
     }
 }

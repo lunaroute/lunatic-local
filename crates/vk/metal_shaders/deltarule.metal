@@ -36,18 +36,21 @@ kernel void main0(
     uint n_v_heads  = num_wg.x;
     bool split4     = (pc.s_v & 0x80000000u) != 0u;
     bool qkv_f16    = (pc.s_v & 0x40000000u) != 0u;
+    bool st_f16     = (pc.s_v & 0x20000000u) != 0u;
     uint row_chunk  = 0u;
     if (split4) {
         row_chunk = wg_id.x & 3u;
         h         = wg_id.x >> 2u;
         n_v_heads = num_wg.x >> 2u;
     }
-    uint s          = pc.s_v & 0x3FFFFFFFu;
+    uint s          = pc.s_v & 0x1FFFFFFFu;
     bool fuse_l2    = (pc.n_k_heads & 0x80000000u) != 0u;
     bool batch_mode = (pc.n_k_heads & 0x40000000u) != 0u;
-    bool save_snap  = (pc.v_base    & 0x80000000u) != 0u;
-    bool from_snap  = (pc.v_base    & 0x40000000u) != 0u;
-    uint v_base     = pc.v_base     & 0x3FFFFFFFu;
+    bool save_snap   = (pc.v_base    & 0x80000000u) != 0u;
+    bool from_snap   = (pc.v_base    & 0x40000000u) != 0u;
+    bool read_only   = (pc.v_base    & 0x20000000u) != 0u;
+    bool commit_only = (pc.v_base    & 0x10000000u) != 0u;
+    uint v_base      = pc.v_base     & 0x0FFFFFFFu;
     float l2_eps    = as_type<float>(pc.q_base);
     uint n_k_heads  = pc.n_k_heads  & 0xFFFFu;
     uint khead      = h % n_k_heads;
@@ -67,8 +70,10 @@ kernel void main0(
         uint j0          = split4 ? (row_chunk * 32u + sg_id * 8u) : (sg_id * 32u);
         float scale      = rsqrt(128.0f);
 
-        device float4* st4   = reinterpret_cast<device float4*>(st + base);
-        device float4* snap4 = (save_snap || from_snap) ? reinterpret_cast<device float4*>(snap + base) : nullptr;
+        device float4* st4    = reinterpret_cast<device float4*>(st + base);
+        device half4*  st4_h  = reinterpret_cast<device half4*>(reinterpret_cast<device half*>(st) + base);
+        device float4* snap4  = (save_snap || from_snap) ? reinterpret_cast<device float4*>(snap + base) : nullptr;
+        device half4*  snap4_h = (save_snap || from_snap) ? reinterpret_cast<device half4*>(reinterpret_cast<device half*>(snap) + base) : nullptr;
         device const half* qh = reinterpret_cast<device const half*>(q);
         device const half* kh = reinterpret_cast<device const half*>(k);
         device const half* vh = reinterpret_cast<device const half*>(v);
@@ -83,23 +88,31 @@ kernel void main0(
         for (uint m = sg_id; m < n_tok; m += 4u) {
             uint c_off  = (c_blk + m) * cd;
             uint gb_off = (c_blk + m) * (2u * n_v_heads);
-            float4 qv, kv;
+            float4 qv = float4(0.0f), kv;
             if (qkv_f16) {
-                uint2 qu = reinterpret_cast<device const uint2*>(qh + c_off + khead * 128u)[lane];
+                if (!commit_only && !from_snap) {
+                    uint2 qu = reinterpret_cast<device const uint2*>(qh + c_off + khead * 128u)[lane];
+                    half2 q0 = as_type<half2>(qu.x), q1 = as_type<half2>(qu.y);
+                    qv = float4(float(q0.x), float(q0.y), float(q1.x), float(q1.y));
+                }
                 uint2 ku = reinterpret_cast<device const uint2*>(kh + c_off + pc.k_base + khead * 128u)[lane];
-                half2 q0 = as_type<half2>(qu.x), q1 = as_type<half2>(qu.y);
                 half2 k0 = as_type<half2>(ku.x), k1 = as_type<half2>(ku.y);
-                qv = float4(float(q0.x), float(q0.y), float(q1.x), float(q1.y));
                 kv = float4(float(k0.x), float(k0.y), float(k1.x), float(k1.y));
             } else {
-                qv = reinterpret_cast<device const float4*>(q + c_off + khead * 128u)[lane];
+                if (!commit_only && !from_snap) {
+                    qv = reinterpret_cast<device const float4*>(q + c_off + khead * 128u)[lane];
+                }
                 kv = reinterpret_cast<device const float4*>(k + c_off + pc.k_base + khead * 128u)[lane];
             }
             if (fuse_l2) {
-                qv *= rsqrt(simd_sum(dot(qv, qv)) + l2_eps);
+                if (!commit_only && !from_snap) {
+                    qv *= rsqrt(simd_sum(dot(qv, qv)) + l2_eps);
+                }
                 kv *= rsqrt(simd_sum(dot(kv, kv)) + l2_eps);
             }
-            sh_q[m][lane] = half4(qv);
+            if (!commit_only && !from_snap) {
+                sh_q[m][lane] = half4(qv);
+            }
             sh_k[m][lane] = half4(kv);
             if (split4) {
                 uint v_idx = c_off + v_base + h * 128u + row_chunk * 32u + lane;
@@ -118,17 +131,34 @@ kernel void main0(
             uint off2 = (j0 + r + 2u) * 32u + lane;
             uint off3 = (j0 + r + 3u) * 32u + lane;
 
-            float4 s0 = from_snap ? snap4[off0] : st4[off0];
-            float4 s1 = from_snap ? snap4[off1] : st4[off1];
-            float4 s2 = from_snap ? snap4[off2] : st4[off2];
-            float4 s3 = from_snap ? snap4[off3] : st4[off3];
+            float4 s0, s1, s2, s3;
+            if (st_f16) {
+                s0 = from_snap ? float4(snap4_h[off0]) : float4(st4_h[off0]);
+                s1 = from_snap ? float4(snap4_h[off1]) : float4(st4_h[off1]);
+                s2 = from_snap ? float4(snap4_h[off2]) : float4(st4_h[off2]);
+                s3 = from_snap ? float4(snap4_h[off3]) : float4(st4_h[off3]);
+            } else {
+                s0 = from_snap ? snap4[off0] : st4[off0];
+                s1 = from_snap ? snap4[off1] : st4[off1];
+                s2 = from_snap ? snap4[off2] : st4[off2];
+                s3 = from_snap ? snap4[off3] : st4[off3];
+            }
 
             if (save_snap) {
-                snap4[off0] = s0;
-                snap4[off1] = s1;
-                snap4[off2] = s2;
-                snap4[off3] = s3;
+                if (st_f16) {
+                    snap4_h[off0] = half4(s0);
+                    snap4_h[off1] = half4(s1);
+                    snap4_h[off2] = half4(s2);
+                    snap4_h[off3] = half4(s3);
+                } else {
+                    snap4[off0] = s0;
+                    snap4[off1] = s1;
+                    snap4[off2] = s2;
+                    snap4[off3] = s3;
+                }
             }
+
+            float4 b0 = float4(0.0f), b1 = float4(0.0f), b2 = float4(0.0f), b3 = float4(0.0f);
 
             for (uint m = 0u; m < l_main; ++m) {
                 float decay = sh_dec[m];
@@ -161,7 +191,7 @@ kernel void main0(
                 s2 = fma(kv, (v2 - dk2) * beta, s2);
                 s3 = fma(kv, (v3 - dk3) * beta, s3);
 
-                if (!from_snap) {
+                if (!from_snap && !commit_only) {
                     float4 qv = float4(sh_q[m][lane]);
                     float dq0 = simd_sum(dot(s0, qv)) * scale;
                     float dq1 = simd_sum(dot(s1, qv)) * scale;
@@ -177,14 +207,19 @@ kernel void main0(
                     }
                 }
                 if (l_main < n_tok && m == parent_b) {
-                    st4[off0] = s0; st4[off1] = s1; st4[off2] = s2; st4[off3] = s3;
+                    // Zero-DRAM in-register Weaver fork!
+                    b0 = s0; b1 = s1; b2 = s2; b3 = s3;
                 }
             }
 
             if (l_main < n_tok) {
-                // Swap `st4` (temporarily holding `state[parent_b]`) with trunk's final `s0..s3`, then run alt-branch `l_main .. n_tok`!
-                float4 b0 = st4[off0], b1 = st4[off1], b2 = st4[off2], b3 = st4[off3];
-                st4[off0] = s0; st4[off1] = s1; st4[off2] = s2; st4[off3] = s3;
+                if (!read_only) {
+                    if (st_f16) {
+                        st4_h[off0] = half4(s0); st4_h[off1] = half4(s1); st4_h[off2] = half4(s2); st4_h[off3] = half4(s3);
+                    } else {
+                        st4[off0] = s0; st4[off1] = s1; st4[off2] = s2; st4[off3] = s3;
+                    }
+                }
                 s0 = b0; s1 = b1; s2 = b2; s3 = b3;
                 for (uint m = l_main; m < n_tok; ++m) {
                     float decay = sh_dec[m];
@@ -218,11 +253,18 @@ kernel void main0(
                         out[m * inner + h * 128u + j0 + lane] = o_own;
                     }
                 }
-            } else {
-                st4[off0] = s0;
-                st4[off1] = s1;
-                st4[off2] = s2;
-                st4[off3] = s3;
+            } else if (!read_only) {
+                if (st_f16) {
+                    st4_h[off0] = half4(s0);
+                    st4_h[off1] = half4(s1);
+                    st4_h[off2] = half4(s2);
+                    st4_h[off3] = half4(s3);
+                } else {
+                    st4[off0] = s0;
+                    st4[off1] = s1;
+                    st4[off2] = s2;
+                    st4[off3] = s3;
+                }
             }
         }
         return;
@@ -234,10 +276,12 @@ kernel void main0(
 
     if (s == 128u) {
         uint q_off = fuse_l2 ? 0u : pc.q_base;
-        device const float4* q4    = reinterpret_cast<device const float4*>(q + q_off + khead * 128u);
-        device const float4* k4    = reinterpret_cast<device const float4*>(k + pc.k_base + khead * 128u);
-        device float4*       st4   = reinterpret_cast<device float4*>(st + base);
-        device float4*       snap4 = save_snap ? reinterpret_cast<device float4*>(snap + base) : nullptr;
+        device const float4* q4     = reinterpret_cast<device const float4*>(q + q_off + khead * 128u);
+        device const float4* k4     = reinterpret_cast<device const float4*>(k + pc.k_base + khead * 128u);
+        device float4*       st4    = reinterpret_cast<device float4*>(st + base);
+        device half4*        st4_h  = reinterpret_cast<device half4*>(reinterpret_cast<device half*>(st) + base);
+        device float4*       snap4  = save_snap ? reinterpret_cast<device float4*>(snap + base) : nullptr;
+        device half4*        snap4_h = save_snap ? reinterpret_cast<device half4*>(reinterpret_cast<device half*>(snap) + base) : nullptr;
 
         float4 qv = q4[lane];
         float4 kv = k4[lane];
@@ -259,10 +303,10 @@ kernel void main0(
             uint off2 = (j0 + r + 2u) * 32u + lane;
             uint off3 = (j0 + r + 3u) * 32u + lane;
 
-            float4 s0 = st4[off0] * decay;
-            float4 s1 = st4[off1] * decay;
-            float4 s2 = st4[off2] * decay;
-            float4 s3 = st4[off3] * decay;
+            float4 s0 = (st_f16 ? float4(st4_h[off0]) : st4[off0]) * decay;
+            float4 s1 = (st_f16 ? float4(st4_h[off1]) : st4[off1]) * decay;
+            float4 s2 = (st_f16 ? float4(st4_h[off2]) : st4[off2]) * decay;
+            float4 s3 = (st_f16 ? float4(st4_h[off3]) : st4[off3]) * decay;
 
             float dk0 = simd_sum(dot(s0, kv));
             float dk1 = simd_sum(dot(s1, kv));
@@ -274,15 +318,29 @@ kernel void main0(
             s2 = fma(kv, (simd_shuffle(v_own, ushort(r + 2u)) - dk2) * beta, s2);
             s3 = fma(kv, (simd_shuffle(v_own, ushort(r + 3u)) - dk3) * beta, s3);
 
-            st4[off0] = s0;
-            st4[off1] = s1;
-            st4[off2] = s2;
-            st4[off3] = s3;
+            if (st_f16) {
+                st4_h[off0] = half4(s0);
+                st4_h[off1] = half4(s1);
+                st4_h[off2] = half4(s2);
+                st4_h[off3] = half4(s3);
+            } else {
+                st4[off0] = s0;
+                st4[off1] = s1;
+                st4[off2] = s2;
+                st4[off3] = s3;
+            }
             if (save_snap) {
-                snap4[off0] = s0;
-                snap4[off1] = s1;
-                snap4[off2] = s2;
-                snap4[off3] = s3;
+                if (st_f16) {
+                    snap4_h[off0] = half4(s0);
+                    snap4_h[off1] = half4(s1);
+                    snap4_h[off2] = half4(s2);
+                    snap4_h[off3] = half4(s3);
+                } else {
+                    snap4[off0] = s0;
+                    snap4[off1] = s1;
+                    snap4[off2] = s2;
+                    snap4[off3] = s3;
+                }
             }
 
             float dq0 = simd_sum(dot(s0, qv)) * scale;
