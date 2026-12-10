@@ -1327,7 +1327,7 @@ impl QscMoeExperts {
             n_experts: self.n_experts as i32,
             w13_fmt: self.w13_fmt,
             w2_fmt: self.w2_fmt,
-            act_kind,
+            act_kind: act_kind & !0x200,
             gate_cap,
             up_cap,
         };
@@ -1352,26 +1352,44 @@ impl QscMoeExperts {
             && (self.inter & 31) == 0
             && (self.hidden & 31) == 0
         {
+            let use_4l = self.w2_canonical == Canonical::Q4K
+                && self.inter > 0
+                && (self.inter & 255) == 0
+                && (act_kind & 0x100) != 0
+                && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0");
             let nb32_w2 = self.inter / 32;
-            let w2_rows_per_cta: u32 = if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
+            let w2_rows_per_cta: u32 = if use_4l { 64 } else if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
             let g13 = [top_k as u32, (self.inter as u32) / 16, 1];
             let g2 = [top_k as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
+            let k2_name = if use_4l { "qsc_moe_w2_q4k_m1_4l" } else { m1_k2.unwrap() };
             unsafe {
                 kernels.launch(m1_k13.unwrap(), &LaunchConfig::new(g13, [256, 1, 1], stream), &mut ma)?;
-                kernels.launch(m1_k2.unwrap(), &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;
+                kernels.launch(k2_name, &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;
             }
         } else if total_pairs <= 128 {
+            let use_o1 = (act_kind & 0x200) != 0 && std::env::var("LUNATIC_MOE_O1").ok().as_deref() != Some("0");
+            let use_ilp = use_o1 && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0");
+            let use_w13_16 = use_ilp && self.w13_canonical == Canonical::Iq4Xs && (self.inter & 15) == 0 && (self.hidden & 255) == 0;
+            let use_w2_4l = use_ilp && self.w2_canonical == Canonical::Q4K && self.inter > 0 && (self.inter & 255) == 0;
             let nb32_w2 = self.inter / 32;
-            let w2_rows_per_cta: u32 = if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
-            let g13 = [total_pairs as u32, (self.inter as u32).div_ceil(32), 1];
+            let w2_rows_per_cta: u32 = if use_w2_4l { 64 } else if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
+            let g13 = if use_w13_16 {
+                [total_pairs as u32, (self.inter as u32) / 16, 1]
+            } else {
+                [total_pairs as u32, (self.inter as u32).div_ceil(32), 1]
+            };
             let g2 = [total_pairs as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
             let k13 = match self.w13_canonical {
+                Canonical::Iq4Xs if use_w13_16 => "qsc_moe_w13_iq4xs_o1_16",
+                Canonical::Iq4Xs if use_o1 => "qsc_moe_w13_iq4xs_o1",
                 Canonical::Iq4Xs => "qsc_moe_w13_iq4xs_dp4a",
                 Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_dp4a",
                 Canonical::Q5K => "qsc_moe_w13_q5k_dp4a",
                 _ => "qsc_moe_w13_act_dp4a",
             };
             let k2 = match self.w2_canonical {
+                Canonical::Q4K if use_w2_4l => "qsc_moe_w2_q4k_o1_4l",
+                Canonical::Q4K if use_o1 => "qsc_moe_w2_q4k_o1",
                 Canonical::Q4K => "qsc_moe_w2_q4k_dp4a",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_dp4a",
                 Canonical::Q5K => "qsc_moe_w2_q5k_dp4a",

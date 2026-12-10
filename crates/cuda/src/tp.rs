@@ -501,6 +501,121 @@ impl TpRankEndpoints {
         };
         unsafe { kernels.launch("tp2_vocab_argmax_reduce", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut a) }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_vocab_sample(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        sync_idx: i32,
+        local_logits: u64,
+        packed_stage1: u64,
+        sample_cfg_ptr: u64,
+        out_tok: u64,
+        local_vocab: usize,
+        vocab_offset: usize,
+        unpadded_vocab: usize,
+    ) -> Result<()> {
+        let mut s1 = Tp2VocabRedArgs {
+            state: self.state_ptr,
+            local_logits,
+            draft_toks: 0,
+            remote_pkt_base: 0,
+            local_pkt_base: 0,
+            remote_flags: 0,
+            local_flags: 0,
+            out_toks: packed_stage1,
+            rows: 1,
+            local_vocab: local_vocab as i32,
+            vocab_offset: vocab_offset as i32,
+            unpadded_vocab: unpadded_vocab as i32,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            spec_margin: 0.0,
+            _pad: 0,
+        };
+        unsafe {
+            kernels.launch("tp2_sample_topk_stage1", &LaunchConfig::new([64, 1, 1], [256, 1, 1], stream), &mut s1)?;
+        }
+        let mut s2 = Tp2VocabRedArgs {
+            state: self.state_ptr,
+            local_logits: packed_stage1,
+            draft_toks: sample_cfg_ptr,
+            remote_pkt_base: self.remote_pkt_base,
+            local_pkt_base: self.local_pkt_base,
+            remote_flags: self.remote_flags,
+            local_flags: self.local_flags,
+            out_toks: out_tok,
+            rows: 1,
+            local_vocab: local_vocab as i32,
+            vocab_offset: vocab_offset as i32,
+            unpadded_vocab: unpadded_vocab as i32,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            spec_margin: 0.0,
+            _pad: 0,
+        };
+        unsafe { kernels.launch("tp2_sample_reduce", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut s2) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_vocab_sample_verify(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        sync_idx: i32,
+        local_logits: u64,
+        packed_stage1: u64,
+        verify_cfg_ptr: u64,
+        out_toks: u64,
+        rows: usize,
+        local_vocab: usize,
+        vocab_offset: usize,
+        unpadded_vocab: usize,
+    ) -> Result<()> {
+        let slot = (sync_idx as usize) & (TP2_RING_SLOTS - 1);
+        let slot_off = (slot * self.slot_stride_elems * 2) as u64;
+        let mut s1 = Tp2VocabRedArgs {
+            state: self.state_ptr,
+            local_logits,
+            draft_toks: 0,
+            remote_pkt_base: 0,
+            local_pkt_base: 0,
+            remote_flags: 0,
+            local_flags: 0,
+            out_toks: packed_stage1,
+            rows: rows as i32,
+            local_vocab: local_vocab as i32,
+            vocab_offset: vocab_offset as i32,
+            unpadded_vocab: unpadded_vocab as i32,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            spec_margin: 0.0,
+            _pad: 0,
+        };
+        unsafe {
+            kernels.launch("tp2_sample_topk_stage1", &LaunchConfig::new([64, rows as u32, 1], [256, 1, 1], stream), &mut s1)?;
+        }
+        let mut s2 = Tp2VocabRedArgs {
+            state: self.state_ptr,
+            local_logits: packed_stage1,
+            draft_toks: verify_cfg_ptr,
+            remote_pkt_base: self.remote_inbox_base + slot_off,
+            local_pkt_base: self.local_inbox_base + slot_off,
+            remote_flags: self.remote_flags,
+            local_flags: self.local_flags,
+            out_toks,
+            rows: rows as i32,
+            local_vocab: local_vocab as i32,
+            vocab_offset: vocab_offset as i32,
+            unpadded_vocab: unpadded_vocab as i32,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            spec_margin: 0.0,
+            _pad: 0,
+        };
+        unsafe { kernels.launch("tp2_sample_verify_reduce", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut s2) }
+    }
 }
 
 enum TransportStorage {
@@ -535,6 +650,12 @@ pub struct Tp2Comm {
     _storage: TransportStorage,
 }
 
+fn init_tp2_state(ctx: &Context) -> Result<DeviceBuffer> {
+    let st = DeviceBuffer::alloc(ctx, 512)?;
+    st.zero()?;
+    Ok(st)
+}
+
 impl Tp2Comm {
     fn build_host_mapped(
         ctx0: &Context,
@@ -547,10 +668,8 @@ impl Tp2Comm {
         let flag_bytes = TP2_RING_SLOTS * 128; // 128B cacheline per flag
         let pkt_bytes = TP2_RING_SLOTS * 64 * 16;
 
-        let st0 = DeviceBuffer::alloc(ctx0, 64)?;
-        st0.zero()?;
-        let st1 = DeviceBuffer::alloc(ctx1, 64)?;
-        st1.zero()?;
+        let st0 = init_tp2_state(ctx0)?;
+        let st1 = init_tp2_state(ctx1)?;
 
         let use_wc = std::env::var("LUNATIC_TP_NO_WC").ok().as_deref() != Some("1");
         let inbox0 = if use_wc {
@@ -648,10 +767,8 @@ impl Tp2Comm {
         let flag_bytes = TP2_RING_SLOTS * 128;
         let pkt_bytes = TP2_RING_SLOTS * 64 * 16;
 
-        let st0 = DeviceBuffer::alloc(ctx0, 64)?;
-        st0.zero()?;
-        let st1 = DeviceBuffer::alloc(ctx1, 64)?;
-        st1.zero()?;
+        let st0 = init_tp2_state(ctx0)?;
+        let st1 = init_tp2_state(ctx1)?;
 
         let inbox0 = DeviceBuffer::alloc(ctx0, inbox_bytes)?;
         inbox0.zero()?;

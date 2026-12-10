@@ -4,7 +4,7 @@
 
 use crate::flint::FlintCuda;
 use crate::qwen35::Qwen35Cuda;
-use crate::qwen4::{PleModePref, Qwen4Cuda};
+use crate::qwen4::{PleModePref, Qwen4Cuda, TpDraftSync};
 use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 use crate::runtime::{Context, Device, Sm};
 use crate::tp::{resolve_tp_devices, Tp2Comm, TpTransportMode};
@@ -219,11 +219,28 @@ enum Q4Rank1Cmd {
         max_new: usize,
         gate: Arc<TpSinkGate>,
     },
+    GenerateSampledGpu {
+        ids: Vec<u32>,
+        max_new: usize,
+        cfg: CudaSampleCfg,
+        seed: u64,
+        gate: Arc<TpSinkGate>,
+    },
+    GenerateMtpSampled {
+        ids: Vec<u32>,
+        max_new: usize,
+        n_draft: usize,
+        cfg: CudaSampleCfg,
+        seed: u64,
+        gate: Arc<TpSinkGate>,
+        draft_sync: Arc<TpDraftSync>,
+    },
     GenerateMtp {
         ids: Vec<u32>,
         max_new: usize,
         n_draft: usize,
         gate: Arc<TpSinkGate>,
+        draft_sync: Arc<TpDraftSync>,
     },
     VramUsed,
     Shutdown,
@@ -291,10 +308,36 @@ impl Tp2Qwen4 {
                                 })
                                 .map(|_| Q4Rank1Ack::Ok)
                         }
-                        Q4Rank1Cmd::GenerateMtp { ids, max_new, n_draft, gate } => {
+                        Q4Rank1Cmd::GenerateSampledGpu { ids, max_new, cfg, seed, gate } => {
                             let mut seq = 0u64;
                             rank1
-                                .generate_stream_mtp(&ids, max_new, n_draft, &mut |_t| {
+                                .generate_stream_sampled_gpu(&ids, max_new, &cfg, seed, &mut |_t| {
+                                    seq += 1;
+                                    gate.wait(seq)
+                                })
+                                .map(|_| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::GenerateMtpSampled { ids, max_new, n_draft, cfg, seed, gate, draft_sync } => {
+                            let mut seq = 0u64;
+                            rank1
+                                .generate_stream_mtp_sampled_synced(
+                                    &ids,
+                                    max_new,
+                                    n_draft,
+                                    &cfg,
+                                    seed,
+                                    Some((&draft_sync, false)),
+                                    &mut |_t| {
+                                        seq += 1;
+                                        gate.wait(seq)
+                                    },
+                                )
+                                .map(|_| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::GenerateMtp { ids, max_new, n_draft, gate, draft_sync } => {
+                            let mut seq = 0u64;
+                            rank1
+                                .generate_stream_mtp_synced(&ids, max_new, n_draft, Some((&draft_sync, false)), &mut |_t| {
                                     seq += 1;
                                     gate.wait(seq)
                                 })
@@ -355,6 +398,56 @@ impl Tp2Qwen4 {
         mut rng: u64,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        if Qwen4Cuda::can_gpu_sample(cfg) {
+            let gate = Arc::new(TpSinkGate::new());
+            if self.rank0.has_mtp && self.n_draft > 0 && Qwen4Cuda::can_stochastic_mtp(cfg) {
+                let draft_sync = Arc::new(TpDraftSync::new());
+                self.cmd_tx.send(Q4Rank1Cmd::GenerateMtpSampled {
+                    ids: prompt.to_vec(),
+                    max_new,
+                    n_draft: self.n_draft,
+                    cfg: *cfg,
+                    seed: rng,
+                    gate: Arc::clone(&gate),
+                    draft_sync: Arc::clone(&draft_sync),
+                })?;
+                let mut seq = 0u64;
+                let r0 = self.rank0.generate_stream_mtp_sampled_synced(
+                    prompt,
+                    max_new,
+                    self.n_draft,
+                    cfg,
+                    rng,
+                    Some((&draft_sync, true)),
+                    &mut |t| {
+                        let ok = sink(t);
+                        seq += 1;
+                        gate.publish(seq, ok);
+                        ok
+                    },
+                );
+                let r1 = self.wait_ok();
+                r1?;
+                return r0;
+            }
+            self.cmd_tx.send(Q4Rank1Cmd::GenerateSampledGpu {
+                ids: prompt.to_vec(),
+                max_new,
+                cfg: *cfg,
+                seed: rng,
+                gate: Arc::clone(&gate),
+            })?;
+            let mut seq = 0u64;
+            let r0 = self.rank0.generate_stream_sampled_gpu(prompt, max_new, cfg, rng, &mut |t| {
+                let ok = sink(t);
+                seq += 1;
+                gate.publish(seq, ok);
+                ok
+            });
+            let r1 = self.wait_ok();
+            r1?;
+            return r0;
+        }
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
         self.cmd_tx.send(Q4Rank1Cmd::Prefill {
@@ -1577,7 +1670,8 @@ impl CudaEngine {
             }
             _ => {
                 let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                let use_mtp = greedy && self.has_mtp();
+                let use_mtp = self.has_mtp()
+                    && (greedy || (self.is_qwen4() && sample.is_some_and(|(sc, _)| Qwen4Cuda::can_stochastic_mtp(sc))));
                 let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
                 let suffix = &ids[hit..];
                 self.generate_stream(suffix, max_new, sample, sink)
@@ -1622,6 +1716,12 @@ impl CudaEngine {
                 };
                 let stats = if greedy && runner.has_mtp && *n_draft > 0 {
                     runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
+                } else if let Some((sc, seed)) = sample {
+                    if !greedy && runner.has_mtp && *n_draft > 0 && Qwen4Cuda::can_stochastic_mtp(sc) {
+                        runner.generate_stream_mtp_sampled_synced(ids, max_new, *n_draft, sc, seed, None, &mut wrapped)?
+                    } else {
+                        runner.generate_stream(ids, max_new, sample, &mut wrapped)?
+                    }
                 } else {
                     runner.generate_stream(ids, max_new, sample, &mut wrapped)?
                 };
@@ -1641,14 +1741,16 @@ impl CudaEngine {
                 let gate = Arc::new(TpSinkGate::new());
                 let use_mtp = tp.rank0.has_mtp && tp.n_draft > 0;
                 if use_mtp {
+                    let draft_sync = Arc::new(TpDraftSync::new());
                     tp.cmd_tx.send(Q4Rank1Cmd::GenerateMtp {
                         ids: ids.to_vec(),
                         max_new,
                         n_draft: tp.n_draft,
                         gate: Arc::clone(&gate),
+                        draft_sync: Arc::clone(&draft_sync),
                     })?;
                     let mut seq = 0u64;
-                    let r0 = tp.rank0.generate_stream_mtp(ids, max_new, tp.n_draft, &mut |t| {
+                    let r0 = tp.rank0.generate_stream_mtp_synced(ids, max_new, tp.n_draft, Some((&draft_sync, true)), &mut |t| {
                         out.push(t);
                         let ok = sink(t);
                         seq += 1;
@@ -1657,6 +1759,9 @@ impl CudaEngine {
                     });
                     let r1 = tp.wait_ok();
                     r1?;
+                    if std::env::var_os("LUNATIC_LOG_DRAFT_SYNC").is_some() && draft_sync.mismatches() > 0 {
+                        eprintln!("[TpDraftSync] resolved {} rank0/rank1 draft mismatch(es)", draft_sync.mismatches());
+                    }
                     Ok((out, r0?))
                 } else {
                     tp.cmd_tx.send(Q4Rank1Cmd::GenerateGreedy {

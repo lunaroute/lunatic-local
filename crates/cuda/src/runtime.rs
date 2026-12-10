@@ -964,6 +964,23 @@ impl Event {
         Ok(Self { raw, ctx: ctx.clone() })
     }
 
+    pub fn new_timed(ctx: &Context) -> Result<Self> {
+        let _g = CtxGuard::push(ctx.raw())?;
+        let mut raw: sys::CUevent = std::ptr::null_mut();
+        check(
+            unsafe { sys::cuEventCreate(&mut raw, sys::CUevent_flags::CU_EVENT_DEFAULT as u32) },
+            "cuEventCreate(timed)",
+        )?;
+        Ok(Self { raw, ctx: ctx.clone() })
+    }
+
+    pub fn elapsed_ms(&self, start: &Event) -> Result<f32> {
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        let mut ms = 0.0f32;
+        check(unsafe { sys::cuEventElapsedTime_v2(&mut ms, start.raw, self.raw) }, "cuEventElapsedTime_v2")?;
+        Ok(ms)
+    }
+
     pub fn record(&self, stream: &Stream) -> Result<()> {
         let _g = CtxGuard::push(self.ctx.raw())?;
         check(unsafe { sys::cuEventRecord(self.raw, stream.raw()) }, "cuEventRecord")

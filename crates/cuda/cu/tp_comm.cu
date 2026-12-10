@@ -7,8 +7,30 @@
 struct Tp2State {
     uint64_t step_gen;
     uint32_t cta_arrive[TP2_RING_SLOTS];
-    uint32_t _pad[2];
+    uint32_t _pad_cfg[2];
+    uint64_t cta_done_seq[TP2_RING_SLOTS];
 };
+
+LF_DEV void tp2_st_release_gpu_u64(uint64_t* p, uint64_t v) {
+#if LF_ARCH >= 700
+    asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+#else
+    __threadfence();
+    *(volatile uint64_t*)p = v;
+#endif
+}
+
+LF_DEV uint64_t tp2_ld_acquire_gpu_u64(const uint64_t* p) {
+#if LF_ARCH >= 700
+    uint64_t v;
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+#else
+    uint64_t v = *(volatile const uint64_t*)p;
+    __threadfence();
+    return v;
+#endif
+}
 
 struct Tp2StepArgs {
     Tp2State* state;
@@ -172,9 +194,16 @@ LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) {
         }
     }
 
-    // 3. Thread 0 per CTA spins on local acquire flag, then broadcasts via `__syncthreads()`
+    // 3. Single-leader PCIe acquire; sibling CTAs wake via on-card GPU-L2 `cta_done_seq[slot]`.
     if (tid == 0) {
-        while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
+        if (gridDim.x == 1 || blockIdx.x == 0) {
+            while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
+            if (gridDim.x > 1) {
+                tp2_st_release_gpu_u64(&a.state->cta_done_seq[slot], seq);
+            }
+        } else {
+            while (tp2_ld_acquire_gpu_u64(&a.state->cta_done_seq[slot]) < seq) {}
+        }
     }
     __syncthreads();
 
@@ -674,5 +703,497 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
             }
             a.out_toks[r] = best_i;
         }
+    }
+}
+
+// ============================================================================
+// E5: In-Graph `TP=1` / `TP=2` GPU Top-K / Top-P / Min-P Sampler (`0` DtoH logits!)
+// ============================================================================
+
+struct Tp2SampleCfg {
+    float inv_temp;
+    float top_p;
+    float min_p;
+    int32_t top_k;
+    uint64_t rng;
+    uint64_t _pad;
+};
+
+LF_DEV bool tp2_cand_better(float va, int32_t ia, float vb, int32_t ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+// Stage 1: `64 * rows` CTAs scan `local_logits[row, 0..local_vocab]` and write exact top-4 `(val, global_id)`
+// per CTA (256 local candidates per row) into `out_toks` buffer laid out per row (`512` u32s/row):
+//   - `[row*512 .. row*512+256)` floats: candidate logits
+//   - `[row*512+256 .. row*512+512)` int32s: candidate global token IDs
+// `grid = [64, rows, 1], block = [256, 1, 1]`.
+LF_KERNEL(tp2_sample_topk_stage1, Tp2VocabRedArgs) {
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+
+    int cta = (int)blockIdx.x;
+    int row = (int)blockIdx.y;
+    if (row >= a.rows) return;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    float tv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    int32_t ti[4] = {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff};
+
+    int n = a.local_vocab;
+    const float* lrow = a.local_logits + (int64_t)row * n;
+    int start = (int)((int64_t)cta * n / (int)gridDim.x);
+    int end = (int)((int64_t)(cta + 1) * n / (int)gridDim.x);
+
+    for (int c = start + tid; c < end; c += 256) {
+        int32_t gid = a.vocab_offset + c;
+        if (a.unpadded_vocab > 0 && gid >= a.unpadded_vocab) continue;
+        float v = lrow[c];
+        if (!isfinite(v)) continue;
+        if (tp2_cand_better(v, gid, tv[3], ti[3])) {
+            tv[3] = v; ti[3] = gid;
+            if (tp2_cand_better(tv[3], ti[3], tv[2], ti[2])) {
+                float fv = tv[2]; int32_t fi = ti[2]; tv[2] = tv[3]; ti[2] = ti[3]; tv[3] = fv; ti[3] = fi;
+            }
+            if (tp2_cand_better(tv[2], ti[2], tv[1], ti[1])) {
+                float fv = tv[1]; int32_t fi = ti[1]; tv[1] = tv[2]; ti[1] = ti[2]; tv[2] = fv; ti[2] = fi;
+            }
+            if (tp2_cand_better(tv[1], ti[1], tv[0], ti[0])) {
+                float fv = tv[0]; int32_t fi = ti[0]; tv[0] = tv[1]; ti[0] = ti[1]; tv[1] = fv; ti[1] = fi;
+            }
+        }
+    }
+
+    float* out_v = ((float*)a.out_toks) + (int64_t)row * 512;
+    int32_t* out_i = ((int32_t*)a.out_toks) + (int64_t)row * 512 + 256;
+
+    // Extract exact top-4 candidates from this CTA in 4 fast block-argmax rounds
+    for (int k = 0; k < 4; ++k) {
+        float bv = tv[0];
+        int32_t bi = ti[0];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (tp2_cand_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { s_v[wid] = bv; s_i[wid] = bi; }
+        __syncthreads();
+        if (wid == 0) {
+            float gv = (lane < 8) ? s_v[lane] : -INFINITY;
+            int32_t gi = (lane < 8) ? s_i[lane] : 0x7fffffff;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, gv, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, gi, off);
+                if (tp2_cand_better(ov, oi, gv, gi)) { gv = ov; gi = oi; }
+            }
+            if (lane == 0) {
+                s_v[0] = gv;
+                s_i[0] = gi;
+                out_v[cta * 4 + k] = gv;
+                out_i[cta * 4 + k] = gi;
+            }
+        }
+        __syncthreads();
+        int32_t win_id = s_i[0];
+        if (ti[0] == win_id) {
+            tv[0] = tv[1]; ti[0] = ti[1];
+            tv[1] = tv[2]; ti[1] = ti[2];
+            tv[2] = tv[3]; ti[2] = ti[3];
+            tv[3] = -INFINITY; ti[3] = 0x7fffffff;
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 2: Bitonic-sort 256 local candidates, exchange top-64 over `HostMappedPush` (`TP=2`, 512 B payload),
+// merge top-128 in canonical `(val desc, global_id asc)` order, apply exact `top_k` / `min_p` / `temp` / `top_p`,
+// and draw identically on both ranks into `out_toks[0]`.
+// `local_logits` = packed stage-1 buffer (`[0..256)` f32 vals, `[256..512)` i32 global ids).
+// `draft_toks` = `const Tp2SampleCfg*`.
+// `remote_pkt_base == nullptr` runs single-GPU `TP=1` mode over top-128 local candidates.
+// `grid = [1, 1, 1], block = [256, 1, 1]`.
+LF_KERNEL(tp2_sample_reduce, Tp2VocabRedArgs) {
+    __shared__ float s_v[256];
+    __shared__ int32_t s_i[256];
+    __shared__ float s_p[128];
+
+    int tid = (int)threadIdx.x;
+    const float* in_v = a.local_logits;
+    const int32_t* in_i = ((const int32_t*)a.local_logits) + 256;
+    s_v[tid] = in_v[tid];
+    s_i[tid] = in_i[tid];
+    __syncthreads();
+
+    // 256-element bitonic sort descending by (val desc, global_id asc)
+    for (int k = 2; k <= 256; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            int ixj = tid ^ j;
+            if (ixj > tid) {
+                bool desc = ((tid & k) == 0);
+                float va = s_v[tid], vb = s_v[ixj];
+                int32_t ia = s_i[tid], ib = s_i[ixj];
+                bool a_better = tp2_cand_better(va, ia, vb, ib);
+                if (desc ? !a_better : a_better) {
+                    s_v[tid] = vb; s_i[tid] = ib;
+                    s_v[ixj] = va; s_i[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (a.remote_pkt_base != nullptr) {
+        int slot = a.sync_idx & (TP2_RING_SLOTS - 1);
+        uint64_t seq = a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
+        Tp2VocabPacket* rem_pkt = a.remote_pkt_base + slot * 64;
+        const Tp2VocabPacket* loc_pkt = a.local_pkt_base + slot * 64;
+        uint64_t* rem_flag = a.remote_flags + slot * 16;
+        const uint64_t* loc_flag = a.local_flags + slot * 16;
+
+        if (tid < 64) {
+            Tp2VocabPacket p;
+            p.max_val = s_v[tid];
+            p.best_tok = s_i[tid];
+            p.draft_val = 0.f;
+            p._pad = 0;
+            tp2_st_wt_u4(((uint4*)rem_pkt) + tid, *(const uint4*)&p);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            tp2_st_release_sys_u64(rem_flag, seq);
+            while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
+        }
+        __syncthreads();
+        if (tid >= 64 && tid < 128) {
+            uint4 pu4 = tp2_ld_cv_u4(((const uint4*)loc_pkt) + (tid - 64));
+            Tp2VocabPacket pp = *(const Tp2VocabPacket*)&pu4;
+            s_v[tid] = pp.max_val;
+            s_i[tid] = pp.best_tok;
+        }
+        __syncthreads();
+
+        // 128-element bitonic sort across [my top-64, peer top-64]
+        for (int k = 2; k <= 128; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                if (tid < 128) {
+                    int ixj = tid ^ j;
+                    if (ixj > tid) {
+                        bool desc = ((tid & k) == 0);
+                        float va = s_v[tid], vb = s_v[ixj];
+                        int32_t ia = s_i[tid], ib = s_i[ixj];
+                        bool a_better = tp2_cand_better(va, ia, vb, ib);
+                        if (desc ? !a_better : a_better) {
+                            s_v[tid] = vb; s_i[tid] = ib;
+                            s_v[ixj] = va; s_i[ixj] = ia;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (tid == 0) {
+        const Tp2SampleCfg* cfg = (const Tp2SampleCfg*)a.draft_toks;
+        int n_cand = 128;
+        if (cfg->top_k > 0 && cfg->top_k < n_cand) n_cand = cfg->top_k;
+        float max_v = s_v[0];
+        if (!isfinite(max_v)) {
+            a.out_toks[0] = 0;
+            return;
+        }
+        float inv_t = cfg->inv_temp;
+        float min_p_val = (cfg->min_p > 0.f && cfg->min_p < 1.f)
+            ? (max_v + logf(cfg->min_p) / inv_t)
+            : -INFINITY;
+
+        int eff_k = 0;
+        float sum_p = 0.f;
+        for (int j = 0; j < n_cand; ++j) {
+            float v = s_v[j];
+            if (!isfinite(v) || (j > 0 && v < min_p_val)) break;
+            float p = expf((v - max_v) * inv_t);
+            s_p[j] = p;
+            sum_p += p;
+            eff_k = j + 1;
+        }
+        if (eff_k == 0 || sum_p <= 0.f) {
+            a.out_toks[0] = s_i[0];
+            return;
+        }
+
+        float norm_p = sum_p;
+        int nuc_k = eff_k;
+        if (cfg->top_p > 0.f && cfg->top_p < 1.f) {
+            float cut = cfg->top_p * sum_p;
+            float acc = 0.f;
+            for (int j = 0; j < eff_k; ++j) {
+                acc += s_p[j];
+                nuc_k = j + 1;
+                if (acc >= cut) break;
+            }
+            norm_p = acc;
+        }
+
+        uint64_t z = cfg->rng + 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z = z ^ (z >> 31);
+        float u = (float)((z >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+        float thresh = u * norm_p;
+        float acc = 0.f;
+        int32_t picked = s_i[nuc_k - 1];
+        for (int j = 0; j < nuc_k; ++j) {
+            acc += s_p[j];
+            if (acc >= thresh) {
+                picked = s_i[j];
+                break;
+            }
+        }
+        a.out_toks[0] = picked;
+    }
+}
+
+// ============================================================================
+// E6-STOCHASTIC-MTP: Lossless On-GPU Speculative Rejection Sampler (`m <= 4`)
+// ============================================================================
+
+struct Tp2SampleVerifyCfg {
+    float inv_temp;
+    float top_p;
+    float min_p;
+    int32_t top_k;
+    uint64_t rng;
+    int32_t drafts[4]; // `drafts[0..rows-1]` to verify; `rows <= 4`
+};
+
+LF_DEV float tp2_splitmix_u01(uint64_t seed) {
+    uint64_t z = seed + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return (float)((z >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+// Lossless speculative rejection sampling over `rows <= 4` verify positions (`grid = [1, 1, 1], block = [256, 1, 1]`):
+// - `local_logits`: packed stage-1 buffer (`rows * 512` u32s)
+// - `draft_toks`: `const Tp2SampleVerifyCfg*`
+// - `remote_pkt_base` / `local_pkt_base`: `uint2*` slot bases in `inbox` (`rows * 64` `uint2`s = `512 B/row`) for `TP=2`,
+//   or `nullptr` for `TP=1`!
+// - `out_toks`: `[rows + 1]` i32 -> writes `out_toks[0..=n_acc]` (accepted drafts + exact residual/bonus draw) and `out_toks[rows] = n_acc`!
+LF_KERNEL(tp2_sample_verify_reduce, Tp2VocabRedArgs) {
+    __shared__ float s_v[256];
+    __shared__ int32_t s_i[256];
+    __shared__ float my_v[4][64];
+    __shared__ int32_t my_i[4][64];
+    __shared__ float s_p[128];
+    __shared__ int32_t s_done;
+
+    int tid = (int)threadIdx.x;
+    int rows = min(a.rows, 4);
+    if (rows <= 0) return;
+
+    int slot = a.sync_idx & (TP2_RING_SLOTS - 1);
+    uint64_t seq = (a.remote_pkt_base != nullptr)
+        ? (a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx)
+        : 0ull;
+    uint2* rem_u2 = (uint2*)a.remote_pkt_base;
+    const uint2* loc_u2 = (const uint2*)a.local_pkt_base;
+
+    // 1. Sort all `rows` local top-256 slices -> top-64 per row (+ single-sync WC push for TP=2)
+    for (int r = 0; r < rows; ++r) {
+        const float* in_v = a.local_logits + (int64_t)r * 512;
+        const int32_t* in_i = ((const int32_t*)a.local_logits) + (int64_t)r * 512 + 256;
+        s_v[tid] = in_v[tid];
+        s_i[tid] = in_i[tid];
+        __syncthreads();
+
+        for (int k = 2; k <= 256; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                int ixj = tid ^ j;
+                if (ixj > tid) {
+                    bool desc = ((tid & k) == 0);
+                    float va = s_v[tid], vb = s_v[ixj];
+                    int32_t ia = s_i[tid], ib = s_i[ixj];
+                    bool a_better = tp2_cand_better(va, ia, vb, ib);
+                    if (desc ? !a_better : a_better) {
+                        s_v[tid] = vb; s_i[tid] = ib;
+                        s_v[ixj] = va; s_i[ixj] = ia;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        if (tid < 64) {
+            my_v[r][tid] = s_v[tid];
+            my_i[r][tid] = s_i[tid];
+            if (rem_u2 != nullptr) {
+                uint32_t px = __float_as_uint(s_v[tid]);
+                uint32_t py = (uint32_t)s_i[tid];
+                asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};"
+                             :: "l"(rem_u2 + r * 64 + tid), "r"(px), "r"(py) : "memory");
+            }
+        }
+        __syncthreads();
+    }
+
+    // 2. Single PCIe release/acquire for all `rows` top-64 packets!
+    if (a.remote_pkt_base != nullptr) {
+        uint64_t* rem_flag = a.remote_flags + slot * 16;
+        const uint64_t* loc_flag = a.local_flags + slot * 16;
+        if (tid == 0) {
+            __threadfence_system();
+            tp2_st_release_sys_u64(rem_flag, seq);
+            while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        s_done = 0;
+        a.out_toks[rows] = 0;
+    }
+    __syncthreads();
+
+    // 3. Exact lossless speculative rejection sampling across `r = 0..rows`
+    for (int r = 0; r < rows; ++r) {
+        if (s_done != 0) break;
+
+        if (tid < 64) {
+            s_v[tid] = my_v[r][tid];
+            s_i[tid] = my_i[r][tid];
+        } else if (tid < 128) {
+            if (loc_u2 != nullptr) {
+                uint2 p;
+                const uint32_t* src = (const uint32_t*)(loc_u2 + r * 64 + (tid - 64));
+                asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(p.x), "=r"(p.y) : "l"(src) : "memory");
+                s_v[tid] = __uint_as_float(p.x);
+                s_i[tid] = (int32_t)p.y;
+            } else {
+                s_v[tid] = -INFINITY;
+                s_i[tid] = 0x7fffffff;
+            }
+        }
+        __syncthreads();
+
+        if (loc_u2 != nullptr) {
+            for (int k = 2; k <= 128; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    if (tid < 128) {
+                        int ixj = tid ^ j;
+                        if (ixj > tid) {
+                            bool desc = ((tid & k) == 0);
+                            float va = s_v[tid], vb = s_v[ixj];
+                            int32_t ia = s_i[tid], ib = s_i[ixj];
+                            bool a_better = tp2_cand_better(va, ia, vb, ib);
+                            if (desc ? !a_better : a_better) {
+                                s_v[tid] = vb; s_i[tid] = ib;
+                                s_v[ixj] = va; s_i[ixj] = ia;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+
+        if (tid == 0) {
+            const Tp2SampleVerifyCfg* cfg = (const Tp2SampleVerifyCfg*)a.draft_toks;
+            int n_cand = (loc_u2 != nullptr) ? 128 : 64;
+            if (cfg->top_k > 0 && cfg->top_k < n_cand) n_cand = cfg->top_k;
+
+            float max_v = s_v[0];
+            if (!isfinite(max_v)) {
+                a.out_toks[r] = 0;
+                a.out_toks[rows] = r;
+                s_done = 1;
+            } else {
+                float inv_t = cfg->inv_temp;
+                float min_p_val = (cfg->min_p > 0.f && cfg->min_p < 1.f)
+                    ? (max_v + logf(cfg->min_p) / inv_t)
+                    : -INFINITY;
+                int eff_k = 0;
+                float sum_p = 0.f;
+                for (int j = 0; j < n_cand; ++j) {
+                    float v = s_v[j];
+                    if (!isfinite(v) || (j > 0 && v < min_p_val)) break;
+                    float p = expf((v - max_v) * inv_t);
+                    s_p[j] = p;
+                    sum_p += p;
+                    eff_k = j + 1;
+                }
+                float norm_p = sum_p;
+                int nuc_k = eff_k;
+                if (cfg->top_p > 0.f && cfg->top_p < 1.f && eff_k > 0) {
+                    float cut = cfg->top_p * sum_p;
+                    float acc = 0.f;
+                    for (int j = 0; j < eff_k; ++j) {
+                        acc += s_p[j];
+                        nuc_k = j + 1;
+                        if (acc >= cut) break;
+                    }
+                    norm_p = acc;
+                }
+
+                if (r < rows - 1 && nuc_k > 0 && norm_p > 0.f) {
+                    int32_t d_tok = cfg->drafts[r];
+                    int d_pos = -1;
+                    for (int j = 0; j < nuc_k; ++j) {
+                        if (s_i[j] == d_tok) { d_pos = j; break; }
+                    }
+                    float p_d = (d_pos >= 0) ? (s_p[d_pos] / norm_p) : 0.f;
+                    float u1 = tp2_splitmix_u01(cfg->rng + (uint64_t)(r * 2) * 0x9E3779B97F4A7C15ULL);
+                    if (u1 < p_d) {
+                        // Exact accept!
+                        a.out_toks[r] = d_tok;
+                        a.out_toks[rows] = r + 1;
+                    } else {
+                        // Exact reject -> draw bonus from residual P_res(x) = P(x)/(1 - P(d)) for x != d
+                        float rem_sum = norm_p;
+                        if (d_pos >= 0) {
+                            rem_sum = fmaxf(0.f, norm_p - s_p[d_pos]);
+                            s_p[d_pos] = 0.f;
+                        }
+                        int32_t picked = s_i[0];
+                        if (rem_sum > 0.f) {
+                            float u2 = tp2_splitmix_u01(cfg->rng + (uint64_t)(r * 2 + 1) * 0x9E3779B97F4A7C15ULL);
+                            float thresh = u2 * rem_sum;
+                            float acc = 0.f;
+                            for (int j = 0; j < nuc_k; ++j) {
+                                if (s_p[j] <= 0.f) continue;
+                                picked = s_i[j];
+                                acc += s_p[j];
+                                if (acc >= thresh) break;
+                            }
+                        }
+                        a.out_toks[r] = picked;
+                        a.out_toks[rows] = r;
+                        s_done = 1;
+                    }
+                } else {
+                    // Bonus draw at final slot (all drafts accepted!)
+                    int32_t picked = (nuc_k > 0) ? s_i[nuc_k - 1] : 0;
+                    if (nuc_k > 0 && norm_p > 0.f) {
+                        float u2 = tp2_splitmix_u01(cfg->rng + (uint64_t)(r * 2 + 1) * 0x9E3779B97F4A7C15ULL);
+                        float thresh = u2 * norm_p;
+                        float acc = 0.f;
+                        for (int j = 0; j < nuc_k; ++j) {
+                            acc += s_p[j];
+                            if (acc >= thresh) { picked = s_i[j]; break; }
+                        }
+                    }
+                    a.out_toks[r] = picked;
+                    a.out_toks[rows] = r;
+                    s_done = 1;
+                }
+            }
+        }
+        __syncthreads();
     }
 }
