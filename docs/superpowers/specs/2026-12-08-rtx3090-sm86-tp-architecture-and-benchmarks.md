@@ -22,15 +22,15 @@
 |---|---:|---:|---:|---:|---|---|
 | **Inkling-2-Mini** `1×` (HF / GGUF) | `2,059.6` / `2,031.7` | `2,726.5` / `2,705.8` (`pp4096`) | `92.54` / `90.12` | **`246.62`** / **`231.40`** | `2,506` / `2,234` / `112.63` | **WIN** (`+22%` `pp4096`, `2.05–2.19×` dec) |
 | **Inkling-2-Mini** `2×` (HF / GGUF) | **`2,443.8`** / **`2,450.8`** | **`3,347.3`** / **`3,376.2`** (`pp4096`) | **`107.19`** / **`105.23`** | **`287.39`** / **`280.46`** | `543` / `522` / `27.98` | **CLEAN SWEEP** (`4.5×`–`6.5×` pf, `10.3×` dec) |
-| **Qwen4-35B-A3B** `1×` (`HostPread`) | **`4,048.1`** | **`3,961.8`** (`pp2048`) | **`149.58`** | **`172.92`** (`nd=2`) | `3,041` / `3,515` / `131.35` | **CLEAN SWEEP** (`+33.1%` / `+12.7%` / `+31.6%`) |
-| **Qwen4-35B-A3B** `2×` (`VramSharded`) | **`4,756.8`** | **`5,500.6`** (`pp2048`) | **`174.20`** | **`213.96`** (`nd=2`) | `3,921` / `4,913` / `131.54` | **CLEAN SWEEP** (`+21.3%` / `+12.0%` / `+62.7%`) |
+| **Qwen4-35B-A3B** `1×` (`HostPread`) | **`4,368.4`** | **`4,246.9`** (`pp2048`) | **`154.93`** | **`180.8–191.5`** (`nd=2`) | `3,041` / `3,515` / `131.35` | **CLEAN SWEEP** (`+43.6%` / `+20.8%` / `+46%`) |
+| **Qwen4-35B-A3B** `2×` (`VramSharded`) | **`5,139.4`** | **`5,864.2`** (`pp2048`) | **`177.04`** | **`221.6–224.8`** (`nd=2`) | `3,921` / `4,913` / `131.54` | **CLEAN SWEEP** (`+31.1%` / `+19.4%` / `+71%`) |
 | **Flint v1.1** `1×` (`NVFP4`) | **`5,120.1`** | **`5,459.1`** (`pp4096`) | **`227.83`** | — | `4,836` / `4,597` / `156.32` | **CLEAN SWEEP** (`+5.9%` / `+18.8%` / `+45.7%`) |
-| **Flint v1.1** `2×` (`NVFP4`) | **`5,768.5`** | **`7,638.5`** (`pp4096`) | **`239.36`** | — | `4,738` / `6,229` / `155.79` | **CLEAN SWEEP** (`+21.7%` / `+22.6%` / `+53.7%`) |
-| **Qwen3.5-27B** `1×` (`IQ4_XS`) | `1,551.6` | `1,483.4` (`pp2048`) | **`51.38`** | — | `1,910` / `1,887` / `51.22` | **WIN DECODE** (`51.38` vs `51.22`; `4.53×` pf gain) |
-| **Qwen3.5-27B** `2×` (`IQ4_XS`) | **`2,034.2`** | `2,056.7` (`pp2048`) | **`79.99`** | — | `1,907` / `2,665` / `51.39` | **WIN DECODE (`+55.7%`) & `pp512` (`+6.7%`)** |
+| **Flint v1.1** `2×` (`NVFP4`) | **`5,810.6`** | **`7,638.5`** (`pp4096`) | **`239.36`** | — | `4,738` / `6,229` / `155.79` | **CLEAN SWEEP** (`+22.6%` / `+22.6%` / `+53.7%`) |
+| **Qwen3.5-27B** `1×` (`IQ4_XS`) | **`1,914.2–1,927.5`** | `1,868.0` (`pp2048`) | **`52.93`** | — | `1,910` / `1,887` / `51.22` | **WIN `pp512` & DECODE** (`+3.3%` dec; `pp2048` within `1.0%`) |
+| **Qwen3.5-27B** `2×` (`IQ4_XS`) | **`2,338.5`** | `2,325.6` (`pp2048`) | **`82.10–82.47`** | — | `1,907` / `2,665` / `51.39` | **WIN DECODE (`+60.5%`) & `pp512` (`+22.6%`)** |
 
 - **Decode:** **8 / 8 clean sweep** over `llama.cpp` across all 4 models on both `1×` and `2×` RTX 3090 (including Qwen4 *without* MTP and Qwen3.5 `1×`).
-- **Full Clean Sweeps (Decode + Short Prefill + Long Prefill):** **5 / 8** (`Inkling 2×`, `Qwen4 1×`, `Qwen4 2×`, `Flint 1×`, `Flint 2×`), plus `Inkling 1×` (`pp4096` + decode) and `Qwen3.5 2×` (`pp512` + decode).
+- **Full Clean Sweeps (Decode + Short Prefill + Long Prefill):** **5 / 8** (`Inkling 2×`, `Qwen4 1×`, `Qwen4 2×`, `Flint 1×`, `Flint 2×`), plus `Inkling 1×` (`pp4096` + decode), `Qwen3.5 1×` (`pp512` + decode; `pp2048` within `1.0%`), and `Qwen3.5 2×` (`pp512` + decode).
 
 ---
 
@@ -54,14 +54,17 @@ On consumer GeForce RTX 3090 (GA102), NVIDIA halves FP32-accumulate `BF16`/`FP16
 - **Concurrent `stream_aux` shared-expert DAG overlap** in `FlintCuda` and `Qwen4Cuda` hides the shared expert behind routed MoE execution inside captured CUDA Graphs.
 - **`hd=256` GQA-shared Split-K decode** (`q4_qsa_decode_gqa_part`) amortizes KV reads across GQA query groups on Qwen4 and Qwen3.5.
 
-### 2.3 Chunk-16 Tensor-Core GDN & Parallel Conv1D / Router Prefill
-- **`q4_gdn_chunk16_tc`** (`REG:96, STACK:0, SHARED:41600`): 4-warp `HMMA.16816` chunked `C=16` GDN recurrence with parallel prefix decay and causal solve (replacing sequential per-token `q4_gdn_state_step` during prefill).
+### 2.3 Wave 9 Additions (Magic-Seeded `BK=128` `IMMA.16832`, Two-Pass `WY32` GDN, & `Q6KP` Screened `lm_head`)
+- **Magic-Seeded `0x4B400000` `BK=128` `IMMA.16832` (`qsc_gemm_imma.cu`):** Seeding `IMMA.16832`'s `C` operand with `0x4B400000` (`1.5 * 2^23`) eliminates all quarter-rate `I2FP.F32.S32` conversions (`64 → 0` in SASS) and inner-loop `FMUL`s, while `BK=128` (`qsc_unpack64_s8`, `43 KiB` smem → 2 CTAs/SM) halves barriers and `Q4_K`/`Q5_K`/`IQ4_XS` header & weight loads; paired with 4-`PRMT` `qsc_iq4nl_4` (`qsc_common.cuh`).
+- **Two-Pass `C = 32` WY Tensor-Core GDN (`q4_gdn_wy32_prep` + `q4_gdn_wy32_scan_ns{2,4}`):** Parallel `(n_v_heads, n_chunks)` prep solves `U` and `W` across 128 active threads/CTA (`REG:58 STACK:0`); `scan` keeps `S[BV][128]` in 32 FP32 registers/thread directly in `HMMA.16816` `D`-fragment layout (zero FP32 SMEM copies, 1-wave 96/64-CTA grid, zero extra VRAM via idle FFN/MoE scratch aliasing).
+- **`Q6KP` Bit-Plane Screened Exact `lm_head` (`qsc_gemv.cu`):** One-shot in-place GPU repack splits `Q6_K` `output.weight` into planar `hi4` (`128 B`) + `lo2` (`64 B`, 0 net extra VRAM); greedy decode (`M = 1..4`, CUDA-graphed, `TP=1` & `TP=2`) reads only `hi4 + params` (`69.5%` bytes), computes rigorous `[c - m, c + m]` bounds, and rescores surviving rows bit-exactly (`qsc_gemv_q6kp_m4` recomputes exact full logits on demand in `read_local_logits()`).
+- **Deterministic Swap-AB `IMMA32 m8` (`5 <= m <= 8`) & `m >= 9` Short-Prompt TC:** Eliminates slow generic `qsc_gemv_dp4a` / `qsc_gemm_imma_64x32` on short prompts and medium verify batches (`+75–79%` TTFT on 23-tok Qwen4 prompts), while keeping `m = 2..4` on coalesced `dp4a m4`.
 - **`q4_gdn_conv_silu_par` + `q4_gdn_conv_state_tail`**: Race-free `M`-tiled parallel 1D causal convolution (`3.7×` faster than sequential conv).
 - **`q4_router_top8_stage1/2`**: Two-stage parallel softmax top-8 routing for `m > 8` on Qwen4's 256 experts.
 - **8-warp `exp2f` FlashAttention-2 prefill** (`fl_attn_prefill_tc`, `128` Q-rows/CTA, branchless interior tiles, `REG:128 STACK:16 SHARED:32768 LOCAL:0`) + `q4_qsa_prefill_tc`.
 
 ### 2.4 Zero-NCCL PCIe `TP=2` Communication (`tp_comm.cu` + `tp.rs`)
-Because `infer1`'s AMD EPYC 7262 root complex disables PCIe P2P BAR (`PeerBarPush` unavailable), `TpGroup` selects `HostMappedPush` automatically at startup and uses two distinct optimal paths:
+Because `infer1`'s AMD EPYC 7262 root complex disables PCIe P2P BAR (`PeerBarPush` unavailable), `TpGroup` selects `HostMappedPush` automatically at startup (with `CU_MEMHOSTALLOC_WRITECOMBINED` for GPU-only inboxes) and uses two distinct optimal paths:
 1. **Low-latency Decode (`total < 65,536` or fused RMSNorm):** In-graph 1-shot posted-write `BF16` AllReduce (`tp2_push_sum_bf16`, `512`-thread wide-H mode, fused F32-residual + RMSNorm + `Q8_1_16` via `-eps` mode, `~3–6 µs`/sync, zero CPU wakeups inside captured CUDA Graphs) + two-stage `TP=2` vocab argmax (`tp2_vocab_argmax_reduce`).
 2. **High-bandwidth Bulk Prefill (`total >= 65,536`, `norm_w == 0 && eps >= 0.0`):** Dedicated **Hardware Copy-Engine DMA `FP8 E4M3` AllReduce** (`tp2_dma_pack_fp8` → `cuMemcpyDtoHAsync_v2` → 1-thread GPU release/acquire `tp2_dma_sync_flag` → `cuMemcpyHtoDAsync_v2` → `tp2_dma_unpack_sum_fp8`). Moving PCIe transfers off SMs onto hardware Copy Engines achieves `5.56–6.42 GB/s` effective AllReduce throughput (`~11–13 GB/s` full-duplex PCIe Gen4) with zero CPU syncs and `0` `racecheck` hazards, boosting `2×` prefill by `+99%`–`+247%` across all 4 models (`LUNATIC_TP_DMA_BF16=1` for exact BF16 DMA, `LUNATIC_TP_NO_DMA=1` to disable).
 
