@@ -1176,6 +1176,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_gdn_prep_m4(const __grid
             if (lane == 0) sm[wid] = ss;
             __syncthreads();
             float inv = rsqrtf(sm[0] + sm[1] + sm[2] + sm[3] + pos_eps);
+            __syncthreads();
             y *= inv;
         }
         a.qkv_silu[(int64_t)m * conv_dim + c] = y;

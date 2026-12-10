@@ -415,8 +415,8 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// O(1)-per-token incremental UTF-8 decoder: decodes each token's raw bytes once,
-/// holding back only incomplete trailing UTF-8 sequences across chunks.
+/// O(1)-per-token incremental UTF-8 decoder: uses pre-decoded token byte slices with
+/// zero per-token `Vec<u8>` allocation, holding back only incomplete trailing UTF-8 sequences.
 async fn deltas(
     job: &Job,
     mut rx: mpsc::UnboundedReceiver<u32>,
@@ -426,8 +426,16 @@ async fn deltas(
     let mut count = 0usize;
     while let Some(t) = rx.recv().await {
         count += 1;
-        if let Ok(bytes) = job.tok.decode_bytes(&[t]) {
-            pending.extend_from_slice(&bytes);
+        if let Some(bytes) = job.tok.token_bytes_slice(t) {
+            if pending.is_empty() {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    if !s.is_empty() && !emit(s.to_owned()) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            pending.extend_from_slice(bytes);
             let end = utf8_boundary(&pending);
             if end > 0 {
                 let delta = String::from_utf8_lossy(&pending[..end]).into_owned();
