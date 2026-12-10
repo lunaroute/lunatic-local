@@ -222,10 +222,27 @@ fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Resolve the advertised model ID from GGUF `general.name`, falling back to the
+/// model file stem when metadata is missing, blank, or the generic placeholder `"Model"`.
+pub fn resolve_model_name(meta_name: Option<&str>, model_path: &Path) -> String {
+    if let Some(name) = meta_name.map(str::trim) {
+        if !name.is_empty() && !name.eq_ignore_ascii_case("model") {
+            return name.to_string();
+        }
+    }
+    if let Some(stem) = model_path.file_stem().and_then(|s| s.to_str()).map(str::trim) {
+        if !stem.is_empty() {
+            return stem.to_string();
+        }
+    }
+    "lunatic-local".to_string()
+}
+
 pub struct Engine {
     pub backend: Backend,
     pub tok: Arc<Tokenizer>,
     pub model_name: String,
+    pub max_model_len: u32,
     extra_stops: Vec<u32>,
 }
 
@@ -387,10 +404,12 @@ impl Engine {
                         .and_then(|s| s.to_str())
                         .unwrap_or("qwen4-35b-a3b")
                         .to_string();
+                    let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {
                         backend: Backend::Cuda(CudaGraph::Qwen4Hf(Box::new(runner))),
                         tok,
                         model_name,
+                        max_model_len,
                         extra_stops,
                     });
                 }
@@ -416,10 +435,12 @@ impl Engine {
                     .and_then(|s| s.to_str())
                     .unwrap_or("inkling-2-mini")
                     .to_string();
+                let max_model_len = runner.slot_ctx_cap() as u32;
                 return Ok(Self {
                     backend: Backend::Cuda(CudaGraph::Engine(Box::new(runner))),
                     tok,
                     model_name,
+                    max_model_len,
                     extra_stops,
                 });
             }
@@ -443,7 +464,7 @@ impl Engine {
                 let arch = g.meta.get_str("general.architecture").unwrap_or("");
                 if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
-                    let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                     let is_qwen4 = arch == "qwen4exp";
                     let is_flint = arch == "flint";
                     let is_qwen35 = arch == "qwen35";
@@ -512,10 +533,12 @@ impl Engine {
                             }
                         }
                     }
+                    let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {
                         backend: Backend::Cuda(CudaGraph::Engine(Box::new(runner))),
                         tok,
                         model_name,
+                        max_model_len,
                         extra_stops,
                     });
                 }
@@ -656,11 +679,12 @@ impl Engine {
             } else {
                 None
             };
-            let model_name = g.meta.get_str("general.name").unwrap_or("lunatic-local").to_string();
+            let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
             return Ok(Self {
                 backend: Backend::Vulkan { g, sc, gpu, graph, vision },
                 tok,
                 model_name,
+                max_model_len: ctx,
                 extra_stops,
             });
         }
@@ -1045,7 +1069,7 @@ impl Engine {
                                 temp: sc.temp,
                                 top_k: sc.top_k as usize,
                                 top_p: sc.top_p,
-                                min_p: 0.0,
+                                min_p: sc.min_p,
                             },
                             seed,
                         )
@@ -1458,7 +1482,7 @@ pub fn drain_generation_queue(
                                             temp: c.temp,
                                             top_k: c.top_k as usize,
                                             top_p: c.top_p,
-                                            min_p: 0.0,
+                                            min_p: c.min_p,
                                         },
                                         seed.wrapping_add(((*sl as u64 + 1) ^ (idx as u64 * 0x9E37_79B9)).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
                                     )
