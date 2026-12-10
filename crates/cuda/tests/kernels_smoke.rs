@@ -1221,3 +1221,77 @@ fn bf16_small_m_gemv_and_gemm_m16_match_cpu_and_pass_racecheck() -> Result<()> {
     stream.synchronize()?;
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn device_embed_policy_respects_vram_headroom_and_overrides() {
+    use cuda::runtime::should_prefer_device_embed;
+    const GIB: usize = 1 << 30;
+    let emb = 1_500_000_000usize; // ~1.4 GiB token_embd
+
+    // 24 GiB RTX 3090 and 32 GiB RTX 5090 stay HostMapped by default
+    assert!(!should_prefer_device_embed(24 * GIB, 23 * GIB, emb, false, false));
+    assert!(!should_prefer_device_embed(32 * GIB, 31 * GIB, emb, false, false));
+
+    // 48 GiB RTX A6000 clean (47 GiB free) AND after 11.5 GiB Qwen4 PLE (35 GiB free) -> VRAM
+    assert!(should_prefer_device_embed(48 * GIB, 47 * GIB, emb, false, false));
+    assert!(should_prefer_device_embed(48 * GIB, 35 * GIB, emb, false, false));
+
+    // 48 GiB A6000 heavily occupied (< 24 GiB + emb free) -> safe HostMapped fallback
+    assert!(!should_prefer_device_embed(48 * GIB, 20 * GIB, emb, false, false));
+
+    // Explicit env overrides win
+    assert!(should_prefer_device_embed(24 * GIB, 23 * GIB, emb, true, false));
+    assert!(!should_prefer_device_embed(48 * GIB, 47 * GIB, emb, false, true));
+    assert!(!should_prefer_device_embed(48 * GIB, 47 * GIB, emb, true, true)); // force_host wins
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn prefill_split_k_uses_dynamic_sm_count() {
+    use cuda::qsc_cuda::compute_prefill_split_k;
+    assert_eq!(compute_prefill_split_k(7, 4, 4, 82, 1), 3);
+    assert_eq!(compute_prefill_split_k(21, 2, 4, 84, 1), 2);
+    assert_eq!(compute_prefill_split_k(21, 1, 4, 84, 1), 4);
+    assert_eq!(compute_prefill_split_k(41, 1, 4, 82, 1), 2);
+    assert_eq!(compute_prefill_split_k(41, 1, 4, 84, 1), 3); // 84 SMs splits 41 tiles 3-way, 82 SMs splits 2-way
+    assert_eq!(compute_prefill_split_k(7, 4, 4, 84, 0), 1);  // non-F32 mode never split-K
+    assert_eq!(compute_prefill_split_k(8, 8, 4, 84, 1), 1);  // gn*gm > 42 stays split_k=1
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn vram_aware_prefill_chunk_and_prefix_slot_defaults() {
+    use cuda::runtime::{default_prefill_chunk, default_prefix_slots};
+    const GIB: usize = 1 << 30;
+    // 24 GiB RTX 3090 and 32 GiB RTX 5090 keep 512 at TP=1, 1024 at TP=2
+    assert_eq!(default_prefill_chunk(1, 24 * GIB), 512);
+    assert_eq!(default_prefill_chunk(1, 32 * GIB), 512);
+    assert_eq!(default_prefill_chunk(2, 24 * GIB), 1024);
+    // 48 GiB RTX A6000 unlocks 2048 chunk (MoE prefill +38-41%; dense Qwen3.5 clamps at 1024)
+    assert_eq!(default_prefill_chunk(1, 48 * GIB), 2048);
+    assert_eq!(default_prefill_chunk(2, 48 * GIB), 2048);
+
+    // Prefix slots scale up to 4 on 48 GiB cards up to 128K ctx while keeping 24 GiB unchanged
+    assert_eq!(default_prefix_slots(24 * GIB, 32_768), 3);
+    assert_eq!(default_prefix_slots(24 * GIB, 131_072), 2);
+    assert_eq!(default_prefix_slots(48 * GIB, 32_768), 4);
+    assert_eq!(default_prefix_slots(48 * GIB, 131_072), 4);
+    assert_eq!(default_prefix_slots(48 * GIB, 262_144), 2);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn device_total_mem_queries_without_context_creation() {
+    use cuda::runtime::{min_device_total_vram_bytes, Device};
+    if cuda::runtime::has_cuda_gpu() {
+        let d0 = Device::get(0).expect("device 0");
+        let tot = d0.total_mem().expect("cuDeviceTotalMem_v2");
+        assert!(tot > 0);
+        assert_eq!(min_device_total_vram_bytes(1, Some("0")), tot);
+    }
+    // Invalid device spec returns 0 safely instead of panicking or touching GPU 0
+    assert_eq!(min_device_total_vram_bytes(1, Some("999")), 0);
+}
+
+

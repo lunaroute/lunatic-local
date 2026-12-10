@@ -2910,22 +2910,38 @@ LF_DEV void qsc_moe_w13_hmma_bf16_impl(const QscMoeArgs& a) {
         const uint8_t* w_rc = exp_c + (int64_t)r_in_exp * rc_stride;
         const uint8_t* w_rp = exp_p + (int64_t)r_in_exp * rp_stride;
 
+        int tok_ms[2];
+#pragma unroll
+        for (int ms = 0; ms < 2; ++ms) {
+            int pid = s_pairs[ms * 16 + xr0];
+            tok_ms[ms] = (pid >= 0) ? (pid / a.top_k) : -1;
+        }
         float acc[4][4] = {{0.f}};
         for (int b64 = 0; b64 < n_b64; ++b64) {
             int k0 = b64 * 64;
 #pragma unroll
             for (int ms = 0; ms < 2; ++ms) {
                 int mr = ms * 16 + xr0;
-                int pid = s_pairs[mr];
                 bf16_t* dst = &s_x[mr][xc8];
-                if (pid >= 0) {
-                    int tok = pid / a.top_k;
-                    *(uint4*)dst = __ldg((const uint4*)(a.x_bf16 + (int64_t)tok * a.hidden + k0 + xc8));
+                int tok = tok_ms[ms];
+#if LF_ARCH >= 800
+                if (tok >= 0) {
+                    uint32_t sa = lf_smem_u32(dst);
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(a.x_bf16 + (int64_t)tok * a.hidden + k0 + xc8) : "memory");
                 } else {
                     *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
                 }
+#else
+                *(uint4*)dst = (tok >= 0) ? __ldg((const uint4*)(a.x_bf16 + (int64_t)tok * a.hidden + k0 + xc8)) : make_uint4(0u, 0u, 0u, 0u);
+#endif
             }
+#if LF_ARCH >= 800
+            lf_cp_async_commit();
+#endif
             qsc_dequant32_to_bf16<FMT>(w_rc, w_rp, b64 * 2 + tk32, esc, lut_u16, &s_w[nr_w][tk32 * 32]);
+#if LF_ARCH >= 800
+            lf_cp_async_wait<0>();
+#endif
             __syncthreads();
 
 #pragma unroll

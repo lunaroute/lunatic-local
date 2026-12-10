@@ -192,6 +192,13 @@ impl Device {
         Ok(self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?.max(0) as usize)
     }
 
+    /// Queries total device memory via `cuDeviceTotalMem_v2` without creating or retaining a CUDA context.
+    pub fn total_mem(&self) -> Result<usize> {
+        let mut bytes = 0usize;
+        check(unsafe { sys::cuDeviceTotalMem_v2(&mut bytes, self.raw) }, "cuDeviceTotalMem_v2")?;
+        Ok(bytes)
+    }
+
     pub fn can_access_peer(&self, peer: &Device) -> Result<bool> {
         if self.raw == peer.raw {
             return Ok(true);
@@ -202,6 +209,40 @@ impl Device {
             "cuDeviceCanAccessPeer",
         )?;
         Ok(can != 0)
+    }
+
+    /// Returns bidirectional P2P performance rank (`CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK`,
+    /// lower = faster, e.g. NVLink < PCIe P2P) if direct peer access is supported in both directions.
+    pub fn p2p_perf_rank(&self, peer: &Device) -> Option<i32> {
+        if self.raw == peer.raw {
+            return None;
+        }
+        if !self.can_access_peer(peer).ok()? || !peer.can_access_peer(self).ok()? {
+            return None;
+        }
+        let mut r01 = 0i32;
+        let mut r10 = 0i32;
+        let ok01 = unsafe {
+            sys::cuDeviceGetP2PAttribute(
+                &mut r01,
+                sys::CUdevice_P2PAttribute::CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK,
+                self.raw,
+                peer.raw,
+            )
+        } == sys::CUresult::CUDA_SUCCESS;
+        let ok10 = unsafe {
+            sys::cuDeviceGetP2PAttribute(
+                &mut r10,
+                sys::CUdevice_P2PAttribute::CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK,
+                peer.raw,
+                self.raw,
+            )
+        } == sys::CUresult::CUDA_SUCCESS;
+        if ok01 && ok10 {
+            Some(r01.max(r10))
+        } else {
+            None
+        }
     }
 }
 
@@ -370,6 +411,41 @@ pub unsafe fn copy_htod_raw_async(dst_dev: u64, src_host: *const u8, bytes: usiz
     check(
         unsafe { sys::cuMemcpyHtoDAsync_v2(dst_dev, src_host as *const c_void, bytes, stream.raw()) },
         "cuMemcpyHtoDAsync_v2",
+    )
+}
+
+/// Async Peer-to-Peer Device DMA copy using the hardware Copy Engine (`cuMemcpyPeerAsync`, or
+/// `cuMemcpyDtoDAsync_v2` when both contexts are identical for single-GPU simulated TP=2 tests).
+pub unsafe fn copy_peer_raw_async(
+    dst_dev: u64,
+    dst_ctx_raw: usize,
+    src_dev: u64,
+    src_ctx_raw: usize,
+    bytes: usize,
+    stream: &Stream,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let _g = CtxGuard::push(stream.context().raw())?;
+    if dst_ctx_raw == src_ctx_raw {
+        return check(
+            unsafe { sys::cuMemcpyDtoDAsync_v2(dst_dev, src_dev, bytes, stream.raw()) },
+            "cuMemcpyDtoDAsync_v2",
+        );
+    }
+    check(
+        unsafe {
+            sys::cuMemcpyPeerAsync(
+                dst_dev,
+                dst_ctx_raw as sys::CUcontext,
+                src_dev,
+                src_ctx_raw as sys::CUcontext,
+                bytes,
+                stream.raw(),
+            )
+        },
+        "cuMemcpyPeerAsync",
     )
 }
 
@@ -604,6 +680,63 @@ impl Drop for HostMappedBuffer {
     }
 }
 
+/// Default prefill chunk size: `2048` on 48+ GiB GPUs (e.g. RTX A6000, +38–41% MoE `pp2048`/`pp4096`
+/// for ~0.4–0.7 GiB scratch; dense `Qwen3.5` clamps to `1024`), `1024` on `TP >= 2` 24/32 GiB GPUs,
+/// and `512` on `TP=1` 24/32 GiB GPUs.
+pub fn default_prefill_chunk(tp_size: usize, total_vram_bytes: usize) -> usize {
+    if total_vram_bytes >= 40 * (1usize << 30) {
+        2048
+    } else if tp_size > 1 {
+        1024
+    } else {
+        512
+    }
+}
+
+/// Default GPU `PrefixSlot` count: scales up to `4` on 48+ GiB GPUs (up to 128K context)
+/// while keeping 24/32 GiB footprints unchanged (`3` <= 64K, `2` > 64K).
+pub fn default_prefix_slots(total_vram_bytes: usize, ctx_len: usize) -> usize {
+    if total_vram_bytes >= 40 * (1usize << 30) && ctx_len <= 131_072 {
+        4
+    } else if ctx_len <= 65_536 {
+        3
+    } else {
+        2
+    }
+}
+
+/// Query minimum total VRAM across the target `TP` device(s) using `cuDeviceTotalMem_v2`
+/// (zero CUDA context creation on excluded GPUs; honors `--devices` / `LUNATIC_DEVICES`).
+pub fn min_device_total_vram_bytes(tp_size: usize, explicit_devices: Option<&str>) -> usize {
+    let Ok(devs) = crate::tp::resolve_tp_devices(tp_size.max(1), explicit_devices) else {
+        return 0;
+    };
+    devs.iter()
+        .filter_map(|d| d.total_mem().ok())
+        .min()
+        .unwrap_or(0)
+}
+
+/// Returns `true` when `token_embd` should reside in GPU VRAM rather than pinned host RAM:
+/// keeps 24/32 GiB cards host-mapped by default, promotes 48+ GiB cards (e.g. RTX A6000) when
+/// at least 24 GiB headroom remains after the embedding table, and honors `INK_HOST_EMBED`/`INK_DEVICE_EMBED`.
+pub fn should_prefer_device_embed(
+    total_vram_bytes: usize,
+    free_vram_bytes: usize,
+    embed_bytes: usize,
+    force_device: bool,
+    force_host: bool,
+) -> bool {
+    if force_host {
+        return false;
+    }
+    if force_device {
+        return true;
+    }
+    const GIB: usize = 1 << 30;
+    total_vram_bytes >= 40 * GIB && free_vram_bytes >= embed_bytes.saturating_add(24 * GIB)
+}
+
 /// Device-accessible weight buffer backed either by pinned host RAM (`HostMapped`) or GPU VRAM (`Device`).
 pub enum MemBuffer {
     Device(DeviceBuffer),
@@ -611,10 +744,19 @@ pub enum MemBuffer {
 }
 
 impl MemBuffer {
-    /// Attempts `CU_MEMHOSTALLOC_DEVICEMAP` pinned allocation first (unless `INK_DEVICE_EMBED=1`),
-    /// falling back cleanly to `DeviceBuffer` if `RLIMIT_MEMLOCK` is restricted (e.g. unprivileged Docker).
+    /// Places buffer in GPU VRAM when `should_prefer_device_embed` returns `true` (e.g. 48 GiB A6000
+    /// or `INK_DEVICE_EMBED=1`), otherwise attempts `CU_MEMHOSTALLOC_DEVICEMAP` pinned host RAM first,
+    /// falling back cleanly to `DeviceBuffer` if `RLIMIT_MEMLOCK` is restricted.
     pub fn upload_host_mapped_or_device(ctx: &Context, bytes: &[u8]) -> Result<Self> {
-        if !crate::runner::env_flag("INK_DEVICE_EMBED") {
+        let (free_vram, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let prefer_device = should_prefer_device_embed(
+            total_vram,
+            free_vram,
+            bytes.len(),
+            crate::runner::env_flag("INK_DEVICE_EMBED"),
+            crate::runner::env_flag("INK_HOST_EMBED"),
+        );
+        if !prefer_device {
             if let Ok(hm) = HostMappedBuffer::from_bytes(ctx, bytes) {
                 let p = hm.ptr();
                 return Ok(Self::HostMapped(Arc::new(hm), p));
@@ -730,6 +872,11 @@ impl Module {
             || name.starts_with("q4_gdn_wy32_")
             || name == "q4_qsa_prefill_tc"
             || name == "fl_attn_prefill_tc"
+            || name == "ink2_w8a16_hmma_bf16_128x128"
+            || name == "ink2_nvfp4_w13_swiglu"
+            || name == "ink2_nvfp4_w2"
+            || name == "ink2_mxfp8_w13_swiglu"
+            || name == "ink2_mxfp8_w2"
         {
             // Unlock full 100 KiB shared memory carveout on sm_86 so 40 KiB double-buffered HMMA tiles run at 2 CTAs/SM!
             let _ = unsafe {
@@ -899,6 +1046,7 @@ pub fn kernel_names_from_elf(image: &[u8]) -> Result<Vec<String>> {
 pub struct Kernels {
     ctx: Context,
     pub sm: Sm,
+    pub sm_count: u32,
     _modules: Vec<Module>,
     funcs: HashMap<String, Function>,
 }
@@ -957,7 +1105,8 @@ impl Kernels {
             }
             modules.push(m);
         }
-        Ok(Self { ctx: ctx.clone(), sm, _modules: modules, funcs })
+        let sm_count = ctx.device().sm_count().unwrap_or(82).max(1) as u32;
+        Ok(Self { ctx: ctx.clone(), sm, sm_count, _modules: modules, funcs })
     }
 
     pub fn has(&self, name: &str) -> bool {

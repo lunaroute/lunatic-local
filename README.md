@@ -10,7 +10,8 @@ kernels, native speculative decoding, and zero-bloat serving.
 | Platform | Backend | Status |
 |---|---|---|
 | **NVIDIA Blackwell** (RTX 5090, `sm_120a`, 32 GB GDDR7) | CUDA (native FP4/FP8 MMA + CUDA Graphs) | **Supported** (tuned & benchmarked) |
-| **NVIDIA Ampere** (1× or 2× RTX 3090 PCIe `TP=1\|2`, `sm_86`, 24/48 GB GDDR6X) | CUDA (native `IMMA.16816` `2*E2M1` + zero-NCCL PCIe `TP=2` CUDA Graphs) | **Supported** (tuned & benchmarked) |
+| **NVIDIA Ampere Workstation** (1× or 2× RTX A6000 PCIe / NVLink 3.0 `TP=1\|2`, `sm_86`, 48/96 GB GDDR6) | CUDA (`154.8 TFLOPS` `W8A16` + bit-exact `NVFP4→BF16` HMMA MoE + `IQ4_XS` header-cached 2-stage `IMMA.16832` + NVLink 3.0 / `PeerDmaFp8` + PCIe DMA overlap + auto 48 GB VRAM PLE/embed) | **Supported** (tuned & benchmarked) |
+| **NVIDIA Ampere Consumer** (1× or 2× RTX 3090 PCIe `TP=1\|2`, `sm_86`, 24/48 GB GDDR6X) | CUDA (native `IMMA.16816` `2*E2M1` + zero-NCCL PCIe `TP=2` CUDA Graphs) | **Supported** (tuned & benchmarked) |
 | **AMD RDNA 3.5 APUs** (Radeon 890M `gfx1150` / Strix Halo `gfx1151`, UMA) | Vulkan compute (`RADV`, INT8/FP16 WMMA + ACE) | **Supported** (tuned & benchmarked) |
 | **Intel Panther Lake** (Arc B390 / Xe3 iGPU, UMA) | Vulkan compute | **Supported** (tuned & benchmarked) |
 | **AMD discrete GPUs** (RDNA 3 / RDNA 4) | Vulkan compute (`RADV`) | **Supported** (Wave32 WMMA + Wave64 GEMV) |
@@ -114,6 +115,12 @@ cargo build --release --no-default-features --features cuda --bins
 
 # NVIDIA RTX 5090 @ 512K context (fits full 520K context + DSpark in 26.57 GiB VRAM!)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 524288
+
+# 1x or 2x NVIDIA RTX A6000 (48/96 GB, sm_86, auto VRAM PLE + VRAM token_embd + chunk=2048 + PeerDmaFp8):
+# Flint v1.1: 6,879 t/s (1x) / 8,311 t/s (2x) pp4096; Qwen4: 4,940 t/s (1x, full PLE in VRAM!) / 5,686 t/s (2x) pp2048; Inkling: 512K ctx on 1x (25.5 GiB) & 762.6 tok/s 64-slot (2x)
+./target/release/lunatic-local serve models/Flint-v1.1-NVFP4/Flint-v1.1-NVFP4.gguf --tp 1 --port 8080 --ctx 131072
+./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tp 1 --port 8080 --ctx 131072
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --slots 64 --ctx 4096 --port 8080
 
 # 1x NVIDIA RTX 3090 (24 GB, sm_86, TP=1): native HF (246.6 tok/s tg128, 19.14 GiB) or GGUF + DSpark (231.4 tok/s tg128, 17.09 GiB)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 1 --port 8080 --ctx 32768
@@ -402,6 +409,21 @@ Measured on the identical AMD EPYC 7262 + RTX 3090 PCIe host on `unsloth/Qwen3.5
 | **2× 3090** (PCIe) | `llama.cpp` `0a59041` CUDA (`-sm row` / `-sm layer`) | 1,907.1 t/s | 2,665.1 t/s | *`-sm row` fails to load* | 51.39 t/s *(0% scaling)* | — | — | ~7.9 GiB |
 
 Live HTTP E2E verified on `2× RTX 3090` (`TP=2`, `--ctx 131072`, `10,121 MiB / card` = `9.88 GiB / card`): `/v1/chat/completions`, `/v1/messages`, `/v1/decisions` (`3` Qs in **`611.0 ms`**, **`61.8%`** shared-state prefix cache hit, `disk_full=0.9881`, `action=clean_logs 0.9987`, `severity=0.9946`), and `/v1/systemone` (`2` Qs in **`536.2 ms`**, `sentiment=positive 0.9979`, `escalate=0.0161`).
+
+## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
+
+Measured live on full-power `300 W` `2× NVIDIA RTX A6000` (`sm_86`, 84 SMs, 48 GB GDDR6/card, un-nerfed `154.1 TFLOPS` BF16→FP32 / `308.6 TOPS` INT8, PCIe Gen4 x16 & `NV4` NVLink 3.0 `112.5 GB/s`) against clean upstream `llama.cpp` `3a4d304` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`). Dynamic 48/96 GiB VRAM policies (auto `TP=1` VRAM PLE, VRAM `token_embd`, auto `chunk=2048` MoE / `1024` dense, `4` GPU `PrefixSlot`s), `ink2_w8a16_hmma_bf16_128x128` + bit-exact `NVFP4→BF16` HMMA MoE (`+73%` Inkling `pp4096`), header-cached 2-stage `IMMA.16832`, single-buffered `cp.async.cg` `qsc_moe_w13_nvfp4_hmma`, single-wave `3 CTAs/SM` `q4_gdn_chunk16_tc`, NVLink-first device pairing + 3-way `DirectPush`/`PeerDmaBf16`/`PeerDmaFp8` auto-selection, and dense PCIe Copy-Engine DMA overlap run out of the box with zero env flags. See [`docs/superpowers/specs/2026-12-09-rtx-a6000-sm86-benchmarks.md`](docs/superpowers/specs/2026-12-09-rtx-a6000-sm86-benchmarks.md) and [`recipes/*/*-rtx-a6000.md`](recipes/flint-v1.1/flint-v1.1-rtx-a6000.md).
+
+| Model & Setup | `pp512` (t/s) | `pp2048` / `pp4096` (t/s) | `tg` Plain / Spec (t/s) | `llama.cpp` `3a4d304` `pp` / `tg` | NIAH / 64-Slot & VRAM / Card |
+|---|---:|---:|---:|---|---|
+| **Flint v1.1** (`NVFP4`) `1×` | **`4,817.6`** *(+22%)* | **`7,277.9`** (`pp4096`, **+83%**) | **`200.4` short / `194.7` @512** | `3,961` / `3,968` / `134.5` | **125K PASS** (`24.14 GiB`); `22.39 GiB` @ 8K |
+| **Flint v1.1** (`NVFP4`) `2×` PCIe / **NVLink** | **`6,185.9`** / **`7,211.9`** *(**+81%**)* | **`8,323.3`** / **`11,170.2`** (`pp4096`, **2.13×**) | **`210.4`** / **`214.1`** `@512` (**+60%**) | `3,977` / `5,237` / `133.5` | **125K PASS** (`12.54 GiB/card`); `11.69 GiB` @ 8K |
+| **Qwen4-35B-A3B** `1×` *(Auto VRAM PLE)* | **`3,914.9`** *(+44%)* | **`5,043.8`** (`pp2048`, **+53%**) | **`141.5` / `177.9`** (`nd=2`, **+69%**) | `2,717` / `3,298` / `105.6` | **125K PASS** (`68.6 ms` Turn-2 TTFT, `34.32 GiB` w/ full PLE!) |
+| **Qwen4-35B-A3B** `2×` PCIe / **NVLink** | **`4,868.5`** / **`5,320.7`** *(**+47%**)* | **`6,055.0`** / **`6,737.7`** (`pp2048`, **+49%**) | **`164.6–167.5`** / **`204.5–215.7`** (**1.94×**) | `3,628` / `4,526` / `111.0` | **125K PASS** (`57.3 ms` Turn-2 TTFT, `18.99 GiB/card`) |
+| **Inkling-2-Mini** `1×` (HF / GGUF) | **`2,498.1` / `2,507.7`** *(+14%)* | **`3,498.6` / `3,495.0`** (`pp4096`, **+73%**) | **`86.3`** / **`221.2`** (**2.73×**) | `2,207` / `2,017` / `80.9` | **512K ctx** (`25.54 GiB`, 128K NIAH PASS); **64-slot: `594.4 t/s`** |
+| **Inkling-2-Mini** `2×` PCIe / **NVLink** | **`3,010.3`** / **`3,228.6`** (**4.17×**) | **`4,000.6`** / **`4,413.9`** (`pp4096`, **5.81×**) | **`101.3–103.2`** / **`274.1–281.3`** (**9.41×**) | `775` / `760` / `29.9` | **64-slot HTTP: `762.6 t/s`** greedy (`10.0–11.6 GiB/card`) |
+| **Qwen3.5-27B** (`IQ4_XS`) `1×` | `1,636.4` | `1,639.9` (`pp2048`) | **`42.2`** *(WIN)* | `1,711` / `1,698` / `41.8` | **128K PASS** (`20.01 GiB`); `18.36 GiB` @ 8K |
+| **Qwen3.5-27B** (`IQ4_XS`) `2×` PCIe / **NVLink** | **`2,351.3`** / **`2,702.1`** *(**+59%**)* | `2,498.3` / **`2,827.8`** (`pp2048`, **+9%**) | **`69.2`** / **`70.0`** (**+67%**) | `1,696` / `2,605` / `41.9` | **128K PASS** (`12.45 GiB/card`); `10.58 GiB` @ 8K |
 
 ## Benchmarks (AMD RDNA 3.5 — Radeon 890M `gfx1150`, RADV Vulkan)
 

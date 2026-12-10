@@ -2,9 +2,9 @@
 //! HuggingFace safetensors directories (`Inkling-2-Mini`) and `.gguf` + `.qsc` sidecar checkpoints
 //! (`Inkling-2-Mini`, `Qwen4-35B-A3B`).
 
-use crate::flint::{FlintCuda, FLINT_DEFAULT_CHUNK_TP1, FLINT_DEFAULT_CHUNK_TP2};
-use crate::qwen35::{Qwen35Cuda, QWEN35_DEFAULT_CHUNK};
-use crate::qwen4::{PleModePref, Qwen4Cuda, QWEN4_DEFAULT_CHUNK};
+use crate::flint::FlintCuda;
+use crate::qwen35::Qwen35Cuda;
+use crate::qwen4::{PleModePref, Qwen4Cuda};
 use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 use crate::runtime::{Context, Device, Sm};
 use crate::tp::{resolve_tp_devices, Tp2Comm, TpTransportMode};
@@ -801,23 +801,25 @@ impl CudaEngine {
         let sc = sidecar::Sidecar::open(&sc_path)
             .with_context(|| format!("open sidecar {}", sc_path.display()))?;
 
+        let vram0 = devs.iter().filter_map(|d| d.total_mem().ok()).min().unwrap_or(0);
         if arch == "qwen4exp" {
             let n_draft = if opts.load_mtp { 1 } else { 0 };
             let ple_pref = PleModePref::from_env();
-            let def_ch = if tp_size <= 1 { QWEN4_DEFAULT_CHUNK } else { 1024 };
+            let def_ch = crate::runtime::default_prefill_chunk(tp_size, vram0);
             let eff_chunk = chunk.clamp(16, def_ch);
             return Self::open_qwen4_from_loaded(&g, &sc, ctx_len, eff_chunk, n_draft, None, ple_pref, tp_size, devices_spec);
         }
 
         if arch == "flint" {
-            let def_ch = if tp_size <= 1 { FLINT_DEFAULT_CHUNK_TP1 } else { FLINT_DEFAULT_CHUNK_TP2 };
+            let def_ch = crate::runtime::default_prefill_chunk(tp_size, vram0);
             let eff_chunk = chunk.min(def_ch).max(16);
             return Self::open_flint_from_loaded(&g, &sc, ctx_len, eff_chunk, tp_size, devices_spec);
         }
 
         if arch == "qwen35" {
             let n_draft = if opts.load_mtp { 1 } else { 0 };
-            let eff_chunk = chunk.min(QWEN35_DEFAULT_CHUNK).max(16);
+            let def_ch = crate::runtime::default_prefill_chunk(tp_size, vram0);
+            let eff_chunk = chunk.min(def_ch).max(16);
             return Self::open_qwen35_from_loaded(&g, &sc, ctx_len, eff_chunk, n_draft, tp_size, devices_spec);
         }
 

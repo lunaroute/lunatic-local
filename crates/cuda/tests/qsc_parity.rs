@@ -588,5 +588,61 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
             }
         }
     }
+
+    // Exercise `split_k > 1` (unaligned `b64_lo` across 256-elem IQ4_XS/Q4_K/Q5_K superblocks at `k = 512`) and `k = 64` single-step `Q8`!
+    for &(canon, k_sz) in &[
+        (Canonical::Iq4Xs, 512usize),
+        (Canonical::Q4K, 512),
+        (Canonical::Q5K, 512),
+        (Canonical::Q8, 512),
+        (Canonical::Q8, 64),
+    ] {
+        let rows_sk = 64usize;
+        let m_sk = 48usize;
+        let n_blks = rows_sk * k_sz / (canon.block_elems() as usize);
+        let bytes = finite_quant_blocks(canon, n_blks, 777 + k_sz as u64);
+        let dims = [k_sz as u64, rows_sk as u64];
+        let refs = [("w_sk.weight", &dims[..], ggml_type_id(canon), bytes)];
+        let gp = tmp.path().join(format!("sk_{canon:?}_{k_sz}.gguf"));
+        let sp = tmp.path().join(format!("sk_{canon:?}_{k_sz}.qsc"));
+        make_gguf(&gp, &refs);
+        let g2 = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g2, &sp, 4096)?;
+        let sc2 = sidecar::Sidecar::open(&sp)?;
+        let e2 = sc2.tensor("w_sk.weight").unwrap();
+        let ql2 = QscLinear::upload_full(&ctx, &sc2, "w_sk.weight", None, false)?;
+
+        let mut xb = Vec::with_capacity(m_sk * k_sz * 2);
+        let mut xf = Vec::with_capacity(m_sk);
+        for r in 0..m_sk {
+            let mut row = Vec::with_capacity(k_sz);
+            for c_i in 0..k_sz {
+                let bf = bf16::from_f32((((r * 29 + c_i) as f32) * 0.07).cos() * 1.1);
+                xb.extend_from_slice(&bf.to_bits().to_le_bytes());
+                row.push(bf.to_f32());
+            }
+            xf.push(row);
+        }
+        let d_x = DeviceBuffer::alloc(&ctx, xb.len())?;
+        d_x.write(0, &xb)?;
+        let d_xq = DeviceBuffer::alloc(&ctx, m_sk * k_sz)?;
+        let d_xds = DeviceBuffer::alloc(&ctx, m_sk * (k_sz / 16) * 8)?;
+        let d_out = DeviceBuffer::alloc(&ctx, m_sk * rows_sk * 4)?;
+        ql2.launch(&kernels, &stream, d_x.ptr(), (d_xq.ptr(), d_xds.ptr()), d_out.ptr(), m_sk, 1, 0.0, 0)?;
+        stream.synchronize()?;
+        let mut raw = vec![0u8; m_sk * rows_sk * 4];
+        d_out.read(0, &mut raw)?;
+        let got: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        for mr in 0..m_sk {
+            let want = gemv_ref(canon, sc2.codes(e2), sc2.params(e2), rows_sk as u64, k_sz as u64, &xf[mr]);
+            let row_max = want.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
+            // `qsc_quant_x_q8_1_16` uses round-to-even (`__float2int_rn`) vs Rust `f32::round` ties-away-from-zero
+            let tol = row_max * 5e-3 + 0.1;
+            for c_i in 0..rows_sk {
+                let diff = (got[mr * rows_sk + c_i] - want[c_i]).abs();
+                assert!(diff < tol, "split_k/k64 {canon:?} k={k_sz} row={mr} col={c_i}: diff={diff} tol={tol}");
+            }
+        }
+    }
     Ok(())
 }

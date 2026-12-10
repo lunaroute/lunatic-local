@@ -4255,6 +4255,199 @@ LF_KERNEL(ink2_fp8_tc_gemm_64x64, Ink2Fp8TcGemmArgs) {
     }
 }
 
+// Ampere (`sm_80`/`sm_86`, no hardware FP8 TC) fused `W8(E4M3/MXFP8) x A16(BF16)` `128x128x64` `HMMA.16816.F32.BF16` GEMM:
+// - Reads raw `a.x_q` as `const bf16_t*` directly via `cp.async.cg` (zero `ink2_mxfp8_quant_x` launches!).
+// - Unpacks `E4M3` (+ per-32 `UE8M0` scale for MXFP8) -> `bf16_t` ONCE into `s_w[128][72]` in parallel with `cp.async.cg`.
+// - Runs pure `64 x HMMA.16816.F32.BF16` per warp (`154.8 TFLOPS` on RTX A6000) with zero inner-loop FP32 scale ops!
+// `grid = [ceil(M / 128), ceil(N / 128), 1], block = [256, 1, 1]`, `36 KiB` smem -> `2 CTAs/SM` under 100 KiB carveout.
+extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x128(
+    const __grid_constant__ Ink2Fp8TcGemmArgs a
+) {
+    __shared__ __align__(128) bf16_t s_w[128][72];
+    __shared__ __align__(128) bf16_t s_x[128][72];
+
+    int M = a.m;
+    int N = a.n;
+    int K = a.k;
+    int m_cta = (int)blockIdx.x * 128;
+    int n_cta = (int)blockIdx.y * 128;
+    if (n_cta >= N || m_cta >= M || K <= 0 || (K & 63) != 0) return;
+
+    const bool is_mxfp8_w = (a.mode & 16) != 0;
+    const int out_mode = a.mode & 15;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t0 = lane & 3;
+    int wn = wid & 3;
+    int wm = wid >> 2;
+    int n_steps = K >> 6;
+    int k32_steps = K >> 5;
+
+    const bf16_t* xb = (const bf16_t*)a.x_q;
+    int nr_w = tid >> 1;      // 0..127
+    int tk32 = tid & 1;       // 0..1 (32 E4M3 weights = 1 MXFP8 block per thread!)
+    int xr0 = tid >> 3;       // 0..31
+    int xc8 = (tid & 7) * 8;  // 0, 8, ..., 56
+    int r_glob = n_cta + nr_w;
+    bool r_ok = (r_glob < N);
+    const uint8_t* w_row = r_ok ? (a.w_codes + (int64_t)r_glob * K) : nullptr;
+    const uint8_t* ws_row = (r_ok && is_mxfp8_w) ? ((const uint8_t*)a.w_scales + (int64_t)r_glob * k32_steps) : nullptr;
+
+    float acc[2][8][4];
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+#pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+            acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0.f;
+        }
+    }
+
+    auto unpack_e4m3_x8_bf16 = [](uint4 raw, bool scale_en, uint32_t sc2, bf16_t* dst16) {
+        uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t w = words[j];
+            uint32_t b0 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(w & 0xFFFFu));
+            uint32_t b1 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(w >> 16));
+            if (scale_en) {
+#if LF_ARCH >= 800
+                asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(b0) : "r"(b0), "r"(sc2), "r"(0u));
+                asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(b1) : "r"(b1), "r"(sc2), "r"(0u));
+#else
+                bf16_t* p0 = (bf16_t*)&b0;
+                bf16_t* p1 = (bf16_t*)&b1;
+                float s = lf_bf(*(const bf16_t*)&sc2);
+                p0[0] = lf_tobf(lf_bf(p0[0]) * s); p0[1] = lf_tobf(lf_bf(p0[1]) * s);
+                p1[0] = lf_tobf(lf_bf(p1[0]) * s); p1[1] = lf_tobf(lf_bf(p1[1]) * s);
+#endif
+            }
+            *(uint32_t*)(dst16 + j * 4 + 0) = b0;
+            *(uint32_t*)(dst16 + j * 4 + 2) = b1;
+        }
+    };
+
+    for (int step = 0; step < n_steps; ++step) {
+        int k0 = step * 64;
+#pragma unroll
+        for (int ms = 0; ms < 4; ++ms) {
+            int mr = ms * 32 + xr0;
+            int mg = m_cta + mr;
+            bf16_t* dst = &s_x[mr][xc8];
+#if LF_ARCH >= 800
+            if (mg < M) {
+                uint32_t sa = (uint32_t)__cvta_generic_to_shared(dst);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(xb + (int64_t)mg * K + k0 + xc8) : "memory");
+            } else {
+                *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+#else
+            *(uint4*)dst = (mg < M) ? __ldg((const uint4*)(xb + (int64_t)mg * K + k0 + xc8)) : make_uint4(0u, 0u, 0u, 0u);
+#endif
+        }
+#if LF_ARCH >= 800
+        asm volatile("cp.async.commit_group;\n");
+#endif
+
+        bf16_t* wd = &s_w[nr_w][tk32 * 32];
+        if (r_ok) {
+            uint4 w0 = __ldg((const uint4*)(w_row + k0 + tk32 * 32 + 0));
+            uint4 w1 = __ldg((const uint4*)(w_row + k0 + tk32 * 32 + 16));
+            uint32_t sc2 = 0u;
+            if (is_mxfp8_w) {
+                uint8_t sb = __ldg(ws_row + step * 2 + tk32);
+                float sc = (sb == 0u) ? 0.f : lf_e8m0_value(sb);
+                uint16_t sb_bf = (uint16_t)(__float_as_uint(sc) >> 16);
+                sc2 = (uint32_t)sb_bf | ((uint32_t)sb_bf << 16);
+            }
+            unpack_e4m3_x8_bf16(w0, is_mxfp8_w, sc2, wd + 0);
+            unpack_e4m3_x8_bf16(w1, is_mxfp8_w, sc2, wd + 16);
+        } else {
+            *(uint4*)(wd + 0)  = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)(wd + 8)  = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)(wd + 16) = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)(wd + 24) = make_uint4(0u, 0u, 0u, 0u);
+        }
+
+#if LF_ARCH >= 800
+        asm volatile("cp.async.wait_group 0;\n");
+#endif
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            int ko = ks * 16;
+            uint32_t af0[4], af1[4];
+#if LF_ARCH >= 800
+            {
+                int r0 = wn * 32 + (lane & 15);
+                int c0 = ko + ((lane >> 4) * 8);
+                uint32_t sa0 = (uint32_t)__cvta_generic_to_shared(&s_w[r0][c0]);
+                uint32_t sa1 = (uint32_t)__cvta_generic_to_shared(&s_w[r0 + 16][c0]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(af0[0]), "=r"(af0[1]), "=r"(af0[2]), "=r"(af0[3]) : "r"(sa0));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(af1[0]), "=r"(af1[1]), "=r"(af1[2]), "=r"(af1[3]) : "r"(sa1));
+            }
+#else
+            int nr0 = wn * 32, nr1 = nr0 + 16;
+            af0[0] = *(const uint32_t*)&s_w[nr0 + g][ko + 2 * t0];
+            af0[1] = *(const uint32_t*)&s_w[nr0 + 8 + g][ko + 2 * t0];
+            af0[2] = *(const uint32_t*)&s_w[nr0 + g][ko + 8 + 2 * t0];
+            af0[3] = *(const uint32_t*)&s_w[nr0 + 8 + g][ko + 8 + 2 * t0];
+            af1[0] = *(const uint32_t*)&s_w[nr1 + g][ko + 2 * t0];
+            af1[1] = *(const uint32_t*)&s_w[nr1 + 8 + g][ko + 2 * t0];
+            af1[2] = *(const uint32_t*)&s_w[nr1 + g][ko + 8 + 2 * t0];
+            af1[3] = *(const uint32_t*)&s_w[nr1 + 8 + g][ko + 8 + 2 * t0];
+#endif
+#pragma unroll
+            for (int mp = 0; mp < 4; ++mp) {
+                int mb = wm * 64 + mp * 16;
+                uint32_t bf[4];
+#if LF_ARCH >= 800
+                int rb = mb + (lane & 7) + (((lane >> 4) & 1) * 8);
+                int cb = ko + (((lane >> 3) & 1) * 8);
+                uint32_t sb_a = (uint32_t)__cvta_generic_to_shared(&s_x[rb][cb]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(bf[0]), "=r"(bf[1]), "=r"(bf[2]), "=r"(bf[3]) : "r"(sb_a));
+#else
+                bf[0] = *(const uint32_t*)&s_x[mb + g][ko + 2 * t0];
+                bf[1] = *(const uint32_t*)&s_x[mb + g][ko + 8 + 2 * t0];
+                bf[2] = *(const uint32_t*)&s_x[mb + 8 + g][ko + 2 * t0];
+                bf[3] = *(const uint32_t*)&s_x[mb + 8 + g][ko + 8 + 2 * t0];
+#endif
+                ink2_mma_bf16_m16n8k16_mtp(acc[0][2 * mp + 0], af0, bf[0], bf[1]);
+                ink2_mma_bf16_m16n8k16_mtp(acc[0][2 * mp + 1], af0, bf[2], bf[3]);
+                ink2_mma_bf16_m16n8k16_mtp(acc[1][2 * mp + 0], af1, bf[0], bf[1]);
+                ink2_mma_bf16_m16n8k16_mtp(acc[1][2 * mp + 1], af1, bf[2], bf[3]);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        int n0 = n_cta + wn * 32 + ni * 16 + g;
+        int n1 = n0 + 8;
+        float ws0 = is_mxfp8_w ? 1.f : ((n0 < N) ? __ldg(a.w_scales + n0) : 0.f);
+        float ws1 = is_mxfp8_w ? 1.f : ((n1 < N) ? __ldg(a.w_scales + n1) : 0.f);
+#pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+            int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0;
+            int m1 = m0 + 1;
+            if (m0 < M) {
+                if (n0 < N) ink2_w8a16_write_elem(a.out, (int64_t)m0 * N + n0, n0, acc[ni][mi][0] * ws0, out_mode, a.softcap, a.unpadded_n);
+                if (n1 < N) ink2_w8a16_write_elem(a.out, (int64_t)m0 * N + n1, n1, acc[ni][mi][2] * ws1, out_mode, a.softcap, a.unpadded_n);
+            }
+            if (m1 < M) {
+                if (n0 < N) ink2_w8a16_write_elem(a.out, (int64_t)m1 * N + n0, n0, acc[ni][mi][1] * ws0, out_mode, a.softcap, a.unpadded_n);
+                if (n1 < N) ink2_w8a16_write_elem(a.out, (int64_t)m1 * N + n1, n1, acc[ni][mi][3] * ws1, out_mode, a.softcap, a.unpadded_n);
+            }
+        }
+    }
+}
+
 // Pure-cubin BF16 Tensor-Core GEMM (`M > 16`, `grid = [ceil(N / 64), ceil(M / 64), 1], block = [128, 1, 1]`):
 // Replaces cuBLAS (`CUBLAS_COMPUTE_32F`) across all `BF16 -> BF16` (`mode = 0`), `BF16 -> F32` (`mode = 1`),
 // and `BF16 -> softcap F32` (`mode = 2`, `_pad = unpadded_n`) GEMMs (`36 KiB` static smem -> 2 CTAs/SM!).
