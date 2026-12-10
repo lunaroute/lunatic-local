@@ -455,7 +455,7 @@ void main() {
         uint gqa_rep = pc.n_head / pc.n_kv;
         uint kvh = h / gqa_rep;
         uint q_off = (tok_m * pc.n_head + h) * hd;
-        float qv = b0f.f[q_off + t] * pc.f0; // pre-scale q by 1/sqrt(hd)
+        float qv = b0f.f[q_off + t] * (pc.f0 * 1.4426950408889634); // pre-scale q by (1/sqrt(hd)) * log2(e) for native exp2!
 
         uint head_u32 = (KV_Q8 != 0u) ? 68u : hd2;
         uint slot_stride = 2u * pc.n_kv * head_u32;
@@ -477,8 +477,8 @@ void main() {
                 barrier();
                 float score = sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7];
                 float m_new = max(m_max, score);
-                float alpha = exp(m_max - m_new);
-                float w = exp(score - m_new);
+                float alpha = exp2(m_max - m_new);
+                float w = exp2(score - m_new);
                 float vv = load_kv_b2(v_layer_base + p_off, t, warp);
                 acc = acc * alpha + w * vv;
                 l_sum = l_sum * alpha + w;
@@ -510,11 +510,11 @@ void main() {
                 float s2 = sm2[0]+sm2[1]+sm2[2]+sm2[3]+sm2[4]+sm2[5]+sm2[6]+sm2[7];
                 float s3 = sm3[0]+sm3[1]+sm3[2]+sm3[3]+sm3[4]+sm3[5]+sm3[6]+sm3[7];
                 float m_new = max(m_max, max(max(s0, s1), max(s2, s3)));
-                float alpha = exp(m_max - m_new);
-                float w0 = exp(s0 - m_new);
-                float w1 = exp(s1 - m_new);
-                float w2 = exp(s2 - m_new);
-                float w3 = exp(s3 - m_new);
+                float alpha = exp2(m_max - m_new);
+                float w0 = exp2(s0 - m_new);
+                float w1 = exp2(s1 - m_new);
+                float w2 = exp2(s2 - m_new);
+                float w3 = exp2(s3 - m_new);
                 float v0 = load_kv_b2(v_layer_base + o0, t, warp);
                 float v1 = load_kv_b2(v_layer_base + o1, t, warp);
                 float v2 = load_kv_b2(v_layer_base + o2, t, warp);
@@ -532,8 +532,8 @@ void main() {
                 barrier();
                 float score = sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7];
                 float m_new = max(m_max, score);
-                float alpha = exp(m_max - m_new);
-                float w = exp(score - m_new);
+                float alpha = exp2(m_max - m_new);
+                float w = exp2(score - m_new);
                 float vv = load_kv_b2(v_layer_base + p_off, t, warp);
                 acc = acc * alpha + w * vv;
                 l_sum = l_sum * alpha + w;

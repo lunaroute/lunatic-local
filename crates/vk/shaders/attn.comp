@@ -98,7 +98,7 @@ void main() {
             vec2 kk = unpackHalf2x16(K[kb + ip]);
             acc += A[qb + i] * kk.x + A[qb + i + 1u] * kk.y;
         }
-        acc *= sc;
+        acc *= sc * 1.4426950408889634;
         scr[h * pc.ctx + p] = acc;
         lmax = max(lmax, acc);
     }
@@ -110,10 +110,10 @@ void main() {
     }
     float mx = sm[0];
 
-    // phase B: sum of exp(score - max)
+    // phase B: sum of exp2(score - max)
     float lsum = 0.0;
     for (uint p = t; p < base; p += 256u) {
-        lsum += exp(scr[h * pc.ctx + p] - mx);
+        lsum += exp2(scr[h * pc.ctx + p] - mx);
     }
     sm[t] = lsum;
     barrier();
@@ -132,7 +132,7 @@ void main() {
         float w0, w1;
         for (uint p = 0u; p < base; ++p) {
             vec2 vv = unpackHalf2x16(V[p * (kvw / 2u) + vbase]);
-            w0 = exp(scr[h * pc.ctx + p] - mx);
+            w0 = exp2(scr[h * pc.ctx + p] - mx);
             acc += ((i & 1u) == 0u) ? w0 * vv.x : w0 * vv.y;
         }
         O[h * hd + i] = acc / sum;

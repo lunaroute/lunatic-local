@@ -223,6 +223,8 @@ void main() {
             // 2b. Per-row rel_bias + mask + online softmax + f16 P packing (lane 0..31 = keys 0..31!)
             uint kp = kb + lane;
             uint r_lim = min(16u, n_tok - q_sg);
+            const float LOG2E = 1.4426950408889634;
+            bool any_rescale = false;
             for (uint r = 0u; r < 16u; ++r) {
                 float p_val = 0.0;
                 float alpha = 1.0;
@@ -240,11 +242,15 @@ void main() {
                                 + dot(r4[roff4 + 2u], rb4[boff4 + 2u])
                                 + dot(r4[roff4 + 3u], rb4[boff4 + 3u]);
                         }
+                        sc *= LOG2E;
                     }
                     float row_max = warp_max(sc);
                     float m_new = max(m_row[r], row_max);
-                    alpha = exp(m_row[r] - m_new);
-                    p_val = valid ? exp(sc - m_new) : 0.0;
+                    if (m_new > m_row[r]) {
+                        alpha = exp2(m_row[r] - m_new);
+                        any_rescale = true;
+                    }
+                    p_val = valid ? exp2(sc - m_new) : 0.0;
                     float row_sum = warp_sum(p_val);
                     l_row[r] = l_row[r] * alpha + row_sum;
                     m_row[r] = m_new;
@@ -263,11 +269,13 @@ void main() {
             }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-            // 2c. Rescale O accumulators in registers (RDNA 3 / 3.5 Wave32 row layout: row_half + 2*e)
-            for (uint e = 0u; e < 8u; ++e) {
-                float a = sh_alpha[sg][row_half + 2u * e];
-                o_mat[0][e] *= a; o_mat[1][e] *= a; o_mat[2][e] *= a; o_mat[3][e] *= a;
-                o_mat[4][e] *= a; o_mat[5][e] *= a; o_mat[6][e] *= a; o_mat[7][e] *= a;
+            // 2c. Conditional O rescale (skip all 64 FMULs when no row max grew in this K-tile!)
+            if (any_rescale) {
+                for (uint e = 0u; e < 8u; ++e) {
+                    float a = sh_alpha[sg][row_half + 2u * e];
+                    o_mat[0][e] *= a; o_mat[1][e] *= a; o_mat[2][e] *= a; o_mat[3][e] *= a;
+                    o_mat[4][e] *= a; o_mat[5][e] *= a; o_mat[6][e] *= a; o_mat[7][e] *= a;
+                }
             }
 
             // 2d. O += P[16x32] * V[32x128] (8 WMMAs for V[0..15] + 8 WMMAs for V[16..31])
