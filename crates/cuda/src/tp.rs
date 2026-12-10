@@ -357,12 +357,29 @@ impl Tp2Comm {
         let st1 = DeviceBuffer::alloc(ctx1, 64)?;
         st1.zero()?;
 
-        let inbox0 = HostMappedBuffer::alloc_zeroed(ctx0, inbox_bytes)?;
-        let inbox1 = HostMappedBuffer::alloc_zeroed(ctx0, inbox_bytes)?;
+        let use_wc = std::env::var("LUNATIC_TP_NO_WC").ok().as_deref() != Some("1");
+        let inbox0 = if use_wc {
+            HostMappedBuffer::alloc_zeroed_wc(ctx0, inbox_bytes)?
+        } else {
+            HostMappedBuffer::alloc_zeroed(ctx0, inbox_bytes)?
+        };
+        let inbox1 = if use_wc {
+            HostMappedBuffer::alloc_zeroed_wc(ctx0, inbox_bytes)?
+        } else {
+            HostMappedBuffer::alloc_zeroed(ctx0, inbox_bytes)?
+        };
         let flags0 = HostMappedBuffer::alloc_zeroed(ctx0, flag_bytes)?;
         let flags1 = HostMappedBuffer::alloc_zeroed(ctx0, flag_bytes)?;
-        let pkts0 = HostMappedBuffer::alloc_zeroed(ctx0, pkt_bytes)?;
-        let pkts1 = HostMappedBuffer::alloc_zeroed(ctx0, pkt_bytes)?;
+        let pkts0 = if use_wc {
+            HostMappedBuffer::alloc_zeroed_wc(ctx0, pkt_bytes)?
+        } else {
+            HostMappedBuffer::alloc_zeroed(ctx0, pkt_bytes)?
+        };
+        let pkts1 = if use_wc {
+            HostMappedBuffer::alloc_zeroed_wc(ctx0, pkt_bytes)?
+        } else {
+            HostMappedBuffer::alloc_zeroed(ctx0, pkt_bytes)?
+        };
         let dma_stage_bytes = (slot_stride_elems * 2).max(256);
         let dma0 = DeviceBuffer::alloc(ctx0, dma_stage_bytes)?;
         let dma1 = DeviceBuffer::alloc(ctx1, dma_stage_bytes)?;

@@ -482,10 +482,21 @@ unsafe impl Sync for HostMappedBuffer {}
 
 impl HostMappedBuffer {
     pub fn alloc_zeroed(ctx: &Context, len: usize) -> Result<Self> {
+        Self::alloc_zeroed_flags(ctx, len, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE)
+    }
+
+    /// GPU-to-GPU write-combined mapped host memory (`CU_MEMHOSTALLOC_WRITECOMBINED`) — unsnooped PCIe posted writes; never read from CPU.
+    pub fn alloc_zeroed_wc(ctx: &Context, len: usize) -> Result<Self> {
+        let flags = sys::CU_MEMHOSTALLOC_DEVICEMAP
+            | sys::CU_MEMHOSTALLOC_PORTABLE
+            | sys::CU_MEMHOSTALLOC_WRITECOMBINED;
+        Self::alloc_zeroed_flags(ctx, len, flags)
+    }
+
+    fn alloc_zeroed_flags(ctx: &Context, len: usize, flags: u32) -> Result<Self> {
         let alloc_len = len.max(256);
         let _g = CtxGuard::push(ctx.raw())?;
         let mut host_ptr: *mut c_void = std::ptr::null_mut();
-        let flags = sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE;
         check(unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, flags) }, "cuMemHostAlloc")?;
         unsafe {
             std::ptr::write_bytes(host_ptr as *mut u8, 0, alloc_len);

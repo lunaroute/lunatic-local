@@ -485,22 +485,22 @@ impl QscLinear {
         mode: i32,
         mut la: QscLinearArgs,
     ) -> Result<bool> {
-        if m < 32 {
+        if m < 16 {
             return Ok(false);
         }
-        // 1. Full-rate `284 TOPS` `IMMA.16832.S32.S8` (`128x128x64` double-buffered, exact INT32 acc!)
+        // 1. Full-rate `284 TOPS` `IMMA.16832.S32.S8` (`128x128x128` BK=128 magic-seeded zero-`I2FP`!)
         if la.x_is_q8 != 0 {
             let kimma32 = match self.canonical {
-                Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_128x128"),
-                Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_128x128"),
-                Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_128x128"),
-                Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_128x128"),
+                Canonical::Iq4Xs if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq4xs_128x128", 128u32, 128u32)),
+                Canonical::Q4K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_128x128", 128u32, 128u32)),
+                Canonical::Q5K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q5k_128x128", 128u32, 128u32)),
+                Canonical::Q8 if (self.cols & 127) == 0 => Some(("qsc_gemm_imma32_q8_128x128", 128u32, 128u32)),
                 _ => None,
             };
-            if let Some(kname) = kimma32 {
-                let gn = (self.rows as u32).div_ceil(128);
-                let gm = (m as u32).div_ceil(128);
-                let max_sk = ((self.cols / 64) / 4).clamp(1, 4) as u32;
+            if let Some((kname, bn, bm)) = kimma32 {
+                let gn = (self.rows as u32).div_ceil(bn);
+                let gm = (m as u32).div_ceil(bm);
+                let max_sk = ((self.cols / 128) / 4).clamp(1, 4) as u32;
                 let split_k = if mode == 1 && gn * gm <= 32 && max_sk > 1 {
                     (82u32.div_ceil(gn * gm)).min(max_sk)
                 } else {
@@ -515,6 +515,9 @@ impl QscLinear {
                 }
                 return Ok(true);
             }
+        }
+        if m < 32 {
+            return Ok(false);
         }
 
         if x_bf16_ptr == 0 {
