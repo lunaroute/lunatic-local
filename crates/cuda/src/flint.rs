@@ -707,6 +707,8 @@ impl FlintCuda {
         let kernels = Kernels::load_auto(&ctx, sm)?;
         let full_cfg = FlintCudaConfig::from_gguf(g)?;
         let weights = FlintWeights::load(&ctx, g, sc, &full_cfg, &full_cfg, None, 0, 1)?;
+        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let max_ch = if total_vram >= 40 * (1usize << 30) { 2048 } else { FLINT_DEFAULT_CHUNK_TP2 };
         Self::finish_open(
             dev,
             sm,
@@ -717,7 +719,7 @@ impl FlintCuda {
             full_cfg,
             weights,
             ctx_len,
-            chunk.clamp(16, FLINT_DEFAULT_CHUNK_TP2),
+            chunk.clamp(16, max_ch),
             None,
             free_before,
         )
@@ -743,7 +745,10 @@ impl FlintCuda {
         let k0 = Kernels::load_auto(&ctx0, sm0)?;
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
-        let eff_chunk = chunk.clamp(16, 1024);
+        let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
+        let (_, total1) = ctx1.mem_info().unwrap_or((0, 0));
+        let max_ch = if total0.min(total1) >= 40 * (1usize << 30) { 2048 } else { 1024 };
+        let eff_chunk = chunk.clamp(16, max_ch);
         let syncs_per_step = (2 * full_cfg.n_layer as usize + 8) as i32;
         let comm = Arc::new(Tp2Comm::open_auto(
             &ctx0,
@@ -821,7 +826,8 @@ impl FlintCuda {
         d_kv_swa.zero()?;
         d_kv_glob.zero()?;
 
-        let n_prefix_slots = 2usize; // ~39 MiB/slot on TP=1, ~19 MiB/slot on TP=2 (holds both prompt & turn-end snapshots!)
+        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(FlintPrefixSlot {

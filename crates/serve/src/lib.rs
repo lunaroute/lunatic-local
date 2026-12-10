@@ -449,9 +449,11 @@ impl Engine {
                     let is_qwen35 = arch == "qwen35";
                     drop(g);
                     let ctx_usize = ctx as usize;
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec);
+                    let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
                         let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
-                        let eff_chunk = chunk.unwrap_or(cuda::qwen4::QWEN4_DEFAULT_CHUNK);
+                        let eff_chunk = chunk.unwrap_or(def_qsc_chunk);
                         cuda::CudaEngine::open_qwen4(
                             model,
                             ctx_usize,
@@ -463,16 +465,11 @@ impl Engine {
                             devices_spec,
                         )?
                     } else if is_flint {
-                        let def_ch = if tp_size <= 1 {
-                            cuda::flint::FLINT_DEFAULT_CHUNK_TP1
-                        } else {
-                            cuda::flint::FLINT_DEFAULT_CHUNK_TP2
-                        };
-                        let eff_chunk = chunk.unwrap_or(def_ch);
+                        let eff_chunk = chunk.unwrap_or(def_qsc_chunk);
                         cuda::CudaEngine::open_flint(model, ctx_usize, eff_chunk, tp_size, devices_spec)?
                     } else if is_qwen35 {
                         let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
-                        let eff_chunk = chunk.unwrap_or(cuda::qwen35::QWEN35_DEFAULT_CHUNK);
+                        let eff_chunk = chunk.unwrap_or(def_qsc_chunk);
                         cuda::CudaEngine::open_qwen35(model, ctx_usize, eff_chunk, eff_nd, tp_size, devices_spec)?
                     } else {
                         let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
