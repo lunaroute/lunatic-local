@@ -304,7 +304,10 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
         }
         dev->info.apple_family = fam;
         dev->info.has_bfloat = (fam >= 8) ? 1u : 0u;
-        dev->info.has_nax = (fam >= 10) ? 1u : 0u;
+        // On Apple10+ (M5+), `simdgroup_matrix` runs out-of-the-box on every macOS 15+ / 26+ build;
+        // `LUNATIC_ENABLE_NAX=1` opts into the explicit Metal 4 `mpp::tensor_ops::matmul2d` NAX path.
+        const char* en_nax = std::getenv("LUNATIC_ENABLE_NAX");
+        dev->info.has_nax = (fam >= 10 && en_nax && std::strcmp(en_nax, "1") == 0) ? 1u : 0u;
         dev->info.max_threads_per_tg = (uint32_t)mtl.maxThreadsPerThreadgroup.width;
         dev->info.max_tg_mem_bytes = (uint32_t)mtl.maxThreadgroupMemoryLength;
         dev->info.recommended_ws = (uint64_t)mtl.recommendedMaxWorkingSetSize;

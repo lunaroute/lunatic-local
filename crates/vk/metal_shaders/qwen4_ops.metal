@@ -252,6 +252,7 @@ kernel void main0(
             uint i = g * 32u + lane;
             float v = b0f[src_base + i] * pc.f0;
             float y = v / (1.0f + exp(-v));
+            if (pc.a3 != 0u) b2f[tok_m * lr + i] = y;
             warp_quant_store(y, lane, g_base + g, g_base + g, b3i, b4f);
         }
         if (hc != 0u && t < hc) {

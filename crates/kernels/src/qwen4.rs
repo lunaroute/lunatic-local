@@ -284,6 +284,20 @@ pub const Q4_MOE_Q6K: u32 = 4;
 pub const Q4_MOE_Q8: u32 = 5;
 pub const Q4_MOE_IQ3S: u32 = 6;
 pub const Q4_MOE_Q3K: u32 = 7;
+pub const Q4_MOE_Q2K: u32 = 8;
+pub const Q4_MOE_IQ3XXS: u32 = 9;
+pub const Q4_MOE_IQ2S: u32 = 10;
+pub const Q4_MOE_IQ2XS: u32 = 11;
+pub const Q4_MOE_IQ2XXS: u32 = 12;
+pub const Q4_MOE_IQ1S: u32 = 13;
+pub const Q4_MOE_IQ1M: u32 = 14;
+pub const Q4_MOE_Q4_0: u32 = 15;
+pub const Q4_MOE_Q4_1: u32 = 16;
+pub const Q4_MOE_Q5_0: u32 = 17;
+pub const Q4_MOE_Q5_1: u32 = 18;
+pub const Q4_MOE_IQ4NL: u32 = 19;
+pub const Q4_MOE_BF16: u32 = 20;
+pub const Q4_MOE_F16: u32 = 21;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -372,6 +386,17 @@ pub const Q4_MM_IQ4XS: u32 = 8;
 pub const Q4_MM_IQ2S: u32 = 9;
 pub const Q4_MM_IQ3XXS: u32 = 10;
 pub const Q4_MM_IQ3S: u32 = 11;
+pub const Q4_MM_Q2K: u32 = 12;
+pub const Q4_MM_Q3K: u32 = 13;
+pub const Q4_MM_IQ2XS: u32 = 14;
+pub const Q4_MM_IQ2XXS: u32 = 15;
+pub const Q4_MM_IQ1S: u32 = 16;
+pub const Q4_MM_IQ1M: u32 = 17;
+pub const Q4_MM_Q4_0: u32 = 18;
+pub const Q4_MM_Q4_1: u32 = 19;
+pub const Q4_MM_Q5_0: u32 = 20;
+pub const Q4_MM_Q5_1: u32 = 21;
+pub const Q4_MM_IQ4NL: u32 = 22;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

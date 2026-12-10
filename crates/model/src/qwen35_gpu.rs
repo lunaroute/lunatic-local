@@ -140,6 +140,17 @@ fn misc_fmt(c: Canonical) -> Result<u32> {
         Canonical::Q2K => MISC_Q2_K,
         Canonical::Iq3S => MISC_IQ3_S,
         Canonical::Q3K => MISC_Q3_K,
+        Canonical::Q4_0 => MISC_Q4_0,
+        Canonical::Q4_1 => MISC_Q4_1,
+        Canonical::Q5_1 => MISC_Q5_1,
+        Canonical::Iq3Xxs => MISC_IQ3_XXS,
+        Canonical::Iq2S => MISC_IQ2_S,
+        Canonical::Iq2Xs => MISC_IQ2_XS,
+        Canonical::Iq2Xxs => MISC_IQ2_XXS,
+        Canonical::Iq1S => MISC_IQ1_S,
+        Canonical::Iq1M => MISC_IQ1_M,
+        Canonical::Bf16 => MISC_BF16,
+        Canonical::F16 => MISC_F16,
         other => bail!("unsupported Qwen3.5/3.6 expert quant {other:?}"),
     })
 }
@@ -300,7 +311,11 @@ impl ExpsW {
         i_tab: usize,
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         let fmt = misc_fmt(self.canon)?;
-        let nb = self.k / self.canon.block_elems() as u32;
+        let nb = if matches!(self.canon, Canonical::Bf16 | Canonical::F16) {
+            self.k / 32
+        } else {
+            self.k / self.canon.block_elems() as u32
+        };
         let p = pipe_id_misc_m_tab(
             gpu,
             fmt,

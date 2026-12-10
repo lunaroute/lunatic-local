@@ -175,6 +175,7 @@ void main() {
             uint i = g * 32u + lane;
             float v = b0f.f[src_base + i] * pc.f0;
             float y = v / (1.0 + exp(-v));
+            if (pc.a3 != 0u) { b2f.f[tok_m * lr + i] = y; }
             warp_quant_store_b3_b4(y, g_base + g, g_base + g);
         }
         if (hc != 0u && t < hc) {

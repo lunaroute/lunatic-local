@@ -66,14 +66,22 @@ fn finite_quant_blocks(c: Canonical, n_blocks: usize, seed: u64) -> Vec<u8> {
     let min_bits = f16::from_f32(0.015625).to_bits().to_le_bytes();
     for blk in out.chunks_exact_mut(bb) {
         match c {
-            Canonical::Q8 | Canonical::Q5_0 | Canonical::Iq4Nl | Canonical::Iq4Xs
-            | Canonical::Iq2Xxs | Canonical::Iq2Xs | Canonical::Iq2S
+            Canonical::Q8 | Canonical::Q4_0 | Canonical::Q5_0 | Canonical::Iq4Nl | Canonical::Iq4Xs
+            | Canonical::Iq1S | Canonical::Iq2Xxs | Canonical::Iq2Xs | Canonical::Iq2S
             | Canonical::Iq3Xxs | Canonical::Iq3S => {
                 blk[0..2].copy_from_slice(&scale_bits);
             }
-            Canonical::Q4K | Canonical::Q5K => {
+            Canonical::Q4_1 | Canonical::Q5_1 | Canonical::Q4K | Canonical::Q5K => {
                 blk[0..2].copy_from_slice(&scale_bits);
                 blk[2..4].copy_from_slice(&min_bits);
+            }
+            Canonical::Iq1M => {
+                let d_bits = f16::from_f32(0.03125).to_bits();
+                for si in 0..4 {
+                    let lo12 = u16::from_le_bytes([blk[48 + si * 2], blk[49 + si * 2]]) & 0x0FFF;
+                    let w = lo12 | (((d_bits >> (4 * si)) & 0xF) << 12);
+                    blk[48 + si * 2..50 + si * 2].copy_from_slice(&w.to_le_bytes());
+                }
             }
             Canonical::Q2K => {
                 blk[80..82].copy_from_slice(&scale_bits);

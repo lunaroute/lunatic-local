@@ -54,6 +54,11 @@ This document memorializes the architecture, kernel design decisions, negative A
 - **Multi-Entry `HybridPrefixCache` (`<= 256 MiB` LRU) + UMA Residency Protections (`qwen35_metal.rs`, `gguf/src/lib.rs`, `serve/src/lib.rs`)**:
   - Snapshots `(tokens, FP16 GDN state, conv_state, full-attn KV, DFlash 6-layer KV, optional final_logits)` at 512-token anchors, pre-`<think>` `<|im_start|>assistant\n` boundaries, prompt ends, and post-generation assistant turn ends (`94.5%` prefix hit on multi-turn agent Turn 2; **`233×–3,791×` faster** warm `/v1/systemone`).
   - Added automatic `madvise(..., MADV_RANDOM)` on `per_layer_token_embd.weight` (Qwen4 PLE) in `Gguf::open`, and **lazy on-first-image `mmproj` registration** (`0 MB` UMA residency on text-only workloads until the first image request arrives).
+- **Complete 23-Format Qwen4 Coverage, Multi-Shard Split GGUFs, External `mtp-*.gguf` & M1–M5 Portability (`v0.4.3`)**:
+  - Extended `Canonical` / `.qsc` (`CANONICALS[0..23]`, preserving `0..17` binary compatibility) with `Q4_0`, `Q4_1`, `Q5_1`, `IQ1_S`, and `IQ1_M` (`IQ1S_GRID[2048]`), and extended `gemv_id_misc.{metal,comp}`, `qwen4_mm.metal`, and `qwen4_moe_mm.metal` so **all 23 canonical formats** (including mixed `Q4_K`+`Q6_K`, `IQ1_*`..`IQ3_*`, `Q4_0`, and unquantized `BF16`/`F16` 3D routed experts) run natively in both `M=1..8` decode/verify and hardware `simdgroup_matrix` prefill on Apple Silicon.
+  - Fixed quantized Layer-1 `ple_key`/`ple_value` decode (`elementwise::QUANT` -> `i_ple_q8`) and `BF16` Hyper-Connection up-projection decode (`Q4_OP_HC_LO_SILU_Q` emitting `i_lo_f32`, raising `M=1` vs `simdgroup_matrix` prefill cosine to **`0.999973`**).
+  - Added multi-shard split trunk merging (`-00001-of-0000N.gguf` without duplicating secondary-shard `per_layer_token_embd.weight` into `.qsc`) and automatic sibling/`MTP/` `mtp-*.gguf` discovery.
+  - Verified M1 (`MTLGPUFamilyApple7`, `MTLLanguageVersion3_1`, portable bitwise `BF16` with zero native `bfloat` types) through M5 (`MTLGPUFamilyApple10`, `MTLLanguageVersion4_0`, `cT.is_valid_element(i)` in opt-in `LUNATIC_ENABLE_NAX=1` `mpp::tensor_ops::matmul2d`) compilation via `Metal.framework`.
 
 ---
 

@@ -334,6 +334,13 @@ impl Qwen4CudaConfig {
 }
 
 pub fn default_ple_path(shard1: &Path) -> Option<PathBuf> {
+    for sib in gguf::sibling_split_shards(shard1) {
+        if let Ok((_, tensors, _)) = Gguf::open_header_only(&sib) {
+            if tensors.iter().any(|t| t.name == "per_layer_token_embd.weight") {
+                return Some(sib);
+            }
+        }
+    }
     let name = shard1.file_name()?.to_str()?;
     if name.contains("-00001-of-") {
         let cand = shard1.with_file_name(name.replace("-00001-of-", "-00002-of-"));
