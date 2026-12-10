@@ -78,6 +78,25 @@ struct QscMoeArgs {
     float up_cap;
 };
 
+struct QscScreenArgs {
+    const uint8_t* hi4;
+    const uint8_t* lo2;
+    const uint8_t* params;
+    const int8_t* x_q8;
+    const float2* x_ds;
+    float* x_abs;
+    float* upper;
+    uint64_t* meta;
+    float* out_vals;
+    uint32_t* out_idxs;
+    const float* tensor_sc;
+    int32_t m;
+    int32_t n;
+    int32_t k;
+    int32_t vocab_off;
+};
+static_assert(sizeof(QscScreenArgs) == 104, "QscScreenArgs ABI mismatch");
+
 LF_DEV uint16_t qsc_u16_ua(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }

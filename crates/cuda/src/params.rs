@@ -842,6 +842,7 @@ impl_kargs!(
     QscLinearArgs,
     QscQuantXArgs,
     QscMoeArgs,
+    QscScreenArgs,
     Tp2StepArgs,
     Tp2AllReduceArgs,
     Tp2VocabRedArgs,
@@ -1058,6 +1059,27 @@ pub struct QscMoeArgs {
     pub up_cap: f32,
 }
 const _: () = assert!(std::mem::size_of::<QscMoeArgs>() == 160);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscScreenArgs {
+    pub hi4: DPtr,       // const u8* [rows, n_blocks, 128] (or raw Q6_K codes during repack)
+    pub lo2: DPtr,       // const u8* [rows, n_blocks, 64]
+    pub params: DPtr,    // const u8* [rows, n_blocks, 18]
+    pub x_q8: DPtr,      // const i8* [m, k]
+    pub x_ds: DPtr,      // const float2* [m, k / 16]
+    pub x_abs: DPtr,     // float* [m, k / 16]
+    pub upper: DPtr,     // float* [m, rows] (aliased to d_logits)
+    pub meta: DPtr,      // u64* [m, 4]: [best_lb, best_c, best_exact, thr_bits]
+    pub out_vals: DPtr,  // float* [m] (optional, 0 = skip)
+    pub out_idxs: DPtr,  // u32* [m] (writes best_row + vocab_off)
+    pub tensor_sc: DPtr, // const float* (0 = 1.0f)
+    pub m: i32,
+    pub n: i32,
+    pub k: i32,
+    pub vocab_off: i32,
+}
+const _: () = assert!(std::mem::size_of::<QscScreenArgs>() == 104);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

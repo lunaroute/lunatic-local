@@ -1,7 +1,7 @@
 //! Canonical `.qsc` sidecar CUDA tensor uploaders, boundary-safe `TP=2` row/col slicers,
 //! and `dp4a` / `IMMA.16816` (`284 TOPS` on RTX 3090) kernel launchers.
 
-use crate::params::{QscLinearArgs, QscMoeArgs, QscQuantXArgs};
+use crate::params::{QscLinearArgs, QscMoeArgs, QscQuantXArgs, QscScreenArgs};
 use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use crate::weights::{upload_bytes, upload_f32s};
 use anyhow::{bail, ensure, Context as _, Result};
@@ -178,6 +178,9 @@ pub struct QscLinear {
     pub fmt: i32,
     pub rows: usize,
     pub cols: usize,
+    /// Non-zero when a `Q6_K` weight (e.g., `lm_head`) has been repacked in-place to planar `Q6KP`
+    /// (`hi4` at offset `0`, `lo2` at byte offset `q6kp_lo2_off`) for screened exact argmax!
+    pub q6kp_lo2_off: usize,
 }
 
 impl QscLinear {
@@ -208,7 +211,107 @@ impl QscLinear {
             fmt: canonical_id(canonical) as i32,
             rows,
             cols,
+            q6kp_lo2_off: 0,
         })
+    }
+
+    pub fn is_q6kp(&self) -> bool {
+        self.q6kp_lo2_off > 0
+    }
+
+    /// Repack a `Q6_K` `lm_head` weight in-place into planar `Q6KP` (`hi4` + `lo2`, 0 extra net VRAM)
+    /// so greedy decode screens only `hi4 + params` (`69.5%` of bytes) and rescores the ~1..20 survivors bit-exactly.
+    pub fn enable_q6kp_screen(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<bool> {
+        if self.q6kp_lo2_off > 0
+            || self.canonical != Canonical::Q6K
+            || self.rows < 16384
+            || (self.cols & 255) != 0
+            || std::env::var("LUNATIC_NO_Q6KP").ok().as_deref() == Some("1")
+        {
+            return Ok(false);
+        }
+        let n_blocks = self.cols / 256;
+        let lo2_off = self.rows * n_blocks * 128;
+        let total_bytes = self.rows * n_blocks * 192;
+        ensure!(self.codes.len() >= total_bytes, "Q6_K codes buffer too small for Q6KP repack");
+        let dst = DeviceBuffer::alloc(ctx, total_bytes)?;
+        let total_sub16 = (self.rows * n_blocks * 16) as u64;
+        let grid_x = total_sub16.div_ceil(256) as u32;
+        let mut sa = QscScreenArgs {
+            hi4: dst.ptr(),
+            lo2: dst.ptr() + lo2_off as u64,
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x_q8: self.codes.ptr(), // source raw Q6_K codes
+            x_ds: 0,
+            x_abs: 0,
+            upper: 0,
+            meta: 0,
+            out_vals: 0,
+            out_idxs: 0,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            m: 1,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            vocab_off: 0,
+        };
+        unsafe {
+            kernels.launch("qsc_repack_q6k_to_q6kp", &LaunchConfig::new([grid_x, 1, 1], [256, 1, 1], stream), &mut sa)?;
+        }
+        stream.synchronize()?;
+        self.codes = dst;
+        self.q6kp_lo2_off = lo2_off;
+        Ok(true)
+    }
+
+    /// Launch bit-exact screened Q6KP greedy argmax (`1 <= m <= 4`) inside a CUDA Graph / stream.
+    /// Writes `out_vals[0..m]` (if non-zero) and `out_idxs[0..m] = best_row + vocab_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q6kp_screened_argmax(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        x_abs_ptr: u64,
+        upper_ptr: u64,
+        meta_ptr: u64,
+        out_vals_ptr: u64,
+        out_idxs_ptr: u64,
+        m: usize,
+        vocab_off: usize,
+    ) -> Result<()> {
+        ensure!(self.q6kp_lo2_off > 0 && m >= 1 && m <= 4, "Q6KP screen requires repacked Q6KP and 1 <= m <= 4");
+        let mut sa = QscScreenArgs {
+            hi4: self.codes.ptr(),
+            lo2: self.codes.ptr() + self.q6kp_lo2_off as u64,
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x_q8: x_q8_ptr,
+            x_ds: x_ds_ptr,
+            x_abs: x_abs_ptr,
+            upper: upper_ptr,
+            meta: meta_ptr,
+            out_vals: out_vals_ptr,
+            out_idxs: out_idxs_ptr,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            vocab_off: vocab_off as i32,
+        };
+        unsafe {
+            kernels.launch("qsc_q6kp_xmeta", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], stream), &mut sa)?;
+            if m == 1 {
+                let g1 = (self.rows as u32).div_ceil(8);
+                kernels.launch("qsc_q6kp_screen_m1", &LaunchConfig::new([g1, 1, 1], [128, 1, 1], stream), &mut sa)?;
+            } else {
+                let g4 = (self.rows as u32).div_ceil(4);
+                kernels.launch("qsc_q6kp_screen_m4", &LaunchConfig::new([g4, 1, 1], [128, 1, 1], stream), &mut sa)?;
+            }
+            kernels.launch("qsc_q6kp_seed", &LaunchConfig::new([m as u32, 1, 1], [32, 1, 1], stream), &mut sa)?;
+            kernels.launch("qsc_q6kp_rescore", &LaunchConfig::new([82, m as u32, 1], [128, 1, 1], stream), &mut sa)?;
+            kernels.launch("qsc_q6kp_finalize", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut sa)?;
+        }
+        Ok(())
     }
 
     pub fn upload_full(
@@ -485,7 +588,7 @@ impl QscLinear {
         mode: i32,
         mut la: QscLinearArgs,
     ) -> Result<bool> {
-        if m < 16 {
+        if m < 9 {
             return Ok(false);
         }
         // 1. Full-rate `284 TOPS` `IMMA.16832.S32.S8` (`128x128x128` BK=128 magic-seeded zero-`I2FP`!)
@@ -500,7 +603,7 @@ impl QscLinear {
             if let Some((kname, bn, bm)) = kimma32 {
                 let gn = (self.rows as u32).div_ceil(bn);
                 let gm = (m as u32).div_ceil(bm);
-                let max_sk = ((self.cols / 128) / 4).clamp(1, 4) as u32;
+                let max_sk = ((self.cols / 128) / 2).clamp(1, 8) as u32;
                 let split_k = if mode == 1 && gn * gm <= 32 && max_sk > 1 {
                     (82u32.div_ceil(gn * gm)).min(max_sk)
                 } else {
@@ -516,7 +619,7 @@ impl QscLinear {
                 return Ok(true);
             }
         }
-        if m < 32 {
+        if m < 16 {
             return Ok(false);
         }
 
@@ -606,8 +709,14 @@ impl QscLinear {
             unpadded_n: unpadded_n as i32,
             x_is_q8,
         };
+        if self.q6kp_lo2_off > 0 && m <= 4 && la.x_is_q8 != 0 {
+            let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+            return unsafe {
+                kernels.launch("qsc_gemv_q6kp_m4", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+            };
+        }
         if m <= 8 {
-            if is_scalar && m <= 4 && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
+            if is_scalar && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
                 let k_sc = match self.canonical {
                     Canonical::Bf16 => Some("qsc_gemv_bf16_m4"),
                     Canonical::F32 => Some("qsc_gemv_f32_m4"),
@@ -620,6 +729,23 @@ impl QscLinear {
                     let grid = [(self.rows as u32).div_ceil(4), 1, 1];
                     return unsafe {
                         kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
+            }
+            // Swap-AB `IMMA.16832` verify kernel for `5 <= m <= 8` (`256 <= rows <= 65536`, deterministic `split_k=1`!)
+            if m >= 5 && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536 {
+                let km8 = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m8"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m8"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m8"),
+                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_m8"),
+                    _ => None,
+                };
+                if let Some(kname) = km8 {
+                    let gn = (self.rows as u32).div_ceil(64);
+                    la.mode = mode | (1 << 8);
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new([gn, 1, 1], [128, 1, 1], stream), &mut la)
                     };
                 }
             }
@@ -747,8 +873,14 @@ impl QscLinear {
             unpadded_n: unpadded_n as i32,
             x_is_q8,
         };
+        if self.q6kp_lo2_off > 0 && m <= 4 && la.x_is_q8 != 0 {
+            let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+            return unsafe {
+                kernels.launch("qsc_gemv_q6kp_m4", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+            };
+        }
         if m <= 8 {
-            if is_scalar && m <= 4 && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
+            if is_scalar && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
                 let k_sc = match self.canonical {
                     Canonical::Bf16 => Some("qsc_gemv_bf16_m4"),
                     Canonical::F32 => Some("qsc_gemv_f32_m4"),
@@ -761,6 +893,22 @@ impl QscLinear {
                     let grid = [(self.rows as u32).div_ceil(4), 1, 1];
                     return unsafe {
                         kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                    };
+                }
+            }
+            if m >= 5 && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536 {
+                let km8 = match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m8"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m8"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m8"),
+                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_m8"),
+                    _ => None,
+                };
+                if let Some(kname) = km8 {
+                    let gn = (self.rows as u32).div_ceil(64);
+                    la.mode = mode | (1 << 8);
+                    return unsafe {
+                        kernels.launch(kname, &LaunchConfig::new([gn, 1, 1], [128, 1, 1], stream), &mut la)
                     };
                 }
             }

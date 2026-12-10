@@ -641,6 +641,8 @@ struct Qwen35Scratch {
     d_am_vals: DeviceBuffer,
     d_am_idxs: DeviceBuffer,
     d_argmax: DeviceBuffer,
+    d_q6kp_xabs: DeviceBuffer,
+    d_q6kp_meta: DeviceBuffer,
     // MTP scratch
     d_mtp_tok: DeviceBuffer,
     d_mtp_frame: DeviceBuffer,
@@ -705,6 +707,8 @@ impl Qwen35Scratch {
             d_am_vals: alloc(4 * 64 * 4)?,
             d_am_idxs: alloc(4 * 64 * 4)?,
             d_argmax: alloc(64)?,
+            d_q6kp_xabs: alloc(4 * (e / 16).max(1) * 4)?,
+            d_q6kp_meta: alloc(4 * 32)?,
             d_mtp_tok: alloc(16)?,
             d_mtp_frame: alloc(16)?,
             d_mtp_h: alloc(e * 4)?,
@@ -759,6 +763,7 @@ pub struct Qwen35Cuda {
     graph_verify: [Option<GraphExec>; 3], // M = 2, 3, 4
     m1_warmed: bool,
     verify_warmed: [bool; 3],
+    last_head_row0: std::cell::Cell<usize>,
     vram_baseline_free: usize,
 }
 
@@ -870,12 +875,13 @@ impl Qwen35Cuda {
         kernels: Kernels,
         full_cfg: Qwen35CudaConfig,
         local_cfg: Qwen35CudaConfig,
-        weights: Qwen35Weights,
+        mut weights: Qwen35Weights,
         ctx_len: usize,
         chunk: usize,
         tp_ep: Option<TpRankEndpoints>,
         free_before: usize,
     ) -> Result<Self> {
+        let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let eff_chunk = chunk.min(ctx_aligned).max(16);
         let kv_q8 = match std::env::var("Q35_KV_Q8").ok().as_deref() {
@@ -960,6 +966,7 @@ impl Qwen35Cuda {
             graph_verify: [None, None, None],
             m1_warmed: false,
             verify_warmed: [false; 3],
+            last_head_row0: std::cell::Cell::new(0),
             vram_baseline_free: free_before,
         })
     }
@@ -1336,65 +1343,112 @@ impl Qwen35Cuda {
         if compute_head {
             let head_m = if head_all_rows { m } else { 1 };
             let row0 = m - head_m;
+            self.last_head_row0.set(row0);
             let bf_ptr = self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64;
             let q8_ptr = self.scratch.d_xn_q8.ptr() + (row0 * e) as u64;
             let ds_ptr = self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64;
-            self.weights.w_output.launch_prequant(
-                &self.kernels,
-                &self.stream,
-                bf_ptr,
-                q8_ptr,
-                ds_ptr,
-                self.scratch.d_logits.ptr(),
-                head_m,
-                1,
-                0.0,
-                0,
-            )?;
-            if let Some(ep) = &self.tp_ep {
-                let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
-                let mut aa = Q4ArgmaxArgs {
-                    logits: self.scratch.d_logits.ptr(),
-                    part_vals: self.scratch.d_am_vals.ptr(),
-                    part_idxs: self.scratch.d_am_idxs.ptr(),
-                    out_toks: self.scratch.d_argmax.ptr(),
-                    m: head_m as i32,
-                    vocab: self.weights.local_vocab as i32,
-                    num_parts,
-                    _pad: 0,
-                };
-                unsafe {
-                    self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
+            if self.weights.w_output.is_q6kp() && head_m <= 4 {
+                if let Some(ep) = &self.tp_ep {
+                    self.weights.w_output.launch_q6kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        q8_ptr,
+                        ds_ptr,
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        head_m,
+                        0,
+                    )?;
+                    ep.launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        (2 * n_layer) as i32,
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        self.scratch.d_argmax.ptr(),
+                        head_m,
+                        1,
+                        self.weights.vocab_offset,
+                        self.full_cfg.vocab_size as usize,
+                        0.0,
+                        2,
+                    )?;
+                } else {
+                    self.weights.w_output.launch_q6kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        q8_ptr,
+                        ds_ptr,
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        0,
+                        self.scratch.d_argmax.ptr(),
+                        head_m,
+                        0,
+                    )?;
                 }
-                ep.launch_vocab_argmax_ex(
+            } else {
+                self.weights.w_output.launch_prequant(
                     &self.kernels,
                     &self.stream,
-                    (2 * n_layer) as i32,
-                    self.scratch.d_am_vals.ptr(),
-                    self.scratch.d_am_idxs.ptr(),
-                    self.scratch.d_argmax.ptr(),
+                    bf_ptr,
+                    q8_ptr,
+                    ds_ptr,
+                    self.scratch.d_logits.ptr(),
                     head_m,
-                    num_parts as usize,
-                    self.weights.vocab_offset,
-                    self.full_cfg.vocab_size as usize,
+                    1,
                     0.0,
-                    2,
+                    0,
                 )?;
-            } else {
-                let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
-                let mut aa = Q4ArgmaxArgs {
-                    logits: self.scratch.d_logits.ptr(),
-                    part_vals: self.scratch.d_am_vals.ptr(),
-                    part_idxs: self.scratch.d_am_idxs.ptr(),
-                    out_toks: self.scratch.d_argmax.ptr(),
-                    m: head_m as i32,
-                    vocab: self.weights.local_vocab as i32,
-                    num_parts,
-                    _pad: 0,
-                };
-                unsafe {
-                    self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
-                    self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, head_m as u32, 1], [64, 1, 1], &self.stream), &mut aa)?;
+                if let Some(ep) = &self.tp_ep {
+                    let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
+                    let mut aa = Q4ArgmaxArgs {
+                        logits: self.scratch.d_logits.ptr(),
+                        part_vals: self.scratch.d_am_vals.ptr(),
+                        part_idxs: self.scratch.d_am_idxs.ptr(),
+                        out_toks: self.scratch.d_argmax.ptr(),
+                        m: head_m as i32,
+                        vocab: self.weights.local_vocab as i32,
+                        num_parts,
+                        _pad: 0,
+                    };
+                    unsafe {
+                        self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
+                    }
+                    ep.launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        (2 * n_layer) as i32,
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        self.scratch.d_argmax.ptr(),
+                        head_m,
+                        num_parts as usize,
+                        self.weights.vocab_offset,
+                        self.full_cfg.vocab_size as usize,
+                        0.0,
+                        2,
+                    )?;
+                } else {
+                    let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
+                    let mut aa = Q4ArgmaxArgs {
+                        logits: self.scratch.d_logits.ptr(),
+                        part_vals: self.scratch.d_am_vals.ptr(),
+                        part_idxs: self.scratch.d_am_idxs.ptr(),
+                        out_toks: self.scratch.d_argmax.ptr(),
+                        m: head_m as i32,
+                        vocab: self.weights.local_vocab as i32,
+                        num_parts,
+                        _pad: 0,
+                    };
+                    unsafe {
+                        self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
+                        self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, head_m as u32, 1], [64, 1, 1], &self.stream), &mut aa)?;
+                    }
                 }
             }
         }
@@ -1761,6 +1815,22 @@ impl Qwen35Cuda {
 
     pub fn read_local_logits(&self) -> Result<Vec<f32>> {
         self.ctx.bind()?;
+        if self.weights.w_output.is_q6kp() {
+            let e = self.full_cfg.n_embd as usize;
+            let row0 = self.last_head_row0.get();
+            self.weights.w_output.launch_prequant(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64,
+                self.scratch.d_xn_q8.ptr() + (row0 * e) as u64,
+                self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64,
+                self.scratch.d_logits.ptr(),
+                1,
+                1,
+                0.0,
+                0,
+            )?;
+        }
         self.stream.synchronize()?;
         let mut logits = vec![0.0f32; self.weights.local_vocab];
         self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
