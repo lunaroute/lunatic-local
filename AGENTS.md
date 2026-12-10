@@ -15,6 +15,7 @@ A `lunatic-local` release archive contains:
 | `perf_inkling` | Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness. |
 | `AGENTS.md` | This agent operational guide and exact HTTP/CLI schema reference. |
 | `README.md` | Architecture overview and hardware benchmark tables. |
+| `LICENSE` / `NOTICE` | Apache License 2.0 & attribution notice (`Copyright 2026 LunaRoute, Inc.`). |
 
 ### Supported Backends & Model Architectures (Auto-Detected)
 - **macOS (`aarch64-apple-darwin`, `macOS 15.0+`):** Zero external dependencies (links only Apple system frameworks). Uses native **Metal 4** (`MTL4CommandQueue` + `MTL4ArgumentTable` + `MTLResidencySet`) on macOS 26+ and **Metal 3 + `MTLResidencySet`** on macOS 15.

@@ -74,9 +74,9 @@ kernels, native speculative decoding, and zero-bloat serving.
 
 ### Prebuilt Releases (Linux `x86_64` & macOS Apple Silicon `arm64`)
 
-Every `v*` git tag builds, verifies, and publishes both platform release archives with `.sha256` checksums (each archive bundles `AGENTS.md` and `README.md` alongside the binaries, and all binaries support `--help`):
-- **Linux (`x86_64`):** `lunatic-local-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` (`glibc >= 2.35`; Vulkan and CUDA `sm_120a` + `sm_86` are loaded dynamically at runtime via `dlopen`, bundling `lunatic-local`, `perf_inkling`, `AGENTS.md`, and `README.md`).
-- **macOS (`Apple Silicon arm64`):** `lunatic-local-vX.Y.Z-aarch64-apple-darwin.tar.gz` (`macOS 15.0+` deployment target; links only Apple system frameworks, using native **Metal 4** on macOS 26+ and Metal 3 + `MTLResidencySet` on macOS 15, bundling `lunatic-local`, `perf_graph`, `perf_inkling`, `AGENTS.md`, and `README.md`).
+Every `v*` git tag builds, verifies, and publishes both platform release archives with `.sha256` checksums (each archive bundles `LICENSE`, `NOTICE`, `AGENTS.md`, and `README.md` alongside the binaries, and all binaries support `--help`):
+- **Linux (`x86_64`):** `lunatic-local-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` (`glibc >= 2.35`; Vulkan and CUDA `sm_120a` + `sm_86` are loaded dynamically at runtime via `dlopen`, bundling `lunatic-local`, `perf_inkling`, `LICENSE`, `NOTICE`, `AGENTS.md`, and `README.md`).
+- **macOS (`Apple Silicon arm64`):** `lunatic-local-vX.Y.Z-aarch64-apple-darwin.tar.gz` (`macOS 15.0+` deployment target; links only Apple system frameworks, using native **Metal 4** on macOS 26+ and Metal 3 + `MTLResidencySet` on macOS 15, bundling `lunatic-local`, `perf_graph`, `perf_inkling`, `LICENSE`, `NOTICE`, `AGENTS.md`, and `README.md`).
 
 ```bash
 # Tagging a new release (bumps Cargo.toml [workspace.package] version first)
@@ -717,3 +717,9 @@ cargo build --release --bin perf_inkling
 verification (`build-vulkan/bin/llama-{bench,server,perplexity}`). Note that on thermally
 constrained laptops (e.g., 35 W PL1), sustained back-to-back runs will heat the package and
 throttle clocks; let the device cool before collecting comparison benchmarks.
+
+## License
+
+Copyright 2026 LunaRoute, Inc.
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution details.

@@ -97,8 +97,17 @@ fi
 "${STAGE_DIR}/perf_graph" --help >/dev/null
 "${STAGE_DIR}/perf_inkling" --help >/dev/null
 
-cp README.md "${STAGE_DIR}/README.md"
-cp AGENTS.md "${STAGE_DIR}/AGENTS.md"
+for doc in LICENSE NOTICE README.md AGENTS.md; do
+  if [[ ! -f "${doc}" ]]; then
+    echo "missing required release file: ${doc}" >&2
+    exit 1
+  fi
+  cp "${doc}" "${STAGE_DIR}/${doc}"
+done
+if ! grep -q "Copyright 2026 LunaRoute, Inc." "${STAGE_DIR}/LICENSE" || ! grep -q "Copyright 2026 LunaRoute, Inc." "${STAGE_DIR}/NOTICE"; then
+  echo "LICENSE/NOTICE missing required 'Copyright 2026 LunaRoute, Inc.' notice" >&2
+  exit 1
+fi
 
 COPYFILE_DISABLE=1 tar -C "${OUT_DIR}" -czf "${OUT_DIR}/${ASSET_BASE}.tar.gz" "${ASSET_BASE}"
 rm -rf "${STAGE_DIR}"

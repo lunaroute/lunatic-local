@@ -1,7 +1,8 @@
 [package]
 name = "model"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
+license.workspace = true
 
 [features]
 default = ["vulkan"]
