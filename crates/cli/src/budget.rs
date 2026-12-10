@@ -144,7 +144,7 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
         for t in &g.tensors {
             if t.name == "token_embd.weight" {
                 if embed_in_vram {
-                    replicated_weights += t.nbytes;
+                    replicated_weights += t.dims.iter().product::<u64>() * 2;
                 }
                 continue;
             }
@@ -231,7 +231,7 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
         for t in &g.tensors {
             if t.name == "token_embd.weight" {
                 if embed_in_vram {
-                    replicated_weights += t.nbytes;
+                    replicated_weights += t.dims.iter().product::<u64>() * 2;
                 }
                 continue;
             }
@@ -302,7 +302,7 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
     for t in &g.tensors {
         if t.name == "token_embd.weight" {
             if embed_in_vram {
-                replicated_weights += t.nbytes;
+                replicated_weights += t.dims.iter().product::<u64>() * 2;
             }
             continue;
         }

@@ -11,9 +11,9 @@ use crate::params::{FlintElemArgs, FlintMoeArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcAr
 use crate::qsc_cuda::QscLinear;
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, Context, Device, DeviceBuffer, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
+    copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
 };
-use crate::tp::{Tp2Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
+use crate::tp::{Tp2Comm, TpBulkMode, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
 use anyhow::{bail, ensure, Context as _, Result};
 use gguf::Gguf;
@@ -728,6 +728,10 @@ pub struct Qwen35Cuda {
     pub sm: Sm,
     pub ctx: Context,
     pub stream: Stream,
+    stream_comm: Stream,
+    ev_comm_go: Event,
+    ev_comm_go2: Event,
+    ev_comm_done: Event,
     pub kernels: Kernels,
     pub full_cfg: Qwen35CudaConfig,
     pub local_cfg: Qwen35CudaConfig,
@@ -816,7 +820,7 @@ impl Qwen35Cuda {
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
         let eff_chunk = chunk.clamp(16, 1024);
-        let syncs_per_step = (2 * full_cfg.n_layer() + 16) as i32;
+        let syncs_per_step = (4 * full_cfg.n_layer() + 16) as i32;
         let comm = Arc::new(Tp2Comm::open_auto(
             &ctx0,
             &ctx1,
@@ -928,12 +932,20 @@ impl Qwen35Cuda {
         }
 
         let scratch = Qwen35Scratch::allocate(&ctx, &full_cfg, &local_cfg, eff_chunk, weights.local_vocab)?;
+        let stream_comm = Stream::new(&ctx, 0)?;
+        let ev_comm_go = Event::new_disable_timing(&ctx)?;
+        let ev_comm_go2 = Event::new_disable_timing(&ctx)?;
+        let ev_comm_done = Event::new_disable_timing(&ctx)?;
 
         Ok(Self {
             dev,
             sm,
             ctx,
             stream,
+            stream_comm,
+            ev_comm_go,
+            ev_comm_go2,
+            ev_comm_done,
             kernels,
             full_cfg,
             local_cfg,
@@ -1122,8 +1134,16 @@ impl Qwen35Cuda {
             self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [norm_tpb, 1, 1], &self.stream), &mut norm0)?;
         }
 
+        let overlap_dma = self.tp_ep.as_ref().is_some_and(|ep| {
+            ep.bulk_mode != TpBulkMode::DirectPush
+                && m >= 1024
+                && (m & 1) == 0
+                && (m / 2) * e >= ep.dma_min_elems
+        }) && !env_flag("LUNATIC_TP_NO_OVERLAP");
+
         // 2. All trunk layers
         for (il, lw) in self.weights.layers.iter().enumerate() {
+            let mut attn_ar_done = false;
             match &lw.attn {
                 DevQ35Attn::Gdn {
                     gdn_idx,
@@ -1219,7 +1239,37 @@ impl Qwen35Cuda {
                             self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                         }
                     }
-                    w_ssm_out.launch_prequant(&self.kernels, &self.stream, self.scratch.d_gdn_bf16.ptr(), self.scratch.d_gdn_q8.ptr(), self.scratch.d_gdn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
+                    if overlap_dma {
+                        let ep = self.tp_ep.as_ref().unwrap();
+                        let m0 = m / 2;
+                        let m1 = m - m0;
+                        let k_dim = w_ssm_out.cols;
+                        w_ssm_out.launch_prequant(&self.kernels, &self.stream, self.scratch.d_gdn_bf16.ptr(), self.scratch.d_gdn_q8.ptr(), self.scratch.d_gdn_ds.ptr(), self.scratch.d_sub_out.ptr(), m0, partial_mode, 0.0, 0)?;
+                        self.ev_comm_go.record(&self.stream)?;
+                        self.ev_comm_go.wait_on(&self.stream_comm)?;
+                        ep.launch_allreduce_bf16(&self.kernels, &self.stream_comm, (4 * il) as i32, self.scratch.d_sub_out.ptr(), 0, 0, self.scratch.d_sub_out.ptr(), 0, 0, 0, m0, e, eps)?;
+                        let out1 = self.scratch.d_sub_out.ptr() + (m0 * e * 2) as u64;
+                        w_ssm_out.launch_prequant(
+                            &self.kernels,
+                            &self.stream,
+                            self.scratch.d_gdn_bf16.ptr() + (m0 * k_dim * 2) as u64,
+                            self.scratch.d_gdn_q8.ptr() + (m0 * k_dim) as u64,
+                            self.scratch.d_gdn_ds.ptr() + (m0 * (k_dim / 16) * 8) as u64,
+                            out1,
+                            m1,
+                            partial_mode,
+                            0.0,
+                            0,
+                        )?;
+                        self.ev_comm_go2.record(&self.stream)?;
+                        self.ev_comm_go2.wait_on(&self.stream_comm)?;
+                        ep.launch_allreduce_bf16(&self.kernels, &self.stream_comm, (4 * il + 1) as i32, out1, 0, 0, out1, 0, 0, 0, m1, e, eps)?;
+                        self.ev_comm_done.record(&self.stream_comm)?;
+                        self.ev_comm_done.wait_on(&self.stream)?;
+                        attn_ar_done = true;
+                    } else {
+                        w_ssm_out.launch_prequant(&self.kernels, &self.stream, self.scratch.d_gdn_bf16.ptr(), self.scratch.d_gdn_q8.ptr(), self.scratch.d_gdn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
+                    }
                 }
                 DevQ35Attn::FullAttn { attn_idx, w_q, w_k, w_v, qk_norms, w_o } => {
                     w_q.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q_gate.ptr(), m, 1, 0.0, 0)?;
@@ -1267,41 +1317,46 @@ impl Qwen35Cuda {
                             self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
                         }
                     }
-                    w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
+                    if overlap_dma {
+                        let ep = self.tp_ep.as_ref().unwrap();
+                        let m0 = m / 2;
+                        let m1 = m - m0;
+                        let k_dim = w_o.cols;
+                        w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), m0, partial_mode, 0.0, 0)?;
+                        self.ev_comm_go.record(&self.stream)?;
+                        self.ev_comm_go.wait_on(&self.stream_comm)?;
+                        ep.launch_allreduce_bf16(&self.kernels, &self.stream_comm, (4 * il) as i32, self.scratch.d_sub_out.ptr(), 0, 0, self.scratch.d_sub_out.ptr(), 0, 0, 0, m0, e, eps)?;
+                        let out1 = self.scratch.d_sub_out.ptr() + (m0 * e * 2) as u64;
+                        w_o.launch_prequant(
+                            &self.kernels,
+                            &self.stream,
+                            self.scratch.d_attn_bf16.ptr() + (m0 * k_dim * 2) as u64,
+                            self.scratch.d_attn_q8.ptr() + (m0 * k_dim) as u64,
+                            self.scratch.d_attn_ds.ptr() + (m0 * (k_dim / 16) * 8) as u64,
+                            out1,
+                            m1,
+                            partial_mode,
+                            0.0,
+                            0,
+                        )?;
+                        self.ev_comm_go2.record(&self.stream)?;
+                        self.ev_comm_go2.wait_on(&self.stream_comm)?;
+                        ep.launch_allreduce_bf16(&self.kernels, &self.stream_comm, (4 * il + 1) as i32, out1, 0, 0, out1, 0, 0, 0, m1, e, eps)?;
+                        self.ev_comm_done.record(&self.stream_comm)?;
+                        self.ev_comm_done.wait_on(&self.stream)?;
+                        attn_ar_done = true;
+                    } else {
+                        w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
+                    }
                 }
             }
 
             // Attention AllReduce #1 + residual add + post_attention_norm
-            self.launch_allreduce_add_norm((2 * il) as i32, lw.post_norm.ptr(), m, e, eps)?;
-
-            // Dense SwiGLU FFN
-            let fused_gu = match &lw.w_gu {
-                DevQ35Gu::Fused(w) => {
-                    w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
-                    true
-                }
-                DevQ35Gu::Split { w_gate, w_up } => {
-                    w_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
-                    w_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0)?;
-                    false
-                }
-            };
-            let mut sw = FlintMoeArgs {
-                gate_in: self.scratch.d_ffn_gate.ptr(),
-                up_in: self.scratch.d_ffn_up.ptr(),
-                sw_bf16: self.scratch.d_ffn_bf16.ptr(),
-                sw_q8: self.scratch.d_ffn_q8.ptr(),
-                sw_ds: self.scratch.d_ffn_ds.ptr(),
-                m: m as i32,
-                dim: lff as i32,
-                gating_and_flags: if fused_gu { 0x400 } else { 0 },
-                ..Default::default()
-            };
-            let sw_gx = if m > 1 { (lff as u32).div_ceil(1024).max(1) } else { (lff as u32).div_ceil(256) };
-            unsafe {
-                self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([sw_gx, m as u32, 1], [256, 1, 1], &self.stream), &mut sw)?;
+            if attn_ar_done {
+                self.launch_res_add_norm_only(lw.post_norm.ptr(), m, e, eps)?;
+            } else {
+                self.launch_allreduce_add_norm((4 * il) as i32, lw.post_norm.ptr(), m, e, eps)?;
             }
-            lw.w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
 
             let next_norm_ptr = if il + 1 < n_layer {
                 self.weights.layers[il + 1].attn_norm.ptr()
@@ -1310,7 +1365,62 @@ impl Qwen35Cuda {
             } else {
                 0
             };
-            self.launch_allreduce_add_norm((2 * il + 1) as i32, next_norm_ptr, m, e, eps)?;
+
+            // Dense SwiGLU FFN (+ 2-half Copy-Engine PCIe DMA overlap when `overlap_dma`!)
+            let run_ffn_slice = |row0: usize, m_sl: usize| -> Result<()> {
+                let x_bf = self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64;
+                let x_q8 = self.scratch.d_xn_q8.ptr() + (row0 * e) as u64;
+                let x_ds = self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64;
+                let sub_out = self.scratch.d_sub_out.ptr() + (row0 * e * 2) as u64;
+                let fused_gu = match &lw.w_gu {
+                    DevQ35Gu::Fused(w) => {
+                        w.launch_prequant(&self.kernels, &self.stream, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1, 0.0, 0)?;
+                        true
+                    }
+                    DevQ35Gu::Split { w_gate, w_up } => {
+                        w_gate.launch_prequant(&self.kernels, &self.stream, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1, 0.0, 0)?;
+                        w_up.launch_prequant(&self.kernels, &self.stream, x_bf, x_q8, x_ds, self.scratch.d_ffn_up.ptr(), m_sl, 1, 0.0, 0)?;
+                        false
+                    }
+                };
+                let mut sw = FlintMoeArgs {
+                    gate_in: self.scratch.d_ffn_gate.ptr(),
+                    up_in: self.scratch.d_ffn_up.ptr(),
+                    sw_bf16: self.scratch.d_ffn_bf16.ptr(),
+                    sw_q8: self.scratch.d_ffn_q8.ptr(),
+                    sw_ds: self.scratch.d_ffn_ds.ptr(),
+                    m: m_sl as i32,
+                    dim: lff as i32,
+                    gating_and_flags: if fused_gu { 0x400 } else { 0 },
+                    ..Default::default()
+                };
+                let sw_gx = if m_sl > 1 { (lff as u32).div_ceil(1024).max(1) } else { (lff as u32).div_ceil(256) };
+                unsafe {
+                    self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([sw_gx, m_sl as u32, 1], [256, 1, 1], &self.stream), &mut sw)?;
+                }
+                lw.w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), sub_out, m_sl, partial_mode, 0.0, 0)
+            };
+
+            if overlap_dma {
+                let ep = self.tp_ep.as_ref().unwrap();
+                let m0 = m / 2;
+                let m1 = m - m0;
+                run_ffn_slice(0, m0)?;
+                self.ev_comm_go.record(&self.stream)?;
+                self.ev_comm_go.wait_on(&self.stream_comm)?;
+                ep.launch_allreduce_bf16(&self.kernels, &self.stream_comm, (4 * il + 2) as i32, self.scratch.d_sub_out.ptr(), 0, 0, self.scratch.d_sub_out.ptr(), 0, 0, 0, m0, e, eps)?;
+                run_ffn_slice(m0, m1)?;
+                self.ev_comm_go2.record(&self.stream)?;
+                self.ev_comm_go2.wait_on(&self.stream_comm)?;
+                let out1 = self.scratch.d_sub_out.ptr() + (m0 * e * 2) as u64;
+                ep.launch_allreduce_bf16(&self.kernels, &self.stream_comm, (4 * il + 3) as i32, out1, 0, 0, out1, 0, 0, 0, m1, e, eps)?;
+                self.ev_comm_done.record(&self.stream_comm)?;
+                self.ev_comm_done.wait_on(&self.stream)?;
+                self.launch_res_add_norm_only(next_norm_ptr, m, e, eps)?;
+            } else {
+                run_ffn_slice(0, m)?;
+                self.launch_allreduce_add_norm((4 * il + 2) as i32, next_norm_ptr, m, e, eps)?;
+            }
         }
 
         if save_last_h {
@@ -1356,7 +1466,7 @@ impl Qwen35Cuda {
                 ep.launch_vocab_argmax_ex(
                     &self.kernels,
                     &self.stream,
-                    (2 * n_layer) as i32,
+                    (4 * n_layer) as i32,
                     self.scratch.d_am_vals.ptr(),
                     self.scratch.d_am_idxs.ptr(),
                     self.scratch.d_argmax.ptr(),
@@ -1388,6 +1498,26 @@ impl Qwen35Cuda {
         Ok(())
     }
 
+    fn launch_res_add_norm_only(&self, norm_w: u64, m: usize, e: usize, eps: f32) -> Result<()> {
+        let mut add = FlintElemArgs {
+            h: self.scratch.d_h.ptr(),
+            sub_in: self.scratch.d_sub_out.ptr(),
+            norm_w,
+            out_bf16: self.scratch.d_xn_bf16.ptr(),
+            out_q8: self.scratch.d_xn_q8.ptr(),
+            out_ds: self.scratch.d_xn_ds.ptr(),
+            m: m as i32,
+            dim: e as i32,
+            flags: i32::from(self.tp_ep.is_some()),
+            eps,
+            ..Default::default()
+        };
+        let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
+        unsafe {
+            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [norm_tpb, 1, 1], &self.stream), &mut add)
+        }
+    }
+
     fn launch_allreduce_add_norm(&self, sync_idx: i32, norm_w: u64, m: usize, e: usize, eps: f32) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
             if m == 1 {
@@ -1409,23 +1539,7 @@ impl Qwen35Cuda {
             }
             ep.launch_allreduce_bf16(&self.kernels, &self.stream, sync_idx, self.scratch.d_sub_out.ptr(), 0, 0, self.scratch.d_sub_out.ptr(), 0, 0, 0, m, e, eps)?;
         }
-        let mut add = FlintElemArgs {
-            h: self.scratch.d_h.ptr(),
-            sub_in: self.scratch.d_sub_out.ptr(),
-            norm_w,
-            out_bf16: self.scratch.d_xn_bf16.ptr(),
-            out_q8: self.scratch.d_xn_q8.ptr(),
-            out_ds: self.scratch.d_xn_ds.ptr(),
-            m: m as i32,
-            dim: e as i32,
-            flags: i32::from(self.tp_ep.is_some()),
-            eps,
-            ..Default::default()
-        };
-        let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
-        unsafe {
-            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [norm_tpb, 1, 1], &self.stream), &mut add)
-        }
+        self.launch_res_add_norm_only(norm_w, m, e, eps)
     }
 
     /// Execute one native `blk.64` (`nextn`) MTP step for `(tok, h_src_ptr, pos)`.

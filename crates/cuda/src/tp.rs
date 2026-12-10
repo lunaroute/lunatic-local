@@ -318,8 +318,7 @@ impl TpRankEndpoints {
             && norm_w == 0
             && eps >= 0.0
             && (total & 31) == 0
-            && total >= self.dma_min_elems
-            && std::env::var("LUNATIC_TP_NO_DMA").ok().as_deref() != Some("1");
+            && total >= self.dma_min_elems;
         if can_dma {
             let slot = (sync_idx as usize) & (TP2_RING_SLOTS - 1);
             let slot_byte_off = slot * self.slot_stride_elems * 2;
@@ -887,6 +886,7 @@ impl Tp2Comm {
         let host_cand = Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step, host_bulk);
         if let Ok(hc) = host_cand {
             let host_us = Self::bench_endpoints_shape(&hc.1, ctx0, ctx1, k0, k1, 1, 2304, 32, 64).unwrap_or(f64::INFINITY) * 1e6;
+            drop(hc);
             if host_us + 0.50 < p2p_us {
                 let (mode, endpoints, _states, _storage) =
                     Self::build_host_mapped(ctx0, ctx1, slot_stride_elems, syncs_per_step, host_bulk)?;
