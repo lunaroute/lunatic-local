@@ -106,6 +106,26 @@ impl Gguf {
         let data_start = (r.pos as u64).div_ceil(align) * align;
         let vocab = Vocab::from_meta(&meta)?;
 
+        // Disable wasteful OS sequential readahead on scattered 256-byte n-gram/PLE embedding rows (`MADV_RANDOM`).
+        #[cfg(unix)]
+        if let Some(ple) = tensors.iter().find(|t| t.name == "per_layer_token_embd.weight") {
+            let byte_off = (data_start + ple.offset) as usize;
+            let byte_end = byte_off.saturating_add(ple.nbytes as usize).min(mmap.len());
+            if byte_off < byte_end {
+                let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                let page = if ps > 0 { ps as usize } else { 4096 };
+                let aligned_start = byte_off & !(page - 1);
+                let aligned_len = byte_end - aligned_start;
+                unsafe {
+                    let _ = libc::madvise(
+                        mmap.as_ptr().add(aligned_start) as *mut libc::c_void,
+                        aligned_len,
+                        libc::MADV_RANDOM,
+                    );
+                }
+            }
+        }
+
         Ok(Gguf { meta, tensors, vocab, path: path.to_path_buf(), mmap, data_start })
     }
 

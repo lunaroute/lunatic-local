@@ -63,9 +63,10 @@ kernel void main0(
     if (pc.op == ATTEND_PREFILL && pc.hd == 256u) {
 
         uint pos0     = pc.pos & 0xFFFFu;
-        uint n_tok    = (pc.pos >> 16u) & 0xFFu;
         uint l_main   = (pc.pos >> 24u) & 0xFu;
         uint parent_b = pc.pos >> 28u;
+        // When `l_main == 0` (standard prefill chunk, e.g. `n_tok == 512 = 0x0200`), bits `16..31` hold full 16-bit `n_tok`!
+        uint n_tok    = (l_main > 0u) ? ((pc.pos >> 16u) & 0xFFu) : (pc.pos >> 16u);
         uint q_tile   = wg_id.x / pc.n_heads;
         uint h      = wg_id.x - q_tile * pc.n_heads;
         uint q_base = q_tile * 32u;

@@ -115,8 +115,10 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 - **Streaming SSE:** Set `"stream": true` (and optional `"stream_options": {"include_usage": true}`).
-- **Sampling controls:** `"temperature"`, `"top_p"`, `"top_k"`, `"min_p"`, `"seed"`, `"stop"` (string or array of strings).
-- **Multimodal images (when `"vision": true`):** Pass OpenAI content blocks with inline base64 data URLs (`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`).
+- **Prefix cache telemetry:** Responses include `"usage": { ..., "prompt_tokens_details": {"cached_tokens": N} }`. Keep conversation history append-only across agent turns to maximize `cached_tokens` hits (including prior assistant replies).
+- **Predicted Outputs (`BurstEdit` for code/file edits):** Pass `"prediction": {"type": "content", "content": "<original file text>"}` when asking the model to edit an existing file; `lunatic-local` indexes both raw and JSON-escaped/diff shadow views with a warm forward cursor for `105–115+ tok/s` lossless speculative bursts (even with `--no-draft`).
+- **Sampling controls (`T >= 0` speculative):** `"temperature"`, `"top_p"`, `"top_k"` (exact Leviathan/Chen speculative rejection sampling keeps `DFlash` and `ShadowBurst` active at `temperature > 0`), `"min_p"`, `"seed"`, `"stop"`.
+- **Multimodal images (when `"vision": true`):** Pass OpenAI content blocks with inline base64 data URLs (`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`). On macOS UMA, sibling `mmproj` encoders register lazily (`0 MB` wired memory until the first image request arrives).
 
 ---
 

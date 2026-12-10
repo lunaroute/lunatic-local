@@ -62,6 +62,7 @@ pub struct GpuDecode {
     pub(crate) kv_idx: Vec<(usize, usize)>,
     pub(crate) i_ssm: usize,
     pub(crate) i_conv_state: usize,
+    pub(crate) gdn_f16: bool,
     reset_idx: Vec<(usize, usize)>, // (keep index, BYTES) of per-sequence state
     matvec_pipes: Vec<usize>,
     pub(crate) matvecs: Vec<kernels::MatvecMeta>, // keeps matvec buffers alive
@@ -85,7 +86,7 @@ pub struct GpuDecode {
     /// (out keep-idx, wave parity) -> staging keep-idx (CPU-written rows)
     staging_of: std::collections::HashMap<(usize, usize), usize>,
     seq: std::cell::Cell<u32>,
-    role_idx: std::collections::HashMap<&'static str, (usize, usize)>, // (keep idx, floats)
+    pub(crate) role_idx: std::collections::HashMap<&'static str, (usize, usize)>, // (keep idx, floats)
 }
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
@@ -242,7 +243,12 @@ impl GpuDecode {
         let i_logits = alloc(&mut keep, gpu, vocab as usize)?;
         let i_argmax = alloc(&mut keep, gpu, 1)?;
         let i_scores = alloc(&mut keep, gpu, nh * ctx as usize)?;
-        let i_ssm = alloc(&mut keep, gpu, n_gdn * hv * sk * sk)?;
+        let gdn_f16 = cfg!(target_os = "macos")
+            && sk == 128
+            && std::env::var("LUNATIC_GDN_F32").ok().as_deref() != Some("1");
+        let ssm_elems = n_gdn * hv * sk * sk;
+        let ssm_f32_words = if gdn_f16 { ssm_elems.div_ceil(2) } else { ssm_elems };
+        let i_ssm = alloc(&mut keep, gpu, ssm_f32_words)?;
         let i_conv_state = alloc(&mut keep, gpu, n_gdn * 3 * cd)?;
         let mut role_idx = std::collections::HashMap::new();
         {
@@ -267,14 +273,14 @@ impl GpuDecode {
             role!("v", i_v, nkv * hd);
             role!("attn", i_attn, nh * hd);
             role!("logits", i_logits, vocab as usize);
-            role!("ssm", i_ssm, n_gdn * hv * sk * sk);
+            role!("ssm", i_ssm, ssm_f32_words);
             role!("q8_xn_dbg", q8_xn, e / 4);
             role!("sa_xn_dbg", sa_xn, e / 32);
             role!("conv_state", i_conv_state, n_gdn * 3 * cd);
         }
         // per-sequence state to zero between requests, in BYTES (KV is f16)
         let mut reset_idx: Vec<(usize, usize)> = vec![
-            (i_ssm, n_gdn * hv * sk * sk * 4),
+            (i_ssm, ssm_f32_words * 4),
             (i_conv_state, n_gdn * 3 * cd * 4),
         ];
         let i_pos_buf = {
@@ -758,7 +764,7 @@ impl GpuDecode {
                             delta,
                             bytemuck::bytes_of(&DeltaPush {
                                 block: blk as u32,
-                                s_v: (sk as u32) | 0x8000_0000,
+                                s_v: (sk as u32) | 0x8000_0000 | if gdn_f16 { 0x2000_0000 } else { 0 },
                                 n_k_heads: cfg.n_group | 0x8000_0000,
                                 q_base: eps.to_bits(),
                                 k_base: kd as u32,
@@ -1126,6 +1132,7 @@ impl GpuDecode {
             kv_idx,
             i_ssm,
             i_conv_state,
+            gdn_f16,
             matvecs,
             scale,
             vocab,
@@ -2057,9 +2064,17 @@ fn build_verify(
                         | 0x4000_0000
                         | ((l as u32) << 16)
                         | ((l as u32) << 24);
+                    let st_f16_bit = if cfg!(target_os = "macos")
+                        && sk == 128
+                        && std::env::var("LUNATIC_GDN_F32").ok().as_deref() != Some("1")
+                    {
+                        0x2000_0000u32
+                    } else {
+                        0u32
+                    };
                     let dpush = bytemuck::bytes_of(&DeltaPush {
                         block: blk as u32,
-                        s_v: sk as u32,
+                        s_v: (sk as u32) | st_f16_bit,
                         n_k_heads: eff_nk,
                         q_base: eps.to_bits(),
                         k_base: kd as u32,
@@ -2735,11 +2750,12 @@ impl GpuDecode {
                 | ((accepted_lanes as u32) << 16)
                 | ((v8.lanes as u32) << 24);
             let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(n_gdn);
+            let st_f16_bit = if self.gdn_f16 { 0x2000_0000u32 } else { 0u32 };
             for blk in 0..n_gdn {
                 pushes.push(
                     bytemuck::bytes_of(&DeltaPush {
                         block: blk as u32,
-                        s_v: sk,
+                        s_v: sk | st_f16_bit,
                         n_k_heads: eff_nk,
                         q_base: self.cfg.rms_eps.to_bits(),
                         k_base: kd,

@@ -36,7 +36,24 @@ This document memorializes the architecture, kernel design decisions, negative A
 - **Native Metal 4 `DFlash + Weaver` 2-Branch Tree Speculative Decoder (`DFlashGpu`)**:
   - Zero-barrier GPU target-residual tap packing (`PF_PACK_TAP_F16` at layers `[2, 6, 10, 14, 18, 22, 26, 30]`), 6-layer block-diffusion drafter (`causal` SWA-4096 on layers `0..4` + bidirectional full attention on layer `5`, matching `z-lab/dflash/model.py:404` and achieving higher acceptance than `llama.cpp`), and single-pass `FP16`-logit online-softmax `(top1, p1, top2, p2)` `PF_BATCH_ARGMAX`.
   - **Zero-Cost 2-Branch `Weaver` Tree Verification**: Truncates low-confidence tail guesses (`--p-min 0.26`) to vacate slots inside the *same* `<= 4` / `<= 8` / `<= 16` verify tier for the highest-`p2` top-2 alternate branch across GDN `conv1d`, `deltarule` (zero-VGPR `st4` state swap at `parent_b`), RoPE, and FlashAttention (`7.76 tok/step`, up to `8` Weaver alt-branch hits per generation).
-  - **Lossless `57K` LaTeX/Code/BPE Draft LM-Head Shortlist + `512`-Slot Dynamic GPU-to-GPU Ring Overlay + 2-Submit Overlapped Pipeline**: Cuts draft LM-head DRAM traffic by **4.3×** while preserving 100% lossless full-248K target verification, and fuses `[restore_accepted_tree || shortlist_sync || dflash.inject] -> dflash.draft_block` into one Metal 4 command buffer (`inj = 0.00 ms` exposed), reaching **`119.29 tok/s`**.
+  - **Lossless `57K` LaTeX/Code/BPE Draft LM-Head Shortlist + `512`-Slot Dynamic GPU-to-GPU Ring Overlay + 2-Submit Overlapped Pipeline**: Cuts draft LM-head DRAM traffic by **4.3×** while preserving 100% lossless full-248K target verification, and fuses `[restore_accepted_tree || shortlist_sync || dflash.inject] -> dflash.draft_block` into one Metal 4 command buffer (`inj = 0.00 ms` exposed), reaching **`119.29–120.15 tok/s`**.
+
+### 1.5 Phase 2 (`v0.4.2`): `ReplaySSM`, FP16 GDN State, Unified `Qwen35MetalEngine` Serving, `ShadowBurstDrafter`, `T > 0` Exact Speculative Sampling & `HybridPrefixCache`
+- **Zero-Snapshot `ReplaySSM` Read-Only Verify + FP16 GDN Recurrent State Storage (`deltarule.metal`, `qwen4_gdn_chunk.metal`, `elementwise.metal`, `gpu.rs`, `gpu_prefill.rs`)**:
+  - `verify_batch_tree` runs `deltarule.metal` with `read_only` (`0x2000_0000`) and holds the Weaver `parent_b` fork `b0..b3` in registers (`0` DRAM writes to `state` or `snap_gdn`, deleting the `48.3 MB` `i_bak_ssm` buffer completely).
+  - Post-verify commit runs `PF_GDN_AB_CONV` (`pc.a1 = 3`, `state_only`) + `deltarule.metal` (`0x1000_0000`, `commit_only`) + `DFlash.inject` in a **single 1-barrier concurrent wave** because `conv_spec_bufs` already holds post-conv QKV.
+  - Persistent GDN state is stored in **FP16 (`half4` / `simdgroup_half8x8`) with 100% FP32 register math** (`LUNATIC_GDN_F32=1` opt-out), saving **`-72.5 MB` UMA RAM** on `Qwen3.5-4B` (`-226 MB` on `27B`), pushing CLI `DFlash + Weaver` to **`120.15 tok/s`** while matching FP32 `/v1/systemone` calibrated probabilities to **`2e-5` (5 decimal places)**.
+  - Fixed a 16-bit `n_tok == 512` bitmask wrap in `attn.metal` `ATTEND_PREFILL` when `l_main == 0` (`(pc.pos >> 16u)` vs `& 0xFFu`).
+- **Unified Metal 4 HTTP Serving Engine (`crates/model/src/qwen35_metal.rs`, `crates/serve/src/{lib,http}.rs`)**:
+  - Routed macOS `qwen35` in `lunatic-local serve` to `Qwen35MetalEngine` (auto-discovering sibling `*dflash*.gguf` drafters, reporting `"metal4 (dflash+weaver+burst)"` / `"metal4 (burst-lookup)"`, and appending `<think>\n</think>\n\n` on `reasoning_effort = "none"`).
+- **`ShadowBurstDrafter` + OpenAI `"prediction"` + Ratio-of-Sums `SpecGovernor` (`crates/model/src/burst_draft.rs`)**:
+  - Intrusive O(1) 3-gram hash index (`65,536` buckets) with a **distance-weighted Warm Forward Cursor** (`+16 + (512 - dist)/32` bonus within `512` tokens) so multi-hunk code edits re-lock onto the immediate next unchanged line over distant duplicate boilerplate.
+  - Automatic **JSON-escaped (`\"`, `\n`, `\\`) and `+`-prefixed unified-diff shadow tokenizations** isolated by `u32::MAX` sentinels so `write_file` JSON tool calls match raw unescaped prompt code (`101.13 tok/s` e2e HTTP), fused with `DFlash` via HyperQwen's `NSTRONG / AGREE` rule (pure chain on lookup overrides while still injecting accepted taps into `DFlash` KV), and gated in `--no-draft` mode by a **Ratio-of-Sums `SpecGovernor`** (`sum(ms) / sum(tokens)`, `108.93 tok/s` e2e HTTP with `0 MB` draft model).
+- **Exact Leviathan/Chen Speculative Rejection Sampling at `temperature > 0` (`crates/model/src/sample.rs`)**:
+  - Reads `N <= 16` FP16 verify-logit rows directly from unified shared memory (`logits_spec_f16_row`, `0` host copies) and applies `accept_or_resample_f16` (`min(1, p/q)` + residual `norm(max(p - q, 0))`, verified across 40,000 Monte Carlo trials at `TVD < 0.015`), doubling `T = 0.7` HTTP serving throughput (`34.5 -> 54.5–71.4 tok/s`).
+- **Multi-Entry `HybridPrefixCache` (`<= 256 MiB` LRU) + UMA Residency Protections (`qwen35_metal.rs`, `gguf/src/lib.rs`, `serve/src/lib.rs`)**:
+  - Snapshots `(tokens, FP16 GDN state, conv_state, full-attn KV, DFlash 6-layer KV, optional final_logits)` at 512-token anchors, pre-`<think>` `<|im_start|>assistant\n` boundaries, prompt ends, and post-generation assistant turn ends (`94.5%` prefix hit on multi-turn agent Turn 2; **`233×–3,791×` faster** warm `/v1/systemone`).
+  - Added automatic `madvise(..., MADV_RANDOM)` on `per_layer_token_embd.weight` (Qwen4 PLE) in `Gguf::open`, and **lazy on-first-image `mmproj` registration** (`0 MB` UMA residency on text-only workloads until the first image request arrives).
 
 ---
 
@@ -51,6 +68,8 @@ This document memorializes the architecture, kernel design decisions, negative A
 | `simd_shuffle(lut_lane, nibble)` for `IQ4NL_MM[16]` in `qwen4_mm.metal` | `pp512`: `425.9 -> 379.9 tok/s` | AGX constant cache broadcasts small `constant half[16]` tables on the LSU port without stalling the ALU/shuffle execution pipe |
 | Unpadded `STRIDE_H = 64` at `BK = 64` | `8`-way shared-memory bank conflict on transposed `simdgroup_load(mb, ..., true)` | `64` halfs = `128 B` = exact `32` 4-byte banks (`gcd(32, 32) = 32`); padding to `STRIDE_H = 66` (`33` banks, `gcd(33, 32) = 1`, `6,336 B <= 8,192 B`) eliminated bank conflicts while keeping `4` WGs/core |
 | Dynamic runtime loop `for (t = 0; t < n_tok; ++t) acc[t] += ...` on `float acc[16]` | `verify`: `72 ms -> 289 ms` (`4×` slower) | Indexing a `thread` array by a runtime bound spilled `acc[16]` to device stack memory; `#pragma unroll for (t = 0; t < BN; ++t)` kept accumulators in VGPRs |
+| Chopping full-tier DFlash v1 tail drafts (`15 -> 13`) using marginal `prod(p1)` survival | `CODE_256`: `95.35 -> 88.15 tok/s` (`46 -> 49` steps) | DFlash v1 predicts slots independently in parallel (unconditional marginals, not Markov conditionals), so `prod(p1)` severely underestimates joint survival of correlated syntax tokens; keeping all `p1 >= p_min` tokens and only placing Weaver branches in free tier slack preserved `95.35 tok/s` |
+| In-place 2-bit `qh` interval screen on tied `Q6_K` `token_embd` (`predict-confirm-kill`) | `0%` vocabulary pruning (`±45` logit bound vs `~25` logit spread) | Unlike `Q8_0` `hi4` (`±7.5 / 127 = 5.9%` of scale), `Q6_K`'s 2-bit `qh` leaves `ql in [0, 15]` (`±7.5 / 32 = 23.4%` of scale); spending `256 MiB` UMA on `HybridPrefixCache` instead of a `+350 MB` 4-bit screen copy yielded `3.7×–3,791×` serving speedups |
 
 ---
 
@@ -69,9 +88,29 @@ This document memorializes the architecture, kernel design decisions, negative A
 | Workload | `lunatic-local` (Metal 4, GGUF) | `llama.cpp` (`llama-lookup` / `llama-cli -md`) | `uzu 0.7.7` *(mirai-m:4)* |
 |---|---|---|---|
 | **Code Refactor (`--lookup`, `IQ4_XS` / `Q4_K_M`, 96 tok)** | **`114.3–142.8 tok/s`** / **`106.6–119.8 tok/s`** *(up to `209.0 tok/s` burst)* | `99.1–103.5` / `76.1–88.2 tok/s` | — |
-| **Open-Ended Math (`--dflash` + Weaver, 256 tok)** | **`119.29 tok/s`** (`IQ4_XS`, `7.76 tok/step`) / **`104.61 tok/s`** (`Q4_K_M`) | `67.1–67.8 tok/s` *(+76%)* | `108.8–113.1 tok/s` *(uzu 0.7.11 fails on macOS 26)* |
-| **Open-Ended Python Code (`--dflash` + Weaver, 256 / 512 tok)** | **`95.16 tok/s`** (`IQ4_XS` 256t) / **`98.85 tok/s`** (`Q4_K_M` 512t) | `67.1 tok/s` *(+42–47%)* | — |
+| **Open-Ended Math (`--dflash` + Weaver, 256 tok)** | **`117.87–120.15 tok/s`** (`IQ4_XS`, `7.76 tok/step`, `-72.5 MB` RAM) / **`104.61 tok/s`** (`Q4_K_M`) | `67.1–67.8 tok/s` *(+77%)* | `108.8–113.1 tok/s` *(uzu 0.7.11 fails on macOS 26)* |
+| **Open-Ended Python Code (`--dflash` + Weaver, 256 / 512 tok)** | **`94.23–95.35 tok/s`** (`IQ4_XS` 256t) / **`98.85 tok/s`** (`Q4_K_M` 512t) | `67.1 tok/s` *(+42–47%)* | — |
 | **Reasoning `<think>` (`--dflash` + Weaver, 128 / 256 tok)** | **`94.90 tok/s`** / **`59.64 tok/s`** | `67.8 tok/s` / `55.2 tok/s` | — |
+
+### 3.3 Live HTTP Serving (`POST /v1/chat/completions` & `POST /v1/systemone`, End-to-End Wall-Clock incl. Prefill)
+
+#### Competitor HTTP Server Head-to-Head (`Qwen3.5-4B` on 10-Core Apple M4)
+
+| Workload (End-to-End HTTP) | `lunatic-local serve` *(Metal 4, `IQ4_XS`)* | `llama-server` *(b12977, `IQ4_XS` + `-md DFlash`)* | `mlx_lm.server` *(0.32.2, `MLX-4bit`)* |
+|---|---|---|---|
+| **Open-Ended Math (`T = 0`, 192 / 256 tok)** | **`95.48` / `109.48 tok/s`** | `61.12 tok/s` | `30.02 tok/s` |
+| **Sampled Code (`T = 0.7, top_p = 0.95`, 192 / 256 tok)** | **`54.48` / `71.40 tok/s`** | `55.07 tok/s` | `29.51 tok/s` |
+| **Code Refactor (`BurstEdit` + `prediction`, 200 tok)** | **`105.82–114.96 tok/s`** *(`108.93` w/ `--no-draft`)* | `61.12 tok/s` | `32.89 tok/s` |
+| **JSON `write_file` Tool Call (Shadow-View Escape, 212 tok)** | **`101.13 tok/s`** | `~61.1 tok/s` | `~32.9 tok/s` |
+| **`POST /v1/systemone` (3-Question Enterprise Ticket)** | **`1,504.8 ms` cold / `5.62–6.96 ms` warm** | *(unsupported)* | *(unsupported)* |
+
+#### `v0.4.1 -> v0.4.2` Per-Checkpoint HTTP Speed Bump (`Qwen3.5-4B`, 192–200 tok End-to-End)
+
+| Checkpoint | Greedy `T = 0` (`v0.4.1 -> v0.4.2`) | Sampled `T = 0.7` (`v0.4.1 -> v0.4.2`) | Code Edit (`v0.4.1 -> v0.4.2`) | `/v1/systemone` Warm (`v0.4.1 -> v0.4.2`) |
+|---|---|---|---|---|
+| `Qwen3.5-4B-Q4_K_M.gguf` | `31.69 ->` **`78.84 tok/s` (`2.49×`)** | `31.57 ->` **`58.25 tok/s` (`1.85×`)** | `29.73 ->` **`104.73 tok/s` (`3.52×`)** | `1,838.0 ->` **`5.62 ms` (`327×`)** |
+| `Qwen3.5-4B-IQ4_XS.gguf` | `34.82 ->` **`95.48 tok/s` (`2.74×`)** | `34.50 ->` **`54.48 tok/s` (`1.58×`)** | `32.19 ->` **`105.82 tok/s` (`3.29×`)** | `1,827.6 ->` **`6.96 ms` (`263×`)** |
+| `Qwen3.5-4B-UD-IQ3_XXS.gguf` | `22.38 ->` **`75.36 tok/s` (`3.37×`)** | `26.64 ->` **`64.62 tok/s` (`2.43×`)** | `8.60 ->` **`99.91 tok/s` (`11.62×`)** | `25,137.7 ->` **`6.63 ms` (`3,791×`)** |
 
 ---
 
