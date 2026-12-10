@@ -1,0 +1,295 @@
+#version 450
+// AMD RDNA 3 / 3.5 Wave32 Cooperative Matrix (`16x16x16 f16xf16->f32`, Wave32) Causal FlashAttention-2
+// for Qwen4 QSA prefill (hd = 256, Br = 32, Bc = 32, GQA-8) fused with sigmoid(gate) -> FP16!
+// Includes LOG2E-folded exp2 softmax, conditional O-rescale skip, and interior-tile mask elision.
+//
+// Spec consts:
+//   0: KV_Q8  (0 = packed F16 KV [128 u32/head], 1 = Q8_0 KV [4 u32 scales + 64 u32 codes = 68 u32/head])
+//   1: SPARSE (0 = dense causal, 1 = sparse top-512 4-token block mask + Bc=32 tile skip!)
+//
+// Dispatch: (ceil(N / 32), n_head, 1), local_size_x = 256 (8 Wave32 subgroups).
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint KV_Q8  = 0u;
+layout(constant_id = 1) const uint SPARSE = 0u;
+
+layout(binding = 0) readonly buffer Qb  { float f[]; } qb;
+layout(binding = 1) readonly buffer Gb  { float f[]; } gb;
+layout(binding = 2) readonly buffer Kv  { uint  u[]; } kv;
+layout(binding = 3) writeonly buffer Ou { uint  u[]; } ou;
+layout(binding = 4) readonly buffer Fr  { uint  u[]; } fr;
+layout(binding = 5) readonly buffer Sm  { uint  u[]; } smask;
+layout(binding = 6) readonly buffer Tm  { uint  u[]; } tmask;
+
+layout(push_constant) uniform PC {
+    uint layer;
+    uint ctx;
+    uint n_head;       // 16
+    uint n_kv;         // 2
+    uint n_tokens;     // N (if 0, read fr.u[3])
+    float scale;       // 1/sqrt(256) = 0.0625
+    uint mask_stride;  // u32s per query row in smask
+    uint tmask_stride; // u32s per q_blk in tmask
+} pc;
+
+const uint BR = 32u;
+const uint BC = 32u;
+const uint HD = 256u;
+const uint HD2 = 128u;
+const uint SD = 130u;  // 128 f16vec2 (256 f16s) + 2 pad (520 B)
+const uint SC = 18u;   // 16 f16vec2 (32 f16s) + 2 pad
+const uint SCF = 34u;  // 32 floats + 2 pad
+const float LOG2E = 1.4426950408889634;
+
+// LDS: sh_q (16.6 KiB) + sh_kv (16.6 KiB) + sh_s (4.35 KiB) + sh_p (2.3 KiB) + row stats = 40.3 KiB < 64 KiB!
+shared f16vec2 sh_q[BR * SD];
+shared f16vec2 sh_kv[BC * SD];
+shared float   sh_s[BR * SCF];
+shared f16vec2 sh_p[BR * SC];
+shared float   sh_m[BR];
+shared float   sh_l[BR];
+shared float   sh_alpha[BR];
+
+// Load one KV row (256 elems -> 128 f16vec2) into sh_kv[dst..dst+128] across one 32-lane Wave32 subgroup.
+void load_kv_row_w32(uint kb, uint dst, uint lane) {
+    if (KV_Q8 == 0u) {
+        [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+            uint k2 = p * 32u + lane;
+            sh_kv[dst + k2] = f16vec2(unpackHalf2x16(kv.u[kb + k2]));
+        }
+    } else {
+        // 4 u32 scales (8 f16s) + 64 u32 int8 codes (2 u32/lane = 4 f16vec2/lane!)
+        uint sw = (lane < 4u) ? kv.u[kb + lane] : 0u;
+        vec2 sc01 = unpackHalf2x16(subgroupShuffle(sw, 0u));
+        vec2 sc23 = unpackHalf2x16(subgroupShuffle(sw, 1u));
+        vec2 sc45 = unpackHalf2x16(subgroupShuffle(sw, 2u));
+        vec2 sc67 = unpackHalf2x16(subgroupShuffle(sw, 3u));
+        uint g0 = lane >> 3u; // 0..3 -> first 4 blocks of 32
+        float d0 = (g0 == 0u) ? sc01.x : ((g0 == 1u) ? sc01.y : ((g0 == 2u) ? sc23.x : sc23.y));
+        float d1 = (g0 == 0u) ? sc45.x : ((g0 == 1u) ? sc45.y : ((g0 == 2u) ? sc67.x : sc67.y));
+        uint w0 = kv.u[kb + 4u + lane];
+        uint w1 = kv.u[kb + 4u + 32u + lane];
+        sh_kv[dst + lane * 2u + 0u]         = f16vec2(vec2(float(bitfieldExtract(int(w0), 0, 8)),  float(bitfieldExtract(int(w0), 8, 8)))  * d0);
+        sh_kv[dst + lane * 2u + 1u]         = f16vec2(vec2(float(bitfieldExtract(int(w0), 16, 8)), float(bitfieldExtract(int(w0), 24, 8))) * d0);
+        sh_kv[dst + (32u + lane) * 2u + 0u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 0, 8)),  float(bitfieldExtract(int(w1), 8, 8)))  * d1);
+        sh_kv[dst + (32u + lane) * 2u + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 16, 8)), float(bitfieldExtract(int(w1), 24, 8))) * d1);
+    }
+}
+
+void main() {
+    uint q_blk = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;        // 0..7 (8 Wave32 subgroups)
+    uint lane = tid & 31u;      // 0..31
+    uint col_id = lane & 15u;   // 0..15 (RDNA3 WMMA col)
+    uint row_half = lane >> 4u; // 0..1  (RDNA3 WMMA row_half)
+
+    uint pos0 = fr.u[0];
+    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x7FFFFFFFu);
+    uint q_start = q_blk * BR;
+    if (q_start >= N) { return; }
+    uint q_len = min(BR, N - q_start);
+
+    uint gqa_rep = pc.n_head / pc.n_kv;
+    uint kvh = h / gqa_rep;
+    uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
+    uint slot_stride = 2u * pc.n_kv * head_u32;
+    uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
+
+    // 1. Load Q[q_start..q_start+q_len, h, 0..256] pre-scaled by (1/sqrt(256)) * LOG2E for single-instruction exp2!
+    float q_scale_l2 = pc.scale * LOG2E;
+    for (uint r = sg; r < BR; r += 8u) {
+        uint dst = r * SD;
+        if (r < q_len) {
+            uint base = ((q_start + r) * pc.n_head + h) * HD;
+            [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+                uint k2 = p * 32u + lane;
+                sh_q[dst + k2] = f16vec2(vec2(qb.f[base + k2 * 2u], qb.f[base + k2 * 2u + 1u]) * q_scale_l2);
+            }
+        } else {
+            [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+                sh_q[dst + p * 32u + lane] = f16vec2(0.0);
+            }
+        }
+    }
+    if (tid < BR) {
+        sh_m[tid] = -3.4e38;
+        sh_l[tid] = 0.0;
+        sh_alpha[tid] = 1.0;
+    }
+    barrier();
+
+    // 8 Wave32 subgroups: sg_m in {0,1} (r0 = 0 or 16), sg_d in {0,1,2,3} (d0 = 0,64,128,192 -> 4 x 16x16 o_reg)
+    uint sg_m = sg & 1u;
+    uint sg_d = sg >> 1u;
+    uint r0 = sg_m * 16u;
+    uint d0 = sg_d * 64u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o_reg[4];
+    [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+        o_reg[d] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+
+    uint max_k_pos = pos0 + q_start + q_len;
+    uint tail_safe_limit = (pos0 + q_start) & ~3u;
+
+    for (uint k_start = 0u; k_start < max_k_pos; k_start += BC) {
+        if (SPARSE != 0u && (k_start + BC) <= tail_safe_limit) {
+            uint k_tile = k_start >> 5u;
+            if ((tmask.u[q_blk * pc.tmask_stride + (k_tile >> 5u)] & (1u << (k_tile & 31u))) == 0u) {
+                continue;
+            }
+        }
+        uint k_len = min(BC, max_k_pos - k_start);
+
+        // 2. Load K[k_start..k_start+k_len] into sh_kv
+        for (uint c = sg; c < BC; c += 8u) {
+            uint dst = c * SD;
+            if (c < k_len) {
+                uint kb = kv_layer_base + (k_start + c) * slot_stride + kvh * head_u32;
+                load_kv_row_w32(kb, dst, lane);
+            } else {
+                [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+                    sh_kv[dst + p * 32u + lane] = f16vec2(0.0);
+                }
+            }
+        }
+        barrier();
+
+        // 3. Compute S[32, 32] = Q @ K^T via 4 Wave32 subgroups (sg_d < 2 -> 2x2 tiles of 16x16)!
+        if (sg_d < 2u) {
+            uint c0 = sg_d * 16u;
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s_tile =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint ks = 0u; ks < 16u; ++ks) {
+                coopMatLoad(ma, sh_q,  r0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, sh_kv, c0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutColumnMajor);
+                s_tile = coopMatMulAdd(ma, mb, s_tile);
+            }
+            uint col = c0 + col_id;
+            uint k_pos = k_start + col;
+            uint blk = k_pos >> 2u;
+            uint bw = blk >> 5u;
+            uint bbit = 1u << (blk & 31u);
+            bool is_dense_interior = (SPARSE == 0u) && (k_len == BC) && (k_start + BC - 1u <= pos0 + q_start + r0) && (r0 + 16u <= q_len);
+            if (is_dense_interior) {
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                    uint r = r0 + row_half + 2u * e;
+                    sh_s[r * SCF + col] = s_tile[e];
+                }
+            } else {
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                    uint r = r0 + row_half + 2u * e;
+                    uint q_pos = pos0 + q_start + r;
+                    bool keep = (r < q_len && col < k_len && k_pos <= q_pos);
+                    if (SPARSE != 0u && keep) {
+                        uint n_pool = (q_pos + 1u) >> 2u;
+                        if (n_pool > 512u && k_pos < (n_pool << 2u)) {
+                            keep = (smask.u[(q_start + r) * pc.mask_stride + bw] & bbit) != 0u;
+                        }
+                    }
+                    sh_s[r * SCF + col] = keep ? s_tile[e] : -3.4e38;
+                }
+            }
+        }
+        barrier();
+
+        // 4. Parallel Wave32 online softmax over BC=32 keys (8 sgs x 4 rows/sg, 32 lanes = 32 keys!)
+        for (uint sub = 0u; sub < 4u; ++sub) {
+            uint r = sg * 4u + sub;
+            float m_old = sh_m[r];
+            float sv = (lane < k_len) ? sh_s[r * SCF + lane] : -3.4e38;
+            float m_blk = subgroupMax(sv);
+            float p_val = 0.0;
+            float alpha = 1.0;
+            if (m_blk > -1e30) {
+                float m_new = max(m_old, m_blk);
+                alpha = (m_old > -1e30) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0) : 0.0;
+                p_val = (lane < k_len && sv > -1e30) ? exp2(sv - m_new) : 0.0;
+                float l_blk = subgroupAdd(p_val);
+                if (lane == 0u) {
+                    sh_l[r] = sh_l[r] * alpha + l_blk;
+                    sh_m[r] = m_new;
+                    sh_alpha[r] = alpha;
+                }
+            } else if (lane == 0u) {
+                sh_alpha[r] = 1.0;
+            }
+            float p1 = subgroupShuffleXor(p_val, 1u);
+            if ((lane & 1u) == 0u) {
+                sh_p[r * SC + (lane >> 1u)] = f16vec2(p_val, p1);
+            }
+        }
+        barrier();
+
+        // 5. Load V[k_start..k_start+k_len] into sh_kv
+        for (uint c = sg; c < BC; c += 8u) {
+            uint dst = c * SD;
+            if (c < k_len) {
+                uint vb = kv_layer_base + (k_start + c) * slot_stride + (pc.n_kv + kvh) * head_u32;
+                load_kv_row_w32(vb, dst, lane);
+            } else {
+                [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+                    sh_kv[dst + p * 32u + lane] = f16vec2(0.0);
+                }
+            }
+        }
+        barrier();
+
+        // 6. Conditional O rescale (skip when all 16 rows in this subgroup have alpha == 1.0!) + O += P @ V!
+        float al_r[8];
+        bool any_rescale = false;
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            float al = sh_alpha[r0 + row_half + 2u * e];
+            al_r[e] = al;
+            if (al != 1.0) { any_rescale = true; }
+        }
+        if (subgroupAny(any_rescale)) {
+            [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                    o_reg[d][e] *= al_r[e];
+                }
+            }
+        }
+        [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+            coopMatLoad(ma, sh_p, r0 * SC + ks * 8u, SC, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+                coopMatLoad(mb, sh_kv, (ks * 16u) * SD + ((d0 + d * 16u) >> 1u), SD, gl_CooperativeMatrixLayoutRowMajor);
+                o_reg[d] = coopMatMulAdd(ma, mb, o_reg[d]);
+            }
+        }
+        barrier();
+    }
+
+    // 7. Normalize by 1/sh_l[r], multiply by sigmoid(gate), and write packed F16 output [N, n_head * 128 u32]!
+    [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+        uint col = d0 + d * 16u + col_id;
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            uint r = r0 + row_half + 2u * e;
+            float v0 = 0.0;
+            if (r < q_len) {
+                float inv_l = (sh_l[r] > 0.0) ? (1.0 / sh_l[r]) : 0.0;
+                float gv = gb.f[((q_start + r) * pc.n_head + h) * HD + col];
+                v0 = (o_reg[d][e] * inv_l) / (1.0 + exp(-gv));
+            }
+            float v1 = subgroupShuffleXor(v0, 1u);
+            if (r < q_len && (col_id & 1u) == 0u) {
+                ou.u[((q_start + r) * pc.n_head + h) * HD2 + (col >> 1u)] = packHalf2x16(vec2(v0, v1));
+            }
+        }
+    }
+}

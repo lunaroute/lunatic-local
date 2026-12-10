@@ -1239,7 +1239,7 @@ impl Qwen4Gpu {
             oh_steps.push(Q4Step(p_am2, ink_op_push(OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0), 1, 1, true));
             record_steps(&oh_steps, &pipes)?
         };
-        let prefill = if gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
+        let prefill = if gpu.coopmat.supported && (gpu.coopmat.f16_m == 8 || gpu.coopmat.f16_m == 16) {
             Some(Qwen4Prefill::new(
                 cfg,
                 gpu,

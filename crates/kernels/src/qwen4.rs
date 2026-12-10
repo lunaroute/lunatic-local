@@ -12,7 +12,9 @@ pub const QWEN4_MM_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q
 pub const QWEN4_MOE_MM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_moe_mm.spv"));
 pub const QWEN4_MOE_MM_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_moe_mm_wmma.spv"));
 pub const QWEN4_GDN_CHUNK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn_chunk.spv"));
+pub const QWEN4_GDN_CHUNK_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn_chunk_wmma.spv"));
 pub const QWEN4_QSA_FA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa.spv"));
+pub const QWEN4_QSA_FA_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma.spv"));
 pub const QWEN4_QSA_FA_SPARSE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_sparse.spv"));
 pub const QWEN4_QSA_DEC_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_dec_xmx.spv"));
 pub const QWEN4_QSA_IDX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_idx.spv"));
@@ -62,13 +64,24 @@ pub fn pipe_q4_pf_op8(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(
-        QWEN4_PF_OPS_SPV,
-        &[b0, b1, b2, b3, b4, b5, b6, b7],
-        32,
-        256,
-        &[(0, spec_op)],
-    )
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            QWEN4_PF_OPS_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6, b7],
+            32,
+            256,
+            &[(0, spec_op)],
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            QWEN4_PF_OPS_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6, b7],
+            32,
+            256,
+            &[(0, spec_op)],
+        )
+    }
 }
 
 #[repr(C)]
@@ -97,13 +110,14 @@ pub fn pipe_q4_qsa_fa_opt(
     smask: &Buf,
     tmask: &Buf,
 ) -> Result<Pipe> {
+    let use_w32 = gpu.coopmat.f16_m == 16;
     gpu.new_pipe_sg(
-        QWEN4_QSA_FA_SPV,
+        if use_w32 { QWEN4_QSA_FA_WMMA_SPV } else { QWEN4_QSA_FA_SPV },
         &[q_buf, gate, kv_cache, out_f16, frame, smask, tmask],
         32,
         256,
         &[(0, kv_q8 as u32), (1, sparse as u32)],
-        16,
+        if use_w32 { 32 } else { 16 },
     )
 }
 
@@ -251,7 +265,15 @@ pub fn pipe_q4_gdn_chunk_opt(
     out: &Buf,
     frame: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe_sg(QWEN4_GDN_CHUNK_SPV, &[qkv, gb, state, out, frame], 24, 256, &[(0, qkv_f16 as u32)], 16)
+    let use_w32 = gpu.coopmat.f16_m == 16;
+    gpu.new_pipe_sg(
+        if use_w32 { QWEN4_GDN_CHUNK_WMMA_SPV } else { QWEN4_GDN_CHUNK_SPV },
+        &[qkv, gb, state, out, frame],
+        24,
+        256,
+        &[(0, qkv_f16 as u32)],
+        if use_w32 { 32 } else { 16 },
+    )
 }
 
 pub const Q4_MOE_IQ4XS: u32 = 0;
