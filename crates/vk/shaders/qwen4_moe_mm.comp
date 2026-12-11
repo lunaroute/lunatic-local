@@ -129,8 +129,8 @@ void load_b256_params(uint eid, uint r_base, uint b256) {
         uint po = (total_row * n_blk256 + b256) * 2u;
         sh_p[tid * 4u + 0u] = pr.params[po];
         sh_p[tid * 4u + 1u] = pr.params[po + 1u];
-    } else if (FMT == 4u || FMT == 6u || FMT == 7u) {
-        // Q6_K (18B), IQ3_S (46B), Q3_K (14B) params are not 16B-aligned; read directly in load_w64!
+    } else if (FMT == 4u || FMT >= 6u) {
+        // Non-16B-aligned or scalar formats read params directly in load_w64!
         return;
     } else {
         uint po = (total_row * n_blk256 + b256) * 4u;
@@ -365,6 +365,188 @@ void load_w64(uint eid, uint r_base, uint b256, uint q64) {
             sh_a[dst + 1u] = f16vec2(vec2(float(int((w0 >> 16u) & 7u) - 4), float(int((w0 >> 24u) & 7u) - 4)) * dl);
             sh_a[dst + 2u] = f16vec2(vec2(float(int(w1 & 7u) - 4),         float(int((w1 >>  8u) & 7u) - 4)) * dl);
             sh_a[dst + 3u] = f16vec2(vec2(float(int((w1 >> 16u) & 7u) - 4), float(int((w1 >> 24u) & 7u) - 4)) * dl);
+        } else if (FMT == 8u) {
+            // Q2_K: 64B codes + 20B params per 256-elem block
+            uint sb_loc = j >> 2u;
+            uint sub = j & 3u;
+            uint ib = ib0 + sb_loc;
+            uint pb = (total_row * n_blk256 + b256) * 20u;
+            float d = pr_h16(pb + 16u), dmin = pr_h16(pb + 18u);
+            uint sc = pr8(pb + ib * 2u + (sub >> 1u));
+            float dl = d * float(sc & 15u), ml = dmin * float(sc >> 4u);
+            uint cb = (total_row * n_blk256 + b256) * 64u;
+            uint qo = ((cb + (ib >> 2u) * 32u) >> 2u) + sub * 2u;
+            uint sh = (ib & 3u) * 2u;
+            uint w0 = (cd.codes[qo]      >> sh) & 0x03030303u;
+            uint w1 = (cd.codes[qo + 1u] >> sh) & 0x03030303u;
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            sh_a[dst + 0u] = f16vec2(vec2(float(w0 & 3u),         float((w0 >>  8u) & 3u)) * dl - ml);
+            sh_a[dst + 1u] = f16vec2(vec2(float((w0 >> 16u) & 3u), float((w0 >> 24u) & 3u)) * dl - ml);
+            sh_a[dst + 2u] = f16vec2(vec2(float(w1 & 3u),         float((w1 >>  8u) & 3u)) * dl - ml);
+            sh_a[dst + 3u] = f16vec2(vec2(float((w1 >> 16u) & 3u), float((w1 >> 24u) & 3u)) * dl - ml);
+        } else if (FMT == 9u) {
+            // IQ3_XXS: 96B codes + 2B params per 256-elem block
+            uint sb_loc = j >> 2u;
+            uint sub = j & 3u;
+            uint ib = ib0 + sb_loc;
+            uint blk_idx = total_row * n_blk256 + b256;
+            uint cb = blk_idx * 96u, pb = blk_idx * 2u;
+            uint aux = cd.codes[(cb + 64u + 4u * ib) >> 2u];
+            float db = pr_h16(pb) * (0.5 + float(aux >> 28u)) * 0.5;
+            uint bp = (cd.codes[((cb + 8u * ib) >> 2u) + (sub >> 1u)] >> (16u * (sub & 1u))) & 0xFFFFu;
+            uint signs = tab[8u + ((aux >> (7u * sub)) & 127u)];
+            uint g1 = tab[3720u + (bp & 0xFFu)], g2 = tab[3720u + (bp >> 8u)];
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            sh_a[dst + 0u] = f16vec2(float(g1 & 0xFFu)          * (((signs &   1u) != 0u) ? -db : db),
+                                     float((g1 >>  8u) & 0xFFu) * (((signs &   2u) != 0u) ? -db : db));
+            sh_a[dst + 1u] = f16vec2(float((g1 >> 16u) & 0xFFu) * (((signs &   4u) != 0u) ? -db : db),
+                                     float((g1 >> 24u) & 0xFFu) * (((signs &   8u) != 0u) ? -db : db));
+            sh_a[dst + 2u] = f16vec2(float(g2 & 0xFFu)          * (((signs &  16u) != 0u) ? -db : db),
+                                     float((g2 >>  8u) & 0xFFu) * (((signs &  32u) != 0u) ? -db : db));
+            sh_a[dst + 3u] = f16vec2(float((g2 >> 16u) & 0xFFu) * (((signs &  64u) != 0u) ? -db : db),
+                                     float((g2 >> 24u) & 0xFFu) * (((signs & 128u) != 0u) ? -db : db));
+        } else if (FMT == 10u || FMT == 11u || FMT == 12u) {
+            // IQ2_S (10), IQ2_XS (11), IQ2_XXS (12)
+            uint sb_loc = j >> 2u;
+            uint sub = j & 3u;
+            uint ib = ib0 + sb_loc;
+            uint PB = (FMT == 10u) ? 18u : ((FMT == 11u) ? 10u : 2u);
+            uint GL = (FMT == 10u) ? 1672u : ((FMT == 11u) ? 648u : 136u);
+            uint GH = (FMT == 10u) ? 2696u : ((FMT == 11u) ? 1160u : 392u);
+            uint blk_idx = total_row * n_blk256 + b256;
+            uint cb = blk_idx * 64u, pb = blk_idx * PB;
+            float d = pr_h16(pb), db;
+            uint gidx, signs;
+            if (FMT == 10u) {
+                uint scb = pr8(pb + 10u + ib), qh = pr8(pb + 2u + ib);
+                db = d * (0.5 + float((sub < 2u) ? (scb & 0xFu) : (scb >> 4u))) * 0.25;
+                gidx  = ((cd.codes[(cb + 4u * ib) >> 2u] >> (8u * sub)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
+                signs = (cd.codes[(cb + 32u + 4u * ib) >> 2u] >> (8u * sub)) & 0xFFu;
+            } else if (FMT == 11u) {
+                uint scb = pr8(pb + 2u + ib);
+                db = d * (0.5 + float((sub < 2u) ? (scb & 0xFu) : (scb >> 4u))) * 0.25;
+                uint qv = (cd.codes[((cb + 8u * ib) >> 2u) + (sub >> 1u)] >> (16u * (sub & 1u))) & 0xFFFFu;
+                gidx  = qv & 511u;
+                signs = tab[8u + (qv >> 9u)];
+            } else {
+                uint w_lo = cd.codes[(cb + 8u * ib) >> 2u];
+                uint w_hi = cd.codes[((cb + 8u * ib) >> 2u) + 1u];
+                db = d * (0.5 + float(w_hi >> 28u)) * 0.25;
+                gidx  = (w_lo >> (8u * sub)) & 0xFFu;
+                signs = tab[8u + ((w_hi >> (7u * sub)) & 127u)];
+            }
+            uint g1 = tab[GL + gidx], g2 = tab[GH + gidx];
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            sh_a[dst + 0u] = f16vec2(float(g1 & 0xFFu)          * (((signs &   1u) != 0u) ? -db : db),
+                                     float((g1 >>  8u) & 0xFFu) * (((signs &   2u) != 0u) ? -db : db));
+            sh_a[dst + 1u] = f16vec2(float((g1 >> 16u) & 0xFFu) * (((signs &   4u) != 0u) ? -db : db),
+                                     float((g1 >> 24u) & 0xFFu) * (((signs &   8u) != 0u) ? -db : db));
+            sh_a[dst + 2u] = f16vec2(float(g2 & 0xFFu)          * (((signs &  16u) != 0u) ? -db : db),
+                                     float((g2 >>  8u) & 0xFFu) * (((signs &  32u) != 0u) ? -db : db));
+            sh_a[dst + 3u] = f16vec2(float((g2 >> 16u) & 0xFFu) * (((signs &  64u) != 0u) ? -db : db),
+                                     float((g2 >> 24u) & 0xFFu) * (((signs & 128u) != 0u) ? -db : db));
+        } else if (FMT == 13u || FMT == 14u) {
+            // IQ1_S (13), IQ1_M (14)
+            uint sb_loc = j >> 2u;
+            uint sub = j & 3u;
+            uint ib = ib0 + sb_loc;
+            uint PB = (FMT == 13u) ? 18u : 24u;
+            uint blk_idx = total_row * n_blk256 + b256;
+            uint cb = blk_idx * 32u, pb = blk_idx * PB;
+            uint qs_b = (cd.codes[(cb + 4u * ib) >> 2u] >> (8u * sub)) & 0xFFu;
+            float dl, dv;
+            uint gidx;
+            if (FMT == 13u) {
+                float d = pr_h16(pb);
+                uint qh_ib = pr8(pb + 2u + 2u * ib) | (pr8(pb + 3u + 2u * ib) << 8u);
+                dl = d * float(2u * ((qh_ib >> 12u) & 7u) + 1u);
+                dv = ((qh_ib & 0x8000u) != 0u) ? -0.125 : 0.125;
+                gidx = qs_b | (((qh_ib >> (3u * sub)) & 7u) << 8u);
+            } else {
+                uint sc0 = pr8(pb + 16u) | (pr8(pb + 17u) << 8u);
+                uint sc1 = pr8(pb + 18u) | (pr8(pb + 19u) << 8u);
+                uint sc2 = pr8(pb + 20u) | (pr8(pb + 21u) << 8u);
+                uint sc3 = pr8(pb + 22u) | (pr8(pb + 23u) << 8u);
+                uint d_bits = (sc0 >> 12u) | ((sc1 >> 8u) & 0x00F0u) | ((sc2 >> 4u) & 0x0F00u) | (sc3 & 0xF000u);
+                float d = unpackHalf2x16(d_bits).x;
+                uint sw = ((ib >> 1u) == 0u) ? sc0 : (((ib >> 1u) == 1u) ? sc1 : (((ib >> 1u) == 2u) ? sc2 : sc3));
+                uint sh = 6u * (ib & 1u) + ((sub < 2u) ? 0u : 3u);
+                dl = d * float(2u * ((sw >> sh) & 7u) + 1u);
+                uint qhb = pr8(pb + 2u * ib + (sub >> 1u));
+                gidx = qs_b | (((sub & 1u) == 0u) ? ((qhb << 8u) & 0x700u) : ((qhb << 4u) & 0x700u));
+                uint sbit = ((sub & 1u) == 0u) ? 0x08u : 0x80u;
+                dv = ((qhb & sbit) != 0u) ? -0.125 : 0.125;
+            }
+            int g1 = int(tab[4488u + gidx]), g2 = int(tab[6536u + gidx]);
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            sh_a[dst + 0u] = f16vec2((float(bitfieldExtract(g1,  0, 8)) + dv) * dl, (float(bitfieldExtract(g1,  8, 8)) + dv) * dl);
+            sh_a[dst + 1u] = f16vec2((float(bitfieldExtract(g1, 16, 8)) + dv) * dl, (float(bitfieldExtract(g1, 24, 8)) + dv) * dl);
+            sh_a[dst + 2u] = f16vec2((float(bitfieldExtract(g2,  0, 8)) + dv) * dl, (float(bitfieldExtract(g2,  8, 8)) + dv) * dl);
+            sh_a[dst + 3u] = f16vec2((float(bitfieldExtract(g2, 16, 8)) + dv) * dl, (float(bitfieldExtract(g2, 24, 8)) + dv) * dl);
+        } else if (FMT >= 15u && FMT <= 19u) {
+            // Q4_0 (15), Q4_1 (16), Q5_0 (17), Q5_1 (18), IQ4_NL (19): 8 x 32-elem blocks per 256
+            uint sb_loc = j >> 2u;
+            uint sub = j & 3u;
+            uint ib = ib0 + sb_loc;
+            uint PB = (FMT == 15u || FMT == 19u) ? 2u : ((FMT == 16u) ? 4u : ((FMT == 17u) ? 6u : 8u));
+            uint blk32 = (total_row * n_blk256 + b256) * 8u + ib;
+            uint pb = blk32 * PB;
+            float d = pr_h16(pb);
+            float m_val = (FMT == 15u) ? (-8.0 * d) : ((FMT == 17u) ? (-16.0 * d) : ((FMT == 19u) ? 0.0 : pr_h16(pb + 2u)));
+            uint qh = (FMT == 17u) ? (pr8(pb+2u)|(pr8(pb+3u)<<8u)|(pr8(pb+4u)<<16u)|(pr8(pb+5u)<<24u))
+                    : ((FMT == 18u) ? (pr8(pb+4u)|(pr8(pb+5u)<<8u)|(pr8(pb+6u)<<16u)|(pr8(pb+7u)<<24u)) : 0u);
+            uint sh = (sub >> 1u) * 4u;
+            uint co = blk32 * 4u + (sub & 1u) * 2u;
+            uint w0 = (cd.codes[co]      >> sh) & 0x0F0F0F0Fu;
+            uint w1 = (cd.codes[co + 1u] >> sh) & 0x0F0F0F0Fu;
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            if (FMT == 19u) {
+                sh_a[dst + 0u] = f16vec2(vec2(iq4_lut[w0 & 15u],         iq4_lut[(w0 >>  8u) & 15u]) * d);
+                sh_a[dst + 1u] = f16vec2(vec2(iq4_lut[(w0 >> 16u) & 15u], iq4_lut[(w0 >> 24u) & 15u]) * d);
+                sh_a[dst + 2u] = f16vec2(vec2(iq4_lut[w1 & 15u],         iq4_lut[(w1 >>  8u) & 15u]) * d);
+                sh_a[dst + 3u] = f16vec2(vec2(iq4_lut[(w1 >> 16u) & 15u], iq4_lut[(w1 >> 24u) & 15u]) * d);
+            } else {
+                uint hb = (qh >> (sub * 8u)) & 0xFFu;
+                float f0 = float((w0 & 15u)         | (((hb >> 0u) & 1u) << 4u));
+                float f1 = float(((w0 >>  8u) & 15u) | (((hb >> 1u) & 1u) << 4u));
+                float f2 = float(((w0 >> 16u) & 15u) | (((hb >> 2u) & 1u) << 4u));
+                float f3 = float(((w0 >> 24u) & 15u) | (((hb >> 3u) & 1u) << 4u));
+                float f4 = float((w1 & 15u)         | (((hb >> 4u) & 1u) << 4u));
+                float f5 = float(((w1 >>  8u) & 15u) | (((hb >> 5u) & 1u) << 4u));
+                float f6 = float(((w1 >> 16u) & 15u) | (((hb >> 6u) & 1u) << 4u));
+                float f7 = float(((w1 >> 24u) & 15u) | (((hb >> 7u) & 1u) << 4u));
+                sh_a[dst + 0u] = f16vec2(vec2(f0, f1) * d + m_val);
+                sh_a[dst + 1u] = f16vec2(vec2(f2, f3) * d + m_val);
+                sh_a[dst + 2u] = f16vec2(vec2(f4, f5) * d + m_val);
+                sh_a[dst + 3u] = f16vec2(vec2(f6, f7) * d + m_val);
+            }
+        } else if (FMT == 20u || FMT == 21u) {
+            // BF16 (20), F16 (21): 256 elems = 128 u32 words per b256
+            uint sb_loc = j >> 2u;
+            uint sub = j & 3u;
+            uint ib = ib0 + sb_loc;
+            uint co = (total_row * n_blk256 + b256) * 128u + ib * 16u + sub * 4u;
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            if (FMT == 20u) {
+                [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                    uint u = cd.codes[co + q];
+                    sh_a[dst + q] = f16vec2(uintBitsToFloat((u & 0xFFFFu) << 16u), uintBitsToFloat(u & 0xFFFF0000u));
+                }
+            } else {
+                [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                    sh_a[dst + q] = f16vec2(unpackHalf2x16(cd.codes[co + q]));
+                }
+            }
+        } else {
+            // FMT == 22: F32 (256 elems = 256 u32 words per b256)
+            uint sb_loc = j >> 2u;
+            uint sub = j & 3u;
+            uint ib = ib0 + sb_loc;
+            uint co = (total_row * n_blk256 + b256) * 256u + ib * 32u + sub * 8u;
+            uint dst = dst_row + sb_loc * 16u + sub * 4u;
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                sh_a[dst + q] = f16vec2(uintBitsToFloat(cd.codes[co + q * 2u]), uintBitsToFloat(cd.codes[co + q * 2u + 1u]));
+            }
         }
     }
 }
@@ -400,7 +582,7 @@ void main() {
     if (tile_id >= ttab.u[0]) { return; }
 
     uint tid = gl_LocalInvocationID.x;
-    if (FMT == 0u && tid < 16u) { iq4_lut[tid] = IQ4NL_F[tid]; }
+    if ((FMT == 0u || FMT == 19u) && tid < 16u) { iq4_lut[tid] = IQ4NL_F[tid]; }
 
     uint tb = 1u + tile_id * 3u;
     uint eid = ttab.u[tb];

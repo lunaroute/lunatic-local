@@ -7,44 +7,23 @@
 //! with a zero-VRAM `gemv.comp` (`gl_WorkGroupID.y = n`) fallback for rare Unsloth Dynamic
 //! quantizations (`IQ3_S`, `IQ3_XXS`, `IQ2_*`, `Q3_K`, `Q2_K`, `IQ4_NL`).
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use kernels::qwen4::*;
 use quant::Canonical;
 use vk::{Buf, Gpu, Item, Pipe};
 
 use crate::qwen35::{Qwen35Config, Qwen35Ffn};
-use crate::qwen35_gpu::{DenseW, ExpsW, Q35BlockW, Q35FfnW, Q35MixerW, Q35MtpW};
+use crate::qwen35_gpu::{DenseW, Q35BlockW, Q35FfnW, Q35MixerW, Q35MtpW};
 
 const PF_MOE_BN_SMALL: u32 = 32;
 const PF_MOE_BN_LARGE: u32 = 64;
 
 fn mm_fmt(c: Canonical) -> Option<u32> {
-    Some(match c {
-        Canonical::Q8 => Q4_MM_Q8,
-        Canonical::Q4K => Q4_MM_Q4K,
-        Canonical::Q5K => Q4_MM_Q5K,
-        Canonical::Q6K => Q4_MM_Q6K,
-        Canonical::Bf16 => Q4_MM_BF16,
-        Canonical::F32 => Q4_MM_F32,
-        Canonical::F16 => Q4_MM_F16,
-        Canonical::Nvfp4 => Q4_MM_NVFP4,
-        Canonical::Iq4Xs => Q4_MM_IQ4XS,
-        _ => return None,
-    })
+    Some(canonical_mm_fmt(c))
 }
 
 fn moe_fmt(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Iq4Xs => Q4_MOE_IQ4XS,
-        Canonical::Q4K => Q4_MOE_Q4K,
-        Canonical::Q5K => Q4_MOE_Q5K,
-        Canonical::Nvfp4 => Q4_MOE_NVFP4,
-        Canonical::Q6K => Q4_MOE_Q6K,
-        Canonical::Q8 => Q4_MOE_Q8,
-        Canonical::Iq3S => Q4_MOE_IQ3S,
-        Canonical::Q3K => Q4_MOE_Q3K,
-        other => bail!("qwen35moe prefill unsupported expert quant {other:?}"),
-    })
+    Ok(canonical_moe_fmt(c))
 }
 
 fn alloc_bytes(bufs: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
@@ -235,6 +214,14 @@ impl Qwen35Prefill {
         let max_tiles_cap = if is_moe { n_exp + (n_cap * k_exp) / PF_MOE_BN_SMALL as usize + 1 } else { 1 };
         let i_ttab = alloc_f32(&mut bufs, gpu, 1 + max_tiles_cap * 3)?;
 
+        let i_ones_ws = {
+            let ones = vec![1.0f32; n_exp.max(1)];
+            let b = gpu.alloc((ones.len() * 4) as u64)?;
+            gpu.write_buf(&b, bytemuck::cast_slice(&ones))?;
+            bufs.push(b);
+            bufs.len() - 1
+        };
+
         // Helper: add a dense projection using native XMX CoopMat (`qwen4_mm`) OR 0-VRAM `gemv.comp` fallback!
         let add_dense = |steps: &mut Vec<PfStep>,
                          pipes: &mut Vec<Pipe>,
@@ -253,9 +240,10 @@ impl Qwen35Prefill {
          -> Result<()> {
             if let Some(fmt) = mm_fmt(w.canon) {
                 let om = if out_f16 { 1 } else { 0 };
-                let p_sm = push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_sm, bn_sm, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, dummy, dummy)?);
+                let aux_in = if w.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
+                let p_sm = push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_sm, bn_sm, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?);
                 let p_lg = if bm_lg != bm_sm || bn_lg != bn_sm {
-                    push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_lg, bn_lg, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, dummy, dummy)?)
+                    push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_lg, bn_lg, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?)
                 } else {
                     p_sm
                 };
@@ -346,8 +334,9 @@ impl Qwen35Prefill {
                     // Grouped MoE XMX CoopMat: either fused gate_up (`MODE=0` -> `PF_OP_SWIGLU_F16(a2=2)`) or split (`MODE=0` + `MODE=1`)!
                     if let Some(gu) = w_gate_up_exps {
                         let fmt_gu = moe_fmt(gu.canon)?;
-                        let p32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_SMALL, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], tab)?);
-                        let p64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_LARGE, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], tab)?);
+                        let ws_gu = if gu.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
+                        let p32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_SMALL, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_gu)?);
+                        let p64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_LARGE, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_gu)?);
                         steps.push(PfStep::MoeMm { pi_sm: p32, pi_lg: p64, m: 2 * n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                         let p_sw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_big2], dummy, &bufs[i_med0_f16], dummy, dummy, dummy)?);
                         steps.push(PfStep::OpScaled {
@@ -362,16 +351,19 @@ impl Qwen35Prefill {
                         let ue = w_up_exps.as_ref().unwrap();
                         let fg = moe_fmt(ge.canon)?;
                         let fu = moe_fmt(ue.canon)?;
-                        let pg32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_SMALL, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], tab)?);
-                        let pg64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_LARGE, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], tab)?);
-                        let pu32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_SMALL, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], tab)?);
-                        let pu64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_LARGE, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], tab)?);
+                        let ws_g = if ge.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
+                        let ws_u = if ue.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
+                        let pg32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_SMALL, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_g)?);
+                        let pg64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_LARGE, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_g)?);
+                        let pu32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_SMALL, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], ws_u)?);
+                        let pu64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_LARGE, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], ws_u)?);
                         steps.push(PfStep::MoeMm { pi_sm: pg32, pi_lg: pg64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                         steps.push(PfStep::MoeMm { pi_sm: pu32, pi_lg: pu64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                     }
                     let fd = moe_fmt(w_down_exps.canon)?;
-                    let pd32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_SMALL, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], tab)?);
-                    let pd64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_LARGE, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], tab)?);
+                    let ws_d = if w_down_exps.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
+                    let pd32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_SMALL, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?);
+                    let pd64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_LARGE, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?);
                     steps.push(PfStep::MoeMm { pi_sm: pd32, pi_lg: pd64, m: e as u32, k: n_ff_exp as u32, k_exp: k_exp as u32, bar: true });
 
                     // Combine routed MoE + sigmoid-gated shared expert directly onto `h_buf` (hc=1)!

@@ -62,6 +62,7 @@ pub struct GpuDecode {
     pub(crate) kv_idx: Vec<(usize, usize)>,
     pub(crate) i_ssm: usize,
     pub(crate) i_conv_state: usize,
+    pub(crate) gdn_f16: bool,
     reset_idx: Vec<(usize, usize)>, // (keep index, BYTES) of per-sequence state
     matvec_pipes: Vec<usize>,
     pub(crate) matvecs: Vec<kernels::MatvecMeta>, // keeps matvec buffers alive
@@ -85,7 +86,7 @@ pub struct GpuDecode {
     /// (out keep-idx, wave parity) -> staging keep-idx (CPU-written rows)
     staging_of: std::collections::HashMap<(usize, usize), usize>,
     seq: std::cell::Cell<u32>,
-    role_idx: std::collections::HashMap<&'static str, (usize, usize)>, // (keep idx, floats)
+    pub(crate) role_idx: std::collections::HashMap<&'static str, (usize, usize)>, // (keep idx, floats)
 }
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
@@ -225,6 +226,7 @@ impl GpuDecode {
         let i_hnorm = alloc(&mut keep, gpu, e)?;
         let i_y = alloc(&mut keep, gpu, e)?;
         let i_dummy = alloc(&mut keep, gpu, 4)?;
+        gpu.write_buf(&keep[i_dummy], &[0u8; 16])?;
         let i_qkv = alloc(&mut keep, gpu, cd)?;
         let i_conv = alloc(&mut keep, gpu, cd)?;
         let i_z = alloc(&mut keep, gpu, inner)?;
@@ -242,7 +244,12 @@ impl GpuDecode {
         let i_logits = alloc(&mut keep, gpu, vocab as usize)?;
         let i_argmax = alloc(&mut keep, gpu, 1)?;
         let i_scores = alloc(&mut keep, gpu, nh * ctx as usize)?;
-        let i_ssm = alloc(&mut keep, gpu, n_gdn * hv * sk * sk)?;
+        let gdn_f16 = cfg!(target_os = "macos")
+            && sk == 128
+            && std::env::var("LUNATIC_GDN_F32").ok().as_deref() != Some("1");
+        let ssm_elems = n_gdn * hv * sk * sk;
+        let ssm_f32_words = if gdn_f16 { ssm_elems.div_ceil(2) } else { ssm_elems };
+        let i_ssm = alloc(&mut keep, gpu, ssm_f32_words)?;
         let i_conv_state = alloc(&mut keep, gpu, n_gdn * 3 * cd)?;
         let mut role_idx = std::collections::HashMap::new();
         {
@@ -267,14 +274,14 @@ impl GpuDecode {
             role!("v", i_v, nkv * hd);
             role!("attn", i_attn, nh * hd);
             role!("logits", i_logits, vocab as usize);
-            role!("ssm", i_ssm, n_gdn * hv * sk * sk);
+            role!("ssm", i_ssm, ssm_f32_words);
             role!("q8_xn_dbg", q8_xn, e / 4);
             role!("sa_xn_dbg", sa_xn, e / 32);
             role!("conv_state", i_conv_state, n_gdn * 3 * cd);
         }
         // per-sequence state to zero between requests, in BYTES (KV is f16)
         let mut reset_idx: Vec<(usize, usize)> = vec![
-            (i_ssm, n_gdn * hv * sk * sk * 4),
+            (i_ssm, ssm_f32_words * 4),
             (i_conv_state, n_gdn * 3 * cd * 4),
         ];
         let i_pos_buf = {
@@ -758,7 +765,7 @@ impl GpuDecode {
                             delta,
                             bytemuck::bytes_of(&DeltaPush {
                                 block: blk as u32,
-                                s_v: (sk as u32) | 0x8000_0000,
+                                s_v: (sk as u32) | 0x8000_0000 | if gdn_f16 { 0x2000_0000 } else { 0 },
                                 n_k_heads: cfg.n_group | 0x8000_0000,
                                 q_base: eps.to_bits(),
                                 k_base: kd as u32,
@@ -1126,6 +1133,7 @@ impl GpuDecode {
             kv_idx,
             i_ssm,
             i_conv_state,
+            gdn_f16,
             matvecs,
             scale,
             vocab,
@@ -1515,7 +1523,7 @@ fn add_matvec_b(
             ),
         );
     } else if plan.use_kq
-        || plan.canonical == Canonical::Iq4Xs
+        || plan.use_l4t
         || matches!(plan.canonical, Canonical::Iq3Xxs | Canonical::Iq3S)
         || (cfg!(target_os = "macos")
             && matches!(plan.canonical, Canonical::Iq2Xxs | Canonical::Iq2Xs | Canonical::Iq2S)
@@ -1607,10 +1615,83 @@ fn add_matvec_b(
                 plan.rows.div_ceil(8),
             ),
         );
-    } else if cfg!(target_os = "macos")
-        && matches!(plan.canonical, Canonical::F16 | Canonical::Bf16)
-        && k % 4 == 0
+    } else if plan.canonical == Canonical::Nvfp4 && k % 64 == 0 && meta.keep.len() >= 6 {
+        let (z_ids, o_rw, o_ws) = (&meta.keep[3], &meta.keep[4], &meta.keep[5]);
+        for m in 0..lanes {
+            let p = kernels::inkling::pipe_nvfp4_id_m(
+                gpu,
+                1,
+                codes,
+                params,
+                &keep[q8],
+                &keep[sa],
+                z_ids,
+                o_ws,
+                o_rw,
+                &keep[out[m]],
+            )?;
+            let pc = kernels::inkling::PcNvfp4Id {
+                n_rows: plan.rows,
+                n_blocks64: k / 64,
+                act_stride_u32: k / 4,
+                sa_stride: k / 32,
+                apply_rw: ((m as u32) + 1) << 8,
+            };
+            pipes.push(p);
+            bmv.insert(
+                format!("{name}#{m}"),
+                (
+                    pipes.len() - 1,
+                    bytemuck::bytes_of(&pc).to_vec(),
+                    plan.rows.div_ceil(8),
+                ),
+            );
+        }
+        bmv.insert(name.to_string(), (usize::MAX, vec![], 0));
+    } else if (kernels::qwen4::canonical_misc_fmt(plan.canonical).is_some() || plan.canonical == Canonical::F32)
+        && k % 32 == 0
     {
+        let misc_fmt = kernels::qwen4::canonical_misc_fmt(plan.canonical)
+            .unwrap_or(kernels::inkling::MISC_F32);
+        let nb = if matches!(plan.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
+            k / 32
+        } else {
+            k / plan.canonical.block_elems() as u32
+        };
+        // Note: `dummy` holds 0u32 at index 0 (`eid = 0`), and `apply_rw` low byte is 0 (`rwb` unused)!
+        for m in 0..lanes {
+            let p = kernels::inkling::pipe_id_misc_m_tab(
+                gpu,
+                misc_fmt,
+                1,
+                codes,
+                params,
+                &keep[q8],
+                &keep[sa],
+                dummy,
+                dummy,
+                &keep[out[m]],
+                tab,
+            )?;
+            let pc = kernels::inkling::PcIdMisc {
+                n_rows: plan.rows,
+                n_blocks: nb,
+                act_stride_u32: k / 4,
+                sa_stride: k / 32,
+                apply_rw: ((m as u32) + 1) << 8,
+            };
+            pipes.push(p);
+            bmv.insert(
+                format!("{name}#{m}"),
+                (
+                    pipes.len() - 1,
+                    bytemuck::bytes_of(&pc).to_vec(),
+                    plan.rows.div_ceil(8),
+                ),
+            );
+        }
+        bmv.insert(name.to_string(), (usize::MAX, vec![], 0));
+    } else if matches!(plan.canonical, Canonical::F16 | Canonical::Bf16) && k % 4 == 0 {
         let one_row = plan.rows <= 264;
         let is_f16 = plan.canonical == Canonical::F16;
         let groups = if one_row { plan.rows } else { plan.rows.div_ceil(8) };
@@ -1787,6 +1868,7 @@ fn build_verify(
     let q8_attn = alloc(&mut keep, gpu, l * nh * hd / 4 + 4)?;
     let sa_attn = alloc(&mut keep, gpu, l * nh * hd / 32 + 4)?;
     let i_dummy = alloc(&mut keep, gpu, 4)?;
+    gpu.write_buf(&keep[i_dummy], &[0u8; 16])?;
     let ssm_len = n_gdn * hv * sk * sk;
     let conv_len = n_gdn * 3 * cd;
     // `fast_v8` uses a single pre-step `snap_ssm[0]` (48.3 MB instead of 724 MB!) + compact `conv_hist` & `gb_hist`!
@@ -2057,9 +2139,17 @@ fn build_verify(
                         | 0x4000_0000
                         | ((l as u32) << 16)
                         | ((l as u32) << 24);
+                    let st_f16_bit = if cfg!(target_os = "macos")
+                        && sk == 128
+                        && std::env::var("LUNATIC_GDN_F32").ok().as_deref() != Some("1")
+                    {
+                        0x2000_0000u32
+                    } else {
+                        0u32
+                    };
                     let dpush = bytemuck::bytes_of(&DeltaPush {
                         block: blk as u32,
-                        s_v: sk as u32,
+                        s_v: (sk as u32) | st_f16_bit,
                         n_k_heads: eff_nk,
                         q_base: eps.to_bits(),
                         k_base: kd as u32,
@@ -2093,8 +2183,16 @@ fn build_verify(
                         let l2k = push(elementwise::L2_GROUP, 0, eps, 0.0, cfg.n_group, sk as u32, kd as u32);
                         steps.push(Step::Fixed(l2_idx[m], l2q, cfg.n_group));
                         steps.push(Step::Fixed(l2_idx[m], l2k, cfg.n_group));
+                        let st_f16_bit = if cfg!(target_os = "macos")
+                            && sk == 128
+                            && std::env::var("LUNATIC_GDN_F32").ok().as_deref() != Some("1")
+                        {
+                            0x2000_0000u32
+                        } else {
+                            0u32
+                        };
                         let dpush = bytemuck::bytes_of(&DeltaPush {
-                            block: blk as u32, s_v: sk as u32, n_k_heads: cfg.n_group,
+                            block: blk as u32, s_v: (sk as u32) | st_f16_bit, n_k_heads: cfg.n_group,
                             q_base: 0, k_base: kd as u32, v_base: (2 * kd) as u32,
                         }).to_vec();
                         steps.push(Step::Fixed(delta_idx[m], dpush.clone(), hv as u32));
@@ -2319,7 +2417,17 @@ fn build_verify(
         snap_conv,
         ssm_len,
         conv_len,
-        ssm_blk_bytes: (hv * sk * sk * 4) as u64,
+        ssm_blk_bytes: (hv
+            * sk
+            * sk
+            * if cfg!(target_os = "macos")
+                && sk == 128
+                && std::env::var("LUNATIC_GDN_F32").ok().as_deref() != Some("1")
+            {
+                2
+            } else {
+                4
+            }) as u64,
         conv_blk_bytes: (3 * cd * 4) as u64,
         matvec_pipes,
         debug_only_matvecs: false,
@@ -2577,6 +2685,7 @@ fn build_mtp(
     let i_kv = alloc_bytes(&mut keep, gpu, (ctx as usize * nkv * hd * 2) as u64)?;
     let i_vv = alloc_bytes(&mut keep, gpu, (ctx as usize * nkv * hd * 2) as u64)?;
     let i_dummy = alloc(&mut keep, gpu, 4)?;
+    gpu.write_buf(&keep[i_dummy], &[0u8; 16])?;
     macro_rules! b {
         ($i:expr) => {
             &keep[$i as usize]
@@ -2735,11 +2844,12 @@ impl GpuDecode {
                 | ((accepted_lanes as u32) << 16)
                 | ((v8.lanes as u32) << 24);
             let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(n_gdn);
+            let st_f16_bit = if self.gdn_f16 { 0x2000_0000u32 } else { 0u32 };
             for blk in 0..n_gdn {
                 pushes.push(
                     bytemuck::bytes_of(&DeltaPush {
                         block: blk as u32,
-                        s_v: sk,
+                        s_v: sk | st_f16_bit,
                         n_k_heads: eff_nk,
                         q_base: self.cfg.rms_eps.to_bits(),
                         k_base: kd,
@@ -2957,7 +3067,8 @@ impl GpuDecode {
 
     /// restore trunk state from `v`'s post-token-`level` snapshot
     fn restore_level(&self, gpu: &Gpu, v: &Verify, level: u32) -> Result<()> {
-        gpu.copy(&v.keep[v.snap_ssm[level as usize]], &self.keep[v.ssm], (v.ssm_len * 4) as u64)?;
+        let ssm_bytes = self.keep[v.ssm].size.min(v.keep[v.snap_ssm[level as usize]].size);
+        gpu.copy(&v.keep[v.snap_ssm[level as usize]], &self.keep[v.ssm], ssm_bytes)?;
         gpu.copy(&v.keep[v.snap_conv[level as usize]], &self.keep[v.conv_state], (v.conv_len * 4) as u64)?;
         Ok(())
     }

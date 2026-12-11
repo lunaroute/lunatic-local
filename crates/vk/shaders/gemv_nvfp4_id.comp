@@ -112,8 +112,9 @@ void main() {
             uint cb1 = tr1 * pc.n_blocks64 * 4u;
             uint pb0 = tr0 * pc.n_blocks64;
             uint pb1 = tr1 * pc.n_blocks64;
-            uint a4_off = (slot * pc.act_stride_u32) >> 2u;
-            uint sa_off = slot * pc.sa_stride;
+            uint act_slot = ((pc.apply_rw >> 8u) != 0u) ? ((pc.apply_rw >> 8u) - 1u) : slot;
+            uint a4_off = (act_slot * pc.act_stride_u32) >> 2u;
+            uint sa_off = act_slot * pc.sa_stride;
 
             float acc0 = 0.0, acc1 = 0.0;
             for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
@@ -145,7 +146,7 @@ void main() {
             acc1 += subgroupShuffleXor(acc1, 4u);  acc1 += subgroupShuffleXor(acc1, 2u);
             acc1 += subgroupShuffleXor(acc1, 1u);
             if (lane == 0u) {
-                float sc = wsb.ws[eid] * ((pc.apply_rw != 0u) ? rwb.rw[slot] : 1.0);
+                float sc = wsb.ws[eid] * (((pc.apply_rw & 0xFFu) != 0u) ? rwb.rw[slot] : 1.0);
                 o.outv[slot * pc.n_rows + row0] = acc0 * sc;
                 if (has1) { o.outv[slot * pc.n_rows + row1] = acc1 * sc; }
             }
@@ -159,8 +160,9 @@ void main() {
         uint total_row = eid * pc.n_rows + row;
         uint cbase = total_row * pc.n_blocks64 * 4u;
         uint pbase = total_row * pc.n_blocks64;
-        uint a4_off = (slot * pc.act_stride_u32) >> 2u;
-        uint sa_off = slot * pc.sa_stride;
+        uint act_slot = ((pc.apply_rw >> 8u) != 0u) ? ((pc.apply_rw >> 8u) - 1u) : slot;
+        uint a4_off = (act_slot * pc.act_stride_u32) >> 2u;
+        uint sa_off = act_slot * pc.sa_stride;
 
         float acc = 0.0;
         for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
@@ -182,7 +184,7 @@ void main() {
         acc += subgroupShuffleXor(acc, 1u);
         if (lane == 0u) {
             float y = acc * wsb.ws[eid];
-            if (pc.apply_rw != 0u) { y *= rwb.rw[slot]; }
+            if ((pc.apply_rw & 0xFFu) != 0u) { y *= rwb.rw[slot]; }
             o.outv[slot * pc.n_rows + row] = y;
         }
         return;

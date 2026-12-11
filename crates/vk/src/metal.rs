@@ -82,6 +82,13 @@ extern "C" {
     fn lmtl_buf_destroy(dev: *mut LmtlDevice, buf: *mut LmtlBuf);
     fn lmtl_buf_host_ptr(buf: *mut LmtlBuf) -> *mut u8;
     fn lmtl_buf_gpu_addr(buf: *mut LmtlBuf) -> u64;
+    fn lmtl_buf_note_hotness(
+        dev: *mut LmtlDevice,
+        bufs: *const *mut LmtlBuf,
+        deltas: *const u32,
+        count: u32,
+        decay_shift: u32,
+    );
 
     fn lmtl_pipeline_create(
         dev: *mut LmtlDevice,
@@ -484,11 +491,20 @@ impl Gpu {
             bail!("mmap base is not page-aligned");
         }
         // POSIX mmap maps whole hardware pages through the end of the file's final page.
+        // When the sidecar exceeds 75% of `recommendedMaxWorkingSetSize` (e.g. 22 GB MoE on 24–32 GB Macs),
+        // slice into 256 MiB page-aligned windows so `ds4`-style decayed-hotness residency pinning keeps
+        // 99% of `recommendedMaxWorkingSetSize` wired instead of dropping the whole set!
         let total_aligned_len = (mmap_bytes.len() as u64).next_multiple_of(ps);
         let max_buf_aligned = (self.info.max_buf_len.max(ps)) & !(ps - 1);
-        let grid_win = (4u64 << 30).min(max_buf_aligned) & !(ps - 1);
+        let ws_thresh = (self.info.recommended_ws / 4).saturating_mul(3);
+        let win_target = if ws_thresh > 0 && total_aligned_len > ws_thresh {
+            256u64 << 20
+        } else {
+            4u64 << 30
+        };
+        let grid_win = win_target.min(max_buf_aligned) & !(ps - 1);
 
-        let (win_off, win_len) = if total_aligned_len <= max_buf_aligned {
+        let (win_off, win_len) = if total_aligned_len <= grid_win {
             (0u64, total_aligned_len)
         } else {
             let sub_end = sub_off + sub_len;
@@ -557,6 +573,28 @@ impl Gpu {
             dev: Arc::clone(&self.dev),
             _parent_region: Some(region),
         })
+    }
+
+    /// Feed `ds4`-style decayed routing/miss hotness updates to `MTLResidencySet` window pinning.
+    pub fn note_buf_hotness(&self, touches: &[(&Buf, u32)], decay_shift: u32) {
+        if touches.is_empty() && decay_shift == 0 {
+            return;
+        }
+        let mut ptrs: Vec<*mut LmtlBuf> = Vec::with_capacity(touches.len());
+        let mut deltas: Vec<u32> = Vec::with_capacity(touches.len());
+        for &(b, d) in touches {
+            ptrs.push(b.raw);
+            deltas.push(d);
+        }
+        unsafe {
+            lmtl_buf_note_hotness(
+                self.dev.0,
+                ptrs.as_ptr(),
+                deltas.as_ptr(),
+                ptrs.len() as u32,
+                decay_shift,
+            );
+        }
     }
 
     pub fn write_buf(&self, buf: &Buf, data: &[u8]) -> Result<()> {

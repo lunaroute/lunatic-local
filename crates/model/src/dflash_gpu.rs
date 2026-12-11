@@ -5,13 +5,10 @@
 //! borrowing the target model's `token_embd.weight` / `output.weight` with zero duplicate VRAM.
 use crate::gpu::GpuDecode;
 use crate::gpu_prefill::PfCmd;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use gguf::Gguf;
 use kernels::elementwise::{self, Elem};
-use kernels::qwen4::{
-    pipe_q4_mm_acc, PcQ4Mm, Q4_MM_BF16, Q4_MM_F16, Q4_MM_F32, Q4_MM_IQ2S, Q4_MM_IQ3S, Q4_MM_IQ3XXS,
-    Q4_MM_IQ4XS, Q4_MM_Q4K, Q4_MM_Q5K, Q4_MM_Q6K, Q4_MM_Q8,
-};
+use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc, PcQ4Mm};
 use kernels::{attn_pipe, tables_u32, upload_sidecar_stream, AttnPush, Resident};
 use quant::Canonical;
 use sidecar::Sidecar;
@@ -87,6 +84,105 @@ pub struct DraftBlockOut {
     pub p2: Vec<f32>,
 }
 
+impl DraftBlockOut {
+    /// Closed-form survival-weighted expected-gain 2-branch `Weaver` tree planner
+    /// (`zero-extra-row-in-row-branch-verify`):
+    /// Never steps up above `1 + d_raw`'s verify tier (`4`, `8`, or `16`).
+    /// - Uses free slack slots in the tier (`1 + d_raw < tier_cap`) by ranking candidate forks `b` by
+    ///   cumulative survival `surv[b] * p2[b] * (1 + cont)` rather than raw `p2[b]`.
+    /// - When `1 + d_raw == tier_cap` (e.g. `8/8` or `16/16` full chain), trades the last `1` or `2`
+    ///   low-survival tail slots for an early rank-2 side branch whenever expected branch gain exceeds
+    ///   expected tail survival (`gain_b > tail_loss + 0.02`).
+    /// Returns `(req_tokens, d_main, branch_opt)`.
+    pub fn plan_weaver_tree(
+        &self,
+        pending: u32,
+        p_min: f32,
+        enable_weaver: bool,
+    ) -> (Vec<u32>, usize, Option<(usize, usize)>) {
+        let n_draft = self.top1.len();
+        let d_raw = if p_min > 0.0 {
+            self.p1.iter().take_while(|&&p| p >= p_min).count()
+        } else {
+            n_draft
+        };
+        let l_raw = 1 + d_raw;
+        let tier_cap = if l_raw <= 4 {
+            4usize
+        } else if l_raw <= 8 {
+            8usize
+        } else {
+            16usize
+        };
+
+        if !enable_weaver || d_raw == 0 {
+            let mut req = Vec::with_capacity(l_raw);
+            req.push(pending);
+            req.extend_from_slice(&self.top1[..d_raw]);
+            return (req, d_raw, None);
+        }
+
+        // `reach_surv[b]` = probability top-1 chain reaches draft slot `b` (`prod_{j < b} p1[j]`).
+        // `pass_surv[j]`  = probability top-1 chain survives through slot `j` (`prod_{m <= j} p1[m]`).
+        let mut reach_surv = [0.0f32; 16];
+        let mut pass_surv = [0.0f32; 16];
+        let mut cur = 1.0f32;
+        for j in 0..n_draft.min(16) {
+            reach_surv[j] = cur;
+            cur *= self.p1[j].clamp(0.0, 1.0);
+            pass_surv[j] = cur;
+        }
+
+        let d_main = d_raw;
+        let mut chosen_fork: Option<usize> = None;
+
+        if l_raw < tier_cap {
+            // Free slack slots exist in `tier_cap`: zero tail loss; note DFlash v1 predicts slots in parallel
+            // (marginal `p1`, not conditional), so score forks by `p2[b]` with a 2nd-token continuation bonus!
+            let free = tier_cap - l_raw;
+            let scan_hi = d_raw.min(7);
+            let mut best_gain = 0.0f32;
+            for b in 0..scan_hi {
+                if self.p2[b] < 0.08 || self.top2[b] == self.top1[b] {
+                    continue;
+                }
+                let cont = if free >= 2 && b + 1 < n_draft && (p_min <= 0.0 || self.p1[b + 1] >= p_min) {
+                    self.p1[b + 1].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let gain = self.p2[b] * (1.0 + 0.25 * cont);
+                if gain > best_gain {
+                    best_gain = gain;
+                    chosen_fork = Some(b);
+                }
+            }
+        }
+
+        let l_main = 1 + d_main;
+        let mut req = Vec::with_capacity(tier_cap);
+        req.push(pending);
+        req.extend_from_slice(&self.top1[..d_main]);
+
+        let mut branch = None;
+        if let Some(b) = chosen_fork {
+            if b + 1 < l_main && l_main < tier_cap {
+                let free = tier_cap - l_main;
+                req.push(self.top2[b]);
+                for k in 1..free {
+                    if b + k < n_draft && (p_min <= 0.0 || self.p1[b + k] >= p_min) {
+                        req.push(self.top1[b + k]);
+                    } else {
+                        break;
+                    }
+                }
+                branch = Some((l_main, b));
+            }
+        }
+        (req, d_main, branch)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct MmPipes {
     p64: usize, // BN=64 (prefill inject)
@@ -97,6 +193,8 @@ struct MmPipes {
 }
 
 struct DfLayer {
+    i_kv_k: usize,
+    i_kv_v: usize,
     // KV cache injection pipes (reads `i_ctx_f16` -> `i_k_inj`, `i_v_inj` -> `kv_k`, `kv_v`)
     mm_k_inj: MmPipes,
     mm_v_inj: MmPipes,
@@ -199,20 +297,7 @@ fn dequant_tok_embd(g: &Gguf, tok: u32, e: usize) -> Result<Vec<f32>> {
 }
 
 fn mm_fmt(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Q8 => Q4_MM_Q8,
-        Canonical::Q4K => Q4_MM_Q4K,
-        Canonical::Q5K => Q4_MM_Q5K,
-        Canonical::Q6K => Q4_MM_Q6K,
-        Canonical::Bf16 => Q4_MM_BF16,
-        Canonical::F32 => Q4_MM_F32,
-        Canonical::F16 => Q4_MM_F16,
-        Canonical::Iq4Xs => Q4_MM_IQ4XS,
-        Canonical::Iq2S => Q4_MM_IQ2S,
-        Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
-        Canonical::Iq3S => Q4_MM_IQ3S,
-        other => bail!("DFlashGpu unsupported weight quant {other:?}"),
-    })
+    Ok(canonical_mm_fmt(c))
 }
 
 impl DFlashGpu {
@@ -457,6 +542,8 @@ impl DFlashGpu {
             };
 
             layers.push(DfLayer {
+                i_kv_k,
+                i_kv_v,
                 mm_k_inj,
                 mm_v_inj,
                 p_k_inj_prep,
@@ -977,5 +1064,34 @@ impl DFlashGpu {
             .collect();
         let secs = gpu.run_items(&items, 1)?;
         Ok((self.read_draft_out(gpu, block_len)?, secs))
+    }
+
+    /// Snapshot the first `pos` tokens of DFlash's 6-layer FP16 KV cache for lossless multi-turn prefix caching.
+    pub fn snapshot_kv(&self, gpu: &Gpu, pos: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let row_bytes = self.cfg.n_head_kv * self.cfg.head_dim * 2;
+        let mut out = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let cap_rows = self.keep[l.i_kv_k].size as usize / row_bytes.max(1);
+            let n_bytes = pos.min(cap_rows) * row_bytes;
+            let mut kb = vec![0u8; n_bytes];
+            let mut vb = vec![0u8; n_bytes];
+            if n_bytes > 0 {
+                gpu.read_buf(&self.keep[l.i_kv_k], &mut kb)?;
+                gpu.read_buf(&self.keep[l.i_kv_v], &mut vb)?;
+            }
+            out.push((kb, vb));
+        }
+        Ok(out)
+    }
+
+    /// Restore DFlash's 6-layer FP16 KV cache from a saved prefix checkpoint.
+    pub fn restore_kv(&self, gpu: &Gpu, rows: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        for (l, (kb, vb)) in self.layers.iter().zip(rows) {
+            if !kb.is_empty() {
+                gpu.write_buf(&self.keep[l.i_kv_k], kb)?;
+                gpu.write_buf(&self.keep[l.i_kv_v], vb)?;
+            }
+        }
+        Ok(())
     }
 }

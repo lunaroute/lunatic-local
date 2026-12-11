@@ -44,6 +44,7 @@ enum PrefillOp {
     ShortConv { pi: usize, e: u32, st_off: u32, flags: u32, sc: f32, bar: bool },
     MoeGroup { pi: usize, bar: bool },
     MoeGemm { pi: usize, push: Vec<u8>, gx: u32, bar: bool },
+    MiscDense { pi: usize, push: Vec<u8>, gx: u32, mul8: bool, bar: bool },
     AttnPrefill { pi: usize, pi_ragged: usize, pc_base: PcInkAttn, seq_kv_pages: u32, gx: u32, bar: bool },
     FillZero { bi: usize, words_per_tok: u32, bar: bool },
 }
@@ -53,6 +54,8 @@ struct VerifyOutHead {
     p_lm: usize,
     lm_tile_n: u32,
     lm_blocks: u32,
+    lm_is_misc: bool,
+    lm_push_fixed: Vec<u8>,
     p_sc: usize,
     p_red: usize,
     i_argmax: usize,
@@ -92,7 +95,7 @@ impl PrefillPlan {
         self.ops
             .iter()
             .map(|op| match op {
-                PrefillOp::PerTok { push, .. } | PrefillOp::MoeGemm { push, .. } => push.clone(),
+                PrefillOp::PerTok { push, .. } | PrefillOp::MoeGemm { push, .. } | PrefillOp::MiscDense { push, .. } => push.clone(),
                 PrefillOp::Gemm { n_rows, n_blocks, .. } => bytemuck::bytes_of(&PcGemm {
                     n_rows: *n_rows,
                     n_blocks: *n_blocks,
@@ -185,6 +188,9 @@ impl PrefillPlan {
                 }
                 PrefillOp::MoeGroup { pi, bar } => Item::Dispatch2(&self.pipes[*pi], push, 1, 1, *bar),
                 PrefillOp::MoeGemm { pi, gx, bar, .. } => Item::Dispatch2(&self.pipes[*pi], push, *gx, mt, *bar),
+                PrefillOp::MiscDense { pi, gx, mul8, bar, .. } => {
+                    Item::Dispatch2(&self.pipes[*pi], push, *gx, if *mul8 { t_u32 * 8 } else { t_u32 }, *bar)
+                }
                 PrefillOp::AttnPrefill { pi, pi_ragged, gx, bar, .. } => {
                     if multi_seq {
                         Item::Dispatch2(&self.pipes[*pi_ragged], push, *gx, t_u32, *bar)
@@ -226,6 +232,8 @@ pub struct InklingGpu {
     cmd_commit_conv: Vec<RecordedCmd>,
     // key buffer indices in `keep`
     i_dummy: usize,
+    i_tab: usize,
+    i_ones_ws: usize,
     i_cur: usize,
     i_blocks: usize,
     i_frame: usize, // [pos0: u32, tau(pos0): f32, tau(pos0+1): f32, ...] (16 u32s)
@@ -318,6 +326,15 @@ struct DenseW {
     rows: u32,
 }
 
+#[derive(Clone, Copy)]
+struct InkDecAux {
+    i_dummy: usize,
+    i_tab: usize,
+    i_zero_ids: usize,
+    i_ones_rw: usize,
+    i_ones_ws: usize,
+}
+
 impl DenseW {
     /// Build a matvec pipe for batch size `m` reading `(q8, sa)` (or `x_f32` for F32) -> contiguous `[m][rows]` in `out`.
     #[allow(clippy::too_many_arguments)]
@@ -334,12 +351,13 @@ impl DenseW {
         x_off: u32,
         x_stride: u32,
         q8_mode: u32,
-    ) -> Result<(usize, Vec<u8>, u32)> {
+        aux: InkDecAux,
+    ) -> Result<(usize, Vec<u8>, u32, u32)> {
         match self.canon {
             Canonical::Q8 => {
                 let p = pipe_q8_m(gpu, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: q8_mode };
-                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8)))
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
             Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
                 let p = if m == 1 {
@@ -361,15 +379,66 @@ impl DenseW {
                     pipe_kq_contig_m(gpu, self.canon, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 };
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
-                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8)))
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
-            Canonical::F32 => {
+            Canonical::F32 if x_f32 != aux.i_dummy => {
                 let d = &keep[self.pi];
                 let p = pipe_ink_op_m(gpu, OP_GEMV_F32, m, &keep[self.ci], &keep[x_f32], &keep[out], d, d, d)?;
                 let one_row = self.rows <= 128;
                 let push = ink_op_push(OP_GEMV_F32, self.rows, self.k, x_off, one_row as u32, x_stride, 0.0, 0.0);
                 let gx = if one_row { self.rows } else { self.rows.div_ceil(8) };
-                Ok((push_pipe(pipes, p), push, gx))
+                Ok((push_pipe(pipes, p), push, gx, 1))
+            }
+            Canonical::Nvfp4 => {
+                let p = pipe_nvfp4_id_m(
+                    gpu,
+                    1,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[aux.i_zero_ids],
+                    &keep[aux.i_ones_ws],
+                    &keep[aux.i_ones_rw],
+                    &keep[out],
+                )?;
+                let pc = PcNvfp4Id {
+                    n_rows: self.rows,
+                    n_blocks64: self.k / 64,
+                    act_stride_u32: self.k / 4,
+                    sa_stride: self.k / 32,
+                    apply_rw: 1,
+                };
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), m))
+            }
+            other if kernels::qwen4::canonical_misc_fmt(other).is_some() || other == Canonical::F32 => {
+                let fmt = kernels::qwen4::canonical_misc_fmt(other).unwrap_or(MISC_F32);
+                let nb = if matches!(other, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
+                    self.k / 32
+                } else {
+                    self.k / other.block_elems() as u32
+                };
+                let p = pipe_id_misc_m_tab(
+                    gpu,
+                    fmt,
+                    1,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[aux.i_zero_ids],
+                    &keep[aux.i_ones_rw],
+                    &keep[out],
+                    &keep[aux.i_tab],
+                )?;
+                let pc = PcIdMisc {
+                    n_rows: self.rows,
+                    n_blocks: nb,
+                    act_stride_u32: self.k / 4,
+                    sa_stride: self.k / 32,
+                    apply_rw: 1,
+                };
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), m))
             }
             other => bail!("unsupported dense weight format {other:?} in InklingGpu"),
         }
@@ -498,6 +567,23 @@ impl InklingGpu {
         let mut pipes: Vec<Pipe> = Vec::new();
 
         let i_dummy = alloc_f32(&mut keep, gpu, 4)?;
+        let i_tab = {
+            let tv = kernels::tables_u32();
+            let b = gpu.alloc((tv.len() * 4) as u64)?;
+            gpu.write_buf(&b, bytemuck::cast_slice(&tv))?;
+            keep.push(b);
+            keep.len() - 1
+        };
+        let i_zero_ids = {
+            let z = vec![0u32; m_cap.max(16)];
+            let b = gpu.alloc((z.len() * 4) as u64)?;
+            gpu.write_buf(&b, bytemuck::cast_slice(&z))?;
+            keep.push(b);
+            keep.len() - 1
+        };
+        let i_ones_rw = upload_f32(&mut keep, gpu, &vec![1.0f32; m_cap.max(16)])?;
+        let i_ones_ws = upload_f32(&mut keep, gpu, &vec![1.0f32; n_exp.max(1)])?;
+        let dec_aux = InkDecAux { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_ones_ws };
         let i_frame = alloc_f32(&mut keep, gpu, 6144)?; // [0..2048): pos0+taus, [2048..4096): pos[m], [4096..6144): seq_id[m]
         // Scratch / activation planes sized for m_cap (only ~21 MB total at m_cap=4!)
         let i_cur = alloc_f32(&mut keep, gpu, m_cap * e)?;
@@ -601,7 +687,7 @@ impl InklingGpu {
         // ---- Upload the 24 physical layers ONCE ----
         let load_dense = |keep: &mut Vec<Buf>, name: &str| -> Result<DenseW> {
             let e_sc = sc.tensor(name).with_context(|| format!("missing {name}"))?;
-            if matches!(e_sc.canonical, Canonical::Bf16 | Canonical::F16) {
+            if matches!(e_sc.canonical, Canonical::Bf16 | Canonical::F16) && !name.ends_with("attn_output.weight") {
                 // Lossless bf16/f16 -> f32 for small projections (e.g. sinks/conv/router)
                 let v = dequant_gguf_f32(g, name)?;
                 let ci = upload_f32(keep, gpu, &v)?;
@@ -615,6 +701,38 @@ impl InklingGpu {
             }
             let (ci, pi, canon, dims) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
             Ok(DenseW { ci, pi, canon, k: dims[0] as u32, rows: dims[1] as u32 })
+        };
+
+        let load_dense_f32 = |keep: &mut Vec<Buf>, name: &str| -> Result<DenseW> {
+            let e_sc = sc.tensor(name).with_context(|| format!("missing {name}"))?;
+            let v = dequant_gguf_f32(g, name)?;
+            let ci = upload_f32(keep, gpu, &v)?;
+            Ok(DenseW {
+                ci,
+                pi: i_dummy,
+                canon: Canonical::F32,
+                k: e_sc.dims[0] as u32,
+                rows: e_sc.dims[1] as u32,
+            })
+        };
+        let upload_exps = |keep: &mut Vec<Buf>, name: &str| -> Result<(usize, usize, Canonical)> {
+            let (ci, pi, canon, _) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
+            if canon == Canonical::F32 {
+                // Convert rare F32 MoE experts to BF16 so `gemv_id_misc` handles decode & prefill natively!
+                let e_sc = sc.tensor(name).with_context(|| format!("missing {name}"))?;
+                let raw = sc.codes(e_sc);
+                let mut bf = Vec::with_capacity(raw.len() / 2);
+                for ch in raw.chunks_exact(4) {
+                    let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    let bits = ((v.to_bits().wrapping_add(0x7FFF + ((v.to_bits() >> 16) & 1))) >> 16) as u16;
+                    bf.extend_from_slice(&bits.to_le_bytes());
+                }
+                let b = gpu.alloc(bf.len().max(4) as u64)?;
+                gpu.write_buf(&b, &bf)?;
+                keep[ci] = b;
+                return Ok((ci, i_dummy, Canonical::Bf16));
+            }
+            Ok((ci, pi, canon))
         };
 
         let mut phys_layers: Vec<PhysLayer> = Vec::with_capacity(cfg.n_phys);
@@ -682,12 +800,12 @@ impl InklingGpu {
             };
             let wrouter = load_dense(&mut keep, &format!("blk.{ip}.ffn_gate_inp.weight"))?;
 
-            let (gu_ci, gu_pi, gu_c, _) = upload_sidecar_tensor(gpu, sc, &mut keep, i_dummy, &format!("blk.{ip}.ffn_gate_up_exps.weight"))?;
+            let (gu_ci, gu_pi, gu_c) = upload_exps(&mut keep, &format!("blk.{ip}.ffn_gate_up_exps.weight"))?;
             let gu_sc = dequant_gguf_f32(g, &format!("blk.{ip}.ffn_gate_up_exps.scale"))
                 .ok()
                 .map(|v| upload_f32(&mut keep, gpu, &v))
                 .transpose()?;
-            let (dn_ci, dn_pi, dn_c, _) = upload_sidecar_tensor(gpu, sc, &mut keep, i_dummy, &format!("blk.{ip}.ffn_down_exps.weight"))?;
+            let (dn_ci, dn_pi, dn_c) = upload_exps(&mut keep, &format!("blk.{ip}.ffn_down_exps.weight"))?;
             let dn_sc = dequant_gguf_f32(g, &format!("blk.{ip}.ffn_down_exps.scale"))
                 .ok()
                 .map(|v| upload_f32(&mut keep, gpu, &v))
@@ -700,7 +818,8 @@ impl InklingGpu {
                 let mut gains = [0usize; 4];
                 let mut forgets = [0usize; 4];
                 for (c, cname) in names.iter().enumerate() {
-                    downs.push(load_dense(&mut keep, &format!("blk.{ip}.loop_{cname}_ctrl_down.weight"))?);
+                    // Always load tiny 64-row loop controller projections as F32 (`OP_GEMV_F32` / `pipe_gemm_f32` support `x_off` / `x_stride`)!
+                    downs.push(load_dense_f32(&mut keep, &format!("blk.{ip}.loop_{cname}_ctrl_down.weight"))?);
                     gains[c] = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &format!("blk.{ip}.loop_{cname}_ctrl_gain.weight"))?)?;
                     forgets[c] = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &format!("blk.{ip}.loop_{cname}_ctrl_forget.weight"))?)?;
                 }
@@ -746,17 +865,7 @@ impl InklingGpu {
         let sc_dyn = 1.0 / 9.0f32.sqrt();
 
         let misc_fmt = |c: Canonical| -> Result<u32> {
-            Ok(match c {
-                Canonical::Q5_0 => MISC_Q5_0,
-                Canonical::Iq4Nl => MISC_IQ4_NL,
-                Canonical::Iq4Xs => MISC_IQ4_XS,
-                Canonical::Q4K => MISC_Q4_K,
-                Canonical::Q5K => MISC_Q5_K,
-                Canonical::Q8 => MISC_Q8_0,
-                Canonical::Q6K => MISC_Q6_K,
-                Canonical::Q2K => MISC_Q2_K,
-                _ => bail!("unexpected non-NVFP4 expert format {c:?}"),
-            })
+            kernels::qwen4::canonical_misc_fmt(c).ok_or_else(|| anyhow::anyhow!("unexpected non-NVFP4 expert format {c:?}"))
         };
 
         let tap_visits = |n_s: usize| -> [usize; 3] {
@@ -875,8 +984,8 @@ impl InklingGpu {
                         let up_strides: u32 = cur_slots | (3u32 << 16);
                         for j in 0..3usize {
                             let x_off = (j * 2 * e) as u32;
-                            let (pd, pushd, gd) = downs[j].pipe_m(gpu, &keep, pipes, m, i_ctrl_in, i_dummy, i_dummy, i_ctrl_h[j], x_off, (8 * e) as u32, 0)?;
-                            steps.push(InkStep(pd, pushd, gd, 1, j == 0));
+                            let (pd, pushd, gd, gyd) = downs[j].pipe_m(gpu, &keep, pipes, m, i_ctrl_in, i_dummy, i_dummy, i_ctrl_h[j], x_off, (8 * e) as u32, 0, dec_aux)?;
+                            steps.push(InkStep(pd, pushd, gd, gyd, j == 0));
                         }
                         for j in 0..3usize {
                             let c_off = if pl.is_swa { 0 } else { (j * e) as u32 };
@@ -913,23 +1022,23 @@ impl InklingGpu {
                 };
 
                 // E. All attention input projections grouped by pipeline
-                let (pq, pushq, gq) = pl.wq.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_q, 0, e as u32, 0)?;
-                let (pk, pushk, gk) = pl.wk.pipe_m(gpu, &keep, pipes, m, in_x1, in_q8_1, in_sa_1, i_k_raw, 0, e as u32, 0)?;
-                let (pv, pushv, gv) = pl.wv.pipe_m(gpu, &keep, pipes, m, in_x2, in_q8_2, in_sa_2, i_v_raw, 0, e as u32, 0)?;
-                let (pr, pushr, gr) = pl.wrel.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_r, 0, e as u32, 0)?;
-                let (pg, pushg, gg) = pl.wgate.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_gate, 0, e as u32, 0)?;
-                let (ps, pushs, gs) = pl.wsink.pipe_m(gpu, &keep, pipes, m, i_x0, i_dummy, i_dummy, i_sinks, 0, e as u32, 0)?;
-                steps.push(InkStep(pq, pushq, gq, 1, true));
-                steps.push(InkStep(pk, pushk, gk, 1, false));
-                steps.push(InkStep(pv, pushv, gv, 1, false));
-                steps.push(InkStep(pr, pushr, gr, 1, false));
-                steps.push(InkStep(pg, pushg, gg, 1, false));
-                steps.push(InkStep(ps, pushs, gs, 1, false));
+                let (pq, pushq, gq, gyq) = pl.wq.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_q, 0, e as u32, 0, dec_aux)?;
+                let (pk, pushk, gk, gyk) = pl.wk.pipe_m(gpu, &keep, pipes, m, in_x1, in_q8_1, in_sa_1, i_k_raw, 0, e as u32, 0, dec_aux)?;
+                let (pv, pushv, gv, gyv) = pl.wv.pipe_m(gpu, &keep, pipes, m, in_x2, in_q8_2, in_sa_2, i_v_raw, 0, e as u32, 0, dec_aux)?;
+                let (pr, pushr, gr, gyr) = pl.wrel.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_r, 0, e as u32, 0, dec_aux)?;
+                let (pg, pushg, gg, gyg) = pl.wgate.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_gate, 0, e as u32, 0, dec_aux)?;
+                let (ps, pushs, gs, gys) = pl.wsink.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_sinks, 0, e as u32, 0, dec_aux)?;
+                steps.push(InkStep(pq, pushq, gq, gyq, true));
+                steps.push(InkStep(pk, pushk, gk, gyk, false));
+                steps.push(InkStep(pv, pushv, gv, gyv, false));
+                steps.push(InkStep(pr, pushr, gr, gyr, false));
+                steps.push(InkStep(pg, pushg, gg, gyg, false));
+                steps.push(InkStep(ps, pushs, gs, gys, false));
                 if !pl.is_swa {
-                    let (pkd, pushkd, gkd) = pl.wk_conv_proj.as_ref().unwrap().pipe_m(gpu, &keep, pipes, m, in_x1, i_dummy, i_dummy, i_k_dyn, 0, e as u32, 0)?;
-                    let (pvd, pushvd, gvd) = pl.wv_conv_proj.as_ref().unwrap().pipe_m(gpu, &keep, pipes, m, in_x2, i_dummy, i_dummy, i_v_dyn, 0, e as u32, 0)?;
-                    steps.push(InkStep(pkd, pushkd, gkd, 1, false));
-                    steps.push(InkStep(pvd, pushvd, gvd, 1, false));
+                    let (pkd, pushkd, gkd, gykd) = pl.wk_conv_proj.as_ref().unwrap().pipe_m(gpu, &keep, pipes, m, in_x1, in_q8_1, in_sa_1, i_k_dyn, 0, e as u32, 0, dec_aux)?;
+                    let (pvd, pushvd, gvd, gyvd) = pl.wv_conv_proj.as_ref().unwrap().pipe_m(gpu, &keep, pipes, m, in_x2, in_q8_2, in_sa_2, i_v_dyn, 0, e as u32, 0, dec_aux)?;
+                    steps.push(InkStep(pkd, pushkd, gkd, gykd, false));
+                    steps.push(InkStep(pvd, pushvd, gvd, gyvd, false));
                 }
 
                 // F+G. Fused K/V conv (+ rollback snapshots when m>1) + K clip + V norm + f16 KV append
@@ -1018,8 +1127,8 @@ impl InklingGpu {
                 steps.push(InkStep(p_att, bytemuck::bytes_of(&pc_att).to_vec(), nh as u32, m, true));
 
                 // H. wo -> attn_post_conv (+ optional outer res -> ffn_inp)
-                let (pwo, pushwo, gwo) = pl.wo.pipe_m(gpu, &keep, pipes, m, i_dummy, i_q8_attn, i_sa_attn, i_wo_out, 0, 0, 0)?;
-                steps.push(InkStep(pwo, pushwo, gwo, 1, true));
+                let (pwo, pushwo, gwo, gywo) = pl.wo.pipe_m(gpu, &keep, pipes, m, i_dummy, i_q8_attn, i_sa_attn, i_wo_out, 0, 0, 0, dec_aux)?;
+                steps.push(InkStep(pwo, pushwo, gwo, gywo, true));
                 let p_ac = push_pipe(pipes, pipe_ink_op_m(gpu, OP_SHORT_CONV, m, &keep[i_wo_out], &keep[pl.i_attn_post_conv], &keep[i_dummy], &keep[i_conv_state], &keep[i_cur], &keep[i_ffn_inp])?);
                 let ac_flags = (if starts_block { 0u32 } else { 2u32 }) | (if multi_seq { 16 } else { 0 });
                 let conv_f1 = if multi_seq { ms_conv_f1 } else { 0.0 };
@@ -1036,8 +1145,8 @@ impl InklingGpu {
                     let gains = pl.loop_gain.unwrap();
                     let forgets = pl.loop_forget.unwrap();
                     let m_off = (3 * e) as u32;
-                    let (pd, pushd, gd) = downs[3].pipe_m(gpu, &keep, pipes, m, i_ctrl_in, i_dummy, i_dummy, i_ctrl_h[0], (6 * e) as u32, (8 * e) as u32, 0)?;
-                    steps.push(InkStep(pd, pushd, gd, 1, true));
+                    let (pd, pushd, gd, gyd) = downs[3].pipe_m(gpu, &keep, pipes, m, i_ctrl_in, i_dummy, i_dummy, i_ctrl_h[0], (6 * e) as u32, (8 * e) as u32, 0, dec_aux)?;
+                    steps.push(InkStep(pd, pushd, gd, gyd, true));
                     let p_up = push_pipe(pipes, pipe_ink_op_m(gpu, OP_LOOP_CTRL_UP, m, &keep[gains[3]], &keep[forgets[3]], &keep[i_ctrl_h[0]], &keep[i_ffn_mix], &keep[i_msg_out], &keep[i_ffn_mix])?);
                     steps.push(InkStep(p_up, ink_op_push(OP_LOOP_CTRL_UP, e as u32, 0, m_off, 0, 1 | (1u32 << 16), 0.0, 0.0), (e as u32).div_ceil(16), 1, true));
                     let p_fn = push_pipe(pipes, pipe_ink_op_spec(gpu, OP_RMS_NORM_W_QUANT, &keep[i_ffn_mix], &keep[pl.i_ffn_norm], &keep[i_x0], &keep[i_q8_0], &keep[i_sa_0], &keep[i_dummy])?);
@@ -1045,8 +1154,8 @@ impl InklingGpu {
                 }
 
                 // J. Router matvec + top-8 select (+ static-grid OP_ROUTER_DEDUP when m > 1!)
-                let (prt, pushrt, grt) = pl.wrouter.pipe_m(gpu, &keep, pipes, m, i_x0, i_dummy, i_dummy, i_router, 0, e as u32, 0)?;
-                steps.push(InkStep(prt, pushrt, grt, 1, true));
+                let (prt, pushrt, grt, gyrt) = pl.wrouter.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_router, 0, e as u32, 0, dec_aux)?;
+                steps.push(InkStep(prt, pushrt, grt, gyrt, true));
                 let b_eb = pl.i_exp_bias.unwrap_or(i_dummy);
                 let p_top8 = push_pipe(pipes, pipe_ink_op_spec(gpu, OP_ROUTER_TOP8, &keep[i_router], &keep[b_eb], &keep[i_dummy], &keep[i_exp_ids], &keep[i_exp_w], &keep[i_dummy])?);
                 steps.push(InkStep(p_top8, ink_op_push(OP_ROUTER_TOP8, n_exp as u32, pl.i_exp_bias.is_some() as u32, k_exp as u32, 0, 0, cfg.expert_weights_scale, 0.0), 1, m, true));
@@ -1058,7 +1167,7 @@ impl InklingGpu {
                 let total_slots = m * k_exp as u32;
                 let (gu_ci, gu_pi, gu_c, gu_sc) = pl.gu_exps;
                 if gu_c == Canonical::Nvfp4 {
-                    let ws = gu_sc.context("NVFP4 gate_up missing .scale")?;
+                    let ws = gu_sc.unwrap_or(i_ones_ws);
                     let id_buf = if m > 1 { i_dedup } else { i_exp_ids };
                     let p_gu = push_pipe(pipes, pipe_nvfp4_id_m(gpu, m, &keep[gu_ci], &keep[gu_pi], &keep[i_q8_0], &keep[i_sa_0], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_gu_out])?);
                     let pc = PcNvfp4Id {
@@ -1071,9 +1180,13 @@ impl InklingGpu {
                     steps.push(InkStep(p_gu, bytemuck::bytes_of(&pc).to_vec(), ((2 * n_ff) as u32).div_ceil(8), total_slots, true));
                 } else {
                     let fmt = misc_fmt(gu_c)?;
-                    let nb = (e / gu_c.block_elems() as usize) as u32;
+                    let nb = if matches!(gu_c, Canonical::Bf16 | Canonical::F16) {
+                        (e / 32) as u32
+                    } else {
+                        (e / gu_c.block_elems() as usize) as u32
+                    };
                     let id_buf = if m > 1 { i_dedup } else { i_exp_ids };
-                    let p_gu = push_pipe(pipes, pipe_id_misc_m(gpu, fmt, m, &keep[gu_ci], &keep[gu_pi], &keep[i_q8_0], &keep[i_sa_0], &keep[id_buf], &keep[i_exp_w], &keep[i_gu_out])?);
+                    let p_gu = push_pipe(pipes, pipe_id_misc_m_tab(gpu, fmt, m, &keep[gu_ci], &keep[gu_pi], &keep[i_q8_0], &keep[i_sa_0], &keep[id_buf], &keep[i_exp_w], &keep[i_gu_out], &keep[i_tab])?);
                     let pc = PcIdMisc {
                         n_rows: (2 * n_ff) as u32,
                         n_blocks: nb,
@@ -1095,16 +1208,20 @@ impl InklingGpu {
 
                 let (dn_ci, dn_pi, dn_c, dn_sc) = pl.dn_exps;
                 if dn_c == Canonical::Nvfp4 {
-                    let ws = dn_sc.context("NVFP4 down missing .scale")?;
+                    let ws = dn_sc.unwrap_or(i_ones_ws);
                     let id_buf = if m > 1 { i_dedup } else { i_exp_ids };
                     let p_dn = push_pipe(pipes, pipe_nvfp4_id_m(gpu, m, &keep[dn_ci], &keep[dn_pi], &keep[i_q8_mid], &keep[i_sa_mid], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_dn_out])?);
                     let pc = PcNvfp4Id { n_rows: e as u32, n_blocks64: (n_ff / 64) as u32, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: 1 };
                     steps.push(InkStep(p_dn, bytemuck::bytes_of(&pc).to_vec(), (e as u32).div_ceil(8), total_slots, true));
                 } else {
                     let fmt = misc_fmt(dn_c)?;
-                    let nb = (n_ff / dn_c.block_elems() as usize) as u32;
+                    let nb = if matches!(dn_c, Canonical::Bf16 | Canonical::F16) {
+                        (n_ff / 32) as u32
+                    } else {
+                        (n_ff / dn_c.block_elems() as usize) as u32
+                    };
                     let id_buf = if m > 1 { i_dedup } else { i_exp_ids };
-                    let p_dn = push_pipe(pipes, pipe_id_misc_m(gpu, fmt, m, &keep[dn_ci], &keep[dn_pi], &keep[i_q8_mid], &keep[i_sa_mid], &keep[id_buf], &keep[i_exp_w], &keep[i_dn_out])?);
+                    let p_dn = push_pipe(pipes, pipe_id_misc_m_tab(gpu, fmt, m, &keep[dn_ci], &keep[dn_pi], &keep[i_q8_mid], &keep[i_sa_mid], &keep[id_buf], &keep[i_exp_w], &keep[i_dn_out], &keep[i_tab])?);
                     let pc = PcIdMisc { n_rows: e as u32, n_blocks: nb, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: 1 };
                     steps.push(InkStep(p_dn, bytemuck::bytes_of(&pc).to_vec(), (e as u32).div_ceil(8), total_slots, true));
                 }
@@ -1133,8 +1250,8 @@ impl InklingGpu {
             // ---- Output head: fused DEPTH_MIX_NORM_Q -> lm_head -> 2-stage argmax ----
             let p_omnq = push_pipe(pipes, pipe_ink_op_spec(gpu, OP_DEPTH_MIX_NORM_Q, &keep[i_blocks], &keep[i_cur], &keep[i_out_rq_norm], &keep[i_q8_0], &keep[i_sa_0], &keep[i_x0])?);
             steps.push(InkStep(p_omnq, ink_op_push(OP_DEPTH_MIX_NORM_Q, e as u32, n_blocks_cur, 0, 99, e as u32, eps, inv_sqrt_e), 1, m, true));
-            let (plm, pushlm, glm) = w_output.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_logits, 0, e as u32, 0)?;
-            steps.push(InkStep(plm, pushlm, glm, 1, true));
+            let (plm, pushlm, glm, gylm) = w_output.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_logits, 0, e as u32, 0, dec_aux)?;
+            steps.push(InkStep(plm, pushlm, glm, gylm, true));
             steps.push(InkStep(
                 p_softcap,
                 ink_op_push(OP_SOFTCAP_ARGMAX, cfg.vocab_unpadded as u32, 0, cfg.vocab_padded as u32, 0, 0, cfg.final_logit_softcap, 0.0),
@@ -1230,6 +1347,8 @@ impl InklingGpu {
             cmd_out_head_m1,
             cmd_commit_conv,
             i_dummy,
+            i_tab,
+            i_ones_ws,
             i_cur,
             i_blocks,
             i_frame,
@@ -1544,16 +1663,43 @@ impl InklingGpu {
         let i_exp_w = alloc_f32(&mut bufs, gpu, t_cap * k_exp)?;
         let i_tiles = alloc_f32(&mut bufs, gpu, 1 + max_tiles * 3)?;
         let i_sorted = alloc_f32(&mut bufs, gpu, t_cap * k_exp)?;
-        let fuse_gu_situ = gpu.coop_mat_i8_rdna3;
+        let is_gemm_moe_fmt = |c: Canonical| -> bool {
+            matches!(
+                c,
+                Canonical::Nvfp4
+                    | Canonical::Q5_0
+                    | Canonical::Iq4Nl
+                    | Canonical::Iq4Xs
+                    | Canonical::Q4K
+                    | Canonical::Q5K
+                    | Canonical::Q8
+                    | Canonical::Q6K
+                    | Canonical::Q2K
+            )
+        };
+        let has_ext_gu = self.phys_layers.iter().any(|pl| !is_gemm_moe_fmt(pl.gu_exps.2));
+        let has_ext_dn = self.phys_layers.iter().any(|pl| !is_gemm_moe_fmt(pl.dn_exps.2));
+        let fuse_gu_situ = gpu.coop_mat_i8_rdna3 && !has_ext_gu;
         let i_gu_out = alloc_f32(&mut bufs, gpu, if fuse_gu_situ { 1 } else { t_cap * k_exp * 2 * n_ff })?;
         let i_q8_mid = alloc_f32(&mut bufs, gpu, t_cap * k_exp * (n_ff / 4))?;
         let i_sa_mid = alloc_f32(&mut bufs, gpu, t_cap * k_exp * (n_ff / 32))?;
         let use_atomic_dn = gpu.coop_mat_i8_rdna3
             && gpu.atomic_f32_add
+            && !has_ext_dn
             && std::env::var("LUNATIC_ATOMIC_F32").ok().as_deref() == Some("1");
         let i_dn_out = alloc_f32(&mut bufs, gpu, t_cap * (if use_atomic_dn { 1 } else { k_exp }) * e)?;
+        let i_pf_zero_ids = {
+            let z = vec![0u32; t_cap.max(64)];
+            let b = gpu.alloc((z.len() * 4) as u64)?;
+            gpu.write_buf(&b, bytemuck::cast_slice(&z))?;
+            bufs.push(b);
+            bufs.len() - 1
+        };
+        let i_pf_ones_rw = upload_f32(&mut bufs, gpu, &vec![1.0f32; t_cap.max(64)])?;
 
         let dummy = &self.keep[self.i_dummy];
+        let tab = &self.keep[self.i_tab];
+        let ones_ws = &self.keep[self.i_ones_ws];
         let p_push_cur = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_PUSH_NORM, &bufs[i_cur], &bufs[i_blocks], dummy, dummy, dummy, dummy)?);
         let p_copy_cur_to_pre = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_COPY_F32, &bufs[i_cur], &bufs[i_prelude], dummy, dummy, dummy, dummy)?);
         let p_copy_cur_to_bank = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_COPY_F32, &bufs[i_cur], &bufs[i_bank_out], dummy, dummy, dummy, dummy)?);
@@ -1589,23 +1735,47 @@ impl InklingGpu {
                     let pi = push_pipe(pipes, pipe_gemm_f32(gpu, &self.keep[w.ci], &bufs[x_f32], &bufs[out])?);
                     ops.push(PrefillOp::F32Gemv { pi, rows: w.rows, k: w.k, x_off, x_stride, bar });
                 }
+                Canonical::Nvfp4 => {
+                    let pi = push_pipe(
+                        pipes,
+                        pipe_nvfp4_id_m(gpu, 1, &self.keep[w.ci], &self.keep[w.pi], &bufs[q8], &bufs[sa], &bufs[i_pf_zero_ids], ones_ws, &bufs[i_pf_ones_rw], &bufs[out])?,
+                    );
+                    let pc = PcNvfp4Id {
+                        n_rows: w.rows,
+                        n_blocks64: w.k / 64,
+                        act_stride_u32: w.k / 4,
+                        sa_stride: w.k / 32,
+                        apply_rw: 1,
+                    };
+                    ops.push(PrefillOp::MiscDense { pi, push: bytemuck::bytes_of(&pc).to_vec(), gx: w.rows.div_ceil(8), mul8: false, bar });
+                }
+                other if kernels::qwen4::canonical_misc_fmt(other).is_some() => {
+                    let fmt = kernels::qwen4::canonical_misc_fmt(other).unwrap();
+                    let nb = if matches!(other, Canonical::Bf16 | Canonical::F16) {
+                        w.k / 32
+                    } else {
+                        w.k / other.block_elems() as u32
+                    };
+                    let pi = push_pipe(
+                        pipes,
+                        pipe_id_misc_m_tab(gpu, fmt, 1, &self.keep[w.ci], &self.keep[w.pi], &bufs[q8], &bufs[sa], &bufs[i_pf_zero_ids], &bufs[i_pf_ones_rw], &bufs[out], tab)?,
+                    );
+                    let pc = PcIdMisc {
+                        n_rows: w.rows,
+                        n_blocks: nb,
+                        act_stride_u32: w.k / 4,
+                        sa_stride: w.k / 32,
+                        apply_rw: 1,
+                    };
+                    ops.push(PrefillOp::MiscDense { pi, push: bytemuck::bytes_of(&pc).to_vec(), gx: w.rows.div_ceil(8), mul8: false, bar });
+                }
                 other => bail!("unsupported dense format {other:?} in prefill"),
             }
             Ok(())
         };
 
         let misc_fmt = |c: Canonical| -> Result<u32> {
-            Ok(match c {
-                Canonical::Q5_0 => MISC_Q5_0,
-                Canonical::Iq4Nl => MISC_IQ4_NL,
-                Canonical::Iq4Xs => MISC_IQ4_XS,
-                Canonical::Q4K => MISC_Q4_K,
-                Canonical::Q5K => MISC_Q5_K,
-                Canonical::Q8 => MISC_Q8_0,
-                Canonical::Q6K => MISC_Q6_K,
-                Canonical::Q2K => MISC_Q2_K,
-                _ => bail!("unexpected non-NVFP4 expert format {c:?}"),
-            })
+            kernels::qwen4::canonical_misc_fmt(c).ok_or_else(|| anyhow::anyhow!("unexpected non-NVFP4 expert format {c:?}"))
         };
 
         let eps = cfg.rms_eps;
@@ -1779,10 +1949,10 @@ impl InklingGpu {
             add_dense(&pl.wv, &mut pipes, &mut ops, in_x2, in_q8_2, in_sa_2, i_v_raw, 0, e as u32, false)?;
             add_dense(&pl.wrel, &mut pipes, &mut ops, i_x0, i_q8_0, i_sa_0, i_r, 0, e as u32, false)?;
             add_dense(&pl.wgate, &mut pipes, &mut ops, i_x0, i_q8_0, i_sa_0, i_gate, 0, e as u32, false)?;
-            add_dense(&pl.wsink, &mut pipes, &mut ops, i_x0, 0, 0, i_sinks, 0, e as u32, false)?;
+            add_dense(&pl.wsink, &mut pipes, &mut ops, i_x0, i_q8_0, i_sa_0, i_sinks, 0, e as u32, false)?;
             if !pl.is_swa {
-                add_dense(pl.wk_conv_proj.as_ref().unwrap(), &mut pipes, &mut ops, in_x1, 0, 0, i_k_dyn, 0, e as u32, false)?;
-                add_dense(pl.wv_conv_proj.as_ref().unwrap(), &mut pipes, &mut ops, in_x2, 0, 0, i_v_dyn, 0, e as u32, false)?;
+                add_dense(pl.wk_conv_proj.as_ref().unwrap(), &mut pipes, &mut ops, in_x1, in_q8_1, in_sa_1, i_k_dyn, 0, e as u32, false)?;
+                add_dense(pl.wv_conv_proj.as_ref().unwrap(), &mut pipes, &mut ops, in_x2, in_q8_2, in_sa_2, i_v_dyn, 0, e as u32, false)?;
             }
 
             let slot_conv_base = (slot * self.slot_conv_floats) as u32;
@@ -1869,7 +2039,7 @@ impl InklingGpu {
                 ops.push(PrefillOp::PerTok { pi: p_fn, push: ink_op_push(OP_RMS_NORM_W_QUANT, 0, e as u32, 1, e as u32, 0, eps, 0.0), gx: 1, mul8: false, bar: true });
             }
 
-            add_dense(&pl.wrouter, &mut pipes, &mut ops, i_x0, 0, 0, i_router, 0, e as u32, true)?;
+            add_dense(&pl.wrouter, &mut pipes, &mut ops, i_x0, i_q8_0, i_sa_0, i_router, 0, e as u32, true)?;
             let b_eb = pl.i_exp_bias.map(|idx| &self.keep[idx]).unwrap_or(dummy);
             let p_top8 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_ROUTER_TOP8, &bufs[i_router], b_eb, dummy, &bufs[i_exp_ids], &bufs[i_exp_w], dummy)?);
             ops.push(PrefillOp::PerTok { pi: p_top8, push: ink_op_push(OP_ROUTER_TOP8, n_exp as u32, pl.i_exp_bias.is_some() as u32, k_exp as u32, 0, 0, cfg.expert_weights_scale, 0.0), gx: 1, mul8: false, bar: true });
@@ -1877,7 +2047,7 @@ impl InklingGpu {
 
             let (gu_ci, gu_pi, gu_c, gu_sc) = pl.gu_exps;
             if gu_c == Canonical::Nvfp4 {
-                let ws = gu_sc.context("NVFP4 gate_up missing .scale")?;
+                let ws_buf = gu_sc.map(|idx| &self.keep[idx]).unwrap_or(ones_ws);
                 let (rw_buf, out_buf, gu_pc) = if fuse_gu_situ {
                     (
                         &bufs[i_sa_mid],
@@ -1903,9 +2073,9 @@ impl InklingGpu {
                         },
                     )
                 };
-                let p_gu = push_pipe(&mut pipes, pipe_gemm_nvfp4_moe(gpu, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], &self.keep[ws], rw_buf, out_buf)?);
+                let p_gu = push_pipe(&mut pipes, pipe_gemm_nvfp4_moe(gpu, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], ws_buf, rw_buf, out_buf)?);
                 ops.push(PrefillOp::MoeGemm { pi: p_gu, push: bytemuck::bytes_of(&gu_pc).to_vec(), gx: ((2 * n_ff) as u32).div_ceil(tn_nv), bar: true });
-            } else {
+            } else if is_gemm_moe_fmt(gu_c) {
                 let fmt = misc_fmt(gu_c)?;
                 let nb = (e / gu_c.block_elems() as usize) as u32;
                 let (rw_buf, out_buf, gu_pc) = if fuse_gu_situ {
@@ -1935,6 +2105,24 @@ impl InklingGpu {
                 };
                 let p_gu = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], rw_buf, out_buf)?);
                 ops.push(PrefillOp::MoeGemm { pi: p_gu, push: bytemuck::bytes_of(&gu_pc).to_vec(), gx: ((2 * n_ff) as u32).div_ceil(64), bar: true });
+            } else {
+                // Extended expert formats (`Q4_0`, `Q4_1`, `Q5_1`, `Q3_K`, `IQ1_*`, `IQ2_*`, `IQ3_*`, `BF16`, `F16`):
+                // `gemv_id_misc` (`apply_rw == 0` -> `act_slot = slot >> 3 = tok`) handles `T * 8` slots natively!
+                let fmt = misc_fmt(gu_c)?;
+                let nb = if matches!(gu_c, Canonical::Bf16 | Canonical::F16) {
+                    (e / 32) as u32
+                } else {
+                    (e / gu_c.block_elems() as usize) as u32
+                };
+                let p_gu = push_pipe(&mut pipes, pipe_id_misc_m_tab(gpu, fmt, 1, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_exp_ids], &bufs[i_exp_w], &bufs[i_gu_out], tab)?);
+                let gu_pc = PcIdMisc {
+                    n_rows: (2 * n_ff) as u32,
+                    n_blocks: nb,
+                    act_stride_u32: (e / 4) as u32,
+                    sa_stride: (e / 32) as u32,
+                    apply_rw: 0,
+                };
+                ops.push(PrefillOp::MiscDense { pi: p_gu, push: bytemuck::bytes_of(&gu_pc).to_vec(), gx: ((2 * n_ff) as u32).div_ceil(8), mul8: true, bar: true });
             }
 
             if !fuse_gu_situ {
@@ -1954,16 +2142,26 @@ impl InklingGpu {
             let dn_rw_mode = if use_atomic_dn { 2u32 } else { 1u32 };
             let (dn_ci, dn_pi, dn_c, dn_sc) = pl.dn_exps;
             if dn_c == Canonical::Nvfp4 {
-                let ws = dn_sc.context("NVFP4 down missing .scale")?;
-                let p_dn = push_pipe(&mut pipes, pipe_gemm_nvfp4_moe(gpu, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], &self.keep[ws], &bufs[i_exp_w], &bufs[i_dn_out])?);
+                let ws_buf = dn_sc.map(|idx| &self.keep[idx]).unwrap_or(ones_ws);
+                let p_dn = push_pipe(&mut pipes, pipe_gemm_nvfp4_moe(gpu, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], ws_buf, &bufs[i_exp_w], &bufs[i_dn_out])?);
                 let pc = PcNvfp4Id { n_rows: e as u32, n_blocks64: (n_ff / 64) as u32, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: dn_rw_mode };
                 ops.push(PrefillOp::MoeGemm { pi: p_dn, push: bytemuck::bytes_of(&pc).to_vec(), gx: (e as u32).div_ceil(tn_nv), bar: true });
-            } else {
+            } else if is_gemm_moe_fmt(dn_c) {
                 let fmt = misc_fmt(dn_c)?;
                 let nb = (n_ff / dn_c.block_elems() as usize) as u32;
                 let p_dn = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], &bufs[i_exp_w], &bufs[i_dn_out])?);
                 let pc = PcIdMisc { n_rows: e as u32, n_blocks: nb, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: dn_rw_mode };
                 ops.push(PrefillOp::MoeGemm { pi: p_dn, push: bytemuck::bytes_of(&pc).to_vec(), gx: (e as u32).div_ceil(64), bar: true });
+            } else {
+                let fmt = misc_fmt(dn_c)?;
+                let nb = if matches!(dn_c, Canonical::Bf16 | Canonical::F16) {
+                    (n_ff / 32) as u32
+                } else {
+                    (n_ff / dn_c.block_elems() as usize) as u32
+                };
+                let p_dn = push_pipe(&mut pipes, pipe_id_misc_m_tab(gpu, fmt, 1, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_exp_ids], &bufs[i_exp_w], &bufs[i_dn_out], tab)?);
+                let pc = PcIdMisc { n_rows: e as u32, n_blocks: nb, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: 1 };
+                ops.push(PrefillOp::MiscDense { pi: p_dn, push: bytemuck::bytes_of(&pc).to_vec(), gx: (e as u32).div_ceil(8), mul8: true, bar: true });
             }
 
             let fc_base_flags = if use_atomic_dn { 2u32 } else { 2 | 4 };
@@ -2000,17 +2198,40 @@ impl InklingGpu {
                     &bufs[i_x0],
                 )?,
             );
-            let (p_lm_pipe, lm_tile_n, lm_blocks) = match self.lm_head_canon {
+            let (p_lm_pipe, lm_tile_n, lm_blocks, lm_is_misc, lm_push_fixed) = match self.lm_head_canon {
                 Canonical::Q8 => (
                     pipe_gemm_q8(gpu, &self.keep[self.lm_head_ci], &self.keep[self.lm_head_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_v_logits])?,
                     gemm_q8_tile_n(gpu),
                     (e / 32) as u32,
+                    false,
+                    Vec::new(),
                 ),
                 Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => (
                     pipe_gemm_kq_dp4a(gpu, self.lm_head_canon, &self.keep[self.lm_head_ci], &self.keep[self.lm_head_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_v_logits])?,
                     64,
                     (e / 256) as u32,
+                    false,
+                    Vec::new(),
                 ),
+                Canonical::F32 => (
+                    pipe_gemm_f32(gpu, &self.keep[self.lm_head_ci], &bufs[i_x0], &bufs[i_v_logits])?,
+                    32,
+                    e as u32,
+                    false,
+                    Vec::new(),
+                ),
+                Canonical::Nvfp4 => {
+                    let p = pipe_nvfp4_id_m(gpu, 1, &self.keep[self.lm_head_ci], &self.keep[self.lm_head_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_pf_zero_ids], ones_ws, &bufs[i_pf_ones_rw], &bufs[i_v_logits])?;
+                    let pc = PcNvfp4Id { n_rows: cfg.vocab_padded as u32, n_blocks64: (e / 64) as u32, act_stride_u32: (e / 4) as u32, sa_stride: (e / 32) as u32, apply_rw: 1 };
+                    (p, 8, (e / 64) as u32, true, bytemuck::bytes_of(&pc).to_vec())
+                }
+                other if kernels::qwen4::canonical_misc_fmt(other).is_some() => {
+                    let fmt = kernels::qwen4::canonical_misc_fmt(other).unwrap();
+                    let nb = if matches!(other, Canonical::Bf16 | Canonical::F16) { (e / 32) as u32 } else { (e / other.block_elems() as usize) as u32 };
+                    let p = pipe_id_misc_m_tab(gpu, fmt, 1, &self.keep[self.lm_head_ci], &self.keep[self.lm_head_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_pf_zero_ids], &bufs[i_pf_ones_rw], &bufs[i_v_logits], tab)?;
+                    let pc = PcIdMisc { n_rows: cfg.vocab_padded as u32, n_blocks: nb, act_stride_u32: (e / 4) as u32, sa_stride: (e / 32) as u32, apply_rw: 1 };
+                    (p, 8, nb, true, bytemuck::bytes_of(&pc).to_vec())
+                }
                 other => bail!("unsupported lm_head format {other:?} for WMMA verify"),
             };
             let p_lm = push_pipe(&mut pipes, p_lm_pipe);
@@ -2022,7 +2243,7 @@ impl InklingGpu {
                 &mut pipes,
                 pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &bufs[i_v_am_val], dummy, dummy, &bufs[i_v_am_idx], &bufs[i_v_argmax], dummy)?,
             );
-            Some(VerifyOutHead { p_mnq, p_lm, lm_tile_n, lm_blocks, p_sc, p_red, i_argmax: i_v_argmax, n_blocks_end: n_blocks_cur })
+            Some(VerifyOutHead { p_mnq, p_lm, lm_tile_n, lm_blocks, lm_is_misc, lm_push_fixed, p_sc, p_red, i_argmax: i_v_argmax, n_blocks_end: n_blocks_cur })
         } else {
             None
         };
@@ -2173,13 +2394,26 @@ impl InklingGpu {
         let t_u32 = t as u32;
         let inv_sqrt_e = 1.0 / (e as f32).sqrt();
         let push_mnq = ink_op_push(OP_DEPTH_MIX_NORM_Q, e as u32, vh.n_blocks_end, 0, 99, e as u32, self.cfg.rms_eps, inv_sqrt_e);
-        let push_lm = bytemuck::bytes_of(&PcGemm {
-            n_rows: self.cfg.vocab_padded as u32,
-            n_blocks: vh.lm_blocks,
-            n_tok: t_u32,
-            pad: 0,
-        })
-        .to_vec();
+        let push_lm = if vh.lm_is_misc {
+            vh.lm_push_fixed.clone()
+        } else if self.lm_head_canon == Canonical::F32 {
+            bytemuck::bytes_of(&PcGemmF32 {
+                n_rows: self.cfg.vocab_padded as u32,
+                k: e as u32,
+                x_off: 0,
+                n_tok: t_u32,
+                x_stride: e as u32,
+            })
+            .to_vec()
+        } else {
+            bytemuck::bytes_of(&PcGemm {
+                n_rows: self.cfg.vocab_padded as u32,
+                n_blocks: vh.lm_blocks,
+                n_tok: t_u32,
+                pad: 0,
+            })
+            .to_vec()
+        };
         let push_sc = ink_op_push(
             OP_SOFTCAP_ARGMAX,
             self.cfg.vocab_unpadded as u32,
@@ -2193,7 +2427,8 @@ impl InklingGpu {
         let push_red = ink_op_push(OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0);
 
         items.push(Item::Dispatch2(&p.pipes[vh.p_mnq], &push_mnq, 1, t_u32, true));
-        items.push(Item::Dispatch2(&p.pipes[vh.p_lm], &push_lm, (self.cfg.vocab_padded as u32).div_ceil(vh.lm_tile_n), t_u32.div_ceil(64), true));
+        let lm_gy = if vh.lm_is_misc { t_u32 } else { t_u32.div_ceil(64) };
+        items.push(Item::Dispatch2(&p.pipes[vh.p_lm], &push_lm, (self.cfg.vocab_padded as u32).div_ceil(vh.lm_tile_n), lm_gy, true));
         items.push(Item::Dispatch2(&p.pipes[vh.p_sc], &push_sc, 64, t_u32, true));
         items.push(Item::Dispatch2(&p.pipes[vh.p_red], &push_red, 1, t_u32, true));
 
@@ -2454,6 +2689,7 @@ impl InklingGpu {
                     }
                 }
                 PrefillOp::F32Gemv { .. } => "op_gemv_f32",
+                PrefillOp::MiscDense { mul8, .. } => if *mul8 { "moe_misc_ext" } else { "gemm_misc_ext" },
                 PrefillOp::LoopUp { .. } => "op_loop_up",
                 PrefillOp::KvPrep { .. } => "kv_prep",
                 PrefillOp::ShortConv { .. } => "op_short_conv",

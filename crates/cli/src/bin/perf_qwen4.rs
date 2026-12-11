@@ -299,6 +299,7 @@ fn main() -> Result<()> {
         "models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf".to_string()
     }));
     let ple_path = flag_str("--ple").map(PathBuf::from);
+    let draft_path = flag_str("--draft").map(PathBuf::from);
     let ctx = flag_u64("--ctx", 4096) as u32;
     let n_draft = if has("--no-draft") { 0 } else { flag_u64("--n-draft", 1) as usize };
     let n_gen = flag_u64("--gen", 128) as usize;
@@ -377,10 +378,16 @@ fn main() -> Result<()> {
         let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
         let tok = tokenizer::Tokenizer::from_gguf(&g)?;
         let gpu = vk::Gpu::new()?;
-        let load_mtp = n_draft > 0;
-        let batch_m = if load_mtp { n_draft + 1 } else { 1 };
+        let load_mtp = n_draft > 0 || draft_path.is_some();
+        let batch_m = if cfg!(target_os = "macos") && load_mtp {
+            (n_draft + 1).max(8)
+        } else if load_mtp {
+            n_draft + 1
+        } else {
+            1
+        };
         let t_load = Instant::now();
-        let mut q4 = model::qwen4_gpu::Qwen4Gpu::new(
+        let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_with_draft(
             &g,
             &cfg,
             &sc,
@@ -389,15 +396,19 @@ fn main() -> Result<()> {
             batch_m,
             ple_path.as_deref(),
             load_mtp,
+            draft_path.as_deref(),
         )?;
         let gpu_gib = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 30) as f64;
         println!(
-            "loaded qwen4exp ({} trunk + {} mtp layers, {} steps/tok, ctx={}, kv={}, batch_m={}, GPU={:.2} GiB) in {:.2}s",
+            "loaded qwen4exp ({} trunk + {} mtp + {} df2 layers, {} steps/tok, ctx={}, kv={}, gdn={}, replay_ssm={}, batch_m={}, GPU={:.2} GiB) in {:.2}s",
             cfg.n_layer(),
             if q4.has_mtp { 1 } else { 0 },
+            q4.dflash2.as_ref().map(|d| d.cfg.n_layer).unwrap_or(0),
             q4.num_steps(),
             q4.ctx,
             if q4.kv_q8 { "q8_0" } else { "f16" },
+            if q4.gdn_f16 { "f16" } else { "f32" },
+            q4.replay_ssm,
             q4.batch_m,
             gpu_gib,
             t_load.elapsed().as_secs_f64()
@@ -498,11 +509,52 @@ fn main() -> Result<()> {
             let ids = tok.encode("The capital of France is")?;
             q4.reset_state(&gpu)?;
             let mut plain_toks = Vec::new();
-            let _ = q4.generate_stream(&gpu, &ids, 24, None, &mut |t| {
+            let t_pl = Instant::now();
+            let p_st = q4.generate_stream(&gpu, &ids, n_gen.min(64), None, &mut |t| {
                 plain_toks.push(t);
                 true
             })?;
-            println!("[plain] text={:?}", tok.decode(&plain_toks));
+            let pl_dec_s = (t_pl.elapsed().as_secs_f64() - p_st.prefill_secs).max(1e-9);
+            println!(
+                "[plain] {:.2} tok/s | text={:?}",
+                plain_toks.len() as f64 / pl_dec_s,
+                tok.decode(&plain_toks)
+            );
+            if q4.dflash2.is_some() || (q4.has_mtp && n_draft > 0) {
+                q4.reset_state(&gpu)?;
+                let mut spec_toks = Vec::new();
+                let eff_nd = q4
+                    .dflash2
+                    .as_ref()
+                    .map(|d| d.cfg.block_size - 1)
+                    .unwrap_or(n_draft);
+                let t_sp = Instant::now();
+                let s_st = q4.generate_stream_spec(
+                    &gpu,
+                    Some(&sc),
+                    &ids,
+                    n_gen.min(64),
+                    eff_nd,
+                    None,
+                    None,
+                    &[],
+                    &mut |t| {
+                        spec_toks.push(t);
+                        true
+                    },
+                )?;
+                let sp_dec_s = (t_sp.elapsed().as_secs_f64() - s_st.prefill_secs).max(1e-9);
+                println!(
+                    "[spec ] {:.2} tok/s (acc {}/{} = {:.1}%, {:.2} tok/round) | parity={} | text={:?}",
+                    spec_toks.len() as f64 / sp_dec_s,
+                    s_st.accepted,
+                    s_st.drafted,
+                    100.0 * s_st.accepted as f64 / s_st.drafted.max(1) as f64,
+                    spec_toks.len() as f64 / s_st.rounds.max(1) as f64,
+                    plain_toks == spec_toks,
+                    tok.decode(&spec_toks)
+                );
+            }
         }
 
         if do_profile {
@@ -533,7 +585,7 @@ fn main() -> Result<()> {
 
     #[cfg(not(feature = "vulkan"))]
     {
-        let _ = (prof_pos, do_profile, do_profile_pp, model_path, ple_path, ctx, n_draft, n_gen, pp_len, long_test, do_parity, ppl_file, tp_size, devices_spec);
+        let _ = (prof_pos, do_profile, do_profile_pp, model_path, ple_path, draft_path, ctx, n_draft, n_gen, pp_len, long_test, do_parity, ppl_file, tp_size, devices_spec);
         anyhow::bail!("perf_qwen4 requires `--features cuda` or `--features vulkan`")
     }
 }

@@ -42,106 +42,89 @@ kernel void main0(
     uint key_dim = pc.n_k_heads * s;
     uint val_dim = pc.n_v_heads * s;
     uint head_base4   = (pc.block * pc.n_v_heads + h) * s * s4;
-    uint snap_stride4 = pc.snap_stride >> 2u;
     float scale = rsqrt(float(s));
 
     uint qb  = (khead * s) >> 2u;
     uint kb  = (key_dim + khead * s) >> 2u;
     uint cd4 = pc.conv_dim >> 2u;
 
-    float4 q0 = qkv4[qb + lane];
-    float4 k0 = qkv4[kb + lane];
-    float  d0 = exp(gb[h]);
-    float  b0 = gb[pc.n_v_heads + h];
+    bool st_f16       = (pc.snap_stride & 0x80000000u) != 0u;
+    uint snap_stride4 = (pc.snap_stride & 0x7FFFFFFFu) >> 2u;
+    device half4* st_h4 = reinterpret_cast<device half4*>(st4);
 
-    float4 q1 = float4(0.0f), k1 = float4(0.0f);
-    float4 q2 = float4(0.0f), k2 = float4(0.0f);
-    float4 q3 = float4(0.0f), k3 = float4(0.0f);
-    float d1 = 0.0f, b1 = 0.0f, d2 = 0.0f, b2 = 0.0f, d3 = 0.0f, b3 = 0.0f;
-    if (BATCH_M > 1u) {
-        q1 = qkv4[cd4 + qb + lane];
-        k1 = qkv4[cd4 + kb + lane];
-        d1 = exp(gb[2u * pc.n_v_heads + h]);
-        b1 = gb[3u * pc.n_v_heads + h];
-    }
-    if (BATCH_M > 2u) {
-        q2 = qkv4[2u * cd4 + qb + lane];
-        k2 = qkv4[2u * cd4 + kb + lane];
-        d2 = exp(gb[4u * pc.n_v_heads + h]);
-        b2 = gb[5u * pc.n_v_heads + h];
-    }
-    if (BATCH_M > 3u) {
-        q3 = qkv4[3u * cd4 + qb + lane];
-        k3 = qkv4[3u * cd4 + kb + lane];
-        d3 = exp(gb[6u * pc.n_v_heads + h]);
-        b3 = gb[7u * pc.n_v_heads + h];
-    }
+    uint rmode         = fr[6];
+    bool ro_verify     = (rmode & 0x20000000u) != 0u;
+    bool replay_commit = (rmode & 0x40000000u) != 0u;
+    bool state_only    = (rmode & 0x10000000u) != 0u;
+    uint m_lim         = ((rmode & 0xFFu) > 0u) ? min(BATCH_M, rmode & 0xFFu) : BATCH_M;
 
     uint j_start    = chunk * 32u + sg_id * 8u;
     uint v_head_off = 2u * key_dim + h * s;
     uint src_slot   = fr[1];
     uint n_slots    = max(fr[2], 1u);
-    uint dst0_slot  = (BATCH_M == 1u) ? src_slot : ((src_slot + 1u) % n_slots);
-    uint dst1_slot  = (src_slot + 2u) % n_slots;
-    uint dst2_slot  = (src_slot + 3u) % n_slots;
-    uint dst3_slot  = (src_slot + 4u) % n_slots;
 
-    // Preload all 8 `v` scalars across the warp once!
-    float v0_8 = (lane < 8u) ? qkv[v_head_off + j_start + lane] : 0.0f;
-    float v1_8 = (BATCH_M > 1u && lane < 8u) ? qkv[pc.conv_dim + v_head_off + j_start + lane] : 0.0f;
-    float v2_8 = (BATCH_M > 2u && lane < 8u) ? qkv[2u * pc.conv_dim + v_head_off + j_start + lane] : 0.0f;
-    float v3_8 = (BATCH_M > 3u && lane < 8u) ? qkv[3u * pc.conv_dim + v_head_off + j_start + lane] : 0.0f;
+    float4 q_m[BATCH_M];
+    float4 k_m[BATCH_M];
+    float  d_m[BATCH_M];
+    float  b_m[BATCH_M];
+    float  v_m[BATCH_M];
+    float  o_m[BATCH_M];
 
-    float o0_8 = 0.0f, o1_8 = 0.0f, o2_8 = 0.0f, o3_8 = 0.0f;
+    #pragma unroll
+    for (uint m = 0u; m < BATCH_M; ++m) {
+        o_m[m] = 0.0f;
+        if (m < m_lim) {
+            q_m[m] = state_only ? float4(0.0f) : qkv4[m * cd4 + qb + lane];
+            k_m[m] = qkv4[m * cd4 + kb + lane];
+            d_m[m] = exp(gb[(2u * m) * pc.n_v_heads + h]);
+            b_m[m] = gb[(2u * m + 1u) * pc.n_v_heads + h];
+            v_m[m] = (lane < 8u) ? qkv[m * pc.conv_dim + v_head_off + j_start + lane] : 0.0f;
+        } else {
+            q_m[m] = float4(0.0f);
+            k_m[m] = float4(0.0f);
+            d_m[m] = 1.0f;
+            b_m[m] = 0.0f;
+            v_m[m] = 0.0f;
+        }
+    }
 
     for (uint r = 0u; r < 8u; ++r) {
         uint j = j_start + r;
         uint r_off4 = head_base4 + j * s4 + lane;
-        float4 st = st4[src_slot * snap_stride4 + r_off4];
+        uint src_idx = src_slot * snap_stride4 + r_off4;
+        float4 st = st_f16 ? float4(st_h4[src_idx]) : st4[src_idx];
 
-        st *= d0;
-        float dk0 = simd_sum(dot(st, k0));
-        float dl0 = (simd_shuffle(v0_8, ushort(r)) - dk0) * b0;
-        st = fma(k0, dl0, st);
-        st4[dst0_slot * snap_stride4 + r_off4] = st;
-        float dq0 = simd_sum(dot(st, q0)) * scale;
-        if (lane == r) o0_8 = dq0;
+        #pragma unroll
+        for (uint m = 0u; m < BATCH_M; ++m) {
+            if (m < m_lim) {
+                st *= d_m[m];
+                float dk = simd_sum(dot(st, k_m[m]));
+                float dl = (simd_shuffle(v_m[m], ushort(r)) - dk) * b_m[m];
+                st = fma(k_m[m], dl, st);
+                if (!ro_verify && !replay_commit) {
+                    uint dst_slot = (BATCH_M == 1u) ? src_slot : ((src_slot + m + 1u) % n_slots);
+                    uint dst_idx = dst_slot * snap_stride4 + r_off4;
+                    if (st_f16) st_h4[dst_idx] = half4(clamp(st, -65504.0f, 65504.0f));
+                    else        st4[dst_idx]   = st;
+                }
+                if (!state_only) {
+                    float dq = simd_sum(dot(st, q_m[m])) * scale;
+                    if (lane == r) o_m[m] = dq;
+                }
+            }
+        }
 
-        if (BATCH_M > 1u) {
-            st *= d1;
-            float dk1 = simd_sum(dot(st, k1));
-            float dl1 = (simd_shuffle(v1_8, ushort(r)) - dk1) * b1;
-            st = fma(k1, dl1, st);
-            st4[dst1_slot * snap_stride4 + r_off4] = st;
-            float dq1 = simd_sum(dot(st, q1)) * scale;
-            if (lane == r) o1_8 = dq1;
-        }
-        if (BATCH_M > 2u) {
-            st *= d2;
-            float dk2 = simd_sum(dot(st, k2));
-            float dl2 = (simd_shuffle(v2_8, ushort(r)) - dk2) * b2;
-            st = fma(k2, dl2, st);
-            st4[dst2_slot * snap_stride4 + r_off4] = st;
-            float dq2 = simd_sum(dot(st, q2)) * scale;
-            if (lane == r) o2_8 = dq2;
-        }
-        if (BATCH_M > 3u) {
-            st *= d3;
-            float dk3 = simd_sum(dot(st, k3));
-            float dl3 = (simd_shuffle(v3_8, ushort(r)) - dk3) * b3;
-            st = fma(k3, dl3, st);
-            st4[dst3_slot * snap_stride4 + r_off4] = st;
-            float dq3 = simd_sum(dot(st, q3)) * scale;
-            if (lane == r) o3_8 = dq3;
+        if (replay_commit) {
+            if (st_f16) st_h4[src_idx] = half4(clamp(st, -65504.0f, 65504.0f));
+            else        st4[src_idx]   = st;
         }
     }
 
-    // Coalesced 32-byte global output stores!
-    if (lane < 8u) {
+    if (!state_only && lane < 8u) {
         uint ob = h * s + j_start + lane;
-        outv[ob] = o0_8;
-        if (BATCH_M > 1u) outv[val_dim + ob] = o1_8;
-        if (BATCH_M > 2u) outv[2u * val_dim + ob] = o2_8;
-        if (BATCH_M > 3u) outv[3u * val_dim + ob] = o3_8;
+        #pragma unroll
+        for (uint m = 0u; m < BATCH_M; ++m) {
+            if (m < m_lim) outv[m * val_dim + ob] = o_m[m];
+        }
     }
 }

@@ -81,11 +81,16 @@ kernel void main0(
     uint key_dim = pc.n_k_heads * D;
     uint val_dim = pc.n_v_heads * D;
 
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : fr[3];
+    uint raw_n = (pc.n_tokens > 0u) ? pc.n_tokens : fr[3];
+    bool ro_verify = (raw_n & 0x20000000u) != 0u;
+    uint N = raw_n & 0x1FFFFFFFu;
     if (N == 0u) return;
 
     uint live_slot = fr[1];
-    uint st_base = live_slot * pc.snap_stride + (pc.block * pc.n_v_heads + h) * D * D + v0 * D;
+    bool st_f16 = (pc.snap_stride & 0x80000000u) != 0u;
+    uint snap_stride = pc.snap_stride & 0x7FFFFFFFu;
+    uint st_base = live_slot * snap_stride + (pc.block * pc.n_v_heads + h) * D * D + v0 * D;
+    device half* st_h = reinterpret_cast<device half*>(st);
 
     uint st_sg_j = sg & 1u;
     uint st_sg_i = sg >> 1u;
@@ -93,11 +98,24 @@ kernel void main0(
     uint st_i0   = st_sg_i * 32u;
 
     simdgroup_float8x8 s_reg[4][4];
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
+    if (st_f16) {
         #pragma unroll
-        for (uint c = 0u; c < 4u; ++c) {
-            simdgroup_load(s_reg[r][c], st + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+        for (uint r = 0u; r < 4u; ++r) {
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                simdgroup_half8x8 sh_tile;
+                simdgroup_load(sh_tile, st_h + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+                s_reg[r][c].thread_elements()[0] = float(sh_tile.thread_elements()[0]);
+                s_reg[r][c].thread_elements()[1] = float(sh_tile.thread_elements()[1]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                simdgroup_load(s_reg[r][c], st + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+            }
         }
     }
 
@@ -410,11 +428,26 @@ kernel void main0(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-        #pragma unroll
-        for (uint c = 0u; c < 4u; ++c) {
-            simdgroup_store(s_reg[r][c], st + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+    if (!ro_verify) {
+        if (st_f16) {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    simdgroup_half8x8 sh_tile;
+                    sh_tile.thread_elements()[0] = half(clamp(s_reg[r][c].thread_elements()[0], -65504.0f, 65504.0f));
+                    sh_tile.thread_elements()[1] = half(clamp(s_reg[r][c].thread_elements()[1], -65504.0f, 65504.0f));
+                    simdgroup_store(sh_tile, st_h + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    simdgroup_store(s_reg[r][c], st + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+                }
+            }
         }
     }
 }

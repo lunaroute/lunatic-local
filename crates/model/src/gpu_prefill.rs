@@ -2,13 +2,10 @@
 //! (`qwen4_gdn_chunk.metal`) batched prompt prefill AND dynamic `M <= 16` speculative verifier for `qwen35` (`GpuDecode`).
 use crate::blocks::BlockKind;
 use crate::gpu::{GpuDecode, Step};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use gguf::Gguf;
 use kernels::elementwise::{self, Elem};
-use kernels::qwen4::{
-    pipe_q4_gdn_chunk_opt, pipe_q4_mm_acc, PcQ4GdnChunk, PcQ4Mm, Q4_MM_BF16, Q4_MM_F16, Q4_MM_F32,
-    Q4_MM_IQ2S, Q4_MM_IQ3S, Q4_MM_IQ3XXS, Q4_MM_IQ4XS, Q4_MM_Q4K, Q4_MM_Q5K, Q4_MM_Q6K, Q4_MM_Q8,
-};
+use kernels::qwen4::{pipe_q4_gdn_chunk_opt, pipe_q4_mm_acc, PcQ4GdnChunk, PcQ4Mm};
 use kernels::{attn_pipe, delta_pipe_snap, upload_sidecar_stream, AttnPush, DeltaPush, Resident};
 use quant::Canonical;
 use sidecar::Sidecar;
@@ -105,12 +102,14 @@ pub struct GpuPrefill {
     mm_lm_k: u32,
     p_am1_spec: usize,
     p_am2_spec: usize,
+    i_logits_spec: usize,
     i_spec_out: usize,
     i_bak_ssm: usize,
     i_bak_conv: usize,
     ssm_bytes: u64,
     conv_bytes: u64,
     qkv_spec_bufs: Vec<usize>,
+    conv_spec_bufs: Vec<usize>,
     gb_spec_bufs: Vec<usize>,
     taps: Option<PfTaps>,
 }
@@ -148,20 +147,7 @@ fn dequant_1d(g: &Gguf, name: &str) -> Result<Vec<f32>> {
 }
 
 fn mm_fmt(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Q8 => Q4_MM_Q8,
-        Canonical::Q4K => Q4_MM_Q4K,
-        Canonical::Q5K => Q4_MM_Q5K,
-        Canonical::Q6K => Q4_MM_Q6K,
-        Canonical::Bf16 => Q4_MM_BF16,
-        Canonical::F32 => Q4_MM_F32,
-        Canonical::F16 => Q4_MM_F16,
-        Canonical::Iq4Xs => Q4_MM_IQ4XS,
-        Canonical::Iq2S => Q4_MM_IQ2S,
-        Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
-        Canonical::Iq3S => Q4_MM_IQ3S,
-        other => bail!("qwen35_prefill: unsupported weight format {other:?} in qwen4_mm"),
-    })
+    Ok(kernels::qwen4::canonical_mm_fmt(c))
 }
 
 impl GpuPrefill {
@@ -208,10 +194,11 @@ impl GpuPrefill {
             idx
         };
 
-        // Speculative `M <= 16` buffers:
-        let ssm_bytes  = (n_gdn * hv * sk * sk * 4) as u64;
+        // Speculative `M <= 16` buffers (`ReplaySSM` on macOS keeps GDN state read-only during verify -> 0-byte `bak_ssm`!):
+        let ssm_bytes  = (n_gdn * hv * sk * sk * if dec.gdn_f16 { 2 } else { 4 }) as u64;
         let conv_bytes = (n_gdn * 3 * cd * 4) as u64;
-        let i_bak_ssm  = alloc_bytes(&mut keep, gpu, ssm_bytes)?;
+        let use_replay_ssm = cfg!(target_os = "macos") && cfg.d_state == 128;
+        let i_bak_ssm  = alloc_bytes(&mut keep, gpu, if use_replay_ssm { 16 } else { ssm_bytes })?;
         let i_bak_conv = alloc_bytes(&mut keep, gpu, conv_bytes)?;
         let i_logits_spec = alloc_bytes(&mut keep, gpu, (max_spec * vocab * 4) as u64)?;
         let i_am_val_spec = alloc_bytes(&mut keep, gpu, (max_spec * 32 * 4) as u64)?;
@@ -227,31 +214,35 @@ impl GpuPrefill {
             gb_spec_bufs.push(alloc_bytes(&mut keep, gpu, (max_spec * 2 * hv * 4) as u64)?);
         }
 
+        let i_ones_ws = upload_f32(&mut keep, gpu, &[1.0f32; 4])?;
+
         let make_mm_bn = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, bn: u32| -> Result<MmOp> {
             let plan = Resident::plan(sc, name)?;
             let fmt = mm_fmt(plan.canonical)?;
             let meta = dec.matvecs.iter().find(|m| m.name == name).with_context(|| format!("missing trunk matvec {name}"))?;
             let (codes, params, tab) = (&meta.keep[0], &meta.keep[1], &meta.keep[2]);
-            let bm = if cfg!(target_os = "macos") && bn == 4 {
+            let aux_in = if plan.canonical == Canonical::Nvfp4 { &keep[i_ones_ws] } else { tab };
+            let bm = if cfg!(target_os = "macos") && bn == 4 && plan.canonical != Canonical::Nvfp4 {
                 4
             } else if cfg!(target_os = "macos") && bn <= 16 {
                 32
             } else {
                 64
             };
+            let eff_bn = if cfg!(target_os = "macos") && bn == 4 && plan.canonical == Canonical::Nvfp4 { 8 } else { bn };
             let p = pipe_q4_mm_acc(
                 gpu,
                 fmt,
                 true,
                 u32::from(out_f16),
                 bm,
-                bn,
+                eff_bn,
                 false,
                 codes,
                 params,
                 &keep[x_idx],
                 &keep[y_idx],
-                tab,
+                aux_in,
                 &keep[i_dummy],
             )?;
             let pi = push_pipe(pipes, p);
@@ -324,7 +315,7 @@ impl GpuPrefill {
                     keep.push(pb);
                     let pi = keep.len() - 1;
                     let meta_g = dec.matvecs.iter().find(|m| m.name == g_name).context("missing trunk ffn_gate")?;
-                    let tab = &meta_g.keep[2];
+                    let tab = if eg.canonical == Canonical::Nvfp4 { &keep[i_ones_ws] } else { &meta_g.keep[2] };
                     let p64 = push_pipe(
                         &mut pipes,
                         pipe_q4_mm_acc(gpu, fmt, true, 1, 64, 64, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
@@ -337,10 +328,14 @@ impl GpuPrefill {
                         &mut pipes,
                         pipe_q4_mm_acc(gpu, fmt, true, 1, 32, 8, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
                     );
-                    let p4 = push_pipe(
-                        &mut pipes,
-                        pipe_q4_mm_acc(gpu, fmt, true, 1, 4, 4, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
-                    );
+                    let p4 = if eg.canonical == Canonical::Nvfp4 {
+                        p8
+                    } else {
+                        push_pipe(
+                            &mut pipes,
+                            pipe_q4_mm_acc(gpu, fmt, true, 1, 4, 4, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                        )
+                    };
                     Some((MmOp { pipe: p64, rows: tot_rows, k }, [p4, p8, p16]))
                 }
                 _ => None,
@@ -557,12 +552,14 @@ impl GpuPrefill {
             mm_lm_k,
             p_am1_spec,
             p_am2_spec,
+            i_logits_spec,
             i_spec_out,
             i_bak_ssm,
             i_bak_conv,
             ssm_bytes,
             conv_bytes,
             qkv_spec_bufs,
+            conv_spec_bufs,
             gb_spec_bufs,
             taps: None,
         })
@@ -687,7 +684,7 @@ impl GpuPrefill {
                             n_v_heads: hv,
                             n_k_heads: cfg.n_group,
                             conv_dim: cd,
-                            snap_stride: 0,
+                            snap_stride: if dec.gdn_f16 { 0x8000_0000 } else { 0 },
                             n_tokens: n_tok,
                         };
                         add_pf(*p_gdn_chunk, bytemuck::bytes_of(&gdn_pc).to_vec(), hv, kernels::Q4_GDN_CHUNK_GY, true);
@@ -801,6 +798,22 @@ impl GpuPrefill {
         Ok((am[0], total_gpu))
     }
 
+    /// Run hardware-matrix prefill on `tokens` starting at `pos0` and return `(final_logits_f32, gpu_secs)`.
+    pub fn run_logits(&self, dec: &GpuDecode, gpu: &Gpu, g: &Gguf, tokens: &[u32], pos0: u32) -> Result<(Vec<f32>, f64)> {
+        let (_, gpu_secs) = self.run(dec, gpu, g, tokens, pos0)?;
+        let logits = dec.read_role(gpu, "logits")?;
+        Ok((logits, gpu_secs))
+    }
+
+    /// Zero-copy unified-memory slice of FP16 verify logits for row `row` (`[vocab] u16`).
+    /// Call immediately after `verify_batch_tree_opts(..., false)` or `verify_batch_tree(...)` on macOS UMA.
+    pub fn logits_spec_f16_row(&self, row: usize, vocab: usize) -> &[u16] {
+        assert!(row < self.max_spec);
+        let ptr = self.keep[self.i_logits_spec].ptr as *const u16;
+        assert!(!ptr.is_null(), "i_logits_spec must be host-visible on UMA");
+        unsafe { std::slice::from_raw_parts(ptr.add(row * vocab), vocab) }
+    }
+
     /// Dynamic `1 <= tokens.len() <= 16` speculative verify pass (linear chain wrapper around `verify_batch_tree`).
     pub fn verify_batch(&self, dec: &GpuDecode, gpu: &Gpu, g: &Gguf, tokens: &[u32], pos0: u32) -> Result<(Vec<u32>, f64)> {
         self.verify_batch_tree(dec, gpu, g, tokens, pos0, None)
@@ -818,6 +831,19 @@ impl GpuPrefill {
         tokens: &[u32],
         pos0: u32,
         branch: Option<(usize, usize)>,
+    ) -> Result<(Vec<u32>, f64)> {
+        self.verify_batch_tree_opts(dec, gpu, g, tokens, pos0, branch, true)
+    }
+
+    pub fn verify_batch_tree_opts(
+        &self,
+        dec: &GpuDecode,
+        gpu: &Gpu,
+        g: &Gguf,
+        tokens: &[u32],
+        pos0: u32,
+        branch: Option<(usize, usize)>,
+        want_argmax: bool,
     ) -> Result<(Vec<u32>, f64)> {
         let n = tokens.len();
         ensure!(n >= 1 && n <= self.max_spec, "verify_batch: len {n} out of 1..={}", self.max_spec);
@@ -916,13 +942,15 @@ impl GpuPrefill {
                     if cfg!(target_os = "macos") && cfg.d_state == 128 {
                         let kd = cfg.key_dim();
                         let eff_nk = cfg.n_group | 0x8000_0000 | 0x4000_0000 | (n_tok << 16);
+                        let st_f16_bit = if dec.gdn_f16 { 0x2000_0000 } else { 0 };
+                        // `ReplaySSM` (`read_only = 0x2000_0000`): leaves `dec.i_ssm` untouched during verify (zero `snap_gdn` writes, zero `state` writes!).
                         let dp = DeltaPush {
                             block: *blk | (tree_l_main << 16) | (tree_parent << 24),
-                            s_v: cfg.d_state | 0x8000_0000 | 0x4000_0000,
+                            s_v: cfg.d_state | 0x8000_0000 | 0x4000_0000 | st_f16_bit,
                             n_k_heads: eff_nk,
                             q_base: eps.to_bits(),
                             k_base: kd,
-                            v_base: (2 * kd) | 0x8000_0000,
+                            v_base: (2 * kd) | 0x2000_0000,
                         };
                         add_pf(spec.p_gdn_replay, bytemuck::bytes_of(&dp).to_vec(), hv * 4, 1, true);
                     } else {
@@ -1010,12 +1038,14 @@ impl GpuPrefill {
             }
         }
 
-        // Batched `output_norm` -> `LM head` (`qwen4_mm`) -> 2-stage `PF_BATCH_ARGMAX` across all `n_tok` tokens!
+        // Batched `output_norm` -> `LM head` (`qwen4_mm`) -> optional 2-stage `PF_BATCH_ARGMAX` across all `n_tok` tokens!
         add_pf(self.p_out_norm_spec, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), n_tok, 1, true);
         add_mm_pipe(&mut add_pf, self.mm_lm_spec, self.mm_lm_rows, self.mm_lm_k, true);
-        let lm_f16 = u32::from(cfg!(target_os = "macos"));
-        add_pf(self.p_am1_spec, elementwise::push(elementwise::PF_BATCH_ARGMAX, dec.vocab, 0.0, 0.0, 0, lm_f16, 0), n_tok * 32, 1, true);
-        add_pf(self.p_am2_spec, elementwise::push(elementwise::PF_BATCH_ARGMAX, dec.vocab, 0.0, 0.0, 1, 0, 0), n_tok, 1, true);
+        if want_argmax {
+            let lm_f16 = u32::from(cfg!(target_os = "macos"));
+            add_pf(self.p_am1_spec, elementwise::push(elementwise::PF_BATCH_ARGMAX, dec.vocab, 0.0, 0.0, 0, lm_f16, 0), n_tok * 32, 1, true);
+            add_pf(self.p_am2_spec, elementwise::push(elementwise::PF_BATCH_ARGMAX, dec.vocab, 0.0, 0.0, 1, 0, 0), n_tok, 1, true);
+        }
 
         let use_fast_delta = cfg!(target_os = "macos") && cfg.d_state == 128;
         let mut items: Vec<Item> = Vec::with_capacity(2 + cmds.len());
@@ -1028,8 +1058,10 @@ impl GpuPrefill {
         }
         let secs = gpu.run_items(&items, 1)?;
 
-        let mut preds = vec![0u32; n];
-        gpu.read_buf(&self.keep[self.i_spec_out], bytemuck::cast_slice_mut(&mut preds))?;
+        let mut preds = vec![0u32; if want_argmax { n } else { 0 }];
+        if want_argmax {
+            gpu.read_buf(&self.keep[self.i_spec_out], bytemuck::cast_slice_mut(&mut preds))?;
+        }
         Ok((preds, secs))
     }
 
@@ -1038,8 +1070,8 @@ impl GpuPrefill {
         self.restore_accepted_tree(dec, gpu, accepted, total, 0, None)
     }
 
-    /// Append `restore_accepted_tree` copies & 2-barrier parallel GDN replay dispatches into `(pushes, out_cmds)`
-    /// so callers (e.g. `DFlashGpu`) can fuse `[restore_accepted_tree || dflash.inject] -> dflash.draft_block`
+    /// Append `ReplaySSM` commit (macOS) or snapshot restore + replay dispatches into `(pushes, out_cmds)`
+    /// so callers (e.g. `DFlashGpu`) can fuse `[append_restore_tree || dflash.inject] -> dflash.draft_block`
     /// into ONE single Metal 4 command buffer! Returns `true` iff a blit `Copy` was emitted with no following compute barrier (`accepted == 0`).
     pub fn append_restore_tree<'a>(
         &'a self,
@@ -1051,15 +1083,17 @@ impl GpuPrefill {
         pos0: u32,
         alt_hit: Option<(usize, usize, usize)>,
     ) -> bool {
-        if accepted >= total && alt_hit.is_none() {
+        let cfg = &dec.cfg;
+        let use_fast_delta = cfg!(target_os = "macos") && cfg.d_state == 128;
+        if !use_fast_delta && accepted >= total && alt_hit.is_none() {
             return false;
         }
-        let cfg = &dec.cfg;
         let cd = cfg.conv_dim();
         let hv = cfg.dt_rank;
         let n_acc = accepted as u32;
-        let use_fast_delta = cfg!(target_os = "macos") && cfg.d_state == 128;
+        let need_conv_rewind = accepted < total || alt_hit.is_some();
 
+        let mut emitted_blit = false;
         if let Some((l_main, parent_b, k_alt)) = alt_hit {
             let qkv_row = (cd as u64) * 2;
             let gb_row = (2 * hv as u64) * 4;
@@ -1068,8 +1102,9 @@ impl GpuPrefill {
             for j in 0..k_alt {
                 let s = (l_main + j) as u64;
                 let d = (parent_b + 1 + j) as u64;
-                for (&qi, &gi) in self.qkv_spec_bufs.iter().zip(&self.gb_spec_bufs) {
+                for ((&qi, &ci), &gi) in self.qkv_spec_bufs.iter().zip(&self.conv_spec_bufs).zip(&self.gb_spec_bufs) {
                     out_cmds.push(PfCmd::Copy(&self.keep[qi], s * qkv_row, &self.keep[qi], d * qkv_row, qkv_row));
+                    out_cmds.push(PfCmd::Copy(&self.keep[ci], s * qkv_row, &self.keep[ci], d * qkv_row, qkv_row));
                     out_cmds.push(PfCmd::Copy(&self.keep[gi], s * gb_row, &self.keep[gi], d * gb_row, gb_row));
                 }
                 if let Some(taps) = &self.taps {
@@ -1081,46 +1116,54 @@ impl GpuPrefill {
                     out_cmds.push(PfCmd::Copy(&dec.keep[ikv], ks, &dec.keep[ikv], kd_off, kv_row));
                     out_cmds.push(PfCmd::Copy(&dec.keep[ivv], ks, &dec.keep[ivv], kd_off, kv_row));
                 }
+                emitted_blit = true;
             }
         }
-        if !use_fast_delta || n_acc == 0 {
+        if !use_fast_delta {
             out_cmds.push(PfCmd::Copy(&self.keep[self.i_bak_ssm], 0, &dec.keep[dec.i_ssm], 0, self.ssm_bytes));
+            emitted_blit = true;
         }
-        out_cmds.push(PfCmd::Copy(&self.keep[self.i_bak_conv], 0, &dec.keep[dec.i_conv_state], 0, self.conv_bytes));
+        if need_conv_rewind {
+            out_cmds.push(PfCmd::Copy(&self.keep[self.i_bak_conv], 0, &dec.keep[dec.i_conv_state], 0, self.conv_bytes));
+            emitted_blit = true;
+        }
 
         if n_acc == 0 {
-            return true;
+            return emitted_blit;
         }
 
         if use_fast_delta {
-            // Wave 1: all 24 `p_conv_spec` dispatches in parallel (`1` post-blit barrier on the first!)
-            let mut first = true;
-            for layer in &self.layers {
-                if let PfLayer::Gdn { blk, spec, .. } = layer {
-                    let i0 = pushes.len();
-                    pushes.push(elementwise::push(elementwise::PF_GDN_AB_CONV, cd, 0.0, 0.0, n_acc, 2, blk * 3 * cd));
-                    out_cmds.push(PfCmd::Dispatch(&self.pipes[spec.p_conv_spec], i0, cd.div_ceil(256), 1, first));
-                    first = false;
+            // Single 1-barrier concurrent wave: `conv_spec_bufs[0..n_acc]` already holds post-conv QKV,
+            // so `p_conv_spec` (`state_only = 3`) AND `p_gdn_replay` (`commit_only = 0x1000_0000`) AND `dflash.inject`
+            // all run concurrently in parallel with ZERO intermediate barrier!
+            let mut first = emitted_blit;
+            if need_conv_rewind {
+                for layer in &self.layers {
+                    if let PfLayer::Gdn { blk, spec, .. } = layer {
+                        let i0 = pushes.len();
+                        pushes.push(elementwise::push(elementwise::PF_GDN_AB_CONV, cd, 0.0, 0.0, n_acc, 3, blk * 3 * cd));
+                        out_cmds.push(PfCmd::Dispatch(&self.pipes[spec.p_conv_spec], i0, cd.div_ceil(256), 1, first));
+                        first = false;
+                    }
                 }
             }
-            // Wave 2: all 24 `p_gdn_replay` (`3,072` WGs) in parallel (`1` barrier after `p_conv_spec`!)
             let kd = cfg.key_dim();
             let eff_nk = cfg.n_group | 0x8000_0000 | 0x4000_0000 | (n_acc << 16);
-            let mut first_g = true;
+            let st_f16_bit = if dec.gdn_f16 { 0x2000_0000 } else { 0 };
             for layer in &self.layers {
                 if let PfLayer::Gdn { blk, spec, .. } = layer {
                     let i1 = pushes.len();
                     let dp = DeltaPush {
                         block: *blk,
-                        s_v: cfg.d_state | 0x8000_0000 | 0x4000_0000,
+                        s_v: cfg.d_state | 0x8000_0000 | 0x4000_0000 | st_f16_bit,
                         n_k_heads: eff_nk,
                         q_base: cfg.rms_eps.to_bits(),
                         k_base: kd,
-                        v_base: (2 * kd) | 0x4000_0000,
+                        v_base: (2 * kd) | 0x1000_0000,
                     };
                     pushes.push(bytemuck::bytes_of(&dp).to_vec());
-                    out_cmds.push(PfCmd::Dispatch(&self.pipes[spec.p_gdn_replay], i1, hv * 4, 1, first_g));
-                    first_g = false;
+                    out_cmds.push(PfCmd::Dispatch(&self.pipes[spec.p_gdn_replay], i1, hv * 4, 1, first));
+                    first = false;
                 }
             }
         } else {
@@ -1157,7 +1200,8 @@ impl GpuPrefill {
         pos0: u32,
         alt_hit: Option<(usize, usize, usize)>,
     ) -> Result<()> {
-        if accepted >= total && alt_hit.is_none() {
+        let use_fast_delta = cfg!(target_os = "macos") && dec.cfg.d_state == 128;
+        if !use_fast_delta && accepted >= total && alt_hit.is_none() {
             return Ok(());
         }
         let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(52);

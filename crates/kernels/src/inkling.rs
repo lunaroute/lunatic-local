@@ -68,6 +68,18 @@ pub const MISC_Q6_K: u32 = 6;
 pub const MISC_Q2_K: u32 = 7;
 pub const MISC_IQ3_S: u32 = 8;
 pub const MISC_Q3_K: u32 = 9;
+pub const MISC_Q4_0: u32 = 10;
+pub const MISC_Q4_1: u32 = 11;
+pub const MISC_Q5_1: u32 = 12;
+pub const MISC_IQ3_XXS: u32 = 13;
+pub const MISC_IQ2_S: u32 = 14;
+pub const MISC_IQ2_XS: u32 = 15;
+pub const MISC_IQ2_XXS: u32 = 16;
+pub const MISC_IQ1_S: u32 = 17;
+pub const MISC_IQ1_M: u32 = 18;
+pub const MISC_BF16: u32 = 19;
+pub const MISC_F16: u32 = 20;
+pub const MISC_F32: u32 = 21;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

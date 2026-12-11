@@ -6,7 +6,7 @@ pub enum GgufType {
     F32, F16,
     Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1,
     Q2K, Q3K, Q4K, Q5K, Q6K, Q8K,
-    Iq1S, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq4Nl, Iq4Xs,
+    Iq1S, Iq1M, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq4Nl, Iq4Xs,
     Bf16, Mxfp4, Nvfp4,
 }
 
@@ -17,7 +17,7 @@ impl GgufType {
             0 => F32, 1 => F16,
             2 => Q4_0, 3 => Q4_1, 6 => Q5_0, 7 => Q5_1, 8 => Q8_0, 9 => Q8_1,
             10 => Q2K, 11 => Q3K, 12 => Q4K, 13 => Q5K, 14 => Q6K, 15 => Q8K,
-            19 => Iq1S, 16 => Iq2Xxs, 17 => Iq2Xs, 22 => Iq2S,
+            19 => Iq1S, 29 => Iq1M, 16 => Iq2Xxs, 17 => Iq2Xs, 22 => Iq2S,
             18 => Iq3Xxs, 21 => Iq3S, 20 => Iq4Nl, 23 => Iq4Xs,
             30 => Bf16, 39 => Mxfp4, 40 => Nvfp4,
             _ => return None,
@@ -42,7 +42,7 @@ impl GgufType {
             F32 => 4, F16 | Bf16 => 2,
             Q4_0 => 18, Q4_1 => 20, Q5_0 => 22, Q5_1 => 24, Q8_0 => 34, Q8_1 => 36,
             Q2K => 84, Q3K => 110, Q4K => 144, Q5K => 176, Q6K => 210, Q8K => 292,
-            Iq1S => 50, Iq2Xxs => 66, Iq2Xs => 74, Iq2S => 82,
+            Iq1S => 50, Iq1M => 56, Iq2Xxs => 66, Iq2Xs => 74, Iq2S => 82,
             Iq3Xxs => 98, Iq3S => 110, Iq4Nl => 18, Iq4Xs => 136,
             Mxfp4 => 17, Nvfp4 => 36,
         }
@@ -58,7 +58,8 @@ impl GgufType {
         match self {
             F32 => "F32", F16 => "F16", Bf16 => "BF16", Q4_0 => "Q4_0", Q4_1 => "Q4_1", Q5_0 => "Q5_0",
             Q5_1 => "Q5_1", Q8_0 => "Q8_0", Q8_1 => "Q8_1", Q2K => "Q2_K", Q3K => "Q3_K",
-            Q4K => "Q4_K", Q5K => "Q5_K", Q6K => "Q6_K", Q8K => "Q8_K", Iq1S => "IQ1_S",
+            Q4K => "Q4_K", Q5K => "Q5_K", Q6K => "Q6_K", Q8K => "Q8_K",
+            Iq1S => "IQ1_S", Iq1M => "IQ1_M",
             Iq2Xxs => "IQ2_XXS", Iq2Xs => "IQ2_XS", Iq2S => "IQ2_S", Iq3Xxs => "IQ3_XXS",
             Iq3S => "IQ3_S", Iq4Nl => "IQ4_NL", Iq4Xs => "IQ4_XS",
             Mxfp4 => "MXFP4", Nvfp4 => "NVFP4",

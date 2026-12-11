@@ -154,11 +154,11 @@ void main() {
         float qk = warp_sum(q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y);
         float rb_part = (dist < pc.extent && lane < N_REL) ? (r_lane * rel_bias[dist * N_REL + lane]) : 0.0;
         float rb = warp_sum(rb_part);
-        float s = qk + rb - sink_h;
+        float s = (qk + rb - sink_h) * 1.4426950408889634;
 
         float m_new = max(wm, s);
-        float alpha = (wl > 0.0) ? exp(wm - m_new) : 0.0;
-        float beta = exp(s - m_new);
+        float alpha = (wl > 0.0) ? exp2(wm - m_new) : 0.0;
+        float beta = exp2(s - m_new);
         wl = wl * alpha + beta;
         wm = m_new;
 
@@ -187,15 +187,15 @@ void main() {
     for (uint w = 0u; w < 8u; ++w) {
         if (sh_l[w] > 0.0) { mx = max(mx, sh_m[w]); }
     }
-    float denom = exp(0.0 - mx);
-    float gw0 = (sh_l[0] > 0.0) ? exp(sh_m[0] - mx) : 0.0; denom += sh_l[0] * gw0;
-    float gw1 = (sh_l[1] > 0.0) ? exp(sh_m[1] - mx) : 0.0; denom += sh_l[1] * gw1;
-    float gw2 = (sh_l[2] > 0.0) ? exp(sh_m[2] - mx) : 0.0; denom += sh_l[2] * gw2;
-    float gw3 = (sh_l[3] > 0.0) ? exp(sh_m[3] - mx) : 0.0; denom += sh_l[3] * gw3;
-    float gw4 = (sh_l[4] > 0.0) ? exp(sh_m[4] - mx) : 0.0; denom += sh_l[4] * gw4;
-    float gw5 = (sh_l[5] > 0.0) ? exp(sh_m[5] - mx) : 0.0; denom += sh_l[5] * gw5;
-    float gw6 = (sh_l[6] > 0.0) ? exp(sh_m[6] - mx) : 0.0; denom += sh_l[6] * gw6;
-    float gw7 = (sh_l[7] > 0.0) ? exp(sh_m[7] - mx) : 0.0; denom += sh_l[7] * gw7;
+    float denom = exp2(0.0 - mx);
+    float gw0 = (sh_l[0] > 0.0) ? exp2(sh_m[0] - mx) : 0.0; denom += sh_l[0] * gw0;
+    float gw1 = (sh_l[1] > 0.0) ? exp2(sh_m[1] - mx) : 0.0; denom += sh_l[1] * gw1;
+    float gw2 = (sh_l[2] > 0.0) ? exp2(sh_m[2] - mx) : 0.0; denom += sh_l[2] * gw2;
+    float gw3 = (sh_l[3] > 0.0) ? exp2(sh_m[3] - mx) : 0.0; denom += sh_l[3] * gw3;
+    float gw4 = (sh_l[4] > 0.0) ? exp2(sh_m[4] - mx) : 0.0; denom += sh_l[4] * gw4;
+    float gw5 = (sh_l[5] > 0.0) ? exp2(sh_m[5] - mx) : 0.0; denom += sh_l[5] * gw5;
+    float gw6 = (sh_l[6] > 0.0) ? exp2(sh_m[6] - mx) : 0.0; denom += sh_l[6] * gw6;
+    float gw7 = (sh_l[7] > 0.0) ? exp2(sh_m[7] - mx) : 0.0; denom += sh_l[7] * gw7;
 
     float acc = sh_o[0][t] * gw0 + sh_o[1][t] * gw1 + sh_o[2][t] * gw2 + sh_o[3][t] * gw3
               + sh_o[4][t] * gw4 + sh_o[5][t] * gw5 + sh_o[6][t] * gw6 + sh_o[7][t] * gw7;

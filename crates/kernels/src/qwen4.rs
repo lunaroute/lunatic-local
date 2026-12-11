@@ -12,11 +12,122 @@ pub const QWEN4_MM_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q
 pub const QWEN4_MOE_MM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_moe_mm.spv"));
 pub const QWEN4_MOE_MM_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_moe_mm_wmma.spv"));
 pub const QWEN4_GDN_CHUNK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn_chunk.spv"));
+pub const QWEN4_GDN_CHUNK_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn_chunk_wmma.spv"));
 pub const QWEN4_QSA_FA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa.spv"));
+pub const QWEN4_QSA_FA_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma.spv"));
 pub const QWEN4_QSA_FA_SPARSE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_sparse.spv"));
 pub const QWEN4_QSA_DEC_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_dec_xmx.spv"));
 pub const QWEN4_QSA_IDX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_idx.spv"));
 pub const QWEN4_PF_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_pf_ops.spv"));
+pub const Q6KP_SCREEN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q6kp_screen.spv"));
+
+pub const Q6KP_OP_REPACK: u32 = 0;
+pub const Q6KP_OP_XMETA: u32 = 1;
+pub const Q6KP_OP_SCREEN: u32 = 2;
+pub const Q6KP_OP_SEED: u32 = 3;
+pub const Q6KP_OP_RESCORE: u32 = 4;
+pub const Q6KP_OP_FINALIZE: u32 = 5;
+pub const Q6KP_OP_FULL_LOGITS: u32 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ6kp {
+    pub n_rows: u32,
+    pub k: u32,
+    pub lo2_off_u32: u32,
+    pub pad: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Repack canonical Q6_K sidecar codes `[n_rows * n_blk * 192]` into planar Q6KP (`hi4` + `lo2`)
+/// directly on CPU in parallel (~20 ms for 417 MB -> ZERO extra transient GPU VRAM during load!).
+pub fn repack_q6k_to_q6kp_cpu(src: &[u8], n_rows: usize, k: usize) -> (Vec<u8>, u32) {
+    let nb = k / 256;
+    let src_u32: &[u32] = bytemuck::cast_slice(src);
+    let mut dst_u32 = vec![0u32; n_rows * nb * 48];
+    let hi_u32_len = n_rows * nb * 32;
+    let (hi_all, lo_all) = dst_u32.split_at_mut(hi_u32_len);
+
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let src_row_w = nb * 48;
+    let hi_row_w = nb * 32;
+    let lo_row_w = nb * 16;
+
+    std::thread::scope(|s| {
+        let mut hi_rest = hi_all;
+        let mut lo_rest = lo_all;
+        for tid in 0..n_threads {
+            let r0 = tid * chunk_rows;
+            if r0 >= n_rows { break; }
+            let cnt = chunk_rows.min(n_rows - r0);
+            let (hi_c, hi_t) = hi_rest.split_at_mut(cnt * hi_row_w);
+            let (lo_c, lo_t) = lo_rest.split_at_mut(cnt * lo_row_w);
+            hi_rest = hi_t;
+            lo_rest = lo_t;
+            let src_c = &src_u32[r0 * src_row_w..(r0 + cnt) * src_row_w];
+            s.spawn(move || {
+                for r in 0..cnt {
+                    let sr = &src_c[r * src_row_w..(r + 1) * src_row_w];
+                    let hr = &mut hi_c[r * hi_row_w..(r + 1) * hi_row_w];
+                    let lr = &mut lo_c[r * lo_row_w..(r + 1) * lo_row_w];
+                    for b in 0..nb {
+                        let bc = b * 48;
+                        for sub in 0..16usize {
+                            let half128 = sub >> 3;
+                            let q_grp = (sub >> 1) & 3;
+                            let hi16 = sub & 1;
+                            let ql_o = bc + half128 * 16 + (q_grp & 1) * 8 + hi16 * 4;
+                            let qh_o = bc + 32 + half128 * 8 + hi16 * 4;
+                            let nib_sh = (q_grp >> 1) * 4;
+                            let qh_sh = q_grp * 2;
+                            let u0 = ((sr[ql_o] >> nib_sh) & 0x0F0F_0F0F) | (((sr[qh_o] >> qh_sh) & 0x0303_0303) << 4);
+                            let u1 = ((sr[ql_o + 1] >> nib_sh) & 0x0F0F_0F0F) | (((sr[qh_o + 1] >> qh_sh) & 0x0303_0303) << 4);
+                            let u2 = ((sr[ql_o + 2] >> nib_sh) & 0x0F0F_0F0F) | (((sr[qh_o + 2] >> qh_sh) & 0x0303_0303) << 4);
+                            let u3 = ((sr[ql_o + 3] >> nib_sh) & 0x0F0F_0F0F) | (((sr[qh_o + 3] >> qh_sh) & 0x0303_0303) << 4);
+                            let h0 = (u0 >> 2) & 0x0F0F_0F0F;
+                            let h1 = (u1 >> 2) & 0x0F0F_0F0F;
+                            let h2 = (u2 >> 2) & 0x0F0F_0F0F;
+                            let h3 = (u3 >> 2) & 0x0F0F_0F0F;
+                            hr[b * 32 + sub * 2] = h0 | (h2 << 4);
+                            hr[b * 32 + sub * 2 + 1] = h1 | (h3 << 4);
+                            lr[b * 16 + sub] = (u0 & 0x0303_0303)
+                                | ((u1 & 0x0303_0303) << 2)
+                                | ((u2 & 0x0303_0303) << 4)
+                                | ((u3 & 0x0303_0303) << 6);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut dst_bytes = vec![0u8; dst_u32.len() * 4];
+    dst_bytes.copy_from_slice(bytemuck::cast_slice(&dst_u32));
+    (dst_bytes, hi_u32_len as u32)
+}
+
+pub fn pipe_q6kp_op(
+    gpu: &Gpu,
+    spec_op: u32,
+    batch_m: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(
+        Q6KP_SCREEN_SPV,
+        &[b0, b1, b2, b3, b4, b5, b6, b7],
+        16,
+        128,
+        &[(0, spec_op), (1, batch_m)],
+        Some(32),
+    )
+}
 
 // qwen4_pf_ops.comp op codes
 pub const PF_OP_HC_NORM_F16: u32 = 0;
@@ -62,13 +173,24 @@ pub fn pipe_q4_pf_op8(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(
-        QWEN4_PF_OPS_SPV,
-        &[b0, b1, b2, b3, b4, b5, b6, b7],
-        32,
-        256,
-        &[(0, spec_op)],
-    )
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            QWEN4_PF_OPS_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6, b7],
+            32,
+            256,
+            &[(0, spec_op)],
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            QWEN4_PF_OPS_SPV,
+            &[b0, b1, b2, b3, b4, b5, b6, b7],
+            32,
+            256,
+            &[(0, spec_op)],
+        )
+    }
 }
 
 #[repr(C)]
@@ -97,13 +219,14 @@ pub fn pipe_q4_qsa_fa_opt(
     smask: &Buf,
     tmask: &Buf,
 ) -> Result<Pipe> {
+    let use_w32 = gpu.coopmat.f16_m == 16;
     gpu.new_pipe_sg(
-        QWEN4_QSA_FA_SPV,
+        if use_w32 { QWEN4_QSA_FA_WMMA_SPV } else { QWEN4_QSA_FA_SPV },
         &[q_buf, gate, kv_cache, out_f16, frame, smask, tmask],
         32,
         256,
         &[(0, kv_q8 as u32), (1, sparse as u32)],
-        16,
+        if use_w32 { 32 } else { 16 },
     )
 }
 
@@ -251,7 +374,15 @@ pub fn pipe_q4_gdn_chunk_opt(
     out: &Buf,
     frame: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe_sg(QWEN4_GDN_CHUNK_SPV, &[qkv, gb, state, out, frame], 24, 256, &[(0, qkv_f16 as u32)], 16)
+    let use_w32 = gpu.coopmat.f16_m == 16;
+    gpu.new_pipe_sg(
+        if use_w32 { QWEN4_GDN_CHUNK_WMMA_SPV } else { QWEN4_GDN_CHUNK_SPV },
+        &[qkv, gb, state, out, frame],
+        24,
+        256,
+        &[(0, qkv_f16 as u32)],
+        if use_w32 { 32 } else { 16 },
+    )
 }
 
 pub const Q4_MOE_IQ4XS: u32 = 0;
@@ -262,6 +393,128 @@ pub const Q4_MOE_Q6K: u32 = 4;
 pub const Q4_MOE_Q8: u32 = 5;
 pub const Q4_MOE_IQ3S: u32 = 6;
 pub const Q4_MOE_Q3K: u32 = 7;
+pub const Q4_MOE_Q2K: u32 = 8;
+pub const Q4_MOE_IQ3XXS: u32 = 9;
+pub const Q4_MOE_IQ2S: u32 = 10;
+pub const Q4_MOE_IQ2XS: u32 = 11;
+pub const Q4_MOE_IQ2XXS: u32 = 12;
+pub const Q4_MOE_IQ1S: u32 = 13;
+pub const Q4_MOE_IQ1M: u32 = 14;
+pub const Q4_MOE_Q4_0: u32 = 15;
+pub const Q4_MOE_Q4_1: u32 = 16;
+pub const Q4_MOE_Q5_0: u32 = 17;
+pub const Q4_MOE_Q5_1: u32 = 18;
+pub const Q4_MOE_IQ4NL: u32 = 19;
+pub const Q4_MOE_BF16: u32 = 20;
+pub const Q4_MOE_F16: u32 = 21;
+pub const Q4_MOE_F32: u32 = 22;
+
+/// Single source of truth mapping any of the 23 `Canonical` GGUF formats to `qwen4_mm` (`FMT = 0..22`)
+/// across BOTH Vulkan CoopMat (`qwen4_mm.comp`) and Metal 4 (`qwen4_mm.metal`).
+pub fn canonical_mm_fmt(c: quant::Canonical) -> u32 {
+    use quant::Canonical::*;
+    match c {
+        Q8 => Q4_MM_Q8,
+        Q4K => Q4_MM_Q4K,
+        Q5K => Q4_MM_Q5K,
+        Q6K => Q4_MM_Q6K,
+        Bf16 => Q4_MM_BF16,
+        F32 => Q4_MM_F32,
+        F16 => Q4_MM_F16,
+        Nvfp4 => Q4_MM_NVFP4,
+        Iq4Xs => Q4_MM_IQ4XS,
+        Iq2S => Q4_MM_IQ2S,
+        Iq3Xxs => Q4_MM_IQ3XXS,
+        Iq3S => Q4_MM_IQ3S,
+        Q2K => Q4_MM_Q2K,
+        Q3K => Q4_MM_Q3K,
+        Iq2Xs => Q4_MM_IQ2XS,
+        Iq2Xxs => Q4_MM_IQ2XXS,
+        Iq1S => Q4_MM_IQ1S,
+        Iq1M => Q4_MM_IQ1M,
+        Q4_0 => Q4_MM_Q4_0,
+        Q4_1 => Q4_MM_Q4_1,
+        Q5_0 => Q4_MM_Q5_0,
+        Q5_1 => Q4_MM_Q5_1,
+        Iq4Nl => Q4_MM_IQ4NL,
+    }
+}
+
+/// Single source of truth mapping any of the 23 `Canonical` GGUF formats to `qwen4_moe_mm` (`FMT = 0..22`)
+/// across BOTH Vulkan CoopMat (`qwen4_moe_mm.comp`) and Metal 4 (`qwen4_moe_mm.metal`).
+pub fn canonical_moe_fmt(c: quant::Canonical) -> u32 {
+    use quant::Canonical::*;
+    match c {
+        Iq4Xs => Q4_MOE_IQ4XS,
+        Q4K => Q4_MOE_Q4K,
+        Q5K => Q4_MOE_Q5K,
+        Nvfp4 => Q4_MOE_NVFP4,
+        Q6K => Q4_MOE_Q6K,
+        Q8 => Q4_MOE_Q8,
+        Iq3S => Q4_MOE_IQ3S,
+        Q3K => Q4_MOE_Q3K,
+        Q2K => Q4_MOE_Q2K,
+        Iq3Xxs => Q4_MOE_IQ3XXS,
+        Iq2S => Q4_MOE_IQ2S,
+        Iq2Xs => Q4_MOE_IQ2XS,
+        Iq2Xxs => Q4_MOE_IQ2XXS,
+        Iq1S => Q4_MOE_IQ1S,
+        Iq1M => Q4_MOE_IQ1M,
+        Q4_0 => Q4_MOE_Q4_0,
+        Q4_1 => Q4_MOE_Q4_1,
+        Q5_0 => Q4_MOE_Q5_0,
+        Q5_1 => Q4_MOE_Q5_1,
+        Iq4Nl => Q4_MOE_IQ4NL,
+        Bf16 => Q4_MOE_BF16,
+        F16 => Q4_MOE_F16,
+        F32 => Q4_MOE_F32,
+    }
+}
+
+/// Single source of truth mapping 21 `Canonical` formats (`all except F32 & NVFP4`) to `gemv_id_misc` (`FMT = 0..20`)
+/// across BOTH Vulkan (`gemv_id_misc.comp`) and Metal 4 (`gemv_id_misc.metal`).
+pub fn canonical_misc_fmt(c: quant::Canonical) -> Option<u32> {
+    use crate::inkling::*;
+    use quant::Canonical::*;
+    Some(match c {
+        Q5_0 => MISC_Q5_0,
+        Iq4Nl => MISC_IQ4_NL,
+        Iq4Xs => MISC_IQ4_XS,
+        Q4K => MISC_Q4_K,
+        Q5K => MISC_Q5_K,
+        Q8 => MISC_Q8_0,
+        Q6K => MISC_Q6_K,
+        Q2K => MISC_Q2_K,
+        Iq3S => MISC_IQ3_S,
+        Q3K => MISC_Q3_K,
+        Q4_0 => MISC_Q4_0,
+        Q4_1 => MISC_Q4_1,
+        Q5_1 => MISC_Q5_1,
+        Iq3Xxs => MISC_IQ3_XXS,
+        Iq2S => MISC_IQ2_S,
+        Iq2Xs => MISC_IQ2_XS,
+        Iq2Xxs => MISC_IQ2_XXS,
+        Iq1S => MISC_IQ1_S,
+        Iq1M => MISC_IQ1_M,
+        Bf16 => MISC_BF16,
+        F16 => MISC_F16,
+        F32 | Nvfp4 => return None,
+    })
+}
+
+/// Returns `true` if `c` requires the IQ grid lookup table (`kernels::tables_u32()`).
+pub fn canonical_needs_iq_tab(c: quant::Canonical) -> bool {
+    matches!(
+        c,
+        quant::Canonical::Iq1S
+            | quant::Canonical::Iq1M
+            | quant::Canonical::Iq2Xxs
+            | quant::Canonical::Iq2Xs
+            | quant::Canonical::Iq2S
+            | quant::Canonical::Iq3Xxs
+            | quant::Canonical::Iq3S
+    )
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -350,6 +603,17 @@ pub const Q4_MM_IQ4XS: u32 = 8;
 pub const Q4_MM_IQ2S: u32 = 9;
 pub const Q4_MM_IQ3XXS: u32 = 10;
 pub const Q4_MM_IQ3S: u32 = 11;
+pub const Q4_MM_Q2K: u32 = 12;
+pub const Q4_MM_Q3K: u32 = 13;
+pub const Q4_MM_IQ2XS: u32 = 14;
+pub const Q4_MM_IQ2XXS: u32 = 15;
+pub const Q4_MM_IQ1S: u32 = 16;
+pub const Q4_MM_IQ1M: u32 = 17;
+pub const Q4_MM_Q4_0: u32 = 18;
+pub const Q4_MM_Q4_1: u32 = 19;
+pub const Q4_MM_Q5_0: u32 = 20;
+pub const Q4_MM_Q5_1: u32 = 21;
+pub const Q4_MM_IQ4NL: u32 = 22;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -467,6 +731,14 @@ pub const Q4_OP_GEMV_BF16: u32 = 13;
 pub const Q4_OP_MTP_PREP_Q: u32 = 14;
 pub const Q4_OP_HC_COMBINE_NORM_Q: u32 = 15;
 pub const Q4_OP_RMS_NORM_Q: u32 = 16;
+pub const Q4_OP_DF2_CONV: u32 = 17;
+pub const Q4_OP_DF2_KV_COMMIT: u32 = 18;
+pub const Q4_OP_DF2_ATTN_PREP: u32 = 19;
+pub const Q4_OP_DF2_ATTN_RING: u32 = 20;
+pub const Q4_OP_DF2_TOPK16: u32 = 21;
+pub const Q4_OP_PACK_TAP_F16: u32 = 22;
+pub const Q4_OP_DF2_SWIGLU_F16: u32 = 23;
+pub const Q4_OP_DF2_INIT_BLOCK: u32 = 24;
 
 // qwen4_qsa.comp op codes
 pub const QSA_OP_PREP: u32 = 0;

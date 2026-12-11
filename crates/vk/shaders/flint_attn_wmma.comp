@@ -45,6 +45,7 @@ layout(push_constant) uniform PC {
 const uint HD  = 128u;
 const uint HD2 = 64u;
 const uint SD  = 66u;  // 64 f16vec2 + 2 pad (264 B, zero bank conflicts!)
+const float LOG2E = 1.4426950408889634;
 
 // OP 0: sh_k[16*SD] + sh_v[16*SD] = 8.45 KiB (shared across all 8 Q heads!)
 // OP 2: sh_k[32*SD] + sh_v[32*SD] + sh_s[4][512] + sh_p[4][256 f16vec2] = 27.1 KiB (2+ WGs/CU!)
@@ -102,7 +103,7 @@ void main() {
         uint h = gl_WorkGroupID.x;
         uint b = gl_WorkGroupID.y;
         uint sk = pc.split_k;
-        float sink = b0f.f[h];
+        float sink = b0f.f[h] * LOG2E;
         float m_tot = sink;
         float ms[16];
         float ls[16];
@@ -113,11 +114,11 @@ void main() {
             ls[s] = b2f.f[ml_off + 1u];
             if (ls[s] > 0.0) { m_tot = max(m_tot, ms[s]); }
         }
-        float l_tot = exp(sink - m_tot);
+        float l_tot = exp2(sink - m_tot);
         float o_tot = 0.0;
         for (uint s = 0u; s < sk; ++s) {
             if (ls[s] > 0.0) {
-                float w = exp(ms[s] - m_tot);
+                float w = exp2(ms[s] - m_tot);
                 l_tot += ls[s] * w;
                 o_tot += b1f.f[(b_part_base + s * pc.n_head + h) * HD + tid] * w;
             }
@@ -190,9 +191,9 @@ void main() {
             return;
         }
 
-        // Load Q[b, qh, lane*4..+3] into registers (scaled by pc.scale)
+        // Load Q[b, qh, lane*4..+3] into registers (pre-scaled by pc.scale * LOG2E for native exp2!)
         uint qb = (b * pc.n_head + qh) * HD + lane * 4u;
-        vec4 qr = vec4(b0f.f[qb], b0f.f[qb + 1u], b0f.f[qb + 2u], b0f.f[qb + 3u]) * pc.scale;
+        vec4 qr = vec4(b0f.f[qb], b0f.f[qb + 1u], b0f.f[qb + 2u], b0f.f[qb + 3u]) * (pc.scale * LOG2E);
         vec4 o_acc = vec4(0.0);
         float m_i = -3.4e38;
         float l_i = 0.0;
@@ -218,13 +219,14 @@ void main() {
                 vec2 k23 = vec2(sh_k[off + 1u]);
                 float dot_k = subgroupAdd(qr.x * k01.x + qr.y * k01.y + qr.z * k23.x + qr.w * k23.y);
                 float m_new = max(m_i, dot_k);
-                float alpha = (m_i > -1e30) ? exp(m_i - m_new) : 0.0;
-                float w = exp(dot_k - m_new);
+                float alpha = (m_i > -1e30) ? exp2(m_i - m_new) : 0.0;
+                float w = exp2(dot_k - m_new);
                 l_i = l_i * alpha + w;
                 m_i = m_new;
                 vec2 v01 = vec2(sh_v[off]);
                 vec2 v23 = vec2(sh_v[off + 1u]);
-                o_acc = o_acc * alpha + vec4(v01, v23) * w;
+                if (alpha != 1.0) { o_acc *= alpha; }
+                o_acc += vec4(v01, v23) * w;
             }
             barrier();
         }
@@ -258,13 +260,14 @@ void main() {
     bool sg_active = (q_sg < n_tok);
     uint r_lim = sg_active ? min(16u, n_tok - q_sg) : 0u;
 
-    // Load Q[q_sg..q_sg+15, 128] into sh_k[sg*16..+15] temporarily -> load into q_mat[8] registers!
+    // Load Q[q_sg..q_sg+15, 128] pre-scaled by `pc.scale * LOG2E` for single-instruction `exp2` softmax!
+    float q_scale_l2 = pc.scale * LOG2E;
     for (uint r = 0u; r < 16u; ++r) {
         uint row = sg * 16u + r;
         if (r < r_lim) {
             uint qb = ((q_sg + r) * pc.n_head + h) * HD + lane * 4u;
-            vec2 q01 = vec2(b0f.f[qb],      b0f.f[qb + 1u]) * pc.scale;
-            vec2 q23 = vec2(b0f.f[qb + 2u], b0f.f[qb + 3u]) * pc.scale;
+            vec2 q01 = vec2(b0f.f[qb],      b0f.f[qb + 1u]) * q_scale_l2;
+            vec2 q23 = vec2(b0f.f[qb + 2u], b0f.f[qb + 3u]) * q_scale_l2;
             // Reuse sh_k (first 32 rows) and sh_v (second 32 rows) as temporary Q staging!
             if (row < 32u) {
                 sh_k[row * SD + lane * 2u]      = f16vec2(q01);
@@ -304,12 +307,12 @@ void main() {
         o_mat[d] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     }
 
-    float sink_val = b2f.f[h];
+    float sink_val = b2f.f[h] * LOG2E;
     float m_row[16];
     float l_row[16];
     for (uint r = 0u; r < 16u; ++r) {
         m_row[r] = sink_val;
-        l_row[r] = 1.0; // exp(sink_val - sink_val) = 1.0!
+        l_row[r] = 1.0; // exp2(sink_val - sink_val) = 1.0!
     }
 
     uint q_wg_end = min(q_wg + 64u, n_tok);
@@ -367,21 +370,42 @@ void main() {
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
             uint kp = k0 + lane;
+            uint last_q_pos = pos0 + q_sg + r_lim - 1u;
+            uint sg_k_lo_last = (pc.n_swa > 0u && last_q_pos + 1u > pc.n_swa) ? (last_q_pos + 1u - pc.n_swa) : 0u;
+            bool is_interior = (k_len == 32u) && (k0 + 31u <= pos0 + q_sg) && (pc.n_swa == 0u || k0 >= sg_k_lo_last);
+            bool any_rescale = false;
             for (uint r = 0u; r < 16u; ++r) {
                 float p_val = 0.0;
                 float alpha = 1.0;
                 if (r < r_lim) {
-                    uint q_pos = pos0 + q_sg + r;
-                    uint q_lo = (pc.n_swa > 0u && q_pos + 1u > pc.n_swa) ? (q_pos + 1u - pc.n_swa) : 0u;
-                    bool valid = (lane < k_len) && (kp >= q_lo) && (kp <= q_pos);
-                    float sc = valid ? sh_s[sg][r * 32u + lane] : -3.4e38;
-                    float row_max = subgroupMax(sc);
-                    float m_new = max(m_row[r], row_max);
-                    alpha = exp(m_row[r] - m_new);
-                    p_val = valid ? exp(sc - m_new) : 0.0;
-                    float row_sum = subgroupAdd(p_val);
-                    l_row[r] = l_row[r] * alpha + row_sum;
-                    m_row[r] = m_new;
+                    if (is_interior) {
+                        float sc = sh_s[sg][r * 32u + lane];
+                        float row_max = subgroupMax(sc);
+                        float m_new = max(m_row[r], row_max);
+                        if (m_new > m_row[r]) {
+                            alpha = exp2(m_row[r] - m_new);
+                            any_rescale = true;
+                        }
+                        p_val = exp2(sc - m_new);
+                        float row_sum = subgroupAdd(p_val);
+                        l_row[r] = l_row[r] * alpha + row_sum;
+                        m_row[r] = m_new;
+                    } else {
+                        uint q_pos = pos0 + q_sg + r;
+                        uint q_lo = (pc.n_swa > 0u && q_pos + 1u > pc.n_swa) ? (q_pos + 1u - pc.n_swa) : 0u;
+                        bool valid = (lane < k_len) && (kp >= q_lo) && (kp <= q_pos);
+                        float sc = valid ? sh_s[sg][r * 32u + lane] : -3.4e38;
+                        float row_max = subgroupMax(sc);
+                        float m_new = max(m_row[r], row_max);
+                        if (m_new > m_row[r]) {
+                            alpha = exp2(m_row[r] - m_new);
+                            any_rescale = true;
+                        }
+                        p_val = valid ? exp2(sc - m_new) : 0.0;
+                        float row_sum = subgroupAdd(p_val);
+                        l_row[r] = l_row[r] * alpha + row_sum;
+                        m_row[r] = m_new;
+                    }
                 }
                 if (lane == 0u) { sh_alpha[sg][r] = alpha; }
                 float p1 = subgroupShuffleXor(p_val, 1u);
@@ -391,10 +415,12 @@ void main() {
             }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-            for (uint e = 0u; e < 8u; ++e) {
-                float a = sh_alpha[sg][row_half + 2u * e];
-                o_mat[0][e] *= a; o_mat[1][e] *= a; o_mat[2][e] *= a; o_mat[3][e] *= a;
-                o_mat[4][e] *= a; o_mat[5][e] *= a; o_mat[6][e] *= a; o_mat[7][e] *= a;
+            if (any_rescale) {
+                for (uint e = 0u; e < 8u; ++e) {
+                    float a = sh_alpha[sg][row_half + 2u * e];
+                    o_mat[0][e] *= a; o_mat[1][e] *= a; o_mat[2][e] *= a; o_mat[3][e] *= a;
+                    o_mat[4][e] *= a; o_mat[5][e] *= a; o_mat[6][e] *= a; o_mat[7][e] *= a;
+                }
             }
 
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p0;

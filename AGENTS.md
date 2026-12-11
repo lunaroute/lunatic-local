@@ -15,11 +15,12 @@ A `lunatic-local` release archive contains:
 | `perf_inkling` | Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness. |
 | `AGENTS.md` | This agent operational guide and exact HTTP/CLI schema reference. |
 | `README.md` | Architecture overview and hardware benchmark tables. |
+| `LICENSE` / `NOTICE` | Apache License 2.0 & attribution notice (`Copyright 2026 LunaRoute, Inc.`). |
 
 ### Supported Backends & Model Architectures (Auto-Detected)
-- **macOS (`aarch64-apple-darwin`, `macOS 15.0+`):** Zero external dependencies (links only Apple system frameworks). Uses native **Metal 4** (`MTL4CommandQueue` + `MTL4ArgumentTable` + `MTLResidencySet`) on macOS 26+ and **Metal 3 + `MTLResidencySet`** on macOS 15.
+- **macOS (`aarch64-apple-darwin`, `macOS 15.0+`, Apple Silicon M1, M2, M3, M4 & M5+):** Zero external dependencies (links only Apple system frameworks). Uses native **Metal 4** (`MTL4CommandQueue` + `MTL4ArgumentTable` + `MTLResidencySet`) on macOS 26+ and **Metal 3 + `MTLResidencySet`** on macOS 15 across `MTLGPUFamilyApple7..Apple10` (with portable bitwise `BF16` for M1/M2 and opt-in `LUNATIC_ENABLE_NAX=1` Metal 4 `matmul2d` cooperative-tensor dispatch for M5+).
 - **Linux (`x86_64-unknown-linux-gnu`, `glibc >= 2.35`):** Dynamically `dlopen`s **NVIDIA CUDA** (`sm_120a` Blackwell & `sm_86` Ampere, `TP=1` or PCIe `TP=2`, zero `cuBLAS`/`NCCL`) or **Vulkan 1.3** (Intel Xe2/Xe3 XMX, AMD RDNA 3/3.5 WMMA).
-- **Model Families:** `qwen35` (Qwen 3.5 / 3.8 dense), `qwen35moe` (Qwen 3.5 / 3.6 MoE), `qwen4` / `qwen4exp`, `inkling2_loop` (Thinking Machines Inkling-2-Mini GGUF or native HF safetensors directory on CUDA), and `flint` (RecursiveSI Flint v1.1).
+- **Model Families & Quantizations:** `qwen35` (Qwen 3.5 / 3.8 dense, auto-discovering sibling `*dflash*.gguf`), `qwen35moe` (Qwen 3.5 / 3.6 MoE), `qwen4` / `qwen4exp` (single-file or `-00001-of-0000N.gguf` multi-shard, auto-discovering sibling or `MTP/dflash-*.gguf` block-8 **DFlash 2** drafters and `mtp-*.gguf` heads, plus `BurstEdit` / OpenAI `"prediction"` and `T > 0` speculative rejection sampling), `inkling2_loop` (Thinking Machines Inkling-2-Mini GGUF or native HF safetensors directory on CUDA), and `flint` (RecursiveSI Flint v1.1) across all 23 canonical `.qsc` formats (`BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`).
 - **Multimodal Vision (`mmproj`):** Automatically discovers a sibling `mmproj*.gguf` in the same directory as `<model.gguf>` (or pass `--mmproj <path>` / `--no-mmproj`), enabling image inputs across `/v1/chat/completions`, `/v1/messages`, `/v1/systemone`, and `/v1/decisions`.
 
 ### The `.qsc` Sidecar Cache Invariant
@@ -115,8 +116,10 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 - **Streaming SSE:** Set `"stream": true` (and optional `"stream_options": {"include_usage": true}`).
-- **Sampling controls:** `"temperature"`, `"top_p"`, `"top_k"`, `"min_p"`, `"seed"`, `"stop"` (string or array of strings).
-- **Multimodal images (when `"vision": true`):** Pass OpenAI content blocks with inline base64 data URLs (`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`).
+- **Prefix cache telemetry:** Responses include `"usage": { ..., "prompt_tokens_details": {"cached_tokens": N} }`. Keep conversation history append-only across agent turns to maximize `cached_tokens` hits (including prior assistant replies).
+- **Predicted Outputs (`BurstEdit` for code/file edits):** Pass `"prediction": {"type": "content", "content": "<original file text>"}` when asking the model to edit an existing file; `lunatic-local` indexes both raw and JSON-escaped/diff shadow views with a warm forward cursor for `105–115+ tok/s` lossless speculative bursts (even with `--no-draft`).
+- **Sampling controls (`T >= 0` speculative):** `"temperature"`, `"top_p"`, `"top_k"` (exact Leviathan/Chen speculative rejection sampling keeps `DFlash` and `ShadowBurst` active at `temperature > 0`), `"min_p"`, `"seed"`, `"stop"`.
+- **Multimodal images (when `"vision": true`):** Pass OpenAI content blocks with inline base64 data URLs (`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`). On macOS UMA, sibling `mmproj` encoders register lazily (`0 MB` wired memory until the first image request arrives).
 
 ---
 

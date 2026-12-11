@@ -1726,14 +1726,18 @@ LF_DEV void qsc_moe_w13_act_dp4a_impl(const QscMoeArgs& a) {
     int inter_base = (int)blockIdx.y * 32;
     float exp_sc = a.w13_exp_scale ? __ldg(a.w13_exp_scale + is_up * a.n_experts + exp_id) : 1.f;
 
+    bool sep_w3 = (FMT < 0) && (a.w3_codes != nullptr);
+    int eff_fmt = (FMT >= 0) ? FMT : ((sep_w3 && is_up) ? a.w3_fmt : a.w13_fmt);
     int be, cpb, ppb;
-    qsc_fmt_geom((FMT >= 0) ? FMT : a.w13_fmt, be, cpb, ppb);
+    qsc_fmt_geom(eff_fmt, be, cpb, ppb);
     int n_blocks = a.hidden / be;
     int64_t rc_stride = (int64_t)n_blocks * cpb;
     int64_t rp_stride = (int64_t)n_blocks * ppb;
-    int64_t exp_rows = 2LL * a.inter;
-    const uint8_t* exp_c = a.w13_codes + (int64_t)exp_id * exp_rows * rc_stride;
-    const uint8_t* exp_p = (ppb > 0) ? (a.w13_params + (int64_t)exp_id * exp_rows * rp_stride) : nullptr;
+    int64_t exp_rows = sep_w3 ? (int64_t)a.inter : (2LL * a.inter);
+    const uint8_t* base_c = (sep_w3 && is_up) ? a.w3_codes : a.w13_codes;
+    const uint8_t* base_p = (sep_w3 && is_up) ? a.w3_params : a.w13_params;
+    const uint8_t* exp_c = base_c + (int64_t)exp_id * exp_rows * rc_stride;
+    const uint8_t* exp_p = (ppb > 0) ? (base_p + (int64_t)exp_id * exp_rows * rp_stride) : nullptr;
 
     int n_sub16 = a.hidden / 16;
     int n_b32 = a.hidden / 32;
@@ -1753,14 +1757,14 @@ LF_DEV void qsc_moe_w13_act_dp4a_impl(const QscMoeArgs& a) {
             int loc_ch = step * 4 + w4;
             int ch = inter_base + loc_ch;
             if (ch < a.inter) {
-                int r_in_exp = is_up * a.inter + ch;
+                int r_in_exp = sep_w3 ? ch : (is_up * a.inter + ch);
                 const uint8_t* rc = exp_c + (int64_t)r_in_exp * rc_stride;
                 const uint8_t* rp = exp_p ? (exp_p + (int64_t)r_in_exp * rp_stride) : nullptr;
                 float acc[MAX_P];
 #pragma unroll
                 for (int p = 0; p < MAX_P; ++p) acc[p] = 0.f;
                 for (int b32 = lane; b32 < n_b32; b32 += 32) {
-                    qsc_accum_b32_spec<FMT, MAX_P>(a.w13_fmt, rc, rp, b32, exp_sc, xq4_all, a.x_ds, k4, n_sub16, s_toks, n_p, acc);
+                    qsc_accum_b32_spec<FMT, MAX_P>(eff_fmt, rc, rp, b32, exp_sc, xq4_all, a.x_ds, k4, n_sub16, s_toks, n_p, acc);
                 }
                 for (int p = 0; p < n_p; ++p) {
                     float val = lf_warp_sum(acc[p]);

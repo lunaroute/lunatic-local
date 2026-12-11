@@ -454,22 +454,27 @@ kernel void main0(
                     float w0 = W[c * 4u + 0u], w1 = W[c * 4u + 1u], w2 = W[c * 4u + 2u], w3 = W[c * 4u + 3u];
                     device half* O_h = reinterpret_cast<device half*>(O);
                     device const half* A_h = reinterpret_cast<device const half*>(A);
-                    bool qkv_f16 = (pc.a1 == 2u);
+                    bool qkv_f16    = (pc.a1 >= 2u);
+                    bool state_only = (pc.a1 == 3u);
                     for (uint tok = 0u; tok < l_main; ++tok) {
                         float x = qkv_f16 ? float(A_h[tok * cd + c]) : A[tok * cd + c];
-                        float acc = fma(w3, x, fma(w2, t2, fma(w1, t1, w0 * t0)));
-                        O_h[tok * cd + c] = half(silu_f(acc));
+                        if (!state_only) {
+                            float acc = fma(w3, x, fma(w2, t2, fma(w1, t1, w0 * t0)));
+                            O_h[tok * cd + c] = half(silu_f(acc));
+                        }
                         t0 = t1; t1 = t2; t2 = x;
                         if (tok == parent_b) { b0 = t0; b1 = t1; b2 = t2; }
                     }
                     B[sb + c]           = t0;
                     B[sb + cd + c]      = t1;
                     B[sb + 2u * cd + c] = t2;
-                    for (uint tok = l_main; tok < n_tok; ++tok) {
-                        float x = qkv_f16 ? float(A_h[tok * cd + c]) : A[tok * cd + c];
-                        float acc = fma(w3, x, fma(w2, b2, fma(w1, b1, w0 * b0)));
-                        O_h[tok * cd + c] = half(silu_f(acc));
-                        b0 = b1; b1 = b2; b2 = x;
+                    if (!state_only) {
+                        for (uint tok = l_main; tok < n_tok; ++tok) {
+                            float x = qkv_f16 ? float(A_h[tok * cd + c]) : A[tok * cd + c];
+                            float acc = fma(w3, x, fma(w2, b2, fma(w1, b1, w0 * b0)));
+                            O_h[tok * cd + c] = half(silu_f(acc));
+                            b0 = b1; b1 = b2; b2 = x;
+                        }
                     }
                 }
             }

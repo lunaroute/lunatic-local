@@ -12,10 +12,11 @@ Measured live with `ggml-org/Flint-v1.1-GGUF/Flint-v1.1-NVFP4.gguf` (`kv=q8_0`, 
 | Workload | Live Measured (`gfx1150`, 16 CU) | Projected Strix Halo (`gfx1151`, 40 CU, 256 GB/s) | Notes |
 |---|---:|---:|---|
 | **Prefill `pp512` (RDNA 3.5 `16×16×16` WMMA)** | **`985.2 tok/s`** (`519.7 ms`) | **`~2,500–3,000 tok/s`** | `128×256` (`wg=512`) dense + grouped-MoE WMMA + `flint_attn_wmma` FA2 |
-| **Prefill `pp1024` (RDNA 3.5 `16×16×16` WMMA)** | **`1,006.7 tok/s`** (`1,017 ms`) | **`~2,800–3,800+ tok/s`** (`pp2048`: `~4,000–4,500+`) | **+42% faster** than ArifiLabs `llama.cpp` v1.2.2 on Radeon 890M (`708.8 tok/s`) |
+| **Prefill `pp1024` (RDNA 3.5 `16×16×16` WMMA)** | **`1,014.2 tok/s`** (`1,009.7 ms`) | **`~2,800–3,800+ tok/s`** (`pp2048`: `~4,000–4,500+`) | **+43% faster** than ArifiLabs `llama.cpp` v1.2.2 on Radeon 890M (`708.8 tok/s`) |
 | **Plain `c=1` Decode (`pos=512`, `Q8_0` KV)** | **`38.76 tok/s`** (`25.80 ms/tok`) | **`~116–130 tok/s`** | Auto-Wave32 `gemv_nvfp4_id` (branchless `ue4m3_half`, `TWO_ROWS=1` LM head), `one_row` F16 router (`1.07 ms`) |
 | **Multi-Slot `c=16` Batched Decode (`LUNATIC_SLOTS=16`)** | **`86.95 tok/s`** (`184.0 ms/step`) | **`~260–295+ tok/s`** | 100% `slot_parity=true` across all 16 slots in 1 recorded Vulkan command buffer |
-| **4K & 8K Needle-in-a-Haystack** | **PASS (`"AMBER-QUARTZ-94812"`)** | **PASS** | Exact retrieval at both `4K` and `8K` with `Q8_0` KV |
+| **4K & 8K Needle-in-a-Haystack** | **PASS (`"AMBER-QUARTZ-94812"`)** — `550.1 t/s` pf, **`36.92 t/s` dec @ 4K** | **PASS** | `LOG2E`/`exp2` + conditional `O`-rescale skip + interior-tile mask elision (**+26.9% 4K decode**) |
+| **`/v1/decisions` & `/v1/systemone` (3 Qs, shared weights)** | **`1.33 s` / `1.32 s`** (`61–64%` KV prefix hit) | **`~0.5 s`** | Zero extra VRAM; interleaves cleanly with `/v1/chat/completions` |
 | **Kernel Parity Suite (`flint_ops`, `qwen4_mm`, `qwen4_ops`, `vit_ops`)** | **100% PASS** | **PASS** | `flint_attn_wmma` `max_abs=0.00005`, `qwen4_mm` all 7 formats `<=0.00010` (`6.46 TFLOP/s` Q5_K), `vit_fa_xmx` `0.000000` |
 
 ## Quick Start

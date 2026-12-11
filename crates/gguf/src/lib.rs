@@ -19,6 +19,7 @@ pub struct TensorInfo {
     pub ty: Option<GgufType>,
     pub offset: u64,
     pub nbytes: u64,
+    pub shard: usize,
 }
 
 pub struct Gguf {
@@ -28,6 +29,58 @@ pub struct Gguf {
     pub path: PathBuf,
     mmap: memmap2::Mmap,
     data_start: u64,
+    extra_shards: Vec<(memmap2::Mmap, u64)>,
+}
+
+/// Detect `<prefix>-00001-of-<NNNNN>.gguf` split GGUF paths and return all sibling shard paths `2..=N`.
+pub fn sibling_split_shards(path: &Path) -> Vec<PathBuf> {
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let Some(stem) = fname.strip_suffix(".gguf") else {
+        return Vec::new();
+    };
+    let Some((prefix, total_str)) = stem.rsplit_once("-00001-of-") else {
+        return Vec::new();
+    };
+    if total_str.len() != 5 || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Vec::new();
+    }
+    let Ok(total) = total_str.parse::<u32>() else {
+        return Vec::new();
+    };
+    if total < 2 || total > 64 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for idx in 2..=total {
+        let cand = path.with_file_name(format!("{prefix}-{idx:05}-of-{total:05}.gguf"));
+        if cand.exists() {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn madvise_ple_random(mmap: &memmap2::Mmap, data_start: u64, tensors: &[TensorInfo]) {
+    if let Some(ple) = tensors.iter().find(|t| t.name == "per_layer_token_embd.weight") {
+        let byte_off = (data_start + ple.offset) as usize;
+        let byte_end = byte_off.saturating_add(ple.nbytes as usize).min(mmap.len());
+        if byte_off < byte_end {
+            let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page = if ps > 0 { ps as usize } else { 4096 };
+            let aligned_start = byte_off & !(page - 1);
+            let aligned_len = byte_end - aligned_start;
+            unsafe {
+                let _ = libc::madvise(
+                    mmap.as_ptr().add(aligned_start) as *mut libc::c_void,
+                    aligned_len,
+                    libc::MADV_RANDOM,
+                );
+            }
+        }
+    }
 }
 
 pub(crate) struct Reader<'a> {
@@ -99,14 +152,45 @@ impl Gguf {
             let offset = r.u64()?;
             let ty = GgufType::from_u32(ty_raw);
             let nbytes = ty.map(|t| t.nbytes(&dims)).unwrap_or(0);
-            tensors.push(TensorInfo { name, dims, ty_raw, ty, offset, nbytes });
+            tensors.push(TensorInfo { name, dims, ty_raw, ty, offset, nbytes, shard: 0 });
         }
 
         let align = meta.get_u64("general.alignment").unwrap_or(32).max(1);
         let data_start = (r.pos as u64).div_ceil(align) * align;
         let vocab = Vocab::from_meta(&meta)?;
 
-        Ok(Gguf { meta, tensors, vocab, path: path.to_path_buf(), mmap, data_start })
+        // Disable wasteful OS sequential readahead on scattered 256-byte n-gram/PLE embedding rows (`MADV_RANDOM`).
+        #[cfg(unix)]
+        madvise_ple_random(&mmap, data_start, &tensors);
+
+        // Merge any multi-shard split trunk GGUF siblings (`-00002-of-0000N.gguf .. -0000N-of-0000N.gguf`),
+        // skipping `per_layer_token_embd.*` from secondary shards so `.qsc` sidecars stay compact while
+        // `PleTable` reads `per_layer_token_embd.*` directly via `pread` from whichever shard holds it.
+        let mut extra_shards = Vec::new();
+        for sib_path in sibling_split_shards(path) {
+            let (s_meta, s_tensors, s_data_start) = Self::open_header_only(&sib_path)?;
+            let _ = s_meta;
+            let has_non_ple = s_tensors.iter().any(|t| !t.name.starts_with("per_layer_token_embd."));
+            if !has_non_ple {
+                continue;
+            }
+            let sf = std::fs::File::open(&sib_path)
+                .map_err(|e| anyhow!("cannot open shard {}: {e}", sib_path.display()))?;
+            let smmap = unsafe { memmap2::Mmap::map(&sf)? };
+            #[cfg(unix)]
+            madvise_ple_random(&smmap, s_data_start, &s_tensors);
+            let shard_idx = extra_shards.len() + 1;
+            extra_shards.push((smmap, s_data_start));
+            for mut t in s_tensors {
+                if t.name.starts_with("per_layer_token_embd.") {
+                    continue;
+                }
+                t.shard = shard_idx;
+                tensors.push(t);
+            }
+        }
+
+        Ok(Gguf { meta, tensors, vocab, path: path.to_path_buf(), mmap, data_start, extra_shards })
     }
 
     pub fn open_header_only(path: &Path) -> Result<(Meta, Vec<TensorInfo>, u64)> {
@@ -147,7 +231,7 @@ impl Gguf {
                     let offset = r.u64()?;
                     let ty = GgufType::from_u32(ty_raw);
                     let nbytes = ty.map(|t| t.nbytes(&dims)).unwrap_or(0);
-                    tensors.push(TensorInfo { name, dims, ty_raw, ty, offset, nbytes });
+                    tensors.push(TensorInfo { name, dims, ty_raw, ty, offset, nbytes, shard: 0 });
                 }
                 let align = meta.get_u64("general.alignment").unwrap_or(32).max(1);
                 let data_start = (r.pos as u64).div_ceil(align) * align;
@@ -170,6 +254,13 @@ impl Gguf {
                 self.mmap.len(),
                 libc::MADV_DONTNEED,
             );
+            for (smmap, _) in &self.extra_shards {
+                libc::madvise(
+                    smmap.as_ptr() as *mut libc::c_void,
+                    smmap.len(),
+                    libc::MADV_DONTNEED,
+                );
+            }
         }
     }
 
@@ -179,9 +270,15 @@ impl Gguf {
         if t.ty.is_none() {
             bail!("tensor {name} has unsupported type id {}", t.ty_raw);
         }
-        let start = (self.data_start + t.offset) as usize;
+        let (mm, ds) = if t.shard == 0 {
+            (&self.mmap, self.data_start)
+        } else {
+            let (smm, sds) = &self.extra_shards[t.shard - 1];
+            (smm, *sds)
+        };
+        let start = (ds + t.offset) as usize;
         let end = start + t.nbytes as usize;
-        if end > self.mmap.len() { bail!("tensor {name} runs past end of file"); }
-        Ok(&self.mmap[start..end])
+        if end > mm.len() { bail!("tensor {name} runs past end of file"); }
+        Ok(&mm[start..end])
     }
 }

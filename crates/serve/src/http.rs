@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -604,6 +604,78 @@ impl Qwen4Phase {
     }
 }
 
+/// Parse OpenAI Predicted Outputs (`"prediction": "..."` or `{"type": "content", "content": "..." | [...]}`).
+fn parse_prediction_text(v: Option<&Value>) -> Option<String> {
+    let pred = v?.get("prediction")?;
+    if let Some(s) = pred.as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    let content = pred.get("content")?;
+    if let Some(s) = content.as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    if let Some(arr) = content.as_array() {
+        let mut out = String::new();
+        for b in arr {
+            if let Some(t) = b.get("text").and_then(|s| s.as_str()) {
+                out.push_str(t);
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    None
+}
+
+/// Build lazy JSON-escaped and unified-diff shadow tokenizations for code/tool-edit prompts.
+fn build_shadow_views(
+    tok: &tokenizer::Tokenizer,
+    messages: &[(String, String)],
+    pred_text: Option<&str>,
+) -> (Option<Vec<u32>>, Vec<Vec<u32>>) {
+    let pred_tokens = pred_text.and_then(|s| tok.encode(s).ok()).filter(|v| !v.is_empty());
+    let mut shadows: Vec<Vec<u32>> = Vec::new();
+    if let Some(ps) = pred_text {
+        let esc = model::burst_draft::json_escape_shadow(ps);
+        if esc != ps {
+            if let Ok(t) = tok.encode(&esc) {
+                if !t.is_empty() {
+                    shadows.push(t);
+                }
+            }
+        }
+    }
+    // Check last multi-line user/tool message (capped at 16 KiB so shadow tokenization takes < 0.3 ms)
+    if let Some((_, last_txt)) = messages
+        .iter()
+        .rev()
+        .find(|(r, c)| r != "assistant" && c.len() >= 96 && c.contains('\n'))
+    {
+        let start = if last_txt.len() > 16384 {
+            let mut idx = last_txt.len() - 16384;
+            while idx < last_txt.len() && !last_txt.is_char_boundary(idx) {
+                idx += 1;
+            }
+            idx
+        } else {
+            0
+        };
+        let slice = &last_txt[start..];
+        let esc = model::burst_draft::json_escape_shadow(slice);
+        if let Ok(t) = tok.encode(&esc) {
+            if !t.is_empty() {
+                shadows.push(t);
+            }
+        }
+        let (plus, _) = model::burst_draft::diff_shadow_views(slice);
+        if let Ok(t) = tok.encode(&plus) {
+            if !t.is_empty() {
+                shadows.push(t);
+            }
+        }
+    }
+    (pred_tokens, shadows)
+}
+
 // ---- pure-CPU prompt preparation & queue dispatch ----
 
 pub struct PreparedPrompt {
@@ -611,6 +683,8 @@ pub struct PreparedPrompt {
     pub mm: Option<(String, Vec<Vec<u8>>)>,
     pub stops: Vec<u32>,
     pub qwen4_thinking_open: bool,
+    pub prediction_tokens: Option<Vec<u32>>,
+    pub shadow_views: Vec<Vec<u32>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -658,6 +732,8 @@ pub fn prepare_prompt(
             eff,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+        let pred_text = parse_prediction_text(raw_body);
+        let (prediction_tokens, shadow_views) = build_shadow_views(tok, &req.messages, pred_text.as_deref());
         let mut stops = vec![tok.eos()];
         stops.extend_from_slice(extra_stops);
         return Ok(PreparedPrompt {
@@ -665,6 +741,8 @@ pub fn prepare_prompt(
             mm: None,
             stops,
             qwen4_thinking_open: norm_eff != "off",
+            prediction_tokens,
+            shadow_views,
         });
     }
 
@@ -675,7 +753,7 @@ pub fn prepare_prompt(
             eff,
         ),
         ModelDialect::Flint => crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages),
-        ModelDialect::Qwen => crate::Engine::render_chat(req.system.as_deref(), &req.messages),
+        ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, eff),
     };
     let (ids, mm) = if images.is_empty() {
         let ids = tok
@@ -691,20 +769,31 @@ pub fn prepare_prompt(
         None | Some("none") | Some("0") | Some("0.0")
     );
     let mut stops = vec![tok.eos()];
-    if !thinking {
+    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint) {
+        stops.extend_from_slice(extra_stops);
+    } else if !thinking {
         stops.extend_from_slice(extra_stops);
     }
+    let pred_text = parse_prediction_text(raw_body);
+    let (prediction_tokens, shadow_views) = if mm.is_none() {
+        build_shadow_views(tok, &req.messages, pred_text.as_deref())
+    } else {
+        (None, Vec::new())
+    };
     Ok(PreparedPrompt {
         ids,
         mm,
         stops,
         qwen4_thinking_open: false,
+        prediction_tokens,
+        shadow_views,
     })
 }
 
 struct Job {
     max_new: usize,
     prompt_tokens: usize,
+    cached_tokens: Arc<AtomicUsize>,
     tok: Arc<tokenizer::Tokenizer>,
     model: String,
     is_qwen4: bool,
@@ -719,9 +808,11 @@ fn enqueue_prepared(
     sample: Option<(model::sample::SampleCfg, u64)>,
 ) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
+    let cached_tokens = Arc::new(AtomicUsize::new(0));
     let job = Arc::new(Job {
         max_new,
         prompt_tokens: prepared.ids.len(),
+        cached_tokens: cached_tokens.clone(),
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
         is_qwen4: ctx.is_qwen4,
@@ -734,6 +825,9 @@ fn enqueue_prepared(
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
         ids: prepared.ids,
         mm: prepared.mm,
+        prediction_tokens: prepared.prediction_tokens,
+        shadow_views: prepared.shadow_views,
+        cached_out: Some(cached_tokens),
         max_new,
         sample,
         stops: prepared.stops,
@@ -1052,7 +1146,7 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
     }
     let mut stop_ids = vec![ctx.tok.eos()];
     stop_ids.extend_from_slice(&ctx.extra_stops);
-    let prepared = PreparedPrompt { ids, mm: None, stops: stop_ids, qwen4_thinking_open: false };
+    let prepared = PreparedPrompt { ids, mm: None, stops: stop_ids, qwen4_thinking_open: false, prediction_tokens: None, shadow_views: Vec::new() };
     let (job, rx) = enqueue_prepared(ctx, prepared, max_new, sample_of(&v));
     let id = format!("cmpl-{}", rand_id());
     let model = job.model.clone();
@@ -1230,6 +1324,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         } else {
             finish
         };
+        let cached = job.cached_tokens.load(Ordering::Acquire);
         Ok(full_json(json!({
             "id": id,
             "object": "chat.completion",
@@ -1237,7 +1332,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "model": model,
             "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
             "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": ids.len(),
-                      "total_tokens": job.prompt_tokens + ids.len()}
+                      "total_tokens": job.prompt_tokens + ids.len(),
+                      "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     } else {
         let mut text = String::new();
@@ -1247,6 +1343,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         })
         .await;
         let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
+        let cached = job.cached_tokens.load(Ordering::Acquire);
         Ok(full_json(json!({
             "id": id,
             "object": "chat.completion",
@@ -1255,7 +1352,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                          "finish_reason": finish}],
             "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
-                      "total_tokens": job.prompt_tokens + n}
+                      "total_tokens": job.prompt_tokens + n,
+                      "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     }
 }
@@ -1305,10 +1403,12 @@ async fn sse_openai(
     .await;
     let _ = sx.send(format!("data: {}\n\n", chunk(json!({}), Some(finish))));
     if include_usage {
+        let cached = job.cached_tokens.load(Ordering::Acquire);
         let usage = json!({"id": id, "object": "chat.completion.chunk", "created": unix_now(),
                            "model": model, "choices": [],
                            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
-                                     "total_tokens": job.prompt_tokens + n}});
+                                     "total_tokens": job.prompt_tokens + n,
+                                     "prompt_tokens_details": {"cached_tokens": cached}}});
         let _ = sx.send(format!("data: {usage}\n\n"));
     }
     let _ = sx.send("data: [DONE]\n\n".to_string());

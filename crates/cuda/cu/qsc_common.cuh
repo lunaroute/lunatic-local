@@ -23,6 +23,11 @@ enum QscFmt : int32_t {
     QSC_FMT_BF16   = 15,
     QSC_FMT_Q5_0   = 16,
     QSC_FMT_NVFP4  = 17,
+    QSC_FMT_Q4_0   = 18,
+    QSC_FMT_Q4_1   = 19,
+    QSC_FMT_Q5_1   = 20,
+    QSC_FMT_IQ1S   = 21,
+    QSC_FMT_IQ1M   = 22,
 };
 
 struct QscLinearArgs {
@@ -76,6 +81,10 @@ struct QscMoeArgs {
     int32_t act_kind;           // 0 = Inkling SiTU (gate_cap, up_cap), 1 = SwiGLU (silu(gate) * up)
     float gate_cap;
     float up_cap;
+    const uint8_t* w3_codes;    // optional separate up_exps when gate/up have different canonicals (0 = packed in w13)
+    const uint8_t* w3_params;
+    int32_t w3_fmt;             // -1 when packed in w13
+    int32_t _pad_w3;
 };
 
 struct QscScreenArgs {
@@ -144,7 +153,10 @@ LF_DEV void qsc_fmt_geom(int fmt, int& block_elems, int& cpb, int& ppb) {
         case QSC_FMT_F16:    block_elems = 1;   cpb = 2;   ppb = 0;  break;
         case QSC_FMT_BF16:   block_elems = 1;   cpb = 2;   ppb = 0;  break;
         case QSC_FMT_Q8:     block_elems = 32;  cpb = 32;  ppb = 2;  break;
+        case QSC_FMT_Q4_0:   block_elems = 32;  cpb = 16;  ppb = 2;  break;
+        case QSC_FMT_Q4_1:   block_elems = 32;  cpb = 16;  ppb = 4;  break;
         case QSC_FMT_Q5_0:   block_elems = 32;  cpb = 16;  ppb = 6;  break;
+        case QSC_FMT_Q5_1:   block_elems = 32;  cpb = 16;  ppb = 8;  break;
         case QSC_FMT_IQ4NL:  block_elems = 32;  cpb = 16;  ppb = 2;  break;
         case QSC_FMT_NVFP4:  block_elems = 64;  cpb = 32;  ppb = 4;  break;
         case QSC_FMT_Q2K:    block_elems = 256; cpb = 64;  ppb = 20; break;
@@ -152,6 +164,8 @@ LF_DEV void qsc_fmt_geom(int fmt, int& block_elems, int& cpb, int& ppb) {
         case QSC_FMT_Q4K:    block_elems = 256; cpb = 128; ppb = 16; break;
         case QSC_FMT_Q5K:    block_elems = 256; cpb = 160; ppb = 16; break;
         case QSC_FMT_Q6K:    block_elems = 256; cpb = 192; ppb = 18; break;
+        case QSC_FMT_IQ1S:   block_elems = 256; cpb = 32;  ppb = 18; break;
+        case QSC_FMT_IQ1M:   block_elems = 256; cpb = 32;  ppb = 24; break;
         case QSC_FMT_IQ2XXS: block_elems = 256; cpb = 64;  ppb = 2;  break;
         case QSC_FMT_IQ2XS:  block_elems = 256; cpb = 64;  ppb = 10; break;
         case QSC_FMT_IQ2S:   block_elems = 256; cpb = 64;  ppb = 18; break;
@@ -489,6 +503,116 @@ LF_DEV void qsc_unpack_sub16_s8(
                     qb[sub8 * 8 + j]     = (int8_t)((signs & QSC_KMASK_IQ2XS[j]) ? -v1 : v1);
                     qb[sub8 * 8 + j + 4] = (int8_t)((signs & QSC_KMASK_IQ2XS[j + 4]) ? -v2 : v2);
                 }
+            }
+            break;
+        }
+        case QSC_FMT_Q4_0:
+        case QSC_FMT_Q4_1: {
+            int blk = sub16_idx >> 1;
+            int sh = (sub16_idx & 1) * 4;
+            const uint8_t* pp = row_params + (int64_t)blk * ((fmt == QSC_FMT_Q4_0) ? 2 : 4);
+            float d = qsc_f16_ua(pp);
+            d_16 = d * tensor_scale;
+            m_16 = (fmt == QSC_FMT_Q4_0) ? (8.f * d_16) : (-qsc_f16_ua(pp + 2) * tensor_scale);
+            uint4 raw = __ldg((const uint4*)(row_codes + (int64_t)blk * 16));
+            q4[0] = (raw.x >> sh) & 0x0F0F0F0Fu;
+            q4[1] = (raw.y >> sh) & 0x0F0F0F0Fu;
+            q4[2] = (raw.z >> sh) & 0x0F0F0F0Fu;
+            q4[3] = (raw.w >> sh) & 0x0F0F0F0Fu;
+            return;
+        }
+        case QSC_FMT_Q5_1: {
+            int blk = sub16_idx >> 1;
+            int hi16 = sub16_idx & 1;
+            const uint8_t* pp = row_params + (int64_t)blk * 8;
+            float d = qsc_f16_ua(pp);
+            float m = qsc_f16_ua(pp + 2);
+            uint32_t qh = qsc_u32_ua(pp + 4) >> (hi16 * 16);
+            d_16 = d * tensor_scale;
+            m_16 = -m * tensor_scale;
+            uint4 raw = __ldg((const uint4*)(row_codes + (int64_t)blk * 16));
+            int sh = hi16 * 4;
+            uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                uint32_t nibs = (u[w] >> sh) & 0x0F0F0F0Fu;
+                uint32_t hb = qh >> (w * 4);
+                uint32_t h4 = ((hb & 1u) << 4) | (((hb >> 1) & 1u) << 12)
+                            | (((hb >> 2) & 1u) << 20) | (((hb >> 3) & 1u) << 28);
+                q4[w] = nibs | h4;
+            }
+            return;
+        }
+        case QSC_FMT_IQ1S:
+        case QSC_FMT_IQ1M: {
+            int blk = sub16_idx >> 4;
+            int s = sub16_idx & 15;
+            int ib = s >> 1;
+            int hi16 = s & 1;
+            const uint8_t* bc = row_codes + (int64_t)blk * 32;
+            uint32_t idx2[2];
+            int dlt2[2];
+            if (fmt == QSC_FMT_IQ1S) {
+                const uint8_t* pp = row_params + (int64_t)blk * 18;
+                float d = qsc_f16_ua(pp);
+                uint16_t qh_ib = (uint16_t)pp[2 + 2 * ib] | ((uint16_t)pp[3 + 2 * ib] << 8);
+                d_16 = d * (float)(2 * ((qh_ib >> 12) & 7) + 1) * 0.125f * tensor_scale;
+                int dv = (qh_ib & 0x8000u) ? -1 : 1;
+                for (int sub8 = 0; sub8 < 2; ++sub8) {
+                    int l = 2 * hi16 + sub8;
+                    idx2[sub8] = (uint32_t)bc[4 * ib + l] | (((uint32_t)(qh_ib >> (3 * l)) & 7u) << 8);
+                    dlt2[sub8] = dv;
+                }
+            } else {
+                const uint8_t* pp = row_params + (int64_t)blk * 24;
+                uint16_t sc0 = (uint16_t)pp[16] | ((uint16_t)pp[17] << 8);
+                uint16_t sc1 = (uint16_t)pp[18] | ((uint16_t)pp[19] << 8);
+                uint16_t sc2 = (uint16_t)pp[20] | ((uint16_t)pp[21] << 8);
+                uint16_t sc3 = (uint16_t)pp[22] | ((uint16_t)pp[23] << 8);
+                uint16_t d_bits = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+                float d = __half2float(__ushort_as_half(d_bits));
+                uint16_t sw = (ib >> 1) == 0 ? sc0 : ((ib >> 1) == 1 ? sc1 : ((ib >> 1) == 2 ? sc2 : sc3));
+                int sh = 6 * (ib & 1) + (hi16 ? 3 : 0);
+                d_16 = d * (float)(2 * ((sw >> sh) & 7) + 1) * 0.125f * tensor_scale;
+                uint8_t qhb = pp[2 * ib + hi16];
+                idx2[0] = (uint32_t)bc[4 * ib + 2 * hi16]     | (((uint32_t)qhb << 8) & 0x700u);
+                idx2[1] = (uint32_t)bc[4 * ib + 2 * hi16 + 1] | (((uint32_t)qhb << 4) & 0x700u);
+                dlt2[0] = (qhb & 0x08u) ? -1 : 1;
+                dlt2[1] = (qhb & 0x80u) ? -1 : 1;
+            }
+#pragma unroll
+            for (int sub8 = 0; sub8 < 2; ++sub8) {
+                uint64_t g64 = QSC_IQ1S_GRID[idx2[sub8]];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int8_t tr = (int8_t)((g64 >> (8 * j)) & 0xFFu);
+                    qb[sub8 * 8 + j] = (int8_t)(8 * (int)tr + dlt2[sub8]);
+                }
+            }
+            break;
+        }
+        case QSC_FMT_F32:
+        case QSC_FMT_F16:
+        case QSC_FMT_BF16: {
+            float vals[16];
+            float amax = 0.f;
+            int base = sub16_idx * 16;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                float v = (fmt == QSC_FMT_F32)
+                    ? (((const float*)row_codes)[base + j] * tensor_scale)
+                    : ((fmt == QSC_FMT_F16)
+                        ? (__half2float(((const __half*)row_codes)[base + j]) * tensor_scale)
+                        : (lf_bf(((const bf16_t*)row_codes)[base + j]) * tensor_scale));
+                vals[j] = v;
+                amax = fmaxf(amax, fabsf(v));
+            }
+            d_16 = amax / 127.f;
+            float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                int q = max(-127, min(127, __float2int_rn(vals[j] * inv)));
+                qb[j] = (int8_t)q;
             }
             break;
         }

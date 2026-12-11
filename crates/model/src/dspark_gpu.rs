@@ -359,18 +359,62 @@ impl DsparkGpu {
         dsteps.push(DsStep(p_on, dspark_op_push(e as u32, 1, 1, 0, 0, 0, eps, 0.0), 1, n_draft as u32, true));
 
         let (lm_c, lm_p, lm_canon) = target.lm_head_bufs();
-        let p_lm = push_pipe(&mut pipes, match lm_canon {
-            Canonical::Q8 => pipe_q8_m(gpu, n_draft as u32, lm_c, lm_p, &keep[i_q8], &keep[i_sa], &keep[i_base_logits])?,
-            Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
-                pipe_kq_contig_m(gpu, lm_canon, n_draft as u32, lm_c, lm_p, &keep[i_q8], &keep[i_sa], &keep[i_base_logits])?
+        let (p_lm, lm_push, lm_gx, lm_gy) = match lm_canon {
+            Canonical::Q8 => (
+                push_pipe(&mut pipes, pipe_q8_m(gpu, n_draft as u32, lm_c, lm_p, &keep[i_q8], &keep[i_sa], &keep[i_base_logits])?),
+                bytemuck::bytes_of(&PcQ8 { n_rows: vocab_padded as u32, n_blocks: (e / 32) as u32, mode: 0 }).to_vec(),
+                (vocab_padded as u32).div_ceil(8),
+                1u32,
+            ),
+            Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => (
+                push_pipe(&mut pipes, pipe_kq_contig_m(gpu, lm_canon, n_draft as u32, lm_c, lm_p, &keep[i_q8], &keep[i_sa], &keep[i_base_logits])?),
+                bytemuck::bytes_of(&kernels::PcL4t { n_rows: vocab_padded as u32, n_blocks: (e / 256) as u32 }).to_vec(),
+                (vocab_padded as u32).div_ceil(8),
+                1u32,
+            ),
+            Canonical::F32 => {
+                let d = &keep[i_dummy];
+                let p = push_pipe(&mut pipes, pipe_ink_op_m(gpu, OP_GEMV_F32, n_draft as u32, lm_c, &keep[i_hidden_norm], &keep[i_base_logits], d, d, d)?);
+                let push = ink_op_push(OP_GEMV_F32, vocab_padded as u32, e as u32, 0, 0, e as u32, 0.0, 0.0);
+                (p, push, (vocab_padded as u32).div_ceil(8), 1u32)
+            }
+            Canonical::Nvfp4 => {
+                let i_zids = upload_bytes(&mut keep, gpu, bytemuck::cast_slice(&vec![0u32; n_draft.max(1)]))?;
+                let i_orw = upload_f32(&mut keep, gpu, &vec![1.0f32; n_draft.max(1)])?;
+                let i_ows = upload_f32(&mut keep, gpu, &[1.0f32])?;
+                let p = push_pipe(&mut pipes, pipe_nvfp4_id_m(gpu, 1, lm_c, lm_p, &keep[i_q8], &keep[i_sa], &keep[i_zids], &keep[i_ows], &keep[i_orw], &keep[i_base_logits])?);
+                let pc = PcNvfp4Id {
+                    n_rows: vocab_padded as u32,
+                    n_blocks64: (e / 64) as u32,
+                    act_stride_u32: (e / 4) as u32,
+                    sa_stride: (e / 32) as u32,
+                    apply_rw: 1,
+                };
+                (p, bytemuck::bytes_of(&pc).to_vec(), (vocab_padded as u32).div_ceil(8), n_draft as u32)
+            }
+            other if kernels::qwen4::canonical_misc_fmt(other).is_some() => {
+                let fmt = kernels::qwen4::canonical_misc_fmt(other).unwrap();
+                let nb = if matches!(other, Canonical::Bf16 | Canonical::F16) {
+                    (e / 32) as u32
+                } else {
+                    (e / other.block_elems() as usize) as u32
+                };
+                let i_zids = upload_bytes(&mut keep, gpu, bytemuck::cast_slice(&vec![0u32; n_draft.max(1)]))?;
+                let i_orw = upload_f32(&mut keep, gpu, &vec![1.0f32; n_draft.max(1)])?;
+                let i_tab = upload_bytes(&mut keep, gpu, bytemuck::cast_slice(&kernels::tables_u32()))?;
+                let p = push_pipe(&mut pipes, pipe_id_misc_m_tab(gpu, fmt, 1, lm_c, lm_p, &keep[i_q8], &keep[i_sa], &keep[i_zids], &keep[i_orw], &keep[i_base_logits], &keep[i_tab])?);
+                let pc = PcIdMisc {
+                    n_rows: vocab_padded as u32,
+                    n_blocks: nb,
+                    act_stride_u32: (e / 4) as u32,
+                    sa_stride: (e / 32) as u32,
+                    apply_rw: 1,
+                };
+                (p, bytemuck::bytes_of(&pc).to_vec(), (vocab_padded as u32).div_ceil(8), n_draft as u32)
             }
             other => bail!("unsupported target lm_head format {other:?} for DSpark"),
-        });
-        let lm_push = match lm_canon {
-            Canonical::Q8 => bytemuck::bytes_of(&PcQ8 { n_rows: vocab_padded as u32, n_blocks: (e / 32) as u32, mode: 0 }).to_vec(),
-            _ => bytemuck::bytes_of(&kernels::PcL4t { n_rows: vocab_padded as u32, n_blocks: (e / 256) as u32 }).to_vec(),
         };
-        dsteps.push(DsStep(p_lm, lm_push, (vocab_padded as u32).div_ceil(8), 1, true));
+        dsteps.push(DsStep(p_lm, lm_push, lm_gx, lm_gy, true));
 
         let ditems: Vec<Item> = dsteps.iter().map(|DsStep(pi, p, gx, gy, b)| Item::Dispatch2(&pipes[*pi], p, *gx, *gy, *b)).collect();
         let cmd_draft_body = gpu.record_items(&ditems)?;

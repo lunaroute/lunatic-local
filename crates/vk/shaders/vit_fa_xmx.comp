@@ -56,12 +56,14 @@ void main() {
     uint h_base = h * N * D;
     uint n_d_tiles = (D + 15u) >> 4u; // 4 for D=64, 5 for D=72
 
-    // 1. Cooperatively load Q[q0_blk..q0_blk+64, 0..D] pre-scaled by `f0` into sh_q (FP16)
+    // 1. Cooperatively load Q[q0_blk..q0_blk+64, 0..D] pre-scaled by `f0 * log2(e)` into sh_q (FP16)
+    const float LOG2E = 1.4426950408889634;
+    float q_scale = pc.f0 * LOG2E;
     for (uint idx = t; idx < BQ * D_PAD; idx += 128u) {
         uint qr = idx / D_PAD;
         uint d = idx - qr * D_PAD;
         uint q_tok = q0_blk + qr;
-        float v = (q_tok < N && d < D) ? (b0f.f[h_base + q_tok * D + d] * pc.f0) : 0.0;
+        float v = (q_tok < N && d < D) ? (b0f.f[h_base + q_tok * D + d] * q_scale) : 0.0;
         sh_q[qr * D_STR + d] = float16_t(v);
     }
     barrier();
@@ -121,9 +123,9 @@ void main() {
             float s1 = (lane + 16u < k_len) ? sh_s[ro + lane + 16u] : -3.4e38;
             float m_blk = subgroupMax(max(s0, s1));
             float m_new = max(m_cur[r], m_blk);
-            float alpha = exp(m_cur[r] - m_new);
-            float p0 = (lane < k_len) ? exp(s0 - m_new) : 0.0;
-            float p1 = (lane + 16u < k_len) ? exp(s1 - m_new) : 0.0;
+            float alpha = exp2(m_cur[r] - m_new);
+            float p0 = (lane < k_len) ? exp2(s0 - m_new) : 0.0;
+            float p1 = (lane + 16u < k_len) ? exp2(s1 - m_new) : 0.0;
             l_cur[r] = l_cur[r] * alpha + subgroupAdd(p0 + p1);
             m_cur[r] = m_new;
             alpha_r[r] = alpha;
@@ -157,7 +159,9 @@ void main() {
             coopMatStore(mpv, sh_s, s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
             subgroupMemoryBarrierShared();
             [[unroll]] for (uint r = 0u; r < 8u; ++r) {
-                o_acc[r][j] = o_acc[r][j] * alpha_r[r] + sh_s[s_base + r * 16u + lane];
+                float a = alpha_r[r];
+                o_acc[r][j] = (a == 1.0) ? (o_acc[r][j] + sh_s[s_base + r * 16u + lane])
+                                         : (o_acc[r][j] * a + sh_s[s_base + r * 16u + lane]);
             }
         }
         barrier(); // all subgroups done reading V before next K tile!

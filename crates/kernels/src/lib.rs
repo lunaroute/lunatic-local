@@ -45,6 +45,11 @@ pub fn layout(c: Canonical) -> Option<(u32, u32, u32, u32)> {
         Bf16 => (15, 64, 0, 32),
         Q5_0 => (16, 16, 6, 32),
         Nvfp4 => (17, 32, 4, 64),
+        Q4_0 => (18, 16, 2, 32),
+        Q4_1 => (19, 16, 4, 32),
+        Q5_1 => (20, 16, 8, 32),
+        Iq1S => (21, 32, 18, 256),
+        Iq1M => (22, 32, 24, 256),
     })
 }
 
@@ -69,8 +74,8 @@ pub struct PcL4t {
 /// buffer because dynamic indexing of GLSL const arrays makes the compiler
 /// copy the whole table into per-thread scratch — 4.5 MB per workgroup —
 /// which faults the GPU under real load.
-/// Build a generic `gemv.comp` pipeline supporting ALL 15 canonical GGML formats with `gl_WorkGroupID.y = tok` batching.
-/// Used as a 0-VRAM-overhead prefill fallback for rare Unsloth Dynamic tensors (`IQ3_S`, `IQ3_XXS`, `IQ2_*`, `Q3_K`, `Q2_K`, `IQ4_NL`).
+/// Build a generic `gemv.comp` pipeline supporting ALL 23 canonical GGML formats with `gl_WorkGroupID.y = tok` batching.
+/// Used as a 0-VRAM-overhead fallback for any format without a specialized tile kernel.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_generic_pipe(
     gpu: &Gpu,
@@ -86,7 +91,6 @@ pub fn gemv_generic_pipe(
     tab: &Buf,
 ) -> Result<(Pipe, Vec<u8>, u32)> {
     let (fmt, cb, pb, we) = layout(canon)
-        .filter(|&(fmt, _, _, _)| fmt <= 14)
         .ok_or_else(|| anyhow::anyhow!("gemv.comp unsupported format {canon:?}"))?;
     let pipe = gpu.new_pipe_sg(
         GEMV_SPV,
@@ -106,7 +110,7 @@ pub fn gemv_generic_pipe(
 
 pub fn tables_u32() -> Vec<u32> {
     use quant::ggml_tables as t;
-    let mut v: Vec<u32> = Vec::with_capacity(4488);
+    let mut v: Vec<u32> = Vec::with_capacity(8584);
     v.extend(t::KMASK_IQ2XS.iter().map(|&b| b as u32));          // 8    @ 0
     v.extend(t::KSIGNS_IQ2XS.iter().map(|&b| b as u32));         // 128  @ 8
     v.extend(t::IQ2XXS_GRID.iter().map(|&g| g as u32));           // 256  @ 136
@@ -117,7 +121,9 @@ pub fn tables_u32() -> Vec<u32> {
     v.extend(t::IQ2S_GRID.iter().map(|&g| (g >> 32) as u32));    // 1024 @ 2696
     v.extend_from_slice(&t::IQ3XXS_GRID);                        // 256  @ 3720
     v.extend_from_slice(&t::IQ3S_GRID);                          // 512  @ 3976
-    debug_assert_eq!(v.len(), 4488);
+    v.extend(t::IQ1S_GRID.iter().map(|&g| g as u32));             // 2048 @ 4488
+    v.extend(t::IQ1S_GRID.iter().map(|&g| (g >> 32) as u32));    // 2048 @ 6536
+    debug_assert_eq!(v.len(), 8584);
     v
 }
 
@@ -141,6 +147,8 @@ pub struct Resident {
     out: Buf,
     #[allow(dead_code)]
     tab: Buf,
+    #[allow(dead_code)]
+    extra: Vec<Buf>,
     pipe: Pipe,
     push: Vec<u8>,
     groups: u32,
@@ -189,6 +197,7 @@ impl Resident {
         let tab = gpu.alloc(tv.len() as u64 * 4)?;
         gpu.write_buf(&tab, bytemuck::cast_slice(&tv))?;
 
+        let mut extra: Vec<Buf> = Vec::new();
         let (pipe, push, groups) = if plan.use_kq {
             // gemv_kq's own format ids (3 = Q3_K); layout()'s plan.fmt is the
             // generic kernel's numbering and does not match
@@ -265,10 +274,7 @@ impl Resident {
                 bytemuck::bytes_of(&pc).to_vec(),
                 plan.rows.div_ceil(8),
             )
-        } else if cfg!(target_os = "macos")
-            && matches!(plan.canonical, Canonical::F16 | Canonical::Bf16)
-            && k % 4 == 0
-        {
+        } else if matches!(plan.canonical, Canonical::F16 | Canonical::Bf16) && k % 4 == 0 {
             let one_row = plan.rows <= 264;
             let is_f16 = plan.canonical == Canonical::F16;
             let pipe = crate::qwen4::pipe_q4_op7(
@@ -305,6 +311,47 @@ impl Resident {
             };
             let groups = if one_row { plan.rows } else { plan.rows.div_ceil(8) };
             (pipe, bytemuck::bytes_of(&pc).to_vec(), groups)
+        } else if plan.canonical == Canonical::Nvfp4 && k % 64 == 0 {
+            let z_ids = gpu.alloc(4)?;
+            gpu.write_buf(&z_ids, bytemuck::bytes_of(&0u32))?;
+            let o_rw = gpu.alloc(4)?;
+            gpu.write_buf(&o_rw, bytemuck::bytes_of(&1.0f32))?;
+            let o_ws = gpu.alloc(4)?;
+            gpu.write_buf(&o_ws, bytemuck::bytes_of(&1.0f32))?;
+            let pipe = crate::inkling::pipe_nvfp4_id_m(
+                gpu, 1, &codes, &params, &act.q8, &act.sa, &z_ids, &o_ws, &o_rw, &out,
+            )?;
+            let pc = crate::inkling::PcNvfp4Id {
+                n_rows: plan.rows,
+                n_blocks64: (k / 64) as u32,
+                act_stride_u32: 0,
+                sa_stride: 0,
+                apply_rw: 0,
+            };
+            extra.extend([z_ids, o_rw, o_ws]);
+            (pipe, bytemuck::bytes_of(&pc).to_vec(), plan.rows.div_ceil(8))
+        } else if let Some(misc_fmt) = crate::qwen4::canonical_misc_fmt(plan.canonical) {
+            let z_ids = gpu.alloc(4)?;
+            gpu.write_buf(&z_ids, bytemuck::bytes_of(&0u32))?;
+            let o_rw = gpu.alloc(4)?;
+            gpu.write_buf(&o_rw, bytemuck::bytes_of(&1.0f32))?;
+            let pipe = crate::inkling::pipe_id_misc_m_tab(
+                gpu, misc_fmt, 1, &codes, &params, &act.q8, &act.sa, &z_ids, &o_rw, &out, &tab,
+            )?;
+            let nb = if matches!(plan.canonical, Canonical::Bf16 | Canonical::F16) {
+                (k / 32) as u32
+            } else {
+                (k / plan.canonical.block_elems()) as u32
+            };
+            let pc = crate::inkling::PcIdMisc {
+                n_rows: plan.rows,
+                n_blocks: nb,
+                act_stride_u32: 0,
+                sa_stride: 0,
+                apply_rw: 0,
+            };
+            extra.extend([z_ids, o_rw]);
+            (pipe, bytemuck::bytes_of(&pc).to_vec(), plan.rows.div_ceil(8))
         } else {
             let (fmt, cb, pb, we) = (plan.fmt, plan.cb, plan.pb, plan.we);
             let pipe = gpu.new_pipe(
@@ -336,6 +383,7 @@ impl Resident {
             params,
             out,
             tab,
+            extra,
             pipe,
             push,
             groups,
@@ -671,6 +719,7 @@ pub fn matvec_auto(
         eprintln!("mv {} {:?} kq={}", plan.name, plan.canonical, plan.use_kq);
     }
     let mut groups = plan.rows.div_ceil(8);
+    let mut extra_keep: Vec<Buf> = Vec::new();
     let (pipe, push) = if plan.use_kq {
         // gemv_kq's own format ids (layout()'s plan.fmt is the generic
         // kernel's numbering; only 5/6/7 coincide by luck)
@@ -721,7 +770,7 @@ pub fn matvec_auto(
             let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
             (p, bytemuck::bytes_of(&pc).to_vec())
         }
-        Canonical::F16 | Canonical::Bf16 if cfg!(target_os = "macos") && k % 4 == 0 => {
+        Canonical::F16 | Canonical::Bf16 if k % 4 == 0 => {
             let one_row = plan.rows <= 264;
             if one_row {
                 groups = plan.rows;
@@ -779,6 +828,50 @@ pub fn matvec_auto(
             let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
             (p, bytemuck::bytes_of(&pc).to_vec())
         }
+        Canonical::Nvfp4 if k % 64 == 0 => {
+            let z_ids = gpu.alloc(4)?;
+            gpu.write_buf(&z_ids, bytemuck::bytes_of(&0u32))?;
+            let o_rw = gpu.alloc(4)?;
+            gpu.write_buf(&o_rw, bytemuck::bytes_of(&1.0f32))?;
+            let o_ws = gpu.alloc(4)?;
+            gpu.write_buf(&o_ws, bytemuck::bytes_of(&1.0f32))?;
+            let p = crate::inkling::pipe_nvfp4_id_m(
+                gpu, 1, &codes, &params, q8, sa, &z_ids, &o_ws, &o_rw, out,
+            )?;
+            let pc = crate::inkling::PcNvfp4Id {
+                n_rows: plan.rows,
+                n_blocks64: k / 64,
+                act_stride_u32: 0,
+                sa_stride: 0,
+                apply_rw: 0,
+            };
+            extra_keep.extend([z_ids, o_rw, o_ws]);
+            (p, bytemuck::bytes_of(&pc).to_vec())
+        }
+        other if crate::qwen4::canonical_misc_fmt(other).is_some() => {
+            let misc_fmt = crate::qwen4::canonical_misc_fmt(other).unwrap();
+            let z_ids = gpu.alloc(4)?;
+            gpu.write_buf(&z_ids, bytemuck::bytes_of(&0u32))?;
+            let o_rw = gpu.alloc(4)?;
+            gpu.write_buf(&o_rw, bytemuck::bytes_of(&1.0f32))?;
+            let p = crate::inkling::pipe_id_misc_m_tab(
+                gpu, misc_fmt, 1, &codes, &params, q8, sa, &z_ids, &o_rw, out, &tab,
+            )?;
+            let nb = if matches!(other, Canonical::Bf16 | Canonical::F16) {
+                k / 32
+            } else {
+                k / other.block_elems() as u32
+            };
+            let pc = crate::inkling::PcIdMisc {
+                n_rows: plan.rows,
+                n_blocks: nb,
+                act_stride_u32: 0,
+                sa_stride: 0,
+                apply_rw: 0,
+            };
+            extra_keep.extend([z_ids, o_rw]);
+            (p, bytemuck::bytes_of(&pc).to_vec())
+        }
         _ => {
             let d1 = gpu.alloc(4)?;
             let d2 = gpu.alloc(4)?;
@@ -794,16 +887,19 @@ pub fn matvec_auto(
                 blocks_per_row: k / plan.we,
                 weights_per_row: k,
             };
+            extra_keep.extend([d1, d2]);
             (p, bytemuck::bytes_of(&pc).to_vec())
         }
     } };
+    let mut keep = vec![codes, params, tab];
+    keep.extend(extra_keep);
     Ok((
         pipe,
         MatvecMeta {
             name: plan.name.clone(),
             push,
             groups,
-            keep: vec![codes, params, tab],
+            keep,
         },
     ))
 }
