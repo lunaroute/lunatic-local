@@ -268,13 +268,20 @@ LF_KERNEL(qsc_moe_w13_act_imma, QscMoeArgs) {
     int inter_base = (int)blockIdx.y * 32;
     if (inter_base >= a.inter) return;
 
-    int be, cpb, ppb;
-    qsc_fmt_geom(a.w13_fmt, be, cpb, ppb);
-    int n_blocks = a.hidden / be;
+    bool sep_w3 = (a.w3_codes != nullptr);
+    int be1, cpb1, ppb1;
+    qsc_fmt_geom(a.w13_fmt, be1, cpb1, ppb1);
+    int64_t rc_stride1 = (int64_t)(a.hidden / be1) * cpb1;
+    int64_t rp_stride1 = (int64_t)(a.hidden / be1) * ppb1;
+    int be3 = be1, cpb3 = cpb1, ppb3 = ppb1;
+    int64_t rc_stride3 = rc_stride1, rp_stride3 = rp_stride1;
+    if (sep_w3) {
+        qsc_fmt_geom(a.w3_fmt, be3, cpb3, ppb3);
+        rc_stride3 = (int64_t)(a.hidden / be3) * cpb3;
+        rp_stride3 = (int64_t)(a.hidden / be3) * ppb3;
+    }
     int n_sub16 = a.hidden / 16;
     int k4 = a.hidden / 4;
-    int64_t rc_stride = (int64_t)n_blocks * cpb;
-    int64_t rp_stride = (int64_t)n_blocks * ppb;
     const uint32_t* xq_all = (const uint32_t*)a.x_q8;
 
     int total_tiles = 0;
@@ -306,9 +313,11 @@ LF_KERNEL(qsc_moe_w13_act_imma, QscMoeArgs) {
 
         float exp_sc_g = a.w13_exp_scale ? __ldg(a.w13_exp_scale + exp_id) : 1.f;
         float exp_sc_u = a.w13_exp_scale ? __ldg(a.w13_exp_scale + a.n_experts + exp_id) : 1.f;
-        int64_t exp_rows = 2LL * a.inter;
-        const uint8_t* exp_c = a.w13_codes + (int64_t)exp_id * exp_rows * rc_stride;
-        const uint8_t* exp_p = (ppb > 0) ? (a.w13_params + (int64_t)exp_id * exp_rows * rp_stride) : nullptr;
+        int64_t exp_rows1 = sep_w3 ? (int64_t)a.inter : (2LL * a.inter);
+        const uint8_t* exp_c1 = a.w13_codes + (int64_t)exp_id * exp_rows1 * rc_stride1;
+        const uint8_t* exp_p1 = (ppb1 > 0) ? (a.w13_params + (int64_t)exp_id * exp_rows1 * rp_stride1) : nullptr;
+        const uint8_t* exp_c3 = sep_w3 ? (a.w3_codes + (int64_t)exp_id * (int64_t)a.inter * rc_stride3) : exp_c1;
+        const uint8_t* exp_p3 = (sep_w3 && ppb3 > 0) ? (a.w3_params + (int64_t)exp_id * (int64_t)a.inter * rp_stride3) : exp_p1;
 
         float acc[2][4] = {{0.f}};
 
@@ -320,12 +329,15 @@ LF_KERNEL(qsc_moe_w13_act_imma, QscMoeArgs) {
                 int nr = gu * 32 + row_g;
                 int ch = inter_base + row_g;
                 if (ch < a.inter && valid_k) {
-                    int r_in_exp = gu * a.inter + ch;
-                    const uint8_t* rc = exp_c + (int64_t)r_in_exp * rc_stride;
-                    const uint8_t* rp = exp_p ? (exp_p + (int64_t)r_in_exp * rp_stride) : nullptr;
+                    bool use_w3 = sep_w3 && (gu == 1);
+                    int r_in_exp = sep_w3 ? ch : (gu * a.inter + ch);
+                    int eff_fmt = use_w3 ? a.w3_fmt : a.w13_fmt;
+                    const uint8_t* rc = (use_w3 ? exp_c3 : exp_c1) + (int64_t)r_in_exp * (use_w3 ? rc_stride3 : rc_stride1);
+                    const uint8_t* rp_base = use_w3 ? exp_p3 : exp_p1;
+                    const uint8_t* rp = rp_base ? (rp_base + (int64_t)r_in_exp * (use_w3 ? rp_stride3 : rp_stride1)) : nullptr;
                     uint32_t q4[4];
                     float d_16, m_16;
-                    qsc_unpack_sub16_s8(a.w13_fmt, rc, rp, s16, (gu == 0) ? exp_sc_g : exp_sc_u, q4, d_16, m_16);
+                    qsc_unpack_sub16_s8(eff_fmt, rc, rp, s16, (gu == 0) ? exp_sc_g : exp_sc_u, q4, d_16, m_16);
                     s_wq[nr][sub_g * 4 + 0] = q4[0];
                     s_wq[nr][sub_g * 4 + 1] = q4[1];
                     s_wq[nr][sub_g * 4 + 2] = q4[2];

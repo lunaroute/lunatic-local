@@ -5,13 +5,10 @@
 //! borrowing the target model's `token_embd.weight` / `output.weight` with zero duplicate VRAM.
 use crate::gpu::GpuDecode;
 use crate::gpu_prefill::PfCmd;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use gguf::Gguf;
 use kernels::elementwise::{self, Elem};
-use kernels::qwen4::{
-    pipe_q4_mm_acc, PcQ4Mm, Q4_MM_BF16, Q4_MM_F16, Q4_MM_F32, Q4_MM_IQ2S, Q4_MM_IQ3S, Q4_MM_IQ3XXS,
-    Q4_MM_IQ4XS, Q4_MM_Q4K, Q4_MM_Q5K, Q4_MM_Q6K, Q4_MM_Q8,
-};
+use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc, PcQ4Mm};
 use kernels::{attn_pipe, tables_u32, upload_sidecar_stream, AttnPush, Resident};
 use quant::Canonical;
 use sidecar::Sidecar;
@@ -300,20 +297,7 @@ fn dequant_tok_embd(g: &Gguf, tok: u32, e: usize) -> Result<Vec<f32>> {
 }
 
 fn mm_fmt(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Q8 => Q4_MM_Q8,
-        Canonical::Q4K => Q4_MM_Q4K,
-        Canonical::Q5K => Q4_MM_Q5K,
-        Canonical::Q6K => Q4_MM_Q6K,
-        Canonical::Bf16 => Q4_MM_BF16,
-        Canonical::F32 => Q4_MM_F32,
-        Canonical::F16 => Q4_MM_F16,
-        Canonical::Iq4Xs => Q4_MM_IQ4XS,
-        Canonical::Iq2S => Q4_MM_IQ2S,
-        Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
-        Canonical::Iq3S => Q4_MM_IQ3S,
-        other => bail!("DFlashGpu unsupported weight quant {other:?}"),
-    })
+    Ok(canonical_mm_fmt(c))
 }
 
 impl DFlashGpu {

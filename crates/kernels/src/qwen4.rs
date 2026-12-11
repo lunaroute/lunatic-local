@@ -298,6 +298,114 @@ pub const Q4_MOE_Q5_1: u32 = 18;
 pub const Q4_MOE_IQ4NL: u32 = 19;
 pub const Q4_MOE_BF16: u32 = 20;
 pub const Q4_MOE_F16: u32 = 21;
+pub const Q4_MOE_F32: u32 = 22;
+
+/// Single source of truth mapping any of the 23 `Canonical` GGUF formats to `qwen4_mm` (`FMT = 0..22`)
+/// across BOTH Vulkan CoopMat (`qwen4_mm.comp`) and Metal 4 (`qwen4_mm.metal`).
+pub fn canonical_mm_fmt(c: quant::Canonical) -> u32 {
+    use quant::Canonical::*;
+    match c {
+        Q8 => Q4_MM_Q8,
+        Q4K => Q4_MM_Q4K,
+        Q5K => Q4_MM_Q5K,
+        Q6K => Q4_MM_Q6K,
+        Bf16 => Q4_MM_BF16,
+        F32 => Q4_MM_F32,
+        F16 => Q4_MM_F16,
+        Nvfp4 => Q4_MM_NVFP4,
+        Iq4Xs => Q4_MM_IQ4XS,
+        Iq2S => Q4_MM_IQ2S,
+        Iq3Xxs => Q4_MM_IQ3XXS,
+        Iq3S => Q4_MM_IQ3S,
+        Q2K => Q4_MM_Q2K,
+        Q3K => Q4_MM_Q3K,
+        Iq2Xs => Q4_MM_IQ2XS,
+        Iq2Xxs => Q4_MM_IQ2XXS,
+        Iq1S => Q4_MM_IQ1S,
+        Iq1M => Q4_MM_IQ1M,
+        Q4_0 => Q4_MM_Q4_0,
+        Q4_1 => Q4_MM_Q4_1,
+        Q5_0 => Q4_MM_Q5_0,
+        Q5_1 => Q4_MM_Q5_1,
+        Iq4Nl => Q4_MM_IQ4NL,
+    }
+}
+
+/// Single source of truth mapping any of the 23 `Canonical` GGUF formats to `qwen4_moe_mm` (`FMT = 0..22`)
+/// across BOTH Vulkan CoopMat (`qwen4_moe_mm.comp`) and Metal 4 (`qwen4_moe_mm.metal`).
+pub fn canonical_moe_fmt(c: quant::Canonical) -> u32 {
+    use quant::Canonical::*;
+    match c {
+        Iq4Xs => Q4_MOE_IQ4XS,
+        Q4K => Q4_MOE_Q4K,
+        Q5K => Q4_MOE_Q5K,
+        Nvfp4 => Q4_MOE_NVFP4,
+        Q6K => Q4_MOE_Q6K,
+        Q8 => Q4_MOE_Q8,
+        Iq3S => Q4_MOE_IQ3S,
+        Q3K => Q4_MOE_Q3K,
+        Q2K => Q4_MOE_Q2K,
+        Iq3Xxs => Q4_MOE_IQ3XXS,
+        Iq2S => Q4_MOE_IQ2S,
+        Iq2Xs => Q4_MOE_IQ2XS,
+        Iq2Xxs => Q4_MOE_IQ2XXS,
+        Iq1S => Q4_MOE_IQ1S,
+        Iq1M => Q4_MOE_IQ1M,
+        Q4_0 => Q4_MOE_Q4_0,
+        Q4_1 => Q4_MOE_Q4_1,
+        Q5_0 => Q4_MOE_Q5_0,
+        Q5_1 => Q4_MOE_Q5_1,
+        Iq4Nl => Q4_MOE_IQ4NL,
+        Bf16 => Q4_MOE_BF16,
+        F16 => Q4_MOE_F16,
+        F32 => Q4_MOE_F32,
+    }
+}
+
+/// Single source of truth mapping 21 `Canonical` formats (`all except F32 & NVFP4`) to `gemv_id_misc` (`FMT = 0..20`)
+/// across BOTH Vulkan (`gemv_id_misc.comp`) and Metal 4 (`gemv_id_misc.metal`).
+pub fn canonical_misc_fmt(c: quant::Canonical) -> Option<u32> {
+    use crate::inkling::*;
+    use quant::Canonical::*;
+    Some(match c {
+        Q5_0 => MISC_Q5_0,
+        Iq4Nl => MISC_IQ4_NL,
+        Iq4Xs => MISC_IQ4_XS,
+        Q4K => MISC_Q4_K,
+        Q5K => MISC_Q5_K,
+        Q8 => MISC_Q8_0,
+        Q6K => MISC_Q6_K,
+        Q2K => MISC_Q2_K,
+        Iq3S => MISC_IQ3_S,
+        Q3K => MISC_Q3_K,
+        Q4_0 => MISC_Q4_0,
+        Q4_1 => MISC_Q4_1,
+        Q5_1 => MISC_Q5_1,
+        Iq3Xxs => MISC_IQ3_XXS,
+        Iq2S => MISC_IQ2_S,
+        Iq2Xs => MISC_IQ2_XS,
+        Iq2Xxs => MISC_IQ2_XXS,
+        Iq1S => MISC_IQ1_S,
+        Iq1M => MISC_IQ1_M,
+        Bf16 => MISC_BF16,
+        F16 => MISC_F16,
+        F32 | Nvfp4 => return None,
+    })
+}
+
+/// Returns `true` if `c` requires the IQ grid lookup table (`kernels::tables_u32()`).
+pub fn canonical_needs_iq_tab(c: quant::Canonical) -> bool {
+    matches!(
+        c,
+        quant::Canonical::Iq1S
+            | quant::Canonical::Iq1M
+            | quant::Canonical::Iq2Xxs
+            | quant::Canonical::Iq2Xs
+            | quant::Canonical::Iq2S
+            | quant::Canonical::Iq3Xxs
+            | quant::Canonical::Iq3S
+    )
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

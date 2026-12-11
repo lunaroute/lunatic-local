@@ -129,30 +129,16 @@ fn upload_concat_ba_f16(
 }
 
 fn misc_fmt(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Q5_0 => MISC_Q5_0,
-        Canonical::Iq4Nl => MISC_IQ4_NL,
-        Canonical::Iq4Xs => MISC_IQ4_XS,
-        Canonical::Q4K => MISC_Q4_K,
-        Canonical::Q5K => MISC_Q5_K,
-        Canonical::Q8 => MISC_Q8_0,
-        Canonical::Q6K => MISC_Q6_K,
-        Canonical::Q2K => MISC_Q2_K,
-        Canonical::Iq3S => MISC_IQ3_S,
-        Canonical::Q3K => MISC_Q3_K,
-        Canonical::Q4_0 => MISC_Q4_0,
-        Canonical::Q4_1 => MISC_Q4_1,
-        Canonical::Q5_1 => MISC_Q5_1,
-        Canonical::Iq3Xxs => MISC_IQ3_XXS,
-        Canonical::Iq2S => MISC_IQ2_S,
-        Canonical::Iq2Xs => MISC_IQ2_XS,
-        Canonical::Iq2Xxs => MISC_IQ2_XXS,
-        Canonical::Iq1S => MISC_IQ1_S,
-        Canonical::Iq1M => MISC_IQ1_M,
-        Canonical::Bf16 => MISC_BF16,
-        Canonical::F16 => MISC_F16,
-        other => bail!("unsupported Qwen3.5/3.6 expert quant {other:?}"),
-    })
+    canonical_misc_fmt(c).ok_or_else(|| anyhow::anyhow!("unsupported Qwen3.5/3.6 expert quant {c:?}"))
+}
+
+#[derive(Clone, Copy)]
+struct Q35DecAux {
+    i_dummy: usize,
+    i_tab: usize,
+    i_zero_ids: usize,
+    i_ones_rw: usize,
+    i_ones_ws: usize,
 }
 
 #[derive(Clone)]
@@ -172,8 +158,8 @@ impl DenseW {
         Ok(Self { ci, pi, canon, k, rows })
     }
 
-    /// Build a decode GEMV step supporting ALL 15 GGML formats (fast dp4a `L4T`/`IQ3`/`KQ`/`Q8` for `M=1`
-    /// and batched `gemv_generic_pipe` (`gy = m`) for `M > 1` or rare Unsloth Dynamic quants).
+    /// Build a decode GEMV step supporting ALL 23 canonical GGML formats (fast dp4a `L4T`/`IQ3`/`KQ`/`Q8`/`id_misc`/`nvfp4_id`
+    /// for both `M=1` and batched `M > 1`).
     #[allow(clippy::too_many_arguments)]
     fn pipe_m(
         &self,
@@ -185,9 +171,10 @@ impl DenseW {
         q8: usize,
         sa: usize,
         out: usize,
-        i_dummy: usize,
-        i_tab: usize,
+        aux: Q35DecAux,
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
+        let i_dummy = aux.i_dummy;
+        let i_tab = aux.i_tab;
         match self.canon {
             Canonical::Q8 => {
                 let one_row = self.rows <= 512 && self.k >= 2048;
@@ -257,8 +244,54 @@ impl DenseW {
                 let gx = if one_row { self.rows } else { self.rows.div_ceil(8) };
                 Ok((push_pipe(pipes, p), push, gx, 1))
             }
+            Canonical::Nvfp4 => {
+                let p = pipe_nvfp4_id_m(
+                    gpu,
+                    1,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[aux.i_zero_ids],
+                    &keep[aux.i_ones_ws],
+                    &keep[aux.i_ones_rw],
+                    &keep[out],
+                )?;
+                let pc = PcNvfp4Id {
+                    n_rows: self.rows,
+                    n_blocks64: self.k / 64,
+                    act_stride_u32: self.k / 4,
+                    sa_stride: self.k / 32,
+                    apply_rw: 1,
+                };
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), m))
+            }
+            other if canonical_misc_fmt(other).is_some() => {
+                let fmt = canonical_misc_fmt(other).unwrap();
+                let nb = self.k / other.block_elems() as u32;
+                let p = pipe_id_misc_m_tab(
+                    gpu,
+                    fmt,
+                    1,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[aux.i_zero_ids],
+                    &keep[aux.i_ones_rw],
+                    &keep[out],
+                    &keep[i_tab],
+                )?;
+                let pc = PcIdMisc {
+                    n_rows: self.rows,
+                    n_blocks: nb,
+                    act_stride_u32: self.k / 4,
+                    sa_stride: self.k / 32,
+                    apply_rw: 1,
+                };
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), m))
+            }
             other => {
-                // Generic `gemv.comp` with `gy = m` covers IQ4_XS/IQ3_* for M>1 plus IQ2_S/IQ2_XS/IQ4_NL/Q2_K!
                 let (p, push, gx) = kernels::gemv_generic_pipe(
                     gpu,
                     other,
@@ -291,6 +324,21 @@ impl ExpsW {
         let (ci, pi, canon, dims) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
         let k = dims[0] as u32;
         let rows = dims[1] as u32;
+        if canon == Canonical::F32 {
+            // Repack rare F32 MoE experts to BF16 so both decode `gemv_id_misc` and prefill `qwen4_moe_mm` work natively!
+            let e = sc.tensor(name).with_context(|| format!("missing sidecar tensor {name}"))?;
+            let raw = sc.codes(e);
+            let mut bf = Vec::with_capacity(raw.len() / 2);
+            for ch in raw.chunks_exact(4) {
+                let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                let bits = ((v.to_bits().wrapping_add(0x7FFF + ((v.to_bits() >> 16) & 1))) >> 16) as u16;
+                bf.extend_from_slice(&bits.to_le_bytes());
+            }
+            let b = gpu.alloc(bf.len().max(4) as u64)?;
+            gpu.write_buf(&b, &bf)?;
+            keep[ci] = b;
+            return Ok(Self { ci, pi: i_dummy, canon: Canonical::Bf16, k, rows });
+        }
         Ok(Self { ci, pi, canon, k, rows })
     }
 
@@ -308,8 +356,35 @@ impl ExpsW {
         out: usize,
         apply_rw: u32,
         k_exp: u32,
-        i_tab: usize,
+        aux: Q35DecAux,
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
+        if self.canon == Canonical::Nvfp4 {
+            let p = pipe_nvfp4_id_m(
+                gpu,
+                m,
+                &keep[self.ci],
+                &keep[self.pi],
+                &keep[q8],
+                &keep[sa],
+                &keep[ids_or_dedup],
+                &keep[aux.i_ones_ws],
+                &keep[rw],
+                &keep[out],
+            )?;
+            let pc = PcNvfp4Id {
+                n_rows: self.rows,
+                n_blocks64: self.k / 64,
+                act_stride_u32: if apply_rw != 0 || m > 1 { self.k / 4 } else { 0 },
+                sa_stride: if apply_rw != 0 || m > 1 { self.k / 32 } else { 0 },
+                apply_rw,
+            };
+            return Ok((
+                push_pipe(pipes, p),
+                bytemuck::bytes_of(&pc).to_vec(),
+                self.rows.div_ceil(8),
+                m * k_exp,
+            ));
+        }
         let fmt = misc_fmt(self.canon)?;
         let nb = if matches!(self.canon, Canonical::Bf16 | Canonical::F16) {
             self.k / 32
@@ -327,7 +402,7 @@ impl ExpsW {
             &keep[ids_or_dedup],
             &keep[rw],
             &keep[out],
-            &keep[i_tab],
+            &keep[aux.i_tab],
         )?;
         let pc = PcIdMisc {
             n_rows: self.rows,
@@ -513,6 +588,10 @@ impl Qwen35Gpu {
         let i_dummy = alloc_f32(&mut keep, gpu, 16)?;
         let i_tab = upload_u32(&mut keep, gpu, &kernels::tables_u32())?;
         let i_ones = upload_f32(&mut keep, gpu, &vec![1.0f32; m_cap])?;
+        let i_zero_ids = upload_u32(&mut keep, gpu, &vec![0u32; m_cap.max(16)])?;
+        let i_ones_rw = upload_f32(&mut keep, gpu, &vec![1.0f32; m_cap.max(16)])?;
+        let i_ones_ws = upload_f32(&mut keep, gpu, &vec![1.0f32; n_exp.max(1)])?;
+        let dec_aux = Q35DecAux { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_ones_ws };
 
         // Host embedding table
         let te = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd.weight")?;
@@ -738,23 +817,23 @@ impl Qwen35Gpu {
             let d = &keep[i_dummy];
             match ffn {
                 Q35FfnW::Dense { w_gate, w_up, w_down } => {
-                    let (pg, pug, gxg, gyg) = w_gate.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_ff_gate, i_dummy, i_tab)?;
-                    let (pu, puu, gxu, gyu) = w_up.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_ff_up, i_dummy, i_tab)?;
+                    let (pg, pug, gxg, gyg) = w_gate.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_ff_gate, dec_aux)?;
+                    let (pu, puu, gxu, gyu) = w_up.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_ff_up, dec_aux)?;
                     steps.push(Q35Step(pg, pug, gxg, gyg, true));
                     steps.push(Q35Step(pu, puu, gxu, gyu, false));
 
                     let p_sw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_ff_gate], &keep[i_ff_up], &keep[i_ff_gate], &keep[i_ff_q8], &keep[i_ff_sa], d)?);
                     steps.push(Q35Step(p_sw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_dense as u32, (n_ff_dense / 32) as u32, 0, 1, 0, 0.0, 0.0), (n_ff_dense as u32).div_ceil(256), m, true));
 
-                    let (pd, pud, gxd, gyd) = w_down.pipe_m(gpu, &keep, pipes, m, i_ff_gate, i_ff_q8, i_ff_sa, i_sub, i_dummy, i_tab)?;
+                    let (pd, pud, gxd, gyd) = w_down.pipe_m(gpu, &keep, pipes, m, i_ff_gate, i_ff_q8, i_ff_sa, i_sub, dec_aux)?;
                     steps.push(Q35Step(pd, pud, gxd, gyd, true));
                 }
                 Q35FfnW::Moe { w_router, w_gate_exps, w_up_exps, w_gate_up_exps, w_down_exps, shexp } => {
-                    let (pr, pur, gxr, gyr) = w_router.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_router, i_dummy, i_tab)?;
+                    let (pr, pur, gxr, gyr) = w_router.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_router, dec_aux)?;
                     steps.push(Q35Step(pr, pur, gxr, gyr, true));
                     if let Some(sh) = shexp {
-                        let (psg, pusg, gxsg, gysg) = sh.w_gate.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, i_dummy, i_tab)?;
-                        let (psu, pusu, gxsu, gysu) = sh.w_up.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_up, i_dummy, i_tab)?;
+                        let (psg, pusg, gxsg, gysg) = sh.w_gate.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, dec_aux)?;
+                        let (psu, pusu, gxsu, gysu) = sh.w_up.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_up, dec_aux)?;
                         steps.push(Q35Step(psg, pusg, gxsg, gysg, false));
                         steps.push(Q35Step(psu, pusu, gxsu, gysu, false));
                     }
@@ -770,15 +849,15 @@ impl Qwen35Gpu {
 
                     let ids_idx = if m > 1 { i_exp_dedup } else { i_exp_ids };
                     if let Some(gu) = w_gate_up_exps {
-                        let (pgu, pugu, gxgu, gygu) = gu.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32, i_tab)?;
+                        let (pgu, pugu, gxgu, gygu) = gu.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32, dec_aux)?;
                         steps.push(Q35Step(pgu, pugu, gxgu, gygu, true));
                         let p_esw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_ff_gate], d, d, &keep[i_ff_q8], &keep[i_ff_sa], d)?);
                         steps.push(Q35Step(p_esw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_exp as u32, (n_ff_exp / 32) as u32, 1, 0, 0, 0.0, 0.0), (n_ff_exp as u32).div_ceil(256), m * k_exp as u32, true));
                     } else {
                         let ge = w_gate_exps.as_ref().unwrap();
                         let ue = w_up_exps.as_ref().unwrap();
-                        let (pge, puge, gxge, gyge) = ge.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32, i_tab)?;
-                        let (pue, puue, gxue, gyue) = ue.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_up, 0, k_exp as u32, i_tab)?;
+                        let (pge, puge, gxge, gyge) = ge.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32, dec_aux)?;
+                        let (pue, puue, gxue, gyue) = ue.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_up, 0, k_exp as u32, dec_aux)?;
                         steps.push(Q35Step(pge, puge, gxge, gyge, true));
                         steps.push(Q35Step(pue, puue, gxue, gyue, false));
                         let p_esw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_ff_gate], &keep[i_ff_up], d, &keep[i_ff_q8], &keep[i_ff_sa], d)?);
@@ -786,10 +865,10 @@ impl Qwen35Gpu {
                     }
 
                     if let Some(sh) = shexp {
-                        let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_gate, i_sh_q8, i_sh_sa, i_sh_down, i_dummy, i_tab)?;
+                        let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_gate, i_sh_q8, i_sh_sa, i_sh_down, dec_aux)?;
                         steps.push(Q35Step(psd, pusd, gxsd, gysd, false));
                     }
-                    let (pde, pude, gxde, gyde) = w_down_exps.pipe_m(gpu, &keep, pipes, m, i_ff_q8, i_ff_sa, ids_idx, i_exp_rw, i_exp_down, 1, k_exp as u32, i_tab)?;
+                    let (pde, pude, gxde, gyde) = w_down_exps.pipe_m(gpu, &keep, pipes, m, i_ff_q8, i_ff_sa, ids_idx, i_exp_rw, i_exp_down, 1, k_exp as u32, dec_aux)?;
                     steps.push(Q35Step(pde, pude, gxde, gyde, true));
 
                     let sh_gw = shexp.as_ref().map(|s| &keep[s.i_gate_inp]).unwrap_or(d);
@@ -813,9 +892,9 @@ impl Qwen35Gpu {
                                w_out: &DenseW,
                                frame_buf: usize|
          -> Result<()> {
-            let (pq, puq, gxq, gyq) = w_q.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_q_full, i_dummy, i_tab)?;
-            let (pk, puk, gxk, gyk) = w_k.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_k_in, i_dummy, i_tab)?;
-            let (pv, puv, gxv, gyv) = w_v.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_v_in, i_dummy, i_tab)?;
+            let (pq, puq, gxq, gyq) = w_q.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_q_full, dec_aux)?;
+            let (pk, puk, gxk, gyk) = w_k.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_k_in, dec_aux)?;
+            let (pv, puv, gxv, gyv) = w_v.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_v_in, dec_aux)?;
             steps.push(Q35Step(pq, puq, gxq, gyq, true));
             steps.push(Q35Step(pk, puk, gxk, gyk, false));
             steps.push(Q35Step(pv, puv, gxv, gyv, false));
@@ -879,7 +958,7 @@ impl Qwen35Gpu {
                 steps.push(Q35Step(p_fb, bytemuck::bytes_of(&pc_fb).to_vec(), nh as u32, m, true));
             }
 
-            let (po, puo, gxo, gyo) = w_out.pipe_m(gpu, &keep, pipes, m, i_gate_buf, i_attn_q8, i_attn_sa, i_sub, i_dummy, i_tab)?;
+            let (po, puo, gxo, gyo) = w_out.pipe_m(gpu, &keep, pipes, m, i_gate_buf, i_attn_q8, i_attn_sa, i_sub, dec_aux)?;
             steps.push(Q35Step(po, puo, gxo, gyo, true));
             Ok(())
         };
@@ -895,9 +974,9 @@ impl Qwen35Gpu {
 
                 match &blk.mixer {
                     Q35MixerW::Gdn { gdn_idx, w_qkv, w_gate, w_ba, i_ssm_conv, i_ssm_dt, i_ssm_a, i_ssm_norm, w_out } => {
-                        let (pqkv, puqkv, gxqkv, gyqkv) = w_qkv.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_qkv, i_dummy, i_tab)?;
-                        let (pz, puz, gxz, gyz) = w_gate.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_z, i_dummy, i_tab)?;
-                        let (pba, puba, gxba, gyba) = w_ba.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_ba, i_dummy, i_tab)?;
+                        let (pqkv, puqkv, gxqkv, gyqkv) = w_qkv.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_qkv, dec_aux)?;
+                        let (pz, puz, gxz, gyz) = w_gate.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_z, dec_aux)?;
+                        let (pba, puba, gxba, gyba) = w_ba.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_ba, dec_aux)?;
                         steps.push(Q35Step(pqkv, puqkv, gxqkv, gyqkv, true));
                         steps.push(Q35Step(pz, puz, gxz, gyz, false));
                         steps.push(Q35Step(pba, puba, gxba, gyba, false));
@@ -917,7 +996,7 @@ impl Qwen35Gpu {
                         let p_ng = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_GDN_NORM_GATE_Q, m, &keep[i_gdn_out], &keep[i_z], &keep[*i_ssm_norm], &keep[i_gdn_q8], &keep[i_gdn_sa], &keep[i_gdn_out])?);
                         steps.push(Q35Step(p_ng, q4_op_push(Q4_OP_GDN_NORM_GATE_Q, ds as u32, nv as u32, 0, val_dim as u32, 3, eps, 0.0), nv as u32, m, true));
 
-                        let (po, puo, gxo, gyo) = w_out.pipe_m(gpu, &keep, pipes, m, i_gdn_out, i_gdn_q8, i_gdn_sa, i_sub, i_dummy, i_tab)?;
+                        let (po, puo, gxo, gyo) = w_out.pipe_m(gpu, &keep, pipes, m, i_gdn_out, i_gdn_q8, i_gdn_sa, i_sub, dec_aux)?;
                         steps.push(Q35Step(po, puo, gxo, gyo, true));
                     }
                     Q35MixerW::Attn { attn_idx, w_q, w_k, w_v, i_qk_norms, w_out } => {
@@ -936,7 +1015,7 @@ impl Qwen35Gpu {
             let p_on = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_RMS_NORM_Q, m, &keep[i_h], &keep[i_output_norm], &keep[i_h_norm], &keep[i_cur_q8], &keep[i_cur_sa], &keep[i_sub])?);
             steps.push(Q35Step(p_on, q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, u32::from(!is_moe), 0, 0, 0, eps, 0.0), 1, m, true));
 
-            let (plm, pulm, gxlm, gylm) = w_lm_head.pipe_m(gpu, &keep, pipes, m, i_h_norm, i_cur_q8, i_cur_sa, i_logits, i_dummy, i_tab)?;
+            let (plm, pulm, gxlm, gylm) = w_lm_head.pipe_m(gpu, &keep, pipes, m, i_h_norm, i_cur_q8, i_cur_sa, i_logits, dec_aux)?;
             steps.push(Q35Step(plm, pulm, gxlm, gylm, true));
 
             let p_am1 = push_pipe(pipes, pipe_ink_op_spec(gpu, OP_SOFTCAP_ARGMAX, &keep[i_logits], &keep[i_am_vals], d, &keep[i_am_idxs], d, d)?);
@@ -970,7 +1049,7 @@ impl Qwen35Gpu {
             let d = &keep[i_dummy];
             let p_on = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_RMS_NORM_Q, 1, &keep[i_h], &keep[i_output_norm], &keep[i_h_norm], &keep[i_cur_q8], &keep[i_cur_sa], d)?);
             st.push(Q35Step(p_on, q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, 0, 0, 0, 0, eps, 0.0), 1, 1, false));
-            let (plm, pulm, gxlm, gylm) = w_lm_head.pipe_m(gpu, &keep, &mut pipes, 1, i_h_norm, i_cur_q8, i_cur_sa, i_logits, i_dummy, i_tab)?;
+            let (plm, pulm, gxlm, gylm) = w_lm_head.pipe_m(gpu, &keep, &mut pipes, 1, i_h_norm, i_cur_q8, i_cur_sa, i_logits, dec_aux)?;
             st.push(Q35Step(plm, pulm, gxlm, gylm, true));
             let p_am1 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SOFTCAP_ARGMAX, &keep[i_logits], &keep[i_am_vals], d, &keep[i_am_idxs], d, d)?);
             let p_am2 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &keep[i_am_vals], d, d, &keep[i_am_idxs], &keep[i_argmax], d)?);
@@ -985,7 +1064,7 @@ impl Qwen35Gpu {
             let d = &keep[i_dummy];
             let p_prep = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_MTP_PREP_Q, 1, &keep[i_mtp_tok_emb], &keep[i_mtp_h_in], &keep[m.i_enorm_hnorm], &keep[i_mtp_eh_q8], &keep[i_mtp_eh_sa], &keep[i_mtp_eh_f32])?);
             st.push(Q35Step(p_prep, q4_op_push(Q4_OP_MTP_PREP_Q, e as u32, 1, 1, 0, 0, eps, 0.0), 1, 1, false));
-            let (peh, pueh, gxeh, gyeh) = m.w_eh_proj.pipe_m(gpu, &keep, &mut pipes, 1, i_mtp_eh_f32, i_mtp_eh_q8, i_mtp_eh_sa, i_mtp_h, i_dummy, i_tab)?;
+            let (peh, pueh, gxeh, gyeh) = m.w_eh_proj.pipe_m(gpu, &keep, &mut pipes, 1, i_mtp_eh_f32, i_mtp_eh_q8, i_mtp_eh_sa, i_mtp_h, dec_aux)?;
             st.push(Q35Step(peh, pueh, gxeh, gyeh, true));
 
             let p_an = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_RMS_NORM_Q, 1, &keep[i_mtp_h], &keep[m.i_attn_norm], &keep[i_cur], &keep[i_cur_q8], &keep[i_cur_sa], d)?);
@@ -999,7 +1078,7 @@ impl Qwen35Gpu {
             let p_sn = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_RMS_NORM_Q, 1, &keep[i_mtp_h], &keep[m.i_shared_head_norm], &keep[i_cur], &keep[i_cur_q8], &keep[i_cur_sa], &keep[i_sub])?);
             st.push(Q35Step(p_sn, q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, u32::from(!is_moe), 0, 0, 0, eps, 0.0), 1, 1, true));
 
-            let (plm, pulm, gxlm, gylm) = w_lm_head.pipe_m(gpu, &keep, &mut pipes, 1, i_cur, i_cur_q8, i_cur_sa, i_logits, i_dummy, i_tab)?;
+            let (plm, pulm, gxlm, gylm) = w_lm_head.pipe_m(gpu, &keep, &mut pipes, 1, i_cur, i_cur_q8, i_cur_sa, i_logits, dec_aux)?;
             st.push(Q35Step(plm, pulm, gxlm, gylm, true));
             let p_am1 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SOFTCAP_ARGMAX, &keep[i_logits], &keep[i_am_vals], d, &keep[i_am_idxs], d, d)?);
             let p_am2 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &keep[i_am_vals], d, d, &keep[i_am_idxs], &keep[i_mtp_argmax], d)?);

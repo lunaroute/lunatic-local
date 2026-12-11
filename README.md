@@ -25,11 +25,14 @@ kernels, native speculative decoding, and zero-bloat serving.
   (weight values are never altered; secondary-shard Qwen4 `per_layer_token_embd.weight` stays out of
   `.qsc` and streams via `pread`).
 - **Bandwidth-saturated quantized kernels & hardware matrix prefill across all 23 canonical formats:**
-  - Full decode/verify and Apple Silicon `simdgroup_matrix` prefill coverage for `BF16`, `F16`, `F32`,
-    `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`,
-    `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, and `IQ1_S` (including mixed
-    `Q4_K`+`Q6_K` or unquantized `BF16` 3D MoE experts and external `mtp-*.gguf` sidecar heads),
-    reaching **99.8%** of M4's physical DRAM ceiling (`96.2 / 96.4 GB/s`) and **90.2%** on RDNA 3.5.
+  - Full decode/verify and hardware matrix prefill coverage across **CUDA** (`sm_120a` + `sm_86`, `TP=1`/`TP=2`),
+    **Vulkan CoopMat** (Intel XMX / AMD RDNA 3/3.5 WMMA), and **Apple Silicon Metal 4** across **all model families**
+    (`Qwen4`, `Qwen3.5/3.8` dense, `Qwen3.5/3.6` MoE, `Flint v1.1`, `Inkling-2-Mini`, `DSpark`, `DFlash`) for
+    `BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`,
+    `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, and `IQ1_S` (including mixed
+    per-tensor/mismatched `gate`/`up`/`down` or unquantized `BF16`/`F16`/`F32` 3D MoE experts and external
+    `mtp-*.gguf` sidecar heads), reaching **99.8%** of M4's physical DRAM ceiling (`96.2 / 96.4 GB/s`) and
+    **90.2%** on RDNA 3.5.
   - Wave32 `VK_KHR_cooperative_matrix` (`16×16×16` `s8×s8→s32` INT8 WMMA + FP16 WMMA
     FlashAttention-2 prefill) with fused `gate+up→SiTU→Q8` MoE epilogues, dedicated Async
     Compute Engine (`ACE`) queue selection, and automatic portable `dp4a` fallback (`LUNATIC_WMMA=0`).

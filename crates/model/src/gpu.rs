@@ -1614,10 +1614,7 @@ fn add_matvec_b(
                 plan.rows.div_ceil(8),
             ),
         );
-    } else if cfg!(target_os = "macos")
-        && matches!(plan.canonical, Canonical::F16 | Canonical::Bf16)
-        && k % 4 == 0
-    {
+    } else if matches!(plan.canonical, Canonical::F16 | Canonical::Bf16) && k % 4 == 0 {
         let one_row = plan.rows <= 264;
         let is_f16 = plan.canonical == Canonical::F16;
         let groups = if one_row { plan.rows } else { plan.rows.div_ceil(8) };

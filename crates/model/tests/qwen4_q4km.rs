@@ -418,8 +418,8 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 #[test]
 fn qwen4_q4km_q6k_experts_and_quantized_ple_3way_parity() -> Result<()> {
     let gpu = match Gpu::new() {
-        Ok(g) => g,
-        Err(_) => return Ok(()),
+        Ok(g) if g.subgroup.1 >= 32 => g,
+        _ => return Ok(()),
     };
 
     let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_q4km_{}", std::process::id()));
@@ -659,8 +659,8 @@ fn all_21_qwen4_formats_kernel_parity_against_cpu_dequant() -> Result<()> {
     use vk::Item;
 
     let gpu = match Gpu::new() {
-        Ok(g) => g,
-        Err(_) => return Ok(()),
+        Ok(g) if g.subgroup.1 >= 32 => g,
+        _ => return Ok(()),
     };
 
     let tab = kernels::tables_u32();
@@ -758,8 +758,7 @@ fn all_21_qwen4_formats_kernel_parity_against_cpu_dequant() -> Result<()> {
         let cos_misc = cosine(&cpu_misc, &gpu_misc);
         assert!(cos_misc > 0.9999, "gemv_id_misc {canon:?} cosine too low: {cos_misc}");
 
-        // 2. qwen4_mm + qwen4_moe_mm hardware-matrix prefill parity on macOS
-        #[cfg(target_os = "macos")]
+        // 2. qwen4_mm + qwen4_moe_mm hardware-matrix prefill parity (both Vulkan CoopMat and Metal 4!)
         if gpu.coopmat.supported {
             let wr = &w_f32;
             let cpu_mm: Vec<f32> = (0..n_tok)
@@ -798,8 +797,8 @@ fn all_21_qwen4_formats_kernel_parity_against_cpu_dequant() -> Result<()> {
 fn qwen4_3shard_split_and_exotic_quants_end_to_end_parity() -> Result<()> {
     use quant::Canonical::*;
     let gpu = match Gpu::new() {
-        Ok(g) => g,
-        Err(_) => return Ok(()),
+        Ok(g) if g.subgroup.1 >= 32 => g,
+        _ => return Ok(()),
     };
 
     let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_3shard_{}", std::process::id()));
