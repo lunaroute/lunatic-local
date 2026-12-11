@@ -1675,7 +1675,6 @@ impl Qwen4Gpu {
         };
 
         let df2_pf_taps = dflash2.as_ref().map(|df| (df.taps_buf(), df.cfg.target_layers.as_slice()));
->>>>>>> 26db42f (feat(qwen4-metal): native DFlash 2 block-8 speculative decoding, FP16 ReplaySSM, BurstEdit & UMA upgrades)
         let prefill = if gpu.coopmat.supported && (gpu.coopmat.f16_m == 8 || gpu.coopmat.f16_m == 16) {
             match Qwen4Prefill::new(
                 cfg,

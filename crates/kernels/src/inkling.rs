@@ -79,6 +79,7 @@ pub const MISC_IQ1_S: u32 = 17;
 pub const MISC_IQ1_M: u32 = 18;
 pub const MISC_BF16: u32 = 19;
 pub const MISC_F16: u32 = 20;
+pub const MISC_F32: u32 = 21;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

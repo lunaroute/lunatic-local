@@ -328,6 +328,7 @@ struct DenseW {
 
 #[derive(Clone, Copy)]
 struct InkDecAux {
+    i_dummy: usize,
     i_tab: usize,
     i_zero_ids: usize,
     i_ones_rw: usize,
@@ -380,7 +381,7 @@ impl DenseW {
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
-            Canonical::F32 => {
+            Canonical::F32 if x_f32 != aux.i_dummy => {
                 let d = &keep[self.pi];
                 let p = pipe_ink_op_m(gpu, OP_GEMV_F32, m, &keep[self.ci], &keep[x_f32], &keep[out], d, d, d)?;
                 let one_row = self.rows <= 128;
@@ -410,9 +411,9 @@ impl DenseW {
                 };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), m))
             }
-            other if kernels::qwen4::canonical_misc_fmt(other).is_some() => {
-                let fmt = kernels::qwen4::canonical_misc_fmt(other).unwrap();
-                let nb = if matches!(other, Canonical::Bf16 | Canonical::F16) {
+            other if kernels::qwen4::canonical_misc_fmt(other).is_some() || other == Canonical::F32 => {
+                let fmt = kernels::qwen4::canonical_misc_fmt(other).unwrap_or(MISC_F32);
+                let nb = if matches!(other, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
                     self.k / 32
                 } else {
                     self.k / other.block_elems() as u32
@@ -582,7 +583,7 @@ impl InklingGpu {
         };
         let i_ones_rw = upload_f32(&mut keep, gpu, &vec![1.0f32; m_cap.max(16)])?;
         let i_ones_ws = upload_f32(&mut keep, gpu, &vec![1.0f32; n_exp.max(1)])?;
-        let dec_aux = InkDecAux { i_tab, i_zero_ids, i_ones_rw, i_ones_ws };
+        let dec_aux = InkDecAux { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_ones_ws };
         let i_frame = alloc_f32(&mut keep, gpu, 6144)?; // [0..2048): pos0+taus, [2048..4096): pos[m], [4096..6144): seq_id[m]
         // Scratch / activation planes sized for m_cap (only ~21 MB total at m_cap=4!)
         let i_cur = alloc_f32(&mut keep, gpu, m_cap * e)?;
@@ -686,7 +687,7 @@ impl InklingGpu {
         // ---- Upload the 24 physical layers ONCE ----
         let load_dense = |keep: &mut Vec<Buf>, name: &str| -> Result<DenseW> {
             let e_sc = sc.tensor(name).with_context(|| format!("missing {name}"))?;
-            if matches!(e_sc.canonical, Canonical::Bf16 | Canonical::F16) {
+            if matches!(e_sc.canonical, Canonical::Bf16 | Canonical::F16) && !name.ends_with("attn_output.weight") {
                 // Lossless bf16/f16 -> f32 for small projections (e.g. sinks/conv/router)
                 let v = dequant_gguf_f32(g, name)?;
                 let ci = upload_f32(keep, gpu, &v)?;

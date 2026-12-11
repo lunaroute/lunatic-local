@@ -214,31 +214,35 @@ impl GpuPrefill {
             gb_spec_bufs.push(alloc_bytes(&mut keep, gpu, (max_spec * 2 * hv * 4) as u64)?);
         }
 
+        let i_ones_ws = upload_f32(&mut keep, gpu, &[1.0f32; 4])?;
+
         let make_mm_bn = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, bn: u32| -> Result<MmOp> {
             let plan = Resident::plan(sc, name)?;
             let fmt = mm_fmt(plan.canonical)?;
             let meta = dec.matvecs.iter().find(|m| m.name == name).with_context(|| format!("missing trunk matvec {name}"))?;
             let (codes, params, tab) = (&meta.keep[0], &meta.keep[1], &meta.keep[2]);
-            let bm = if cfg!(target_os = "macos") && bn == 4 {
+            let aux_in = if plan.canonical == Canonical::Nvfp4 { &keep[i_ones_ws] } else { tab };
+            let bm = if cfg!(target_os = "macos") && bn == 4 && plan.canonical != Canonical::Nvfp4 {
                 4
             } else if cfg!(target_os = "macos") && bn <= 16 {
                 32
             } else {
                 64
             };
+            let eff_bn = if cfg!(target_os = "macos") && bn == 4 && plan.canonical == Canonical::Nvfp4 { 8 } else { bn };
             let p = pipe_q4_mm_acc(
                 gpu,
                 fmt,
                 true,
                 u32::from(out_f16),
                 bm,
-                bn,
+                eff_bn,
                 false,
                 codes,
                 params,
                 &keep[x_idx],
                 &keep[y_idx],
-                tab,
+                aux_in,
                 &keep[i_dummy],
             )?;
             let pi = push_pipe(pipes, p);
@@ -311,7 +315,7 @@ impl GpuPrefill {
                     keep.push(pb);
                     let pi = keep.len() - 1;
                     let meta_g = dec.matvecs.iter().find(|m| m.name == g_name).context("missing trunk ffn_gate")?;
-                    let tab = &meta_g.keep[2];
+                    let tab = if eg.canonical == Canonical::Nvfp4 { &keep[i_ones_ws] } else { &meta_g.keep[2] };
                     let p64 = push_pipe(
                         &mut pipes,
                         pipe_q4_mm_acc(gpu, fmt, true, 1, 64, 64, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
@@ -324,10 +328,14 @@ impl GpuPrefill {
                         &mut pipes,
                         pipe_q4_mm_acc(gpu, fmt, true, 1, 32, 8, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
                     );
-                    let p4 = push_pipe(
-                        &mut pipes,
-                        pipe_q4_mm_acc(gpu, fmt, true, 1, 4, 4, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
-                    );
+                    let p4 = if eg.canonical == Canonical::Nvfp4 {
+                        p8
+                    } else {
+                        push_pipe(
+                            &mut pipes,
+                            pipe_q4_mm_acc(gpu, fmt, true, 1, 4, 4, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                        )
+                    };
                     Some((MmOp { pipe: p64, rows: tot_rows, k }, [p4, p8, p16]))
                 }
                 _ => None,

@@ -200,9 +200,9 @@ impl FlDenseW {
                 let gx = if one_row { self.rows } else { self.rows.div_ceil(8) };
                 Ok((push_pipe(pipes, p), push, gx, 1))
             }
-            other if canonical_misc_fmt(other).is_some() => {
-                let fmt = canonical_misc_fmt(other).unwrap();
-                let nb = if matches!(other, Canonical::Bf16 | Canonical::F16) {
+            other if canonical_misc_fmt(other).is_some() || other == Canonical::F32 => {
+                let fmt = canonical_misc_fmt(other).unwrap_or(MISC_F32);
+                let nb = if matches!(other, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
                     self.k / 32
                 } else {
                     self.k / other.block_elems() as u32
@@ -619,15 +619,16 @@ impl FlintGpu {
         // ---- Build static M=1 decode command buffer (~600 dispatches!) ----
         let d = &keep[i_dummy];
         let mut steps_m1: Vec<FlStep> = Vec::with_capacity(700);
-        // Layer 0 initial RMSNorm_Q
+        // Layer 0 initial RMSNorm_Q (`pc.a1 = 1` populates `i_xn` alongside `i_xn_q8/sa` for F32/F16/BF16 QKV!)
         {
             let p = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_Q, kv_q8, &keep[i_h], &keep[layers[0].i_attn_norm], d, &keep[i_xn], &keep[i_xn_q8], &keep[i_xn_sa], d, d)?);
-            steps_m1.push(FlStep(p, q4_op_push(FL_OP_RMSNORM_Q, e as u32, 0, 0, 0, 0, eps, 0.0), 1, 1, false));
+            steps_m1.push(FlStep(p, q4_op_push(FL_OP_RMSNORM_Q, e as u32, 1, 0, 0, 0, eps, 0.0), 1, 1, false));
         }
 
         for (il, lyr) in layers.iter().enumerate() {
-            // Q, K, V in parallel (post-MoE layers only populate `i_xn_q8/sa`, so pass `i_dummy` for f32 `x` when `il > n_dense`)
-            let qkv_xf32 = if il == 0 { i_xn } else { i_dummy };
+            // Q, K, V in parallel (post-MoE layers only populate `i_xn_q8/sa`, so pass `i_dummy` when prev layer was MoE)
+            let prev_was_moe = il > 0 && matches!(layers[il - 1].ffn, FlFfnW::Moe { .. });
+            let qkv_xf32 = if !prev_was_moe { i_xn } else { i_dummy };
             let (pq, pushq, gqx, gqy) = lyr.w_q.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_q, i_zero_id, i_one_f32, i_dummy, i_tab)?;
             let (pk, pushk, gkx, gky) = lyr.w_k.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_k, i_zero_id, i_one_f32, i_dummy, i_tab)?;
             let (pv, pushv, gvx, gvy) = lyr.w_v.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_v, i_zero_id, i_one_f32, i_dummy, i_tab)?;
@@ -685,7 +686,7 @@ impl FlintGpu {
                     let (pd, pushd, gdx, gdy) = w_down.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_ffn_q8, i_ffn_sa, i_attn_out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
                     steps_m1.push(FlStep(pd, pushd, gdx, gdy, true));
                     let p_r2 = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RES_ADD_RMSNORM_Q, kv_q8, &keep[i_h], &keep[i_attn_out], &keep[next_norm_buf], &keep[i_xn], &keep[i_xn_q8], &keep[i_xn_sa], d, d)?);
-                    steps_m1.push(FlStep(p_r2, q4_op_push(FL_OP_RES_ADD_RMSNORM_Q, e as u32, 0, 0, 0, 0, eps, 0.0), 1, 1, true));
+                    steps_m1.push(FlStep(p_r2, q4_op_push(FL_OP_RES_ADD_RMSNORM_Q, e as u32, 1, 0, 0, 0, eps, 0.0), 1, 1, true));
                 }
                 FlFfnW::Moe { w_router, w_gate_exps, w_up_exps, w_down_exps, w_sh_gate, w_sh_up, w_sh_down } => {
                     let (prt, pushrt, grtx, grty) = w_router.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_router, i_zero_id, i_one_f32, i_dummy, i_tab)?;
@@ -975,7 +976,13 @@ impl FlintGpu {
         let ver_out_pi = push_pipe(&mut pipes, pipe_q4_mm_acc(gpu, w_out.mm_fmt()?, true, 0, 128, 32, false, &keep[w_out.ci], &keep[w_out.pi], &bufs[i_pf_xn_f16], &bufs[i_ver_logits], ver_out_ws, d)?);
         let ver_am_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_ARGMAX_ROWS, kv_q8, &bufs[i_ver_logits], d, d, &bufs[i_ver_argmax], d, d, d, d)?);
 
-        let attn_bq = if gpu.coopmat.f16_m == 16 || (gpu.coopmat.f16_m != 8 && gpu.subgroup.0 >= 32) { 64u32 } else { 32u32 };
+        let attn_bq = if !cfg!(target_os = "macos")
+            && (gpu.coopmat.f16_m == 16 || (gpu.coopmat.f16_m != 8 && gpu.subgroup.0 >= 32))
+        {
+            64u32
+        } else {
+            32u32
+        };
         Ok(FlPrefill {
             pipes,
             bufs,

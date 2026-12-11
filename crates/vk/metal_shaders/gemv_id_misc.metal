@@ -87,7 +87,9 @@ kernel void main0(
         }
     }
 
-    uint as0 = (pc.apply_rw == 0u) ? (sl[0] >> 3u) : sl[0];
+    uint rw_lo = pc.apply_rw & 0xFFu;
+    uint act_ov = pc.apply_rw >> 8u;
+    uint as0 = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[0] >> 3u) : sl[0]);
     uint ao0 = as0 * pc.act_stride_u32;
     uint so0 = as0 * pc.sa_stride;
 
@@ -105,9 +107,9 @@ kernel void main0(
         pair_tab[tid] = half2(half(tid & 15u), half((tid >> 4u) & 15u));
     }
 
-    uint k_u32 = (FMT == 0u || FMT == 1u || FMT == 5u || FMT == 10u || FMT == 11u || FMT == 12u || FMT == 19u || FMT == 20u)
+    uint k_u32 = (FMT == 0u || FMT == 1u || FMT == 5u || FMT == 10u || FMT == 11u || FMT == 12u || FMT >= 19u)
         ? (pc.n_blocks * 8u) : (pc.n_blocks * 64u);
-    uint k_sc  = (FMT == 0u || FMT == 1u || FMT == 5u || FMT == 10u || FMT == 11u || FMT == 12u || FMT == 19u || FMT == 20u)
+    uint k_sc  = (FMT == 0u || FMT == 1u || FMT == 5u || FMT == 10u || FMT == 11u || FMT == 12u || FMT >= 19u)
         ? pc.n_blocks        : (pc.n_blocks * 8u);
     bool use_sh       = (cnt == 1u) && (k_u32 <= K_WORDS_HALF);
     bool use_sh_multi = (cnt > 1u)  && (cnt * k_u32 <= K_WORDS_HALF);
@@ -377,7 +379,7 @@ kernel void main0(
 #endif
         acc = simd_sum(acc);
         if (lane == 0u) {
-            if (pc.apply_rw != 0u) acc *= rwb[sl[0]];
+            if (rw_lo != 0u) acc *= rwb[sl[0]];
             outv[sl[0] * pc.n_rows + row] = acc;
         }
         return;
@@ -387,7 +389,7 @@ kernel void main0(
     float acc_m[M];
     #pragma unroll
     for (uint k = 0u; k < M; ++k) {
-        uint ask = (pc.apply_rw == 0u) ? (sl[k] >> 3u) : sl[k];
+        uint ask = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
         ao[k] = ask * pc.act_stride_u32;
         so[k] = ask * pc.sa_stride;
         acc_m[k] = 0.0f;
@@ -917,7 +919,7 @@ kernel void main0(
             }
         }
     }
-#else
+#elif SPEC_0 == 19u || SPEC_0 == 20u
     // FMT == 19u: BF16, FMT == 20u: F16 (32 elems = 16 u32 words per blk, 0B params)
     uint lb = lane >> 2u, sub = lane & 3u;
     uint cbase = total_row * pc.n_blocks * 16u;
@@ -944,12 +946,29 @@ kernel void main0(
             }
         }
     }
+#else
+    // FMT == 21u: F32 (32 elems = 32 u32 words per blk, 0B params)
+    uint lb = lane >> 2u, sub = lane & 3u;
+    uint cbase = total_row * pc.n_blocks * 32u;
+    for (uint base = 0u; base < pc.n_blocks; base += 8u) {
+        uint blk = base + lb;
+        if (blk < pc.n_blocks) {
+            uint co = cbase + blk * 32u + sub * 8u;
+            float4 w0 = *reinterpret_cast<device const float4*>(codes + co);
+            float4 w1 = *reinterpret_cast<device const float4*>(codes + co + 4u);
+            for (uint k = 0u; k < cnt; ++k) {
+                int2 av = *reinterpret_cast<device const int2*>(act + ao[k] + blk * 8u + sub * 2u);
+                float4 p = fma(w1, float4(as_type<char4>(av.y)), w0 * float4(as_type<char4>(av.x)));
+                acc_m[k] = fma(asc[so[k] + blk], (p.x + p.y) + (p.z + p.w), acc_m[k]);
+            }
+        }
+    }
 #endif
 
     for (uint k = 0u; k < cnt; ++k) {
         float v = simd_sum(acc_m[k]);
         if (lane == 0u) {
-            if (pc.apply_rw != 0u) v *= rwb[sl[k]];
+            if (rw_lo != 0u) v *= rwb[sl[k]];
             outv[sl[k] * pc.n_rows + row] = v;
         }
     }

@@ -450,6 +450,33 @@ inline void decode_w8_sub(
 }
 #endif
 
+inline void decode_nvfp4_32(
+    uint sub,
+    uint row,
+    uint k_cur,
+    uint K,
+    device const uint* codes,
+    device const uint* params,
+    threadgroup half2* sb_base
+) {
+    uint n_b64  = K >> 6u;
+    uint b64    = k_cur >> 6u;
+    uint half64 = (k_cur >> 5u) & 1u;
+    uint sb_loc = sub >> 1u;
+    uint hsub   = sub & 1u;
+    uint sb     = half64 * 2u + sb_loc;
+    uint dbyte  = (params[row * n_b64 + b64] >> (sb * 8u)) & 0xFFu;
+    float d     = ue4m3_half(dbyte);
+    uint raw    = codes[(row * n_b64 + b64) * 8u + sb * 2u + hsub];
+    uint nlo    = raw & 0x0F0F0F0Fu;
+    uint nhi    = (raw >> 4u) & 0x0F0F0F0Fu;
+    threadgroup half2* sb_dst = sb_base + sb_loc * 8u;
+    sb_dst[hsub * 2u + 0u]      = half2(float2(e2m1_f(nlo & 15u),         e2m1_f((nlo >>  8u) & 15u)) * d);
+    sb_dst[hsub * 2u + 1u]      = half2(float2(e2m1_f((nlo >> 16u) & 15u), e2m1_f((nlo >> 24u) & 15u)) * d);
+    sb_dst[4u + hsub * 2u + 0u] = half2(float2(e2m1_f(nhi & 15u),         e2m1_f((nhi >>  8u) & 15u)) * d);
+    sb_dst[4u + hsub * 2u + 1u] = half2(float2(e2m1_f((nhi >> 16u) & 15u), e2m1_f((nhi >> 24u) & 15u)) * d);
+}
+
 inline void load_w_tile(
     uint tid,
     uint lane,
@@ -475,7 +502,10 @@ inline void load_w_tile(
             sh_a[dst + 2u] = half2(0.0h); sh_a[dst + 3u] = half2(0.0h);
             return;
         }
-#if SPEC_0 != 7u
+#if SPEC_0 == 7u
+        decode_nvfp4_32(sub, row, k_cur, K, codes, params, sh_a + r_loc * STRIDE2 + half_k * 16u);
+        return;
+#else
         half2 w0, w1, w2, w3;
         decode_w8_sub(sub, leader, row, k_cur, K, codes, params, aux_in_f, w0, w1, w2, w3);
         sh_a[dst + 0u] = w0; sh_a[dst + 1u] = w1; sh_a[dst + 2u] = w2; sh_a[dst + 3u] = w3;
@@ -639,7 +669,16 @@ inline void load_w_tile(
                 continue;
             }
 #endif
-#if SPEC_0 != 7u
+#if SPEC_0 == 7u
+            decode_nvfp4_32(sub, row, k0, K, codes, params, sh_a + r_loc * STRIDE2);
+            if (k0 + 32u < K) {
+                decode_nvfp4_32(sub, row, k0 + 32u, K, codes, params, sh_a + r_loc * STRIDE2 + 16u);
+            } else {
+                sh_a[dst1 + 0u] = half2(0.0h); sh_a[dst1 + 1u] = half2(0.0h);
+                sh_a[dst1 + 2u] = half2(0.0h); sh_a[dst1 + 3u] = half2(0.0h);
+            }
+            continue;
+#else
             half2 w0, w1, w2, w3;
             decode_w8_sub(sub, leader, row, k0, K, codes, params, aux_in_f, w0, w1, w2, w3);
             sh_a[dst0 + 0u] = w0; sh_a[dst0 + 1u] = w1; sh_a[dst0 + 2u] = w2; sh_a[dst0 + 3u] = w3;
@@ -672,22 +711,7 @@ inline void load_w_tile(
             continue;
         }
 #if SPEC_0 == 7u
-        uint n_b64 = K >> 6u;
-        uint b64 = k_cur >> 6u;
-        uint half64 = (k_cur >> 5u) & 1u;
-        uint sb_loc = sub >> 1u;
-        uint hsub = sub & 1u;
-        uint sb = half64 * 2u + sb_loc;
-        uint dbyte = (params[row * n_b64 + b64] >> (sb * 8u)) & 0xFFu;
-        float d = ue4m3_half(dbyte);
-        uint raw = codes[(row * n_b64 + b64) * 8u + sb * 2u + hsub];
-        uint nlo = raw & 0x0F0F0F0Fu;
-        uint nhi = (raw >> 4u) & 0x0F0F0F0Fu;
-        uint sb_dst = r_loc * STRIDE2 + k_sub * 16u + sb_loc * 8u;
-        sh_a[sb_dst + hsub * 2u + 0u]      = half2(float2(e2m1_f(nlo & 15u),         e2m1_f((nlo >>  8u) & 15u)) * d);
-        sh_a[sb_dst + hsub * 2u + 1u]      = half2(float2(e2m1_f((nlo >> 16u) & 15u), e2m1_f((nlo >> 24u) & 15u)) * d);
-        sh_a[sb_dst + 4u + hsub * 2u + 0u] = half2(float2(e2m1_f(nhi & 15u),         e2m1_f((nhi >>  8u) & 15u)) * d);
-        sh_a[sb_dst + 4u + hsub * 2u + 1u] = half2(float2(e2m1_f((nhi >> 16u) & 15u), e2m1_f((nhi >> 24u) & 15u)) * d);
+        decode_nvfp4_32(sub, row, k_cur, K, codes, params, sh_a + r_loc * STRIDE2 + k_sub * 16u);
 #else
         half2 w0, w1, w2, w3;
         decode_w8_sub(sub, leader, row, k_cur, K, codes, params, aux_in_f, w0, w1, w2, w3);

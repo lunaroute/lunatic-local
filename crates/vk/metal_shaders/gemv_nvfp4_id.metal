@@ -127,8 +127,9 @@ kernel void main0(
             uint cb1 = tr1 * pc.n_blocks64 * 4u;
             uint pb0 = tr0 * pc.n_blocks64;
             uint pb1 = tr1 * pc.n_blocks64;
-            uint a4_off = (slot * pc.act_stride_u32) >> 2u;
-            uint sa_off = slot * pc.sa_stride;
+            uint act_slot = ((pc.apply_rw >> 8u) != 0u) ? ((pc.apply_rw >> 8u) - 1u) : slot;
+            uint a4_off = (act_slot * pc.act_stride_u32) >> 2u;
+            uint sa_off = act_slot * pc.sa_stride;
 
             float acc0 = 0.0f, acc1 = 0.0f;
             for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
@@ -152,7 +153,7 @@ kernel void main0(
             acc0 = simd_sum(acc0);
             acc1 = simd_sum(acc1);
             if (lane == 0u) {
-                float sc = ws[eid] * ((pc.apply_rw != 0u) ? rw[slot] : 1.0f);
+                float sc = ws[eid] * (((pc.apply_rw & 0xFFu) != 0u) ? rw[slot] : 1.0f);
                 outv[slot * pc.n_rows + row0] = acc0 * sc;
                 if (has1) { outv[slot * pc.n_rows + row1] = acc1 * sc; }
             }
@@ -166,8 +167,9 @@ kernel void main0(
         uint total_row = eid * pc.n_rows + row;
         uint cbase = total_row * pc.n_blocks64 * 4u;
         uint pbase = total_row * pc.n_blocks64;
-        uint a4_off = (slot * pc.act_stride_u32) >> 2u;
-        uint sa_off = slot * pc.sa_stride;
+        uint act_slot = ((pc.apply_rw >> 8u) != 0u) ? ((pc.apply_rw >> 8u) - 1u) : slot;
+        uint a4_off = (act_slot * pc.act_stride_u32) >> 2u;
+        uint sa_off = act_slot * pc.sa_stride;
 
         float acc = 0.0f;
         for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
@@ -185,7 +187,7 @@ kernel void main0(
         acc = simd_sum(acc);
         if (lane == 0u) {
             float y = acc * ws[eid];
-            if (pc.apply_rw != 0u) { y *= rw[slot]; }
+            if ((pc.apply_rw & 0xFFu) != 0u) { y *= rw[slot]; }
             outv[slot * pc.n_rows + row] = y;
         }
         return;
