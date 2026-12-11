@@ -2006,6 +2006,9 @@ impl Qwen4Cuda {
         free_before: usize,
     ) -> Result<Self> {
         let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
+        if let Some(ref mut mtp) = weights.mtp {
+            let _ = mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?;
+        }
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
         let max_ch = if total_vram >= 40 * (1usize << 30) { 2048 } else { 1024 };
@@ -2388,13 +2391,19 @@ impl Qwen4Cuda {
         let lr = self.full_cfg.hc_low_rank as i32;
         let inv_hc = 1.0f32 / hc as f32;
 
-        // E9-HC fast path: saturated 1-CTA/row `w_down` + fused `SiLU + w_up + gate_mix + Q8_1_16` for `Q8_0` (`m <= 8`).
+        // E9-HC fast path: saturated 1-CTA/row `w_down` + fused `SiLU + w_up + gate_mix + Q8_1_16` for `Q8_0` (`m <= 8`),
+        // and R3-B1 `Q5_K` twin for `blk.40` (`m <= 2`, eliminating 42 unfused launches/round!).
+        let is_q8_hc = w_down.canonical == Canonical::Q8 && w_up.canonical == Canonical::Q8;
+        let is_q5k_hc = w_down.canonical == Canonical::Q5K
+            && w_up.canonical == Canonical::Q5K
+            && m <= 2
+            && ((hc * e) & 255) == 0
+            && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0");
         let use_fused_hc = std::env::var("LUNATIC_FUSED_HC_Q8").ok().as_deref() != Some("0")
             && m <= 8
             && lr == 256
             && (e & 31) == 0
-            && w_down.canonical == Canonical::Q8
-            && w_up.canonical == Canonical::Q8
+            && (is_q8_hc || is_q5k_hc)
             && w_down.params.is_some()
             && w_up.params.is_some()
             && w_down.cols == (hc * e) as usize
@@ -2437,7 +2446,76 @@ impl Qwen4Cuda {
                 inv_hc,
                 ..Default::default()
             };
+            if is_q5k_hc {
+                let dn_k = if m == 1 { "q4_hc_down_q5k_m1" } else { "q4_hc_down_q5k_m2" };
+                unsafe {
+                    self.kernels.launch(dn_k, &LaunchConfig::new([w_down.rows as u32, 1, 1], [256, 1, 1], &self.stream), &mut hd)?;
+                }
+                let mut hu = Q4HcArgs {
+                    tokens: w_up.codes.ptr(),
+                    embed_w: w_up.params.as_ref().unwrap().ptr(),
+                    res_hc: self.scratch.d_xn_f32.ptr(),
+                    sub_in: self.scratch.d_lo_inj.ptr(),
+                    norm_w: w_up.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                    out_f32: self.scratch.d_cur_f32.ptr(),
+                    out_bf16: self.scratch.d_cur_bf16.ptr(),
+                    out_q8: self.scratch.d_cur_q8.ptr(),
+                    out_ds: self.scratch.d_cur_ds.ptr(),
+                    m: m as i32,
+                    n_embd: e,
+                    hc,
+                    low_rank: lr,
+                    stride: w_down.rows as i32,
+                    inv_hc,
+                    ..Default::default()
+                };
+                let up_k = if m == 1 { "q4_hc_up_mix_q5k_m1" } else { "q4_hc_up_mix_q5k_m2" };
+                return unsafe {
+                    self.kernels.launch(up_k, &LaunchConfig::new([(e as u32) / 32, 1, 1], [256, 1, 1], &self.stream), &mut hu)
+                };
+            }
             let hc_fast = std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0");
+            let hc_v3 = hc_fast
+                && std::env::var("LUNATIC_HC_V3").ok().as_deref() != Some("0")
+                && m <= 3
+                && hc == 4
+                && (e & 31) == 0;
+            if hc_v3 {
+                let dn_k = match m {
+                    1 => "q4_hc_down_q8_m1",
+                    2 => "q4_hc_down_q8_m2",
+                    _ => "q4_hc_down_q8_m3",
+                };
+                unsafe {
+                    self.kernels.launch(dn_k, &LaunchConfig::new([w_down.rows as u32, 1, 1], [256, 1, 1], &self.stream), &mut hd)?;
+                }
+                let mut hu = Q4HcArgs {
+                    tokens: w_up.codes.ptr(),
+                    embed_w: w_up.params.as_ref().unwrap().ptr(),
+                    res_hc: self.scratch.d_xn_f32.ptr(),
+                    sub_in: self.scratch.d_lo_inj.ptr(),
+                    norm_w: w_up.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                    out_f32: self.scratch.d_cur_f32.ptr(),
+                    out_bf16: self.scratch.d_cur_bf16.ptr(),
+                    out_q8: self.scratch.d_cur_q8.ptr(),
+                    out_ds: self.scratch.d_cur_ds.ptr(),
+                    m: m as i32,
+                    n_embd: e,
+                    hc,
+                    low_rank: lr,
+                    stride: w_down.rows as i32,
+                    inv_hc,
+                    ..Default::default()
+                };
+                let up_k = match m {
+                    1 => "q4_hc_up_mix_q8_u4_m1",
+                    2 => "q4_hc_up_mix_q8_u4_m2",
+                    _ => "q4_hc_up_mix_q8_u4_m3",
+                };
+                return unsafe {
+                    self.kernels.launch(up_k, &LaunchConfig::new([(e as u32) / 32, 1, 1], [256, 1, 1], &self.stream), &mut hu)
+                };
+            }
             let dn_k = if m == 1 {
                 "q4_hc_down_q8_m1"
             } else if hc_fast && m == 2 {
@@ -3062,17 +3140,24 @@ impl Qwen4Cuda {
                 }
                 let gqa_rep = nh / nkv;
                 let dense_tc = m > 4 && (self.tok_hist.len() + m) <= (top_blk as usize) * 4;
+                let t_qa = mark(&mut prof)?;
                 unsafe {
                     if dense_tc {
                         self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
                     } else if gqa_rep <= 8 {
-                        self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, eff_split_k as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                        let qsa_k = if std::env::var("LUNATIC_QSA_ATTN_V3").ok().as_deref() != Some("0") {
+                            "q4_qsa_decode_gqa_part_v3"
+                        } else {
+                            "q4_qsa_decode_gqa_part"
+                        };
+                        self.kernels.launch(qsa_k, &LaunchConfig::new([nkv as u32, eff_split_k as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
                         self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
                     } else {
                         self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, eff_split_k as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
                         self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
                     }
                 }
+                end_mark(&mut prof, "qsa_attn", t_qa)?;
                 w_out.launch_prequant(
                     &self.kernels,
                     &self.stream,
@@ -3830,11 +3915,40 @@ impl Qwen4Cuda {
     }
 
     fn launch_mtp_body_at(&self, tok_ptr: u64, frame_ptr: u64, out_argmax_ptr: u64, kv_only: bool) -> Result<()> {
+        self.launch_mtp_body_at_timed(tok_ptr, frame_ptr, out_argmax_ptr, kv_only, None)
+    }
+
+    fn launch_mtp_body_at_timed(
+        &self,
+        tok_ptr: u64,
+        frame_ptr: u64,
+        out_argmax_ptr: u64,
+        kv_only: bool,
+        mut prof: Option<&mut Vec<(&'static str, Event, Event)>>,
+    ) -> Result<()> {
         let mtp = self.weights.mtp.as_ref().context("MTP not loaded")?;
         let mtp_kv = self.d_mtp_kv_cache.as_ref().context("MTP KV missing")?;
         let e = self.full_cfg.n_embd as i32;
         let hc = self.full_cfg.hc_mult as i32;
+        let mark = |p: &mut Option<&mut Vec<(&'static str, Event, Event)>>| -> Result<Option<Event>> {
+            if p.is_some() {
+                let ev = Event::new_timed(&self.ctx)?;
+                ev.record(&self.stream)?;
+                Ok(Some(ev))
+            } else {
+                Ok(None)
+            }
+        };
+        let end_mark = |p: &mut Option<&mut Vec<(&'static str, Event, Event)>>, label: &'static str, st: Option<Event>| -> Result<()> {
+            if let (Some(vec), Some(ev0)) = (p.as_deref_mut(), st) {
+                let ev1 = Event::new_timed(&self.ctx)?;
+                ev1.record(&self.stream)?;
+                vec.push((label, ev0, ev1));
+            }
+            Ok(())
+        };
 
+        let t_eh = mark(&mut prof)?;
         let mut emb = Q4HcArgs {
             tokens: tok_ptr,
             embed_w: self.weights.embed_w.ptr(),
@@ -3878,8 +3992,9 @@ impl Qwen4Cuda {
             0.0,
             0,
         )?;
+        end_mark(&mut prof, "mtp_eh", t_eh)?;
 
-        self.launch_block(
+        self.launch_block_timed(
             self.full_cfg.n_layer() as usize,
             &mtp.block,
             1,
@@ -3890,9 +4005,13 @@ impl Qwen4Cuda {
             0,
             kv_only,
             false, // MTP is replicated -> zero PCIe syncs!
+            false,
+            0,
+            prof.as_deref_mut(),
         )?;
 
         if !kv_only {
+            let t_hd = mark(&mut prof)?;
             self.launch_hc_mix(
                 1,
                 self.scratch.d_mtp_hc_out.ptr(),
@@ -3902,33 +4021,54 @@ impl Qwen4Cuda {
                 false,
                 false,
             )?;
-            mtp.w_mtp_output.launch_prequant(
-                &self.kernels,
-                &self.stream,
-                self.scratch.d_cur_bf16.ptr(),
-                self.scratch.d_cur_q8.ptr(),
-                self.scratch.d_cur_ds.ptr(),
-                self.scratch.d_logits.ptr(),
-                1,
-                1,
-                0.0,
-                0,
-            )?;
-            let mv = mtp.w_mtp_output.rows;
-            let num_parts = 64.min(mv.max(1)) as i32;
-            let mut aa = Q4ArgmaxArgs {
-                logits: self.scratch.d_logits.ptr(),
-                part_vals: self.scratch.d_am_vals.ptr(),
-                part_idxs: self.scratch.d_am_idxs.ptr(),
-                out_toks: out_argmax_ptr,
-                m: 1,
-                vocab: mv as i32,
-                num_parts,
-                _pad: 0,
-            };
-            unsafe {
-                self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, 1, 1], [256, 1, 1], &self.stream), &mut aa)?;
-                self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, 1, 1], [64, 1, 1], &self.stream), &mut aa)?;
+            end_mark(&mut prof, "mtp_hc_head", t_hd)?;
+            let t_mo = mark(&mut prof)?;
+            if mtp.w_mtp_output.is_q4kp() {
+                mtp.w_mtp_output.launch_q4kp_screened_argmax(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_q6kp_xabs.ptr(),
+                    self.scratch.d_logits.ptr(),
+                    self.scratch.d_q6kp_meta.ptr(),
+                    0,
+                    out_argmax_ptr,
+                    0,
+                )?;
+                end_mark(&mut prof, "mtp_output", t_mo)?;
+            } else {
+                mtp.w_mtp_output.launch_prequant(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_bf16.ptr(),
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_logits.ptr(),
+                    1,
+                    1,
+                    0.0,
+                    0,
+                )?;
+                end_mark(&mut prof, "mtp_output", t_mo)?;
+                let t_am = mark(&mut prof)?;
+                let mv = mtp.w_mtp_output.rows;
+                let num_parts = 64.min(mv.max(1)) as i32;
+                let mut aa = Q4ArgmaxArgs {
+                    logits: self.scratch.d_logits.ptr(),
+                    part_vals: self.scratch.d_am_vals.ptr(),
+                    part_idxs: self.scratch.d_am_idxs.ptr(),
+                    out_toks: out_argmax_ptr,
+                    m: 1,
+                    vocab: mv as i32,
+                    num_parts,
+                    _pad: 0,
+                };
+                unsafe {
+                    self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, 1, 1], [256, 1, 1], &self.stream), &mut aa)?;
+                    self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, 1, 1], [64, 1, 1], &self.stream), &mut aa)?;
+                }
+                end_mark(&mut prof, "mtp_argmax", t_am)?;
             }
         }
         Ok(())
@@ -4148,8 +4288,57 @@ impl Qwen4Cuda {
             Ok(())
         };
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
-        if use_graph {
+        let prof_mtp = env_flag("LUNATIC_MTP_PROFILE") && self.tp_ep.as_ref().map_or(true, |e| e.rank == 0);
+        let prof_pos = std::env::var("LUNATIC_STAGE_PROFILE_POS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(60);
+        let prof_sub = prof_mtp && pos_prev >= prof_pos && pos_prev <= prof_pos + 2;
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && !prof_sub;
+        let ev_m0 = if prof_mtp { let ev = Event::new_timed(&self.ctx)?; ev.record(&self.stream)?; Some(ev) } else { None };
+        if prof_sub {
+            let mut prof: Vec<(&'static str, Event, Event)> = Vec::with_capacity(64);
+            let ev_tot0 = Event::new_timed(&self.ctx)?;
+            ev_tot0.record(&self.stream)?;
+            if n_kv == 1 {
+                self.copy_res_slot_to_mtp_h(0)?;
+                let e0 = Event::new_timed(&self.ctx)?; e0.record(&self.stream)?;
+                self.launch_mtp_body_at(self.scratch.d_mtp_tok.ptr(), self.scratch.d_mtp_frame.ptr(), self.scratch.d_mtp_argmax.ptr(), true)?;
+                let e1 = Event::new_timed(&self.ctx)?; e1.record(&self.stream)?;
+                prof.push(("mtp_kv1", e0, e1));
+            } else if n_kv >= 2 {
+                let e0 = Event::new_timed(&self.ctx)?; e0.record(&self.stream)?;
+                self.launch_mtp_kv_batch(n_kv, self.scratch.d_mtp_tok.ptr(), self.scratch.d_mtp_frame.ptr())?;
+                let e1 = Event::new_timed(&self.ctx)?; e1.record(&self.stream)?;
+                prof.push(("mtp_kv_batch", e0, e1));
+            }
+            self.copy_res_slot_to_mtp_h(n_kv)?;
+            for d in 0..k_draft {
+                if d > 0 {
+                    self.copy_mtp_out_to_mtp_h()?;
+                }
+                let tok_p = if d == 0 {
+                    self.scratch.d_mtp_tok.ptr() + (n_kv * 4) as u64
+                } else {
+                    self.scratch.d_mtp_argmax.ptr() + ((d - 1) * 4) as u64
+                };
+                let frame_p = self.scratch.d_mtp_frame.ptr() + ((frame_base + d) * 16) as u64;
+                let out_p = self.scratch.d_mtp_argmax.ptr() + (d * 4) as u64;
+                self.launch_mtp_body_at_timed(tok_p, frame_p, out_p, false, if d == 0 { Some(&mut prof) } else { None })?;
+            }
+            let ev_tot1 = Event::new_timed(&self.ctx)?;
+            ev_tot1.record(&self.stream)?;
+            self.stream.synchronize()?;
+            let tot_ms = ev_tot1.elapsed_ms(&ev_tot0)?;
+            let mut sums: std::collections::BTreeMap<&'static str, (usize, f64)> = std::collections::BTreeMap::new();
+            for (lbl, a, b) in &prof {
+                let ms = b.elapsed_ms(a)? as f64;
+                let ent = sums.entry(*lbl).or_insert((0, 0.0));
+                ent.0 += 1;
+                ent.1 += ms;
+            }
+            eprintln!("[MTP_PROFILE pos={pos_prev} n_kv={n_kv} k={k_draft}] ungraphed_total={tot_ms:.3}ms (d=0 sub-stages):");
+            for (lbl, (cnt, ms)) in &sums {
+                eprintln!("  {lbl:14}: {ms:7.3}ms (n={cnt:2}, avg={:6.1}us)", ms * 1000.0 / (*cnt as f64));
+            }
+        } else if use_graph {
             if let Some(exec) = self.graph_mtp_post[n_kv][k_draft].as_ref() {
                 exec.launch(&self.stream)?;
             } else if !self.mtp_post_warmed[n_kv][k_draft] {
@@ -4160,6 +4349,15 @@ impl Qwen4Cuda {
             }
         } else {
             launch_post(self)?;
+        }
+        if let Some(ev0) = ev_m0 {
+            if !prof_sub && pos_prev >= prof_pos + 3 && pos_prev <= prof_pos + 24 {
+                let ev1 = Event::new_timed(&self.ctx)?;
+                ev1.record(&self.stream)?;
+                self.stream.synchronize()?;
+                let ms = ev1.elapsed_ms(&ev0)?;
+                eprintln!("[MTP_GRAPH pos={pos_prev} n_kv={n_kv} k={k_draft}] {ms:.3}ms");
+            }
         }
 
         self.stream.synchronize()?;
@@ -4957,7 +5155,15 @@ impl Qwen4Cuda {
             let slice = &prompt[off..off + take];
             let is_last = off + take == prompt.len();
             self.stage_trunk_inputs(slice, pos, false)?;
-            self.launch_trunk_body(take, usize::from(is_last))?;
+            let prof_pf = env_flag("LUNATIC_PREFILL_PROFILE")
+                && off == 0
+                && take >= 64
+                && self.tp_ep.as_ref().map_or(true, |e| e.rank == 0);
+            if prof_pf {
+                self.launch_trunk_body_profiled(take, usize::from(is_last), "prefill")?;
+            } else {
+                self.launch_trunk_body(take, usize::from(is_last))?;
+            }
             if with_mtp && self.has_mtp {
                 let skip_r1 = self.tp_ep.as_ref().is_some_and(|e| e.rank == 1)
                     && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0");

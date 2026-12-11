@@ -181,6 +181,9 @@ pub struct QscLinear {
     /// Non-zero when a `Q6_K` weight (e.g., `lm_head`) has been repacked in-place to planar `Q6KP`
     /// (`hi4` at offset `0`, `lo2` at byte offset `q6kp_lo2_off`) for screened exact argmax!
     pub q6kp_lo2_off: usize,
+    /// R3-B2: Non-zero when Q4_K `codes` has been repacked in-place to planar `Q4KP`
+    /// (`hi2` at offset `0`, `lo2` at byte offset `q4kp_lo2_off`) for screened exact `w_mtp_output` argmax!
+    pub q4kp_lo2_off: usize,
 }
 
 /// Choose Split-K factor for `128x128x64` prefill GEMM based on actual device `sm_count`
@@ -223,11 +226,94 @@ impl QscLinear {
             rows,
             cols,
             q6kp_lo2_off: 0,
+            q4kp_lo2_off: 0,
         })
     }
 
     pub fn is_q6kp(&self) -> bool {
         self.q6kp_lo2_off > 0
+    }
+
+    pub fn is_q4kp(&self) -> bool {
+        self.q4kp_lo2_off > 0
+    }
+
+    /// R3-B2: Repack a large `Canonical::Q4K` `w_mtp_output` matrix into planar `Q4KP` (`hi2` + `lo2`, ZERO extra VRAM!)
+    /// so M=1 greedy argmax reads only `hi2` + `params` (55.6% bytes) and rescores surviving rows bit-exactly!
+    pub fn enable_q4kp_screen(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<bool> {
+        if self.q4kp_lo2_off > 0
+            || self.canonical != Canonical::Q4K
+            || self.rows < 8192
+            || (self.cols & 255) != 0
+            || std::env::var("LUNATIC_MTP_Q4KP").ok().as_deref() == Some("0")
+        {
+            return Ok(false);
+        }
+        let n_blocks = self.cols / 256;
+        let lo2_off = self.rows * n_blocks * 64;
+        let total_bytes = self.rows * n_blocks * 128;
+        ensure!(self.codes.len() >= total_bytes, "Q4KP repack buffer too small");
+        let dst = DeviceBuffer::alloc(ctx, total_bytes)?;
+        let total_pairs = self.rows * n_blocks * 4;
+        let grid_x = total_pairs.div_ceil(256) as u32;
+        let mut sa = QscScreenArgs {
+            hi4: dst.ptr(),
+            lo2: dst.ptr() + lo2_off as u64,
+            x_q8: self.codes.ptr(),
+            n: self.rows as i32,
+            k: self.cols as i32,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch("qsc_repack_q4k_to_q4kp", &LaunchConfig::new([grid_x, 1, 1], [256, 1, 1], stream), &mut sa)?;
+        }
+        stream.synchronize()?;
+        self.codes = dst;
+        self.q4kp_lo2_off = lo2_off;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q4kp_screened_argmax(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        x_abs_ptr: u64,
+        upper_ptr: u64,
+        meta_ptr: u64,
+        out_vals_ptr: u64,
+        out_idxs_ptr: u64,
+        vocab_off: usize,
+    ) -> Result<()> {
+        ensure!(self.q4kp_lo2_off > 0, "Q4KP screen requires repacked Q4KP");
+        let mut sa = QscScreenArgs {
+            hi4: self.codes.ptr(),
+            lo2: self.codes.ptr() + self.q4kp_lo2_off as u64,
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x_q8: x_q8_ptr,
+            x_ds: x_ds_ptr,
+            x_abs: x_abs_ptr,
+            upper: upper_ptr,
+            meta: meta_ptr,
+            out_vals: out_vals_ptr,
+            out_idxs: out_idxs_ptr,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            m: 1,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            vocab_off: vocab_off as i32,
+        };
+        unsafe {
+            kernels.launch("qsc_q6kp_xmeta", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut sa)?;
+            let g1 = (self.rows as u32).div_ceil(8);
+            kernels.launch("qsc_q4kp_screen_m1", &LaunchConfig::new([g1, 1, 1], [128, 1, 1], stream), &mut sa)?;
+            kernels.launch("qsc_q4kp_seed", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut sa)?;
+            kernels.launch("qsc_q4kp_rescore", &LaunchConfig::new([82, 1, 1], [128, 1, 1], stream), &mut sa)?;
+            kernels.launch("qsc_q6kp_finalize", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut sa)?;
+        }
+        Ok(())
     }
 
     /// Repack a `Q6_K` `lm_head` weight in-place into planar `Q6KP` (`hi4` + `lo2`, 0 extra net VRAM)
@@ -1395,7 +1481,8 @@ impl QscMoeExperts {
             && (self.inter & 31) == 0
             && (self.hidden & 31) == 0
         {
-            let use_4l = self.w2_canonical == Canonical::Q4K
+            let use_4l = (self.w2_canonical == Canonical::Q4K
+                || (self.w2_canonical == Canonical::Q5K && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0")))
                 && self.inter > 0
                 && (self.inter & 255) == 0
                 && (act_kind & 0x100) != 0
@@ -1404,7 +1491,13 @@ impl QscMoeExperts {
             let w2_rows_per_cta: u32 = if use_4l { 64 } else if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
             let g13 = [top_k as u32, (self.inter as u32) / 16, 1];
             let g2 = [top_k as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
-            let k2_name = if use_4l { "qsc_moe_w2_q4k_m1_4l" } else { m1_k2.unwrap() };
+            let k2_name = if use_4l && self.w2_canonical == Canonical::Q4K {
+                "qsc_moe_w2_q4k_m1_4l"
+            } else if use_4l && self.w2_canonical == Canonical::Q5K {
+                "qsc_moe_w2_q5k_m1_4l"
+            } else {
+                m1_k2.unwrap()
+            };
             unsafe {
                 kernels.launch(m1_k13.unwrap(), &LaunchConfig::new(g13, [256, 1, 1], stream), &mut ma)?;
                 kernels.launch(k2_name, &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;

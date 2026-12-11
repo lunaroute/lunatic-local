@@ -165,15 +165,42 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
     int gtid = (int)blockIdx.x * (int)blockDim.x + tid;
     int gstride = (int)gridDim.x * (int)blockDim.x;
 
-    // 1. Coalesced 16-byte (`8 x bf16`) posted PCIe writes into peer/host inbox
+    // 1. Coalesced 16-byte (`8 x bf16`) posted PCIe writes into peer/host inbox.
+    // R3-C3: On single-CTA fast decode (`FAST_RELEASE`, `n_u4 <= 768`, no norm/residual), keep `local_in`
+    // in registers (`lv0, lv1, lv2`) across the acquire spin so Phase 4 never re-reads `local_in` from memory!
     int n_u4 = total >> 3;
     const uint4* src_u4 = (const uint4*)a.local_in;
     uint4* rem_u4 = (uint4*)rem_buf;
-    for (int i = gtid; i < n_u4; i += gstride) {
-        tp2_st_wt_u4(rem_u4 + i, src_u4[i]);
-    }
-    for (int i = (n_u4 << 3) + gtid; i < total; i += gstride) {
-        *(volatile uint16_t*)(rem_buf + i) = *(const uint16_t*)(a.local_in + i);
+    bool use_reg_cache = FAST_RELEASE
+        && (gridDim.x == 1)
+        && (blockDim.x == 256)
+        && (a.norm_w == nullptr)
+        && (a.residual_in == nullptr)
+        && ((total & 7) == 0)
+        && (n_u4 <= 768);
+    uint4 lv0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 lv1 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 lv2 = make_uint4(0u, 0u, 0u, 0u);
+    if (use_reg_cache) {
+        if (tid < n_u4) {
+            lv0 = src_u4[tid];
+            tp2_st_wt_u4(rem_u4 + tid, lv0);
+        }
+        if (tid + 256 < n_u4) {
+            lv1 = src_u4[tid + 256];
+            tp2_st_wt_u4(rem_u4 + tid + 256, lv1);
+        }
+        if (tid + 512 < n_u4) {
+            lv2 = src_u4[tid + 512];
+            tp2_st_wt_u4(rem_u4 + tid + 512, lv2);
+        }
+    } else {
+        for (int i = gtid; i < n_u4; i += gstride) {
+            tp2_st_wt_u4(rem_u4 + i, src_u4[i]);
+        }
+        for (int i = (n_u4 << 3) + gtid; i < total; i += gstride) {
+            *(volatile uint16_t*)(rem_buf + i) = *(const uint16_t*)(a.local_in + i);
+        }
     }
 
     // 2. System-scope release store once all participating CTAs finish pushing.
@@ -359,6 +386,33 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
 
     const uint4* res_u4 = (const uint4*)a.residual_in;
     uint4* out_u4 = (uint4*)a.sum_out;
+    if (use_reg_cache) {
+        auto add_bf16_u4 = [](uint4 lv, uint4 pv) -> uint4 {
+#if LF_ARCH >= 800
+            __nv_bfloat162 a0 = *(__nv_bfloat162*)&lv.x, b0 = *(__nv_bfloat162*)&pv.x;
+            __nv_bfloat162 a1 = *(__nv_bfloat162*)&lv.y, b1 = *(__nv_bfloat162*)&pv.y;
+            __nv_bfloat162 a2 = *(__nv_bfloat162*)&lv.z, b2 = *(__nv_bfloat162*)&pv.z;
+            __nv_bfloat162 a3 = *(__nv_bfloat162*)&lv.w, b3 = *(__nv_bfloat162*)&pv.w;
+            __nv_bfloat162 r0 = __hadd2(a0, b0);
+            __nv_bfloat162 r1 = __hadd2(a1, b1);
+            __nv_bfloat162 r2 = __hadd2(a2, b2);
+            __nv_bfloat162 r3 = __hadd2(a3, b3);
+            return make_uint4(*(uint32_t*)&r0, *(uint32_t*)&r1, *(uint32_t*)&r2, *(uint32_t*)&r3);
+#else
+            const bf16_t* lp = (const bf16_t*)&lv;
+            const bf16_t* pp = (const bf16_t*)&pv;
+            uint4 ov;
+            bf16_t* op = (bf16_t*)&ov;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) op[k] = lf_tobf(lf_bf(lp[k]) + lf_bf(pp[k]));
+            return ov;
+#endif
+        };
+        if (tid < n_u4) out_u4[tid] = add_bf16_u4(lv0, tp2_ld_cv_u4(peer_u4 + tid));
+        if (tid + 256 < n_u4) out_u4[tid + 256] = add_bf16_u4(lv1, tp2_ld_cv_u4(peer_u4 + tid + 256));
+        if (tid + 512 < n_u4) out_u4[tid + 512] = add_bf16_u4(lv2, tp2_ld_cv_u4(peer_u4 + tid + 512));
+        return;
+    }
     for (int i = gtid; i < n_u4; i += gstride) {
         uint4 lv = src_u4[i];
         uint4 pv = tp2_ld_cv_u4(peer_u4 + i);

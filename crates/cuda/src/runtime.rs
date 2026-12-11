@@ -864,10 +864,10 @@ impl Module {
         let _g = CtxGuard::push(self.inner.ctx.raw())?;
         let mut raw: sys::CUfunction = std::ptr::null_mut();
         check(unsafe { sys::cuModuleGetFunction(&mut raw, self.inner.raw, cname.as_ptr()) }, name)?;
-        if name.starts_with("qsc_gemm_hmma_bf16_")
+        let needs_100k_smem = name.starts_with("qsc_gemm_hmma_bf16_")
             || name.starts_with("qsc_gemm_imma32_")
-            || name.starts_with("qsc_moe_w13_")
-            || name.starts_with("qsc_moe_w2_")
+            || ((name.starts_with("qsc_moe_w13_") || name.starts_with("qsc_moe_w2_"))
+                && (name.contains("_imma") || name.contains("_hmma")))
             || name == "q4_gdn_chunk16_tc"
             || name.starts_with("q4_gdn_wy32_")
             || name == "q4_qsa_prefill_tc"
@@ -876,9 +876,9 @@ impl Module {
             || name == "ink2_nvfp4_w13_swiglu"
             || name == "ink2_nvfp4_w2"
             || name == "ink2_mxfp8_w13_swiglu"
-            || name == "ink2_mxfp8_w2"
-        {
-            // Unlock full 100 KiB shared memory carveout on sm_86 so 40 KiB double-buffered HMMA tiles run at 2 CTAs/SM!
+            || name == "ink2_mxfp8_w2";
+        if needs_100k_smem {
+            // Unlock full 100 KiB shared memory carveout on sm_86 so 40 KiB double-buffered HMMA/IMMA tiles run at 2 CTAs/SM!
             let _ = unsafe {
                 sys::cuFuncSetAttribute(
                     raw,
