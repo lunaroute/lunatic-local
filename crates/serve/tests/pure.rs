@@ -548,6 +548,7 @@ fn qwen4_sse_stream_separates_reasoning_content_and_applies_stops() {
                 match delta {
                     OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
                     OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
                 }
                 true
             },
@@ -556,6 +557,79 @@ fn qwen4_sse_stream_separates_reasoning_content_and_applies_stops() {
         assert_eq!(reasoning, "step 1");
         assert_eq!(content, "answer!");
         assert_eq!(finish, "stop");
+    });
+}
+
+#[test]
+fn qwen4_sse_stream_parses_single_and_parallel_tool_calls() {
+    use serve::http::{drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_test_tokenizer(true);
+    let id_think_c = tok.special_id("</think>").unwrap();
+    let id_tc_o = tok.special_id("<tool_call>").unwrap();
+    let id_tc_c = tok.special_id("</tool_call>").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for id in tok.encode_ordinary("checking tools").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_think_c).unwrap();
+        for id in tok.encode_ordinary("Running two commands.\n").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_tc_o).unwrap();
+        for id in tok
+            .encode_ordinary("\n<function=bash>\n<parameter=command>\necho hi\n</parameter>\n</function>\n")
+            .unwrap()
+        {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_tc_c).unwrap();
+        for id in tok.encode_ordinary("\n").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_tc_o).unwrap();
+        for id in tok
+            .encode_ordinary("\n<function=read>\n<parameter=path>\nREADME.md\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n")
+            .unwrap()
+        {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_tc_c).unwrap();
+        drop(tx);
+
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tools: Vec<(usize, String, serde_json::Value)> = Vec::new();
+        let (_n, finish) = drive_openai_chat_stream(
+            &tok,
+            true,
+            true,
+            128,
+            vec!["STOP".into()],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::ToolCall { index, name, arguments } => {
+                        tools.push((index, name, serde_json::from_str(&arguments).unwrap()));
+                    }
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(reasoning, "checking tools");
+        assert_eq!(content, "Running two commands.\n");
+        assert_eq!(finish, "tool_calls");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0], (0, "bash".into(), serde_json::json!({"command": "echo hi"})));
+        assert_eq!(
+            tools[1],
+            (1, "read".into(), serde_json::json!({"path": "README.md", "limit": 50}))
+        );
     });
 }
 

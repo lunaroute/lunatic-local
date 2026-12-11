@@ -539,15 +539,20 @@ enum Qwen4Action {
     EndThinking,
     Reasoning,
     Content,
-    ToolCall,
+    StartToolCall,
+    ToolCallBody,
+    EndToolCall,
+    PostToolCallGap,
 }
 
 struct Qwen4Phase {
     id_think_o: Option<u32>,
     id_think_c: Option<u32>,
     id_tc_o: Option<u32>,
+    id_tc_c: Option<u32>,
     in_thinking: bool,
     in_tool_call: bool,
+    saw_tool_call: bool,
     first_token: bool,
 }
 
@@ -557,8 +562,10 @@ impl Qwen4Phase {
             id_think_o: tok.special_id(crate::qwen4_chat::THINK_O),
             id_think_c: tok.special_id(crate::qwen4_chat::THINK_C),
             id_tc_o: tok.special_id(crate::qwen4_chat::TOOL_CALL_O),
+            id_tc_c: tok.special_id(crate::qwen4_chat::TOOL_CALL_C),
             in_thinking: thinking_open,
             in_tool_call: false,
+            saw_tool_call: false,
             first_token: true,
         }
     }
@@ -577,11 +584,20 @@ impl Qwen4Phase {
             }
             return Qwen4Action::Reasoning;
         }
+        if self.in_tool_call {
+            if Some(t) == self.id_tc_c {
+                self.in_tool_call = false;
+                return Qwen4Action::EndToolCall;
+            }
+            return Qwen4Action::ToolCallBody;
+        }
         if Some(t) == self.id_tc_o {
             self.in_tool_call = true;
+            self.saw_tool_call = true;
+            return Qwen4Action::StartToolCall;
         }
-        if self.in_tool_call {
-            Qwen4Action::ToolCall
+        if self.saw_tool_call {
+            Qwen4Action::PostToolCallGap
         } else {
             Qwen4Action::Content
         }
@@ -826,9 +842,14 @@ pub async fn drive_text_stream(
 pub enum OpenAiDelta {
     Reasoning(String),
     Content(String),
+    ToolCall {
+        index: usize,
+        name: String,
+        arguments: String,
+    },
 }
 
-/// OpenAI chat SSE token driver separating Qwen4 `reasoning_content` from `content` with stop matching.
+/// OpenAI chat SSE token driver separating Qwen4 `reasoning_content`, `content`, and structured `tool_calls` with stop matching.
 pub async fn drive_openai_chat_stream(
     tok: &tokenizer::Tokenizer,
     is_qwen4: bool,
@@ -841,6 +862,9 @@ pub async fn drive_openai_chat_stream(
     let mut phase = is_qwen4.then(|| Qwen4Phase::new(tok, qwen4_thinking_open));
     let mut r_dec = Utf8Decoder::new();
     let mut c_dec = Utf8Decoder::new();
+    let mut tc_dec = Utf8Decoder::new();
+    let mut tc_buf = String::new();
+    let mut tc_count = 0usize;
     let mut matcher = StopMatcher::new(stop_seqs);
     let mut count = 0usize;
     let mut matched = false;
@@ -850,7 +874,7 @@ pub async fn drive_openai_chat_stream(
         count += 1;
         if let Some(p) = phase.as_mut() {
             match p.step(t) {
-                Qwen4Action::Skip => continue,
+                Qwen4Action::Skip | Qwen4Action::PostToolCallGap => continue,
                 Qwen4Action::EndThinking => {
                     if let Some(rem) = r_dec.flush() {
                         if !emit(OpenAiDelta::Reasoning(rem)) {
@@ -869,7 +893,68 @@ pub async fn drive_openai_chat_stream(
                     }
                     continue;
                 }
-                Qwen4Action::Content | Qwen4Action::ToolCall => {}
+                Qwen4Action::StartToolCall => {
+                    // Flush any buffered pre-tool content before entering tool-call capture.
+                    if let Some(rem) = c_dec.flush() {
+                        let (keep_going, hit) = apply_stop_step(&mut matcher, &rem, &mut |s| {
+                            emit(OpenAiDelta::Content(s))
+                        });
+                        if hit.is_some() {
+                            matched = true;
+                            break;
+                        }
+                        if !keep_going {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    let tail = matcher.finish();
+                    if !tail.is_empty() && !emit(OpenAiDelta::Content(tail)) {
+                        closed = true;
+                        break;
+                    }
+                    tc_buf.clear();
+                    tc_dec = Utf8Decoder::new();
+                    continue;
+                }
+                Qwen4Action::ToolCallBody => {
+                    if let Some(d) = tc_dec.push_token(tok, t) {
+                        tc_buf.push_str(&d);
+                    }
+                    continue;
+                }
+                Qwen4Action::EndToolCall => {
+                    if let Some(rem) = tc_dec.flush() {
+                        tc_buf.push_str(&rem);
+                    }
+                    if let Some((name, args)) = crate::qwen4_chat::parse_tool_call_markup(&tc_buf) {
+                        let ok = emit(OpenAiDelta::ToolCall {
+                            index: tc_count,
+                            name,
+                            arguments: Value::Object(args).to_string(),
+                        });
+                        tc_count += 1;
+                        tc_buf.clear();
+                        if !ok {
+                            closed = true;
+                            break;
+                        }
+                    } else if !tc_buf.is_empty() {
+                        let fallback = format!(
+                            "{}{}{}",
+                            crate::qwen4_chat::TOOL_CALL_O,
+                            tc_buf,
+                            crate::qwen4_chat::TOOL_CALL_C
+                        );
+                        tc_buf.clear();
+                        if !emit(OpenAiDelta::Content(fallback)) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Qwen4Action::Content => {}
             }
         }
         if let Some(delta) = c_dec.push_token(tok, t) {
@@ -886,11 +971,23 @@ pub async fn drive_openai_chat_stream(
         }
     }
     if !closed && !matched {
-        if phase.as_ref().is_some_and(|p| p.in_thinking) {
+        if phase.as_ref().is_some_and(|p| p.in_tool_call) {
+            if let Some(rem) = tc_dec.flush() {
+                tc_buf.push_str(&rem);
+            }
+            if let Some((name, args)) = crate::qwen4_chat::parse_tool_call_markup(&tc_buf) {
+                let _ = emit(OpenAiDelta::ToolCall {
+                    index: tc_count,
+                    name,
+                    arguments: Value::Object(args).to_string(),
+                });
+                tc_count += 1;
+            }
+        } else if phase.as_ref().is_some_and(|p| p.in_thinking) {
             if let Some(rem) = r_dec.flush() {
                 let _ = emit(OpenAiDelta::Reasoning(rem));
             }
-        } else {
+        } else if !phase.as_ref().is_some_and(|p| p.saw_tool_call) {
             if let Some(rem) = c_dec.flush() {
                 let (_, hit) =
                     apply_stop_step(&mut matcher, &rem, &mut |s| emit(OpenAiDelta::Content(s)));
@@ -904,7 +1001,15 @@ pub async fn drive_openai_chat_stream(
             }
         }
     }
-    let finish = if matched { "stop" } else if count >= max_new { "length" } else { "stop" };
+    let finish = if matched {
+        "stop"
+    } else if tc_count > 0 {
+        "tool_calls"
+    } else if count >= max_new {
+        "length"
+    } else {
+        "stop"
+    };
     (count, finish)
 }
 
@@ -1182,6 +1287,17 @@ async fn sse_openai(
             let delta = match d {
                 OpenAiDelta::Reasoning(s) => json!({"reasoning_content": s}),
                 OpenAiDelta::Content(s) => json!({"content": s}),
+                OpenAiDelta::ToolCall { index, name, arguments } => json!({
+                    "tool_calls": [{
+                        "index": index,
+                        "id": format!("call_{}_{}", rand_id(), index),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": arguments
+                        }
+                    }]
+                }),
             };
             sx.send(format!("data: {}\n\n", chunk(delta, None))).is_ok()
         },
