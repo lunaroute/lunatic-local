@@ -41,10 +41,11 @@ Run 'lunatic-local --help' or 'lunatic-local <command> --help' for full options 
 fn tokio_main(
     addr: std::net::SocketAddr,
     default_effort: Option<String>,
+    ctx: usize,
     engine: std::sync::Arc<std::sync::Mutex<serve::Engine>>,
 ) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort))
+    rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort, ctx))
 }
 
 fn main() -> Result<()> {
@@ -278,10 +279,10 @@ fn main() -> Result<()> {
             let has_vision = engine.supports_vision();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
-                "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)",
+                "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/chat/completions, /v1/messages, /v1/responses, /v1/decisions, /v1/systemone)",
                 if has_vision { ", vision=mmproj" } else { "" },
             );
-            tokio_main(bind_addr, default_effort, engine)?;
+            tokio_main(bind_addr, default_effort, ctx as usize, engine)?;
         }
         _ => usage(),
     }
