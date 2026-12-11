@@ -73,10 +73,12 @@ kernels, native speculative decoding, and zero-bloat serving.
   `/v1/messages`, `/v1/decisions` (`input_image`), and `/v1/systemone` (`assets`, `images[]`, and
   bounding-box `box` questions — see
   [`recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md`](recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
-- **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/decisions`,
-  `/v1/models`, TypeSafe Jev `/v1/systemone` (JSON + `multipart/form-data`, calibrated single-pass
-  logit scoring reusing the loaded model with shared-state prefix caching), and Anthropic `/v1/messages`
-  with SSE streaming (`stream_options.include_usage`),
+- **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/responses` (Responses
+  API: stateless `input` items incl. `reasoning`/`function_call`/`function_call_output` replay, `instructions`,
+  flat `tools`, `max_output_tokens`, `reasoning.effort`, SSE streaming with proper output items), `/v1/decisions`,
+  `/v1/models`, TypeSafe Jev `/v1/systemone` (JSON + `multipart/form-data`, calibrated single-pass logit scoring
+  reusing the loaded model with shared-state prefix caching), and Anthropic `/v1/messages` with SSE streaming
+  (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
   (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
   detection (`qwen4`/`qwen4exp`, `qwen35moe`, `qwen35`, `inkling2_loop`, `flint`).

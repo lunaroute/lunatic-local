@@ -11,6 +11,7 @@ use tokenizer::Tokenizer;
 pub mod decisions;
 pub mod http;
 pub mod qwen4_chat;
+pub mod responses;
 
 #[cfg(feature = "cuda")]
 pub enum CudaGraph {

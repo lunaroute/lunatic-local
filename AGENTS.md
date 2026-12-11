@@ -10,7 +10,7 @@ A `lunatic-local` release archive contains:
 
 | File | Purpose |
 |---|---|
-| `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models`, `/v1/chat/completions`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`). |
+| `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`). |
 | `perf_graph` *(macOS)* | Direct Metal 4 benchmark & speculative decoding runner (`--pp`, `M=1` decode, `--lookup`, `--dflash` + 2-branch Weaver tree). |
 | `perf_inkling` | Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness. |
 | `AGENTS.md` | This agent operational guide and exact HTTP/CLI schema reference. |
@@ -123,7 +123,38 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 
 ---
 
-### 3.2 Anthropic Messages (`POST /v1/messages`)
+### 3.2 OpenAI Responses (`POST /v1/responses`)
+
+Stateless Responses API surface (always `store: false`; resend the full conversation each turn — `previous_response_id` is rejected with 400):
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "instructions": "You are a precise coding assistant.",
+    "input": [
+      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Write a Python one-liner to reverse a list."}]}
+    ],
+    "reasoning": {"effort": "none"},
+    "max_output_tokens": 256
+  }'
+```
+
+- **Input items:** `message` (with `input_text`/`output_text`/`input_image` parts), `reasoning` (raw
+  `reasoning_text` parts replay into the thinking block; `encrypted_content` is ignored), `function_call`
+  (`call_id`/`name`/`arguments`), and `function_call_output` (`call_id`/`output`). Unknown item types are
+  skipped.
+- **Output items:** `reasoning` (raw `reasoning_text` parts), `message` (`output_text`), `function_call`
+  (`name` + JSON-string `arguments`), plus `usage` and `incomplete_details` (`max_output_tokens`) when the
+  cap truncates mid-thinking.
+- **Streaming:** `stream: true` emits `response.created`, `response.output_item.added`,
+  `response.reasoning_text.delta` / `response.output_text.delta` / `response.function_call_arguments.delta`,
+  the matching `.done` events, and a terminal `response.completed` (or `response.incomplete`).
+- **Defaults:** `max_output_tokens` (also `max_tokens` / `max_completion_tokens`) defaults to the smaller of
+  the server context and 8192 — never the old 512 that starved thinking models into empty turns.
+
+### 3.3 Anthropic Messages (`POST /v1/messages`)
 
 Compatible with Anthropic SDKs and Claude Code / tool harnesses targeting `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`:
 
@@ -142,7 +173,7 @@ curl -fsS http://127.0.0.1:8080/v1/messages \
 
 ---
 
-### 3.3 SystemOne Calibrated Multi-Question Decisions (`POST /v1/systemone`)
+### 3.4 SystemOne Calibrated Multi-Question Decisions (`POST /v1/systemone`)
 
 Evaluates **multiple typed decision questions over a shared `state` in a single calibrated forward pass** (reusing the prefilled `state` KV/recurrent prefix across all questions in the request, returning exact normalized probabilities and confidence scores instead of brittle free-text regex parsing).
 
@@ -219,7 +250,7 @@ curl -fsS http://127.0.0.1:8080/v1/systemone \
 
 ---
 
-### 3.4 OpenAI Decisions (`POST /v1/decisions`)
+### 3.5 OpenAI Decisions (`POST /v1/decisions`)
 
 Evaluates an ordered `questions` array against structured `input` items (`input_text`, `input_json`, `input_image`, `function_call`, `function_call_output`) with automatic cross-request GPU prefix caching (`usage.input_tokens_details.cached_tokens`):
 
