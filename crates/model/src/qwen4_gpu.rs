@@ -626,6 +626,8 @@ pub struct Qwen4Gpu {
     i_ple_conv: usize,
     ple_conv_bytes: usize,
     i_idx_raw: usize,
+    i_kv_cache: usize,
+    kv_cache_bytes: usize,
     i_logits: usize,
     i_argmax: usize,
     // MTP buffers
@@ -1858,6 +1860,8 @@ impl Qwen4Gpu {
             i_ple_conv,
             ple_conv_bytes,
             i_idx_raw,
+            i_kv_cache,
+            kv_cache_bytes: (n_qsa_total * ctx_aligned as usize * 2 * nkv * kv_head_u32 * 4),
             i_logits,
             i_argmax,
             i_mtp_tok_emb,
@@ -1895,6 +1899,10 @@ impl Qwen4Gpu {
     }
 
     pub fn reset_state(&mut self, gpu: &Gpu) -> Result<()> {
+        if std::env::var("LUNATIC_Q4_DEBUG").ok().as_deref() == Some("1") {
+            eprintln!("[q4dbg] reset_state: live_slot={} tok_hist={} gpu_kv={} gpu_mtp_kv={} mtp_kv_len={}",
+                self.live_slot, self.tok_hist.len(), self.gpu_kv_tokens.len(), self.gpu_mtp_kv_tokens.len(), self.mtp_kv_len);
+        }
         if let Some(ref mut ple) = self.ple_table {
             ple.finish_prefetch();
         }
@@ -1904,6 +1912,22 @@ impl Qwen4Gpu {
         gpu.write_buf(&self.keep[self.i_ple_conv], &vec![0u8; self.ple_conv_bytes])?;
         self.live_slot = 0;
         self.tok_hist.clear();
+        // Debug A/B (LUNATIC_Q4_ZERO_IDX / LUNATIC_Q4_ZERO_KV): zero persistent
+        // per-slot GPU buffers between conversations to bisect cross-request
+        // state corruption. Both default OFF (upstream behavior).
+        if std::env::var("LUNATIC_Q4_ZERO_IDX").is_ok() {
+            let idx_ring_bytes = self.n_qsa_total * 4096 * self.cfg.idx_head_dim as usize * 2;
+            gpu.write_buf(&self.keep[self.i_idx_raw], &vec![0u8; idx_ring_bytes])?;
+            if std::env::var("LUNATIC_Q4_DEBUG").ok().as_deref() == Some("1") {
+                eprintln!("[q4dbg] reset: zeroed idx ring ({idx_ring_bytes} B)");
+            }
+        }
+        if std::env::var("LUNATIC_Q4_ZERO_KV").is_ok() {
+            gpu.write_buf(&self.keep[self.i_kv_cache], &vec![0u8; self.kv_cache_bytes])?;
+            if std::env::var("LUNATIC_Q4_DEBUG").ok().as_deref() == Some("1") {
+                eprintln!("[q4dbg] reset: zeroed kv cache ({} B)", self.kv_cache_bytes);
+            }
+        }
         self.gpu_kv_tokens.clear();
         self.gpu_mtp_kv_tokens.clear();
         self.mtp_kv_len = 0;
@@ -1975,6 +1999,10 @@ impl Qwen4Gpu {
                 self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
                 s
             });
+        if std::env::var("LUNATIC_Q4_DEBUG").ok().as_deref() == Some("1") {
+            eprintln!("[q4dbg] save_ckpt: len={} slot={} mtp_ok={} df2_ok={} tok_hist={} gpu_kv={} gpu_mtp_kv={} mtp_kv_len={} live_slot={}",
+                len, slot_idx, mtp_ok, df2_ok, self.tok_hist.len(), self.gpu_kv_tokens.len(), self.gpu_mtp_kv_tokens.len(), self.mtp_kv_len, self.live_slot);
+        }
 
         let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
         let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
@@ -2062,9 +2090,15 @@ impl Qwen4Gpu {
         }
 
         let Some((si, l)) = best else {
+            if std::env::var("LUNATIC_Q4_DEBUG").ok().as_deref() == Some("1") {
+                eprintln!("[q4dbg] restore: prompt_len={} -> RESET (no match)", prompt.len());
+            }
             self.reset_state(gpu)?;
             return Ok(0);
         };
+        if std::env::var("LUNATIC_Q4_DEBUG").ok().as_deref() == Some("1") {
+            eprintln!("[q4dbg] restore: prompt_len={} -> slot={} len={}", prompt.len(), si, l);
+        }
 
         if let Some(ref mut ple) = self.ple_table {
             ple.finish_prefetch();
@@ -3061,6 +3095,10 @@ impl Qwen4Gpu {
             emitted += 1;
             next_tok = pred;
         }
+        if std::env::var("LUNATIC_Q4_DEBUG").ok().as_deref() == Some("1") {
+            eprintln!("[q4dbg] mtp_gen done: emitted={} stopped={} pos={} tok_hist={} gpu_kv={} gpu_mtp_kv={} mtp_kv_len={} live_slot={}",
+                emitted, stopped, pos, self.tok_hist.len(), self.gpu_kv_tokens.len(), self.gpu_mtp_kv_tokens.len(), self.mtp_kv_len, self.live_slot);
+        }
         Ok(stats)
     }
 
@@ -3183,6 +3221,10 @@ impl Qwen4Gpu {
         let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
         let has_pred_or_shadow = prediction_tokens.map(|p| !p.is_empty()).unwrap_or(false) || !shadow_views.is_empty();
         let can_verify = self.batch_m >= 2 && self.cmd_batch.is_some();
+        if std::env::var("LUNATIC_Q4_DEBUG").ok().as_deref() == Some("1") {
+            eprintln!("[q4dbg] spec: prompt_len={} pos0={} m={} nd={} greedy={} df2={} has_mtp={} can_verify={}",
+                prompt.len(), self.tok_hist.len(), self.batch_m, n_draft, greedy, self.dflash2.is_some(), self.has_mtp, can_verify);
+        }
 
         // If neither DFlash2 nor BurstEdit/prediction is active:
         if self.dflash2.is_none() {
