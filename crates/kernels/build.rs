@@ -5,7 +5,7 @@ const OWNED: &[&str] = &[
     "gemm_kq", "gemm_kq_wmma", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_wmma",
     "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
     "qwen4_gdn_chunk", "qwen4_gdn_chunk_wmma", "qwen4_qsa_fa", "qwen4_qsa_fa_wmma", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
-    "flint_ops", "flint_attn", "flint_attn_wmma", "vit_ops", "vit_fa_xmx",
+    "flint_ops", "flint_attn", "flint_attn_wmma", "vit_ops", "vit_fa_xmx", "q6kp_screen",
 ];
 
 #[cfg(not(target_os = "macos"))]

@@ -19,6 +19,115 @@ pub const QWEN4_QSA_FA_SPARSE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"
 pub const QWEN4_QSA_DEC_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_dec_xmx.spv"));
 pub const QWEN4_QSA_IDX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_idx.spv"));
 pub const QWEN4_PF_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_pf_ops.spv"));
+pub const Q6KP_SCREEN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q6kp_screen.spv"));
+
+pub const Q6KP_OP_REPACK: u32 = 0;
+pub const Q6KP_OP_XMETA: u32 = 1;
+pub const Q6KP_OP_SCREEN: u32 = 2;
+pub const Q6KP_OP_SEED: u32 = 3;
+pub const Q6KP_OP_RESCORE: u32 = 4;
+pub const Q6KP_OP_FINALIZE: u32 = 5;
+pub const Q6KP_OP_FULL_LOGITS: u32 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ6kp {
+    pub n_rows: u32,
+    pub k: u32,
+    pub lo2_off_u32: u32,
+    pub pad: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Repack canonical Q6_K sidecar codes `[n_rows * n_blk * 192]` into planar Q6KP (`hi4` + `lo2`)
+/// directly on CPU in parallel (~20 ms for 417 MB -> ZERO extra transient GPU VRAM during load!).
+pub fn repack_q6k_to_q6kp_cpu(src: &[u8], n_rows: usize, k: usize) -> (Vec<u8>, u32) {
+    let nb = k / 256;
+    let src_u32: &[u32] = bytemuck::cast_slice(src);
+    let mut dst_u32 = vec![0u32; n_rows * nb * 48];
+    let hi_u32_len = n_rows * nb * 32;
+    let (hi_all, lo_all) = dst_u32.split_at_mut(hi_u32_len);
+
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let src_row_w = nb * 48;
+    let hi_row_w = nb * 32;
+    let lo_row_w = nb * 16;
+
+    std::thread::scope(|s| {
+        let mut hi_rest = hi_all;
+        let mut lo_rest = lo_all;
+        for tid in 0..n_threads {
+            let r0 = tid * chunk_rows;
+            if r0 >= n_rows { break; }
+            let cnt = chunk_rows.min(n_rows - r0);
+            let (hi_c, hi_t) = hi_rest.split_at_mut(cnt * hi_row_w);
+            let (lo_c, lo_t) = lo_rest.split_at_mut(cnt * lo_row_w);
+            hi_rest = hi_t;
+            lo_rest = lo_t;
+            let src_c = &src_u32[r0 * src_row_w..(r0 + cnt) * src_row_w];
+            s.spawn(move || {
+                for r in 0..cnt {
+                    let sr = &src_c[r * src_row_w..(r + 1) * src_row_w];
+                    let hr = &mut hi_c[r * hi_row_w..(r + 1) * hi_row_w];
+                    let lr = &mut lo_c[r * lo_row_w..(r + 1) * lo_row_w];
+                    for b in 0..nb {
+                        let bc = b * 48;
+                        for sub in 0..16usize {
+                            let half128 = sub >> 3;
+                            let q_grp = (sub >> 1) & 3;
+                            let hi16 = sub & 1;
+                            let ql_o = bc + half128 * 16 + (q_grp & 1) * 8 + hi16 * 4;
+                            let qh_o = bc + 32 + half128 * 8 + hi16 * 4;
+                            let nib_sh = (q_grp >> 1) * 4;
+                            let qh_sh = q_grp * 2;
+                            let u0 = ((sr[ql_o] >> nib_sh) & 0x0F0F_0F0F) | (((sr[qh_o] >> qh_sh) & 0x0303_0303) << 4);
+                            let u1 = ((sr[ql_o + 1] >> nib_sh) & 0x0F0F_0F0F) | (((sr[qh_o + 1] >> qh_sh) & 0x0303_0303) << 4);
+                            let u2 = ((sr[ql_o + 2] >> nib_sh) & 0x0F0F_0F0F) | (((sr[qh_o + 2] >> qh_sh) & 0x0303_0303) << 4);
+                            let u3 = ((sr[ql_o + 3] >> nib_sh) & 0x0F0F_0F0F) | (((sr[qh_o + 3] >> qh_sh) & 0x0303_0303) << 4);
+                            let h0 = (u0 >> 2) & 0x0F0F_0F0F;
+                            let h1 = (u1 >> 2) & 0x0F0F_0F0F;
+                            let h2 = (u2 >> 2) & 0x0F0F_0F0F;
+                            let h3 = (u3 >> 2) & 0x0F0F_0F0F;
+                            hr[b * 32 + sub * 2] = h0 | (h2 << 4);
+                            hr[b * 32 + sub * 2 + 1] = h1 | (h3 << 4);
+                            lr[b * 16 + sub] = (u0 & 0x0303_0303)
+                                | ((u1 & 0x0303_0303) << 2)
+                                | ((u2 & 0x0303_0303) << 4)
+                                | ((u3 & 0x0303_0303) << 6);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut dst_bytes = vec![0u8; dst_u32.len() * 4];
+    dst_bytes.copy_from_slice(bytemuck::cast_slice(&dst_u32));
+    (dst_bytes, hi_u32_len as u32)
+}
+
+pub fn pipe_q6kp_op(
+    gpu: &Gpu,
+    spec_op: u32,
+    batch_m: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(
+        Q6KP_SCREEN_SPV,
+        &[b0, b1, b2, b3, b4, b5, b6, b7],
+        16,
+        128,
+        &[(0, spec_op), (1, batch_m)],
+        Some(32),
+    )
+}
 
 // qwen4_pf_ops.comp op codes
 pub const PF_OP_HC_NORM_F16: u32 = 0;

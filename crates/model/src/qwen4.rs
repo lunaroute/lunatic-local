@@ -577,10 +577,13 @@ impl PleTable {
                 self.hits += 1;
             } else {
                 self.misses += 1;
-                if !misses.iter().any(|&(mr, _)| mr == r) {
-                    misses.push((r, slot));
-                }
+                misses.push((r, slot));
             }
+        }
+        // O(N log N) sorted dedup (replaces O(N^2) linear scan AND sorts SSD pread offsets sequentially!)
+        if misses.len() > 1 {
+            misses.sort_unstable_by_key(|&(r, _)| r);
+            misses.dedup_by_key(|x| x.0);
         }
 
         let rb = self.row_bytes;

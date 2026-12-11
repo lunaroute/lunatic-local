@@ -114,7 +114,8 @@ void main() {
     if (SPEC_OP == 1u) {
         uint h = gl_WorkGroupID.x;
         uint sk = pc.split_k;
-        float sink = b0f.f[h];
+        const float LOG2E = 1.4426950408889634;
+        float sink = b0f.f[h] * LOG2E;
         float m_tot = sink;
         float ms[8];
         float ls[8];
@@ -124,11 +125,11 @@ void main() {
             ls[s] = b2f.f[ml_off + 1u];
             if (ls[s] > 0.0) { m_tot = max(m_tot, ms[s]); }
         }
-        float l_tot = exp(sink - m_tot);
+        float l_tot = exp2(sink - m_tot);
         float o_tot = 0.0;
         for (uint s = 0u; s < sk; ++s) {
             if (ls[s] > 0.0) {
-                float w = exp(ms[s] - m_tot);
+                float w = exp2(ms[s] - m_tot);
                 l_tot += ls[s] * w;
                 o_tot += b1f.f[(s * pc.n_head + h) * HD + tid] * w;
             }
@@ -193,7 +194,7 @@ void main() {
             uint dst = sg * SD;
             [[unroll]] for (uint p = 0u; p < 4u; ++p) {
                 uint k2 = p * 16u + lane;
-                sh_q[dst + k2] = f16vec2(vec2(b0f.f[qb_base + k2 * 2u], b0f.f[qb_base + k2 * 2u + 1u]) * pc.scale);
+                sh_q[dst + k2] = f16vec2(vec2(b0f.f[qb_base + k2 * 2u], b0f.f[qb_base + k2 * 2u + 1u]) * (pc.scale * 1.4426950408889634));
             }
         }
         if (tid < 8u) { sh_m[tid] = -3.4e38; sh_l[tid] = 0.0; sh_alpha[tid] = 1.0; }
@@ -254,9 +255,9 @@ void main() {
                 float m_blk = subgroupMax(max(s0, s1));
                 float m_old = sh_m[sg];
                 float m_new = max(m_old, m_blk);
-                float alpha = (m_old > -1e30) ? exp(m_old - m_new) : 0.0;
-                float p0 = (s0 > -1e30) ? exp(s0 - m_new) : 0.0;
-                float p1 = (s1 > -1e30) ? exp(s1 - m_new) : 0.0;
+                float alpha = (m_old > -1e30) ? exp2(m_old - m_new) : 0.0;
+                float p0 = (s0 > -1e30) ? exp2(s0 - m_new) : 0.0;
+                float p1 = (s1 > -1e30) ? exp2(s1 - m_new) : 0.0;
                 float l_blk = subgroupAdd(p0 + p1);
                 sh_p[sg * SC + lane] = f16vec2(p0, p1);
                 if (lane == 0u) {
@@ -281,7 +282,11 @@ void main() {
             }
             barrier();
 
-            [[unroll]] for (uint e = 0u; e < 8u; ++e) { o_reg[e] *= sh_alpha[e]; }
+            bool any_r = (sh_alpha[0] != 1.0) || (sh_alpha[1] != 1.0) || (sh_alpha[2] != 1.0) || (sh_alpha[3] != 1.0)
+                      || (sh_alpha[4] != 1.0) || (sh_alpha[5] != 1.0) || (sh_alpha[6] != 1.0) || (sh_alpha[7] != 1.0);
+            if (any_r) {
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) { o_reg[e] *= sh_alpha[e]; }
+            }
             [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
                 coopMatLoad(ma, sh_p, ks * 8u, SC, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(mb, sh_kv, (ks * 16u) * SD + (d0 >> 1u), SD, gl_CooperativeMatrixLayoutRowMajor);
@@ -317,7 +322,7 @@ void main() {
             uint base = ((q_start + r) * pc.n_head + h) * HD;
             [[unroll]] for (uint p = 0u; p < 4u; ++p) {
                 uint k2 = p * 16u + lane;
-                sh_q[dst + k2] = f16vec2(vec2(b0f.f[base + k2 * 2u], b0f.f[base + k2 * 2u + 1u]) * pc.scale);
+                sh_q[dst + k2] = f16vec2(vec2(b0f.f[base + k2 * 2u], b0f.f[base + k2 * 2u + 1u]) * (pc.scale * 1.4426950408889634));
             }
         } else {
             sh_q[dst + 0u  + lane] = f16vec2(0.0);
@@ -326,8 +331,8 @@ void main() {
             sh_q[dst + 48u + lane] = f16vec2(0.0);
         }
     }
-    // Exact learned attention sink: initialize (m = sink[h], l = 1.0, O = 0)!
-    float sink_h = b2f.f[h];
+    // Exact learned attention sink (scaled by log2(e)): initialize (m = sink[h]*LOG2E, l = 1.0, O = 0)!
+    float sink_h = b2f.f[h] * 1.4426950408889634;
     if (tid < 32u) {
         sh_m[tid] = sink_h;
         sh_l[tid] = 1.0;
@@ -414,9 +419,9 @@ void main() {
             float m_old = sh_m[r];
             if (m_blk > -1e30) {
                 float m_new = max(m_old, m_blk);
-                float alpha = exp(m_old - m_new);
-                float p0 = (s0 > -1e30) ? exp(s0 - m_new) : 0.0;
-                float p1 = (s1 > -1e30) ? exp(s1 - m_new) : 0.0;
+                float alpha = exp2(m_old - m_new);
+                float p0 = (s0 > -1e30) ? exp2(s0 - m_new) : 0.0;
+                float p1 = (s1 > -1e30) ? exp2(s1 - m_new) : 0.0;
                 float l_blk = subgroupAdd(p0 + p1);
                 sh_p[r * SC + lane] = f16vec2(p0, p1);
                 if (lane == 0u) {
@@ -445,10 +450,16 @@ void main() {
         }
         barrier();
 
-        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
-            float a = sh_alpha[r0 + e];
-            o0[e] *= a;
-            o1[e] *= a;
+        bool any_r = (sh_alpha[r0 + 0u] != 1.0) || (sh_alpha[r0 + 1u] != 1.0)
+                  || (sh_alpha[r0 + 2u] != 1.0) || (sh_alpha[r0 + 3u] != 1.0)
+                  || (sh_alpha[r0 + 4u] != 1.0) || (sh_alpha[r0 + 5u] != 1.0)
+                  || (sh_alpha[r0 + 6u] != 1.0) || (sh_alpha[r0 + 7u] != 1.0);
+        if (any_r) {
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                float a = sh_alpha[r0 + e];
+                o0[e] *= a;
+                o1[e] *= a;
+            }
         }
         [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
             coopMatLoad(ma, sh_p, r0 * SC + ks * 8u, SC, gl_CooperativeMatrixLayoutRowMajor);
