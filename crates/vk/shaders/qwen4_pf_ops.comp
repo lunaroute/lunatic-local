@@ -222,7 +222,10 @@ void main() {
         uint c = gl_GlobalInvocationID.x;
         uint ch = pc.a0;
         if (c >= ch) { return; }
-        uint N = (pc.a2 > 0u) ? pc.a2 : (b5u.u[3] & 0x7FFFFFFFu);
+        uint raw_n = (pc.a2 > 0u) ? pc.a2 : b5u.u[3];
+        bool ro_verify = (raw_n & 0x20000000u) != 0u;
+        bool state_only = (raw_n & 0x10000000u) != 0u;
+        uint N = raw_n & 0x1FFFFFFFu;
         uint slot = b5u.u[1];
         uint so = slot * pc.a1 + c * 9u;
         float h0 = b2f.f[so + 0u], h1 = b2f.f[so + 1u], h2 = b2f.f[so + 2u];
@@ -232,14 +235,18 @@ void main() {
         float w0 = b1f.f[wo], w1 = b1f.f[wo + 1u], w2 = b1f.f[wo + 2u], w3 = b1f.f[wo + 3u];
         for (uint m = 0u; m < N; ++m) {
             float x = b0f.f[m * ch + c];
-            float acc = h0 * w0 + h3 * w1 + h6 * w2 + x * w3;
-            float co = acc / (1.0 + exp(-acc));
-            b4f.f[m * ch + c] += b3f.f[m * ch + c] + co;
+            if (!state_only) {
+                float acc = h0 * w0 + h3 * w1 + h6 * w2 + x * w3;
+                float co = acc / (1.0 + exp(-acc));
+                b4f.f[m * ch + c] += b3f.f[m * ch + c] + co;
+            }
             h0 = h1; h1 = h2; h2 = h3; h3 = h4; h4 = h5; h5 = h6; h6 = h7; h7 = h8; h8 = x;
         }
-        b2f.f[so + 0u] = h0; b2f.f[so + 1u] = h1; b2f.f[so + 2u] = h2;
-        b2f.f[so + 3u] = h3; b2f.f[so + 4u] = h4; b2f.f[so + 5u] = h5;
-        b2f.f[so + 6u] = h6; b2f.f[so + 7u] = h7; b2f.f[so + 8u] = h8;
+        if (!ro_verify) {
+            b2f.f[so + 0u] = h0; b2f.f[so + 1u] = h1; b2f.f[so + 2u] = h2;
+            b2f.f[so + 3u] = h3; b2f.f[so + 4u] = h4; b2f.f[so + 5u] = h5;
+            b2f.f[so + 6u] = h6; b2f.f[so + 7u] = h7; b2f.f[so + 8u] = h8;
+        }
         return;
     }
 
@@ -252,7 +259,9 @@ void main() {
         uint c = gl_GlobalInvocationID.x;
         uint ch = pc.a0;
         if (c >= ch) { return; }
-        uint N = (pc.a4 > 0u) ? pc.a4 : (b5u.u[3] & 0x7FFFFFFFu);
+        uint raw_n = (pc.a4 > 0u) ? pc.a4 : b5u.u[3];
+        bool ro_verify = (raw_n & 0x20000000u) != 0u;
+        uint N = raw_n & 0x1FFFFFFFu;
         uint slot = b5u.u[1];
         uint so = slot * pc.a3 + pc.a1 + c * 3u;
         float h0 = b2f.f[so], h1 = b2f.f[so + 1u], h2 = b2f.f[so + 2u];
@@ -273,7 +282,9 @@ void main() {
             }
             h0 = h1; h1 = h2; h2 = x;
         }
-        b2f.f[so] = h0; b2f.f[so + 1u] = h1; b2f.f[so + 2u] = h2;
+        if (!ro_verify) {
+            b2f.f[so] = h0; b2f.f[so + 1u] = h1; b2f.f[so + 2u] = h2;
+        }
         return;
     }
 

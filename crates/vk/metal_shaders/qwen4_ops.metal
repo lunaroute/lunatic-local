@@ -33,6 +33,14 @@ constexpr constant uint Q4_OP_GEMV_BF16          = 13u;
 constexpr constant uint Q4_OP_MTP_PREP_Q         = 14u;
 constexpr constant uint Q4_OP_HC_COMBINE_NORM_Q  = 15u;
 constexpr constant uint Q4_OP_RMS_NORM_Q         = 16u;
+constexpr constant uint Q4_OP_DF2_CONV           = 17u;
+constexpr constant uint Q4_OP_DF2_KV_COMMIT      = 18u;
+constexpr constant uint Q4_OP_DF2_ATTN_PREP      = 19u;
+constexpr constant uint Q4_OP_DF2_ATTN_RING      = 20u;
+constexpr constant uint Q4_OP_DF2_TOPK16         = 21u;
+constexpr constant uint Q4_OP_PACK_TAP_F16       = 22u;
+constexpr constant uint Q4_OP_DF2_SWIGLU_F16     = 23u;
+constexpr constant uint Q4_OP_DF2_INIT_BLOCK     = 24u;
 
 struct Pc {
     uint  op;
@@ -118,8 +126,8 @@ kernel void main0(
     // Dedicated fast-path for `Q4_OP_GEMV_BF16` with 8 KiB `threadgroup float4` activation caching
     // for multi-row mode (`rows > 264`, e.g. `w_hc_up` 8192x256 across 40 layers!) and 128-bit `uint4` loads!
     if (op == Q4_OP_GEMV_BF16) {
-        threadgroup float sm[4][8];
-        threadgroup float4 sh_x[512]; // 8.0 KiB -> caches up to K = 2048 for M=1..4 (`BATCH_M * k4 <= 512`)!
+        threadgroup float sm[BATCH_M][8];
+        threadgroup float4 sh_x[512]; // 8.0 KiB -> caches up to K = 2048 for M=1..4, or K = 256 for M=1..8!
 
         uint k4 = pc.a1 >> 2u;
         bool is_f16 = (pc.a3 != 0u);
@@ -127,7 +135,9 @@ kernel void main0(
             uint row = wg_id.x;
             if (row >= pc.a0) return;
             uint rbase4 = row * k4;
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            float acc[BATCH_M];
+            #pragma unroll
+            for (uint m = 0u; m < BATCH_M; ++m) acc[m] = 0.0f;
             uint k8 = k4 >> 1u;
             device const uint4* w_u4 = reinterpret_cast<device const uint4*>(b0u2 + rbase4);
             for (uint i = t; i < k8; i += 256u) {
@@ -135,35 +145,30 @@ kernel void main0(
                 float4 wv0 = unpack_bf16_or_f16_x4(u4.xy, is_f16);
                 float4 wv1 = unpack_bf16_or_f16_x4(u4.zw, is_f16);
                 uint x_idx = i * 2u;
-                acc0 = fma(dot(wv0, b1v4[x_idx]), 1.0f, fma(dot(wv1, b1v4[x_idx + 1u]), 1.0f, acc0));
-                if (BATCH_M > 1u) acc1 += dot(wv0, b1v4[k4 + x_idx]) + dot(wv1, b1v4[k4 + x_idx + 1u]);
-                if (BATCH_M > 2u) acc2 += dot(wv0, b1v4[2u * k4 + x_idx]) + dot(wv1, b1v4[2u * k4 + x_idx + 1u]);
-                if (BATCH_M > 3u) acc3 += dot(wv0, b1v4[3u * k4 + x_idx]) + dot(wv1, b1v4[3u * k4 + x_idx + 1u]);
+                #pragma unroll
+                for (uint m = 0u; m < BATCH_M; ++m) {
+                    acc[m] += dot(wv0, b1v4[m * k4 + x_idx]) + dot(wv1, b1v4[m * k4 + x_idx + 1u]);
+                }
             }
             if ((k4 & 1u) != 0u && t == 0u) {
                 uint last = k4 - 1u;
                 float4 wv = unpack_bf16_or_f16_x4(b0u2[rbase4 + last], is_f16);
-                acc0 += dot(wv, b1v4[last]);
-                if (BATCH_M > 1u) acc1 += dot(wv, b1v4[k4 + last]);
-                if (BATCH_M > 2u) acc2 += dot(wv, b1v4[2u * k4 + last]);
-                if (BATCH_M > 3u) acc3 += dot(wv, b1v4[3u * k4 + last]);
+                #pragma unroll
+                for (uint m = 0u; m < BATCH_M; ++m) {
+                    acc[m] += dot(wv, b1v4[m * k4 + last]);
+                }
             }
-            acc0 = simd_sum(acc0);
-            if (BATCH_M > 1u) acc1 = simd_sum(acc1);
-            if (BATCH_M > 2u) acc2 = simd_sum(acc2);
-            if (BATCH_M > 3u) acc3 = simd_sum(acc3);
-            if (lane == 0u) {
-                sm[0][warp] = acc0;
-                if (BATCH_M > 1u) sm[1][warp] = acc1;
-                if (BATCH_M > 2u) sm[2][warp] = acc2;
-                if (BATCH_M > 3u) sm[3][warp] = acc3;
+            #pragma unroll
+            for (uint m = 0u; m < BATCH_M; ++m) {
+                acc[m] = simd_sum(acc[m]);
+                if (lane == 0u) sm[m][warp] = acc[m];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (t == 0u) {
-                b2f[row] = (sm[0][0]+sm[0][1]) + (sm[0][2]+sm[0][3]) + (sm[0][4]+sm[0][5]) + (sm[0][6]+sm[0][7]);
-                if (BATCH_M > 1u) b2f[pc.a0 + row] = (sm[1][0]+sm[1][1]) + (sm[1][2]+sm[1][3]) + (sm[1][4]+sm[1][5]) + (sm[1][6]+sm[1][7]);
-                if (BATCH_M > 2u) b2f[2u * pc.a0 + row] = (sm[2][0]+sm[2][1]) + (sm[2][2]+sm[2][3]) + (sm[2][4]+sm[2][5]) + (sm[2][6]+sm[2][7]);
-                if (BATCH_M > 3u) b2f[3u * pc.a0 + row] = (sm[3][0]+sm[3][1]) + (sm[3][2]+sm[3][3]) + (sm[3][4]+sm[3][5]) + (sm[3][6]+sm[3][7]);
+                #pragma unroll
+                for (uint m = 0u; m < BATCH_M; ++m) {
+                    b2f[m * pc.a0 + row] = (sm[m][0]+sm[m][1]) + (sm[m][2]+sm[m][3]) + (sm[m][4]+sm[m][5]) + (sm[m][6]+sm[m][7]);
+                }
             }
             return;
         }
@@ -180,33 +185,30 @@ kernel void main0(
         uint row = wg_id.x * 8u + warp;
         if (row >= pc.a0) return;
         uint rbase4 = row * k4;
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        float acc[BATCH_M];
+        #pragma unroll
+        for (uint m = 0u; m < BATCH_M; ++m) acc[m] = 0.0f;
         if (use_sh) {
             for (uint i = lane; i < k4; i += 32u) {
                 float4 wv = unpack_bf16_or_f16_x4(b0u2[rbase4 + i], is_f16);
-                acc0 += dot(wv, sh_x[i]);
-                if (BATCH_M > 1u) acc1 += dot(wv, sh_x[k4 + i]);
-                if (BATCH_M > 2u) acc2 += dot(wv, sh_x[2u * k4 + i]);
-                if (BATCH_M > 3u) acc3 += dot(wv, sh_x[3u * k4 + i]);
+                #pragma unroll
+                for (uint m = 0u; m < BATCH_M; ++m) {
+                    acc[m] += dot(wv, sh_x[m * k4 + i]);
+                }
             }
         } else {
             for (uint i = lane; i < k4; i += 32u) {
                 float4 wv = unpack_bf16_or_f16_x4(b0u2[rbase4 + i], is_f16);
-                acc0 += dot(wv, b1v4[i]);
-                if (BATCH_M > 1u) acc1 += dot(wv, b1v4[k4 + i]);
-                if (BATCH_M > 2u) acc2 += dot(wv, b1v4[2u * k4 + i]);
-                if (BATCH_M > 3u) acc3 += dot(wv, b1v4[3u * k4 + i]);
+                #pragma unroll
+                for (uint m = 0u; m < BATCH_M; ++m) {
+                    acc[m] += dot(wv, b1v4[m * k4 + i]);
+                }
             }
         }
-        acc0 = simd_sum(acc0);
-        if (BATCH_M > 1u) acc1 = simd_sum(acc1);
-        if (BATCH_M > 2u) acc2 = simd_sum(acc2);
-        if (BATCH_M > 3u) acc3 = simd_sum(acc3);
-        if (lane == 0u) {
-            b2f[row] = acc0;
-            if (BATCH_M > 1u) b2f[pc.a0 + row] = acc1;
-            if (BATCH_M > 2u) b2f[2u * pc.a0 + row] = acc2;
-            if (BATCH_M > 3u) b2f[3u * pc.a0 + row] = acc3;
+        #pragma unroll
+        for (uint m = 0u; m < BATCH_M; ++m) {
+            acc[m] = simd_sum(acc[m]);
+            if (lane == 0u) b2f[m * pc.a0 + row] = acc[m];
         }
         return;
     }
@@ -353,6 +355,11 @@ kernel void main0(
         if (c >= ch) return;
         uint src_slot = b5u[1];
         uint n_slots  = max(b5u[2], 1u);
+        uint rmode         = b5u[6];
+        bool ro_verify     = (rmode & 0x20000000u) != 0u;
+        bool replay_commit = (rmode & 0x40000000u) != 0u;
+        bool state_only    = (rmode & 0x10000000u) != 0u;
+        uint m_lim         = ((rmode & 0xFFu) > 0u) ? min(BATCH_M, rmode & 0xFFu) : BATCH_M;
         uint so  = c * 9u;
         uint sso = src_slot * pc.a1 + so;
         float h0 = b2f[sso + 0u], h1 = b2f[sso + 1u], h2 = b2f[sso + 2u];
@@ -362,16 +369,27 @@ kernel void main0(
         float w0 = b1f[wo], w1 = b1f[wo + 1u], w2 = b1f[wo + 2u], w3 = b1f[wo + 3u];
         #pragma unroll
         for (uint m = 0u; m < BATCH_M; ++m) {
-            float x = b0f[m * ch + c];
-            float acc = h0 * w0 + h3 * w1 + h6 * w2 + x * w3;
-            float co = acc / (1.0f + exp(-acc));
-            b4f[m * ch + c] += b3f[m * ch + c] + co;
-            h0 = h1; h1 = h2; h2 = h3; h3 = h4; h4 = h5; h5 = h6; h6 = h7; h7 = h8; h8 = x;
-            uint dst_slot = (BATCH_M == 1u) ? src_slot : ((src_slot + m + 1u) % n_slots);
-            uint dso = dst_slot * pc.a1 + so;
-            b2f[dso + 0u] = h0; b2f[dso + 1u] = h1; b2f[dso + 2u] = h2;
-            b2f[dso + 3u] = h3; b2f[dso + 4u] = h4; b2f[dso + 5u] = h5;
-            b2f[dso + 6u] = h6; b2f[dso + 7u] = h7; b2f[dso + 8u] = h8;
+            if (m < m_lim) {
+                float x = b0f[m * ch + c];
+                if (!state_only) {
+                    float acc = h0 * w0 + h3 * w1 + h6 * w2 + x * w3;
+                    float co = acc / (1.0f + exp(-acc));
+                    b4f[m * ch + c] += b3f[m * ch + c] + co;
+                }
+                h0 = h1; h1 = h2; h2 = h3; h3 = h4; h4 = h5; h5 = h6; h6 = h7; h7 = h8; h8 = x;
+                if (!ro_verify && !replay_commit) {
+                    uint dst_slot = (BATCH_M == 1u) ? src_slot : ((src_slot + m + 1u) % n_slots);
+                    uint dso = dst_slot * pc.a1 + so;
+                    b2f[dso + 0u] = h0; b2f[dso + 1u] = h1; b2f[dso + 2u] = h2;
+                    b2f[dso + 3u] = h3; b2f[dso + 4u] = h4; b2f[dso + 5u] = h5;
+                    b2f[dso + 6u] = h6; b2f[dso + 7u] = h7; b2f[dso + 8u] = h8;
+                }
+            }
+        }
+        if (replay_commit) {
+            b2f[sso + 0u] = h0; b2f[sso + 1u] = h1; b2f[sso + 2u] = h2;
+            b2f[sso + 3u] = h3; b2f[sso + 4u] = h4; b2f[sso + 5u] = h5;
+            b2f[sso + 6u] = h6; b2f[sso + 7u] = h7; b2f[sso + 8u] = h8;
         }
         return;
     }
@@ -382,6 +400,10 @@ kernel void main0(
         if (c >= ch) return;
         uint src_slot = b5u[1];
         uint n_slots  = max(b5u[2], 1u);
+        uint rmode         = b5u[6];
+        bool ro_verify     = (rmode & 0x20000000u) != 0u;
+        bool replay_commit = (rmode & 0x40000000u) != 0u;
+        uint m_lim         = ((rmode & 0xFFu) > 0u) ? min(BATCH_M, rmode & 0xFFu) : BATCH_M;
         uint so  = pc.a1 + c * 3u;
         uint sso = src_slot * pc.a3 + so;
         float h0 = b2f[sso], h1 = b2f[sso + 1u], h2 = b2f[sso + 2u];
@@ -389,13 +411,20 @@ kernel void main0(
         float w0 = b1f[wo], w1 = b1f[wo + 1u], w2 = b1f[wo + 2u], w3 = b1f[wo + 3u];
         #pragma unroll
         for (uint m = 0u; m < BATCH_M; ++m) {
-            float x = b0f[m * pc.a2 + c];
-            float y = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
-            b3f[m * ch + c] = y / (1.0f + exp(-y));
-            h0 = h1; h1 = h2; h2 = x;
-            uint dst_slot = (BATCH_M == 1u) ? src_slot : ((src_slot + m + 1u) % n_slots);
-            uint dso = dst_slot * pc.a3 + so;
-            b2f[dso] = h0; b2f[dso + 1u] = h1; b2f[dso + 2u] = h2;
+            if (m < m_lim) {
+                float x = b0f[m * pc.a2 + c];
+                float y = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+                b3f[m * ch + c] = y / (1.0f + exp(-y));
+                h0 = h1; h1 = h2; h2 = x;
+                if (!ro_verify && !replay_commit) {
+                    uint dst_slot = (BATCH_M == 1u) ? src_slot : ((src_slot + m + 1u) % n_slots);
+                    uint dso = dst_slot * pc.a3 + so;
+                    b2f[dso] = h0; b2f[dso + 1u] = h1; b2f[dso + 2u] = h2;
+                }
+            }
+        }
+        if (replay_commit) {
+            b2f[sso] = h0; b2f[sso + 1u] = h1; b2f[sso + 2u] = h2;
         }
         return;
     }
@@ -707,6 +736,320 @@ kernel void main0(
             float y = b0f[base + i] * sc * b1f[i];
             b2f[base + i] = y;
             warp_quant_store(y, lane, g_base + g, g_base + g, b3i, b4f);
+        }
+        return;
+    }
+
+    // 17: DFlash2 2-tap grouped dynamic causal conv (side=0: F16->F16; side=1: F32->res_add(+optional RMSNorm->F16)).
+    // Dispatch: (M, 1, 1), 256 threads.
+    // b0=x_in (F16 [M, H] when side==0; F32 [M, H] when side==1), b1=conv_base [2, kern, H] F32,
+    // b2=dyn_k [M, 2*kern*ng] F32, b3=residual [M, H] F32, b4=norm_w [H] F32, b5=out_f16 [M, H] F16.
+    // Push: a0=H, a1=kern(2), a2=group_size(16), a3=side(0|1), a4=has_norm(0|1), f0=eps.
+    if (op == Q4_OP_DF2_CONV) {
+        uint tok = wg_id.x;
+        uint h = pc.a0, kern = pc.a1, gsz = pc.a2, side = pc.a3, has_norm = pc.a4;
+        uint ng = h / gsz;
+        uint dyn_stride = 2u * kern * ng;
+        device const float* base_side = b1f + side * kern * h;
+        device const float* dyn_t = b2f + tok * dyn_stride + side * kern * ng;
+        device const half* x_h = reinterpret_cast<device const half*>(b0f);
+        device half* out_h = reinterpret_cast<device half*>(b5f);
+
+        float ss = 0.0f;
+        for (uint c = t; c < h; c += 256u) {
+            uint grp = c / gsz;
+            float acc = 0.0f;
+            for (uint tap = 0u; tap < kern; ++tap) {
+                if (tok >= tap) {
+                    float xv = (side == 0u) ? float(x_h[(tok - tap) * h + c]) : b0f[(tok - tap) * h + c];
+                    float kv = base_side[tap * h + c] + dyn_t[tap * ng + grp];
+                    acc = fma(kv, xv, acc);
+                }
+            }
+            if (side == 1u) {
+                acc += b3f[tok * h + c];
+                b3f[tok * h + c] = acc;
+                ss = fma(acc, acc, ss);
+            } else {
+                out_h[tok * h + c] = half(acc);
+            }
+        }
+        if (side == 1u && has_norm != 0u) {
+            ss = simd_sum(ss);
+            if (lane == 0u) sm0[warp] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot = (sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7]);
+            float rrms = rsqrt(tot / float(h) + pc.f0);
+            for (uint c = t; c < h; c += 256u) {
+                out_h[tok * h + c] = half(b3f[tok * h + c] * rrms * b4f[c]);
+            }
+        }
+        return;
+    }
+
+    // 18: DFlash2 KV context commit (`k_raw [count, nkv*hd]`, `v_raw [count, nkv*hd]` -> `k_ring`/`v_ring` [win, nkv*hd] F16).
+    // Dispatch: (nkv, count, 1), 256 threads.
+    // b0=k_raw F32, b1=v_raw F32, b2=k_norm [hd] F32, b3=k_ring F16, b4=v_ring F16, b5=frame ([start_pos, ...]).
+    // Push: a0=use_frame(0|1), a1=nkv, a2=hd(128), a3=win(2048), a4=start_pos_imm, f0=eps, f1=rope_theta.
+    if (op == Q4_OP_DF2_KV_COMMIT) {
+        threadgroup float s_k[256];
+        uint kh = wg_id.x;
+        uint row = wg_id.y;
+        uint nkv = pc.a1, hd = pc.a2, win = pc.a3;
+        uint start_pos = (pc.a0 != 0u) ? b5u[0] : pc.a4;
+        uint pos = start_pos + row;
+        uint slot = pos % win;
+        uint kv_off = (row * nkv + kh) * hd;
+        float kv = (t < hd) ? b0f[kv_off + t] : 0.0f;
+        float ss = simd_sum(kv * kv);
+        if (lane == 0u) sm0[warp] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float rrms = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3])) / float(hd) + pc.f0);
+        if (t < hd) s_k[t] = kv * rrms * b2f[t];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device half* kr = reinterpret_cast<device half*>(b3f) + (slot * nkv + kh) * hd;
+        device half* vr = reinterpret_cast<device half*>(b4f) + (slot * nkv + kh) * hd;
+        uint hf = hd >> 1u;
+        if (t < hf) {
+            float ang = float(pos) * pow(pc.f1, -2.0f * float(t) / float(hd));
+            float cs = cos(ang), sn = sin(ang);
+            kr[t]      = half(fma(s_k[t], cs, -s_k[t + hf] * sn));
+            kr[t + hf] = half(fma(s_k[t], sn,  s_k[t + hf] * cs));
+        }
+        if (t < hd) {
+            vr[t] = half(b1f[kv_off + t]);
+        }
+        return;
+    }
+
+    // 19: DFlash2 block-8 Q/K Norm + RoPE prep.
+    // Dispatch: (nh + nkv, 8, 1), 256 threads.
+    // b0=q_raw [8, nh*hd] F32 (updated in-place), b1=k_raw [8, nkv*hd] F32, b2=v_raw [8, nkv*hd] F32,
+    // b3=qk_norms [2*hd] F32 (q_norm @ 0, k_norm @ hd), b4=kv_noise [2, 8, nkv*hd] F16, b5=frame ([ctx_len, anchor]).
+    // Push: a0=nh(16), a1=nkv(2), a2=hd(128), f0=eps, f1=rope_theta.
+    if (op == Q4_OP_DF2_ATTN_PREP) {
+        threadgroup float s_v[256];
+        uint blk = wg_id.x;
+        uint row = wg_id.y;
+        uint nh = pc.a0, nkv = pc.a1, hd = pc.a2;
+        uint pos = b5u[0] + row;
+        uint hf = hd >> 1u;
+        if (blk < nh) {
+            uint q_off = (row * nh + blk) * hd;
+            float v = (t < hd) ? b0f[q_off + t] : 0.0f;
+            float ss = simd_sum(v * v);
+            if (lane == 0u) sm0[warp] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float rrms = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3])) / float(hd) + pc.f0);
+            if (t < hd) s_v[t] = v * rrms * b3f[t];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t < hf) {
+                float ang = float(pos) * pow(pc.f1, -2.0f * float(t) / float(hd));
+                float cs = cos(ang), sn = sin(ang);
+                b0f[q_off + t]      = fma(s_v[t], cs, -s_v[t + hf] * sn);
+                b0f[q_off + t + hf] = fma(s_v[t], sn,  s_v[t + hf] * cs);
+            }
+        } else {
+            uint kh = blk - nh;
+            uint kv_off = (row * nkv + kh) * hd;
+            float v = (t < hd) ? b1f[kv_off + t] : 0.0f;
+            float ss = simd_sum(v * v);
+            if (lane == 0u) sm0[warp] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float rrms = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3])) / float(hd) + pc.f0);
+            if (t < hd) s_v[t] = v * rrms * b3f[hd + t];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint noise_stride = 8u * nkv * hd;
+            device half* kn = reinterpret_cast<device half*>(b4f) + kv_off;
+            device half* vn = reinterpret_cast<device half*>(b4f) + noise_stride + kv_off;
+            if (t < hf) {
+                float ang = float(pos) * pow(pc.f1, -2.0f * float(t) / float(hd));
+                float cs = cos(ang), sn = sin(ang);
+                kn[t]      = half(fma(s_v[t], cs, -s_v[t + hf] * sn));
+                kn[t + hf] = half(fma(s_v[t], sn,  s_v[t + hf] * cs));
+            }
+            if (t < hd) {
+                vn[t] = half(b2f[kv_off + t]);
+            }
+        }
+        return;
+    }
+
+    // 20: DFlash2 causal sliding-window ring attention (`[ctx_ring | noise_0..t]` -> `attn_out_f16 [8, nh*hd]`).
+    // Dispatch: (nkv, 8, 1), 256 threads (8 simdgroups = GQA-8 query heads per KV head!).
+    // b0=q_prep [8, nh*hd] F32, b1=k_ring [win, nkv*hd] F16, b2=v_ring [win, nkv*hd] F16,
+    // b3=kv_noise [2, 8, nkv*hd] F16, b4=attn_out_f16 [8, nh*hd] F16, b5=frame ([ctx_len, anchor]).
+    // Push: a0=nh(16), a1=nkv(2), a2=hd(128), a3=win(2048), a4=bs(8).
+    if (op == Q4_OP_DF2_ATTN_RING) {
+        uint kh = wg_id.x;
+        uint row = wg_id.y;
+        uint nh = pc.a0, nkv = pc.a1, hd = pc.a2, win = pc.a3, bs = pc.a4;
+        uint gqa = nh / nkv;
+        if (warp >= gqa) return;
+        uint qh = kh * gqa + warp;
+        uint ctx_len = b5u[0];
+        uint q_pos = ctx_len + row;
+        uint win_lo = (q_pos + 1u > win) ? (q_pos + 1u - win) : 0u;
+        float scale = rsqrt(float(hd));
+
+        device const float4* qp = reinterpret_cast<device const float4*>(b0f + (row * nh + qh) * hd);
+        float4 qr = qp[lane] * scale; // 32 lanes * 4 = 128 dims!
+        float4 acc = float4(0.0f);
+        float rmax = -3.4e38f;
+        float rsum = 0.0f;
+
+        device const half4* kr_all = reinterpret_cast<device const half4*>(b1f);
+        device const half4* vr_all = reinterpret_cast<device const half4*>(b2f);
+        uint hd4 = hd >> 2u;
+        for (uint p = win_lo; p < ctx_len; ++p) {
+            uint sl = p % win;
+            uint off4 = (sl * nkv + kh) * hd4 + lane;
+            float4 kv = float4(kr_all[off4]);
+            float4 vv = float4(vr_all[off4]);
+            float dp = simd_sum(dot(qr, kv));
+            float nm = max(rmax, dp);
+            float al = (rmax > -1e30f) ? exp(rmax - nm) : 0.0f;
+            float w  = exp(dp - nm);
+            rsum = fma(rsum, al, w);
+            rmax = nm;
+            acc = fma(acc, al, vv * w);
+        }
+
+        uint noise_stride4 = (bs * nkv * hd) >> 2u;
+        device const half4* kn_all = reinterpret_cast<device const half4*>(b3f);
+        device const half4* vn_all = kn_all + noise_stride4;
+        for (uint jn = 0u; jn <= row; ++jn) {
+            uint off4 = (jn * nkv + kh) * hd4 + lane;
+            float4 kv = float4(kn_all[off4]);
+            float4 vv = float4(vn_all[off4]);
+            float dp = simd_sum(dot(qr, kv));
+            float nm = max(rmax, dp);
+            float al = (rmax > -1e30f) ? exp(rmax - nm) : 0.0f;
+            float w  = exp(dp - nm);
+            rsum = fma(rsum, al, w);
+            rmax = nm;
+            acc = fma(acc, al, vv * w);
+        }
+
+        float inv = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+        device half4* out4 = reinterpret_cast<device half4*>(b4f) + (row * nh + qh) * hd4;
+        out4[lane] = half4(acc * inv);
+        return;
+    }
+
+    // 21: DFlash2 parallel Top-16 extraction per proposal step (`logits [steps, sl_len]` -> `top_vals [steps, 16]`, `top_ids [steps, 16]`).
+    // Dispatch: (steps, 1, 1), 256 threads.
+    // b0=logits_f32 [steps, sl_len], b1=sl_ids [sl_len] u32 (if pc.a2 != 0), b2=top_vals [steps, top_k] F32, b3=top_ids [steps, top_k] u32.
+    // Push: a0=sl_len, a1=top_k(16), a2=has_sl_ids(0|1), a3=row_offset(1 for [8, sl_len] skipping row 0, or 0), f0=out_mult.
+    if (op == Q4_OP_DF2_TOPK16) {
+        threadgroup float s_val[8];
+        threadgroup uint  s_idx[8];
+        threadgroup uint  s_picked[16];
+        uint step = wg_id.x;
+        uint n = pc.a0, K = pc.a1, has_sl = pc.a2, row_off = pc.a3;
+        device const float* row = b0f + (step + row_off) * n;
+
+        for (uint k = 0u; k < K; ++k) {
+            float best_v = -3.4e38f;
+            uint  best_i = 0xFFFFFFFFu;
+            for (uint i = t; i < n; i += 256u) {
+                bool skip = false;
+                for (uint p = 0u; p < k; ++p) {
+                    if (i == s_picked[p]) { skip = true; break; }
+                }
+                if (!skip) {
+                    float v = row[i];
+                    if (v > best_v || (v == best_v && i < best_i)) {
+                        best_v = v;
+                        best_i = i;
+                    }
+                }
+            }
+            for (ushort mask = 16u; mask > 0u; mask >>= 1u) {
+                float ov = simd_shuffle_xor(best_v, mask);
+                uint  oi = simd_shuffle_xor(best_i, mask);
+                if (ov > best_v || (ov == best_v && oi < best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (lane == 0u) {
+                s_val[warp] = best_v;
+                s_idx[warp] = best_i;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t == 0u) {
+                float gv = -3.4e38f;
+                uint  gi = 0u;
+                for (uint w = 0u; w < 8u; ++w) {
+                    if (s_val[w] > gv || (s_val[w] == gv && s_idx[w] < gi)) {
+                        gv = s_val[w];
+                        gi = s_idx[w];
+                    }
+                }
+                s_picked[k] = gi;
+                b2f[step * K + k] = gv * pc.f0;
+                b3u[step * K + k] = (has_sl != 0u) ? b1u[gi] : gi;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
+    // 22: Pack one trunk tap (`src [N, H]` F32 when a3==0, or F16 when a3==1) into `taps_f16 [N, total_tap_dim]` F16.
+    // Dispatch: ((H / 2 + 255) / 256, N, 1), 256 threads.
+    // b0=src, b1=taps_f16. Push: a0=H, a1=total_tap_dim (5*H), a2=tap_col_off (tap_idx*H), a3=src_is_f16.
+    if (op == Q4_OP_PACK_TAP_F16) {
+        uint p2 = gid.x;
+        uint tok = wg_id.y;
+        uint h2 = pc.a0 >> 1u;
+        if (p2 >= h2) return;
+        uint dst_u = tok * (pc.a1 >> 1u) + (pc.a2 >> 1u) + p2;
+        if (pc.a3 != 0u) {
+            b1u[dst_u] = b0u[tok * h2 + p2];
+        } else {
+            uint s = tok * pc.a0 + p2 * 2u;
+            b1u[dst_u] = as_type<uint>(half2(half(b0f[s]), half(b0f[s + 1u])));
+        }
+        return;
+    }
+
+    // 23: DFlash2 SwiGLU (`gate_f32 [N, inter]`, `up_f32 [N, inter]` -> `mid_f16 [N, inter]`).
+    // Dispatch: ((N * inter / 2 + 255) / 256, 1, 1), 256 threads.
+    // b0=gate_f32, b1=up_f32, b2=mid_f16. Push: a0=N*inter/2.
+    if (op == Q4_OP_DF2_SWIGLU_F16) {
+        uint p2 = gid.x;
+        if (p2 >= pc.a0) return;
+        float g0 = b0f[p2 * 2u], g1 = b0f[p2 * 2u + 1u];
+        float u0 = b1f[p2 * 2u], u1 = b1f[p2 * 2u + 1u];
+        float v0 = (g0 / (1.0f + exp(-g0))) * u0;
+        float v1 = (g1 / (1.0f + exp(-g1))) * u1;
+        reinterpret_cast<device uint*>(b2f)[p2] = as_type<uint>(half2(half(v0), half(v1)));
+        return;
+    }
+
+    // 24: DFlash2 fused block-8 init (`[anchor_embed, mask_embed x 7]` -> `block_res_f32 [8, H]` + `RMSNorm -> block_norm_f16 [8, H]`).
+    // Dispatch: (8, 1, 1), 256 threads.
+    // b0=anchor_embed_f32 [H] F32, b1=mask_embed_f32 [H] F32, b2=layer0_attn_norm [H] F32,
+    // b3=block_res_f32 [8, H] F32, b4=block_norm_f16 [8, H] F16.
+    // Push: a0=H, f0=eps.
+    if (op == Q4_OP_DF2_INIT_BLOCK) {
+        uint row = wg_id.x;
+        uint h = pc.a0;
+        device half* norm_out = reinterpret_cast<device half*>(b4f) + row * h;
+        float ss = 0.0f;
+        for (uint c = t; c < h; c += 256u) {
+            float v = (row == 0u) ? b0f[c] : b1f[c];
+            b3f[row * h + c] = v;
+            ss = fma(v, v, ss);
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) sm0[warp] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float rrms = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7])) / float(h) + pc.f0);
+        for (uint c = t; c < h; c += 256u) {
+            norm_out[c] = half(b3f[row * h + c] * rrms * b2f[c]);
         }
         return;
     }

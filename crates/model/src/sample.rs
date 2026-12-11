@@ -233,6 +233,96 @@ pub fn accept_or_resample_f16(
     (false, last_valid)
 }
 
+/// Exact Leviathan/Chen speculative rejection sampling directly over FP32 logits (`[vocab] f32`).
+/// Algebraically identical marginal distribution to `sample`.
+pub fn accept_or_resample_f32(
+    logits: &[f32],
+    draft_tok: u32,
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+) -> (bool, u32) {
+    if cfg.temp <= 0.0 {
+        let win = argmax(logits);
+        return (win == draft_tok, win);
+    }
+    let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K).max(1);
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
+    let mut floor = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if top.len() < k {
+            top.push((v, i as u32));
+            if top.len() == k {
+                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                floor = top[k - 1].0;
+            }
+        } else if v > floor {
+            top[k - 1] = (v, i as u32);
+            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            floor = top[k - 1].0;
+        }
+    }
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let max = top[0].0;
+    let inv_t = 1.0 / cfg.temp.max(1e-6);
+    let mut probs: Vec<f32> = top.iter().map(|&(v, _)| ((v - max) * inv_t).exp()).collect();
+    let mut n = probs.len();
+    let mut sum: f32 = probs.iter().sum();
+    if cfg.top_p < 1.0 && sum > 0.0 {
+        let mut cum = 0.0f32;
+        let mut keep = n;
+        for (j, &p_) in probs.iter().enumerate() {
+            cum += p_ / sum;
+            if cum >= cfg.top_p {
+                keep = j + 1;
+                break;
+            }
+        }
+        n = keep.min(n).max(1);
+        top.truncate(n);
+        probs.truncate(n);
+        sum = probs.iter().sum();
+    }
+    if sum <= 0.0 {
+        let win = top[0].1;
+        return (win == draft_tok, win);
+    }
+    let mut draft_idx = None;
+    for (j, &(_, tid)) in top.iter().enumerate() {
+        if tid == draft_tok {
+            draft_idx = Some(j);
+            break;
+        }
+    }
+    let p_draft = draft_idx.map(|j| probs[j] / sum).unwrap_or(0.0);
+    let u = rng.next_f64() as f32;
+    if u < p_draft {
+        return (true, draft_tok);
+    }
+    let mut rem_sum = 0.0f32;
+    for (j, &w) in probs.iter().enumerate() {
+        if Some(j) != draft_idx {
+            rem_sum += w;
+        }
+    }
+    if rem_sum <= 0.0 {
+        return (true, draft_tok);
+    }
+    let r = rng.next_f64() as f32 * rem_sum;
+    let mut acc = 0.0f32;
+    let mut last_valid = top[0].1;
+    for (j, &w) in probs.iter().enumerate() {
+        if Some(j) == draft_idx {
+            continue;
+        }
+        last_valid = top[j].1;
+        acc += w;
+        if r <= acc {
+            return (false, top[j].1);
+        }
+    }
+    (false, last_valid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

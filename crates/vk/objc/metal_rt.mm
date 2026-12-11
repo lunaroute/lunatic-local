@@ -4,6 +4,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <mach/mach_time.h>
+#include <algorithm>
 #include <mutex>
 #include <vector>
 #include <cstring>
@@ -89,6 +90,10 @@ struct LmtlBuf {
     uint8_t* host_ptr;
     uint64_t gpu_addr;
     bool owns_residency;
+    bool is_evictable_import;
+    bool in_residency;
+    uint32_t hotness;
+    LmtlBuf* root_import;
 };
 
 struct LmtlPipeline {
@@ -146,10 +151,13 @@ struct LmtlDevice {
     id<MTLBuffer> dummy_buf;
     uint64_t dummy_gpu_addr;
 
-    // Residency set (macOS 15+)
+    // Residency set (macOS 15+) + ds4-style decayed-hotness working-set budget
     id<MTLResidencySet> residency_set;
     bool residency_dirty;
     bool residency_requested;
+    uint64_t pinned_residency_bytes;
+    uint64_t wired_import_bytes;
+    std::vector<LmtlBuf*> import_bufs;
 
     // Metal 4 objects (macOS 26+)
     bool use_metal4;
@@ -195,8 +203,75 @@ static void unregister_residency(LmtlDevice* dev, id<MTLBuffer> buf) {
     unregister_residency_alloc(dev, (id<MTLAllocation>)buf);
 }
 
+static void rebalance_import_residency_locked(LmtlDevice* dev) {
+    if (!macos_at_least(15) || !dev->residency_set || dev->import_bufs.empty()) {
+        return;
+    }
+    uint64_t ws_cap = dev->info.recommended_ws > 0 ? dev->info.recommended_ws : ~0ull;
+    uint64_t margin = (ws_cap > (256ull << 20)) ? (64ull << 20) : 0ull;
+    uint64_t eff_cap = ws_cap - margin;
+    uint64_t import_budget = (eff_cap > dev->pinned_residency_bytes)
+        ? (eff_cap - dev->pinned_residency_bytes)
+        : 0ull;
+
+    while (dev->wired_import_bytes > import_budget) {
+        LmtlBuf* coldest = nullptr;
+        for (LmtlBuf* b : dev->import_bufs) {
+            if (b->in_residency && (!coldest || b->hotness < coldest->hotness)) {
+                coldest = b;
+            }
+        }
+        if (!coldest) break;
+        [dev->residency_set removeAllocation:(id<MTLAllocation>)coldest->buf];
+        coldest->in_residency = false;
+        dev->wired_import_bytes = (dev->wired_import_bytes >= coldest->size)
+            ? (dev->wired_import_bytes - coldest->size)
+            : 0ull;
+        dev->residency_dirty = true;
+    }
+
+    for (;;) {
+        LmtlBuf* hottest_out = nullptr;
+        for (LmtlBuf* b : dev->import_bufs) {
+            if (!b->in_residency && (!hottest_out || b->hotness > hottest_out->hotness)) {
+                hottest_out = b;
+            }
+        }
+        if (!hottest_out) break;
+
+        if (dev->wired_import_bytes + hottest_out->size <= import_budget) {
+            [dev->residency_set addAllocation:(id<MTLAllocation>)hottest_out->buf];
+            hottest_out->in_residency = true;
+            dev->wired_import_bytes += hottest_out->size;
+            dev->residency_dirty = true;
+            continue;
+        }
+
+        LmtlBuf* coldest_in = nullptr;
+        for (LmtlBuf* b : dev->import_bufs) {
+            if (b->in_residency && b->size >= hottest_out->size && (!coldest_in || b->hotness < coldest_in->hotness)) {
+                coldest_in = b;
+            }
+        }
+        if (coldest_in && hottest_out->hotness > coldest_in->hotness + 8u) {
+            [dev->residency_set removeAllocation:(id<MTLAllocation>)coldest_in->buf];
+            coldest_in->in_residency = false;
+            dev->wired_import_bytes = (dev->wired_import_bytes >= coldest_in->size)
+                ? (dev->wired_import_bytes - coldest_in->size)
+                : 0ull;
+            [dev->residency_set addAllocation:(id<MTLAllocation>)hottest_out->buf];
+            hottest_out->in_residency = true;
+            dev->wired_import_bytes += hottest_out->size;
+            dev->residency_dirty = true;
+        } else {
+            break;
+        }
+    }
+}
+
 static void flush_residency_locked(LmtlDevice* dev) {
     if (macos_at_least(15)) {
+        rebalance_import_residency_locked(dev);
         if (dev->residency_set && dev->residency_dirty) {
             [dev->residency_set commit];
             uint64_t alloc_sz = dev->residency_set.allocatedSize;
@@ -326,6 +401,8 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
         dev->residency_set = nil;
         dev->residency_dirty = false;
         dev->residency_requested = false;
+        dev->pinned_residency_bytes = 0;
+        dev->wired_import_bytes = 0;
         if (macos_at_least(15)) {
             NSError* rerr = nil;
             MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
@@ -447,14 +524,19 @@ extern "C" LmtlBuf* lmtl_buf_alloc(LmtlDevice* dev, uint64_t size, char* err_out
         {
             std::lock_guard<std::mutex> lk(dev->mu);
             register_residency(dev, mb);
+            dev->pinned_residency_bytes += alloc_sz;
         }
         auto* b = new LmtlBuf();
         b->buf = mb;
         b->offset = 0;
-        b->size = size;
+        b->size = alloc_sz;
         b->host_ptr = (uint8_t*)mb.contents;
         b->gpu_addr = mb.gpuAddress;
         b->owns_residency = true;
+        b->is_evictable_import = false;
+        b->in_residency = true;
+        b->hotness = 0;
+        b->root_import = nullptr;
         return b;
     }
 }
@@ -479,10 +561,6 @@ extern "C" LmtlBuf* lmtl_buf_import(LmtlDevice* dev, void* host_ptr, uint64_t si
             set_err(err_out, err_cap, "newBufferWithBytesNoCopy rejected host mapping");
             return nullptr;
         }
-        {
-            std::lock_guard<std::mutex> lk(dev->mu);
-            register_residency(dev, mb);
-        }
         auto* b = new LmtlBuf();
         b->buf = mb;
         b->offset = 0;
@@ -490,6 +568,15 @@ extern "C" LmtlBuf* lmtl_buf_import(LmtlDevice* dev, void* host_ptr, uint64_t si
         b->host_ptr = (uint8_t*)host_ptr;
         b->gpu_addr = mb.gpuAddress;
         b->owns_residency = true;
+        b->is_evictable_import = true;
+        b->in_residency = false;
+        b->hotness = 16u;
+        b->root_import = b;
+        {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            dev->import_bufs.push_back(b);
+            rebalance_import_residency_locked(dev);
+        }
         return b;
     }
 }
@@ -505,6 +592,10 @@ extern "C" LmtlBuf* lmtl_buf_subview(LmtlBuf* parent, uint64_t offset, uint64_t 
     b->host_ptr = parent->host_ptr + offset;
     b->gpu_addr = parent->gpu_addr + offset;
     b->owns_residency = false;
+    b->is_evictable_import = false;
+    b->in_residency = false;
+    b->hotness = 0;
+    b->root_import = parent->root_import;
     return b;
 }
 
@@ -513,11 +604,57 @@ extern "C" void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf) {
     @autoreleasepool {
         if (dev && buf->owns_residency && buf->buf) {
             std::lock_guard<std::mutex> lk(dev->mu);
-            unregister_residency(dev, buf->buf);
+            if (buf->is_evictable_import) {
+                if (buf->in_residency) {
+                    unregister_residency(dev, buf->buf);
+                    dev->wired_import_bytes = (dev->wired_import_bytes >= buf->size)
+                        ? (dev->wired_import_bytes - buf->size)
+                        : 0ull;
+                    buf->in_residency = false;
+                }
+                auto it = std::find(dev->import_bufs.begin(), dev->import_bufs.end(), buf);
+                if (it != dev->import_bufs.end()) {
+                    dev->import_bufs.erase(it);
+                }
+            } else {
+                unregister_residency(dev, buf->buf);
+                dev->pinned_residency_bytes = (dev->pinned_residency_bytes >= buf->size)
+                    ? (dev->pinned_residency_bytes - buf->size)
+                    : 0ull;
+            }
         }
         buf->buf = nil;
         delete buf;
     }
+}
+
+extern "C" void lmtl_buf_note_hotness(
+    LmtlDevice* dev,
+    LmtlBuf* const* bufs,
+    const uint32_t* deltas,
+    uint32_t count,
+    uint32_t decay_shift
+) {
+    if (!dev) return;
+    std::lock_guard<std::mutex> lk(dev->mu);
+    if (dev->import_bufs.empty()) return;
+    if (decay_shift > 0 && decay_shift < 32) {
+        for (LmtlBuf* b : dev->import_bufs) {
+            b->hotness >>= decay_shift;
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        LmtlBuf* b = bufs[i];
+        if (!b) continue;
+        LmtlBuf* root = b->root_import;
+        if (root && root->is_evictable_import) {
+            uint32_t d = deltas ? deltas[i] : 1u;
+            if (!root->in_residency) d = (d <= 0x7FFFu) ? (d * 2u) : 0xFFFFu;
+            uint64_t nh = (uint64_t)root->hotness + (uint64_t)d;
+            root->hotness = (nh > 0xFFFFu) ? 0xFFFFu : (uint32_t)nh;
+        }
+    }
+    rebalance_import_residency_locked(dev);
 }
 
 extern "C" void* lmtl_buf_host_ptr(LmtlBuf* buf) {

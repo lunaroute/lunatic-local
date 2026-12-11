@@ -721,6 +721,15 @@ Measured live head-to-head on a 10-core Apple M4 (`MTLGPUFamilyApple9`, `96.4 GB
 | **HTTP `serve` Code Edit / JSON `write_file` (`BurstEdit`)** | **`101.1–115.0 tok/s`** *(`108.9 tok/s` even w/ `--no-draft`!)* | `61.1 tok/s` *(+66–88%)* | `mlx_lm.server`: `32.9 tok/s` |
 | **HTTP `POST /v1/systemone` (3-Question Enterprise Ticket)** | **`1.50 s` cold -> `5.6–7.0 ms` warm** *(`HybridPrefixCache`)* | *(unsupported)* | *(unsupported)* |
 
+### Qwen4 (`qwen4exp`, e.g. `Qwen4-35B-A3B`) Apple Silicon Metal 4 & UMA Architecture
+
+- **Native Block-8 `DFlash 2` Speculative Engine (`Qwen4DFlash2Gpu`, auto-discovered from sibling or `MTP/dflash-Qwen4-*.gguf` or `--draft`):**
+  Captures target `attn_hc` taps (`l ∈ [20, 24, 28, 32, 36]`) directly in `F16` during prefill and verify, runs all 5 dynamic-depthwise-conv + sliding-window GQA draft layers in a single pre-recorded Metal 4 command buffer against a `49,152`-row dynamic UMA `lm_head` shortlist (`5×` less draft LM-head traffic), and selects the optimal 8-token joint chain via `< 15 µs` host-resident predecessor/successor Markov codebooks (`0 MB` wired GPU memory; also skips loading 1-token MTP to save `~1 GiB` UMA).
+- **Single-Slot FP16 `ReplaySSM` + Shape-Routed `M ∈ {1, 2, 4, 8}` Verify + `BurstEdit` & `T > 0` Rejection Sampling:**
+  Halves 30-layer GDN recurrent state storage (`60 -> 30 MiB/slot`, finite-clamped FP16 storage with FP32 register math, `cos = 0.999933–0.999973`) and replaces the 9-slot speculative state ring with zero-write read-only verify + `< 0.3 ms` in-place `ReplaySSM` commit (**`-382 MiB` UMA RAM** across live + 3 `PrefixSlot`s, including `100 µs` `DFlash 2` KV-ring prefix snapshots), combined with `ShadowBurstDrafter` / OpenAI `"prediction"` and exact `accept_or_resample_f32` sampling.
+- **Multi-Chunk Prefill & UMA Oversubscription Optimizations:**
+  Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk NVMe `pread` prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
+
 ## Development & Testing
 
 ```bash

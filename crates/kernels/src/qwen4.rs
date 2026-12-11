@@ -731,6 +731,14 @@ pub const Q4_OP_GEMV_BF16: u32 = 13;
 pub const Q4_OP_MTP_PREP_Q: u32 = 14;
 pub const Q4_OP_HC_COMBINE_NORM_Q: u32 = 15;
 pub const Q4_OP_RMS_NORM_Q: u32 = 16;
+pub const Q4_OP_DF2_CONV: u32 = 17;
+pub const Q4_OP_DF2_KV_COMMIT: u32 = 18;
+pub const Q4_OP_DF2_ATTN_PREP: u32 = 19;
+pub const Q4_OP_DF2_ATTN_RING: u32 = 20;
+pub const Q4_OP_DF2_TOPK16: u32 = 21;
+pub const Q4_OP_PACK_TAP_F16: u32 = 22;
+pub const Q4_OP_DF2_SWIGLU_F16: u32 = 23;
+pub const Q4_OP_DF2_INIT_BLOCK: u32 = 24;
 
 // qwen4_qsa.comp op codes
 pub const QSA_OP_PREP: u32 = 0;

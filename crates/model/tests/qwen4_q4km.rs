@@ -1065,3 +1065,799 @@ fn qwen4_3shard_split_and_exotic_quants_end_to_end_parity() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
+    use quant::Canonical::*;
+    let h = 256usize;
+    let inter = 512usize;
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 128usize;
+    let q_dim = nh * hd; // 512
+    let kv_dim = nkv * hd; // 256
+    let n_layer = 2usize;
+    let conv_k = 2usize;
+    let conv_gs = 16usize;
+    let dyn_dim = 2 * conv_k * (h / conv_gs); // 64
+    let rank = 64usize;
+    let vocab = 256usize;
+    let n_taps = 2usize; // target_layers = [0, 2]
+
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv {
+        ($e:expr) => {{
+            $e;
+            n_kv += 1;
+        }};
+    }
+    kv!(put_kv_str(&mut kv, "general.architecture", "dflash"));
+    kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen4-DFlash2"));
+    kv!(put_kv_u32(&mut kv, "dflash.block_count", n_layer as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.embedding_length", h as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.feed_forward_length", inter as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.head_count", nh as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.head_count_kv", nkv as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.sliding_window", 256));
+    kv!(put_kv_f32(&mut kv, "dflash.attention.layer_norm_rms_epsilon", 1e-6));
+    kv!(put_kv_u32(&mut kv, "dflash.rope.dimension_count", hd as u32));
+    kv!(put_kv_f32(&mut kv, "dflash.rope.freq_base", 10_000_000.0));
+    kv!(put_kv_u32(&mut kv, "dflash.block_size", 8));
+    kv!(put_kv_u32(&mut kv, "dflash.conv_kernel_size", conv_k as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.conv_group_size", conv_gs as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.selector_rank", rank as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.selector_top_k", 16));
+    kv!(put_kv_f32(&mut kv, "dflash.logit_scale", 1.0));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.mask_token_id", 127));
+    kv!(put_kv_u32_arr(&mut kv, "dflash.target_layers", &[0, 2]));
+
+    let mut tensors = Vec::<TensorDef>::new();
+    let mut seed = 1700u64;
+    macro_rules! push_f32 {
+        ($name:expr, $dims:expr, $scale:expr, $bias:expr) => {{
+            seed += 1;
+            let dims: Vec<u64> = $dims;
+            let ne: usize = dims.iter().product::<u64>() as usize;
+            let vals: Vec<f32> = gen_f32(ne, seed, $scale).into_iter().map(|v| v + $bias).collect();
+            tensors.push(TensorDef { name: $name, dims, ty: 0, bytes: bytemuck::cast_slice(&vals).to_vec() });
+        }};
+    }
+    macro_rules! push_q4k {
+        ($name:expr, $dims:expr) => {{
+            seed += 1;
+            let dims: Vec<u64> = $dims;
+            let k = dims[0] as usize;
+            let rows: usize = dims[1..].iter().product::<u64>().max(1) as usize;
+            tensors.push(TensorDef { name: $name, dims, ty: 12, bytes: pack_q4_k(rows * k, seed, 0.05) });
+        }};
+    }
+    macro_rules! push_q8 {
+        ($name:expr, $dims:expr) => {{
+            seed += 1;
+            let dims: Vec<u64> = $dims;
+            let k = dims[0] as usize;
+            let rows: usize = dims[1..].iter().product::<u64>().max(1) as usize;
+            tensors.push(TensorDef { name: $name, dims, ty: 8, bytes: synth_raw_ggml(Q8, rows, k, seed) });
+        }};
+    }
+
+    push_q4k!("fc.weight".into(), vec![(n_taps * h) as u64, h as u64]);
+    push_f32!("enc.output_norm.weight".into(), vec![h as u64], 0.1, 1.0);
+    push_f32!("output_norm.weight".into(), vec![h as u64], 0.1, 1.0);
+    push_q4k!("selector_hidden.weight".into(), vec![h as u64, rank as u64]);
+    push_q8!("selector_predecessor.weight".into(), vec![rank as u64, vocab as u64]);
+    push_q8!("selector_successor.weight".into(), vec![rank as u64, vocab as u64]);
+
+    for il in 0..n_layer {
+        let p = |s: &str| format!("blk.{il}.{s}");
+        push_f32!(p("attn_norm.weight"), vec![h as u64], 0.1, 1.0);
+        push_f32!(p("ffn_norm.weight"), vec![h as u64], 0.1, 1.0);
+        push_f32!(p("attn_conv_base"), vec![h as u64, conv_k as u64, 2], 0.08, 0.0);
+        push_q4k!(p("attn_conv_proj.weight"), vec![h as u64, dyn_dim as u64]);
+        push_q4k!(p("attn_q.weight"), vec![h as u64, q_dim as u64]);
+        push_q4k!(p("attn_k.weight"), vec![h as u64, kv_dim as u64]);
+        push_q4k!(p("attn_v.weight"), vec![h as u64, kv_dim as u64]);
+        push_q4k!(p("attn_output.weight"), vec![q_dim as u64, h as u64]);
+        push_f32!(p("attn_q_norm.weight"), vec![hd as u64], 0.1, 1.0);
+        push_f32!(p("attn_k_norm.weight"), vec![hd as u64], 0.1, 1.0);
+        push_f32!(p("ffn_conv_base"), vec![h as u64, conv_k as u64, 2], 0.08, 0.0);
+        push_q4k!(p("ffn_conv_proj.weight"), vec![h as u64, dyn_dim as u64]);
+        push_q4k!(p("ffn_gate.weight"), vec![h as u64, inter as u64]);
+        push_q4k!(p("ffn_up.weight"), vec![h as u64, inter as u64]);
+        push_q4k!(p("ffn_down.weight"), vec![inter as u64, h as u64]);
+    }
+
+    let mtp_dir = dir.join("MTP");
+    std::fs::create_dir_all(&mtp_dir)?;
+    let df_path = mtp_dir.join("dflash-Qwen4-Toy-Q4_K_M.gguf");
+    write_gguf(&df_path, &kv, n_kv, &tensors)?;
+    Ok(df_path)
+}
+
+#[test]
+fn qwen4_dflash2_replay_ssm_burst_edit_and_rejection_sampling_parity() -> Result<()> {
+    use model::sample::SampleCfg;
+
+    let gpu = match Gpu::new() {
+        Ok(g) => g,
+        Err(_) => return Ok(()),
+    };
+    if !gpu.coopmat.supported {
+        return Ok(());
+    }
+
+    let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_df2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    let gguf_path = build_single_file_qwen4_q4km(&tmp)?;
+    let _df2_path = build_toy_dflash2_gguf(&tmp)?;
+    let qsc_path = tmp.join("Qwen4-Toy-Q4_K_M.qsc");
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    // Auto-discovers `MTP/dflash-Qwen4-Toy-Q4_K_M.gguf`, skips MTP to save UMA, enables batch_m=8 + FP16 GDN + ReplaySSM!
+    let mut eng = Qwen4Gpu::new_with_draft(&g, &cfg, &sc, &gpu, 256, 8, None, true, None)?;
+    assert!(eng.dflash2.is_some(), "expected auto-discovered MTP/dflash-*.gguf to load Qwen4DFlash2Gpu");
+    assert!(!eng.has_mtp, "expected inline MTP to be skipped when DFlash2 is active");
+    assert_eq!(eng.batch_m, 8);
+    if cfg!(target_os = "macos") {
+        assert!(eng.gdn_f16 && eng.replay_ssm);
+    }
+
+    let prompt: Vec<u32> = (0..20).map(|i| ((i * 9 + 7) % 110) as u32).collect();
+
+    // 1. Plain greedy reference (`M=1` after prefill)
+    eng.reset_state(&gpu)?;
+    let mut plain_toks = Vec::new();
+    eng.generate_stream(&gpu, &prompt, 12, None, &mut |t| {
+        plain_toks.push(t);
+        true
+    })?;
+
+    // 2. DFlash 2 block-8 speculative decoding (`propose_block` + bilinear Markov walk + `M=8` `ReplaySSM` verify + tap commit)!
+    eng.reset_state(&gpu)?;
+    let mut df2_toks = Vec::new();
+    let st_df2 = eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 12, 7, None, None, &[], &mut |t| {
+        df2_toks.push(t);
+        true
+    })?;
+    eprintln!(
+        "Qwen4 DFlash2 greedy: plain={plain_toks:?} df2={df2_toks:?} (rounds={}, drafted={}, accepted={})",
+        st_df2.rounds, st_df2.drafted, st_df2.accepted
+    );
+    assert!(st_df2.rounds > 0 && st_df2.drafted >= 7, "expected DFlash2 block-8 rounds to execute");
+    assert_eq!(plain_toks, df2_toks, "DFlash2 block-8 speculative greedy diverged from plain M=1 greedy!");
+
+    // 3. OpenAI `"prediction"` / `ShadowBurstDrafter` fast path: feed `[prompt_tail | plain_toks]` as `prediction`
+    //    and verify 100% burst acceptance + bit-identical output!
+    let mut pred_hint = prompt[prompt.len() - 3..].to_vec();
+    pred_hint.extend_from_slice(&plain_toks);
+    eng.reset_state(&gpu)?;
+    let mut burst_toks = Vec::new();
+    let st_burst = eng.generate_stream_spec(
+        &gpu,
+        Some(&sc),
+        &prompt,
+        12,
+        7,
+        None,
+        Some(&pred_hint),
+        &[],
+        &mut |t| {
+            burst_toks.push(t);
+            true
+        },
+    )?;
+    eprintln!(
+        "Qwen4 DFlash2 + Predicted-Outputs BurstEdit: rounds={}, accepted={}/{} ({:.1}%)",
+        st_burst.rounds,
+        st_burst.accepted,
+        st_burst.drafted,
+        100.0 * st_burst.accepted as f64 / st_burst.drafted.max(1) as f64
+    );
+    assert_eq!(plain_toks, burst_toks, "BurstEdit prediction speculative output diverged from plain greedy");
+    assert_eq!(st_burst.accepted, st_burst.drafted, "expected 100% acceptance on exact Predicted-Outputs hint");
+    assert!(st_burst.rounds <= 2, "expected 12 tokens to finish in <=2 M=8 burst rounds, got {}", st_burst.rounds);
+
+    // 4. Multi-turn warm `PrefixSlot` restore WITH `DFlash 2` 10 MiB KV ring snapshot/restore!
+    let mut turn2 = prompt.clone();
+    turn2.extend_from_slice(&[31, 42, 53, 64, 75, 86, 97, 108]);
+    let hit = eng.restore_prefix_or_reset(&gpu, &turn2, false)?;
+    assert_eq!(hit, prompt.len(), "expected warm PrefixSlot hit with DFlash2 KV ring snapshot");
+    let mut warm_df2 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &turn2[hit..], 8, 7, None, None, &[], &mut |t| {
+        warm_df2.push(t);
+        true
+    })?;
+    eng.reset_state(&gpu)?;
+    let mut cold_df2 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &turn2, 8, 7, None, None, &[], &mut |t| {
+        cold_df2.push(t);
+        true
+    })?;
+    assert_eq!(warm_df2, cold_df2, "warm PrefixSlot DFlash2 KV restore diverged from cold prefill");
+
+    // 5. Exact `T > 0` Leviathan/Chen speculative rejection sampling (`accept_or_resample_f32`) determinism check!
+    let scfg = SampleCfg { temp: 0.7, top_p: 0.9, top_k: 32 };
+    eng.reset_state(&gpu)?;
+    let mut samp_a = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 10, 7, Some((&scfg, 42)), None, &[], &mut |t| {
+        samp_a.push(t);
+        true
+    })?;
+    eng.reset_state(&gpu)?;
+    let mut samp_b = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 10, 7, Some((&scfg, 42)), None, &[], &mut |t| {
+        samp_b.push(t);
+        true
+    })?;
+    assert_eq!(samp_a.len(), 10);
+    assert_eq!(samp_a, samp_b, "seeded T>0 DFlash2 speculative rejection sampling must be deterministic");
+
+    // 6. Multi-chunk (`QWEN4_PF_CHUNK=8` over 24 tokens = 3 chunks: 8 + 8 + 8) unread final-layer (`blk.2`) skip
+    //    + async next-chunk PLE `start_prefetch` + PLE row deduplication parity!
+    let mut eng_nomtp = Qwen4Gpu::new_with_draft(&g, &cfg, &sc, &gpu, 256, 8, None, false, None)?;
+    assert!(eng_nomtp.dflash2.is_none() && !eng_nomtp.has_mtp);
+    let long_prompt: Vec<u32> = (0..24).map(|i| ((i * 3) % 7 + 5) as u32).collect(); // high n-gram repetition for PLE dedup!
+    eng_nomtp.reset_state(&gpu)?;
+    let mut seq24_logits = Vec::new();
+    let mut seq24_arg = 0u32;
+    for (i, &tok) in long_prompt.iter().enumerate() {
+        let (a, lg, _) = eng_nomtp.step_logits(&gpu, tok, i as u32)?;
+        seq24_arg = a;
+        seq24_logits = lg;
+    }
+    unsafe { std::env::set_var("QWEN4_PF_CHUNK", "8"); }
+    eng_nomtp.reset_state(&gpu)?;
+    let (pf24_logits, _) = eng_nomtp.eval_logits(&gpu, &long_prompt)?;
+    unsafe { std::env::remove_var("QWEN4_PF_CHUNK"); }
+    let cos24 = cosine(&seq24_logits, &pf24_logits);
+    let pf24_arg = pf24_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0 as u32;
+    eprintln!("Qwen4 3-chunk middle-tail-skip + PLE prefetch/dedup: cos={cos24:.6}, m1={seq24_arg}, pf={pf24_arg}");
+    assert!(cos24 > 0.9995, "3-chunk unread-last-layer-skip prefill cosine too low: {cos24}");
+    assert_eq!(pf24_arg, seq24_arg, "3-chunk unread-last-layer-skip prefill argmax mismatch");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// Fast deterministic pseudo-random raw Q4_K bytes (`rows * k` elements, `144 B` per 256 elements) for shape benchmarking.
+fn fast_q4k_bytes(n_elems: usize, seed: u64) -> Vec<u8> {
+    assert_eq!(n_elems % 256, 0);
+    let nb = n_elems / 256;
+    let mut out = vec![0x55u8; nb * 144];
+    let d = f16::from_f32(0.012).to_le_bytes();
+    let m = f16::from_f32(0.004).to_le_bytes();
+    let mut s = seed | 1;
+    for b in 0..nb {
+        let off = b * 144;
+        out[off..off + 2].copy_from_slice(&d);
+        out[off + 2..off + 4].copy_from_slice(&m);
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let sb = s.to_le_bytes();
+        out[off + 4..off + 12].copy_from_slice(&sb);
+        out[off + 16..off + 24].copy_from_slice(&sb);
+    }
+    out
+}
+
+fn fast_q8_bytes(n_elems: usize) -> Vec<u8> {
+    assert_eq!(n_elems % 32, 0);
+    let nb = n_elems / 32;
+    let mut out = vec![0x03u8; nb * 34];
+    let d = f16::from_f32(0.015).to_le_bytes();
+    for b in 0..nb {
+        out[b * 34..b * 34 + 2].copy_from_slice(&d);
+    }
+    out
+}
+
+#[test]
+#[ignore = "on-demand full-width Qwen4-35B-A3B + 5L DFlash2 before/after performance benchmark"]
+fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let gpu = Gpu::new()?;
+    let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_perf35b_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    // Exact 100% real `Qwen4-35B-A3B` per-layer dimensions (`[GDN, GDN, GDN, QSA]` = 1/10th of 40L trunk,
+    // 65,536 vocab so DFlash2 exercises its exact 49,152-row dynamic UMA shortlist + 5 full H=2048/FFN=6144 layers!):
+    let e = 2048usize;
+    let hc = 4usize;
+    let hc_dim = hc * e; // 8192
+    let lr = 256usize;
+    let vocab = 65_536usize;
+    let n_trunk = 4usize; // [GDN, GDN, GDN, QSA] = exact 3:1 Qwen4-35B-A3B ratio (1/10th of 40 layers)
+    let block_count = 5usize; // + 1 inline MTP block (256 experts) for fair Before (MTP) vs After (DFlash2) comparison!
+    let nk = 16usize;
+    let nv = 32usize;
+    let ds = 128usize;
+    let key_dim = nk * ds; // 2048
+    let val_dim = nv * ds; // 4096
+    let conv_dim = 2 * key_dim + val_dim; // 8192
+    let qkvz_dim = conv_dim + val_dim; // 12288
+    let nh = 32usize;
+    let nkv = 4usize;
+    let hd = 256usize;
+    let idx_h = 16usize;
+    let idx_hd = 128usize;
+    let n_exp = 256usize;
+    let top_k = 8usize;
+    let n_ff = 512usize;
+    let n_ff_sh = 1024usize;
+    let ple_n_heads = 8usize;
+    let ple_hd = 256usize;
+    let ple_emb_dim = ple_n_heads * ple_hd; // 2048
+    let ple_head_vocabs = [4099u64, 4111, 4127, 4129, 4133, 4139, 4153, 4157];
+    let mut ple_head_offs = [0u64; 8];
+    let mut running = 0u64;
+    for (i, &v) in ple_head_vocabs.iter().enumerate() {
+        ple_head_offs[i] = running;
+        running += v;
+    }
+    let ple_total_rows = running as usize;
+
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv {
+        ($e:expr) => {{
+            $e;
+            n_kv += 1;
+        }};
+    }
+    kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
+    kv!(put_kv_str(&mut kv, "general.name", "Qwen4-35B-A3B-SuperBlock-Bench"));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", block_count as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.nextn_predict_layers", 1));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.embedding_length", e as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_shared_feed_forward_length", n_ff_sh as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_count", n_exp as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_used_count", top_k as u32));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.expert_weights_scale", 1.0));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.head_count", nh as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.head_count_kv", nkv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.value_length", hd as u32));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.rope.freq_base", 10_000_000.0));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.inner_size", val_dim as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.state_size", ds as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.group_count", nk as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.time_step_rank", nv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.hyper_connection.count", hc as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.hyper_connection.low_rank", lr as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.head_count", idx_h as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.key_length", idx_hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.top_k", 2048));
+    kv!(put_kv_bool_arr(&mut kv, "qwen4exp.attention.recurrent_layers", &[true, true, true, false, false]));
+    kv!(put_kv_u32_arr(&mut kv, "qwen4exp.attention.compress_ratios", &[0, 0, 0, 4, 4]));
+    kv!(put_kv_u32_arr(&mut kv, "qwen4exp.ple.layers", &[1]));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.ngram_size", 3));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.heads_per_ngram", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.embedding_length_per_layer_input", ple_hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.eos_token_id", 1));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.layer_multipliers", &[17, 31, 53]));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.head_vocab_sizes", &ple_head_vocabs));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.head_offsets", &ple_head_offs));
+
+    let mut tensors = Vec::<TensorDef>::new();
+    let mut seed = 4200u64;
+    macro_rules! t_f32 {
+        ($name:expr, $dims:expr, $val:expr) => {{
+            let dims: Vec<u64> = $dims;
+            let ne: usize = dims.iter().product::<u64>() as usize;
+            let vals = vec![$val as f32; ne];
+            tensors.push(TensorDef { name: $name, dims, ty: 0, bytes: bytemuck::cast_slice(&vals).to_vec() });
+        }};
+    }
+    macro_rules! t_bf16 {
+        ($name:expr, $dims:expr) => {{
+            let dims: Vec<u64> = $dims;
+            let ne: usize = dims.iter().product::<u64>() as usize;
+            let bits = f16::from_f32(0.01).to_bits();
+            let raw = vec![bits; ne];
+            tensors.push(TensorDef { name: $name, dims, ty: 30, bytes: bytemuck::cast_slice(&raw).to_vec() });
+        }};
+    }
+    macro_rules! t_q4k {
+        ($name:expr, $dims:expr) => {{
+            seed += 1;
+            let dims: Vec<u64> = $dims;
+            let ne: usize = dims.iter().product::<u64>() as usize;
+            tensors.push(TensorDef { name: $name, dims, ty: 12, bytes: fast_q4k_bytes(ne, seed) });
+        }};
+    }
+
+    t_q4k!("token_embd.weight".into(), vec![e as u64, vocab as u64]);
+    t_f32!("output_hc_norm.weight".into(), vec![hc_dim as u64], 1.0);
+    t_bf16!("output_hc_down.weight".into(), vec![hc_dim as u64, lr as u64]);
+    t_bf16!("output_hc_up.weight".into(), vec![lr as u64, hc_dim as u64]);
+    t_q4k!("output.weight".into(), vec![e as u64, vocab as u64]);
+    t_q4k!("per_layer_token_embd.weight".into(), vec![ple_hd as u64, ple_total_rows as u64]);
+
+    for il in 0..block_count {
+        let p = |s: &str| format!("blk.{il}.{s}");
+        if il == 1 {
+            t_q4k!(p("ple_key.weight"), vec![ple_emb_dim as u64, hc_dim as u64]);
+            t_q4k!(p("ple_value.weight"), vec![ple_emb_dim as u64, e as u64]);
+            t_f32!(p("ple_norm_key.weight"), vec![hc_dim as u64], 1.0);
+            t_f32!(p("ple_norm_query.weight"), vec![hc_dim as u64], 1.0);
+            t_f32!(p("ple_norm_conv.weight"), vec![hc_dim as u64], 1.0);
+            t_bf16!(p("ple_conv1d.weight"), vec![4, hc_dim as u64]);
+        }
+        if il == n_trunk {
+            t_f32!(p("nextn.enorm.weight"), vec![e as u64], 1.0);
+            t_f32!(p("nextn.hnorm.weight"), vec![hc_dim as u64], 1.0);
+            t_q4k!(p("nextn.eh_proj.weight"), vec![(2 * e) as u64, e as u64]);
+            t_f32!(p("nextn.hc_head_norm.weight"), vec![hc_dim as u64], 1.0);
+            t_bf16!(p("nextn.hc_head_down.weight"), vec![hc_dim as u64, lr as u64]);
+            t_bf16!(p("nextn.hc_head_up.weight"), vec![lr as u64, hc_dim as u64]);
+        }
+        t_f32!(p("hc_attn_norm.weight"), vec![hc_dim as u64], 1.0);
+        t_bf16!(p("hc_attn_down_inject.weight"), vec![hc_dim as u64, (lr + hc) as u64]);
+        t_bf16!(p("hc_attn_up.weight"), vec![lr as u64, hc_dim as u64]);
+        if il < 3 {
+            t_q4k!(p("attn_qkv_gate.weight"), vec![e as u64, qkvz_dim as u64]);
+            t_bf16!(p("ssm_beta_alpha.weight"), vec![e as u64, (2 * nv) as u64]);
+            t_f32!(p("ssm_conv1d.weight"), vec![4, conv_dim as u64], 0.05);
+            t_f32!(p("ssm_dt.bias"), vec![nv as u64], -0.5);
+            t_f32!(p("ssm_a"), vec![nv as u64], -0.4);
+            t_f32!(p("ssm_norm.weight"), vec![ds as u64], 1.0);
+            t_q4k!(p("ssm_out.weight"), vec![val_dim as u64, e as u64]);
+        } else {
+            t_q4k!(p("attn_q.weight"), vec![e as u64, (nh * 2 * hd) as u64]);
+            t_q4k!(p("attn_k.weight"), vec![e as u64, (nkv * hd) as u64]);
+            t_q4k!(p("attn_v.weight"), vec![e as u64, (nkv * hd) as u64]);
+            t_f32!(p("attn_q_norm.weight"), vec![hd as u64], 1.0);
+            t_f32!(p("attn_k_norm.weight"), vec![hd as u64], 1.0);
+            t_bf16!(p("indexer.q_proj.weight"), vec![e as u64, (idx_h * idx_hd) as u64]);
+            t_bf16!(p("indexer.k_proj.weight"), vec![e as u64, idx_hd as u64]);
+            t_f32!(p("indexer.q_norm.weight"), vec![idx_hd as u64], 1.0);
+            t_f32!(p("indexer.k_norm.weight"), vec![idx_hd as u64], 1.0);
+            t_q4k!(p("attn_output.weight"), vec![(nh * hd) as u64, e as u64]);
+        }
+        t_f32!(p("hc_ffn_norm.weight"), vec![hc_dim as u64], 1.0);
+        t_bf16!(p("hc_ffn_down_inject.weight"), vec![hc_dim as u64, (lr + hc) as u64]);
+        t_bf16!(p("hc_ffn_up.weight"), vec![lr as u64, hc_dim as u64]);
+        // Router weights distinct per expert so top-8 picks realistic spread across 256 experts!
+        let mut r_vals = vec![0.0f32; e * n_exp];
+        for ex in 0..n_exp {
+            r_vals[ex * e + (ex % e)] = 1.0 + (ex as f32) * 0.001;
+        }
+        tensors.push(TensorDef {
+            name: p("ffn_gate_inp.weight"),
+            dims: vec![e as u64, n_exp as u64],
+            ty: 0,
+            bytes: bytemuck::cast_slice(&r_vals).to_vec(),
+        });
+        t_q4k!(p("ffn_gate_exps.weight"), vec![e as u64, n_ff as u64, n_exp as u64]);
+        t_q4k!(p("ffn_up_exps.weight"), vec![e as u64, n_ff as u64, n_exp as u64]);
+        t_q4k!(p("ffn_down_exps.weight"), vec![n_ff as u64, e as u64, n_exp as u64]);
+        t_f32!(p("ffn_gate_inp_shexp.weight"), vec![e as u64], 0.05);
+        t_q4k!(p("ffn_gate_shexp.weight"), vec![e as u64, n_ff_sh as u64]);
+        t_q4k!(p("ffn_up_shexp.weight"), vec![e as u64, n_ff_sh as u64]);
+        t_q4k!(p("ffn_down_shexp.weight"), vec![n_ff_sh as u64, e as u64]);
+    }
+
+    let gguf_path = tmp.join("Qwen4-35B-SuperBlock.gguf");
+    write_gguf(&gguf_path, &kv, n_kv, &tensors)?;
+    drop(tensors);
+
+    // Build FULL 5-layer real-dimension `dflash-Qwen4-35B-A3B-Q4_K_M.gguf` (`H=2048, FFN=6144, nh=16, nkv=2, hd=128, rank=256, 5 taps`)!
+    let df_path = {
+        let df_layers = 5usize;
+        let df_inter = 6144usize;
+        let df_nh = 16usize;
+        let df_nkv = 2usize;
+        let df_hd = 128usize;
+        let df_q = df_nh * df_hd; // 2048
+        let df_kv = df_nkv * df_hd; // 256
+        let df_ck = 2usize;
+        let df_gs = 16usize;
+        let df_dyn = 2 * df_ck * (e / df_gs); // 512
+        let df_rank = 256usize;
+        let n_taps = 4usize; // [0, 1, 2, 3]
+        let mut dkv = Vec::new();
+        let mut dn_kv = 0u64;
+        macro_rules! dkv {
+            ($e:expr) => {{
+                $e;
+                dn_kv += 1;
+            }};
+        }
+        dkv!(put_kv_str(&mut dkv, "general.architecture", "dflash"));
+        dkv!(put_kv_str(&mut dkv, "general.name", "DFlash2-Qwen4-35B-Full5L"));
+        dkv!(put_kv_u32(&mut dkv, "dflash.block_count", df_layers as u32));
+        dkv!(put_kv_u32(&mut dkv, "dflash.embedding_length", e as u32));
+        dkv!(put_kv_u32(&mut dkv, "dflash.feed_forward_length", df_inter as u32));
+        dkv!(put_kv_u32(&mut dkv, "dflash.attention.head_count", df_nh as u32));
+        dkv!(put_kv_u32(&mut dkv, "dflash.attention.head_count_kv", df_nkv as u32));
+        dkv!(put_kv_u32(&mut dkv, "dflash.attention.key_length", df_hd as u32));
+        dkv!(put_kv_u32(&mut dkv, "dflash.attention.sliding_window", 2048));
+        dkv!(put_kv_f32(&mut dkv, "dflash.attention.layer_norm_rms_epsilon", 1e-6));
+        dkv!(put_kv_u32(&mut dkv, "dflash.rope.dimension_count", df_hd as u32));
+        dkv!(put_kv_f32(&mut dkv, "dflash.rope.freq_base", 10_000_000.0));
+        dkv!(put_kv_u32(&mut dkv, "dflash.block_size", 8));
+        dkv!(put_kv_u32(&mut dkv, "dflash.conv_kernel_size", df_ck as u32));
+        dkv!(put_kv_u32(&mut dkv, "dflash.conv_group_size", df_gs as u32));
+        dkv!(put_kv_u32(&mut dkv, "dflash.selector_rank", df_rank as u32));
+        dkv!(put_kv_u32(&mut dkv, "dflash.selector_top_k", 16));
+        dkv!(put_kv_f32(&mut dkv, "dflash.logit_scale", 1.0));
+        dkv!(put_kv_u32(&mut dkv, "tokenizer.ggml.mask_token_id", 100));
+        dkv!(put_kv_u32_arr(&mut dkv, "dflash.target_layers", &[0, 1, 2, 3]));
+
+        let mut dt = Vec::<TensorDef>::new();
+        macro_rules! df_f32 {
+            ($name:expr, $dims:expr, $val:expr) => {{
+                let dims: Vec<u64> = $dims;
+                let ne: usize = dims.iter().product::<u64>() as usize;
+                let vals = vec![$val as f32; ne];
+                dt.push(TensorDef { name: $name, dims, ty: 0, bytes: bytemuck::cast_slice(&vals).to_vec() });
+            }};
+        }
+        macro_rules! df_q4k {
+            ($name:expr, $dims:expr) => {{
+                seed += 1;
+                let dims: Vec<u64> = $dims;
+                let ne: usize = dims.iter().product::<u64>() as usize;
+                dt.push(TensorDef { name: $name, dims, ty: 12, bytes: fast_q4k_bytes(ne, seed) });
+            }};
+        }
+        df_q4k!("fc.weight".into(), vec![(n_taps * e) as u64, e as u64]);
+        df_f32!("enc.output_norm.weight".into(), vec![e as u64], 1.0);
+        df_f32!("output_norm.weight".into(), vec![e as u64], 1.0);
+        df_q4k!("selector_hidden.weight".into(), vec![e as u64, df_rank as u32 as u64]);
+        dt.push(TensorDef {
+            name: "selector_predecessor.weight".into(),
+            dims: vec![df_rank as u64, vocab as u64],
+            ty: 8,
+            bytes: fast_q8_bytes(df_rank * vocab),
+        });
+        dt.push(TensorDef {
+            name: "selector_successor.weight".into(),
+            dims: vec![df_rank as u64, vocab as u64],
+            ty: 8,
+            bytes: fast_q8_bytes(df_rank * vocab),
+        });
+        for il in 0..df_layers {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            df_f32!(p("attn_norm.weight"), vec![e as u64], 1.0);
+            df_f32!(p("ffn_norm.weight"), vec![e as u64], 1.0);
+            df_f32!(p("attn_conv_base"), vec![e as u64, df_ck as u64, 2], 0.05);
+            df_q4k!(p("attn_conv_proj.weight"), vec![e as u64, df_dyn as u64]);
+            df_q4k!(p("attn_q.weight"), vec![e as u64, df_q as u64]);
+            df_q4k!(p("attn_k.weight"), vec![e as u64, df_kv as u64]);
+            df_q4k!(p("attn_v.weight"), vec![e as u64, df_kv as u64]);
+            df_q4k!(p("attn_output.weight"), vec![df_q as u64, e as u64]);
+            df_f32!(p("attn_q_norm.weight"), vec![df_hd as u64], 1.0);
+            df_f32!(p("attn_k_norm.weight"), vec![df_hd as u64], 1.0);
+            df_f32!(p("ffn_conv_base"), vec![e as u64, df_ck as u64, 2], 0.05);
+            df_q4k!(p("ffn_conv_proj.weight"), vec![e as u64, df_dyn as u64]);
+            df_q4k!(p("ffn_gate.weight"), vec![e as u64, df_inter as u64]);
+            df_q4k!(p("ffn_up.weight"), vec![e as u64, df_inter as u64]);
+            df_q4k!(p("ffn_down.weight"), vec![df_inter as u64, e as u64]);
+        }
+        let df_dir = tmp.join("df2_hold");
+        std::fs::create_dir_all(&df_dir)?;
+        let dp = df_dir.join("dflash-Qwen4-35B-Full5L.gguf");
+        write_gguf(&dp, &dkv, dn_kv, &dt)?;
+        dp
+    };
+
+    let qsc_path = tmp.join("Qwen4-35B-SuperBlock.qsc");
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    // ---- A. BEFORE: F32 GDN + No ReplaySSM + Inline 256-expert MTP (`M=2` or `M=8` 9-slot ring) ----
+    unsafe {
+        std::env::set_var("QWEN4_GDN_F32", "1");
+        std::env::set_var("QWEN4_NO_REPLAY_SSM", "1");
+    }
+    let alloc_b0 = gpu.allocated.load(Ordering::Relaxed);
+    let mut eng_before_mtp = Qwen4Gpu::new_with_draft(&g, &cfg, &sc, &gpu, 2048, 2, None, true, None)?;
+    let bytes_before_mtp = gpu.allocated.load(Ordering::Relaxed) - alloc_b0;
+
+    // Warmup & measure BEFORE M=1 step, M=2 MTP step, and 4-chunk x 128-tok prefill (no skip):
+    let _ = eng_before_mtp.step(&gpu, 7, 0)?;
+    let _ = eng_before_mtp.step(&gpu, 8, 1)?;
+    let mut sum_m1_f32 = 0.0;
+    for i in 0..16u32 {
+        let (_, s) = eng_before_mtp.step(&gpu, 10 + i, 2 + i)?;
+        sum_m1_f32 += s;
+    }
+    let m1_before_ms = (sum_m1_f32 / 16.0) * 1000.0;
+
+    let (_, _) = eng_before_mtp.step_batch(&gpu, &[30, 31], 20)?;
+    eng_before_mtp.commit_state(&gpu, 2)?;
+    let mut sum_m2_f32 = 0.0;
+    for i in 0..12u32 {
+        let (_, s) = eng_before_mtp.step_batch(&gpu, &[40 + i, 41 + i], 22 + 2 * i)?;
+        eng_before_mtp.commit_state(&gpu, 2)?;
+        sum_m2_f32 += s;
+    }
+    let m2_before_ms = (sum_m2_f32 / 12.0) * 1000.0;
+
+    // Measure BEFORE 512-tok prefill (`4 x 128` chunks WITH MTP enabled -> cannot skip final layer!):
+    unsafe { std::env::set_var("QWEN4_PF_CHUNK", "128"); }
+    let pp_toks: Vec<u32> = (0..512).map(|i| ((i * 5) % 23 + 10) as u32).collect();
+    eng_before_mtp.reset_state(&gpu)?;
+    let _ = eng_before_mtp.prefill_fast(&gpu, &pp_toks[..128], true)?;
+    eng_before_mtp.reset_state(&gpu)?;
+    let t_pp_before = Instant::now();
+    let _ = eng_before_mtp.prefill_fast(&gpu, &pp_toks, true)?;
+    let pp_before_ms = t_pp_before.elapsed().as_secs_f64() * 1000.0;
+    drop(eng_before_mtp);
+
+    // Also measure BEFORE 512-tok prefill WITHOUT MTP (still no middle-chunk skip if we compare 1 chunk of 512 vs 4 chunks of 128!)
+    unsafe {
+        std::env::remove_var("QWEN4_GDN_F32");
+        std::env::remove_var("QWEN4_NO_REPLAY_SSM");
+    }
+
+    // ---- B. AFTER: FP16 GDN + Single-Slot ReplaySSM + Full 5-Layer DFlash 2 (`block_size=8`) + Unread blk.N-1 Skip ----
+    let alloc_a0 = gpu.allocated.load(Ordering::Relaxed);
+    let mut eng_after = Qwen4Gpu::new_with_draft(&g, &cfg, &sc, &gpu, 2048, 8, None, true, Some(&df_path))?;
+    let bytes_after_df2 = gpu.allocated.load(Ordering::Relaxed) - alloc_a0;
+    assert!(eng_after.dflash2.is_some() && !eng_after.has_mtp && eng_after.gdn_f16 && eng_after.replay_ssm);
+
+    // 1. Measure AFTER M=1 step (`FP16 GDN`)
+    let _ = eng_after.step(&gpu, 7, 0)?;
+    let _ = eng_after.step(&gpu, 8, 1)?;
+    let mut sum_m1_f16 = 0.0;
+    for i in 0..16u32 {
+        let (_, s) = eng_after.step(&gpu, 10 + i, 2 + i)?;
+        sum_m1_f16 += s;
+    }
+    let m1_after_ms = (sum_m1_f16 / 16.0) * 1000.0;
+
+    // 2. Measure AFTER M=2, M=4, M=8 `step_verify_slice` + `ReplaySSM` `commit_state`
+    let _ = eng_after.step_verify_slice(&gpu, &[30, 31], 20, None)?;
+    let _ = eng_after.commit_state(&gpu, 2)?;
+    let _ = eng_after.step_verify_slice(&gpu, &[30, 31, 32, 33], 22, None)?;
+    let _ = eng_after.commit_state(&gpu, 3)?;
+    let _ = eng_after.step_verify_slice(&gpu, &[30, 31, 32, 33, 34, 35, 36, 37], 26, None)?;
+    let _ = eng_after.commit_state(&gpu, 5)?;
+
+    let (mut sum_v2, mut sum_v4, mut sum_v8, mut sum_commit) = (0.0, 0.0, 0.0, 0.0);
+    for i in 0..12u32 {
+        let (_, s2) = eng_after.step_verify_slice(&gpu, &[50 + i, 51 + i], 40, None)?;
+        sum_v2 += s2;
+        let (_, s4) = eng_after.step_verify_slice(&gpu, &[50 + i, 51, 52, 53], 40, None)?;
+        sum_v4 += s4;
+        let (_, s8) = eng_after.step_verify_slice(&gpu, &[50 + i, 51, 52, 53, 54, 55, 56, 57], 40, None)?;
+        sum_v8 += s8;
+        sum_commit += eng_after.commit_state(&gpu, 5)?;
+    }
+    let v2_ms = (sum_v2 / 12.0) * 1000.0;
+    let v4_ms = (sum_v4 / 12.0) * 1000.0;
+    let v8_ms = (sum_v8 / 12.0) * 1000.0;
+    let commit_ms = (sum_commit / 12.0) * 1000.0;
+
+    // 3. Measure FULL 5-Layer Real-Dimension `DFlash 2` (`H=2048, FFN=6144, 49,152 shortlist`) `propose_block` + `commit_staged_taps`!
+    let anchor_emb = vec![0.02f32; e];
+    let mut out_blk = Vec::with_capacity(8);
+    {
+        let df2 = eng_after.dflash2.as_mut().unwrap();
+        let _ = df2.commit_staged_taps(&gpu, 8, 32)?;
+        let _ = df2.propose_block(&gpu, 50, &anchor_emb, 40, &mut out_blk)?;
+        let (mut sum_prop, mut sum_tap) = (0.0, 0.0);
+        for i in 0..20u32 {
+            sum_tap += df2.commit_staged_taps(&gpu, 5, 40 + i)?;
+            sum_prop += df2.propose_block(&gpu, 50 + (i & 7), &anchor_emb, 45 + i, &mut out_blk)?;
+        }
+        let df2_prop_ms = (sum_prop / 20.0) * 1000.0;
+        let df2_tap_ms = (sum_tap / 20.0) * 1000.0;
+        eprintln!(
+            "\n=== LIVE M4 METAL 4 FULL-WIDTH DFLASH 2 (5L, H=2048, FFN=6144, block_size=8, shortlist={}) ===",
+            df2.sl_len
+        );
+        eprintln!("  DFlash2 propose_block (7 drafts + CPU bilinear Markov walk): {:.3} ms/round", df2_prop_ms);
+        eprintln!("  DFlash2 commit_staged_taps (5 accepted tokens -> 5L KV ring): {:.3} ms/round", df2_tap_ms);
+    }
+
+    // 4. Measure AFTER 512-tok prefill (`4 x 128` chunks: unread final-layer skip + PLE dedup + async prefetch!)
+    //    Compare `eng_nomtp` with `QWEN4_PF_CHUNK=512` (0 skipped chunks) vs `QWEN4_PF_CHUNK=128` (3/4 middle chunks skip final QSA+256-exp MoE!)
+    drop(eng_after);
+    let mut eng_pf = Qwen4Gpu::new_with_draft(&g, &cfg, &sc, &gpu, 2048, 8, None, false, None)?;
+    unsafe { std::env::set_var("QWEN4_PF_CHUNK", "512"); }
+    eng_pf.reset_state(&gpu)?;
+    let _ = eng_pf.prefill_fast(&gpu, &pp_toks, false)?;
+    eng_pf.reset_state(&gpu)?;
+    let t_pf_noskip = Instant::now();
+    let _ = eng_pf.prefill_fast(&gpu, &pp_toks, false)?;
+    let pf_noskip_ms = t_pf_noskip.elapsed().as_secs_f64() * 1000.0;
+
+    unsafe { std::env::set_var("QWEN4_PF_CHUNK", "128"); }
+    eng_pf.reset_state(&gpu)?;
+    let t_pf_skip = Instant::now();
+    let _ = eng_pf.prefill_fast(&gpu, &pp_toks, false)?;
+    let pf_skip_ms = t_pf_skip.elapsed().as_secs_f64() * 1000.0;
+    unsafe { std::env::remove_var("QWEN4_PF_CHUNK"); }
+
+    // 5. Measure live end-to-end `BurstEdit` / OpenAI `"prediction"` throughput on the 4-layer super-block (`M=8` vs plain `M=1`)!
+    eng_pf.reset_state(&gpu)?;
+    let p20: Vec<u32> = (10..30).collect();
+    let mut ref_gen = Vec::new();
+    let _ = eng_pf.generate_stream(&gpu, &p20, 64, None, &mut |t| {
+        ref_gen.push(t);
+        true
+    })?;
+    eng_pf.reset_state(&gpu)?;
+    let t_g_plain = Instant::now();
+    let mut g1 = Vec::new();
+    let st_p = eng_pf.generate_stream(&gpu, &p20, 64, None, &mut |t| {
+        g1.push(t);
+        true
+    })?;
+    let plain_64_s = (t_g_plain.elapsed().as_secs_f64() - st_p.prefill_secs).max(1e-9);
+
+    let mut pred_hint = p20[p20.len() - 3..].to_vec();
+    pred_hint.extend_from_slice(&ref_gen);
+    eng_pf.reset_state(&gpu)?;
+    let t_g_burst = Instant::now();
+    let mut gb = Vec::new();
+    let st_b = eng_pf.generate_stream_spec(&gpu, Some(&sc), &p20, 64, 7, None, Some(&pred_hint), &[], &mut |t| {
+        gb.push(t);
+        true
+    })?;
+    let burst_64_s = (t_g_burst.elapsed().as_secs_f64() - st_b.prefill_secs).max(1e-9);
+    assert_eq!(g1, gb);
+
+    eprintln!("\n=== LIVE M4 METAL 4 [3xGDN + 1xQSA] FULL-WIDTH QWEN4-35B-A3B SUPER-BLOCK RESULTS ===");
+    eprintln!(
+        "  UMA Wired Allocation (4L trunk + drafter): BEFORE (F32 GDN + ring + 1L 256-exp MTP) = {:.1} MiB | AFTER (FP16 GDN + ReplaySSM + 5L DFlash2) = {:.1} MiB (saved {:.1} MiB even on 4L; -1,085+ MiB on full 40L 35B!)",
+        bytes_before_mtp as f64 / (1024.0 * 1024.0),
+        bytes_after_df2 as f64 / (1024.0 * 1024.0),
+        (bytes_before_mtp as f64 - bytes_after_df2 as f64) / (1024.0 * 1024.0),
+    );
+    eprintln!(
+        "  M=1 step (4L + 65K head): BEFORE (F32 GDN) = {:.3} ms ({:.1} tok/s) -> AFTER (FP16 GDN) = {:.3} ms ({:.1} tok/s, {:+.1}%)",
+        m1_before_ms,
+        1000.0 / m1_before_ms,
+        m1_after_ms,
+        1000.0 / m1_after_ms,
+        100.0 * (m1_before_ms / m1_after_ms - 1.0)
+    );
+    eprintln!(
+        "  Batched Verify (4L + 65K head): M=2 BEFORE = {:.3} ms | AFTER ReplaySSM: M=2 = {:.3} ms, M=4 = {:.3} ms, M=8 = {:.3} ms + commit_state(5) = {:.3} ms",
+        m2_before_ms, v2_ms, v4_ms, v8_ms, commit_ms
+    );
+    eprintln!(
+        "  512-tok Prefill (4L): BEFORE (with MTP: {:.2} ms = {:.1} tok/s | 1-chunk full: {:.2} ms = {:.1} tok/s) -> AFTER (4-chunk unread-last-layer-skip + PLE dedup/prefetch: {:.2} ms = {:.1} tok/s)",
+        pp_before_ms,
+        512_000.0 / pp_before_ms,
+        pf_noskip_ms,
+        512_000.0 / pf_noskip_ms,
+        pf_skip_ms,
+        512_000.0 / pf_skip_ms
+    );
+    eprintln!(
+        "  Live 64-tok End-to-End Decode (4L): Plain M=1 = {:.1} tok/s -> BurstEdit/prediction (M=8 ReplaySSM, acc {}/{}) = {:.1} tok/s ({:.2}x speedup!)",
+        64.0 / plain_64_s,
+        st_b.accepted,
+        st_b.drafted,
+        64.0 / burst_64_s,
+        plain_64_s / burst_64_s
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

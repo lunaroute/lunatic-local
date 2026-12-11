@@ -402,6 +402,7 @@ pub struct PleTable {
     pool: PreadPool,
     keepalive: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     sync_tmp: Vec<u8>,
+    dedup_first: std::collections::HashMap<u32, usize>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -421,16 +422,38 @@ impl PleTable {
         let row_bytes = ty.nbytes(&[row_elems as u64]) as usize;
 
         let file = std::sync::Arc::new(File::open(path)?);
-        // Disable OS sequential readahead on random 72-byte PLE preads (3x faster on NVMe+LUKS!).
+        // Disable OS sequential readahead on random 72-byte PLE preads (3x faster on NVMe+LUKS!),
+        // and warn once if the PLE table sits on an exFAT/FAT volume (~13K vs ~290K random IOPS).
         {
             use std::os::unix::io::AsRawFd;
             #[cfg(target_os = "linux")]
             unsafe {
                 libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+                let mut sfs: libc::statfs = std::mem::zeroed();
+                if libc::fstatfs(file.as_raw_fd(), &mut sfs) == 0 {
+                    let ft = sfs.f_type as u64;
+                    if ft == 0x2011_BAB0 || ft == 0x4d44 {
+                        eprintln!(
+                            "warning: Qwen4 PLE table {} is on an exFAT/FAT filesystem, which serializes random preads (~13K vs ~290K IOPS); move to ext4/XFS NVMe for full speed",
+                            path.display()
+                        );
+                    }
+                }
             }
             #[cfg(target_os = "macos")]
             unsafe {
                 libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
+                let mut sfs: libc::statfs = std::mem::zeroed();
+                if libc::fstatfs(file.as_raw_fd(), &mut sfs) == 0 {
+                    let fstype = std::ffi::CStr::from_ptr(sfs.f_fstypename.as_ptr()).to_string_lossy();
+                    if fstype.eq_ignore_ascii_case("exfat") || fstype.eq_ignore_ascii_case("msdos") {
+                        eprintln!(
+                            "warning: Qwen4 PLE table {} is on an {} volume, which serializes random preads (~13K vs ~290K IOPS); move to APFS NVMe for full speed",
+                            path.display(),
+                            fstype
+                        );
+                    }
+                }
             }
         }
         let mut scale = 1.0f32;
@@ -501,6 +524,7 @@ impl PleTable {
             pool,
             keepalive,
             sync_tmp: Vec::new(),
+            dedup_first: std::collections::HashMap::new(),
             hits: 0,
             misses: 0,
         })
@@ -607,20 +631,49 @@ impl PleTable {
         }
 
         let mut scratch = [0u8; 512];
-        for (i, &r_u32) in rows.iter().enumerate() {
-            let r = r_u32 as u64;
-            let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
-            let dst = &mut out[i * self.row_elems..(i + 1) * self.row_elems];
-            if self.tags[slot] == r {
-                let off = slot * rb;
-                dequant_row(self.canon, &self.vals[off..off + rb], dst);
-            } else {
-                self.file.read_exact_at(&mut scratch[..rb], self.data_offset + r * rb as u64)?;
-                dequant_row(self.canon, &scratch[..rb], dst);
+        let re = self.row_elems;
+        if rows.len() >= 64 {
+            // Per-chunk n-gram row deduplication: dequantize each unique row once and memcpy duplicates in L1!
+            self.dedup_first.clear();
+            self.dedup_first.reserve(rows.len() / 2);
+            for (i, &r_u32) in rows.iter().enumerate() {
+                if let Some(&first_i) = self.dedup_first.get(&r_u32) {
+                    out.copy_within(first_i * re..(first_i + 1) * re, i * re);
+                    continue;
+                }
+                self.dedup_first.insert(r_u32, i);
+                let r = r_u32 as u64;
+                let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
+                let dst = &mut out[i * re..(i + 1) * re];
+                if self.tags[slot] == r {
+                    let off = slot * rb;
+                    dequant_row(self.canon, &self.vals[off..off + rb], dst);
+                } else {
+                    self.file.read_exact_at(&mut scratch[..rb], self.data_offset + r * rb as u64)?;
+                    dequant_row(self.canon, &scratch[..rb], dst);
+                }
+                if self.scale != 1.0 {
+                    for v in dst.iter_mut() {
+                        *v *= self.scale;
+                    }
+                }
             }
-            if self.scale != 1.0 {
-                for v in dst.iter_mut() {
-                    *v *= self.scale;
+        } else {
+            for (i, &r_u32) in rows.iter().enumerate() {
+                let r = r_u32 as u64;
+                let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
+                let dst = &mut out[i * re..(i + 1) * re];
+                if self.tags[slot] == r {
+                    let off = slot * rb;
+                    dequant_row(self.canon, &self.vals[off..off + rb], dst);
+                } else {
+                    self.file.read_exact_at(&mut scratch[..rb], self.data_offset + r * rb as u64)?;
+                    dequant_row(self.canon, &scratch[..rb], dst);
+                }
+                if self.scale != 1.0 {
+                    for v in dst.iter_mut() {
+                        *v *= self.scale;
+                    }
                 }
             }
         }

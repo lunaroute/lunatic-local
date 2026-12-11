@@ -8,6 +8,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
+inline half4 to_f16_finite(float4 x) {
+    return half4(clamp(x, -65504.0f, 65504.0f));
+}
+
 struct Pc {
     uint block;
     uint s_v;
@@ -146,10 +150,10 @@ kernel void main0(
 
             if (save_snap) {
                 if (st_f16) {
-                    snap4_h[off0] = half4(s0);
-                    snap4_h[off1] = half4(s1);
-                    snap4_h[off2] = half4(s2);
-                    snap4_h[off3] = half4(s3);
+                    snap4_h[off0] = to_f16_finite(s0);
+                    snap4_h[off1] = to_f16_finite(s1);
+                    snap4_h[off2] = to_f16_finite(s2);
+                    snap4_h[off3] = to_f16_finite(s3);
                 } else {
                     snap4[off0] = s0;
                     snap4[off1] = s1;
@@ -215,7 +219,7 @@ kernel void main0(
             if (l_main < n_tok) {
                 if (!read_only) {
                     if (st_f16) {
-                        st4_h[off0] = half4(s0); st4_h[off1] = half4(s1); st4_h[off2] = half4(s2); st4_h[off3] = half4(s3);
+                        st4_h[off0] = to_f16_finite(s0); st4_h[off1] = to_f16_finite(s1); st4_h[off2] = to_f16_finite(s2); st4_h[off3] = to_f16_finite(s3);
                     } else {
                         st4[off0] = s0; st4[off1] = s1; st4[off2] = s2; st4[off3] = s3;
                     }
@@ -255,10 +259,10 @@ kernel void main0(
                 }
             } else if (!read_only) {
                 if (st_f16) {
-                    st4_h[off0] = half4(s0);
-                    st4_h[off1] = half4(s1);
-                    st4_h[off2] = half4(s2);
-                    st4_h[off3] = half4(s3);
+                    st4_h[off0] = to_f16_finite(s0);
+                    st4_h[off1] = to_f16_finite(s1);
+                    st4_h[off2] = to_f16_finite(s2);
+                    st4_h[off3] = to_f16_finite(s3);
                 } else {
                     st4[off0] = s0;
                     st4[off1] = s1;
@@ -319,10 +323,10 @@ kernel void main0(
             s3 = fma(kv, (simd_shuffle(v_own, ushort(r + 3u)) - dk3) * beta, s3);
 
             if (st_f16) {
-                st4_h[off0] = half4(s0);
-                st4_h[off1] = half4(s1);
-                st4_h[off2] = half4(s2);
-                st4_h[off3] = half4(s3);
+                st4_h[off0] = to_f16_finite(s0);
+                st4_h[off1] = to_f16_finite(s1);
+                st4_h[off2] = to_f16_finite(s2);
+                st4_h[off3] = to_f16_finite(s3);
             } else {
                 st4[off0] = s0;
                 st4[off1] = s1;
@@ -331,10 +335,10 @@ kernel void main0(
             }
             if (save_snap) {
                 if (st_f16) {
-                    snap4_h[off0] = half4(s0);
-                    snap4_h[off1] = half4(s1);
-                    snap4_h[off2] = half4(s2);
-                    snap4_h[off3] = half4(s3);
+                    snap4_h[off0] = to_f16_finite(s0);
+                    snap4_h[off1] = to_f16_finite(s1);
+                    snap4_h[off2] = to_f16_finite(s2);
+                    snap4_h[off3] = to_f16_finite(s3);
                 } else {
                     snap4[off0] = s0;
                     snap4[off1] = s1;

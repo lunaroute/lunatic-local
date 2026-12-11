@@ -81,7 +81,9 @@ kernel void main0(
     uint key_dim = pc.n_k_heads * D;
     uint val_dim = pc.n_v_heads * D;
 
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : fr[3];
+    uint raw_n = (pc.n_tokens > 0u) ? pc.n_tokens : fr[3];
+    bool ro_verify = (raw_n & 0x20000000u) != 0u;
+    uint N = raw_n & 0x1FFFFFFFu;
     if (N == 0u) return;
 
     uint live_slot = fr[1];
@@ -426,23 +428,25 @@ kernel void main0(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (st_f16) {
-        #pragma unroll
-        for (uint r = 0u; r < 4u; ++r) {
+    if (!ro_verify) {
+        if (st_f16) {
             #pragma unroll
-            for (uint c = 0u; c < 4u; ++c) {
-                simdgroup_half8x8 sh_tile;
-                sh_tile.thread_elements()[0] = half(s_reg[r][c].thread_elements()[0]);
-                sh_tile.thread_elements()[1] = half(s_reg[r][c].thread_elements()[1]);
-                simdgroup_store(sh_tile, st_h + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+            for (uint r = 0u; r < 4u; ++r) {
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    simdgroup_half8x8 sh_tile;
+                    sh_tile.thread_elements()[0] = half(clamp(s_reg[r][c].thread_elements()[0], -65504.0f, 65504.0f));
+                    sh_tile.thread_elements()[1] = half(clamp(s_reg[r][c].thread_elements()[1], -65504.0f, 65504.0f));
+                    simdgroup_store(sh_tile, st_h + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+                }
             }
-        }
-    } else {
-        #pragma unroll
-        for (uint r = 0u; r < 4u; ++r) {
+        } else {
             #pragma unroll
-            for (uint c = 0u; c < 4u; ++c) {
-                simdgroup_store(s_reg[r][c], st + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+            for (uint r = 0u; r < 4u; ++r) {
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    simdgroup_store(s_reg[r][c], st + st_base + (st_j0 + r * 8u) * D + st_i0 + c * 8u, D, ulong2(0, 0), false);
+                }
             }
         }
     }

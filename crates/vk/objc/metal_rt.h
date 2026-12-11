@@ -65,6 +65,13 @@ void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf);
 void* lmtl_buf_host_ptr(LmtlBuf* buf);
 uint64_t lmtl_buf_gpu_addr(LmtlBuf* buf);
 uint64_t lmtl_buf_size(LmtlBuf* buf);
+void lmtl_buf_note_hotness(
+    LmtlDevice* dev,
+    LmtlBuf* const* bufs,
+    const uint32_t* deltas,
+    uint32_t count,
+    uint32_t decay_shift
+);
 
 LmtlPipeline* lmtl_pipeline_create(
     LmtlDevice* dev,

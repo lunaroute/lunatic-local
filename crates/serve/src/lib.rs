@@ -595,19 +595,47 @@ impl Engine {
                 }
                 (ModelGraph::Inkling(ig, dspark), stops)
             } else if arch == "qwen4exp" {
-                // Qwen4-35B-A3B sweet spot on UMA Vulkan is n_draft=1 (M=2 verify, ~80% accept, ~38 t/s).
-                let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
+                // On Apple Silicon Metal (`ReplaySSM`, single-slot FP16 GDN state), `batch_m = 8` costs ~0 extra state RAM
+                // and powers both block-8 DFlash 2 (`dflash-Qwen4-35B-A3B-*.gguf`) and 8-token `ShadowBurstDrafter` / `prediction`!
+                let eff_nd = if n_draft == usize::MAX {
+                    if cfg!(target_os = "macos") || draft_path.is_some() { 7 } else { 1 }
+                } else {
+                    n_draft
+                };
                 let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
-                let load_mtp = eff_nd > 0;
-                let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
-                let q4 = model::qwen4_gpu::Qwen4Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, None, load_mtp)?;
+                let load_mtp = eff_nd > 0 || draft_path.is_some();
+                let batch_m = if cfg!(target_os = "macos") && (load_mtp || eff_nd > 0) {
+                    (eff_nd + 1).max(8)
+                } else if load_mtp {
+                    eff_nd + 1
+                } else {
+                    1
+                };
+                let q4 = model::qwen4_gpu::Qwen4Gpu::new_with_draft(
+                    &g,
+                    &cfg,
+                    &sc,
+                    &gpu,
+                    ctx,
+                    batch_m,
+                    None,
+                    load_mtp,
+                    draft_path,
+                )?;
+                let final_nd = if q4.dflash2.is_some() {
+                    q4.dflash2.as_ref().unwrap().cfg.block_size - 1
+                } else if n_draft == usize::MAX {
+                    1
+                } else {
+                    eff_nd
+                };
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
                     if v.len() == 1 {
                         stops.push(v[0]);
                     }
                 }
-                (ModelGraph::Qwen4(q4, eff_nd), stops)
+                (ModelGraph::Qwen4(q4, final_nd), stops)
             } else if arch == "flint" {
                 let cfg = model::flint::FlintConfig::from_gguf(&g)?;
                 let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -782,11 +810,28 @@ impl Engine {
                     if let ModelGraph::Qwen35Metal(qm) = graph {
                         return format!("{rt} ({})", qm.mode_summary());
                     }
+                    if let ModelGraph::Qwen4(q4, nd) = graph {
+                        let spec = if q4.dflash2.is_some() && *nd > 0 {
+                            "dflash2+burst"
+                        } else if q4.has_mtp && *nd > 0 {
+                            "mtp+burst"
+                        } else if q4.batch_m >= 2 {
+                            "burst"
+                        } else {
+                            "plain"
+                        };
+                        return format!("{rt} ({spec}+f16gdn)");
+                    }
                     return rt.into();
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let _ = (gpu, graph);
+                    let _ = gpu;
+                    if let ModelGraph::Qwen4(q4, nd) = graph {
+                        if q4.dflash2.is_some() && *nd > 0 {
+                            return "vulkan (dflash2+burst)".into();
+                        }
+                    }
                     "vulkan".into()
                 }
             }
@@ -804,7 +849,7 @@ impl Engine {
                 ModelGraph::Qwen(_, _) => true,
                 ModelGraph::Qwen35Metal(qm) => qm.has_dflash(),
                 ModelGraph::Qwen35(q35, nd) => q35.has_mtp && *nd > 0,
-                ModelGraph::Qwen4(q4, nd) => q4.has_mtp && *nd > 0,
+                ModelGraph::Qwen4(q4, nd) => (q4.dflash2.is_some() || q4.has_mtp) && *nd > 0,
                 ModelGraph::Flint(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
@@ -1176,16 +1221,28 @@ impl Engine {
                             }
                         }
                         ModelGraph::Qwen4(q4, nd) => {
-                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            let use_mtp = greedy && q4.has_mtp && *nd > 0;
-                            let prefix = q4.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                            let greedy = sample.map(|(sc_cfg, _)| sc_cfg.temp <= 0.0).unwrap_or(true);
+                            let has_pred_or_shadow = prediction_tokens.map(|p| !p.is_empty()).unwrap_or(false)
+                                || !shadow_views.is_empty();
+                            let use_mtp_only = q4.dflash2.is_none()
+                                && !has_pred_or_shadow
+                                && greedy
+                                && q4.has_mtp
+                                && *nd > 0;
+                            let prefix = q4.restore_prefix_or_reset(gpu, ids, use_mtp_only)?;
                             cached = prefix;
                             let suffix = &ids[prefix..];
-                            if use_mtp {
-                                let _ = q4.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
-                            } else {
-                                let _ = q4.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
-                            }
+                            let _ = q4.generate_stream_spec(
+                                gpu,
+                                Some(sc),
+                                suffix,
+                                max_new,
+                                *nd,
+                                sample,
+                                prediction_tokens,
+                                shadow_views,
+                                &mut s,
+                            )?;
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);

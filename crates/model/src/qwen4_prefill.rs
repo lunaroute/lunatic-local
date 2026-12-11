@@ -84,12 +84,15 @@ pub(crate) struct Qwen4Prefill {
     bufs: Vec<Buf>,
     trunk_steps: Vec<PfStep>,
     mtp_steps: Option<Vec<PfStep>>,
-    // Cached pre-recorded command buffer keyed by (n, do_mtp, sparse_pool_bucket)
+    // Cached pre-recorded command buffer keyed by (n, do_mtp, sparse_pool_bucket, mode)
     cached_n: usize,
     cached_mtp: bool,
+    cached_mode: u8, // 0=full, 1=skip_last_tail, 2=verify_all_rows
     cached_sparse_key: u32,
     allow_sparse: bool,
     cached_cmd: Option<RecordedCmd>,
+    last_layer_kv_done_idx: Option<usize>,
+    i_res_hc_m1: usize,
     // Indices into `bufs`
     pub i_pf_res_hc: usize,
     pub i_pf_tok_emb: usize,
@@ -136,6 +139,8 @@ impl Qwen4Prefill {
         i_kv_cache: usize,
         i_idx_raw: usize,
         i_idx_pool: usize,
+        gdn_f16: bool,
+        df2_taps: Option<(&Buf, &[usize])>,
     ) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let hc = cfg.hc_mult as usize;
@@ -304,8 +309,11 @@ impl Qwen4Prefill {
 
         // ---- Build 40-layer trunk prefill schedule ----
         let mut trunk_steps = Vec::new();
+        let mut last_layer_kv_done_idx: Option<usize> = None;
         for (il, blk) in blocks.iter().enumerate() {
             let mut next_bar = il > 0;
+            let is_last_block = il + 1 == blocks.len();
+            let tap_pos = df2_taps.and_then(|(_, tls)| tls.iter().position(|&tl| tl == il));
 
             // Optional Layer-1 PLE
             if let Some(ref ple) = blk.ple {
@@ -345,6 +353,30 @@ impl Qwen4Prefill {
             // HC Pre-Mix (Attn) — norm already computed by previous layer's fused MOE_SHEXP_COMBINE whenever il > 0 && ple.is_none()!
             let skip_attn_norm = il > 0 && blk.ple.is_none();
             append_hc(&mut trunk_steps, &mut pipes, &bufs[i_pf_res_hc], blk.i_hc_attn_norm, &blk.w_hc_attn_down, &blk.w_hc_attn_up, true, skip_attn_norm, next_bar)?;
+
+            // Optional DFlash2 hidden tap (`pf_cur_f16 [N, e]` -> `taps_f16 [N, n_taps * e]`)
+            if let (Some((taps_buf, tls)), Some(ti)) = (df2_taps, tap_pos) {
+                let p_tap = push_pipe(
+                    &mut pipes,
+                    pipe_q4_op(gpu, Q4_OP_PACK_TAP_F16, 1, &bufs[i_pf_cur_f16], taps_buf, dummy, dummy, dummy, dummy)?,
+                );
+                trunk_steps.push(PfStep::Op {
+                    pi: p_tap,
+                    push: q4_op_push(
+                        Q4_OP_PACK_TAP_F16,
+                        e as u32,
+                        (tls.len() * e) as u32,
+                        (ti * e) as u32,
+                        1,
+                        0,
+                        0.0,
+                        0.0,
+                    ),
+                    gx: ((e / 2) as u32).div_ceil(256),
+                    gy_is_n: true,
+                    bar: true,
+                });
+            }
 
             // Token mixer
             match &blk.mixer {
@@ -400,33 +432,71 @@ impl Qwen4Prefill {
                     add_mm(&mut trunk_steps, &mut pipes, w_out, &bufs[i_med0], &bufs[i_attn_out], true, 0, 128, 256, 128, 256, 1, false, 1, 1, dummy, dummy, true)?;
                 }
                 MixerW::Qsa { qsa_idx, w_q, w_k, w_v, i_qk_norms, w_idx_q, w_idx_k, i_idx_norms, w_out } => {
-                    // Q, K, V, idx_k all read pf_cur_f16 in parallel!
-                    add_mm(&mut trunk_steps, &mut pipes, w_q, &bufs[i_pf_cur_f16], &bufs[i_big0], true, 0, 128, 256, 128, 256, 1, false, 1, 1, dummy, dummy, true)?;
-                    add_mm(&mut trunk_steps, &mut pipes, w_k, &bufs[i_pf_cur_f16], &bufs[i_k_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
-                    add_mm(&mut trunk_steps, &mut pipes, w_v, &bufs[i_pf_cur_f16], &bufs[i_v_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
-                    add_mm(&mut trunk_steps, &mut pipes, w_idx_k, &bufs[i_pf_cur_f16], &bufs[i_idx_k], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
+                    if is_last_block && tap_pos.is_none() {
+                        // On the final trunk QSA layer, emit K/V/idx_k + KV/indexer append FIRST so middle
+                        // prefill chunks can stop right at `last_layer_kv_done_idx`, skipping unread `w_q`,
+                        // `QsaFa`, `w_out`, `HC_COMBINE_NORM`, `FFN_HC`, and 256-expert MoE bit-identically!
+                        add_mm(&mut trunk_steps, &mut pipes, w_k, &bufs[i_pf_cur_f16], &bufs[i_k_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, true)?;
+                        add_mm(&mut trunk_steps, &mut pipes, w_v, &bufs[i_pf_cur_f16], &bufs[i_v_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
+                        add_mm(&mut trunk_steps, &mut pipes, w_idx_k, &bufs[i_pf_cur_f16], &bufs[i_idx_k], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
+                        let p_prep_kv = push_pipe(
+                            &mut pipes,
+                            pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_q8, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
+                        );
+                        let pc_prep = PcQ4Qsa { op: QSA_OP_PREP, layer: *qsa_idx, ctx, n_head: nh as u32, n_kv: nkv as u32, hd: hd as u32, n_rot: cfg.rope_dims, top_blk: top_blk as u32, f0: eps, f1: cfg.rope_base };
+                        trunk_steps.push(PfStep::Op {
+                            pi: p_prep_kv,
+                            push: bytemuck::bytes_of(&pc_prep).to_vec(),
+                            gx: (nh + nkv) as u32,
+                            gy_is_n: true,
+                            bar: true,
+                        });
+                        let p_idxp = push_pipe(
+                            &mut pipes,
+                            pipe_q4_pf_op(gpu, PF_OP_IDX_K_POOL, &bufs[i_idx_k], &keep[*i_idx_norms], &keep[i_idx_raw], &keep[i_idx_pool], &bufs[i_pf_frame], dummy)?,
+                        );
+                        trunk_steps.push(PfStep::IdxPool { pi: p_idxp, layer: *qsa_idx, pass: 0, bar: false });
+                        trunk_steps.push(PfStep::IdxPool { pi: p_idxp, layer: *qsa_idx, pass: 1, bar: true });
+                        last_layer_kv_done_idx = Some(trunk_steps.len());
 
-                    // QSA_OP_PREP -> q_buf (big1) + gate_buf (big2) + append F16/Q8_0 K/V to kv_cache
-                    let p_prep = push_pipe(
-                        &mut pipes,
-                        pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_q8, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
-                    );
-                    let pc_prep = PcQ4Qsa { op: QSA_OP_PREP, layer: *qsa_idx, ctx, n_head: nh as u32, n_kv: nkv as u32, hd: hd as u32, n_rot: cfg.rope_dims, top_blk: top_blk as u32, f0: eps, f1: cfg.rope_base };
-                    trunk_steps.push(PfStep::Op {
-                        pi: p_prep,
-                        push: bytemuck::bytes_of(&pc_prep).to_vec(),
-                        gx: (nh + nkv) as u32,
-                        gy_is_n: true,
-                        bar: true,
-                    });
+                        // Full-chunk tail (only runs on prompt-ending / verify chunks): compute Q + QSA_PREP(Q) -> FA2!
+                        add_mm(&mut trunk_steps, &mut pipes, w_q, &bufs[i_pf_cur_f16], &bufs[i_big0], true, 0, 128, 256, 128, 256, 1, false, 1, 1, dummy, dummy, true)?;
+                        trunk_steps.push(PfStep::Op {
+                            pi: p_prep_kv,
+                            push: bytemuck::bytes_of(&pc_prep).to_vec(),
+                            gx: nh as u32,
+                            gy_is_n: true,
+                            bar: true,
+                        });
+                    } else {
+                        // Q, K, V, idx_k all read pf_cur_f16 in parallel!
+                        add_mm(&mut trunk_steps, &mut pipes, w_q, &bufs[i_pf_cur_f16], &bufs[i_big0], true, 0, 128, 256, 128, 256, 1, false, 1, 1, dummy, dummy, true)?;
+                        add_mm(&mut trunk_steps, &mut pipes, w_k, &bufs[i_pf_cur_f16], &bufs[i_k_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
+                        add_mm(&mut trunk_steps, &mut pipes, w_v, &bufs[i_pf_cur_f16], &bufs[i_v_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
+                        add_mm(&mut trunk_steps, &mut pipes, w_idx_k, &bufs[i_pf_cur_f16], &bufs[i_idx_k], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
 
-                    // Populate indexer raw (4096-ring) + pooled K cache
-                    let p_idxp = push_pipe(
-                        &mut pipes,
-                        pipe_q4_pf_op(gpu, PF_OP_IDX_K_POOL, &bufs[i_idx_k], &keep[*i_idx_norms], &keep[i_idx_raw], &keep[i_idx_pool], &bufs[i_pf_frame], dummy)?,
-                    );
-                    trunk_steps.push(PfStep::IdxPool { pi: p_idxp, layer: *qsa_idx, pass: 0, bar: false });
-                    trunk_steps.push(PfStep::IdxPool { pi: p_idxp, layer: *qsa_idx, pass: 1, bar: true });
+                        // QSA_OP_PREP -> q_buf (big1) + gate_buf (big2) + append F16/Q8_0 K/V to kv_cache
+                        let p_prep = push_pipe(
+                            &mut pipes,
+                            pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_q8, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
+                        );
+                        let pc_prep = PcQ4Qsa { op: QSA_OP_PREP, layer: *qsa_idx, ctx, n_head: nh as u32, n_kv: nkv as u32, hd: hd as u32, n_rot: cfg.rope_dims, top_blk: top_blk as u32, f0: eps, f1: cfg.rope_base };
+                        trunk_steps.push(PfStep::Op {
+                            pi: p_prep,
+                            push: bytemuck::bytes_of(&pc_prep).to_vec(),
+                            gx: (nh + nkv) as u32,
+                            gy_is_n: true,
+                            bar: true,
+                        });
+
+                        // Populate indexer raw (4096-ring) + pooled K cache
+                        let p_idxp = push_pipe(
+                            &mut pipes,
+                            pipe_q4_pf_op(gpu, PF_OP_IDX_K_POOL, &bufs[i_idx_k], &keep[*i_idx_norms], &keep[i_idx_raw], &keep[i_idx_pool], &bufs[i_pf_frame], dummy)?,
+                        );
+                        trunk_steps.push(PfStep::IdxPool { pi: p_idxp, layer: *qsa_idx, pass: 0, bar: false });
+                        trunk_steps.push(PfStep::IdxPool { pi: p_idxp, layer: *qsa_idx, pass: 1, bar: true });
+                    }
 
                     // Dense FA2 (pos0+n <= 2050) + 4-Query Union Gather Sparse XMX FA2 (pos0+n > 2050)!
                     // Note: OP 2 writes `union_blks [ceil(N/4), 2049 u32]` (~4 MiB) right into dead `i_big0`!
@@ -639,9 +709,12 @@ impl Qwen4Prefill {
             mtp_steps,
             cached_n: 0,
             cached_mtp: false,
+            cached_mode: 0,
             cached_sparse_key: 0,
             allow_sparse: gpu.coopmat.f16_m == 8,
             cached_cmd: None,
+            last_layer_kv_done_idx,
+            i_res_hc_m1,
             i_pf_res_hc,
             i_pf_tok_emb,
             i_pf_ple_emb,
@@ -655,7 +728,7 @@ impl Qwen4Prefill {
             n_v_heads: nv as u32,
             n_k_heads: nk as u32,
             conv_dim: conv_dim as u32,
-            gdn_state_elems: gdn_state_elems as u32,
+            gdn_state_elems: (gdn_state_elems as u32) | if gdn_f16 { 0x8000_0000 } else { 0 },
             idx_h: idx_h as u32,
             idx_hd: idx_hd as u32,
             top_blk: top_blk as u32,
@@ -670,16 +743,53 @@ impl Qwen4Prefill {
     }
 
     pub(crate) fn chunk_cap(&self) -> usize {
+        if let Some(ov) = std::env::var("QWEN4_PF_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v >= 8)
+        {
+            return ov.min(self.n_cap);
+        }
         self.n_cap
     }
 
-    /// Record (with 1-entry cache) and submit the batched prefill chunk starting at `pos0`.
+    pub(crate) fn can_skip_last_tail(&self) -> bool {
+        self.last_layer_kv_done_idx.is_some()
+    }
+
     pub(crate) fn run_chunk(&mut self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
+        self.run_chunk_mode(gpu, None, pos0, n, with_mtp, 0)
+    }
+
+    /// Record (with 1-entry cache) and submit the batched prefill/verify chunk starting at `pos0`.
+    /// `mode`: `0` = full chunk (copies last row to `i_res_hc_m1`), `1` = unread final-layer tail skip on middle chunks,
+    /// `2` = speculative verify (`copies all n rows` from `i_pf_res_hc` to `keep[i_res_hc_m1]`!).
+    pub(crate) fn run_chunk_mode(
+        &mut self,
+        gpu: &Gpu,
+        keep_opt: Option<&[Buf]>,
+        pos0: usize,
+        n: usize,
+        with_mtp: bool,
+        mode: u8,
+    ) -> Result<f64> {
         let do_mtp = with_mtp && self.mtp_steps.is_some();
+        let eff_mode = if mode == 1 && !do_mtp && self.last_layer_kv_done_idx.is_some() {
+            1
+        } else if mode == 2 && keep_opt.is_some() {
+            2
+        } else {
+            0
+        };
         let use_sparse = self.allow_sparse && (pos0 + n) > (self.top_blk as usize * 4 + 2);
         let max_valid_pool = ((pos0 + n) / 4) as u32;
         let sparse_key = if use_sparse { max_valid_pool.div_ceil(32) } else { 0 };
-        if self.cached_cmd.is_none() || self.cached_n != n || self.cached_mtp != do_mtp || self.cached_sparse_key != sparse_key {
+        if self.cached_cmd.is_none()
+            || self.cached_n != n
+            || self.cached_mtp != do_mtp
+            || self.cached_mode != eff_mode
+            || self.cached_sparse_key != sparse_key
+        {
             let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(self.trunk_steps.len() + 96);
             let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(self.trunk_steps.len() + 96);
             let n32 = n as u32;
@@ -807,20 +917,39 @@ impl Qwen4Prefill {
                     }
                 }
             };
-            push_list(&self.trunk_steps, &mut pushes, &mut meta);
-            if do_mtp {
+            let trunk_slice = match eff_mode {
+                1 => &self.trunk_steps[..self.last_layer_kv_done_idx.unwrap()],
+                2 => &self.trunk_steps[..self.trunk_steps.len() - 1], // omit CopyLast; append full n-row Copy below!
+                _ => &self.trunk_steps[..],
+            };
+            push_list(trunk_slice, &mut pushes, &mut meta);
+            if do_mtp && eff_mode == 0 {
                 if let Some(ref ms) = self.mtp_steps {
                     push_list(ms, &mut pushes, &mut meta);
                 }
             }
-            let items: Vec<Item> = meta
+            let mut items: Vec<Item> = meta
                 .iter()
                 .zip(pushes.iter())
                 .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
                 .collect();
+            if eff_mode == 2 {
+                if let Some(keep) = keep_opt {
+                    let hc_dim_bytes = (n * 4 * 4 * (self.conv_dim as usize).max(1)) as u64;
+                    let _ = hc_dim_bytes;
+                    let copy_bytes = match self.trunk_steps.last() {
+                        Some(PfStep::CopyLast { hc_dim, .. }) => (n as u64) * (*hc_dim as u64) * 4,
+                        _ => 0,
+                    };
+                    if copy_bytes > 0 {
+                        items.push(Item::Copy(&self.bufs[self.i_pf_res_hc], 0, &keep[self.i_res_hc_m1], 0, copy_bytes));
+                    }
+                }
+            }
             self.cached_cmd = Some(gpu.record_items(&items)?);
             self.cached_n = n;
             self.cached_mtp = do_mtp;
+            self.cached_mode = eff_mode;
             self.cached_sparse_key = sparse_key;
         }
         gpu.submit_recorded(self.cached_cmd.as_ref().unwrap())
