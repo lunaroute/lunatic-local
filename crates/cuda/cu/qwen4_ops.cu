@@ -334,7 +334,7 @@ LF_KERNEL(q4_hc_combine, Q4HcArgs) {
 // Reuses `Q4HcArgs`: `tokens = w_codes`, `embed_w = w_params`, `norm_w = tensor_sc`,
 // `out_q8 = x_q8 [m, K]`, `out_ds = x_ds [m, K/16]`, `out_f32 = lo_inj [m, stride]`, `inject_w = inject_w [m, hc]`,
 // `n_embd = K` (`K % 32 == 0`). Reads each 16B weight chunk once across all `m <= 4` tokens!
-template <int MAX_M>
+template <int MAX_M, bool EXACT_M = false>
 LF_DEV void q4_hc_down_q8_impl(const Q4HcArgs& a) {
     int row = (int)blockIdx.x;
     if (row >= a.stride || a.m <= 0 || a.m > MAX_M) return;
@@ -348,7 +348,7 @@ LF_DEV void q4_hc_down_q8_impl(const Q4HcArgs& a) {
     int k16 = K >> 4;
 
     const uint8_t* rc = ((const uint8_t*)a.tokens) + (int64_t)row * K;
-    const uint8_t* rp = ((const uint8_t*)a.embed_w) + (int64_t)row * (n_b32 * 2);
+    const uint16_t* rp16 = (const uint16_t*)(((const uint8_t*)a.embed_w) + (int64_t)row * (n_b32 * 2));
     float tsc = a.norm_w ? __ldg(a.norm_w) : 1.f;
     const int8_t* xq8 = (const int8_t*)a.out_q8;
     const float2* xds = (const float2*)a.out_ds;
@@ -360,43 +360,60 @@ LF_DEV void q4_hc_down_q8_impl(const Q4HcArgs& a) {
     for (int i16 = tid; i16 < n_u4; i16 += 256) {
         int b32 = i16 >> 1;
         uint4 wv = __ldg((const uint4*)(rc + (int64_t)i16 * 16));
-        float dl = qsc_f16_ua(rp + (int64_t)b32 * 2) * tsc;
-        for (int p = 0; p < a.m; ++p) {
-            int4 xv = __ldg(((const int4*)(xq8 + (int64_t)p * K)) + i16);
-            int id = __dp4a((int)wv.x, xv.x, __dp4a((int)wv.y, xv.y, __dp4a((int)wv.z, xv.z, __dp4a((int)wv.w, xv.w, 0))));
-            float dx = __ldg(xds + (int64_t)p * k16 + (b32 << 1)).x;
-            acc[p] = fmaf(dl * dx, (float)id, acc[p]);
+        float dl = __half2float(__ushort_as_half(__ldg(rp16 + b32))) * tsc;
+        if constexpr (EXACT_M || MAX_M <= 4) {
+#pragma unroll
+            for (int p = 0; p < MAX_M; ++p) {
+                if (EXACT_M || p < a.m) {
+                    int4 xv = __ldg(((const int4*)(xq8 + (int64_t)p * K)) + i16);
+                    int id = __dp4a((int)wv.x, xv.x, __dp4a((int)wv.y, xv.y, __dp4a((int)wv.z, xv.z, __dp4a((int)wv.w, xv.w, 0))));
+                    float dx = __ldg(xds + (int64_t)p * k16 + (b32 << 1)).x;
+                    acc[p] = fmaf(dl * dx, (float)id, acc[p]);
+                }
+            }
+        } else {
+            for (int p = 0; p < a.m; ++p) {
+                int4 xv = __ldg(((const int4*)(xq8 + (int64_t)p * K)) + i16);
+                int id = __dp4a((int)wv.x, xv.x, __dp4a((int)wv.y, xv.y, __dp4a((int)wv.z, xv.z, __dp4a((int)wv.w, xv.w, 0))));
+                float dx = __ldg(xds + (int64_t)p * k16 + (b32 << 1)).x;
+                acc[p] = fmaf(dl * dx, (float)id, acc[p]);
+            }
         }
     }
 
     __shared__ float s_red[MAX_M][8];
 #pragma unroll
     for (int p = 0; p < MAX_M; ++p) {
-        if (p < a.m) {
+        if (EXACT_M || p < a.m) {
             float ws = lf_warp_sum(acc[p]);
             if (lane == 0) s_red[p][wid] = ws;
         }
     }
     __syncthreads();
     if (wid == 0 && lane < 8) {
-        for (int p = 0; p < a.m; ++p) {
-            float v = s_red[p][lane];
-            v += __shfl_xor_sync(0x000000ffu, v, 4);
-            v += __shfl_xor_sync(0x000000ffu, v, 2);
-            v += __shfl_xor_sync(0x000000ffu, v, 1);
-            if (lane == 0) {
-                a.out_f32[(int64_t)p * a.stride + row] = v;
-                if ((a.flags & 1) != 0 && row >= a.low_rank && (row - a.low_rank) < a.hc) {
-                    a.inject_w[(int64_t)p * a.hc + (row - a.low_rank)] = 2.f * lf_sigmoid(v * a.inv_hc);
+#pragma unroll
+        for (int p = 0; p < MAX_M; ++p) {
+            if (EXACT_M || p < a.m) {
+                float v = s_red[p][lane];
+                v += __shfl_xor_sync(0x000000ffu, v, 4);
+                v += __shfl_xor_sync(0x000000ffu, v, 2);
+                v += __shfl_xor_sync(0x000000ffu, v, 1);
+                if (lane == 0) {
+                    a.out_f32[(int64_t)p * a.stride + row] = v;
+                    if ((a.flags & 1) != 0 && row >= a.low_rank && (row - a.low_rank) < a.hc) {
+                        a.inject_w[(int64_t)p * a.hc + (row - a.low_rank)] = 2.f * lf_sigmoid(v * a.inv_hc);
+                    }
                 }
             }
         }
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q8_m1(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q8_impl<1>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q8_m4(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q8_impl<4>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q8_m8(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q8_impl<8>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q8_m1(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q8_impl<1, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q8_m2(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q8_impl<2, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q8_m3(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q8_impl<3, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q8_m4(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q8_impl<4, false>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q8_m8(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q8_impl<8, false>(a); }
 
 // Fused `SiLU + Q8_1` (SMEM) + `w_hc_up [hc * n_embd, 256]` (Q8_0, 8-lane coalesced 128B) + `gate_mix` + `d_cur` `BF16/Q8_1_16` (E9-HC).
 // Eliminates `q4_hc_lo_silu_q8`, `w_hc_up` idle warp lanes (75% wasted), `d_hc_gate` HBM round-trip, and `q4_hc_gate_mix_q8`!
@@ -404,7 +421,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q8_m8(const __gr
 // Reuses `Q4HcArgs`: `tokens = w_codes`, `embed_w = w_params`, `norm_w = tensor_sc`,
 // `sub_in = d_lo_inj [m, stride]`, `res_hc = d_xn_f32 [m, hc, n_embd]`,
 // `out_f32/out_bf16/out_q8/out_ds = d_cur_*`.
-template <int MAX_M>
+template <int MAX_M, bool EXACT_M = false>
 LF_DEV void q4_hc_up_mix_q8_impl(const Q4HcArgs& a) {
     if (a.m <= 0 || a.m > MAX_M || a.low_rank != 256) return;
     int tid = (int)threadIdx.x;
@@ -416,14 +433,29 @@ LF_DEV void q4_hc_up_mix_q8_impl(const Q4HcArgs& a) {
     __shared__ float s_mix[MAX_M][32];
 
     const float* lo_in = (const float*)a.sub_in;
-    for (int p = 0; p < a.m; ++p) {
-        float v = lf_silu(lo_in[(int64_t)p * a.stride + tid] * a.inv_hc);
-        float amax = lf_warp_max(fabsf(v));
-        float d = amax / 127.f;
-        float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
-        int q = max(-127, min(127, __float2int_rn(v * inv)));
-        s_lo_q8[p][tid] = (int8_t)q;
-        if (lane == 0) s_lo_dx[p][wid] = d;
+    if constexpr (EXACT_M || MAX_M <= 4) {
+#pragma unroll
+        for (int p = 0; p < MAX_M; ++p) {
+            if (EXACT_M || p < a.m) {
+                float v = lf_silu(lo_in[(int64_t)p * a.stride + tid] * a.inv_hc);
+                float amax = lf_warp_max(fabsf(v));
+                float d = amax / 127.f;
+                float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
+                int q = max(-127, min(127, __float2int_rn(v * inv)));
+                s_lo_q8[p][tid] = (int8_t)q;
+                if (lane == 0) s_lo_dx[p][wid] = d;
+            }
+        }
+    } else {
+        for (int p = 0; p < a.m; ++p) {
+            float v = lf_silu(lo_in[(int64_t)p * a.stride + tid] * a.inv_hc);
+            float amax = lf_warp_max(fabsf(v));
+            float d = amax / 127.f;
+            float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
+            int q = max(-127, min(127, __float2int_rn(v * inv)));
+            s_lo_q8[p][tid] = (int8_t)q;
+            if (lane == 0) s_lo_dx[p][wid] = d;
+        }
     }
     __syncthreads();
 
@@ -434,7 +466,7 @@ LF_DEV void q4_hc_up_mix_q8_impl(const Q4HcArgs& a) {
     int b_hi = 4 + b_lo;     // 4..7
 
     const uint8_t* w_codes = (const uint8_t*)a.tokens;
-    const uint8_t* w_params = (const uint8_t*)a.embed_w;
+    const uint16_t* w_params16 = (const uint16_t*)a.embed_w;
     float tsc = a.norm_w ? __ldg(a.norm_w) : 1.f;
 
     float mix[MAX_M];
@@ -444,35 +476,58 @@ LF_DEV void q4_hc_up_mix_q8_impl(const Q4HcArgs& a) {
     for (int s = 0; s < a.hc; ++s) {
         int row = s * a.n_embd + col;
         const uint8_t* rc = w_codes + (int64_t)row * 256;
-        const uint8_t* rp = w_params + (int64_t)row * 16;
+        const uint16_t* rp16 = w_params16 + (int64_t)row * 8;
         uint4 w0 = __ldg((const uint4*)(rc + glane * 16));
         uint4 w1 = __ldg((const uint4*)(rc + 128 + glane * 16));
-        float d0 = qsc_f16_ua(rp + b_lo * 2) * tsc;
-        float d1 = qsc_f16_ua(rp + b_hi * 2) * tsc;
-        for (int p = 0; p < a.m; ++p) {
-            int4 x0 = ((const int4*)s_lo_q8[p])[glane];
-            int4 x1 = ((const int4*)s_lo_q8[p])[8 + glane];
-            int id0 = __dp4a((int)w0.x, x0.x, __dp4a((int)w0.y, x0.y, __dp4a((int)w0.z, x0.z, __dp4a((int)w0.w, x0.w, 0))));
-            int id1 = __dp4a((int)w1.x, x1.x, __dp4a((int)w1.y, x1.y, __dp4a((int)w1.z, x1.z, __dp4a((int)w1.w, x1.w, 0))));
-            float g = fmaf(d0 * s_lo_dx[p][b_lo], (float)id0, d1 * s_lo_dx[p][b_hi] * (float)id1);
-            g += __shfl_xor_sync(0xffffffffu, g, 4);
-            g += __shfl_xor_sync(0xffffffffu, g, 2);
-            g += __shfl_xor_sync(0xffffffffu, g, 1);
-            if (glane == 0) {
-                float xv = a.res_hc[((int64_t)p * a.hc + s) * a.n_embd + col];
-                mix[p] = fmaf(xv, lf_sigmoid(g), mix[p]);
+        float d0 = __half2float(__ushort_as_half(__ldg(rp16 + b_lo))) * tsc;
+        float d1 = __half2float(__ushort_as_half(__ldg(rp16 + b_hi))) * tsc;
+        if constexpr (EXACT_M || MAX_M <= 4) {
+#pragma unroll
+            for (int p = 0; p < MAX_M; ++p) {
+                if (EXACT_M || p < a.m) {
+                    int4 x0 = ((const int4*)s_lo_q8[p])[glane];
+                    int4 x1 = ((const int4*)s_lo_q8[p])[8 + glane];
+                    int id0 = __dp4a((int)w0.x, x0.x, __dp4a((int)w0.y, x0.y, __dp4a((int)w0.z, x0.z, __dp4a((int)w0.w, x0.w, 0))));
+                    int id1 = __dp4a((int)w1.x, x1.x, __dp4a((int)w1.y, x1.y, __dp4a((int)w1.z, x1.z, __dp4a((int)w1.w, x1.w, 0))));
+                    float g = fmaf(d0 * s_lo_dx[p][b_lo], (float)id0, d1 * s_lo_dx[p][b_hi] * (float)id1);
+                    g += __shfl_xor_sync(0xffffffffu, g, 4);
+                    g += __shfl_xor_sync(0xffffffffu, g, 2);
+                    g += __shfl_xor_sync(0xffffffffu, g, 1);
+                    if (glane == 0) {
+                        float xv = a.res_hc[((int64_t)p * a.hc + s) * a.n_embd + col];
+                        mix[p] = fmaf(xv, lf_sigmoid(g), mix[p]);
+                    }
+                }
+            }
+        } else {
+            for (int p = 0; p < a.m; ++p) {
+                int4 x0 = ((const int4*)s_lo_q8[p])[glane];
+                int4 x1 = ((const int4*)s_lo_q8[p])[8 + glane];
+                int id0 = __dp4a((int)w0.x, x0.x, __dp4a((int)w0.y, x0.y, __dp4a((int)w0.z, x0.z, __dp4a((int)w0.w, x0.w, 0))));
+                int id1 = __dp4a((int)w1.x, x1.x, __dp4a((int)w1.y, x1.y, __dp4a((int)w1.z, x1.z, __dp4a((int)w1.w, x1.w, 0))));
+                float g = fmaf(d0 * s_lo_dx[p][b_lo], (float)id0, d1 * s_lo_dx[p][b_hi] * (float)id1);
+                g += __shfl_xor_sync(0xffffffffu, g, 4);
+                g += __shfl_xor_sync(0xffffffffu, g, 2);
+                g += __shfl_xor_sync(0xffffffffu, g, 1);
+                if (glane == 0) {
+                    float xv = a.res_hc[((int64_t)p * a.hc + s) * a.n_embd + col];
+                    mix[p] = fmaf(xv, lf_sigmoid(g), mix[p]);
+                }
             }
         }
     }
 
     if (glane == 0) {
-        for (int p = 0; p < a.m; ++p) {
-            s_mix[p][grp] = mix[p] * a.inv_hc;
+#pragma unroll
+        for (int p = 0; p < MAX_M; ++p) {
+            if (EXACT_M || p < a.m) {
+                s_mix[p][grp] = mix[p] * a.inv_hc;
+            }
         }
     }
     __syncthreads();
 
-    if (wid < a.m) {
+    if (wid < (EXACT_M ? MAX_M : a.m)) {
         int p = wid;
         float y = s_mix[p][lane];
         int64_t out_off = (int64_t)p * a.n_embd;
@@ -488,9 +543,92 @@ LF_DEV void q4_hc_up_mix_q8_impl(const Q4HcArgs& a) {
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q8_m1(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_impl<1>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q8_m4(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_impl<4>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q8_m8(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_impl<8>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q8_m1(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_impl<1, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q8_m2(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_impl<2, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q8_m3(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_impl<3, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q8_m4(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_impl<4, false>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q8_m8(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_impl<8, false>(a); }
+
+// R2-2: Vectorized 512-thread `float4` + `uint2` + 8-lane subwarp `int32` Q8_1_16 HC combine+norm (`n == 2048`).
+// Zero loops, 4x fewer memory ops, 7x fewer warp shuffles, 100% bit-exact with `q4_hc_combine_norm_q8`!
+// `grid = [hc, M, 1], block = [512, 1, 1]`.
+extern "C" __global__ __launch_bounds__(512, 2) void q4_hc_combine_norm_q8_v4(const __grid_constant__ Q4HcArgs a) {
+    __shared__ float s_red[16];
+    int s = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    if (s >= a.hc || m >= a.m || a.n_embd != 2048) return;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int64_t base4 = ((int64_t)m * a.hc + s) * 512 + tid;
+    float iw = a.inject_w[(int64_t)m * a.hc + s];
+    bool sub_bf16 = (a.flags & 1) != 0;
+
+    float s0, s1, s2, s3;
+    if (sub_bf16) {
+        uint2 sv2 = __ldg(((const uint2*)a.sub_in) + (int64_t)m * 512 + tid);
+        s0 = lf_bf(__ushort_as_bfloat16((uint16_t)(sv2.x & 0xFFFFu)));
+        s1 = lf_bf(__ushort_as_bfloat16((uint16_t)(sv2.x >> 16)));
+        s2 = lf_bf(__ushort_as_bfloat16((uint16_t)(sv2.y & 0xFFFFu)));
+        s3 = lf_bf(__ushort_as_bfloat16((uint16_t)(sv2.y >> 16)));
+    } else {
+        float4 sf = __ldg(((const float4*)a.sub_in) + (int64_t)m * 512 + tid);
+        s0 = sf.x; s1 = sf.y; s2 = sf.z; s3 = sf.w;
+    }
+
+    float4 rv = ((const float4*)a.res_hc)[base4];
+    rv.x = fmaf(s0, iw, rv.x);
+    rv.y = fmaf(s1, iw, rv.y);
+    rv.z = fmaf(s2, iw, rv.z);
+    rv.w = fmaf(s3, iw, rv.w);
+    ((float4*)a.res_hc)[base4] = rv;
+
+    float ss = fmaf(rv.x, rv.x, fmaf(rv.y, rv.y, fmaf(rv.z, rv.z, rv.w * rv.w)));
+    ss = lf_warp_sum(ss);
+    if (lane == 0) s_red[wid] = ss;
+    __syncthreads();
+    float tot = lf_warp_sum((lane < 16) ? s_red[lane] : 0.f);
+    float sc = rsqrtf(tot * (1.f / 2048.f) + a.eps);
+
+    float4 nw = __ldg(((const float4*)a.norm_w) + (int64_t)s * 512 + tid);
+    float4 y = make_float4(rv.x * sc * nw.x, rv.y * sc * nw.y, rv.z * sc * nw.z, rv.w * sc * nw.w);
+    if (a.out_f32) ((float4*)a.out_f32)[base4] = y;
+
+    bf16_t b0 = lf_tobf(y.x), b1 = lf_tobf(y.y), b2 = lf_tobf(y.z), b3 = lf_tobf(y.w);
+    if (a.out_bf16) {
+        uint2 bo = make_uint2(
+            (uint32_t)__bfloat16_as_ushort(b0) | ((uint32_t)__bfloat16_as_ushort(b1) << 16),
+            (uint32_t)__bfloat16_as_ushort(b2) | ((uint32_t)__bfloat16_as_ushort(b3) << 16)
+        );
+        ((uint2*)a.out_bf16)[base4] = bo;
+    }
+    if (!a.out_q8 || !a.out_ds) return;
+
+    float v0 = lf_bf(b0), v1 = lf_bf(b1), v2 = lf_bf(b2), v3 = lf_bf(b3);
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    float d = amax / 127.f;
+    float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
+    int q0 = max(-127, min(127, __float2int_rn(v0 * inv)));
+    int q1 = max(-127, min(127, __float2int_rn(v1 * inv)));
+    int q2 = max(-127, min(127, __float2int_rn(v2 * inv)));
+    int q3 = max(-127, min(127, __float2int_rn(v3 * inv)));
+    uint32_t qpack = ((uint32_t)(uint8_t)(int8_t)q0)
+                   | (((uint32_t)(uint8_t)(int8_t)q1) << 8)
+                   | (((uint32_t)(uint8_t)(int8_t)q2) << 16)
+                   | (((uint32_t)(uint8_t)(int8_t)q3) << 24);
+    ((uint32_t*)a.out_q8)[base4] = qpack;
+
+    int s16 = q0 + q1 + q2 + q3;
+    s16 += __shfl_xor_sync(0xffffffffu, s16, 2);
+    s16 += __shfl_xor_sync(0xffffffffu, s16, 1);
+    if ((lane & 3) == 0) {
+        a.out_ds[((int64_t)m * a.hc + s) * 128 + (tid >> 2)] = make_float2(d, d * (float)s16);
+    }
+}
 
 // Fused HC combine (`res_hc += sub_in * inject_w`) + next `q4_hc_norm_q8` (`flags & 1`: `sub_in` is `bf16_t*`).
 // `grid = [hc, M, 1], block = [256, 1, 1]`.
@@ -2265,6 +2403,12 @@ LF_KERNEL(q4_qsa_idx_prep, Q4QsaArgs) {
 
     if (wg < a.idx_n_head) {
         if (kv_only) return;
+        if (wg == 0 && (a.split_k_and_flags & 0x40000) != 0 && a.m <= 4) {
+            int max_pool = a.ctx >> 2;
+            uint32_t* g_sc = (uint32_t*)(a.idx_scores + (int64_t)a.m * max_pool);
+            int total_z = a.m * 392;
+            for (int zi = tid; zi < total_z; zi += 128) g_sc[zi] = 0u;
+        }
         int h = wg;
         for (int m = 0; m < a.m; ++m) {
             uint32_t pos = pos0 + (uint32_t)m;
@@ -2318,7 +2462,7 @@ LF_KERNEL(q4_qsa_idx_prep, Q4QsaArgs) {
 }
 
 // Score pooled 4-token blocks across all `M` tokens sharing ONE `idx_pool` load!
-// `grid = [ceil((ctx / 4) / 8), 1, 1], block = [256, 1, 1]` (1 warp = 1 pooled block, 8 blocks/CTA).
+// Grid-stride safe (`grid = [min(ceil((ctx / 4) / 8), 328), 1, 1], block = [256, 1, 1]`): avoids 16K no-op CTAs at ctx=512K!
 LF_KERNEL(q4_qsa_idx_score, Q4QsaArgs) {
     if (a.m <= 0 || a.idx_hd != 128) return;
     uint32_t pos_max = a.frame[0] + (uint32_t)a.m - 1u;
@@ -2327,28 +2471,235 @@ LF_KERNEL(q4_qsa_idx_score, Q4QsaArgs) {
 
     int wid = (int)threadIdx.x >> 5;
     int lane = (int)threadIdx.x & 31;
-    uint32_t blk = (uint32_t)blockIdx.x * 8u + (uint32_t)wid;
-    if (blk >= n_pool_max) return;
-
+    uint32_t blk_start = (uint32_t)blockIdx.x * 8u + (uint32_t)wid;
+    uint32_t blk_step = (uint32_t)gridDim.x * 8u;
     int max_pool = a.ctx >> 2;
-    int64_t k_off = ((int64_t)a.layer * max_pool + blk) * 64 + lane * 2;
-    float2 kp0 = q4_unpack_half2(a.idx_pool[k_off]);
-    float2 kp1 = q4_unpack_half2(a.idx_pool[k_off + 1]);
     float inv_sqrt_idx = rsqrtf(128.f);
 
+    for (uint32_t blk = blk_start; blk < n_pool_max; blk += blk_step) {
+        int64_t k_off = ((int64_t)a.layer * max_pool + blk) * 64 + lane * 2;
+        uint2 kp_u2 = __ldg((const uint2*)(a.idx_pool + k_off));
+        float2 kp0 = q4_unpack_half2(kp_u2.x);
+        float2 kp1 = q4_unpack_half2(kp_u2.y);
+
+        for (int m = 0; m < a.m; ++m) {
+            uint32_t n_pool = (a.frame[0] + (uint32_t)m + 1u) >> 2;
+            if (n_pool > (uint32_t)a.top_blk && blk < n_pool) {
+                float score = 0.f;
+                for (int h = 0; h < a.idx_n_head; ++h) {
+                    float4 qv = __ldg((const float4*)(a.idx_q + ((int64_t)m * a.idx_n_head + h) * 128 + lane * 4));
+                    float d = fmaf(qv.x, kp0.x, fmaf(qv.y, kp0.y, fmaf(qv.z, kp1.x, qv.w * kp1.y)));
+                    d = lf_warp_sum(d);
+                    score += fmaxf(d, 0.f);
+                }
+                if (lane == 0) {
+                    a.idx_scores[(int64_t)m * max_pool + blk] = score * inv_sqrt_idx;
+                }
+            }
+        }
+    }
+}
+
+// R2-3B: Shared-Q grid-stride `idx_score` storing `uint16_t` FP16 scores + fused coarse radix histogram (`m <= 4, idx_n_head <= 4`).
+// `grid = [min(ceil((ctx / 4) / 8), 328), 1, 1], block = [256, 1, 1]`.
+// Scratch layout at `(uint32_t*)(a.idx_scores + a.m * max_pool)`, stride 392 u32/token:
+//   [0..256) g_hist_hi, [256..384) g_hist_lo, [384] g_wr, [385] g_wr_eq.
+extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_score_fast(const __grid_constant__ Q4QsaArgs a) {
+    if (a.m <= 0 || a.m > 4 || a.idx_hd != 128 || a.idx_n_head > 4) return;
+    uint32_t pos_max = a.frame[0] + (uint32_t)a.m - 1u;
+    uint32_t n_pool_max = (pos_max + 1u) >> 2;
+    if (n_pool_max <= (uint32_t)a.top_blk) return;
+
+    __shared__ float4 s_q[4][4][32];
+    __shared__ uint32_t s_hist[4][256];
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
     for (int m = 0; m < a.m; ++m) {
-        uint32_t n_pool = (a.frame[0] + (uint32_t)m + 1u) >> 2;
-        if (n_pool > (uint32_t)a.top_blk && blk < n_pool) {
-            float score = 0.f;
-            for (int h = 0; h < a.idx_n_head; ++h) {
-                const float* qp = a.idx_q + ((int64_t)m * a.idx_n_head + h) * 128 + lane * 4;
-                float d = qp[0] * kp0.x + qp[1] * kp0.y + qp[2] * kp1.x + qp[3] * kp1.y;
-                d = lf_warp_sum(d);
-                score += fmaxf(d, 0.f);
+        s_hist[m][tid] = 0u;
+    }
+    int total_q4 = a.m * a.idx_n_head * 32;
+    for (int qi = tid; qi < total_q4; qi += 256) {
+        int qm = qi / (a.idx_n_head * 32);
+        int rem = qi - qm * (a.idx_n_head * 32);
+        int qh = rem >> 5;
+        int ql = rem & 31;
+        s_q[qm][qh][ql] = __ldg((const float4*)(a.idx_q + ((int64_t)qm * a.idx_n_head + qh) * 128 + ql * 4));
+    }
+    __syncthreads();
+
+    uint32_t blk_start = (uint32_t)blockIdx.x * 8u + (uint32_t)wid;
+    uint32_t blk_step = (uint32_t)gridDim.x * 8u;
+    int max_pool = a.ctx >> 2;
+    float inv_sqrt_idx = rsqrtf(128.f);
+    uint16_t* scores16 = (uint16_t*)a.idx_scores;
+
+    for (uint32_t blk = blk_start; blk < n_pool_max; blk += blk_step) {
+        int64_t k_off = ((int64_t)a.layer * max_pool + blk) * 64 + lane * 2;
+        uint2 kp_u2;
+        asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];"
+                     : "=r"(kp_u2.x), "=r"(kp_u2.y)
+                     : "l"(a.idx_pool + k_off));
+        float2 kp0 = q4_unpack_half2(kp_u2.x);
+        float2 kp1 = q4_unpack_half2(kp_u2.y);
+
+        for (int m = 0; m < a.m; ++m) {
+            uint32_t n_pool = (a.frame[0] + (uint32_t)m + 1u) >> 2;
+            if (n_pool > (uint32_t)a.top_blk && blk < n_pool) {
+                float score = 0.f;
+                for (int h = 0; h < a.idx_n_head; ++h) {
+                    float4 qv = s_q[m][h][lane];
+                    float d = fmaf(qv.x, kp0.x, fmaf(qv.y, kp0.y, fmaf(qv.z, kp1.x, qv.w * kp1.y)));
+                    d = lf_warp_sum(d);
+                    score += fmaxf(d, 0.f);
+                }
+                if (lane == 0) {
+                    uint16_t h16 = __half_as_ushort(__float2half(score * inv_sqrt_idx)) & 0x7FFFu;
+                    scores16[(int64_t)m * max_pool + blk] = h16;
+                    if (h16 != 0u) atomicAdd(&s_hist[m][h16 >> 7], 1u);
+                }
             }
-            if (lane == 0) {
-                a.idx_scores[(int64_t)m * max_pool + blk] = score * inv_sqrt_idx;
-            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t* g_sc = (uint32_t*)(a.idx_scores + (int64_t)a.m * max_pool);
+    for (int m = 0; m < a.m; ++m) {
+        uint32_t c = s_hist[m][tid];
+        if (c != 0u) atomicAdd(&g_sc[m * 392 + tid], c);
+    }
+}
+
+// R2-3B: Multi-CTA Radix Top-K Stage 1 (`grid = [32, M, 1], block = [256, 1, 1]`):
+// Finds coarse `piv_hi`, immediately scatters all `hi > piv_hi` into `idx_sel`, and builds fine `g_hist_lo[128]`.
+extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_stage1(const __grid_constant__ Q4QsaArgs a) {
+    int m = (int)blockIdx.y;
+    if (m >= a.m || a.m > 4) return;
+    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t n_pool = (pos + 1u) >> 2;
+    uint32_t top_k = (uint32_t)a.top_blk;
+    if (n_pool <= top_k) return;
+
+    __shared__ uint32_t sm_h[256];
+    __shared__ uint32_t sm_lo[128];
+    __shared__ uint32_t sm_piv_hi;
+
+    int tid = (int)threadIdx.x;
+    int max_pool = a.ctx >> 2;
+    uint32_t* g_sc = (uint32_t*)(a.idx_scores + (int64_t)a.m * max_pool) + m * 392;
+
+    sm_h[tid] = g_sc[tid];
+    if (tid < 128) sm_lo[tid] = 0u;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t nz_tot = 0u;
+        for (int i = 0; i < 256; ++i) nz_tot += sm_h[i];
+        sm_h[0] += (n_pool - nz_tot);
+        uint32_t acc = 0u, piv = 0u;
+        for (int i = 255; i >= 0; --i) {
+            uint32_t c = sm_h[i];
+            if (acc + c >= top_k) { piv = (uint32_t)i; break; }
+            acc += c;
+        }
+        sm_piv_hi = piv;
+    }
+    __syncthreads();
+
+    uint32_t piv_hi = sm_piv_hi;
+    const uint16_t* scores16 = ((const uint16_t*)a.idx_scores) + (int64_t)m * max_pool;
+    uint32_t* dst = a.idx_sel + (int64_t)m * top_k;
+    uint32_t* g_wr = g_sc + 384;
+
+    uint32_t b_start = (uint32_t)blockIdx.x * 256u + (uint32_t)tid;
+    uint32_t b_step = (uint32_t)gridDim.x * 256u;
+    for (uint32_t b = b_start; b < n_pool; b += b_step) {
+        uint32_t h16 = (uint32_t)__ldg(scores16 + b);
+        uint32_t hi = h16 >> 7;
+        if (hi > piv_hi) {
+            uint32_t idx = atomicAdd(g_wr, 1u);
+            if (idx < top_k) dst[idx] = b;
+        } else if (h16 != 0u && hi == piv_hi) {
+            atomicAdd(&sm_lo[h16 & 127u], 1u);
+        }
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        uint32_t c = sm_lo[tid];
+        if (c != 0u) atomicAdd(&g_sc[256 + tid], c);
+    }
+}
+
+// R2-3B: Multi-CTA Radix Top-K Stage 2 (`grid = [32, M, 1], block = [256, 1, 1]`):
+// Finds exact `piv = (piv_hi << 7) | piv_lo` and `n_gt`, scatters `> piv` via `g_wr` and `== piv` via `n_gt + g_wr_eq`.
+extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_stage2(const __grid_constant__ Q4QsaArgs a) {
+    int m = (int)blockIdx.y;
+    if (m >= a.m || a.m > 4) return;
+    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t n_pool = (pos + 1u) >> 2;
+    uint32_t top_k = (uint32_t)a.top_blk;
+    if (n_pool <= top_k) return;
+
+    __shared__ uint32_t sm_h[256];
+    __shared__ uint32_t sm_lo[128];
+    __shared__ uint32_t sm_piv_hi;
+    __shared__ uint32_t sm_piv;
+    __shared__ uint32_t sm_ngt;
+
+    int tid = (int)threadIdx.x;
+    int max_pool = a.ctx >> 2;
+    uint32_t* g_sc = (uint32_t*)(a.idx_scores + (int64_t)a.m * max_pool) + m * 392;
+
+    sm_h[tid] = g_sc[tid];
+    if (tid < 128) sm_lo[tid] = g_sc[256 + tid];
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t nz_tot = 0u;
+        for (int i = 0; i < 256; ++i) nz_tot += sm_h[i];
+        uint32_t z_cnt = n_pool - nz_tot;
+        sm_h[0] += z_cnt;
+        uint32_t acc_hi = 0u, piv_hi = 0u;
+        for (int i = 255; i >= 0; --i) {
+            uint32_t c = sm_h[i];
+            if (acc_hi + c >= top_k) { piv_hi = (uint32_t)i; break; }
+            acc_hi += c;
+        }
+        uint32_t rem_hi = top_k - acc_hi;
+        if (piv_hi == 0u) sm_lo[0] += z_cnt;
+        uint32_t acc_lo = 0u, piv_lo = 0u;
+        for (int i = 127; i >= 0; --i) {
+            uint32_t c = sm_lo[i];
+            if (acc_lo + c >= rem_hi) { piv_lo = (uint32_t)i; break; }
+            acc_lo += c;
+        }
+        sm_piv_hi = piv_hi;
+        sm_piv = (piv_hi << 7) | piv_lo;
+        sm_ngt = acc_hi + acc_lo;
+    }
+    __syncthreads();
+
+    uint32_t piv_hi = sm_piv_hi;
+    uint32_t piv = sm_piv;
+    uint32_t n_gt = sm_ngt;
+    const uint16_t* scores16 = ((const uint16_t*)a.idx_scores) + (int64_t)m * max_pool;
+    uint32_t* dst = a.idx_sel + (int64_t)m * top_k;
+    uint32_t* g_wr = g_sc + 384;
+    uint32_t* g_wr_eq = g_sc + 385;
+
+    uint32_t b_start = (uint32_t)blockIdx.x * 256u + (uint32_t)tid;
+    uint32_t b_step = (uint32_t)gridDim.x * 256u;
+    for (uint32_t b = b_start; b < n_pool; b += b_step) {
+        uint32_t h16 = (uint32_t)__ldg(scores16 + b);
+        if ((h16 >> 7) == piv_hi && h16 > piv) {
+            uint32_t idx = atomicAdd(g_wr, 1u);
+            if (idx < top_k) dst[idx] = b;
+        } else if (h16 == piv) {
+            uint32_t idx = n_gt + atomicAdd(g_wr_eq, 1u);
+            if (idx < top_k) dst[idx] = b;
         }
     }
 }
@@ -3083,7 +3434,7 @@ LF_KERNEL(q4_router_top8_softmax, Q4MoeArgs) {
             sv[q] = (ei < ne) ? pv[q] : -1.f;
         }
 
-        float sel_w[8];
+        float my_sel_w = 0.f;
         float wsum = 0.f;
         for (int r = 0; r < k_sel; ++r) {
             float best_p = -1.f;
@@ -3105,22 +3456,22 @@ LF_KERNEL(q4_router_top8_softmax, Q4MoeArgs) {
                     best_e = oe;
                 }
             }
-            if ((best_e & 31) == lane) {
-                sv[best_e >> 5] = -1.f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                if (best_e == lane + 32 * q) sv[q] = -1.f;
             }
+            if (lane == r) my_sel_w = best_p;
+            wsum += best_p;
             if (lane == 0) {
-                a.out_ids[(int64_t)m * k_sel + r] = best_e;
-                if (a.m == 1) a.expert_offsets[ne + 1 + r] = best_e;
-                atomicAdd(&s_counts[best_e], 1);
-                sel_w[r] = best_p;
-                wsum += best_p;
+                int safe_e = (best_e >= 0 && best_e < ne) ? best_e : 0;
+                a.out_ids[(int64_t)m * k_sel + r] = safe_e;
+                if (a.m == 1) a.expert_offsets[ne + 1 + r] = safe_e;
+                atomicAdd(&s_counts[safe_e], 1);
             }
         }
-        if (lane == 0) {
+        if (lane < k_sel) {
             float inv = a.route_scale / fmaxf(wsum, 6.103515625e-5f);
-            for (int r = 0; r < k_sel; ++r) {
-                a.out_weights[(int64_t)m * k_sel + r] = sel_w[r] * inv;
-            }
+            a.out_weights[(int64_t)m * k_sel + lane] = my_sel_w * inv;
         }
     }
     __syncthreads();

@@ -720,16 +720,24 @@ impl QscLinear {
         }
         if m <= 8 {
             if is_scalar && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
+                let rtr_fast = m <= 4
+                    && self.rows <= 512
+                    && self.cols >= 1024
+                    && std::env::var("LUNATIC_ROUTER_FAST").ok().as_deref() != Some("0");
                 let k_sc = match self.canonical {
-                    Canonical::Bf16 => Some("qsc_gemv_bf16_m4"),
-                    Canonical::F32 => Some("qsc_gemv_f32_m4"),
+                    Canonical::Bf16 => Some(if rtr_fast { "qsc_gemv_bf16_1r_m4" } else { "qsc_gemv_bf16_m4" }),
+                    Canonical::F32 => Some(if rtr_fast { "qsc_gemv_f32_1r_m4" } else { "qsc_gemv_f32_m4" }),
                     _ => None,
                 };
                 if let Some(kname) = k_sc {
                     la.x = x_bf16_ptr;
                     la.x_q8_ds = 0;
                     la.x_is_q8 = 0;
-                    let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+                    let grid = if rtr_fast {
+                        [self.rows as u32, 1, 1]
+                    } else {
+                        [(self.rows as u32).div_ceil(4), 1, 1]
+                    };
                     return unsafe {
                         kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
                     };
@@ -770,6 +778,24 @@ impl QscLinear {
                         kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
                     };
                 }
+            }
+            // R2-1: 2-row/warp compile-time-M specialized Q8_0 GEMV for M in {2,3,4} on wide matrices (`rows >= 512, cols >= 1024`).
+            if matches!(m, 2 | 3 | 4)
+                && self.canonical == Canonical::Q8
+                && (self.cols & 31) == 0
+                && self.rows >= 512
+                && self.cols >= 1024
+                && std::env::var("LUNATIC_GEMV_M4_FAST").ok().as_deref() != Some("0")
+            {
+                let kname = match m {
+                    2 => "qsc_gemv_q8_2r_m2",
+                    3 => "qsc_gemv_q8_2r_m3",
+                    _ => "qsc_gemv_q8_2r_m4",
+                };
+                let grid = [(self.rows as u32).div_ceil(8), 1, 1];
+                return unsafe {
+                    kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                };
             }
             let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 {
                 let nb32 = self.cols / 32;
@@ -931,6 +957,23 @@ impl QscLinear {
                         kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
                     };
                 }
+            }
+            if matches!(m, 2 | 3 | 4)
+                && self.canonical == Canonical::Q8
+                && (self.cols & 31) == 0
+                && self.rows >= 512
+                && self.cols >= 1024
+                && std::env::var("LUNATIC_GEMV_M4_FAST").ok().as_deref() != Some("0")
+            {
+                let kname = match m {
+                    2 => "qsc_gemv_q8_2r_m2",
+                    3 => "qsc_gemv_q8_2r_m3",
+                    _ => "qsc_gemv_q8_2r_m4",
+                };
+                let grid = [(self.rows as u32).div_ceil(8), 1, 1];
+                return unsafe {
+                    kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                };
             }
             let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 {
                 let nb32 = self.cols / 32;

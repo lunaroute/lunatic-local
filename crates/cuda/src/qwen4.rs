@@ -1753,20 +1753,24 @@ pub struct Qwen4Cuda {
     graph_m1: Option<GraphExec>,
     graph_m1_sample: Option<GraphExec>,
     graph_batch: Option<GraphExec>,
+    graph_batch_m2: Option<GraphExec>,
     graph_batch_sample: Option<GraphExec>,
+    graph_batch_sample_m2: Option<GraphExec>,
     graph_batch_ext: Option<GraphExec>,
     graph_mtp_draft: Option<GraphExec>,
     graph_mtp_draft_k: Option<(usize, GraphExec)>,
-    graph_mtp_post: [Option<(usize, GraphExec)>; 3],
+    graph_mtp_post: [[Option<GraphExec>; 3]; 3],
     graph_mtp_kv: Option<GraphExec>,
     m1_warmed: bool,
     m1_sample_warmed: bool,
     batch_warmed: bool,
+    batch_m2_warmed: bool,
     batch_sample_warmed: bool,
+    batch_sample_m2_warmed: bool,
     batch_ext_warmed: bool,
     mtp_draft_warmed: bool,
     mtp_draft_k_warmed: usize,
-    mtp_post_warmed: [usize; 3],
+    mtp_post_warmed: [[bool; 3]; 3],
     mtp_kv_warmed: bool,
     suffix: Q4SuffixTable,
     vram_baseline_free: usize,
@@ -2125,20 +2129,28 @@ impl Qwen4Cuda {
             graph_m1: None,
             graph_m1_sample: None,
             graph_batch: None,
+            graph_batch_m2: None,
             graph_batch_sample: None,
+            graph_batch_sample_m2: None,
             graph_batch_ext: None,
             graph_mtp_draft: None,
             graph_mtp_draft_k: None,
-            graph_mtp_post: [None, None, None],
+            graph_mtp_post: [
+                [None, None, None],
+                [None, None, None],
+                [None, None, None],
+            ],
             graph_mtp_kv: None,
             m1_warmed: false,
             m1_sample_warmed: false,
             batch_warmed: false,
+            batch_m2_warmed: false,
             batch_sample_warmed: false,
+            batch_sample_m2_warmed: false,
             batch_ext_warmed: false,
             mtp_draft_warmed: false,
             mtp_draft_k_warmed: 0,
-            mtp_post_warmed: [0, 0, 0],
+            mtp_post_warmed: [[false; 3]; 3],
             mtp_kv_warmed: false,
             suffix: Q4SuffixTable::new(),
             vram_baseline_free: free_before,
@@ -2425,8 +2437,13 @@ impl Qwen4Cuda {
                 inv_hc,
                 ..Default::default()
             };
+            let hc_fast = std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0");
             let dn_k = if m == 1 {
                 "q4_hc_down_q8_m1"
+            } else if hc_fast && m == 2 {
+                "q4_hc_down_q8_m2"
+            } else if hc_fast && m == 3 {
+                "q4_hc_down_q8_m3"
             } else if m <= 4 {
                 "q4_hc_down_q8_m4"
             } else {
@@ -2455,6 +2472,10 @@ impl Qwen4Cuda {
             };
             let up_k = if m == 1 {
                 "q4_hc_up_mix_q8_m1"
+            } else if hc_fast && m == 2 {
+                "q4_hc_up_mix_q8_m2"
+            } else if hc_fast && m == 3 {
+                "q4_hc_up_mix_q8_m3"
             } else if m <= 4 {
                 "q4_hc_up_mix_q8_m4"
             } else {
@@ -2994,8 +3015,20 @@ impl Qwen4Cuda {
                 };
                 // Note: `q4_qsa_idx_*` indexes `d_idx_raw` / `d_idx_pool` by global `*qsa_idx`,
                 // whereas `d_kv_cache` vs `d_mtp_kv_cache` uses `kv_layer_idx` (`*qsa_idx` for trunk, `0` for MTP)!
+                let max_pool = (self.ctx_cap / 4) as u32;
+                let use_idx_fast = std::env::var("LUNATIC_QSA_IDX_FAST").ok().as_deref() != Some("0");
+                let use_par_topk = use_idx_fast
+                    && !kv_only
+                    && m <= 4
+                    && idx_h <= 4
+                    && (max_pool as i32) > top_blk
+                    && max_pool >= 2048
+                    && self.scratch.d_idx_scores.len() >= (m + 1) * (max_pool as usize) * 4;
                 let mut qa_idx = qa_prep;
                 qa_idx.layer = *qsa_idx as i32;
+                if use_par_topk {
+                    qa_idx.split_k_and_flags |= 0x40000; // zero multi-CTA histogram scratch in q4_qsa_idx_prep
+                }
 
                 unsafe {
                     self.kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
@@ -3004,12 +3037,28 @@ impl Qwen4Cuda {
                 if kv_only {
                     return Ok(());
                 }
-                let max_pool = (self.ctx_cap / 4) as u32;
                 if max_pool as i32 > top_blk {
+                    let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
+                    let idx_grid = max_pool.div_ceil(8).min(idx_cap);
+                    let t_is = mark(&mut prof)?;
                     unsafe {
-                        self.kernels.launch("q4_qsa_idx_score", &LaunchConfig::new([max_pool.div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
-                        self.kernels.launch("q4_qsa_idx_topk", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                        if use_par_topk {
+                            self.kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                        } else {
+                            self.kernels.launch("q4_qsa_idx_score", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                        }
                     }
+                    end_mark(&mut prof, "qsa_idx_sc", t_is)?;
+                    let t_tk = mark(&mut prof)?;
+                    unsafe {
+                        if use_par_topk {
+                            self.kernels.launch("q4_qsa_idx_topk_stage1", &LaunchConfig::new([32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                            self.kernels.launch("q4_qsa_idx_topk_stage2", &LaunchConfig::new([32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                        } else {
+                            self.kernels.launch("q4_qsa_idx_topk", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                        }
+                    }
+                    end_mark(&mut prof, "qsa_idx_tk", t_tk)?;
                 }
                 let gqa_rep = nh / nkv;
                 let dense_tc = m > 4 && (self.tok_hist.len() + m) <= (top_blk as usize) * 4;
@@ -3080,8 +3129,13 @@ impl Qwen4Cuda {
             eps,
             ..Default::default()
         };
+        let hc_v4 = e == 2048 && std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0");
         unsafe {
-            self.kernels.launch("q4_hc_combine_norm_q8", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut cn)?;
+            if hc_v4 {
+                self.kernels.launch("q4_hc_combine_norm_q8_v4", &LaunchConfig::new([hc as u32, m as u32, 1], [512, 1, 1], &self.stream), &mut cn)?;
+            } else {
+                self.kernels.launch("q4_hc_combine_norm_q8", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut cn)?;
+            }
         }
         self.launch_hc_mix(m, res_ptr, blk.hc_ffn_norm.ptr(), &blk.w_hc_ffn_down, &blk.w_hc_ffn_up, true, true)?;
         end_mark(&mut prof, "hc_mid", t_hc2)?;
@@ -3178,6 +3232,7 @@ impl Qwen4Cuda {
         if use_aux {
             self.ev_join.record(&self.stream_aux)?;
         }
+        let t_rtr = mark(&mut prof)?;
         unsafe {
             if m > 8 {
                 self.kernels.launch("q4_router_top8_stage1", &LaunchConfig::new([(m as u32).div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
@@ -3186,6 +3241,8 @@ impl Qwen4Cuda {
                 self.kernels.launch("q4_router_top8_softmax", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
             }
         }
+        end_mark(&mut prof, "moe_topk", t_rtr)?;
+        let t_exps = mark(&mut prof)?;
 
         blk.experts.launch_prequant(
             &self.kernels,
@@ -3205,6 +3262,7 @@ impl Qwen4Cuda {
             0.0,
             0.0,
         )?;
+        end_mark(&mut prof, "moe_exps", t_exps)?;
         if use_aux {
             self.ev_join.wait_on(&self.stream)?;
         }
@@ -3252,8 +3310,13 @@ impl Qwen4Cuda {
                     eps,
                     ..Default::default()
                 };
+                let hc_v4 = e == 2048 && std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0");
                 unsafe {
-                    self.kernels.launch("q4_hc_combine_norm_q8", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut hcn)?;
+                    if hc_v4 {
+                        self.kernels.launch("q4_hc_combine_norm_q8_v4", &LaunchConfig::new([hc as u32, m as u32, 1], [512, 1, 1], &self.stream), &mut hcn)?;
+                    } else {
+                        self.kernels.launch("q4_hc_combine_norm_q8", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut hcn)?;
+                    }
                 }
             } else {
                 let mut hcb = Q4HcArgs {
@@ -4087,17 +4150,13 @@ impl Qwen4Cuda {
 
         let use_graph = !env_flag("QWEN4_NO_GRAPH");
         if use_graph {
-            if let Some((gk, exec)) = self.graph_mtp_post[n_kv].as_ref() {
-                if *gk == k_draft {
-                    exec.launch(&self.stream)?;
-                } else {
-                    launch_post(self)?;
-                }
-            } else if self.mtp_post_warmed[n_kv] != k_draft {
+            if let Some(exec) = self.graph_mtp_post[n_kv][k_draft].as_ref() {
+                exec.launch(&self.stream)?;
+            } else if !self.mtp_post_warmed[n_kv][k_draft] {
                 launch_post(self)?;
-                self.mtp_post_warmed[n_kv] = k_draft;
+                self.mtp_post_warmed[n_kv][k_draft] = true;
             } else if let Some(exec) = try_capture_graph(&self.stream, || launch_post(self))? {
-                self.graph_mtp_post[n_kv] = Some((k_draft, exec));
+                self.graph_mtp_post[n_kv][k_draft] = Some(exec);
             }
         } else {
             launch_post(self)?;
@@ -4171,8 +4230,12 @@ impl Qwen4Cuda {
         self.stage_trunk_inputs(&[tok], pos, false)?;
 
         let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let prof_pos: usize = std::env::var("LUNATIC_STAGE_PROFILE_POS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60);
         let prof_now = env_flag("LUNATIC_STAGE_PROFILE")
-            && pos == 60
+            && pos == prof_pos
             && self.tp_ep.as_ref().map_or(true, |ep| ep.rank == 0);
         if prof_now {
             self.launch_trunk_body_profiled(1, 1, "step_m1")?;
@@ -4292,11 +4355,36 @@ impl Qwen4Cuda {
         Ok(last_tok)
     }
 
-    /// Batched `M`-token lossless stochastic rejection verify (`m == self.batch_m <= 4`) (E6).
+    /// R2-6: Unbiased sequential Bernoulli acceptance EMA choosing `k_draft in {1, 2}` with hysteresis.
+    /// Accounts for chained-MTP decay (`p2 < p1`, empirical crossover `p1* ~ 0.72` on dual RTX 3090
+    /// at `T1 = 6.43 ms`, `T2 = 7.88 ms`) with an 8-trial window (`alpha = 0.125`) to avoid jitter.
+    #[inline]
+    fn update_adaptive_k(ema: &mut f32, cur_k: usize, n_acc: usize) -> usize {
+        let d0 = if n_acc >= 1 { 1.0f32 } else { 0.0f32 };
+        *ema = 0.875 * *ema + 0.125 * d0;
+        if cur_k >= 2 && n_acc >= 1 {
+            let d1 = if n_acc >= 2 { 1.0f32 } else { 0.0f32 };
+            *ema = 0.875 * *ema + 0.125 * d1;
+        }
+        if cur_k == 1 {
+            if *ema >= 0.84 { 2 } else { 1 }
+        } else if *ema <= 0.74 {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Batched `M`-token lossless stochastic rejection verify (`m == self.batch_m` or `m == 2`, `<= 4`) (E6 + R2-6).
     /// Returns `(n_acc, out_toks[0..=n_acc])`. Caller MUST call `commit_state(n_acc + 1)` afterward!
     pub fn step_batch_sampled(&mut self, tokens: &[u32], pos0: usize, cfg: &CudaSampleCfg, rng_seed: u64) -> Result<(usize, Vec<u32>)> {
-        let m = self.batch_m;
-        ensure!(tokens.len() == m && m <= 4, "step_batch_sampled expected m={m} (<=4), got {}", tokens.len());
+        let m = tokens.len();
+        ensure!(
+            (m == self.batch_m || (m == 2 && self.batch_m >= 2)) && m <= 4,
+            "step_batch_sampled expected m={} or 2 (<=4), got {}",
+            self.batch_m,
+            m
+        );
         ensure!(pos0 + m <= self.ctx_cap, "pos0+m {} exceeds ctx {}", pos0 + m, self.ctx_cap);
         self.ctx.bind()?;
         self.stage_trunk_inputs(tokens, pos0, true)?;
@@ -4304,13 +4392,22 @@ impl Qwen4Cuda {
 
         let use_graph = !env_flag("QWEN4_NO_GRAPH");
         if use_graph {
-            if let Some(exec) = self.graph_batch_sample.as_ref() {
+            if m == self.batch_m {
+                if let Some(exec) = self.graph_batch_sample.as_ref() {
+                    exec.launch(&self.stream)?;
+                } else if !self.batch_sample_warmed {
+                    self.launch_trunk_body_sample_verify(m)?;
+                    self.batch_sample_warmed = true;
+                } else {
+                    self.graph_batch_sample = try_capture_graph(&self.stream, || self.launch_trunk_body_sample_verify(m))?;
+                }
+            } else if let Some(exec) = self.graph_batch_sample_m2.as_ref() {
                 exec.launch(&self.stream)?;
-            } else if !self.batch_sample_warmed {
+            } else if !self.batch_sample_m2_warmed {
                 self.launch_trunk_body_sample_verify(m)?;
-                self.batch_sample_warmed = true;
+                self.batch_sample_m2_warmed = true;
             } else {
-                self.graph_batch_sample = try_capture_graph(&self.stream, || self.launch_trunk_body_sample_verify(m))?;
+                self.graph_batch_sample_m2 = try_capture_graph(&self.stream, || self.launch_trunk_body_sample_verify(m))?;
             }
         } else {
             self.launch_trunk_body_sample_verify(m)?;
@@ -4336,8 +4433,8 @@ impl Qwen4Cuda {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
-        let k_draft = n_draft.min(self.batch_m.saturating_sub(1));
-        if !self.has_mtp || k_draft == 0 || !Self::can_stochastic_mtp(cfg) {
+        let k_max = n_draft.min(self.batch_m.saturating_sub(1));
+        if !self.has_mtp || k_max == 0 || !Self::can_stochastic_mtp(cfg) {
             return self.generate_stream_sampled_gpu(prompt, max_new, cfg, rng, sink);
         }
 
@@ -4358,41 +4455,49 @@ impl Qwen4Cuda {
         }
         let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
-        let m = self.batch_m;
+        let m_max = self.batch_m;
         let mut stopped = false;
         let mut round_seq = 0u64;
 
         let skip_r1 = draft_sync.is_some_and(|(_, is_r0)| !is_r0)
             && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0");
         let use_post_graph = std::env::var("LUNATIC_MTP_POST_GRAPH").ok().as_deref() != Some("0")
-            && k_draft <= 2;
+            && k_max <= 2;
+        let adaptive_k = k_max == 2
+            && std::env::var("LUNATIC_ADAPTIVE_DRAFT").ok().as_deref() != Some("0");
+        let mut ema_acc = 0.55f32;
+        let mut cur_k = if adaptive_k { 1usize } else { k_max };
         let mut pending_drafts = [0u32; 4];
         let mut have_pending = false;
 
-        while emitted < max_new && pos + m <= self.ctx_cap {
+        while emitted < max_new && pos + m_max <= self.ctx_cap {
             let td = std::time::Instant::now();
             let mut block = [0u32; 16];
             block[0] = next_tok;
             if have_pending {
-                block[1..1 + k_draft].copy_from_slice(&pending_drafts[..k_draft]);
+                block[1..1 + cur_k].copy_from_slice(&pending_drafts[..cur_k]);
                 have_pending = false;
             } else if !skip_r1 {
-                self.run_mtp_draft_chain(next_tok, pos, k_draft, &mut block[1..1 + k_draft])?;
+                self.run_mtp_draft_chain(next_tok, pos, cur_k, &mut block[1..1 + cur_k])?;
             }
+            let mut verify_m = 1 + cur_k;
+            let mut n_verify_drafts = cur_k;
             if let Some((sync, is_rank0)) = draft_sync {
                 round_seq += 1;
                 if is_rank0 {
-                    sync.publish_batch(round_seq, m, k_draft, &block[..m]);
+                    sync.publish_batch(round_seq, verify_m, n_verify_drafts, &block[..verify_m]);
                 } else {
-                    let _ = sync.wait_batch(round_seq, &mut block);
+                    let (vm, nd) = sync.wait_batch(round_seq, &mut block);
+                    verify_m = vm;
+                    n_verify_drafts = nd;
                 }
             }
             stats.draft_secs += td.elapsed().as_secs_f64();
-            stats.drafted += k_draft;
+            stats.drafted += n_verify_drafts;
 
             let tv = std::time::Instant::now();
             let sr = next_seed(&mut rng);
-            let (n_acc, out_toks) = self.step_batch_sampled(&block[..m], pos, cfg, sr)?;
+            let (n_acc, out_toks) = self.step_batch_sampled(&block[..verify_m], pos, cfg, sr)?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             stats.accepted += n_acc;
@@ -4431,11 +4536,15 @@ impl Qwen4Cuda {
                 }
             }
 
-            let will_continue = !stopped && emitted < max_new && pos + m <= self.ctx_cap;
+            if adaptive_k {
+                cur_k = Self::update_adaptive_k(&mut ema_acc, n_verify_drafts, n_acc);
+            }
+
+            let will_continue = !stopped && emitted < max_new && pos + m_max <= self.ctx_cap;
             if will_continue && use_post_graph && n_kept <= 3 {
                 if !skip_r1 {
                     let tdp = std::time::Instant::now();
-                    self.run_mtp_post_and_draft(&block[1..n_kept], bonus, pos_prev, k_draft, &mut pending_drafts[..k_draft])?;
+                    self.run_mtp_post_and_draft(&block[1..n_kept], bonus, pos_prev, cur_k, &mut pending_drafts[..cur_k])?;
                     stats.draft_secs += tdp.elapsed().as_secs_f64();
                 }
                 have_pending = true;
@@ -4601,13 +4710,13 @@ impl Qwen4Cuda {
         Ok((arg, logits))
     }
 
-    /// Batched `M`-token trunk verify (`tokens.len() == self.batch_m` or `self.ext_m`) using circular ring snapshots.
+    /// Batched `M`-token trunk verify (`tokens.len() == self.batch_m`, `2`, or `self.ext_m`) using circular ring snapshots.
     /// Caller MUST call `commit_state(n_kept)` afterward!
     pub fn step_batch(&mut self, tokens: &[u32], pos0: usize) -> Result<Vec<u32>> {
         let m = tokens.len();
         ensure!(
-            m == self.batch_m || m == self.ext_m,
-            "step_batch expected {} or {} tokens, got {}",
+            m == self.batch_m || m == self.ext_m || (m == 2 && self.batch_m >= 2),
+            "step_batch expected {}, 2, or {} tokens, got {}",
             self.batch_m,
             self.ext_m,
             m
@@ -4617,9 +4726,13 @@ impl Qwen4Cuda {
         self.stage_trunk_inputs(tokens, pos0, true)?;
 
         let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let prof_pos: usize = std::env::var("LUNATIC_STAGE_PROFILE_POS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60);
         let prof_now = env_flag("LUNATIC_STAGE_PROFILE")
-            && pos0 >= 60
-            && pos0 < 60 + m
+            && pos0 >= prof_pos
+            && pos0 < prof_pos + m
             && self.tp_ep.as_ref().map_or(true, |ep| ep.rank == 0);
         if prof_now {
             self.launch_trunk_body_profiled(m, m, "step_batch")?;
@@ -4632,6 +4745,15 @@ impl Qwen4Cuda {
                     self.batch_warmed = true;
                 } else {
                     self.graph_batch = try_capture_graph(&self.stream, || self.launch_trunk_body(m, m))?;
+                }
+            } else if m == 2 {
+                if let Some(exec) = self.graph_batch_m2.as_ref() {
+                    exec.launch(&self.stream)?;
+                } else if !self.batch_m2_warmed {
+                    self.launch_trunk_body(m, m)?;
+                    self.batch_m2_warmed = true;
+                } else {
+                    self.graph_batch_m2 = try_capture_graph(&self.stream, || self.launch_trunk_body(m, m))?;
                 }
             } else if let Some(exec) = self.graph_batch_ext.as_ref() {
                 exec.launch(&self.stream)?;
@@ -4970,8 +5092,8 @@ impl Qwen4Cuda {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
-        let k_draft = n_draft.min(self.batch_m.saturating_sub(1));
-        if !self.has_mtp || k_draft == 0 {
+        let k_max = n_draft.min(self.batch_m.saturating_sub(1));
+        if !self.has_mtp || k_max == 0 {
             return self.generate_stream(prompt, max_new, None, sink);
         }
 
@@ -4986,40 +5108,44 @@ impl Qwen4Cuda {
         }
         let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
-        let m = self.batch_m;
+        let m_max = self.batch_m;
         let mut stopped = false;
         let mut round_seq = 0u64;
 
         let skip_r1 = draft_sync.is_some_and(|(_, is_r0)| !is_r0)
             && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0");
         let use_post_graph = std::env::var("LUNATIC_MTP_POST_GRAPH").ok().as_deref() != Some("0")
-            && k_draft <= 2;
+            && k_max <= 2;
+        let adaptive_k = k_max == 2
+            && std::env::var("LUNATIC_ADAPTIVE_DRAFT").ok().as_deref() != Some("0");
+        let mut ema_acc = 0.55f32;
+        let mut cur_k = if adaptive_k { 1usize } else { k_max };
         let mut pending_drafts = [0u32; 4];
         let mut have_pending = false;
 
-        while emitted < max_new && pos + m <= self.ctx_cap {
-            // 1. Draft `k_draft` tokens on Rank 0 (round 0 uses `run_mtp_draft_chain`; steady-state rounds
+        while emitted < max_new && pos + m_max <= self.ctx_cap {
+            // 1. Draft `cur_k` tokens on Rank 0 (round 0 uses `run_mtp_draft_chain`; steady-state rounds
             //    already drafted inside `run_mtp_post_and_draft` right after the previous verify!).
             let td = std::time::Instant::now();
             let mut block = [0u32; 16];
             block[0] = next_tok;
             if have_pending {
-                block[1..1 + k_draft].copy_from_slice(&pending_drafts[..k_draft]);
+                block[1..1 + cur_k].copy_from_slice(&pending_drafts[..cur_k]);
                 have_pending = false;
             } else if !skip_r1 {
-                self.run_mtp_draft_chain(next_tok, pos, k_draft, &mut block[1..1 + k_draft])?;
+                self.run_mtp_draft_chain(next_tok, pos, cur_k, &mut block[1..1 + cur_k])?;
             }
 
             // 1b. E7-SUFFIX (opt-in): Try O(1) 4-gram/3-gram extension past `blk.40` drafts up to `ext_m` (`8`)
             let is_leader = draft_sync.map_or(true, |(_, is_r0)| is_r0);
-            let mut verify_m = m;
-            let mut n_verify_drafts = k_draft;
-            if is_leader && self.ext_m > m && pos + self.ext_m <= self.ctx_cap {
+            let mut verify_m = 1 + cur_k;
+            let mut n_verify_drafts = cur_k;
+            if is_leader && self.ext_m > m_max && pos + self.ext_m <= self.ctx_cap {
                 let rem_budget = max_new.saturating_sub(emitted);
-                if rem_budget >= m + 2 {
+                if rem_budget >= m_max + 2 {
                     let max_ext = self.ext_m.min(rem_budget + 1);
-                    let ext_len = self.suffix.try_extend(&mut block, 1 + k_draft, max_ext);
-                    if ext_len >= 1 + k_draft + 2 {
+                    let ext_len = self.suffix.try_extend(&mut block, 1 + cur_k, max_ext);
+                    if ext_len >= 1 + cur_k + 2 {
                         verify_m = self.ext_m;
                         n_verify_drafts = ext_len - 1;
                     }
@@ -5038,7 +5164,7 @@ impl Qwen4Cuda {
             stats.draft_secs += td.elapsed().as_secs_f64();
             stats.drafted += n_verify_drafts;
 
-            // 2. Verify `[next_tok, drafts...]` in ONE batched `verify_m`-token trunk pass (`3` or `8`)
+            // 2. Verify `[next_tok, drafts...]` in ONE batched `verify_m`-token trunk pass (`2`, `3`, or `8`)
             let tv = std::time::Instant::now();
             let preds = self.step_batch(&block[..verify_m], pos)?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
@@ -5086,12 +5212,16 @@ impl Qwen4Cuda {
                 }
             }
 
+            if adaptive_k {
+                cur_k = Self::update_adaptive_k(&mut ema_acc, n_verify_drafts.min(2), n_acc);
+            }
+
             // 6. Unified post-verify `blk.40` KV refresh (batched `m=2` when `n_kept == 3`) + next-round draft!
-            let will_continue = !stopped && emitted < max_new && pos + m <= self.ctx_cap;
+            let will_continue = !stopped && emitted < max_new && pos + m_max <= self.ctx_cap;
             if will_continue && use_post_graph && n_kept <= 3 {
                 if !skip_r1 {
                     let tdp = std::time::Instant::now();
-                    self.run_mtp_post_and_draft(&block[1..n_kept], bonus, pos_prev, k_draft, &mut pending_drafts[..k_draft])?;
+                    self.run_mtp_post_and_draft(&block[1..n_kept], bonus, pos_prev, cur_k, &mut pending_drafts[..cur_k])?;
                     stats.draft_secs += tdp.elapsed().as_secs_f64();
                 }
                 have_pending = true;

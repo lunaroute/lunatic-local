@@ -146,7 +146,8 @@ LF_KERNEL(tp2_begin_step, Tp2StepArgs) {
 // - Releases `remote_flags[slot * 16] = seq`, acquires `local_flags[slot * 16] == seq` via thread 0 + `__syncthreads()`.
 // - Sums `local_in + peer_in (+ residual_in)` into `sum_out`, and when `gridDim.x == 1 && norm_w != nullptr`
 //   fuses per-row `RMSNorm` (+ optional `Q8_1_16` quant) in the same launch!
-LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) {
+template <bool FAST_RELEASE>
+LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
     __shared__ float s_red[32];
 
     int total = a.rows * a.hidden;
@@ -175,10 +176,14 @@ LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) {
         *(volatile uint16_t*)(rem_buf + i) = *(const uint16_t*)(a.local_in + i);
     }
 
-    // 2. System-scope fence + single release store once all participating CTAs finish pushing
+    // 2. System-scope release store once all participating CTAs finish pushing.
+    // On `sm_70+` single-CTA (`FAST_RELEASE`), `__syncthreads()` + `st.release.sys.global.u64` already orders
+    // all CTA stores via PTX causality order without a 256-thread `fence.sc.sys` (`__threadfence_system()`).
     __syncthreads();
     if (gridDim.x == 1) {
-        __threadfence_system();
+        if constexpr (!FAST_RELEASE) {
+            __threadfence_system();
+        }
         if (tid == 0) {
             tp2_st_release_sys_u64(rem_flag, seq);
         }
@@ -376,6 +381,9 @@ LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) {
         a.sum_out[i] = lf_tobf(sum);
     }
 }
+
+LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) { tp2_push_sum_bf16_impl<false>(a); }
+LF_KERNEL(tp2_push_sum_bf16_fast, Tp2AllReduceArgs) { tp2_push_sum_bf16_impl<true>(a); }
 
 // Block-scaled 32-element `FP8 E4M3` PCIe AllReduce (`1.0625 B/elem` vs `2.0 B/elem` BF16 = `1.88x` less PCIe traffic!).
 // Used for `M >= 8` verify & prefill chunks (`norm_w == 0 && (total % 32) == 0`), reusing the exact same ring slots:

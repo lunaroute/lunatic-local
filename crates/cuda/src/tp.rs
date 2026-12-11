@@ -431,7 +431,12 @@ impl TpRankEndpoints {
             (total as u32).div_ceil(8 * 256 * 2).clamp(1, 64)
         };
         let tpb = if ctas == 1 && rows == 1 && hidden >= 4096 { 512u32 } else { 256u32 };
-        unsafe { kernels.launch("tp2_push_sum_bf16", &LaunchConfig::new([ctas, 1, 1], [tpb, 1, 1], stream), &mut a) }
+        let kname = if ctas == 1 && std::env::var("LUNATIC_AR_FAST_FENCE").ok().as_deref() != Some("0") {
+            "tp2_push_sum_bf16_fast"
+        } else {
+            "tp2_push_sum_bf16"
+        };
+        unsafe { kernels.launch(kname, &LaunchConfig::new([ctas, 1, 1], [tpb, 1, 1], stream), &mut a) }
     }
 
     #[allow(clippy::too_many_arguments)]
