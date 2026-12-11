@@ -1864,10 +1864,15 @@ extern "C" __global__ __launch_bounds__(512, 2) void q4_gdn_state_norm_gate_m1(c
     float v_arr[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
     float o_arr[8];
 
+    // R4-7: prefetch state rows in two batches of 4 so 4 independent LDG.128s are in flight
+    // per lane (the per-row load->use chain was the latency bottleneck; ncu showed 12% DRAM,
+    // 0.22 IPC, 78% no-eligible). Stores to gdn_state alias the next loads, so batch them.
+    float4 st_pre[4];
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        int64_t idx4 = base4 + (int64_t)(j_start + r) * 32 + lane;
-        float4 st = q4_load_st4(a.gdn_state, idx4, fp16_state);
+    for (int r = 0; r < 4; ++r) {
+        st_pre[r] = q4_load_st4(a.gdn_state, base4 + (int64_t)(j_start + r) * 32 + lane, fp16_state);
+    }
+    auto gdn_row = [&](int r, float4 st) {
         st.x *= dec; st.y *= dec; st.z *= dec; st.w *= dec;
         float dk = lf_warp_sum(st.x * kv.x + st.y * kv.y + st.z * kv.z + st.w * kv.w);
         float dl = (v_arr[r] - dk) * beta;
@@ -1875,9 +1880,17 @@ extern "C" __global__ __launch_bounds__(512, 2) void q4_gdn_state_norm_gate_m1(c
         st.y = fmaf(kv.y, dl, st.y);
         st.z = fmaf(kv.z, dl, st.z);
         st.w = fmaf(kv.w, dl, st.w);
-        q4_store_st4(a.gdn_state, idx4, st, fp16_state);
+        q4_store_st4(a.gdn_state, base4 + (int64_t)(j_start + r) * 32 + lane, st, fp16_state);
         o_arr[r] = lf_warp_sum(st.x * qv.x + st.y * qv.y + st.z * qv.z + st.w * qv.w) * scale;
+    };
+#pragma unroll
+    for (int r = 0; r < 4; ++r) gdn_row(r, st_pre[r]);
+#pragma unroll
+    for (int r = 4; r < 8; ++r) {
+        st_pre[r - 4] = q4_load_st4(a.gdn_state, base4 + (int64_t)(j_start + r) * 32 + lane, fp16_state);
     }
+#pragma unroll
+    for (int r = 4; r < 8; ++r) gdn_row(r, st_pre[r - 4]);
     if (lane == 0) {
         *(float4*)(s_o + j_start) = make_float4(o_arr[0], o_arr[1], o_arr[2], o_arr[3]);
         *(float4*)(s_o + j_start + 4) = make_float4(o_arr[4], o_arr[5], o_arr[6], o_arr[7]);
