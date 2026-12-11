@@ -673,6 +673,7 @@ LF_DEV void q4_hc_up_mix_q8_u4_impl(const Q4HcArgs& a) {
 extern "C" __global__ __launch_bounds__(256, 2) void q4_hc_up_mix_q8_u4_m1(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_u4_impl<1>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void q4_hc_up_mix_q8_u4_m2(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_u4_impl<2>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void q4_hc_up_mix_q8_u4_m3(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_u4_impl<3>(a); }
+extern "C" __global__ __launch_bounds__(256, 2) void q4_hc_up_mix_q8_u4_m4(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q8_u4_impl<4>(a); }
 
 // R3-B1: 100% bit-exact Q5_K helper + fused HC kernels for `blk.40` (MTP draft block).
 // Eliminates 42 unfused Q5_K HC launches/round in `blk.40` down to 14 fused launches!
@@ -792,6 +793,8 @@ LF_DEV void q4_hc_down_q5k_impl(const Q4HcArgs& a) {
 
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q5k_m1(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q5k_impl<1>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q5k_m2(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q5k_impl<2>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q5k_m3(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q5k_impl<3>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q5k_m4(const __grid_constant__ Q4HcArgs a) { q4_hc_down_q5k_impl<4>(a); }
 
 // `grid = [n_embd / 32, 1, 1], block = [256, 1, 1]` (`low_rank == 256`, `n_embd % 32 == 0`).
 template <int MAX_M>
@@ -912,6 +915,8 @@ LF_DEV void q4_hc_up_mix_q5k_impl(const Q4HcArgs& a) {
 
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q5k_m1(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q5k_impl<1>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q5k_m2(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q5k_impl<2>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q5k_m3(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q5k_impl<3>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q5k_m4(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q5k_impl<4>(a); }
 
 // R2-2: Vectorized 512-thread `float4` + `uint2` + 8-lane subwarp `int32` Q8_1_16 HC combine+norm (`n == 2048`).
 // Zero loops, 4x fewer memory ops, 7x fewer warp shuffles, 100% bit-exact with `q4_hc_combine_norm_q8`!
@@ -3893,6 +3898,67 @@ extern "C" __global__ __launch_bounds__(128, 2) void q4_qsa_prefill_tc(const __g
     }
 }
 
+extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_attn_reduce_gate_q8_fast(const __grid_constant__ Q4QsaArgs a) {
+    int h = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int split_k = a.split_k_and_flags & 0xFFFF;
+    if (h >= a.n_head || m >= a.m || a.hd != 256 || split_k <= 0 || split_k > 64) return;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float s_wmax[2];
+    __shared__ float s_wsum[2];
+    __shared__ int s_wcnt[2];
+    __shared__ int s_idx[64];
+    __shared__ float s_wt[64];
+
+    float2 ml = make_float2(-INFINITY, 0.f);
+    int active = 0;
+    uint32_t amask = 0u;
+    if (wid < 2) {
+        if (tid < split_k) {
+            ml = a.part_ml[((int64_t)m * split_k + tid) * a.n_head + h];
+        }
+        active = (tid < split_k && ml.y > 0.f) ? 1 : 0;
+        float wmax = lf_warp_max(active ? ml.x : -INFINITY);
+        amask = __ballot_sync(0xffffffffu, active);
+        if (lane == 0) {
+            s_wmax[wid] = wmax;
+            s_wcnt[wid] = __popc(amask);
+        }
+    }
+    __syncthreads();
+
+    if (wid < 2) {
+        float m_max = fmaxf(s_wmax[0], s_wmax[1]);
+        float w = active ? __expf(ml.x - m_max) : 0.f;
+        float wsum = lf_warp_sum(active ? (ml.y * w) : 0.f);
+        if (lane == 0) s_wsum[wid] = wsum;
+        if (active) {
+            int dst = (wid == 0 ? 0 : s_wcnt[0]) + __popc(amask & ((1u << lane) - 1u));
+            s_idx[dst] = tid;
+            s_wt[dst] = w;
+        }
+    }
+    __syncthreads();
+
+    int n_act = s_wcnt[0] + s_wcnt[1];
+    float l_tot = s_wsum[0] + s_wsum[1];
+    float o_acc = 0.f;
+    int64_t base_pidx = (int64_t)m * split_k * a.n_head + h;
+    int64_t sk_stride = (int64_t)a.n_head * 256;
+    const float* po_base = a.part_o + base_pidx * 256 + tid;
+    for (int k = 0; k < n_act; ++k) {
+        o_acc = fmaf(po_base[(int64_t)s_idx[k] * sk_stride], s_wt[k], o_acc);
+    }
+    int64_t h_off = ((int64_t)m * a.n_head + h) * 256;
+    float gv = a.gate_out[h_off + tid];
+    float out_v = ((l_tot > 0.f) ? (o_acc / l_tot) : 0.f) * lf_sigmoid(gv);
+    q4_warp_store_bf16_q8(out_v, h_off + wid * 32, ((int64_t)m * a.n_head + h) * 16 + wid * 2, a.out_bf16, a.out_q8, a.out_ds);
+}
+
 // Merge `split_k` online-softmax partials, apply `sigmoid(gate)`, and write `out_bf16` + `Q8_1_16` `(out_q8, out_ds)`.
 // `grid = [n_head, M, 1], block = [256, 1, 1]`.
 LF_KERNEL(q4_qsa_attn_reduce_gate_q8, Q4QsaArgs) {
@@ -4040,18 +4106,23 @@ LF_KERNEL(q4_router_top8_softmax, Q4MoeArgs) {
             a.expert_offsets[ne] = running;
         }
     } else if (wid == 1) {
-        // Warp 1 (in parallel with Warp 0!) compacts active expert IDs into
-        // `expert_offsets[ne + 1] = n_active`, `expert_offsets[ne + 2 + k] = exp_id` (E9-MOE-O1).
+        // Warp 1 (in parallel with Warp 0!) compacts active expert IDs in LPT descending count order
+        // (`cnt >= 4, 3, 2, 1`) into `expert_offsets[ne + 1] = n_active`, `expert_offsets[ne + 2 + k] = exp_id`,
+        // so heavy multi-token shared experts launch first in Wave #1 (R4-2).
         int n_act = 0;
-        for (int base_e = 0; base_e < ne; base_e += 32) {
-            int ex = base_e + lane;
-            int active = (ex < ne && s_counts[ex] > 0) ? 1 : 0;
-            uint32_t mask = __ballot_sync(0xffffffffu, active);
-            if (active) {
-                int pos = n_act + __popc(mask & ((1u << lane) - 1u));
-                if (pos < 128) a.expert_offsets[ne + 2 + pos] = ex;
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            for (int base_e = 0; base_e < ne; base_e += 32) {
+                int ex = base_e + lane;
+                int cnt = (ex < ne) ? s_counts[ex] : 0;
+                int active = (pass == 0) ? (cnt >= 4) : (cnt == (4 - pass));
+                uint32_t mask = __ballot_sync(0xffffffffu, active);
+                if (active) {
+                    int pos = n_act + __popc(mask & ((1u << lane) - 1u));
+                    if (pos < 128) a.expert_offsets[ne + 2 + pos] = ex;
+                }
+                n_act += __popc(mask);
             }
-            n_act += __popc(mask);
         }
         if (lane == 0) {
             a.expert_offsets[ne + 1] = (n_act < 128) ? n_act : 128;

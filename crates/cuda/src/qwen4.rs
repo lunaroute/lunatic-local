@@ -37,6 +37,8 @@ use std::sync::{Arc, Condvar, Mutex};
 pub struct TpDraftSync {
     seq: AtomicU64,
     slots: [[AtomicU32; 16]; 4],
+    post_seq: AtomicU64,
+    post_slots: [[AtomicU32; 4]; 4],
     mismatches: AtomicU64,
 }
 
@@ -45,8 +47,34 @@ impl TpDraftSync {
         Self {
             seq: AtomicU64::new(0),
             slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
+            post_seq: AtomicU64::new(0),
+            post_slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             mismatches: AtomicU64::new(0),
         }
+    }
+
+    /// R4-5: Lockstep post-verify decision mailbox (`~40 ns`) so Rank 0 and Rank 1 always enter
+    /// `run_mtp_post_and_draft` (or exit/flush) with identical `(mode, next_k, suffix_hit)`.
+    #[inline]
+    pub fn publish_post(&self, round1: u64, mode: usize, next_k: usize, suffix_hit: bool) {
+        let s = &self.post_slots[(round1 as usize) & 3];
+        s[0].store(mode as u32, Ordering::Relaxed);
+        s[1].store(next_k as u32, Ordering::Relaxed);
+        s[2].store(u32::from(suffix_hit), Ordering::Relaxed);
+        self.post_seq.store(round1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn wait_post(&self, round1: u64) -> (usize, usize, bool) {
+        while self.post_seq.load(Ordering::Acquire) < round1 {
+            std::hint::spin_loop();
+        }
+        let s = &self.post_slots[(round1 as usize) & 3];
+        (
+            s[0].load(Ordering::Relaxed) as usize,
+            s[1].load(Ordering::Relaxed) as usize,
+            s[2].load(Ordering::Relaxed) != 0,
+        )
     }
 
     #[inline]
@@ -92,12 +120,13 @@ struct Q4SuffixTable {
 }
 
 impl Q4SuffixTable {
-    const MASK: usize = 4095;
+    // 32,768 2-way buckets (65,536 4-gram slots, 768 KB host RAM) — covers 24K+ coding contexts without hash eviction.
+    const MASK: usize = 32767;
 
     fn new() -> Self {
         Self {
             buckets: vec![[(0, 0); 2]; Self::MASK + 1],
-            hist: Vec::with_capacity(16384),
+            hist: Vec::with_capacity(32768),
         }
     }
 
@@ -141,14 +170,55 @@ impl Q4SuffixTable {
         for &t in toks {
             let n = self.hist.len();
             self.hist.push(t);
-            if n >= 3 {
-                let k3 = Self::hash3(self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]);
-                self.insert(k3, n as u32);
-            }
             if n >= 4 {
                 let k4 = Self::hash4(self.hist[n - 4], self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]);
                 self.insert(k4, n as u32);
             }
+        }
+    }
+
+    /// R4-3C: O(1) exact suffix lookup ending at `[hist_tail.., cur_tok]`, returning the exact matched
+    /// prefix length (`>= min_ctx`, capped at 8) iff `out.len()` continuation tokens exist in history.
+    fn try_draft_exact(&self, cur_tok: u32, min_ctx: usize, out: &mut [u32]) -> usize {
+        let k_want = out.len();
+        let n = self.hist.len();
+        if k_want == 0 || n < 8 {
+            return 0;
+        }
+        let c0 = self.hist[n - 3];
+        let c1 = self.hist[n - 2];
+        let c2 = self.hist[n - 1];
+        let c3 = cur_tok;
+        let k4 = Self::hash4(c0, c1, c2, c3);
+        let bi4 = (k4 as usize) & Self::MASK;
+        let mut best_len = 0usize;
+        let mut best_p = 0usize;
+        for &(key, pos) in &self.buckets[bi4] {
+            let p = pos as usize;
+            if key == k4
+                && p >= min_ctx
+                && p + k_want <= n
+                && self.hist[p - 4] == c0
+                && self.hist[p - 3] == c1
+                && self.hist[p - 2] == c2
+                && self.hist[p - 1] == c3
+            {
+                let mut mlen = 4usize;
+                let max_back = 8usize.min(p).min(n + 1);
+                while mlen < max_back && self.hist[p - 1 - mlen] == self.hist[n - mlen] {
+                    mlen += 1;
+                }
+                if mlen >= min_ctx && mlen > best_len {
+                    best_len = mlen;
+                    best_p = p;
+                }
+            }
+        }
+        if best_len >= min_ctx {
+            out.copy_from_slice(&self.hist[best_p..best_p + k_want]);
+            best_len
+        } else {
+            0
         }
     }
 
@@ -977,17 +1047,18 @@ fn gguf_2d_bf16(g: &Gguf, name: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Quantize the first `max_rows` rows of `output.weight` into canonical `Q4_K` for fast lossless MTP proposals.
-fn upload_mtp_lm_head_q4k(ctx: &Context, g: &Gguf, max_rows: usize) -> Result<QscLinear> {
+/// Quantize rows `[row_start .. row_start + row_count)` of `output.weight` into canonical `Q4_K` for fast lossless MTP proposals.
+fn upload_mtp_lm_head_q4k(ctx: &Context, g: &Gguf, row_start: usize, row_count: usize) -> Result<QscLinear> {
     let t = g.tensors.iter().find(|t| t.name == "output.weight").context("missing output.weight")?;
     let k = t.dims[0] as usize;
     let total_rows = t.dims[1] as usize;
-    let rows = max_rows.min(total_rows);
+    let rows = row_count.min(total_rows.saturating_sub(row_start));
     let canon = Canonical::from_ggml(t.ty.context("unknown output.weight type")?).context("unmapped output.weight type")?;
     if k % 256 != 0 {
         // Toy checkpoints with `k < 256` use BF16 directly
         let raw_bf = gguf_2d_bf16(g, "output.weight")?;
-        return QscLinear::from_host_streams(ctx, Canonical::Bf16, &raw_bf[..rows * k * 2], &[], rows, k, None);
+        let off = row_start * k * 2;
+        return QscLinear::from_host_streams(ctx, Canonical::Bf16, &raw_bf[off..off + rows * k * 2], &[], rows, k, None);
     }
     let src_rb = (k / canon.block_elems() as usize) * canon.block_bytes() as usize;
     let src_all = g.tensor_bytes("output.weight")?;
@@ -1020,7 +1091,7 @@ fn upload_mtp_lm_head_q4k(ctx: &Context, g: &Gguf, max_rows: usize) -> Result<Qs
                 let mut mn_u = [0u8; 8];
                 let mut qbuf = [0u8; 256];
                 for rl in 0..rc {
-                    let row = r0 + rl;
+                    let row = row_start + r0 + rl;
                     dequant_row(canon, &src_all[row * src_rb..(row + 1) * src_rb], &mut fbuf);
                     let cd_row = &mut c_ch[rl * c_rb..(rl + 1) * c_rb];
                     let pr_row = &mut p_ch[rl * p_rb..(rl + 1) * p_rb];
@@ -1139,6 +1210,9 @@ struct DevMtp {
     w_hc_head_down: QscLinear,
     w_hc_head_up: QscLinear,
     w_mtp_output: QscLinear,
+    tp_sharded: bool,
+    vocab_offset: usize,
+    full_vocab: usize,
 }
 
 struct Qwen4Weights {
@@ -1344,7 +1418,38 @@ impl Qwen4Weights {
             let w_hc_ffn_down = QscLinear::upload_full(ctx, sc, &pfx("hc_ffn_down_inject.weight"), None, b_dn)?;
             let w_hc_ffn_up = QscLinear::upload_full(ctx, sc, &pfx("hc_ffn_up.weight"), None, b_dn)?;
             // Router is replicated (tiny `[n_embd, 256]`) -> identical top-8 selection on both ranks!
-            let w_router = QscLinear::upload_full(ctx, sc, &pfx("ffn_gate_inp.weight"), None, b_dn)?;
+            // R4-6 (`LUNATIC_ROUTER_FP16`, default ON): downcast F32 router weights to FP16 (10-bit mantissa > BF16 act)
+            // when all values fit safely in FP16 range, halving router DRAM traffic (`83.9 -> 41.9 MB/pass`) & saving 42 MiB VRAM.
+            let rtr_name = pfx("ffn_gate_inp.weight");
+            let want_rtr_f16 = std::env::var("LUNATIC_ROUTER_FP16").ok().as_deref() != Some("0");
+            let w_router = if want_rtr_f16
+                && sc
+                    .tensor(&rtr_name)
+                    .is_some_and(|e| e.canonical == Canonical::F32 && (e.dims[0] as usize & 7) == 0)
+            {
+                let e = sc.tensor(&rtr_name).unwrap();
+                let cols = e.dims[0] as usize;
+                let raw_f32: &[f32] = bytemuck::cast_slice(sc.codes(e));
+                if raw_f32.iter().all(|&v| v.is_finite() && v.abs() <= 60_000.0) {
+                    let f16_bits: Vec<u16> = raw_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+                    if b_dn {
+                        sc.advise_dontneed(e);
+                    }
+                    QscLinear::from_host_streams(
+                        ctx,
+                        Canonical::F16,
+                        bytemuck::cast_slice(&f16_bits),
+                        &[],
+                        e.rows as usize,
+                        cols,
+                        None,
+                    )?
+                } else {
+                    QscLinear::upload_full(ctx, sc, &rtr_name, None, b_dn)?
+                }
+            } else {
+                QscLinear::upload_full(ctx, sc, &rtr_name, None, b_dn)?
+            };
 
             let experts = QscMoeExperts::upload_split_gate_up(
                 ctx,
@@ -1431,8 +1536,14 @@ impl Qwen4Weights {
             let mut eh_norms = gguf_f32(g, &pfx("nextn.enorm.weight"))?;
             eh_norms.extend(gguf_f32(g, &pfx("nextn.hnorm.weight"))?);
             let w_eh_proj = QscLinear::upload_full(ctx, sc, &pfx("nextn.eh_proj.weight"), None, dontneed)?;
-            // MTP `blk.40` is REPLICATED (`tp_size = 1`) on both ranks -> 0 PCIe syncs during drafting!
-            let block = load_block(il, &mut gdn_idx, &mut qsa_idx, 0, 1, full_cfg, false)?;
+            // R4-5 (`LUNATIC_TP2_MTP`, default ON): shard `blk.40` QSA, MoE, and `w_mtp_output` 50/50 across both GPUs!
+            // Cuts `blk.40` draft latency ~35% and saves ~370 MiB VRAM per GPU at --ctx 524288.
+            let tp_sharded = tp_size == 2 && std::env::var("LUNATIC_TP2_MTP").ok().as_deref() != Some("0");
+            let block = if tp_sharded {
+                load_block(il, &mut gdn_idx, &mut qsa_idx, tp_rank, tp_size, local_cfg, false)?
+            } else {
+                load_block(il, &mut gdn_idx, &mut qsa_idx, 0, 1, full_cfg, false)?
+            };
             let hc_head_norm = upload_f32s(ctx, &gguf_f32(g, &pfx("nextn.hc_head_norm.weight"))?)?;
             let w_hc_head_down = QscLinear::upload_full(ctx, sc, &pfx("nextn.hc_head_down.weight"), None, dontneed)?;
             let w_hc_head_up = QscLinear::upload_full(ctx, sc, &pfx("nextn.hc_head_up.weight"), None, dontneed)?;
@@ -1441,7 +1552,21 @@ impl Qwen4Weights {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(98_304)
                 .min(vocab);
-            let w_mtp_output = upload_mtp_lm_head_q4k(ctx, g, mtp_vocab)?;
+            let (mtp_v_off, mtp_v_rows) = if tp_sharded {
+                let half = if mtp_vocab >= 64 {
+                    (mtp_vocab / 2).next_multiple_of(32).min(mtp_vocab)
+                } else {
+                    mtp_vocab / 2
+                };
+                if tp_rank == 0 {
+                    (0, half)
+                } else {
+                    (half, mtp_vocab - half)
+                }
+            } else {
+                (0, mtp_vocab)
+            };
+            let w_mtp_output = upload_mtp_lm_head_q4k(ctx, g, mtp_v_off, mtp_v_rows)?;
             Some(DevMtp {
                 enorm_hnorm: upload_f32s(ctx, &eh_norms)?,
                 w_eh_proj,
@@ -1450,6 +1575,9 @@ impl Qwen4Weights {
                 w_hc_head_down,
                 w_hc_head_up,
                 w_mtp_output,
+                tp_sharded,
+                vocab_offset: mtp_v_off,
+                full_vocab: mtp_vocab,
             })
         } else {
             None
@@ -1680,8 +1808,8 @@ impl Q4Scratch {
             d_q6kp_xabs: alloc(4 * (e / 16).max(1) * 4)?,
             d_q6kp_meta: alloc(4 * 32)?,
             d_sample_cfg: alloc(64)?,
-            d_mtp_tok: alloc(16)?,
-            d_mtp_frame: alloc(64)?,
+            d_mtp_tok: alloc(32)?,
+            d_mtp_frame: alloc(128)?,
             d_mtp_tok_emb: alloc(e * 4)?,
             d_mtp_h_in: alloc(hc_dim * 4)?,
             d_mtp_eh_bf16: alloc(hc * 2 * e * 2)?,
@@ -1719,6 +1847,7 @@ pub struct Qwen4Cuda {
     pub chunk: usize,
     pub batch_m: usize,
     pub ext_m: usize,
+    can_m4: bool,
     pub kv_q8: bool,
     pub has_mtp: bool,
     pub last_prefix_hit: usize,
@@ -1754,23 +1883,27 @@ pub struct Qwen4Cuda {
     graph_m1_sample: Option<GraphExec>,
     graph_batch: Option<GraphExec>,
     graph_batch_m2: Option<GraphExec>,
+    graph_batch_m4: Option<GraphExec>,
     graph_batch_sample: Option<GraphExec>,
     graph_batch_sample_m2: Option<GraphExec>,
+    graph_batch_sample_m4: Option<GraphExec>,
     graph_batch_ext: Option<GraphExec>,
     graph_mtp_draft: Option<GraphExec>,
     graph_mtp_draft_k: Option<(usize, GraphExec)>,
-    graph_mtp_post: [[Option<GraphExec>; 3]; 3],
+    graph_mtp_post: [[[Option<GraphExec>; 4]; 5]; 2],
     graph_mtp_kv: Option<GraphExec>,
     m1_warmed: bool,
     m1_sample_warmed: bool,
     batch_warmed: bool,
     batch_m2_warmed: bool,
+    batch_m4_warmed: bool,
     batch_sample_warmed: bool,
     batch_sample_m2_warmed: bool,
+    batch_sample_m4_warmed: bool,
     batch_ext_warmed: bool,
     mtp_draft_warmed: bool,
     mtp_draft_k_warmed: usize,
-    mtp_post_warmed: [[bool; 3]; 3],
+    mtp_post_warmed: [[[bool; 4]; 5]; 2],
     mtp_kv_warmed: bool,
     suffix: Q4SuffixTable,
     vram_baseline_free: usize,
@@ -2016,12 +2149,18 @@ impl Qwen4Cuda {
         let m_cap = batch_m.clamp(1, 4);
         let has_mtp = weights.mtp.is_some();
         let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+        let allow_m4 = has_mtp
+            && m_cap >= 3
+            && free_now > (512usize << 20)
+            && (std::env::var("LUNATIC_SUFFIX_K3").ok().as_deref() != Some("0")
+                || std::env::var("LUNATIC_ADAPTIVE_K3").ok().as_deref() != Some("0"));
         let allow_ext8 = has_mtp
             && m_cap > 1
             && std::env::var("LUNATIC_Q4_SUFFIX_EXT").ok().as_deref() == Some("1")
             && free_now > (1500usize << 20);
         let ext_m = if allow_ext8 { 8usize.max(m_cap) } else { m_cap };
-        let max_rows = eff_chunk.max(ext_m);
+        let ring_m = if allow_m4 { ext_m.max(4) } else { ext_m };
+        let max_rows = eff_chunk.max(ring_m);
         let mtp_vocab = weights.mtp.as_ref().map_or(0, |m| m.w_mtp_output.rows);
 
         let kv_q8 = match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
@@ -2033,7 +2172,7 @@ impl Qwen4Cuda {
         let n_gdn = local_cfg.n_gdn_layers() as usize;
         let n_qsa_trunk = local_cfg.n_qsa_layers() as usize;
         let n_qsa_total = n_qsa_trunk + usize::from(has_mtp);
-        let n_state_slots = if ext_m > 1 { ext_m + 1 } else { 1 };
+        let n_state_slots = if ring_m > 1 { ring_m + 1 } else { 1 };
         let nv = local_cfg.dt_rank as usize;
         let ds = local_cfg.d_state as usize;
         let conv_dim = local_cfg.conv_dim() as usize;
@@ -2054,8 +2193,13 @@ impl Qwen4Cuda {
 
         let kv_head_u32 = if kv_q8 { 68usize } else { hd / 2 };
         let d_kv_cache = DeviceBuffer::alloc(&ctx, (n_qsa_trunk.max(1) * ctx_aligned * 2 * nkv_local * kv_head_u32 * 4).max(16))?;
+        let mtp_nkv = if weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) {
+            nkv_local
+        } else {
+            nkv_full
+        };
         let d_mtp_kv_cache = if has_mtp {
-            Some(DeviceBuffer::alloc(&ctx, (ctx_aligned * 2 * nkv_full * kv_head_u32 * 4).max(16))?)
+            Some(DeviceBuffer::alloc(&ctx, (ctx_aligned * 2 * mtp_nkv * kv_head_u32 * 4).max(16))?)
         } else {
             None
         };
@@ -2101,6 +2245,7 @@ impl Qwen4Cuda {
             chunk: eff_chunk,
             batch_m: m_cap,
             ext_m,
+            can_m4: allow_m4 || m_cap >= 4,
             kv_q8,
             has_mtp,
             last_prefix_hit: 0,
@@ -2133,27 +2278,42 @@ impl Qwen4Cuda {
             graph_m1_sample: None,
             graph_batch: None,
             graph_batch_m2: None,
+            graph_batch_m4: None,
             graph_batch_sample: None,
             graph_batch_sample_m2: None,
+            graph_batch_sample_m4: None,
             graph_batch_ext: None,
             graph_mtp_draft: None,
             graph_mtp_draft_k: None,
             graph_mtp_post: [
-                [None, None, None],
-                [None, None, None],
-                [None, None, None],
+                [
+                    [None, None, None, None],
+                    [None, None, None, None],
+                    [None, None, None, None],
+                    [None, None, None, None],
+                    [None, None, None, None],
+                ],
+                [
+                    [None, None, None, None],
+                    [None, None, None, None],
+                    [None, None, None, None],
+                    [None, None, None, None],
+                    [None, None, None, None],
+                ],
             ],
             graph_mtp_kv: None,
             m1_warmed: false,
             m1_sample_warmed: false,
             batch_warmed: false,
             batch_m2_warmed: false,
+            batch_m4_warmed: false,
             batch_sample_warmed: false,
             batch_sample_m2_warmed: false,
+            batch_sample_m4_warmed: false,
             batch_ext_warmed: false,
             mtp_draft_warmed: false,
             mtp_draft_k_warmed: 0,
-            mtp_post_warmed: [[false; 3]; 3],
+            mtp_post_warmed: [[[false; 4]; 5]; 2],
             mtp_kv_warmed: false,
             suffix: Q4SuffixTable::new(),
             vram_baseline_free: free_before,
@@ -2396,7 +2556,7 @@ impl Qwen4Cuda {
         let is_q8_hc = w_down.canonical == Canonical::Q8 && w_up.canonical == Canonical::Q8;
         let is_q5k_hc = w_down.canonical == Canonical::Q5K
             && w_up.canonical == Canonical::Q5K
-            && m <= 2
+            && m <= 4
             && ((hc * e) & 255) == 0
             && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0");
         let use_fused_hc = std::env::var("LUNATIC_FUSED_HC_Q8").ok().as_deref() != Some("0")
@@ -2447,7 +2607,12 @@ impl Qwen4Cuda {
                 ..Default::default()
             };
             if is_q5k_hc {
-                let dn_k = if m == 1 { "q4_hc_down_q5k_m1" } else { "q4_hc_down_q5k_m2" };
+                let dn_k = match m {
+                    1 => "q4_hc_down_q5k_m1",
+                    2 => "q4_hc_down_q5k_m2",
+                    3 => "q4_hc_down_q5k_m3",
+                    _ => "q4_hc_down_q5k_m4",
+                };
                 unsafe {
                     self.kernels.launch(dn_k, &LaunchConfig::new([w_down.rows as u32, 1, 1], [256, 1, 1], &self.stream), &mut hd)?;
                 }
@@ -2469,7 +2634,12 @@ impl Qwen4Cuda {
                     inv_hc,
                     ..Default::default()
                 };
-                let up_k = if m == 1 { "q4_hc_up_mix_q5k_m1" } else { "q4_hc_up_mix_q5k_m2" };
+                let up_k = match m {
+                    1 => "q4_hc_up_mix_q5k_m1",
+                    2 => "q4_hc_up_mix_q5k_m2",
+                    3 => "q4_hc_up_mix_q5k_m3",
+                    _ => "q4_hc_up_mix_q5k_m4",
+                };
                 return unsafe {
                     self.kernels.launch(up_k, &LaunchConfig::new([(e as u32) / 32, 1, 1], [256, 1, 1], &self.stream), &mut hu)
                 };
@@ -2477,14 +2647,15 @@ impl Qwen4Cuda {
             let hc_fast = std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0");
             let hc_v3 = hc_fast
                 && std::env::var("LUNATIC_HC_V3").ok().as_deref() != Some("0")
-                && m <= 3
+                && m <= 4
                 && hc == 4
                 && (e & 31) == 0;
             if hc_v3 {
                 let dn_k = match m {
                     1 => "q4_hc_down_q8_m1",
                     2 => "q4_hc_down_q8_m2",
-                    _ => "q4_hc_down_q8_m3",
+                    3 => "q4_hc_down_q8_m3",
+                    _ => "q4_hc_down_q8_m4",
                 };
                 unsafe {
                     self.kernels.launch(dn_k, &LaunchConfig::new([w_down.rows as u32, 1, 1], [256, 1, 1], &self.stream), &mut hd)?;
@@ -2510,7 +2681,8 @@ impl Qwen4Cuda {
                 let up_k = match m {
                     1 => "q4_hc_up_mix_q8_u4_m1",
                     2 => "q4_hc_up_mix_q8_u4_m2",
-                    _ => "q4_hc_up_mix_q8_u4_m3",
+                    3 => "q4_hc_up_mix_q8_u4_m3",
+                    _ => "q4_hc_up_mix_q8_u4_m4",
                 };
                 return unsafe {
                     self.kernels.launch(up_k, &LaunchConfig::new([(e as u32) / 32, 1, 1], [256, 1, 1], &self.stream), &mut hu)
@@ -3041,11 +3213,12 @@ impl Qwen4Cuda {
                 let idx_h = self.full_cfg.idx_n_head as i32;
                 let idx_hd = self.full_cfg.idx_head_dim as i32;
                 let top_blk = (self.full_cfg.idx_top_k / self.full_cfg.idx_kpool) as i32;
+                let use_qsa_red_fast = std::env::var("LUNATIC_QSA_RED_FAST").ok().as_deref() != Some("0");
                 let target_sk = if m <= 8 && !kv_only {
                     std::env::var("LUNATIC_QSA_SPLIT_K")
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or_else(|| if m == 1 && nkv <= 1 { 64 } else { 32 })
+                        .unwrap_or_else(|| if (m == 1 && nkv <= 1) || (use_qsa_red_fast && m <= 4 && nkv <= 1) { 64 } else { 32 })
                 } else {
                     QSA_SPLIT_K
                 };
@@ -3142,6 +3315,11 @@ impl Qwen4Cuda {
                 let dense_tc = m > 4 && (self.tok_hist.len() + m) <= (top_blk as usize) * 4;
                 let t_qa = mark(&mut prof)?;
                 unsafe {
+                    let red_k = if use_qsa_red_fast && eff_split_k <= 64 {
+                        "q4_qsa_attn_reduce_gate_q8_fast"
+                    } else {
+                        "q4_qsa_attn_reduce_gate_q8"
+                    };
                     if dense_tc {
                         self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
                     } else if gqa_rep <= 8 {
@@ -3151,10 +3329,10 @@ impl Qwen4Cuda {
                             "q4_qsa_decode_gqa_part"
                         };
                         self.kernels.launch(qsa_k, &LaunchConfig::new([nkv as u32, eff_split_k as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
-                        self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch(red_k, &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
                     } else {
                         self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, eff_split_k as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
-                        self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch(red_k, &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
                     }
                 }
                 end_mark(&mut prof, "qsa_attn", t_qa)?;
@@ -3994,17 +4172,23 @@ impl Qwen4Cuda {
         )?;
         end_mark(&mut prof, "mtp_eh", t_eh)?;
 
+        let tp_mtp = mtp.tp_sharded && self.tp_ep.is_some();
+        let b_cfg = if mtp.tp_sharded { &self.local_cfg } else { &self.full_cfg };
+        if !kv_only && tp_mtp {
+            self.tp_ep.as_ref().unwrap().launch_begin_step(&self.kernels, &self.stream)?;
+        }
+
         self.launch_block_timed(
             self.full_cfg.n_layer() as usize,
             &mtp.block,
             1,
             self.scratch.d_mtp_hc_out.ptr(),
             frame_ptr,
-            &self.full_cfg,
+            b_cfg,
             mtp_kv.ptr(),
             0,
             kv_only,
-            false, // MTP is replicated -> zero PCIe syncs!
+            !kv_only && tp_mtp,
             false,
             0,
             prof.as_deref_mut(),
@@ -4023,19 +4207,49 @@ impl Qwen4Cuda {
             )?;
             end_mark(&mut prof, "mtp_hc_head", t_hd)?;
             let t_mo = mark(&mut prof)?;
+            let mtp_sync_idx = (2 + 2 * (self.full_cfg.n_layer() as usize) + 2) as i32;
             if mtp.w_mtp_output.is_q4kp() {
-                mtp.w_mtp_output.launch_q4kp_screened_argmax(
-                    &self.kernels,
-                    &self.stream,
-                    self.scratch.d_cur_q8.ptr(),
-                    self.scratch.d_cur_ds.ptr(),
-                    self.scratch.d_q6kp_xabs.ptr(),
-                    self.scratch.d_logits.ptr(),
-                    self.scratch.d_q6kp_meta.ptr(),
-                    0,
-                    out_argmax_ptr,
-                    0,
-                )?;
+                if tp_mtp {
+                    mtp.w_mtp_output.launch_q4kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        0,
+                    )?;
+                    self.tp_ep.as_ref().unwrap().launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        mtp_sync_idx,
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        out_argmax_ptr,
+                        1,
+                        1,
+                        mtp.vocab_offset,
+                        mtp.full_vocab,
+                        0.0,
+                        2,
+                    )?;
+                } else {
+                    mtp.w_mtp_output.launch_q4kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        0,
+                        out_argmax_ptr,
+                        0,
+                    )?;
+                }
                 end_mark(&mut prof, "mtp_output", t_mo)?;
             } else {
                 mtp.w_mtp_output.launch_prequant(
@@ -4052,21 +4266,38 @@ impl Qwen4Cuda {
                 )?;
                 end_mark(&mut prof, "mtp_output", t_mo)?;
                 let t_am = mark(&mut prof)?;
-                let mv = mtp.w_mtp_output.rows;
-                let num_parts = 64.min(mv.max(1)) as i32;
-                let mut aa = Q4ArgmaxArgs {
-                    logits: self.scratch.d_logits.ptr(),
-                    part_vals: self.scratch.d_am_vals.ptr(),
-                    part_idxs: self.scratch.d_am_idxs.ptr(),
-                    out_toks: out_argmax_ptr,
-                    m: 1,
-                    vocab: mv as i32,
-                    num_parts,
-                    _pad: 0,
-                };
-                unsafe {
-                    self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, 1, 1], [256, 1, 1], &self.stream), &mut aa)?;
-                    self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, 1, 1], [64, 1, 1], &self.stream), &mut aa)?;
+                if tp_mtp {
+                    self.tp_ep.as_ref().unwrap().launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        mtp_sync_idx,
+                        self.scratch.d_logits.ptr(),
+                        0,
+                        out_argmax_ptr,
+                        1,
+                        mtp.w_mtp_output.rows,
+                        mtp.vocab_offset,
+                        mtp.full_vocab,
+                        0.0,
+                        0,
+                    )?;
+                } else {
+                    let mv = mtp.w_mtp_output.rows;
+                    let num_parts = 64.min(mv.max(1)) as i32;
+                    let mut aa = Q4ArgmaxArgs {
+                        logits: self.scratch.d_logits.ptr(),
+                        part_vals: self.scratch.d_am_vals.ptr(),
+                        part_idxs: self.scratch.d_am_idxs.ptr(),
+                        out_toks: out_argmax_ptr,
+                        m: 1,
+                        vocab: mv as i32,
+                        num_parts,
+                        _pad: 0,
+                    };
+                    unsafe {
+                        self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, 1, 1], [256, 1, 1], &self.stream), &mut aa)?;
+                        self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, 1, 1], [64, 1, 1], &self.stream), &mut aa)?;
+                    }
                 }
                 end_mark(&mut prof, "mtp_argmax", t_am)?;
             }
@@ -4144,9 +4375,10 @@ impl Qwen4Cuda {
         Ok(())
     }
 
-    /// E13-MTP-POST: Batched `kv_only` `blk.40` refresh for `n_kv >= 2` accepted draft tokens directly off `d_res_hc[0..n_kv]`,
-    /// aliasing idle `d_qkvz` scratch so `w_eh_proj + hc_attn + w_k/v/idx_k` are read ONCE instead of `n_kv` times.
-    fn launch_mtp_kv_batch(&self, n_kv: usize, tok_ptr: u64, frame_ptr: u64) -> Result<()> {
+    /// E13-MTP-POST + R4-3A: Batched `kv_only` `blk.40` refresh for `n_kv >= 2` tokens, aliasing idle `d_qkvz`.
+    /// When `src_from_h_in == false` (normal): `h_prev[0] = d_res_hc[0]`, `h_prev[1..] = d_res_hc[1..]`.
+    /// When `src_from_h_in == true` (after suffix bypass): `h_prev[0] = d_mtp_h_in`, `h_prev[1..] = d_res_hc[0..]`.
+    fn launch_mtp_kv_batch(&self, n_kv: usize, tok_ptr: u64, frame_ptr: u64, src_from_h_in: bool) -> Result<()> {
         let mtp = self.weights.mtp.as_ref().context("MTP not loaded")?;
         let mtp_kv = self.d_mtp_kv_cache.as_ref().context("MTP KV missing")?;
         let e = self.full_cfg.n_embd as usize;
@@ -4173,13 +4405,16 @@ impl Qwen4Cuda {
             self.kernels.launch("q4_embed_broadcast_hc", &LaunchConfig::new([n_kv as u32, 1, 1], [256, 1, 1], &self.stream), &mut emb)?;
         }
 
-        // `q4_mtp_prep_q8_batch` reads `h_prev[0]` from `inject_w` (`d_res_hc[0]`) and `h_prev[mi]` from
-        // `res_hc + (mi - 1) * hc_dim` (`d_res_hc[mi]` when `res_hc = d_res_hc + hc_dim`!).
+        let (h0_ptr, hrest_ptr) = if src_from_h_in {
+            (self.scratch.d_mtp_h_in.ptr(), self.scratch.d_res_hc.ptr())
+        } else {
+            (self.scratch.d_res_hc.ptr(), self.scratch.d_res_hc.ptr() + (hc_dim * 4) as u64)
+        };
         let mut mp = Q4HcArgs {
-            res_hc: self.scratch.d_res_hc.ptr() + (hc_dim * 4) as u64,
+            res_hc: hrest_ptr,
             sub_in: p_tok_emb,
             norm_w: mtp.enorm_hnorm.ptr(),
-            inject_w: self.scratch.d_res_hc.ptr(),
+            inject_w: h0_ptr,
             out_bf16: p_eh_bf16,
             out_q8: p_eh_q8,
             out_ds: p_eh_ds,
@@ -4206,13 +4441,14 @@ impl Qwen4Cuda {
             0,
         )?;
 
+        let b_cfg = if mtp.tp_sharded { &self.local_cfg } else { &self.full_cfg };
         self.launch_block(
             self.full_cfg.n_layer() as usize,
             &mtp.block,
             n_kv,
             p_hc_out,
             frame_ptr,
-            &self.full_cfg,
+            b_cfg,
             mtp_kv.ptr(),
             0,
             true,
@@ -4220,34 +4456,45 @@ impl Qwen4Cuda {
         )
     }
 
-    /// E13-MTP-POST: Unified post-verify `blk.40` KV refresh (`kv_toks = block[1..n_kept]`, batched when `n_kv == 2`)
-    /// + `copy_res_slot_to_mtp_h(n_kv)` + `k_draft` draft steps in ONE captured CUDA Graph (`graph_mtp_post[n_kv]`)!
+    /// E13-MTP-POST + R4-3A: Unified post-verify `blk.40` KV refresh + `copy_res_slot_to_mtp_h` + `k_draft` draft steps
+    /// in ONE captured CUDA Graph (`graph_mtp_post[src_from_h_in][n_kv][k_draft]`).
+    /// When `k_draft == 0` (suffix bypass), skips all `blk.40` draft passes and skips host synchronize completely!
     fn run_mtp_post_and_draft(
         &mut self,
         kv_toks: &[u32],
         bonus: u32,
-        pos_prev: usize,
+        kv_pos0: usize,
+        pos_next: usize,
+        final_res_slot: usize,
+        src_from_h_in: bool,
         k_draft: usize,
         out: &mut [u32],
     ) -> Result<()> {
         let n_kv = kv_toks.len();
-        ensure!(n_kv <= 2 && k_draft >= 1 && k_draft <= 2, "invalid post_and_draft n_kv={n_kv} k_draft={k_draft}");
+        ensure!(
+            n_kv <= 4 && k_draft <= 3 && (!src_from_h_in || n_kv >= 1),
+            "invalid post_and_draft n_kv={n_kv} k_draft={k_draft} src_from_h_in={src_from_h_in}"
+        );
         self.ctx.bind()?;
 
-        let mut toks_i32 = [0i32; 4];
+        if n_kv == 0 && k_draft == 0 {
+            return self.copy_res_slot_to_mtp_h(final_res_slot);
+        }
+
+        let mut toks_i32 = [0i32; 8];
         for (i, &t) in kv_toks.iter().enumerate() {
             toks_i32[i] = t as i32;
         }
         toks_i32[n_kv] = bonus as i32;
-        self.scratch.d_mtp_tok.write_async(0, bytemuck::cast_slice(&toks_i32[..n_kv + 1]), &self.stream)?;
+        let n_tok_write = n_kv + usize::from(k_draft > 0);
+        self.scratch.d_mtp_tok.write_async(0, bytemuck::cast_slice(&toks_i32[..n_tok_write]), &self.stream)?;
 
-        let mut frames = [0u32; 16];
+        let mut frames = [0u32; 32];
         let frame_base = usize::from(n_kv > 0);
         if n_kv > 0 {
-            frames[0] = (pos_prev + 1) as u32;
+            frames[0] = kv_pos0 as u32;
             frames[2] = 1;
         }
-        let pos_next = pos_prev + 1 + n_kv;
         for d in 0..k_draft {
             let fi = frame_base + d;
             frames[fi * 4] = (pos_next + d) as u32;
@@ -4255,9 +4502,12 @@ impl Qwen4Cuda {
         }
         self.scratch.d_mtp_frame.write_async(0, bytemuck::cast_slice(&frames[..(frame_base + k_draft) * 4]), &self.stream)?;
 
+        let src_i = usize::from(src_from_h_in);
         let launch_post = |this: &Self| -> Result<()> {
             if n_kv == 1 {
-                this.copy_res_slot_to_mtp_h(0)?;
+                if !src_from_h_in {
+                    this.copy_res_slot_to_mtp_h(0)?;
+                }
                 this.launch_mtp_body_at(
                     this.scratch.d_mtp_tok.ptr(),
                     this.scratch.d_mtp_frame.ptr(),
@@ -4269,9 +4519,10 @@ impl Qwen4Cuda {
                     n_kv,
                     this.scratch.d_mtp_tok.ptr(),
                     this.scratch.d_mtp_frame.ptr(),
+                    src_from_h_in,
                 )?;
             }
-            this.copy_res_slot_to_mtp_h(n_kv)?;
+            this.copy_res_slot_to_mtp_h(final_res_slot)?;
             for d in 0..k_draft {
                 if d > 0 {
                     this.copy_mtp_out_to_mtp_h()?;
@@ -4290,7 +4541,7 @@ impl Qwen4Cuda {
 
         let prof_mtp = env_flag("LUNATIC_MTP_PROFILE") && self.tp_ep.as_ref().map_or(true, |e| e.rank == 0);
         let prof_pos = std::env::var("LUNATIC_STAGE_PROFILE_POS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(60);
-        let prof_sub = prof_mtp && pos_prev >= prof_pos && pos_prev <= prof_pos + 2;
+        let prof_sub = prof_mtp && kv_pos0 >= prof_pos && kv_pos0 <= prof_pos + 2 && k_draft > 0;
         let use_graph = !env_flag("QWEN4_NO_GRAPH") && !prof_sub;
         let ev_m0 = if prof_mtp { let ev = Event::new_timed(&self.ctx)?; ev.record(&self.stream)?; Some(ev) } else { None };
         if prof_sub {
@@ -4298,18 +4549,20 @@ impl Qwen4Cuda {
             let ev_tot0 = Event::new_timed(&self.ctx)?;
             ev_tot0.record(&self.stream)?;
             if n_kv == 1 {
-                self.copy_res_slot_to_mtp_h(0)?;
+                if !src_from_h_in {
+                    self.copy_res_slot_to_mtp_h(0)?;
+                }
                 let e0 = Event::new_timed(&self.ctx)?; e0.record(&self.stream)?;
                 self.launch_mtp_body_at(self.scratch.d_mtp_tok.ptr(), self.scratch.d_mtp_frame.ptr(), self.scratch.d_mtp_argmax.ptr(), true)?;
                 let e1 = Event::new_timed(&self.ctx)?; e1.record(&self.stream)?;
                 prof.push(("mtp_kv1", e0, e1));
             } else if n_kv >= 2 {
                 let e0 = Event::new_timed(&self.ctx)?; e0.record(&self.stream)?;
-                self.launch_mtp_kv_batch(n_kv, self.scratch.d_mtp_tok.ptr(), self.scratch.d_mtp_frame.ptr())?;
+                self.launch_mtp_kv_batch(n_kv, self.scratch.d_mtp_tok.ptr(), self.scratch.d_mtp_frame.ptr(), src_from_h_in)?;
                 let e1 = Event::new_timed(&self.ctx)?; e1.record(&self.stream)?;
                 prof.push(("mtp_kv_batch", e0, e1));
             }
-            self.copy_res_slot_to_mtp_h(n_kv)?;
+            self.copy_res_slot_to_mtp_h(final_res_slot)?;
             for d in 0..k_draft {
                 if d > 0 {
                     self.copy_mtp_out_to_mtp_h()?;
@@ -4334,37 +4587,39 @@ impl Qwen4Cuda {
                 ent.0 += 1;
                 ent.1 += ms;
             }
-            eprintln!("[MTP_PROFILE pos={pos_prev} n_kv={n_kv} k={k_draft}] ungraphed_total={tot_ms:.3}ms (d=0 sub-stages):");
+            eprintln!("[MTP_PROFILE pos={kv_pos0} n_kv={n_kv} k={k_draft} src_h={src_i}] ungraphed_total={tot_ms:.3}ms (d=0 sub-stages):");
             for (lbl, (cnt, ms)) in &sums {
                 eprintln!("  {lbl:14}: {ms:7.3}ms (n={cnt:2}, avg={:6.1}us)", ms * 1000.0 / (*cnt as f64));
             }
         } else if use_graph {
-            if let Some(exec) = self.graph_mtp_post[n_kv][k_draft].as_ref() {
+            if let Some(exec) = self.graph_mtp_post[src_i][n_kv][k_draft].as_ref() {
                 exec.launch(&self.stream)?;
-            } else if !self.mtp_post_warmed[n_kv][k_draft] {
+            } else if !self.mtp_post_warmed[src_i][n_kv][k_draft] {
                 launch_post(self)?;
-                self.mtp_post_warmed[n_kv][k_draft] = true;
+                self.mtp_post_warmed[src_i][n_kv][k_draft] = true;
             } else if let Some(exec) = try_capture_graph(&self.stream, || launch_post(self))? {
-                self.graph_mtp_post[n_kv][k_draft] = Some(exec);
+                self.graph_mtp_post[src_i][n_kv][k_draft] = Some(exec);
             }
         } else {
             launch_post(self)?;
         }
         if let Some(ev0) = ev_m0 {
-            if !prof_sub && pos_prev >= prof_pos + 3 && pos_prev <= prof_pos + 24 {
+            if !prof_sub && kv_pos0 >= prof_pos + 3 && kv_pos0 <= prof_pos + 24 {
                 let ev1 = Event::new_timed(&self.ctx)?;
                 ev1.record(&self.stream)?;
                 self.stream.synchronize()?;
                 let ms = ev1.elapsed_ms(&ev0)?;
-                eprintln!("[MTP_GRAPH pos={pos_prev} n_kv={n_kv} k={k_draft}] {ms:.3}ms");
+                eprintln!("[MTP_GRAPH pos={kv_pos0} n_kv={n_kv} k={k_draft} src_h={src_i}] {ms:.3}ms");
             }
         }
 
-        self.stream.synchronize()?;
-        let mut ids_i32 = [0i32; 4];
-        self.scratch.d_mtp_argmax.read(0, bytemuck::cast_slice_mut(&mut ids_i32[..k_draft]))?;
-        for d in 0..k_draft {
-            out[d] = ids_i32[d] as u32;
+        if k_draft > 0 {
+            self.stream.synchronize()?;
+            let mut ids_i32 = [0i32; 4];
+            self.scratch.d_mtp_argmax.read(0, bytemuck::cast_slice_mut(&mut ids_i32[..k_draft]))?;
+            for d in 0..k_draft {
+                out[d] = ids_i32[d] as u32;
+            }
         }
         Ok(())
     }
@@ -4516,7 +4771,9 @@ impl Qwen4Cuda {
             self.stage_trunk_inputs(slice, pos, false)?;
             self.launch_trunk_body_sampled(take, is_last)?;
             if with_mtp && self.has_mtp {
-                let skip_r1 = self.tp_ep.as_ref().is_some_and(|e| e.rank == 1)
+                let tp_mtp = self.weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) && self.tp_ep.is_some();
+                let skip_r1 = !tp_mtp
+                    && self.tp_ep.as_ref().is_some_and(|e| e.rank == 1)
                     && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0");
                 if !skip_r1 {
                     let batch_mtp = std::env::var("LUNATIC_BATCH_MTP_PREFILL").ok().as_deref() != Some("0");
@@ -4553,18 +4810,26 @@ impl Qwen4Cuda {
         Ok(last_tok)
     }
 
-    /// R2-6: Unbiased sequential Bernoulli acceptance EMA choosing `k_draft in {1, 2}` with hysteresis.
-    /// Accounts for chained-MTP decay (`p2 < p1`, empirical crossover `p1* ~ 0.72` on dual RTX 3090
-    /// at `T1 = 6.43 ms`, `T2 = 7.88 ms`) with an 8-trial window (`alpha = 0.125`) to avoid jitter.
+    /// R2-6 + R4-3B: Unbiased sequential Bernoulli acceptance EMA choosing `k_draft in {1, 2}` (or `{1, 2, 3}` when `allow_k3`).
     #[inline]
-    fn update_adaptive_k(ema: &mut f32, cur_k: usize, n_acc: usize) -> usize {
+    fn update_adaptive_k(ema: &mut f32, cur_k: usize, n_acc: usize, allow_k3: bool) -> usize {
         let d0 = if n_acc >= 1 { 1.0f32 } else { 0.0f32 };
         *ema = 0.875 * *ema + 0.125 * d0;
         if cur_k >= 2 && n_acc >= 1 {
             let d1 = if n_acc >= 2 { 1.0f32 } else { 0.0f32 };
             *ema = 0.875 * *ema + 0.125 * d1;
         }
-        if cur_k == 1 {
+        if cur_k >= 3 && n_acc >= 2 {
+            let d2 = if n_acc >= 3 { 1.0f32 } else { 0.0f32 };
+            *ema = 0.875 * *ema + 0.125 * d2;
+        }
+        if allow_k3 {
+            match cur_k {
+                1 => if *ema >= 0.84 { 2 } else { 1 },
+                2 => if *ema >= 0.88 { 3 } else if *ema <= 0.74 { 1 } else { 2 },
+                _ => if *ema <= 0.80 { 2 } else { 3 },
+            }
+        } else if cur_k <= 1 {
             if *ema >= 0.84 { 2 } else { 1 }
         } else if *ema <= 0.74 {
             1
@@ -4573,13 +4838,13 @@ impl Qwen4Cuda {
         }
     }
 
-    /// Batched `M`-token lossless stochastic rejection verify (`m == self.batch_m` or `m == 2`, `<= 4`) (E6 + R2-6).
+    /// Batched `M`-token lossless stochastic rejection verify (`m == self.batch_m`, `2`, or `4` when `can_m4`) (E6 + R2-6 + R4-3B).
     /// Returns `(n_acc, out_toks[0..=n_acc])`. Caller MUST call `commit_state(n_acc + 1)` afterward!
     pub fn step_batch_sampled(&mut self, tokens: &[u32], pos0: usize, cfg: &CudaSampleCfg, rng_seed: u64) -> Result<(usize, Vec<u32>)> {
         let m = tokens.len();
         ensure!(
-            (m == self.batch_m || (m == 2 && self.batch_m >= 2)) && m <= 4,
-            "step_batch_sampled expected m={} or 2 (<=4), got {}",
+            (m == self.batch_m || (m == 2 && self.batch_m >= 2) || (m == 4 && self.can_m4)) && m <= 4,
+            "step_batch_sampled expected m={}, 2, or 4 (<=4), got {}",
             self.batch_m,
             m
         );
@@ -4598,6 +4863,15 @@ impl Qwen4Cuda {
                     self.batch_sample_warmed = true;
                 } else {
                     self.graph_batch_sample = try_capture_graph(&self.stream, || self.launch_trunk_body_sample_verify(m))?;
+                }
+            } else if m == 4 {
+                if let Some(exec) = self.graph_batch_sample_m4.as_ref() {
+                    exec.launch(&self.stream)?;
+                } else if !self.batch_sample_m4_warmed {
+                    self.launch_trunk_body_sample_verify(m)?;
+                    self.batch_sample_m4_warmed = true;
+                } else {
+                    self.graph_batch_sample_m4 = try_capture_graph(&self.stream, || self.launch_trunk_body_sample_verify(m))?;
                 }
             } else if let Some(exec) = self.graph_batch_sample_m2.as_ref() {
                 exec.launch(&self.stream)?;
@@ -4657,29 +4931,52 @@ impl Qwen4Cuda {
         let mut stopped = false;
         let mut round_seq = 0u64;
 
-        let skip_r1 = draft_sync.is_some_and(|(_, is_r0)| !is_r0)
+        let tp_mtp = self.weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) && self.tp_ep.is_some();
+        let skip_r1 = !tp_mtp
+            && draft_sync.is_some_and(|(_, is_r0)| !is_r0)
             && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0");
         let use_post_graph = std::env::var("LUNATIC_MTP_POST_GRAPH").ok().as_deref() != Some("0")
             && k_max <= 2;
         let adaptive_k = k_max == 2
             && std::env::var("LUNATIC_ADAPTIVE_DRAFT").ok().as_deref() != Some("0");
+        let suffix_bypass_n: usize = match std::env::var("LUNATIC_SUFFIX_BYPASS").ok().as_deref() {
+            Some("0") => 0,
+            Some("4") => 4,
+            Some("5") => 5,
+            Some("7") => 7,
+            _ => 6,
+        };
+        let suffix_k3 = self.can_m4
+            && suffix_bypass_n >= 4
+            && std::env::var("LUNATIC_SUFFIX_K3").ok().as_deref() != Some("0");
+        let adaptive_k3 = self.can_m4
+            && adaptive_k
+            && std::env::var("LUNATIC_ADAPTIVE_K3").ok().as_deref() == Some("1");
         let mut ema_acc = 0.55f32;
         let mut cur_k = if adaptive_k { 1usize } else { k_max };
         let mut pending_drafts = [0u32; 4];
+        let mut pending_k = cur_k;
         let mut have_pending = false;
+        let mut mtp_kv_has_block0 = true;
+        let mut last_was_suffix = false;
+        let mut suffix_cooldown = 0usize;
 
         while emitted < max_new && pos + m_max <= self.ctx_cap {
             let td = std::time::Instant::now();
             let mut block = [0u32; 16];
             block[0] = next_tok;
-            if have_pending {
-                block[1..1 + cur_k].copy_from_slice(&pending_drafts[..cur_k]);
+            let use_k = if have_pending {
+                block[1..1 + pending_k].copy_from_slice(&pending_drafts[..pending_k]);
                 have_pending = false;
-            } else if !skip_r1 {
-                self.run_mtp_draft_chain(next_tok, pos, cur_k, &mut block[1..1 + cur_k])?;
-            }
-            let mut verify_m = 1 + cur_k;
-            let mut n_verify_drafts = cur_k;
+                pending_k
+            } else {
+                if !skip_r1 {
+                    self.run_mtp_draft_chain(next_tok, pos, cur_k, &mut block[1..1 + cur_k])?;
+                }
+                cur_k
+            };
+            let mut verify_m = 1 + use_k;
+            let mut n_verify_drafts = use_k;
             if let Some((sync, is_rank0)) = draft_sync {
                 round_seq += 1;
                 if is_rank0 {
@@ -4734,27 +5031,108 @@ impl Qwen4Cuda {
                 }
             }
 
-            if adaptive_k {
-                cur_k = Self::update_adaptive_k(&mut ema_acc, n_verify_drafts, n_acc);
+            if last_was_suffix && n_acc == 0 {
+                suffix_cooldown = 2;
+            } else {
+                suffix_cooldown = suffix_cooldown.saturating_sub(1);
+            }
+            if adaptive_k && !(last_was_suffix && n_acc == 0) {
+                cur_k = Self::update_adaptive_k(&mut ema_acc, n_verify_drafts.min(if adaptive_k3 { 3 } else { 2 }), n_acc, adaptive_k3);
             }
 
             let will_continue = !stopped && emitted < max_new && pos + m_max <= self.ctx_cap;
-            if will_continue && use_post_graph && n_kept <= 3 {
+            let can_post = will_continue && use_post_graph && n_kept <= 4;
+            let choose_next = |suffix: &Q4SuffixTable, drafts: &mut [u32; 4]| -> (bool, usize) {
+                let can_try_k3 = suffix_k3 && pos + 4 <= self.ctx_cap && max_new.saturating_sub(emitted) >= 3;
+                let on_streak = last_was_suffix && n_acc >= 2;
+                if suffix_bypass_n >= 4 && suffix_cooldown == 0 {
+                    let mlen3 = if can_try_k3 {
+                        suffix.try_draft_exact(bonus, suffix_bypass_n, &mut drafts[..3])
+                    } else {
+                        0
+                    };
+                    if mlen3 >= 7 || (mlen3 >= suffix_bypass_n && on_streak) {
+                        (true, 3usize)
+                    } else if mlen3 >= suffix_bypass_n {
+                        (true, cur_k.min(2))
+                    } else if suffix.try_draft_exact(bonus, suffix_bypass_n, &mut drafts[..cur_k.min(2)]) >= suffix_bypass_n {
+                        (true, cur_k.min(2))
+                    } else {
+                        let ek = if cur_k == 3 && (pos + 4 > self.ctx_cap || max_new.saturating_sub(emitted) < 3) { 2 } else { cur_k };
+                        (false, ek)
+                    }
+                } else {
+                    let ek = if cur_k == 3 && (pos + 4 > self.ctx_cap || max_new.saturating_sub(emitted) < 3) { 2 } else { cur_k };
+                    (false, ek)
+                }
+            };
+            let (post_mode, next_k, suffix_hit) = if tp_mtp {
+                if let Some((sync, is_rank0)) = draft_sync {
+                    if is_rank0 {
+                        if can_post {
+                            let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
+                            sync.publish_post(round_seq, 1, nk, sh);
+                            (1usize, nk, sh)
+                        } else {
+                            sync.publish_post(round_seq, 0, 0, false);
+                            (0usize, 0usize, false)
+                        }
+                    } else {
+                        sync.wait_post(round_seq)
+                    }
+                } else if can_post {
+                    let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
+                    (1, nk, sh)
+                } else {
+                    (0, 0, false)
+                }
+            } else if can_post {
+                if !skip_r1 {
+                    let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
+                    (1, nk, sh)
+                } else {
+                    (1, cur_k, false)
+                }
+            } else {
+                (0, 0, false)
+            };
+            if post_mode == 1 {
                 if !skip_r1 {
                     let tdp = std::time::Instant::now();
-                    self.run_mtp_post_and_draft(&block[1..n_kept], bonus, pos_prev, cur_k, &mut pending_drafts[..cur_k])?;
+                    let src_from_h_in = !mtp_kv_has_block0;
+                    let kv_slice = if src_from_h_in { &block[0..n_kept] } else { &block[1..n_kept] };
+                    let kv_pos0 = if src_from_h_in { pos_prev } else { pos_prev + 1 };
+                    let k_run = if suffix_hit { 0 } else { next_k };
+                    self.run_mtp_post_and_draft(
+                        kv_slice,
+                        bonus,
+                        kv_pos0,
+                        pos,
+                        n_kept - 1,
+                        src_from_h_in,
+                        k_run,
+                        &mut pending_drafts[..next_k],
+                    )?;
+                    pending_k = next_k;
+                    mtp_kv_has_block0 = !suffix_hit;
+                    last_was_suffix = suffix_hit;
                     stats.draft_secs += tdp.elapsed().as_secs_f64();
                 }
                 have_pending = true;
             } else {
                 if !skip_r1 {
-                    for j in 1..n_kept {
-                        self.copy_res_slot_to_mtp_h(j - 1)?;
+                    let start_j = if mtp_kv_has_block0 { 1 } else { 0 };
+                    for j in start_j..n_kept {
+                        if j > 0 {
+                            self.copy_res_slot_to_mtp_h(j - 1)?;
+                        }
                         self.run_mtp_step(block[j], pos_prev + j, true)?;
                     }
                     self.copy_res_slot_to_mtp_h(n_kept - 1)?;
+                    mtp_kv_has_block0 = true;
+                    last_was_suffix = false;
                 }
-                if stopped || emitted >= max_new {
+                if stopped || emitted >= max_new || (tp_mtp && !will_continue) {
                     break;
                 }
             }
@@ -4913,8 +5291,8 @@ impl Qwen4Cuda {
     pub fn step_batch(&mut self, tokens: &[u32], pos0: usize) -> Result<Vec<u32>> {
         let m = tokens.len();
         ensure!(
-            m == self.batch_m || m == self.ext_m || (m == 2 && self.batch_m >= 2),
-            "step_batch expected {}, 2, or {} tokens, got {}",
+            m == self.batch_m || m == self.ext_m || (m == 2 && self.batch_m >= 2) || (m == 4 && self.can_m4),
+            "step_batch expected {}, 2, 4, or {} tokens, got {}",
             self.batch_m,
             self.ext_m,
             m
@@ -4953,6 +5331,15 @@ impl Qwen4Cuda {
                 } else {
                     self.graph_batch_m2 = try_capture_graph(&self.stream, || self.launch_trunk_body(m, m))?;
                 }
+            } else if m == 4 {
+                if let Some(exec) = self.graph_batch_m4.as_ref() {
+                    exec.launch(&self.stream)?;
+                } else if !self.batch_m4_warmed {
+                    self.launch_trunk_body(m, m)?;
+                    self.batch_m4_warmed = true;
+                } else {
+                    self.graph_batch_m4 = try_capture_graph(&self.stream, || self.launch_trunk_body(m, m))?;
+                }
             } else if let Some(exec) = self.graph_batch_ext.as_ref() {
                 exec.launch(&self.stream)?;
             } else if !self.batch_ext_warmed {
@@ -4972,7 +5359,8 @@ impl Qwen4Cuda {
     }
 
     pub fn commit_state(&mut self, n_kept: usize) -> Result<()> {
-        ensure!(n_kept > 0 && n_kept <= self.ext_m, "invalid commit n_kept={n_kept}");
+        let max_commit = self.ext_m.max(if self.can_m4 { 4 } else { 1 });
+        ensure!(n_kept > 0 && n_kept <= max_commit, "invalid commit n_kept={n_kept}");
         self.live_slot = (self.live_slot + n_kept) % self.n_state_slots;
         Ok(())
     }
@@ -5078,13 +5466,14 @@ impl Qwen4Cuda {
                 0,
             )?;
 
+            let b_cfg = if mtp.tp_sharded { &self.local_cfg } else { &self.full_cfg };
             self.launch_block(
                 self.full_cfg.n_layer() as usize,
                 &mtp.block,
                 sub,
                 p_hc_out,
                 self.scratch.d_mtp_frame.ptr(),
-                &self.full_cfg,
+                b_cfg,
                 mtp_kv.ptr(),
                 0,
                 true,
@@ -5165,7 +5554,9 @@ impl Qwen4Cuda {
                 self.launch_trunk_body(take, usize::from(is_last))?;
             }
             if with_mtp && self.has_mtp {
-                let skip_r1 = self.tp_ep.as_ref().is_some_and(|e| e.rank == 1)
+                let tp_mtp = self.weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) && self.tp_ep.is_some();
+                let skip_r1 = !tp_mtp
+                    && self.tp_ep.as_ref().is_some_and(|e| e.rank == 1)
                     && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0");
                 if !skip_r1 {
                     let batch_mtp = std::env::var("LUNATIC_BATCH_MTP_PREFILL").ok().as_deref() != Some("0");
@@ -5318,40 +5709,63 @@ impl Qwen4Cuda {
         let mut stopped = false;
         let mut round_seq = 0u64;
 
-        let skip_r1 = draft_sync.is_some_and(|(_, is_r0)| !is_r0)
+        let tp_mtp = self.weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) && self.tp_ep.is_some();
+        let skip_r1 = !tp_mtp
+            && draft_sync.is_some_and(|(_, is_r0)| !is_r0)
             && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0");
         let use_post_graph = std::env::var("LUNATIC_MTP_POST_GRAPH").ok().as_deref() != Some("0")
             && k_max <= 2;
         let adaptive_k = k_max == 2
             && std::env::var("LUNATIC_ADAPTIVE_DRAFT").ok().as_deref() != Some("0");
+        let suffix_bypass_n: usize = match std::env::var("LUNATIC_SUFFIX_BYPASS").ok().as_deref() {
+            Some("0") => 0,
+            Some("4") => 4,
+            Some("5") => 5,
+            Some("7") => 7,
+            _ => 6,
+        };
+        let suffix_k3 = self.can_m4
+            && suffix_bypass_n >= 4
+            && std::env::var("LUNATIC_SUFFIX_K3").ok().as_deref() != Some("0");
+        let adaptive_k3 = self.can_m4
+            && adaptive_k
+            && std::env::var("LUNATIC_ADAPTIVE_K3").ok().as_deref() == Some("1");
         let mut ema_acc = 0.55f32;
         let mut cur_k = if adaptive_k { 1usize } else { k_max };
         let mut pending_drafts = [0u32; 4];
+        let mut pending_k = cur_k;
         let mut have_pending = false;
+        let mut mtp_kv_has_block0 = true;
+        let mut last_was_suffix = false;
+        let mut suffix_cooldown = 0usize;
 
         while emitted < max_new && pos + m_max <= self.ctx_cap {
-            // 1. Draft `cur_k` tokens on Rank 0 (round 0 uses `run_mtp_draft_chain`; steady-state rounds
+            // 1. Draft tokens on Rank 0 (round 0 uses `run_mtp_draft_chain`; steady-state rounds
             //    already drafted inside `run_mtp_post_and_draft` right after the previous verify!).
             let td = std::time::Instant::now();
             let mut block = [0u32; 16];
             block[0] = next_tok;
-            if have_pending {
-                block[1..1 + cur_k].copy_from_slice(&pending_drafts[..cur_k]);
+            let use_k = if have_pending {
+                block[1..1 + pending_k].copy_from_slice(&pending_drafts[..pending_k]);
                 have_pending = false;
-            } else if !skip_r1 {
-                self.run_mtp_draft_chain(next_tok, pos, cur_k, &mut block[1..1 + cur_k])?;
-            }
+                pending_k
+            } else {
+                if !skip_r1 {
+                    self.run_mtp_draft_chain(next_tok, pos, cur_k, &mut block[1..1 + cur_k])?;
+                }
+                cur_k
+            };
 
             // 1b. E7-SUFFIX (opt-in): Try O(1) 4-gram/3-gram extension past `blk.40` drafts up to `ext_m` (`8`)
             let is_leader = draft_sync.map_or(true, |(_, is_r0)| is_r0);
-            let mut verify_m = 1 + cur_k;
-            let mut n_verify_drafts = cur_k;
+            let mut verify_m = 1 + use_k;
+            let mut n_verify_drafts = use_k;
             if is_leader && self.ext_m > m_max && pos + self.ext_m <= self.ctx_cap {
                 let rem_budget = max_new.saturating_sub(emitted);
                 if rem_budget >= m_max + 2 {
                     let max_ext = self.ext_m.min(rem_budget + 1);
-                    let ext_len = self.suffix.try_extend(&mut block, 1 + cur_k, max_ext);
-                    if ext_len >= 1 + cur_k + 2 {
+                    let ext_len = self.suffix.try_extend(&mut block, 1 + use_k, max_ext);
+                    if ext_len >= 1 + use_k + 2 {
                         verify_m = self.ext_m;
                         n_verify_drafts = ext_len - 1;
                     }
@@ -5418,28 +5832,109 @@ impl Qwen4Cuda {
                 }
             }
 
-            if adaptive_k {
-                cur_k = Self::update_adaptive_k(&mut ema_acc, n_verify_drafts.min(2), n_acc);
+            if last_was_suffix && n_acc == 0 {
+                suffix_cooldown = 2;
+            } else {
+                suffix_cooldown = suffix_cooldown.saturating_sub(1);
+            }
+            if adaptive_k && !(last_was_suffix && n_acc == 0) {
+                cur_k = Self::update_adaptive_k(&mut ema_acc, n_verify_drafts.min(if adaptive_k3 { 3 } else { 2 }), n_acc, adaptive_k3);
             }
 
-            // 6. Unified post-verify `blk.40` KV refresh (batched `m=2` when `n_kept == 3`) + next-round draft!
+            // 6. Unified post-verify `blk.40` KV refresh (batched when `n_kv >= 2`) + next-round draft (or R4-3 5-gram suffix bypass / k=3 burst, R4-5 TP=2 lockstep)!
             let will_continue = !stopped && emitted < max_new && pos + m_max <= self.ctx_cap;
-            if will_continue && use_post_graph && n_kept <= 3 {
+            let can_post = will_continue && use_post_graph && n_kept <= 4;
+            let choose_next = |suffix: &Q4SuffixTable, drafts: &mut [u32; 4]| -> (bool, usize) {
+                let can_try_k3 = suffix_k3 && pos + 4 <= self.ctx_cap && max_new.saturating_sub(emitted) >= 3;
+                let on_streak = last_was_suffix && n_acc >= 2;
+                if suffix_bypass_n >= 4 && suffix_cooldown == 0 {
+                    let mlen3 = if can_try_k3 {
+                        suffix.try_draft_exact(bonus, suffix_bypass_n, &mut drafts[..3])
+                    } else {
+                        0
+                    };
+                    if mlen3 >= 7 || (mlen3 >= suffix_bypass_n && on_streak) {
+                        (true, 3usize)
+                    } else if mlen3 >= suffix_bypass_n {
+                        (true, cur_k.min(2))
+                    } else if suffix.try_draft_exact(bonus, suffix_bypass_n, &mut drafts[..cur_k.min(2)]) >= suffix_bypass_n {
+                        (true, cur_k.min(2))
+                    } else {
+                        let ek = if cur_k == 3 && (pos + 4 > self.ctx_cap || max_new.saturating_sub(emitted) < 3) { 2 } else { cur_k };
+                        (false, ek)
+                    }
+                } else {
+                    let ek = if cur_k == 3 && (pos + 4 > self.ctx_cap || max_new.saturating_sub(emitted) < 3) { 2 } else { cur_k };
+                    (false, ek)
+                }
+            };
+            let (post_mode, next_k, suffix_hit) = if tp_mtp {
+                if let Some((sync, is_rank0)) = draft_sync {
+                    if is_rank0 {
+                        if can_post {
+                            let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
+                            sync.publish_post(round_seq, 1, nk, sh);
+                            (1usize, nk, sh)
+                        } else {
+                            sync.publish_post(round_seq, 0, 0, false);
+                            (0usize, 0usize, false)
+                        }
+                    } else {
+                        sync.wait_post(round_seq)
+                    }
+                } else if can_post {
+                    let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
+                    (1, nk, sh)
+                } else {
+                    (0, 0, false)
+                }
+            } else if can_post {
+                if !skip_r1 {
+                    let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
+                    (1, nk, sh)
+                } else {
+                    (1, cur_k, false)
+                }
+            } else {
+                (0, 0, false)
+            };
+            if post_mode == 1 {
                 if !skip_r1 {
                     let tdp = std::time::Instant::now();
-                    self.run_mtp_post_and_draft(&block[1..n_kept], bonus, pos_prev, cur_k, &mut pending_drafts[..cur_k])?;
+                    let src_from_h_in = !mtp_kv_has_block0;
+                    let kv_slice = if src_from_h_in { &block[0..n_kept] } else { &block[1..n_kept] };
+                    let kv_pos0 = if src_from_h_in { pos_prev } else { pos_prev + 1 };
+                    let k_run = if suffix_hit { 0 } else { next_k };
+                    self.run_mtp_post_and_draft(
+                        kv_slice,
+                        bonus,
+                        kv_pos0,
+                        pos,
+                        n_kept - 1,
+                        src_from_h_in,
+                        k_run,
+                        &mut pending_drafts[..next_k],
+                    )?;
+                    pending_k = next_k;
+                    mtp_kv_has_block0 = !suffix_hit;
+                    last_was_suffix = suffix_hit;
                     stats.draft_secs += tdp.elapsed().as_secs_f64();
                 }
                 have_pending = true;
             } else {
                 if !skip_r1 {
-                    for j in 1..n_kept {
-                        self.copy_res_slot_to_mtp_h(j - 1)?;
+                    let start_j = if mtp_kv_has_block0 { 1 } else { 0 };
+                    for j in start_j..n_kept {
+                        if j > 0 {
+                            self.copy_res_slot_to_mtp_h(j - 1)?;
+                        }
                         self.run_mtp_step(block[j], pos_prev + j, true)?;
                     }
                     self.copy_res_slot_to_mtp_h(n_kept - 1)?;
+                    mtp_kv_has_block0 = true;
+                    last_was_suffix = false;
                 }
-                if stopped || emitted >= max_new {
+                if stopped || emitted >= max_new || (tp_mtp && !will_continue) {
                     break;
                 }
             }
