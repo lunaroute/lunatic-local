@@ -5,7 +5,7 @@
 
 use crate::qwen4::Qwen4Config;
 use crate::qwen4_gpu::{BlockW, DenseW, MixerW, MtpW};
-use anyhow::{bail, Result};
+use anyhow::Result;
 use kernels::qwen4::*;
 use quant::Canonical;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
@@ -34,89 +34,11 @@ fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
 }
 
 fn mm_fmt(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Q8 => Q4_MM_Q8,
-        Canonical::Q4K => Q4_MM_Q4K,
-        Canonical::Q5K => Q4_MM_Q5K,
-        Canonical::Q6K => Q4_MM_Q6K,
-        Canonical::Bf16 => Q4_MM_BF16,
-        Canonical::F16 => Q4_MM_F16,
-        Canonical::F32 => Q4_MM_F32,
-        Canonical::Nvfp4 => Q4_MM_NVFP4,
-        Canonical::Iq4Xs => Q4_MM_IQ4XS,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq2S => Q4_MM_IQ2S,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq3S => Q4_MM_IQ3S,
-        #[cfg(target_os = "macos")]
-        Canonical::Q2K => Q4_MM_Q2K,
-        #[cfg(target_os = "macos")]
-        Canonical::Q3K => Q4_MM_Q3K,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq2Xs => Q4_MM_IQ2XS,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq2Xxs => Q4_MM_IQ2XXS,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq1S => Q4_MM_IQ1S,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq1M => Q4_MM_IQ1M,
-        #[cfg(target_os = "macos")]
-        Canonical::Q4_0 => Q4_MM_Q4_0,
-        #[cfg(target_os = "macos")]
-        Canonical::Q4_1 => Q4_MM_Q4_1,
-        #[cfg(target_os = "macos")]
-        Canonical::Q5_0 => Q4_MM_Q5_0,
-        #[cfg(target_os = "macos")]
-        Canonical::Q5_1 => Q4_MM_Q5_1,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq4Nl => Q4_MM_IQ4NL,
-        #[cfg(not(target_os = "macos"))]
-        other => bail!("qwen4_mm unsupported quant {other:?}"),
-    })
+    Ok(canonical_mm_fmt(c))
 }
 
 fn moe_fmt(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Iq4Xs => Q4_MOE_IQ4XS,
-        Canonical::Q4K => Q4_MOE_Q4K,
-        Canonical::Q5K => Q4_MOE_Q5K,
-        Canonical::Nvfp4 => Q4_MOE_NVFP4,
-        Canonical::Q6K => Q4_MOE_Q6K,
-        Canonical::Q8 => Q4_MOE_Q8,
-        Canonical::Iq3S => Q4_MOE_IQ3S,
-        Canonical::Q3K => Q4_MOE_Q3K,
-        #[cfg(target_os = "macos")]
-        Canonical::Q2K => Q4_MOE_Q2K,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq3Xxs => Q4_MOE_IQ3XXS,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq2S => Q4_MOE_IQ2S,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq2Xs => Q4_MOE_IQ2XS,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq2Xxs => Q4_MOE_IQ2XXS,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq1S => Q4_MOE_IQ1S,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq1M => Q4_MOE_IQ1M,
-        #[cfg(target_os = "macos")]
-        Canonical::Q4_0 => Q4_MOE_Q4_0,
-        #[cfg(target_os = "macos")]
-        Canonical::Q4_1 => Q4_MOE_Q4_1,
-        #[cfg(target_os = "macos")]
-        Canonical::Q5_0 => Q4_MOE_Q5_0,
-        #[cfg(target_os = "macos")]
-        Canonical::Q5_1 => Q4_MOE_Q5_1,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq4Nl => Q4_MOE_IQ4NL,
-        #[cfg(target_os = "macos")]
-        Canonical::Bf16 => Q4_MOE_BF16,
-        #[cfg(target_os = "macos")]
-        Canonical::F16 => Q4_MOE_F16,
-        other => bail!("qwen4_moe_mm unsupported quant {other:?}"),
-    })
+    Ok(canonical_moe_fmt(c))
 }
 
 /// Dynamic prefill dispatch descriptor (resolved for actual chunk size `n` at submit time).

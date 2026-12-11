@@ -463,7 +463,7 @@ inline void load_w32(
             sh_a[dst + 2u] = half2(fma(f4, d, m_val), fma(f5, d, m_val));
             sh_a[dst + 3u] = half2(fma(f6, d, m_val), fma(f7, d, m_val));
         }
-#else
+#elif SPEC_1 == 20u || SPEC_1 == 21u
         // FMT == 20 (BF16), 21 (F16): 256 elems = 128 u32 words per b256; ib*16 + j4*4 u32 words (8 elems).
         uint co = (total_row * n_blk256 + b256) * 128u + ib * 16u + j4 * 4u;
         uint4 wu = *reinterpret_cast<device const uint4*>(codes + co);
@@ -479,6 +479,14 @@ inline void load_w32(
             sh_a[dst + 2u] = as_type<half2>(wu.z);
             sh_a[dst + 3u] = as_type<half2>(wu.w);
         }
+#else
+        // FMT == 22 (F32): 256 elems = 256 u32 words per b256; ib*32 + j4*8 u32 words (8 floats).
+        uint co = (total_row * n_blk256 + b256) * 256u + ib * 32u + j4 * 8u;
+        uint dst = dst_row + j4 * 4u;
+        sh_a[dst + 0u] = half2(as_type<float>(codes[co + 0u]), as_type<float>(codes[co + 1u]));
+        sh_a[dst + 1u] = half2(as_type<float>(codes[co + 2u]), as_type<float>(codes[co + 3u]));
+        sh_a[dst + 2u] = half2(as_type<float>(codes[co + 4u]), as_type<float>(codes[co + 5u]));
+        sh_a[dst + 3u] = half2(as_type<float>(codes[co + 6u]), as_type<float>(codes[co + 7u]));
 #endif
     }
 }

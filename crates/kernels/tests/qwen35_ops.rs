@@ -39,15 +39,52 @@ fn repack_canon_rows(canon: Canonical, rows: usize, k: usize, seed: usize) -> (V
             let off = (r * nb + b) * bb;
             match canon {
                 Canonical::Iq4Xs => { raw[off..off + 2].copy_from_slice(&f16_small(r * nb + b, 0.0002)); }
-                Canonical::Iq4Nl | Canonical::Q8 => { raw[off..off + 2].copy_from_slice(&f16_small(r * nb + b, 0.002)); }
-                Canonical::Iq3S | Canonical::Iq3Xxs => { raw[off..off + 2].copy_from_slice(&f16_small(r * nb + b, 0.001)); }
+                Canonical::Iq4Nl | Canonical::Q8 | Canonical::Q4_0 | Canonical::Q5_0 => {
+                    raw[off..off + 2].copy_from_slice(&f16_small(r * nb + b, 0.002));
+                }
+                Canonical::Q4_1 | Canonical::Q5_1 => {
+                    raw[off..off + 2].copy_from_slice(&f16_small(r * nb + b, 0.002));
+                    raw[off + 2..off + 4].copy_from_slice(&f16_small(r * nb + b + 3, 0.002));
+                }
+                Canonical::Iq1S | Canonical::Iq2Xxs | Canonical::Iq2Xs | Canonical::Iq2S | Canonical::Iq3S | Canonical::Iq3Xxs => {
+                    raw[off..off + 2].copy_from_slice(&f16_small(r * nb + b, 0.001));
+                }
+                Canonical::Iq1M => {
+                    let d_bits = half::f16::from_f32(0.002).to_bits();
+                    for si in 0..4 {
+                        let lo12 = u16::from_le_bytes([raw[off + 48 + si * 2], raw[off + 49 + si * 2]]) & 0x0FFF;
+                        let w = lo12 | (((d_bits >> (4 * si)) & 0xF) << 12);
+                        raw[off + 48 + si * 2..off + 50 + si * 2].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+                Canonical::Q2K => {
+                    raw[off + 80..off + 82].copy_from_slice(&f16_small(r * nb + b, 0.002));
+                    raw[off + 82..off + 84].copy_from_slice(&f16_small(r * nb + b + 3, 0.002));
+                }
                 Canonical::Q6K => { raw[off + 208..off + 210].copy_from_slice(&f16_small(r * nb + b, 0.0005)); }
                 Canonical::Q3K => { raw[off + 108..off + 110].copy_from_slice(&f16_small(r * nb + b, 0.002)); }
                 Canonical::Q4K | Canonical::Q5K => {
                     raw[off..off + 2].copy_from_slice(&f16_small(r * nb + b, 0.002));
                     raw[off + 2..off + 4].copy_from_slice(&f16_small(r * nb + b + 3, 0.002));
                 }
-                _ => {}
+                Canonical::Nvfp4 => {
+                    for j in 0..4 {
+                        raw[off + j] = (raw[off + j] & 0x3F).max(0x10);
+                    }
+                }
+                Canonical::Bf16 => {
+                    let v = (((r * 13 + b * 7) % 31) as f32 - 15.0) * 0.01;
+                    let bits = ((v.to_bits().wrapping_add(0x7FFF + ((v.to_bits() >> 16) & 1))) >> 16) as u16;
+                    raw[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+                Canonical::F16 => {
+                    let v = (((r * 11 + b * 5) % 31) as f32 - 15.0) * 0.01;
+                    raw[off..off + 2].copy_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+                }
+                Canonical::F32 => {
+                    let v = (((r * 17 + b * 3) % 31) as f32 - 15.0) * 0.01;
+                    raw[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
             }
         }
     }
@@ -218,8 +255,14 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         assert!(max_err < 2e-3, "{name} err {max_err}");
     }
 
-    // 3. Batched `gemv.comp` (gl_WorkGroupID.y = tok) on exotic UD formats (IQ4_NL, Q3_K, IQ3_S)
-    for canon in [Canonical::Iq4Nl, Canonical::Q3K, Canonical::Iq3S] {
+    // 3. Batched `gemv.comp` (gl_WorkGroupID.y = tok) across ALL 23 canonical formats!
+    for canon in [
+        Canonical::F32, Canonical::F16, Canonical::Bf16,
+        Canonical::Q4_0, Canonical::Q4_1, Canonical::Q5_0, Canonical::Q5_1, Canonical::Q8,
+        Canonical::Q2K, Canonical::Q3K, Canonical::Q4K, Canonical::Q5K, Canonical::Q6K,
+        Canonical::Iq1S, Canonical::Iq1M, Canonical::Iq2Xxs, Canonical::Iq2Xs, Canonical::Iq2S,
+        Canonical::Iq3Xxs, Canonical::Iq3S, Canonical::Iq4Nl, Canonical::Iq4Xs, Canonical::Nvfp4,
+    ] {
         let (rows, k, n_tok) = (64usize, 256usize, 5usize);
         let (codes, params, w_f32) = repack_canon_rows(canon, rows, k, 19);
         let x: Vec<f32> = (0..n_tok * k).map(|i| (((i * 11 + 7) % 59) as f32 - 29.0) * 0.03).collect();
@@ -249,11 +292,6 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         }
         eprintln!("gemv.comp batched {canon:?} (gy={n_tok}) max_abs={max_err:.6}");
         assert!(max_err < 2e-3, "gemv batched {canon:?} err {max_err}");
-    }
-    // Finding #2: gemv_generic_pipe must reject formats > 14 (Bf16, Q5_0, Nvfp4) instead of silently zeroing!
-    for unsup in [Canonical::Bf16, Canonical::Q5_0, Canonical::Nvfp4] {
-        let res = kernels::gemv_generic_pipe(&gpu, unsup, 32, 256, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &b_tab_moe);
-        assert!(res.is_err(), "gemv_generic_pipe must reject unsupported format {unsup:?}");
     }
 
     // 4. Dynamic-GQA Split-K XMX dense decode (`qwen4_qsa_dec_xmx.comp`, KV_Q8=1) for 4:1, 6:1, 8:1, 16:1!

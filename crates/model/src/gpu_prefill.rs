@@ -2,17 +2,10 @@
 //! (`qwen4_gdn_chunk.metal`) batched prompt prefill AND dynamic `M <= 16` speculative verifier for `qwen35` (`GpuDecode`).
 use crate::blocks::BlockKind;
 use crate::gpu::{GpuDecode, Step};
-#[cfg(not(target_os = "macos"))]
-use anyhow::bail;
 use anyhow::{ensure, Context, Result};
 use gguf::Gguf;
 use kernels::elementwise::{self, Elem};
-use kernels::qwen4::{
-    pipe_q4_gdn_chunk_opt, pipe_q4_mm_acc, PcQ4GdnChunk, PcQ4Mm, Q4_MM_BF16, Q4_MM_F16, Q4_MM_F32,
-    Q4_MM_IQ1M, Q4_MM_IQ1S, Q4_MM_IQ2S, Q4_MM_IQ2XS, Q4_MM_IQ2XXS, Q4_MM_IQ3S, Q4_MM_IQ3XXS,
-    Q4_MM_IQ4NL, Q4_MM_IQ4XS, Q4_MM_NVFP4, Q4_MM_Q2K, Q4_MM_Q3K, Q4_MM_Q4K, Q4_MM_Q4_0, Q4_MM_Q4_1,
-    Q4_MM_Q5K, Q4_MM_Q5_0, Q4_MM_Q5_1, Q4_MM_Q6K, Q4_MM_Q8,
-};
+use kernels::qwen4::{pipe_q4_gdn_chunk_opt, pipe_q4_mm_acc, PcQ4GdnChunk, PcQ4Mm};
 use kernels::{attn_pipe, delta_pipe_snap, upload_sidecar_stream, AttnPush, DeltaPush, Resident};
 use quant::Canonical;
 use sidecar::Sidecar;
@@ -154,44 +147,7 @@ fn dequant_1d(g: &Gguf, name: &str) -> Result<Vec<f32>> {
 }
 
 fn mm_fmt(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Q8 => Q4_MM_Q8,
-        Canonical::Q4K => Q4_MM_Q4K,
-        Canonical::Q5K => Q4_MM_Q5K,
-        Canonical::Q6K => Q4_MM_Q6K,
-        Canonical::Bf16 => Q4_MM_BF16,
-        Canonical::F32 => Q4_MM_F32,
-        Canonical::F16 => Q4_MM_F16,
-        Canonical::Nvfp4 => Q4_MM_NVFP4,
-        Canonical::Iq4Xs => Q4_MM_IQ4XS,
-        Canonical::Iq2S => Q4_MM_IQ2S,
-        Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
-        Canonical::Iq3S => Q4_MM_IQ3S,
-        #[cfg(target_os = "macos")]
-        Canonical::Q2K => Q4_MM_Q2K,
-        #[cfg(target_os = "macos")]
-        Canonical::Q3K => Q4_MM_Q3K,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq2Xs => Q4_MM_IQ2XS,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq2Xxs => Q4_MM_IQ2XXS,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq1S => Q4_MM_IQ1S,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq1M => Q4_MM_IQ1M,
-        #[cfg(target_os = "macos")]
-        Canonical::Q4_0 => Q4_MM_Q4_0,
-        #[cfg(target_os = "macos")]
-        Canonical::Q4_1 => Q4_MM_Q4_1,
-        #[cfg(target_os = "macos")]
-        Canonical::Q5_0 => Q4_MM_Q5_0,
-        #[cfg(target_os = "macos")]
-        Canonical::Q5_1 => Q4_MM_Q5_1,
-        #[cfg(target_os = "macos")]
-        Canonical::Iq4Nl => Q4_MM_IQ4NL,
-        #[cfg(not(target_os = "macos"))]
-        other => bail!("qwen35_prefill: unsupported weight format {other:?} in qwen4_mm"),
-    })
+    Ok(kernels::qwen4::canonical_mm_fmt(c))
 }
 
 impl GpuPrefill {

@@ -1057,8 +1057,12 @@ pub struct QscMoeArgs {
     pub act_kind: i32,
     pub gate_cap: f32,
     pub up_cap: f32,
+    pub w3_codes: DPtr,
+    pub w3_params: DPtr,
+    pub w3_fmt: i32,
+    pub _pad_w3: i32,
 }
-const _: () = assert!(std::mem::size_of::<QscMoeArgs>() == 160);
+const _: () = assert!(std::mem::size_of::<QscMoeArgs>() == 184);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

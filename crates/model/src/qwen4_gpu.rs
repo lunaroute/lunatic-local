@@ -235,30 +235,7 @@ struct QuantCtx {
 }
 
 fn misc_fmt(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Q5_0 => MISC_Q5_0,
-        Canonical::Iq4Nl => MISC_IQ4_NL,
-        Canonical::Iq4Xs => MISC_IQ4_XS,
-        Canonical::Q4K => MISC_Q4_K,
-        Canonical::Q5K => MISC_Q5_K,
-        Canonical::Q6K => MISC_Q6_K,
-        Canonical::Q8 => MISC_Q8_0,
-        Canonical::Q2K => MISC_Q2_K,
-        Canonical::Iq3S => MISC_IQ3_S,
-        Canonical::Q3K => MISC_Q3_K,
-        Canonical::Q4_0 => MISC_Q4_0,
-        Canonical::Q4_1 => MISC_Q4_1,
-        Canonical::Q5_1 => MISC_Q5_1,
-        Canonical::Iq3Xxs => MISC_IQ3_XXS,
-        Canonical::Iq2S => MISC_IQ2_S,
-        Canonical::Iq2Xs => MISC_IQ2_XS,
-        Canonical::Iq2Xxs => MISC_IQ2_XXS,
-        Canonical::Iq1S => MISC_IQ1_S,
-        Canonical::Iq1M => MISC_IQ1_M,
-        Canonical::Bf16 => MISC_BF16,
-        Canonical::F16 => MISC_F16,
-        other => bail!("unsupported Qwen4 expert quant {other:?}"),
-    })
+    canonical_misc_fmt(c).ok_or_else(|| anyhow::anyhow!("unsupported Qwen4 expert quant {c:?}"))
 }
 
 pub(crate) struct DenseW {

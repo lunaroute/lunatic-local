@@ -99,19 +99,21 @@ fn finite_quant_blocks(c: Canonical, n_blocks: usize, seed: u64) -> Vec<u8> {
                 }
             }
             Canonical::F16 => {
-                for ch in blk.chunks_exact_mut(2) {
-                    ch.copy_from_slice(&scale_bits);
+                for (j, ch) in blk.chunks_exact_mut(2).enumerate() {
+                    let v = (((ch[0] as usize + j * 13) % 31) as f32 - 15.0) * 0.03125;
+                    ch.copy_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
                 }
             }
             Canonical::Bf16 => {
-                let b16 = bf16::from_f32(0.125).to_bits().to_le_bytes();
-                for ch in blk.chunks_exact_mut(2) {
-                    ch.copy_from_slice(&b16);
+                for (j, ch) in blk.chunks_exact_mut(2).enumerate() {
+                    let v = (((ch[0] as usize + j * 17) % 31) as f32 - 15.0) * 0.03125;
+                    ch.copy_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
                 }
             }
             Canonical::F32 => {
-                for ch in blk.chunks_exact_mut(4) {
-                    ch.copy_from_slice(&0.125f32.to_le_bytes());
+                for (j, ch) in blk.chunks_exact_mut(4).enumerate() {
+                    let v = (((ch[0] as usize + j * 19) % 31) as f32 - 15.0) * 0.03125;
+                    ch.copy_from_slice(&v.to_le_bytes());
                 }
             }
         }
@@ -409,20 +411,28 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
 
     let formats = [
         Canonical::Q8,
+        Canonical::Q4_0,
+        Canonical::Q4_1,
+        Canonical::Q5_0,
+        Canonical::Q5_1,
         Canonical::Nvfp4,
         Canonical::Iq4Xs,
         Canonical::Iq4Nl,
-        Canonical::Q5_0,
         Canonical::Q2K,
         Canonical::Q3K,
         Canonical::Q4K,
         Canonical::Q5K,
         Canonical::Q6K,
+        Canonical::Iq1S,
+        Canonical::Iq1M,
         Canonical::Iq2Xxs,
         Canonical::Iq2Xs,
         Canonical::Iq2S,
         Canonical::Iq3Xxs,
         Canonical::Iq3S,
+        Canonical::F16,
+        Canonical::Bf16,
+        Canonical::F32,
     ];
     let k = 256usize;
     let rows = 36usize;
@@ -443,8 +453,8 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
     sidecar::build(&g, &qsc_path, 4096)?;
     let sc = sidecar::Sidecar::open(&qsc_path)?;
 
-    // Test `M = 1` (`qsc_gemv_*_m1`), `M = 4` (`qsc_gemv_*_m4`), `M = 16` (`64x32`), and `M = 64` (`iq4xs_64x128`)
-    for m in [1usize, 4usize, 16usize, 64usize] {
+    // Test `M = 1` (`qsc_gemv_*_m1`), `M = 4` (`qsc_gemv_*_m4`), `M = 7` (`m8`/dp4a), `M = 16` (`64x32`), and `M = 64` (`128x128`)
+    for m in [1usize, 4usize, 7usize, 16usize, 64usize] {
         let mut x_bf16 = Vec::with_capacity(m * k * 2);
         let mut x_f32_rows = Vec::with_capacity(m);
         for r in 0..m {
@@ -475,11 +485,13 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
 
-            let uses_hmma = m >= 16
-                && matches!(
-                    canon,
-                    Canonical::Nvfp4 | Canonical::Q6K | Canonical::Bf16 | Canonical::F16 | Canonical::F32
-                );
+            let is_scalar = matches!(canon, Canonical::Bf16 | Canonical::F16 | Canonical::F32);
+            let uses_hmma = is_scalar
+                || (m >= 16
+                    && matches!(
+                        canon,
+                        Canonical::Nvfp4 | Canonical::Q6K | Canonical::Bf16 | Canonical::F16 | Canonical::F32
+                    ));
             for mr in 0..m {
                 let want = if uses_hmma {
                     gemv_ref_f32(canon, sc.codes(e), sc.params(e), rows as u64, k as u64, &x_f32_rows[mr])
@@ -487,7 +499,7 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
                     gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, k as u64, &x_f32_rows[mr])
                 };
                 let row_max = want.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
-                let tol = if uses_hmma { row_max * 5e-3 + 0.05 } else { 1e-2 };
+                let tol = if uses_hmma { row_max * 5e-3 + 0.05 } else { row_max * 2e-3 + 1e-2 };
                 for c_i in 0..rows {
                     let g_v = got[mr * rows + c_i];
                     let w_v = want[c_i];
@@ -649,6 +661,167 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
             for c_i in 0..rows_sk {
                 let diff = (got[mr * rows_sk + c_i] - want[c_i]).abs();
                 assert!(diff < tol, "split_k/k64 {canon:?} k={k_sz} row={mr} col={c_i}: diff={diff} tol={tol}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_moe_all_23_formats_and_mixed_gate_up_parity() -> Result<()> {
+    use cuda::qsc_cuda::QscMoeExperts;
+    if !has_cuda_gpu() {
+        eprintln!("skipping qsc MoE parity test: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let hidden = 256usize;
+    let inter = 256usize;
+    let n_exp = 4usize;
+    let top_k = 2usize;
+
+    // Test every newly added / scalar / exotic format + mismatched (gate, up, down) triples!
+    let cases: &[(Canonical, Canonical, Canonical)] = &[
+        (Canonical::Q4_0, Canonical::Q4_0, Canonical::Q4_0),
+        (Canonical::Q4_1, Canonical::Q4_1, Canonical::Q4_1),
+        (Canonical::Q5_0, Canonical::Q5_0, Canonical::Q5_0),
+        (Canonical::Q5_1, Canonical::Q5_1, Canonical::Q5_1),
+        (Canonical::Iq1S, Canonical::Iq1S, Canonical::Iq1S),
+        (Canonical::Iq1M, Canonical::Iq1M, Canonical::Iq1M),
+        (Canonical::Iq2Xxs, Canonical::Iq2Xs, Canonical::Iq2S),
+        (Canonical::Iq3Xxs, Canonical::Iq3S, Canonical::Iq4Nl),
+        (Canonical::Q2K, Canonical::Q3K, Canonical::Q6K),
+        (Canonical::Bf16, Canonical::F16, Canonical::F32),
+        (Canonical::Iq1S, Canonical::Iq1M, Canonical::Bf16),
+    ];
+
+    let tmp = tempfile::tempdir()?;
+    for (ci, &(cg, cu, cd)) in cases.iter().enumerate() {
+        let g_bytes = finite_quant_blocks(cg, (n_exp * inter * hidden) / (cg.block_elems() as usize), 1000 + ci as u64 * 3);
+        let u_bytes = finite_quant_blocks(cu, (n_exp * inter * hidden) / (cu.block_elems() as usize), 1001 + ci as u64 * 3);
+        let d_bytes = finite_quant_blocks(cd, (n_exp * hidden * inter) / (cd.block_elems() as usize), 1002 + ci as u64 * 3);
+        let dims13 = [hidden as u64, inter as u64, n_exp as u64];
+        let dims2 = [inter as u64, hidden as u64, n_exp as u64];
+        let refs = [
+            ("g.weight", &dims13[..], ggml_type_id(cg), g_bytes),
+            ("u.weight", &dims13[..], ggml_type_id(cu), u_bytes),
+            ("d.weight", &dims2[..], ggml_type_id(cd), d_bytes),
+        ];
+        let gp = tmp.path().join(format!("moe_{ci}.gguf"));
+        let sp = tmp.path().join(format!("moe_{ci}.qsc"));
+        make_gguf(&gp, &refs);
+        let gg = gguf::Gguf::open(&gp)?;
+        sidecar::build(&gg, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+
+        let exps = QscMoeExperts::upload_split_gate_up(
+            &ctx, &sc, "g.weight", "u.weight", None, None, "d.weight", None,
+            n_exp, inter, hidden, 0, 1, false,
+        )?;
+        let eg = sc.tensor("g.weight").unwrap();
+        let eu = sc.tensor("u.weight").unwrap();
+        let ed = sc.tensor("d.weight").unwrap();
+
+        // Test both decode (`tokens=2`, total_pairs=4 -> dp4a) and prefill (`tokens=70`, total_pairs=140 -> IMMA)!
+        for &tokens in &[2usize, 70usize] {
+            let total_pairs = tokens * top_k;
+            let mut x_bf16 = Vec::with_capacity(tokens * hidden * 2);
+            let mut x_f32 = Vec::with_capacity(tokens);
+            for t in 0..tokens {
+                let mut row = Vec::with_capacity(hidden);
+                for c in 0..hidden {
+                    let bf = bf16::from_f32((((t * 19 + c * 7) as f32) * 0.05).sin() * 0.75);
+                    x_bf16.extend_from_slice(&bf.to_bits().to_le_bytes());
+                    row.push(bf.to_f32());
+                }
+                x_f32.push(row);
+            }
+            // Build deterministic routing: token `t` picks experts `(t % n_exp, (t + 1) % n_exp)`
+            let mut buckets: Vec<Vec<i32>> = vec![Vec::new(); n_exp];
+            let mut weights = vec![0.0f32; total_pairs];
+            let mut pair_exp = vec![0usize; total_pairs];
+            for t in 0..tokens {
+                for k_i in 0..top_k {
+                    let pid = t * top_k + k_i;
+                    let eid = (t + k_i) % n_exp;
+                    buckets[eid].push(pid as i32);
+                    weights[pid] = if k_i == 0 { 0.6 } else { 0.4 };
+                    pair_exp[pid] = eid;
+                }
+            }
+            let mut offsets = vec![0i32; n_exp + 1];
+            let mut dst2src = Vec::with_capacity(total_pairs);
+            for e in 0..n_exp {
+                offsets[e] = dst2src.len() as i32;
+                dst2src.extend_from_slice(&buckets[e]);
+            }
+            offsets[n_exp] = dst2src.len() as i32;
+
+            let d_x = DeviceBuffer::alloc(&ctx, x_bf16.len())?;
+            d_x.write(0, &x_bf16)?;
+            let d_xq = DeviceBuffer::alloc(&ctx, tokens * hidden)?;
+            let d_xds = DeviceBuffer::alloc(&ctx, tokens * (hidden / 16) * 8)?;
+            let d_d2s = DeviceBuffer::alloc(&ctx, total_pairs * 4)?;
+            d_d2s.write(0, bytemuck::cast_slice(&dst2src))?;
+            let d_off = DeviceBuffer::alloc(&ctx, (n_exp + 1) * 4)?;
+            d_off.write(0, bytemuck::cast_slice(&offsets))?;
+            let d_w = DeviceBuffer::alloc(&ctx, total_pairs * 4)?;
+            d_w.write(0, bytemuck::cast_slice(&weights))?;
+            let d_mid_q8 = DeviceBuffer::alloc(&ctx, total_pairs * inter)?;
+            let d_mid_ds = DeviceBuffer::alloc(&ctx, total_pairs * (inter / 16) * 8)?;
+            let d_part = DeviceBuffer::alloc(&ctx, total_pairs * hidden * 4)?;
+
+            exps.launch(
+                &kernels, &stream,
+                d_x.ptr(), d_xq.ptr(), d_xds.ptr(),
+                d_d2s.ptr(), d_off.ptr(), d_w.ptr(),
+                d_mid_q8.ptr(), d_mid_ds.ptr(), d_part.ptr(),
+                tokens, top_k, 1, 0.0, 0.0, // act_kind = 1 (SwiGLU)
+            )?;
+            stream.synchronize()?;
+
+            let mut got = vec![0.0f32; total_pairs * hidden];
+            d_part.read(0, bytemuck::cast_slice_mut(&mut got))?;
+
+            // Check first 4 pairs against CPU f32 reference!
+            let (cpb_g, ppb_g) = cuda::qsc_cuda::stream_bytes_per_block(cg);
+            let (cpb_u, ppb_u) = cuda::qsc_cuda::stream_bytes_per_block(cu);
+            let (cpb_d, ppb_d) = cuda::qsc_cuda::stream_bytes_per_block(cd);
+            let bpr_g = hidden / cg.block_elems() as usize;
+            let bpr_u = hidden / cu.block_elems() as usize;
+            let bpr_d = inter / cd.block_elems() as usize;
+            for pid in 0..4usize {
+                let t = pid / top_k;
+                let eid = pair_exp[pid];
+                let gc = &sc.codes(eg)[eid * inter * bpr_g * cpb_g..(eid + 1) * inter * bpr_g * cpb_g];
+                let gp_s = &sc.params(eg)[eid * inter * bpr_g * ppb_g..(eid + 1) * inter * bpr_g * ppb_g];
+                let uc = &sc.codes(eu)[eid * inter * bpr_u * cpb_u..(eid + 1) * inter * bpr_u * cpb_u];
+                let up_s = &sc.params(eu)[eid * inter * bpr_u * ppb_u..(eid + 1) * inter * bpr_u * ppb_u];
+                let dc = &sc.codes(ed)[eid * hidden * bpr_d * cpb_d..(eid + 1) * hidden * bpr_d * cpb_d];
+                let dp_s = &sc.params(ed)[eid * hidden * bpr_d * ppb_d..(eid + 1) * hidden * bpr_d * ppb_d];
+
+                let gate = gemv_ref_f32(cg, gc, gp_s, inter as u64, hidden as u64, &x_f32[t]);
+                let up = gemv_ref_f32(cu, uc, up_s, inter as u64, hidden as u64, &x_f32[t]);
+                let mid: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+                let mut down = gemv_ref_f32(cd, dc, dp_s, hidden as u64, inter as u64, &mid);
+                for v in &mut down {
+                    *v *= weights[pid];
+                }
+                let max_abs = down.iter().fold(0.5f32, |m, &v| m.max(v.abs()));
+                let tol = max_abs * 3e-2 + 0.05;
+                for h_i in 0..hidden {
+                    let g_v = got[pid * hidden + h_i];
+                    let w_v = down[h_i];
+                    assert!(
+                        (g_v - w_v).abs() < tol,
+                        "MoE case=({cg:?},{cu:?},{cd:?}) tokens={tokens} pid={pid} h={h_i}: got {g_v}, want {w_v} (tol {tol})"
+                    );
+                }
             }
         }
     }

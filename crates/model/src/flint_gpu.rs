@@ -208,7 +208,7 @@ impl FlDenseW {
         Ok(Self { ci: keep.len() - 2, pi: i_dummy, i_ws, canon: Canonical::F16, k, rows })
     }
 
-    /// Decode GEMV (`M = 1`): NVFP4 via `gemv_nvfp4_id` (slot=0, eid=0), Q8/KQ/F16 via existing dp4a/F16 kernels.
+    /// Decode GEMV (`M = 1`): NVFP4 via `gemv_nvfp4_id` (slot=0, eid=0), Q8/KQ/F16/BF16/F32/id_misc covering all 23 canonical formats.
     #[allow(clippy::too_many_arguments)]
     fn pipe_decode(
         &self,
@@ -222,6 +222,7 @@ impl FlDenseW {
         i_zero_id: usize,
         i_one_f32: usize,
         i_dummy: usize,
+        i_tab: usize,
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         match self.canon {
             Canonical::Nvfp4 => {
@@ -265,7 +266,7 @@ impl FlDenseW {
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
-            Canonical::F16 | Canonical::Bf16 => {
+            Canonical::F16 | Canonical::Bf16 if x_f32 != i_dummy => {
                 let d = &keep[i_dummy];
                 let one_row = self.rows <= 256 && self.k >= 1024;
                 let is_f16 = u32::from(self.canon == Canonical::F16);
@@ -274,22 +275,49 @@ impl FlDenseW {
                 let gx = if one_row { self.rows } else { self.rows.div_ceil(8) };
                 Ok((push_pipe(pipes, p), push, gx, 1))
             }
+            Canonical::F32 if x_f32 != i_dummy => {
+                let d = &keep[i_dummy];
+                let p = pipe_ink_op_m(gpu, OP_GEMV_F32, 1, &keep[self.ci], &keep[x_f32], &keep[out], d, d, d)?;
+                let one_row = self.rows <= 128;
+                let push = ink_op_push(OP_GEMV_F32, self.rows, self.k, 0, one_row as u32, self.k, 0.0, 0.0);
+                let gx = if one_row { self.rows } else { self.rows.div_ceil(8) };
+                Ok((push_pipe(pipes, p), push, gx, 1))
+            }
+            other if canonical_misc_fmt(other).is_some() => {
+                let fmt = canonical_misc_fmt(other).unwrap();
+                let nb = if matches!(other, Canonical::Bf16 | Canonical::F16) {
+                    self.k / 32
+                } else {
+                    self.k / other.block_elems() as u32
+                };
+                let p = pipe_id_misc_m_tab(
+                    gpu,
+                    fmt,
+                    1,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[i_zero_id],
+                    &keep[i_one_f32],
+                    &keep[out],
+                    &keep[i_tab],
+                )?;
+                let pc = PcIdMisc {
+                    n_rows: self.rows,
+                    n_blocks: nb,
+                    act_stride_u32: 0,
+                    sa_stride: 0,
+                    apply_rw: 0,
+                };
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
+            }
             other => bail!("FlDenseW::pipe_decode unsupported quant {other:?}"),
         }
     }
 
     fn mm_fmt(&self) -> Result<u32> {
-        Ok(match self.canon {
-            Canonical::Q8 => Q4_MM_Q8,
-            Canonical::Q4K => Q4_MM_Q4K,
-            Canonical::Q5K => Q4_MM_Q5K,
-            Canonical::Q6K => Q4_MM_Q6K,
-            Canonical::Bf16 => Q4_MM_BF16,
-            Canonical::F32 => Q4_MM_F32,
-            Canonical::F16 => Q4_MM_F16,
-            Canonical::Nvfp4 => Q4_MM_NVFP4,
-            other => bail!("FlDenseW::mm_fmt unsupported quant {other:?}"),
-        })
+        Ok(canonical_mm_fmt(self.canon))
     }
 }
 
@@ -309,6 +337,21 @@ impl FlExpsW {
         let rows = dims[1] as u32;
         let scales = read_expert_scales(g, name, n_exp)?;
         let i_ws = upload_f32(keep, gpu, &scales)?;
+        if canon == Canonical::F32 {
+            // Convert rare F32 MoE experts to BF16 so both decode `gemv_id_misc` and prefill `qwen4_moe_mm` work natively!
+            let e = sc.tensor(name).with_context(|| format!("missing sidecar tensor {name}"))?;
+            let raw = sc.codes(e);
+            let mut bf = Vec::with_capacity(raw.len() / 2);
+            for ch in raw.chunks_exact(4) {
+                let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                let bits = ((v.to_bits().wrapping_add(0x7FFF + ((v.to_bits() >> 16) & 1))) >> 16) as u16;
+                bf.extend_from_slice(&bits.to_le_bytes());
+            }
+            let b = gpu.alloc(bf.len().max(4) as u64)?;
+            gpu.write_buf(&b, &bf)?;
+            keep[ci] = b;
+            return Ok(Self { ci, pi: i_dummy, i_ws, canon: Canonical::Bf16, k, rows });
+        }
         Ok(Self { ci, pi, i_ws, canon, k, rows })
     }
 
@@ -325,6 +368,7 @@ impl FlExpsW {
         out: usize,
         apply_rw: u32,
         k_exp: u32,
+        i_tab: usize,
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         match self.canon {
             Canonical::Nvfp4 => {
@@ -354,16 +398,29 @@ impl FlExpsW {
                 let gx = if two_rows { self.rows.div_ceil(16) } else { self.rows.div_ceil(8) };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, k_exp))
             }
-            Canonical::Iq4Xs | Canonical::Q4K | Canonical::Q5K => {
-                let fmt = match self.canon {
-                    Canonical::Iq4Xs => MISC_IQ4_XS,
-                    Canonical::Q4K => MISC_Q4_K,
-                    _ => MISC_Q5_K,
+            other if canonical_misc_fmt(other).is_some() => {
+                let fmt = canonical_misc_fmt(other).unwrap();
+                let nb = if matches!(other, Canonical::Bf16 | Canonical::F16) {
+                    self.k / 32
+                } else {
+                    self.k / other.block_elems() as u32
                 };
-                let p = pipe_id_misc_m(gpu, fmt, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[ids], &keep[rw], &keep[out])?;
+                let p = pipe_id_misc_m_tab(
+                    gpu,
+                    fmt,
+                    1,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[ids],
+                    &keep[rw],
+                    &keep[out],
+                    &keep[i_tab],
+                )?;
                 let pc = PcIdMisc {
                     n_rows: self.rows,
-                    n_blocks: self.k / 256,
+                    n_blocks: nb,
                     act_stride_u32: if apply_rw != 0 { self.k / 4 } else { 0 },
                     sa_stride: if apply_rw != 0 { self.k / 32 } else { 0 },
                     apply_rw,
@@ -375,13 +432,7 @@ impl FlExpsW {
     }
 
     fn moe_fmt(&self) -> Result<u32> {
-        Ok(match self.canon {
-            Canonical::Iq4Xs => Q4_MOE_IQ4XS,
-            Canonical::Q4K => Q4_MOE_Q4K,
-            Canonical::Q5K => Q4_MOE_Q5K,
-            Canonical::Nvfp4 => Q4_MOE_NVFP4,
-            other => bail!("FlExpsW::moe_fmt unsupported quant {other:?}"),
-        })
+        Ok(canonical_moe_fmt(self.canon))
     }
 }
 
@@ -516,6 +567,16 @@ impl FlintGpu {
         let i_dummy = alloc_f32(&mut keep, gpu, 4)?;
         let i_zero_id = upload_u32(&mut keep, gpu, &[0u32; 8])?;
         let i_one_f32 = upload_f32(&mut keep, gpu, &[1.0f32; 8])?;
+        let i_tab = upload_u32(&mut keep, gpu, &kernels::tables_u32())?;
+        let upload_fl_dense = |keep: &mut Vec<Buf>, name: &str| -> Result<FlDenseW> {
+            let w = FlDenseW::upload(gpu, g, sc, keep, i_dummy, name)?;
+            if w.canon == Canonical::F32 {
+                // Convert rare F32 dense projections to F16 so q8-only decode slots (`w_o`, `w_down`, post-MoE layers) work natively.
+                FlDenseW::upload_f32_as_f16(gpu, g, keep, i_dummy, name)
+            } else {
+                Ok(w)
+            }
+        };
 
         // ---- Upload all 49 layers ----
         let mut layers = Vec::with_capacity(n_layer);
@@ -527,29 +588,29 @@ impl FlintGpu {
             let use_rope = cfg.use_rope[il];
             let kv_slot = if is_swa { let s = swa_idx; swa_idx += 1; s } else { let s = glob_idx; glob_idx += 1; s };
             let i_attn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("attn_norm.weight"))?)?;
-            let w_q = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_q.weight"))?;
-            let w_k = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_k.weight"))?;
-            let w_v = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_v.weight"))?;
+            let w_q = upload_fl_dense(&mut keep, &pfx("attn_q.weight"))?;
+            let w_k = upload_fl_dense(&mut keep, &pfx("attn_k.weight"))?;
+            let w_v = upload_fl_dense(&mut keep, &pfx("attn_v.weight"))?;
             let mut qkn = dequant_gguf_f32(g, &pfx("attn_q_norm.weight"))?;
             qkn.extend(dequant_gguf_f32(g, &pfx("attn_k_norm.weight"))?);
             let i_qk_norms = upload_f32(&mut keep, gpu, &qkn)?;
             let i_sinks = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("attn_sinks.weight"))?)?;
-            let w_o = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_output.weight"))?;
+            let w_o = upload_fl_dense(&mut keep, &pfx("attn_output.weight"))?;
             let i_ffn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("ffn_norm.weight"))?)?;
 
             let ffn = if il < n_dense {
-                let w_gate = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_gate.weight"))?;
-                let w_up = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_up.weight"))?;
-                let w_down = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_down.weight"))?;
+                let w_gate = upload_fl_dense(&mut keep, &pfx("ffn_gate.weight"))?;
+                let w_up = upload_fl_dense(&mut keep, &pfx("ffn_up.weight"))?;
+                let w_down = upload_fl_dense(&mut keep, &pfx("ffn_down.weight"))?;
                 FlFfnW::Dense { w_gate, w_up, w_down }
             } else {
                 let w_router = FlDenseW::upload_f32_as_f16(gpu, g, &mut keep, i_dummy, &pfx("ffn_gate_inp.weight"))?;
                 let w_gate_exps = FlExpsW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_gate_exps.weight"), n_exp)?;
                 let w_up_exps = FlExpsW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_up_exps.weight"), n_exp)?;
                 let w_down_exps = FlExpsW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_down_exps.weight"), n_exp)?;
-                let w_sh_gate = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_gate_shexp.weight"))?;
-                let w_sh_up = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_up_shexp.weight"))?;
-                let w_sh_down = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_down_shexp.weight"))?;
+                let w_sh_gate = upload_fl_dense(&mut keep, &pfx("ffn_gate_shexp.weight"))?;
+                let w_sh_up = upload_fl_dense(&mut keep, &pfx("ffn_up_shexp.weight"))?;
+                let w_sh_down = upload_fl_dense(&mut keep, &pfx("ffn_down_shexp.weight"))?;
                 FlFfnW::Moe { w_router, w_gate_exps, w_up_exps, w_down_exps, w_sh_gate, w_sh_up, w_sh_down }
             };
             layers.push(FlLayerW {
@@ -558,7 +619,7 @@ impl FlintGpu {
         }
 
         let i_out_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, "output_norm.weight")?)?;
-        let w_output = FlDenseW::upload(gpu, g, sc, &mut keep, i_dummy, "output.weight")?;
+        let w_output = upload_fl_dense(&mut keep, "output.weight")?;
 
         // Pin token_embd on host RAM (~327 MB) and immediately release GGUF/sidecar page cache!
         let te = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("missing token_embd")?;
@@ -647,10 +708,11 @@ impl FlintGpu {
         }
 
         for (il, lyr) in layers.iter().enumerate() {
-            // Q, K, V in parallel
-            let (pq, pushq, gqx, gqy) = lyr.w_q.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_q, i_zero_id, i_one_f32, i_dummy)?;
-            let (pk, pushk, gkx, gky) = lyr.w_k.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_k, i_zero_id, i_one_f32, i_dummy)?;
-            let (pv, pushv, gvx, gvy) = lyr.w_v.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_v, i_zero_id, i_one_f32, i_dummy)?;
+            // Q, K, V in parallel (post-MoE layers only populate `i_xn_q8/sa`, so pass `i_dummy` for f32 `x` when `il > n_dense`)
+            let qkv_xf32 = if il == 0 { i_xn } else { i_dummy };
+            let (pq, pushq, gqx, gqy) = lyr.w_q.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_q, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+            let (pk, pushk, gkx, gky) = lyr.w_k.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_k, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+            let (pv, pushv, gvx, gvy) = lyr.w_v.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_v, i_zero_id, i_one_f32, i_dummy, i_tab)?;
             steps_m1.push(FlStep(pq, pushq, gqx, gqy, true));
             steps_m1.push(FlStep(pk, pushk, gkx, gky, false));
             steps_m1.push(FlStep(pv, pushv, gvx, gvy, false));
@@ -685,7 +747,7 @@ impl FlintGpu {
             steps_m1.push(FlStep(p_a0, bytemuck::bytes_of(&pc_a).to_vec(), sk, nkv as u32, true));
             steps_m1.push(FlStep(p_a1, bytemuck::bytes_of(&pc_a).to_vec(), nh as u32, 1, true));
 
-            let (po, pusho, gox, goy) = lyr.w_o.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_attn_q8, i_attn_sa, i_attn_out, i_zero_id, i_one_f32, i_dummy)?;
+            let (po, pusho, gox, goy) = lyr.w_o.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_attn_q8, i_attn_sa, i_attn_out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
             steps_m1.push(FlStep(po, pusho, gox, goy, true));
 
             // Fused residual add `h += attn_out` + FFN RMSNorm -> q8, sa (+ xn_f32 for MoE router!)
@@ -696,21 +758,21 @@ impl FlintGpu {
             let next_norm_buf = if il + 1 < n_layer { layers[il + 1].i_attn_norm } else { i_out_norm };
             match &lyr.ffn {
                 FlFfnW::Dense { w_gate, w_up, w_down } => {
-                    let (pg, pushg, ggx, ggy) = w_gate.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_ffn_gate, i_zero_id, i_one_f32, i_dummy)?;
-                    let (pu, pushu, gux, guy) = w_up.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_ffn_up, i_zero_id, i_one_f32, i_dummy)?;
+                    let (pg, pushg, ggx, ggy) = w_gate.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_gate, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    let (pu, pushu, gux, guy) = w_up.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_up, i_zero_id, i_one_f32, i_dummy, i_tab)?;
                     steps_m1.push(FlStep(pg, pushg, ggx, ggy, true));
                     steps_m1.push(FlStep(pu, pushu, gux, guy, false));
                     let p_sw = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_SWIGLU_Q, kv_q8, &keep[i_ffn_gate], &keep[i_ffn_up], d, d, &keep[i_ffn_q8], &keep[i_ffn_sa], d, d)?);
                     steps_m1.push(FlStep(p_sw, q4_op_push(FL_OP_SWIGLU_Q, n_ff as u32, (n_ff / 32) as u32, 0, 0, 0, 0.0, 0.0), ((n_ff / 32) as u32).div_ceil(8), 1, true));
-                    let (pd, pushd, gdx, gdy) = w_down.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_ffn_q8, i_ffn_sa, i_attn_out, i_zero_id, i_one_f32, i_dummy)?;
+                    let (pd, pushd, gdx, gdy) = w_down.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_ffn_q8, i_ffn_sa, i_attn_out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
                     steps_m1.push(FlStep(pd, pushd, gdx, gdy, true));
                     let p_r2 = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RES_ADD_RMSNORM_Q, kv_q8, &keep[i_h], &keep[i_attn_out], &keep[next_norm_buf], &keep[i_xn], &keep[i_xn_q8], &keep[i_xn_sa], d, d)?);
                     steps_m1.push(FlStep(p_r2, q4_op_push(FL_OP_RES_ADD_RMSNORM_Q, e as u32, 0, 0, 0, 0, eps, 0.0), 1, 1, true));
                 }
                 FlFfnW::Moe { w_router, w_gate_exps, w_up_exps, w_down_exps, w_sh_gate, w_sh_up, w_sh_down } => {
-                    let (prt, pushrt, grtx, grty) = w_router.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_router, i_zero_id, i_one_f32, i_dummy)?;
-                    let (psg, pushsg, gsgx, gsgy) = w_sh_gate.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_gate, i_zero_id, i_one_f32, i_dummy)?;
-                    let (psu, pushsu, gsux, gsuy) = w_sh_up.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_up, i_zero_id, i_one_f32, i_dummy)?;
+                    let (prt, pushrt, grtx, grty) = w_router.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_router, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    let (psg, pushsg, gsgx, gsgy) = w_sh_gate.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_gate, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    let (psu, pushsu, gsux, gsuy) = w_sh_up.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_up, i_zero_id, i_one_f32, i_dummy, i_tab)?;
                     steps_m1.push(FlStep(prt, pushrt, grtx, grty, true));
                     steps_m1.push(FlStep(psg, pushsg, gsgx, gsgy, false));
                     steps_m1.push(FlStep(psu, pushsu, gsux, gsuy, false));
@@ -720,9 +782,9 @@ impl FlintGpu {
                     let p_shsw = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_SWIGLU_Q, kv_q8, &keep[i_sh_gate], &keep[i_sh_up], d, d, &keep[i_sh_q8], &keep[i_sh_sa], d, d)?);
                     steps_m1.push(FlStep(p_shsw, q4_op_push(FL_OP_SWIGLU_Q, n_ff_sh as u32, (n_ff_sh / 32) as u32, 0, 0, 0, 0.0, 0.0), ((n_ff_sh / 32) as u32).div_ceil(8), 1, false));
 
-                    let (peg, pusheg, gegx, gegy) = w_gate_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_gate, 0, k_exp as u32)?;
-                    let (peu, pusheu, geux, geuy) = w_up_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_up, 0, k_exp as u32)?;
-                    let (psd, pushsd, gsdx, gsdy) = w_sh_down.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, i_zero_id, i_one_f32, i_dummy)?;
+                    let (peg, pusheg, gegx, gegy) = w_gate_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_gate, 0, k_exp as u32, i_tab)?;
+                    let (peu, pusheu, geux, geuy) = w_up_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_up, 0, k_exp as u32, i_tab)?;
+                    let (psd, pushsd, gsdx, gsdy) = w_sh_down.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, i_zero_id, i_one_f32, i_dummy, i_tab)?;
                     steps_m1.push(FlStep(peg, pusheg, gegx, gegy, true));
                     steps_m1.push(FlStep(peu, pusheu, geux, geuy, false));
                     steps_m1.push(FlStep(psd, pushsd, gsdx, gsdy, false));
@@ -730,7 +792,7 @@ impl FlintGpu {
                     let p_esw = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_SWIGLU_Q, kv_q8, &keep[i_ffn_gate], &keep[i_ffn_up], d, d, &keep[i_ffn_q8], &keep[i_ffn_sa], d, d)?);
                     steps_m1.push(FlStep(p_esw, q4_op_push(FL_OP_SWIGLU_Q, n_ff_exp as u32, (n_ff_exp / 32) as u32, 0, 0, 0, 0.0, 0.0), ((n_ff_exp / 32) as u32).div_ceil(8), k_exp as u32, true));
 
-                    let (ped, pushed, gedx, gedy) = w_down_exps.pipe_decode(gpu, &keep, &mut pipes, i_ffn_q8, i_ffn_sa, i_exp_ids, i_exp_rw, i_ffn_down, 1, k_exp as u32)?;
+                    let (ped, pushed, gedx, gedy) = w_down_exps.pipe_decode(gpu, &keep, &mut pipes, i_ffn_q8, i_ffn_sa, i_exp_ids, i_exp_rw, i_ffn_down, 1, k_exp as u32, i_tab)?;
                     steps_m1.push(FlStep(ped, pushed, gedx, gedy, true));
 
                     let p_mc = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_MOE_SHEXP_ADD_NORM_Q, kv_q8, &keep[i_ffn_down], &keep[i_sh_down], &keep[i_h], &keep[next_norm_buf], d, d, &keep[i_xn_q8], &keep[i_xn_sa])?);
@@ -740,7 +802,7 @@ impl FlintGpu {
         }
 
         // LM head (`output.weight`) + 2-stage argmax (note: final layer already computed `output_norm -> i_xn_q8, i_xn_sa`!)
-        let (plm, pushlm, glmx, glmy) = w_output.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_logits, i_zero_id, i_one_f32, i_dummy)?;
+        let (plm, pushlm, glmx, glmy) = w_output.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_logits, i_zero_id, i_one_f32, i_dummy, i_tab)?;
         let p_am1 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SOFTCAP_ARGMAX, &keep[i_logits], &keep[i_am_vals], d, &keep[i_am_idxs], d, d)?);
         let p_am2 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &keep[i_am_vals], d, d, &keep[i_am_idxs], &keep[i_argmax], d)?);
         let push_am1 = ink_op_push(OP_SOFTCAP_ARGMAX, vocab as u32, 0, vocab as u32, 0, 0, 0.0, 0.0);
@@ -769,7 +831,7 @@ impl FlintGpu {
 
         // ---- Build XMX CoopMat Prefill Engine (`PF_CHUNK = 2048` when ctx <= 65K, `1024` at 128K!) ----
         let prefill = if gpu.coopmat.supported {
-            Some(Self::build_prefill(cfg, gpu, &keep, &layers, ctx_aligned, swa_ring_len as u32, kv_q8, pf_n_cap, i_dummy, i_h, i_kv_swa, i_kv_glob, i_out_norm, &w_output, vocab)?)
+            Some(Self::build_prefill(cfg, gpu, &keep, &layers, ctx_aligned, swa_ring_len as u32, kv_q8, pf_n_cap, i_dummy, i_tab, i_h, i_kv_swa, i_kv_glob, i_out_norm, &w_output, vocab)?)
         } else {
             None
         };
@@ -812,6 +874,7 @@ impl FlintGpu {
         kv_q8: bool,
         n_cap: usize,
         i_dummy: usize,
+        i_tab: usize,
         i_h_m1: usize,
         i_kv_swa: usize,
         i_kv_glob: usize,
@@ -881,7 +944,7 @@ impl FlintGpu {
                 (bm, bn, bm_lg, bn_lg)
             };
             let fmt = w.mm_fmt()?;
-            let ws_buf = &keep[w.i_ws];
+            let ws_buf = if w.canon == Canonical::Nvfp4 { &keep[w.i_ws] } else { &keep[i_tab] };
             // Use 2x-throughput hardware FP16 accumulators on NVFP4 (prescaled w_scale*32) and F16!
             let f16_acc = matches!(w.canon, Canonical::Nvfp4 | Canonical::F16);
             let pi = push_pipe(pipes, pipe_q4_mm_acc(gpu, fmt, true, 0, bm, bn, f16_acc, &keep[w.ci], &keep[w.pi], x_buf, y_buf, ws_buf, d)?);
@@ -963,12 +1026,15 @@ impl FlintGpu {
 
                     // FP32 accumulators beat F16_ACC by 17.5 ms on weight-dequant-bound MoE (zero epilogue barrier!)
                     let moe_f16 = false;
-                    let pg32 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 0, w_gate_exps.moe_fmt()?, 32, true, moe_f16, &keep[w_gate_exps.ci], &keep[w_gate_exps.pi], &bufs[i_pf_xn_f16], &bufs[i_sslots], &bufs[i_ttab], d, &bufs[i_big1], &keep[w_gate_exps.i_ws])?);
-                    let pg64 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 0, w_gate_exps.moe_fmt()?, 64, true, moe_f16, &keep[w_gate_exps.ci], &keep[w_gate_exps.pi], &bufs[i_pf_xn_f16], &bufs[i_sslots], &bufs[i_ttab], d, &bufs[i_big1], &keep[w_gate_exps.i_ws])?);
-                    let pu32 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 1, w_up_exps.moe_fmt()?, 32, true, moe_f16, &keep[w_up_exps.ci], &keep[w_up_exps.pi], &bufs[i_pf_xn_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big1], &bufs[i_med0], &keep[w_up_exps.i_ws])?);
-                    let pu64 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 1, w_up_exps.moe_fmt()?, 64, true, moe_f16, &keep[w_up_exps.ci], &keep[w_up_exps.pi], &bufs[i_pf_xn_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big1], &bufs[i_med0], &keep[w_up_exps.i_ws])?);
-                    let pd32 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 2, w_down_exps.moe_fmt()?, 32, true, moe_f16, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], &keep[w_down_exps.i_ws])?);
-                    let pd64 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 2, w_down_exps.moe_fmt()?, 64, true, moe_f16, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], &keep[w_down_exps.i_ws])?);
+                    let ws_g = if w_gate_exps.canon == Canonical::Nvfp4 { &keep[w_gate_exps.i_ws] } else { &keep[i_tab] };
+                    let ws_u = if w_up_exps.canon == Canonical::Nvfp4 { &keep[w_up_exps.i_ws] } else { &keep[i_tab] };
+                    let ws_d = if w_down_exps.canon == Canonical::Nvfp4 { &keep[w_down_exps.i_ws] } else { &keep[i_tab] };
+                    let pg32 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 0, w_gate_exps.moe_fmt()?, 32, true, moe_f16, &keep[w_gate_exps.ci], &keep[w_gate_exps.pi], &bufs[i_pf_xn_f16], &bufs[i_sslots], &bufs[i_ttab], d, &bufs[i_big1], ws_g)?);
+                    let pg64 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 0, w_gate_exps.moe_fmt()?, 64, true, moe_f16, &keep[w_gate_exps.ci], &keep[w_gate_exps.pi], &bufs[i_pf_xn_f16], &bufs[i_sslots], &bufs[i_ttab], d, &bufs[i_big1], ws_g)?);
+                    let pu32 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 1, w_up_exps.moe_fmt()?, 32, true, moe_f16, &keep[w_up_exps.ci], &keep[w_up_exps.pi], &bufs[i_pf_xn_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big1], &bufs[i_med0], ws_u)?);
+                    let pu64 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 1, w_up_exps.moe_fmt()?, 64, true, moe_f16, &keep[w_up_exps.ci], &keep[w_up_exps.pi], &bufs[i_pf_xn_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big1], &bufs[i_med0], ws_u)?);
+                    let pd32 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 2, w_down_exps.moe_fmt()?, 32, true, moe_f16, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?);
+                    let pd64 = push_pipe(&mut pipes, pipe_q4_moe_mm_ws_acc(gpu, 2, w_down_exps.moe_fmt()?, 64, true, moe_f16, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?);
                     steps.push(FlPfStep::Moe { pi32: pg32, pi64: pg64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                     steps.push(FlPfStep::Moe { pi32: pu32, pi64: pu64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                     steps.push(FlPfStep::Moe { pi32: pd32, pi64: pd64, m: e as u32, k: n_ff_exp as u32, k_exp: k_exp as u32, bar: true });
@@ -986,7 +1052,8 @@ impl FlintGpu {
         let i_ver_logits = alloc_f32(&mut bufs, gpu, 16 * vocab)?;
         let i_ver_argmax = alloc_f32(&mut bufs, gpu, 16)?;
         let ver_norm_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_F16, kv_q8, &bufs[i_pf_h], &keep[i_out_norm], &bufs[i_pf_xn_f16], d, d, d, d, d)?);
-        let ver_out_pi = push_pipe(&mut pipes, pipe_q4_mm_acc(gpu, w_out.mm_fmt()?, true, 0, 128, 16, false, &keep[w_out.ci], &keep[w_out.pi], &bufs[i_pf_xn_f16], &bufs[i_ver_logits], &keep[w_out.i_ws], d)?);
+        let ver_out_ws = if w_out.canon == Canonical::Nvfp4 { &keep[w_out.i_ws] } else { &keep[i_tab] };
+        let ver_out_pi = push_pipe(&mut pipes, pipe_q4_mm_acc(gpu, w_out.mm_fmt()?, true, 0, 128, 16, false, &keep[w_out.ci], &keep[w_out.pi], &bufs[i_pf_xn_f16], &bufs[i_ver_logits], ver_out_ws, d)?);
         let ver_am_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_ARGMAX_ROWS, kv_q8, &bufs[i_ver_logits], d, d, &bufs[i_ver_argmax], d, d, d, d)?);
 
         let attn_bq = if gpu.coopmat.f16_m == 16 || gpu.subgroup.0 >= 32 { 64u32 } else { 32u32 };

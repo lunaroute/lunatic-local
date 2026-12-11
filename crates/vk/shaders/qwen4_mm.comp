@@ -14,7 +14,9 @@
 //   SmallM: BM=32,  BN=64,  WG=128 ( 8 sgs: 2x4 -> RM=2, CN=1 = 2 tiles/sg, great for split-K)
 //   Required subgroup size = 16.
 //
-// Formats (FMT=id0): 0=Q8_0, 1=Q4_K, 2=Q5_K, 3=Q6_K, 4=BF16, 5=F32
+// Formats (FMT=id0): 0=Q8_0, 1=Q4_K, 2=Q5_K, 3=Q6_K, 4=BF16, 5=F32, 6=F16, 7=NVFP4, 8=IQ4_XS,
+//   9=IQ2_S, 10=IQ3_XXS, 11=IQ3_S, 12=Q2_K, 13=Q3_K, 14=IQ2_XS, 15=IQ2_XXS, 16=IQ1_S, 17=IQ1_M,
+//   18=Q4_0, 19=Q4_1, 20=Q5_0, 21=Q5_1, 22=IQ4_NL
 // Input X (X_F16=id1): 0=F32, 1=packed F16
 // Output (OUT_MODE=id2): 0=F32, 1=packed F16, 2=Fused HC_UP_MIX
 #extension GL_EXT_control_flow_attributes : enable
@@ -99,6 +101,15 @@ void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
         sc = (p8(s + j + 4u) & 0xFu) | ((p8(s + j - 4u) >> 6u) << 4u);
         mn = (p8(s + j + 4u) >> 4u) | ((p8(s + j) >> 6u) << 4u);
     }
+}
+
+void unpack_iq_scaled(uint g, uint sgn4, float dl, out f16vec2 w0, out f16vec2 w1) {
+    w0 = f16vec2(
+        float(g & 0xFFu)          * (((sgn4 & 1u) != 0u) ? -dl : dl),
+        float((g >>  8u) & 0xFFu) * (((sgn4 & 2u) != 0u) ? -dl : dl));
+    w1 = f16vec2(
+        float((g >> 16u) & 0xFFu) * (((sgn4 & 4u) != 0u) ? -dl : dl),
+        float((g >> 24u) & 0xFFu) * (((sgn4 & 8u) != 0u) ? -dl : dl));
 }
 
 void load_w_tile(uint r_base, uint k0, uint total_rows) {
@@ -264,6 +275,195 @@ void load_w_tile(uint r_base, uint k0, uint total_rows) {
             sh_a[sb_dst + sub * 2u + 1u]      = f16vec2(vec2(IQ4NL_LUT[(nlo >> 16u) & 15u], IQ4NL_LUT[(nlo >> 24u) & 15u]) * dl);
             sh_a[sb_dst + 8u + sub * 2u + 0u] = f16vec2(vec2(IQ4NL_LUT[nhi & 15u],         IQ4NL_LUT[(nhi >>  8u) & 15u]) * dl);
             sh_a[sb_dst + 8u + sub * 2u + 1u] = f16vec2(vec2(IQ4NL_LUT[(nhi >> 16u) & 15u], IQ4NL_LUT[(nhi >> 24u) & 15u]) * dl);
+        } else if (FMT == 9u) {
+            // IQ2_S (64B codes + 18B params per 256-elem block; tab in aux_in)
+            uint n_blk256 = pc.K >> 8u;
+            uint blk_idx = row * n_blk256 + (blk32 >> 3u);
+            uint ib = blk32 & 7u;
+            uint cb = blk_idx * 64u, pb = blk_idx * 18u;
+            float d = h16_p(pb);
+            uint scb = p8(pb + 10u + ib);
+            float dl = d * (0.5 + float((sub < 2u) ? (scb & 0xFu) : (scb >> 4u))) * 0.25;
+            uint qh = p8(pb + 2u + ib);
+            uint idx = ((c.codes[(cb + 4u * ib) >> 2u] >> (8u * sub)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
+            uint sgn = (c.codes[(cb + 32u + 4u * ib) >> 2u] >> (8u * sub)) & 0xFFu;
+            f16vec2 w0, w1, w2, w3;
+            unpack_iq_scaled(aux_in.u[1672u + idx], sgn & 0xFu, dl, w0, w1);
+            unpack_iq_scaled(aux_in.u[2696u + idx], sgn >> 4u,  dl, w2, w3);
+            sh_a[dst + 0u] = w0; sh_a[dst + 1u] = w1; sh_a[dst + 2u] = w2; sh_a[dst + 3u] = w3;
+        } else if (FMT == 10u) {
+            // IQ3_XXS (96B codes + 2B params per 256-elem block; tab in aux_in)
+            uint n_blk256 = pc.K >> 8u;
+            uint blk_idx = row * n_blk256 + (blk32 >> 3u);
+            uint ib = blk32 & 7u;
+            uint cb = blk_idx * 96u, pb = blk_idx * 2u;
+            uint aux = c.codes[(cb + 64u + 4u * ib) >> 2u];
+            float db = h16_p(pb) * (0.5 + float(aux >> 28u)) * 0.5;
+            uint idx_pair = (c.codes[((cb + 8u * ib) >> 2u) + (sub >> 1u)] >> (16u * (sub & 1u))) & 0xFFFFu;
+            uint sgn = aux_in.u[8u + ((aux >> (7u * sub)) & 127u)];
+            f16vec2 w0, w1, w2, w3;
+            unpack_iq_scaled(aux_in.u[3720u + (idx_pair & 0xFFu)], sgn & 0xFu, db, w0, w1);
+            unpack_iq_scaled(aux_in.u[3720u + (idx_pair >> 8u)],   sgn >> 4u,  db, w2, w3);
+            sh_a[dst + 0u] = w0; sh_a[dst + 1u] = w1; sh_a[dst + 2u] = w2; sh_a[dst + 3u] = w3;
+        } else if (FMT == 11u) {
+            // IQ3_S (64B codes + 46B params per 256-elem block; tab in aux_in)
+            uint n_blk256 = pc.K >> 8u;
+            uint blk_idx = row * n_blk256 + (blk32 >> 3u);
+            uint ib = blk32 & 7u;
+            uint cb = blk_idx * 64u, pb = blk_idx * 46u;
+            uint hi2 = ib >> 1u, hf = ib & 1u;
+            float db = h16_p(pb) * float(1 + 2 * int((p8(pb + 42u + hi2) >> (4u * hf)) & 0xFu));
+            uint qhb = p8(pb + 2u + 2u * hi2 + hf);
+            uint qo = 16u * hi2 + 8u * hf, so = 8u * hi2 + 4u * hf;
+            uint idx_pair = (c.codes[((cb + qo) >> 2u) + (sub >> 1u)] >> (16u * (sub & 1u))) & 0xFFFFu;
+            uint i1 = (idx_pair & 0xFFu) | ((qhb << (8u - 2u * sub)) & 0x100u);
+            uint i2 = (idx_pair >> 8u)   | ((qhb << (7u - 2u * sub)) & 0x100u);
+            uint sgn = p8(pb + 10u + so + sub);
+            f16vec2 w0, w1, w2, w3;
+            unpack_iq_scaled(aux_in.u[3976u + i1], sgn & 0xFu, db, w0, w1);
+            unpack_iq_scaled(aux_in.u[3976u + i2], sgn >> 4u,  db, w2, w3);
+            sh_a[dst + 0u] = w0; sh_a[dst + 1u] = w1; sh_a[dst + 2u] = w2; sh_a[dst + 3u] = w3;
+        } else if (FMT == 12u) {
+            // Q2_K (64B codes + 20B params per 256-elem block)
+            uint n_blk256 = pc.K >> 8u;
+            uint blk_idx = row * n_blk256 + (blk32 >> 3u);
+            uint ib = blk32 & 7u;
+            uint pb = blk_idx * 20u;
+            float d = h16_p(pb + 16u), dmin = h16_p(pb + 18u);
+            uint sc = p8(pb + ib * 2u + (sub >> 1u));
+            float dl = d * float(sc & 15u), ml = dmin * float(sc >> 4u);
+            uint qo = ((blk_idx * 64u + (ib >> 2u) * 32u) >> 2u) + sub * 2u;
+            uint sh = (ib & 3u) * 2u;
+            uint q0 = (c.codes[qo]      >> sh) & 0x03030303u;
+            uint q1 = (c.codes[qo + 1u] >> sh) & 0x03030303u;
+            sh_a[dst + 0u] = f16vec2(vec2(float(q0 & 3u),         float((q0 >>  8u) & 3u)) * dl - ml);
+            sh_a[dst + 1u] = f16vec2(vec2(float((q0 >> 16u) & 3u), float((q0 >> 24u) & 3u)) * dl - ml);
+            sh_a[dst + 2u] = f16vec2(vec2(float(q1 & 3u),         float((q1 >>  8u) & 3u)) * dl - ml);
+            sh_a[dst + 3u] = f16vec2(vec2(float((q1 >> 16u) & 3u), float((q1 >> 24u) & 3u)) * dl - ml);
+        } else if (FMT == 13u) {
+            // Q3_K (96B codes + 14B params per 256-elem block)
+            uint n_blk256 = pc.K >> 8u;
+            uint blk_idx = row * n_blk256 + (blk32 >> 3u);
+            uint ib = blk32 & 7u;
+            uint pb = blk_idx * 14u;
+            float d_all = h16_p(pb + 12u);
+            uint sc0 = p8(pb)    | (p8(pb+1u)<<8u) | (p8(pb+2u)<<16u)  | (p8(pb+3u)<<24u);
+            uint sc1 = p8(pb+4u) | (p8(pb+5u)<<8u) | (p8(pb+6u)<<16u)  | (p8(pb+7u)<<24u);
+            uint tmp = p8(pb+8u) | (p8(pb+9u)<<8u) | (p8(pb+10u)<<16u) | (p8(pb+11u)<<24u);
+            uint km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+            uint aux[4] = uint[4](
+                (sc0 & km2) | ((tmp & km1) << 4u),
+                (sc1 & km2) | (((tmp >> 2u) & km1) << 4u),
+                ((sc0 >> 4u) & km2) | (((tmp >> 4u) & km1) << 4u),
+                ((sc1 >> 4u) & km2) | (((tmp >> 6u) & km1) << 4u)
+            );
+            uint is_idx = ib * 2u + (sub >> 1u);
+            float dl = d_all * float(int((aux[is_idx >> 2u] >> ((is_idx & 3u) * 8u)) & 0xFFu) - 32);
+            uint cb = blk_idx * 96u, shift = (ib & 3u) * 2u;
+            uint hb = (cb >> 2u) + sub * 2u, qb = ((cb + 32u + (ib >> 2u) * 32u) >> 2u) + sub * 2u;
+            uint q0 = ((c.codes[qb]      >> shift) & 0x03030303u) | (((c.codes[hb]      >> ib) & 0x01010101u) << 2u);
+            uint q1 = ((c.codes[qb + 1u] >> shift) & 0x03030303u) | (((c.codes[hb + 1u] >> ib) & 0x01010101u) << 2u);
+            sh_a[dst + 0u] = f16vec2(vec2(float(int(q0 & 7u) - 4),         float(int((q0 >>  8u) & 7u) - 4)) * dl);
+            sh_a[dst + 1u] = f16vec2(vec2(float(int((q0 >> 16u) & 7u) - 4), float(int((q0 >> 24u) & 7u) - 4)) * dl);
+            sh_a[dst + 2u] = f16vec2(vec2(float(int(q1 & 7u) - 4),         float(int((q1 >>  8u) & 7u) - 4)) * dl);
+            sh_a[dst + 3u] = f16vec2(vec2(float(int((q1 >> 16u) & 7u) - 4), float(int((q1 >> 24u) & 7u) - 4)) * dl);
+        } else if (FMT == 14u || FMT == 15u) {
+            // 14=IQ2_XS (64B+10B), 15=IQ2_XXS (64B+2B)
+            uint n_blk256 = pc.K >> 8u;
+            uint blk_idx = row * n_blk256 + (blk32 >> 3u);
+            uint ib = blk32 & 7u;
+            uint cb = blk_idx * 64u;
+            float dl;
+            uint idx, sgn;
+            if (FMT == 14u) {
+                uint pb = blk_idx * 10u;
+                uint scb = p8(pb + 2u + ib);
+                dl = h16_p(pb) * (0.5 + float((sub < 2u) ? (scb & 0xFu) : (scb >> 4u))) * 0.25;
+                uint qv = (c.codes[((cb + 8u * ib) >> 2u) + (sub >> 1u)] >> (16u * (sub & 1u))) & 0xFFFFu;
+                idx = qv & 511u;
+                sgn = aux_in.u[8u + (qv >> 9u)];
+            } else {
+                uint pb = blk_idx * 2u;
+                uint w_lo = c.codes[(cb + 8u * ib) >> 2u];
+                uint w_hi = c.codes[((cb + 8u * ib) >> 2u) + 1u];
+                dl = h16_p(pb) * (0.5 + float(w_hi >> 28u)) * 0.25;
+                idx = (w_lo >> (8u * sub)) & 0xFFu;
+                sgn = aux_in.u[8u + ((w_hi >> (7u * sub)) & 127u)];
+            }
+            uint GL = (FMT == 14u) ? 648u : 136u;
+            uint GH = (FMT == 14u) ? 1160u : 392u;
+            f16vec2 w0, w1, w2, w3;
+            unpack_iq_scaled(aux_in.u[GL + idx], sgn & 0xFu, dl, w0, w1);
+            unpack_iq_scaled(aux_in.u[GH + idx], sgn >> 4u,  dl, w2, w3);
+            sh_a[dst + 0u] = w0; sh_a[dst + 1u] = w1; sh_a[dst + 2u] = w2; sh_a[dst + 3u] = w3;
+        } else if (FMT == 16u || FMT == 17u) {
+            // 16=IQ1_S (32B+18B), 17=IQ1_M (32B+24B)
+            uint PB = (FMT == 16u) ? 18u : 24u;
+            uint n_blk256 = pc.K >> 8u;
+            uint blk_idx = row * n_blk256 + (blk32 >> 3u);
+            uint ib = blk32 & 7u;
+            uint cb = blk_idx * 32u, pb = blk_idx * PB;
+            uint qs_b = (c.codes[(cb + 4u * ib) >> 2u] >> (8u * sub)) & 0xFFu;
+            float dl, dv;
+            uint gidx;
+            if (FMT == 16u) {
+                uint qh_ib = p8(pb + 2u + 2u * ib) | (p8(pb + 3u + 2u * ib) << 8u);
+                dl = h16_p(pb) * float(2u * ((qh_ib >> 12u) & 7u) + 1u);
+                dv = ((qh_ib & 0x8000u) != 0u) ? -0.125 : 0.125;
+                gidx = qs_b | (((qh_ib >> (3u * sub)) & 7u) << 8u);
+            } else {
+                uint sc0 = p8(pb + 16u) | (p8(pb + 17u) << 8u);
+                uint sc1 = p8(pb + 18u) | (p8(pb + 19u) << 8u);
+                uint sc2 = p8(pb + 20u) | (p8(pb + 21u) << 8u);
+                uint sc3 = p8(pb + 22u) | (p8(pb + 23u) << 8u);
+                uint d_bits = (sc0 >> 12u) | ((sc1 >> 8u) & 0x00F0u) | ((sc2 >> 4u) & 0x0F00u) | (sc3 & 0xF000u);
+                float d = unpackHalf2x16(d_bits).x;
+                uint sw = ((ib >> 1u) == 0u) ? sc0 : (((ib >> 1u) == 1u) ? sc1 : (((ib >> 1u) == 2u) ? sc2 : sc3));
+                uint sh = 6u * (ib & 1u) + ((sub < 2u) ? 0u : 3u);
+                dl = d * float(2u * ((sw >> sh) & 7u) + 1u);
+                uint qhb = p8(pb + 2u * ib + (sub >> 1u));
+                gidx = qs_b | (((sub & 1u) == 0u) ? ((qhb << 8u) & 0x700u) : ((qhb << 4u) & 0x700u));
+                dv = ((qhb & (((sub & 1u) == 0u) ? 0x08u : 0x80u)) != 0u) ? -0.125 : 0.125;
+            }
+            int g1 = int(aux_in.u[4488u + gidx]);
+            int g2 = int(aux_in.u[6536u + gidx]);
+            sh_a[dst + 0u] = f16vec2((float(bitfieldExtract(g1,  0, 8)) + dv) * dl, (float(bitfieldExtract(g1,  8, 8)) + dv) * dl);
+            sh_a[dst + 1u] = f16vec2((float(bitfieldExtract(g1, 16, 8)) + dv) * dl, (float(bitfieldExtract(g1, 24, 8)) + dv) * dl);
+            sh_a[dst + 2u] = f16vec2((float(bitfieldExtract(g2,  0, 8)) + dv) * dl, (float(bitfieldExtract(g2,  8, 8)) + dv) * dl);
+            sh_a[dst + 3u] = f16vec2((float(bitfieldExtract(g2, 16, 8)) + dv) * dl, (float(bitfieldExtract(g2, 24, 8)) + dv) * dl);
+        } else if (FMT >= 18u && FMT <= 22u) {
+            // 18=Q4_0, 19=Q4_1, 20=Q5_0, 21=Q5_1, 22=IQ4_NL (32-elem blocks)
+            uint PB = (FMT == 18u || FMT == 22u) ? 2u : ((FMT == 19u) ? 4u : ((FMT == 20u) ? 6u : 8u));
+            uint b32 = row * n_blk32 + blk32;
+            uint pb = b32 * PB;
+            float d = h16_p(pb);
+            float mv = (FMT == 18u) ? (-8.0 * d) : ((FMT == 20u) ? (-16.0 * d) : ((FMT == 22u) ? 0.0 : h16_p(pb + 2u)));
+            uint qh = (FMT == 20u) ? (p8(pb+2u)|(p8(pb+3u)<<8u)|(p8(pb+4u)<<16u)|(p8(pb+5u)<<24u))
+                    : ((FMT == 21u) ? (p8(pb+4u)|(p8(pb+5u)<<8u)|(p8(pb+6u)<<16u)|(p8(pb+7u)<<24u)) : 0u);
+            uint sh = (sub >> 1u) * 4u;
+            uint co = b32 * 4u + (sub & 1u) * 2u;
+            uint w0 = (c.codes[co]      >> sh) & 0x0F0F0F0Fu;
+            uint w1 = (c.codes[co + 1u] >> sh) & 0x0F0F0F0Fu;
+            if (FMT == 22u) {
+                sh_a[dst + 0u] = f16vec2(vec2(IQ4NL_LUT[w0 & 15u],         IQ4NL_LUT[(w0 >>  8u) & 15u]) * d);
+                sh_a[dst + 1u] = f16vec2(vec2(IQ4NL_LUT[(w0 >> 16u) & 15u], IQ4NL_LUT[(w0 >> 24u) & 15u]) * d);
+                sh_a[dst + 2u] = f16vec2(vec2(IQ4NL_LUT[w1 & 15u],         IQ4NL_LUT[(w1 >>  8u) & 15u]) * d);
+                sh_a[dst + 3u] = f16vec2(vec2(IQ4NL_LUT[(w1 >> 16u) & 15u], IQ4NL_LUT[(w1 >> 24u) & 15u]) * d);
+            } else {
+                uint hb = (qh >> (sub * 8u)) & 0xFFu;
+                float f0 = float((w0 & 15u)         | (((hb >> 0u) & 1u) << 4u));
+                float f1 = float(((w0 >>  8u) & 15u) | (((hb >> 1u) & 1u) << 4u));
+                float f2 = float(((w0 >> 16u) & 15u) | (((hb >> 2u) & 1u) << 4u));
+                float f3 = float(((w0 >> 24u) & 15u) | (((hb >> 3u) & 1u) << 4u));
+                float f4 = float((w1 & 15u)         | (((hb >> 4u) & 1u) << 4u));
+                float f5 = float(((w1 >>  8u) & 15u) | (((hb >> 5u) & 1u) << 4u));
+                float f6 = float(((w1 >> 16u) & 15u) | (((hb >> 6u) & 1u) << 4u));
+                float f7 = float(((w1 >> 24u) & 15u) | (((hb >> 7u) & 1u) << 4u));
+                sh_a[dst + 0u] = f16vec2(vec2(f0, f1) * d + mv);
+                sh_a[dst + 1u] = f16vec2(vec2(f2, f3) * d + mv);
+                sh_a[dst + 2u] = f16vec2(vec2(f4, f5) * d + mv);
+                sh_a[dst + 3u] = f16vec2(vec2(f6, f7) * d + mv);
+            }
         } else {
             uint off = row * pc.K + k0 + sub * 8u;
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
