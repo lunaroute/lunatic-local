@@ -22,90 +22,7 @@ use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 struct FlStep(usize, Vec<u8>, u32, u32, bool);
 
-/// 64 KiB O(1) 2-way associative multi-order (`4`-gram + `3`-gram) suffix table for lossless
-/// `w <= 16` burst speculative decoding on Flint (code edits, JSON, refactors, multi-turn!).
-struct FlintSuffixTable {
-    hist: Vec<u32>,
-    t4: Vec<[(u64, u32); 2]>,
-    t3: Vec<[(u64, u32); 2]>,
-}
-
-impl FlintSuffixTable {
-    const MASK: usize = 4095;
-    fn new() -> Self {
-        Self {
-            hist: Vec::with_capacity(8192),
-            t4: vec![[(0, 0); 2]; Self::MASK + 1],
-            t3: vec![[(0, 0); 2]; Self::MASK + 1],
-        }
-    }
-    fn clear(&mut self) {
-        self.hist.clear();
-        self.t4.fill([(0, 0); 2]);
-        self.t3.fill([(0, 0); 2]);
-    }
-    #[inline]
-    fn h4(a: u32, b: u32, c: u32, d: u32) -> u64 {
-        let mut x = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
-            ^ (d as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-        x ^= x >> 30;
-        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x ^ (x >> 27)
-    }
-    #[inline]
-    fn h3(a: u32, b: u32, c: u32) -> u64 {
-        Self::h4(a, b, c, 0x517C_C1B7)
-    }
-    fn push_tokens(&mut self, toks: &[u32]) {
-        for &t in toks {
-            self.hist.push(t);
-            let n = self.hist.len();
-            if n >= 4 {
-                let key = Self::h4(self.hist[n - 4], self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]);
-                let b = &mut self.t4[(key as usize) & Self::MASK];
-                b[1] = b[0];
-                b[0] = (key, n as u32);
-            }
-            if n >= 3 {
-                let key = Self::h3(self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]);
-                let b = &mut self.t3[(key as usize) & Self::MASK];
-                b[1] = b[0];
-                b[0] = (key, n as u32);
-            }
-        }
-    }
-    /// Propose up to `max_w` (`<= 16`) tokens `[cur_tok, d1, d2, ...]` from exact 4-gram / 3-gram match.
-    /// Returns `0` if no continuation of length >= 3 is found.
-    fn propose(&self, cur_tok: u32, out: &mut [u32; 16], max_w: usize) -> usize {
-        let n = self.hist.len();
-        if n < 3 || max_w < 4 {
-            return 0;
-        }
-        // Only fire WMMA burst verification on strong 4-gram matches with >= 6 contiguous continuation tokens
-        // (zero overhead on novel prose/thinking, 2-3x burst speedup on code edits, JSON, and refactors!).
-        let max_ext = max_w - 1;
-        let k4 = Self::h4(self.hist[n - 3], self.hist[n - 2], self.hist[n - 1], cur_tok);
-        for &(ek, pos) in &self.t4[(k4 as usize) & Self::MASK] {
-            let p = pos as usize;
-            if ek == k4 && p >= 4 && p + 6 <= n
-                && self.hist[p - 4] == self.hist[n - 3]
-                && self.hist[p - 3] == self.hist[n - 2]
-                && self.hist[p - 2] == self.hist[n - 1]
-                && self.hist[p - 1] == cur_tok
-            {
-                let avail = (n - p).min(max_ext);
-                if avail >= 6 {
-                    out[0] = cur_tok;
-                    out[1..1 + avail].copy_from_slice(&self.hist[p..p + avail]);
-                    return 1 + avail;
-                }
-            }
-        }
-        0
-    }
-}
+use crate::suffix::{suffix_enabled, SuffixDrafter};
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
     pipes.push(p);
@@ -471,7 +388,7 @@ struct FlLayerW {
 enum FlPfStep {
     Mm { pi: usize, pi_lg: usize, pi_b16: usize, m: u32, k: u32, bm: u32, bn: u32, bm_lg: u32, bn_lg: u32, bar: bool },
     Moe { pi32: usize, pi64: usize, m: u32, k: u32, k_exp: u32, bar: bool },
-    Attn { pi: usize, b_p0: usize, b_p1: usize, kv_slot: u32, kv_len: u32, n_swa: u32, n_pool: u32, bar: bool },
+    Attn { pi: usize, b_p0: usize, b_p1: usize, kv_slot: u32, kv_len: u32, n_swa: u32, #[allow(dead_code)] n_pool: u32, bar: bool },
     Op { pi: usize, push: Vec<u8>, gx: u32, gy_is_n: bool, bar: bool },
     MoeSort { pi: usize, k_exp: u32, n_exp: u32, bar: bool },
     CopyLast { pi: usize, n_embd: u32, bar: bool },
@@ -534,6 +451,7 @@ pub struct FlintGpu {
     gpu_kv_tokens: Vec<u32>,
     prefix_slots: Vec<FlPrefixSlot>,
     next_prefix_evict: usize,
+    shadow_views: Vec<Vec<u32>>,
 }
 
 impl FlintGpu {
@@ -860,6 +778,7 @@ impl FlintGpu {
             gpu_kv_tokens: Vec::new(),
             prefix_slots,
             next_prefix_evict: 0,
+            shadow_views: Vec::new(),
         })
     }
 
@@ -1048,15 +967,15 @@ impl FlintGpu {
         let p_cp = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_COPY_LAST, kv_q8, &bufs[i_pf_h], &keep[i_h_m1], d, d, d, d, d, d)?);
         steps.push(FlPfStep::CopyLast { pi: p_cp, n_embd: e as u32, bar: true });
 
-        // Burst speculative verification head (`w <= 16` -> final RMSNorm_F16 + WMMA lm_head + multi-row argmax)
-        let i_ver_logits = alloc_f32(&mut bufs, gpu, 16 * vocab)?;
-        let i_ver_argmax = alloc_f32(&mut bufs, gpu, 16)?;
+        // Burst speculative verification head (`w <= 32` -> final RMSNorm_F16 + XMX/WMMA lm_head + multi-row argmax)
+        let i_ver_logits = alloc_f32(&mut bufs, gpu, 32 * vocab)?;
+        let i_ver_argmax = alloc_f32(&mut bufs, gpu, 32)?;
         let ver_norm_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_F16, kv_q8, &bufs[i_pf_h], &keep[i_out_norm], &bufs[i_pf_xn_f16], d, d, d, d, d)?);
         let ver_out_ws = if w_out.canon == Canonical::Nvfp4 { &keep[w_out.i_ws] } else { &keep[i_tab] };
-        let ver_out_pi = push_pipe(&mut pipes, pipe_q4_mm_acc(gpu, w_out.mm_fmt()?, true, 0, 128, 16, false, &keep[w_out.ci], &keep[w_out.pi], &bufs[i_pf_xn_f16], &bufs[i_ver_logits], ver_out_ws, d)?);
+        let ver_out_pi = push_pipe(&mut pipes, pipe_q4_mm_acc(gpu, w_out.mm_fmt()?, true, 0, 128, 32, false, &keep[w_out.ci], &keep[w_out.pi], &bufs[i_pf_xn_f16], &bufs[i_ver_logits], ver_out_ws, d)?);
         let ver_am_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_ARGMAX_ROWS, kv_q8, &bufs[i_ver_logits], d, d, &bufs[i_ver_argmax], d, d, d, d)?);
 
-        let attn_bq = if gpu.coopmat.f16_m == 16 || gpu.subgroup.0 >= 32 { 64u32 } else { 32u32 };
+        let attn_bq = if gpu.coopmat.f16_m == 16 || (gpu.coopmat.f16_m != 8 && gpu.subgroup.0 >= 32) { 64u32 } else { 32u32 };
         Ok(FlPrefill {
             pipes,
             bufs,
@@ -1279,6 +1198,11 @@ impl FlintGpu {
         Ok((logits, hit))
     }
 
+    /// Attach re-tokenized shadow views (JSON-escaped / diff-prefixed) for the next `generate_stream` call.
+    pub fn set_shadow_views(&mut self, views: Vec<Vec<u32>>) {
+        self.shadow_views = views;
+    }
+
     pub fn generate_stream(
         &mut self,
         gpu: &Gpu,
@@ -1316,36 +1240,35 @@ impl FlintGpu {
 
         let mut dec_gpu_secs = 0.0f64;
         let mut emitted = 0usize;
-        let use_pld = greedy && self.prefill.is_some() && std::env::var("FLINT_SPEC").as_deref() == Ok("1");
+        let use_pld = greedy && self.prefill.is_some() && suffix_enabled();
+        let shadow_views = std::mem::take(&mut self.shadow_views);
         if use_pld {
-            let mut suffix = FlintSuffixTable::new();
-            suffix.push_tokens(prompt);
+            let mut suffix = SuffixDrafter::new(&self.tok_hist).with_shadow_views(&shadow_views);
             let mut cur_tok = next_tok;
-            let mut draft_buf = [0u32; 16];
             while emitted < max_new {
                 emitted += 1;
                 if !sink(cur_tok) || emitted >= max_new || pos >= self.ctx {
                     break;
                 }
-                let rem_budget = (max_new - emitted).min((self.ctx - pos) as usize).min(16);
-                let prop_w = if rem_budget >= 4 {
-                    suffix.propose(cur_tok, &mut draft_buf, rem_budget)
+                let rem_budget = (max_new - emitted).min((self.ctx - pos) as usize).min(32);
+                let (burst, confident) = if rem_budget >= 5 {
+                    suffix.propose(cur_tok, rem_budget)
                 } else {
-                    0
+                    (Vec::new(), false)
                 };
-                if prop_w >= 4 {
-                    // Verify `prop_w` tokens in ONE RDNA 3.5 WMMA burst!
-                    let (ver_toks, secs) = self.verify_burst(gpu, &draft_buf[..prop_w], pos)?;
+                if confident && burst.len() >= 5 {
+                    let prop_w = burst.len();
+                    let (ver_toks, secs) = self.verify_burst(gpu, &burst, pos)?;
                     dec_gpu_secs += secs;
                     let mut n_acc = 0usize;
-                    while n_acc + 1 < prop_w && ver_toks[n_acc] == draft_buf[n_acc + 1] {
+                    while n_acc + 1 < prop_w && ver_toks[n_acc] == burst[n_acc + 1] {
                         n_acc += 1;
                     }
                     let bonus = ver_toks[n_acc];
-                    // Emit accepted drafts `[1..=n_acc]` and update history/pos
+                    suffix.on_verified(n_acc, bonus);
                     let mut stopped = false;
-                    for &t in &draft_buf[1..=n_acc] {
-                        suffix.push_tokens(&[cur_tok]);
+                    for &t in &burst[1..=n_acc] {
+                        suffix.push(cur_tok);
                         pos += 1;
                         cur_tok = t;
                         emitted += 1;
@@ -1357,16 +1280,15 @@ impl FlintGpu {
                     if stopped {
                         break;
                     }
-                    suffix.push_tokens(&[cur_tok]);
+                    suffix.push(cur_tok);
                     pos += 1;
-                    // Truncate KV/hist to exact committed length `pos`
                     self.tok_hist.truncate(pos as usize);
                     self.gpu_kv_tokens.truncate(pos as usize);
                     cur_tok = bonus;
                 } else {
                     let (arg, secs) = self.step(gpu, cur_tok, pos)?;
                     dec_gpu_secs += secs;
-                    suffix.push_tokens(&[cur_tok]);
+                    suffix.push(cur_tok);
                     cur_tok = arg;
                     pos += 1;
                 }
@@ -1393,7 +1315,7 @@ impl FlintGpu {
         Ok((prefill_secs, dec_gpu_secs, emitted))
     }
 
-    /// Verify a burst of `w` (`2..=16`) tokens at `pos` in ONE WMMA pass, returning `[w]` greedy argmax predictions.
+    /// Verify a burst of `w` (`2..=32`) tokens at `pos` in ONE XMX/WMMA pass, returning `[w]` greedy argmax predictions.
     fn verify_burst(&mut self, gpu: &Gpu, toks: &[u32], pos: u32) -> Result<(Vec<u32>, f64)> {
         let w = toks.len();
         let e = self.cfg.n_embd as usize;

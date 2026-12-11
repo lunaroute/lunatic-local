@@ -132,7 +132,7 @@ void main() {
         float o_tot = 0.0;
         for (uint s = 0u; s < sk; ++s) {
             if (ls[s] > 0.0) {
-                float w = exp(ms[s] - m_tot);
+                float w = exp2(ms[s] - m_tot);
                 l_tot += ls[s] * w;
                 uint o_off = ((tok_m * sk + s) * pc.n_head + h) * HD + tid;
                 o_tot += b1f.f[o_off] * w;
@@ -223,14 +223,16 @@ void main() {
     uint slot_stride = 2u * pc.n_kv * head_u32;
     uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
 
-    // Load up to 8 GQA query heads (pre-scaled by 1/sqrt(256)) into sh_q
+    // Load up to 8 GQA query heads (pre-scaled by 1/sqrt(256) * log2(e) for hardware exp2!) into sh_q
     {
+        const float LOG2E = 1.4426950408889634;
+        float q_scale = pc.scale * LOG2E;
         uint dst = sg * SD;
         if (sg < gqa_n) {
             uint qb_base = ((tok_m * pc.n_head) + h0 + sg) * HD;
             [[unroll]] for (uint p = 0u; p < 8u; ++p) {
                 uint k2 = p * 16u + lane;
-                sh_q[dst + k2] = f16vec2(vec2(b0f.f[qb_base + k2 * 2u], b0f.f[qb_base + k2 * 2u + 1u]) * pc.scale);
+                sh_q[dst + k2] = f16vec2(vec2(b0f.f[qb_base + k2 * 2u], b0f.f[qb_base + k2 * 2u + 1u]) * q_scale);
             }
         } else {
             [[unroll]] for (uint p = 0u; p < 8u; ++p) {
@@ -316,9 +318,9 @@ void main() {
             float m_old = sh_m[sg];
             if (m_blk > -1e30) {
                 float m_new = max(m_old, m_blk);
-                float alpha = (m_old > -1e30) ? exp(m_old - m_new) : 0.0;
-                float p0 = (s0 > -1e30) ? exp(s0 - m_new) : 0.0;
-                float p1 = (s1 > -1e30) ? exp(s1 - m_new) : 0.0;
+                float alpha = (m_old > -1e30) ? exp2(m_old - m_new) : 0.0;
+                float p0 = (s0 > -1e30) ? exp2(s0 - m_new) : 0.0;
+                float p1 = (s1 > -1e30) ? exp2(s1 - m_new) : 0.0;
                 float l_blk = subgroupAdd(p0 + p1);
                 sh_p[sg * SC + lane] = f16vec2(p0, p1);
                 if (lane == 0u) {
@@ -346,10 +348,16 @@ void main() {
         }
         barrier();
 
-        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
-            float a = sh_alpha[e];
-            o0[e] *= a;
-            o1[e] *= a;
+        bool any_rescale = (sh_alpha[0] != 1.0) || (sh_alpha[1] != 1.0)
+                        || (sh_alpha[2] != 1.0) || (sh_alpha[3] != 1.0)
+                        || (sh_alpha[4] != 1.0) || (sh_alpha[5] != 1.0)
+                        || (sh_alpha[6] != 1.0) || (sh_alpha[7] != 1.0);
+        if (any_rescale) {
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                float a = sh_alpha[e];
+                o0[e] *= a;
+                o1[e] *= a;
+            }
         }
         [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
             coopMatLoad(ma, sh_p, ks * 8u, SC, gl_CooperativeMatrixLayoutRowMajor);

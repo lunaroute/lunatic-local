@@ -31,6 +31,7 @@ mod qwen35_prefill;
 pub mod qwen4;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_gpu;
+pub mod suffix;
 #[cfg(feature = "vulkan")]
 mod qwen4_prefill;
 pub mod sample;
