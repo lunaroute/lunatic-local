@@ -251,7 +251,7 @@ fn mm_fmt_df2(c: Canonical) -> Result<u32> {
         #[cfg(target_os = "macos")]
         Canonical::Iq4Nl => Q4_MM_IQ4NL,
         #[cfg(not(target_os = "macos"))]
-        other => bail!("DFlash2 qwen4_mm unsupported quant {other:?}"),
+        other => anyhow::bail!("DFlash2 qwen4_mm unsupported quant {other:?}"),
     })
 }
 
