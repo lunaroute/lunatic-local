@@ -75,28 +75,36 @@ fn main() {
         let native_metal = metal_dir.join(format!("{shader}.metal"));
         let out_spv = format!("{out}/{shader}.spv");
         let out_tag = format!("{out}/{shader}.hash");
+        let comp_src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
+            .expect("shader source");
+        let combined = comp_src.replace("// TABLES-HERE", &tables);
         if native_metal.exists() {
             let msl = std::fs::read_to_string(&native_metal)
                 .unwrap_or_else(|e| panic!("read {}: {e}", native_metal.display()));
-            let h = format!("native:{:016x}:{}", fnv64(msl.as_bytes()), msl.len());
+            let h = format!(
+                "native:{:016x}:{}:{:016x}:{}",
+                fnv64(msl.as_bytes()),
+                msl.len(),
+                fnv64(combined.as_bytes()),
+                combined.len()
+            );
             if std::path::Path::new(&out_spv).exists()
                 && std::fs::read_to_string(&out_tag).ok().as_deref() == Some(h.as_str())
             {
                 continue;
             }
+            validate_vulkan_glsl(shader, &combined);
             let blob = pack_native_metal(&msl);
             std::fs::write(&out_spv, blob).unwrap_or_else(|e| panic!("write {shader}.spv: {e}"));
             let _ = std::fs::write(&out_tag, h);
         } else {
-            let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
-                .expect("shader source");
-            let combined = src.replace("// TABLES-HERE", &tables);
             let h = format!("glsl:{:016x}:{}", fnv64(combined.as_bytes()), combined.len());
             if std::path::Path::new(&out_spv).exists()
                 && std::fs::read_to_string(&out_tag).ok().as_deref() == Some(h.as_str())
             {
                 continue;
             }
+            validate_vulkan_glsl(shader, &combined);
             let blob = if combined.contains("GL_KHR_cooperative_matrix") {
                 pack_stub_metal()
             } else {
@@ -216,6 +224,34 @@ int lunatic_dp4a(int a, int b) {
 "#;
     lines_out.insert(last_directive_idx, helper.to_string());
     lines_out.join("\n").replace("dotPacked4x8EXT", "lunatic_dp4a")
+}
+
+#[cfg(target_os = "macos")]
+fn validate_vulkan_glsl(name: &str, raw_glsl: &str) {
+    use glslang::{
+        Compiler as GlslCompiler, CompilerOptions as GlslOpts, ShaderInput, ShaderMessage,
+        ShaderSource, ShaderStage, SpirvVersion, Target, VulkanVersion,
+    };
+    let compiler = GlslCompiler::acquire().expect("glslang init");
+    let source = ShaderSource::from(raw_glsl);
+    let g_opts = GlslOpts {
+        source_language: glslang::SourceLanguage::GLSL,
+        target: Target::Vulkan {
+            version: VulkanVersion::Vulkan1_3,
+            spirv_version: SpirvVersion::SPIRV1_5,
+        },
+        version_profile: None,
+        messages: ShaderMessage::DEFAULT | ShaderMessage::VULKAN_RULES | ShaderMessage::SPV_RULES,
+    };
+    let defines: &[(&str, Option<&str>)] = &[];
+    let input = ShaderInput::new(&source, ShaderStage::Compute, &g_opts, Some(defines), None)
+        .unwrap_or_else(|e| panic!("Vulkan GLSL input failed for {name}.comp: {e:?}"));
+    let shader = compiler
+        .create_shader(input)
+        .unwrap_or_else(|e| panic!("Vulkan GLSL parse failed for {name}.comp: {e}"));
+    let _ = shader
+        .compile()
+        .unwrap_or_else(|e| panic!("Vulkan GLSL SPIR-V compile failed for {name}.comp: {e}"));
 }
 
 #[cfg(target_os = "macos")]

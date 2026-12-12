@@ -888,7 +888,7 @@ void main() {
                 #undef IQ1_FIN
             }
         }
-    } else {
+    } else if (FMT == 19u || FMT == 20u) {
         // FMT == 19u: BF16, FMT == 20u: F16 (32 elems = 16 u32 words per blk, 0B params)
         uint lb = lane >> 2u, sub = lane & 3u;
         uint cbase = total_row * pc.n_blocks * 16u;
@@ -918,7 +918,8 @@ void main() {
                 #undef BF16_STEP
             }
         }
-    } else if (FMT == 21u) {
+    } else {
+        // FMT == 21u: F32
         uint lb = lane >> 2u, sub = lane & 3u;
         uint cbase = total_row * pc.n_blocks * 32u;
         for (uint base = 0u; base < pc.n_blocks; base += 8u) {
