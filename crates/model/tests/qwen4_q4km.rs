@@ -1282,7 +1282,7 @@ fn qwen4_dflash2_replay_ssm_burst_edit_and_rejection_sampling_parity() -> Result
     assert_eq!(warm_df2, cold_df2, "warm PrefixSlot DFlash2 KV restore diverged from cold prefill");
 
     // 5. Exact `T > 0` Leviathan/Chen speculative rejection sampling (`accept_or_resample_f32`) determinism check!
-    let scfg = SampleCfg { temp: 0.7, top_p: 0.9, top_k: 32 };
+    let scfg = SampleCfg { temp: 0.7, top_p: 0.9, top_k: 32, min_p: 0.0 };
     eng.reset_state(&gpu)?;
     let mut samp_a = Vec::new();
     eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 10, 7, Some((&scfg, 42)), None, &[], &mut |t| {

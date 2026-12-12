@@ -609,6 +609,69 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
         }
     }
 
+    // Exercise Q4KP planar `hi2 + lo2` repack & screened M=1 argmax (`rows = 16384, k = 2048`, exact Qwen4 blk.40 K!)
+    {
+        let rows = 16384usize;
+        let k = 2048usize;
+        let nb = k / 256;
+        let raw_q4 = finite_quant_blocks(Canonical::Q4K, rows * nb, 99123);
+        let mut codes_b = Vec::with_capacity(rows * nb * 128);
+        let mut params_b = Vec::with_capacity(rows * nb * 16);
+        for rb in 0..(rows * nb) {
+            let off = rb * 144;
+            params_b.extend_from_slice(&raw_q4[off..off + 16]);
+            codes_b.extend_from_slice(&raw_q4[off + 16..off + 144]);
+        }
+        let mut lin_q4kp = QscLinear::from_host_streams(&ctx, Canonical::Q4K, &codes_b, &params_b, rows, k, None)?;
+        let lin_raw = QscLinear::from_host_streams(&ctx, Canonical::Q4K, &codes_b, &params_b, rows, k, None)?;
+        assert!(lin_q4kp.enable_q4kp_screen(&ctx, &kernels, &stream)?);
+
+        let d_xbf = DeviceBuffer::alloc(&ctx, k * 2)?;
+        let d_xq8 = DeviceBuffer::alloc(&ctx, k)?;
+        let d_xds = DeviceBuffer::alloc(&ctx, (k / 16) * 8)?;
+        let d_xabs = DeviceBuffer::alloc(&ctx, (k / 16) * 4)?;
+        let d_out_raw = DeviceBuffer::alloc(&ctx, rows * 4)?;
+        let d_upper = DeviceBuffer::alloc(&ctx, rows * 4)?;
+        let d_meta = DeviceBuffer::alloc(&ctx, 32)?;
+        let d_vals = DeviceBuffer::alloc(&ctx, 4)?;
+        let d_idxs = DeviceBuffer::alloc(&ctx, 4)?;
+
+        let mut x_bf = vec![0u16; k];
+        for c in 0..k {
+            let v = ((c * 23) as f32 * 0.019).sin() * 1.35 + ((c * 7) as f32 * 0.041).cos() * 0.6;
+            x_bf[c] = bf16::from_f32(v).to_bits();
+        }
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+        let mut qa = cuda::params::QscQuantXArgs {
+            x_bf16: d_xbf.ptr(),
+            x_q8: d_xq8.ptr(),
+            x_ds: d_xds.ptr(),
+            rows: 1,
+            cols: k as i32,
+        };
+        unsafe {
+            kernels.launch("qsc_quant_x_q8_1_16", &cuda::runtime::LaunchConfig::new([1, 1, 1], [128, 1, 1], &stream), &mut qa)?;
+        }
+        lin_raw.launch_prequant(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_out_raw.ptr(), 1, 1, 0.0, 0)?;
+        lin_q4kp.launch_q4kp_screened_argmax(
+            &kernels, &stream, d_xq8.ptr(), d_xds.ptr(), d_xabs.ptr(),
+            d_upper.ptr(), d_meta.ptr(), d_vals.ptr(), d_idxs.ptr(), 0,
+        )?;
+        stream.synchronize()?;
+
+        let mut raw_logits = vec![0.0f32; rows];
+        let mut got_val = [0.0f32; 1];
+        let mut got_idx = [0u32; 1];
+        d_out_raw.read(0, bytemuck::cast_slice_mut(&mut raw_logits))?;
+        d_vals.read(0, bytemuck::cast_slice_mut(&mut got_val))?;
+        d_idxs.read(0, bytemuck::cast_slice_mut(&mut got_idx))?;
+        let (want_idx, want_val) = raw_logits.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+            if v > bv { (i, v) } else { (bi, bv) }
+        });
+        assert_eq!(got_idx[0] as usize, want_idx, "Q4KP screened argmax mismatch vs raw Q4_K");
+        assert!((got_val[0] - want_val).abs() < 1e-3, "Q4KP screened val mismatch: {} vs {}", got_val[0], want_val);
+    }
+
     // Exercise `split_k > 1` (unaligned `b64_lo` across 256-elem IQ4_XS/Q4_K/Q5_K superblocks at `k = 512`) and `k = 64` single-step `Q8`!
     for &(canon, k_sz) in &[
         (Canonical::Iq4Xs, 512usize),

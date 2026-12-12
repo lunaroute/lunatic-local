@@ -260,7 +260,7 @@ fn cuda_toy_engine_serves_greedy_and_sampled_tokens_without_vulkan() -> anyhow::
     })?;
     assert!(!greedy_toks.is_empty() && n1 >= greedy_toks.len());
 
-    let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9 };
+    let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0 };
     let mut sampled_toks = Vec::new();
     let _ = eng.chat_tokens(&ids, 8, Some((&scfg, 42)), &mut |t| {
         if t == eos || t == 256 {
@@ -299,4 +299,393 @@ fn cuda_engine_supports_kv_fp8_and_chunk_opts() -> anyhow::Result<()> {
     assert!(!eng_auto.has_draft());
     assert!(eng_auto.kv_fp8());
     Ok(())
+}
+
+// ---- HTTP API parity & fortification unit tests ----
+
+/// Build a real byte-level `Tokenizer` (all 256 byte tokens + Qwen4/vision specials) via `from_hf_dir`.
+fn make_test_tokenizer(qwen4: bool) -> tokenizer::Tokenizer {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vocab = serde_json::Map::new();
+    let mut extra_idx = 0u32;
+    for b in 0u8..=255u8 {
+        let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+            b as u32
+        } else {
+            let c = 256 + extra_idx;
+            extra_idx += 1;
+            c
+        };
+        let s = char::from_u32(cpt).unwrap().to_string();
+        vocab.insert(s, serde_json::json!(b as u32));
+    }
+    let specials = [
+        (256u32, "<|im_start|>"),
+        (257, "<|im_end|>"),
+        (258, "<|endoftext|>"),
+        (259, "<think>"),
+        (260, "</think>"),
+        (261, "<tool_call>"),
+        (262, "</tool_call>"),
+        (263, "<|vision_start|>"),
+        (264, "<|vision_end|>"),
+    ];
+    let added: Vec<serde_json::Value> = specials
+        .iter()
+        .map(|(id, content)| serde_json::json!({"id": id, "content": content, "special": true}))
+        .collect();
+    let tok_json = serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "vocab": vocab,
+            "merges": []
+        },
+        "added_tokens": added
+    });
+    std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+    let cfg_json = if qwen4 {
+        serde_json::json!({"model_type": "qwen4"})
+    } else {
+        serde_json::json!({"model_type": "qwen35"})
+    };
+    std::fs::write(dir.path().join("config.json"), cfg_json.to_string()).unwrap();
+    let tok_cfg = serde_json::json!({"eos_token": "<|im_end|>"});
+    std::fs::write(dir.path().join("tokenizer_config.json"), tok_cfg.to_string()).unwrap();
+    tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+}
+
+#[test]
+fn resolve_model_name_falls_back_on_generic_model_or_missing() {
+    use std::path::Path;
+    let p = Path::new("/home/admin/models/Qwen4-35B-A3B-abliterated-Mix-33G.gguf");
+    assert_eq!(
+        serve::resolve_model_name(Some("Model"), p),
+        "Qwen4-35B-A3B-abliterated-Mix-33G"
+    );
+    assert_eq!(
+        serve::resolve_model_name(Some("  model "), p),
+        "Qwen4-35B-A3B-abliterated-Mix-33G"
+    );
+    assert_eq!(
+        serve::resolve_model_name(None, p),
+        "Qwen4-35B-A3B-abliterated-Mix-33G"
+    );
+    assert_eq!(
+        serve::resolve_model_name(Some(""), p),
+        "Qwen4-35B-A3B-abliterated-Mix-33G"
+    );
+    assert_eq!(
+        serve::resolve_model_name(Some("Qwen3.5-9B"), p),
+        "Qwen3.5-9B"
+    );
+    assert_eq!(
+        serve::resolve_model_name(None, Path::new("/")),
+        "lunatic-local"
+    );
+}
+
+#[test]
+fn models_list_includes_standard_fields_and_preserves_existing() {
+    let v = serve::http::format_models_list("Qwen4-35B-A3B", 1_700_000_000, 131_072, true);
+    assert_eq!(v["object"], "list");
+    let m = &v["data"][0];
+    assert_eq!(m["id"], "Qwen4-35B-A3B");
+    assert_eq!(m["object"], "model");
+    assert_eq!(m["created"], 1_700_000_000);
+    assert_eq!(m["owned_by"], "lunatic-local");
+    assert_eq!(m["max_model_len"], 131_072);
+    assert_eq!(m["surfaces"], serde_json::json!(["chat", "decisions", "systemone"]));
+    assert_eq!(m["vision"], true);
+}
+
+#[test]
+fn sample_of_honors_seed_and_min_p() {
+    assert!(serve::http::sample_of(&serde_json::json!({"temperature": 0.0, "seed": 42})).is_none());
+
+    let (cfg, seed) = serve::http::sample_of(&serde_json::json!({
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 32,
+        "min_p": 0.05,
+        "seed": 12345
+    }))
+    .unwrap();
+    assert!((cfg.temp - 0.7).abs() < 1e-6);
+    assert!((cfg.top_p - 0.9).abs() < 1e-6);
+    assert_eq!(cfg.top_k, 32);
+    assert!((cfg.min_p - 0.05).abs() < 1e-6);
+    assert_eq!(seed, 12345);
+
+    // Negative signed seed is accepted as bit-pattern u64; out-of-range min_p clamps to [0, 1]
+    let (cfg2, seed2) = serve::http::sample_of(&serde_json::json!({
+        "temperature": 1.0,
+        "min_p": 2.5,
+        "seed": -1
+    }))
+    .unwrap();
+    assert_eq!(cfg2.min_p, 1.0);
+    assert_eq!(seed2, u64::MAX);
+}
+
+#[test]
+fn stop_matcher_handles_multi_token_and_utf8_boundaries() {
+    use serve::http::{parse_stop_sequences, StopMatcher, StopStep};
+
+    assert_eq!(
+        parse_stop_sequences(Some(&serde_json::json!("END")), true).unwrap(),
+        vec!["END".to_string()]
+    );
+    assert!(parse_stop_sequences(Some(&serde_json::json!("END")), false).is_err());
+    assert_eq!(
+        parse_stop_sequences(Some(&serde_json::json!(["\nUser:", "END"])), false).unwrap(),
+        vec!["\nUser:".to_string(), "END".to_string()]
+    );
+    assert!(parse_stop_sequences(Some(&serde_json::json!([123])), true).is_err());
+
+    // Stop sequence split across chunks + multi-byte UTF-8 right at the holdback boundary
+    let mut m = StopMatcher::new(vec!["STOP".into(), "END".into()]);
+    let mut emitted = String::new();
+    for chunk in ["hé", "llo ", "ST", "OP", "ignored"] {
+        match m.push(chunk) {
+            StopStep::Continue(s) => emitted.push_str(&s),
+            StopStep::Matched { emit, stop } => {
+                emitted.push_str(&emit);
+                assert_eq!(stop, "STOP");
+                break;
+            }
+        }
+    }
+    assert_eq!(emitted, "héllo ");
+
+    // Holdback cutting through a 4-byte emoji never panics and flushes cleanly on finish()
+    let mut m2 = StopMatcher::new(vec!["ab".into()]);
+    let mut out2 = String::new();
+    for chunk in ["🎉", "x", "a"] {
+        match m2.push(chunk) {
+            StopStep::Continue(s) => out2.push_str(&s),
+            StopStep::Matched { .. } => panic!("unexpected match"),
+        }
+    }
+    out2.push_str(&m2.finish());
+    assert_eq!(out2, "🎉xa");
+}
+
+#[test]
+fn parse_anthropic_system_handles_string_and_block_array() {
+    use serve::http::parse_anthropic_system;
+
+    assert_eq!(parse_anthropic_system(None).unwrap(), None);
+    assert_eq!(parse_anthropic_system(Some(&serde_json::json!(null))).unwrap(), None);
+    assert_eq!(
+        parse_anthropic_system(Some(&serde_json::json!("Be terse."))).unwrap(),
+        Some("Be terse.".to_string())
+    );
+    assert_eq!(
+        parse_anthropic_system(Some(&serde_json::json!([
+            {"type": "text", "text": "Part one.", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "Part two."}
+        ])))
+        .unwrap(),
+        Some("Part one.\nPart two.".to_string())
+    );
+    assert!(parse_anthropic_system(Some(&serde_json::json!(42))).is_err());
+    assert!(parse_anthropic_system(Some(&serde_json::json!(["raw string"]))).is_err());
+    assert!(parse_anthropic_system(Some(&serde_json::json!([{"type": "text"}]))).is_err());
+}
+
+#[test]
+fn parse_completion_prompt_validates_supported_shapes() {
+    use serve::http::{parse_completion_prompt, CompletionPrompt};
+
+    assert_eq!(
+        parse_completion_prompt(&serde_json::json!({"prompt": "hi"}), 1000).unwrap(),
+        CompletionPrompt::Text("hi".into())
+    );
+    assert_eq!(
+        parse_completion_prompt(&serde_json::json!({"prompt": ["hi"]}), 1000).unwrap(),
+        CompletionPrompt::Text("hi".into())
+    );
+    assert_eq!(
+        parse_completion_prompt(&serde_json::json!({"prompt": [1, 2, 3]}), 1000).unwrap(),
+        CompletionPrompt::Ids(vec![1, 2, 3])
+    );
+    assert!(parse_completion_prompt(&serde_json::json!({"prompt": ["a", "b"]}), 1000).is_err());
+    assert!(parse_completion_prompt(&serde_json::json!({}), 1000).is_err());
+    assert!(parse_completion_prompt(&serde_json::json!({"prompt": []}), 1000).is_err());
+    assert!(parse_completion_prompt(&serde_json::json!({"prompt": [1000]}), 1000).is_err());
+    assert!(parse_completion_prompt(&serde_json::json!({"prompt": [-1]}), 1000).is_err());
+    assert!(parse_completion_prompt(&serde_json::json!({"prompt": ["a", 1]}), 1000).is_err());
+}
+
+#[test]
+fn qwen4_sse_stream_separates_reasoning_content_and_applies_stops() {
+    use serve::http::{drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_test_tokenizer(true);
+    let id_think_c = tok.special_id("</think>").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for id in tok.encode_ordinary("step 1").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_think_c).unwrap();
+        for id in tok.encode_ordinary("answer!STOPextra").unwrap() {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let (_n, finish) = drive_openai_chat_stream(
+            &tok,
+            true,
+            true,
+            64,
+            vec!["STOP".into()],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(reasoning, "step 1");
+        assert_eq!(content, "answer!");
+        assert_eq!(finish, "stop");
+    });
+}
+
+#[test]
+fn qwen4_sse_stream_parses_single_and_parallel_tool_calls() {
+    use serve::http::{drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_test_tokenizer(true);
+    let id_think_c = tok.special_id("</think>").unwrap();
+    let id_tc_o = tok.special_id("<tool_call>").unwrap();
+    let id_tc_c = tok.special_id("</tool_call>").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for id in tok.encode_ordinary("checking tools").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_think_c).unwrap();
+        for id in tok.encode_ordinary("Running two commands.\n").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_tc_o).unwrap();
+        for id in tok
+            .encode_ordinary("\n<function=bash>\n<parameter=command>\necho hi\n</parameter>\n</function>\n")
+            .unwrap()
+        {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_tc_c).unwrap();
+        for id in tok.encode_ordinary("\n").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_tc_o).unwrap();
+        for id in tok
+            .encode_ordinary("\n<function=read>\n<parameter=path>\nREADME.md\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n")
+            .unwrap()
+        {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_tc_c).unwrap();
+        drop(tx);
+
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tools: Vec<(usize, String, serde_json::Value)> = Vec::new();
+        let (_n, finish) = drive_openai_chat_stream(
+            &tok,
+            true,
+            true,
+            128,
+            vec!["STOP".into()],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::ToolCall { index, name, arguments } => {
+                        tools.push((index, name, serde_json::from_str(&arguments).unwrap()));
+                    }
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(reasoning, "checking tools");
+        assert_eq!(content, "Running two commands.\n");
+        assert_eq!(finish, "tool_calls");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0], (0, "bash".into(), serde_json::json!({"command": "echo hi"})));
+        assert_eq!(
+            tools[1],
+            (1, "read".into(), serde_json::json!({"path": "README.md", "limit": 50}))
+        );
+    });
+}
+
+#[test]
+fn drive_text_stream_returns_matched_stop_sequence() {
+    use serve::http::drive_text_stream;
+
+    let tok = make_test_tokenizer(false);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for id in tok.encode_ordinary("hello\nUser: trailing").unwrap() {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+
+        let mut out = String::new();
+        let (_n, matched) = drive_text_stream(&tok, vec!["\nUser:".into()], rx, &mut |d| {
+            out.push_str(&d);
+            true
+        })
+        .await;
+        assert_eq!(out, "hello");
+        assert_eq!(matched.as_deref(), Some("\nUser:"));
+    });
+}
+
+#[test]
+fn prepare_prompt_matches_system_block_array_token_count() {
+    use serve::http::{parse_anthropic_system, prepare_prompt};
+    use serve::{GenReq, ModelDialect};
+
+    let tok = make_test_tokenizer(false);
+    let system_arr = parse_anthropic_system(Some(&serde_json::json!([
+        {"type": "text", "text": "Be concise."},
+        {"type": "text", "text": "Reply in JSON."}
+    ])))
+    .unwrap();
+    let req_arr = GenReq {
+        messages: vec![("user".into(), "hi".into())],
+        system: system_arr,
+        max_new: 0,
+        sample: None,
+        stream: false,
+        reasoning_effort: None,
+    };
+    let req_str = GenReq {
+        messages: vec![("user".into(), "hi".into())],
+        system: Some("Be concise.\nReply in JSON.".into()),
+        max_new: 0,
+        sample: None,
+        stream: false,
+        reasoning_effort: None,
+    };
+    let p_arr = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &req_arr, vec![], None).unwrap();
+    let p_str = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &req_str, vec![], None).unwrap();
+    assert_eq!(p_arr.ids, p_str.ids);
+    assert!(!p_arr.ids.is_empty());
 }

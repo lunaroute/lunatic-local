@@ -3,6 +3,44 @@
 
 use anyhow::Result;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic FxHash for hot BPE token & merge-pair lookups (zero external crates).
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// QWEN35 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_QWEN35)
 const PRE_QWEN35: &[&str] = &["(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"];
@@ -20,6 +58,15 @@ pub struct Tokenizer {
     id_of: HashMap<String, u32>,
     /// merge pair (byte-encoded left, right) -> rank (index in merges)
     rank_of: HashMap<(String, String), u32>,
+    /// E14-FAST-BPE: raw byte slice -> id (for tokens whose `byte_encode(raw) == tok_text`, zero-alloc lookup!)
+    raw_id_of: FxMap<Box<[u8]>, u32>,
+    /// E14-FAST-BPE: single raw byte `0..255` -> token id
+    byte_ids: [u32; 256],
+    has_all_byte_ids: bool,
+    /// E14-FAST-BPE: `(left_id << 32) | right_id` -> `(rank, merged_id)` for zero-alloc integer BPE
+    pair_merge: FxMap<u64, (u32, u32)>,
+    /// Pre-decoded raw bytes per token id for O(1) zero-char-loop streaming decode
+    tok_raw: Vec<Box<[u8]>>,
     /// special tokens (control/user-defined, len > 2), longest-first
     specials: Vec<(String, u32)>,
     /// exact special-token string -> id (for O(1) control token lookup)
@@ -34,6 +81,61 @@ pub struct Tokenizer {
 }
 
 impl Tokenizer {
+    fn decode_gpt2_piece(text: &str) -> Option<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(text.len());
+        for c in text.chars() {
+            let cpt = c as u32;
+            bytes.push(if cpt < 256 {
+                cpt as u8
+            } else {
+                *EXTRA_INV.get((cpt - 256) as usize)?
+            });
+        }
+        Some(bytes)
+    }
+
+    fn build_fast_tables(
+        tokens: &[String],
+        id_of: &HashMap<String, u32>,
+        rank_of: &HashMap<(String, String), u32>,
+    ) -> (FxMap<Box<[u8]>, u32>, [u32; 256], bool, FxMap<u64, (u32, u32)>, Vec<Box<[u8]>>) {
+        let mut raw_id_of: FxMap<Box<[u8]>, u32> = FxMap::with_capacity_and_hasher(tokens.len(), Default::default());
+        let mut tok_raw: Vec<Box<[u8]>> = Vec::with_capacity(tokens.len());
+        for (id, t) in tokens.iter().enumerate() {
+            if let Some(raw) = Self::decode_gpt2_piece(t) {
+                if Self::byte_encode(&raw) == *t {
+                    raw_id_of.insert(raw.clone().into_boxed_slice(), id as u32);
+                }
+                tok_raw.push(raw.into_boxed_slice());
+            } else {
+                tok_raw.push(t.as_bytes().to_vec().into_boxed_slice());
+            }
+        }
+        let mut byte_ids = [u32::MAX; 256];
+        let mut has_all = true;
+        for b in 0u8..=255u8 {
+            if let Some(&id) = raw_id_of.get(&[b][..]) {
+                byte_ids[b as usize] = id;
+            } else {
+                has_all = false;
+            }
+        }
+        let mut pair_merge: FxMap<u64, (u32, u32)> = FxMap::with_capacity_and_hasher(rank_of.len(), Default::default());
+        if !rank_of.is_empty() {
+            let mut joined = String::with_capacity(64);
+            for ((l, r), &rank) in rank_of {
+                if let (Some(&lid), Some(&rid)) = (id_of.get(l), id_of.get(r)) {
+                    joined.clear();
+                    joined.push_str(l);
+                    joined.push_str(r);
+                    if let Some(&mid) = id_of.get(&joined) {
+                        pair_merge.insert(((lid as u64) << 32) | (rid as u64), (rank, mid));
+                    }
+                }
+            }
+        }
+        (raw_id_of, byte_ids, has_all, pair_merge, tok_raw)
+    }
     pub fn from_gguf(g: &gguf::Gguf) -> Result<Self> {
         let m = &g.meta;
         let tokens = m.get_str_array("tokenizer.ggml.tokens")
@@ -95,9 +197,16 @@ impl Tokenizer {
             .iter()
             .map(|p| fancy_regex::Regex::new(p))
             .collect::<std::result::Result<_, _>>()?;
+        let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
+            Self::build_fast_tables(&tokens, &id_of, &rank_of);
         Ok(Self {
             id_of,
             rank_of,
+            raw_id_of,
+            byte_ids,
+            has_all_byte_ids,
+            pair_merge,
+            tok_raw,
             specials,
             special_id_of,
             tok_text: tokens,
@@ -350,9 +459,16 @@ impl Tokenizer {
             .iter()
             .map(|p| fancy_regex::Regex::new(p))
             .collect::<std::result::Result<_, _>>()?;
+        let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
+            Self::build_fast_tables(&tok_text, &id_of, &rank_of);
         Ok(Self {
             id_of,
             rank_of,
+            raw_id_of,
+            byte_ids,
+            has_all_byte_ids,
+            pair_merge,
+            tok_raw,
             specials,
             special_id_of,
             tok_text,
@@ -383,21 +499,18 @@ impl Tokenizer {
         self.special_id_of.values().any(|&sid| sid == id)
     }
 
+    /// Zero-allocation pre-decoded raw bytes for a single token id (O(1)).
+    #[inline]
+    pub fn token_bytes_slice(&self, id: u32) -> Option<&[u8]> {
+        self.tok_raw.get(id as usize).map(|b| b.as_ref())
+    }
+
     pub fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
         let text = self.tok_text.get(id as usize)?;
         if text.is_empty() {
             return None;
         }
-        let mut bytes = Vec::with_capacity(text.len());
-        for c in text.chars() {
-            let cpt = c as u32;
-            bytes.push(if cpt < 256 {
-                cpt as u8
-            } else {
-                *EXTRA_INV.get((cpt - 256) as usize)?
-            });
-        }
-        Some(bytes)
+        Self::decode_gpt2_piece(text)
     }
 
     /// bytes -> gpt2 byte-encoder chars
@@ -497,10 +610,140 @@ impl Tokenizer {
         best
     }
 
+    /// Zero-allocation fast BPE over raw bytes (`E14-FAST-BPE`), supporting both explicit GGUF merges
+    /// (`pair_merge`) and tiktoken rank-by-id (`raw_id_of`). Returns `true` if handled, `false` to fallback.
+    fn bpe_bytes_fast(&self, bytes: &[u8], out: &mut Vec<u32>, sym_buf: &mut Vec<u32>, span_buf: &mut Vec<(usize, usize)>) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if self.ignore_merges {
+            if let Some(&id) = self.raw_id_of.get(bytes) {
+                out.push(id);
+                return true;
+            }
+        }
+        if bytes.len() == 1 {
+            let id = self.byte_ids[bytes[0] as usize];
+            if id != u32::MAX {
+                out.push(id);
+                return true;
+            }
+            return false;
+        }
+        if !self.rank_of.is_empty() {
+            if !self.has_all_byte_ids || self.pair_merge.len() != self.rank_of.len() {
+                return false;
+            }
+            sym_buf.clear();
+            for &b in bytes {
+                sym_buf.push(self.byte_ids[b as usize]);
+            }
+            while sym_buf.len() > 1 {
+                let mut best_rank = u32::MAX;
+                let mut best_idx = 0usize;
+                let mut best_mid = 0u32;
+                for i in 0..sym_buf.len() - 1 {
+                    let key = ((sym_buf[i] as u64) << 32) | (sym_buf[i + 1] as u64);
+                    if let Some(&(r, mid)) = self.pair_merge.get(&key) {
+                        if r < best_rank {
+                            best_rank = r;
+                            best_idx = i;
+                            best_mid = mid;
+                        }
+                    }
+                }
+                if best_rank == u32::MAX {
+                    break;
+                }
+                sym_buf[best_idx] = best_mid;
+                sym_buf.remove(best_idx + 1);
+            }
+            out.extend_from_slice(sym_buf);
+            true
+        } else {
+            // Tiktoken rank-by-id BPE directly over byte spans (zero String allocations!)
+            span_buf.clear();
+            for i in 0..bytes.len() {
+                span_buf.push((i, i + 1));
+            }
+            while span_buf.len() > 1 {
+                let mut best_rank = u32::MAX;
+                let mut best_idx = 0usize;
+                for i in 0..span_buf.len() - 1 {
+                    let slice = &bytes[span_buf[i].0..span_buf[i + 1].1];
+                    if let Some(&r) = self.raw_id_of.get(slice) {
+                        if r < best_rank {
+                            best_rank = r;
+                            best_idx = i;
+                        }
+                    }
+                }
+                if best_rank == u32::MAX {
+                    break;
+                }
+                span_buf[best_idx].1 = span_buf[best_idx + 1].1;
+                span_buf.remove(best_idx + 1);
+            }
+            let start_len = out.len();
+            for &(s, e) in span_buf.iter() {
+                if let Some(&id) = self.raw_id_of.get(&bytes[s..e]) {
+                    out.push(id);
+                } else {
+                    out.truncate(start_len);
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
     fn encode_plain(&self, text: &str, res: &[fancy_regex::Regex], out: &mut Vec<u32>) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
+        let fast_bpe = std::env::var("LUNATIC_FAST_BPE").ok().as_deref() != Some("0");
+        let mut sym_buf: Vec<u32> = Vec::with_capacity(64);
+        let mut span_buf: Vec<(usize, usize)> = Vec::with_capacity(64);
+        let mut emit_seg = |seg: &str, out: &mut Vec<u32>| -> Result<()> {
+            if seg.is_empty() {
+                return Ok(());
+            }
+            if fast_bpe && self.bpe_bytes_fast(seg.as_bytes(), out, &mut sym_buf, &mut span_buf) {
+                return Ok(());
+            }
+            let word = Self::byte_encode(seg.as_bytes());
+            if self.ignore_merges {
+                if let Some(&id) = self.id_of.get(&word) {
+                    out.push(id);
+                    return Ok(());
+                }
+            }
+            for piece in self.bpe(&word) {
+                match self.id_of.get(&piece) {
+                    Some(&id) => out.push(id),
+                    None => anyhow::bail!("piece {piece:?} not in vocab"),
+                }
+            }
+            Ok(())
+        };
+
+        // Fast single-regex path (Qwen3.5/Qwen4/GPT4o): avoids intermediate `Vec<(&str, bool)>` allocation!
+        if res.len() == 1 {
+            let re = &res[0];
+            let mut last = 0usize;
+            for m in re.find_iter(text).filter_map(|r| r.ok()) {
+                if m.start() > last {
+                    emit_seg(&text[last..m.start()], out)?;
+                }
+                emit_seg(m.as_str(), out)?;
+                last = m.end();
+            }
+            if last < text.len() {
+                emit_seg(&text[last..], out)?;
+            }
+            return Ok(());
+        }
+
         // Apply regexes sequentially like llama.cpp unicode_regex_split: matched spans are kept
         // as finalized pieces, unmatched gaps are passed to the next regex.
         let mut pieces: Vec<(&str, bool)> = vec![(text, false)];
@@ -528,22 +771,7 @@ impl Tokenizer {
             pieces = next;
         }
         for (seg, _) in pieces {
-            if seg.is_empty() {
-                continue;
-            }
-            let word = Self::byte_encode(seg.as_bytes());
-            if self.ignore_merges {
-                if let Some(&id) = self.id_of.get(&word) {
-                    out.push(id);
-                    continue;
-                }
-            }
-            for piece in self.bpe(&word) {
-                match self.id_of.get(&piece) {
-                    Some(&id) => out.push(id),
-                    None => anyhow::bail!("piece {piece:?} not in vocab"),
-                }
-            }
+            emit_seg(seg, out)?;
         }
         Ok(())
     }
@@ -551,18 +779,11 @@ impl Tokenizer {
     /// ids -> raw bytes (the gpt2 byte map reversed); the streaming server
     /// slices this at utf-8 boundaries
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
-            let text = self.tok_text.get(id as usize)
+            let raw = self.tok_raw.get(id as usize)
                 .ok_or_else(|| anyhow::anyhow!("token id {id} out of range"))?;
-            for c in text.chars() {
-                let cpt = c as u32;
-                bytes.push(if cpt < 256 {
-                    cpt as u8
-                } else {
-                    EXTRA_INV[(cpt - 256) as usize]
-                });
-            }
+            bytes.extend_from_slice(raw);
         }
         Ok(bytes)
     }

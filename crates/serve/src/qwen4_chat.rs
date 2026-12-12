@@ -599,7 +599,10 @@ pub fn parse_tool_call_markup(raw: &str) -> Option<(String, Map<String, Value>)>
     let rest = s.strip_prefix("<function=")?;
     let nl = rest.find('>')?;
     let name = rest[..nl].trim().to_string();
-    let after_header = rest[nl + 1..].strip_prefix("\r\n").or_else(|| rest[nl + 1..].strip_prefix('\n'))?;
+    let after_header = rest[nl + 1..]
+        .strip_prefix("\r\n")
+        .or_else(|| rest[nl + 1..].strip_prefix('\n'))
+        .unwrap_or(&rest[nl + 1..]);
     let close_fn = after_header.rfind("</function>")?;
     let body = &after_header[..close_fn];
 

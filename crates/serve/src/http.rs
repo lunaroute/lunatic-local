@@ -74,6 +74,8 @@ struct SrvCtx {
     engine: SharedEngine,
     tok: Arc<tokenizer::Tokenizer>,
     model_name: String,
+    created: u64,
+    max_model_len: u32,
     dialect: ModelDialect,
     supports_vision: bool,
     is_qwen4: bool,
@@ -85,11 +87,12 @@ struct SrvCtx {
 
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
-        let (tok, model_name, dialect, supports_vision, is_qwen4, extra_stops) = {
+        let (tok, model_name, max_model_len, dialect, supports_vision, is_qwen4, extra_stops) = {
             let eng = engine.lock().unwrap();
             (
                 eng.tok.clone(),
                 eng.model_name.clone(),
+                eng.max_model_len,
                 eng.model_dialect(),
                 eng.supports_vision(),
                 eng.is_qwen4(),
@@ -100,6 +103,8 @@ impl SrvCtx {
             engine,
             tok,
             model_name,
+            created: unix_now(),
+            max_model_len,
             dialect,
             supports_vision,
             is_qwen4,
@@ -122,7 +127,9 @@ pub async fn serve_with_opts(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let ctx = SrvCtx::new(engine, default_effort);
-    eprintln!("lunatic-local serve: http://{addr} (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)");
+    eprintln!(
+        "lunatic-local serve: http://{addr} (/v1/completions, /v1/chat/completions, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)"
+    );
     loop {
         let (stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
@@ -138,6 +145,26 @@ pub async fn serve_with_opts(
                 .await;
         });
     }
+}
+
+pub fn format_models_list(
+    model_name: &str,
+    created: u64,
+    max_model_len: u32,
+    supports_vision: bool,
+) -> Value {
+    json!({
+        "object": "list",
+        "data": [{
+            "id": model_name,
+            "object": "model",
+            "created": created,
+            "owned_by": "lunatic-local",
+            "max_model_len": max_model_len,
+            "surfaces": ["chat", "decisions", "systemone"],
+            "vision": supports_vision,
+        }]
+    })
 }
 
 async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
@@ -165,17 +192,16 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
             "model": ctx.model_name,
             "vision": ctx.supports_vision,
         }))),
-        ("GET", "/v1/models") => Ok(full_json(json!({
-            "object": "list",
-            "data": [{
-                "id": ctx.model_name,
-                "object": "model",
-                "surfaces": ["chat", "decisions", "systemone"],
-                "vision": ctx.supports_vision,
-            }]
-        }))),
+        ("GET", "/v1/models") => Ok(full_json(format_models_list(
+            &ctx.model_name,
+            ctx.created,
+            ctx.max_model_len,
+            ctx.supports_vision,
+        ))),
+        ("POST", "/v1/completions") => completions(ctx, &body).await,
         ("POST", "/v1/chat/completions") => chat_completions(ctx, &body).await,
         ("POST", "/v1/messages") => messages(ctx, &body).await,
+        ("POST", "/v1/messages/count_tokens") => messages_count_tokens(ctx, &body).await,
         ("POST", "/v1/decisions") | ("POST", "/decisions") => decisions_openai(ctx, &body).await,
         ("POST", "/v1/systemone") | ("POST", "/systemone") => {
             decisions_systemone(ctx, &content_type, danger_zone_images, &body).await
@@ -192,6 +218,62 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
 }
 
 // ---- shared parsing ----
+
+/// Parse Anthropic `system` field: string or array of `{"type": "text", "text": "..."}` blocks.
+pub fn parse_anthropic_system(v: Option<&Value>) -> Result<Option<String>, (StatusCode, String)> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok((!s.is_empty()).then(|| s.clone())),
+        Some(Value::Array(blocks)) => {
+            let mut parts = Vec::with_capacity(blocks.len());
+            for b in blocks {
+                let Some(obj) = b.as_object() else {
+                    return Err((StatusCode::BAD_REQUEST, "system array elements must be objects".into()));
+                };
+                if obj.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    let Some(t) = obj.get("text").and_then(|t| t.as_str()) else {
+                        return Err((StatusCode::BAD_REQUEST, "system text block missing 'text'".into()));
+                    };
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
+                }
+            }
+            Ok((!parts.is_empty()).then(|| parts.join("\n")))
+        }
+        _ => Err((StatusCode::BAD_REQUEST, "system must be a string or array of text blocks".into())),
+    }
+}
+
+/// Parse OpenAI `stop` (`allow_string = true`) or Anthropic `stop_sequences` (`allow_string = false`).
+pub fn parse_stop_sequences(
+    v: Option<&Value>,
+    allow_string: bool,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    match v {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) if allow_string => {
+            Ok(if s.is_empty() { Vec::new() } else { vec![s.clone()] })
+        }
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| (StatusCode::BAD_REQUEST, "stop sequences must be strings".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|v| v.into_iter().filter(|s| !s.is_empty()).collect()),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            if allow_string {
+                "stop must be a string or array of strings".into()
+            } else {
+                "stop_sequences must be an array of strings".into()
+            },
+        )),
+    }
+}
 
 /// messages: [{role, content}] — supports text, OpenAI `image_url` (`data:` URL), and Anthropic `image` (base64).
 fn parse_messages_mm(v: &Value) -> Result<(Vec<(String, String)>, Vec<Vec<u8>>), (StatusCode, String)> {
@@ -262,28 +344,264 @@ fn parse_messages_mm(v: &Value) -> Result<(Vec<(String, String)>, Vec<Vec<u8>>),
     Ok((msgs, images))
 }
 
-fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionPrompt {
+    Text(String),
+    Ids(Vec<u32>),
+}
+
+/// Parse single-prompt OpenAI `/v1/completions` `prompt`: `str | [str] | list[int]`.
+pub fn parse_completion_prompt(
+    v: &Value,
+    vocab_size: usize,
+) -> Result<CompletionPrompt, (StatusCode, String)> {
+    match v.get("prompt") {
+        Some(Value::String(s)) => Ok(CompletionPrompt::Text(s.clone())),
+        Some(Value::Array(arr)) if arr.is_empty() => {
+            Err((StatusCode::BAD_REQUEST, "prompt must not be empty".into()))
+        }
+        Some(Value::Array(arr)) if arr[0].is_string() => {
+            if arr.len() > 1 {
+                return Err((StatusCode::BAD_REQUEST, "batched multi-prompt completions are not supported".into()));
+            }
+            Ok(CompletionPrompt::Text(arr[0].as_str().unwrap().to_string()))
+        }
+        Some(Value::Array(arr)) if arr[0].is_number() => {
+            let mut ids = Vec::with_capacity(arr.len());
+            for el in arr {
+                let Some(id) = el.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                    return Err((StatusCode::BAD_REQUEST, "prompt token IDs must be non-negative integers".into()));
+                };
+                if (id as usize) >= vocab_size {
+                    return Err((StatusCode::BAD_REQUEST, format!("prompt token ID {id} exceeds vocab size {vocab_size}")));
+                }
+                ids.push(id);
+            }
+            Ok(CompletionPrompt::Ids(ids))
+        }
+        _ => Err((StatusCode::BAD_REQUEST, "prompt required (string or token ID array)".into())),
+    }
+}
+
+pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
     let temp = v.get("temperature").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
-    if temp <= 0.0 {
+    if !temp.is_finite() || temp <= 0.0 {
         return None; // greedy speculative fast path
     }
     let top_p = v.get("top_p").and_then(|t| t.as_f64()).unwrap_or(1.0) as f32;
     let top_k = v.get("top_k").and_then(|t| t.as_u64()).unwrap_or(40) as u32;
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1);
-    Some((model::sample::SampleCfg { temp, top_k, top_p }, seed))
+    let raw_min_p = v.get("min_p").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
+    let min_p = if raw_min_p.is_finite() { raw_min_p.clamp(0.0, 1.0) } else { 0.0 };
+    let seed = v
+        .get("seed")
+        .and_then(|s| s.as_u64().or_else(|| s.as_i64().map(|i| i as u64)))
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+        });
+    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p }, seed))
 }
 
-struct Job {
-    max_new: usize,
-    prompt_tokens: usize,
-    cached_tokens: Arc<AtomicUsize>,
-    tok: Arc<tokenizer::Tokenizer>,
-    model: String,
-    is_qwen4: bool,
-    qwen4_thinking_open: bool,
+// ---- incremental UTF-8 decoder, stop matcher, and Qwen4 phase tracker ----
+
+/// last position where a complete utf-8 sequence ends (hold back partial tails)
+pub fn utf8_boundary(b: &[u8]) -> usize {
+    if b.is_empty() {
+        return 0;
+    }
+    let mut i = b.len();
+    for _ in 0..4.min(b.len()) {
+        i -= 1;
+        if (b[i] & 0xC0) != 0x80 {
+            break; // sequence start
+        }
+    }
+    let len = match b[i] {
+        c if c < 0x80 => 1,
+        c if c & 0xE0 == 0xC0 => 2,
+        c if c & 0xF0 == 0xE0 => 3,
+        c if c & 0xF8 == 0xF0 => 4,
+        _ => return i,
+    };
+    if i + len <= b.len() { b.len() } else { i }
+}
+
+struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    fn new() -> Self {
+        Self { pending: Vec::with_capacity(64) }
+    }
+
+    fn push_token(&mut self, tok: &tokenizer::Tokenizer, t: u32) -> Option<String> {
+        // Fast path: a token that is entirely valid UTF-8 needs no staging buffer at all,
+        // which is the common case for ASCII code output.
+        if self.pending.is_empty() {
+            if let Some(bytes) = tok.token_bytes_slice(t) {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    return (!s.is_empty()).then(|| s.to_owned());
+                }
+            }
+        }
+        let bytes = tok.decode_bytes(&[t]).ok()?;
+        self.pending.extend_from_slice(&bytes);
+        let end = utf8_boundary(&self.pending);
+        if end == 0 {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&self.pending[..end]).into_owned();
+        self.pending.drain(..end);
+        Some(s)
+    }
+
+    fn flush(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        Some(s)
+    }
+}
+
+fn find_earliest_stop<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, &str)> = None;
+    for s in stops {
+        if !s.is_empty() {
+            if let Some(pos) = text.find(s.as_str()) {
+                if best.is_none_or(|(bp, _)| pos < bp) {
+                    best = Some((pos, s.as_str()));
+                }
+            }
+        }
+    }
+    best
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopStep {
+    Continue(String),
+    Matched { emit: String, stop: String },
+}
+
+/// UTF-8-safe streaming stop-string matcher holding back at most `max_stop_len - 1` bytes.
+pub struct StopMatcher {
+    stops: Vec<String>,
+    holdback: usize,
+    buf: String,
+}
+
+impl StopMatcher {
+    pub fn new(stops: Vec<String>) -> Self {
+        let stops: Vec<String> = stops.into_iter().filter(|s| !s.is_empty()).collect();
+        let holdback = stops.iter().map(|s| s.len()).max().unwrap_or(0).saturating_sub(1);
+        Self { stops, holdback, buf: String::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stops.is_empty()
+    }
+
+    pub fn push(&mut self, chunk: &str) -> StopStep {
+        if self.stops.is_empty() {
+            return StopStep::Continue(chunk.to_string());
+        }
+        self.buf.push_str(chunk);
+        if let Some((pos, stop)) = find_earliest_stop(&self.buf, &self.stops) {
+            let emit = self.buf[..pos].to_string();
+            let stop = stop.to_string();
+            self.buf.clear();
+            return StopStep::Matched { emit, stop };
+        }
+        if self.buf.len() <= self.holdback {
+            return StopStep::Continue(String::new());
+        }
+        let mut cut = self.buf.len() - self.holdback;
+        while cut > 0 && !self.buf.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let emit = self.buf[..cut].to_string();
+        self.buf.drain(..cut);
+        StopStep::Continue(emit)
+    }
+
+    pub fn finish(&mut self) -> String {
+        std::mem::take(&mut self.buf)
+    }
+}
+
+enum Qwen4Action {
+    Skip,
+    EndThinking,
+    Reasoning,
+    Content,
+    StartToolCall,
+    ToolCallBody,
+    EndToolCall,
+    PostToolCallGap,
+}
+
+struct Qwen4Phase {
+    id_think_o: Option<u32>,
+    id_think_c: Option<u32>,
+    id_tc_o: Option<u32>,
+    id_tc_c: Option<u32>,
+    in_thinking: bool,
+    in_tool_call: bool,
+    saw_tool_call: bool,
+    first_token: bool,
+}
+
+impl Qwen4Phase {
+    fn new(tok: &tokenizer::Tokenizer, thinking_open: bool) -> Self {
+        Self {
+            id_think_o: tok.special_id(crate::qwen4_chat::THINK_O),
+            id_think_c: tok.special_id(crate::qwen4_chat::THINK_C),
+            id_tc_o: tok.special_id(crate::qwen4_chat::TOOL_CALL_O),
+            id_tc_c: tok.special_id(crate::qwen4_chat::TOOL_CALL_C),
+            in_thinking: thinking_open,
+            in_tool_call: false,
+            saw_tool_call: false,
+            first_token: true,
+        }
+    }
+
+    fn step(&mut self, t: u32) -> Qwen4Action {
+        let first = self.first_token;
+        self.first_token = false;
+        if first && !self.in_thinking && Some(t) == self.id_think_o {
+            self.in_thinking = true;
+            return Qwen4Action::Skip;
+        }
+        if self.in_thinking {
+            if Some(t) == self.id_think_c {
+                self.in_thinking = false;
+                return Qwen4Action::EndThinking;
+            }
+            return Qwen4Action::Reasoning;
+        }
+        if self.in_tool_call {
+            if Some(t) == self.id_tc_c {
+                self.in_tool_call = false;
+                return Qwen4Action::EndToolCall;
+            }
+            return Qwen4Action::ToolCallBody;
+        }
+        if Some(t) == self.id_tc_o {
+            self.in_tool_call = true;
+            self.saw_tool_call = true;
+            return Qwen4Action::StartToolCall;
+        }
+        if self.saw_tool_call {
+            Qwen4Action::PostToolCallGap
+        } else {
+            Qwen4Action::Content
+        }
+    }
 }
 
 /// Parse OpenAI Predicted Outputs (`"prediction": "..."` or `{"type": "content", "content": "..." | [...]}`).
@@ -358,15 +676,30 @@ fn build_shadow_views(
     (pred_tokens, shadows)
 }
 
-/// Enqueue generation without touching the GPU mutex; spawn scheduler worker if idle.
-fn start_with_raw(
-    ctx: Arc<SrvCtx>,
-    req: GenReq,
+// ---- pure-CPU prompt preparation & queue dispatch ----
+
+pub struct PreparedPrompt {
+    pub ids: Vec<u32>,
+    pub mm: Option<(String, Vec<Vec<u8>>)>,
+    pub stops: Vec<u32>,
+    pub qwen4_thinking_open: bool,
+    pub prediction_tokens: Option<Vec<u32>>,
+    pub shadow_views: Vec<Vec<u32>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_prompt(
+    tok: &tokenizer::Tokenizer,
+    dialect: ModelDialect,
+    is_qwen4: bool,
+    extra_stops: &[u32],
+    default_effort: Option<&str>,
+    req: &GenReq,
     images: Vec<Vec<u8>>,
     raw_body: Option<&Value>,
-) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
-    let eff = req.reasoning_effort.as_deref().or(ctx.default_effort.as_deref());
-    let (ids, mm, stops, qwen4_thinking_open) = if ctx.is_qwen4 && images.is_empty() {
+) -> Result<PreparedPrompt, (StatusCode, String)> {
+    let eff = req.reasoning_effort.as_deref().or(default_effort);
+    if is_qwen4 && images.is_empty() {
         let enable_thinking = raw_body
             .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
             .and_then(|b| b.as_bool());
@@ -392,74 +725,112 @@ fn start_with_raw(
         };
         let tools = raw_body.and_then(|v| v.get("tools"));
         let (ids, norm_eff) = crate::qwen4_chat::render_qwen4_tokens(
-            &ctx.tok,
+            tok,
             &rich,
             tools,
             enable_thinking,
             eff,
         )
-        .unwrap_or_else(|_| (Vec::new(), "high"));
-        let mut stops = vec![ctx.tok.eos()];
-        stops.extend_from_slice(&ctx.extra_stops);
-        (ids, None, stops, norm_eff != "off")
-    } else {
-        let prompt = match ctx.dialect {
-            ModelDialect::Inkling => crate::Engine::render_chat_inkling_effort(
-                req.system.as_deref(),
-                &req.messages,
-                eff,
-            ),
-            ModelDialect::Flint => crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages),
-            ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, eff),
-        };
-        let (ids, mm) = if images.is_empty() {
-            (ctx.tok.encode(&prompt).unwrap_or_default(), None)
-        } else {
-            let est_ids = ctx.tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
-            (est_ids, Some((prompt, images)))
-        };
-        let mut stops = vec![ctx.tok.eos()];
-        if matches!(ctx.dialect, ModelDialect::Qwen | ModelDialect::Flint) {
-            stops.extend_from_slice(&ctx.extra_stops);
-        } else {
-            let thinking = !matches!(
-                eff.map(str::trim),
-                None | Some("none") | Some("0") | Some("0.0")
-            );
-            if !thinking {
-                stops.extend_from_slice(&ctx.extra_stops);
-            }
-        }
-        (ids, mm, stops, false)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+        let pred_text = parse_prediction_text(raw_body);
+        let (prediction_tokens, shadow_views) = build_shadow_views(tok, &req.messages, pred_text.as_deref());
+        let mut stops = vec![tok.eos()];
+        stops.extend_from_slice(extra_stops);
+        return Ok(PreparedPrompt {
+            ids,
+            mm: None,
+            stops,
+            qwen4_thinking_open: norm_eff != "off",
+            prediction_tokens,
+            shadow_views,
+        });
+    }
+
+    let prompt = match dialect {
+        ModelDialect::Inkling => crate::Engine::render_chat_inkling_effort(
+            req.system.as_deref(),
+            &req.messages,
+            eff,
+        ),
+        ModelDialect::Flint => crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages),
+        ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, eff),
     };
+    let (ids, mm) = if images.is_empty() {
+        let ids = tok
+            .encode(&prompt)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+        (ids, None)
+    } else {
+        let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
+        (est_ids, Some((prompt, images)))
+    };
+    let thinking = !matches!(
+        eff.map(str::trim),
+        None | Some("none") | Some("0") | Some("0.0")
+    );
+    let mut stops = vec![tok.eos()];
+    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint) {
+        stops.extend_from_slice(extra_stops);
+    } else if !thinking {
+        stops.extend_from_slice(extra_stops);
+    }
     let pred_text = parse_prediction_text(raw_body);
     let (prediction_tokens, shadow_views) = if mm.is_none() {
-        build_shadow_views(&ctx.tok, &req.messages, pred_text.as_deref())
+        build_shadow_views(tok, &req.messages, pred_text.as_deref())
     } else {
         (None, Vec::new())
     };
-    let prompt_tokens = ids.len();
-    let max_new = req.max_new;
-    let cached_tokens = Arc::new(AtomicUsize::new(0));
+    Ok(PreparedPrompt {
+        ids,
+        mm,
+        stops,
+        qwen4_thinking_open: false,
+        prediction_tokens,
+        shadow_views,
+    })
+}
+
+struct Job {
+    max_new: usize,
+    prompt_tokens: usize,
+    cached_tokens: Arc<AtomicUsize>,
+    tok: Arc<tokenizer::Tokenizer>,
+    model: String,
+    is_qwen4: bool,
+    qwen4_thinking_open: bool,
+}
+
+/// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
+fn enqueue_prepared(
+    ctx: Arc<SrvCtx>,
+    prepared: PreparedPrompt,
+    max_new: usize,
+    sample: Option<(model::sample::SampleCfg, u64)>,
+) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
+    let cached_tokens = Arc::new(AtomicUsize::new(0));
     let job = Arc::new(Job {
         max_new,
-        prompt_tokens,
+        prompt_tokens: prepared.ids.len(),
         cached_tokens: cached_tokens.clone(),
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
         is_qwen4: ctx.is_qwen4,
-        qwen4_thinking_open,
+        qwen4_thinking_open: prepared.qwen4_thinking_open,
     });
+    if max_new == 0 {
+        drop(tx);
+        return (job, rx);
+    }
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
-        ids,
-        mm,
-        prediction_tokens,
-        shadow_views,
+        ids: prepared.ids,
+        mm: prepared.mm,
+        prediction_tokens: prepared.prediction_tokens,
+        shadow_views: prepared.shadow_views,
         cached_out: Some(cached_tokens),
         max_new,
-        sample: req.sample,
-        stops,
+        sample,
+        stops: prepared.stops,
         tx,
     });
     if ctx
@@ -503,52 +874,330 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// O(1)-per-token incremental UTF-8 decoder: decodes each token's raw bytes once,
-/// holding back only incomplete trailing UTF-8 sequences across chunks.
-async fn deltas(
-    job: &Job,
+fn apply_stop_step(
+    matcher: &mut StopMatcher,
+    delta: &str,
+    emit: &mut (dyn FnMut(String) -> bool + Send),
+) -> (bool, Option<String>) {
+    match matcher.push(delta) {
+        StopStep::Continue(out) => (out.is_empty() || emit(out), None),
+        StopStep::Matched { emit: out, stop } => {
+            if !out.is_empty() {
+                let _ = emit(out);
+            }
+            (false, Some(stop))
+        }
+    }
+}
+
+/// Shared UTF-8 + stop-sequence token stream driver. Returns `(emitted_tokens, matched_stop)`.
+pub async fn drive_text_stream(
+    tok: &tokenizer::Tokenizer,
+    stop_seqs: Vec<String>,
     mut rx: mpsc::UnboundedReceiver<u32>,
     emit: &mut (dyn FnMut(String) -> bool + Send),
-) -> usize {
-    let mut pending: Vec<u8> = Vec::with_capacity(64);
+) -> (usize, Option<String>) {
+    let mut dec = Utf8Decoder::new();
+    let mut matcher = StopMatcher::new(stop_seqs);
     let mut count = 0usize;
+    let mut matched = None;
+    let mut closed = false;
+
     while let Some(t) = rx.recv().await {
         count += 1;
-        if let Ok(bytes) = job.tok.decode_bytes(&[t]) {
-            pending.extend_from_slice(&bytes);
-            let end = utf8_boundary(&pending);
-            if end > 0 {
-                let delta = String::from_utf8_lossy(&pending[..end]).into_owned();
-                pending.drain(..end);
-                if !emit(delta) {
-                    break;
+        if let Some(delta) = dec.push_token(tok, t) {
+            let (keep_going, hit) = apply_stop_step(&mut matcher, &delta, emit);
+            if hit.is_some() {
+                matched = hit;
+                break;
+            }
+            if !keep_going {
+                closed = true;
+                break;
+            }
+        }
+    }
+    if !closed && matched.is_none() {
+        if let Some(rem) = dec.flush() {
+            let (_, hit) = apply_stop_step(&mut matcher, &rem, emit);
+            matched = hit;
+        }
+        if matched.is_none() {
+            let tail = matcher.finish();
+            if !tail.is_empty() {
+                let _ = emit(tail);
+            }
+        }
+    }
+    (count, matched)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenAiDelta {
+    Reasoning(String),
+    Content(String),
+    ToolCall {
+        index: usize,
+        name: String,
+        arguments: String,
+    },
+}
+
+/// OpenAI chat SSE token driver separating Qwen4 `reasoning_content`, `content`, and structured `tool_calls` with stop matching.
+pub async fn drive_openai_chat_stream(
+    tok: &tokenizer::Tokenizer,
+    is_qwen4: bool,
+    qwen4_thinking_open: bool,
+    max_new: usize,
+    stop_seqs: Vec<String>,
+    mut rx: mpsc::UnboundedReceiver<u32>,
+    emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
+) -> (usize, &'static str) {
+    let mut phase = is_qwen4.then(|| Qwen4Phase::new(tok, qwen4_thinking_open));
+    let mut r_dec = Utf8Decoder::new();
+    let mut c_dec = Utf8Decoder::new();
+    let mut tc_dec = Utf8Decoder::new();
+    let mut tc_buf = String::new();
+    let mut tc_count = 0usize;
+    let mut matcher = StopMatcher::new(stop_seqs);
+    let mut count = 0usize;
+    let mut matched = false;
+    let mut closed = false;
+
+    while let Some(t) = rx.recv().await {
+        count += 1;
+        if let Some(p) = phase.as_mut() {
+            match p.step(t) {
+                Qwen4Action::Skip | Qwen4Action::PostToolCallGap => continue,
+                Qwen4Action::EndThinking => {
+                    if let Some(rem) = r_dec.flush() {
+                        if !emit(OpenAiDelta::Reasoning(rem)) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Qwen4Action::Reasoning => {
+                    if let Some(d) = r_dec.push_token(tok, t) {
+                        if !emit(OpenAiDelta::Reasoning(d)) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Qwen4Action::StartToolCall => {
+                    // Flush any buffered pre-tool content before entering tool-call capture.
+                    if let Some(rem) = c_dec.flush() {
+                        let (keep_going, hit) = apply_stop_step(&mut matcher, &rem, &mut |s| {
+                            emit(OpenAiDelta::Content(s))
+                        });
+                        if hit.is_some() {
+                            matched = true;
+                            break;
+                        }
+                        if !keep_going {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    let tail = matcher.finish();
+                    if !tail.is_empty() && !emit(OpenAiDelta::Content(tail)) {
+                        closed = true;
+                        break;
+                    }
+                    tc_buf.clear();
+                    tc_dec = Utf8Decoder::new();
+                    continue;
+                }
+                Qwen4Action::ToolCallBody => {
+                    if let Some(d) = tc_dec.push_token(tok, t) {
+                        tc_buf.push_str(&d);
+                    }
+                    continue;
+                }
+                Qwen4Action::EndToolCall => {
+                    if let Some(rem) = tc_dec.flush() {
+                        tc_buf.push_str(&rem);
+                    }
+                    if let Some((name, args)) = crate::qwen4_chat::parse_tool_call_markup(&tc_buf) {
+                        let ok = emit(OpenAiDelta::ToolCall {
+                            index: tc_count,
+                            name,
+                            arguments: Value::Object(args).to_string(),
+                        });
+                        tc_count += 1;
+                        tc_buf.clear();
+                        if !ok {
+                            closed = true;
+                            break;
+                        }
+                    } else if !tc_buf.is_empty() {
+                        let fallback = format!(
+                            "{}{}{}",
+                            crate::qwen4_chat::TOOL_CALL_O,
+                            tc_buf,
+                            crate::qwen4_chat::TOOL_CALL_C
+                        );
+                        tc_buf.clear();
+                        if !emit(OpenAiDelta::Content(fallback)) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Qwen4Action::Content => {}
+            }
+        }
+        if let Some(delta) = c_dec.push_token(tok, t) {
+            let (keep_going, hit) =
+                apply_stop_step(&mut matcher, &delta, &mut |s| emit(OpenAiDelta::Content(s)));
+            if hit.is_some() {
+                matched = true;
+                break;
+            }
+            if !keep_going {
+                closed = true;
+                break;
+            }
+        }
+    }
+    if !closed && !matched {
+        if phase.as_ref().is_some_and(|p| p.in_tool_call) {
+            if let Some(rem) = tc_dec.flush() {
+                tc_buf.push_str(&rem);
+            }
+            if let Some((name, args)) = crate::qwen4_chat::parse_tool_call_markup(&tc_buf) {
+                let _ = emit(OpenAiDelta::ToolCall {
+                    index: tc_count,
+                    name,
+                    arguments: Value::Object(args).to_string(),
+                });
+                tc_count += 1;
+            }
+        } else if phase.as_ref().is_some_and(|p| p.in_thinking) {
+            if let Some(rem) = r_dec.flush() {
+                let _ = emit(OpenAiDelta::Reasoning(rem));
+            }
+        } else if !phase.as_ref().is_some_and(|p| p.saw_tool_call) {
+            if let Some(rem) = c_dec.flush() {
+                let (_, hit) =
+                    apply_stop_step(&mut matcher, &rem, &mut |s| emit(OpenAiDelta::Content(s)));
+                matched = hit.is_some();
+            }
+            if !matched {
+                let tail = matcher.finish();
+                if !tail.is_empty() {
+                    let _ = emit(OpenAiDelta::Content(tail));
                 }
             }
         }
     }
-    count
+    let finish = if matched {
+        "stop"
+    } else if tc_count > 0 {
+        "tool_calls"
+    } else if count >= max_new {
+        "length"
+    } else {
+        "stop"
+    };
+    (count, finish)
 }
 
-/// last position where a complete utf-8 sequence ends (hold back partial tails)
-pub fn utf8_boundary(b: &[u8]) -> usize {
-    if b.is_empty() {
-        return 0;
-    }
-    let mut i = b.len();
-    for _ in 0..4.min(b.len()) {
-        i -= 1;
-        if (b[i] & 0xC0) != 0x80 {
-            break; // sequence start
-        }
-    }
-    let len = match b[i] {
-        c if c < 0x80 => 1,
-        c if c & 0xE0 == 0xC0 => 2,
-        c if c & 0xF0 == 0xE0 => 3,
-        c if c & 0xF8 == 0xF0 => 4,
-        _ => return i,
+// ---- OpenAI /v1/completions ----
+
+async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
-    if i + len <= b.len() { b.len() } else { i }
+    let prompt = match parse_completion_prompt(&v, ctx.tok.vocab_size()) {
+        Ok(p) => p,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    let stop_seqs = match parse_stop_sequences(v.get("stop"), true) {
+        Ok(s) => s,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    let max_new = v.get("max_tokens").and_then(|m| m.as_u64()).map(|m| m as usize).unwrap_or(16);
+    let echo = v.get("echo").and_then(|b| b.as_bool()).unwrap_or(false);
+    let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    let include_usage = v
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+
+    let (ids, echo_text) = match prompt {
+        CompletionPrompt::Text(s) => match ctx.tok.encode(&s) {
+            Ok(ids) => (ids, s),
+            Err(e) => return Ok(err_resp(&format!("tokenization failed: {e}"), StatusCode::BAD_REQUEST)),
+        },
+        CompletionPrompt::Ids(ids) => {
+            let text = if echo { ctx.tok.decode(&ids).unwrap_or_default() } else { String::new() };
+            (ids, text)
+        }
+    };
+    if ids.is_empty() {
+        return Ok(err_resp("prompt must not be empty", StatusCode::BAD_REQUEST));
+    }
+    let mut stop_ids = vec![ctx.tok.eos()];
+    stop_ids.extend_from_slice(&ctx.extra_stops);
+    let prepared = PreparedPrompt { ids, mm: None, stops: stop_ids, qwen4_thinking_open: false, prediction_tokens: None, shadow_views: Vec::new() };
+    let (job, rx) = enqueue_prepared(ctx, prepared, max_new, sample_of(&v));
+    let id = format!("cmpl-{}", rand_id());
+    let model = job.model.clone();
+
+    if stream {
+        let (sx, event_rx) = mpsc::unbounded_channel::<String>();
+        let j = job.clone();
+        let id2 = id.clone();
+        let model2 = model.clone();
+        tokio::spawn(async move {
+            let chunk = |text: &str, finish: Option<&str>| {
+                json!({"id": id2, "object": "text_completion", "created": unix_now(), "model": model2,
+                       "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": finish}]})
+            };
+            if echo && !echo_text.is_empty() && sx.send(format!("data: {}\n\n", chunk(&echo_text, None))).is_err() {
+                return;
+            }
+            let (n, matched) = drive_text_stream(&j.tok, stop_seqs, rx, &mut |d| {
+                sx.send(format!("data: {}\n\n", chunk(&d, None))).is_ok()
+            })
+            .await;
+            let finish = if matched.is_some() { "stop" } else if n >= j.max_new { "length" } else { "stop" };
+            let _ = sx.send(format!("data: {}\n\n", chunk("", Some(finish))));
+            if include_usage {
+                let usage = json!({"id": id2, "object": "text_completion", "created": unix_now(),
+                                   "model": model2, "choices": [],
+                                   "usage": {"prompt_tokens": j.prompt_tokens, "completion_tokens": n,
+                                             "total_tokens": j.prompt_tokens + n}});
+                let _ = sx.send(format!("data: {usage}\n\n"));
+            }
+            let _ = sx.send("data: [DONE]\n\n".to_string());
+        });
+        Ok(sse_resp(event_rx))
+    } else {
+        let mut text = if echo { echo_text } else { String::new() };
+        let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
+            text.push_str(&d);
+            true
+        })
+        .await;
+        let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
+        Ok(full_json(json!({
+            "id": id,
+            "object": "text_completion",
+            "created": unix_now(),
+            "model": model,
+            "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": finish}],
+            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
+                      "total_tokens": job.prompt_tokens + n}
+        })))
+    }
 }
 
 // ---- OpenAI /v1/chat/completions ----
@@ -568,6 +1217,10 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             StatusCode::UNPROCESSABLE_ENTITY,
         ));
     }
+    let stop_seqs = match parse_stop_sequences(v.get("stop"), true) {
+        Ok(s) => s,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let req = GenReq {
         messages: msgs,
         system: None, // openai carries system inside messages
@@ -589,7 +1242,20 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         .and_then(|o| o.get("include_usage"))
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let (job, mut rx) = start_with_raw(ctx, req, images, Some(&v));
+    let prepared = match prepare_prompt(
+        &ctx.tok,
+        ctx.dialect,
+        ctx.is_qwen4,
+        &ctx.extra_stops,
+        ctx.default_effort.as_deref(),
+        &req,
+        images,
+        Some(&v),
+    ) {
+        Ok(p) => p,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -598,60 +1264,85 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         let id2 = id.clone();
         let model2 = model.to_string();
         tokio::spawn(async move {
-            sse_openai(j, rx, &sx, &id2, &model2, include_usage).await;
+            sse_openai(j, rx, stop_seqs, &sx, &id2, &model2, include_usage).await;
         });
         Ok(sse_resp(event_rx))
-    } else {
+    } else if job.is_qwen4 {
+        let mut phase = Qwen4Phase::new(&job.tok, job.qwen4_thinking_open);
+        let mut c_dec = Utf8Decoder::new();
+        let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
+        let mut matched_stop = false;
         while let Some(t) = rx.recv().await {
             ids.push(t);
-        }
-        let finish = if ids.len() >= job.max_new { "length" } else { "stop" };
-        if job.is_qwen4 {
-            let parsed = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
-            let mut msg = json!({"role": "assistant", "content": parsed.content});
-            if let Some(rc) = parsed.reasoning_content {
-                if !rc.is_empty() {
-                    msg["reasoning_content"] = Value::String(rc);
+            if matches!(phase.step(t), Qwen4Action::Content) && !matcher.is_empty() {
+                if let Some(d) = c_dec.push_token(&job.tok, t) {
+                    if matches!(matcher.push(&d), StopStep::Matched { .. }) {
+                        matched_stop = true;
+                        break;
+                    }
                 }
             }
-            let fin = if !parsed.tool_calls.is_empty() {
-                let tcs: Vec<Value> = parsed
-                    .tool_calls
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, (name, args))| {
-                        json!({
-                            "id": format!("call_{}_{}", rand_id(), idx),
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": Value::Object(args).to_string()
-                            }
-                        })
-                    })
-                    .collect();
-                msg["tool_calls"] = Value::Array(tcs);
-                "tool_calls"
-            } else {
-                finish
-            };
-            let cached = job.cached_tokens.load(Ordering::Acquire);
-            return Ok(full_json(json!({
-                "id": id,
-                "object": "chat.completion",
-                "created": unix_now(),
-                "model": model,
-                "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
-                "usage": {
-                    "prompt_tokens": job.prompt_tokens,
-                    "completion_tokens": ids.len(),
-                    "total_tokens": job.prompt_tokens + ids.len(),
-                    "prompt_tokens_details": {"cached_tokens": cached}
-                }
-            })));
         }
-        let text = job.tok.decode(&ids).unwrap_or_default();
+        let mut parsed =
+            crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+        if !stop_seqs.is_empty() {
+            if let Some(c) = parsed.content.take() {
+                if let Some((pos, _)) = find_earliest_stop(&c, &stop_seqs) {
+                    matched_stop = true;
+                    parsed.content = Some(c[..pos].to_string());
+                } else {
+                    parsed.content = Some(c);
+                }
+            }
+        }
+        let finish = if matched_stop { "stop" } else if ids.len() >= job.max_new { "length" } else { "stop" };
+        let mut msg = json!({"role": "assistant", "content": parsed.content});
+        if let Some(rc) = parsed.reasoning_content {
+            if !rc.is_empty() {
+                msg["reasoning_content"] = Value::String(rc);
+            }
+        }
+        let fin = if !parsed.tool_calls.is_empty() {
+            let tcs: Vec<Value> = parsed
+                .tool_calls
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (name, args))| {
+                    json!({
+                        "id": format!("call_{}_{}", rand_id(), idx),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": Value::Object(args).to_string()
+                        }
+                    })
+                })
+                .collect();
+            msg["tool_calls"] = Value::Array(tcs);
+            "tool_calls"
+        } else {
+            finish
+        };
+        let cached = job.cached_tokens.load(Ordering::Acquire);
+        Ok(full_json(json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": unix_now(),
+            "model": model,
+            "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
+            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": ids.len(),
+                      "total_tokens": job.prompt_tokens + ids.len(),
+                      "prompt_tokens_details": {"cached_tokens": cached}}
+        })))
+    } else {
+        let mut text = String::new();
+        let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
+            text.push_str(&d);
+            true
+        })
+        .await;
+        let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
         let cached = job.cached_tokens.load(Ordering::Acquire);
         Ok(full_json(json!({
             "id": id,
@@ -660,20 +1351,18 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "model": model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                          "finish_reason": finish}],
-            "usage": {
-                "prompt_tokens": job.prompt_tokens,
-                "completion_tokens": ids.len(),
-                "total_tokens": job.prompt_tokens + ids.len(),
-                "prompt_tokens_details": {"cached_tokens": cached}
-            }
+            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
+                      "total_tokens": job.prompt_tokens + n,
+                      "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     }
 }
 
-/// openai SSE: role chunk, content deltas, finish chunk, optional usage chunk, [DONE]
+/// openai SSE: role chunk, reasoning/content deltas, finish chunk, optional usage chunk, [DONE]
 async fn sse_openai(
     job: Arc<Job>,
     rx: mpsc::UnboundedReceiver<u32>,
+    stop_seqs: Vec<String>,
     sx: &mpsc::UnboundedSender<String>,
     id: &str,
     model: &str,
@@ -685,11 +1374,33 @@ async fn sse_openai(
                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
     };
     let _ = sx.send(format!("data: {}\n\n", chunk(json!({"role": "assistant"}), None)));
-    let n = deltas(&job, rx, &mut |d| {
-        sx.send(format!("data: {}\n\n", chunk(json!({"content": d}), None))).is_ok()
-    })
+    let (n, finish) = drive_openai_chat_stream(
+        &job.tok,
+        job.is_qwen4,
+        job.qwen4_thinking_open,
+        job.max_new,
+        stop_seqs,
+        rx,
+        &mut |d| {
+            let delta = match d {
+                OpenAiDelta::Reasoning(s) => json!({"reasoning_content": s}),
+                OpenAiDelta::Content(s) => json!({"content": s}),
+                OpenAiDelta::ToolCall { index, name, arguments } => json!({
+                    "tool_calls": [{
+                        "index": index,
+                        "id": format!("call_{}_{}", rand_id(), index),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": arguments
+                        }
+                    }]
+                }),
+            };
+            sx.send(format!("data: {}\n\n", chunk(delta, None))).is_ok()
+        },
+    )
     .await;
-    let finish = if n >= job.max_new { "length" } else { "stop" };
     let _ = sx.send(format!("data: {}\n\n", chunk(json!({}), Some(finish))));
     if include_usage {
         let cached = job.cached_tokens.load(Ordering::Acquire);
@@ -703,7 +1414,53 @@ async fn sse_openai(
     let _ = sx.send("data: [DONE]\n\n".to_string());
 }
 
-// ---- Anthropic /v1/messages ----
+// ---- Anthropic /v1/messages & /v1/messages/count_tokens ----
+
+async fn messages_count_tokens(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
+    };
+    let system = match parse_anthropic_system(v.get("system")) {
+        Ok(s) => s,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    let (msgs, images) = match parse_messages_mm(&v["messages"]) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    if msgs.is_empty() {
+        return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
+    }
+    if !images.is_empty() {
+        return Ok(err_resp(
+            "image token counting is not supported on /v1/messages/count_tokens",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
+    let req = GenReq {
+        messages: msgs,
+        system,
+        max_new: 0,
+        sample: None,
+        stream: false,
+        reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
+    };
+    let prepared = match prepare_prompt(
+        &ctx.tok,
+        ctx.dialect,
+        ctx.is_qwen4,
+        &ctx.extra_stops,
+        ctx.default_effort.as_deref(),
+        &req,
+        Vec::new(),
+        Some(&v),
+    ) {
+        Ok(p) => p,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    Ok(full_json(json!({"input_tokens": prepared.ids.len()})))
+}
 
 async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
     let v: Value = match serde_json::from_slice(body) {
@@ -713,6 +1470,14 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
     let max_new = match v.get("max_tokens").and_then(|m| m.as_u64()) {
         Some(m) => m as usize,
         None => return Ok(err_resp("max_tokens required", StatusCode::BAD_REQUEST)),
+    };
+    let system = match parse_anthropic_system(v.get("system")) {
+        Ok(s) => s,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    let stop_seqs = match parse_stop_sequences(v.get("stop_sequences"), false) {
+        Ok(s) => s,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
     let (msgs, images) = match parse_messages_mm(&v["messages"]) {
         Ok(x) => x,
@@ -726,7 +1491,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
     }
     let req = GenReq {
         messages: msgs,
-        system: v.get("system").and_then(|s| s.as_str()).map(|s| s.to_string()),
+        system,
         max_new,
         sample: sample_of(&v),
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
@@ -736,7 +1501,20 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
     }
     let stream = req.stream;
-    let (job, mut rx) = start_with_raw(ctx, req, images, Some(&v));
+    let prepared = match prepare_prompt(
+        &ctx.tok,
+        ctx.dialect,
+        ctx.is_qwen4,
+        &ctx.extra_stops,
+        ctx.default_effort.as_deref(),
+        &req,
+        images,
+        Some(&v),
+    ) {
+        Ok(p) => p,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    let (job, rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -745,25 +1523,30 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         let id2 = id.clone();
         let model2 = model.to_string();
         tokio::spawn(async move {
-            sse_anthropic(j, rx, &sx, &id2, &model2).await;
+            sse_anthropic(j, rx, stop_seqs, &sx, &id2, &model2).await;
         });
         Ok(sse_resp(event_rx))
     } else {
-        let mut ids: Vec<u32> = Vec::new();
-        while let Some(t) = rx.recv().await {
-            ids.push(t);
-        }
-        let text = job.tok.decode(&ids).unwrap_or_default();
-        let stop = if ids.len() >= job.max_new { "max_tokens" } else { "end_turn" };
+        let mut text = String::new();
+        let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
+            text.push_str(&d);
+            true
+        })
+        .await;
+        let (stop_reason, stop_seq_val) = match matched {
+            Some(s) => ("stop_sequence", Value::String(s)),
+            None if n >= job.max_new => ("max_tokens", Value::Null),
+            None => ("end_turn", Value::Null),
+        };
         Ok(full_json(json!({
             "id": id,
             "type": "message",
             "role": "assistant",
             "model": model,
             "content": [{"type": "text", "text": text}],
-            "stop_reason": stop,
-            "stop_sequence": null,
-            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": ids.len()}
+            "stop_reason": stop_reason,
+            "stop_sequence": stop_seq_val,
+            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": n}
         })))
     }
 }
@@ -772,6 +1555,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
 async fn sse_anthropic(
     job: Arc<Job>,
     rx: mpsc::UnboundedReceiver<u32>,
+    stop_seqs: Vec<String>,
     sx: &mpsc::UnboundedSender<String>,
     id: &str,
     model: &str,
@@ -791,7 +1575,7 @@ async fn sse_anthropic(
         json!({"type": "content_block_start", "index": 0,
                "content_block": {"type": "text", "text": ""}}),
     );
-    let n = deltas(&job, rx, &mut |d| {
+    let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
         sx.send(format!(
             "event: content_block_delta\ndata: {}\n\n",
             json!({"type": "content_block_delta", "index": 0,
@@ -801,11 +1585,15 @@ async fn sse_anthropic(
     })
     .await;
     let _ = send("content_block_stop", json!({"type": "content_block_stop", "index": 0}));
-    let stop = if n >= job.max_new { "max_tokens" } else { "end_turn" };
+    let (stop_reason, stop_seq_val) = match matched {
+        Some(s) => ("stop_sequence", Value::String(s)),
+        None if n >= job.max_new => ("max_tokens", Value::Null),
+        None => ("end_turn", Value::Null),
+    };
     let _ = send(
         "message_delta",
         json!({"type": "message_delta",
-               "delta": {"stop_reason": stop, "stop_sequence": null},
+               "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_val},
                "usage": {"output_tokens": n}}),
     );
     let _ = send("message_stop", json!({"type": "message_stop"}));

@@ -214,7 +214,7 @@ curl -fsS http://127.0.0.1:8080/v1/systemone \
 ```
 
 #### Multimodal Images on `/v1/systemone`:
-- Requires a loaded vision projector (`"vision": true` in `GET /v1/models`) **and** header `X-DangerZone-Images: true`.
+- Requires a loaded vision projector (`"vision": true` in `GET /v1/models`) **and** header `TypeSafe-Danger-Zone-Images: true`.
 - Images must be PNG or JPEG with both width and height in `280..=1568` pixels (`<= 16 MiB`), passed either as `"images": ["data:image/png;base64,..."]` in JSON or via `multipart/form-data` (`request` JSON part with `"assets": {"{{img0}}": "img0"}` + binary image part `img0`).
 
 ---
