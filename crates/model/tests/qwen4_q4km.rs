@@ -1861,3 +1861,115 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn qwen4_issue15_reset_state_after_truncated_generation_and_batch8_mtp_prefix_parity() -> Result<()> {
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.1 >= 32 => g,
+        _ => return Ok(()),
+    };
+
+    let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_issue15_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let gguf_path = build_single_file_qwen4_q4km(&tmp)?;
+    let qsc_path = tmp.join("Qwen4-Toy-Q4_K_M.qsc");
+
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    // Match `lunatic-local serve` Qwen4 + MTP configuration (`ctx = 2048`, `batch_m = 8` -> `!fused_k1`).
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 2048, 8, None, true)?;
+
+    let victim_160: Vec<u32> = (0..160).map(|i| ((i * 11 + 5) % 120) as u32).collect();
+    let long_prompt_a: Vec<u32> = (0..40).map(|i| ((i * 17 + 19) % 120) as u32).collect();
+    let long_prompt_b: Vec<u32> = (0..52).map(|i| ((i * 23 + 41) % 120) as u32).collect();
+    let non_mtp_prompt: Vec<u32> = (0..36).map(|i| ((i * 13 + 73) % 120) as u32).collect();
+
+    // 1. Cold-start baseline on the 160-token greedy victim prompt (`temperature = 0`).
+    eng.reset_state(&gpu)?;
+    let mut baseline_victim = Vec::new();
+    eng.generate_stream_mtp(&gpu, &victim_160, 24, 1, &mut |t| {
+        baseline_victim.push(t);
+        true
+    })?;
+    assert_eq!(baseline_victim.len(), 24);
+
+    // 2. Issue #15 trigger sequence: hit `max_tokens` (512 cap) on long unrelated generations,
+    // interleave non-MTP prefill (`with_mtp = false`), then run the 160-token victim via
+    // `restore_prefix_or_reset(..., true)` -> `reset_state` -> `generate_stream_mtp`.
+    for round in 0..3usize {
+        let lp = if round % 2 == 0 { &long_prompt_a } else { &long_prompt_b };
+        let hit_long = eng.restore_prefix_or_reset(&gpu, lp, true)?;
+        assert_eq!(hit_long, 0);
+        let mut long_out = Vec::new();
+        eng.generate_stream_mtp(&gpu, lp, 512, 1, &mut |t| {
+            long_out.push(t);
+            true
+        })?;
+        assert_eq!(long_out.len(), 512);
+
+        // Interleave a non-MTP `eval_logits` request to ensure `mtp_kv_len` and `i_mtp_h_in`
+        // never leak stale MTP state across `reset_state`.
+        let (lg, _) = eng.eval_logits(&gpu, &non_mtp_prompt)?;
+        assert!(lg.iter().all(|v| v.is_finite()), "round {round}: non-finite eval_logits");
+
+        let hit_victim = eng.restore_prefix_or_reset(&gpu, &victim_160, true)?;
+        assert_eq!(hit_victim, 0, "unrelated victim prompt must cold-reset");
+        let mut victim_out = Vec::new();
+        eng.generate_stream_mtp(&gpu, &victim_160, 24, 1, &mut |t| {
+            victim_out.push(t);
+            true
+        })?;
+        assert_eq!(
+            victim_out, baseline_victim,
+            "round {round}: post-512-truncation victim output diverged from cold baseline"
+        );
+    }
+
+    // 3. Multi-turn `!fused_k1` (`batch_m = 8`) MTP PrefixSlot save & restore parity:
+    // Turn 1 runs `!fused_k1` MTP decode and must record `gpu_mtp_kv_tokens` + `save_prefix_ckpt(true)`
+    // so Turn 2 hits the full `prompt + generated` prefix and matches cold full-history decode!
+    let turn1_prompt: Vec<u32> = (0..32).map(|i| ((i * 29 + 7) % 120) as u32).collect();
+    let hit1 = eng.restore_prefix_or_reset(&gpu, &turn1_prompt, true)?;
+    assert_eq!(hit1, 0);
+    let mut turn1_out = Vec::new();
+    eng.generate_stream_mtp(&gpu, &turn1_prompt, 16, 1, &mut |t| {
+        turn1_out.push(t);
+        true
+    })?;
+    assert_eq!(turn1_out.len(), 16);
+
+    let mut turn2_full = turn1_prompt.clone();
+    turn2_full.extend_from_slice(&turn1_out);
+    let followup: Vec<u32> = (0..24).map(|i| ((i * 31 + 11) % 120) as u32).collect();
+    turn2_full.extend_from_slice(&followup);
+
+    let hit2 = eng.restore_prefix_or_reset(&gpu, &turn2_full, true)?;
+    assert!(
+        hit2 >= turn1_prompt.len() + turn1_out.len() - 1,
+        "expected Turn-1 prompt+output MTP PrefixSlot hit >= {} under batch_m=8 (!fused_k1), got {hit2}",
+        turn1_prompt.len() + turn1_out.len() - 1
+    );
+    let mut warm_turn2 = Vec::new();
+    eng.generate_stream_mtp(&gpu, &turn2_full[hit2..], 16, 1, &mut |t| {
+        warm_turn2.push(t);
+        true
+    })?;
+
+    eng.reset_state(&gpu)?;
+    let mut cold_turn2 = Vec::new();
+    eng.generate_stream_mtp(&gpu, &turn2_full, 16, 1, &mut |t| {
+        cold_turn2.push(t);
+        true
+    })?;
+    assert_eq!(
+        warm_turn2, cold_turn2,
+        "warm Turn-2 MTP PrefixSlot continuation under batch_m=8 diverged from cold decode"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

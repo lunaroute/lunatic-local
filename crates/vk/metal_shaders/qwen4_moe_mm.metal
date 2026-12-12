@@ -659,12 +659,8 @@ kernel void main0(
                     ) * e_ws;
                     if (MODE == 0u) {
                         uint op = (sidx * pc.M + row0 + r_idx) >> 1u;
-                        if (FMT == 3u) {
-                            float2 cv = clamp(v2, float2(-65504.0f), float2(65504.0f));
-                            ou[op] = as_type<uint>(half2(half(cv.x), half(cv.y)));
-                        } else {
-                            ou[op] = as_type<uint>(half2(half(v2.x), half(v2.y)));
-                        }
+                        float2 cv = clamp(v2, float2(-65504.0f), float2(65504.0f));
+                        ou[op] = as_type<uint>(half2(half(cv.x), half(cv.y)));
                     } else if (MODE == 1u) {
                         uint op = (sidx * pc.M + row0 + r_idx) >> 1u;
                         half2 gh = as_type<half2>(au[op]);

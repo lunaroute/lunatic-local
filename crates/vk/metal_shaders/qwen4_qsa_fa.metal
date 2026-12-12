@@ -267,12 +267,13 @@ kernel void main0(
         if (r < q_len) {
             uint tok = q_start + r;
             uint col0 = d0 + j * 8u + p2 * 2u;
-            float inv_l = 1.0f / sh_l[r];
+            float inv_l = (sh_l[r] > 0.0f) ? (1.0f / sh_l[r]) : 0.0f;
             float g0 = gb[(tok * pc.n_head + h) * HD + col0 + 0u];
             float g1 = gb[(tok * pc.n_head + h) * HD + col0 + 1u];
             float v0 = (sg_stg[r_sub * 8u + p2 * 2u + 0u] * inv_l) / (1.0f + exp(-g0));
             float v1 = (sg_stg[r_sub * 8u + p2 * 2u + 1u] * inv_l) / (1.0f + exp(-g1));
-            ou[(tok * pc.n_head + h) * HD2 + (col0 >> 1u)] = as_type<uint>(half2(half(v0), half(v1)));
+            float2 cv = clamp(float2(v0, v1), float2(-65504.0f), float2(65504.0f));
+            ou[(tok * pc.n_head + h) * HD2 + (col0 >> 1u)] = as_type<uint>(half2(half(cv.x), half(cv.y)));
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }

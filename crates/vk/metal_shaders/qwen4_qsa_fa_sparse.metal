@@ -91,7 +91,8 @@ kernel void main0(
     uint q_len = min(4u, N - q0);
 
     uint pos0 = fr[0];
-    uint h0 = kvh * 8u;
+    uint gqa = max(pc.n_head / max(pc.n_kv, 1u), 1u);
+    uint h0 = kvh * gqa;
     uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
     uint slot_stride = 2u * pc.n_kv * head_u32;
     uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
@@ -100,7 +101,7 @@ kernel void main0(
         uint q_loc = r >> 3u;
         uint h_loc = r & 7u;
         uint dst = r * SD2;
-        if (q_loc < q_len) {
+        if (q_loc < q_len && h_loc < gqa && (h0 + h_loc) < pc.n_head) {
             uint base = ((q0 + q_loc) * pc.n_head + h0 + h_loc) * HD;
             #pragma unroll
             for (uint p = 0u; p < 4u; ++p) {
@@ -278,13 +279,16 @@ kernel void main0(
             uint p2    = lane & 3u;
             uint r     = r0 + h_sub;
             uint h     = h0 + h_sub;
-            uint col0  = d0 + j * 8u + p2 * 2u;
-            float inv_l = 1.0f / sh_l[r];
-            float g0 = gb[(tok * pc.n_head + h) * HD + col0 + 0u];
-            float g1 = gb[(tok * pc.n_head + h) * HD + col0 + 1u];
-            float v0 = (sg_stg[h_sub * 8u + p2 * 2u + 0u] * inv_l) / (1.0f + exp(-g0));
-            float v1 = (sg_stg[h_sub * 8u + p2 * 2u + 1u] * inv_l) / (1.0f + exp(-g1));
-            ou[(tok * pc.n_head + h) * HD2 + (col0 >> 1u)] = as_type<uint>(half2(half(v0), half(v1)));
+            if (h_sub < gqa && h < pc.n_head) {
+                uint col0  = d0 + j * 8u + p2 * 2u;
+                float inv_l = (sh_l[r] > 0.0f) ? (1.0f / sh_l[r]) : 0.0f;
+                float g0 = gb[(tok * pc.n_head + h) * HD + col0 + 0u];
+                float g1 = gb[(tok * pc.n_head + h) * HD + col0 + 1u];
+                float v0 = (sg_stg[h_sub * 8u + p2 * 2u + 0u] * inv_l) / (1.0f + exp(-g0));
+                float v1 = (sg_stg[h_sub * 8u + p2 * 2u + 1u] * inv_l) / (1.0f + exp(-g1));
+                float2 cv = clamp(float2(v0, v1), float2(-65504.0f), float2(65504.0f));
+                ou[(tok * pc.n_head + h) * HD2 + (col0 >> 1u)] = as_type<uint>(half2(half(cv.x), half(cv.y)));
+            }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }

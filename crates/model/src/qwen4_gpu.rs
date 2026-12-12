@@ -1898,10 +1898,13 @@ impl Qwen4Gpu {
         if let Some(ref mut ple) = self.ple_table {
             ple.finish_prefetch();
         }
-        // Zero live states (slot 0) and reset circular ring pointer.
-        gpu.write_buf(&self.keep[self.i_gdn_state], &vec![0u8; self.gdn_state_bytes])?;
-        gpu.write_buf(&self.keep[self.i_gdn_conv], &vec![0u8; self.gdn_conv_bytes])?;
-        gpu.write_buf(&self.keep[self.i_ple_conv], &vec![0u8; self.ple_conv_bytes])?;
+        // Zero all recurrent state slots (live + speculative ring if active) and MTP prev_h seed.
+        gpu.write_buf(&self.keep[self.i_gdn_state], &vec![0u8; self.n_state_slots * self.gdn_state_bytes])?;
+        gpu.write_buf(&self.keep[self.i_gdn_conv], &vec![0u8; self.n_state_slots * self.gdn_conv_bytes])?;
+        gpu.write_buf(&self.keep[self.i_ple_conv], &vec![0u8; self.n_state_slots * self.ple_conv_bytes])?;
+        if self.has_mtp {
+            gpu.write_buf(&self.keep[self.i_mtp_h_in], &vec![0u8; self.cfg.hc_dim() as usize * 4])?;
+        }
         self.live_slot = 0;
         self.tok_hist.clear();
         self.gpu_kv_tokens.clear();
@@ -1916,6 +1919,8 @@ impl Qwen4Gpu {
         }
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
+            ps.has_mtp = false;
+            ps.has_df2 = false;
         }
         Ok(())
     }
@@ -2464,7 +2469,9 @@ impl Qwen4Gpu {
         total_gpu_secs += gpu.submit_recorded(&self.cmd_out_head)?;
         let mut pred = [0u32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
-        self.mtp_kv_len = pos as u32;
+        if with_mtp && self.has_mtp {
+            self.mtp_kv_len = pos as u32;
+        }
         Ok((pred[0], total_gpu_secs))
     }
 
@@ -3025,6 +3032,7 @@ impl Qwen4Gpu {
                 }
                 // Stage target h for next round's draft step 0 directly on GPU!
                 stats.inject_secs += gpu.submit_recorded(&self.cmd_copy_res_to_mtp[n_kept - 1])?;
+                self.record_kv_written(pos as usize, &batch_toks[..n_kept], true);
                 pos += n_kept as u32;
                 self.mtp_kv_len = pos;
 
@@ -3061,6 +3069,7 @@ impl Qwen4Gpu {
             emitted += 1;
             next_tok = pred;
         }
+        let _ = self.save_prefix_ckpt(gpu, true);
         Ok(stats)
     }
 

@@ -1006,7 +1006,8 @@ kernel void main0(
                     uint f_base = tok * n_embd + row0 + sub_p2 * 2u;
                     yf[f_base + 0u] = v0;
                     yf[f_base + 1u] = v1;
-                    aux_out[f_base >> 1u] = as_type<uint>(half2(half(v0), half(v1)));
+                    float2 cv = clamp(float2(v0, v1), float2(-65504.0f), float2(65504.0f));
+                    aux_out[f_base >> 1u] = as_type<uint>(half2(half(cv.x), half(cv.y)));
                 }
             }
         }
@@ -1420,8 +1421,8 @@ kernel void main0(
                 for (uint r = 0u; r < RM8; ++r) {
                     uint row0 = r_base + m_off + r * 8u;
                     simdgroup_half8x8 htile;
-                    htile.thread_elements()[0] = half(acc[r][c].thread_elements()[0]);
-                    htile.thread_elements()[1] = half(acc[r][c].thread_elements()[1]);
+                    htile.thread_elements()[0] = half(clamp(acc[r][c].thread_elements()[0], -65504.0f, 65504.0f));
+                    htile.thread_elements()[1] = half(clamp(acc[r][c].thread_elements()[1], -65504.0f, 65504.0f));
                     simdgroup_store(htile, yh + sk_off + tok0 * pc.M + row0, pc.M, ulong2(0, 0), true);
                 }
             }
@@ -1452,7 +1453,8 @@ kernel void main0(
                 } else {
                     if (row0 + r_idx + 1u < pc.M) {
                         uint out_p = (sk_off + tok * pc.M + row0 + r_idx) >> 1u;
-                        yu[out_p] = as_type<uint>(half2(half(v0), half(v1)));
+                        float2 cv = clamp(float2(v0, v1), float2(-65504.0f), float2(65504.0f));
+                        yu[out_p] = as_type<uint>(half2(half(cv.x), half(cv.y)));
                     }
                 }
             }

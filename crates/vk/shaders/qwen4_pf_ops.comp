@@ -513,7 +513,7 @@ void main() {
         }
         float y0 = (g0 / (1.0 + exp(-g0))) * u0;
         float y1 = (g1 / (1.0 + exp(-g1))) * u1;
-        b2u.u[tok * n2 + p] = packHalf2x16(vec2(y0, y1));
+        b2u.u[tok * n2 + p] = packHalf2x16(clamp(vec2(y0, y1), vec2(-65504.0), vec2(65504.0)));
         return;
     }
 

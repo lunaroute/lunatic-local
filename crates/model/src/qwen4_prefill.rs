@@ -536,7 +536,7 @@ impl Qwen4Prefill {
                         pi_idx_top,
                         pi_idx_union,
                         qsa_idx: *qsa_idx,
-                        bar: false,
+                        bar: true,
                     });
 
                     add_mm(&mut trunk_steps, &mut pipes, w_out, &bufs[i_med0], &bufs[i_attn_out], true, 0, 128, 256, 128, 256, 1, false, 1, 1, dummy, dummy, true)?;
@@ -851,7 +851,7 @@ impl Qwen4Prefill {
                                 let (p_iq, bm_iq, bn_iq) = if n > 512 { (*pi_iq_mm_lg, 64u32, 128u32) } else { (*pi_iq_mm, 64u32, 64u32) };
                                 let pc_iq = PcQ4Mm { m: *iq_m, n: n32, k: *iq_k, split_k: 1, hc: 1 };
                                 pushes.push(bytemuck::bytes_of(&pc_iq).to_vec());
-                                meta.push((p_iq, iq_m.div_ceil(bm_iq), n32.div_ceil(bn_iq), 1, false));
+                                meta.push((p_iq, iq_m.div_ceil(bm_iq), n32.div_ceil(bn_iq), 1, *bar));
 
                                 pushes.push(q4_op_push(PF_OP_IDX_Q_PREP_F16, self.idx_h, self.idx_hd, self.rope_dims, 0, 0, self.rms_eps, self.rope_base));
                                 meta.push((*pi_iq_prep, self.idx_h, n32, 1, true));

@@ -1469,8 +1469,8 @@ impl Qwen35Gpu {
     }
 
     pub fn reset_state(&mut self, gpu: &Gpu) -> Result<()> {
-        gpu.write_buf(&self.keep[self.i_gdn_state], &vec![0u8; self.gdn_state_bytes])?;
-        gpu.write_buf(&self.keep[self.i_gdn_conv], &vec![0u8; self.gdn_conv_bytes])?;
+        gpu.write_buf(&self.keep[self.i_gdn_state], &vec![0u8; self.n_state_slots * self.gdn_state_bytes])?;
+        gpu.write_buf(&self.keep[self.i_gdn_conv], &vec![0u8; self.n_state_slots * self.gdn_conv_bytes])?;
         gpu.write_buf(&self.keep[self.i_mtp_h_in], &vec![0u8; self.cfg.n_embd as usize * 4])?;
         self.live_slot = 0;
         self.tok_hist.clear();

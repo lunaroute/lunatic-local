@@ -1790,6 +1790,7 @@ pub struct Verify {
     /// verify keep indices of the post-token-m snapshots (lanes-1 levels)
     snap_ssm: Vec<usize>,
     snap_conv: Vec<usize>,
+    #[allow(dead_code)]
     ssm_len: usize,
     conv_len: usize,
     ssm_blk_bytes: u64,

@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <mach/mach_time.h>
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <vector>
 #include <cstring>
@@ -312,6 +313,7 @@ static void flush_residency_locked(LmtlDevice* dev) {
     // eliminates XPC/GCD wakeup latency on fast decode & micro-kernel launches.
     for (int spin = 0; spin < 6000; ++spin) {
         if (dev->shared_event.signaledValue >= target) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             return;
         }
 #if defined(__aarch64__)
@@ -319,6 +321,7 @@ static void flush_residency_locked(LmtlDevice* dev) {
 #endif
     }
     if (dev->shared_event.signaledValue >= target) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         return;
     }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -330,6 +333,7 @@ static void flush_residency_locked(LmtlDevice* dev) {
     if (dev->shared_event.signaledValue < target) {
         dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
@@ -909,6 +913,23 @@ static int execute_steps_locked(
                 return -1;
             }
             [enc setArgumentTable:at4];
+            if (!steps.empty()) {
+                // Ensure GPU caches across all shader cores / UltraFusion dies invalidate stale
+                // lines and observe prior queue submissions + CPU writes to StorageModeShared buffers
+                // (e.g. reset_state zeroing, prefill frame/embeddings, dynamic push constants).
+                [enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                                beforeStages:(MTLStageDispatch | MTLStageBlit)
+                           visibilityOptions:MTL4VisibilityOptionDevice];
+            }
+
+            static int vis_none_mode = -1;
+            if (vis_none_mode < 0) {
+                const char* vn = std::getenv("LUNATIC_MTL4_VIS_NONE");
+                vis_none_mode = (vn && std::strcmp(vn, "1") == 0) ? 1 : 0;
+            }
+            const MTL4VisibilityOptions compute_vis = (vis_none_mode == 1)
+                ? MTL4VisibilityOptionNone
+                : MTL4VisibilityOptionDevice;
 
             id<MTLComputePipelineState> cur_pso = nil;
             uint64_t cur_addr[31];
@@ -926,12 +947,13 @@ static int execute_steps_locked(
                 MTLStages this_stage = is_blit ? MTLStageBlit : MTLStageDispatch;
 
                 if (idx > 0 && (st.barrier_before || is_blit || prev_stage == MTLStageBlit)) {
-                    // On Apple Silicon UMA, all GPU cores share coherent L2/SLC; compute->compute
-                    // ordering only needs an execution barrier (`MTL4VisibilityOptionNone`) without
-                    // flushing hot activations out of GPU L2! Blit <-> Compute flushes device cache.
+                    // Use `MTL4VisibilityOptionDevice` so producer writes flush to the GPU device
+                    // memory coherence point across all clusters and dual-die UltraFusion GPUs
+                    // (M1/M2/M3/M5 Ultra have independent per-die GPU L2 caches where execution-only
+                    // `MTL4VisibilityOptionNone` leaves stale dirty/cached lines on the peer die).
                     MTL4VisibilityOptions vis = (is_blit || prev_stage == MTLStageBlit)
                         ? MTL4VisibilityOptionDevice
-                        : MTL4VisibilityOptionNone;
+                        : compute_vis;
                     [enc barrierAfterEncoderStages:prev_stage
                                beforeEncoderStages:this_stage
                                  visibilityOptions:vis];
@@ -997,6 +1019,7 @@ static int execute_steps_locked(
             [enc endEncoding];
             [cb4 endCommandBuffer];
 
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             uint64_t target = ++dev->event_seq;
             id<MTL4CommandBuffer> cbs[1] = { cb4 };
             double t0 = now_secs();
@@ -1091,9 +1114,11 @@ static int execute_steps_locked(
         }
     }
     [enc endEncoding];
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     double t0 = now_secs();
     [cb commit];
     [cb waitUntilCompleted];
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     double t1 = now_secs();
     if (cb.status == MTLCommandBufferStatusError) {
         set_err(err_out, err_cap, cb.error ? [[cb.error localizedDescription] UTF8String] : "MTLCommandBuffer execution error");
@@ -1284,9 +1309,13 @@ extern "C" int lmtl_submit_recorded(
                         [cb4 useResidencySet:dev->residency_set];
                     }
                     id<MTL4ComputeCommandEncoder> enc = [cb4 computeCommandEncoder];
+                    [enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                                    beforeStages:MTLStageDispatch
+                               visibilityOptions:MTL4VisibilityOptionDevice];
                     [enc executeCommandsInBuffer:rec->icb withRange:NSMakeRange(0, rec->n_icb_cmds)];
                     [enc endEncoding];
                     [cb4 endCommandBuffer];
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
                     uint64_t target = ++dev->event_seq;
                     id<MTL4CommandBuffer> cbs[1] = { cb4 };
                     double t0 = now_secs();

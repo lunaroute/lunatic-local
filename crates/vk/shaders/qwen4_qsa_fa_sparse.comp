@@ -112,7 +112,8 @@ void main() {
     uint lane = tid & 15u;  // 0..15
 
     uint pos0 = fr.u[0];
-    uint h0 = kvh * 8u;
+    uint gqa = max(pc.n_head / max(pc.n_kv, 1u), 1u);
+    uint h0 = kvh * gqa;
     uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
     uint slot_stride = 2u * pc.n_kv * head_u32;
     uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
@@ -122,7 +123,7 @@ void main() {
         uint q_loc = r >> 3u;
         uint h_loc = r & 7u;
         uint dst = r * SD;
-        if (q_loc < q_len) {
+        if (q_loc < q_len && h_loc < gqa && (h0 + h_loc) < pc.n_head) {
             uint base = ((q0 + q_loc) * pc.n_head + h0 + h_loc) * HD;
             [[unroll]] for (uint p = 0u; p < 8u; ++p) {
                 uint k2 = p * 16u + lane;
@@ -311,11 +312,14 @@ void main() {
             [[unroll]] for (uint e = 0u; e < 8u; ++e) {
                 uint r = r0 + e;
                 uint h = h0 + e;
-                float g_val = gb.f[(tok * pc.n_head + h) * HD + col];
-                float v0 = (o_reg[d][e] / sh_l[r]) / (1.0 + exp(-g_val));
-                float v1 = subgroupShuffleXor(v0, 1u);
-                if ((lane & 1u) == 0u) {
-                    ou.u[(tok * pc.n_head + h) * HD2 + col2] = packHalf2x16(vec2(v0, v1));
+                if (e < gqa && h < pc.n_head) {
+                    float g_val = gb.f[(tok * pc.n_head + h) * HD + col];
+                    float inv_l = (sh_l[r] > 0.0) ? (1.0 / sh_l[r]) : 0.0;
+                    float v0 = (o_reg[d][e] * inv_l) / (1.0 + exp(-g_val));
+                    float v1 = subgroupShuffleXor(v0, 1u);
+                    if ((lane & 1u) == 0u) {
+                        ou.u[(tok * pc.n_head + h) * HD2 + col2] = packHalf2x16(clamp(vec2(v0, v1), vec2(-65504.0), vec2(65504.0)));
+                    }
                 }
             }
         }
