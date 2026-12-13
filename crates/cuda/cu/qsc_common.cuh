@@ -510,6 +510,97 @@ LF_DEV void qsc_iq1m_sub32(
     }
 }
 
+LF_DEV void qsc_q2k_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc,
+    uint32_t (&w8)[8], float& dl0, float& ml0, float& dl1, float& ml1
+) {
+    int blk = b32 >> 3;
+    int s0 = (b32 & 7) * 2;
+    int half128 = (b32 >> 2) & 1;
+    int shift = (b32 & 3) * 2;
+    const uint8_t* pp = rp + (int64_t)blk * 20;
+    float d = qsc_f16_ua(pp + 16) * tsc;
+    float mn = qsc_f16_ua(pp + 18) * tsc;
+    uint8_t sb0 = __ldg(pp + s0);
+    uint8_t sb1 = __ldg(pp + s0 + 1);
+    dl0 = d * (float)(sb0 & 0xFu);
+    ml0 = mn * (float)(sb0 >> 4);
+    dl1 = d * (float)(sb1 & 0xFu);
+    ml1 = mn * (float)(sb1 >> 4);
+    const uint8_t* cp = rc + (int64_t)blk * 64 + half128 * 32;
+    uint4 v0 = __ldg((const uint4*)(cp + 0));
+    uint4 v1 = __ldg((const uint4*)(cp + 16));
+    w8[0] = (v0.x >> shift) & 0x03030303u;
+    w8[1] = (v0.y >> shift) & 0x03030303u;
+    w8[2] = (v0.z >> shift) & 0x03030303u;
+    w8[3] = (v0.w >> shift) & 0x03030303u;
+    w8[4] = (v1.x >> shift) & 0x03030303u;
+    w8[5] = (v1.y >> shift) & 0x03030303u;
+    w8[6] = (v1.z >> shift) & 0x03030303u;
+    w8[7] = (v1.w >> shift) & 0x03030303u;
+}
+
+LF_DEV void qsc_q3k_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc,
+    uint32_t (&w8)[8], float& dl0, float& dl1
+) {
+    int blk = b32 >> 3;
+    int s0 = (b32 & 7) * 2;
+    int half128 = (b32 >> 2) & 1;
+    int shift_idx = b32 & 3;
+    int shift = shift_idx * 2;
+    int hbit_sh = half128 * 4 + shift_idx;
+    const uint8_t* pp = rp + (int64_t)blk * 14;
+    float d_all = qsc_f16_ua(pp + 12) * tsc;
+    dl0 = d_all * (float)(qsc_q3k_scale6(pp, s0) - 32);
+    dl1 = d_all * (float)(qsc_q3k_scale6(pp, s0 + 1) - 32);
+    const uint8_t* bc = rc + (int64_t)blk * 96;
+    uint4 hm0 = __ldg((const uint4*)(bc + 0));
+    uint4 hm1 = __ldg((const uint4*)(bc + 16));
+    uint4 qs0 = __ldg((const uint4*)(bc + 32 + half128 * 32 + 0));
+    uint4 qs1 = __ldg((const uint4*)(bc + 32 + half128 * 32 + 16));
+    auto q3_4 = [&](uint32_t q, uint32_t h) -> uint32_t {
+        uint32_t lo2 = (q >> shift) & 0x03030303u;
+        uint32_t hb = (h >> hbit_sh) & 0x01010101u;
+        return lo2 | (((~hb) & 0x01010101u) * 0xFCu);
+    };
+    w8[0] = q3_4(qs0.x, hm0.x); w8[1] = q3_4(qs0.y, hm0.y);
+    w8[2] = q3_4(qs0.z, hm0.z); w8[3] = q3_4(qs0.w, hm0.w);
+    w8[4] = q3_4(qs1.x, hm1.x); w8[5] = q3_4(qs1.y, hm1.y);
+    w8[6] = q3_4(qs1.z, hm1.z); w8[7] = q3_4(qs1.w, hm1.w);
+}
+
+LF_DEV void qsc_q6k_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc,
+    uint32_t (&w8)[8], float& dl0, float& dl1
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    int half128 = ib32 >> 2;
+    int q_grp = ib32 & 3;
+    const uint8_t* pp = rp + (int64_t)blk * 18;
+    const uint8_t* bc = rc + (int64_t)blk * 192;
+    const uint8_t* qlp = bc + half128 * 64 + (q_grp & 1) * 32;
+    const uint8_t* qhp = bc + 128 + half128 * 32;
+    float d = qsc_f16_ua(pp + 16) * tsc;
+    dl0 = d * (float)(int8_t)__ldg(pp + half128 * 8 + q_grp * 2 + 0);
+    dl1 = d * (float)(int8_t)__ldg(pp + half128 * 8 + q_grp * 2 + 1);
+    int nib_sh = (q_grp >> 1) * 4;
+    int qh_sh = q_grp * 2;
+    uint4 ql0 = __ldg((const uint4*)(qlp + 0));
+    uint4 qh0 = __ldg((const uint4*)(qhp + 0));
+    uint4 ql1 = __ldg((const uint4*)(qlp + 16));
+    uint4 qh1 = __ldg((const uint4*)(qhp + 16));
+    w8[0] = qsc_sub32_4(((ql0.x >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.x >> qh_sh) & 0x03030303u) << 4));
+    w8[1] = qsc_sub32_4(((ql0.y >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.y >> qh_sh) & 0x03030303u) << 4));
+    w8[2] = qsc_sub32_4(((ql0.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.z >> qh_sh) & 0x03030303u) << 4));
+    w8[3] = qsc_sub32_4(((ql0.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.w >> qh_sh) & 0x03030303u) << 4));
+    w8[4] = qsc_sub32_4(((ql1.x >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.x >> qh_sh) & 0x03030303u) << 4));
+    w8[5] = qsc_sub32_4(((ql1.y >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.y >> qh_sh) & 0x03030303u) << 4));
+    w8[6] = qsc_sub32_4(((ql1.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.z >> qh_sh) & 0x03030303u) << 4));
+    w8[7] = qsc_sub32_4(((ql1.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.w >> qh_sh) & 0x03030303u) << 4));
+}
+
 // Universal lossless 16-element sub-block decoder for all 15 quantized `.qsc` formats:
 // Produces `w[i] = d_16 * q_s8[i] - m_16` (`i = 0..15`), packed into `uint32_t q4[4]` (`4 x s8` per word)
 // for direct consumption by both `__dp4a` (`M <= 8`) and `IMMA.16816` (`284 TOPS`, `M > 8`)!
