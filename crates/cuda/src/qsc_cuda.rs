@@ -746,8 +746,14 @@ impl QscLinear {
             }
         };
 
-        // 1. Full-rate `284 TOPS` `IMMA.16832.S32.S8` (`128x128x128` BK=128 magic-seeded zero-`I2FP`!)
-        if la.x_is_q8 != 0 {
+        // 1. Full-rate `IMMA.16832/16816.S32.S8` (`128x128`, magic-seeded zero-`I2FP`, lossless W4A8!)
+        let force_nvfp4_w4a4 = self.canonical == Canonical::Nvfp4
+            && kernels.sm.has_nvfp4_hw()
+            && x_bf16_ptr != 0
+            && (self.cols & 63) == 0
+            && (la.x_is_q8 == 0 || crate::runner::env_flag("LUNATIC_NVFP4_DENSE_W4A4"))
+            && !crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4");
+        if la.x_is_q8 != 0 && !force_nvfp4_w4a4 {
             let kimma32 = match self.canonical {
                 Canonical::Iq4Xs if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq4xs_128x128", 128u32, 128u32)),
                 Canonical::Q4K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_128x128", 128u32, 128u32)),
@@ -764,12 +770,15 @@ impl QscLinear {
                 Canonical::Iq1M if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1m_128x128", 128u32, 128u32)),
                 Canonical::Q3K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q3k_128x128", 128u32, 128u32)),
                 Canonical::Q2K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q2k_128x128", 128u32, 128u32)),
+                Canonical::Nvfp4 if (self.cols & 63) == 0 && !crate::runner::env_flag("LUNATIC_NVFP4_HMMA") => {
+                    Some(("qsc_gemm_imma32_nvfp4_128x128", 128u32, 128u32))
+                }
                 _ => None,
             };
             if let Some((kname, bn, bm)) = kimma32 {
                 let gn = (self.rows as u32).div_ceil(bn);
                 let gm = (m as u32).div_ceil(bm);
-                let max_sk = ((self.cols / 128) / 2).clamp(1, 8) as u32;
+                let max_sk = ((self.cols / 128).max(1) / 2).clamp(1, 8) as u32;
                 let raw_sk = compute_prefill_split_k(gn, gm, max_sk, kernels.sm_count, mode);
                 let (split_k, gemm_out) = clamp_sk(raw_sk);
                 la.out = gemm_out;
@@ -789,6 +798,26 @@ impl QscLinear {
 
         if x_bf16_ptr == 0 {
             return Ok(false);
+        }
+        // 1b. Native Blackwell `sm_120a` `m16n8k64` `NVFP4` (`OMMA.SF` W4A4 when `x_q8 == 0` or `LUNATIC_NVFP4_DENSE_W4A4=1`)
+        if force_nvfp4_w4a4 {
+            let gn = (self.rows as u32).div_ceil(128);
+            let gm = (m as u32).div_ceil(128);
+            let max_sk = ((self.cols / 64) / 4).clamp(1, 4) as u32;
+            let raw_sk = compute_prefill_split_k(gn, gm, max_sk, kernels.sm_count, mode);
+            let (split_k, gemm_out) = clamp_sk(raw_sk);
+            la.x = x_bf16_ptr;
+            la.x_q8_ds = 0;
+            la.x_is_q8 = 0;
+            la.out = gemm_out;
+            la.mode = (if split_k > 1 { 1 } else { mode }) | ((split_k as i32) << 8);
+            unsafe {
+                kernels.launch("qsc_gemm_nvfp4_sm120_128x128", &LaunchConfig::new([gm, gn, split_k], [256, 1, 1], stream), &mut la)?;
+            }
+            if split_k > 1 {
+                reduce_sk(gemm_out, split_k)?;
+            }
+            return Ok(true);
         }
         // 2. Exact FP32-acc `HMMA.16816.F32.BF16` (`128x128x64`, L2-swizzled `[gm, gn, split_k]`, zero overflow!)
         let khmma = match self.canonical {
@@ -947,7 +976,11 @@ impl QscLinear {
             }
         } else {
             ensure!(self.cols % 16 == 0, "QscLinear cols {} must be divisible by 16", self.cols);
-            (x_q8_ptr, x_ds_ptr, 1)
+            if x_q8_ptr != 0 {
+                (x_q8_ptr, x_ds_ptr, 1)
+            } else {
+                (x_bf16_ptr, 0, 0)
+            }
         };
         let mut la = QscLinearArgs {
             codes: self.codes.ptr(),
@@ -1828,6 +1861,9 @@ impl QscMoeExperts {
             let g2 = [grid_batches, (self.hidden as u32).div_ceil(64), 1];
             let use_hmma = x_bf16_ptr != 0 && kernels.sm.has_imma_s8();
             let has_imma32 = kernels.sm.has_imma_s8();
+            let use_sm120_nvfp4 = x_bf16_ptr != 0
+                && kernels.sm.has_nvfp4_hw()
+                && !crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4");
             let k13 = if sep_w3 {
                 "qsc_moe_w13_act_imma"
             } else {
@@ -1847,6 +1883,7 @@ impl QscMoeExperts {
                     Canonical::Q2K if has_imma32 && (self.hidden & 255) == 0 => "qsc_moe_w13_q2k_imma32",
                     Canonical::Q3K if has_imma32 && (self.hidden & 255) == 0 => "qsc_moe_w13_q3k_imma32",
                     Canonical::Q6K if has_imma32 && (self.hidden & 255) == 0 => "qsc_moe_w13_q6k_imma32",
+                    Canonical::Nvfp4 if use_sm120_nvfp4 && (self.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_sm120",
                     Canonical::Nvfp4 if use_hmma && (self.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_hmma",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
                     _ => "qsc_moe_w13_act_imma",
@@ -1868,6 +1905,7 @@ impl QscMoeExperts {
                 Canonical::Q2K if has_imma32 && (self.inter & 255) == 0 => "qsc_moe_w2_q2k_imma32",
                 Canonical::Q3K if has_imma32 && (self.inter & 255) == 0 => "qsc_moe_w2_q3k_imma32",
                 Canonical::Q6K if has_imma32 && (self.inter & 255) == 0 => "qsc_moe_w2_q6k_imma32",
+                Canonical::Nvfp4 if use_sm120_nvfp4 && (self.inter & 63) == 0 => "qsc_moe_w2_nvfp4_sm120",
                 Canonical::Nvfp4 if use_hmma && (self.inter & 63) == 0 => "qsc_moe_w2_nvfp4_hmma",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
                 _ => "qsc_moe_w2_imma",

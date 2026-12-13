@@ -601,6 +601,30 @@ LF_DEV void qsc_q6k_sub32(
     w8[7] = qsc_sub32_4(((ql1.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.w >> qh_sh) & 0x03030303u) << 4));
 }
 
+LF_DEV void qsc_nvfp4_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc,
+    uint32_t (&w8)[8], float& dl0, float& dl1
+) {
+    int blk = b32 >> 1;
+    int half32 = b32 & 1;
+    const uint8_t* pp = rp + (int64_t)blk * 4 + half32 * 2;
+    dl0 = qsc_ue4m3_half(__ldg(pp + 0)) * tsc;
+    dl1 = qsc_ue4m3_half(__ldg(pp + 1)) * tsc;
+    uint4 raw = __ldg((const uint4*)(rc + (int64_t)blk * 32 + half32 * 16));
+    auto pack4 = [](uint32_t nibs) -> uint32_t {
+        uint32_t p = (nibs & 0x000F000Fu) | ((nibs >> 4) & 0x00F000F0u);
+        return (p & 0xFFu) | ((p >> 8) & 0xFF00u);
+    };
+    w8[0] = lf_unpack_e2m1x4_to_s8x4(pack4(raw.x & 0x0F0F0F0Fu));
+    w8[1] = lf_unpack_e2m1x4_to_s8x4(pack4(raw.y & 0x0F0F0F0Fu));
+    w8[2] = lf_unpack_e2m1x4_to_s8x4(pack4((raw.x >> 4) & 0x0F0F0F0Fu));
+    w8[3] = lf_unpack_e2m1x4_to_s8x4(pack4((raw.y >> 4) & 0x0F0F0F0Fu));
+    w8[4] = lf_unpack_e2m1x4_to_s8x4(pack4(raw.z & 0x0F0F0F0Fu));
+    w8[5] = lf_unpack_e2m1x4_to_s8x4(pack4(raw.w & 0x0F0F0F0Fu));
+    w8[6] = lf_unpack_e2m1x4_to_s8x4(pack4((raw.z >> 4) & 0x0F0F0F0Fu));
+    w8[7] = lf_unpack_e2m1x4_to_s8x4(pack4((raw.w >> 4) & 0x0F0F0F0Fu));
+}
+
 // Universal lossless 16-element sub-block decoder for all 15 quantized `.qsc` formats:
 // Produces `w[i] = d_16 * q_s8[i] - m_16` (`i = 0..15`), packed into `uint32_t q4[4]` (`4 x s8` per word)
 // for direct consumption by both `__dp4a` (`M <= 8`) and `IMMA.16816` (`284 TOPS`, `M > 8`)!
