@@ -2958,8 +2958,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_splitk_reduce_f32(const
 // and unioned SMEM epilogue (`~18.5–20.5 KiB` smem -> `4 CTAs/SM`!).
 template <int FMT>
 LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
-    constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K);
-    constexpr bool SUB16 = (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS || FMT == QSC_FMT_IQ1M);
+    constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K || FMT == QSC_FMT_Q2K);
+    constexpr bool SUB16 = (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS || FMT == QSC_FMT_IQ1M
+                         || FMT == QSC_FMT_Q2K || FMT == QSC_FMT_Q3K || FMT == QSC_FMT_Q6K);
     constexpr int GRID_SZ = (FMT == QSC_FMT_IQ3S) ? 512 : ((FMT == QSC_FMT_IQ3XXS) ? 256 : 1);
     __shared__ uint32_t s_grid[GRID_SZ];
     __shared__ int32_t s_off[513];
@@ -2976,8 +2977,8 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
     __shared__ __align__(128) SharedTileEp sm;
     __shared__ float s_dw[SUB16 ? 8 : 4][64];
     __shared__ float2 s_dx[4][32];
-    __shared__ float s_mw[4][HAS_MIN ? 64 : 1];
-    __shared__ float s_sx[4][HAS_MIN ? 32 : 1];
+    __shared__ float s_mw[SUB16 ? 8 : 4][HAS_MIN ? 64 : 1];
+    __shared__ float s_sx[SUB16 ? 8 : 4][HAS_MIN ? 32 : 1];
     __shared__ int32_t s_pairs[32];
 
     int tid = (int)threadIdx.x;
@@ -3062,18 +3063,38 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
                 s_dx[xc4][xr] = qsc_magic_scale_pair(d0.x);
                 if constexpr (HAS_MIN) {
                     float2 d1 = __ldg(a.x_ds + (int64_t)tok * n_sub16 + s16 + 1);
-                    s_sx[xc4][xr] = d0.y + d1.y;
+                    if constexpr (SUB16) {
+                        s_sx[xc4 * 2 + 0][xr] = d0.y;
+                        s_sx[xc4 * 2 + 1][xr] = d1.y;
+                    } else {
+                        s_sx[xc4][xr] = d0.y + d1.y;
+                    }
                 }
             } else {
                 *(uint4*)&sm.tile.x[xr][xc16]      = make_uint4(0u, 0u, 0u, 0u);
                 *(uint4*)&sm.tile.x[xr][xc16 + 64] = make_uint4(0u, 0u, 0u, 0u);
                 s_dx[xc4][xr] = make_float2(0.f, 0.f);
-                if constexpr (HAS_MIN) s_sx[xc4][xr] = 0.f;
+                if constexpr (HAS_MIN) {
+                    if constexpr (SUB16) {
+                        s_sx[xc4 * 2 + 0][xr] = 0.f;
+                        s_sx[xc4 * 2 + 1][xr] = 0.f;
+                    } else {
+                        s_sx[xc4][xr] = 0.f;
+                    }
+                }
             }
 #if LF_ARCH >= 800
             lf_cp_async_commit();
 #endif
-            if constexpr (SUB16) {
+            if constexpr (FMT == QSC_FMT_Q2K) {
+                float dl0, ml0, dl1, ml1, dl2, ml2, dl3, ml3;
+                qsc_unpack32_s8_q2k(w_rc, w_rp, b128 * 4 + tk64 * 2 + 0, esc, &sm.tile.w[nr_w][tk64 * 64 + 0],  dl0, ml0, dl1, ml1);
+                qsc_unpack32_s8_q2k(w_rc, w_rp, b128 * 4 + tk64 * 2 + 1, esc, &sm.tile.w[nr_w][tk64 * 64 + 32], dl2, ml2, dl3, ml3);
+                s_dw[tk64 * 4 + 0][nr_w] = dl0; s_mw[tk64 * 4 + 0][nr_w] = ml0;
+                s_dw[tk64 * 4 + 1][nr_w] = dl1; s_mw[tk64 * 4 + 1][nr_w] = ml1;
+                s_dw[tk64 * 4 + 2][nr_w] = dl2; s_mw[tk64 * 4 + 2][nr_w] = ml2;
+                s_dw[tk64 * 4 + 3][nr_w] = dl3; s_mw[tk64 * 4 + 3][nr_w] = ml3;
+            } else if constexpr (SUB16) {
                 float dl0, dl1, dl2, dl3;
                 qsc_unpack32_s8_sub16<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 0, esc, &sm.tile.w[nr_w][tk64 * 64 + 0],  dl0, dl1);
                 qsc_unpack32_s8_sub16<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 1, esc, &sm.tile.w[nr_w][tk64 * 64 + 32], dl2, dl3);
@@ -3130,6 +3151,16 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
                                      fmaf(fmaf(__int_as_float(id1[2]), dxa.x, dxa.y), dwb1, acc[mi][2]));
                         acc[mi][3] = fmaf(fmaf(__int_as_float(id0[3]), dxb.x, dxb.y), dwb0,
                                      fmaf(fmaf(__int_as_float(id1[3]), dxb.x, dxb.y), dwb1, acc[mi][3]));
+                        if constexpr (HAS_MIN) {
+                            float mwa0 = s_mw[ks * 2 + 0][wid * 16 + g], mwb0 = s_mw[ks * 2 + 0][wid * 16 + 8 + g];
+                            float mwa1 = s_mw[ks * 2 + 1][wid * 16 + g], mwb1 = s_mw[ks * 2 + 1][wid * 16 + 8 + g];
+                            float sxa0 = s_sx[ks * 2 + 0][m0], sxb0 = s_sx[ks * 2 + 0][m1];
+                            float sxa1 = s_sx[ks * 2 + 1][m0], sxb1 = s_sx[ks * 2 + 1][m1];
+                            acc[mi][0] = fmaf(-mwa0, sxa0, fmaf(-mwa1, sxa1, acc[mi][0]));
+                            acc[mi][1] = fmaf(-mwa0, sxb0, fmaf(-mwa1, sxb1, acc[mi][1]));
+                            acc[mi][2] = fmaf(-mwb0, sxa0, fmaf(-mwb1, sxa1, acc[mi][2]));
+                            acc[mi][3] = fmaf(-mwb0, sxb0, fmaf(-mwb1, sxb1, acc[mi][3]));
+                        }
                     };
                     fold16(0, bf0[0], bf0[1]); fold16(1, bf0[2], bf0[3]);
                     fold16(2, bf1[0], bf1[1]); fold16(3, bf1[2], bf1[3]);
@@ -3195,8 +3226,9 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
 // Streams `mid_q8` (`int8`) via `cp.async.cg` overlapped with `qsc_unpack64_s8` + SMEM-grid `IQ3_S`/`IQ3_XXS` (`~18-20 KiB` smem -> `4 CTAs/SM`!).
 template <int FMT>
 LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
-    constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K);
-    constexpr bool SUB16 = (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS || FMT == QSC_FMT_IQ1M);
+    constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K || FMT == QSC_FMT_Q2K);
+    constexpr bool SUB16 = (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS || FMT == QSC_FMT_IQ1M
+                         || FMT == QSC_FMT_Q2K || FMT == QSC_FMT_Q3K || FMT == QSC_FMT_Q6K);
     constexpr int GRID_SZ = (FMT == QSC_FMT_IQ3S) ? 512 : ((FMT == QSC_FMT_IQ3XXS) ? 256 : 1);
     __shared__ uint32_t s_grid[GRID_SZ];
     __shared__ int32_t s_off[513];
@@ -3204,8 +3236,8 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
     __shared__ __align__(128) int8_t s_x[32][144];
     __shared__ float s_dw[SUB16 ? 8 : 4][64];
     __shared__ float2 s_dx[4][32];
-    __shared__ float s_mw[4][HAS_MIN ? 64 : 1];
-    __shared__ float s_sx[4][HAS_MIN ? 32 : 1];
+    __shared__ float s_mw[SUB16 ? 8 : 4][HAS_MIN ? 64 : 1];
+    __shared__ float s_sx[SUB16 ? 8 : 4][HAS_MIN ? 32 : 1];
     __shared__ int32_t s_pairs[32];
     __shared__ float s_rw[32];
 
@@ -3287,18 +3319,38 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
                 s_dx[xc4][xr] = qsc_magic_scale_pair(d0.x);
                 if constexpr (HAS_MIN) {
                     float2 d1 = __ldg(a.mid_ds + (int64_t)pid * n_sub16 + s16 + 1);
-                    s_sx[xc4][xr] = d0.y + d1.y;
+                    if constexpr (SUB16) {
+                        s_sx[xc4 * 2 + 0][xr] = d0.y;
+                        s_sx[xc4 * 2 + 1][xr] = d1.y;
+                    } else {
+                        s_sx[xc4][xr] = d0.y + d1.y;
+                    }
                 }
             } else {
                 *(uint4*)&s_x[xr][xc16]      = make_uint4(0u, 0u, 0u, 0u);
                 *(uint4*)&s_x[xr][xc16 + 64] = make_uint4(0u, 0u, 0u, 0u);
                 s_dx[xc4][xr] = make_float2(0.f, 0.f);
-                if constexpr (HAS_MIN) s_sx[xc4][xr] = 0.f;
+                if constexpr (HAS_MIN) {
+                    if constexpr (SUB16) {
+                        s_sx[xc4 * 2 + 0][xr] = 0.f;
+                        s_sx[xc4 * 2 + 1][xr] = 0.f;
+                    } else {
+                        s_sx[xc4][xr] = 0.f;
+                    }
+                }
             }
 #if LF_ARCH >= 800
             lf_cp_async_commit();
 #endif
-            if constexpr (SUB16) {
+            if constexpr (FMT == QSC_FMT_Q2K) {
+                float dl0, ml0, dl1, ml1, dl2, ml2, dl3, ml3;
+                qsc_unpack32_s8_q2k(w_rc, w_rp, b128 * 4 + tk64 * 2 + 0, row_sc, &s_w[nr_w][tk64 * 64 + 0],  dl0, ml0, dl1, ml1);
+                qsc_unpack32_s8_q2k(w_rc, w_rp, b128 * 4 + tk64 * 2 + 1, row_sc, &s_w[nr_w][tk64 * 64 + 32], dl2, ml2, dl3, ml3);
+                s_dw[tk64 * 4 + 0][nr_w] = dl0; s_mw[tk64 * 4 + 0][nr_w] = ml0;
+                s_dw[tk64 * 4 + 1][nr_w] = dl1; s_mw[tk64 * 4 + 1][nr_w] = ml1;
+                s_dw[tk64 * 4 + 2][nr_w] = dl2; s_mw[tk64 * 4 + 2][nr_w] = ml2;
+                s_dw[tk64 * 4 + 3][nr_w] = dl3; s_mw[tk64 * 4 + 3][nr_w] = ml3;
+            } else if constexpr (SUB16) {
                 float dl0, dl1, dl2, dl3;
                 qsc_unpack32_s8_sub16<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 0, row_sc, &s_w[nr_w][tk64 * 64 + 0],  dl0, dl1);
                 qsc_unpack32_s8_sub16<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 1, row_sc, &s_w[nr_w][tk64 * 64 + 32], dl2, dl3);
@@ -3355,6 +3407,16 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
                                      fmaf(fmaf(__int_as_float(id1[2]), dxa.x, dxa.y), dwb1, acc[mi][2]));
                         acc[mi][3] = fmaf(fmaf(__int_as_float(id0[3]), dxb.x, dxb.y), dwb0,
                                      fmaf(fmaf(__int_as_float(id1[3]), dxb.x, dxb.y), dwb1, acc[mi][3]));
+                        if constexpr (HAS_MIN) {
+                            float mwa0 = s_mw[ks * 2 + 0][wid * 16 + g], mwb0 = s_mw[ks * 2 + 0][wid * 16 + 8 + g];
+                            float mwa1 = s_mw[ks * 2 + 1][wid * 16 + g], mwb1 = s_mw[ks * 2 + 1][wid * 16 + 8 + g];
+                            float sxa0 = s_sx[ks * 2 + 0][m0], sxb0 = s_sx[ks * 2 + 0][m1];
+                            float sxa1 = s_sx[ks * 2 + 1][m0], sxb1 = s_sx[ks * 2 + 1][m1];
+                            acc[mi][0] = fmaf(-mwa0, sxa0, fmaf(-mwa1, sxa1, acc[mi][0]));
+                            acc[mi][1] = fmaf(-mwa0, sxb0, fmaf(-mwa1, sxb1, acc[mi][1]));
+                            acc[mi][2] = fmaf(-mwb0, sxa0, fmaf(-mwb1, sxa1, acc[mi][2]));
+                            acc[mi][3] = fmaf(-mwb0, sxb0, fmaf(-mwb1, sxb1, acc[mi][3]));
+                        }
                     };
                     fold16(0, bf0[0], bf0[1]); fold16(1, bf0[2], bf0[3]);
                     fold16(2, bf1[0], bf1[1]); fold16(3, bf1[2], bf1[3]);
@@ -3417,6 +3479,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq2xs_imma32(co
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq4nl_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ4NL>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq1s_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ1S>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq1m_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ1M>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_q2k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_Q2K>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_q3k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_Q3K>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_q6k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_Q6K>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_iq4xs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_IQ4XS>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_q4k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_Q4K>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_q5k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_Q5K>(a); }
@@ -3429,6 +3494,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_iq2xs_imma32(con
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_iq4nl_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_IQ4NL>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_iq1s_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_IQ1S>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_iq1m_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_IQ1M>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_q2k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_Q2K>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_q3k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_Q3K>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_q6k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_Q6K>(a); }
 
 // Pure `HMMA.16816.F32.BF16` Grouped MoE `w13` (`BN = 64 [32 gate + 32 up], BM = 32 pairs, BK = 64`, `128` threads):
 // 100% 32-byte HBM sector utilization (`BK = 64`), ZERO duplicate `IQ4_XS`/`NVFP4` loads, half as many barriers!
