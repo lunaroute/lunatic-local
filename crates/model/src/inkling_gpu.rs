@@ -32,6 +32,21 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
+/// `LUNATIC_NVFP4_TWO_ROWS` (default ON): NVFP4 expert GEMV processes two rows per
+/// warp (halves activation traffic, doubles per-thread ILP). `=0` reverts to one row/warp.
+fn nvfp4_two_rows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUNATIC_NVFP4_TWO_ROWS").map(|v| v != "0").unwrap_or(true))
+}
+
+/// `LUNATIC_Q8_TWO_ROWS` (default ON): M>1 Q8_0 GEMV processes two rows per warp.
+/// `=0` reverts to one row/warp. (M=1 Q8 is DRAM-bound; two_rows is neutral there.)
+fn q8_two_rows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUNATIC_Q8_TWO_ROWS").map(|v| v != "0").unwrap_or(true))
+}
+
+
 /// Static step: (pipe_idx, push_bytes, gx, gy, barrier_before)
 struct InkStep(usize, Vec<u8>, u32, u32, bool);
 
@@ -355,9 +370,11 @@ impl DenseW {
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         match self.canon {
             Canonical::Q8 => {
-                let p = pipe_q8_m(gpu, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
+                let two_rows = m > 1 && q8_two_rows();
+                let p = pipe_q8_m_rows(gpu, m, two_rows, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: q8_mode };
-                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
+                let gx = if two_rows { self.rows.div_ceil(16) } else { self.rows.div_ceil(8) };
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
                 let p = if m == 1 {
@@ -1169,7 +1186,8 @@ impl InklingGpu {
                 if gu_c == Canonical::Nvfp4 {
                     let ws = gu_sc.unwrap_or(i_ones_ws);
                     let id_buf = if m > 1 { i_dedup } else { i_exp_ids };
-                    let p_gu = push_pipe(pipes, pipe_nvfp4_id_m(gpu, m, &keep[gu_ci], &keep[gu_pi], &keep[i_q8_0], &keep[i_sa_0], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_gu_out])?);
+                    let two_rows = nvfp4_two_rows();
+                    let p_gu = push_pipe(pipes, pipe_nvfp4_id_m_opt(gpu, m, false, two_rows, &keep[gu_ci], &keep[gu_pi], &keep[i_q8_0], &keep[i_sa_0], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_gu_out])?);
                     let pc = PcNvfp4Id {
                         n_rows: (2 * n_ff) as u32,
                         n_blocks64: (e / 64) as u32,
@@ -1177,7 +1195,8 @@ impl InklingGpu {
                         sa_stride: if m > 1 { (e / 32) as u32 } else { 0 },
                         apply_rw: 0,
                     };
-                    steps.push(InkStep(p_gu, bytemuck::bytes_of(&pc).to_vec(), ((2 * n_ff) as u32).div_ceil(8), total_slots, true));
+                    let gx = if two_rows { ((2 * n_ff) as u32).div_ceil(16) } else { ((2 * n_ff) as u32).div_ceil(8) };
+                    steps.push(InkStep(p_gu, bytemuck::bytes_of(&pc).to_vec(), gx, total_slots, true));
                 } else {
                     let fmt = misc_fmt(gu_c)?;
                     let nb = if matches!(gu_c, Canonical::Bf16 | Canonical::F16) {
@@ -1210,9 +1229,11 @@ impl InklingGpu {
                 if dn_c == Canonical::Nvfp4 {
                     let ws = dn_sc.unwrap_or(i_ones_ws);
                     let id_buf = if m > 1 { i_dedup } else { i_exp_ids };
-                    let p_dn = push_pipe(pipes, pipe_nvfp4_id_m(gpu, m, &keep[dn_ci], &keep[dn_pi], &keep[i_q8_mid], &keep[i_sa_mid], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_dn_out])?);
+                    let two_rows = nvfp4_two_rows();
+                    let p_dn = push_pipe(pipes, pipe_nvfp4_id_m_opt(gpu, m, false, two_rows, &keep[dn_ci], &keep[dn_pi], &keep[i_q8_mid], &keep[i_sa_mid], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_dn_out])?);
                     let pc = PcNvfp4Id { n_rows: e as u32, n_blocks64: (n_ff / 64) as u32, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: 1 };
-                    steps.push(InkStep(p_dn, bytemuck::bytes_of(&pc).to_vec(), (e as u32).div_ceil(8), total_slots, true));
+                    let gx = if two_rows { (e as u32).div_ceil(16) } else { (e as u32).div_ceil(8) };
+                    steps.push(InkStep(p_dn, bytemuck::bytes_of(&pc).to_vec(), gx, total_slots, true));
                 } else {
                     let fmt = misc_fmt(dn_c)?;
                     let nb = if matches!(dn_c, Canonical::Bf16 | Canonical::F16) {

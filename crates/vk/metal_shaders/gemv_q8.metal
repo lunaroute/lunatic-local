@@ -13,9 +13,13 @@ using namespace metal;
 #ifndef SPEC_1
 #define SPEC_1 0u
 #endif
+#ifndef SPEC_2
+#define SPEC_2 0u
+#endif
 
 constexpr constant uint M = SPEC_0;
 constexpr constant uint ONE_ROW = SPEC_1;
+constexpr constant uint TWO_ROWS = SPEC_2;
 
 struct Pc {
     uint n_rows;
@@ -66,12 +70,115 @@ kernel void main0(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint row = (ONE_ROW != 0u) ? tgid.x : (tgid.x * 8u + warp);
-    if (row >= pc.n_rows) { return; }
-
     uint sub = tid & 3u;
     uint blk0 = (ONE_ROW != 0u) ? (tid >> 2u) : (lane >> 2u);
     uint blk_step = (ONE_ROW != 0u) ? 64u : 8u;
+
+    if (M > 1u && TWO_ROWS != 0u) {
+        uint row0 = (tgid.x * 8u + warp) * 2u;
+        if (row0 >= pc.n_rows) { return; }
+        uint row1 = row0 + 1u;
+        bool has1 = row1 < pc.n_rows;
+        uint cbase0 = row0 * pc.n_blocks * 4u;
+        uint cbase1 = row1 * pc.n_blocks * 4u;
+        uint pbase0 = row0 * pc.n_blocks;
+        uint pbase1 = row1 * pc.n_blocks;
+        float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (use_sh) {
+            for (uint blk = blk0; blk < pc.n_blocks; blk += blk_step) {
+                int2 wv0 = codes[cbase0 + blk * 4u + sub];
+                int2 wv1 = codes[cbase1 + blk * 4u + sub];
+                float d0 = h16_idx(params, pbase0 + blk);
+                float d1 = h16_idx(params, pbase1 + blk);
+                int2 av0 = sh_act[blk * 4u + sub];
+                float sa0 = sh_sa[blk];
+                acc0[0] = fma(dot8_i8(wv0, av0), d0 * sa0, acc0[0]);
+                acc1[0] = fma(dot8_i8(wv1, av0), d1 * sa0, acc1[0]);
+                if (M > 1u) {
+                    uint mb = pc.n_blocks + blk;
+                    int2 av1 = sh_act[mb * 4u + sub];
+                    float sa1 = sh_sa[mb];
+                    acc0[1] = fma(dot8_i8(wv0, av1), d0 * sa1, acc0[1]);
+                    acc1[1] = fma(dot8_i8(wv1, av1), d1 * sa1, acc1[1]);
+                }
+                if (M > 2u) {
+                    uint mb = 2u * pc.n_blocks + blk;
+                    int2 av2 = sh_act[mb * 4u + sub];
+                    float sa2 = sh_sa[mb];
+                    acc0[2] = fma(dot8_i8(wv0, av2), d0 * sa2, acc0[2]);
+                    acc1[2] = fma(dot8_i8(wv1, av2), d1 * sa2, acc1[2]);
+                }
+                if (M > 3u) {
+                    uint mb = 3u * pc.n_blocks + blk;
+                    int2 av3 = sh_act[mb * 4u + sub];
+                    float sa3 = sh_sa[mb];
+                    acc0[3] = fma(dot8_i8(wv0, av3), d0 * sa3, acc0[3]);
+                    acc1[3] = fma(dot8_i8(wv1, av3), d1 * sa3, acc1[3]);
+                }
+            }
+        } else {
+            for (uint blk = blk0; blk < pc.n_blocks; blk += blk_step) {
+                int2 wv0 = codes[cbase0 + blk * 4u + sub];
+                int2 wv1 = codes[cbase1 + blk * 4u + sub];
+                float d0 = h16_idx(params, pbase0 + blk);
+                float d1 = h16_idx(params, pbase1 + blk);
+                int2 av0 = act[blk * 4u + sub];
+                float sa0 = asc[blk];
+                acc0[0] = fma(dot8_i8(wv0, av0), d0 * sa0, acc0[0]);
+                acc1[0] = fma(dot8_i8(wv1, av0), d1 * sa0, acc1[0]);
+                if (M > 1u) {
+                    uint mb = pc.n_blocks + blk;
+                    int2 av1 = act[mb * 4u + sub];
+                    float sa1 = asc[mb];
+                    acc0[1] = fma(dot8_i8(wv0, av1), d0 * sa1, acc0[1]);
+                    acc1[1] = fma(dot8_i8(wv1, av1), d1 * sa1, acc1[1]);
+                }
+                if (M > 2u) {
+                    uint mb = 2u * pc.n_blocks + blk;
+                    int2 av2 = act[mb * 4u + sub];
+                    float sa2 = asc[mb];
+                    acc0[2] = fma(dot8_i8(wv0, av2), d0 * sa2, acc0[2]);
+                    acc1[2] = fma(dot8_i8(wv1, av2), d1 * sa2, acc1[2]);
+                }
+                if (M > 3u) {
+                    uint mb = 3u * pc.n_blocks + blk;
+                    int2 av3 = act[mb * 4u + sub];
+                    float sa3 = asc[mb];
+                    acc0[3] = fma(dot8_i8(wv0, av3), d0 * sa3, acc0[3]);
+                    acc1[3] = fma(dot8_i8(wv1, av3), d1 * sa3, acc1[3]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint m = 0u; m < 4u; ++m) {
+            if (m < M) {
+                acc0[m] = simd_sum(acc0[m]);
+                acc1[m] = simd_sum(acc1[m]);
+            }
+        }
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) {
+                if (m < M) {
+                    uint oidx0 = m * pc.n_rows + row0;
+                    uint oidx1 = m * pc.n_rows + row1;
+                    if (pc.mode == 1u) {
+                        outv[oidx0] *= 1.0f / (1.0f + exp(-acc0[m]));
+                        if (has1) { outv[oidx1] *= 1.0f / (1.0f + exp(-acc1[m])); }
+                    } else {
+                        outv[oidx0] = acc0[m];
+                        if (has1) { outv[oidx1] = acc1[m]; }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    uint row = (ONE_ROW != 0u) ? tgid.x : (tgid.x * 8u + warp);
+    if (row >= pc.n_rows) { return; }
+
     uint cbase = row * pc.n_blocks * 4u;
     uint pbase = row * pc.n_blocks;
 
