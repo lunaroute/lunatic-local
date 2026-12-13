@@ -16,6 +16,11 @@ metal = ["vulkan", "model/metal", "serve/metal"]
 cuda = ["serve/cuda", "dep:cuda", "cuda/cuda"]
 
 [[bin]]
+name = "m_batch_probe"
+path = "src/bin/m_batch_probe.rs"
+required-features = ["vulkan"]
+
+[[bin]]
 name = "lunatic-local"
 path = "src/main.rs"
 

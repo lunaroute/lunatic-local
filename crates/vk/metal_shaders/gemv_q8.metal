@@ -60,8 +60,8 @@ kernel void main0(
         for (uint i = tid; i < total_i2; i += 256u) {
             sh_act[i] = act[i];
         }
-        if (tid < total_blks) {
-            sh_sa[tid] = asc[tid];
+        for (uint i = tid; i < total_blks; i += 256u) {
+            sh_sa[i] = asc[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

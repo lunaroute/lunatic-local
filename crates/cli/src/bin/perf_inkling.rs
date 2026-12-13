@@ -815,9 +815,13 @@ OPTIONS:
                 (nll_post / c_post.max(1) as f64).exp(),
                 100.0 * top1_hits as f64 / (n - 1) as f64,
             );
-            let (last_tok, _) = graph.step(&gpu, &g, ids[n - 1], (n - 1) as u32)?;
-            let mut plain_cont = vec![last_tok];
-            let mut cur = last_tok;
+            // Plain reference: fresh prefill + M=1 greedy continuation, matching the spec path's
+            // prefill exactly (reusing the PPL-eval M=1 state would conflate prefill-vs-M=1 numerics
+            // with DSpark correctness).
+            graph.reset_state(&gpu)?;
+            let (last_tok_opt, _) = graph.prefill(&gpu, &ids, 0, true)?;
+            let mut cur = last_tok_opt.unwrap();
+            let mut plain_cont = vec![cur];
             for i in 0..31usize {
                 let (nt, _) = graph.step(&gpu, &g, cur, (n + i) as u32)?;
                 plain_cont.push(nt);
