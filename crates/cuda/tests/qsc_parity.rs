@@ -490,7 +490,7 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
                 || (m >= 16
                     && matches!(
                         canon,
-                        Canonical::Nvfp4 | Canonical::Bf16 | Canonical::F16 | Canonical::F32
+                        Canonical::Bf16 | Canonical::F16 | Canonical::F32
                     ))
                 || ((16..32).contains(&m) && canon == Canonical::Q6K);
             for mr in 0..m {
