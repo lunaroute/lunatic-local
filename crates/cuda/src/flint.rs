@@ -9,7 +9,7 @@
 //! - GPU-resident SWA-ring multi-turn `PrefixSlot` cache (`~0.3 ms` restore, zero global KV copy).
 
 use crate::params::{FlintAttnArgs, FlintElemArgs, FlintMoeArgs, Q4ArgmaxArgs};
-use crate::qsc_cuda::{QscLinear, QscMoeExperts};
+use crate::qsc_cuda::{pdl_cfg, QscLinear, QscMoeExperts};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
@@ -827,7 +827,13 @@ impl FlintCuda {
         d_kv_glob.zero()?;
 
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
+        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) {
+            4usize
+        } else if total_vram > 0 && total_vram < 20 * (1usize << 30) && ctx_aligned > 8_192 {
+            1usize
+        } else {
+            2usize
+        };
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(FlintPrefixSlot {
@@ -988,6 +994,7 @@ impl FlintCuda {
         let n_layer = self.weights.layers.len();
         let is_tp = self.tp_ep.is_some();
         let partial_mode = if is_tp { 0 } else { 1 }; // BF16 partials for TP=2 AllReduce, F32 for TP=1!
+        let use_pdl = m <= 4;
 
         // 1. Token embedding lookup -> d_h [M, e] + Layer 0 attn_norm -> d_xn_{bf16,q8,ds}
         let mut emb = FlintElemArgs {
@@ -999,7 +1006,7 @@ impl FlintCuda {
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("fl_embed_lookup", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut emb)?;
+            self.kernels.launch("fl_embed_lookup", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut emb)?;
         }
         let mut norm0 = FlintElemArgs {
             h: self.scratch.d_h.ptr(),
@@ -1014,7 +1021,7 @@ impl FlintCuda {
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut norm0)?;
+            self.kernels.launch("fl_res_add_rmsnorm_q8", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut norm0)?;
         }
 
         // 2. All 49 Transformer layers
@@ -1070,16 +1077,16 @@ impl FlintCuda {
             };
             let gqa_rep = nh / nkv;
             unsafe {
-                self.kernels.launch("fl_qk_norm_rope_kv", &LaunchConfig::new([(nh + nkv) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut aa)?;
+                self.kernels.launch("fl_qk_norm_rope_kv", &pdl_cfg([(nh + nkv) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl), &mut aa)?;
                 if m == 1 && gqa_rep <= 8 {
-                    self.kernels.launch("fl_attn_decode_gqa8_part", &LaunchConfig::new([nkv as u32, split_k as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
-                    self.kernels.launch("fl_attn_reduce_sink_q8", &LaunchConfig::new([nh as u32, 1, 1], [128, 1, 1], &self.stream), &mut aa)?;
+                    self.kernels.launch("fl_attn_decode_gqa8_part", &pdl_cfg([nkv as u32, split_k as u32, 1], [256, 1, 1], &self.stream, true), &mut aa)?;
+                    self.kernels.launch("fl_attn_reduce_sink_q8", &pdl_cfg([nh as u32, 1, 1], [128, 1, 1], &self.stream, true), &mut aa)?;
                 } else if m > 1 && gqa_rep <= 128 && (128 % gqa_rep) == 0 {
                     let toks_per_cta = (128 / gqa_rep).max(1);
                     self.kernels.launch("fl_attn_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(toks_per_cta as u32), nkv as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
                 } else {
                     self.kernels.launch("fl_attn_splitk_part", &LaunchConfig::new([nh as u32, split_k as u32, m as u32], [128, 1, 1], &self.stream), &mut aa)?;
-                    self.kernels.launch("fl_attn_reduce_sink_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut aa)?;
+                    self.kernels.launch("fl_attn_reduce_sink_q8", &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl), &mut aa)?;
                 }
             }
 
@@ -1136,7 +1143,7 @@ impl FlintCuda {
                     ..Default::default()
                 };
                 unsafe {
-                    self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_fn)?;
+                    self.kernels.launch("fl_res_add_rmsnorm_q8", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut add_fn)?;
                 }
             }
 
@@ -1175,7 +1182,7 @@ impl FlintCuda {
                         ..Default::default()
                     };
                     unsafe {
-                        self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([(lff as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut sw)?;
+                        self.kernels.launch("fl_swiglu_q8", &pdl_cfg([(lff as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream, use_pdl), &mut sw)?;
                     }
                     w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, partial_mode, 0.0, 0)?;
                     if let Some(ep) = &self.tp_ep {
@@ -1229,7 +1236,7 @@ impl FlintCuda {
                             ..Default::default()
                         };
                         unsafe {
-                            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut add_next)?;
+                            self.kernels.launch("fl_res_add_rmsnorm_q8", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut add_next)?;
                         }
                     }
                 }
@@ -1289,7 +1296,7 @@ impl FlintCuda {
                         eps,
                     };
                     unsafe {
-                        self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([(lsh as u32).div_ceil(256), m as u32, 1], [256, 1, 1], sh_stream), &mut ma)?;
+                        self.kernels.launch("fl_swiglu_q8", &pdl_cfg([(lsh as u32).div_ceil(256), m as u32, 1], [256, 1, 1], sh_stream, use_pdl), &mut ma)?;
                     }
                     w_sh_down.launch_prequant(&self.kernels, sh_stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, 1, 0.0, 0)?;
                     if use_aux {
@@ -1297,7 +1304,7 @@ impl FlintCuda {
                     }
                     unsafe {
                         if m <= 8 {
-                            self.kernels.launch("fl_router_topk", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                            self.kernels.launch("fl_router_topk", &pdl_cfg([1, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut ma)?;
                         } else {
                             self.kernels.launch("fl_router_topk_stage1", &LaunchConfig::new([(m as u32).div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
                             self.kernels.launch("fl_router_topk_stage2", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
@@ -1327,7 +1334,7 @@ impl FlintCuda {
 
                     ma.dim = e as i32;
                     unsafe {
-                        self.kernels.launch("fl_moe_shexp_combine", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                        self.kernels.launch("fl_moe_shexp_combine", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut ma)?;
                     }
                     if let Some(ep) = &self.tp_ep {
                         if m == 1 {
@@ -1401,7 +1408,7 @@ impl FlintCuda {
                     _pad: 0,
                 };
                 unsafe {
-                    self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, 1, 1], [256, 1, 1], &self.stream), &mut aa)?;
+                    self.kernels.launch("q4_argmax_stage1", &pdl_cfg([num_parts as u32, 1, 1], [256, 1, 1], &self.stream, true), &mut aa)?;
                 }
                 ep.launch_vocab_argmax_ex(
                     &self.kernels,
@@ -1430,8 +1437,8 @@ impl FlintCuda {
                     _pad: 0,
                 };
                 unsafe {
-                    self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, 1, 1], [256, 1, 1], &self.stream), &mut aa)?;
-                    self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, 1, 1], [64, 1, 1], &self.stream), &mut aa)?;
+                    self.kernels.launch("q4_argmax_stage1", &pdl_cfg([num_parts as u32, 1, 1], [256, 1, 1], &self.stream, true), &mut aa)?;
+                    self.kernels.launch("q4_argmax_stage2", &pdl_cfg([1, 1, 1], [64, 1, 1], &self.stream, true), &mut aa)?;
                 }
             }
         }

@@ -41,6 +41,26 @@ pub(crate) fn env_flag(name: &str) -> bool {
 }
 
 pub const AUTO_FP8_KV_CTX_THRESHOLD: usize = 196_608;
+
+/// Enable side-stream 8-CTA L2 prefetch on large-L2 / high-SM Blackwell GPUs (e.g. 170-SM / 96 MiB RTX 5090),
+/// avoiding SM starvation & L2 thrash on 36-SM / 32 MiB RTX 5060 Ti unless forced via `INK_L2_PREFETCH=1`.
+pub fn should_enable_l2_prefetch(sm: Sm, sm_count: u32, l2_bytes: usize, force_on: bool, force_off: bool) -> bool {
+    if force_off || !sm.has_clusters() {
+        return false;
+    }
+    if force_on {
+        return true;
+    }
+    l2_bytes > (32 << 20) && sm_count >= 64
+}
+
+/// Auto-enable FP8/INT8 KV cache on `< 20 GiB` single-card GPUs (e.g. 1× RTX 5060 Ti 16GB)
+/// or on `TP=1` long contexts (`> 196K`).
+pub fn should_auto_fp8_kv(total_vram_bytes: usize, tp_size: usize, ctx_len: usize) -> bool {
+    const GIB: usize = 1usize << 30;
+    (tp_size <= 1 && total_vram_bytes > 0 && total_vram_bytes < 20 * GIB)
+        || (tp_size <= 1 && ctx_len > AUTO_FP8_KV_CTX_THRESHOLD)
+}
 pub const FP8_PREFILL_ATTN_KEY_THRESHOLD: usize = 2_048;
 pub const FP8_FA_KEY_TILE: usize = 64;
 
@@ -1466,7 +1486,13 @@ impl InklingCuda {
         let sm80_plus = sm.has_cp_async();
         let use_persist_moe = sm80_plus && env_flag("INK_PERSIST_MOE");
         let l2_bytes = dev.l2_cache_bytes().unwrap_or(0);
-        let use_l2_prefetch = sm.has_clusters() && l2_bytes >= (32 << 20) && !env_flag("INK_NO_L2_PREFETCH");
+        let use_l2_prefetch = should_enable_l2_prefetch(
+            sm,
+            kernels.sm_count,
+            l2_bytes,
+            env_flag("INK_L2_PREFETCH"),
+            env_flag("INK_NO_L2_PREFETCH"),
+        );
         let nvfp4_persist_ctas = if use_persist_moe && kernels.has("ink2_nvfp4_mlp_persistent") {
             kernels.persistent_cta_grid("ink2_nvfp4_mlp_persistent", 128, 3)?
         } else {

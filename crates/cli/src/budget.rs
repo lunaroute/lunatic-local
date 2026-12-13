@@ -138,18 +138,19 @@ pub fn should_auto_vram_ple_tp2_gib(
     ple_file_bytes: u64,
     ctx: u32,
 ) -> bool {
-    if limit_gib < 18.0 || ple_file_bytes == 0 {
+    if limit_gib <= 0.0 || ple_file_bytes == 0 {
         return false;
     }
     const GIB: f64 = 1_073_741_824.0;
     const GIB_U64: u64 = 1u64 << 30;
     let usable_bytes = ((limit_gib - 0.6).max(0.0) * GIB) as u64;
+    let margin = if limit_gib < 20.0 { 1536u64 << 20 } else { 2 * GIB_U64 };
     let req = sharded_trunk_bytes
         .div_ceil(2)
         .saturating_add(replicated_trunk_bytes)
         .saturating_add(ple_file_bytes.div_ceil(2))
         .saturating_add((ctx as u64).saturating_mul(14_336))
-        .saturating_add(2 * GIB_U64);
+        .saturating_add(margin);
     usable_bytes >= req
 }
 
@@ -231,7 +232,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
                 })
                 .unwrap_or(0)
         };
-        let kv_q8 = ctx > 8192;
+        let kv_q8 = (limit_gib < 20.0 && ctx > 2048) || ctx > 8192;
         let kv_bytes_per_head = if kv_q8 { 68.0 * 4.0 } else { cfg.head_dim as f64 * 2.0 };
         let trunk_kv = (cfg.n_qsa_layers() as f64)
             * (ctx as f64)

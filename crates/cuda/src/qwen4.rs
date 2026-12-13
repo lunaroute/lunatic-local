@@ -317,9 +317,16 @@ pub fn default_qwen4_prefill_chunk(tp_size: usize, total_vram_bytes: usize, ctx_
     }
 }
 
-/// Dynamic QSA decode Split-K factor (`32` on 128+ SM GPUs like 170-SM RTX 5090 for 4x KV MLP, `8` on 82–84 SM GPUs).
+/// Dynamic QSA decode Split-K factor (`32` on 128+ SM GPUs like 170-SM RTX 5090 for 4x KV MLP, `8` on 36–84 SM GPUs).
 pub fn default_qsa_split_k(sm_count: u32) -> usize {
     if sm_count >= 128 { 32 } else { QSA_SPLIT_K }
+}
+
+/// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB)
+/// while keeping `ctx > 8192` on 24+ GiB cards.
+pub fn default_qwen4_kv_q8(total_vram_bytes: usize, ctx_len: usize) -> bool {
+    const GIB: usize = 1usize << 30;
+    (total_vram_bytes > 0 && total_vram_bytes < 20 * GIB && ctx_len > 2_048) || ctx_len > 8_192
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2368,8 +2375,8 @@ pub fn should_auto_vram_ple_tp1(
 }
 
 /// Auto-enable `VramSharded` PLE at `TP=2` only when each card safely fits sharded trunk + sharded PLE + KV + scratch.
-/// Protects dual 24 GiB RTX 3090 cards from OOM on large shard-2 PLE tables (e.g. 40.96 GB BF16 GSQ-RCO or 21.76 GB Q8_0)
-/// while keeping automatic VRAM PLE active for compact `IQ4_NL` (~11.5 GiB -> 5.76 GiB/card) and on 48+ GiB cards!
+/// Unlocks VRAM PLE on dual 16 GiB RTX 5060 Ti for compact trunks (e.g. `IQ2_S`/`IQ3_XXS` + `IQ4_NL` PLE) while
+/// protecting 16/24 GiB cards from OOM on larger trunks (`IQ4_XS` on 16 GiB) or `BF16`/`Q8_0` PLE tables!
 pub fn should_auto_vram_ple_tp2(
     free_min_bytes: usize,
     sharded_trunk_bytes: u64,
@@ -2378,14 +2385,14 @@ pub fn should_auto_vram_ple_tp2(
     ctx_len: usize,
 ) -> bool {
     const GIB: u64 = 1u64 << 30;
-    if ple_file_bytes == 0 || (free_min_bytes as u64) < 17 * GIB {
+    if ple_file_bytes == 0 || free_min_bytes == 0 {
         return false;
     }
     let trunk_per_card = sharded_trunk_bytes.div_ceil(2).saturating_add(replicated_trunk_bytes);
     let ple_per_card = ple_file_bytes.div_ceil(2);
-    // Q8_0 KV at TP=2 (1 KV head/card x 10 QSA + 2 KV heads MTP) ~ 13.5 KiB/tok, plus 2.0 GiB scratch/driver headroom.
+    // Q8_0 KV at TP=2 (1 KV head/card x 10 QSA + 2 KV heads MTP) ~ 13.5 KiB/tok, plus scratch/driver headroom.
     let kv_est_bytes = (ctx_len as u64).saturating_mul(14_336);
-    let margin = 2 * GIB;
+    let margin = if (free_min_bytes as u64) < 20 * GIB { 1536u64 << 20 } else { 2 * GIB };
     let req = trunk_per_card
         .saturating_add(ple_per_card)
         .saturating_add(kv_est_bytes)
@@ -2698,7 +2705,7 @@ impl Qwen4Cuda {
         let kv_q8 = match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
             Some("1") | Some("true") => true,
             Some("0") | Some("false") => false,
-            _ => ctx_aligned > 8192,
+            _ => default_qwen4_kv_q8(total_vram, ctx_aligned),
         };
 
         let n_gdn = local_cfg.n_gdn_layers() as usize;

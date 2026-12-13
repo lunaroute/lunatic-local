@@ -556,8 +556,8 @@ impl Engine {
                         let eff_chunk = chunk.unwrap_or(def_qsc_chunk);
                         cuda::CudaEngine::open_qwen35(model, ctx_usize, eff_chunk, eff_nd, tp_size, devices_spec)?
                     } else {
-                        let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
-                        let def_ink_chunk = if auto_long {
+                        let auto_fp8_kv = cuda::runner::should_auto_fp8_kv(vram0, tp_size, ctx_usize);
+                        let def_ink_chunk = if auto_fp8_kv {
                             1024
                         } else if tp_size <= 1 && vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536 {
                             4096
@@ -570,6 +570,9 @@ impl Engine {
                             .and_then(|s| s.parse::<usize>().ok())
                             .unwrap_or(1);
                         let mut opts = cuda::CudaOpts::fast(n_draft > 0 && draft_path.is_some());
+                        if auto_fp8_kv && !kv_bf16 {
+                            opts.kv_fp8 = true;
+                        }
                         if bf16 {
                             opts.disable_fp8_weights();
                         }

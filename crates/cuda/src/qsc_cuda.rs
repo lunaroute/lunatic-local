@@ -17,7 +17,7 @@ pub(crate) fn qsc_pdl_enabled() -> bool {
 }
 
 #[inline]
-fn pdl_cfg<'a>(grid: [u32; 3], block: [u32; 3], stream: &'a Stream, enable: bool) -> LaunchConfig<'a> {
+pub(crate) fn pdl_cfg<'a>(grid: [u32; 3], block: [u32; 3], stream: &'a Stream, enable: bool) -> LaunchConfig<'a> {
     let mut cfg = LaunchConfig::new(grid, block, stream);
     cfg.pdl = enable && qsc_pdl_enabled();
     cfg
@@ -201,10 +201,10 @@ pub struct QscLinear {
 }
 
 /// Choose Split-K factor for `128x128x64` prefill GEMM based on actual device `sm_count`
-/// (e.g. `82` on RTX 3090, `84` on RTX A6000, `170` on RTX 5090).
+/// (e.g. `36` on RTX 5060 Ti, `82` on RTX 3090, `84` on RTX A6000, `170` on RTX 5090).
 pub fn compute_prefill_split_k(gn: u32, gm: u32, max_sk: u32, sm_count: u32, mode: i32) -> u32 {
     let tiles = gn.saturating_mul(gm);
-    if mode == 1 && tiles > 0 && max_sk > 1 && tiles <= (sm_count / 2).max(32) {
+    if mode == 1 && tiles > 0 && max_sk > 1 && tiles <= (sm_count / 2).max(16) {
         sm_count.max(1).div_ceil(tiles).min(max_sk)
     } else {
         1
@@ -419,7 +419,7 @@ impl QscLinear {
                 kernels.launch("qsc_q6kp_screen_m4", &pdl_cfg([g4, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
             }
             kernels.launch("qsc_q6kp_seed", &pdl_cfg([m as u32, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
-            kernels.launch("qsc_q6kp_rescore", &pdl_cfg([kernels.sm_count.max(64), m as u32, 1], [128, 1, 1], stream, true), &mut sa)?;
+            kernels.launch("qsc_q6kp_rescore", &pdl_cfg([kernels.sm_count.max(36), m as u32, 1], [128, 1, 1], stream, true), &mut sa)?;
             kernels.launch("qsc_q6kp_finalize", &pdl_cfg([1, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
         }
         Ok(())
