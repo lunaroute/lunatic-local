@@ -245,6 +245,41 @@ fn discover_dflash(model: &Path) -> Option<std::path::PathBuf> {
     best
 }
 
+/// Auto-discover a sibling `dspark` speculative drafter GGUF next to `model` (e.g. `dspark-Inkling-2-Mini-Q8_0.gguf`).
+#[cfg(feature = "vulkan")]
+fn discover_dspark(model: &Path) -> Option<std::path::PathBuf> {
+    let dir = model.parent()?;
+    let stem = model.file_stem()?.to_str()?;
+    let mut base = stem;
+    for marker in ["-00001-of-", "-UD-", "-IQ", "-Q2_", "-Q3_", "-Q4_", "-Q5_", "-Q6_", "-Q8_", "-BF16", "-F16", "-NVFP4"] {
+        if let Some(idx) = base.find(marker) {
+            base = &base[..idx];
+        }
+    }
+    let norm = base.to_ascii_lowercase().replace('.', "").replace('-', "");
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<std::path::PathBuf> = None;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("gguf") {
+            continue;
+        }
+        let Some(fname) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        let fl = fname.to_ascii_lowercase();
+        if !fl.contains("dspark") {
+            continue;
+        }
+        let fn_norm = fl.replace('.', "").replace('-', "");
+        if fn_norm.contains(&norm) {
+            return Some(p);
+        }
+        if best.is_none() {
+            best = Some(p);
+        }
+    }
+    best
+}
+
 /// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`).
 #[cfg(feature = "vulkan")]
 fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
@@ -625,13 +660,19 @@ impl Engine {
             let (graph, extra_stops) = if arch == "inkling2_loop" {
                 let eff_nd = if n_draft == usize::MAX { 3 } else { n_draft };
                 let cfg = model::inkling::InklingConfig::from_gguf(&g)?;
-                let batch_m = if draft_path.is_some() && eff_nd > 0 { eff_nd + 1 } else { 4 };
+                let auto_ds = if draft_path.is_none() && eff_nd > 0 {
+                    discover_dspark(model)
+                } else {
+                    None
+                };
+                let eff_draft = draft_path.or(auto_ds.as_deref());
+                let batch_m = if eff_draft.is_some() && eff_nd > 0 { eff_nd + 1 } else { 4 };
                 let slots = std::env::var("LUNATIC_SLOTS")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1);
                 let ig = model::inkling_gpu::InklingGpu::new_with_slots(&g, &cfg, &sc, &gpu, ctx, batch_m, slots)?;
-                let dspark = if let Some(dp) = draft_path.filter(|_| eff_nd > 0) {
+                let dspark = if let Some(dp) = eff_draft.filter(|_| eff_nd > 0) {
                     let gd = gguf::Gguf::open(dp)?;
                     let dcfg = model::dspark::DsparkConfig::from_gguf(&gd)?;
                     Some(model::dspark_gpu::DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, eff_nd)?)
@@ -873,6 +914,9 @@ impl Engine {
                             "plain"
                         };
                         return format!("{rt} ({spec}+f16gdn)");
+                    }
+                    if let ModelGraph::Inkling(_, ds) = graph {
+                        return format!("{rt} ({})", if ds.is_some() { "dspark" } else { "plain" });
                     }
                     return rt.into();
                 }
