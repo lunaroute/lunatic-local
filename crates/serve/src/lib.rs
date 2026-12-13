@@ -1121,7 +1121,7 @@ impl Engine {
                     ModelGraph::Qwen35Metal(qm) => qm.dec.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
-                    ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|_| 0),
+                    ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 };
             }
