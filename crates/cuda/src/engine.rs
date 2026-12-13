@@ -5,6 +5,7 @@
 use crate::flint::FlintCuda;
 use crate::qwen35::Qwen35Cuda;
 use crate::qwen4::{PleModePref, Qwen4Cuda, TpDraftSync};
+use crate::qwen4_runner::Qwen4Cuda as Qwen4HfCuda;
 use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 use crate::runtime::{Context, Device, Sm};
 use crate::tp::{resolve_tp_devices, Tp2Comm, TpTransportMode};
@@ -1981,6 +1982,227 @@ impl CudaEngine {
                 r0
             }
             _ => bail!("multi-slot batched decode is only supported on InklingCuda"),
+        }
+    }
+}
+
+// ======================= HF Qwen4 NVFP4 + DFlash2 TP=2 Lockstep Coordinator =======================
+
+enum Q4HfRank1Cmd {
+    Reset,
+    ResetSeqSlot {
+        slot: usize,
+    },
+    EvalLogits {
+        ids: Vec<u32>,
+    },
+    Generate {
+        ids: Vec<u32>,
+        max_new: usize,
+        sample: Option<(CudaSampleCfg, u64)>,
+        gate: Arc<TpSinkGate>,
+    },
+    VramUsed,
+    Shutdown,
+}
+
+enum Q4HfRank1Ack {
+    Ok,
+    Vram(usize),
+    Logits(Vec<f32>),
+    Err(String),
+}
+
+pub struct Tp2Qwen4Hf {
+    rank0: Qwen4HfCuda,
+    cmd_tx: mpsc::SyncSender<Q4HfRank1Cmd>,
+    ack_rx: mpsc::Receiver<Q4HfRank1Ack>,
+    worker: Option<JoinHandle<()>>,
+    comm: Arc<Tp2Comm>,
+    dev_names: [String; 2],
+}
+
+impl Tp2Qwen4Hf {
+    fn spawn(rank0: Qwen4HfCuda, mut rank1: Qwen4HfCuda, comm: Arc<Tp2Comm>) -> Self {
+        let dev_names = [rank0.device_name().to_string(), rank1.device_name().to_string()];
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Q4HfRank1Cmd>(2);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<Q4HfRank1Ack>(2);
+        let worker = std::thread::Builder::new()
+            .name("lunatic-tp-q4hf-rank1".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    let res: Result<Q4HfRank1Ack> = match cmd {
+                        Q4HfRank1Cmd::Shutdown => break,
+                        Q4HfRank1Cmd::Reset => rank1.reset().map(|()| Q4HfRank1Ack::Ok),
+                        Q4HfRank1Cmd::ResetSeqSlot { slot } => {
+                            rank1.reset_seq_slot(slot).map(|()| Q4HfRank1Ack::Ok)
+                        }
+                        Q4HfRank1Cmd::EvalLogits { ids } => {
+                            rank1.eval_logits(&ids).map(Q4HfRank1Ack::Logits)
+                        }
+                        Q4HfRank1Cmd::Generate { ids, max_new, sample, gate } => {
+                            let mut seq = 0u64;
+                            let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
+                            rank1
+                                .generate_stream(&ids, max_new, sc_ref, &mut |_t| {
+                                    seq += 1;
+                                    gate.wait(seq)
+                                })
+                                .map(|_| Q4HfRank1Ack::Ok)
+                        }
+                        Q4HfRank1Cmd::VramUsed => Ok(Q4HfRank1Ack::Vram(rank1.vram_used_bytes())),
+                    };
+                    let msg = match res {
+                        Ok(a) => a,
+                        Err(e) => Q4HfRank1Ack::Err(format!("{e:#}")),
+                    };
+                    if ack_tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn TP q4hf rank1 thread");
+
+        Self {
+            rank0,
+            cmd_tx,
+            ack_rx,
+            worker: Some(worker),
+            comm,
+            dev_names,
+        }
+    }
+
+    pub fn open(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let devs = resolve_tp_devices(2, devices_spec)?;
+        let (r0, r1, comm) = Qwen4HfCuda::open_tp2(dir, draft_path, [devs[0], devs[1]], ctx_len, chunk, opts)?;
+        Ok(Self::spawn(r0, r1, comm))
+    }
+
+    pub fn open_simulated_on_single_gpu(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        dev: Device,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+    ) -> Result<Self> {
+        let (r0, r1, comm) = Qwen4HfCuda::open_tp2_simulated_on_single_gpu(dir, draft_path, dev, ctx_len, chunk, opts)?;
+        Ok(Self::spawn(r0, r1, comm))
+    }
+
+    fn wait_ok(&self) -> Result<()> {
+        match self.ack_rx.recv().context("TP q4hf rank 1 worker disconnected")? {
+            Q4HfRank1Ack::Ok | Q4HfRank1Ack::Vram(_) | Q4HfRank1Ack::Logits(_) => Ok(()),
+            Q4HfRank1Ack::Err(e) => bail!("TP q4hf rank 1 error: {e}"),
+        }
+    }
+
+    pub fn has_draft(&self) -> bool {
+        self.rank0.has_draft()
+    }
+
+    pub fn kv_fp8(&self) -> bool {
+        self.rank0.kv_fp8()
+    }
+
+    pub fn num_slots(&self) -> usize {
+        self.rank0.num_slots()
+    }
+
+    pub fn slot_ctx_cap(&self) -> usize {
+        self.rank0.slot_ctx_cap()
+    }
+
+    pub fn device_names(&self) -> &[String; 2] {
+        &self.dev_names
+    }
+
+    pub fn transport_mode(&self) -> TpTransportMode {
+        self.comm.mode
+    }
+
+    pub fn vram_used_bytes_per_rank(&self) -> Result<[usize; 2]> {
+        let v0 = self.rank0.vram_used_bytes();
+        self.cmd_tx.send(Q4HfRank1Cmd::VramUsed)?;
+        match self.ack_rx.recv().context("TP q4hf rank 1 disconnected")? {
+            Q4HfRank1Ack::Vram(v1) => Ok([v0, v1]),
+            Q4HfRank1Ack::Err(e) => bail!("TP q4hf rank 1 error: {e}"),
+            _ => bail!("unexpected ack for VramUsed"),
+        }
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.cmd_tx.send(Q4HfRank1Cmd::Reset)?;
+        let r0 = self.rank0.reset();
+        let r1 = self.wait_ok();
+        r1?;
+        r0
+    }
+
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        self.cmd_tx.send(Q4HfRank1Cmd::ResetSeqSlot { slot })?;
+        let r0 = self.rank0.reset_seq_slot(slot);
+        let r1 = self.wait_ok();
+        r1?;
+        r0
+    }
+
+    pub fn eval_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.cmd_tx.send(Q4HfRank1Cmd::EvalLogits { ids: ids.to_vec() })?;
+        let r0 = self.rank0.eval_logits(ids);
+        let r1: Result<Vec<f32>> = match self.ack_rx.recv().context("TP q4hf rank 1 disconnected")? {
+            Q4HfRank1Ack::Logits(v) => Ok(v),
+            Q4HfRank1Ack::Err(e) => bail!("TP q4hf rank 1 error: {e}"),
+            _ => bail!("unexpected ack for EvalLogits"),
+        };
+        let mut full = r0?;
+        full.extend_from_slice(&r1?);
+        Ok(full)
+    }
+
+    pub fn generate_stream(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let gate = Arc::new(TpSinkGate::new());
+        self.cmd_tx.send(Q4HfRank1Cmd::Generate {
+            ids: prompt.to_vec(),
+            max_new,
+            sample: sample.map(|(c, s)| (*c, s)),
+            gate: Arc::clone(&gate),
+        })?;
+        let mut seq = 0u64;
+        let r0 = self.rank0.generate_stream(prompt, max_new, sample, &mut |t| {
+            let keep = sink(t);
+            seq += 1;
+            gate.publish(seq, keep);
+            keep
+        });
+        if r0.is_err() {
+            gate.publish(u64::MAX >> 1, false);
+        }
+        let r1 = self.wait_ok();
+        r1?;
+        r0
+    }
+}
+
+impl Drop for Tp2Qwen4Hf {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(Q4HfRank1Cmd::Shutdown);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
         }
     }
 }

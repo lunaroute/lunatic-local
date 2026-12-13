@@ -16,6 +16,7 @@ pub mod qwen4_chat;
 pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
+    Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
 }
 
 #[cfg(feature = "cuda")]
@@ -24,24 +25,28 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.reset(),
             Self::Qwen4Hf(r) => r.reset(),
+            Self::Qwen4HfTp2(r) => r.reset(),
         }
     }
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
         match self {
             Self::Engine(r) => r.reset_seq_slot(slot),
             Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
+            Self::Qwen4HfTp2(r) => r.reset_seq_slot(slot),
         }
     }
     pub fn has_draft(&self) -> bool {
         match self {
             Self::Engine(r) => r.has_mtp(),
             Self::Qwen4Hf(r) => r.has_draft(),
+            Self::Qwen4HfTp2(r) => r.has_draft(),
         }
     }
     pub fn kv_fp8(&self) -> bool {
         match self {
             Self::Engine(r) => r.kv_fp8(),
             Self::Qwen4Hf(r) => r.kv_fp8(),
+            Self::Qwen4HfTp2(r) => r.kv_fp8(),
         }
     }
     pub fn backend_summary(&self) -> String {
@@ -52,42 +57,50 @@ impl CudaGraph {
                 if r.has_draft() { "dflash2" } else { "plain" },
                 if r.kv_fp8() { "fp8" } else { "bf16" }
             ),
+            Self::Qwen4HfTp2(r) => format!(
+                "cuda tp=2 ({:?}) qwen4-hf {}, kv={}",
+                r.transport_mode(),
+                if r.has_draft() { "dflash2" } else { "plain" },
+                if r.kv_fp8() { "fp8" } else { "bf16" }
+            ),
         }
     }
     pub fn is_inkling(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_inkling(),
-            Self::Qwen4Hf(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => false,
         }
     }
     pub fn is_qwen4(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_qwen4(),
-            Self::Qwen4Hf(_) => true,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
         }
     }
     pub fn is_flint(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_flint(),
-            Self::Qwen4Hf(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => false,
         }
     }
     pub fn num_slots(&self) -> usize {
         match self {
             Self::Engine(r) => r.num_slots(),
             Self::Qwen4Hf(r) => r.num_slots(),
+            Self::Qwen4HfTp2(r) => r.num_slots(),
         }
     }
     pub fn slot_ctx_cap(&self) -> usize {
         match self {
             Self::Engine(r) => r.slot_ctx_cap(),
             Self::Qwen4Hf(r) => r.slot_ctx_cap(),
+            Self::Qwen4HfTp2(r) => r.slot_ctx_cap(),
         }
     }
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
-            Self::Qwen4Hf(_) => Ok(0),
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => Ok(0),
         }
     }
     pub fn chat_stream(
@@ -103,6 +116,10 @@ impl CudaGraph {
                 r.reset()?;
                 r.generate_stream(ids, max_new, sample, sink)
             }
+            Self::Qwen4HfTp2(r) => {
+                r.reset()?;
+                r.generate_stream(ids, max_new, sample, sink)
+            }
         }
     }
     pub fn generate_stream(
@@ -115,12 +132,14 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
+            Self::Qwen4HfTp2(r) => r.generate_stream(ids, max_new, sample, sink),
         }
     }
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::Engine(r) => r.eval_logits(ids),
-            Self::Qwen4Hf(_) => bail!("eval_logits is not yet implemented for CUDA Qwen4 HF"),
+            Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, 0)),
+            Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
         }
     }
     pub fn prefill_ragged_slots(
@@ -130,6 +149,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
+            Self::Qwen4HfTp2(_) => bail!("multi-slot prefill_ragged_slots not supported on Qwen4HfTp2"),
         }
     }
     pub fn step_batched_slots(
@@ -142,11 +162,12 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
+            Self::Qwen4HfTp2(_) => bail!("multi-slot step_batched_slots not supported on Qwen4HfTp2"),
         }
     }
     pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
         match self {
-            Self::Engine(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) => false,
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
         }
     }
@@ -157,7 +178,7 @@ impl CudaGraph {
         positions: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         match self {
-            Self::Engine(_) => anyhow::bail!("batched spec not supported for this CUDA engine"),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) => anyhow::bail!("batched spec not supported for this CUDA engine"),
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
         }
     }
@@ -441,18 +462,39 @@ impl Engine {
                     opts.fp8_prefill_attn_auto = false;
                 }
                 if cuda::qwen4_config::Qwen4HfConfig::is_qwen4_dir(model) {
-                    if tp_size > 1 {
-                        bail!(
-                            "HuggingFace safetensors Qwen4 directories ({}) currently run on a single GPU (TP=1, ~20 GiB VRAM after on-load FP8/NVFP4 quantization). Pass --tp 1 (with optional --devices <id>), or use a Qwen4 / Swift-Qwen4 GGUF checkpoint for --tp 2.",
-                            model.display()
-                        );
-                    }
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes(1, devices_spec);
-                    let eff_chunk = chunk.unwrap_or(if vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536 {
+                    let extra_stops = tok.extra_stops().to_vec();
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("qwen4-35b-a3b")
+                        .to_string();
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec);
+                    let eff_chunk = chunk.unwrap_or(if vram0 > 0 && vram0 < 20 * (1usize << 30) {
+                        1024
+                    } else if tp_size <= 1 && vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536 {
                         4096
                     } else {
                         2048
                     });
+                    if tp_size > 1 {
+                        anyhow::ensure!(tp_size == 2, "HF Qwen4 CUDA currently supports --tp 1 or --tp 2, got --tp {tp_size}");
+                        let runner = cuda::engine::Tp2Qwen4Hf::open(
+                            model,
+                            draft_path,
+                            ctx_usize,
+                            eff_chunk,
+                            opts,
+                            devices_spec,
+                        )?;
+                        let max_model_len = runner.slot_ctx_cap() as u32;
+                        return Ok(Self {
+                            backend: Backend::Cuda(CudaGraph::Qwen4HfTp2(Box::new(runner))),
+                            tok,
+                            model_name,
+                            max_model_len,
+                            extra_stops,
+                        });
+                    }
                     let runner = cuda::Qwen4Cuda::open_with_device(
                         model,
                         draft_path,
@@ -461,12 +503,6 @@ impl Engine {
                         opts,
                         devices_spec,
                     )?;
-                    let extra_stops = tok.extra_stops().to_vec();
-                    let model_name = model
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("qwen4-35b-a3b")
-                        .to_string();
                     let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {
                         backend: Backend::Cuda(CudaGraph::Qwen4Hf(Box::new(runner))),

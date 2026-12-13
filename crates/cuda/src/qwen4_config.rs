@@ -336,6 +336,54 @@ impl Qwen4HfConfig {
         self.is_linear_layer.iter().filter(|&&lin| !lin).count()
     }
 
+    /// Per-rank sharded configuration for tensor parallelism (`tp_size ∈ {1, 2}`).
+    pub fn sharded(&self, tp_size: usize) -> Result<Self> {
+        ensure!(tp_size == 1 || tp_size == 2, "unsupported Qwen4 HF tp_size={tp_size} (expected 1 or 2)");
+        if tp_size == 1 {
+            return Ok(self.clone());
+        }
+        ensure!(
+            self.num_attention_heads.is_multiple_of(tp_size),
+            "num_attention_heads {} not divisible by tp={tp_size}",
+            self.num_attention_heads
+        );
+        ensure!(
+            self.num_key_value_heads.is_multiple_of(tp_size),
+            "num_key_value_heads {} not divisible by tp={tp_size}",
+            self.num_key_value_heads
+        );
+        ensure!(
+            self.linear_num_key_heads.is_multiple_of(tp_size),
+            "linear_num_key_heads {} not divisible by tp={tp_size}",
+            self.linear_num_key_heads
+        );
+        ensure!(
+            self.linear_num_value_heads.is_multiple_of(tp_size),
+            "linear_num_value_heads {} not divisible by tp={tp_size}",
+            self.linear_num_value_heads
+        );
+        ensure!(
+            self.moe_intermediate_size.is_multiple_of(tp_size)
+                && (self.moe_intermediate_size / tp_size).is_multiple_of(16),
+            "moe_intermediate_size {} / tp={tp_size} must be a multiple of 16 for NVFP4 block scales",
+            self.moe_intermediate_size
+        );
+        ensure!(
+            self.shared_expert_intermediate_size.is_multiple_of(tp_size)
+                && (self.shared_expert_intermediate_size / tp_size).is_multiple_of(16),
+            "shared_expert_intermediate_size {} / tp={tp_size} must be a multiple of 16",
+            self.shared_expert_intermediate_size
+        );
+        let mut s = self.clone();
+        s.num_attention_heads /= tp_size;
+        s.num_key_value_heads /= tp_size;
+        s.linear_num_key_heads /= tp_size;
+        s.linear_num_value_heads /= tp_size;
+        s.moe_intermediate_size /= tp_size;
+        s.shared_expert_intermediate_size /= tp_size;
+        Ok(s)
+    }
+
     #[inline]
     pub fn num_gdn_layers(&self) -> usize {
         self.is_linear_layer.iter().filter(|&&lin| lin).count()
