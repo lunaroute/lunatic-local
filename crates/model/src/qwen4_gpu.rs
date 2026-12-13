@@ -143,15 +143,15 @@ fn upload_mtp_lm_head_q4k(
                             let mut lo = 0.0f32;
                             let mut hi = 0.0f32;
                             for &v in &xb[j * 32..(j + 1) * 32] {
-                                if v < lo { lo = v; }
-                                if v > hi { hi = v; }
+                                lo = lo.min(v);
+                                hi = hi.max(v);
                             }
                             let mn = -lo;
                             let sc = (hi - lo) * (1.0 / 15.0);
                             sc_f[j] = sc;
                             mn_f[j] = mn;
-                            if sc > max_sc { max_sc = sc; }
-                            if mn > max_mn { max_mn = mn; }
+                            max_sc = max_sc.max(sc);
+                            max_mn = max_mn.max(mn);
                         }
                         let d_h = half::f16::from_f32(max_sc * (1.0 / 63.0));
                         let dm_h = half::f16::from_f32(max_mn * (1.0 / 63.0));
