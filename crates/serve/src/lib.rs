@@ -90,6 +90,12 @@ impl CudaGraph {
             Self::Qwen4Hf(_) => Ok(0),
         }
     }
+    pub fn last_prefix_hit(&self) -> usize {
+        match self {
+            Self::Engine(r) => r.last_prefix_hit(),
+            Self::Qwen4Hf(_) => 0,
+        }
+    }
     pub fn chat_stream(
         &mut self,
         ids: &[u32],
@@ -1186,6 +1192,7 @@ impl Engine {
                 ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
+                ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g, prefix, dspark.as_mut()),
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
@@ -1357,14 +1364,14 @@ impl Engine {
                             let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
                         ModelGraph::Inkling(ig, dspark) => {
-                            ig.reset_state(gpu)?;
+                            // Prefix restore/reset happens inside generate_stream(_spec).
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                             if let (true, Some(ds)) = (greedy, dspark.as_mut()) {
-                                ds.reset(gpu)?;
                                 let _ = ig.generate_stream_spec(gpu, g, ds, ids, max_new, &mut s)?;
                             } else {
                                 let _ = ig.generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
                             }
+                            cached = ig.last_prefix_len();
                         }
                     }
                     let _ = sc;
@@ -1384,6 +1391,7 @@ impl Engine {
                     });
                     let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
                     let _ = runner.chat_stream(ids, max_new, sc_ref, &mut s)?;
+                    cached = runner.last_prefix_hit();
                 }
                 #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
                 _ => unreachable!(),

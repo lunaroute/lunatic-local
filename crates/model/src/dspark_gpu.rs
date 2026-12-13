@@ -27,6 +27,15 @@ fn dspark_q8_two_rows() -> bool {
     *ON.get_or_init(|| std::env::var("LUNATIC_Q8_TWO_ROWS").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Opaque draft-side prefix snapshot (per-layer KV rows `[0, p)`, `f_rnn`, Markov `state_w1`).
+/// Stored inside the Inkling prefix cache entry; restored via [`DsparkGpu::restore_prefix`].
+pub struct DraftPrefixSnapshot {
+    pub k_rows: Vec<Vec<u8>>,
+    pub v_rows: Vec<Vec<u8>>,
+    pub f_rnn: Vec<u8>,
+    pub state_w1: Vec<u8>,
+}
+
 pub struct DsparkGpu {
     pub cfg: DsparkConfig,
     pub n_draft: usize,
@@ -545,6 +554,57 @@ impl DsparkGpu {
     }
 
     pub fn reset(&mut self, _gpu: &Gpu) -> Result<()> {
+        Ok(())
+    }
+
+    /// Snapshot the draft state written by tap injection for positions `[0, p)`:
+    /// per-layer KV rows, the 16-slot `f_rnn` ring, and the Markov `state_w1`.
+    /// Used by the Inkling prefix cache; `p` must not exceed `ctx_pow2`.
+    pub fn snapshot_prefix(&self, gpu: &Gpu, p: usize) -> Result<DraftPrefixSnapshot> {
+        anyhow::ensure!(p <= self.ctx_pow2 as usize, "draft prefix snapshot p={p} exceeds ctx_pow2={}", self.ctx_pow2);
+        let nkv = self.cfg.n_head_kv;
+        let hd = self.cfg.head_dim;
+        let kvw2 = ((nkv * hd) / 2) as u64;
+        let row_bytes = (kvw2 * 4) as usize;
+        let layer_stride = self.ctx_pow2 as u64 * kvw2 * 4;
+        let mut k_rows = Vec::with_capacity(self.layers.len());
+        let mut v_rows = Vec::with_capacity(self.layers.len());
+        for il in 0..self.layers.len() {
+            let off = il as u64 * layer_stride;
+            let mut kb = vec![0u8; p * row_bytes];
+            let mut vb = vec![0u8; p * row_bytes];
+            if p > 0 {
+                gpu.read_buf_at(&self.keep[self.i_k_cache], off, &mut kb)?;
+                gpu.read_buf_at(&self.keep[self.i_v_cache], off, &mut vb)?;
+            }
+            k_rows.push(kb);
+            v_rows.push(vb);
+        }
+        let mut f_rnn = vec![0u8; 16 * self.cfg.n_embd * 4];
+        gpu.read_buf(&self.keep[self.i_f_rnn], &mut f_rnn)?;
+        let mut state_w1 = vec![0u8; 2 * self.cfg.markov_rank * 4];
+        gpu.read_buf(&self.keep[self.i_state_w1], &mut state_w1)?;
+        Ok(DraftPrefixSnapshot { k_rows, v_rows, f_rnn, state_w1 })
+    }
+
+    /// Restore a draft snapshot taken at position `p` (see [`DsparkGpu::snapshot_prefix`]).
+    pub fn restore_prefix(&self, gpu: &Gpu, p: usize, snap: &DraftPrefixSnapshot) -> Result<()> {
+        anyhow::ensure!(snap.k_rows.len() == self.layers.len() && snap.v_rows.len() == self.layers.len(),
+            "draft prefix snapshot layer count mismatch");
+        let nkv = self.cfg.n_head_kv;
+        let hd = self.cfg.head_dim;
+        let kvw2 = ((nkv * hd) / 2) as u64;
+        let row_bytes = (kvw2 * 4) as usize;
+        let layer_stride = self.ctx_pow2 as u64 * kvw2 * 4;
+        for (il, (kb, vb)) in snap.k_rows.iter().zip(&snap.v_rows).enumerate() {
+            anyhow::ensure!(kb.len() == p * row_bytes && vb.len() == p * row_bytes,
+                "draft prefix snapshot row bytes mismatch at layer {il}");
+            let off = il as u64 * layer_stride;
+            gpu.write_buf_at(&self.keep[self.i_k_cache], off, kb)?;
+            gpu.write_buf_at(&self.keep[self.i_v_cache], off, vb)?;
+        }
+        gpu.write_buf(&self.keep[self.i_f_rnn], &snap.f_rnn)?;
+        gpu.write_buf(&self.keep[self.i_state_w1], &snap.state_w1)?;
         Ok(())
     }
 
