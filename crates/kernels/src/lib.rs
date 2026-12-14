@@ -19,6 +19,19 @@ use sidecar::Sidecar;
 use vk::{Buf, Gpu, Pipe};
 
 pub const GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv"));
+pub const GEMV_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_sc.spv"));
+
+/// `LUNATIC_GEMV_NATIVE` (default ON): native Metal port of `gemv.comp`.
+/// `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+fn gemv_spv() -> &'static [u8] {
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_GEMV_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
+    if native { GEMV_SPV } else { GEMV_SC_SPV }
+}
 pub const L4T_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_l4t.spv"));
 pub const IQ3_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_iq3.spv"));
 pub const KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_kq.spv"));
@@ -93,7 +106,7 @@ pub fn gemv_generic_pipe(
     let (fmt, cb, pb, we) = layout(canon)
         .ok_or_else(|| anyhow::anyhow!("gemv.comp unsupported format {canon:?}"))?;
     let pipe = gpu.new_pipe_sg(
-        GEMV_SPV,
+        gemv_spv(),
         &[codes, params, x_f32, out_f32, q8_dummy, sa_dummy, tab],
         12,
         256,
@@ -355,7 +368,7 @@ impl Resident {
         } else {
             let (fmt, cb, pb, we) = (plan.fmt, plan.cb, plan.pb, plan.we);
             let pipe = gpu.new_pipe(
-                GEMV_SPV,
+                gemv_spv(),
                 &[&codes, &params, &act.x, &out, &act.q8, &act.sa, &tab],
                 12,
                 256,
@@ -876,7 +889,7 @@ pub fn matvec_auto(
             let d1 = gpu.alloc(4)?;
             let d2 = gpu.alloc(4)?;
             let p = gpu.new_pipe(
-                GEMV_SPV,
+                gemv_spv(),
                 &[&codes, &params, x, out, &d1, &d2, &tab],
                 12,
                 256,
@@ -927,7 +940,7 @@ pub fn matvec_f32(
     let d1 = gpu.alloc(4)?;
     let d2 = gpu.alloc(4)?;
     let pipe = gpu.new_pipe(
-        GEMV_SPV,
+        gemv_spv(),
         &[&codes, &params, x, out, &d1, &d2, &tab],
         12,
         256,

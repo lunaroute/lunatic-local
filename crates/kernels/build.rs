@@ -8,6 +8,13 @@ const OWNED: &[&str] = &[
     "flint_ops", "flint_attn", "flint_attn_wmma", "vit_ops", "vit_fa_xmx", "q6kp_screen",
 ];
 
+// Shaders with a native `.metal` port: the `LUNATIC_*_NATIVE=0` fallback blob
+// (`{shader}_sc.spv`) is built from the same `.comp` source, not a pinned copy.
+const SC_FALLBACK: &[&str] = &[
+    "gemv", "ink_ops", "ink_attn", "ink_attn_prefill", "ink_kv_prep", "dspark_ops",
+    "gemm_f32", "gemm_misc_moe", "flint_ops", "vit_ops", "qwen4_pf_ops", "q6kp_screen",
+];
+
 #[cfg(not(target_os = "macos"))]
 fn main() {
     use std::process::Command;
@@ -35,6 +42,10 @@ fn main() {
             .status()
             .expect("glslc");
         assert!(ok.success(), "glslc failed for {shader}");
+    }
+    for shader in SC_FALLBACK {
+        std::fs::copy(format!("{out}/{shader}.spv"), format!("{out}/{shader}_sc.spv"))
+            .unwrap_or_else(|e| panic!("copy {shader}.spv -> {shader}_sc.spv: {e}"));
     }
     // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm & qwen4_moe_mm!
     for shader in ["qwen4_mm", "qwen4_moe_mm"] {
@@ -78,6 +89,27 @@ fn main() {
         let comp_src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
         let combined = comp_src.replace("// TABLES-HERE", &tables);
+        let write_sc = |shader: &str, combined: &str, native: bool, out_spv: &str| {
+            if !SC_FALLBACK.contains(&shader) {
+                return;
+            }
+            let sc_spv = format!("{out}/{shader}_sc.spv");
+            if native {
+                let sc_tag = format!("{out}/{shader}_sc.hash");
+                let h = format!("glsl:{:016x}:{}", fnv64(combined.as_bytes()), combined.len());
+                if std::path::Path::new(&sc_spv).exists()
+                    && std::fs::read_to_string(&sc_tag).ok().as_deref() == Some(h.as_str())
+                {
+                    return;
+                }
+                let blob = compile_glsl_to_lmtl(shader, combined);
+                std::fs::write(&sc_spv, blob).unwrap_or_else(|e| panic!("write {sc_spv}: {e}"));
+                let _ = std::fs::write(&sc_tag, h);
+            } else {
+                std::fs::copy(out_spv, &sc_spv)
+                    .unwrap_or_else(|e| panic!("copy {out_spv} -> {sc_spv}: {e}"));
+            }
+        };
         if native_metal.exists() {
             let msl = std::fs::read_to_string(&native_metal)
                 .unwrap_or_else(|e| panic!("read {}: {e}", native_metal.display()));
@@ -91,17 +123,20 @@ fn main() {
             if std::path::Path::new(&out_spv).exists()
                 && std::fs::read_to_string(&out_tag).ok().as_deref() == Some(h.as_str())
             {
+                write_sc(shader, &combined, true, &out_spv);
                 continue;
             }
             validate_vulkan_glsl(shader, &combined);
             let blob = pack_native_metal(&msl);
             std::fs::write(&out_spv, blob).unwrap_or_else(|e| panic!("write {shader}.spv: {e}"));
             let _ = std::fs::write(&out_tag, h);
+            write_sc(shader, &combined, true, &out_spv);
         } else {
             let h = format!("glsl:{:016x}:{}", fnv64(combined.as_bytes()), combined.len());
             if std::path::Path::new(&out_spv).exists()
                 && std::fs::read_to_string(&out_tag).ok().as_deref() == Some(h.as_str())
             {
+                write_sc(shader, &combined, false, &out_spv);
                 continue;
             }
             validate_vulkan_glsl(shader, &combined);
@@ -112,6 +147,7 @@ fn main() {
             };
             std::fs::write(&out_spv, blob).unwrap_or_else(|e| panic!("write {shader}.spv: {e}"));
             let _ = std::fs::write(&out_tag, h);
+            write_sc(shader, &combined, false, &out_spv);
         }
     }
     // Stub AMD RDNA 3.5 Wave32 (`_wmma`) variants referenced by `kernels::qwen4` (`use_w32` is false on Metal).

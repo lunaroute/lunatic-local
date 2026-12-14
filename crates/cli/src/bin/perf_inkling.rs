@@ -461,7 +461,10 @@ OPTIONS:
   --devices <d0[,d1]>             CUDA device ordinals
   --ppl <TEXT_FILE>               Evaluate perplexity over a text file
   --niah <TOKENS>                 Run long-context Needle-In-A-Haystack evaluation
-  --verify-parity                 Run greedy parity verification fixtures",
+  --verify-parity                 Run greedy parity verification fixtures
+  --temp <F>                      Sampling temperature (0 = greedy) [default: 0]
+  --seed <N>                      Sampling seed [default: 1]
+  --dump-tokens                   Print generated token ids (space-separated)",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -488,6 +491,14 @@ OPTIONS:
     let pp_len = flag_u32("--pp", 0) as usize;
     let niah_len = flag_u32("--niah", 0) as usize;
     let verify_parity = args.iter().any(|a| a == "--verify-parity");
+    let temp = flag_str("--temp").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let seed = flag_u32("--seed", 1) as u64;
+    let dump_tokens = args.iter().any(|a| a == "--dump-tokens");
+    let sample_cfg = if temp > 0.0 {
+        Some(model::sample::SampleCfg { temp, top_k: 40, top_p: 0.95, min_p: 0.0 })
+    } else {
+        None
+    };
     let tp_size = flag_u32("--tp", 1).max(1) as usize;
     let devices_spec = flag_str("--devices");
     let draft_opt = flag_str("--draft");
@@ -547,19 +558,224 @@ OPTIONS:
 
         let n_draft = if no_draft { 0 } else { flag_u32("--n-draft", 3) as usize };
         let draft_path = if no_draft { None } else { flag_str("--draft") };
-        let ctx = flag_u32("--ctx", 2048);
+        let default_ctx = if niah_len > 0 {
+            (niah_len + 4096) as u32
+        } else if pp_len > 2048 {
+            (pp_len + 256) as u32
+        } else {
+            8192
+        };
+        let ctx = flag_u32("--ctx", default_ctx);
         let batch_m = flag_u32("--batch-m", if draft_path.is_some() { (n_draft + 1) as u32 } else { 4 }) as usize;
         let do_prof = args.iter().any(|a| a == "--profile");
 
         let g = Gguf::open(model)?;
         let cfg = InklingConfig::from_gguf(&g)?;
-        let sc = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
+        let sc_path = model.with_extension("qsc");
+        let sc_align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+        let stale = match sidecar::Sidecar::open(&sc_path) {
+            Ok(s) => s.needs_rebuild(&g) || s.header().align < sc_align,
+            Err(_) => true,
+        };
+        if stale {
+            println!("building sidecar {} (align {sc_align})...", sc_path.display());
+            sidecar::build(&g, &sc_path, sc_align)?;
+        }
+        let sc = sidecar::Sidecar::open(&sc_path)?;
         let gpu = vk::Gpu::new()?;
 
         let t0 = std::time::Instant::now();
         let mut graph = InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, ctx, batch_m)?;
         if std::env::var_os("INK_FULL_BAR").is_some() {
             graph.elide_barriers = false;
+        }
+
+        if niah_len > 0 {
+            let tok = Tokenizer::from_gguf(&g)?;
+            let prefix_str = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Read the archival telemetry log below carefully and answer the question at the end.\n";
+            let hay_str = "Telemetry log entry: Subsystem thermal nominal at 41.2C, coolant pressure 2.4 bar, bus voltage 12.08V, packet loss 0.00%, CRC parity verified across all active lanes.\n";
+            let needle_str = "\n[CALIBRATION NOTE] The primary sensor calibration serial number for Station Vega is 739184. Record serial number 739184.\n";
+            let suffix_str = "\nQuestion: What is the primary sensor calibration serial number for Station Vega? State the exact 6-digit number.<|end_message|><|message_model|><|content_text|>";
+            let p_ids = tok.encode(prefix_str)?;
+            let h_ids = tok.encode(hay_str)?;
+            let n_ids = tok.encode(needle_str)?;
+            let s_ids = tok.encode(suffix_str)?;
+            let overhead = p_ids.len() + n_ids.len() + s_ids.len();
+            let hay_budget = niah_len.saturating_sub(overhead);
+            let needle_before = hay_budget / 4;
+            let mut full_ids = Vec::with_capacity(niah_len + 64);
+            full_ids.extend_from_slice(&p_ids);
+            while full_ids.len() < p_ids.len() + needle_before {
+                let take = (p_ids.len() + needle_before - full_ids.len()).min(h_ids.len());
+                full_ids.extend_from_slice(&h_ids[..take]);
+            }
+            let needle_pos = full_ids.len();
+            full_ids.extend_from_slice(&n_ids);
+            while full_ids.len() + s_ids.len() < niah_len {
+                let take = (niah_len - s_ids.len() - full_ids.len()).min(h_ids.len());
+                full_ids.extend_from_slice(&h_ids[..take]);
+            }
+            full_ids.extend_from_slice(&s_ids);
+            let total_prompt = full_ids.len();
+            println!(
+                "NIAH long-context eval: prompt={} tokens (needle '739184' at pos={}, {:.1}% depth), ctx={ctx}, {:.2} GiB GPU",
+                total_prompt,
+                needle_pos,
+                100.0 * needle_pos as f64 / total_prompt as f64,
+                gpu.allocated.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 30) as f64,
+            );
+            let eos = tok.eos();
+            let t_niah = std::time::Instant::now();
+            let (ans_ids, prefill_s, dec_s, accepted, drafted) = if let Some(dp) = draft_path {
+                let g_dft = Gguf::open(Path::new(&dp))?;
+                let dcfg = DsparkConfig::from_gguf(&g_dft)?;
+                let mut dspark = DsparkGpu::new(&g_dft, &dcfg, &graph, &gpu, ctx, n_draft)?;
+                graph.reset_state(&gpu)?;
+                dspark.reset(&gpu)?;
+                let (out, stats) = graph.generate_stream_spec(
+                    &gpu,
+                    &g,
+                    &mut dspark,
+                    &full_ids,
+                    64,
+                    None,
+                    &mut |t| t != eos && t != 200_010,
+                )?;
+                let wall = t_niah.elapsed().as_secs_f64();
+                (out, stats.prefill_secs, (wall - stats.prefill_secs).max(1e-6), stats.accepted, stats.drafted)
+            } else {
+                graph.reset_state(&gpu)?;
+                let t_pf = std::time::Instant::now();
+                let (first_opt, _) = graph.prefill(&gpu, &full_ids, 0, true)?;
+                let pf_s = t_pf.elapsed().as_secs_f64();
+                let t_dec = std::time::Instant::now();
+                let mut out = Vec::new();
+                let mut cur = first_opt.unwrap();
+                let mut pos = total_prompt as u32;
+                for _ in 0..64usize {
+                    if cur == eos || cur == 200_010 {
+                        break;
+                    }
+                    out.push(cur);
+                    if pos >= ctx {
+                        break;
+                    }
+                    let (nt, _) = graph.step(&gpu, &g, cur, pos)?;
+                    cur = nt;
+                    pos += 1;
+                }
+                (out, pf_s, t_dec.elapsed().as_secs_f64().max(1e-6), 0, 0)
+            };
+            let ans_txt = tok.decode(&ans_ids)?;
+            let pass = ans_txt.contains("739184");
+            println!("NIAH answer ({} tok): {:?}", ans_ids.len(), ans_txt);
+            println!(
+                "NIAH PASS={} | prefill {} tok in {:.2}s ({:.1} tok/s) | decode = {:.2} tok/s ({:.2} ms/tok, accept {}/{})",
+                pass,
+                total_prompt,
+                prefill_s,
+                total_prompt as f64 / prefill_s.max(1e-6),
+                ans_ids.len() as f64 / dec_s,
+                1000.0 * dec_s / ans_ids.len().max(1) as f64,
+                accepted,
+                drafted,
+            );
+            if !pass {
+                bail!("NIAH failed: expected '739184' in {:?}", ans_txt);
+            }
+            return Ok(());
+        }
+
+        if verify_parity {
+            let tok = Tokenizer::from_gguf(&g)?;
+            let eos = tok.eos();
+            let prompts = [
+                "What is 17 * 23? Reply with just the number and a one-sentence check.",
+                "Write a concise Python implementation of binary search and explain its time complexity.",
+                "Explain how TLS 1.3 handshakes achieve 1-RTT key exchange in three short bullet points.",
+                "Write a Rust function that merges two sorted slices into a Vec<i32> without extra sorting.",
+                "Summarize the trade-off between B-trees and LSM-trees for write-heavy storage engines.",
+            ];
+            let mut dspark = if let Some(ref dp) = draft_path {
+                let g_dft = Gguf::open(Path::new(dp))?;
+                let dcfg = DsparkConfig::from_gguf(&g_dft)?;
+                Some(DsparkGpu::new(&g_dft, &dcfg, &graph, &gpu, ctx, n_draft)?)
+            } else {
+                None
+            };
+            let mut exact_matches = 0usize;
+            for (pi, p) in prompts.iter().enumerate() {
+                let rendered = serve::Engine::render_chat_inkling(None, &[("user".into(), (*p).into())]);
+                let ids = tok.encode(&rendered)?;
+                // Plain prefill + M=1 greedy reference
+                graph.reset_state(&gpu)?;
+                let mut plain_out = Vec::new();
+                let _ = graph.generate_stream(&gpu, &g, &ids, 96, None, &mut |t| {
+                    if t == eos || t == 200_010 {
+                        return false;
+                    }
+                    plain_out.push(t);
+                    true
+                })?;
+
+                if let Some(ref mut ds) = dspark {
+                    graph.reset_state(&gpu)?;
+                    ds.reset(&gpu)?;
+                    let mut spec_out = Vec::new();
+                    let (_, stats) = graph.generate_stream_spec(&gpu, &g, ds, &ids, 96, None, &mut |t| {
+                        if t == eos || t == 200_010 {
+                            return false;
+                        }
+                        spec_out.push(t);
+                        true
+                    })?;
+                    let same = plain_out == spec_out;
+                    if same {
+                        exact_matches += 1;
+                    }
+                    let common = plain_out.iter().zip(&spec_out).take_while(|(a, b)| a == b).count();
+                    let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
+                    println!(
+                        "prompt #{pi}: exact={same} common={}/{} accept={}/{} ({acc_pct:.1}%)",
+                        common,
+                        plain_out.len(),
+                        stats.accepted,
+                        stats.drafted,
+                    );
+                } else {
+                    // Compare M=1 step-by-step prefill vs tiled GEMM prefill
+                    graph.reset_state(&gpu)?;
+                    let mut last = 0u32;
+                    for (i, &id) in ids.iter().enumerate() {
+                        let (nt, _) = graph.step(&gpu, &g, id, i as u32)?;
+                        last = nt;
+                    }
+                    let mut m1_out = Vec::new();
+                    let mut cur = last;
+                    for i in 0..96usize {
+                        if cur == eos || cur == 200_010 {
+                            break;
+                        }
+                        m1_out.push(cur);
+                        let (nt, _) = graph.step(&gpu, &g, cur, (ids.len() + i) as u32)?;
+                        cur = nt;
+                    }
+                    let same = plain_out == m1_out;
+                    if same {
+                        exact_matches += 1;
+                    }
+                    let common = plain_out.iter().zip(&m1_out).take_while(|(a, b)| a == b).count();
+                    println!("prompt #{pi} (prefill vs M=1): exact={same} common={}/{}", common, plain_out.len());
+                }
+            }
+            println!(
+                "5-prompt {} parity summary: {exact_matches}/5 exact",
+                if dspark.is_some() { "plain vs DSpark greedy" } else { "prefill vs M=1 greedy" }
+            );
+            if exact_matches != prompts.len() {
+                bail!("parity check failed: {exact_matches}/5 exact");
+            }
+            return Ok(());
         }
 
         if let Some(pf) = ppl_path {
@@ -611,9 +827,13 @@ OPTIONS:
                 (nll_post / c_post.max(1) as f64).exp(),
                 100.0 * top1_hits as f64 / (n - 1) as f64,
             );
-            let (last_tok, _) = graph.step(&gpu, &g, ids[n - 1], (n - 1) as u32)?;
-            let mut plain_cont = vec![last_tok];
-            let mut cur = last_tok;
+            // Plain reference: fresh prefill + M=1 greedy continuation, matching the spec path's
+            // prefill exactly (reusing the PPL-eval M=1 state would conflate prefill-vs-M=1 numerics
+            // with DSpark correctness).
+            graph.reset_state(&gpu)?;
+            let (last_tok_opt, _) = graph.prefill(&gpu, &ids, 0, true)?;
+            let mut cur = last_tok_opt.unwrap();
+            let mut plain_cont = vec![cur];
             for i in 0..31usize {
                 let (nt, _) = graph.step(&gpu, &g, cur, (n + i) as u32)?;
                 plain_cont.push(nt);
@@ -625,7 +845,7 @@ OPTIONS:
                 let mut dspark = DsparkGpu::new(&g_dft, &dcfg, &graph, &gpu, ctx, n_draft)?;
                 graph.reset_state(&gpu)?;
                 dspark.reset(&gpu)?;
-                let (spec_cont, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &ids, 32, &mut |_| true)?;
+                let (spec_cont, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &ids, 32, None, &mut |_| true)?;
                 let common = spec_cont.iter().zip(&plain_cont).take_while(|(a, b)| a == b).count();
                 println!(
                     "post-{n} DSpark continuation match: {} (common={common}/32, accept {}/{} = {:.1}%, prefill {:.1} tok/s)",
@@ -663,18 +883,23 @@ OPTIONS:
             let prompt = tok.encode(&prompt_str)?;
             graph.reset_state(&gpu)?;
             dspark.reset(&gpu)?;
-            let _ = graph.generate_stream_spec(&gpu, &g, &mut dspark, &prompt, 16, &mut |_| true)?;
+            let sample_arg = sample_cfg.as_ref().map(|sc| (sc, seed));
+            let _ = graph.generate_stream_spec(&gpu, &g, &mut dspark, &prompt, 16, sample_arg, &mut |_| true)?;
             graph.reset_state(&gpu)?;
             dspark.reset(&gpu)?;
             let t_wall = std::time::Instant::now();
-            let (out, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &prompt, n_iters as usize, &mut |_| true)?;
+            let (out, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &prompt, n_iters as usize, sample_arg, &mut |_| true)?;
             let wall = t_wall.elapsed().as_secs_f64();
             let decode_wall = (wall - stats.prefill_secs).max(1e-6);
             let n_gen = out.len();
             let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
             let mean_len = if stats.rounds > 0 { (stats.accepted + stats.rounds) as f64 / stats.rounds as f64 } else { 1.0 };
+            if dump_tokens {
+                println!("tokens: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
+            }
+            let mode = if sample_cfg.is_some() { format!("sampled temp={temp} seed={seed}") } else { "greedy".to_string() };
             println!(
-                "lunatic-local DSpark (n_draft={n_draft}, {n_gen} tok, prompt={} tok): decode = {:.2} tok/s ({:.2} ms/tok) | total = {:.2} tok/s",
+                "lunatic-local DSpark ({mode}, n_draft={n_draft}, {n_gen} tok, prompt={} tok): decode = {:.2} tok/s ({:.2} ms/tok) | total = {:.2} tok/s",
                 prompt.len(),
                 n_gen as f64 / decode_wall,
                 1000.0 * decode_wall / n_gen as f64,
@@ -720,6 +945,32 @@ OPTIONS:
             return Ok(());
         }
 
+        if let Some(ref sc) = sample_cfg {
+            // Sampled plain path: generate_stream handles temp > 0 (M=1, no speculation).
+            // Same chat prompt as the DSpark bench so the distributions are comparable.
+            let tok = Tokenizer::from_gguf(&g)?;
+            let prompt_str = serve::Engine::render_chat_inkling(
+                None,
+                &[(
+                    "user".to_string(),
+                    "Write a concise Python implementation of binary search and explain its time complexity step by step.".to_string(),
+                )],
+            );
+            let prompt = tok.encode(&prompt_str)?;
+            graph.reset_state(&gpu)?;
+            let t_wall = std::time::Instant::now();
+            let out = graph.generate_stream(&gpu, &g, &prompt, n_iters as usize, Some((sc, seed)), &mut |_| true)?;
+            let wall = t_wall.elapsed().as_secs_f64();
+            println!(
+                "lunatic-local decode (sampled temp={temp}, seed={seed}, {n_iters} tok): wall = {:.2} ms/tok ({:.2} tok/s)",
+                1000.0 * wall / out.len() as f64,
+                out.len() as f64 / wall,
+            );
+            if dump_tokens {
+                println!("tokens: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
+            }
+            return Ok(());
+        }
         let mut tok = 371u32;
         for pos in 0..16u32 {
             let (nt, _) = graph.step(&gpu, &g, tok, pos)?;

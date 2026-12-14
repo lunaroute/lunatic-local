@@ -680,10 +680,14 @@ impl Gpu {
     }
 
     pub fn read_buf(&self, buf: &Buf, out: &mut [u8]) -> Result<()> {
-        assert!(out.len() as u64 <= buf.size);
+        self.read_buf_at(buf, 0, out)
+    }
+
+    pub fn read_buf_at(&self, buf: &Buf, off: u64, out: &mut [u8]) -> Result<()> {
+        assert!(off + out.len() as u64 <= buf.size);
         if !out.is_empty() {
             unsafe {
-                std::ptr::copy_nonoverlapping(buf.ptr, out.as_mut_ptr(), out.len());
+                std::ptr::copy_nonoverlapping(buf.ptr.add(off as usize), out.as_mut_ptr(), out.len());
             }
         }
         Ok(())
