@@ -3778,6 +3778,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_q4kp_rescore(const __gr
     }
 }
 
+// ============================================================================
 // Stage 1: Screen ALL `n` vocab rows reading ONLY `hi4` + `params` (`69.5%` bytes, 2 rows/warp ILP for M=1!).
 // `grid = [ceil(n / 8), 1, 1], block = [128, 1, 1]` (M=1).
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_q6kp_screen_m1(const __grid_constant__ QscScreenArgs a) {
