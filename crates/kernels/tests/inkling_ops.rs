@@ -1243,7 +1243,7 @@ fn prefill_gemm_and_moe_group_match_cpu_ref() {
         let bs = buf_f32(&gpu, &sa_tok);
         let brw = buf_f32(&gpu, &rw);
         let bo = buf_f32(&gpu, &vec![0.0; n_slots * rows]);
-        let p_gu = pipe_gemm_misc_moe(&gpu, fmt_id, &bc, &bp, &ba, &bs, &b_tiles, &b_sorted, &brw, &bo).unwrap();
+        let p_gu = pipe_gemm_misc_moe(&gpu, fmt_id, &bc, &bp, &ba, &bs, &b_tiles, &b_sorted, &brw, &bo, 0).unwrap();
         let pc = PcIdMisc { n_rows: rows as u32, n_blocks: nb as u32, act_stride_u32: (k / 4) as u32, sa_stride: (k / 32) as u32, apply_rw: 0 };
         gpu.run_items(&[Item::Dispatch2(&p_gu, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(64), max_tiles as u32, true)], 1).unwrap();
         let got = read_f32(&gpu, &bo, n_slots * rows);

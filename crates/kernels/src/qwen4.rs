@@ -19,7 +19,9 @@ pub const QWEN4_QSA_FA_SPARSE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"
 pub const QWEN4_QSA_DEC_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_dec_xmx.spv"));
 pub const QWEN4_QSA_IDX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_idx.spv"));
 pub const QWEN4_PF_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_pf_ops.spv"));
+pub const QWEN4_PF_OPS_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_pf_ops_sc.spv"));
 pub const Q6KP_SCREEN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q6kp_screen.spv"));
+pub const Q6KP_SCREEN_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q6kp_screen_sc.spv"));
 
 pub const Q6KP_OP_REPACK: u32 = 0;
 pub const Q6KP_OP_XMETA: u32 = 1;
@@ -119,8 +121,16 @@ pub fn pipe_q6kp_op(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
+    // `LUNATIC_Q6KP_SCREEN_NATIVE` (default ON): native Metal port of `q6kp_screen.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_Q6KP_SCREEN_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
     gpu.new_pipe_sg(
-        Q6KP_SCREEN_SPV,
+        if native { Q6KP_SCREEN_SPV } else { Q6KP_SCREEN_SC_SPV },
         &[b0, b1, b2, b3, b4, b5, b6, b7],
         16,
         128,
@@ -173,9 +183,18 @@ pub fn pipe_q4_pf_op8(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
+    // `LUNATIC_QWEN4_PF_OPS_NATIVE` (default ON): native Metal port of `qwen4_pf_ops.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_QWEN4_PF_OPS_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
+    let spv = if native { QWEN4_PF_OPS_SPV } else { QWEN4_PF_OPS_SC_SPV };
     if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
         gpu.new_pipe_sg(
-            QWEN4_PF_OPS_SPV,
+            spv,
             &[b0, b1, b2, b3, b4, b5, b6, b7],
             32,
             256,
@@ -184,7 +203,7 @@ pub fn pipe_q4_pf_op8(
         )
     } else {
         gpu.new_pipe(
-            QWEN4_PF_OPS_SPV,
+            spv,
             &[b0, b1, b2, b3, b4, b5, b6, b7],
             32,
             256,

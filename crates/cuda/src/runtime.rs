@@ -688,11 +688,11 @@ impl Drop for HostMappedBuffer {
     }
 }
 
-/// Default prefill chunk size: `2048` on 48+ GiB GPUs (e.g. RTX A6000, +38–41% MoE `pp2048`/`pp4096`
-/// for ~0.4–0.7 GiB scratch; dense `Qwen3.5` clamps to `1024`), `1024` on `TP >= 2` 24/32 GiB GPUs,
-/// and `512` on `TP=1` 24/32 GiB GPUs.
+/// Default prefill chunk size: `2048` on 20+ GiB GPUs (e.g. RTX A6000 / 24 GiB RTX 3090, +38–41% MoE `pp2048`/`pp4096`
+/// for ~0.4–0.7 GiB scratch; dense `Qwen3.5` clamps to `1024`), `1024` on `TP >= 2` sub-20 GiB GPUs,
+/// and `512` on `TP=1` sub-20 GiB GPUs. The final `finish_open` clamp still requires >= 4 GiB free VRAM after upload.
 pub fn default_prefill_chunk(tp_size: usize, total_vram_bytes: usize) -> usize {
-    if total_vram_bytes >= 40 * (1usize << 30) {
+    if total_vram_bytes >= 20 * (1usize << 30) {
         2048
     } else if tp_size > 1 {
         1024

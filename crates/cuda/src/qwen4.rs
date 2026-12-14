@@ -310,6 +310,8 @@ pub fn default_qwen4_prefill_chunk(tp_size: usize, total_vram_bytes: usize, ctx_
         2048
     } else if total_vram_bytes >= 30 * GIB {
         if ctx_len <= 65_536 || tp_size > 1 { 2048 } else { 1024 }
+    } else if tp_size > 1 && total_vram_bytes >= 20 * GIB {
+        2048
     } else if tp_size > 1 {
         1024
     } else {
@@ -1403,15 +1405,15 @@ fn upload_mtp_lm_head_q4k(ctx: &Context, g: &Gguf, row_start: usize, row_count: 
                             let mut lo = 0.0f32;
                             let mut hi = 0.0f32;
                             for &v in &xb[j * 32..(j + 1) * 32] {
-                                if v < lo { lo = v; }
-                                if v > hi { hi = v; }
+                                lo = lo.min(v);
+                                hi = hi.max(v);
                             }
                             let mn = -lo;
                             let sc = (hi - lo) * (1.0 / 15.0);
                             sc_f[j] = sc;
                             mn_f[j] = mn;
-                            if sc > max_sc { max_sc = sc; }
-                            if mn > max_mn { max_mn = mn; }
+                            max_sc = max_sc.max(sc);
+                            max_mn = max_mn.max(mn);
                         }
                         let d_h = f16::from_f32(max_sc * (1.0 / 63.0));
                         let dm_h = f16::from_f32(max_mn * (1.0 / 63.0));
@@ -2512,7 +2514,8 @@ impl Qwen4Cuda {
         let k0 = Kernels::load_auto(&ctx0, sm0)?;
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
-        let max_ch = if total0.min(total1) >= 30 * (1usize << 30) { 2048 } else { 1024 };
+        // TP=2 scratch scales with chunk (~0.5 GiB per 1024 rows); 24 GB cards have headroom at 524K ctx (14.8/24 GiB used), so allow 2048.
+        let max_ch = if total0.min(total1) >= 20 * (1usize << 30) { 2048 } else { 1024 };
         let eff_chunk = chunk.clamp(16, max_ch);
         let max_rows = eff_chunk.max(batch_m.max(1));
         let syncs_per_step = (2 + 2 * full_cfg.n_layer() as usize + 8) as i32;
@@ -2658,10 +2661,10 @@ impl Qwen4Cuda {
             let _ = mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?;
         }
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
-        let (free_now, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        // Protect `--ple-gpu` on 32 GiB RTX 5090 (e.g. Swift-Qwen4 GSQ-RCO IQ3_S + IQ4_NL PLE ~27 GiB):
-        // only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload.
-        let max_ch = if total_vram >= 30 * (1usize << 30) && free_now >= 4 * (1usize << 30) {
+        let (free_now, _total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload
+        // (the safety criterion; card size is irrelevant — 24 GiB cards at 524K ctx keep ~9 GiB free).
+        let max_ch = if free_now >= 4 * (1usize << 30) {
             2048
         } else {
             1024
@@ -3956,8 +3959,8 @@ impl Qwen4Cuda {
                             self.kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
                         } else if use_idx_tc_fp16 {
                             if n_pool_max_host > top_blk as usize {
-                                let gx = (n_pool_max_host as u32).div_ceil(256);
-                                let gy = (m as u32).div_ceil(16);
+                                let gx = (m as u32).div_ceil(16);
+                                let gy = (n_pool_max_host as u32).div_ceil(256);
                                 self.kernels.launch("q4_qsa_idx_score_tc_fp16", &LaunchConfig::new([gx, gy, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
                             }
                         } else if use_idx_tc_det {

@@ -90,6 +90,12 @@ impl CudaGraph {
             Self::Qwen4Hf(_) => Ok(0),
         }
     }
+    pub fn last_prefix_hit(&self) -> usize {
+        match self {
+            Self::Engine(r) => r.last_prefix_hit(),
+            Self::Qwen4Hf(_) => 0,
+        }
+    }
     pub fn chat_stream(
         &mut self,
         ids: &[u32],
@@ -235,6 +241,41 @@ fn discover_dflash(model: &Path) -> Option<std::path::PathBuf> {
             continue;
         }
         let fn_norm = fl.replace('.', "");
+        if fn_norm.contains(&norm) {
+            return Some(p);
+        }
+        if best.is_none() {
+            best = Some(p);
+        }
+    }
+    best
+}
+
+/// Auto-discover a sibling `dspark` speculative drafter GGUF next to `model` (e.g. `dspark-Inkling-2-Mini-Q8_0.gguf`).
+#[cfg(feature = "vulkan")]
+fn discover_dspark(model: &Path) -> Option<std::path::PathBuf> {
+    let dir = model.parent()?;
+    let stem = model.file_stem()?.to_str()?;
+    let mut base = stem;
+    for marker in ["-00001-of-", "-UD-", "-IQ", "-Q2_", "-Q3_", "-Q4_", "-Q5_", "-Q6_", "-Q8_", "-BF16", "-F16", "-NVFP4"] {
+        if let Some(idx) = base.find(marker) {
+            base = &base[..idx];
+        }
+    }
+    let norm = base.to_ascii_lowercase().replace('.', "").replace('-', "");
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<std::path::PathBuf> = None;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("gguf") {
+            continue;
+        }
+        let Some(fname) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        let fl = fname.to_ascii_lowercase();
+        if !fl.contains("dspark") {
+            continue;
+        }
+        let fn_norm = fl.replace('.', "").replace('-', "");
         if fn_norm.contains(&norm) {
             return Some(p);
         }
@@ -625,13 +666,19 @@ impl Engine {
             let (graph, extra_stops) = if arch == "inkling2_loop" {
                 let eff_nd = if n_draft == usize::MAX { 3 } else { n_draft };
                 let cfg = model::inkling::InklingConfig::from_gguf(&g)?;
-                let batch_m = if draft_path.is_some() && eff_nd > 0 { eff_nd + 1 } else { 4 };
+                let auto_ds = if draft_path.is_none() && eff_nd > 0 {
+                    discover_dspark(model)
+                } else {
+                    None
+                };
+                let eff_draft = draft_path.or(auto_ds.as_deref());
+                let batch_m = if eff_draft.is_some() && eff_nd > 0 { eff_nd + 1 } else { 4 };
                 let slots = std::env::var("LUNATIC_SLOTS")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1);
                 let ig = model::inkling_gpu::InklingGpu::new_with_slots(&g, &cfg, &sc, &gpu, ctx, batch_m, slots)?;
-                let dspark = if let Some(dp) = draft_path.filter(|_| eff_nd > 0) {
+                let dspark = if let Some(dp) = eff_draft.filter(|_| eff_nd > 0) {
                     let gd = gguf::Gguf::open(dp)?;
                     let dcfg = model::dspark::DsparkConfig::from_gguf(&gd)?;
                     Some(model::dspark_gpu::DsparkGpu::new(&gd, &dcfg, &ig, &gpu, ctx, eff_nd)?)
@@ -863,6 +910,9 @@ impl Engine {
                             "plain"
                         };
                         return format!("{rt} ({spec}+f16gdn)");
+                    }
+                    if let ModelGraph::Inkling(_, ds) = graph {
+                        return format!("{rt} ({})", if ds.is_some() { "dspark" } else { "plain" });
                     }
                     return rt.into();
                 }
@@ -1111,7 +1161,7 @@ impl Engine {
                     ModelGraph::Qwen35Metal(qm) => qm.dec.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
-                    ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|_| 0),
+                    ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 };
             }
@@ -1132,6 +1182,7 @@ impl Engine {
                 ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
+                ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g, prefix, dspark.as_mut()),
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
@@ -1321,14 +1372,15 @@ impl Engine {
                             let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
                         ModelGraph::Inkling(ig, dspark) => {
-                            ig.reset_state(gpu)?;
-                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if let (true, Some(ds)) = (greedy, dspark.as_mut()) {
-                                ds.reset(gpu)?;
-                                let _ = ig.generate_stream_spec(gpu, g, ds, ids, max_new, &mut s)?;
+                            // Prefix restore/reset happens inside generate_stream(_spec).
+                            // DSpark serves both greedy (argmax verify) and T > 0 (exact
+                            // Leviathan/Chen rejection sampling) when the draft is present.
+                            if let Some(ds) = dspark.as_mut() {
+                                let _ = ig.generate_stream_spec(gpu, g, ds, ids, max_new, sample, &mut s)?;
                             } else {
                                 let _ = ig.generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
                             }
+                            cached = ig.last_prefix_len();
                         }
                     }
                     let _ = sc;
@@ -1348,6 +1400,7 @@ impl Engine {
                     });
                     let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
                     let _ = runner.chat_stream(ids, max_new, sc_ref, &mut s)?;
+                    cached = runner.last_prefix_hit();
                 }
                 #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
                 _ => unreachable!(),

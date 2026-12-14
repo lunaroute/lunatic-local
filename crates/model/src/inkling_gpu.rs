@@ -11,7 +11,7 @@
 
 use crate::dspark_gpu::DsparkGpu;
 use crate::inkling::InklingConfig;
-use crate::sample::{sample as sample_logits, Rng, SampleCfg};
+use crate::sample::{accept_or_resample_f32, sample as sample_logits, Rng, SampleCfg};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpecStats {
@@ -28,9 +28,123 @@ use gguf::Gguf;
 use kernels::inkling::*;
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
+
+/// `LUNATIC_NVFP4_TWO_ROWS` (default ON): NVFP4 expert GEMV processes two rows per
+/// warp (halves activation traffic, doubles per-thread ILP). `=0` reverts to one row/warp.
+fn nvfp4_two_rows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUNATIC_NVFP4_TWO_ROWS").map(|v| v != "0").unwrap_or(true))
+}
+
+/// `LUNATIC_Q8_TWO_ROWS` (default ON): M>1 Q8_0 GEMV processes two rows per warp.
+/// `=0` reverts to one row/warp. (M=1 Q8 is DRAM-bound; two_rows is neutral there.)
+fn q8_two_rows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUNATIC_Q8_TWO_ROWS").map(|v| v != "0").unwrap_or(true))
+}
+
+/// `LUNATIC_PREFIX_CACHE` (default ON): snapshot the prefill-written target (+ draft)
+/// state at the end of prefill so multi-turn chats restore the shared prefix instead of
+/// re-prefilling it. `=0` reverts to always-cold prefill.
+fn prefix_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LUNATIC_PREFIX_CACHE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+const PREFIX_CACHE_MAX_BYTES: usize = 1536 * 1024 * 1024; // 1.5 GiB
+const PREFIX_CACHE_MAX_ENTRIES: usize = 3;
+
+/// Prefill-written state at a prefix boundary: conv planes, the SWA KV ring (whole,
+/// it wraps), full-attn KV rows `[0, p)` per visit, and the draft snapshot.
+/// Restoring this and prefilling the suffix is bit-identical to a cold full prefill
+/// (same kernels, same chunking, same reduction order for the restored rows).
+struct InklingPrefixEntry {
+    tokens: Vec<u32>,
+    conv: Vec<u8>,
+    swa_k: Vec<u8>,
+    swa_v: Vec<u8>,
+    full_k: Vec<Vec<u8>>,
+    full_v: Vec<Vec<u8>>,
+    draft: Option<crate::dspark_gpu::DraftPrefixSnapshot>,
+    approx_bytes: usize,
+    last_used_tick: u64,
+}
+
+struct InklingPrefixCache {
+    entries: Vec<InklingPrefixEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl InklingPrefixCache {
+    fn new() -> Self {
+        Self { entries: Vec::new(), total_bytes: 0, tick: 0 }
+    }
+
+    /// Longest cached strict prefix of `ids`. An entry equal to `ids` is unusable
+    /// (no suffix to prefill, hence no logits for the first generated token).
+    fn find_best(&mut self, ids: &[u32]) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            let l = e.tokens.len();
+            if l == 0 || l >= ids.len() {
+                continue;
+            }
+            if ids[..l] == e.tokens[..] && best.map_or(true, |(_, bl)| l > bl) {
+                best = Some((i, l));
+            }
+        }
+        best.map(|(i, _)| {
+            self.tick += 1;
+            self.entries[i].last_used_tick = self.tick;
+            i
+        })
+    }
+
+    fn insert(&mut self, mut e: InklingPrefixEntry) {
+        if e.tokens.is_empty() || e.approx_bytes > PREFIX_CACHE_MAX_BYTES {
+            return;
+        }
+        self.tick += 1;
+        e.last_used_tick = self.tick;
+        if let Some(pos) = self.entries.iter().position(|x| x.tokens == e.tokens) {
+            // A draft-less re-insert (e.g. a sampled request) keeps the existing draft
+            // snapshot: same tokens => same prefill-written draft state.
+            if e.draft.is_none() {
+                e.draft = self.entries[pos].draft.take();
+            }
+            self.total_bytes = self.total_bytes.saturating_sub(self.entries[pos].approx_bytes);
+            self.total_bytes += e.approx_bytes;
+            self.entries[pos] = e;
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= PREFIX_CACHE_MAX_ENTRIES
+                || self.total_bytes + e.approx_bytes > PREFIX_CACHE_MAX_BYTES)
+        {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, x)| x.last_used_tick)
+                .map(|(i, _)| i)
+                .unwrap();
+            let removed = self.entries.swap_remove(victim);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        }
+        self.total_bytes += e.approx_bytes;
+        self.entries.push(e);
+    }
+}
+
 
 /// Static step: (pipe_idx, push_bytes, gx, gy, barrier_before)
 struct InkStep(usize, Vec<u8>, u32, u32, bool);
@@ -263,6 +377,10 @@ pub struct InklingGpu {
     emb_bytes: Vec<u8>,
     emb_norm_w: Vec<f32>,
     pub elide_barriers: bool,
+    /// Prefill-boundary prefix cache (target + draft state); see `restore_prefix_or_reset`.
+    prefix_cache: RefCell<InklingPrefixCache>,
+    /// Prefix length restored by the last `restore_prefix_or_reset` (0 = cold start).
+    last_prefix_len: Cell<usize>,
 }
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
@@ -355,9 +473,11 @@ impl DenseW {
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         match self.canon {
             Canonical::Q8 => {
-                let p = pipe_q8_m(gpu, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
+                let two_rows = m > 1 && q8_two_rows();
+                let p = pipe_q8_m_rows(gpu, m, two_rows, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: q8_mode };
-                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
+                let gx = if two_rows { self.rows.div_ceil(16) } else { self.rows.div_ceil(8) };
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
                 let p = if m == 1 {
@@ -1169,7 +1289,8 @@ impl InklingGpu {
                 if gu_c == Canonical::Nvfp4 {
                     let ws = gu_sc.unwrap_or(i_ones_ws);
                     let id_buf = if m > 1 { i_dedup } else { i_exp_ids };
-                    let p_gu = push_pipe(pipes, pipe_nvfp4_id_m(gpu, m, &keep[gu_ci], &keep[gu_pi], &keep[i_q8_0], &keep[i_sa_0], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_gu_out])?);
+                    let two_rows = nvfp4_two_rows();
+                    let p_gu = push_pipe(pipes, pipe_nvfp4_id_m_opt(gpu, m, false, two_rows, &keep[gu_ci], &keep[gu_pi], &keep[i_q8_0], &keep[i_sa_0], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_gu_out])?);
                     let pc = PcNvfp4Id {
                         n_rows: (2 * n_ff) as u32,
                         n_blocks64: (e / 64) as u32,
@@ -1177,7 +1298,8 @@ impl InklingGpu {
                         sa_stride: if m > 1 { (e / 32) as u32 } else { 0 },
                         apply_rw: 0,
                     };
-                    steps.push(InkStep(p_gu, bytemuck::bytes_of(&pc).to_vec(), ((2 * n_ff) as u32).div_ceil(8), total_slots, true));
+                    let gx = if two_rows { ((2 * n_ff) as u32).div_ceil(16) } else { ((2 * n_ff) as u32).div_ceil(8) };
+                    steps.push(InkStep(p_gu, bytemuck::bytes_of(&pc).to_vec(), gx, total_slots, true));
                 } else {
                     let fmt = misc_fmt(gu_c)?;
                     let nb = if matches!(gu_c, Canonical::Bf16 | Canonical::F16) {
@@ -1210,9 +1332,11 @@ impl InklingGpu {
                 if dn_c == Canonical::Nvfp4 {
                     let ws = dn_sc.unwrap_or(i_ones_ws);
                     let id_buf = if m > 1 { i_dedup } else { i_exp_ids };
-                    let p_dn = push_pipe(pipes, pipe_nvfp4_id_m(gpu, m, &keep[dn_ci], &keep[dn_pi], &keep[i_q8_mid], &keep[i_sa_mid], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_dn_out])?);
+                    let two_rows = nvfp4_two_rows();
+                    let p_dn = push_pipe(pipes, pipe_nvfp4_id_m_opt(gpu, m, false, two_rows, &keep[dn_ci], &keep[dn_pi], &keep[i_q8_mid], &keep[i_sa_mid], &keep[id_buf], &keep[ws], &keep[i_exp_w], &keep[i_dn_out])?);
                     let pc = PcNvfp4Id { n_rows: e as u32, n_blocks64: (n_ff / 64) as u32, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: 1 };
-                    steps.push(InkStep(p_dn, bytemuck::bytes_of(&pc).to_vec(), (e as u32).div_ceil(8), total_slots, true));
+                    let gx = if two_rows { (e as u32).div_ceil(16) } else { (e as u32).div_ceil(8) };
+                    steps.push(InkStep(p_dn, bytemuck::bytes_of(&pc).to_vec(), gx, total_slots, true));
                 } else {
                     let fmt = misc_fmt(dn_c)?;
                     let nb = if matches!(dn_c, Canonical::Bf16 | Canonical::F16) {
@@ -1377,6 +1501,8 @@ impl InklingGpu {
             emb_bytes,
             emb_norm_w,
             elide_barriers: true,
+            prefix_cache: RefCell::new(InklingPrefixCache::new()),
+            last_prefix_len: Cell::new(0),
         })
     }
 
@@ -1471,6 +1597,182 @@ impl InklingGpu {
     pub fn reset_state(&self, gpu: &Gpu) -> Result<()> {
         gpu.write_buf(&self.keep[self.i_conv_state], &vec![0u8; self.conv_state_bytes])?;
         Ok(())
+    }
+
+    /// Prefix length restored by the last `restore_prefix_or_reset` (0 = cold start).
+    pub fn last_prefix_len(&self) -> usize {
+        self.last_prefix_len.get()
+    }
+
+    fn kvw2_u64(&self) -> u64 {
+        (self.cfg.n_head_kv * self.cfg.head_dim / 2) as u64
+    }
+
+    /// Snapshot the prefill-written state (conv, SWA ring, full-attn rows `[0, p)`, draft).
+    fn snapshot_prefix(&self, gpu: &Gpu, draft: Option<&DsparkGpu>, tokens: &[u32]) -> Result<InklingPrefixEntry> {
+        let p = tokens.len();
+        let kvw2 = self.kvw2_u64();
+        let mut conv = vec![0u8; self.conv_state_bytes];
+        gpu.read_buf(&self.keep[self.i_conv_state], &mut conv)?;
+        let swa_bytes = (self.swa_slot_idx.len() as u64 * self.swa_ring as u64 * kvw2 * 4) as usize;
+        let mut swa_k = vec![0u8; swa_bytes];
+        let mut swa_v = vec![0u8; swa_bytes];
+        gpu.read_buf(&self.keep[self.i_k_swa], &mut swa_k)?;
+        gpu.read_buf(&self.keep[self.i_v_swa], &mut swa_v)?;
+        let full_row = (kvw2 * 4) as usize;
+        let full_stride = self.ctx as u64 * kvw2 * 4;
+        let n_full = self.full_slot_idx.len();
+        let mut full_k = Vec::with_capacity(n_full);
+        let mut full_v = Vec::with_capacity(n_full);
+        for visit in 0..n_full {
+            let off = visit as u64 * full_stride;
+            let mut kb = vec![0u8; p * full_row];
+            let mut vb = vec![0u8; p * full_row];
+            if p > 0 {
+                gpu.read_buf_at(&self.keep[self.i_k_full], off, &mut kb)?;
+                gpu.read_buf_at(&self.keep[self.i_v_full], off, &mut vb)?;
+            }
+            full_k.push(kb);
+            full_v.push(vb);
+        }
+        let draft_snap = match draft {
+            Some(ds) => Some(ds.snapshot_prefix(gpu, p)?),
+            None => None,
+        };
+        let approx_bytes = tokens.len() * 4
+            + conv.len()
+            + swa_k.len()
+            + swa_v.len()
+            + full_k.iter().map(Vec::len).sum::<usize>()
+            + full_v.iter().map(Vec::len).sum::<usize>()
+            + draft_snap.as_ref().map_or(0, |d| {
+                d.k_rows.iter().map(Vec::len).sum::<usize>()
+                    + d.v_rows.iter().map(Vec::len).sum::<usize>()
+                    + d.f_rnn.len()
+                    + d.state_w1.len()
+            });
+        Ok(InklingPrefixEntry {
+            tokens: tokens.to_vec(),
+            conv,
+            swa_k,
+            swa_v,
+            full_k,
+            full_v,
+            draft: draft_snap,
+            approx_bytes,
+            last_used_tick: 0,
+        })
+    }
+
+    fn restore_prefix_entry(&self, gpu: &Gpu, draft: Option<&mut DsparkGpu>, e: &InklingPrefixEntry) -> Result<()> {
+        let p = e.tokens.len();
+        let kvw2 = self.kvw2_u64();
+        gpu.write_buf(&self.keep[self.i_conv_state], &e.conv)?;
+        gpu.write_buf(&self.keep[self.i_k_swa], &e.swa_k)?;
+        gpu.write_buf(&self.keep[self.i_v_swa], &e.swa_v)?;
+        let full_stride = self.ctx as u64 * kvw2 * 4;
+        for (visit, (kb, vb)) in e.full_k.iter().zip(&e.full_v).enumerate() {
+            let off = visit as u64 * full_stride;
+            gpu.write_buf_at(&self.keep[self.i_k_full], off, kb)?;
+            gpu.write_buf_at(&self.keep[self.i_v_full], off, vb)?;
+        }
+        if let (Some(ds), Some(snap)) = (draft, e.draft.as_ref()) {
+            ds.restore_prefix(gpu, p, snap)?;
+        }
+        Ok(())
+    }
+
+    /// Restore the longest cached strict prefix of `ids` (target + draft state),
+    /// or reset to a cold start. Returns the number of prefix tokens restored.
+    /// Falls back to a cold start (never a half-restored state) if a restore fails.
+    pub fn restore_prefix_or_reset(&self, gpu: &Gpu, mut draft: Option<&mut DsparkGpu>, ids: &[u32]) -> Result<usize> {
+        if !prefix_cache_enabled() || self.n_seq_slots != 1 {
+            self.reset_state(gpu)?;
+            if let Some(ds) = draft {
+                ds.reset(gpu)?;
+            }
+            self.last_prefix_len.set(0);
+            return Ok(0);
+        }
+        let best = self.prefix_cache.borrow_mut().find_best(ids);
+        if let Some(idx) = best {
+            let p = {
+                let cache = self.prefix_cache.borrow();
+                cache.entries[idx].tokens.len()
+            };
+            let result = {
+                let cache = self.prefix_cache.borrow();
+                self.restore_prefix_entry(gpu, draft.as_deref_mut(), &cache.entries[idx])
+            };
+            match result {
+                Ok(()) => {
+                    self.last_prefix_len.set(p);
+                    return Ok(p);
+                }
+                Err(e) => {
+                    eprintln!("inkling prefix cache restore failed ({e:#}); falling back to cold start");
+                    self.reset_state(gpu)?;
+                    if let Some(ds) = draft {
+                        ds.reset(gpu)?;
+                    }
+                    self.last_prefix_len.set(0);
+                    return Ok(0);
+                }
+            }
+        }
+        self.reset_state(gpu)?;
+        if let Some(ds) = draft {
+            ds.reset(gpu)?;
+        }
+        self.last_prefix_len.set(0);
+        Ok(0)
+    }
+
+    /// Pre-warm the prefix cache for `prefix` (used by the decisions endpoint):
+    /// restore-or-prefill the prefix, then snapshot it. Returns the prefix length.
+    pub fn prime_prefix(&self, gpu: &Gpu, g: &Gguf, prefix: &[u32], draft: Option<&mut DsparkGpu>) -> Result<usize> {
+        let _ = g;
+        if prefix.is_empty() {
+            return Ok(0);
+        }
+        anyhow::ensure!(
+            prefix.len() <= self.ctx as usize,
+            "prefix length {} exceeds ctx {}",
+            prefix.len(),
+            self.ctx
+        );
+        let mut ds = draft;
+        let restored = self.restore_prefix_or_reset(gpu, ds.as_deref_mut(), prefix)?;
+        if restored == prefix.len() {
+            return Ok(restored);
+        }
+        let suffix = &prefix[restored..];
+        let pos0 = restored as u32;
+        let p_len = prefix.len();
+        let mut pending_snap: Option<InklingPrefixEntry> = None;
+        if let Some(d) = ds.as_deref_mut() {
+            let mut inj = 0.0f64;
+            self.prefill_with_hook(gpu, suffix, pos0, true, Some(|taps: &Buf, cpos: u32, n: usize| {
+                inj += d.inject_from_taps(gpu, taps, cpos, n)?;
+                let boundary = cpos as usize + n;
+                if boundary < p_len {
+                    pending_snap = Some(self.snapshot_prefix(gpu, Some(&*d), &prefix[..boundary])?);
+                }
+                Ok(())
+            }))?;
+        } else {
+            self.prefill_with_hook(gpu, suffix, pos0, true, Some(|_taps: &Buf, cpos: u32, n: usize| {
+                let boundary = cpos as usize + n;
+                if boundary < p_len {
+                    pending_snap = Some(self.snapshot_prefix(gpu, None, &prefix[..boundary])?);
+                }
+                Ok(())
+            }))?;
+        }
+        if let Some(snap) = pending_snap {
+            self.prefix_cache.borrow_mut().insert(snap);
+        }
+        Ok(prefix.len())
     }
 
     /// Raw un-normed embedding lookup from resident pinned `token_embd.weight` (shared with DSpark).
@@ -2103,7 +2405,7 @@ impl InklingGpu {
                         },
                     )
                 };
-                let p_gu = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], rw_buf, out_buf)?);
+                let p_gu = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], rw_buf, out_buf, gu_pc.apply_rw)?);
                 ops.push(PrefillOp::MoeGemm { pi: p_gu, push: bytemuck::bytes_of(&gu_pc).to_vec(), gx: ((2 * n_ff) as u32).div_ceil(64), bar: true });
             } else {
                 // Extended expert formats (`Q4_0`, `Q4_1`, `Q5_1`, `Q3_K`, `IQ1_*`, `IQ2_*`, `IQ3_*`, `BF16`, `F16`):
@@ -2149,7 +2451,7 @@ impl InklingGpu {
             } else if is_gemm_moe_fmt(dn_c) {
                 let fmt = misc_fmt(dn_c)?;
                 let nb = (n_ff / dn_c.block_elems() as usize) as u32;
-                let p_dn = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], &bufs[i_exp_w], &bufs[i_dn_out])?);
+                let p_dn = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], &bufs[i_exp_w], &bufs[i_dn_out], dn_rw_mode)?);
                 let pc = PcIdMisc { n_rows: e as u32, n_blocks: nb, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: dn_rw_mode };
                 ops.push(PrefillOp::MoeGemm { pi: p_dn, push: bytemuck::bytes_of(&pc).to_vec(), gx: (e as u32).div_ceil(64), bar: true });
             } else {
@@ -2933,14 +3235,35 @@ impl InklingGpu {
         if prompt.is_empty() {
             return Ok(Vec::new());
         }
+        let prefix = self.restore_prefix_or_reset(gpu, None, prompt)?;
+        let suffix = &prompt[prefix..];
         let mut rng = Rng::new(sample.map(|(_, s)| s).unwrap_or(1));
         let mut next = 0u32;
         let mut last_slot = 0usize;
-        if prompt.len() >= 16 {
-            let (tok, _) = self.prefill(gpu, prompt, 0, true)?;
+        // A restored prefix forces the GEMM prefill path even for tiny suffixes:
+        // GEMV-stepped KV is not bit-identical to a cold prefill's GEMM-written KV.
+        // The snapshot is taken at the last chunk boundary < prompt.len(): chunk boundaries
+        // are deterministic positions and always <= the multi-turn common prefix (the prompt
+        // tail is not token-boundary stable, so a full-position snapshot never matches).
+        let p_len = prompt.len();
+        let mut pending_snap: Option<InklingPrefixEntry> = None;
+        if suffix.len() >= 16 || prefix > 0 {
+            let (tok, _) = self.prefill_with_hook(
+                gpu,
+                suffix,
+                prefix as u32,
+                true,
+                Some(|_taps: &Buf, cpos: u32, t: usize| -> Result<()> {
+                    let boundary = cpos as usize + t;
+                    if boundary < p_len {
+                        pending_snap = Some(self.snapshot_prefix(gpu, None, &prompt[..boundary])?);
+                    }
+                    Ok(())
+                }),
+            )?;
             next = tok.unwrap();
         } else {
-            let mut pos = 0usize;
+            let mut pos = prefix;
             if self.batch_m > 1 {
                 while pos + self.batch_m <= prompt.len() {
                     let (preds, _) = self.step_batch(gpu, &prompt[pos..pos + self.batch_m], pos as u32)?;
@@ -2956,6 +3279,11 @@ impl InklingGpu {
                 last_slot = 0;
                 pos += 1;
             }
+        }
+        // Insert the chunk-boundary snapshot (skipped on the GEMV step path, whose
+        // GEMV-written KV is not bit-identical to a cold prefill's GEMM-written KV).
+        if let Some(snap) = pending_snap {
+            self.prefix_cache.borrow_mut().insert(snap);
         }
         if let Some((sc, _)) = sample {
             if sc.temp > 0.0 {
@@ -2990,9 +3318,12 @@ impl InklingGpu {
         Ok(out)
     }
 
-    /// Lossless greedy speculative streaming generation with DSpark + chunked GEMM prefill.
-    /// Guarantees bit-identical output to greedy `generate_stream` including `max_new`,
-    /// `max_ctx`, and mid-block EOS/disconnect boundaries.
+    /// Lossless speculative streaming generation with DSpark + chunked GEMM prefill.
+    /// With `sample = None` or `temp <= 0`: bit-identical output to greedy `generate_stream`.
+    /// With `temp > 0`: exact Leviathan/Chen rejection sampling (`accept_or_resample_f32`) over the
+    /// softcapped verify logits — the marginal distribution is algebraically identical to
+    /// `generate_stream` with the same `SampleCfg`. `max_new`, `max_ctx`, and mid-block
+    /// EOS/disconnect boundaries are honored the same way.
     pub fn generate_stream_spec(
         &self,
         gpu: &Gpu,
@@ -3000,27 +3331,42 @@ impl InklingGpu {
         draft: &mut DsparkGpu,
         prompt: &[u32],
         max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, SpecStats)> {
         let mut stats = SpecStats::default();
         if prompt.is_empty() || max_new == 0 {
             return Ok((Vec::new(), stats));
         }
+        let sample_cfg = sample.map(|(sc, _)| sc).filter(|sc| sc.temp > 0.0);
+        let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let n_draft = draft.n_draft;
         let verify_m = n_draft + 1;
 
-        // 1. Prefill + inject target taps into DSpark KV/f_rnn
-        let mut pos = 0usize;
+        // 1. Restore the longest cached prefix (target + draft), then prefill the suffix
+        //    + inject target taps into DSpark KV/f_rnn. A restored prefix forces the GEMM
+        //    prefill path even for tiny suffixes (GEMV-stepped KV is not bit-identical).
+        let prefix = self.restore_prefix_or_reset(gpu, Some(&mut *draft), prompt)?;
+        let suffix = &prompt[prefix..];
+        let mut pos = prefix;
         let mut anchor = 0u32;
-        if prompt.len() >= 16 {
+        let mut last_slot = 0usize;
+        // Snapshot at the last chunk boundary < prompt.len() (see generate_stream).
+        let p_len = prompt.len();
+        let mut pending_snap: Option<InklingPrefixEntry> = None;
+        if suffix.len() >= 16 || prefix > 0 {
             let mut inj_secs = 0.0f64;
             let (tok, pre_secs) = self.prefill_with_hook(
                 gpu,
-                prompt,
-                0,
+                suffix,
+                prefix as u32,
                 true,
                 Some(|taps_buf: &Buf, cpos: u32, n_tok: usize| -> Result<()> {
                     inj_secs += draft.inject_from_taps(gpu, taps_buf, cpos, n_tok)?;
+                    let boundary = cpos as usize + n_tok;
+                    if boundary < p_len {
+                        pending_snap = Some(self.snapshot_prefix(gpu, Some(&*draft), &prompt[..boundary])?);
+                    }
                     Ok(())
                 }),
             )?;
@@ -3036,6 +3382,7 @@ impl InklingGpu {
                     stats.prefill_secs += s;
                     stats.inject_secs += draft.inject(gpu, pos as u32, self.batch_m)?;
                     anchor = preds[self.batch_m - 1];
+                    last_slot = self.batch_m - 1;
                     pos += self.batch_m;
                 }
             }
@@ -3044,8 +3391,19 @@ impl InklingGpu {
                 stats.prefill_secs += s;
                 stats.inject_secs += draft.inject(gpu, pos as u32, 1)?;
                 anchor = tok;
+                last_slot = 0;
                 pos += 1;
             }
+        }
+        // Insert the chunk-boundary snapshot (skipped on the GEMV step path).
+        if let Some(snap) = pending_snap {
+            self.prefix_cache.borrow_mut().insert(snap);
+        }
+        // Sampled path: re-draw the anchor from the target distribution (the prefill only
+        // produced the greedy argmax). The verify loop then starts from the sampled anchor.
+        if let Some(sc) = sample_cfg {
+            let logits = self.read_softcapped_logits_slot(gpu, last_slot)?;
+            anchor = sample_logits(&logits, sc, rng.as_mut().unwrap());
         }
 
         // 2. Emit anchor token (first generated token from prompt's last position)
@@ -3057,6 +3415,7 @@ impl InklingGpu {
 
         // 2b. Rolling 4-gram suffix index over [prompt..., out...] for zero-cost 32..63-token WMMA lookup bursts!
         let pld_enabled = self.cmd_commit_conv.len() >= 64
+            && sample_cfg.is_none()
             && std::env::var("LUNATIC_PLD")
                 .ok()
                 .map(|v| v != "0" && v.to_lowercase() != "false")
@@ -3207,6 +3566,12 @@ impl InklingGpu {
                 let (tok, s) = self.step(gpu, g, anchor, pos as u32)?;
                 stats.verify_secs += s;
                 stats.inject_secs += draft.inject(gpu, pos as u32, 1)?;
+                let tok = if let Some(sc) = sample_cfg {
+                    let logits = self.read_softcapped_logits(gpu)?;
+                    sample_logits(&logits, sc, rng.as_mut().unwrap())
+                } else {
+                    tok
+                };
                 out.push(tok);
                 if pld_enabled {
                     seq.push(tok);
@@ -3233,6 +3598,12 @@ impl InklingGpu {
                 let (tok, s) = self.step(gpu, g, anchor, pos as u32)?;
                 stats.verify_secs += s;
                 stats.inject_secs += draft.inject(gpu, pos as u32, 1)?;
+                let tok = if let Some(sc) = sample_cfg {
+                    let logits = self.read_softcapped_logits(gpu)?;
+                    sample_logits(&logits, sc, rng.as_mut().unwrap())
+                } else {
+                    tok
+                };
                 out.push(tok);
                 if pld_enabled {
                     seq.push(tok);
@@ -3252,12 +3623,53 @@ impl InklingGpu {
             stats.verify_secs += vs;
 
             let mut n_acc = 0usize;
-            for i in 0..k {
-                if preds[i] == drafts[i] {
-                    n_acc += 1;
-                } else {
-                    break;
+            let mut bonus_tok: u32;
+            if let Some(sc) = sample_cfg {
+                // Sampled path: exact Leviathan/Chen rejection sampling (`accept_or_resample_f32`)
+                // over the softcapped verify logits. The marginal distribution is algebraically
+                // identical to plain sampling with the same `SampleCfg`.
+                let mut all = vec![0.0f32; (k + 1) * self.cfg.vocab_padded];
+                gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut all))?;
+                let cap = self.cfg.final_logit_softcap;
+                let r = rng.as_mut().unwrap();
+                let mut bonus: Option<u32> = None;
+                for j in 0..k {
+                    let mut row: Vec<f32> = all[j * self.cfg.vocab_padded..j * self.cfg.vocab_padded + self.cfg.vocab_unpadded].to_vec();
+                    if cap > 0.0 {
+                        for v in &mut row {
+                            *v = cap * (*v / cap).tanh();
+                        }
+                    }
+                    let (ok, tok) = accept_or_resample_f32(&row, drafts[j], sc, r);
+                    if ok {
+                        n_acc += 1;
+                    } else {
+                        bonus = Some(tok);
+                        break;
+                    }
                 }
+                bonus_tok = match bonus {
+                    Some(t) => t,
+                    None => {
+                        let mut row: Vec<f32> = all[k * self.cfg.vocab_padded..k * self.cfg.vocab_padded + self.cfg.vocab_unpadded].to_vec();
+                        if cap > 0.0 {
+                            for v in &mut row {
+                                *v = cap * (*v / cap).tanh();
+                            }
+                        }
+                        sample_logits(&row, sc, r)
+                    }
+                };
+            } else {
+                // Greedy path: exact argmax comparison (bit-identical to the pre-sampled behavior).
+                for i in 0..k {
+                    if preds[i] == drafts[i] {
+                        n_acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+                bonus_tok = preds[n_acc];
             }
             if log_cal {
                 let mut cum = 1.0f32;
@@ -3290,7 +3702,7 @@ impl InklingGpu {
             if stopped || out.len() >= max_new {
                 break;
             }
-            let bonus = preds[n_acc];
+            let bonus = bonus_tok;
             out.push(bonus);
             if pld_enabled {
                 seq.push(bonus);

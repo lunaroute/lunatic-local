@@ -158,7 +158,7 @@ fn dspark_spec_boundary_and_eos_cases() {
         draft.reset(&gpu).unwrap();
         let mut streamed = Vec::new();
         let (out, _stats) = target
-            .generate_stream_spec(&gpu, &g_tgt, &mut draft, &fx.prompt_tokens, max_new, &mut |t| {
+            .generate_stream_spec(&gpu, &g_tgt, &mut draft, &fx.prompt_tokens, max_new, None, &mut |t| {
                 streamed.push(t);
                 true
             })
@@ -173,7 +173,7 @@ fn dspark_spec_boundary_and_eos_cases() {
     let stop_tok = fx.generated[2];
     let mut streamed = Vec::new();
     let (out, _stats) = target
-        .generate_stream_spec(&gpu, &g_tgt, &mut draft, &fx.prompt_tokens, 8, &mut |t| {
+        .generate_stream_spec(&gpu, &g_tgt, &mut draft, &fx.prompt_tokens, 8, None, &mut |t| {
             streamed.push(t);
             t != stop_tok
         })

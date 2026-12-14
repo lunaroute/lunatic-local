@@ -5,6 +5,7 @@ use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
 
 pub const FLINT_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_ops.spv"));
+pub const FLINT_OPS_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_ops_sc.spv"));
 pub const FLINT_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_attn.spv"));
 pub const FLINT_ATTN_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_attn_wmma.spv"));
 
@@ -35,9 +36,18 @@ pub fn pipe_flint_op(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
+    // `LUNATIC_FLINT_OPS_NATIVE` (default ON): native Metal port of `flint_ops.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_FLINT_OPS_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
+    let spv = if native { FLINT_OPS_SPV } else { FLINT_OPS_SC_SPV };
     if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
         gpu.new_pipe_sg(
-            FLINT_OPS_SPV,
+            spv,
             &[b0, b1, b2, b3, b4, b5, b6, b7],
             32,
             256,
@@ -46,7 +56,7 @@ pub fn pipe_flint_op(
         )
     } else {
         gpu.new_pipe(
-            FLINT_OPS_SPV,
+            spv,
             &[b0, b1, b2, b3, b4, b5, b6, b7],
             32,
             256,

@@ -1654,6 +1654,20 @@ impl CudaEngine {
         }
     }
 
+    /// Tokens restored from the GPU prefix cache by the most recent `chat_stream` call
+    /// (0 for Inkling, which resets instead of restoring).
+    pub fn last_prefix_hit(&self) -> usize {
+        match self {
+            Self::InklingTp1(_) | Self::InklingTp2(_) => 0,
+            Self::Qwen4Tp1 { runner, .. } => runner.last_prefix_hit,
+            Self::Qwen4Tp2(tp) => tp.rank0.last_prefix_hit,
+            Self::FlintTp1(r) => r.last_prefix_hit,
+            Self::FlintTp2(tp) => tp.rank0.last_prefix_hit,
+            Self::Qwen35Tp1 { runner, .. } => runner.last_prefix_hit,
+            Self::Qwen35Tp2(tp) => tp.rank0.last_prefix_hit,
+        }
+    }
+
     /// High-level chat entry point: resets Inkling (preserving pinned-host PrefixCache) or restores
     /// Qwen4/Flint/Qwen35's GPU PrefixSlot, then streams generation.
     pub fn chat_stream(

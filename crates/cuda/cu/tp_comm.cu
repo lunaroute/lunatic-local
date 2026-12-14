@@ -166,8 +166,8 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
     int gstride = (int)gridDim.x * (int)blockDim.x;
 
     // 1. Coalesced 16-byte (`8 x bf16`) posted PCIe writes into peer/host inbox.
-    // R3-C3: On single-CTA fast decode (`FAST_RELEASE`, `n_u4 <= 768`, no norm/residual), keep `local_in`
-    // in registers (`lv0, lv1, lv2`) across the acquire spin so Phase 4 never re-reads `local_in` from memory!
+    // R3-C3: On single-CTA fast decode (`FAST_RELEASE`, `n_u4 <= 1024`, no norm/residual), keep `local_in`
+    // in registers (`lv0..lv3`) across the acquire spin so Phase 4 never re-reads `local_in` from memory!
     int n_u4 = total >> 3;
     const uint4* src_u4 = (const uint4*)a.local_in;
     uint4* rem_u4 = (uint4*)rem_buf;
@@ -177,10 +177,11 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
         && (a.norm_w == nullptr)
         && (a.residual_in == nullptr)
         && ((total & 7) == 0)
-        && (n_u4 <= 768);
+        && (n_u4 <= 1024);
     uint4 lv0 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv1 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv2 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 lv3 = make_uint4(0u, 0u, 0u, 0u);
     if (use_reg_cache) {
         if (tid < n_u4) {
             lv0 = src_u4[tid];
@@ -193,6 +194,10 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
         if (tid + 512 < n_u4) {
             lv2 = src_u4[tid + 512];
             tp2_st_wt_u4(rem_u4 + tid + 512, lv2);
+        }
+        if (tid + 768 < n_u4) {
+            lv3 = src_u4[tid + 768];
+            tp2_st_wt_u4(rem_u4 + tid + 768, lv3);
         }
     } else {
         for (int i = gtid; i < n_u4; i += gstride) {
@@ -411,6 +416,7 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
         if (tid < n_u4) out_u4[tid] = add_bf16_u4(lv0, tp2_ld_cv_u4(peer_u4 + tid));
         if (tid + 256 < n_u4) out_u4[tid + 256] = add_bf16_u4(lv1, tp2_ld_cv_u4(peer_u4 + tid + 256));
         if (tid + 512 < n_u4) out_u4[tid + 512] = add_bf16_u4(lv2, tp2_ld_cv_u4(peer_u4 + tid + 512));
+        if (tid + 768 < n_u4) out_u4[tid + 768] = add_bf16_u4(lv3, tp2_ld_cv_u4(peer_u4 + tid + 768));
         return;
     }
     for (int i = gtid; i < n_u4; i += gstride) {
