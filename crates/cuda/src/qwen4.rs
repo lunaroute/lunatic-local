@@ -3693,6 +3693,13 @@ impl Qwen4Cuda {
                         self.kernels.launch("q4_gdn_state_step_256", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
                         self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                     }
+                } else if use_gdn_fast && m <= 8 && ds == 128 {
+                    ga.flags = 1; // pre-exponentiated `dec` in `gb`
+                    unsafe {
+                        self.kernels.launch("q4_gdn_prep_m4", &LaunchConfig::new([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_state_step_256", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    }
                 } else {
                     let use_chunk_tc = m >= 16 && ds == 128 && self.sm.has_imma_s8();
                     unsafe {

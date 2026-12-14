@@ -8,7 +8,7 @@
 //! - Single pre-recorded Metal 4 `RecordedCmd` for `propose_block8` + low-rank bilinear Markov path walk
 //!   (`0 MB` GPU wired codebook overhead; `< 15 us` CPU NEON decode of only the `1 + 16` candidate rows/step).
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
 use kernels::qwen4::*;
 use quant::{dequant_row, Canonical};
