@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B & Swift-Qwen4-35B-A3B on Intel Panther Lake (Arc B390 `Xe3`, 32 GB UMA)
 
-This recipe covers running **Qwen4-35B-A3B**, **Swift-Qwen4-35B-A3B** (`GSQ-RCO` / standalone Engram / Strata MTP), and **Qwen4 DFlash 2** (`qwen4exp`, 35B MoE + 20.5B Engram/N-Gram PLE + 2B MTP or block-8 DFlash 2) on **Intel Panther Lake / Arc B390 (`Xe3`)** unified-memory laptops via Vulkan (`Mesa 26.2.5 ANV`, `8×16×16` XMX Cooperative Matrix + explicit SIMD32 compute).
+This recipe covers running **Qwen4-35B-A3B**, **Swift-Qwen4-35B-A3B** (`GSQ-RCO` / standalone Engram / Strata MTP), and **Qwen4 DFlash 2** (`qwen4exp`, 35B MoE + 20.5B Engram/N-Gram PLE + 2B MTP or block-8 DFlash 2) on **Intel Panther Lake / Arc B390 (`Xe3`)** unified-memory laptops via Vulkan (`Mesa 26.2.5 ANV`, `8×16×16` XMX Cooperative Matrix + explicit SIMD32 compute). See [`docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md`](../../docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md) for full architecture and kernel fix notes.
 
 ---
 

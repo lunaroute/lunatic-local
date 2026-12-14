@@ -5,7 +5,7 @@ Unified Vulkan + Intel Xe2/Xe3 `8×16×16` XMX Cooperative Matrix support for **
 (`27B` dense `qwen35`; `35B-A3B` MoE `qwen35moe`), and **Qwen 3.8-27B** (`qwen35`) — serving
 text, `qwen3vl` vision (`mmproj-F16.gguf`), `/v1/decisions`, and `/v1/systemone` (including `box`
 bounding-box grounding) from one binary with automatic `.qsc` sidecar relayout and 128K `Q8_0` KV
-context on 32 GB laptops.
+context on 32 GB laptops. See [`docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md`](../../docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md) for full Intel Panther Lake architecture and fix notes.
 
 ## Verified Live Intel Arc B390 Benchmarks
 

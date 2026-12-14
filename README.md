@@ -14,7 +14,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 | **NVIDIA Ampere Workstation** (1× or 2× RTX A6000 PCIe / NVLink 3.0 `TP=1\|2`, `sm_86`, 48/96 GB GDDR6) | CUDA (`154.8 TFLOPS` `W8A16` + bit-exact `NVFP4→BF16` HMMA MoE + `IQ4_XS` header-cached 2-stage `IMMA.16832` + NVLink 3.0 / `PeerDmaFp8` + PCIe DMA overlap + auto 48 GB VRAM PLE/embed) | **Supported** (tuned & benchmarked) |
 | **NVIDIA Ampere Consumer** (1× or 2× RTX 3090 PCIe `TP=1\|2`, `sm_86`, 24/48 GB GDDR6X) | CUDA (native `IMMA.16816` `2*E2M1` + zero-NCCL PCIe `TP=2` CUDA Graphs) | **Supported** (tuned & benchmarked) |
 | **AMD RDNA 3.5 APUs** (Radeon 890M `gfx1150` / Strix Halo `gfx1151`, UMA) | Vulkan compute (`RADV`, INT8/FP16 WMMA + ACE) | **Supported** (tuned & benchmarked) |
-| **Intel Panther Lake** (Arc B390 / Xe3 iGPU, UMA) | Vulkan compute | **Supported** (tuned & benchmarked) |
+| **Intel Panther Lake** (Arc B390 / Xe3 iGPU, UMA) | Vulkan compute (`ANV`, `8×16×16` XMX CoopMat + explicit SIMD32 + FP16 GDN + `ReplaySSM` + `Q6KP`) | **Supported** (tuned & benchmarked) |
 | **AMD discrete GPUs** (RDNA 3 / RDNA 4) | Vulkan compute (`RADV`) | **Supported** (Wave32 WMMA + Wave64 GEMV) |
 | **Apple Silicon (M1, M2, M3, M4 & M5+)** | Native **Metal 4** on macOS 26+ / **Metal 3 + `MTLResidencySet`** on macOS 15 (`simdgroup_matrix` across `Apple7..Apple10` + opt-in M5 `LUNATIC_ENABLE_NAX=1`) | **Supported** (tuned & benchmarked on 10-core Apple M4; full 23-format `.qsc` coverage) |
 
@@ -188,7 +188,7 @@ cargo build --release --no-default-features --features cuda --bins
 ./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --port 8080 --ctx 32768
 
-# Qwen4-35B-A3B @ 128K context on 32 GB UMA (auto-enables Q8_0 KV -> fits in 21.14 GiB GPU!)
+# Qwen4-35B-A3B @ 128K context on 32 GB UMA (auto-enables Q8_0 KV + FP16 GDN + ReplaySSM -> fits in 20.90 GiB GPU!)
 ./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --port 8080 --ctx 131072
 
@@ -544,9 +544,13 @@ Native Wave32 `16×16×16` FP16 WMMA kernels (`flint_attn_wmma`, `qwen4_mm_wmma`
 
 ## Benchmarks (Intel Panther Lake — Arc B390 iGPU)
 
-Measured on Core Ultra X7 358H / Arc B390 iGPU (30 GiB unified RAM, ~15.4 GiB GTT addressable,
-102 GB/s measured streaming ceiling, Mesa 26.2.5, kernel 7.2.15) against clean upstream
-`llama.cpp` Vulkan baselines (`-ngl 99 -fa 1`).
+Measured on Core Ultra X7 358H / Arc B390 iGPU (30 GiB unified RAM, `ttm.pages_limit=5997757` ->
+23.16 GiB Vulkan heap, 102 GB/s measured streaming ceiling, Mesa 26.2.5 ANV Vulkan 1.4, kernel
+7.2.15) against clean upstream `llama.cpp` Vulkan baselines (`-ngl 99 -fa 1`). Full architecture
+notes, Intel Xe3 fixes & multi-context-length sweeps (`512 → 125K`) in
+[`docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md`](docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md)
+and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md),
+[Qwen 3.5 / 3.6 + Vision](recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
 
 ### Qwen4-35B-A3B (`UD-IQ4_XS`, 35B MoE + 20.5B SSD PLE + 2B MTP, `qwen4exp`, 2.65 GB active/tok)
 
