@@ -1946,11 +1946,8 @@ LF_KERNEL(ink2_ctrl_apply_gates_rmsnorm, Ink2CtrlBatchArgs) {
 // - Overlaps `dest_sources[0 .. m - 2]` BEFORE `lf_pdl_wait()` (`up to 90%` of work hidden behind prior MoE/Wo!).
 // - When `a.num_bank_sources == 0`, skips bank `AttnRes` completely (using pass-precomputed `ink2_loop_bank_msgs_pass`!);
 //   and when `a._pad == 1`, packs `dest_norms` at stride `h` instead of `2 * h`!
-#if LF_ARCH >= 900
+// sm_86 can host 2 CTAs/SM here too (288 thr x2 = 576 thr/SM, <=113 regs/thread cap; smem ~24.2 KiB x2 < 100 KiB).
 #define INK2_DUAL2304_LB __launch_bounds__(288, 2)
-#else
-#define INK2_DUAL2304_LB __launch_bounds__(288, 1)
-#endif
 extern "C" __global__ INK2_DUAL2304_LB void ink2_attn_res_dual_2304(const __grid_constant__ Ink2AttnResDualNormCatArgs a) {
     const int tok = (int)blockIdx.x;
     if (tok >= a.tokens ||

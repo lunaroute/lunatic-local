@@ -164,12 +164,25 @@ LF_DEV void qsc_accum_b32_spec(
         w1 = qsc_iq4nl_4((raw.y >> 4) & 0x0F0F0F0Fu);
         w2 = qsc_iq4nl_4((raw.z >> 4) & 0x0F0F0F0Fu);
         w3 = qsc_iq4nl_4((raw.w >> 4) & 0x0F0F0F0Fu);
-        for (int p = 0; p < n_m; ++p) {
-            int rid = x_row_id(p);
-            const int32_t* xm = xq4_base + (int64_t)rid * k4 + s0 * 4;
-            int idot = __dp4a((int)w0, xm[4], __dp4a((int)w1, xm[5], __dp4a((int)w2, xm[6], __dp4a((int)w3, xm[7], id_lo[p]))));
-            float dx = xds_base[(int64_t)rid * k16 + s0].x;
-            acc[p] = fmaf(dl * dx, (float)idot, acc[p]);
+        if constexpr (MAX_M <= 4) {
+#pragma unroll
+            for (int p = 0; p < MAX_M; ++p) {
+                if (p < n_m) {
+                    int rid = x_row_id(p);
+                    int4 xhi = __ldg((const int4*)(xq4_base + (int64_t)rid * k4 + s0 * 4 + 4));
+                    int idot = __dp4a((int)w0, xhi.x, __dp4a((int)w1, xhi.y, __dp4a((int)w2, xhi.z, __dp4a((int)w3, xhi.w, id_lo[p]))));
+                    float dx = __ldg(xds_base + (int64_t)rid * k16 + s0).x;
+                    acc[p] = fmaf(dl * dx, (float)idot, acc[p]);
+                }
+            }
+        } else {
+            for (int p = 0; p < n_m; ++p) {
+                int rid = x_row_id(p);
+                int4 xhi = __ldg((const int4*)(xq4_base + (int64_t)rid * k4 + s0 * 4 + 4));
+                int idot = __dp4a((int)w0, xhi.x, __dp4a((int)w1, xhi.y, __dp4a((int)w2, xhi.z, __dp4a((int)w3, xhi.w, id_lo[p]))));
+                float dx = __ldg(xds_base + (int64_t)rid * k16 + s0).x;
+                acc[p] = fmaf(dl * dx, (float)idot, acc[p]);
+            }
         }
     } else if constexpr (FMT == QSC_FMT_Q8) {
         float dl = qsc_f16_ua(rp + (int64_t)b32 * 2) * tsc;
@@ -3939,6 +3952,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_q4kp_rescore(const __gr
     }
 }
 
+// ============================================================================
 // Stage 1: Screen ALL `n` vocab rows reading ONLY `hi4` + `params` (`69.5%` bytes, 2 rows/warp ILP for M=1!).
 // `grid = [ceil(n / 8), 1, 1], block = [128, 1, 1]` (M=1).
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_q6kp_screen_m1(const __grid_constant__ QscScreenArgs a) {
