@@ -827,13 +827,9 @@ impl FlintCuda {
         d_kv_glob.zero()?;
 
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) {
-            4usize
-        } else if total_vram > 0 && total_vram < 20 * (1usize << 30) && ctx_aligned > 8_192 {
-            1usize
-        } else {
-            2usize
-        };
+        // `FlintPrefixSlot` only copies the 513-token SWA window (~10 MiB/slot), so keep 2 slots
+        // on 16 GiB GPUs for full Turn-2 prefix-cache hit rate.
+        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(FlintPrefixSlot {

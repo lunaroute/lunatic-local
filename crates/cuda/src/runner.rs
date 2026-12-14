@@ -42,16 +42,16 @@ pub(crate) fn env_flag(name: &str) -> bool {
 
 pub const AUTO_FP8_KV_CTX_THRESHOLD: usize = 196_608;
 
-/// Enable side-stream 8-CTA L2 prefetch on large-L2 / high-SM Blackwell GPUs (e.g. 170-SM / 96 MiB RTX 5090),
-/// avoiding SM starvation & L2 thrash on 36-SM / 32 MiB RTX 5060 Ti unless forced via `INK_L2_PREFETCH=1`.
-pub fn should_enable_l2_prefetch(sm: Sm, sm_count: u32, l2_bytes: usize, force_on: bool, force_off: bool) -> bool {
+/// Enable side-stream L2 prefetch on Blackwell GPUs with `>= 32 MiB` L2 (proven `+4.3%` on 2x RTX 5060 Ti
+/// 32 MiB L2 Inkling speculative decode and `+2.4%` plain decode) unless disabled via `INK_NO_L2_PREFETCH=1`.
+pub fn should_enable_l2_prefetch(sm: Sm, _sm_count: u32, l2_bytes: usize, force_on: bool, force_off: bool) -> bool {
     if force_off || !sm.has_clusters() {
         return false;
     }
     if force_on {
         return true;
     }
-    l2_bytes > (32 << 20) && sm_count >= 64
+    l2_bytes >= (32 << 20)
 }
 
 /// Auto-enable FP8/INT8 KV cache on `< 20 GiB` single-card GPUs (e.g. 1× RTX 5060 Ti 16GB)

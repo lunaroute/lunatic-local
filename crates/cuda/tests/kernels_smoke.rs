@@ -1329,10 +1329,12 @@ fn rtx5060ti_16gib_and_36sm_policies() {
     assert!(cuda::qwen35::default_qwen35_gdn_fp16(16 * GIB, 2 * GIB, 1));
     assert!(!cuda::qwen35::default_qwen35_gdn_fp16(24 * GIB, 6 * GIB, 1));
 
-    // 5. Inkling L2 prefetch disabled on 36-SM / 32 MiB L2 RTX 5060 Ti, enabled on 170-SM / 96 MiB 5090
-    assert!(!cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 32 << 20, false, false));
+    // 5. Inkling L2 prefetch enabled on Blackwell GPUs with >= 32 MiB L2 (live A/B: +4.3% decode on 5060 Ti),
+    // disabled on < 32 MiB L2 or non-cluster GPUs unless forced
+    assert!(cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 32 << 20, false, false));
+    assert!(!cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 16 << 20, false, false));
+    assert!(!cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 32 << 20, false, true));
     assert!(cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 170, 96 << 20, false, false));
-    assert!(cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 32 << 20, true, false));
     assert!(cuda::runner::should_auto_fp8_kv(16 * GIB, 1, 32_768));
     assert!(!cuda::runner::should_auto_fp8_kv(32 * GIB, 1, 32_768));
 }

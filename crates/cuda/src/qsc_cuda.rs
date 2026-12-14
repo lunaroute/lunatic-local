@@ -1815,6 +1815,13 @@ impl QscMoeExperts {
                     Canonical::Iq4Nl if use_w13_16_spec => "qsc_moe_w13_iq4nl_o1_16_lpt",
                     Canonical::Iq1S if use_w13_16_spec => "qsc_moe_w13_iq1s_o1_16_lpt",
                     Canonical::Iq1M if use_w13_16_spec => "qsc_moe_w13_iq1m_o1_16_lpt",
+                    Canonical::Iq3S => "qsc_moe_w13_iq3s_dp4a",
+                    Canonical::Iq3Xxs => "qsc_moe_w13_iq3xxs_dp4a",
+                    Canonical::Iq2Xxs => "qsc_moe_w13_iq2xxs_dp4a",
+                    Canonical::Iq2S => "qsc_moe_w13_iq2s_dp4a",
+                    Canonical::Iq2Xs => "qsc_moe_w13_iq2xs_dp4a",
+                    Canonical::Iq1S => "qsc_moe_w13_iq1s_dp4a",
+                    Canonical::Iq1M => "qsc_moe_w13_iq1m_dp4a",
                     Canonical::Iq4Nl => "qsc_moe_w13_iq4nl_dp4a",
                     Canonical::Q4K => "qsc_moe_w13_q4k_dp4a",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_dp4a",
@@ -1843,6 +1850,13 @@ impl QscMoeExperts {
                 Canonical::Q5K if use_w2_8l_lpt => "qsc_moe_w2_q5k_o1_8l_lpt",
                 Canonical::Iq1S if use_w2_8l_lpt => "qsc_moe_w2_iq1s_o1_8l_lpt",
                 Canonical::Iq1M if use_w2_8l_lpt => "qsc_moe_w2_iq1m_o1_8l_lpt",
+                Canonical::Iq3S => "qsc_moe_w2_iq3s_dp4a",
+                Canonical::Iq3Xxs => "qsc_moe_w2_iq3xxs_dp4a",
+                Canonical::Iq2Xxs => "qsc_moe_w2_iq2xxs_dp4a",
+                Canonical::Iq2S => "qsc_moe_w2_iq2s_dp4a",
+                Canonical::Iq2Xs => "qsc_moe_w2_iq2xs_dp4a",
+                Canonical::Iq1S => "qsc_moe_w2_iq1s_dp4a",
+                Canonical::Iq1M => "qsc_moe_w2_iq1m_dp4a",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_dp4a",
                 Canonical::Q5K => "qsc_moe_w2_q5k_dp4a",
                 Canonical::Q8 => "qsc_moe_w2_q8_dp4a",
@@ -1861,9 +1875,14 @@ impl QscMoeExperts {
             let g2 = [grid_batches, (self.hidden as u32).div_ceil(64), 1];
             let use_hmma = x_bf16_ptr != 0 && kernels.sm.has_imma_s8();
             let has_imma32 = kernels.sm.has_imma_s8();
+            // Live RTX 5060 Ti A/B: grouped MoE NVFP4 is weight-BW bound when average tokens/expert < 64
+            // (e.g. 256-expert Flint chunk=1024 -> M_e=24: HMMA.BF16 beats dynamic-quant m16n8k64 by +38%).
+            // Enable native sm_120a m16n8k64 MoE only when compute-bound (M_e >= 64) or explicitly forced.
             let use_sm120_nvfp4 = x_bf16_ptr != 0
                 && kernels.sm.has_nvfp4_hw()
-                && !crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4");
+                && !crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4")
+                && (total_pairs >= self.n_experts.saturating_mul(64)
+                    || crate::runner::env_flag("LUNATIC_FORCE_SM120_NVFP4_MOE"));
             let k13 = if sep_w3 {
                 "qsc_moe_w13_act_imma"
             } else {

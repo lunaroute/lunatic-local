@@ -1966,6 +1966,8 @@ fn qsc_nvfp4_sm120_dense_and_moe_parity() -> Result<()> {
         let d_mid_ds = DeviceBuffer::alloc(&ctx, total_pairs * (inter / 16) * 8)?;
         let d_part = DeviceBuffer::alloc(&ctx, total_pairs * hidden * 4)?;
 
+        // Force the sm_120a MoE NVFP4 kernel even on small synthetic M so parity is verified on GPU.
+        unsafe { std::env::set_var("LUNATIC_FORCE_SM120_NVFP4_MOE", "1"); }
         for &act_kind in &[1i32, 0i32] {
             let (gcap, ucap) = if act_kind == 0 { (7.0f32, 7.0f32) } else { (0.0, 0.0) };
             exps.launch_prequant(
