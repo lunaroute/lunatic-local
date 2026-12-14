@@ -521,15 +521,16 @@ Measured on Core Ultra X7 358H / Arc B390 iGPU (30 GiB unified RAM, ~15.4 GiB GT
 ### Qwen4-35B-A3B (`UD-IQ4_XS`, 35B MoE + 20.5B SSD PLE + 2B MTP, `qwen4exp`, 2.65 GB active/tok)
 
 Measured on the same Core Ultra X7 358H / Arc B390 (`ttm.pages_limit=5997757` -> 23.16 GiB Vulkan heap,
-35W PL1 laptop) on `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` (`19.74 GiB` GPU @ `ctx=4096`, `21.14 GiB` @ `ctx=131072`
-with auto `Q8_0` KV, `11.52 GB` Engram streamed via parallel `POSIX_FADV_RANDOM` `pread` behind a 512 MiB host cache
-with active-only NVMe PS0 keepalive) against clean upstream `llama.cpp` `e339c7d` Vulkan
-(`-ngl 99 -fa 1 -lm mmap -lzm on -ot per_layer_token_embd=CPU`):
+35W PL1 laptop) on `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` (`19.56 GiB` GPU @ `ctx=8192`, `20.90 GiB` @ `ctx=131072`
+with auto `Q8_0` KV + FP16 GDN + `ReplaySSM` `batch_m=8`, `11.52 GB` Engram streamed via zero-copy `mmap`/parallel `pread`)
+against clean upstream `llama.cpp` `e339c7d` Vulkan (`-ngl 99 -fa 1 -lm mmap -lzm on -ot per_layer_token_embd=CPU`) — full
+context-length sweep (`0 → 125K` GPU profile, HTTP SSE, NIAH & BurstEdit) in
+[`recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md):
 
-| Engine / mode | `pp512` (t/s) | `pp2048` (t/s) | `16K / 32K / 64K / 125K` `pp` | `tg128` wall (t/s) | Notes |
+| Engine / mode | `pp512` (t/s) | `pp2048` (t/s) | `16K / 32K / 64K / 120K` `pp` | `tg128` wall (t/s) | Notes |
 |---|---:|---:|---:|---:|---|
-| **`lunatic-local` + MTP / DFlash 2 (`M=2..8` `ReplaySSM`, default)** | **982.6** *(995.8 GPU)* | **1,314.5** *(1,352.7–1,408.7 GPU)* | **1,191 *(1,277/2K)* / 1,205 / 1,103 / 1,034–1,094** | **47.51** *(serve: **40.50** prose / **67.76** BurstEdit; **109.87** `M=8` verify; **42.4–43.6 @ 125K**)* | **128K ctx (`ctx=131072`) fits in 21.14 GiB** on 32 GB laptop (`19.56 GiB` @ `ctx=8192` with FP16 GDN + single-slot `ReplaySSM`); explicit Intel Xe SIMD32 default + `8×16×16` XMX `64×16` narrow CoopMat tiles for **Qwen4 DFlash 2** block-8 & **Swift-Qwen4** (`GSQ`/`RCO`/`Engram`/MTP); planar `Q6KP` screened exact `lm_head` (**`2.90 ms`** vs `4.10 ms`, `0.00 GiB` extra VRAM); Split-K=8 dynamic-GQA XMX decode (**`0.82 ms`/10L @ 32K**, 20× faster) with `exp2` + `O`-rescale skip; 4-query union 2-way K-split Sparse XMX FA2 + zero-skip radix top-512; FP16 GDN (`1.03 ms`/30L); fused decode `HC_COMBINE_NORM_Q` & `ROUTER_TOP8+DEDUP`; GPU-resident multi-turn prefix cache (**`182–188 ms` TTFT @ 16K–125K**, 99.9–100% hit); draft-only `Q4_K` 98K LM head; O(N log N) sorted PLE miss dedup; NVMe PS0 keepalive |
-| **`lunatic-local` plain (`M=1`, `--no-draft`)** | **984.1** *(1,000.7 GPU)* | **1,328.4** *(1,365.7–1,408.7 GPU)* | **1,200+ / 1,205+ / 1,105+ / 1,095+** | **32.44 GPU** *(was 31.37 pre-SIMD32/FP16-GDN, **+3.4%**, **+9.8%** vs pre-Q6KP)* | **2.1× `pp2048`**, **3.8× `32K`**, **8.3× `128K`** vs stock `llama.cpp`; explicit SIMD32 + FP16 GDN (`1.03 ms`) + `Q6KP` screened exact `lm_head` (`4.10→2.90 ms`); `PF_CHUNK=2048`, `BM=128/BN=64` MoE CoopMat, fused `COMBINE_NORM`, in-reg GDN Q/K norm, compute-only barriers |
+| **`lunatic-local` + MTP / DFlash 2 (`M=2..8` `ReplaySSM`, default)** | **928.5–982.6** | **1,297.0** *(1,352.7 GPU)* | **1,299.7 / 1,285.3 / 1,268.9 / 1,239.4** *(125K NIAH PASS)* | **47.51** *(serve: **40.43** prose / **82.43** BurstEdit [`69.4` wall]; **109.87→87.81** `M=8` verify `0→125K`; **41.48 @ 125K**)* | **128K ctx (`ctx=131072`) fits in 20.90 GiB** on 32 GB laptop (`19.56 GiB` @ `ctx=8192` with FP16 GDN + single-slot `ReplaySSM`); explicit Intel Xe SIMD32 default + `8×16×16` XMX `64×16` narrow CoopMat tiles for **Qwen4 DFlash 2** block-8 & **Swift-Qwen4** (`GSQ`/`RCO`/`Engram`/MTP); planar `Q6KP` screened exact `lm_head` (**`2.90 ms`** vs `4.10 ms`, `0.00 GiB` extra VRAM); Split-K=8 dynamic-GQA XMX decode (**`0.82 ms`/10L @ 32K**, 20× faster) with `exp2` + `O`-rescale skip; 4-query union 2-way K-split Sparse XMX FA2 + zero-skip radix top-512; FP16 GDN (`1.03 ms`/30L); fused decode `HC_COMBINE_NORM_Q` & `ROUTER_TOP8+DEDUP`; GPU-resident multi-turn prefix cache (**`182–188 ms` TTFT @ 16K–125K**, 99.9–100% hit); draft-only `Q4_K` 98K LM head; O(N log N) sorted PLE miss dedup; NVMe PS0 keepalive |
+| **`lunatic-local` plain (`M=1`, `--no-draft`)** | **984.1** *(1,000.7 GPU)* | **1,328.4** *(1,365.7–1,408.7 GPU)* | **1,299+ / 1,285+ / 1,268+ / 1,239+** | **32.44 GPU** *(**30.24 / 30.59 / 29.39 / 28.98** @ `16K/32K/64K/125K`)* | **2.1× `pp2048`**, **4.1× `32K`**, **9.4× `120K`** vs stock `llama.cpp`; explicit SIMD32 + FP16 GDN (`1.03 ms`) + `Q6KP` screened exact `lm_head` (`4.10→2.90 ms`); `PF_CHUNK=2048`, `BM=128/BN=64` MoE CoopMat, fused `COMBINE_NORM`, in-reg GDN Q/K norm, compute-only barriers |
 | `llama.cpp` `e339c7d` Vulkan + MTP (`--spec-draft-n-max 1`) | 66.0 *(short chat)* | — | — | 30.18 | best stock `llama.cpp` MTP setting (`58/68` acc) |
 | `llama.cpp` `e339c7d` Vulkan plain (`llama-bench` / `llama-server`) | 706.28 | 652.11 | — / 316 / — / 132 | 21.67 / 22.04 | same 35W Arc B390 laptop, same `UD-IQ4_XS` file (`32K`/`128K` from 64 GB B390 `Strata#8448`) |
 
@@ -578,9 +579,9 @@ chunkwise GDN, dynamic-GQA Split-K XMX decode (`4:1`, `6:1`, `8:1`, `16:1`), `Q8
 
 | Model (`arch`) | `pp512` / `pp2048` (t/s) | `tg128` e2e (t/s) | Text `/v1/decisions` (3 Qs, 66% cached) | Vision Chat (`test-1.jpeg`) | Vision `/v1/decisions` (2 Qs) | Vision `/v1/systemone` (`noul`+`choice`+`box`) |
 |---|---:|---:|---:|---:|---:|---|
-| **Qwen3.6-35B-A3B** (`qwen35moe`, `UD-IQ4_XS`, `@ ctx=131072`) | **1,021.3 / 1,206.4** | **32.15** *(prose `Q6KP`; **41.3** code edit, **73.0** JSON tool burst)* | **687 ms** *(229 ms/q)* | **1.18 s** *(exact OCR)* | **1.20 s** (`0.998`, NYT) | **2.61 s** (`noul=0.989`, `moon_landing`, `box=[0.50..0.91]`) |
-| **Qwen3.5-35B-A3B-MTP** (`qwen35moe`, `UD-IQ4_XS`, `@ ctx=131072`) | **1,055.6 / 1,186.1** | **44.05** *(MTP M=2 + `Q6KP` + 65K `Q4_K` draft + KV-only sync, 128/128 exact; was 36.9–38.1)* | **697 ms** *(232 ms/q)* | **1.41 s** *(exact OCR)* | **1.17 s** (`0.998`, NYT) | **2.60 s** (`noul=0.996`, `moon_landing`, `box=[0.49..0.88]`) |
-| **Qwen3.5-4B** (`qwen35`, `Q4_K_M`, tied embd, `nextn=0`) | XMX | **33.48** *(`Q6KP`, **+5.9%** vs 31.63)* | **577 ms** *(192 ms/q)* | **1.54 s** *(exact OCR)* | **947 ms** (`0.997`, NYT) | **2.29 s** (`noul=0.974`, `moon_landing`, `box=[0.58..0.75]`) |
+| **Qwen3.6-35B-A3B** (`qwen35moe`, `UD-IQ4_XS`, `@ ctx=131072`) | **956.3 / 1,135.7** *(16K/32K/64K: **901 / 645 / 401**, 6/6 NIAH)* | **31.5–32.2** *(`gdn_f16`+`Q6KP`; **87.6** `"prediction"` BurstEdit; **26.8 / 23.2 / 18.5** @ `16K/32K/64K`)* | **687 ms** *(229 ms/q)* | **1.18 s** *(exact OCR)* | **1.20 s** (`0.998`, NYT) | **2.61 s** (`noul=0.989`, `moon_landing`, `box=[0.50..0.91]`) |
+| **Qwen3.5-35B-A3B-MTP** (`qwen35moe`, `UD-IQ4_XS`, `@ ctx=131072`) | **1,040.6 / 1,267.7** *(16K/32K/64K: **1,038 / 782 / 463**, 6/6 NIAH)* | **45.6–46.9** *(MTP M=2 + `gdn_f16` + SIMD32 + `Q6KP`; **100.7** `"prediction"` BurstEdit; **39.1 / 34.8 / 26.0** @ `16K/32K/64K`)* | **697 ms** *(232 ms/q)* | **1.41 s** *(exact OCR)* | **1.17 s** (`0.998`, NYT) | **2.60 s** (`noul=0.996`, `moon_landing`, `box=[0.49..0.88]`) |
+| **Qwen3.5-4B** (`qwen35`, `Q4_K_M`, tied embd, `nextn=0`) | XMX | **33.70** *(`Q6KP` + `gdn_f16`, **+6.5%** vs 31.63)* | **577 ms** *(192 ms/q)* | **1.54 s** *(exact OCR)* | **947 ms** (`0.997`, NYT) | **2.29 s** (`noul=0.974`, `moon_landing`, `box=[0.58..0.75]`) |
 | **Qwen3.6-27B** (`qwen35`, `IQ4_XS`, 64L dense, `nextn=0`) | XMX *(7.8× vs legacy)* | **5.7** *(plain M=1)* | **3.52 s** *(1.17 s/q)* | **5.57 s** *(exact OCR)* | **7.95 s** (`0.999`, NYT) | **16.43 s** (`noul=1.000`, `moon_landing`, `box=[0.53..0.96]`) |
 | **Qwen3.8-27B** (`qwen35`, `UD-IQ4_XS`, 64L dense) | XMX *(3.4× vs legacy)* | **6.89** *(11.2 MTP)* | **8.04 s** *(was 27.55 s)* | exact | **28.13 s** *(was 50.37 s)* | **34.46 s** *(was 62.55 s, `box=[0.465..0.952]`)* |
 
@@ -600,7 +601,7 @@ Verified on warmed clocks with interleaved `A1-B1-B2-A2` runs (`LUNATIC_NO_Q6KP=
 | **Qwen3.6-35B-A3B** `code_edit` (`256 tok`) | `30.30 t/s` | **`41.30 t/s`** | **1.36×** | 100% bit-identical |
 | **Qwen3.6-35B-A3B** `json_tool` (`256 tok`, Shadow SAM) | `30.15 t/s` | **`73.00 t/s`** | **2.42×** | 100% bit-identical |
 | **Flint v1.1** `code_edit` (`320 tok`, warmed `B2`) | `48.80 t/s` | **`75.40 t/s`** *(66.6 cold `B1`)* | **1.55×** | 100% bit-identical |
-| **Flint v1.1** `json_tool` (`320 tok`, Shadow SAM, `B2`) | `48.80 t/s` | **`107.90 t/s`** *(95.6 cold `B1`)* | **2.21×** | 100% bit-identical |
+| **Flint v1.1** `json_tool` (`320 tok`, Shadow SAM, `B2`) | `48.80 t/s` | **`107.90 t/s`** *(95.6 cold `B1`; **90.26** `"prediction"` BurstEdit)* | **2.21×** | 100% bit-identical |
 
 ### Decision Endpoints (`/v1/decisions` + `/v1/systemone`) Across All 5 Architectures (Arc B390)
 
