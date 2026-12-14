@@ -242,10 +242,13 @@ kernel void main0(
                     uint ql0 = codes[c_u32 + half128 * 16u + l8];
                     uint ql1 = codes[c_u32 + half128 * 16u + 8u + l8];
                     uint qhw = codes[c_u32 + 32u + half128 * 8u + l8];
-                    float4 w0 = float4(as_type<uchar4>((ql0 & 0x0F0F0F0Fu)        | ((qhw & 0x03030303u) << 4u)));
-                    float4 w1 = float4(as_type<uchar4>((ql1 & 0x0F0F0F0Fu)        | (((qhw >> 2u) & 0x03030303u) << 4u)));
-                    float4 w2 = float4(as_type<uchar4>(((ql0 >> 4u) & 0x0F0F0F0Fu)| (((qhw >> 4u) & 0x03030303u) << 4u)));
-                    float4 w3 = float4(as_type<uchar4>(((ql1 >> 4u) & 0x0F0F0F0Fu)| (((qhw >> 6u) & 0x03030303u) << 4u)));
+                    // Q6_K is y = d*sc*(q-32): fold the -32 into the weights once per block
+                    // (integer-exact; (w-32)*a == w*a - 32*a with both sides exactly
+                    // representable in float) and drop the per-m2 sum correction.
+                    float4 w0 = float4(as_type<uchar4>((ql0 & 0x0F0F0F0Fu)        | ((qhw & 0x03030303u) << 4u))) - 32.0f;
+                    float4 w1 = float4(as_type<uchar4>((ql1 & 0x0F0F0F0Fu)        | (((qhw >> 2u) & 0x03030303u) << 4u))) - 32.0f;
+                    float4 w2 = float4(as_type<uchar4>(((ql0 >> 4u) & 0x0F0F0F0Fu)| (((qhw >> 4u) & 0x03030303u) << 4u))) - 32.0f;
+                    float4 w3 = float4(as_type<uchar4>(((ql1 >> 4u) & 0x0F0F0F0Fu)| (((qhw >> 6u) & 0x03030303u) << 4u))) - 32.0f;
                     uint sb_base = half128 * 4u;
                     #pragma unroll
                     for (uint m2 = 0u; m2 < M; ++m2) {
@@ -255,10 +258,10 @@ kernel void main0(
                         float4 a1 = float4(half4(sh_af[a2_0 + SB_STRIDE + 0u],   sh_af[a2_0 + SB_STRIDE + 1u]));
                         float4 a2 = float4(half4(sh_af[a2_0 + 2u*SB_STRIDE + 0u],sh_af[a2_0 + 2u*SB_STRIDE + 1u]));
                         float4 a3 = float4(half4(sh_af[a2_0 + 3u*SB_STRIDE + 0u],sh_af[a2_0 + 3u*SB_STRIDE + 1u]));
-                        acc[m2] = fma(sh_sa[sc_idx + 0u] * ds0, ((w0.x*a0.x + w0.y*a0.y) + (w0.z*a0.z + w0.w*a0.w)) - 32.0f * ((a0.x+a0.y)+(a0.z+a0.w)), acc[m2]);
-                        acc[m2] = fma(sh_sa[sc_idx + 1u] * ds1, ((w1.x*a1.x + w1.y*a1.y) + (w1.z*a1.z + w1.w*a1.w)) - 32.0f * ((a1.x+a1.y)+(a1.z+a1.w)), acc[m2]);
-                        acc[m2] = fma(sh_sa[sc_idx + 2u] * ds2, ((w2.x*a2.x + w2.y*a2.y) + (w2.z*a2.z + w2.w*a2.w)) - 32.0f * ((a2.x+a2.y)+(a2.z+a2.w)), acc[m2]);
-                        acc[m2] = fma(sh_sa[sc_idx + 3u] * ds3, ((w3.x*a3.x + w3.y*a3.y) + (w3.z*a3.z + w3.w*a3.w)) - 32.0f * ((a3.x+a3.y)+(a3.z+a3.w)), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 0u] * ds0, (w0.x*a0.x + w0.y*a0.y) + (w0.z*a0.z + w0.w*a0.w), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 1u] * ds1, (w1.x*a1.x + w1.y*a1.y) + (w1.z*a1.z + w1.w*a1.w), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 2u] * ds2, (w2.x*a2.x + w2.y*a2.y) + (w2.z*a2.z + w2.w*a2.w), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 3u] * ds3, (w3.x*a3.x + w3.y*a3.y) + (w3.z*a3.z + w3.w*a3.w), acc[m2]);
                     }
                     #endif
                 }
