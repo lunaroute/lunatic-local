@@ -1264,11 +1264,13 @@ fn prefill_split_k_uses_dynamic_sm_count() {
 fn vram_aware_prefill_chunk_and_prefix_slot_defaults() {
     use cuda::runtime::{default_prefill_chunk, default_prefix_slots};
     const GIB: usize = 1 << 30;
-    // 24 GiB RTX 3090 and 32 GiB RTX 5090 keep 512 at TP=1, 1024 at TP=2
-    assert_eq!(default_prefill_chunk(1, 24 * GIB), 512);
-    assert_eq!(default_prefill_chunk(1, 32 * GIB), 512);
-    assert_eq!(default_prefill_chunk(2, 24 * GIB), 1024);
-    // 48 GiB RTX A6000 unlocks 2048 chunk (MoE prefill +38-41%; dense Qwen3.5 clamps at 1024)
+    // Sub-20 GiB GPUs (e.g. 16 GiB RTX 5060 Ti) keep 512 at TP=1, 1024 at TP=2
+    assert_eq!(default_prefill_chunk(1, 16 * GIB), 512);
+    assert_eq!(default_prefill_chunk(2, 16 * GIB), 1024);
+    // 20+ GiB GPUs (RTX 3090 / 5090 / A6000) unlock 2048 chunk (clamped by finish_open free_now >= 4 GiB)
+    assert_eq!(default_prefill_chunk(1, 24 * GIB), 2048);
+    assert_eq!(default_prefill_chunk(1, 32 * GIB), 2048);
+    assert_eq!(default_prefill_chunk(2, 24 * GIB), 2048);
     assert_eq!(default_prefill_chunk(1, 48 * GIB), 2048);
     assert_eq!(default_prefill_chunk(2, 48 * GIB), 2048);
 

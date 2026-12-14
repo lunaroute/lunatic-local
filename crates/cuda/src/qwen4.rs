@@ -2668,7 +2668,7 @@ impl Qwen4Cuda {
             let _ = mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?;
         }
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
-        let (free_now, _total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let (free_now, total_vram) = ctx.mem_info().unwrap_or((0, 0));
         // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload
         // (the safety criterion; card size is irrelevant — 24 GiB cards at 524K ctx keep ~9 GiB free).
         let max_ch = if free_now >= 4 * (1usize << 30) {
