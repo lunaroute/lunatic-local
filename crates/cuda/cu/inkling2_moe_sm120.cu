@@ -5242,7 +5242,7 @@ LF_DEV void ink2_inc_u32_release(uint32_t* ptr, int lane) {
     }
 }
 
-// Single-launch high-occupancy (`8 CTAs/SM = 32 warps/SM`, `9.2 KiB` smem, `STACK:0`) fused NVFP4 MoE MLP (`m <= 16`):
+// Single-launch high-occupancy (`6 CTAs/SM = 24 warps/SM`, `9.2 KiB` smem; sm_86 `REG:80 STACK:32` — pre-existing spill, LB(128,6) caps at 85 regs; do not raise to 8 without eliminating the spill) fused NVFP4 MoE MLP (`m <= 16`):
 // Monotonic 3-stage dynamic warp queue (`Stage A: w13` -> `Stage B: L2 quant_mid` -> `Stage C: w2` with pre-wait weight prime)
 // synchronized per expert via GPU `release`/`acquire` counters (zero full-grid spin barrier, bit-exact with 3-launch `m8`).
 extern "C" __global__ void __launch_bounds__(128, 6)

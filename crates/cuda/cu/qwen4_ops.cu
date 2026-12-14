@@ -3319,16 +3319,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_stage2(cons
 
 // O(N) 3-Pass FP16 Radix Top-K block selector (`K = top_blk = 512`), 100% deterministic & strictly ascending!
 // `grid = [1, M, 1], block = [256, 1, 1]`.
+// Perf: per-warp smem histograms (8x fewer atomic conflicts) + redundant-scan emit (2 barriers/chunk, was 5).
 LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
     __shared__ uint32_t sm_hist[256];
+    __shared__ uint32_t sm_hist_w[8][256];
     __shared__ uint32_t sm_piv_hi;
     __shared__ uint32_t sm_rem_hi;
     __shared__ uint32_t sm_piv_u16;
     __shared__ uint32_t sm_rem_eq;
-    __shared__ uint32_t sm_wcnt[8];
-    __shared__ uint32_t sm_woff[8];
-    __shared__ uint32_t sm_eq_cnt[8];
-    __shared__ uint32_t sm_eq_off[8];
+    __shared__ uint32_t sm_wcnt[2][8];
+    __shared__ uint32_t sm_eq_cnt[2][8];
 
     lf_pdl_wait();
     int m = (int)blockIdx.y;
@@ -3344,13 +3344,22 @@ LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
     int max_pool = a.ctx >> 2;
     const float* scores = a.idx_scores + (int64_t)m * max_pool;
 
-    sm_hist[tid] = 0u;
+    #pragma unroll
+    for (int i = tid; i < 8 * 256; i += 256) ((uint32_t*)sm_hist_w)[i] = 0u;
     __syncthreads();
+    #pragma unroll 4
     for (uint32_t b = (uint32_t)tid; b < n_pool; b += 256u) {
         uint16_t h16 = __half_as_ushort(__float2half(fmaxf(scores[b], 0.f))) & 0x7FFFu;
         if (h16 != 0u) {
-            atomicAdd(&sm_hist[h16 >> 7], 1u);
+            atomicAdd(&sm_hist_w[wid][h16 >> 7], 1u);
         }
+    }
+    __syncthreads();
+    if (tid < 256) {
+        uint32_t s = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) s += sm_hist_w[w][tid];
+        sm_hist[tid] = s;
     }
     __syncthreads();
     if (tid == 0) {
@@ -3370,13 +3379,22 @@ LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
     uint32_t piv_hi = sm_piv_hi;
     uint32_t rem_hi = sm_rem_hi;
 
-    if (tid < 128) sm_hist[tid] = 0u;
+    #pragma unroll
+    for (int i = tid; i < 8 * 128; i += 256) sm_hist_w[i >> 7][i & 127] = 0u;
     __syncthreads();
+    #pragma unroll 4
     for (uint32_t b = (uint32_t)tid; b < n_pool; b += 256u) {
         uint16_t h16 = __half_as_ushort(__float2half(fmaxf(scores[b], 0.f))) & 0x7FFFu;
         if (h16 != 0u && (uint32_t)(h16 >> 7) == piv_hi) {
-            atomicAdd(&sm_hist[h16 & 127u], 1u);
+            atomicAdd(&sm_hist_w[wid][h16 & 127u], 1u);
         }
+    }
+    __syncthreads();
+    if (tid < 128) {
+        uint32_t s = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) s += sm_hist_w[w][tid];
+        sm_hist[tid] = s;
     }
     __syncthreads();
     if (tid == 0) {
@@ -3396,55 +3414,48 @@ LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
     uint32_t* dst = a.idx_sel + (int64_t)m * top_k;
 
     // Single ascending pass: deterministic lowest-index tie-breaking + strictly sorted ascending output!
+    // Double-buffered warp counts + redundant per-thread prefix scan: 2 barriers per 256-element chunk (was 5).
     uint32_t wr = 0u;
     uint32_t eq_seen = 0u;
     uint32_t lane_mask = (1u << lane) - 1u;
-    for (uint32_t base = 0u; base < n_pool && wr < top_k; base += 256u) {
+    uint32_t chunk = 0u;
+    for (uint32_t base = 0u; base < n_pool && wr < top_k; base += 256u, ++chunk) {
         uint32_t b = base + (uint32_t)tid;
         bool in_b = (b < n_pool);
         uint32_t h16 = in_b ? (uint32_t)(__half_as_ushort(__float2half(fmaxf(scores[b], 0.f))) & 0x7FFFu) : 0u;
         bool is_gt = in_b && (h16 > piv);
         bool is_eq = in_b && (h16 == piv);
 
+        uint32_t buf = chunk & 1u;
         uint32_t eq_m = __ballot_sync(0xffffffffu, is_eq);
-        if (lane == 0) sm_eq_cnt[wid] = __popc(eq_m);
+        if (lane == 0) sm_eq_cnt[buf][wid] = __popc(eq_m);
         __syncthreads();
-        if (wid == 0) {
-            uint32_t c = (lane < 8) ? sm_eq_cnt[lane] : 0u;
-            uint32_t s = c;
-#pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
-                uint32_t prev = __shfl_up_sync(0xffffffffu, s, off);
-                if (lane >= off) s += prev;
-            }
-            if (lane < 8) sm_eq_off[lane] = s - c;
+        uint32_t eq_pre = 0u, eq_tot = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            uint32_t c = sm_eq_cnt[buf][w];
+            eq_tot += c;
+            eq_pre += (w < wid) ? c : 0u;
         }
-        __syncthreads();
-        uint32_t eq_rank = eq_seen + sm_eq_off[wid] + (uint32_t)__popc(eq_m & lane_mask);
-        uint32_t chunk_eq = sm_eq_off[7] + sm_eq_cnt[7];
+        uint32_t eq_rank = eq_seen + eq_pre + (uint32_t)__popc(eq_m & lane_mask);
         bool take = is_gt || (is_eq && eq_rank < rem_eq);
 
         uint32_t tk_m = __ballot_sync(0xffffffffu, take);
-        if (lane == 0) sm_wcnt[wid] = __popc(tk_m);
+        if (lane == 0) sm_wcnt[buf][wid] = __popc(tk_m);
         __syncthreads();
-        if (wid == 0) {
-            uint32_t c = (lane < 8) ? sm_wcnt[lane] : 0u;
-            uint32_t s = c;
-#pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
-                uint32_t prev = __shfl_up_sync(0xffffffffu, s, off);
-                if (lane >= off) s += prev;
-            }
-            if (lane < 8) sm_woff[lane] = s - c;
+        uint32_t tk_pre = 0u, tk_tot = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            uint32_t c = sm_wcnt[buf][w];
+            tk_tot += c;
+            tk_pre += (w < wid) ? c : 0u;
         }
-        __syncthreads();
         if (take) {
-            uint32_t out_idx = wr + sm_woff[wid] + (uint32_t)__popc(tk_m & lane_mask);
+            uint32_t out_idx = wr + tk_pre + (uint32_t)__popc(tk_m & lane_mask);
             if (out_idx < top_k) dst[out_idx] = b;
         }
-        wr += sm_woff[7] + sm_wcnt[7];
-        eq_seen += chunk_eq;
-        __syncthreads();
+        wr += tk_tot;
+        eq_seen += eq_tot;
     }
     lf_pdl_launch();
 }
