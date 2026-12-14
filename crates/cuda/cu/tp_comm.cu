@@ -286,7 +286,7 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
                 uint16_t p_bits = tp2_ld_cv_u16(((const uint16_t*)loc_buf) + row_off + c);
                 float pv = lf_bf(*(const bf16_t*)&p_bits);
                 float lv = lf_bf(a.local_in[row_off + c]);
-                float hv = h[c] + lv + pv;
+                float hv = h[c] + (lv + pv);
                 h[c] = hv;
                 sq = fmaf(hv, hv, sq);
             }
@@ -344,7 +344,7 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
                 float pv = lf_bf(*(const bf16_t*)&p_bits);
                 float lv = lf_bf(a.local_in[row_off + c]);
                 float rv = a.residual_in ? lf_bf(a.residual_in[row_off + c]) : 0.f;
-                bf16_t h_bf = lf_tobf(rv + lv + pv);
+                bf16_t h_bf = lf_tobf(rv + (lv + pv));
                 a.sum_out[row_off + c] = h_bf;
                 float hv = lf_bf(h_bf);
                 sq = fmaf(hv, hv, sq);
@@ -445,6 +445,16 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
 LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) { tp2_push_sum_bf16_impl<false>(a); }
 LF_KERNEL(tp2_push_sum_bf16_fast, Tp2AllReduceArgs) { tp2_push_sum_bf16_impl<true>(a); }
 
+// Warp-wide block-32 FP8 E4M3 quantize (`d = f16(amax / 448)`), shared by TX pack and RX local
+// round-trip so Rank 0 and Rank 1 compute bit-identical `res + (fp8(r0) + fp8(r1))` sums.
+LF_DEV uint8_t tp2_quant_e4m3_b32(float v, uint16_t& sc_u16, float& d) {
+    float amax = lf_warp_max(fabsf(v));
+    sc_u16 = __half_as_ushort(__float2half(amax * (1.f / 448.f)));
+    d = __half2float(__ushort_as_half(sc_u16));
+    float inv = (d > 0.f) ? (1.f / d) : 0.f;
+    return lf_e4m3_from_f32(v * inv);
+}
+
 // Block-scaled 32-element `FP8 E4M3` PCIe AllReduce (`1.0625 B/elem` vs `2.0 B/elem` BF16 = `1.88x` less PCIe traffic!).
 // Used for `M >= 8` verify & prefill chunks (`norm_w == 0 && (total % 32) == 0`), reusing the exact same ring slots:
 //   - `[0 .. total)` bytes: `E4M3` payload (`total / 16` `uint4`s, 100% coalesced `st.global.wt.v4` / `ld.global.cv.v4`)
@@ -475,11 +485,9 @@ LF_KERNEL(tp2_push_sum_fp8, Tp2AllReduceArgs) {
     // 1. Warp-quantize each 32-element BF16 block -> 32B E4M3 + 2B f16 scale via posted PCIe writes
     for (int b32 = gwid; b32 < n_b32; b32 += gwstride) {
         float v = lf_bf(a.local_in[(int64_t)b32 * 32 + lane]);
-        float amax = lf_warp_max(fabsf(v));
-        __half d_h = __float2half(amax * (1.f / 448.f));
-        float d = __half2float(d_h);
-        float inv = (d > 0.f) ? (1.f / d) : 0.f;
-        uint32_t q = (uint32_t)lf_e4m3_from_f32(v * inv);
+        uint16_t sc_u16;
+        float d;
+        uint32_t q = (uint32_t)tp2_quant_e4m3_b32(v, sc_u16, d);
         uint32_t q1 = __shfl_xor_sync(0xffffffffu, q, 1);
         uint32_t q2 = __shfl_xor_sync(0xffffffffu, q, 2);
         uint32_t q3 = __shfl_xor_sync(0xffffffffu, q1, 2);
@@ -492,7 +500,7 @@ LF_KERNEL(tp2_push_sum_fp8, Tp2AllReduceArgs) {
             tp2_st_wt_u4(((uint4*)rem_raw) + (int64_t)b32 * 2 + (lane >> 4), make_uint4(w0, w1, w2, w3));
         }
         if (lane == 0) {
-            *(volatile uint16_t*)(rem_sc + b32) = __half_as_ushort(d_h);
+            *(volatile uint16_t*)(rem_sc + b32) = sc_u16;
         }
     }
 
@@ -517,7 +525,7 @@ LF_KERNEL(tp2_push_sum_fp8, Tp2AllReduceArgs) {
     }
     __syncthreads();
 
-    // 3. Coherent `ld.global.cv` E4M3 dequant + sum (+ optional residual) -> `sum_out`
+    // 3. Coherent `ld.global.cv` E4M3 dequant + symmetric sum (+ optional residual) -> `sum_out`
     const uint4* peer_c4 = (const uint4*)loc_raw;
     for (int b32 = gwid; b32 < n_b32; b32 += gwstride) {
         uint16_t sc_u16 = (lane == 0) ? tp2_ld_cv_u16(loc_sc + b32) : 0u;
@@ -537,9 +545,12 @@ LF_KERNEL(tp2_push_sum_fp8, Tp2AllReduceArgs) {
         float peer_v = lf_e4m3_to_f32(code) * d;
 
         int64_t idx = (int64_t)b32 * 32 + lane;
-        float loc_v = lf_bf(a.local_in[idx]);
+        uint16_t loc_sc_u16;
+        float loc_d;
+        uint8_t loc_q = tp2_quant_e4m3_b32(lf_bf(a.local_in[idx]), loc_sc_u16, loc_d);
+        float loc_v = lf_e4m3_to_f32(loc_q) * loc_d;
         float res_v = a.residual_in ? lf_bf(a.residual_in[idx]) : 0.f;
-        a.sum_out[idx] = lf_tobf(res_v + loc_v + peer_v);
+        a.sum_out[idx] = lf_tobf(res_v + (loc_v + peer_v));
     }
 }
 
@@ -566,11 +577,9 @@ LF_KERNEL(tp2_dma_pack_fp8, Tp2AllReduceArgs) {
     for (int b32 = gwid; b32 < n_b32; b32 += gwstride) {
         int64_t idx = (int64_t)b32 * 32 + lane;
         float v = lf_bf(__ldg(a.local_in + idx));
-        float amax = lf_warp_max(fabsf(v));
-        uint16_t sc_u16 = __half_as_ushort(__float2half(amax * (1.f / 448.f)));
-        float d = __half2float(__ushort_as_half(sc_u16));
-        float inv = (d > 0.f) ? (1.f / d) : 0.f;
-        uint8_t q = lf_e4m3_from_f32(v * inv);
+        uint16_t sc_u16;
+        float d;
+        uint8_t q = tp2_quant_e4m3_b32(v, sc_u16, d);
         dst_raw[idx] = q;
         if (lane == 0) dst_sc[b32] = sc_u16;
     }
@@ -630,9 +639,12 @@ LF_KERNEL(tp2_dma_unpack_sum_fp8, Tp2AllReduceArgs) {
         float d = __half2float(__ushort_as_half(sc_u16));
         int64_t idx = (int64_t)b32 * 32 + lane;
         float peer_v = lf_e4m3_to_f32(__ldg(src_raw + idx)) * d;
-        float loc_v = lf_bf(__ldg(a.local_in + idx));
+        uint16_t loc_sc_u16;
+        float loc_d;
+        uint8_t loc_q = tp2_quant_e4m3_b32(lf_bf(__ldg(a.local_in + idx)), loc_sc_u16, loc_d);
+        float loc_v = lf_e4m3_to_f32(loc_q) * loc_d;
         float res_v = a.residual_in ? lf_bf(__ldg(a.residual_in + idx)) : 0.f;
-        a.sum_out[idx] = lf_tobf(res_v + loc_v + peer_v);
+        a.sum_out[idx] = lf_tobf(res_v + (loc_v + peer_v));
     }
 }
 
@@ -659,7 +671,7 @@ LF_KERNEL(tp2_dma_sum_bf16, Tp2AllReduceArgs) {
         bf16_t* op = (bf16_t*)&ov;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            op[j] = lf_tobf((a.residual_in ? lf_bf(rp[j]) : 0.f) + lf_bf(lp[j]) + lf_bf(pp[j]));
+            op[j] = lf_tobf((a.residual_in ? lf_bf(rp[j]) : 0.f) + (lf_bf(lp[j]) + lf_bf(pp[j])));
         }
         o8[i8] = ov;
     }

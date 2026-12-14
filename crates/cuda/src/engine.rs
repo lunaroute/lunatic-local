@@ -5,7 +5,7 @@
 use crate::flint::FlintCuda;
 use crate::qwen35::Qwen35Cuda;
 use crate::qwen4::{PleModePref, Qwen4Cuda, TpDraftSync};
-use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
+use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda, TpInklingDraftSync};
 use crate::runtime::{Context, Device, Sm};
 use crate::tp::{resolve_tp_devices, Tp2Comm, TpTransportMode};
 use anyhow::{bail, Context as _, Result};
@@ -65,6 +65,7 @@ enum Rank1Cmd {
         max_new: usize,
         sample: Option<(CudaSampleCfg, u64)>,
         gate: Arc<TpSinkGate>,
+        draft_sync: Arc<TpInklingDraftSync>,
     },
     ResetSeqSlot {
         slot: usize,
@@ -121,11 +122,11 @@ impl Tp2Inkling {
                         Rank1Cmd::EvalLogits { ids } => {
                             rank1.eval_logits(&ids).map(|_| Rank1Ack::Ok)
                         }
-                        Rank1Cmd::Generate { ids, max_new, sample, gate } => {
+                        Rank1Cmd::Generate { ids, max_new, sample, gate, draft_sync } => {
                             let mut seq = 0u64;
                             let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
                             rank1
-                                .generate_stream(&ids, max_new, sc_ref, &mut |_t| {
+                                .generate_stream_synced(&ids, max_new, sc_ref, Some((&draft_sync, false)), &mut |_t| {
                                     seq += 1;
                                     gate.wait(seq)
                                 })
@@ -1704,20 +1705,35 @@ impl CudaEngine {
             Self::InklingTp1(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::InklingTp2(tp) => {
                 let gate = Arc::new(TpSinkGate::new());
+                let draft_sync = Arc::new(TpInklingDraftSync::new());
                 tp.cmd_tx.send(Rank1Cmd::Generate {
                     ids: ids.to_vec(),
                     max_new,
                     sample: sample.map(|(c, s)| (*c, s)),
                     gate: Arc::clone(&gate),
+                    draft_sync: Arc::clone(&draft_sync),
                 })?;
                 let mut seq = 0u64;
-                let r0 = tp.rank0.generate_stream(ids, max_new, sample, &mut |t| {
-                    let ok = sink(t);
-                    seq += 1;
-                    gate.publish(seq, ok);
-                    ok
-                });
+                let r0 = tp.rank0.generate_stream_synced(
+                    ids,
+                    max_new,
+                    sample,
+                    Some((&draft_sync, true)),
+                    &mut |t| {
+                        let ok = sink(t);
+                        seq += 1;
+                        gate.publish(seq, ok);
+                        ok
+                    },
+                );
+                if r0.is_err() {
+                    draft_sync.abort();
+                    gate.publish(u64::MAX >> 1, false);
+                }
                 let r1 = tp.wait_ok();
+                if std::env::var_os("LUNATIC_LOG_DRAFT_SYNC").is_some() && draft_sync.mismatches() > 0 {
+                    eprintln!("[TpInklingDraftSync] resolved {} rank0/rank1 draft mismatch(es)", draft_sync.mismatches());
+                }
                 r1?;
                 r0
             }

@@ -183,6 +183,10 @@ fn tp2_graphed_allreduce_and_vocab_argmax_match_cpu_reference() -> Result<()> {
     let mut po1_b = vec![0u8; pf_total * 2];
     d_po0.read(0, &mut po0_b)?;
     d_po1.read(0, &mut po1_b)?;
+    assert_eq!(
+        po0_b, po1_b,
+        "rank 0 and rank 1 DMA FP8 prefill AllReduce outputs must be bit-identical"
+    );
     let mut dot = 0.0f64;
     let mut n_got = 0.0f64;
     let mut n_ref = 0.0f64;
@@ -325,6 +329,10 @@ fn tp2_peer_dma_bulk_allreduce_matches_cpu_reference() -> Result<()> {
         let mut po1_b = vec![0u8; pf_total * 2];
         d_po0.read(0, &mut po0_b)?;
         d_po1.read(0, &mut po1_b)?;
+        assert_eq!(
+            po0_b, po1_b,
+            "rank 0 and rank 1 {bulk_mode:?} prefill AllReduce outputs must be bit-identical"
+        );
         let mut dot = 0.0f64;
         let mut n_got = 0.0f64;
         let mut n_ref = 0.0f64;
@@ -345,5 +353,90 @@ fn tp2_peer_dma_bulk_allreduce_matches_cpu_reference() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn tp2_fp8_allreduce_with_residual_is_bit_identical_across_ranks() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let count = Device::count()?;
+    let (dev0, dev1) = if count >= 2 { (Device::get(0)?, Device::get(1)?) } else { (Device::get(0)?, Device::get(0)?) };
+    let ctx0 = Context::primary(&dev0)?;
+    let ctx1 = Context::primary(&dev1)?;
+    let k0 = Kernels::load_auto(&ctx0, Sm::from_cc(dev0.compute_capability()?))?;
+    let k1 = Kernels::load_auto(&ctx1, Sm::from_cc(dev1.compute_capability()?))?;
+    let s0 = Stream::new(&ctx0, 0)?;
+    let s1 = Stream::new(&ctx1, 0)?;
+
+    let to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+        vals.iter().flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes()).collect()
+    };
+
+    // Cover both non-pipelined (31 * 2304 = 71,424 >= 65,536) and 4-slice pipelined (64 * 2304 = 147,456 >= 131,072).
+    let hidden = 2304usize;
+    let max_rows = 64usize;
+    let comm = Tp2Comm::open_auto(&ctx0, &ctx1, &k0, &k1, max_rows, hidden, 16)?;
+    for &rows in &[31usize, 64usize] {
+        let total = rows * hidden;
+        let x0: Vec<f32> = (0..total).map(|i| (((i * 17 + 3) % 53) as f32 - 26.0) * 0.04).collect();
+        let x1: Vec<f32> = (0..total).map(|i| (((i * 29 + 11) % 47) as f32 - 23.0) * 0.04).collect();
+        let res: Vec<f32> = (0..total).map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.03).collect();
+        let d_x0 = DeviceBuffer::alloc(&ctx0, total * 2)?;
+        let d_x1 = DeviceBuffer::alloc(&ctx1, total * 2)?;
+        let d_r0 = DeviceBuffer::alloc(&ctx0, total * 2)?;
+        let d_r1 = DeviceBuffer::alloc(&ctx1, total * 2)?;
+        let d_o0 = DeviceBuffer::alloc(&ctx0, total * 2)?;
+        let d_o1 = DeviceBuffer::alloc(&ctx1, total * 2)?;
+        d_x0.write(0, &to_bf16_bytes(&x0))?;
+        d_x1.write(0, &to_bf16_bytes(&x1))?;
+        d_r0.write(0, &to_bf16_bytes(&res))?;
+        d_r1.write(0, &to_bf16_bytes(&res))?;
+
+        std::thread::scope(|scope| -> Result<()> {
+            let h1 = scope.spawn(|| -> Result<()> {
+                comm.endpoints[1].launch_begin_step(&k1, &s1)?;
+                for si in 0..4 {
+                    comm.endpoints[1].launch_allreduce_bf16(&k1, &s1, si, d_x1.ptr(), d_r1.ptr(), 0, d_o1.ptr(), 0, 0, 0, rows, hidden, 1e-6)?;
+                }
+                s1.synchronize()
+            });
+            comm.endpoints[0].launch_begin_step(&k0, &s0)?;
+            for si in 0..4 {
+                comm.endpoints[0].launch_allreduce_bf16(&k0, &s0, si, d_x0.ptr(), d_r0.ptr(), 0, d_o0.ptr(), 0, 0, 0, rows, hidden, 1e-6)?;
+            }
+            s0.synchronize()?;
+            h1.join().unwrap()
+        })?;
+
+        let mut o0 = vec![0u8; total * 2];
+        let mut o1 = vec![0u8; total * 2];
+        d_o0.read(0, &mut o0)?;
+        d_o1.read(0, &mut o1)?;
+        assert_eq!(o0, o1, "rows={rows} residual AllReduce must be bit-identical across rank 0 and rank 1");
+    }
+    Ok(())
+}
+
+#[test]
+fn tp_inkling_draft_sync_roundtrip_and_abort() {
+    use cuda::runner::{TpInklingDraftSync, MAX_SPEC_WIDTH};
+    use std::sync::Arc;
+
+    let sync = Arc::new(TpInklingDraftSync::new());
+    let s1 = Arc::clone(&sync);
+    let h = std::thread::spawn(move || {
+        let mut buf = [0u32; MAX_SPEC_WIDTH];
+        let r1 = s1.wait_round(1, &mut buf).expect("round 1");
+        assert_eq!(r1, (2, 12, 4));
+        assert_eq!(&buf[..12], &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
+        let r2 = s1.wait_round(2, &mut buf).expect("round 2");
+        assert_eq!(r2, (0, 0, 0));
+        assert_eq!(s1.wait_round(3, &mut buf), None);
+    });
+    sync.publish_round(1, 2, 12, 4, &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
+    sync.publish_round(2, 0, 0, 0, &[]);
+    sync.abort();
+    h.join().unwrap();
 }
 
