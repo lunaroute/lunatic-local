@@ -107,7 +107,7 @@ impl CudaGraph {
     pub fn last_prefix_hit(&self) -> usize {
         match self {
             Self::Engine(r) => r.last_prefix_hit(),
-            Self::Qwen4Hf(_) => 0,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
         }
     }
     pub fn chat_stream(
