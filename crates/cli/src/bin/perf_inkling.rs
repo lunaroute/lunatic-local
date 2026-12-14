@@ -461,7 +461,10 @@ OPTIONS:
   --devices <d0[,d1]>             CUDA device ordinals
   --ppl <TEXT_FILE>               Evaluate perplexity over a text file
   --niah <TOKENS>                 Run long-context Needle-In-A-Haystack evaluation
-  --verify-parity                 Run greedy parity verification fixtures",
+  --verify-parity                 Run greedy parity verification fixtures
+  --temp <F>                      Sampling temperature (0 = greedy) [default: 0]
+  --seed <N>                      Sampling seed [default: 1]
+  --dump-tokens                   Print generated token ids (space-separated)",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -488,6 +491,14 @@ OPTIONS:
     let pp_len = flag_u32("--pp", 0) as usize;
     let niah_len = flag_u32("--niah", 0) as usize;
     let verify_parity = args.iter().any(|a| a == "--verify-parity");
+    let temp = flag_str("--temp").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let seed = flag_u32("--seed", 1) as u64;
+    let dump_tokens = args.iter().any(|a| a == "--dump-tokens");
+    let sample_cfg = if temp > 0.0 {
+        Some(model::sample::SampleCfg { temp, top_k: 40, top_p: 0.95, min_p: 0.0 })
+    } else {
+        None
+    };
     let tp_size = flag_u32("--tp", 1).max(1) as usize;
     let devices_spec = flag_str("--devices");
     let draft_opt = flag_str("--draft");
@@ -627,6 +638,7 @@ OPTIONS:
                     &mut dspark,
                     &full_ids,
                     64,
+                    None,
                     &mut |t| t != eos && t != 200_010,
                 )?;
                 let wall = t_niah.elapsed().as_secs_f64();
@@ -710,7 +722,7 @@ OPTIONS:
                     graph.reset_state(&gpu)?;
                     ds.reset(&gpu)?;
                     let mut spec_out = Vec::new();
-                    let (_, stats) = graph.generate_stream_spec(&gpu, &g, ds, &ids, 96, &mut |t| {
+                    let (_, stats) = graph.generate_stream_spec(&gpu, &g, ds, &ids, 96, None, &mut |t| {
                         if t == eos || t == 200_010 {
                             return false;
                         }
@@ -833,7 +845,7 @@ OPTIONS:
                 let mut dspark = DsparkGpu::new(&g_dft, &dcfg, &graph, &gpu, ctx, n_draft)?;
                 graph.reset_state(&gpu)?;
                 dspark.reset(&gpu)?;
-                let (spec_cont, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &ids, 32, &mut |_| true)?;
+                let (spec_cont, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &ids, 32, None, &mut |_| true)?;
                 let common = spec_cont.iter().zip(&plain_cont).take_while(|(a, b)| a == b).count();
                 println!(
                     "post-{n} DSpark continuation match: {} (common={common}/32, accept {}/{} = {:.1}%, prefill {:.1} tok/s)",
@@ -871,18 +883,23 @@ OPTIONS:
             let prompt = tok.encode(&prompt_str)?;
             graph.reset_state(&gpu)?;
             dspark.reset(&gpu)?;
-            let _ = graph.generate_stream_spec(&gpu, &g, &mut dspark, &prompt, 16, &mut |_| true)?;
+            let sample_arg = sample_cfg.as_ref().map(|sc| (sc, seed));
+            let _ = graph.generate_stream_spec(&gpu, &g, &mut dspark, &prompt, 16, sample_arg, &mut |_| true)?;
             graph.reset_state(&gpu)?;
             dspark.reset(&gpu)?;
             let t_wall = std::time::Instant::now();
-            let (out, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &prompt, n_iters as usize, &mut |_| true)?;
+            let (out, stats) = graph.generate_stream_spec(&gpu, &g, &mut dspark, &prompt, n_iters as usize, sample_arg, &mut |_| true)?;
             let wall = t_wall.elapsed().as_secs_f64();
             let decode_wall = (wall - stats.prefill_secs).max(1e-6);
             let n_gen = out.len();
             let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
             let mean_len = if stats.rounds > 0 { (stats.accepted + stats.rounds) as f64 / stats.rounds as f64 } else { 1.0 };
+            if dump_tokens {
+                println!("tokens: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
+            }
+            let mode = if sample_cfg.is_some() { format!("sampled temp={temp} seed={seed}") } else { "greedy".to_string() };
             println!(
-                "lunatic-local DSpark (n_draft={n_draft}, {n_gen} tok, prompt={} tok): decode = {:.2} tok/s ({:.2} ms/tok) | total = {:.2} tok/s",
+                "lunatic-local DSpark ({mode}, n_draft={n_draft}, {n_gen} tok, prompt={} tok): decode = {:.2} tok/s ({:.2} ms/tok) | total = {:.2} tok/s",
                 prompt.len(),
                 n_gen as f64 / decode_wall,
                 1000.0 * decode_wall / n_gen as f64,
@@ -928,6 +945,32 @@ OPTIONS:
             return Ok(());
         }
 
+        if let Some(ref sc) = sample_cfg {
+            // Sampled plain path: generate_stream handles temp > 0 (M=1, no speculation).
+            // Same chat prompt as the DSpark bench so the distributions are comparable.
+            let tok = Tokenizer::from_gguf(&g)?;
+            let prompt_str = serve::Engine::render_chat_inkling(
+                None,
+                &[(
+                    "user".to_string(),
+                    "Write a concise Python implementation of binary search and explain its time complexity step by step.".to_string(),
+                )],
+            );
+            let prompt = tok.encode(&prompt_str)?;
+            graph.reset_state(&gpu)?;
+            let t_wall = std::time::Instant::now();
+            let out = graph.generate_stream(&gpu, &g, &prompt, n_iters as usize, Some((sc, seed)), &mut |_| true)?;
+            let wall = t_wall.elapsed().as_secs_f64();
+            println!(
+                "lunatic-local decode (sampled temp={temp}, seed={seed}, {n_iters} tok): wall = {:.2} ms/tok ({:.2} tok/s)",
+                1000.0 * wall / out.len() as f64,
+                out.len() as f64 / wall,
+            );
+            if dump_tokens {
+                println!("tokens: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
+            }
+            return Ok(());
+        }
         let mut tok = 371u32;
         for pos in 0..16u32 {
             let (nt, _) = graph.step(&gpu, &g, tok, pos)?;

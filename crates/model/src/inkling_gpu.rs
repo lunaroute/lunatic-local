@@ -11,7 +11,7 @@
 
 use crate::dspark_gpu::DsparkGpu;
 use crate::inkling::InklingConfig;
-use crate::sample::{sample as sample_logits, Rng, SampleCfg};
+use crate::sample::{accept_or_resample_f32, sample as sample_logits, Rng, SampleCfg};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpecStats {
@@ -3318,9 +3318,12 @@ impl InklingGpu {
         Ok(out)
     }
 
-    /// Lossless greedy speculative streaming generation with DSpark + chunked GEMM prefill.
-    /// Guarantees bit-identical output to greedy `generate_stream` including `max_new`,
-    /// `max_ctx`, and mid-block EOS/disconnect boundaries.
+    /// Lossless speculative streaming generation with DSpark + chunked GEMM prefill.
+    /// With `sample = None` or `temp <= 0`: bit-identical output to greedy `generate_stream`.
+    /// With `temp > 0`: exact Leviathan/Chen rejection sampling (`accept_or_resample_f32`) over the
+    /// softcapped verify logits — the marginal distribution is algebraically identical to
+    /// `generate_stream` with the same `SampleCfg`. `max_new`, `max_ctx`, and mid-block
+    /// EOS/disconnect boundaries are honored the same way.
     pub fn generate_stream_spec(
         &self,
         gpu: &Gpu,
@@ -3328,12 +3331,15 @@ impl InklingGpu {
         draft: &mut DsparkGpu,
         prompt: &[u32],
         max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, SpecStats)> {
         let mut stats = SpecStats::default();
         if prompt.is_empty() || max_new == 0 {
             return Ok((Vec::new(), stats));
         }
+        let sample_cfg = sample.map(|(sc, _)| sc).filter(|sc| sc.temp > 0.0);
+        let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let n_draft = draft.n_draft;
         let verify_m = n_draft + 1;
 
@@ -3344,6 +3350,7 @@ impl InklingGpu {
         let suffix = &prompt[prefix..];
         let mut pos = prefix;
         let mut anchor = 0u32;
+        let mut last_slot = 0usize;
         // Snapshot at the last chunk boundary < prompt.len() (see generate_stream).
         let p_len = prompt.len();
         let mut pending_snap: Option<InklingPrefixEntry> = None;
@@ -3375,6 +3382,7 @@ impl InklingGpu {
                     stats.prefill_secs += s;
                     stats.inject_secs += draft.inject(gpu, pos as u32, self.batch_m)?;
                     anchor = preds[self.batch_m - 1];
+                    last_slot = self.batch_m - 1;
                     pos += self.batch_m;
                 }
             }
@@ -3383,12 +3391,19 @@ impl InklingGpu {
                 stats.prefill_secs += s;
                 stats.inject_secs += draft.inject(gpu, pos as u32, 1)?;
                 anchor = tok;
+                last_slot = 0;
                 pos += 1;
             }
         }
         // Insert the chunk-boundary snapshot (skipped on the GEMV step path).
         if let Some(snap) = pending_snap {
             self.prefix_cache.borrow_mut().insert(snap);
+        }
+        // Sampled path: re-draw the anchor from the target distribution (the prefill only
+        // produced the greedy argmax). The verify loop then starts from the sampled anchor.
+        if let Some(sc) = sample_cfg {
+            let logits = self.read_softcapped_logits_slot(gpu, last_slot)?;
+            anchor = sample_logits(&logits, sc, rng.as_mut().unwrap());
         }
 
         // 2. Emit anchor token (first generated token from prompt's last position)
@@ -3400,6 +3415,7 @@ impl InklingGpu {
 
         // 2b. Rolling 4-gram suffix index over [prompt..., out...] for zero-cost 32..63-token WMMA lookup bursts!
         let pld_enabled = self.cmd_commit_conv.len() >= 64
+            && sample_cfg.is_none()
             && std::env::var("LUNATIC_PLD")
                 .ok()
                 .map(|v| v != "0" && v.to_lowercase() != "false")
@@ -3550,6 +3566,12 @@ impl InklingGpu {
                 let (tok, s) = self.step(gpu, g, anchor, pos as u32)?;
                 stats.verify_secs += s;
                 stats.inject_secs += draft.inject(gpu, pos as u32, 1)?;
+                let tok = if let Some(sc) = sample_cfg {
+                    let logits = self.read_softcapped_logits(gpu)?;
+                    sample_logits(&logits, sc, rng.as_mut().unwrap())
+                } else {
+                    tok
+                };
                 out.push(tok);
                 if pld_enabled {
                     seq.push(tok);
@@ -3576,6 +3598,12 @@ impl InklingGpu {
                 let (tok, s) = self.step(gpu, g, anchor, pos as u32)?;
                 stats.verify_secs += s;
                 stats.inject_secs += draft.inject(gpu, pos as u32, 1)?;
+                let tok = if let Some(sc) = sample_cfg {
+                    let logits = self.read_softcapped_logits(gpu)?;
+                    sample_logits(&logits, sc, rng.as_mut().unwrap())
+                } else {
+                    tok
+                };
                 out.push(tok);
                 if pld_enabled {
                     seq.push(tok);
@@ -3595,12 +3623,53 @@ impl InklingGpu {
             stats.verify_secs += vs;
 
             let mut n_acc = 0usize;
-            for i in 0..k {
-                if preds[i] == drafts[i] {
-                    n_acc += 1;
-                } else {
-                    break;
+            let mut bonus_tok: u32;
+            if let Some(sc) = sample_cfg {
+                // Sampled path: exact Leviathan/Chen rejection sampling (`accept_or_resample_f32`)
+                // over the softcapped verify logits. The marginal distribution is algebraically
+                // identical to plain sampling with the same `SampleCfg`.
+                let mut all = vec![0.0f32; (k + 1) * self.cfg.vocab_padded];
+                gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut all))?;
+                let cap = self.cfg.final_logit_softcap;
+                let r = rng.as_mut().unwrap();
+                let mut bonus: Option<u32> = None;
+                for j in 0..k {
+                    let mut row: Vec<f32> = all[j * self.cfg.vocab_padded..j * self.cfg.vocab_padded + self.cfg.vocab_unpadded].to_vec();
+                    if cap > 0.0 {
+                        for v in &mut row {
+                            *v = cap * (*v / cap).tanh();
+                        }
+                    }
+                    let (ok, tok) = accept_or_resample_f32(&row, drafts[j], sc, r);
+                    if ok {
+                        n_acc += 1;
+                    } else {
+                        bonus = Some(tok);
+                        break;
+                    }
                 }
+                bonus_tok = match bonus {
+                    Some(t) => t,
+                    None => {
+                        let mut row: Vec<f32> = all[k * self.cfg.vocab_padded..k * self.cfg.vocab_padded + self.cfg.vocab_unpadded].to_vec();
+                        if cap > 0.0 {
+                            for v in &mut row {
+                                *v = cap * (*v / cap).tanh();
+                            }
+                        }
+                        sample_logits(&row, sc, r)
+                    }
+                };
+            } else {
+                // Greedy path: exact argmax comparison (bit-identical to the pre-sampled behavior).
+                for i in 0..k {
+                    if preds[i] == drafts[i] {
+                        n_acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+                bonus_tok = preds[n_acc];
             }
             if log_cal {
                 let mut cum = 1.0f32;
@@ -3633,7 +3702,7 @@ impl InklingGpu {
             if stopped || out.len() >= max_new {
                 break;
             }
-            let bonus = preds[n_acc];
+            let bonus = bonus_tok;
             out.push(bonus);
             if pld_enabled {
                 seq.push(bonus);

@@ -1365,9 +1365,10 @@ impl Engine {
                         }
                         ModelGraph::Inkling(ig, dspark) => {
                             // Prefix restore/reset happens inside generate_stream(_spec).
-                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if let (true, Some(ds)) = (greedy, dspark.as_mut()) {
-                                let _ = ig.generate_stream_spec(gpu, g, ds, ids, max_new, &mut s)?;
+                            // DSpark serves both greedy (argmax verify) and T > 0 (exact
+                            // Leviathan/Chen rejection sampling) when the draft is present.
+                            if let Some(ds) = dspark.as_mut() {
+                                let _ = ig.generate_stream_spec(gpu, g, ds, ids, max_new, sample, &mut s)?;
                             } else {
                                 let _ = ig.generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
                             }
