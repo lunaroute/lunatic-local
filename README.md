@@ -10,6 +10,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 | Platform | Backend | Status |
 |---|---|---|
 | **NVIDIA Blackwell** (RTX 5090, `sm_120a`, 32 GB GDDR7) | CUDA (native FP4/FP8 MMA + CUDA Graphs) | **Supported** (tuned & benchmarked) |
+| **NVIDIA Blackwell Mainstream** (1× or 2× RTX 5060 Ti 16GB PCIe `TP=1\|2`, `sm_120a`, 16/32 GB GDDR7, 36 SMs) | CUDA (Blackwell PDL + 1–8 bit `.qsc` 2-row/IMMA32 + HF `Qwen4-35B-A3B-NVFP4` + `DFlash2` PCIe `TP=2` + `< 20 GiB` auto `Q8_0`/`FP8` KV & OOM-guarded PLE) | **Supported** (tuned & benchmarked) |
 | **NVIDIA Ampere Workstation** (1× or 2× RTX A6000 PCIe / NVLink 3.0 `TP=1\|2`, `sm_86`, 48/96 GB GDDR6) | CUDA (`154.8 TFLOPS` `W8A16` + bit-exact `NVFP4→BF16` HMMA MoE + `IQ4_XS` header-cached 2-stage `IMMA.16832` + NVLink 3.0 / `PeerDmaFp8` + PCIe DMA overlap + auto 48 GB VRAM PLE/embed) | **Supported** (tuned & benchmarked) |
 | **NVIDIA Ampere Consumer** (1× or 2× RTX 3090 PCIe `TP=1\|2`, `sm_86`, 24/48 GB GDDR6X) | CUDA (native `IMMA.16816` `2*E2M1` + zero-NCCL PCIe `TP=2` CUDA Graphs) | **Supported** (tuned & benchmarked) |
 | **AMD RDNA 3.5 APUs** (Radeon 890M `gfx1150` / Strix Halo `gfx1151`, UMA) | Vulkan compute (`RADV`, INT8/FP16 WMMA + ACE) | **Supported** (tuned & benchmarked) |
@@ -128,6 +129,17 @@ cargo build --release --no-default-features --features cuda --bins
 
 # NVIDIA RTX 5090 @ 512K context (fits full 520K context + DSpark in 26.57 GiB VRAM!)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 524288
+
+# 1x or 2x NVIDIA RTX 5060 Ti 16GB (16/32 GB GDDR7, sm_120a, PCIe TP=1|2, zero cuBLAS / zero NCCL):
+# Qwen4-35B-A3B: 201.7 t/s MTP on 1x (UD-IQ2_M, 15.1 GiB), 219-234 t/s MTP on 2x GGUF, or up to 339.4 t/s on 2x native HF NVFP4 + DFlash2 (11.3 GiB/card, 124K NIAH PASS!)
+./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf --tp 1 --port 8080 --ctx 32768 --n-draft 2
+./target/release/lunatic-local serve /path/to/Qwen4-35B-A3B-NVFP4 --draft /path/to/Qwen4-35B-A3B-Dflash2 --tp 2 --port 8080 --ctx 131072
+# Flint v1.1: 179.1 t/s (1x UD-IQ2_XXS) / 221.7 t/s & 5,117 t/s pp2048 (2x NVFP4, 11.0 GiB/card, 118K NIAH PASS!)
+./target/release/lunatic-local serve models/Flint-v1.1-NVFP4.gguf --tp 2 --port 8080 --ctx 131072
+# Inkling-2-Mini: 123.0 t/s DSpark (1x UD-IQ3_XXS) / 251.0 t/s HF MTP (2x, 10.8 GiB/card, 124K NIAH PASS!)
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --port 8080 --ctx 135168
+# Qwen3.5-27B: 41.0 t/s (1x UD-IQ2_XXS) / 49.0 t/s (2x IQ4_XS, 1.83x llama.cpp, 114K NIAH PASS!)
+./target/release/lunatic-local serve models/Qwen3.5-27B-IQ4_XS.gguf --tp 2 --port 8080 --ctx 131072
 
 # 1x or 2x NVIDIA RTX A6000 (48/96 GB, sm_86, auto VRAM PLE + VRAM token_embd + chunk=2048 + PeerDmaFp8):
 # Flint v1.1: 6,879 t/s (1x) / 8,311 t/s (2x) pp4096; Qwen4: 4,940 t/s (1x, full PLE in VRAM!) / 5,686 t/s (2x) pp2048; Inkling: 512K ctx on 1x (25.5 GiB) & 762.6 tok/s 64-slot (2x)
@@ -357,6 +369,22 @@ At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out 
 | `--tp 1\|2` / `LUNATIC_TP` | `1` | Shard inference across `1` or `2` CUDA GPUs via zero-NCCL PCIe posted-write CUDA Graphs (`PeerBarPush` / `HostMappedPush`). |
 | `--devices d0[,d1]` / `LUNATIC_DEVICES` | *auto co-quadrant* | Explicit CUDA device ordinals (defaults to auto-detecting a co-root-complex PCIe GPU pair when `--tp 2`). |
 | `--ple <path>` / `LUNATIC_PLE_PATH` | *sibling shard-2* | Explicit Qwen4 PLE/Engram GGUF shard path (e.g. standalone `engram/*.gguf_file` for `Swift-Qwen4-35B-A3B` GGUFs); `--ple-gpu`/`--ple-cpu` still override auto VRAM placement (which checks actual PLE byte size per card at both `TP=1` and `TP=2`). |
+
+## Benchmarks (NVIDIA GeForce RTX 5060 Ti 16GB — 1× 16 GB `TP=1` & 2× 32 GB PCIe `TP=2`, `sm_120a` CUDA)
+
+Measured on `2× NVIDIA GeForce RTX 5060 Ti 16GB` (`16,311 MiB` GDDR7 @ `448 GB/s` each, `sm_120a`, `36 SMs`, `32 MiB L2`, cross-socket `SYS` PCIe x8 `HostMappedPush`, driver `580.126.09`, CUDA `13.0.48`, `GLIBC <= 2.34`, `0` `compute-sanitizer --tool racecheck` hazards, `STACK:0` on `sm_120a + sm_86`) vs clean upstream `llama.cpp` `5e2a182` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`). Full architecture notes & per-quant breakdowns in [`docs/superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md`](docs/superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md) and step-by-step recipes ([Qwen4](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md), [Flint v1.1](recipes/flint-v1.1/flint-v1.1-rtx5060ti.md), [Inkling-2-Mini](recipes/inkling-2-mini/inkling-2-mini-rtx5060ti.md), [Qwen3.5](recipes/qwen35-27b/qwen35-27b-rtx5060ti.md)):
+
+| Model Family | GPUs | Quant / Checkpoint | `pp512` (t/s) | `pp2048` (t/s) | `tg` Plain | `tg` Spec | `llama.cpp` `tg` | Speedup | Long-Ctx NIAH | VRAM / Card |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|---:|
+| **Qwen4-35B-A3B** (`56.4B`) | `1×` | `UD-IQ2_M` (2-shard) | **2,979.8** | **2,893.3** | **123.6 t/s** | **201.7 t/s** *(MTP)* | 80.0 t/s | **2.52×** | **60K PASS** (`325×` T2) | 14.3–15.1 GiB |
+| **Qwen4-35B-A3B** (`56.4B`) | `2×` | `UD-IQ3_XXS` / `UD-IQ4_XS` | **3,461** / **3,073** | **4,062** / **3,793** | **166.2** / **142.2** | **234.3** / **219.0** *(MTP)* | 82.4 / 86.9 | **2.84×** / **2.52×** | **125K PASS** (`694×` T2) | 9.3 / 10.7 GiB |
+| **Qwen4-35B-A3B** (`56.4B`) | `2×` | **HF `NVFP4` + `DFlash2`** | **4,012.9** | **4,777.8** | **138.5–140.1** | **220.0** *(code)* / **339.4** *(JSON)* | *N/A* | **Up to 339.4 t/s** | **124K PASS** | 11.3 GiB *(11.9 @ 128K)* |
+| **Flint v1.1** (`39.8B`) | `1×` | `UD-IQ2_XXS` / `UD-Q2_K_XL` | **3,654** / **3,599** | **3,688** / **3,666** | **179.1** / **170.5** | — | 126.9 / 119.6 | **+41.1%** / **+42.5%** | — | 11.8 / 13.0 GiB |
+| **Flint v1.1** (`39.8B`) | `2×` | **`NVFP4`** | **4,057.5** | **5,116.9** | **221.7 t/s** | — | 117.2 t/s | **1.89×** | **118K PASS** (`10.6×` T2) | 11.0 GiB *(11.6 @ 128K)* |
+| **Inkling-2-Mini** (`26.1B`) | `1×` | GGUF `UD-IQ3_XXS` + `dspark` | **2,105.3** | **2,440.1** | **73.6 t/s** | **123.0 t/s** *(DSpark)* | 66.9 t/s | **1.84×** | — | 14.1 GiB |
+| **Inkling-2-Mini** (`26.1B`) | `2×` | GGUF `UD-IQ4_XS` / **HF + `mtp`** | **2,770** / **3,203** | **3,657** / **4,052** | **111.0** / **111.3** | **217.4** / **251.0** | 34.8 *(OOM spill)* | **6.25×** / **7.21×** | **124K PASS** (`126.1 t/s` @ 121K) | 10.1 / 10.8 GiB |
+| **Qwen3.5** (`9B` / `27B`) | `1×` | `9B Q8_0` / `27B UD-IQ2_XXS..Q3_K_S` | **3,478** / **1,038** | 3,381 / **1,009** | **47.5** / **41.0–33.1** | — | 47.1 / 34.6–30.6 | **+0.9%** / **+8.2%..+18.5%** | — | 8.7 / 9.3–12.8 GiB |
+| **Qwen3.5-27B** (`26.9B`) | `2×` | `IQ4_XS` / `Q4_K_M` / `Q6_K` | **1,439** / **1,301** / **1,057** | 1,534 / 1,382 / 1,122 | **49.0** / **44.3** / **34.6** | — | 26.8 / 24.2 / 18.6 | **1.83×–1.86×** | **114K PASS** (`IQ4_XS`) | 8.3 / 9.1 / 11.6 GiB |
 
 ## Benchmarks (NVIDIA GeForce RTX 3090 — 1× 24 GB `TP=1` & 2× 48 GB PCIe-Only `TP=2`, `sm_86` CUDA)
 
