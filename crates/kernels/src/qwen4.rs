@@ -669,41 +669,29 @@ pub fn pipe_q4_mm_acc(
     aux_in: &Buf,
     aux_out: &Buf,
 ) -> Result<Pipe> {
-    let wg = if cfg!(target_os = "macos") {
-        match (bm, bn) {
-            (128, 256) | (64, 256) => 1024u32,
-            (128, 128) => 512u32,
-            (64, 128) | (128, 64) => 256u32,
-            _ => 128u32,
-        }
-    } else if (bm == 128 || bm == 64) && bn == 256 {
-        512u32
-    } else {
-        128u32
-    };
-    let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
     let use_w32 = gpu.coopmat.f16_m == 16;
     if use_w32 {
+        anyhow::ensure!(
+            bm >= 16 && bm % 16 == 0 && bn >= 16 && bn % 16 == 0,
+            "pipe_q4_mm_acc: RDNA3 Wave32 WMMA requires bm,bn multiples of 16 (got {bm}x{bn})"
+        );
+        let m16 = bm / 16;
+        let n16 = bn / 16;
         // On RDNA 3 / 3.5 Wave32, keep RM*CN <= 8 (<=64 VGPRs -> zero scratch spill, 4+ waves/SIMD!).
         let wg_w32 = if bm >= 128 && bn >= 256 {
             512u32
         } else if bm >= 128 && bn >= 128 {
             256u32
+        } else if m16 * n16 < 4 {
+            64u32
         } else {
-            wg.max(128)
+            128u32
         };
         let n_sg = wg_w32 / 32;
-        let m16 = (bm / 16).max(1);
-        let n16 = (bn / 16).max(1);
-        let sg_m_w32 = if m16 >= 4 && n_sg >= 4 && n16 >= (n_sg / 4) && n16 % (n_sg / 4) == 0 {
-            4
-        } else if m16 >= 2 && n_sg >= 2 && n16 >= (n_sg / 2) && n16 % (n_sg / 2) == 0 {
-            2
-        } else if m16 >= n_sg {
-            n_sg
-        } else {
-            1
-        };
+        let sg_m_w32 = [4u32, 2, 1, 8, 16]
+            .into_iter()
+            .find(|&s| s <= n_sg && n_sg % s == 0 && m16 % s == 0 && n16 % (n_sg / s) == 0)
+            .unwrap_or(1);
         return gpu.new_pipe_sg(
             QWEN4_MM_WMMA_SPV,
             &[codes, params, x, y, aux_in, aux_out],
@@ -713,6 +701,47 @@ pub fn pipe_q4_mm_acc(
             32,
         );
     }
+    if cfg!(target_os = "macos") {
+        let wg = match (bm, bn) {
+            (128, 256) | (64, 256) => 1024u32,
+            (128, 128) => 512u32,
+            (64, 128) | (128, 64) => 256u32,
+            _ => 128u32,
+        };
+        let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
+        return gpu.new_pipe_sg(
+            QWEN4_MM_SPV,
+            &[codes, params, x, y, aux_in, aux_out],
+            20,
+            wg,
+            &[(0, fmt), (1, x_f16 as u32), (2, out_mode), (3, bm), (4, bn), (5, wg), (6, f16_acc as u32), (7, sg_m)],
+            16,
+        );
+    }
+    // Intel Xe2/Xe3 SIMD16 8x16x16 CoopMat: guarantee RM >= 1 and CN >= 1 for every valid (bm, bn) tile!
+    anyhow::ensure!(
+        bm >= 8 && bm % 8 == 0 && bn >= 16 && bn % 16 == 0,
+        "pipe_q4_mm_acc: Intel Xe SIMD16 CoopMat requires bm%8==0 and bn%16==0 (got {bm}x{bn})"
+    );
+    let m8 = bm / 8;
+    let n16 = bn / 16;
+    let wg = if (bm == 128 || bm == 64) && bn == 256 {
+        512u32
+    } else if m8 * n16 < 8 {
+        64u32
+    } else {
+        128u32
+    };
+    let n_sg = wg / 16;
+    let pref = if bm == 64 && bn == 128 {
+        [2u32, 4, 8, 1]
+    } else {
+        [4u32, 8, 2, 1]
+    };
+    let sg_m = pref
+        .into_iter()
+        .find(|&s| s <= n_sg && n_sg % s == 0 && m8 % s == 0 && n16 % (n_sg / s) == 0)
+        .ok_or_else(|| anyhow::anyhow!("pipe_q4_mm_acc: no valid SIMD16 subgroup grid for {bm}x{bn} (wg={wg})"))?;
     gpu.new_pipe_sg(
         QWEN4_MM_SPV,
         &[codes, params, x, y, aux_in, aux_out],

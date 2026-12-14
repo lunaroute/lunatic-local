@@ -658,6 +658,7 @@ pub struct Qwen35Gpu {
     cmd_mtp_draft: Option<RecordedCmd>,
     cmd_mtp_kv_only: Option<RecordedCmd>,
     mtp_id_map: Option<Vec<u32>>,
+    prediction_tokens: Option<Vec<u32>>,
     shadow_views: Vec<Vec<u32>>,
     prefill: Option<Qwen35Prefill>,
     // Decode buffer handles
@@ -900,11 +901,13 @@ impl Qwen35Gpu {
             None
         };
 
-        // Persistent recurrent + KV state buffers
+        // Persistent recurrent + KV state buffers (`gdn_f16` halves GDN state bandwidth & VRAM, matching Qwen4!)
+        let gdn_f16 = !matches!(std::env::var("QWEN35_GDN_F32").ok().as_deref(), Some("1" | "true"));
         let n_state_slots = if has_mtp { m_cap + 1 } else { 1 };
         let gdn_state_elems = n_gdn * nv * ds * ds;
-        let gdn_state_bytes = gdn_state_elems * 4;
-        let i_gdn_state = alloc_f32(&mut keep, gpu, n_state_slots * gdn_state_elems)?;
+        let gdn_state_bytes = gdn_state_elems * if gdn_f16 { 2 } else { 4 };
+        let gdn_snap_stride = (gdn_state_elems as u32) | if gdn_f16 { 0x8000_0000 } else { 0 };
+        let i_gdn_state = alloc_bytes(&mut keep, gpu, (n_state_slots * gdn_state_bytes) as u64)?;
         let gdn_conv_elems = n_gdn * conv_dim * (cfg.conv_kernel as usize - 1);
         let gdn_conv_bytes = gdn_conv_elems * 4;
         let i_gdn_conv = alloc_f32(&mut keep, gpu, n_state_slots * gdn_conv_elems)?;
@@ -917,7 +920,7 @@ impl Qwen35Gpu {
         // GPU-resident prefix checkpoint slots (4 slots)
         let mut prefix_slots = Vec::with_capacity(N_PREFIX_SLOTS);
         for _ in 0..N_PREFIX_SLOTS {
-            let ps_gdn = alloc_f32(&mut keep, gpu, gdn_state_elems)?;
+            let ps_gdn = alloc_bytes(&mut keep, gpu, gdn_state_bytes as u64)?;
             let ps_conv = alloc_f32(&mut keep, gpu, gdn_conv_elems)?;
             let ps_mtp = alloc_f32(&mut keep, gpu, e)?;
             prefix_slots.push(PrefixSlot {
@@ -991,7 +994,7 @@ impl Qwen35Gpu {
         let i_ver_up4 = alloc_f32(&mut keep, gpu, if can_burst_ver { 4 * vocab } else { 4 })?;
         let i_ver_met4 = alloc_f32(&mut keep, gpu, if can_burst_ver { 2200 } else { 4 })?;
         let i_ver_am4 = alloc_f32(&mut keep, gpu, if can_burst_ver { 4 } else { 4 })?;
-        let i_ver_gdn_state = alloc_f32(&mut keep, gpu, if can_burst_ver { gdn_state_elems } else { 4 })?;
+        let i_ver_gdn_state = alloc_bytes(&mut keep, gpu, if can_burst_ver { gdn_state_bytes as u64 } else { 16 })?;
         let i_ver_gdn_conv = alloc_f32(&mut keep, gpu, if can_burst_ver { gdn_conv_elems } else { 4 })?;
         let i_ver_mtp_h = alloc_f32(&mut keep, gpu, if can_burst_ver && has_mtp { e } else { 4 })?;
         if can_burst_ver {
@@ -1118,7 +1121,7 @@ impl Qwen35Gpu {
             };
             steps.push(Q35Step(p_prep, bytemuck::bytes_of(&pc_prep).to_vec(), (nh + nkv) as u32, m, true));
 
-            let intel_xmx = gpu.coopmat.supported && gpu.coopmat.f16_m == 8;
+            let intel_xmx = gpu.coopmat.supported && gpu.coopmat.f16_m == 8 && hd == 256;
             if intel_xmx {
                 let p_sk0 = push_pipe(
                     pipes,
@@ -1221,7 +1224,7 @@ impl Qwen35Gpu {
                         steps.push(Q35Step(p_qk, q4_op_push(Q4_OP_GDN_QK_NORM_GB, nk as u32, ds as u32, nv as u32, conv_dim as u32, 0, eps, 0.0), (2 * nk + 1) as u32, m, true));
 
                         let p_gdn = push_pipe(pipes, pipe_q4_gdn(gpu, m, &keep[i_qkv_silu], &keep[i_gb], &keep[i_gdn_state], &keep[i_gdn_out], &keep[i_frame])?);
-                        let pc_gdn = PcQ4Gdn { block: *gdn_idx, n_v_heads: nv as u32, n_k_heads: nk as u32, s_v: ds as u32, conv_dim: conv_dim as u32, snap_stride: gdn_state_elems as u32 };
+                        let pc_gdn = PcQ4Gdn { block: *gdn_idx, n_v_heads: nv as u32, n_k_heads: nk as u32, s_v: ds as u32, conv_dim: conv_dim as u32, snap_stride: gdn_snap_stride };
                         steps.push(Q35Step(p_gdn, bytemuck::bytes_of(&pc_gdn).to_vec(), nv as u32, 4, true));
 
                         // Gated RMSNorm with silu(z) + f32 mirror into `i_gdn_out` (`a4 = 3`, `a2 = 0`, `a3 = val_dim`!)
@@ -1386,7 +1389,7 @@ impl Qwen35Gpu {
 
         // Batched XMX prefill engine (adaptive chunk cap so every single Vulkan submit stays well under ~3s xe DRM timeout!)
         let pf_cap = if !is_moe && e >= 4096 { 128 } else { 1024 };
-        let intel_xmx = gpu.coopmat.supported && gpu.coopmat.f16_m == 8;
+        let intel_xmx = gpu.coopmat.supported && gpu.coopmat.f16_m == 8 && hd == 256;
         let prefill = if intel_xmx {
             Some(Qwen35Prefill::new(
                 cfg,
@@ -1403,7 +1406,7 @@ impl Qwen35Gpu {
                 i_h,
                 i_h_norm,
                 i_mtp_h_in,
-                gdn_state_elems,
+                gdn_snap_stride,
                 gdn_conv_elems,
                 ctx,
                 kv_q8,
@@ -1437,6 +1440,7 @@ impl Qwen35Gpu {
             cmd_mtp_draft,
             cmd_mtp_kv_only,
             mtp_id_map,
+            prediction_tokens: None,
             shadow_views: Vec::new(),
             prefill,
             i_frame,
@@ -1727,6 +1731,11 @@ impl Qwen35Gpu {
         Ok((logits, hit))
     }
 
+    /// Attach optional OpenAI `"prediction"` tokens (`BurstEdit`) for the next generation call.
+    pub fn set_prediction_tokens(&mut self, pred: Option<&[u32]>) {
+        self.prediction_tokens = pred.filter(|p| !p.is_empty()).map(|p| p.to_vec());
+    }
+
     /// Attach re-tokenized shadow views (JSON-escaped / diff-prefixed) for the next generation call.
     pub fn set_shadow_views(&mut self, views: Vec<Vec<u32>>) {
         self.shadow_views = views;
@@ -1877,10 +1886,13 @@ impl Qwen35Gpu {
         }
         let mut pos = self.tok_hist.len() as u32;
         let mut emitted = 0usize;
+        let pred_tokens = self.prediction_tokens.take();
         let shadow_views = std::mem::take(&mut self.shadow_views);
         let use_suffix = greedy && self.prefill.is_some() && self.cmd_ver_q6kp_m4.is_some() && suffix_enabled();
         if use_suffix {
-            let mut drafter = SuffixDrafter::new(&self.tok_hist).with_shadow_views(&shadow_views);
+            let mut drafter = SuffixDrafter::new(&self.tok_hist)
+                .with_prediction(pred_tokens.as_deref())
+                .with_shadow_views(&shadow_views);
             while emitted < max_new {
                 emitted += 1;
                 if !sink(next_tok) || emitted >= max_new || pos >= self.ctx {
@@ -1979,10 +1991,15 @@ impl Qwen35Gpu {
         let mut pos = self.tok_hist.len() as u32;
         let mut emitted = 0usize;
         let mut emb_tmp = vec![0.0f32; e];
+        let pred_tokens = self.prediction_tokens.take();
         let shadow_views = std::mem::take(&mut self.shadow_views);
         let use_suffix = self.prefill.is_some() && self.cmd_ver_q6kp_m4.is_some() && suffix_enabled();
         let mut drafter = if use_suffix {
-            Some(SuffixDrafter::new(&self.tok_hist).with_shadow_views(&shadow_views))
+            Some(
+                SuffixDrafter::new(&self.tok_hist)
+                    .with_prediction(pred_tokens.as_deref())
+                    .with_shadow_views(&shadow_views),
+            )
         } else {
             None
         };

@@ -116,7 +116,7 @@ pub(crate) struct Qwen35Prefill {
     cfg: Qwen35Config,
     ctx: u32,
     n_cap: usize,
-    gdn_state_elems: usize,
+    gdn_snap_stride: u32,
     bufs: Vec<Buf>,
     pipes: Vec<Pipe>,
     trunk_steps: Vec<PfStep>,
@@ -143,7 +143,7 @@ impl Qwen35Prefill {
         i_dec_h: usize,
         i_dec_h_norm: usize,
         i_mtp_h_in: usize,
-        gdn_state_elems: usize,
+        gdn_snap_stride: u32,
         gdn_conv_elems: usize,
         ctx: u32,
         kv_q8: bool,
@@ -604,12 +604,12 @@ impl Qwen35Prefill {
             mtp_steps.push(PfStep::CopyLast { pi: p_cp_m, dim: e as u32, bar: false });
         }
 
-        let _ = (nk, gdn_state_elems);
+        let _ = nk;
         Ok(Self {
             cfg: cfg.clone(),
             ctx,
             n_cap,
-            gdn_state_elems,
+            gdn_snap_stride,
             bufs,
             pipes,
             trunk_steps,
@@ -675,7 +675,7 @@ impl Qwen35Prefill {
                         n_v_heads: nv,
                         n_k_heads: nk,
                         conv_dim,
-                        snap_stride: self.gdn_state_elems as u32,
+                        snap_stride: self.gdn_snap_stride,
                         n_tokens: n32,
                     };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());

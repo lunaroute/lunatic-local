@@ -168,7 +168,7 @@ fn argmax(v: &[f32]) -> usize {
 fn hardware_gpu() -> Option<Gpu> {
     let g = Gpu::new().ok()?;
     // Skip CPU software Lavapipe (`subgroup_size == 8`) where 32-lane warp reductions aren't supported.
-    if g.subgroup.1 < 32 {
+    if g.subgroup.2 < 32 {
         return None;
     }
     Some(g)
@@ -293,7 +293,7 @@ fn qwen35_dense_all_23_quants_decode_and_prefill_parity() -> Result<()> {
     assert!(cos_d > 0.999);
     assert_eq!(argmax(&l_seq), argmax(&l_q35));
 
-    if gpu.coopmat.supported {
+    if cfg!(target_os = "macos") && gpu.coopmat.supported {
         dec.reset_state(&gpu)?;
         let pf = model::gpu_prefill::GpuPrefill::new(&dec, &g, &sc, &gpu, 64)?;
         let (l_pf, _) = pf.run_logits(&dec, &gpu, &g, &prompt, 0)?;
@@ -301,6 +301,16 @@ fn qwen35_dense_all_23_quants_decode_and_prefill_parity() -> Result<()> {
         eprintln!("Qwen3.5 Dense ALL-23 (GpuDecode vs GpuPrefill): cos={cos_pf:.6} arg=({},{})", argmax(&l_seq), argmax(&l_pf));
         assert!(cos_pf > 0.999);
         assert_eq!(argmax(&l_seq), argmax(&l_pf));
+    } else if gpu.coopmat.supported {
+        q35.reset_state(&gpu)?;
+        let mut l_q35_seq = Vec::new();
+        for (pi, &tok) in prompt.iter().enumerate() {
+            l_q35_seq = q35.step_logits(&gpu, tok, pi as u32)?.1;
+        }
+        let cos_pf = cosine(&l_q35_seq, &l_q35);
+        eprintln!("Qwen3.5 Dense ALL-23 (Qwen35Gpu step vs prefill): cos={cos_pf:.6} arg=({},{})", argmax(&l_q35_seq), argmax(&l_q35));
+        assert!(cos_pf > 0.998);
+        assert_eq!(argmax(&l_q35_seq), argmax(&l_q35));
     }
     Ok(())
 }

@@ -190,10 +190,12 @@ kernel void main0(
         }
         if (hc != 0u && t < hc) {
             float iv = 0.0f;
-            for (uint k = 0u; k < sk; ++k) {
-                iv += b0f[k * sk_stride + tok * stride + lr + t];
+            if (stride >= lr + hc) {
+                for (uint k = 0u; k < sk; ++k) {
+                    iv += b0f[k * sk_stride + tok * stride + lr + t];
+                }
+                iv *= pc.f0;
             }
-            iv *= pc.f0;
             b1f[tok * hc + t] = 2.0f / (1.0f + exp(-iv));
         }
         return;

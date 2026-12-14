@@ -187,7 +187,7 @@ void main() {
             warp_quant_store_b3_b4(y, g_base + g, g_base + g);
         }
         if (hc != 0u && t < hc) {
-            float iv = b0f.f[src_base + lr + t] * pc.f0;
+            float iv = (stride >= lr + hc) ? (b0f.f[src_base + lr + t] * pc.f0) : 0.0;
             b1f.f[tok_m * hc + t] = 2.0 / (1.0 + exp(-iv));
         }
         return;
@@ -828,14 +828,14 @@ void main() {
         return;
     }
 
-    // 17: DFlash2 Dynamic Causal Depthwise Conv (side=0 F16 in -> F16 out; side=1 F32 in -> +res_f32 -> RMSNorm -> F16 out).
+    // 17: DFlash2 Dynamic Causal Depthwise Conv (side=0 F16 in -> F16 out; side=1 F32 in -> +res_f32 (+optional RMSNorm -> F16 out)).
     if (op == Q4_OP_DF2_CONV) {
         uint row = gl_WorkGroupID.x;
         uint h = pc.a0;
         uint k_sz = pc.a1;
         uint gs = pc.a2;
         uint side = pc.a3;
-        bool add_res_norm = (pc.a4 != 0u);
+        bool has_norm = (pc.a4 != 0u);
         uint n_groups = h / gs;
         uint dyn_dim = 2u * k_sz * n_groups;
         float ss = 0.0;
@@ -843,9 +843,8 @@ void main() {
         for (uint c2 = t * 2u; c2 < h; c2 += 512u) {
             float acc0 = 0.0, acc1 = 0.0;
             for (uint ki = 0u; ki < k_sz; ++ki) {
-                uint lag = (k_sz - 1u) - ki;
-                if (row >= lag) {
-                    uint src = row - lag;
+                if (row >= ki) {
+                    uint src = row - ki;
                     float x0, x1;
                     if (side == 0u) {
                         vec2 xp = unpackHalf2x16(b0u.u[(src * h + c2) >> 1u]);
@@ -864,18 +863,18 @@ void main() {
                     acc1 += x1 * w1;
                 }
             }
-            if (!add_res_norm) {
-                b5u.u[(row * h + c2) >> 1u] = packHalf2x16(vec2(acc0, acc1));
-            } else {
+            if (side == 1u) {
                 float r0 = b3f.f[row * h + c2] + acc0;
                 float r1 = b3f.f[row * h + c2 + 1u] + acc1;
                 b3f.f[row * h + c2] = r0;
                 b3f.f[row * h + c2 + 1u] = r1;
                 ss += r0 * r0 + r1 * r1;
+            } else {
+                b5u.u[(row * h + c2) >> 1u] = packHalf2x16(vec2(acc0, acc1));
             }
         }
 
-        if (add_res_norm) {
+        if (side == 1u && has_norm) {
             ss = warp_sum(ss);
             if (lane == 0u) { sm0[warp] = ss; }
             barrier();
@@ -909,7 +908,7 @@ void main() {
         float sc = inversesqrt(tot / float(hd) + pc.f0);
 
         uint half_d = hd >> 1u;
-        uint slot = (start_pos + tok) & (win - 1u);
+        uint slot = (start_pos + tok) % win;
         uint dst_base = slot * kv_dim + h * hd;
 
         if (t < half_d) {
@@ -992,7 +991,7 @@ void main() {
         return;
     }
 
-    // 20: DFlash2 Fused Context-Ring + Causal Block-8 GQA Attention -> F16 output.
+    // 20: DFlash2 Fused Context-Ring + Causal Block-8 GQA Attention -> F16 output (supports hd=64 & hd=128).
     if (op == Q4_OP_DF2_ATTN_RING) {
         uint kv_h = gl_WorkGroupID.x;
         uint row = gl_WorkGroupID.y;
@@ -1009,32 +1008,34 @@ void main() {
         uint kv_dim2 = kv_dim >> 1u;
         uint hd2 = hd >> 1u;
         uint ctx_len = b5u.u[0];
-        uint n_ctx = min(ctx_len, win);
-        uint start_pos = ctx_len - n_ctx;
+        uint q_pos = ctx_len + row;
+        uint win_lo = (q_pos + 1u > win) ? (q_pos + 1u - win) : 0u;
+        bool has_hi = (hd > 64u);
 
         uint q_base = (row * nh + q_h) * hd;
-        float scale = inversesqrt(float(hd));
+        const float LOG2E = 1.4426950408889634;
+        float scale = inversesqrt(float(hd)) * LOG2E;
         uint d0 = lane * 2u;
         uint d1 = d0 + 64u;
         vec2 q0 = vec2(b0f.f[q_base + d0], b0f.f[q_base + d0 + 1u]) * scale;
-        vec2 q1 = vec2(b0f.f[q_base + d1], b0f.f[q_base + d1 + 1u]) * scale;
+        vec2 q1 = has_hi ? (vec2(b0f.f[q_base + d1], b0f.f[q_base + d1 + 1u]) * scale) : vec2(0.0);
 
-        float m_max = -1.0e30;
+        float m_max = -3.4e38;
         float l_sum = 0.0;
         vec2 acc0 = vec2(0.0);
         vec2 acc1 = vec2(0.0);
 
-        for (uint c = 0u; c < n_ctx; ++c) {
-            uint slot = (start_pos + c) & (win - 1u);
+        for (uint p_idx = win_lo; p_idx < ctx_len; ++p_idx) {
+            uint slot = p_idx % win;
             uint kv_off2 = slot * kv_dim2 + kv_h * hd2;
             vec2 k0 = unpackHalf2x16(b1u.u[kv_off2 + lane]);
-            vec2 k1 = unpackHalf2x16(b1u.u[kv_off2 + 32u + lane]);
+            vec2 k1 = has_hi ? unpackHalf2x16(b1u.u[kv_off2 + 32u + lane]) : vec2(0.0);
             float s = warp_sum(dot(q0, k0) + dot(q1, k1));
             float m_new = max(m_max, s);
-            float alpha = exp(m_max - m_new);
-            float p = exp(s - m_new);
+            float alpha = (m_max > -1.0e30) ? exp2(m_max - m_new) : 0.0;
+            float p = exp2(s - m_new);
             vec2 v0 = unpackHalf2x16(b2u.u[kv_off2 + lane]);
-            vec2 v1 = unpackHalf2x16(b2u.u[kv_off2 + 32u + lane]);
+            vec2 v1 = has_hi ? unpackHalf2x16(b2u.u[kv_off2 + 32u + lane]) : vec2(0.0);
             acc0 = acc0 * alpha + v0 * p;
             acc1 = acc1 * alpha + v1 * p;
             l_sum = l_sum * alpha + p;
@@ -1045,13 +1046,13 @@ void main() {
         for (uint j = 0u; j <= row; ++j) {
             uint kv_off2 = j * kv_dim2 + kv_h * hd2;
             vec2 k0 = unpackHalf2x16(b3u.u[kv_off2 + lane]);
-            vec2 k1 = unpackHalf2x16(b3u.u[kv_off2 + 32u + lane]);
+            vec2 k1 = has_hi ? unpackHalf2x16(b3u.u[kv_off2 + 32u + lane]) : vec2(0.0);
             float s = warp_sum(dot(q0, k0) + dot(q1, k1));
             float m_new = max(m_max, s);
-            float alpha = exp(m_max - m_new);
-            float p = exp(s - m_new);
+            float alpha = (m_max > -1.0e30) ? exp2(m_max - m_new) : 0.0;
+            float p = exp2(s - m_new);
             vec2 v0 = unpackHalf2x16(b3u.u[v_noise_off2 + kv_off2 + lane]);
-            vec2 v1 = unpackHalf2x16(b3u.u[v_noise_off2 + kv_off2 + 32u + lane]);
+            vec2 v1 = has_hi ? unpackHalf2x16(b3u.u[v_noise_off2 + kv_off2 + 32u + lane]) : vec2(0.0);
             acc0 = acc0 * alpha + v0 * p;
             acc1 = acc1 * alpha + v1 * p;
             l_sum = l_sum * alpha + p;
@@ -1061,7 +1062,9 @@ void main() {
         float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
         uint out_off2 = ((row * nh + q_h) * hd) >> 1u;
         b4u.u[out_off2 + lane] = packHalf2x16(acc0 * inv_l);
-        b4u.u[out_off2 + 32u + lane] = packHalf2x16(acc1 * inv_l);
+        if (has_hi) {
+            b4u.u[out_off2 + 32u + lane] = packHalf2x16(acc1 * inv_l);
+        }
         return;
     }
 
@@ -1120,32 +1123,31 @@ void main() {
         return;
     }
 
-    // 22: Pack one target trunk tap layer into `[M, n_taps * E]` F16 staging buffer.
+    // 22: Pack one target trunk tap (`src [N, H]` F32 when a3==0, or F16 when a3==1) into `taps_f16 [N, total_tap_dim]` F16.
+    // Push: a0=H, a1=total_tap_dim (n_taps*H), a2=tap_col_off (tap_idx*H), a3=src_is_f16 (matches qwen4_ops.metal!).
     if (op == Q4_OP_PACK_TAP_F16) {
-        uint i2 = (gl_WorkGroupID.x * 256u + t) * 2u;
+        uint p2 = gl_WorkGroupID.x * 256u + t;
         uint tok_m = gl_WorkGroupID.y;
-        uint e = pc.a0;
-        if (i2 >= e) { return; }
-        uint tap_idx = pc.a1;
-        uint n_taps = pc.a2;
-        bool src_f16 = (pc.a3 != 0u);
-        uint dst2 = (tok_m * (n_taps * e) + tap_idx * e + i2) >> 1u;
-        if (src_f16) {
-            b1u.u[dst2] = b0u.u[(tok_m * e + i2) >> 1u];
+        uint h2 = pc.a0 >> 1u;
+        if (p2 >= h2) { return; }
+        uint dst2 = tok_m * (pc.a1 >> 1u) + (pc.a2 >> 1u) + p2;
+        if (pc.a3 != 0u) {
+            b1u.u[dst2] = b0u.u[tok_m * h2 + p2];
         } else {
-            b1u.u[dst2] = packHalf2x16(vec2(b0f.f[tok_m * e + i2], b0f.f[tok_m * e + i2 + 1u]));
+            uint s = tok_m * pc.a0 + p2 * 2u;
+            b1u.u[dst2] = packHalf2x16(vec2(b0f.f[s], b0f.f[s + 1u]));
         }
         return;
     }
 
-    // 23: DFlash2 F32 Gate/Up -> F16 SwiGLU (`silu(gate) * up`).
+    // 23: DFlash2 F32 Gate/Up -> F16 SwiGLU (`silu(gate) * up`, clamped to finite FP16).
     if (op == Q4_OP_DF2_SWIGLU_F16) {
         uint idx = gl_WorkGroupID.x * 256u + t;
         if (idx >= pc.a0) { return; }
         uint i = idx * 2u;
         float g0 = b0f.f[i], g1 = b0f.f[i + 1u];
-        float s0 = (g0 / (1.0 + exp(-g0))) * b1f.f[i];
-        float s1 = (g1 / (1.0 + exp(-g1))) * b1f.f[i + 1u];
+        float s0 = clamp((g0 / (1.0 + exp(-g0))) * b1f.f[i], -65504.0, 65504.0);
+        float s1 = clamp((g1 / (1.0 + exp(-g1))) * b1f.f[i + 1u], -65504.0, 65504.0);
         b2u.u[idx] = packHalf2x16(vec2(s0, s1));
         return;
     }
@@ -1162,6 +1164,7 @@ void main() {
         }
         ss = warp_sum(ss);
         if (lane == 0u) { sm0[warp] = ss; }
+        memoryBarrierBuffer();
         barrier();
         float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(h) + pc.f0);
         for (uint i2 = t * 2u; i2 < h; i2 += 512u) {

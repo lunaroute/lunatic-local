@@ -672,7 +672,7 @@ impl Qwen4DFlash2Gpu {
         );
         let p_enc_norm = push_pipe(
             &mut pipes,
-            pipe_q4_pf_op(gpu, PF_OP_RMS_NORM_F16, &keep[i_ctx_f32], &keep[i_enc_norm], &keep[i_ctx_f16], d, d, d)?,
+            pipe_q4_pf_op(gpu, PF_OP_RMS_NORM_F16, &keep[i_ctx_f32], d, &keep[i_enc_norm], &keep[i_ctx_f16], d, d)?,
         );
         let mut commit_layers = Vec::with_capacity(cfg.n_layer);
         for (il, lw) in lws.iter().enumerate() {
@@ -757,11 +757,12 @@ impl Qwen4DFlash2Gpu {
             cmd_commit_small.push(Some(gpu.record_items(&items)?));
         }
 
-        // ---- 2. Single-Submit Pre-Recorded `propose_block8` Schedule (`BN=8` `simdgroup_float8x8`!) ----
+        // ---- 2. Single-Submit Pre-Recorded `propose_block8` Schedule (`BN=8` Metal, `BN=16` Vulkan CoopMat!) ----
         let cmd_propose = {
             let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(96);
             let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(96);
-            let bn = bs.next_power_of_two().max(8) as u32;
+            let bn = bs.next_power_of_two().max(if cfg!(target_os = "macos") { 8 } else { 16 }) as u32;
+            let bm_prop = if cfg!(target_os = "macos") { 32u32 } else { 64u32 };
             let bs32 = bs as u32;
 
             let add_mm8 = |pipes: &mut Vec<Pipe>,
@@ -770,16 +771,15 @@ impl Qwen4DFlash2Gpu {
                            w: &Df2W,
                            x_idx: usize,
                            y_idx: usize,
-                           bm: u32,
                            bar: bool|
              -> Result<()> {
                 let p = push_pipe(
                     pipes,
-                    pipe_q4_mm(gpu, w.fmt, true, 0, bm, bn, &keep[w.ci], &keep[w.pi], &keep[x_idx], &keep[y_idx], &keep[i_tab], &keep[i_dummy])?,
+                    pipe_q4_mm(gpu, w.fmt, true, 0, bm_prop, bn, &keep[w.ci], &keep[w.pi], &keep[x_idx], &keep[y_idx], &keep[i_tab], &keep[i_dummy])?,
                 );
                 let pc = PcQ4Mm { m: w.rows, n: bs32, k: w.k, split_k: 1, hc: 1 };
                 pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                meta.push((p, w.rows.div_ceil(bm), bs32.div_ceil(bn), 1, bar));
+                meta.push((p, w.rows.div_ceil(bm_prop), bs32.div_ceil(bn), 1, bar));
                 Ok(())
             };
 
@@ -803,7 +803,7 @@ impl Qwen4DFlash2Gpu {
 
             for (il, lw) in lws.iter().enumerate() {
                 // 2a. attn_conv_proj -> DF2_CONV(side=0)
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_attn_conv_proj, i_blk_norm_f16, i_blk_dyn, 32, true)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_attn_conv_proj, i_blk_norm_f16, i_blk_dyn, true)?;
                 let p_ac0 = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
@@ -831,9 +831,9 @@ impl Qwen4DFlash2Gpu {
                 meta.push((p_ac0, bs32, 1, 1, true));
 
                 // 2b. Q, K, V in parallel -> DF2_ATTN_PREP -> DF2_ATTN_RING -> o_proj -> DF2_CONV(side=1, +res, +ffn_norm)
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_q, i_blk_conv_f16, i_blk_q, 32, true)?;
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_k, i_blk_conv_f16, i_blk_k, 32, false)?;
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_v, i_blk_conv_f16, i_blk_v, 32, false)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_q, i_blk_conv_f16, i_blk_q, true)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_k, i_blk_conv_f16, i_blk_k, false)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_v, i_blk_conv_f16, i_blk_v, false)?;
 
                 let p_ap = push_pipe(
                     &mut pipes,
@@ -887,7 +887,7 @@ impl Qwen4DFlash2Gpu {
                 ));
                 meta.push((p_ar, nkv as u32, bs32, 1, true));
 
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_out, i_blk_attn_f16, i_blk_sub_f32, 32, true)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_out, i_blk_attn_f16, i_blk_sub_f32, true)?;
                 let p_ac1 = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
@@ -915,7 +915,7 @@ impl Qwen4DFlash2Gpu {
                 meta.push((p_ac1, bs32, 1, 1, true));
 
                 // 2c. ffn_conv_proj -> DF2_CONV(side=0) -> ffn_gate + ffn_up -> SwiGLU -> ffn_down -> DF2_CONV(side=1, +res, +next_norm)
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_ffn_conv_proj, i_blk_norm_f16, i_blk_dyn, 32, true)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_ffn_conv_proj, i_blk_norm_f16, i_blk_dyn, true)?;
                 let p_mc0 = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
@@ -942,8 +942,8 @@ impl Qwen4DFlash2Gpu {
                 ));
                 meta.push((p_mc0, bs32, 1, 1, true));
 
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_gate, i_blk_conv_f16, i_blk_gate, 32, true)?;
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_up, i_blk_conv_f16, i_blk_up, 32, false)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_gate, i_blk_conv_f16, i_blk_gate, true)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_up, i_blk_conv_f16, i_blk_up, false)?;
                 let p_sw = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
@@ -962,7 +962,7 @@ impl Qwen4DFlash2Gpu {
                 pushes.push(q4_op_push(Q4_OP_DF2_SWIGLU_F16, n_pairs, 0, 0, 0, 0, 0.0, 0.0));
                 meta.push((p_sw, n_pairs.div_ceil(256), 1, 1, true));
 
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_down, i_blk_mid_f16, i_blk_sub_f32, 32, true)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_down, i_blk_mid_f16, i_blk_sub_f32, true)?;
                 let i_next_norm = if il + 1 < lws.len() { lws[il + 1].i_attn_norm } else { i_out_norm };
                 let p_mc1 = push_pipe(
                     &mut pipes,
@@ -999,7 +999,7 @@ impl Qwen4DFlash2Gpu {
                     lm_fmt,
                     true,
                     0,
-                    32,
+                    bm_prop,
                     bn,
                     &keep[i_lm_codes],
                     &keep[i_lm_params],
@@ -1011,9 +1011,9 @@ impl Qwen4DFlash2Gpu {
             );
             let pc_lm = PcQ4Mm { m: sl_len as u32, n: bs32, k: h as u32, split_k: 1, hc: 1 };
             pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
-            meta.push((p_lm, (sl_len as u32).div_ceil(32), bs32.div_ceil(bn), 1, true));
+            meta.push((p_lm, (sl_len as u32).div_ceil(bm_prop), bs32.div_ceil(bn), 1, true));
 
-            add_mm8(&mut pipes, &mut pushes, &mut meta, &w_sel_h, i_blk_norm_f16, i_sel_h_out, 32, false)?;
+            add_mm8(&mut pipes, &mut pushes, &mut meta, &w_sel_h, i_blk_norm_f16, i_sel_h_out, false)?;
 
             let has_sl = u32::from(shortlist.is_some());
             let p_tk = push_pipe(

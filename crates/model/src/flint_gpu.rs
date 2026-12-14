@@ -451,6 +451,7 @@ pub struct FlintGpu {
     gpu_kv_tokens: Vec<u32>,
     prefix_slots: Vec<FlPrefixSlot>,
     next_prefix_evict: usize,
+    prediction_tokens: Option<Vec<u32>>,
     shadow_views: Vec<Vec<u32>>,
 }
 
@@ -779,6 +780,7 @@ impl FlintGpu {
             gpu_kv_tokens: Vec::new(),
             prefix_slots,
             next_prefix_evict: 0,
+            prediction_tokens: None,
             shadow_views: Vec::new(),
         })
     }
@@ -1205,6 +1207,11 @@ impl FlintGpu {
         Ok((logits, hit))
     }
 
+    /// Attach optional OpenAI `"prediction"` tokens (`BurstEdit`) for the next `generate_stream` call.
+    pub fn set_prediction_tokens(&mut self, pred: Option<&[u32]>) {
+        self.prediction_tokens = pred.filter(|p| !p.is_empty()).map(|p| p.to_vec());
+    }
+
     /// Attach re-tokenized shadow views (JSON-escaped / diff-prefixed) for the next `generate_stream` call.
     pub fn set_shadow_views(&mut self, views: Vec<Vec<u32>>) {
         self.shadow_views = views;
@@ -1248,9 +1255,12 @@ impl FlintGpu {
         let mut dec_gpu_secs = 0.0f64;
         let mut emitted = 0usize;
         let use_pld = greedy && self.prefill.is_some() && suffix_enabled();
+        let pred_tokens = self.prediction_tokens.take();
         let shadow_views = std::mem::take(&mut self.shadow_views);
         if use_pld {
-            let mut suffix = SuffixDrafter::new(&self.tok_hist).with_shadow_views(&shadow_views);
+            let mut suffix = SuffixDrafter::new(&self.tok_hist)
+                .with_prediction(pred_tokens.as_deref())
+                .with_shadow_views(&shadow_views);
             let mut cur_tok = next_tok;
             while emitted < max_new {
                 emitted += 1;

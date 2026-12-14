@@ -421,7 +421,7 @@ static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn qwen4_q4km_q6k_experts_and_quantized_ple_3way_parity() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = match Gpu::new() {
-        Ok(g) if g.subgroup.1 >= 32 => g,
+        Ok(g) if g.subgroup.2 >= 32 => g,
         _ => return Ok(()),
     };
 
@@ -687,7 +687,7 @@ fn all_21_qwen4_formats_kernel_parity_against_cpu_dequant() -> Result<()> {
     use vk::Item;
 
     let gpu = match Gpu::new() {
-        Ok(g) if g.subgroup.1 >= 32 => g,
+        Ok(g) if g.subgroup.2 >= 32 => g,
         _ => return Ok(()),
     };
 
@@ -832,7 +832,7 @@ fn qwen4_3shard_split_and_exotic_quants_end_to_end_parity() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use quant::Canonical::*;
     let gpu = match Gpu::new() {
-        Ok(g) if g.subgroup.1 >= 32 => g,
+        Ok(g) if g.subgroup.2 >= 32 => g,
         _ => return Ok(()),
     };
 
@@ -1267,6 +1267,18 @@ fn qwen4_dflash2_replay_ssm_burst_edit_and_rejection_sampling_parity() -> Result
     );
     assert!(st_df2.rounds > 0 && st_df2.drafted >= 7, "expected DFlash2 block-8 rounds to execute");
     assert_eq!(plain_toks, df2_toks, "DFlash2 block-8 speculative greedy diverged from plain M=1 greedy!");
+    // Confirm DFlash 2 drafter actually computed real finite non-zero proposals (not CN==0 zeroed GEMMs or NaN!).
+    {
+        let mut df_probe = Vec::new();
+        let anchor_emb = gen_f32(cfg.n_embd as usize, 9991, 0.25);
+        eng.dflash2.as_mut().unwrap().propose_block(&gpu, plain_toks[0], &anchor_emb, prompt.len() as u32, &mut df_probe)?;
+        eprintln!("Qwen4 DFlash2 probe block: {df_probe:?}");
+        assert_eq!(df_probe.len(), 8);
+        assert!(
+            df_probe[1..].iter().any(|&t| t != 0),
+            "expected non-degenerate DFlash2 block-8 draft proposals, got {df_probe:?}"
+        );
+    }
 
     // 3. OpenAI `"prediction"` / `ShadowBurstDrafter` fast path: feed `[prompt_tail | plain_toks]` as `prediction`
     //    and verify 100% burst acceptance + bit-identical output!
@@ -1902,7 +1914,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
 fn qwen4_issue15_reset_state_after_truncated_generation_and_batch8_mtp_prefix_parity() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = match Gpu::new() {
-        Ok(g) if g.subgroup.1 >= 32 => g,
+        Ok(g) if g.subgroup.2 >= 32 => g,
         _ => return Ok(()),
     };
 
@@ -2019,7 +2031,7 @@ fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity(
     use quant::Canonical::*;
 
     let gpu = match Gpu::new() {
-        Ok(g) if g.subgroup.1 >= 32 => g,
+        Ok(g) if g.subgroup.2 >= 32 => g,
         _ => return Ok(()),
     };
 

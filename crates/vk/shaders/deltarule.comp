@@ -33,16 +33,17 @@ layout(push_constant) uniform PC {
 } pc;
 
 void main() {
-    uint h = gl_WorkGroupID.x;    // v-head
+    uint h = gl_WorkGroupID.x;       // v-head
+    uint nv = gl_NumWorkGroups.x;    // n_v_heads (supports 6, 16, 32, 48, ...)
     uint j = gl_LocalInvocationID.x; // state row this thread owns
     uint s = pc.s_v;
     uint khead = h % pc.n_k_heads;
 
     float g = gb[h]; // (bases applied below)
-    float beta = gb[48u + h];
+    float beta = gb[nv + h];
     float decay = exp(g);
 
-    uint base = (pc.block * 48u + h) * s * s;
+    uint base = (pc.block * nv + h) * s * s;
     uint rbase = base + j * s;
 
     // dot(row_j, k) with the row decayed

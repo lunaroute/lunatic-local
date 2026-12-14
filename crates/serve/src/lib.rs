@@ -1243,13 +1243,18 @@ impl Engine {
                         }
                         ModelGraph::Qwen35(q35, nd) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if greedy && model::suffix::suffix_enabled() && ids.len() >= 32 {
-                                if let Ok(txt) = self.tok.decode(ids) {
-                                    let views: Vec<Vec<u32>> = model::suffix::build_shadow_texts(&txt)
-                                        .into_iter()
-                                        .filter_map(|s| self.tok.encode(&s).ok())
-                                        .collect();
-                                    q35.set_shadow_views(views);
+                            if greedy && model::suffix::suffix_enabled() {
+                                q35.set_prediction_tokens(prediction_tokens);
+                                if !shadow_views.is_empty() {
+                                    q35.set_shadow_views(shadow_views.to_vec());
+                                } else if ids.len() >= 32 {
+                                    if let Ok(txt) = self.tok.decode(ids) {
+                                        let views: Vec<Vec<u32>> = model::suffix::build_shadow_texts(&txt)
+                                            .into_iter()
+                                            .filter_map(|s| self.tok.encode(&s).ok())
+                                            .collect();
+                                        q35.set_shadow_views(views);
+                                    }
                                 }
                             }
                             let use_mtp = greedy && q35.has_mtp && *nd > 0;
@@ -1296,13 +1301,18 @@ impl Engine {
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if greedy && model::suffix::suffix_enabled() && ids.len() >= 32 {
-                                if let Ok(txt) = self.tok.decode(ids) {
-                                    let views: Vec<Vec<u32>> = model::suffix::build_shadow_texts(&txt)
-                                        .into_iter()
-                                        .filter_map(|s| self.tok.encode(&s).ok())
-                                        .collect();
-                                    fl.set_shadow_views(views);
+                            if greedy && model::suffix::suffix_enabled() {
+                                fl.set_prediction_tokens(prediction_tokens);
+                                if !shadow_views.is_empty() {
+                                    fl.set_shadow_views(shadow_views.to_vec());
+                                } else if ids.len() >= 32 {
+                                    if let Ok(txt) = self.tok.decode(ids) {
+                                        let views: Vec<Vec<u32>> = model::suffix::build_shadow_texts(&txt)
+                                            .into_iter()
+                                            .filter_map(|s| self.tok.encode(&s).ok())
+                                            .collect();
+                                        fl.set_shadow_views(views);
+                                    }
                                 }
                             }
                             let prefix = fl.restore_prefix_or_reset(gpu, ids)?;

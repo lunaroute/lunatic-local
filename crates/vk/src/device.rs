@@ -181,11 +181,20 @@ impl Gpu {
                 (false, false)
             };
 
-            // Use driver native subgroup size by default (Wave64 on AMD RDNA 3/3.5 gives +8-15%
-            // higher throughput than forced Wave32, and all shaders use Wave64-safe 32-lane
-            // butterfly reductions). LUNATIC_VK_SUBGROUP_SIZE={32,64} overrides for A/B tuning.
+            // Use driver native subgroup size by default on GPUs with min_subgroup_size >= 32
+            // (Wave64 on AMD RDNA 3/3.5 gives +8-15% higher throughput than forced Wave32, and all
+            // shaders use Wave64-safe 32-lane butterfly reductions). On GPUs that can drop below 32
+            // (e.g. Intel Xe2/Xe3 SIMD16+SIMD32), require SIMD32 by default so heavy shaders (M=8 GEMVs)
+            // never silently compile as SIMD16 and corrupt `subgroupShuffleXor(..., 16u)`.
+            // LUNATIC_VK_SUBGROUP_SIZE={16,32,64} overrides for A/B tuning.
             let wanted_sg: Option<u32> = match std::env::var("LUNATIC_VK_SUBGROUP_SIZE").ok().as_deref() {
-                Some("0") | Some("auto") | None => None,
+                Some("0") | Some("auto") | None => {
+                    if has_ssc && ssc.min_subgroup_size < 32 && ssc.max_subgroup_size >= 32 {
+                        Some(32)
+                    } else {
+                        None
+                    }
+                }
                 Some(v) => v.parse::<u32>().ok(),
             };
             let required_subgroup_size = wanted_sg.filter(|&sz| {

@@ -140,6 +140,7 @@ impl Sam {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceKind {
+    Pred,
     Raw,
     Shadow,
     Recent,
@@ -204,6 +205,7 @@ pub fn build_shadow_texts(prompt_text: &str) -> Vec<String> {
 
 /// Zero-VRAM lossless suffix drafter with strict confidence gating for wide verification.
 pub struct SuffixDrafter {
+    pred_sam: Option<Sam>,
     raw_sam: Sam,
     shadow_sam: Option<Sam>,
     recent: Vec<u32>,
@@ -224,7 +226,18 @@ impl SuffixDrafter {
         // Seed recent with the last 64 prompt tokens so cross-boundary matches right at turn start work.
         let seed_len = slice.len().min(QUERY_TAIL);
         let recent = slice[slice.len() - seed_len..].to_vec();
-        Self { raw_sam, shadow_sam: None, recent, pending: None, locked: None }
+        Self { pred_sam: None, raw_sam, shadow_sam: None, recent, pending: None, locked: None }
+    }
+
+    /// Attach explicit OpenAI `"prediction"` tokens (`BurstEdit`, highest priority, `min_match = 4`).
+    pub fn with_prediction(mut self, pred: Option<&[u32]>) -> Self {
+        if let Some(p) = pred.filter(|p| p.len() >= 8) {
+            let take = p.len().min(SAM_MAX_TOKS);
+            let mut s = Sam::new(take);
+            s.extend_slice(&p[p.len() - take..]);
+            self.pred_sam = Some(s);
+        }
+        self
     }
 
     /// Attach re-tokenized shadow views (JSON-escaped, `+` diff, ` ` diff) separated by sentinels.
@@ -254,6 +267,7 @@ impl SuffixDrafter {
 
     fn source_tokens(&self, kind: SourceKind) -> Option<&[u32]> {
         match kind {
+            SourceKind::Pred => self.pred_sam.as_ref().map(|s| s.tokens.as_slice()),
             SourceKind::Raw => Some(&self.raw_sam.tokens),
             SourceKind::Shadow => self.shadow_sam.as_ref().map(|s| s.tokens.as_slice()),
             SourceKind::Recent => Some(&self.recent),
@@ -300,6 +314,19 @@ impl SuffixDrafter {
         let mut query = Vec::with_capacity(tail_keep + 1);
         query.extend_from_slice(&self.recent[self.recent.len() - tail_keep..]);
         query.push(cur_tok);
+
+        // 1b. Explicit OpenAI `"prediction"` SAM (`BurstEdit`, highest priority, `min_match = 4`).
+        if let Some(ref psam) = self.pred_sam {
+            if let Some((ml, cont)) = psam.query_longest(&query, 4) {
+                let mut out = Vec::with_capacity(max_total);
+                out.push(cur_tok);
+                psam.slice_from(cont, max_draft, &mut out);
+                if ml >= 4 && out.len() >= 5 {
+                    self.pending = Some(PendingCursor { kind: SourceKind::Pred, draft_start: cont, draft_len: out.len() - 1 });
+                    return (out, true);
+                }
+            }
+        }
 
         // 2. Recent-generation exact suffix lookup (last 2,048 tokens, longest match >= 8).
         if let Some((ml, cont)) = self.query_recent(&query, 8) {
@@ -465,6 +492,19 @@ mod tests {
         let (burst, conf) = d.propose(pattern[7], 12);
         assert!(conf);
         assert_eq!(&burst[..], &pattern[7..19]);
+    }
+
+    #[test]
+    fn prediction_sam_triggers_at_4_tokens() {
+        let prompt = vec![1u32, 2, 3, 4];
+        let pred: Vec<u32> = (700..730).collect();
+        let mut d = SuffixDrafter::new(&prompt).with_prediction(Some(&pred));
+        for &t in &pred[0..3] {
+            d.push(t);
+        }
+        let (burst, conf) = d.propose(pred[3], 16);
+        assert!(conf, "expected prediction SAM match at 4 tokens");
+        assert_eq!(&burst[..], &pred[3..19]);
     }
 
     #[test]

@@ -1447,8 +1447,17 @@ impl Qwen4Gpu {
                     );
                     steps.push(Q4Step(
                         p_tap,
-                        q4_op_push(Q4_OP_PACK_TAP_F16, e as u32, ti as u32, n_taps, 0, 0, 0.0, 0.0),
-                        (e as u32).div_ceil(256),
+                        q4_op_push(
+                            Q4_OP_PACK_TAP_F16,
+                            e as u32,
+                            n_taps * e as u32,
+                            ti as u32 * e as u32,
+                            0,
+                            0,
+                            0.0,
+                            0.0,
+                        ),
+                        ((e / 2) as u32).div_ceil(256),
                         m,
                         true,
                     ));
@@ -1610,7 +1619,8 @@ impl Qwen4Gpu {
                             split_k: qsa_dec_sk as u32,
                             scale: 1.0 / (hd as f32).sqrt(),
                         };
-                        steps.push(Q4Step(p_dec0, bytemuck::bytes_of(&pc_dec).to_vec(), qsa_dec_sk as u32, m * nkv as u32, true));
+                        let q_blks = (nh / nkv).div_ceil(8);
+                        steps.push(Q4Step(p_dec0, bytemuck::bytes_of(&pc_dec).to_vec(), qsa_dec_sk as u32, m * (nkv * q_blks) as u32, true));
                         steps.push(Q4Step(p_dec1, bytemuck::bytes_of(&pc_dec).to_vec(), nh as u32, m, true));
                     } else {
                         let p_att = push_pipe(
@@ -2085,12 +2095,14 @@ impl Qwen4Gpu {
                     }
                     Some(gpu.record_items(&items)?)
                 } else {
-                    let mut items = Vec::with_capacity(2 + steps_kv_a.len() + steps_draft_b.len());
+                    let e_f32_bytes = (e * 4) as u64;
+                    let mut items = Vec::with_capacity(3 + steps_kv_a.len() + steps_draft_b.len());
                     items.push(Item::Copy(&keep[i_res_hc], 0, &keep[i_mtp_h_in], 0, hc_bytes));
                     for Q4Step(pi, push, gx, gy, bar) in &steps_kv_a {
                         items.push(Item::Dispatch2(&pipes[*pi], push, *gx, *gy, *bar));
                     }
                     items.push(Item::Copy(&keep[i_res_hc], hc_bytes, &keep[i_mtp_h_in], 0, hc_bytes));
+                    items.push(Item::Copy(&keep[i_mtp_tok_emb_a], e_f32_bytes, &keep[i_mtp_tok_emb], 0, e_f32_bytes));
                     for Q4Step(pi, push, gx, gy, bar) in &steps_draft_b {
                         items.push(Item::Dispatch2(&pipes[*pi], push, *gx, *gy, *bar));
                     }

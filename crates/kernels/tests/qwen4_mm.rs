@@ -142,8 +142,22 @@ fn qwen4_coopmat_dense_gemm_parity_and_speed() {
             assert!(max_l1_rel < tol, "qwen4_mm {canon:?} f16_acc={f16_acc} failed parity: max_l1_rel={max_l1_rel}");
         }
 
-        // Also test split_k=4 with BM=32 on Q8
+        // Also test split_k=4 with BM=32 and narrow BN=16 DFlash2 tiles `(64, 16)` / `(32, 16)` on Q8
         if canon == Canonical::Q8 {
+            for (bm_s, bn_s) in [(64u32, 16u32), (32u32, 16u32)] {
+                let p_n = pipe_q4_mm(&gpu, fmt, true, 0, bm_s, bn_s, &bc, &bp, &bx_f16, &by, &dummy, &dummy).unwrap();
+                let pc_n = PcQ4Mm { m: m as u32, n: 8, k: k as u32, split_k: 1, hc: 1 };
+                gpu.run_items(
+                    &[Item::Dispatch3(&p_n, bytemuck::bytes_of(&pc_n), (m as u32).div_ceil(bm_s), 8u32.div_ceil(bn_s), 1, false)],
+                    1,
+                )
+                .unwrap();
+                let mut narrow = vec![0.0f32; 8 * m];
+                gpu.read_buf(&by, bytemuck::cast_slice_mut(&mut narrow)).unwrap();
+                let max_ndiff = narrow.iter().zip(&got[..8 * m]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!("qwen4_mm Q8 narrow tile ({bm_s}x{bn_s}, N=8): max_diff vs 64x64 = {max_ndiff:.6}");
+                assert!(max_ndiff < 1e-2, "narrow tile {bm_s}x{bn_s} mismatch: {max_ndiff}");
+            }
             let sk = 4usize;
             let by_sk = gpu.alloc((sk * n * m * 4) as u64).unwrap();
             let p_sk = pipe_q4_mm(&gpu, fmt, false, 0, 32, 64, &bc, &bp, &bx_f32, &by_sk, &dummy, &dummy).unwrap();

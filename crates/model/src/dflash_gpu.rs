@@ -411,24 +411,28 @@ impl DFlashGpu {
                     &keep[i_dummy],
                 )?,
             );
-            let p8 = push_pipe(
-                pipes,
-                pipe_q4_mm_acc(
-                    gpu,
-                    fmt,
-                    true,
-                    u32::from(out_f16),
-                    bm_8,
-                    8,
-                    false,
-                    &keep[ci],
-                    &keep[pi],
-                    x_buf,
-                    y_buf,
-                    &keep[i_tab],
-                    &keep[i_dummy],
-                )?,
-            );
+            let p8 = if cfg!(target_os = "macos") {
+                push_pipe(
+                    pipes,
+                    pipe_q4_mm_acc(
+                        gpu,
+                        fmt,
+                        true,
+                        u32::from(out_f16),
+                        bm_8,
+                        8,
+                        false,
+                        &keep[ci],
+                        &keep[pi],
+                        x_buf,
+                        y_buf,
+                        &keep[i_tab],
+                        &keep[i_dummy],
+                    )?,
+                )
+            } else {
+                p16
+            };
             let p64 = if need_p64 {
                 push_pipe(
                     pipes,
@@ -708,24 +712,28 @@ impl DFlashGpu {
                     &keep[i_dummy],
                 )?,
             );
-            let p8 = push_pipe(
-                &mut pipes,
-                pipe_q4_mm_acc(
-                    gpu,
-                    lm_fmt,
-                    true,
-                    lm_out_mode,
-                    bm_8,
-                    8,
-                    false,
-                    &keep[i_codes],
-                    &keep[i_params],
-                    &keep[i_x_f16],
-                    &keep[i_logits],
-                    &lm_meta.keep[2],
-                    &keep[i_dummy],
-                )?,
-            );
+            let p8 = if cfg!(target_os = "macos") {
+                push_pipe(
+                    &mut pipes,
+                    pipe_q4_mm_acc(
+                        gpu,
+                        lm_fmt,
+                        true,
+                        lm_out_mode,
+                        bm_8,
+                        8,
+                        false,
+                        &keep[i_codes],
+                        &keep[i_params],
+                        &keep[i_x_f16],
+                        &keep[i_logits],
+                        &lm_meta.keep[2],
+                        &keep[i_dummy],
+                    )?,
+                )
+            } else {
+                p16
+            };
             (
                 short_cap as u32,
                 p16,
@@ -762,24 +770,28 @@ impl DFlashGpu {
                     &keep[i_dummy],
                 )?,
             );
-            let p8 = push_pipe(
-                &mut pipes,
-                pipe_q4_mm_acc(
-                    gpu,
-                    lm_fmt,
-                    true,
-                    lm_out_mode,
-                    bm_8,
-                    8,
-                    false,
-                    &lm_meta.keep[0],
-                    &lm_meta.keep[1],
-                    &keep[i_x_f16],
-                    &keep[i_logits],
-                    &lm_meta.keep[2],
-                    &keep[i_dummy],
-                )?,
-            );
+            let p8 = if cfg!(target_os = "macos") {
+                push_pipe(
+                    &mut pipes,
+                    pipe_q4_mm_acc(
+                        gpu,
+                        lm_fmt,
+                        true,
+                        lm_out_mode,
+                        bm_8,
+                        8,
+                        false,
+                        &lm_meta.keep[0],
+                        &lm_meta.keep[1],
+                        &keep[i_x_f16],
+                        &keep[i_logits],
+                        &lm_meta.keep[2],
+                        &keep[i_dummy],
+                    )?,
+                )
+            } else {
+                p16
+            };
             (full_vocab as u32, p16, p8, None)
         };
         let mm_lm = MmPipes {

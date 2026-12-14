@@ -307,7 +307,7 @@ kernel void main0(
             warp_quant_store(y, lane, g_base + g, g_base + g, b3i, b4f);
         }
         if (hc != 0u && t < hc) {
-            float iv = b0f[src_base + lr + t] * pc.f0;
+            float iv = (stride >= lr + hc) ? (b0f[src_base + lr + t] * pc.f0) : 0.0f;
             b1f[tok_m * hc + t] = 2.0f / (1.0f + exp(-iv));
         }
         return;
@@ -1094,7 +1094,7 @@ kernel void main0(
         return;
     }
 
-    // 23: DFlash2 SwiGLU (`gate_f32 [N, inter]`, `up_f32 [N, inter]` -> `mid_f16 [N, inter]`).
+    // 23: DFlash2 SwiGLU (`gate_f32 [N, inter]`, `up_f32 [N, inter]` -> `mid_f16 [N, inter]`, clamped to finite FP16).
     // Dispatch: ((N * inter / 2 + 255) / 256, 1, 1), 256 threads.
     // b0=gate_f32, b1=up_f32, b2=mid_f16. Push: a0=N*inter/2.
     if (op == Q4_OP_DF2_SWIGLU_F16) {
@@ -1102,8 +1102,8 @@ kernel void main0(
         if (p2 >= pc.a0) return;
         float g0 = b0f[p2 * 2u], g1 = b0f[p2 * 2u + 1u];
         float u0 = b1f[p2 * 2u], u1 = b1f[p2 * 2u + 1u];
-        float v0 = (g0 / (1.0f + exp(-g0))) * u0;
-        float v1 = (g1 / (1.0f + exp(-g1))) * u1;
+        float v0 = clamp((g0 / (1.0f + exp(-g0))) * u0, -65504.0f, 65504.0f);
+        float v1 = clamp((g1 / (1.0f + exp(-g1))) * u1, -65504.0f, 65504.0f);
         reinterpret_cast<device uint*>(b2f)[p2] = as_type<uint>(half2(half(v0), half(v1)));
         return;
     }
