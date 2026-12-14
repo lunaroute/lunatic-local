@@ -3705,8 +3705,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_idx_score_tc_fp16(co
     uint32_t n_pool_max = (pos0 + (uint32_t)a.m) >> 2;
     if (n_pool_max <= (uint32_t)a.top_blk) return;
 
-    int blk_group = (int)blockIdx.x * 256;
-    int tok_base = (int)blockIdx.y * 16;
+    // Grid is [M-tiles, pool-tiles] (x-fastest): all M-tiles of a pool-tile are co-resident, so the
+    // 25 MB K pool is read from DRAM once per layer and served from L2 for the other 63 M-tiles.
+    int tok_base = (int)blockIdx.x * 16;
+    int blk_group = (int)blockIdx.y * 256;
     if ((uint32_t)blk_group >= n_pool_max || tok_base >= a.m) return;
 
     __shared__ __align__(128) uint16_t s_q[64][136];
@@ -3819,6 +3821,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_idx_score_tc_fp16(co
 // Reads `uint16_t` scores directly via `uint4` (8 scores/load, -50% DRAM reads + ZERO `__float2half` conversions!).
 extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_fp16(const __grid_constant__ Q4QsaArgs a) {
     __shared__ uint32_t sm_hist[256];
+    __shared__ uint32_t sm_hist_w[8][256];
     __shared__ uint32_t sm_piv_hi;
     __shared__ uint32_t sm_rem_hi;
     __shared__ uint32_t sm_piv_u16;
@@ -3832,11 +3835,13 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_fp16(const 
     if (n_pool <= top_k) return;
 
     int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
     int max_pool = a.ctx >> 2;
     const uint16_t* scores = ((const uint16_t*)a.idx_scores) + (int64_t)m * max_pool;
     uint32_t n_vec = n_pool >> 3;
 
-    sm_hist[tid] = 0u;
+    #pragma unroll
+    for (int i = tid; i < 8 * 256; i += 256) ((uint32_t*)sm_hist_w)[i] = 0u;
     __syncthreads();
     const uint4* s_u4 = (const uint4*)scores;
     for (uint32_t vi = (uint32_t)tid; vi < n_vec; vi += 256u) {
@@ -3846,13 +3851,20 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_fp16(const 
         for (int k = 0; k < 4; ++k) {
             uint32_t h0 = w[k] & 0xFFFFu;
             uint32_t h1 = w[k] >> 16;
-            if (h0 != 0u) atomicAdd(&sm_hist[h0 >> 7], 1u);
-            if (h1 != 0u) atomicAdd(&sm_hist[h1 >> 7], 1u);
+            if (h0 != 0u) atomicAdd(&sm_hist_w[wid][h0 >> 7], 1u);
+            if (h1 != 0u) atomicAdd(&sm_hist_w[wid][h1 >> 7], 1u);
         }
     }
     for (uint32_t b = (n_vec << 3) + (uint32_t)tid; b < n_pool; b += 256u) {
         uint32_t h = (uint32_t)__ldg(scores + b);
-        if (h != 0u) atomicAdd(&sm_hist[h >> 7], 1u);
+        if (h != 0u) atomicAdd(&sm_hist_w[wid][h >> 7], 1u);
+    }
+    __syncthreads();
+    if (tid < 256) {
+        uint32_t ssum = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) ssum += sm_hist_w[w][tid];
+        sm_hist[tid] = ssum;
     }
     __syncthreads();
     if (tid == 0) {
@@ -3872,7 +3884,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_fp16(const 
     uint32_t piv_hi = sm_piv_hi;
     uint32_t rem_hi = sm_rem_hi;
 
-    if (tid < 128) sm_hist[tid] = 0u;
+    #pragma unroll
+    for (int i = tid; i < 8 * 128; i += 256) sm_hist_w[i >> 7][i & 127] = 0u;
     __syncthreads();
     for (uint32_t vi = (uint32_t)tid; vi < n_vec; vi += 256u) {
         uint4 u = __ldg(s_u4 + vi);
@@ -3881,13 +3894,20 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_fp16(const 
         for (int k = 0; k < 4; ++k) {
             uint32_t h0 = w[k] & 0xFFFFu;
             uint32_t h1 = w[k] >> 16;
-            if (h0 != 0u && (h0 >> 7) == piv_hi) atomicAdd(&sm_hist[h0 & 127u], 1u);
-            if (h1 != 0u && (h1 >> 7) == piv_hi) atomicAdd(&sm_hist[h1 & 127u], 1u);
+            if (h0 != 0u && (h0 >> 7) == piv_hi) atomicAdd(&sm_hist_w[wid][h0 & 127u], 1u);
+            if (h1 != 0u && (h1 >> 7) == piv_hi) atomicAdd(&sm_hist_w[wid][h1 & 127u], 1u);
         }
     }
     for (uint32_t b = (n_vec << 3) + (uint32_t)tid; b < n_pool; b += 256u) {
         uint32_t h = (uint32_t)__ldg(scores + b);
-        if (h != 0u && (h >> 7) == piv_hi) atomicAdd(&sm_hist[h & 127u], 1u);
+        if (h != 0u && (h >> 7) == piv_hi) atomicAdd(&sm_hist_w[wid][h & 127u], 1u);
+    }
+    __syncthreads();
+    if (tid < 128) {
+        uint32_t ssum = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) ssum += sm_hist_w[w][tid];
+        sm_hist[tid] = ssum;
     }
     __syncthreads();
     if (tid == 0) {
