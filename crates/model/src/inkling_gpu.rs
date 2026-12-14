@@ -2405,7 +2405,7 @@ impl InklingGpu {
                         },
                     )
                 };
-                let p_gu = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], rw_buf, out_buf)?);
+                let p_gu = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], rw_buf, out_buf, gu_pc.apply_rw)?);
                 ops.push(PrefillOp::MoeGemm { pi: p_gu, push: bytemuck::bytes_of(&gu_pc).to_vec(), gx: ((2 * n_ff) as u32).div_ceil(64), bar: true });
             } else {
                 // Extended expert formats (`Q4_0`, `Q4_1`, `Q5_1`, `Q3_K`, `IQ1_*`, `IQ2_*`, `IQ3_*`, `BF16`, `F16`):
@@ -2451,7 +2451,7 @@ impl InklingGpu {
             } else if is_gemm_moe_fmt(dn_c) {
                 let fmt = misc_fmt(dn_c)?;
                 let nb = (n_ff / dn_c.block_elems() as usize) as u32;
-                let p_dn = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], &bufs[i_exp_w], &bufs[i_dn_out])?);
+                let p_dn = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], &bufs[i_exp_w], &bufs[i_dn_out], dn_rw_mode)?);
                 let pc = PcIdMisc { n_rows: e as u32, n_blocks: nb, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: dn_rw_mode };
                 ops.push(PrefillOp::MoeGemm { pi: p_dn, push: bytemuck::bytes_of(&pc).to_vec(), gx: (e as u32).div_ceil(64), bar: true });
             } else {

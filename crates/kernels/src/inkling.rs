@@ -16,6 +16,12 @@ pub const GEMM_KQ_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ge
 pub const GEMM_NVFP4_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe.spv"));
 pub const GEMM_NVFP4_MOE_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe_wmma.spv"));
 pub const GEMM_MISC_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_misc_moe.spv"));
+pub const INK_OPS_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_ops_sc.spv"));
+pub const INK_ATTN_PREFILL_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_attn_prefill_sc.spv"));
+pub const INK_ATTN_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_attn_sc.spv"));
+pub const INK_KV_PREP_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_kv_prep_sc.spv"));
+pub const GEMM_F32_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32_sc.spv"));
+pub const GEMM_MISC_MOE_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_misc_moe_sc.spv"));
 pub const GEMM_MISC_MOE_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_misc_moe_wmma.spv"));
 pub const INK_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_ops.spv"));
 pub const INK_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_attn.spv"));
@@ -23,6 +29,7 @@ pub const INK_ATTN_PREFILL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), 
 pub const INK_ATTN_PREFILL_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_attn_prefill_wmma.spv"));
 pub const INK_KV_PREP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink_kv_prep.spv"));
 pub const DSPARK_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dspark_ops.spv"));
+pub const DSPARK_OPS_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dspark_ops_sc.spv"));
 
 pub const DS_CTX_MIX_NORM_Q: u32 = 0;
 pub const DS_KV_INJECT_ROPE: u32 = 1;
@@ -199,7 +206,15 @@ pub fn gemm_nvfp4_tile_n(_gpu: &Gpu) -> u32 {
 }
 
 pub fn pipe_gemm_f32(gpu: &Gpu, w: &Buf, x: &Buf, out: &Buf) -> Result<Pipe> {
-    gpu.new_pipe(GEMM_F32_SPV, &[w, x, out], 20, 128, &[])
+    // `LUNATIC_GEMM_F32_NATIVE` (default ON): native Metal port of `gemm_f32.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_GEMM_F32_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
+    gpu.new_pipe(if native { GEMM_F32_SPV } else { GEMM_F32_SC_SPV }, &[w, x, out], 20, 128, &[])
 }
 
 pub fn pipe_gemm_q8(gpu: &Gpu, codes: &Buf, params: &Buf, q8: &Buf, sa: &Buf, out: &Buf) -> Result<Pipe> {
@@ -299,7 +314,16 @@ pub fn pipe_gemm_misc_moe(
     sorted_slots: &Buf,
     r_weight: &Buf,
     out: &Buf,
+    apply_rw: u32,
 ) -> Result<Pipe> {
+    // `LUNATIC_MISC_MOE_NATIVE` (default ON): native Metal `simdgroup_matrix` kernel for FMT 0..=5 + apply_rw 0/1.
+    // `=0` reverts to the SPIRV-Cross path for all formats (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_MISC_MOE_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
     if gpu.coop_mat_i8_rdna3 {
         gpu.new_pipe_sg(
             GEMM_MISC_MOE_WMMA_SPV,
@@ -309,9 +333,19 @@ pub fn pipe_gemm_misc_moe(
             &[(0, fmt)],
             Some(32),
         )
-    } else {
+    } else if native && fmt <= 5 && apply_rw <= 1 {
+        // Native Metal kernel on macOS (SPIRV-Cross elsewhere); both are correct for FMT 0..=5.
         gpu.new_pipe(
             GEMM_MISC_MOE_SPV,
+            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
+            20,
+            128,
+            &[(0, fmt)],
+        )
+    } else {
+        // SPIRV-Cross fallback (Q6_K / Q2_K split-halves scales, fused SiTU, atomic down).
+        gpu.new_pipe(
+            GEMM_MISC_MOE_SC_SPV,
             &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
             20,
             256,
@@ -489,7 +523,15 @@ pub fn pipe_dspark_op(
     b7: &Buf,
     b8: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(DSPARK_OPS_SPV, &[b0, b1, b2, b3, b4, b5, b6, b7, b8], 32, 256, &[(0, op)])
+    // `LUNATIC_DSPARK_OPS_NATIVE` (default ON): native Metal port of `dspark_ops.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_DSPARK_OPS_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
+    gpu.new_pipe(if native { DSPARK_OPS_SPV } else { DSPARK_OPS_SC_SPV }, &[b0, b1, b2, b3, b4, b5, b6, b7, b8], 32, 256, &[(0, op)])
 }
 
 pub fn pipe_ink_op(gpu: &Gpu, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, b5: &Buf) -> Result<Pipe> {
@@ -505,7 +547,19 @@ pub fn pipe_ink_op_spec(gpu: &Gpu, op: u32, b0: &Buf, b1: &Buf, b2: &Buf, b3: &B
 /// Specialized `ink_ops` pipeline for batched `m`-token execution (spec consts: 0=op, 1=batch_m).
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_ink_op_m(gpu: &Gpu, op: u32, m: u32, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, b5: &Buf) -> Result<Pipe> {
-    gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op), (1, m)])
+    // `LUNATIC_INK_OPS_NATIVE` (default ON): native Metal port of `ink_ops.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_INK_OPS_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
+    if native {
+        gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op), (1, m)])
+    } else {
+        gpu.new_pipe(INK_OPS_SC_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op), (1, m)])
+    }
 }
 
 #[repr(C)]
@@ -555,8 +609,16 @@ pub fn pipe_ink_kv_prep_m(
     v_cache: &Buf,
     frame: &Buf,
 ) -> Result<Pipe> {
+    // `LUNATIC_KV_PREP_NATIVE` (default ON): native Metal port of `ink_kv_prep.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_KV_PREP_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
     gpu.new_pipe(
-        INK_KV_PREP_SPV,
+        if native { INK_KV_PREP_SPV } else { INK_KV_PREP_SC_SPV },
         &[k_raw, v_raw, k_cw, v_cw, k_dyn, v_dyn, conv_state, k_cache, v_cache, frame],
         40,
         128,
@@ -579,8 +641,16 @@ pub fn pipe_ink_attn(
     q8_out: &Buf,
     sa_out: &Buf,
 ) -> Result<Pipe> {
+    // `LUNATIC_ATTN_NATIVE` (default ON): native Metal port of `ink_attn.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_ATTN_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
     gpu.new_pipe(
-        INK_ATTN_SPV,
+        if native { INK_ATTN_SPV } else { INK_ATTN_SC_SPV },
         &[b0, b1, k_cache, v_cache, rel_bias, sinks, out, frame, gate, q8_out, sa_out],
         40,
         256,
@@ -604,8 +674,14 @@ pub fn pipe_ink_attn_spec(
     q8_out: &Buf,
     sa_out: &Buf,
 ) -> Result<Pipe> {
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_ATTN_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
     gpu.new_pipe(
-        INK_ATTN_SPV,
+        if native { INK_ATTN_SPV } else { INK_ATTN_SC_SPV },
         &[b0, b1, k_cache, v_cache, rel_bias, sinks, out, frame, gate, q8_out, sa_out],
         40,
         256,
@@ -629,9 +705,19 @@ pub fn pipe_ink_attn_prefill(
     sa_out: &Buf,
 ) -> Result<Pipe> {
     let bufs = [b0, b1, k_cache, v_cache, rel_bias, sinks, out, frame, gate, q8_out, sa_out];
+    // `LUNATIC_ATTN_PREFILL_NATIVE` (default ON): native Metal port of `ink_attn_prefill.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_ATTN_PREFILL_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
     if gpu.coop_mat_f16 && gpu.coop_mat_i8_rdna3 {
         gpu.new_pipe_sg(INK_ATTN_PREFILL_WMMA_SPV, &bufs, 40, 128, &[], Some(32))
-    } else {
+    } else if native {
         gpu.new_pipe(INK_ATTN_PREFILL_SPV, &bufs, 40, 256, &[])
+    } else {
+        gpu.new_pipe(INK_ATTN_PREFILL_SC_SPV, &bufs, 40, 256, &[])
     }
 }

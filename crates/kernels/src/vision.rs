@@ -4,6 +4,7 @@ use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
 
 pub const VIT_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vit_ops.spv"));
+pub const VIT_OPS_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vit_ops_sc.spv"));
 pub const VIT_FA_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vit_fa_xmx.spv"));
 
 pub const VIT_OP_LAYERNORM_F16: u32 = 0;
@@ -26,8 +27,16 @@ pub fn pipe_vit_op(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
+    // `LUNATIC_VIT_OPS_NATIVE` (default ON): native Metal port of `vit_ops.comp`.
+    // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| {
+        std::env::var("LUNATIC_VIT_OPS_NATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
     gpu.new_pipe_sg(
-        VIT_OPS_SPV,
+        if native { VIT_OPS_SPV } else { VIT_OPS_SC_SPV },
         &[b0, b1, b2, b3, b4, b5, b6, b7],
         32,
         256,
