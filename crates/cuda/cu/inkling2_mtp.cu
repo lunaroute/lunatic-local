@@ -2396,6 +2396,14 @@ LF_DEV uint32_t ink2_e4m3x2_to_bf16x2(uint16_t pair) {
     return lf_e4m3x2_to_bf16x2_u32(pair);
 }
 
+// Table form of `ink2_e4m3x2_to_bf16x2` (`lut[i] = bf16(e4m3(i))`, built by the caller with
+// `ink2_e4m3x2_to_bf16x2(i) & 0xffff`): the software E4M3->BF16 sequence is ~36 integer ops
+// (sm_86 has no hw fp8 convert), which left the small-M GEMM ALU-bound (ncu: ALU 65%,
+// issue slots 47%). Two lookups replace it; bit-identical by construction.
+LF_DEV uint32_t ink2_e4m3x2_bf16x2_lut(uint32_t pair, const uint16_t* lut) {
+    return (uint32_t)lut[pair & 0xffu] | ((uint32_t)lut[(pair >> 8) & 0xffu] << 16);
+}
+
 // 4x4 in-warp butterfly transpose across `t = lane & 3` turning one coalesced 16B `uint4` row load
 // (`32` BF16 cols per `g = lane >> 2`) into 4 `HMMA.16816.BF16` `B` operands (`ks=0 b0,b1`, `ks=1 b0,b1`).
 LF_DEV void ink2_transpose_4x4_b32(uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3, int t) {
@@ -3484,6 +3492,12 @@ __device__ __forceinline__ void ink2_rows_gemm_nt128_body(const Ink2RowsGemmArgs
 
     issue(0);
     issue(1);
+    // Build the E4M3->BF16 table while the first stages are already in flight (512 B of shared).
+    __shared__ uint16_t s_e4m3_lut[256];
+    for (int li = tid; li < 256; li += (int)blockDim.x) {
+        s_e4m3_lut[li] = (uint16_t)(ink2_e4m3x2_to_bf16x2((uint16_t)li) & 0xffffu);
+    }
+    __syncthreads();
     if (a.seg_count > 0) {
         lf_pdl_wait();
     }
@@ -3542,10 +3556,10 @@ __device__ __forceinline__ void ink2_rows_gemm_nt128_body(const Ink2RowsGemmArgs
             }
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                uint32_t a0 = ink2_e4m3x2_to_bf16x2((uint16_t)(aw[q] & 0xffffu));
-                uint32_t a1 = ink2_e4m3x2_to_bf16x2((uint16_t)(bw[q] & 0xffffu));
-                uint32_t a2 = ink2_e4m3x2_to_bf16x2((uint16_t)(aw[q] >> 16));
-                uint32_t a3 = ink2_e4m3x2_to_bf16x2((uint16_t)(bw[q] >> 16));
+                uint32_t a0 = ink2_e4m3x2_bf16x2_lut(aw[q] & 0xffffu, s_e4m3_lut);
+                uint32_t a1 = ink2_e4m3x2_bf16x2_lut(bw[q] & 0xffffu, s_e4m3_lut);
+                uint32_t a2 = ink2_e4m3x2_bf16x2_lut(aw[q] >> 16, s_e4m3_lut);
+                uint32_t a3 = ink2_e4m3x2_bf16x2_lut(bw[q] >> 16, s_e4m3_lut);
                 if (is_mxfp8) {
                     a0 = ink2_bf16x2_mul_u32(a0, scale_a);
                     a1 = ink2_bf16x2_mul_u32(a1, scale_b);
@@ -4285,6 +4299,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x12
     int n_steps = K >> 6;
     int k32_steps = K >> 5;
 
+    // E4M3 -> BF16 table in shared (512 B), built with the same helper the scalar sequence used, so the
+    // unpack below is bit-identical. sm_86 has no hw fp8 cvt; the ~36-op software sequence per pair was
+    // most of this kernel's instruction count (4 pairs per thread per K-step vs ~16 HMMA).
+    __shared__ __align__(16) uint16_t s_e4m3_lut[256];
+    if (tid < 256) {
+        s_e4m3_lut[tid] = (uint16_t)(lf_e4m3x2_to_bf16x2_u32((uint16_t)tid) & 0xffffu);
+    }
+    __syncthreads();
+
     const bf16_t* xb = (const bf16_t*)a.x_q;
     int nr_w = tid >> 1;      // 0..127
     int tk32 = tid & 1;       // 0..1 (32 E4M3 weights = 1 MXFP8 block per thread!)
@@ -4304,13 +4327,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x12
         }
     }
 
-    auto unpack_e4m3_x8_bf16 = [](uint4 raw, bool scale_en, uint32_t sc2, bf16_t* dst16) {
+    auto unpack_e4m3_x8_bf16 = [](uint4 raw, bool scale_en, uint32_t sc2, const uint16_t* lut, bf16_t* dst16) {
         uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             uint32_t w = words[j];
-            uint32_t b0 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(w & 0xFFFFu));
-            uint32_t b1 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(w >> 16));
+            uint32_t b0 = (uint32_t)lut[w & 0xffu] | ((uint32_t)lut[(w >> 8) & 0xffu] << 16);
+            uint32_t b1 = (uint32_t)lut[(w >> 16) & 0xffu] | ((uint32_t)lut[(w >> 24) & 0xffu] << 16);
             if (scale_en) {
 #if LF_ARCH >= 800
                 asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(b0) : "r"(b0), "r"(sc2), "r"(0u));
@@ -4361,8 +4384,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x12
                 uint16_t sb_bf = (uint16_t)(__float_as_uint(sc) >> 16);
                 sc2 = (uint32_t)sb_bf | ((uint32_t)sb_bf << 16);
             }
-            unpack_e4m3_x8_bf16(w0, is_mxfp8_w, sc2, wd + 0);
-            unpack_e4m3_x8_bf16(w1, is_mxfp8_w, sc2, wd + 16);
+            unpack_e4m3_x8_bf16(w0, is_mxfp8_w, sc2, s_e4m3_lut, wd + 0);
+            unpack_e4m3_x8_bf16(w1, is_mxfp8_w, sc2, s_e4m3_lut, wd + 16);
         } else {
             *(uint4*)(wd + 0)  = make_uint4(0u, 0u, 0u, 0u);
             *(uint4*)(wd + 8)  = make_uint4(0u, 0u, 0u, 0u);

@@ -680,10 +680,15 @@ LF_KERNEL(tp2_dma_sum_bf16, Tp2AllReduceArgs) {
 // Vocab-parallel greedy + `--spec-margin` reducer (`grid = [1, 1, 1], block = [256, 1, 1]`, `rows <= 64`):
 // Each rank reduces its local `[rows, local_vocab]` slice, exchanges `16 bytes/row` (`Tp2VocabPacket`),
 // and deterministically picks the global argmax (with exact `--spec-margin` draft check) on both ranks!
+// Row-parallel vocab argmax (`grid = [rows, 1, 1], block = [256, 1, 1]`).
+// Each CTA owns one row (old version looped over all `rows` serially in a single CTA on one SM —
+// ~200x off the bandwidth floor). Float4-vectorized scan; grid-wide arrive on `cta_arrive[slot]`
+// (same protocol as `tp2_push_sum_fp8`) so the release flag is set only after every row's packet
+// is written, then each CTA merges its own row.
 LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
     __shared__ float s_val[8];
     __shared__ int32_t s_idx[8];
-    __shared__ Tp2VocabPacket my_pkts[64];
+    __shared__ Tp2VocabPacket s_lp;
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
@@ -691,119 +696,153 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
     int slot = a.sync_idx & (TP2_RING_SLOTS - 1);
     uint64_t seq = a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
 
+    int rows = min(a.rows, 64);
+    int r = (int)blockIdx.x;
+    if (r >= rows) {
+        return;
+    }
+
     Tp2VocabPacket* rem_pkt = a.remote_pkt_base + slot * 64;
     const Tp2VocabPacket* loc_pkt = a.local_pkt_base + slot * 64;
     uint64_t* rem_flag = a.remote_flags + slot * 16;
     const uint64_t* loc_flag = a.local_flags + slot * 16;
 
-    int rows = min(a.rows, 64);
-
-    for (int r = 0; r < rows; ++r) {
-        const float* lrow = a.local_logits + (int64_t)r * a.local_vocab;
-        float best_v = -INFINITY;
-        int32_t best_i = a.vocab_offset;
-        if (a._pad == 2 && a.draft_toks != nullptr) {
-            // Fast path: `local_logits` = stage1 part_vals[local_vocab], `draft_toks` = stage1 part_idxs[local_vocab]!
-            const int32_t* idx_row = a.draft_toks + (int64_t)r * a.local_vocab;
-            for (int c = tid; c < a.local_vocab; c += 256) {
-                int glob_id = a.vocab_offset + idx_row[c];
-                float v = lrow[c];
-                if (v > best_v || (v == best_v && glob_id < best_i)) {
-                    best_v = v;
-                    best_i = glob_id;
-                }
-            }
-        } else {
-            for (int c = tid; c < a.local_vocab; c += 256) {
-                int glob_id = a.vocab_offset + c;
-                if (a.unpadded_vocab > 0 && glob_id >= a.unpadded_vocab) continue;
-                float v = lrow[c];
-                if (v > best_v || (v == best_v && glob_id < best_i)) {
-                    best_v = v;
-                    best_i = glob_id;
-                }
+    const float* lrow = a.local_logits + (int64_t)r * a.local_vocab;
+    const int V = a.local_vocab;
+    float best_v = -INFINITY;
+    int32_t best_i = a.vocab_offset;
+    if (a._pad == 2 && a.draft_toks != nullptr) {
+        // Fast path: `local_logits` = stage1 part_vals, `draft_toks` = stage1 part_idxs.
+        const int32_t* idx_row = a.draft_toks + (int64_t)r * V;
+        for (int c = tid; c < V; c += 256) {
+            int glob_id = a.vocab_offset + idx_row[c];
+            float v = lrow[c];
+            if (v > best_v || (v == best_v && glob_id < best_i)) {
+                best_v = v;
+                best_i = glob_id;
             }
         }
-        // Warp reduce (tie-break toward smaller token ID!)
+    } else if ((((uintptr_t)lrow) & 15u) == 0u) {
+        // Vectorized scan: 4 floats per 16B load.
+        const float4* lrow4 = (const float4*)lrow;
+        const int n4 = V >> 2;
+        const int unp = a.unpadded_vocab;
+        for (int c = tid; c < n4; c += 256) {
+            float4 f = lrow4[c];
+            int g = a.vocab_offset + (c << 2);
+            if (unp > 0 && g + 3 >= unp) {
+                if (g + 0 < unp && (f.x > best_v || (f.x == best_v && g < best_i))) { best_v = f.x; best_i = g; }
+                if (g + 1 < unp && (f.y > best_v || (f.y == best_v && g + 1 < best_i))) { best_v = f.y; best_i = g + 1; }
+                if (g + 2 < unp && (f.z > best_v || (f.z == best_v && g + 2 < best_i))) { best_v = f.z; best_i = g + 2; }
+                if (g + 3 < unp && (f.w > best_v || (f.w == best_v && g + 3 < best_i))) { best_v = f.w; best_i = g + 3; }
+            } else {
+                if (f.x > best_v || (f.x == best_v && g < best_i)) { best_v = f.x; best_i = g; }
+                if (f.y > best_v || (f.y == best_v && g + 1 < best_i)) { best_v = f.y; best_i = g + 1; }
+                if (f.z > best_v || (f.z == best_v && g + 2 < best_i)) { best_v = f.z; best_i = g + 2; }
+                if (f.w > best_v || (f.w == best_v && g + 3 < best_i)) { best_v = f.w; best_i = g + 3; }
+            }
+        }
+        for (int c = (n4 << 2) + tid; c < V; c += 256) {
+            int glob_id = a.vocab_offset + c;
+            if (unp > 0 && glob_id >= unp) continue;
+            float v = lrow[c];
+            if (v > best_v || (v == best_v && glob_id < best_i)) { best_v = v; best_i = glob_id; }
+        }
+    } else {
+        for (int c = tid; c < V; c += 256) {
+            int glob_id = a.vocab_offset + c;
+            if (a.unpadded_vocab > 0 && glob_id >= a.unpadded_vocab) continue;
+            float v = lrow[c];
+            if (v > best_v || (v == best_v && glob_id < best_i)) {
+                best_v = v;
+                best_i = glob_id;
+            }
+        }
+    }
+    // Warp reduce (tie-break toward smaller token ID!)
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
-            int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-            if (ov > best_v || (ov == best_v && oi < best_i)) {
-                best_v = ov;
-                best_i = oi;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        s_val[wid] = best_v;
+        s_idx[wid] = best_i;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float bv = (lane < 8) ? s_val[lane] : -INFINITY;
+        int32_t bi = (lane < 8) ? s_idx[lane] : 0x7fffffff;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
             }
         }
         if (lane == 0) {
-            s_val[wid] = best_v;
-            s_idx[wid] = best_i;
-        }
-        __syncthreads();
-        if (wid == 0) {
-            float bv = (lane < 8) ? s_val[lane] : -INFINITY;
-            int32_t bi = (lane < 8) ? s_idx[lane] : 0x7fffffff;
-#pragma unroll
-            for (int off = 4; off > 0; off >>= 1) {
-                float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-                int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
-                if (ov > bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
+            float dv = -INFINITY;
+            if (a._pad != 2 && a.draft_toks != nullptr) {
+                int dt = a.draft_toks[r];
+                if (dt >= a.vocab_offset && dt < a.vocab_offset + V) {
+                    dv = lrow[dt - a.vocab_offset];
                 }
             }
-            if (lane == 0) {
-                float dv = -INFINITY;
-                if (a._pad != 2 && a.draft_toks != nullptr) {
-                    int dt = a.draft_toks[r];
-                    if (dt >= a.vocab_offset && dt < a.vocab_offset + a.local_vocab) {
-                        dv = lrow[dt - a.vocab_offset];
-                    }
-                }
-                Tp2VocabPacket p;
-                p.max_val = bv;
-                p.best_tok = bi;
-                p.draft_val = dv;
-                p._pad = 0;
-                my_pkts[r] = p;
-                tp2_st_wt_u4(((uint4*)rem_pkt) + r, *(const uint4*)&p);
-            }
+            Tp2VocabPacket p;
+            p.max_val = bv;
+            p.best_tok = bi;
+            p.draft_val = dv;
+            p._pad = 0;
+            s_lp = p;
+            tp2_st_wt_u4(((uint4*)rem_pkt) + r, *(const uint4*)&p);
         }
-        __syncthreads();
     }
+    __syncthreads();
 
+    // Grid-wide arrive on `cta_arrive[slot]` (same protocol as `tp2_push_sum_fp8`): the release
+    // flag is published only after every row's packet has been written by its CTA.
     if (tid == 0) {
         __threadfence_system();
-        tp2_st_release_sys_u64(rem_flag, seq);
+        if (gridDim.x == 1) {
+            tp2_st_release_sys_u64(rem_flag, seq);
+        } else {
+            uint32_t prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+            if (prev + 1u == gridDim.x) {
+                a.state->cta_arrive[slot] = 0u;
+                __threadfence_system();
+                tp2_st_release_sys_u64(rem_flag, seq);
+            }
+        }
         while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
     }
     __syncthreads();
 
-    if (tid < rows) {
-        // Recompute/load local packet for row `tid`? Note `my_pkts[r]` was only populated on `tid == 0`!
-        // Let thread 0 merge all `rows` (`<= 64` = `< 0.5 us`!), zero register array pressure across 256 threads!
-    }
     if (tid == 0) {
-        for (int r = 0; r < rows; ++r) {
-            Tp2VocabPacket lp = my_pkts[r];
-            uint4 pu4 = tp2_ld_cv_u4(((const uint4*)loc_pkt) + r);
-            Tp2VocabPacket pp = *(const Tp2VocabPacket*)&pu4;
-            float best_v = lp.max_val;
-            int32_t best_i = lp.best_tok;
-            if (pp.max_val > best_v || (pp.max_val == best_v && pp.best_tok < best_i)) {
-                best_v = pp.max_val;
-                best_i = pp.best_tok;
-            }
-            if (a._pad != 2 && a.draft_toks != nullptr && a.spec_margin > 0.f && (a._pad == 0 || r + 1 < rows)) {
-                int dt = a.draft_toks[r];
-                float dv = fmaxf(lp.draft_val, pp.draft_val);
-                if (dt >= 0 && (a.unpadded_vocab <= 0 || dt < a.unpadded_vocab) && isfinite(dv)) {
-                    if (best_v - dv <= a.spec_margin) {
-                        best_i = dt;
-                    }
+        Tp2VocabPacket lp = s_lp;
+        uint4 pu4 = tp2_ld_cv_u4(((const uint4*)loc_pkt) + r);
+        Tp2VocabPacket pp = *(const Tp2VocabPacket*)&pu4;
+        float best_v = lp.max_val;
+        int32_t best_i = lp.best_tok;
+        if (pp.max_val > best_v || (pp.max_val == best_v && pp.best_tok < best_i)) {
+            best_v = pp.max_val;
+            best_i = pp.best_tok;
+        }
+        if (a._pad != 2 && a.draft_toks != nullptr && a.spec_margin > 0.f && (a._pad == 0 || r + 1 < rows)) {
+            int dt = a.draft_toks[r];
+            float dv = fmaxf(lp.draft_val, pp.draft_val);
+            if (dt >= 0 && (a.unpadded_vocab <= 0 || dt < a.unpadded_vocab) && isfinite(dv)) {
+                if (best_v - dv <= a.spec_margin) {
+                    best_i = dt;
                 }
             }
-            a.out_toks[r] = best_i;
         }
+        a.out_toks[r] = best_i;
     }
 }
 

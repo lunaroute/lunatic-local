@@ -1655,11 +1655,11 @@ impl CudaEngine {
         }
     }
 
-    /// Tokens restored from the GPU prefix cache by the most recent `chat_stream` call
-    /// (0 for Inkling, which resets instead of restoring).
+    /// Tokens restored from the GPU prefix cache by the most recent `chat_stream` call.
     pub fn last_prefix_hit(&self) -> usize {
         match self {
-            Self::InklingTp1(_) | Self::InklingTp2(_) => 0,
+            Self::InklingTp1(r) => r.last_prefix_hit(),
+            Self::InklingTp2(tp) => tp.rank0.last_prefix_hit(),
             Self::Qwen4Tp1 { runner, .. } => runner.last_prefix_hit,
             Self::Qwen4Tp2(tp) => tp.rank0.last_prefix_hit,
             Self::FlintTp1(r) => r.last_prefix_hit,

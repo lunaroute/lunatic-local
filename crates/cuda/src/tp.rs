@@ -551,7 +551,7 @@ impl TpRankEndpoints {
             spec_margin,
             _pad: verify_skip_last,
         };
-        unsafe { kernels.launch("tp2_vocab_argmax_reduce", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut a) }
+        unsafe { kernels.launch("tp2_vocab_argmax_reduce", &LaunchConfig::new([rows.max(1) as u32, 1, 1], [256, 1, 1], stream), &mut a) }
     }
 
     #[allow(clippy::too_many_arguments)]

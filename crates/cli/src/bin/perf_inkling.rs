@@ -59,6 +59,8 @@ fn run_cuda(
     niah_len: usize,
     ppl_path: Option<String>,
     verify_parity: bool,
+    prompt_override: Option<String>,
+    effort_override: Option<String>,
 ) -> Result<()> {
     let tok = if model_path.is_dir() {
         Tokenizer::from_hf_dir(model_path)?
@@ -381,27 +383,51 @@ fn run_cuda(
         return Ok(());
     }
 
-    let prompt_str = serve::Engine::render_chat_inkling(
-        None,
-        &[(
-            "user".to_string(),
-            "Write a concise Python implementation of binary search and explain its time complexity step by step.".to_string(),
-        )],
-    );
+    let prompt_str = match prompt_override {
+        Some(p) => serve::Engine::render_chat_inkling_effort(
+            None,
+            &[("user".to_string(), p)],
+            effort_override.as_deref(),
+        ),
+        None => serve::Engine::render_chat_inkling(
+            None,
+            &[(
+                "user".to_string(),
+                "Write a concise Python implementation of binary search and explain its time complexity step by step.".to_string(),
+            )],
+        ),
+    };
     let prompt = tok.encode(&prompt_str)?;
 
     // Warmup pass (captures both m=1 and bs=8 CUDA Graphs!)
     runner.reset()?;
-    let _ = runner.generate_stream(&prompt, 24, None, &mut |_| true)?;
+    let args: Vec<String> = std::env::args().collect();
+    let flag_str = |name: &str| -> Option<String> {
+        args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+    };
+    let flag_u32 = |name: &str, default: u32| -> u32 {
+        flag_str(name).and_then(|v| v.parse().ok()).unwrap_or(default)
+    };
+    let temp = flag_str("--temp").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let seed = flag_u32("--seed", 1) as u64;
+    let cuda_sc = (temp > 0.0).then(|| cuda::CudaSampleCfg { temp, top_k: 40, top_p: 0.95, min_p: 0.0 });
+    let sample_arg = cuda_sc.as_ref().map(|sc| (sc, seed));
+    let _ = runner.generate_stream(&prompt, 24, sample_arg, &mut |_| true)?;
 
     // Timed steady-state pass (CUDA Graphs hot)
     runner.reset()?;
     let t_wall = std::time::Instant::now();
-    let (out, stats) = runner.generate_stream(&prompt, n_iters as usize, None, &mut |_| true)?;
+    let (out, stats) = runner.generate_stream(&prompt, n_iters as usize, sample_arg, &mut |_| true)?;
     let wall = t_wall.elapsed().as_secs_f64();
     let decode_wall = (wall - stats.prefill_secs).max(1e-6);
     let n_gen = out.len();
     let vram_after = runner.vram_used_bytes() as f64 / (1u64 << 30) as f64;
+    if std::env::args().any(|a| a == "--dump-tokens") {
+        println!("tokens: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
+        if let Ok(text) = tok.decode(&out) {
+            println!("text: {text}");
+        }
+    }
 
     if runner.has_mtp() {
         let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
@@ -464,7 +490,9 @@ OPTIONS:
   --verify-parity                 Run greedy parity verification fixtures
   --temp <F>                      Sampling temperature (0 = greedy) [default: 0]
   --seed <N>                      Sampling seed [default: 1]
-  --dump-tokens                   Print generated token ids (space-separated)",
+  --dump-tokens                   Print generated token ids (space-separated)
+  --prompt <TEXT>                 Override the bench prompt (diagnostic)
+  --effort <LEVEL>                reasoning_effort for --prompt (e.g. low|medium|high|max)",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -502,6 +530,8 @@ OPTIONS:
     let tp_size = flag_u32("--tp", 1).max(1) as usize;
     let devices_spec = flag_str("--devices");
     let draft_opt = flag_str("--draft");
+    let prompt_override = flag_str("--prompt");
+    let effort_override = flag_str("--effort");
     if let Some(sm) = flag_str("--spec-margin") {
         std::env::set_var("INK_SPEC_MARGIN", sm);
     }
@@ -539,6 +569,8 @@ OPTIONS:
                 niah_len,
                 ppl_path,
                 verify_parity,
+                prompt_override,
+                effort_override,
             );
         }
         #[cfg(not(feature = "cuda"))]

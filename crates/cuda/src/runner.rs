@@ -19,6 +19,8 @@ pub struct TpInklingDraftSync {
     seq: AtomicU64,
     aborted: AtomicBool,
     slots: [[AtomicU32; 2 + MAX_SPEC_WIDTH]; 4],
+    verdict_seq: AtomicU64,
+    verdict_slots: [[AtomicU32; 1 + MAX_SPEC_WIDTH]; 4],
     mismatches: AtomicU64,
 }
 
@@ -28,8 +30,42 @@ impl TpInklingDraftSync {
             seq: AtomicU64::new(0),
             aborted: AtomicBool::new(false),
             slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
+            verdict_seq: AtomicU64::new(0),
+            verdict_slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             mismatches: AtomicU64::new(0),
         }
+    }
+
+    /// Rank 0 publishes the sampled round's verdict (`emitted` tokens) so Rank 1 never
+    /// samples independently — eliminates cross-rank emitted-count divergence by construction.
+    /// `round1 == 0` carries the initial anchor.
+    #[inline]
+    pub fn publish_verdict(&self, round1: u64, emitted: usize, toks: &[u32]) {
+        let s = &self.verdict_slots[(round1 as usize) & 3];
+        s[0].store(emitted as u32, Ordering::Relaxed);
+        for (i, &t) in toks.iter().enumerate().take(MAX_SPEC_WIDTH) {
+            s[1 + i].store(t, Ordering::Relaxed);
+        }
+        self.verdict_seq.store(round1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn wait_verdict(&self, round1: u64, out_toks: &mut [u32; MAX_SPEC_WIDTH]) -> Option<usize> {
+        loop {
+            if self.verdict_seq.load(Ordering::Acquire) >= round1 {
+                break;
+            }
+            if self.aborted.load(Ordering::Acquire) {
+                return None;
+            }
+            std::hint::spin_loop();
+        }
+        let s = &self.verdict_slots[(round1 as usize) & 3];
+        let emitted = (s[0].load(Ordering::Relaxed) as usize).min(MAX_SPEC_WIDTH);
+        for i in 0..emitted {
+            out_toks[i] = s[1 + i].load(Ordering::Relaxed);
+        }
+        Some(emitted)
     }
 
     #[inline]
@@ -200,6 +236,7 @@ pub(crate) struct PrefixCache {
     pub has_mtp: bool,
     pub tokens: Vec<u32>,
     pub host_buf: Option<crate::runtime::HostMappedBuffer>,
+    pub last_hit: usize,
 }
 
 pub const MAX_SPEC_WIDTH: usize = 16;
@@ -451,6 +488,8 @@ pub(crate) struct SingleSlot {
     pub graph_verify_w: [Option<GraphExec>; 6],
     pub round_w_warmed: [bool; MAX_SPEC_WIDTH],
     pub graph_round_w: [Option<GraphExec>; MAX_SPEC_WIDTH],
+    pub round_sampled_warmed: [bool; MAX_SPEC_WIDTH],
+    pub graph_round_sampled: [Option<GraphExec>; MAX_SPEC_WIDTH],
     pub measured_round_ms: [f32; MAX_SPEC_WIDTH],
     pub propose_warmed: bool,
     pub graph_propose: Option<GraphExec>,
@@ -678,6 +717,8 @@ impl SingleSlot {
             graph_verify_w: std::array::from_fn(|_| None),
             round_w_warmed: [false; MAX_SPEC_WIDTH],
             graph_round_w: std::array::from_fn(|_| None),
+            round_sampled_warmed: [false; MAX_SPEC_WIDTH],
+            graph_round_sampled: std::array::from_fn(|_| None),
             measured_round_ms: [
                 2.85, 3.55, 4.15, 4.65, 5.10, 5.55, 5.95, 6.35,
                 6.80, 7.15, 7.50, 7.85, 8.20, 8.55, 8.90, 9.25,
@@ -1558,6 +1599,7 @@ impl InklingCuda {
             has_mtp: false,
             tokens: Vec::new(),
             host_buf: pf_host_buf,
+            last_hit: 0,
         };
         let mut runner = Self {
             ctx,
@@ -2322,6 +2364,11 @@ impl InklingCuda {
         self.slot.mtp_len
     }
 
+    /// Tokens restored from the GPU prefix cache by the most recent `prefill` call (0 on a miss).
+    pub fn last_prefix_hit(&self) -> usize {
+        self.prefix_cache.last_hit
+    }
+
     pub fn spec_graph_captured_for_test(&self) -> (bool, usize) {
         (
             self.slot.graph_spec_round.is_some() || self.slot.graph_round_w.iter().any(Option::is_some),
@@ -2443,11 +2490,14 @@ impl InklingCuda {
                         self.slot.mtp_len = cached_len;
                     }
                     cursor = cached_len;
+                    self.prefix_cache.last_hit = cached_len;
                 } else {
                     self.prefix_cache.valid = false;
+                    self.prefix_cache.last_hit = 0;
                 }
             } else {
                 self.prefix_cache.valid = false;
+                self.prefix_cache.last_hit = 0;
             }
             if cap_taps {
                 if let Some(mtp) = self.mtp.as_mut() {
@@ -2766,6 +2816,8 @@ impl InklingCuda {
         self.slot.spec_round_warmed = false;
         self.slot.propose_warmed = false;
         self.slot.round_w_warmed = [false; MAX_SPEC_WIDTH];
+        self.slot.round_sampled_warmed = [false; MAX_SPEC_WIDTH];
+        self.slot.graph_round_sampled = std::array::from_fn(|_| None);
         self.prefix_cache.valid = false;
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.perturb_for_test(&self.ctx, favored)?;
@@ -2911,6 +2963,29 @@ impl InklingCuda {
         };
         self.launch("ink2_argmax_stage1", [width as u32, num_parts as u32, 1], [256, 1, 1], &mut vra)?;
         self.launch("ink2_argmax_stage2", [width as u32, 1, 1], [64, 1, 1], &mut vra)
+    }
+
+    /// Verify body for the sampled (`temp > 0`) speculative path: full-vocab
+    /// softcapped logits in `d_logits` (no sharded argmax reduce), no on-device
+    /// accept kernel — acceptance is decided host-side via rejection sampling.
+    fn verify_bs_device_body_sampled(&self, width: usize) -> Result<()> {
+        let h = self.cfg.text.hidden_size;
+        let mut emb = Ink2EmbedArgs {
+            tokens: self.slot.draft_toks_ptr(),
+            embed_w: self.weights.embed_w.ptr(),
+            norm_w: self.weights.embed_norm_w.ptr(),
+            out: self.scratch.d_partial.ptr(),
+            num_tokens: width as i32,
+            hidden: h as i32,
+            eps: self.cfg.text.rms_norm_eps,
+            _pad: 0,
+        };
+        self.launch("ink2_embed_lookup", [width as u32, 1, 1], [256, 1, 1], &mut emb)?;
+        self.forward_post_embed_body_ex(width, 0, true, false, true, true, width, None)
+    }
+
+    fn sampled_verify_round_body(&self, width: usize) -> Result<()> {
+        self.verify_bs_device_body_sampled(width)
     }
 
     fn propose_only_device_body(&self) -> Result<()> {
@@ -3071,7 +3146,8 @@ impl InklingCuda {
             bail!("prompt pos {} + len {} exceeds ctx {}", self.slot.pos, ids.len(), self.slot.ctx_cap);
         }
         let greedy = sample.is_none_or(|(sc, _)| sc.temp <= 0.0);
-        let use_spec = greedy && self.mtp.is_some() && self.slot.mtp_len == self.slot.pos;
+        let use_spec = self.mtp.is_some() && self.slot.mtp_len == self.slot.pos && (greedy || (sample.is_some() && !env_flag("INK_NO_SPEC_SAMPLED")));
+        let is_follower = matches!(draft_sync, Some((_, false)));
         let mut rng = sample.map_or(1u64, |(_, seed)| seed.max(1));
 
         let t_pre = std::time::Instant::now();
@@ -3079,11 +3155,25 @@ impl InklingCuda {
             self.prefill(ids, use_spec)?
         } else {
             if ids.len() > 1 {
-                let _ = self.prefill(&ids[..ids.len() - 1], false)?;
+                let _ = self.prefill(&ids[..ids.len() - 1], use_spec)?;
             }
             let pos = self.slot.pos;
-            let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], pos, false)?;
-            sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+            let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], pos, use_spec)?;
+            if is_follower {
+                // Rank 1 follows Rank 0's anchor verdict — never samples independently.
+                let (sync, _) = draft_sync.unwrap();
+                let mut vt = [0u32; MAX_SPEC_WIDTH];
+                let Some(_) = sync.wait_verdict(0, &mut vt) else {
+                    bail!("TP rank 0 aborted during Inkling speculative decode");
+                };
+                vt[0]
+            } else {
+                let a = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+                if let Some((sync, true)) = draft_sync {
+                    sync.publish_verdict(0, 1, &[a]);
+                }
+                a
+            }
         };
         stats.prefill_secs = t_pre.elapsed().as_secs_f64();
 
@@ -3129,7 +3219,7 @@ impl InklingCuda {
                 confs[j] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
             let mut calibration = SpecCalibration::new(self.cfg.text.vocab_size > 65_536);
-            let use_pld = env_flag("INK_PLD");
+            let use_pld = env_flag("INK_PLD") && greedy;
             let use_w16 = !env_flag("INK_NO_W16");
             let unpadded_v = self.cfg.text.unpadded_vocab_size;
             let mut ctx_hist = Vec::with_capacity(ids.len() + max_new);
@@ -3138,7 +3228,6 @@ impl InklingCuda {
             let mut sfx_index = SuffixHashTable::new();
             sfx_index.ingest_from(&ctx_hist, 0);
 
-            let is_follower = matches!(draft_sync, Some((_, false)));
             let mut sync_round = 0u64;
             let mut w_hist = [0u32; MAX_SPEC_WIDTH + 1];
             while out.len() < max_new && self.slot.pos < self.slot.ctx_cap {
@@ -3215,6 +3304,7 @@ impl InklingCuda {
                         }
                     }
                     let burst = env_flag("INK_PROSE_BURST")
+                        && greedy
                         && self.cfg.text.vocab_size > 10_000
                         && w == 1
                         && confs[0] < 0.08
@@ -3234,7 +3324,25 @@ impl InklingCuda {
                 if do_step_m1 {
                     let t_v = std::time::Instant::now();
                     let pos = self.slot.pos;
-                    let tok = self.step_m1(anchor, pos)?;
+                    let tok = if greedy {
+                        self.step_m1(anchor, pos)?
+                    } else if is_follower {
+                        // Rank 1 runs the forward for state, then follows Rank 0's verdict.
+                        let (_, _logits) = self.step_logits_inner(anchor, pos, false)?;
+                        let (sync, _) = draft_sync.unwrap();
+                        let mut vt = [0u32; MAX_SPEC_WIDTH];
+                        let Some(_) = sync.wait_verdict(sync_round, &mut vt) else {
+                            bail!("TP rank 0 aborted during Inkling speculative decode");
+                        };
+                        vt[0]
+                    } else {
+                        let (_, logits) = self.step_logits_inner(anchor, pos, false)?;
+                        let t = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+                        if let Some((sync, true)) = draft_sync {
+                            sync.publish_verdict(sync_round, 1, &[t]);
+                        }
+                        t
+                    };
                     stats.verify_secs += t_v.elapsed().as_secs_f64();
                     out.push(tok);
                     if !is_follower {
@@ -3316,30 +3424,161 @@ impl InklingCuda {
                     }
                 }
                 let t_v = std::time::Instant::now();
-                if let Some(exec) = self.slot.graph_round_w[w_idx].as_ref() {
-                    exec.launch(&self.stream)?;
-                } else if !self.slot.round_w_warmed[w_idx] {
-                    self.pipelined_spec_round_body(w, bs)?;
-                    self.slot.round_w_warmed[w_idx] = true;
+                if greedy {
+                    if let Some(exec) = self.slot.graph_round_w[w_idx].as_ref() {
+                        exec.launch(&self.stream)?;
+                    } else if !self.slot.round_w_warmed[w_idx] {
+                        self.pipelined_spec_round_body(w, bs)?;
+                        self.slot.round_w_warmed[w_idx] = true;
+                    } else {
+                        self.slot.graph_round_w[w_idx] = try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs))?;
+                    }
                 } else {
-                    self.slot.graph_round_w[w_idx] = try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs))?;
+                    if let Some(exec) = self.slot.graph_round_sampled[w_idx].as_ref() {
+                        exec.launch(&self.stream)?;
+                    } else if !self.slot.round_sampled_warmed[w_idx] {
+                        self.sampled_verify_round_body(w)?;
+                        self.slot.round_sampled_warmed[w_idx] = true;
+                    } else {
+                        self.slot.graph_round_sampled[w_idx] = try_capture_graph(&self.stream, || self.sampled_verify_round_body(w))?;
+                    }
                 }
                 self.stream.synchronize()?;
                 stats.verify_secs += t_v.elapsed().as_secs_f64();
 
-                // Read contiguous `[draft_toks[0..io_cap], spec_argmax[0..io_cap], confs[0..io_cap], emitted, emitted_toks[0..io_cap]]`!
-                let mut full_io = [0u8; (4 * MAX_SPEC_WIDTH + 1) * 4];
-                let read_len = (4 * io_cap + 1) * 4;
-                self.slot.d_round_io.read(8, &mut full_io[..read_len])?;
-                let emit_off = 3 * io_cap * 4;
-                let emitted = i32::from_le_bytes([
-                    full_io[emit_off],
-                    full_io[emit_off + 1],
-                    full_io[emit_off + 2],
-                    full_io[emit_off + 3],
-                ]) as usize;
-                let emitted = emitted.clamp(1, w);
-                let n_acc = emitted - 1;
+                let mut emitted_toks = [0u32; MAX_SPEC_WIDTH];
+                let emitted;
+                let n_acc;
+                if greedy {
+                    // Read contiguous `[draft_toks[0..io_cap], spec_argmax[0..io_cap], confs[0..io_cap], emitted, emitted_toks[0..io_cap]]`!
+                    let mut full_io = [0u8; (4 * MAX_SPEC_WIDTH + 1) * 4];
+                    let read_len = (4 * io_cap + 1) * 4;
+                    self.slot.d_round_io.read(8, &mut full_io[..read_len])?;
+                    let emit_off = 3 * io_cap * 4;
+                    let e = i32::from_le_bytes([
+                        full_io[emit_off],
+                        full_io[emit_off + 1],
+                        full_io[emit_off + 2],
+                        full_io[emit_off + 3],
+                    ]) as usize;
+                    let e = e.clamp(1, w);
+                    for i in 0..e {
+                        let o = emit_off + 4 + i * 4;
+                        emitted_toks[i] = i32::from_le_bytes([full_io[o], full_io[o + 1], full_io[o + 2], full_io[o + 3]]) as u32;
+                    }
+                    for (i, c) in full_io[..bs * 4].chunks_exact(4).enumerate() {
+                        draft_toks[i] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32;
+                    }
+                    for (j, c) in full_io[2 * io_cap * 4..(2 * io_cap + gamma) * 4].chunks_exact(4).enumerate() {
+                        confs[j] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                    emitted = e;
+                    n_acc = e - 1;
+                    self.slot.pos += emitted;
+                    if !self.slot.mtp_layers.is_empty() {
+                        self.slot.mtp_len += emitted;
+                    }
+                } else {
+                    if is_follower {
+                        // Rank 1 follows Rank 0's verdict — no DtoH logit read, no host sampling.
+                        let (sync, _) = draft_sync.unwrap();
+                        let mut vt = [0u32; MAX_SPEC_WIDTH];
+                        let Some(e) = sync.wait_verdict(sync_round, &mut vt) else {
+                            bail!("TP rank 0 aborted during Inkling speculative decode");
+                        };
+                        emitted_toks[..e].copy_from_slice(&vt[..e]);
+                        emitted = e;
+                        n_acc = e.saturating_sub(1);
+                    } else {
+                        // Host-side exact rejection sampling over the full softcapped logits.
+                        let unpad = self.cfg.text.unpadded_vocab_size;
+                        let v = self.cfg.text.vocab_size;
+                        let row_bytes = unpad * 4;
+                        let mut raw = vec![0u8; row_bytes];
+                        let mut logits = vec![0.0f32; unpad];
+                        let mut e = 0usize;
+                        let mut acc = 0usize;
+                        let mut rejected = false;
+                        for j in 1..w {
+                            let row = j - 1;
+                            self.scratch.d_transient.read(self.scratch.logits_byte_off + row * v * 4, &mut raw)?;
+                            for (i, c) in raw.chunks_exact(4).enumerate() {
+                                logits[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            }
+                            let (ok, tok) = accept_or_resample_host(&logits, draft_toks[j], sample.unwrap().0, &mut rng);
+                            emitted_toks[e] = tok;
+                            e += 1;
+                            if ok {
+                                acc += 1;
+                            } else {
+                                rejected = true;
+                                break;
+                            }
+                        }
+                        if !rejected {
+                            let row = w - 1;
+                            self.scratch.d_transient.read(self.scratch.logits_byte_off + row * v * 4, &mut raw)?;
+                            for (i, c) in raw.chunks_exact(4).enumerate() {
+                                logits[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            }
+                            emitted_toks[e] = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+                            e += 1;
+                        }
+                        emitted = e;
+                        n_acc = acc;
+                        if let Some((sync, true)) = draft_sync {
+                            sync.publish_verdict(sync_round, emitted, &emitted_toks[..emitted]);
+                        }
+                    }
+                    if std::env::var_os("LUNATIC_DEBUG_SPEC_TOKENS").is_some() {
+                        let rank = self.tp_ep.as_ref().map_or(0, |ep| ep.rank);
+                        eprintln!("[spec-debug] rank={rank} round={sync_round} w={w} emitted={emitted} toks={:?}", &emitted_toks[..emitted]);
+                    }
+                    if std::env::var_os("LUNATIC_DEBUG_LOGIT_SUM").is_some() {
+                        let rank = self.tp_ep.as_ref().map_or(0, |ep| ep.rank);
+                        let unpad = self.cfg.text.unpadded_vocab_size;
+                        let v = self.cfg.text.vocab_size;
+                        let mut raw = vec![0u8; unpad * 4];
+                        self.scratch.d_transient.read(self.scratch.logits_byte_off, &mut raw)?;
+                        let mut sum = 0.0f64;
+                        let mut maxv = f32::NEG_INFINITY;
+                        for c in raw.chunks_exact(4) {
+                            let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            sum += x as f64;
+                            if x > maxv { maxv = x; }
+                        }
+                        eprintln!("[logit-debug] rank={rank} round={sync_round} row0_sum={sum:.6} row0_max={maxv:.6}");
+                    }
+                    // Commit ShortConv + MTP taps for the emitted tokens (advances pos/mtp_len).
+                    self.commit_verify_round(emitted)?;
+                    // Advance the device [pos, mtp_pos, next_anchor] header BEFORE proposing the next
+                    // draft (the greedy path does this inside ink2_spec_accept_advance). Without this,
+                    // the propose reads a stale anchor and every later verify re-embeds the initial token.
+                    let next_anchor = emitted_toks[emitted - 1];
+                    let hdr = [self.slot.pos as i32, self.slot.mtp_len as i32, next_anchor as i32];
+                    self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr), &self.stream)?;
+                    // Propose the next draft (the greedy path does this inside its verify graph).
+                    let t_p = std::time::Instant::now();
+                    if let Some(exec) = self.slot.graph_propose.as_ref() {
+                        exec.launch(&self.stream)?;
+                    } else if !self.slot.propose_warmed {
+                        self.propose_only_device_body()?;
+                        self.slot.propose_warmed = true;
+                    } else {
+                        self.slot.graph_propose = try_capture_graph(&self.stream, || self.propose_only_device_body())?;
+                    }
+                    self.stream.synchronize()?;
+                    stats.draft_secs += t_p.elapsed().as_secs_f64();
+                    let mut init_io = [0u8; (2 * MAX_SPEC_WIDTH + 8) * 4];
+                    let init_read_len = (2 * io_cap + gamma) * 4;
+                    self.slot.d_round_io.read(8, &mut init_io[..init_read_len])?;
+                    for (i, c) in init_io[..bs * 4].chunks_exact(4).enumerate() {
+                        draft_toks[i] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32;
+                    }
+                    for (j, c) in init_io[2 * io_cap * 4..(2 * io_cap + gamma) * 4].chunks_exact(4).enumerate() {
+                        confs[j] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                }
                 if !is_follower {
                     let cal_len = sfx_patch_from.map_or(gamma, |ps| ps.saturating_sub(1)).min(gamma);
                     let cal_w = (cal_len + 1).min(w);
@@ -3347,25 +3586,9 @@ impl InklingCuda {
                         calibration.record(&raw_mtp_confs[..cal_len], cal_w, n_acc.min(cal_len));
                     }
                 }
-                for (i, c) in full_io[..bs * 4].chunks_exact(4).enumerate() {
-                    draft_toks[i] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32;
-                }
-                for (j, c) in full_io[2 * io_cap * 4..(2 * io_cap + gamma) * 4].chunks_exact(4).enumerate() {
-                    confs[j] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                }
                 stats.rounds += 1;
                 stats.drafted += w - 1;
                 stats.accepted += n_acc;
-                self.slot.pos += emitted;
-                if !self.slot.mtp_layers.is_empty() {
-                    self.slot.mtp_len += emitted;
-                }
-
-                let mut emitted_toks = [0u32; MAX_SPEC_WIDTH];
-                for i in 0..emitted {
-                    let o = emit_off + 4 + i * 4;
-                    emitted_toks[i] = i32::from_le_bytes([full_io[o], full_io[o + 1], full_io[o + 2], full_io[o + 3]]) as u32;
-                }
                 if !is_follower {
                     let prev_hist_len = ctx_hist.len();
                     ctx_hist.extend_from_slice(&emitted_toks[..emitted]);
@@ -3408,7 +3631,7 @@ impl InklingCuda {
             let rem_toks = max_new - out.len();
             let rem_ctx = self.slot.ctx_cap - self.slot.pos;
 
-            if !use_spec || rem_toks <= 1 || rem_ctx < bs || (anchor as usize) >= self.cfg.text.unpadded_vocab_size {
+            if !use_spec || !greedy || rem_toks <= 1 || rem_ctx < bs || (anchor as usize) >= self.cfg.text.unpadded_vocab_size {
                 let t_v = std::time::Instant::now();
                 let pos = self.slot.pos;
                 let tok = if greedy {
@@ -5375,6 +5598,112 @@ fn xorshift_f64(state: &mut u64) -> f64 {
     ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / (1u64 << 53) as f64
 }
 
+/// Exact Leviathan/Chen rejection sampling over one verify row, using the same
+/// truncation semantics as `sample_host_logits` (top_k <= 64, min_p, top_p).
+/// Accept the draft token with probability `p(draft)`; on rejection resample from
+/// the truncated distribution with the draft token removed. The marginal
+/// distribution is algebraically identical to `sample_host_logits` on this row.
+/// Returns `(accepted, token)`.
+pub(crate) fn accept_or_resample_host(
+    logits: &[f32],
+    draft_tok: u32,
+    cfg: &CudaSampleCfg,
+    rng: &mut u64,
+) -> (bool, u32) {
+    if cfg.temp <= 0.0 {
+        let win = logits
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map_or(0, |(i, _)| i as u32);
+        return (win == draft_tok, win);
+    }
+    let k = if cfg.top_k == 0 { 64 } else { cfg.top_k.min(64) };
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        if top.len() < k {
+            top.push((v, i as u32));
+            if top.len() == k {
+                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            }
+        } else if v > top[k - 1].0 {
+            top[k - 1] = (v, i as u32);
+            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+    }
+    if top.is_empty() {
+        return (true, draft_tok);
+    }
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let max = top[0].0;
+    let mut probs: Vec<f32> = top.iter().map(|&(v, _)| ((v - max) / cfg.temp).exp()).collect();
+    if cfg.min_p > 0.0 {
+        let floor = probs[0] * cfg.min_p;
+        let keep = probs.iter().take_while(|&&p| p >= floor).count().max(1);
+        probs.truncate(keep);
+        top.truncate(keep);
+    }
+    let mut n = probs.len();
+    let mut sum: f32 = probs.iter().sum();
+    if cfg.top_p < 1.0 && sum > 0.0 {
+        let mut cum = 0.0f32;
+        let mut keep = n;
+        for (j, &p) in probs.iter().enumerate() {
+            cum += p / sum;
+            if cum >= cfg.top_p {
+                keep = j + 1;
+                break;
+            }
+        }
+        n = keep.min(n);
+        probs.truncate(n);
+        top.truncate(n);
+        sum = probs.iter().sum();
+    }
+    if sum <= 0.0 {
+        return (true, draft_tok);
+    }
+    let mut draft_idx = None;
+    for (j, &(_, tid)) in top.iter().enumerate() {
+        if tid == draft_tok {
+            draft_idx = Some(j);
+            break;
+        }
+    }
+    let p_draft = draft_idx.map(|j| probs[j] / sum).unwrap_or(0.0);
+    let u = xorshift_f64(rng) as f32;
+    if u < p_draft {
+        return (true, draft_tok);
+    }
+    let mut rem_sum = 0.0f32;
+    for (j, &w) in probs.iter().enumerate() {
+        if Some(j) != draft_idx {
+            rem_sum += w;
+        }
+    }
+    if rem_sum <= 0.0 {
+        return (true, draft_tok);
+    }
+    let r = xorshift_f64(rng) as f32 * rem_sum;
+    let mut acc = 0.0f32;
+    let mut last_valid = top[0].1;
+    for (j, &w) in probs.iter().enumerate() {
+        if Some(j) == draft_idx {
+            continue;
+        }
+        last_valid = top[j].1;
+        acc += w;
+        if r <= acc {
+            return (false, top[j].1);
+        }
+    }
+    (false, last_valid)
+}
+
 pub(crate) fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
     if cfg.temp <= 0.0 {
         return logits
@@ -5393,17 +5722,17 @@ pub(crate) fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut 
         if top.len() < k {
             top.push((v, i as u32));
             if top.len() == k {
-                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             }
         } else if v > top[k - 1].0 {
             top[k - 1] = (v, i as u32);
-            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }
     }
     if top.is_empty() {
         return 0;
     }
-    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let max = top[0].0;
     let mut probs: Vec<f32> = top.iter().map(|&(v, _)| ((v - max) / cfg.temp).exp()).collect();
     if cfg.min_p > 0.0 {
@@ -5910,6 +6239,15 @@ fn pick_calibrated_verify_width(
 ) -> (usize, usize) {
     const WIDTHS: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
     let max_w = rem_toks.min(rem_ctx).clamp(1, 8);
+    // A/B harness hook: pin the verify width so a lever's effect is not masked by the
+    // calibration picking a different w between runs. Requires INK_NO_W16 to also stop
+    // the suffix extension from overriding it.
+    if let Ok(v) = std::env::var("INK_SPEC_W") {
+        if let Ok(fw) = v.parse::<usize>() {
+            let fw = fw.clamp(1, max_w);
+            return (fw - 1, fw);
+        }
+    }
     let mut cum_expected = [1.0_f32; 9];
     let mut surv = 1.0_f32;
     for (j, &c) in confs.iter().take(7).enumerate() {

@@ -28,7 +28,7 @@ LF_DEV void ink2_load_fp8x4_f32(const void* base, int64_t idx, float inv_scale, 
     }
 }
 
-LF_DEV uint4 ink2_load_fp8x8_to_bf16(const void* base, int64_t idx, float inv_scale) {
+LF_DEV uint4 ink2_load_fp8x8_to_bf16(const void* base, int64_t idx, float inv_scale, const uint16_t* lut) {
     uint2 raw = *(const uint2*)((const uint8_t*)base + idx);
     uint32_t words[2] = {raw.x, raw.y};
     uint32_t out_u32[4];
@@ -38,8 +38,8 @@ LF_DEV uint4 ink2_load_fp8x8_to_bf16(const void* base, int64_t idx, float inv_sc
 #pragma unroll
     for (int w = 0; w < 2; ++w) {
         uint32_t u = words[w];
-        uint32_t b01 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(u & 0xFFFFu));
-        uint32_t b23 = lf_e4m3x2_to_bf16x2_u32((uint16_t)(u >> 16));
+        uint32_t b01 = (uint32_t)lut[u & 0xffu] | ((uint32_t)lut[(u >> 8) & 0xffu] << 16);
+        uint32_t b23 = (uint32_t)lut[(u >> 16) & 0xffu] | ((uint32_t)lut[(u >> 24) & 0xffu] << 16);
         uint32_t z = 0u;
         asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(out_u32[2 * w + 0]) : "r"(b01), "r"(sc_u), "r"(z));
         asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(out_u32[2 * w + 1]) : "r"(b23), "r"(sc_u), "r"(z));
@@ -648,8 +648,12 @@ LF_DEV float ink2_dot16_rp(const uint4 (&rq)[2], const uint4 (&rp)[2], int d_rel
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc = fmaf(lf_bf(q1[j]), lf_bf(p1[j]), acc);
     } else {
-        for (int j = 0; j < 8 && j < d_rel; ++j) acc = fmaf(lf_bf(q0[j]), lf_bf(p0[j]), acc);
-        for (int j = 0; j < 8 && (8 + j) < d_rel; ++j) acc = fmaf(lf_bf(q1[j]), lf_bf(p1[j]), acc);
+        // Constant-indexed (unrolled) predicate form: a runtime-bounded loop over `q0[j]`/`p0[j]`
+        // forces both `uint4` pairs into local memory (STACK:96), costing every tile.
+#pragma unroll
+        for (int j = 0; j < 8; ++j) if (j < d_rel) acc = fmaf(lf_bf(q0[j]), lf_bf(p0[j]), acc);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) if (8 + j < d_rel) acc = fmaf(lf_bf(q1[j]), lf_bf(p1[j]), acc);
     }
     return lf_rbf(acc);
 }
@@ -684,6 +688,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
     __shared__ __align__(128) bf16_t s_k[2][INK2_FA_KT][INK2_FA_LD];
     __shared__ __align__(128) bf16_t s_v[2][INK2_FA_KT][INK2_FA_LD];
     __shared__ __align__(16) uint4 s_rp4[96][2];
+    __shared__ __align__(16) uint16_t s_e4m3_lut[256];
+    for (int li = (int)threadIdx.x; li < 256; li += (int)blockDim.x) {
+        s_e4m3_lut[li] = (uint16_t)(lf_e4m3x2_to_bf16x2_u32((uint16_t)li) & 0xffffu);
+    }
+    __syncthreads();
 
     int kv_dim = a.n_kv_heads * 128;
     int base_pos = a.pos_ptr ? a.pos_ptr[0] : a.start_pos;
@@ -753,8 +762,8 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
                 if (kp <= k_hi) {
                     int slot = is_ring ? (kp % a.cache_cap) : kp;
                     int64_t off = (int64_t)slot * kv_dim + kh * 128 + c8;
-                    *(uint4*)&s_k[st][kr][c8] = ink2_load_fp8x8_to_bf16(a.k_cache, off, INK2_KV_K_INV);
-                    *(uint4*)&s_v[st][kr][c8] = ink2_load_fp8x8_to_bf16(a.v_cache, off, INK2_KV_V_INV);
+                    *(uint4*)&s_k[st][kr][c8] = ink2_load_fp8x8_to_bf16(a.k_cache, off, INK2_KV_K_INV, s_e4m3_lut);
+                    *(uint4*)&s_v[st][kr][c8] = ink2_load_fp8x8_to_bf16(a.v_cache, off, INK2_KV_V_INV, s_e4m3_lut);
                 } else {
                     *(uint4*)&s_k[st][kr][c8] = make_uint4(0, 0, 0, 0);
                     *(uint4*)&s_v[st][kr][c8] = make_uint4(0, 0, 0, 0);
@@ -1084,10 +1093,13 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
             dst[0] = *(const uint4*)rr;
             dst[1] = *((const uint4*)rr + 1);
         } else {
-            bf16_t* dp0 = (bf16_t*)&dst[0];
-            bf16_t* dp1 = (bf16_t*)&dst[1];
-            for (int d = 0; d < a.d_rel && d < 8; ++d) dp0[d] = rr[d];
-            for (int d = 8; d < a.d_rel && d < 16; ++d) dp1[d - 8] = rr[d];
+            uint32_t w[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+#pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                if (d < a.d_rel) w[d >> 1] |= (uint32_t)(*(const uint16_t*)(rr + d)) << (16 * (d & 1));
+            }
+            dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+            dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
         }
     };
     load_rq(qa, r_qa);
@@ -1858,6 +1870,12 @@ extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(c
     int t_lo = split * tiles_per_split;
     int t_hi = min(num_tiles, t_lo + tiles_per_split);
 
+    __shared__ __align__(16) uint16_t s_e4m3_lut[256];
+    for (int li = (int)threadIdx.x; li < 256; li += (int)blockDim.x) {
+        s_e4m3_lut[li] = (uint16_t)(lf_e4m3x2_to_bf16x2_u32((uint16_t)li) & 0xffffu);
+    }
+    __syncthreads();
+
     int q_idx_a = wid * 16 + g;
     int q_idx_b = q_idx_a + 8;
 
@@ -1904,10 +1922,13 @@ extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(c
                 dst[0] = *(const uint4*)rr;
                 dst[1] = *((const uint4*)rr + 1);
             } else {
-                bf16_t* dp0 = (bf16_t*)&dst[0];
-                bf16_t* dp1 = (bf16_t*)&dst[1];
-                for (int d = 0; d < a.d_rel && d < 8; ++d) dp0[d] = rr[d];
-                for (int d = 8; d < a.d_rel && d < 16; ++d) dp1[d - 8] = rr[d];
+                uint32_t w[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+#pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    if (d < a.d_rel) w[d >> 1] |= (uint32_t)(*(const uint16_t*)(rr + d)) << (16 * (d & 1));
+                }
+                dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+                dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
             }
         };
         load_rq(q_idx_a, r_qa);
@@ -1946,8 +1967,8 @@ extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(c
                         if (kv_fp8) {
                             int slot = (is_ring && kp >= a.cache_cap) ? (kp % a.cache_cap) : kp;
                             int64_t off = (int64_t)slot * kv_dim + kh * 128 + c8;
-                            *(uint4*)&s_k[kr][c8] = ink2_load_fp8x8_to_bf16(k_cache_ptr, off, INK2_KV_K_INV);
-                            *(uint4*)&s_v[kr][c8] = ink2_load_fp8x8_to_bf16(v_cache_ptr, off, INK2_KV_V_INV);
+                            *(uint4*)&s_k[kr][c8] = ink2_load_fp8x8_to_bf16(k_cache_ptr, off, INK2_KV_K_INV, s_e4m3_lut);
+                            *(uint4*)&s_v[kr][c8] = ink2_load_fp8x8_to_bf16(v_cache_ptr, off, INK2_KV_V_INV, s_e4m3_lut);
                         } else {
                             int slot = (is_ring && kp >= a.cache_cap) ? (kp % a.cache_cap) : kp;
                             int64_t off = (int64_t)slot * kv_dim + kh * 128 + c8;

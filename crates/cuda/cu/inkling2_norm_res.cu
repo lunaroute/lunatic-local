@@ -3171,7 +3171,7 @@ LF_KERNEL(ink2_ctrl_down_rows8_fp8, Ink2CtrlClusterFp8Args) {
 // (`grid = [tokens, ceil(h/16), n_mods], block = [256, 1, 1]`).
 // Preloads FP8 `gain` & `forget` (`2 x uint32_t` = 4 regs!) BEFORE `lf_pdl_wait()`,
 // with zero static smem bloat (`< 1 KiB` smem) and parallel per-token last-CTA RMSNorm!
-LF_KERNEL(ink2_ctrl_up_rows8_fp8, Ink2CtrlClusterFp8Args) {
+extern "C" __global__ __launch_bounds__(256, 4) void ink2_ctrl_up_rows8_fp8(const __grid_constant__ Ink2CtrlClusterFp8Args a) {
     const int tok = (int)blockIdx.x;
     const int mi = (int)blockIdx.z;
     const int tid = (int)threadIdx.x;
