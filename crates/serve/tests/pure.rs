@@ -541,6 +541,8 @@ fn qwen4_sse_stream_separates_reasoning_content_and_applies_stops() {
             &tok,
             true,
             true,
+            false,
+            false,
             64,
             vec!["STOP".into()],
             rx,
@@ -606,6 +608,8 @@ fn qwen4_sse_stream_parses_single_and_parallel_tool_calls() {
             &tok,
             true,
             true,
+            false,
+            false,
             128,
             vec!["STOP".into()],
             rx,
@@ -751,7 +755,7 @@ fn issue27_qwen4_anthropic_thinking_stray_close_and_sse_disconnect() {
         }
         drop(tx);
         let mut content = String::new();
-        let (_n, finish) = drive_openai_chat_stream(&tok, true, false, 64, vec![], rx, &mut |d| {
+        let (_n, finish) = drive_openai_chat_stream(&tok, true, false, false, false, 64, vec![], rx, &mut |d| {
             if let OpenAiDelta::Content(s) = d {
                 content.push_str(&s);
             }
@@ -769,7 +773,7 @@ fn issue27_qwen4_anthropic_thinking_stray_close_and_sse_disconnect() {
             tx_live.send(bang).unwrap();
         }
         let mut seen = 0usize;
-        let (_cnt, _fin) = drive_openai_chat_stream(&tok, true, true, 32768, vec![], rx_live, &mut |_| {
+        let (_cnt, _fin) = drive_openai_chat_stream(&tok, true, true, false, false, 32768, vec![], rx_live, &mut |_| {
             seen += 1;
             seen < 3 // simulate client disconnect after 2 chunks
         })
@@ -1214,4 +1218,159 @@ fn qwen4_prepare_prompt_honors_preserve_thinking_false() {
     let prompt = tok.decode(&p.ids).unwrap();
     assert!(!prompt.contains("old-thought"));
     assert!(prompt.contains("old-answer"));
+}
+
+fn make_inkling_tokenizer() -> tokenizer::Tokenizer {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vocab = serde_json::Map::new();
+    let mut extra_idx = 0u32;
+    for b in 0u8..=255u8 {
+        let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+            b as u32
+        } else {
+            let c = 256 + extra_idx;
+            extra_idx += 1;
+            c
+        };
+        let s = char::from_u32(cpt).unwrap().to_string();
+        vocab.insert(s, serde_json::json!(b as u32));
+    }
+    let specials = [
+        (300u32, "<|message_user|>"),
+        (301, "<|message_model|>"),
+        (302, "<|message_system|>"),
+        (303, "<|message_tool|>"),
+        (304, "<|content_text|>"),
+        (305, "<|content_thinking|>"),
+        (306, "<|content_xml|>"),
+        (307, "<|content_invoke_tool_json|>"),
+        (308, "<|content_model_end_sampling|>"),
+        (309, "<|end_message|>"),
+    ];
+    let added: Vec<serde_json::Value> = specials
+        .iter()
+        .map(|(id, content)| serde_json::json!({"id": id, "content": content, "special": true}))
+        .collect();
+    let tok_json = serde_json::json!({
+        "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        "added_tokens": added
+    });
+    std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+    std::fs::write(dir.path().join("config.json"), serde_json::json!({"model_type": "inkling2_loop"}).to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({"eos_token": "<|content_model_end_sampling|>"}).to_string(),
+    )
+    .unwrap();
+    tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+}
+
+#[test]
+fn inkling_sse_stream_separates_thinking_and_tool_calls() {
+    use serve::http::{drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_inkling_tokenizer();
+    let id_model = tok.special_id("<|message_model|>").unwrap();
+    let id_end = tok.special_id("<|end_message|>").unwrap();
+    let id_invoke = tok.special_id("<|content_invoke_tool_json|>").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for id in tok.encode_ordinary("Need memory").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_end).unwrap();
+        tx.send(id_model).unwrap();
+        for id in tok.encode_ordinary("durable_memory").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_invoke).unwrap();
+        for id in tok
+            .encode_ordinary("{\"name\":\"durable_memory\",\"args\":{\"op\":\"surface\"}}")
+            .unwrap()
+        {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_end).unwrap();
+        drop(tx);
+
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tools: Vec<(usize, String, serde_json::Value)> = Vec::new();
+        let (_n, finish) = drive_openai_chat_stream(
+            &tok,
+            false,
+            false,
+            true,
+            true,
+            128,
+            vec![],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::ToolCall { index, name, arguments } => {
+                        tools.push((index, name, serde_json::from_str(&arguments).unwrap()));
+                    }
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(reasoning, "Need memory");
+        assert_eq!(content, "");
+        assert_eq!(finish, "tool_calls");
+        assert_eq!(tools, vec![(0, "durable_memory".to_string(), serde_json::json!({"op": "surface"}))]);
+    });
+}
+
+#[test]
+fn inkling_sse_stream_separates_thinking_and_answer_content() {
+    use serve::http::{drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_inkling_tokenizer();
+    let id_model = tok.special_id("<|message_model|>").unwrap();
+    let id_end = tok.special_id("<|end_message|>").unwrap();
+    let id_text = tok.special_id("<|content_text|>").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for id in tok.encode_ordinary("thinking").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_end).unwrap();
+        tx.send(id_model).unwrap();
+        tx.send(id_text).unwrap();
+        for id in tok.encode_ordinary("answer").unwrap() {
+            tx.send(id).unwrap();
+        }
+        tx.send(id_end).unwrap();
+        drop(tx);
+
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let (_n, finish) = drive_openai_chat_stream(
+            &tok,
+            false,
+            false,
+            true,
+            true,
+            128,
+            vec![],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(reasoning, "thinking");
+        assert_eq!(content, "answer");
+        assert_eq!(finish, "stop");
+    });
 }
