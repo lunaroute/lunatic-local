@@ -674,17 +674,42 @@ impl VisionEncoder {
             VisionArch::Inkling2v => {
                 // Exact Inkling2v: downscale only if aligned area > max_pixels; pad right/bottom with -1.0 before norm!
                 let align_up = |v: usize| v.div_ceil(factor) * factor;
-                let (rw, rh, rgb) = if align_up(orig_w) * align_up(orig_h) > self.cfg.max_pixels {
+                let shrink = align_up(orig_w).saturating_mul(align_up(orig_h)) > self.cfg.max_pixels;
+                // Largest factor-aligned grid satisfying (pw/ps)*(ph/ps) + has_cls <= max_pos,
+                // equivalently pw*ph <= max_pixels (max_pos carries the single cls token).
+                let max_units = (self.cfg.max_pixels / (factor * factor)).max(1);
+                let (rw, rh, pw, ph) = if shrink {
                     let scale = (self.cfg.max_pixels as f64 / (orig_w as f64 * orig_h as f64)).sqrt();
                     let nw = ((orig_w as f64 * scale).floor() as usize).max(factor);
                     let nh = ((orig_h as f64 * scale).floor() as usize).max(factor);
-                    let r = img.resize_exact(nw as u32, nh as u32, FilterType::CatmullRom).to_rgb8();
-                    (nw, nh, r)
+                    let (up_w, up_h) = (align_up(nw), align_up(nh));
+                    if up_w.saturating_mul(up_h) <= self.cfg.max_pixels {
+                        (nw, nh, up_w, up_h)
+                    } else {
+                        // Aligning the scaled dims up overshoots the encoder budget: floor-align
+                        // and resize the image to the final aligned dims (no pad needed).
+                        let mut uw = (nw / factor).max(1);
+                        let mut uh = (nh / factor).max(1);
+                        uw = uw.min(max_units);
+                        uh = uh.min(max_units);
+                        if uw.saturating_mul(uh) > max_units {
+                            if uw >= uh {
+                                uw = (max_units / uh).max(1);
+                            } else {
+                                uh = (max_units / uw).max(1);
+                            }
+                        }
+                        let (pw, ph) = (uw * factor, uh * factor);
+                        (pw, ph, pw, ph)
+                    }
                 } else {
-                    (orig_w, orig_h, img.to_rgb8())
+                    (orig_w, orig_h, align_up(orig_w), align_up(orig_h))
                 };
-                let pw = align_up(rw);
-                let ph = align_up(rh);
+                let rgb = if rw == orig_w && rh == orig_h {
+                    img.to_rgb8()
+                } else {
+                    img.resize_exact(rw as u32, rh as u32, FilterType::CatmullRom).to_rgb8()
+                };
                 let mut out = vec![-1.0f32; pw * ph * 3];
                 for y in 0..rh {
                     for x in 0..rw {
