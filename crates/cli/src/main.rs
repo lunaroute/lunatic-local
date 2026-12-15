@@ -257,6 +257,9 @@ fn main() -> Result<()> {
                 .map(|v| v as usize)
                 .or_else(|| std::env::var("LUNATIC_TP").ok().and_then(|s| s.parse().ok()))
                 .unwrap_or(1);
+            if let Some(pp) = flag_opt("--pp") {
+                std::env::set_var("LUNATIC_PP", pp.to_string());
+            }
             let devices_spec = flag_str("--devices").or_else(|| std::env::var("LUNATIC_DEVICES").ok());
             if let Some(sl) = flag_opt("--slots") {
                 std::env::set_var("LUNATIC_SLOTS", sl.to_string());
@@ -293,7 +296,7 @@ fn main() -> Result<()> {
             let has_vision = engine.supports_vision();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
-                "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/completions, /v1/chat/completions, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)",
+                "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/completions, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)",
                 if has_vision { ", vision=mmproj" } else { "" },
             );
             tokio_main(bind_addr, default_effort, engine)?;

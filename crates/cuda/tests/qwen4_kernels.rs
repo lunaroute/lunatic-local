@@ -772,6 +772,95 @@ fn qwen4_qsa_idx_topk_deterministic_ties_and_sorted() -> Result<()> {
 }
 
 #[test]
+fn qwen4_qsa_idx_par_topk_matches_serial_at_long_ctx() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+    let (m, n_pool, top_blk, ctx_cap) = (4usize, 20_000usize, 512usize, 81_920usize);
+    let max_pool = ctx_cap / 4;
+    let mut scores_f16 = vec![0u16; m * max_pool];
+    let mut g_sc_host = vec![0u32; m * 392];
+    for row in 0..m {
+        for j in 0..n_pool {
+            let v = if row == 3 && j % 7 == 0 {
+                0.0f32
+            } else {
+                let h = ((j as u32).wrapping_mul(2654435761) ^ ((row as u32 + 1).wrapping_mul(40503))) & 0xFFFF;
+                let x = (h as f32) * (1.0 / 65536.0) * 12.0 - 2.0;
+                if x > 0.0 { x } else { 0.0 }
+            };
+            let h16 = half::f16::from_f32(v).to_bits() & 0x7FFF;
+            scores_f16[row * max_pool + j] = h16;
+            if h16 != 0 {
+                g_sc_host[row * 392 + ((h16 >> 7) as usize)] += 1;
+            }
+        }
+    }
+    let d_scores = DeviceBuffer::alloc(&ctx, (m + 1) * max_pool * 4)?;
+    d_scores.zero()?;
+    d_scores.write(0, bytemuck::cast_slice(&scores_f16))?;
+    d_scores.write(m * max_pool * 4, bytemuck::cast_slice(&g_sc_host))?;
+
+    let frame = [(n_pool * 4) as u32, 0, 0, 0];
+    let d_frame = DeviceBuffer::alloc(&ctx, 16)?;
+    d_frame.write(0, bytemuck::cast_slice(&frame))?;
+    let d_sel_ser = DeviceBuffer::alloc(&ctx, m * top_blk * 4)?;
+    let d_sel_par = DeviceBuffer::alloc(&ctx, m * top_blk * 4)?;
+
+    let mut qa_ser = Q4QsaArgs {
+        frame: d_frame.ptr(),
+        idx_scores: d_scores.ptr(),
+        idx_sel: d_sel_ser.ptr(),
+        m: m as i32,
+        ctx: ctx_cap as i32,
+        top_blk: top_blk as i32,
+        ..Default::default()
+    };
+    let mut qa_par = Q4QsaArgs {
+        frame: d_frame.ptr(),
+        idx_scores: d_scores.ptr(),
+        idx_sel: d_sel_par.ptr(),
+        m: m as i32,
+        ctx: ctx_cap as i32,
+        top_blk: top_blk as i32,
+        ..Default::default()
+    };
+
+    unsafe {
+        kernels.launch("q4_qsa_idx_topk_fp16", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &stream), &mut qa_ser)?;
+        kernels.launch("q4_qsa_idx_topk_stage1", &LaunchConfig::new([32, m as u32, 1], [256, 1, 1], &stream), &mut qa_par)?;
+        kernels.launch("q4_qsa_idx_topk_stage2", &LaunchConfig::new([32, m as u32, 1], [256, 1, 1], &stream), &mut qa_par)?;
+    }
+    stream.synchronize()?;
+
+    let mut ser = vec![0u32; m * top_blk];
+    let mut par = vec![0u32; m * top_blk];
+    d_sel_ser.read(0, bytemuck::cast_slice_mut(&mut ser))?;
+    d_sel_par.read(0, bytemuck::cast_slice_mut(&mut par))?;
+    for row in 0..m {
+        // Verify exact score multiset equality (ties at the boundary pivot may choose different indices).
+        let mut s_scores: Vec<u16> = ser[row * top_blk..(row + 1) * top_blk]
+            .iter()
+            .map(|&idx| scores_f16[row * max_pool + idx as usize])
+            .collect();
+        let mut p_scores: Vec<u16> = par[row * top_blk..(row + 1) * top_blk]
+            .iter()
+            .map(|&idx| scores_f16[row * max_pool + idx as usize])
+            .collect();
+        s_scores.sort_unstable();
+        p_scores.sort_unstable();
+        assert_eq!(p_scores, s_scores, "row {row}: 32-CTA par FP16 topk score multiset diverged from serial");
+        // Verify all 512 selected indices are distinct and in-bounds `< n_pool`.
+        let mut p_idx = par[row * top_blk..(row + 1) * top_blk].to_vec();
+        p_idx.sort_unstable();
+        p_idx.dedup();
+        assert_eq!(p_idx.len(), top_blk, "row {row}: duplicate selected indices in par topk");
+        assert!(*p_idx.last().unwrap() < n_pool as u32, "row {row}: out-of-bounds index");
+    }
+    Ok(())
+}
+
+#[test]
 fn qwen4_batched_mtp_prefill_matches_serial_m1() -> Result<()> {
     let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
         return Ok(());
@@ -1081,8 +1170,10 @@ fn qwen4_qsa_sparse_prefill_tc_and_idx_score_tc_parity() -> Result<()> {
 fn qwen4_32gib_chunk_and_qsa_splitk_policies() {
     use cuda::qwen4::{default_qsa_split_k, default_qwen4_prefill_chunk};
     const GIB: usize = 1 << 30;
+    assert_eq!(default_qwen4_prefill_chunk(1, 16 * GIB, 32_768), 512);
+    assert_eq!(default_qwen4_prefill_chunk(2, 16 * GIB, 32_768), 1024);
     assert_eq!(default_qwen4_prefill_chunk(1, 24 * GIB, 32_768), 512);
-    assert_eq!(default_qwen4_prefill_chunk(2, 24 * GIB, 32_768), 1024);
+    assert_eq!(default_qwen4_prefill_chunk(2, 24 * GIB, 32_768), 2048);
     assert_eq!(default_qwen4_prefill_chunk(1, 32 * GIB, 32_768), 2048);
     assert_eq!(default_qwen4_prefill_chunk(1, 32 * GIB, 65_536), 2048);
     assert_eq!(default_qwen4_prefill_chunk(1, 32 * GIB, 131_072), 1024);

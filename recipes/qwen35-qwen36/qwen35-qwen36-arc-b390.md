@@ -5,7 +5,7 @@ Unified Vulkan + Intel Xe2/Xe3 `8×16×16` XMX Cooperative Matrix support for **
 (`27B` dense `qwen35`; `35B-A3B` MoE `qwen35moe`), and **Qwen 3.8-27B** (`qwen35`) — serving
 text, `qwen3vl` vision (`mmproj-F16.gguf`), `/v1/decisions`, and `/v1/systemone` (including `box`
 bounding-box grounding) from one binary with automatic `.qsc` sidecar relayout and 128K `Q8_0` KV
-context on 32 GB laptops.
+context on 32 GB laptops. See [`docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md`](../../docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md) for full Intel Panther Lake architecture and fix notes.
 
 ## Verified Live Intel Arc B390 Benchmarks
 
@@ -15,9 +15,9 @@ Measured on Intel Core Ultra X7 358H / Arc B390 iGPU (35 W PL1 laptop, 30 GiB RA
 
 | Model (`arch`, GGUF) | Context Loaded | `pp512` / `pp2048` | `tg128` e2e | Text `/v1/decisions` (3 Qs, 66% cached) | Vision Chat (`test-1.jpeg`) | Vision `/v1/decisions` (2 Qs) | Vision `/v1/systemone` (`noul`+`choice`+`box`) |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Qwen3.6-35B-A3B** (`qwen35moe`, `UD-IQ4_XS` + `mmproj`) | `131,072` (128K) | **1,021.3 / 1,206.4 t/s** | **32.15 t/s** *(prose `Q6KP`; **41.3** code edit, **73.0** JSON tool burst)* | **687 ms** *(229 ms/q)* | **1.18 s** *(exact OCR)* | **1.20 s** (`0.998`, NYT) | **2.61 s** (`noul=0.989`, `moon_landing`, `box=[0.50..0.91]`) |
-| **Qwen3.5-35B-A3B-MTP** (`qwen35moe`, `UD-IQ4_XS` + `mmproj`) | `131,072` (128K) | **1,055.6 / 1,186.1 t/s** | **44.05 t/s** *(MTP M=2 + `Q6KP` + 65K `Q4_K` draft + KV-only sync, 128/128 exact; was 36.9–38.1)* | **697 ms** *(232 ms/q)* | **1.41 s** *(exact OCR)* | **1.17 s** (`0.998`, NYT) | **2.60 s** (`noul=0.996`, `moon_landing`, `box=[0.49..0.88]`) |
-| **Qwen3.5-4B** (`qwen35`, `Q4_K_M` + `mmproj`, tied embd, `nextn=0`) | `4,096`–`131,072` | XMX | **33.48 t/s** *(`Q6KP`, **+5.9%** vs 31.63)* | **577 ms** *(192 ms/q)* | **1.54 s** *(exact OCR)* | **947 ms** (`0.997`, NYT) | **2.29 s** (`noul=0.974`, `moon_landing`, `box=[0.58..0.75]`) |
+| **Qwen3.6-35B-A3B** (`qwen35moe`, `UD-IQ4_XS` + `mmproj`) | `131,072` (128K) | **1,021.3 / 1,206.4 t/s** | **32.15 t/s** *(prose `Q6KP`+`gdn_f16`; **87.6** `"prediction"` BurstEdit, **73.0** JSON tool)* | **687 ms** *(229 ms/q)* | **1.18 s** *(exact OCR)* | **1.20 s** (`0.998`, NYT) | **2.61 s** (`noul=0.989`, `moon_landing`, `box=[0.50..0.91]`) |
+| **Qwen3.5-35B-A3B-MTP** (`qwen35moe`, `UD-IQ4_XS` + `mmproj`) | `131,072` (128K) | **1,055.6 / 1,267.7 t/s** | **45.6–46.9 t/s** *(MTP M=2 + `gdn_f16` + SIMD32 + `Q6KP` + 65K `Q4_K` draft; **100.7** `"prediction"` BurstEdit)* | **697 ms** *(232 ms/q)* | **1.41 s** *(exact OCR)* | **1.17 s** (`0.998`, NYT) | **2.60 s** (`noul=0.996`, `moon_landing`, `box=[0.49..0.88]`) |
+| **Qwen3.5-4B** (`qwen35`, `Q4_K_M` + `mmproj`, tied embd, `nextn=0`) | `4,096`–`131,072` | XMX | **33.70 t/s** *(`Q6KP` + `gdn_f16`, **+6.5%** vs 31.63)* | **577 ms** *(192 ms/q)* | **1.54 s** *(exact OCR)* | **947 ms** (`0.997`, NYT) | **2.29 s** (`noul=0.974`, `moon_landing`, `box=[0.58..0.75]`) |
 | **Qwen3.6-27B** (`qwen35`, `IQ4_XS` + `mmproj`, 64L, `nextn=0`) | `4,096`–`32,768` | XMX *(7.8× vs legacy)* | **5.7 t/s** *(plain M=1)* | **3.52 s** *(1.17 s/q)* | **5.57 s** *(exact OCR)* | **7.95 s** (`0.999`, NYT) | **16.43 s** (`noul=1.000`, `moon_landing`, `box=[0.53..0.96]`) |
 | **Qwen3.8-27B** (`qwen35`, `UD-IQ4_XS` + `mmproj`, 64L, 13 UD quants) | `4,096`–`32,768` | XMX *(3.4× vs legacy)* | **6.89 t/s** *(24/24 exact vs `GpuDecode`)* | **8.04 s** *(was 27.55 s)* | exact | **28.13 s** *(was 50.37 s)* | **34.46 s** *(was 62.55 s, `box=[0.465..0.952]`)* |
 
@@ -30,6 +30,21 @@ Measured on Intel Core Ultra X7 358H / Arc B390 iGPU (35 W PL1 laptop, 30 GiB RA
 | **Qwen3.6-35B-A3B** `fresh_prose` (`128 tok`) | `30.90 t/s` | **`32.15 t/s`** | **+4.0%** *(0% suffix drag)* | 100% bit-identical |
 | **Qwen3.6-35B-A3B** `code_edit` (`256 tok`, raw SAM + cursor lock-on) | `30.30 t/s` | **`41.30 t/s`** | **1.36×** | 100% bit-identical |
 | **Qwen3.6-35B-A3B** `json_tool` (`256 tok`, JSON-escaped Shadow SAM) | `30.15 t/s` | **`73.00 t/s`** | **2.42×** | 100% bit-identical |
+| **Qwen3.6-35B-A3B** OpenAI `"prediction"` `BurstEdit` (`134 tok`) | `31.46 t/s` | **`87.59 t/s`** *(74.41 wall)* | **2.78×** | 100% bit-identical |
+| **Qwen3.5-35B-A3B-MTP** OpenAI `"prediction"` `BurstEdit` (`129 tok`) | `45.58 t/s` | **`100.73 t/s`** *(83.04–89.91 wall)* | **2.21×** | 100% bit-identical |
+
+### Context-Length Sweep (`512 → 64K`, `ctx=131072`, `gdn_f16` + `Q8_0` KV + SIMD32)
+
+Measured end-to-end via HTTP SSE (`--ctx 131072 --no-mmproj`, `main @ 99a6532`) on Intel Arc B390 (35 W PL1 laptop):
+
+| Prompt Depth | `Qwen3.5-35B-A3B-MTP` `pp` / TTFT | `Qwen3.5-35B-A3B-MTP` `tg` / NIAH | `Qwen3.6-35B-A3B` `pp` / TTFT | `Qwen3.6-35B-A3B` `tg` / NIAH |
+|---|---:|---:|---:|---:|
+| **`503` tok (`512`)** | **`1,040.6 t/s`** (`0.48 s`) | **`45.58 t/s`** (`PASS`) | **`956.3 t/s`** (`0.53 s`) | **`31.46 t/s`** (`PASS`) |
+| **`2,057` tok (`2K`)** | **`1,267.7 t/s`** (`1.62 s`) | **`46.91 t/s`** (`PASS`) | **`1,135.7 t/s`** (`1.81 s`) | **`30.95 t/s`** (`PASS`) |
+| **`8,289` tok (`8K`)** | **`1,207.9 t/s`** (`6.86 s`) | **`42.11 t/s`** (`PASS`) | **`1,073.5 t/s`** (`7.72 s`) | **`29.01 t/s`** (`PASS`) |
+| **`16,616` tok (`16K`)** | **`1,038.1 t/s`** (`16.01 s`) | **`39.06 t/s`** (`PASS`) | **`901.2 t/s`** (`18.44 s`) | **`26.81 t/s`** (`PASS`) |
+| **`33,221` tok (`32K`)** | **`781.9 t/s`** (`42.49 s`) | **`34.76 t/s`** (`PASS`) | **`645.4 t/s`** (`51.48 s`) | **`23.21 t/s`** (`PASS`) |
+| **`66,472` tok (`64K`)** | **`462.7 t/s`** (`143.66 s`) | **`25.98 t/s`** (`PASS`) | **`400.7 t/s`** (`165.91 s`) | **`18.45 t/s`** (`PASS`) |
 
 *Note on `Qwen3.8-Flash-Next` (`qwen4exp`, 512 experts): its non-PLE GPU weights are 64.9 GB in `UD-IQ4_XS` (plus 28.8 GB Engram), which exceeds a 32 GB UMA laptop's 23.16 GiB Vulkan heap.*
 
@@ -121,9 +136,8 @@ curl -s http://127.0.0.1:8080/v1/systemone \
   - Truncated `65,536`-row `Q4_K` MTP draft head (`QWEN35_MTP_VOCAB`, pinning special tokens
     `248,044..248,320`) + `cmd_mtp_kv_only` catch-up skipping MTP attention/FFN/LM head on accepted
     rounds (`37.5 → 44.05 t/s` on `Qwen3.5-35B-A3B-MTP`).
-  - Confidence-gated shadow-view `SuffixDrafter` (`W <= 16` XMX prefill + `Q6KP` `M=4` burst verify
-    with exact backup-and-commit rollback; JSON-escaped & diff-prefixed shadow views; disable via
-    `LUNATIC_SUFFIX=0`).
+  - **FP16 GDN recurrent state (`gdn_f16`)**: Halves GDN state bandwidth & VRAM (`QWEN35_GDN_F32=1` opts out to FP32).
+  - Confidence-gated shadow-view `SuffixDrafter` + OpenAI `"prediction"` `BurstEdit` (`W <= 16` XMX prefill + `Q6KP` `M=4` burst verify with exact backup-and-commit rollback; JSON-escaped & diff-prefixed shadow views; disable via `LUNATIC_SUFFIX=0`).
 - **UMA Stability:** Auto-enables `Q8_0` KV cache (`ctx > 8192`, MoE, or `n_embd >= 4096`) and caps
   27B dense prefill chunks to `128` tokens so every Vulkan submit stays safely below Linux `xe` DRM
   job timeouts.

@@ -13,9 +13,13 @@ using namespace metal;
 #ifndef SPEC_1
 #define SPEC_1 0u
 #endif
+#ifndef SPEC_2
+#define SPEC_2 0u
+#endif
 
 constexpr constant uint M = SPEC_0;
 constexpr constant uint ONE_ROW = SPEC_1;
+constexpr constant uint TWO_ROWS = SPEC_2;
 
 struct Pc {
     uint n_rows;
@@ -51,17 +55,21 @@ kernel void main0(
     threadgroup int2  sh_act[MAX_SH_BLKS * 4u];
     threadgroup float sh_sa[MAX_SH_BLKS];
 
-    uint row = (ONE_ROW != 0u) ? tgid.x : (tgid.x * 8u + warp);
+    uint row = (ONE_ROW != 0u) ? tgid.x : ((TWO_ROWS != 0u) ? ((tgid.x * 8u + warp) * 2u) : (tgid.x * 8u + warp));
     bool valid_row = (row < pc.n_rows);
+    bool has1 = (ONE_ROW == 0u && TWO_ROWS != 0u && (row + 1u) < pc.n_rows);
     uint sub = tid & 3u;
     uint blk0 = (ONE_ROW != 0u) ? (tid >> 2u) : (lane >> 2u);
     uint blk_step = (ONE_ROW != 0u) ? 64u : 8u;
     uint cbase = valid_row ? (row * pc.n_blocks * 4u) : 0u;
     uint pbase = valid_row ? (row * pc.n_blocks) : 0u;
+    uint cbase1 = has1 ? ((row + 1u) * pc.n_blocks * 4u) : cbase;
+    uint pbase1 = has1 ? ((row + 1u) * pc.n_blocks) : pbase;
 
     float acc[M];
+    float acc1[M];
     #pragma unroll
-    for (uint m = 0u; m < M; ++m) { acc[m] = 0.0f; }
+    for (uint m = 0u; m < M; ++m) { acc[m] = 0.0f; acc1[m] = 0.0f; }
 
     uint total_blks = M * pc.n_blocks;
     if (ONE_ROW == 0u && total_blks <= MAX_SH_BLKS) {
@@ -76,10 +84,23 @@ kernel void main0(
             float4 wf0 = float4(as_type<char4>(wv.x));
             float4 wf1 = float4(as_type<char4>(wv.y));
             float d = h16_idx(params, pbase + blk);
+            float4 wf10 = float4(0.0f), wf11 = float4(0.0f);
+            float d1 = 0.0f;
+            if (TWO_ROWS != 0u && has1) {
+                int2 wv1 = codes[cbase1 + blk * 4u + sub];
+                wf10 = float4(as_type<char4>(wv1.x));
+                wf11 = float4(as_type<char4>(wv1.y));
+                d1 = h16_idx(params, pbase1 + blk);
+            }
             #pragma unroll
             for (uint m = 0u; m < M; ++m) {
                 uint mb = m * pc.n_blocks + blk;
-                acc[m] = fma(dot8_wf(wf0, wf1, sh_act[mb * 4u + sub]), d * sh_sa[mb], acc[m]);
+                int2 av = sh_act[mb * 4u + sub];
+                float sa = sh_sa[mb];
+                acc[m] = fma(dot8_wf(wf0, wf1, av), d * sa, acc[m]);
+                if (TWO_ROWS != 0u && has1) {
+                    acc1[m] = fma(dot8_wf(wf10, wf11, av), d1 * sa, acc1[m]);
+                }
             }
         }
     } else if (ONE_ROW == 0u && M <= 8u) {
@@ -109,10 +130,23 @@ kernel void main0(
                     float4 wf0 = float4(as_type<char4>(wv.x));
                     float4 wf1 = float4(as_type<char4>(wv.y));
                     float d = h16_idx(params, pbase + blk);
+                    float4 wf10 = float4(0.0f), wf11 = float4(0.0f);
+                    float d1 = 0.0f;
+                    if (TWO_ROWS != 0u && has1) {
+                        int2 wv1 = codes[cbase1 + blk * 4u + sub];
+                        wf10 = float4(as_type<char4>(wv1.x));
+                        wf11 = float4(as_type<char4>(wv1.y));
+                        d1 = h16_idx(params, pbase1 + blk);
+                    }
                     #pragma unroll
                     for (uint m = 0u; m < M; ++m) {
                         uint mb = m * t_len + l_blk;
-                        acc[m] = fma(dot8_wf(wf0, wf1, sh_act[mb * 4u + sub]), d * sh_sa[mb], acc[m]);
+                        int2 av = sh_act[mb * 4u + sub];
+                        float sa = sh_sa[mb];
+                        acc[m] = fma(dot8_wf(wf0, wf1, av), d * sa, acc[m]);
+                        if (TWO_ROWS != 0u && has1) {
+                            acc1[m] = fma(dot8_wf(wf10, wf11, av), d1 * sa, acc1[m]);
+                        }
                     }
                 }
             }
@@ -126,10 +160,23 @@ kernel void main0(
             float4 wf0 = float4(as_type<char4>(wv.x));
             float4 wf1 = float4(as_type<char4>(wv.y));
             float d = h16_idx(params, pbase + blk);
+            float4 wf10 = float4(0.0f), wf11 = float4(0.0f);
+            float d1 = 0.0f;
+            if (TWO_ROWS != 0u && has1) {
+                int2 wv1 = codes[cbase1 + blk * 4u + sub];
+                wf10 = float4(as_type<char4>(wv1.x));
+                wf11 = float4(as_type<char4>(wv1.y));
+                d1 = h16_idx(params, pbase1 + blk);
+            }
             #pragma unroll
             for (uint m = 0u; m < M; ++m) {
                 uint mb = m * pc.n_blocks + blk;
-                acc[m] = fma(dot8_wf(wf0, wf1, act[mb * 4u + sub]), d * asc[mb], acc[m]);
+                int2 av = act[mb * 4u + sub];
+                float sa = asc[mb];
+                acc[m] = fma(dot8_wf(wf0, wf1, av), d * sa, acc[m]);
+                if (TWO_ROWS != 0u && has1) {
+                    acc1[m] = fma(dot8_wf(wf10, wf11, av), d1 * sa, acc1[m]);
+                }
             }
         }
     }
@@ -137,6 +184,7 @@ kernel void main0(
     #pragma unroll
     for (uint m = 0u; m < M; ++m) {
         acc[m] = simd_sum(acc[m]);
+        if (TWO_ROWS != 0u && has1) { acc1[m] = simd_sum(acc1[m]); }
     }
 
     if (ONE_ROW != 0u) {
@@ -160,6 +208,11 @@ kernel void main0(
             uint oidx = m * pc.n_rows + row;
             if (pc.mode == 1u) { outv[oidx] *= 1.0f / (1.0f + exp(-acc[m])); }
             else { outv[oidx] = acc[m]; }
+            if (TWO_ROWS != 0u && has1) {
+                uint oidx1 = oidx + 1u;
+                if (pc.mode == 1u) { outv[oidx1] *= 1.0f / (1.0f + exp(-acc1[m])); }
+                else { outv[oidx1] = acc1[m]; }
+            }
         }
     }
 }

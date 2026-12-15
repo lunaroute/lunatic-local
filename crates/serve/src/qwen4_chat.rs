@@ -670,6 +670,9 @@ pub fn parse_qwen4_generated_ids(
             reasoning_content = Some(tok.decode(&ids[1..close_idx]).unwrap_or_default());
             pos = close_idx + 1;
         }
+    } else if !ids.is_empty() && Some(ids[0]) == id_think_c {
+        // Strip redundant leading `</think>` if an abliterated/fine-tuned model emits one after prefilled `<think></think>`.
+        pos = 1;
     }
 
     let first_tc = ids[pos..]

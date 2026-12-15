@@ -119,23 +119,33 @@ fn try_metal_gpu() -> Option<Gpu> {
 #[test]
 fn apple_silicon_metal_shader_manifest_is_valid() {
     // Runs on every macOS PR/CI runner (even virtualized runners without hardware Apple7+ GPU)
-    // to verify all 27 hand-written Apple Silicon MSL shaders & LMTL slot contracts.
+    // to verify all 38 hand-written Apple Silicon MSL shaders & LMTL slot contracts.
     let expected_shaders = [
         "attn",
         "bw_read",
         "deltarule",
+        "dspark_ops",
         "elementwise",
         "flag",
         "flint_attn",
+        "flint_ops",
+        "gemm_f32",
         "gemm_kq",
+        "gemm_misc_moe",
         "gemm_nvfp4_moe",
         "gemm_q8",
+        "gemv",
         "gemv_id_misc",
         "gemv_iq3",
         "gemv_kq",
         "gemv_l4t",
         "gemv_nvfp4_id",
         "gemv_q8",
+        "ink_attn",
+        "ink_attn_prefill",
+        "ink_kv_prep",
+        "ink_ops",
+        "q6kp_screen",
         "qwen4_gdn",
         "qwen4_gdn_chunk",
         "qwen4_mm",
@@ -147,8 +157,8 @@ fn apple_silicon_metal_shader_manifest_is_valid() {
         "qwen4_qsa_fa",
         "qwen4_qsa_fa_sparse",
         "qwen4_qsa_idx",
-        "q6kp_screen",
         "vit_fa_xmx",
+        "vit_ops",
     ];
     let metal_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../vk/metal_shaders");
     let mut count = 0usize;

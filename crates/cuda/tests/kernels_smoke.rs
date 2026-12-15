@@ -1264,11 +1264,13 @@ fn prefill_split_k_uses_dynamic_sm_count() {
 fn vram_aware_prefill_chunk_and_prefix_slot_defaults() {
     use cuda::runtime::{default_prefill_chunk, default_prefix_slots};
     const GIB: usize = 1 << 30;
-    // 24 GiB RTX 3090 and 32 GiB RTX 5090 keep 512 at TP=1, 1024 at TP=2
-    assert_eq!(default_prefill_chunk(1, 24 * GIB), 512);
-    assert_eq!(default_prefill_chunk(1, 32 * GIB), 512);
-    assert_eq!(default_prefill_chunk(2, 24 * GIB), 1024);
-    // 48 GiB RTX A6000 unlocks 2048 chunk (MoE prefill +38-41%; dense Qwen3.5 clamps at 1024)
+    // Sub-20 GiB GPUs (e.g. 16 GiB RTX 5060 Ti) keep 512 at TP=1, 1024 at TP=2
+    assert_eq!(default_prefill_chunk(1, 16 * GIB), 512);
+    assert_eq!(default_prefill_chunk(2, 16 * GIB), 1024);
+    // 20+ GiB GPUs (RTX 3090 / 5090 / A6000) unlock 2048 chunk (clamped by finish_open free_now >= 4 GiB)
+    assert_eq!(default_prefill_chunk(1, 24 * GIB), 2048);
+    assert_eq!(default_prefill_chunk(1, 32 * GIB), 2048);
+    assert_eq!(default_prefill_chunk(2, 24 * GIB), 2048);
     assert_eq!(default_prefill_chunk(1, 48 * GIB), 2048);
     assert_eq!(default_prefill_chunk(2, 48 * GIB), 2048);
 
@@ -1292,6 +1294,51 @@ fn device_total_mem_queries_without_context_creation() {
     }
     // Invalid device spec returns 0 safely instead of panicking or touching GPU 0
     assert_eq!(min_device_total_vram_bytes(1, Some("999")), 0);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn rtx5060ti_16gib_and_36sm_policies() {
+    const GIB: usize = 1 << 30;
+    const GIB64: u64 = 1 << 30;
+    // 1. Split-K on 36-SM RTX 5060 Ti must NOT trigger when 24..36 tiles already saturate SMs,
+    //    while 82-SM (3090) and 170-SM (5090) keep existing Split-K behavior.
+    assert_eq!(cuda::qsc_cuda::compute_prefill_split_k(8, 4, 4, 36, 1), 1); // 32 tiles on 36 SMs -> 1
+    assert_eq!(cuda::qsc_cuda::compute_prefill_split_k(4, 2, 4, 36, 1), 4); // 8 tiles on 36 SMs -> 4
+    assert_eq!(cuda::qsc_cuda::compute_prefill_split_k(8, 4, 4, 82, 1), 3); // 32 tiles on 82 SMs -> 3
+    assert_eq!(cuda::qsc_cuda::compute_prefill_split_k(16, 4, 4, 170, 1), 3); // 64 tiles on 170 SMs -> 3
+
+    // 2. Prefix slots: 16 GiB uses 1 slot (>4K) or 2 (<=4K); 24/32 GiB unchanged (3 <=64K, 2 >64K); 48 GiB = 4.
+    assert_eq!(cuda::runtime::default_prefix_slots(16 * GIB, 32_768), 1);
+    assert_eq!(cuda::runtime::default_prefix_slots(16 * GIB, 4_096), 2);
+    assert_eq!(cuda::runtime::default_prefix_slots(24 * GIB, 32_768), 3);
+    assert_eq!(cuda::runtime::default_prefix_slots(48 * GIB, 131_072), 4);
+    assert_eq!(cuda::runtime::default_prefix_slots(0, 32_768), 2);
+
+    // 3. TP=2 VRAM PLE on 2x 16 GiB: YES for compact IQ2_S/IQ3_XXS, NO for IQ4_XS, NO for 0 free.
+    assert!(cuda::qwen4::should_auto_vram_ple_tp2(
+        15 * GIB + (400 << 20), 11 * GIB64, 1 * GIB64, 11_500_000_000, 32_768
+    ));
+    assert!(!cuda::qwen4::should_auto_vram_ple_tp2(
+        15 * GIB + (400 << 20), 18 * GIB64, 1 * GIB64, 11_500_000_000, 32_768
+    ));
+    assert!(!cuda::qwen4::should_auto_vram_ple_tp2(0, 10 * GIB64, 1 * GIB64, 11_500_000_000, 8_192));
+
+    // 4. Auto Q8/FP8 KV & GDN FP16 on < 20 GiB
+    assert!(cuda::qwen4::default_qwen4_kv_q8(16 * GIB, 4_096));
+    assert!(!cuda::qwen4::default_qwen4_kv_q8(24 * GIB, 4_096));
+    assert!(cuda::qwen35::default_qwen35_kv_q8(16 * GIB, 4_096));
+    assert!(cuda::qwen35::default_qwen35_gdn_fp16(16 * GIB, 2 * GIB, 1));
+    assert!(!cuda::qwen35::default_qwen35_gdn_fp16(24 * GIB, 6 * GIB, 1));
+
+    // 5. Inkling L2 prefetch enabled on Blackwell GPUs with >= 32 MiB L2 (live A/B: +4.3% decode on 5060 Ti),
+    // disabled on < 32 MiB L2 or non-cluster GPUs unless forced
+    assert!(cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 32 << 20, false, false));
+    assert!(!cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 16 << 20, false, false));
+    assert!(!cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 32 << 20, false, true));
+    assert!(cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 170, 96 << 20, false, false));
+    assert!(cuda::runner::should_auto_fp8_kv(16 * GIB, 1, 32_768));
+    assert!(!cuda::runner::should_auto_fp8_kv(32 * GIB, 1, 32_768));
 }
 
 

@@ -152,7 +152,17 @@ pub struct CoopMatCaps {
     pub i8_k: u32,
 }
 
-type PipeCacheKey = (u64, usize, Vec<(u32, u32)>);
+/// (source hash, source length, specialization, math mode): the runtime compiles in the mode `LUNATIC_MTL_MATH`
+/// names when the pipeline is first built, so a cached pipeline must not be reused under another mode.
+type PipeCacheKey = (u64, usize, Vec<(u32, u32)>, u8);
+
+fn math_mode_tag() -> u8 {
+    match std::env::var("LUNATIC_MTL_MATH").as_deref() {
+        Ok("safe") => 1,
+        Ok("relaxed") => 2,
+        _ => 0,
+    }
+}
 
 struct DevHandle {
     raw: *mut LmtlDevice,
@@ -714,7 +724,7 @@ impl Gpu {
         _req_sg_override: impl Into<Option<u32>>,
     ) -> Result<Pipe> {
         let parsed = parse_lmtl(spv)?;
-        let key: PipeCacheKey = (fnv64(parsed.msl_src), parsed.msl_src.len(), spec.to_vec());
+        let key: PipeCacheKey = (fnv64(parsed.msl_src), parsed.msl_src.len(), spec.to_vec(), math_mode_tag());
         let raw_pipe = {
             let mut cache = self.dev.pipe_cache.lock().unwrap();
             if let Some(&p_addr) = cache.get(&key) {

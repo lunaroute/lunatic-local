@@ -11,11 +11,13 @@ use tokenizer::Tokenizer;
 pub mod decisions;
 pub mod http;
 pub mod qwen4_chat;
+pub mod responses;
 
 #[cfg(feature = "cuda")]
 pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
+    Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
 }
 
 #[cfg(feature = "cuda")]
@@ -24,24 +26,28 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.reset(),
             Self::Qwen4Hf(r) => r.reset(),
+            Self::Qwen4HfTp2(r) => r.reset(),
         }
     }
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
         match self {
             Self::Engine(r) => r.reset_seq_slot(slot),
             Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
+            Self::Qwen4HfTp2(r) => r.reset_seq_slot(slot),
         }
     }
     pub fn has_draft(&self) -> bool {
         match self {
             Self::Engine(r) => r.has_mtp(),
             Self::Qwen4Hf(r) => r.has_draft(),
+            Self::Qwen4HfTp2(r) => r.has_draft(),
         }
     }
     pub fn kv_fp8(&self) -> bool {
         match self {
             Self::Engine(r) => r.kv_fp8(),
             Self::Qwen4Hf(r) => r.kv_fp8(),
+            Self::Qwen4HfTp2(r) => r.kv_fp8(),
         }
     }
     pub fn backend_summary(&self) -> String {
@@ -52,42 +58,56 @@ impl CudaGraph {
                 if r.has_draft() { "dflash2" } else { "plain" },
                 if r.kv_fp8() { "fp8" } else { "bf16" }
             ),
+            Self::Qwen4HfTp2(r) => format!(
+                "cuda tp=2 ({:?}) qwen4-hf {}, kv={}",
+                r.transport_mode(),
+                if r.has_draft() { "dflash2" } else { "plain" },
+                if r.kv_fp8() { "fp8" } else { "bf16" }
+            ),
         }
     }
     pub fn is_inkling(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_inkling(),
-            Self::Qwen4Hf(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => false,
         }
     }
     pub fn is_qwen4(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_qwen4(),
-            Self::Qwen4Hf(_) => true,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
         }
     }
     pub fn is_flint(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_flint(),
-            Self::Qwen4Hf(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => false,
         }
     }
     pub fn num_slots(&self) -> usize {
         match self {
             Self::Engine(r) => r.num_slots(),
             Self::Qwen4Hf(r) => r.num_slots(),
+            Self::Qwen4HfTp2(r) => r.num_slots(),
         }
     }
     pub fn slot_ctx_cap(&self) -> usize {
         match self {
             Self::Engine(r) => r.slot_ctx_cap(),
             Self::Qwen4Hf(r) => r.slot_ctx_cap(),
+            Self::Qwen4HfTp2(r) => r.slot_ctx_cap(),
         }
     }
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
-            Self::Qwen4Hf(_) => Ok(0),
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => Ok(0),
+        }
+    }
+    pub fn last_prefix_hit(&self) -> usize {
+        match self {
+            Self::Engine(r) => r.last_prefix_hit(),
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
         }
     }
     pub fn last_prefix_hit(&self) -> usize {
@@ -109,6 +129,10 @@ impl CudaGraph {
                 r.reset()?;
                 r.generate_stream(ids, max_new, sample, sink)
             }
+            Self::Qwen4HfTp2(r) => {
+                r.reset()?;
+                r.generate_stream(ids, max_new, sample, sink)
+            }
         }
     }
     pub fn generate_stream(
@@ -121,12 +145,14 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
+            Self::Qwen4HfTp2(r) => r.generate_stream(ids, max_new, sample, sink),
         }
     }
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::Engine(r) => r.eval_logits(ids),
-            Self::Qwen4Hf(_) => bail!("eval_logits is not yet implemented for CUDA Qwen4 HF"),
+            Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, 0)),
+            Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
         }
     }
     pub fn prefill_ragged_slots(
@@ -136,6 +162,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
+            Self::Qwen4HfTp2(_) => bail!("multi-slot prefill_ragged_slots not supported on Qwen4HfTp2"),
         }
     }
     pub fn step_batched_slots(
@@ -148,11 +175,12 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
+            Self::Qwen4HfTp2(_) => bail!("multi-slot step_batched_slots not supported on Qwen4HfTp2"),
         }
     }
     pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
         match self {
-            Self::Engine(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) => false,
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
         }
     }
@@ -163,7 +191,7 @@ impl CudaGraph {
         positions: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         match self {
-            Self::Engine(_) => anyhow::bail!("batched spec not supported for this CUDA engine"),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) => anyhow::bail!("batched spec not supported for this CUDA engine"),
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
         }
     }
@@ -482,18 +510,39 @@ impl Engine {
                     opts.fp8_prefill_attn_auto = false;
                 }
                 if cuda::qwen4_config::Qwen4HfConfig::is_qwen4_dir(model) {
-                    if tp_size > 1 {
-                        bail!(
-                            "HuggingFace safetensors Qwen4 directories ({}) currently run on a single GPU (TP=1, ~20 GiB VRAM after on-load FP8/NVFP4 quantization). Pass --tp 1 (with optional --devices <id>), or use a Qwen4 / Swift-Qwen4 GGUF checkpoint for --tp 2.",
-                            model.display()
-                        );
-                    }
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes(1, devices_spec);
-                    let eff_chunk = chunk.unwrap_or(if vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536 {
+                    let extra_stops = tok.extra_stops().to_vec();
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("qwen4-35b-a3b")
+                        .to_string();
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec);
+                    let eff_chunk = chunk.unwrap_or(if vram0 > 0 && vram0 < 20 * (1usize << 30) {
+                        1024
+                    } else if tp_size <= 1 && vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536 {
                         4096
                     } else {
                         2048
                     });
+                    if tp_size > 1 {
+                        anyhow::ensure!(tp_size == 2, "HF Qwen4 CUDA currently supports --tp 1 or --tp 2, got --tp {tp_size}");
+                        let runner = cuda::engine::Tp2Qwen4Hf::open(
+                            model,
+                            draft_path,
+                            ctx_usize,
+                            eff_chunk,
+                            opts,
+                            devices_spec,
+                        )?;
+                        let max_model_len = runner.slot_ctx_cap() as u32;
+                        return Ok(Self {
+                            backend: Backend::Cuda(CudaGraph::Qwen4HfTp2(Box::new(runner))),
+                            tok,
+                            model_name,
+                            max_model_len,
+                            extra_stops,
+                        });
+                    }
                     let runner = cuda::Qwen4Cuda::open_with_device(
                         model,
                         draft_path,
@@ -502,12 +551,6 @@ impl Engine {
                         opts,
                         devices_spec,
                     )?;
-                    let extra_stops = tok.extra_stops().to_vec();
-                    let model_name = model
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("qwen4-35b-a3b")
-                        .to_string();
                     let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {
                         backend: Backend::Cuda(CudaGraph::Qwen4Hf(Box::new(runner))),
@@ -574,18 +617,24 @@ impl Engine {
                     let is_qwen35 = arch == "qwen35";
                     drop(g);
                     let ctx_usize = ctx as usize;
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec);
+                    let pp_size = std::env::var("LUNATIC_PP")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&p| (1..=8).contains(&p))
+                        .unwrap_or(1);
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
                         let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
-                        let eff_chunk = chunk.unwrap_or_else(|| cuda::qwen4::default_qwen4_prefill_chunk(tp_size, vram0, ctx_usize));
-                        cuda::CudaEngine::open_qwen4(
+                        let eff_chunk = chunk.unwrap_or_else(|| cuda::qwen4::default_qwen4_prefill_chunk(pp_size * tp_size, vram0, ctx_usize));
+                        cuda::CudaEngine::open_qwen4_pp_tp(
                             model,
                             ctx_usize,
                             eff_chunk,
                             eff_nd,
                             None,
                             cuda::PleModePref::from_env(),
+                            pp_size,
                             tp_size,
                             devices_spec,
                         )?
@@ -597,8 +646,8 @@ impl Engine {
                         let eff_chunk = chunk.unwrap_or(def_qsc_chunk);
                         cuda::CudaEngine::open_qwen35(model, ctx_usize, eff_chunk, eff_nd, tp_size, devices_spec)?
                     } else {
-                        let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
-                        let def_ink_chunk = if auto_long {
+                        let auto_fp8_kv = cuda::runner::should_auto_fp8_kv(vram0, tp_size, ctx_usize);
+                        let def_ink_chunk = if auto_fp8_kv {
                             1024
                         } else if tp_size <= 1 && vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536 {
                             4096
@@ -611,6 +660,9 @@ impl Engine {
                             .and_then(|s| s.parse::<usize>().ok())
                             .unwrap_or(1);
                         let mut opts = cuda::CudaOpts::fast(n_draft > 0 && draft_path.is_some());
+                        if auto_fp8_kv && !kv_bf16 {
+                            opts.kv_fp8 = true;
+                        }
                         if bf16 {
                             opts.disable_fp8_weights();
                         }
@@ -699,7 +751,11 @@ impl Engine {
                 let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
                 let load_mtp = eff_nd > 0 || draft_path.is_some();
                 let batch_m = if load_mtp { (eff_nd + 1).max(8) } else { 1 };
-                let q4 = model::qwen4_gpu::Qwen4Gpu::new_with_draft(
+                let slots = std::env::var("LUNATIC_SLOTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_with_slots(
                     &g,
                     &cfg,
                     &sc,
@@ -709,7 +765,11 @@ impl Engine {
                     None,
                     load_mtp,
                     draft_path,
+                    slots,
                 )?;
+                if chunk.is_some() {
+                    q4.set_prefill_chunk_cap(chunk);
+                }
                 let final_nd = if q4.dflash2.is_some() {
                     q4.dflash2.as_ref().unwrap().cfg.block_size - 1
                 } else if n_draft == usize::MAX {
@@ -1250,6 +1310,17 @@ impl Engine {
             .map(|(n, _)| n)
     }
 
+    /// Prompt tokens a request would have to prefill if it ran now (prompt minus the reusable cached prefix).
+    /// Only Metal/Vulkan Qwen4 keeps a queryable prefix cache; elsewhere the whole prompt counts.
+    pub fn uncached_tokens(&self, ids: &[u32]) -> usize {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, nd), .. } = &self.backend {
+            let use_mtp = q4.dflash2.is_none() && q4.has_mtp && *nd > 0 && q4.batch_m >= 2;
+            return ids.len() - q4.reusable_prefix_len_with_mtp(ids, use_mtp).min(ids.len());
+        }
+        ids.len()
+    }
+
     /// Generate up to `max_new` tokens, returning `(generated_count, cached_prefix_tokens)`.
     pub fn chat_tokens_with_opts(
         &mut self,
@@ -1561,10 +1632,72 @@ pub struct QueuedGenReq {
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
     pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub enqueued_at: std::time::Instant,
     pub max_new: usize,
     pub sample: Option<(SampleCfg, u64)>,
     pub stops: Vec<u32>,
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
+}
+
+/// Queue order (`LUNATIC_QUEUE`): `fifo` (default) or `sjf`, least uncached prefill first. The server runs one
+/// request at a time on Metal Qwen4, so a short tool return otherwise waits behind every earlier request's whole
+/// prefill and decode. Ranking only reorders; it never changes a request's tokens. Optional
+/// `LUNATIC_QUEUE_MAX_WAIT_SECS` bounds how long a large cold request can wait under a continuous stream of short turns.
+pub fn queue_policy_sjf() -> bool {
+    std::env::var("LUNATIC_QUEUE")
+        .map(|v| v.eq_ignore_ascii_case("sjf"))
+        .unwrap_or(false)
+}
+
+fn queue_max_wait() -> Option<std::time::Duration> {
+    std::env::var("LUNATIC_QUEUE_MAX_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|&s| s.is_finite() && s > 0.0)
+        .map(std::time::Duration::from_secs_f64)
+}
+
+/// Index of the request to run next: the least uncached work, ties to the earliest queued.
+pub fn pick_next(uncached: &[usize]) -> Option<usize> {
+    uncached.iter().enumerate().min_by_key(|(i, u)| (**u, *i)).map(|(i, _)| i)
+}
+
+/// Index of the request to run next with an optional `max_wait` starvation bound: if any queued request has
+/// waited at least `max_wait`, promote the earliest-queued overdue request; otherwise run `pick_next(uncached)`.
+pub fn pick_next_aged(
+    uncached: &[usize],
+    waited: &[std::time::Duration],
+    max_wait: Option<std::time::Duration>,
+) -> Option<usize> {
+    if let Some(mw) = max_wait {
+        if let Some(i) = waited.iter().take(uncached.len()).position(|&w| w >= mw) {
+            return Some(i);
+        }
+    }
+    pick_next(uncached)
+}
+
+/// Pop the next live request: drops already-cancelled/disconnected entries first, then pops the front (FIFO)
+/// or under `sjf` the one with the least uncached prefill (honoring `LUNATIC_QUEUE_MAX_WAIT_SECS` if set).
+/// Multimodal requests keep FIFO order when at the front and rank last behind text requests otherwise.
+fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>, sjf: bool) -> Option<QueuedGenReq> {
+    let mut q = queue.lock().unwrap();
+    q.retain(|r| !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire));
+    if !sjf || q.len() < 2 {
+        return q.pop_front();
+    }
+    let now = std::time::Instant::now();
+    let uncached: Vec<usize> = q
+        .iter()
+        .map(|r| if r.mm.is_some() { usize::MAX } else { eng.uncached_tokens(&r.ids) })
+        .collect();
+    let waited: Vec<std::time::Duration> = q
+        .iter()
+        .map(|r| now.saturating_duration_since(r.enqueued_at))
+        .collect();
+    let i = pick_next_aged(&uncached, &waited, queue_max_wait())?;
+    q.remove(i)
 }
 
 /// Drain `queue` continuously:
@@ -1638,26 +1771,47 @@ pub fn drain_generation_queue(
             break;
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
-            let item = queue.lock().unwrap().pop_front().unwrap();
+            let Some(item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm) else { continue };
+            if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.set_cancel_flag(Some(item.cancel.clone()));
+            }
             let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
             let stops = item.stops;
             let tx = item.tx;
+            let cancel = item.cancel;
             if let Some((prompt_str, img_bytes_list)) = item.mm {
                 let res = (|| -> Result<usize> {
                     let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
                     for b in &img_bytes_list {
+                        if tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            bail!("client disconnected before image encoding completed");
+                        }
                         enc_imgs.push(eng.encode_image_bytes(b)?);
                     }
                     let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
                     eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
-                        if stops.contains(&t) {
+                        if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                             return false;
                         }
-                        tx.send(t).is_ok()
+                        if tx.send(t).is_err() {
+                            cancel.store(true, std::sync::atomic::Ordering::Release);
+                            return false;
+                        }
+                        true
                     })
                 })();
+                #[cfg(feature = "vulkan")]
+                if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                    q4.set_cancel_flag(None);
+                }
                 if let Err(e) = res {
-                    eprintln!("multimodal chat error: {e:#}");
+                    if !cancel.load(std::sync::atomic::Ordering::Acquire) && !tx.is_closed() {
+                        eprintln!("multimodal chat error: {e:#}");
+                    }
                 }
                 continue;
             }
@@ -1668,15 +1822,23 @@ pub fn drain_generation_queue(
                 item.prediction_tokens.as_deref(),
                 &item.shadow_views,
                 &mut |t| {
-                    if stops.contains(&t) {
+                    if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return false;
                     }
-                    tx.send(t).is_ok()
+                    if tx.send(t).is_err() {
+                        cancel.store(true, std::sync::atomic::Ordering::Release);
+                        return false;
+                    }
+                    true
                 },
             ) {
                 if let Some(ref c_out) = item.cached_out {
                     c_out.store(cached, std::sync::atomic::Ordering::Release);
                 }
+            }
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.set_cancel_flag(None);
             }
             continue;
         }
@@ -1703,7 +1865,12 @@ pub fn drain_generation_queue(
                     let mut q = queue.lock().unwrap();
                     while !free_slots.is_empty() && !q.is_empty() {
                         let req = q.pop_front().unwrap();
-                        if req.ids.is_empty() || req.max_new == 0 || req.ids.len() as u32 + 2 >= ig.ctx {
+                        if req.tx.is_closed()
+                            || req.cancel.load(std::sync::atomic::Ordering::Acquire)
+                            || req.ids.is_empty()
+                            || req.max_new == 0
+                            || req.ids.len() as u32 + 2 >= ig.ctx
+                        {
                             continue;
                         }
                         let sl = free_slots.pop().unwrap();
@@ -1807,7 +1974,12 @@ pub fn drain_generation_queue(
                     let mut q = queue.lock().unwrap();
                     while !free_slots.is_empty() && !q.is_empty() {
                         let req = q.pop_front().unwrap();
-                        if req.ids.is_empty() || req.max_new == 0 || req.ids.len() + 2 >= slot_ctx_cap {
+                        if req.tx.is_closed()
+                            || req.cancel.load(std::sync::atomic::Ordering::Acquire)
+                            || req.ids.is_empty()
+                            || req.max_new == 0
+                            || req.ids.len() + 2 >= slot_ctx_cap
+                        {
                             continue;
                         }
                         let sl = free_slots.pop().unwrap();
@@ -1964,5 +2136,35 @@ pub fn drain_generation_queue(
                 active = next_active;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod queue_order_tests {
+    use super::{pick_next, pick_next_aged};
+    use std::time::Duration;
+
+    #[test]
+    fn least_uncached_goes_first() {
+        assert_eq!(pick_next(&[30_000, 1_200, 9_000]), Some(1));
+    }
+
+    #[test]
+    fn ties_go_to_the_earliest_queued() {
+        assert_eq!(pick_next(&[500, 500, 800]), Some(0));
+    }
+
+    #[test]
+    fn empty_queue_picks_nothing() {
+        assert_eq!(pick_next(&[]), None);
+    }
+
+    #[test]
+    fn max_wait_promotes_earliest_overdue_request() {
+        let uncached = [33_000, 800, 1_500];
+        let waited = [Duration::from_secs(125), Duration::from_secs(2), Duration::from_secs(130)];
+        assert_eq!(pick_next_aged(&uncached, &waited, None), Some(1));
+        assert_eq!(pick_next_aged(&uncached, &waited, Some(Duration::from_secs(180))), Some(1));
+        assert_eq!(pick_next_aged(&uncached, &waited, Some(Duration::from_secs(120))), Some(0));
     }
 }

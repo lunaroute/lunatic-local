@@ -44,7 +44,8 @@ struct Pc {
 };
 
 inline uint pack_h2(float2 v) {
-    return as_type<uint>(half2(half(v.x), half(v.y)));
+    float2 cv = clamp(v, float2(-65504.0f), float2(65504.0f));
+    return as_type<uint>(half2(half(cv.x), half(cv.y)));
 }
 inline float2 unpack_h2(uint u) {
     half2 h = as_type<half2>(u);

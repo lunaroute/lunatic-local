@@ -14,6 +14,7 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint M = 1;
 layout(constant_id = 1) const uint ONE_ROW = 0;
+layout(constant_id = 2) const uint TWO_ROWS = 0;
 
 layout(binding = 0) readonly buffer Cd { ivec4 codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -58,12 +59,16 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     uint lane = tid & 31u;
     uint warp = tid >> 5u;
-    uint row = (ONE_ROW != 0u) ? gl_WorkGroupID.x : (gl_WorkGroupID.x * 8u + warp);
-    if (row >= pc.n_rows) { return; }
+    uint row0 = (ONE_ROW != 0u) ? gl_WorkGroupID.x : ((TWO_ROWS != 0u) ? ((gl_WorkGroupID.x * 8u + warp) * 2u) : (gl_WorkGroupID.x * 8u + warp));
+    if (row0 >= pc.n_rows) { return; }
+    uint n_r = (ONE_ROW == 0u && TWO_ROWS != 0u && (row0 + 1u) < pc.n_rows) ? 2u : 1u;
 
     uint sub = tid & 1u;
     uint blk0 = (ONE_ROW != 0u) ? (tid >> 1u) : (lane >> 1u);
     uint blk_step = (ONE_ROW != 0u) ? 128u : 16u;
+
+    for (uint ri = 0u; ri < n_r; ++ri) {
+    uint row = row0 + ri;
     uint cbase = row * pc.n_blocks * 2u;
     uint pbase = row * pc.n_blocks;
 
@@ -134,7 +139,7 @@ void main() {
                 if (M > 3u) { o.outv[3u * pc.n_rows + row] = acc3; }
             }
         }
-        return;
+        continue;
     }
 
     float acc[M];
@@ -167,5 +172,6 @@ void main() {
             if (pc.mode == 1u) { o.outv[oidx] *= 1.0 / (1.0 + exp(-acc[m])); }
             else { o.outv[oidx] = acc[m]; }
         }
+    }
     }
 }

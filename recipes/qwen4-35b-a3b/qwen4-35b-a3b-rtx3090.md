@@ -3,11 +3,11 @@
 Step-by-step recipe to run **Qwen4-35B-A3B** (`qwen4exp`, `35B` MoE + `20.5B` Engram PLE n-gram table + `2B` native `blk.40` MTP = `56.4B` total parameters, `UD-IQ4_XS` 2-shard GGUF) on **1× NVIDIA GeForce RTX 3090 (`TP=1`, 24 GB)** or **2× NVIDIA GeForce RTX 3090 over standard PCIe (`TP=2`, 48 GB, zero NVLink, zero NCCL, zero cuBLAS)**:
 
 - **1× RTX 3090 (`--tp 1`, `HostPread` 20.5B PLE — `0 GiB` extra VRAM)**:
-  - **Qwen4-35B-A3B (`UD-IQ4_XS`):** **256.6 tok/s** `tg128` MTP `nd=2` (**176.9 tok/s** plain `m=1`, `24/24` exact vs `llama.cpp`, **4,919.3 tok/s** `pp512`, **4,713.7 tok/s** `pp2048`, `20.33–21.41 GiB` VRAM); **125K NIAH PASS** (`"582139"`, **4,115.9 tok/s** cold `125K` prefill [`30.4s`], **227.5 tok/s** depth decode, **46.3 ms** Turn-2 `100%`-hit GPU Prefix Cache TTFT).
-  - **Swift-Qwen4-35B-A3B (`GSQ-RCO IQ3_S` + `engram-IQ4_NL` via `--ple`):** **276.8 tok/s** `tg128` MTP `nd=2` (**201.7 tok/s** plain `m=1`, `24/24`, **4,563.2 tok/s** `pp512`, **5,312.2 tok/s** `pp2048` w/ auto `chunk=1024`, `16.50–17.47 GiB` VRAM); **125K NIAH PASS** (**4,582.1 tok/s** cold `125K` prefill [`27.3s`], **223.5 tok/s** depth decode, **46.7 ms** Turn-2 TTFT).
+  - **Qwen4-35B-A3B (`UD-IQ4_XS`):** **256.1 tok/s** `tg128` MTP `nd=2` (**176.1 tok/s** plain `m=1`, `24/24` exact vs `llama.cpp`, **4,900.5 tok/s** `pp512`, **6,070.7 tok/s** `pp2048` w/ auto `chunk=2048`, `21.31–22.38 GiB` VRAM); **125K NIAH PASS** (`"582139"`, **4,792.6 tok/s** cold `125K` prefill [`26.1s`], **216.8 tok/s** depth decode, **46.2 ms** Turn-2 `100%`-hit GPU Prefix Cache TTFT).
+  - **Swift-Qwen4-35B-A3B (`GSQ-RCO IQ3_S` + `engram-IQ4_NL` via `--ple`):** **272.7 tok/s** `tg128` MTP `nd=2` (**194.8 tok/s** plain `m=1`, `24/24`, **4,594.2 tok/s** `pp512`, **5,751.2 tok/s** `pp2048` w/ auto `chunk=2048`, `17.15–18.12 GiB` VRAM); **125K NIAH PASS** (**4,577.7 tok/s** cold `125K` prefill [`27.3s`], **208.2 tok/s** depth decode, **49.5 ms** Turn-2 TTFT).
 - **2× RTX 3090 PCIe-Only (`--tp 2`, Auto `VramSharded` 20.5B PLE — ZERO NVMe I/O!)**:
-  - **Qwen4-35B-A3B (`UD-IQ4_XS`):** **335.5 tok/s** `tg128` MTP `nd=2` (`24/24` exact vs `llama.cpp`, **211.8 tok/s** plain `m=1`, **5,713.2 tok/s** `pp512`, **6,675.7 tok/s** `pp2048`, **`16.26–16.83 GiB / card` VRAM**); **125K NIAH PASS** (**6,007.2 tok/s** cold `125K` prefill [`20.8s`], **259.1 tok/s** Turn-2 depth decode, **37.1 ms** Turn-2 TTFT).
-  - **Swift-Qwen4-35B-A3B (`GSQ-RCO IQ3_S` + `engram-IQ4_NL` via `--ple`):** **314.2–338.9 tok/s** `tg128` MTP `nd=2` (**247.3 tok/s** plain `m=1`, **5,474.3 tok/s** `pp512`, **6,492.1 tok/s** `pp2048`, **`14.28–14.79 GiB / card` VRAM**); **125K NIAH PASS** (**5,863.9 tok/s** cold `125K` prefill [`21.3s`], **249.4–283.2 tok/s** Turn-2 depth decode, **39.2 ms** Turn-2 TTFT).
+  - **Qwen4-35B-A3B (`UD-IQ4_XS`):** **336.5 tok/s** `tg128` MTP `nd=2` (`24/24` exact vs `llama.cpp`, **211.9 tok/s** plain `m=1`, **5,698.3 tok/s** `pp512`, **7,225.5 tok/s** `pp2048`, **`16.84–17.41 GiB / card` VRAM**); **125K NIAH PASS** (**6,496.7 tok/s** cold `125K` prefill [`19.2s`], **238.1 tok/s** Turn-2 depth decode, **36.9 ms** Turn-2 TTFT); **500K NIAH PASS** (`ctx=524288`, **5,621.6 tok/s** [`88.9s`], **43.6 ms** Turn-2 TTFT, **157.9 tok/s** depth decode, `15.24 GiB/card` `HostPread`).
+  - **Swift-Qwen4-35B-A3B (`GSQ-RCO IQ3_S` + `engram-IQ4_NL` via `--ple`):** **315.1 tok/s** `tg128` MTP `nd=2` (**247.7 tok/s** plain `m=1`, **5,480.5 tok/s** `pp512`, **7,036.9 tok/s** `pp2048`, **`14.85–15.37 GiB / card` VRAM**); **125K NIAH PASS** (**6,335.4 tok/s** cold `125K` prefill [`19.7s`], **255.6 tok/s** Turn-2 depth decode, **39.1 ms** Turn-2 TTFT); **500K NIAH PASS** (`ctx=524288`, **5,860.6 tok/s** [`85.3s`], **41.8 ms** Turn-2 TTFT, **186.0 tok/s** depth decode, **`18.55 GiB/card` with `VramSharded` PLE**!).
 
 ---
 
@@ -26,28 +26,32 @@ HF_HUB_ENABLE_HF_TRANSFER=1 hf download unsloth/Qwen4-35B-A3B-GGUF \
 
 ## 2. Start the Local HTTP Server (`TP=1` or `TP=2` PCIe)
 
-### Single RTX 3090 (`--tp 1` — `HostPread` PLE, `256.6 tok/s` MTP / `176.9 tok/s` plain, `20.33–21.41 GiB` @ 128K)
+### Single RTX 3090 (`--tp 1` — `HostPread` PLE, `256.1 tok/s` MTP / `176.1 tok/s` plain, `6,071 tok/s` `pp2048`, `21.31–22.38 GiB` @ 128K)
 
 ```bash
 # Standard 32K serving (auto Q8_0 KV past 8K)
 ./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --tp 1 --devices 0 --port 8080 --ctx 32768 --n-draft 2
 
-# Full 128K Sparse-QSA serving on 1x RTX 3090 (21.41 GiB VRAM!)
+# Full 128K Sparse-QSA serving on 1x RTX 3090 (22.38 GiB VRAM w/ chunk=2048!)
 ./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --tp 1 --devices 0 --port 8080 --ctx 131072
 ```
 
-### Dual RTX 3090 PCIe Tensor Parallelism (`--tp 2` — Auto `VramSharded` 20.5B PLE, `335.5 tok/s` MTP / `211.8 tok/s` plain, `16.26–16.83 GiB / card`)
+### Dual RTX 3090 PCIe Tensor Parallelism (`--tp 2` — Auto `VramSharded` 20.5B PLE, `336.5 tok/s` MTP / `211.9 tok/s` plain, `7,226 tok/s` `pp2048`, `16.84–17.41 GiB / card`)
 
 ```bash
 # Automatic co-quadrant PCIe pair + automatic VramSharded 20.5B PLE (zero NVMe I/O!)
 ./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --tp 2 --port 8080 --ctx 32768 --n-draft 2
 
-# 128K Sparse-QSA serving across 2x RTX 3090 with 100% VRAM-resident PLE (16.83 GiB / card!)
+# 128K Sparse-QSA serving across 2x RTX 3090 with 100% VRAM-resident PLE (17.41 GiB / card!)
 ./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --tp 2 --port 8080 --ctx 131072
+
+# 512K Sparse-QSA serving across 2x RTX 3090 (15.24 GiB / card w/ auto HostPread PLE, 5,622 t/s 500K prefill!)
+./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --tp 2 --port 8080 --ctx 524288
 
 # Optional: force HostPread PLE even at TP=2 (drops VRAM to ~10.9 GiB / card)
 ./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
@@ -61,12 +65,12 @@ HF_HUB_ENABLE_HF_TRANSFER=1 hf download unsloth/Qwen4-35B-A3B-GGUF \
 Pair any `Swift-Qwen4-35B-A3B` GGUF (`GSQ-RCO-IQ3_S`, etc.) with a standalone Engram PLE shard via `--ple` (or `LUNATIC_PLE_PATH`), or serve a Hugging Face safetensors directory directly on `1×` GPU:
 
 ```bash
-# 1x RTX 3090 (5,312 t/s pp2048, 201.7 t/s plain / 276.8 t/s MTP, 4,582 t/s 125K prefill, 16.50-17.47 GiB)
+# 1x RTX 3090 (5,751 t/s pp2048, 194.8 t/s plain / 272.7 t/s MTP, 4,578 t/s 125K prefill, 17.15-18.12 GiB)
 ./lunatic-local serve ./models/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
   --ple ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
   --reasoning-effort xhigh --tp 1 --devices 0 --port 8080 --ctx 131072 --n-draft 2
 
-# 2x RTX 3090 PCIe (6,492 t/s pp2048, 247.3 t/s plain / 314-339 t/s MTP, 5,864 t/s 125K prefill, 14.28-14.79 GiB/card)
+# 2x RTX 3090 PCIe (7,037 t/s pp2048, 247.7 t/s plain / 315.1 t/s MTP, 6,335 t/s 125K / 5,861 t/s 500K prefill, 14.85-15.37 GiB/card @ 128K)
 ./lunatic-local serve ./models/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
   --ple ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
   --reasoning-effort xhigh --tp 2 --devices 0,1 --port 8080 --ctx 131072 --n-draft 2

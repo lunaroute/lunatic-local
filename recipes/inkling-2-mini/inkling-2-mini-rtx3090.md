@@ -3,13 +3,13 @@
 Step-by-step recipe to run Thinking Machines' **Inkling 2 Mini** (26.1B total / 1.8B active looped MoE — **both** native HuggingFace safetensors `+ mtp.safetensors` **and** `.gguf`/`.qsc` `+ dspark-*.gguf`) on **1× NVIDIA GeForce RTX 3090 (`TP=1`, 24 GB GDDR6X)** or **2× NVIDIA GeForce RTX 3090 over standard PCIe (`TP=2`, 48 GB GDDR6X, zero NVLink, zero NCCL, zero cuBLAS)**:
 
 - **1× RTX 3090 (`--tp 1 --ctx 32768`)**:
-  - **Native HF + `mtp.safetensors`:** **246.6 tok/s** `tg128` lossless (**270.7 tok/s** with `--spec-margin 0.7`, `92.5 tok/s` plain `m=1`, **2,726.5 tok/s** `pp4096`, `106 ms` TTFT, `18.60–19.14 GiB` VRAM — **2.19×–2.40× faster** than `llama.cpp` CUDA `sm_86`).
-  - **GGUF `UD-IQ4_XS` + `dspark-Q8_0.gguf`:** **231.4 tok/s** `tg128` lossless (`90.1 tok/s` plain `m=1`, **2,031.7 tok/s** `pp512`, **2,705.8 tok/s** `pp4096`, `17.09–17.63 GiB` VRAM, `5/5` bit-exact greedy parity — **2.05× faster** decode & `+21%` faster `pp4096` than `llama.cpp` on the identical GGUF files).
+  - **Native HF + `mtp.safetensors`:** **229.4 tok/s** `tg128` lossless (`91.2 tok/s` plain `m=1`, **2,513.7 tok/s** `pp512`, **3,525.9 tok/s** `pp4096`, `18.26–19.15 GiB` VRAM — **2.04× faster** decode & **`1.58×` faster** `pp4096` than `llama.cpp` CUDA `sm_86`).
+  - **GGUF `UD-IQ4_XS` + `dspark-Q8_0.gguf`:** **218.9 tok/s** `tg128` lossless (`92.5 tok/s` plain `m=1`, **2,558.1 tok/s** `pp512`, **3,570.1 tok/s** `pp4096`, `16.74–17.64 GiB` VRAM, `5/5` bit-exact greedy parity — **1.94× faster** decode & **`1.60×` faster** `pp4096` than `llama.cpp` on the identical GGUF files).
   - **128K Long-Context (`--ctx 135168`):** **PASS** exact `131,072`-token NIAH (`2,054.1 tok/s` avg prefill, **121.6 tok/s** `tg128` at `128K`, `21.09 GiB` VRAM).
   - **16-Concurrent Server (`--slots 16 --ctx 4096`):** **522.6 tok/s** aggregate HTTP completion throughput (`20.75 GiB` VRAM).
 - **2× RTX 3090 PCIe-Only (`--tp 2 --ctx 32768`, zero NVLink / zero NCCL)**:
-  - **Native HF + `mtp.safetensors`:** **287.4 tok/s** `tg128` lossless (**219.0 tok/s** `tg512`, **2,443.8 tok/s** `pp512`, **3,347.3 tok/s** `pp4096`, `107.2 tok/s` plain `m=1`, `92.5 ms` TTFT, **`10.59–10.90 GiB / card` VRAM** — **10.3× faster** decode & **6.4× faster** `pp4096` than `llama.cpp` `2× RTX 3090` `-sm layer`, where `-sm row` fails to load).
-  - **GGUF `UD-IQ4_XS` + `dspark-Q8_0.gguf`:** **280.5 tok/s** `tg128` lossless (`160.2 tok/s` `tg512`, **2,450.8 tok/s** `pp512`, **3,376.2 tok/s** `pp4096`, `105.2 tok/s` plain `m=1`, **`9.85–10.16 GiB / card` VRAM**, `5/5` bit-exact greedy parity).
+  - **Native HF + `mtp.safetensors`:** **291.4 tok/s** `tg128` lossless (**219.0 tok/s** `tg512`, **2,950.7 tok/s** `pp512`, **4,113.6 tok/s** `pp4096`, `109.9 tok/s` plain `m=1`, **`10.05–10.93 GiB / card` VRAM** — **10.4× faster** decode & **7.9× faster** `pp4096` than `llama.cpp` `2× RTX 3090` `-sm layer`, where `-sm row` fails to load).
+  - **GGUF `UD-IQ4_XS` + `dspark-Q8_0.gguf`:** **291.1 tok/s** `tg128` lossless (`160.2 tok/s` `tg512`, **2,997.3 tok/s** `pp512`, **4,118.5 tok/s** `pp4096`, `110.1 tok/s` plain `m=1`, **`9.29–10.19 GiB / card` VRAM**, `5/5` bit-exact greedy parity).
   - **512K Long-Context (`--tp 2 --ctx 524288`):** **PASS** exact `520,000`-token NIAH (`1,314.9 tok/s` avg prefill, **57.2 tok/s** `tg128` at `507K` context, **`15.52 GiB / card` VRAM** — impossible on a single 24 GB card).
   - **64-Concurrent Server (`--tp 2 --slots 64 --ctx 4096`):** **667.1 tok/s** @ `temp=1.0, top_p=0.95` (**633.2 tok/s** greedy, **`15.14 GiB / card` / `15,505 MiB` VRAM**).
 
@@ -52,16 +52,16 @@ HF_HUB_ENABLE_HF_TRANSFER=1 hf download unsloth/Inkling-2-Mini-GGUF \
 
 > **Multi-GPU PCIe Topology Selection (`--tp 2`):** When `--devices` is omitted, `lunatic-local --tp 2` automatically inspects PCIe bus IDs to select a co-quadrant GPU pair sharing the same CPU root complex (`PHB` / `NODE`) and auto-benchmarks direct P2P BAR writes (`PeerBarPush`) vs zero-copy portable pinned DRAM (`HostMappedPush`), working out of the box even on AMD EPYC / consumer boards where PCIe P2P BAR access is disabled. Pass `--devices 0,1` (or `2,3`, etc.) to pin explicit GPU ordinals.
 
-### Single RTX 3090 (`--tp 1`, `32K` Context — 246.6 tok/s HF / 206.1 tok/s GGUF)
+### Single RTX 3090 (`--tp 1`, `32K` Context — `229.4` tok/s HF / `218.9` tok/s GGUF, `3,526–3,570` tok/s `pp4096`)
 
 ```bash
-# Native HF safetensors + mtp.safetensors (19.14 GiB VRAM)
+# Native HF safetensors + mtp.safetensors (19.15 GiB VRAM)
 ./lunatic-local serve ./models/Inkling-2-Mini --tp 1 --devices 0 --port 8080 --ctx 32768
 
-# Single-user near-lossless overdrive (270.7 tok/s tg128)
+# Single-user near-lossless overdrive
 ./lunatic-local serve ./models/Inkling-2-Mini --tp 1 --devices 0 --port 8080 --ctx 32768 --spec-margin 0.7
 
-# GGUF + DSpark drafter (17.63 GiB VRAM)
+# GGUF + DSpark drafter (17.64 GiB VRAM)
 ./lunatic-local serve ./models/Inkling-2-Mini-UD-IQ4_XS.gguf \
   --draft ./models/dspark-Inkling-2-Mini-Q8_0.gguf \
   --tp 1 --devices 0 --port 8080 --ctx 32768
@@ -73,10 +73,10 @@ HF_HUB_ENABLE_HF_TRANSFER=1 hf download unsloth/Inkling-2-Mini-GGUF \
 ### Dual RTX 3090 PCIe Tensor Parallelism (`--tp 2`, `32K`–`512K` Context & 64-Slot Batching)
 
 ```bash
-# Native HF safetensors + mtp.safetensors across 2x RTX 3090 (287.4 tok/s tg128, only 10.90 GiB / card!)
+# Native HF safetensors + mtp.safetensors across 2x RTX 3090 (291.4 tok/s tg128, 4,114 tok/s pp4096, only 10.93 GiB / card!)
 ./lunatic-local serve ./models/Inkling-2-Mini --tp 2 --port 8080 --ctx 32768
 
-# GGUF + DSpark across 2x RTX 3090 (262.4 tok/s tg128, only 10.16 GiB / card!)
+# GGUF + DSpark across 2x RTX 3090 (291.1 tok/s tg128, 4,119 tok/s pp4096, only 10.19 GiB / card!)
 ./lunatic-local serve ./models/Inkling-2-Mini-UD-IQ4_XS.gguf \
   --draft ./models/dspark-Inkling-2-Mini-Q8_0.gguf \
   --tp 2 --port 8080 --ctx 32768

@@ -418,6 +418,217 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
+fn interleaved_metal_slots_restore_logits() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.2 >= 32 => g,
+        _ => return Ok(()),
+    };
+    let tmp = std::env::temp_dir().join(format!("lunatic_q4_banks_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir(&tmp)?;
+    let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
+    let path = tmp.join("toy.qsc");
+    sidecar::build(&g, &path, 16384)?;
+    let sc = Sidecar::open(&path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 256, 1, None, false, None, 8)?;
+    let prefixes: Vec<Vec<u32>> = (0..8)
+        .map(|a| (0..65 + a).map(|i| (i * 7 + a * 13) % 120).collect())
+        .collect();
+    // Compare identical prefill/decode splits with and without intervening agents.
+    let mut expected = Vec::new();
+    for prefix in &prefixes {
+        assert_eq!(eng.prime_prefix(&gpu, prefix)?, 0);
+        let (_, logits, _) = eng.step_logits(&gpu, 11, prefix.len() as u32)?;
+        expected.push(logits);
+    }
+    for (prefix, reference) in prefixes.iter().zip(&expected) {
+        let mut turn = prefix.clone();
+        turn.push(11);
+        let (actual, hit) = eng.eval_logits(&gpu, &turn)?;
+        assert_eq!(hit, prefix.len());
+        assert!(cosine(reference, &actual) > 0.99999);
+        eng.save_prefix_ckpt(&gpu, false)?;
+    }
+    // A read, even without a save, protects the first history from eviction.
+    let replay_of = |i: usize| [prefixes[i].as_slice(), &[11, 2]].concat();
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay_of(0), false)?, prefixes[0].len() + 1);
+    assert_eq!(eng.prime_prefix(&gpu, &[119; 70])?, 0);
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay_of(1), false)?, 0);
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay_of(0), false)?, prefixes[0].len() + 1);
+    eng.reset_state(&gpu)?;
+    let mut replay = prefixes[0].clone();
+    replay.extend_from_slice(&[11, 2]);
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay, false)?, 0);
+
+    // The server enters the speculative dispatcher even with --no-draft.
+    // A reserialized assistant message need not match the generated suffix.
+    let mut generated = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &prefixes[0], 3, 0, None, None, &[], &mut |t| {
+        generated.push(t);
+        true
+    })?;
+    replay[prefixes[0].len()] = (generated[0] + 1) % 120;
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay, false)?, prefixes[0].len());
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity() -> Result<()> {
+    use model::sample::SampleCfg;
+
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.2 >= 32 => g,
+        _ => return Ok(()),
+    };
+    let tmp = std::env::temp_dir().join(format!("lunatic_q4_branch_mtp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir(&tmp)?;
+    let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
+    let path = tmp.join("toy.qsc");
+    sidecar::build(&g, &path, 16384)?;
+    let sc = Sidecar::open(&path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    // Cold oracle engine (`slots = 1`, `--no-draft`)
+    let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 1, None, false, None, 1)?;
+    let mut run_cold = |prompt: &[u32], max_new: usize| -> Result<Vec<u32>> {
+        oracle.reset_state(&gpu)?;
+        let mut out = Vec::new();
+        oracle.generate_stream(&gpu, prompt, max_new, None, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        Ok(out)
+    };
+
+    // Multi-slot speculative engine (`slots = 4`, `batch_m = 8`, `load_mtp = true`, `--chunk 16` -> periodic anchors every 64 tokens!)
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 4)?;
+    eng.set_prefill_chunk_cap(Some(16));
+    assert!(eng.has_mtp, "expected inline MTP block active with --slots 4");
+
+    // 1. Agent 0 prefills a 140-token prompt (emits periodic anchors at 64 & 128 + prompt_end at 140 + turn_end at 148)
+    let agent0_t1: Vec<u32> = (0..140).map(|i| ((i * 17 + 5) % 120) as u32).collect();
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &agent0_t1, true)?, 0);
+    let mut a0_out1 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &agent0_t1, 8, 1, None, None, &[], &mut |t| {
+        a0_out1.push(t);
+        true
+    })?;
+    assert_eq!(a0_out1, run_cold(&agent0_t1, 8)?, "Agent 0 Turn 1 MTP diverged from cold oracle");
+
+    // 2. Identical prompt retry (`l == prompt.len()`): 100% cache hit (`hit == 140`, 0 prefill tokens) for BOTH T > 0 & greedy!
+    let scfg = SampleCfg { temp: 0.85, top_k: 40, top_p: 0.95, min_p: 0.0 };
+    let retry_hit_t = eng.restore_prefix_or_reset(&gpu, &agent0_t1, true)?;
+    assert_eq!(retry_hit_t, agent0_t1.len());
+    let mut retry_sampled = Vec::new();
+    eng.generate_stream_spec(
+        &gpu,
+        Some(&sc),
+        &agent0_t1[retry_hit_t..],
+        6,
+        1,
+        Some((&scfg, 4242)),
+        None,
+        &[],
+        &mut |t| {
+            retry_sampled.push(t);
+            true
+        },
+    )?;
+    assert_eq!(retry_sampled.len(), 6);
+
+    let retry_hit = eng.restore_prefix_or_reset(&gpu, &agent0_t1, true)?;
+    assert_eq!(retry_hit, agent0_t1.len(), "expected 100% identical-retry cache hit");
+    let mut retry_out = Vec::new();
+    let retry_stats = eng.generate_stream_spec(
+        &gpu,
+        Some(&sc),
+        &agent0_t1[retry_hit..],
+        8,
+        1,
+        None,
+        None,
+        &[],
+        &mut |t| {
+            retry_out.push(t);
+            true
+        },
+    )?;
+    assert_eq!(retry_out, a0_out1, "identical-retry MTP output diverged from cold Turn 1");
+    assert!(retry_stats.prefill_secs < 0.005, "identical retry should do 0 GPU prefill");
+
+    // 3. Interleave Agent 1 (sharing the first 75 tokens of Agent 0's system/tools prefix!) -> hits periodic anchor at 64!
+    let mut agent1_t1 = agent0_t1[..75].to_vec();
+    agent1_t1.extend((0..35).map(|i| ((i * 23 + 31) % 120) as u32));
+    let a1_hit = eng.restore_prefix_or_reset(&gpu, &agent1_t1, true)?;
+    assert_eq!(a1_hit, 64, "Agent 1 sharing 75-tok system prefix should hit 64-tok periodic anchor");
+    let mut a1_out1 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &agent1_t1[a1_hit..], 8, 1, None, None, &[], &mut |t| {
+        a1_out1.push(t);
+        true
+    })?;
+    assert_eq!(a1_out1, run_cold(&agent1_t1, 8)?, "Agent 1 forked from periodic anchor diverged from cold oracle");
+
+    // 4. Advance Agent 0 through Turn 2 (`140 + 8 + 30 = 178` -> hits `turn_end` = `147` or `148`!),
+    //    then test a BRANCH from Agent 0's Turn 1 (`140` tokens + different continuation)!
+    let mut agent0_t2 = agent0_t1.clone();
+    agent0_t2.extend_from_slice(&a0_out1);
+    agent0_t2.extend((0..30).map(|i| ((i * 19 + 3) % 120) as u32));
+    let a0_t2_hit = eng.restore_prefix_or_reset(&gpu, &agent0_t2, true)?;
+    assert!(
+        a0_t2_hit >= agent0_t1.len() + a0_out1.len() - 1,
+        "Agent 0 Turn 2 should hit Turn-1 end anchor (>= {}), got {a0_t2_hit}",
+        agent0_t1.len() + a0_out1.len() - 1
+    );
+    let mut a0_out2 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &agent0_t2[a0_t2_hit..], 8, 1, None, None, &[], &mut |t| {
+        a0_out2.push(t);
+        true
+    })?;
+    assert_eq!(a0_out2, run_cold(&agent0_t2, 8)?, "Agent 0 Turn 2 MTP diverged from cold oracle");
+
+    // 5. Branch conversation from Agent 0's older Turn 1 (`140` tokens) AFTER Agent 0 already moved to `186` tokens!
+    let mut branch_from_t1 = agent0_t1.clone();
+    branch_from_t1.extend((0..28).map(|i| ((i * 41 + 9) % 120) as u32));
+    let branch_hit = eng.restore_prefix_or_reset(&gpu, &branch_from_t1, true)?;
+    assert_eq!(
+        branch_hit,
+        agent0_t1.len(),
+        "branch from older Turn 1 should hit preserved 140-token Turn-1 anchor (NOT 0!)"
+    );
+    let mut branch_out = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &branch_from_t1[branch_hit..], 8, 1, None, None, &[], &mut |t| {
+        branch_out.push(t);
+        true
+    })?;
+    assert_eq!(branch_out, run_cold(&branch_from_t1, 8)?, "branched conversation MTP diverged from cold oracle");
+
+    // 6. Verify Agent 0's Turn 2 state (`178+` tokens) was NOT overwritten by the branch (Agent 0 Turn 3 still hits >= 178)!
+    let mut agent0_t3 = agent0_t2.clone();
+    agent0_t3.extend_from_slice(&a0_out2);
+    agent0_t3.extend((0..20).map(|i| ((i * 13 + 7) % 120) as u32));
+    let a0_t3_hit = eng.restore_prefix_or_reset(&gpu, &agent0_t3, true)?;
+    assert!(
+        a0_t3_hit >= agent0_t2.len(),
+        "Agent 0 Turn 3 should still hit >= {} after sibling branch forked into separate bank, got {a0_t3_hit}",
+        agent0_t2.len()
+    );
+    let mut a0_out3 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &agent0_t3[a0_t3_hit..], 8, 1, None, None, &[], &mut |t| {
+        a0_out3.push(t);
+        true
+    })?;
+    assert_eq!(a0_out3, run_cold(&agent0_t3, 8)?, "Agent 0 Turn 3 MTP diverged from cold oracle");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
 fn qwen4_q4km_q6k_experts_and_quantized_ple_3way_parity() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = match Gpu::new() {
@@ -2818,6 +3029,588 @@ fn bench_swift_qwen4_35b_gsq_rco_iq3s_on_m4() -> Result<()> {
         eng.profile_prefill_at(&gpu, 2048, 256)?;
     }
 
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// Issue #27 regression test mirroring `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (`UD-Q6_K_XL`):
+/// - Exact `UD-Q6_K_XL` quantization mix at full `n_embd = 2048, hc = 4, hc_dim = 8192, lr = 256`:
+///   `Q8_0` `K = 8192` Hyper-Connections (`hc_*_down_inject` & `output_hc_down`, exercising `total_blks = 2 * 256 = 512` at `M = 2`),
+///   `Q8_0` `[256, 8192]` `hc_*_up` (exercising `(BM = 64, BN = 256, WG = 1024)` `HC_UP_MIX` for `N > 512`),
+///   `Q8_0` `eh_proj` (`K = 4096, M = 4` -> `total_blks = 512`), `BF16` PLE/indexer, `F16` `ple_conv1d`,
+///   `Q6_K` trunk experts, `Q8_0` inline `blk.3` MTP experts (`hc_attn_down_inject` with `rows = 260`), and shard-2 `Q8_0` PLE table.
+/// - Verifies `N = 8, 16, 32, 64, 65, 74, 84` (> 80 tok) and `N = 540` (> 512 tok non-256-multiple boundary!) prefill parity,
+///   `LUNATIC_PREFILL_CHUNK` / `set_prefill_chunk_cap(Some(64))` multi-chunk parity, mid-prefill `cancel_flag` abort, and
+///   bit-exact `M = 2` / `batch_m = 8` MTP speculative decoding (zero dropped or duplicated tokens!).
+#[test]
+fn qwen4_issue27_ud_q6k_xl_gt80_gt512_prefill_and_q8_hc_mtp_parity() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use quant::Canonical::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.1 >= 32 => g,
+        _ => return Ok(()),
+    };
+
+    let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_issue27_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    let (e, hc, lr, vocab, n_trunk, block_count) = (2048usize, 4usize, 256usize, 256usize, 3usize, 4usize);
+    let hc_dim = hc * e; // 8192
+    let (nk, nv, ds) = (2usize, 4usize, 128usize);
+    let (val_dim, conv_dim) = (nv * ds, 2 * nk * ds + nv * ds);
+    let qkvz_dim = conv_dim + val_dim;
+    let (nh, nkv, hd, idx_h, idx_hd) = (4usize, 2usize, 256usize, 4usize, 128usize);
+    let (n_exp, top_k, n_ff, n_ff_sh) = (16usize, 8usize, 256usize, 256usize);
+    let (ple_n_heads, ple_hd) = (8usize, 64usize);
+    let ple_emb_dim = ple_n_heads * ple_hd;
+    let ple_head_vocabs = [37u64, 41, 43, 47, 53, 59, 61, 67];
+    let mut ple_head_offs = [0u64; 8];
+    let mut running = 0u64;
+    for i in 0..8 {
+        ple_head_offs[i] = running;
+        running += ple_head_vocabs[i];
+    }
+    let ple_total_rows = running as usize;
+
+    fn ggml_id(c: quant::Canonical) -> u32 {
+        use quant::Canonical::*;
+        match c {
+            F32 => 0, F16 => 1, Q8 => 8, Q6K => 14, Bf16 => 30,
+            other => panic!("unexpected canon {other:?}"),
+        }
+    }
+    // Non-periodic zero-mean fast synthetic weights (`1 / sqrt(k)` scaled so `e = 2048, hc_dim = 8192` stays ~O(1), never saturating FP16!)
+    fn mk_t(seed: &mut u64, name: String, dims: Vec<u64>, canon: quant::Canonical) -> TensorDef {
+        *seed += 1;
+        let k = dims[0] as usize;
+        let rows: usize = dims[1..].iter().product::<u64>().max(1) as usize;
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let nb = rows * (k / be);
+        let mut raw = vec![0u8; nb * bb];
+        let mut s = (*seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let inv_sk = 1.0f32 / (k as f32).sqrt();
+        match canon {
+            Q8 => {
+                let d_bytes = f16::from_f32(0.008 * inv_sk).to_le_bytes();
+                for b in 0..nb {
+                    let off = b * 34;
+                    raw[off..off + 2].copy_from_slice(&d_bytes);
+                    for w in 0..4 {
+                        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                        raw[off + 2 + w * 8..off + 2 + (w + 1) * 8].copy_from_slice(&s.to_le_bytes());
+                    }
+                }
+            }
+            Q6K => {
+                let d_bytes = f16::from_f32(0.002 * inv_sk).to_le_bytes();
+                for b in 0..nb {
+                    let off = b * 210;
+                    for w in 0..24 {
+                        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                        raw[off + w * 8..off + (w + 1) * 8].copy_from_slice(&s.to_le_bytes());
+                    }
+                    for j in 0..16 {
+                        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                        raw[off + 192 + j] = (((s >> 24) as i8) >> 3) as u8;
+                    }
+                    raw[off + 208..off + 210].copy_from_slice(&d_bytes);
+                }
+            }
+            Bf16 | F16 => {
+                for i in 0..(rows * k) {
+                    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                    let v = ((((s >> 32) as i32) >> 20) as f32) * (0.0005 * inv_sk);
+                    let bits = if canon == F16 {
+                        f16::from_f32(v).to_bits()
+                    } else {
+                        (v.to_bits() >> 16) as u16
+                    };
+                    raw[i * 2..i * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        TensorDef { name, dims, ty: ggml_id(canon), bytes: raw }
+    }
+    fn mk_f32(seed: &mut u64, name: String, dims: Vec<u64>, scale: f32, bias: f32) -> TensorDef {
+        *seed += 1;
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        let vals: Vec<f32> = gen_f32(ne, *seed, scale).into_iter().map(|v| v + bias).collect();
+        TensorDef { name, dims, ty: 0, bytes: bytemuck::cast_slice(&vals).to_vec() }
+    }
+
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($ex:expr) => {{ $ex; n_kv += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
+    kv!(put_kv_str(&mut kv, "general.name", "Qwen4-35B-A3B-abliterated-UD-Q6_K_XL"));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", block_count as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.nextn_predict_layers", 1));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.embedding_length", e as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_shared_feed_forward_length", n_ff_sh as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_count", n_exp as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_used_count", top_k as u32));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.expert_weights_scale", 1.0));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.head_count", nh as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.head_count_kv", nkv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.value_length", hd as u32));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.rope.freq_base", 10_000_000.0));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.inner_size", val_dim as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.state_size", ds as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.group_count", nk as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.time_step_rank", nv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.hyper_connection.count", hc as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.hyper_connection.low_rank", lr as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.head_count", idx_h as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.key_length", idx_hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.top_k", 2048));
+    kv!(put_kv_bool_arr(&mut kv, "qwen4exp.attention.recurrent_layers", &[true, true, false, false]));
+    kv!(put_kv_u32_arr(&mut kv, "qwen4exp.attention.compress_ratios", &[0, 0, 4, 4]));
+    kv!(put_kv_u32_arr(&mut kv, "qwen4exp.ple.layers", &[1]));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.ngram_size", 3));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.heads_per_ngram", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.embedding_length_per_layer_input", ple_hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.eos_token_id", 1));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.layer_multipliers", &[17, 31, 53]));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.head_offsets", &ple_head_offs));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.head_vocab_sizes", &ple_head_vocabs));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.context_length", 131072));
+
+    let mut seed = 2700u64;
+    let mut s1 = Vec::<TensorDef>::new();
+    s1.push(mk_t(&mut seed, "token_embd.weight".into(), vec![e as u64, vocab as u64], Q8));
+    s1.push(mk_f32(&mut seed, "output_hc_norm.weight".into(), vec![hc_dim as u64], 0.1, 1.0));
+    s1.push(mk_t(&mut seed, "output_hc_down.weight".into(), vec![hc_dim as u64, lr as u64], Q8));
+    s1.push(mk_t(&mut seed, "output_hc_up.weight".into(), vec![lr as u64, hc_dim as u64], Q8));
+    // Give `output.weight` well-separated row norms (`1.0 + (r % 17) * 0.15`) so top-1 vs top-2 logit margins
+    // never land within 1e-6 FP32 ULP, and MTP drafts achieve real `accepted > 0` hits!
+    {
+        let mut out_t = mk_t(&mut seed, "output.weight".into(), vec![e as u64, vocab as u64], Q8);
+        let b_per_row = e / 32;
+        for r in 0..vocab {
+            let mult = 1.0f32 + ((r * 7) % 19) as f32 * 0.12;
+            let d_b = f16::from_f32(0.008 * mult / (e as f32).sqrt()).to_le_bytes();
+            for b in 0..b_per_row {
+                let off = (r * b_per_row + b) * 34;
+                out_t.bytes[off..off + 2].copy_from_slice(&d_b);
+            }
+        }
+        s1.push(out_t);
+    }
+
+    for il in 0..block_count {
+        let is_mtp = il == n_trunk;
+        let p = |s: &str| format!("blk.{il}.{s}");
+        if il == 1 {
+            s1.push(mk_t(&mut seed, p("ple_key.weight"), vec![ple_emb_dim as u64, hc_dim as u64], Bf16));
+            s1.push(mk_t(&mut seed, p("ple_value.weight"), vec![ple_emb_dim as u64, e as u64], Bf16));
+            s1.push(mk_f32(&mut seed, p("ple_norm_key.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            s1.push(mk_f32(&mut seed, p("ple_norm_query.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            s1.push(mk_f32(&mut seed, p("ple_norm_conv.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            s1.push(mk_t(&mut seed, p("ple_conv1d.weight"), vec![4, hc_dim as u64], F16));
+        }
+        if is_mtp {
+            s1.push(mk_f32(&mut seed, p("nextn.enorm.weight"), vec![e as u64], 0.1, 1.0));
+            s1.push(mk_f32(&mut seed, p("nextn.hnorm.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            s1.push(mk_t(&mut seed, p("nextn.eh_proj.weight"), vec![(2 * e) as u64, e as u64], Q8));
+            s1.push(mk_f32(&mut seed, p("nextn.hc_head_norm.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            s1.push(mk_t(&mut seed, p("nextn.hc_head_down.weight"), vec![hc_dim as u64, lr as u64], Q8));
+            s1.push(mk_t(&mut seed, p("nextn.hc_head_up.weight"), vec![lr as u64, hc_dim as u64], Q8));
+        }
+        s1.push(mk_f32(&mut seed, p("hc_attn_norm.weight"), vec![hc_dim as u64], 0.1, 1.0));
+        s1.push(mk_t(&mut seed, p("hc_attn_down_inject.weight"), vec![hc_dim as u64, (lr + hc) as u64], Q8));
+        s1.push(mk_t(&mut seed, p("hc_attn_up.weight"), vec![lr as u64, hc_dim as u64], Q8));
+        if il < 2 {
+            s1.push(mk_t(&mut seed, p("attn_qkv_gate.weight"), vec![e as u64, qkvz_dim as u64], Q8));
+            s1.push(mk_t(&mut seed, p("ssm_beta_alpha.weight"), vec![e as u64, (2 * nv) as u64], Q8));
+            s1.push(mk_f32(&mut seed, p("ssm_conv1d.weight"), vec![4, conv_dim as u64], 0.05, 0.0));
+            s1.push(mk_f32(&mut seed, p("ssm_dt.bias"), vec![nv as u64], 0.05, 0.4));
+            s1.push(mk_f32(&mut seed, p("ssm_a"), vec![nv as u64], 0.05, -1.0));
+            s1.push(mk_f32(&mut seed, p("ssm_norm.weight"), vec![ds as u64], 0.1, 1.0));
+            s1.push(mk_t(&mut seed, p("ssm_out.weight"), vec![val_dim as u64, e as u64], Q8));
+        } else {
+            s1.push(mk_t(&mut seed, p("attn_q.weight"), vec![e as u64, (nh * 2 * hd) as u64], Q8));
+            s1.push(mk_t(&mut seed, p("attn_k.weight"), vec![e as u64, (nkv * hd) as u64], Q8));
+            s1.push(mk_t(&mut seed, p("attn_v.weight"), vec![e as u64, (nkv * hd) as u64], Q8));
+            s1.push(mk_f32(&mut seed, p("attn_q_norm.weight"), vec![hd as u64], 0.1, 1.0));
+            s1.push(mk_f32(&mut seed, p("attn_k_norm.weight"), vec![hd as u64], 0.1, 1.0));
+            s1.push(mk_t(&mut seed, p("indexer.q_proj.weight"), vec![e as u64, (idx_h * idx_hd) as u64], Bf16));
+            s1.push(mk_t(&mut seed, p("indexer.k_proj.weight"), vec![e as u64, idx_hd as u64], Bf16));
+            s1.push(mk_f32(&mut seed, p("indexer.q_norm.weight"), vec![idx_hd as u64], 0.1, 1.0));
+            s1.push(mk_f32(&mut seed, p("indexer.k_norm.weight"), vec![idx_hd as u64], 0.1, 1.0));
+            s1.push(mk_t(&mut seed, p("attn_output.weight"), vec![(nh * hd) as u64, e as u64], Q8));
+        }
+        s1.push(mk_f32(&mut seed, p("hc_ffn_norm.weight"), vec![hc_dim as u64], 0.1, 1.0));
+        s1.push(mk_t(&mut seed, p("hc_ffn_down_inject.weight"), vec![hc_dim as u64, (lr + hc) as u64], Q8));
+        s1.push(mk_t(&mut seed, p("hc_ffn_up.weight"), vec![lr as u64, hc_dim as u64], Q8));
+        s1.push(mk_f32(&mut seed, p("ffn_gate_inp.weight"), vec![e as u64, n_exp as u64], 0.08, 0.0));
+        let exp_q = if is_mtp { Q8 } else { Q6K };
+        s1.push(mk_t(&mut seed, p("ffn_gate_exps.weight"), vec![e as u64, n_ff as u64, n_exp as u64], exp_q));
+        s1.push(mk_t(&mut seed, p("ffn_up_exps.weight"), vec![e as u64, n_ff as u64, n_exp as u64], exp_q));
+        s1.push(mk_t(&mut seed, p("ffn_down_exps.weight"), vec![n_ff as u64, e as u64, n_exp as u64], exp_q));
+        s1.push(mk_f32(&mut seed, p("ffn_gate_inp_shexp.weight"), vec![e as u64], 0.1, 0.0));
+        s1.push(mk_t(&mut seed, p("ffn_gate_shexp.weight"), vec![e as u64, n_ff_sh as u64], Q8));
+        s1.push(mk_t(&mut seed, p("ffn_up_shexp.weight"), vec![e as u64, n_ff_sh as u64], Q8));
+        s1.push(mk_t(&mut seed, p("ffn_down_shexp.weight"), vec![n_ff_sh as u64, e as u64], Q8));
+    }
+
+    let shard1 = tmp.join("Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf");
+    let shard2 = tmp.join("Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00002-of-00002.gguf");
+    write_gguf(&shard1, &kv, n_kv, &s1)?;
+    drop(s1);
+    let mut min_kv = Vec::new();
+    put_kv_str(&mut min_kv, "general.architecture", "qwen4exp");
+    let s2 = vec![mk_t(&mut seed, "per_layer_token_embd.weight".into(), vec![ple_hd as u64, ple_total_rows as u64], Q8)];
+    write_gguf(&shard2, &min_kv, 1, &s2)?;
+
+    let qsc_path = tmp.join("Qwen4-35B-A3B-abliterated-UD-Q6_K_XL.qsc");
+    let g = Gguf::open(&shard1)?;
+    sidecar::build(&g, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 1024, 8, None, true)?;
+    assert!(eng.has_mtp);
+
+    // 1. Bug 1A & 1B: Check N = 8, 16, 32, 64, 65, 74, 84 (> 80 tok!) against M=1, plus N = 540 (> 512 tok -> 64x256 WG=1024)!
+    let prompt_540: Vec<u32> = (0..540).map(|i| ((i * 19 + 7) % 230 + 3) as u32).collect();
+    eng.reset_state(&gpu)?;
+    let mut m1_snaps: Vec<(usize, Vec<f32>)> = Vec::new();
+    for (i, &t) in prompt_540[..84].iter().enumerate() {
+        let (_, lg, _) = eng.step_logits(&gpu, t, i as u32)?;
+        let len = i + 1;
+        if matches!(len, 8 | 16 | 32 | 64 | 65 | 74 | 84) {
+            m1_snaps.push((len, lg));
+        }
+    }
+
+    for (len, ref_lg) in &m1_snaps {
+        eng.reset_state(&gpu)?;
+        let (pf_lg, _) = eng.eval_logits(&gpu, &prompt_540[..*len])?;
+        assert!(pf_lg.iter().all(|v| v.is_finite()), "Issue #27 N={len}: non-finite prefill logits!");
+        let cos = cosine(ref_lg, &pf_lg);
+        let m1_arg = ref_lg.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        let pf_arg = pf_lg.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        eprintln!("Issue #27 UD-Q6_K_XL N={len}: cos={cos:.6}, m1_arg={m1_arg}, pf_arg={pf_arg}");
+        assert!(cos > 0.999, "Issue #27 UD-Q6_K_XL N={len} prefill cosine too low: {cos}");
+        assert_eq!(pf_arg, m1_arg, "Issue #27 UD-Q6_K_XL N={len} argmax mismatch");
+    }
+
+    eng.reset_state(&gpu)?;
+    let (pf_540, _) = eng.eval_logits(&gpu, &prompt_540)?;
+    assert!(pf_540.iter().all(|v| v.is_finite()), "Issue #27 N=540: non-finite prefill logits!");
+    eng.set_prefill_chunk_cap(Some(64));
+    eng.reset_state(&gpu)?;
+    let (pf_540_c64, _) = eng.eval_logits(&gpu, &prompt_540)?;
+    eng.set_prefill_chunk_cap(None);
+    let cos_540 = cosine(&pf_540, &pf_540_c64);
+    eprintln!("Issue #27 UD-Q6_K_XL N=540 (single-chunk 64x256 WG=1024 vs --chunk 64): cos={cos_540:.6}");
+    assert!(cos_540 > 0.9999, "Issue #27 N=540 single-chunk vs --chunk 64 cosine too low: {cos_540}");
+
+    // 2. Bug 1C: Verify `cancel_flag` aborts multi-chunk prefill immediately!
+    eng.set_prefill_chunk_cap(Some(64));
+    let cancel = Arc::new(AtomicBool::new(true));
+    eng.set_cancel_flag(Some(cancel));
+    eng.reset_state(&gpu)?;
+    let cancelled_res = eng.eval_logits(&gpu, &prompt_540);
+    assert!(cancelled_res.is_err(), "expected prefill to abort immediately when cancel_flag is set");
+    eng.set_cancel_flag(None);
+    eng.set_prefill_chunk_cap(None);
+
+    // 3. Bug 2: Direct M=2 verify Token-0 & Token-1 logit parity (`cos > 0.999999` on `Q8_0` K=8192 Hyper-Connections!)
+    //    AND end-to-end greedy MTP (`batch_m=8->cmd_m2`, `batch_m=2`, and `generate_stream_spec` with accepted bursts!)
+    //    matching `--no-draft` (`M = 1`) token-for-token with ZERO dropped or duplicated tokens!
+    {
+        eng.reset_state(&gpu)?;
+        let (_, m1_a, _) = eng.step_logits(&gpu, 31, 0)?;
+        let (_, m1_b, _) = eng.step_logits(&gpu, 47, 1)?;
+        eng.reset_state(&gpu)?;
+        let mut m2_lo = Vec::new();
+        let (m2_preds, _) = eng.step_verify_slice(&gpu, &[31, 47], 0, Some(&mut m2_lo))?;
+        let cos_t0 = cosine(&m1_a, &m2_lo[..vocab]);
+        let cos_t1 = cosine(&m1_b, &m2_lo[vocab..2 * vocab]);
+        eprintln!("Issue #27 UD-Q6_K_XL M=2 vs M=1: tok0 cos={cos_t0:.6}, tok1 (sh_sa[256..511]!) cos={cos_t1:.6}");
+        assert!(cos_t0 > 0.99999 && cos_t1 > 0.99999, "Issue #27 M=2 Q8_0 K=8192 verify diverged: {cos_t0} / {cos_t1}");
+        assert_eq!(m2_preds[0], m1_a.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32);
+        assert_eq!(m2_preds[1], m1_b.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32);
+    }
+
+    let uae_prompt = &prompt_540[..84];
+    eng.reset_state(&gpu)?;
+    let mut no_draft_out = Vec::new();
+    eng.generate_stream(&gpu, uae_prompt, 24, None, &mut |t| {
+        no_draft_out.push(t);
+        true
+    })?;
+    assert_eq!(no_draft_out.len(), 24);
+    assert!(no_draft_out.iter().any(|&t| t != 0), "expected non-degenerate output tokens, got all '!' (0)");
+
+    eng.reset_state(&gpu)?;
+    let mut mtp_b8_out = Vec::new();
+    let st_mtp8 = eng.generate_stream_mtp(&gpu, uae_prompt, 24, 1, &mut |t| {
+        mtp_b8_out.push(t);
+        true
+    })?;
+    eprintln!(
+        "Issue #27 MTP b8: rounds={}, drafted={}, accepted={}",
+        st_mtp8.rounds, st_mtp8.drafted, st_mtp8.accepted
+    );
+    assert_eq!(mtp_b8_out, no_draft_out, "Issue #27 UD-Q6_K_XL MTP (batch_m=8->cmd_m2) diverged from --no-draft");
+
+    // Exercise high-acceptance rounds (`accepted >= 20`) on `UD-Q6_K_XL` via `generate_stream_spec` with `prediction`!
+    eng.reset_state(&gpu)?;
+    let mut hyb_out = Vec::new();
+    let st_hyb = eng.generate_stream_spec(&gpu, Some(&sc), uae_prompt, 24, 1, None, Some(&no_draft_out), &[], &mut |t| {
+        hyb_out.push(t);
+        true
+    })?;
+    assert!(st_hyb.accepted >= 18, "expected >= 18 accepted tokens on UD-Q6_K_XL spec verify, got {}", st_hyb.accepted);
+    assert_eq!(hyb_out, no_draft_out, "Issue #27 UD-Q6_K_XL high-acceptance MTP+Burst diverged from --no-draft");
+
+    let mut eng_m2 = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 1024, 2, None, true)?;
+    let mut mtp_b2_out = Vec::new();
+    eng_m2.generate_stream_mtp(&gpu, uae_prompt, 24, 1, &mut |t| {
+        mtp_b2_out.push(t);
+        true
+    })?;
+    assert_eq!(mtp_b2_out, no_draft_out, "Issue #27 UD-Q6_K_XL MTP (batch_m=2) diverged from --no-draft");
+
+    // Exact verify on the Q8 hyper-connection fixture: the toy model's HC down is BF16, so only this
+    // fixture (Q8 output_hc_down 8192x256, like the real model's 260x8192 HC down) guards the Q8 shape switch.
+    // EXACT_VERIFY_TEST_MODE: "" (both switches: must be exact), "shape_off" (safe math only), "fast" (shape only).
+    // The two partial modes are for red checks in separate processes; they are expected to fail.
+    {
+        let mode = std::env::var("EXACT_VERIFY_TEST_MODE").unwrap_or_default();
+        let _env = EnvRestore::set(&[
+            ("QWEN4_EXACT_VERIFY", if mode == "shape_off" { None } else { Some("1") }),
+            ("LUNATIC_MTL_MATH", if mode == "fast" { None } else { Some("safe") }),
+            ("QWEN4_DEBUG_LAYER_DUMP", Some("1")),
+        ]);
+        let mut ex = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 1024, 2, None, true)?;
+        drop(_env);
+        let hcd = cfg.hc_dim() as usize;
+        let prompt: Vec<u32> = (0..24u32).map(|i| (i * 29 + 5) % 200).collect();
+        let (logits, _) = ex.eval_logits(&gpu, &prompt)?;
+        let mut tok = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        let mut pos = prompt.len() as u32;
+        for step in 0..4 {
+            let (v, _) = ex.step_verify_slice(&gpu, &[tok, tok], pos, None)?;
+            let (_, m2) = ex.debug_layer_dump(&gpu)?;
+            let (a, _) = ex.step(&gpu, tok, pos)?;
+            let (m1, _) = ex.debug_layer_dump(&gpu)?;
+            for il in 0..cfg.n_layer() as usize {
+                let x = &m1[il * hcd..(il + 1) * hcd];
+                let y = &m2[il * 2 * hcd..il * 2 * hcd + hcd];
+                let differ = x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                assert_eq!(differ, 0, "exact verify ({mode:?}) step {step}: block {il} residual differs in {differ}/{hcd}");
+            }
+            assert_eq!(a, v[0], "exact verify step {step}: next token differs");
+            tok = a;
+            pos += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+struct EnvRestore {
+    prev: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvRestore {
+    fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+        let mut prev = Vec::with_capacity(pairs.len());
+        for &(k, v) in pairs {
+            prev.push((k, std::env::var(k).ok()));
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        Self { prev }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (k, v) in self.prev.drain(..) {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+/// A toy single-file Qwen4 Q4_K_M model and its sidecar in a fresh temp dir, or None without a 32-wide GPU.
+fn toy_branch_engine(tmp_name: &str) -> Result<Option<(Gpu, std::path::PathBuf, Gguf)>> {
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.2 >= 32 => g,
+        _ => return Ok(None),
+    };
+    let tmp = std::env::temp_dir().join(format!("{tmp_name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir(&tmp)?;
+    let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
+    sidecar::build(&g, &tmp.join("toy.qsc"), 16384)?;
+    Ok(Some((gpu, tmp, g)))
+}
+
+/// Exact verify: row 0 of an M=2 verify batch must leave every block's residual bit-identical to M=1 decode of the
+/// same token from the same state, so MTP under greedy emits plain decoding's tokens exactly. With QWEN4_EXACT_VERIFY
+/// and LUNATIC_MTL_MATH=safe unset, the batched kernels change reduction order and this fails.
+#[test]
+fn qwen4_exact_verify_rows_match_m1_bit_for_bit() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let off = std::env::var("EXACT_VERIFY_TEST_OFF").as_deref() == Ok("1"); // red check
+    let _env = EnvRestore::set(&[
+        ("QWEN4_EXACT_VERIFY", if off { None } else { Some("1") }),
+        ("LUNATIC_MTL_MATH", if off { None } else { Some("safe") }),
+        ("QWEN4_DEBUG_LAYER_DUMP", Some("1")),
+    ]);
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_exact_verify")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 512, 2, None, true)?;
+    drop(_env);
+    let hc = cfg.hc_dim() as usize;
+    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 7 + 3) % 200).collect();
+    let (logits, _) = eng.eval_logits(&gpu, &prompt)?;
+    let mut tok = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+    let mut pos = prompt.len() as u32;
+    for step in 0..6 {
+        let (v, _) = eng.step_verify_slice(&gpu, &[tok, tok], pos, None)?;
+        let (_, m2) = eng.debug_layer_dump(&gpu)?;
+        let (a, _) = eng.step(&gpu, tok, pos)?;
+        let (m1, _) = eng.debug_layer_dump(&gpu)?;
+        for il in 0..cfg.n_layer() as usize {
+            let x = &m1[il * hc..(il + 1) * hc];
+            let y = &m2[il * 2 * hc..il * 2 * hc + hc];
+            let differ = x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            assert_eq!(differ, 0, "step {step}: block {il} residual differs in {differ}/{hc} floats (M=1 vs M=2 row 0)");
+        }
+        assert_eq!(a, v[0], "step {step}: next token differs");
+        tok = a;
+        pos += 1;
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// One prefill policy for every greedy route: plain `generate_stream`, dedicated
+/// `generate_stream_mtp` and `generate_stream_spec` must leave the same state after a prompt of any length, so the next
+/// M=1 logits match bit for bit, with exact verify on. EXACT_VERIFY_TEST_OFF=1 (its own process) is the red check.
+#[test]
+fn qwen4_greedy_routes_prefill_identically_around_the_fast_prefill_threshold() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let off = std::env::var("EXACT_VERIFY_TEST_OFF").as_deref() == Ok("1");
+    let _env = EnvRestore::set(&[
+        ("QWEN4_EXACT_VERIFY", if off { None } else { Some("1") }),
+        ("LUNATIC_MTL_MATH", if off { None } else { Some("safe") }),
+    ]);
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_route_prefill")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut plain = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 1, None, false, None, 1)?;
+    let mut spec = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 1)?;
+    drop(_env);
+    let shadow_dummy = [vec![1u32, 2, 3]];
+    for len in 7usize..=17 {
+        let prompt: Vec<u32> = (0..len as u32).map(|i| (i * 11 + 2) % 150).collect();
+        let after = |eng: &mut Qwen4Gpu, route: &str| -> Result<(u32, Vec<f32>)> {
+            eng.reset_state(&gpu)?;
+            let mut first = None;
+            let mut sink = |t: u32| {
+                first.get_or_insert(t);
+                false
+            };
+            match route {
+                "plain" => drop(eng.generate_stream(&gpu, &prompt, 1, None, &mut sink)?),
+                "mtp" => drop(eng.generate_stream_mtp(&gpu, &prompt, 1, 1, &mut sink)?),
+                "spec_shadow" => drop(eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 1, 1, None, None, &shadow_dummy, &mut sink)?),
+                _ => drop(eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 1, 1, None, None, &[], &mut sink)?),
+            }
+            let t = first.expect("a first token");
+            let (_, logits, _) = eng.step_logits(&gpu, t, len as u32)?;
+            Ok((t, logits))
+        };
+        let (t0, l0) = after(&mut plain, "plain")?;
+        for route in ["mtp", "spec", "spec_shadow"] {
+            let (t, l) = after(&mut spec, route)?;
+            assert_eq!(t, t0, "len {len}: {route} first token differs from plain");
+            let differ = l.iter().zip(&l0).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(differ, 0, "len {len}: {route} next logits differ from plain in {differ}/{} entries", l.len());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// A speculative turn must end with the state plain decoding has: every emitted token stepped except the last one.
+/// The spec loop committed accepted drafts before streaming them, so a stop inside an accepted burst left the stop
+/// token (and drafts after it) in the state; the turn anchor, and the next request's restore point, landed later
+/// than plain's (8x6, 14 Dec: 33,020 vs 33,018), and the next prefill split differently. Predictions taken from the
+/// plain output force accepted bursts.
+#[test]
+fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_turn_anchor")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut plain = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 2)?;
+    let mut spec = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 2)?;
+    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 13 + 1) % 140).collect();
+    let mut full = Vec::new();
+    plain.reset_state(&gpu)?;
+    plain.generate_stream(&gpu, &prompt, 24, None, &mut |t| {
+        full.push(t);
+        true
+    })?;
+    let query: Vec<u32> = prompt.iter().chain(&full).copied().chain([7u32]).collect();
+    let mut accepted = 0;
+    for max_new in 1..=12usize {
+        let mut out_p = Vec::new();
+        plain.reset_state(&gpu)?;
+        plain.generate_stream(&gpu, &prompt, max_new, None, &mut |t| {
+            out_p.push(t);
+            true
+        })?;
+        let hit_p = plain.restore_prefix_or_reset(&gpu, &query, false)?;
+        let mut out_s = Vec::new();
+        spec.reset_state(&gpu)?;
+        let st = spec.generate_stream_spec(&gpu, Some(&sc), &prompt, max_new, 1, None, Some(&full), &[], &mut |t| {
+            out_s.push(t);
+            true
+        })?;
+        accepted += st.accepted;
+        let hit_s = spec.restore_prefix_or_reset(&gpu, &query, false)?;
+        assert_eq!(out_s, out_p, "max_new {max_new}: outputs differ");
+        assert_eq!(hit_s, hit_p, "max_new {max_new}: spec turn anchor at {hit_s}, plain at {hit_p}");
+
+        // Also check dedicated `generate_stream_mtp` (`fused_k1` at n_draft=1 AND `!fused_k1` at n_draft=2)!
+        for nd in [1usize, 2] {
+            let mut out_m = Vec::new();
+            spec.reset_state(&gpu)?;
+            spec.generate_stream_mtp(&gpu, &prompt, max_new, nd, &mut |t| {
+                out_m.push(t);
+                true
+            })?;
+            let hit_m = spec.restore_prefix_or_reset(&gpu, &query, false)?;
+            assert_eq!(out_m, out_p, "max_new {max_new} mtp(nd={nd}): outputs differ");
+            assert_eq!(hit_m, hit_p, "max_new {max_new} mtp(nd={nd}): turn anchor at {hit_m}, plain at {hit_p}");
+        }
+    }
+    assert!(accepted > 0, "no draft was accepted: the test never exercised a stop inside an accepted burst");
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

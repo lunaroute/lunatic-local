@@ -3623,7 +3623,7 @@ impl InklingGpu {
             stats.verify_secs += vs;
 
             let mut n_acc = 0usize;
-            let mut bonus_tok: u32;
+            let bonus_tok: u32;
             if let Some(sc) = sample_cfg {
                 // Sampled path: exact Leviathan/Chen rejection sampling (`accept_or_resample_f32`)
                 // over the softcapped verify logits. The marginal distribution is algebraically

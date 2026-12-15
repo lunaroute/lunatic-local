@@ -854,6 +854,8 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
                     best_i = dt;
                 }
             }
+            if (best_i < 0 || (a.unpadded_vocab > 0 && best_i >= a.unpadded_vocab)) best_i = 0;
+            a.out_toks[r] = best_i;
         }
         a.out_toks[r] = best_i;
     }
@@ -1348,5 +1350,215 @@ LF_KERNEL(tp2_sample_verify_reduce, Tp2VocabRedArgs) {
             }
         }
         __syncthreads();
+    }
+}
+
+// ======================= Pipeline-Parallel (`PP × TP`) Stage Handoff & Distributed PLE =======================
+// 2-slot lock-free GPU-to-GPU ring buffer over write-combined host-mapped pinned DRAM (`HostMappedPush`):
+// - Decode (`M <= 8`): single-kernel `pp_push_f32` / `pp_pull_f32` (100% CUDA-Graph capturable, zero CPU syncs, ~4 us/hop!)
+// - Micro-batch pipelined prefill (`M > 8`): `pp_dma_wait_free` -> `cuMemcpyDtoHAsync_v2` -> `pp_dma_signal_ready` on producer,
+//   `pp_dma_wait_ready` -> `cuMemcpyHtoDAsync_v2` -> `pp_dma_signal_free` on consumer (2 micro-batches in flight!).
+struct PpTransferArgs {
+    uint64_t* state_seq;      // device-local monotonic `uint64_t` sequence counter (starts at 0; incremented on each transfer)
+    const float* src;         // producer device buffer `[elems]` (unused on pull/signal/wait)
+    float* dst;               // consumer device buffer `[elems]` (unused on push/signal/wait)
+    float* ring_base;         // host-mapped WC buffer `[2, slot_stride_elems]`
+    uint64_t* ready_flags;    // host-mapped `[2 * 16]` (128B cacheline per slot)
+    uint64_t* free_flags;     // host-mapped `[2 * 16]` (128B cacheline per slot)
+    int32_t elems;
+    int32_t slot_stride_elems;
+    int32_t fixed_slot;       // `-1` = use `(seq - 1) & 1` (graphed decode), `0 | 1` = explicit slot (DMA prefill)
+    int32_t _pad;
+};
+
+// Graphed single-CTA FP32 push (`grid = [1, 1, 1], block = [256, 1, 1]`) for decode (`M <= 8`, 40..320 KiB).
+extern "C" __global__ __launch_bounds__(256, 1) void pp_push_f32(const __grid_constant__ PpTransferArgs a) {
+    __shared__ uint64_t s_seq;
+    int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        uint64_t seq = (*a.state_seq) + 1ULL;
+        *a.state_seq = seq;
+        s_seq = seq;
+        if (seq > 2ULL) {
+            int slot = (int)((seq - 1ULL) & 1ULL);
+            uint64_t need = seq - 2ULL;
+            while (tp2_ld_acquire_sys_u64(a.free_flags + slot * 16) < need) {}
+        }
+    }
+    __syncthreads();
+    uint64_t seq = s_seq;
+    int slot = (int)((seq - 1ULL) & 1ULL);
+    float* ring_dst = a.ring_base + (int64_t)slot * a.slot_stride_elems;
+    int n4 = a.elems >> 2;
+    const float4* src4 = (const float4*)a.src;
+    uint4* dst4 = (uint4*)ring_dst;
+    for (int i = tid; i < n4; i += 256) {
+        float4 v = __ldg(src4 + i);
+        tp2_st_wt_u4(dst4 + i, *(const uint4*)&v);
+    }
+    for (int i = (n4 << 2) + tid; i < a.elems; i += 256) {
+        *(volatile float*)(ring_dst + i) = a.src[i];
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) {
+        tp2_st_release_sys_u64(a.ready_flags + slot * 16, seq);
+    }
+}
+
+// Graphed single-CTA FP32 pull (`grid = [1, 1, 1], block = [256, 1, 1]`) for decode (`M <= 8`).
+extern "C" __global__ __launch_bounds__(256, 1) void pp_pull_f32(const __grid_constant__ PpTransferArgs a) {
+    __shared__ uint64_t s_seq;
+    int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        uint64_t seq = (*a.state_seq) + 1ULL;
+        *a.state_seq = seq;
+        s_seq = seq;
+        int slot = (int)((seq - 1ULL) & 1ULL);
+        while (tp2_ld_acquire_sys_u64(a.ready_flags + slot * 16) < seq) {}
+    }
+    __syncthreads();
+    uint64_t seq = s_seq;
+    int slot = (int)((seq - 1ULL) & 1ULL);
+    const float* ring_src = a.ring_base + (int64_t)slot * a.slot_stride_elems;
+    int n4 = a.elems >> 2;
+    const float4* src4 = (const float4*)ring_src;
+    float4* dst4 = (float4*)a.dst;
+    for (int i = tid; i < n4; i += 256) {
+        uint4 v = tp2_ld_cv_u4((const uint4*)(src4 + i));
+        dst4[i] = *(const float4*)&v;
+    }
+    for (int i = (n4 << 2) + tid; i < a.elems; i += 256) {
+        a.dst[i] = *(const volatile float*)(ring_src + i);
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) {
+        tp2_st_release_sys_u64(a.free_flags + slot * 16, seq);
+    }
+}
+
+// 1-thread Copy-Engine DMA pipeline sync helpers (zero SM occupancy during bulk PCIe memcpy!).
+extern "C" __global__ __launch_bounds__(32, 1) void pp_dma_wait_free(const __grid_constant__ PpTransferArgs a) {
+    if (threadIdx.x != 0) return;
+    uint64_t seq = (*a.state_seq) + 1ULL;
+    *a.state_seq = seq;
+    if (seq > 2ULL) {
+        int slot = (a.fixed_slot >= 0) ? (a.fixed_slot & 1) : (int)((seq - 1ULL) & 1ULL);
+        uint64_t need = seq - 2ULL;
+        while (tp2_ld_acquire_sys_u64(a.free_flags + slot * 16) < need) {}
+    }
+}
+
+extern "C" __global__ __launch_bounds__(32, 1) void pp_dma_signal_ready(const __grid_constant__ PpTransferArgs a) {
+    if (threadIdx.x != 0) return;
+    uint64_t seq = *a.state_seq;
+    int slot = (a.fixed_slot >= 0) ? (a.fixed_slot & 1) : (int)((seq - 1ULL) & 1ULL);
+    __threadfence_system();
+    tp2_st_release_sys_u64(a.ready_flags + slot * 16, seq);
+}
+
+extern "C" __global__ __launch_bounds__(32, 1) void pp_dma_wait_ready(const __grid_constant__ PpTransferArgs a) {
+    if (threadIdx.x != 0) return;
+    uint64_t seq = (*a.state_seq) + 1ULL;
+    *a.state_seq = seq;
+    int slot = (a.fixed_slot >= 0) ? (a.fixed_slot & 1) : (int)((seq - 1ULL) & 1ULL);
+    while (tp2_ld_acquire_sys_u64(a.ready_flags + slot * 16) < seq) {}
+}
+
+extern "C" __global__ __launch_bounds__(32, 1) void pp_dma_signal_free(const __grid_constant__ PpTransferArgs a) {
+    if (threadIdx.x != 0) return;
+    uint64_t seq = *a.state_seq;
+    int slot = (a.fixed_slot >= 0) ? (a.fixed_slot & 1) : (int)((seq - 1ULL) & 1ULL);
+    __threadfence_system();
+    tp2_st_release_sys_u64(a.free_flags + slot * 16, seq);
+}
+
+// Distributed all-GPU `VramSharded` PLE scatter/gather across `W = PP * TP` GPUs (e.g., 8x RTX 3090 -> 6.33 GiB/card!):
+struct PpPleGatherArgs {
+    uint64_t* state_seq;      // per-GPU monotonic counter (starts at 0)
+    const bf16_t* local_bf16; // `[m, local_dim]` gathered by `q4_ple_gather_vram`
+    bf16_t* shared_bf16;      // host-mapped WC `[2, max_m * full_dim]` (2-slot ring)
+    bf16_t* dst_bf16;         // Stage 0 device `[m, full_dim]`
+    uint64_t* ready_flags;    // host-mapped `[2, 16 * 16]` (slot * 256 + rank * 16)
+    uint64_t* free_flags;     // host-mapped `[2, 16]` (Stage 0 signals when consumer finished slot)
+    int32_t m;
+    int32_t local_dim;
+    int32_t full_dim;
+    int32_t col_offset;
+    int32_t rank_id;
+    int32_t world_size;
+    int32_t slot_stride_elems;
+    int32_t stage0_tp_size;   // number of Stage-0 consumers (1 or 2) that read `shared_bf16`
+};
+
+extern "C" __global__ __launch_bounds__(256, 1) void pp_ple_scatter_bf16(const __grid_constant__ PpPleGatherArgs a) {
+    __shared__ uint64_t s_seq;
+    int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        uint64_t seq = (*a.state_seq) + 1ULL;
+        *a.state_seq = seq;
+        s_seq = seq;
+        if (seq > 2ULL) {
+            int slot = (int)((seq - 1ULL) & 1ULL);
+            uint64_t need = seq - 2ULL;
+            int n_cons = (a.stage0_tp_size > 1) ? a.stage0_tp_size : 1;
+            for (int c = 0; c < n_cons; ++c) {
+                while (tp2_ld_acquire_sys_u64(a.free_flags + (slot * 2 + c) * 16) < need) {}
+            }
+        }
+    }
+    __syncthreads();
+    uint64_t seq = s_seq;
+    int slot = (int)((seq - 1ULL) & 1ULL);
+    bf16_t* shared_slot = a.shared_bf16 + (int64_t)slot * a.slot_stride_elems;
+    int ld4 = a.local_dim >> 2;
+    int fd4 = a.full_dim >> 2;
+    int co4 = a.col_offset >> 2;
+    int total4 = a.m * ld4;
+    for (int idx = tid; idx < total4; idx += 256) {
+        int mi = idx / ld4;
+        int c4 = idx - mi * ld4;
+        uint2 v = __ldg(((const uint2*)a.local_bf16) + idx);
+        uint2* dst2 = ((uint2*)shared_slot) + (int64_t)mi * fd4 + co4 + c4;
+        asm volatile("st.global.wt.v2.u32 [%0], {%1,%2};\n" :: "l"(dst2), "r"(v.x), "r"(v.y) : "memory");
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) {
+        tp2_st_release_sys_u64(a.ready_flags + (slot * 16 + a.rank_id) * 16, seq);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 1) void pp_ple_pull_bf16(const __grid_constant__ PpPleGatherArgs a) {
+    __shared__ uint64_t s_seq;
+    int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        uint64_t seq = (*a.state_seq) + 1ULL;
+        *a.state_seq = seq;
+        s_seq = seq;
+        int slot = (int)((seq - 1ULL) & 1ULL);
+        for (int r = 0; r < a.world_size; ++r) {
+            while (tp2_ld_acquire_sys_u64(a.ready_flags + (slot * 16 + r) * 16) < seq) {}
+        }
+    }
+    __syncthreads();
+    uint64_t seq = s_seq;
+    int slot = (int)((seq - 1ULL) & 1ULL);
+    const bf16_t* shared_slot = a.shared_bf16 + (int64_t)slot * a.slot_stride_elems;
+    int total8 = (a.m * a.full_dim) >> 3;
+    const uint4* src8 = (const uint4*)shared_slot;
+    uint4* dst8 = (uint4*)a.dst_bf16;
+    for (int i = tid; i < total8; i += 256) {
+        dst8[i] = tp2_ld_cv_u4(src8 + i);
+    }
+    for (int i = (total8 << 3) + tid; i < a.m * a.full_dim; i += 256) {
+        a.dst_bf16[i] = *(const volatile bf16_t*)(shared_slot + i);
+    }
+    __syncthreads();
+    __threadfence_system();
+    int cons_id = (a.stage0_tp_size > 1) ? (a.rank_id % a.stage0_tp_size) : 0;
+    if (tid == 0 && cons_id < 2) {
+        tp2_st_release_sys_u64(a.free_flags + (slot * 2 + cons_id) * 16, seq);
     }
 }

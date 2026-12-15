@@ -408,9 +408,9 @@ kernel void main0(
     float lsum = 0.0f;
     for (uint p = t; p < kv_len; p += 256u) lsum += exp(scr[h * pc.ctx + p] - mx);
     lsum = simd_sum(lsum);
-    if (lane == 0u) sm[warp] = lsum;
+    if (lane == 0u) sm[8u + warp] = lsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sum = (sm[0]+sm[1]) + (sm[2]+sm[3]) + (sm[4]+sm[5]) + (sm[6]+sm[7]);
+    float sum = (sm[8]+sm[9]) + (sm[10]+sm[11]) + (sm[12]+sm[13]) + (sm[14]+sm[15]);
     for (uint i = t; i < hd; i += 256u) {
         float acc = 0.0f;
         uint vbase = kvh2 + (i >> 1u);

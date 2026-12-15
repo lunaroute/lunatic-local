@@ -83,6 +83,18 @@ fn qwen4_tp2_budget_policy_protects_24gib_for_bf16_and_q8_ple() {
     assert!(should_auto_vram_ple_tp2_gib(48.0, 34_000_000_000, 1_600_000_000, ple_q8, 131_072));
 }
 
+#[test]
+fn qwen4_tp2_budget_policy_16gib_rtx5060ti() {
+    use lunatic_local::budget::should_auto_vram_ple_tp2_gib;
+    const GIB: u64 = 1 << 30;
+    let ple_iq4nl = 11_500_000_000u64;
+    // 2x 16 GiB RTX 5060 Ti: compact IQ2_S/IQ3_XXS trunk (~12 GiB total -> 6.5 GiB/card) + half IQ4_NL PLE (5.35 GiB) fits!
+    assert!(should_auto_vram_ple_tp2_gib(16.0, 11 * GIB, 1 * GIB, ple_iq4nl, 32_768));
+    // Larger IQ4_XS trunk (~19 GiB total -> 10 GiB/card) + half IQ4_NL PLE (5.35 GiB) + KV + margin exceeds 16 GiB!
+    assert!(!should_auto_vram_ple_tp2_gib(16.0, 18 * GIB, 1 * GIB, ple_iq4nl, 32_768));
+    assert!(!should_auto_vram_ple_tp2_gib(0.0, 10 * GIB, 1 * GIB, ple_iq4nl, 8_192));
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore]

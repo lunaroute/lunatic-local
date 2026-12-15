@@ -30,7 +30,13 @@ fn main() -> Result<()> {
         let draft_str = flag_str("--draft");
         let iters = flag_usize("--iters", 128);
         let ctx = flag_usize("--ctx", 32768);
-        let chunk = flag_usize("--chunk", 2048);
+        let tp_size = flag_usize("--tp", 1).max(1);
+        let devices_spec = flag_str("--devices");
+        let def_chunk = cuda::runtime::default_prefill_chunk(
+            tp_size,
+            cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec.as_deref()),
+        );
+        let chunk = flag_usize("--chunk", def_chunk);
         let pp_len = flag_usize("--pp", 0);
         let niah_len = flag_usize("--niah", 0);
         let no_draft = has("--no-draft");
@@ -50,20 +56,52 @@ fn main() -> Result<()> {
             opts.kv_fp8 = false;
         }
 
+        enum Runner {
+            Tp1(Box<cuda::Qwen4Cuda>),
+            Tp2(Box<cuda::engine::Tp2Qwen4Hf>),
+        }
+        impl Runner {
+            fn open(dir: &Path, draft: Option<&Path>, ctx: usize, chunk: usize, opts: cuda::CudaOpts, tp: usize, devs: Option<&str>) -> Result<Self> {
+                if tp > 1 {
+                    anyhow::ensure!(tp == 2, "perf_qwen4_cuda supports --tp 1 or --tp 2");
+                    Ok(Self::Tp2(Box::new(cuda::engine::Tp2Qwen4Hf::open(dir, draft, ctx, chunk, opts, devs)?)))
+                } else {
+                    Ok(Self::Tp1(Box::new(cuda::Qwen4Cuda::open(dir, draft, ctx, chunk, opts)?)))
+                }
+            }
+            fn summary(&self) -> String {
+                match self {
+                    Self::Tp1(r) => format!("TP=1 ({}, {:?}) | chunk={} dflash2={} kv_fp8={} | VRAM={:.2} GiB",
+                        r.device_name(), r.sm(), r.chunk, r.has_draft(), r.kv_fp8(), r.vram_used_bytes() as f64 / (1u64 << 30) as f64),
+                    Self::Tp2(r) => {
+                        let [v0, v1] = r.vram_used_bytes_per_rank().unwrap_or([0, 0]);
+                        format!("TP=2 ({} + {}, {:?}) | dflash2={} kv_fp8={} | max_rank_VRAM={:.2} GiB",
+                            r.device_names()[0], r.device_names()[1], r.transport_mode(), r.has_draft(), r.kv_fp8(), v0.max(v1) as f64 / (1u64 << 30) as f64)
+                    }
+                }
+            }
+            fn slot_ctx_cap(&self) -> usize {
+                match self { Self::Tp1(r) => r.slot_ctx_cap(), Self::Tp2(r) => r.slot_ctx_cap() }
+            }
+            fn reset(&mut self) -> Result<()> {
+                match self { Self::Tp1(r) => r.reset(), Self::Tp2(r) => r.reset() }
+            }
+            fn generate_stream(&mut self, ids: &[u32], max_new: usize, on_tok: &mut dyn FnMut(u32) -> bool) -> Result<cuda::CudaSpecStats> {
+                match self {
+                    Self::Tp1(r) => r.generate_stream(ids, max_new, None, on_tok),
+                    Self::Tp2(r) => r.generate_stream(ids, max_new, None, on_tok),
+                }
+            }
+        }
+
         let t0 = std::time::Instant::now();
-        let mut runner = cuda::Qwen4Cuda::open(model_dir, draft_path, ctx, chunk, opts)?;
+        let mut runner = Runner::open(model_dir, draft_path, ctx, chunk, opts, tp_size, devices_spec.as_deref())?;
         let load_s = t0.elapsed().as_secs_f64();
         println!(
-            "Qwen4Cuda loaded in {:.2}s on {} ({:?}) | ctx={} chunk={} dflash2={} fp8_dense={} kv_fp8={} | VRAM={:.2} GiB",
+            "Qwen4Cuda loaded in {:.2}s | ctx={} | {}",
             load_s,
-            runner.device_name(),
-            runner.sm(),
             runner.slot_ctx_cap(),
-            runner.chunk,
-            runner.has_draft(),
-            runner.opts.fp8_dense_in,
-            runner.kv_fp8(),
-            runner.vram_used_bytes() as f64 / (1u64 << 30) as f64
+            runner.summary(),
         );
 
         let render = |user: &str, effort: &str| -> Result<Vec<u32>> {
@@ -87,7 +125,7 @@ fn main() -> Result<()> {
                 let ids = render(p, eff)?;
                 runner.reset()?;
                 let mut out = Vec::new();
-                let st = runner.generate_stream(&ids, 64, None, &mut |t| {
+                let st = runner.generate_stream(&ids, 64, &mut |t| {
                     if t == tok.eos() || tok.extra_stops().contains(&t) {
                         return false;
                     }
@@ -108,13 +146,13 @@ fn main() -> Result<()> {
 
             let mut plain_opts = opts;
             plain_opts.load_mtp = false;
-            let mut plain = cuda::Qwen4Cuda::open(model_dir, None, ctx, chunk, plain_opts)?;
+            let mut plain = Runner::open(model_dir, None, ctx, chunk, plain_opts, tp_size, devices_spec.as_deref())?;
             let mut exact = 0usize;
             for ((name, p, eff), spec_toks) in prompts.iter().zip(&spec_outputs) {
                 let ids = render(p, eff)?;
                 plain.reset()?;
                 let mut out = Vec::new();
-                let st = plain.generate_stream(&ids, 64, None, &mut |t| {
+                let st = plain.generate_stream(&ids, 64, &mut |t| {
                     if t == tok.eos() || tok.extra_stops().contains(&t) {
                         return false;
                     }
@@ -149,9 +187,8 @@ fn main() -> Result<()> {
                 ids.extend_from_slice(&base[..take]);
             }
             runner.reset()?;
-            let t_pf = std::time::Instant::now();
-            let _ = runner.prefill_slot(0, &ids, None, false)?;
-            let dt = t_pf.elapsed().as_secs_f64();
+            let st = runner.generate_stream(&ids, 1, &mut |_| false)?;
+            let dt = st.prefill_secs.max(1e-6);
             println!("pp{pp_len}: {:.2}s -> {:.1} tok/s", dt, pp_len as f64 / dt);
             return Ok(());
         }
@@ -175,7 +212,7 @@ fn main() -> Result<()> {
             ids.extend_from_slice(&suffix);
             runner.reset()?;
             let mut out = Vec::new();
-            let st = runner.generate_stream(&ids, 32, None, &mut |t| {
+            let st = runner.generate_stream(&ids, 32, &mut |t| {
                 if t == tok.eos() || tok.extra_stops().contains(&t) {
                     return false;
                 }
@@ -207,13 +244,13 @@ fn main() -> Result<()> {
         {
             let warm_ids = render("Count 1 to 10.", "off")?;
             runner.reset()?;
-            let _ = runner.generate_stream(&warm_ids, 24, None, &mut |_| true)?;
+            let _ = runner.generate_stream(&warm_ids, 24, &mut |_| true)?;
         }
         for (name, prompt, eff) in &workloads {
             let ids = render(prompt, eff)?;
             runner.reset()?;
             let mut out = Vec::new();
-            let st = runner.generate_stream(&ids, iters, None, &mut |t| {
+            let st = runner.generate_stream(&ids, iters, &mut |t| {
                 if t == tok.eos() || tok.extra_stops().contains(&t) {
                     return false;
                 }

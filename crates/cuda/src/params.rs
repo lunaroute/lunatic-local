@@ -1155,6 +1155,43 @@ const _: () = assert!(std::mem::size_of::<Tp2VocabRedArgs>() == 96);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct PpTransferArgs {
+    pub state_seq: DPtr,
+    pub src: DPtr,
+    pub dst: DPtr,
+    pub ring_base: DPtr,
+    pub ready_flags: DPtr,
+    pub free_flags: DPtr,
+    pub elems: i32,
+    pub slot_stride_elems: i32,
+    pub fixed_slot: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<PpTransferArgs>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PpPleGatherArgs {
+    pub state_seq: DPtr,
+    pub local_bf16: DPtr,
+    pub shared_bf16: DPtr,
+    pub dst_bf16: DPtr,
+    pub ready_flags: DPtr,
+    pub free_flags: DPtr,
+    pub m: i32,
+    pub local_dim: i32,
+    pub full_dim: i32,
+    pub col_offset: i32,
+    pub rank_id: i32,
+    pub world_size: i32,
+    pub slot_stride_elems: i32,
+    pub stage0_tp_size: i32,
+}
+const _: () = assert!(std::mem::size_of::<PpPleGatherArgs>() == 80);
+impl_kargs!(PpTransferArgs, PpPleGatherArgs);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Q4HcArgs {
     pub tokens: DPtr,
     pub embed_w: DPtr,

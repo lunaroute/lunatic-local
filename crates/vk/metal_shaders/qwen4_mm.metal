@@ -896,8 +896,11 @@ kernel void main0(
         }
     }
 #else
-    // 30 KiB max (128x256), 6.4 KiB (64x64), 4.8 KiB (32x64) — fits in 32 KiB Apple threadgroup SRAM!
-    threadgroup half2 sh_a[BM * STRIDE2];
+    // 30 KiB max (128x256), 24 KiB (64x256 WG=1024), 6.4 KiB (64x64), 4.8 KiB (32x64) — fits in 32 KiB Apple threadgroup SRAM!
+    // Ensure `sh_a` holds at least `N_SG * 64` floats (`N_SG * 64` half2s = 8 KiB @ WG=1024)
+    // so `sg_stg = reinterpret_cast<threadgroup float*>(sh_a) + sg * 64u` never overflows on `(BM=64, BN=256, WG=1024)`!
+    constexpr uint SH_A_H2 = (BM * STRIDE2 >= N_SG * 64u) ? (BM * STRIDE2) : (N_SG * 64u);
+    threadgroup half2 sh_a[SH_A_H2];
     threadgroup half2 sh_b[BN * STRIDE2];
     threadgroup half* sh_ah = reinterpret_cast<threadgroup half*>(sh_a);
     threadgroup half* sh_bh = reinterpret_cast<threadgroup half*>(sh_b);

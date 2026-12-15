@@ -689,3 +689,409 @@ fn prepare_prompt_matches_system_block_array_token_count() {
     assert_eq!(p_arr.ids, p_str.ids);
     assert!(!p_arr.ids.is_empty());
 }
+
+#[test]
+fn issue27_qwen4_anthropic_thinking_stray_close_and_sse_disconnect() {
+    use serve::http::{drive_openai_chat_stream, prepare_prompt, OpenAiDelta};
+    use serve::qwen4_chat::parse_qwen4_generated_ids;
+    use serve::{GenReq, ModelDialect};
+
+    let tok = make_test_tokenizer(true);
+    let id_think_c = tok.special_id("</think>").unwrap();
+
+    // 1. Anthropic `thinking: {type: "disabled"}` closes `<think></think>` (`qwen4_thinking_open == false`),
+    //    and `thinking: {type: "enabled", budget_tokens: 1024}` opens `<think>` (`qwen4_thinking_open == true`).
+    let req = GenReq {
+        messages: vec![("user".into(), "ping".into())],
+        system: None,
+        max_new: 16,
+        sample: None,
+        stream: false,
+        reasoning_effort: None,
+    };
+    let p_dis = prepare_prompt(
+        &tok,
+        ModelDialect::Qwen,
+        true,
+        &[],
+        None,
+        &req,
+        vec![],
+        Some(&serde_json::json!({"messages": [{"role": "user", "content": "ping"}], "thinking": {"type": "disabled"}})),
+    )
+    .unwrap();
+    assert!(!p_dis.qwen4_thinking_open, "Anthropic thinking.type=disabled must close <think></think>");
+
+    let p_en = prepare_prompt(
+        &tok,
+        ModelDialect::Qwen,
+        true,
+        &[],
+        None,
+        &req,
+        vec![],
+        Some(&serde_json::json!({"messages": [{"role": "user", "content": "ping"}], "thinking": {"type": "enabled", "budget_tokens": 1024}})),
+    )
+    .unwrap();
+    assert!(p_en.qwen4_thinking_open, "Anthropic thinking.type=enabled must open <think>");
+
+    // 2. Stray leading `</think>` when `qwen4_thinking_open == false` (`reasoning_effort: "none"`)
+    //    must NEVER leak `"</think>"` into `content` in either non-streaming or streaming parsers!
+    let mut stray_ids = vec![id_think_c];
+    stray_ids.extend(tok.encode_ordinary("works\nThe command ran successfully.").unwrap());
+    let parsed = parse_qwen4_generated_ids(&tok, &stray_ids, false);
+    assert_eq!(parsed.reasoning_content, None);
+    assert_eq!(parsed.content.as_deref(), Some("works\nThe command ran successfully."));
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &stray_ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let mut content = String::new();
+        let (_n, finish) = drive_openai_chat_stream(&tok, true, false, 64, vec![], rx, &mut |d| {
+            if let OpenAiDelta::Content(s) = d {
+                content.push_str(&s);
+            }
+            true
+        })
+        .await;
+        assert_eq!(content, "works\nThe command ran successfully.");
+        assert_eq!(finish, "stop");
+
+        // 3. Verify `emit(...) -> false` (client SSE disconnect) immediately drops `rx` so `tx.is_closed()`
+        //    turns `true` on the producer side instead of draining all `max_new = 32768` tokens!
+        let (tx_live, rx_live) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let bang = tok.encode_ordinary("!").unwrap()[0];
+        for _ in 0..500 {
+            tx_live.send(bang).unwrap();
+        }
+        let mut seen = 0usize;
+        let (_cnt, _fin) = drive_openai_chat_stream(&tok, true, true, 32768, vec![], rx_live, &mut |_| {
+            seen += 1;
+            seen < 3 // simulate client disconnect after 2 chunks
+        })
+        .await;
+        assert_eq!(seen, 3);
+        assert!(tx_live.is_closed(), "producer channel `tx` must close immediately on client disconnect");
+    });
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn issue27_live_http_qwen4_messages_and_tcp_disconnect_cancels_generation() -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+
+    if vk::Gpu::new().is_err() {
+        return Ok(());
+    }
+
+    // Build a tiny self-contained Qwen4 GGUF with byte+special vocabulary so `Engine::open` + `serve_with_opts`
+    // run a real live HTTP server over TCP!
+    let dir = tempfile::tempdir()?;
+    let gguf_path = dir.path().join("qwen4-http-test.gguf");
+    {
+        fn put_u32(v: &mut Vec<u8>, x: u32) { v.extend_from_slice(&x.to_le_bytes()); }
+        fn put_u64(v: &mut Vec<u8>, x: u64) { v.extend_from_slice(&x.to_le_bytes()); }
+        fn put_str(v: &mut Vec<u8>, s: &str) { put_u64(v, s.len() as u64); v.extend_from_slice(s.as_bytes()); }
+        fn kv_str(v: &mut Vec<u8>, k: &str, val: &str) { put_str(v, k); put_u32(v, 8); put_str(v, val); }
+        fn kv_u32(v: &mut Vec<u8>, k: &str, val: u32) { put_str(v, k); put_u32(v, 4); put_u32(v, val); }
+        fn kv_f32(v: &mut Vec<u8>, k: &str, val: f32) { put_str(v, k); put_u32(v, 6); v.extend_from_slice(&val.to_le_bytes()); }
+        fn kv_bool_arr(v: &mut Vec<u8>, k: &str, vals: &[bool]) {
+            put_str(v, k); put_u32(v, 9); put_u32(v, 7); put_u64(v, vals.len() as u64);
+            for &b in vals { v.push(b as u8); }
+        }
+        fn kv_u32_arr(v: &mut Vec<u8>, k: &str, vals: &[u32]) {
+            put_str(v, k); put_u32(v, 9); put_u32(v, 4); put_u64(v, vals.len() as u64);
+            for &x in vals { put_u32(v, x); }
+        }
+        fn kv_str_arr(v: &mut Vec<u8>, k: &str, vals: &[String]) {
+            put_str(v, k); put_u32(v, 9); put_u32(v, 8); put_u64(v, vals.len() as u64);
+            for s in vals { put_str(v, s); }
+        }
+        fn kv_i32_arr(v: &mut Vec<u8>, k: &str, vals: &[i32]) {
+            put_str(v, k); put_u32(v, 9); put_u32(v, 5); put_u64(v, vals.len() as u64);
+            for &x in vals { v.extend_from_slice(&x.to_le_bytes()); }
+        }
+
+        let mut tokens = Vec::with_capacity(288);
+        let mut ttypes = Vec::with_capacity(288);
+        let mut extra = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra;
+                extra += 1;
+                c
+            };
+            tokens.push(char::from_u32(cpt).unwrap().to_string());
+            ttypes.push(1i32);
+        }
+        let sp = [
+            "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>",
+            "<tool_call>", "</tool_call>", "<|vision_start|>", "<|vision_end|>",
+        ];
+        for s in sp {
+            tokens.push(s.to_string());
+            ttypes.push(3i32);
+        }
+        while tokens.len() < 288 {
+            tokens.push(format!("<|pad_{}|>", tokens.len()));
+            ttypes.push(3i32);
+        }
+
+        let (e, hc, lr, vocab) = (128usize, 4usize, 32usize, 288usize);
+        let hc_dim = hc * e;
+        let (nh, nkv, hd, idx_h, idx_hd, n_exp, top_k, n_ff) = (2usize, 1usize, 128usize, 2usize, 64usize, 4usize, 2usize, 128usize);
+
+        let mut kv = Vec::new();
+        let mut n_kv = 0u64;
+        macro_rules! kv { ($ex:expr) => {{ $ex; n_kv += 1; }}; }
+        kv!(kv_str(&mut kv, "general.architecture", "qwen4exp"));
+        kv!(kv_str(&mut kv, "general.name", "Qwen4-HTTP-Test"));
+        kv!(kv_str(&mut kv, "tokenizer.ggml.model", "gpt2"));
+        kv!(kv_str(&mut kv, "tokenizer.ggml.pre", "qwen2"));
+        kv!(kv_str_arr(&mut kv, "tokenizer.ggml.tokens", &tokens));
+        kv!(kv_i32_arr(&mut kv, "tokenizer.ggml.token_type", &ttypes));
+        kv!(kv_u32(&mut kv, "tokenizer.ggml.eos_token_id", 257));
+        kv!(kv_u32(&mut kv, "qwen4exp.block_count", 1));
+        kv!(kv_u32(&mut kv, "qwen4exp.nextn_predict_layers", 0));
+        kv!(kv_u32(&mut kv, "qwen4exp.embedding_length", e as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.expert_feed_forward_length", n_ff as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.expert_shared_feed_forward_length", n_ff as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.expert_count", n_exp as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.expert_used_count", top_k as u32));
+        kv!(kv_f32(&mut kv, "qwen4exp.expert_weights_scale", 1.0));
+        kv!(kv_u32(&mut kv, "qwen4exp.attention.head_count", nh as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.attention.head_count_kv", nkv as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.attention.key_length", hd as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.attention.value_length", hd as u32));
+        kv!(kv_f32(&mut kv, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6));
+        kv!(kv_u32(&mut kv, "qwen4exp.rope.dimension_count", 64));
+        kv!(kv_f32(&mut kv, "qwen4exp.rope.freq_base", 10_000_000.0));
+        kv!(kv_u32(&mut kv, "qwen4exp.ssm.inner_size", 256));
+        kv!(kv_u32(&mut kv, "qwen4exp.ssm.state_size", 128));
+        kv!(kv_u32(&mut kv, "qwen4exp.ssm.conv_kernel", 4));
+        kv!(kv_u32(&mut kv, "qwen4exp.ssm.group_count", 1));
+        kv!(kv_u32(&mut kv, "qwen4exp.ssm.time_step_rank", 2));
+        kv!(kv_u32(&mut kv, "qwen4exp.hyper_connection.count", hc as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.hyper_connection.low_rank", lr as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.attention.indexer.head_count", idx_h as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.attention.indexer.key_length", idx_hd as u32));
+        kv!(kv_u32(&mut kv, "qwen4exp.attention.indexer.top_k", 64));
+        kv!(kv_bool_arr(&mut kv, "qwen4exp.attention.recurrent_layers", &[false]));
+        kv!(kv_u32_arr(&mut kv, "qwen4exp.attention.compress_ratios", &[4]));
+        kv!(kv_u32_arr(&mut kv, "qwen4exp.ple.layers", &[]));
+        kv!(kv_u32(&mut kv, "qwen4exp.context_length", 1024));
+
+        let mk = |name: &str, dims: Vec<u64>, val: f32| -> (String, Vec<u64>, u32, Vec<u8>) {
+            let n: usize = dims.iter().product::<u64>() as usize;
+            let mut v = vec![val; n];
+            if name == "token_embd.weight" || name == "output.weight" {
+                // Make token 65 ('A') win consistently (non-EOS!) so long generations keep streaming until cancelled!
+                for j in 0..e {
+                    v[65 * e + j] = 0.5;
+                }
+            }
+            if dims.len() == 1 {
+                let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+                (name.to_string(), dims, 0u32, bytes)
+            } else {
+                let bytes: Vec<u8> = v
+                    .iter()
+                    .flat_map(|f| ((f.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect();
+                (name.to_string(), dims, 30u32, bytes) // BF16
+            }
+        };
+        let ts = vec![
+            mk("token_embd.weight", vec![e as u64, vocab as u64], 0.01),
+            mk("output_hc_norm.weight", vec![hc_dim as u64], 1.0),
+            mk("output_hc_down.weight", vec![hc_dim as u64, lr as u64], 0.01),
+            mk("output_hc_up.weight", vec![lr as u64, hc_dim as u64], 0.01),
+            mk("output.weight", vec![e as u64, vocab as u64], 0.01),
+            mk("blk.0.hc_attn_norm.weight", vec![hc_dim as u64], 1.0),
+            mk("blk.0.hc_attn_down_inject.weight", vec![hc_dim as u64, (lr + hc) as u64], 0.01),
+            mk("blk.0.hc_attn_up.weight", vec![lr as u64, hc_dim as u64], 0.01),
+            mk("blk.0.attn_q.weight", vec![e as u64, (nh * 2 * hd) as u64], 0.01),
+            mk("blk.0.attn_k.weight", vec![e as u64, (nkv * hd) as u64], 0.01),
+            mk("blk.0.attn_v.weight", vec![e as u64, (nkv * hd) as u64], 0.01),
+            mk("blk.0.attn_q_norm.weight", vec![hd as u64], 1.0),
+            mk("blk.0.attn_k_norm.weight", vec![hd as u64], 1.0),
+            mk("blk.0.indexer.q_proj.weight", vec![e as u64, (idx_h * idx_hd) as u64], 0.01),
+            mk("blk.0.indexer.k_proj.weight", vec![e as u64, idx_hd as u64], 0.01),
+            mk("blk.0.indexer.q_norm.weight", vec![idx_hd as u64], 1.0),
+            mk("blk.0.indexer.k_norm.weight", vec![idx_hd as u64], 1.0),
+            mk("blk.0.attn_output.weight", vec![(nh * hd) as u64, e as u64], 0.01),
+            mk("blk.0.hc_ffn_norm.weight", vec![hc_dim as u64], 1.0),
+            mk("blk.0.hc_ffn_down_inject.weight", vec![hc_dim as u64, (lr + hc) as u64], 0.01),
+            mk("blk.0.hc_ffn_up.weight", vec![lr as u64, hc_dim as u64], 0.01),
+            mk("blk.0.ffn_gate_inp.weight", vec![e as u64, n_exp as u64], 0.01),
+            mk("blk.0.ffn_gate_exps.weight", vec![e as u64, n_ff as u64, n_exp as u64], 0.01),
+            mk("blk.0.ffn_up_exps.weight", vec![e as u64, n_ff as u64, n_exp as u64], 0.01),
+            mk("blk.0.ffn_down_exps.weight", vec![n_ff as u64, e as u64, n_exp as u64], 0.01),
+            mk("blk.0.ffn_gate_inp_shexp.weight", vec![e as u64], 0.01),
+            mk("blk.0.ffn_gate_shexp.weight", vec![e as u64, n_ff as u64], 0.01),
+            mk("blk.0.ffn_up_shexp.weight", vec![e as u64, n_ff as u64], 0.01),
+            mk("blk.0.ffn_down_shexp.weight", vec![n_ff as u64, e as u64], 0.01),
+        ];
+
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        put_u32(&mut hdr, 3);
+        put_u64(&mut hdr, ts.len() as u64);
+        put_u64(&mut hdr, n_kv);
+        hdr.extend_from_slice(&kv);
+        let mut off = 0u64;
+        for (nm, dims, ty, bytes) in &ts {
+            put_str(&mut hdr, nm);
+            put_u32(&mut hdr, dims.len() as u32);
+            for &d in dims { put_u64(&mut hdr, d); }
+            put_u32(&mut hdr, *ty);
+            put_u64(&mut hdr, off);
+            off = (off + bytes.len() as u64).next_multiple_of(32);
+        }
+        while hdr.len() % 32 != 0 { hdr.push(0); }
+        let mut out = hdr;
+        let base = out.len();
+        let mut cur = 0usize;
+        for (_, _, _, bytes) in &ts {
+            out.resize(base + cur, 0);
+            out.extend_from_slice(bytes);
+            cur = (cur + bytes.len()).next_multiple_of(32);
+        }
+        std::fs::write(&gguf_path, out)?;
+    }
+
+    let g_open = gguf::Gguf::open(&gguf_path)?;
+    sidecar::build(&g_open, &gguf_path.with_extension("qsc"), 16384)?;
+    drop(g_open);
+    let eng = serve::Engine::open_with_cuda_opts(&gguf_path, None, 0, 512, Some(64), false)?;
+    assert!(eng.is_qwen4());
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(eng));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = probe.local_addr()?;
+        drop(probe);
+        let srv_eng = shared.clone();
+        let srv_handle = tokio::spawn(async move {
+            let _ = serve::http::serve_with_opts(srv_eng, addr, None).await;
+        });
+        // Wait for server bind
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // 1. Live HTTP `POST /v1/messages` on Qwen4: thinking enabled produces `type: "thinking"` block (NOT raw text + </think>!),
+        //    and `thinking: {type: "disabled"}` produces clean `type: "text"` block!
+        let send_http = move |path: &'static str, body_json: serde_json::Value| {
+            tokio::task::spawn_blocking(move || {
+                let body_s = body_json.to_string();
+                let req_s = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_s}",
+                    body_s.len()
+                );
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.write_all(req_s.as_bytes()).unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).unwrap();
+                let txt = String::from_utf8_lossy(&resp).into_owned();
+                let body_part = txt.split("\r\n\r\n").nth(1).unwrap_or("");
+                serde_json::from_str::<serde_json::Value>(body_part).unwrap()
+            })
+        };
+
+        let msg_think = send_http(
+            "/v1/messages",
+            serde_json::json!({
+                "model": "qwen4",
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await?;
+        assert_eq!(msg_think["content"][0]["type"], "thinking", "expected Anthropic thinking block on Qwen4: {msg_think}");
+        assert_eq!(msg_think["content"][0]["thinking"].as_str().unwrap().len(), 4);
+
+        let msg_nothink = send_http(
+            "/v1/messages",
+            serde_json::json!({
+                "model": "qwen4",
+                "max_tokens": 4,
+                "thinking": {"type": "disabled"},
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await?;
+        assert_eq!(msg_nothink["content"][0]["type"], "text", "expected Anthropic text block when thinking disabled: {msg_nothink}");
+        assert_eq!(msg_nothink["content"][0]["text"].as_str().unwrap().len(), 4);
+        assert!(!msg_nothink["content"][0]["text"].as_str().unwrap().contains("</think>"));
+
+        // 2. Live HTTP TCP client disconnect mid-SSE (`max_completion_tokens: 450`, disconnect after reading first 2 chunks!):
+        //    Verify a follow-up request finishes promptly instead of waiting behind 450 remaining steps!
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let body_s = serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "max_completion_tokens": 450,
+                "reasoning_effort": "none",
+                "messages": [{"role": "user", "content": "stream forever"}]
+            })
+            .to_string();
+            let req_s = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_s}",
+                body_s.len()
+            );
+            let mut s = std::net::TcpStream::connect(addr)?;
+            s.write_all(req_s.as_bytes())?;
+            let mut buf = [0u8; 512];
+            let mut got = String::new();
+            while got.matches("data: ").count() < 3 {
+                let n = s.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            // Abruptly close TCP client socket while ~447 tokens remain!
+            drop(s);
+            Ok(())
+        })
+        .await??;
+
+        let t_follow = std::time::Instant::now();
+        let follow = send_http(
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "qwen4",
+                "max_tokens": 3,
+                "reasoning_effort": "none",
+                "messages": [{"role": "user", "content": "after disconnect"}]
+            }),
+        )
+        .await?;
+        let follow_ms = t_follow.elapsed().as_secs_f64() * 1e3;
+        eprintln!("Issue #27 follow-up after mid-SSE TCP disconnect completed in {follow_ms:.2} ms");
+        assert_eq!(follow["choices"][0]["message"]["content"].as_str().unwrap().len(), 3);
+        assert_eq!(follow["usage"]["completion_tokens"], 3);
+        assert!(
+            follow_ms < 1000.0,
+            "expected disconnected SSE stream to cancel immediately; follow-up took {follow_ms:.1} ms"
+        );
+
+        srv_handle.abort();
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}

@@ -701,11 +701,17 @@ pub fn default_prefill_chunk(tp_size: usize, total_vram_bytes: usize) -> usize {
     }
 }
 
-/// Default GPU `PrefixSlot` count: scales up to `4` on 48+ GiB GPUs (up to 128K context)
-/// while keeping 24/32 GiB footprints unchanged (`3` <= 64K, `2` > 64K).
+/// Default GPU `PrefixSlot` count: scales up to `4` on 48+ GiB GPUs (up to 128K context),
+/// compacts to `1` (`> 4K`) / `2` (`<= 4K`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB),
+/// and keeps 24/32 GiB footprints unchanged (`3` <= 64K, `2` > 64K).
 pub fn default_prefix_slots(total_vram_bytes: usize, ctx_len: usize) -> usize {
-    if total_vram_bytes >= 40 * (1usize << 30) && ctx_len <= 131_072 {
+    const GIB: usize = 1usize << 30;
+    if total_vram_bytes >= 40 * GIB && ctx_len <= 131_072 {
         4
+    } else if total_vram_bytes == 0 {
+        2
+    } else if total_vram_bytes < 20 * GIB {
+        if ctx_len <= 4_096 { 2 } else { 1 }
     } else if ctx_len <= 65_536 {
         3
     } else {
@@ -715,14 +721,31 @@ pub fn default_prefix_slots(total_vram_bytes: usize, ctx_len: usize) -> usize {
 
 /// Query minimum total VRAM across the target `TP` device(s) using `cuDeviceTotalMem_v2`
 /// (zero CUDA context creation on excluded GPUs; honors `--devices` / `LUNATIC_DEVICES`).
-pub fn min_device_total_vram_bytes(tp_size: usize, explicit_devices: Option<&str>) -> usize {
-    let Ok(devs) = crate::tp::resolve_tp_devices(tp_size.max(1), explicit_devices) else {
-        return 0;
+pub fn min_device_total_vram_bytes_pp_tp(pp_size: usize, tp_size: usize, explicit_devices: Option<&str>) -> usize {
+    let devs: Vec<Device> = if pp_size > 1 {
+        let Ok(stages) = crate::tp::resolve_pp_tp_devices(pp_size, tp_size.max(1), explicit_devices) else {
+            return 0;
+        };
+        stages.into_iter().flatten().collect()
+    } else {
+        let Ok(d) = crate::tp::resolve_tp_devices(tp_size.max(1), explicit_devices) else {
+            return 0;
+        };
+        d
     };
     devs.iter()
         .filter_map(|d| d.total_mem().ok())
         .min()
         .unwrap_or(0)
+}
+
+pub fn min_device_total_vram_bytes(tp_size: usize, explicit_devices: Option<&str>) -> usize {
+    let pp_size = std::env::var("LUNATIC_PP")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&p| (1..=8).contains(&p))
+        .unwrap_or(1);
+    min_device_total_vram_bytes_pp_tp(pp_size, tp_size, explicit_devices)
 }
 
 /// Returns `true` when `token_embd` should reside in GPU VRAM rather than pinned host RAM:

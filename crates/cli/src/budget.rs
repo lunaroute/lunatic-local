@@ -6,6 +6,25 @@
 use anyhow::Result;
 use gguf::Gguf;
 
+// Metal Qwen4 keeps one live cache plus N independent prompt snapshots.
+// Pooled keys follow each snapshot; only the live cache needs the 4096-row raw ring.
+#[cfg(target_os = "macos")]
+fn metal_history_bytes(ctx: u32, slots: u32, layers: u32, heads: u32, head_bytes: u64, idx_dim: u32) -> u64 {
+    let ctx = u64::from(ctx).next_multiple_of(4).max(64);
+    let idx_bytes = u64::from(idx_dim) * 2;
+    let per_layer = ctx * 2 * u64::from(heads) * head_bytes + ctx / 4 * idx_bytes;
+    u64::from(layers) * (per_layer * (u64::from(slots) + 1) + 4096 * idx_bytes)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn metal_history_budget_includes_one_live_cache_and_index_ring() {
+    // 2 layers, 64 tokens, 1 KV head, 8 FP16 components and 4 index components.
+    let live = 2 * 64 * 2 * 8 * 2 + 2 * 16 * 4 * 2;
+    let ring = 2 * 4096 * 4 * 2;
+    assert_eq!(metal_history_bytes(64, 8, 2, 1, 16, 4), 9 * live + ring);
+}
+
 /// Non-weight costs that do not scale with context.
 const UBATCH_GIB: f64 = 0.19; // prefill ubatch at -ub 1024
 const DRIVER_GIB: f64 = 0.29; // driver + allocator reserve
@@ -138,18 +157,19 @@ pub fn should_auto_vram_ple_tp2_gib(
     ple_file_bytes: u64,
     ctx: u32,
 ) -> bool {
-    if limit_gib < 18.0 || ple_file_bytes == 0 {
+    if limit_gib <= 0.0 || ple_file_bytes == 0 {
         return false;
     }
     const GIB: f64 = 1_073_741_824.0;
     const GIB_U64: u64 = 1u64 << 30;
     let usable_bytes = ((limit_gib - 0.6).max(0.0) * GIB) as u64;
+    let margin = if limit_gib < 20.0 { 1536u64 << 20 } else { 2 * GIB_U64 };
     let req = sharded_trunk_bytes
         .div_ceil(2)
         .saturating_add(replicated_trunk_bytes)
         .saturating_add(ple_file_bytes.div_ceil(2))
         .saturating_add((ctx as u64).saturating_mul(14_336))
-        .saturating_add(2 * GIB_U64);
+        .saturating_add(margin);
     usable_bytes >= req
 }
 
@@ -231,7 +251,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
                 })
                 .unwrap_or(0)
         };
-        let kv_q8 = ctx > 8192;
+        let kv_q8 = (limit_gib < 20.0 && ctx > 2048) || ctx > 8192;
         let kv_bytes_per_head = if kv_q8 { 68.0 * 4.0 } else { cfg.head_dim as f64 * 2.0 };
         let trunk_kv = (cfg.n_qsa_layers() as f64)
             * (ctx as f64)
@@ -250,6 +270,21 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
             * 3.0; // ring slots
         let weights_gib = (sharded_weights as f64 / tp_f + replicated_weights as f64 + ple_vram_bytes as f64) / GIB;
         let kv_gib = (trunk_kv + mtp_kv) * slots as f64 / GIB;
+        #[cfg(target_os = "macos")]
+        let kv_gib = if !is_cuda && slots > 1 {
+            let q8 = match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
+                Some("1" | "true") => true,
+                Some("0" | "false") => false,
+                _ => ctx > 8192,
+            };
+            let head_bytes = if q8 { 68 * 4 } else { u64::from(cfg.head_dim) * 2 };
+            let mtp_eh = format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer());
+            let has_inline_mtp = cfg.nextn_layers > 0 && g.tensors.iter().any(|t| t.name == mtp_eh);
+            let n_qsa_budget = cfg.n_qsa_layers() + u32::from(has_inline_mtp);
+            metal_history_bytes(ctx, slots, n_qsa_budget, cfg.head_count_kv, head_bytes, cfg.idx_head_dim) as f64 / GIB
+        } else {
+            kv_gib
+        };
         let state_gib = gdn_state * slots as f64 / GIB;
         let fixed_gib = DRIVER_GIB;
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;

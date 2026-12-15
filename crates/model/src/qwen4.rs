@@ -234,7 +234,7 @@ impl Qwen4Config {
     }
 
     pub fn ple_conv_hist(&self) -> u32 {
-        (self.ple_conv_kernel - 1) * self.ple_ngram_size
+        self.ple_conv_kernel.saturating_sub(1) * self.ple_ngram_size
     }
 
     /// Compute the `ple_n_heads` row indices in `per_layer_token_embd.weight` for a token

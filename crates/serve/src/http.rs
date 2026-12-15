@@ -41,9 +41,93 @@ fn err_resp(msg: &str, status: StatusCode) -> Response<Body> {
         .unwrap()
 }
 
-/// pre-rendered SSE lines -> streaming response body
+/// Armed cancellation guard for non-streaming HTTP handlers: sets `flag = true` if Hyper drops
+/// the request future early (client TCP disconnect / reset), and disarms on normal completion.
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn sse_send_timeout() -> std::time::Duration {
+    let ms = std::env::var("LUNATIC_SSE_SEND_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(30_000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// Bounded SSE sender (`128`-event backpressure + instant `closed()` wake + zombie-socket timeout).
+#[derive(Clone)]
+pub struct SseSender {
+    tx: mpsc::Sender<String>,
+    outbox: Arc<Mutex<VecDeque<String>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl SseSender {
+    fn queue(&self, frame: String) -> bool {
+        if self.tx.is_closed() || self.cancel.load(Ordering::Acquire) {
+            self.cancel.store(true, Ordering::Release);
+            return false;
+        }
+        self.outbox.lock().unwrap().push_back(frame);
+        true
+    }
+
+    async fn flush(&self) -> bool {
+        let timeout = sse_send_timeout();
+        loop {
+            let next = self.outbox.lock().unwrap().pop_front();
+            let Some(frame) = next else { break };
+            match tokio::time::timeout(timeout, self.tx.send(frame)).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    self.cancel.store(true, Ordering::Release);
+                    self.outbox.lock().unwrap().clear();
+                    return false;
+                }
+            }
+        }
+        if self.tx.is_closed() {
+            self.cancel.store(true, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    async fn send_now(&self, frame: String) -> bool {
+        self.queue(frame) && self.flush().await
+    }
+}
+
+/// pre-rendered SSE lines -> streaming response body (marks `cancel = true` immediately when Hyper drops the stream!)
 struct SseStream {
-    rx: mpsc::UnboundedReceiver<String>,
+    rx: mpsc::Receiver<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for SseStream {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 
 impl futures_core::Stream for SseStream {
@@ -62,12 +146,19 @@ impl futures_core::Stream for SseStream {
     }
 }
 
-fn sse_resp(rx: mpsc::UnboundedReceiver<String>) -> Response<Body> {
-    Response::builder()
+fn sse_channel(cancel: Arc<AtomicBool>) -> (SseSender, Response<Body>) {
+    let (tx, rx) = mpsc::channel::<String>(128);
+    let sender = SseSender {
+        tx,
+        outbox: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
+        cancel: cancel.clone(),
+    };
+    let resp = Response::builder()
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
-        .body(StreamBody::new(SseStream { rx }).boxed())
-        .unwrap()
+        .body(StreamBody::new(SseStream { rx, cancel }).boxed())
+        .unwrap();
+    (sender, resp)
 }
 
 struct SrvCtx {
@@ -128,7 +219,7 @@ pub async fn serve_with_opts(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let ctx = SrvCtx::new(engine, default_effort);
     eprintln!(
-        "lunatic-local serve: http://{addr} (/v1/completions, /v1/chat/completions, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)"
+        "lunatic-local serve: http://{addr} (/v1/completions, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)"
     );
     loop {
         let (stream, _) = listener.accept().await?;
@@ -200,6 +291,7 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
         ))),
         ("POST", "/v1/completions") => completions(ctx, &body).await,
         ("POST", "/v1/chat/completions") => chat_completions(ctx, &body).await,
+        ("POST", "/v1/responses") | ("POST", "/responses") => responses_openai(ctx, &body).await,
         ("POST", "/v1/messages") => messages(ctx, &body).await,
         ("POST", "/v1/messages/count_tokens") => messages_count_tokens(ctx, &body).await,
         ("POST", "/v1/decisions") | ("POST", "/decisions") => decisions_openai(ctx, &body).await,
@@ -577,6 +669,10 @@ impl Qwen4Phase {
             self.in_thinking = true;
             return Qwen4Action::Skip;
         }
+        if first && !self.in_thinking && Some(t) == self.id_think_c {
+            // Strip stray leading `</think>` if an abliterated/fine-tuned model emits one after `<think></think>`.
+            return Qwen4Action::Skip;
+        }
         if self.in_thinking {
             if Some(t) == self.id_think_c {
                 self.in_thinking = false;
@@ -698,11 +794,40 @@ pub fn prepare_prompt(
     images: Vec<Vec<u8>>,
     raw_body: Option<&Value>,
 ) -> Result<PreparedPrompt, (StatusCode, String)> {
-    let eff = req.reasoning_effort.as_deref().or(default_effort);
+    let anth_thinking_ty = raw_body
+        .and_then(|v| v.get("thinking"))
+        .and_then(|t| t.get("type"))
+        .and_then(|s| s.as_str());
+    let anth_budget_eff = if anth_thinking_ty == Some("enabled") {
+        let budget = raw_body
+            .and_then(|v| v.get("thinking")?.get("budget_tokens")?.as_u64())
+            .unwrap_or(8192);
+        Some(if budget <= 2048 {
+            "low"
+        } else if budget <= 16384 {
+            "high"
+        } else {
+            "xhigh"
+        })
+    } else if anth_thinking_ty == Some("disabled") {
+        Some("none")
+    } else {
+        None
+    };
+    let eff = req
+        .reasoning_effort
+        .as_deref()
+        .or(anth_budget_eff)
+        .or(default_effort);
     if is_qwen4 && images.is_empty() {
         let enable_thinking = raw_body
             .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
-            .and_then(|b| b.as_bool());
+            .and_then(|b| b.as_bool())
+            .or_else(|| match anth_thinking_ty {
+                Some("disabled") => Some(false),
+                Some("enabled") => Some(true),
+                _ => None,
+            });
         let rich = if let Some(v) = raw_body {
             crate::qwen4_chat::parse_rich_messages(req.system.as_deref(), &v["messages"])
         } else {
@@ -794,6 +919,7 @@ struct Job {
     max_new: usize,
     prompt_tokens: usize,
     cached_tokens: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
     tok: Arc<tokenizer::Tokenizer>,
     model: String,
     is_qwen4: bool,
@@ -809,10 +935,12 @@ fn enqueue_prepared(
 ) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
     let cached_tokens = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
     let job = Arc::new(Job {
         max_new,
         prompt_tokens: prepared.ids.len(),
         cached_tokens: cached_tokens.clone(),
+        cancel: cancel.clone(),
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
         is_qwen4: ctx.is_qwen4,
@@ -828,6 +956,8 @@ fn enqueue_prepared(
         prediction_tokens: prepared.prediction_tokens,
         shadow_views: prepared.shadow_views,
         cached_out: Some(cached_tokens),
+        cancel,
+        enqueued_at: std::time::Instant::now(),
         max_new,
         sample,
         stops: prepared.stops,
@@ -894,7 +1024,17 @@ fn apply_stop_step(
 pub async fn drive_text_stream(
     tok: &tokenizer::Tokenizer,
     stop_seqs: Vec<String>,
+    rx: mpsc::UnboundedReceiver<u32>,
+    emit: &mut (dyn FnMut(String) -> bool + Send),
+) -> (usize, Option<String>) {
+    drive_text_stream_inner(tok, stop_seqs, rx, None, emit).await
+}
+
+async fn drive_text_stream_inner(
+    tok: &tokenizer::Tokenizer,
+    stop_seqs: Vec<String>,
     mut rx: mpsc::UnboundedReceiver<u32>,
+    sx_opt: Option<&SseSender>,
     emit: &mut (dyn FnMut(String) -> bool + Send),
 ) -> (usize, Option<String>) {
     let mut dec = Utf8Decoder::new();
@@ -903,10 +1043,30 @@ pub async fn drive_text_stream(
     let mut matched = None;
     let mut closed = false;
 
-    while let Some(t) = rx.recv().await {
+    loop {
+        let maybe_t = if let Some(sx) = sx_opt {
+            tokio::select! {
+                biased;
+                _ = sx.tx.closed() => {
+                    sx.cancel.store(true, Ordering::Release);
+                    closed = true;
+                    break;
+                }
+                t = rx.recv() => t,
+            }
+        } else {
+            rx.recv().await
+        };
+        let Some(t) = maybe_t else { break };
         count += 1;
         if let Some(delta) = dec.push_token(tok, t) {
             let (keep_going, hit) = apply_stop_step(&mut matcher, &delta, emit);
+            if let Some(sx) = sx_opt {
+                if !sx.flush().await {
+                    closed = true;
+                    break;
+                }
+            }
             if hit.is_some() {
                 matched = hit;
                 break;
@@ -927,6 +1087,9 @@ pub async fn drive_text_stream(
             if !tail.is_empty() {
                 let _ = emit(tail);
             }
+        }
+        if let Some(sx) = sx_opt {
+            let _ = sx.flush().await;
         }
     }
     (count, matched)
@@ -950,7 +1113,31 @@ pub async fn drive_openai_chat_stream(
     qwen4_thinking_open: bool,
     max_new: usize,
     stop_seqs: Vec<String>,
+    rx: mpsc::UnboundedReceiver<u32>,
+    emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
+) -> (usize, &'static str) {
+    drive_openai_chat_stream_inner(
+        tok,
+        is_qwen4,
+        qwen4_thinking_open,
+        max_new,
+        stop_seqs,
+        rx,
+        None,
+        emit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_openai_chat_stream_inner(
+    tok: &tokenizer::Tokenizer,
+    is_qwen4: bool,
+    qwen4_thinking_open: bool,
+    max_new: usize,
+    stop_seqs: Vec<String>,
     mut rx: mpsc::UnboundedReceiver<u32>,
+    sx_opt: Option<&SseSender>,
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
 ) -> (usize, &'static str) {
     let mut phase = is_qwen4.then(|| Qwen4Phase::new(tok, qwen4_thinking_open));
@@ -964,7 +1151,21 @@ pub async fn drive_openai_chat_stream(
     let mut matched = false;
     let mut closed = false;
 
-    while let Some(t) = rx.recv().await {
+    loop {
+        let maybe_t = if let Some(sx) = sx_opt {
+            tokio::select! {
+                biased;
+                _ = sx.tx.closed() => {
+                    sx.cancel.store(true, Ordering::Release);
+                    closed = true;
+                    break;
+                }
+                t = rx.recv() => t,
+            }
+        } else {
+            rx.recv().await
+        };
+        let Some(t) = maybe_t else { break };
         count += 1;
         if let Some(p) = phase.as_mut() {
             match p.step(t) {
@@ -975,6 +1176,12 @@ pub async fn drive_openai_chat_stream(
                             closed = true;
                             break;
                         }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -983,6 +1190,12 @@ pub async fn drive_openai_chat_stream(
                         if !emit(OpenAiDelta::Reasoning(d)) {
                             closed = true;
                             break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
                         }
                     }
                     continue;
@@ -993,6 +1206,12 @@ pub async fn drive_openai_chat_stream(
                         let (keep_going, hit) = apply_stop_step(&mut matcher, &rem, &mut |s| {
                             emit(OpenAiDelta::Content(s))
                         });
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
                         if hit.is_some() {
                             matched = true;
                             break;
@@ -1003,9 +1222,17 @@ pub async fn drive_openai_chat_stream(
                         }
                     }
                     let tail = matcher.finish();
-                    if !tail.is_empty() && !emit(OpenAiDelta::Content(tail)) {
-                        closed = true;
-                        break;
+                    if !tail.is_empty() {
+                        if !emit(OpenAiDelta::Content(tail)) {
+                            closed = true;
+                            break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
                     }
                     tc_buf.clear();
                     tc_dec = Utf8Decoder::new();
@@ -1033,6 +1260,12 @@ pub async fn drive_openai_chat_stream(
                             closed = true;
                             break;
                         }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
                     } else if !tc_buf.is_empty() {
                         let fallback = format!(
                             "{}{}{}",
@@ -1045,6 +1278,12 @@ pub async fn drive_openai_chat_stream(
                             closed = true;
                             break;
                         }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1054,6 +1293,12 @@ pub async fn drive_openai_chat_stream(
         if let Some(delta) = c_dec.push_token(tok, t) {
             let (keep_going, hit) =
                 apply_stop_step(&mut matcher, &delta, &mut |s| emit(OpenAiDelta::Content(s)));
+            if let Some(sx) = sx_opt {
+                if !sx.flush().await {
+                    closed = true;
+                    break;
+                }
+            }
             if hit.is_some() {
                 matched = true;
                 break;
@@ -1093,6 +1338,9 @@ pub async fn drive_openai_chat_stream(
                     let _ = emit(OpenAiDelta::Content(tail));
                 }
             }
+        }
+        if let Some(sx) = sx_opt {
+            let _ = sx.flush().await;
         }
     }
     let finish = if matched {
@@ -1152,7 +1400,7 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
     let model = job.model.clone();
 
     if stream {
-        let (sx, event_rx) = mpsc::unbounded_channel::<String>();
+        let (sx, resp) = sse_channel(job.cancel.clone());
         let j = job.clone();
         let id2 = id.clone();
         let model2 = model.clone();
@@ -1161,32 +1409,38 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
                 json!({"id": id2, "object": "text_completion", "created": unix_now(), "model": model2,
                        "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": finish}]})
             };
-            if echo && !echo_text.is_empty() && sx.send(format!("data: {}\n\n", chunk(&echo_text, None))).is_err() {
+            if echo && !echo_text.is_empty() && !sx.send_now(format!("data: {}\n\n", chunk(&echo_text, None))).await {
                 return;
             }
-            let (n, matched) = drive_text_stream(&j.tok, stop_seqs, rx, &mut |d| {
-                sx.send(format!("data: {}\n\n", chunk(&d, None))).is_ok()
+            let sx_emit = sx.clone();
+            let (n, matched) = drive_text_stream_inner(&j.tok, stop_seqs, rx, Some(&sx), &mut |d| {
+                sx_emit.queue(format!("data: {}\n\n", chunk(&d, None)))
             })
             .await;
+            if sx.tx.is_closed() {
+                return;
+            }
             let finish = if matched.is_some() { "stop" } else if n >= j.max_new { "length" } else { "stop" };
-            let _ = sx.send(format!("data: {}\n\n", chunk("", Some(finish))));
+            let _ = sx.send_now(format!("data: {}\n\n", chunk("", Some(finish)))).await;
             if include_usage {
                 let usage = json!({"id": id2, "object": "text_completion", "created": unix_now(),
                                    "model": model2, "choices": [],
                                    "usage": {"prompt_tokens": j.prompt_tokens, "completion_tokens": n,
                                              "total_tokens": j.prompt_tokens + n}});
-                let _ = sx.send(format!("data: {usage}\n\n"));
+                let _ = sx.send_now(format!("data: {usage}\n\n")).await;
             }
-            let _ = sx.send("data: [DONE]\n\n".to_string());
+            let _ = sx.send_now("data: [DONE]\n\n".to_string()).await;
         });
-        Ok(sse_resp(event_rx))
+        Ok(resp)
     } else {
+        let mut guard = CancelOnDrop::new(job.cancel.clone());
         let mut text = if echo { echo_text } else { String::new() };
         let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
             text.push_str(&d);
             true
         })
         .await;
+        guard.disarm();
         let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
         Ok(full_json(json!({
             "id": id,
@@ -1224,11 +1478,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
     let req = GenReq {
         messages: msgs,
         system: None, // openai carries system inside messages
-        max_new: v.get("max_tokens")
-            .or_else(|| v.get("max_completion_tokens"))
-            .and_then(|m| m.as_u64())
-            .map(|m| m as usize)
-            .unwrap_or(512),
+        max_new: crate::responses::resolve_max_new(&v, ctx.max_model_len as usize),
         sample: sample_of(&v),
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
         reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
@@ -1259,15 +1509,16 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
     if stream {
-        let (sx, event_rx) = mpsc::unbounded_channel::<String>();
+        let (sx, resp) = sse_channel(job.cancel.clone());
         let j = job.clone();
         let id2 = id.clone();
         let model2 = model.to_string();
         tokio::spawn(async move {
             sse_openai(j, rx, stop_seqs, &sx, &id2, &model2, include_usage).await;
         });
-        Ok(sse_resp(event_rx))
+        Ok(resp)
     } else if job.is_qwen4 {
+        let mut guard = CancelOnDrop::new(job.cancel.clone());
         let mut phase = Qwen4Phase::new(&job.tok, job.qwen4_thinking_open);
         let mut c_dec = Utf8Decoder::new();
         let mut matcher = StopMatcher::new(stop_seqs.clone());
@@ -1284,6 +1535,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
                 }
             }
         }
+        guard.disarm();
         let mut parsed =
             crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
         if !stop_seqs.is_empty() {
@@ -1336,12 +1588,14 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
                       "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     } else {
+        let mut guard = CancelOnDrop::new(job.cancel.clone());
         let mut text = String::new();
         let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
             text.push_str(&d);
             true
         })
         .await;
+        guard.disarm();
         let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
         let cached = job.cached_tokens.load(Ordering::Acquire);
         Ok(full_json(json!({
@@ -1358,12 +1612,13 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
     }
 }
 
-/// openai SSE: role chunk, reasoning/content deltas, finish chunk, optional usage chunk, [DONE]
+/// openai SSE: role chunk, reasoning/content/tool_calls deltas (qwen4 thinking
+/// stays out of `content`), finish chunk, optional usage chunk, [DONE]
 async fn sse_openai(
     job: Arc<Job>,
     rx: mpsc::UnboundedReceiver<u32>,
     stop_seqs: Vec<String>,
-    sx: &mpsc::UnboundedSender<String>,
+    sx: &SseSender,
     id: &str,
     model: &str,
     include_usage: bool,
@@ -1373,14 +1628,18 @@ async fn sse_openai(
                "model": model,
                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
     };
-    let _ = sx.send(format!("data: {}\n\n", chunk(json!({"role": "assistant"}), None)));
-    let (n, finish) = drive_openai_chat_stream(
+    if !sx.send_now(format!("data: {}\n\n", chunk(json!({"role": "assistant"}), None))).await {
+        return;
+    }
+    let sx_emit = sx.clone();
+    let (n, finish) = drive_openai_chat_stream_inner(
         &job.tok,
         job.is_qwen4,
         job.qwen4_thinking_open,
         job.max_new,
         stop_seqs,
         rx,
+        Some(sx),
         &mut |d| {
             let delta = match d {
                 OpenAiDelta::Reasoning(s) => json!({"reasoning_content": s}),
@@ -1397,11 +1656,14 @@ async fn sse_openai(
                     }]
                 }),
             };
-            sx.send(format!("data: {}\n\n", chunk(delta, None))).is_ok()
+            sx_emit.queue(format!("data: {}\n\n", chunk(delta, None)))
         },
     )
     .await;
-    let _ = sx.send(format!("data: {}\n\n", chunk(json!({}), Some(finish))));
+    if sx.tx.is_closed() {
+        return;
+    }
+    let _ = sx.send_now(format!("data: {}\n\n", chunk(json!({}), Some(finish)))).await;
     if include_usage {
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let usage = json!({"id": id, "object": "chat.completion.chunk", "created": unix_now(),
@@ -1409,9 +1671,331 @@ async fn sse_openai(
                            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
                                      "total_tokens": job.prompt_tokens + n,
                                      "prompt_tokens_details": {"cached_tokens": cached}}});
-        let _ = sx.send(format!("data: {usage}\n\n"));
+        let _ = sx.send_now(format!("data: {usage}\n\n")).await;
     }
-    let _ = sx.send("data: [DONE]\n\n".to_string());
+    let _ = sx.send_now("data: [DONE]\n\n".to_string()).await;
+}
+
+// ---- OpenAI Responses API (/v1/responses) ----
+
+fn response_base(id: &str, model: &str, status: &str, output: Value) -> Value {
+    json!({
+        "id": id,
+        "object": "response",
+        "created_at": unix_now(),
+        "model": model,
+        "status": status,
+        "output": output,
+    })
+}
+
+fn stamp_output_ids(output: &mut [Value]) {
+    for item in output {
+        let prefix = match item.get("type").and_then(|t| t.as_str()) {
+            Some("reasoning") => "rs",
+            Some("message") => "msg",
+            Some("function_call") => "fc",
+            _ => "item",
+        };
+        item["id"] = json!(format!("{}_{}", prefix, rand_id()));
+    }
+}
+
+async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
+    };
+    if let Some(pid) = v.get("previous_response_id").and_then(|x| x.as_str()) {
+        if !pid.is_empty() {
+            return Ok(err_resp(
+                "previous_response_id is not supported: this server is stateless (store=false); resend the full input array",
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+    }
+    let (messages_val, tools_val) = match crate::responses::responses_input_to_chat(&v) {
+        Ok(x) => x,
+        Err(m) => return Ok(err_resp(&m, StatusCode::BAD_REQUEST)),
+    };
+    let (msgs, images) = match parse_messages_mm(&messages_val) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    if !images.is_empty() && !ctx.supports_vision {
+        return Ok(err_resp(
+            "image inputs require a vision-capable model (no mmproj vision encoder loaded)",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
+    let effort = v
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(|e| e.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()));
+    let max_new = crate::responses::resolve_max_new(&v, ctx.max_model_len as usize);
+    let stream = v.get("stream").and_then(|b| b.as_bool()).unwrap_or(false);
+    let synthetic = json!({
+        "messages": messages_val,
+        "tools": tools_val,
+        "reasoning_effort": effort,
+    });
+    let req = GenReq {
+        messages: msgs,
+        system: None, // instructions ride inside messages
+        max_new,
+        sample: sample_of(&v),
+        stream,
+        reasoning_effort: effort,
+    };
+    let prepared = match prepare_prompt(
+        &ctx.tok,
+        ctx.dialect,
+        ctx.is_qwen4,
+        &ctx.extra_stops,
+        ctx.default_effort.as_deref(),
+        &req,
+        images,
+        Some(&synthetic),
+    ) {
+        Ok(p) => p,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let id = format!("resp_{}", rand_id());
+    let model = job.model.clone();
+    if stream {
+        let (sx, resp) = sse_channel(job.cancel.clone());
+        let j = job.clone();
+        let id2 = id.clone();
+        let model2 = model.to_string();
+        tokio::spawn(async move {
+            sse_responses(j, rx, &sx, &id2, &model2).await;
+        });
+        Ok(resp)
+    } else {
+        let mut guard = CancelOnDrop::new(job.cancel.clone());
+        let mut ids: Vec<u32> = Vec::new();
+        while let Some(t) = rx.recv().await {
+            ids.push(t);
+        }
+        guard.disarm();
+        let finish = if ids.len() >= job.max_new { "length" } else { "stop" };
+        let (reasoning, content, tool_calls) = if job.is_qwen4 {
+            let parsed = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+            let calls: Vec<(usize, String, Value)> = parsed
+                .tool_calls
+                .into_iter()
+                .enumerate()
+                .map(|(i, (n, a))| (i, n, Value::Object(a)))
+                .collect();
+            (parsed.reasoning_content, parsed.content, calls)
+        } else {
+            (None, Some(job.tok.decode(&ids).unwrap_or_default()), Vec::new())
+        };
+        let mut output = crate::responses::build_output_items(reasoning.as_deref(), content.as_deref(), &tool_calls);
+        stamp_output_ids(&mut output);
+        let incomplete = finish == "length";
+        let cached = job.cached_tokens.load(Ordering::Acquire);
+        let n = ids.len();
+        Ok(full_json(json!({
+            "id": id,
+            "object": "response",
+            "created_at": unix_now(),
+            "model": model,
+            "status": if incomplete { "incomplete" } else { "completed" },
+            "output": output,
+            "usage": {
+                "input_tokens": job.prompt_tokens,
+                "input_tokens_details": {"cached_tokens": cached},
+                "output_tokens": n,
+                "total_tokens": job.prompt_tokens + n,
+                "output_tokens_details": {},
+            },
+            "incomplete_details": if incomplete { json!({"reason": "max_output_tokens"}) } else { Value::Null },
+            "error": Value::Null,
+        })))
+    }
+}
+
+/// Responses SSE: response.created, per-item added/delta/done events,
+/// then response.completed (or response.incomplete) carrying the full
+/// response object with usage.
+fn resp_send(sx: &SseSender, ty: &str, mut payload: Value) -> bool {
+    payload["type"] = json!(ty);
+    sx.queue(format!("event: {ty}\ndata: {payload}\n\n"))
+}
+
+fn resp_close_item(
+    sx: &SseSender,
+    out_idx: &mut usize,
+    open_item: &mut Option<Value>,
+    reasoning_text: &mut String,
+    content_text: &mut String,
+    done_items: &mut Vec<Value>,
+) {
+    let Some(mut item) = open_item.take() else { return };
+    let ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let item_id = item.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+    let oi = *out_idx;
+    match ty.as_str() {
+        "reasoning" => {
+            let text = std::mem::take(reasoning_text);
+            let _ = resp_send(
+                sx,
+                "response.reasoning_text.done",
+                json!({"item_id": item_id, "output_index": oi, "text": text}),
+            );
+            item["content"] = json!([{"type": "reasoning_text", "text": text}]);
+        }
+        "message" => {
+            let text = std::mem::take(content_text);
+            let _ = resp_send(
+                sx,
+                "response.output_text.done",
+                json!({"item_id": item_id, "output_index": oi, "content_index": 0, "text": text}),
+            );
+            let _ = resp_send(
+                sx,
+                "response.content_part.done",
+                json!({"item_id": item_id, "output_index": oi, "content_index": 0,
+                        "part": {"type": "output_text", "text": text, "annotations": []}}),
+            );
+            item["content"] = json!([{"type": "output_text", "text": text, "annotations": []}]);
+            item["status"] = json!("completed");
+        }
+        _ => {}
+    }
+    let _ = resp_send(sx, "response.output_item.done", json!({"output_index": oi, "item": item}));
+    done_items.push(item);
+    *out_idx += 1;
+}
+
+async fn sse_responses(
+    job: Arc<Job>,
+    rx: mpsc::UnboundedReceiver<u32>,
+    sx: &SseSender,
+    id: &str,
+    model: &str,
+) {
+    if !(resp_send(
+        sx,
+        "response.created",
+        json!({"response": response_base(id, model, "in_progress", json!([]))}),
+    ) && sx.flush().await)
+    {
+        return;
+    }
+
+    let mut reasoning_text = String::new();
+    let mut content_text = String::new();
+    let mut out_idx = 0usize;
+    let mut open_item: Option<Value> = None;
+    let mut done_items: Vec<Value> = Vec::new();
+    let sx_emit = sx.clone();
+
+    let (n, finish) = drive_openai_chat_stream_inner(
+        &job.tok,
+        job.is_qwen4,
+        job.qwen4_thinking_open,
+        job.max_new,
+        Vec::new(),
+        rx,
+        Some(sx),
+        &mut |d| match d {
+            OpenAiDelta::Reasoning(t) => {
+                if open_item.as_ref().and_then(|i| i.get("type")).and_then(|x| x.as_str()) != Some("reasoning") {
+                    resp_close_item(&sx_emit, &mut out_idx, &mut open_item, &mut reasoning_text, &mut content_text, &mut done_items);
+                    let item_id = format!("rs_{}", rand_id());
+                    let _ = resp_send(&sx_emit, "response.output_item.added", json!({
+                        "output_index": out_idx,
+                        "item": {"type": "reasoning", "id": item_id, "summary": []},
+                    }));
+                    open_item = Some(json!({"type": "reasoning", "id": item_id, "summary": []}));
+                }
+                reasoning_text.push_str(&t);
+                resp_send(
+                    &sx_emit,
+                    "response.reasoning_text.delta",
+                    json!({"item_id": open_item.as_ref().unwrap().get("id"), "output_index": out_idx, "delta": t}),
+                )
+            }
+            OpenAiDelta::Content(t) => {
+                if open_item.as_ref().and_then(|i| i.get("type")).and_then(|x| x.as_str()) != Some("message") {
+                    resp_close_item(&sx_emit, &mut out_idx, &mut open_item, &mut reasoning_text, &mut content_text, &mut done_items);
+                    let item_id = format!("msg_{}", rand_id());
+                    let _ = resp_send(&sx_emit, "response.output_item.added", json!({
+                        "output_index": out_idx,
+                        "item": {"type": "message", "id": item_id, "role": "assistant", "status": "in_progress", "content": []},
+                    }));
+                    let _ = resp_send(&sx_emit, "response.content_part.added", json!({
+                        "item_id": item_id, "output_index": out_idx, "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    }));
+                    open_item = Some(json!({"type": "message", "id": item_id, "role": "assistant", "status": "in_progress", "content": []}));
+                }
+                content_text.push_str(&t);
+                resp_send(
+                    &sx_emit,
+                    "response.output_text.delta",
+                    json!({"item_id": open_item.as_ref().unwrap().get("id"), "output_index": out_idx, "content_index": 0, "delta": t}),
+                )
+            }
+            OpenAiDelta::ToolCall { index: _, name, arguments } => {
+                resp_close_item(&sx_emit, &mut out_idx, &mut open_item, &mut reasoning_text, &mut content_text, &mut done_items);
+                let item_id = format!("fc_{}", rand_id());
+                let call_id = format!("call_{}_{}", rand_id(), done_items.len());
+                let _ = resp_send(&sx_emit, "response.output_item.added", json!({
+                    "output_index": out_idx,
+                    "item": {"type": "function_call", "id": item_id, "call_id": call_id, "name": "", "arguments": ""},
+                }));
+                let _ = resp_send(&sx_emit, "response.function_call_arguments.delta", json!({
+                    "item_id": item_id, "output_index": out_idx, "delta": arguments,
+                }));
+                let _ = resp_send(&sx_emit, "response.function_call_arguments.done", json!({
+                    "item_id": item_id, "output_index": out_idx, "arguments": arguments,
+                }));
+                let ok = resp_send(&sx_emit, "response.output_item.done", json!({
+                    "output_index": out_idx,
+                    "item": {"type": "function_call", "id": item_id, "call_id": call_id, "name": name, "arguments": arguments, "status": "completed"},
+                }));
+                done_items.push(json!({"type": "function_call", "id": item_id, "call_id": call_id, "name": name, "arguments": arguments, "status": "completed"}));
+                out_idx += 1;
+                ok
+            }
+        },
+    )
+    .await;
+    if sx.tx.is_closed() {
+        return;
+    }
+    resp_close_item(sx, &mut out_idx, &mut open_item, &mut reasoning_text, &mut content_text, &mut done_items);
+
+    let output = Value::Array(std::mem::take(&mut done_items));
+    let cached = job.cached_tokens.load(Ordering::Acquire);
+    let incomplete = finish == "length";
+    let mut resp = json!({
+        "id": id,
+        "object": "response",
+        "created_at": unix_now(),
+        "model": model,
+        "status": if incomplete { "incomplete" } else { "completed" },
+        "output": output,
+        "usage": {
+            "input_tokens": job.prompt_tokens,
+            "input_tokens_details": {"cached_tokens": cached},
+            "output_tokens": n,
+            "total_tokens": job.prompt_tokens + n,
+            "output_tokens_details": {},
+        },
+    });
+    if incomplete {
+        resp["incomplete_details"] = json!({"reason": "max_output_tokens"});
+    }
+    let terminal = if incomplete { "response.incomplete" } else { "response.completed" };
+    let _ = resp_send(sx, terminal, json!({"response": resp}));
+    let _ = sx.flush().await;
 }
 
 // ---- Anthropic /v1/messages & /v1/messages/count_tokens ----
@@ -1514,25 +2098,99 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let (job, rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
     if stream {
-        let (sx, event_rx) = mpsc::unbounded_channel::<String>();
+        let (sx, resp) = sse_channel(job.cancel.clone());
         let j = job.clone();
         let id2 = id.clone();
         let model2 = model.to_string();
         tokio::spawn(async move {
             sse_anthropic(j, rx, stop_seqs, &sx, &id2, &model2).await;
         });
-        Ok(sse_resp(event_rx))
+        Ok(resp)
+    } else if job.is_qwen4 {
+        let mut guard = CancelOnDrop::new(job.cancel.clone());
+        let mut phase = Qwen4Phase::new(&job.tok, job.qwen4_thinking_open);
+        let mut c_dec = Utf8Decoder::new();
+        let mut matcher = StopMatcher::new(stop_seqs.clone());
+        let mut ids: Vec<u32> = Vec::new();
+        let mut matched_seq: Option<String> = None;
+        while let Some(t) = rx.recv().await {
+            ids.push(t);
+            if matches!(phase.step(t), Qwen4Action::Content) && !matcher.is_empty() {
+                if let Some(d) = c_dec.push_token(&job.tok, t) {
+                    if let StopStep::Matched { stop, .. } = matcher.push(&d) {
+                        matched_seq = Some(stop);
+                        break;
+                    }
+                }
+            }
+        }
+        guard.disarm();
+        let mut parsed =
+            crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+        if !stop_seqs.is_empty() {
+            if let Some(c) = parsed.content.take() {
+                if let Some((pos, stop)) = find_earliest_stop(&c, &stop_seqs) {
+                    matched_seq = Some(stop.to_string());
+                    parsed.content = Some(c[..pos].to_string());
+                } else {
+                    parsed.content = Some(c);
+                }
+            }
+        }
+        let mut blocks: Vec<Value> = Vec::new();
+        if let Some(rc) = parsed.reasoning_content {
+            if !rc.is_empty() {
+                blocks.push(json!({"type": "thinking", "thinking": rc, "signature": ""}));
+            }
+        }
+        if let Some(txt) = parsed.content {
+            if !txt.is_empty() || (blocks.is_empty() && parsed.tool_calls.is_empty()) {
+                blocks.push(json!({"type": "text", "text": txt}));
+            }
+        } else if blocks.is_empty() && parsed.tool_calls.is_empty() {
+            blocks.push(json!({"type": "text", "text": ""}));
+        }
+        let has_tools = !parsed.tool_calls.is_empty();
+        for (idx, (name, args)) in parsed.tool_calls.into_iter().enumerate() {
+            blocks.push(json!({
+                "type": "tool_use",
+                "id": format!("toolu_{}_{}", rand_id(), idx),
+                "name": name,
+                "input": Value::Object(args),
+            }));
+        }
+        let (stop_reason, stop_seq_val) = if let Some(s) = matched_seq {
+            ("stop_sequence", Value::String(s))
+        } else if has_tools {
+            ("tool_use", Value::Null)
+        } else if ids.len() >= job.max_new {
+            ("max_tokens", Value::Null)
+        } else {
+            ("end_turn", Value::Null)
+        };
+        Ok(full_json(json!({
+            "id": id,
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": blocks,
+            "stop_reason": stop_reason,
+            "stop_sequence": stop_seq_val,
+            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": ids.len()}
+        })))
     } else {
+        let mut guard = CancelOnDrop::new(job.cancel.clone());
         let mut text = String::new();
         let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
             text.push_str(&d);
             true
         })
         .await;
+        guard.disarm();
         let (stop_reason, stop_seq_val) = match matched {
             Some(s) => ("stop_sequence", Value::String(s)),
             None if n >= job.max_new => ("max_tokens", Value::Null),
@@ -1551,52 +2209,190 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
     }
 }
 
-/// anthropic SSE: message_start, content_block, deltas, stop, message_delta
+/// anthropic SSE: message_start, content_block (thinking / text / tool_use), deltas, stop, message_delta
 async fn sse_anthropic(
     job: Arc<Job>,
     rx: mpsc::UnboundedReceiver<u32>,
     stop_seqs: Vec<String>,
-    sx: &mpsc::UnboundedSender<String>,
+    sx: &SseSender,
     id: &str,
     model: &str,
 ) {
-    let send = |event: &str, data: Value| {
-        sx.send(format!("event: {event}\ndata: {data}\n\n", data = data))
-    };
-    let _ = send(
-        "message_start",
-        json!({"type": "message_start", "message": {
-            "id": id, "type": "message", "role": "assistant", "model": model,
-            "content": [], "stop_reason": null, "stop_sequence": null,
-            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": 0}}}),
-    );
-    let _ = send(
-        "content_block_start",
-        json!({"type": "content_block_start", "index": 0,
-               "content_block": {"type": "text", "text": ""}}),
-    );
-    let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
-        sx.send(format!(
-            "event: content_block_delta\ndata: {}\n\n",
-            json!({"type": "content_block_delta", "index": 0,
-                   "delta": {"type": "text_delta", "text": d}})
+    let fmt_ev = |event: &str, data: Value| format!("event: {event}\ndata: {data}\n\n");
+    if !sx
+        .send_now(fmt_ev(
+            "message_start",
+            json!({"type": "message_start", "message": {
+                "id": id, "type": "message", "role": "assistant", "model": model,
+                "content": [], "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": job.prompt_tokens, "output_tokens": 0}}}),
         ))
-        .is_ok()
+        .await
+    {
+        return;
+    }
+
+    if job.is_qwen4 {
+        // Track current open Anthropic block: 0 = none, 1 = thinking, 2 = text
+        let mut cur_kind: u8 = 0;
+        let mut next_idx: usize = 0;
+        let sx_emit = sx.clone();
+        let (n, finish) = drive_openai_chat_stream_inner(
+            &job.tok,
+            true,
+            job.qwen4_thinking_open,
+            job.max_new,
+            stop_seqs.clone(),
+            rx,
+            Some(sx),
+            &mut |d| match d {
+                OpenAiDelta::Reasoning(s) => {
+                    if s.is_empty() {
+                        return true;
+                    }
+                    if cur_kind != 1 {
+                        if cur_kind != 0 {
+                            let _ = sx_emit.queue(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": next_idx - 1})));
+                        }
+                        let idx = next_idx;
+                        next_idx += 1;
+                        cur_kind = 1;
+                        let _ = sx_emit.queue(fmt_ev(
+                            "content_block_start",
+                            json!({"type": "content_block_start", "index": idx,
+                                   "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+                        ));
+                    }
+                    sx_emit.queue(fmt_ev(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": next_idx - 1,
+                               "delta": {"type": "thinking_delta", "thinking": s}}),
+                    ))
+                }
+                OpenAiDelta::Content(s) => {
+                    if s.is_empty() {
+                        return true;
+                    }
+                    if cur_kind != 2 {
+                        if cur_kind != 0 {
+                            let _ = sx_emit.queue(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": next_idx - 1})));
+                        }
+                        let idx = next_idx;
+                        next_idx += 1;
+                        cur_kind = 2;
+                        let _ = sx_emit.queue(fmt_ev(
+                            "content_block_start",
+                            json!({"type": "content_block_start", "index": idx,
+                                   "content_block": {"type": "text", "text": ""}}),
+                        ));
+                    }
+                    sx_emit.queue(fmt_ev(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": next_idx - 1,
+                               "delta": {"type": "text_delta", "text": s}}),
+                    ))
+                }
+                OpenAiDelta::ToolCall { index, name, arguments } => {
+                    if cur_kind != 0 {
+                        let _ = sx_emit.queue(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": next_idx - 1})));
+                        cur_kind = 0;
+                    }
+                    let idx = next_idx;
+                    next_idx += 1;
+                    let tool_id = format!("toolu_{}_{}", rand_id(), index);
+                    let _ = sx_emit.queue(fmt_ev(
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": idx,
+                               "content_block": {"type": "tool_use", "id": tool_id, "name": name, "input": {}}}),
+                    ));
+                    let _ = sx_emit.queue(fmt_ev(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": idx,
+                               "delta": {"type": "input_json_delta", "partial_json": arguments}}),
+                    ));
+                    sx_emit.queue(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": idx})))
+                }
+            },
+        )
+        .await;
+        if sx.tx.is_closed() {
+            return;
+        }
+        if cur_kind != 0 {
+            let _ = sx.send_now(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": next_idx - 1}))).await;
+        } else if next_idx == 0 {
+            let _ = sx.send_now(fmt_ev(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 0,
+                       "content_block": {"type": "text", "text": ""}}),
+            )).await;
+            let _ = sx.send_now(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": 0}))).await;
+        }
+        let matched_seq = if finish == "stop" && stop_seqs.len() == 1 && n < job.max_new {
+            Some(stop_seqs[0].clone())
+        } else {
+            None
+        };
+        let (stop_reason, stop_seq_val) = if finish == "tool_calls" {
+            ("tool_use", Value::Null)
+        } else if let Some(s) = matched_seq {
+            ("stop_sequence", Value::String(s))
+        } else if finish == "length" {
+            ("max_tokens", Value::Null)
+        } else {
+            ("end_turn", Value::Null)
+        };
+        let _ = sx
+            .send_now(fmt_ev(
+                "message_delta",
+                json!({"type": "message_delta",
+                       "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_val},
+                       "usage": {"output_tokens": n}}),
+            ))
+            .await;
+        let _ = sx.send_now(fmt_ev("message_stop", json!({"type": "message_stop"}))).await;
+        return;
+    }
+
+    if !sx
+        .send_now(fmt_ev(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+        ))
+        .await
+    {
+        return;
+    }
+    let sx_emit = sx.clone();
+    let (n, matched) = drive_text_stream_inner(&job.tok, stop_seqs, rx, Some(sx), &mut |d| {
+        sx_emit.queue(fmt_ev(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": d}}),
+        ))
     })
     .await;
-    let _ = send("content_block_stop", json!({"type": "content_block_stop", "index": 0}));
+    if sx.tx.is_closed() {
+        return;
+    }
+    let _ = sx
+        .send_now(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": 0})))
+        .await;
     let (stop_reason, stop_seq_val) = match matched {
         Some(s) => ("stop_sequence", Value::String(s)),
         None if n >= job.max_new => ("max_tokens", Value::Null),
         None => ("end_turn", Value::Null),
     };
-    let _ = send(
-        "message_delta",
-        json!({"type": "message_delta",
-               "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_val},
-               "usage": {"output_tokens": n}}),
-    );
-    let _ = send("message_stop", json!({"type": "message_stop"}));
+    let _ = sx
+        .send_now(fmt_ev(
+            "message_delta",
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_val},
+                   "usage": {"output_tokens": n}}),
+        ))
+        .await;
+    let _ = sx.send_now(fmt_ev("message_stop", json!({"type": "message_stop"}))).await;
 }
 
 // ---- Decision endpoints: OpenAI `/v1/decisions` & TypeSafe Jev `/v1/systemone` ----

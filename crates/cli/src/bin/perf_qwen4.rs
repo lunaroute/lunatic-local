@@ -11,6 +11,7 @@ fn run_cuda(
     model_path: &Path,
     ple_path: Option<&Path>,
     ple_pref: cuda::PleModePref,
+    pp_size: usize,
     tp_size: usize,
     devices_spec: Option<&str>,
     ctx: usize,
@@ -40,7 +41,7 @@ fn run_cuda(
     let tok = tokenizer::Tokenizer::from_gguf(&g)?;
 
     let t_load = Instant::now();
-    let mut eng = cuda::CudaEngine::open_qwen4_from_loaded(
+    let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded(
         &g,
         &sc,
         ctx,
@@ -48,6 +49,7 @@ fn run_cuda(
         n_draft,
         ple_path,
         ple_pref,
+        pp_size,
         tp_size,
         devices_spec,
     )?;
@@ -311,12 +313,17 @@ fn main() -> Result<()> {
     let do_parity = has("--parity");
     let ppl_file = flag_str("--ppl");
     let tp_size = flag_u64("--tp", 1).max(1) as usize;
+    let pp_size = flag_u64(
+        "--pp-stages",
+        std::env::var("LUNATIC_PP").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1),
+    )
+    .max(1) as usize;
     let devices_spec = flag_str("--devices");
 
     let use_cuda = {
         #[cfg(feature = "cuda")]
         {
-            !cfg!(feature = "vulkan") || tp_size > 1 || cuda::runtime::has_cuda_gpu()
+            !cfg!(feature = "vulkan") || tp_size > 1 || pp_size > 1 || cuda::runtime::has_cuda_gpu()
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -334,16 +341,15 @@ fn main() -> Result<()> {
             } else {
                 cuda::PleModePref::from_env()
             };
-            let def_chunk = cuda::runtime::default_prefill_chunk(
-                tp_size,
-                cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec.as_deref()),
-            ) as u64;
+            let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec.as_deref());
+            let def_chunk = cuda::qwen4::default_qwen4_prefill_chunk(pp_size * tp_size, vram0, ctx as usize) as u64;
             let chunk = flag_u64("--chunk", def_chunk) as usize;
             let max_ppl = flag_u64("--max-tokens", 512) as usize;
             return run_cuda(
                 &model_path,
                 ple_path.as_deref(),
                 ple_pref,
+                pp_size,
                 tp_size,
                 devices_spec.as_deref(),
                 ctx as usize,
@@ -361,7 +367,7 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "vulkan")]
     {
-        let _ = (tp_size, devices_spec);
+        let _ = (pp_size, tp_size, devices_spec);
         let t0 = Instant::now();
         let g = gguf::Gguf::open(&model_path)?;
         let sc_path = model_path.with_extension("qsc");
@@ -579,7 +585,7 @@ fn main() -> Result<()> {
 
     #[cfg(not(feature = "vulkan"))]
     {
-        let _ = (prof_pos, do_profile, do_profile_pp, model_path, ple_path, draft_path, ctx, n_draft, n_gen, pp_len, long_test, do_parity, ppl_file, tp_size, devices_spec);
+        let _ = (prof_pos, do_profile, do_profile_pp, model_path, ple_path, draft_path, ctx, n_draft, n_gen, pp_len, long_test, do_parity, ppl_file, pp_size, tp_size, devices_spec);
         anyhow::bail!("perf_qwen4 requires `--features cuda` or `--features vulkan`")
     }
 }

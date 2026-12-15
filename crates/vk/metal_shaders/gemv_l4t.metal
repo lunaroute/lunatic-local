@@ -89,10 +89,10 @@ kernel void main0(
             }
         }
         uint sc_per_m = tile_blks * 8u;
-        if (tid < M * sc_per_m) {
-            uint m_s = (M == 1u) ? 0u : (tid / sc_per_m);
-            uint s_i = (M == 1u) ? tid : (tid - m_s * sc_per_m);
-            sh_sa[tid] = asc[m_s * ABs + k_tile * 8u + s_i];
+        for (uint s_idx = tid; s_idx < M * sc_per_m; s_idx += tgsz.x) {
+            uint m_s = (M == 1u) ? 0u : (s_idx / sc_per_m);
+            uint s_i = (M == 1u) ? s_idx : (s_idx - m_s * sc_per_m);
+            sh_sa[s_idx] = asc[m_s * ABs + k_tile * 8u + s_i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

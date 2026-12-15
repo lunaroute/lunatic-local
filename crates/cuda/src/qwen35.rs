@@ -8,7 +8,7 @@
 //! - Captured CUDA Graphs (`M=1` & `M=2..4` verify), circular GDN state slots for O(1) MTP rollback, and GPU `Q35PrefixSlot` cache.
 
 use crate::params::{FlintElemArgs, FlintMoeArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4QsaArgs};
-use crate::qsc_cuda::QscLinear;
+use crate::qsc_cuda::{pdl_cfg, QscLinear};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
@@ -25,6 +25,20 @@ use std::sync::Arc;
 pub const QWEN35_DEFAULT_CHUNK: usize = 512;
 const Q35_SPLIT_K: usize = 16;
 const Q35_STATE_SLOTS: usize = 5;
+
+/// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB)
+/// while keeping `ctx > 8192` on 24+ GiB cards.
+pub fn default_qwen35_kv_q8(total_vram_bytes: usize, ctx_len: usize) -> bool {
+    const GIB: usize = 1usize << 30;
+    (total_vram_bytes > 0 && total_vram_bytes < 20 * GIB && ctx_len > 2_048) || ctx_len > 8_192
+}
+
+/// Enable FP16 GDN recurrent state automatically on tight `< 20 GiB` single-card setups (e.g. 27B on 1× 16 GiB)
+/// to cut 5-slot GDN state VRAM in half while keeping FP32 default on roomy cards.
+pub fn default_qwen35_gdn_fp16(total_vram_bytes: usize, free_after_weights: usize, tp_size: usize) -> bool {
+    const GIB: usize = 1usize << 30;
+    tp_size <= 1 && total_vram_bytes > 0 && total_vram_bytes < 20 * GIB && free_after_weights < 3 * GIB
+}
 
 #[derive(Debug, Clone)]
 pub struct Qwen35CudaConfig {
@@ -888,10 +902,12 @@ impl Qwen35Cuda {
         let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let eff_chunk = chunk.min(ctx_aligned).clamp(16, 1024);
+        let (free_after_weights, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let tp_size = if tp_ep.is_some() { 2 } else { 1 };
         let kv_q8 = match std::env::var("Q35_KV_Q8").ok().as_deref() {
             Some("1") | Some("true") => true,
             Some("0") | Some("false") => false,
-            _ => ctx_aligned > 8192,
+            _ => default_qwen35_kv_q8(total_vram, ctx_aligned),
         };
         let has_mtp = weights.mtp.is_some();
         let n_slots = if has_mtp { Q35_STATE_SLOTS } else { 1 };
@@ -903,7 +919,11 @@ impl Qwen35Cuda {
         let nkv = local_cfg.head_count_kv as usize;
         let hd = local_cfg.head_dim as usize;
 
-        let gdn_fp16 = std::env::var("LUNATIC_GDN_FP16_STATE").map(|v| v == "1").unwrap_or(false);
+        let gdn_fp16 = match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
+            Some("1") | Some("true") => true,
+            Some("0") | Some("false") => false,
+            _ => default_qwen35_gdn_fp16(total_vram, free_after_weights, tp_size),
+        };
         let conv_slot_bytes = (n_gdn * cd * 3 * 4).max(16);
         let gdn_slot_bytes = (n_gdn * nv * ds * ds * if gdn_fp16 { 2 } else { 4 }).max(16);
         let d_conv_state = DeviceBuffer::alloc(&ctx, conv_slot_bytes * n_slots)?;
@@ -925,8 +945,13 @@ impl Qwen35Cuda {
             None
         };
 
-        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
+        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) {
+            4usize
+        } else if total_vram > 0 && total_vram < 20 * (1usize << 30) && free_after_weights < 4 * (1usize << 30) {
+            1usize
+        } else {
+            2usize
+        };
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(Q35PrefixSlot {
@@ -1121,8 +1146,9 @@ impl Qwen35Cuda {
             dim: e as i32,
             ..Default::default()
         };
+        let use_pdl = m <= 4;
         unsafe {
-            self.kernels.launch("fl_embed_lookup", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut emb)?;
+            self.kernels.launch("fl_embed_lookup", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut emb)?;
         }
         let mut norm0 = FlintElemArgs {
             h: self.scratch.d_h.ptr(),
@@ -1138,7 +1164,7 @@ impl Qwen35Cuda {
         };
         let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
         unsafe {
-            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [norm_tpb, 1, 1], &self.stream), &mut norm0)?;
+            self.kernels.launch("fl_res_add_rmsnorm_q8", &pdl_cfg([m as u32, 1, 1], [norm_tpb, 1, 1], &self.stream, use_pdl), &mut norm0)?;
         }
 
         let overlap_dma = self.tp_ep.as_ref().is_some_and(|ep| {
@@ -1214,11 +1240,11 @@ impl Qwen35Cuda {
                     };
                     if m == 1 {
                         unsafe {
-                            self.kernels.launch("q4_gdn_prep_m1", &LaunchConfig::new([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            self.kernels.launch("q4_gdn_prep_m1", &pdl_cfg([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream, true), &mut ga)?;
                             ga.qkvz = if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() };
                             ga.d_state = 128 | if split_qkvz { 0x10000 } else { 0 } | fp16_flag;
                             ga.eps = -eps;
-                            self.kernels.launch("q4_gdn_state_norm_gate_m1", &LaunchConfig::new([nv as u32, 1, 1], [512, 1, 1], &self.stream), &mut ga)?;
+                            self.kernels.launch("q4_gdn_state_norm_gate_m1", &pdl_cfg([nv as u32, 1, 1], [512, 1, 1], &self.stream, true), &mut ga)?;
                         }
                     } else {
                         let use_chunk_tc = m >= 16;
@@ -1328,15 +1354,15 @@ impl Qwen35Cuda {
                     };
                     let gqa_rep = nh / nkv;
                     unsafe {
-                        self.kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+                        self.kernels.launch("q4_qsa_prep", &pdl_cfg([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream, use_pdl), &mut qa)?;
                         if m > 4 {
                             self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa)?;
                         } else if gqa_rep <= 8 {
-                            self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, Q35_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa)?;
-                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+                            self.kernels.launch("q4_qsa_decode_gqa_part", &pdl_cfg([nkv as u32, Q35_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream, true), &mut qa)?;
+                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &pdl_cfg([nh as u32, m as u32, 1], [256, 1, 1], &self.stream, true), &mut qa)?;
                         } else {
-                            self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, Q35_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa)?;
-                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+                            self.kernels.launch("q4_qsa_attn_splitk_part", &pdl_cfg([nh as u32, Q35_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream, true), &mut qa)?;
+                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &pdl_cfg([nh as u32, m as u32, 1], [256, 1, 1], &self.stream, true), &mut qa)?;
                         }
                     }
                     if overlap_dma {
@@ -1418,7 +1444,7 @@ impl Qwen35Cuda {
                 };
                 let sw_gx = if m_sl > 1 { (lff as u32).div_ceil(1024).max(1) } else { (lff as u32).div_ceil(256) };
                 unsafe {
-                    self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([sw_gx, m_sl as u32, 1], [256, 1, 1], &self.stream), &mut sw)?;
+                    self.kernels.launch("fl_swiglu_q8", &pdl_cfg([sw_gx, m_sl as u32, 1], [256, 1, 1], &self.stream, m_sl <= 4), &mut sw)?;
                 }
                 lw.w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), sub_out, m_sl, partial_mode, 0.0, 0)
             };
@@ -1529,7 +1555,7 @@ impl Qwen35Cuda {
                         _pad: 0,
                     };
                     unsafe {
-                        self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
+                        self.kernels.launch("q4_argmax_stage1", &pdl_cfg([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream, head_m <= 4), &mut aa)?;
                     }
                     ep.launch_vocab_argmax_ex(
                         &self.kernels,
@@ -1583,7 +1609,7 @@ impl Qwen35Cuda {
         };
         let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
         unsafe {
-            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([m as u32, 1, 1], [norm_tpb, 1, 1], &self.stream), &mut add)
+            self.kernels.launch("fl_res_add_rmsnorm_q8", &pdl_cfg([m as u32, 1, 1], [norm_tpb, 1, 1], &self.stream, m <= 4), &mut add)
         }
     }
 
@@ -1652,7 +1678,7 @@ impl Qwen35Cuda {
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("q4_mtp_prep_q8", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut prep)?;
+            self.kernels.launch("q4_mtp_prep_q8", &pdl_cfg([1, 1, 1], [256, 1, 1], &self.stream, true), &mut prep)?;
         }
 
         // 2. eh_proj -> d_mtp_h + attn_norm -> d_xn
@@ -1670,7 +1696,7 @@ impl Qwen35Cuda {
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut an)?;
+            self.kernels.launch("fl_res_add_rmsnorm_q8", &pdl_cfg([1, 1, 1], [256, 1, 1], &self.stream, true), &mut an)?;
         }
 
         // 3. MTP Full Gated Attention (`layer = 0` in `d_mtp_kv_cache`)
@@ -1707,13 +1733,13 @@ impl Qwen35Cuda {
         };
         let gqa_rep = nh / nkv;
         unsafe {
-            self.kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, 1, 1], [256, 1, 1], &self.stream), &mut qa)?;
+            self.kernels.launch("q4_qsa_prep", &pdl_cfg([(nh + nkv) as u32, 1, 1], [256, 1, 1], &self.stream, true), &mut qa)?;
             if gqa_rep <= 8 {
-                self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, Q35_SPLIT_K as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+                self.kernels.launch("q4_qsa_decode_gqa_part", &pdl_cfg([nkv as u32, Q35_SPLIT_K as u32, 1], [256, 1, 1], &self.stream, true), &mut qa)?;
             } else {
-                self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, Q35_SPLIT_K as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+                self.kernels.launch("q4_qsa_attn_splitk_part", &pdl_cfg([nh as u32, Q35_SPLIT_K as u32, 1], [256, 1, 1], &self.stream, true), &mut qa)?;
             }
-            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, 1, 1], [256, 1, 1], &self.stream), &mut qa)?;
+            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &pdl_cfg([nh as u32, 1, 1], [256, 1, 1], &self.stream, true), &mut qa)?;
         }
         mtp.w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), 1, partial_mode, 0.0, 0)?;
 
@@ -1735,7 +1761,7 @@ impl Qwen35Cuda {
                 ..Default::default()
             };
             unsafe {
-                self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut add)?;
+                self.kernels.launch("fl_res_add_rmsnorm_q8", &pdl_cfg([1, 1, 1], [256, 1, 1], &self.stream, true), &mut add)?;
             }
         }
 
@@ -1763,7 +1789,7 @@ impl Qwen35Cuda {
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("fl_swiglu_q8", &LaunchConfig::new([(lff as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut sw)?;
+            self.kernels.launch("fl_swiglu_q8", &pdl_cfg([(lff as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream, true), &mut sw)?;
         }
         mtp.w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_sub_out.ptr(), 1, partial_mode, 0.0, 0)?;
 
@@ -1784,7 +1810,7 @@ impl Qwen35Cuda {
                 ..Default::default()
             };
             unsafe {
-                self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut add)?;
+                self.kernels.launch("fl_res_add_rmsnorm_q8", &pdl_cfg([1, 1, 1], [256, 1, 1], &self.stream, true), &mut add)?;
             }
         }
         // Note: `qwen35` MTP chains the POST-shared_head_norm vector (stored in `d_xn_bf16` -> convert or keep `d_mtp_h`!)

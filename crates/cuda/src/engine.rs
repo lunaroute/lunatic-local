@@ -4,10 +4,11 @@
 
 use crate::flint::FlintCuda;
 use crate::qwen35::Qwen35Cuda;
-use crate::qwen4::{PleModePref, Qwen4Cuda, TpDraftSync};
+use crate::qwen4::{PleModePref, Qwen4Cuda, Qwen4PpBundle, TpDraftSync};
+use crate::qwen4_runner::Qwen4Cuda as Qwen4HfCuda;
 use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda, TpInklingDraftSync};
 use crate::runtime::{Context, Device, Sm};
-use crate::tp::{resolve_tp_devices, Tp2Comm, TpTransportMode};
+use crate::tp::{resolve_pp_tp_devices, resolve_tp_devices, PpLink, PpPleComm, Tp2Comm, TpTransportMode};
 use anyhow::{bail, Context as _, Result};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -844,11 +845,602 @@ impl Drop for Tp2Qwen35 {
     }
 }
 
+enum Q4PpCmd {
+    Reset,
+    Prefill { ids: Vec<u32>, with_mtp: bool },
+    PrefillSampled { ids: Vec<u32>, with_mtp: bool, cfg: CudaSampleCfg, seed: u64 },
+    StepM1 { tok: u32, pos: usize },
+    StepM1Sampled { tok: u32, pos: usize, cfg: CudaSampleCfg, seed: u64 },
+    StepBatch { toks: Vec<u32>, pos: usize },
+    StepBatchSampled { toks: Vec<u32>, pos: usize, cfg: CudaSampleCfg, seed: u64 },
+    StepLogits { tok: u32, pos: usize },
+    EvalLogits { ids: Vec<u32> },
+    PrimePrefix { prefix: Vec<u32> },
+    RestorePrefixOrReset { prompt: Vec<u32>, need_mtp: bool },
+    SavePrefixCkpt { with_mtp: bool },
+    ReadLocalLogits,
+    CommitNonLast { toks: Vec<u32>, pos: usize },
+    MtpDraftInitial { next_tok: u32, pos: usize, k_draft: usize },
+    MtpPostCommitAndDraft { kept_toks: Vec<u32>, bonus: u32, pos_prev: usize, mtp_kv_has_block0: bool, k_run: usize },
+    VramUsed,
+    Shutdown,
+}
+
+enum Q4PpAck {
+    Ok,
+    Vram(usize),
+    Logits(Vec<f32>),
+    Err(String),
+}
+
+struct PpWorker {
+    stage: usize,
+    tp_rank: usize,
+    tx: mpsc::SyncSender<Q4PpCmd>,
+    rx: mpsc::Receiver<Q4PpAck>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Multi-GPU hybrid Pipeline-Parallel × Tensor-Parallel (`PP=2..=8 × TP=1..=2`, e.g. `PP=4 × TP=2` on 8× RTX 3090)
+/// coordinator for Qwen4 / Qwen3.8-Flash-Next.
+/// Caller thread owns the last stage's TP rank 0 (`lead`, which holds the LM head & MTP);
+/// all other `PP * TP - 1` GPUs run on dedicated lock-free worker threads!
+pub struct PpTpQwen4 {
+    lead: Qwen4Cuda,
+    workers: Vec<PpWorker>,
+    pp_stages: usize,
+    tp_size: usize,
+    dev_names: Vec<String>,
+    ple_label: &'static str,
+    n_draft: usize,
+    _tp_comms: Vec<Arc<Tp2Comm>>,
+    _pp_links: Vec<PpLink>,
+    _pp_ple: Option<PpPleComm>,
+}
+
+impl PpTpQwen4 {
+    fn spawn(mut bundle: Qwen4PpBundle, n_draft: usize) -> Self {
+        let pp_stages = bundle.pp_stages;
+        let tp_size = bundle.tp_size;
+        let mut dev_names = Vec::with_capacity(pp_stages * tp_size);
+        let mut ple_label = "None";
+        let expected_chunk = bundle.stages[0][0].chunk;
+        for s in 0..pp_stages {
+            for r in 0..tp_size {
+                assert_eq!(
+                    bundle.stages[s][r].chunk, expected_chunk,
+                    "PP stage {s} tp {r} chunk {} != stage 0 chunk {expected_chunk}",
+                    bundle.stages[s][r].chunk
+                );
+                dev_names.push(bundle.stages[s][r].device_name());
+                let lbl = bundle.stages[s][r].ple_mode_label();
+                if ple_label == "None" && lbl != "None" {
+                    ple_label = lbl;
+                }
+            }
+        }
+        let mut lead_opt: Option<Qwen4Cuda> = None;
+        let mut workers = Vec::with_capacity(pp_stages * tp_size - 1);
+        for (s, stage_vec) in bundle.stages.drain(..).enumerate() {
+            for (r, mut runner) in stage_vec.into_iter().enumerate() {
+                if s + 1 == pp_stages && r == 0 {
+                    lead_opt = Some(runner);
+                    continue;
+                }
+                let (tx, cmd_rx) = mpsc::sync_channel::<Q4PpCmd>(2);
+                let (ack_tx, rx) = mpsc::sync_channel::<Q4PpAck>(2);
+                let handle = std::thread::Builder::new()
+                    .name(format!("lunatic-q4-pp{s}-tp{r}"))
+                    .spawn(move || {
+                        while let Ok(cmd) = cmd_rx.recv() {
+                            let res: Result<Q4PpAck> = match cmd {
+                                Q4PpCmd::Shutdown => break,
+                                Q4PpCmd::Reset => runner.reset().map(|()| Q4PpAck::Ok),
+                                Q4PpCmd::Prefill { ids, with_mtp } => {
+                                    runner.prefill(&ids, with_mtp).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::PrefillSampled { ids, with_mtp, cfg, seed } => {
+                                    runner.prefill_sampled_with_mtp(&ids, with_mtp, &cfg, seed).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::StepM1 { tok, pos } => {
+                                    runner.step_m1(tok, pos).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::StepM1Sampled { tok, pos, cfg, seed } => {
+                                    runner.step_m1_sampled(tok, pos, &cfg, seed).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::StepBatch { toks, pos } => {
+                                    runner.step_batch(&toks, pos).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::StepBatchSampled { toks, pos, cfg, seed } => {
+                                    runner.step_batch_sampled(&toks, pos, &cfg, seed).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::StepLogits { tok, pos } => {
+                                    runner.step_logits(tok, pos).map(|(_, l)| Q4PpAck::Logits(l))
+                                }
+                                Q4PpCmd::EvalLogits { ids } => {
+                                    runner.eval_local_logits(&ids).map(|(l, _)| Q4PpAck::Logits(l))
+                                }
+                                Q4PpCmd::PrimePrefix { prefix } => {
+                                    runner.prime_prefix(&prefix).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::RestorePrefixOrReset { prompt, need_mtp } => {
+                                    runner.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::SavePrefixCkpt { with_mtp } => {
+                                    runner.save_prefix_ckpt(with_mtp).map(|()| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::ReadLocalLogits => {
+                                    runner.read_local_logits().map(Q4PpAck::Logits)
+                                }
+                                Q4PpCmd::CommitNonLast { toks, pos } => {
+                                    runner.pp_commit_non_last(&toks, pos).map(|()| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::MtpDraftInitial { next_tok, pos, k_draft } => {
+                                    runner.pp_draft_initial(next_tok, pos, k_draft).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::MtpPostCommitAndDraft { kept_toks, bonus, pos_prev, mtp_kv_has_block0, k_run } => {
+                                    runner.pp_post_commit_and_draft(&kept_toks, bonus, pos_prev, mtp_kv_has_block0, k_run).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::VramUsed => Ok(Q4PpAck::Vram(runner.vram_used_bytes())),
+                            };
+                            let msg = match res {
+                                Ok(a) => a,
+                                Err(e) => Q4PpAck::Err(format!("{e:#}")),
+                            };
+                            if ack_tx.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .expect("spawn Qwen4 PP worker thread");
+                workers.push(PpWorker { stage: s, tp_rank: r, tx, rx, handle: Some(handle) });
+            }
+        }
+        Self {
+            lead: lead_opt.expect("last stage rank 0 present"),
+            workers,
+            pp_stages,
+            tp_size,
+            dev_names,
+            ple_label,
+            n_draft,
+            _tp_comms: bundle.tp_comms,
+            _pp_links: bundle.pp_links,
+            _pp_ple: bundle.pp_ple_comm,
+        }
+    }
+
+    fn send_all(&self, mut mk: impl FnMut(usize, usize) -> Q4PpCmd) -> Result<()> {
+        for w in &self.workers {
+            w.tx.send(mk(w.stage, w.tp_rank)).context("send to Qwen4 PP worker")?;
+        }
+        Ok(())
+    }
+
+    fn wait_all_ok(&self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        for w in &self.workers {
+            match w.rx.recv() {
+                Ok(Q4PpAck::Ok | Q4PpAck::Vram(_) | Q4PpAck::Logits(_)) => {}
+                Ok(Q4PpAck::Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("Qwen4 PP stage {} tp {} error: {e}", w.stage, w.tp_rank));
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("Qwen4 PP stage {} tp {} disconnected", w.stage, w.tp_rank));
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn last_stage_peer(&self) -> Option<&PpWorker> {
+        self.workers.iter().find(|w| w.stage + 1 == self.pp_stages && w.tp_rank == 1)
+    }
+
+    fn wait_all_and_peer_logits(&self) -> Result<Vec<f32>> {
+        let mut peer_logits = Vec::new();
+        let mut first_err: Option<anyhow::Error> = None;
+        for w in &self.workers {
+            match w.rx.recv() {
+                Ok(Q4PpAck::Logits(v)) => {
+                    if w.stage + 1 == self.pp_stages && w.tp_rank == 1 {
+                        peer_logits = v;
+                    }
+                }
+                Ok(Q4PpAck::Ok | Q4PpAck::Vram(_)) => {}
+                Ok(Q4PpAck::Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("Qwen4 PP stage {} tp {} error: {e}", w.stage, w.tp_rank));
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("Qwen4 PP stage {} tp {} disconnected", w.stage, w.tp_rank));
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(peer_logits)
+    }
+
+    fn read_full_logits(&self) -> Result<Vec<f32>> {
+        self.send_all(|_, _| Q4PpCmd::ReadLocalLogits)?;
+        let mut l0 = self.lead.read_local_logits()?;
+        let l1 = self.wait_all_and_peer_logits()?;
+        l0.extend_from_slice(&l1);
+        Ok(l0)
+    }
+
+    fn save_prefix_ckpt_all(&mut self, with_mtp: bool) {
+        let _ = self.send_all(|s, _| Q4PpCmd::SavePrefixCkpt {
+            with_mtp: with_mtp && s + 1 == self.pp_stages,
+        });
+        let _ = self.lead.save_prefix_ckpt(with_mtp);
+        let _ = self.wait_all_ok();
+    }
+
+    fn generate_plain(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats::default();
+        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let gpu_sample = !greedy && sample.is_some_and(|(sc, _)| Qwen4Cuda::can_gpu_sample(sc));
+        let mut rng = sample.map(|(_, s)| s).unwrap_or(0);
+        let next_seed = |r: &mut u64| -> u64 {
+            *r = r.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            *r
+        };
+
+        let t0 = std::time::Instant::now();
+        let mut next_tok = if greedy {
+            self.send_all(|_, _| Q4PpCmd::Prefill { ids: prompt.to_vec(), with_mtp: false })?;
+            let r0 = self.lead.prefill(prompt, false);
+            self.wait_all_ok()?;
+            r0?
+        } else if gpu_sample {
+            let cfg = *sample.unwrap().0;
+            let s0 = next_seed(&mut rng);
+            self.send_all(|_, _| Q4PpCmd::PrefillSampled { ids: prompt.to_vec(), with_mtp: false, cfg, seed: s0 })?;
+            let r0 = self.lead.prefill_sampled_with_mtp(prompt, false, &cfg, s0);
+            self.wait_all_ok()?;
+            r0?
+        } else {
+            let cfg = sample.unwrap().0;
+            self.send_all(|_, _| Q4PpCmd::Prefill { ids: prompt.to_vec(), with_mtp: false })?;
+            let r0 = self.lead.prefill(prompt, false);
+            self.wait_all_ok()?;
+            let _ = r0?;
+            let logits = self.read_full_logits()?;
+            sample_host_logits(&logits, cfg, &mut rng)
+        };
+        self.save_prefix_ckpt_all(false);
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        let mut pos = self.lead.pos();
+        for i in 0..max_new {
+            if !sink(next_tok) || i + 1 >= max_new || pos >= self.lead.ctx_cap {
+                break;
+            }
+            let tv = std::time::Instant::now();
+            next_tok = if greedy {
+                self.send_all(|_, _| Q4PpCmd::StepM1 { tok: next_tok, pos })?;
+                let r0 = self.lead.step_m1(next_tok, pos);
+                self.wait_all_ok()?;
+                r0?
+            } else if gpu_sample {
+                let cfg = *sample.unwrap().0;
+                let si = next_seed(&mut rng);
+                self.send_all(|_, _| Q4PpCmd::StepM1Sampled { tok: next_tok, pos, cfg, seed: si })?;
+                let r0 = self.lead.step_m1_sampled(next_tok, pos, &cfg, si);
+                self.wait_all_ok()?;
+                r0?
+            } else {
+                let cfg = sample.unwrap().0;
+                self.send_all(|_, _| Q4PpCmd::StepLogits { tok: next_tok, pos })?;
+                let (_, mut l0) = self.lead.step_logits(next_tok, pos)?;
+                let l1 = self.wait_all_and_peer_logits()?;
+                l0.extend_from_slice(&l1);
+                sample_host_logits(&l0, cfg, &mut rng)
+            };
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            pos += 1;
+        }
+        self.save_prefix_ckpt_all(false);
+        Ok(stats)
+    }
+
+    fn generate_mtp(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats::default();
+        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let mut rng = sample.map(|(_, s)| s).unwrap_or(0);
+        let next_seed = |r: &mut u64| -> u64 {
+            *r = r.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            *r
+        };
+        let tp_mtp = self.lead.mtp_is_tp_sharded();
+        let k_base = self.n_draft.clamp(1, 3);
+        let allow_k3 = self.lead.can_m4()
+            && std::env::var("LUNATIC_ADAPTIVE_K3").ok().as_deref() != Some("0");
+        let adaptive_k = k_base >= 2
+            && std::env::var("LUNATIC_ADAPTIVE_K").ok().as_deref() != Some("0");
+        let m_max = if allow_k3 { 4 } else { (k_base + 1).min(4) };
+        let mut cur_k = k_base;
+        let mut ema_acc: f32 = 0.78;
+        let mut last_was_suffix = false;
+        let mut suffix_cooldown: usize = 0;
+
+        let t0 = std::time::Instant::now();
+        let mut next_tok = if greedy {
+            self.send_all(|s, _| Q4PpCmd::Prefill {
+                ids: prompt.to_vec(),
+                with_mtp: s + 1 == self.pp_stages,
+            })?;
+            let r0 = self.lead.prefill(prompt, true);
+            self.wait_all_ok()?;
+            r0?
+        } else {
+            let cfg = *sample.unwrap().0;
+            let s0 = next_seed(&mut rng);
+            self.send_all(|s, _| Q4PpCmd::PrefillSampled {
+                ids: prompt.to_vec(),
+                with_mtp: s + 1 == self.pp_stages,
+                cfg,
+                seed: s0,
+            })?;
+            let r0 = self.lead.prefill_sampled_with_mtp(prompt, true, &cfg, s0);
+            self.wait_all_ok()?;
+            r0?
+        };
+        self.save_prefix_ckpt_all(true);
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        if max_new == 0 || !sink(next_tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.lead.pos();
+        if emitted >= max_new || pos + m_max > self.lead.ctx_cap {
+            return Ok(stats);
+        }
+
+        // Initial MTP draft on Stage PP-1 (overlapped with nothing yet, zero traffic on Stages 0..PP-2)
+        let td0 = std::time::Instant::now();
+        let mut pending_drafts = {
+            if tp_mtp {
+                if let Some(peer) = self.last_stage_peer() {
+                    peer.tx.send(Q4PpCmd::MtpDraftInitial { next_tok, pos, k_draft: k_base })?;
+                }
+            }
+            let d = self.lead.pp_draft_initial(next_tok, pos, k_base)?;
+            if tp_mtp {
+                if let Some(peer) = self.last_stage_peer() {
+                    match peer.rx.recv()? {
+                        Q4PpAck::Ok => {}
+                        Q4PpAck::Err(e) => bail!("Qwen4 PP MTP peer error: {e}"),
+                        _ => {}
+                    }
+                }
+            }
+            d
+        };
+        stats.draft_secs += td0.elapsed().as_secs_f64();
+        let mut mtp_kv_has_block0 = true;
+        let mut stopped = false;
+
+        while !stopped && emitted < max_new && pos + m_max <= self.lead.ctx_cap {
+            let mut block = Vec::with_capacity(1 + pending_drafts.len());
+            block.push(next_tok);
+            block.extend_from_slice(&pending_drafts);
+            let n_drafted = pending_drafts.len();
+            stats.drafted += n_drafted;
+
+            let tv = std::time::Instant::now();
+            let (n_acc, out_toks) = if greedy {
+                self.send_all(|_, _| Q4PpCmd::StepBatch { toks: block.clone(), pos })?;
+                let preds = self.lead.step_batch(&block, pos)?;
+                self.wait_all_ok()?;
+                let mut acc = 0usize;
+                let mut toks = Vec::with_capacity(n_drafted + 1);
+                for j in 0..n_drafted {
+                    if preds[j] == block[j + 1] {
+                        toks.push(preds[j]);
+                        acc += 1;
+                    } else {
+                        toks.push(preds[j]);
+                        break;
+                    }
+                }
+                if acc == n_drafted {
+                    toks.push(preds[n_drafted]);
+                }
+                (acc, toks)
+            } else {
+                let cfg = *sample.unwrap().0;
+                let sr = next_seed(&mut rng);
+                self.send_all(|_, _| Q4PpCmd::StepBatchSampled { toks: block.clone(), pos, cfg, seed: sr })?;
+                let res = self.lead.step_batch_sampled(&block, pos, &cfg, sr)?;
+                self.wait_all_ok()?;
+                res
+            };
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            stats.accepted += n_acc;
+            let n_kept = n_acc + 1;
+            let pos_prev = pos;
+            pos += n_kept;
+
+            for &dt in &out_toks[..n_acc] {
+                if emitted >= max_new || !sink(dt) {
+                    stopped = true;
+                    break;
+                }
+                emitted += 1;
+            }
+            let bonus = out_toks[n_acc];
+            if !stopped && emitted < max_new {
+                if !sink(bonus) {
+                    stopped = true;
+                } else {
+                    emitted += 1;
+                    next_tok = bonus;
+                }
+            }
+
+            if last_was_suffix && n_acc == 0 {
+                suffix_cooldown = 2;
+            } else {
+                suffix_cooldown = suffix_cooldown.saturating_sub(1);
+            }
+            if adaptive_k && !(last_was_suffix && n_acc == 0) {
+                let d0 = if n_acc >= 1 { 1.0f32 } else { 0.0f32 };
+                ema_acc = 0.875 * ema_acc + 0.125 * d0;
+                if n_drafted >= 2 && n_acc >= 1 {
+                    let d1 = if n_acc >= 2 { 1.0f32 } else { 0.0f32 };
+                    ema_acc = 0.875 * ema_acc + 0.125 * d1;
+                }
+                if n_drafted >= 3 && n_acc >= 2 {
+                    let d2 = if n_acc >= 3 { 1.0f32 } else { 0.0f32 };
+                    ema_acc = 0.875 * ema_acc + 0.125 * d2;
+                }
+                // On 48-layer multi-stage PP models, 1 extra MTP draft costs ~0.4 ms (~2-3% of verify),
+                // so upgrading to k=3 (M=4) wins whenever per-token acceptance >= 0.70!
+                cur_k = if allow_k3 {
+                    match cur_k {
+                        1 => if ema_acc >= 0.62 { 2 } else { 1 },
+                        2 => if ema_acc >= 0.70 { 3 } else if ema_acc <= 0.48 { 1 } else { 2 },
+                        _ => if ema_acc <= 0.60 { 2 } else { 3 },
+                    }
+                } else if cur_k <= 1 {
+                    if ema_acc >= 0.62 { 2 } else { 1 }
+                } else if ema_acc <= 0.48 {
+                    1
+                } else {
+                    2
+                };
+            }
+
+            let will_continue = !stopped && emitted < max_new && pos + m_max <= self.lead.ctx_cap;
+            let suffix_max_k = if allow_k3 { 3 } else { k_base };
+            let suffix_cont = if will_continue && greedy && suffix_cooldown == 0 {
+                self.lead.pp_suffix_match(bonus, suffix_max_k)
+            } else {
+                Vec::new()
+            };
+            let suffix_hit = suffix_cont.len() >= 2;
+            let next_k = cur_k.min(max_new.saturating_sub(emitted).max(1));
+            let k_run = if !will_continue || suffix_hit { 0 } else { next_k };
+
+            // Overlap CommitNonLast on Stages 0..PP-2 with fused post-verify MTP refresh + next draft on Stage PP-1!
+            let tdp = std::time::Instant::now();
+            let kept = block[..n_kept].to_vec();
+            for w in &self.workers {
+                if w.stage + 1 < self.pp_stages {
+                    w.tx.send(Q4PpCmd::CommitNonLast { toks: kept.clone(), pos: pos_prev })?;
+                } else if tp_mtp {
+                    w.tx.send(Q4PpCmd::MtpPostCommitAndDraft {
+                        kept_toks: kept.clone(),
+                        bonus,
+                        pos_prev,
+                        mtp_kv_has_block0,
+                        k_run,
+                    })?;
+                } else {
+                    w.tx.send(Q4PpCmd::CommitNonLast { toks: kept.clone(), pos: pos_prev })?;
+                }
+            }
+            let mtp_drafts = self.lead.pp_post_commit_and_draft(&kept, bonus, pos_prev, mtp_kv_has_block0, k_run)?;
+            self.wait_all_ok()?;
+            stats.draft_secs += tdp.elapsed().as_secs_f64();
+
+            if suffix_hit {
+                pending_drafts = suffix_cont;
+                mtp_kv_has_block0 = false;
+                last_was_suffix = true;
+            } else {
+                pending_drafts = mtp_drafts;
+                mtp_kv_has_block0 = true;
+                last_was_suffix = false;
+            }
+        }
+
+        // Tail M=1 decode if close to ctx_cap
+        while !stopped && emitted < max_new && pos < self.lead.ctx_cap {
+            let tv = std::time::Instant::now();
+            let pred = if greedy {
+                self.send_all(|_, _| Q4PpCmd::StepM1 { tok: next_tok, pos })?;
+                let r0 = self.lead.step_m1(next_tok, pos);
+                self.wait_all_ok()?;
+                r0?
+            } else {
+                let cfg = *sample.unwrap().0;
+                let si = next_seed(&mut rng);
+                self.send_all(|_, _| Q4PpCmd::StepM1Sampled { tok: next_tok, pos, cfg, seed: si })?;
+                let r0 = self.lead.step_m1_sampled(next_tok, pos, &cfg, si);
+                self.wait_all_ok()?;
+                r0?
+            };
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            pos += 1;
+            if !sink(pred) {
+                break;
+            }
+            emitted += 1;
+            next_tok = pred;
+        }
+        self.save_prefix_ckpt_all(true);
+        Ok(stats)
+    }
+}
+
+impl Drop for PpTpQwen4 {
+    fn drop(&mut self) {
+        for w in &self.workers {
+            let _ = w.tx.send(Q4PpCmd::Shutdown);
+        }
+        for w in &mut self.workers {
+            if let Some(h) = w.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+fn pp_size_from_env() -> usize {
+    std::env::var("LUNATIC_PP")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&p| (1..=8).contains(&p))
+        .unwrap_or(1)
+}
+
 pub enum CudaEngine {
     InklingTp1(InklingCuda),
     InklingTp2(Box<Tp2Inkling>),
     Qwen4Tp1 { runner: Box<Qwen4Cuda>, n_draft: usize },
     Qwen4Tp2(Box<Tp2Qwen4>),
+    Qwen4Pp(Box<PpTpQwen4>),
     FlintTp1(Box<FlintCuda>),
     FlintTp2(Box<Tp2Flint>),
     Qwen35Tp1 { runner: Box<Qwen35Cuda>, n_draft: usize },
@@ -869,7 +1461,14 @@ impl CudaEngine {
         tp_size: usize,
         devices_spec: Option<&str>,
     ) -> Result<Self> {
-        let devs = resolve_tp_devices(tp_size, devices_spec)?;
+        let devs: Vec<Device> = if pp_size_from_env() > 1 {
+            resolve_pp_tp_devices(pp_size_from_env(), tp_size, devices_spec)?
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            resolve_tp_devices(tp_size, devices_spec)?
+        };
         if model_path.is_dir() {
             if tp_size == 1 {
                 let d0 = devs[0];
@@ -899,9 +1498,21 @@ impl CudaEngine {
         if arch == "qwen4exp" {
             let n_draft = if opts.load_mtp { 1 } else { 0 };
             let ple_pref = PleModePref::from_env();
-            let def_ch = crate::qwen4::default_qwen4_prefill_chunk(tp_size, vram0, ctx_len);
+            let pp_size = pp_size_from_env();
+            let def_ch = crate::qwen4::default_qwen4_prefill_chunk(tp_size * pp_size, vram0, ctx_len);
             let eff_chunk = chunk.clamp(16, def_ch);
-            return Self::open_qwen4_from_loaded(&g, &sc, ctx_len, eff_chunk, n_draft, None, ple_pref, tp_size, devices_spec);
+            return Self::open_qwen4_pp_tp_from_loaded(
+                &g,
+                &sc,
+                ctx_len,
+                eff_chunk,
+                n_draft,
+                None,
+                ple_pref,
+                pp_size,
+                tp_size,
+                devices_spec,
+            );
         }
 
         if arch == "flint" {
@@ -981,22 +1592,99 @@ impl CudaEngine {
         tp_size: usize,
         devices_spec: Option<&str>,
     ) -> Result<Self> {
-        let devs = resolve_tp_devices(tp_size, devices_spec)?;
+        let pp_size = pp_size_from_env();
+        Self::open_qwen4_pp_tp_from_loaded(g, sc, ctx_len, chunk, n_draft, ple_path, ple_pref, pp_size, tp_size, devices_spec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen4_pp_tp(
+        model_path: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+        pp_size: usize,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let g = gguf::Gguf::open(model_path)?;
+        let sc_path = model_path.with_extension("qsc");
+        let sc = sidecar::Sidecar::open(&sc_path)
+            .with_context(|| format!("open sidecar {}", sc_path.display()))?;
+        Self::open_qwen4_pp_tp_from_loaded(
+            &g,
+            &sc,
+            ctx_len,
+            chunk,
+            n_draft,
+            ple_path,
+            ple_pref,
+            pp_size,
+            tp_size,
+            devices_spec,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen4_pp_tp_from_loaded(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+        pp_size: usize,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
         let load_mtp = n_draft > 0;
         let batch_m = if load_mtp { (n_draft + 1).min(4) } else { 1 };
-        if tp_size == 1 {
-            let runner = Qwen4Cuda::open_on_device(
-                devs[0], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
+        if pp_size <= 1 {
+            let devs = resolve_tp_devices(tp_size, devices_spec)?;
+            if tp_size == 1 {
+                let runner = Qwen4Cuda::open_on_device(
+                    devs[0], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
+                )?;
+                return Ok(Self::Qwen4Tp1 {
+                    runner: Box::new(runner),
+                    n_draft,
+                });
+            }
+            let (r0, r1, comm) = Qwen4Cuda::open_tp2(
+                [devs[0], devs[1]], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
             )?;
-            return Ok(Self::Qwen4Tp1 {
-                runner: Box::new(runner),
-                n_draft,
-            });
+            return Ok(Self::Qwen4Tp2(Box::new(Tp2Qwen4::spawn(r0, r1, comm, n_draft))));
         }
-        let (r0, r1, comm) = Qwen4Cuda::open_tp2(
-            [devs[0], devs[1]], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
+        let stage_devs = resolve_pp_tp_devices(pp_size, tp_size, devices_spec)?;
+        let bundle = Qwen4Cuda::open_pp_tp(
+            &stage_devs, g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
         )?;
-        Ok(Self::Qwen4Tp2(Box::new(Tp2Qwen4::spawn(r0, r1, comm, n_draft))))
+        Ok(Self::Qwen4Pp(Box::new(PpTpQwen4::spawn(bundle, n_draft))))
+    }
+
+    /// Construct a simulated `PP × TP` engine across contexts on a single GPU (for CI parity tests!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen4_pp_tp_simulated_on_single_gpu(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        dev: Device,
+        pp_size: usize,
+        tp_size: usize,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+    ) -> Result<Self> {
+        let load_mtp = n_draft > 0;
+        let batch_m = if load_mtp { (n_draft + 1).min(4) } else { 1 };
+        let stage_devs = vec![vec![dev; tp_size]; pp_size];
+        let bundle = Qwen4Cuda::open_pp_tp(
+            &stage_devs, g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
+        )?;
+        Ok(Self::Qwen4Pp(Box::new(PpTpQwen4::spawn(bundle, n_draft))))
     }
 
     /// Construct a `TP=2` engine across two contexts on the SAME single GPU (for CI / single-GPU parity testing!).
@@ -1139,7 +1827,7 @@ impl CudaEngine {
     }
 
     pub fn is_qwen4(&self) -> bool {
-        matches!(self, Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_))
+        matches!(self, Self::Qwen4Tp1 { .. } | Self::Qwen4Tp2(_) | Self::Qwen4Pp(_))
     }
 
     pub fn is_flint(&self) -> bool {
@@ -1154,6 +1842,14 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. } => 1,
             Self::InklingTp2(_) | Self::Qwen4Tp2(_) | Self::FlintTp2(_) | Self::Qwen35Tp2(_) => 2,
+            Self::Qwen4Pp(pp) => pp.tp_size,
+        }
+    }
+
+    pub fn pp_size(&self) -> usize {
+        match self {
+            Self::Qwen4Pp(pp) => pp.pp_stages,
+            _ => 1,
         }
     }
 
@@ -1162,6 +1858,7 @@ impl CudaEngine {
             Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. } => None,
             Self::InklingTp2(tp) => Some(tp.comm.mode),
             Self::Qwen4Tp2(tp) => Some(tp.comm.mode),
+            Self::Qwen4Pp(pp) => pp._tp_comms.first().map(|c| c.mode),
             Self::FlintTp2(tp) => Some(tp.comm.mode),
             Self::Qwen35Tp2(tp) => Some(tp.comm.mode),
         }
@@ -1173,6 +1870,11 @@ impl CudaEngine {
             Self::InklingTp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
             Self::Qwen4Tp1 { runner, .. } => format!("TP=1 ({})", runner.device_name()),
             Self::Qwen4Tp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
+            Self::Qwen4Pp(pp) => {
+                let first = pp.dev_names.first().map(String::as_str).unwrap_or("GPU");
+                let tp_mode = pp._tp_comms.first().map(|c| format!(", {:?}", c.mode)).unwrap_or_default();
+                format!("PP={}xTP={} ({}x {}{})", pp.pp_stages, pp.tp_size, pp.dev_names.len(), first, tp_mode)
+            }
             Self::FlintTp1(r) => format!("TP=1 ({})", r.device_name()),
             Self::FlintTp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
             Self::Qwen35Tp1 { runner, .. } => format!("TP=1 ({})", runner.device_name()),
@@ -1201,6 +1903,13 @@ impl CudaEngine {
                 if tp.rank0.has_mtp && tp.n_draft > 0 { format!("mtp n_draft={}", tp.n_draft) } else { "plain m=1".into() },
                 tp.rank0.ple_mode_label(),
                 if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
+            ),
+            Self::Qwen4Pp(pp) => format!(
+                "cuda {}, qwen4exp {}, ple={}, kv={}",
+                self.device_summary(),
+                if pp.lead.has_mtp && pp.n_draft > 0 { format!("mtp n_draft={}", pp.n_draft) } else { "plain m=1".into() },
+                pp.ple_label,
+                if pp.lead.kv_q8 { "q8_0" } else { "f16" }
             ),
             Self::FlintTp1(r) => format!(
                 "cuda {}, flint nvfp4, kv={}",
@@ -1231,6 +1940,7 @@ impl CudaEngine {
         match self {
             Self::Qwen4Tp1 { runner, .. } => runner.ple_mode_label(),
             Self::Qwen4Tp2(tp) => tp.rank0.ple_mode_label(),
+            Self::Qwen4Pp(pp) => pp.ple_label,
             _ => "None",
         }
     }
@@ -1241,6 +1951,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.sm(),
             Self::Qwen4Tp1 { runner, .. } => runner.sm,
             Self::Qwen4Tp2(tp) => tp.rank0.sm,
+            Self::Qwen4Pp(pp) => pp.lead.sm,
             Self::FlintTp1(r) => r.sm,
             Self::FlintTp2(tp) => tp.rank0.sm,
             Self::Qwen35Tp1 { runner, .. } => runner.sm,
@@ -1254,6 +1965,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.opts(),
             Self::Qwen4Tp1 { runner, .. } => CudaOpts::fast(runner.has_mtp),
             Self::Qwen4Tp2(tp) => CudaOpts::fast(tp.rank0.has_mtp),
+            Self::Qwen4Pp(pp) => CudaOpts::fast(pp.lead.has_mtp),
             Self::FlintTp1(_) | Self::FlintTp2(_) => CudaOpts::fast(false),
             Self::Qwen35Tp1 { runner, .. } => CudaOpts::fast(runner.has_mtp),
             Self::Qwen35Tp2(tp) => CudaOpts::fast(tp.rank0.has_mtp),
@@ -1266,6 +1978,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.chunk,
             Self::Qwen4Tp1 { runner, .. } => runner.chunk,
             Self::Qwen4Tp2(tp) => tp.rank0.chunk,
+            Self::Qwen4Pp(pp) => pp.lead.chunk,
             Self::FlintTp1(r) => r.chunk,
             Self::FlintTp2(tp) => tp.rank0.chunk,
             Self::Qwen35Tp1 { runner, .. } => runner.chunk,
@@ -1279,6 +1992,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.pos(),
             Self::Qwen4Tp1 { runner, .. } => runner.pos(),
             Self::Qwen4Tp2(tp) => tp.rank0.pos(),
+            Self::Qwen4Pp(pp) => pp.lead.pos(),
             Self::FlintTp1(r) => r.pos(),
             Self::FlintTp2(tp) => tp.rank0.pos(),
             Self::Qwen35Tp1 { runner, .. } => runner.pos(),
@@ -1299,6 +2013,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.has_mtp(),
             Self::Qwen4Tp1 { runner, n_draft } => runner.has_mtp && *n_draft > 0,
             Self::Qwen4Tp2(tp) => tp.rank0.has_mtp && tp.n_draft > 0,
+            Self::Qwen4Pp(pp) => pp.lead.has_mtp && pp.n_draft > 0,
             Self::FlintTp1(_) | Self::FlintTp2(_) => false,
             Self::Qwen35Tp1 { runner, n_draft } => runner.has_mtp && *n_draft > 0,
             Self::Qwen35Tp2(tp) => tp.rank0.has_mtp && tp.n_draft > 0,
@@ -1311,6 +2026,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.kv_fp8(),
             Self::Qwen4Tp1 { runner, .. } => runner.kv_q8,
             Self::Qwen4Tp2(tp) => tp.rank0.kv_q8,
+            Self::Qwen4Pp(pp) => pp.lead.kv_q8,
             Self::FlintTp1(r) => r.kv_q8,
             Self::FlintTp2(tp) => tp.rank0.kv_q8,
             Self::Qwen35Tp1 { runner, .. } => runner.kv_q8,
@@ -1332,6 +2048,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.slot_ctx_cap(),
             Self::Qwen4Tp1 { runner, .. } => runner.ctx_cap,
             Self::Qwen4Tp2(tp) => tp.rank0.ctx_cap,
+            Self::Qwen4Pp(pp) => pp.lead.ctx_cap,
             Self::FlintTp1(r) => r.ctx_cap,
             Self::FlintTp2(tp) => tp.rank0.ctx_cap,
             Self::Qwen35Tp1 { runner, .. } => runner.ctx_cap,
@@ -1362,6 +2079,19 @@ impl CudaEngine {
                     _ => 0,
                 };
                 Ok(vec![v0, v1])
+            }
+            Self::Qwen4Pp(pp) => {
+                pp.send_all(|_, _| Q4PpCmd::VramUsed)?;
+                let mut out = vec![0usize; pp.pp_stages * pp.tp_size];
+                out[(pp.pp_stages - 1) * pp.tp_size] = pp.lead.vram_used_bytes();
+                for w in &pp.workers {
+                    match w.rx.recv()? {
+                        Q4PpAck::Vram(v) => out[w.stage * pp.tp_size + w.tp_rank] = v,
+                        Q4PpAck::Err(e) => bail!("Qwen4 PP stage {} tp {} error: {e}", w.stage, w.tp_rank),
+                        _ => {}
+                    }
+                }
+                Ok(out)
             }
             Self::FlintTp1(r) => Ok(vec![r.vram_used_bytes()]),
             Self::FlintTp2(tp) => {
@@ -1404,6 +2134,12 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r0.and(r1)
             }
+            Self::Qwen4Pp(pp) => {
+                pp.send_all(|_, _| Q4PpCmd::Reset)?;
+                let r0 = pp.lead.reset();
+                let r1 = pp.wait_all_ok();
+                r0.and(r1)
+            }
             Self::FlintTp1(r) => r.reset(),
             Self::FlintTp2(tp) => {
                 tp.cmd_tx.send(FlRank1Cmd::Reset)?;
@@ -1429,6 +2165,13 @@ impl CudaEngine {
                 tp.cmd_tx.send(Q4Rank1Cmd::PrimePrefix { prefix: prefix.to_vec() })?;
                 let r0 = tp.rank0.prime_prefix(prefix);
                 let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
+            Self::Qwen4Pp(pp) => {
+                pp.send_all(|_, _| Q4PpCmd::PrimePrefix { prefix: prefix.to_vec() })?;
+                let r0 = pp.lead.prime_prefix(prefix);
+                let r1 = pp.wait_all_ok();
                 r1?;
                 r0
             }
@@ -1465,6 +2208,16 @@ impl CudaEngine {
                 })?;
                 let r0 = tp.rank0.restore_prefix_or_reset(prompt, need_mtp);
                 let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
+            Self::Qwen4Pp(pp) => {
+                pp.send_all(|s, _| Q4PpCmd::RestorePrefixOrReset {
+                    prompt: prompt.to_vec(),
+                    need_mtp: need_mtp && s + 1 == pp.pp_stages,
+                })?;
+                let r0 = pp.lead.restore_prefix_or_reset(prompt, need_mtp);
+                let r1 = pp.wait_all_ok();
                 r1?;
                 r0
             }
@@ -1514,6 +2267,16 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Qwen4Pp(pp) => {
+                pp.send_all(|s, _| Q4PpCmd::Prefill {
+                    ids: ids.to_vec(),
+                    with_mtp: capture_taps && s + 1 == pp.pp_stages,
+                })?;
+                let r0 = pp.lead.prefill(ids, capture_taps);
+                let r1 = pp.wait_all_ok();
+                r1?;
+                r0
+            }
             Self::FlintTp1(r) => r.prefill(ids),
             Self::FlintTp2(tp) => {
                 tp.cmd_tx.send(FlRank1Cmd::Prefill { ids: ids.to_vec() })?;
@@ -1551,6 +2314,13 @@ impl CudaEngine {
                 tp.cmd_tx.send(Q4Rank1Cmd::StepLogits { tok, pos })?;
                 let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
                 let l1 = tp.wait_logits()?;
+                l0.extend_from_slice(&l1);
+                Ok((arg, l0))
+            }
+            Self::Qwen4Pp(pp) => {
+                pp.send_all(|_, _| Q4PpCmd::StepLogits { tok, pos })?;
+                let (arg, mut l0) = pp.lead.step_logits(tok, pos)?;
+                let l1 = pp.wait_all_and_peer_logits()?;
                 l0.extend_from_slice(&l1);
                 Ok((arg, l0))
             }
@@ -1599,6 +2369,13 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Qwen4Pp(pp) => {
+                pp.send_all(|_, _| Q4PpCmd::StepM1 { tok, pos })?;
+                let r0 = pp.lead.step_m1(tok, pos);
+                let r1 = pp.wait_all_ok();
+                r1?;
+                r0
+            }
             Self::FlintTp1(r) => r.step_m1(tok, pos),
             Self::FlintTp2(tp) => {
                 tp.cmd_tx.send(FlRank1Cmd::StepM1 { tok, pos })?;
@@ -1636,6 +2413,13 @@ impl CudaEngine {
                 l0.extend_from_slice(&l1);
                 Ok((l0, hit))
             }
+            Self::Qwen4Pp(pp) => {
+                pp.send_all(|_, _| Q4PpCmd::EvalLogits { ids: ids.to_vec() })?;
+                let (mut l0, hit) = pp.lead.eval_local_logits(ids)?;
+                let l1 = pp.wait_all_and_peer_logits()?;
+                l0.extend_from_slice(&l1);
+                Ok((l0, hit))
+            }
             Self::FlintTp1(r) => r.eval_local_logits(ids),
             Self::FlintTp2(tp) => {
                 tp.cmd_tx.send(FlRank1Cmd::EvalLogits { ids: ids.to_vec() })?;
@@ -1662,6 +2446,7 @@ impl CudaEngine {
             Self::InklingTp2(tp) => tp.rank0.last_prefix_hit(),
             Self::Qwen4Tp1 { runner, .. } => runner.last_prefix_hit,
             Self::Qwen4Tp2(tp) => tp.rank0.last_prefix_hit,
+            Self::Qwen4Pp(pp) => pp.lead.last_prefix_hit,
             Self::FlintTp1(r) => r.last_prefix_hit,
             Self::FlintTp2(tp) => tp.rank0.last_prefix_hit,
             Self::Qwen35Tp1 { runner, .. } => runner.last_prefix_hit,
@@ -1812,6 +2597,23 @@ impl CudaEngine {
                     Ok((out, r0?))
                 }
             }
+            Self::Qwen4Pp(pp) => {
+                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let use_mtp = pp.lead.has_mtp
+                    && pp.n_draft > 0
+                    && (greedy || sample.is_some_and(|(sc, _)| Qwen4Cuda::can_stochastic_mtp(sc)));
+                let mut out = Vec::with_capacity(max_new.min(256));
+                let mut wrapped = |t: u32| -> bool {
+                    out.push(t);
+                    sink(t)
+                };
+                let stats = if use_mtp {
+                    pp.generate_mtp(ids, max_new, sample, &mut wrapped)?
+                } else {
+                    pp.generate_plain(ids, max_new, sample, &mut wrapped)?
+                };
+                Ok((out, stats))
+            }
             Self::FlintTp1(r) => {
                 let mut out = Vec::with_capacity(max_new.min(256));
                 let stats = r.generate_stream(ids, max_new, sample, &mut |t| {
@@ -1951,6 +2753,14 @@ impl CudaEngine {
                 r1?;
                 Ok((out, r0?))
             }
+            Self::Qwen4Pp(pp) => {
+                let mut out = Vec::with_capacity(max_new.min(256));
+                let stats = pp.generate_plain(ids, max_new, None, &mut |t| {
+                    out.push(t);
+                    sink(t)
+                })?;
+                Ok((out, stats))
+            }
             _ => self.generate_stream(ids, max_new, None, sink),
         }
     }
@@ -2011,6 +2821,227 @@ impl CudaEngine {
                 r0
             }
             _ => bail!("multi-slot batched decode is only supported on InklingCuda"),
+        }
+    }
+}
+
+// ======================= HF Qwen4 NVFP4 + DFlash2 TP=2 Lockstep Coordinator =======================
+
+enum Q4HfRank1Cmd {
+    Reset,
+    ResetSeqSlot {
+        slot: usize,
+    },
+    EvalLogits {
+        ids: Vec<u32>,
+    },
+    Generate {
+        ids: Vec<u32>,
+        max_new: usize,
+        sample: Option<(CudaSampleCfg, u64)>,
+        gate: Arc<TpSinkGate>,
+    },
+    VramUsed,
+    Shutdown,
+}
+
+enum Q4HfRank1Ack {
+    Ok,
+    Vram(usize),
+    Logits(Vec<f32>),
+    Err(String),
+}
+
+pub struct Tp2Qwen4Hf {
+    rank0: Qwen4HfCuda,
+    cmd_tx: mpsc::SyncSender<Q4HfRank1Cmd>,
+    ack_rx: mpsc::Receiver<Q4HfRank1Ack>,
+    worker: Option<JoinHandle<()>>,
+    comm: Arc<Tp2Comm>,
+    dev_names: [String; 2],
+}
+
+impl Tp2Qwen4Hf {
+    fn spawn(rank0: Qwen4HfCuda, mut rank1: Qwen4HfCuda, comm: Arc<Tp2Comm>) -> Self {
+        let dev_names = [rank0.device_name().to_string(), rank1.device_name().to_string()];
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Q4HfRank1Cmd>(2);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<Q4HfRank1Ack>(2);
+        let worker = std::thread::Builder::new()
+            .name("lunatic-tp-q4hf-rank1".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    let res: Result<Q4HfRank1Ack> = match cmd {
+                        Q4HfRank1Cmd::Shutdown => break,
+                        Q4HfRank1Cmd::Reset => rank1.reset().map(|()| Q4HfRank1Ack::Ok),
+                        Q4HfRank1Cmd::ResetSeqSlot { slot } => {
+                            rank1.reset_seq_slot(slot).map(|()| Q4HfRank1Ack::Ok)
+                        }
+                        Q4HfRank1Cmd::EvalLogits { ids } => {
+                            rank1.eval_logits(&ids).map(Q4HfRank1Ack::Logits)
+                        }
+                        Q4HfRank1Cmd::Generate { ids, max_new, sample, gate } => {
+                            let mut seq = 0u64;
+                            let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
+                            rank1
+                                .generate_stream(&ids, max_new, sc_ref, &mut |_t| {
+                                    seq += 1;
+                                    gate.wait(seq)
+                                })
+                                .map(|_| Q4HfRank1Ack::Ok)
+                        }
+                        Q4HfRank1Cmd::VramUsed => Ok(Q4HfRank1Ack::Vram(rank1.vram_used_bytes())),
+                    };
+                    let msg = match res {
+                        Ok(a) => a,
+                        Err(e) => Q4HfRank1Ack::Err(format!("{e:#}")),
+                    };
+                    if ack_tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn TP q4hf rank1 thread");
+
+        Self {
+            rank0,
+            cmd_tx,
+            ack_rx,
+            worker: Some(worker),
+            comm,
+            dev_names,
+        }
+    }
+
+    pub fn open(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let devs = resolve_tp_devices(2, devices_spec)?;
+        let (r0, r1, comm) = Qwen4HfCuda::open_tp2(dir, draft_path, [devs[0], devs[1]], ctx_len, chunk, opts)?;
+        Ok(Self::spawn(r0, r1, comm))
+    }
+
+    pub fn open_simulated_on_single_gpu(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        dev: Device,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+    ) -> Result<Self> {
+        let (r0, r1, comm) = Qwen4HfCuda::open_tp2_simulated_on_single_gpu(dir, draft_path, dev, ctx_len, chunk, opts)?;
+        Ok(Self::spawn(r0, r1, comm))
+    }
+
+    fn wait_ok(&self) -> Result<()> {
+        match self.ack_rx.recv().context("TP q4hf rank 1 worker disconnected")? {
+            Q4HfRank1Ack::Ok | Q4HfRank1Ack::Vram(_) | Q4HfRank1Ack::Logits(_) => Ok(()),
+            Q4HfRank1Ack::Err(e) => bail!("TP q4hf rank 1 error: {e}"),
+        }
+    }
+
+    pub fn has_draft(&self) -> bool {
+        self.rank0.has_draft()
+    }
+
+    pub fn kv_fp8(&self) -> bool {
+        self.rank0.kv_fp8()
+    }
+
+    pub fn num_slots(&self) -> usize {
+        self.rank0.num_slots()
+    }
+
+    pub fn slot_ctx_cap(&self) -> usize {
+        self.rank0.slot_ctx_cap()
+    }
+
+    pub fn device_names(&self) -> &[String; 2] {
+        &self.dev_names
+    }
+
+    pub fn transport_mode(&self) -> TpTransportMode {
+        self.comm.mode
+    }
+
+    pub fn vram_used_bytes_per_rank(&self) -> Result<[usize; 2]> {
+        let v0 = self.rank0.vram_used_bytes();
+        self.cmd_tx.send(Q4HfRank1Cmd::VramUsed)?;
+        match self.ack_rx.recv().context("TP q4hf rank 1 disconnected")? {
+            Q4HfRank1Ack::Vram(v1) => Ok([v0, v1]),
+            Q4HfRank1Ack::Err(e) => bail!("TP q4hf rank 1 error: {e}"),
+            _ => bail!("unexpected ack for VramUsed"),
+        }
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.cmd_tx.send(Q4HfRank1Cmd::Reset)?;
+        let r0 = self.rank0.reset();
+        let r1 = self.wait_ok();
+        r1?;
+        r0
+    }
+
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        self.cmd_tx.send(Q4HfRank1Cmd::ResetSeqSlot { slot })?;
+        let r0 = self.rank0.reset_seq_slot(slot);
+        let r1 = self.wait_ok();
+        r1?;
+        r0
+    }
+
+    pub fn eval_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.cmd_tx.send(Q4HfRank1Cmd::EvalLogits { ids: ids.to_vec() })?;
+        let r0 = self.rank0.eval_logits(ids);
+        let r1: Result<Vec<f32>> = match self.ack_rx.recv().context("TP q4hf rank 1 disconnected")? {
+            Q4HfRank1Ack::Logits(v) => Ok(v),
+            Q4HfRank1Ack::Err(e) => bail!("TP q4hf rank 1 error: {e}"),
+            _ => bail!("unexpected ack for EvalLogits"),
+        };
+        let mut full = r0?;
+        full.extend_from_slice(&r1?);
+        Ok(full)
+    }
+
+    pub fn generate_stream(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let gate = Arc::new(TpSinkGate::new());
+        self.cmd_tx.send(Q4HfRank1Cmd::Generate {
+            ids: prompt.to_vec(),
+            max_new,
+            sample: sample.map(|(c, s)| (*c, s)),
+            gate: Arc::clone(&gate),
+        })?;
+        let mut seq = 0u64;
+        let r0 = self.rank0.generate_stream(prompt, max_new, sample, &mut |t| {
+            let keep = sink(t);
+            seq += 1;
+            gate.publish(seq, keep);
+            keep
+        });
+        if r0.is_err() {
+            gate.publish(u64::MAX >> 1, false);
+        }
+        let r1 = self.wait_ok();
+        r1?;
+        r0
+    }
+}
+
+impl Drop for Tp2Qwen4Hf {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(Q4HfRank1Cmd::Shutdown);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
         }
     }
 }

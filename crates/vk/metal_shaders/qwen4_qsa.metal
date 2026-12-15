@@ -70,7 +70,8 @@ inline void store_kv_q8_b6(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-inline float load_kv_b2(device const uint* b2u, uint head_base, uint t, uint warp) {
+inline float load_kv_b2(device const uint* b2u, uint head_base, uint t, uint warp, uint hd) {
+    if (t >= hd) return 0.0f;
     if (KV_Q8 == 0u) {
         half2 p = as_type<half2>(b2u[head_base + (t >> 1u)]);
         return float(((t & 1u) != 0u) ? p.y : p.x);
@@ -188,32 +189,32 @@ kernel void main0(
             uint h = wg;
             uint in_base  = (tok_m * pc.n_head + h) * (2u * hd);
             uint out_base = (tok_m * pc.n_head + h) * hd;
-            float qv = b0f[in_base + t];
-            b5f[out_base + t] = b0f[in_base + hd + t];
+            float qv = (t < hd) ? b0f[in_base + t] : 0.0f;
+            if (t < hd) b5f[out_base + t] = b0f[in_base + hd + t];
             float ss = simd_sum(qv * qv);
             if (lane == 0u) sm[warp] = ss;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float sc = rsqrt(((sm[0]+sm[1]) + (sm[2]+sm[3]) + (sm[4]+sm[5]) + (sm[6]+sm[7])) / float(hd) + pc.f0);
-            qv = qv * sc * b3f[t];
+            if (t < hd) qv = qv * sc * b3f[t];
             uint3 rp = read_mrope_b7(b7u, tok_m, pos);
             qv = apply_partial_imrope(sm_rope, qv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
-            b4f[out_base + t] = qv;
+            if (t < hd) b4f[out_base + t] = qv;
         } else {
             uint h = wg - pc.n_head;
             uint in_base = (tok_m * pc.n_kv + h) * hd;
-            float kv = b1f[in_base + t];
-            float vv = b2f[in_base + t];
+            float kv = (t < hd) ? b1f[in_base + t] : 0.0f;
+            float vv = (t < hd) ? b2f[in_base + t] : 0.0f;
             float ss = simd_sum(kv * kv);
             if (lane == 0u) sm[warp] = ss;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float sc = rsqrt(((sm[0]+sm[1]) + (sm[2]+sm[3]) + (sm[4]+sm[5]) + (sm[6]+sm[7])) / float(hd) + pc.f0);
-            kv = kv * sc * b3f[hd + t];
+            if (t < hd) kv = kv * sc * b3f[hd + t];
             uint3 rp = read_mrope_b7(b7u, tok_m, pos);
             kv = apply_partial_imrope(sm_rope, kv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
             if (KV_Q8 == 0u) {
                 float kv_hi = simd_shuffle_xor(kv, 1u);
                 float vv_hi = simd_shuffle_xor(vv, 1u);
-                if ((t & 1u) == 0u) {
+                if (t < hd && (t & 1u) == 0u) {
                     uint hd2 = hd >> 1u;
                     uint slot_stride = 2u * pc.n_kv * hd2;
                     uint base = (pc.layer * pc.ctx + pos) * slot_stride;
@@ -437,7 +438,7 @@ kernel void main0(
         uint gqa_rep = pc.n_head / pc.n_kv;
         uint kvh = h / gqa_rep;
         uint q_off = (tok_m * pc.n_head + h) * hd;
-        float qv = b0f[q_off + t] * pc.f0;
+        float qv = (t < hd) ? (b0f[q_off + t] * pc.f0) : 0.0f;
 
         uint head_u32 = (KV_Q8 != 0u) ? 68u : hd2;
         uint slot_stride = 2u * pc.n_kv * head_u32;
@@ -452,14 +453,14 @@ kernel void main0(
         if (n_pool <= pc.top_blk) {
             for (uint p = 0u; p <= pos; ++p) {
                 uint p_off = p * slot_stride;
-                float prod = simd_sum(qv * load_kv_b2(b2u, k_layer_base + p_off, t, warp));
+                float prod = simd_sum(qv * load_kv_b2(b2u, k_layer_base + p_off, t, warp, hd));
                 if (lane == 0u) sm[warp] = prod;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 float score = (sm[0]+sm[1]) + (sm[2]+sm[3]) + (sm[4]+sm[5]) + (sm[6]+sm[7]);
                 float m_new = max(m_max, score);
                 float alpha = exp(m_max - m_new);
                 float w     = exp(score - m_new);
-                acc   = acc * alpha + w * load_kv_b2(b2u, v_layer_base + p_off, t, warp);
+                acc   = acc * alpha + w * load_kv_b2(b2u, v_layer_base + p_off, t, warp, hd);
                 l_sum = l_sum * alpha + w;
                 m_max = m_new;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -469,10 +470,10 @@ kernel void main0(
             for (uint bi = 0u; bi < pc.top_blk; ++bi) {
                 uint p0 = b3u[sb_base + bi] << 2u;
                 uint o0 = p0 * slot_stride, o1 = o0 + slot_stride, o2 = o1 + slot_stride, o3 = o2 + slot_stride;
-                float qk0 = simd_sum(qv * load_kv_b2(b2u, k_layer_base + o0, t, warp));
-                float qk1 = simd_sum(qv * load_kv_b2(b2u, k_layer_base + o1, t, warp));
-                float qk2 = simd_sum(qv * load_kv_b2(b2u, k_layer_base + o2, t, warp));
-                float qk3 = simd_sum(qv * load_kv_b2(b2u, k_layer_base + o3, t, warp));
+                float qk0 = simd_sum(qv * load_kv_b2(b2u, k_layer_base + o0, t, warp, hd));
+                float qk1 = simd_sum(qv * load_kv_b2(b2u, k_layer_base + o1, t, warp, hd));
+                float qk2 = simd_sum(qv * load_kv_b2(b2u, k_layer_base + o2, t, warp, hd));
+                float qk3 = simd_sum(qv * load_kv_b2(b2u, k_layer_base + o3, t, warp, hd));
                 if (lane == 0u) { sm[warp] = qk0; sm1[warp] = qk1; sm2[warp] = qk2; sm3[warp] = qk3; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 float s0 = (sm[0]+sm[1]) + (sm[2]+sm[3]) + (sm[4]+sm[5]) + (sm[6]+sm[7]);
@@ -483,35 +484,37 @@ kernel void main0(
                 float alpha = exp(m_max - m_new);
                 float w0 = exp(s0 - m_new), w1 = exp(s1 - m_new), w2 = exp(s2 - m_new), w3 = exp(s3 - m_new);
                 acc = acc * alpha
-                    + w0 * load_kv_b2(b2u, v_layer_base + o0, t, warp)
-                    + w1 * load_kv_b2(b2u, v_layer_base + o1, t, warp)
-                    + w2 * load_kv_b2(b2u, v_layer_base + o2, t, warp)
-                    + w3 * load_kv_b2(b2u, v_layer_base + o3, t, warp);
+                    + w0 * load_kv_b2(b2u, v_layer_base + o0, t, warp, hd)
+                    + w1 * load_kv_b2(b2u, v_layer_base + o1, t, warp, hd)
+                    + w2 * load_kv_b2(b2u, v_layer_base + o2, t, warp, hd)
+                    + w3 * load_kv_b2(b2u, v_layer_base + o3, t, warp, hd);
                 l_sum = l_sum * alpha + (w0 + w1 + w2 + w3);
                 m_max = m_new;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             for (uint p = (n_pool << 2u); p <= pos; ++p) {
                 uint p_off = p * slot_stride;
-                float prod = simd_sum(qv * load_kv_b2(b2u, k_layer_base + p_off, t, warp));
+                float prod = simd_sum(qv * load_kv_b2(b2u, k_layer_base + p_off, t, warp, hd));
                 if (lane == 0u) sm[warp] = prod;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 float score = (sm[0]+sm[1]) + (sm[2]+sm[3]) + (sm[4]+sm[5]) + (sm[6]+sm[7]);
                 float m_new = max(m_max, score);
                 float alpha = exp(m_max - m_new);
                 float w     = exp(score - m_new);
-                acc   = acc * alpha + w * load_kv_b2(b2u, v_layer_base + p_off, t, warp);
+                acc   = acc * alpha + w * load_kv_b2(b2u, v_layer_base + p_off, t, warp, hd);
                 l_sum = l_sum * alpha + w;
                 m_max = m_new;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
 
-        float gv = b1f[q_off + t];
-        float out_v = (acc / l_sum) / (1.0f + exp(-gv));
-        if (pc.top_blk == 0x7FFFFFFFu) { b1f[q_off + t] = out_v; }
-        uint g = (tok_m * pc.n_head + h) * (hd >> 5u) + warp;
-        warp_quant_store_b6_b7(out_v, lane, g, g, b6u, b7f);
+        float gv = (t < hd) ? b1f[q_off + t] : 0.0f;
+        float out_v = (t < hd) ? ((acc / l_sum) / (1.0f + exp(-gv))) : 0.0f;
+        if (pc.top_blk == 0x7FFFFFFFu && t < hd) { b1f[q_off + t] = out_v; }
+        if (warp < (hd >> 5u)) {
+            uint g = (tok_m * pc.n_head + h) * (hd >> 5u) + warp;
+            warp_quant_store_b6_b7(out_v, lane, g, g, b6u, b7f);
+        }
         return;
     }
 }

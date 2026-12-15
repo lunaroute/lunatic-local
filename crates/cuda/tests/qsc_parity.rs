@@ -490,7 +490,7 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
                 || (m >= 16
                     && matches!(
                         canon,
-                        Canonical::Nvfp4 | Canonical::Bf16 | Canonical::F16 | Canonical::F32
+                        Canonical::Bf16 | Canonical::F16 | Canonical::F32
                     ))
                 || ((16..32).contains(&m) && canon == Canonical::Q6K);
             for mr in 0..m {
@@ -1427,6 +1427,605 @@ fn qsc_m1_splitk_and_moe_imma32_bk128_parity() -> Result<()> {
                     );
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_lowbit_dense_cubins_are_embedded_for_both_sm86_and_sm120a() -> Result<()> {
+    for arch in ["sm_86", "sm_120a"] {
+        let (_a, tbl) = cubins_for_arch(arch).unwrap_or_else(|| panic!("missing cubins for {arch}"));
+        let (_, elf_v) = tbl
+            .iter()
+            .find(|&&(stem, _)| stem == "qsc_gemv")
+            .unwrap_or_else(|| panic!("missing qsc_gemv in {arch}"));
+        let syms_v = cuda::runtime::kernel_names_from_elf(elf_v)?;
+        for fmt in ["iq1s", "iq1m", "iq2xxs", "iq2xs", "iq2s", "iq3xxs", "iq3s", "iq4nl", "q2k", "q3k"] {
+            for sfx in ["m1", "m4"] {
+                let k = format!("qsc_gemv_{fmt}_{sfx}");
+                assert!(syms_v.iter().any(|s| s == &k), "{arch} qsc_gemv missing {k}");
+            }
+        }
+        for fmt in ["iq3s", "iq3xxs", "iq2s", "iq2xxs", "iq4nl", "q3k"] {
+            let k = format!("qsc_gemv_{fmt}_m1_sk");
+            assert!(syms_v.iter().any(|s| s == &k), "{arch} qsc_gemv missing {k}");
+        }
+        let (_, elf_m) = tbl
+            .iter()
+            .find(|&&(stem, _)| stem == "qsc_gemm_imma")
+            .unwrap_or_else(|| panic!("missing qsc_gemm_imma in {arch}"));
+        let syms_m = cuda::runtime::kernel_names_from_elf(elf_m)?;
+        for fmt in ["iq1s", "iq1m", "iq2xxs", "iq2xs", "iq2s", "iq3xxs", "iq3s", "iq4nl", "q2k", "q3k"] {
+            let k = format!("qsc_gemm_imma32_{fmt}_128x128");
+            assert!(syms_m.iter().any(|s| s == &k), "{arch} qsc_gemm_imma missing {k}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_lowbit_dense_parity_all_modes() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let tmp = tempfile::tempdir()?;
+
+    let fmts = [
+        Canonical::Iq1S,
+        Canonical::Iq1M,
+        Canonical::Iq2Xxs,
+        Canonical::Iq2Xs,
+        Canonical::Iq2S,
+        Canonical::Iq3Xxs,
+        Canonical::Iq3S,
+        Canonical::Iq4Nl,
+        Canonical::Q2K,
+        Canonical::Q3K,
+    ];
+    let sk_fmts = [
+        Canonical::Iq3S,
+        Canonical::Iq3Xxs,
+        Canonical::Iq2S,
+        Canonical::Iq2Xxs,
+        Canonical::Iq4Nl,
+        Canonical::Q3K,
+    ];
+
+    for (fi, &canon) in fmts.iter().enumerate() {
+        for &(rows, cols, m_list) in &[
+            (515usize, 256usize, &[1usize][..]),
+            (515usize, 1024usize, &[1usize, 3usize, 64usize][..]),
+        ] {
+            let bytes = finite_quant_blocks(canon, rows * cols / canon.block_elems() as usize, 800 + fi as u64 * 17 + cols as u64);
+            let dims = [cols as u64, rows as u64];
+            let gp = tmp.path().join(format!("lb_{canon:?}_{rows}_{cols}.gguf"));
+            let sp = tmp.path().join(format!("lb_{canon:?}_{rows}_{cols}.qsc"));
+            make_gguf(&gp, &[("w.weight", &dims[..], ggml_type_id(canon), bytes)]);
+            let g = gguf::Gguf::open(&gp)?;
+            sidecar::build(&g, &sp, 4096)?;
+            let sc = sidecar::Sidecar::open(&sp)?;
+            let e = sc.tensor("w.weight").unwrap();
+            let tsc = 0.75f32;
+            let ql = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+
+            for &m in m_list {
+                let mut xb = Vec::with_capacity(m * cols * 2);
+                let mut xf = Vec::with_capacity(m * cols);
+                for r in 0..m {
+                    for c in 0..cols {
+                        let bf = bf16::from_f32((((r * 31 + c) as f32) * 0.037).sin() * 1.15);
+                        xb.extend_from_slice(&bf.to_bits().to_le_bytes());
+                        xf.push(bf.to_f32());
+                    }
+                }
+                let d_x = DeviceBuffer::alloc(&ctx, xb.len())?;
+                d_x.write(0, &xb)?;
+                let d_xq = DeviceBuffer::alloc(&ctx, m * cols)?;
+                let d_xds = DeviceBuffer::alloc(&ctx, m * (cols / 16) * 8)?;
+                let mut qa = cuda::params::QscQuantXArgs {
+                    x_bf16: d_x.ptr(),
+                    x_q8: d_xq.ptr(),
+                    x_ds: d_xds.ptr(),
+                    rows: m as i32,
+                    cols: cols as i32,
+                };
+                unsafe {
+                    kernels.launch("qsc_quant_x_q8_1_16", &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &stream), &mut qa)?;
+                }
+                let d_out = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+                ql.launch_prequant(&kernels, &stream, d_x.ptr(), d_xq.ptr(), d_xds.ptr(), d_out.ptr(), m, 1, 0.0, 0)?;
+                stream.synchronize()?;
+                let mut got = vec![0.0f32; m * rows];
+                d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                let mut sq_err = 0.0f64;
+                for r in 0..m {
+                    let want = gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, cols as u64, &xf[r * cols..(r + 1) * cols]);
+                    for j in 0..rows {
+                        let w = want[j] * tsc;
+                        let g_v = got[r * rows + j];
+                        dot += (g_v as f64) * (w as f64);
+                        na += (g_v as f64).powi(2);
+                        nb += (w as f64).powi(2);
+                        sq_err += ((g_v - w) as f64).powi(2);
+                    }
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                let rel_rmse = (sq_err / nb.max(1e-12)).sqrt();
+                assert!(
+                    cos >= 0.999 && rel_rmse < 1.5e-2,
+                    "lowbit dense {canon:?} rows={rows} cols={cols} m={m}: cos={cos:.6} rel_rmse={rel_rmse:.5}"
+                );
+
+                // Deterministic M=1 split_k = 2 parity
+                if m == 1 && cols == 1024 && sk_fmts.contains(&canon) {
+                    let d_part = DeviceBuffer::alloc(&ctx, 2 * rows * 4)?;
+                    let ok1 = ql.try_launch_m1_splitk(&kernels, &stream, d_x.ptr(), d_xq.ptr(), d_xds.ptr(), d_part.ptr(), 2)?;
+                    assert!(ok1, "expected try_launch_m1_splitk=true for {canon:?}");
+                    stream.synchronize()?;
+                    let mut p1 = vec![0.0f32; 2 * rows];
+                    d_part.read(0, bytemuck::cast_slice_mut(&mut p1))?;
+                    let ok2 = ql.try_launch_m1_splitk(&kernels, &stream, d_x.ptr(), d_xq.ptr(), d_xds.ptr(), d_part.ptr(), 2)?;
+                    assert!(ok2);
+                    stream.synchronize()?;
+                    let mut p2 = vec![0.0f32; 2 * rows];
+                    d_part.read(0, bytemuck::cast_slice_mut(&mut p2))?;
+                    assert_eq!(
+                        bytemuck::cast_slice::<f32, u32>(&p1),
+                        bytemuck::cast_slice::<f32, u32>(&p2),
+                        "split_k=2 must be bit-exact deterministic for {canon:?}"
+                    );
+                    let want = gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, cols as u64, &xf[..cols]);
+                    let mut dot_s = 0.0f64;
+                    let mut na_s = 0.0f64;
+                    let mut nb_s = 0.0f64;
+                    for j in 0..rows {
+                        let g_v = p1[j] + p1[rows + j];
+                        let w = want[j] * tsc;
+                        dot_s += (g_v as f64) * (w as f64);
+                        na_s += (g_v as f64).powi(2);
+                        nb_s += (w as f64).powi(2);
+                    }
+                    let cos_s = dot_s / (na_s.sqrt() * nb_s.sqrt()).max(1e-12);
+                    assert!(cos_s >= 0.999, "split_k=2 {canon:?}: cos={cos_s:.6}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_moe_q2k_q3k_q6k_parity_and_cubins() -> Result<()> {
+    for arch in ["sm_86", "sm_120a"] {
+        let (_a, tbl) = cubins_for_arch(arch).unwrap_or_else(|| panic!("missing cubins for {arch}"));
+        let (_, elf_v) = tbl.iter().find(|&&(s, _)| s == "qsc_gemv").unwrap();
+        let syms_v = cuda::runtime::kernel_names_from_elf(elf_v)?;
+        let (_, elf_m) = tbl.iter().find(|&&(s, _)| s == "qsc_gemm_imma").unwrap();
+        let syms_m = cuda::runtime::kernel_names_from_elf(elf_m)?;
+        for fmt in ["q2k", "q3k", "q6k"] {
+            for side in ["w13", "w2"] {
+                for sfx in ["m1", "dp4a"] {
+                    let k = format!("qsc_moe_{side}_{fmt}_{sfx}");
+                    assert!(syms_v.iter().any(|s| s == &k), "{arch} qsc_gemv missing {k}");
+                }
+                let km = format!("qsc_moe_{side}_{fmt}_imma32");
+                assert!(syms_m.iter().any(|s| s == &km), "{arch} qsc_gemm_imma missing {km}");
+            }
+        }
+    }
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    use cuda::qsc_cuda::QscMoeExperts;
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let tmp = tempfile::tempdir()?;
+
+    let (hidden, inter, n_exp, top_k) = (512usize, 256usize, 16usize, 4usize);
+    for (fi, &canon) in [Canonical::Q2K, Canonical::Q3K, Canonical::Q6K].iter().enumerate() {
+        let g_b = finite_quant_blocks(canon, n_exp * inter * hidden / canon.block_elems() as usize, 910 + fi as u64 * 3);
+        let u_b = finite_quant_blocks(canon, n_exp * inter * hidden / canon.block_elems() as usize, 911 + fi as u64 * 3);
+        let d_b = finite_quant_blocks(canon, n_exp * hidden * inter / canon.block_elems() as usize, 912 + fi as u64 * 3);
+        let dims_gu = [hidden as u64, inter as u64, n_exp as u64];
+        let dims_dn = [inter as u64, hidden as u64, n_exp as u64];
+        let gp = tmp.path().join(format!("moe_k_{canon:?}.gguf"));
+        let sp = tmp.path().join(format!("moe_k_{canon:?}.qsc"));
+        make_gguf(
+            &gp,
+            &[
+                ("g.weight", &dims_gu[..], ggml_type_id(canon), g_b),
+                ("u.weight", &dims_gu[..], ggml_type_id(canon), u_b),
+                ("d.weight", &dims_dn[..], ggml_type_id(canon), d_b),
+            ],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let eg = sc.tensor("g.weight").unwrap();
+        let eu = sc.tensor("u.weight").unwrap();
+        let ed = sc.tensor("d.weight").unwrap();
+        let exps = QscMoeExperts::upload_split_gate_up(
+            &ctx, &sc, "g.weight", "u.weight", None, None, "d.weight", None, n_exp, inter, hidden, 0, 1, false,
+        )?;
+        let (cpb, ppb) = cuda::qsc_cuda::stream_bytes_per_block(canon);
+        let bpr_g = hidden / canon.block_elems() as usize;
+        let bpr_d = inter / canon.block_elems() as usize;
+
+        for &tokens in &[1usize, 3usize, 64usize] {
+            for &act_kind in &[1i32, 0i32] {
+                let total_pairs = tokens * top_k;
+                let mut x_bf16 = Vec::with_capacity(tokens * hidden * 2);
+                let mut x_f32 = Vec::with_capacity(tokens);
+                for t in 0..tokens {
+                    let mut row = Vec::with_capacity(hidden);
+                    for c in 0..hidden {
+                        let bf = bf16::from_f32((((t * 19 + c) as f32) * 0.041).sin() * 1.1);
+                        x_bf16.extend_from_slice(&bf.to_bits().to_le_bytes());
+                        row.push(bf.to_f32());
+                    }
+                    x_f32.push(row);
+                }
+                let mut per_exp: Vec<Vec<usize>> = vec![Vec::new(); n_exp];
+                let mut pair_exp = vec![0usize; total_pairs];
+                let mut weights = vec![0.0f32; total_pairs];
+                for t in 0..tokens {
+                    for k_i in 0..top_k {
+                        let pid = t * top_k + k_i;
+                        let eid = (t * 3 + k_i * 5) % n_exp;
+                        per_exp[eid].push(pid);
+                        pair_exp[pid] = eid;
+                        weights[pid] = 0.2 + 0.1 * (k_i as f32);
+                    }
+                }
+                let mut eoff = vec![0i32; n_exp + 1];
+                let mut dst2src = Vec::with_capacity(total_pairs);
+                for eid in 0..n_exp {
+                    eoff[eid] = dst2src.len() as i32;
+                    for &pid in &per_exp[eid] {
+                        dst2src.push(pid as i32);
+                    }
+                }
+                eoff[n_exp] = dst2src.len() as i32;
+
+                let d_x = DeviceBuffer::alloc(&ctx, x_bf16.len())?;
+                d_x.write(0, &x_bf16)?;
+                let d_xq = DeviceBuffer::alloc(&ctx, tokens * hidden)?;
+                let d_xds = DeviceBuffer::alloc(&ctx, tokens * (hidden / 16) * 8)?;
+                let mut qa = cuda::params::QscQuantXArgs {
+                    x_bf16: d_x.ptr(),
+                    x_q8: d_xq.ptr(),
+                    x_ds: d_xds.ptr(),
+                    rows: tokens as i32,
+                    cols: hidden as i32,
+                };
+                unsafe {
+                    kernels.launch("qsc_quant_x_q8_1_16", &LaunchConfig::new([tokens as u32, 1, 1], [128, 1, 1], &stream), &mut qa)?;
+                }
+                let d_dst2src = DeviceBuffer::alloc(&ctx, dst2src.len() * 4)?;
+                d_dst2src.write(0, bytemuck::cast_slice(&dst2src))?;
+                let d_eoff = DeviceBuffer::alloc(&ctx, eoff.len() * 4)?;
+                d_eoff.write(0, bytemuck::cast_slice(&eoff))?;
+                let d_wts = DeviceBuffer::alloc(&ctx, weights.len() * 4)?;
+                d_wts.write(0, bytemuck::cast_slice(&weights))?;
+                let d_mid_q8 = DeviceBuffer::alloc(&ctx, total_pairs * inter)?;
+                let d_mid_ds = DeviceBuffer::alloc(&ctx, total_pairs * (inter / 16) * 8)?;
+                let d_part = DeviceBuffer::alloc(&ctx, total_pairs * hidden * 4)?;
+
+                let (gcap, ucap) = if act_kind == 0 { (7.0f32, 7.0f32) } else { (0.0, 0.0) };
+                exps.launch_prequant(
+                    &kernels, &stream, d_x.ptr(), d_xq.ptr(), d_xds.ptr(),
+                    d_dst2src.ptr(), d_eoff.ptr(), d_wts.ptr(),
+                    d_mid_q8.ptr(), d_mid_ds.ptr(), d_part.ptr(),
+                    tokens, top_k, act_kind, gcap, ucap,
+                )?;
+                stream.synchronize()?;
+                let mut got = vec![0.0f32; total_pairs * hidden];
+                d_part.read(0, bytemuck::cast_slice_mut(&mut got))?;
+
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for pid in 0..total_pairs.min(24) {
+                    let t = pid / top_k;
+                    let eid = pair_exp[pid];
+                    let gc = &sc.codes(eg)[eid * inter * bpr_g * cpb..(eid + 1) * inter * bpr_g * cpb];
+                    let gp_s = &sc.params(eg)[eid * inter * bpr_g * ppb..(eid + 1) * inter * bpr_g * ppb];
+                    let uc = &sc.codes(eu)[eid * inter * bpr_g * cpb..(eid + 1) * inter * bpr_g * cpb];
+                    let up_s = &sc.params(eu)[eid * inter * bpr_g * ppb..(eid + 1) * inter * bpr_g * ppb];
+                    let dc = &sc.codes(ed)[eid * hidden * bpr_d * cpb..(eid + 1) * hidden * bpr_d * cpb];
+                    let dp_s = &sc.params(ed)[eid * hidden * bpr_d * ppb..(eid + 1) * hidden * bpr_d * ppb];
+                    let gate = gemv_ref_f32(canon, gc, gp_s, inter as u64, hidden as u64, &x_f32[t]);
+                    let up = gemv_ref_f32(canon, uc, up_s, inter as u64, hidden as u64, &x_f32[t]);
+                    let mid: Vec<f32> = gate
+                        .iter()
+                        .zip(&up)
+                        .map(|(&gv, &uv)| {
+                            if act_kind == 0 {
+                                let g = if gcap > 0.0 { gcap * (gv / gcap).tanh() } else { gv };
+                                let act = g / (1.0 + (-gv).exp());
+                                let lin = if ucap > 0.0 { ucap * (uv / ucap).tanh() } else { uv };
+                                act * lin
+                            } else {
+                                (gv / (1.0 + (-gv).exp())) * uv
+                            }
+                        })
+                        .collect();
+                    let down = gemv_ref_f32(canon, dc, dp_s, hidden as u64, inter as u64, &mid);
+                    for h_i in 0..hidden {
+                        let w = down[h_i] * weights[pid];
+                        let g_v = got[pid * hidden + h_i];
+                        dot += (g_v as f64) * (w as f64);
+                        na += (g_v as f64).powi(2);
+                        nb += (w as f64).powi(2);
+                    }
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                assert!(
+                    cos >= 0.999,
+                    "MoE {canon:?} tokens={tokens} act={act_kind}: cos={cos:.6}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_nvfp4_sm120_cubins_embedded() -> Result<()> {
+    for arch in ["sm_86", "sm_120a"] {
+        let (_a, tbl) = cubins_for_arch(arch).unwrap_or_else(|| panic!("missing cubins for {arch}"));
+        let (_, elf_m) = tbl.iter().find(|&&(s, _)| s == "qsc_gemm_imma").unwrap();
+        let syms = cuda::runtime::kernel_names_from_elf(elf_m)?;
+        for expected in [
+            "qsc_gemm_imma32_nvfp4_128x128",
+            "qsc_gemm_nvfp4_sm120_128x128",
+            "qsc_moe_w13_nvfp4_sm120",
+            "qsc_moe_w2_nvfp4_sm120",
+        ] {
+            assert!(syms.iter().any(|s| s == expected), "{arch} qsc_gemm_imma missing {expected}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_nvfp4_sm120_dense_and_moe_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    use cuda::qsc_cuda::QscMoeExperts;
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let tmp = tempfile::tempdir()?;
+
+    // 1. Dense NVFP4 sm_120a prefill (aligned M=64 & unaligned M=129, unaligned N=515, K=2048, tensor_scale=0.65)
+    {
+        let canon = Canonical::Nvfp4;
+        let (rows, cols) = (515usize, 2048usize);
+        let tsc = 0.65f32;
+        let bytes = finite_quant_blocks(canon, rows * cols / 64, 1201);
+        let dims = [cols as u64, rows as u64];
+        let gp = tmp.path().join("nvfp4_sm120_dense.gguf");
+        let sp = tmp.path().join("nvfp4_sm120_dense.qsc");
+        make_gguf(&gp, &[("w.weight", &dims[..], ggml_type_id(canon), bytes)]);
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let e = sc.tensor("w.weight").unwrap();
+        let ql = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+
+        for &m in &[64usize, 129usize] {
+            let mut xb = Vec::with_capacity(m * cols * 2);
+            let mut xf = Vec::with_capacity(m * cols);
+            for r in 0..m {
+                for c in 0..cols {
+                    let bf = bf16::from_f32((((r * 23 + c) as f32) * 0.031).sin() * 1.25);
+                    xb.extend_from_slice(&bf.to_bits().to_le_bytes());
+                    xf.push(bf.to_f32());
+                }
+            }
+            let d_x = DeviceBuffer::alloc(&ctx, xb.len())?;
+            d_x.write(0, &xb)?;
+            let d_out = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+            let d_sk = DeviceBuffer::alloc(&ctx, 4 * m * rows * 4)?;
+
+            // Run twice with split_k scratch to verify bit-exact determinism + parity
+            ql.launch_prequant_ex(&kernels, &stream, d_x.ptr(), 0, 0, d_out.ptr(), m, 1, 0.0, 0, Some((d_sk.ptr(), d_sk.len())))?;
+            stream.synchronize()?;
+            let mut got1 = vec![0.0f32; m * rows];
+            d_out.read(0, bytemuck::cast_slice_mut(&mut got1))?;
+
+            ql.launch_prequant_ex(&kernels, &stream, d_x.ptr(), 0, 0, d_out.ptr(), m, 1, 0.0, 0, Some((d_sk.ptr(), d_sk.len())))?;
+            stream.synchronize()?;
+            let mut got2 = vec![0.0f32; m * rows];
+            d_out.read(0, bytemuck::cast_slice_mut(&mut got2))?;
+            assert_eq!(
+                bytemuck::cast_slice::<f32, u32>(&got1),
+                bytemuck::cast_slice::<f32, u32>(&got2),
+                "sm120 NVFP4 dense m={m} must be bit-exact deterministic"
+            );
+
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for r in 0..m {
+                let want = gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, cols as u64, &xf[r * cols..(r + 1) * cols]);
+                for j in 0..rows {
+                    let w = want[j] * tsc;
+                    let gv = got1[r * rows + j];
+                    dot += (gv as f64) * (w as f64);
+                    na += (gv as f64).powi(2);
+                    nb += (w as f64).powi(2);
+                }
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            assert!(cos >= 0.992, "sm120 NVFP4 dense m={m}: cos={cos:.6}");
+        }
+    }
+
+    // 2. MoE NVFP4 sm_120a prefill (`tokens=64, hidden=2048, inter=512, top_k=6, n_exp=32`, non-1.0 per-expert scales, SwiGLU + SiTU)
+    {
+        let canon = Canonical::Nvfp4;
+        let (hidden, inter, n_exp, top_k, tokens) = (2048usize, 512usize, 32usize, 6usize, 64usize);
+        let total_pairs = tokens * top_k;
+        let g_b = finite_quant_blocks(canon, n_exp * inter * hidden / 64, 1210);
+        let u_b = finite_quant_blocks(canon, n_exp * inter * hidden / 64, 1211);
+        let d_b = finite_quant_blocks(canon, n_exp * hidden * inter / 64, 1212);
+        let g_sc: Vec<f32> = (0..n_exp).map(|i| 0.5 + 0.03 * (i as f32)).collect();
+        let u_sc: Vec<f32> = (0..n_exp).map(|i| 0.7 + 0.02 * (i as f32)).collect();
+        let d_sc: Vec<f32> = (0..n_exp).map(|i| 0.6 + 0.025 * (i as f32)).collect();
+        let dims_gu = [hidden as u64, inter as u64, n_exp as u64];
+        let dims_dn = [inter as u64, hidden as u64, n_exp as u64];
+        let gp = tmp.path().join("nvfp4_sm120_moe.gguf");
+        let sp = tmp.path().join("nvfp4_sm120_moe.qsc");
+        make_gguf(
+            &gp,
+            &[
+                ("g.weight", &dims_gu[..], ggml_type_id(canon), g_b),
+                ("u.weight", &dims_gu[..], ggml_type_id(canon), u_b),
+                ("d.weight", &dims_dn[..], ggml_type_id(canon), d_b),
+            ],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let eg = sc.tensor("g.weight").unwrap();
+        let eu = sc.tensor("u.weight").unwrap();
+        let ed = sc.tensor("d.weight").unwrap();
+        let exps = QscMoeExperts::upload_split_gate_up(
+            &ctx, &sc, "g.weight", "u.weight", Some(&g_sc), Some(&u_sc), "d.weight", Some(&d_sc),
+            n_exp, inter, hidden, 0, 1, false,
+        )?;
+        let (cpb, ppb) = cuda::qsc_cuda::stream_bytes_per_block(canon);
+        let bpr_g = hidden / 64;
+        let bpr_d = inter / 64;
+
+        let mut x_bf16 = Vec::with_capacity(tokens * hidden * 2);
+        let mut x_f32 = Vec::with_capacity(tokens);
+        for t in 0..tokens {
+            let mut row = Vec::with_capacity(hidden);
+            for c in 0..hidden {
+                let bf = bf16::from_f32((((t * 17 + c) as f32) * 0.029).sin() * 1.1);
+                x_bf16.extend_from_slice(&bf.to_bits().to_le_bytes());
+                row.push(bf.to_f32());
+            }
+            x_f32.push(row);
+        }
+        let mut per_exp: Vec<Vec<usize>> = vec![Vec::new(); n_exp];
+        let mut pair_exp = vec![0usize; total_pairs];
+        let mut weights = vec![0.0f32; total_pairs];
+        for t in 0..tokens {
+            for k_i in 0..top_k {
+                let pid = t * top_k + k_i;
+                let eid = (t * 5 + k_i * 7) % n_exp;
+                per_exp[eid].push(pid);
+                pair_exp[pid] = eid;
+                weights[pid] = 0.15 + 0.08 * (k_i as f32);
+            }
+        }
+        let mut eoff = vec![0i32; n_exp + 1];
+        let mut dst2src = Vec::with_capacity(total_pairs);
+        for eid in 0..n_exp {
+            eoff[eid] = dst2src.len() as i32;
+            for &pid in &per_exp[eid] {
+                dst2src.push(pid as i32);
+            }
+        }
+        eoff[n_exp] = dst2src.len() as i32;
+
+        let d_x = DeviceBuffer::alloc(&ctx, x_bf16.len())?;
+        d_x.write(0, &x_bf16)?;
+        let d_xq = DeviceBuffer::alloc(&ctx, tokens * hidden)?;
+        let d_xds = DeviceBuffer::alloc(&ctx, tokens * (hidden / 16) * 8)?;
+        let d_dst2src = DeviceBuffer::alloc(&ctx, dst2src.len() * 4)?;
+        d_dst2src.write(0, bytemuck::cast_slice(&dst2src))?;
+        let d_eoff = DeviceBuffer::alloc(&ctx, eoff.len() * 4)?;
+        d_eoff.write(0, bytemuck::cast_slice(&eoff))?;
+        let d_wts = DeviceBuffer::alloc(&ctx, weights.len() * 4)?;
+        d_wts.write(0, bytemuck::cast_slice(&weights))?;
+        let d_mid_q8 = DeviceBuffer::alloc(&ctx, total_pairs * inter)?;
+        let d_mid_ds = DeviceBuffer::alloc(&ctx, total_pairs * (inter / 16) * 8)?;
+        let d_part = DeviceBuffer::alloc(&ctx, total_pairs * hidden * 4)?;
+
+        // Force the sm_120a MoE NVFP4 kernel even on small synthetic M so parity is verified on GPU.
+        unsafe { std::env::set_var("LUNATIC_FORCE_SM120_NVFP4_MOE", "1"); }
+        for &act_kind in &[1i32, 0i32] {
+            let (gcap, ucap) = if act_kind == 0 { (7.0f32, 7.0f32) } else { (0.0, 0.0) };
+            exps.launch_prequant(
+                &kernels, &stream, d_x.ptr(), d_xq.ptr(), d_xds.ptr(),
+                d_dst2src.ptr(), d_eoff.ptr(), d_wts.ptr(),
+                d_mid_q8.ptr(), d_mid_ds.ptr(), d_part.ptr(),
+                tokens, top_k, act_kind, gcap, ucap,
+            )?;
+            stream.synchronize()?;
+            let mut got = vec![0.0f32; total_pairs * hidden];
+            d_part.read(0, bytemuck::cast_slice_mut(&mut got))?;
+
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for pid in 0..16usize {
+                let t = pid / top_k;
+                let eid = pair_exp[pid];
+                let gc = &sc.codes(eg)[eid * inter * bpr_g * cpb..(eid + 1) * inter * bpr_g * cpb];
+                let gp_s = &sc.params(eg)[eid * inter * bpr_g * ppb..(eid + 1) * inter * bpr_g * ppb];
+                let uc = &sc.codes(eu)[eid * inter * bpr_g * cpb..(eid + 1) * inter * bpr_g * cpb];
+                let up_s = &sc.params(eu)[eid * inter * bpr_g * ppb..(eid + 1) * inter * bpr_g * ppb];
+                let dc = &sc.codes(ed)[eid * hidden * bpr_d * cpb..(eid + 1) * hidden * bpr_d * cpb];
+                let dp_s = &sc.params(ed)[eid * hidden * bpr_d * ppb..(eid + 1) * hidden * bpr_d * ppb];
+                let gate: Vec<f32> = gemv_ref_f32(canon, gc, gp_s, inter as u64, hidden as u64, &x_f32[t])
+                    .into_iter()
+                    .map(|v| v * g_sc[eid])
+                    .collect();
+                let up: Vec<f32> = gemv_ref_f32(canon, uc, up_s, inter as u64, hidden as u64, &x_f32[t])
+                    .into_iter()
+                    .map(|v| v * u_sc[eid])
+                    .collect();
+                let mid: Vec<f32> = gate
+                    .iter()
+                    .zip(&up)
+                    .map(|(&gv, &uv)| {
+                        if act_kind == 0 {
+                            let g = gcap * (gv / gcap).tanh();
+                            let act = g / (1.0 + (-gv).exp());
+                            let lin = ucap * (uv / ucap).tanh();
+                            act * lin
+                        } else {
+                            (gv / (1.0 + (-gv).exp())) * uv
+                        }
+                    })
+                    .collect();
+                let down = gemv_ref_f32(canon, dc, dp_s, hidden as u64, inter as u64, &mid);
+                for h_i in 0..hidden {
+                    let w = down[h_i] * d_sc[eid] * weights[pid];
+                    let gv = got[pid * hidden + h_i];
+                    dot += (gv as f64) * (w as f64);
+                    na += (gv as f64).powi(2);
+                    nb += (w as f64).powi(2);
+                }
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            // Cascaded double-4-bit (E2M1 -> act -> E2M1) theoretical SQNR floor is ~0.985 vs FP32 reference.
+            assert!(cos >= 0.985, "sm120 NVFP4 MoE act={act_kind}: cos={cos:.6}");
         }
     }
     Ok(())

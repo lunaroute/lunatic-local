@@ -107,7 +107,8 @@ void store_kv_q8_b6(uint head_base, float val, uint t, uint warp, uint lane) {
     barrier();
 }
 
-float load_kv_b2(uint head_base, uint t, uint warp) {
+float load_kv_b2(uint head_base, uint t, uint warp, uint hd) {
+    if (t >= hd) { return 0.0; }
     if (KV_Q8 == 0u) {
         vec2 p = unpackHalf2x16(b2u.u[head_base + (t >> 1u)]);
         return ((t & 1u) != 0u) ? p.y : p.x;
@@ -195,32 +196,32 @@ void main() {
             uint h = wg;
             uint in_base = (tok_m * pc.n_head + h) * (2u * hd);
             uint out_base = (tok_m * pc.n_head + h) * hd;
-            float qv = b0f.f[in_base + t];
-            b5f.f[out_base + t] = b0f.f[in_base + hd + t];
+            float qv = (t < hd) ? b0f.f[in_base + t] : 0.0;
+            if (t < hd) { b5f.f[out_base + t] = b0f.f[in_base + hd + t]; }
             float ss = warp_sum(qv * qv);
             if (lane == 0u) { sm[warp] = ss; }
             barrier();
             float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7]) / float(hd) + pc.f0);
-            qv = qv * sc * b3f.f[t];
+            if (t < hd) { qv = qv * sc * b3f.f[t]; }
             uvec3 rp = read_mrope_b7(tok_m, pos);
             qv = apply_partial_imrope(qv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
-            b4f.f[out_base + t] = qv;
+            if (t < hd) { b4f.f[out_base + t] = qv; }
         } else {
             uint h = wg - pc.n_head;
             uint in_base = (tok_m * pc.n_kv + h) * hd;
-            float kv = b1f.f[in_base + t];
-            float vv = b2f.f[in_base + t];
+            float kv = (t < hd) ? b1f.f[in_base + t] : 0.0;
+            float vv = (t < hd) ? b2f.f[in_base + t] : 0.0;
             float ss = warp_sum(kv * kv);
             if (lane == 0u) { sm[warp] = ss; }
             barrier();
             float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7]) / float(hd) + pc.f0);
-            kv = kv * sc * b3f.f[hd + t];
+            if (t < hd) { kv = kv * sc * b3f.f[hd + t]; }
             uvec3 rp = read_mrope_b7(tok_m, pos);
             kv = apply_partial_imrope(kv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
             if (KV_Q8 == 0u) {
                 float kv_hi = subgroupShuffleXor(kv, 1u);
                 float vv_hi = subgroupShuffleXor(vv, 1u);
-                if ((t & 1u) == 0u) {
+                if (t < hd && (t & 1u) == 0u) {
                     uint hd2 = hd >> 1u;
                     uint slot_stride = 2u * pc.n_kv * hd2;
                     uint base = (pc.layer * pc.ctx + pos) * slot_stride;
@@ -455,7 +456,7 @@ void main() {
         uint gqa_rep = pc.n_head / pc.n_kv;
         uint kvh = h / gqa_rep;
         uint q_off = (tok_m * pc.n_head + h) * hd;
-        float qv = b0f.f[q_off + t] * (pc.f0 * 1.4426950408889634); // pre-scale q by (1/sqrt(hd)) * log2(e) for native exp2!
+        float qv = (t < hd) ? (b0f.f[q_off + t] * (pc.f0 * 1.4426950408889634)) : 0.0; // pre-scale q by (1/sqrt(hd)) * log2(e) for native exp2!
 
         uint head_u32 = (KV_Q8 != 0u) ? 68u : hd2;
         uint slot_stride = 2u * pc.n_kv * head_u32;
@@ -471,7 +472,7 @@ void main() {
             // Dense causal attention over 0..=pos
             for (uint p = 0u; p <= pos; ++p) {
                 uint p_off = p * slot_stride;
-                float kv = load_kv_b2(k_layer_base + p_off, t, warp);
+                float kv = load_kv_b2(k_layer_base + p_off, t, warp, hd);
                 float prod = warp_sum(qv * kv);
                 if (lane == 0u) { sm[warp] = prod; }
                 barrier();
@@ -479,7 +480,7 @@ void main() {
                 float m_new = max(m_max, score);
                 float alpha = exp2(m_max - m_new);
                 float w = exp2(score - m_new);
-                float vv = load_kv_b2(v_layer_base + p_off, t, warp);
+                float vv = load_kv_b2(v_layer_base + p_off, t, warp, hd);
                 acc = acc * alpha + w * vv;
                 l_sum = l_sum * alpha + w;
                 m_max = m_new;
@@ -494,10 +495,10 @@ void main() {
                 uint o1 = o0 + slot_stride;
                 uint o2 = o1 + slot_stride;
                 uint o3 = o2 + slot_stride;
-                float qk0 = warp_sum(qv * load_kv_b2(k_layer_base + o0, t, warp));
-                float qk1 = warp_sum(qv * load_kv_b2(k_layer_base + o1, t, warp));
-                float qk2 = warp_sum(qv * load_kv_b2(k_layer_base + o2, t, warp));
-                float qk3 = warp_sum(qv * load_kv_b2(k_layer_base + o3, t, warp));
+                float qk0 = warp_sum(qv * load_kv_b2(k_layer_base + o0, t, warp, hd));
+                float qk1 = warp_sum(qv * load_kv_b2(k_layer_base + o1, t, warp, hd));
+                float qk2 = warp_sum(qv * load_kv_b2(k_layer_base + o2, t, warp, hd));
+                float qk3 = warp_sum(qv * load_kv_b2(k_layer_base + o3, t, warp, hd));
                 if (lane == 0u) {
                     sm[warp]  = qk0;
                     sm1[warp] = qk1;
@@ -515,10 +516,10 @@ void main() {
                 float w1 = exp2(s1 - m_new);
                 float w2 = exp2(s2 - m_new);
                 float w3 = exp2(s3 - m_new);
-                float v0 = load_kv_b2(v_layer_base + o0, t, warp);
-                float v1 = load_kv_b2(v_layer_base + o1, t, warp);
-                float v2 = load_kv_b2(v_layer_base + o2, t, warp);
-                float v3 = load_kv_b2(v_layer_base + o3, t, warp);
+                float v0 = load_kv_b2(v_layer_base + o0, t, warp, hd);
+                float v1 = load_kv_b2(v_layer_base + o1, t, warp, hd);
+                float v2 = load_kv_b2(v_layer_base + o2, t, warp, hd);
+                float v3 = load_kv_b2(v_layer_base + o3, t, warp, hd);
                 acc = acc * alpha + w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3;
                 l_sum = l_sum * alpha + (w0 + w1 + w2 + w3);
                 m_max = m_new;
@@ -526,7 +527,7 @@ void main() {
             }
             for (uint p = (n_pool << 2u); p <= pos; ++p) {
                 uint p_off = p * slot_stride;
-                float kv = load_kv_b2(k_layer_base + p_off, t, warp);
+                float kv = load_kv_b2(k_layer_base + p_off, t, warp, hd);
                 float prod = warp_sum(qv * kv);
                 if (lane == 0u) { sm[warp] = prod; }
                 barrier();
@@ -534,7 +535,7 @@ void main() {
                 float m_new = max(m_max, score);
                 float alpha = exp2(m_max - m_new);
                 float w = exp2(score - m_new);
-                float vv = load_kv_b2(v_layer_base + p_off, t, warp);
+                float vv = load_kv_b2(v_layer_base + p_off, t, warp, hd);
                 acc = acc * alpha + w * vv;
                 l_sum = l_sum * alpha + w;
                 m_max = m_new;
@@ -542,11 +543,13 @@ void main() {
             }
         }
 
-        float gv = b1f.f[q_off + t];
-        float out_v = (acc / l_sum) / (1.0 + exp(-gv));
-        if (pc.top_blk == 0x7FFFFFFFu) { b1f.f[q_off + t] = out_v; }
-        uint g = (tok_m * pc.n_head + h) * (hd >> 5u) + warp;
-        warp_quant_store_b6_b7(out_v, g, g);
+        float gv = (t < hd) ? b1f.f[q_off + t] : 0.0;
+        float out_v = (t < hd) ? ((acc / l_sum) / (1.0 + exp(-gv))) : 0.0;
+        if (pc.top_blk == 0x7FFFFFFFu && t < hd) { b1f.f[q_off + t] = out_v; }
+        if (warp < (hd >> 5u)) {
+            uint g = (tok_m * pc.n_head + h) * (hd >> 5u) + warp;
+            warp_quant_store_b6_b7(out_v, g, g);
+        }
         return;
     }
 }

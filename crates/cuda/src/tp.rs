@@ -1,7 +1,9 @@
 //! Zero-NCCL PCIe-only `TP=1` / `TP=2` topology discovery, `PeerBarPush` vs. `HostMappedPush`
 //! startup transport auto-tuner, and CUDA-Graph-capturable communication ring handles.
 
-use crate::params::{Tp2AllReduceArgs, Tp2StepArgs, Tp2VocabRedArgs};
+use crate::params::{
+    PpPleGatherArgs, PpTransferArgs, Tp2AllReduceArgs, Tp2StepArgs, Tp2VocabRedArgs,
+};
 use crate::runtime::{Context, Device, DeviceBuffer, Event, HostMappedBuffer, Kernels, LaunchConfig, Stream};
 use anyhow::{bail, ensure, Result};
 use std::sync::Arc;
@@ -234,6 +236,96 @@ pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Res
     }
     let pair = pick_best_tp2_pair(&cands, &p2p_ranks).unwrap_or([0, 1]);
     Ok(vec![Device::get(pair[0])?, Device::get(pair[1])?])
+}
+
+/// Resolve `pp_size` pipeline stages × `tp_size` (`1` or `2`) tensor-parallel devices (`total = pp_size * tp_size`).
+/// When `--devices` is omitted and `tp_size == 2`, greedily pairs co-quadrant NVLink/PHB GPUs via `pick_best_tp2_pair`
+/// (e.g. `[(0,1), (2,3), (4,5), (6,7)]` on 8× RTX 3090 EPYC, `[(0,1), (3,4), (5,6)]` on 7-GPU EPYC).
+pub fn resolve_pp_tp_devices(
+    pp_size: usize,
+    tp_size: usize,
+    explicit_devices: Option<&str>,
+) -> Result<Vec<Vec<Device>>> {
+    ensure!((1..=8).contains(&pp_size), "unsupported --pp {pp_size} (expected 1..=8)");
+    ensure!(tp_size == 1 || tp_size == 2, "only TP=1 and TP=2 are supported (got TP={tp_size})");
+    let total = pp_size * tp_size;
+    let env_devs = std::env::var("LUNATIC_DEVICES").ok();
+    let spec = explicit_devices.or(env_devs.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(s) = spec {
+        let ords: Vec<usize> = s
+            .split(',')
+            .map(|p| p.trim().parse::<usize>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("invalid --devices list {s:?}: {e}"))?;
+        ensure!(
+            ords.len() == total,
+            "--devices {s:?} specifies {} device(s), but --pp {pp_size} --tp {tp_size} requires {total}",
+            ords.len()
+        );
+        let mut stages = Vec::with_capacity(pp_size);
+        for chunk in ords.chunks_exact(tp_size) {
+            if tp_size == 2 && chunk[0] == chunk[1] {
+                bail!("--tp 2 stage requires two distinct GPU ordinals, got {:?}", chunk);
+            }
+            let mut stage_devs = Vec::with_capacity(tp_size);
+            for &ord in chunk {
+                stage_devs.push(Device::get(ord)?);
+            }
+            stages.push(stage_devs);
+        }
+        return Ok(stages);
+    }
+
+    if pp_size == 1 {
+        return Ok(vec![resolve_tp_devices(tp_size, None)?]);
+    }
+
+    let count = Device::count()?;
+    ensure!(
+        count >= total,
+        "--pp {pp_size} --tp {tp_size} requires {total} CUDA GPUs, but only {count} detected"
+    );
+    let mut devs = Vec::with_capacity(count);
+    let mut cands = Vec::with_capacity(count);
+    for ord in 0..count {
+        let d = Device::get(ord)?;
+        if d.sm()?.cc_num() >= 80 {
+            let bus = d.pci_bus_id().unwrap_or_default();
+            cands.push((ord, bus));
+            devs.push(d);
+        }
+    }
+    ensure!(
+        cands.len() >= total,
+        "--pp {pp_size} --tp {tp_size} requires {total} sm_80+ GPUs, but only {} found",
+        cands.len()
+    );
+    if tp_size == 1 {
+        return Ok(cands
+            .into_iter()
+            .take(pp_size)
+            .map(|(ord, _)| Ok(vec![Device::get(ord)?]))
+            .collect::<Result<Vec<_>>>()?);
+    }
+
+    let mut p2p_ranks = Vec::new();
+    for i in 0..devs.len() {
+        for j in (i + 1)..devs.len() {
+            if let Some(rank) = devs[i].p2p_perf_rank(&devs[j]) {
+                p2p_ranks.push((devs[i].ordinal(), devs[j].ordinal(), rank));
+            }
+        }
+    }
+    let mut remaining = cands;
+    let mut stages = Vec::with_capacity(pp_size);
+    for _ in 0..pp_size {
+        let pair = pick_best_tp2_pair(&remaining, &p2p_ranks)
+            .ok_or_else(|| anyhow::anyhow!("failed to pair {pp_size}x TP=2 stages"))?;
+        remaining.retain(|(ord, _)| *ord != pair[0] && *ord != pair[1]);
+        stages.push(vec![Device::get(pair[0])?, Device::get(pair[1])?]);
+    }
+    Ok(stages)
 }
 
 /// Per-rank device pointers bound into `tp_comm.cu` kernels (valid across CUDA Graph captures).
@@ -1118,5 +1210,338 @@ impl Tp2Comm {
         let (mode, endpoints, _states, _storage) =
             Self::build_peer_vram(ctx0, ctx1, slot_stride_elems, syncs_per_step, bulk_mode)?;
         Ok(Self { mode, bulk_mode, endpoints, _states, _storage })
+    }
+}
+
+/// Lock-free 2-slot host-mapped pipeline link between Producer GPU (Stage `s`, TP rank `r`) and
+/// Consumer GPU (Stage `s+1`, TP rank `r`), supporting CUDA-Graph decode push/pull and Copy-Engine DMA prefill!
+/// Decode (`pp_push_f32`/`pp_pull_f32`, graphed) and bulk DMA prefill (`pp_dma_*`, non-graphed) use
+/// independent 2-slot rings and sequence counters so CUDA Graph replays never desync DMA slot parity.
+#[derive(Clone)]
+pub struct PpLinkEnd {
+    pub state_seq_ptr: u64,
+    pub ring_dev_ptr: u64,
+    pub ready_flags_ptr: u64,
+    pub free_flags_ptr: u64,
+    pub decode_slot_stride_elems: usize,
+    pub dma_state_seq_ptr: u64,
+    pub dma_ring_dev_ptr: u64,
+    pub dma_ring_host_ptr: usize,
+    pub dma_ready_flags_ptr: u64,
+    pub dma_free_flags_ptr: u64,
+    pub dma_slot_stride_elems: usize,
+    pub dma_host_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub dma_min_elems: usize,
+}
+
+impl PpLinkEnd {
+    /// Producer push of `elems` FP32 values (`res_hc`). Uses Copy-Engine `DtoH` DMA + 1-thread GPU flags
+    /// for bulk non-graphed prefill (`allow_dma && elems >= dma_min_elems`) or graphed `pp_push_f32` for small decode!
+    pub fn launch_push_f32(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        src_dev_ptr: u64,
+        elems: usize,
+        allow_dma: bool,
+    ) -> Result<()> {
+        if elems == 0 {
+            return Ok(());
+        }
+        if allow_dma && elems >= self.dma_min_elems && self.dma_ring_host_ptr != 0 {
+            ensure!(elems <= self.dma_slot_stride_elems, "PpLink DMA push {elems} > cap {}", self.dma_slot_stride_elems);
+            let slot = (self.dma_host_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 1) as usize;
+            let mut a = PpTransferArgs {
+                state_seq: self.dma_state_seq_ptr,
+                src: 0,
+                dst: 0,
+                ring_base: self.dma_ring_dev_ptr,
+                ready_flags: self.dma_ready_flags_ptr,
+                free_flags: self.dma_free_flags_ptr,
+                elems: elems as i32,
+                slot_stride_elems: self.dma_slot_stride_elems as i32,
+                fixed_slot: slot as i32,
+                _pad: 0,
+            };
+            let dst_host = (self.dma_ring_host_ptr + slot * self.dma_slot_stride_elems * 4) as *mut u8;
+            unsafe {
+                kernels.launch("pp_dma_wait_free", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut a)?;
+                crate::runtime::copy_dtoh_raw_async(dst_host, src_dev_ptr, elems * 4, stream)?;
+                kernels.launch("pp_dma_signal_ready", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut a)?;
+            }
+            return Ok(());
+        }
+        ensure!(elems <= self.decode_slot_stride_elems, "PpLink push {elems} > cap {}", self.decode_slot_stride_elems);
+        let mut a = PpTransferArgs {
+            state_seq: self.state_seq_ptr,
+            src: src_dev_ptr,
+            dst: 0,
+            ring_base: self.ring_dev_ptr,
+            ready_flags: self.ready_flags_ptr,
+            free_flags: self.free_flags_ptr,
+            elems: elems as i32,
+            slot_stride_elems: self.decode_slot_stride_elems as i32,
+            fixed_slot: -1,
+            _pad: 0,
+        };
+        unsafe { kernels.launch("pp_push_f32", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut a) }
+    }
+
+    /// Consumer pull of `elems` FP32 values into `dst_dev_ptr`.
+    pub fn launch_pull_f32(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        dst_dev_ptr: u64,
+        elems: usize,
+        allow_dma: bool,
+    ) -> Result<()> {
+        if elems == 0 {
+            return Ok(());
+        }
+        if allow_dma && elems >= self.dma_min_elems && self.dma_ring_host_ptr != 0 {
+            ensure!(elems <= self.dma_slot_stride_elems, "PpLink DMA pull {elems} > cap {}", self.dma_slot_stride_elems);
+            let slot = (self.dma_host_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 1) as usize;
+            let mut a = PpTransferArgs {
+                state_seq: self.dma_state_seq_ptr,
+                src: 0,
+                dst: 0,
+                ring_base: self.dma_ring_dev_ptr,
+                ready_flags: self.dma_ready_flags_ptr,
+                free_flags: self.dma_free_flags_ptr,
+                elems: elems as i32,
+                slot_stride_elems: self.dma_slot_stride_elems as i32,
+                fixed_slot: slot as i32,
+                _pad: 0,
+            };
+            let src_host = (self.dma_ring_host_ptr + slot * self.dma_slot_stride_elems * 4) as *const u8;
+            unsafe {
+                kernels.launch("pp_dma_wait_ready", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut a)?;
+                crate::runtime::copy_htod_raw_async(dst_dev_ptr, src_host, elems * 4, stream)?;
+                kernels.launch("pp_dma_signal_free", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut a)?;
+            }
+            return Ok(());
+        }
+        ensure!(elems <= self.decode_slot_stride_elems, "PpLink pull {elems} > cap {}", self.decode_slot_stride_elems);
+        let mut a = PpTransferArgs {
+            state_seq: self.state_seq_ptr,
+            src: 0,
+            dst: dst_dev_ptr,
+            ring_base: self.ring_dev_ptr,
+            ready_flags: self.ready_flags_ptr,
+            free_flags: self.free_flags_ptr,
+            elems: elems as i32,
+            slot_stride_elems: self.decode_slot_stride_elems as i32,
+            fixed_slot: -1,
+            _pad: 0,
+        };
+        unsafe { kernels.launch("pp_pull_f32", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut a) }
+    }
+}
+
+/// Owned backing storage for a 2-slot pipeline link (`Producer -> Consumer`).
+pub struct PpLink {
+    pub producer: PpLinkEnd,
+    pub consumer: PpLinkEnd,
+    _prod_state: DeviceBuffer,
+    _cons_state: DeviceBuffer,
+    _ring: HostMappedBuffer,
+    _ready: HostMappedBuffer,
+    _free: HostMappedBuffer,
+    _dma_prod_state: DeviceBuffer,
+    _dma_cons_state: DeviceBuffer,
+    _dma_ring: HostMappedBuffer,
+    _dma_ready: HostMappedBuffer,
+    _dma_free: HostMappedBuffer,
+}
+
+impl PpLink {
+    pub fn new(prod_ctx: &Context, cons_ctx: &Context, max_f32_elems: usize) -> Result<Self> {
+        let dma_slot_stride_elems = max_f32_elems.max(256).next_multiple_of(64);
+        let dma_min_elems = std::env::var("LUNATIC_PP_DMA_MIN_ELEMS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(65_536);
+        let decode_slot_stride_elems = dma_slot_stride_elems.min(dma_min_elems.max(65_536)).next_multiple_of(64);
+        let prod_state = DeviceBuffer::alloc(prod_ctx, 64)?;
+        let cons_state = DeviceBuffer::alloc(cons_ctx, 64)?;
+        prod_state.zero()?;
+        cons_state.zero()?;
+        let ring = HostMappedBuffer::alloc_zeroed_wc(prod_ctx, 2 * decode_slot_stride_elems * 4)?;
+        let ready = HostMappedBuffer::alloc_zeroed(prod_ctx, 2 * 16 * 8)?;
+        let free = HostMappedBuffer::alloc_zeroed(prod_ctx, 2 * 16 * 8)?;
+
+        let dma_prod_state = DeviceBuffer::alloc(prod_ctx, 64)?;
+        let dma_cons_state = DeviceBuffer::alloc(cons_ctx, 64)?;
+        dma_prod_state.zero()?;
+        dma_cons_state.zero()?;
+        // Coherent pinned host DRAM for Copy-Engine `DtoH` -> `HtoD` DMA (avoid WC write-combining reordering!).
+        let dma_ring = HostMappedBuffer::alloc_zeroed(prod_ctx, 2 * dma_slot_stride_elems * 4)?;
+        let dma_ready = HostMappedBuffer::alloc_zeroed(prod_ctx, 2 * 16 * 8)?;
+        let dma_free = HostMappedBuffer::alloc_zeroed(prod_ctx, 2 * 16 * 8)?;
+
+        let dma_ring_host_ptr = dma_ring.host_ptr() as usize;
+        let producer = PpLinkEnd {
+            state_seq_ptr: prod_state.ptr(),
+            ring_dev_ptr: ring.device_ptr_for(prod_ctx)?,
+            ready_flags_ptr: ready.device_ptr_for(prod_ctx)?,
+            free_flags_ptr: free.device_ptr_for(prod_ctx)?,
+            decode_slot_stride_elems,
+            dma_state_seq_ptr: dma_prod_state.ptr(),
+            dma_ring_dev_ptr: dma_ring.device_ptr_for(prod_ctx)?,
+            dma_ring_host_ptr,
+            dma_ready_flags_ptr: dma_ready.device_ptr_for(prod_ctx)?,
+            dma_free_flags_ptr: dma_free.device_ptr_for(prod_ctx)?,
+            dma_slot_stride_elems,
+            dma_host_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dma_min_elems,
+        };
+        let consumer = PpLinkEnd {
+            state_seq_ptr: cons_state.ptr(),
+            ring_dev_ptr: ring.device_ptr_for(cons_ctx)?,
+            ready_flags_ptr: ready.device_ptr_for(cons_ctx)?,
+            free_flags_ptr: free.device_ptr_for(cons_ctx)?,
+            decode_slot_stride_elems,
+            dma_state_seq_ptr: dma_cons_state.ptr(),
+            dma_ring_dev_ptr: dma_ring.device_ptr_for(cons_ctx)?,
+            dma_ring_host_ptr,
+            dma_ready_flags_ptr: dma_ready.device_ptr_for(cons_ctx)?,
+            dma_free_flags_ptr: dma_free.device_ptr_for(cons_ctx)?,
+            dma_slot_stride_elems,
+            dma_host_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dma_min_elems,
+        };
+        Ok(Self {
+            producer,
+            consumer,
+            _prod_state: prod_state,
+            _cons_state: cons_state,
+            _ring: ring,
+            _ready: ready,
+            _free: free,
+            _dma_prod_state: dma_prod_state,
+            _dma_cons_state: dma_cons_state,
+            _dma_ring: dma_ring,
+            _dma_ready: dma_ready,
+            _dma_free: dma_free,
+        })
+    }
+}
+
+/// Distributed all-GPU `VramSharded` PLE scatter/gather communicator across `W = PP * TP` GPUs.
+#[derive(Clone)]
+pub struct PpPleEndpoint {
+    pub state_seq_ptr: u64,
+    pub pull_seq_ptr: u64,
+    pub shared_bf16_ptr: u64,
+    pub ready_flags_ptr: u64,
+    pub free_flags_ptr: u64,
+    pub rank_id: usize,
+    pub world_size: usize,
+    pub local_dim: usize,
+    pub full_dim: usize,
+    pub col_offset: usize,
+    pub slot_stride_elems: usize,
+    pub stage0_tp_size: usize,
+}
+
+impl PpPleEndpoint {
+    pub fn launch_scatter(&self, kernels: &Kernels, stream: &Stream, local_bf16: u64, m: usize) -> Result<()> {
+        let mut a = PpPleGatherArgs {
+            state_seq: self.state_seq_ptr,
+            local_bf16,
+            shared_bf16: self.shared_bf16_ptr,
+            dst_bf16: 0,
+            ready_flags: self.ready_flags_ptr,
+            free_flags: self.free_flags_ptr,
+            m: m as i32,
+            local_dim: self.local_dim as i32,
+            full_dim: self.full_dim as i32,
+            col_offset: self.col_offset as i32,
+            rank_id: self.rank_id as i32,
+            world_size: self.world_size as i32,
+            slot_stride_elems: self.slot_stride_elems as i32,
+            stage0_tp_size: self.stage0_tp_size as i32,
+        };
+        unsafe { kernels.launch("pp_ple_scatter_bf16", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut a) }
+    }
+
+    pub fn launch_pull(&self, kernels: &Kernels, stream: &Stream, dst_bf16: u64, m: usize) -> Result<()> {
+        let mut a = PpPleGatherArgs {
+            state_seq: self.pull_seq_ptr,
+            local_bf16: 0,
+            shared_bf16: self.shared_bf16_ptr,
+            dst_bf16,
+            ready_flags: self.ready_flags_ptr,
+            free_flags: self.free_flags_ptr,
+            m: m as i32,
+            local_dim: self.local_dim as i32,
+            full_dim: self.full_dim as i32,
+            col_offset: self.col_offset as i32,
+            rank_id: self.rank_id as i32,
+            world_size: self.world_size as i32,
+            slot_stride_elems: self.slot_stride_elems as i32,
+            stage0_tp_size: self.stage0_tp_size as i32,
+        };
+        unsafe { kernels.launch("pp_ple_pull_bf16", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut a) }
+    }
+}
+
+pub struct PpPleComm {
+    pub endpoints: Vec<PpPleEndpoint>,
+    _states: Vec<DeviceBuffer>,
+    _pull_states: Vec<DeviceBuffer>,
+    _shared: HostMappedBuffer,
+    _ready: HostMappedBuffer,
+    _free: HostMappedBuffer,
+}
+
+impl PpPleComm {
+    pub fn new(
+        ctxs: &[&Context],
+        max_rows: usize,
+        full_dim: usize,
+        local_dim: usize,
+        stage0_tp_size: usize,
+    ) -> Result<Self> {
+        let world_size = ctxs.len();
+        ensure!(world_size > 0 && world_size <= 16 && local_dim * world_size == full_dim);
+        let slot_stride_elems = (max_rows.max(16) * full_dim).next_multiple_of(64);
+        let shared = HostMappedBuffer::alloc_zeroed_wc(ctxs[0], 2 * slot_stride_elems * 2)?;
+        let ready = HostMappedBuffer::alloc_zeroed(ctxs[0], 2 * 16 * 16 * 8)?;
+        let free = HostMappedBuffer::alloc_zeroed(ctxs[0], 2 * 2 * 16 * 8)?;
+        let mut states = Vec::with_capacity(world_size);
+        let mut pull_states = Vec::with_capacity(world_size);
+        let mut endpoints = Vec::with_capacity(world_size);
+        for (r, ctx) in ctxs.iter().enumerate() {
+            let st = DeviceBuffer::alloc(ctx, 64)?;
+            let pst = DeviceBuffer::alloc(ctx, 64)?;
+            st.zero()?;
+            pst.zero()?;
+            endpoints.push(PpPleEndpoint {
+                state_seq_ptr: st.ptr(),
+                pull_seq_ptr: pst.ptr(),
+                shared_bf16_ptr: shared.device_ptr_for(ctx)?,
+                ready_flags_ptr: ready.device_ptr_for(ctx)?,
+                free_flags_ptr: free.device_ptr_for(ctx)?,
+                rank_id: r,
+                world_size,
+                local_dim,
+                full_dim,
+                col_offset: r * local_dim,
+                slot_stride_elems,
+                stage0_tp_size,
+            });
+            states.push(st);
+            pull_states.push(pst);
+        }
+        Ok(Self {
+            endpoints,
+            _states: states,
+            _pull_states: pull_states,
+            _shared: shared,
+            _ready: ready,
+            _free: free,
+        })
     }
 }

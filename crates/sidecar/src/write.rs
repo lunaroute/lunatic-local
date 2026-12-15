@@ -45,7 +45,11 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
     // 1. entries, in model order, with group boundaries marked
     let mut entries: Vec<Entry> = Vec::with_capacity(g.tensors.len());
     let mut last_key: Option<String> = None;
+    let is_qwen4 = g.meta.get_str("general.architecture") == Some("qwen4exp");
     for t in &g.tensors {
+        if is_qwen4 && t.name.starts_with("per_layer_token_embd.") {
+            continue;
+        }
         let ty = t.ty.ok_or_else(|| {
             anyhow!(
                 "tensor {} uses ggml type id {}, which this build cannot decode",

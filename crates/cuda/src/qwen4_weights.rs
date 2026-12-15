@@ -374,9 +374,23 @@ pub struct Qwen4LayerWeights {
 pub struct Qwen4Weights {
     pub embed_w: MemBuffer,         // bf16 [vocab, H] (pinned host-mapped -> 0 VRAM!)
     pub head_hc: Qwen4HcWeights,    // final hyper_connection_mixer (has_inject = false)
-    pub lm_head: LinearWeight,      // [vocab, H] (FP8 row-wise by default)
+    pub lm_head: LinearWeight,      // [local_vocab, H] (FP8 row-wise by default, vocab-sharded at TP=2)
+    pub local_vocab: usize,
+    pub vocab_off: usize,
     pub layers: Vec<Qwen4LayerWeights>,
     pub ple_table: Option<Qwen4PleTable>,
+}
+
+fn slice_2d_cols(raw: &[u8], rows: usize, full_row_bytes: usize, col_byte0: usize, local_row_bytes: usize) -> Vec<u8> {
+    if col_byte0 == 0 && local_row_bytes == full_row_bytes {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(rows * local_row_bytes);
+    for r in 0..rows {
+        let base = r * full_row_bytes + col_byte0;
+        out.extend_from_slice(&raw[base..base + local_row_bytes]);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,6 +505,26 @@ impl Qwen4Weights {
         use_fp8_dense: bool,
         use_fp8_lm_head: bool,
     ) -> Result<Self> {
+        Self::load_sharded(ctx, stream, kernels, dir, cfg, cfg, use_fp8_dense, use_fp8_lm_head, 0, 1, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_sharded(
+        ctx: &Context,
+        stream: &Stream,
+        kernels: &Kernels,
+        dir: &std::path::Path,
+        full_cfg: &Qwen4HfConfig,
+        local_cfg: &Qwen4HfConfig,
+        use_fp8_dense: bool,
+        use_fp8_lm_head: bool,
+        rank: usize,
+        tp_size: usize,
+        shared_embed: Option<&MemBuffer>,
+    ) -> Result<Self> {
+        ensure!(tp_size == 1 || tp_size == 2, "unsupported tp_size={tp_size}");
+        ensure!(rank < tp_size, "rank {rank} >= tp_size {tp_size}");
+        let cfg = full_cfg;
         let st = Safetensors::open_dir(dir)?;
         let prefix = if st.has("model.language_model.embed_tokens.weight") {
             "model.language_model."
@@ -501,11 +535,17 @@ impl Qwen4Weights {
         let hc = cfg.hc_count;
         let lr = cfg.hc_lowrank;
         let e = cfg.num_experts;
-        let inter = cfg.moe_intermediate_size;
-        let inter_sh = cfg.shared_expert_intermediate_size;
+        let inter_f = full_cfg.moe_intermediate_size;
+        let inter = local_cfg.moe_intermediate_size;
+        let inter_sh_f = full_cfg.shared_expert_intermediate_size;
+        let inter_sh = local_cfg.shared_expert_intermediate_size;
 
         let embed_bytes = st.get(&format!("{prefix}embed_tokens.weight"), Dtype::Bf16, &[cfg.vocab_size, h])?;
-        let embed_w = MemBuffer::upload_host_mapped_or_device(ctx, embed_bytes)?;
+        let embed_w = if let Some(sh) = shared_embed {
+            sh.share_for_context(ctx, embed_bytes)?
+        } else {
+            MemBuffer::upload_host_mapped_or_device(ctx, embed_bytes)?
+        };
 
         let head_hc = load_hc_weights(
             ctx,
@@ -525,15 +565,27 @@ impl Qwen4Weights {
         } else {
             "lm_head.weight".to_string()
         };
-        let lm_bf16 = upload_bytes(ctx, &read_bf16_tensor_bytes(&st, &lm_name, &[cfg.vocab_size, h])?)?;
-        let lm_head = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, lm_bf16, cfg.vocab_size, h, use_fp8_lm_head)?;
+        let (vocab_off, local_vocab) = if tp_size == 1 {
+            (0usize, cfg.vocab_size)
+        } else {
+            let v_half = (cfg.vocab_size / 2) & !15usize;
+            if rank == 0 {
+                (0, v_half)
+            } else {
+                (v_half, cfg.vocab_size - v_half)
+            }
+        };
+        let lm_full_b = read_bf16_tensor_bytes(&st, &lm_name, &[cfg.vocab_size, h])?;
+        let lm_slice_b = &lm_full_b[vocab_off * h * 2..(vocab_off + local_vocab) * h * 2];
+        let lm_bf16 = upload_bytes(ctx, lm_slice_b)?;
+        let lm_head = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, lm_bf16, local_vocab, h, use_fp8_lm_head)?;
 
-        // Staging buffers for MoE repacking (`e * 2 * inter * (h/2)` = `256 * 1024 * 1024` = 256 MiB!)
+        // Staging buffers for MoE repacking (`e * 2 * inter * (h/2)` per rank!)
         let w13_bytes_total = e * 2 * inter * (h / 2);
         let s13_bytes_total = e * 2 * inter * (h / 16);
         let w2_bytes_total = e * h * (inter / 2);
         let s2_bytes_total = e * h * (inter / 16);
-        let repack_staging = DeviceBuffer::alloc(ctx, w13_bytes_total.max(16))?;
+        let repack_staging = DeviceBuffer::alloc(ctx, w13_bytes_total.max(w2_bytes_total).max(16))?;
         let mut host_w13 = vec![0u8; w13_bytes_total];
         let mut host_s13 = vec![0u8; s13_bytes_total];
         let mut host_w2 = vec![0u8; w2_bytes_total];
@@ -584,33 +636,55 @@ impl Qwen4Weights {
 
             let mixer = if cfg.is_linear_layer[l] {
                 let lb = format!("{p}.linear_attn");
-                let cd = cfg.gdn_conv_dim();
-                let vd = cfg.gdn_val_dim();
-                let nv = cfg.linear_num_value_heads;
-                let ds = cfg.linear_value_head_dim;
+                let cd_f = full_cfg.gdn_conv_dim();
+                let vd_f = full_cfg.gdn_val_dim();
+                let kd_f = full_cfg.gdn_key_dim();
+                let nv_f = full_cfg.linear_num_value_heads;
+                let cd_l = local_cfg.gdn_conv_dim();
+                let vd_l = local_cfg.gdn_val_dim();
+                let kd_l = local_cfg.gdn_key_dim();
+                let nv_l = local_cfg.linear_num_value_heads;
+                let ds = full_cfg.linear_value_head_dim;
+                let row_b = h * 2;
 
-                let qkv_b = read_bf16_tensor_bytes(&st, &format!("{lb}.in_proj_qkv.weight"), &[cd, h])?;
-                let z_b = read_bf16_tensor_bytes(&st, &format!("{lb}.in_proj_z.weight"), &[vd, h])?;
-                let b_b = read_bf16_tensor_bytes(&st, &format!("{lb}.in_proj_b.weight"), &[nv, h])?;
-                let a_b = read_bf16_tensor_bytes(&st, &format!("{lb}.in_proj_a.weight"), &[nv, h])?;
-                let mut qkvz_ba_cat = Vec::with_capacity(qkv_b.len() + z_b.len() + b_b.len() + a_b.len());
-                qkvz_ba_cat.extend_from_slice(&qkv_b);
-                qkvz_ba_cat.extend_from_slice(&z_b);
-                qkvz_ba_cat.extend_from_slice(&b_b);
-                qkvz_ba_cat.extend_from_slice(&a_b);
+                // Contiguous grouped HF layout (`hk = hv / (nv / nk)`): slice Q, K, V, Z, B, A independently by rank!
+                let qkv_f = read_bf16_tensor_bytes(&st, &format!("{lb}.in_proj_qkv.weight"), &[cd_f, h])?;
+                let z_f = read_bf16_tensor_bytes(&st, &format!("{lb}.in_proj_z.weight"), &[vd_f, h])?;
+                let b_f = read_bf16_tensor_bytes(&st, &format!("{lb}.in_proj_b.weight"), &[nv_f, h])?;
+                let a_f = read_bf16_tensor_bytes(&st, &format!("{lb}.in_proj_a.weight"), &[nv_f, h])?;
+                let mut qkvz_ba_cat = Vec::with_capacity((cd_l + vd_l + 2 * nv_l) * row_b);
+                let q0 = rank * kd_l;
+                let k0 = kd_f + rank * kd_l;
+                let v0 = 2 * kd_f + rank * vd_l;
+                qkvz_ba_cat.extend_from_slice(&qkv_f[q0 * row_b..(q0 + kd_l) * row_b]);
+                qkvz_ba_cat.extend_from_slice(&qkv_f[k0 * row_b..(k0 + kd_l) * row_b]);
+                qkvz_ba_cat.extend_from_slice(&qkv_f[v0 * row_b..(v0 + vd_l) * row_b]);
+                qkvz_ba_cat.extend_from_slice(&z_f[(rank * vd_l) * row_b..((rank + 1) * vd_l) * row_b]);
+                qkvz_ba_cat.extend_from_slice(&b_f[(rank * nv_l) * row_b..((rank + 1) * nv_l) * row_b]);
+                qkvz_ba_cat.extend_from_slice(&a_f[(rank * nv_l) * row_b..((rank + 1) * nv_l) * row_b]);
                 let qkvz_ba_bf16 = upload_bytes(ctx, &qkvz_ba_cat)?;
-                let qkvz_ba = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, qkvz_ba_bf16, cd + vd + 2 * nv, h, use_fp8_dense)?;
+                let qkvz_ba = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, qkvz_ba_bf16, cd_l + vd_l + 2 * nv_l, h, use_fp8_dense)?;
 
                 let cw_info = st.info(&format!("{lb}.conv1d.weight")).context("missing linear_attn.conv1d.weight")?;
-                let conv1d = upload_f32s(ctx, &read_norm_f32(&st, &format!("{lb}.conv1d.weight"), &cw_info.shape, false)?)?;
-                let dt_bias = upload_f32s(ctx, &read_norm_f32(&st, &format!("{lb}.dt_bias"), &[nv], false)?)?;
-                let a_log = read_norm_f32(&st, &format!("{lb}.A_log"), &[nv], false)?;
-                let ssm_a_vec: Vec<f32> = a_log.into_iter().map(|v| -v.exp()).collect();
+                let conv_full = read_norm_f32(&st, &format!("{lb}.conv1d.weight"), &cw_info.shape, false)?;
+                let kern = conv_full.len() / cd_f;
+                let mut conv_loc = Vec::with_capacity(cd_l * kern);
+                conv_loc.extend_from_slice(&conv_full[q0 * kern..(q0 + kd_l) * kern]);
+                conv_loc.extend_from_slice(&conv_full[k0 * kern..(k0 + kd_l) * kern]);
+                conv_loc.extend_from_slice(&conv_full[v0 * kern..(v0 + vd_l) * kern]);
+                let conv1d = upload_f32s(ctx, &conv_loc)?;
+
+                let dt_full = read_norm_f32(&st, &format!("{lb}.dt_bias"), &[nv_f], false)?;
+                let dt_bias = upload_f32s(ctx, &dt_full[rank * nv_l..(rank + 1) * nv_l])?;
+                let a_log = read_norm_f32(&st, &format!("{lb}.A_log"), &[nv_f], false)?;
+                let ssm_a_vec: Vec<f32> = a_log[rank * nv_l..(rank + 1) * nv_l].iter().map(|&v| -v.exp()).collect();
                 let ssm_a = upload_f32s(ctx, &ssm_a_vec)?;
                 // IMPORTANT: `linear_attn.norm.weight` is standard RMSNorm (NOT 1 + w)!
                 let ssm_norm = upload_f32s(ctx, &read_norm_f32(&st, &format!("{lb}.norm.weight"), &[ds], false)?)?;
-                let out_bf16 = upload_bytes(ctx, &read_bf16_tensor_bytes(&st, &format!("{lb}.out_proj.weight"), &[h, vd])?)?;
-                let out_proj = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, out_bf16, h, vd, use_fp8_dense)?;
+                let out_full = read_bf16_tensor_bytes(&st, &format!("{lb}.out_proj.weight"), &[h, vd_f])?;
+                let out_loc = slice_2d_cols(&out_full, h, vd_f * 2, rank * vd_l * 2, vd_l * 2);
+                let out_bf16 = upload_bytes(ctx, &out_loc)?;
+                let out_proj = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, out_bf16, h, vd_l, use_fp8_dense)?;
 
                 Qwen4MixerWeights::Gdn(Qwen4GdnWeights {
                     qkvz_ba,
@@ -622,29 +696,34 @@ impl Qwen4Weights {
                 })
             } else {
                 let sb = format!("{p}.self_attn");
-                let q_rows = cfg.qsa_q_dim() * 2;
-                let kv_rows = cfg.qsa_kv_dim();
+                let q_rows_f = full_cfg.qsa_q_dim() * 2;
+                let kv_rows_f = full_cfg.qsa_kv_dim();
+                let q_rows_l = local_cfg.qsa_q_dim() * 2;
+                let kv_rows_l = local_cfg.qsa_kv_dim();
                 let idx_rows = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
-                let total_rows = q_rows + 2 * kv_rows + idx_rows;
+                let total_rows_l = q_rows_l + 2 * kv_rows_l + idx_rows;
+                let row_b = h * 2;
 
-                let wq = read_bf16_tensor_bytes(&st, &format!("{sb}.q_proj.weight"), &[q_rows, h])?;
-                let wk = read_bf16_tensor_bytes(&st, &format!("{sb}.k_proj.weight"), &[kv_rows, h])?;
-                let wv = read_bf16_tensor_bytes(&st, &format!("{sb}.v_proj.weight"), &[kv_rows, h])?;
+                let wq = read_bf16_tensor_bytes(&st, &format!("{sb}.q_proj.weight"), &[q_rows_f, h])?;
+                let wk = read_bf16_tensor_bytes(&st, &format!("{sb}.k_proj.weight"), &[kv_rows_f, h])?;
+                let wv = read_bf16_tensor_bytes(&st, &format!("{sb}.v_proj.weight"), &[kv_rows_f, h])?;
                 let widx = read_bf16_tensor_bytes(&st, &format!("{sb}.indexer.index_qk_proj.weight"), &[idx_rows, h])?;
-                let mut pack = Vec::with_capacity(total_rows * h * 2);
-                pack.extend_from_slice(&wq);
-                pack.extend_from_slice(&wk);
-                pack.extend_from_slice(&wv);
+                let mut pack = Vec::with_capacity(total_rows_l * row_b);
+                pack.extend_from_slice(&wq[(rank * q_rows_l) * row_b..((rank + 1) * q_rows_l) * row_b]);
+                pack.extend_from_slice(&wk[(rank * kv_rows_l) * row_b..((rank + 1) * kv_rows_l) * row_b]);
+                pack.extend_from_slice(&wv[(rank * kv_rows_l) * row_b..((rank + 1) * kv_rows_l) * row_b]);
                 pack.extend_from_slice(&widx);
                 let pack_bf16 = upload_bytes(ctx, &pack)?;
-                let qkv_idx = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, pack_bf16, total_rows, h, use_fp8_dense)?;
+                let qkv_idx = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, pack_bf16, total_rows_l, h, use_fp8_dense)?;
 
                 let q_norm = upload_f32s(ctx, &read_norm_f32(&st, &format!("{sb}.q_norm.weight"), &[cfg.head_dim], true)?)?;
                 let k_norm = upload_f32s(ctx, &read_norm_f32(&st, &format!("{sb}.k_norm.weight"), &[cfg.head_dim], true)?)?;
                 let idx_q_norm = upload_f32s(ctx, &read_norm_f32(&st, &format!("{sb}.indexer.q_layernorm.weight"), &[cfg.indexer_head_dim], true)?)?;
                 let idx_k_norm = upload_f32s(ctx, &read_norm_f32(&st, &format!("{sb}.indexer.k_layernorm.weight"), &[cfg.indexer_head_dim], true)?)?;
-                let o_bf16 = upload_bytes(ctx, &read_bf16_tensor_bytes(&st, &format!("{sb}.o_proj.weight"), &[h, cfg.qsa_q_dim()])?)?;
-                let o_proj = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, o_bf16, h, cfg.qsa_q_dim(), use_fp8_dense)?;
+                let o_full = read_bf16_tensor_bytes(&st, &format!("{sb}.o_proj.weight"), &[h, full_cfg.qsa_q_dim()])?;
+                let o_loc = slice_2d_cols(&o_full, h, full_cfg.qsa_q_dim() * 2, rank * local_cfg.qsa_q_dim() * 2, local_cfg.qsa_q_dim() * 2);
+                let o_bf16 = upload_bytes(ctx, &o_loc)?;
+                let o_proj = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, o_bf16, h, local_cfg.qsa_q_dim(), use_fp8_dense)?;
 
                 Qwen4MixerWeights::Qsa(Qwen4QsaWeights {
                     qkv_idx,
@@ -659,12 +738,6 @@ impl Qwen4Weights {
             let mlp_hc = load_hc_weights(ctx, stream, kernels, &st, &format!("{p}.mlp_hyper_connection"), h, hc, lr, true, use_fp8_dense)?;
             let gate_w = upload_bytes(ctx, &read_bf16_tensor_bytes(&st, &format!("{p}.mlp.gate.weight"), &[e, h])?)?;
 
-            // Load routed experts:
-            //   1. Split ModelOpt NVFP4 (`{p}.mlp.experts.{ei}.{gate,up,down}_proj.weight`, U8)
-            //   2. Split FP8-128x128 / BF16 (`{p}.mlp.experts.{ei}.{gate,up,down}_proj.weight`, F8_E4M3 / BF16)
-            //   3. Fused 3D Transformers v5 (`{p}.mlp.experts.gate_up_proj` [E, 2*inter, H] +
-            //      `{p}.mlp.experts.down_proj` [E, H, inter], BF16 / F8_E4M3 / F32 — e.g. `ukisai/Swift-Qwen4-35B-A3B`
-            //      and official BF16 `Qwen/Qwen4-35B-A3B`)!
             let g0_name = format!("{p}.mlp.experts.0.gate_proj.weight");
             let fused_gu_name = format!("{p}.mlp.experts.gate_up_proj");
             let fused_dn_name = format!("{p}.mlp.experts.down_proj");
@@ -673,15 +746,15 @@ impl Qwen4Weights {
             let (is_native_nvfp4, src_dtype) = if is_fused_3d {
                 let info = st.info(&fused_gu_name).unwrap();
                 ensure!(
-                    info.shape == [e, 2 * inter, h],
+                    info.shape == [e, 2 * inter_f, h],
                     "{fused_gu_name}: shape {:?} != expected [{e}, {}, {h}]",
                     info.shape,
-                    2 * inter
+                    2 * inter_f
                 );
                 let dinfo = st.info(&fused_dn_name).with_context(|| format!("missing {fused_dn_name}"))?;
                 ensure!(
-                    dinfo.shape == [e, h, inter],
-                    "{fused_dn_name}: shape {:?} != expected [{e}, {h}, {inter}]",
+                    dinfo.shape == [e, h, inter_f],
+                    "{fused_dn_name}: shape {:?} != expected [{e}, {h}, {inter_f}]",
                     dinfo.shape
                 );
                 ensure!(
@@ -703,45 +776,59 @@ impl Qwen4Weights {
                 (g0_info.dtype == Dtype::U8, g0_info.dtype)
             };
 
+            let r0_exp = rank * inter;
             if is_native_nvfp4 {
                 let row_w13_b = h / 2;
                 let row_s13_b = h / 16;
                 let exp_w13_b = 2 * inter * row_w13_b;
                 let exp_s13_b = 2 * inter * row_s13_b;
-                let exp_w2_b = h * (inter / 2);
-                let exp_s2_b = h * (inter / 16);
+                let row_w2_f = inter_f / 2;
+                let row_s2_f = inter_f / 16;
+                let row_w2_l = inter / 2;
+                let row_s2_l = inter / 16;
+                let exp_w2_b = h * row_w2_l;
+                let exp_s2_b = h * row_s2_l;
 
                 for ei in 0..e {
                     let ep = format!("{p}.mlp.experts.{ei}");
-                    let gw = st.get(&format!("{ep}.gate_proj.weight"), Dtype::U8, &[inter, row_w13_b])?;
-                    let gs = st.get(&format!("{ep}.gate_proj.weight_scale"), Dtype::F8E4M3, &[inter, row_s13_b])?;
-                    let uw = st.get(&format!("{ep}.up_proj.weight"), Dtype::U8, &[inter, row_w13_b])?;
-                    let us = st.get(&format!("{ep}.up_proj.weight_scale"), Dtype::F8E4M3, &[inter, row_s13_b])?;
-                    let dw = st.get(&format!("{ep}.down_proj.weight"), Dtype::U8, &[h, inter / 2])?;
-                    let ds = st.get(&format!("{ep}.down_proj.weight_scale"), Dtype::F8E4M3, &[h, inter / 16])?;
+                    let gw = st.get(&format!("{ep}.gate_proj.weight"), Dtype::U8, &[inter_f, row_w13_b])?;
+                    let gs = st.get(&format!("{ep}.gate_proj.weight_scale"), Dtype::F8E4M3, &[inter_f, row_s13_b])?;
+                    let uw = st.get(&format!("{ep}.up_proj.weight"), Dtype::U8, &[inter_f, row_w13_b])?;
+                    let us = st.get(&format!("{ep}.up_proj.weight_scale"), Dtype::F8E4M3, &[inter_f, row_s13_b])?;
+                    let dw = st.get(&format!("{ep}.down_proj.weight"), Dtype::U8, &[h, row_w2_f])?;
+                    let ds_w = st.get(&format!("{ep}.down_proj.weight_scale"), Dtype::F8E4M3, &[h, row_s2_f])?;
 
                     host_a13[2 * ei] = read_scalar_f32(&st, &format!("{ep}.gate_proj.weight_scale_2"))?;
                     host_a13[2 * ei + 1] = read_scalar_f32(&st, &format!("{ep}.up_proj.weight_scale_2"))?;
                     host_a2[ei] = read_scalar_f32(&st, &format!("{ep}.down_proj.weight_scale_2"))?;
 
-                    // Interleave even=gate, odd=up rows for `ink2_nvfp4_w13_*`!
+                    // Interleave even=gate, odd=up rows `[r0_exp..r0_exp+inter)` for `ink2_nvfp4_w13_*`!
                     let w13_dst = &mut host_w13[ei * exp_w13_b..(ei + 1) * exp_w13_b];
                     let s13_dst = &mut host_s13[ei * exp_s13_b..(ei + 1) * exp_s13_b];
                     for r in 0..inter {
+                        let rg = r0_exp + r;
                         w13_dst[(2 * r) * row_w13_b..(2 * r + 1) * row_w13_b]
-                            .copy_from_slice(&gw[r * row_w13_b..(r + 1) * row_w13_b]);
+                            .copy_from_slice(&gw[rg * row_w13_b..(rg + 1) * row_w13_b]);
                         w13_dst[(2 * r + 1) * row_w13_b..(2 * r + 2) * row_w13_b]
-                            .copy_from_slice(&uw[r * row_w13_b..(r + 1) * row_w13_b]);
+                            .copy_from_slice(&uw[rg * row_w13_b..(rg + 1) * row_w13_b]);
                         s13_dst[(2 * r) * row_s13_b..(2 * r + 1) * row_s13_b]
-                            .copy_from_slice(&gs[r * row_s13_b..(r + 1) * row_s13_b]);
+                            .copy_from_slice(&gs[rg * row_s13_b..(rg + 1) * row_s13_b]);
                         s13_dst[(2 * r + 1) * row_s13_b..(2 * r + 2) * row_s13_b]
-                            .copy_from_slice(&us[r * row_s13_b..(r + 1) * row_s13_b]);
+                            .copy_from_slice(&us[rg * row_s13_b..(rg + 1) * row_s13_b]);
                     }
-                    host_w2[ei * exp_w2_b..(ei + 1) * exp_w2_b].copy_from_slice(dw);
-                    host_s2[ei * exp_s2_b..(ei + 1) * exp_s2_b].copy_from_slice(ds);
+                    let w2_dst = &mut host_w2[ei * exp_w2_b..(ei + 1) * exp_w2_b];
+                    let s2_dst = &mut host_s2[ei * exp_s2_b..(ei + 1) * exp_s2_b];
+                    let c_w0 = r0_exp / 2;
+                    let c_s0 = r0_exp / 16;
+                    for r in 0..h {
+                        w2_dst[r * row_w2_l..(r + 1) * row_w2_l]
+                            .copy_from_slice(&dw[r * row_w2_f + c_w0..r * row_w2_f + c_w0 + row_w2_l]);
+                        s2_dst[r * row_s2_l..(r + 1) * row_s2_l]
+                            .copy_from_slice(&ds_w[r * row_s2_f + c_s0..r * row_s2_f + c_s0 + row_s2_l]);
+                    }
                 }
             } else {
-                // FP8-128x128 (`Qwen/Qwen4-35B-A3B-FP8`) or BF16/F32 (split or fused 3D): quantize on GPU -> NVFP4!
+                // FP8-128x128 (`Qwen/Qwen4-35B-A3B-FP8`) or BF16/F32 (split or fused 3D): shard & quantize on GPU -> NVFP4!
                 let is_fp8_w = src_dtype == Dtype::F8E4M3;
                 let gpu_elem_bytes = if is_fp8_w { 1 } else { 2 };
                 let max_elem_bytes = (inter * h * gpu_elem_bytes).max(h * inter * gpu_elem_bytes);
@@ -771,12 +858,12 @@ impl Qwen4Weights {
                 let mut tmp_uw = vec![0u8; inter * row_w13_b];
                 let mut tmp_us = vec![0u8; inter * row_s13_b];
                 let mut tmp_f32_bf16 = Vec::<u8>::new();
+                let mut tmp_dn_slice = Vec::<u8>::new();
                 let mut amax_f32_b = [0u8; 4];
 
-                // Pre-borrow fused 3D slices (zero-copy mmap!) when using Transformers v5 fused layout.
                 let fused_data = if is_fused_3d {
-                    let gu_raw = st.get(&fused_gu_name, src_dtype, &[e, 2 * inter, h])?;
-                    let dn_raw = st.get(&fused_dn_name, src_dtype, &[e, h, inter])?;
+                    let gu_raw = st.get(&fused_gu_name, src_dtype, &[e, 2 * inter_f, h])?;
+                    let dn_raw = st.get(&fused_dn_name, src_dtype, &[e, h, inter_f])?;
                     let gu_sc = if is_fp8_w {
                         let sname = format!("{p}.mlp.experts.gate_up_proj_scale_inv");
                         let sinfo = st.info(&sname).with_context(|| format!("missing {sname}"))?;
@@ -799,8 +886,8 @@ impl Qwen4Weights {
                 };
 
                 let elem_src_b = src_dtype.size_bytes();
-                let gu_half_b = inter * h * elem_src_b;
-                let dn_exp_b = h * inter * elem_src_b;
+                let gu_half_b = inter_f * h * elem_src_b;
+                let dn_exp_b = h * inter_f * elem_src_b;
 
                 for ei in 0..e {
                     let ep = format!("{p}.mlp.experts.{ei}");
@@ -809,7 +896,7 @@ impl Qwen4Weights {
                         ("up_proj", inter, h, false, false),
                         ("down_proj", h, inter, false, true),
                     ] {
-                        let (raw_w, sc_opt, sc_cols, blk_sz) = if let Some((gu_raw, dn_raw, ref gu_sc, ref dn_sc)) = fused_data {
+                        let (raw_w_full, sc_opt, sc_cols, blk_sz) = if let Some((gu_raw, dn_raw, ref gu_sc, ref dn_sc)) = fused_data {
                             let w_slice = if is_down {
                                 &dn_raw[ei * dn_exp_b..(ei + 1) * dn_exp_b]
                             } else if is_gate {
@@ -828,21 +915,30 @@ impl Qwen4Weights {
                                 if sshape.len() == 3 && sshape[0] == e {
                                     let exp_sc_elems = sshape[1] * sshape[2];
                                     let exp_sc_b = exp_sc_elems * 4;
-                                    let (slice_s, blk) = if is_down {
-                                        (
-                                            &sraw[ei * exp_sc_b..(ei + 1) * exp_sc_b],
-                                            if sshape[1] == 1 && sshape[2] == 1 && rows_p > 128 { 0 } else { 128 },
-                                        )
+                                    let (slice_s, sc_c_out, blk) = if is_down {
+                                        let blk = if sshape[1] == 1 && sshape[2] == 1 && rows_p > 128 { 0 } else { 128 };
+                                        let s_e = &sraw[ei * exp_sc_b..(ei + 1) * exp_sc_b];
+                                        if tp_size > 1 && blk == 128 && sshape[2] > 1 {
+                                            let lc = sshape[2] / tp_size;
+                                            let sl = slice_2d_cols(s_e, sshape[1], sshape[2] * 4, rank * lc * 4, lc * 4);
+                                            sc_d.write_async(0, &sl, stream)?;
+                                            (None, lc, blk)
+                                        } else {
+                                            (Some(s_e), sshape[2], blk)
+                                        }
                                     } else if sshape[1] >= 2 && sshape[1] % 2 == 0 {
                                         let half_sc_b = exp_sc_b / 2;
                                         let base = ei * exp_sc_b + if is_gate { 0 } else { half_sc_b };
-                                        (&sraw[base..base + half_sc_b], 128)
+                                        let half_s = &sraw[base..base + half_sc_b];
+                                        let part_b = half_sc_b / tp_size;
+                                        (Some(&half_s[rank * part_b..(rank + 1) * part_b]), sshape[2], 128)
                                     } else {
-                                        // Per-expert shared scalar scale `[E, 1, 1]`
-                                        (&sraw[ei * exp_sc_b..(ei + 1) * exp_sc_b], 0)
+                                        (Some(&sraw[ei * exp_sc_b..(ei + 1) * exp_sc_b]), sshape[2], 0)
                                     };
-                                    sc_d.write_async(0, slice_s, stream)?;
-                                    (Some(sc_d), sshape[2], blk)
+                                    if let Some(s) = slice_s {
+                                        sc_d.write_async(0, s, stream)?;
+                                    }
+                                    (Some(sc_d), sc_c_out, blk)
                                 } else if sshape[0] == e {
                                     let s_off = ei * 4;
                                     sc_d.write_async(0, &sraw[s_off..s_off + 4], stream)?;
@@ -857,18 +953,50 @@ impl Qwen4Weights {
                             (w_slice, sc_opt, sc_cols, blk_sz)
                         } else {
                             let wname = format!("{ep}.{proj}.weight");
-                            let raw_w = st.get(&wname, src_dtype, &[rows_p, cols_p])?;
+                            let exp_shape = if is_down { [h, inter_f] } else { [inter_f, h] };
+                            let raw_w = st.get(&wname, src_dtype, &exp_shape)?;
                             let (sc_opt, sc_cols, blk_sz) = if is_fp8_w {
                                 let sname = format!("{ep}.{proj}.weight_scale_inv");
                                 let sinfo = st.info(&sname).with_context(|| format!("missing {sname}"))?;
                                 let raw_s = st.get(&sname, Dtype::F32, &sinfo.shape)?;
-                                sc_d.write_async(0, raw_s, stream)?;
+                                let blk = if sinfo.shape.len() == 2 { 128 } else { 0 };
                                 let sc_c = *sinfo.shape.last().unwrap_or(&1);
-                                (Some(sc_d), sc_c, if sinfo.shape.len() == 2 { 128 } else { 0 })
+                                if tp_size > 1 && blk == 128 {
+                                    if is_down {
+                                        let lc = sc_c / tp_size;
+                                        let sl = slice_2d_cols(raw_s, sinfo.shape[0], sc_c * 4, rank * lc * 4, lc * 4);
+                                        sc_d.write_async(0, &sl, stream)?;
+                                        (Some(sc_d), lc, blk)
+                                    } else {
+                                        let part_b = raw_s.len() / tp_size;
+                                        sc_d.write_async(0, &raw_s[rank * part_b..(rank + 1) * part_b], stream)?;
+                                        (Some(sc_d), sc_c, blk)
+                                    }
+                                } else {
+                                    sc_d.write_async(0, raw_s, stream)?;
+                                    (Some(sc_d), sc_c, blk)
+                                }
                             } else {
                                 (None, 1, 0)
                             };
                             (raw_w, sc_opt, sc_cols, blk_sz)
+                        };
+
+                        let raw_w: &[u8] = if tp_size == 1 {
+                            raw_w_full
+                        } else if is_down {
+                            tmp_dn_slice.clear();
+                            let fr = inter_f * elem_src_b;
+                            let lr_b = inter * elem_src_b;
+                            let cb0 = r0_exp * elem_src_b;
+                            tmp_dn_slice.reserve(h * lr_b);
+                            for r in 0..h {
+                                tmp_dn_slice.extend_from_slice(&raw_w_full[r * fr + cb0..r * fr + cb0 + lr_b]);
+                            }
+                            &tmp_dn_slice
+                        } else {
+                            let rb = h * elem_src_b;
+                            &raw_w_full[r0_exp * rb..(r0_exp + inter) * rb]
                         };
 
                         if src_dtype == Dtype::F32 {
@@ -959,17 +1087,20 @@ impl Qwen4Weights {
                 repacked: can_repack,
             };
 
-            // Shared expert
+            // Shared expert (sharded along `inter_sh` at TP=2; `shexp_gate_inp` replicated!)
             let shg_info = st.info(&format!("{p}.mlp.shared_expert_gate.weight")).context("missing shared_expert_gate")?;
             let shexp_gate_inp = upload_bytes(ctx, &read_bf16_tensor_bytes(&st, &format!("{p}.mlp.shared_expert_gate.weight"), &shg_info.shape)?)?;
-            let sg_b = read_bf16_tensor_bytes(&st, &format!("{p}.mlp.shared_expert.gate_proj.weight"), &[inter_sh, h])?;
-            let su_b = read_bf16_tensor_bytes(&st, &format!("{p}.mlp.shared_expert.up_proj.weight"), &[inter_sh, h])?;
-            let mut sh13_cat = Vec::with_capacity(sg_b.len() + su_b.len());
-            sh13_cat.extend_from_slice(&sg_b);
-            sh13_cat.extend_from_slice(&su_b);
+            let sg_f = read_bf16_tensor_bytes(&st, &format!("{p}.mlp.shared_expert.gate_proj.weight"), &[inter_sh_f, h])?;
+            let su_f = read_bf16_tensor_bytes(&st, &format!("{p}.mlp.shared_expert.up_proj.weight"), &[inter_sh_f, h])?;
+            let sh_row_b = h * 2;
+            let mut sh13_cat = Vec::with_capacity(2 * inter_sh * sh_row_b);
+            sh13_cat.extend_from_slice(&sg_f[(rank * inter_sh) * sh_row_b..((rank + 1) * inter_sh) * sh_row_b]);
+            sh13_cat.extend_from_slice(&su_f[(rank * inter_sh) * sh_row_b..((rank + 1) * inter_sh) * sh_row_b]);
             let sh13_bf16 = upload_bytes(ctx, &sh13_cat)?;
             let shexp_w13 = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, sh13_bf16, 2 * inter_sh, h, use_fp8_dense)?;
-            let shd_bf16 = upload_bytes(ctx, &read_bf16_tensor_bytes(&st, &format!("{p}.mlp.shared_expert.down_proj.weight"), &[h, inter_sh])?)?;
+            let shd_f = read_bf16_tensor_bytes(&st, &format!("{p}.mlp.shared_expert.down_proj.weight"), &[h, inter_sh_f])?;
+            let shd_l = slice_2d_cols(&shd_f, h, inter_sh_f * 2, rank * inter_sh * 2, inter_sh * 2);
+            let shd_bf16 = upload_bytes(ctx, &shd_l)?;
             let shexp_down = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, shd_bf16, h, inter_sh, use_fp8_dense)?;
 
             layers.push(Qwen4LayerWeights {
@@ -993,6 +1124,8 @@ impl Qwen4Weights {
             embed_w,
             head_hc,
             lm_head,
+            local_vocab,
+            vocab_off,
             layers,
             ple_table,
         })

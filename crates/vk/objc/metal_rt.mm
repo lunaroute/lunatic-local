@@ -162,6 +162,7 @@ struct LmtlDevice {
 
     // Metal 4 objects (macOS 26+)
     bool use_metal4;
+    bool need_device_vis_on_compute;
     id mtl4_queue;
     id mtl4_alloc;
     id mtl4_cmdbuf;
@@ -365,6 +366,13 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
         std::memset(&dev->info, 0, sizeof(dev->info));
         const char* nm = [[mtl name] UTF8String];
         std::snprintf(dev->info.name, sizeof(dev->info.name), "%s", nm ? nm : "Apple Silicon GPU");
+        bool is_ultra = (std::strstr(dev->info.name, "Ultra") != nullptr);
+        uint32_t hw_pkgs = 1;
+        size_t pkg_len = sizeof(hw_pkgs);
+        if (sysctlbyname("hw.packages", &hw_pkgs, &pkg_len, nullptr, 0) == 0 && hw_pkgs > 1) {
+            is_ultra = true;
+        }
+        dev->need_device_vis_on_compute = is_ultra;
 
         uint32_t fam = 0;
         for (uint32_t f = 11; f >= 7; --f) {
@@ -732,6 +740,13 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
             [fcv setConstantValue:&val type:MTLDataTypeUInt atIndex:cid];
         }
         opts.preprocessorMacros = macros;
+        {
+            // LUNATIC_MTL_MATH=safe|relaxed compiles every kernel in that math mode (default: fast). Exact MTP verify
+            // needs safe: fast math lets M=1 and M=2 kernels reassociate differently.
+            const char* mm = getenv("LUNATIC_MTL_MATH");
+            if (mm && strcmp(mm, "safe") == 0) { opts.mathMode = MTLMathModeSafe; }
+            else if (mm && strcmp(mm, "relaxed") == 0) { opts.mathMode = MTLMathModeRelaxed; }
+        }
 
         NSError* err = nil;
         id<MTLLibrary> lib = [dev->device newLibraryWithSource:src options:opts error:&err];
@@ -935,14 +950,24 @@ static int execute_steps_locked(
                            visibilityOptions:MTL4VisibilityOptionDevice];
             }
 
-            static int vis_none_mode = -1;
-            if (vis_none_mode < 0) {
+            // Single-die Apple Silicon GPUs (M1..M5, Pro, Max) share one unified GPU L2 / SLC across
+            // all shader cores, so intra-encoder Dispatch->Dispatch barriers only need execution
+            // ordering (`MTL4VisibilityOptionNone`), keeping multi-megabyte prefill scratch tensors hot
+            // in L2/SLC (~1.88x faster 32K..128K prefill on M3 Max). Dual-die UltraFusion GPUs
+            // (`*Ultra*` / `hw.packages > 1`) have two independent per-die GPU L2 caches and default to
+            // `MTL4VisibilityOptionDevice`. `LUNATIC_MTL4_VIS_DEVICE=1` / `LUNATIC_MTL4_VIS_NONE=1` override.
+            static int vis_mode = -1; // -1=uninit, 0=auto, 1=force_none, 2=force_device
+            if (vis_mode < 0) {
+                const char* vd = std::getenv("LUNATIC_MTL4_VIS_DEVICE");
                 const char* vn = std::getenv("LUNATIC_MTL4_VIS_NONE");
-                vis_none_mode = (vn && std::strcmp(vn, "1") == 0) ? 1 : 0;
+                if (vd && std::strcmp(vd, "1") == 0) vis_mode = 2;
+                else if (vn && std::strcmp(vn, "1") == 0) vis_mode = 1;
+                else vis_mode = 0;
             }
-            const MTL4VisibilityOptions compute_vis = (vis_none_mode == 1)
-                ? MTL4VisibilityOptionNone
-                : MTL4VisibilityOptionDevice;
+            const bool use_dev_vis = (vis_mode == 2) || (vis_mode == 0 && dev->need_device_vis_on_compute);
+            const MTL4VisibilityOptions compute_vis = use_dev_vis
+                ? MTL4VisibilityOptionDevice
+                : MTL4VisibilityOptionNone;
 
             id<MTLComputePipelineState> cur_pso = nil;
             uint64_t cur_addr[31];

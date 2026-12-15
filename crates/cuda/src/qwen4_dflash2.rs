@@ -47,6 +47,7 @@ pub struct Df2Shortlist {
     pub dyn_ring: Vec<u32>,
     pub dyn_cursor: usize,
     pub total_len: usize,
+    pub lm_head_st: Option<(Safetensors, String)>, // mmap'd full BF16 lm_head when target lm_head is TP-sharded!
 }
 
 pub struct Qwen4DFlash2 {
@@ -133,6 +134,24 @@ impl Qwen4DFlash2 {
         max_commit: usize,
         max_slots: usize,
         use_fp8: bool,
+    ) -> Result<Self> {
+        Self::load_ex(ctx, stream, kernels, model_dir, draft_dir, embed_bytes, lm_head, vocab_size, max_commit, max_slots, use_fp8, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_ex(
+        ctx: &Context,
+        stream: &Stream,
+        kernels: &Kernels,
+        model_dir: &Path,
+        draft_dir: &Path,
+        embed_bytes: &[u8],
+        lm_head: &LinearWeight,
+        vocab_size: usize,
+        max_commit: usize,
+        max_slots: usize,
+        use_fp8: bool,
+        lm_head_sharded: bool,
     ) -> Result<Self> {
         let max_slots = max_slots.clamp(1, 64);
         let cfg = DFlash2Config::load(draft_dir)?;
@@ -245,7 +264,7 @@ impl Qwen4DFlash2 {
         // Build 40,960-row FP8 shortlist (36,864 static ASCII/code/English + codebook-norm + 4,096 dynamic context).
         // Cuts DFlash2 draft LM head + topk16 from ~470 us -> ~105 us (-0.37 ms/round) while preserving ~99.7% recall!
         let shortlist = if !crate::runner::env_flag("Q4_NO_SHORTLIST") && vocab_size > SL_TOTAL {
-            if let Some((lm_codes_ptr, lm_scales_ptr)) = lm_head.fp8_ptrs() {
+            if lm_head_sharded || lm_head.fp8_ptrs().is_some() {
                 let rank = cfg.selector_rank;
                 let ascii_mask = load_ascii_code_mask(model_dir, vocab_size);
                 let mut pinned: HashSet<u32> = HashSet::with_capacity(2048);
@@ -301,38 +320,78 @@ impl Qwen4DFlash2 {
                 let sl_scales = DeviceBuffer::alloc(ctx, SL_TOTAL * 4)?;
                 let gather_pairs = DeviceBuffer::alloc(ctx, 4096 * 8)?;
 
-                for chunk_start in (0..SL_STATIC).step_by(4096) {
-                    let cnt = (SL_STATIC - chunk_start).min(4096);
-                    let mut pairs = Vec::with_capacity(cnt * 2);
-                    for j in 0..cnt {
-                        let slot = (chunk_start + j) as i32;
-                        pairs.push(slot);
-                        pairs.push(full_ids[chunk_start + j]);
-                    }
-                    gather_pairs.write_async(0, bytemuck::cast_slice(&pairs), stream)?;
-                    let mut ga = Ink2ShortlistGatherArgs {
-                        pairs: gather_pairs.ptr(),
-                        sl_ids: sl_ids.ptr(),
-                        src_u_codes: lm_codes_ptr,
-                        src_u_scales: lm_scales_ptr,
-                        dst_u_codes: sl_codes.ptr(),
-                        dst_u_scales: sl_scales.ptr(),
-                        src_f_codes: 0,
-                        src_f_scales: 0,
-                        src_f_bias: 0,
-                        dst_f_codes: 0,
-                        dst_f_scales: 0,
-                        dst_f_bias: 0,
-                        count: cnt as i32,
-                        hidden: h as i32,
-                        rank: 0,
-                        vocab_size: vocab_size as i32,
+                let lm_head_st = if lm_head_sharded {
+                    let st_m = Safetensors::open_dir(model_dir)?;
+                    let lm_name = if st_m.has("lm_head.weight") {
+                        "lm_head.weight".to_string()
+                    } else if st_m.has("model.language_model.embed_tokens.weight") {
+                        "model.language_model.embed_tokens.weight".to_string()
+                    } else {
+                        "model.embed_tokens.weight".to_string()
                     };
-                    unsafe {
-                        kernels.launch("ink2_mtp_shortlist_gather", &LaunchConfig::new([cnt as u32, 1, 1], [256, 1, 1], stream), &mut ga)?;
+                    let raw_lm = st_m.get(&lm_name, Dtype::Bf16, &[vocab_size, h])?;
+                    let row_b = h * 2;
+                    for chunk_start in (0..SL_STATIC).step_by(4096) {
+                        let cnt = (SL_STATIC - chunk_start).min(4096);
+                        let mut bf_rows = Vec::with_capacity(cnt * row_b);
+                        for j in 0..cnt {
+                            let tok = full_ids[chunk_start + j] as usize;
+                            bf_rows.extend_from_slice(&raw_lm[tok * row_b..(tok + 1) * row_b]);
+                        }
+                        let tmp_bf = upload_bytes(ctx, &bf_rows)?;
+                        let tmp_fp8 = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, tmp_bf, cnt, h, true)?;
+                        let (src_c, src_s) = tmp_fp8.fp8_ptrs().expect("FP8 shortlist chunk");
+                        crate::runtime::copy_dtod_async(
+                            sl_codes.ptr() + (chunk_start * h) as u64,
+                            src_c,
+                            cnt * h,
+                            stream,
+                        )?;
+                        crate::runtime::copy_dtod_async(
+                            sl_scales.ptr() + (chunk_start * 4) as u64,
+                            src_s,
+                            cnt * 4,
+                            stream,
+                        )?;
+                        stream.synchronize()?;
                     }
-                }
-                stream.synchronize()?;
+                    Some((st_m, lm_name))
+                } else {
+                    let (lm_codes_ptr, lm_scales_ptr) = lm_head.fp8_ptrs().unwrap();
+                    for chunk_start in (0..SL_STATIC).step_by(4096) {
+                        let cnt = (SL_STATIC - chunk_start).min(4096);
+                        let mut pairs = Vec::with_capacity(cnt * 2);
+                        for j in 0..cnt {
+                            let slot = (chunk_start + j) as i32;
+                            pairs.push(slot);
+                            pairs.push(full_ids[chunk_start + j]);
+                        }
+                        gather_pairs.write_async(0, bytemuck::cast_slice(&pairs), stream)?;
+                        let mut ga = Ink2ShortlistGatherArgs {
+                            pairs: gather_pairs.ptr(),
+                            sl_ids: sl_ids.ptr(),
+                            src_u_codes: lm_codes_ptr,
+                            src_u_scales: lm_scales_ptr,
+                            dst_u_codes: sl_codes.ptr(),
+                            dst_u_scales: sl_scales.ptr(),
+                            src_f_codes: 0,
+                            src_f_scales: 0,
+                            src_f_bias: 0,
+                            dst_f_codes: 0,
+                            dst_f_scales: 0,
+                            dst_f_bias: 0,
+                            count: cnt as i32,
+                            hidden: h as i32,
+                            rank: 0,
+                            vocab_size: vocab_size as i32,
+                        };
+                        unsafe {
+                            kernels.launch("ink2_mtp_shortlist_gather", &LaunchConfig::new([cnt as u32, 1, 1], [256, 1, 1], stream), &mut ga)?;
+                        }
+                    }
+                    stream.synchronize()?;
+                    None
+                };
                 Some(Df2Shortlist {
                     lm_codes: sl_codes,
                     lm_scales: sl_scales,
@@ -343,6 +402,7 @@ impl Qwen4DFlash2 {
                     dyn_ring: vec![0u32; SL_DYNAMIC],
                     dyn_cursor: 0,
                     total_len: SL_TOTAL,
+                    lm_head_st,
                 })
             } else {
                 None
@@ -418,9 +478,6 @@ impl Qwen4DFlash2 {
         let Some(sl) = self.shortlist.as_mut() else {
             return Ok(());
         };
-        let Some((lm_codes_ptr, lm_scales_ptr)) = lm_head.fp8_ptrs() else {
-            return Ok(());
-        };
         let mut pairs: Vec<i32> = Vec::new();
         for &tok in tokens {
             if (tok as usize) >= self.cfg.vocab_size || sl.static_set.contains(&tok) || sl.dyn_map.contains_key(&tok) {
@@ -445,6 +502,32 @@ impl Qwen4DFlash2 {
             return Ok(());
         }
         let cnt = pairs.len() / 2;
+        if let Some((ref st_m, ref lm_name)) = sl.lm_head_st {
+            let h = self.cfg.hidden_size;
+            let row_b = h * 2;
+            let raw_lm = st_m.get(lm_name, Dtype::Bf16, &[self.cfg.vocab_size, h])?;
+            let mut bf_rows = Vec::with_capacity(cnt * row_b);
+            for i in 0..cnt {
+                let tok = pairs[2 * i + 1] as usize;
+                bf_rows.extend_from_slice(&raw_lm[tok * row_b..(tok + 1) * row_b]);
+            }
+            let ctx = stream.context();
+            let tmp_bf = upload_bytes(ctx, &bf_rows)?;
+            let tmp_fp8 = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, tmp_bf, cnt, h, true)?;
+            let (src_c, src_s) = tmp_fp8.fp8_ptrs().expect("FP8 dynamic shortlist");
+            for i in 0..cnt {
+                let slot = pairs[2 * i] as usize;
+                let tok = pairs[2 * i + 1];
+                sl.sl_ids.write_async(slot * 4, bytemuck::bytes_of(&tok), stream)?;
+                crate::runtime::copy_dtod_async(sl.lm_codes.ptr() + (slot * h) as u64, src_c + (i * h) as u64, h, stream)?;
+                crate::runtime::copy_dtod_async(sl.lm_scales.ptr() + (slot * 4) as u64, src_s + (i * 4) as u64, 4, stream)?;
+            }
+            stream.synchronize()?;
+            return Ok(());
+        }
+        let Some((lm_codes_ptr, lm_scales_ptr)) = lm_head.fp8_ptrs() else {
+            return Ok(());
+        };
         sl.gather_pairs.write_async(0, bytemuck::cast_slice(&pairs), stream)?;
         let mut ga = Ink2ShortlistGatherArgs {
             pairs: sl.gather_pairs.ptr(),
