@@ -118,6 +118,7 @@ impl CudaGraph {
         sample: Option<(&cuda::CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<cuda::CudaSpecStats> {
+        let max_new = max_new.min(self.slot_ctx_cap());
         match self {
             Self::Engine(r) => r.chat_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::Qwen4Hf(r) => {
@@ -137,6 +138,7 @@ impl CudaGraph {
         sample: Option<(&cuda::CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<cuda::CudaSpecStats> {
+        let max_new = max_new.min(self.slot_ctx_cap());
         match self {
             Self::Engine(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
@@ -1191,6 +1193,7 @@ impl Engine {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
+        let max_new = max_new.min(self.max_model_len as usize);
         let _ = (text_chunks, images, max_new, sample);
         #[cfg(not(feature = "vulkan"))]
         let _ = sink;
@@ -1326,6 +1329,7 @@ impl Engine {
         shadow_views: &[Vec<u32>],
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(usize, usize)> {
+        let max_new = max_new.min(self.max_model_len as usize);
         let _ = (prediction_tokens, shadow_views);
         let mut count = 0usize;
         let mut cached = 0usize;
@@ -1556,7 +1560,9 @@ pub fn run_generation(
     req: &GenReq,
     tx: tokio::sync::mpsc::UnboundedSender<u32>,
 ) -> Result<usize> {
-    let mut eng = engine.lock().unwrap();
+    let mut eng = engine
+        .lock()
+        .map_err(|_| anyhow::anyhow!("engine mutex poisoned by a previous panicking request"))?;
     let prompt = eng.render_for_model_effort(
         req.system.as_deref(),
         &req.messages,
@@ -1566,7 +1572,7 @@ pub fn run_generation(
     let eos = eng.tok.eos();
     let thinking = !matches!(req.reasoning_effort.as_deref().map(str::trim), None | Some("none") | Some("0") | Some("0.0"));
     let extra = if thinking || eng.is_inkling() { Vec::new() } else { eng.extra_stops.clone() };
-    let max = req.max_new;
+    let max = req.max_new.min(eng.max_model_len as usize);
     let sample = req.sample.as_ref().map(|(c, s)| (c, *s));
     eng.chat_tokens(&ids, max, sample, &mut |t| {
         if t == eos || extra.contains(&t) {
@@ -1721,7 +1727,13 @@ pub fn drain_generation_queue(
         if init_len == 0 {
             break;
         }
-        let mut eng = engine.lock().unwrap();
+        let mut eng = match engine.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                queue.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                return;
+            }
+        };
         let max_slots = match &eng.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
@@ -1752,7 +1764,13 @@ pub fn drain_generation_queue(
                     prev_len = cur_len;
                 }
             }
-            eng = engine.lock().unwrap();
+            eng = match engine.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    queue.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                    return;
+                }
+            };
         }
 
         // Single-request fast path (preserves full DSpark + Suffix speed on greedy `c = 1`;

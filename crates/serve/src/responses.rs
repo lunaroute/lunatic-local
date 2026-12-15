@@ -25,7 +25,9 @@ pub fn resolve_max_new(v: &Value, ctx: usize) -> usize {
         .or_else(|| v.get("max_output_tokens"))
         .and_then(|m| m.as_u64())
         .map(|m| m as usize);
-    explicit.unwrap_or_else(|| ctx.min(DEFAULT_MAX_NEW))
+    // Cap client max tokens at the model context window; an explicit value above `ctx` would
+    // otherwise reach the engine unclamped (max_new is used to preallocate runner output buffers).
+    explicit.unwrap_or_else(|| ctx.min(DEFAULT_MAX_NEW)).min(ctx)
 }
 
 /// Convert a `/v1/responses` body into OpenAI-chat-shaped `messages` and

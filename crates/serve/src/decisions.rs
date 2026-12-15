@@ -425,6 +425,13 @@ pub struct ParsedOpenAiDecision {
 }
 
 pub fn parse_openai_decision(body: &[u8]) -> Result<ParsedOpenAiDecision, DecisionErr> {
+    parse_openai_decision_gated(body, false)
+}
+
+pub fn parse_openai_decision_gated(
+    body: &[u8],
+    danger_zone_images: bool,
+) -> Result<ParsedOpenAiDecision, DecisionErr> {
     if body.len() > MAX_BODY_BYTES {
         return Err(DecisionErr::openai(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 32 MiB"));
     }
@@ -556,7 +563,15 @@ pub fn parse_openai_decision(body: &[u8]) -> Result<ParsedOpenAiDecision, Decisi
                 }
                 QuestionKind::Score { instructions, levels }
             }
-            "box" => QuestionKind::Box { instructions },
+            "box" => {
+                if !danger_zone_images {
+                    return Err(DecisionErr::openai(
+                        StatusCode::BAD_REQUEST,
+                        "box questions require header TypeSafe-Danger-Zone-Images: true",
+                    ));
+                }
+                QuestionKind::Box { instructions }
+            }
             other => {
                 return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("unsupported question type: {other}")));
             }
@@ -1196,20 +1211,22 @@ pub fn parse_box_coords(text: &str) -> Option<(f64, f64, f64, f64)> {
 
     // 1. Try JSON object with top/bottom/left/right or bbox_2d:[x1,y1,x2,y2]
     if let (Some(s), Some(e)) = (text.find('{'), text.rfind('}')) {
-        if let Ok(v) = serde_json::from_str::<Value>(&text[s..=e]) {
-            let num = |k: &str| v.get(k).and_then(|x| x.as_f64());
-            if let (Some(t), Some(b), Some(l), Some(r)) = (num("top"), num("bottom"), num("left"), num("right")) {
-                return normalize([t, b, l, r]);
-            }
-            if let (Some(y1), Some(x1), Some(y2), Some(x2)) = (num("y1"), num("x1"), num("y2"), num("x2")) {
-                return normalize([y1, y2, x1, x2]);
-            }
-            if let Some(arr) = v.get("bbox_2d").or_else(|| v.get("box_2d")).and_then(|x| x.as_array()) {
-                if arr.len() >= 4 {
-                    let nums: Vec<f64> = arr.iter().take(4).filter_map(|x| x.as_f64()).collect();
-                    if nums.len() == 4 {
-                        // Qwen-VL bbox_2d is [x1, y1, x2, y2]
-                        return normalize([nums[1], nums[3], nums[0], nums[2]]);
+        if let Some(json) = text.get(s..=e) {
+            if let Ok(v) = serde_json::from_str::<Value>(json) {
+                let num = |k: &str| v.get(k).and_then(|x| x.as_f64());
+                if let (Some(t), Some(b), Some(l), Some(r)) = (num("top"), num("bottom"), num("left"), num("right")) {
+                    return normalize([t, b, l, r]);
+                }
+                if let (Some(y1), Some(x1), Some(y2), Some(x2)) = (num("y1"), num("x1"), num("y2"), num("x2")) {
+                    return normalize([y1, y2, x1, x2]);
+                }
+                if let Some(arr) = v.get("bbox_2d").or_else(|| v.get("box_2d")).and_then(|x| x.as_array()) {
+                    if arr.len() >= 4 {
+                        let nums: Vec<f64> = arr.iter().take(4).filter_map(|x| x.as_f64()).collect();
+                        if nums.len() == 4 {
+                            // Qwen-VL bbox_2d is [x1, y1, x2, y2]
+                            return normalize([nums[1], nums[3], nums[0], nums[2]]);
+                        }
                     }
                 }
             }
@@ -1217,9 +1234,11 @@ pub fn parse_box_coords(text: &str) -> Option<(f64, f64, f64, f64)> {
     }
     // 2. Fallback: first 4-number bracket array `[x1, y1, x2, y2]`
     if let (Some(s), Some(e)) = (text.find('['), text.rfind(']')) {
-        if let Ok(arr) = serde_json::from_str::<Vec<f64>>(&text[s..=e]) {
-            if arr.len() >= 4 {
-                return normalize([arr[1], arr[3], arr[0], arr[2]]);
+        if let Some(json) = text.get(s..=e) {
+            if let Ok(arr) = serde_json::from_str::<Vec<f64>>(json) {
+                if arr.len() >= 4 {
+                    return normalize([arr[1], arr[3], arr[0], arr[2]]);
+                }
             }
         }
     }
@@ -1333,7 +1352,15 @@ pub fn evaluate_decisions(
     };
 
     let has_box = questions.iter().any(|q| matches!(q.kind, QuestionKind::Box { .. }));
-    let mut eng = engine.lock().unwrap();
+    let mut eng = match engine.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return Err(mk_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine unavailable: a previous request panicked while holding the engine lock".into(),
+            ))
+        }
+    };
     if (!input.images.is_empty() || has_box) && !eng.supports_vision() {
         return Err(mk_err(
             StatusCode::UNPROCESSABLE_ENTITY,
