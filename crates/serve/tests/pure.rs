@@ -1157,6 +1157,26 @@ fn qwen4_vision_prepare_prompt_uses_rich_protocol() {
     assert!(prompt.contains(serve::IMAGE_SENTINEL));
     assert!(!prompt.contains("<|vision_start|>"));
     assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+
+    // Also verify `/v1/responses` `input_text` + `input_image` blocks and `raw_body: None` IMAGE_SENTINEL fallback.
+    let raw_resp = serde_json::json!({
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "describe "},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ]
+        }]
+    });
+    let p_resp = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &req, vec![vec![1u8]], Some(&raw_resp)).unwrap();
+    assert_eq!(p_resp.mm.as_ref().unwrap().0.matches(serve::IMAGE_SENTINEL).count(), 1);
+
+    let req_no_raw = GenReq {
+        messages: vec![("user".into(), format!("look {}", serve::IMAGE_SENTINEL))],
+        ..req
+    };
+    let p_no_raw = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &req_no_raw, vec![vec![1u8]], None).unwrap();
+    assert_eq!(p_no_raw.mm.as_ref().unwrap().0.matches(serve::IMAGE_SENTINEL).count(), 1);
 }
 
 #[test]

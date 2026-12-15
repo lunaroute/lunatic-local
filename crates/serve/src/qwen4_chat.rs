@@ -187,7 +187,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                     }
                     let btype = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                     match btype {
-                        "text" => {
+                        "text" | "input_text" | "output_text" => {
                             if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
                                 content.push(Qwen4ContentPart::Text(t.to_string()));
                             }
@@ -222,7 +222,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                                 ..Default::default()
                             });
                         }
-                        "image" | "image_url" => content.push(Qwen4ContentPart::Image),
+                        "image" | "image_url" | "input_image" => content.push(Qwen4ContentPart::Image),
                         "video" | "video_url" => content.push(Qwen4ContentPart::Video),
                         "audio" | "audio_url" => content.push(Qwen4ContentPart::Audio),
                         _ => {}

@@ -893,9 +893,22 @@ pub fn prepare_prompt(
                 });
             }
             for (role, content) in &req.messages {
+                let mut parts = Vec::new();
+                if content.contains(crate::IMAGE_SENTINEL) {
+                    for (idx, chunk) in content.split(crate::IMAGE_SENTINEL).enumerate() {
+                        if idx > 0 {
+                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Image);
+                        }
+                        if !chunk.is_empty() {
+                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(chunk.to_string()));
+                        }
+                    }
+                } else if !content.is_empty() {
+                    parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(content.clone()));
+                }
                 r.push(crate::qwen4_chat::Qwen4Message {
                     role: role.clone(),
-                    content: vec![crate::qwen4_chat::Qwen4ContentPart::Text(content.clone())],
+                    content: parts,
                     ..Default::default()
                 });
             }
@@ -921,6 +934,13 @@ pub fn prepare_prompt(
                 eff,
                 preserve_thinking,
             );
+            let n_sentinels = prompt.matches(crate::IMAGE_SENTINEL).count();
+            if n_sentinels != images.len() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("multimodal image count mismatch ({n_sentinels} placeholders vs {} images)", images.len()),
+                ));
+            }
             let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
             (est_ids, Some((prompt, images)), norm_eff)
         };
