@@ -471,14 +471,26 @@ impl TpRankEndpoints {
                 kernels.launch("tp2_push_sum_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut a)
             };
         }
-        // Single CTA for decode/verify (`total <= 65,536` or fused RMSNorm); 512 threads for wide `H >= 4096` decode!
-        let ctas = if norm_w != 0 || eps < 0.0 || total <= 65_536 {
+        // Multi-CTA register-cached fast AllReduce (`LUNATIC_TP2_MULTICTA_PUSH`, default ON):
+        // tiles `n_u4 <= 8 * 1024` across `1..=8` CTAs so `w=7..15` verify pushes/pulls concurrently
+        // across multiple SMs over PCIe with zero `fence.sc.sys` and zero `local_in` re-reads.
+        let multi_push = norm_w == 0
+            && residual_in == 0
+            && eps >= 0.0
+            && (total & 7) == 0
+            && total <= 65_536
+            && std::env::var("LUNATIC_TP2_MULTICTA_PUSH").ok().as_deref() != Some("0");
+        let ctas = if multi_push {
+            ((total / 8) as u32).div_ceil(1024).clamp(1, 8)
+        } else if norm_w != 0 || eps < 0.0 || total <= 65_536 {
             1u32
         } else {
             (total as u32).div_ceil(8 * 256 * 2).clamp(1, 64)
         };
         let tpb = if ctas == 1 && rows == 1 && hidden >= 4096 { 512u32 } else { 256u32 };
-        let kname = if ctas == 1 && std::env::var("LUNATIC_AR_FAST_FENCE").ok().as_deref() != Some("0") {
+        let kname = if (ctas == 1 || multi_push)
+            && std::env::var("LUNATIC_AR_FAST_FENCE").ok().as_deref() != Some("0")
+        {
             "tp2_push_sum_bf16_fast"
         } else {
             "tp2_push_sum_bf16"

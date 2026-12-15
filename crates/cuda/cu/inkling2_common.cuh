@@ -849,10 +849,10 @@ struct Ink2CtrlClusterFp8Args {
 static_assert(sizeof(Ink2CtrlClusterFp8Args) == 296, "Ink2CtrlClusterFp8Args layout");
 
 struct Ink2PrefetchL2Args {
-    const void* ptrs[4];
-    uint32_t sizes[4];
+    const void* ptrs[8];
+    uint32_t sizes[8];
 };
-static_assert(sizeof(Ink2PrefetchL2Args) == 48, "Ink2PrefetchL2Args layout");
+static_assert(sizeof(Ink2PrefetchL2Args) == 96, "Ink2PrefetchL2Args layout");
 
 LF_DEV uint64_t ink2_evict_first_policy() {
     return 0ull;

@@ -145,6 +145,10 @@ pub(crate) fn env_flag(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
+pub(crate) fn env_default_on(name: &str) -> bool {
+    std::env::var(name).ok().as_deref() != Some("0")
+}
+
 pub const AUTO_FP8_KV_CTX_THRESHOLD: usize = 196_608;
 pub const FP8_PREFILL_ATTN_KEY_THRESHOLD: usize = 2_048;
 pub const FP8_FA_KEY_TILE: usize = 64;
@@ -1031,7 +1035,13 @@ where
             return Ok(None);
         }
     };
-    let exec = g.instantiate(0)?;
+    // `CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY` (`0x8`) preserves stream priorities
+    // on captured kernel nodes so critical-path `stream` (`prio = -1`) preempts background `prefetch_stream` (`prio = 0`).
+    let exec = if env_default_on("LUNATIC_INK_GRAPH_NODE_PRIO") {
+        g.instantiate(8).or_else(|_| g.instantiate(0))?
+    } else {
+        g.instantiate(0)?
+    };
     exec.upload(stream)?;
     exec.launch(stream)?;
     Ok(Some(exec))
@@ -1159,8 +1169,8 @@ impl InklingCuda {
 
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
-        let stream = Stream::new(&ctx, 0)?;
-        let prefetch_stream = Stream::new(&ctx, 1)?;
+        let stream = Stream::new(&ctx, -1)?;
+        let prefetch_stream = Stream::new(&ctx, 0)?;
         let ev_fork = Event::new_disable_timing(&ctx)?;
         let ev_join = Event::new_disable_timing(&ctx)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
@@ -1249,8 +1259,8 @@ impl InklingCuda {
 
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
-        let stream = Stream::new(&ctx, 0)?;
-        let prefetch_stream = Stream::new(&ctx, 1)?;
+        let stream = Stream::new(&ctx, -1)?;
+        let prefetch_stream = Stream::new(&ctx, 0)?;
         let ev_fork = Event::new_disable_timing(&ctx)?;
         let ev_join = Event::new_disable_timing(&ctx)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
@@ -1349,10 +1359,10 @@ impl InklingCuda {
         let sm1 = Sm::from_cc(devices[1].compute_capability()?);
         let ctx0 = Context::primary(&devices[0])?;
         let ctx1 = Context::primary(&devices[1])?;
-        let s0 = Stream::new(&ctx0, 0)?;
-        let s1 = Stream::new(&ctx1, 0)?;
-        let pf0 = Stream::new(&ctx0, 1)?;
-        let pf1 = Stream::new(&ctx1, 1)?;
+        let s0 = Stream::new(&ctx0, -1)?;
+        let s1 = Stream::new(&ctx1, -1)?;
+        let pf0 = Stream::new(&ctx0, 0)?;
+        let pf1 = Stream::new(&ctx1, 0)?;
         let ef0 = Event::new_disable_timing(&ctx0)?;
         let ef1 = Event::new_disable_timing(&ctx1)?;
         let ej0 = Event::new_disable_timing(&ctx0)?;
@@ -1463,10 +1473,10 @@ impl InklingCuda {
         let sm1 = Sm::from_cc(devices[1].compute_capability()?);
         let ctx0 = Context::primary(&devices[0])?;
         let ctx1 = Context::primary(&devices[1])?;
-        let s0 = Stream::new(&ctx0, 0)?;
-        let s1 = Stream::new(&ctx1, 0)?;
-        let pf0 = Stream::new(&ctx0, 1)?;
-        let pf1 = Stream::new(&ctx1, 1)?;
+        let s0 = Stream::new(&ctx0, -1)?;
+        let s1 = Stream::new(&ctx1, -1)?;
+        let pf0 = Stream::new(&ctx0, 0)?;
+        let pf1 = Stream::new(&ctx1, 0)?;
         let ef0 = Event::new_disable_timing(&ctx0)?;
         let ef1 = Event::new_disable_timing(&ctx1)?;
         let ej0 = Event::new_disable_timing(&ctx0)?;
@@ -2417,10 +2427,32 @@ impl InklingCuda {
         self.ev_fork.record(&self.stream)?;
         self.ev_fork.wait_on(&self.prefetch_stream)?;
         let mut pa = Ink2PrefetchL2Args {
-            ptrs: [ptrs[0].0, ptrs[1].0, ptrs[2].0, ptrs[3].0],
-            sizes: [ptrs[0].1, ptrs[1].1, ptrs[2].1, ptrs[3].1],
+            ptrs: [ptrs[0].0, ptrs[1].0, ptrs[2].0, ptrs[3].0, 0, 0, 0, 0],
+            sizes: [ptrs[0].1, ptrs[1].1, ptrs[2].1, ptrs[3].1, 0, 0, 0, 0],
         };
         let cfg = LaunchConfig::new([8, 1, 1], [32, 1, 1], &self.prefetch_stream);
+        unsafe { self.kernels.launch("ink2_l2_prefetch_paced", &cfg, &mut pa)? };
+        Ok(true)
+    }
+
+    /// 6 MiB-budgeted L2 weight prefetcher forked strictly across TP=2 PCIe AllReduce waits on SM80/SM86
+    /// (where 79/82 SMs and 100% of GDDR6X DRAM sit idle while 2–3 CTAs spin on host-mapped PCIe).
+    pub(crate) fn launch_ar_l2_prefetch(&self, ptrs: [(u64, u32); 8]) -> Result<bool> {
+        if self.tp_ep.is_none()
+            || self.use_l2_prefetch
+            || !self.sm.has_cp_async()
+            || !env_default_on("LUNATIC_INK_OVERLAP_AR_PREFETCH")
+            || ptrs.iter().all(|&(p, s)| p == 0 || s == 0)
+        {
+            return Ok(false);
+        }
+        self.ev_fork.record(&self.stream)?;
+        self.ev_fork.wait_on(&self.prefetch_stream)?;
+        let mut pa = Ink2PrefetchL2Args {
+            ptrs: ptrs.map(|x| x.0),
+            sizes: ptrs.map(|x| x.1),
+        };
+        let cfg = LaunchConfig::new([24, 1, 1], [128, 1, 1], &self.prefetch_stream);
         unsafe { self.kernels.launch("ink2_l2_prefetch_paced", &cfg, &mut pa)? };
         Ok(true)
     }
@@ -3025,12 +3057,38 @@ impl InklingCuda {
             kernel: t_cfg.sconv_kernel_size as i32,
             _pad: ((kv_dim as i32) << 16) | sconv_count,
         };
-        self.launch_pdl(
-            "ink2_sconv_commit_batched",
-            [(h.max(kv_dim) as u32).div_ceil(256), sconv_count as u32, 1],
-            [256, 1, 1],
-            &mut sc,
-        )?;
+        let sconv_grid = [(h.max(kv_dim) as u32).div_ceil(256), sconv_count as u32, 1];
+        let overlap_sconv = self.mtp.is_some() && env_default_on("LUNATIC_INK_OVERLAP_SCONV_COMMIT");
+        let overlap_mtp_prep = self.mtp.is_some() && env_default_on("LUNATIC_INK_OVERLAP_MTP_PREP");
+        if overlap_sconv {
+            self.ev_fork.record(&self.stream)?;
+            self.ev_fork.wait_on(&self.prefetch_stream)?;
+            let cfg = LaunchConfig::new(sconv_grid, [256, 1, 1], &self.prefetch_stream);
+            unsafe { self.kernels.launch("ink2_sconv_commit_batched", &cfg, &mut sc)? };
+        } else {
+            self.launch_pdl("ink2_sconv_commit_batched", sconv_grid, [256, 1, 1], &mut sc)?;
+        }
+
+        if overlap_mtp_prep {
+            let mtp = self.mtp.as_ref().unwrap();
+            let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
+            return mtp.commit_and_propose_pipelined(
+                &self.slot,
+                &self.scratch.d_captured_taps,
+                width,
+                Some(self.slot.spec_old_mtp_len_ptr(bs)),
+                Some((self.slot.spec_emitted_ptr(bs), self.slot.spec_last_row_idx_ptr(bs))),
+                mx_scr,
+                &self.weights,
+                self.cfg.text.rms_norm_eps,
+                &self.stream,
+                &self.prefetch_stream,
+                &self.ev_fork,
+                &self.ev_join,
+                overlap_sconv,
+                &self.kernels,
+            );
+        }
 
         if let Some(mtp) = self.mtp.as_ref() {
             let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
@@ -3045,7 +3103,12 @@ impl InklingCuda {
                 &self.kernels,
             )?;
         }
-        self.propose_only_device_body()
+        self.propose_only_device_body()?;
+        if overlap_sconv {
+            self.ev_join.record(&self.prefetch_stream)?;
+            self.ev_join.wait_on(&self.stream)?;
+        }
+        Ok(())
     }
 
     fn commit_verify_round_device_body(&self, committed: usize, use_mtp_pos_ptr: bool) -> Result<()> {
@@ -3061,12 +3124,18 @@ impl InklingCuda {
             kernel: t_cfg.sconv_kernel_size as i32,
             _pad: ((kv_dim as i32) << 16) | sconv_count,
         };
-        self.launch(
-            "ink2_sconv_commit_batched",
-            [(h.max(kv_dim) as u32).div_ceil(256), sconv_count as u32, 1],
-            [256, 1, 1],
-            &mut sc,
-        )?;
+        let sconv_grid = [(h.max(kv_dim) as u32).div_ceil(256), sconv_count as u32, 1];
+        let overlap_sconv = self.mtp.is_some()
+            && !self.slot.mtp_layers.is_empty()
+            && env_default_on("LUNATIC_INK_OVERLAP_SCONV_COMMIT");
+        if overlap_sconv {
+            self.ev_fork.record(&self.stream)?;
+            self.ev_fork.wait_on(&self.prefetch_stream)?;
+            let cfg = LaunchConfig::new(sconv_grid, [256, 1, 1], &self.prefetch_stream);
+            unsafe { self.kernels.launch("ink2_sconv_commit_batched", &cfg, &mut sc)? };
+        } else {
+            self.launch("ink2_sconv_commit_batched", sconv_grid, [256, 1, 1], &mut sc)?;
+        }
         if let Some(mtp) = self.mtp.as_ref() {
             let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
             mtp.commit_taps_device_body(
@@ -3078,6 +3147,10 @@ impl InklingCuda {
                 &self.stream,
                 &self.kernels,
             )?;
+        }
+        if overlap_sconv {
+            self.ev_join.record(&self.prefetch_stream)?;
+            self.ev_join.wait_on(&self.stream)?;
         }
         Ok(())
     }
@@ -4389,13 +4462,26 @@ impl InklingCuda {
                     self.launch("ink2_ctrl_down_rows8_fp8", [1, 8, 3], [256, 1, 1], &mut cf)?;
                     self.launch("ink2_ctrl_up_rows8_fp8", [1, 36, 3], [256, 1, 1], &mut cf)?;
                 } else {
-                    let down_gy = (lc.gate_rank as u32).div_ceil(8).max(1);
-                    let up_gy = if lc.gate_rank == 64 && n_rows * 3 <= 256 && (h as u32).div_ceil(16) <= 256 {
+                    let fast_ctrl = env_default_on("LUNATIC_INK_FAST_CTRL")
+                        && h == 2304
+                        && lc.gate_rank == 64
+                        && n_rows * 3 <= 256;
+                    let (down_gy, down_blk) = if fast_ctrl {
+                        ((lc.gate_rank as u32).div_ceil(4).max(1), 128u32)
+                    } else {
+                        ((lc.gate_rank as u32).div_ceil(8).max(1), 256u32)
+                    };
+                    let up_gy = if fast_ctrl {
+                        9
+                    } else if lc.gate_rank == 64 && n_rows * 3 <= 256 && (h as u32).div_ceil(16) <= 256 {
                         (h as u32).div_ceil(16).max(1)
                     } else {
                         1
                     };
-                    self.launch("ink2_ctrl_down_rows8_fp8", [n_rows as u32, down_gy, 3], [256, 1, 1], &mut cf)?;
+                    if fast_ctrl && env_default_on("LUNATIC_INK_CTRL_LUT") {
+                        cf._pad |= 1;
+                    }
+                    self.launch("ink2_ctrl_down_rows8_fp8", [n_rows as u32, down_gy, 3], [down_blk, 1, 1], &mut cf)?;
                     self.launch("ink2_ctrl_up_rows8_fp8", [n_rows as u32, up_gy, 3], [256, 1, 1], &mut cf)?;
                 }
             } else if fp8_ctrl {
@@ -4813,6 +4899,12 @@ impl InklingCuda {
                 &mut gqa,
             )?;
         } else if fast_gqa && t_cfg.d_rel <= 16 && n_rows >= 64 {
+            if env_default_on("LUNATIC_INK_PREFILL_FAST") {
+                gqa._pad |= 0x40000;
+            }
+            if env_default_on("LUNATIC_INK_VERIFY_SKIP_UNIT_RESCALE") {
+                gqa._pad |= 0x100000;
+            }
             let use_fp8_fa = (self.sm.has_fp8_hw() || self.force_fp8_prefill_attn)
                 && self.opts.fp8_prefill_attn_auto
                 && !is_local
@@ -4858,9 +4950,11 @@ impl InklingCuda {
             } else {
                 16
             };
+            let fast_global_verify = !is_local && env_default_on("LUNATIC_INK_FAST_GLOBAL_VERIFY");
+            let fast_swa_verify = is_local && env_default_on("LUNATIC_INK_FAST_SWA_VERIFY");
             let inline_gqa = n_rows <= 8 && env_flag("INK_INLINE_GQA");
             let gqa_blk: u32 = if n_rows * group <= 32 {
-                64
+                if fast_global_verify || fast_swa_verify { 128 } else { 64 }
             } else if n_rows * group <= 64 {
                 128
             } else {
@@ -4872,10 +4966,41 @@ impl InklingCuda {
             } else {
                 0
             };
-            gqa._pad = num_splits as i32;
+            gqa._pad = (num_splits as i32)
+                | if fast_global_verify { 0x40000 } else { 0 }
+                | if fast_swa_verify { 0x80000 } else { 0 }
+                | if env_default_on("LUNATIC_INK_VERIFY_SKIP_UNIT_RESCALE") { 0x100000 } else { 0 };
+            let swa_wo_pf = is_local
+                && !*pending_pf
+                && !self.use_l2_prefetch
+                && self.tp_ep.is_some()
+                && self.sm.has_cp_async()
+                && batch_mode == BatchMode::SingleSlot
+                && n_rows <= MAX_SPEC_WIDTH
+                && env_default_on("LUNATIC_INK_OVERLAP_SWA_WO_PREFETCH");
+            if swa_wo_pf {
+                let (wp, wsz) = lw.wo.main_ptr_and_bytes();
+                if wp != 0 && wsz > 0 {
+                    self.ev_fork.record(&self.stream)?;
+                    self.ev_fork.wait_on(&self.prefetch_stream)?;
+                    let mut pa = Ink2PrefetchL2Args {
+                        ptrs: [wp, 0, 0, 0, 0, 0, 0, 0],
+                        sizes: [wsz.min(2 * 1024 * 1024), 0, 0, 0, 0, 0, 0, 0],
+                    };
+                    let cfg = LaunchConfig::new([16, 1, 1], [128, 1, 1], &self.prefetch_stream);
+                    unsafe { self.kernels.launch("ink2_l2_prefetch_paced", &cfg, &mut pa)? };
+                }
+            }
             self.launch_pdl("ink2_gqa_verify_tc_splitk", [t_cfg.num_key_value_heads as u32, num_splits, 1], [gqa_blk, 1, 1], &mut gqa)?;
             if !inline_gqa {
                 self.launch_pdl("ink2_gqa_splitk_reduce", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
+            }
+            if swa_wo_pf {
+                let (wp, wsz) = lw.wo.main_ptr_and_bytes();
+                if wp != 0 && wsz > 0 {
+                    self.ev_join.record(&self.prefetch_stream)?;
+                    self.ev_join.wait_on(&self.stream)?;
+                }
             }
         } else {
             self.launch("ink2_gqa_rel_sink_fwd", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [if fast_gqa { 256 } else { 128 }, 1, 1], &mut gqa)?;
@@ -4903,6 +5028,19 @@ impl InklingCuda {
             lw.wo.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_gqa_out.ptr(), wo_dst, n_rows, h, q_dim, mx_scr)?;
         }
         if let Some(ep) = &self.tp_ep {
+            let ar_pf_a = if batch_mode == BatchMode::SingleSlot && n_rows <= MAX_SPEC_WIDTH {
+                let mut pf_a = [(0u64, 0u32); 8];
+                if bank_len > 0 {
+                    if let Some(ctrls) = lw.controllers.as_ref() {
+                        pf_a[0] = ctrls[3].down.main_ptr_and_bytes();
+                        pf_a[1] = ctrls[3].gain_forget.main_ptr_and_bytes();
+                    }
+                }
+                pf_a[2] = (lw.gate_w.ptr(), lw.gate_w.len().min(u32::MAX as usize) as u32);
+                self.launch_ar_l2_prefetch(pf_a)?
+            } else {
+                false
+            };
             ep.launch_allreduce_bf16(
                 &self.kernels,
                 &self.stream,
@@ -4918,6 +5056,7 @@ impl InklingCuda {
                 h,
                 t_cfg.rms_norm_eps,
             )?;
+            self.join_l2_prefetch(ar_pf_a)?;
         }
 
         if !fuse_post_attn_sconv {
@@ -5097,13 +5236,26 @@ impl InklingCuda {
                     self.launch("ink2_ctrl_down_rows8_fp8", [1, 8, 1], [256, 1, 1], &mut cf)?;
                     self.launch("ink2_ctrl_up_rows8_fp8", [1, 36, 1], [256, 1, 1], &mut cf)?;
                 } else {
-                    let down_gy = (lc.gate_rank as u32).div_ceil(8).max(1);
-                    let up_gy = if lc.gate_rank == 64 && n_rows <= 64 && (h as u32).div_ceil(16) <= 256 {
+                    let fast_ctrl = env_default_on("LUNATIC_INK_FAST_CTRL")
+                        && h == 2304
+                        && lc.gate_rank == 64
+                        && n_rows <= 64;
+                    let (down_gy, down_blk) = if fast_ctrl {
+                        ((lc.gate_rank as u32).div_ceil(4).max(1), 128u32)
+                    } else {
+                        ((lc.gate_rank as u32).div_ceil(8).max(1), 256u32)
+                    };
+                    let up_gy = if fast_ctrl {
+                        9
+                    } else if lc.gate_rank == 64 && n_rows <= 64 && (h as u32).div_ceil(16) <= 256 {
                         (h as u32).div_ceil(16).max(1)
                     } else {
                         1
                     };
-                    self.launch("ink2_ctrl_down_rows8_fp8", [n_rows as u32, down_gy, 1], [256, 1, 1], &mut cf)?;
+                    if fast_ctrl && env_default_on("LUNATIC_INK_CTRL_LUT") {
+                        cf._pad |= 1;
+                    }
+                    self.launch("ink2_ctrl_down_rows8_fp8", [n_rows as u32, down_gy, 1], [down_blk, 1, 1], &mut cf)?;
                     self.launch("ink2_ctrl_up_rows8_fp8", [n_rows as u32, up_gy, 1], [256, 1, 1], &mut cf)?;
                 }
             } else if fp8_ctrl {
@@ -5252,15 +5404,31 @@ impl InklingCuda {
                     | if run_persist_moe { 2 } else { 0 }
                     | if run_fast_m8_moe { 4 } else { 0 },
             };
-            // Weight-once `32` split-K router CTAs (`2` warps/expert) supports `1..=32` tokens in 1 warp!
-            let rtr_ctas = if t_cfg.n_routed_experts == 128 && h == 2304 && n_rows <= 16 && env_flag("INK_TC_RTR") {
-                8
-            } else if t_cfg.n_routed_experts == 128 && h == 2304 && !env_flag("INK_OLD_RTR") {
-                32
+            let fast_prep = env_default_on("LUNATIC_INK_FAST_MOE_PREP")
+                && t_cfg.n_routed_experts == 128
+                && h == 2304
+                && t_cfg.num_experts_per_tok == 8
+                && n_rows <= 16
+                && !env_flag("INK_TC_RTR")
+                && !env_flag("INK_OLD_RTR");
+            if fast_prep {
+                if is_qsc_layer {
+                    pf.is_mxfp8 |= 16;
+                }
+                let q_ctas = if is_qsc_layer { 0 } else { n_rows as u32 };
+                let rtr_ctas = if n_rows >= 2 { 64 } else { 32 };
+                self.launch("ink2_moe_prep_128_fast", [q_ctas + rtr_ctas, 1, 1], [256, 1, 1], &mut pf)?;
             } else {
-                (t_cfg.n_routed_experts as u32).div_ceil(8)
-            };
-            self.launch("ink2_moe_prep_fused", [n_rows as u32 + rtr_ctas, 1, 1], [256, 1, 1], &mut pf)?;
+                // Weight-once `32` split-K router CTAs (`2` warps/expert) supports `1..=32` tokens in 1 warp!
+                let rtr_ctas = if t_cfg.n_routed_experts == 128 && h == 2304 && n_rows <= 16 && env_flag("INK_TC_RTR") {
+                    8
+                } else if t_cfg.n_routed_experts == 128 && h == 2304 && !env_flag("INK_OLD_RTR") {
+                    32
+                } else {
+                    (t_cfg.n_routed_experts as u32).div_ceil(8)
+                };
+                self.launch("ink2_moe_prep_fused", [n_rows as u32 + rtr_ctas, 1, 1], [256, 1, 1], &mut pf)?;
+            }
         } else {
             launch_bf16_linear_f32(&self.kernels, &self.stream, self.scratch.d_mlp_normed.ptr(), lw.gate_w.ptr(), self.scratch.d_rtr_logits.ptr(), n_rows, t_cfg.n_routed_experts, h)?;
             let mut rtr = Ink2RouteArgs {
@@ -5293,6 +5461,12 @@ impl InklingCuda {
         let grid_batches = if n_rows > fast_moe_row_cap { 256u32 } else { total_pairs.clamp(1, 512) as u32 };
         let m13_blocks = ((2 * t_cfg.intermediate_size) as u32).div_ceil(64);
         let m2_blocks = (h as u32).div_ceil(64);
+        let (combine_grid, combine_block) =
+            if n_rows <= 64 && h.is_multiple_of(256) && env_default_on("LUNATIC_INK_2D_COMBINE") {
+                ([n_rows as u32, (h as u32) / 256, 1], [64, 1, 1])
+            } else {
+                ([n_rows as u32, 1, 1], [256, 1, 1])
+            };
 
         match &lw.experts {
             DevExperts::Nvfp4 { w13, w13_scale, w13_amax, w13_denom, w2, w2_scale, w2_amax, w2_denom, repacked } => {
@@ -5353,7 +5527,7 @@ impl InklingCuda {
                     }
                     self.launch_pdl("ink2_nvfp4_w2_m8", [grid_batches, m2_b2, 1], [128, 1, 1], &mut nv)?;
                     if !fuse_combine_sconv {
-                        self.launch_pdl("ink2_moe_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
+                        self.launch_pdl("ink2_moe_combine_partials", combine_grid, combine_block, &mut nv)?;
                     }
                 } else {
                     if !fused_moe_prep {
@@ -5363,7 +5537,7 @@ impl InklingCuda {
                     self.launch_pdl("ink2_nvfp4_quant_mid", [total_pairs as u32, 1, 1], [256, 1, 1], &mut nv)?;
                     self.launch_pdl("ink2_nvfp4_w2", [grid_batches, m2_blocks, 1], [128, 1, 1], &mut nv)?;
                     if !fuse_combine_sconv {
-                        self.launch_pdl("ink2_moe_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
+                        self.launch_pdl("ink2_moe_combine_partials", combine_grid, combine_block, &mut nv)?;
                     }
                 }
             }
@@ -5451,12 +5625,47 @@ impl InklingCuda {
                         top_k: t_cfg.num_experts_per_tok as i32,
                         ..Default::default()
                     };
-                    self.launch_pdl("ink2_moe_combine_partials", [n_rows as u32, 1, 1], [256, 1, 1], &mut nv)?;
+                    self.launch_pdl("ink2_moe_combine_partials", combine_grid, combine_block, &mut nv)?;
                 }
             }
             DevExperts::Bf16 { .. } => bail!("unquantized BF16 experts not enabled"),
         }
+        let mut ar_pf_b = false;
         if let Some(ep) = &self.tp_ep {
+            if batch_mode == BatchMode::SingleSlot && n_rows <= MAX_SPEC_WIDTH {
+                let mut pf_b = [(0u64, 0u32); 8];
+                if let Some(nl) = next_layer_id {
+                    let nlw = &self.weights.layers[nl];
+                    let next_v = visit + 1;
+                    let next_runs_ctrl = t_cfg.loop_config.as_ref().is_some_and(|lc| {
+                        let core = lc.core_end - lc.core_start;
+                        next_v >= lc.core_start + core && next_v < lc.core_start + lc.num_passes * core
+                    });
+                    if next_runs_ctrl {
+                        if let Some(nctrls) = nlw.controllers.as_ref() {
+                            pf_b[0] = nctrls[0].down.main_ptr_and_bytes();
+                            pf_b[1] = nctrls[0].gain_forget.main_ptr_and_bytes();
+                            pf_b[2] = nctrls[1].down.main_ptr_and_bytes();
+                            pf_b[3] = nctrls[1].gain_forget.main_ptr_and_bytes();
+                            pf_b[4] = nctrls[2].down.main_ptr_and_bytes();
+                            pf_b[5] = nctrls[2].gain_forget.main_ptr_and_bytes();
+                        }
+                        let (qp, qsz) = nlw.q_all_pack.main_ptr_and_bytes();
+                        pf_b[6] = (qp, qsz.min(1024 * 1024));
+                    } else {
+                        let (qp, qsz) = nlw.q_all_pack.main_ptr_and_bytes();
+                        pf_b[0] = (qp, qsz.min(2 * 1024 * 1024));
+                    }
+                } else {
+                    let (up, usz) = self.weights.unembed_w.main_ptr_and_bytes();
+                    let half_v = (t_cfg.vocab_size / 2) & !15;
+                    let row_bytes = (usz as usize) / t_cfg.vocab_size.max(1);
+                    let off_bytes = if ep.rank == 0 { 0 } else { half_v * row_bytes };
+                    let rem_bytes = (usz as usize).saturating_sub(off_bytes).min(2 * 1024 * 1024) as u32;
+                    pf_b[0] = (up + off_bytes as u64, rem_bytes);
+                }
+                ar_pf_b = self.launch_ar_l2_prefetch(pf_b)?;
+            }
             ep.launch_allreduce_bf16(
                 &self.kernels,
                 &self.stream,
@@ -5585,6 +5794,7 @@ impl InklingCuda {
             };
             self.launch("ink2_sconv_commit", [(h as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut mc)?;
         }
+        self.join_l2_prefetch(ar_pf_b)?;
         Ok(())
     }
 }
@@ -5786,6 +5996,7 @@ fn kernel_supports_pdl(name: &str) -> bool {
             | "ink2_mxfp8_combine_partials"
             | "ink2_moe_pack_b_tc"
             | "ink2_moe_prep_fused"
+            | "ink2_moe_prep_128_fast"
             | "ink2_mtp_mix_rmsnorm"
             | "ink2_mtp_rope1d_qknorm"
             | "ink2_mtp_gqa_block_splitk"

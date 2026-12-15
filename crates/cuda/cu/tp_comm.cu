@@ -171,34 +171,31 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
     int n_u4 = total >> 3;
     const uint4* src_u4 = (const uint4*)a.local_in;
     uint4* rem_u4 = (uint4*)rem_buf;
+    const int base_u4 = (int)blockIdx.x * 1024;
     bool use_reg_cache = FAST_RELEASE
-        && (gridDim.x == 1)
+        && (gridDim.x <= 8)
         && (blockDim.x == 256)
         && (a.norm_w == nullptr)
         && (a.residual_in == nullptr)
         && ((total & 7) == 0)
-        && (n_u4 <= 1024);
+        && (n_u4 <= (int)gridDim.x * 1024);
     uint4 lv0 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv1 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv2 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv3 = make_uint4(0u, 0u, 0u, 0u);
     if (use_reg_cache) {
-        if (tid < n_u4) {
-            lv0 = src_u4[tid];
-            tp2_st_wt_u4(rem_u4 + tid, lv0);
-        }
-        if (tid + 256 < n_u4) {
-            lv1 = src_u4[tid + 256];
-            tp2_st_wt_u4(rem_u4 + tid + 256, lv1);
-        }
-        if (tid + 512 < n_u4) {
-            lv2 = src_u4[tid + 512];
-            tp2_st_wt_u4(rem_u4 + tid + 512, lv2);
-        }
-        if (tid + 768 < n_u4) {
-            lv3 = src_u4[tid + 768];
-            tp2_st_wt_u4(rem_u4 + tid + 768, lv3);
-        }
+        const int i0 = base_u4 + tid;
+        const int i1 = base_u4 + 256 + tid;
+        const int i2 = base_u4 + 512 + tid;
+        const int i3 = base_u4 + 768 + tid;
+        if (i0 < n_u4) lv0 = src_u4[i0];
+        if (i1 < n_u4) lv1 = src_u4[i1];
+        if (i2 < n_u4) lv2 = src_u4[i2];
+        if (i3 < n_u4) lv3 = src_u4[i3];
+        if (i0 < n_u4) tp2_st_wt_u4(rem_u4 + i0, lv0);
+        if (i1 < n_u4) tp2_st_wt_u4(rem_u4 + i1, lv1);
+        if (i2 < n_u4) tp2_st_wt_u4(rem_u4 + i2, lv2);
+        if (i3 < n_u4) tp2_st_wt_u4(rem_u4 + i3, lv3);
     } else {
         for (int i = gtid; i < n_u4; i += gstride) {
             tp2_st_wt_u4(rem_u4 + i, src_u4[i]);
@@ -209,8 +206,9 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
     }
 
     // 2. System-scope release store once all participating CTAs finish pushing.
-    // On `sm_70+` single-CTA (`FAST_RELEASE`), `__syncthreads()` + `st.release.sys.global.u64` already orders
-    // all CTA stores via PTX causality order without a 256-thread `fence.sc.sys` (`__threadfence_system()`).
+    // PTX MCM (`sm_70+`): `st.global.wt` -> `bar.cta.sync` -> `tid==0` `atom.add.acq_rel.gpu`
+    // -> last-CTA `st.release.sys.global.u64` transitively orders all CTA payload writes before
+    // the peer GPU's `ld.acquire.sys` without a 256-thread `fence.sc.sys` (`__threadfence_system()`).
     __syncthreads();
     if (gridDim.x == 1) {
         if constexpr (!FAST_RELEASE) {
@@ -220,12 +218,27 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
             tp2_st_release_sys_u64(rem_flag, seq);
         }
     } else {
-        __threadfence_system();
+        if constexpr (!FAST_RELEASE) {
+            __threadfence_system();
+        }
         if (tid == 0) {
-            uint32_t prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+            uint32_t prev;
+#if LF_ARCH >= 700
+            if constexpr (FAST_RELEASE) {
+                asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], 1;"
+                             : "=r"(prev) : "l"(&a.state->cta_arrive[slot]) : "memory");
+            } else {
+                prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+            }
+#else
+            __threadfence();
+            prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+#endif
             if (prev + 1u == gridDim.x) {
                 a.state->cta_arrive[slot] = 0u;
-                __threadfence_system();
+                if constexpr (!FAST_RELEASE) {
+                    __threadfence_system();
+                }
                 tp2_st_release_sys_u64(rem_flag, seq);
             }
         }
@@ -393,17 +406,6 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
     uint4* out_u4 = (uint4*)a.sum_out;
     if (use_reg_cache) {
         auto add_bf16_u4 = [](uint4 lv, uint4 pv) -> uint4 {
-#if LF_ARCH >= 800
-            __nv_bfloat162 a0 = *(__nv_bfloat162*)&lv.x, b0 = *(__nv_bfloat162*)&pv.x;
-            __nv_bfloat162 a1 = *(__nv_bfloat162*)&lv.y, b1 = *(__nv_bfloat162*)&pv.y;
-            __nv_bfloat162 a2 = *(__nv_bfloat162*)&lv.z, b2 = *(__nv_bfloat162*)&pv.z;
-            __nv_bfloat162 a3 = *(__nv_bfloat162*)&lv.w, b3 = *(__nv_bfloat162*)&pv.w;
-            __nv_bfloat162 r0 = __hadd2(a0, b0);
-            __nv_bfloat162 r1 = __hadd2(a1, b1);
-            __nv_bfloat162 r2 = __hadd2(a2, b2);
-            __nv_bfloat162 r3 = __hadd2(a3, b3);
-            return make_uint4(*(uint32_t*)&r0, *(uint32_t*)&r1, *(uint32_t*)&r2, *(uint32_t*)&r3);
-#else
             const bf16_t* lp = (const bf16_t*)&lv;
             const bf16_t* pp = (const bf16_t*)&pv;
             uint4 ov;
@@ -411,12 +413,23 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
 #pragma unroll
             for (int k = 0; k < 8; ++k) op[k] = lf_tobf(lf_bf(lp[k]) + lf_bf(pp[k]));
             return ov;
-#endif
         };
-        if (tid < n_u4) out_u4[tid] = add_bf16_u4(lv0, tp2_ld_cv_u4(peer_u4 + tid));
-        if (tid + 256 < n_u4) out_u4[tid + 256] = add_bf16_u4(lv1, tp2_ld_cv_u4(peer_u4 + tid + 256));
-        if (tid + 512 < n_u4) out_u4[tid + 512] = add_bf16_u4(lv2, tp2_ld_cv_u4(peer_u4 + tid + 512));
-        if (tid + 768 < n_u4) out_u4[tid + 768] = add_bf16_u4(lv3, tp2_ld_cv_u4(peer_u4 + tid + 768));
+        const int i0 = base_u4 + tid;
+        const int i1 = base_u4 + 256 + tid;
+        const int i2 = base_u4 + 512 + tid;
+        const int i3 = base_u4 + 768 + tid;
+        uint4 pv0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pv1 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pv2 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pv3 = make_uint4(0u, 0u, 0u, 0u);
+        if (i0 < n_u4) pv0 = tp2_ld_cv_u4(peer_u4 + i0);
+        if (i1 < n_u4) pv1 = tp2_ld_cv_u4(peer_u4 + i1);
+        if (i2 < n_u4) pv2 = tp2_ld_cv_u4(peer_u4 + i2);
+        if (i3 < n_u4) pv3 = tp2_ld_cv_u4(peer_u4 + i3);
+        if (i0 < n_u4) out_u4[i0] = add_bf16_u4(lv0, pv0);
+        if (i1 < n_u4) out_u4[i1] = add_bf16_u4(lv1, pv1);
+        if (i2 < n_u4) out_u4[i2] = add_bf16_u4(lv2, pv2);
+        if (i3 < n_u4) out_u4[i3] = add_bf16_u4(lv3, pv3);
         return;
     }
     for (int i = gtid; i < n_u4; i += gstride) {

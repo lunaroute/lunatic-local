@@ -1077,6 +1077,34 @@ impl MtpCuda {
         stream: &Stream,
         kernels: &Kernels,
     ) -> Result<()> {
+        self.commit_taps_device_body_impl(
+            slot,
+            taps,
+            n_rows,
+            rem_safe_skip,
+            pos_ptr_override,
+            emitted_and_last_row_ptrs,
+            mxfp8_scratch,
+            true,
+            stream,
+            kernels,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_taps_device_body_impl(
+        &self,
+        slot: &SingleSlot,
+        taps: &[DeviceBuffer],
+        n_rows: usize,
+        rem_safe_skip: usize,
+        pos_ptr_override: Option<u64>,
+        emitted_and_last_row_ptrs: Option<(u64, u64)>,
+        mxfp8_scratch: Option<(u64, u64)>,
+        include_head_mix: bool,
+        stream: &Stream,
+        kernels: &Kernels,
+    ) -> Result<()> {
         if n_rows == 0 || slot.mtp_layers.is_empty() {
             return Ok(());
         }
@@ -1173,6 +1201,23 @@ impl MtpCuda {
             Self::launch(kernels, stream, "ink2_mtp_rope1d_qknorm", [keep as u32, n_kv as u32, 1], [128, 1, 1], &mut attn)?;
         }
 
+        if include_head_mix && rem_safe_skip == 0 {
+            self.launch_head_mix_only(slot, taps, n_rows, emitted_and_last_row_ptrs, stream, kernels)?;
+        }
+        Ok(())
+    }
+
+    fn launch_head_mix_only(
+        &self,
+        slot: &SingleSlot,
+        taps: &[DeviceBuffer],
+        n_rows: usize,
+        emitted_and_last_row_ptrs: Option<(u64, u64)>,
+        stream: &Stream,
+        kernels: &Kernels,
+    ) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let n_taps = taps.len();
         let mut last_taps = [0u64; 8];
         let head_pad = if let Some((_, last_row_ptr)) = emitted_and_last_row_ptrs {
             for (i, t) in taps.iter().enumerate() {
@@ -1187,23 +1232,20 @@ impl MtpCuda {
             }
             0i32
         };
-            let mut head_mix = Ink2MtpMixArgs {
-                taps: last_taps,
-                fuse_alpha: self.fuse_alpha.ptr(),
-                norm_w: self.head_dflare_norm.ptr(),
-                out: slot.d_mtp_f_rnn_ptr,
-                tokens: 1,
-                num_taps: n_taps as i32,
-                alpha_row: self.layers.len() as i32,
-                hidden: h as i32,
-                eps: self.cfg.rms_norm_eps,
-                _pad: head_pad,
-            };
-            if rem_safe_skip == 0 {
-                Self::launch(kernels, stream, "ink2_mtp_mix_rmsnorm", [1, 1, 1], [256, 1, 1], &mut head_mix)?;
-            }
-            Ok(())
-        }
+        let mut head_mix = Ink2MtpMixArgs {
+            taps: last_taps,
+            fuse_alpha: self.fuse_alpha.ptr(),
+            norm_w: self.head_dflare_norm.ptr(),
+            out: slot.d_mtp_f_rnn_ptr,
+            tokens: 1,
+            num_taps: n_taps as i32,
+            alpha_row: self.layers.len() as i32,
+            hidden: h as i32,
+            eps: self.cfg.rms_norm_eps,
+            _pad: head_pad,
+        };
+        Self::launch(kernels, stream, "ink2_mtp_mix_rmsnorm", [1, 1, 1], [256, 1, 1], &mut head_mix)
+    }
 
         pub(crate) fn commit_taps(
             &self,
@@ -1244,6 +1286,72 @@ impl MtpCuda {
         stream: &Stream,
         kernels: &Kernels,
     ) -> Result<()> {
+        self.propose_device_body_pipelined(slot, weights, text_rms_eps, stream, kernels, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_and_propose_pipelined(
+        &self,
+        slot: &SingleSlot,
+        taps: &[DeviceBuffer],
+        n_rows: usize,
+        pos_ptr_override: Option<u64>,
+        emitted_and_last_row_ptrs: Option<(u64, u64)>,
+        runner_mx_scr: Option<(u64, u64)>,
+        weights: &InklingWeights,
+        text_rms_eps: f32,
+        stream: &Stream,
+        aux_stream: &Stream,
+        ev_fork: &crate::runtime::Event,
+        ev_join: &crate::runtime::Event,
+        already_forked_aux: bool,
+        kernels: &Kernels,
+    ) -> Result<()> {
+        if !already_forked_aux {
+            ev_fork.record(stream)?;
+            ev_fork.wait_on(aux_stream)?;
+        }
+        let aux_mx_scr = if n_rows <= self.cfg.block_size {
+            runner_mx_scr
+        } else {
+            Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()))
+        };
+        if n_rows > 0 && !slot.mtp_layers.is_empty() {
+            // Run `commit_taps` layers 0..2 on `stream` while `aux_stream` runs
+            // `head_mix -> rnn_f_proj -> init_block -> l0.in_norm -> l0.qkv_proj -> l0.rope1d` concurrently!
+            self.commit_taps_device_body_impl(
+                slot,
+                taps,
+                n_rows,
+                0,
+                pos_ptr_override,
+                emitted_and_last_row_ptrs,
+                runner_mx_scr,
+                false,
+                stream,
+                kernels,
+            )?;
+            self.launch_head_mix_only(slot, taps, n_rows, emitted_and_last_row_ptrs, aux_stream, kernels)?;
+        }
+        self.propose_device_body_pipelined(
+            slot,
+            weights,
+            text_rms_eps,
+            stream,
+            kernels,
+            Some((aux_stream, ev_fork, ev_join, aux_mx_scr)),
+        )
+    }
+
+    fn propose_device_body_pipelined(
+        &self,
+        slot: &SingleSlot,
+        weights: &InklingWeights,
+        text_rms_eps: f32,
+        stream: &Stream,
+        kernels: &Kernels,
+        aux: Option<(&Stream, &crate::runtime::Event, &crate::runtime::Event, Option<(u64, u64)>)>,
+    ) -> Result<()> {
         let bs = self.cfg.block_size;
         let h = self.cfg.hidden_size;
         let n_q = self.cfg.num_attention_heads;
@@ -1254,6 +1362,27 @@ impl MtpCuda {
         let inter = self.cfg.intermediate_size;
         let r = self.cfg.markov_rank;
         let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
+        let factored_rnn = self.fused_markov_rnn
+            && self.rnn_rec_w.is_some()
+            && self.rnn_h_proj.is_some()
+            && self.rnn_f_proj.is_some();
+
+        let (prep_stream, prep_mx_scr) = match aux {
+            Some((aux_s, _, _, aux_mx)) => (aux_s, aux_mx),
+            None => (stream, mx_scr),
+        };
+        if aux.is_some() && factored_rnn && !slot.mtp_layers.is_empty() {
+            self.rnn_f_proj.as_ref().unwrap().as_ref().gemm_f32_ex(
+                kernels,
+                prep_stream,
+                slot.d_mtp_f_rnn_ptr,
+                self.scratch.d_rnn_ctx.ptr(),
+                1,
+                3 * r,
+                h,
+                prep_mx_scr,
+            )?;
+        }
 
         let mut init_args = Ink2MtpHeadArgs {
             anchor_tok: slot.draft_toks_ptr(),
@@ -1268,7 +1397,7 @@ impl MtpCuda {
             eps: text_rms_eps,
             ..Default::default()
         };
-        Self::launch(kernels, stream, "ink2_mtp_init_block", [bs as u32, 1, 1], [256, 1, 1], &mut init_args)?;
+        Self::launch(kernels, prep_stream, "ink2_mtp_init_block", [bs as u32, 1, 1], [256, 1, 1], &mut init_args)?;
 
         if let Some(first_layer) = self.layers.first() {
             let mut in_rn = Ink2RmsNormArgs {
@@ -1280,12 +1409,20 @@ impl MtpCuda {
                 eps: self.cfg.rms_norm_eps,
                 input_is_f32: 0,
             };
-            Self::launch(kernels, stream, "ink2_rms_norm_bf16", [bs as u32, 1, 1], [256, 1, 1], &mut in_rn)?;
+            Self::launch(kernels, prep_stream, "ink2_rms_norm_bf16", [bs as u32, 1, 1], [256, 1, 1], &mut in_rn)?;
         }
 
         let eps_bits = self.cfg.rms_norm_eps.to_bits() as i32;
+        if self.layers.is_empty() {
+            if let Some((aux_s, _, ev_join, _)) = aux {
+                ev_join.record(aux_s)?;
+                ev_join.wait_on(stream)?;
+            }
+        }
         for (li, layer) in self.layers.iter().enumerate() {
-            layer.qkv_proj.as_ref().gemm_bf16_ex(kernels, stream, self.scratch.d_blk_norm.ptr(), self.scratch.d_blk_qkv.ptr(), bs, qd + 2 * kvd, h, mx_scr)?;
+            let qkv_s = if li == 0 { prep_stream } else { stream };
+            let qkv_mx = if li == 0 { prep_mx_scr } else { mx_scr };
+            layer.qkv_proj.as_ref().gemm_bf16_ex(kernels, qkv_s, self.scratch.d_blk_norm.ptr(), self.scratch.d_blk_qkv.ptr(), bs, qd + 2 * kvd, h, qkv_mx)?;
 
             let ml = &slot.mtp_layers[li];
             let mut qk_args = Ink2MtpAttnArgs {
@@ -1311,7 +1448,13 @@ impl MtpCuda {
                 eps: self.cfg.rms_norm_eps,
                 mode: 3,
             };
-            Self::launch(kernels, stream, "ink2_mtp_rope1d_qknorm", [bs as u32, (n_q + n_kv) as u32, 1], [128, 1, 1], &mut qk_args)?;
+            Self::launch(kernels, qkv_s, "ink2_mtp_rope1d_qknorm", [bs as u32, (n_q + n_kv) as u32, 1], [128, 1, 1], &mut qk_args)?;
+            if li == 0 {
+                if let Some((aux_s, _, ev_join, _)) = aux {
+                    ev_join.record(aux_s)?;
+                    ev_join.wait_on(stream)?;
+                }
+            }
 
             qk_args.out = self.scratch.d_blk_attn.ptr();
             let use_block_splitk = hd == 128 && n_q == n_kv * 3 && (1..=8).contains(&bs);
@@ -1324,8 +1467,12 @@ impl MtpCuda {
             } else {
                 1
             };
+            let fast_mtp_attn = crate::runner::env_default_on("LUNATIC_INK_FAST_MTP_ATTN");
+            let pipe_mtp_kv = fast_mtp_attn && crate::runner::env_default_on("LUNATIC_INK_OVERLAP_MTP_KV_PIPE");
             qk_args.q_norm = self.scratch.d_gqa_splitk.ptr();
-            qk_args.mode = mtp_splits as i32;
+            qk_args.mode = (mtp_splits as i32)
+                | if fast_mtp_attn { 0x10000 } else { 0 }
+                | if pipe_mtp_kv { 0x20000 } else { 0 };
             if use_block_splitk {
                 Self::launch(kernels, stream, "ink2_mtp_gqa_block_splitk", [1, n_kv as u32, mtp_splits], [256, 1, 1], &mut qk_args)?;
             } else {
@@ -1397,6 +1544,35 @@ impl MtpCuda {
         } else {
             weights.unembed_w.as_ref()
         };
+        let rnn_in_dim = 2 * r + 2 * h;
+        let fold_parts = active_vocab.div_ceil(128).max(1);
+        let overlap_h_proj = factored_rnn && aux.is_some();
+        if let Some((aux_s, ev_fork, _, aux_mx)) = aux.filter(|_| overlap_h_proj) {
+            ev_fork.record(stream)?;
+            ev_fork.wait_on(aux_s)?;
+            if slot.mtp_layers.is_empty() {
+                self.rnn_f_proj.as_ref().unwrap().as_ref().gemm_f32_ex(
+                    kernels,
+                    aux_s,
+                    slot.d_mtp_f_rnn_ptr,
+                    self.scratch.d_rnn_ctx.ptr(),
+                    1,
+                    3 * r,
+                    h,
+                    aux_mx,
+                )?;
+            }
+            self.rnn_h_proj.as_ref().unwrap().as_ref().gemm_f32_ex(
+                kernels,
+                aux_s,
+                self.scratch.d_final_norm.ptr() + (h * 2) as u64,
+                self.scratch.d_rnn_ctx.ptr() + (3 * r * 4) as u64,
+                gamma,
+                3 * r,
+                h,
+                aux_mx,
+            )?;
+        }
         base_unembed.gemm_f32_ex(
             kernels,
             stream,
@@ -1421,13 +1597,10 @@ impl MtpCuda {
             Self::launch(kernels, stream, "ink2_mtp_base_max", [gamma as u32, 1, 1], [256, 1, 1], &mut bm)?;
         }
 
-        let rnn_in_dim = 2 * r + 2 * h;
-        let fold_parts = active_vocab.div_ceil(128).max(1);
-        let factored_rnn = self.fused_markov_rnn
-            && self.rnn_rec_w.is_some()
-            && self.rnn_h_proj.is_some()
-            && self.rnn_f_proj.is_some();
-        if factored_rnn {
+        if let Some((aux_s, _, ev_join, _)) = aux.filter(|_| overlap_h_proj) {
+            ev_join.record(aux_s)?;
+            ev_join.wait_on(stream)?;
+        } else if factored_rnn {
             self.rnn_f_proj.as_ref().unwrap().as_ref().gemm_f32_ex(
                 kernels,
                 stream,

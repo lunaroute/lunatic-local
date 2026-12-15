@@ -881,6 +881,10 @@ impl Module {
             || name == "q4_qsa_prefill_tc"
             || name == "fl_attn_prefill_tc"
             || name == "ink2_w8a16_hmma_bf16_128x128"
+            || name.starts_with("ink2_rows_gemm_nt")
+            || name == "ink2_gqa_verify_tc_splitk"
+            || name == "ink2_gqa_prefill_tc"
+            || name == "ink2_gqa_prefill_fp8_tc"
             || name == "ink2_nvfp4_w13_swiglu"
             || name == "ink2_nvfp4_w2"
             || name == "ink2_mxfp8_w13_swiglu"

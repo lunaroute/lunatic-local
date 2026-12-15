@@ -994,10 +994,10 @@ const _: () = assert!(std::mem::size_of::<Ink2CtrlClusterFp8Args>() == 296);
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ink2PrefetchL2Args {
-    pub ptrs: [DPtr; 4],
-    pub sizes: [u32; 4],
+    pub ptrs: [DPtr; 8],
+    pub sizes: [u32; 8],
 }
-const _: () = assert!(std::mem::size_of::<Ink2PrefetchL2Args>() == 48);
+const _: () = assert!(std::mem::size_of::<Ink2PrefetchL2Args>() == 96);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

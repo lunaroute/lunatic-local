@@ -2175,21 +2175,24 @@ extern "C" __global__ INK2_DUAL2304_LB void ink2_attn_res_dual_2304(const __grid
         }
 
         const bool compact_dest = (a._pad & 1) != 0;
+        auto pack_dest_mi = [&](int mi_c) -> uint4 {
+            if (a.n_dest_q == 1 || mi_c == 0) return pack_f8_to_u4(d_acc8[0], rstd_d[0]);
+            if (mi_c == 1) return pack_f8_to_u4(d_acc8[1], rstd_d[1]);
+            return pack_f8_to_u4(d_acc8[2], rstd_d[2]);
+        };
 #pragma unroll
         for (int mi = 0; mi < 3; ++mi) {
             if (mi < a.n_mods) {
                 if (compact_dest) {
                     if (do_dest && (a.n_dest_q > 1 || mi == 0)) {
                         uint4* dst_d4 = (uint4*)(a.norm_cats_out + ((int64_t)mi * a.tokens + tok) * 2304);
-                        int qi = (a.n_dest_q == 1) ? 0 : mi;
-                        dst_d4[tid] = pack_f8_to_u4(d_acc8[qi], rstd_d[qi]);
+                        dst_d4[tid] = pack_dest_mi(mi);
                     }
                 } else {
                     uint4* dst_d4 = (uint4*)(a.norm_cats_out + ((int64_t)mi * a.tokens + tok) * 4608);
                     uint4* dst_m4 = dst_d4 + 288;
                     if (do_dest) {
-                        int qi = (a.n_dest_q == 1) ? 0 : mi;
-                        dst_d4[tid] = pack_f8_to_u4(d_acc8[qi], rstd_d[qi]);
+                        dst_d4[tid] = pack_dest_mi(mi);
                     }
                     if (do_msg) {
                         dst_m4[tid] = pack_f8_to_u4(m_acc8[mi], rstd_m[mi]);
@@ -3027,53 +3030,41 @@ __device__ __forceinline__ void ink2_unpack_e4m3x4(uint32_t u, float& f0, float&
     f3 = __half2float(p1[1]);
 }
 
-// Cluster-free parallel-token FP8 MessageGate down-projection (`grid = [tokens, ceil(rank/8), n_mods], block = [256, 1, 1]`).
-// Preloads FP8 `down_codes` (`9 x uint2` per half = `36` regs/thread at `h=2304`) BEFORE `lf_pdl_wait()`,
-// saturating all 170 SMs across `(tok, row, mod)` while reading half the bytes of BF16 from L2!
-LF_KERNEL(ink2_ctrl_down_rows8_fp8, Ink2CtrlClusterFp8Args) {
+// Cluster-free parallel-token FP8 MessageGate down-projection (`grid = [tokens, ceil(rank/nwarps), n_mods], block = [128|256, 1, 1]`).
+extern "C" __global__ __launch_bounds__(256, 4) void ink2_ctrl_down_rows8_fp8(const __grid_constant__ Ink2CtrlClusterFp8Args a) {
     const int tok = (int)blockIdx.x;
     const int mi = (int)blockIdx.z;
     const int tid = (int)threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
+    const int nwarps = (int)blockDim.x >> 5;
     const int T = a.tokens;
     const int h = a.hidden;
     const int r = a.rank;
-    const int ri0 = (int)blockIdx.y * 8 + wid;
+    const int ri0 = (int)blockIdx.y * nwarps + wid;
 
-    if (h == 2304 && r == 64 && gridDim.x == 1 && gridDim.y == 8 && T >= 1 && T <= 16) {
-        uint2 wd_reg[9];
-        uint2 wm_reg[9];
-        float d_sc = 0.f;
+    if (h == 2304 && r == 64 && gridDim.x == 1 && (int)gridDim.y * nwarps == 64 && T >= 2 && T <= 16) {
+        lf_pdl_wait();
         if (mi < a.n_mods && ri0 < 64) {
             const uint2* wd8 = (const uint2*)(a.down_codes[mi] + (int64_t)ri0 * 4608);
             const uint2* wm8 = (const uint2*)(a.down_codes[mi] + (int64_t)ri0 * 4608 + 2304);
-#pragma unroll
-            for (int u = 0; u < 9; ++u) {
-                int idx = u * 32 + lane;
-                wd_reg[u] = __ldg(wd8 + idx);
-                wm_reg[u] = __ldg(wm8 + idx);
-            }
-            if (lane == 0) {
-                d_sc = __ldg(a.down_scales[mi] + ri0);
-            }
-        }
-        lf_pdl_wait();
-        if (mi < a.n_mods && ri0 < 64) {
+            const float d_sc = (lane == 0) ? __ldg(a.down_scales[mi] + ri0) : 0.f;
             for (int t = 0; t < T; ++t) {
                 const uint4* xd8 = (const uint4*)(a.dest_norms[mi] + (int64_t)t * a.dest_norm_stride);
                 const uint4* xm8 = (const uint4*)(a.msg_norms[mi] + (int64_t)t * a.msg_norm_stride);
                 float part = 0.f;
-#pragma unroll
+#pragma unroll 1
                 for (int u = 0; u < 9; ++u) {
                     int idx = u * 32 + lane;
-                    uint4 xdu = xd8[idx];
-                    uint4 xmu = xm8[idx];
+                    uint2 wdu = __ldg(wd8 + idx);
+                    uint2 wmu = __ldg(wm8 + idx);
+                    uint4 xdu = __ldg(xd8 + idx);
+                    uint4 xmu = __ldg(xm8 + idx);
                     float wd_f[8], wm_f[8];
-                    ink2_unpack_e4m3x4(wd_reg[u].x, wd_f[0], wd_f[1], wd_f[2], wd_f[3]);
-                    ink2_unpack_e4m3x4(wd_reg[u].y, wd_f[4], wd_f[5], wd_f[6], wd_f[7]);
-                    ink2_unpack_e4m3x4(wm_reg[u].x, wm_f[0], wm_f[1], wm_f[2], wm_f[3]);
-                    ink2_unpack_e4m3x4(wm_reg[u].y, wm_f[4], wm_f[5], wm_f[6], wm_f[7]);
+                    ink2_unpack_e4m3x4(wdu.x, wd_f[0], wd_f[1], wd_f[2], wd_f[3]);
+                    ink2_unpack_e4m3x4(wdu.y, wd_f[4], wd_f[5], wd_f[6], wd_f[7]);
+                    ink2_unpack_e4m3x4(wmu.x, wm_f[0], wm_f[1], wm_f[2], wm_f[3]);
+                    ink2_unpack_e4m3x4(wmu.y, wm_f[4], wm_f[5], wm_f[6], wm_f[7]);
                     const bf16_t* xdp = (const bf16_t*)&xdu;
                     const bf16_t* xmp = (const bf16_t*)&xmu;
 #pragma unroll
@@ -3092,7 +3083,8 @@ LF_KERNEL(ink2_ctrl_down_rows8_fp8, Ink2CtrlClusterFp8Args) {
         return;
     }
 
-    if (h == 2304 && (int)gridDim.y * 8 >= r) {
+    if (h == 2304 && (int)gridDim.y * nwarps >= r) {
+#if LF_ARCH >= 900
         uint2 wd_reg[9];
         uint2 wm_reg[9];
         float d_sc = 0.f;
@@ -3139,6 +3131,40 @@ LF_KERNEL(ink2_ctrl_down_rows8_fp8, Ink2CtrlClusterFp8Args) {
                 a.scratch_hs[((int64_t)mi * T + tok) * r + ri0] = lf_tobf(part * d_sc);
             }
         }
+#else
+        if (tok < T && mi < a.n_mods && ri0 < r) {
+            const uint2* wd8 = (const uint2*)(a.down_codes[mi] + (int64_t)ri0 * 4608);
+            const uint2* wm8 = (const uint2*)(a.down_codes[mi] + (int64_t)ri0 * 4608 + 2304);
+            const uint4* xd8 = (const uint4*)(a.dest_norms[mi] + (int64_t)tok * a.dest_norm_stride);
+            const uint4* xm8 = (const uint4*)(a.msg_norms[mi] + (int64_t)tok * a.msg_norm_stride);
+            const float d_sc = (lane == 0) ? __ldg(a.down_scales[mi] + ri0) : 0.f;
+            float part = 0.f;
+#pragma unroll 3
+            for (int u = 0; u < 9; ++u) {
+                int idx = u * 32 + lane;
+                uint2 wdu = __ldg(wd8 + idx);
+                uint2 wmu = __ldg(wm8 + idx);
+                uint4 xdu = __ldg(xd8 + idx);
+                uint4 xmu = __ldg(xm8 + idx);
+                float wd_f[8], wm_f[8];
+                ink2_unpack_e4m3x4(wdu.x, wd_f[0], wd_f[1], wd_f[2], wd_f[3]);
+                ink2_unpack_e4m3x4(wdu.y, wd_f[4], wd_f[5], wd_f[6], wd_f[7]);
+                ink2_unpack_e4m3x4(wmu.x, wm_f[0], wm_f[1], wm_f[2], wm_f[3]);
+                ink2_unpack_e4m3x4(wmu.y, wm_f[4], wm_f[5], wm_f[6], wm_f[7]);
+                const bf16_t* xdp = (const bf16_t*)&xdu;
+                const bf16_t* xmp = (const bf16_t*)&xmu;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    part = fmaf(lf_bf(xdp[j]), wd_f[j], part);
+                    part = fmaf(lf_bf(xmp[j]), wm_f[j], part);
+                }
+            }
+            part = lf_warp_sum(part);
+            if (lane == 0) {
+                a.scratch_hs[((int64_t)mi * T + tok) * r + ri0] = lf_tobf(part * d_sc);
+            }
+        }
+#endif
         lf_pdl_launch();
         return;
     }
@@ -3150,7 +3176,7 @@ LF_KERNEL(ink2_ctrl_down_rows8_fp8, Ink2CtrlClusterFp8Args) {
         const int h2 = 2 * h;
         const bf16_t* xd = a.dest_norms[mi] + (int64_t)tok * a.dest_norm_stride;
         const bf16_t* xm = a.msg_norms[mi] + (int64_t)tok * a.msg_norm_stride;
-        for (int ri = ri0; ri < r; ri += (int)gridDim.y * 8) {
+        for (int ri = ri0; ri < r; ri += (int)gridDim.y * nwarps) {
             const uint8_t* dw_d = a.down_codes[mi] + (int64_t)ri * h2;
             const uint8_t* dw_m = dw_d + h;
             float part = 0.f;
@@ -3324,6 +3350,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink2_ctrl_up_rows8_fp8(cons
         return;
     }
 
+    const bool fast64_g9 = (h == 2304) && (r == 64) && (gridDim.y == 9) && (blockDim.x == 256)
+        && (T >= 1) && (a.n_mods * T <= 256) && (a.ctrs != nullptr);
     const bool fast64 = (r == 64) && (T >= 1) && (a.n_mods * T <= 256) && ((int)gridDim.y * 16 >= h) && (a.ctrs != nullptr);
 
     uint32_t gu_pre = 0u;
@@ -3349,8 +3377,15 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink2_ctrl_up_rows8_fp8(cons
 
     __shared__ float s_lat[128];
     __shared__ float s_red[32];
+    __shared__ float s_e4m3_lut[256];
     __shared__ int s_is_last;
 
+    const bool use_ctrl_lut = fast64_g9 && ((a._pad & 1) != 0);
+    if (use_ctrl_lut) {
+        uint32_t h0 = lf_e4m3x2_to_f16x2_u32((uint16_t)tid);
+        const __half* p0 = (const __half*)&h0;
+        s_e4m3_lut[tid] = __half2float(p0[0]);
+    }
     const bf16_t* h_in = a.scratch_hs + (int64_t)slot_i * r;
     for (int ri = tid; ri < r; ri += 256) {
         s_lat[ri] = lf_bf(h_in[ri]);
@@ -3358,6 +3393,129 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink2_ctrl_up_rows8_fp8(cons
     __syncthreads();
 
     float* out_row = a.ctrl_outs + (int64_t)slot_i * h;
+    if (fast64_g9) {
+        const float l0 = s_lat[sub * 4 + 0];
+        const float l1 = s_lat[sub * 4 + 1];
+        const float l2 = s_lat[sub * 4 + 2];
+        const float l3 = s_lat[sub * 4 + 3];
+
+        const int old_by = (int)blockIdx.y * 16 + hw;
+        const int c_base = old_by * 16;
+        const uint8_t* gw_ptr = a.gf_codes[mi] + (int64_t)c_base * 64;
+        const uint8_t* fw_ptr = a.gf_codes[mi] + (int64_t)(2304 + c_base) * 64;
+
+        float my_g = 0.f;
+        float my_f = 0.f;
+#pragma unroll 4
+        for (int k = 0; k < 16; ++k) {
+            uint32_t gu = __ldg(((const uint32_t*)(gw_ptr + k * 64)) + sub);
+            uint32_t fu = __ldg(((const uint32_t*)(fw_ptr + k * 64)) + sub);
+            float gp0, gp1, gp2, gp3, fp0, fp1, fp2, fp3;
+            if (use_ctrl_lut) {
+                gp0 = s_e4m3_lut[gu & 0xffu];
+                gp1 = s_e4m3_lut[(gu >> 8) & 0xffu];
+                gp2 = s_e4m3_lut[(gu >> 16) & 0xffu];
+                gp3 = s_e4m3_lut[gu >> 24];
+                fp0 = s_e4m3_lut[fu & 0xffu];
+                fp1 = s_e4m3_lut[(fu >> 8) & 0xffu];
+                fp2 = s_e4m3_lut[(fu >> 16) & 0xffu];
+                fp3 = s_e4m3_lut[fu >> 24];
+            } else {
+                ink2_unpack_e4m3x4(gu, gp0, gp1, gp2, gp3);
+                ink2_unpack_e4m3x4(fu, fp0, fp1, fp2, fp3);
+            }
+            float g_acc = fmaf(l3, gp3, fmaf(l2, gp2, fmaf(l1, gp1, l0 * gp0)));
+            float f_acc = fmaf(l3, fp3, fmaf(l2, fp2, fmaf(l1, fp1, l0 * fp0)));
+#pragma unroll
+            for (int mask = 8; mask > 0; mask >>= 1) {
+                g_acc += __shfl_xor_sync(0xffffffffu, g_acc, mask);
+                f_acc += __shfl_xor_sync(0xffffffffu, f_acc, mask);
+            }
+            if (sub == k) {
+                my_g = g_acc;
+                my_f = f_acc;
+            }
+        }
+
+        const int c = c_base + sub;
+        const float g_sc9 = __ldg(a.gf_scales[mi] + c);
+        const float f_sc9 = __ldg(a.gf_scales[mi] + 2304 + c);
+        const float d_val = a.dests[mi][(int64_t)tok * 2304 + c];
+        const float m_val = a.msgs[mi][(int64_t)tok * 2304 + c];
+        const float mix = (1.f - tanhf(my_f * f_sc9)) * d_val + tanhf(my_g * g_sc9) * m_val;
+        out_row[c] = mix;
+
+        // Exact IEEE-754 float32 reduction tree matching old 256-thread CTA `ink2_block_sum` over 16 channels:
+        float sq = mix * mix;
+        sq += __shfl_xor_sync(0xffffffffu, sq, 1);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 8);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 4);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 2);
+
+        float* part_sq = (float*)(a.ctrs + 256);
+        if (sub == 0) {
+            part_sq[slot_i * 256 + old_by] = sq;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            __threadfence();
+            uint32_t prev;
+#if LF_ARCH >= 700
+            asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], 1;\n" : "=r"(prev) : "l"(a.ctrs + slot_i) : "memory");
+#else
+            prev = atomicAdd(a.ctrs + slot_i, 1u);
+#endif
+            if (prev + 1u == 9u) {
+                atomicExch(a.ctrs + slot_i, 0u);
+                s_is_last = 1;
+            } else {
+                s_is_last = 0;
+            }
+        }
+        __syncthreads();
+        if (s_is_last) {
+            __threadfence();
+            const volatile float* psq_v = (const volatile float*)(part_sq + slot_i * 256);
+            float p_val = (tid < 144) ? psq_v[tid] : 0.f;
+            float tot_sq = ink2_block_sum(p_val, s_red);
+            float rstd = rsqrtf(tot_sq / (float)h + a.norm_eps);
+            lf_pdl_launch();
+            const bf16_t* nw = a.norm_ws[mi];
+            bf16_t* dst = a.norm_outs[mi] + (int64_t)tok * h;
+            for (int i4 = tid; i4 < 576; i4 += 256) {
+                float4 ov;
+#if LF_ARCH >= 800
+                asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+                             : "=f"(ov.x), "=f"(ov.y), "=f"(ov.z), "=f"(ov.w)
+                             : "l"(((const float4*)out_row) + i4));
+#else
+                const volatile float* op = (const volatile float*)(out_row + i4 * 4);
+                ov = make_float4(op[0], op[1], op[2], op[3]);
+#endif
+                uint2 out_u;
+                bf16_t* dp = (bf16_t*)&out_u;
+                if (nw) {
+                    uint2 wu = __ldg(((const uint2*)nw) + i4);
+                    const bf16_t* wp = (const bf16_t*)&wu;
+                    dp[0] = lf_tobf(ov.x * rstd * lf_bf(wp[0]));
+                    dp[1] = lf_tobf(ov.y * rstd * lf_bf(wp[1]));
+                    dp[2] = lf_tobf(ov.z * rstd * lf_bf(wp[2]));
+                    dp[3] = lf_tobf(ov.w * rstd * lf_bf(wp[3]));
+                } else {
+                    dp[0] = lf_tobf(ov.x * rstd);
+                    dp[1] = lf_tobf(ov.y * rstd);
+                    dp[2] = lf_tobf(ov.z * rstd);
+                    dp[3] = lf_tobf(ov.w * rstd);
+                }
+                ((uint2*)dst)[i4] = out_u;
+            }
+            return;
+        }
+        lf_pdl_launch();
+        return;
+    }
+
     if (fast64) {
         float local_sq = 0.f;
         if (c_pre < h) {
@@ -3495,14 +3653,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink2_ctrl_up_rows8_fp8(cons
     lf_pdl_launch();
 }
 
-// Paced side-stream L2 bulk prefetcher (`grid = [8, 1, 1], block = [32, 1, 1]`) for SM90+:
-// Warms upcoming dense (`qkv_pack` / `wo` / `gate_w`) tensors into RTX 5090's 96 MB L2 cache
-// right after MoE finishes, overlapping `combine_sconv -> depth_attn -> ctrl -> QKV -> GQA`.
+// Paced side-stream L2 bulk prefetcher (`grid = [8, 1, 1], block = [32, 1, 1]` on SM90+;
+// warp-coalesced 128B-cacheline `grid = [24, 1, 1], block = [128, 1, 1]` on SM80/SM86):
 LF_KERNEL(ink2_l2_prefetch_paced, Ink2PrefetchL2Args) {
+#if LF_ARCH >= 900
     const uint32_t stride = (uint32_t)(gridDim.x * blockDim.x) * 4096u;
     const uint32_t base_off = (uint32_t)(blockIdx.x * blockDim.x + threadIdx.x) * 4096u;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         const uint8_t* p = (const uint8_t*)a.ptrs[i];
         const uint32_t sz = a.sizes[i];
         if (p != nullptr && sz > 0u) {
@@ -3517,6 +3675,25 @@ LF_KERNEL(ink2_l2_prefetch_paced, Ink2PrefetchL2Args) {
             }
         }
     }
+#elif LF_ARCH >= 800
+    const uint32_t stride = (uint32_t)(gridDim.x * blockDim.x) * 128u;
+    const uint32_t base_off = (uint32_t)(blockIdx.x * blockDim.x + threadIdx.x) * 128u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t* p = (const uint8_t*)a.ptrs[i];
+        const uint32_t sz = a.sizes[i];
+        if (p != nullptr && sz > 0u) {
+            const uintptr_t addr = (uintptr_t)p;
+            const uintptr_t aligned = addr & ~(uintptr_t)127u;
+            const uint32_t total = sz + (uint32_t)(addr - aligned);
+            for (uint32_t off = base_off; off < total; off += stride) {
+                asm volatile("prefetch.global.L2 [%0];" :: "l"((const uint8_t*)aligned + off));
+            }
+        }
+    }
+#else
+    (void)a;
+#endif
 }
 
 // Multi-slot pointer-table binder (`grid = [num_visits, 1, 1], block = [64, 1, 1]`):
