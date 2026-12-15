@@ -10,6 +10,7 @@ use tokenizer::Tokenizer;
 
 pub mod decisions;
 pub mod http;
+pub mod inkling_chat;
 pub mod qwen4_chat;
 pub mod responses;
 
@@ -1540,53 +1541,9 @@ impl Engine {
         messages: &[(String, String)],
         reasoning_effort: Option<&str>,
     ) -> String {
-        let effort_str = match reasoning_effort.map(|s| s.trim()) {
-            None | Some("none") | Some("0") | Some("0.0") => "0",
-            Some("minimal") => "0.1",
-            Some("low") => "0.2",
-            Some("medium") => "0.7",
-            Some("high") => "0.9",
-            Some("xhigh") | Some("max") => "0.99",
-            Some(other) => other,
-        };
-        let mut s = String::new();
-        if let Some(sys) = system {
-            s.push_str("<|message_system|><|content_text|>");
-            s.push_str(sys);
-            s.push_str("<|end_message|>");
-        }
-        s.push_str("<|message_system|><|content_text|>Thinking effort level: ");
-        s.push_str(effort_str);
-        s.push_str("<|end_message|>");
-        for (role, content) in messages {
-            match role.as_str() {
-                "assistant" => {
-                    s.push_str("<|message_model|><|content_text|>");
-                    s.push_str(content);
-                    s.push_str("<|end_message|><|content_model_end_sampling|>");
-                }
-                "system" => {
-                    s.push_str("<|message_system|><|content_text|>");
-                    s.push_str(content);
-                    s.push_str("<|end_message|>");
-                }
-                _ => {
-                    s.push_str("<|message_user|><|content_text|>");
-                    s.push_str(content);
-                    s.push_str("<|end_message|>");
-                }
-            }
-        }
-        if effort_str == "0" {
-            s.push_str(
-                "<|message_model|><|content_thinking|>Respond directly.<|end_message|>\
-                 <|message_model|><|content_text|>",
-            );
-        } else {
-            s.push_str("<|message_model|><|content_thinking|>");
-        }
-        s
+        crate::inkling_chat::render_inkling_simple(system, messages, reasoning_effort)
     }
+
 }
 
 pub struct GenReq {
@@ -1614,7 +1571,7 @@ pub fn run_generation(
     let ids = eng.tok.encode(&prompt)?;
     let eos = eng.tok.eos();
     let thinking = !matches!(req.reasoning_effort.as_deref().map(str::trim), None | Some("none") | Some("0") | Some("0.0"));
-    let extra = if thinking { Vec::new() } else { eng.extra_stops.clone() };
+    let extra = if thinking || eng.is_inkling() { Vec::new() } else { eng.extra_stops.clone() };
     let max = req.max_new;
     let sample = req.sample.as_ref().map(|(c, s)| (c, *s));
     eng.chat_tokens(&ids, max, sample, &mut |t| {
