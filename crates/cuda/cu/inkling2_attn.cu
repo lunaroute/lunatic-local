@@ -494,10 +494,10 @@ LF_KERNEL(ink2_gqa_rel_sink_fwd, Ink2GqaArgs) {
         float k_val = 0.f;
         float v_val = 0.f;
         if (a._pad != 0 || kp < base_pos) {
-            int slot = (a.cache_is_ring == 1) ? (kp % a.cache_cap) : kp;
+            int slot = ((a.cache_is_ring & 1) != 0) ? (kp % a.cache_cap) : kp;
             int64_t base_idx = (int64_t)slot * kv_dim + kh * hd;
             if (threadIdx.x < hd) {
-                if (a.cache_is_ring == 2) {
+                if ((a.cache_is_ring & 2) != 0) {
                     k_val = lf_e4m3_to_f32(((const uint8_t*)k_cache_ptr)[base_idx + threadIdx.x]) * INK2_KV_K_INV;
                     v_val = lf_e4m3_to_f32(((const uint8_t*)v_cache_ptr)[base_idx + threadIdx.x]) * INK2_KV_V_INV;
                 } else {
@@ -1830,11 +1830,13 @@ extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(c
     int g = lane >> 2;
     int t = lane & 3;
     int kv_dim = a.n_kv_heads * 128;
-    int base_pos = (num_batches > 1)
+    bool mslot_m1 = ((a._pad & 0x10000) != 0);
+    bool mslot_cache = mslot_m1 || num_batches > 1;
+    int base_pos = mslot_cache
         ? a.pos_ptr[b_slot]
         : (a.pos_ptr ? a.pos_ptr[0] : a.start_pos);
-    const bf16_t* k_cache_ptr = (num_batches > 1) ? ((const bf16_t* const*)a.k_cache)[b_slot] : a.k_cache;
-    const bf16_t* v_cache_ptr = (num_batches > 1) ? ((const bf16_t* const*)a.v_cache)[b_slot] : a.v_cache;
+    const bf16_t* k_cache_ptr = mslot_cache ? ((const bf16_t* const*)a.k_cache)[b_slot] : a.k_cache;
+    const bf16_t* v_cache_ptr = mslot_cache ? ((const bf16_t* const*)a.v_cache)[b_slot] : a.v_cache;
 
     int q_pos_min = base_pos;
     int q_pos_max = base_pos + sub_tokens - 1;
@@ -1842,7 +1844,9 @@ extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(c
     int k_hi = q_pos_max;
     int total_k = k_hi - k_lo + 1;
     int num_tiles = (total_k + INK2_FA_KT - 1) / INK2_FA_KT;
-    int split_k_cap = (num_batches == 1 && sub_tokens <= 24) ? (base_pos + 24 - k_lo) : total_k;
+    int split_k_cap = mslot_m1
+        ? (base_pos + sub_tokens - k_lo)
+        : ((num_batches == 1 && sub_tokens <= 24) ? (base_pos + 24 - k_lo) : total_k);
     int split_num_tiles = (split_k_cap + INK2_FA_KT - 1) / INK2_FA_KT;
     bool dyn_splits = (sub_tokens <= 24);
     int tiles_per_split = dyn_splits

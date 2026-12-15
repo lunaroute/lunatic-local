@@ -300,6 +300,8 @@ pub struct Qwen4Cuda {
     graph_batch_df2: std::collections::HashMap<usize, GraphExec>, // B in {8, 16, 32, 64}
     suffix: SuffixHashTable,
     cur_batch_spec_w: usize,
+    ring_rows: usize, // QSA indexer `idx_k_tail` ring capacity (rows) per slot per QSA layer
+    max_m: usize,     // row capacity of every `max_m`-sized scratch buffer
     vram_used: usize,
 }
 
@@ -559,7 +561,15 @@ impl Qwen4Cuda {
         // Reserve ~1.4 GiB for scratch + driver headroom
         let scratch_reserve = 1_500_000_000usize;
         let avail_for_slots = free_after_w.saturating_sub(scratch_reserve);
-        let fixed_per_slot = gdn_state_bytes_per_slot + ple_hist_bytes_per_slot + n_qsa * 32 * cfg.indexer_head_dim * 4;
+        // Per-slot QSA indexer `idx_k_tail` ring. A launch appends at most `eff_chunk` rows for a
+        // slot (prefill chunk) or `MAX_VERIFY_W` (DFlash2 verify), and `q4_qsa_pool_update` reads
+        // the `kp - 1` rows before each pool boundary, so the ring needs
+        // `max_rows_per_launch + kp - 1` rows. Power-of-two rounding gives one stable
+        // `pos % ring_rows` modulus shared by the allocation, the launch arg and the batched-spec
+        // path (`ring_rows`, carried in `Q4QsaPrepArgs::start_pos` while batched).
+        let tail_cap = (eff_chunk.max(MAX_VERIFY_W) + cfg.indexer_compress_ratio).next_power_of_two();
+        let fixed_per_slot =
+            gdn_state_bytes_per_slot + ple_hist_bytes_per_slot + n_qsa * tail_cap * cfg.indexer_head_dim * 4;
         let max_ctx_fit = if avail_for_slots > n_slots * fixed_per_slot {
             ((avail_for_slots - n_slots * fixed_per_slot) / (n_slots * kv_bytes_per_tok.max(1))) & !63
         } else {
@@ -567,11 +577,6 @@ impl Qwen4Cuda {
         };
         let slot_ctx_cap = ctx_len.min(max_ctx_fit.max(1024)).min(cfg.max_position_embeddings);
         let max_pools = slot_ctx_cap.div_ceil(cfg.indexer_compress_ratio).max(64);
-        let tail_cap = if n_slots > 1 {
-            cfg.indexer_compress_ratio
-        } else {
-            (eff_chunk + cfg.indexer_compress_ratio).next_power_of_two()
-        };
 
         let mut slots = Vec::with_capacity(n_slots);
         for _ in 0..n_slots {
@@ -793,6 +798,8 @@ impl Qwen4Cuda {
             graph_batch_df2: std::collections::HashMap::new(),
             suffix: SuffixHashTable::new(),
             cur_batch_spec_w: 8,
+            ring_rows: tail_cap,
+            max_m,
             vram_used,
         })
     }
@@ -914,7 +921,16 @@ impl Qwen4Cuda {
                 )?;
                 1
             }
-        } else if m <= 16 && self.kernels.sm_count >= 128 && hc_dim == 8192 && !env_flag("Q4_NO_HC_DOWN_SK") {
+        } else if m <= 16
+            && self.kernels.sm_count >= 128
+            && hc_dim == 8192
+            // `q4_hc_down_splitk_fp8` writes `8` planes of `m * down_rows` f32 into `hc_lo_inj`
+            // (`max_m * (lr + hc)` f32): refuse the split-K launch unless all 8 planes fit, and fall
+            // back to the split-K=1 GEMM below, mirroring the `m * 4 <= self.chunk` guard on the
+            // `m > 16` branch.
+            && 8 * m * down_rows <= self.max_m * (lr + hc)
+            && !env_flag("Q4_NO_HC_DOWN_SK")
+        {
             if let Some((wd_codes, wd_scales)) = hc_w.down_inject.fp8_ptrs() {
                 let mut da = Q4HcMixArgs {
                     xn_bf16: self.scratch.xn_hc.ptr(),
@@ -1293,6 +1309,12 @@ impl Qwen4Cuda {
         let h = self.cfg.hidden_size;
         let hc = self.cfg.hc_count;
         let hc_dim = self.cfg.hc_dim();
+        ensure!(
+            m <= self.max_m,
+            "Qwen4 forward_body m={m} exceeds max_m={} (chunk={})",
+            self.max_m,
+            self.chunk
+        );
         let use_pdl = !env_flag("INK_NO_PDL");
         let mxfp8_sc = if m > 16 {
             Some((self.scratch.mxfp8_xq.ptr(), self.scratch.mxfp8_xs.ptr()))
@@ -1597,13 +1619,10 @@ impl Qwen4Cuda {
                     let qs = &self.slots[slot].qsa[qsa_idx];
                     let pool_ptr = qs.idx_k_pool_and_sc.ptr();
                     let pscale_ptr = pool_ptr + (self.scratch.max_pools * ihd) as u64;
-                    let tail_cap = if batched {
-                        self.scratch.max_pools
-                    } else if self.n_slots > 1 {
-                        kp
-                    } else {
-                        (self.chunk + kp).next_power_of_two()
-                    };
+                    // Batched needs `tail_cap` to stay `max_pools` for the pool -> pscale byte
+                    // offset (`q4_qsa_indexer_score` uses `scores_stride`), so the ring modulus is
+                    // passed in `start_pos`, which the batched kernels never read as a position.
+                    let tail_cap = if batched { self.scratch.max_pools } else { self.ring_rows };
 
                     let mut qp = Q4QsaPrepArgs {
                         qkv_idx: self.scratch.qsa_pack.ptr(),
@@ -1627,7 +1646,7 @@ impl Qwen4Cuda {
                             0
                         },
                         m: m as i32,
-                        start_pos: start_pos as i32,
+                        start_pos: if batched { self.ring_rows as i32 } else { start_pos as i32 },
                         nh: nh as i32,
                         nkv: nkv as i32,
                         hd: hd as i32,
@@ -2002,20 +2021,34 @@ impl Qwen4Cuda {
             return Ok(());
         }
         if spec_margin > 0.0 && m > 1 {
-            self.weights.lm_head.as_ref().launch_greedy_argmax_with_margin(
-                &self.kernels,
-                &self.stream,
-                x_ptr,
-                self.scratch.argmax_scratch.ptr(),
-                out_tok_ptr,
-                self.scratch.verify_toks_host.ptr(),
-                spec_margin,
-                m,
-                self.weights.local_vocab,
-                self.full_cfg.hidden_size,
-                0.0,
-                self.weights.local_vocab,
-            )
+            // `launch_greedy_argmax_with_margin` contracts on `m <= 16`: its `mode == 3` rows-GEMM
+            // caps token rows at 16 (32 on the `fast_256` path) and the BF16 fallback returns
+            // without writing any row once `M > 16`. Rows are independent, so chunk by 16 rows and
+            // rebase the row-linear pointers. The kernel reads each row's draft token at
+            // `draft_toks[row + 1]` only while `row + 1 < rows`, so the last row of every chunk
+            // (never the last row of `m`) takes the plain argmax instead of the margin accept.
+            let h = self.full_cfg.hidden_size;
+            let mut row0 = 0usize;
+            while row0 < m {
+                let sub_m = (m - row0).min(16);
+                let sub_x = x_ptr + (row0 * h * 2) as u64;
+                self.weights.lm_head.as_ref().launch_greedy_argmax_with_margin(
+                    &self.kernels,
+                    &self.stream,
+                    sub_x,
+                    self.scratch.argmax_scratch.ptr(),
+                    out_tok_ptr + (row0 * 4) as u64,
+                    self.scratch.verify_toks_host.ptr() + (row0 * 4) as u64,
+                    spec_margin,
+                    sub_m,
+                    self.weights.local_vocab,
+                    self.full_cfg.hidden_size,
+                    0.0,
+                    self.weights.local_vocab,
+                )?;
+                row0 += sub_m;
+            }
+            Ok(())
         } else {
             self.weights.lm_head.as_ref().launch_greedy_argmax(
                 &self.kernels,
@@ -2762,10 +2795,17 @@ impl Qwen4Cuda {
             && b <= df2.max_slots
             && slot_ids.iter().all(|&s| s < df2.max_slots)
             && positions.iter().all(|&p| p + 18 <= max_p)
+            // Verify rows are `b * w` (w >= 8) and every `max_m`-sized scratch holds only `max_m`.
+            && b.saturating_mul(8) <= self.max_m
     }
 
     fn launch_batch_spec_verify_commit(&self, b: usize, w: usize, short_ctx: bool) -> Result<()> {
         let m = b * w;
+        ensure!(
+            m <= self.max_m,
+            "batched spec verify b={b} w={w} (m={m}) exceeds max_m={}",
+            self.max_m
+        );
         let use_pdl = !env_flag("INK_NO_PDL");
         let mxfp8_sc = if m > 16 {
             Some((self.scratch.mxfp8_xq.ptr(), self.scratch.mxfp8_xs.ptr()))
@@ -2995,12 +3035,22 @@ impl Qwen4Cuda {
                 }
             }
         }
-        let w = if b <= 64 && ext16_hits * 4 >= b * 3 {
-            16usize
-        } else {
-            8usize
+        let w = {
+            let w16 = b <= 64 && ext16_hits * 4 >= b * 3;
+            // `forward_body` writes `max_m`-row scratch buffers, so `b * w` must fit; this can only
+            // bite when `--chunk` is below `b * 16` (`can_batched_spec` already requires `b * 8 <= max_m`).
+            if w16 && b * 16 <= self.max_m {
+                16usize
+            } else {
+                8usize
+            }
         };
         let m = b * w;
+        ensure!(
+            m <= self.max_m,
+            "batched spec verify b={b} w={w} (m={m}) exceeds max_m={}",
+            self.max_m
+        );
         self.cur_batch_spec_w = w;
 
         let mut all_toks = vec![0u32; m];

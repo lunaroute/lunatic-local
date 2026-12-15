@@ -2901,12 +2901,14 @@ LF_DEV void qsc_moe_w13_iq4xs_o1_16_impl(const QscMoeArgs& a) {
             const uint8_t* rp = exp_p + (int64_t)(is_up * a.inter + ch) * rp_stride;
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
             int src_lane = lane & ~7;
-            for (int b32 = lane; b32 < n_b32; b32 += 32) {
+            for (int b32 = lane; b32 < ((n_b32 + 31) & ~31); b32 += 32) {
                 int blk = b32 >> 3;
                 int ib = b32 & 7;
-                uint2 pm = (ib == 0) ? __ldcs((const uint2*)(rp + (int64_t)blk * 8)) : make_uint2(0u, 0u);
+                bool valid = (b32 < n_b32);
+                uint2 pm = (valid && ib == 0) ? __ldcs((const uint2*)(rp + (int64_t)blk * 8)) : make_uint2(0u, 0u);
                 pm.x = __shfl_sync(0xffffffffu, pm.x, src_lane);
                 pm.y = __shfl_sync(0xffffffffu, pm.y, src_lane);
+                if (valid) {
                 uint4 raw = SWAP_GRID
                     ? qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)blk * 128 + ib * 16))
                     : __ldcs((const uint4*)(rc + (int64_t)blk * 128 + ib * 16));
@@ -2929,6 +2931,7 @@ LF_DEV void qsc_moe_w13_iq4xs_o1_16_impl(const QscMoeArgs& a) {
                         id = __dp4a((int)wh0, xhi.x, __dp4a((int)wh1, xhi.y, __dp4a((int)wh2, xhi.z, __dp4a((int)wh3, xhi.w, id))));
                         acc[p] = fmaf(dl * dx, (float)id, acc[p]);
                     }
+                }
                 }
             }
 #pragma unroll
@@ -2976,13 +2979,16 @@ template <int FMT, bool L2_PF = false>
 LF_DEV void qsc_unpack_b32_dp4a(
     const uint8_t* rc, const uint8_t* rp, int b32, float tsc,
     uint32_t (&w8)[8], float& dl0, float& dl1, float& ml,
-    const uint32_t* s_grid = nullptr
+    const uint32_t* s_grid = nullptr,
+    bool active = true
 ) {
     ml = 0.f;
     if constexpr (FMT == QSC_FMT_IQ3S) {
-        if (s_grid) qsc_iq3s_sub32_smem<L2_PF>(rc, rp, b32, tsc, s_grid, w8, dl0);
-        else        qsc_iq3s_sub32_shfl<L2_PF>(rc, rp, b32, tsc, w8, dl0);
+        if (s_grid) qsc_iq3s_sub32_smem<L2_PF>(rc, rp, b32, tsc, s_grid, w8, dl0, active);
+        else        qsc_iq3s_sub32_shfl<L2_PF>(rc, rp, b32, tsc, w8, dl0, active);
         dl1 = dl0;
+    } else if (!active) {
+        return;
     } else if constexpr (FMT == QSC_FMT_IQ3XXS) {
         qsc_iq3xxs_sub32(rc, rp, b32, tsc, w8, dl0);
         dl1 = dl0;
@@ -3131,37 +3137,44 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
             const uint8_t* rc1 = exp_c + (int64_t)(is_up * a.inter + ch1) * rc_stride;
             const uint8_t* rp1 = exp_p + (int64_t)(is_up * a.inter + ch1) * rp_stride;
             float acc0 = 0.f, acc1 = 0.f;
-            for (int b32 = lane; b32 < n_b32; b32 += 32) {
-                int4 xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
-                int4 xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
-                float2 ds0 = __ldg(xds_tok + b32 * 2);
+            for (int b32 = lane; b32 < ((n_b32 + 31) & ~31); b32 += 32) {
+                bool valid = (b32 < n_b32);
+                int4 xlo, xhi;
+                float2 ds0;
                 float sx = 0.f;
-                if constexpr (HAS_MIN) sx = ds0.y + __ldg(xds_tok + b32 * 2 + 1).y;
                 uint32_t w8[8];
                 float dl0, dl1, ml;
 
-                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc0, rp0, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr);
-                if constexpr (DUAL_SCALE) {
-                    int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                    int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
-                    acc0 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc0);
-                } else {
-                    int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                    id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
-                    acc0 = fmaf(dl0 * ds0.x, (float)id, acc0);
-                    if constexpr (HAS_MIN) acc0 = fmaf(-ml, sx, acc0);
+                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc0, rp0, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                if (valid) {
+                    xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
+                    xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
+                    ds0 = __ldg(xds_tok + b32 * 2);
+                    if constexpr (HAS_MIN) sx = ds0.y + __ldg(xds_tok + b32 * 2 + 1).y;
+                    if constexpr (DUAL_SCALE) {
+                        int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                        int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                        acc0 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc0);
+                    } else {
+                        int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                        id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
+                        acc0 = fmaf(dl0 * ds0.x, (float)id, acc0);
+                        if constexpr (HAS_MIN) acc0 = fmaf(-ml, sx, acc0);
+                    }
                 }
 
-                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc1, rp1, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr);
-                if constexpr (DUAL_SCALE) {
-                    int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                    int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
-                    acc1 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc1);
-                } else {
-                    int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                    id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
-                    acc1 = fmaf(dl0 * ds0.x, (float)id, acc1);
-                    if constexpr (HAS_MIN) acc1 = fmaf(-ml, sx, acc1);
+                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc1, rp1, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                if (valid) {
+                    if constexpr (DUAL_SCALE) {
+                        int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                        int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                        acc1 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc1);
+                    } else {
+                        int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                        id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
+                        acc1 = fmaf(dl0 * ds0.x, (float)id, acc1);
+                        if constexpr (HAS_MIN) acc1 = fmaf(-ml, sx, acc1);
+                    }
                 }
             }
             float val0 = lf_warp_sum(acc0);
@@ -3213,10 +3226,12 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
             const uint8_t* rc = exp_c + (int64_t)(is_up * a.inter + ch) * rc_stride;
             const uint8_t* rp = exp_p + (int64_t)(is_up * a.inter + ch) * rp_stride;
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
-            for (int b32 = lane; b32 < n_b32; b32 += 32) {
+            for (int b32 = lane; b32 < ((n_b32 + 31) & ~31); b32 += 32) {
+                bool valid = (b32 < n_b32);
                 uint32_t w8[8];
                 float dl0, dl1, ml;
-                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc, rp, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr);
+                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc, rp, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                if (valid) {
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                     if (p < n_p) {
@@ -3239,6 +3254,7 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
                             }
                         }
                     }
+                }
                 }
             }
 #pragma unroll

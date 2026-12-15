@@ -271,7 +271,7 @@ LF_DEV uint2 qsc_ldcs_l2_256_u2(const uint2* p) {
 // Lane `ib32 == 0` loads `d`, `sc32` (all 8 4-bit scales), and `qh0/qh1` (all 8 high-bit bytes) ONCE -> 8x fewer header loads!
 template <bool L2_PF>
 LF_DEV void qsc_iq3s_sub32_shfl(
-    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl, bool active = true
 ) {
     int blk = b32 >> 3;
     int ib32 = b32 & 7;
@@ -280,7 +280,7 @@ LF_DEV void qsc_iq3s_sub32_shfl(
     const uint8_t* bc = rc + (int64_t)blk * 64 + 8 * ib32;
     float d = 0.f;
     uint32_t sc32 = 0u, qh0 = 0u, qh1 = 0u;
-    if (ib32 == 0) {
+    if (active && ib32 == 0) {
         d = qsc_f16_ua(pp) * tsc;
         sc32 = qsc_u32_ua(pp + 42);
         qh0 = qsc_u32_ua(pp + 2);
@@ -290,6 +290,7 @@ LF_DEV void qsc_iq3s_sub32_shfl(
     sc32 = __shfl_sync(0xffffffffu, sc32, src_lane);
     qh0 = __shfl_sync(0xffffffffu, qh0, src_lane);
     qh1 = __shfl_sync(0xffffffffu, qh1, src_lane);
+    if (!active) { dl = 0.f; return; }
     int sc4 = (int)((sc32 >> (4 * ib32)) & 0xFu);
     dl = d * (float)(1 + 2 * sc4);
     uint32_t qhb = (((ib32 < 4) ? qh0 : qh1) >> (8 * (ib32 & 3))) & 0xFFu;
@@ -310,7 +311,7 @@ LF_DEV void qsc_iq3s_sub32_shfl(
 template <bool L2_PF = false>
 LF_DEV void qsc_iq3s_sub32_smem(
     const uint8_t* rc, const uint8_t* rp, int b32, float tsc,
-    const uint32_t* s_grid, uint32_t (&w8)[8], float& dl
+    const uint32_t* s_grid, uint32_t (&w8)[8], float& dl, bool active = true
 ) {
     int blk = b32 >> 3;
     int ib32 = b32 & 7;
@@ -319,7 +320,7 @@ LF_DEV void qsc_iq3s_sub32_smem(
     const uint8_t* bc = rc + (int64_t)blk * 64 + 8 * ib32;
     float d = 0.f;
     uint32_t sc32 = 0u, qh0 = 0u, qh1 = 0u;
-    if (ib32 == 0) {
+    if (active && ib32 == 0) {
         d = qsc_f16_ua(pp) * tsc;
         sc32 = qsc_u32_ua(pp + 42);
         qh0 = (uint32_t)qsc_u16_ua(pp + 2) | ((uint32_t)qsc_u16_ua(pp + 4) << 16);
@@ -329,6 +330,7 @@ LF_DEV void qsc_iq3s_sub32_smem(
     sc32 = __shfl_sync(0xffffffffu, sc32, src_lane);
     qh0  = __shfl_sync(0xffffffffu, qh0,  src_lane);
     qh1  = __shfl_sync(0xffffffffu, qh1,  src_lane);
+    if (!active) { dl = 0.f; return; }
     int sc4 = (int)((sc32 >> (4 * ib32)) & 0xFu);
     dl = d * (float)(1 + 2 * sc4);
     uint32_t qhb = (((ib32 < 4) ? qh0 : qh1) >> (8 * (ib32 & 3))) & 0xFFu;

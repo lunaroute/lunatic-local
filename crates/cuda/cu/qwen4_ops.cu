@@ -966,15 +966,21 @@ LF_DEV void q4_hc_down_k_impl(const Q4HcArgs& a) {
 #pragma unroll
     for (int p = 0; p < MAX_M; ++p) acc[p] = 0.f;
 
-    for (int b32 = tid; b32 < n_b32; b32 += 256) {
+    // `__shfl_sync(0xffffffffu, ...)` requires all 32 lanes of each warp to reach the shuffle,
+    // but the trip count `n_b32 = K >> 5` is not a multiple of the 256 launch threads; round the
+    // bound so every lane iterates and gate all loads/accumulation on `valid`.
+    int n_b32_round = (n_b32 + 255) & ~255;
+    for (int b32 = tid; b32 < n_b32_round; b32 += 256) {
         int blk = b32 >> 3;
         int ib32 = b32 & 7;
         int s0 = b32 * 2;
-        uint4 hdr = (ib32 == 0) ? __ldg((const uint4*)(rp + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
+        bool valid = (b32 < n_b32);
+        uint4 hdr = (valid && ib32 == 0) ? __ldg((const uint4*)(rp + (int64_t)blk * 16)) : make_uint4(0u, 0u, 0u, 0u);
         hdr.x = __shfl_sync(0xffffffffu, hdr.x, src_lane);
         hdr.y = __shfl_sync(0xffffffffu, hdr.y, src_lane);
         hdr.z = __shfl_sync(0xffffffffu, hdr.z, src_lane);
         hdr.w = __shfl_sync(0xffffffffu, hdr.w, src_lane);
+        if (valid) {
         float d = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
         float mn = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
         uint8_t sc6, mn6;
@@ -1022,6 +1028,7 @@ LF_DEV void q4_hc_down_k_impl(const Q4HcArgs& a) {
             float2 ds0 = __ldg(xds + (int64_t)p * k16 + s0);
             float2 ds1 = __ldg(xds + (int64_t)p * k16 + s0 + 1);
             acc[p] += (dl * ds0.x) * (float)idot - ml * (ds0.y + ds1.y);
+        }
         }
     }
 

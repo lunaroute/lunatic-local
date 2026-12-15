@@ -12,7 +12,7 @@ use crate::tp::{resolve_pp_tp_devices, resolve_tp_devices, PpLink, PpPleComm, Tp
 use anyhow::{bail, Context as _, Result};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
 /// Lock-free L3-cache token-sink gate (~15 ns/token) keeping Rank 1's `sink(t)` return value
@@ -94,6 +94,9 @@ pub struct Tp2Inkling {
     cmd_tx: mpsc::SyncSender<Rank1Cmd>,
     ack_rx: mpsc::Receiver<Rank1Ack>,
     worker: Option<JoinHandle<()>>,
+    /// Signalled by the rank-1 worker on exit so `Drop` can bound its wait instead of blocking
+    /// forever on a worker wedged in a coupled `tp_comm.cu` kernel.
+    worker_done: mpsc::Receiver<()>,
     comm: Arc<Tp2Comm>,
     dev_names: [String; 2],
 }
@@ -103,6 +106,7 @@ impl Tp2Inkling {
         let dev_names = [rank0.device_name(), rank1.device_name()];
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Rank1Cmd>(2);
         let (ack_tx, ack_rx) = mpsc::sync_channel::<Rank1Ack>(2);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let worker = std::thread::Builder::new()
             .name("lunatic-tp-rank1".into())
             .spawn(move || {
@@ -155,6 +159,7 @@ impl Tp2Inkling {
                         break;
                     }
                 }
+                let _ = done_tx.send(());
             })
             .expect("spawn TP rank1 thread");
 
@@ -163,6 +168,7 @@ impl Tp2Inkling {
             cmd_tx,
             ack_rx,
             worker: Some(worker),
+            worker_done: done_rx,
             comm,
             dev_names,
         }
@@ -170,7 +176,8 @@ impl Tp2Inkling {
 
     fn wait_ok(&self) -> Result<()> {
         match self.ack_rx.recv().context("TP rank 1 worker disconnected")? {
-            Rank1Ack::Ok | Rank1Ack::Vram(_) => Ok(()),
+            Rank1Ack::Ok => Ok(()),
+            Rank1Ack::Vram(_) => bail!("unexpected TP rank 1 ack (expected ok)"),
             Rank1Ack::Err(e) => bail!("TP rank 1 error: {e}"),
         }
     }
@@ -178,9 +185,16 @@ impl Tp2Inkling {
 
 impl Drop for Tp2Inkling {
     fn drop(&mut self) {
+        // See `Tp2Qwen4::drop`: a rank 1 trapped in a coupled `tp_comm.cu` kernel requires a process
+        // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
         let _ = self.cmd_tx.send(Rank1Cmd::Shutdown);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+        if self.worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+        } else {
+            // Worker is wedged; detach it instead of joining unconditionally.
+            self.worker.take();
         }
     }
 }
@@ -259,6 +273,12 @@ pub struct Tp2Qwen4 {
     cmd_tx: mpsc::SyncSender<Q4Rank1Cmd>,
     ack_rx: mpsc::Receiver<Q4Rank1Ack>,
     worker: Option<JoinHandle<()>>,
+    /// Signalled by the rank-1 worker on exit so `Drop` can bound its wait instead of blocking
+    /// forever on a worker wedged in a coupled `tp_comm.cu` kernel.
+    worker_done: mpsc::Receiver<()>,
+    /// The current request's draft mailbox (if any), so `Drop` can publish an abort before
+    /// shutting the worker down.
+    active_draft_sync: Mutex<Option<Arc<TpDraftSync>>>,
     comm: Arc<Tp2Comm>,
     dev_names: [String; 2],
     n_draft: usize,
@@ -269,6 +289,7 @@ impl Tp2Qwen4 {
         let dev_names = [rank0.device_name(), rank1.device_name()];
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Q4Rank1Cmd>(2);
         let (ack_tx, ack_rx) = mpsc::sync_channel::<Q4Rank1Ack>(2);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let worker = std::thread::Builder::new()
             .name("lunatic-q4-tp-rank1".into())
             .spawn(move || {
@@ -354,6 +375,7 @@ impl Tp2Qwen4 {
                         break;
                     }
                 }
+                let _ = done_tx.send(());
             })
             .expect("spawn Qwen4 TP rank1 thread");
 
@@ -362,6 +384,8 @@ impl Tp2Qwen4 {
             cmd_tx,
             ack_rx,
             worker: Some(worker),
+            worker_done: done_rx,
+            active_draft_sync: Mutex::new(None),
             comm,
             dev_names,
             n_draft,
@@ -370,7 +394,9 @@ impl Tp2Qwen4 {
 
     fn wait_ok(&self) -> Result<()> {
         match self.ack_rx.recv().context("Qwen4 TP rank 1 disconnected")? {
-            Q4Rank1Ack::Ok | Q4Rank1Ack::Vram(_) | Q4Rank1Ack::Logits(_) => Ok(()),
+            Q4Rank1Ack::Ok => Ok(()),
+            Q4Rank1Ack::Logits(_) => bail!("unexpected Qwen4 TP rank 1 ack (expected ok)"),
+            Q4Rank1Ack::Vram(_) => bail!("unexpected Qwen4 TP rank 1 ack (expected ok)"),
             Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank 1 error: {e}"),
         }
     }
@@ -385,8 +411,10 @@ impl Tp2Qwen4 {
 
     fn read_full_logits(&self) -> Result<Vec<f32>> {
         self.cmd_tx.send(Q4Rank1Cmd::ReadLocalLogits)?;
-        let mut l0 = self.rank0.read_local_logits()?;
-        let l1 = self.wait_logits()?;
+        let r0 = self.rank0.read_local_logits();
+        let r1 = self.wait_logits();
+        let l1 = r1?;
+        let mut l0 = r0?;
         l0.extend_from_slice(&l1);
         Ok(l0)
     }
@@ -403,6 +431,9 @@ impl Tp2Qwen4 {
             let gate = Arc::new(TpSinkGate::new());
             if self.rank0.has_mtp && self.n_draft > 0 && Qwen4Cuda::can_stochastic_mtp(cfg) {
                 let draft_sync = Arc::new(TpDraftSync::new());
+                if let Ok(mut g) = self.active_draft_sync.lock() {
+                    *g = Some(Arc::clone(&draft_sync));
+                }
                 self.cmd_tx.send(Q4Rank1Cmd::GenerateMtpSampled {
                     ids: prompt.to_vec(),
                     max_new,
@@ -427,6 +458,13 @@ impl Tp2Qwen4 {
                         ok
                     },
                 );
+                draft_sync.abort();
+                if let Ok(mut g) = self.active_draft_sync.lock() {
+                    *g = None;
+                }
+                if r0.is_err() {
+                    gate.publish(u64::MAX >> 1, false);
+                }
                 let r1 = self.wait_ok();
                 r1?;
                 return r0;
@@ -445,6 +483,9 @@ impl Tp2Qwen4 {
                 gate.publish(seq, ok);
                 ok
             });
+            if r0.is_err() {
+                gate.publish(u64::MAX >> 1, false);
+            }
             let r1 = self.wait_ok();
             r1?;
             return r0;
@@ -472,8 +513,10 @@ impl Tp2Qwen4 {
             }
             let tv = std::time::Instant::now();
             self.cmd_tx.send(Q4Rank1Cmd::StepLogits { tok: next_tok, pos })?;
-            let (_, mut l0) = self.rank0.step_logits(next_tok, pos)?;
-            let l1 = self.wait_logits()?;
+            let r0 = self.rank0.step_logits(next_tok, pos);
+            let r1 = self.wait_logits();
+            let l1 = r1?;
+            let (_, mut l0) = r0?;
             l0.extend_from_slice(&l1);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
@@ -489,9 +532,24 @@ impl Tp2Qwen4 {
 
 impl Drop for Tp2Qwen4 {
     fn drop(&mut self) {
+        // Host-side abort cannot release a rank 1 already trapped inside a coupled `tp_comm.cu`
+        // peer-flag kernel (the kernel spin and `cuStreamSynchronize` have no timeout); for that
+        // pre-collective failure case restarting the process is the only recovery. Host-side, the
+        // best we can do is abort the current draft mailbox so a rank 1 parked in
+        // `wait_batch`/`wait_post` bails out, and never block forever in `join()` on a wedged worker.
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            if let Some(s) = g.take() {
+                s.abort();
+            }
+        }
         let _ = self.cmd_tx.send(Q4Rank1Cmd::Shutdown);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+        if self.worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+        } else {
+            // Worker is wedged; detach it instead of joining unconditionally.
+            self.worker.take();
         }
     }
 }
@@ -525,6 +583,9 @@ pub struct Tp2Flint {
     cmd_tx: mpsc::SyncSender<FlRank1Cmd>,
     ack_rx: mpsc::Receiver<FlRank1Ack>,
     worker: Option<JoinHandle<()>>,
+    /// Signalled by the rank-1 worker on exit so `Drop` can bound its wait instead of blocking
+    /// forever on a worker wedged in a coupled `tp_comm.cu` kernel.
+    worker_done: mpsc::Receiver<()>,
     comm: Arc<Tp2Comm>,
     dev_names: [String; 2],
 }
@@ -534,6 +595,7 @@ impl Tp2Flint {
         let dev_names = [rank0.device_name(), rank1.device_name()];
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<FlRank1Cmd>(2);
         let (ack_tx, ack_rx) = mpsc::sync_channel::<FlRank1Ack>(2);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let worker = std::thread::Builder::new()
             .name("lunatic-flint-tp-rank1".into())
             .spawn(move || {
@@ -576,6 +638,7 @@ impl Tp2Flint {
                         break;
                     }
                 }
+                let _ = done_tx.send(());
             })
             .expect("spawn Flint TP rank1 thread");
 
@@ -584,6 +647,7 @@ impl Tp2Flint {
             cmd_tx,
             ack_rx,
             worker: Some(worker),
+            worker_done: done_rx,
             comm,
             dev_names,
         }
@@ -591,7 +655,9 @@ impl Tp2Flint {
 
     fn wait_ok(&self) -> Result<()> {
         match self.ack_rx.recv().context("Flint TP rank 1 disconnected")? {
-            FlRank1Ack::Ok | FlRank1Ack::Vram(_) | FlRank1Ack::Logits(_) => Ok(()),
+            FlRank1Ack::Ok => Ok(()),
+            FlRank1Ack::Logits(_) => bail!("unexpected Flint TP rank 1 ack (expected ok)"),
+            FlRank1Ack::Vram(_) => bail!("unexpected Flint TP rank 1 ack (expected ok)"),
             FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
         }
     }
@@ -606,8 +672,10 @@ impl Tp2Flint {
 
     fn read_full_logits(&self) -> Result<Vec<f32>> {
         self.cmd_tx.send(FlRank1Cmd::ReadLocalLogits)?;
-        let mut l0 = self.rank0.read_local_logits()?;
-        let l1 = self.wait_logits()?;
+        let r0 = self.rank0.read_local_logits();
+        let r1 = self.wait_logits();
+        let l1 = r1?;
+        let mut l0 = r0?;
         l0.extend_from_slice(&l1);
         Ok(l0)
     }
@@ -640,8 +708,10 @@ impl Tp2Flint {
             }
             let tv = std::time::Instant::now();
             self.cmd_tx.send(FlRank1Cmd::StepLogits { tok: next_tok, pos })?;
-            let (_, mut l0) = self.rank0.step_logits(next_tok, pos)?;
-            let l1 = self.wait_logits()?;
+            let r0 = self.rank0.step_logits(next_tok, pos);
+            let r1 = self.wait_logits();
+            let l1 = r1?;
+            let (_, mut l0) = r0?;
             l0.extend_from_slice(&l1);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
@@ -657,9 +727,16 @@ impl Tp2Flint {
 
 impl Drop for Tp2Flint {
     fn drop(&mut self) {
+        // See `Tp2Qwen4::drop`: a rank 1 trapped in a coupled `tp_comm.cu` kernel requires a process
+        // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
         let _ = self.cmd_tx.send(FlRank1Cmd::Shutdown);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+        if self.worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+        } else {
+            // Worker is wedged; detach it instead of joining unconditionally.
+            self.worker.take();
         }
     }
 }
@@ -694,6 +771,9 @@ pub struct Tp2Qwen35 {
     cmd_tx: mpsc::SyncSender<Q35Rank1Cmd>,
     ack_rx: mpsc::Receiver<Q35Rank1Ack>,
     worker: Option<JoinHandle<()>>,
+    /// Signalled by the rank-1 worker on exit so `Drop` can bound its wait instead of blocking
+    /// forever on a worker wedged in a coupled `tp_comm.cu` kernel.
+    worker_done: mpsc::Receiver<()>,
     comm: Arc<Tp2Comm>,
     dev_names: [String; 2],
     n_draft: usize,
@@ -704,6 +784,7 @@ impl Tp2Qwen35 {
         let dev_names = [rank0.device_name(), rank1.device_name()];
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Q35Rank1Cmd>(2);
         let (ack_tx, ack_rx) = mpsc::sync_channel::<Q35Rank1Ack>(2);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let worker = std::thread::Builder::new()
             .name("lunatic-qwen35-tp-rank1".into())
             .spawn(move || {
@@ -755,6 +836,7 @@ impl Tp2Qwen35 {
                         break;
                     }
                 }
+                let _ = done_tx.send(());
             })
             .expect("spawn Qwen35 TP rank1 thread");
 
@@ -763,6 +845,7 @@ impl Tp2Qwen35 {
             cmd_tx,
             ack_rx,
             worker: Some(worker),
+            worker_done: done_rx,
             comm,
             dev_names,
             n_draft,
@@ -771,7 +854,9 @@ impl Tp2Qwen35 {
 
     fn wait_ok(&self) -> Result<()> {
         match self.ack_rx.recv().context("Qwen35 TP rank 1 disconnected")? {
-            Q35Rank1Ack::Ok | Q35Rank1Ack::Vram(_) | Q35Rank1Ack::Logits(_) => Ok(()),
+            Q35Rank1Ack::Ok => Ok(()),
+            Q35Rank1Ack::Logits(_) => bail!("unexpected Qwen35 TP rank 1 ack (expected ok)"),
+            Q35Rank1Ack::Vram(_) => bail!("unexpected Qwen35 TP rank 1 ack (expected ok)"),
             Q35Rank1Ack::Err(e) => bail!("Qwen35 TP rank 1 error: {e}"),
         }
     }
@@ -786,8 +871,10 @@ impl Tp2Qwen35 {
 
     fn read_full_logits(&self) -> Result<Vec<f32>> {
         self.cmd_tx.send(Q35Rank1Cmd::ReadLocalLogits)?;
-        let mut l0 = self.rank0.read_local_logits()?;
-        let l1 = self.wait_logits()?;
+        let r0 = self.rank0.read_local_logits();
+        let r1 = self.wait_logits();
+        let l1 = r1?;
+        let mut l0 = r0?;
         l0.extend_from_slice(&l1);
         Ok(l0)
     }
@@ -820,8 +907,10 @@ impl Tp2Qwen35 {
             }
             let tv = std::time::Instant::now();
             self.cmd_tx.send(Q35Rank1Cmd::StepLogits { tok: next_tok, pos })?;
-            let (_, mut l0) = self.rank0.step_logits(next_tok, pos)?;
-            let l1 = self.wait_logits()?;
+            let r0 = self.rank0.step_logits(next_tok, pos);
+            let r1 = self.wait_logits();
+            let l1 = r1?;
+            let (_, mut l0) = r0?;
             l0.extend_from_slice(&l1);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
@@ -837,9 +926,16 @@ impl Tp2Qwen35 {
 
 impl Drop for Tp2Qwen35 {
     fn drop(&mut self) {
+        // See `Tp2Qwen4::drop`: a rank 1 trapped in a coupled `tp_comm.cu` kernel requires a process
+        // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
         let _ = self.cmd_tx.send(Q35Rank1Cmd::Shutdown);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+        if self.worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+        } else {
+            // Worker is wedged; detach it instead of joining unconditionally.
+            self.worker.take();
         }
     }
 }
@@ -2075,7 +2171,7 @@ impl CudaEngine {
                 let v1 = match tp.ack_rx.recv()? {
                     Q4Rank1Ack::Vram(v) => v,
                     Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank 1 error: {e}"),
-                    _ => 0,
+                    _ => bail!("unexpected Qwen4 TP rank 1 ack (expected vram)"),
                 };
                 Ok(vec![v0, v1])
             }
@@ -2099,7 +2195,7 @@ impl CudaEngine {
                 let v1 = match tp.ack_rx.recv()? {
                     FlRank1Ack::Vram(v) => v,
                     FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
-                    _ => 0,
+                    _ => bail!("unexpected Flint TP rank 1 ack (expected vram)"),
                 };
                 Ok(vec![v0, v1])
             }
@@ -2110,7 +2206,7 @@ impl CudaEngine {
                 let v1 = match tp.ack_rx.recv()? {
                     Q35Rank1Ack::Vram(v) => v,
                     Q35Rank1Ack::Err(e) => bail!("Qwen35 TP rank 1 error: {e}"),
-                    _ => 0,
+                    _ => bail!("unexpected Qwen35 TP rank 1 ack (expected vram)"),
                 };
                 Ok(vec![v0, v1])
             }
@@ -2311,8 +2407,10 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, .. } => runner.step_logits(tok, pos),
             Self::Qwen4Tp2(tp) => {
                 tp.cmd_tx.send(Q4Rank1Cmd::StepLogits { tok, pos })?;
-                let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
-                let l1 = tp.wait_logits()?;
+                let r0 = tp.rank0.step_logits(tok, pos);
+                let r1 = tp.wait_logits();
+                let l1 = r1?;
+                let (arg, mut l0) = r0?;
                 l0.extend_from_slice(&l1);
                 Ok((arg, l0))
             }
@@ -2326,16 +2424,20 @@ impl CudaEngine {
             Self::FlintTp1(r) => r.step_logits(tok, pos),
             Self::FlintTp2(tp) => {
                 tp.cmd_tx.send(FlRank1Cmd::StepLogits { tok, pos })?;
-                let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
-                let l1 = tp.wait_logits()?;
+                let r0 = tp.rank0.step_logits(tok, pos);
+                let r1 = tp.wait_logits();
+                let l1 = r1?;
+                let (arg, mut l0) = r0?;
                 l0.extend_from_slice(&l1);
                 Ok((arg, l0))
             }
             Self::Qwen35Tp1 { runner, .. } => runner.step_logits(tok, pos),
             Self::Qwen35Tp2(tp) => {
                 tp.cmd_tx.send(Q35Rank1Cmd::StepLogits { tok, pos })?;
-                let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
-                let l1 = tp.wait_logits()?;
+                let r0 = tp.rank0.step_logits(tok, pos);
+                let r1 = tp.wait_logits();
+                let l1 = r1?;
+                let (arg, mut l0) = r0?;
                 l0.extend_from_slice(&l1);
                 Ok((arg, l0))
             }
@@ -2407,8 +2509,10 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, .. } => runner.eval_local_logits(ids),
             Self::Qwen4Tp2(tp) => {
                 tp.cmd_tx.send(Q4Rank1Cmd::EvalLogits { ids: ids.to_vec() })?;
-                let (mut l0, hit) = tp.rank0.eval_local_logits(ids)?;
-                let l1 = tp.wait_logits()?;
+                let r0 = tp.rank0.eval_local_logits(ids);
+                let r1 = tp.wait_logits();
+                let l1 = r1?;
+                let (mut l0, hit) = r0?;
                 l0.extend_from_slice(&l1);
                 Ok((l0, hit))
             }
@@ -2422,16 +2526,20 @@ impl CudaEngine {
             Self::FlintTp1(r) => r.eval_local_logits(ids),
             Self::FlintTp2(tp) => {
                 tp.cmd_tx.send(FlRank1Cmd::EvalLogits { ids: ids.to_vec() })?;
-                let (mut l0, hit) = tp.rank0.eval_local_logits(ids)?;
-                let l1 = tp.wait_logits()?;
+                let r0 = tp.rank0.eval_local_logits(ids);
+                let r1 = tp.wait_logits();
+                let l1 = r1?;
+                let (mut l0, hit) = r0?;
                 l0.extend_from_slice(&l1);
                 Ok((l0, hit))
             }
             Self::Qwen35Tp1 { runner, .. } => runner.eval_local_logits(ids),
             Self::Qwen35Tp2(tp) => {
                 tp.cmd_tx.send(Q35Rank1Cmd::EvalLogits { ids: ids.to_vec() })?;
-                let (mut l0, hit) = tp.rank0.eval_local_logits(ids)?;
-                let l1 = tp.wait_logits()?;
+                let r0 = tp.rank0.eval_local_logits(ids);
+                let r1 = tp.wait_logits();
+                let l1 = r1?;
+                let (mut l0, hit) = r0?;
                 l0.extend_from_slice(&l1);
                 Ok((l0, hit))
             }
@@ -2502,6 +2610,9 @@ impl CudaEngine {
                     gate.publish(seq, ok);
                     ok
                 });
+                if r0.is_err() {
+                    gate.publish(u64::MAX >> 1, false);
+                }
                 let r1 = tp.wait_ok();
                 r1?;
                 r0
@@ -2541,6 +2652,9 @@ impl CudaEngine {
                 let use_mtp = tp.rank0.has_mtp && tp.n_draft > 0;
                 if use_mtp {
                     let draft_sync = Arc::new(TpDraftSync::new());
+                    if let Ok(mut g) = tp.active_draft_sync.lock() {
+                        *g = Some(Arc::clone(&draft_sync));
+                    }
                     tp.cmd_tx.send(Q4Rank1Cmd::GenerateMtp {
                         ids: ids.to_vec(),
                         max_new,
@@ -2556,6 +2670,13 @@ impl CudaEngine {
                         gate.publish(seq, ok);
                         ok
                     });
+                    draft_sync.abort();
+                    if let Ok(mut g) = tp.active_draft_sync.lock() {
+                        *g = None;
+                    }
+                    if r0.is_err() {
+                        gate.publish(u64::MAX >> 1, false);
+                    }
                     let r1 = tp.wait_ok();
                     r1?;
                     if std::env::var_os("LUNATIC_LOG_DRAFT_SYNC").is_some() && draft_sync.mismatches() > 0 {
@@ -2576,6 +2697,9 @@ impl CudaEngine {
                         gate.publish(seq, ok);
                         ok
                     });
+                    if r0.is_err() {
+                        gate.publish(u64::MAX >> 1, false);
+                    }
                     let r1 = tp.wait_ok();
                     r1?;
                     Ok((out, r0?))
@@ -2631,6 +2755,9 @@ impl CudaEngine {
                     gate.publish(seq, ok);
                     ok
                 });
+                if r0.is_err() {
+                    gate.publish(u64::MAX >> 1, false);
+                }
                 let r1 = tp.wait_ok();
                 r1?;
                 Ok((out, r0?))
@@ -2677,6 +2804,9 @@ impl CudaEngine {
                         gate.publish(seq, ok);
                         ok
                     });
+                    if r0.is_err() {
+                        gate.publish(u64::MAX >> 1, false);
+                    }
                     let r1 = tp.wait_ok();
                     r1?;
                     Ok((out, r0?))
@@ -2694,6 +2824,9 @@ impl CudaEngine {
                         gate.publish(seq, ok);
                         ok
                     });
+                    if r0.is_err() {
+                        gate.publish(u64::MAX >> 1, false);
+                    }
                     let r1 = tp.wait_ok();
                     r1?;
                     Ok((out, r0?))
@@ -2733,6 +2866,9 @@ impl CudaEngine {
                     gate.publish(seq, ok);
                     ok
                 });
+                if r0.is_err() {
+                    gate.publish(u64::MAX >> 1, false);
+                }
                 let r1 = tp.wait_ok();
                 r1?;
                 Ok((out, r0?))
@@ -2841,6 +2977,9 @@ pub struct Tp2Qwen4Hf {
     cmd_tx: mpsc::SyncSender<Q4HfRank1Cmd>,
     ack_rx: mpsc::Receiver<Q4HfRank1Ack>,
     worker: Option<JoinHandle<()>>,
+    /// Signalled by the rank-1 worker on exit so `Drop` can bound its wait instead of blocking
+    /// forever on a worker wedged in a coupled `tp_comm.cu` kernel.
+    worker_done: mpsc::Receiver<()>,
     comm: Arc<Tp2Comm>,
     dev_names: [String; 2],
 }
@@ -2850,6 +2989,7 @@ impl Tp2Qwen4Hf {
         let dev_names = [rank0.device_name().to_string(), rank1.device_name().to_string()];
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Q4HfRank1Cmd>(2);
         let (ack_tx, ack_rx) = mpsc::sync_channel::<Q4HfRank1Ack>(2);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let worker = std::thread::Builder::new()
             .name("lunatic-tp-q4hf-rank1".into())
             .spawn(move || {
@@ -2883,6 +3023,7 @@ impl Tp2Qwen4Hf {
                         break;
                     }
                 }
+                let _ = done_tx.send(());
             })
             .expect("spawn TP q4hf rank1 thread");
 
@@ -2891,6 +3032,7 @@ impl Tp2Qwen4Hf {
             cmd_tx,
             ack_rx,
             worker: Some(worker),
+            worker_done: done_rx,
             comm,
             dev_names,
         }
@@ -2923,7 +3065,9 @@ impl Tp2Qwen4Hf {
 
     fn wait_ok(&self) -> Result<()> {
         match self.ack_rx.recv().context("TP q4hf rank 1 worker disconnected")? {
-            Q4HfRank1Ack::Ok | Q4HfRank1Ack::Vram(_) | Q4HfRank1Ack::Logits(_) => Ok(()),
+            Q4HfRank1Ack::Ok => Ok(()),
+            Q4HfRank1Ack::Logits(_) => bail!("unexpected TP q4hf rank 1 ack (expected ok)"),
+            Q4HfRank1Ack::Vram(_) => bail!("unexpected TP q4hf rank 1 ack (expected ok)"),
             Q4HfRank1Ack::Err(e) => bail!("TP q4hf rank 1 error: {e}"),
         }
     }
@@ -3023,9 +3167,16 @@ impl Tp2Qwen4Hf {
 
 impl Drop for Tp2Qwen4Hf {
     fn drop(&mut self) {
+        // See `Tp2Qwen4::drop`: a rank 1 trapped in a coupled `tp_comm.cu` kernel requires a process
+        // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
         let _ = self.cmd_tx.send(Q4HfRank1Cmd::Shutdown);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+        if self.worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+        } else {
+            // Worker is wedged; detach it instead of joining unconditionally.
+            self.worker.take();
         }
     }
 }

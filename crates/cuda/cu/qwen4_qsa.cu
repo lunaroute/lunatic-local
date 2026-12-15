@@ -200,9 +200,13 @@ LF_KERNEL(q4_qsa_prep_append, Q4QsaPrepArgs) {
 
     // D) Indexer K raw write into tail buffer (note: pool completion runs in `q4_qsa_pool_update` after prep
     //    so multi-token chunks `M > 1` never race across tokens in the same 4-token pool!).
+    //    The ring modulus must exceed the rows one launch appends for a slot plus `kpool - 1`;
+    //    batched keeps `tail_cap` as `max_pools` for the pool->pscale offset, so the host passes the
+    //    ring row count in `start_pos` (batched never reads it as a position).
     if (tid < ihd) {
         const bf16_t* ik_src = row + q_tot + 2 * kv_tot + iq_tot;
-        int slot_t = a.batched ? (pos % a.kpool) : (pos % a.tail_cap);
+        int ring_rows = a.batched ? a.start_pos : a.tail_cap;
+        int slot_t = pos % ring_rows;
         idx_k_tail[(int64_t)slot_t * ihd + tid] = lf_bf(ik_src[tid]);
     }
     lf_pdl_launch();
@@ -240,7 +244,8 @@ LF_KERNEL(q4_qsa_pool_update, Q4QsaPrepArgs) {
     const float* idx_k_tail = a.idx_k_tail;
     uint8_t* idx_k_pool = a.idx_k_pool;
     __half* idx_k_pscale = a.idx_k_pscale;
-    int tcap = a.batched ? kp : a.tail_cap;
+    // Ring row count: `tail_cap` non-batched, `start_pos` batched (see `q4_qsa_prep_append`).
+    int tcap = a.batched ? a.start_pos : a.tail_cap;
     if (a.batched) {
         const uint64_t* sb = a.slot_kv_base + (int64_t)m * 5;
         idx_k_tail = (const float*)sb[3];

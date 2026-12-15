@@ -608,6 +608,12 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
                 assert!((got_vals[t] - want_val).abs() < 1e-4, "Q6KP screened val m={m} t={t} mismatch: {} vs {}", got_vals[t], want_val);
             }
         }
+        // The host-side guard (`QscLinear::launch_prequant_ex`) must refuse m > 4 for a
+        // Q6KP-repacked matrix rather than decoding its planar layout as interleaved Q6_K.
+        assert!(
+            lin_q6kp.launch_prequant(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_out_q6kp.ptr(), 8, 1, 0.0, 0).is_err(),
+            "Q6KP-repacked matrix must reject m > 4"
+        );
     }
 
     // Exercise Q4KP planar `hi2 + lo2` repack & screened M=1 argmax (`rows = 16384, k = 2048`, exact Qwen4 blk.40 K!)

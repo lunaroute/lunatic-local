@@ -29,7 +29,7 @@ use sidecar::{canonical_id, Sidecar};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Lock-free L3-cache draft-token mailbox (~15 ns/round) keeping TP=2 Rank 0 and Rank 1
@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex};
 /// prefill noise or suffix matches can never diverge `m` / `n_acc` / `emitted` and deadlock `tp2_push_sum_bf16`.
 pub struct TpDraftSync {
     seq: AtomicU64,
+    aborted: AtomicBool,
     slots: [[AtomicU32; 16]; 4],
     post_seq: AtomicU64,
     post_slots: [[AtomicU32; 4]; 4],
@@ -47,6 +48,7 @@ impl TpDraftSync {
     pub fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
+            aborted: AtomicBool::new(false),
             slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             post_seq: AtomicU64::new(0),
             post_slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
@@ -66,16 +68,27 @@ impl TpDraftSync {
     }
 
     #[inline]
-    pub fn wait_post(&self, round1: u64) -> (usize, usize, bool) {
-        while self.post_seq.load(Ordering::Acquire) < round1 {
+    pub fn wait_post(&self, round1: u64) -> Option<(usize, usize, bool)> {
+        loop {
+            if self.post_seq.load(Ordering::Acquire) >= round1 {
+                break;
+            }
+            if self.aborted.load(Ordering::Acquire) {
+                // An abort published after this round's publish must not drop an
+                // already-published round; re-check under the acquired abort store.
+                if self.post_seq.load(Ordering::Acquire) >= round1 {
+                    break;
+                }
+                return None;
+            }
             std::hint::spin_loop();
         }
         let s = &self.post_slots[(round1 as usize) & 3];
-        (
+        Some((
             s[0].load(Ordering::Relaxed) as usize,
             s[1].load(Ordering::Relaxed) as usize,
             s[2].load(Ordering::Relaxed) != 0,
-        )
+        ))
     }
 
     #[inline]
@@ -90,8 +103,19 @@ impl TpDraftSync {
     }
 
     #[inline]
-    pub fn wait_batch(&self, round1: u64, out: &mut [u32; 16]) -> (usize, usize) {
-        while self.seq.load(Ordering::Acquire) < round1 {
+    pub fn wait_batch(&self, round1: u64, out: &mut [u32; 16]) -> Option<(usize, usize)> {
+        loop {
+            if self.seq.load(Ordering::Acquire) >= round1 {
+                break;
+            }
+            if self.aborted.load(Ordering::Acquire) {
+                // An abort published after this round's publish must not drop an
+                // already-published round; re-check under the acquired abort store.
+                if self.seq.load(Ordering::Acquire) >= round1 {
+                    break;
+                }
+                return None;
+            }
             std::hint::spin_loop();
         }
         let s = &self.slots[(round1 as usize) & 3];
@@ -104,7 +128,14 @@ impl TpDraftSync {
             }
             out[i] = v;
         }
-        (vm, nd)
+        Some((vm, nd))
+    }
+
+    /// Rank 0 calls this on its error path so a Rank 1 parked in `wait_batch`/`wait_post`
+    /// (rank-0-only draft work, `skip_r1`) bails out and sends its ack instead of spinning.
+    #[inline]
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
     }
 
     pub fn mismatches(&self) -> u64 {
@@ -3574,7 +3605,10 @@ impl Qwen4Cuda {
         if let Some(ref mut mtp) = weights.mtp {
             let _ = mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?;
         }
-        let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
+        // `ctx_cap % 32 == 0` (so kernel `max_pool = ctx_cap >> 2` is a multiple of 8) is required by
+        // the QSA indexer kernels: `q4_qsa_idx_topk_fp16` loads 16-byte rows and
+        // `q4_qsa_idx_score_tc_fp16` stores 4-byte packed scores at stride `max_pool`.
+        let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let (free_now, total_vram) = ctx.mem_info().unwrap_or((0, 0));
         // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload.
         // For multi-stage PP (`pp_stages > 1`), EVERY stage MUST use the identical `chunk` chosen
@@ -3604,6 +3638,7 @@ impl Qwen4Cuda {
                 || std::env::var("LUNATIC_ADAPTIVE_K3").ok().as_deref() != Some("0"));
         let allow_ext8 = (has_mtp || pp.pp_stages > 1)
             && m_cap > 1
+            && !weights.head.as_ref().is_some_and(|h| h.w_output.is_q6kp())
             && std::env::var("LUNATIC_Q4_SUFFIX_EXT").ok().as_deref() == Some("1")
             && free_now > (1500usize << 20);
         let ext_m = if allow_ext8 { 8usize.max(m_cap) } else { m_cap };
@@ -6657,10 +6692,14 @@ impl Qwen4Cuda {
     }
 
     pub fn can_gpu_sample(cfg: &CudaSampleCfg) -> bool {
+        // The GPU sampler's candidate set is the union of the top-4 of 64 contiguous vocab
+        // chunks (`tp2_sample_topk_stage1`), which provably contains the exact global top-k
+        // only for `1 <= top_k <= 4` (with `top_k == 0` the nucleus is truncated to an
+        // arbitrary 64/128-candidate subset). Everything else falls back to host sampling.
         std::env::var("LUNATIC_GPU_TP_SAMPLE").ok().as_deref() != Some("0")
             && cfg.temp > 0.0
             && cfg.temp <= 1.5
-            && (cfg.top_k == 0 || cfg.top_k <= 64)
+            && (1..=4).contains(&cfg.top_k)
     }
 
     pub fn can_stochastic_mtp(cfg: &CudaSampleCfg) -> bool {
@@ -6867,7 +6906,7 @@ impl Qwen4Cuda {
         max_new: usize,
         n_draft: usize,
         cfg: &CudaSampleCfg,
-        mut rng: u64,
+        rng: u64,
         draft_sync: Option<(&TpDraftSync, bool)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
@@ -6877,14 +6916,21 @@ impl Qwen4Cuda {
             return self.generate_stream_sampled_gpu(prompt, max_new, cfg, rng, sink);
         }
 
-        let next_seed = |r: &mut u64| -> u64 {
-            *r = r.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            *r
+        // Sampling RNG index partition: `tp2_sample_verify_reduce` consumes `fmix(rng + k*G)` for
+        // `k = 1..=2*rows` (`u1(r)` at `2r+1`, `u2(r)` at `2r+2`, `rows <= 4`) while every M=1
+        // sampler consumes `fmix(rng + G)`. A verify round therefore owns a disjoint `8*G` window
+        // and each prefill/tail M=1 draw owns a single `G` stride, so no draw is consumed twice.
+        const SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut seed_base = rng;
+        let mut take_seed = |width: u64| -> u64 {
+            let s = seed_base;
+            seed_base = seed_base.wrapping_add(width.wrapping_mul(SEED_STRIDE));
+            s
         };
 
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let s0 = next_seed(&mut rng);
+        let s0 = take_seed(1);
         let mut next_tok = self.prefill_sampled_with_mtp(prompt, true, cfg, s0)?;
         let _ = self.save_prefix_ckpt(true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -6949,7 +6995,9 @@ impl Qwen4Cuda {
                 if is_rank0 {
                     sync.publish_batch(round_seq, verify_m, n_verify_drafts, &block[..verify_m]);
                 } else {
-                    let (vm, nd) = sync.wait_batch(round_seq, &mut block);
+                    let (vm, nd) = sync
+                        .wait_batch(round_seq, &mut block)
+                        .ok_or_else(|| anyhow!("TP rank 0 aborted MTP draft sync"))?;
                     verify_m = vm;
                     n_verify_drafts = nd;
                 }
@@ -6958,7 +7006,7 @@ impl Qwen4Cuda {
             stats.drafted += n_verify_drafts;
 
             let tv = std::time::Instant::now();
-            let sr = next_seed(&mut rng);
+            let sr = take_seed(8);
             let (n_acc, out_toks) = self.step_batch_sampled(&block[..verify_m], pos, cfg, sr)?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
@@ -7046,6 +7094,7 @@ impl Qwen4Cuda {
                         }
                     } else {
                         sync.wait_post(round_seq)
+                            .ok_or_else(|| anyhow!("TP rank 0 aborted MTP draft sync"))?
                     }
                 } else if can_post {
                     let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
@@ -7107,7 +7156,7 @@ impl Qwen4Cuda {
 
         while !stopped && emitted < max_new && pos < self.ctx_cap {
             let tv = std::time::Instant::now();
-            let si = next_seed(&mut rng);
+            let si = take_seed(1);
             let pred = self.step_m1_sampled(next_tok, pos, cfg, si)?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
@@ -7827,7 +7876,9 @@ impl Qwen4Cuda {
                 if is_rank0 {
                     sync.publish_batch(round_seq, verify_m, n_verify_drafts, &block[..verify_m]);
                 } else {
-                    let (vm, nd) = sync.wait_batch(round_seq, &mut block);
+                    let (vm, nd) = sync
+                        .wait_batch(round_seq, &mut block)
+                        .ok_or_else(|| anyhow!("TP rank 0 aborted MTP draft sync"))?;
                     verify_m = vm;
                     n_verify_drafts = nd;
                 }
@@ -7932,6 +7983,7 @@ impl Qwen4Cuda {
                         }
                     } else {
                         sync.wait_post(round_seq)
+                            .ok_or_else(|| anyhow!("TP rank 0 aborted MTP draft sync"))?
                     }
                 } else if can_post {
                     let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);

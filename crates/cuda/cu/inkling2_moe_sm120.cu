@@ -684,6 +684,10 @@ LF_KERNEL(ink2_route_topk8, Ink2RouteArgs) {
                         best_e = oe;
                     }
                 }
+                // All-NaN logits leave every comparison false, so `best_e` stays INT32_MAX and
+                // the heartbeats would publish an out-of-range expert id. Clamp like
+                // `fl_router_topk` (flint_ops.cu) before deriving `win_lane`/`win_q`.
+                if (best_e >= a.n_experts) best_e = a.n_experts - 1;
                 int win_lane = best_e & 31;
                 int win_q = best_e >> 5;
                 float my_log = (win_q == 0) ? r_log[0] : (win_q == 1 ? r_log[1] : (win_q == 2 ? r_log[2] : r_log[3]));
@@ -751,6 +755,7 @@ LF_KERNEL(ink2_route_topk8, Ink2RouteArgs) {
                     best_e = oe;
                 }
             }
+            if (best_e >= a.n_experts) best_e = a.n_experts - 1;
             float x = s_log[best_e];
             float lp = softmax_route ? x : (fminf(x, 0.f) - log1pf(expf(-fabsf(x))));
             lps[k] = lp;
@@ -5262,6 +5267,8 @@ ink2_nvfp4_mlp_fused_m8(const __grid_constant__ Ink2MoeNvfp4Args a) {
         return;
     }
 
+    // Host gate (`fused_m8_ok` in runner.rs): `n_rows <= 16` and `total_pairs <= 128`, which bounds
+    // both `tot_b` and the pair index to 128 words so the four 128-word windows cannot alias.
     uint32_t* sync_q = (uint32_t*)(a.expert_offsets + a.n_experts + 256);
     uint32_t* w13_done = sync_q + 4;
     uint32_t* quant_done = sync_q + 132;
@@ -5604,6 +5611,8 @@ ink2_mxfp8_mlp_fused_m8(const __grid_constant__ Ink2MoeMxfp8Args a) {
         return;
     }
 
+    // Host gate (`fused_m8_ok` in runner.rs): `n_rows <= 16` and `total_pairs <= 128` bound `tot_b`
+    // to 128 words, matching the `w13_done` window width.
     uint32_t* sync_q = (uint32_t*)(a.expert_offsets + a.n_experts + 256);
     uint32_t* w13_done = sync_q + 4;
 

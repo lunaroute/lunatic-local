@@ -1063,6 +1063,9 @@ LF_DEV int32_t ink2_cta_argmax(float best_v, int32_t best_i, float* s_val, int32
             }
         }
         winner = (wv > -INFINITY) ? wi : -1;
+        if (lane == 0) {
+            s_val[0] = wv;
+        }
     }
     __syncthreads();
     return winner;
@@ -3844,19 +3847,18 @@ LF_KERNEL(ink2_vocab_argmax_stage2, Ink2VocabRedArgs) {
             __syncthreads();
             const float max_logit = s_val[0];
             const int32_t d_tok = a.anchor_tok[row + 1];
-            if (d_tok >= 0 && d_tok < a.unpadded_vocab && d_tok != chosen) {
-                const int K = a.vocab_size; // repurposed to pass `hidden` (`2304`)
-                const bf16_t* x_row = ((const bf16_t*)a.logits) + (int64_t)row * K;
-                const uint8_t* w_row = ((const uint8_t*)a.draft_logits) + (int64_t)d_tok * K;
-                float part = 0.f;
-                for (int c = tid; c < K; c += 256) {
-                    part = fmaf(lf_bf(x_row[c]), lf_e4m3_to_f32(__ldg(w_row + c)), part);
-                }
-                float raw = ink2_block_sum(part, s_val) * __ldg(a.temp_ptr + d_tok);
-                float d_logit = (softcap > 0.f) ? (softcap * tanhf(raw / softcap)) : raw;
-                if (d_logit >= max_logit - margin) {
-                    chosen = d_tok;
-                }
+            const int32_t d_tok_safe = (d_tok >= 0 && d_tok < a.unpadded_vocab) ? d_tok : 0;
+            const int K = a.vocab_size; // repurposed to pass `hidden` (`2304`)
+            const bf16_t* x_row = ((const bf16_t*)a.logits) + (int64_t)row * K;
+            const uint8_t* w_row = ((const uint8_t*)a.draft_logits) + (int64_t)d_tok_safe * K;
+            float part = 0.f;
+            for (int c = tid; c < K; c += 256) {
+                part = fmaf(lf_bf(x_row[c]), lf_e4m3_to_f32(__ldg(w_row + c)), part);
+            }
+            float raw = ink2_block_sum(part, s_val) * __ldg(a.temp_ptr + d_tok_safe);
+            float d_logit = (softcap > 0.f) ? (softcap * tanhf(raw / softcap)) : raw;
+            if (tid == 0 && d_tok >= 0 && d_tok < a.unpadded_vocab && d_tok != chosen && d_logit >= max_logit - margin) {
+                chosen = d_tok;
             }
         }
     }

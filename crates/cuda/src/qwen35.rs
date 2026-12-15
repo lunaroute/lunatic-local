@@ -1909,6 +1909,11 @@ impl Qwen35Cuda {
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
 
         let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
+        // A replayed `graph_m1` head reads `d_xn` row 0 (captured pointers) and the eager/capture
+        // paths take `row0 = m - head_m = 0`, so keep the host row that `read_local_logits`
+        // re-quants in lockstep. A stale prefill row (`m_last - 1`) made every sampled
+        // `step_logits` after graph capture re-read the prompt's final-token logits.
+        self.last_head_row0.set(0);
         if let Some(g) = &self.graph_m1 {
             g.launch(&self.stream)?;
         } else if use_graph && self.m1_warmed {
