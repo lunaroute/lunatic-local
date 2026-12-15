@@ -993,6 +993,13 @@ pub fn prepare_prompt(
             (ids, None)
         } else {
             let prompt = crate::inkling_chat::render_inkling_string(&rich, tools, eff);
+            let n_sentinels = prompt.matches(crate::IMAGE_SENTINEL).count();
+            if n_sentinels != images.len() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("multimodal image count mismatch ({n_sentinels} placeholders vs {} images)", images.len()),
+                ));
+            }
             let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
             (est_ids, Some((prompt, images)))
         };
@@ -1930,10 +1937,27 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
                       "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     } else if job.is_inkling {
+        use crate::inkling_chat::{InklingPhase, InklingStep};
         let mut guard = CancelOnDrop::new(job.cancel.clone());
+        let mut ip = InklingPhase::new(&job.tok, job.inkling_thinking_open);
+        let mut c_dec = Utf8Decoder::new();
+        let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
+        let mut matched_stop = false;
         while let Some(t) = rx.recv().await {
             ids.push(t);
+            match ip.step(t) {
+                InklingStep::Done => break,
+                InklingStep::Content if !matcher.is_empty() => {
+                    if let Some(d) = c_dec.push_token(&job.tok, t) {
+                        if matches!(matcher.push(&d), StopStep::Matched { .. }) {
+                            matched_stop = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         guard.disarm();
         let mut parsed = crate::inkling_chat::parse_inkling_generated_ids(
@@ -1941,7 +1965,6 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             &ids,
             job.inkling_thinking_open,
         );
-        let mut matched_stop = false;
         if !stop_seqs.is_empty() {
             if let Some(c) = parsed.content.take() {
                 if let Some((pos, _)) = find_earliest_stop(&c, &stop_seqs) {
@@ -2203,6 +2226,15 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
                 .map(|(i, (n, a))| (i, n, Value::Object(a)))
                 .collect();
             (parsed.reasoning_content, parsed.content, calls)
+        } else if job.is_inkling {
+            let parsed = crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open);
+            let calls: Vec<(usize, String, Value)> = parsed
+                .tool_calls
+                .into_iter()
+                .enumerate()
+                .map(|(i, (n, a))| (i, n, Value::Object(a)))
+                .collect();
+            (parsed.reasoning_content, parsed.content, calls)
         } else {
             (None, Some(job.tok.decode(&ids).unwrap_or_default()), Vec::new())
         };
@@ -2311,8 +2343,8 @@ async fn sse_responses(
         &job.tok,
         job.is_qwen4,
         job.qwen4_thinking_open,
-        false,
-        false,
+        job.is_inkling,
+        job.inkling_thinking_open,
         job.max_new,
         Vec::new(),
         rx,
@@ -2524,16 +2556,29 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             sse_anthropic(j, rx, stop_seqs, &sx, &id2, &model2).await;
         });
         Ok(resp)
-    } else if job.is_qwen4 {
+    } else if job.is_qwen4 || job.is_inkling {
+        use crate::inkling_chat::{InklingPhase, InklingStep};
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut phase = Qwen4Phase::new(&job.tok, job.qwen4_thinking_open);
+        let mut phase = job.is_qwen4.then(|| Qwen4Phase::new(&job.tok, job.qwen4_thinking_open));
+        let mut ip = job.is_inkling.then(|| InklingPhase::new(&job.tok, job.inkling_thinking_open));
         let mut c_dec = Utf8Decoder::new();
         let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
         let mut matched_seq: Option<String> = None;
         while let Some(t) = rx.recv().await {
             ids.push(t);
-            if matches!(phase.step(t), Qwen4Action::Content) && !matcher.is_empty() {
+            let in_content = if let Some(ref mut p) = phase {
+                matches!(p.step(t), Qwen4Action::Content)
+            } else if let Some(ref mut ik) = ip {
+                match ik.step(t) {
+                    InklingStep::Done => break,
+                    InklingStep::Content => true,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if in_content && !matcher.is_empty() {
                 if let Some(d) = c_dec.push_token(&job.tok, t) {
                     if let StopStep::Matched { stop, .. } = matcher.push(&d) {
                         matched_seq = Some(stop);
@@ -2543,33 +2588,38 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             }
         }
         guard.disarm();
-        let mut parsed =
-            crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+        let (mut reasoning_content, mut content, tool_calls) = if job.is_qwen4 {
+            let p = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+            (p.reasoning_content, p.content, p.tool_calls)
+        } else {
+            let p = crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open);
+            (p.reasoning_content, p.content, p.tool_calls)
+        };
         if !stop_seqs.is_empty() {
-            if let Some(c) = parsed.content.take() {
+            if let Some(c) = content.take() {
                 if let Some((pos, stop)) = find_earliest_stop(&c, &stop_seqs) {
                     matched_seq = Some(stop.to_string());
-                    parsed.content = Some(c[..pos].to_string());
+                    content = Some(c[..pos].to_string());
                 } else {
-                    parsed.content = Some(c);
+                    content = Some(c);
                 }
             }
         }
         let mut blocks: Vec<Value> = Vec::new();
-        if let Some(rc) = parsed.reasoning_content {
+        if let Some(rc) = reasoning_content.take() {
             if !rc.is_empty() {
                 blocks.push(json!({"type": "thinking", "thinking": rc, "signature": ""}));
             }
         }
-        if let Some(txt) = parsed.content {
-            if !txt.is_empty() || (blocks.is_empty() && parsed.tool_calls.is_empty()) {
+        if let Some(txt) = content {
+            if !txt.is_empty() || (blocks.is_empty() && tool_calls.is_empty()) {
                 blocks.push(json!({"type": "text", "text": txt}));
             }
-        } else if blocks.is_empty() && parsed.tool_calls.is_empty() {
+        } else if blocks.is_empty() && tool_calls.is_empty() {
             blocks.push(json!({"type": "text", "text": ""}));
         }
-        let has_tools = !parsed.tool_calls.is_empty();
-        for (idx, (name, args)) in parsed.tool_calls.into_iter().enumerate() {
+        let has_tools = !tool_calls.is_empty();
+        for (idx, (name, args)) in tool_calls.into_iter().enumerate() {
             blocks.push(json!({
                 "type": "tool_use",
                 "id": format!("toolu_{}_{}", rand_id(), idx),
@@ -2646,17 +2696,17 @@ async fn sse_anthropic(
         return;
     }
 
-    if job.is_qwen4 {
+    if job.is_qwen4 || job.is_inkling {
         // Track current open Anthropic block: 0 = none, 1 = thinking, 2 = text
         let mut cur_kind: u8 = 0;
         let mut next_idx: usize = 0;
         let sx_emit = sx.clone();
         let (n, finish) = drive_openai_chat_stream_inner(
             &job.tok,
-            true,
+            job.is_qwen4,
             job.qwen4_thinking_open,
-            false,
-            false,
+            job.is_inkling,
+            job.inkling_thinking_open,
             job.max_new,
             stop_seqs.clone(),
             rx,
