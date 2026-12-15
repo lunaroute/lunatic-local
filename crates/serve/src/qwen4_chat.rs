@@ -109,10 +109,11 @@ fn parse_tool_arguments(v: Option<&Value>) -> Vec<(String, Value)> {
             if trimmed.is_empty() {
                 return Vec::new();
             }
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-                map.into_iter().collect()
-            } else {
-                vec![(String::new(), Value::String(s.clone()))]
+            // The template requires `arguments` to be a mapping; unparsable history arguments
+            // yield no parameters rather than a malformed `<parameter=>...` block.
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Object(map)) => map.into_iter().collect(),
+                _ => Vec::new(),
             }
         }
         Value::Object(map) => map.iter().map(|(k, val)| (k.clone(), val.clone())).collect(),
@@ -127,7 +128,7 @@ fn parse_tool_arguments(v: Option<&Value>) -> Vec<(String, Value)> {
             }
             out
         }
-        other => vec![(String::new(), other.clone())],
+        _ => Vec::new(),
     }
 }
 
@@ -165,9 +166,9 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
 
         let mut content = Vec::new();
         let mut tool_calls = Vec::new();
+        // Template contract: missing/null `tool_call_id` never falls back to `id`.
         let tool_call_id = m
             .get("tool_call_id")
-            .or_else(|| m.get("id"))
             .and_then(|v| v.as_str())
             .map(str::to_string);
 
@@ -359,7 +360,12 @@ fn reorder_tool_results(msgs: Vec<Qwen4Message>) -> Vec<Qwen4Message> {
                 .tool_call_id
                 .as_ref()
                 .and_then(|cid| id_index.iter().find(|(k, _)| k == cid).map(|(_, p)| *p));
-            if matched.is_none() {
+            // Template sorts text-only tool-result runs; media-bearing runs keep input order.
+            let has_media = msgs[i]
+                .content
+                .iter()
+                .any(|part| !matches!(part, Qwen4ContentPart::Text(_)));
+            if matched.is_none() || has_media {
                 unresolved = true;
             }
             run.push((matched, off, msgs[i].clone()));
@@ -375,10 +381,11 @@ fn reorder_tool_results(msgs: Vec<Qwen4Message>) -> Vec<Qwen4Message> {
     out
 }
 
-fn render_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart]) {
+fn render_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart], image_sentinel: bool) {
     for part in parts {
         match part {
             Qwen4ContentPart::Text(t) => dt(segs, t),
+            Qwen4ContentPart::Image if image_sentinel => dt(segs, crate::IMAGE_SENTINEL),
             Qwen4ContentPart::Image => sp(segs, &format!("{VISION_START}{IMAGE_PAD}{VISION_END}")),
             Qwen4ContentPart::Video => sp(segs, &format!("{VISION_START}{VIDEO_PAD}{VISION_END}")),
             Qwen4ContentPart::Audio => sp(segs, &format!("{AUDIO_START}{AUDIO_PAD}{AUDIO_END}")),
@@ -423,6 +430,26 @@ pub fn encode_qwen4_segments(
     reasoning_effort: Option<&str>,
     preserve_thinking: bool,
 ) -> (Vec<EncodeSegment>, &'static str) {
+    encode_qwen4_segments_impl(
+        messages,
+        tools,
+        add_generation_prompt,
+        enable_thinking,
+        reasoning_effort,
+        preserve_thinking,
+        false,
+    )
+}
+
+fn encode_qwen4_segments_impl(
+    messages: &[Qwen4Message],
+    tools: Option<&Value>,
+    add_generation_prompt: bool,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+    preserve_thinking: bool,
+    image_sentinel: bool,
+) -> (Vec<EncodeSegment>, &'static str) {
     let effort = normalize_qwen4_effort(enable_thinking, reasoning_effort);
     let mut msgs = messages.to_vec();
 
@@ -454,7 +481,7 @@ pub fn encode_qwen4_segments(
             "system" => {
                 sp(&mut segs, &format!("{IM_START}system\n"));
                 let mut content_segs = Vec::new();
-                render_content_parts(&mut content_segs, &m.content);
+                render_content_parts(&mut content_segs, &m.content, image_sentinel);
                 let has_text = content_segs.iter().any(|s| !s.text.is_empty());
                 segs.extend(content_segs);
                 if tools_target == Some(i) {
@@ -467,18 +494,18 @@ pub fn encode_qwen4_segments(
             }
             "user" => {
                 sp(&mut segs, &format!("{IM_START}user\n"));
-                render_content_parts(&mut segs, &m.content);
+                render_content_parts(&mut segs, &m.content, image_sentinel);
                 sp(&mut segs, &format!("{IM_END}\n"));
             }
             "tool" => {
                 sp(&mut segs, &format!("{IM_START}tool\n"));
-                render_content_parts(&mut segs, &m.content);
+                render_content_parts(&mut segs, &m.content, image_sentinel);
                 sp(&mut segs, &format!("\n{IM_END}\n"));
             }
             "assistant" => {
                 sp(&mut segs, &format!("{IM_START}assistant\n"));
                 let mut content_block = Vec::new();
-                render_content_parts(&mut content_block, &m.content);
+                render_content_parts(&mut content_block, &m.content, image_sentinel);
                 for seg in &mut content_block {
                     if seg.text.is_empty() {
                         continue;
@@ -536,7 +563,7 @@ pub fn encode_qwen4_segments(
             }
             _ => {
                 sp(&mut segs, &format!("{IM_START}user\n"));
-                render_content_parts(&mut segs, &m.content);
+                render_content_parts(&mut segs, &m.content, image_sentinel);
                 sp(&mut segs, &format!("{IM_END}\n"));
             }
         }
@@ -559,12 +586,53 @@ pub fn render_qwen4_tokens(
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
 ) -> Result<(Vec<u32>, &'static str)> {
-    let (segs, effort) = encode_qwen4_segments(messages, tools, true, enable_thinking, reasoning_effort, true);
+    render_qwen4_tokens_with_preserve(tok, messages, tools, enable_thinking, reasoning_effort, true)
+}
+
+pub fn render_qwen4_tokens_with_preserve(
+    tok: &Tokenizer,
+    messages: &[Qwen4Message],
+    tools: Option<&Value>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+    preserve_thinking: bool,
+) -> Result<(Vec<u32>, &'static str)> {
+    let (segs, effort) = encode_qwen4_segments(
+        messages,
+        tools,
+        true,
+        enable_thinking,
+        reasoning_effort,
+        preserve_thinking,
+    );
     let mut ids = Vec::new();
     for s in &segs {
         ids.extend(tok.tokenize_segment(&s.text, s.allow_special)?);
     }
     Ok((ids, effort))
+}
+
+/// Render the Qwen4 prompt as a string with one `IMAGE_SENTINEL` per image part so the
+/// multimodal pipeline (`split_prompt_with_images`) can attach `<|vision_start|>` / `<|vision_end|>`
+/// around the encoded image embeddings.
+pub fn render_qwen4_string_with_images(
+    messages: &[Qwen4Message],
+    tools: Option<&Value>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+    preserve_thinking: bool,
+) -> (String, &'static str) {
+    let (segs, effort) = encode_qwen4_segments_impl(
+        messages,
+        tools,
+        true,
+        enable_thinking,
+        reasoning_effort,
+        preserve_thinking,
+        true,
+    );
+    let s: String = segs.into_iter().map(|seg| seg.text).collect();
+    (s, effort)
 }
 
 pub fn render_qwen4_simple_string(
@@ -622,6 +690,9 @@ pub fn parse_tool_call_markup(raw: &str) -> Option<(String, Map<String, Value>)>
             .strip_suffix("\r\n")
             .or_else(|| val_start[..end_tag].strip_suffix('\n'))
             .unwrap_or(&val_start[..end_tag]);
+        // The template renders string arguments raw/unquoted and non-strings as JSON, so
+        // JSON-first decoding with a string fallback is the only inverse; a string value
+        // that looks like JSON (e.g. "42") is inherently ambiguous and decodes as JSON.
         let parsed_val = serde_json::from_str::<Value>(raw_val).unwrap_or_else(|_| Value::String(raw_val.to_string()));
         args.insert(key, parsed_val);
         cur = &val_start[end_tag + "</parameter>".len()..];
@@ -669,6 +740,14 @@ pub fn parse_qwen4_generated_ids(
             let close_idx = 1 + close_rel;
             reasoning_content = Some(tok.decode(&ids[1..close_idx]).unwrap_or_default());
             pos = close_idx + 1;
+        } else {
+            // Generation hit max_tokens inside a self-opened thinking block before `</think>`.
+            reasoning_content = Some(tok.decode(&ids[1..]).unwrap_or_default());
+            return ParsedAssistantResponse {
+                reasoning_content,
+                content: None,
+                tool_calls: Vec::new(),
+            };
         }
     } else if !ids.is_empty() && Some(ids[0]) == id_think_c {
         // Strip redundant leading `</think>` if an abliterated/fine-tuned model emits one after prefilled `<think></think>`.
@@ -749,4 +828,134 @@ mod tests {
         assert_eq!(parsed.1.get("path").unwrap(), "crates/cuda/src/lib.rs");
         assert_eq!(parsed.1.get("limit").unwrap(), &json!(100));
     }
+    #[test]
+    fn qwen4_tool_call_value_decoding_documents_json_first_rule() {
+        let parsed = parse_tool_call_markup(
+            "\n<function=f>\n<parameter=flag>\ntrue\n</parameter>\n<parameter=text>\nhello\n</parameter>\n</function>\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.1.get("flag"), Some(&json!(true)));
+        assert_eq!(parsed.1.get("text"), Some(&json!("hello")));
+    }
+
+    #[test]
+    fn qwen4_image_sentinel_and_preserve_thinking_options() {
+        let msgs_with_img = vec![
+            Qwen4Message {
+                role: "user".to_string(),
+                content: vec![
+                    Qwen4ContentPart::Text("look ".to_string()),
+                    Qwen4ContentPart::Image,
+                ],
+                ..Default::default()
+            },
+        ];
+        let tools = json!([{"type": "function", "function": {
+            "name": "read", "description": "Read a file", "parameters": {"type": "object"}
+        }}]);
+        let (s, eff) = render_qwen4_string_with_images(&msgs_with_img, Some(&tools), None, Some("high"), true);
+        assert_eq!(eff, "high");
+        assert!(s.contains("Reasoning effort is set to high."));
+        assert!(s.contains("# Tools"));
+        assert!(s.contains(crate::IMAGE_SENTINEL));
+        assert!(!s.contains("<|vision_start|>"));
+        assert!(s.ends_with("<|im_start|>assistant\n<think>"));
+
+        // Text rendering keeps the canonical vision placeholder.
+        let (segs, _) = encode_qwen4_segments(&msgs_with_img, None, true, None, Some("high"), true);
+        let txt: String = segs.iter().map(|x| x.text.as_str()).collect();
+        assert!(txt.contains("<|vision_start|><|image_pad|><|vision_end|>"));
+
+        let msgs = vec![
+            Qwen4Message {
+                role: "assistant".to_string(),
+                reasoning_content: Some("old-thought".to_string()),
+                content: vec![Qwen4ContentPart::Text("old-answer".to_string())],
+                ..Default::default()
+            },
+            Qwen4Message {
+                role: "user".to_string(),
+                content: vec![Qwen4ContentPart::Text("next".to_string())],
+                ..Default::default()
+            },
+        ];
+        let (segs_keep, _) = encode_qwen4_segments(&msgs, None, true, None, Some("high"), true);
+        let keep: String = segs_keep.iter().map(|x| x.text.as_str()).collect();
+        assert!(keep.contains("old-thought"));
+        let (segs_drop, _) = encode_qwen4_segments(&msgs, None, true, None, Some("high"), false);
+        let drop: String = segs_drop.iter().map(|x| x.text.as_str()).collect();
+        assert!(!drop.contains("old-thought"));
+        assert!(drop.contains("old-answer"));
+    }
+
+    #[test]
+    fn qwen4_malformed_tool_arguments_emit_no_empty_parameter() {
+        let msgs_val = json!([
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "not-json"}}
+            ]},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"README.md\"}"}}
+            ]}
+        ]);
+        let msgs = parse_rich_messages(None, &msgs_val);
+        assert!(msgs[0].tool_calls[0].arguments.is_empty());
+        assert_eq!(msgs[1].tool_calls[0].arguments[0].0, "path");
+        let (segs, _) = encode_qwen4_segments(&msgs, None, true, None, Some("high"), true);
+        let txt: String = segs.iter().map(|x| x.text.as_str()).collect();
+        assert!(!txt.contains("<parameter=>"));
+        assert!(txt.contains("<parameter=path>"));
+    }
+
+    #[test]
+    fn qwen4_tool_call_id_has_no_id_fallback() {
+        let msgs_val = json!([
+            {"role": "tool", "id": "call_1", "content": "result"}
+        ]);
+        let msgs = parse_rich_messages(None, &msgs_val);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].tool_call_id.is_none());
+    }
+
+    #[test]
+    fn qwen4_media_tool_results_keep_input_order() {
+        let assistant = Qwen4Message {
+            role: "assistant".to_string(),
+            tool_calls: vec![
+                Qwen4ToolCall { id: Some("a".to_string()), name: "f".to_string(), arguments: vec![] },
+                Qwen4ToolCall { id: Some("b".to_string()), name: "f".to_string(), arguments: vec![] },
+            ],
+            ..Default::default()
+        };
+        let tool_b_text = Qwen4Message {
+            role: "tool".to_string(),
+            content: vec![Qwen4ContentPart::Text("B".to_string())],
+            tool_call_id: Some("b".to_string()),
+            ..Default::default()
+        };
+        let tool_a_text = Qwen4Message {
+            role: "tool".to_string(),
+            content: vec![Qwen4ContentPart::Text("A".to_string())],
+            tool_call_id: Some("a".to_string()),
+            ..Default::default()
+        };
+        let sorted = reorder_tool_results(vec![
+            assistant.clone(),
+            tool_b_text.clone(),
+            tool_a_text.clone(),
+        ]);
+        assert_eq!(sorted[1].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(sorted[2].tool_call_id.as_deref(), Some("b"));
+
+        let tool_b_media = Qwen4Message {
+            role: "tool".to_string(),
+            content: vec![Qwen4ContentPart::Image],
+            tool_call_id: Some("b".to_string()),
+            ..Default::default()
+        };
+        let unsorted = reorder_tool_results(vec![assistant, tool_b_media, tool_a_text]);
+        assert_eq!(unsorted[1].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(unsorted[2].tool_call_id.as_deref(), Some("a"));
+    }
+
 }
