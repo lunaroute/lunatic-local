@@ -79,7 +79,10 @@ Place `mtp-Qwen3.8-Flash-Next-Q8_0.gguf` in the same directory (or parent direct
   - Swap-AB Tensor-Core `HMMA.16816` sparse prefill **`q4_qsa_prefill_sparse_tc_gqa12`** (`gqa_rep = 12`, `hd = 256`, `top_k = 2048`) + 384/512-thread double-buffered **`q4_qsa_decode_gqa{12,16}_part_v3`** decode kernels.
   - 512-expert / top-16 routers **`q4_router_top16_softmax`**, **`q4_router_top16_stage1`**, **`q4_router_top16_stage2`** (`36 µs` for 1024 tokens × 512 experts!).
   - `K % 64 == 0` (`inter = 640` / `320` under `TP=2`) tail support in full-rate `284 TOPS` `IMMA.16832` **`qsc_gemm_imma32_q8_128x128`** & **`qsc_moe_w2_q8_imma32`** with **direct `cp.async.cg` `Q8_0` weight staging**, **swapped L2-co-resident MoE launch grid `[n_tiles, grid_batches, 1]`**, and `O(log E)` prefix-sum binary search (`-33.8%` `moe_exps` at `m=1024`), plus specialized `Q8_0` MoE decode kernels **`qsc_moe_w13_q8_o1_16_lpt`**, **`qsc_moe_w2_q8_m1_8l`**, **`qsc_moe_w2_q8_o1_8l_lpt`**.
-  - **Long-Context (`64K`–`256K`) Acceleration:** Lifetime-aliased `Q4Scratch` backing pools (`_d_idx_exp_pool` + `_d_phase_pool` via `ScratchSlice`) unlock automatic **`chunk = 1024`** on tight 24 GiB `6×` RTX 3090 (`23.22 GiB/card` @ `256K`) and **`chunk = 2048`** on `7×` RTX 3090 (`20.62 GiB/card`); auto-enabled **32-CTA parallel FP16 QSA top-K** (`q4_qsa_idx_score_fast` + `q4_qsa_idx_topk_stage{1,2}` for `ctx >= 65536`, override `LUNATIC_QSA_PAR_TOPK=0/1`) cuts `250K` decode `qsa_idx_tk` by **`-78%`**; and **4×-MLP burst KV loader `q4_warp_load_4x_kv256_h8`** overlaps all 4 selected tokens' GDDR6X loads per tile inside `q4_qsa_prefill_sparse_tc_gqa12` (`-36.2%` `qsa_attn` at `250K`!).
+  - **Long-Context (`64K`–`256K`) & Decode Acceleration (see [`docs/superpowers/specs/2026-12-15-rtx3090-qwen38-flash-next-optimization-loop.md`](../../docs/superpowers/specs/2026-12-15-rtx3090-qwen38-flash-next-optimization-loop.md)):**
+    - Lifetime-aliased `Q4Scratch` backing pools (`_d_idx_exp_pool` + `_d_phase_pool` via `ScratchSlice`) unlock automatic **`chunk = 1024`** on `6×` RTX 3090 (`23.22 GiB/card` @ `256K`) and **`chunk = 2048`** on `7×` RTX 3090 (`20.62 GiB/card`).
+    - Full-rate **`142 TFLOPS` `HMMA.16816.F16.F16`** (`q4_mma_f16_acc16_m16n8k16`, `2×` GeForce `sm_86` rate vs halved-rate FP32-acc!) in BOTH **`q4_qsa_idx_score_fast_tc`** (`cp.async.cg` double-buffered `M <= 4` decode: `107.4 -> 26.6 µs/layer`, **`4.04×`** faster!) and **`q4_qsa_idx_score_tc_fp16`** (register-resident `qf[8][4]`, `100 KiB` SMEM carveout, full-128D `s_k[64][136]`, `1024` keys/CTA, coalesced 128B `st.global.cs.v4.u32`: `1,032 -> 632.6 µs/layer`, **`-38.7%`**!).
+    - Fused 2-pass SMEM-cached **`q4_qsa_idx_topk_fp16`** (`-40%`, `603 -> 324–365 µs/layer`), 4×-MLP burst KV loader **`q4_warp_load_4x_kv256_h8`** (`-36.2%` `qsa_attn`), 512-thread 4-stream-parallel 4-lane/row **`q4_hc_up_mix_q8_lr320`** (`-15%` HC decode), BF16 `d_xn` + vectorized **`q4_hc_gate_mix_q8_v4`** (`-11.8%` HC prefill), and zero-sync register-resident `inter == 320` `Q8_0` **`qsc_moe_w2_q8_o1_8l_lpt`** + 2-row parallel `L2::256B` `w13`.
   - Transparent Unsloth split-tensor merging (`hc_*_down` + `hc_*_inject`, `attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`), automatic `per_layer_token_embd.*` exclusion from `.qsc` sidecars (saves `50.7 GiB` disk!), and automatic external `mtp-*.gguf` discovery.
 
 ---
@@ -92,17 +95,17 @@ Measured live on AMD EPYC 7262 PCIe Gen4 + NVIDIA RTX 3090 (`sm_86`, 24 GB) with
 
 | Workload (`ctx = 262,144`, `kv = q8_0`, `HostPread` PLE) | **`6×` RTX 3090 (`PP=3 × TP=2`, `16/17/15+MTP`, `n_draft=3`)** | **`7×` RTX 3090 (`PP=7 × TP=1`, `7×6+6+MTP`, `n_draft=3`)** |
 |---|---:|---:|
-| **Cold Startup Load Time** *(6/7-thread parallel loader)* | **`64–74 s`** | **`61.9–73.8 s`** *(down from `219–370 s`!)* |
+| **Cold Startup Load Time** *(6/7-thread parallel loader)* | **`64–76 s`** | **`61.9–64.6 s`** *(down from `219–370 s`!)* |
 | **Peak VRAM / Card (`256K` ctx + MTP)** | **`23.22 GiB`** *(auto `chunk=1024`!)* | **`20.62 GiB`** *(`chunk=2048`!)* |
-| **Plain `M=1` Decode** (`perf_qwen4`, `24/24` parity) | **`118.51 tok/s`** *(8.44 ms/tok, **+46.2%**!)* | `81.05–85.56 tok/s` |
-| **Short MTP Decode** (`perf_qwen4`, `128/128` exact parity) | **`184.85 tok/s`** *(5.41 ms/tok, 2.70 tok/rnd!)* | `127.80 tok/s` |
-| **HTTP SSE `code-1024-greedy`** (`1024` gen tok) | **`228.61 tok/s`** *(66.8 ms TTFT!)* | `127.67 tok/s` |
-| **HTTP SSE `prose-1024-greedy`** (`1024` gen tok) | **`183.77 tok/s`** *(66.1 ms TTFT!)* | `116.59 tok/s` |
-| **HTTP SSE `prose-1024-sampled` (`temp=0.7`)** (`1024` gen tok) | **`180.00 tok/s`** *(66.5 ms TTFT!)* | `104.36 tok/s` |
-| **HTTP SSE `88K` Prompt -> `512` Gen** (`87,806` prompt) | **`184.82 tok/s`** *(**9,196 t/s** pf, 9.55 s TTFT!)* | `128.92 tok/s` *(11,924+ t/s pf)* |
-| **HTTP SSE `220K` Prompt -> `512` Gen** (`219,455` prompt) | **`176.79–187.02 tok/s`** *(**9,313 t/s** pf, 23.56 s TTFT!)* | `130.40 tok/s` *(12,415+ t/s pf)* |
-| **`250K` NIAH (`250,000` tok) Prefill & Recall** | **`9,300.2 t/s`** (**`26.88 s`**, **+48.0%**!, **`582139` PASS**) | **`15,313.1 t/s`** (**`16.33 s`**, **+24.2%**!, **`582139` PASS**) |
-| **`250K` NIAH Turn-2 Cached TTFT & Depth Decode** | **`67.1 ms` TTFT · `191.44–194.57 tok/s`** (`931285` PASS!) | **`84.9 ms` TTFT · `137.56–140.26 tok/s`** (`931285` PASS!) |
+| **Plain `M=1` Decode** (`perf_qwen4`, `24/24` parity) | **`117.92–118.51 tok/s`** *(8.44–8.48 ms/tok, **+46%**!)* | `81.05–85.56 tok/s` |
+| **Short MTP Decode** (`perf_qwen4`, `128/128` exact parity) | **`179.77–184.85 tok/s`** *(5.41–5.56 ms/tok!)* | `127.80 tok/s` |
+| **HTTP SSE `code-1024-greedy`** (`1024` gen tok) | **`226.45–228.61 tok/s`** *(74.5 ms TTFT!)* | `127.67 tok/s` |
+| **HTTP SSE `prose-1024-greedy`** (`1024` gen tok) | **`193.24 tok/s`** *(72.1 ms TTFT!)* | `116.59 tok/s` |
+| **HTTP SSE `prose-1024-sampled` (`temp=0.7`)** (`1024` gen tok) | **`179.85–180.00 tok/s`** *(66.8 ms TTFT!)* | `104.36 tok/s` |
+| **HTTP SSE `88K` Prompt -> `512` Gen** (`88,216` prompt) | **`196.50 tok/s`** *(**9,287 t/s** pf, 9.50 s TTFT!)* | `128.92 tok/s` *(11,924+ t/s pf)* |
+| **HTTP SSE `220K` Prompt -> `512` Gen** (`220,480` prompt) | **`196.10 tok/s`** *(**9,521 t/s** pf, 23.16 s TTFT!)* | `130.40 tok/s` *(12,415+ t/s pf)* |
+| **`250K` NIAH (`250,000` tok) Prefill & Recall** | **`9,534.5–9,617.4 t/s`** (**`25.99–26.22 s`**, **+53.0%**!, **`582139` PASS**) | **`15,526.2 t/s`** (**`16.10 s`**, **+26.0%**!, **`582139` PASS**) |
+| **`250K` NIAH Turn-2 Cached TTFT & Depth Decode** | **`63.6–66.9 ms` TTFT · `207.13 tok/s`** (`931285` PASS!) | **`84.9–86.1 ms` TTFT · `132.50–140.26 tok/s`** (`931285` PASS!) |
 
 ### B. Live Multi-GPU `PP × TP` Scaling on Real `Qwen4-35B-A3B-UD-IQ4_XS` (`125K` NIAH)
 

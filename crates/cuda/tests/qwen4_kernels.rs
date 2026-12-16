@@ -861,6 +861,90 @@ fn qwen4_qsa_idx_par_topk_matches_serial_at_long_ctx() -> Result<()> {
 }
 
 #[test]
+fn qwen4_qsa_idx_score_fast_tc_matches_scalar_fast() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+    if !kernels.sm.has_imma_s8() {
+        return Ok(());
+    }
+    let (ctx_cap, top_blk, idx_h, idx_hd) = (81_920usize, 512usize, 4usize, 128usize);
+    let max_pool = ctx_cap / 4;
+    let n_pool = 10_013usize; // odd non-multiple-of-32 tail stress!
+    let pos0 = n_pool * 4 - 1;
+    let mut pool_f16 = vec![0u16; max_pool * idx_hd];
+    for b in 0..max_pool {
+        for d in 0..idx_hd {
+            let v = (((b * 131 + d * 17) as f32) * 0.031).sin() * 0.6;
+            pool_f16[b * idx_hd + d] = half::f16::from_f32(v).to_bits();
+        }
+    }
+    let d_pool = DeviceBuffer::alloc(&ctx, pool_f16.len() * 2)?;
+    d_pool.write(0, bytemuck::cast_slice(&pool_f16))?;
+
+    for m in [1usize, 2, 3, 4] {
+        let mut q_f32 = vec![0.0f32; m * idx_h * idx_hd];
+        for i in 0..q_f32.len() {
+            q_f32[i] = ((i as f32) * 0.073 + m as f32).cos() * 0.8;
+        }
+        let d_q = DeviceBuffer::alloc(&ctx, q_f32.len() * 4)?;
+        d_q.write(0, bytemuck::cast_slice(&q_f32))?;
+        let d_frame = DeviceBuffer::alloc(&ctx, 16)?;
+        d_frame.write(0, bytemuck::cast_slice(&[pos0 as u32, 0u32, 0u32, 0u32]))?;
+        let d_sc_ref = DeviceBuffer::alloc(&ctx, (m + 1) * max_pool * 4)?;
+        let d_sc_tc = DeviceBuffer::alloc(&ctx, (m + 1) * max_pool * 4)?;
+        d_sc_ref.zero()?;
+        d_sc_tc.zero()?;
+
+        let mut qa_ref = Q4QsaArgs {
+            frame: d_frame.ptr(),
+            idx_q: d_q.ptr(),
+            idx_pool: d_pool.ptr(),
+            idx_scores: d_sc_ref.ptr(),
+            m: m as i32,
+            ctx: ctx_cap as i32,
+            idx_n_head: idx_h as i32,
+            idx_hd: idx_hd as i32,
+            top_blk: top_blk as i32,
+            ..Default::default()
+        };
+        let mut qa_tc = qa_ref;
+        qa_tc.idx_scores = d_sc_tc.ptr();
+        unsafe {
+            kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([256, 1, 1], [256, 1, 1], &stream), &mut qa_ref)?;
+            kernels.launch("q4_qsa_idx_score_fast_tc", &LaunchConfig::new([256, 1, 1], [128, 1, 1], &stream), &mut qa_tc)?;
+        }
+        stream.synchronize()?;
+
+        let mut s_ref = vec![0u16; m * max_pool];
+        let mut s_tc = vec![0u16; m * max_pool];
+        d_sc_ref.read(0, bytemuck::cast_slice_mut(&mut s_ref))?;
+        d_sc_tc.read(0, bytemuck::cast_slice_mut(&mut s_tc))?;
+        let mut max_err = 0.0f32;
+        for row in 0..m {
+            let np = (pos0 + row + 1) / 4;
+            for j in 0..np {
+                let r = half::f16::from_bits(s_ref[row * max_pool + j]).to_f32();
+                let t = half::f16::from_bits(s_tc[row * max_pool + j]).to_f32();
+                max_err = max_err.max((r - t).abs());
+            }
+        }
+        assert!(max_err < 1e-2, "m={m}: q4_qsa_idx_score_fast_tc max_err={max_err}");
+
+        // Verify histogram sum equals exact count of non-zero scores in s_tc!
+        let mut g_tc = vec![0u32; m * 392];
+        d_sc_tc.read(m * max_pool * 4, bytemuck::cast_slice_mut(&mut g_tc))?;
+        for row in 0..m {
+            let np = (pos0 + row + 1) / 4;
+            let nz_expect = s_tc[row * max_pool..row * max_pool + np].iter().filter(|&&h| h != 0).count() as u32;
+            let nz_hist: u32 = g_tc[row * 392..row * 392 + 256].iter().sum();
+            assert_eq!(nz_hist, nz_expect, "m={m} row={row}: histogram count mismatch");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn qwen4_batched_mtp_prefill_matches_serial_m1() -> Result<()> {
     let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
         return Ok(());

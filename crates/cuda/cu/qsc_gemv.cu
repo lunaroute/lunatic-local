@@ -3137,43 +3137,67 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
             const uint8_t* rc1 = exp_c + (int64_t)(is_up * a.inter + ch1) * rc_stride;
             const uint8_t* rp1 = exp_p + (int64_t)(is_up * a.inter + ch1) * rp_stride;
             float acc0 = 0.f, acc1 = 0.f;
-            for (int b32 = lane; b32 < ((n_b32 + 31) & ~31); b32 += 32) {
-                bool valid = (b32 < n_b32);
-                int4 xlo, xhi;
-                float2 ds0;
-                float sx = 0.f;
-                uint32_t w8[8];
-                float dl0, dl1, ml;
-
-                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc0, rp0, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
-                if (valid) {
-                    xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
-                    xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
-                    ds0 = __ldg(xds_tok + b32 * 2);
-                    if constexpr (HAS_MIN) sx = ds0.y + __ldg(xds_tok + b32 * 2 + 1).y;
-                    if constexpr (DUAL_SCALE) {
-                        int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                        int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
-                        acc0 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc0);
-                    } else {
-                        int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                        id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
-                        acc0 = fmaf(dl0 * ds0.x, (float)id, acc0);
-                        if constexpr (HAS_MIN) acc0 = fmaf(-ml, sx, acc0);
-                    }
+            if constexpr (FMT == QSC_FMT_Q8) {
+                const uint16_t* rp0_16 = (const uint16_t*)rp0;
+                const uint16_t* rp1_16 = (const uint16_t*)rp1;
+                for (int b32 = lane; b32 < n_b32; b32 += 32) {
+                    int4 xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
+                    int4 xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
+                    float dx = __ldg(xds_tok + b32 * 2).x;
+                    int64_t coff = (int64_t)b32 * 32;
+                    // Issue BOTH row 0 and row 1 L2::256B loads in parallel for 2x GDDR6X MLP!
+                    uint4 v0a = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc0 + coff + 0))  : __ldg((const uint4*)(rc0 + coff + 0));
+                    uint4 v0b = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc0 + coff + 16)) : __ldg((const uint4*)(rc0 + coff + 16));
+                    uint4 v1a = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc1 + coff + 0))  : __ldg((const uint4*)(rc1 + coff + 0));
+                    uint4 v1b = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc1 + coff + 16)) : __ldg((const uint4*)(rc1 + coff + 16));
+                    float dl0 = __half2float(__ushort_as_half(SWAP_GRID ? __ldcs(rp0_16 + b32) : __ldg(rp0_16 + b32))) * exp_sc;
+                    float dl1 = __half2float(__ushort_as_half(SWAP_GRID ? __ldcs(rp1_16 + b32) : __ldg(rp1_16 + b32))) * exp_sc;
+                    int id0 = __dp4a((int)v0a.x, xlo.x, __dp4a((int)v0a.y, xlo.y, __dp4a((int)v0a.z, xlo.z, __dp4a((int)v0a.w, xlo.w, 0))));
+                    id0     = __dp4a((int)v0b.x, xhi.x, __dp4a((int)v0b.y, xhi.y, __dp4a((int)v0b.z, xhi.z, __dp4a((int)v0b.w, xhi.w, id0))));
+                    acc0 = fmaf(dl0 * dx, (float)id0, acc0);
+                    int id1 = __dp4a((int)v1a.x, xlo.x, __dp4a((int)v1a.y, xlo.y, __dp4a((int)v1a.z, xlo.z, __dp4a((int)v1a.w, xlo.w, 0))));
+                    id1     = __dp4a((int)v1b.x, xhi.x, __dp4a((int)v1b.y, xhi.y, __dp4a((int)v1b.z, xhi.z, __dp4a((int)v1b.w, xhi.w, id1))));
+                    acc1 = fmaf(dl1 * dx, (float)id1, acc1);
                 }
+            } else {
+                for (int b32 = lane; b32 < ((n_b32 + 31) & ~31); b32 += 32) {
+                    bool valid = (b32 < n_b32);
+                    int4 xlo, xhi;
+                    float2 ds0;
+                    float sx = 0.f;
+                    uint32_t w8[8];
+                    float dl0, dl1, ml;
 
-                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc1, rp1, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
-                if (valid) {
-                    if constexpr (DUAL_SCALE) {
-                        int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                        int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
-                        acc1 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc1);
-                    } else {
-                        int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                        id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
-                        acc1 = fmaf(dl0 * ds0.x, (float)id, acc1);
-                        if constexpr (HAS_MIN) acc1 = fmaf(-ml, sx, acc1);
+                    qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc0, rp0, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                    if (valid) {
+                        xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
+                        xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
+                        ds0 = __ldg(xds_tok + b32 * 2);
+                        if constexpr (HAS_MIN) sx = ds0.y + __ldg(xds_tok + b32 * 2 + 1).y;
+                        if constexpr (DUAL_SCALE) {
+                            int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                            int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                            acc0 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc0);
+                        } else {
+                            int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                            id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
+                            acc0 = fmaf(dl0 * ds0.x, (float)id, acc0);
+                            if constexpr (HAS_MIN) acc0 = fmaf(-ml, sx, acc0);
+                        }
+                    }
+
+                    qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc1, rp1, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                    if (valid) {
+                        if constexpr (DUAL_SCALE) {
+                            int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                            int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                            acc1 = fmaf(ds0.x, fmaf(dl0, (float)id0, dl1 * (float)id1), acc1);
+                        } else {
+                            int id = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                            id     = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, id))));
+                            acc1 = fmaf(dl0 * ds0.x, (float)id, acc1);
+                            if constexpr (HAS_MIN) acc1 = fmaf(-ml, sx, acc1);
+                        }
                     }
                 }
             }
@@ -3379,6 +3403,51 @@ LF_DEV void qsc_moe_w2_8lane_o1_impl(const QscMoeArgs& a) {
         acc += __shfl_xor_sync(0xffffffffu, acc, 2);
         acc += __shfl_xor_sync(0xffffffffu, acc, 1);
         if (glane == 0) a.partials[(int64_t)pid * a.hidden + row] = rw * acc;
+    } else if (FMT == QSC_FMT_Q8 && n_b32 == 10) {
+        if (!row_ok) { lf_pdl_launch(); return; }
+        // Qwen3.8-Flash-Next TP=2 (`inter == 320`, `Q8_0`): zero-sync register-resident fast path!
+        // Loads all 320B of the row ONCE into registers (lanes 0..7 load b32=0..7, lanes 0..1 also preload b32=8..9
+        // in parallel) and reuses them across all routed pairs in `pos_lo..pos_hi` with zero `__syncthreads()`.
+        const uint16_t* rp16 = (const uint16_t*)rp;
+        uint4 v0a = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)glane * 32 + 0))  : __ldg((const uint4*)(rc + (int64_t)glane * 32 + 0));
+        uint4 v0b = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)glane * 32 + 16)) : __ldg((const uint4*)(rc + (int64_t)glane * 32 + 16));
+        float dl0 = __half2float(__ushort_as_half(SWAP_GRID ? __ldcs(rp16 + glane) : __ldg(rp16 + glane))) * exp_sc;
+        uint4 v1a = make_uint4(0u, 0u, 0u, 0u), v1b = make_uint4(0u, 0u, 0u, 0u);
+        float dl1 = 0.f;
+        if (glane < 2) {
+            int b_hi = 8 + glane;
+            v1a = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)b_hi * 32 + 0))  : __ldg((const uint4*)(rc + (int64_t)b_hi * 32 + 0));
+            v1b = SWAP_GRID ? qsc_ldcs_l2_256_u4((const uint4*)(rc + (int64_t)b_hi * 32 + 16)) : __ldg((const uint4*)(rc + (int64_t)b_hi * 32 + 16));
+            dl1 = __half2float(__ushort_as_half(SWAP_GRID ? __ldcs(rp16 + b_hi) : __ldg(rp16 + b_hi))) * exp_sc;
+        }
+        int s0 = glane * 2;
+        for (int pos = pos_lo; pos < pos_hi; ++pos) {
+            int pid = __ldg(a.dst2src + pos);
+            float rw = __ldg(a.weights + pid);
+            const int32_t* mp = mq4_all + (int64_t)pid * 80;
+            const float2* mds = a.mid_ds + (int64_t)pid * 20;
+            int4 xlo = __ldg((const int4*)(mp + s0 * 4));
+            int4 xhi = __ldg((const int4*)(mp + s0 * 4 + 4));
+            float d0 = __ldg(mds + s0).x;
+            float d1 = __ldg(mds + s0 + 1).x;
+            int id0 = __dp4a((int)v0a.x, xlo.x, __dp4a((int)v0a.y, xlo.y, __dp4a((int)v0a.z, xlo.z, __dp4a((int)v0a.w, xlo.w, 0))));
+            int id1 = __dp4a((int)v0b.x, xhi.x, __dp4a((int)v0b.y, xhi.y, __dp4a((int)v0b.z, xhi.z, __dp4a((int)v0b.w, xhi.w, 0))));
+            float acc = fmaf(dl0 * d0, (float)id0, (dl0 * d1) * (float)id1);
+            if (glane < 2) {
+                int s1 = (8 + glane) * 2;
+                int4 ylo = __ldg((const int4*)(mp + s1 * 4));
+                int4 yhi = __ldg((const int4*)(mp + s1 * 4 + 4));
+                float e0 = __ldg(mds + s1).x;
+                float e1 = __ldg(mds + s1 + 1).x;
+                int jd0 = __dp4a((int)v1a.x, ylo.x, __dp4a((int)v1a.y, ylo.y, __dp4a((int)v1a.z, ylo.z, __dp4a((int)v1a.w, ylo.w, 0))));
+                int jd1 = __dp4a((int)v1b.x, yhi.x, __dp4a((int)v1b.y, yhi.y, __dp4a((int)v1b.z, yhi.z, __dp4a((int)v1b.w, yhi.w, 0))));
+                acc = fmaf(dl1 * e0, (float)jd0, fmaf(dl1 * e1, (float)jd1, acc));
+            }
+            acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+            acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+            acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+            if (glane == 0) a.partials[(int64_t)pid * a.hidden + row] = rw * acc;
+        }
     } else if (n_b32 == 8) {
         if (!row_ok) { lf_pdl_launch(); return; }
         // TP=2 (`inter == 256`): unpack each lane's single 32-elem subblock ONCE into registers & reuse across all routed pairs!

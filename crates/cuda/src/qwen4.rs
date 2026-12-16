@@ -4082,6 +4082,23 @@ impl Qwen4Cuda {
         cfg
     }
 
+    #[inline]
+    fn hc_xn_bf16_prefill(&self, m: usize) -> bool {
+        let e = self.full_cfg.n_embd;
+        m >= 64
+            && (e & 127) == 0
+            && e > 0
+            && e <= 4096
+            && std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0")
+            && std::env::var("LUNATIC_HC_GATE_FP32").ok().as_deref() != Some("1")
+    }
+
+    #[inline]
+    fn linear_needs_bf16_x(w: &QscLinear) -> bool {
+        matches!(w.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16 | Canonical::Nvfp4)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn launch_hc_mix(
         &self,
         m: usize,
@@ -4091,11 +4108,15 @@ impl Qwen4Cuda {
         w_up: &QscLinear,
         has_inject: bool,
         skip_norm: bool,
+        need_cur_f32: bool,
+        need_cur_bf16: bool,
     ) -> Result<()> {
         let e = self.full_cfg.n_embd as i32;
         let hc = self.full_cfg.hc_mult as i32;
         let lr = self.full_cfg.hc_low_rank as i32;
         let inv_hc = 1.0f32 / hc as f32;
+        let cur_f32_ptr = if need_cur_f32 { self.scratch.d_cur_f32.ptr() } else { 0 };
+        let cur_bf16_ptr = if need_cur_bf16 { self.scratch.d_cur_bf16.ptr() } else { 0 };
 
         // E9-HC fast path: saturated 1-CTA/row `w_down` + fused `SiLU + w_up + gate_mix + Q8_1_16` for `Q8_0` (`m <= 8`),
         // and R3-B1 `Q5_K` twin for `blk.40` (`m <= 2`, eliminating 42 unfused launches/round!).
@@ -4107,7 +4128,7 @@ impl Qwen4Cuda {
         let is_q4k_hc = blk40_fast && w_down.canonical == Canonical::Q4K && w_up.canonical == Canonical::Q4K;
         let use_fused_hc = std::env::var("LUNATIC_FUSED_HC_Q8").ok().as_deref() != Some("0")
             && m <= 8
-            && (lr == 256 || (lr == 320 && is_q8_hc))
+            && (lr == 256 || (lr == 320 && hc == 4 && is_q8_hc))
             && (e & 31) == 0
             && (is_q8_hc || is_q5k_hc || is_q4k_hc)
             && w_down.params.is_some()
@@ -4115,6 +4136,7 @@ impl Qwen4Cuda {
             && w_down.cols == (hc * e) as usize
             && w_up.cols == lr as usize;
         let skip_xn_bf16_norm = use_fused_hc || w_down.canonical == Canonical::Q8;
+        let xn_bf16_pf = !use_fused_hc && self.hc_xn_bf16_prefill(m);
 
         if !skip_norm {
             let mut hn = Q4HcArgs {
@@ -4127,6 +4149,7 @@ impl Qwen4Cuda {
                 m: m as i32,
                 n_embd: e,
                 hc,
+                flags: if xn_bf16_pf { 2 } else { 0 },
                 eps: self.full_cfg.rms_eps,
                 ..Default::default()
             };
@@ -4178,8 +4201,8 @@ impl Qwen4Cuda {
                     res_hc: self.scratch.d_xn_f32.ptr(),
                     sub_in: self.scratch.d_lo_inj.ptr(),
                     norm_w: w_up.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
-                    out_f32: self.scratch.d_cur_f32.ptr(),
-                    out_bf16: self.scratch.d_cur_bf16.ptr(),
+                    out_f32: cur_f32_ptr,
+                    out_bf16: cur_bf16_ptr,
                     out_q8: self.scratch.d_cur_q8.ptr(),
                     out_ds: self.scratch.d_cur_ds.ptr(),
                     m: m as i32,
@@ -4227,8 +4250,8 @@ impl Qwen4Cuda {
                     res_hc: self.scratch.d_xn_f32.ptr(),
                     sub_in: self.scratch.d_lo_inj.ptr(),
                     norm_w: w_up.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
-                    out_f32: self.scratch.d_cur_f32.ptr(),
-                    out_bf16: self.scratch.d_cur_bf16.ptr(),
+                    out_f32: cur_f32_ptr,
+                    out_bf16: cur_bf16_ptr,
                     out_q8: self.scratch.d_cur_q8.ptr(),
                     out_ds: self.scratch.d_cur_ds.ptr(),
                     m: m as i32,
@@ -4269,8 +4292,8 @@ impl Qwen4Cuda {
                 res_hc: self.scratch.d_xn_f32.ptr(),
                 sub_in: self.scratch.d_lo_inj.ptr(),
                 norm_w: w_up.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
-                out_f32: self.scratch.d_cur_f32.ptr(),
-                out_bf16: self.scratch.d_cur_bf16.ptr(),
+                out_f32: cur_f32_ptr,
+                out_bf16: cur_bf16_ptr,
                 out_q8: self.scratch.d_cur_q8.ptr(),
                 out_ds: self.scratch.d_cur_ds.ptr(),
                 m: m as i32,
@@ -4281,8 +4304,8 @@ impl Qwen4Cuda {
                 inv_hc,
                 ..Default::default()
             };
-            let up_k = if lr == 320 {
-                if m == 1 {
+            let (up_k, up_tpb) = if lr == 320 {
+                let k = if m == 1 {
                     "q4_hc_up_mix_q8_lr320_m1"
                 } else if hc_fast && m == 2 {
                     "q4_hc_up_mix_q8_lr320_m2"
@@ -4292,20 +4315,24 @@ impl Qwen4Cuda {
                     "q4_hc_up_mix_q8_lr320_m4"
                 } else {
                     "q4_hc_up_mix_q8_lr320_m8"
-                }
-            } else if m == 1 {
-                "q4_hc_up_mix_q8_m1"
-            } else if hc_fast && m == 2 {
-                "q4_hc_up_mix_q8_m2"
-            } else if hc_fast && m == 3 {
-                "q4_hc_up_mix_q8_m3"
-            } else if m <= 4 {
-                "q4_hc_up_mix_q8_m4"
+                };
+                (k, 512u32)
             } else {
-                "q4_hc_up_mix_q8_m8"
+                let k = if m == 1 {
+                    "q4_hc_up_mix_q8_m1"
+                } else if hc_fast && m == 2 {
+                    "q4_hc_up_mix_q8_m2"
+                } else if hc_fast && m == 3 {
+                    "q4_hc_up_mix_q8_m3"
+                } else if m <= 4 {
+                    "q4_hc_up_mix_q8_m4"
+                } else {
+                    "q4_hc_up_mix_q8_m8"
+                };
+                (k, 256u32)
             };
             return unsafe {
-                self.kernels.launch(up_k, &LaunchConfig::new([(e as u32) / 32, 1, 1], [256, 1, 1], &self.stream), &mut hu)
+                self.kernels.launch(up_k, &LaunchConfig::new([(e as u32) / 32, 1, 1], [up_tpb, 1, 1], &self.stream), &mut hu)
             };
         }
 
@@ -4378,19 +4405,23 @@ impl Qwen4Cuda {
         let mut hgm = Q4HcArgs {
             res_hc: self.scratch.d_xn_f32.ptr(),
             sub_in: self.scratch.d_hc_gate.ptr(),
-            out_f32: self.scratch.d_cur_f32.ptr(),
-            out_bf16: self.scratch.d_cur_bf16.ptr(),
+            out_f32: cur_f32_ptr,
+            out_bf16: cur_bf16_ptr,
             out_q8: self.scratch.d_cur_q8.ptr(),
             out_ds: self.scratch.d_cur_ds.ptr(),
             m: m as i32,
             n_embd: e,
             hc,
-            flags: i32::from(hc_gate_bf16),
+            flags: i32::from(hc_gate_bf16) | (if xn_bf16_pf { 2 } else { 0 }),
             inv_hc,
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("q4_hc_gate_mix_q8", &self.lcfg([(e as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream, m), &mut hgm)
+            if (e & 127) == 0 && e > 0 && e <= 4096 && std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0") {
+                self.kernels.launch("q4_hc_gate_mix_q8_v4", &LaunchConfig::new([1, m as u32, 1], [(e / 4) as u32, 1, 1], &self.stream), &mut hgm)
+            } else {
+                self.kernels.launch("q4_hc_gate_mix_q8", &self.lcfg([(e as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream, m), &mut hgm)
+            }
         }
     }
 
@@ -4607,7 +4638,29 @@ impl Qwen4Cuda {
 
         // 2. HC Pre-Mix (Attn / GDN)
         let t_hc1 = mark(&mut prof)?;
-        self.launch_hc_mix(m, res_ptr, blk.hc_attn_norm.ptr(), &blk.w_hc_attn_down, &blk.w_hc_attn_up, !kv_only, skip_attn_norm)?;
+        let need_mixer_bf16 = match &blk.mixer {
+            DevMixer::Gdn { w_qkvz, w_ba, .. } => Self::linear_needs_bf16_x(w_qkvz) || Self::linear_needs_bf16_x(w_ba),
+            DevMixer::Qsa { w_q, w_kv, w_idx_q, w_idx_k, .. } => {
+                Self::linear_needs_bf16_x(w_q)
+                    || match w_kv {
+                        QscPair::Merged(w) => Self::linear_needs_bf16_x(w),
+                        QscPair::Split(wk, wv) => Self::linear_needs_bf16_x(wk) || Self::linear_needs_bf16_x(wv),
+                    }
+                    || Self::linear_needs_bf16_x(w_idx_q)
+                    || Self::linear_needs_bf16_x(w_idx_k)
+            }
+        };
+        self.launch_hc_mix(
+            m,
+            res_ptr,
+            blk.hc_attn_norm.ptr(),
+            &blk.w_hc_attn_down,
+            &blk.w_hc_attn_up,
+            !kv_only,
+            skip_attn_norm,
+            false,
+            need_mixer_bf16,
+        )?;
         end_mark(&mut prof, "hc_pre", t_hc1)?;
 
         // 3. Token Mixer (GDN or Sparse QSA)
@@ -4969,13 +5022,23 @@ impl Qwen4Cuda {
                     let t_is = mark(&mut prof)?;
                     unsafe {
                         if use_par_topk {
-                            let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
-                            let idx_grid = max_pool.div_ceil(8).min(idx_cap);
-                            self.kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                            if self.kernels.sm.has_imma_s8()
+                                && idx_hd == 128
+                                && idx_h <= 4
+                                && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0")
+                            {
+                                let cap_ctas = (self.kernels.sm_count as u32 * 4).max(128);
+                                let idx_grid = max_pool.div_ceil(32).min(cap_ctas);
+                                self.kernels.launch("q4_qsa_idx_score_fast_tc", &LaunchConfig::new([idx_grid, 1, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
+                            } else {
+                                let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
+                                let idx_grid = max_pool.div_ceil(8).min(idx_cap);
+                                self.kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                            }
                         } else if use_idx_tc_fp16 {
                             if n_pool_max_host > top_blk as usize {
                                 let gx = (m as u32).div_ceil(16);
-                                let gy = (n_pool_max_host as u32).div_ceil(256);
+                                let gy = (n_pool_max_host as u32).div_ceil(1024);
                                 self.kernels.launch("q4_qsa_idx_score_tc_fp16", &LaunchConfig::new([gx, gy, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
                             }
                         } else if use_idx_tc_det {
@@ -5122,7 +5185,7 @@ impl Qwen4Cuda {
             m: m as i32,
             n_embd: e as i32,
             hc: hc as i32,
-            flags: i32::from(tp_ep.is_some()),
+            flags: i32::from(tp_ep.is_some()) | (if self.hc_xn_bf16_prefill(m) { 2 } else { 0 }),
             eps,
             ..Default::default()
         };
@@ -5134,7 +5197,23 @@ impl Qwen4Cuda {
                 self.kernels.launch("q4_hc_combine_norm_q8", &self.lcfg([hc as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut cn)?;
             }
         }
-        self.launch_hc_mix(m, res_ptr, blk.hc_ffn_norm.ptr(), &blk.w_hc_ffn_down, &blk.w_hc_ffn_up, true, true)?;
+        let need_moe_bf16 = Self::linear_needs_bf16_x(&blk.w_router)
+            || match &blk.w_sh_gu {
+                QscPair::Merged(w) => Self::linear_needs_bf16_x(w),
+                QscPair::Split(wg, wu) => Self::linear_needs_bf16_x(wg) || Self::linear_needs_bf16_x(wu),
+            }
+            || matches!(blk.experts.w13_canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16 | Canonical::Nvfp4);
+        self.launch_hc_mix(
+            m,
+            res_ptr,
+            blk.hc_ffn_norm.ptr(),
+            &blk.w_hc_ffn_down,
+            &blk.w_hc_ffn_up,
+            true,
+            true,
+            true,
+            need_moe_bf16,
+        )?;
         end_mark(&mut prof, "hc_mid", t_hc2)?;
 
         // 5. MoE Router + Experts overlapped with Shared Expert (`stream_aux` parallel DAG inside CUDA Graph!)
@@ -5345,7 +5424,7 @@ impl Qwen4Cuda {
                     m: m as i32,
                     n_embd: e as i32,
                     hc: hc as i32,
-                    flags: 1, // BF16 sub_in
+                    flags: 1 | (if self.hc_xn_bf16_prefill(m) { 2 } else { 0 }), // BF16 sub_in (+ BF16 d_xn in prefill)
                     eps,
                     ..Default::default()
                 };
@@ -5751,6 +5830,8 @@ impl Qwen4Cuda {
             &head.w_out_hc_up,
             false,
             false,
+            false,
+            Self::linear_needs_bf16_x(&head.w_output),
         )?;
         head.w_output.launch_prequant(
             &self.kernels,
@@ -5815,6 +5896,8 @@ impl Qwen4Cuda {
             &head.w_out_hc_up,
             false,
             false,
+            false,
+            Self::linear_needs_bf16_x(&head.w_output),
         )?;
         head.w_output.launch_prequant(
             &self.kernels,
@@ -5878,6 +5961,8 @@ impl Qwen4Cuda {
             &head.w_out_hc_up,
             false,
             false,
+            false,
+            Self::linear_needs_bf16_x(&head.w_output),
         )?;
         if head.w_output.is_q6kp() && tail_rows <= 4 {
             if let Some(ep) = &self.tp_ep {
@@ -6105,6 +6190,8 @@ impl Qwen4Cuda {
                 &mtp.w_hc_head_up,
                 false,
                 false,
+                false,
+                true,
             )?;
             end_mark(&mut prof, "mtp_hc_head", t_hd)?;
             let t_mo = mark(&mut prof)?;
