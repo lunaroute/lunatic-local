@@ -863,6 +863,7 @@ struct Q35PrefixSlot {
 }
 
 pub struct Qwen35Cuda {
+    vision: crate::vision::VisionState,
     pub dev: Device,
     pub sm: Sm,
     pub ctx: Context,
@@ -1107,6 +1108,7 @@ impl Qwen35Cuda {
         let ev_comm_done = Event::new_disable_timing(&ctx)?;
 
         Ok(Self {
+            vision: Default::default(),
             dev,
             sm,
             ctx,
@@ -1201,6 +1203,7 @@ impl Qwen35Cuda {
     }
 
     pub fn save_prefix_ckpt(&mut self) -> Result<()> {
+        if self.vision.prompt.is_some() { return Ok(()); }
         let len = self.tok_hist.len();
         if len < 16 || self.prefix_slots.is_empty() {
             return Ok(());
@@ -1297,6 +1300,9 @@ impl Qwen35Cuda {
         let use_pdl = m <= 4;
         unsafe {
             self.kernels.launch("fl_embed_lookup", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut emb)?;
+        }
+        if let Some(prompt) = &self.vision.prompt {
+            prompt.inject(&self.kernels, &self.stream, self.tok_hist.len(), m, 1, self.scratch.d_h.ptr(), false)?;
         }
         let mut norm0 = FlintElemArgs {
             h: self.scratch.d_h.ptr(),
@@ -1473,6 +1479,7 @@ impl Qwen35Cuda {
                     w_v.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), m, 1, 0.0, 0)?;
 
                     let mut qa = Q4QsaArgs {
+                        mrope: self.vision.prompt.as_ref().map_or(0, |p| p.positions.ptr()),
                         q_gate: self.scratch.d_q_gate.ptr(),
                         k_in: self.scratch.d_k.ptr(),
                         v_in: self.scratch.d_v.ptr(),
@@ -1904,6 +1911,7 @@ impl Qwen35Cuda {
         mtp.w_k.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), 1, 1, 0.0, 0)?;
         mtp.w_v.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), 1, 1, 0.0, 0)?;
         let mut qa = Q4QsaArgs {
+            mrope: 0,
             q_gate: self.scratch.d_q_gate.ptr(),
             k_in: self.scratch.d_k.ptr(),
             v_in: self.scratch.d_v.ptr(),
@@ -2130,7 +2138,9 @@ impl Qwen35Cuda {
 
         let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
         let slot = usize::from(head == Head::LastLogits);
-        if let Some(g) = &self.graph_m1[slot] {
+        if self.vision.prompt.is_some() {
+            self.launch_trunk_body(1, head, false)?;
+        } else if let Some(g) = &self.graph_m1[slot] {
             g.launch(&self.stream)?;
         } else if use_graph && self.m1_warmed[slot] {
             self.graph_m1[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(1, head, self.has_mtp))?;
@@ -2372,5 +2382,26 @@ impl Qwen35Cuda {
         }
         let _ = self.save_generation_prefix();
         Ok(stats)
+    }
+}
+
+impl crate::vision::VisionRunner for Qwen35Cuda {
+    fn resources(&self) -> (&crate::vision::VisionState, &Kernels, &Stream) {
+        (&self.vision, &self.kernels, &self.stream)
+    }
+    fn vision_mut(&mut self) -> &mut crate::vision::VisionState { &mut self.vision }
+    fn dimensions(&self) -> (usize, u32, usize) {
+        // No PLE branch. The temporary embedding of ID zero is replaced before normalization.
+        (self.full_cfg.n_embd as usize, 0, self.ctx_cap)
+    }
+    fn clear_sequence(&mut self) -> Result<()> { self.reset() }
+    fn score(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.prefill(ids, false)?;
+        self.read_local_logits()
+    }
+    fn stream_visual(&mut self, ids: &[u32], max_new: usize, sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool) -> Result<()> {
+        self.generate_stream(ids, max_new, sample, sink)?;
+        Ok(())
     }
 }

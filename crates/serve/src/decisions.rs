@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 use tokenizer::Tokenizer;
 
-const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_IMG_DIM: u32 = 280;
 const MAX_IMG_DIM: u32 = 1568;
 const MIN_IMG_PIXELS: u64 = 78_400;
@@ -1288,9 +1288,7 @@ pub fn decode_chat_image_data_url(url: &str) -> Result<Vec<u8>, DecisionErr> {
 pub fn decode_chat_image_raw_base64(b64: &str) -> Result<Vec<u8>, DecisionErr> {
     let raw = decode_base64(b64)
         .map_err(|m| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("invalid base64 image: {m}")))?;
-    let _ = probe_image(&raw)
-        .map_err(|m| DecisionErr::openai(StatusCode::UNPROCESSABLE_ENTITY, m))?;
-    Ok(raw)
+    validate_image_bytes(raw, None, false).map(|a| a.bytes)
 }
 
 /// Score each candidate label group from `logits` by `logsumexp` over unique single-token encodings.

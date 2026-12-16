@@ -301,7 +301,7 @@ fn content_value_to_text(v: Option<&Value>) -> String {
                             out.push_str(t);
                         }
                     }
-                    "image" | "image_url" | "input_image" => out.push_str(crate::IMAGE_SENTINEL),
+                    "image" | "image_url" | "input_image" | "video" | "video_url" | "input_video" => out.push_str(crate::IMAGE_SENTINEL),
                     _ => {}
                 }
             }
@@ -387,7 +387,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                                 text.push_str(t);
                             }
                         }
-                        "image" | "image_url" | "input_image" => text.push_str(crate::IMAGE_SENTINEL),
+                        "image" | "image_url" | "input_image" | "video" | "video_url" | "input_video" => text.push_str(crate::IMAGE_SENTINEL),
                         "thinking" => {
                             if let Some(t) = b.get("thinking").and_then(|t| t.as_str()) {
                                 anth_thinking.push_str(t);

@@ -548,3 +548,16 @@ LF_DEV void lf_block_copy(void* smem, const void* g, uint32_t bytes, uint64_t* b
     __syncthreads();
 #endif
 }
+
+// Interleaved Qwen4 text/time, y, x pairs (11,11,10). KV addresses remain physical.
+LF_DEV unsigned lf_q4_position(const uint4* positions, unsigned pos, int pair) {
+    if (!positions) return pos;
+    uint4 p=positions[pos];
+    return pair%3==1 && pair<33 ? p.y : pair%3==2 && pair<30 ? p.z : p.x;
+}
+// Scalar pooled-key position follows the Vulkan indexer at the end of each pool.
+LF_DEV unsigned lf_q4_pool_position(const uint4* positions, unsigned first, unsigned width) {
+    if (!positions) return first;
+    unsigned last=positions[first+width-1].x;
+    return last>=width-1 ? last-(width-1) : first;
+}

@@ -297,7 +297,7 @@ fn main() -> Result<()> {
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
                 "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/completions, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)",
-                if has_vision { ", vision=mmproj" } else { "" },
+                if has_vision { ", vision=enabled" } else { "" },
             );
             tokio_main(bind_addr, default_effort, engine)?;
         }

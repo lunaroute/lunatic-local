@@ -564,6 +564,7 @@ pub struct Qwen4CudaConfig {
     pub ple_head_dim: u32,
     pub ple_conv_kernel: u32,
     pub ple_eos_token_id: u32,
+    pub ple_image_token_id: u32,
     pub ple_layer_multipliers: Vec<u64>,
     pub ple_head_offsets: Vec<u32>,
     pub ple_head_vocab_sizes: Vec<u32>,
@@ -693,6 +694,7 @@ impl Qwen4CudaConfig {
             ple_n_heads,
             ple_head_dim,
             ple_conv_kernel,
+            ple_image_token_id: m.get_u32("qwen4exp.ple.image_token_id").filter(|&v| v > 0 && v < vocab_size).unwrap_or(ple_eos_token_id),
             ple_eos_token_id,
             ple_layer_multipliers,
             ple_head_offsets,
@@ -2744,6 +2746,7 @@ struct Q4PrefixSlot {
 }
 
 pub struct Qwen4Cuda {
+    vision: crate::vision::VisionState,
     pub dev: Device,
     pub sm: Sm,
     pub ctx: Context,
@@ -3790,6 +3793,7 @@ impl Qwen4Cuda {
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
             mtp_kv_len: 0,
+            vision: Default::default(),
             graph_m1: None,
             graph_m1_sample: [None, None],
             graph_batch: None,
@@ -3931,6 +3935,7 @@ impl Qwen4Cuda {
     }
 
     pub fn save_prefix_ckpt(&mut self, with_mtp: bool) -> Result<()> {
+        if self.vision.prompt.is_some() { return Ok(()); }
         let len = self.tok_hist.len();
         if len < 16 || self.prefix_slots.is_empty() {
             return Ok(());
@@ -4939,6 +4944,7 @@ impl Qwen4Cuda {
                     | if kv_only { 0x20000 } else { 0 };
 
                 let mut qa_prep = Q4QsaArgs {
+                    mrope: self.vision.prompt.as_ref().map_or(0, |p| p.positions.ptr()),
                     q_gate: self.scratch.d_q_gate.ptr(),
                     k_in: self.scratch.d_k_in.ptr(),
                     v_in: if kv_merged { 0 } else { self.scratch.d_v_in.ptr() },
@@ -5602,6 +5608,10 @@ impl Qwen4Cuda {
             };
             unsafe {
                 self.kernels.launch("q4_embed_broadcast_hc", &self.lcfg([m as u32, 1, 1], [256, 1, 1], &self.stream, m), &mut emb)?;
+            }
+            if let Some(prompt) = self.vision.prompt.as_ref() {
+                prompt.inject(&self.kernels, &self.stream, self.tok_hist.len(), m,
+                    self.full_cfg.hc_mult as usize, self.scratch.d_res_hc.ptr(), false)?;
             }
         } else if let Some(ref pp_in) = self.pp.pp_in {
             pp_in.launch_pull_f32(
@@ -6346,7 +6356,7 @@ impl Qwen4Cuda {
             Ok(())
         };
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = self.vision.prompt.is_none() && !env_flag("QWEN4_NO_GRAPH");
         if use_graph {
             if let Some((gk, exec)) = self.graph_mtp_draft_k.as_ref() {
                 if *gk == k_draft {
@@ -6540,7 +6550,7 @@ impl Qwen4Cuda {
         let prof_mtp = env_flag("LUNATIC_MTP_PROFILE") && self.tp_ep.as_ref().map_or(true, |e| e.rank == 0);
         let prof_pos = std::env::var("LUNATIC_STAGE_PROFILE_POS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(60);
         let prof_sub = prof_mtp && kv_pos0 >= prof_pos && kv_pos0 <= prof_pos + 2 && k_draft > 0;
-        let use_graph = !env_flag("QWEN4_NO_GRAPH") && !prof_sub;
+        let use_graph = self.vision.prompt.is_none() && !env_flag("QWEN4_NO_GRAPH") && !prof_sub;
         let ev_m0 = if prof_mtp { let ev = Event::new_timed(&self.ctx)?; ev.record(&self.stream)?; Some(ev) } else { None };
         if prof_sub {
             let mut prof: Vec<(&'static str, Event, Event)> = Vec::with_capacity(64);
@@ -6747,7 +6757,7 @@ impl Qwen4Cuda {
         self.ctx.bind()?;
         self.stage_trunk_inputs(&[tok], pos, false)?;
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = self.vision.prompt.is_none() && !env_flag("QWEN4_NO_GRAPH");
         let prof_pos: usize = std::env::var("LUNATIC_STAGE_PROFILE_POS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -6943,7 +6953,7 @@ impl Qwen4Cuda {
         self.stage_trunk_inputs(tokens, pos0, true)?;
         self.write_sample_verify_cfg(cfg, rng_seed, &tokens[1..m])?;
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = self.vision.prompt.is_none() && !env_flag("QWEN4_NO_GRAPH");
         if use_graph {
             if m == self.batch_m {
                 if let Some(exec) = self.graph_batch_sample.as_ref() {
@@ -7300,7 +7310,7 @@ impl Qwen4Cuda {
         }
         let slot = usize::from(device_sample.is_some());
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = self.vision.prompt.is_none() && !env_flag("QWEN4_NO_GRAPH");
         if use_graph {
             if let Some(exec) = self.graph_m1_sample[slot].as_ref() {
                 exec.launch(&self.stream)?;
@@ -7420,7 +7430,7 @@ impl Qwen4Cuda {
         self.ctx.bind()?;
         self.stage_trunk_inputs(tokens, pos0, true)?;
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = self.vision.prompt.is_none() && !env_flag("QWEN4_NO_GRAPH");
         let prof_pos: usize = std::env::var("LUNATIC_STAGE_PROFILE_POS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -7533,7 +7543,7 @@ impl Qwen4Cuda {
         self.ev_mtp_dma.record(&self.stream)?;
         self.mtp_dma_pending = true;
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = self.vision.prompt.is_none() && !env_flag("QWEN4_NO_GRAPH");
         if kv_only {
             if use_graph {
                 if let Some(exec) = self.graph_mtp_kv.as_ref() {
@@ -8274,5 +8284,25 @@ impl Qwen4Cuda {
             }
         }
         Ok(out)
+    }
+}
+
+impl crate::vision::VisionRunner for Qwen4Cuda {
+    fn resources(&self) -> (&crate::vision::VisionState, &Kernels, &Stream) {
+        (&self.vision, &self.kernels, &self.stream)
+    }
+    fn vision_mut(&mut self) -> &mut crate::vision::VisionState { &mut self.vision }
+    fn dimensions(&self) -> (usize, u32, usize) {
+        (self.full_cfg.n_embd as usize, self.full_cfg.ple_image_token_id, self.ctx_cap)
+    }
+    fn clear_sequence(&mut self) -> Result<()> { self.reset() }
+    fn score(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.prefill(ids, false)?;
+        self.read_local_logits()
+    }
+    fn stream_visual(&mut self, ids: &[u32], max_new: usize, sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool) -> Result<()> {
+        self.generate_stream(ids, max_new, sample, sink)?;
+        Ok(())
     }
 }

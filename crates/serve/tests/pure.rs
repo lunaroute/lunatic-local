@@ -1208,6 +1208,39 @@ fn qwen4_unclosed_self_opened_think_is_reasoning_only() {
 }
 
 #[test]
+fn rich_prompts_keep_image_and_video_in_message_order() {
+    use serve::http::prepare_prompt;
+    use serve::{GenReq, ModelDialect, IMAGE_SENTINEL};
+
+    let tok = make_test_tokenizer(true);
+    let req = GenReq {
+        messages: vec![("user".into(), format!("still{IMAGE_SENTINEL}clip{IMAGE_SENTINEL}end"))],
+        system: None,
+        max_new: 16,
+        sample: None,
+        stream: false,
+        reasoning_effort: None,
+    };
+    for kind in ["video_url", "input_video", "video"] {
+        let raw = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "still"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "clip"},
+            {"type": kind, "video_url": "data:video/mp4;base64,AAAA"},
+            {"type": "text", "text": "end"}
+        ]}]});
+        for (dialect, qwen4) in [(ModelDialect::Qwen, true), (ModelDialect::Inkling, false)] {
+            // The parser has already extracted the media bytes when prepare_prompt runs.
+            let media = vec![vec![1], vec![2]];
+            let p = prepare_prompt(&tok, dialect, qwen4, &[], None, &req, media.clone(), Some(&raw)).unwrap();
+            let (prompt, ordered) = p.mm.unwrap();
+            assert_eq!(ordered, media);
+            assert!(prompt.contains(&req.messages[0].1), "{kind}: {prompt}");
+        }
+    }
+}
+
+#[test]
 fn qwen4_vision_prepare_prompt_uses_rich_protocol() {
     use serve::http::prepare_prompt;
     use serve::{GenReq, ModelDialect};

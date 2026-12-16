@@ -1334,6 +1334,7 @@ const _: () = assert!(std::mem::size_of::<Q4GdnArgs>() == 152);
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Q4QsaArgs {
+    pub mrope: DPtr, // uint4 per physical position, null on text
     pub q_gate: DPtr,
     pub k_in: DPtr,
     pub v_in: DPtr,
@@ -1369,7 +1370,7 @@ pub struct Q4QsaArgs {
     pub rope_base: f32,
     pub kq_scale: f32,
 }
-const _: () = assert!(std::mem::size_of::<Q4QsaArgs>() == 216);
+const _: () = assert!(std::mem::size_of::<Q4QsaArgs>() == 224);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1608,6 +1609,7 @@ const _: () = assert!(std::mem::size_of::<Q4GdnCommitAllArgs>() == 96);
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Q4QsaPrepArgs {
+    pub mrope: DPtr, // uint4 per physical position, null on text
     pub qkv_idx: DPtr,      // const bf16* [M, qsa_pack_cols]
     pub q_norm: DPtr,       // const f32* [hd]
     pub k_norm: DPtr,       // const f32* [hd]
@@ -1639,7 +1641,7 @@ pub struct Q4QsaPrepArgs {
     pub rope_theta: f32,
     pub eps: f32,
 }
-const _: () = assert!(std::mem::size_of::<Q4QsaPrepArgs>() == 184);
+const _: () = assert!(std::mem::size_of::<Q4QsaPrepArgs>() == 192);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

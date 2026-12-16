@@ -1004,6 +1004,7 @@ impl InklingDraft {
 }
 
 pub struct InklingCuda {
+    vision: crate::vision::VisionState,
     match_decode_gqa: bool,
     pub(crate) ctx: Context,
     pub(crate) dev: Device,
@@ -1627,6 +1628,7 @@ impl InklingCuda {
             host_buf: pf_host_buf,
         };
         let mut runner = Self {
+            vision: Default::default(),
             match_decode_gqa: sm == Sm::Sm121a
                 || crate::runtime::rtx_workstation(sm, &dev.name().unwrap_or_default(), n_slots, tp_ep.is_some()),
             ctx,
@@ -2514,7 +2516,7 @@ impl InklingCuda {
         let mut cursor = 0usize;
         let was_at_zero = self.slot.pos == 0;
         if was_at_zero {
-            let can_hit = self.prefix_cache.enabled
+            let can_hit = self.vision.prompt.is_none() && self.prefix_cache.enabled
                 && self.prefix_cache.valid
                 && (!cap_taps || self.prefix_cache.has_mtp)
                 && !self.prefix_cache.tokens.is_empty()
@@ -2550,7 +2552,7 @@ impl InklingCuda {
         }
 
         let cached_tokens = cursor;
-        let save_boundary = if was_at_zero && ids.len() > self.chunk {
+        let save_boundary = if self.vision.prompt.is_none() && was_at_zero && ids.len() > self.chunk {
             ((ids.len() - 1) / self.chunk) * self.chunk
         } else {
             0
@@ -2577,6 +2579,10 @@ impl InklingCuda {
             };
             self.launch("ink2_embed_lookup", [step as u32, 1, 1], [256, 1, 1], &mut emb)?;
             let start_pos = self.slot.pos;
+            if let Some(prompt) = &self.vision.prompt {
+                // The image adapter already produced normalized language inputs.
+                prompt.inject(&self.kernels, &self.stream, start_pos, step, 1, self.scratch.d_partial.ptr(), true)?;
+            }
             let greedy_tail_out = if is_last && self.cfg.text.vocab_size > 16384 {
                 Some(self.scratch.d_argmax_ids.ptr())
             } else {
@@ -3205,7 +3211,7 @@ impl InklingCuda {
             bail!("prompt pos {} + len {} exceeds ctx {}", self.slot.pos, ids.len(), self.slot.ctx_cap);
         }
         let greedy = sample.is_none_or(|(sc, _)| sc.temp <= 0.0);
-        let sampled_block = !greedy && self.tp_ep.is_none()
+        let sampled_block = self.vision.prompt.is_none() && !greedy && self.tp_ep.is_none()
             && self.slot.mtp_len == self.slot.pos
             && self.cfg.mtp.as_ref().is_none_or(|m| m.block_size == 8)
             && match &self.mtp {
@@ -3218,7 +3224,7 @@ impl InklingCuda {
                 }
                 _ => false,
             };
-        let use_spec = greedy && self.mtp.is_some() && self.slot.mtp_len == self.slot.pos;
+        let use_spec = self.vision.prompt.is_none() && greedy && self.mtp.is_some() && self.slot.mtp_len == self.slot.pos;
         let mut rng = sample.map_or(1u64, |(_, seed)| seed.max(1));
 
         let t_pre = std::time::Instant::now();
@@ -6214,4 +6220,26 @@ fn gqa3_verification_matches_single_step_taps() -> Result<()> {
         }
     }
     Ok(())
+}
+
+impl crate::vision::VisionRunner for InklingCuda {
+    fn resources(&self) -> (&crate::vision::VisionState, &Kernels, &Stream) {
+        (&self.vision, &self.kernels, &self.stream)
+    }
+    fn vision_mut(&mut self) -> &mut crate::vision::VisionState { &mut self.vision }
+    fn dimensions(&self) -> (usize, u32, usize) {
+        (self.cfg.text.hidden_size, self.cfg.image_token_id, self.slot.ctx_cap)
+    }
+    fn clear_sequence(&mut self) -> Result<()> {
+        self.prefix_cache.valid = false;
+        self.reset()
+    }
+    fn score(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.eval_logits(ids).map(|(scores, _)| scores)
+    }
+    fn stream_visual(&mut self, ids: &[u32], max_new: usize, sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool) -> Result<()> {
+        self.generate_stream(ids, max_new, sample, sink)?;
+        Ok(())
+    }
 }

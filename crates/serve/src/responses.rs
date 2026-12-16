@@ -171,6 +171,7 @@ fn convert_content(c: Option<&Value>) -> Value {
                         "input_text" | "output_text" | "text" | "summary_text" | "reasoning_text" => {
                             Some(json!({"type": "text", "text": p.get("text").and_then(|t| t.as_str()).unwrap_or("")}))
                         }
+                        "input_video" | "video_url" => Some(p.clone()),
                         "input_image" => {
                             let url = match p.get("image_url") {
                                 Some(Value::String(s)) => s.clone(),

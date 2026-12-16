@@ -144,6 +144,7 @@ struct Q4GdnCommitAllArgs {
 static_assert(sizeof(Q4GdnCommitAllArgs) == 96, "Q4GdnCommitAllArgs size");
 
 struct Q4QsaPrepArgs {
+    const uint4* mrope;
     const bf16_t* qkv_idx;
     const float* q_norm;
     const float* k_norm;
@@ -175,7 +176,7 @@ struct Q4QsaPrepArgs {
     float rope_theta;
     float eps;
 };
-static_assert(sizeof(Q4QsaPrepArgs) == 184, "Q4QsaPrepArgs size");
+static_assert(sizeof(Q4QsaPrepArgs) == 192, "Q4QsaPrepArgs size");
 
 struct Q4QsaAttendArgs {
     const bf16_t* q_in;

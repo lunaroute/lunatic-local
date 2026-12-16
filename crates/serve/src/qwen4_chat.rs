@@ -223,7 +223,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                             });
                         }
                         "image" | "image_url" | "input_image" => content.push(Qwen4ContentPart::Image),
-                        "video" | "video_url" => content.push(Qwen4ContentPart::Video),
+                        "video" | "video_url" | "input_video" => content.push(Qwen4ContentPart::Video),
                         "audio" | "audio_url" => content.push(Qwen4ContentPart::Audio),
                         _ => {}
                     }
@@ -385,7 +385,9 @@ fn render_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart
     for part in parts {
         match part {
             Qwen4ContentPart::Text(t) => dt(segs, t),
-            Qwen4ContentPart::Image if image_sentinel => dt(segs, crate::IMAGE_SENTINEL),
+            Qwen4ContentPart::Image | Qwen4ContentPart::Video if image_sentinel => {
+                dt(segs, crate::IMAGE_SENTINEL)
+            }
             Qwen4ContentPart::Image => sp(segs, &format!("{VISION_START}{IMAGE_PAD}{VISION_END}")),
             Qwen4ContentPart::Video => sp(segs, &format!("{VISION_START}{VIDEO_PAD}{VISION_END}")),
             Qwen4ContentPart::Audio => sp(segs, &format!("{AUDIO_START}{AUDIO_PAD}{AUDIO_END}")),
@@ -612,9 +614,8 @@ pub fn render_qwen4_tokens_with_preserve(
     Ok((ids, effort))
 }
 
-/// Render the Qwen4 prompt as a string with one `IMAGE_SENTINEL` per image part so the
-/// multimodal pipeline (`split_prompt_with_images`) can attach `<|vision_start|>` / `<|vision_end|>`
-/// around the encoded image embeddings.
+/// Keep one placeholder per image or video in message order. Projection expands
+/// each clip into frames before the vision boundary tokens are inserted.
 pub fn render_qwen4_string_with_images(
     messages: &[Qwen4Message],
     tools: Option<&Value>,

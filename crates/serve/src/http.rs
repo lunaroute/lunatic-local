@@ -169,6 +169,7 @@ struct SrvCtx {
     max_model_len: u32,
     dialect: ModelDialect,
     supports_vision: bool,
+    supports_video: bool,
     is_qwen4: bool,
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
@@ -192,7 +193,12 @@ impl SrvCtx {
                 eng.extra_stops.clone(),
             )
         };
+        #[cfg(feature = "cuda")]
+        let supports_video = engine.lock().unwrap().cuda_vision().is_some() && crate::video::available();
+        #[cfg(not(feature = "cuda"))]
+        let supports_video = false;
         Arc::new(Self {
+            supports_video,
             engine,
             tok,
             model_name,
@@ -343,18 +349,25 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
         .and_then(|v| v.to_str().ok())
         .map(|s| s.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let body = match req.into_body().collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(_) => Bytes::new(),
+    let body = if ctx.supports_vision && matches!(path.as_str(), "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/responses" | "/v1/decisions" | "/v1/systemone") {
+        match http_body_util::Limited::new(req.into_body(), crate::decisions::MAX_BODY_BYTES).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(_) => return Ok(err_resp("invalid or oversized media request", StatusCode::BAD_REQUEST)),
+        }
+    } else {
+        req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default()
     };
     let res = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms))),
-        ("GET", "/v1/models") => Ok(full_json(format_models_list(
-            &ctx.model_name,
-            ctx.created,
-            ctx.max_model_len,
-            ctx.supports_vision,
-        ))),
+        ("GET", "/health") => {
+            let mut body = health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms);
+            body["video"] = json!(ctx.supports_video);
+            Ok(full_json(body))
+        }
+        ("GET", "/v1/models") => {
+            let mut list = format_models_list(&ctx.model_name, ctx.created, ctx.max_model_len, ctx.supports_vision);
+            list["data"][0]["video"] = json!(ctx.supports_video);
+            Ok(full_json(list))
+        }
         ("POST", "/v1/completions") => completions(ctx, &body).await,
         ("POST", "/v1/chat/completions") => chat_completions(ctx, &body).await,
         ("POST", "/v1/responses") | ("POST", "/responses") => responses_openai(ctx, &body).await,
@@ -435,8 +448,62 @@ pub fn parse_stop_sequences(
     }
 }
 
-/// messages: [{role, content}] — supports text, OpenAI `image_url` (`data:` URL), and Anthropic `image` (base64).
-fn parse_messages_mm(v: &Value) -> Result<(Vec<(String, String)>, Vec<Vec<u8>>), (StatusCode, String)> {
+/// Validate media before format conversion can discard a part or replace it
+/// with a special token. Tool arguments and arbitrary JSON are opaque.
+fn check_modalities(v: &Value) -> Result<(), String> {
+    if let Some(outputs) = v.get("modalities").and_then(Value::as_array) {
+        for kind in outputs {
+            if kind != "text" {
+                return Err(format!("unsupported output modality {kind}, only text is available"));
+            }
+        }
+    }
+    if v.get("audio").is_some_and(|a| !a.is_null()) {
+        return Err("audio output is unsupported".into());
+    }
+    fn check_part(part: &Value) -> Result<(), String> {
+        match part.get("type").and_then(Value::as_str).unwrap_or("") {
+            "audio" | "audio_url" | "input_audio" | "output_audio" => Err("audio input is unsupported".into()),
+            "file" | "file_url" | "input_file" | "document" | "pdf" => Err("file input is unsupported, send text or rendered images".into()),
+            "tool_result" => check_parts(&part["content"]),
+            _ => Ok(()),
+        }
+    }
+    fn check_parts(parts: &Value) -> Result<(), String> {
+        if let Some(parts) = parts.as_array() {
+            for part in parts { check_part(part)?; }
+        }
+        Ok(())
+    }
+    for field in ["messages", "input"] {
+        if let Some(messages) = v[field].as_array() {
+            for msg in messages {
+                check_part(msg)?;
+                check_parts(&msg["content"])?;
+                if msg.get("audio").is_some_and(|a| !a.is_null()) {
+                    return Err("audio input is unsupported".into());
+                }
+                if msg["type"] == "function_call_output" { check_parts(&msg["output"])?; }
+            }
+        }
+    }
+    check_parts(&v["system"])
+}
+
+#[test]
+fn unsupported_media_is_rejected_before_prompt_conversion() {
+    for ty in ["audio", "audio_url", "input_audio", "input_file", "document"] {
+        let messages = json!([{"role":"user","content":[{"type":"text","text":"describe"},{"type":ty}]}]);
+        assert!(check_modalities(&json!({"messages":messages})).is_err());
+        assert!(check_modalities(&json!({"input":messages})).is_err());
+    }
+    assert!(check_modalities(&json!({"modalities":["text","audio"]})).is_err());
+    assert!(check_modalities(&json!({"modalities":["text"],"messages":[{"content":[
+        {"type":"tool_use","input":{"type":"audio"}},{"type":"image_url"},{"type":"video_url"}]}]})).is_ok());
+}
+
+/// messages: [{role, content}] — supports text, inline `image_url` and `video_url`, and Anthropic `image` (base64).
+pub(crate) fn parse_messages_mm(v: &Value, supports_video: bool) -> Result<(Vec<(String, String)>, Vec<Vec<u8>>), (StatusCode, String)> {
     let Some(arr) = v.as_array() else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -454,6 +521,21 @@ fn parse_messages_mm(v: &Value) -> Result<(Vec<(String, String)>, Vec<Vec<u8>>),
                         "text" | "input_text" => {
                             if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
                                 content.push_str(t);
+                            }
+                        }
+                        "video_url" | "video" | "input_video" => {
+                            if !supports_video {
+                                return Err((StatusCode::UNPROCESSABLE_ENTITY, "video requires a CUDA visual encoder and FFmpeg".into()));
+                            }
+                            #[cfg(feature = "cuda")]
+                            {
+                                let url = b.get("video_url").or_else(|| b.get("video")).or_else(|| b.get("url"))
+                                    .and_then(|v| v.as_str().or_else(|| v.get("url")?.as_str()))
+                                    .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing inline video URL".into()))?;
+                                let data = crate::video::inline(url)
+                                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                                images.push(data);
+                                content.push_str(crate::IMAGE_SENTINEL);
                             }
                         }
                         "image_url" | "input_image" => {
@@ -1103,19 +1185,31 @@ struct Job {
     inkling_thinking_open: bool,
 }
 
-/// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
-fn enqueue_prepared(
+/// Text bypasses the engine mutex. Project media off the async executor so
+/// malformed inputs fail before streaming starts and usage counts real rows.
+async fn enqueue_prepared(
     ctx: Arc<SrvCtx>,
     prepared: PreparedPrompt,
     max_new: usize,
     sample: Option<(model::sample::SampleCfg, u64)>,
-) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
+) -> anyhow::Result<(Arc<Job>, mpsc::UnboundedReceiver<u32>)> {
+    let mm = if let Some((prompt, media)) = prepared.mm {
+        let engine = ctx.engine.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            engine.lock().unwrap().project_prompt(prompt, media)
+        }).await??)
+    } else {
+        None
+    };
+    let prompt_tokens = mm.as_ref().map_or(prepared.ids.len(), |(chunks, images)| {
+        chunks.iter().map(Vec::len).sum::<usize>() + images.iter().map(|im| im.n_tokens).sum::<usize>()
+    });
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
     let cached_tokens = Arc::new(AtomicUsize::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     let job = Arc::new(Job {
         max_new,
-        prompt_tokens: prepared.ids.len(),
+        prompt_tokens,
         cached_tokens: cached_tokens.clone(),
         cancel: cancel.clone(),
         tok: ctx.tok.clone(),
@@ -1128,11 +1222,11 @@ fn enqueue_prepared(
     });
     if max_new == 0 {
         drop(tx);
-        return (job, rx);
+        return Ok((job, rx));
     }
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
         ids: prepared.ids,
-        mm: prepared.mm,
+        mm,
         prediction_tokens: prepared.prediction_tokens,
         shadow_views: prepared.shadow_views,
         cached_out: Some(cached_tokens),
@@ -1171,7 +1265,7 @@ fn enqueue_prepared(
             }
         });
     }
-    (job, rx)
+    Ok((job, rx))
 }
 
 fn rand_id() -> String {
@@ -1750,6 +1844,9 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    if let Err(reason) = check_modalities(&v) {
+        return Ok(err_resp(&reason, StatusCode::UNPROCESSABLE_ENTITY));
+    }
     let prompt = match parse_completion_prompt(&v, ctx.tok.vocab_size()) {
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
@@ -1786,7 +1883,7 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
     let mut stop_ids = vec![ctx.tok.eos()];
     stop_ids.extend_from_slice(&ctx.extra_stops);
     let prepared = PreparedPrompt { ids, mm: None, stops: stop_ids, qwen4_thinking_open: false, inkling_thinking_open: false, prediction_tokens: None, shadow_views: Vec::new() };
-    let (job, rx) = enqueue_prepared(ctx, prepared, max_new, sample_of(&v));
+    let (job, rx) = enqueue_prepared(ctx, prepared, max_new, sample_of(&v)).await?;
     let id = format!("cmpl-{}", rand_id());
     let model = job.model.clone();
 
@@ -1883,13 +1980,16 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
-    let (msgs, images) = match parse_messages_mm(&v["messages"]) {
+    if let Err(reason) = check_modalities(&v) {
+        return Ok(err_resp(&reason, StatusCode::UNPROCESSABLE_ENTITY));
+    }
+    let (msgs, images) = match parse_messages_mm(&v["messages"], ctx.supports_video) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
     if !images.is_empty() && !ctx.supports_vision {
         return Ok(err_resp(
-            "image inputs require a vision-capable model (no mmproj vision encoder loaded)",
+            "image inputs require a vision-capable model (no vision encoder loaded)",
             StatusCode::UNPROCESSABLE_ENTITY,
         ));
     }
@@ -1927,7 +2027,10 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample).await {
+        Ok(job) => job,
+        Err(e) => return Ok(err_resp(&format!("media preparation failed: {e:#}"), StatusCode::UNPROCESSABLE_ENTITY)),
+    };
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -2212,6 +2315,9 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    if let Err(reason) = check_modalities(&v) {
+        return Ok(err_resp(&reason, StatusCode::UNPROCESSABLE_ENTITY));
+    }
     if let Some(pid) = v.get("previous_response_id").and_then(|x| x.as_str()) {
         if !pid.is_empty() {
             return Ok(err_resp(
@@ -2224,13 +2330,13 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(x) => x,
         Err(m) => return Ok(err_resp(&m, StatusCode::BAD_REQUEST)),
     };
-    let (msgs, images) = match parse_messages_mm(&messages_val) {
+    let (msgs, images) = match parse_messages_mm(&messages_val, ctx.supports_video) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
     if !images.is_empty() && !ctx.supports_vision {
         return Ok(err_resp(
-            "image inputs require a vision-capable model (no mmproj vision encoder loaded)",
+            "image inputs require a vision-capable model (no vision encoder loaded)",
             StatusCode::UNPROCESSABLE_ENTITY,
         ));
     }
@@ -2268,7 +2374,10 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample).await {
+        Ok(job) => job,
+        Err(e) => return Ok(err_resp(&format!("media preparation failed: {e:#}"), StatusCode::UNPROCESSABLE_ENTITY)),
+    };
     let id = format!("resp_{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -2525,11 +2634,14 @@ async fn messages_count_tokens(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    if let Err(reason) = check_modalities(&v) {
+        return Ok(err_resp(&reason, StatusCode::UNPROCESSABLE_ENTITY));
+    }
     let system = match parse_anthropic_system(v.get("system")) {
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let (msgs, images) = match parse_messages_mm(&v["messages"]) {
+    let (msgs, images) = match parse_messages_mm(&v["messages"], ctx.supports_video) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -2571,6 +2683,9 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    if let Err(reason) = check_modalities(&v) {
+        return Ok(err_resp(&reason, StatusCode::UNPROCESSABLE_ENTITY));
+    }
     let max_new = match v.get("max_tokens").and_then(|m| m.as_u64()) {
         Some(m) => clamp_max_tokens(m, ctx.max_model_len),
         None => return Ok(err_resp("max_tokens required", StatusCode::BAD_REQUEST)),
@@ -2583,13 +2698,13 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let (msgs, images) = match parse_messages_mm(&v["messages"]) {
+    let (msgs, images) = match parse_messages_mm(&v["messages"], ctx.supports_video) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
     if !images.is_empty() && !ctx.supports_vision {
         return Ok(err_resp(
-            "image inputs require a vision-capable model (no mmproj vision encoder loaded)",
+            "image inputs require a vision-capable model (no vision encoder loaded)",
             StatusCode::UNPROCESSABLE_ENTITY,
         ));
     }
@@ -2618,7 +2733,10 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample).await {
+        Ok(job) => job,
+        Err(e) => return Ok(err_resp(&format!("media preparation failed: {e:#}"), StatusCode::UNPROCESSABLE_ENTITY)),
+    };
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
     if stream {

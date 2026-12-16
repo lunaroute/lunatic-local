@@ -85,8 +85,8 @@ KEY `serve` OPTIONS:
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
   --reasoning-effort <LEVEL>      Default reasoning effort: none | minimal | low | medium | high | xhigh | max
-  --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
-  --no-mmproj                     Disable automatic sibling mmproj vision loading
+  --mmproj <PATH>                 Matching projector GGUF or native visual checkpoint directory (CUDA)
+  --no-mmproj                     Disable sibling and native vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
   --bf16                          Force BF16 compute path where supported
   --chunk <TOKENS>                Prefill chunk size override
@@ -139,8 +139,8 @@ OPTIONS:
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
-  --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
-  --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
+  --mmproj <PATH>                 Matching projector GGUF or native visual checkpoint directory (CUDA)
+  --no-mmproj                     Disable sibling and native vision loading
   --draft <PATH>                  Draft GGUF or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
   --n-draft <N>                   Draft tokens proposed per verification step

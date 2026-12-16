@@ -6,7 +6,8 @@ license.workspace = true
 
 [features]
 default = ["vulkan"]
-vulkan = ["dep:vk", "dep:kernels", "dep:image"]
+vulkan = ["dep:vk", "dep:kernels", "vision"]
+vision = ["dep:image"]
 metal = ["vulkan"]
 
 [dependencies]

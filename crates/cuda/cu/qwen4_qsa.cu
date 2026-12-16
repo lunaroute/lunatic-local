@@ -64,7 +64,7 @@ LF_KERNEL(q4_qsa_prep_append, Q4QsaPrepArgs) {
         }
         __syncthreads();
         if (tid < rhalf) {
-            float ang = (float)pos * q4_rope_theta(tid, rdim, a.rope_theta);
+            float ang = (float)lf_q4_position(a.mrope,pos,tid) * q4_rope_theta(tid, rdim, a.rope_theta);
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = s_buf[tid];
@@ -107,13 +107,13 @@ LF_KERNEL(q4_qsa_prep_append, Q4QsaPrepArgs) {
 
         float k_fin = 0.f;
         if (tid < rhalf) {
-            float ang = (float)pos * q4_rope_theta(tid, rdim, a.rope_theta);
+            float ang = (float)lf_q4_position(a.mrope,pos,tid) * q4_rope_theta(tid, rdim, a.rope_theta);
             float c, s;
             __sincosf(ang, &s, &c);
             k_fin = fmaf(s_buf[tid], c, -s_buf[tid + rhalf] * s);
         } else if (tid < rdim) {
             int j = tid - rhalf;
-            float ang = (float)pos * q4_rope_theta(j, rdim, a.rope_theta);
+            float ang = (float)lf_q4_position(a.mrope,pos,j) * q4_rope_theta(j, rdim, a.rope_theta);
             float c, s;
             __sincosf(ang, &s, &c);
             k_fin = fmaf(s_buf[j], s, s_buf[tid] * c);
@@ -178,7 +178,7 @@ LF_KERNEL(q4_qsa_prep_append, Q4QsaPrepArgs) {
         __syncthreads();
         bf16_t* iq_dst = a.idx_q_out + ((int64_t)m * inh + ih) * ihd;
         if (tid < rhalf) {
-            float ang = (float)pos * q4_rope_theta(tid, rdim, a.rope_theta);
+            float ang = (float)lf_q4_position(a.mrope,pos,tid) * q4_rope_theta(tid, rdim, a.rope_theta);
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = s_buf[tid];
@@ -262,13 +262,13 @@ LF_KERNEL(q4_qsa_pool_update, Q4QsaPrepArgs) {
 
     float k_fin = s_buf[tid];
     if (tid < rhalf) {
-        float ang = (float)first_pos * q4_rope_theta(tid, rdim, a.rope_theta);
+        float ang = (float)lf_q4_pool_position(a.mrope,first_pos,kp) * q4_rope_theta(tid, rdim, a.rope_theta);
         float c, s;
         __sincosf(ang, &s, &c);
         k_fin = fmaf(s_buf[tid], c, -s_buf[tid + rhalf] * s);
     } else if (tid < rdim) {
         int j = tid - rhalf;
-        float ang = (float)first_pos * q4_rope_theta(j, rdim, a.rope_theta);
+        float ang = (float)lf_q4_pool_position(a.mrope,first_pos,kp) * q4_rope_theta(j, rdim, a.rope_theta);
         float c, s;
         __sincosf(ang, &s, &c);
         k_fin = fmaf(s_buf[j], s, s_buf[tid] * c);

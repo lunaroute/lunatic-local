@@ -13,6 +13,8 @@ pub mod http;
 pub mod inkling_chat;
 pub mod qwen4_chat;
 pub mod responses;
+#[cfg(feature = "cuda")]
+mod video;
 
 // Request admission owns the seed. A physical CUDA slot only identifies state buffers.
 #[cfg(feature = "cuda")]
@@ -51,6 +53,54 @@ pub enum CudaGraph {
 
 #[cfg(feature = "cuda")]
 impl CudaGraph {
+    fn vision(&self) -> Option<&dyn cuda::vision::VisionRunner> {
+        match self {
+            Self::Qwen4Hf(r) if r.n_slots == 1 => Some(r.as_ref()),
+            Self::Engine(e) => match e.as_ref() {
+                cuda::CudaEngine::Qwen4Tp1 { runner, .. } => Some(runner.as_ref()),
+                cuda::CudaEngine::Qwen35Tp1 { runner, .. } => Some(runner.as_ref()),
+                cuda::CudaEngine::InklingTp1(r) if r.num_slots() == 1 => Some(r),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn vision_mut(&mut self) -> Option<&mut dyn cuda::vision::VisionRunner> {
+        match self {
+            Self::Qwen4Hf(r) if r.n_slots == 1 => Some(r.as_mut()),
+            Self::Engine(e) => match e.as_mut() {
+                cuda::CudaEngine::Qwen4Tp1 { runner, .. } => Some(runner.as_mut()),
+                cuda::CudaEngine::Qwen35Tp1 { runner, .. } => Some(runner.as_mut()),
+                cuda::CudaEngine::InklingTp1(r) if r.num_slots() == 1 => Some(r),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn with_projector(mut self, model: &Path, path: Option<&Path>, disabled: bool) -> Result<Self> {
+        if disabled { return Ok(self); }
+        if let Some(r) = self.vision_mut() {
+            if let Some(mp) = path.map(Path::to_owned).or_else(|| discover_mmproj(model)) {
+                match r.open_projector(&mp) {
+                    Ok(()) => eprintln!("CUDA vision projector {}", mp.display()),
+                    Err(e) if path.is_none() => eprintln!("Skipping incompatible projector {}: {e:#}", mp.display()),
+                    Err(e) => return Err(e),
+                }
+            }
+            if model.is_dir() && !r.has_projector() {
+                r.open_native_vision(model)?;
+                if r.has_projector() {
+                    eprintln!("CUDA native visual tensors from {}", model.display());
+                }
+            }
+        } else if path.is_some() {
+            bail!("CUDA vision requires a supported single-device model with one slot");
+        }
+        Ok(self)
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         match self {
             Self::Engine(r) => r.reset(),
@@ -228,10 +278,10 @@ pub enum ModelDialect {
     Inkling,
 }
 
-#[cfg(feature = "vulkan")]
-pub type VisionImage = model::vision::EncodedImage;
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+pub type VisionImage = model::vision_input::EncodedImage;
 
-#[cfg(not(feature = "vulkan"))]
+#[cfg(not(any(feature = "vulkan", feature = "cuda")))]
 pub struct VisionImage {
     pub n_tokens: usize,
 }
@@ -342,9 +392,9 @@ fn discover_dspark(model: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`).
-#[cfg(feature = "vulkan")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
-    let dir = model.parent()?;
+    let dir = if model.is_dir() { model } else { model.parent()? };
     let stem = model.file_stem()?.to_str()?;
     // Strip shard suffix (`-00001-of-00002`) and quant suffix (`-UD-...`, `-IQ...`, `-Q4...`, `-Q8...`, `-F16`, `-BF16`)
     let mut base = stem;
@@ -580,7 +630,7 @@ impl Engine {
                     )?;
                     let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {
-                        backend: Backend::Cuda(CudaGraph::Qwen4Hf(Box::new(runner))),
+                        backend: Backend::Cuda(CudaGraph::Qwen4Hf(Box::new(runner)).with_projector(model, mmproj_path, no_mmproj)?),
                         tok,
                         model_name,
                         max_model_len,
@@ -611,7 +661,7 @@ impl Engine {
                     .to_string();
                 let max_model_len = runner.slot_ctx_cap() as u32;
                 return Ok(Self {
-                    backend: Backend::Cuda(CudaGraph::Engine(Box::new(runner))),
+                    backend: Backend::Cuda(CudaGraph::Engine(Box::new(runner)).with_projector(model, mmproj_path, no_mmproj)?),
                     tok,
                     model_name,
                     max_model_len,
@@ -725,7 +775,7 @@ impl Engine {
                     }
                     let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {
-                        backend: Backend::Cuda(CudaGraph::Engine(Box::new(runner))),
+                        backend: Backend::Cuda(CudaGraph::Engine(Box::new(runner)).with_projector(model, mmproj_path, no_mmproj)?),
                         tok,
                         model_name,
                         max_model_len,
@@ -1099,14 +1149,25 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { vision, .. } => vision.is_some(),
             #[cfg(feature = "cuda")]
-            Backend::Cuda(_) => false,
+            Backend::Cuda(graph) => graph.vision().is_some_and(|r| r.has_projector()),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => false,
         }
     }
 
-    /// Encode raw PNG/JPEG/WebP image bytes through the loaded Vulkan/Metal `mmproj` ViT encoder.
+    #[cfg(feature = "cuda")]
+    fn cuda_vision(&self) -> Option<&dyn cuda::vision::VisionRunner> {
+        match &self.backend {
+            Backend::Cuda(graph) => graph.vision().filter(|r| r.has_projector()),
+            #[cfg(feature = "vulkan")]
+            _ => None,
+        }
+    }
+
+    /// Encode raw PNG/JPEG/WebP image bytes through the loaded `mmproj` ViT encoder.
     pub fn encode_image_bytes(&self, bytes: &[u8]) -> Result<VisionImage> {
+        #[cfg(feature = "cuda")]
+        if let Some(r) = self.cuda_vision() { return r.encode_media(bytes, None); }
         let _ = bytes;
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan { gpu, vision: Some(slot_mu), .. } = &self.backend {
@@ -1175,6 +1236,62 @@ impl Engine {
         Ok(out)
     }
 
+    /// Expand video before counting tokens. Keep the resulting spans in content order.
+    fn project_prompt(&self, prompt: String, media: Vec<Vec<u8>>) -> Result<(Vec<Vec<u32>>, Vec<VisionImage>)> {
+        let mut parts = prompt.split(IMAGE_SENTINEL);
+        let mut rendered = parts.next().unwrap_or_default().to_owned();
+        let mut images = Vec::new();
+        let capacity = self.max_model_len as usize;
+        // Account for the rendered question and one decode position before
+        // distributing the remaining context over the video's full timeline.
+        #[cfg(feature = "cuda")]
+        let mut clips = media.iter().filter(|b| video::is_mp4(b)).count();
+        #[cfg(feature = "cuda")]
+        let text_rows = if clips > 0 {
+            self.split_prompt_with_images(&prompt, media.len())?.iter().map(Vec::len).sum()
+        } else {
+            0usize
+        };
+        let mut remaining = capacity;
+        for bytes in media {
+            let tail = parts.next().ok_or_else(|| anyhow::anyhow!("missing visual marker"))?;
+            #[cfg(feature = "cuda")]
+            if video::is_mp4(&bytes) {
+                let runner = self.cuda_vision().ok_or_else(|| anyhow::anyhow!("video requires a CUDA visual encoder"))?;
+                // Inkling consumes timestamped stills. Qwen has two separate
+                // temporal convolution slices and receives a span per pair.
+                let stills = matches!(self.model_dialect(), ModelDialect::Inkling);
+                let frames = video::decode(&bytes, remaining.saturating_sub(text_rows + 1) / clips, stills)?;
+                clips -= 1;
+                let stride = frames.stride();
+                let group = if stills { 1 } else { 2 };
+                for (i, span) in frames.rgb.chunks(group * stride).enumerate() {
+                    let (first, second) = span.split_at(stride);
+                    let t = ((group * i) as f64 + if second.is_empty() { 0.0 } else { 0.5 }) / frames.rate;
+                    rendered.push_str(&format!("<{t:.1} seconds>"));
+                    rendered.push_str(IMAGE_SENTINEL);
+                    let next = if stills { None } else if second.is_empty() { Some(first) } else { Some(second) };
+                    let img = runner.encode_frames(first, next, frames.width, frames.height)?;
+                    remaining = remaining.checked_sub(img.n_tokens).ok_or_else(|| anyhow::anyhow!("video exceeds context"))?;
+                    images.push(img);
+                }
+                rendered.push_str(tail);
+                continue;
+            }
+            let img = self.encode_image_bytes(&bytes)?;
+            remaining = remaining.checked_sub(img.n_tokens).ok_or_else(|| anyhow::anyhow!("images exceed context"))?;
+            images.push(img);
+            rendered.push_str(IMAGE_SENTINEL);
+            rendered.push_str(tail);
+        }
+        if parts.next().is_some() { bail!("unexpected visual marker in text"); }
+        let chunks = self.split_prompt_with_images(&rendered, images.len())?;
+        if chunks.iter().map(Vec::len).sum::<usize>() >= remaining {
+            bail!("expanded visual prompt exceeds context");
+        }
+        Ok((chunks, images))
+    }
+
     /// Multimodal single-pass logits evaluation (`text_chunks.len() == images.len() + 1`).
     pub fn eval_logits_mm(
         &mut self,
@@ -1182,6 +1299,17 @@ impl Engine {
         images: &[VisionImage],
     ) -> Result<(Vec<f32>, usize)> {
         let _ = (text_chunks, images);
+        #[cfg(feature = "cuda")]
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Cuda(graph) = &mut self.backend {
+            if let Some(runner) = graph.vision_mut() {
+                return cuda::vision::with_visual(runner, text_chunks, images, |r, ids| {
+                    // The second field is the reused prefix length. Every
+                    // visual request begins with an empty sequence.
+                    Ok((r.score(ids)?, 0))
+                });
+            }
+        }
         #[cfg(feature = "vulkan")]
         match &mut self.backend {
             Backend::Vulkan { g, gpu, graph, .. } => {
@@ -1211,7 +1339,7 @@ impl Engine {
             #[allow(unreachable_patterns)]
             _ => {}
         }
-        anyhow::bail!("multimodal inference requires Vulkan + mmproj")
+        anyhow::bail!("multimodal inference requires a loaded projector")
     }
 
     /// Multimodal streaming generation (`text_chunks.len() == images.len() + 1`).
@@ -1225,8 +1353,23 @@ impl Engine {
     ) -> Result<usize> {
         let max_new = max_new.min(self.max_model_len as usize);
         let _ = (text_chunks, images, max_new, sample);
-        #[cfg(not(feature = "vulkan"))]
+        #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
         let _ = sink;
+        #[cfg(feature = "cuda")]
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Cuda(graph) = &mut self.backend {
+            if let Some(runner) = graph.vision_mut() {
+                let cfg = sample.map(|(c, seed)| cuda_sample(c, seed));
+                return cuda::vision::with_visual(runner, text_chunks, images, |r, ids| {
+                    let mut generated = 0;
+                    r.stream_visual(ids, max_new, cfg.as_ref().map(|(c, seed)| (c, *seed)), &mut |t| {
+                        generated += 1;
+                        sink(t)
+                    })?;
+                    Ok(generated)
+                });
+            }
+        }
         #[cfg(feature = "vulkan")]
         match &mut self.backend {
             Backend::Vulkan { g, gpu, graph, .. } => {
@@ -1256,7 +1399,7 @@ impl Engine {
             #[allow(unreachable_patterns)]
             _ => {}
         }
-        anyhow::bail!("multimodal inference requires Vulkan + mmproj")
+        anyhow::bail!("multimodal inference requires a loaded projector")
     }
 
     /// Prime the GPU-resident prefix cache (no-op on architectures without prefix snapshots).
@@ -1605,8 +1748,8 @@ pub fn run_generation(
 
 pub struct QueuedGenReq {
     pub ids: Vec<u32>,
-    /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
-    pub mm: Option<(String, Vec<Vec<u8>>)>,
+    /// Validated text chunks interspersed with projected media rows.
+    pub mm: Option<(Vec<Vec<u32>>, Vec<VisionImage>)>,
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
     pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -1830,22 +1973,13 @@ pub fn drain_generation_queue(
             let stops = item.stops;
             let tx = item.tx;
             let cancel = item.cancel;
-            if let Some((prompt_str, img_bytes_list)) = item.mm {
+            if let Some((chunks, enc_imgs)) = item.mm {
                 let t_run = std::time::Instant::now();
                 let mut first_tok: Option<u128> = None;
                 let mut n_gen = 0usize;
-                let mut mm_prompt_toks = item.ids.len();
+                let mm_prompt_toks = chunks.iter().map(Vec::len).sum::<usize>()
+                    + enc_imgs.iter().map(|im| im.n_tokens).sum::<usize>();
                 let res = (|| -> Result<usize> {
-                    let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
-                    for b in &img_bytes_list {
-                        if tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire) {
-                            bail!("client disconnected before image encoding completed");
-                        }
-                        enc_imgs.push(eng.encode_image_bytes(b)?);
-                    }
-                    let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
-                    mm_prompt_toks = chunks.iter().map(|c| c.len()).sum::<usize>()
-                        + enc_imgs.iter().map(|i| i.n_tokens).sum::<usize>();
                     eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
                         if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                             return false;

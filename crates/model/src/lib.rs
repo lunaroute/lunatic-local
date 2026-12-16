@@ -39,6 +39,8 @@ mod qwen4_prefill;
 pub mod sample;
 #[cfg(feature = "vulkan")]
 pub mod vision;
+#[cfg(feature = "vision")]
+pub mod vision_input;
 
 pub use blocks::{validate, BlockKind, Inventory};
 pub use config::Config;

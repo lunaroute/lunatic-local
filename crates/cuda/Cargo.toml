@@ -7,9 +7,10 @@ build = "build.rs"
 
 [features]
 default = []
-cuda = ["dep:cudarc", "dep:model"]
+cuda = ["dep:cudarc", "dep:model", "model/vision", "dep:image"]
 
 [dependencies]
+image = { workspace = true, optional = true }
 anyhow.workspace = true
 bytemuck.workspace = true
 half.workspace = true

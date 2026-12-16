@@ -563,6 +563,7 @@ struct Qwen4Scratch {
 }
 
 pub struct Qwen4Cuda {
+    vision: crate::vision::VisionState,
     pub full_cfg: Qwen4HfConfig,
     pub cfg: Qwen4HfConfig,
     pub opts: CudaOpts,
@@ -1090,6 +1091,7 @@ impl Qwen4Cuda {
             scratch,
             tp_ep,
             persistent_grid,
+            vision: Default::default(),
             graph_m1_short: None,
             graph_m1_long: None,
             graph_df2: std::collections::HashMap::new(),
@@ -1612,6 +1614,9 @@ impl Qwen4Cuda {
         lcfg_e.pdl = use_pdl;
         unsafe { self.kernels.launch("q4_embed_hc", &lcfg_e, &mut ea)? };
 
+        if let Some(prompt) = self.vision.prompt.as_ref() {
+            prompt.inject(&self.kernels, &self.stream, start_pos, m, hc, self.scratch.res_hc.ptr(), true)?;
+        }
         let df2_taps = self.dflash2.as_ref().map(|d| d.cfg.target_layer_ids.as_slice());
 
         let mut gdn_idx = 0usize;
@@ -1893,6 +1898,7 @@ impl Qwen4Cuda {
                     let tail_cap = qs.idx_k_tail.len() / (ihd * size_of::<f32>());
 
                     let mut qp = Q4QsaPrepArgs {
+                        mrope: self.vision.prompt.as_ref().map_or(0, |p| p.positions.ptr()),
                         qkv_idx: self.scratch.qsa_pack.ptr(),
                         q_norm: qw.q_norm.ptr(),
                         k_norm: qw.k_norm.ptr(),
@@ -2580,7 +2586,7 @@ impl Qwen4Cuda {
     /// Return this rank's local last-token F32 logits.
     pub fn eval_logits(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
         self.ctx.bind()?;
-        let cache = self.n_slots == 1 && self.tp_ep.is_none();
+        let cache = self.vision.prompt.is_none() && self.n_slots == 1 && self.tp_ep.is_none();
         let hit = if cache {
             self.begin_prompt(prompt, true, false)?
         } else {
@@ -2788,7 +2794,7 @@ impl Qwen4Cuda {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        let cache = self.n_slots == 1 && self.tp_ep.is_none();
+        let cache = self.vision.prompt.is_none() && self.n_slots == 1 && self.tp_ep.is_none();
         if !cache { self.reset()?; }
         self.generate_inner(prompt, max_new, sample, sink, cache)
     }
@@ -2809,7 +2815,7 @@ impl Qwen4Cuda {
         let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
         let single_spark = self.sm == Sm::Sm121a && self.n_slots == 1 && self.tp_ep.is_none();
         let single_rtx = self.dflash2.as_ref().is_some_and(|df| df.rtx_single);
-        let use_df2 = self.dflash2.is_some() && (greedy || single_spark || single_rtx);
+        let use_df2 = self.vision.prompt.is_none() && self.dflash2.is_some() && (greedy || single_spark || single_rtx);
 
         let t_pf = std::time::Instant::now();
         let tok0 = self.prefill_first(0, prompt, sample, use_df2, cache)?;
@@ -2986,7 +2992,7 @@ impl Qwen4Cuda {
         let t_dec = std::time::Instant::now();
         while emitted < max_new && self.slots[0].pos + 2 < self.slot_ctx_cap {
             let short_ctx = self.slots[0].pos + 1 <= self.cfg.indexer_budget;
-            if greedy {
+            if greedy && self.vision.prompt.is_none() {
                 self.ensure_graph_m1(short_ctx)?;
             }
             self.fill_ple_host_seq(0, &[cur_tok], true);
@@ -2998,7 +3004,7 @@ impl Qwen4Cuda {
             self.scratch.d_pos.write_async(0, bytemuck::cast_slice(&pos_arr), &self.stream)?;
 
             let next_tok = if greedy {
-                let g_opt = if short_ctx { &self.graph_m1_short } else { &self.graph_m1_long };
+                let g_opt = if self.vision.prompt.is_some() { None } else if short_ctx { self.graph_m1_short.as_ref() } else { self.graph_m1_long.as_ref() };
                 if let Some(g) = g_opt {
                     g.launch(&self.stream)?;
                 } else {
@@ -3604,5 +3610,24 @@ impl Qwen4Cuda {
             out.push(toks);
         }
         Ok(out)
+    }
+}
+
+impl crate::vision::VisionRunner for Qwen4Cuda {
+    fn resources(&self) -> (&crate::vision::VisionState, &Kernels, &Stream) {
+        (&self.vision, &self.kernels, &self.stream)
+    }
+    fn vision_mut(&mut self) -> &mut crate::vision::VisionState { &mut self.vision }
+    fn dimensions(&self) -> (usize, u32, usize) {
+        (self.full_cfg.hidden_size, self.full_cfg.image_token_id, self.slot_ctx_cap)
+    }
+    fn clear_sequence(&mut self) -> Result<()> { self.reset() }
+    fn score(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.eval_logits(ids)
+    }
+    fn stream_visual(&mut self, ids: &[u32], max_new: usize, sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool) -> Result<()> {
+        self.generate_stream(ids, max_new, sample, sink)?;
+        Ok(())
     }
 }

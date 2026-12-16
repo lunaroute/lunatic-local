@@ -736,6 +736,7 @@ fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
             d_fr.write(0, bytemuck::cast_slice(&[pos as u32, 0, 1, 0]))?;
 
             let mut qa = Q4QsaArgs {
+                mrope: 0,
                 q_gate: d_qg.ptr(),
                 k_in: d_k.ptr(),
                 v_in: d_v.ptr(),
@@ -1108,6 +1109,7 @@ fn qwen4_qsa_idx_topk_deterministic_ties_and_sorted() -> Result<()> {
     d_frame.write(0, bytemuck::cast_slice(&frame))?;
 
     let mut qa = Q4QsaArgs {
+                mrope: 0,
         idx_scores: d_scores.ptr(),
         idx_sel: d_sel.ptr(),
         frame: d_frame.ptr(),
@@ -1449,6 +1451,7 @@ fn qwen4_qsa_sparse_prefill_tc_and_idx_score_tc_parity() -> Result<()> {
         d_fr.write(0, bytemuck::cast_slice(&[pos0 as u32, 0, 1, 0]))?;
 
         let mut qa = Q4QsaArgs {
+                mrope: 0,
             idx_q: d_iq.ptr(),
             idx_pool: d_ip.ptr(),
             idx_scores: d_sc_ref.ptr(),
@@ -1573,6 +1576,7 @@ fn qwen4_qsa_sparse_prefill_tc_and_idx_score_tc_parity() -> Result<()> {
 
         let sk_flags = (split_k as i32) | if kv_q8 { 0x10000 } else { 0 };
         let mut qa = Q4QsaArgs {
+                mrope: 0,
             q_out: d_q.ptr(),
             gate_out: d_g.ptr(),
             kv_cache: d_kv.ptr(),
@@ -1776,6 +1780,7 @@ fn qwen4_host_mmap_ple_matches_pread() -> Result<()> {
         ple_head_dim: 160,
         ple_conv_kernel: 4,
         ple_eos_token_id: 248044,
+        ple_image_token_id: 248056,
         ple_layer_multipliers: vec![1_000_003, 1_000_033, 1_000_037],
         ple_head_offsets: (0..8).map(|i| i * 1000).collect(),
         ple_head_vocab_sizes: vec![997; 8],

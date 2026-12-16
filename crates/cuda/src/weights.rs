@@ -1,4 +1,5 @@
-//! Device weight loader for Inkling 2 (`inkling2` & `inkling2_loop`), skipping `model.visual.*` in Phase 1.
+//! Device weight loader for Inkling 2 (`inkling2` & `inkling2_loop`).
+//! The CUDA projector loads `model.visual.*` separately in `vision/weights.rs`.
 
 use crate::config::{ExpertPrecision, Inkling2Config, Inkling2QuantConfig};
 use crate::params::{

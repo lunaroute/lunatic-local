@@ -8,9 +8,10 @@ license.workspace = true
 default = ["vulkan"]
 vulkan = ["dep:vk", "model/vulkan"]
 metal = ["vulkan", "model/metal"]
-cuda = ["dep:cuda", "cuda/cuda"]
+cuda = ["dep:cuda", "cuda/cuda", "dep:tempfile"]
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 anyhow.workspace = true
 cuda = { path = "../cuda", optional = true }
 gguf = { path = "../gguf" }

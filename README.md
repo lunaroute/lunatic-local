@@ -65,6 +65,10 @@ kernels, native speculative decoding, and zero-bloat serving.
     [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md)).
   - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
     up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
+- **CUDA vision on RTX PRO 6000 and DGX Spark.** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4,
+  Swift-Qwen4 and Inkling-2-Mini can consume images and inline MP4 on one GPU with one slot.
+  Video requires `ffmpeg` and `ffprobe` with the `fd` input protocol.
+  See [Query the server](#query-the-server) for input formats and limits.
 - **Vulkan XMX Vision (`mmproj`) across all vision-capable architectures (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`, `Qwen3.5` 0.8B–35B, `Qwen3.6-27B`, `Qwen3.8-27B`, `Inkling-2-Mini`):**
   Hardware Intel Xe2/Xe3 `8×16×16` XMX Cooperative Matrix ViT encoder (`vit_fa_xmx.comp` bidirectional
   FlashAttention-2 + `vit_ops.comp` + `qwen4_mm.comp`, `76–222 ms` per image on Arc B390) supporting
@@ -219,6 +223,31 @@ cargo build --locked --release --no-default-features --features cuda --bin perf_
 ### Query the server
 
 #### Chat & Vision (`/v1/chat/completions`, `/v1/messages`)
+
+For CUDA use `--tp 1 --slots 1`. For GGUF supply the matching sibling projector or
+`--mmproj /path/to/mmproj-F16.gguf` (BF16 is also supported). With native Qwen4 or
+Inkling-2-Mini directories, the server can read `model.visual.*` from safetensors
+when no external projector is loaded. A GGUF decoder can also use a matching Hugging Face
+directory as its visual source with `--mmproj /path/to/checkpoint`, including Qwen3.5,
+3.6 and 3.8. Pass `--no-mmproj` to disable both sources. Check the
+`vision` and `video` flags in `GET /v1/models`. With `video` enabled, a chat message can use
+the following content array. Replace the placeholder with the base64 data. On `/v1/responses`
+use an `input_video` part with the same data URL in its `video_url` field.
+
+```json
+[
+  {"type":"video_url","video_url":{"url":"data:video/mp4;base64,<BASE64>"}},
+  {"type":"text","text":"Describe how the scene changes from beginning to end."}
+]
+```
+
+The local decoder reads the first video track of a self-contained MP4 with a known duration.
+It samples up to two frames per second, reducing the rate to fit the context and RGB buffer.
+The longer side is capped at 320 pixels before patch alignment. Qwen projects adjacent
+frame pairs together. Inkling sees a sequence of timestamped stills. The server reads only
+the video track. Separate audio, document and file inputs are unsupported.
+Allow up to 16 MiB per media file and 32 MiB per HTTP body, including base64 and JSON.
+Media prompts use fresh state with speculative decoding disabled.
 
 When a vision-capable model (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `Qwen3.8-27B`) is served alongside a
 sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` (or explicit `--mmproj <path>`), `GET /v1/models`
