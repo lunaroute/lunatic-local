@@ -566,3 +566,142 @@ fn auto_vram_ple_tp1_policy_fits_48gib_and_protects_24gib_and_512k() {
     assert!(!should_auto_vram_ple_tp1(48 * GIB, 47 * GIB, trunk_iq4xs, 24 * GIB as u64, 32_768));
 }
 
+#[test]
+fn tp2_qwen4_host_kv_bank_pinned_base_and_mode_decoupling_bit_exact() -> Result<()> {
+    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let mut eng = if Device::count()? >= 2 {
+        CudaEngine::open_qwen4_from_loaded(&g, &sc, 128, 32, 2, Some(&shard2), PleModePref::GpuVram, 2, None)?
+    } else {
+        CudaEngine::open_qwen4_tp2_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32, 2, Some(&shard2), PleModePref::GpuVram)?
+    };
+
+    // Intentionally use non-multiple-of-4 structural offsets (base_end=21, bp=45) to stress idx_pool + idx_tail!
+    let base: Vec<u32> = (0..21).map(|i| ((i * 5 + 3) % 88 + 2) as u32).collect();
+    let mut prompt_a = base.clone();
+    prompt_a.extend((21..62).map(|i| ((i * 7 + 11) % 88 + 2) as u32));
+    let mut prompt_a_turn2 = prompt_a.clone();
+    prompt_a_turn2.extend([19, 27, 35, 43, 51, 59, 67]);
+
+    // 1. Cold ground truth for prompt_a_turn2 (logits + greedy MTP tokens).
+    eng.reset()?;
+    let (cold_logits, cold_hit) = eng.eval_logits(&prompt_a_turn2)?;
+    assert_eq!(cold_hit, 0);
+
+    // 2. Populate Session A with PinnedBase(21) + Structural(45) + PromptEnd(62).
+    eng.reset()?;
+    eng.set_prompt_hints(prefix_cache::PromptHints {
+        base_end: Some(21),
+        breakpoints: vec![45],
+        session_key: Some(101),
+        ..Default::default()
+    });
+    let _ = eng.chat_stream(&prompt_a, 4, None, &mut |_| true)?;
+    assert_eq!(eng.last_prefix_hit(), 0);
+
+    // 2b. Live-VRAM restore reference (same chunk splits, need_kv_copy == false!).
+    let (live_logits, live_hit) = eng.eval_logits(&prompt_a_turn2)?;
+    assert!(live_hit >= 62, "expected live restore >= 62, got {live_hit}");
+    let (live_toks, _) = eng.chat_stream(&prompt_a_turn2, 10, None, &mut |_| true)?;
+    assert!(eng.last_prefix_hit() >= 62);
+
+    // 3. Overwrite ENTIRE live GPU VRAM KV with an 80-token unrelated prompt (forces host KV bank restore!).
+    let churn: Vec<u32> = (0..80).map(|i| ((i * 13 + 41) % 88 + 2) as u32).collect();
+    eng.set_prompt_hints(prefix_cache::PromptHints {
+        base_end: Some(18),
+        breakpoints: Vec::new(),
+        session_key: Some(202),
+        ..Default::default()
+    });
+    let _ = eng.chat_stream(&churn, 4, None, &mut |_| true)?;
+
+    // 4. Interleave /v1/decisions-style eval_logits (must NOT poison MTP!).
+    let dec_prompt: Vec<u32> = (0..24).map(|i| ((i * 3 + 61) % 88 + 2) as u32).collect();
+    let _ = eng.eval_logits(&dec_prompt)?;
+
+    // 5. Resume Session A turn 2 -> MUST restore from pinned host KV bank (`hit >= 62`)!
+    eng.set_prompt_hints(prefix_cache::PromptHints {
+        base_end: Some(21),
+        breakpoints: vec![45],
+        session_key: Some(101),
+        ..Default::default()
+    });
+    let (hb_logits, hb_hit) = eng.eval_logits(&prompt_a_turn2)?;
+    assert!(hb_hit >= 62, "expected host KV bank restore >= 62, got {hb_hit}");
+    let max_d_live = live_logits
+        .iter()
+        .zip(&hb_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let max_d_cold = cold_logits
+        .iter()
+        .zip(&hb_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!("Qwen4 TP=2 host-bank restore: max_diff_vs_live={max_d_live:.6} max_diff_vs_cold={max_d_cold:.6}");
+    assert!(max_d_live < 1e-4, "host KV bank vs live VRAM restore must be exact: {max_d_live:.6}");
+    assert!(max_d_cold < 0.05, "host KV bank vs cold chunking drift too large: {max_d_cold:.6}");
+
+    // Overwrite live VRAM again, then test greedy MTP generation restored from host KV bank!
+    let _ = eng.chat_stream(&churn, 4, None, &mut |_| true)?;
+    eng.set_prompt_hints(prefix_cache::PromptHints {
+        base_end: Some(21),
+        breakpoints: vec![45],
+        session_key: Some(101),
+        ..Default::default()
+    });
+    let (hb_toks, _) = eng.chat_stream(&prompt_a_turn2, 10, None, &mut |_| true)?;
+    assert!(eng.last_prefix_hit() >= 62, "expected host-bank chat hit >= 62, got {}", eng.last_prefix_hit());
+    assert_eq!(hb_toks, live_toks, "host KV bank restored MTP tokens differ from live VRAM restore!");
+
+    // 6. Test non-multiple-of-4 Structural(45) restore from host bank (mutate token 46!):
+    //    Compare live-VRAM restore at 45 vs host-bank restore at 45!
+    let mut mutated_46 = prompt_a.clone();
+    mutated_46[46] = if mutated_46[46] == 70 { 71 } else { 70 };
+    eng.reset()?;
+    eng.set_prompt_hints(prefix_cache::PromptHints {
+        base_end: Some(21),
+        breakpoints: vec![45],
+        session_key: Some(101),
+        ..Default::default()
+    });
+    let _ = eng.chat_stream(&prompt_a, 4, None, &mut |_| true)?;
+    let (live_mut_logits, live_mut_hit) = eng.eval_logits(&mutated_46)?;
+    assert_eq!(live_mut_hit, 45);
+    let _ = eng.chat_stream(&churn, 4, None, &mut |_| true)?; // overwrite VRAM!
+    let (mut_logits, mut_hit) = eng.eval_logits(&mutated_46)?;
+    assert_eq!(mut_hit, 45, "expected exact Structural(45) anchor hit from host bank, got {mut_hit}");
+    let max_d_mut = live_mut_logits
+        .iter()
+        .zip(&mut_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!("Qwen4 TP=2 Structural(45) host-bank vs live: max_diff={max_d_mut:.6}");
+    assert!(max_d_mut < 1e-4, "Structural(45) host-bank restore logit drift: max_diff={max_d_mut:.6}");
+
+    // 7. Churn 4 unrelated throwaway sessions -> PinnedBase(21) MUST survive in dedicated base_bank!
+    for s in 0..4u32 {
+        let u: Vec<u32> = (0..40).map(|i| ((i * (s as usize + 17) + s as usize * 9 + 5) % 88 + 2) as u32).collect();
+        eng.set_prompt_hints(prefix_cache::PromptHints {
+            base_end: Some(19),
+            breakpoints: Vec::new(),
+            session_key: Some(300 + s as u64),
+            ..Default::default()
+        });
+        let _ = eng.chat_stream(&u, 3, None, &mut |_| true)?;
+    }
+    let mut compacted = base.clone();
+    compacted.extend([80, 81, 82, 83, 84, 85, 86, 87, 88]);
+    let (_, comp_hit) = eng.eval_logits(&compacted)?;
+    assert_eq!(comp_hit, 21, "PinnedBase(21) must survive 4 throwaway sessions, got {comp_hit}");
+    Ok(())
+}
+

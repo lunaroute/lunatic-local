@@ -47,6 +47,8 @@ pub struct InklingMessage {
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<InklingToolCall>,
     pub tool_call_id: Option<String>,
+    /// True when the client attached Anthropic-style `cache_control` to this message or a block inside it.
+    pub cache_control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,6 +370,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
         let mut anth_thinking = String::new();
         let mut anth_tool_results: Vec<InklingMessage> = Vec::new();
         let mut had_tool_results = false;
+        let mut cache_control = m.get("cache_control").is_some_and(|v| !v.is_null());
         match m.get("content") {
             Some(Value::String(s)) => {
                 text.push_str(s);
@@ -379,6 +382,10 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                     if let Some(s) = b.as_str() {
                         text.push_str(s);
                         continue;
+                    }
+                    let block_cc = b.get("cache_control").is_some_and(|v| !v.is_null());
+                    if block_cc {
+                        cache_control = true;
                     }
                     let bt = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                     match bt {
@@ -408,6 +415,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                                 role: "tool".to_string(),
                                 content: Some(res_txt),
                                 tool_call_id: tcid,
+                                cache_control: block_cc,
                                 ..Default::default()
                             });
                         }
@@ -460,6 +468,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
             reasoning_content: rc,
             tool_calls,
             tool_call_id,
+            cache_control,
         });
     }
     out
@@ -513,6 +522,15 @@ fn emit_tool_header(segs: &mut Vec<EncodeSegment>, role_tok: &str, name: Option<
     }
 }
 
+#[derive(Default)]
+struct InkSegMarks {
+    base_end_seg: Option<usize>,
+    first_turn_end_seg: Option<usize>,
+    last_asst_end_seg: Option<usize>,
+    pre_gen_seg: Option<usize>,
+    cache_control_segs: Vec<usize>,
+}
+
 /// Build the exact segment sequence matching the Inkling GGUF chat template (+ generation prompt).
 pub fn encode_inkling_segments(
     messages: &[InklingMessage],
@@ -520,9 +538,19 @@ pub fn encode_inkling_segments(
     reasoning_effort: Option<&str>,
     add_generation_prompt: bool,
 ) -> Vec<EncodeSegment> {
+    encode_inkling_segments_marked(messages, tools, reasoning_effort, add_generation_prompt).0
+}
+
+fn encode_inkling_segments_marked(
+    messages: &[InklingMessage],
+    tools: Option<&Value>,
+    reasoning_effort: Option<&str>,
+    add_generation_prompt: bool,
+) -> (Vec<EncodeSegment>, InkSegMarks) {
     let specs = canonical_tool_specs(tools);
     let effort_str = inkling_effort_str(reasoning_effort);
     let mut segs = Vec::with_capacity(messages.len() * 6 + 16);
+    let mut marks = InkSegMarks::default();
 
     if !specs.is_empty() {
         sp(&mut segs, MSG_SYSTEM);
@@ -543,14 +571,16 @@ pub fn encode_inkling_segments(
         }
     }
 
+    let last_asst_idx = messages.iter().rposition(|m| m.role == "assistant");
     let mut effort_emitted = false;
-    for m in messages {
+    for (mi, m) in messages.iter().enumerate() {
         if !effort_emitted && m.role != "system" {
             sp(&mut segs, MSG_SYSTEM);
             sp(&mut segs, CONTENT_TEXT);
             dt(&mut segs, &format!("Thinking effort level: {effort_str}"));
             sp(&mut segs, END_MESSAGE);
             effort_emitted = true;
+            marks.base_end_seg = Some(segs.len());
         }
 
         let role_tok = match m.role.as_str() {
@@ -612,6 +642,17 @@ pub fn encode_inkling_segments(
         if m.role == "assistant" {
             sp(&mut segs, CONTENT_MODEL_END_SAMPLING);
         }
+
+        let seg_end = segs.len();
+        if effort_emitted && marks.first_turn_end_seg.is_none() {
+            marks.first_turn_end_seg = Some(seg_end);
+        }
+        if Some(mi) == last_asst_idx && mi + 1 < messages.len() {
+            marks.last_asst_end_seg = Some(seg_end);
+        }
+        if m.cache_control {
+            marks.cache_control_segs.push(seg_end);
+        }
     }
 
     if !effort_emitted {
@@ -619,9 +660,14 @@ pub fn encode_inkling_segments(
         sp(&mut segs, CONTENT_TEXT);
         dt(&mut segs, &format!("Thinking effort level: {effort_str}"));
         sp(&mut segs, END_MESSAGE);
+        marks.base_end_seg = Some(segs.len());
     }
 
     if add_generation_prompt {
+        // Anchor right before the generation prompt scaffolding (`<|message_model|><|content_thinking|>...`):
+        // effort=0 injects `"Respond directly."` and tool-call turns skip thinking, so the post-generation-prompt
+        // tail is not always echoed into Turn N+1's history, whereas `pre_gen_seg` is always an exact prefix.
+        marks.pre_gen_seg = Some(segs.len());
         if effort_str == "0" {
             sp(&mut segs, MSG_MODEL);
             sp(&mut segs, CONTENT_THINKING);
@@ -634,7 +680,7 @@ pub fn encode_inkling_segments(
             sp(&mut segs, CONTENT_THINKING);
         }
     }
-    segs
+    (segs, marks)
 }
 
 pub fn render_inkling_tokens(
@@ -643,12 +689,51 @@ pub fn render_inkling_tokens(
     tools: Option<&Value>,
     reasoning_effort: Option<&str>,
 ) -> Result<Vec<u32>> {
-    let segs = encode_inkling_segments(messages, tools, reasoning_effort, true);
+    render_inkling_tokens_with_hints(tok, messages, tools, reasoning_effort).map(|(ids, _)| ids)
+}
+
+pub fn render_inkling_tokens_with_hints(
+    tok: &Tokenizer,
+    messages: &[InklingMessage],
+    tools: Option<&Value>,
+    reasoning_effort: Option<&str>,
+) -> Result<(Vec<u32>, prefix_cache::PromptHints)> {
+    let (segs, marks) = encode_inkling_segments_marked(messages, tools, reasoning_effort, true);
     let mut ids = Vec::new();
-    for s in &segs {
+    let mut base_end = None;
+    let mut pre_gen_end = None;
+    let mut first_turn_end = None;
+    let mut breakpoints = Vec::new();
+    for (si, s) in segs.iter().enumerate() {
         ids.extend(tok.tokenize_segment(&s.text, s.allow_special)?);
+        let seg_after = si + 1;
+        if marks.base_end_seg == Some(seg_after) {
+            base_end = Some(ids.len());
+        }
+        if marks.pre_gen_seg == Some(seg_after) {
+            pre_gen_end = Some(ids.len());
+        }
+        if marks.first_turn_end_seg == Some(seg_after) {
+            first_turn_end = Some(ids.len());
+        }
+        if marks.last_asst_end_seg == Some(seg_after)
+            || marks.cache_control_segs.contains(&seg_after)
+        {
+            breakpoints.push(ids.len());
+        }
     }
-    Ok(ids)
+    breakpoints.sort_unstable();
+    breakpoints.dedup();
+    let hash_end = first_turn_end.or(base_end).unwrap_or(ids.len()).min(2048).min(ids.len());
+    let hints = prefix_cache::PromptHints {
+        // Only pin a constant base when there is a real system/tools block (>= 64 tokens),
+        // not a bare 15-token `"Thinking effort level: X"` header.
+        base_end: base_end.filter(|&b| b >= 64),
+        pre_gen_end,
+        breakpoints,
+        session_key: prefix_cache::session_key_from_tokens(&ids[..hash_end]),
+    };
+    Ok((ids, hints))
 }
 
 pub fn render_inkling_string(

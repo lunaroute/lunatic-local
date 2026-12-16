@@ -685,6 +685,8 @@ pub struct FlintCuda {
     d_kv_glob: DeviceBuffer,
     prefix_slots: Vec<FlintPrefixSlot>,
     next_prefix_evict: usize,
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
     graph_m1: Option<GraphExec>,
@@ -867,6 +869,8 @@ impl FlintCuda {
             d_kv_glob,
             prefix_slots,
             next_prefix_evict: 0,
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
             graph_m1: None,
@@ -942,8 +946,33 @@ impl FlintCuda {
         Ok(())
     }
 
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
+        self.prefix_slots
+            .iter()
+            .filter(|ps| {
+                let l = ps.tokens.len();
+                l > 0
+                    && l < prompt.len()
+                    && prompt[..l] == ps.tokens[..l]
+                    && self.gpu_kv_tokens.len() >= l
+                    && self.gpu_kv_tokens[..l] == ps.tokens[..l]
+            })
+            .map(|ps| ps.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32]) -> Result<usize> {
         let mut best: Option<(usize, usize)> = None;
+        let mut had_kv_evicted = false;
         for (si, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
             if l == 0 || l >= prompt.len() {
@@ -953,12 +982,22 @@ impl FlintCuda {
                 continue;
             }
             if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l] {
+                had_kv_evicted = true;
                 continue;
             }
             if best.map(|(_, bl)| l > bl).unwrap_or(true) {
                 best = Some((si, l));
             }
         }
+        let restored = best.map(|(_, l)| l).unwrap_or(0);
+        self.last_prefix_report = prefix_cache::build_simple_report(
+            prompt,
+            restored,
+            self.prefix_slots.iter().map(|s| s.tokens.as_slice()),
+            false,
+            had_kv_evicted && restored == 0,
+            false,
+        );
         let Some((si, l)) = best else {
             self.reset()?;
             return Ok(0);

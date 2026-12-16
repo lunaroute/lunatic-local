@@ -84,9 +84,11 @@ pub fn responses_input_to_chat(v: &Value) -> Result<(Value, Value), String> {
                         let role = if raw_role == "developer" { "system" } else { raw_role };
                         let content = convert_content(item.get("content"));
                         if role == "assistant" && !pending_reasoning.is_empty() {
-                            messages.push(json!({"role": "assistant", "content": content, "reasoning_content": pending_reasoning}));
-                            pending_reasoning.clear();
+                            messages.push(json!({"role": "assistant", "content": content, "reasoning_content": std::mem::take(&mut pending_reasoning)}));
                         } else {
+                            if role != "assistant" {
+                                pending_reasoning.clear();
+                            }
                             messages.push(json!({"role": role, "content": content}));
                         }
                     }
@@ -116,7 +118,16 @@ pub fn responses_input_to_chat(v: &Value) -> Result<(Value, Value), String> {
                             Some("assistant")
                         );
                         if !last_is_assistant {
-                            messages.push(json!({"role": "assistant", "content": "", "tool_calls": []}));
+                            let mut asst = json!({"role": "assistant", "content": "", "tool_calls": []});
+                            if !pending_reasoning.is_empty() {
+                                asst["reasoning_content"] = json!(std::mem::take(&mut pending_reasoning));
+                            }
+                            messages.push(asst);
+                        } else if !pending_reasoning.is_empty() {
+                            let m = messages.last_mut().unwrap();
+                            let prev = m.get("reasoning_content").and_then(|r| r.as_str()).unwrap_or("");
+                            let extra = std::mem::take(&mut pending_reasoning);
+                            m["reasoning_content"] = json!(format!("{prev}{extra}"));
                         }
                         let m = messages.last_mut().unwrap();
                         if m.get("tool_calls").is_none() {
@@ -128,6 +139,7 @@ pub fn responses_input_to_chat(v: &Value) -> Result<(Value, Value), String> {
                             .push(json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": args}}));
                     }
                     "function_call_output" => {
+                        pending_reasoning.clear();
                         let call_id = item.get("call_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                         let output = match item.get("output") {
                             Some(Value::String(s)) => s.clone(),

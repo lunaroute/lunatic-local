@@ -60,7 +60,7 @@ fn prefix_cache_enabled() -> bool {
 }
 
 const PREFIX_CACHE_MAX_BYTES: usize = 1536 * 1024 * 1024; // 1.5 GiB
-const PREFIX_CACHE_MAX_ENTRIES: usize = 3;
+const PREFIX_CACHE_MAX_ENTRIES: usize = 6;
 
 /// Prefill-written state at a prefix boundary: conv planes, the SWA KV ring (whole,
 /// it wraps), full-attn KV rows `[0, p)` per visit, and the draft snapshot.
@@ -74,6 +74,7 @@ struct InklingPrefixEntry {
     full_k: Vec<Vec<u8>>,
     full_v: Vec<Vec<u8>>,
     draft: Option<crate::dspark_gpu::DraftPrefixSnapshot>,
+    kind: prefix_cache::AnchorKind,
     approx_bytes: usize,
     last_used_tick: u64,
 }
@@ -89,24 +90,58 @@ impl InklingPrefixCache {
         Self { entries: Vec::new(), total_bytes: 0, tick: 0 }
     }
 
-    /// Longest cached strict prefix of `ids`. An entry equal to `ids` is unusable
-    /// (no suffix to prefill, hence no logits for the first generated token).
-    fn find_best(&mut self, ids: &[u32]) -> Option<usize> {
+    /// Longest cached strict prefix of `ids` (requiring `e.draft.is_some()` when `need_draft`).
+    /// An entry equal to `ids` is unusable (no suffix to prefill, hence no logits for token 0).
+    fn find_best_with_report(
+        &mut self,
+        ids: &[u32],
+        need_draft: bool,
+    ) -> (Option<usize>, prefix_cache::PrefixReport) {
         let mut best: Option<(usize, usize)> = None;
+        let mut had_mode_mismatch = false;
         for (i, e) in self.entries.iter().enumerate() {
             let l = e.tokens.len();
             if l == 0 || l >= ids.len() {
                 continue;
             }
-            if ids[..l] == e.tokens[..] && best.map_or(true, |(_, bl)| l > bl) {
+            if ids[..l] != e.tokens[..] {
+                continue;
+            }
+            if need_draft && e.draft.is_none() {
+                had_mode_mismatch = true;
+                continue;
+            }
+            if best.map_or(true, |(_, bl)| l > bl) {
                 best = Some((i, l));
             }
         }
-        best.map(|(i, _)| {
+        let restored = best.map(|(_, l)| l).unwrap_or(0);
+        let report = prefix_cache::build_simple_report(
+            ids,
+            restored,
+            self.entries.iter().map(|e| e.tokens.as_slice()),
+            had_mode_mismatch && restored == 0,
+            false,
+            false,
+        );
+        let idx = best.map(|(i, _)| {
             self.tick += 1;
             self.entries[i].last_used_tick = self.tick;
             i
-        })
+        });
+        (idx, report)
+    }
+
+    fn reusable_len(&self, ids: &[u32], need_draft: bool) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                let l = e.tokens.len();
+                l > 0 && l < ids.len() && (!need_draft || e.draft.is_some()) && ids[..l] == e.tokens[..]
+            })
+            .map(|e| e.tokens.len())
+            .max()
+            .unwrap_or(0)
     }
 
     fn insert(&mut self, mut e: InklingPrefixEntry) {
@@ -116,11 +151,12 @@ impl InklingPrefixCache {
         self.tick += 1;
         e.last_used_tick = self.tick;
         if let Some(pos) = self.entries.iter().position(|x| x.tokens == e.tokens) {
-            // A draft-less re-insert (e.g. a sampled request) keeps the existing draft
+            // A draft-less re-insert (e.g. a decision or non-draft call) keeps the existing draft
             // snapshot: same tokens => same prefill-written draft state.
             if e.draft.is_none() {
                 e.draft = self.entries[pos].draft.take();
             }
+            e.kind = e.kind.max(self.entries[pos].kind);
             self.total_bytes = self.total_bytes.saturating_sub(self.entries[pos].approx_bytes);
             self.total_bytes += e.approx_bytes;
             self.entries[pos] = e;
@@ -134,7 +170,9 @@ impl InklingPrefixCache {
                 .entries
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, x)| x.last_used_tick)
+                .filter(|(_, x)| x.kind != prefix_cache::AnchorKind::PinnedBase || e.kind == prefix_cache::AnchorKind::PinnedBase)
+                .min_by_key(|(_, x)| (x.kind, x.last_used_tick))
+                .or_else(|| self.entries.iter().enumerate().min_by_key(|(_, x)| (x.kind, x.last_used_tick)))
                 .map(|(i, _)| i)
                 .unwrap();
             let removed = self.entries.swap_remove(victim);
@@ -381,6 +419,8 @@ pub struct InklingGpu {
     prefix_cache: RefCell<InklingPrefixCache>,
     /// Prefix length restored by the last `restore_prefix_or_reset` (0 = cold start).
     last_prefix_len: Cell<usize>,
+    prompt_hints: RefCell<prefix_cache::PromptHints>,
+    last_prefix_report: RefCell<prefix_cache::PrefixReport>,
 }
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
@@ -1503,6 +1543,8 @@ impl InklingGpu {
             elide_barriers: true,
             prefix_cache: RefCell::new(InklingPrefixCache::new()),
             last_prefix_len: Cell::new(0),
+            prompt_hints: RefCell::new(prefix_cache::PromptHints::default()),
+            last_prefix_report: RefCell::new(prefix_cache::PrefixReport::default()),
         })
     }
 
@@ -1604,12 +1646,37 @@ impl InklingGpu {
         self.last_prefix_len.get()
     }
 
+    pub fn set_prompt_hints(&self, hints: prefix_cache::PromptHints) {
+        *self.prompt_hints.borrow_mut() = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> prefix_cache::PrefixReport {
+        self.last_prefix_report.borrow().clone()
+    }
+
+    pub fn reusable_prefix_len(&self, ids: &[u32], has_draft: bool) -> usize {
+        if !prefix_cache_enabled() || self.n_seq_slots != 1 {
+            return 0;
+        }
+        self.prefix_cache.borrow().reusable_len(ids, has_draft)
+    }
+
     fn kvw2_u64(&self) -> u64 {
         (self.cfg.n_head_kv * self.cfg.head_dim / 2) as u64
     }
 
     /// Snapshot the prefill-written state (conv, SWA ring, full-attn rows `[0, p)`, draft).
     fn snapshot_prefix(&self, gpu: &Gpu, draft: Option<&DsparkGpu>, tokens: &[u32]) -> Result<InklingPrefixEntry> {
+        self.snapshot_prefix_with_kind(gpu, draft, tokens, prefix_cache::AnchorKind::PromptEnd)
+    }
+
+    fn snapshot_prefix_with_kind(
+        &self,
+        gpu: &Gpu,
+        draft: Option<&DsparkGpu>,
+        tokens: &[u32],
+        kind: prefix_cache::AnchorKind,
+    ) -> Result<InklingPrefixEntry> {
         let p = tokens.len();
         let kvw2 = self.kvw2_u64();
         let mut conv = vec![0u8; self.conv_state_bytes];
@@ -1659,6 +1726,7 @@ impl InklingGpu {
             full_k,
             full_v,
             draft: draft_snap,
+            kind,
             approx_bytes,
             last_used_tick: 0,
         })
@@ -1692,9 +1760,12 @@ impl InklingGpu {
                 ds.reset(gpu)?;
             }
             self.last_prefix_len.set(0);
+            *self.last_prefix_report.borrow_mut() = prefix_cache::PrefixReport::disabled(ids.len());
             return Ok(0);
         }
-        let best = self.prefix_cache.borrow_mut().find_best(ids);
+        let need_draft = draft.is_some();
+        let (best, report) = self.prefix_cache.borrow_mut().find_best_with_report(ids, need_draft);
+        *self.last_prefix_report.borrow_mut() = report;
         if let Some(idx) = best {
             let p = {
                 let cache = self.prefix_cache.borrow();
@@ -3246,6 +3317,8 @@ impl InklingGpu {
         // are deterministic positions and always <= the multi-turn common prefix (the prompt
         // tail is not token-boundary stable, so a full-position snapshot never matches).
         let p_len = prompt.len();
+        let base_end_hint = self.prompt_hints.borrow().base_end;
+        let mut base_snap: Option<InklingPrefixEntry> = None;
         let mut pending_snap: Option<InklingPrefixEntry> = None;
         if suffix.len() >= 16 || prefix > 0 {
             let (tok, _) = self.prefill_with_hook(
@@ -3256,7 +3329,19 @@ impl InklingGpu {
                 Some(|_taps: &Buf, cpos: u32, t: usize| -> Result<()> {
                     let boundary = cpos as usize + t;
                     if boundary < p_len {
-                        pending_snap = Some(self.snapshot_prefix(gpu, None, &prompt[..boundary])?);
+                        let is_base = base_end_hint.is_some_and(|b| {
+                            base_snap.is_none() && boundary >= b && (cpos as usize) < b
+                        });
+                        if is_base {
+                            base_snap = Some(self.snapshot_prefix_with_kind(
+                                gpu,
+                                None,
+                                &prompt[..boundary],
+                                prefix_cache::AnchorKind::PinnedBase,
+                            )?);
+                        } else {
+                            pending_snap = Some(self.snapshot_prefix(gpu, None, &prompt[..boundary])?);
+                        }
                     }
                     Ok(())
                 }),
@@ -3282,6 +3367,9 @@ impl InklingGpu {
         }
         // Insert the chunk-boundary snapshot (skipped on the GEMV step path, whose
         // GEMV-written KV is not bit-identical to a cold prefill's GEMM-written KV).
+        if let Some(snap) = base_snap {
+            self.prefix_cache.borrow_mut().insert(snap);
+        }
         if let Some(snap) = pending_snap {
             self.prefix_cache.borrow_mut().insert(snap);
         }
@@ -3353,6 +3441,8 @@ impl InklingGpu {
         let mut last_slot = 0usize;
         // Snapshot at the last chunk boundary < prompt.len() (see generate_stream).
         let p_len = prompt.len();
+        let base_end_hint = self.prompt_hints.borrow().base_end;
+        let mut base_snap: Option<InklingPrefixEntry> = None;
         let mut pending_snap: Option<InklingPrefixEntry> = None;
         if suffix.len() >= 16 || prefix > 0 {
             let mut inj_secs = 0.0f64;
@@ -3365,7 +3455,19 @@ impl InklingGpu {
                     inj_secs += draft.inject_from_taps(gpu, taps_buf, cpos, n_tok)?;
                     let boundary = cpos as usize + n_tok;
                     if boundary < p_len {
-                        pending_snap = Some(self.snapshot_prefix(gpu, Some(&*draft), &prompt[..boundary])?);
+                        let is_base = base_end_hint.is_some_and(|b| {
+                            base_snap.is_none() && boundary >= b && (cpos as usize) < b
+                        });
+                        if is_base {
+                            base_snap = Some(self.snapshot_prefix_with_kind(
+                                gpu,
+                                Some(&*draft),
+                                &prompt[..boundary],
+                                prefix_cache::AnchorKind::PinnedBase,
+                            )?);
+                        } else {
+                            pending_snap = Some(self.snapshot_prefix(gpu, Some(&*draft), &prompt[..boundary])?);
+                        }
                     }
                     Ok(())
                 }),
@@ -3396,6 +3498,9 @@ impl InklingGpu {
             }
         }
         // Insert the chunk-boundary snapshot (skipped on the GEMV step path).
+        if let Some(snap) = base_snap {
+            self.prefix_cache.borrow_mut().insert(snap);
+        }
         if let Some(snap) = pending_snap {
             self.prefix_cache.borrow_mut().insert(snap);
         }

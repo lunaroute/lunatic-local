@@ -642,6 +642,8 @@ pub struct Qwen35Gpu {
     pub has_mtp: bool,
     pub kv_q8: bool,
     pub last_prefix_hit: usize,
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     keep: Vec<Buf>,
     #[allow(dead_code)]
     pipes: Vec<Pipe>,
@@ -1425,6 +1427,8 @@ impl Qwen35Gpu {
             has_mtp,
             kv_q8,
             last_prefix_hit: 0,
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             keep,
             pipes,
             cmd_m1,
@@ -1520,6 +1524,34 @@ impl Qwen35Gpu {
         }
     }
 
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    pub fn reusable_prefix_len(&self, prompt: &[u32], with_mtp: bool) -> usize {
+        self.prefix_slots
+            .iter()
+            .filter(|ps| {
+                let l = ps.tokens.len();
+                l > 0
+                    && l < prompt.len()
+                    && (!with_mtp || !self.has_mtp || ps.has_mtp_h)
+                    && self.gpu_kv_tokens.len() >= l
+                    && self.gpu_kv_tokens[..l] == ps.tokens[..]
+                    && (!with_mtp
+                        || !self.has_mtp
+                        || (self.gpu_mtp_kv_tokens.len() >= l && self.gpu_mtp_kv_tokens[..l] == ps.tokens[..]))
+                    && prompt[..l] == ps.tokens[..]
+            })
+            .map(|ps| ps.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     fn save_prefix_ckpt(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
         if self.tok_hist.len() < 16 || self.gpu_kv_tokens.len() < self.tok_hist.len() {
             return Ok(());
@@ -1534,43 +1566,68 @@ impl Qwen35Gpu {
             idx
         };
         let ps = &mut self.prefix_slots[slot_idx];
+        let exact_same = ps.tokens == self.tok_hist;
+        let prev_has_mtp = exact_same && ps.has_mtp_h;
         let gdn_off = (self.live_slot * self.gdn_state_bytes) as u64;
         let conv_off = (self.live_slot * self.gdn_conv_bytes) as u64;
         let e_bytes = (self.cfg.n_embd as usize * 4) as u64;
-        let mut items = vec![
-            Item::Copy(&self.keep[self.i_gdn_state], gdn_off, &self.keep[ps.i_gdn_state], 0, self.gdn_state_bytes as u64),
-            Item::Copy(&self.keep[self.i_gdn_conv], conv_off, &self.keep[ps.i_gdn_conv], 0, self.gdn_conv_bytes as u64),
-        ];
-        if with_mtp && self.has_mtp {
+        let mut items = Vec::with_capacity(3);
+        if !exact_same {
+            items.push(Item::Copy(&self.keep[self.i_gdn_state], gdn_off, &self.keep[ps.i_gdn_state], 0, self.gdn_state_bytes as u64));
+            items.push(Item::Copy(&self.keep[self.i_gdn_conv], conv_off, &self.keep[ps.i_gdn_conv], 0, self.gdn_conv_bytes as u64));
+        }
+        if with_mtp && self.has_mtp && !prev_has_mtp {
             items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, e_bytes));
         }
-        gpu.run_items(&items, 1)?;
-        ps.tokens.clear();
-        ps.tokens.extend_from_slice(&self.tok_hist);
-        ps.has_mtp_h = with_mtp && self.has_mtp;
+        if !items.is_empty() {
+            gpu.run_items(&items, 1)?;
+        }
+        if !exact_same {
+            ps.tokens.clear();
+            ps.tokens.extend_from_slice(&self.tok_hist);
+        }
+        ps.has_mtp_h = prev_has_mtp || (with_mtp && self.has_mtp);
         Ok(())
     }
 
     pub fn restore_prefix_or_reset(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool) -> Result<usize> {
         let mut best: Option<(usize, usize)> = None;
+        let mut had_mode_mismatch = false;
+        let mut had_kv_evicted = false;
         for (i, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
             if l == 0 || l >= prompt.len() {
                 continue;
             }
-            if with_mtp && self.has_mtp && !ps.has_mtp_h {
+            if prompt[..l] != ps.tokens[..] {
                 continue;
             }
             if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..] {
+                had_kv_evicted = true;
                 continue;
             }
-            if with_mtp && self.has_mtp && (self.gpu_mtp_kv_tokens.len() < l || self.gpu_mtp_kv_tokens[..l] != ps.tokens[..]) {
+            if with_mtp
+                && self.has_mtp
+                && (!ps.has_mtp_h
+                    || self.gpu_mtp_kv_tokens.len() < l
+                    || self.gpu_mtp_kv_tokens[..l] != ps.tokens[..])
+            {
+                had_mode_mismatch = true;
                 continue;
             }
-            if prompt[..l] == ps.tokens[..] && best.map(|(_, bl)| l > bl).unwrap_or(true) {
+            if best.map(|(_, bl)| l > bl).unwrap_or(true) {
                 best = Some((i, l));
             }
         }
+        let restored = best.map(|(_, l)| l).unwrap_or(0);
+        self.last_prefix_report = prefix_cache::build_simple_report(
+            prompt,
+            restored,
+            self.prefix_slots.iter().map(|s| s.tokens.as_slice()),
+            had_mode_mismatch && restored == 0,
+            had_kv_evicted && restored == 0,
+            false,
+        );
         let Some((idx, l)) = best else {
             self.clear_live_state(gpu)?;
             self.gpu_kv_tokens.clear();
@@ -1596,7 +1653,9 @@ impl Qwen35Gpu {
         if with_mtp && self.has_mtp {
             self.gpu_mtp_kv_tokens.truncate(l);
         } else {
-            self.gpu_mtp_kv_tokens.clear();
+            // Mode-decoupling invariant: never wipe valid MTP KV prefix on non-MTP restores!
+            let keep = prefix_cache::longest_common_prefix(&self.gpu_mtp_kv_tokens, &prompt[..l]);
+            self.gpu_mtp_kv_tokens.truncate(keep);
         }
         self.last_prefix_hit = l;
         Ok(l)

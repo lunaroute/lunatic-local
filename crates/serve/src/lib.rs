@@ -105,10 +105,27 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => Ok(0),
         }
     }
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        if let Self::Engine(r) = self {
+            r.set_prompt_hints(hints);
+        }
+    }
+    pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
+        match self {
+            Self::Engine(r) => r.reusable_prefix_len(prompt),
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
+        }
+    }
     pub fn last_prefix_hit(&self) -> usize {
         match self {
             Self::Engine(r) => r.last_prefix_hit(),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
+        }
+    }
+    pub fn last_prefix_report(&self) -> prefix_cache::PrefixReport {
+        match self {
+            Self::Engine(r) => r.last_prefix_report(),
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => prefix_cache::PrefixReport::default(),
         }
     }
     pub fn chat_stream(
@@ -1305,15 +1322,72 @@ impl Engine {
             .map(|(n, _)| n)
     }
 
-    /// Prompt tokens a request would have to prefill if it ran now (prompt minus the reusable cached prefix).
-    /// Only Metal/Vulkan Qwen4 keeps a queryable prefix cache; elsewhere the whole prompt counts.
-    pub fn uncached_tokens(&self, ids: &[u32]) -> usize {
-        #[cfg(feature = "vulkan")]
-        if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, nd), .. } = &self.backend {
-            let use_mtp = q4.dflash2.is_none() && q4.has_mtp && *nd > 0 && q4.batch_m >= 2;
-            return ids.len() - q4.reusable_prefix_len_with_mtp(ids, use_mtp).min(ids.len());
+    /// Supply structural prompt boundary hints (`base_end`, `cache_control` breakpoints, session affinity)
+    /// for the next prefix-cached prefill call.
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        let _ = &hints;
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => match graph {
+                ModelGraph::Qwen(_, _) => {}
+                ModelGraph::Qwen35Metal(qm) => qm.set_prompt_hints(hints),
+                ModelGraph::Qwen35(q35, _) => q35.set_prompt_hints(hints),
+                ModelGraph::Qwen4(q4, _) => q4.set_prompt_hints(hints),
+                ModelGraph::Flint(fl) => fl.set_prompt_hints(hints),
+                ModelGraph::Inkling(ig, _) => ig.set_prompt_hints(hints),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(runner) => runner.set_prompt_hints(hints),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
         }
-        ids.len()
+    }
+
+    /// Attributed prefix-cache lookup report from the most recent generation or eval call.
+    pub fn last_prefix_report(&self) -> prefix_cache::PrefixReport {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => match graph {
+                ModelGraph::Qwen(_, _) => prefix_cache::PrefixReport::default(),
+                ModelGraph::Qwen35Metal(qm) => qm.last_prefix_report().clone(),
+                ModelGraph::Qwen35(q35, _) => q35.last_prefix_report().clone(),
+                ModelGraph::Qwen4(q4, _) => q4.last_prefix_report().clone(),
+                ModelGraph::Flint(fl) => fl.last_prefix_report().clone(),
+                ModelGraph::Inkling(ig, _) => ig.last_prefix_report(),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(runner) => runner.last_prefix_report(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    /// Cached prefix tokens that would be reused if `ids` ran right now (CPU-only, across all backends).
+    pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
+        let _ = ids;
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => match graph {
+                ModelGraph::Qwen(_, _) => 0,
+                ModelGraph::Qwen35Metal(qm) => qm.reusable_prefix_len(ids),
+                ModelGraph::Qwen35(q35, nd) => q35.reusable_prefix_len(ids, q35.has_mtp && *nd > 0),
+                ModelGraph::Qwen4(q4, nd) => {
+                    let use_mtp = q4.dflash2.is_none() && q4.has_mtp && *nd > 0 && q4.batch_m >= 2;
+                    q4.reusable_prefix_len_with_mtp(ids, use_mtp)
+                }
+                ModelGraph::Flint(fl) => fl.reusable_prefix_len(ids),
+                ModelGraph::Inkling(ig, dspark) => ig.reusable_prefix_len(ids, dspark.is_some()),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(runner) => runner.reusable_prefix_len(ids),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    /// Prompt tokens a request would have to prefill if it ran now (prompt minus the reusable cached prefix).
+    pub fn uncached_tokens(&self, ids: &[u32]) -> usize {
+        ids.len() - self.reusable_prefix_len(ids).min(ids.len())
     }
 
     /// Generate up to `max_new` tokens, returning `(generated_count, cached_prefix_tokens)`.
@@ -1582,13 +1656,21 @@ pub struct QueuedGenReq {
     pub mm: Option<(String, Vec<Vec<u8>>)>,
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
+    pub prompt_hints: prefix_cache::PromptHints,
     pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    pub prefix_report_out: Option<Arc<Mutex<Option<prefix_cache::PrefixReport>>>>,
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
     pub enqueued_at: std::time::Instant,
     pub max_new: usize,
     pub sample: Option<(SampleCfg, u64)>,
     pub stops: Vec<u32>,
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
+}
+
+fn log_prefix_enabled() -> bool {
+    std::env::var("LUNATIC_LOG_PREFIX")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
 }
 
 /// Queue order (`LUNATIC_QUEUE`): `fifo` (default) or `sjf`, least uncached prefill first. The server runs one
@@ -1699,8 +1781,9 @@ pub fn drain_generation_queue(
             eng = engine.lock().unwrap();
         }
 
-        // Single-request fast path (preserves full DSpark + Suffix speed on greedy `c = 1`;
-        // on CUDA `--slots > 1` with `temp > 0`, use continuous-batching slots so late arrivals join immediately!)
+        // Single-request fast path: preserves full DSpark/MTP spec + prefix caching on `c = 1`.
+        // On CUDA `--slots > 1` with `temp > 0`, only enter continuous batching early when `q_len == 1`
+        // if there is no draft head AND no reusable cached prefix (never discard a prefix hit!).
         let (q_len, front_is_mm, front_is_sampled_cuda) = {
             let q = queue.lock().unwrap();
             let is_mm = q.front().is_some_and(|r| r.mm.is_some());
@@ -1709,7 +1792,10 @@ pub fn drain_generation_queue(
                 {
                     matches!(&eng.backend, Backend::Cuda(_))
                         && max_slots > 1
-                        && q.front().is_some_and(|r| r.sample.is_some())
+                        && !eng.has_draft()
+                        && q.front().is_some_and(|r| {
+                            r.sample.is_some() && eng.reusable_prefix_len(&r.ids) == 0
+                        })
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
@@ -1735,6 +1821,10 @@ pub fn drain_generation_queue(
             let tx = item.tx;
             let cancel = item.cancel;
             if let Some((prompt_str, img_bytes_list)) = item.mm {
+                if let Some(ref rep_out) = item.prefix_report_out {
+                    *rep_out.lock().unwrap() =
+                        Some(prefix_cache::PrefixReport::disabled(item.ids.len()));
+                }
                 let res = (|| -> Result<usize> {
                     let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
                     for b in &img_bytes_list {
@@ -1766,6 +1856,7 @@ pub fn drain_generation_queue(
                 }
                 continue;
             }
+            eng.set_prompt_hints(item.prompt_hints);
             if let Ok((_, cached)) = eng.chat_tokens_with_opts(
                 &item.ids,
                 item.max_new,
@@ -1785,6 +1876,17 @@ pub fn drain_generation_queue(
             ) {
                 if let Some(ref c_out) = item.cached_out {
                     c_out.store(cached, std::sync::atomic::Ordering::Release);
+                }
+                let report = eng.last_prefix_report();
+                if log_prefix_enabled() {
+                    let tok = &eng.tok;
+                    eprintln!(
+                        "{}",
+                        report.format_log_line(|ids| tok.decode(ids).unwrap_or_default())
+                    );
+                }
+                if let Some(ref rep_out) = item.prefix_report_out {
+                    *rep_out.lock().unwrap() = Some(report);
                 }
             }
             #[cfg(feature = "vulkan")]

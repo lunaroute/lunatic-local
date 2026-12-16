@@ -31,6 +31,23 @@ fn full_json(v: Value) -> Response<Body> {
         .unwrap()
 }
 
+fn full_json_with_prefix(v: Value, report: Option<&prefix_cache::PrefixReport>) -> Response<Body> {
+    let mut b = Response::builder().header("content-type", "application/json");
+    if let Some(r) = report {
+        b = b
+            .header("x-lunatic-prefix-hit", r.restored_tokens.to_string())
+            .header("x-lunatic-prefix-lcp", r.best_lcp_tokens.to_string())
+            .header("x-lunatic-prefix-reason", r.reason.as_str());
+        if let Some(pos) = r.first_diff_pos {
+            b = b.header("x-lunatic-prefix-diverge-pos", pos.to_string());
+        }
+        if r.degraded_spec {
+            b = b.header("x-lunatic-prefix-degraded-spec", "true");
+        }
+    }
+    b.body(full_body(Bytes::from(v.to_string()))).unwrap()
+}
+
 fn err_resp(msg: &str, status: StatusCode) -> Response<Body> {
     Response::builder()
         .status(status)
@@ -273,6 +290,14 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
         .and_then(|v| v.to_str().ok())
         .map(|s| s.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let session_hdr = req
+        .headers()
+        .get("x-session-id")
+        .or_else(|| req.headers().get("x-lunatic-session"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(_) => Bytes::new(),
@@ -290,9 +315,11 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
             ctx.supports_vision,
         ))),
         ("POST", "/v1/completions") => completions(ctx, &body).await,
-        ("POST", "/v1/chat/completions") => chat_completions(ctx, &body).await,
-        ("POST", "/v1/responses") | ("POST", "/responses") => responses_openai(ctx, &body).await,
-        ("POST", "/v1/messages") => messages(ctx, &body).await,
+        ("POST", "/v1/chat/completions") => chat_completions(ctx, &body, session_hdr.as_deref()).await,
+        ("POST", "/v1/responses") | ("POST", "/responses") => {
+            responses_openai(ctx, &body, session_hdr.as_deref()).await
+        }
+        ("POST", "/v1/messages") => messages(ctx, &body, session_hdr.as_deref()).await,
         ("POST", "/v1/messages/count_tokens") => messages_count_tokens(ctx, &body).await,
         ("POST", "/v1/decisions") | ("POST", "/decisions") => decisions_openai(ctx, &body).await,
         ("POST", "/v1/systemone") | ("POST", "/systemone") => {
@@ -782,6 +809,24 @@ pub struct PreparedPrompt {
     pub inkling_thinking_open: bool,
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
+    pub prompt_hints: prefix_cache::PromptHints,
+}
+
+fn explicit_session_key(raw_body: Option<&Value>, session_hdr: Option<&str>) -> Option<u64> {
+    if let Some(h) = session_hdr {
+        if !h.is_empty() {
+            return Some(prefix_cache::fnv1a64(h.as_bytes()));
+        }
+    }
+    let v = raw_body?;
+    let key = v
+        .get("prompt_cache_key")
+        .and_then(|s| s.as_str())
+        .or_else(|| v.get("metadata").and_then(|m| m.get("user_id")).and_then(|s| s.as_str()))
+        .or_else(|| v.get("user").and_then(|s| s.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(prefix_cache::fnv1a64(key.as_bytes()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -857,8 +902,8 @@ pub fn prepare_prompt(
             r
         };
         let tools = raw_body.and_then(|v| v.get("tools"));
-        let (ids, mm, norm_eff) = if images.is_empty() {
-            let (ids, norm_eff) = crate::qwen4_chat::render_qwen4_tokens_with_preserve(
+        let (ids, mm, norm_eff, mut prompt_hints) = if images.is_empty() {
+            let (ids, norm_eff, hints) = crate::qwen4_chat::render_qwen4_tokens_with_hints(
                 tok,
                 &rich,
                 tools,
@@ -867,7 +912,7 @@ pub fn prepare_prompt(
                 preserve_thinking,
             )
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
-            (ids, None, norm_eff)
+            (ids, None, norm_eff, hints)
         } else {
             let (prompt, norm_eff) = crate::qwen4_chat::render_qwen4_string_with_images(
                 &rich,
@@ -877,8 +922,11 @@ pub fn prepare_prompt(
                 preserve_thinking,
             );
             let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
-            (est_ids, Some((prompt, images)), norm_eff)
+            (est_ids, Some((prompt, images)), norm_eff, prefix_cache::PromptHints::default())
         };
+        if let Some(sk) = explicit_session_key(raw_body, None) {
+            prompt_hints.session_key = Some(sk);
+        }
         let pred_text = parse_prediction_text(raw_body);
         let (prediction_tokens, shadow_views) = if mm.is_none() {
             build_shadow_views(tok, &req.messages, pred_text.as_deref())
@@ -895,6 +943,7 @@ pub fn prepare_prompt(
             inkling_thinking_open: false,
             prediction_tokens,
             shadow_views,
+            prompt_hints,
         });
     }
 
@@ -921,15 +970,19 @@ pub fn prepare_prompt(
             }
             msgs
         };
-        let (ids, mm) = if images.is_empty() {
-            let ids = crate::inkling_chat::render_inkling_tokens(tok, &rich, tools, eff)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
-            (ids, None)
+        let (ids, mm, mut prompt_hints) = if images.is_empty() {
+            let (ids, hints) =
+                crate::inkling_chat::render_inkling_tokens_with_hints(tok, &rich, tools, eff)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+            (ids, None, hints)
         } else {
             let prompt = crate::inkling_chat::render_inkling_string(&rich, tools, eff);
             let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
-            (est_ids, Some((prompt, images)))
+            (est_ids, Some((prompt, images)), prefix_cache::PromptHints::default())
         };
+        if let Some(sk) = explicit_session_key(raw_body, None) {
+            prompt_hints.session_key = Some(sk);
+        }
         let pred_text = parse_prediction_text(raw_body);
         let (prediction_tokens, shadow_views) = if mm.is_none() {
             build_shadow_views(tok, &req.messages, pred_text.as_deref())
@@ -946,6 +999,7 @@ pub fn prepare_prompt(
             inkling_thinking_open: effort_str != "0",
             prediction_tokens,
             shadow_views,
+            prompt_hints,
         });
     }
 
@@ -963,6 +1017,30 @@ pub fn prepare_prompt(
         let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
         (est_ids, Some((prompt, images)))
     };
+    let base_end = if mm.is_none() {
+        req.system.as_deref().and_then(|sys| {
+            let sys_block = match dialect {
+                ModelDialect::Flint => format!("<|system|>{sys}"),
+                _ => format!("<|im_start|>system\n{sys}<|im_end|>\n"),
+            };
+            tok.encode(&sys_block)
+                .ok()
+                .map(|v| v.len())
+                .filter(|&l| l >= prefix_cache::MIN_ANCHOR_LEN && l < ids.len() && ids[..l] == tok.encode(&sys_block).unwrap_or_default()[..])
+        })
+    } else {
+        None
+    };
+    let mut prompt_hints = prefix_cache::PromptHints {
+        base_end: base_end.filter(|&b| b >= 64),
+        pre_gen_end: None,
+        breakpoints: Vec::new(),
+        session_key: explicit_session_key(raw_body, None)
+            .or_else(|| prefix_cache::session_key_from_tokens(&ids[..ids.len().min(2048)])),
+    };
+    if let Some(sk) = explicit_session_key(raw_body, None) {
+        prompt_hints.session_key = Some(sk);
+    }
     let mut stops = vec![tok.eos()];
     if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint) {
         stops.extend_from_slice(extra_stops);
@@ -981,6 +1059,7 @@ pub fn prepare_prompt(
         inkling_thinking_open: false,
         prediction_tokens,
         shadow_views,
+        prompt_hints,
     })
 }
 
@@ -988,6 +1067,7 @@ struct Job {
     max_new: usize,
     prompt_tokens: usize,
     cached_tokens: Arc<AtomicUsize>,
+    prefix_report: Arc<Mutex<Option<prefix_cache::PrefixReport>>>,
     cancel: Arc<AtomicBool>,
     tok: Arc<tokenizer::Tokenizer>,
     model: String,
@@ -1006,11 +1086,13 @@ fn enqueue_prepared(
 ) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
     let cached_tokens = Arc::new(AtomicUsize::new(0));
+    let prefix_report = Arc::new(Mutex::new(None));
     let cancel = Arc::new(AtomicBool::new(false));
     let job = Arc::new(Job {
         max_new,
         prompt_tokens: prepared.ids.len(),
         cached_tokens: cached_tokens.clone(),
+        prefix_report: prefix_report.clone(),
         cancel: cancel.clone(),
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
@@ -1028,7 +1110,9 @@ fn enqueue_prepared(
         mm: prepared.mm,
         prediction_tokens: prepared.prediction_tokens,
         shadow_views: prepared.shadow_views,
+        prompt_hints: prepared.prompt_hints,
         cached_out: Some(cached_tokens),
+        prefix_report_out: Some(prefix_report),
         cancel,
         enqueued_at: std::time::Instant::now(),
         max_new,
@@ -1669,7 +1753,16 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
     }
     let mut stop_ids = vec![ctx.tok.eos()];
     stop_ids.extend_from_slice(&ctx.extra_stops);
-    let prepared = PreparedPrompt { ids, mm: None, stops: stop_ids, qwen4_thinking_open: false, inkling_thinking_open: false, prediction_tokens: None, shadow_views: Vec::new() };
+    let prepared = PreparedPrompt {
+        ids,
+        mm: None,
+        stops: stop_ids,
+        qwen4_thinking_open: false,
+        inkling_thinking_open: false,
+        prediction_tokens: None,
+        shadow_views: Vec::new(),
+        prompt_hints: prefix_cache::PromptHints::default(),
+    };
     let (job, rx) = enqueue_prepared(ctx, prepared, max_new, sample_of(&v));
     let id = format!("cmpl-{}", rand_id());
     let model = job.model.clone();
@@ -1731,7 +1824,11 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
 
 // ---- OpenAI /v1/chat/completions ----
 
-async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+async fn chat_completions(
+    ctx: Arc<SrvCtx>,
+    body: &Bytes,
+    session_hdr: Option<&str>,
+) -> anyhow::Result<Response<Body>> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -1767,7 +1864,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         .and_then(|o| o.get("include_usage"))
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let prepared = match prepare_prompt(
+    let mut prepared = match prepare_prompt(
         &ctx.tok,
         ctx.dialect,
         ctx.is_qwen4,
@@ -1780,6 +1877,9 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
+    if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
+        prepared.prompt_hints.session_key = Some(sk);
+    }
     let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
@@ -1852,7 +1952,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             finish
         };
         let cached = job.cached_tokens.load(Ordering::Acquire);
-        Ok(full_json(json!({
+        let rep = job.prefix_report.lock().unwrap().clone();
+        Ok(full_json_with_prefix(json!({
             "id": id,
             "object": "chat.completion",
             "created": unix_now(),
@@ -1861,7 +1962,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": ids.len(),
                       "total_tokens": job.prompt_tokens + ids.len(),
                       "prompt_tokens_details": {"cached_tokens": cached}}
-        })))
+        }), rep.as_ref()))
     } else if job.is_inkling {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
         let mut ids: Vec<u32> = Vec::new();
@@ -1920,7 +2021,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             finish
         };
         let cached = job.cached_tokens.load(Ordering::Acquire);
-        Ok(full_json(json!({
+        let rep = job.prefix_report.lock().unwrap().clone();
+        Ok(full_json_with_prefix(json!({
             "id": id,
             "object": "chat.completion",
             "created": unix_now(),
@@ -1929,7 +2031,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": ids.len(),
                       "total_tokens": job.prompt_tokens + ids.len(),
                       "prompt_tokens_details": {"cached_tokens": cached}}
-        })))
+        }), rep.as_ref()))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
         let mut text = String::new();
@@ -1941,7 +2043,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         guard.disarm();
         let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
         let cached = job.cached_tokens.load(Ordering::Acquire);
-        Ok(full_json(json!({
+        let rep = job.prefix_report.lock().unwrap().clone();
+        Ok(full_json_with_prefix(json!({
             "id": id,
             "object": "chat.completion",
             "created": unix_now(),
@@ -1951,7 +2054,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
                       "total_tokens": job.prompt_tokens + n,
                       "prompt_tokens_details": {"cached_tokens": cached}}
-        })))
+        }), rep.as_ref()))
     }
 }
 
@@ -2046,7 +2149,11 @@ fn stamp_output_ids(output: &mut [Value]) {
     }
 }
 
-async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+async fn responses_openai(
+    ctx: Arc<SrvCtx>,
+    body: &Bytes,
+    session_hdr: Option<&str>,
+) -> anyhow::Result<Response<Body>> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -2085,6 +2192,8 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         "messages": messages_val,
         "tools": tools_val,
         "reasoning_effort": effort,
+        "prompt_cache_key": v.get("prompt_cache_key"),
+        "user": v.get("user"),
     });
     let req = GenReq {
         messages: msgs,
@@ -2094,7 +2203,7 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         stream,
         reasoning_effort: effort,
     };
-    let prepared = match prepare_prompt(
+    let mut prepared = match prepare_prompt(
         &ctx.tok,
         ctx.dialect,
         ctx.is_qwen4,
@@ -2107,6 +2216,9 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
+    if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
+        prepared.prompt_hints.session_key = Some(sk);
+    }
     let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
     let id = format!("resp_{}", rand_id());
     let model = job.model.clone();
@@ -2136,6 +2248,19 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
                 .map(|(i, (n, a))| (i, n, Value::Object(a)))
                 .collect();
             (parsed.reasoning_content, parsed.content, calls)
+        } else if job.is_inkling {
+            let parsed = crate::inkling_chat::parse_inkling_generated_ids(
+                &job.tok,
+                &ids,
+                job.inkling_thinking_open,
+            );
+            let calls: Vec<(usize, String, Value)> = parsed
+                .tool_calls
+                .into_iter()
+                .enumerate()
+                .map(|(i, (n, a))| (i, n, Value::Object(a)))
+                .collect();
+            (parsed.reasoning_content, parsed.content, calls)
         } else {
             (None, Some(job.tok.decode(&ids).unwrap_or_default()), Vec::new())
         };
@@ -2143,8 +2268,9 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         stamp_output_ids(&mut output);
         let incomplete = finish == "length";
         let cached = job.cached_tokens.load(Ordering::Acquire);
+        let rep = job.prefix_report.lock().unwrap().clone();
         let n = ids.len();
-        Ok(full_json(json!({
+        Ok(full_json_with_prefix(json!({
             "id": id,
             "object": "response",
             "created_at": unix_now(),
@@ -2160,7 +2286,7 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             },
             "incomplete_details": if incomplete { json!({"reason": "max_output_tokens"}) } else { Value::Null },
             "error": Value::Null,
-        })))
+        }), rep.as_ref()))
     }
 }
 
@@ -2244,8 +2370,8 @@ async fn sse_responses(
         &job.tok,
         job.is_qwen4,
         job.qwen4_thinking_open,
-        false,
-        false,
+        job.is_inkling,
+        job.inkling_thinking_open,
         job.max_new,
         Vec::new(),
         rx,
@@ -2393,7 +2519,11 @@ async fn messages_count_tokens(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result
     Ok(full_json(json!({"input_tokens": prepared.ids.len()})))
 }
 
-async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+async fn messages(
+    ctx: Arc<SrvCtx>,
+    body: &Bytes,
+    session_hdr: Option<&str>,
+) -> anyhow::Result<Response<Body>> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -2432,7 +2562,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
     }
     let stream = req.stream;
-    let prepared = match prepare_prompt(
+    let mut prepared = match prepare_prompt(
         &ctx.tok,
         ctx.dialect,
         ctx.is_qwen4,
@@ -2445,6 +2575,9 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
+    if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
+        prepared.prompt_hints.session_key = Some(sk);
+    }
     let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
@@ -2457,52 +2590,63 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             sse_anthropic(j, rx, stop_seqs, &sx, &id2, &model2).await;
         });
         Ok(resp)
-    } else if job.is_qwen4 {
+    } else if job.is_qwen4 || job.is_inkling {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut phase = Qwen4Phase::new(&job.tok, job.qwen4_thinking_open);
-        let mut c_dec = Utf8Decoder::new();
-        let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
         let mut matched_seq: Option<String> = None;
-        while let Some(t) = rx.recv().await {
-            ids.push(t);
-            if matches!(phase.step(t), Qwen4Action::Content) && !matcher.is_empty() {
-                if let Some(d) = c_dec.push_token(&job.tok, t) {
-                    if let StopStep::Matched { stop, .. } = matcher.push(&d) {
-                        matched_seq = Some(stop);
-                        break;
+        if job.is_qwen4 {
+            let mut phase = Qwen4Phase::new(&job.tok, job.qwen4_thinking_open);
+            let mut c_dec = Utf8Decoder::new();
+            let mut matcher = StopMatcher::new(stop_seqs.clone());
+            while let Some(t) = rx.recv().await {
+                ids.push(t);
+                if matches!(phase.step(t), Qwen4Action::Content) && !matcher.is_empty() {
+                    if let Some(d) = c_dec.push_token(&job.tok, t) {
+                        if let StopStep::Matched { stop, .. } = matcher.push(&d) {
+                            matched_seq = Some(stop);
+                            break;
+                        }
                     }
                 }
             }
+        } else {
+            while let Some(t) = rx.recv().await {
+                ids.push(t);
+            }
         }
         guard.disarm();
-        let mut parsed =
-            crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+        let (reasoning_content, mut content, tool_calls) = if job.is_qwen4 {
+            let p = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+            (p.reasoning_content, p.content, p.tool_calls)
+        } else {
+            let p = crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open);
+            (p.reasoning_content, p.content, p.tool_calls)
+        };
         if !stop_seqs.is_empty() {
-            if let Some(c) = parsed.content.take() {
+            if let Some(c) = content.take() {
                 if let Some((pos, stop)) = find_earliest_stop(&c, &stop_seqs) {
                     matched_seq = Some(stop.to_string());
-                    parsed.content = Some(c[..pos].to_string());
+                    content = Some(c[..pos].to_string());
                 } else {
-                    parsed.content = Some(c);
+                    content = Some(c);
                 }
             }
         }
         let mut blocks: Vec<Value> = Vec::new();
-        if let Some(rc) = parsed.reasoning_content {
+        if let Some(rc) = reasoning_content {
             if !rc.is_empty() {
                 blocks.push(json!({"type": "thinking", "thinking": rc, "signature": ""}));
             }
         }
-        if let Some(txt) = parsed.content {
-            if !txt.is_empty() || (blocks.is_empty() && parsed.tool_calls.is_empty()) {
+        if let Some(txt) = content {
+            if !txt.is_empty() || (blocks.is_empty() && tool_calls.is_empty()) {
                 blocks.push(json!({"type": "text", "text": txt}));
             }
-        } else if blocks.is_empty() && parsed.tool_calls.is_empty() {
+        } else if blocks.is_empty() && tool_calls.is_empty() {
             blocks.push(json!({"type": "text", "text": ""}));
         }
-        let has_tools = !parsed.tool_calls.is_empty();
-        for (idx, (name, args)) in parsed.tool_calls.into_iter().enumerate() {
+        let has_tools = !tool_calls.is_empty();
+        for (idx, (name, args)) in tool_calls.into_iter().enumerate() {
             blocks.push(json!({
                 "type": "tool_use",
                 "id": format!("toolu_{}_{}", rand_id(), idx),
@@ -2519,7 +2663,9 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         } else {
             ("end_turn", Value::Null)
         };
-        Ok(full_json(json!({
+        let cached = job.cached_tokens.load(Ordering::Acquire);
+        let rep = job.prefix_report.lock().unwrap().clone();
+        Ok(full_json_with_prefix(json!({
             "id": id,
             "type": "message",
             "role": "assistant",
@@ -2527,8 +2673,12 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             "content": blocks,
             "stop_reason": stop_reason,
             "stop_sequence": stop_seq_val,
-            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": ids.len()}
-        })))
+            "usage": {
+                "input_tokens": job.prompt_tokens,
+                "cache_read_input_tokens": cached,
+                "output_tokens": ids.len()
+            }
+        }), rep.as_ref()))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
         let mut text = String::new();
@@ -2543,7 +2693,9 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             None if n >= job.max_new => ("max_tokens", Value::Null),
             None => ("end_turn", Value::Null),
         };
-        Ok(full_json(json!({
+        let cached = job.cached_tokens.load(Ordering::Acquire);
+        let rep = job.prefix_report.lock().unwrap().clone();
+        Ok(full_json_with_prefix(json!({
             "id": id,
             "type": "message",
             "role": "assistant",
@@ -2551,8 +2703,12 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             "content": [{"type": "text", "text": text}],
             "stop_reason": stop_reason,
             "stop_sequence": stop_seq_val,
-            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": n}
-        })))
+            "usage": {
+                "input_tokens": job.prompt_tokens,
+                "cache_read_input_tokens": cached,
+                "output_tokens": n
+            }
+        }), rep.as_ref()))
     }
 }
 
@@ -2579,17 +2735,17 @@ async fn sse_anthropic(
         return;
     }
 
-    if job.is_qwen4 {
+    if job.is_qwen4 || job.is_inkling {
         // Track current open Anthropic block: 0 = none, 1 = thinking, 2 = text
         let mut cur_kind: u8 = 0;
         let mut next_idx: usize = 0;
         let sx_emit = sx.clone();
         let (n, finish) = drive_openai_chat_stream_inner(
             &job.tok,
-            true,
+            job.is_qwen4,
             job.qwen4_thinking_open,
-            false,
-            false,
+            job.is_inkling,
+            job.inkling_thinking_open,
             job.max_new,
             stop_seqs.clone(),
             rx,
@@ -2691,12 +2847,13 @@ async fn sse_anthropic(
         } else {
             ("end_turn", Value::Null)
         };
+        let cached = job.cached_tokens.load(Ordering::Acquire);
         let _ = sx
             .send_now(fmt_ev(
                 "message_delta",
                 json!({"type": "message_delta",
                        "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_val},
-                       "usage": {"output_tokens": n}}),
+                       "usage": {"output_tokens": n, "cache_read_input_tokens": cached}}),
             ))
             .await;
         let _ = sx.send_now(fmt_ev("message_stop", json!({"type": "message_stop"}))).await;
@@ -2733,12 +2890,13 @@ async fn sse_anthropic(
         None if n >= job.max_new => ("max_tokens", Value::Null),
         None => ("end_turn", Value::Null),
     };
+    let cached = job.cached_tokens.load(Ordering::Acquire);
     let _ = sx
         .send_now(fmt_ev(
             "message_delta",
             json!({"type": "message_delta",
                    "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_val},
-                   "usage": {"output_tokens": n}}),
+                   "usage": {"output_tokens": n, "cache_read_input_tokens": cached}}),
         ))
         .await;
     let _ = sx.send_now(fmt_ev("message_stop", json!({"type": "message_stop"}))).await;

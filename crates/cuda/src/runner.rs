@@ -253,14 +253,26 @@ pub(crate) struct MtpLayerSlot {
 
 pub const ADAPTIVE_WIDTH_BUCKETS: [usize; 6] = [1, 2, 3, 4, 6, 8];
 
+const INK_HOST_KV_PAGE_TOKS: usize = 4096;
+
+pub(crate) struct InkHostKvBank {
+    pub pages: Vec<crate::runtime::HostMappedBuffer>,
+}
+
 #[allow(dead_code)]
 pub(crate) struct PrefixCache {
     pub enabled: bool,
-    pub valid: bool,
-    pub has_mtp: bool,
-    pub tokens: Vec<u32>,
-    pub host_buf: Option<crate::runtime::HostMappedBuffer>,
+    pub index: prefix_cache::PrefixCacheIndex,
+    pub anchor_slots: Vec<Option<crate::runtime::HostMappedBuffer>>,
+    pub host_kv_banks: Vec<InkHostKvBank>,
+    pub target_global_kvs: Vec<(u64, u64, usize)>,
+    pub mtp_global_kvs: Vec<(u64, u64, usize)>,
+    pub mtp_page_off: usize,
+    pub page_bytes: usize,
+    pub host_bank_max_tokens: usize,
+    pub hints: prefix_cache::PromptHints,
     pub last_hit: usize,
+    pub last_report: prefix_cache::PrefixReport,
 }
 
 pub const MAX_SPEC_WIDTH: usize = 16;
@@ -1624,18 +1636,106 @@ impl InklingCuda {
             1
         };
         let pf_enabled = !env_flag("INK_NO_PREFIX_CACHE");
-        let pf_host_buf = if pf_enabled && ctx_len >= chunk * 2 {
-            crate::runtime::HostMappedBuffer::alloc_zeroed(&ctx, slot.local_state_bytes).ok()
+        let kv_dim = cfg.text.num_key_value_heads * cfg.text.head_dim;
+        let m_kv_dim = cfg
+            .mtp
+            .as_ref()
+            .map_or(0, |m| m.num_key_value_heads * m.head_dim);
+        let mut target_global_kvs = Vec::new();
+        for v in &slot.visits {
+            if v.cache_mode != 1 && v.k_ptr != 0 {
+                let row_b = if v.cache_mode == 2 { kv_dim } else { kv_dim * 2 };
+                target_global_kvs.push((v.k_ptr, v.v_ptr, row_b));
+            }
+        }
+        let mut mtp_global_kvs = Vec::new();
+        for ml in &slot.mtp_layers {
+            if ml.cache_mode != 1 && ml.k_ptr != 0 {
+                let row_b = if ml.cache_mode == 2 { m_kv_dim } else { m_kv_dim * 2 };
+                mtp_global_kvs.push((ml.k_ptr, ml.v_ptr, row_b));
+            }
+        }
+        let trunk_page_bytes = align256(
+            target_global_kvs
+                .iter()
+                .map(|&(_, _, rb)| 2 * INK_HOST_KV_PAGE_TOKS * rb)
+                .sum::<usize>(),
+        );
+        let mtp_page_bytes = align256(
+            mtp_global_kvs
+                .iter()
+                .map(|&(_, _, rb)| 2 * INK_HOST_KV_PAGE_TOKS * rb)
+                .sum::<usize>(),
+        );
+        let mtp_page_off = trunk_page_bytes;
+        let page_bytes = (trunk_page_bytes + mtp_page_bytes).max(256);
+
+        let tp_div = if tp_ep.is_some() { 2 } else { 1 };
+        let host_budget = if pf_enabled {
+            crate::runtime::host_prefix_cache_budget_bytes(tp_div)
         } else {
-            None
+            0
         };
+        let n_anchors = if !pf_enabled {
+            0
+        } else if let Ok(v) = std::env::var("LUNATIC_HOST_PREFIX_SLOTS") {
+            v.trim().parse::<usize>().unwrap_or(1).min(32)
+        } else if host_budget > 0 && slot.local_state_bytes > 0 {
+            ((host_budget * 3 / 5) / slot.local_state_bytes).clamp(2, 12)
+        } else {
+            1
+        };
+        let kv_budget = host_budget.saturating_sub(n_anchors * slot.local_state_bytes);
+        let max_kv_pages = if pf_enabled && page_bytes > 0 {
+            kv_budget / page_bytes
+        } else {
+            0
+        };
+        let (n_conv_banks, has_base_bank, host_bank_max_tokens) = if pf_enabled && max_kv_pages >= 4 {
+            let n_cb = if max_kv_pages >= 48 { 3 } else { 2 };
+            let per_bank_pages = (max_kv_pages / n_cb).max(4);
+            (n_cb, true, (per_bank_pages * INK_HOST_KV_PAGE_TOKS).min(ctx_len))
+        } else {
+            (0, false, 0)
+        };
+        let cache_cfg = if n_conv_banks > 0 {
+            prefix_cache::CacheConfig::banked(n_conv_banks, has_base_bank, n_anchors)
+        } else {
+            prefix_cache::CacheConfig::unbanked(n_anchors)
+        };
+        let n_total_banks = n_conv_banks + usize::from(has_base_bank);
+        let mut host_kv_banks = Vec::with_capacity(n_total_banks);
+        for _ in 0..n_total_banks {
+            host_kv_banks.push(InkHostKvBank { pages: Vec::new() });
+        }
+        let mut anchor_slots: Vec<Option<crate::runtime::HostMappedBuffer>> =
+            (0..n_anchors).map(|_| None).collect();
+        if pf_enabled && n_anchors > 0 && ctx_len >= chunk * 2 {
+            anchor_slots[0] =
+                crate::runtime::HostMappedBuffer::alloc_zeroed(&ctx, slot.local_state_bytes).ok();
+        }
+        if pf_enabled && tp_ep.as_ref().map_or(true, |e| e.rank == 0) {
+            eprintln!(
+                "InklingCuda prefix cache: {n_anchors} host anchors ({:.1} MiB/anchor), {n_conv_banks} conv + {} base host KV banks (cap {} tok/bank, {:.1} MiB/4K page)",
+                slot.local_state_bytes as f64 / (1u64 << 20) as f64,
+                usize::from(has_base_bank),
+                host_bank_max_tokens,
+                page_bytes as f64 / (1u64 << 20) as f64,
+            );
+        }
         let prefix_cache = PrefixCache {
-            enabled: pf_enabled,
-            valid: false,
-            has_mtp: false,
-            tokens: Vec::new(),
-            host_buf: pf_host_buf,
+            enabled: pf_enabled && n_anchors > 0,
+            index: prefix_cache::PrefixCacheIndex::new(cache_cfg),
+            anchor_slots,
+            host_kv_banks,
+            target_global_kvs,
+            mtp_global_kvs,
+            mtp_page_off,
+            page_bytes,
+            host_bank_max_tokens,
+            hints: prefix_cache::PromptHints::default(),
             last_hit: 0,
+            last_report: prefix_cache::PrefixReport::default(),
         };
         let mut runner = Self {
             ctx,
@@ -1666,6 +1766,7 @@ impl InklingCuda {
         };
         if run_warmup && runner.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             runner.warmup_and_capture_graphs()?;
+            runner.clear_prefix_cache();
         }
         Ok(runner)
     }
@@ -2405,6 +2506,200 @@ impl InklingCuda {
         self.prefix_cache.last_hit
     }
 
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.prefix_cache.last_report
+    }
+
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prefix_cache.hints = hints;
+    }
+
+    pub fn reusable_prefix_len(&self, prompt: &[u32], want_mtp: bool) -> usize {
+        if !self.prefix_cache.enabled {
+            return 0;
+        }
+        self.prefix_cache
+            .index
+            .reusable_prefix_len(prompt, want_mtp && self.mtp.is_some(), true, false)
+    }
+
+    pub fn clear_prefix_cache(&mut self) {
+        self.prefix_cache.index.clear_all();
+        for bank in &mut self.prefix_cache.host_kv_banks {
+            bank.pages.clear();
+        }
+        self.prefix_cache.last_hit = 0;
+        self.prefix_cache.last_report = prefix_cache::PrefixReport::default();
+    }
+
+    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        if prefix.len() < prefix_cache::MIN_ANCHOR_LEN {
+            return Ok(0);
+        }
+        self.reset()?;
+        let _ = self.prefill(prefix, self.mtp.is_some())?;
+        Ok(self.last_prefix_hit())
+    }
+
+    fn copy_ink_kv_bank_range(
+        &mut self,
+        bank_id: usize,
+        start_tok: usize,
+        end_tok: usize,
+        copy_trunk: bool,
+        copy_aux: bool,
+        save_to_host: bool,
+    ) -> Result<()> {
+        if end_tok <= start_tok || (!copy_trunk && !copy_aux) {
+            return Ok(());
+        }
+        let need_pages = end_tok.div_ceil(INK_HOST_KV_PAGE_TOKS);
+        let page_bytes = self.prefix_cache.page_bytes;
+        if save_to_host {
+            let bank = &mut self.prefix_cache.host_kv_banks[bank_id];
+            if start_tok == 0 && copy_trunk && bank.pages.len() > need_pages {
+                bank.pages.truncate(need_pages);
+            }
+            while bank.pages.len() < need_pages {
+                bank.pages.push(crate::runtime::HostMappedBuffer::alloc_zeroed(
+                    &self.ctx,
+                    page_bytes,
+                )?);
+            }
+        } else if self.prefix_cache.host_kv_banks[bank_id].pages.len() < need_pages {
+            bail!(
+                "inkling host KV bank {bank_id} under-allocated ({} < {need_pages})",
+                self.prefix_cache.host_kv_banks[bank_id].pages.len()
+            );
+        }
+
+        let mtp_page_off = self.prefix_cache.mtp_page_off;
+        let first_page = start_tok / INK_HOST_KV_PAGE_TOKS;
+        for page_idx in first_page..need_pages {
+            let page_base = page_idx * INK_HOST_KV_PAGE_TOKS;
+            let p0 = start_tok.max(page_base) - page_base;
+            let p1 = end_tok.min(page_base + INK_HOST_KV_PAGE_TOKS) - page_base;
+            let n_toks = p1.saturating_sub(p0);
+            if n_toks == 0 {
+                continue;
+            }
+            let abs_p0 = page_base + p0;
+            let page_ptr = self.prefix_cache.host_kv_banks[bank_id].pages[page_idx].ptr();
+
+            if copy_trunk {
+                let mut h_off = 0usize;
+                for &(k_ptr, v_ptr, rb) in &self.prefix_cache.target_global_kvs {
+                    let layer_bytes = INK_HOST_KV_PAGE_TOKS * rb;
+                    let bytes = n_toks * rb;
+                    let gk = k_ptr + (abs_p0 * rb) as u64;
+                    let hk = page_ptr + (h_off + p0 * rb) as u64;
+                    let (dst_k, src_k) = if save_to_host { (hk, gk) } else { (gk, hk) };
+                    crate::runtime::copy_uva_async(dst_k, src_k, bytes, &self.stream)?;
+                    h_off += layer_bytes;
+
+                    let gv = v_ptr + (abs_p0 * rb) as u64;
+                    let hv = page_ptr + (h_off + p0 * rb) as u64;
+                    let (dst_v, src_v) = if save_to_host { (hv, gv) } else { (gv, hv) };
+                    crate::runtime::copy_uva_async(dst_v, src_v, bytes, &self.stream)?;
+                    h_off += layer_bytes;
+                }
+            }
+            if copy_aux {
+                let mut h_off = mtp_page_off;
+                for &(k_ptr, v_ptr, rb) in &self.prefix_cache.mtp_global_kvs {
+                    let layer_bytes = INK_HOST_KV_PAGE_TOKS * rb;
+                    let bytes = n_toks * rb;
+                    let gk = k_ptr + (abs_p0 * rb) as u64;
+                    let hk = page_ptr + (h_off + p0 * rb) as u64;
+                    let (dst_k, src_k) = if save_to_host { (hk, gk) } else { (gk, hk) };
+                    crate::runtime::copy_uva_async(dst_k, src_k, bytes, &self.stream)?;
+                    h_off += layer_bytes;
+
+                    let gv = v_ptr + (abs_p0 * rb) as u64;
+                    let hv = page_ptr + (h_off + p0 * rb) as u64;
+                    let (dst_v, src_v) = if save_to_host { (hv, gv) } else { (gv, hv) };
+                    crate::runtime::copy_uva_async(dst_v, src_v, bytes, &self.stream)?;
+                    h_off += layer_bytes;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn save_inkling_anchor(
+        &mut self,
+        tokens: &[u32],
+        aux_ok: bool,
+        kind: prefix_cache::AnchorKind,
+        sync_bank: bool,
+    ) -> Result<()> {
+        if !self.prefix_cache.enabled || tokens.len() < prefix_cache::MIN_ANCHOR_LEN {
+            return Ok(());
+        }
+        let len = tokens.len();
+        let can_bank =
+            self.prefix_cache.host_bank_max_tokens > 0 && len <= self.prefix_cache.host_bank_max_tokens;
+        let eff_kind = if kind == prefix_cache::AnchorKind::PinnedBase && !can_bank {
+            prefix_cache::AnchorKind::Structural
+        } else {
+            kind
+        };
+        let eff_sync_bank = sync_bank && can_bank;
+        let session_key = self.prefix_cache.hints.session_key;
+        let Some(plan) = self.prefix_cache.index.plan_save(
+            tokens,
+            eff_kind,
+            aux_ok,
+            session_key,
+            eff_sync_bank,
+        ) else {
+            return Ok(());
+        };
+        self.prefix_cache.index.pre_invalidate_for_save(&plan);
+
+        if let Some(bs) = plan.bank_sync {
+            if bs.sync_from < bs.sync_to {
+                self.copy_ink_kv_bank_range(bs.bank_id, bs.sync_from, bs.sync_to, true, false, true)?;
+            }
+            if let Some(aux_from) = bs.sync_aux_from {
+                if aux_from < bs.sync_to {
+                    self.copy_ink_kv_bank_range(bs.bank_id, aux_from, bs.sync_to, false, true, true)?;
+                }
+            }
+        }
+
+        if plan.copy_recurrent || plan.copy_aux {
+            let si = plan.anchor_slot;
+            if self.prefix_cache.anchor_slots[si].is_none() {
+                self.prefix_cache.anchor_slots[si] = Some(
+                    crate::runtime::HostMappedBuffer::alloc_zeroed(
+                        &self.ctx,
+                        self.slot.local_state_bytes,
+                    )?,
+                );
+            }
+            if let Some(hm) = &self.prefix_cache.anchor_slots[si] {
+                crate::runtime::copy_uva_async(
+                    hm.ptr(),
+                    self.slot.arena.ptr(),
+                    self.slot.local_state_bytes,
+                    &self.stream,
+                )?;
+            }
+        }
+        self.stream.synchronize()?;
+        let is_prompt_end = eff_kind == prefix_cache::AnchorKind::PromptEnd;
+        self.prefix_cache.index.commit_save(
+            &plan,
+            tokens,
+            eff_kind,
+            session_key,
+            is_prompt_end,
+            false,
+        );
+        Ok(())
+    }
+
     pub fn spec_graph_captured_for_test(&self) -> (bool, usize) {
         (
             self.slot.graph_spec_round.is_some() || self.slot.graph_round_w.iter().any(Option::is_some),
@@ -2513,6 +2808,10 @@ impl InklingCuda {
     }
 
     pub fn prefill(&mut self, ids: &[u32], capture_taps: bool) -> Result<u32> {
+        self.prefill_ex(ids, capture_taps, true)
+    }
+
+    fn prefill_ex(&mut self, ids: &[u32], capture_taps: bool, save_anchors: bool) -> Result<u32> {
         if ids.is_empty() {
             bail!("prefill requires at least 1 token");
         }
@@ -2528,57 +2827,100 @@ impl InklingCuda {
         let mut cursor = 0usize;
         let was_at_zero = self.slot.pos == 0;
         if was_at_zero {
-            let can_hit = self.prefix_cache.enabled
-                && self.prefix_cache.valid
-                && (!cap_taps || self.prefix_cache.has_mtp)
-                && !self.prefix_cache.tokens.is_empty()
-                && ids.len() > self.prefix_cache.tokens.len()
-                && ids[..self.prefix_cache.tokens.len()] == self.prefix_cache.tokens[..];
-            if can_hit {
-                if let Some(hm) = &self.prefix_cache.host_buf {
-                    let cached_len = self.prefix_cache.tokens.len();
-                    crate::runtime::copy_uva_async(
-                        self.slot.arena.ptr(),
-                        hm.ptr(),
-                        self.slot.local_state_bytes,
-                        &self.stream,
-                    )?;
-                    self.slot.pos = cached_len;
-                    if cap_taps {
-                        self.slot.mtp_len = cached_len;
+            if self.prefix_cache.enabled {
+                let (plan_opt, report) = self
+                    .prefix_cache
+                    .index
+                    .plan_restore(ids, cap_taps, true, false);
+                self.prefix_cache.last_report = report;
+                if let Some(plan) = plan_opt {
+                    let cached_len = plan.len;
+                    let slot_has_buf = self
+                        .prefix_cache
+                        .anchor_slots
+                        .get(plan.anchor_slot)
+                        .is_some_and(Option::is_some);
+                    if slot_has_buf {
+                        if plan.need_kv_copy {
+                            if let Some(bi) = plan.bank_id {
+                                self.copy_ink_kv_bank_range(bi, 0, cached_len, true, plan.restore_aux, false)?;
+                            }
+                        }
+                        if let Some(hm) = &self.prefix_cache.anchor_slots[plan.anchor_slot] {
+                            crate::runtime::copy_uva_async(
+                                self.slot.arena.ptr(),
+                                hm.ptr(),
+                                self.slot.local_state_bytes,
+                                &self.stream,
+                            )?;
+                        }
+                        self.slot.pos = cached_len;
+                        self.prefix_cache.index.commit_restore(&plan, ids);
+                        self.slot.mtp_len = self.prefix_cache.index.live_aux_kv_tokens().len();
+                        cursor = cached_len;
+                        self.prefix_cache.last_hit = cached_len;
+                    } else {
+                        self.prefix_cache.index.on_live_reset();
+                        self.prefix_cache.last_hit = 0;
                     }
-                    cursor = cached_len;
-                    self.prefix_cache.last_hit = cached_len;
                 } else {
-                    self.prefix_cache.valid = false;
+                    // Cold miss: reset ONLY live working state; keep all banked KV histories & PinnedBase!
+                    self.prefix_cache.index.on_live_reset();
                     self.prefix_cache.last_hit = 0;
                 }
             } else {
-                self.prefix_cache.valid = false;
+                self.prefix_cache.last_report = prefix_cache::PrefixReport::disabled(ids.len());
                 self.prefix_cache.last_hit = 0;
             }
-            if cap_taps {
+            let eff_cap_taps = cap_taps && self.slot.mtp_len == self.slot.pos;
+            if eff_cap_taps {
                 if let Some(mtp) = self.mtp.as_mut() {
                     mtp.reset_shortlist_async(&self.stream)?;
                     let tail = &ids[ids.len().saturating_sub(8192)..];
                     mtp.note_tokens_async(tail, &self.weights, &self.stream, &self.kernels)?;
                 }
             }
-        } else if cap_taps {
+        } else if cap_taps && self.slot.mtp_len == self.slot.pos {
             if let Some(mtp) = self.mtp.as_mut() {
                 let tail = &ids[ids.len().saturating_sub(8192)..];
                 mtp.note_tokens_async(tail, &self.weights, &self.stream, &self.kernels)?;
             }
         }
 
-        let save_boundary = if was_at_zero && ids.len() > self.chunk {
-            ((ids.len() - 1) / self.chunk) * self.chunk
-        } else {
-            0
-        };
+        let eff_cap_taps = cap_taps && self.slot.mtp_len == self.slot.pos;
+        let prompt_end_pos = self
+            .prefix_cache
+            .hints
+            .pre_gen_end
+            .filter(|&p| p >= prefix_cache::MIN_ANCHOR_LEN && p > cursor && p <= ids.len())
+            .unwrap_or(ids.len());
+        let mut anchor_targets: Vec<(usize, prefix_cache::AnchorKind)> =
+            if save_anchors && self.prefix_cache.enabled && was_at_zero && prompt_end_pos >= prefix_cache::MIN_ANCHOR_LEN {
+                let max_per = self.prefix_cache.anchor_slots.len().saturating_sub(2).min(6);
+                let mut t = self.prefix_cache.hints.plan_prefill_anchors(
+                    prompt_end_pos,
+                    cursor,
+                    1,
+                    self.chunk.max(2048),
+                    max_per,
+                );
+                if prompt_end_pos > cursor {
+                    t.push((prompt_end_pos, prefix_cache::AnchorKind::PromptEnd));
+                }
+                t
+            } else {
+                Vec::new()
+            };
+        let mut next_anchor_idx = 0usize;
 
         while cursor < ids.len() {
-            let step = (ids.len() - cursor).min(self.chunk);
+            let mut step = (ids.len() - cursor).min(self.chunk);
+            if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
+                let d = tp.saturating_sub(cursor);
+                if d > 0 && d < step {
+                    step = d;
+                }
+            }
             let is_last = cursor + step == ids.len();
             let i32s: Vec<i32> = ids[cursor..cursor + step].iter().map(|&t| t as i32).collect();
             self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&i32s), &self.stream)?;
@@ -2603,50 +2945,38 @@ impl InklingCuda {
             } else {
                 None
             };
-            self.forward_post_embed_body_ex(step, start_pos, false, true, false, cap_taps, usize::from(is_last), greedy_tail_out)?;
+            self.forward_post_embed_body_ex(step, start_pos, false, true, false, eff_cap_taps, usize::from(is_last), greedy_tail_out)?;
             self.slot.pos += step;
             let next_cursor = cursor + step;
-            if cap_taps {
+            if eff_cap_taps {
                 if let Some(mtp) = self.mtp.as_ref() {
-                    let rem_end = ids.len() - next_cursor;
-                    let rem_safe = if self.prefix_cache.enabled && save_boundary >= self.chunk {
-                        if next_cursor < save_boundary {
-                            (save_boundary - next_cursor).min(rem_end)
-                        } else if next_cursor == save_boundary {
-                            0
-                        } else {
-                            rem_end
-                        }
-                    } else {
-                        rem_end
-                    };
+                    let next_stop = anchor_targets
+                        .get(next_anchor_idx)
+                        .map(|&(tp, _)| tp)
+                        .unwrap_or(ids.len());
+                    let rem_safe = next_stop.saturating_sub(next_cursor).min(ids.len() - next_cursor);
                     let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
                     mtp.commit_taps_prefill(&mut self.slot, &self.scratch.d_captured_taps, step, rem_safe, mx_scr, &self.stream, &self.kernels)?;
                 }
             }
+            self.prefix_cache
+                .index
+                .record_live_written(start_pos, &ids[cursor..next_cursor], eff_cap_taps);
             cursor = next_cursor;
 
-            if self.prefix_cache.enabled && save_boundary >= self.chunk && cursor == save_boundary {
-                if self.prefix_cache.host_buf.is_none() {
-                    match crate::runtime::HostMappedBuffer::alloc_zeroed(&self.ctx, self.slot.local_state_bytes) {
-                        Ok(hm) => self.prefix_cache.host_buf = Some(hm),
-                        Err(_) => self.prefix_cache.enabled = false,
+            while let Some(&(tp, kind)) = anchor_targets.get(next_anchor_idx) {
+                if cursor >= tp {
+                    if cursor == tp {
+                        let sync_bank = kind == prefix_cache::AnchorKind::PromptEnd;
+                        let _ = self.save_inkling_anchor(&ids[..cursor], eff_cap_taps, kind, sync_bank);
                     }
-                }
-                if let Some(hm) = &self.prefix_cache.host_buf {
-                    crate::runtime::copy_uva_async(
-                        hm.ptr(),
-                        self.slot.arena.ptr(),
-                        self.slot.local_state_bytes,
-                        &self.stream,
-                    )?;
-                    self.prefix_cache.tokens.clear();
-                    self.prefix_cache.tokens.extend_from_slice(&ids[..save_boundary]);
-                    self.prefix_cache.has_mtp = cap_taps;
-                    self.prefix_cache.valid = true;
+                    next_anchor_idx += 1;
+                } else {
+                    break;
                 }
             }
         }
+        anchor_targets.clear();
         if self.cfg.text.vocab_size > 16384 {
             self.stream.synchronize()?;
             let mut id_bytes = [0u8; 4];
@@ -2764,7 +3094,7 @@ impl InklingCuda {
             bail!("step_m1 pos {pos} + 1 exceeds ctx {}", self.slot.ctx_cap);
         }
         if pos == 0 {
-            self.prefix_cache.valid = false;
+            self.prefix_cache.index.on_live_reset();
         }
         self.ctx.bind()?;
         let tok_i32 = tok as i32;
@@ -2809,17 +3139,25 @@ impl InklingCuda {
         Ok(out)
     }
 
-    /// Single-pass evaluation returning `(softcapped_final_logits[..unpadded_vocab_size], cached_tokens=0)`.
+    /// Single-pass evaluation returning `(softcapped_final_logits[..unpadded_vocab_size], cached_tokens)`.
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() {
             bail!("empty prompt");
         }
         self.reset()?;
-        if ids.len() > 1 {
-            let _ = self.prefill(&ids[..ids.len() - 1], false)?;
-        }
-        let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], ids.len() - 1, false)?;
-        Ok((logits, 0))
+        // Populate MTP taps during `/v1/decisions` / `/v1/systemone` prefill whenever MTP is loaded
+        // so decision calls share the exact same prefix cache pool as speculative chat requests,
+        // without saving ephemeral per-question suffixes as new conversation banks!
+        let cap_taps = self.mtp.is_some();
+        let hit = if ids.len() > 1 {
+            let _ = self.prefill_ex(&ids[..ids.len() - 1], cap_taps, false)?;
+            self.last_prefix_hit()
+        } else {
+            0
+        };
+        let eff_taps = cap_taps && self.slot.mtp_len == self.slot.pos;
+        let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], ids.len() - 1, eff_taps)?;
+        Ok((logits, hit))
     }
 
     fn step_logits_inner(&mut self, tok: u32, pos: usize, capture_taps: bool) -> Result<(u32, Vec<f32>)> {
@@ -2830,14 +3168,14 @@ impl InklingCuda {
             bail!("step_logits pos {pos} + 1 exceeds ctx {}", self.slot.ctx_cap);
         }
         if pos == 0 {
-            self.prefix_cache.valid = false;
+            self.prefix_cache.index.on_live_reset();
         }
         self.ctx.bind()?;
         let tok_i32 = tok as i32;
         let pos_i32 = pos as i32;
         self.scratch.d_tokens.write_async(0, &tok_i32.to_le_bytes(), &self.stream)?;
         self.slot.d_round_io.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
-        let cap_taps = capture_taps && self.mtp.is_some();
+        let cap_taps = capture_taps && self.mtp.is_some() && self.slot.mtp_len == pos;
         let h = self.cfg.text.hidden_size;
         let mut emb = Ink2EmbedArgs {
             tokens: self.scratch.d_tokens.ptr(),
@@ -2858,6 +3196,9 @@ impl InklingCuda {
                 mtp.commit_taps(&mut self.slot, &self.scratch.d_captured_taps, 1, mx_scr, &self.stream, &self.kernels)?;
             }
         }
+        self.prefix_cache
+            .index
+            .record_live_written(pos, &[tok], cap_taps);
         let pred = self.argmax_row0()?;
         let unpad = self.cfg.text.unpadded_vocab_size;
         let mut raw = vec![0u8; unpad * 4];
@@ -2876,7 +3217,7 @@ impl InklingCuda {
         self.slot.round_w_warmed = [false; MAX_SPEC_WIDTH];
         self.slot.round_sampled_warmed = [false; MAX_SPEC_WIDTH];
         self.slot.graph_round_sampled = std::array::from_fn(|_| None);
-        self.prefix_cache.valid = false;
+        self.clear_prefix_cache();
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.perturb_for_test(&self.ctx, favored)?;
         }
@@ -3275,6 +3616,8 @@ impl InklingCuda {
             }
         };
         stats.prefill_secs = t_pre.elapsed().as_secs_f64();
+        // If prefix restore took a gracefully degraded trunk-only hit, disable spec for this turn.
+        let use_spec = use_spec && self.slot.mtp_len == self.slot.pos;
 
         let mut out = Vec::with_capacity(max_new);
         out.push(anchor);

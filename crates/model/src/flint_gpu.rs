@@ -432,6 +432,8 @@ pub struct FlintGpu {
     pub ctx: u32,
     pub kv_q8: bool,
     pub last_prefix_hit: usize,
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     pipes: Vec<Pipe>,
     keep: Vec<Buf>,
     steps_m1: Vec<FlStep>,
@@ -761,6 +763,8 @@ impl FlintGpu {
             ctx: ctx_aligned,
             kv_q8,
             last_prefix_hit: 0,
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             pipes,
             keep,
             steps_m1,
@@ -1066,18 +1070,55 @@ impl FlintGpu {
         Ok(())
     }
 
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
+        self.prefix_slots
+            .iter()
+            .filter(|ps| {
+                let l = ps.tokens.len();
+                l > 0
+                    && l < prompt.len()
+                    && prompt[..l] == ps.tokens[..l]
+                    && self.gpu_kv_tokens.len() >= l
+                    && self.gpu_kv_tokens[..l] == ps.tokens[..l]
+            })
+            .map(|ps| ps.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Restore longest matching prefix `< prompt.len()` (~0.2 ms), or cold-reset. Returns matched length `L`.
     pub fn restore_prefix_or_reset(&mut self, gpu: &Gpu, prompt: &[u32]) -> Result<usize> {
         let mut best: Option<(usize, usize)> = None;
+        let mut had_kv_evicted = false;
         for (si, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
             if l == 0 || l >= prompt.len() { continue; }
             if prompt[..l] != ps.tokens[..l] { continue; }
-            if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l] { continue; }
+            if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l] {
+                had_kv_evicted = true;
+                continue;
+            }
             if best.map(|(_, bl)| l > bl).unwrap_or(true) {
                 best = Some((si, l));
             }
         }
+        let restored = best.map(|(_, l)| l).unwrap_or(0);
+        self.last_prefix_report = prefix_cache::build_simple_report(
+            prompt,
+            restored,
+            self.prefix_slots.iter().map(|s| s.tokens.as_slice()),
+            false,
+            had_kv_evicted && restored == 0,
+            false,
+        );
         let Some((si, l)) = best else {
             self.reset_state();
             return Ok(0);

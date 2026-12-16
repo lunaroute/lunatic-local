@@ -253,3 +253,26 @@ fn split_truncated_thinking_yields_reasoning_only() {
     assert!(matches!(pieces[0], StreamPiece::Reasoning(_)));
     assert_eq!(pieces.len(), 1);
 }
+
+#[test]
+fn responses_reasoning_followed_by_function_call_attaches_and_does_not_leak() {
+    let body = json!({
+        "input": [
+            {"type": "message", "role": "user", "content": "Check files."},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Plan turn 1."}]},
+            {"type": "function_call", "call_id": "call_1", "name": "ls", "arguments": "{\"path\":\".\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "README.md"},
+            {"type": "message", "role": "assistant", "content": "Found README.md."},
+            {"type": "message", "role": "user", "content": "Thanks"}
+        ]
+    });
+    let (messages, _) = conv(body);
+    let arr = messages.as_array().unwrap();
+    // Turn 1 assistant message (created by function_call) MUST carry "Plan turn 1."
+    assert_eq!(arr[1]["role"], "assistant");
+    assert_eq!(arr[1]["reasoning_content"], json!("Plan turn 1."));
+    assert_eq!(arr[1]["tool_calls"][0]["function"]["name"], "ls");
+    // Turn 2 assistant message MUST NOT inherit stale pending_reasoning from Turn 1!
+    assert_eq!(arr[3]["role"], "assistant");
+    assert!(arr[3].get("reasoning_content").is_none());
+}

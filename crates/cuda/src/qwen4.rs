@@ -16,8 +16,8 @@ use crate::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4Q
 use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, HostMappedBuffer, Kernels, LaunchConfig,
-    MemBuffer, Sm, Stream,
+    copy_dtod_async, copy_uva_async, Context, Device, DeviceBuffer, Event, GraphExec, HostMappedBuffer, Kernels,
+    LaunchConfig, MemBuffer, Sm, Stream,
 };
 use crate::tp::{PpLink, PpLinkEnd, PpPleComm, PpPleEndpoint, Tp2Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
@@ -2710,15 +2710,33 @@ impl Q4Scratch {
     }
 }
 
+const Q4_HOST_KV_PAGE_TOKS: usize = 4096;
+
+enum Q4AnchorStorage {
+    Vram {
+        d_gdn: DeviceBuffer,
+        d_gconv: DeviceBuffer,
+        d_pconv: DeviceBuffer,
+        d_mtp_h: DeviceBuffer,
+        d_idx_tail: DeviceBuffer,
+    },
+    /// Contiguous pinned host spill slot `[gdn | gconv | pconv | mtp_h | idx_tail]`,
+    /// allocated lazily on first save so idle conversations pin 0 host bytes.
+    Host {
+        buf: Option<HostMappedBuffer>,
+    },
+}
+
 struct Q4PrefixSlot {
-    tokens: Vec<u32>,
-    has_mtp: bool,
-    d_gdn: DeviceBuffer,
-    d_gconv: DeviceBuffer,
-    d_pconv: DeviceBuffer,
-    d_mtp_h: DeviceBuffer,
-    d_idx_tail: DeviceBuffer,
+    storage: Q4AnchorStorage,
     tail_base_slot: u32,
+}
+
+/// 4096-token grow-on-demand pinned host KV bank (`trunk_kv | mtp_kv | idx_pool`).
+/// Keeps live GPU KV flat and contiguous (`0` kernel or CUDA-Graph changes) while
+/// giving multi-session isolation, branching, and pinned base survival at `0` extra VRAM.
+struct Q4HostKvBank {
+    pages: Vec<HostMappedBuffer>,
 }
 
 pub struct Qwen4Cuda {
@@ -2767,13 +2785,18 @@ pub struct Qwen4Cuda {
     d_idx_raw: DeviceBuffer,
     d_idx_pool: DeviceBuffer,
     n_gdn_local: usize,
+    n_qsa_trunk: usize,
     n_qsa_total: usize,
-    // Prefix cache & token history
+    kv_tok_bytes: usize,
+    mtp_kv_tok_bytes: usize,
+    // Two-tier prefix cache (hot VRAM + pinned host RAM spill & KV banks) & token history
+    prefix_index: prefix_cache::PrefixCacheIndex,
     prefix_slots: Vec<Q4PrefixSlot>,
-    next_prefix_evict: usize,
+    host_kv_banks: Vec<Q4HostKvBank>,
+    host_bank_max_tokens: usize,
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     tok_hist: Vec<u32>,
-    gpu_kv_tokens: Vec<u32>,
-    gpu_mtp_kv_tokens: Vec<u32>,
     mtp_kv_len: usize,
     // Captured CUDA Graphs
     graph_m1: Option<GraphExec>,
@@ -3642,14 +3665,16 @@ impl Qwen4Cuda {
         let d_ple_conv = DeviceBuffer::alloc(&ctx, n_state_slots * ple_conv_bytes)?;
 
         let kv_head_u32 = if kv_q8 { 68usize } else { hd / 2 };
-        let d_kv_cache = DeviceBuffer::alloc(&ctx, (n_qsa_trunk.max(1) * ctx_aligned * 2 * nkv_local * kv_head_u32 * 4).max(16))?;
+        let kv_tok_bytes = 2 * nkv_local * kv_head_u32 * 4;
+        let d_kv_cache = DeviceBuffer::alloc(&ctx, (n_qsa_trunk.max(1) * ctx_aligned * kv_tok_bytes).max(16))?;
         let mtp_nkv = if weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) {
             nkv_local
         } else {
             nkv_full
         };
+        let mtp_kv_tok_bytes = if has_mtp { 2 * mtp_nkv * kv_head_u32 * 4 } else { 0 };
         let d_mtp_kv_cache = if has_mtp {
-            Some(DeviceBuffer::alloc(&ctx, (ctx_aligned * 2 * mtp_nkv * kv_head_u32 * 4).max(16))?)
+            Some(DeviceBuffer::alloc(&ctx, (ctx_aligned * mtp_kv_tok_bytes).max(16))?)
         } else {
             None
         };
@@ -3659,20 +3684,79 @@ impl Qwen4Cuda {
         d_idx_pool.zero()?;
 
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let n_prefix_slots = crate::runtime::default_prefix_slots(total_vram, ctx_aligned);
-        let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
+        let n_vram_slots = crate::runtime::default_prefix_slots(total_vram, ctx_aligned);
         let idx_tail_bytes = (n_qsa_total.max(1) * 4 * idx_hd * 2).max(16);
-        for _ in 0..n_prefix_slots {
+        let hc_bytes = hc_dim * 4;
+        let anchor_host_bytes = align256(gdn_state_bytes)
+            + align256(gdn_conv_bytes)
+            + align256(ple_conv_bytes)
+            + align256(hc_bytes)
+            + align256(idx_tail_bytes);
+        let page_bytes = {
+            let idx_hd_bytes = idx_hd * 2;
+            let trunk_b = align256(n_qsa_trunk * Q4_HOST_KV_PAGE_TOKS * kv_tok_bytes);
+            let mtp_b = align256(if has_mtp { Q4_HOST_KV_PAGE_TOKS * mtp_kv_tok_bytes } else { 0 });
+            let pool_b = align256(n_qsa_total * (Q4_HOST_KV_PAGE_TOKS / 4) * idx_hd_bytes);
+            (trunk_b + mtp_b + pool_b).max(256)
+        };
+        let tp_div = if tp_ep.is_some() { 2 } else { 1 } * pp.pp_stages.max(1);
+        let host_budget = crate::runtime::host_prefix_cache_budget_bytes(tp_div);
+        let n_host_slots = if let Ok(v) = std::env::var("LUNATIC_HOST_PREFIX_SLOTS") {
+            v.trim().parse::<usize>().unwrap_or(0).min(32)
+        } else if host_budget > 0 && anchor_host_bytes > 0 {
+            ((host_budget * 2 / 5) / anchor_host_bytes).min(12)
+        } else {
+            0
+        };
+        let kv_budget = host_budget.saturating_sub(n_host_slots * anchor_host_bytes);
+        let max_kv_pages = if page_bytes > 0 { kv_budget / page_bytes } else { 0 };
+        let (n_conv_banks, has_base_bank, host_bank_max_tokens) = if max_kv_pages >= 4 {
+            let n_cb = if max_kv_pages >= 48 { 3 } else { 2 };
+            let per_bank_pages = (max_kv_pages / n_cb).max(4);
+            (n_cb, true, (per_bank_pages * Q4_HOST_KV_PAGE_TOKS).min(ctx_aligned))
+        } else {
+            (0, false, 0)
+        };
+
+        let n_total_slots = n_vram_slots + n_host_slots;
+        let mut prefix_slots = Vec::with_capacity(n_total_slots);
+        for _ in 0..n_vram_slots {
             prefix_slots.push(Q4PrefixSlot {
-                tokens: Vec::new(),
-                has_mtp: false,
-                d_gdn: DeviceBuffer::alloc(&ctx, gdn_state_bytes)?,
-                d_gconv: DeviceBuffer::alloc(&ctx, gdn_conv_bytes)?,
-                d_pconv: DeviceBuffer::alloc(&ctx, ple_conv_bytes)?,
-                d_mtp_h: DeviceBuffer::alloc(&ctx, hc_dim * 4)?,
-                d_idx_tail: DeviceBuffer::alloc(&ctx, idx_tail_bytes)?,
+                storage: Q4AnchorStorage::Vram {
+                    d_gdn: DeviceBuffer::alloc(&ctx, gdn_state_bytes)?,
+                    d_gconv: DeviceBuffer::alloc(&ctx, gdn_conv_bytes)?,
+                    d_pconv: DeviceBuffer::alloc(&ctx, ple_conv_bytes)?,
+                    d_mtp_h: DeviceBuffer::alloc(&ctx, hc_bytes)?,
+                    d_idx_tail: DeviceBuffer::alloc(&ctx, idx_tail_bytes)?,
+                },
                 tail_base_slot: 0,
             });
+        }
+        for _ in 0..n_host_slots {
+            prefix_slots.push(Q4PrefixSlot {
+                storage: Q4AnchorStorage::Host { buf: None },
+                tail_base_slot: 0,
+            });
+        }
+        let n_total_banks = n_conv_banks + usize::from(has_base_bank);
+        let mut host_kv_banks = Vec::with_capacity(n_total_banks);
+        for _ in 0..n_total_banks {
+            host_kv_banks.push(Q4HostKvBank { pages: Vec::new() });
+        }
+        let cache_cfg = if n_conv_banks > 0 {
+            prefix_cache::CacheConfig::banked(n_conv_banks, has_base_bank, n_total_slots)
+        } else {
+            prefix_cache::CacheConfig::unbanked(n_total_slots)
+        };
+        let prefix_index = prefix_cache::PrefixCacheIndex::new(cache_cfg);
+        if tp_ep.as_ref().map_or(true, |e| e.rank == 0) && pp.is_first() && (n_host_slots > 0 || n_conv_banks > 0) {
+            eprintln!(
+                "Qwen4Cuda prefix cache: {n_vram_slots} VRAM + {n_host_slots} host anchors ({:.1} MiB/anchor), {n_conv_banks} conv + {} base host KV banks (cap {} tok/bank, {:.1} MiB/4K page)",
+                anchor_host_bytes as f64 / (1u64 << 20) as f64,
+                usize::from(has_base_bank),
+                host_bank_max_tokens,
+                page_bytes as f64 / (1u64 << 20) as f64,
+            );
         }
 
         let idx_fp16_tc = full_cfg.idx_n_head == 4
@@ -3756,12 +3840,17 @@ impl Qwen4Cuda {
             d_idx_raw,
             d_idx_pool,
             n_gdn_local: n_gdn,
+            n_qsa_trunk,
             n_qsa_total,
+            kv_tok_bytes,
+            mtp_kv_tok_bytes,
+            prefix_index,
             prefix_slots,
-            next_prefix_evict: 0,
+            host_kv_banks,
+            host_bank_max_tokens,
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             tok_hist: Vec::new(),
-            gpu_kv_tokens: Vec::new(),
-            gpu_mtp_kv_tokens: Vec::new(),
             mtp_kv_len: 0,
             graph_m1: None,
             graph_m1_sample: None,
@@ -3846,7 +3935,141 @@ impl Qwen4Cuda {
         self.tok_hist.len()
     }
 
-    pub fn reset(&mut self) -> Result<()> {
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    pub fn mtp_is_synced(&self) -> bool {
+        self.tok_hist.is_empty() || self.mtp_kv_len == self.tok_hist.len()
+    }
+
+    pub fn reusable_prefix_len(&self, prompt: &[u32], need_mtp: bool) -> usize {
+        self.prefix_index.reusable_prefix_len(prompt, need_mtp, true, false)
+    }
+
+    fn q4_anchor_host_offsets(&self) -> (usize, usize, usize, usize, usize, usize) {
+        let hc_bytes = self.full_cfg.hc_dim() as usize * 4;
+        let idx_hd_bytes = self.full_cfg.idx_head_dim as usize * 2;
+        let idx_tail_bytes = (self.n_qsa_total.max(1) * 4 * idx_hd_bytes).max(16);
+        let gdn_off = 0usize;
+        let gconv_off = align256(self.gdn_state_bytes);
+        let pconv_off = gconv_off + align256(self.gdn_conv_bytes);
+        let mtp_h_off = pconv_off + align256(self.ple_conv_bytes);
+        let idx_tail_off = mtp_h_off + align256(hc_bytes);
+        let total = idx_tail_off + align256(idx_tail_bytes);
+        (gdn_off, gconv_off, pconv_off, mtp_h_off, idx_tail_off, total)
+    }
+
+    fn q4_host_kv_page_layout(&self) -> (usize, usize, usize, usize, usize) {
+        let idx_hd_bytes = self.full_cfg.idx_head_dim as usize * 2;
+        let trunk_layer_bytes = Q4_HOST_KV_PAGE_TOKS * self.kv_tok_bytes;
+        let mtp_off = align256(self.n_qsa_trunk * trunk_layer_bytes);
+        let mtp_bytes = align256(if self.has_mtp {
+            Q4_HOST_KV_PAGE_TOKS * self.mtp_kv_tok_bytes
+        } else {
+            0
+        });
+        let pool_off = mtp_off + mtp_bytes;
+        let pool_layer_bytes = (Q4_HOST_KV_PAGE_TOKS / 4) * idx_hd_bytes;
+        let page_bytes = (pool_off + self.n_qsa_total * pool_layer_bytes).max(256);
+        (trunk_layer_bytes, mtp_off, pool_off, pool_layer_bytes, page_bytes)
+    }
+
+    fn skip_r1_mtp(&self) -> bool {
+        let tp_mtp = self.weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) && self.tp_ep.is_some();
+        !tp_mtp
+            && self.tp_ep.as_ref().is_some_and(|e| e.rank == 1)
+            && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0")
+    }
+
+    fn copy_kv_bank_range(
+        &mut self,
+        bank_id: usize,
+        start_tok: usize,
+        end_tok: usize,
+        copy_trunk: bool,
+        copy_aux: bool,
+        save_to_host: bool,
+    ) -> Result<()> {
+        if end_tok <= start_tok || (!copy_trunk && !copy_aux) {
+            return Ok(());
+        }
+        let (trunk_layer_bytes, mtp_off, pool_off, pool_layer_bytes, page_bytes) =
+            self.q4_host_kv_page_layout();
+        let idx_hd_bytes = self.full_cfg.idx_head_dim as usize * 2;
+        let need_pages = end_tok.div_ceil(Q4_HOST_KV_PAGE_TOKS);
+
+        if save_to_host {
+            let bank = &mut self.host_kv_banks[bank_id];
+            if start_tok == 0 && copy_trunk && bank.pages.len() > need_pages {
+                bank.pages.truncate(need_pages);
+            }
+            while bank.pages.len() < need_pages {
+                bank.pages.push(HostMappedBuffer::alloc_zeroed(&self.ctx, page_bytes)?);
+            }
+        } else if self.host_kv_banks[bank_id].pages.len() < need_pages {
+            bail!("host KV bank {bank_id} under-allocated ({} < {need_pages})", self.host_kv_banks[bank_id].pages.len());
+        }
+
+        let do_aux = copy_aux && !self.skip_r1_mtp();
+        let first_page = start_tok / Q4_HOST_KV_PAGE_TOKS;
+        for page_idx in first_page..need_pages {
+            let page_base = page_idx * Q4_HOST_KV_PAGE_TOKS;
+            let p0 = start_tok.max(page_base) - page_base;
+            let p1 = end_tok.min(page_base + Q4_HOST_KV_PAGE_TOKS) - page_base;
+            let n_toks = p1.saturating_sub(p0);
+            if n_toks == 0 {
+                continue;
+            }
+            let abs_p0 = page_base + p0;
+            let page_ptr = self.host_kv_banks[bank_id].pages[page_idx].ptr();
+
+            if copy_trunk {
+                let kv_bytes = n_toks * self.kv_tok_bytes;
+                for layer in 0..self.n_qsa_trunk {
+                    let gpu_ptr = self.d_kv_cache.ptr()
+                        + ((layer * self.ctx_cap + abs_p0) * self.kv_tok_bytes) as u64;
+                    let host_ptr =
+                        page_ptr + (layer * trunk_layer_bytes + p0 * self.kv_tok_bytes) as u64;
+                    let (dst, src) = if save_to_host { (host_ptr, gpu_ptr) } else { (gpu_ptr, host_ptr) };
+                    copy_uva_async(dst, src, kv_bytes, &self.stream)?;
+                }
+                let b0 = p0 / 4;
+                let b1 = p1 / 4;
+                if b1 > b0 {
+                    let abs_b0 = (page_base / 4) + b0;
+                    let pool_bytes = (b1 - b0) * idx_hd_bytes;
+                    let gpu_pool_stride = self.ctx_cap / 4;
+                    for layer in 0..self.n_qsa_total {
+                        let gpu_ptr = self.d_idx_pool.ptr()
+                            + ((layer * gpu_pool_stride + abs_b0) * idx_hd_bytes) as u64;
+                        let host_ptr = page_ptr
+                            + (pool_off + layer * pool_layer_bytes + b0 * idx_hd_bytes) as u64;
+                        let (dst, src) = if save_to_host { (host_ptr, gpu_ptr) } else { (gpu_ptr, host_ptr) };
+                        copy_uva_async(dst, src, pool_bytes, &self.stream)?;
+                    }
+                }
+            }
+            if do_aux {
+                if let Some(ref mtp_kv) = self.d_mtp_kv_cache {
+                    let mtp_bytes = n_toks * self.mtp_kv_tok_bytes;
+                    let gpu_ptr = mtp_kv.ptr() + (abs_p0 * self.mtp_kv_tok_bytes) as u64;
+                    let host_ptr = page_ptr + (mtp_off + p0 * self.mtp_kv_tok_bytes) as u64;
+                    let (dst, src) = if save_to_host { (host_ptr, gpu_ptr) } else { (gpu_ptr, host_ptr) };
+                    copy_uva_async(dst, src, mtp_bytes, &self.stream)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reset ONLY the live working state (cold start for the current request),
+    /// preserving all pinned-host KV banks and their recurrent anchors (including PinnedBase!).
+    fn reset_live(&mut self) -> Result<()> {
         self.ctx.bind()?;
         if let Some(CudaPleStore::HostPread { table }) = &self.ple {
             table.lock().unwrap().finish_prefetch();
@@ -3861,155 +4084,234 @@ impl Qwen4Cuda {
         self.live_slot = 0;
         self.tok_hist.clear();
         self.suffix.clear();
-        self.gpu_kv_tokens.clear();
-        self.gpu_mtp_kv_tokens.clear();
         self.mtp_kv_len = 0;
         self.ple_io_secs = 0.0;
         self.last_prefix_hit = 0;
-        for ps in &mut self.prefix_slots {
-            ps.tokens.clear();
+        self.prefix_index.on_live_reset();
+        Ok(())
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.reset_live()?;
+        self.prefix_index.clear_all();
+        for bank in &mut self.host_kv_banks {
+            bank.pages.clear();
         }
         Ok(())
     }
 
     fn record_kv_written(&mut self, pos0: usize, toks: &[u32], with_mtp: bool) {
-        if self.gpu_kv_tokens.len() > pos0 {
-            self.gpu_kv_tokens.truncate(pos0);
-        }
-        if self.gpu_kv_tokens.len() == pos0 {
-            self.gpu_kv_tokens.extend_from_slice(toks);
-        }
-        if with_mtp {
-            if self.gpu_mtp_kv_tokens.len() > pos0 {
-                self.gpu_mtp_kv_tokens.truncate(pos0);
-            }
-            if self.gpu_mtp_kv_tokens.len() == pos0 {
-                self.gpu_mtp_kv_tokens.extend_from_slice(toks);
-            }
-        }
+        self.prefix_index.record_live_written(pos0, toks, with_mtp);
     }
 
     pub fn save_prefix_ckpt(&mut self, with_mtp: bool) -> Result<()> {
-        let len = self.tok_hist.len();
-        if len < 16 || self.prefix_slots.is_empty() {
-            return Ok(());
-        }
-        if self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
-            return Ok(());
-        }
-        let mtp_ok = with_mtp
-            && self.has_mtp
-            && self.mtp_kv_len == len
-            && self.gpu_mtp_kv_tokens.len() >= len
-            && self.gpu_mtp_kv_tokens[..len] == self.tok_hist[..len];
+        self.save_prefix_ckpt_kind(with_mtp, prefix_cache::AnchorKind::PromptEnd, true)
+    }
 
-        let slot_idx = self
-            .prefix_slots
-            .iter()
-            .position(|s| s.tokens.len() == len && s.tokens == self.tok_hist)
-            .unwrap_or_else(|| {
-                let s = self.next_prefix_evict % self.prefix_slots.len();
-                self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
-                s
-            });
+    fn save_prefix_ckpt_kind(
+        &mut self,
+        with_mtp: bool,
+        kind: prefix_cache::AnchorKind,
+        sync_bank: bool,
+    ) -> Result<()> {
+        let len = self.tok_hist.len();
+        if len < prefix_cache::MIN_ANCHOR_LEN || self.prefix_slots.is_empty() {
+            return Ok(());
+        }
+        let mtp_ok = with_mtp && self.has_mtp && self.mtp_kv_len == len;
+        let can_bank = self.host_bank_max_tokens > 0 && len <= self.host_bank_max_tokens;
+        let eff_kind = if kind == prefix_cache::AnchorKind::PinnedBase && !can_bank {
+            prefix_cache::AnchorKind::Structural
+        } else {
+            kind
+        };
+        let eff_sync_bank = sync_bank && can_bank;
+        let session_key = self.prompt_hints.session_key;
+
+        let Some(plan) = self.prefix_index.plan_save(
+            &self.tok_hist,
+            eff_kind,
+            mtp_ok,
+            session_key,
+            eff_sync_bank,
+        ) else {
+            return Ok(());
+        };
+        self.prefix_index.pre_invalidate_for_save(&plan);
 
         self.ctx.bind()?;
+        if let Some(bs) = plan.bank_sync {
+            if bs.sync_from < bs.sync_to {
+                self.copy_kv_bank_range(bs.bank_id, bs.sync_from, bs.sync_to, true, false, true)?;
+            }
+            if let Some(aux_from) = bs.sync_aux_from {
+                if aux_from < bs.sync_to {
+                    self.copy_kv_bank_range(bs.bank_id, aux_from, bs.sync_to, false, true, true)?;
+                }
+            }
+        }
+
         let hc_bytes = self.full_cfg.hc_dim() as usize * 4;
         let idx_hd_bytes = self.full_cfg.idx_head_dim as usize * 2;
         let tail_base = ((len & !3) & (IDX_RAW_RING - 1)) as u64;
-        let ps = &self.prefix_slots[slot_idx];
-        copy_dtod_async(
-            ps.d_gdn.ptr(),
-            self.d_gdn_state.ptr() + (self.live_slot * self.gdn_state_bytes) as u64,
-            self.gdn_state_bytes,
-            &self.stream,
-        )?;
-        copy_dtod_async(
-            ps.d_gconv.ptr(),
-            self.d_gdn_conv.ptr() + (self.live_slot * self.gdn_conv_bytes) as u64,
-            self.gdn_conv_bytes,
-            &self.stream,
-        )?;
-        copy_dtod_async(
-            ps.d_pconv.ptr(),
-            self.d_ple_conv.ptr() + (self.live_slot * self.ple_conv_bytes) as u64,
-            self.ple_conv_bytes,
-            &self.stream,
-        )?;
-        if mtp_ok {
-            copy_dtod_async(ps.d_mtp_h.ptr(), self.scratch.d_mtp_h_in.ptr(), hc_bytes, &self.stream)?;
-        }
         let ring_layer_bytes = IDX_RAW_RING * idx_hd_bytes;
         let tail_layer_bytes = 4 * idx_hd_bytes;
-        for l in 0..self.n_qsa_total {
-            copy_dtod_async(
-                ps.d_idx_tail.ptr() + (l * tail_layer_bytes) as u64,
-                self.d_idx_raw.ptr() + (l * ring_layer_bytes) as u64 + tail_base * idx_hd_bytes as u64,
-                tail_layer_bytes,
-                &self.stream,
-            )?;
+        let (gdn_off, gconv_off, pconv_off, mtp_h_off, idx_tail_off, anchor_host_bytes) =
+            self.q4_anchor_host_offsets();
+
+        if plan.copy_recurrent || plan.copy_aux {
+            let slot_idx = plan.anchor_slot;
+            if let Q4AnchorStorage::Host { buf } = &mut self.prefix_slots[slot_idx].storage {
+                if buf.is_none() {
+                    *buf = Some(HostMappedBuffer::alloc_zeroed(&self.ctx, anchor_host_bytes)?);
+                }
+            }
+            let (gdn_dst, gconv_dst, pconv_dst, mtp_h_dst, idx_tail_dst, is_vram) =
+                match &self.prefix_slots[slot_idx].storage {
+                    Q4AnchorStorage::Vram { d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail } => (
+                        d_gdn.ptr(),
+                        d_gconv.ptr(),
+                        d_pconv.ptr(),
+                        d_mtp_h.ptr(),
+                        d_idx_tail.ptr(),
+                        true,
+                    ),
+                    Q4AnchorStorage::Host { buf } => {
+                        let base = buf.as_ref().unwrap().ptr();
+                        (
+                            base + gdn_off as u64,
+                            base + gconv_off as u64,
+                            base + pconv_off as u64,
+                            base + mtp_h_off as u64,
+                            base + idx_tail_off as u64,
+                            false,
+                        )
+                    }
+                };
+            let copy_fn = |dst: u64, src: u64, bytes: usize| -> Result<()> {
+                if is_vram {
+                    copy_dtod_async(dst, src, bytes, &self.stream)
+                } else {
+                    copy_uva_async(dst, src, bytes, &self.stream)
+                }
+            };
+            if plan.copy_recurrent {
+                copy_fn(
+                    gdn_dst,
+                    self.d_gdn_state.ptr() + (self.live_slot * self.gdn_state_bytes) as u64,
+                    self.gdn_state_bytes,
+                )?;
+                copy_fn(
+                    gconv_dst,
+                    self.d_gdn_conv.ptr() + (self.live_slot * self.gdn_conv_bytes) as u64,
+                    self.gdn_conv_bytes,
+                )?;
+                copy_fn(
+                    pconv_dst,
+                    self.d_ple_conv.ptr() + (self.live_slot * self.ple_conv_bytes) as u64,
+                    self.ple_conv_bytes,
+                )?;
+                for l in 0..self.n_qsa_total {
+                    copy_fn(
+                        idx_tail_dst + (l * tail_layer_bytes) as u64,
+                        self.d_idx_raw.ptr() + (l * ring_layer_bytes) as u64 + tail_base * idx_hd_bytes as u64,
+                        tail_layer_bytes,
+                    )?;
+                }
+                self.prefix_slots[slot_idx].tail_base_slot = tail_base as u32;
+            }
+            if plan.copy_aux && !self.skip_r1_mtp() {
+                copy_fn(mtp_h_dst, self.scratch.d_mtp_h_in.ptr(), hc_bytes)?;
+            }
         }
+
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
-        let ps = &mut self.prefix_slots[slot_idx];
-        ps.tokens.clear();
-        ps.tokens.extend_from_slice(&self.tok_hist);
-        ps.has_mtp = mtp_ok;
-        ps.tail_base_slot = tail_base as u32;
+        let is_prompt_end = eff_kind == prefix_cache::AnchorKind::PromptEnd;
+        self.prefix_index.commit_save(
+            &plan,
+            &self.tok_hist,
+            eff_kind,
+            session_key,
+            is_prompt_end,
+            false,
+        );
         Ok(())
     }
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32], need_mtp: bool) -> Result<usize> {
-        let mut best: Option<(usize, usize)> = None;
-        for (si, ps) in self.prefix_slots.iter().enumerate() {
-            let l = ps.tokens.len();
-            if l == 0 || l >= prompt.len() {
-                continue;
-            }
-            if need_mtp && !ps.has_mtp {
-                continue;
-            }
-            if prompt[..l] != ps.tokens[..l] {
-                continue;
-            }
-            if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l] {
-                continue;
-            }
-            if need_mtp && (self.gpu_mtp_kv_tokens.len() < l || self.gpu_mtp_kv_tokens[..l] != ps.tokens[..l]) {
-                continue;
-            }
-            if best.map(|(_, bl)| l > bl).unwrap_or(true) {
-                best = Some((si, l));
-            }
-        }
+        let (plan_opt, report) = self.prefix_index.plan_restore(prompt, need_mtp, true, false);
+        self.last_prefix_report = report;
 
-        let Some((si, l)) = best else {
-            self.reset()?;
+        let Some(plan) = plan_opt else {
+            if self.prefix_index.banked() || self.prefix_index.base_bank_id().is_some() {
+                self.reset_live()?;
+            } else {
+                self.reset()?;
+            }
             return Ok(0);
         };
 
+        let si = plan.anchor_slot;
+        let l = plan.len;
         self.ctx.bind()?;
         if let Some(CudaPleStore::HostPread { table }) = &self.ple {
             table.lock().unwrap().finish_prefetch();
         }
+        if plan.need_kv_copy {
+            if let Some(bi) = plan.bank_id {
+                self.copy_kv_bank_range(bi, 0, l, true, plan.restore_aux, false)?;
+            }
+        }
+
         let hc_bytes = self.full_cfg.hc_dim() as usize * 4;
         let idx_hd_bytes = self.full_cfg.idx_head_dim as usize * 2;
         let ring_layer_bytes = IDX_RAW_RING * idx_hd_bytes;
         let tail_layer_bytes = 4 * idx_hd_bytes;
-        let ps = &self.prefix_slots[si];
-        copy_dtod_async(self.d_gdn_state.ptr(), ps.d_gdn.ptr(), self.gdn_state_bytes, &self.stream)?;
-        copy_dtod_async(self.d_gdn_conv.ptr(), ps.d_gconv.ptr(), self.gdn_conv_bytes, &self.stream)?;
-        copy_dtod_async(self.d_ple_conv.ptr(), ps.d_pconv.ptr(), self.ple_conv_bytes, &self.stream)?;
-        if need_mtp {
-            copy_dtod_async(self.scratch.d_mtp_h_in.ptr(), ps.d_mtp_h.ptr(), hc_bytes, &self.stream)?;
+        let (gdn_off, gconv_off, pconv_off, mtp_h_off, idx_tail_off, _) =
+            self.q4_anchor_host_offsets();
+        let tail_base_slot = self.prefix_slots[si].tail_base_slot;
+        let (gdn_src, gconv_src, pconv_src, mtp_h_src, idx_tail_src, is_vram) =
+            match &self.prefix_slots[si].storage {
+                Q4AnchorStorage::Vram { d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail } => (
+                    d_gdn.ptr(),
+                    d_gconv.ptr(),
+                    d_pconv.ptr(),
+                    d_mtp_h.ptr(),
+                    d_idx_tail.ptr(),
+                    true,
+                ),
+                Q4AnchorStorage::Host { buf } => {
+                    let base = buf.as_ref().context("host anchor slot missing buffer")?.ptr();
+                    (
+                        base + gdn_off as u64,
+                        base + gconv_off as u64,
+                        base + pconv_off as u64,
+                        base + mtp_h_off as u64,
+                        base + idx_tail_off as u64,
+                        false,
+                    )
+                }
+            };
+        let copy_fn = |dst: u64, src: u64, bytes: usize| -> Result<()> {
+            if is_vram {
+                copy_dtod_async(dst, src, bytes, &self.stream)
+            } else {
+                copy_uva_async(dst, src, bytes, &self.stream)
+            }
+        };
+        copy_fn(self.d_gdn_state.ptr(), gdn_src, self.gdn_state_bytes)?;
+        copy_fn(self.d_gdn_conv.ptr(), gconv_src, self.gdn_conv_bytes)?;
+        copy_fn(self.d_ple_conv.ptr(), pconv_src, self.ple_conv_bytes)?;
+        if plan.restore_aux && !self.skip_r1_mtp() {
+            copy_fn(self.scratch.d_mtp_h_in.ptr(), mtp_h_src, hc_bytes)?;
         }
         for layer in 0..self.n_qsa_total {
-            copy_dtod_async(
-                self.d_idx_raw.ptr() + (layer * ring_layer_bytes) as u64 + (ps.tail_base_slot as u64) * idx_hd_bytes as u64,
-                ps.d_idx_tail.ptr() + (layer * tail_layer_bytes) as u64,
+            copy_fn(
+                self.d_idx_raw.ptr() + (layer * ring_layer_bytes) as u64 + (tail_base_slot as u64) * idx_hd_bytes as u64,
+                idx_tail_src + (layer * tail_layer_bytes) as u64,
                 tail_layer_bytes,
-                &self.stream,
             )?;
         }
         self.stream.synchronize()?;
@@ -4020,17 +4322,26 @@ impl Qwen4Cuda {
         self.tok_hist.extend_from_slice(&prompt[..l]);
         self.suffix.clear();
         self.suffix.push_tokens(&prompt[..l]);
-        self.gpu_kv_tokens.truncate(l);
-        if need_mtp {
-            self.gpu_mtp_kv_tokens.truncate(l);
-            self.mtp_kv_len = l;
-        } else {
-            self.gpu_mtp_kv_tokens.clear();
-            self.mtp_kv_len = 0;
-        }
+        self.prefix_index.commit_restore(&plan, prompt);
+        // Mode-decoupling invariant: `mtp_kv_len` mirrors exact surviving aux KV length, never wiped!
+        self.mtp_kv_len = self.prefix_index.live_aux_kv_tokens().len();
         self.ple_io_secs = 0.0;
         self.last_prefix_hit = l;
         Ok(l)
+    }
+
+    fn plan_mid_prefill_anchors(&self, pos0: usize, suffix_len: usize) -> Vec<(usize, prefix_cache::AnchorKind)> {
+        if self.prefix_slots.len() < 2 {
+            return Vec::new();
+        }
+        let max_periodic = self.prefix_slots.len().saturating_sub(2).min(6);
+        self.prompt_hints.plan_prefill_anchors(
+            pos0 + suffix_len,
+            pos0,
+            1,
+            self.chunk.max(2048),
+            max_periodic,
+        )
     }
 
     // ======================= Core Device Body Launchers =======================
@@ -6711,10 +7022,19 @@ impl Qwen4Cuda {
 
         let _ple_bulk = self.launch_async_ple_prefill(prompt, pos)?;
         let skip_ple = _ple_bulk.is_some();
+        let anchor_targets = self.plan_mid_prefill_anchors(pos, prompt.len());
+        let mut next_anchor_idx = 0usize;
         let mut off = 0usize;
         let mut last_tok = 0u32;
         while off < prompt.len() {
-            let take = (prompt.len() - off).min(self.chunk);
+            let rem = prompt.len() - off;
+            let mut take = rem.min(self.chunk);
+            if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
+                let d = tp.saturating_sub(pos);
+                if d > 0 && d < take {
+                    take = d;
+                }
+            }
             let slice = &prompt[off..off + take];
             let is_last = off + take == prompt.len();
             self.stage_trunk_inputs_ex(slice, pos, false, skip_ple)?;
@@ -6746,6 +7066,19 @@ impl Qwen4Cuda {
             self.suffix.push_tokens(slice);
             pos += take;
             off += take;
+            while let Some(&(tp, kind)) = anchor_targets.get(next_anchor_idx) {
+                if pos >= tp {
+                    if !is_last && pos == tp {
+                        if with_mtp && self.has_mtp {
+                            self.mtp_kv_len = pos;
+                        }
+                        let _ = self.save_prefix_ckpt_kind(with_mtp && self.has_mtp, kind, false);
+                    }
+                    next_anchor_idx += 1;
+                } else {
+                    break;
+                }
+            }
             if is_last {
                 self.stream.synchronize()?;
                 if skip_ple {
@@ -6880,7 +7213,7 @@ impl Qwen4Cuda {
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let k_max = n_draft.min(self.batch_m.saturating_sub(1));
-        if !self.has_mtp || k_max == 0 || !Self::can_stochastic_mtp(cfg) {
+        if !self.has_mtp || k_max == 0 || !Self::can_stochastic_mtp(cfg) || !self.mtp_is_synced() {
             return self.generate_stream_sampled_gpu(prompt, max_new, cfg, rng, sink);
         }
 
@@ -6893,7 +7226,8 @@ impl Qwen4Cuda {
         let t0 = std::time::Instant::now();
         let s0 = next_seed(&mut rng);
         let mut next_tok = self.prefill_sampled_with_mtp(prompt, true, cfg, s0)?;
-        let _ = self.save_prefix_ckpt(true);
+        let prompt_end_len = self.tok_hist.len();
+        let _ = self.save_prefix_ckpt_kind(true, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         if max_new == 0 || !sink(next_tok) {
@@ -7125,7 +7459,9 @@ impl Qwen4Cuda {
             emitted += 1;
             next_tok = pred;
         }
-        let _ = self.save_prefix_ckpt(true);
+        if self.tok_hist.len() > prompt_end_len {
+            let _ = self.save_prefix_ckpt_kind(true, prefix_cache::AnchorKind::GenEnd, true);
+        }
         Ok(stats)
     }
 
@@ -7178,10 +7514,19 @@ impl Qwen4Cuda {
 
         let _ple_bulk = self.launch_async_ple_prefill(prompt, pos)?;
         let skip_ple = _ple_bulk.is_some();
+        let anchor_targets = self.plan_mid_prefill_anchors(pos, prompt.len());
+        let mut next_anchor_idx = 0usize;
         let mut off = 0usize;
         let mut last_tok = 0u32;
         while off < prompt.len() {
-            let take = (prompt.len() - off).min(self.chunk);
+            let rem = prompt.len() - off;
+            let mut take = rem.min(self.chunk);
+            if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
+                let d = tp.saturating_sub(pos);
+                if d > 0 && d < take {
+                    take = d;
+                }
+            }
             let slice = &prompt[off..off + take];
             let is_last = off + take == prompt.len();
             self.stage_trunk_inputs_ex(slice, pos, false, skip_ple)?;
@@ -7191,6 +7536,16 @@ impl Qwen4Cuda {
             self.suffix.push_tokens(slice);
             pos += take;
             off += take;
+            while let Some(&(tp, kind)) = anchor_targets.get(next_anchor_idx) {
+                if pos >= tp {
+                    if !is_last && pos == tp {
+                        let _ = self.save_prefix_ckpt_kind(false, kind, false);
+                    }
+                    next_anchor_idx += 1;
+                } else {
+                    break;
+                }
+            }
             if is_last {
                 self.stream.synchronize()?;
                 if skip_ple {
@@ -7226,8 +7581,14 @@ impl Qwen4Cuda {
 
         let t0 = std::time::Instant::now();
         let s0 = next_seed(&mut rng);
-        let mut next_tok = self.prefill_sampled(prompt, cfg, s0)?;
-        let _ = self.save_prefix_ckpt(false);
+        let with_mtp = self.has_mtp && self.mtp_is_synced();
+        let mut next_tok = if with_mtp {
+            self.prefill_sampled_with_mtp(prompt, true, cfg, s0)?
+        } else {
+            self.prefill_sampled(prompt, cfg, s0)?
+        };
+        let prompt_end_len = self.tok_hist.len();
+        let _ = self.save_prefix_ckpt_kind(with_mtp, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         let mut pos = self.tok_hist.len();
@@ -7242,7 +7603,9 @@ impl Qwen4Cuda {
             stats.rounds += 1;
             pos += 1;
         }
-        let _ = self.save_prefix_ckpt(false);
+        if self.tok_hist.len() > prompt_end_len {
+            let _ = self.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::GenEnd, true);
+        }
         Ok(stats)
     }
 
@@ -7585,10 +7948,19 @@ impl Qwen4Cuda {
 
         let _ple_bulk = self.launch_async_ple_prefill(prompt, pos)?;
         let skip_ple = _ple_bulk.is_some();
+        let anchor_targets = self.plan_mid_prefill_anchors(pos, prompt.len());
+        let mut next_anchor_idx = 0usize;
         let mut off = 0usize;
         let mut last_pred = 0u32;
         while off < prompt.len() {
-            let take = (prompt.len() - off).min(self.chunk);
+            let rem = prompt.len() - off;
+            let mut take = rem.min(self.chunk);
+            if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
+                let d = tp.saturating_sub(pos);
+                if d > 0 && d < take {
+                    take = d;
+                }
+            }
             let slice = &prompt[off..off + take];
             let is_last = off + take == prompt.len();
             self.stage_trunk_inputs_ex(slice, pos, false, skip_ple)?;
@@ -7632,6 +8004,19 @@ impl Qwen4Cuda {
             self.suffix.push_tokens(slice);
             pos += take;
             off += take;
+            while let Some(&(tp, kind)) = anchor_targets.get(next_anchor_idx) {
+                if pos >= tp {
+                    if !is_last && pos == tp {
+                        if with_mtp && self.has_mtp {
+                            self.mtp_kv_len = pos;
+                        }
+                        let _ = self.save_prefix_ckpt_kind(with_mtp && self.has_mtp, kind, false);
+                    }
+                    next_anchor_idx += 1;
+                } else {
+                    break;
+                }
+            }
             if is_last {
                 self.stream.synchronize()?;
                 if skip_ple {
@@ -7653,24 +8038,34 @@ impl Qwen4Cuda {
     }
 
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
-        if prefix.len() < 16 {
+        if prefix.len() < prefix_cache::MIN_ANCHOR_LEN {
             return Ok(0);
         }
-        let hit = self.restore_prefix_or_reset(prefix, false)?;
+        // Populate MTP KV during priming whenever MTP is loaded so `/v1/decisions`
+        // shares the exact same cache pool as speculative chat requests (zero mode split!).
+        let want_mtp = self.has_mtp;
+        let hit = self.restore_prefix_or_reset(prefix, want_mtp)?;
         let suffix = &prefix[hit..];
+        let keep_mtp = want_mtp && self.mtp_is_synced();
         if !suffix.is_empty() {
-            let _ = self.prefill(suffix, false)?;
-            let _ = self.save_prefix_ckpt(false);
+            let _ = self.prefill(suffix, keep_mtp)?;
+            let _ = self.save_prefix_ckpt_kind(keep_mtp, prefix_cache::AnchorKind::PromptEnd, true);
         }
         Ok(hit)
     }
 
     pub fn eval_local_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         ensure!(!ids.is_empty(), "empty prompt");
-        let hit = self.restore_prefix_or_reset(ids, false)?;
+        let want_mtp = self.has_mtp;
+        let hit = self.restore_prefix_or_reset(ids, want_mtp)?;
         let suffix = &ids[hit..];
+        let keep_mtp = want_mtp && self.mtp_is_synced();
         if !suffix.is_empty() {
-            let _ = self.prefill(suffix, false)?;
+            // Suppress mid-prefill anchor creation on ephemeral decision question suffixes.
+            let saved_hints = std::mem::take(&mut self.prompt_hints);
+            let res = self.prefill(suffix, keep_mtp);
+            self.prompt_hints = saved_hints;
+            res?;
         }
         let logits = self.read_local_logits()?;
         Ok((logits, hit))
@@ -7695,12 +8090,14 @@ impl Qwen4Cuda {
         let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
 
         let t0 = std::time::Instant::now();
-        let mut next_tok = self.prefill(prompt, false)?;
+        let with_mtp = self.has_mtp && self.mtp_is_synced();
+        let mut next_tok = self.prefill(prompt, with_mtp)?;
         if !greedy {
             let logits = self.read_local_logits()?;
             next_tok = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
         }
-        let _ = self.save_prefix_ckpt(false);
+        let prompt_end_len = self.tok_hist.len();
+        let _ = self.save_prefix_ckpt_kind(with_mtp, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         let mut pos = self.tok_hist.len();
@@ -7720,7 +8117,9 @@ impl Qwen4Cuda {
             };
             pos += 1;
         }
-        let _ = self.save_prefix_ckpt(false);
+        if self.tok_hist.len() > prompt_end_len {
+            let _ = self.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::GenEnd, true);
+        }
         Ok(stats)
     }
 
@@ -7748,14 +8147,15 @@ impl Qwen4Cuda {
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let k_max = n_draft.min(self.batch_m.saturating_sub(1));
-        if !self.has_mtp || k_max == 0 {
+        if !self.has_mtp || k_max == 0 || !self.mtp_is_synced() {
             return self.generate_stream(prompt, max_new, None, sink);
         }
 
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
         let mut next_tok = self.prefill(prompt, true)?;
-        let _ = self.save_prefix_ckpt(true);
+        let prompt_end_len = self.tok_hist.len();
+        let _ = self.save_prefix_ckpt_kind(true, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         if max_new == 0 || !sink(next_tok) {
@@ -8011,7 +8411,9 @@ impl Qwen4Cuda {
             emitted += 1;
             next_tok = pred;
         }
-        let _ = self.save_prefix_ckpt(true);
+        if self.tok_hist.len() > prompt_end_len {
+            let _ = self.save_prefix_ckpt_kind(true, prefix_cache::AnchorKind::GenEnd, true);
+        }
         Ok(stats)
     }
 

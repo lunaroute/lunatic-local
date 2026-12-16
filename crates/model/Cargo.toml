@@ -11,6 +11,7 @@ metal = ["vulkan"]
 
 [dependencies]
 gguf = { path = "../gguf" }
+prefix-cache = { path = "../prefix-cache" }
 quant = { path = "../quant" }
 kernels = { path = "../kernels", optional = true }
 sidecar = { path = "../sidecar" }
@@ -25,4 +26,4 @@ bytemuck = "1"
 [dev-dependencies]
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json.workspace = true

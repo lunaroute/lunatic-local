@@ -34,6 +34,7 @@ struct HybridPrefixEntry {
     kv_rows: Vec<(Vec<u8>, Vec<u8>)>,
     dflash_kv_rows: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     last_logits: Option<Vec<f32>>,
+    kind: prefix_cache::AnchorKind,
     approx_bytes: usize,
     last_used_tick: u64,
 }
@@ -78,6 +79,39 @@ impl HybridPrefixCache {
         }
     }
 
+    fn reusable_len(&self, ids: &[u32], allow_full_match: bool) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                let l = e.tokens.len();
+                l > 0
+                    && l <= ids.len()
+                    && (l < ids.len() || allow_full_match || e.last_logits.is_some())
+                    && ids[..l] == e.tokens[..]
+            })
+            .map(|e| e.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn find_best_with_report(
+        &mut self,
+        ids: &[u32],
+        allow_full_match: bool,
+    ) -> (Option<usize>, prefix_cache::PrefixReport) {
+        let idx = self.find_best(ids, allow_full_match);
+        let restored = idx.map(|i| self.entries[i].tokens.len()).unwrap_or(0);
+        let report = prefix_cache::build_simple_report(
+            ids,
+            restored,
+            self.entries.iter().map(|e| e.tokens.as_slice()),
+            false,
+            false,
+            false,
+        );
+        (idx, report)
+    }
+
     fn insert(&mut self, mut entry: HybridPrefixEntry) {
         if entry.tokens.is_empty() || entry.approx_bytes > MAX_CACHE_BYTES {
             return;
@@ -91,6 +125,7 @@ impl HybridPrefixCache {
             .iter()
             .position(|e| e.tokens.len() == entry.tokens.len() && e.tokens == entry.tokens)
         {
+            entry.kind = entry.kind.max(self.entries[pos].kind);
             self.total_bytes = self.total_bytes.saturating_sub(self.entries[pos].approx_bytes);
             self.total_bytes += entry.approx_bytes;
             self.entries[pos] = entry;
@@ -103,9 +138,24 @@ impl HybridPrefixCache {
                     .entries
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, e)| e.last_used_tick)
-                    .map(|(i, _)| i)
-                    .unwrap();
+                    .filter(|(_, e)| {
+                        if e.kind == prefix_cache::AnchorKind::PinnedBase
+                            && entry.kind != prefix_cache::AnchorKind::PinnedBase
+                        {
+                            return false;
+                        }
+                        if entry.kind == prefix_cache::AnchorKind::GenEnd
+                            && e.kind > prefix_cache::AnchorKind::Periodic
+                        {
+                            return false;
+                        }
+                        true
+                    })
+                    .min_by_key(|(_, e)| (e.kind, e.last_used_tick))
+                    .map(|(i, _)| i);
+                let Some(victim) = victim else {
+                    return;
+                };
                 let removed = self.entries.swap_remove(victim);
                 self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
             }
@@ -129,6 +179,8 @@ pub struct Qwen35MetalEngine {
     cache: HybridPrefixCache,
     governor: SpecGovernor,
     think_tok_id: Option<u32>,
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     pub p_min: f32,
 }
 
@@ -204,8 +256,22 @@ impl Qwen35MetalEngine {
             cache: HybridPrefixCache::new(),
             governor: SpecGovernor::new(),
             think_tok_id,
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             p_min: 0.26,
         })
+    }
+
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
+        self.cache.reusable_len(ids, true)
     }
 
     pub fn has_dflash(&self) -> bool {
@@ -237,6 +303,7 @@ impl Qwen35MetalEngine {
         gpu: &Gpu,
         tokens: &[u32],
         last_logits: Option<Vec<f32>>,
+        kind: prefix_cache::AnchorKind,
     ) -> Result<HybridPrefixEntry> {
         let mut ssm_bytes = vec![0u8; self.ssm_byte_len()];
         let mut conv_bytes = vec![0u8; self.conv_byte_len()];
@@ -278,6 +345,7 @@ impl Qwen35MetalEngine {
             kv_rows,
             dflash_kv_rows,
             last_logits,
+            kind,
             approx_bytes,
             last_used_tick: 0,
         })
@@ -320,12 +388,23 @@ impl Qwen35MetalEngine {
                 .filter(|&sp| sp > 0 && sp < ids.len())
         });
 
+        let mut targets = self
+            .prompt_hints
+            .plan_prefill_anchors(ids.len(), start_pos, 1, ANCHOR_STRIDE, 6);
+        if let Some(sp) = think_split {
+            if sp > start_pos && sp < ids.len() && !targets.iter().any(|&(p, _)| p == sp) {
+                targets.push((sp, prefix_cache::AnchorKind::Structural));
+                targets.sort_unstable_by_key(|&(p, _)| p);
+            }
+        }
+        let mut next_target_idx = 0usize;
+
         let mut cur = start_pos;
         while cur < ids.len() {
             let mut chunk_end = (cur + PF_CHUNK).min(ids.len());
-            if let Some(sp) = think_split {
-                if cur < sp && chunk_end > sp {
-                    chunk_end = sp;
+            if let Some(&(tp, _)) = targets.get(next_target_idx) {
+                if cur < tp && chunk_end > tp {
+                    chunk_end = tp;
                 }
             }
             let slice = &ids[cur..chunk_end];
@@ -348,9 +427,27 @@ impl Qwen35MetalEngine {
             }
 
             cur = chunk_end;
-            // Save periodic interior anchor every `ANCHOR_STRIDE` tokens OR right before `<think>`!
-            if cur < ids.len() && (cur % ANCHOR_STRIDE == 0 || Some(cur) == think_split) {
-                if let Ok(snap) = self.snapshot_state(gpu, &ids[..cur], None) {
+            let mut saved_here = false;
+            while let Some(&(tp, kind)) = targets.get(next_target_idx) {
+                if cur >= tp {
+                    if cur < ids.len() && cur == tp {
+                        if let Ok(snap) = self.snapshot_state(gpu, &ids[..cur], None, kind) {
+                            self.cache.insert(snap);
+                            saved_here = true;
+                        }
+                    }
+                    next_target_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if !saved_here && cur < ids.len() && cur % ANCHOR_STRIDE == 0 {
+                if let Ok(snap) = self.snapshot_state(
+                    gpu,
+                    &ids[..cur],
+                    None,
+                    prefix_cache::AnchorKind::Periodic,
+                ) {
                     self.cache.insert(snap);
                 }
             }
@@ -361,6 +458,7 @@ impl Qwen35MetalEngine {
             gpu,
             ids,
             if save_final_logits { Some(logits.clone()) } else { None },
+            prefix_cache::AnchorKind::PromptEnd,
         ) {
             self.cache.insert(snap);
         }
@@ -459,7 +557,9 @@ impl Qwen35MetalEngine {
         self.governor.reset_for_request();
 
         // 1. Restore longest prefix checkpoint or cold prefill via `GpuPrefill`
-        let (logits0, cached_tokens) = if let Some(idx) = self.cache.find_best(ids, true) {
+        let (best_idx, report) = self.cache.find_best_with_report(ids, true);
+        self.last_prefix_report = report;
+        let (logits0, cached_tokens) = if let Some(idx) = best_idx {
             let (restored_len, saved_logits) = self.restore_entry_by_idx(gpu, idx)?;
             if restored_len == ids.len() {
                 if let Some(l) = saved_logits {
@@ -897,7 +997,12 @@ impl Qwen35MetalEngine {
         // Save post-turn checkpoint (`committed_tokens` matches the exact KV + GDN + DFlash state at `pos`!)
         // so the next multi-turn agent request skips prefill of BOTH the prompt AND this assistant reply!
         if committed_tokens.len() > ids.len() && committed_tokens.len() <= ctx_cap {
-            if let Ok(snap) = self.snapshot_state(gpu, &committed_tokens, None) {
+            if let Ok(snap) = self.snapshot_state(
+                gpu,
+                &committed_tokens,
+                None,
+                prefix_cache::AnchorKind::GenEnd,
+            ) {
                 self.cache.insert(snap);
             }
         }

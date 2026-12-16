@@ -44,6 +44,8 @@ pub struct Qwen4Message {
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<Qwen4ToolCall>,
     pub tool_call_id: Option<String>,
+    /// True when the client attached Anthropic-style `cache_control` to this message or a block inside it.
+    pub cache_control: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +168,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
 
         let mut content = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut cache_control = m.get("cache_control").is_some_and(|v| !v.is_null());
         // Template contract: missing/null `tool_call_id` never falls back to `id`.
         let tool_call_id = m
             .get("tool_call_id")
@@ -184,6 +187,10 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                     if let Some(s) = b.as_str() {
                         content.push(Qwen4ContentPart::Text(s.to_string()));
                         continue;
+                    }
+                    let block_cc = b.get("cache_control").is_some_and(|v| !v.is_null());
+                    if block_cc {
+                        cache_control = true;
                     }
                     let btype = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                     match btype {
@@ -219,6 +226,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                                 role: "tool".to_string(),
                                 content: vec![Qwen4ContentPart::Text(res_txt)],
                                 tool_call_id: tcid,
+                                cache_control: block_cc,
                                 ..Default::default()
                             });
                         }
@@ -254,6 +262,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                             reasoning_content: rc,
                             tool_calls,
                             tool_call_id,
+                            cache_control,
                         });
                     }
                     continue;
@@ -296,6 +305,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
             reasoning_content,
             tool_calls,
             tool_call_id,
+            cache_control,
         });
     }
     out
@@ -421,6 +431,14 @@ fn render_tools_block(segs: &mut Vec<EncodeSegment>, tools_norm: &[Value]) {
     sp(segs, TOOL_CALL_C);
 }
 
+#[derive(Default)]
+struct SegMarks {
+    base_end_seg: Option<usize>,
+    first_turn_end_seg: Option<usize>,
+    last_asst_end_seg: Option<usize>,
+    cache_control_segs: Vec<usize>,
+}
+
 /// Build the exact `EncodeSegment` sequence matching `Qwen4ChatEncoder.encode`.
 pub fn encode_qwen4_segments(
     messages: &[Qwen4Message],
@@ -430,7 +448,7 @@ pub fn encode_qwen4_segments(
     reasoning_effort: Option<&str>,
     preserve_thinking: bool,
 ) -> (Vec<EncodeSegment>, &'static str) {
-    encode_qwen4_segments_impl(
+    let (segs, effort, _) = encode_qwen4_segments_impl(
         messages,
         tools,
         add_generation_prompt,
@@ -438,7 +456,8 @@ pub fn encode_qwen4_segments(
         reasoning_effort,
         preserve_thinking,
         false,
-    )
+    );
+    (segs, effort)
 }
 
 fn encode_qwen4_segments_impl(
@@ -449,7 +468,7 @@ fn encode_qwen4_segments_impl(
     reasoning_effort: Option<&str>,
     preserve_thinking: bool,
     image_sentinel: bool,
-) -> (Vec<EncodeSegment>, &'static str) {
+) -> (Vec<EncodeSegment>, &'static str, SegMarks) {
     let effort = normalize_qwen4_effort(enable_thinking, reasoning_effort);
     let mut msgs = messages.to_vec();
 
@@ -474,6 +493,10 @@ fn encode_qwen4_segments_impl(
         },
     );
     let tools_target = if !tools_norm.is_empty() { Some(0usize) } else { None };
+
+    let mut marks = SegMarks::default();
+    let mut in_leading_system = true;
+    let last_asst_idx = msgs.iter().rposition(|m| m.role == "assistant");
 
     let mut segs = Vec::with_capacity(msgs.len() * 6 + 8);
     for (i, m) in msgs.iter().enumerate() {
@@ -567,6 +590,21 @@ fn encode_qwen4_segments_impl(
                 sp(&mut segs, &format!("{IM_END}\n"));
             }
         }
+        let seg_end = segs.len();
+        if in_leading_system && m.role == "system" {
+            marks.base_end_seg = Some(seg_end);
+        } else {
+            in_leading_system = false;
+            if marks.first_turn_end_seg.is_none() {
+                marks.first_turn_end_seg = Some(seg_end);
+            }
+        }
+        if Some(i) == last_asst_idx && i + 1 < msgs.len() {
+            marks.last_asst_end_seg = Some(seg_end);
+        }
+        if m.cache_control {
+            marks.cache_control_segs.push(seg_end);
+        }
     }
 
     if add_generation_prompt {
@@ -576,7 +614,7 @@ fn encode_qwen4_segments_impl(
             sp(&mut segs, THINK_C);
         }
     }
-    (segs, effort)
+    (segs, effort, marks)
 }
 
 pub fn render_qwen4_tokens(
@@ -597,19 +635,65 @@ pub fn render_qwen4_tokens_with_preserve(
     reasoning_effort: Option<&str>,
     preserve_thinking: bool,
 ) -> Result<(Vec<u32>, &'static str)> {
-    let (segs, effort) = encode_qwen4_segments(
+    let (ids, effort, _) = render_qwen4_tokens_with_hints(
+        tok,
+        messages,
+        tools,
+        enable_thinking,
+        reasoning_effort,
+        preserve_thinking,
+    )?;
+    Ok((ids, effort))
+}
+
+pub fn render_qwen4_tokens_with_hints(
+    tok: &Tokenizer,
+    messages: &[Qwen4Message],
+    tools: Option<&Value>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+    preserve_thinking: bool,
+) -> Result<(Vec<u32>, &'static str, prefix_cache::PromptHints)> {
+    let (segs, effort, marks) = encode_qwen4_segments_impl(
         messages,
         tools,
         true,
         enable_thinking,
         reasoning_effort,
         preserve_thinking,
+        false,
     );
     let mut ids = Vec::new();
-    for s in &segs {
+    let mut base_end = None;
+    let mut first_turn_end = None;
+    let mut breakpoints = Vec::new();
+    for (si, s) in segs.iter().enumerate() {
         ids.extend(tok.tokenize_segment(&s.text, s.allow_special)?);
+        let seg_after = si + 1;
+        if marks.base_end_seg == Some(seg_after) {
+            base_end = Some(ids.len());
+        }
+        if marks.first_turn_end_seg == Some(seg_after) {
+            first_turn_end = Some(ids.len());
+        }
+        if marks.last_asst_end_seg == Some(seg_after)
+            || marks.cache_control_segs.contains(&seg_after)
+        {
+            breakpoints.push(ids.len());
+        }
     }
-    Ok((ids, effort))
+    breakpoints.sort_unstable();
+    breakpoints.dedup();
+    let hash_end = first_turn_end.or(base_end).unwrap_or(ids.len()).min(2048).min(ids.len());
+    let hints = prefix_cache::PromptHints {
+        // Only pin a constant base when there is a real system/tools block (>= 64 tokens),
+        // not a bare ~11-token `"Reasoning effort is set to X."` header.
+        base_end: base_end.filter(|&b| b >= 64),
+        pre_gen_end: None,
+        breakpoints,
+        session_key: prefix_cache::session_key_from_tokens(&ids[..hash_end]),
+    };
+    Ok((ids, effort, hints))
 }
 
 /// Render the Qwen4 prompt as a string with one `IMAGE_SENTINEL` per image part so the
@@ -622,7 +706,7 @@ pub fn render_qwen4_string_with_images(
     reasoning_effort: Option<&str>,
     preserve_thinking: bool,
 ) -> (String, &'static str) {
-    let (segs, effort) = encode_qwen4_segments_impl(
+    let (segs, effort, _) = encode_qwen4_segments_impl(
         messages,
         tools,
         true,

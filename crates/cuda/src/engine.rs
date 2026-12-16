@@ -61,6 +61,12 @@ enum Rank1Cmd {
     EvalLogits {
         ids: Vec<u32>,
     },
+    PrimePrefix {
+        prefix: Vec<u32>,
+    },
+    SetPromptHints {
+        hints: prefix_cache::PromptHints,
+    },
     Generate {
         ids: Vec<u32>,
         max_new: usize,
@@ -122,6 +128,13 @@ impl Tp2Inkling {
                         }
                         Rank1Cmd::EvalLogits { ids } => {
                             rank1.eval_logits(&ids).map(|_| Rank1Ack::Ok)
+                        }
+                        Rank1Cmd::PrimePrefix { prefix } => {
+                            rank1.prime_prefix(&prefix).map(|_| Rank1Ack::Ok)
+                        }
+                        Rank1Cmd::SetPromptHints { hints } => {
+                            rank1.set_prompt_hints(hints);
+                            Ok(Rank1Ack::Ok)
                         }
                         Rank1Cmd::Generate { ids, max_new, sample, gate, draft_sync } => {
                             let mut seq = 0u64;
@@ -208,6 +221,9 @@ enum Q4Rank1Cmd {
     PrimePrefix {
         prefix: Vec<u32>,
     },
+    SetPromptHints {
+        hints: prefix_cache::PromptHints,
+    },
     RestorePrefixOrReset {
         prompt: Vec<u32>,
         need_mtp: bool,
@@ -291,6 +307,10 @@ impl Tp2Qwen4 {
                         }
                         Q4Rank1Cmd::PrimePrefix { prefix } => {
                             rank1.prime_prefix(&prefix).map(|_| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::SetPromptHints { hints } => {
+                            rank1.set_prompt_hints(hints);
+                            Ok(Q4Rank1Ack::Ok)
                         }
                         Q4Rank1Cmd::RestorePrefixOrReset { prompt, need_mtp } => {
                             rank1.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q4Rank1Ack::Ok)
@@ -402,7 +422,11 @@ impl Tp2Qwen4 {
     ) -> Result<CudaSpecStats> {
         if Qwen4Cuda::can_gpu_sample(cfg) {
             let gate = Arc::new(TpSinkGate::new());
-            if self.rank0.has_mtp && self.n_draft > 0 && Qwen4Cuda::can_stochastic_mtp(cfg) {
+            if self.rank0.has_mtp
+                && self.n_draft > 0
+                && self.rank0.mtp_is_synced()
+                && Qwen4Cuda::can_stochastic_mtp(cfg)
+            {
                 let draft_sync = Arc::new(TpDraftSync::new());
                 self.cmd_tx.send(Q4Rank1Cmd::GenerateMtpSampled {
                     ids: prompt.to_vec(),
@@ -506,6 +530,7 @@ enum FlRank1Cmd {
     StepLogits { tok: u32, pos: usize },
     EvalLogits { ids: Vec<u32> },
     PrimePrefix { prefix: Vec<u32> },
+    SetPromptHints { hints: prefix_cache::PromptHints },
     RestorePrefixOrReset { prompt: Vec<u32> },
     SavePrefixCkpt,
     ReadLocalLogits,
@@ -552,6 +577,10 @@ impl Tp2Flint {
                         }
                         FlRank1Cmd::PrimePrefix { prefix } => {
                             rank1.prime_prefix(&prefix).map(|_| FlRank1Ack::Ok)
+                        }
+                        FlRank1Cmd::SetPromptHints { hints } => {
+                            rank1.set_prompt_hints(hints);
+                            Ok(FlRank1Ack::Ok)
                         }
                         FlRank1Cmd::RestorePrefixOrReset { prompt } => {
                             rank1.restore_prefix_or_reset(&prompt).map(|_| FlRank1Ack::Ok)
@@ -674,6 +703,7 @@ enum Q35Rank1Cmd {
     StepLogits { tok: u32, pos: usize },
     EvalLogits { ids: Vec<u32> },
     PrimePrefix { prefix: Vec<u32> },
+    SetPromptHints { hints: prefix_cache::PromptHints },
     RestorePrefixOrReset { prompt: Vec<u32>, need_mtp: bool },
     SavePrefixCkpt,
     ReadLocalLogits,
@@ -722,6 +752,10 @@ impl Tp2Qwen35 {
                         }
                         Q35Rank1Cmd::PrimePrefix { prefix } => {
                             rank1.prime_prefix(&prefix).map(|_| Q35Rank1Ack::Ok)
+                        }
+                        Q35Rank1Cmd::SetPromptHints { hints } => {
+                            rank1.set_prompt_hints(hints);
+                            Ok(Q35Rank1Ack::Ok)
                         }
                         Q35Rank1Cmd::RestorePrefixOrReset { prompt, need_mtp } => {
                             rank1.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q35Rank1Ack::Ok)
@@ -856,6 +890,7 @@ enum Q4PpCmd {
     StepLogits { tok: u32, pos: usize },
     EvalLogits { ids: Vec<u32> },
     PrimePrefix { prefix: Vec<u32> },
+    SetPromptHints { hints: prefix_cache::PromptHints },
     RestorePrefixOrReset { prompt: Vec<u32>, need_mtp: bool },
     SavePrefixCkpt { with_mtp: bool },
     ReadLocalLogits,
@@ -962,6 +997,10 @@ impl PpTpQwen4 {
                                 }
                                 Q4PpCmd::PrimePrefix { prefix } => {
                                     runner.prime_prefix(&prefix).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::SetPromptHints { hints } => {
+                                    runner.set_prompt_hints(hints);
+                                    Ok(Q4PpAck::Ok)
                                 }
                                 Q4PpCmd::RestorePrefixOrReset { prompt, need_mtp } => {
                                     runner.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q4PpAck::Ok)
@@ -2157,9 +2196,74 @@ impl CudaEngine {
         }
     }
 
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        match self {
+            Self::InklingTp1(r) => r.set_prompt_hints(hints),
+            Self::InklingTp2(tp) => {
+                let _ = tp.cmd_tx.send(Rank1Cmd::SetPromptHints { hints: hints.clone() });
+                tp.rank0.set_prompt_hints(hints);
+                let _ = tp.wait_ok();
+            }
+            Self::Qwen4Tp1 { runner, .. } => runner.set_prompt_hints(hints),
+            Self::Qwen4Tp2(tp) => {
+                let _ = tp.cmd_tx.send(Q4Rank1Cmd::SetPromptHints { hints: hints.clone() });
+                tp.rank0.set_prompt_hints(hints);
+                let _ = tp.wait_ok();
+            }
+            Self::Qwen4Pp(pp) => {
+                let _ = pp.send_all(|_, _| Q4PpCmd::SetPromptHints { hints: hints.clone() });
+                pp.lead.set_prompt_hints(hints);
+                let _ = pp.wait_all_ok();
+            }
+            Self::FlintTp1(r) => r.set_prompt_hints(hints),
+            Self::FlintTp2(tp) => {
+                let _ = tp.cmd_tx.send(FlRank1Cmd::SetPromptHints { hints: hints.clone() });
+                tp.rank0.set_prompt_hints(hints);
+                let _ = tp.wait_ok();
+            }
+            Self::Qwen35Tp1 { runner, .. } => runner.set_prompt_hints(hints),
+            Self::Qwen35Tp2(tp) => {
+                let _ = tp.cmd_tx.send(Q35Rank1Cmd::SetPromptHints { hints: hints.clone() });
+                tp.rank0.set_prompt_hints(hints);
+                let _ = tp.wait_ok();
+            }
+        }
+    }
+
+    pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
+        match self {
+            Self::InklingTp1(r) => r.reusable_prefix_len(prompt, r.has_mtp()),
+            Self::InklingTp2(tp) => tp.rank0.reusable_prefix_len(prompt, tp.rank0.has_mtp()),
+            Self::Qwen4Tp1 { runner, n_draft } => {
+                runner.reusable_prefix_len(prompt, runner.has_mtp && *n_draft > 0)
+            }
+            Self::Qwen4Tp2(tp) => {
+                tp.rank0.reusable_prefix_len(prompt, tp.rank0.has_mtp && tp.n_draft > 0)
+            }
+            Self::Qwen4Pp(pp) => {
+                pp.lead.reusable_prefix_len(prompt, pp.lead.has_mtp && pp.n_draft > 0)
+            }
+            Self::FlintTp1(r) => r.reusable_prefix_len(prompt),
+            Self::FlintTp2(tp) => tp.rank0.reusable_prefix_len(prompt),
+            Self::Qwen35Tp1 { runner, n_draft } => {
+                runner.reusable_prefix_len(prompt, runner.has_mtp && *n_draft > 0)
+            }
+            Self::Qwen35Tp2(tp) => {
+                tp.rank0.reusable_prefix_len(prompt, tp.rank0.has_mtp && tp.n_draft > 0)
+            }
+        }
+    }
+
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
         match self {
-            Self::InklingTp1(_) | Self::InklingTp2(_) => Ok(0),
+            Self::InklingTp1(r) => r.prime_prefix(prefix),
+            Self::InklingTp2(tp) => {
+                tp.cmd_tx.send(Rank1Cmd::PrimePrefix { prefix: prefix.to_vec() })?;
+                let r0 = tp.rank0.prime_prefix(prefix);
+                let r1 = tp.wait_ok();
+                r1?;
+                r0
+            }
             Self::Qwen4Tp1 { runner, .. } => runner.prime_prefix(prefix),
             Self::Qwen4Tp2(tp) => {
                 tp.cmd_tx.send(Q4Rank1Cmd::PrimePrefix { prefix: prefix.to_vec() })?;
@@ -2439,6 +2543,21 @@ impl CudaEngine {
         }
     }
 
+    /// Attributed prefix lookup report from the most recent `chat_stream` / `eval_logits` / `prime_prefix`.
+    pub fn last_prefix_report(&self) -> prefix_cache::PrefixReport {
+        match self {
+            Self::InklingTp1(r) => r.last_prefix_report().clone(),
+            Self::InklingTp2(tp) => tp.rank0.last_prefix_report().clone(),
+            Self::Qwen4Tp1 { runner, .. } => runner.last_prefix_report().clone(),
+            Self::Qwen4Tp2(tp) => tp.rank0.last_prefix_report().clone(),
+            Self::Qwen4Pp(pp) => pp.lead.last_prefix_report().clone(),
+            Self::FlintTp1(r) => r.last_prefix_report().clone(),
+            Self::FlintTp2(tp) => tp.rank0.last_prefix_report().clone(),
+            Self::Qwen35Tp1 { runner, .. } => runner.last_prefix_report().clone(),
+            Self::Qwen35Tp2(tp) => tp.rank0.last_prefix_report().clone(),
+        }
+    }
+
     /// Tokens restored from the GPU prefix cache by the most recent `chat_stream` call.
     pub fn last_prefix_hit(&self) -> usize {
         match self {
@@ -2554,7 +2673,7 @@ impl CudaEngine {
                     return Ok((out, stats));
                 }
                 let gate = Arc::new(TpSinkGate::new());
-                let use_mtp = tp.rank0.has_mtp && tp.n_draft > 0;
+                let use_mtp = tp.rank0.has_mtp && tp.n_draft > 0 && tp.rank0.mtp_is_synced();
                 if use_mtp {
                     let draft_sync = Arc::new(TpDraftSync::new());
                     tp.cmd_tx.send(Q4Rank1Cmd::GenerateMtp {
@@ -2601,6 +2720,7 @@ impl CudaEngine {
                 let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                 let use_mtp = pp.lead.has_mtp
                     && pp.n_draft > 0
+                    && pp.lead.mtp_is_synced()
                     && (greedy || sample.is_some_and(|(sc, _)| Qwen4Cuda::can_stochastic_mtp(sc)));
                 let mut out = Vec::with_capacity(max_new.min(256));
                 let mut wrapped = |t: u32| -> bool {

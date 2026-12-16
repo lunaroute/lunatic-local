@@ -719,6 +719,40 @@ pub fn default_prefix_slots(total_vram_bytes: usize, ctx_len: usize) -> usize {
     }
 }
 
+/// Per-rank pinned host RAM budget for Tier-2 prefix-cache recurrent anchors and
+/// delta-synced KV bank mirrors (0 disables host-side prefix tiering).
+/// Deterministic across TP/PP ranks: reads `LUNATIC_HOST_CACHE_MB` (total process MiB)
+/// or defaults to `clamp(MemTotal / 6, 512 MiB, 8 GiB)` divided by `tp_size`.
+pub fn host_prefix_cache_budget_bytes(tp_size: usize) -> usize {
+    let div = tp_size.max(1);
+    if let Ok(v) = std::env::var("LUNATIC_HOST_CACHE_MB") {
+        if let Ok(mb) = v.trim().parse::<usize>() {
+            return (mb << 20) / div;
+        }
+    }
+    let total_mem = read_linux_mem_total_bytes();
+    let proc_budget = if total_mem > 0 {
+        (total_mem / 6).clamp(512 << 20, 8192 << 20)
+    } else {
+        1024 << 20
+    };
+    proc_budget / div
+}
+
+fn read_linux_mem_total_bytes() -> usize {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                return kb.saturating_mul(1024);
+            }
+        }
+    }
+    0
+}
+
 /// Query minimum total VRAM across the target `TP` device(s) using `cuDeviceTotalMem_v2`
 /// (zero CUDA context creation on excluded GPUs; honors `--devices` / `LUNATIC_DEVICES`).
 pub fn min_device_total_vram_bytes_pp_tp(pp_size: usize, tp_size: usize, explicit_devices: Option<&str>) -> usize {

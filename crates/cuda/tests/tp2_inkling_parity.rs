@@ -98,3 +98,115 @@ fn tp1_and_tp2_inkling_match_logits_speculative_dspark_and_early_sink_stop() -> 
     assert_eq!(&short_toks[..], &spec_toks[..5]);
     Ok(())
 }
+
+#[test]
+fn tp2_inkling_host_kv_bank_pinned_base_and_mode_decoupling_bit_exact() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let opts = CudaOpts::fast(true);
+
+    let mut eng = if Device::count()? >= 2 {
+        CudaEngine::open_auto(dir.path(), None, 256, 32, opts, 1, 2, None)?
+    } else {
+        CudaEngine::open_hf_tp2_simulated_on_single_gpu(dir.path(), Device::get(0)?, 256, 32, opts, 1)?
+    };
+
+    let base: Vec<u32> = (0..25).map(|i| ((i * 5 + 3) % 180 + 2) as u32).collect();
+    let mut prompt_a = base.clone();
+    prompt_a.extend((25..80).map(|i| ((i * 7 + 11) % 180 + 2) as u32));
+    let mut prompt_a_turn2 = prompt_a.clone();
+    prompt_a_turn2.extend([19, 27, 35, 43, 51, 59, 67, 75]);
+
+    // 1. Cold reference (tokens + logits).
+    let (cold_toks, _) = eng.chat_stream(&prompt_a_turn2, 12, None, &mut |_| true)?;
+    assert_eq!(eng.last_prefix_hit(), 0);
+    let (cold_logits, _) = eng.eval_logits(&prompt_a_turn2)?;
+
+    // 2. Fresh engine: populate Session A with PinnedBase(25) + Structural(55) + PromptEnd(80).
+    let mut eng2 = if Device::count()? >= 2 {
+        CudaEngine::open_auto(dir.path(), None, 256, 32, opts, 1, 2, None)?
+    } else {
+        CudaEngine::open_hf_tp2_simulated_on_single_gpu(dir.path(), Device::get(0)?, 256, 32, opts, 1)?
+    };
+    eng2.set_prompt_hints(prefix_cache::PromptHints {
+        base_end: Some(25),
+        breakpoints: vec![55],
+        session_key: Some(11),
+        ..Default::default()
+    });
+    let _ = eng2.chat_stream(&prompt_a, 6, None, &mut |_| true)?;
+    assert_eq!(eng2.last_prefix_hit(), 0);
+
+    // 2b. Live-VRAM restore reference (same chunk splits, need_kv_copy == false!).
+    let (live_toks, _) = eng2.chat_stream(&prompt_a_turn2, 12, None, &mut |_| true)?;
+    assert_eq!(eng2.last_prefix_hit(), 80);
+    let (live_logits, live_eval_hit) = eng2.eval_logits(&prompt_a_turn2)?;
+    assert!(live_eval_hit >= 80);
+
+    // 3. Overwrite ENTIRE live GPU VRAM arena with a 110-token unrelated prompt + interleave eval_logits!
+    let churn: Vec<u32> = (0..110).map(|i| ((i * 13 + 77) % 180 + 2) as u32).collect();
+    eng2.set_prompt_hints(prefix_cache::PromptHints {
+        base_end: Some(20),
+        breakpoints: Vec::new(),
+        session_key: Some(22),
+        ..Default::default()
+    });
+    let _ = eng2.chat_stream(&churn, 4, None, &mut |_| true)?;
+    let _ = eng2.eval_logits(&churn[..30])?;
+
+    // 4. Resume Session A turn 2 -> MUST restore from pinned host KV bank (`hit >= 80`) with BIT-IDENTICAL tokens & logits!
+    eng2.set_prompt_hints(prefix_cache::PromptHints {
+        base_end: Some(25),
+        breakpoints: vec![55],
+        session_key: Some(11),
+        ..Default::default()
+    });
+    let (hb_toks, _) = eng2.chat_stream(&prompt_a_turn2, 12, None, &mut |_| true)?;
+    assert!(eng2.last_prefix_hit() >= 80, "expected host KV bank hit >= 80, got {}", eng2.last_prefix_hit());
+    assert_eq!(hb_toks, live_toks, "Inkling TP=2 host-bank restored tokens differ from live VRAM restore!");
+
+    let _ = eng2.chat_stream(&churn, 4, None, &mut |_| true)?;
+    let (hb_logits, hb_eval_hit) = eng2.eval_logits(&prompt_a_turn2)?;
+    assert!(hb_eval_hit >= 80, "expected eval_logits host-bank hit >= 80, got {hb_eval_hit}");
+    let max_d_live = live_logits
+        .iter()
+        .zip(&hb_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let max_d_cold = cold_logits
+        .iter()
+        .zip(&hb_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let dot: f64 = cold_logits.iter().zip(&hb_logits).map(|(&a, &b)| a as f64 * b as f64).sum();
+    let nc: f64 = cold_logits.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+    let nh: f64 = hb_logits.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+    let cos_cold = dot / (nc * nh);
+    println!("Inkling TP=2 host-bank restore: max_diff_vs_live={max_d_live:.6} cos_vs_cold={cos_cold:.6} max_diff_vs_cold={max_d_cold:.6}");
+    assert!(max_d_live < 1e-4, "Inkling TP=2 host-bank vs live VRAM restore must be exact: {max_d_live:.6}");
+    assert!(
+        cos_cold > 0.965 && max_d_cold < 0.85,
+        "Inkling TP=2 host-bank vs cold drift too large: cos={cos_cold:.6} max_diff={max_d_cold:.6}"
+    );
+    let _ = cold_toks;
+
+    // 5. Churn 4 unrelated throwaway sessions -> PinnedBase(25) MUST survive in dedicated base_bank!
+    for s in 0..4u32 {
+        let u: Vec<u32> = (0..50).map(|i| ((i * (s as usize + 19) + s as usize * 7 + 4) % 180 + 2) as u32).collect();
+        eng2.set_prompt_hints(prefix_cache::PromptHints {
+            base_end: Some(22),
+            breakpoints: Vec::new(),
+            session_key: Some(500 + s as u64),
+            ..Default::default()
+        });
+        let _ = eng2.chat_stream(&u, 4, None, &mut |_| true)?;
+    }
+    let mut compacted = base.clone();
+    compacted.extend([90, 91, 92, 93, 94, 95, 96, 97]);
+    let (_, comp_hit) = eng2.eval_logits(&compacted)?;
+    assert_eq!(comp_hit, 25, "Inkling PinnedBase(25) must survive 4 throwaway sessions, got {comp_hit}");
+    Ok(())
+}

@@ -15,6 +15,7 @@ anyhow.workspace = true
 cuda = { path = "../cuda", optional = true }
 gguf = { path = "../gguf" }
 model = { path = "../model", default-features = false }
+prefix-cache = { path = "../prefix-cache" }
 sidecar = { path = "../sidecar" }
 tokenizer = { path = "../tokenizer" }
 vk = { path = "../vk", optional = true }
@@ -22,7 +23,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync",
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-serde_json = "1"
+serde_json.workspace = true
 bytes = "1"
 futures-core = "0.3"
 

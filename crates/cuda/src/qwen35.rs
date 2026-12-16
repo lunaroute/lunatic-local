@@ -773,9 +773,11 @@ pub struct Qwen35Cuda {
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
     mtp_kv_len: usize,
-    // GPU prefix cache (2 slots)
+    // GPU prefix cache (PrefixCacheIndex priority/LRU + mode-decoupled tracking)
     prefix_slots: Vec<Q35PrefixSlot>,
     next_prefix_evict: usize,
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     // Captured CUDA Graphs
     graph_m1: Option<GraphExec>,
     graph_verify: [Option<GraphExec>; 3], // M = 2, 3, 4
@@ -1001,6 +1003,8 @@ impl Qwen35Cuda {
             mtp_kv_len: 0,
             prefix_slots,
             next_prefix_evict: 0,
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             graph_m1: None,
             graph_verify: [None, None, None],
             m1_warmed: false,
@@ -1052,9 +1056,34 @@ impl Qwen35Cuda {
         }
     }
 
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    pub fn reusable_prefix_len(&self, prompt: &[u32], need_mtp: bool) -> usize {
+        self.prefix_slots
+            .iter()
+            .filter(|ps| {
+                let l = ps.tokens.len();
+                l > 0
+                    && l < prompt.len()
+                    && (!need_mtp || ps.mtp_primed)
+                    && prompt[..l] == ps.tokens[..l]
+                    && self.gpu_kv_tokens.len() >= l
+                    && self.gpu_kv_tokens[..l] == ps.tokens[..l]
+            })
+            .map(|ps| ps.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn save_prefix_ckpt(&mut self) -> Result<()> {
         let len = self.tok_hist.len();
-        if len < 16 || self.prefix_slots.is_empty() {
+        if len < prefix_cache::MIN_ANCHOR_LEN || self.prefix_slots.is_empty() {
             return Ok(());
         }
         if self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
@@ -1064,44 +1093,65 @@ impl Qwen35Cuda {
             .prefix_slots
             .iter()
             .position(|s| s.tokens.len() == len && s.tokens == self.tok_hist)
+            .or_else(|| self.prefix_slots.iter().position(|s| s.tokens.is_empty()))
             .unwrap_or_else(|| {
                 let s = self.next_prefix_evict % self.prefix_slots.len();
                 self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
                 s
             });
-        self.ctx.bind()?;
-        let src_conv = self.d_conv_state.ptr() + (self.live_slot * self.conv_slot_bytes) as u64;
-        let src_gdn = self.d_gdn_state.ptr() + (self.live_slot * self.gdn_slot_bytes) as u64;
-        copy_dtod_async(self.prefix_slots[slot_idx].d_conv_copy.ptr(), src_conv, self.conv_slot_bytes, &self.stream)?;
-        copy_dtod_async(self.prefix_slots[slot_idx].d_gdn_copy.ptr(), src_gdn, self.gdn_slot_bytes, &self.stream)?;
-        self.stream.synchronize()?;
+        let exact_same = self.prefix_slots[slot_idx].tokens.len() == len
+            && self.prefix_slots[slot_idx].tokens == self.tok_hist;
+        let prev_mtp = exact_same && self.prefix_slots[slot_idx].mtp_primed;
+        if !exact_same {
+            self.ctx.bind()?;
+            let src_conv = self.d_conv_state.ptr() + (self.live_slot * self.conv_slot_bytes) as u64;
+            let src_gdn = self.d_gdn_state.ptr() + (self.live_slot * self.gdn_slot_bytes) as u64;
+            copy_dtod_async(self.prefix_slots[slot_idx].d_conv_copy.ptr(), src_conv, self.conv_slot_bytes, &self.stream)?;
+            copy_dtod_async(self.prefix_slots[slot_idx].d_gdn_copy.ptr(), src_gdn, self.gdn_slot_bytes, &self.stream)?;
+            self.stream.synchronize()?;
+        }
         let ps = &mut self.prefix_slots[slot_idx];
-        ps.tokens.clear();
-        ps.tokens.extend_from_slice(&self.tok_hist);
-        ps.mtp_primed = self.mtp_kv_len >= len;
+        if !exact_same {
+            ps.tokens.clear();
+            ps.tokens.extend_from_slice(&self.tok_hist);
+        }
+        ps.mtp_primed = prev_mtp || self.mtp_kv_len >= len;
         Ok(())
     }
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32], need_mtp: bool) -> Result<usize> {
         let mut best: Option<(usize, usize)> = None;
+        let mut had_mode_mismatch = false;
+        let mut had_kv_evicted = false;
         for (si, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
             if l == 0 || l >= prompt.len() {
-                continue;
-            }
-            if need_mtp && !ps.mtp_primed {
                 continue;
             }
             if prompt[..l] != ps.tokens[..l] {
                 continue;
             }
             if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l] {
+                had_kv_evicted = true;
+                continue;
+            }
+            if need_mtp && !ps.mtp_primed {
+                had_mode_mismatch = true;
                 continue;
             }
             if best.map(|(_, bl)| l > bl).unwrap_or(true) {
                 best = Some((si, l));
             }
         }
+        let restored = best.map(|(_, l)| l).unwrap_or(0);
+        self.last_prefix_report = prefix_cache::build_simple_report(
+            prompt,
+            restored,
+            self.prefix_slots.iter().map(|s| s.tokens.as_slice()),
+            had_mode_mismatch && restored == 0,
+            had_kv_evicted && restored == 0,
+            false,
+        );
         let Some((si, l)) = best else {
             self.reset()?;
             return Ok(0);
@@ -1114,7 +1164,12 @@ impl Qwen35Cuda {
         self.tok_hist.clear();
         self.tok_hist.extend_from_slice(&prompt[..l]);
         self.gpu_kv_tokens.truncate(l);
-        self.mtp_kv_len = if self.prefix_slots[si].mtp_primed { l } else { 0 };
+        // Preserve valid MTP KV prefix on restore instead of clearing!
+        self.mtp_kv_len = if self.prefix_slots[si].mtp_primed {
+            l
+        } else {
+            self.mtp_kv_len.min(l)
+        };
         self.last_prefix_hit = l;
         Ok(l)
     }
