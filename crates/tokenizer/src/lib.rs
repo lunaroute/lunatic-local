@@ -166,17 +166,28 @@ impl Tokenizer {
             }
         }
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        let pre_name = m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35");
+        let pre_name = m.get_str("tokenizer.ggml.pre").unwrap_or("");
         let arch = m.get_str("general.architecture").unwrap_or("");
         let is_qwen4 = pre_name == "qwen4" || arch == "qwen4exp";
         let (pre, ignore_merges) = match pre_name {
-            "inkling2" | "gpt-4o" => (PRE_GPT4O, true),
+            // llama.cpp's Inkling converter writes `"inkling"`; older exports used `"inkling2"`.
+            "inkling2" | "inkling" | "gpt-4o" => (PRE_GPT4O, true),
             "qwen4" => (PRE_QWEN35, true),
             "flint" => (PRE_FLINT, false),
-            _ => (PRE_QWEN35, is_qwen4),
+            // Missing/unrecognized `tokenizer.ggml.pre`: fall back to the architecture instead
+            // of silently selecting the Qwen3.5 pre-tokenizer for Inkling/Flint weights.
+            _ => match arch {
+                "inkling2_loop" | "inkling2" => (PRE_GPT4O, true),
+                "flint" => (PRE_FLINT, false),
+                _ => (PRE_QWEN35, is_qwen4),
+            },
         };
         let add_bos = m.get_bool("tokenizer.ggml.add_bos_token");
-        let bos = if matches!(pre_name, "inkling2" | "qwen4" | "flint") || is_qwen4 || add_bos == Some(false) {
+        let bos = if matches!(pre_name, "inkling2" | "inkling" | "qwen4" | "flint")
+            || matches!(arch, "inkling2_loop" | "inkling2" | "flint")
+            || is_qwen4
+            || add_bos == Some(false)
+        {
             None
         } else {
             m.get_u32("tokenizer.ggml.bos_token_id")

@@ -1057,6 +1057,13 @@ impl FlintGpu {
             .prefix_slots
             .iter()
             .position(|s| s.tokens.len() == len && s.tokens == self.tok_hist)
+            .or_else(|| {
+                // Evict a slot whose snapshot is no longer reproducible, before rotating onto a live anchor.
+                self.prefix_slots.iter().position(|s| {
+                    let l = s.tokens.len();
+                    l > 0 && !(self.gpu_kv_tokens.len() >= l && self.gpu_kv_tokens[..l] == s.tokens[..])
+                })
+            })
             .unwrap_or_else(|| {
                 let s = self.next_prefix_evict % self.prefix_slots.len();
                 self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
@@ -1179,9 +1186,15 @@ impl FlintGpu {
                 continue;
             }
             // Keep every single Vulkan submit well below the Linux DRM/AMDGPU job timeout (~2s)!
-            let env_cap: usize = std::env::var("FLINT_PF_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(512);
+            // FLINT_PF_CHUNK=0 would zero safe_cap/chunk_n and spin this loop forever holding the
+            // engine mutex, so a non-positive value is rejected like an unparseable one.
+            let env_cap: usize = std::env::var("FLINT_PF_CHUNK")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(512);
             let safe_cap = if pos >= 49152 { 512 } else if pos >= 16384 { env_cap.min(1024) } else { env_cap.min(chunk_cap) };
-            let chunk_n = rem.min(chunk_cap).min(safe_cap);
+            let chunk_n = rem.min(chunk_cap).min(safe_cap).max(1);
             let slice = &prompt[off..off + chunk_n];
             let mut h_in = vec![0.0f32; chunk_n * e];
             for (mi, &tok) in slice.iter().enumerate() {
@@ -1549,6 +1562,9 @@ impl FlintGpu {
 
 impl FlPrefill {
     fn run_chunk(&mut self, gpu: &Gpu, n: usize) -> Result<f64> {
+        if n == 0 {
+            return Ok(0.0);
+        }
         if self.cached_cmd.is_none() || self.cached_n != n {
             let (pushes, meta) = self.build_dispatches(n);
             let items: Vec<Item> = meta
@@ -1713,7 +1729,7 @@ impl FlPrefill {
                     meta.push((*pi, 1, 1, 1, *bar, "moe_sort"));
                 }
                 FlPfStep::CopyLast { pi, n_embd, bar } => {
-                    pushes.push(q4_op_push(FL_OP_COPY_LAST, *n_embd, n32 - 1, 0, 0, 0, 0.0, 0.0));
+                    pushes.push(q4_op_push(FL_OP_COPY_LAST, *n_embd, n32.saturating_sub(1), 0, 0, 0, 0.0, 0.0));
                     meta.push((*pi, n_embd.div_ceil(256), 1, 1, *bar, "ops_other"));
                 }
             }

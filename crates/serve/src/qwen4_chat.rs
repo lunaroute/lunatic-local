@@ -194,7 +194,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                     }
                     let btype = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                     match btype {
-                        "text" => {
+                        "text" | "input_text" => {
                             if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
                                 content.push(Qwen4ContentPart::Text(t.to_string()));
                             }
@@ -212,25 +212,50 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                         }
                         "tool_result" => {
                             let tcid = b.get("tool_use_id").and_then(|i| i.as_str()).map(str::to_string);
-                            let res_txt = match b.get("content") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(Value::Array(arr)) => arr
-                                    .iter()
-                                    .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
-                                    .collect::<Vec<_>>()
-                                    .join(""),
-                                Some(other) => as_text(other),
-                                None => String::new(),
-                            };
+                            // Anthropic tool_result.content carries image blocks as well as text;
+                            // keeping only `.text` erased the media from tool history.
+                            let mut res_parts: Vec<Qwen4ContentPart> = Vec::new();
+                            match b.get("content") {
+                                Some(Value::String(s)) => {
+                                    res_parts.push(Qwen4ContentPart::Text(s.clone()))
+                                }
+                                Some(Value::Array(arr)) => {
+                                    for x in arr {
+                                        if let Some(s) = x.as_str() {
+                                            res_parts.push(Qwen4ContentPart::Text(s.to_string()));
+                                            continue;
+                                        }
+                                        let xt = x.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                                        match xt {
+                                            "text" | "input_text" => {
+                                                if let Some(t) = x.get("text").and_then(|t| t.as_str()) {
+                                                    res_parts.push(Qwen4ContentPart::Text(t.to_string()));
+                                                }
+                                            }
+                                            "image" | "image_url" | "input_image" => {
+                                                res_parts.push(Qwen4ContentPart::Image)
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Some(other) => {
+                                    res_parts.push(Qwen4ContentPart::Text(as_text(other)))
+                                }
+                                None => {}
+                            }
+                            if res_parts.is_empty() {
+                                res_parts.push(Qwen4ContentPart::Text(String::new()));
+                            }
                             out.push(Qwen4Message {
                                 role: "tool".to_string(),
-                                content: vec![Qwen4ContentPart::Text(res_txt)],
+                                content: res_parts,
                                 tool_call_id: tcid,
                                 cache_control: block_cc,
                                 ..Default::default()
                             });
                         }
-                        "image" | "image_url" => content.push(Qwen4ContentPart::Image),
+                        "image" | "image_url" | "input_image" => content.push(Qwen4ContentPart::Image),
                         "video" | "video_url" => content.push(Qwen4ContentPart::Video),
                         "audio" | "audio_url" => content.push(Qwen4ContentPart::Audio),
                         _ => {}
@@ -715,7 +740,10 @@ pub fn render_qwen4_string_with_images(
         preserve_thinking,
         true,
     );
-    let s: String = segs.into_iter().map(|seg| seg.text).collect();
+    let s: String = segs
+        .into_iter()
+        .map(|seg| if seg.allow_special { seg.text } else { crate::guard_data_segment(seg.text) })
+        .collect();
     (s, effort)
 }
 
@@ -862,6 +890,12 @@ pub fn parse_qwen4_generated_ids(
             }
             cur = close_idx + 1;
         } else {
+            // Tail recovery: generation hit max_tokens after `</function>` but before
+            // `</tool_call>`; keep the call the stream path already emitted.
+            let raw_body = tok.decode(&ids[body_start..]).unwrap_or_default();
+            if let Some(parsed) = parse_tool_call_markup(&raw_body) {
+                tool_calls.push(parsed);
+            }
             break;
         }
     }
@@ -1042,4 +1076,32 @@ mod tests {
         assert_eq!(unsorted[2].tool_call_id.as_deref(), Some("a"));
     }
 
+    #[test]
+    fn qwen4_input_image_and_tool_result_image_parts_are_kept() {
+        let msgs_val = json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "shot", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "text", "text": "before"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                    {"type": "text", "text": "after"}
+                ]}
+            ]}
+        ]);
+        let msgs = parse_rich_messages(None, &msgs_val);
+        assert_eq!(msgs[0].content.len(), 2);
+        assert!(matches!(msgs[0].content[1], Qwen4ContentPart::Image));
+        assert_eq!(msgs[2].role, "tool");
+        assert!(matches!(msgs[2].content[0], Qwen4ContentPart::Text(_)));
+        assert!(matches!(msgs[2].content[1], Qwen4ContentPart::Image));
+        assert!(matches!(msgs[2].content[2], Qwen4ContentPart::Text(_)));
+        let (s, _) = render_qwen4_string_with_images(&msgs, None, None, Some("high"), true);
+        assert_eq!(s.matches(crate::IMAGE_SENTINEL).count(), 2);
+    }
 }

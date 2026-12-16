@@ -659,6 +659,14 @@ pub struct AttnPush {
     pub n_kv: u32,
     pub hd: u32,
     pub scale: f32,
+    /// `ATTEND_PREFILL`/`ATTEND_DFLASH` only: `n_tok | (l_main << 16) | (parent_b << 24)`.
+    ///
+    /// `pos` carries the full-width `pos0`, so token count and Weaver tree bits must
+    /// live outside it; sharing the 16 bits above `pos0` capped the position at 65535
+    /// and made a chunk of `>= 256` tokens read as `l_main != 0` (and `n_tok == 0` at
+    /// 512, a no-op attention dispatch). Appended last so the first 28 bytes stay
+    /// byte-identical for `APPEND`/`ATTEND` and for `attn.comp`.
+    pub meta: u32,
 }
 
 /// Bindings: A, K cache, V cache, OUT, scores (+ optional dynamic pos_buf at slot 6 on Metal).
@@ -671,7 +679,7 @@ pub fn attn_pipe(
     out: &Buf,
     scores: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores], 28, 256, &[])
+    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores], std::mem::size_of::<AttnPush>() as u32, 256, &[])
 }
 
 pub fn attn_pipe_pos(
@@ -684,7 +692,7 @@ pub fn attn_pipe_pos(
     scores: &Buf,
     pos_buf: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores, pos_buf], 28, 256, &[])
+    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores, pos_buf], std::mem::size_of::<AttnPush>() as u32, 256, &[])
 }
 
 /// A generic-f32 GEMV bound to caller-owned input/output buffers: the decode

@@ -42,7 +42,7 @@ fn append_and_attend_match_the_cpu_reference() {
         gpu.write_buf(&vb, bytemuck::cast_slice(&nv)).unwrap();
         let push = bytemuck::bytes_of(&AttnPush {
             op: 0, pos, ctx: ctx as u32, n_heads: nq as u32,
-            n_kv: kvn as u32, hd: hd as u32, scale,
+            n_kv: kvn as u32, hd: hd as u32, scale, meta: 0,
         }).to_vec();
         gpu.run(&pipe, &push, (2 * kvn * hd / 256) as u32, 1).unwrap();
         // the cache stores f16: mirror the rounding in the oracle
@@ -55,7 +55,7 @@ fn append_and_attend_match_the_cpu_reference() {
         gpu.write_buf(&a, bytemuck::cast_slice(&q)).unwrap();
         let push = bytemuck::bytes_of(&AttnPush {
             op: 1, pos, ctx: ctx as u32, n_heads: nq as u32,
-            n_kv: kvn as u32, hd: hd as u32, scale,
+            n_kv: kvn as u32, hd: hd as u32, scale, meta: 0,
         }).to_vec();
         gpu.run(&pipe, &push, nq as u32, 1).unwrap();
 

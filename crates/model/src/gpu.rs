@@ -883,6 +883,7 @@ impl GpuDecode {
                                 n_kv: cfg.head_count_kv,
                                 hd: cfg.head_dim,
                                 scale,
+                                meta: 0,
                             })
                             .to_vec(),
                             nh as u32,
@@ -1070,12 +1071,12 @@ impl GpuDecode {
                         Dyn::Append => bytemuck::bytes_of(&AttnPush {
                             op: 0, pos: 0xFFFF_FFFF, ctx,
                             n_heads: cfg.head_count, n_kv: cfg.head_count_kv,
-                            hd: cfg.head_dim, scale,
+                            hd: cfg.head_dim, scale, meta: 0,
                         }).to_vec(),
                         Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                             op: 1, pos: 0xFFFF_FFFF, ctx,
                             n_heads: cfg.head_count, n_kv: cfg.head_count_kv,
-                            hd: cfg.head_dim, scale,
+                            hd: cfg.head_dim, scale, meta: 0,
                         }).to_vec(),
                     });
                 }
@@ -1221,12 +1222,12 @@ impl GpuDecode {
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
                         op: 0, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                     Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                         op: 1, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                 });
             }
@@ -2927,12 +2928,12 @@ impl GpuDecode {
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
                         op: 0, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                     Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                         op: 1, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                 });
             }
@@ -3110,12 +3111,12 @@ impl GpuDecode {
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
                         op: 0, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                     Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                         op: 1, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                 });
             }
@@ -3448,12 +3449,12 @@ impl GpuDecode {
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
                         op: 0, pos: kv_pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                     Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                         op: 1, pos: kv_pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                 });
             }

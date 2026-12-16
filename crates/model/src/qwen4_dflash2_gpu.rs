@@ -77,7 +77,15 @@ impl Qwen4DFlash2Config {
             .into_iter()
             .map(|x| x as usize)
             .collect();
-        ensure!(!target_layers.is_empty() && block_size >= 2, "invalid DFlash2 block_size or target_layers");
+        ensure!(!target_layers.is_empty(), "invalid DFlash2 target_layers");
+        // `DF2_ATTN_PREP` writes the V-noise plane at a hard-coded block-8 offset
+        // (`(8 * kv_dim) >> 1` in `qwen4_ops.{comp,metal}`) while `DF2_ATTN_RING` reads at
+        // `bs * kv_dim2`: any other block_size writes past the `i_blk_kv_noise` buffer
+        // (bs < 8, an OOB GPU store) or mis-addresses the plane (bs > 8).
+        ensure!(
+            block_size == 8,
+            "unsupported DFlash2 dflash.block_size={block_size}: the DFlash2 attention kernels are fixed to block_size=8"
+        );
         ensure!(
             conv_kernel > 0 && conv_group_size > 0 && h % conv_group_size == 0,
             "invalid DFlash2 conv_group_size={conv_group_size} for h={h}"

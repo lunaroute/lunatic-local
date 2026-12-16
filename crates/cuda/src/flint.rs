@@ -724,6 +724,7 @@ impl FlintCuda {
             chunk.clamp(16, max_ch),
             None,
             free_before,
+            total_vram,
         )
     }
 
@@ -749,6 +750,8 @@ impl FlintCuda {
 
         let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
         let (_, total1) = ctx1.mem_info().unwrap_or((0, 0));
+        // Both TP ranks must pick the same prefix-slot count, so size it from the smaller card.
+        let cluster_total_vram = total0.min(total1);
         let max_ch = if total0.min(total1) >= 40 * (1usize << 30) { 2048 } else { 1024 };
         let eff_chunk = chunk.clamp(16, max_ch);
         let syncs_per_step = (2 * full_cfg.n_layer as usize + 8) as i32;
@@ -778,6 +781,7 @@ impl FlintCuda {
             eff_chunk,
             Some(comm.endpoints[0].clone()),
             free0_before,
+            cluster_total_vram,
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -792,6 +796,7 @@ impl FlintCuda {
             eff_chunk,
             Some(comm.endpoints[1].clone()),
             free1_before,
+            cluster_total_vram,
         )?;
         Ok((r0, r1, comm))
     }
@@ -810,6 +815,7 @@ impl FlintCuda {
         chunk: usize,
         tp_ep: Option<TpRankEndpoints>,
         free_before: usize,
+        cluster_total_vram: usize,
     ) -> Result<Self> {
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let eff_chunk = chunk.min(ctx_aligned).max(16);
@@ -828,10 +834,9 @@ impl FlintCuda {
         d_kv_swa.zero()?;
         d_kv_glob.zero()?;
 
-        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
         // `FlintPrefixSlot` only copies the 513-token SWA window (~10 MiB/slot), so keep 2 slots
         // on 16 GiB GPUs for full Turn-2 prefix-cache hit rate.
-        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
+        let n_prefix_slots = if cluster_total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(FlintPrefixSlot {

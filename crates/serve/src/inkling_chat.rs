@@ -561,19 +561,21 @@ fn encode_inkling_segments_marked(
     }
 
     let mut tool_names: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    for m in messages {
+
+    let last_asst_idx = messages.iter().rposition(|m| m.role == "assistant");
+    let mut effort_emitted = false;
+    for (mi, m) in messages.iter().enumerate() {
+        // Scope the tool_call_id -> tool-name map to the most recent assistant turn (mirrors
+        // qwen4_chat's `id_index.clear()` per assistant boundary) so a reused id from an earlier
+        // turn never mislabels this turn's `<|message_tool|>` header.
         if m.role == "assistant" {
+            tool_names.clear();
             for tc in &m.tool_calls {
                 if let Some(id) = tc.id.as_deref() {
                     tool_names.entry(id).or_insert(tc.name.as_str());
                 }
             }
         }
-    }
-
-    let last_asst_idx = messages.iter().rposition(|m| m.role == "assistant");
-    let mut effort_emitted = false;
-    for (mi, m) in messages.iter().enumerate() {
         if !effort_emitted && m.role != "system" {
             sp(&mut segs, MSG_SYSTEM);
             sp(&mut segs, CONTENT_TEXT);
@@ -743,7 +745,7 @@ pub fn render_inkling_string(
 ) -> String {
     encode_inkling_segments(messages, tools, reasoning_effort, true)
         .into_iter()
-        .map(|s| s.text)
+        .map(|s| if s.allow_special { s.text } else { crate::guard_data_segment(s.text) })
         .collect()
 }
 
@@ -772,7 +774,10 @@ pub fn render_inkling_simple(
             ..Default::default()
         });
     }
-    render_inkling_string(&msgs, None, reasoning_effort)
+    encode_inkling_segments(&msgs, None, reasoning_effort, true)
+        .into_iter()
+        .map(|s| s.text)
+        .collect()
 }
 
 /// Parse one `<|content_invoke_tool_json|>{...}` payload plus its header name.

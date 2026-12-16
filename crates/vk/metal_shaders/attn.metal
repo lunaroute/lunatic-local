@@ -14,12 +14,13 @@ constexpr constant uint ATTEND_DFLASH       = 4u;
 
 struct Pc {
     uint  op;
-    uint  pos;     // for ATTEND_PREFILL: `pos0 | (n_tok << 16)`
+    uint  pos;     // full-width `pos0` (0xFFFFFFFF = read `pos_buf[0]`)
     uint  ctx;
     uint  n_heads;
     uint  n_kv;
     uint  hd;
     float scale;
+    uint  meta;    // ATTEND_PREFILL/ATTEND_DFLASH: `n_tok | (l_main << 16) | (parent_b << 24)`
 };
 
 kernel void main0(
@@ -62,11 +63,10 @@ kernel void main0(
 
     if (pc.op == ATTEND_PREFILL && pc.hd == 256u) {
 
-        uint pos0     = pc.pos & 0xFFFFu;
-        uint l_main   = (pc.pos >> 24u) & 0xFu;
-        uint parent_b = pc.pos >> 28u;
-        // When `l_main == 0` (standard prefill chunk, e.g. `n_tok == 512 = 0x0200`), bits `16..31` hold full 16-bit `n_tok`!
-        uint n_tok    = (l_main > 0u) ? ((pc.pos >> 16u) & 0xFFu) : (pc.pos >> 16u);
+        uint pos0     = pc.pos;
+        uint n_tok    = pc.meta & 0xFFFFu;
+        uint l_main   = (pc.meta >> 16u) & 0xFFu;
+        uint parent_b = pc.meta >> 24u;
         uint q_tile   = wg_id.x / pc.n_heads;
         uint h      = wg_id.x - q_tile * pc.n_heads;
         uint q_base = q_tile * 32u;
@@ -252,8 +252,8 @@ kernel void main0(
     bool fuse_sigq = (pc.op == ATTEND_SIGMUL_QUANT);
     uint tok = (is_pf || is_df) ? (wg_id.x / pc.n_heads) : 0u;
     uint h   = (is_pf || is_df) ? (wg_id.x - tok * pc.n_heads) : wg_id.x;
-    uint pos0_df = pc.pos & 0xFFFFu;
-    uint ntok_df = pc.pos >> 16u;
+    uint pos0_df = pc.pos;
+    uint ntok_df = pc.meta & 0xFFFFu;
     if (is_pf || is_df) eff_pos = pos0_df + tok;
     uint rep = pc.n_heads / pc.n_kv;
     uint kvh = h / rep;

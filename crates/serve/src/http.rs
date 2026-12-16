@@ -394,6 +394,89 @@ pub fn parse_stop_sequences(
     }
 }
 
+fn decode_image_url_block(b: &Value) -> Result<Vec<u8>, (StatusCode, String)> {
+    let url = b
+        .get("image_url")
+        .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|s| s.as_str())))
+        .or_else(|| b.get("url").and_then(|s| s.as_str()))
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "image_url block missing url".to_string()))?;
+    if !url.starts_with("data:") {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "remote image URLs are not supported; pass inline base64 data:image/... URLs".to_string(),
+        ));
+    }
+    crate::decisions::decode_chat_image_data_url(url)
+        .map_err(|e| (e.status, e.body["detail"].as_str().unwrap_or("invalid image").to_string()))
+}
+
+fn decode_anthropic_image_block(b: &Value) -> Result<Vec<u8>, (StatusCode, String)> {
+    // Anthropic Messages API: {"type":"image","source":{"type":"base64","media_type":"...","data":"..."}}
+    let src = b
+        .get("source")
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "image block missing source".to_string()))?;
+    let sty = src.get("type").and_then(|s| s.as_str()).unwrap_or("");
+    if sty != "base64" {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "only base64 image sources are supported".to_string(),
+        ));
+    }
+    let data = src
+        .get("data")
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "image source missing base64 data".to_string()))?;
+    crate::decisions::decode_chat_image_raw_base64(data).map_err(|e| {
+        (
+            e.status,
+            e.body["error"]["message"]
+                .as_str()
+                .unwrap_or("invalid image")
+                .to_string(),
+        )
+    })
+}
+
+/// Append the text of one content-block array and one `IMAGE_SENTINEL` per decoded image.
+/// Anthropic `tool_result` blocks carry their own nested content array and the Inkling renderer
+/// descends into it, so the image count must descend too or the rendered sentinel has no image.
+fn scan_content_blocks(
+    blocks: &[Value],
+    content: &mut String,
+    images: &mut Vec<Vec<u8>>,
+) -> Result<(), (StatusCode, String)> {
+    for b in blocks {
+        if let Some(s) = b.as_str() {
+            content.push_str(s);
+            continue;
+        }
+        let bty = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+        match bty {
+            "text" | "input_text" => {
+                if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                    content.push_str(t);
+                }
+            }
+            "image_url" | "input_image" => {
+                images.push(decode_image_url_block(b)?);
+                content.push_str(crate::IMAGE_SENTINEL);
+            }
+            "image" => {
+                images.push(decode_anthropic_image_block(b)?);
+                content.push_str(crate::IMAGE_SENTINEL);
+            }
+            "tool_result" => match b.get("content") {
+                Some(Value::String(s)) => content.push_str(s),
+                Some(Value::Array(arr)) => scan_content_blocks(arr, content, images)?,
+                Some(other) => content.push_str(&other.to_string()),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// messages: [{role, content}] — supports text, OpenAI `image_url` (`data:` URL), and Anthropic `image` (base64).
 fn parse_messages_mm(v: &Value) -> Result<(Vec<(String, String)>, Vec<Vec<u8>>), (StatusCode, String)> {
     let Some(arr) = v.as_array() else {
@@ -402,60 +485,13 @@ fn parse_messages_mm(v: &Value) -> Result<(Vec<(String, String)>, Vec<Vec<u8>>),
     let mut msgs = Vec::with_capacity(arr.len());
     let mut images: Vec<Vec<u8>> = Vec::new();
     for m in arr {
-        let Some(role) = m.get("role").and_then(|r| r.as_str()) else { continue };
+        // Both rich renderers default a missing/non-string role to "user"; skipping the message
+        // here would drop its images from the count while the rendered prompt still emits them.
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
         let mut content = String::new();
         match m.get("content") {
             Some(Value::String(s)) => content.push_str(s),
-            Some(Value::Array(blocks)) => {
-                for b in blocks {
-                    let bty = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
-                    match bty {
-                        "text" | "input_text" => {
-                            if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-                                content.push_str(t);
-                            }
-                        }
-                        "image_url" | "input_image" => {
-                            let url = b
-                                .get("image_url")
-                                .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|s| s.as_str())))
-                                .or_else(|| b.get("url").and_then(|s| s.as_str()))
-                                .ok_or_else(|| (StatusCode::BAD_REQUEST, "image_url block missing url".to_string()))?;
-                            if !url.starts_with("data:") {
-                                return Err((
-                                    StatusCode::UNPROCESSABLE_ENTITY,
-                                    "remote image URLs are not supported; pass inline base64 data:image/... URLs".to_string(),
-                                ));
-                            }
-                            let bytes = crate::decisions::decode_chat_image_data_url(url)
-                                .map_err(|e| (e.status, e.body["detail"].as_str().unwrap_or("invalid image").to_string()))?;
-                            images.push(bytes);
-                            content.push_str(crate::IMAGE_SENTINEL);
-                        }
-                        "image" => {
-                            // Anthropic Messages API: {"type":"image","source":{"type":"base64","media_type":"...","data":"..."}}
-                            let src = b.get("source").ok_or_else(|| {
-                                (StatusCode::BAD_REQUEST, "image block missing source".to_string())
-                            })?;
-                            let sty = src.get("type").and_then(|s| s.as_str()).unwrap_or("");
-                            if sty != "base64" {
-                                return Err((
-                                    StatusCode::UNPROCESSABLE_ENTITY,
-                                    "only base64 image sources are supported".to_string(),
-                                ));
-                            }
-                            let data = src.get("data").and_then(|s| s.as_str()).ok_or_else(|| {
-                                (StatusCode::BAD_REQUEST, "image source missing base64 data".to_string())
-                            })?;
-                            let bytes = crate::decisions::decode_chat_image_raw_base64(data)
-                                .map_err(|e| (e.status, e.body["error"]["message"].as_str().unwrap_or("invalid image").to_string()))?;
-                            images.push(bytes);
-                            content.push_str(crate::IMAGE_SENTINEL);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            Some(Value::Array(blocks)) => scan_content_blocks(blocks, &mut content, &mut images)?,
             _ => {}
         }
         msgs.push((role.to_string(), content));
@@ -865,6 +901,16 @@ pub fn prepare_prompt(
         .as_deref()
         .or(anth_budget_eff)
         .or(default_effort);
+    // `tool_choice: "none"` (OpenAI chat) and `{"type":"none"}` (Anthropic messages) forbid
+    // tool calls. /v1/responses clears `tools` under the same field before building its body;
+    // chat and messages pass the raw body through, so the schema must be dropped here or the
+    // encoder still renders the schema and its call-format invitation.
+    let tools_disabled = match raw_body.and_then(|v| v.get("tool_choice")) {
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("none"),
+        Some(Value::Object(o)) => o.get("type").and_then(|t| t.as_str()) == Some("none"),
+        _ => false,
+    };
+    let tools_val = raw_body.and_then(|v| v.get("tools")).filter(|_| !tools_disabled);
     if is_qwen4 {
         let enable_thinking = raw_body
             .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
@@ -901,7 +947,7 @@ pub fn prepare_prompt(
             }
             r
         };
-        let tools = raw_body.and_then(|v| v.get("tools"));
+        let tools = tools_val;
         let (ids, mm, norm_eff, mut prompt_hints) = if images.is_empty() {
             let (ids, norm_eff, hints) = crate::qwen4_chat::render_qwen4_tokens_with_hints(
                 tok,
@@ -921,7 +967,7 @@ pub fn prepare_prompt(
                 eff,
                 preserve_thinking,
             );
-            let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
+            let est_ids = tok.encode(&crate::strip_data_guards(&prompt).replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
             (est_ids, Some((prompt, images)), norm_eff, prefix_cache::PromptHints::default())
         };
         if let Some(sk) = explicit_session_key(raw_body, None) {
@@ -949,7 +995,7 @@ pub fn prepare_prompt(
 
     if dialect == ModelDialect::Inkling {
         let effort_str = crate::inkling_chat::inkling_effort_str(eff);
-        let tools = raw_body.and_then(|v| v.get("tools"));
+        let tools = tools_val;
         let rich = if let Some(v) = raw_body {
             crate::inkling_chat::parse_rich_messages(req.system.as_deref(), &v["messages"])
         } else {
@@ -977,7 +1023,7 @@ pub fn prepare_prompt(
             (ids, None, hints)
         } else {
             let prompt = crate::inkling_chat::render_inkling_string(&rich, tools, eff);
-            let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
+            let est_ids = tok.encode(&crate::strip_data_guards(&prompt).replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
             (est_ids, Some((prompt, images)), prefix_cache::PromptHints::default())
         };
         if let Some(sk) = explicit_session_key(raw_body, None) {
@@ -1003,6 +1049,18 @@ pub fn prepare_prompt(
         });
     }
 
+    // The generic Qwen3.5/3.8 and Flint renderers take no `tools` argument: admitting a tool
+    // schema here would accept the request and silently drop it, so fail fast the way
+    // /v1/responses does for tool shapes it cannot serve.
+    if tools_val
+        .and_then(|t| t.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "tools are not supported for this model architecture; use a Qwen4 or Inkling model for tool calling".to_string(),
+        ));
+    }
     let prompt = match dialect {
         ModelDialect::Inkling => unreachable!(),
         ModelDialect::Flint => crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages),
@@ -1031,9 +1089,25 @@ pub fn prepare_prompt(
     } else {
         None
     };
+    // The generic Qwen3.5/3.8 renderer appends a non-echoed `<think>\n</think>\n\n` scaffold
+    // when thinking is off while history assistant turns render without it, so a tail anchor
+    // at `prompt_len` (or after the scaffold) mismatches every Turn N+1 restore. Point the
+    // PromptEnd anchor at the scaffold start instead.
+    let pre_gen_end = if mm.is_none() && dialect == ModelDialect::Qwen {
+        match crate::Engine::chat_effort_scaffold(eff) {
+            "" => None,
+            scaffold => tok
+                .encode(scaffold)
+                .ok()
+                .map(|s| ids.len().saturating_sub(s.len()))
+                .filter(|&p| p >= prefix_cache::MIN_ANCHOR_LEN && p < ids.len()),
+        }
+    } else {
+        None
+    };
     let mut prompt_hints = prefix_cache::PromptHints {
         base_end: base_end.filter(|&b| b >= 64),
-        pre_gen_end: None,
+        pre_gen_end,
         breakpoints: Vec::new(),
         session_key: explicit_session_key(raw_body, None)
             .or_else(|| prefix_cache::session_key_from_tokens(&ids[..ids.len().min(2048)])),
@@ -1068,6 +1142,8 @@ struct Job {
     prompt_tokens: usize,
     cached_tokens: Arc<AtomicUsize>,
     prefix_report: Arc<Mutex<Option<prefix_cache::PrefixReport>>>,
+    /// Set by the scheduler worker when generation fails before producing a normal stop.
+    error: Arc<Mutex<Option<String>>>,
     cancel: Arc<AtomicBool>,
     tok: Arc<tokenizer::Tokenizer>,
     model: String,
@@ -1077,22 +1153,48 @@ struct Job {
     inkling_thinking_open: bool,
 }
 
+fn take_gen_error(job: &Job) -> Option<String> {
+    job.error.lock().unwrap().take()
+}
+
+fn gen_error_resp(msg: &str) -> Response<Body> {
+    err_resp(
+        &format!("generation failed: {msg}"),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+}
+
 /// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
 fn enqueue_prepared(
     ctx: Arc<SrvCtx>,
     prepared: PreparedPrompt,
     max_new: usize,
     sample: Option<(model::sample::SampleCfg, u64)>,
-) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
+) -> Result<(Arc<Job>, mpsc::UnboundedReceiver<u32>), (StatusCode, String)> {
+    // Reject an over-context prompt here instead of letting the worker's Err collapse into a 200
+    // with empty output: the engines refuse `prompt.len() > ctx`, and a prompt filling ctx leaves
+    // no room for even one generated token.
+    if prepared.ids.len() >= ctx.max_model_len as usize {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "prompt length {} exceeds the model context window (max_model_len {})",
+                prepared.ids.len(),
+                ctx.max_model_len
+            ),
+        ));
+    }
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
     let cached_tokens = Arc::new(AtomicUsize::new(0));
     let prefix_report = Arc::new(Mutex::new(None));
+    let error = Arc::new(Mutex::new(None));
     let cancel = Arc::new(AtomicBool::new(false));
     let job = Arc::new(Job {
         max_new,
         prompt_tokens: prepared.ids.len(),
         cached_tokens: cached_tokens.clone(),
         prefix_report: prefix_report.clone(),
+        error: error.clone(),
         cancel: cancel.clone(),
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
@@ -1103,7 +1205,7 @@ fn enqueue_prepared(
     });
     if max_new == 0 {
         drop(tx);
-        return (job, rx);
+        return Ok((job, rx));
     }
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
         ids: prepared.ids,
@@ -1113,6 +1215,7 @@ fn enqueue_prepared(
         prompt_hints: prepared.prompt_hints,
         cached_out: Some(cached_tokens),
         prefix_report_out: Some(prefix_report),
+        error_out: Some(error),
         cancel,
         enqueued_at: std::time::Instant::now(),
         max_new,
@@ -1143,7 +1246,7 @@ fn enqueue_prepared(
             }
         });
     }
-    (job, rx)
+    Ok((job, rx))
 }
 
 fn rand_id() -> String {
@@ -1275,7 +1378,7 @@ pub async fn drive_openai_chat_stream(
     rx: mpsc::UnboundedReceiver<u32>,
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
 ) -> (usize, &'static str) {
-    drive_openai_chat_stream_inner(
+    let (n, finish, _matched_stop) = drive_openai_chat_stream_inner(
         tok,
         is_qwen4,
         qwen4_thinking_open,
@@ -1287,7 +1390,8 @@ pub async fn drive_openai_chat_stream(
         None,
         emit,
     )
-    .await
+    .await;
+    (n, finish)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1302,7 +1406,7 @@ async fn drive_openai_chat_stream_inner(
     mut rx: mpsc::UnboundedReceiver<u32>,
     sx_opt: Option<&SseSender>,
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
-) -> (usize, &'static str) {
+) -> (usize, &'static str, Option<String>) {
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
     let mut phase = is_qwen4.then(|| Qwen4Phase::new(tok, qwen4_thinking_open));
     let mut ink = is_inkling.then(|| InklingPhase::new(tok, inkling_thinking_open));
@@ -1315,7 +1419,7 @@ async fn drive_openai_chat_stream_inner(
     let mut tc_count = 0usize;
     let mut matcher = StopMatcher::new(stop_seqs);
     let mut count = 0usize;
-    let mut matched = false;
+    let mut matched: Option<String> = None;
     let mut closed = false;
 
     loop {
@@ -1366,6 +1470,10 @@ async fn drive_openai_chat_stream_inner(
                             }
                         }
                     }
+                    // Match the parser, which clears its tool-name accumulator at block end; a
+                    // stale name here would leak into a later tool call's header.
+                    name_buf.clear();
+                    name_dec = Utf8Decoder::new();
                     continue;
                 }
                 InklingStep::Content => {
@@ -1379,7 +1487,7 @@ async fn drive_openai_chat_stream_inner(
                             }
                         }
                         if hit.is_some() {
-                            matched = true;
+                            matched = hit;
                             break;
                         }
                         if !keep_going {
@@ -1390,6 +1498,10 @@ async fn drive_openai_chat_stream_inner(
                     continue;
                 }
                 InklingStep::ContentEnd => {
+                    // Match the parser, which clears its tool-name accumulator at block end; a
+                    // stale name here would leak into a later tool call's header.
+                    name_buf.clear();
+                    name_dec = Utf8Decoder::new();
                     if let Some(rem) = c_dec.flush() {
                         let (keep_going, hit) =
                             apply_stop_step(&mut matcher, &rem, &mut |s| emit(OpenAiDelta::Content(s)));
@@ -1400,12 +1512,27 @@ async fn drive_openai_chat_stream_inner(
                             }
                         }
                         if hit.is_some() {
-                            matched = true;
+                            matched = hit;
                             break;
                         }
                         if !keep_going {
                             closed = true;
                             break;
+                        }
+                    }
+                    // Emit the StopMatcher holdback now: leaving it buffered past the block end
+                    // reorders the content tail after a following tool call.
+                    let tail = matcher.finish();
+                    if !tail.is_empty() {
+                        if !emit(OpenAiDelta::Content(tail)) {
+                            closed = true;
+                            break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
                         }
                     }
                     continue;
@@ -1419,6 +1546,20 @@ async fn drive_openai_chat_stream_inner(
                 InklingStep::ToolStart => {
                     if let Some(rem) = name_dec.flush() {
                         name_buf.push_str(&rem);
+                    }
+                    // Mirror the Qwen4 tool-call entry: held content must precede the tool call.
+                    let tail = matcher.finish();
+                    if !tail.is_empty() {
+                        if !emit(OpenAiDelta::Content(tail)) {
+                            closed = true;
+                            break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
                     }
                     tc_buf.clear();
                     tc_dec = Utf8Decoder::new();
@@ -1528,7 +1669,7 @@ async fn drive_openai_chat_stream_inner(
                             }
                         }
                         if hit.is_some() {
-                            matched = true;
+                            matched = hit;
                             break;
                         }
                         if !keep_going {
@@ -1615,7 +1756,7 @@ async fn drive_openai_chat_stream_inner(
                 }
             }
             if hit.is_some() {
-                matched = true;
+                matched = hit;
                 break;
             }
             if !keep_going {
@@ -1624,7 +1765,7 @@ async fn drive_openai_chat_stream_inner(
             }
         }
     }
-    if !closed && !matched {
+    if !closed && matched.is_none() {
         if phase.as_ref().is_some_and(|p| p.in_tool_call) {
             if let Some(rem) = tc_dec.flush() {
                 tc_buf.push_str(&rem);
@@ -1653,7 +1794,7 @@ async fn drive_openai_chat_stream_inner(
                         let (_, hit) = apply_stop_step(&mut matcher, &rem, &mut |s| {
                             emit(OpenAiDelta::Content(s))
                         });
-                        matched = hit.is_some();
+                        matched = hit;
                     }
                 }
                 InklingBlock::ToolName | InklingBlock::ToolJson => {
@@ -1679,7 +1820,7 @@ async fn drive_openai_chat_stream_inner(
                 }
                 _ => {}
             }
-            if !matched {
+            if matched.is_none() {
                 let tail = matcher.finish();
                 if !tail.is_empty() {
                     let _ = emit(OpenAiDelta::Content(tail));
@@ -1689,9 +1830,9 @@ async fn drive_openai_chat_stream_inner(
             if let Some(rem) = c_dec.flush() {
                 let (_, hit) =
                     apply_stop_step(&mut matcher, &rem, &mut |s| emit(OpenAiDelta::Content(s)));
-                matched = hit.is_some();
+                matched = hit;
             }
-            if !matched {
+            if matched.is_none() {
                 let tail = matcher.finish();
                 if !tail.is_empty() {
                     let _ = emit(OpenAiDelta::Content(tail));
@@ -1702,7 +1843,7 @@ async fn drive_openai_chat_stream_inner(
             let _ = sx.flush().await;
         }
     }
-    let finish = if matched {
+    let finish = if matched.is_some() {
         "stop"
     } else if tc_count > 0 {
         "tool_calls"
@@ -1711,7 +1852,7 @@ async fn drive_openai_chat_stream_inner(
     } else {
         "stop"
     };
-    (count, finish)
+    (count, finish, matched)
 }
 
 // ---- OpenAI /v1/completions ----
@@ -1752,7 +1893,12 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         return Ok(err_resp("prompt must not be empty", StatusCode::BAD_REQUEST));
     }
     let mut stop_ids = vec![ctx.tok.eos()];
-    stop_ids.extend_from_slice(&ctx.extra_stops);
+    // Inkling `<|end_message|>` (an `extra_stops` entry) only closes a thinking/content/tool block;
+    // stopping on it truncates the completion at the first block, so exclude it for Inkling
+    // (same rule as `prepare_prompt` and `run_generation`).
+    if ctx.dialect != ModelDialect::Inkling {
+        stop_ids.extend_from_slice(&ctx.extra_stops);
+    }
     let prepared = PreparedPrompt {
         ids,
         mm: None,
@@ -1763,7 +1909,10 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         shadow_views: Vec::new(),
         prompt_hints: prefix_cache::PromptHints::default(),
     };
-    let (job, rx) = enqueue_prepared(ctx, prepared, max_new, sample_of(&v));
+    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample_of(&v)) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let id = format!("cmpl-{}", rand_id());
     let model = job.model.clone();
 
@@ -1788,6 +1937,13 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
             if sx.tx.is_closed() {
                 return;
             }
+            if let Some(msg) = take_gen_error(&j) {
+                let _ = sx
+                    .send_now(format!("data: {}\n\n", json!({"error": {"message": msg, "type": "server_error"}})))
+                    .await;
+                let _ = sx.send_now("data: [DONE]\n\n".to_string()).await;
+                return;
+            }
             let finish = if matched.is_some() { "stop" } else if n >= j.max_new { "length" } else { "stop" };
             let _ = sx.send_now(format!("data: {}\n\n", chunk("", Some(finish)))).await;
             if include_usage {
@@ -1809,6 +1965,9 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         })
         .await;
         guard.disarm();
+        if let Some(msg) = take_gen_error(&job) {
+            return Ok(gen_error_resp(&msg));
+        }
         let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
         Ok(full_json(json!({
             "id": id,
@@ -1880,7 +2039,10 @@ async fn chat_completions(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -1911,6 +2073,9 @@ async fn chat_completions(
             }
         }
         guard.disarm();
+        if let Some(msg) = take_gen_error(&job) {
+            return Ok(gen_error_resp(&msg));
+        }
         let mut parsed =
             crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
         if !stop_seqs.is_empty() {
@@ -1964,18 +2129,48 @@ async fn chat_completions(
                       "prompt_tokens_details": {"cached_tokens": cached}}
         }), rep.as_ref()))
     } else if job.is_inkling {
+        use crate::inkling_chat::InklingStep;
         let mut guard = CancelOnDrop::new(job.cancel.clone());
         let mut ids: Vec<u32> = Vec::new();
+        let mut matched_stop = false;
+        // Mirror the streaming driver: stop matching runs over content blocks only (reasoning is
+        // never stop-matched) and breaks at the first match, so `usage.completion_tokens` agrees
+        // between stream and non-stream.
+        let mut phase = crate::inkling_chat::InklingPhase::new(&job.tok, job.inkling_thinking_open);
+        let mut c_dec = Utf8Decoder::new();
+        let mut matcher = StopMatcher::new(stop_seqs.clone());
         while let Some(t) = rx.recv().await {
             ids.push(t);
+            match phase.step(t) {
+                InklingStep::Content => {
+                    if let Some(d) = c_dec.push_token(&job.tok, t) {
+                        if matches!(matcher.push(&d), StopStep::Matched { .. }) {
+                            matched_stop = true;
+                            break;
+                        }
+                    }
+                }
+                InklingStep::ContentEnd => {
+                    if let Some(d) = c_dec.flush() {
+                        if matches!(matcher.push(&d), StopStep::Matched { .. }) {
+                            matched_stop = true;
+                            break;
+                        }
+                    }
+                    let _ = matcher.finish();
+                }
+                _ => {}
+            }
         }
         guard.disarm();
+        if let Some(msg) = take_gen_error(&job) {
+            return Ok(gen_error_resp(&msg));
+        }
         let mut parsed = crate::inkling_chat::parse_inkling_generated_ids(
             &job.tok,
             &ids,
             job.inkling_thinking_open,
         );
-        let mut matched_stop = false;
         if !stop_seqs.is_empty() {
             if let Some(c) = parsed.content.take() {
                 if let Some((pos, _)) = find_earliest_stop(&c, &stop_seqs) {
@@ -2041,6 +2236,9 @@ async fn chat_completions(
         })
         .await;
         guard.disarm();
+        if let Some(msg) = take_gen_error(&job) {
+            return Ok(gen_error_resp(&msg));
+        }
         let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let rep = job.prefix_report.lock().unwrap().clone();
@@ -2078,7 +2276,7 @@ async fn sse_openai(
         return;
     }
     let sx_emit = sx.clone();
-    let (n, finish) = drive_openai_chat_stream_inner(
+    let (n, finish, _matched_stop) = drive_openai_chat_stream_inner(
         &job.tok,
         job.is_qwen4,
         job.qwen4_thinking_open,
@@ -2109,6 +2307,13 @@ async fn sse_openai(
     )
     .await;
     if sx.tx.is_closed() {
+        return;
+    }
+    if let Some(msg) = take_gen_error(&job) {
+        let _ = sx
+            .send_now(format!("data: {}\n\n", json!({"error": {"message": msg, "type": "server_error"}})))
+            .await;
+        let _ = sx.send_now("data: [DONE]\n\n".to_string()).await;
         return;
     }
     let _ = sx.send_now(format!("data: {}\n\n", chunk(json!({}), Some(finish)))).await;
@@ -2219,7 +2424,10 @@ async fn responses_openai(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let id = format!("resp_{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -2238,6 +2446,9 @@ async fn responses_openai(
             ids.push(t);
         }
         guard.disarm();
+        if let Some(msg) = take_gen_error(&job) {
+            return Ok(gen_error_resp(&msg));
+        }
         let finish = if ids.len() >= job.max_new { "length" } else { "stop" };
         let (reasoning, content, tool_calls) = if job.is_qwen4 {
             let parsed = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
@@ -2366,7 +2577,7 @@ async fn sse_responses(
     let mut done_items: Vec<Value> = Vec::new();
     let sx_emit = sx.clone();
 
-    let (n, finish) = drive_openai_chat_stream_inner(
+    let (n, finish, _matched_stop) = drive_openai_chat_stream_inner(
         &job.tok,
         job.is_qwen4,
         job.qwen4_thinking_open,
@@ -2421,7 +2632,7 @@ async fn sse_responses(
                 let call_id = format!("call_{}_{}", rand_id(), done_items.len());
                 let _ = resp_send(&sx_emit, "response.output_item.added", json!({
                     "output_index": out_idx,
-                    "item": {"type": "function_call", "id": item_id, "call_id": call_id, "name": "", "arguments": ""},
+                    "item": {"type": "function_call", "id": item_id, "call_id": call_id, "name": name, "arguments": ""},
                 }));
                 let _ = resp_send(&sx_emit, "response.function_call_arguments.delta", json!({
                     "item_id": item_id, "output_index": out_idx, "delta": arguments,
@@ -2441,6 +2652,13 @@ async fn sse_responses(
     )
     .await;
     if sx.tx.is_closed() {
+        return;
+    }
+    if let Some(msg) = take_gen_error(&job) {
+        let mut resp = response_base(id, model, "failed", json!([]));
+        resp["error"] = json!({"code": "server_error", "message": msg});
+        let _ = resp_send(sx, "response.failed", json!({"response": resp}));
+        let _ = sx.flush().await;
         return;
     }
     resp_close_item(sx, &mut out_idx, &mut open_item, &mut reasoning_text, &mut content_text, &mut done_items);
@@ -2578,7 +2796,10 @@ async fn messages(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -2610,11 +2831,39 @@ async fn messages(
                 }
             }
         } else {
+            use crate::inkling_chat::InklingStep;
+            let mut phase =
+                crate::inkling_chat::InklingPhase::new(&job.tok, job.inkling_thinking_open);
+            let mut c_dec = Utf8Decoder::new();
+            let mut matcher = StopMatcher::new(stop_seqs.clone());
             while let Some(t) = rx.recv().await {
                 ids.push(t);
+                match phase.step(t) {
+                    InklingStep::Content => {
+                        if let Some(d) = c_dec.push_token(&job.tok, t) {
+                            if let StopStep::Matched { stop, .. } = matcher.push(&d) {
+                                matched_seq = Some(stop);
+                                break;
+                            }
+                        }
+                    }
+                    InklingStep::ContentEnd => {
+                        if let Some(d) = c_dec.flush() {
+                            if let StopStep::Matched { stop, .. } = matcher.push(&d) {
+                                matched_seq = Some(stop);
+                                break;
+                            }
+                        }
+                        let _ = matcher.finish();
+                    }
+                    _ => {}
+                }
             }
         }
         guard.disarm();
+        if let Some(msg) = take_gen_error(&job) {
+            return Ok(gen_error_resp(&msg));
+        }
         let (reasoning_content, mut content, tool_calls) = if job.is_qwen4 {
             let p = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
             (p.reasoning_content, p.content, p.tool_calls)
@@ -2674,7 +2923,7 @@ async fn messages(
             "stop_reason": stop_reason,
             "stop_sequence": stop_seq_val,
             "usage": {
-                "input_tokens": job.prompt_tokens,
+                "input_tokens": job.prompt_tokens.saturating_sub(cached),
                 "cache_read_input_tokens": cached,
                 "output_tokens": ids.len()
             }
@@ -2688,6 +2937,9 @@ async fn messages(
         })
         .await;
         guard.disarm();
+        if let Some(msg) = take_gen_error(&job) {
+            return Ok(gen_error_resp(&msg));
+        }
         let (stop_reason, stop_seq_val) = match matched {
             Some(s) => ("stop_sequence", Value::String(s)),
             None if n >= job.max_new => ("max_tokens", Value::Null),
@@ -2704,7 +2956,7 @@ async fn messages(
             "stop_reason": stop_reason,
             "stop_sequence": stop_seq_val,
             "usage": {
-                "input_tokens": job.prompt_tokens,
+                "input_tokens": job.prompt_tokens.saturating_sub(cached),
                 "cache_read_input_tokens": cached,
                 "output_tokens": n
             }
@@ -2722,13 +2974,16 @@ async fn sse_anthropic(
     model: &str,
 ) {
     let fmt_ev = |event: &str, data: Value| format!("event: {event}\ndata: {data}\n\n");
+    // Anthropic `input_tokens` counts only the uncached prefix: `input_tokens + cache_read_input_tokens`
+    // must equal the total prompt, so the client does not double-count cached tokens.
+    let cached = job.cached_tokens.load(Ordering::Acquire);
     if !sx
         .send_now(fmt_ev(
             "message_start",
             json!({"type": "message_start", "message": {
                 "id": id, "type": "message", "role": "assistant", "model": model,
                 "content": [], "stop_reason": null, "stop_sequence": null,
-                "usage": {"input_tokens": job.prompt_tokens, "output_tokens": 0}}}),
+                "usage": {"input_tokens": job.prompt_tokens.saturating_sub(cached), "output_tokens": 0}}}),
         ))
         .await
     {
@@ -2740,7 +2995,7 @@ async fn sse_anthropic(
         let mut cur_kind: u8 = 0;
         let mut next_idx: usize = 0;
         let sx_emit = sx.clone();
-        let (n, finish) = drive_openai_chat_stream_inner(
+        let (n, finish, matched_stop) = drive_openai_chat_stream_inner(
             &job.tok,
             job.is_qwen4,
             job.qwen4_thinking_open,
@@ -2823,6 +3078,15 @@ async fn sse_anthropic(
         if sx.tx.is_closed() {
             return;
         }
+        if let Some(msg) = take_gen_error(&job) {
+            let _ = sx
+                .send_now(fmt_ev(
+                    "error",
+                    json!({"type": "error", "error": {"type": "api_error", "message": msg}}),
+                ))
+                .await;
+            return;
+        }
         if cur_kind != 0 {
             let _ = sx.send_now(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": next_idx - 1}))).await;
         } else if next_idx == 0 {
@@ -2833,15 +3097,11 @@ async fn sse_anthropic(
             )).await;
             let _ = sx.send_now(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": 0}))).await;
         }
-        let matched_seq = if finish == "stop" && stop_seqs.len() == 1 && n < job.max_new {
-            Some(stop_seqs[0].clone())
-        } else {
-            None
-        };
-        let (stop_reason, stop_seq_val) = if finish == "tool_calls" {
-            ("tool_use", Value::Null)
-        } else if let Some(s) = matched_seq {
+        // Same precedence as the non-stream handler: a matched stop sequence beats tool_use.
+        let (stop_reason, stop_seq_val) = if let Some(s) = matched_stop {
             ("stop_sequence", Value::String(s))
+        } else if finish == "tool_calls" {
+            ("tool_use", Value::Null)
         } else if finish == "length" {
             ("max_tokens", Value::Null)
         } else {
@@ -2853,7 +3113,7 @@ async fn sse_anthropic(
                 "message_delta",
                 json!({"type": "message_delta",
                        "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_val},
-                       "usage": {"output_tokens": n, "cache_read_input_tokens": cached}}),
+                       "usage": {"input_tokens": job.prompt_tokens.saturating_sub(cached), "output_tokens": n, "cache_read_input_tokens": cached}}),
             ))
             .await;
         let _ = sx.send_now(fmt_ev("message_stop", json!({"type": "message_stop"}))).await;
@@ -2882,6 +3142,15 @@ async fn sse_anthropic(
     if sx.tx.is_closed() {
         return;
     }
+    if let Some(msg) = take_gen_error(&job) {
+        let _ = sx
+            .send_now(fmt_ev(
+                "error",
+                json!({"type": "error", "error": {"type": "api_error", "message": msg}}),
+            ))
+            .await;
+        return;
+    }
     let _ = sx
         .send_now(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": 0})))
         .await;
@@ -2896,7 +3165,7 @@ async fn sse_anthropic(
             "message_delta",
             json!({"type": "message_delta",
                    "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_val},
-                   "usage": {"output_tokens": n, "cache_read_input_tokens": cached}}),
+                   "usage": {"input_tokens": job.prompt_tokens.saturating_sub(cached), "output_tokens": n, "cache_read_input_tokens": cached}}),
         ))
         .await;
     let _ = sx.send_now(fmt_ev("message_stop", json!({"type": "message_stop"}))).await;
@@ -2924,9 +3193,8 @@ async fn decisions_openai(ctx: Arc<SrvCtx>, body: &[u8]) -> anyhow::Result<Respo
     .await?;
     match res {
         Ok((parsed, m)) => {
-            let resp_model = parsed.requested_model.as_deref().unwrap_or(&m.model_name);
             let payload = format_openai_response(
-                resp_model,
+                &m.model_name,
                 &parsed.questions,
                 &m.answers,
                 m.input_tokens,
@@ -2968,7 +3236,7 @@ async fn decisions_systemone(
                 &parsed.questions,
                 &m.answers,
                 m.input_tokens,
-                parsed.questions.len(),
+                0,
             );
             Ok(Response::builder()
                 .header("content-type", "application/json")
@@ -2984,5 +3252,151 @@ async fn decisions_systemone(
                 .unwrap())
         }
         Err(e) => Ok(decision_err_resp(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Real byte-level tokenizer with the Qwen3.5 special set, built via `from_hf_dir`.
+    fn test_tokenizer(model_type: &str) -> tokenizer::Tokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), json!(b as u32));
+        }
+        let specials = [
+            (256u32, "<|im_start|>"),
+            (257, "<|im_end|>"),
+            (258, "<|endoftext|>"),
+            (259, "<think>"),
+            (260, "</think>"),
+            (261, "<tool_call>"),
+            (262, "</tool_call>"),
+        ];
+        let added: Vec<Value> = specials
+            .iter()
+            .map(|(id, content)| json!({"id": id, "content": content, "special": true}))
+            .collect();
+        let tok_json = json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": added
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            json!({"model_type": model_type}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"eos_token": "<|im_end|>"}).to_string(),
+        )
+        .unwrap();
+        tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    fn gen_req(effort: Option<&str>) -> GenReq {
+        GenReq {
+            messages: vec![
+                ("user".to_string(), "hi".to_string()),
+                ("assistant".to_string(), "hello".to_string()),
+                ("user".to_string(), "again".to_string()),
+            ],
+            system: None,
+            max_new: 16,
+            sample: None,
+            stream: false,
+            reasoning_effort: effort.map(str::to_string),
+        }
+    }
+
+    // Valid PNG header bytes (64x64 IHDR) so the decode path accepts the payload.
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABA";
+
+    #[test]
+    fn generic_qwen_pre_gen_end_excludes_the_think_scaffold() {
+        let tok = test_tokenizer("qwen35");
+        let scaffold_ids = tok.encode("<think>\n</think>\n\n").unwrap();
+        assert!(!scaffold_ids.is_empty());
+
+        let raw = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let off = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], Some("none"), &gen_req(None), vec![], Some(&raw))
+            .unwrap();
+        let p = off.prompt_hints.pre_gen_end.expect("scaffold boundary must be hinted");
+        assert_eq!(p, off.ids.len() - scaffold_ids.len());
+        assert_eq!(off.ids[p..], scaffold_ids[..]);
+
+        let hi = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], Some("high"), &gen_req(None), vec![], Some(&raw))
+            .unwrap();
+        assert_eq!(hi.prompt_hints.pre_gen_end, None);
+    }
+
+    #[test]
+    fn generic_qwen_and_flint_reject_tools() {
+        let tok = test_tokenizer("qwen35");
+        let raw = json!({
+            "messages": [{"role": "user", "content": "weather in Paris?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+        });
+        for dialect in [ModelDialect::Qwen, ModelDialect::Flint] {
+            let err = match prepare_prompt(&tok, dialect, false, &[], None, &gen_req(None), vec![], Some(&raw)) {
+                Ok(_) => panic!("tools must fail fast on dialects that cannot render them"),
+                Err(e) => e,
+            };
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        }
+        // `tool_choice: "none"` disables tools, so the same body is servable.
+        let mut none_body = raw.clone();
+        none_body["tool_choice"] = json!("none");
+        prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&none_body)).unwrap();
+    }
+
+    #[test]
+    fn tool_choice_none_drops_tools_on_qwen4_prompt() {
+        let tok = test_tokenizer("qwen4");
+        let mut raw = json!({
+            "messages": [{"role": "user", "content": "weather in Paris?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+        });
+        let auto = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &gen_req(None), vec![], Some(&raw)).unwrap();
+        let auto_txt = tok.decode(&auto.ids).unwrap();
+        assert!(auto_txt.contains("# Tools"));
+
+        raw["tool_choice"] = json!("none");
+        let none = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &gen_req(None), vec![], Some(&raw)).unwrap();
+        let none_txt = tok.decode(&none.ids).unwrap();
+        assert!(!none_txt.contains("# Tools"));
+        assert!(!none_txt.contains("<tools>"));
+
+        raw["tool_choice"] = json!({"type": "none"});
+        let anth = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &gen_req(None), vec![], Some(&raw)).unwrap();
+        assert!(!tok.decode(&anth.ids).unwrap().contains("# Tools"));
+    }
+
+    #[test]
+    fn tool_result_image_is_counted_by_parse_messages_mm() {
+        let body = json!([
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "shot", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_B64}},
+                {"type": "text", "text": "after"}
+            ]}]}
+        ]);
+        let (msgs, images) = parse_messages_mm(&body).unwrap();
+        assert_eq!(images.len(), 1);
+        let tool_text = msgs.iter().map(|(_, c)| c.as_str()).collect::<String>();
+        assert_eq!(tool_text.matches(crate::IMAGE_SENTINEL).count(), 1);
+        assert!(tool_text.contains("before") && tool_text.contains("after"));
     }
 }

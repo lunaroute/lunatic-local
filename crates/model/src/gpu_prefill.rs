@@ -738,12 +738,13 @@ impl GpuPrefill {
 
                         let ap = AttnPush {
                             op: 2,
-                            pos: (cur_pos & 0xFFFF) | (n_tok << 16),
+                            pos: cur_pos,
                             ctx: dec.ctx,
                             n_heads: nh,
                             n_kv: nkv,
                             hd,
                             scale: dec.scale,
+                            meta: n_tok,
                         };
                         let att_gx = if hd == 256 { n_tok.div_ceil(32) * nh } else { n_tok * nh };
                         add_pf(*p_attend, bytemuck::bytes_of(&ap).to_vec(), att_gx, 1, true);
@@ -1013,12 +1014,13 @@ impl GpuPrefill {
 
                     let ap = AttnPush {
                         op: 2,
-                        pos: (pos0 & 0xFFFF) | (n_tok << 16) | ((tree_l_main & 0xF) << 24) | ((tree_parent & 0xF) << 28),
+                        pos: pos0,
                         ctx: dec.ctx,
                         n_heads: nh,
                         n_kv: nkv,
                         hd,
                         scale: dec.scale,
+                        meta: n_tok | (tree_l_main << 16) | (tree_parent << 24),
                     };
                     let att_gx = if hd == 256 { n_tok.div_ceil(32) * nh } else { n_tok * nh };
                     add_pf(*p_attend, bytemuck::bytes_of(&ap).to_vec(), att_gx, 1, true);

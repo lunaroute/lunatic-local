@@ -406,9 +406,10 @@ impl Tp2Qwen4 {
 
     fn read_full_logits(&self) -> Result<Vec<f32>> {
         self.cmd_tx.send(Q4Rank1Cmd::ReadLocalLogits)?;
-        let mut l0 = self.rank0.read_local_logits()?;
-        let l1 = self.wait_logits()?;
-        l0.extend_from_slice(&l1);
+        let r0 = self.rank0.read_local_logits();
+        let l1 = self.wait_logits();
+        let mut l0 = r0?;
+        l0.extend_from_slice(&l1?);
         Ok(l0)
     }
 
@@ -452,6 +453,10 @@ impl Tp2Qwen4 {
                         ok
                     },
                 );
+                if r0.is_err() {
+                    draft_sync.abort();
+                    gate.publish(u64::MAX >> 1, false);
+                }
                 let r1 = self.wait_ok();
                 r1?;
                 return r0;
@@ -470,6 +475,9 @@ impl Tp2Qwen4 {
                 gate.publish(seq, ok);
                 ok
             });
+            if r0.is_err() {
+                gate.publish(u64::MAX >> 1, false);
+            }
             let r1 = self.wait_ok();
             r1?;
             return r0;
@@ -497,9 +505,10 @@ impl Tp2Qwen4 {
             }
             let tv = std::time::Instant::now();
             self.cmd_tx.send(Q4Rank1Cmd::StepLogits { tok: next_tok, pos })?;
-            let (_, mut l0) = self.rank0.step_logits(next_tok, pos)?;
-            let l1 = self.wait_logits()?;
-            l0.extend_from_slice(&l1);
+            let r0 = self.rank0.step_logits(next_tok, pos);
+            let l1 = self.wait_logits();
+            let (_, mut l0) = r0?;
+            l0.extend_from_slice(&l1?);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             next_tok = sample_host_logits(&l0, cfg, &mut rng);
@@ -636,9 +645,10 @@ impl Tp2Flint {
 
     fn read_full_logits(&self) -> Result<Vec<f32>> {
         self.cmd_tx.send(FlRank1Cmd::ReadLocalLogits)?;
-        let mut l0 = self.rank0.read_local_logits()?;
-        let l1 = self.wait_logits()?;
-        l0.extend_from_slice(&l1);
+        let r0 = self.rank0.read_local_logits();
+        let l1 = self.wait_logits();
+        let mut l0 = r0?;
+        l0.extend_from_slice(&l1?);
         Ok(l0)
     }
 
@@ -670,9 +680,10 @@ impl Tp2Flint {
             }
             let tv = std::time::Instant::now();
             self.cmd_tx.send(FlRank1Cmd::StepLogits { tok: next_tok, pos })?;
-            let (_, mut l0) = self.rank0.step_logits(next_tok, pos)?;
-            let l1 = self.wait_logits()?;
-            l0.extend_from_slice(&l1);
+            let r0 = self.rank0.step_logits(next_tok, pos);
+            let l1 = self.wait_logits();
+            let (_, mut l0) = r0?;
+            l0.extend_from_slice(&l1?);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             next_tok = sample_host_logits(&l0, cfg, &mut rng);
@@ -821,9 +832,10 @@ impl Tp2Qwen35 {
 
     fn read_full_logits(&self) -> Result<Vec<f32>> {
         self.cmd_tx.send(Q35Rank1Cmd::ReadLocalLogits)?;
-        let mut l0 = self.rank0.read_local_logits()?;
-        let l1 = self.wait_logits()?;
-        l0.extend_from_slice(&l1);
+        let r0 = self.rank0.read_local_logits();
+        let l1 = self.wait_logits();
+        let mut l0 = r0?;
+        l0.extend_from_slice(&l1?);
         Ok(l0)
     }
 
@@ -855,9 +867,10 @@ impl Tp2Qwen35 {
             }
             let tv = std::time::Instant::now();
             self.cmd_tx.send(Q35Rank1Cmd::StepLogits { tok: next_tok, pos })?;
-            let (_, mut l0) = self.rank0.step_logits(next_tok, pos)?;
-            let l1 = self.wait_logits()?;
-            l0.extend_from_slice(&l1);
+            let r0 = self.rank0.step_logits(next_tok, pos);
+            let l1 = self.wait_logits();
+            let (_, mut l0) = r0?;
+            l0.extend_from_slice(&l1?);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             next_tok = sample_host_logits(&l0, cfg, &mut rng);
@@ -1114,18 +1127,35 @@ impl PpTpQwen4 {
 
     fn read_full_logits(&self) -> Result<Vec<f32>> {
         self.send_all(|_, _| Q4PpCmd::ReadLocalLogits)?;
-        let mut l0 = self.lead.read_local_logits()?;
-        let l1 = self.wait_all_and_peer_logits()?;
-        l0.extend_from_slice(&l1);
+        let r0 = self.lead.read_local_logits();
+        let l1 = self.wait_all_and_peer_logits();
+        let mut l0 = r0?;
+        l0.extend_from_slice(&l1?);
         Ok(l0)
     }
 
-    fn save_prefix_ckpt_all(&mut self, with_mtp: bool) {
-        let _ = self.send_all(|s, _| Q4PpCmd::SavePrefixCkpt {
+    fn save_prefix_ckpt_all(&mut self, with_mtp: bool) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        if let Err(e) = self.send_all(|s, _| Q4PpCmd::SavePrefixCkpt {
             with_mtp: with_mtp && s + 1 == self.pp_stages,
-        });
-        let _ = self.lead.save_prefix_ckpt(with_mtp);
-        let _ = self.wait_all_ok();
+        }) {
+            first_err = Some(e);
+        }
+        if let Err(e) = self.lead.save_prefix_ckpt(with_mtp) {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+        // Drain every worker ack even after a send failure, so a stale ack cannot satisfy the next wait.
+        if let Err(e) = self.wait_all_ok() {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn generate_plain(
@@ -1166,7 +1196,7 @@ impl PpTpQwen4 {
             let logits = self.read_full_logits()?;
             sample_host_logits(&logits, cfg, &mut rng)
         };
-        self.save_prefix_ckpt_all(false);
+        self.save_prefix_ckpt_all(false)?;
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         let mut pos = self.lead.pos();
@@ -1190,16 +1220,17 @@ impl PpTpQwen4 {
             } else {
                 let cfg = sample.unwrap().0;
                 self.send_all(|_, _| Q4PpCmd::StepLogits { tok: next_tok, pos })?;
-                let (_, mut l0) = self.lead.step_logits(next_tok, pos)?;
-                let l1 = self.wait_all_and_peer_logits()?;
-                l0.extend_from_slice(&l1);
+                let r0 = self.lead.step_logits(next_tok, pos);
+                let l1 = self.wait_all_and_peer_logits();
+                let (_, mut l0) = r0?;
+                l0.extend_from_slice(&l1?);
                 sample_host_logits(&l0, cfg, &mut rng)
             };
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
         }
-        self.save_prefix_ckpt_all(false);
+        self.save_prefix_ckpt_all(false)?;
         Ok(stats)
     }
 
@@ -1251,7 +1282,7 @@ impl PpTpQwen4 {
             self.wait_all_ok()?;
             r0?
         };
-        self.save_prefix_ckpt_all(true);
+        self.save_prefix_ckpt_all(true)?;
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         if max_new == 0 || !sink(next_tok) {
@@ -1271,16 +1302,22 @@ impl PpTpQwen4 {
                     peer.tx.send(Q4PpCmd::MtpDraftInitial { next_tok, pos, k_draft: k_base })?;
                 }
             }
-            let d = self.lead.pp_draft_initial(next_tok, pos, k_base)?;
-            if tp_mtp {
+            let r0 = self.lead.pp_draft_initial(next_tok, pos, k_base);
+            let r1: Result<()> = if tp_mtp {
                 if let Some(peer) = self.last_stage_peer() {
-                    match peer.rx.recv()? {
-                        Q4PpAck::Ok => {}
-                        Q4PpAck::Err(e) => bail!("Qwen4 PP MTP peer error: {e}"),
-                        _ => {}
+                    match peer.rx.recv() {
+                        Ok(Q4PpAck::Err(e)) => Err(anyhow::anyhow!("Qwen4 PP MTP peer error: {e}")),
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(anyhow::anyhow!("Qwen4 PP MTP peer disconnected: {e}")),
                     }
+                } else {
+                    Ok(())
                 }
-            }
+            } else {
+                Ok(())
+            };
+            let d = r0?;
+            r1?;
             d
         };
         stats.draft_secs += td0.elapsed().as_secs_f64();
@@ -1297,8 +1334,10 @@ impl PpTpQwen4 {
             let tv = std::time::Instant::now();
             let (n_acc, out_toks) = if greedy {
                 self.send_all(|_, _| Q4PpCmd::StepBatch { toks: block.clone(), pos })?;
-                let preds = self.lead.step_batch(&block, pos)?;
-                self.wait_all_ok()?;
+                let r0 = self.lead.step_batch(&block, pos);
+                let r1 = self.wait_all_ok();
+                let preds = r0?;
+                r1?;
                 let mut acc = 0usize;
                 let mut toks = Vec::with_capacity(n_drafted + 1);
                 for j in 0..n_drafted {
@@ -1318,8 +1357,10 @@ impl PpTpQwen4 {
                 let cfg = *sample.unwrap().0;
                 let sr = next_seed(&mut rng);
                 self.send_all(|_, _| Q4PpCmd::StepBatchSampled { toks: block.clone(), pos, cfg, seed: sr })?;
-                let res = self.lead.step_batch_sampled(&block, pos, &cfg, sr)?;
-                self.wait_all_ok()?;
+                let r0 = self.lead.step_batch_sampled(&block, pos, &cfg, sr);
+                let r1 = self.wait_all_ok();
+                let res = r0?;
+                r1?;
                 res
             };
             stats.verify_secs += tv.elapsed().as_secs_f64();
@@ -1408,8 +1449,10 @@ impl PpTpQwen4 {
                     w.tx.send(Q4PpCmd::CommitNonLast { toks: kept.clone(), pos: pos_prev })?;
                 }
             }
-            let mtp_drafts = self.lead.pp_post_commit_and_draft(&kept, bonus, pos_prev, mtp_kv_has_block0, k_run)?;
-            self.wait_all_ok()?;
+            let r0 = self.lead.pp_post_commit_and_draft(&kept, bonus, pos_prev, mtp_kv_has_block0, k_run);
+            let r1 = self.wait_all_ok();
+            let mtp_drafts = r0?;
+            r1?;
             stats.draft_secs += tdp.elapsed().as_secs_f64();
 
             if suffix_hit {
@@ -1448,7 +1491,7 @@ impl PpTpQwen4 {
             emitted += 1;
             next_tok = pred;
         }
-        self.save_prefix_ckpt_all(true);
+        self.save_prefix_ckpt_all(true)?;
         Ok(stats)
     }
 }
@@ -2123,14 +2166,35 @@ impl CudaEngine {
                 pp.send_all(|_, _| Q4PpCmd::VramUsed)?;
                 let mut out = vec![0usize; pp.pp_stages * pp.tp_size];
                 out[(pp.pp_stages - 1) * pp.tp_size] = pp.lead.vram_used_bytes();
+                let mut first_err: Option<anyhow::Error> = None;
                 for w in &pp.workers {
-                    match w.rx.recv()? {
-                        Q4PpAck::Vram(v) => out[w.stage * pp.tp_size + w.tp_rank] = v,
-                        Q4PpAck::Err(e) => bail!("Qwen4 PP stage {} tp {} error: {e}", w.stage, w.tp_rank),
-                        _ => {}
+                    match w.rx.recv() {
+                        Ok(Q4PpAck::Vram(v)) => out[w.stage * pp.tp_size + w.tp_rank] = v,
+                        Ok(Q4PpAck::Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!(
+                                    "Qwen4 PP stage {} tp {} error: {e}",
+                                    w.stage,
+                                    w.tp_rank
+                                ));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!(
+                                    "Qwen4 PP stage {} tp {} disconnected",
+                                    w.stage,
+                                    w.tp_rank
+                                ));
+                            }
+                        }
                     }
                 }
-                Ok(out)
+                match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(out),
+                }
             }
             Self::FlintTp1(r) => Ok(vec![r.vram_used_bytes()]),
             Self::FlintTp2(tp) => {
@@ -2416,32 +2480,36 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, .. } => runner.step_logits(tok, pos),
             Self::Qwen4Tp2(tp) => {
                 tp.cmd_tx.send(Q4Rank1Cmd::StepLogits { tok, pos })?;
-                let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
-                let l1 = tp.wait_logits()?;
-                l0.extend_from_slice(&l1);
+                let r0 = tp.rank0.step_logits(tok, pos);
+                let l1 = tp.wait_logits();
+                let (arg, mut l0) = r0?;
+                l0.extend_from_slice(&l1?);
                 Ok((arg, l0))
             }
             Self::Qwen4Pp(pp) => {
                 pp.send_all(|_, _| Q4PpCmd::StepLogits { tok, pos })?;
-                let (arg, mut l0) = pp.lead.step_logits(tok, pos)?;
-                let l1 = pp.wait_all_and_peer_logits()?;
-                l0.extend_from_slice(&l1);
+                let r0 = pp.lead.step_logits(tok, pos);
+                let l1 = pp.wait_all_and_peer_logits();
+                let (arg, mut l0) = r0?;
+                l0.extend_from_slice(&l1?);
                 Ok((arg, l0))
             }
             Self::FlintTp1(r) => r.step_logits(tok, pos),
             Self::FlintTp2(tp) => {
                 tp.cmd_tx.send(FlRank1Cmd::StepLogits { tok, pos })?;
-                let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
-                let l1 = tp.wait_logits()?;
-                l0.extend_from_slice(&l1);
+                let r0 = tp.rank0.step_logits(tok, pos);
+                let l1 = tp.wait_logits();
+                let (arg, mut l0) = r0?;
+                l0.extend_from_slice(&l1?);
                 Ok((arg, l0))
             }
             Self::Qwen35Tp1 { runner, .. } => runner.step_logits(tok, pos),
             Self::Qwen35Tp2(tp) => {
                 tp.cmd_tx.send(Q35Rank1Cmd::StepLogits { tok, pos })?;
-                let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
-                let l1 = tp.wait_logits()?;
-                l0.extend_from_slice(&l1);
+                let r0 = tp.rank0.step_logits(tok, pos);
+                let l1 = tp.wait_logits();
+                let (arg, mut l0) = r0?;
+                l0.extend_from_slice(&l1?);
                 Ok((arg, l0))
             }
         }
@@ -2512,32 +2580,36 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, .. } => runner.eval_local_logits(ids),
             Self::Qwen4Tp2(tp) => {
                 tp.cmd_tx.send(Q4Rank1Cmd::EvalLogits { ids: ids.to_vec() })?;
-                let (mut l0, hit) = tp.rank0.eval_local_logits(ids)?;
-                let l1 = tp.wait_logits()?;
-                l0.extend_from_slice(&l1);
+                let r0 = tp.rank0.eval_local_logits(ids);
+                let l1 = tp.wait_logits();
+                let (mut l0, hit) = r0?;
+                l0.extend_from_slice(&l1?);
                 Ok((l0, hit))
             }
             Self::Qwen4Pp(pp) => {
                 pp.send_all(|_, _| Q4PpCmd::EvalLogits { ids: ids.to_vec() })?;
-                let (mut l0, hit) = pp.lead.eval_local_logits(ids)?;
-                let l1 = pp.wait_all_and_peer_logits()?;
-                l0.extend_from_slice(&l1);
+                let r0 = pp.lead.eval_local_logits(ids);
+                let l1 = pp.wait_all_and_peer_logits();
+                let (mut l0, hit) = r0?;
+                l0.extend_from_slice(&l1?);
                 Ok((l0, hit))
             }
             Self::FlintTp1(r) => r.eval_local_logits(ids),
             Self::FlintTp2(tp) => {
                 tp.cmd_tx.send(FlRank1Cmd::EvalLogits { ids: ids.to_vec() })?;
-                let (mut l0, hit) = tp.rank0.eval_local_logits(ids)?;
-                let l1 = tp.wait_logits()?;
-                l0.extend_from_slice(&l1);
+                let r0 = tp.rank0.eval_local_logits(ids);
+                let l1 = tp.wait_logits();
+                let (mut l0, hit) = r0?;
+                l0.extend_from_slice(&l1?);
                 Ok((l0, hit))
             }
             Self::Qwen35Tp1 { runner, .. } => runner.eval_local_logits(ids),
             Self::Qwen35Tp2(tp) => {
                 tp.cmd_tx.send(Q35Rank1Cmd::EvalLogits { ids: ids.to_vec() })?;
-                let (mut l0, hit) = tp.rank0.eval_local_logits(ids)?;
-                let l1 = tp.wait_logits()?;
-                l0.extend_from_slice(&l1);
+                let r0 = tp.rank0.eval_local_logits(ids);
+                let l1 = tp.wait_logits();
+                let (mut l0, hit) = r0?;
+                l0.extend_from_slice(&l1?);
                 Ok((l0, hit))
             }
         }
@@ -2691,6 +2763,10 @@ impl CudaEngine {
                         gate.publish(seq, ok);
                         ok
                     });
+                    if r0.is_err() {
+                        draft_sync.abort();
+                        gate.publish(u64::MAX >> 1, false);
+                    }
                     let r1 = tp.wait_ok();
                     r1?;
                     if std::env::var_os("LUNATIC_LOG_DRAFT_SYNC").is_some() && draft_sync.mismatches() > 0 {
@@ -2711,6 +2787,9 @@ impl CudaEngine {
                         gate.publish(seq, ok);
                         ok
                     });
+                    if r0.is_err() {
+                        gate.publish(u64::MAX >> 1, false);
+                    }
                     let r1 = tp.wait_ok();
                     r1?;
                     Ok((out, r0?))
@@ -2767,6 +2846,9 @@ impl CudaEngine {
                     gate.publish(seq, ok);
                     ok
                 });
+                if r0.is_err() {
+                    gate.publish(u64::MAX >> 1, false);
+                }
                 let r1 = tp.wait_ok();
                 r1?;
                 Ok((out, r0?))
@@ -2813,6 +2895,9 @@ impl CudaEngine {
                         gate.publish(seq, ok);
                         ok
                     });
+                    if r0.is_err() {
+                        gate.publish(u64::MAX >> 1, false);
+                    }
                     let r1 = tp.wait_ok();
                     r1?;
                     Ok((out, r0?))
@@ -2830,6 +2915,9 @@ impl CudaEngine {
                         gate.publish(seq, ok);
                         ok
                     });
+                    if r0.is_err() {
+                        gate.publish(u64::MAX >> 1, false);
+                    }
                     let r1 = tp.wait_ok();
                     r1?;
                     Ok((out, r0?))
@@ -2869,6 +2957,9 @@ impl CudaEngine {
                     gate.publish(seq, ok);
                     ok
                 });
+                if r0.is_err() {
+                    gate.publish(u64::MAX >> 1, false);
+                }
                 let r1 = tp.wait_ok();
                 r1?;
                 Ok((out, r0?))

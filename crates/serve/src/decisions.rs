@@ -1334,6 +1334,9 @@ pub fn evaluate_decisions(
 
     let has_box = questions.iter().any(|q| matches!(q.kind, QuestionKind::Box { .. }));
     let mut eng = engine.lock().unwrap();
+    // Decisions renders its own prefix; clear any chat request's structural hints so they do not
+    // leak into `prime_prefix`/`eval_logits` and poison anchors.
+    eng.set_prompt_hints(prefix_cache::PromptHints::default());
     if (!input.images.is_empty() || has_box) && !eng.supports_vision() {
         return Err(mk_err(
             StatusCode::UNPROCESSABLE_ENTITY,

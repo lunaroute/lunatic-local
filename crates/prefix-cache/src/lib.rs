@@ -10,8 +10,9 @@
 /// Minimum prefix length worth snapshotting.
 pub const MIN_ANCHOR_LEN: usize = 16;
 
-/// Minimum extra trunk tokens a non-aux anchor must save over the best aux-ready
-/// anchor before degrading speculative decoding on that turn.
+/// Legacy degradation threshold retained for out-of-crate callers that still trade a shorter
+/// aux-ready anchor for a longer trunk anchor. [`PrefixCacheIndex::plan_restore`] no longer
+/// applies it: the restored length must not depend on `want_aux` or on anchor aux flags.
 pub const DEGRADE_AUX_MIN_GAIN: usize = 256;
 
 /// Priority order for anchor retention (lowest -> highest eviction protection).
@@ -789,8 +790,7 @@ impl PrefixCacheIndex {
             }
         }
 
-        // 2. Scan candidate anchors: track best aux-ready anchor AND best trunk-only anchor.
-        let mut best_aux: Option<(usize, usize, u64)> = None; // (slot, len, tick)
+        // 2. Scan candidate anchors: track the longest matched anchor by `(len, tick)`.
         let mut best_trunk: Option<(usize, usize, u64)> = None; // (slot, len, tick)
         let mut longest_mode_mismatch = 0usize;
         let mut longest_kv_evicted = 0usize;
@@ -815,37 +815,29 @@ impl PrefixCacheIndex {
             if best_trunk.map_or(true, |(_, bl, bt)| (l, a.last_used_tick) > (bl, bt)) {
                 best_trunk = Some(cand);
             }
-            if aux_ok {
-                if best_aux.map_or(true, |(_, bl, bt)| (l, a.last_used_tick) > (bl, bt)) {
-                    best_aux = Some(cand);
-                }
-            } else if want_aux {
+            if want_aux && !aux_ok {
                 longest_mode_mismatch = longest_mode_mismatch.max(l);
             }
         }
 
-        // 3. Choose between `best_aux` and `best_trunk` (graceful spec degradation).
-        let (chosen, restore_aux, degraded_spec) = if !want_aux {
-            match best_trunk {
-                Some((si, l, _)) => {
-                    let (_, aux_ok) = self.anchor_kv_validity(&self.anchors[si]);
-                    (Some((si, l)), aux_ok, false)
+        // 3. Select the restore LENGTH by matched prefix length alone (ties by tick). It may not
+        //    read `want_aux` or the anchors' aux flags: PP stages disagree on both (only the
+        //    last stage loads the MTP head) while sharing one anchor/len set, and a rank-local
+        //    length makes lead and workers prefill the same ids at different positions. Aux is a
+        //    decoration on that one length: restore it when the chosen anchor still has it.
+        let mut strict_mode_mismatch = false;
+        let (chosen, restore_aux, degraded_spec) = match best_trunk {
+            Some((si, l, _)) => {
+                let (_, aux_ok) = self.anchor_kv_validity(&self.anchors[si]);
+                let degraded = want_aux && !aux_ok;
+                if degraded && !allow_degraded_aux {
+                    strict_mode_mismatch = true;
+                    (None, false, false)
+                } else {
+                    (Some((si, l)), aux_ok, degraded)
                 }
-                None => (None, false, false),
             }
-        } else {
-            match (best_aux, best_trunk) {
-                (Some((_si_a, la, _)), Some((si_t, lt, _)))
-                    if allow_degraded_aux && lt >= la.saturating_add(DEGRADE_AUX_MIN_GAIN) =>
-                {
-                    (Some((si_t, lt)), false, true)
-                }
-                (Some((si_a, la, _)), _) => (Some((si_a, la)), true, false),
-                (None, Some((si_t, lt, _))) if allow_degraded_aux => {
-                    (Some((si_t, lt)), false, true)
-                }
-                (None, _) => (None, false, false),
-            }
+            None => (None, false, false),
         };
 
         let Some((si, l)) = chosen else {
@@ -855,7 +847,7 @@ impl PrefixCacheIndex {
                 best_lcp,
                 best_slice,
                 any_entry,
-                longest_mode_mismatch > 0,
+                strict_mode_mismatch || longest_mode_mismatch > 0,
                 longest_kv_evicted > 0,
                 false,
             );
@@ -1187,7 +1179,9 @@ impl PrefixCacheIndex {
             if !covering && (is_prompt_end || bs.sync_from == 0) {
                 bank.last_prompt_len = len;
             }
-            if session_key.is_some() {
+            // A covering save copies zero bytes, so it must not re-tag the resident bank's
+            // owner: `choose_conv_bank` arm (b) keys in-place updates on `b.session_key`.
+            if !covering && session_key.is_some() {
                 bank.session_key = session_key;
             }
             bank.last_used_tick = tick;
@@ -1244,7 +1238,9 @@ impl PrefixCacheIndex {
         // let Session B restoring the base steal Session A's `is_session_tip` protection!
         if upgraded_kind == AnchorKind::PinnedBase {
             a.session_key = None;
-        } else if session_key.is_some() {
+        } else {
+            // Unconditional: a `None` incoming key must clear the evicted anchor's stale tag,
+            // otherwise the reused slot keeps protecting a tenant that no longer owns it.
             a.session_key = session_key;
         }
         a.last_used_tick = tick;
@@ -1308,24 +1304,22 @@ impl PrefixCacheIndex {
             return (bi, 0);
         }
 
-        // (d) Same explicit session overwriting its own earlier compacted/diverged bank (only if
-        //     `session_key` matches AND it's not a branch whose parent bank we want to preserve
-        //     when another bank is older). Prefer keeping `live_bank_idx` intact on branches.
-        let _ = session_key;
-        if conv_banks.len() > 1 {
-            if let Some((bi, _)) = conv_banks
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| Some(*i) != self.live_bank_idx)
-                .min_by_key(|(_, b)| b.last_used_tick)
-            {
-                return (bi, 0);
-            }
-        }
+        // (d) Reclaim a conversation bank. A bank owned by the incoming `session_key` outranks
+        //     the plain LRU fallback, including when it is `live_bank_idx`: reclaiming the
+        //     caller's own bank costs one cold re-prefill, evicting a bystander's warm bank
+        //     costs the bystander's whole history.
+        let session_match =
+            |b: &KvBankMeta| session_key.is_some() && b.session_key == session_key;
         conv_banks
             .iter()
             .enumerate()
-            .min_by_key(|(_, b)| b.last_used_tick)
+            .min_by_key(|(i, b)| {
+                (
+                    !session_match(b),
+                    Some(*i) == self.live_bank_idx,
+                    b.last_used_tick,
+                )
+            })
             .map(|(i, _)| (i, 0))
             .unwrap_or((0, 0))
     }
@@ -1424,8 +1418,9 @@ impl PrefixCacheIndex {
             if a.kind == AnchorKind::PinnedBase && kind != AnchorKind::PinnedBase {
                 return false;
             }
-            // GenEnd may never evict PromptEnd, Structural, or PinnedBase.
-            if kind == AnchorKind::GenEnd && a.kind > AnchorKind::Periodic {
+            // A save may never evict a strictly higher-priority resident anchor (GenEnd vs
+            // Periodic..PinnedBase, Structural vs PromptEnd, ...).
+            if a.kind > kind {
                 return false;
             }
             true
@@ -1551,6 +1546,80 @@ mod tests {
         assert!(!r_deg.restore_aux);
         assert!(rep_deg.degraded_spec);
         assert_eq!(rep_deg.reason, MissReason::PrefixHit);
+    }
+
+    /// PP stages disagree on `want_aux` (only the last stage loads the MTP head), yet every
+    /// stage must restore the same length or they prefill the same ids at different positions.
+    #[test]
+    fn restored_len_ignores_want_aux_flag() {
+        // Short aux-valid anchor (64) under a longer trunk-only anchor (96): the old policy
+        // traded 32 tokens for aux when `want_aux` was set, splitting lead and worker.
+        let mut idx = PrefixCacheIndex::new(CacheConfig::unbanked(4));
+        let p_short = seq(1, 64);
+        idx.record_live_written(0, &p_short, true);
+        let sp_short = idx
+            .plan_save(&p_short, AnchorKind::PromptEnd, true, None, false)
+            .unwrap();
+        idx.commit_save(&sp_short, &p_short, AnchorKind::PromptEnd, None, true, false);
+
+        let p_long = seq(1, 96);
+        idx.record_live_written(64, &p_long[64..], false); // trunk-only extension
+        let sp_long = idx
+            .plan_save(&p_long, AnchorKind::PromptEnd, false, None, false)
+            .unwrap();
+        idx.commit_save(&sp_long, &p_long, AnchorKind::PromptEnd, None, true, false);
+
+        let mut prompt = p_long.clone();
+        prompt.extend(seq(1000, 24));
+
+        let (r_aux, rep_aux) = idx.plan_restore(&prompt, true, true, false);
+        let r_aux = r_aux.expect("degraded hit");
+        let (r_plain, _) = idx.plan_restore(&prompt, false, true, false);
+        let r_plain = r_plain.expect("trunk hit");
+
+        assert_eq!(r_aux.len, 96, "want_aux must not shorten the restored prefix");
+        assert_eq!(r_plain.len, r_aux.len);
+        assert_eq!(r_plain.anchor_slot, r_aux.anchor_slot);
+        assert!(!r_aux.restore_aux);
+        assert!(rep_aux.degraded_spec);
+    }
+
+    /// Same cache state, anchors differing only in `has_aux`: the restored length must not move.
+    #[test]
+    fn restored_len_ignores_anchor_aux_flags() {
+        let build = |aux_valid: bool| {
+            let mut idx = PrefixCacheIndex::new(CacheConfig::unbanked(4));
+            let p_short = seq(1, 64);
+            idx.record_live_written(0, &p_short, aux_valid);
+            let sp_short = idx
+                .plan_save(&p_short, AnchorKind::PromptEnd, aux_valid, None, false)
+                .unwrap();
+            idx.commit_save(&sp_short, &p_short, AnchorKind::PromptEnd, None, true, false);
+
+            let p_long = seq(1, 96);
+            idx.record_live_written(64, &p_long[64..], aux_valid);
+            let sp_long = idx
+                .plan_save(&p_long, AnchorKind::PromptEnd, aux_valid, None, false)
+                .unwrap();
+            idx.commit_save(&sp_long, &p_long, AnchorKind::PromptEnd, None, true, false);
+            idx
+        };
+        let aux_idx = build(true);
+        let plain_idx = build(false);
+
+        let mut prompt = seq(1, 96);
+        prompt.extend(seq(1000, 24));
+
+        let (a_aux, _) = aux_idx.plan_restore(&prompt, true, true, false);
+        let (a_plain, _) = aux_idx.plan_restore(&prompt, false, true, false);
+        let (b_aux, _) = plain_idx.plan_restore(&prompt, true, true, false);
+        let (b_plain, _) = plain_idx.plan_restore(&prompt, false, true, false);
+
+        let len = |r: Option<RestorePlan>| r.expect("hit").len;
+        assert_eq!(len(a_aux), 96);
+        assert_eq!(len(a_aux), len(a_plain));
+        assert_eq!(len(b_aux), len(a_aux));
+        assert_eq!(len(b_plain), len(a_aux));
     }
 
     #[test]
@@ -1955,5 +2024,168 @@ mod tests {
         sa2.extend(seq(900, 20));
         let (ra2, _) = idx.plan_restore(&sa2, true, true, false);
         assert_eq!(ra2.expect("Session A tip survived").len, 120);
+    }
+
+    #[test]
+    fn covering_save_does_not_retag_bank_session_key() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(2, true, 5));
+        let a = seq(1, 300);
+        idx.record_live_written(0, &a, true);
+        let pa = idx.plan_save(&a, AnchorKind::PromptEnd, true, Some(1), true).unwrap();
+        idx.pre_invalidate_for_save(&pa);
+        idx.commit_save(&pa, &a, AnchorKind::PromptEnd, Some(1), true, false);
+        let bank_a = pa.bank_sync.unwrap().bank_id;
+        assert_eq!(idx.banks()[bank_a].session_key, Some(1));
+
+        // Tenant B's 100-token prompt is fully covered by bank_a: 0 bytes copied.
+        idx.on_live_reset();
+        let b = seq(1, 100);
+        idx.record_live_written(0, &b, true);
+        let pb = idx.plan_save(&b, AnchorKind::PromptEnd, true, Some(2), true).unwrap();
+        let bs = pb.bank_sync.unwrap();
+        assert_eq!(bs.bank_id, bank_a);
+        assert_eq!((bs.sync_from, bs.sync_to), (100, 100));
+        idx.pre_invalidate_for_save(&pb);
+        idx.commit_save(&pb, &b, AnchorKind::PromptEnd, Some(2), true, false);
+
+        assert_eq!(
+            idx.banks()[bank_a].session_key,
+            Some(1),
+            "covering save must not steal ownership of the resident bank"
+        );
+        assert_eq!(idx.banks()[bank_a].tokens.len(), 300);
+        assert_eq!(idx.banks()[bank_a].last_prompt_len, 300);
+    }
+
+    #[test]
+    fn anchor_session_key_clears_when_incoming_key_is_none() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::unbanked(1));
+        let p1 = seq(1, 64);
+        idx.record_live_written(0, &p1, true);
+        let sp1 = idx.plan_save(&p1, AnchorKind::PromptEnd, true, Some(1), false).unwrap();
+        idx.commit_save(&sp1, &p1, AnchorKind::PromptEnd, Some(1), true, false);
+        assert_eq!(idx.anchors()[sp1.anchor_slot].session_key, Some(1));
+
+        // A keyless request reuses the only slot: the evicted anchor's tag must clear.
+        let p2 = seq(500, 80);
+        idx.record_live_written(0, &p2, true);
+        let sp2 = idx.plan_save(&p2, AnchorKind::PromptEnd, true, None, false).unwrap();
+        assert_eq!(sp2.anchor_slot, sp1.anchor_slot);
+        idx.commit_save(&sp2, &p2, AnchorKind::PromptEnd, None, true, false);
+        assert_eq!(idx.anchors()[sp1.anchor_slot].session_key, None);
+    }
+
+    #[test]
+    fn compacting_session_reclaims_its_own_bank_not_a_bystander() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(2, false, 3));
+        let a1 = seq(1, 200);
+        idx.record_live_written(0, &a1, true);
+        let pa1 = idx.plan_save(&a1, AnchorKind::PromptEnd, true, Some(1), true).unwrap();
+        idx.pre_invalidate_for_save(&pa1);
+        idx.commit_save(&pa1, &a1, AnchorKind::PromptEnd, Some(1), true, false);
+        let bank_a = pa1.bank_sync.unwrap().bank_id;
+
+        idx.on_live_reset();
+        let b1 = seq(500, 200);
+        idx.record_live_written(0, &b1, true);
+        let pb1 = idx.plan_save(&b1, AnchorKind::PromptEnd, true, Some(2), true).unwrap();
+        idx.pre_invalidate_for_save(&pb1);
+        idx.commit_save(&pb1, &b1, AnchorKind::PromptEnd, Some(2), true, false);
+        let bank_b = pb1.bank_sync.unwrap().bank_id;
+        assert_ne!(bank_a, bank_b);
+
+        // Session A extends its turn 1; its own bank becomes the newest tick.
+        let a2 = seq(1, 260);
+        idx.on_live_reset();
+        idx.record_live_written(0, &a2, true);
+        let pa2 = idx.plan_save(&a2, AnchorKind::PromptEnd, true, Some(1), true).unwrap();
+        assert_eq!(pa2.bank_sync.unwrap().bank_id, bank_a);
+        idx.pre_invalidate_for_save(&pa2);
+        idx.commit_save(&pa2, &a2, AnchorKind::PromptEnd, Some(1), true, false);
+
+        let b2 = seq(500, 220);
+        assert_eq!(idx.plan_restore(&b2, true, true, false).0.map(|r| r.len), Some(200));
+
+        // Session A compacts, diverging after token 40.
+        idx.on_live_reset();
+        let mut a3 = seq(1, 40);
+        a3.extend(seq(9000, 80));
+        let (r, _) = idx.plan_restore(&a3, true, true, false);
+        match r {
+            Some(r) => {
+                idx.commit_restore(&r, &a3);
+                idx.record_live_written(r.len, &a3[r.len..], true);
+            }
+            None => {
+                idx.on_live_reset();
+                idx.record_live_written(0, &a3, true);
+            }
+        }
+        let pa3 = idx.plan_save(&a3, AnchorKind::PromptEnd, true, Some(1), true).unwrap();
+        assert_eq!(
+            pa3.bank_sync.unwrap().bank_id,
+            bank_a,
+            "compacting session must reclaim its own bank, not the bystander's older bank"
+        );
+        idx.pre_invalidate_for_save(&pa3);
+        idx.commit_save(&pa3, &a3, AnchorKind::PromptEnd, Some(1), true, false);
+
+        assert_eq!(idx.banks()[bank_b].tokens, b1[..]);
+        assert_eq!(idx.banks()[bank_b].session_key, Some(2));
+        assert_eq!(idx.plan_restore(&b2, true, true, false).0.map(|r| r.len), Some(200));
+    }
+
+    #[test]
+    fn interior_anchor_cannot_evict_prompt_end_tip() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(2, false, 2));
+        let a = seq(1, 200);
+        idx.record_live_written(0, &a, true);
+        let pa = idx.plan_save(&a, AnchorKind::PromptEnd, true, Some(1), true).unwrap();
+        idx.pre_invalidate_for_save(&pa);
+        idx.commit_save(&pa, &a, AnchorKind::PromptEnd, Some(1), true, false);
+
+        idx.on_live_reset();
+        let b = seq(500, 200);
+        idx.record_live_written(0, &b, true);
+        let pb = idx.plan_save(&b, AnchorKind::PromptEnd, true, Some(2), true).unwrap();
+        idx.pre_invalidate_for_save(&pb);
+        idx.commit_save(&pb, &b, AnchorKind::PromptEnd, Some(2), true, false);
+
+        // Both slots hold PromptEnd tips; a mid-prefill Structural save must be refused.
+        idx.on_live_reset();
+        let c = seq(900, 80);
+        idx.record_live_written(0, &c, true);
+        assert!(
+            idx.plan_save(&c, AnchorKind::Structural, true, Some(3), false).is_none(),
+            "Structural must never evict a PromptEnd tip"
+        );
+
+        let mut a2 = a.clone();
+        a2.extend(seq(700, 20));
+        assert_eq!(idx.plan_restore(&a2, true, true, false).0.map(|r| r.len), Some(200));
+        let mut b2 = b.clone();
+        b2.extend(seq(800, 20));
+        assert_eq!(idx.plan_restore(&b2, true, true, false).0.map(|r| r.len), Some(200));
+    }
+
+    #[test]
+    fn gen_end_cannot_evict_periodic_or_prompt_end() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(2, false, 2));
+        let p = seq(1, 220);
+        idx.record_live_written(0, &p[..100], true);
+        let pm = idx.plan_save(&p[..100], AnchorKind::Periodic, true, Some(1), false).unwrap();
+        idx.commit_save(&pm, &p[..100], AnchorKind::Periodic, Some(1), false, false);
+
+        idx.record_live_written(100, &p[100..200], true);
+        let pe = idx.plan_save(&p[..200], AnchorKind::PromptEnd, true, Some(1), true).unwrap();
+        idx.pre_invalidate_for_save(&pe);
+        idx.commit_save(&pe, &p[..200], AnchorKind::PromptEnd, Some(1), true, false);
+
+        // Both slots hold Periodic + PromptEnd; GenEnd must be refused rather than evict either.
+        idx.record_live_written(200, &p[200..], true);
+        assert!(
+            idx.plan_save(&p, AnchorKind::GenEnd, true, Some(1), false).is_none(),
+            "GenEnd must never evict Periodic or PromptEnd"
+        );
     }
 }

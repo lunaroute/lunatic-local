@@ -29,7 +29,7 @@ use sidecar::{canonical_id, Sidecar};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Lock-free L3-cache draft-token mailbox (~15 ns/round) keeping TP=2 Rank 0 and Rank 1
@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex};
 /// prefill noise or suffix matches can never diverge `m` / `n_acc` / `emitted` and deadlock `tp2_push_sum_bf16`.
 pub struct TpDraftSync {
     seq: AtomicU64,
+    aborted: AtomicBool,
     slots: [[AtomicU32; 16]; 4],
     post_seq: AtomicU64,
     post_slots: [[AtomicU32; 4]; 4],
@@ -47,6 +48,7 @@ impl TpDraftSync {
     pub fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
+            aborted: AtomicBool::new(false),
             slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             post_seq: AtomicU64::new(0),
             post_slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
@@ -66,16 +68,22 @@ impl TpDraftSync {
     }
 
     #[inline]
-    pub fn wait_post(&self, round1: u64) -> (usize, usize, bool) {
-        while self.post_seq.load(Ordering::Acquire) < round1 {
+    pub fn wait_post(&self, round1: u64) -> Option<(usize, usize, bool)> {
+        loop {
+            if self.post_seq.load(Ordering::Acquire) >= round1 {
+                break;
+            }
+            if self.aborted.load(Ordering::Acquire) {
+                return None;
+            }
             std::hint::spin_loop();
         }
         let s = &self.post_slots[(round1 as usize) & 3];
-        (
+        Some((
             s[0].load(Ordering::Relaxed) as usize,
             s[1].load(Ordering::Relaxed) as usize,
             s[2].load(Ordering::Relaxed) != 0,
-        )
+        ))
     }
 
     #[inline]
@@ -90,8 +98,14 @@ impl TpDraftSync {
     }
 
     #[inline]
-    pub fn wait_batch(&self, round1: u64, out: &mut [u32; 16]) -> (usize, usize) {
-        while self.seq.load(Ordering::Acquire) < round1 {
+    pub fn wait_batch(&self, round1: u64, out: &mut [u32; 16]) -> Option<(usize, usize)> {
+        loop {
+            if self.seq.load(Ordering::Acquire) >= round1 {
+                break;
+            }
+            if self.aborted.load(Ordering::Acquire) {
+                return None;
+            }
             std::hint::spin_loop();
         }
         let s = &self.slots[(round1 as usize) & 3];
@@ -104,7 +118,12 @@ impl TpDraftSync {
             }
             out[i] = v;
         }
-        (vm, nd)
+        Some((vm, nd))
+    }
+
+    #[inline]
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
     }
 
     pub fn mismatches(&self) -> u64 {
@@ -3002,6 +3021,7 @@ impl Qwen4Cuda {
             None,
             pp,
             free_before,
+            total_vram,
         )
     }
 
@@ -3033,6 +3053,8 @@ impl Qwen4Cuda {
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
         let max_ch = if total0.min(total1) >= 20 * (1usize << 30) { 2048 } else { 1024 };
+        // Prefix-cache geometry must match on both TP ranks, so size it from the smaller card.
+        let cluster_total_vram = total0.min(total1);
         let eff_chunk = chunk.clamp(16, max_ch);
         let max_rows = eff_chunk.max(batch_m.max(1));
         let syncs_per_step = (2 + 2 * full_cfg.n_layer() as usize + 8) as i32;
@@ -3112,6 +3134,7 @@ impl Qwen4Cuda {
             Some(comm.endpoints[0].clone()),
             pp.clone(),
             free0_before,
+            cluster_total_vram,
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -3129,6 +3152,7 @@ impl Qwen4Cuda {
             Some(comm.endpoints[1].clone()),
             pp,
             free1_before,
+            cluster_total_vram,
         )?;
         Ok((r0, r1, comm))
     }
@@ -3428,6 +3452,7 @@ impl Qwen4Cuda {
                                     tp_ep,
                                     pp_spec,
                                     free_b,
+                                    min_total_vram,
                                 )
                             }),
                         ));
@@ -3530,6 +3555,7 @@ impl Qwen4Cuda {
                         tp_ep,
                         pp_spec,
                         free_b,
+                        min_total_vram,
                     )?;
                     stage_ranks.push(eng);
                 }
@@ -3590,6 +3616,7 @@ impl Qwen4Cuda {
         tp_ep: Option<TpRankEndpoints>,
         pp: PpStageSpec,
         free_before: usize,
+        cluster_total_vram: usize,
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
             let _ = head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
@@ -3598,7 +3625,7 @@ impl Qwen4Cuda {
             let _ = mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?;
         }
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
-        let (free_now, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
         // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload.
         // For multi-stage PP (`pp_stages > 1`), EVERY stage MUST use the identical `chunk` chosen
         // globally in `open_pp_tp` (never clamp per-stage based on local `free_now` or stages desync!).
@@ -3637,7 +3664,7 @@ impl Qwen4Cuda {
         let kv_q8 = match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
             Some("1") | Some("true") => true,
             Some("0") | Some("false") => false,
-            _ => default_qwen4_kv_q8(total_vram, ctx_aligned),
+            _ => default_qwen4_kv_q8(cluster_total_vram, ctx_aligned),
         };
 
         // Allocate GDN & QSA KV caches ONLY for this stage's local layers (cuts KV by `PP` factor!).
@@ -3683,22 +3710,40 @@ impl Qwen4Cuda {
         d_idx_raw.zero()?;
         d_idx_pool.zero()?;
 
-        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let n_vram_slots = crate::runtime::default_prefix_slots(total_vram, ctx_aligned);
         let idx_tail_bytes = (n_qsa_total.max(1) * 4 * idx_hd * 2).max(16);
         let hc_bytes = hc_dim * 4;
-        let anchor_host_bytes = align256(gdn_state_bytes)
-            + align256(gdn_conv_bytes)
-            + align256(ple_conv_bytes)
+        // Prefix-cache geometry is shared by every TP rank and PP stage: `CacheConfig` drives
+        // `plan_restore`/`plan_save`, so a stage-local `CacheConfig` would let stages restore
+        // different prefix lengths. Derive it from the full model layer counts, not this stage's slice.
+        let geom_has_mtp = full_cfg.nextn_layers > 0;
+        let geom_tp_sharded =
+            tp_ep.is_some() && std::env::var("LUNATIC_TP2_MTP").ok().as_deref() != Some("0");
+        let geom_mtp_nkv = if geom_tp_sharded { nkv_local } else { nkv_full };
+        let geom_mtp_kv_tok_bytes = if geom_has_mtp { 2 * geom_mtp_nkv * kv_head_u32 * 4 } else { 0 };
+        let geom_n_gdn = full_cfg.n_gdn_layers() as usize;
+        let geom_n_qsa_trunk = full_cfg.n_qsa_layers() as usize;
+        let geom_n_qsa_total = geom_n_qsa_trunk + usize::from(geom_has_mtp);
+        let geom_gdn_state_bytes = (geom_n_gdn * nv * ds * ds * if gdn_fp16 { 2 } else { 4 }).max(16);
+        let geom_gdn_conv_bytes = (geom_n_gdn * conv_dim * (full_cfg.conv_kernel as usize - 1) * 4).max(16);
+        let geom_ple_conv_bytes = if full_cfg.ple_layer.is_some() {
+            (hc_dim * ple_hist * 4).max(16)
+        } else {
+            16
+        };
+        let geom_idx_tail_bytes = (geom_n_qsa_total.max(1) * 4 * idx_hd * 2).max(16);
+        let anchor_host_bytes = align256(geom_gdn_state_bytes)
+            + align256(geom_gdn_conv_bytes)
+            + align256(geom_ple_conv_bytes)
             + align256(hc_bytes)
-            + align256(idx_tail_bytes);
+            + align256(geom_idx_tail_bytes);
         let page_bytes = {
             let idx_hd_bytes = idx_hd * 2;
-            let trunk_b = align256(n_qsa_trunk * Q4_HOST_KV_PAGE_TOKS * kv_tok_bytes);
-            let mtp_b = align256(if has_mtp { Q4_HOST_KV_PAGE_TOKS * mtp_kv_tok_bytes } else { 0 });
-            let pool_b = align256(n_qsa_total * (Q4_HOST_KV_PAGE_TOKS / 4) * idx_hd_bytes);
+            let trunk_b = align256(geom_n_qsa_trunk * Q4_HOST_KV_PAGE_TOKS * kv_tok_bytes);
+            let mtp_b = align256(if geom_has_mtp { Q4_HOST_KV_PAGE_TOKS * geom_mtp_kv_tok_bytes } else { 0 });
+            let pool_b = align256(geom_n_qsa_total * (Q4_HOST_KV_PAGE_TOKS / 4) * idx_hd_bytes);
             (trunk_b + mtp_b + pool_b).max(256)
         };
+        let n_vram_slots = crate::runtime::default_prefix_slots(cluster_total_vram, ctx_aligned);
         let tp_div = if tp_ep.is_some() { 2 } else { 1 } * pp.pp_stages.max(1);
         let host_budget = crate::runtime::host_prefix_cache_budget_bytes(tp_div);
         let n_host_slots = if let Ok(v) = std::env::var("LUNATIC_HOST_PREFIX_SLOTS") {
@@ -3712,7 +3757,9 @@ impl Qwen4Cuda {
         let max_kv_pages = if page_bytes > 0 { kv_budget / page_bytes } else { 0 };
         let (n_conv_banks, has_base_bank, host_bank_max_tokens) = if max_kv_pages >= 4 {
             let n_cb = if max_kv_pages >= 48 { 3 } else { 2 };
-            let per_bank_pages = (max_kv_pages / n_cb).max(4);
+            // `n_total_banks == n_cb + 1` (the dedicated base bank is always present here), and each
+            // bank may grow to `per_bank_pages`, so the whole allowance must fit in `max_kv_pages`.
+            let per_bank_pages = (max_kv_pages / (n_cb + 1)).max(1);
             (n_cb, true, (per_bank_pages * Q4_HOST_KV_PAGE_TOKS).min(ctx_aligned))
         } else {
             (0, false, 0)
@@ -4324,7 +4371,13 @@ impl Qwen4Cuda {
         self.suffix.push_tokens(&prompt[..l]);
         self.prefix_index.commit_restore(&plan, prompt);
         // Mode-decoupling invariant: `mtp_kv_len` mirrors exact surviving aux KV length, never wiped!
-        self.mtp_kv_len = self.prefix_index.live_aux_kv_tokens().len();
+        // A trunk-only restore leaves `d_mtp_h_in` holding a foreign request's hidden state, so
+        // the aux KV must not be considered synced at the restore boundary.
+        self.mtp_kv_len = if plan.restore_aux {
+            self.prefix_index.live_aux_kv_tokens().len()
+        } else {
+            0
+        };
         self.ple_io_secs = 0.0;
         self.last_prefix_hit = l;
         Ok(l)
@@ -7290,7 +7343,9 @@ impl Qwen4Cuda {
                 if is_rank0 {
                     sync.publish_batch(round_seq, verify_m, n_verify_drafts, &block[..verify_m]);
                 } else {
-                    let (vm, nd) = sync.wait_batch(round_seq, &mut block);
+                    let Some((vm, nd)) = sync.wait_batch(round_seq, &mut block) else {
+                        return Ok(stats);
+                    };
                     verify_m = vm;
                     n_verify_drafts = nd;
                 }
@@ -7386,7 +7441,10 @@ impl Qwen4Cuda {
                             (0usize, 0usize, false)
                         }
                     } else {
-                        sync.wait_post(round_seq)
+                        let Some(post) = sync.wait_post(round_seq) else {
+                            return Ok(stats);
+                        };
+                        post
                     }
                 } else if can_post {
                     let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
@@ -8234,7 +8292,9 @@ impl Qwen4Cuda {
                 if is_rank0 {
                     sync.publish_batch(round_seq, verify_m, n_verify_drafts, &block[..verify_m]);
                 } else {
-                    let (vm, nd) = sync.wait_batch(round_seq, &mut block);
+                    let Some((vm, nd)) = sync.wait_batch(round_seq, &mut block) else {
+                        return Ok(stats);
+                    };
                     verify_m = vm;
                     n_verify_drafts = nd;
                 }
@@ -8338,7 +8398,10 @@ impl Qwen4Cuda {
                             (0usize, 0usize, false)
                         }
                     } else {
-                        sync.wait_post(round_seq)
+                        let Some(post) = sync.wait_post(round_seq) else {
+                            return Ok(stats);
+                        };
+                        post
                     }
                 } else if can_post {
                     let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
@@ -8439,6 +8502,8 @@ impl Qwen4Cuda {
         }
         self.suffix.push_tokens(toks);
         self.record_kv_written(pos, toks, false);
+        self.record_kv_written(pos, toks, true);
+        self.mtp_kv_len = pos + n_kept;
         Ok(())
     }
 

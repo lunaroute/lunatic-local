@@ -1001,12 +1001,13 @@ impl DFlashGpu {
 
             let ap = AttnPush {
                 op: 4,
-                pos: (pos0 & 0xFFFF) | (nt << 16),
+                pos: pos0,
                 ctx: l.swa_ctx,
                 n_heads: nh,
                 n_kv: nkv,
                 hd,
                 scale,
+                meta: nt,
             };
             add(l.p_attend, bytemuck::bytes_of(&ap).to_vec(), nt * nh, 1, true);
             add_mm(&mut add, &l.mm_out, true);

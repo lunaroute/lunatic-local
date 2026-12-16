@@ -56,16 +56,34 @@ impl VisionConfig {
         let n_layer = g.meta.get_u32("clip.vision.block_count").context("missing block_count")? as usize;
         let n_embd = g.meta.get_u32("clip.vision.embedding_length").context("missing embedding_length")? as usize;
         let n_head = g.meta.get_u32("clip.vision.attention.head_count").context("missing head_count")? as usize;
+        if n_head == 0 {
+            bail!("clip.vision.attention.head_count is 0");
+        }
         let d_head = n_embd / n_head;
         let n_ff = g.meta.get_u32("clip.vision.feed_forward_length").context("missing feed_forward_length")? as usize;
         let n_ff_pad = n_ff.next_multiple_of(32);
         let proj_dim = g.meta.get_u32("clip.vision.projection_dim").context("missing projection_dim")? as usize;
         let patch_size = g.meta.get_u32("clip.vision.patch_size").context("missing patch_size")? as usize;
+        if patch_size == 0 {
+            bail!("clip.vision.patch_size is 0");
+        }
         let image_size = g.meta.get_u32("clip.vision.image_size").unwrap_or(768) as usize;
         let n_merge = g.meta.get_u32("clip.vision.spatial_merge_size").unwrap_or(2) as usize;
+        if n_merge == 0 {
+            bail!("clip.vision.spatial_merge_size is 0");
+        }
         let eps = g.meta.get_f32("clip.vision.attention.layer_norm_epsilon").unwrap_or(1e-6);
         let mean_v = g.meta.get_f32_array("clip.vision.image_mean").unwrap_or_else(|| vec![0.5, 0.5, 0.5]);
         let std_v = g.meta.get_f32_array("clip.vision.image_std").unwrap_or_else(|| vec![0.5, 0.5, 0.5]);
+        if mean_v.len() < 3 {
+            bail!("clip.vision.image_mean needs 3 f32 channels, got {}", mean_v.len());
+        }
+        if std_v.len() < 3 {
+            bail!("clip.vision.image_std needs 3 f32 channels, got {}", std_v.len());
+        }
+        if std_v[..3].iter().any(|&s| s == 0.0) {
+            bail!("clip.vision.image_std has a zero channel: {std_v:?}");
+        }
         let image_mean = [mean_v[0], mean_v[1], mean_v[2]];
         let image_std = [std_v[0], std_v[1], std_v[2]];
         let use_erf = arch == VisionArch::Inkling2v;
@@ -264,8 +282,17 @@ impl VisionEncoder {
             None
         };
         let pos_embd = read_f32_tensor(&g, "v.position_embd.weight")?;
+        if e == 0 {
+            bail!("clip.vision.embedding_length is 0");
+        }
+        if pos_embd.len() % e != 0 {
+            bail!("v.position_embd.weight length {} is not a multiple of n_embd {e}", pos_embd.len());
+        }
         let pos_tokens = pos_embd.len() / e;
         let pos_side = (pos_tokens as f64).sqrt().round() as usize;
+        if pos_tokens == 0 || pos_side == 0 {
+            bail!("v.position_embd.weight has no position tokens: len {} < n_embd {e}", pos_embd.len());
+        }
         if pos_side * pos_side != pos_tokens {
             bail!("non-square v.position_embd.weight: {pos_tokens} tokens");
         }
@@ -674,10 +701,24 @@ impl VisionEncoder {
             VisionArch::Inkling2v => {
                 // Exact Inkling2v: downscale only if aligned area > max_pixels; pad right/bottom with -1.0 before norm!
                 let align_up = |v: usize| v.div_ceil(factor) * factor;
-                let (rw, rh, rgb) = if align_up(orig_w) * align_up(orig_h) > self.cfg.max_pixels {
-                    let scale = (self.cfg.max_pixels as f64 / (orig_w as f64 * orig_h as f64)).sqrt();
-                    let nw = ((orig_w as f64 * scale).floor() as usize).max(factor);
-                    let nh = ((orig_h as f64 * scale).floor() as usize).max(factor);
+                // The aligned grid must satisfy both `max_pixels` and `max_pos` (which also counts the
+                // CLS row when `v.class_embd` is present); both bounds are a cell count times
+                // `factor^2`, so one cell budget covers them.
+                let cls_rows = usize::from(self.cls_embd.is_some());
+                let max_patches = (self.cfg.max_pixels / (self.cfg.patch_size * self.cfg.patch_size)).min(self.max_pos - cls_rows);
+                let max_cells = max_patches / (self.cfg.n_merge * self.cfg.n_merge);
+                let (rw, rh, rgb) = if (align_up(orig_w) / factor) * (align_up(orig_h) / factor) > max_cells {
+                    // Ceiling both dims to `factor` can push the aligned grid past the budget even
+                    // though the raw scaled area fits, so step the scale down until it fits.
+                    let mut scale = (self.cfg.max_pixels as f64 / (orig_w as f64 * orig_h as f64)).sqrt();
+                    let (nw, nh) = loop {
+                        let nw = ((orig_w as f64 * scale).floor() as usize).max(factor);
+                        let nh = ((orig_h as f64 * scale).floor() as usize).max(factor);
+                        if nw.div_ceil(factor) * nh.div_ceil(factor) <= max_cells.max(1) {
+                            break (nw, nh);
+                        }
+                        scale *= 0.99;
+                    };
                     let r = img.resize_exact(nw as u32, nh as u32, FilterType::CatmullRom).to_rgb8();
                     (nw, nh, r)
                 } else {
@@ -708,6 +749,12 @@ impl VisionEncoder {
     fn interp_pos_embd(&self, nx_p: usize, ny_p: usize, align_corners: bool) -> Vec<f32> {
         let e = self.cfg.n_embd;
         let side = self.pos_side;
+        // `open` rejects a zero-side position table, so a constructed encoder never gets here with
+        // side == 0; returning zeros keeps the `side - 1` arithmetic and the `pos_embd` slices
+        // below from panicking if that invariant is ever broken.
+        if side == 0 {
+            return vec![0.0f32; nx_p * ny_p * e];
+        }
         if nx_p == side && ny_p == side {
             return self.pos_embd.clone();
         }

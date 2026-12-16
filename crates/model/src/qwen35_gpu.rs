@@ -1558,6 +1558,12 @@ impl Qwen35Gpu {
         }
         let slot_idx = if let Some(idx) = self.prefix_slots.iter().position(|s| s.tokens == self.tok_hist) {
             idx
+        } else if let Some(idx) = self.prefix_slots.iter().position(|s| {
+            // Evict a slot whose snapshot is no longer reproducible, before rotating onto a live anchor.
+            let l = s.tokens.len();
+            l > 0 && !(self.gpu_kv_tokens.len() >= l && self.gpu_kv_tokens[..l] == s.tokens[..])
+        }) {
+            idx
         } else if let Some(idx) = self.prefix_slots.iter().position(|s| s.tokens.is_empty()) {
             idx
         } else {

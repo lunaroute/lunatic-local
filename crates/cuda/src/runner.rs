@@ -318,6 +318,7 @@ impl MultiSlotPool {
         max_rows: usize,
         n_slots: usize,
         kv_fp8: bool,
+        cluster_free_bytes: Option<usize>,
     ) -> Result<Self> {
         let t = &cfg.text;
         let h = t.hidden_size;
@@ -365,7 +366,11 @@ impl MultiSlotPool {
         let fixed_per_slot = conv_bytes + num_local * per_local_kv;
         let total_slots = n_slots + 1;
 
-        let slot_ctx_cap = if let Ok((free_bytes, _total_bytes)) = ctx.mem_info() {
+        let free_for_cap = match cluster_free_bytes {
+            Some(f) => Some(f),
+            None => ctx.mem_info().ok().map(|(free_bytes, _)| free_bytes),
+        };
+        let slot_ctx_cap = if let Some(free_bytes) = free_for_cap {
             let reserve = (1152usize) << 20; // leave 1.125 GiB headroom for CUDA Graphs & driver
             let avail = free_bytes.saturating_sub(reserve);
             let avail_per_slot = avail / total_slots.max(1);
@@ -1254,6 +1259,7 @@ impl InklingCuda {
             has_mtp,
             None,
             true,
+            false,
         )
     }
 
@@ -1362,6 +1368,7 @@ impl InklingCuda {
             has_mtp,
             None,
             true,
+            false,
         )
     }
 
@@ -1464,8 +1471,23 @@ impl InklingCuda {
         let mtp1 = load_rank_mtp(&ctx1, &s1, &k1, &mut w1)?;
         let has_mtp = mtp0.is_some() && mtp1.is_some();
 
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false)?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false)?;
+        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, true)?;
+        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, true)?;
+
+        if n_slots > 1 {
+            // The multi-slot arena cap must match across TP ranks, so size both from the
+            // cluster-min free VRAM measured after both ranks' scratch/slot allocations.
+            let free0 = r0.ctx.mem_info().ok().map(|(f, _)| f);
+            let free1 = r1.ctx.mem_info().ok().map(|(f, _)| f);
+            let cluster_free = match (free0, free1) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let m0 = MultiSlotPool::allocate(&r0.ctx, &r0.cfg, ctx_len, r0.scratch.max_rows, n_slots, r0.opts.kv_fp8, cluster_free)?;
+            let m1 = MultiSlotPool::allocate(&r1.ctx, &r1.cfg, ctx_len, r1.scratch.max_rows, n_slots, r1.opts.kv_fp8, cluster_free)?;
+            r0.mslot = Some(m0);
+            r1.mslot = Some(m1);
+        }
 
         if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             std::thread::scope(|scope| -> Result<()> {
@@ -1549,8 +1571,23 @@ impl InklingCuda {
         };
         let has_mtp = mtp0.is_some() && mtp1.is_some();
 
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false)?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false)?;
+        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, true)?;
+        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, true)?;
+
+        if n_slots > 1 {
+            // The multi-slot arena cap must match across TP ranks, so size both from the
+            // cluster-min free VRAM measured after both ranks' scratch/slot allocations.
+            let free0 = r0.ctx.mem_info().ok().map(|(f, _)| f);
+            let free1 = r1.ctx.mem_info().ok().map(|(f, _)| f);
+            let cluster_free = match (free0, free1) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let m0 = MultiSlotPool::allocate(&r0.ctx, &r0.cfg, ctx_len, r0.scratch.max_rows, n_slots, r0.opts.kv_fp8, cluster_free)?;
+            let m1 = MultiSlotPool::allocate(&r1.ctx, &r1.cfg, ctx_len, r1.scratch.max_rows, n_slots, r1.opts.kv_fp8, cluster_free)?;
+            r0.mslot = Some(m0);
+            r1.mslot = Some(m1);
+        }
 
         if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             std::thread::scope(|scope| -> Result<()> {
@@ -1584,6 +1621,7 @@ impl InklingCuda {
         has_mtp: bool,
         tp_ep: Option<crate::tp::TpRankEndpoints>,
         run_warmup: bool,
+        defer_mslot: bool,
     ) -> Result<Self> {
         let multi_slot = n_slots > 1;
         let scratch = Scratch::allocate(&ctx, &cfg, max_rows, has_mtp, multi_slot)?;
@@ -1605,8 +1643,8 @@ impl InklingCuda {
             }
             slot.d_sconv_ptrs.write(0, bytemuck::cast_slice(&sconv_pairs))?;
         }
-        let mslot = if multi_slot {
-            Some(MultiSlotPool::allocate(&ctx, &cfg, ctx_len, scratch.max_rows, n_slots, opts.kv_fp8)?)
+        let mslot = if multi_slot && !defer_mslot {
+            Some(MultiSlotPool::allocate(&ctx, &cfg, ctx_len, scratch.max_rows, n_slots, opts.kv_fp8, None)?)
         } else {
             None
         };
@@ -2892,7 +2930,7 @@ impl InklingCuda {
             .prefix_cache
             .hints
             .pre_gen_end
-            .filter(|&p| p >= prefix_cache::MIN_ANCHOR_LEN && p > cursor && p <= ids.len())
+            .filter(|&p| p >= prefix_cache::MIN_ANCHOR_LEN && p >= cursor && p <= ids.len())
             .unwrap_or(ids.len());
         let mut anchor_targets: Vec<(usize, prefix_cache::AnchorKind)> =
             if save_anchors && self.prefix_cache.enabled && was_at_zero && prompt_end_pos >= prefix_cache::MIN_ANCHOR_LEN {

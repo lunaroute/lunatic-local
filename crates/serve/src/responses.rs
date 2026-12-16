@@ -223,6 +223,12 @@ fn parts_text(raw: Option<&Value>, want: &str) -> String {
 /// Empty pieces are omitted: a reasoning-only (truncated) turn carries no
 /// message item, and a tool-call turn carries no empty message item.
 pub fn build_output_items(reasoning: Option<&str>, content: Option<&str>, tool_calls: &[(usize, String, Value)]) -> Vec<Value> {
+    // Unique per response (matching the streaming emitter's `call_<hex>_<idx>` shape) so a
+    // deterministic `call_0` cannot collide across turns in the client's echoed history.
+    let call_nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let mut out = Vec::new();
     if let Some(rc) = reasoning {
         if !rc.is_empty() {
@@ -249,7 +255,7 @@ pub fn build_output_items(reasoning: Option<&str>, content: Option<&str>, tool_c
         out.push(json!({
             "type": "function_call",
             "id": "fc_x",
-            "call_id": format!("call_{idx}"),
+            "call_id": format!("call_{call_nonce:x}_{idx}"),
             "name": name,
             "arguments": args.to_string(),
             "status": "completed",

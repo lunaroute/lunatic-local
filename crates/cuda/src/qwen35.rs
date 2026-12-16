@@ -798,7 +798,7 @@ impl Qwen35Cuda {
     ) -> Result<Self> {
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
-        let (free_before, _) = ctx.mem_info().unwrap_or((0, 0));
+        let (free_before, total_vram) = ctx.mem_info().unwrap_or((0, 0));
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
         let full_cfg = Qwen35CudaConfig::from_gguf(g)?;
@@ -816,6 +816,8 @@ impl Qwen35Cuda {
             chunk,
             None,
             free_before,
+            total_vram,
+            None,
         )
     }
 
@@ -854,6 +856,12 @@ impl Qwen35Cuda {
 
         let w0 = Qwen35Weights::load(&ctx0, g, sc, &full_cfg, &local_cfg, None, load_mtp, 0, 2)?;
         let w1 = Qwen35Weights::load(&ctx1, g, sc, &full_cfg, &local_cfg, Some(&w0.embed_w), load_mtp, 1, 2)?;
+        // Measure both ranks after weights so the cluster-min free VRAM that drives prefix-slot
+        // count (and the cluster-min total that drives KV format) is identical on both ranks.
+        let (free0_after, total0) = ctx0.mem_info().unwrap_or((0, 0));
+        let (free1_after, total1) = ctx1.mem_info().unwrap_or((0, 0));
+        let cluster_total_vram = total0.min(total1);
+        let cluster_free_after = free0_after.min(free1_after);
 
         let r0 = Self::finish_open(
             devices[0],
@@ -868,6 +876,8 @@ impl Qwen35Cuda {
             eff_chunk,
             Some(comm.endpoints[0].clone()),
             free0_before,
+            cluster_total_vram,
+            Some(cluster_free_after),
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -882,6 +892,8 @@ impl Qwen35Cuda {
             eff_chunk,
             Some(comm.endpoints[1].clone()),
             free1_before,
+            cluster_total_vram,
+            Some(cluster_free_after),
         )?;
         Ok((r0, r1, comm))
     }
@@ -900,11 +912,17 @@ impl Qwen35Cuda {
         chunk: usize,
         tp_ep: Option<TpRankEndpoints>,
         free_before: usize,
+        cluster_total_vram: usize,
+        cluster_free_after: Option<usize>,
     ) -> Result<Self> {
         let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let eff_chunk = chunk.min(ctx_aligned).clamp(16, 1024);
-        let (free_after_weights, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let (free_after_local, _) = ctx.mem_info().unwrap_or((0, 0));
+        // TP ranks must agree on the KV format and prefix-slot count, so base both on the cluster
+        // minimum rather than this rank's own free VRAM.
+        let total_vram = cluster_total_vram;
+        let free_after_weights = cluster_free_after.unwrap_or(free_after_local);
         let tp_size = if tp_ep.is_some() { 2 } else { 1 };
         let kv_q8 = match std::env::var("Q35_KV_Q8").ok().as_deref() {
             Some("1") | Some("true") => true,
@@ -1047,6 +1065,19 @@ impl Qwen35Cuda {
         Ok(())
     }
 
+    /// Empty the live working state for a cold start while keeping every `prefix_slots` anchor tag
+    /// and the `gpu_kv_tokens` shadow of `d_kv_cache` intact, so a miss can still attribute `KvEvicted`.
+    fn clear_live_state(&mut self) -> Result<()> {
+        self.ctx.bind()?;
+        self.d_conv_state.zero()?;
+        self.d_gdn_state.zero()?;
+        self.live_slot = 0;
+        self.tok_hist.clear();
+        self.mtp_kv_len = 0;
+        self.last_prefix_hit = 0;
+        Ok(())
+    }
+
     fn record_kv_written(&mut self, pos0: usize, toks: &[u32]) {
         if self.gpu_kv_tokens.len() > pos0 {
             self.gpu_kv_tokens.truncate(pos0);
@@ -1089,11 +1120,21 @@ impl Qwen35Cuda {
         if self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
             return Ok(());
         }
+        // A slot whose tokens are no longer a valid prefix of `gpu_kv_tokens` is already dead
+        // (`restore_prefix_or_reset` refuses it), so evict it before rotating over a live anchor.
+        let dead_kv_slot = {
+            let kv = self.gpu_kv_tokens.as_slice();
+            self.prefix_slots.iter().position(|s| {
+                let l = s.tokens.len();
+                l == 0 || l > kv.len() || kv[..l] != s.tokens[..l]
+            })
+        };
         let slot_idx = self
             .prefix_slots
             .iter()
             .position(|s| s.tokens.len() == len && s.tokens == self.tok_hist)
             .or_else(|| self.prefix_slots.iter().position(|s| s.tokens.is_empty()))
+            .or(dead_kv_slot)
             .unwrap_or_else(|| {
                 let s = self.next_prefix_evict % self.prefix_slots.len();
                 self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
@@ -1115,7 +1156,9 @@ impl Qwen35Cuda {
             ps.tokens.clear();
             ps.tokens.extend_from_slice(&self.tok_hist);
         }
-        ps.mtp_primed = prev_mtp || self.mtp_kv_len >= len;
+        // `prefill`'s MTP priming loop runs `for j in 0..m-1`, and `run_mtp_step` sets
+        // `mtp_kv_len = pos + 1`, so a fully primed prompt of length `len` leaves `mtp_kv_len == len - 1`.
+        ps.mtp_primed = prev_mtp || self.mtp_kv_len + 1 >= len;
         Ok(())
     }
 
@@ -1153,7 +1196,7 @@ impl Qwen35Cuda {
             false,
         );
         let Some((si, l)) = best else {
-            self.reset()?;
+            self.clear_live_state()?;
             return Ok(0);
         };
         self.ctx.bind()?;
@@ -1165,8 +1208,9 @@ impl Qwen35Cuda {
         self.tok_hist.extend_from_slice(&prompt[..l]);
         self.gpu_kv_tokens.truncate(l);
         // Preserve valid MTP KV prefix on restore instead of clearing!
+        // A primed slot guarantees `l - 1` MTP KV entries (the pair convention of the priming loop).
         self.mtp_kv_len = if self.prefix_slots[si].mtp_primed {
-            l
+            l.saturating_sub(1)
         } else {
             self.mtp_kv_len.min(l)
         };

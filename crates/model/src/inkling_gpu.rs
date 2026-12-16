@@ -1665,6 +1665,24 @@ impl InklingGpu {
         (self.cfg.n_head_kv * self.cfg.head_dim / 2) as u64
     }
 
+    /// Structural anchor targets strictly inside `(restored, prompt_len)` from the current
+    /// request's `PromptHints`: `base_end` (PinnedBase, survives compaction) and `pre_gen_end`
+    /// (PromptEnd, the last position that re-renders identically on the next chat turn).
+    /// Empty when the cache is disabled or multi-slot (snapshots would never be restored).
+    fn anchor_targets(&self, prompt_len: usize, restored: usize) -> (Option<usize>, Option<usize>) {
+        if !prefix_cache_enabled() || self.n_seq_slots != 1 {
+            return (None, None);
+        }
+        let hints = self.prompt_hints.borrow();
+        let fit = |p: Option<usize>| {
+            p.filter(|&p| p >= prefix_cache::MIN_ANCHOR_LEN && p > restored && p < prompt_len)
+        };
+        let base = fit(hints.base_end);
+        // A coincident target is saved once as PinnedBase (higher eviction priority).
+        let gen = fit(hints.pre_gen_end).filter(|&g| Some(g) != base);
+        (base, gen)
+    }
+
     /// Snapshot the prefill-written state (conv, SWA ring, full-attn rows `[0, p)`, draft).
     fn snapshot_prefix(&self, gpu: &Gpu, draft: Option<&DsparkGpu>, tokens: &[u32]) -> Result<InklingPrefixEntry> {
         self.snapshot_prefix_with_kind(gpu, draft, tokens, prefix_cache::AnchorKind::PromptEnd)
@@ -1820,22 +1838,24 @@ impl InklingGpu {
         let suffix = &prefix[restored..];
         let pos0 = restored as u32;
         let p_len = prefix.len();
+        // `prime_prefix`'s shared prefix is re-rendered verbatim ahead of every question
+        // suffix, so its tip (`boundary == p_len`) is the anchor to save — unlike a chat
+        // prompt, whose tail carries non-echoed generation scaffolding.
+        let save = p_len >= prefix_cache::MIN_ANCHOR_LEN && prefix_cache_enabled() && self.n_seq_slots == 1;
         let mut pending_snap: Option<InklingPrefixEntry> = None;
         if let Some(d) = ds.as_deref_mut() {
             let mut inj = 0.0f64;
             self.prefill_with_hook(gpu, suffix, pos0, true, Some(|taps: &Buf, cpos: u32, n: usize| {
                 inj += d.inject_from_taps(gpu, taps, cpos, n)?;
-                let boundary = cpos as usize + n;
-                if boundary < p_len {
-                    pending_snap = Some(self.snapshot_prefix(gpu, Some(&*d), &prefix[..boundary])?);
+                if save && cpos as usize + n == p_len {
+                    pending_snap = Some(self.snapshot_prefix(gpu, Some(&*d), &prefix[..p_len])?);
                 }
                 Ok(())
             }))?;
         } else {
             self.prefill_with_hook(gpu, suffix, pos0, true, Some(|_taps: &Buf, cpos: u32, n: usize| {
-                let boundary = cpos as usize + n;
-                if boundary < p_len {
-                    pending_snap = Some(self.snapshot_prefix(gpu, None, &prefix[..boundary])?);
+                if save && cpos as usize + n == p_len {
+                    pending_snap = Some(self.snapshot_prefix(gpu, None, &prefix[..p_len])?);
                 }
                 Ok(())
             }))?;
@@ -2659,6 +2679,24 @@ impl InklingGpu {
         tokens: &[u32],
         pos0: u32,
         need_logits: bool,
+        on_chunk_taps: Option<F>,
+    ) -> Result<(Option<u32>, f64)>
+    where
+        F: FnMut(&Buf, u32, usize) -> Result<()>,
+    {
+        self.prefill_with_hook_splits(gpu, tokens, pos0, need_logits, &[], on_chunk_taps)
+    }
+
+    /// [`Self::prefill_with_hook`], plus ascending absolute-position `splits` that each force a
+    /// chunk to end exactly there. The hook then observes `cpos + t == split`, so a snapshot's
+    /// KV/conv state matches `tokens[..split]` at anchor positions off the `t_cap` grid.
+    fn prefill_with_hook_splits<F>(
+        &self,
+        gpu: &Gpu,
+        tokens: &[u32],
+        pos0: u32,
+        need_logits: bool,
+        splits: &[usize],
         mut on_chunk_taps: Option<F>,
     ) -> Result<(Option<u32>, f64)>
     where
@@ -2675,7 +2713,11 @@ impl InklingGpu {
         let mut frame = Vec::new();
 
         while offset < tokens.len() {
-            let t = (tokens.len() - offset).min(p.t_cap);
+            let abs_start = pos0 as usize + offset;
+            let mut t = (tokens.len() - offset).min(p.t_cap);
+            if let Some(&sp) = splits.iter().find(|&&sp| sp > abs_start && sp < abs_start + t) {
+                t = sp - abs_start;
+            }
             let chunk = &tokens[offset..offset + t];
             let cpos = pos0 + offset as u32;
 
@@ -3313,35 +3355,39 @@ impl InklingGpu {
         let mut last_slot = 0usize;
         // A restored prefix forces the GEMM prefill path even for tiny suffixes:
         // GEMV-stepped KV is not bit-identical to a cold prefill's GEMM-written KV.
-        // The snapshot is taken at the last chunk boundary < prompt.len(): chunk boundaries
-        // are deterministic positions and always <= the multi-turn common prefix (the prompt
-        // tail is not token-boundary stable, so a full-position snapshot never matches).
+        // Snapshots land on exact anchor boundaries (`base_end` / `pre_gen_end` from
+        // PromptHints, trimmed chunk ends) plus the last interior chunk-grid boundary for long
+        // prompts; never on prompt.len(), whose tail is non-echoed generation scaffolding.
         let p_len = prompt.len();
-        let base_end_hint = self.prompt_hints.borrow().base_end;
-        let mut base_snap: Option<InklingPrefixEntry> = None;
-        let mut pending_snap: Option<InklingPrefixEntry> = None;
+        let (base_target, gen_target) = self.anchor_targets(p_len, prefix);
+        let mut splits: Vec<usize> = [base_target, gen_target].into_iter().flatten().collect();
+        splits.sort_unstable();
+        splits.dedup();
+        let mut snaps: Vec<InklingPrefixEntry> = Vec::new();
+        // At most one interior chunk-grid snapshot (the last boundary < p_len), overwritten in
+        // place: extra grid entries would evict the structural base_end / pre_gen_end anchors
+        // under the 6-entry LRU.
+        let mut grid_snap: Option<InklingPrefixEntry> = None;
         if suffix.len() >= 16 || prefix > 0 {
-            let (tok, _) = self.prefill_with_hook(
+            let (tok, _) = self.prefill_with_hook_splits(
                 gpu,
                 suffix,
                 prefix as u32,
                 true,
+                &splits,
                 Some(|_taps: &Buf, cpos: u32, t: usize| -> Result<()> {
                     let boundary = cpos as usize + t;
-                    if boundary < p_len {
-                        let is_base = base_end_hint.is_some_and(|b| {
-                            base_snap.is_none() && boundary >= b && (cpos as usize) < b
-                        });
-                        if is_base {
-                            base_snap = Some(self.snapshot_prefix_with_kind(
-                                gpu,
-                                None,
-                                &prompt[..boundary],
-                                prefix_cache::AnchorKind::PinnedBase,
-                            )?);
-                        } else {
-                            pending_snap = Some(self.snapshot_prefix(gpu, None, &prompt[..boundary])?);
-                        }
+                    if Some(boundary) == base_target {
+                        snaps.push(self.snapshot_prefix_with_kind(
+                            gpu,
+                            None,
+                            &prompt[..boundary],
+                            prefix_cache::AnchorKind::PinnedBase,
+                        )?);
+                    } else if Some(boundary) == gen_target {
+                        snaps.push(self.snapshot_prefix(gpu, None, &prompt[..boundary])?);
+                    } else if boundary < p_len {
+                        grid_snap = Some(self.snapshot_prefix(gpu, None, &prompt[..boundary])?);
                     }
                     Ok(())
                 }),
@@ -3365,12 +3411,13 @@ impl InklingGpu {
                 pos += 1;
             }
         }
-        // Insert the chunk-boundary snapshot (skipped on the GEMV step path, whose
-        // GEMV-written KV is not bit-identical to a cold prefill's GEMM-written KV).
-        if let Some(snap) = base_snap {
+        // Insert the anchor snapshots (skipped on the GEMV step path, whose GEMV-written KV
+        // is not bit-identical to a cold prefill's GEMM-written KV). Grid entry first so the
+        // structural targets carry the newer tick.
+        if let Some(snap) = grid_snap {
             self.prefix_cache.borrow_mut().insert(snap);
         }
-        if let Some(snap) = pending_snap {
+        for snap in snaps {
             self.prefix_cache.borrow_mut().insert(snap);
         }
         if let Some((sc, _)) = sample {
@@ -3439,35 +3486,37 @@ impl InklingGpu {
         let mut pos = prefix;
         let mut anchor = 0u32;
         let mut last_slot = 0usize;
-        // Snapshot at the last chunk boundary < prompt.len() (see generate_stream).
+        // Snapshot targets match generate_stream (see there).
         let p_len = prompt.len();
-        let base_end_hint = self.prompt_hints.borrow().base_end;
-        let mut base_snap: Option<InklingPrefixEntry> = None;
-        let mut pending_snap: Option<InklingPrefixEntry> = None;
+        let (base_target, gen_target) = self.anchor_targets(p_len, prefix);
+        let mut splits: Vec<usize> = [base_target, gen_target].into_iter().flatten().collect();
+        splits.sort_unstable();
+        splits.dedup();
+        let mut snaps: Vec<InklingPrefixEntry> = Vec::new();
+        // At most one interior chunk-grid snapshot (see generate_stream).
+        let mut grid_snap: Option<InklingPrefixEntry> = None;
         if suffix.len() >= 16 || prefix > 0 {
             let mut inj_secs = 0.0f64;
-            let (tok, pre_secs) = self.prefill_with_hook(
+            let (tok, pre_secs) = self.prefill_with_hook_splits(
                 gpu,
                 suffix,
                 prefix as u32,
                 true,
+                &splits,
                 Some(|taps_buf: &Buf, cpos: u32, n_tok: usize| -> Result<()> {
                     inj_secs += draft.inject_from_taps(gpu, taps_buf, cpos, n_tok)?;
                     let boundary = cpos as usize + n_tok;
-                    if boundary < p_len {
-                        let is_base = base_end_hint.is_some_and(|b| {
-                            base_snap.is_none() && boundary >= b && (cpos as usize) < b
-                        });
-                        if is_base {
-                            base_snap = Some(self.snapshot_prefix_with_kind(
-                                gpu,
-                                Some(&*draft),
-                                &prompt[..boundary],
-                                prefix_cache::AnchorKind::PinnedBase,
-                            )?);
-                        } else {
-                            pending_snap = Some(self.snapshot_prefix(gpu, Some(&*draft), &prompt[..boundary])?);
-                        }
+                    if Some(boundary) == base_target {
+                        snaps.push(self.snapshot_prefix_with_kind(
+                            gpu,
+                            Some(&*draft),
+                            &prompt[..boundary],
+                            prefix_cache::AnchorKind::PinnedBase,
+                        )?);
+                    } else if Some(boundary) == gen_target {
+                        snaps.push(self.snapshot_prefix(gpu, Some(&*draft), &prompt[..boundary])?);
+                    } else if boundary < p_len {
+                        grid_snap = Some(self.snapshot_prefix(gpu, Some(&*draft), &prompt[..boundary])?);
                     }
                     Ok(())
                 }),
@@ -3497,11 +3546,12 @@ impl InklingGpu {
                 pos += 1;
             }
         }
-        // Insert the chunk-boundary snapshot (skipped on the GEMV step path).
-        if let Some(snap) = base_snap {
+        // Insert the anchor snapshots (skipped on the GEMV step path); grid entry first so the
+        // structural targets carry the newer tick.
+        if let Some(snap) = grid_snap {
             self.prefix_cache.borrow_mut().insert(snap);
         }
-        if let Some(snap) = pending_snap {
+        for snap in snaps {
             self.prefix_cache.borrow_mut().insert(snap);
         }
         // Sampled path: re-draw the anchor from the target distribution (the prefill only
