@@ -70,7 +70,7 @@ impl Qwen35Config {
         let n_layer = block_count - nextn_layers;
 
         let head_dim = req("attention.key_length")?;
-        let value_len = req("attention.value_length")?;
+        let value_len = m.get_u32(&key("attention.value_length")).unwrap_or(head_dim);
         if head_dim != value_len {
             bail!("head_dim {head_dim} != value_len {value_len}");
         }

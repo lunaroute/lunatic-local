@@ -1,7 +1,7 @@
 //! Canonical `.qsc` sidecar CUDA tensor uploaders, boundary-safe `TP=2` row/col slicers,
 //! and `dp4a` / `IMMA.16816` (`284 TOPS` on RTX 3090) kernel launchers.
 
-use crate::params::{QscLinearArgs, QscMoeArgs, QscQuantXArgs, QscScreenArgs, QscSplitKReduceArgs};
+use crate::params::{FlintMoeArgs, QscLinearArgs, QscMoeArgs, QscQuantXArgs, QscScreenArgs, QscSplitKReduceArgs};
 use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use crate::weights::{upload_bytes, upload_f32s};
 use anyhow::{ensure, Context as _, Result};
@@ -1230,6 +1230,75 @@ impl QscLinear {
             softcap,
             unpadded_n,
             None,
+        )
+    }
+}
+
+pub(crate) struct QscMoeScratch {
+    pub router: DeviceBuffer,
+    ids: DeviceBuffer,
+    weights: DeviceBuffer,
+    offsets: DeviceBuffer,
+    dst2src: DeviceBuffer,
+    mid_q8: DeviceBuffer,
+    mid_ds: DeviceBuffer,
+    partials: DeviceBuffer,
+}
+
+impl QscMoeScratch {
+    pub fn allocate(
+        ctx: &Context,
+        max_rows: usize,
+        n_exp: usize,
+        top_k: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> Result<Self> {
+        let alloc = |n: usize| DeviceBuffer::alloc(ctx, crate::runner::align256(n.max(16)));
+        let pairs = max_rows * top_k;
+        let offsets = alloc((n_exp + 1 + top_k) * 4)?;
+        offsets.zero()?;
+        Ok(Self {
+            router: alloc(max_rows * n_exp * 4)?,
+            ids: alloc(pairs * 4)?,
+            weights: alloc(pairs * 4)?,
+            offsets,
+            dst2src: alloc(pairs * 4)?,
+            mid_q8: alloc(pairs * inter)?,
+            mid_ds: alloc(pairs * (inter / 16).max(1) * 8)?,
+            partials: alloc(pairs * hidden * 4)?,
+        })
+    }
+
+    pub fn launch_routed(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        experts: &QscMoeExperts,
+        ma: &mut FlintMoeArgs,
+        x: [u64; 3],
+    ) -> Result<()> {
+        ma.router_logits = self.router.ptr();
+        ma.out_ids = self.ids.ptr();
+        ma.out_weights = self.weights.ptr();
+        ma.expert_offsets = self.offsets.ptr();
+        ma.dst2src = self.dst2src.ptr();
+        ma.exp_partials = self.partials.ptr();
+        let m = ma.m as usize;
+        let cfg = pdl_cfg([1, 1, 1], [256, 1, 1], stream, m <= 4);
+        unsafe {
+            if m <= 8 {
+                kernels.launch("fl_router_topk", &cfg, ma)?;
+            } else {
+                let rows = LaunchConfig::new([(m as u32).div_ceil(8), 1, 1], [256, 1, 1], stream);
+                kernels.launch("fl_router_topk_stage1", &rows, ma)?;
+                kernels.launch("fl_router_topk_stage2", &cfg, ma)?;
+            }
+        }
+        experts.launch_prequant(
+            kernels, stream, x[0], x[1], x[2], ma.dst2src, ma.expert_offsets, ma.out_weights,
+            self.mid_q8.ptr(), self.mid_ds.ptr(), ma.exp_partials, m, ma.top_k as usize,
+            if m == 1 { 1 | 0x100 } else { 1 }, 0.0, 0.0,
         )
     }
 }

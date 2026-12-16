@@ -60,7 +60,8 @@ fn main() -> Result<()> {
         let tok = tokenizer::Tokenizer::from_gguf(&g)?;
         let mut eng = cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, n_draft, tp_size, devices_spec.as_deref())?;
         println!(
-            "loaded qwen35 CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
+            "loaded {} CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
+            g.meta.get_str("general.architecture").unwrap_or("qwen35"),
             eng.backend_summary(),
             eng.slot_ctx_cap(),
             eng.chunk(),

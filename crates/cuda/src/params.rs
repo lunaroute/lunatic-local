@@ -1475,6 +1475,8 @@ pub struct FlintMoeArgs {
     pub sw_ds: DPtr,
     pub exp_partials: DPtr,
     pub sh_down: DPtr,
+    pub sh_gate_w: DPtr,
+    pub sh_input: DPtr,
     pub h_or_bf16: DPtr,
     pub next_norm_w: DPtr,
     pub next_bf16: DPtr,
@@ -1488,7 +1490,7 @@ pub struct FlintMoeArgs {
     pub route_scale: f32,
     pub eps: f32,
 }
-const _: () = assert!(std::mem::size_of::<FlintMoeArgs>() == 168);
+const _: () = assert!(std::mem::size_of::<FlintMoeArgs>() == 184);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

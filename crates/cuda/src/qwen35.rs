@@ -1,4 +1,4 @@
-//! Native zero-`cuBLAS` / zero-`NCCL` CUDA inference engine for **Qwen3.5-27B / Qwen3.8-27B (`qwen35`)**
+//! Native zero-`cuBLAS` / zero-`NCCL` CUDA inference engine for **Qwen3.5 / 3.6 / 3.8 (`qwen35` and `qwen35moe`)**
 //! supporting both single-card (`TP=1`) and dual-card PCIe (`TP=2`, ~2× memory bandwidth scaling on dense 27B):
 //!
 //! - 64 dense trunk layers (`48` Gated DeltaNet + `16` Gated Full-Attention `hd = 256`, RoPE-64) + optional `blk.64` `nextn` MTP
@@ -8,7 +8,7 @@
 //! - Captured CUDA Graphs (`M=1` & `M=2..4` verify), circular GDN state slots for O(1) MTP rollback, and GPU `Q35PrefixSlot` cache.
 
 use crate::params::{FlintElemArgs, FlintMoeArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4QsaArgs};
-use crate::qsc_cuda::{pdl_cfg, QscLinear};
+use crate::qsc_cuda::{pdl_cfg, QscLinear, QscMoeExperts, QscMoeScratch};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
@@ -18,6 +18,7 @@ use crate::weights::upload_f32s;
 use anyhow::{bail, ensure, Context as _, Result};
 use gguf::Gguf;
 use half::bf16;
+use model::qwen35::{Qwen35Config, Qwen35Ffn};
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
 use std::sync::Arc;
@@ -41,7 +42,19 @@ pub fn default_qwen35_gdn_fp16(total_vram_bytes: usize, free_after_weights: usiz
 }
 
 #[derive(Debug, Clone)]
+pub struct Qwen35Routed {
+    pub experts: usize,
+    pub top_k: usize,
+    pub inter: usize,
+    pub scale: f32,
+    pub fused_gate_up: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Qwen35CudaConfig {
+    pub routed: Option<Qwen35Routed>,
+    is_recr: Vec<bool>,
+    output_weight: &'static str,
     pub n_embd: u32,
     pub block_count: u32,
     pub nextn_layers: u32,
@@ -65,64 +78,65 @@ pub struct Qwen35CudaConfig {
 
 impl Qwen35CudaConfig {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
-        let m = &g.meta;
-        let arch = m.get_str("general.architecture").unwrap_or("");
-        if arch != "qwen35" {
-            bail!("Qwen35CudaConfig: expected architecture 'qwen35', got '{arch}'");
-        }
-        let req = |k: &str| -> Result<u32> {
-            m.get_u32(&format!("qwen35.{k}")).with_context(|| format!("missing qwen35.{k}"))
+        let cfg = Qwen35Config::from_gguf(g)?;
+        ensure!(cfg.head_dim == 256, "Qwen35Cuda expects attention head_dim=256, got {}", cfg.head_dim);
+        ensure!(cfg.d_state == 128, "Qwen35Cuda expects ssm.state_size=128, got {}", cfg.d_state);
+        ensure!(cfg.conv_kernel == 4, "Qwen35Cuda expects ssm.conv_kernel=4, got {}", cfg.conv_kernel);
+        let (n_ff, routed) = match cfg.ffn {
+            Qwen35Ffn::Dense { n_ff } => (n_ff, None),
+            Qwen35Ffn::Moe {
+                n_expert, n_expert_used, n_ff_exp, n_ff_shexp, expert_weights_scale, fused_gate_up,
+            } => {
+                ensure!(
+                    n_expert <= 256 && (1..=8).contains(&n_expert_used) && n_expert_used <= n_expert,
+                    "Qwen35 CUDA router requires 1..=8 selections from at most 256 experts"
+                );
+                ensure!(
+                    cfg.n_embd > 0 && cfg.n_embd % 32 == 0 && n_ff_exp > 0 && n_ff_shexp > 0
+                        && n_ff_exp % 32 == 0 && n_ff_shexp % 32 == 0,
+                    "Qwen35 CUDA expert dimensions must be positive multiples of 32 for Q8 activations"
+                );
+                (
+                    n_ff_shexp,
+                    Some(Qwen35Routed {
+                        experts: n_expert as usize,
+                        top_k: n_expert_used as usize,
+                        inter: n_ff_exp as usize,
+                        scale: expert_weights_scale,
+                        fused_gate_up,
+                    }),
+                )
+            }
         };
-        let block_count = req("block_count")?;
-        let nextn_layers = m.get_u32("qwen35.nextn_predict_layers").unwrap_or(0);
-        let n_layer = block_count - nextn_layers;
-        let n_embd = req("embedding_length")?;
-        let n_ff = req("feed_forward_length")?;
-        let head_count = req("attention.head_count")?;
-        let head_count_kv = req("attention.head_count_kv")?;
-        let head_dim = req("attention.key_length")?;
-        ensure!(head_dim == 256, "Qwen35Cuda expects attention head_dim=256, got {head_dim}");
-        let rms_eps = m.get_f32("qwen35.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
-        let rope_dims = req("rope.dimension_count")?;
-        let rope_base = m.get_f32("qwen35.rope.freq_base").unwrap_or(1_000_000.0);
-        let d_inner = req("ssm.inner_size")?;
-        let d_state = req("ssm.state_size")?;
-        ensure!(d_state == 128, "Qwen35Cuda expects ssm.state_size=128, got {d_state}");
-        let conv_kernel = req("ssm.conv_kernel")?;
-        ensure!(conv_kernel == 4, "Qwen35Cuda expects ssm.conv_kernel=4, got {conv_kernel}");
-        let n_group = req("ssm.group_count")?;
-        let dt_rank = req("ssm.time_step_rank")?;
-        ensure!(d_inner == dt_rank * d_state, "d_inner != dt_rank * d_state");
-        let full_attn_interval = m.get_u32("qwen35.full_attention_interval").unwrap_or(4);
-        let max_ctx = m.get_u32("qwen35.context_length").unwrap_or(262_144);
-        let vocab_size = g
-            .tensors
-            .iter()
-            .find(|t| t.name == "token_embd.weight")
-            .and_then(|t| t.dims.get(1).copied())
-            .context("token_embd.weight dims")? as u32;
-        let mtp_eh = format!("blk.{n_layer}.nextn.eh_proj.weight");
-        let has_mtp = nextn_layers > 0 && g.tensors.iter().any(|t| t.name == mtp_eh);
-
+        let mtp_eh = format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer());
+        let has_mtp = routed.is_none() && cfg.has_mtp_block() && g.tensors.iter().any(|t| t.name == mtp_eh);
+        let rope_base = if cfg.arch == "qwen35" {
+            g.meta.get_f32("qwen35.rope.freq_base").unwrap_or(1_000_000.0)
+        } else {
+            cfg.rope_base
+        };
         Ok(Self {
-            n_embd,
-            block_count,
-            nextn_layers,
+            output_weight: cfg.output_weight_name(),
+            full_attn_interval: g.meta.get_u32(&format!("{}.full_attention_interval", cfg.arch)).unwrap_or(4),
+            is_recr: cfg.is_recr,
+            routed,
+            n_embd: cfg.n_embd,
+            block_count: cfg.block_count,
+            nextn_layers: cfg.nextn_layers,
             n_ff,
-            head_count,
-            head_count_kv,
-            head_dim,
-            rms_eps,
-            rope_dims,
+            head_count: cfg.head_count,
+            head_count_kv: cfg.head_count_kv,
+            head_dim: cfg.head_dim,
+            rms_eps: cfg.rms_eps,
+            rope_dims: cfg.rope_dims,
             rope_base,
-            d_inner,
-            d_state,
-            conv_kernel,
-            n_group,
-            dt_rank,
-            full_attn_interval,
-            vocab_size,
-            max_ctx,
+            d_inner: cfg.d_inner,
+            d_state: cfg.d_state,
+            conv_kernel: cfg.conv_kernel,
+            n_group: cfg.n_group,
+            dt_rank: cfg.dt_rank,
+            vocab_size: cfg.vocab_size,
+            max_ctx: cfg.ctx_len,
             has_mtp,
         })
     }
@@ -132,7 +146,7 @@ impl Qwen35CudaConfig {
     }
 
     pub fn is_attn_layer(&self, il: usize) -> bool {
-        (il + 1) % (self.full_attn_interval as usize) == 0
+        !self.is_recr[il]
     }
 
     pub fn n_attn_layers(&self) -> usize {
@@ -171,6 +185,10 @@ impl Qwen35CudaConfig {
         s.dt_rank /= 2;
         s.d_inner /= 2;
         s.n_ff /= 2;
+        if let Some(routed) = &mut s.routed {
+            ensure!(routed.inter % 64 == 0 && s.n_ff % 32 == 0, "TP=2 expert shards need full Q8 blocks");
+            routed.inter /= 2;
+        }
         Ok(s)
     }
 
@@ -286,7 +304,61 @@ enum DevQ35Attn {
     },
 }
 
+struct DevQ35Routed {
+    router: QscLinear,
+    shared_gate: DeviceBuffer,
+    experts: QscMoeExperts,
+}
+
+impl DevQ35Routed {
+    fn upload(
+        ctx: &Context,
+        g: &Gguf,
+        sc: &Sidecar,
+        pfx: &dyn Fn(&str) -> String,
+        cfg: &Qwen35CudaConfig,
+        route: &Qwen35Routed,
+        rank: usize,
+        size: usize,
+    ) -> Result<Self> {
+        let h = cfg.n_embd as usize;
+        let (ne, inter, sh) = (route.experts, route.inter, cfg.n_ff as usize);
+        let dontneed = rank + 1 == size;
+        let tensor = |suffix: &str, shape: &[usize]| -> Result<String> {
+            let name = pfx(suffix);
+            let t = sc.tensor(&name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            ensure!(
+                t.dims.iter().copied().eq(shape.iter().map(|&v| v as u64)),
+                "unexpected dimensions for {name}: {:?}, expected {shape:?}",
+                t.dims
+            );
+            Ok(name)
+        };
+        let router_name = tensor("ffn_gate_inp.weight", &[h, ne])?;
+        let router = QscLinear::upload_full(ctx, sc, &router_name, None, dontneed)?;
+        let gate = gguf_f32(g, &pfx("ffn_gate_inp_shexp.weight"))?;
+        ensure!(gate.len() == h, "expected {h} elements in {}", pfx("ffn_gate_inp_shexp.weight"));
+        let shared_gate = upload_f32s(ctx, &gate)?;
+        tensor("ffn_gate_shexp.weight", &[h, sh])?;
+        tensor("ffn_up_shexp.weight", &[h, sh])?;
+        tensor("ffn_down_shexp.weight", &[sh, h])?;
+        let down = tensor("ffn_down_exps.weight", &[inter, h, ne])?;
+        let experts = if route.fused_gate_up {
+            let gu = tensor("ffn_gate_up_exps.weight", &[h, 2 * inter, ne])?;
+            QscMoeExperts::upload(ctx, sc, &gu, None, &down, None, ne, inter, h, rank, size, dontneed)?
+        } else {
+            let gate = tensor("ffn_gate_exps.weight", &[h, inter, ne])?;
+            let up = tensor("ffn_up_exps.weight", &[h, inter, ne])?;
+            QscMoeExperts::upload_split_gate_up(
+                ctx, sc, &gate, &up, None, None, &down, None, ne, inter, h, rank, size, dontneed,
+            )?
+        };
+        Ok(Self { router, shared_gate, experts })
+    }
+}
+
 struct DevQ35Layer {
+    routed: Option<DevQ35Routed>,
     attn_norm: DeviceBuffer,
     attn: DevQ35Attn,
     post_norm: DeviceBuffer,
@@ -497,24 +569,33 @@ impl Qwen35Weights {
             };
 
             let post_norm = upload_f32s(ctx, &gguf_f32(g, &pfx("post_attention_norm.weight"))?)?;
+            let routed = full_cfg
+                .routed
+                .as_ref()
+                .map(|r| DevQ35Routed::upload(ctx, g, sc, &pfx, full_cfg, r, tp_rank, tp_size))
+                .transpose()?;
+            let suffix = if routed.is_some() { "_shexp" } else { "" };
+            let ffn_name = |part: &str| pfx(&format!("ffn_{part}{suffix}.weight"));
             let w_gu = upload_gu(
                 ctx,
                 sc,
-                &pfx("ffn_gate.weight"),
-                &pfx("ffn_up.weight"),
+                &ffn_name("gate"),
+                &ffn_name("up"),
                 h,
                 lff,
                 tp_rank,
                 tp_size,
                 dontneed,
             )?;
+            let down = ffn_name("down");
             let w_down = if tp_size == 1 {
-                QscLinear::upload_full(ctx, sc, &pfx("ffn_down.weight"), None, dontneed)?
+                QscLinear::upload_full(ctx, sc, &down, None, dontneed)?
             } else {
-                QscLinear::upload_submatrix(ctx, sc, &pfx("ffn_down.weight"), 0, h, tp_rank * lff, lff, None, dontneed)?
+                QscLinear::upload_submatrix(ctx, sc, &down, 0, h, tp_rank * lff, lff, None, dontneed)?
             };
 
             layers.push(DevQ35Layer {
+                routed,
                 attn_norm,
                 attn,
                 post_norm,
@@ -525,14 +606,15 @@ impl Qwen35Weights {
 
         let out_norm = upload_f32s(ctx, &gguf_f32(g, "output_norm.weight")?)?;
         let vocab = full_cfg.vocab_size as usize;
+        let head = full_cfg.output_weight;
         let (vocab_offset, local_vocab, w_output) = if tp_size == 2 && vocab >= 32 {
             let half_v = (vocab / 2) & !15;
             let v_off = if tp_rank == 0 { 0 } else { half_v };
             let v_len = if tp_rank == 0 { half_v } else { vocab - half_v };
-            let wo = QscLinear::upload_submatrix(ctx, sc, "output.weight", v_off, v_len, 0, h, None, dontneed)?;
+            let wo = QscLinear::upload_submatrix(ctx, sc, head, v_off, v_len, 0, h, None, dontneed)?;
             (v_off, v_len, wo)
         } else {
-            let wo = QscLinear::upload_full(ctx, sc, "output.weight", None, dontneed)?;
+            let wo = QscLinear::upload_full(ctx, sc, head, None, dontneed)?;
             (0, vocab, wo)
         };
 
@@ -645,6 +727,7 @@ struct Qwen35Scratch {
     d_attn_ds: DeviceBuffer,
     d_sub_out: DeviceBuffer,
     // FFN scratch
+    routed: Option<QscMoeScratch>,
     d_ffn_gate: DeviceBuffer, // [M, 2*lff] (fused or separate gate)
     d_ffn_up: DeviceBuffer,
     d_ffn_bf16: DeviceBuffer,
@@ -692,7 +775,7 @@ impl Qwen35Scratch {
             d_xn_bf16: alloc(max_rows * e * 2)?,
             d_xn_q8: alloc(max_rows * e)?,
             d_xn_ds: alloc(max_rows * (e / 16) * 8)?,
-            d_qkv: alloc(max_rows * (cd + vd) * 4)?, // holds fused `[qkv | z]` OR separate `qkv`
+            d_qkv: alloc(max_rows * (cd + vd).max(e) * 4)?,
             d_z: alloc(max_rows * vd * 4)?,
             d_ba: alloc(max_rows * 2 * nv * 4)?,
             d_gb: alloc(max_rows * 2 * nv * 4)?,
@@ -712,6 +795,11 @@ impl Qwen35Scratch {
             d_attn_q8: alloc(max_rows * nh * hd)?,
             d_attn_ds: alloc(max_rows * (nh * hd / 16) * 8)?,
             d_sub_out: alloc(max_rows * e * 4)?,
+            routed: local_cfg
+                .routed
+                .as_ref()
+                .map(|r| QscMoeScratch::allocate(ctx, max_rows, r.experts, r.top_k, r.inter, e))
+                .transpose()?,
             d_ffn_gate: alloc(max_rows * 2 * lff * 4)?,
             d_ffn_up: alloc(max_rows * lff * 4)?,
             d_ffn_bf16: alloc(max_rows * lff * 2)?,
@@ -777,12 +865,20 @@ pub struct Qwen35Cuda {
     prefix_slots: Vec<Q35PrefixSlot>,
     next_prefix_evict: usize,
     // Captured CUDA Graphs
-    graph_m1: Option<GraphExec>,
+    graph_m1: [Option<GraphExec>; 2],
     graph_verify: [Option<GraphExec>; 3], // M = 2, 3, 4
-    m1_warmed: bool,
+    m1_warmed: [bool; 2],
     verify_warmed: [bool; 3],
-    last_head_row0: std::cell::Cell<usize>,
+    last_head_row0: usize,
     vram_baseline_free: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    Skip,
+    LastArgmax,
+    VerifyAll,
+    LastLogits,
 }
 
 impl Qwen35Cuda {
@@ -1001,11 +1097,11 @@ impl Qwen35Cuda {
             mtp_kv_len: 0,
             prefix_slots,
             next_prefix_evict: 0,
-            graph_m1: None,
+            graph_m1: [None, None],
             graph_verify: [None, None, None],
-            m1_warmed: false,
+            m1_warmed: [false; 2],
             verify_warmed: [false; 3],
-            last_head_row0: std::cell::Cell::new(0),
+            last_head_row0: 0,
             vram_baseline_free: free_before,
         })
     }
@@ -1050,6 +1146,13 @@ impl Qwen35Cuda {
         if self.gpu_kv_tokens.len() == pos0 {
             self.gpu_kv_tokens.extend_from_slice(toks);
         }
+    }
+
+    pub(crate) fn save_generation_prefix(&mut self) -> Result<()> {
+        if self.full_cfg.routed.is_some() && self.tok_hist.len() > self.chunk {
+            return Ok(());
+        }
+        self.save_prefix_ckpt()
     }
 
     pub fn save_prefix_ckpt(&mut self) -> Result<()> {
@@ -1119,7 +1222,7 @@ impl Qwen35Cuda {
         Ok(l)
     }
 
-    fn launch_trunk_body(&self, m: usize, compute_head: bool, head_all_rows: bool, save_last_h: bool) -> Result<()> {
+    fn launch_trunk_body(&self, m: usize, head: Head, save_last_h: bool) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -1408,18 +1511,22 @@ impl Qwen35Cuda {
 
             let next_norm_ptr = if il + 1 < n_layer {
                 self.weights.layers[il + 1].attn_norm.ptr()
-            } else if compute_head {
+            } else if head != Head::Skip {
                 self.weights.out_norm.ptr()
             } else {
                 0
             };
 
-            // Dense SwiGLU FFN (+ 2-half Copy-Engine PCIe DMA overlap when `overlap_dma`!)
+            let (down_out, down_mode) = if lw.routed.is_some() {
+                (self.scratch.d_qkv.ptr(), 1)
+            } else {
+                (self.scratch.d_sub_out.ptr(), partial_mode)
+            };
             let run_ffn_slice = |row0: usize, m_sl: usize| -> Result<()> {
                 let x_bf = self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64;
                 let x_q8 = self.scratch.d_xn_q8.ptr() + (row0 * e) as u64;
                 let x_ds = self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64;
-                let sub_out = self.scratch.d_sub_out.ptr() + (row0 * e * 2) as u64;
+                let sub_out = down_out + (row0 * e * 2) as u64;
                 let fused_gu = match &lw.w_gu {
                     DevQ35Gu::Fused(w) => {
                         w.launch_prequant(&self.kernels, &self.stream, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1, 0.0, 0)?;
@@ -1446,10 +1553,41 @@ impl Qwen35Cuda {
                 unsafe {
                     self.kernels.launch("fl_swiglu_q8", &pdl_cfg([sw_gx, m_sl as u32, 1], [256, 1, 1], &self.stream, m_sl <= 4), &mut sw)?;
                 }
-                lw.w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), sub_out, m_sl, partial_mode, 0.0, 0)
+                lw.w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), sub_out, m_sl, down_mode, 0.0, 0)
             };
 
-            if overlap_dma {
+            if let Some(routed) = &lw.routed {
+                let cfg = self.local_cfg.routed.as_ref().unwrap();
+                let scratch = self.scratch.routed.as_ref().unwrap();
+                let x = [self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr()];
+                routed.router.launch_prequant(&self.kernels, &self.stream, x[0], x[1], x[2], scratch.router.ptr(), m, 1, 0.0, 0)?;
+                run_ffn_slice(0, m)?;
+                let mut ma = FlintMoeArgs {
+                    sh_down: down_out,
+                    sh_gate_w: routed.shared_gate.ptr(),
+                    sh_input: x[0],
+                    h_or_bf16: if is_tp { self.scratch.d_sub_out.ptr() } else { self.scratch.d_h.ptr() },
+                    next_norm_w: if is_tp { 0 } else { next_norm_ptr },
+                    next_bf16: x[0],
+                    next_q8: x[1],
+                    next_ds: x[2],
+                    m: m as i32,
+                    dim: e as i32,
+                    n_experts: cfg.experts as i32,
+                    top_k: cfg.top_k as i32,
+                    gating_and_flags: 1 | 0x100 | if is_tp { 0x200 } else { 0 },
+                    route_scale: cfg.scale,
+                    eps,
+                    ..Default::default()
+                };
+                scratch.launch_routed(&self.kernels, &self.stream, &routed.experts, &mut ma, x)?;
+                unsafe {
+                    self.kernels.launch("fl_moe_shexp_combine", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                }
+                if is_tp {
+                    self.launch_allreduce_add_norm((4 * il + 2) as i32, next_norm_ptr, m, e, eps)?;
+                }
+            } else if overlap_dma {
                 let ep = self.tp_ep.as_ref().unwrap();
                 let m0 = m / 2;
                 let m1 = m - m0;
@@ -1478,14 +1616,13 @@ impl Qwen35Cuda {
         }
 
         // 3. Final output head
-        if compute_head {
-            let head_m = if head_all_rows { m } else { 1 };
+        if head != Head::Skip {
+            let head_m = if head == Head::VerifyAll { m } else { 1 };
             let row0 = m - head_m;
-            self.last_head_row0.set(row0);
             let bf_ptr = self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64;
             let q8_ptr = self.scratch.d_xn_q8.ptr() + (row0 * e) as u64;
             let ds_ptr = self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64;
-            if self.weights.w_output.is_q6kp() && head_m <= 4 {
+            if head != Head::LastLogits && self.weights.w_output.is_q6kp() && head_m <= 4 {
                 if let Some(ep) = &self.tp_ep {
                     self.weights.w_output.launch_q6kp_screened_argmax(
                         &self.kernels,
@@ -1542,6 +1679,9 @@ impl Qwen35Cuda {
                     0.0,
                     0,
                 )?;
+                if head == Head::LastLogits {
+                    return Ok(());
+                }
                 if let Some(ep) = &self.tp_ep {
                     let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
                     let mut aa = Q4ArgmaxArgs {
@@ -1879,10 +2019,20 @@ impl Qwen35Cuda {
             self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(slice), &self.stream)?;
             let fr = [pos0 as u32, self.live_slot as u32, n_slots, 0u32];
             self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
-            self.launch_trunk_body(m, is_last, false, is_last && self.has_mtp)?;
+            let head = if is_last { Head::LastArgmax } else { Head::Skip };
+            self.launch_trunk_body(m, head, is_last && self.has_mtp)?;
+            if is_last {
+                self.last_head_row0 = m - 1;
+            }
             self.stream.synchronize()?;
             self.record_kv_written(pos0, slice);
             self.tok_hist.extend_from_slice(slice);
+
+            if !use_mtp && !is_last && ids.len() - (off + m) <= self.chunk
+                && (self.full_cfg.routed.is_some() || self.prefix_slots.len() >= 3)
+            {
+                self.save_prefix_ckpt()?;
+            }
 
             if use_mtp {
                 // Prime MTP KV for every prompt token (note: MTP pos i takes `(tok[i+1], h[i])`; for prompt priming
@@ -1901,6 +2051,13 @@ impl Qwen35Cuda {
     }
 
     pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
+        self.advance_m1(tok, pos, Head::LastArgmax)?;
+        let mut next_tok = 0u32;
+        self.scratch.d_argmax.read(0, bytemuck::bytes_of_mut(&mut next_tok))?;
+        Ok(next_tok)
+    }
+
+    fn advance_m1(&mut self, tok: u32, pos: usize, head: Head) -> Result<()> {
         ensure!(pos < self.ctx_cap, "pos {pos} >= ctx_cap {}", self.ctx_cap);
         self.ctx.bind()?;
         let n_slots = if self.has_mtp { Q35_STATE_SLOTS as u32 } else { 1u32 };
@@ -1909,28 +2066,23 @@ impl Qwen35Cuda {
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
 
         let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
-        // A replayed `graph_m1` head reads `d_xn` row 0 (captured pointers) and the eager/capture
-        // paths take `row0 = m - head_m = 0`, so keep the host row that `read_local_logits`
-        // re-quants in lockstep. A stale prefill row (`m_last - 1`) made every sampled
-        // `step_logits` after graph capture re-read the prompt's final-token logits.
-        self.last_head_row0.set(0);
-        if let Some(g) = &self.graph_m1 {
+        let slot = usize::from(head == Head::LastLogits);
+        if let Some(g) = &self.graph_m1[slot] {
             g.launch(&self.stream)?;
-        } else if use_graph && self.m1_warmed {
-            self.graph_m1 = try_capture_graph(&self.stream, || self.launch_trunk_body(1, true, false, self.has_mtp))?;
+        } else if use_graph && self.m1_warmed[slot] {
+            self.graph_m1[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(1, head, self.has_mtp))?;
         } else {
-            self.launch_trunk_body(1, true, false, self.has_mtp)?;
-            self.m1_warmed = true;
+            self.launch_trunk_body(1, head, self.has_mtp)?;
+            self.m1_warmed[slot] = true;
         }
 
         self.stream.synchronize()?;
-        let mut next_tok = 0u32;
-        self.scratch.d_argmax.read(0, bytemuck::bytes_of_mut(&mut next_tok))?;
+        self.last_head_row0 = 0;
         self.record_kv_written(pos, &[tok]);
         if self.tok_hist.len() == pos {
             self.tok_hist.push(tok);
         }
-        Ok(next_tok)
+        Ok(())
     }
 
     pub fn verify_batch(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
@@ -1948,13 +2100,14 @@ impl Qwen35Cuda {
         if let Some(g) = &self.graph_verify[slot] {
             g.launch(&self.stream)?;
         } else if use_graph && self.verify_warmed[slot] {
-            self.graph_verify[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(m, true, true, true))?;
+            self.graph_verify[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(m, Head::VerifyAll, true))?;
         } else {
-            self.launch_trunk_body(m, true, true, true)?;
+            self.launch_trunk_body(m, Head::VerifyAll, true)?;
             self.verify_warmed[slot] = true;
         }
 
         self.stream.synchronize()?;
+        self.last_head_row0 = 0;
         let mut out = vec![0u32; m];
         self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out))?;
         Ok(out)
@@ -1964,7 +2117,7 @@ impl Qwen35Cuda {
         self.ctx.bind()?;
         if self.weights.w_output.is_q6kp() {
             let e = self.full_cfg.n_embd as usize;
-            let row0 = self.last_head_row0.get();
+            let row0 = self.last_head_row0;
             self.weights.w_output.launch_prequant(
                 &self.kernels,
                 &self.stream,
@@ -2021,13 +2174,13 @@ impl Qwen35Cuda {
         let t0 = std::time::Instant::now();
         let mut next_tok = self.prefill(prompt, false)?;
         let mut rng = sample.map(|(_, s)| s).unwrap_or(1);
-        if let Some((cfg, _)) = sample {
-            if cfg.temp > 0.0 {
-                let logits = self.read_local_logits()?;
-                next_tok = sample_host_logits(&logits, cfg, &mut rng);
-            }
+        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
+        let mut logits = Vec::new();
+        if let Some((cfg, _)) = sampling {
+            logits = self.read_local_logits()?;
+            next_tok = sample_host_logits(&logits, cfg, &mut rng);
         }
-        let _ = self.save_prefix_ckpt();
+        let _ = self.save_generation_prefix();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         let mut pos = self.tok_hist.len();
@@ -2036,13 +2189,10 @@ impl Qwen35Cuda {
                 break;
             }
             let tv = std::time::Instant::now();
-            if let Some((cfg, _)) = sample {
-                if cfg.temp > 0.0 {
-                    let (_, logits) = self.step_logits(next_tok, pos)?;
-                    next_tok = sample_host_logits(&logits, cfg, &mut rng);
-                } else {
-                    next_tok = self.step_m1(next_tok, pos)?;
-                }
+            if let Some((cfg, _)) = sampling {
+                self.advance_m1(next_tok, pos, Head::LastLogits)?;
+                self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+                next_tok = sample_host_logits(&logits, cfg, &mut rng);
             } else {
                 next_tok = self.step_m1(next_tok, pos)?;
             }
@@ -2050,7 +2200,7 @@ impl Qwen35Cuda {
             stats.rounds += 1;
             pos += 1;
         }
-        let _ = self.save_prefix_ckpt();
+        let _ = self.save_generation_prefix();
         Ok(stats)
     }
 
@@ -2068,7 +2218,7 @@ impl Qwen35Cuda {
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
         let mut cur_tok = self.prefill(prompt, true)?;
-        let _ = self.save_prefix_ckpt();
+        let _ = self.save_generation_prefix();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         let e = self.full_cfg.n_embd as usize;
@@ -2139,7 +2289,7 @@ impl Qwen35Cuda {
                 stats.draft_secs += td.elapsed().as_secs_f64();
             }
         }
-        let _ = self.save_prefix_ckpt();
+        let _ = self.save_generation_prefix();
         Ok(stats)
     }
 }

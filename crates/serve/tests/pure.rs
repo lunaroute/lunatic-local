@@ -695,6 +695,131 @@ fn prepare_prompt_matches_system_block_array_token_count() {
 }
 
 #[test]
+fn qwen35_chat_closes_an_empty_reasoning_span_like_the_checkpoint() {
+    use serve::http::prepare_prompt;
+    use serve::{GenReq, ModelDialect};
+
+    let tok = make_test_tokenizer(false);
+    let mut req = GenReq {
+        messages: vec![("user".into(), "hi".into())],
+        system: None,
+        max_new: 0,
+        sample: None,
+        stream: false,
+        reasoning_effort: None,
+    };
+    let head = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    let closed = tok.encode(&format!("{head}<think>\n\n</think>\n\n")).unwrap();
+    let plain = tok.encode(head).unwrap();
+    let off = serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}});
+    let disabled = serde_json::json!({"thinking": {"type": "disabled"}});
+    let enabled = serde_json::json!({"thinking": {"type": "enabled"}});
+    for (effort, default, raw, ids) in [
+        (Some("none"), None, None, &closed),
+        (None, Some("off"), None, &closed),
+        (None, None, Some(&off), &closed),
+        (None, Some("high"), Some(&disabled), &closed),
+        (None, Some("none"), Some(&enabled), &plain),
+        (Some("low"), Some("none"), None, &plain),
+        (None, None, None, &plain),
+    ] {
+        req.reasoning_effort = effort.map(str::to_owned);
+        let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], default, &req, vec![], raw).unwrap();
+        assert_eq!(&p.ids, ids);
+    }
+}
+
+#[test]
+fn qwen35_and_flint_chat_and_messages_route_only_a_leading_reasoning_span() {
+    use serve::http::{collect_anthropic_text_message, drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_test_tokenizer(false);
+    assert!(!tok.is_qwen4());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        for (source, reason, answer, finish, anth_stop, anth_seq) in [
+            ("<think>未完…", "未完…", "", "length", "max_tokens", None),
+            ("<think>STOP before</think>408STOP", "STOP before", "408", "stop", "stop_sequence", Some("STOP")),
+            ("<think></think>answer", "", "answer", "stop", "end_turn", None),
+            ("</think>answer", "", "answer", "stop", "end_turn", None),
+            ("plain", "", "plain", "stop", "end_turn", None),
+            ("say <think>x</think>", "", "say <think>x</think>", "stop", "end_turn", None),
+            ("<think>a</think><think>b</think>", "a", "<think>b</think>", "stop", "end_turn", None),
+            ("<think>a</think><tool_call>x</tool_call>!", "a", "<tool_call>x</tool_call>!", "stop", "end_turn", None),
+        ] {
+            let ids = tok.encode(source).unwrap();
+            let cap = ids.len() + usize::from(finish != "length" && !source.ends_with("STOP"));
+
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            for &t in &ids {
+                tx.send(t).unwrap();
+            }
+            drop(tx);
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            let (n, why) = drive_openai_chat_stream(
+                &tok,
+                true,
+                false,
+                false,
+                false,
+                cap,
+                vec!["STOP".into()],
+                rx,
+                &mut |delta| {
+                    match delta {
+                        OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                        OpenAiDelta::Content(s) => content.push_str(&s),
+                        OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call for a non-Qwen4 tokenizer"),
+                    }
+                    true
+                },
+            )
+            .await;
+            assert_eq!((n, why), (ids.len(), finish), "{source}");
+            assert_eq!(reasoning, reason, "{source}");
+            assert_eq!(content, answer, "{source}");
+
+            // Anthropic `/v1/messages` buffered collector must split thinking blocks and report stop_sequence identically!
+            let (tx_m, rx_m) = tokio::sync::mpsc::unbounded_channel();
+            for &t in &ids {
+                tx_m.send(t).unwrap();
+            }
+            drop(tx_m);
+            let msg = collect_anthropic_text_message(
+                &tok,
+                true,
+                cap,
+                vec!["STOP".into()],
+                rx_m,
+            )
+            .await;
+            assert_eq!(msg["stop_reason"], anth_stop, "anthropic stop_reason for {source}: {msg}");
+            match anth_seq {
+                Some(s) => assert_eq!(msg["stop_sequence"], s, "{source}"),
+                None => assert!(msg["stop_sequence"].is_null(), "{source}"),
+            }
+            let blocks = msg["content"].as_array().unwrap();
+            if !reason.is_empty() && !answer.is_empty() {
+                assert_eq!(blocks.len(), 2, "{source}: {msg}");
+                assert_eq!(blocks[0]["type"], "thinking");
+                assert_eq!(blocks[0]["thinking"], reason);
+                assert_eq!(blocks[1]["type"], "text");
+                assert_eq!(blocks[1]["text"], answer);
+            } else if !reason.is_empty() {
+                assert_eq!(blocks.len(), 1, "{source}: {msg}");
+                assert_eq!(blocks[0]["type"], "thinking");
+                assert_eq!(blocks[0]["thinking"], reason);
+            } else {
+                assert_eq!(blocks.len(), 1, "{source}: {msg}");
+                assert_eq!(blocks[0]["type"], "text");
+                assert_eq!(blocks[0]["text"], answer);
+            }
+        }
+    });
+}
+
+#[test]
 fn issue27_qwen4_anthropic_thinking_stray_close_and_sse_disconnect() {
     use serve::http::{drive_openai_chat_stream, prepare_prompt, OpenAiDelta};
     use serve::qwen4_chat::parse_qwen4_generated_ids;

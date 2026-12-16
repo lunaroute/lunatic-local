@@ -343,9 +343,18 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
         .and_then(|v| v.to_str().ok())
         .map(|s| s.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let body = match req.into_body().collect().await {
+    let body = match http_body_util::Limited::new(req.into_body(), crate::decisions::MAX_BODY_BYTES).collect().await {
         Ok(b) => b.to_bytes(),
-        Err(_) => Bytes::new(),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+            if matches!(path.as_str(), "/v1/systemone" | "/systemone") {
+                return Ok(decision_err_resp(DecisionErr::systemone_bad(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds 32 MiB",
+                )));
+            }
+            return Ok(err_resp("request body exceeds 32 MiB", StatusCode::PAYLOAD_TOO_LARGE));
+        }
+        Err(_) => return Ok(err_resp("invalid request body", StatusCode::BAD_REQUEST)),
     };
     let res = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms))),
@@ -694,7 +703,7 @@ impl StopMatcher {
     }
 }
 
-enum Qwen4Action {
+enum ChatAction {
     Skip,
     EndThinking,
     Reasoning,
@@ -705,7 +714,7 @@ enum Qwen4Action {
     PostToolCallGap,
 }
 
-struct Qwen4Phase {
+struct ChatPhase {
     id_think_o: Option<u32>,
     id_think_c: Option<u32>,
     id_tc_o: Option<u32>,
@@ -716,13 +725,18 @@ struct Qwen4Phase {
     first_token: bool,
 }
 
-impl Qwen4Phase {
+impl ChatPhase {
     fn new(tok: &tokenizer::Tokenizer, thinking_open: bool) -> Self {
+        let (id_tc_o, id_tc_c) = if tok.is_qwen4() {
+            (tok.special_id(crate::qwen4_chat::TOOL_CALL_O), tok.special_id(crate::qwen4_chat::TOOL_CALL_C))
+        } else {
+            (None, None)
+        };
         Self {
             id_think_o: tok.special_id(crate::qwen4_chat::THINK_O),
             id_think_c: tok.special_id(crate::qwen4_chat::THINK_C),
-            id_tc_o: tok.special_id(crate::qwen4_chat::TOOL_CALL_O),
-            id_tc_c: tok.special_id(crate::qwen4_chat::TOOL_CALL_C),
+            id_tc_o,
+            id_tc_c,
             in_thinking: thinking_open,
             in_tool_call: false,
             saw_tool_call: false,
@@ -730,40 +744,40 @@ impl Qwen4Phase {
         }
     }
 
-    fn step(&mut self, t: u32) -> Qwen4Action {
+    fn step(&mut self, t: u32) -> ChatAction {
         let first = self.first_token;
         self.first_token = false;
         if first && !self.in_thinking && Some(t) == self.id_think_o {
             self.in_thinking = true;
-            return Qwen4Action::Skip;
+            return ChatAction::Skip;
         }
         if first && !self.in_thinking && Some(t) == self.id_think_c {
             // Strip stray leading `</think>` if an abliterated/fine-tuned model emits one after `<think></think>`.
-            return Qwen4Action::Skip;
+            return ChatAction::Skip;
         }
         if self.in_thinking {
             if Some(t) == self.id_think_c {
                 self.in_thinking = false;
-                return Qwen4Action::EndThinking;
+                return ChatAction::EndThinking;
             }
-            return Qwen4Action::Reasoning;
+            return ChatAction::Reasoning;
         }
         if self.in_tool_call {
             if Some(t) == self.id_tc_c {
                 self.in_tool_call = false;
-                return Qwen4Action::EndToolCall;
+                return ChatAction::EndToolCall;
             }
-            return Qwen4Action::ToolCallBody;
+            return ChatAction::ToolCallBody;
         }
         if Some(t) == self.id_tc_o {
             self.in_tool_call = true;
             self.saw_tool_call = true;
-            return Qwen4Action::StartToolCall;
+            return ChatAction::StartToolCall;
         }
         if self.saw_tool_call {
-            Qwen4Action::PostToolCallGap
+            ChatAction::PostToolCallGap
         } else {
-            Qwen4Action::Content
+            ChatAction::Content
         }
     }
 }
@@ -888,15 +902,15 @@ pub fn prepare_prompt(
         .as_deref()
         .or(anth_budget_eff)
         .or(default_effort);
+    let enable_thinking = raw_body
+        .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
+        .and_then(|b| b.as_bool())
+        .or_else(|| match anth_thinking_ty {
+            Some("disabled") => Some(false),
+            Some("enabled") => Some(true),
+            _ => None,
+        });
     if is_qwen4 {
-        let enable_thinking = raw_body
-            .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
-            .and_then(|b| b.as_bool())
-            .or_else(|| match anth_thinking_ty {
-                Some("disabled") => Some(false),
-                Some("enabled") => Some(true),
-                _ => None,
-            });
         let preserve_thinking = raw_body
             .and_then(|v| {
                 v.get("preserve_thinking")
@@ -1047,7 +1061,10 @@ pub fn prepare_prompt(
     let prompt = match dialect {
         ModelDialect::Inkling => unreachable!(),
         ModelDialect::Flint => crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages),
-        ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, eff),
+        ModelDialect::Qwen => {
+            let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
+            crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort)
+        }
     };
     let (ids, mm) = if images.is_empty() {
         let ids = tok
@@ -1087,6 +1104,7 @@ struct Job {
     tok: Arc<tokenizer::Tokenizer>,
     model: String,
     is_qwen4: bool,
+    split_reasoning: bool,
     qwen4_thinking_open: bool,
     is_inkling: bool,
     inkling_thinking_open: bool,
@@ -1110,6 +1128,7 @@ fn enqueue_prepared(
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
         is_qwen4: ctx.is_qwen4,
+        split_reasoning: matches!(ctx.dialect, ModelDialect::Qwen | ModelDialect::Flint),
         qwen4_thinking_open: prepared.qwen4_thinking_open,
         is_inkling: ctx.dialect == ModelDialect::Inkling,
         inkling_thinking_open: prepared.inkling_thinking_open,
@@ -1279,10 +1298,10 @@ pub enum OpenAiDelta {
     },
 }
 
-/// OpenAI chat SSE token driver separating Qwen4 `reasoning_content`, `content`, and structured `tool_calls` with stop matching.
+/// Decode OpenAI chat deltas with content-only stops across Qwen, Flint, and Inkling.
 pub async fn drive_openai_chat_stream(
     tok: &tokenizer::Tokenizer,
-    is_qwen4: bool,
+    split_reasoning: bool,
     qwen4_thinking_open: bool,
     is_inkling: bool,
     inkling_thinking_open: bool,
@@ -1291,9 +1310,9 @@ pub async fn drive_openai_chat_stream(
     rx: mpsc::UnboundedReceiver<u32>,
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
 ) -> (usize, &'static str) {
-    drive_openai_chat_stream_inner(
+    let (n, finish, _) = drive_openai_chat_stream_inner(
         tok,
-        is_qwen4,
+        split_reasoning,
         qwen4_thinking_open,
         is_inkling,
         inkling_thinking_open,
@@ -1303,13 +1322,14 @@ pub async fn drive_openai_chat_stream(
         None,
         emit,
     )
-    .await
+    .await;
+    (n, finish)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_openai_chat_stream_inner(
     tok: &tokenizer::Tokenizer,
-    is_qwen4: bool,
+    split_reasoning: bool,
     qwen4_thinking_open: bool,
     is_inkling: bool,
     inkling_thinking_open: bool,
@@ -1318,9 +1338,9 @@ async fn drive_openai_chat_stream_inner(
     mut rx: mpsc::UnboundedReceiver<u32>,
     sx_opt: Option<&SseSender>,
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
-) -> (usize, &'static str) {
+) -> (usize, &'static str, Option<String>) {
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
-    let mut phase = is_qwen4.then(|| Qwen4Phase::new(tok, qwen4_thinking_open));
+    let mut phase = split_reasoning.then(|| ChatPhase::new(tok, qwen4_thinking_open));
     let mut ink = is_inkling.then(|| InklingPhase::new(tok, inkling_thinking_open));
     let mut r_dec = Utf8Decoder::new();
     let mut c_dec = Utf8Decoder::new();
@@ -1331,7 +1351,7 @@ async fn drive_openai_chat_stream_inner(
     let mut tc_count = 0usize;
     let mut matcher = StopMatcher::new(stop_seqs);
     let mut count = 0usize;
-    let mut matched = false;
+    let mut matched: Option<String> = None;
     let mut closed = false;
 
     loop {
@@ -1394,8 +1414,8 @@ async fn drive_openai_chat_stream_inner(
                                 break;
                             }
                         }
-                        if hit.is_some() {
-                            matched = true;
+                        if let Some(s) = hit {
+                            matched = Some(s);
                             break;
                         }
                         if !keep_going {
@@ -1415,8 +1435,8 @@ async fn drive_openai_chat_stream_inner(
                                 break;
                             }
                         }
-                        if hit.is_some() {
-                            matched = true;
+                        if let Some(s) = hit {
+                            matched = Some(s);
                             break;
                         }
                         if !keep_going {
@@ -1500,8 +1520,8 @@ async fn drive_openai_chat_stream_inner(
         }
         if let Some(p) = phase.as_mut() {
             match p.step(t) {
-                Qwen4Action::Skip | Qwen4Action::PostToolCallGap => continue,
-                Qwen4Action::EndThinking => {
+                ChatAction::Skip | ChatAction::PostToolCallGap => continue,
+                ChatAction::EndThinking => {
                     if let Some(rem) = r_dec.flush() {
                         if !emit(OpenAiDelta::Reasoning(rem)) {
                             closed = true;
@@ -1516,7 +1536,7 @@ async fn drive_openai_chat_stream_inner(
                     }
                     continue;
                 }
-                Qwen4Action::Reasoning => {
+                ChatAction::Reasoning => {
                     if let Some(d) = r_dec.push_token(tok, t) {
                         if !emit(OpenAiDelta::Reasoning(d)) {
                             closed = true;
@@ -1531,7 +1551,7 @@ async fn drive_openai_chat_stream_inner(
                     }
                     continue;
                 }
-                Qwen4Action::StartToolCall => {
+                ChatAction::StartToolCall => {
                     // Flush any buffered pre-tool content before entering tool-call capture.
                     if let Some(rem) = c_dec.flush() {
                         let (keep_going, hit) = apply_stop_step(&mut matcher, &rem, &mut |s| {
@@ -1543,8 +1563,8 @@ async fn drive_openai_chat_stream_inner(
                                 break;
                             }
                         }
-                        if hit.is_some() {
-                            matched = true;
+                        if let Some(s) = hit {
+                            matched = Some(s);
                             break;
                         }
                         if !keep_going {
@@ -1569,13 +1589,13 @@ async fn drive_openai_chat_stream_inner(
                     tc_dec = Utf8Decoder::new();
                     continue;
                 }
-                Qwen4Action::ToolCallBody => {
+                ChatAction::ToolCallBody => {
                     if let Some(d) = tc_dec.push_token(tok, t) {
                         tc_buf.push_str(&d);
                     }
                     continue;
                 }
-                Qwen4Action::EndToolCall => {
+                ChatAction::EndToolCall => {
                     if let Some(rem) = tc_dec.flush() {
                         tc_buf.push_str(&rem);
                     }
@@ -1618,7 +1638,7 @@ async fn drive_openai_chat_stream_inner(
                     }
                     continue;
                 }
-                Qwen4Action::Content => {}
+                ChatAction::Content => {}
             }
         }
         if let Some(delta) = c_dec.push_token(tok, t) {
@@ -1630,8 +1650,8 @@ async fn drive_openai_chat_stream_inner(
                     break;
                 }
             }
-            if hit.is_some() {
-                matched = true;
+            if let Some(s) = hit {
+                matched = Some(s);
                 break;
             }
             if !keep_going {
@@ -1640,7 +1660,7 @@ async fn drive_openai_chat_stream_inner(
             }
         }
     }
-    if !closed && !matched {
+    if !closed && matched.is_none() {
         if phase.as_ref().is_some_and(|p| p.in_tool_call) {
             if let Some(rem) = tc_dec.flush() {
                 tc_buf.push_str(&rem);
@@ -1669,7 +1689,7 @@ async fn drive_openai_chat_stream_inner(
                         let (_, hit) = apply_stop_step(&mut matcher, &rem, &mut |s| {
                             emit(OpenAiDelta::Content(s))
                         });
-                        matched = hit.is_some();
+                        matched = hit;
                     }
                 }
                 InklingBlock::ToolName | InklingBlock::ToolJson => {
@@ -1695,7 +1715,7 @@ async fn drive_openai_chat_stream_inner(
                 }
                 _ => {}
             }
-            if !matched {
+            if matched.is_none() {
                 let tail = matcher.finish();
                 if !tail.is_empty() {
                     let _ = emit(OpenAiDelta::Content(tail));
@@ -1705,9 +1725,9 @@ async fn drive_openai_chat_stream_inner(
             if let Some(rem) = c_dec.flush() {
                 let (_, hit) =
                     apply_stop_step(&mut matcher, &rem, &mut |s| emit(OpenAiDelta::Content(s)));
-                matched = hit.is_some();
+                matched = hit;
             }
-            if !matched {
+            if matched.is_none() {
                 let tail = matcher.finish();
                 if !tail.is_empty() {
                     let _ = emit(OpenAiDelta::Content(tail));
@@ -1718,7 +1738,7 @@ async fn drive_openai_chat_stream_inner(
             let _ = sx.flush().await;
         }
     }
-    let finish = if matched {
+    let finish = if matched.is_some() {
         "stop"
     } else if tc_count > 0 {
         "tool_calls"
@@ -1727,7 +1747,7 @@ async fn drive_openai_chat_stream_inner(
     } else {
         "stop"
     };
-    (count, finish)
+    (count, finish, matched)
 }
 
 // ---- OpenAI /v1/completions ----
@@ -1834,6 +1854,85 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
 
 // ---- OpenAI /v1/chat/completions ----
 
+async fn collect_chat_text(
+    job: &Job,
+    stop_seqs: Vec<String>,
+    rx: mpsc::UnboundedReceiver<u32>,
+) -> (usize, &'static str, Option<String>, String, String) {
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let (n, finish, matched) = drive_openai_chat_stream_inner(
+        &job.tok,
+        job.split_reasoning,
+        false,
+        job.is_inkling,
+        job.inkling_thinking_open,
+        job.max_new,
+        stop_seqs,
+        rx,
+        None,
+        &mut |delta| {
+            match delta {
+                OpenAiDelta::Content(s) => text.push_str(&s),
+                OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                OpenAiDelta::ToolCall { .. } => unreachable!("Qwen4/Inkling tools handled separately"),
+            }
+            true
+        },
+    )
+    .await;
+    (n, finish, matched, reasoning, text)
+}
+
+pub async fn collect_anthropic_text_message(
+    tok: &tokenizer::Tokenizer,
+    split_reasoning: bool,
+    max_new: usize,
+    stop_seqs: Vec<String>,
+    rx: mpsc::UnboundedReceiver<u32>,
+) -> Value {
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let (n, finish, matched) = drive_openai_chat_stream_inner(
+        tok,
+        split_reasoning,
+        false,
+        false,
+        false,
+        max_new,
+        stop_seqs,
+        rx,
+        None,
+        &mut |delta| {
+            match delta {
+                OpenAiDelta::Content(s) => text.push_str(&s),
+                OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                OpenAiDelta::ToolCall { .. } => unreachable!(),
+            }
+            true
+        },
+    )
+    .await;
+    let mut blocks = Vec::new();
+    if !reasoning.is_empty() {
+        blocks.push(json!({"type": "thinking", "thinking": reasoning, "signature": ""}));
+    }
+    if !text.is_empty() || blocks.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    let (stop_reason, stop_seq_val) = match matched {
+        Some(s) => ("stop_sequence", Value::String(s)),
+        None if finish == "length" => ("max_tokens", Value::Null),
+        None => ("end_turn", Value::Null),
+    };
+    json!({
+        "content": blocks,
+        "stop_reason": stop_reason,
+        "stop_sequence": stop_seq_val,
+        "output_tokens": n,
+    })
+}
+
 async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -1897,14 +1996,14 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(resp)
     } else if job.is_qwen4 {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut phase = Qwen4Phase::new(&job.tok, job.qwen4_thinking_open);
+        let mut phase = ChatPhase::new(&job.tok, job.qwen4_thinking_open);
         let mut c_dec = Utf8Decoder::new();
         let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
         let mut matched_stop = false;
         while let Some(t) = rx.recv().await {
             ids.push(t);
-            if matches!(phase.step(t), Qwen4Action::Content) && !matcher.is_empty() {
+            if matches!(phase.step(t), ChatAction::Content) && !matcher.is_empty() {
                 if let Some(d) = c_dec.push_token(&job.tok, t) {
                     if matches!(matcher.push(&d), StopStep::Matched { .. }) {
                         matched_stop = true;
@@ -2051,21 +2150,19 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         })))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut text = String::new();
-        let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
-            text.push_str(&d);
-            true
-        })
-        .await;
+        let (n, finish, _, reasoning, text) = collect_chat_text(&job, stop_seqs, rx).await;
         guard.disarm();
-        let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
+        let mut msg = json!({"role": "assistant", "content": text});
+        if !reasoning.is_empty() {
+            msg["reasoning_content"] = Value::String(reasoning);
+        }
         let cached = job.cached_tokens.load(Ordering::Acquire);
         Ok(full_json(json!({
             "id": id,
             "object": "chat.completion",
             "created": unix_now(),
             "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+            "choices": [{"index": 0, "message": msg,
                          "finish_reason": finish}],
             "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
                       "total_tokens": job.prompt_tokens + n,
@@ -2094,9 +2191,9 @@ async fn sse_openai(
         return;
     }
     let sx_emit = sx.clone();
-    let (n, finish) = drive_openai_chat_stream_inner(
+    let (n, finish, _) = drive_openai_chat_stream_inner(
         &job.tok,
-        job.is_qwen4,
+        job.split_reasoning,
         job.qwen4_thinking_open,
         job.is_inkling,
         job.inkling_thinking_open,
@@ -2240,38 +2337,40 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(resp)
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut ids: Vec<u32> = Vec::new();
-        while let Some(t) = rx.recv().await {
-            ids.push(t);
-        }
-        guard.disarm();
-        let finish = if ids.len() >= job.max_new { "length" } else { "stop" };
-        let (reasoning, content, tool_calls) = if job.is_qwen4 {
-            let parsed = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
-            let calls: Vec<(usize, String, Value)> = parsed
-                .tool_calls
-                .into_iter()
-                .enumerate()
-                .map(|(i, (n, a))| (i, n, Value::Object(a)))
-                .collect();
-            (parsed.reasoning_content, parsed.content, calls)
-        } else if job.is_inkling {
-            let parsed = crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open);
-            let calls: Vec<(usize, String, Value)> = parsed
-                .tool_calls
-                .into_iter()
-                .enumerate()
-                .map(|(i, (n, a))| (i, n, Value::Object(a)))
-                .collect();
-            (parsed.reasoning_content, parsed.content, calls)
+        let (n, finish, mut output) = if job.is_qwen4 || job.is_inkling {
+            let mut ids: Vec<u32> = Vec::new();
+            while let Some(t) = rx.recv().await {
+                ids.push(t);
+            }
+            let finish = if ids.len() >= job.max_new { "length" } else { "stop" };
+            let (reasoning, content, calls) = if job.is_qwen4 {
+                let parsed = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+                let calls: Vec<(usize, String, Value)> = parsed
+                    .tool_calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (n, a))| (i, n, Value::Object(a)))
+                    .collect();
+                (parsed.reasoning_content, parsed.content, calls)
+            } else {
+                let parsed = crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open);
+                let calls: Vec<(usize, String, Value)> = parsed
+                    .tool_calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (n, a))| (i, n, Value::Object(a)))
+                    .collect();
+                (parsed.reasoning_content, parsed.content, calls)
+            };
+            (ids.len(), finish, crate::responses::build_output_items(reasoning.as_deref(), content.as_deref(), &calls))
         } else {
-            (None, Some(job.tok.decode(&ids).unwrap_or_default()), Vec::new())
+            let (n, finish, _, reasoning, text) = collect_chat_text(&job, Vec::new(), rx).await;
+            (n, finish, crate::responses::build_output_items(Some(&reasoning), Some(&text), &[]))
         };
-        let mut output = crate::responses::build_output_items(reasoning.as_deref(), content.as_deref(), &tool_calls);
+        guard.disarm();
         stamp_output_ids(&mut output);
         let incomplete = finish == "length";
         let cached = job.cached_tokens.load(Ordering::Acquire);
-        let n = ids.len();
         Ok(full_json(json!({
             "id": id,
             "object": "response",
@@ -2368,9 +2467,9 @@ async fn sse_responses(
     let mut done_items: Vec<Value> = Vec::new();
     let sx_emit = sx.clone();
 
-    let (n, finish) = drive_openai_chat_stream_inner(
+    let (n, finish, _) = drive_openai_chat_stream_inner(
         &job.tok,
-        job.is_qwen4,
+        job.split_reasoning,
         job.qwen4_thinking_open,
         job.is_inkling,
         job.inkling_thinking_open,
@@ -2588,7 +2687,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
     } else if job.is_qwen4 || job.is_inkling {
         use crate::inkling_chat::{InklingPhase, InklingStep};
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut phase = job.is_qwen4.then(|| Qwen4Phase::new(&job.tok, job.qwen4_thinking_open));
+        let mut phase = job.is_qwen4.then(|| ChatPhase::new(&job.tok, job.qwen4_thinking_open));
         let mut ip = job.is_inkling.then(|| InklingPhase::new(&job.tok, job.inkling_thinking_open));
         let mut c_dec = Utf8Decoder::new();
         let mut matcher = StopMatcher::new(stop_seqs.clone());
@@ -2597,7 +2696,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         while let Some(t) = rx.recv().await {
             ids.push(t);
             let in_content = if let Some(ref mut p) = phase {
-                matches!(p.step(t), Qwen4Action::Content)
+                matches!(p.step(t), ChatAction::Content)
             } else if let Some(ref mut ik) = ip {
                 match ik.step(t) {
                     InklingStep::Done => break,
@@ -2677,26 +2776,17 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         })))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut text = String::new();
-        let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
-            text.push_str(&d);
-            true
-        })
-        .await;
+        let parsed = collect_anthropic_text_message(&job.tok, job.split_reasoning, job.max_new, stop_seqs, rx).await;
         guard.disarm();
-        let (stop_reason, stop_seq_val) = match matched {
-            Some(s) => ("stop_sequence", Value::String(s)),
-            None if n >= job.max_new => ("max_tokens", Value::Null),
-            None => ("end_turn", Value::Null),
-        };
+        let n = parsed["output_tokens"].as_u64().unwrap_or(0);
         Ok(full_json(json!({
             "id": id,
             "type": "message",
             "role": "assistant",
             "model": model,
-            "content": [{"type": "text", "text": text}],
-            "stop_reason": stop_reason,
-            "stop_sequence": stop_seq_val,
+            "content": parsed["content"],
+            "stop_reason": parsed["stop_reason"],
+            "stop_sequence": parsed["stop_sequence"],
             "usage": {"input_tokens": job.prompt_tokens, "output_tokens": n}
         })))
     }
@@ -2725,14 +2815,14 @@ async fn sse_anthropic(
         return;
     }
 
-    if job.is_qwen4 || job.is_inkling {
+    if job.split_reasoning || job.is_inkling {
         // Track current open Anthropic block: 0 = none, 1 = thinking, 2 = text
         let mut cur_kind: u8 = 0;
         let mut next_idx: usize = 0;
         let sx_emit = sx.clone();
-        let (n, finish) = drive_openai_chat_stream_inner(
+        let (n, finish, matched_seq) = drive_openai_chat_stream_inner(
             &job.tok,
-            job.is_qwen4,
+            job.split_reasoning,
             job.qwen4_thinking_open,
             job.is_inkling,
             job.inkling_thinking_open,
@@ -2823,11 +2913,6 @@ async fn sse_anthropic(
             )).await;
             let _ = sx.send_now(fmt_ev("content_block_stop", json!({"type": "content_block_stop", "index": 0}))).await;
         }
-        let matched_seq = if finish == "stop" && stop_seqs.len() == 1 && n < job.max_new {
-            Some(stop_seqs[0].clone())
-        } else {
-            None
-        };
         let (stop_reason, stop_seq_val) = if finish == "tool_calls" {
             ("tool_use", Value::Null)
         } else if let Some(s) = matched_seq {
