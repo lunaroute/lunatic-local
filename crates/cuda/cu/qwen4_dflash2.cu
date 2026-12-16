@@ -120,23 +120,23 @@ LF_KERNEL(q4_df2_conv_op, Q4Df2ConvArgs) {
         for (int tap = 0; tap < kern; ++tap) {
             if (t >= tap) {
                 float k = lf_bf(base_side[tap * h + c]) + lf_bf(dyn_t[tap * ng + grp]);
-                acc = fmaf(k, lf_bf(a.x_in[(int64_t)(t - tap) * h + c]), acc);
+                acc = fmaf(k, lf_bf(a.x_in[(int64_t)(tok - tap) * h + c]), acc);
             }
         }
         if (a.side == 1 && a.residual != nullptr) {
-            acc += lf_bf(a.residual[(int64_t)t * h + c]);
-            a.out_res[(int64_t)t * h + c] = lf_tobf(acc);
+            acc += lf_bf(a.residual[(int64_t)tok * h + c]);
+            a.out_res[(int64_t)tok * h + c] = lf_tobf(acc);
             ss = fmaf(acc, acc, ss);
         } else {
-            a.out_conv[(int64_t)t * h + c] = lf_tobf(acc);
+            a.out_conv[(int64_t)tok * h + c] = lf_tobf(acc);
         }
     }
     if (a.side == 1 && a.residual != nullptr && a.norm_w != nullptr) {
         float tot = lf_block_sum<8>(ss, s_red);
         float rrms = rsqrtf(tot / (float)h + a.eps);
         for (int c = tid; c < h; c += (int)blockDim.x) {
-            float v = lf_bf(a.out_res[(int64_t)t * h + c]);
-            a.out_conv[(int64_t)t * h + c] = lf_tobf(v * rrms * lf_bf(a.norm_w[c]));
+            float v = lf_bf(a.out_res[(int64_t)tok * h + c]);
+            a.out_conv[(int64_t)tok * h + c] = lf_tobf(v * rrms * lf_bf(a.norm_w[c]));
         }
     }
     lf_pdl_launch();
@@ -153,7 +153,7 @@ LF_KERNEL(q4_df2_kv_commit, Q4Df2AttnArgs) {
     int t = (int)blockIdx.y;
     int b = (int)blockIdx.z;
     int cnt = a.d_count ? a.d_count[b] : a.count;
-    if (kh >= a.nkv || t >= cnt) {
+    if (kh >= a.nkv || t >= cnt || t < cnt - a.win) {
         lf_pdl_launch();
         return;
     }
@@ -164,7 +164,7 @@ LF_KERNEL(q4_df2_kv_commit, Q4Df2AttnArgs) {
         lf_pdl_launch();
         return;
     }
-    int base_pos = a.d_pos ? (a.d_pos[b] - cnt) : a.pos_offset;
+    int base_pos = a.d_pos ? a.d_pos[b] - (a.d_count ? cnt : 0) : a.pos_offset;
     int pos = base_pos + t;
     if (pos < 0) {
         lf_pdl_launch();
@@ -317,8 +317,9 @@ LF_KERNEL(q4_df2_attn_ring, Q4Df2AttnArgs) {
         for (int j = 0; j < 4; ++j) acc[j] = fmaf(acc[j], al, w * lf_bf(vp[j]));
     }
 
-    // 2. Causal noise tokens `[0 .. t]`
-    for (int jn = 0; jn <= t; ++jn) {
+    // 2. Noise tokens (`0..=t` when causal, `0..count` when noncausal)
+    int noise_len = a.causal ? t + 1 : a.count;
+    for (int jn = 0; jn < noise_len; ++jn) {
         const bf16_t* kp = a.k_noise + ((int64_t)(tok_base + jn) * a.nkv + kh) * hd + lane * 4;
         const bf16_t* vp = a.v_noise + ((int64_t)(tok_base + jn) * a.nkv + kh) * hd + lane * 4;
         float dot = 0.f;
@@ -341,6 +342,83 @@ LF_KERNEL(q4_df2_attn_ring, Q4Df2AttnArgs) {
     lf_pdl_launch();
 }
 
+// Paired-head parallel sliding-window DFlash2 ring attention (`16` 16-lane key groups x `2` Q heads per CTA).
+template <int NH, int NKV, bool CAUSAL>
+LF_DEV void q4_df2_attn_ring_pair(const Q4Df2AttnArgs& a) {
+    constexpr int G = 16, Q = 2;
+    __shared__ float ma[Q][G], mass[Q][G], numer[Q][G][128], weight[Q][G];
+    lf_pdl_wait();
+    const int tid = threadIdx.x, i = tid / 16, lane = tid % 16;
+    const int h = blockIdx.x * Q, t = blockIdx.y, b = blockIdx.z;
+    const int kh = h / (NH / NKV);
+    const int ctx = a.d_pos ? a.d_pos[b] : a.pos_offset;
+    const int slot = a.d_slot_ids ? a.d_slot_ids[b] : 0;
+    const int first = max(0, ctx + t - 2047);
+    const int end = ctx + (CAUSAL ? t + 1 : a.count);
+    const int base = ((b * a.count + t) * NH + h) * 128;
+    float q[Q][8], acc[Q][8] = {}, m[Q], z[Q] = {};
+#pragma unroll
+    for (int r = 0; r < Q; ++r) {
+        m[r] = -FLT_MAX;
+        const uint4 raw = *(const uint4*)(a.q_raw + base + r * 128 + lane * 8);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            q[r][j] = lf_bf(((const bf16_t*)&raw)[j]) * rsqrtf(128.f);
+    }
+#pragma unroll 4
+    for (int p = first + i; p < end; p += G) {
+        const bool noise = p >= ctx;
+        const int row = noise ? b * a.count + p - ctx : slot * 2048 + (p & 2047);
+        const int offset = (row * NKV + kh) * 128 + lane * 8;
+        const uint4 k = *(const uint4*)((noise ? a.k_noise : a.k_ring) + offset);
+        const uint4 v = *(const uint4*)((noise ? a.v_noise : a.v_ring) + offset);
+#pragma unroll
+        for (int r = 0; r < Q; ++r) {
+            float dot = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) dot = fmaf(q[r][j], lf_bf(((const bf16_t*)&k)[j]), dot);
+#pragma unroll
+            for (int delta = 8; delta; delta >>= 1)
+                dot += __shfl_xor_sync(0xffffu << (tid & 16), dot, delta, 16);
+            const float next = fmaxf(m[r], dot);
+            const float alpha = expf(m[r] - next), prob = expf(dot - next);
+            z[r] = fmaf(z[r], alpha, prob);
+            m[r] = next;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][j] = fmaf(acc[r][j], alpha, prob * lf_bf(((const bf16_t*)&v)[j]));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Q; ++r) {
+        if (lane == 0) { ma[r][i] = m[r]; mass[r][i] = z[r]; }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) numer[r][i][lane * 8 + j] = acc[r][j];
+    }
+    __syncthreads();
+    if (tid < Q * 32) {
+        const int r = tid / 32, j = tid & 31;
+        const float mx = lf_warp_max(j < G ? ma[r][j] : -FLT_MAX);
+        const float v = j < G ? expf(ma[r][j] - mx) : 0.f;
+        const float den = lf_warp_sum(j < G ? mass[r][j] * v : 0.f);
+        if (j < G) weight[r][j] = v / den;
+    }
+    __syncthreads();
+    const int r = tid / 128, d = tid % 128;
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < G; ++j) sum = fmaf(numer[r][j][d], weight[r][j], sum);
+    a.out_bf16[base + tid] = lf_tobf(sum);
+    lf_pdl_launch();
+}
+
+LF_KERNEL(q4_df2_attn_ring_g8, Q4Df2AttnArgs) {
+    q4_df2_attn_ring_pair<16, 2, true>(a);
+}
+
+LF_KERNEL(q4_df2_attn_ring_g4, Q4Df2AttnArgs) {
+    q4_df2_attn_ring_pair<32, 8, false>(a);
+}
+
 // 6a. DFlash2 Top-16 Stage 1 (32 parallel CTAs per step -> 224 CTAs saturating all 170 SMs!):
 //     Each CTA scans `sl_len / 32` floats and writes its local top-16 `(val, raw_col)` into
 //     `part_vals = top_vals` (`[steps, 32 * 16]`) and `part_ids = top_ids` (`[steps, 32 * 16]`).
@@ -360,12 +438,12 @@ LF_KERNEL(q4_df2_topk16_stage1, Q4Df2SelectArgs) {
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
-    int n = a.sl_len;
+    int n = a.sl_ids ? a.sl_len : a.valid_vocab;
     int n_chunks = (int)gridDim.x;
     int c_len = (n + n_chunks - 1) / n_chunks;
     int c_beg = chunk * c_len;
     int c_end = min(n, c_beg + c_len);
-    const float* row = a.logits_f32 + (int64_t)step * n;
+    const float* row = a.logits_f32 + (int64_t)step * a.sl_len;
     int K = a.top_k; // 16
     int64_t out_base = ((int64_t)step * n_chunks + chunk) * K;
 
@@ -616,7 +694,11 @@ LF_KERNEL(q4_df2_selector_walk, Q4Df2SelectArgs) {
                 }
                 dot = lf_warp_sum(dot);
                 if (lane == 0) {
-                    s_scores[k] = a.top_vals[(int64_t)s_idx * K + k] + dot;
+                    float score = a.top_vals[(int64_t)s_idx * K + k] + dot;
+                    if (a.post_softcap > 0.f) {
+                        score = a.post_softcap * tanhf(score / a.post_softcap);
+                    }
+                    s_scores[k] = score;
                 }
             }
         }
@@ -630,6 +712,11 @@ LF_KERNEL(q4_df2_selector_walk, Q4Df2SelectArgs) {
                     best_s = s_scores[k];
                     best_k = k;
                 }
+            }
+            if (a.confidences) {
+                float mass = 0.f;
+                for (int k = 0; k < K; ++k) mass += __expf(s_scores[k] - best_s);
+                a.confidences[b * a.steps + step] = 1.f / mass;
             }
             int chosen = a.top_ids[(int64_t)s_idx * K + best_k];
             s_pred_tok = chosen;

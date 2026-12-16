@@ -113,6 +113,23 @@ pub struct MtpShortlist {
     pub vocab_size: usize,
 }
 
+pub(crate) fn df2_static_ids(dir: &Path, cfg: &Inkling2Config) -> Result<Option<Vec<u32>>> {
+    let path = dir.join("mtp.safetensors");
+    let Some(m) = &cfg.mtp else { return Ok(None) };
+    if !path.is_file() || crate::runner::env_flag("INK_FULL_MTP") {
+        return Ok(None);
+    }
+    let st = Safetensors::open_file(&path)?;
+    let key = "markov_head.markov_w1.weight";
+    if !st.has(key) {
+        return Ok(None);
+    }
+    let t = &cfg.text;
+    let rows = st.get(key, Dtype::Bf16, &[t.vocab_size, m.markov_rank])?;
+    const CAP: usize = 61_440;
+    Ok(Some(crate::host::markov_top_ids(rows, m.markov_rank, t.unpadded_vocab_size, CAP)))
+}
+
 impl MtpShortlist {
     #[allow(clippy::too_many_arguments)]
     pub fn build(
@@ -202,13 +219,9 @@ impl MtpShortlist {
             let row_bytes = rank * 2;
             let mut scored: Vec<(f32, usize)> = (0..n_valid)
                 .map(|v| {
-                    let mut ssq = 0.0_f32;
-                    if (v + 1) * row_bytes <= mw1_bf16_bytes.len() {
-                        for ch in mw1_bf16_bytes[v * row_bytes..(v + 1) * row_bytes].chunks_exact(2) {
-                            let x = bf16::from_bits(u16::from_le_bytes([ch[0], ch[1]])).to_f32();
-                            ssq += x * x;
-                        }
-                    }
+                    let norm = mw1_bf16_bytes
+                        .get(v * row_bytes..(v + 1) * row_bytes)
+                        .map_or(0.0, crate::host::markov_row_norm);
                     let fb = if use_fb {
                         bf16::from_bits(u16::from_le_bytes([fb_host[v * 2], fb_host[v * 2 + 1]])).to_f32().max(-4.0) * 0.35
                     } else {
@@ -220,7 +233,7 @@ impl MtpShortlist {
                         0.0_f32
                     };
                     let ascii_bonus = if is_ascii_bpe[v] { ascii_w } else { 0.0_f32 };
-                    (pin + ssq.sqrt() + ascii_bonus + fb, v)
+                    (pin + norm + ascii_bonus + fb, v)
                 })
                 .collect();
             scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));

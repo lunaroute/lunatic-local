@@ -100,6 +100,37 @@ fn sm121a_capabilities_and_cgroup_budget_guards() {
     assert!(!parse_unbounded_cgroup_v2("1:name=systemd:/\n", tmp.path()));
 }
 
+#[test]
+fn df2_candidate_prior_excludes_padding_and_orders_equal_norms_by_id() {
+    use half::bf16;
+    let values = [3.0f32, 4.0, 0.0, 5.0, 6.0, 0.0, 100.0, 100.0];
+    let bytes: Vec<_> = values.iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect();
+    assert_eq!(cuda::host::markov_top_ids(&bytes, 2, 3, 2), [0, 2]);
+    assert_eq!(cuda::host::markov_top_ids(&bytes, 2, 3, 3), [0, 1, 2]);
+}
+
+#[test]
+fn qwen_prior_populates_every_projection_row() {
+    use std::collections::HashSet;
+    for static_len in [36_864usize, 57_344usize] {
+        let dyn_len = 4_096usize;
+        let total_len = static_len + dyn_len;
+        let mut scored: Vec<_> = (1..=total_len as u32).map(|id| (id as f32, id)).collect();
+        let ids = cuda::host::finish_qwen_prior(vec![0], &mut scored, static_len, dyn_len);
+        assert_eq!(ids.len(), total_len);
+        assert_eq!(ids[0], 0);
+        assert!(ids[1..static_len].iter().copied().eq(dyn_len as u32 + 2..=total_len as u32));
+        assert!(ids[static_len..].iter().copied().eq(2..=dyn_len as u32 + 1));
+
+        for row in &mut scored {
+            row.0 = 1.0;
+        }
+        let ids = cuda::host::finish_qwen_prior(vec![0], &mut scored, static_len, dyn_len);
+        assert_eq!(ids.len(), total_len);
+        assert_eq!(ids.iter().copied().collect::<HashSet<_>>().len(), total_len);
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn embedded_cubins_match_the_build_targets() {
@@ -140,6 +171,7 @@ fn embedded_cubins_expose_all_required_elf_entrypoints_without_gpu() -> Result<(
         "ink2_gqa_verify_tc_splitk",
         "ink2_sconv_2d_fwd",
         "ink2_sconv_commit_batched",
+        "ink2_df2_pack_taps",
         "ink2_mtp_mix_rmsnorm",
         "ink2_mtp_rnn_fused_step",
         "ink2_mtp_base_max",
@@ -315,6 +347,7 @@ fn cubins_load_all_ink2_kernels_on_device() -> Result<()> {
         "ink2_gqa_prefill_tc",
         "ink2_gqa_decode_g3_splitk",
         "ink2_sconv_2d_fwd",
+        "ink2_df2_pack_taps",
         "ink2_mtp_mix_rmsnorm",
     ] {
         assert!(kernels.has(req), "missing kernel {req}");
@@ -488,6 +521,107 @@ fn cubins_load_all_ink2_kernels_on_device() -> Result<()> {
     assert!(mid_mx.iter().any(|&v| bf16::from_bits(v).to_f32().abs() > 1e-5), "MXFP8 w13 output all zero");
     assert!(mid_mx.iter().all(|&v| bf16::from_bits(v).to_f32().is_finite()), "MXFP8 w13 NaN/Inf");
 
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn inkling_clips_scaled_queries_and_relative_vectors() -> Result<()> {
+    use cuda::params::{Ink2AttnPrepArgs, Ink2QkClipArgs};
+    use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+    use half::bf16;
+
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+    let upload = |v: &[f32]| -> Result<DeviceBuffer> {
+        let buf = DeviceBuffer::alloc(&ctx, v.len() * 2)?;
+        let bits: Vec<_> = v.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
+        buf.write(0, bytemuck::cast_slice(&bits))?;
+        Ok(buf)
+    };
+    let vectors = |dim: usize| {
+        let mut x = vec![0.; 2 * dim];
+        let mut scale = vec![1.; 2 * dim];
+        x[0] = 1.5;
+        x[dim - 1] = 2.;
+        x[dim] = 6.;
+        x[2 * dim - 1] = 8.;
+        scale[0] = -4.;
+        scale[dim - 1] = 4.;
+        scale[dim] = 0.5;
+        scale[2 * dim - 1] = 0.25;
+        (x, scale)
+    };
+    let hd = 128;
+    let (q, qs) = vectors(hd);
+    let q_scale = upload(&qs)?;
+    for dr in [16, 64] {
+        let (r, rs) = vectors(dr);
+        let r_scale = upload(&rs)?;
+        let mut row = [q.as_slice(), &r].concat();
+        row.resize(2 * q.len() + r.len() + 2, 0.);
+        let packed = upload(&row.repeat(2))?;
+        let gate = DeviceBuffer::alloc(&ctx, q.len() * 4)?;
+        let sink = DeviceBuffer::alloc(&ctx, 2 * 2 * 2)?;
+        let qo = DeviceBuffer::alloc(&ctx, q.len() * 4)?;
+        let ro = DeviceBuffer::alloc(&ctx, r.len() * 4)?;
+        let mut prep = Ink2AttnPrepArgs {
+            qpack: packed.ptr(),
+            q_scale: q_scale.ptr(),
+            rel_scale: r_scale.ptr(),
+            q_clipped: qo.ptr(),
+            r_clipped: ro.ptr(),
+            gate_out: gate.ptr(),
+            sink_out: sink.ptr(),
+            tokens: 2,
+            n_heads: 2,
+            head_dim: hd as i32,
+            d_rel: dr as i32,
+            log_floor: 1,
+            log_alpha: 1.,
+            qk_clip: 5.,
+            rel_clip: 5.,
+            clip_eps: 1e-6,
+            ..Default::default()
+        };
+        let cfg = LaunchConfig::new([2, 2, 1], [128, 1, 1], &stream);
+        unsafe { kernels.launch("ink2_attn_prep_fused", &cfg, &mut prep)? };
+        stream.synchronize()?;
+        for (x, scale, sc, out, dim) in [(&q, &qs, &q_scale, &qo, hd), (&r, &rs, &r_scale, &ro, dr)] {
+            let check = |name: &str| -> Result<()> {
+                let mut actual = vec![0u16; 2 * x.len()];
+                out.read(0, bytemuck::cast_slice_mut(&mut actual))?;
+                for (t, tau) in [1., 1. + 2.0f32.ln()].into_iter().enumerate() {
+                    for h in 0..2 {
+                        let range = h * dim..(h + 1) * dim;
+                        let want = model::inkling::l2_clip(&x[range.clone()], Some(&scale[range]), 5.);
+                        for (j, y) in want.into_iter().enumerate() {
+                            let got = bf16::from_bits(actual[(2 * t + h) * dim + j]).to_f32();
+                            assert_eq!(got, bf16::from_f32(y * tau).to_f32(), "{name} dim={dim} t={t} head={h} j={j}");
+                        }
+                    }
+                }
+                Ok(())
+            };
+            check("fused")?;
+            let raw = upload(&x.repeat(2))?;
+            let mut args = Ink2QkClipArgs {
+                x: raw.ptr(), scale: sc.ptr(), out: out.ptr(),
+                tokens: 2, n_heads: 2, dim: dim as i32,
+                log_floor: 1, log_alpha: 1., threshold: 5., eps: 1e-6,
+                ..Default::default()
+            };
+            let cfg = LaunchConfig::new([4, 1, 1], [128, 1, 1], &stream);
+            unsafe { kernels.launch("ink2_qk_l2_clip", &cfg, &mut args)? };
+            stream.synchronize()?;
+            check("standalone")?;
+        }
+    }
     Ok(())
 }
 

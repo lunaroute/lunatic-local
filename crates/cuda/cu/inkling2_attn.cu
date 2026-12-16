@@ -101,53 +101,24 @@ LF_KERNEL(ink2_attn_prep_fused, Ink2AttnPrepArgs) {
             tau = 1.f + a.log_alpha * logf(ratio);
         }
 
-        float q_sq = 0.f;
+        int64_t qi = ((int64_t)tok * a.n_heads + qh) * hd;
+        int64_t ri = ((int64_t)tok * a.n_heads + qh) * a.d_rel;
+        const bf16_t* qs = a.q_scale ? a.q_scale + (int64_t)qh * hd : nullptr;
+        const bf16_t* rs = a.rel_scale ? a.rel_scale + (int64_t)qh * a.d_rel : nullptr;
         for (int d = threadIdx.x; d < hd; d += blockDim.x) {
-            float v = lf_bf(q_src[d]);
-            q_sq += v * v;
-            a.gate_out[((int64_t)tok * a.n_heads + qh) * hd + d] = g_src[d];
+            a.gate_out[qi + d] = g_src[d];
         }
-        q_sq = ink2_block_sum(q_sq, s_red);
-        float q_fac = fminf(1.f, a.qk_clip / ((q_sq > 0.f ? sqrtf(q_sq) : 0.f) + a.clip_eps)) * tau;
-        const bf16_t* qs = a.q_scale ? (a.q_scale + (int64_t)qh * hd) : nullptr;
-        bf16_t* q_dst = a.q_clipped + ((int64_t)tok * a.n_heads + qh) * hd;
-        for (int d = threadIdx.x; d < hd; d += blockDim.x) {
-            float y = lf_bf(q_src[d]) * q_fac;
-            if (qs) y *= lf_bf(qs[d]);
-            q_dst[d] = lf_tobf(y);
+        if (threadIdx.x == 0) {
+            a.sink_out[(int64_t)tok * a.n_heads + qh] = prow[2 * q_dim + r_dim + qh];
         }
 
+        ink2_clip_head<false>(q_src, qs, a.q_clipped + qi, hd, a.qk_clip, a.clip_eps, tau, s_red);
         if (a.d_rel <= 32) {
             if (threadIdx.x < 32) {
-                int lane = threadIdx.x;
-                float rv = (lane < a.d_rel) ? lf_bf(r_src[lane]) : 0.f;
-                float r_sq = lf_warp_sum(rv * rv);
-                float r_fac = fminf(1.f, a.rel_clip / ((r_sq > 0.f ? sqrtf(r_sq) : 0.f) + a.clip_eps)) * tau;
-                if (lane < a.d_rel) {
-                    float ry = rv * r_fac;
-                    if (a.rel_scale) ry *= lf_bf(a.rel_scale[(int64_t)qh * a.d_rel + lane]);
-                    a.r_clipped[((int64_t)tok * a.n_heads + qh) * a.d_rel + lane] = lf_tobf(ry);
-                }
-                if (lane == 0) {
-                    a.sink_out[(int64_t)tok * a.n_heads + qh] = prow[2 * q_dim + r_dim + qh];
-                }
+                ink2_clip_head<true>(r_src, rs, a.r_clipped + ri, a.d_rel, a.rel_clip, a.clip_eps, tau, s_red);
             }
         } else {
-            float r_sq = 0.f;
-            for (int d = threadIdx.x; d < a.d_rel; d += blockDim.x) {
-                float rv = lf_bf(r_src[d]);
-                r_sq += rv * rv;
-            }
-            r_sq = ink2_block_sum(r_sq, s_red);
-            float r_fac = fminf(1.f, a.rel_clip / ((r_sq > 0.f ? sqrtf(r_sq) : 0.f) + a.clip_eps)) * tau;
-            for (int d = threadIdx.x; d < a.d_rel; d += blockDim.x) {
-                float ry = lf_bf(r_src[d]) * r_fac;
-                if (a.rel_scale) ry *= lf_bf(a.rel_scale[(int64_t)qh * a.d_rel + d]);
-                a.r_clipped[((int64_t)tok * a.n_heads + qh) * a.d_rel + d] = lf_tobf(ry);
-            }
-            if (threadIdx.x == 0) {
-                a.sink_out[(int64_t)tok * a.n_heads + qh] = prow[2 * q_dim + r_dim + qh];
-            }
+            ink2_clip_head<false>(r_src, rs, a.r_clipped + ri, a.d_rel, a.rel_clip, a.clip_eps, tau, s_red);
         }
         lf_pdl_launch();
         return;
@@ -1766,10 +1737,11 @@ LF_KERNEL(ink2_gqa_splitk_reduce, Ink2GqaArgs) {
     int eff_splits = num_splits;
     bool simt_g3 = ((a._pad & 0x20000) != 0);
     bool mslot_m1 = ((a._pad & 0x10000) != 0);
+    bool per_row = (a._pad & 0x40000) != 0;
     if (!simt_g3 && (mslot_m1 || a.tokens <= 24)) {
         int base_pos = mslot_m1
             ? a.pos_ptr[tok]
-            : (a.pos_ptr ? a.pos_ptr[0] : a.start_pos);
+            : (a.pos_ptr ? a.pos_ptr[0] : a.start_pos) + (per_row ? tok : 0);
         int k_lo = a.is_local ? max(0, base_pos + 1 - a.sliding_window) : 0;
         int split_k_cap = mslot_m1 ? (base_pos + 1 - k_lo) : (base_pos + 24 - k_lo);
         int split_num_tiles = (split_k_cap + INK2_FA_KT - 1) / INK2_FA_KT;
@@ -1813,10 +1785,11 @@ extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(c
     int kh = blockIdx.x;
     int split = blockIdx.y;
     int b_slot = blockIdx.z;
-    int num_batches = max(1, (int)gridDim.z);
+    bool per_row = (a._pad & 0x40000) != 0;
+    int num_batches = per_row ? 1 : max(1, (int)gridDim.z);
     int num_splits = max(1, a._pad & 0xFFFF);
     int group = a.n_heads / a.n_kv_heads;
-    int sub_tokens = a.tokens / num_batches;
+    int sub_tokens = per_row ? 1 : a.tokens / num_batches;
     int row_base = b_slot * sub_tokens;
     int total_q = sub_tokens * group;
     lf_pdl_wait();
@@ -1834,7 +1807,7 @@ extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(c
     bool mslot_cache = mslot_m1 || num_batches > 1;
     int base_pos = mslot_cache
         ? a.pos_ptr[b_slot]
-        : (a.pos_ptr ? a.pos_ptr[0] : a.start_pos);
+        : (a.pos_ptr ? a.pos_ptr[0] : a.start_pos) + (per_row ? row_base : 0);
     const bf16_t* k_cache_ptr = mslot_cache ? ((const bf16_t* const*)a.k_cache)[b_slot] : a.k_cache;
     const bf16_t* v_cache_ptr = mslot_cache ? ((const bf16_t* const*)a.v_cache)[b_slot] : a.v_cache;
 

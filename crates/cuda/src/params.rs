@@ -1721,8 +1721,10 @@ pub struct Q4Df2AttnArgs {
     pub win: i32,           // 2048
     pub rope_theta: f32,
     pub eps: f32,
+    pub causal: i32,
+    pub _pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<Q4Df2AttnArgs>() == 128);
+const _: () = assert!(std::mem::size_of::<Q4Df2AttnArgs>() == 136);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1748,8 +1750,11 @@ pub struct Q4Df2SelectArgs {
     pub top_k: i32,         // 16
     pub hidden: i32,        // 2048
     pub out_mult: f32,      // 1.0
+    pub valid_vocab: i32,   // valid token count when scoring a padded head
+    pub post_softcap: f32,  // 0 disables post-correction softcap
+    pub confidences: DPtr,  // optional f32 [B, steps]
 }
-const _: () = assert!(std::mem::size_of::<Q4Df2SelectArgs>() == 144);
+const _: () = assert!(std::mem::size_of::<Q4Df2SelectArgs>() == 160);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

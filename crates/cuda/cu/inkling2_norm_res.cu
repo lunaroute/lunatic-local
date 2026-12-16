@@ -75,26 +75,14 @@ LF_KERNEL(ink2_qk_l2_clip, Ink2QkClipArgs) {
     const bf16_t* src = a.x + (int64_t)idx * a.dim;
     bf16_t* dst = a.out + (int64_t)idx * a.dim;
 
-    float sq = 0.f;
-    for (int d = threadIdx.x; d < a.dim; d += blockDim.x) {
-        float v = lf_bf(src[d]);
-        sq += v * v;
-    }
-    sq = ink2_block_sum(sq, s_red);
-    float norm = sq > 0.f ? sqrtf(sq) : 0.f;
     float tau = 1.f;
     if (a.log_floor > 0) {
         int base_pos = a.pos_ptr ? a.pos_ptr[0] : a.start_pos;
         float ratio = fmaxf((float)(base_pos + tok + 1) / (float)a.log_floor, 1.f);
         tau = 1.f + a.log_alpha * logf(ratio);
     }
-    float factor = fminf(1.f, a.threshold / (norm + a.eps)) * tau;
-    const bf16_t* sc = a.scale ? (a.scale + (int64_t)head * a.dim) : nullptr;
-    for (int d = threadIdx.x; d < a.dim; d += blockDim.x) {
-        float y = lf_bf(src[d]) * factor;
-        if (sc) y *= lf_bf(sc[d]);
-        dst[d] = lf_tobf(y);
-    }
+    const bf16_t* sc = a.scale ? a.scale + (int64_t)head * a.dim : nullptr;
+    ink2_clip_head<false>(src, sc, dst, a.dim, a.threshold, a.eps, tau, s_red);
     lf_pdl_launch();
 }
 

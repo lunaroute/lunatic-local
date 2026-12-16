@@ -20,6 +20,17 @@ LF_DEV uint2 ink2_mtp_load_fp8x4_to_bf16(const void* base, int64_t elem_off) {
     return out;
 }
 
+LF_KERNEL(ink2_df2_pack_taps, Ink2MtpMixArgs) {
+    lf_pdl_wait();
+    int tok = blockIdx.x;
+    int tap = blockIdx.y;
+    int width = a.hidden / 8;
+    const uint4* src = (const uint4*)a.taps[tap] + tok * width;
+    uint4* dst = (uint4*)a.out + (tok * a.num_taps + tap) * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) dst[i] = src[i];
+    lf_pdl_launch();
+}
+
 LF_KERNEL(ink2_mtp_mix_rmsnorm, Ink2MtpMixArgs) {
     int tok = blockIdx.x;
     lf_pdl_wait();

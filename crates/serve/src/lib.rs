@@ -560,7 +560,7 @@ impl Engine {
                 let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
                 let runner = cuda::CudaEngine::open_auto(
                     model,
-                    None,
+                    draft_path,
                     ctx_usize,
                     eff_chunk,
                     opts,

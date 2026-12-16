@@ -114,10 +114,50 @@ pub fn parse_unbounded_cgroup_v2(cgroup_text: &str, root: &Path) -> bool {
     true
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn unbounded_host_memory() -> Option<usize> {
     let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     if !parse_unbounded_cgroup_v2(&groups, Path::new("/sys/fs/cgroup")) {
         return None;
     }
     available_host_memory()
+}
+
+pub fn markov_row_norm(row: &[u8]) -> f32 {
+    let mut ssq = 0.0_f32;
+    for ch in row.chunks_exact(2) {
+        let x = half::bf16::from_bits(u16::from_le_bytes([ch[0], ch[1]])).to_f32();
+        ssq += x * x;
+    }
+    ssq.sqrt()
+}
+
+pub fn markov_top_ids(rows: &[u8], rank: usize, valid: usize, count: usize) -> Vec<u32> {
+    let mut scores: Vec<_> = rows
+        .chunks_exact(rank * 2)
+        .take(valid)
+        .enumerate()
+        .map(|(id, row)| (markov_row_norm(row), id as u32))
+        .collect();
+    if scores.len() > count {
+        scores.select_nth_unstable_by(count, |a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scores.truncate(count);
+    }
+    let mut ids: Vec<_> = scores.into_iter().map(|(_, id)| id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Fills both the sorted static shortlist prefix and the initial weakest-first rolling dynamic ring.
+pub fn finish_qwen_prior(mut ids: Vec<u32>, scored: &mut [(f32, u32)], static_len: usize, dyn_len: usize) -> Vec<u32> {
+    let need = static_len - ids.len();
+    let by_score = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0);
+    scored.select_nth_unstable_by(need, by_score);
+    ids.extend(scored[..need].iter().map(|&(_, id)| id));
+    ids.sort_unstable();
+    let tail = &mut scored[need..];
+    tail.select_nth_unstable_by(dyn_len, by_score);
+    tail[..dyn_len].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    ids.extend(tail[..dyn_len].iter().map(|&(_, id)| id));
+    ids
 }

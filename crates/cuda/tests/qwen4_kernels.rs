@@ -75,6 +75,86 @@ fn qwen4_ops_cubin_is_embedded_for_each_build_target() -> Result<()> {
 }
 
 #[test]
+fn qwen4_draft_ring_respects_causal_window_and_physical_slots() -> Result<()> {
+    check_draft_ring::<16, 2>("q4_df2_attn_ring_g8", true)
+}
+
+#[test]
+fn qwen4_draft_ring_inkling_sees_all_noise_rows() -> Result<()> {
+    check_draft_ring::<32, 8>("q4_df2_attn_ring_g4", false)
+}
+
+fn check_draft_ring<const H: usize, const KV: usize>(name: &str, causal: bool) -> Result<()> {
+    use cuda::params::Q4Df2AttnArgs;
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else { return Ok(()) };
+    const W: usize = 2048;
+    const T: usize = 8;
+    const D: usize = 128;
+    let upload = |data: &[u8]| -> Result<DeviceBuffer> {
+        let buf = DeviceBuffer::alloc(&ctx, data.len())?;
+        buf.write(0, data)?;
+        Ok(buf)
+    };
+    let positions = [W as i32, 0];
+    let slots = [1i32, 0];
+    let pos = upload(bytemuck::cast_slice(&positions))?;
+    let ids = upload(bytemuck::cast_slice(&slots))?;
+    let query = |h: usize| (h + 1) as f32 / H as f32;
+    let q: Vec<_> = (0..2 * T * H * D).map(|i| {
+        bf16::from_f32(if i % D == 0 { query(i / D % H) } else { 0.0 }).to_bits()
+    }).collect();
+    let q = upload(bytemuck::cast_slice(&q))?;
+    let kv = |n: usize| -> Result<(DeviceBuffer, DeviceBuffer)> {
+        let mut k = vec![0u16; 2 * n * KV * D];
+        let mut v = k.clone();
+        for row in 0..2 * n {
+            for kh in 0..KV {
+                let offset = (row * KV + kh) * D;
+                let hot = row % n < T;
+                k[offset] = bf16::from_f32(if hot { 128.0 } else { 0.0 }).to_bits();
+                let value = (1 + row / n + 2 * kh + if hot { row % n } else { 0 }) as f32;
+                v[offset..offset + D].fill(bf16::from_f32(value).to_bits());
+            }
+        }
+        Ok((upload(bytemuck::cast_slice(&k))?, upload(bytemuck::cast_slice(&v))?))
+    };
+    let (k, v) = kv(W)?;
+    let (kn, vn) = kv(T)?;
+    let out = DeviceBuffer::alloc(&ctx, 2 * T * H * D * 2)?;
+    let mut args = Q4Df2AttnArgs {
+        q_raw: q.ptr(), k_ring: k.ptr(), v_ring: v.ptr(), k_noise: kn.ptr(), v_noise: vn.ptr(),
+        d_pos: pos.ptr(), d_slot_ids: ids.ptr(), out_bf16: out.ptr(), count: T as i32,
+        nh: H as i32, nkv: KV as i32, hd: D as i32, win: W as i32, causal: causal as i32, ..Default::default()
+    };
+    let cfg = LaunchConfig::new([(H / 2) as u32, T as u32, 2], [256, 1, 1], &stream);
+    unsafe { kernels.launch(name, &cfg, &mut args)?; }
+    stream.synchronize()?;
+    let mut got = vec![0u16; 2 * T * H * D];
+    out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+    for b in 0..2 {
+        for t in 0..T {
+            for h in 0..H {
+                let noise = (1 + b + 2 * (h / (H / KV))) as f64;
+                let visible = if causal { t + 1 } else { T };
+                let mut sum = (0..visible).map(|r| noise + r as f64).sum::<f64>();
+                let mut mass = visible as f64;
+                if b == 0 {
+                    let cold = (W - T) as f64 * (-(query(h) as f64) * (D as f64).sqrt()).exp();
+                    sum += (t + 1..T).map(|r| noise + 1.0 + r as f64).sum::<f64>() + cold * (noise + 1.0);
+                    mass += (T - t - 1) as f64 + cold;
+                }
+                let expected = bf16::from_f32((sum / mass) as f32).to_bits();
+                let offset = ((b * T + t) * H + h) * D;
+                for &bits in &got[offset..offset + D] {
+                    assert!(bits.abs_diff(expected) <= 1, "b={b} t={t} h={h}: {bits} vs {expected}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
     let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
         return Ok(());
