@@ -110,8 +110,12 @@ CARGO_PROFILE_RELEASE_LTO=thin cargo build --release --bin perf_graph
 ./target/release/perf_graph --model models/Qwen3.5-4B-IQ4_XS.gguf --pp 512
 ./target/release/perf_graph --model models/Qwen3.5-4B-IQ4_XS.gguf --dflash models/qwen35-4b-dflash-Q4_K_M.gguf --n-gen 256
 
-# Native NVIDIA Blackwell + Ampere dual-arch CUDA build (embeds both sm_120a & sm_86 cubins, zero cuBLAS/NCCL, no glslc/Vulkan required)
+# CUDA build for x86_64 (sm_120a and sm_86) or Linux AArch64 (DGX Spark, sm_121a).
+# CUDA_ARCHS overrides the embedded list, for example CUDA_ARCHS=sm_120a,sm_86,sm_121a.
 cargo build --release --no-default-features --features cuda --bins
+
+# DGX Spark with CUDA 13 (nvcc must support sm_121a)
+cargo build --locked --release --no-default-features --features cuda --bin perf_inkling --bin lunatic-local
 ```
 
 ### Serve a model
@@ -119,6 +123,12 @@ cargo build --release --no-default-features --features cuda --bins
 ```bash
 # NVIDIA RTX 5090 (CUDA sm_120a): loads Thinking Machines' native safetensors + mtp.safetensors (w<=16 DSpark + SuffixHashTable, zero-cuBLAS, 18.93 GiB / 19,380 MiB VRAM @ 32K default)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
+
+# DGX Spark, native target with the optional Inco Inkling-2-Mini-DFlash2 checkpoint.
+# Both paths must be directories containing config.json and safetensors.
+# One CUDA device, one slot, greedy decoding. Prefix snapshots are disabled in this mode.
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --tp 1 --slots 1 --ctx 32768
+./target/release/perf_inkling --model /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --verify-parity
 
 # NVIDIA RTX 5090 single-user near-lossless overdrive (700–1,001 tok/s on code/structured generation)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768 --spec-margin 0.7

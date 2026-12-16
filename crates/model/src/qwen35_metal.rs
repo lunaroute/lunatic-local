@@ -309,7 +309,7 @@ impl Qwen35MetalEngine {
         start_pos: usize,
         save_final_logits: bool,
     ) -> Result<Vec<f32>> {
-        // Detect trailing `<think>\n</think>\n\n` boundary so multi-turn chats with `reasoning_effort="none"`
+        // Detect trailing `<think>\n\n</think>\n\n` boundary so multi-turn chats with `reasoning_effort="none"`
         // save a prefix checkpoint right at `<|im_start|>assistant\n` (before `<think>`), ensuring 100% prefix match on Turn 2+!
         let think_split = self.think_tok_id.and_then(|tid| {
             let tail_lo = ids.len().saturating_sub(8);

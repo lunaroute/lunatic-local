@@ -413,6 +413,7 @@ pub struct DFlash2Config {
     pub selector_top_k: usize,         // 16
     pub output_multiplier: f32,        // 1.0
     pub final_logit_softcapping: f32,  // 0.0 (disabled)
+    pub softcap_after_correction: bool,
 }
 
 impl DFlash2Config {
@@ -491,9 +492,11 @@ impl DFlash2Config {
         let intermediate_size = u("intermediate_size", None)?;
         let num_attention_heads = u("num_attention_heads", None)?;
         let num_key_value_heads = u("num_key_value_heads", None)?;
+        ensure!(num_attention_heads > 0 && num_key_value_heads > 0, "invalid DFlash2 head counts");
         let head_dim = u("head_dim", Some(hidden_size / num_attention_heads))?;
         let rms_norm_eps = f("rms_norm_eps", 1e-6);
-        let rope_theta = f("rope_theta", 10_000_000.0);
+        let nested_theta = root.pointer("/rope_parameters/rope_theta").and_then(Value::as_f64);
+        let rope_theta = f("rope_theta", nested_theta.unwrap_or(10_000_000.0) as f32);
         let partial_rotary_factor = f("partial_rotary_factor", 1.0);
         let rotary_dim = ((head_dim as f32) * partial_rotary_factor).round() as usize;
         let sliding_window = u("sliding_window", Some(2048))?;
@@ -526,6 +529,8 @@ impl DFlash2Config {
         let selector_top_k = u("selector_top_k", Some(0))?;
         let output_multiplier = f("output_multiplier", 1.0);
         let final_logit_softcapping = f("final_logit_softcapping", 0.0);
+        let softcap_after_correction =
+            df.get("selector_softcap_mode").and_then(Value::as_str) == Some("after_correction");
 
         Ok(Self {
             hidden_size,
@@ -549,7 +554,36 @@ impl DFlash2Config {
             selector_top_k,
             output_multiplier,
             final_logit_softcapping,
+            softcap_after_correction,
         })
+    }
+
+    /// Check the target interface and fixed dimensions of the Inco checkpoint
+    /// before sizing buffers for the shared CUDA kernels.
+    pub fn validate_inkling(&self, target: &crate::config::Inkling2Config) -> Result<()> {
+        let mtp = target.mtp.as_ref().context("Inkling DFlash2 requires target tap metadata")?;
+        ensure!(
+            self.target_layer_ids == mtp.target_layer_ids && self.target_layer_ids.len() == 4
+                && self.block_size == 8 && self.block_size == mtp.block_size,
+            "Inkling DFlash2 block size or target visits do not match the target"
+        );
+        ensure!(
+            self.hidden_size == target.text.hidden_size && self.hidden_size == 2304
+                && self.vocab_size == target.text.vocab_size
+                && (self.mask_token_id as usize) < target.text.unpadded_vocab_size,
+            "Inkling DFlash2 embedding dimensions or mask token do not match the target"
+        );
+        ensure!(
+            self.num_hidden_layers == 5 && self.intermediate_size == 6912
+                && self.num_attention_heads == 32 && self.num_key_value_heads == 8
+                && self.head_dim == 128 && self.rotary_dim == self.head_dim
+                && self.sliding_window == 2048 && !self.is_causal
+                && self.conv_kernel_size == 2 && self.conv_group_size == 16
+                && self.selector_rank == 256 && self.selector_top_k == 16
+                && self.softcap_after_correction && self.final_logit_softcapping > 0.0,
+            "unsupported Inkling DFlash2 attention, convolution or selector geometry"
+        );
+        Ok(())
     }
 
     #[inline]
@@ -565,6 +599,32 @@ impl DFlash2Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_inkling_dflash2_geometry() -> Result<()> {
+        let mut json = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 2304, "vocab_size": 201024, "num_hidden_layers": 5,
+            "intermediate_size": 6912, "num_attention_heads": 32,
+            "num_key_value_heads": 8, "head_dim": 128, "is_causal": false,
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "dflash_config": {
+                "block_size": 8, "target_layer_ids": [5, 23, 41, 48],
+                "mask_token_id": 200056, "conv_kernel_size": 2, "conv_group_size": 16,
+                "selector_rank": 256, "selector_top_k": 16,
+                "selector_softcap_mode": "after_correction", "final_logit_softcapping": 30.0
+            }
+        });
+        let cfg = DFlash2Config::from_json(&json)?;
+        assert_eq!(cfg.rope_theta, 10000.0);
+        assert!(!cfg.is_causal && cfg.softcap_after_correction);
+        assert_eq!(cfg.conv_groups(), 144);
+        assert_eq!(cfg.final_logit_softcapping, 30.0);
+        assert_eq!(cfg.target_layer_ids, [5, 23, 41, 48]);
+        json["num_attention_heads"] = 0.into();
+        assert!(DFlash2Config::from_json(&json).is_err());
+        Ok(())
+    }
 
     #[test]
     fn parses_radixark_qwen4_and_dflash2_configs() -> Result<()> {
@@ -651,6 +711,8 @@ mod tests {
         assert_eq!(df.block_size, 8);
         assert_eq!(df.target_layer_ids, vec![19, 23, 27, 31, 35]);
         assert_eq!(df.conv_groups(), 128);
+        assert_eq!(df.rope_theta, 10_000_000.0);
+        assert!(df.is_causal && !df.softcap_after_correction);
         assert_eq!(df.rotary_dim, 128);
         Ok(())
     }

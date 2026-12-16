@@ -246,13 +246,16 @@ impl Gpu {
                         &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                         None,
                     )?;
+                    // Values are packed in slice order. A shader may override IDs 0
+                    // and 2 while leaving ID 1 at its default.
                     let spec_entries: Vec<vk::SpecializationMapEntry> = spec
                         .iter()
-                        .map(|(id, _)| {
+                        .enumerate()
+                        .map(|(i, (id, _))| {
                             vk::SpecializationMapEntry::default()
                                 .constant_id(*id)
-                                .offset(*id * 4)
-                                .size(4)
+                                .offset((i * size_of::<u32>()) as u32)
+                                .size(size_of::<u32>())
                         })
                         .collect();
                     let spec_data: Vec<u32> = spec.iter().map(|(_, v)| *v).collect();

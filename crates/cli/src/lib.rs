@@ -80,7 +80,7 @@ KEY `serve` OPTIONS:
   --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
-  --draft <DRAFT.gguf>            Speculative draft GGUF (DSpark / MTP drafter)
+  --draft <PATH>                  Draft GGUF or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable automatic speculative decoding / MTP
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
@@ -115,6 +115,7 @@ EXAMPLES:
 
   # Serve Inkling-2-Mini on NVIDIA CUDA (1x RTX 5090/3090 or 2x RTX 3090 PCIe TP=2)
   lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
+  lunatic-local serve /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --slots 1
   lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --devices 0,1 --port 8080 --ctx 32768
 
 See `AGENTS.md` (included in release archives) for complete HTTP JSON schemas and automation patterns.
@@ -140,7 +141,7 @@ OPTIONS:
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
-  --draft <PATH>                  Path to speculative draft `.gguf` (e.g. DSpark GGUF)
+  --draft <PATH>                  Draft GGUF or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
   --n-draft <N>                   Draft tokens proposed per verification step
   --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance

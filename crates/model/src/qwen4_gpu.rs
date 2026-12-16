@@ -647,6 +647,31 @@ struct AttentionBank {
     last_used_tick: u64,
 }
 
+/// Snapshot only committed prefixes. Prompt end has its own exact checkpoint.
+struct PeriodicAnchors {
+    stride: usize,
+    next: usize,
+    end: usize,
+}
+
+impl PeriodicAnchors {
+    fn new(start: usize, tokens: usize, chunk_cap: usize) -> Self {
+        let stride = anchor_stride(chunk_cap);
+        Self { stride, next: start + stride, end: start + tokens }
+    }
+
+    fn after_commit(&mut self, model: &mut Qwen4Gpu, gpu: &Gpu, with_mtp: bool) {
+        let pos = model.tok_hist.len();
+        if pos >= self.next && pos < self.end {
+            if with_mtp {
+                model.mtp_kv_len = pos as u32;
+            }
+            let _ = model.save_periodic_prefill_anchor(gpu, with_mtp);
+            self.next = pos + self.stride;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnchorBank {
     /// `--slots 1`: shares the single live `i_kv_cache` / `i_idx_pool` (`validated against gpu_kv_tokens`).
@@ -807,6 +832,7 @@ pub struct Qwen4Gpu {
     /// Pre-recorded GPU-to-GPU 32 KiB copy from `i_mtp_hc_out` -> `i_mtp_h_in` for chained drafting.
     cmd_copy_mtp_chain: Option<RecordedCmd>,
     prefill: Option<Qwen4Prefill>,
+    prefill_chunk_override: Option<usize>,
     pipes: Vec<Pipe>,
     keep: Vec<Buf>,
     n_state_slots: usize,
@@ -2395,6 +2421,7 @@ impl Qwen4Gpu {
             cmd_copy_res_to_mtp,
             cmd_copy_mtp_chain,
             prefill,
+            prefill_chunk_override: None,
             n_state_slots: n_slots_state,
             live_slot: 0,
             n_qsa_total,
@@ -3553,9 +3580,8 @@ impl Qwen4Gpu {
 
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
-        let chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
-        let periodic_stride = anchor_stride(chunk_cap);
-        let mut last_periodic_pos = pos;
+        let chunk_cap = self.prefill_chunk_cap();
+        let mut anchors = PeriodicAnchors::new(pos, prompt.len(), chunk_cap);
 
         while off < prompt.len() {
             if self.is_cancelled() {
@@ -3579,6 +3605,7 @@ impl Qwen4Gpu {
                 }
                 pos += 1;
                 off += 1;
+                anchors.after_commit(self, gpu, with_mtp && self.has_mtp);
                 if off == prompt.len() {
                     if with_mtp && self.has_mtp {
                         self.mtp_kv_len = pos as u32;
@@ -3663,13 +3690,7 @@ impl Qwen4Gpu {
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
             pos += chunk_n;
             off += chunk_n;
-            if is_middle_chunk && pos.saturating_sub(last_periodic_pos) >= periodic_stride {
-                if with_mtp && self.has_mtp {
-                    self.mtp_kv_len = pos as u32;
-                }
-                let _ = self.save_periodic_prefill_anchor(gpu, with_mtp && self.has_mtp);
-                last_periodic_pos = pos;
-            }
+            anchors.after_commit(self, gpu, with_mtp && self.has_mtp);
         }
 
         // Compute logits + argmax ONLY for the final prompt token (already copied to i_res_hc[0]!)
@@ -3687,9 +3708,21 @@ impl Qwen4Gpu {
     }
 
     pub fn set_prefill_chunk_cap(&mut self, cap: Option<usize>) {
-        if let Some(ref mut pf) = self.prefill {
-            pf.set_chunk_override(cap);
+        self.prefill_chunk_override = cap.map(|v| v.max(8));
+    }
+
+    // The cache cadence also applies on devices without cooperative matrix prefill.
+    fn prefill_chunk_cap(&self) -> usize {
+        let limit = self.prefill.as_ref().map_or(PF_CHUNK, |pf| pf.n_cap);
+        if let Some(cap) = self.prefill_chunk_override {
+            return cap.min(limit);
         }
+        for var in ["QWEN4_PF_CHUNK", "LUNATIC_PREFILL_CHUNK"] {
+            if let Some(cap) = std::env::var(var).ok().and_then(|s| s.parse::<usize>().ok()).filter(|&v| v >= 8) {
+                return cap.min(limit);
+            }
+        }
+        limit
     }
 
     pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
@@ -3753,6 +3786,7 @@ impl Qwen4Gpu {
                 let mut off = 0usize;
                 let mut nt = 0u32;
                 let m = self.batch_m;
+                let mut anchors = PeriodicAnchors::new(pos0 as usize, prompt.len(), self.prefill_chunk_cap());
                 let keep_last_m1 = !greedy;
                 if m > 1 && self.cmd_batch.is_some() {
                     while off + m <= prompt.len() - usize::from(keep_last_m1) {
@@ -3762,6 +3796,7 @@ impl Qwen4Gpu {
                         self.commit_state(gpu, m)?;
                         for &t in slice { self.tok_hist.push(t); }
                         self.record_kv_written(p as usize, slice, false);
+                        anchors.after_commit(self, gpu, false);
                         nt = preds[m - 1];
                         off += m;
                     }
@@ -3769,6 +3804,7 @@ impl Qwen4Gpu {
                 while off < prompt.len() {
                     let p = pos0 + off as u32;
                     let (pred, _) = self.step(gpu, prompt[off], p)?;
+                    anchors.after_commit(self, gpu, false);
                     nt = pred;
                     off += 1;
                 }
@@ -3920,7 +3956,7 @@ impl Qwen4Gpu {
         }
         self.reset_state(gpu)?;
         let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
-        let chunk_cap = self.prefill.as_ref().unwrap().chunk_cap();
+        let chunk_cap = self.prefill_chunk_cap();
 
         let mut pos = 0usize;
         while pos < total {
@@ -4076,6 +4112,7 @@ impl Qwen4Gpu {
                 pos = pos0 + prompt.len() as u32;
             } else {
                 // Only zero i_mtp_h_in on cold start (pos0 == 0); restored prefixes already staged h_{pos0-1}!
+                let mut anchors = PeriodicAnchors::new(pos0 as usize, prompt.len(), self.prefill_chunk_cap());
                 if pos0 == 0 {
                     gpu.write_buf(&self.keep[self.i_mtp_h_in], &vec![0u8; hc_dim * 4])?;
                 }
@@ -4096,6 +4133,7 @@ impl Qwen4Gpu {
                     }
                     self.record_kv_written(pos as usize, slice, true);
                     gpu.submit_recorded(&self.cmd_copy_res_to_mtp[m - 1])?;
+                    anchors.after_commit(self, gpu, true);
                     next_tok = preds[m - 1];
                     pos += m as u32;
                     off += m;
@@ -4106,6 +4144,7 @@ impl Qwen4Gpu {
                     self.mtp_catchup_staged(gpu, tok, pos)?;
                     self.record_kv_written(pos as usize, &[tok], true);
                     gpu.submit_recorded(&self.cmd_copy_res_to_mtp[0])?;
+                    anchors.after_commit(self, gpu, true);
                     next_tok = pred;
                     pos += 1;
                     off += 1;
@@ -4570,6 +4609,7 @@ impl Qwen4Gpu {
                     gpu.write_buf(&self.keep[self.i_mtp_h_in], &vec![0u8; self.cfg.hc_dim() as usize * 4])?;
                 }
                 let mut last_pred = 0u32;
+                let mut anchors = PeriodicAnchors::new(pos0 as usize, prompt.len(), self.prefill_chunk_cap());
                 for (i, &tok) in prompt.iter().enumerate() {
                     if self.is_cancelled() {
                         bail!("generation cancelled by client");
@@ -4585,6 +4625,7 @@ impl Qwen4Gpu {
                         gpu.submit_recorded(&self.cmd_copy_res_to_mtp[0])?;
                         self.record_kv_written(p as usize, &[tok], true);
                     }
+                    anchors.after_commit(self, gpu, use_mtp);
                     last_pred = pred;
                 }
                 if use_mtp {

@@ -64,16 +64,15 @@ fn qk_l2_clip_heads(
 ) -> Vec<f32> {
     let mut out = vec![0.0_f32; num_heads * dim];
     for h in 0..num_heads {
-        let slice = &x[h * dim..(h + 1) * dim];
-        let sum_sq: f64 = slice.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        let norm = if sum_sq > 0.0 { sum_sq.sqrt() as f32 } else { 0.0 };
-        let factor = (threshold / (norm + eps)).min(1.0) * tau;
-        for d in 0..dim {
-            let mut y = slice[d] * factor;
-            if let Some(sc) = scale {
-                y *= sc[h * dim + d];
-            }
-            out[h * dim + d] = bf(y);
+        let row = &mut out[h * dim..(h + 1) * dim];
+        for (d, y) in row.iter_mut().enumerate() {
+            let i = h * dim + d;
+            *y = x[i] * scale.map_or(1.0, |s| s[i]);
+        }
+        let sum_sq: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let factor = (threshold / (sum_sq.sqrt() as f32 + eps)).min(1.0) * tau;
+        for y in row {
+            *y = bf(*y * factor);
         }
     }
     out

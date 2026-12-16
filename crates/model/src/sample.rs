@@ -25,14 +25,16 @@ pub struct SampleCfg {
     pub top_p: f32,
     /// 0 = disabled; keeps tokens with p >= max_p * min_p (always at least top-1)
     pub min_p: f32,
+    /// Native Qwen4 CUDA sampling subtracts this once for each previously generated ID.
+    pub presence_penalty: f32,
 }
 
 impl Default for SampleCfg {
-    fn default() -> Self { Self { temp: 0.0, top_k: 40, top_p: 0.95, min_p: 0.0 } }
+    fn default() -> Self { Self { temp: 0.0, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 } }
 }
 
 impl SampleCfg {
-    pub fn greedy() -> Self { Self { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 } }
+    pub fn greedy() -> Self { Self { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 } }
 }
 
 /// Sample one token id from `logits` (len = vocab). temp 0 -> argmax.
@@ -359,7 +361,7 @@ mod tests {
         let l = logits_peak_at(7, 100);
         let mut rng = Rng::new(42);
         for _ in 0..32 {
-            let cfg = SampleCfg { temp: 1e-4, top_k: 0, top_p: 1.0, min_p: 0.0 };
+            let cfg = SampleCfg { temp: 1e-4, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
             assert_eq!(sample(&l, &cfg, &mut rng), 7);
         }
     }
@@ -369,7 +371,7 @@ mod tests {
         let l = logits_peak_at(3, 50);
         let mut rng = Rng::new(9);
         for temp in [0.7f32, 1.0, 3.0] {
-            let cfg = SampleCfg { temp, top_k: 1, top_p: 1.0, min_p: 0.0 };
+            let cfg = SampleCfg { temp, top_k: 1, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
             assert_eq!(sample(&l, &cfg, &mut rng), 3);
         }
     }
@@ -380,7 +382,7 @@ mod tests {
         for i in 0..l.len() {
             l[i] = -(i as f32); // descending
         }
-        let cfg = SampleCfg { temp: 1.0, top_k: 5, top_p: 1.0, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 5, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         let mut rng = Rng::new(7);
         for _ in 0..64 {
             let t = sample(&l, &cfg, &mut rng);
@@ -393,7 +395,7 @@ mod tests {
         // one dominant token + long tail: top_p 0.5 must keep only it
         let mut l = vec![0f32; 1000];
         l[0] = 50.0;
-        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 0.5, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 0.5, min_p: 0.0, presence_penalty: 0.0 };
         let mut rng = Rng::new(3);
         for _ in 0..32 {
             assert_eq!(sample(&l, &cfg, &mut rng), 0);
@@ -403,7 +405,7 @@ mod tests {
     #[test]
     fn deterministic_with_seed() {
         let l = logits_peak_at(11, 200);
-        let cfg = SampleCfg { temp: 1.0, top_k: 20, top_p: 0.9, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 20, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
         let mut a = Rng::new(123);
         let mut b = Rng::new(123);
         for _ in 0..10 {
@@ -422,14 +424,14 @@ mod tests {
         for v in &mut l[2..20] {
             *v = 8.0;
         }
-        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.5 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.5, presence_penalty: 0.0 };
         let mut rng = Rng::new(99);
         for _ in 0..128 {
             let tok = sample(&l, &cfg, &mut rng);
             assert!(tok == 0 || tok == 1, "min_p=0.5 leaked low-prob token {tok}");
         }
         // min_p = 1.0 always keeps at least top-1
-        let cfg_max = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 1.0 };
+        let cfg_max = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 1.0, presence_penalty: 0.0 };
         for _ in 0..32 {
             assert_eq!(sample(&l, &cfg_max, &mut rng), 0);
         }
@@ -438,7 +440,7 @@ mod tests {
     fn exact_speculative_rejection_sampling_matches_target_distribution() {
         let raw = [2.4f32, 1.9, 1.3, 0.8, 0.1, -0.7, -2.0, -4.0];
         let f16_row: Vec<u16> = raw.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
-        let cfg = SampleCfg { temp: 0.85, top_k: 6, top_p: 0.92, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 0.85, top_k: 6, top_p: 0.92, min_p: 0.0, presence_penalty: 0.0 };
         let trials = 40_000usize;
 
         let mut base_counts = [0usize; 8];

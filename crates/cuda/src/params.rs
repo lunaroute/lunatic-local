@@ -853,6 +853,7 @@ impl_kargs!(
     Q4QsaArgs,
     Q4MoeArgs,
     Q4ArgmaxArgs,
+    Q4PresenceArgs,
     FlintElemArgs,
     FlintAttnArgs,
     FlintMoeArgs,
@@ -1402,6 +1403,18 @@ const _: () = assert!(std::mem::size_of::<Q4MoeArgs>() == 160);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct Q4PresenceArgs {
+    pub logits: DPtr,    // f32 [rows, vocab]
+    pub first: DPtr,     // u8 [slots, vocab], one-based first visible row, 0 if absent
+    pub penalties: DPtr, // f32 [slots]
+    pub slot_ids: DPtr,  // i32 [rows], null for single sequence
+    pub vocab: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Q4PresenceArgs>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Q4ArgmaxArgs {
     pub logits: DPtr,
     pub part_vals: DPtr,
@@ -1475,6 +1488,8 @@ pub struct FlintMoeArgs {
     pub sw_ds: DPtr,
     pub exp_partials: DPtr,
     pub sh_down: DPtr,
+    pub sh_gate_w: DPtr, // optional shared expert sigmoid gate [dim]
+    pub sh_input: DPtr,  // normalized BF16 input [m, dim]
     pub h_or_bf16: DPtr,
     pub next_norm_w: DPtr,
     pub next_bf16: DPtr,
@@ -1488,7 +1503,7 @@ pub struct FlintMoeArgs {
     pub route_scale: f32,
     pub eps: f32,
 }
-const _: () = assert!(std::mem::size_of::<FlintMoeArgs>() == 168);
+const _: () = assert!(std::mem::size_of::<FlintMoeArgs>() == 184);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1603,7 +1618,7 @@ pub struct Q4QsaPrepArgs {
     pub kv_scales: DPtr,    // half* [ctx, 2 * nkv] (K scales then V scales; 0 if BF16 KV)
     pub idx_k_tail: DPtr,   // f32* [tail_cap, idx_hd]
     pub idx_k_pool: DPtr,   // u8* [max_pools, idx_hd] (FP8 E4M3)
-    pub idx_k_pscale: DPtr, // half* [max_pools]
+    pub idx_k_pscale: DPtr, // half* [max_pools] directly after idx_k_pool, same byte offset in every slot
     pub q_out: DPtr,        // bf16* [M, nh * hd]
     pub gate_out: DPtr,     // bf16* [M, nh * hd]
     pub idx_q_out: DPtr,    // bf16* [M, idx_nh * idx_hd]
@@ -1721,8 +1736,10 @@ pub struct Q4Df2AttnArgs {
     pub win: i32,           // 2048
     pub rope_theta: f32,
     pub eps: f32,
+    pub causal: i32,
+    pub _pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<Q4Df2AttnArgs>() == 128);
+const _: () = assert!(std::mem::size_of::<Q4Df2AttnArgs>() == 136);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1748,8 +1765,11 @@ pub struct Q4Df2SelectArgs {
     pub top_k: i32,         // 16
     pub hidden: i32,        // 2048
     pub out_mult: f32,      // 1.0
+    pub valid_vocab: i32,   // valid token count when scoring a padded head
+    pub post_softcap: f32,  // 0 disables the post-correction cap
+    pub confidences: DPtr,  // optional f32 [B, steps], conditional on the top-k
 }
-const _: () = assert!(std::mem::size_of::<Q4Df2SelectArgs>() == 144);
+const _: () = assert!(std::mem::size_of::<Q4Df2SelectArgs>() == 160);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

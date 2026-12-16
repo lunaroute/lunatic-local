@@ -2,7 +2,7 @@
 //! End-to-end verification of **Qwen3.8-Flash-Next Q8_0** architecture support and
 //! hybrid **Pipeline-Parallel × Tensor-Parallel (`PP × TP`)** native CUDA execution:
 //!
-//! 1. Dual-arch (`sm_86` + `sm_120a`) cubin embedding of all new `PP`, distributed `PLE`,
+//! 1. Check every embedded architecture for the new `PP`, distributed `PLE`,
 //!    `low_rank=320` HC, `gqa_rep=12/16` Sparse-QSA, `512`-expert `top-16` router, and `Q8_0` MoE kernels.
 //! 2. Exact-shape kernel unit tests vs CPU references:
 //!    - `q4_router_top16_softmax` / `stage1` / `stage2` at `n_expert=512, top_k=10`
@@ -178,9 +178,8 @@ fn argmax(v: &[f32]) -> usize {
 
 #[test]
 fn qwen4_pp_kernels_and_topology_unit() {
-    for arch in ["sm_86", "sm_120a"] {
-        let (_, cubins) = cuda::runtime::cubins_for_arch(arch)
-            .unwrap_or_else(|| panic!("missing cubins for {arch}"));
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, cubins) in cuda::CUBIN_TABLES {
         let map: std::collections::HashMap<&str, &[u8]> = cubins.iter().copied().collect();
         for (mod_name, sym) in [
             ("tp_comm", "pp_push_f32"),
@@ -739,7 +738,7 @@ fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
         assert_eq!(t2_toks, ref_t2_toks, "{label}: turn-2 multi-turn decode mismatch");
 
         // 5. Stochastic GPU-sampled MTP decode smoke (zero NaN/panic, deterministic with fixed seed)
-        let scfg = CudaSampleCfg { temp: 0.7, top_p: 0.9, min_p: 0.05, top_k: 32 };
+        let scfg = CudaSampleCfg { temp: 0.7, top_p: 0.9, min_p: 0.05, top_k: 32, presence_penalty: 0.0 };
         eng.reset()?;
         let (s1, _) = eng.generate_stream(&prompt, 6, Some((&scfg, 12345)), &mut |_| true)?;
         eng.reset()?;

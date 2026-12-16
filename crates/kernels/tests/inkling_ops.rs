@@ -564,9 +564,9 @@ fn batched_m4_kernels_and_moe_dedup_match_cpu_ref() {
         (words.into_iter().map(|w| w as i32).collect(), sa, xq)
     };
 
-    // 1. gemv_q8_m at M=3 and M=4 (probing ANV no-spill) vs sequential gemv_ref
-    for m_batch in [3usize, 4usize] {
-        let rows = 32usize;
+    // TWO_ROWS is specialization ID 2, with ID 1 omitted. A 17th row also tests
+    // the tail after one complete 16-row workgroup.
+    for (m_batch, rows) in [(2usize, 17usize), (3, 32), (4, 32)] {
         let k = 512usize;
         let nb = k / 32;
         let raw = det_bytes(rows * nb * 34, 0x100 + m_batch as u64);
@@ -591,11 +591,19 @@ fn batched_m4_kernels_and_moe_dedup_match_cpu_ref() {
         let bp = buf_bytes(&gpu, &params);
         let ba = buf_bytes(&gpu, bytemuck::cast_slice(&q8_all));
         let bs = buf_f32(&gpu, &sa_all);
-        let bo = buf_f32(&gpu, &vec![0.0; m_batch * rows]);
-        let pipe = pipe_q8_m(&gpu, m_batch as u32, &bc, &bp, &ba, &bs, &bo).unwrap();
         let pc = PcQ8 { n_rows: rows as u32, n_blocks: nb as u32, mode: 0 };
-        gpu.run(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), 1).unwrap();
-        assert_close(&format!("gemv_q8 M={m_batch}"), &read_f32(&gpu, &bo, m_batch * rows), &want_all, 1e-4);
+        for two_rows in [false, true] {
+            let bo = buf_f32(&gpu, &vec![f32::NAN; m_batch * rows]);
+            let pipe = pipe_q8_m_rows(&gpu, m_batch as u32, two_rows, &bc, &bp, &ba, &bs, &bo).unwrap();
+            let tile = if two_rows { 16 } else { 8 };
+            gpu.run(&pipe, bytemuck::bytes_of(&pc), pc.n_rows.div_ceil(tile), 1).unwrap();
+            let got = read_f32(&gpu, &bo, m_batch * rows);
+            let label = format!("gemv_q8 M={m_batch} two_rows={two_rows}");
+            if let Some(i) = got.iter().position(|v| !v.is_finite()) {
+                panic!("{label} missing output at {i}");
+            }
+            assert_close(&label, &got, &want_all, 1e-4);
+        }
     }
 
     // 2. OP_ROUTER_DEDUP + gemv_nvfp4_id_m (M=4) with forced 2x/3x/4x shared experts + all-unique

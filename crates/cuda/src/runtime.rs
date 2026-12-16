@@ -52,6 +52,7 @@ pub enum Sm {
     Sm100a,
     Sm103a,
     Sm120a,
+    Sm121a,
     Other(u32),
 }
 
@@ -64,6 +65,7 @@ impl Sm {
             (10, 0) => Self::Sm100a,
             (10, 3) => Self::Sm103a,
             (12, 0) => Self::Sm120a,
+            (12, 1) => Self::Sm121a,
             (a, b) => Self::Other((a.max(0) * 10 + b.max(0)) as u32),
         }
     }
@@ -76,6 +78,7 @@ impl Sm {
             Self::Sm100a => 100,
             Self::Sm103a => 103,
             Self::Sm120a => 120,
+            Self::Sm121a => 121,
             Self::Other(n) => *n,
         }
     }
@@ -88,6 +91,7 @@ impl Sm {
             Self::Sm100a => "sm_100a".into(),
             Self::Sm103a => "sm_103a".into(),
             Self::Sm120a => "sm_120a".into(),
+            Self::Sm121a => "sm_121a".into(),
             Self::Other(n) => format!("sm_{n}"),
         }
     }
@@ -246,6 +250,36 @@ impl Device {
     }
 }
 
+/// Linux counts reclaimable file cache in MemAvailable. Both PLE loaders use
+/// this estimate to decide whether to warm their file-backed tables.
+pub(crate) fn available_host_memory() -> Option<usize> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = info.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    kb.split_whitespace().next()?.parse::<usize>().ok()?.checked_mul(1024)
+}
+
+/// Host-wide MemAvailable can overstate a container's allowance. Only use
+/// the GB10 adjustment when the visible cgroup v2 hierarchy is unbounded.
+fn unbounded_host_memory() -> Option<usize> {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+    if !dir.join("cgroup.controllers").is_file() {
+        return None;
+    }
+    if dir.join("memory.max").is_file() && std::fs::read_to_string(dir.join("memory.max")).ok()?.trim() != "max" {
+        return None;
+    }
+    for component in std::path::Path::new(relative).components() {
+        let std::path::Component::Normal(name) = component else { return None };
+        dir.push(name);
+        if std::fs::read_to_string(dir.join("memory.max")).ok()?.trim() != "max" {
+            return None;
+        }
+    }
+    available_host_memory()
+}
+
 struct CtxInner {
     raw: sys::CUcontext,
     dev: Device,
@@ -288,6 +322,22 @@ impl Context {
         let (mut free, mut total) = (0usize, 0usize);
         check(unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) }, "cuMemGetInfo_v2")?;
         Ok((free, total))
+    }
+
+    /// Space for context admission, before each model's scratch reserve.
+    /// On Spark cuMemGetInfo tracks MemFree and omits reclaimable file pages.
+    /// Keep raw mem_info for telemetry and for all discrete GPUs.
+    pub(crate) fn memory_for_slots(&self) -> Result<usize> {
+        let (free, total) = self.mem_info()?;
+        let device = self.device();
+        if matches!(device.sm(), Ok(Sm::Sm121a))
+            && matches!(device.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED), Ok(1))
+        {
+            if let Some(available) = unbounded_host_memory() {
+                return Ok(available.min(total));
+            }
+        }
+        Ok(free)
     }
 
     /// Enables direct P2P BAR access from `self` into `peer` if supported by hardware/PCIe root complex.
@@ -1130,7 +1180,7 @@ pub fn cubins_for_arch(arch: &str) -> Option<(&'static str, &'static [(&'static 
 }
 
 impl Kernels {
-    /// Automatically selects the matching embedded ELF `.cubin` table from `CUBIN_TABLES` (e.g. `sm_86` or `sm_120a`).
+    /// Automatically selects the matching embedded ELF `.cubin` table from `CUBIN_TABLES`.
     pub fn load_auto(ctx: &Context, sm: Sm) -> Result<Self> {
         let arch = sm.arch_name();
         let Some((_matched_arch, table)) = cubins_for_arch(&arch) else {
@@ -1149,10 +1199,9 @@ impl Kernels {
                 if sm.has_clusters() {
                     let _ = f.allow_nonportable_cluster();
                 }
-                if name.starts_with("ink2_rows_gemm_nt")
-                    || name.starts_with("ink2_rows_gemv_")
-                    || name == "q4_gdn_prefill_chunk32"
-                {
+                // Only the rows kernels opt in to extra dynamic shared memory.
+                // q4_gdn_prefill_chunk32 uses static arrays and launches with zero dynamic bytes.
+                if name.starts_with("ink2_rows_gemm_nt") || name.starts_with("ink2_rows_gemv_") {
                     let _ = f.set_max_dyn_smem(98_304).or_else(|_| f.set_max_dyn_smem(65_536));
                 }
                 funcs.insert(name, f);

@@ -260,7 +260,7 @@ fn cuda_toy_engine_serves_greedy_and_sampled_tokens_without_vulkan() -> anyhow::
     })?;
     assert!(!greedy_toks.is_empty() && n1 >= greedy_toks.len());
 
-    let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0 };
+    let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
     let mut sampled_toks = Vec::new();
     let _ = eng.chat_tokens(&ids, 8, Some((&scfg, 42)), &mut |t| {
         if t == eos || t == 256 {
@@ -399,7 +399,7 @@ fn models_list_includes_standard_fields_and_preserves_existing() {
 }
 
 #[test]
-fn sample_of_honors_seed_and_min_p() {
+fn sample_of_honors_seed_min_p_and_presence_penalty() {
     assert!(serve::http::sample_of(&serde_json::json!({"temperature": 0.0, "seed": 42})).is_none());
 
     let (cfg, seed) = serve::http::sample_of(&serde_json::json!({
@@ -407,6 +407,7 @@ fn sample_of_honors_seed_and_min_p() {
         "top_p": 0.9,
         "top_k": 32,
         "min_p": 0.05,
+        "presence_penalty": -1.25,
         "seed": 12345
     }))
     .unwrap();
@@ -414,6 +415,7 @@ fn sample_of_honors_seed_and_min_p() {
     assert!((cfg.top_p - 0.9).abs() < 1e-6);
     assert_eq!(cfg.top_k, 32);
     assert!((cfg.min_p - 0.05).abs() < 1e-6);
+    assert_eq!(cfg.presence_penalty, -1.25);
     assert_eq!(seed, 12345);
 
     // Negative signed seed is accepted as bit-pattern u64; out-of-range min_p clamps to [0, 1]
@@ -424,6 +426,7 @@ fn sample_of_honors_seed_and_min_p() {
     }))
     .unwrap();
     assert_eq!(cfg2.min_p, 1.0);
+    assert_eq!(cfg2.presence_penalty, 0.0);
     assert_eq!(seed2, u64::MAX);
 }
 
@@ -692,6 +695,96 @@ fn prepare_prompt_matches_system_block_array_token_count() {
     let p_str = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &req_str, vec![], None).unwrap();
     assert_eq!(p_arr.ids, p_str.ids);
     assert!(!p_arr.ids.is_empty());
+}
+
+#[test]
+fn qwen35_chat_closes_an_empty_reasoning_span_like_the_checkpoint() {
+    use serve::http::prepare_prompt;
+    use serve::{GenReq, ModelDialect};
+
+    let tok = make_test_tokenizer(false);
+    let mut req = GenReq {
+        messages: vec![("user".into(), "hi".into())],
+        system: None,
+        max_new: 0,
+        sample: None,
+        stream: false,
+        reasoning_effort: None,
+    };
+    let head = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    let closed = tok.encode(&format!("{head}<think>\n\n</think>\n\n")).unwrap();
+    let plain = tok.encode(head).unwrap();
+    let off = serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}});
+    let disabled = serde_json::json!({"thinking": {"type": "disabled"}});
+    let enabled = serde_json::json!({"thinking": {"type": "enabled"}});
+    for (effort, default, raw, ids) in [
+        (Some("none"), None, None, &closed),
+        (None, Some("off"), None, &closed),
+        (None, None, Some(&off), &closed),
+        (None, Some("high"), Some(&disabled), &closed),
+        (None, Some("none"), Some(&enabled), &plain),
+        (Some("low"), Some("none"), None, &plain),
+        (None, None, None, &plain),
+    ] {
+        req.reasoning_effort = effort.map(str::to_owned);
+        let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], default, &req, vec![], raw).unwrap();
+        assert_eq!(&p.ids, ids);
+    }
+}
+
+#[test]
+fn qwen35_and_flint_chat_route_only_a_leading_reasoning_span() {
+    use serve::http::{drive_openai_chat_stream, OpenAiDelta};
+
+    // The fixture has distinct control IDs for both think markers and both tool markers.
+    let tok = make_test_tokenizer(false);
+    assert!(!tok.is_qwen4());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        for (source, reason, answer, finish) in [
+            ("<think>未完…", "未完…", "", "length"),
+            ("<think>STOP before</think>408STOP", "STOP before", "408", "stop"),
+            ("<think></think>answer", "", "answer", "stop"),
+            ("</think>answer", "", "answer", "stop"),
+            ("plain", "", "plain", "stop"),
+            ("say <think>x</think>", "", "say <think>x</think>", "stop"),
+            ("<think>a</think><think>b</think>", "a", "<think>b</think>", "stop"),
+            ("<think>a</think><tool_call>x</tool_call>!", "a", "<tool_call>x</tool_call>!", "stop"),
+        ] {
+            let ids = tok.encode(source).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            for &t in &ids {
+                tx.send(t).unwrap();
+            }
+            drop(tx);
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            // A matching stop takes precedence even on the last allowed token.
+            let cap = ids.len() + usize::from(finish != "length" && !source.ends_with("STOP"));
+            let (n, why) = drive_openai_chat_stream(
+                &tok,
+                true,
+                false,
+                false,
+                false,
+                cap,
+                vec!["STOP".into()],
+                rx,
+                &mut |delta| {
+                    match delta {
+                        OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                        OpenAiDelta::Content(s) => content.push_str(&s),
+                        OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call for a non-Qwen4 tokenizer"),
+                    }
+                    true
+                },
+            )
+            .await;
+            assert_eq!((n, why), (ids.len(), finish), "{source}");
+            assert_eq!(reasoning, reason, "{source}");
+            assert_eq!(content, answer, "{source}");
+        }
+    });
 }
 
 #[test]

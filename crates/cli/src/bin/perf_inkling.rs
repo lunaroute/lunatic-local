@@ -92,6 +92,13 @@ fn run_cuda(
         tp_size,
         devices_spec,
     )?;
+    let draft_name = if !runner.has_mtp() {
+        "plain"
+    } else if model_path.is_dir() && draft_path.is_some() {
+        "DFlash2"
+    } else {
+        "DSpark"
+    };
     let load_s = t0.elapsed().as_secs_f64();
     let vram_gib = runner.vram_used_bytes() as f64 / (1u64 << 30) as f64;
     println!(
@@ -174,7 +181,8 @@ fn run_cuda(
 
         let t_gen = std::time::Instant::now();
         let eos = tok.eos();
-        let (ans_ids, stats) = runner.generate_stream(&full_ids[head_len..], 64, None, &mut |t| t != eos && t != 200_010)?;
+        let mut is_content = |t| t != eos && t != 200_010;
+        let (ans_ids, stats) = runner.generate_stream(&full_ids[head_len..], 64, None, &mut is_content)?;
         let gen_wall = t_gen.elapsed().as_secs_f64();
         let prefill_total = t_pre_all.elapsed().as_secs_f64() - (gen_wall - stats.prefill_secs);
         let dec_wall = (gen_wall - stats.prefill_secs).max(1e-6);
@@ -199,15 +207,26 @@ fn run_cuda(
             bail!("NIAH failed: expected '739184' in {:?}", ans_txt);
         }
 
-        // Also measure steady-state 128-token DSpark & 32-token plain m=1 decode right at pos ~ total_prompt!
-        let cont_prompt = tok.encode("\nNow write a concise Python binary search function and explain its complexity.<|end_message|><|message_model|><|content_text|>")?;
-        if runner.pos() + cont_prompt.len() + 140 <= ctx {
+        // The sink may stop in the middle of an already committed draft block.
+        // Start a new turn from the visible transcript, as the HTTP server does.
+        // End the assistant turn once, whether generation stopped on a delimiter or at its limit.
+        full_ids.extend(ans_ids.iter().copied().take_while(|&t| is_content(t)));
+        full_ids.extend(tok.encode(concat!(
+            "<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>",
+            "Now write a concise Python binary search function and explain its complexity.",
+            "<|end_message|><|message_model|><|content_text|>",
+        ))?);
+        const FOLLOW: usize = 128;
+        const PLAIN: usize = 32;
+        // Prefill predicts the first token. Each remaining token consumes one position.
+        if full_ids.len() + (FOLLOW - 1) + PLAIN <= ctx {
+            runner.reset()?;
             let t_ds = std::time::Instant::now();
-            let (ds_out, ds_stats) = runner.generate_stream(&cont_prompt, 128, None, &mut |_| true)?;
+            let (ds_out, ds_stats) = runner.generate_stream(&full_ids, FOLLOW, None, &mut |_| true)?;
             let ds_dec = (t_ds.elapsed().as_secs_f64() - ds_stats.prefill_secs).max(1e-6);
             let ds_acc = if ds_stats.drafted > 0 { 100.0 * ds_stats.accepted as f64 / ds_stats.drafted as f64 } else { 0.0 };
             println!(
-                "Long-ctx ({}K) DSpark tg128: {:.2} tok/s ({:.2} ms/tok, accept {}/{} = {:.1}%)",
+                "Long-ctx ({}K) {draft_name} tg{FOLLOW}: {:.2} tok/s ({:.2} ms/tok, accept {}/{} = {:.1}%)",
                 total_prompt / 1024,
                 ds_out.len() as f64 / ds_dec,
                 1000.0 * ds_dec / ds_out.len() as f64,
@@ -217,17 +236,16 @@ fn run_cuda(
             );
             let mut m1_tok = *ds_out.last().unwrap_or(&371);
             let t_m1 = std::time::Instant::now();
-            for _ in 0..32usize {
+            for _ in 0..PLAIN {
                 let p = runner.pos();
-                if p + 1 > ctx { break; }
                 m1_tok = runner.step_m1(m1_tok, p)?;
             }
             let m1_s = t_m1.elapsed().as_secs_f64();
             println!(
-                "Long-ctx ({}K) plain m=1 tg32: {:.2} tok/s ({:.2} ms/tok)",
+                "Long-ctx ({}K) plain m=1 tg{PLAIN}: {:.2} tok/s ({:.2} ms/tok)",
                 total_prompt / 1024,
-                32.0 / m1_s,
-                1000.0 * m1_s / 32.0
+                PLAIN as f64 / m1_s,
+                1000.0 * m1_s / PLAIN as f64
             );
         }
         return Ok(());
@@ -308,7 +326,7 @@ fn run_cuda(
             runner.reset()?;
             let (spec_cont, stats) = runner.generate_stream(&ids, 32, None, &mut |_| true)?;
             println!(
-                "post-{n} DSpark continuation match: {} (accept {}/{} = {:.1}%)",
+                "post-{n} {draft_name} continuation match: {} (accept {}/{} = {:.1}%)",
                 spec_cont == plain_cont,
                 stats.accepted,
                 stats.drafted,
@@ -347,6 +365,12 @@ fn run_cuda(
                 exact_matches += 1;
             }
             let common = p_out.iter().zip(&s_out).take_while(|(a, b)| a == b).count();
+            if !same {
+                println!(
+                    "prompt #{pi}: first mismatch at output {common} (zero based), plain={:?} speculative={:?}",
+                    p_out.get(common), s_out.get(common)
+                );
+            }
             let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
             println!(
                 "prompt #{pi}: exact={same} common={}/{} accept={}/{} ({acc_pct:.1}%)",
@@ -356,18 +380,23 @@ fn run_cuda(
                 stats.drafted
             );
         }
-        println!("5-prompt plain vs DSpark greedy summary: {exact_matches}/5 exact");
+        println!("5-prompt plain vs {draft_name} greedy summary: {exact_matches}/5 exact");
+        if exact_matches != prompts.len() {
+            bail!("greedy verification disagreed with plain decoding");
+        }
         return Ok(());
     }
 
     if pp_len > 0 {
-        let prompt: Vec<u32> = (0..pp_len).map(|i| 371 + (i as u32 % 100)).collect();
+        let mut prompt: Vec<u32> = (0..pp_len).map(|i| 371 + (i as u32 % 100)).collect();
         runner.reset()?;
         let _ = runner.prefill(&prompt, false)?;
         runner.reset()?;
         let n_reps = 3usize;
         let t_pp = std::time::Instant::now();
         for _ in 0..n_reps {
+            // reset() retains the prefix snapshot. Force every timed pass to process all rows.
+            prompt[0] += 1;
             runner.reset()?;
             let _ = runner.prefill(&prompt, false)?;
         }
@@ -407,7 +436,7 @@ fn run_cuda(
         let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
         let mean_len = if stats.rounds > 0 { (stats.accepted + stats.rounds) as f64 / stats.rounds as f64 } else { 1.0 };
         println!(
-            "lunatic-local CUDA DSpark (bs=8, {n_gen} tok, prompt={} tok): decode = {:.2} tok/s ({:.2} ms/tok) | total = {:.2} tok/s | VRAM = {:.2} GiB",
+            "lunatic-local CUDA {draft_name} (bs=8, {n_gen} tok, prompt={} tok): decode = {:.2} tok/s ({:.2} ms/tok) | total = {:.2} tok/s | VRAM = {:.2} GiB",
             prompt.len(),
             n_gen as f64 / decode_wall,
             1000.0 * decode_wall / n_gen as f64,
@@ -450,7 +479,7 @@ USAGE:
 
 OPTIONS:
   --model <PATH>                  Path to Inkling-2 GGUF or HuggingFace safetensors directory
-  --draft <DSPARK.gguf>           Path to DSpark speculative draft GGUF
+  --draft <PATH>                  Inco DFlash2 directory for native Inkling, or DSpark GGUF for GGUF
   --no-draft                      Disable speculative decoding (`M=1` baseline)
   --n-draft <N>                   Draft tokens per round
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin (e.g. 0.7)
@@ -495,7 +524,7 @@ OPTIONS:
     let seed = flag_u32("--seed", 1) as u64;
     let dump_tokens = args.iter().any(|a| a == "--dump-tokens");
     let sample_cfg = if temp > 0.0 {
-        Some(model::sample::SampleCfg { temp, top_k: 40, top_p: 0.95, min_p: 0.0 })
+        Some(model::sample::SampleCfg { temp, ..Default::default() })
     } else {
         None
     };
@@ -520,7 +549,7 @@ OPTIONS:
     if model.is_dir() || use_cuda_for_model {
         #[cfg(feature = "cuda")]
         {
-            let default_ctx = if niah_len > 32_768 { niah_len + 4096 } else { 32_768 };
+            let default_ctx = (niah_len + 4096).max(32_768);
             let ctx = flag_u32("--ctx", default_ctx as u32) as usize;
             let default_chunk = if tp_size <= 1 && ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD { 1024 } else { 4096 };
             let chunk = flag_u32("--chunk", default_chunk as u32) as usize;

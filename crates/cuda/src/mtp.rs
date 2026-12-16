@@ -113,6 +113,57 @@ pub struct MtpShortlist {
     pub vocab_size: usize,
 }
 
+fn markov_row_norm(row: &[u8]) -> f32 {
+    let mut ssq = 0.0_f32;
+    for ch in row.chunks_exact(2) {
+        let x = bf16::from_bits(u16::from_le_bytes([ch[0], ch[1]])).to_f32();
+        ssq += x * x;
+    }
+    ssq.sqrt()
+}
+
+fn markov_top_ids(rows: &[u8], rank: usize, valid: usize, count: usize) -> Vec<u32> {
+    let mut scores: Vec<_> = rows.chunks_exact(rank * 2).take(valid).enumerate()
+        .map(|(id, row)| (markov_row_norm(row), id as u32))
+        .collect();
+    if scores.len() > count {
+        scores.select_nth_unstable_by(count, |a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scores.truncate(count);
+    }
+    let mut ids: Vec<_> = scores.into_iter().map(|(_, id)| id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The bundled Markov head is an inexpensive vocabulary prior. Only read its
+/// first projection on the host. No DSpark layers are loaded on the device.
+pub(crate) fn df2_static_ids(dir: &Path, cfg: &Inkling2Config) -> Result<Option<Vec<u32>>> {
+    let path = dir.join("mtp.safetensors");
+    let Some(m) = &cfg.mtp else { return Ok(None) };
+    if !path.is_file() || crate::runner::env_flag("INK_FULL_MTP") {
+        return Ok(None);
+    }
+    let st = Safetensors::open_file(&path)?;
+    let key = "markov_head.markov_w1.weight";
+    if !st.has(key) {
+        return Ok(None);
+    }
+    let t = &cfg.text;
+    let rows = st.get(key, Dtype::Bf16, &[t.vocab_size, m.markov_rank])?;
+    // GB10-008: the smallest measured table retaining every correct
+    // prefix proposal on the seven calibration sequences without updates.
+    const CAP: usize = 61_440;
+    Ok(Some(markov_top_ids(rows, m.markov_rank, t.unpadded_vocab_size, CAP)))
+}
+
+#[test]
+fn df2_candidate_prior_excludes_padding_and_orders_equal_norms_by_id() {
+    let values = [3.0, 4.0, 0.0, 5.0, 6.0, 0.0, 100.0, 100.0];
+    let bytes: Vec<_> = values.iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect();
+    assert_eq!(markov_top_ids(&bytes, 2, 3, 2), [0, 2]);
+    assert_eq!(markov_top_ids(&bytes, 2, 3, 3), [0, 1, 2]);
+}
+
 impl MtpShortlist {
     #[allow(clippy::too_many_arguments)]
     pub fn build(
@@ -202,13 +253,8 @@ impl MtpShortlist {
             let row_bytes = rank * 2;
             let mut scored: Vec<(f32, usize)> = (0..n_valid)
                 .map(|v| {
-                    let mut ssq = 0.0_f32;
-                    if (v + 1) * row_bytes <= mw1_bf16_bytes.len() {
-                        for ch in mw1_bf16_bytes[v * row_bytes..(v + 1) * row_bytes].chunks_exact(2) {
-                            let x = bf16::from_bits(u16::from_le_bytes([ch[0], ch[1]])).to_f32();
-                            ssq += x * x;
-                        }
-                    }
+                    let norm = mw1_bf16_bytes.get(v * row_bytes..(v + 1) * row_bytes)
+                        .map_or(0.0, markov_row_norm);
                     let fb = if use_fb {
                         bf16::from_bits(u16::from_le_bytes([fb_host[v * 2], fb_host[v * 2 + 1]])).to_f32().max(-4.0) * 0.35
                     } else {
@@ -220,7 +266,7 @@ impl MtpShortlist {
                         0.0_f32
                     };
                     let ascii_bonus = if is_ascii_bpe[v] { ascii_w } else { 0.0_f32 };
-                    (pin + ssq.sqrt() + ascii_bonus + fb, v)
+                    (pin + norm + ascii_bonus + fb, v)
                 })
                 .collect();
             scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));

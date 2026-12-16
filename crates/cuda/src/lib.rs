@@ -1,4 +1,4 @@
-//! Native `sm_120a` Blackwell CUDA backend & HuggingFace safetensors loader for `lunatic-local`.
+//! Native CUDA backend & HuggingFace safetensors loader for `lunatic-local`.
 
 include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 

@@ -282,3 +282,43 @@ fn tp2_qwen4_hf_matches_tp1_on_synthetic_ckpt() -> Result<()> {
     assert_eq!(out1, out2, "HF Qwen4 TP1 vs TP2 greedy decode sequence mismatch");
     Ok(())
 }
+
+#[test]
+fn native_prompt_restore() -> Result<()> {
+    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    build_synthetic_qwen4_hf_dir(tmp.path())?;
+    let mut model = Qwen4Cuda::open_with_device(tmp.path(), None, 256, 64, CudaOpts::fast(false), Some("0"))?;
+    let mut prompt: Vec<u32> = (0..65).map(|i| i + 1).collect();
+    let chat = |runner: &mut Qwen4Cuda, ids: &[u32]| -> Result<_> {
+        let mut tokens = Vec::new();
+        let stats = runner.chat_stream(ids, 3, None, &mut |t| {
+            tokens.push(t);
+            true
+        })?;
+        Ok((tokens, stats.cached_tokens))
+    };
+    let (first, hit) = chat(&mut model, &prompt)?;
+    assert_eq!(hit, 0);
+    assert_eq!(chat(&mut model, &prompt)?, (first, 65));
+    prompt[64] += 1;
+    let (branch, hit) = chat(&mut model, &prompt)?;
+    assert_eq!(hit, 64);
+    model.reset()?;
+    assert_eq!(chat(&mut model, &prompt)?, (branch, 0));
+    let cold = model.eval_logits(&prompt)?;
+    assert_eq!(model.last_prefix_hit(), 0);
+    assert_eq!(model.eval_logits(&prompt)?, cold);
+    assert_eq!(model.last_prefix_hit(), 65);
+    model.reset()?;
+    // Compare priming and cold prefill after the same scoring workload.
+    let reference = model.eval_logits(&prompt)?;
+    eprintln!("post-chat vs post-scoring cold max delta {}", cold.iter().zip(&reference).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max));
+    model.reset()?;
+    model.prime_prefix(&prompt[..64])?;
+    assert_eq!(model.eval_logits(&prompt)?, reference);
+    assert_eq!(model.last_prefix_hit(), 64);
+    Ok(())
+}

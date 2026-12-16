@@ -9,7 +9,7 @@
 //! - GPU-resident SWA-ring multi-turn `PrefixSlot` cache (`~0.3 ms` restore, zero global KV copy).
 
 use crate::params::{FlintAttnArgs, FlintElemArgs, FlintMoeArgs, Q4ArgmaxArgs};
-use crate::qsc_cuda::{pdl_cfg, QscLinear, QscMoeExperts};
+use crate::qsc_cuda::{pdl_cfg, QscLinear, QscMoeExperts, QscMoeScratch};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
@@ -576,14 +576,7 @@ struct FlintScratch {
     d_attn_q8: DeviceBuffer,
     d_attn_ds: DeviceBuffer,
     d_attn_out: DeviceBuffer,
-    d_router: DeviceBuffer,
-    d_exp_ids: DeviceBuffer,
-    d_exp_wts: DeviceBuffer,
-    d_eoff: DeviceBuffer,
-    d_dst2src: DeviceBuffer,
-    d_mid_q8: DeviceBuffer,
-    d_mid_ds: DeviceBuffer,
-    d_exp_partials: DeviceBuffer,
+    moe: QscMoeScratch,
     d_ffn_gate: DeviceBuffer,
     d_ffn_up: DeviceBuffer,
     d_ffn_bf16: DeviceBuffer,
@@ -614,8 +607,6 @@ impl FlintScratch {
         let top_k = full_cfg.n_expert_used as usize;
         let lff_max = (local_cfg.n_ff as usize).max(local_cfg.n_ff_shexp as usize);
         let inter = local_cfg.n_ff_exp as usize;
-        let d_eoff = alloc((n_exp + 16) * 4)?;
-        d_eoff.zero()?;
 
         Ok(Self {
             d_tokens: alloc(max_rows * 4)?,
@@ -633,14 +624,7 @@ impl FlintScratch {
             d_attn_q8: alloc(max_rows * nh * hd)?,
             d_attn_ds: alloc(max_rows * (nh * hd / 16) * 8)?,
             d_attn_out: alloc(max_rows * e * 4)?,
-            d_router: alloc(max_rows * n_exp * 4)?,
-            d_exp_ids: alloc(max_rows * top_k * 4)?,
-            d_exp_wts: alloc(max_rows * top_k * 4)?,
-            d_eoff,
-            d_dst2src: alloc(max_rows * top_k * 4)?,
-            d_mid_q8: alloc(max_rows * top_k * inter)?,
-            d_mid_ds: alloc(max_rows * top_k * (inter / 16).max(1) * 8)?,
-            d_exp_partials: alloc(max_rows * top_k * e * 4)?,
+            moe: QscMoeScratch::allocate(ctx, max_rows, n_exp, top_k, inter, e)?,
             d_ffn_gate: alloc(max_rows * 2 * lff_max * 4)?,   // holds separate gate OR fused `[gate ; up]`
             d_ffn_up: alloc(max_rows * lff_max * 4)?,
             d_ffn_bf16: alloc(max_rows * lff_max * 2)?,
@@ -1249,7 +1233,7 @@ impl FlintCuda {
                         &self.stream
                     };
 
-                    w_router.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_router.ptr(), m, 1, 0.0, 0)?;
+                    w_router.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.moe.router.ptr(), m, 1, 0.0, 0)?;
                     let fused_gu = match w_sh_gu {
                         DevGu::Fused(w) => {
                             w.launch_prequant(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
@@ -1263,17 +1247,11 @@ impl FlintCuda {
                     };
 
                     let mut ma = FlintMoeArgs {
-                        router_logits: self.scratch.d_router.ptr(),
-                        out_ids: self.scratch.d_exp_ids.ptr(),
-                        out_weights: self.scratch.d_exp_wts.ptr(),
-                        expert_offsets: self.scratch.d_eoff.ptr(),
-                        dst2src: self.scratch.d_dst2src.ptr(),
                         gate_in: self.scratch.d_ffn_gate.ptr(),
                         up_in: self.scratch.d_ffn_up.ptr(),
                         sw_bf16: self.scratch.d_ffn_bf16.ptr(),
                         sw_q8: self.scratch.d_ffn_q8.ptr(),
                         sw_ds: self.scratch.d_ffn_ds.ptr(),
-                        exp_partials: self.scratch.d_exp_partials.ptr(),
                         sh_down: self.scratch.d_ffn_down.ptr(),
                         h_or_bf16: if is_tp { self.scratch.d_moe_bf16_part.ptr() } else { self.scratch.d_h.ptr() },
                         next_norm_w: if is_tp { 0 } else { next_norm_ptr },
@@ -1290,6 +1268,7 @@ impl FlintCuda {
                             | if fused_gu { 0x400 } else { 0 },
                         route_scale: self.full_cfg.expert_weights_scale,
                         eps,
+                        ..Default::default()
                     };
                     unsafe {
                         self.kernels.launch("fl_swiglu_q8", &pdl_cfg([(lsh as u32).div_ceil(256), m as u32, 1], [256, 1, 1], sh_stream, use_pdl), &mut ma)?;
@@ -1298,31 +1277,9 @@ impl FlintCuda {
                     if use_aux {
                         self.ev_join.record(&self.stream_aux)?;
                     }
-                    unsafe {
-                        if m <= 8 {
-                            self.kernels.launch("fl_router_topk", &pdl_cfg([1, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut ma)?;
-                        } else {
-                            self.kernels.launch("fl_router_topk_stage1", &LaunchConfig::new([(m as u32).div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
-                            self.kernels.launch("fl_router_topk_stage2", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
-                        }
-                    }
-                    experts.launch_prequant(
-                        &self.kernels,
-                        &self.stream,
-                        self.scratch.d_xn_bf16.ptr(),
-                        self.scratch.d_xn_q8.ptr(),
-                        self.scratch.d_xn_ds.ptr(),
-                        self.scratch.d_dst2src.ptr(),
-                        self.scratch.d_eoff.ptr(),
-                        self.scratch.d_exp_wts.ptr(),
-                        self.scratch.d_mid_q8.ptr(),
-                        self.scratch.d_mid_ds.ptr(),
-                        self.scratch.d_exp_partials.ptr(),
-                        m,
-                        self.full_cfg.n_expert_used as usize,
-                        if m == 1 { 1 | 0x100 } else { 1 }, // SwiGLU + M=1 O(1) direct expert_offsets lookup!
-                        0.0,
-                        0.0,
+                    self.scratch.moe.launch_routed(
+                        &self.kernels, &self.stream, experts, &mut ma,
+                        [self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr()],
                     )?;
                     if use_aux {
                         self.ev_join.wait_on(&self.stream)?;
@@ -1507,6 +1464,10 @@ impl FlintCuda {
             self.tok_hist.extend_from_slice(slice);
             pos += take;
             off += take;
+            // A repeat needs at least one token left to regenerate logits.
+            if !is_last && prompt.len() - off <= self.chunk {
+                self.save_prefix_ckpt()?;
+            }
             if is_last {
                 self.stream.synchronize()?;
                 let mut id_bytes = [0u8; 4];

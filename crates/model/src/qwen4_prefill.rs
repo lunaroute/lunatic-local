@@ -139,8 +139,7 @@ pub(crate) struct Qwen4Prefill {
     pub i_pf_frame: usize,
     // Shared config params for dynamic push building
     ctx: u32,
-    n_cap: usize,
-    chunk_override: Option<usize>,
+    pub(crate) n_cap: usize,
     big0_bytes: usize,
     n_head: u32,
     n_kv: u32,
@@ -786,7 +785,6 @@ impl Qwen4Prefill {
             i_pf_frame,
             ctx,
             n_cap,
-            chunk_override: None,
             big0_bytes,
             n_head: nh as u32,
             n_kv: nkv as u32,
@@ -806,26 +804,6 @@ impl Qwen4Prefill {
 
     pub(crate) fn buf(&self, idx: usize) -> &Buf {
         &self.bufs[idx]
-    }
-
-    pub(crate) fn set_chunk_override(&mut self, cap: Option<usize>) {
-        self.chunk_override = cap.map(|v| v.max(8));
-    }
-
-    pub(crate) fn chunk_cap(&self) -> usize {
-        if let Some(ov) = self.chunk_override {
-            return ov.min(self.n_cap);
-        }
-        for var in ["QWEN4_PF_CHUNK", "LUNATIC_PREFILL_CHUNK"] {
-            if let Some(ov) = std::env::var(var)
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&v| v >= 8)
-            {
-                return ov.min(self.n_cap);
-            }
-        }
-        self.n_cap
     }
 
     pub(crate) fn can_skip_last_tail(&self) -> bool {

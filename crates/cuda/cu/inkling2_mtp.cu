@@ -20,6 +20,19 @@ LF_DEV uint2 ink2_mtp_load_fp8x4_to_bf16(const void* base, int64_t elem_off) {
     return out;
 }
 
+// Inkling captures one contiguous [rows, hidden] plane per visit. DFlash2
+// consumes one [rows, visits * hidden] matrix for the context projection.
+LF_KERNEL(ink2_df2_pack_taps, Ink2MtpMixArgs) {
+    lf_pdl_wait();
+    int tok = blockIdx.x;
+    int tap = blockIdx.y;
+    int width = a.hidden / 8;  // 16-byte vectors, H=2304
+    const uint4* src = (const uint4*)a.taps[tap] + tok * width;
+    uint4* dst = (uint4*)a.out + (tok * a.num_taps + tap) * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) dst[i] = src[i];
+    lf_pdl_launch();
+}
+
 LF_KERNEL(ink2_mtp_mix_rmsnorm, Ink2MtpMixArgs) {
     int tok = blockIdx.x;
     lf_pdl_wait();
@@ -5501,20 +5514,53 @@ LF_KERNEL(ink2_mtp_shortlist_gather, Ink2ShortlistGatherArgs) {
     lf_pdl_launch();
 }
 
-// On-GPU exact per-row greedy / stochastic (`temperature, top_p, min_p, top_k`) sampler (`grid = [rows, 1, 1], block = [256, 1, 1]`):
+// Shared by the per-thread maxima and the bounded candidate list.
+LF_DEV void ink2_sort_candidates(float* s_cval, int32_t* s_cidx) {
+    const int tid = threadIdx.x;
+    // 256-element parallel Bitonic Sort (descending by `s_cval`, ascending tie-break by `s_cidx`)
+    for (int k = 2; k <= 256; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            int ixj = tid ^ j;
+            if (ixj > tid) {
+                bool desc = ((tid & k) == 0);
+                float va = s_cval[tid], vb = s_cval[ixj];
+                int32_t ia = s_cidx[tid], ib = s_cidx[ixj];
+                bool a_before_b = (va > vb) || (va == vb && ia < ib);
+                if (desc != a_before_b) {
+                    s_cval[tid] = vb; s_cidx[tid] = ib;
+                    s_cval[ixj] = va; s_cidx[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Larger logits sort first, and smaller token IDs win exact ties.
+LF_DEV uint64_t ink2_candidate_key(float value, int token) {
+    const uint32_t key = lf_f32_mono_key(value == 0.f ? 0.f : value);
+    return ((uint64_t)key << 32) | (uint32_t)~token;
+}
+
+// On-GPU per-row greedy / stochastic (`temperature, top_p, min_p, top_k`) sampler (`grid = [rows, 1, 1], block = [256, 1, 1]`):
 // - `a.logits`:   `const float* [rows, vocab_size]` (`a.unpadded_vocab` valid columns)
 // - `a.temp_ptr`: `const float* [rows, 4]` = `(temp, top_p, min_p, top_k_as_f32)` (or `nullptr` -> greedy argmax!)
 // - `a.rng_ptr`:  `const uint64_t* [rows]` per-row RNG seed
-// - `a.out_tok`:  `int32_t* [rows]` sampled token IDs (`STACK: 0`, `~2.3 KiB` smem)
+// - `a.out_tok`:  `int32_t* [rows]` sampled token IDs (up to 256 sorted candidates)
 LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
     __shared__ float s_val[32];
     __shared__ int32_t s_idx[32];
-    __shared__ uint32_t s_hist[16];
+    __shared__ uint32_t s_hist[256];
     __shared__ float s_cval[256];
     __shared__ int32_t s_cidx[256];
     __shared__ uint32_t s_cnt;
-    __shared__ float s_cut_hi;
-    __shared__ float s_cut_lo;
+    // Six block-sized groups cover the observed 1,492 survivors for k=256.
+    // Denser rows still refine against the original logits.
+    constexpr int shortlist = 6 * 256;
+    __shared__ int32_t s_ids[shortlist];
+    __shared__ uint64_t s_prefix;
+    __shared__ int s_needed;
+    __shared__ bool s_done;
     __shared__ float s_tot_exp;
 
     const int row = (int)blockIdx.x;
@@ -5552,6 +5598,8 @@ LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
     }
     int32_t greedy_tok = ink2_cta_argmax(best_v, best_i, s_val, s_idx);
     if (greedy_tok < 0) greedy_tok = 0;
+    // Only warp zero receives the block winner. s_val still holds warp maxima.
+    if (tid == 0) s_val[0] = lrow[greedy_tok];
     __syncthreads();
     const float max_l = s_val[0];
 
@@ -5570,72 +5618,91 @@ LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
         return;
     }
 
-    if (tid < 16) s_hist[tid] = 0u;
-    if (tid == 0) s_cnt = 0u;
-    __syncthreads();
-
     const float inv_temp = 1.f / temp;
-    const float min_p_cut = (min_p > 0.f && min_p < 1.f) ? (max_l + logf(min_p) * temp) : -INFINITY;
+    const float min_p_cut = min_p > 0.f ? max_l + logf(min_p) * temp : -INFINITY;
+    const int limit = (top_k > 0) ? min(top_k, 256) : 256;
+
+    // The kth-best thread maximum is a lower bound on the kth-best logit.
+    // The bound can discard no winner. Min-p filtering is independent.
+    s_cval[tid] = best_v;
+    s_cidx[tid] = best_i;
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+    ink2_sort_candidates(s_cval, s_cidx);
+    const float floor_l = fmaxf(min_p_cut, s_cval[limit - 1]);
+    __syncthreads();
     float my_exp = 0.f;
     for (int i = tid; i < V; i += 256) {
-        float lv = lrow[i];
-        if (lv >= min_p_cut) {
-            float diff = fmaxf(0.f, (max_l - lv) * inv_temp);
-            my_exp += expf(-diff);
-            int bin = min(15, (int)(diff * 1.5f));
-            atomicAdd(&s_hist[bin], 1u);
+        const float lv = lrow[i];
+        if ((top_k <= 0 || top_k > 256) && lv >= min_p_cut)
+            my_exp += expf((lv - max_l) * inv_temp);
+        if (lv >= floor_l) {
+            const uint32_t pos = atomicAdd(&s_cnt, 1u);
+            if (pos < shortlist) s_ids[pos] = i;
         }
     }
     float tot_exp = ink2_block_sum(my_exp, s_val);
-    if (tid == 0) {
-        s_tot_exp = tot_exp;
-        uint32_t cum = 0u;
-        int full_bins = -1;
-        for (int b = 0; b < 15; ++b) {
-            if (cum + s_hist[b] <= 256u) {
-                cum += s_hist[b];
-                full_bins = b;
-            } else {
-                break;
-            }
-        }
-        // Bins `0 ..= full_bins` strictly fit (`diff < (full_bins + 1) / 1.5`); next bin fills remaining slots!
-        float hi_diff = (full_bins >= 0) ? ((float)(full_bins + 1) / 1.5f) : 0.f;
-        float lo_diff = (full_bins < 14) ? ((float)(full_bins + 2) / 1.5f) : 200.f;
-        s_cut_hi = fmaxf(min_p_cut, max_l - hi_diff * temp);
-        s_cut_lo = fmaxf(min_p_cut, max_l - lo_diff * temp);
-    }
+    if (tid == 0) s_tot_exp = tot_exp;
     __syncthreads();
 
-    const float cut_hi = s_cut_hi;
-    const float cut_lo = s_cut_lo;
-    // Pass 2a: insert strictly qualifying tokens (`lv > cut_hi`, or `lv == max_l`)
-    for (int i = tid; i < V; i += 256) {
-        float lv = lrow[i];
-        if (lv > cut_hi || (cut_hi >= max_l && lv >= max_l && lv >= min_p_cut)) {
-            uint32_t pos = atomicAdd(&s_cnt, 1u);
-            if (pos < 256u) {
-                s_cval[pos] = lv;
-                s_cidx[pos] = i;
+    // An overflowing bin must never select the first 256 atomic writers.
+    // Refine the boundary by bytes as in q4_qsa_indexer_topk. Including
+    // the ID makes keys unique even for a flat distribution.
+    if (s_cnt > 256) {
+        const bool compact = s_cnt <= shortlist;
+        const int count = compact ? (int)s_cnt : V;
+        uint64_t prefix = 0, mask = 0;
+        int remaining = limit;
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            s_hist[tid] = 0;
+            __syncthreads();
+            for (int j = tid; j < count; j += 256) {
+                const int i = compact ? s_ids[j] : j;
+                const float lv = lrow[i];
+                if (lv < floor_l) continue;
+                const uint64_t key = ink2_candidate_key(lv, i);
+                if ((key & mask) == prefix)
+                    atomicAdd(&s_hist[(key >> shift) & 255u], 1u);
             }
+            __syncthreads();
+            if (tid == 0) {
+                int above = 0;
+                for (int b = 255; b >= 0; --b) {
+                    const int through = above + (int)s_hist[b];
+                    if (through >= remaining) {
+                        s_prefix = prefix | (uint64_t(b) << shift);
+                        s_needed = remaining - above;
+                        s_done = limit - remaining + through <= 256;
+                        break;
+                    }
+                    above = through;
+                }
+            }
+            __syncthreads();
+            prefix = s_prefix;
+            remaining = s_needed;
+            mask |= uint64_t(255) << shift;
+            if (s_done) break;
         }
-    }
-    __syncthreads();
-    // Pass 2b: fill remaining capacity up to 256 from boundary bin `(cut_lo < lv <= cut_hi]`
-    if (s_cnt < 256u && cut_lo < cut_hi) {
-        for (int i = tid; i < V; i += 256) {
-            if (s_cnt >= 256u) break;
-            float lv = lrow[i];
-            if (lv <= cut_hi && lv >= cut_lo && !(cut_hi >= max_l && lv >= max_l)) {
-                uint32_t pos = atomicAdd(&s_cnt, 1u);
-                if (pos < 256u) {
+        if (tid == 0) s_cnt = 0;
+        __syncthreads();
+        for (int j = tid; j < count; j += 256) {
+            const int i = compact ? s_ids[j] : j;
+            const float lv = lrow[i];
+            if (lv >= floor_l && ink2_candidate_key(lv, i) >= prefix) {
+                const uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < 256) {
                     s_cval[pos] = lv;
                     s_cidx[pos] = i;
                 }
             }
         }
+        __syncthreads();
+    } else if (tid < s_cnt) {
+        const int i = s_ids[tid];
+        s_cval[tid] = lrow[i];
+        s_cidx[tid] = i;
     }
-    __syncthreads();
 
     const int n_cand = (int)min(s_cnt, 256u);
     if (tid >= n_cand) {
@@ -5643,24 +5710,7 @@ LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
         s_cidx[tid] = INT32_MAX;
     }
     __syncthreads();
-
-    // 256-element parallel Bitonic Sort (descending by `s_cval`, ascending tie-break by `s_cidx`)
-    for (int k = 2; k <= 256; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            int ixj = tid ^ j;
-            if (ixj > tid) {
-                bool desc = ((tid & k) == 0);
-                float va = s_cval[tid], vb = s_cval[ixj];
-                int32_t ia = s_cidx[tid], ib = s_cidx[ixj];
-                bool a_before_b = (va > vb) || (va == vb && ia < ib);
-                if (desc != a_before_b) {
-                    s_cval[tid] = vb; s_cidx[tid] = ib;
-                    s_cval[ixj] = va; s_cidx[ixj] = ia;
-                }
-            }
-            __syncthreads();
-        }
-    }
+    ink2_sort_candidates(s_cval, s_cidx);
 
     if (tid == 0) {
         int lim = n_cand;

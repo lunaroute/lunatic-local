@@ -146,6 +146,16 @@ struct Q4MoeArgs {
     float route_scale;
 };
 
+struct Q4PresenceArgs {
+    float* logits;
+    const uint8_t* first;
+    const float* penalties;
+    const int32_t* slot_ids;
+    int32_t vocab;
+    int32_t _pad;
+};
+static_assert(sizeof(Q4PresenceArgs) == 40, "Q4PresenceArgs ABI mismatch");
+
 struct Q4ArgmaxArgs {
     const float* logits;
     float* part_vals;
@@ -6493,6 +6503,22 @@ LF_KERNEL(q4_moe_shexp_combine, Q4MoeArgs) {
             if (a.hc > 1) add_hc(1, iw1);
             if (a.hc > 2) add_hc(2, iw2);
             if (a.hc > 3) add_hc(3, iw3);
+        }
+    }
+    lf_pdl_launch();
+}
+
+// A single-slot verifier predicts row r after consuming tokens 0..r inclusive.
+// Batched decode has one input per independent sequence.
+LF_KERNEL(q4_apply_presence, Q4PresenceArgs) {
+    lf_pdl_wait();
+    const int row = blockIdx.y;
+    const int slot = a.slot_ids ? a.slot_ids[row] : 0;
+    const int token = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token < a.vocab) {
+        const int first = a.first[(int64_t)slot * a.vocab + token];
+        if (first && first <= (a.slot_ids ? 1 : row + 1)) {
+            a.logits[(int64_t)row * a.vocab + token] -= a.penalties[slot];
         }
     }
     lf_pdl_launch();

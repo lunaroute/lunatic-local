@@ -68,16 +68,32 @@ fn safetensors_rejects_truncated_and_oob_offsets() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 #[test]
-fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> Result<()> {
-    assert_eq!(cuda::BUILD_SM, "sm_120a");
-    assert!(cuda::CUBINS.len() >= 9, "expected >= 9 compiled sm_120a cubin modules");
-    let mut all_names = std::collections::HashSet::new();
-    for &(stem, bytes) in cuda::CUBINS {
-        let names = cuda::runtime::cubin_kernel_names(bytes)?;
-        assert!(!names.is_empty(), "cubin {stem} had no .text.* kernels");
-        all_names.extend(names);
+fn embedded_cubins_match_the_build_targets() {
+    use cuda::runtime::cubins_for_arch;
+
+    let archs: Vec<_> = cuda::CUBIN_TABLES.iter().map(|&(name, _)| name).collect();
+    if let Some(list) = option_env!("CUDA_ARCHS").filter(|s| s.split(',').any(|v| !v.trim().is_empty())) {
+        assert_eq!(archs, list.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+    } else if option_env!("CUDA_SM").is_none() && option_env!("CUDA_EXTRA_ARCH").is_none() {
+        if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            assert_eq!(archs, ["sm_121a"]);
+        } else {
+            assert_eq!(archs, ["sm_120a", "sm_86"]);
+        }
     }
-    for req in [
+    assert_eq!(cuda::BUILD_SM, archs[0]);
+    for (arch, table) in cuda::CUBIN_TABLES {
+        assert_eq!(cubins_for_arch(arch).unwrap().0, *arch);
+        assert_eq!(table.len(), cuda::CUBINS.len());
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn embedded_cubins_expose_all_required_elf_entrypoints_without_gpu() -> Result<()> {
+    assert!(cuda::CUBINS.len() >= 9, "expected >= 9 compiled cubin modules");
+    let mut all_names = std::collections::HashSet::new();
+    let required = [
         "ink2_rms_norm_bf16",
         "ink2_ctrl_fused_cluster8",
         "ink2_moe_prep_fused",
@@ -90,6 +106,7 @@ fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> R
         "ink2_gqa_verify_tc_splitk",
         "ink2_sconv_2d_fwd",
         "ink2_sconv_commit_batched",
+        "ink2_df2_pack_taps",
         "ink2_mtp_mix_rmsnorm",
         "ink2_mtp_rnn_fused_step",
         "ink2_mtp_base_max",
@@ -115,16 +132,25 @@ fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> R
         "ink2_gather_rows_bf16",
         "ink2_sconv_commit_ragged",
         "ink2_sample_rows_f32",
-    ] {
-        assert!(all_names.contains(req), "sm_120a ELF cubins missing {req}");
+    ];
+    for &(arch, table) in cuda::CUBIN_TABLES {
+        all_names.clear();
+        for &(stem, bytes) in table {
+            let names = cuda::runtime::cubin_kernel_names(bytes)?;
+            assert!(!names.is_empty(), "{arch} cubin {stem} had no .text.* kernels");
+            all_names.extend(names);
+        }
+        for req in required {
+            assert!(all_names.contains(req), "{arch} ELF cubins missing {req}");
+        }
     }
     Ok(())
 }
 
 #[cfg(feature = "cuda")]
 #[test]
-fn embedded_sm86_cubins_compile_by_default_and_match_capability_matrix() -> Result<()> {
-    use cuda::runtime::{cubins_for_arch, Sm};
+fn capability_matrix_matches_ampere_and_blackwell() {
+    use cuda::runtime::Sm;
 
     let sm86 = Sm::from_cc((8, 6));
     assert_eq!(sm86, Sm::Sm86);
@@ -139,31 +165,11 @@ fn embedded_sm86_cubins_compile_by_default_and_match_capability_matrix() -> Resu
     let sm120 = Sm::from_cc((12, 0));
     assert!(sm120.has_fp8_hw() && sm120.has_pdl() && sm120.has_clusters() && sm120.has_nvfp4_hw());
 
-    let (matched, sm86_tbl) = cubins_for_arch("sm_86").expect("sm_86 cubin table must be embedded by default");
-    assert_eq!(matched, "sm_86");
-    assert_eq!(sm86_tbl.len(), cuda::CUBINS.len());
-    let mut all_names = std::collections::HashSet::new();
-    for &(stem, bytes) in sm86_tbl {
-        let names = cuda::runtime::cubin_kernel_names(bytes)?;
-        assert!(!names.is_empty(), "sm_86 cubin {stem} had no .text.* kernels");
-        all_names.extend(names);
-    }
-    for req in [
-        "ink2_rms_norm_bf16",
-        "ink2_moe_prep_fused",
-        "ink2_nvfp4_w13_swiglu",
-        "ink2_nvfp4_w2",
-        "ink2_mxfp8_w13_swiglu",
-        "ink2_mxfp8_w2",
-        "ink2_gqa_prefill_tc",
-        "ink2_gqa_verify_tc_splitk",
-        "ink2_sconv_2d_fwd",
-        "ink2_bf16_tc_gemm_64x64",
-        "ink2_sample_rows_f32",
-    ] {
-        assert!(all_names.contains(req), "sm_86 ELF cubins missing {req}");
-    }
-    Ok(())
+    let gb10 = Sm::from_cc((12, 1));
+    assert_eq!(gb10, Sm::Sm121a);
+    assert_eq!(gb10.cc_num(), 121);
+    assert_eq!(gb10.arch_name(), "sm_121a");
+    assert!(gb10.has_fp8_hw() && gb10.has_pdl() && gb10.has_clusters() && gb10.has_nvfp4_hw());
 }
 
 #[test]
@@ -273,13 +279,12 @@ fn sm86_simd_e4m3x2_and_e2m1x4_bit_formulas_are_exhaustive_exact() {
 
 #[cfg(feature = "cuda")]
 #[test]
-fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()> {
+fn cubins_load_all_ink2_kernels_on_device() -> Result<()> {
     use cuda::params::{Ink2MoeMxfp8Args, Ink2MoeNvfp4Args, Ink2MoePrepFusedArgs, Ink2RmsNormArgs};
     use cuda::runtime::{Context, Device, DeviceBuffer, Graph, Kernels, LaunchConfig, Sm, Stream};
     use half::bf16;
 
-    assert_eq!(cuda::BUILD_SM, "sm_120a");
-    assert!(!cuda::CUBINS.is_empty(), "sm_120a cubins must be embedded");
+    assert!(!cuda::CUBINS.is_empty(), "primary cubins must be embedded");
     if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping CUDA device launch in kernels_smoke: no CUDA GPU");
         return Ok(());
@@ -302,6 +307,7 @@ fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()>
         "ink2_gqa_prefill_tc",
         "ink2_gqa_decode_g3_splitk",
         "ink2_sconv_2d_fwd",
+        "ink2_df2_pack_taps",
         "ink2_mtp_mix_rmsnorm",
     ] {
         assert!(kernels.has(req), "missing kernel {req}");
@@ -480,6 +486,124 @@ fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()>
 
 #[cfg(feature = "cuda")]
 #[test]
+fn inkling_clips_scaled_queries_and_relative_vectors() -> Result<()> {
+    use cuda::params::{Ink2AttnPrepArgs, Ink2QkClipArgs};
+    use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+    use half::bf16;
+
+    if !cuda::runtime::has_cuda_gpu() {
+        eprintln!("skipping Inkling clipping test without CUDA");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+    let upload = |v: &[f32]| -> Result<DeviceBuffer> {
+        let buf = DeviceBuffer::alloc(&ctx, v.len() * 2)?;
+        let bits: Vec<_> = v.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
+        buf.write(0, bytemuck::cast_slice(&bits))?;
+        Ok(buf)
+    };
+    // The scaled norm crosses the threshold in both directions. Place one
+    // component in the last lane to exercise the block and warp reductions.
+    let vectors = |dim: usize| {
+        let mut x = vec![0.; 2 * dim];
+        let mut scale = vec![1.; 2 * dim];
+        x[0] = 1.5;
+        x[dim - 1] = 2.;
+        x[dim] = 6.;
+        x[2 * dim - 1] = 8.;
+        scale[0] = -4.;
+        scale[dim - 1] = 4.;
+        scale[dim] = 0.5;
+        scale[2 * dim - 1] = 0.25;
+        (x, scale)
+    };
+    let hd = 128;
+    let (q, qs) = vectors(hd);
+    let q_scale = upload(&qs)?;
+    for dr in [16, 64] {
+        let (r, rs) = vectors(dr);
+        let r_scale = upload(&rs)?;
+        let mut row = [q.as_slice(), &r].concat();
+        row.resize(2 * q.len() + r.len() + 2, 0.);
+        let packed = upload(&row.repeat(2))?;
+        let gate = DeviceBuffer::alloc(&ctx, q.len() * 4)?;
+        let sink = DeviceBuffer::alloc(&ctx, 2 * 2 * 2)?;
+        let qo = DeviceBuffer::alloc(&ctx, q.len() * 4)?;
+        let ro = DeviceBuffer::alloc(&ctx, r.len() * 4)?;
+        let mut prep = Ink2AttnPrepArgs {
+            qpack: packed.ptr(),
+            q_scale: q_scale.ptr(),
+            rel_scale: r_scale.ptr(),
+            q_clipped: qo.ptr(),
+            r_clipped: ro.ptr(),
+            gate_out: gate.ptr(),
+            sink_out: sink.ptr(),
+            tokens: 2,
+            n_heads: 2,
+            head_dim: hd as i32,
+            d_rel: dr as i32,
+            log_floor: 1,
+            log_alpha: 1.,
+            qk_clip: 5.,
+            rel_clip: 5.,
+            clip_eps: 1e-6,
+            ..Default::default()
+        };
+        // Launch just the two query heads. The KV subgrid is independent.
+        let cfg = LaunchConfig::new([2, 2, 1], [128, 1, 1], &stream);
+        unsafe { kernels.launch("ink2_attn_prep_fused", &cfg, &mut prep)? };
+        stream.synchronize()?;
+        for (x, scale, sc, out, dim) in [(&q, &qs, &q_scale, &qo, hd), (&r, &rs, &r_scale, &ro, dr)]
+        {
+            let check = |name: &str| -> Result<()> {
+                let mut actual = vec![0u16; 2 * x.len()];
+                out.read(0, bytemuck::cast_slice_mut(&mut actual))?;
+                for (t, tau) in [1., 1. + 2.0f32.ln()].into_iter().enumerate() {
+                    for h in 0..2 {
+                        let range = h * dim..(h + 1) * dim;
+                        let want =
+                            model::inkling::l2_clip(&x[range.clone()], Some(&scale[range]), 5.);
+                        for (j, y) in want.into_iter().enumerate() {
+                            let got = bf16::from_bits(actual[(2 * t + h) * dim + j]).to_f32();
+                            assert_eq!(
+                                got,
+                                bf16::from_f32(y * tau).to_f32(),
+                                "{name} dim={dim} t={t} head={h} j={j}"
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            };
+            check("fused")?;
+            let raw = upload(&x.repeat(2))?;
+            let mut args = Ink2QkClipArgs {
+                x: raw.ptr(),
+                scale: sc.ptr(),
+                out: out.ptr(),
+                tokens: 2,
+                n_heads: 2,
+                dim: dim as i32,
+                log_floor: 1,
+                log_alpha: 1.,
+                threshold: 5.,
+                eps: 1e-6,
+                ..Default::default()
+            };
+            let cfg = LaunchConfig::new([4, 1, 1], [128, 1, 1], &stream);
+            unsafe { kernels.launch("ink2_qk_l2_clip", &cfg, &mut args)? };
+            stream.synchronize()?;
+            check("standalone")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
 fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
     use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, Sm, Stream};
     use cuda::weights::LinearWeight;
@@ -497,7 +621,7 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
         "ink2_fp8_tc_gemm_128x128",
         "ink2_gqa_prefill_fp8_tc",
     ] {
-        assert!(all_names.contains(req), "sm_120a cubins missing {req}");
+        assert!(all_names.contains(req), "{} cubins missing {req}", cuda::BUILD_SM);
     }
     if !cuda::runtime::has_cuda_gpu() {
         return Ok(());

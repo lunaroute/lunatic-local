@@ -20,6 +20,7 @@ fn dspark_bs8_greedy_is_bit_identical_to_plain_m1() -> Result<()> {
     assert!(spec.has_mtp());
     let (spec_zero, stats0) = spec.generate_stream(&prompt, 45, None, &mut |_| true)?;
     assert_eq!(spec_zero.len(), 45);
+    assert_eq!(spec.mtp_len(), spec.pos(), "the final single step must also commit its draft context");
     assert_eq!(&spec_zero[..9], &plain_9[..], "initial 9 tokens before near-tie must match plain m=1");
     assert_eq!(stats0.rounds, 43, "0-accept baseline executes 43 bs=8 rounds + 1 final m=1 step");
 
@@ -107,7 +108,7 @@ fn dspark_clamps_cleanly_near_ctx_limit_and_sink_early_stop() -> Result<()> {
 
     // 3. Non-greedy SampleCfg sampling works deterministically for a fixed seed
     tight.reset()?;
-    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05 };
+    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05, presence_penalty: 0.0 };
     let (s1, _) = tight.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
     tight.reset()?;
     let (s2, _) = tight.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
@@ -124,7 +125,7 @@ fn sampled_generate_stream_rejects_ctx_overflow_cleanly_and_skips_mtp_taps() -> 
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let mut gpu = InklingCuda::open(dir.path(), 16, 16, true)?;
-    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05 };
+    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05, presence_penalty: 0.0 };
 
     // 17-token prompt on ctx=16 with temp=0.7 must fail BEFORE mutating slot.pos!
     let too_long: Vec<u32> = (0..17u32).collect();
@@ -353,13 +354,16 @@ fn prefix_cache_chunk_boundary_hit_is_bit_identical_to_cold_prefill() -> Result<
 
     // Cached runner: run prompt_a (saves @ 64), reset, run follow_up (hits @ 64!), reset, run unrelated short prompt (invalidates!), reset, run follow_up again!
     let mut cached_gpu = InklingCuda::open(dir.path(), 256, 32, true)?;
-    let (out_a1, _) = cached_gpu.generate_stream(&prompt_a, 20, None, &mut |_| true)?;
+    let (out_a1, cold) = cached_gpu.generate_stream(&prompt_a, 20, None, &mut |_| true)?;
+    assert_eq!(cold.cached_tokens, 0);
     cached_gpu.reset()?;
-    let (out_a2, _) = cached_gpu.generate_stream(&prompt_a, 20, None, &mut |_| true)?;
+    let (out_a2, repeated) = cached_gpu.generate_stream(&prompt_a, 20, None, &mut |_| true)?;
+    assert_eq!(repeated.cached_tokens, 64);
     assert_eq!(out_a2, out_a1, "repeated prompt prefix-cache hit diverged from cold");
 
     cached_gpu.reset()?;
-    let (hit_follow, _) = cached_gpu.generate_stream(&follow_up, 28, None, &mut |_| true)?;
+    let (hit_follow, shared) = cached_gpu.generate_stream(&follow_up, 28, None, &mut |_| true)?;
+    assert_eq!(shared.cached_tokens, 64);
     assert_eq!(hit_follow, cold_follow, "follow-up turn prefix-cache hit diverged from cold prefill");
 
     // Unrelated short prompt overwrites pos 0..12 -> must invalidate cache so subsequent follow_up recomputes cleanly!
@@ -367,8 +371,24 @@ fn prefix_cache_chunk_boundary_hit_is_bit_identical_to_cold_prefill() -> Result<
     let short_unrelated: Vec<u32> = vec![201, 202, 203, 204, 205, 206];
     let _ = cached_gpu.generate_stream(&short_unrelated, 8, None, &mut |_| true)?;
     cached_gpu.reset()?;
-    let (recomputed_follow, _) = cached_gpu.generate_stream(&follow_up, 28, None, &mut |_| true)?;
+    let (recomputed_follow, miss) = cached_gpu.generate_stream(&follow_up, 28, None, &mut |_| true)?;
+    assert_eq!(miss.cached_tokens, 0);
     assert_eq!(recomputed_follow, cold_follow, "post-invalidation prefill diverged from cold");
+
+    // Target-only evaluation can reuse a primed prefix. A new target-only
+    // snapshot must not be restored by a later speculative request.
+    let (_, hit) = cached_gpu.eval_logits(&follow_up)?;
+    assert_eq!(hit, 64);
+    let mut longer = follow_up.clone();
+    longer.extend_from_slice(&prompt_a[..8]);
+    let (_, hit) = cached_gpu.eval_logits(&longer)?;
+    assert_eq!(hit, 64);
+    cached_gpu.reset()?;
+    let (after_logits, fresh) = cached_gpu.generate_stream(&longer, 20, None, &mut |_| true)?;
+    assert_eq!(fresh.cached_tokens, 0);
+    cold_gpu.reset()?;
+    let (expected, _) = cold_gpu.generate_stream(&longer, 20, None, &mut |_| true)?;
+    assert_eq!(after_logits, expected);
     Ok(())
 }
 
@@ -438,7 +458,7 @@ fn multi_slot_ragged_prefill_and_batched_decode_match_single_slot_oracle() -> Re
     for sl in 0..4 {
         fast_multi.reset_seq_slot(sl)?;
     }
-    let scfg = cuda::CudaSampleCfg { temp: 1.0, top_k: 0, top_p: 0.95, min_p: 0.0 };
+    let scfg = cuda::CudaSampleCfg { temp: 1.0, top_k: 0, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let s_reqs: Vec<(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)> = (0..4)
         .map(|sl| (sl, prompts[0].as_slice(), Some((scfg, 1000 + sl as u64 * 7919))))
         .collect();
