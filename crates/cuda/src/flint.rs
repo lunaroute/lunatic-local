@@ -1399,6 +1399,13 @@ impl FlintCuda {
     }
 
     pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
+        self.advance_m1(tok, pos)?;
+        let mut id_bytes = [0u8; 4];
+        self.scratch.d_argmax.read(0, &mut id_bytes)?;
+        Ok(u32::from_le_bytes(id_bytes))
+    }
+
+    fn advance_m1(&mut self, tok: u32, pos: usize) -> Result<()> {
         ensure!(pos < self.ctx_cap, "pos {pos} exceeds ctx {}", self.ctx_cap);
         self.ctx.bind()?;
         let tok_i32 = tok as i32;
@@ -1421,14 +1428,12 @@ impl FlintCuda {
         }
 
         self.stream.synchronize()?;
-        let mut id_bytes = [0u8; 4];
-        self.scratch.d_argmax.read(0, &mut id_bytes)?;
         if self.tok_hist.len() <= pos {
             self.tok_hist.resize(pos + 1, 0);
         }
         self.tok_hist[pos] = tok;
         self.record_kv_written(pos, &[tok]);
-        Ok(i32::from_le_bytes(id_bytes) as u32)
+        Ok(())
     }
 
     pub fn read_local_logits(&self) -> Result<Vec<f32>> {
@@ -1511,14 +1516,15 @@ impl FlintCuda {
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let mut stats = CudaSpecStats::default();
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
         let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
 
         let t0 = std::time::Instant::now();
         let mut next_tok = self.prefill(prompt)?;
-        if !greedy {
-            let logits = self.read_local_logits()?;
-            next_tok = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+        let mut logits = Vec::new();
+        if let Some((cfg, _)) = sampling {
+            logits = self.read_local_logits()?;
+            next_tok = sample_host_logits(&logits, cfg, &mut rng);
         }
         let _ = self.save_prefix_ckpt();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -1529,15 +1535,17 @@ impl FlintCuda {
                 break;
             }
             let tv = std::time::Instant::now();
-            let arg = self.step_m1(next_tok, pos)?;
+            next_tok = if let Some((cfg, _)) = sampling {
+                // Reuse the prefill row. The graph's argmax is immaterial
+                // when sampling, so do not issue a separate read for it.
+                self.advance_m1(next_tok, pos)?;
+                self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+                sample_host_logits(&logits, cfg, &mut rng)
+            } else {
+                self.step_m1(next_tok, pos)?
+            };
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
-            next_tok = if greedy {
-                arg
-            } else {
-                let logits = self.read_local_logits()?;
-                sample_host_logits(&logits, sample.unwrap().0, &mut rng)
-            };
             pos += 1;
         }
         let _ = self.save_prefix_ckpt();

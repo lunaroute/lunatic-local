@@ -1979,7 +1979,11 @@ impl CudaEngine {
             Self::InklingTp1(_) | Self::InklingTp2(_) => format!(
                 "cuda {}, {}, kv={}",
                 self.device_summary(),
-                if self.has_mtp() { "dspark bs=8" } else { "plain m=1" },
+                match self {
+                    Self::InklingTp1(r) => r.draft_label(),
+                    Self::InklingTp2(tp) => tp.rank0.draft_label(),
+                    _ => unreachable!(),
+                },
                 if self.kv_fp8() { "fp8" } else { "bf16" }
             ),
             Self::Qwen4Tp1 { runner, n_draft } => format!(

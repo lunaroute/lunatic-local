@@ -1,7 +1,7 @@
 //! Native `sm_120a` Blackwell CUDA runner for Qwen4 (`Qwen4-35B-A3B`) with:
 //!   - Single-slot (`ctx` up to 1M with FP8 KV + QSA Lightning k-pool Indexer)
 //!   - 1-sync CUDA-Graphed `w = 8` DFlash 2 speculative decode (`verify(8) -> accept -> commit_all -> draft`)
-//!   - CUDA-Graphed `m = 1` plain decode (`--no-draft` or stochastic sampling)
+//!   - CUDA-Graphed `m = 1` plain greedy decode (`--no-draft`)
 //!   - Multi-slot continuous batching (`--slots 2..64`) with on-GPU nucleus sampling
 
 use crate::params::*;
@@ -802,7 +802,7 @@ impl Qwen4Cuda {
         let eff_chunk = chunk.clamp(64, vram_ch_cap);
 
         // Auto-load DFlash2 if enabled and found (bundled `dflash2/` or `--draft` or sibling `Qwen4-35B-A3B-Dflash2`)
-        let dflash2 = if opts.load_mtp {
+        let mut dflash2 = if opts.load_mtp {
             if let Some(df_dir) = DFlash2Config::resolve_dir(dir, draft_path) {
                 let st_main = crate::safetensors::Safetensors::open_dir(dir)?;
                 let emb_name = if st_main.has("model.language_model.embed_tokens.weight") {
@@ -833,6 +833,10 @@ impl Qwen4Cuda {
         } else {
             None
         };
+
+        if let Some(df) = &mut dflash2 {
+            df.rtx_single = crate::runtime::rtx_workstation(sm, &device_name, n_slots, tp_ep.is_some());
+        }
 
         // Compute per-slot context capacity that safely fits remaining VRAM
         let free_after_w = ctx.memory_for_slots()?;
@@ -1211,7 +1215,12 @@ impl Qwen4Cuda {
             // widths 8 and 16. Width 4 has too few warps with streaming weights.
             let tiled = rowwise && self.sm == Sm::Sm121a && matches!(m, 8 | 16)
                 && matches!(down_rows, 256 | 260);
-            let (kernel, grid) = if tiled {
+            // RTX6-005: the smaller tile wins only on 16-row verification.
+            let rtx_tile = verify_rows && rowwise && m == 16 && matches!(down_rows, 256 | 260)
+                && self.dflash2.as_ref().is_some_and(|df| df.rtx_single);
+            let (kernel, grid) = if rtx_tile {
+                ("q4_hc_down_2x2_fp8", [(down_rows as u32).div_ceil(8), 2, (m / 2) as u32])
+            } else if tiled {
                 ("q4_hc_down_4x2_fp8", [(down_rows as u32).div_ceil(8), 2, (m / 4) as u32])
             } else if rowwise {
                 ("q4_hc_down_m1_fp8", [(down_rows as u32).div_ceil(4), 2, m as u32])
@@ -2761,7 +2770,7 @@ impl Qwen4Cuda {
     }
 
     /// Single-stream generation. DFlash2 verifies greedy choices, or seeded
-    /// target draws on a single-slot GB10. Other sampled runs use ordinary decode.
+    /// target draws on qualified single-slot GB10 and RTX workstations.
     pub fn generate_stream(
         &mut self,
         prompt: &[u32],
@@ -2799,7 +2808,8 @@ impl Qwen4Cuda {
         }
         let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
         let single_spark = self.sm == Sm::Sm121a && self.n_slots == 1 && self.tp_ep.is_none();
-        let use_df2 = self.dflash2.is_some() && (greedy || single_spark);
+        let single_rtx = self.dflash2.as_ref().is_some_and(|df| df.rtx_single);
+        let use_df2 = self.dflash2.is_some() && (greedy || single_spark || single_rtx);
 
         let t_pf = std::time::Instant::now();
         let tok0 = self.prefill_first(0, prompt, sample, use_df2, cache)?;

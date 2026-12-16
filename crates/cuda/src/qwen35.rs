@@ -27,6 +27,63 @@ pub const QWEN35_DEFAULT_CHUNK: usize = 512;
 const Q35_SPLIT_K: usize = 16;
 const Q35_STATE_SLOTS: usize = 5;
 
+// q35_sample_topk_striped writes four values per CTA, then the
+// corresponding token IDs. An omitted value cannot exceed its CTA's fourth.
+fn certified_top(words: &[u32; 512], k: usize) -> Option<Vec<(f32, u32)>> {
+    let (values, ids) = words.split_at(256);
+    let ceiling = values.chunks_exact(4)
+        .map(|group| f32::from_bits(group[3]))
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut top: Vec<_> = values.iter().zip(ids)
+        .map(|(&bits, &id)| (f32::from_bits(bits), id))
+        .filter(|&(score, _)| score.is_finite() && score > ceiling)
+        .collect();
+    if top.len() < k {
+        return None;
+    }
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    // Ties, including a tie crossing the cutoff, require host visitation order.
+    if top.windows(2).take(k).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
+    top.truncate(k);
+    Some(top)
+}
+
+#[test]
+fn shortlist_requires_a_strict_bound_and_unique_scores() {
+    let mut words = [f32::NEG_INFINITY.to_bits(); 512];
+    for (i, v) in [9f32, 7., 6., 4., 8., 5., 3., 2.].into_iter().enumerate() {
+        words[i] = v.to_bits();
+        words[256 + i] = i as u32;
+    }
+    assert_eq!(certified_top(&words, 3).unwrap(), vec![(9., 0), (8., 4), (7., 1)]);
+    assert!(certified_top(&words, 6).is_none()); // fourth score is the cutoff
+    words[4] = 7f32.to_bits();
+    assert!(certified_top(&words, 2).is_none());
+    assert!(certified_top(&words, 3).is_none());
+}
+
+#[test]
+fn shortlist_preserves_the_host_draw_for_every_supported_k() {
+    // Interleave the scores so each of the 64 CTAs owns one of the top 64.
+    let mut words = [0u32; 512];
+    let mut row = vec![0.0f32; 256];
+    for i in 0..256 {
+        row[i] = -((i % 4 * 64 + i / 4) as f32) / 64.0;
+        words[i] = row[i].to_bits();
+        words[256 + i] = i as u32;
+    }
+    for k in 1..=64 {
+        let cfg = CudaSampleCfg { temp: 0.6, top_k: k, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        let (mut a, mut b) = (42u64, 42u64);
+        let top = certified_top(&words, k).unwrap();
+        let actual = crate::runner::sample_selected(&top, &cfg, &mut a);
+        assert_eq!(actual, sample_host_logits(&row, &cfg, &mut b));
+        assert_eq!(a, b);
+    }
+}
+
 /// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB)
 /// while keeping `ctx > 8192` on 24+ GiB cards.
 pub fn default_qwen35_kv_q8(total_vram_bytes: usize, ctx_len: usize) -> bool {
@@ -782,7 +839,7 @@ impl Qwen35Scratch {
             d_ffn_q8: alloc(max_rows * lff)?,
             d_ffn_ds: alloc(max_rows * (lff / 16).max(1) * 8)?,
             d_logits: alloc(4 * local_vocab * 4)?,
-            d_am_vals: alloc(4 * 64 * 4)?,
+            d_am_vals: alloc(512 * 4)?, // one top-4 per CTA plus indices
             d_am_idxs: alloc(4 * 64 * 4)?,
             d_argmax: alloc(64)?,
             d_q6kp_xabs: alloc(4 * (e / 16).max(1) * 4)?,
@@ -834,6 +891,7 @@ pub struct Qwen35Cuda {
     d_kv_cache: DeviceBuffer,
     d_mtp_kv_cache: Option<DeviceBuffer>,
     live_slot: usize,
+    shortlist: bool,
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
     mtp_kv_len: usize,
@@ -841,13 +899,22 @@ pub struct Qwen35Cuda {
     prefix_slots: Vec<Q35PrefixSlot>,
     next_prefix_evict: usize,
     // Captured CUDA Graphs
-    graph_m1: Option<GraphExec>,
+    // Index 0 captures the greedy head, index 1 the full logits for sampling.
+    graph_m1: [Option<GraphExec>; 2],
     graph_verify: [Option<GraphExec>; 3], // M = 2, 3, 4
-    m1_warmed: bool,
+    m1_warmed: [bool; 2],
     verify_warmed: [bool; 3],
     // Host metadata must follow each invocation, including a CUDA graph replay.
     last_head_row0: usize,
     vram_baseline_free: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    Skip,
+    LastArgmax,
+    VerifyAll,
+    LastLogits,
 }
 
 impl Qwen35Cuda {
@@ -975,6 +1042,12 @@ impl Qwen35Cuda {
             _ => default_qwen35_kv_q8(total_vram, ctx_aligned),
         };
         let has_mtp = weights.mtp.is_some();
+        // Qwen35Cuda owns one sequence. The bound and fallback apply to
+        // an unsharded vocabulary, never to a partial tensor-parallel row.
+        let shortlist = tp_ep.is_none() && match std::env::var("Q35_GPU_SHORTLIST") {
+            Ok(_) => env_flag("Q35_GPU_SHORTLIST"),
+            Err(_) => crate::runtime::rtx_workstation(sm, &dev.name().unwrap_or_default(), 1, false),
+        };
         let n_slots = if has_mtp { Q35_STATE_SLOTS } else { 1 };
         let n_gdn = full_cfg.n_gdn_layers();
         let n_attn = full_cfg.n_attn_layers();
@@ -1061,14 +1134,15 @@ impl Qwen35Cuda {
             d_kv_cache,
             d_mtp_kv_cache,
             live_slot: 0,
+            shortlist,
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
             mtp_kv_len: 0,
             prefix_slots,
             next_prefix_evict: 0,
-            graph_m1: None,
+            graph_m1: [None, None],
             graph_verify: [None, None, None],
-            m1_warmed: false,
+            m1_warmed: [false; 2],
             verify_warmed: [false; 3],
             last_head_row0: 0,
             vram_baseline_free: free_before,
@@ -1193,7 +1267,7 @@ impl Qwen35Cuda {
         Ok(l)
     }
 
-    fn launch_trunk_body(&self, m: usize, compute_head: bool, head_all_rows: bool, save_last_h: bool) -> Result<()> {
+    fn launch_trunk_body(&self, m: usize, head: Head, save_last_h: bool) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -1482,7 +1556,7 @@ impl Qwen35Cuda {
 
             let next_norm_ptr = if il + 1 < n_layer {
                 self.weights.layers[il + 1].attn_norm.ptr()
-            } else if compute_head {
+            } else if head != Head::Skip {
                 self.weights.out_norm.ptr()
             } else {
                 0
@@ -1590,13 +1664,13 @@ impl Qwen35Cuda {
         }
 
         // 3. Final output head
-        if compute_head {
-            let head_m = if head_all_rows { m } else { 1 };
+        if head != Head::Skip {
+            let head_m = if head == Head::VerifyAll { m } else { 1 };
             let row0 = m - head_m;
             let bf_ptr = self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64;
             let q8_ptr = self.scratch.d_xn_q8.ptr() + (row0 * e) as u64;
             let ds_ptr = self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64;
-            if self.weights.w_output.is_q6kp() && head_m <= 4 {
+            if head != Head::LastLogits && self.weights.w_output.is_q6kp() && head_m <= 4 {
                 if let Some(ep) = &self.tp_ep {
                     self.weights.w_output.launch_q6kp_screened_argmax(
                         &self.kernels,
@@ -1653,6 +1727,21 @@ impl Qwen35Cuda {
                     0.0,
                     0,
                 )?;
+                if head == Head::LastLogits {
+                    if self.shortlist {
+                        let mut args = crate::params::Tp2VocabRedArgs {
+                            local_logits: self.scratch.d_logits.ptr(),
+                            out_toks: self.scratch.d_am_vals.ptr(),
+                            rows: 1,
+                            local_vocab: self.weights.local_vocab as i32,
+                            unpadded_vocab: self.full_cfg.vocab_size as i32,
+                            ..Default::default()
+                        };
+                        let cfg = LaunchConfig::new([64, 1, 1], [256, 1, 1], &self.stream);
+                        unsafe { self.kernels.launch("q35_sample_topk_striped", &cfg, &mut args)?; }
+                    }
+                    return Ok(());
+                }
                 if let Some(ep) = &self.tp_ep {
                     let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
                     let mut aa = Q4ArgmaxArgs {
@@ -1990,7 +2079,8 @@ impl Qwen35Cuda {
             self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(slice), &self.stream)?;
             let fr = [pos0 as u32, self.live_slot as u32, n_slots, 0u32];
             self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
-            self.launch_trunk_body(m, is_last, false, is_last && self.has_mtp)?;
+            let head = if is_last { Head::LastArgmax } else { Head::Skip };
+            self.launch_trunk_body(m, head, is_last && self.has_mtp)?;
             if is_last {
                 self.last_head_row0 = m - 1;
             }
@@ -2024,6 +2114,13 @@ impl Qwen35Cuda {
     }
 
     pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
+        self.advance_m1(tok, pos, Head::LastArgmax)?;
+        let mut next_tok = 0u32;
+        self.scratch.d_argmax.read(0, bytemuck::bytes_of_mut(&mut next_tok))?;
+        Ok(next_tok)
+    }
+
+    fn advance_m1(&mut self, tok: u32, pos: usize, head: Head) -> Result<()> {
         ensure!(pos < self.ctx_cap, "pos {pos} >= ctx_cap {}", self.ctx_cap);
         self.ctx.bind()?;
         let n_slots = if self.has_mtp { Q35_STATE_SLOTS as u32 } else { 1u32 };
@@ -2032,29 +2129,23 @@ impl Qwen35Cuda {
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
 
         let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
-        // A replayed `graph_m1` head reads `d_xn` row 0 (captured pointers) and the eager/capture
-        // paths take `row0 = m - head_m = 0`, so keep the host row that `read_local_logits`
-        // re-quants in lockstep. A stale prefill row (`m_last - 1`) made every sampled
-        // `step_logits` after graph capture re-read the prompt's final-token logits.
-        self.last_head_row0.set(0);
-        if let Some(g) = &self.graph_m1 {
+        let slot = usize::from(head == Head::LastLogits);
+        if let Some(g) = &self.graph_m1[slot] {
             g.launch(&self.stream)?;
-        } else if use_graph && self.m1_warmed {
-            self.graph_m1 = try_capture_graph(&self.stream, || self.launch_trunk_body(1, true, false, self.has_mtp))?;
+        } else if use_graph && self.m1_warmed[slot] {
+            self.graph_m1[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(1, head, self.has_mtp))?;
         } else {
-            self.launch_trunk_body(1, true, false, self.has_mtp)?;
-            self.m1_warmed = true;
+            self.launch_trunk_body(1, head, self.has_mtp)?;
+            self.m1_warmed[slot] = true;
         }
 
         self.stream.synchronize()?;
-        let mut next_tok = 0u32;
-        self.scratch.d_argmax.read(0, bytemuck::bytes_of_mut(&mut next_tok))?;
         self.last_head_row0 = 0;
         self.record_kv_written(pos, &[tok]);
         if self.tok_hist.len() == pos {
             self.tok_hist.push(tok);
         }
-        Ok(next_tok)
+        Ok(())
     }
 
     pub fn verify_batch(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
@@ -2072,9 +2163,9 @@ impl Qwen35Cuda {
         if let Some(g) = &self.graph_verify[slot] {
             g.launch(&self.stream)?;
         } else if use_graph && self.verify_warmed[slot] {
-            self.graph_verify[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(m, true, true, true))?;
+            self.graph_verify[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(m, Head::VerifyAll, true))?;
         } else {
-            self.launch_trunk_body(m, true, true, true)?;
+            self.launch_trunk_body(m, Head::VerifyAll, true)?;
             self.verify_warmed[slot] = true;
         }
 
@@ -2146,28 +2237,40 @@ impl Qwen35Cuda {
         let t0 = std::time::Instant::now();
         let mut next_tok = self.prefill(prompt, false)?;
         let mut rng = sample.map(|(_, s)| s).unwrap_or(1);
-        if let Some((cfg, _)) = sample {
-            if cfg.temp > 0.0 {
-                let logits = self.read_local_logits()?;
-                next_tok = sample_host_logits(&logits, cfg, &mut rng);
-            }
+        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
+        let mut logits = Vec::new();
+        if let Some((cfg, _)) = sampling {
+            logits = self.read_local_logits()?;
+            next_tok = sample_host_logits(&logits, cfg, &mut rng);
         }
         let _ = self.save_generation_prefix();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         let mut pos = self.tok_hist.len();
+        let mut shortcuts = 0;
         for i in 0..max_new {
             if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx_cap {
                 break;
             }
             let tv = std::time::Instant::now();
-            if let Some((cfg, _)) = sample {
-                if cfg.temp > 0.0 {
-                    let (_, logits) = self.step_logits(next_tok, pos)?;
-                    next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            if let Some((cfg, _)) = sampling {
+                // The sampled graph already projected the full row. Calling
+                // read_local_logits here would reproject a screened Q6_K head.
+                self.advance_m1(next_tok, pos, Head::LastLogits)?;
+                let certified = if self.shortlist {
+                    let mut words = [0u32; 512];
+                    self.scratch.d_am_vals.read(0, bytemuck::cast_slice_mut(&mut words))?;
+                    certified_top(&words, crate::runner::host_sample_k(cfg))
                 } else {
-                    next_tok = self.step_m1(next_tok, pos)?;
-                }
+                    None
+                };
+                next_tok = if let Some(top) = certified {
+                    shortcuts += 1;
+                    crate::runner::sample_selected(&top, cfg, &mut rng)
+                } else {
+                    self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+                    sample_host_logits(&logits, cfg, &mut rng)
+                };
             } else {
                 next_tok = self.step_m1(next_tok, pos)?;
             }
@@ -2176,6 +2279,9 @@ impl Qwen35Cuda {
             pos += 1;
         }
         let _ = self.save_generation_prefix();
+        if self.shortlist && sampling.is_some() && env_flag("Q35_SHORTLIST_STATS") {
+            eprintln!("shortlist certified {shortcuts}/{}", stats.rounds);
+        }
         Ok(stats)
     }
 

@@ -51,6 +51,8 @@ pub struct Df2Shortlist {
 }
 
 pub struct Qwen4DFlash2 {
+    // Set before capture by the native Qwen4 and Inkling runners.
+    pub(crate) rtx_single: bool,
     pub cfg: DFlash2Config,
     valid_vocab: usize,
     pub fc: LinearWeight,              // [H, num_taps * H]
@@ -472,6 +474,7 @@ impl Qwen4DFlash2 {
         let mb_bs = max_slots * cfg.block_size;
         Ok(Self {
             cfg,
+            rtx_single: false,
             valid_vocab: vocab_size,
             fc,
             hidden_norm,
@@ -850,10 +853,10 @@ impl Qwen4DFlash2 {
             lcfg_ap.pdl = use_pdl;
             unsafe { kernels.launch("q4_df2_attn_prep", &lcfg_ap, &mut aa)? };
 
-            // One CTA per pair of queries sharing a KV head on the measured GB10 shapes.
+            // One CTA per pair of queries sharing a KV head on the measured shapes.
             let (name, blocks, threads) = match (kernels.sm, aa.nh, aa.nkv, aa.hd, aa.win, aa.causal) {
-                (Sm::Sm121a, 16, 2, 128, 2048, 1) => ("q4_df2_attn_ring_g8", aa.nh / 2, 256),
-                (Sm::Sm121a, 32, 8, 128, 2048, 0) => ("q4_df2_attn_ring_g4", aa.nh / 2, 256),
+                (sm, 16, 2, 128, 2048, 1) if sm == Sm::Sm121a || self.rtx_single => ("q4_df2_attn_ring_g8", aa.nh / 2, 256),
+                (sm, 32, 8, 128, 2048, 0) if sm == Sm::Sm121a || self.rtx_single => ("q4_df2_attn_ring_g4", aa.nh / 2, 256),
                 _ => ("q4_df2_attn_ring", aa.nkv, 32 * (aa.nh / aa.nkv)),
             };
             let mut lcfg_ar = LaunchConfig::new(

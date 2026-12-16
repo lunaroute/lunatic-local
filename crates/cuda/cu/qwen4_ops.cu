@@ -3552,6 +3552,70 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_stage2(cons
     }
 }
 
+LF_DEV uint32_t q4_idx_score_bits(float v) {
+    return (uint32_t)(__half_as_ushort(__float2half(fmaxf(v, 0.f))) & 0x7FFFu);
+}
+
+LF_DEV uint32_t q4_idx_score_bits(uint16_t v) {
+    return (uint32_t)v;
+}
+
+// Identical rank and output order for prefill (packed scores) and decode.
+// The selected order determines the floating-point attention reduction.
+template <typename Score>
+LF_DEV void q4_emit_idx_topk(const Score* scores, uint32_t n_pool, uint32_t top_k,
+                             uint32_t piv, uint32_t rem_eq, uint32_t* dst) {
+    __shared__ uint32_t sm_wcnt[2][8];
+    __shared__ uint32_t sm_eq_cnt[2][8];
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    // Single ascending pass: deterministic lowest-index tie-breaking + strictly sorted ascending output!
+    // Double-buffered warp counts + redundant per-thread prefix scan: 2 barriers per 256-element chunk (was 5).
+    uint32_t wr = 0u;
+    uint32_t eq_seen = 0u;
+    uint32_t lane_mask = (1u << lane) - 1u;
+    uint32_t chunk = 0u;
+    for (uint32_t base = 0u; base < n_pool && wr < top_k; base += 256u, ++chunk) {
+        uint32_t b = base + (uint32_t)tid;
+        bool in_b = (b < n_pool);
+        uint32_t h16 = in_b ? q4_idx_score_bits(scores[b]) : 0u;
+        bool is_gt = in_b && (h16 > piv);
+        bool is_eq = in_b && (h16 == piv);
+
+        uint32_t buf = chunk & 1u;
+        uint32_t eq_m = __ballot_sync(0xffffffffu, is_eq);
+        if (lane == 0) sm_eq_cnt[buf][wid] = __popc(eq_m);
+        __syncthreads();
+        uint32_t eq_pre = 0u, eq_tot = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            uint32_t c = sm_eq_cnt[buf][w];
+            eq_tot += c;
+            eq_pre += (w < wid) ? c : 0u;
+        }
+        uint32_t eq_rank = eq_seen + eq_pre + (uint32_t)__popc(eq_m & lane_mask);
+        bool take = is_gt || (is_eq && eq_rank < rem_eq);
+
+        uint32_t tk_m = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) sm_wcnt[buf][wid] = __popc(tk_m);
+        __syncthreads();
+        uint32_t tk_pre = 0u, tk_tot = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            uint32_t c = sm_wcnt[buf][w];
+            tk_tot += c;
+            tk_pre += (w < wid) ? c : 0u;
+        }
+        if (take) {
+            uint32_t out_idx = wr + tk_pre + (uint32_t)__popc(tk_m & lane_mask);
+            if (out_idx < top_k) dst[out_idx] = b;
+        }
+        wr += tk_tot;
+        eq_seen += eq_tot;
+    }
+}
+
 // O(N) 3-Pass FP16 Radix Top-K block selector (`K = top_blk = 512`), 100% deterministic & strictly ascending!
 // `grid = [1, M, 1], block = [256, 1, 1]`.
 // Perf: per-warp smem histograms (8x fewer atomic conflicts) + redundant-scan emit (2 barriers/chunk, was 5).
@@ -3562,8 +3626,6 @@ LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
     __shared__ uint32_t sm_rem_hi;
     __shared__ uint32_t sm_piv_u16;
     __shared__ uint32_t sm_rem_eq;
-    __shared__ uint32_t sm_wcnt[2][8];
-    __shared__ uint32_t sm_eq_cnt[2][8];
 
     lf_pdl_wait();
     int m = (int)blockIdx.y;
@@ -3575,7 +3637,6 @@ LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
-    int lane = tid & 31;
     int max_pool = a.ctx >> 2;
     const float* scores = a.idx_scores + (int64_t)m * max_pool;
 
@@ -3644,54 +3705,9 @@ LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
         sm_rem_eq = rem_hi - acc;
     }
     __syncthreads();
-    uint32_t piv = sm_piv_u16;
-    uint32_t rem_eq = sm_rem_eq;
     uint32_t* dst = a.idx_sel + (int64_t)m * top_k;
 
-    // Single ascending pass: deterministic lowest-index tie-breaking + strictly sorted ascending output!
-    // Double-buffered warp counts + redundant per-thread prefix scan: 2 barriers per 256-element chunk (was 5).
-    uint32_t wr = 0u;
-    uint32_t eq_seen = 0u;
-    uint32_t lane_mask = (1u << lane) - 1u;
-    uint32_t chunk = 0u;
-    for (uint32_t base = 0u; base < n_pool && wr < top_k; base += 256u, ++chunk) {
-        uint32_t b = base + (uint32_t)tid;
-        bool in_b = (b < n_pool);
-        uint32_t h16 = in_b ? (uint32_t)(__half_as_ushort(__float2half(fmaxf(scores[b], 0.f))) & 0x7FFFu) : 0u;
-        bool is_gt = in_b && (h16 > piv);
-        bool is_eq = in_b && (h16 == piv);
-
-        uint32_t buf = chunk & 1u;
-        uint32_t eq_m = __ballot_sync(0xffffffffu, is_eq);
-        if (lane == 0) sm_eq_cnt[buf][wid] = __popc(eq_m);
-        __syncthreads();
-        uint32_t eq_pre = 0u, eq_tot = 0u;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            uint32_t c = sm_eq_cnt[buf][w];
-            eq_tot += c;
-            eq_pre += (w < wid) ? c : 0u;
-        }
-        uint32_t eq_rank = eq_seen + eq_pre + (uint32_t)__popc(eq_m & lane_mask);
-        bool take = is_gt || (is_eq && eq_rank < rem_eq);
-
-        uint32_t tk_m = __ballot_sync(0xffffffffu, take);
-        if (lane == 0) sm_wcnt[buf][wid] = __popc(tk_m);
-        __syncthreads();
-        uint32_t tk_pre = 0u, tk_tot = 0u;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            uint32_t c = sm_wcnt[buf][w];
-            tk_tot += c;
-            tk_pre += (w < wid) ? c : 0u;
-        }
-        if (take) {
-            uint32_t out_idx = wr + tk_pre + (uint32_t)__popc(tk_m & lane_mask);
-            if (out_idx < top_k) dst[out_idx] = b;
-        }
-        wr += tk_tot;
-        eq_seen += eq_tot;
-    }
+    q4_emit_idx_topk(scores, n_pool, top_k, sm_piv_u16, sm_rem_eq, dst);
     lf_pdl_launch();
 }
 
@@ -4340,12 +4356,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_idx_score_tc_fp16(co
 // Reads `uint16_t` scores directly via `uint4` (8 scores/load, -50% DRAM reads + ZERO `__float2half` conversions!).
 extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_fp16(const __grid_constant__ Q4QsaArgs a) {
     __shared__ uint32_t sm_hist[256];
-    __shared__ uint32_t sm_hist_w[8][256]; // Pass 1: per-warp hist; Pass 2: `s_cand[2048]` (`(lo << 25) | b`)
+    __shared__ uint32_t sm_hist_w[8][256];
     __shared__ uint32_t sm_piv_hi;
     __shared__ uint32_t sm_rem_hi;
-    __shared__ uint32_t sm_piv_lo;
-    __shared__ uint32_t sm_wr;
-    __shared__ uint32_t sm_ncand;
+    __shared__ uint32_t sm_piv_u16;
+    __shared__ uint32_t sm_rem_eq;
 
     int m = (int)blockIdx.y;
     if (m >= a.m) return;
@@ -4358,10 +4373,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_fp16(const 
     int wid = tid >> 5;
     int max_pool = a.ctx >> 2;
     const uint16_t* scores = ((const uint16_t*)a.idx_scores) + (int64_t)m * max_pool;
-    uint32_t* dst = a.idx_sel + (int64_t)m * top_k;
     uint32_t n_vec = n_pool >> 3;
 
-    // Pass 1: Coarse 8-bit (`h >> 7`) histogram over streaming `uint4` reads.
     #pragma unroll
     for (int i = tid; i < 8 * 256; i += 256) ((uint32_t*)sm_hist_w)[i] = 0u;
     __syncthreads();
@@ -4401,43 +4414,35 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_fp16(const 
         }
         sm_piv_hi = piv;
         sm_rem_hi = top_k - acc;
-        sm_wr = 0u;
-        sm_ncand = 0u;
     }
     __syncthreads();
     uint32_t piv_hi = sm_piv_hi;
     uint32_t rem_hi = sm_rem_hi;
 
-    // Pass 2 (Fused fine histogram + immediate `hi > piv_hi` scatter + SMEM `s_cand[2048]` stash!):
-    // Eliminates Passes 3 & 4 (-50% GDDR6X traffic: 512 MB -> 256 MB!) for 99.99% of rows!
-    if (tid < 128) sm_hist[tid] = 0u;
+    #pragma unroll
+    for (int i = tid; i < 8 * 128; i += 256) sm_hist_w[i >> 7][i & 127] = 0u;
     __syncthreads();
-    uint32_t* s_cand = (uint32_t*)sm_hist_w;
-
-    auto handle_elem = [&](uint32_t h, uint32_t b) {
-        uint32_t hi = h >> 7;
-        if (hi > piv_hi) {
-            uint32_t idx = atomicAdd(&sm_wr, 1u);
-            if (idx < top_k) dst[idx] = b;
-        } else if (hi == piv_hi) {
-            uint32_t lo = h & 127u;
-            if (h != 0u) atomicAdd(&sm_hist[lo], 1u);
-            uint32_t ci = atomicAdd(&sm_ncand, 1u);
-            if (ci < 2048u) s_cand[ci] = (lo << 25) | b;
-        }
-    };
     for (uint32_t vi = (uint32_t)tid; vi < n_vec; vi += 256u) {
         uint4 u = __ldcs(s_u4 + vi);
         uint32_t w[4] = {u.x, u.y, u.z, u.w};
-        uint32_t base_b = vi << 3;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            handle_elem(w[k] & 0xFFFFu, base_b + (uint32_t)(2 * k));
-            handle_elem(w[k] >> 16,     base_b + (uint32_t)(2 * k + 1));
+            uint32_t h0 = w[k] & 0xFFFFu;
+            uint32_t h1 = w[k] >> 16;
+            if (h0 != 0u && (h0 >> 7) == piv_hi) atomicAdd(&sm_hist_w[wid][h0 & 127u], 1u);
+            if (h1 != 0u && (h1 >> 7) == piv_hi) atomicAdd(&sm_hist_w[wid][h1 & 127u], 1u);
         }
     }
     for (uint32_t b = (n_vec << 3) + (uint32_t)tid; b < n_pool; b += 256u) {
-        handle_elem((uint32_t)__ldcs(scores + b), b);
+        uint32_t h = (uint32_t)__ldcs(scores + b);
+        if (h != 0u && (h >> 7) == piv_hi) atomicAdd(&sm_hist_w[wid][h & 127u], 1u);
+    }
+    __syncthreads();
+    if (tid < 128) {
+        uint32_t ssum = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) ssum += sm_hist_w[w][tid];
+        sm_hist[tid] = ssum;
     }
     __syncthreads();
     if (tid == 0) {
@@ -4448,49 +4453,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_qsa_idx_topk_fp16(const 
             if (acc + c >= rem_hi) { piv_lo = (uint32_t)i; break; }
             acc += c;
         }
-        sm_piv_lo = piv_lo;
+        sm_piv_u16 = (piv_hi << 7) | piv_lo;
+        sm_rem_eq = rem_hi - acc;
     }
     __syncthreads();
-    uint32_t piv_lo = sm_piv_lo;
-    uint32_t ncand = sm_ncand;
-
-    if (ncand <= 2048u) {
-        for (uint32_t i = (uint32_t)tid; i < ncand; i += 256u) {
-            uint32_t c = s_cand[i];
-            if ((c >> 25) > piv_lo) {
-                uint32_t idx = atomicAdd(&sm_wr, 1u);
-                if (idx < top_k) dst[idx] = c & 0x01FFFFFFu;
-            }
-        }
-        __syncthreads();
-        if (sm_wr < top_k) {
-            for (uint32_t i = (uint32_t)tid; i < ncand; i += 256u) {
-                uint32_t c = s_cand[i];
-                if ((c >> 25) == piv_lo) {
-                    uint32_t idx = atomicAdd(&sm_wr, 1u);
-                    if (idx < top_k) dst[idx] = c & 0x01FFFFFFu;
-                }
-            }
-        }
-    } else {
-        uint32_t piv_u16 = (piv_hi << 7) | piv_lo;
-        for (uint32_t b = (uint32_t)tid; b < n_pool; b += 256u) {
-            uint32_t h = (uint32_t)__ldcs(scores + b);
-            if ((h >> 7) == piv_hi && h > piv_u16) {
-                uint32_t idx = atomicAdd(&sm_wr, 1u);
-                if (idx < top_k) dst[idx] = b;
-            }
-        }
-        __syncthreads();
-        if (sm_wr < top_k) {
-            for (uint32_t b = (uint32_t)tid; b < n_pool; b += 256u) {
-                if ((uint32_t)__ldcs(scores + b) == piv_u16) {
-                    uint32_t idx = atomicAdd(&sm_wr, 1u);
-                    if (idx < top_k) dst[idx] = b;
-                }
-            }
-        }
-    }
+    uint32_t* dst = a.idx_sel + (int64_t)m * top_k;
+    q4_emit_idx_topk(scores, n_pool, top_k, sm_piv_u16, sm_rem_eq, dst);
 }
 
 // Wave 2B: Swap-AB GQA-8 Sparse Tensor-Core (`HMMA.16816.F32.F16`) Prefill Attention (`m > 4`, `hd == 256`, `gqa_rep == 8`):

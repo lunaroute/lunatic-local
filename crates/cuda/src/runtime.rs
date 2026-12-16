@@ -56,6 +56,23 @@ pub enum Sm {
     Other(u32),
 }
 
+// RTX6-004. Other SM120 boards have distinct launch costs and have not
+// passed this profile's single-stream target replay checks.
+pub(crate) fn rtx_workstation(sm: Sm, name: &str, slots: usize, sharded: bool) -> bool {
+    sm == Sm::Sm120a && slots == 1 && !sharded
+        && name == "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+}
+
+#[test]
+fn rtx_verification_is_local_to_the_measured_topology() {
+    let name = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition";
+    assert!(rtx_workstation(Sm::Sm120a, name, 1, false));
+    assert!(!rtx_workstation(Sm::Sm120a, name, 2, false));
+    assert!(!rtx_workstation(Sm::Sm120a, name, 1, true));
+    assert!(!rtx_workstation(Sm::Sm121a, name, 1, false));
+    assert!(!rtx_workstation(Sm::Sm120a, "NVIDIA GeForce RTX 5090", 1, false));
+}
+
 impl Sm {
     pub fn from_cc(cc: (i32, i32)) -> Self {
         match cc {

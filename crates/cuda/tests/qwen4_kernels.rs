@@ -394,14 +394,16 @@ fn qwen4_hc_verification_preserves_each_decode_partial() -> Result<()> {
     dw.write(0, &codes)?;
     ds.write(0, bytemuck::cast_slice(&scales))?;
     for n in [256usize, N] {
-        let run = |first: usize, m: usize, tiled: bool| -> Result<Vec<u32>> {
+        let run = |first: usize, m: usize, tile: usize| -> Result<Vec<u32>> {
             let mut args = Q4HcMixArgs {
                 xn_bf16: dx.ptr() + (first * K * 2) as u64,
                 w_down_codes: dw.ptr(), w_down_scales: ds.ptr(), part_buf: dy.ptr(),
                 m: m as i32, hidden: 2048, hc: 4, lr: 256, has_inject: i32::from(n == N),
                 ..Default::default()
             };
-            let (kernel, grid) = if tiled {
+            let (kernel, grid) = if tile == 2 {
+                ("q4_hc_down_2x2_fp8", [(n as u32).div_ceil(8), 2, (m / 2) as u32])
+            } else if tile == 4 {
                 ("q4_hc_down_4x2_fp8", [(n as u32).div_ceil(8), 2, (m / 4) as u32])
             } else {
                 ("q4_hc_down_m1_fp8", [(n as u32).div_ceil(4), 2, m as u32])
@@ -414,14 +416,14 @@ fn qwen4_hc_verification_preserves_each_decode_partial() -> Result<()> {
             dy.read(0, bytemuck::cast_slice_mut(&mut bits))?;
             Ok(bits)
         };
-        let plain = (0..MAX_M).map(|i| run(i, 1, false)).collect::<Result<Vec<_>>>()?;
+        let plain = (0..MAX_M).map(|i| run(i, 1, 1)).collect::<Result<Vec<_>>>()?;
         assert_ne!(plain[0], plain[1]);
         for m in [4, 8, 12, 16, MAX_M] {
-            let verified = run(0, m, false)?;
-            if matches!(m, 8 | 16) {
-                let tiled = run(0, m, true)?;
+            let verified = run(0, m, 1)?;
+            for tile in [2, 4] {
+                let tiled = run(0, m, tile)?;
                 assert!(tiled.iter().all(|&v| f32::from_bits(v).is_finite()));
-                assert_eq!(tiled, verified, "tiled HC partials, m={m}, n={n}");
+                assert_eq!(tiled, verified, "tile={tile} HC partials, m={m}, n={n}");
             }
             for sk in 0..2 {
                 for (i, row) in plain.iter().take(m).enumerate() {
@@ -1115,18 +1117,26 @@ fn qwen4_qsa_idx_topk_deterministic_ties_and_sorted() -> Result<()> {
         ..Default::default()
     };
 
-    for rep in 0..10 {
-        d_sel.zero()?;
-        unsafe {
-            kernels.launch("q4_qsa_idx_topk", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &stream), &mut qa)?;
+    // Prefill stores the score bits directly. Require the same selected
+    // IDs and order as the float input, including the partial final group.
+    let packed: Vec<u16> = scores.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+    for kernel in ["q4_qsa_idx_topk", "q4_qsa_idx_topk_fp16"] {
+        if kernel == "q4_qsa_idx_topk_fp16" {
+            d_scores.write(0, bytemuck::cast_slice(&packed))?;
         }
-        stream.synchronize()?;
-        let mut got = vec![0u32; m * top_blk];
-        d_sel.read(0, bytemuck::cast_slice_mut(&mut got))?;
-        let r0 = &got[..top_blk];
-        let r1 = &got[top_blk..];
-        assert_eq!(r0, want0.as_slice(), "rep {rep} row 0 non-deterministic or unsorted");
-        assert_eq!(r1, want1.as_slice(), "rep {rep} row 1 (zero-pivot ties) non-deterministic or unsorted");
+        for rep in 0..10 {
+            d_sel.zero()?;
+            unsafe {
+                kernels.launch(kernel, &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &stream), &mut qa)?;
+            }
+            stream.synchronize()?;
+            let mut got = vec![0u32; m * top_blk];
+            d_sel.read(0, bytemuck::cast_slice_mut(&mut got))?;
+            let r0 = &got[..top_blk];
+            let r1 = &got[top_blk..];
+            assert_eq!(r0, want0.as_slice(), "{kernel} rep {rep} row 0 non-deterministic or unsorted");
+            assert_eq!(r1, want1.as_slice(), "{kernel} rep {rep} row 1 (zero-pivot ties) non-deterministic or unsorted");
+        }
     }
     Ok(())
 }

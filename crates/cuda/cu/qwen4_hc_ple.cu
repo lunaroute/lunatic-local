@@ -404,11 +404,12 @@ LF_KERNEL(q4_hc_down_m1_fp8, Q4HcMixArgs) {
     lf_pdl_launch();
 }
 
-// 3d. Verification on GB10, grid [ceil(N/8), 2, M/4]. A warp computes
-// four tokens by two output rows in the same reduction order as 3c.
+// 3d. Verification, grid [ceil(N/8), 2, M/T]. A warp computes T tokens
+// by two output rows in the same reduction order as 3c.
 // Keep the scalar loop separate. Tiling it as 1x1 slows streaming decode.
-LF_KERNEL(q4_hc_down_4x2_fp8, Q4HcMixArgs) {
-    constexpr int T = 4, R = 2;
+template<int T>
+__device__ __forceinline__ void q4_hc_down_tiled(const Q4HcMixArgs& a) {
+    constexpr int R = 2;
     lf_pdl_wait();
     const int n = a.lr + (a.has_inject ? a.hc : 0);
     const int row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
@@ -464,6 +465,14 @@ LF_KERNEL(q4_hc_down_4x2_fp8, Q4HcMixArgs) {
         }
     }
     lf_pdl_launch();
+}
+
+LF_KERNEL(q4_hc_down_4x2_fp8, Q4HcMixArgs) {
+    q4_hc_down_tiled<4>(a);
+}
+
+LF_KERNEL(q4_hc_down_2x2_fp8, Q4HcMixArgs) {
+    q4_hc_down_tiled<2>(a);
 }
 
 // 4. HC Gate-Mix (prefill or general path when `gate_f32` is already materialized `[M, hc * H]` BF16):

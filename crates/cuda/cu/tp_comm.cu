@@ -824,7 +824,8 @@ LF_DEV bool tp2_cand_better(float va, int32_t ia, float vb, int32_t ib) {
 //   - `[row*512 .. row*512+256)` floats: candidate logits
 //   - `[row*512+256 .. row*512+512)` int32s: candidate global token IDs
 // `grid = [64, rows, 1], block = [256, 1, 1]`.
-LF_KERNEL(tp2_sample_topk_stage1, Tp2VocabRedArgs) {
+template <bool STRIPED>
+LF_DEV void tp2_sample_topk_impl(const Tp2VocabRedArgs& a) {
     __shared__ float s_v[8];
     __shared__ int32_t s_i[8];
 
@@ -840,10 +841,13 @@ LF_KERNEL(tp2_sample_topk_stage1, Tp2VocabRedArgs) {
 
     int n = a.local_vocab;
     const float* lrow = a.local_logits + (int64_t)row * n;
-    int start = (int)((int64_t)cta * n / (int)gridDim.x);
-    int end = (int)((int64_t)(cta + 1) * n / (int)gridDim.x);
+    // For the checked Qwen shortlist, spread adjacent token IDs across CTAs.
+    // With contiguous ranges a single cluster of four can force a full read.
+    int stride = STRIPED ? (int)gridDim.x : 1;
+    int start = STRIPED ? cta : (int)((int64_t)cta * n / (int)gridDim.x);
+    int end = STRIPED ? n : (int)((int64_t)(cta + 1) * n / (int)gridDim.x);
 
-    for (int c = start + tid; c < end; c += 256) {
+    for (int c = start + tid * stride; c < end; c += 256 * stride) {
         int32_t gid = a.vocab_offset + c;
         if (a.unpadded_vocab > 0 && gid >= a.unpadded_vocab) continue;
         float v = lrow[c];
@@ -903,6 +907,14 @@ LF_KERNEL(tp2_sample_topk_stage1, Tp2VocabRedArgs) {
         }
         __syncthreads();
     }
+}
+
+LF_KERNEL(tp2_sample_topk_stage1, Tp2VocabRedArgs) {
+    tp2_sample_topk_impl<false>(a);
+}
+
+LF_KERNEL(q35_sample_topk_striped, Tp2VocabRedArgs) {
+    tp2_sample_topk_impl<true>(a);
 }
 
 // Stage 2: Bitonic-sort 256 local candidates, exchange top-64 over `HostMappedPush` (`TP=2`, 512 B payload),

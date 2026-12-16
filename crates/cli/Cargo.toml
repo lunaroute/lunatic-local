@@ -96,3 +96,7 @@ half.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[example]]
+name = "cuda_replay"
+required-features = ["cuda"]

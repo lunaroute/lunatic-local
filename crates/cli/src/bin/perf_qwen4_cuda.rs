@@ -3,7 +3,7 @@
 //! Usage:
 //!   ./target/release/perf_qwen4_cuda --model /path/to/Qwen4-35B-A3B-NVFP4 [--draft /path/to/Qwen4-35B-A3B-Dflash2]
 //!       [--iters 128] [--ctx 32768] [--chunk 1024] [--no-draft] [--bf16] [--kv-bf16]
-//!       [--pp 4096] [--verify-parity | --verify-sampled] [--niah 65536]
+//!       [--sampled] [--print-ids] [--pp 4096] [--verify-parity | --verify-sampled] [--niah 65536]
 
 use anyhow::Result;
 #[cfg(feature = "cuda")]
@@ -115,10 +115,11 @@ fn main() -> Result<()> {
             Ok(ids)
         };
 
+        // Same seeded profile for full throughput runs and short parity checks.
+        let cfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        let sampled = (&cfg, 7632647173703958409u64);
         if verify_parity {
-            // Single-slot sampling profile from the GB10 structured-output benchmark.
-            let cfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
-            let sample = verify_sampled.then_some((&cfg, 7632647173703958409u64));
+            let sample = verify_sampled.then_some(sampled);
             let mut rounds = 0;
             let prompts = [
                 ("math", "What is 17 * 19? Reply with just the number.", "off"),
@@ -247,17 +248,18 @@ fn main() -> Result<()> {
             ("struct", "Generate a JSON array of 15 customer records with id, name, email, tier, and balance fields.", "off"),
             ("prose", "Write a thoughtful essay about how local AI inference changes personal computing.", "off"),
         ];
+        let sample = has("--sampled").then_some(sampled);
         // Warmup CUDA graphs
         {
             let warm_ids = render("Count 1 to 10.", "off")?;
             runner.reset()?;
-            let _ = runner.generate_stream(&warm_ids, 24, None, &mut |_| true)?;
+            let _ = runner.generate_stream(&warm_ids, 24, sample, &mut |_| true)?;
         }
         for (name, prompt, eff) in &workloads {
             let ids = render(prompt, eff)?;
             runner.reset()?;
             let mut out = Vec::new();
-            let st = runner.generate_stream(&ids, iters, None, &mut |t| {
+            let st = runner.generate_stream(&ids, iters, sample, &mut |t| {
                 if t == tok.eos() || tok.extra_stops().contains(&t) {
                     return false;
                 }
@@ -280,6 +282,9 @@ fn main() -> Result<()> {
                 if st.drafted > 0 { 100.0 * st.accepted as f64 / st.drafted as f64 } else { 0.0 },
                 mean_len
             );
+            if has("--print-ids") {
+                println!("ids {name} rounds={} seconds={:.9} {out:?}", st.rounds, st.verify_secs);
+            }
             let preview = tok.decode(&out[..out.len().min(32)]).unwrap_or_default();
             println!("  preview: {:?}", preview);
         }

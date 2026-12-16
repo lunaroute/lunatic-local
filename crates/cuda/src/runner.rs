@@ -1004,6 +1004,7 @@ impl InklingDraft {
 }
 
 pub struct InklingCuda {
+    match_decode_gqa: bool,
     pub(crate) ctx: Context,
     pub(crate) dev: Device,
     pub(crate) sm: Sm,
@@ -1167,7 +1168,8 @@ impl InklingCuda {
             let embed = st.get("model.llm.embed.weight", crate::safetensors::Dtype::Bf16, &[t.vocab_size, t.hidden_size])?;
             let keep = max_rows.min(draft.sliding_window);
             let packed_taps = DeviceBuffer::alloc(&ctx, keep * t.hidden_size * draft.target_layer_ids.len() * 2)?;
-            let shortlist = if sm == Sm::Sm121a && opts.fp8_mtp && weights.unembed_w.fp8_ptrs().is_some() {
+            let rtx = crate::runtime::rtx_workstation(sm, &dev.name().unwrap_or_default(), n_slots, false);
+            let shortlist = if (sm == Sm::Sm121a || rtx) && opts.fp8_mtp && weights.unembed_w.fp8_ptrs().is_some() {
                 crate::mtp::df2_static_ids(ckpt_dir, &cfg)?
             } else {
                 None
@@ -1176,6 +1178,7 @@ impl InklingCuda {
                 &ctx, &stream, &kernels, ckpt_dir, dir, draft, embed, &weights.unembed_w,
                 t.unpadded_vocab_size, keep, 1, opts.fp8_mtp, shortlist,
             )?;
+            model.rtx_single = rtx;
             // Warmup starts at synthetic position 8 before a real prefill.
             // Real requests overwrite every ring position they will read.
             model.reset(&stream)?;
@@ -1624,6 +1627,8 @@ impl InklingCuda {
             host_buf: pf_host_buf,
         };
         let mut runner = Self {
+            match_decode_gqa: sm == Sm::Sm121a
+                || crate::runtime::rtx_workstation(sm, &dev.name().unwrap_or_default(), n_slots, tp_ep.is_some()),
             ctx,
             dev,
             sm,
@@ -1793,6 +1798,14 @@ impl InklingCuda {
 
     pub fn vram_used_bytes(&self) -> usize {
         self.ctx.mem_info().map(|(free, total)| total.saturating_sub(free)).unwrap_or(0)
+    }
+
+    pub(crate) fn draft_label(&self) -> &'static str {
+        match &self.mtp {
+            Some(InklingDraft::DFlash2 { .. }) => "dflash2 bs=8",
+            Some(InklingDraft::DSpark(_)) => "dspark bs=8",
+            None => "plain m=1",
+        }
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -2782,14 +2795,14 @@ impl InklingCuda {
             bail!("empty prompt");
         }
         self.reset()?;
-        self.prefill_logits(ids)
+        self.prefill_logits(ids, false)
     }
 
     // Evaluate the final prompt row separately so sampling can read the full logits.
-    fn prefill_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+    fn prefill_logits(&mut self, ids: &[u32], capture: bool) -> Result<(Vec<f32>, usize)> {
         let (&last, prefix) = ids.split_last().expect("nonempty prompt");
-        let cached = if prefix.is_empty() { 0 } else { self.prefill_with_stats(prefix, false)?.1 };
-        let (_, logits) = self.step_logits_inner(last, self.slot.pos, false)?;
+        let cached = if prefix.is_empty() { 0 } else { self.prefill_with_stats(prefix, capture)?.1 };
+        let (_, logits) = self.step_logits_inner(last, self.slot.pos, capture)?;
         Ok((logits, cached))
     }
 
@@ -2947,11 +2960,8 @@ impl InklingCuda {
         Ok((out, stats))
     }
 
-    fn verify_bs_device_body(&self, width: usize, max_bs: usize) -> Result<()> {
+    fn embed_proposals(&self, width: usize) -> Result<()> {
         let h = self.cfg.text.hidden_size;
-        let v = self.cfg.text.vocab_size;
-        let n_unpad = self.cfg.text.unpadded_vocab_size;
-        let num_parts = 64.min(n_unpad.max(1));
         let mut emb = Ink2EmbedArgs {
             tokens: self.slot.draft_toks_ptr(),
             embed_w: self.weights.embed_w.ptr(),
@@ -2962,7 +2972,14 @@ impl InklingCuda {
             eps: self.cfg.text.rms_norm_eps,
             _pad: 0,
         };
-        self.launch("ink2_embed_lookup", [width as u32, 1, 1], [256, 1, 1], &mut emb)?;
+        self.launch("ink2_embed_lookup", [width as u32, 1, 1], [256, 1, 1], &mut emb)
+    }
+
+    fn verify_bs_device_body(&self, width: usize, max_bs: usize) -> Result<()> {
+        self.embed_proposals(width)?;
+        let v = self.cfg.text.vocab_size;
+        let n_unpad = self.cfg.text.unpadded_vocab_size;
+        let num_parts = 64.min(n_unpad.max(1));
         if v > 16384 && width <= MAX_SPEC_WIDTH {
             return self.forward_post_embed_body_ex(
                 width,
@@ -3188,6 +3205,19 @@ impl InklingCuda {
             bail!("prompt pos {} + len {} exceeds ctx {}", self.slot.pos, ids.len(), self.slot.ctx_cap);
         }
         let greedy = sample.is_none_or(|(sc, _)| sc.temp <= 0.0);
+        let sampled_block = !greedy && self.tp_ep.is_none()
+            && self.slot.mtp_len == self.slot.pos
+            && self.cfg.mtp.as_ref().is_none_or(|m| m.block_size == 8)
+            && match &self.mtp {
+                Some(InklingDraft::DFlash2 { model, .. }) if model.cfg.block_size == 8 => {
+                    match std::env::var("INK_SAMPLE_VERIFY") {
+                        Ok(_) => env_flag("INK_SAMPLE_VERIFY"),
+                        Err(_) => model.rtx_single && self.opts.fp8_mtp
+                            && self.opts.fp8_unembed && self.opts.kv_fp8,
+                    }
+                }
+                _ => false,
+            };
         let use_spec = greedy && self.mtp.is_some() && self.slot.mtp_len == self.slot.pos;
         let mut rng = sample.map_or(1u64, |(_, seed)| seed.max(1));
 
@@ -3195,7 +3225,7 @@ impl InklingCuda {
         let (mut anchor, cached_tokens) = if greedy {
             self.prefill_with_stats(ids, use_spec)?
         } else {
-            let (logits, cached) = self.prefill_logits(ids)?;
+            let (logits, cached) = self.prefill_logits(ids, sampled_block)?;
             (sample_host_logits(&logits, sample.unwrap().0, &mut rng), cached)
         };
         stats.cached_tokens = cached_tokens;
@@ -3463,11 +3493,14 @@ impl InklingCuda {
             return Ok((out, stats));
         }
 
+        // Keep the graph for greedy argmax separate. Sampled verification
+        // needs the full score rows, with padding excluded from the draw.
+        let mut row = if sampled_block { vec![0.0f32; self.cfg.text.unpadded_vocab_size] } else { Vec::new() };
         while out.len() < max_new && self.slot.pos < self.slot.ctx_cap {
             let rem_toks = max_new - out.len();
             let rem_ctx = self.slot.ctx_cap - self.slot.pos;
 
-            if !use_spec || rem_toks <= 1 || rem_ctx < bs || (anchor as usize) >= self.cfg.text.unpadded_vocab_size {
+            if (!use_spec && !sampled_block) || rem_toks <= 1 || rem_ctx < bs || (anchor as usize) >= self.cfg.text.unpadded_vocab_size {
                 let t_v = std::time::Instant::now();
                 let pos = self.slot.pos;
                 let tok = if use_spec {
@@ -3475,7 +3508,7 @@ impl InklingCuda {
                 } else if greedy {
                     self.step_m1(anchor, pos)?
                 } else {
-                    let (_, logits) = self.step_logits_inner(anchor, pos, false)?;
+                    let (_, logits) = self.step_logits_inner(anchor, pos, sampled_block)?;
                     sample_host_logits(&logits, sample.unwrap().0, &mut rng)
                 };
                 stats.verify_secs += t_v.elapsed().as_secs_f64();
@@ -3492,6 +3525,39 @@ impl InklingCuda {
             self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr), &self.stream)?;
 
             let t_v = std::time::Instant::now();
+            if sampled_block {
+                self.propose_only_device_body()?;
+                self.embed_proposals(bs)?;
+                self.forward_post_embed_body(bs, 0, true, false, true, true, bs)?;
+                self.stream.synchronize()?;
+                let mut block = [0u32; 8];
+                self.slot.d_round_io.read(8, bytemuck::cast_slice_mut(&mut block))?;
+                stats.rounds += 1;
+                stats.drafted += bs - 1;
+                let mut committed = 0;
+                let mut stopped = false;
+                for i in 0..bs.min(rem_toks) {
+                    // Each verified input owns one output. Never consume a
+                    // random draw for a row after a rejected proposal.
+                    let offset = self.scratch.logits_byte_off + i * vocab_cap * 4;
+                    self.scratch.d_transient.read(offset, bytemuck::cast_slice_mut(&mut row))?;
+                    anchor = sample_host_logits(&row, sample.unwrap().0, &mut rng);
+                    let accepted = i + 1 < bs && block[i + 1] == anchor;
+                    stats.accepted += usize::from(accepted);
+                    out.push(anchor);
+                    committed += 1;
+                    stopped = !sink(anchor) || out.len() == max_new;
+                    if stopped || !accepted {
+                        break;
+                    }
+                }
+                self.commit_verify_round(committed)?;
+                stats.verify_secs += t_v.elapsed().as_secs_f64();
+                if stopped {
+                    break;
+                }
+                continue;
+            }
             if let Some(exec) = self.slot.graph_spec_round.as_ref() {
                 exec.launch(&self.stream)?;
             } else if !self.slot.spec_round_warmed {
@@ -4681,9 +4747,9 @@ impl InklingCuda {
             }
         } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && !is_local && !is_mslot_dec
             && (use_pos_ptr || start_pos >= 256)
-            && (n_rows == 1 || (self.sm == Sm::Sm121a && save_verify_conv))
+            && (n_rows == 1 || (self.match_decode_gqa && save_verify_conv))
         {
-            // On GB10 use the same global attention arithmetic for verification and plain decode.
+            // Use the same global attention arithmetic for verification and plain decode.
             // The SIMT kernel computes q_pos and split boundaries independently for each x row.
             // A TC verification pass can change the first winner even on an identical prefix.
             let num_splits: u32 = if self.kernels.sm_count >= 128 { 32 } else { 16 };
@@ -4702,7 +4768,7 @@ impl InklingCuda {
             };
             // Preserve M=1 tile boundaries as the local window advances. One z slice
             // per query uses a shared KV base and the position of that particular row.
-            let per_row = self.sm == Sm::Sm121a && is_local && save_verify_conv && n_rows > 1;
+            let per_row = self.match_decode_gqa && is_local && save_verify_conv && n_rows > 1;
             let inline_gqa = !per_row && n_rows <= 8 && env_flag("INK_INLINE_GQA");
             let gqa_blk: u32 = if per_row || n_rows * group <= 32 {
                 64
@@ -5453,6 +5519,10 @@ fn xorshift_f64(state: &mut u64) -> f64 {
     ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / (1u64 << 53) as f64
 }
 
+pub(crate) fn host_sample_k(cfg: &CudaSampleCfg) -> usize {
+    if cfg.top_k == 0 { 64 } else { cfg.top_k.min(64) }
+}
+
 pub(crate) fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
     if cfg.temp <= 0.0 {
         return logits
@@ -5462,26 +5532,45 @@ pub(crate) fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut 
             .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
             .map_or(0, |(i, _)| i as u32);
     }
-    let k = if cfg.top_k == 0 { 64 } else { cfg.top_k.min(64) };
+    let k = host_sample_k(cfg);
     let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
-    for (i, &v) in logits.iter().enumerate() {
-        if !v.is_finite() {
-            continue;
+    // A full top-k has a nondecreasing cutoff. Reject whole blocks with a
+    // vectorizable comparison, preserving scalar visitation and tie order
+    // for every possible replacement. RTX6-012 sweeps the block length.
+    const BLOCK: usize = 64;
+    for (block, values) in logits.chunks(BLOCK).enumerate() {
+        if top.len() == k {
+            let cutoff = top[k - 1].0;
+            if !values.iter().fold(false, |hit, &v| hit | (v > cutoff)) {
+                continue;
+            }
         }
-        if top.len() < k {
-            top.push((v, i as u32));
-            if top.len() == k {
+        for (offset, &v) in values.iter().enumerate() {
+            let i = block * BLOCK + offset;
+            if !v.is_finite() {
+                continue;
+            }
+            if top.len() < k {
+                top.push((v, i as u32));
+                if top.len() == k {
+                    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                }
+            } else if v > top[k - 1].0 {
+                top[k - 1] = (v, i as u32);
                 top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
             }
-        } else if v > top[k - 1].0 {
-            top[k - 1] = (v, i as u32);
-            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         }
     }
     if top.is_empty() {
         return 0;
     }
     top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    sample_selected(&top, cfg, rng)
+}
+
+// Both a full scan and an exact device shortlist end here. The caller
+// supplies the same descending top-k and resolves ties before drawing.
+pub(crate) fn sample_selected(top: &[(f32, u32)], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
     let max = top[0].0;
     let mut probs: Vec<f32> = top.iter().map(|&(v, _)| ((v - max) / cfg.temp).exp()).collect();
     if cfg.min_p > 0.0 {
@@ -5514,6 +5603,25 @@ pub(crate) fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut 
         }
     }
     top[n - 1].1
+}
+
+#[test]
+fn host_sampling_skips_losing_blocks_and_keeps_tail_and_ties() {
+    let cfg = CudaSampleCfg { temp: 1.0, top_k: 1, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
+    let mut row = [f32::NAN; 129];
+    let mut rng = 42;
+    assert_eq!(sample_host_logits(&row, &cfg, &mut rng), 0);
+    assert_eq!(rng, 42);
+    row[63] = -0.0;
+    row[64] = 0.0;
+    assert_eq!(sample_host_logits(&row, &cfg, &mut rng), 63);
+    row[65] = f32::INFINITY;
+    row[128] = 1.0;
+    assert_eq!(sample_host_logits(&row, &cfg, &mut rng), 128);
+    let mut expected = 42;
+    xorshift_f64(&mut expected);
+    xorshift_f64(&mut expected);
+    assert_eq!(rng, expected);
 }
 
 fn kernel_supports_pdl(name: &str) -> bool {
@@ -6061,8 +6169,12 @@ pub fn pick_adaptive_verify_width(confs: &[f32], rem_toks: usize, rem_ctx: usize
 
 #[cfg(test)]
 #[test]
-fn gb10_gqa3_verification_matches_single_step_taps() -> Result<()> {
-    if !crate::runtime::has_cuda_gpu() || Device::get(0)?.sm()? != Sm::Sm121a {
+fn gqa3_verification_matches_single_step_taps() -> Result<()> {
+    if !crate::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    if dev.sm()? != Sm::Sm121a && !crate::runtime::rtx_workstation(dev.sm()?, &dev.name()?, 1, false) {
         return Ok(());
     }
 
