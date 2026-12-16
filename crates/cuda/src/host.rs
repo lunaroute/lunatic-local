@@ -161,3 +161,105 @@ pub fn finish_qwen_prior(mut ids: Vec<u32>, scored: &mut [(f32, u32)], static_le
     ids.extend(tail[..dyn_len].iter().map(|&(_, id)| id));
     ids
 }
+
+pub const MAX_VERIFY_W: usize = 32;
+pub const MAX_BATCH_SLOTS: usize = 64;
+pub const MAX_BATCH_VERIFY_W: usize = 16;
+pub const HC_FOUR_WAY_ROWS: usize = 512;
+
+pub fn verification_rows(slots: usize, has_draft: bool) -> usize {
+    let batch = if has_draft { slots * MAX_BATCH_VERIFY_W } else { slots };
+    batch.max(MAX_VERIFY_W).max(MAX_BATCH_SLOTS)
+}
+
+pub fn hc_split_limit(chunk: usize, verify_rows: usize, spark: bool) -> usize {
+    if spark { 4 * chunk.max(verify_rows).min(HC_FOUR_WAY_ROWS) } else { chunk }
+}
+
+pub fn hc_down_splits(m: usize, partial_rows: usize) -> u32 {
+    if m <= 16 || 4 * m > partial_rows {
+        1
+    } else if m <= HC_FOUR_WAY_ROWS {
+        4
+    } else {
+        2
+    }
+}
+
+pub fn verify_span(pos: usize, width: usize, budget: usize) -> (usize, bool) {
+    if pos < budget {
+        (width.min(budget - pos), true)
+    } else {
+        (width, false)
+    }
+}
+
+pub fn propose_periodic_history(h: &[u32], block: &mut [u32; MAX_VERIFY_W], vocab: usize) -> bool {
+    const WIDTH: usize = 16;
+    const TAIL: usize = 2 * WIDTH;
+    let n = h.len();
+    if n < WIDTH * 3 {
+        return false;
+    }
+    let tail = &h[n - TAIL..];
+    let Some(period) = (WIDTH..=(n / 3).min(2048)).find(|&p| {
+        let prev = &h[n - p - TAIL..n - p];
+        tail.iter().zip(prev).filter(|(a, b)| a == b).count() >= 24
+    }) else {
+        return false;
+    };
+    for i in 1..WIDTH {
+        let j = n + i - 1;
+        let (a, b, c) = (h[j - period], h[j - 2 * period], h[j - 3 * period]);
+        if i < 8 {
+            if a == b && b == c {
+                block[i] = a;
+            }
+        } else {
+            let next = 2 * i64::from(a) - i64::from(b);
+            block[i] = if a == c {
+                b
+            } else if i64::from(a) + i64::from(c) == 2 * i64::from(b) && (0..vocab as i64).contains(&next) {
+                next as u32
+            } else {
+                a
+            };
+        }
+    }
+    true
+}
+
+#[derive(Default)]
+pub struct PromptCacheKeys {
+    pub boundary: Vec<u32>,
+    pub end: Vec<u32>,
+    pub scoring: bool,
+    pub draft: bool,
+    pub hit: usize,
+}
+
+impl PromptCacheKeys {
+    pub fn invalidate(&mut self) {
+        self.boundary.clear();
+        self.end.clear();
+        self.hit = 0;
+    }
+
+    /// Returns `Some((is_boundary, hit_len))` when a live prefix matches `ids`.
+    pub fn lookup(&mut self, ids: &[u32], scoring: bool, draft: bool) -> Option<(bool, usize)> {
+        if self.scoring != scoring || self.draft != draft {
+            self.invalidate();
+        }
+        self.scoring = scoring;
+        self.draft = draft;
+        if !ids.starts_with(&self.boundary) {
+            self.boundary.clear();
+        }
+        if self.end != ids {
+            self.end.clear();
+        }
+        let use_boundary = self.end.is_empty();
+        self.hit = if use_boundary { self.boundary.len() } else { self.end.len() };
+        (self.hit != 0).then_some((use_boundary, self.hit))
+    }
+}

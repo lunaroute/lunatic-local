@@ -127,13 +127,15 @@ impl CudaGraph {
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => Ok(0),
+            Self::Qwen4Hf(r) => r.prime_prefix(prefix),
+            Self::Qwen4HfTp2(_) => Ok(0),
         }
     }
     pub fn last_prefix_hit(&self) -> usize {
         match self {
             Self::Engine(r) => r.last_prefix_hit(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
+            Self::Qwen4Hf(r) => r.last_prefix_hit(),
+            Self::Qwen4HfTp2(_) => 0,
         }
     }
     pub fn chat_stream(
@@ -146,10 +148,7 @@ impl CudaGraph {
         let max_new = max_new.min(self.slot_ctx_cap());
         match self {
             Self::Engine(r) => r.chat_stream(ids, max_new, sample, sink).map(|(_, st)| st),
-            Self::Qwen4Hf(r) => {
-                r.reset()?;
-                r.generate_stream(ids, max_new, sample, sink)
-            }
+            Self::Qwen4Hf(r) => r.chat_stream(ids, max_new, sample, sink),
             Self::Qwen4HfTp2(r) => {
                 r.reset()?;
                 r.generate_stream(ids, max_new, sample, sink)
@@ -173,7 +172,7 @@ impl CudaGraph {
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::Engine(r) => r.eval_logits(ids),
-            Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, 0)),
+            Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
         }
     }

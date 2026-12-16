@@ -131,6 +131,111 @@ fn qwen_prior_populates_every_projection_row() {
     }
 }
 
+#[test]
+fn native_qwen4_batch_hc_preserves_default_reduction_and_covers_active_slots() {
+    use cuda::host::{hc_down_splits, hc_split_limit, verification_rows};
+    for slots in 1..=64usize {
+        assert_eq!(verification_rows(slots, false), 64);
+        let capacity = verification_rows(slots, true);
+        assert_eq!(capacity, 64.max(slots * 16));
+        for active in 1..=slots {
+            for width in [8, 16] {
+                assert!(active * width <= capacity);
+            }
+        }
+    }
+    for slots in 2..=64usize {
+        for draft in [false, true] {
+            let rows = verification_rows(slots, draft);
+            let widths: &[usize] = if draft { &[1, 8, 16] } else { &[1] };
+            for chunk in [64, 65, 2048, 4096] {
+                assert_eq!(hc_split_limit(chunk, rows, false), chunk);
+                let limit = hc_split_limit(chunk, rows, true);
+                for m in 1..=chunk {
+                    let splits = hc_down_splits(m, limit);
+                    assert_eq!(splits, hc_down_splits(m, 2048), "prefill m={m}, chunk={chunk}");
+                    assert!(m * splits as usize <= chunk.max(rows).max(limit));
+                }
+                for active in 1..=slots {
+                    for &width in widths {
+                        let m = active * width;
+                        let splits = hc_down_splits(m, limit);
+                        assert_eq!(splits, hc_down_splits(m, 2048), "m={m}, chunk={chunk}");
+                        assert!(m * splits as usize <= chunk.max(rows).max(limit));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn verification_never_crosses_the_dense_attention_boundary() {
+    use cuda::host::verify_span;
+    let budget = 2048usize;
+    for width in [4, 8, 12, 16] {
+        for left in 0..=width {
+            let pos = budget - left;
+            let (w, dense) = verify_span(pos, width, budget);
+            assert!((1..=width).contains(&w));
+            assert!((pos..pos + w).all(|row| (row < budget) == dense));
+            assert!(w == width || pos + w == budget);
+        }
+    }
+}
+
+#[test]
+fn qwen4_periodic_proposals_keep_anchor_and_stay_in_vocabulary() {
+    use cuda::host::propose_periodic_history;
+    let mut hist = Vec::new();
+    let mut block = [99u32; 32];
+    for n in 0..3u32 {
+        let mut record = std::array::from_fn::<_, 16, _>(|i| i as u32);
+        record[1] = 40 + n;
+        record[7] = 50 + n % 2;
+        record[8] = 60 + 2 * n;
+        record[9] = 70 - 3 * n;
+        hist.extend_from_slice(&record);
+        if n < 2 {
+            assert!(!propose_periodic_history(&hist, &mut block, 100));
+        }
+    }
+    block[0] = 15;
+    assert!(propose_periodic_history(&hist, &mut block, 100));
+    assert_eq!(&block[..16], &[15, 0, 99, 2, 3, 4, 5, 6, 51, 66, 61, 10, 11, 12, 13, 14]);
+    assert!(block[16..].iter().all(|&v| v == 99));
+
+    let mut hist2 = Vec::new();
+    for n in 0..3u32 {
+        let mut record = [1u32; 16];
+        record[7] = 2 - n;
+        record[8] = 13 + n;
+        hist2.extend_from_slice(&record);
+    }
+    let mut block2 = [1u32; 32];
+    assert!(propose_periodic_history(&hist2, &mut block2, 16));
+    assert_eq!(&block2[8..10], &[0, 15]);
+}
+
+#[test]
+fn native_qwen4_prefix_tracks_only_live_tokens() {
+    use cuda::host::PromptCacheKeys;
+    let mut cache = PromptCacheKeys::default();
+    let ids = [1u32, 2, 3, 4];
+    assert_eq!(cache.lookup(&ids, false, true), None);
+    cache.boundary.extend_from_slice(&ids[..3]);
+    cache.end.extend_from_slice(&ids);
+    assert_eq!(cache.lookup(&ids, false, true), Some((false, 4)));
+    assert_eq!(cache.lookup(&[1, 2, 3, 4, 5], false, true), Some((true, 3)));
+    assert_eq!(cache.lookup(&ids, false, true), Some((true, 3)));
+    assert_eq!(cache.lookup(&[1, 2, 9], false, true), None);
+    assert_eq!(cache.lookup(&ids, false, true), None);
+    cache.boundary.extend_from_slice(&ids);
+    assert_eq!(cache.lookup(&ids, true, false), None);
+    cache.boundary.extend_from_slice(&ids);
+    assert_eq!(cache.lookup(&ids, true, true), None);
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn embedded_cubins_match_the_build_targets() {

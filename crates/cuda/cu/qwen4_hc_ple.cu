@@ -371,7 +371,7 @@ LF_KERNEL(q4_hc_down_m1_fp8, Q4HcMixArgs) {
     }
     int k_beg = sk * 4096;
     const uint8_t* w_row = ((const uint8_t*)a.w_down_codes) + (int64_t)row * K + k_beg;
-    const bf16_t* x_ptr = a.xn_bf16 + k_beg;
+    const bf16_t* x_ptr = a.xn_bf16 + (int64_t)blockIdx.z * K + k_beg;
     float acc = 0.f;
     for (int s = 0; s < 8; ++s) {
         int c = (s * 32 + lane) * 16;
@@ -399,9 +399,75 @@ LF_KERNEL(q4_hc_down_m1_fp8, Q4HcMixArgs) {
     acc = lf_warp_sum(acc);
     if (lane == 0) {
         const float* w_sc = (const float*)a.w_down_scales;
-        a.part_buf[(int64_t)sk * N + row] = acc * __ldg(w_sc + row);
+        a.part_buf[((int64_t)sk * a.m + blockIdx.z) * N + row] = acc * __ldg(w_sc + row);
     }
     lf_pdl_launch();
+}
+
+template<int T>
+__device__ __forceinline__ void q4_hc_down_tiled(const Q4HcMixArgs& a) {
+    constexpr int R = 2;
+    lf_pdl_wait();
+    const int n = a.lr + (a.has_inject ? a.hc : 0);
+    const int row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
+    const int m = blockIdx.z * T;
+    const int lane = threadIdx.x & 31;
+    const int sk = blockIdx.y;
+    constexpr int K = 8192;
+    if (row + R > n || m + T > a.m || a.hc * a.hidden != K) {
+        lf_pdl_launch();
+        return;
+    }
+    const uint8_t* w = ((const uint8_t*)a.w_down_codes) + (int64_t)row * K + sk * 4096;
+    const bf16_t* x = a.xn_bf16 + (int64_t)m * K + sk * 4096;
+    float sum[R][T] = {};
+#pragma unroll 1
+    for (int stripe = 0; stripe < 8; ++stripe) {
+        int col = (stripe * 32 + lane) * 16;
+        uint4 packed[R], in[T][2];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            packed[r] = __ldg((const uint4*)(w + r * K + col));
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            in[t][0] = __ldg((const uint4*)(x + t * K + col));
+            in[t][1] = __ldg((const uint4*)(x + t * K + col + 8));
+        }
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                uint32_t hv = q4_e4m3x2_to_f16x2(((const uint16_t*)&packed[r])[p]);
+                const __half* pair = (const __half*)&hv;
+                float a0 = __half2float(pair[0]);
+                float a1 = __half2float(pair[1]);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const bf16_t* xi = (const bf16_t*)&in[t][p >> 2] + 2 * (p & 3);
+                    sum[r][t] = fmaf(a0, lf_bf(xi[0]), sum[r][t]);
+                    sum[r][t] = fmaf(a1, lf_bf(xi[1]), sum[r][t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float sc = __ldg((const float*)a.w_down_scales + row + r);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = lf_warp_sum(sum[r][t]);
+            if (lane == 0) a.part_buf[((int64_t)sk * a.m + m + t) * n + row + r] = v * sc;
+        }
+    }
+    lf_pdl_launch();
+}
+
+LF_KERNEL(q4_hc_down_4x2_fp8, Q4HcMixArgs) {
+    q4_hc_down_tiled<4>(a);
+}
+
+LF_KERNEL(q4_hc_down_2x2_fp8, Q4HcMixArgs) {
+    q4_hc_down_tiled<2>(a);
 }
 
 // 4. HC Gate-Mix (prefill or general path when `gate_f32` is already materialized `[M, hc * H]` BF16):

@@ -83,18 +83,12 @@ LF_KERNEL(q4_qsa_prep_append, Q4QsaPrepArgs) {
     void* v_cache = a.v_cache;
     __half* kv_scales = a.kv_scales;
     float* idx_k_tail = a.idx_k_tail;
-    uint8_t* idx_k_pool = a.idx_k_pool;
-    __half* idx_k_pscale = a.idx_k_pscale;
     if (a.batched) {
         const uint64_t* sb = a.slot_kv_base + (int64_t)m * 5;
         k_cache = (void*)sb[0];
         v_cache = (void*)sb[1];
         kv_scales = (__half*)sb[2];
         idx_k_tail = (float*)sb[3];
-        // sb[4] points to `[idx_k_pool_bytes | idx_k_pscale]`? We store idx_k_pool at sb[4] and pscale right after!
-        // For clean alignment, pack pool & pscale using `tail_cap` as max_pools when batched:
-        idx_k_pool = (uint8_t*)sb[4];
-        idx_k_pscale = (__half*)(idx_k_pool + (int64_t)a.tail_cap * ihd);
     }
 
     // B) K & V heads -> QK norm + RoPE(K) + append to KV cache (FP8 or BF16)
@@ -205,8 +199,7 @@ LF_KERNEL(q4_qsa_prep_append, Q4QsaPrepArgs) {
     //    ring row count in `start_pos` (batched never reads it as a position).
     if (tid < ihd) {
         const bf16_t* ik_src = row + q_tot + 2 * kv_tot + iq_tot;
-        int ring_rows = a.batched ? a.start_pos : a.tail_cap;
-        int slot_t = pos % ring_rows;
+        int slot_t = pos % a.tail_cap;
         idx_k_tail[(int64_t)slot_t * ihd + tid] = lf_bf(ik_src[tid]);
     }
     lf_pdl_launch();
@@ -244,19 +237,18 @@ LF_KERNEL(q4_qsa_pool_update, Q4QsaPrepArgs) {
     const float* idx_k_tail = a.idx_k_tail;
     uint8_t* idx_k_pool = a.idx_k_pool;
     __half* idx_k_pscale = a.idx_k_pscale;
-    // Ring row count: `tail_cap` non-batched, `start_pos` batched (see `q4_qsa_prep_append`).
-    int tcap = a.batched ? a.start_pos : a.tail_cap;
     if (a.batched) {
         const uint64_t* sb = a.slot_kv_base + (int64_t)m * 5;
         idx_k_tail = (const float*)sb[3];
         idx_k_pool = (uint8_t*)sb[4];
-        idx_k_pscale = (__half*)(idx_k_pool + (int64_t)a.tail_cap * ihd);
+        auto scale_offset = (uint8_t*)a.idx_k_pscale - a.idx_k_pool;
+        idx_k_pscale = (__half*)(idx_k_pool + scale_offset);
     }
 
     int first_pos = pos - (kp - 1);
     float mean = 0.f;
     for (int j = 0; j < kp; ++j) {
-        int s = (first_pos + j) % tcap;
+        int s = (first_pos + j) % a.tail_cap;
         mean += idx_k_tail[(int64_t)s * ihd + tid];
     }
     mean *= (1.f / (float)kp);
@@ -296,11 +288,29 @@ LF_KERNEL(q4_qsa_pool_update, Q4QsaPrepArgs) {
     lf_pdl_launch();
 }
 
+template <int HEAD_STRIDE>
+LF_DEV float q4_qsa_pool_score(const float* q, uint32_t k4, float scale) {
+    const uint32_t lo = q4_e4m3x2_to_f16x2((uint16_t)k4);
+    const uint32_t hi = q4_e4m3x2_to_f16x2((uint16_t)(k4 >> 16));
+    const __half* x = (const __half*)&lo;
+    const __half* y = (const __half*)&hi;
+    const float k0 = __half2float(x[0]) * scale, k1 = __half2float(x[1]) * scale;
+    const float k2 = __half2float(y[0]) * scale, k3 = __half2float(y[1]) * scale;
+    float total = 0.f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float* v = q + h * HEAD_STRIDE;
+        const float d = fmaf(v[0], k0, fmaf(v[1], k1, fmaf(v[2], k2, v[3] * k3)));
+        total += fmaxf(lf_warp_sum(d), 0.f) * 0.0883883476f;
+    }
+    return total;
+}
+
 // 3. QSA Indexer Pool Scoring (only active when `n_pool_vis > top_pools`; returns immediately otherwise!):
 //    Each warp scores 1 pool `p` against all `4` indexer Q heads (`ReLU(dot) / sqrt(128)`).
 //    grid = [ceil(max_pools_vis / 8), M, 1], block = [256, 1, 1].
 LF_KERNEL(q4_qsa_indexer_score, Q4QsaAttendArgs) {
-    __shared__ float s_iq[4][128];
+    __shared__ float s_iq[4 * 128];
     lf_pdl_wait();
     int m = (int)blockIdx.y;
     if (m >= a.m) {
@@ -322,7 +332,7 @@ LF_KERNEL(q4_qsa_indexer_score, Q4QsaAttendArgs) {
     int lane = tid & 31;
     const bf16_t* iq_m = a.idx_q_in + (int64_t)m * (a.idx_nh * a.idx_hd);
     for (int i = tid; i < 4 * 128; i += 256) {
-        s_iq[i >> 7][i & 127] = lf_bf(iq_m[i]);
+        s_iq[i] = lf_bf(iq_m[i]);
     }
     __syncthreads();
 
@@ -338,29 +348,37 @@ LF_KERNEL(q4_qsa_indexer_score, Q4QsaAttendArgs) {
     if (p < n_pool_vis) {
         uint32_t k4 = __ldg((const uint32_t*)(pool_ptr + (int64_t)p * 128 + lane * 4));
         float psc = __half2float(__ldg(psc_ptr + p));
-        uint32_t h0 = q4_e4m3x2_to_f16x2((uint16_t)(k4 & 0xFFFFu));
-        uint32_t h1 = q4_e4m3x2_to_f16x2((uint16_t)(k4 >> 16));
-        const __half* hp0 = (const __half*)&h0;
-        const __half* hp1 = (const __half*)&h1;
-        float k0 = __half2float(hp0[0]) * psc;
-        float k1 = __half2float(hp0[1]) * psc;
-        float k2 = __half2float(hp1[0]) * psc;
-        float k3 = __half2float(hp1[1]) * psc;
-
-        float total = 0.f;
-        const float inv_sqrt = 0.0883883476f; // 1 / sqrt(128)
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            int c = lane * 4;
-            float d = fmaf(s_iq[h][c + 0], k0,
-                      fmaf(s_iq[h][c + 1], k1,
-                      fmaf(s_iq[h][c + 2], k2, s_iq[h][c + 3] * k3)));
-            d = lf_warp_sum(d);
-            if (lane == 0) total += fmaxf(d, 0.f) * inv_sqrt;
-        }
+        float total = q4_qsa_pool_score<128>(s_iq + lane * 4, k4, psc);
         if (lane == 0) {
             a.pool_scores[(int64_t)m * a.scores_stride + p] = total;
         }
+    }
+    lf_pdl_launch();
+}
+
+LF_KERNEL(q4_qsa_indexer_score_decode, Q4QsaAttendArgs) {
+    lf_pdl_wait();
+    const int m = blockIdx.y;
+    const int pos = (a.d_pos ? a.d_pos[0] : a.start_pos) + m;
+    const int n = (pos + 1) / 4;
+    const int first = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (n <= a.top_pools || first >= n) {
+        if (n <= a.top_pools && blockIdx.x == 0 && threadIdx.x == 0) a.sel_counts[m] = -1;
+        lf_pdl_launch();
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    float q[4 * 4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const uint2 raw = __ldg((const uint2*)(a.idx_q_in + (m * 4 + h) * 128 + lane * 4));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) q[h * 4 + j] = lf_bf(((const bf16_t*)&raw)[j]);
+    }
+    for (int p = first; p < n; p += gridDim.x * 8) {
+        const uint32_t k4 = __ldg((const uint32_t*)(a.idx_k_pool + (int64_t)p * 128 + lane * 4));
+        const float total = q4_qsa_pool_score<4>(q, k4, __half2float(__ldg(a.idx_k_pscale + p)));
+        if (lane == 0) a.pool_scores[(int64_t)m * a.scores_stride + p] = total;
     }
     lf_pdl_launch();
 }
@@ -505,6 +523,102 @@ LF_KERNEL(q4_qsa_indexer_topk, Q4QsaAttendArgs) {
             dst[n_sel++] = t;
         }
         a.sel_counts[m] = n_sel;
+    }
+    lf_pdl_launch();
+}
+
+LF_KERNEL(q4_qsa_indexer_topk_decode, Q4QsaAttendArgs) {
+    __shared__ unsigned hist[256], pivot, remaining, finished;
+    __shared__ uint2 counts[8];
+    lf_pdl_wait();
+    const int m = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int pos = (a.d_pos ? a.d_pos[0] : a.start_pos) + m;
+    const int n = (pos + 1) / 4;
+    if (n <= a.top_pools) {
+        if (tid == 0) a.sel_counts[m] = -1;
+        lf_pdl_launch();
+        return;
+    }
+
+    constexpr unsigned all = 0xffffffffu;
+    const float* scores = a.pool_scores + (int64_t)m * a.scores_stride;
+    const unsigned target = a.top_pools;
+    unsigned rank = target, prefix = 0, mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        for (int p = tid; p < n; p += 256) {
+            unsigned key = lf_f32_mono_key(scores[p]);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+
+        unsigned bin = hist[255 - tid], through = bin;
+#pragma unroll
+        for (int off = 1; off < 32; off *= 2) {
+            unsigned prev = __shfl_up_sync(all, through, off);
+            if (lane >= off) through += prev;
+        }
+        if (lane == 31) counts[warp].x = through;
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < 7; ++w) if (w < warp) through += counts[w].x;
+        if (through - bin < rank && rank <= through) {
+            pivot = prefix | ((255u - tid) << shift);
+            remaining = rank - (through - bin);
+            finished = through == rank;
+        }
+        __syncthreads();
+        prefix = pivot;
+        rank = remaining;
+        mask |= 255u << shift;
+        if (finished) break;
+    }
+
+    constexpr int strips = 8;
+    const unsigned bit = 1u << lane, before = bit - 1;
+    int* dst = a.sel_indices + (int64_t)m * a.sel_stride;
+    unsigned greater = 0, equal = 0;
+    for (int base = 0; base < n && greater + min(equal, rank) < target; base += 256 * strips) {
+        const int start = base + warp * 32 * strips;
+        unsigned above[strips], tied[strips], ng = 0, ne = 0;
+#pragma unroll
+        for (int i = 0; i < strips; ++i) {
+            int p = start + i * 32 + lane;
+            unsigned key = p < n ? lf_f32_mono_key(scores[p]) : 0u;
+            above[i] = __ballot_sync(all, p < n && key > prefix);
+            tied[i] = __ballot_sync(all, p < n && key == prefix);
+            ng += __popc(above[i]);
+            ne += __popc(tied[i]);
+        }
+        if (lane == 0) counts[warp] = make_uint2(ng, ne);
+        __syncthreads();
+
+        unsigned g = greater, e = equal;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            uint2 c = counts[w];
+            if (w < warp) { g += c.x; e += c.y; }
+            greater += c.x;
+            equal += c.y;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < strips; ++i) {
+            unsigned tie_rank = e + __popc(tied[i] & before);
+            unsigned index = g + __popc(above[i] & before) + min(tie_rank, rank);
+            if ((above[i] & bit) || ((tied[i] & bit) && tie_rank < rank)) {
+                int first = (start + i * 32 + lane) * 4;
+                reinterpret_cast<int4*>(dst)[index] = make_int4(first, first + 1, first + 2, first + 3);
+            }
+            g += __popc(above[i]);
+            e += __popc(tied[i]);
+        }
+    }
+    if (tid == 0) {
+        int len = target * 4;
+        for (int t = n * 4; t <= pos; ++t) dst[len++] = t;
+        a.sel_counts[m] = len;
     }
     lf_pdl_launch();
 }
