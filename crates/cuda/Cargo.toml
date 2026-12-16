@@ -7,7 +7,7 @@ build = "build.rs"
 
 [features]
 default = []
-cuda = ["dep:cudarc"]
+cuda = ["dep:cudarc", "dep:model"]
 
 [dependencies]
 anyhow.workspace = true
@@ -21,7 +21,7 @@ gguf = { path = "../gguf" }
 quant = { path = "../quant" }
 sidecar = { path = "../sidecar" }
 cudarc = { workspace = true, optional = true }
+model = { path = "../model", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
-model = { path = "../model", default-features = false }

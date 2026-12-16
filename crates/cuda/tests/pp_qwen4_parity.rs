@@ -178,9 +178,8 @@ fn argmax(v: &[f32]) -> usize {
 
 #[test]
 fn qwen4_pp_kernels_and_topology_unit() {
-    for arch in ["sm_86", "sm_120a"] {
-        let (_, cubins) = cuda::runtime::cubins_for_arch(arch)
-            .unwrap_or_else(|| panic!("missing cubins for {arch}"));
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, cubins) in cuda::CUBIN_TABLES {
         let map: std::collections::HashMap<&str, &[u8]> = cubins.iter().copied().collect();
         for (mod_name, sym) in [
             ("tp_comm", "pp_push_f32"),

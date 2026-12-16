@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   linux-x86_64:
-    name: Build & Test (Linux x86_64 — Vulkan + CUDA sm_120a + sm_86)
+    name: Build & Test (Linux x86_64 — Vulkan + CUDA sm_120a + sm_86 + sm_121a)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     container:
@@ -27,7 +27,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_DEV_DEBUG: "0"
-      CUDA_ARCHS: sm_120a,sm_86
+      CUDA_ARCHS: sm_120a,sm_86,sm_121a
       SHADERC_DEB_URL: https://packages.lunarg.com/vulkan/1.4.313/pool/main/s/shaderc/shaderc_2025.2~rc1-1lunarg22.04-1_amd64.deb
       SHADERC_DEB_SHA256: 53a024e2939e13e86caa49930450f38fdfbc528e129d8ecffc142d7e5ff27d5c
     steps:

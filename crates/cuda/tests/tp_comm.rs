@@ -1,16 +1,15 @@
 #![cfg(feature = "cuda")]
 
 use anyhow::Result;
-use cuda::runtime::{cubin_kernel_names, cubins_for_arch, has_cuda_gpu, Context, Device, DeviceBuffer, Graph, Kernels, Sm, Stream};
+use cuda::runtime::{cubin_kernel_names, has_cuda_gpu, Context, Device, DeviceBuffer, Graph, Kernels, Sm, Stream};
 use cuda::tp::{pcie_pair_affinity_score, pick_best_pcie_pair, Tp2Comm};
 use half::bf16;
 use std::collections::HashSet;
 
 #[test]
-fn tp2_comm_kernels_are_embedded_for_both_sm86_and_sm120a() -> Result<()> {
-    for arch in ["sm_86", "sm_120a"] {
-        let (matched, tbl) = cubins_for_arch(arch).expect("arch cubins embedded");
-        assert_eq!(matched, arch);
+fn tp2_comm_kernels_are_embedded_for_each_build_target() -> Result<()> {
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
         let mut names = HashSet::new();
         for &(_, bytes) in tbl {
             names.extend(cubin_kernel_names(bytes)?);

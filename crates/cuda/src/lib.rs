@@ -3,6 +3,7 @@
 include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 
 pub mod config;
+pub mod host;
 pub mod qwen4_config;
 pub mod safetensors;
 pub mod toy_ckpt;

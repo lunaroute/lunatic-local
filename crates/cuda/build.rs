@@ -150,7 +150,10 @@ fn resolve_target_archs() -> Vec<String> {
         }
     }
 
-    let primary = std::env::var("CUDA_SM").unwrap_or_else(|_| "sm_120a".into());
+    let spark = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    let primary = std::env::var("CUDA_SM")
+        .unwrap_or_else(|_| if spark { "sm_121a" } else { "sm_120a" }.into());
     let mut archs = vec![primary.clone()];
     match std::env::var("CUDA_EXTRA_ARCH") {
         Ok(extra) => {
@@ -160,9 +163,8 @@ fn resolve_target_archs() -> Vec<String> {
             }
         }
         Err(_) => {
-            // Default dual-target build embeds both Blackwell (`sm_120a`) and Ampere RTX 3090 (`sm_86`)
-            // unless single-arch `CUDA_SM` was explicitly set by the caller.
-            if std::env::var_os("CUDA_SM").is_none() && primary != "sm_86" {
+            // Desktop packages remain dual-target; DGX Spark needs only sm_121a.
+            if !spark && std::env::var_os("CUDA_SM").is_none() && primary != "sm_86" {
                 archs.push("sm_86".into());
             }
         }

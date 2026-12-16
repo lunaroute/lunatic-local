@@ -1,3 +1,5 @@
+#![cfg(feature = "vulkan")]
+
 //! End-to-end GPU parity & regression test for `ggml-org/Qwen4-35B-A3B-Q4_K_M.gguf` mixed quantization:
 //! - Mixed `Q4_K` (`gate_exps`, `up_exps`) + `Q6_K` (`down_exps`, `down_shexp`, `attn_v`, `output.weight`)
 //! - Quantized `Q4_K` Layer-1 `ple_key.weight` & `ple_value.weight`

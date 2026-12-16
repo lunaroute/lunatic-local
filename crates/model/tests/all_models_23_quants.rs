@@ -1,3 +1,5 @@
+#![cfg(feature = "vulkan")]
+
 //! End-to-end Vulkan / Metal 4 parity tests across ALL non-Qwen4 models
 //! (`Qwen3.5 Dense`, `Qwen3.5 MoE`, `Flint v1.1`, `Inkling-2-Mini`) exercising ALL 23 `Canonical` GGUF quantizations
 //! (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`,

@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use cuda::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs};
-use cuda::runtime::{cubins_for_arch, init, kernel_names_from_elf, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+use cuda::runtime::{init, kernel_names_from_elf, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
 use half::bf16;
 
 fn maybe_gpu() -> Option<(Device, Context, Stream, Kernels)> {
@@ -30,7 +30,7 @@ fn maybe_gpu() -> Option<(Device, Context, Stream, Kernels)> {
 }
 
 #[test]
-fn qwen4_ops_cubin_is_embedded_for_both_sm86_and_sm120a() -> Result<()> {
+fn qwen4_ops_cubin_is_embedded_for_each_build_target() -> Result<()> {
     let expected = [
         "q4_embed_broadcast_hc",
         "q4_hc_norm_q8",
@@ -60,8 +60,8 @@ fn qwen4_ops_cubin_is_embedded_for_both_sm86_and_sm120a() -> Result<()> {
         "q4_argmax_stage1",
         "q4_argmax_stage2",
     ];
-    for arch in ["sm_86", "sm_120a"] {
-        let (_a, tbl) = cubins_for_arch(arch).unwrap_or_else(|| panic!("missing cubins for {arch}"));
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
         let (_, elf) = tbl
             .iter()
             .find(|&&(stem, _)| stem == "qwen4_ops")

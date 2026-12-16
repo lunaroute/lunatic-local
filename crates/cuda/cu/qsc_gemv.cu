@@ -1455,6 +1455,8 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_m4(const __gri
 // R2-5: Saturated 1-row/CTA vectorized F32 GEMV (`grid = [n, 1, 1], block = [128, 1, 1]`, `m <= 4, k % 8 == 0`).
 // Saturates all 82 SMs on Qwen4 `w_router [256, 2048]` F32 (256 CTAs vs 64 CTAs) with compile-time unrolled `M <= 4`!
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_1r_m4(const __grid_constant__ QscLinearArgs a) {
+    // Scalar GEMVs can launch under PDL before producer RMSNorm finishes writing a.x.
+    lf_pdl_wait();
     if (a.m <= 0 || a.m > 4 || a.k <= 0) return;
     int row = (int)blockIdx.x;
     if (row >= a.n) return;
@@ -1517,6 +1519,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_1r_m4(const __
 // R4-6: Saturated 1-row/CTA vectorized FP16 GEMV (`grid = [n, 1, 1], block = [128, 1, 1]`, `m <= 4, k % 8 == 0`).
 // Halves Qwen4 `w_router [256, 2048]` DRAM traffic (`83.9 -> 41.9 MB/pass`) while keeping 10-bit mantissa (> BF16 input).
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_1r_m4(const __grid_constant__ QscLinearArgs a) {
+    lf_pdl_wait();
     if (a.m <= 0 || a.m > 4 || a.k <= 0) return;
     int row = (int)blockIdx.x;
     if (row >= a.n) return;
@@ -1585,6 +1588,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_1r_m4(const __
 }
 
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_m4(const __grid_constant__ QscLinearArgs a) {
+    lf_pdl_wait();
     if (a.m <= 0 || a.m > 8 || a.k <= 0) return;
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
@@ -1637,6 +1641,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_m4(const __gri
 
 // R2-5: Saturated 1-row/CTA vectorized BF16 GEMV (`grid = [n, 1, 1], block = [128, 1, 1]`, `m <= 4, k % 8 == 0`).
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_bf16_1r_m4(const __grid_constant__ QscLinearArgs a) {
+    lf_pdl_wait();
     if (a.m <= 0 || a.m > 4 || a.k <= 0) return;
     int row = (int)blockIdx.x;
     if (row >= a.n) return;
