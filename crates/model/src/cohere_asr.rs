@@ -1,8 +1,317 @@
 //! Cohere Transcribe 2.0 (`cohere_asr_v2`, both Nano 0.45B and Full 2.15B) config and tokenizer.
 
 use anyhow::{bail, Context, Result};
+use half::f16;
 use std::collections::HashMap;
 use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeightFmt {
+    Bf16,
+    F16,
+    Q8_0,
+    Q5_0,
+    Q4_1,
+    Q4_0,
+}
+
+impl WeightFmt {
+    pub fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "bf16" => Ok(Self::Bf16),
+            "f16" | "fp16" => Ok(Self::F16),
+            "q8" | "q8_0" => Ok(Self::Q8_0),
+            "q5" | "q5_0" => Ok(Self::Q5_0),
+            "q4_1" => Ok(Self::Q4_1),
+            "q4" | "q4_0" => Ok(Self::Q4_0),
+            other => bail!("unknown weight format '{other}' (expected bf16, f16, q8_0, q5_0, q4_1, q4_0)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CohereQuant {
+    pub enc: WeightFmt,
+    pub dec: WeightFmt,
+}
+
+impl CohereQuant {
+    /// Parse a preset (`hybrid_q4`, `hybrid_q4_1`, `hybrid`, `q8_q4`, `q8_q4_1`, `q5_q4`,
+    /// `bf16`, `f16`, `q8_0`, `q5_0`, `q4_1`, `q4_0`/`q4`) or explicit `<enc>:<dec>` pair.
+    pub fn from_str(s: &str) -> Result<Self> {
+        let lower = s.to_ascii_lowercase();
+        if let Some((e, d)) = lower.split_once(':') {
+            return Ok(Self { enc: WeightFmt::from_str(e)?, dec: WeightFmt::from_str(d)? });
+        }
+        match lower.as_str() {
+            "hybrid_q4" | "auto" | "f16_q4" => Ok(Self { enc: WeightFmt::F16, dec: WeightFmt::Q4_0 }),
+            "hybrid_q4_1" | "f16_q4_1" => Ok(Self { enc: WeightFmt::F16, dec: WeightFmt::Q4_1 }),
+            "hybrid" | "f16_q8" => Ok(Self { enc: WeightFmt::F16, dec: WeightFmt::Q8_0 }),
+            "q8_q4" => Ok(Self { enc: WeightFmt::Q8_0, dec: WeightFmt::Q4_0 }),
+            "q8_q4_1" => Ok(Self { enc: WeightFmt::Q8_0, dec: WeightFmt::Q4_1 }),
+            "q5_q4" => Ok(Self { enc: WeightFmt::Q5_0, dec: WeightFmt::Q4_0 }),
+            "q5_q4_1" => Ok(Self { enc: WeightFmt::Q5_0, dec: WeightFmt::Q4_1 }),
+            "bf16" => Ok(Self { enc: WeightFmt::Bf16, dec: WeightFmt::Bf16 }),
+            "f16" | "fp16" => Ok(Self { enc: WeightFmt::F16, dec: WeightFmt::F16 }),
+            "q8" | "q8_0" => Ok(Self { enc: WeightFmt::Q8_0, dec: WeightFmt::Q8_0 }),
+            "q5" | "q5_0" => Ok(Self { enc: WeightFmt::Q5_0, dec: WeightFmt::Q5_0 }),
+            "q4_1" => Ok(Self { enc: WeightFmt::Q4_1, dec: WeightFmt::Q4_1 }),
+            "q4" | "q4_0" => Ok(Self { enc: WeightFmt::Q4_0, dec: WeightFmt::Q4_0 }),
+            other => bail!(
+                "unknown Cohere quant '{other}' (expected bf16, f16, q8_0, q5_0, q4_1, q4_0, hybrid, hybrid_q4, q8_q4, q8_q4_1, or <enc>:<dec>)"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CohereTiming {
+    pub audio_s: f64,
+    pub mel_ms: f64,
+    pub enc_ms: f64,
+    pub dec_ms: f64,
+    pub total_ms: f64,
+    pub enc_frames: usize,
+    pub n_tokens: usize,
+}
+
+impl CohereTiming {
+    pub fn rtfx(&self) -> f64 {
+        if self.total_ms > 0.0 {
+            self.audio_s / (self.total_ms * 1e-3)
+        } else {
+            0.0
+        }
+    }
+    pub fn dec_tok_s(&self) -> f64 {
+        if self.dec_ms > 0.0 {
+            self.n_tokens as f64 / (self.dec_ms * 1e-3)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Quantize a `[rows, k]` F32 matrix into Q8_0 (`codes: i8 [rows*k]`, `params: f16 [rows*(k/32)]`) in parallel.
+pub fn quantize_q8_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
+    debug_assert_eq!(data.len(), rows * k);
+    debug_assert_eq!(k % 32, 0);
+    let nb = k / 32;
+    let mut codes = vec![0u8; rows * k];
+    let mut params = vec![0u16; rows * nb];
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(12);
+    let chunk_rows = rows.div_ceil(n_threads).max(1);
+    std::thread::scope(|s| {
+        let mut c_rest = codes.as_mut_slice();
+        let mut p_rest = params.as_mut_slice();
+        for tid in 0..n_threads {
+            let r0 = tid * chunk_rows;
+            if r0 >= rows {
+                break;
+            }
+            let cnt = chunk_rows.min(rows - r0);
+            let (cc, ct) = c_rest.split_at_mut(cnt * k);
+            let (pc, pt) = p_rest.split_at_mut(cnt * nb);
+            c_rest = ct;
+            p_rest = pt;
+            let src = &data[r0 * k..(r0 + cnt) * k];
+            s.spawn(move || {
+                for r in 0..cnt {
+                    let sr = &src[r * k..(r + 1) * k];
+                    let cr = &mut cc[r * k..(r + 1) * k];
+                    let pr = &mut pc[r * nb..(r + 1) * nb];
+                    for b in 0..nb {
+                        let sb = &sr[b * 32..(b + 1) * 32];
+                        let mut amax = 0.0f32;
+                        for &v in sb {
+                            amax = amax.max(v.abs());
+                        }
+                        let d_h = f16::from_f32(amax * (1.0 / 127.0));
+                        pr[b] = d_h.to_bits();
+                        let d = d_h.to_f32();
+                        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                        let cb = &mut cr[b * 32..(b + 1) * 32];
+                        for j in 0..32 {
+                            let q = (sb[j] * inv_d).round().clamp(-127.0, 127.0) as i8;
+                            cb[j] = q as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (codes, params)
+}
+
+/// Quantize a `[rows, k]` F32 matrix into GGUF Q4_1 (`codes: [rows*(k/2)]` + `params: [rows*(k/32)]` half2(d, m)).
+pub fn quantize_q4_1_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
+    debug_assert_eq!(data.len(), rows * k);
+    debug_assert_eq!(k % 32, 0);
+    let nb = k / 32;
+    let mut codes = vec![0u8; rows * (k / 2)];
+    let mut params = vec![0u16; rows * nb * 2];
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(12);
+    let chunk_rows = rows.div_ceil(n_threads).max(1);
+    std::thread::scope(|s| {
+        let mut c_rest = codes.as_mut_slice();
+        let mut p_rest = params.as_mut_slice();
+        for tid in 0..n_threads {
+            let r0 = tid * chunk_rows;
+            if r0 >= rows {
+                break;
+            }
+            let cnt = chunk_rows.min(rows - r0);
+            let (cc, ct) = c_rest.split_at_mut(cnt * (k / 2));
+            let (pc, pt) = p_rest.split_at_mut(cnt * nb * 2);
+            c_rest = ct;
+            p_rest = pt;
+            let src = &data[r0 * k..(r0 + cnt) * k];
+            s.spawn(move || {
+                for r in 0..cnt {
+                    let sr = &src[r * k..(r + 1) * k];
+                    let cr = &mut cc[r * (k / 2)..(r + 1) * (k / 2)];
+                    let pr = &mut pc[r * nb * 2..(r + 1) * nb * 2];
+                    for b in 0..nb {
+                        let sb = &sr[b * 32..(b + 1) * 32];
+                        let mut vmin = f32::INFINITY;
+                        let mut vmax = f32::NEG_INFINITY;
+                        for &v in sb {
+                            if v < vmin {
+                                vmin = v;
+                            }
+                            if v > vmax {
+                                vmax = v;
+                            }
+                        }
+                        let d_h = f16::from_f32((vmax - vmin) * (1.0 / 15.0));
+                        let m_h = f16::from_f32(vmin);
+                        pr[b * 2] = d_h.to_bits();
+                        pr[b * 2 + 1] = m_h.to_bits();
+                        let d = d_h.to_f32();
+                        let m = m_h.to_f32();
+                        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                        let cb = &mut cr[b * 16..(b + 1) * 16];
+                        for j in 0..16 {
+                            let q0 = ((sb[j] - m) * inv_d).round().clamp(0.0, 15.0) as u8;
+                            let q1 = ((sb[j + 16] - m) * inv_d).round().clamp(0.0, 15.0) as u8;
+                            cb[j] = q0 | (q1 << 4);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (codes, params)
+}
+
+/// Quantize a `[rows, k]` F32 matrix into GGUF Q5_0 (`codes: [rows*(k/2)]` + `params: [rows*(k/32)]` 6B = [d_f16, qh_u32]).
+pub fn quantize_q5_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
+    debug_assert_eq!(data.len(), rows * k);
+    debug_assert_eq!(k % 32, 0);
+    let nb = k / 32;
+    let mut codes = vec![0u8; rows * (k / 2)];
+    let mut params = vec![0u16; rows * nb * 3];
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(12);
+    let chunk_rows = rows.div_ceil(n_threads).max(1);
+    std::thread::scope(|s| {
+        let mut c_rest = codes.as_mut_slice();
+        let mut p_rest = params.as_mut_slice();
+        for tid in 0..n_threads {
+            let r0 = tid * chunk_rows;
+            if r0 >= rows {
+                break;
+            }
+            let cnt = chunk_rows.min(rows - r0);
+            let (cc, ct) = c_rest.split_at_mut(cnt * (k / 2));
+            let (pc, pt) = p_rest.split_at_mut(cnt * nb * 3);
+            c_rest = ct;
+            p_rest = pt;
+            let src = &data[r0 * k..(r0 + cnt) * k];
+            s.spawn(move || {
+                for r in 0..cnt {
+                    let sr = &src[r * k..(r + 1) * k];
+                    let cr = &mut cc[r * (k / 2)..(r + 1) * (k / 2)];
+                    let pr = &mut pc[r * nb * 3..(r + 1) * nb * 3];
+                    for b in 0..nb {
+                        let sb = &sr[b * 32..(b + 1) * 32];
+                        let mut amax = 0.0f32;
+                        for &v in sb {
+                            amax = amax.max(v.abs());
+                        }
+                        let d_h = f16::from_f32(amax * (1.0 / 15.5));
+                        let d = d_h.to_f32();
+                        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                        let cb = &mut cr[b * 16..(b + 1) * 16];
+                        let mut qh = 0u32;
+                        for j in 0..16 {
+                            let q0 = ((sb[j] * inv_d).round() as i32 + 16).clamp(0, 31) as u32;
+                            let q1 = ((sb[j + 16] * inv_d).round() as i32 + 16).clamp(0, 31) as u32;
+                            cb[j] = ((q0 & 0xF) | ((q1 & 0xF) << 4)) as u8;
+                            qh |= ((q0 >> 4) & 1) << j;
+                            qh |= ((q1 >> 4) & 1) << (j + 16);
+                        }
+                        pr[b * 3] = d_h.to_bits();
+                        pr[b * 3 + 1] = (qh & 0xFFFF) as u16;
+                        pr[b * 3 + 2] = (qh >> 16) as u16;
+                    }
+                }
+            });
+        }
+    });
+    (codes, params)
+}
+
+/// Quantize a `[rows, k]` F32 matrix into GGUF Q4_0 (`codes: [rows*(k/2)]` + `params: f16 [rows*(k/32)]`).
+pub fn quantize_q4_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
+    debug_assert_eq!(data.len(), rows * k);
+    debug_assert_eq!(k % 32, 0);
+    let nb = k / 32;
+    let mut codes = vec![0u8; rows * (k / 2)];
+    let mut params = vec![0u16; rows * nb];
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(12);
+    let chunk_rows = rows.div_ceil(n_threads).max(1);
+    std::thread::scope(|s| {
+        let mut c_rest = codes.as_mut_slice();
+        let mut p_rest = params.as_mut_slice();
+        for tid in 0..n_threads {
+            let r0 = tid * chunk_rows;
+            if r0 >= rows {
+                break;
+            }
+            let cnt = chunk_rows.min(rows - r0);
+            let (cc, ct) = c_rest.split_at_mut(cnt * (k / 2));
+            let (pc, pt) = p_rest.split_at_mut(cnt * nb);
+            c_rest = ct;
+            p_rest = pt;
+            let src = &data[r0 * k..(r0 + cnt) * k];
+            s.spawn(move || {
+                for r in 0..cnt {
+                    let sr = &src[r * k..(r + 1) * k];
+                    let cr = &mut cc[r * (k / 2)..(r + 1) * (k / 2)];
+                    let pr = &mut pc[r * nb..(r + 1) * nb];
+                    for b in 0..nb {
+                        let sb = &sr[b * 32..(b + 1) * 32];
+                        let mut amax = 0.0f32;
+                        for &v in sb {
+                            amax = amax.max(v.abs());
+                        }
+                        let d_h = f16::from_f32(amax * (1.0 / 7.5));
+                        pr[b] = d_h.to_bits();
+                        let d = d_h.to_f32();
+                        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                        let cb = &mut cr[b * 16..(b + 1) * 16];
+                        for j in 0..16 {
+                            let q0 = ((sb[j] * inv_d).round() as i32 + 8).clamp(0, 15) as u8;
+                            let q1 = ((sb[j + 16] * inv_d).round() as i32 + 8).clamp(0, 15) as u8;
+                            cb[j] = q0 | (q1 << 4);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (codes, params)
+}
 
 #[derive(Debug, Clone)]
 pub struct CohereAsrConfig {

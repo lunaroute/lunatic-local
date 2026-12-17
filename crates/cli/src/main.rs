@@ -29,6 +29,7 @@ fn usage() -> ! {
     eprintln!(
         "usage:
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
+  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
   lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
@@ -301,7 +302,7 @@ fn main() -> Result<()> {
             );
             tokio_main(bind_addr, default_effort, engine)?;
         }
-        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
         Some("transcribe") => {
             let model_dir = Path::new(positional.get(1).context("model directory required")?);
             let wav_path = Path::new(positional.get(2).context("WAV audio path required")?);
@@ -310,19 +311,37 @@ fn main() -> Result<()> {
             let quant_s = flag_str("--quant").unwrap_or_else(|| "q4_1".into());
             let max_tokens = flag("--max-tokens", 448) as usize;
             let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
-            let gpu = vk::Gpu::new()?;
             let cfg_txt = std::fs::read_to_string(model_dir.join("config.json"))
                 .with_context(|| format!("read {}/config.json", model_dir.display()))?;
-            let (text, tm) = if cfg_txt.contains("\"cohere_asr_v2\"") {
-                let quant = model::cohere_asr_gpu::CohereQuant::from_str(&quant_s)?;
-                let mut engine = model::cohere_asr_gpu::CohereAsrGpu::load(&gpu, model_dir, quant)?;
-                engine.transcribe(&gpu, &pcm, lang.as_deref(), &mode, true, max_tokens)?
-            } else if cfg_txt.contains("\"nemotron3_5_asr\"") || cfg_txt.contains("\"nemotron_asr_streaming\"") {
-                let fmt = model::cohere_asr_gpu::WeightFmt::from_str(&quant_s)?;
-                let mut engine = model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, model_dir, fmt)?;
-                engine.transcribe(&gpu, &pcm, lang.as_deref())?
-            } else {
-                anyhow::bail!("unsupported ASR model in {} (expected cohere_asr_v2 or nemotron3_5_asr)", model_dir.display());
+            #[cfg(feature = "cuda")]
+            let (text, tm) = {
+                let device_ord = flag_str("--device").and_then(|s| s.parse::<usize>().ok());
+                if cfg_txt.contains("\"cohere_asr_v2\"") {
+                    let quant = model::cohere_asr::CohereQuant::from_str(&quant_s)?;
+                    let mut engine = cuda::CohereAsrCuda::load(model_dir, quant, device_ord)?;
+                    engine.transcribe(&pcm, lang.as_deref(), &mode, true, max_tokens)?
+                } else if cfg_txt.contains("\"nemotron3_5_asr\"") || cfg_txt.contains("\"nemotron_asr_streaming\"") {
+                    let fmt = model::cohere_asr::WeightFmt::from_str(&quant_s)?;
+                    let mut engine = cuda::NemotronAsrCuda::load(model_dir, fmt, device_ord)?;
+                    engine.transcribe(&pcm, lang.as_deref())?
+                } else {
+                    anyhow::bail!("unsupported ASR model in {} (expected cohere_asr_v2 or nemotron3_5_asr)", model_dir.display());
+                }
+            };
+            #[cfg(all(not(feature = "cuda"), feature = "vulkan", target_os = "macos"))]
+            let (text, tm) = {
+                let gpu = vk::Gpu::new()?;
+                if cfg_txt.contains("\"cohere_asr_v2\"") {
+                    let quant = model::cohere_asr::CohereQuant::from_str(&quant_s)?;
+                    let mut engine = model::cohere_asr_gpu::CohereAsrGpu::load(&gpu, model_dir, quant)?;
+                    engine.transcribe(&gpu, &pcm, lang.as_deref(), &mode, true, max_tokens)?
+                } else if cfg_txt.contains("\"nemotron3_5_asr\"") || cfg_txt.contains("\"nemotron_asr_streaming\"") {
+                    let fmt = model::cohere_asr::WeightFmt::from_str(&quant_s)?;
+                    let mut engine = model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, model_dir, fmt)?;
+                    engine.transcribe(&gpu, &pcm, lang.as_deref())?
+                } else {
+                    anyhow::bail!("unsupported ASR model in {} (expected cohere_asr_v2 or nemotron3_5_asr)", model_dir.display());
+                }
             };
             eprintln!(
                 "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",

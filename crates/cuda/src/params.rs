@@ -1801,3 +1801,42 @@ pub struct Q4MslotBindArgs {
     pub n_qsa: i32,
 }
 const _: () = assert!(std::mem::size_of::<Q4MslotBindArgs>() == 88);
+
+// ===================== Native Audio / ASR (`asr_*`) Kernel Argument Structs =====================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AsrGemmArgs {
+    pub w_codes: DPtr,   // weight codes (F16 / BF16 / Q8_0 / Q5_0 / Q4_1 / Q4_0)
+    pub w_params: DPtr,  // weight params (F16 scales / half2(d,m) / 6B [d,qh] / 0)
+    pub x_f16: DPtr,     // const __half* [n_tok, k] row-major
+    pub out_f16: DPtr,   // __half* [n_tok, m_rows] row-major
+    pub m_rows: i32,     // output feature dim (rows of W)
+    pub n_tok: i32,      // sequence length / pixel count (rows of X)
+    pub k: i32,          // inner dim (multiple of 32)
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<AsrGemmArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AsrOpArgs {
+    pub b0: DPtr,
+    pub b1: DPtr,
+    pub b2: DPtr,
+    pub b3: DPtr,
+    pub b4: DPtr,
+    pub b5: DPtr,
+    pub b6: DPtr,
+    pub a0: u32,
+    pub a1: u32,
+    pub a2: u32,
+    pub a3: u32,
+    pub a4: u32,
+    pub a5: u32,
+    pub f0: f32,
+    pub f1: f32,
+}
+const _: () = assert!(std::mem::size_of::<AsrOpArgs>() == 88);
+
+impl_kargs!(AsrGemmArgs, AsrOpArgs);

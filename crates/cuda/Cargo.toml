@@ -18,10 +18,10 @@ memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 gguf = { path = "../gguf" }
+model = { path = "../model", default-features = false }
 quant = { path = "../quant" }
 sidecar = { path = "../sidecar" }
 cudarc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
-model = { path = "../model", default-features = false }

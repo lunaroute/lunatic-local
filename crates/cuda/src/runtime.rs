@@ -903,6 +903,8 @@ impl Module {
             || name.starts_with("q4_gdn_wy32_")
             || name == "q4_qsa_prefill_tc"
             || name.starts_with("q4_qsa_idx_score_")
+            || name.starts_with("asr_gemm_hmma_")
+            || name.starts_with("asr_cohere_enc_attn")
             || name == "fl_attn_prefill_tc"
             || name == "ink2_w8a16_hmma_bf16_128x128"
             || name == "ink2_nvfp4_w13_swiglu"

@@ -8,11 +8,15 @@ pub mod safetensors;
 pub mod toy_ckpt;
 
 #[cfg(feature = "cuda")]
+pub mod cohere_asr;
+#[cfg(feature = "cuda")]
 pub mod engine;
 #[cfg(feature = "cuda")]
 pub mod flint;
 #[cfg(feature = "cuda")]
 pub mod mtp;
+#[cfg(feature = "cuda")]
+pub mod nemotron_asr;
 #[cfg(feature = "cuda")]
 pub mod params;
 #[cfg(feature = "cuda")]
@@ -37,9 +41,13 @@ pub mod tp;
 pub mod weights;
 
 #[cfg(feature = "cuda")]
+pub use cohere_asr::CohereAsrCuda;
+#[cfg(feature = "cuda")]
 pub use engine::CudaEngine;
 #[cfg(feature = "cuda")]
 pub use flint::{FlintCuda, FlintCudaConfig};
+#[cfg(feature = "cuda")]
+pub use nemotron_asr::NemotronAsrCuda;
 #[cfg(feature = "cuda")]
 pub use qwen35::{Qwen35Cuda, Qwen35CudaConfig};
 #[cfg(feature = "cuda")]
