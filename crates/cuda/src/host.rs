@@ -196,6 +196,12 @@ pub fn inkling_sample_seed(base_seed: u64, out_idx: usize) -> u64 {
     base_seed.wrapping_add((out_idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
+pub fn max_burst_draft_tokens(emitted: usize, max_new: usize, pos: usize, ctx_cap: usize) -> usize {
+    let tok_room = max_new.saturating_sub(emitted).saturating_sub(1);
+    let ctx_room = ctx_cap.saturating_sub(pos.saturating_add(1));
+    tok_room.min(ctx_room).min(3)
+}
+
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn unbounded_host_memory() -> Option<usize> {
     let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;

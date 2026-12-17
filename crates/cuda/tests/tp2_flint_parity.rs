@@ -269,5 +269,46 @@ fn tp1_and_tp2_flint_nvfp4_scales_swa_prefix_cache_and_early_stop_match() -> Res
     let (follow, _) = eng_tp2.chat_stream(&prompt, 6, None, &mut |_| true)?;
     assert_eq!(&follow[..6], &out2[..6]);
 
+    // 5. BurstEdit (`prediction_tokens`) + SWA-8 wrap speculative verification (`m in 2..=4`)
+    //    must match plain M=1 bit-for-bit even across partial rejections and Turn-2 PrefixSlot restore!
+    eng_tp1.reset()?;
+    let (plain_ref, _) = eng_tp1.generate_stream(&prompt, 20, None, &mut |_| true)?;
+
+    // Build a prediction buffer whose first 5 tokens match `plain_ref[0..5]`, then diverge (forcing partial rollback
+    // past SWA-8 wrap at `pos > 20`), then match `plain_ref[7..14]` (testing warm forward cursor re-lock!).
+    let mut pred_buf = prompt[prompt.len() - 3..].to_vec();
+    pred_buf.extend_from_slice(&plain_ref[..5]);
+    pred_buf.push((plain_ref[5] + 1) % 120 + 1); // mismatch -> partial rejection!
+    pred_buf.extend_from_slice(&plain_ref[6..14]);
+
+    eng_tp1.reset()?;
+    let (burst_out, burst_stats) = eng_tp1.chat_stream_with_prediction(
+        &prompt,
+        20,
+        None,
+        Some(&pred_buf),
+        &[],
+        &mut |_| true,
+    )?;
+    assert_eq!(burst_out, plain_ref, "Flint BurstEdit verification diverged from plain M=1");
+    assert!(burst_stats.drafted > 0, "expected Flint ShadowBurstDrafter to draft from prediction_tokens");
+
+    // Turn-2 PrefixSlot restore after mixed verify_batch + M=1 steps must match cold run!
+    let mut turn2_b = prompt.clone();
+    turn2_b.extend_from_slice(&burst_out);
+    turn2_b.extend_from_slice(&[5, 11, 17, 29]);
+    let (t2_burst, t2_st) = eng_tp1.chat_stream_with_prediction(
+        &turn2_b,
+        10,
+        None,
+        Some(&pred_buf),
+        &[],
+        &mut |_| true,
+    )?;
+    assert_eq!(t2_st.cached_tokens, prompt.len() + burst_out.len() - 1);
+    eng_tp1.reset()?;
+    let (t2_cold, _) = eng_tp1.generate_stream(&turn2_b, 10, None, &mut |_| true)?;
+    assert_eq!(t2_burst, t2_cold, "Flint Turn-2 after BurstEdit diverged from cold M=1");
+
     Ok(())
 }

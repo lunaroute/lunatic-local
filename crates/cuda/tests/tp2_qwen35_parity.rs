@@ -422,3 +422,50 @@ fn check_qwen35(head: Head) -> Result<Vec<f32>> {
 
     Ok(l1)
 }
+
+#[test]
+fn qwen35_burst_verify_without_mtp_matches_m1_bit_exact() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("routed_burst.gguf");
+    build_toy_qwen35(&path, Head::Routed { fused: true })?;
+    let g = gguf::Gguf::open(&path)?;
+    let sc_path = path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    // Open with `n_draft = 0` (simulating `nextn == 0` models like Qwen3.6-35B-A3B and Qwen3.5-4B)
+    let mut eng = CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 1, Some("0"))?;
+    let prompt: Vec<u32> = (0..18).map(|i| ((i * 7 + 3) % 110 + 1) as u32).collect();
+    let (plain_ref, _) = eng.generate_stream(&prompt, 18, None, &mut |_| true)?;
+
+    let mut pred_buf = prompt[prompt.len() - 3..].to_vec();
+    pred_buf.extend_from_slice(&plain_ref[..4]);
+    pred_buf.push((plain_ref[4] + 1) % 110 + 1); // partial GDN ring-slot rollback!
+    pred_buf.extend_from_slice(&plain_ref[5..12]);
+
+    eng.reset()?;
+    let (burst_out, burst_stats) = eng.chat_stream_with_prediction(
+        &prompt,
+        18,
+        None,
+        Some(&pred_buf),
+        &[],
+        &mut |_| true,
+    )?;
+    assert_eq!(burst_out, plain_ref, "Qwen35 BurstEdit verification diverged from plain M=1");
+    assert!(burst_stats.drafted > 0, "expected Qwen35 ShadowBurstDrafter to draft without MTP");
+
+    // Turn-2 PrefixSlot restore after mixed verify_batch + M=1 steps must match cold run!
+    let mut turn2 = prompt.clone();
+    turn2.extend_from_slice(&burst_out);
+    turn2.extend_from_slice(&[9, 15, 21, 27]);
+    let (t2_burst, t2_st) = eng.chat_stream_with_prediction(&turn2, 8, None, Some(&pred_buf), &[], &mut |_| true)?;
+    assert!(t2_st.cached_tokens >= prompt.len(), "expected Turn-2 prefix hit after BurstEdit");
+    eng.reset()?;
+    let (t2_cold, _) = eng.generate_stream(&turn2, 8, None, &mut |_| true)?;
+    assert_eq!(t2_burst, t2_cold, "Qwen35 Turn-2 after BurstEdit diverged from cold M=1");
+    Ok(())
+}

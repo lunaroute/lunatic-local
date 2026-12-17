@@ -160,6 +160,20 @@ fn inkling_sample_seed_is_bijective_across_positions() {
 }
 
 #[test]
+fn burst_cap_never_commits_past_max_new_or_ctx() {
+    use cuda::host::max_burst_draft_tokens;
+    // Emitted 1 of max_new=1 -> 0 draft tokens allowed (must stop immediately).
+    assert_eq!(max_burst_draft_tokens(1, 1, 10, 128), 0);
+    // Emitted 10 of max_new=12 -> at most 1 draft token (`batch = [cur, d0]`, m=2 -> emits d0 + bonus = 12).
+    assert_eq!(max_burst_draft_tokens(10, 12, 10, 128), 1);
+    // Plenary room -> caps at 3 (`m = 4`).
+    assert_eq!(max_burst_draft_tokens(1, 64, 10, 128), 3);
+    // Near ctx_cap (`pos = 125`, `ctx_cap = 128`) -> `ctx_cap - pos - 1 = 2` -> at most 2 draft tokens (`pos0 + 3 <= 128`).
+    assert_eq!(max_burst_draft_tokens(1, 64, 125, 128), 2);
+    assert_eq!(max_burst_draft_tokens(1, 64, 127, 128), 0);
+}
+
+#[test]
 fn df2_candidate_prior_excludes_padding_and_orders_equal_norms_by_id() {
     use half::bf16;
     let values = [3.0f32, 4.0, 0.0, 5.0, 6.0, 0.0, 100.0, 100.0];

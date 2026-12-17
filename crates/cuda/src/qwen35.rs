@@ -857,6 +857,7 @@ pub struct Qwen35Cuda {
     gdn_slot_bytes: usize,
     d_kv_cache: DeviceBuffer,
     d_mtp_kv_cache: Option<DeviceBuffer>,
+    n_state_slots: usize,
     live_slot: usize,
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
@@ -1006,7 +1007,7 @@ impl Qwen35Cuda {
             _ => default_qwen35_kv_q8(total_vram, ctx_aligned),
         };
         let has_mtp = weights.mtp.is_some();
-        let n_slots = if has_mtp { Q35_STATE_SLOTS } else { 1 };
+        let n_slots = if has_mtp || tp_ep.is_none() { Q35_STATE_SLOTS } else { 1 };
         let n_gdn = full_cfg.n_gdn_layers();
         let n_attn = full_cfg.n_attn_layers();
         let cd = local_cfg.conv_dim();
@@ -1091,6 +1092,7 @@ impl Qwen35Cuda {
             gdn_slot_bytes,
             d_kv_cache,
             d_mtp_kv_cache,
+            n_state_slots: n_slots,
             live_slot: 0,
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
@@ -2008,7 +2010,7 @@ impl Qwen35Cuda {
         ensure!(self.tok_hist.len() + ids.len() <= self.ctx_cap, "prompt exceeds ctx_cap {}", self.ctx_cap);
         self.ctx.bind()?;
 
-        let n_slots = if self.has_mtp { Q35_STATE_SLOTS as u32 } else { 1u32 };
+        let n_slots = self.n_state_slots as u32;
         let use_mtp = with_mtp && self.has_mtp;
         let mut off = 0usize;
         while off < ids.len() {
@@ -2060,7 +2062,7 @@ impl Qwen35Cuda {
     fn advance_m1(&mut self, tok: u32, pos: usize, head: Head) -> Result<()> {
         ensure!(pos < self.ctx_cap, "pos {pos} >= ctx_cap {}", self.ctx_cap);
         self.ctx.bind()?;
-        let n_slots = if self.has_mtp { Q35_STATE_SLOTS as u32 } else { 1u32 };
+        let n_slots = self.n_state_slots as u32;
         let fr = [pos as u32, self.live_slot as u32, n_slots, 0u32];
         self.scratch.d_tokens.write_async(0, bytemuck::bytes_of(&tok), &self.stream)?;
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
@@ -2089,20 +2091,22 @@ impl Qwen35Cuda {
         let m = toks.len();
         ensure!((2..=4).contains(&m), "verify_batch expects m in 2..=4, got {m}");
         ensure!(pos0 + m <= self.ctx_cap, "verify_batch exceeds ctx_cap");
+        ensure!(self.n_state_slots >= Q35_STATE_SLOTS, "verify_batch requires ring GDN state slots");
         self.ctx.bind()?;
-        let n_slots = if self.has_mtp { Q35_STATE_SLOTS as u32 } else { 1u32 };
+        let n_slots = self.n_state_slots as u32;
         let fr = [pos0 as u32, self.live_slot as u32, n_slots, 1u32];
         self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(toks), &self.stream)?;
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
 
         let slot = m - 2;
         let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
+        let save_mtp = self.has_mtp;
         if let Some(g) = &self.graph_verify[slot] {
             g.launch(&self.stream)?;
         } else if use_graph && self.verify_warmed[slot] {
-            self.graph_verify[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(m, Head::VerifyAll, true))?;
+            self.graph_verify[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(m, Head::VerifyAll, save_mtp))?;
         } else {
-            self.launch_trunk_body(m, Head::VerifyAll, true)?;
+            self.launch_trunk_body(m, Head::VerifyAll, save_mtp)?;
             self.verify_warmed[slot] = true;
         }
 
@@ -2170,6 +2174,18 @@ impl Qwen35Cuda {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_with_burst(prompt, max_new, sample, None, &[], sink)
+    }
+
+    pub fn generate_stream_with_burst(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
         let mut next_tok = self.prefill(prompt, false)?;
@@ -2183,11 +2199,93 @@ impl Qwen35Cuda {
         let _ = self.save_generation_prefix();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
+        if max_new == 0 || !sink(next_tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
-        for i in 0..max_new {
-            if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx_cap {
-                break;
+        let use_burst = sampling.is_none()
+            && self.tp_ep.is_none()
+            && self.n_state_slots >= Q35_STATE_SLOTS
+            && !env_flag("LUNATIC_NO_BURST")
+            && model::suffix::suffix_enabled();
+
+        if use_burst {
+            let mut drafter = model::burst_draft::ShadowBurstDrafter::new(
+                &self.tok_hist,
+                prediction_tokens,
+                shadow_views,
+            );
+            let mut gov = model::burst_draft::SpecGovernor::new();
+            while emitted < max_new && pos < self.ctx_cap {
+                let cap = crate::host::max_burst_draft_tokens(emitted, max_new, pos, self.ctx_cap);
+                if let Some(prop) = (cap > 0)
+                    .then(|| drafter.propose(next_tok, cap))
+                    .flatten()
+                    .filter(|p| gov.allow_spec(p))
+                {
+                    let n_draft = prop.tokens.len();
+                    let mut batch = Vec::with_capacity(1 + n_draft);
+                    batch.push(next_tok);
+                    batch.extend_from_slice(&prop.tokens);
+                    let tv = std::time::Instant::now();
+                    let preds = self.verify_batch(&batch, pos)?;
+                    let elapsed = tv.elapsed().as_secs_f64();
+                    stats.verify_secs += elapsed;
+                    stats.rounds += 1;
+                    stats.drafted += n_draft;
+
+                    let n_acc = (0..n_draft).take_while(|&j| preds[j] == batch[j + 1]).count();
+                    stats.accepted += n_acc;
+                    let bonus = preds[n_acc];
+
+                    let mut stopped_at: Option<usize> = None;
+                    for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                        emitted += 1;
+                        if !sink(dt) {
+                            stopped_at = Some(j + 1);
+                            break;
+                        }
+                    }
+                    let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                    self.live_slot = (self.live_slot + eff_keep) % self.n_state_slots;
+                    self.record_kv_written(pos, &batch[..eff_keep]);
+                    self.tok_hist.extend_from_slice(&batch[..eff_keep]);
+                    pos += eff_keep;
+                    drafter.record_outcome(&prop, n_acc, bonus);
+                    drafter.push_committed(&batch[..eff_keep]);
+                    gov.record_spec_step(elapsed * 1e3, eff_keep);
+
+                    if stopped_at.is_some() {
+                        break;
+                    }
+                    emitted += 1;
+                    next_tok = bonus;
+                    if !sink(bonus) || emitted >= max_new {
+                        break;
+                    }
+                    continue;
+                }
+
+                let tv = std::time::Instant::now();
+                let pred = self.step_m1(next_tok, pos)?;
+                let elapsed = tv.elapsed().as_secs_f64();
+                stats.verify_secs += elapsed;
+                stats.rounds += 1;
+                drafter.push_committed(&[next_tok]);
+                gov.record_plain_step(elapsed * 1e3);
+                pos += 1;
+                emitted += 1;
+                next_tok = pred;
+                if !sink(next_tok) {
+                    break;
+                }
             }
+            let _ = self.save_generation_prefix();
+            return Ok(stats);
+        }
+
+        while emitted < max_new && pos < self.ctx_cap {
             let tv = std::time::Instant::now();
             if let Some((cfg, _)) = sampling {
                 self.advance_m1(next_tok, pos, Head::LastLogits)?;
@@ -2199,6 +2297,10 @@ impl Qwen35Cuda {
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
+            emitted += 1;
+            if !sink(next_tok) {
+                break;
+            }
         }
         let _ = self.save_generation_prefix();
         Ok(stats)

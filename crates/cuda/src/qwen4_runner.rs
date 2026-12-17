@@ -2579,7 +2579,7 @@ impl Qwen4Cuda {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        self.generate_inner(prompt, max_new, sample, sink, false)
+        self.generate_inner(prompt, max_new, sample, None, sink, false)
     }
 
     pub fn chat_stream(
@@ -2589,11 +2589,22 @@ impl Qwen4Cuda {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.chat_stream_with_prediction(prompt, max_new, sample, None, sink)
+    }
+
+    pub fn chat_stream_with_prediction(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         let cache = self.n_slots == 1 && self.tp_ep.is_none();
         if !cache {
             self.reset()?;
         }
-        self.generate_inner(prompt, max_new, sample, sink, cache)
+        self.generate_inner(prompt, max_new, sample, prediction_tokens, sink, cache)
     }
 
     fn generate_inner(
@@ -2601,6 +2612,7 @@ impl Qwen4Cuda {
         prompt: &[u32],
         max_new: usize,
         sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
         sink: &mut dyn FnMut(u32) -> bool,
         cache: bool,
     ) -> Result<CudaSpecStats> {
@@ -2630,6 +2642,9 @@ impl Qwen4Cuda {
         let room_for_round = |pos: usize, cap: usize| pos + MAX_VERIFY_W + 2 < cap;
 
         if use_df2 && room_for_round(self.slots[0].pos, self.slot_ctx_cap) {
+            if let Some(pred) = prediction_tokens.filter(|p| !p.is_empty()) {
+                self.suffix.push_tokens(pred);
+            }
             self.suffix.push_tokens(prompt);
             self.suffix.push_tokens(&[tok0]);
             if let Some(df2) = self.dflash2.as_mut().filter(|_| single_spark) {

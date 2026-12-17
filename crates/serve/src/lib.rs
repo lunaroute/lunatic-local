@@ -145,10 +145,23 @@ impl CudaGraph {
         sample: Option<(&cuda::CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<cuda::CudaSpecStats> {
+        self.chat_stream_with_prediction(ids, max_new, sample, None, &[], sink)
+    }
+    pub fn chat_stream_with_prediction(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&cuda::CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<cuda::CudaSpecStats> {
         let max_new = max_new.min(self.slot_ctx_cap());
         match self {
-            Self::Engine(r) => r.chat_stream(ids, max_new, sample, sink).map(|(_, st)| st),
-            Self::Qwen4Hf(r) => r.chat_stream(ids, max_new, sample, sink),
+            Self::Engine(r) => r
+                .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
+                .map(|(_, st)| st),
+            Self::Qwen4Hf(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::Qwen4HfTp2(r) => {
                 r.reset()?;
                 r.generate_stream(ids, max_new, sample, sink)
@@ -1484,7 +1497,31 @@ impl Engine {
                 Backend::Cuda(runner) => {
                     let cuda_sc = sample.map(|(cfg, seed)| cuda_sample(cfg, seed));
                     let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
-                    runner.chat_stream(ids, max_new, sc_ref, &mut s)?.cached_tokens
+                    let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                    let mut auto_views: Vec<Vec<u32>> = Vec::new();
+                    let eff_views: &[Vec<u32>] = if greedy && model::suffix::suffix_enabled() {
+                        if shadow_views.is_empty() && ids.len() >= 32 {
+                            if let Ok(txt) = self.tok.decode(ids) {
+                                auto_views = model::suffix::build_shadow_texts(&txt)
+                                    .into_iter()
+                                    .filter_map(|s| self.tok.encode(&s).ok())
+                                    .collect();
+                            }
+                            &auto_views
+                        } else {
+                            shadow_views
+                        }
+                    } else {
+                        &[]
+                    };
+                    let eff_pred = if greedy && model::suffix::suffix_enabled() {
+                        prediction_tokens
+                    } else {
+                        None
+                    };
+                    runner
+                        .chat_stream_with_prediction(ids, max_new, sc_ref, eff_pred, eff_views, &mut s)?
+                        .cached_tokens
                 }
                 #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
                 _ => unreachable!(),

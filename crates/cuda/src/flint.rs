@@ -585,6 +585,8 @@ struct FlintScratch {
     d_ffn_down: DeviceBuffer,
     d_moe_bf16_part: DeviceBuffer,
     d_logits: DeviceBuffer,
+    d_q6kp_xabs: DeviceBuffer,
+    d_q6kp_meta: DeviceBuffer,
     d_am_vals: DeviceBuffer,
     d_am_idxs: DeviceBuffer,
     d_argmax: DeviceBuffer,
@@ -618,8 +620,8 @@ impl FlintScratch {
             d_q: alloc(max_rows * nh * hd * 4)?,
             d_k: alloc(max_rows * (nh + 2 * nkv) * hd * 4)?, // holds separate K OR fused `[Q ; K ; V]`
             d_v: alloc(max_rows * nkv * hd * 4)?,
-            d_part_o: alloc(FLINT_SPLIT_K_GLOB * nh * hd * 4)?,
-            d_part_ml: alloc(FLINT_SPLIT_K_GLOB * nh * 8)?,
+            d_part_o: alloc(4 * FLINT_SPLIT_K_GLOB * nh * hd * 4)?,
+            d_part_ml: alloc(4 * FLINT_SPLIT_K_GLOB * nh * 8)?,
             d_attn_bf16: alloc(max_rows * nh * hd * 2)?,
             d_attn_q8: alloc(max_rows * nh * hd)?,
             d_attn_ds: alloc(max_rows * (nh * hd / 16) * 8)?,
@@ -632,12 +634,22 @@ impl FlintScratch {
             d_ffn_ds: alloc(max_rows * (lff_max / 16).max(1) * 8)?,
             d_ffn_down: alloc(max_rows * e * 4)?,
             d_moe_bf16_part: alloc(max_rows * e * 2)?,
-            d_logits: alloc(local_vocab * 4)?,
-            d_am_vals: alloc(64 * 4)?,
-            d_am_idxs: alloc(64 * 4)?,
+            d_logits: alloc(4 * local_vocab * 4)?,
+            d_q6kp_xabs: alloc(4 * (e / 16).max(1) * 4)?,
+            d_q6kp_meta: alloc(4 * 32)?,
+            d_am_vals: alloc(4 * 64 * 4)?,
+            d_am_idxs: alloc(4 * 64 * 4)?,
             d_argmax: alloc(16)?,
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlintHead {
+    Skip,
+    LastArgmax,
+    LastLogits,
+    VerifyAll,
 }
 
 struct FlintPrefixSlot {
@@ -671,8 +683,11 @@ pub struct FlintCuda {
     next_prefix_evict: usize,
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
-    graph_m1: Option<GraphExec>,
-    m1_warmed: bool,
+    graph_m1: [Option<GraphExec>; 2],
+    graph_verify: [Option<GraphExec>; 3],
+    m1_warmed: [bool; 2],
+    verify_warmed: [bool; 3],
+    last_head_row0: usize,
     vram_baseline_free: usize,
 }
 
@@ -787,12 +802,13 @@ impl FlintCuda {
         kernels: Kernels,
         full_cfg: FlintCudaConfig,
         local_cfg: FlintCudaConfig,
-        weights: FlintWeights,
+        mut weights: FlintWeights,
         ctx_len: usize,
         chunk: usize,
         tp_ep: Option<TpRankEndpoints>,
         free_before: usize,
     ) -> Result<Self> {
+        let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let eff_chunk = chunk.min(ctx_aligned).max(16);
         let kv_q8 = match std::env::var("FLINT_KV_Q8").ok().as_deref() {
@@ -853,8 +869,11 @@ impl FlintCuda {
             next_prefix_evict: 0,
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
-            graph_m1: None,
-            m1_warmed: false,
+            graph_m1: [None, None],
+            graph_verify: [None, None, None],
+            m1_warmed: [false, false],
+            verify_warmed: [false, false, false],
+            last_head_row0: 0,
             vram_baseline_free: free_before,
         })
     }
@@ -962,7 +981,7 @@ impl FlintCuda {
         Ok(l)
     }
 
-    fn launch_trunk_body(&self, m: usize, compute_head: bool) -> Result<()> {
+    fn launch_trunk_body(&self, m: usize, head: FlintHead) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -1061,7 +1080,7 @@ impl FlintCuda {
                 if m == 1 && gqa_rep <= 8 {
                     self.kernels.launch("fl_attn_decode_gqa8_part", &pdl_cfg([nkv as u32, split_k as u32, 1], [256, 1, 1], &self.stream, true), &mut aa)?;
                     self.kernels.launch("fl_attn_reduce_sink_q8", &pdl_cfg([nh as u32, 1, 1], [128, 1, 1], &self.stream, true), &mut aa)?;
-                } else if m > 1 && gqa_rep <= 128 && (128 % gqa_rep) == 0 {
+                } else if m > 4 && gqa_rep <= 128 && (128 % gqa_rep) == 0 {
                     let toks_per_cta = (128 / gqa_rep).max(1);
                     self.kernels.launch("fl_attn_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(toks_per_cta as u32), nkv as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
                 } else {
@@ -1130,7 +1149,7 @@ impl FlintCuda {
             // FFN (Dense lead or MoE + Shared Expert) + next norm
             let next_norm_ptr = if il + 1 < n_layer {
                 self.weights.layers[il + 1].attn_norm.ptr()
-            } else if compute_head {
+            } else if head != FlintHead::Skip {
                 self.weights.out_norm.ptr()
             } else {
                 0
@@ -1333,68 +1352,118 @@ impl FlintCuda {
             }
         }
 
-        // 3. Final output head (only on the last token row `m - 1`)
-        if compute_head {
-            let last = m - 1;
-            let bf_ptr = self.scratch.d_xn_bf16.ptr() + (last * e * 2) as u64;
-            let q8_ptr = self.scratch.d_xn_q8.ptr() + (last * e) as u64;
-            let ds_ptr = self.scratch.d_xn_ds.ptr() + (last * (e / 16) * 8) as u64;
-            self.weights.w_output.launch_prequant(
-                &self.kernels,
-                &self.stream,
-                bf_ptr,
-                q8_ptr,
-                ds_ptr,
-                self.scratch.d_logits.ptr(),
-                1,
-                1,
-                0.0,
-                0,
-            )?;
-            if let Some(ep) = &self.tp_ep {
-                let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
-                let mut aa = Q4ArgmaxArgs {
-                    logits: self.scratch.d_logits.ptr(),
-                    part_vals: self.scratch.d_am_vals.ptr(),
-                    part_idxs: self.scratch.d_am_idxs.ptr(),
-                    out_toks: self.scratch.d_argmax.ptr(),
-                    m: 1,
-                    vocab: self.weights.local_vocab as i32,
-                    num_parts,
-                    _pad: 0,
-                };
-                unsafe {
-                    self.kernels.launch("q4_argmax_stage1", &pdl_cfg([num_parts as u32, 1, 1], [256, 1, 1], &self.stream, true), &mut aa)?;
+        // 3. Final output head
+        if head != FlintHead::Skip {
+            let head_m = if head == FlintHead::VerifyAll { m } else { 1 };
+            let row0 = m - head_m;
+            let bf_ptr = self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64;
+            let q8_ptr = self.scratch.d_xn_q8.ptr() + (row0 * e) as u64;
+            let ds_ptr = self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64;
+            if head != FlintHead::LastLogits && self.weights.w_output.is_q6kp() && head_m <= 4 {
+                if let Some(ep) = &self.tp_ep {
+                    self.weights.w_output.launch_q6kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        q8_ptr,
+                        ds_ptr,
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        head_m,
+                        0,
+                    )?;
+                    ep.launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        (2 * n_layer) as i32,
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        self.scratch.d_argmax.ptr(),
+                        head_m,
+                        1,
+                        self.weights.vocab_offset,
+                        self.full_cfg.vocab_size as usize,
+                        0.0,
+                        2,
+                    )?;
+                } else {
+                    self.weights.w_output.launch_q6kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        q8_ptr,
+                        ds_ptr,
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        0,
+                        self.scratch.d_argmax.ptr(),
+                        head_m,
+                        0,
+                    )?;
                 }
-                ep.launch_vocab_argmax_ex(
+            } else {
+                self.weights.w_output.launch_prequant(
                     &self.kernels,
                     &self.stream,
-                    (2 * n_layer) as i32,
-                    self.scratch.d_am_vals.ptr(),
-                    self.scratch.d_am_idxs.ptr(),
-                    self.scratch.d_argmax.ptr(),
+                    bf_ptr,
+                    q8_ptr,
+                    ds_ptr,
+                    self.scratch.d_logits.ptr(),
+                    head_m,
                     1,
-                    num_parts as usize,
-                    self.weights.vocab_offset,
-                    self.full_cfg.vocab_size as usize,
                     0.0,
-                    2, // pre-reduced stage1 (part_vals, part_idxs) fast path!
+                    0,
                 )?;
-            } else {
-                let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
-                let mut aa = Q4ArgmaxArgs {
-                    logits: self.scratch.d_logits.ptr(),
-                    part_vals: self.scratch.d_am_vals.ptr(),
-                    part_idxs: self.scratch.d_am_idxs.ptr(),
-                    out_toks: self.scratch.d_argmax.ptr(),
-                    m: 1,
-                    vocab: self.weights.local_vocab as i32,
-                    num_parts,
-                    _pad: 0,
-                };
-                unsafe {
-                    self.kernels.launch("q4_argmax_stage1", &pdl_cfg([num_parts as u32, 1, 1], [256, 1, 1], &self.stream, true), &mut aa)?;
-                    self.kernels.launch("q4_argmax_stage2", &pdl_cfg([1, 1, 1], [64, 1, 1], &self.stream, true), &mut aa)?;
+                if head == FlintHead::LastLogits {
+                    return Ok(());
+                }
+                if let Some(ep) = &self.tp_ep {
+                    let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
+                    let mut aa = Q4ArgmaxArgs {
+                        logits: self.scratch.d_logits.ptr(),
+                        part_vals: self.scratch.d_am_vals.ptr(),
+                        part_idxs: self.scratch.d_am_idxs.ptr(),
+                        out_toks: self.scratch.d_argmax.ptr(),
+                        m: head_m as i32,
+                        vocab: self.weights.local_vocab as i32,
+                        num_parts,
+                        _pad: 0,
+                    };
+                    unsafe {
+                        self.kernels.launch("q4_argmax_stage1", &pdl_cfg([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream, head_m <= 4), &mut aa)?;
+                    }
+                    ep.launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        (2 * n_layer) as i32,
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        self.scratch.d_argmax.ptr(),
+                        head_m,
+                        num_parts as usize,
+                        self.weights.vocab_offset,
+                        self.full_cfg.vocab_size as usize,
+                        0.0,
+                        2,
+                    )?;
+                } else {
+                    let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
+                    let mut aa = Q4ArgmaxArgs {
+                        logits: self.scratch.d_logits.ptr(),
+                        part_vals: self.scratch.d_am_vals.ptr(),
+                        part_idxs: self.scratch.d_am_idxs.ptr(),
+                        out_toks: self.scratch.d_argmax.ptr(),
+                        m: head_m as i32,
+                        vocab: self.weights.local_vocab as i32,
+                        num_parts,
+                        _pad: 0,
+                    };
+                    unsafe {
+                        self.kernels.launch("q4_argmax_stage1", &pdl_cfg([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream, head_m == 1), &mut aa)?;
+                        self.kernels.launch("q4_argmax_stage2", &pdl_cfg([1, head_m as u32, 1], [64, 1, 1], &self.stream, head_m == 1), &mut aa)?;
+                    }
                 }
             }
         }
@@ -1402,13 +1471,13 @@ impl FlintCuda {
     }
 
     pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
-        self.advance_m1(tok, pos)?;
+        self.advance_m1(tok, pos, FlintHead::LastArgmax)?;
         let mut id_bytes = [0u8; 4];
         self.scratch.d_argmax.read(0, &mut id_bytes)?;
         Ok(u32::from_le_bytes(id_bytes))
     }
 
-    fn advance_m1(&mut self, tok: u32, pos: usize) -> Result<()> {
+    fn advance_m1(&mut self, tok: u32, pos: usize, head: FlintHead) -> Result<()> {
         ensure!(pos < self.ctx_cap, "pos {pos} exceeds ctx {}", self.ctx_cap);
         self.ctx.bind()?;
         let tok_i32 = tok as i32;
@@ -1417,20 +1486,22 @@ impl FlintCuda {
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
         let use_graph = !env_flag("FLINT_NO_GRAPH");
+        let slot = usize::from(head == FlintHead::LastLogits);
         if use_graph {
-            if let Some(exec) = self.graph_m1.as_ref() {
+            if let Some(exec) = self.graph_m1[slot].as_ref() {
                 exec.launch(&self.stream)?;
-            } else if !self.m1_warmed {
-                self.launch_trunk_body(1, true)?;
-                self.m1_warmed = true;
+            } else if !self.m1_warmed[slot] {
+                self.launch_trunk_body(1, head)?;
+                self.m1_warmed[slot] = true;
             } else {
-                self.graph_m1 = try_capture_graph(&self.stream, || self.launch_trunk_body(1, true))?;
+                self.graph_m1[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(1, head))?;
             }
         } else {
-            self.launch_trunk_body(1, true)?;
+            self.launch_trunk_body(1, head)?;
         }
 
         self.stream.synchronize()?;
+        self.last_head_row0 = 0;
         if self.tok_hist.len() <= pos {
             self.tok_hist.resize(pos + 1, 0);
         }
@@ -1439,8 +1510,56 @@ impl FlintCuda {
         Ok(())
     }
 
+    pub fn verify_batch(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
+        let m = toks.len();
+        ensure!((2..=4).contains(&m), "Flint verify_batch expects m in 2..=4, got {m}");
+        ensure!(pos0 + m <= self.ctx_cap, "Flint verify_batch exceeds ctx {}", self.ctx_cap);
+        self.ctx.bind()?;
+        let toks_i32: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&toks_i32), &self.stream)?;
+        let frame = [pos0 as u32, 0u32, 0u32, m as u32];
+        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+
+        let slot = m - 2;
+        let use_graph = !env_flag("FLINT_NO_GRAPH");
+        if use_graph {
+            if let Some(exec) = self.graph_verify[slot].as_ref() {
+                exec.launch(&self.stream)?;
+            } else if !self.verify_warmed[slot] {
+                self.launch_trunk_body(m, FlintHead::VerifyAll)?;
+                self.verify_warmed[slot] = true;
+            } else {
+                self.graph_verify[slot] = try_capture_graph(&self.stream, || self.launch_trunk_body(m, FlintHead::VerifyAll))?;
+            }
+        } else {
+            self.launch_trunk_body(m, FlintHead::VerifyAll)?;
+        }
+        self.stream.synchronize()?;
+        self.last_head_row0 = 0;
+        let mut out = vec![0u32; m];
+        self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
     pub fn read_local_logits(&self) -> Result<Vec<f32>> {
         self.ctx.bind()?;
+        if self.weights.w_output.is_q6kp() {
+            let e = self.full_cfg.n_embd as usize;
+            let row0 = self.last_head_row0;
+            self.weights.w_output.launch_prequant(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64,
+                self.scratch.d_xn_q8.ptr() + (row0 * e) as u64,
+                self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64,
+                self.scratch.d_logits.ptr(),
+                1,
+                1,
+                0.0,
+                0,
+            )?;
+            self.stream.synchronize()?;
+        }
         let mut out = vec![0.0f32; self.weights.local_vocab];
         self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
         Ok(out)
@@ -1467,7 +1586,11 @@ impl FlintCuda {
             self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&toks_i32), &self.stream)?;
             let frame = [pos as u32, 0u32, 0u32, take as u32];
             self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
-            self.launch_trunk_body(take, is_last)?;
+            let head = if is_last { FlintHead::LastArgmax } else { FlintHead::Skip };
+            self.launch_trunk_body(take, head)?;
+            if is_last {
+                self.last_head_row0 = take - 1;
+            }
             self.record_kv_written(pos, slice);
             self.tok_hist.extend_from_slice(slice);
             pos += take;
@@ -1516,6 +1639,18 @@ impl FlintCuda {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_with_burst(prompt, max_new, sample, None, &[], sink)
+    }
+
+    pub fn generate_stream_with_burst(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let mut stats = CudaSpecStats::default();
         let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
@@ -1531,14 +1666,94 @@ impl FlintCuda {
         let _ = self.save_prefix_ckpt();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
+        if max_new == 0 || !sink(next_tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
-        for i in 0..max_new {
-            if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx_cap {
-                break;
+        let use_burst = sampling.is_none()
+            && self.tp_ep.is_none()
+            && !env_flag("LUNATIC_NO_BURST")
+            && model::suffix::suffix_enabled();
+
+        if use_burst {
+            let mut drafter = model::burst_draft::ShadowBurstDrafter::new(
+                &self.tok_hist,
+                prediction_tokens,
+                shadow_views,
+            );
+            let mut gov = model::burst_draft::SpecGovernor::new();
+            while emitted < max_new && pos < self.ctx_cap {
+                let cap = crate::host::max_burst_draft_tokens(emitted, max_new, pos, self.ctx_cap);
+                if let Some(prop) = (cap > 0)
+                    .then(|| drafter.propose(next_tok, cap))
+                    .flatten()
+                    .filter(|p| gov.allow_spec(p))
+                {
+                    let n_draft = prop.tokens.len();
+                    let mut batch = Vec::with_capacity(1 + n_draft);
+                    batch.push(next_tok);
+                    batch.extend_from_slice(&prop.tokens);
+                    let tv = std::time::Instant::now();
+                    let preds = self.verify_batch(&batch, pos)?;
+                    let elapsed = tv.elapsed().as_secs_f64();
+                    stats.verify_secs += elapsed;
+                    stats.rounds += 1;
+                    stats.drafted += n_draft;
+
+                    let n_acc = (0..n_draft).take_while(|&j| preds[j] == batch[j + 1]).count();
+                    stats.accepted += n_acc;
+                    let bonus = preds[n_acc];
+
+                    let mut stopped_at: Option<usize> = None;
+                    for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                        emitted += 1;
+                        if !sink(dt) {
+                            stopped_at = Some(j + 1);
+                            break;
+                        }
+                    }
+                    let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                    self.tok_hist.extend_from_slice(&batch[..eff_keep]);
+                    self.record_kv_written(pos, &batch[..eff_keep]);
+                    pos += eff_keep;
+                    drafter.record_outcome(&prop, n_acc, bonus);
+                    drafter.push_committed(&batch[..eff_keep]);
+                    gov.record_spec_step(elapsed * 1e3, eff_keep);
+
+                    if stopped_at.is_some() {
+                        break;
+                    }
+                    emitted += 1;
+                    next_tok = bonus;
+                    if !sink(bonus) || emitted >= max_new {
+                        break;
+                    }
+                    continue;
+                }
+
+                let tv = std::time::Instant::now();
+                let pred = self.step_m1(next_tok, pos)?;
+                let elapsed = tv.elapsed().as_secs_f64();
+                stats.verify_secs += elapsed;
+                stats.rounds += 1;
+                drafter.push_committed(&[next_tok]);
+                gov.record_plain_step(elapsed * 1e3);
+                pos += 1;
+                emitted += 1;
+                next_tok = pred;
+                if !sink(next_tok) {
+                    break;
+                }
             }
+            let _ = self.save_prefix_ckpt();
+            return Ok(stats);
+        }
+
+        while emitted < max_new && pos < self.ctx_cap {
             let tv = std::time::Instant::now();
             next_tok = if let Some((cfg, _)) = sampling {
-                self.advance_m1(next_tok, pos)?;
+                self.advance_m1(next_tok, pos, FlintHead::LastLogits)?;
                 self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
                 sample_host_logits(&logits, cfg, &mut rng)
             } else {
@@ -1547,6 +1762,10 @@ impl FlintCuda {
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
+            emitted += 1;
+            if !sink(next_tok) {
+                break;
+            }
         }
         let _ = self.save_prefix_ckpt();
         Ok(stats)

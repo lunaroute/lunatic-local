@@ -2573,6 +2573,18 @@ impl CudaEngine {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        self.chat_stream_with_prediction(ids, max_new, sample, None, &[], sink)
+    }
+
+    pub fn chat_stream_with_prediction(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
         match self {
             Self::InklingTp1(_) | Self::InklingTp2(_) => {
                 self.reset()?;
@@ -2583,7 +2595,40 @@ impl CudaEngine {
                 let use_mtp = self.has_mtp()
                     && (greedy || (self.is_qwen4() && sample.is_some_and(|(sc, _)| Qwen4Cuda::can_stochastic_mtp(sc))));
                 let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
-                let (out, mut stats) = self.generate_stream(&ids[hit..], max_new, sample, sink)?;
+                let suffix = &ids[hit..];
+                let (out, mut stats) = match self {
+                    Self::FlintTp1(r) => {
+                        let mut out = Vec::with_capacity(max_new.min(256));
+                        let st = r.generate_stream_with_burst(
+                            suffix,
+                            max_new,
+                            sample,
+                            prediction_tokens,
+                            shadow_views,
+                            &mut |t| {
+                                out.push(t);
+                                sink(t)
+                            },
+                        )?;
+                        (out, st)
+                    }
+                    Self::Qwen35Tp1 { runner, n_draft } if !(greedy && runner.has_mtp && *n_draft > 0) => {
+                        let mut out = Vec::with_capacity(max_new.min(256));
+                        let st = runner.generate_stream_with_burst(
+                            suffix,
+                            max_new,
+                            sample,
+                            prediction_tokens,
+                            shadow_views,
+                            &mut |t| {
+                                out.push(t);
+                                sink(t)
+                            },
+                        )?;
+                        (out, st)
+                    }
+                    _ => self.generate_stream(suffix, max_new, sample, sink)?,
+                };
                 stats.cached_tokens = hit;
                 Ok((out, stats))
             }
