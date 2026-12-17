@@ -3279,6 +3279,7 @@ impl GpuDecode {
         // lane lives in the prefill (M=4) graph rather than the M=3 verify
         let mut h_src: u8 = 0;
         for ch in prompt.chunks(3) {
+            cancel::check()?;
             let l = ch.len();
             let trio = [
                 ch[0],
@@ -3400,6 +3401,7 @@ impl GpuDecode {
         let mut ppos = 0usize;
         let mut last_lane = 0usize;
         for ch in ids.chunks(3) {
+            cancel::check()?;
             let l = ch.len();
             let trio = [
                 ch[0],

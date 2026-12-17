@@ -107,6 +107,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cancel"
+version = "0.4.8"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -164,6 +171,7 @@ version = "0.4.8"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "cancel",
  "cudarc",
  "gguf",
  "half",
@@ -594,6 +602,7 @@ version = "0.4.8"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "cancel",
  "gguf",
  "half",
  "image",
@@ -800,6 +809,7 @@ version = "0.4.8"
 dependencies = [
  "anyhow",
  "bytes",
+ "cancel",
  "cuda",
  "futures-core",
  "gguf",

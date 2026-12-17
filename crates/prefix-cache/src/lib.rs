@@ -401,6 +401,11 @@ pub enum AnchorBacking {
     PendingLive,
     /// Backed by `banks[idx]` (`tokens` is a valid prefix of `banks[idx].tokens`).
     Bank(usize),
+    /// Live-arena backed one-off anchor (the `/v1/decisions` shared state prefix and its kin).
+    /// Valid only while live KV covers `tokens` (like `LiveOnly`), never admitted to a bank,
+    /// never synced, cleared by `on_live_reset`, never session-owned, and the first eviction
+    /// victim of any persistent save: a one-off state can never clobber a conversation bank.
+    Ephemeral,
 }
 
 #[derive(Debug, Clone)]
@@ -688,7 +693,10 @@ impl PrefixCacheIndex {
         self.live_bank_idx = None;
         self.live_restored_len = 0;
         for a in &mut self.anchors {
-            if matches!(a.backing, AnchorBacking::PendingLive | AnchorBacking::LiveOnly) {
+            if matches!(
+                a.backing,
+                AnchorBacking::PendingLive | AnchorBacking::LiveOnly | AnchorBacking::Ephemeral
+            ) {
                 a.tokens.clear();
                 a.has_aux = false;
                 a.has_exact_logits = false;
@@ -744,7 +752,7 @@ impl PrefixCacheIndex {
                 let aux_ok = trunk_ok && a.has_aux && b.aux_kv_len >= l;
                 (trunk_ok, aux_ok)
             }
-            AnchorBacking::LiveOnly => {
+            AnchorBacking::LiveOnly | AnchorBacking::Ephemeral => {
                 let trunk_ok =
                     self.live_kv_tokens.len() >= l && self.live_kv_tokens[..l] == a.tokens[..l];
                 let aux_ok = trunk_ok
@@ -869,7 +877,7 @@ impl PrefixCacheIndex {
 
         let bank_id = match self.anchors[si].backing {
             AnchorBacking::Bank(bi) => Some(bi),
-            AnchorBacking::LiveOnly | AnchorBacking::PendingLive => None,
+            AnchorBacking::LiveOnly | AnchorBacking::PendingLive | AnchorBacking::Ephemeral => None,
         };
 
         let live_trunk_ok =
@@ -1145,6 +1153,67 @@ impl PrefixCacheIndex {
         })
     }
 
+    /// Plan saving a live-only, non-persistent (`Ephemeral`) anchor for a one-off prompt such as
+    /// the shared `state` prefix multi-question `/v1/decisions` and `/v1/systemone` prime.
+    ///
+    /// The anchor is live-arena backed: no `KvBank` is selected, synced, or evicted, so a one-off
+    /// state can never displace a conversation session's warm bank. The slot comes from an empty
+    /// or already-ephemeral anchor only; when neither exists this returns `None` and nothing is
+    /// evicted (the caller loses per-question reuse, never a chat bank).
+    pub fn plan_save_ephemeral(&mut self, tok_hist: &[u32], aux_ok: bool) -> Option<SavePlan> {
+        let len = tok_hist.len();
+        if len < MIN_ANCHOR_LEN || self.anchors.is_empty() {
+            return None;
+        }
+        if self.live_kv_tokens.len() < len || self.live_kv_tokens[..len] != tok_hist[..len] {
+            return None;
+        }
+        let eff_aux_ok = aux_ok
+            && self.live_aux_kv_tokens.len() >= len
+            && self.live_aux_kv_tokens[..len] == tok_hist[..len];
+
+        // Prefer an ephemeral slot holding this exact prefix (recurrent state already identical),
+        // then any other ephemeral slot (keeps the one-off footprint at a single slot instead of
+        // consuming persistent capacity), then any empty slot. Never a Bank/PendingLive/LiveOnly
+        // anchor.
+        let anchor_slot = self
+            .anchors
+            .iter()
+            .position(|a| {
+                a.backing == AnchorBacking::Ephemeral
+                    && a.tokens.len() == len
+                    && a.tokens[..] == tok_hist[..len]
+            })
+            .or_else(|| {
+                self.anchors
+                    .iter()
+                    .position(|a| a.backing == AnchorBacking::Ephemeral)
+            })
+            .or_else(|| self.anchors.iter().position(|a| a.is_empty()))?;
+        let existing = &self.anchors[anchor_slot];
+        let exact_same = existing.backing == AnchorBacking::Ephemeral
+            && existing.tokens.len() == len
+            && existing.tokens[..] == tok_hist[..len];
+        let (copy_recurrent, copy_aux, final_has_aux) = if exact_same {
+            // Same token prefix -> recurrent state identical; only copy aux when upgrading.
+            let backed_aux = self.anchor_kv_validity(existing).1;
+            let upgrade_aux = eff_aux_ok && !backed_aux;
+            (false, upgrade_aux, backed_aux || eff_aux_ok)
+        } else {
+            (true, eff_aux_ok, eff_aux_ok)
+        };
+
+        Some(SavePlan {
+            anchor_slot,
+            target_backing: AnchorBacking::Ephemeral,
+            bank_sync: None,
+            len,
+            copy_recurrent,
+            copy_aux,
+            final_has_aux,
+        })
+    }
+
     /// Pre-invalidate any bank suffix / anchor slot about to be overwritten by DMA so a
     /// mid-transfer error can never leave a stale key pointing at partially written memory.
     pub fn pre_invalidate_for_save(&mut self, plan: &SavePlan) {
@@ -1278,9 +1347,10 @@ impl PrefixCacheIndex {
         a.kind = upgraded_kind;
         a.has_aux = plan.final_has_aux;
         a.has_exact_logits = a.has_exact_logits || has_exact_logits;
-        // Shared `PinnedBase` anchors are cross-session; leaving a session_key on them would
-        // let Session B restoring the base steal Session A's `is_session_tip` protection!
-        if upgraded_kind == AnchorKind::PinnedBase {
+        // Shared `PinnedBase` anchors are cross-session; an ephemeral anchor is one-off and never
+        // session-owned. Leaving a session_key on either would let a stranger's anchor inherit
+        // `is_session_tip` protection.
+        if plan.target_backing == AnchorBacking::Ephemeral || upgraded_kind == AnchorKind::PinnedBase {
             a.session_key = None;
         } else {
             // Unconditional: a `None` incoming key must clear the evicted anchor's stale tag,
@@ -1385,7 +1455,8 @@ impl PrefixCacheIndex {
             return Some(i);
         }
 
-        // 2. If `PinnedBase` exceeds `max_pinned_bases`, replace the LRU `PinnedBase`.
+        // 2. If `PinnedBase` exceeds `max_pinned_bases`, replace the cheapest victim: an ephemeral
+        //    (one-off, disposable) slot when one exists, else the LRU `PinnedBase`.
         if kind == AnchorKind::PinnedBase {
             if self.cfg.max_pinned_bases == 0 {
                 return None;
@@ -1396,6 +1467,13 @@ impl PrefixCacheIndex {
                 .filter(|a| !a.is_empty() && a.kind == AnchorKind::PinnedBase)
                 .count();
             if pinned_count >= self.cfg.max_pinned_bases {
+                if let Some(i) = self
+                    .anchors
+                    .iter()
+                    .position(|a| !a.is_empty() && a.backing == AnchorBacking::Ephemeral)
+                {
+                    return Some(i);
+                }
                 return self
                     .anchors
                     .iter()
@@ -1446,6 +1524,16 @@ impl PrefixCacheIndex {
             }
         }
 
+        // 3d. Reclaim an ephemeral (one-off, non-persistent) slot before evicting any persistent
+        //     anchor. Its KV never entered a bank, so reclaiming it costs no conversation history.
+        if let Some(i) = self
+            .anchors
+            .iter()
+            .position(|a| !a.is_empty() && a.backing == AnchorBacking::Ephemeral)
+        {
+            return Some(i);
+        }
+
         // 4. Compute per-bank anchor counts and per-session tip slots so eviction protects
         //    each bank's sole anchor and each active session's newest tip when alternatives exist.
         let mut bank_counts = vec![0usize; self.banks.len()];
@@ -1484,6 +1572,10 @@ impl PrefixCacheIndex {
         };
 
         let eligible = |a: &AnchorMeta| -> bool {
+            // An ephemeral anchor is disposable: any save may reclaim it regardless of its kind.
+            if a.backing == AnchorBacking::Ephemeral {
+                return true;
+            }
             if a.kind == AnchorKind::PinnedBase && kind != AnchorKind::PinnedBase {
                 return false;
             }
@@ -1500,6 +1592,7 @@ impl PrefixCacheIndex {
         };
 
         // Eviction ranking (smallest key is evicted first):
+        //   0. An ephemeral (one-off) anchor outranks every persistent anchor as a victim.
         //   1. Never evict sole anchor of an active bank if a multi-anchor victim exists.
         //   2. Never evict another session's sole/tip anchor if a non-tip victim exists.
         //   3. Prefer lower `AnchorKind` (GenEnd < Periodic < PromptEnd < Structural < PinnedBase).
@@ -1510,6 +1603,7 @@ impl PrefixCacheIndex {
             .filter(|(_, a)| eligible(a))
             .min_by_key(|&(i, a)| {
                 (
+                    a.backing != AnchorBacking::Ephemeral,
                     is_sole_bank_anchor(a),
                     is_session_tip(i, a),
                     a.kind,
@@ -2556,5 +2650,266 @@ mod tests {
         next.extend(seq(900, 16));
         let (r, _) = idx.plan_restore(&next, true, true, false);
         assert_eq!(r.expect("PromptEnd tip still restorable").len, prompt.len());
+    }
+
+    /// Build the M01-A/M02-A witness shape: both conversation banks hold a session's chat
+    /// anchor and the pool has room for one more slot. Returns `(idx, bank_a, bank_b, slot_a, slot_b)`.
+    fn two_warm_chat_sessions(n_anchors: usize) -> (PrefixCacheIndex, usize, usize, usize, usize) {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(2, true, n_anchors));
+        let mut banks = Vec::new();
+        let mut slots = Vec::new();
+        for (sess, start) in [(1u64, 1u32), (2u64, 500u32)] {
+            idx.on_live_reset();
+            let p = seq(start, 96);
+            idx.record_live_written(0, &p, true);
+            let sp = idx
+                .plan_save(&p, AnchorKind::PromptEnd, true, Some(sess), true)
+                .unwrap();
+            assert!(sp.bank_sync.is_some());
+            idx.pre_invalidate_for_save(&sp);
+            idx.commit_save(&sp, &p, AnchorKind::PromptEnd, Some(sess), true, false);
+            banks.push(sp.bank_sync.unwrap().bank_id);
+            slots.push(sp.anchor_slot);
+        }
+        (idx, banks[0], banks[1], slots[0], slots[1])
+    }
+
+    /// A one-off `/v1/decisions` state prime must not touch any conversation bank: after the
+    /// ephemeral save the warm chat sessions restore exactly as before (same length, same bank,
+    /// same reason, no `pre_invalidate_for_save` truncation of their banks).
+    #[test]
+    fn ephemeral_save_never_evicts_warm_chat_banks() {
+        let (mut idx, bank_a, bank_b, slot_a, slot_b) = two_warm_chat_sessions(6);
+        let bank_a_before = idx.banks()[bank_a].tokens.clone();
+        let bank_b_before = idx.banks()[bank_b].tokens.clone();
+
+        // Multi-question /v1/decisions: one-off state prefix primed and committed.
+        idx.on_live_reset();
+        let state = seq(9000, 80);
+        idx.record_live_written(0, &state, true);
+        let ep = idx
+            .plan_save_ephemeral(&state, true)
+            .expect("an empty slot is available for the ephemeral anchor");
+        assert_eq!(ep.target_backing, AnchorBacking::Ephemeral);
+        assert!(ep.bank_sync.is_none(), "ephemeral saves never plan a bank sync");
+        idx.pre_invalidate_for_save(&ep);
+        idx.commit_save(&ep, &state, AnchorKind::PromptEnd, None, true, false);
+
+        assert_eq!(idx.banks()[bank_a].tokens, bank_a_before);
+        assert_eq!(idx.banks()[bank_b].tokens, bank_b_before);
+        assert_eq!(idx.banks()[bank_a].session_key, Some(1));
+        assert_eq!(idx.banks()[bank_b].session_key, Some(2));
+        assert_eq!(idx.anchors()[slot_a].backing, AnchorBacking::Bank(bank_a));
+        assert_eq!(idx.anchors()[slot_b].backing, AnchorBacking::Bank(bank_b));
+
+        // A second distinct one-off state must reuse that same ephemeral slot instead of
+        // consuming another one (the multi-question sequence that used to eat one bank per call).
+        idx.on_live_reset();
+        let state2 = seq(12_000, 80);
+        idx.record_live_written(0, &state2, true);
+        let ep2 = idx.plan_save_ephemeral(&state2, true).unwrap();
+        assert_eq!(ep2.anchor_slot, ep.anchor_slot);
+        assert!(ep2.bank_sync.is_none());
+        idx.pre_invalidate_for_save(&ep2);
+        idx.commit_save(&ep2, &state2, AnchorKind::PromptEnd, None, true, false);
+        assert_eq!(idx.banks()[bank_a].tokens, bank_a_before);
+        assert_eq!(idx.banks()[bank_b].tokens, bank_b_before);
+
+        // Session A's next turn still restores its whole warm prompt from its own bank.
+        let mut a_next = seq(1, 96);
+        a_next.extend(seq(1500, 24));
+        let (ra, rep) = idx.plan_restore(&a_next, true, true, false);
+        let ra = ra.expect("session A must still be warm after a decision prime");
+        assert_eq!(ra.len, 96);
+        assert_eq!(ra.bank_id, Some(bank_a));
+        assert!(ra.restore_aux);
+        assert_eq!(rep.reason, MissReason::PrefixHit);
+
+        let mut b_next = seq(500, 96);
+        b_next.extend(seq(1700, 24));
+        let (rb, rep_b) = idx.plan_restore(&b_next, true, true, false);
+        let rb = rb.expect("session B must still be warm after a decision prime");
+        assert_eq!(rb.len, 96);
+        assert_eq!(rb.bank_id, Some(bank_b));
+        assert_eq!(rep_b.reason, MissReason::PrefixHit);
+    }
+
+    /// The ephemeral anchor itself is usable for per-question reuse while live KV covers it, is
+    /// never session-owned or bank-backed, is dropped by `on_live_reset`, and stops validating
+    /// once the live KV arena is overwritten.
+    #[test]
+    fn ephemeral_anchor_restores_while_live_then_clears_on_reset() {
+        let (mut idx, bank_a, bank_b, _, _) = two_warm_chat_sessions(5);
+        idx.on_live_reset();
+        let state = seq(9000, 80);
+        idx.record_live_written(0, &state, true);
+        let ep = idx.plan_save_ephemeral(&state, true).unwrap();
+        idx.pre_invalidate_for_save(&ep);
+        idx.commit_save(&ep, &state, AnchorKind::PromptEnd, None, true, false);
+        let slot = ep.anchor_slot;
+        assert_eq!(idx.anchors()[slot].backing, AnchorBacking::Ephemeral);
+        assert_eq!(idx.anchors()[slot].session_key, None, "ephemeral anchors are not session-owned");
+        assert_eq!(idx.anchors()[slot].kind, AnchorKind::PromptEnd);
+        assert!(idx.anchors()[slot].has_aux);
+
+        // Question 1: `state` restores live-only (zero KV copy, no bank).
+        let mut q1 = state.clone();
+        q1.extend(seq(20_000, 16));
+        let (r1, rep1) = idx.plan_restore(&q1, true, true, false);
+        let r1 = r1.expect("state prefix restores from the ephemeral anchor");
+        assert_eq!(r1.len, 80);
+        assert_eq!(r1.anchor_slot, slot);
+        assert_eq!(r1.bank_id, None);
+        assert!(!r1.need_kv_copy, "ephemeral anchors restore from live KV");
+        assert!(r1.restore_aux);
+        assert_eq!(rep1.reason, MissReason::PrefixHit);
+        idx.commit_restore(&r1, &q1);
+        assert!(idx.banks()[bank_a].tokens.starts_with(&seq(1, 96)));
+        assert!(idx.banks()[bank_b].tokens.starts_with(&seq(500, 96)));
+
+        // Question 2: after question 1's suffix was prefilled, the state prefix still hits.
+        idx.record_live_written(80, &q1[80..], true);
+        let mut q2 = state.clone();
+        q2.extend(seq(21_000, 16));
+        let (r2, _) = idx.plan_restore(&q2, true, true, false);
+        let r2 = r2.expect("second question reuses the same ephemeral anchor");
+        assert_eq!(r2.len, 80);
+        assert_eq!(r2.anchor_slot, slot);
+
+        // Overwriting live KV with an unrelated prompt invalidates it (live-only backing).
+        idx.record_live_written(0, &seq(40_000, 30), true);
+        let (r3, _) = idx.plan_restore(&q2, true, true, false);
+        assert!(r3.is_none(), "ephemeral anchor must not validate against foreign live KV");
+
+        // A live reset frees the slot: nothing of the one-off state outlives the request.
+        idx.on_live_reset();
+        assert!(idx.anchors()[slot].is_empty(), "on_live_reset clears ephemeral anchors");
+        idx.record_live_written(0, &state, true);
+        assert!(
+            idx.plan_restore(&q1, true, true, false).0.is_none(),
+            "a cleared ephemeral anchor cannot be restored"
+        );
+    }
+
+    /// A persistent save reclaims an ephemeral slot ahead of any restorable persistent anchor,
+    /// even when the ephemeral anchor is newer and of equal kind.
+    #[test]
+    fn persistent_save_prefers_ephemeral_victim_over_restorable_anchor() {
+        let (mut idx, bank_a, bank_b, slot_a, slot_b) = two_warm_chat_sessions(3);
+        let bank_a_before = idx.banks()[bank_a].tokens.clone();
+        let bank_b_before = idx.banks()[bank_b].tokens.clone();
+        let state = seq(9000, 40);
+        idx.on_live_reset();
+        idx.record_live_written(0, &state, true);
+        let ep = idx.plan_save_ephemeral(&state, true).unwrap();
+        idx.pre_invalidate_for_save(&ep);
+        idx.commit_save(&ep, &state, AnchorKind::PromptEnd, None, true, false);
+        let ep_slot = ep.anchor_slot;
+        assert_eq!(idx.anchors()[ep_slot].backing, AnchorBacking::Ephemeral);
+
+        // Covering (zero-byte) chat save for a third session: neither bank is overwritten, so no
+        // doomed bank slot exists and the ephemeral slot must be the victim.
+        idx.on_live_reset();
+        let covered = seq(1, 60);
+        idx.record_live_written(0, &covered, true);
+        let sp = idx
+            .plan_save(&covered, AnchorKind::PromptEnd, true, Some(3), true)
+            .expect("a disposable ephemeral slot is available");
+        let bs = sp.bank_sync.unwrap();
+        assert_eq!((bs.bank_id, bs.sync_from, bs.sync_to), (bank_a, 60, 60));
+        assert_eq!(sp.anchor_slot, ep_slot, "ephemeral slot is reclaimed before any Bank anchor");
+        idx.pre_invalidate_for_save(&sp);
+        idx.commit_save(&sp, &covered, AnchorKind::PromptEnd, Some(3), true, false);
+        assert_eq!(idx.banks()[bank_a].tokens, bank_a_before);
+        assert_eq!(idx.banks()[bank_b].tokens, bank_b_before);
+
+        // Both warm conversation anchors are still restorable with their full prompt.
+        let mut a_next = seq(1, 96);
+        a_next.extend(seq(7000, 8));
+        let (ra, _) = idx.plan_restore(&a_next, true, true, false);
+        let ra = ra.expect("session A anchor survived");
+        assert_eq!(ra.anchor_slot, slot_a);
+        assert_eq!(ra.len, 96);
+        let mut b_next = seq(500, 96);
+        b_next.extend(seq(7100, 8));
+        let (rb, _) = idx.plan_restore(&b_next, true, true, false);
+        let rb = rb.expect("session B anchor survived");
+        assert_eq!(rb.anchor_slot, slot_b);
+        assert_eq!(rb.len, 96);
+
+        // Unbanked pool: an ephemeral slot is reclaimed by any save class, even one that may
+        // never evict a same-kind persistent anchor (`GenEnd` vs. a `PromptEnd` ephemeral).
+        let mut idx = PrefixCacheIndex::new(CacheConfig::unbanked(3));
+        let state = seq(9000, 40);
+        idx.record_live_written(0, &state, true);
+        let ep = idx.plan_save_ephemeral(&state, true).unwrap();
+        idx.pre_invalidate_for_save(&ep);
+        idx.commit_save(&ep, &state, AnchorKind::PromptEnd, None, true, false);
+        let ep_slot = ep.anchor_slot;
+        let mut live = state.clone();
+        let mut live_slots = Vec::new();
+        for (sess, start) in [(1u64, 41_000u32), (2u64, 42_000u32)] {
+            let prev = live.len();
+            live.extend(seq(start, 16));
+            idx.record_live_written(prev, &live[prev..], true);
+            let sp = idx
+                .plan_save(&live, AnchorKind::PromptEnd, true, Some(sess), false)
+                .unwrap();
+            idx.commit_save(&sp, &live, AnchorKind::PromptEnd, Some(sess), true, false);
+            live_slots.push(sp.anchor_slot);
+        }
+        assert!(live_slots.iter().all(|&s| s != ep_slot));
+
+        let new_p = seq(30_000, 64);
+        idx.record_live_written(0, &new_p, true);
+        let sp = idx.plan_save(&new_p, AnchorKind::GenEnd, true, Some(3), false).unwrap();
+        assert_eq!(sp.anchor_slot, ep_slot, "GenEnd reclaims the disposable ephemeral slot");
+        idx.pre_invalidate_for_save(&sp);
+        idx.commit_save(&sp, &new_p, AnchorKind::GenEnd, Some(3), false, false);
+        for s in live_slots {
+            assert!(!idx.anchors()[s].is_empty());
+        }
+    }
+
+    /// With no empty and no ephemeral slot free, an ephemeral save is refused instead of evicting
+    /// a persistent anchor, and nothing in the cache changes.
+    #[test]
+    fn ephemeral_save_returns_none_when_no_slot_is_free() {
+        let (mut idx, bank_a, bank_b, slot_a, slot_b) = two_warm_chat_sessions(2);
+        let bank_a_before = idx.banks()[bank_a].tokens.clone();
+        let bank_b_before = idx.banks()[bank_b].tokens.clone();
+
+        idx.on_live_reset();
+        let state = seq(9000, 80);
+        idx.record_live_written(0, &state, true);
+        assert!(
+            idx.plan_save_ephemeral(&state, true).is_none(),
+            "a full persistent pool must refuse the ephemeral save"
+        );
+
+        assert_eq!(idx.banks()[bank_a].tokens, bank_a_before);
+        assert_eq!(idx.banks()[bank_b].tokens, bank_b_before);
+        assert_eq!(idx.anchors()[slot_a].backing, AnchorBacking::Bank(bank_a));
+        assert_eq!(idx.anchors()[slot_b].backing, AnchorBacking::Bank(bank_b));
+        assert!(idx.anchors().iter().all(|a| !a.is_empty()));
+
+        // Both chat sessions still restore from their untouched banks.
+        let mut a_next = seq(1, 96);
+        a_next.extend(seq(1500, 24));
+        let (ra, _) = idx.plan_restore(&a_next, true, true, false);
+        assert_eq!(ra.expect("session A intact").bank_id, Some(bank_a));
+        let mut b_next = seq(500, 96);
+        b_next.extend(seq(1700, 24));
+        let (rb, _) = idx.plan_restore(&b_next, true, true, false);
+        assert_eq!(rb.expect("session B intact").bank_id, Some(bank_b));
+
+        // Short or live-KV-mismatched histories are rejected on the same terms as `plan_save`.
+        let mut unbanked = PrefixCacheIndex::new(CacheConfig::unbanked(1));
+        let short = seq(1, MIN_ANCHOR_LEN - 1);
+        unbanked.record_live_written(0, &short, true);
+        assert!(unbanked.plan_save_ephemeral(&short, true).is_none());
+        let p = seq(1, 64);
+        unbanked.record_live_written(0, &seq(2, 64), true);
+        assert!(unbanked.plan_save_ephemeral(&p, true).is_none());
     }
 }

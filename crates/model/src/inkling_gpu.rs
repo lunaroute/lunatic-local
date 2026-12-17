@@ -2726,6 +2726,7 @@ impl InklingGpu {
         let mut frame = Vec::new();
 
         while offset < tokens.len() {
+            cancel::check()?;
             let abs_start = pos0 as usize + offset;
             let mut t = (tokens.len() - offset).min(p.t_cap);
             if let Some(&sp) = splits.iter().find(|&&sp| sp > abs_start && sp < abs_start + t) {
@@ -2937,6 +2938,7 @@ impl InklingGpu {
         let mut emb = Vec::new();
 
         while offset < total_toks {
+            cancel::check()?;
             let t = (total_toks - offset).min(p.t_cap);
             emb.resize(t * e, 0.0);
             for i in 0..t {
@@ -3185,6 +3187,7 @@ impl InklingGpu {
         let mut offset = 0usize;
         let mut frame = Vec::new();
         while offset < n_tok {
+            cancel::check()?;
             let t = (n_tok - offset).min(p.t_cap);
             let cpos = pos0 + offset as u32;
             let slice = &embds[offset * e..(offset + t) * e];

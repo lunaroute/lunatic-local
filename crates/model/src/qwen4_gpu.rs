@@ -653,6 +653,10 @@ enum AnchorBank {
     PendingLive,
     /// Backed by `attn_banks[idx]` (`tokens` is a valid prefix of `attn_banks[idx].tokens`).
     Bank(usize),
+    /// Live-only one-off anchor (the `/v1/decisions` shared state prefix and its kin): validated
+    /// against `gpu_kv_tokens` like `Unbanked`, never admitted to `attn_banks`, cleared on live
+    /// reset, never session-owned, and the first eviction victim of any persistent save.
+    Ephemeral,
 }
 
 struct PrefixSlot {
@@ -2545,6 +2549,7 @@ impl Qwen4Gpu {
         self.live_restored_len = 0;
         self.clear_restored_exact();
         self.clear_pending_live_anchors();
+        self.clear_ephemeral_anchors();
         self.gpu_df2_kv_tokens.clear();
         if let Some(ref df2) = self.dflash2 {
             df2.reset_state(gpu)?;
@@ -2560,6 +2565,19 @@ impl Qwen4Gpu {
     fn clear_pending_live_anchors(&mut self) {
         for ps in &mut self.prefix_slots {
             if ps.bank == AnchorBank::PendingLive {
+                ps.tokens.clear();
+                ps.bank = AnchorBank::Unbanked;
+                ps.exact_pred = None;
+                ps.exact_logits = None;
+            }
+        }
+    }
+
+    /// Drop ephemeral (live-only, one-off) anchors when the live arena they were validated
+    /// against is reset, so a decision state never outlives its request.
+    fn clear_ephemeral_anchors(&mut self) {
+        for ps in &mut self.prefix_slots {
+            if ps.bank == AnchorBank::Ephemeral {
                 ps.tokens.clear();
                 ps.bank = AnchorBank::Unbanked;
                 ps.exact_pred = None;
@@ -2638,6 +2656,13 @@ impl Qwen4Gpu {
                 .filter(|s| !s.tokens.is_empty() && s.kind == AnchorKind::PinnedBase)
                 .count();
             if pinned_cnt >= max_pinned {
+                if let Some(i) = self
+                    .prefix_slots
+                    .iter()
+                    .position(|s| !s.tokens.is_empty() && s.bank == AnchorBank::Ephemeral)
+                {
+                    return Some(i);
+                }
                 return self
                     .prefix_slots
                     .iter()
@@ -2673,6 +2698,16 @@ impl Qwen4Gpu {
             }
         }
 
+        // 3d. Reclaim an ephemeral (one-off) slot before evicting any persistent anchor: its KV
+        //     never entered `attn_banks`, so reclaiming it costs no conversation history.
+        if let Some(i) = self
+            .prefix_slots
+            .iter()
+            .position(|s| !s.tokens.is_empty() && s.bank == AnchorBank::Ephemeral)
+        {
+            return Some(i);
+        }
+
         let mut bank_counts = vec![0usize; self.attn_banks.len()];
         if self.banked() {
             for s in &self.prefix_slots {
@@ -2700,6 +2735,10 @@ impl Qwen4Gpu {
         };
 
         let eligible = |s: &PrefixSlot| -> bool {
+            // An ephemeral anchor is disposable: any save may reclaim it regardless of its kind.
+            if s.bank == AnchorBank::Ephemeral {
+                return true;
+            }
             if s.kind == AnchorKind::PinnedBase && kind != AnchorKind::PinnedBase {
                 return false;
             }
@@ -2718,7 +2757,15 @@ impl Qwen4Gpu {
             .iter()
             .enumerate()
             .filter(|(_, s)| eligible(s))
-            .min_by_key(|&(i, s)| (is_sole_bank(s), is_session_tip(i, s), s.kind, s.last_used_tick))
+            .min_by_key(|&(i, s)| {
+                (
+                    s.bank != AnchorBank::Ephemeral,
+                    is_sole_bank(s),
+                    is_session_tip(i, s),
+                    s.kind,
+                    s.last_used_tick,
+                )
+            })
             .map(|(i, _)| i)
     }
 
@@ -2836,6 +2883,147 @@ impl Qwen4Gpu {
     /// Snapshot recurrent state, the raw index tail and, for independent histories, append-only attention deltas.
     pub fn save_prefix_ckpt(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
         self.save_prefix_ckpt_exact(gpu, with_mtp, None, None, prefix_cache::AnchorKind::PromptEnd)
+    }
+
+    /// Push the recurrent/index-tail (plus optional MTP-head and DF2) live-arena snapshot copies
+    /// into `items`, writing into `prefix_slots[slot_idx]`. Shared by the persistent and ephemeral
+    /// anchor writers so both snapshot the identical state.
+    fn push_anchor_snapshot_items<'a>(
+        &'a self,
+        items: &mut Vec<Item<'a>>,
+        slot_idx: usize,
+        tail_base: u64,
+        copy_recurrent: bool,
+        copy_mtp_head: bool,
+        copy_df2: bool,
+    ) {
+        let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
+        let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
+        let ring_layer_bytes = 4096 * idx_hd_bytes;
+        let tail_layer_bytes = 4 * idx_hd_bytes;
+        let ps = &self.prefix_slots[slot_idx];
+        if copy_recurrent {
+            items.push(Item::Copy(
+                &self.keep[self.i_gdn_state],
+                (self.live_slot * self.gdn_state_bytes) as u64,
+                &self.keep[ps.i_gdn],
+                0,
+                self.gdn_state_bytes as u64,
+            ));
+            items.push(Item::Copy(
+                &self.keep[self.i_gdn_conv],
+                (self.live_slot * self.gdn_conv_bytes) as u64,
+                &self.keep[ps.i_gconv],
+                0,
+                self.gdn_conv_bytes as u64,
+            ));
+            items.push(Item::Copy(
+                &self.keep[self.i_ple_conv],
+                (self.live_slot * self.ple_conv_bytes) as u64,
+                &self.keep[ps.i_pconv],
+                0,
+                self.ple_conv_bytes as u64,
+            ));
+            for l in 0..self.n_qsa_total as u64 {
+                items.push(Item::Copy(
+                    &self.keep[self.i_idx_raw],
+                    l * ring_layer_bytes + tail_base * idx_hd_bytes,
+                    &self.keep[ps.i_idx_tail],
+                    l * tail_layer_bytes,
+                    tail_layer_bytes,
+                ));
+            }
+        }
+        if copy_mtp_head {
+            items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, hc_bytes));
+        }
+        if copy_df2 {
+            if let (Some(ref df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
+                df2.append_save_kv_items(&self.keep[i_dkv], items);
+            }
+        }
+    }
+
+    /// Save the one-off shared `/v1/decisions` state prefix as an ephemeral anchor: the snapshot
+    /// lives only in `prefix_slots`, no `attn_banks` entry is chosen, copied, or evicted, so
+    /// priming a decision state can never displace a chat session's warm conversation bank.
+    fn save_prefix_ckpt_ephemeral(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
+        let len = self.tok_hist.len();
+        if len < prefix_cache::MIN_ANCHOR_LEN || self.prefix_slots.is_empty() {
+            return Ok(());
+        }
+        if self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
+            return Ok(());
+        }
+        let mtp_ok = with_mtp
+            && self.has_mtp
+            && self.mtp_kv_len as usize == len
+            && self.gpu_mtp_kv_tokens.len() >= len
+            && self.gpu_mtp_kv_tokens[..len] == self.tok_hist[..len];
+        let df2_ok = self.dflash2.is_some()
+            && self.gpu_df2_kv_tokens.len() >= len
+            && self.gpu_df2_kv_tokens[..len] == self.tok_hist[..len];
+
+        // Only an already-ephemeral slot holding this exact prefix, an empty slot, or another
+        // ephemeral slot may be used: a one-off state never evicts a persistent anchor.
+        let exact_eph = self.prefix_slots.iter().position(|s| {
+            s.bank == AnchorBank::Ephemeral
+                && s.tokens.len() == len
+                && s.tokens[..] == self.tok_hist[..len]
+        });
+        let slot_idx = exact_eph
+            .or_else(|| self.prefix_slots.iter().position(|s| s.tokens.is_empty()))
+            .or_else(|| {
+                self.prefix_slots
+                    .iter()
+                    .position(|s| s.bank == AnchorBank::Ephemeral)
+            });
+        let Some(slot_idx) = slot_idx else {
+            return Ok(());
+        };
+
+        let kind = prefix_cache::AnchorKind::PromptEnd;
+        let prev_same = exact_eph == Some(slot_idx);
+        let prev_has_mtp = prev_same && self.prefix_slots[slot_idx].has_mtp;
+        let prev_has_df2 = prev_same && self.prefix_slots[slot_idx].has_df2;
+        let prev_kind = if prev_same { self.prefix_slots[slot_idx].kind } else { kind };
+        let final_has_mtp = prev_has_mtp || mtp_ok;
+        let final_has_df2 = prev_has_df2 || df2_ok;
+        if !prev_same {
+            self.prefix_slots[slot_idx].tokens.clear();
+            self.prefix_slots[slot_idx].exact_pred = None;
+            self.prefix_slots[slot_idx].exact_logits = None;
+        }
+
+        let tail_base = ((len & !3) & 4095) as u64;
+        {
+            let mut items = Vec::with_capacity(14 + 3 * self.n_qsa_total);
+            self.push_anchor_snapshot_items(
+                &mut items,
+                slot_idx,
+                tail_base,
+                !prev_same,
+                mtp_ok && !prev_has_mtp,
+                df2_ok && !prev_has_df2,
+            );
+            if !items.is_empty() {
+                gpu.run_items(&items, 1)?;
+            }
+        }
+
+        let tick = self.next_tick();
+        let ps = &mut self.prefix_slots[slot_idx];
+        ps.bank = AnchorBank::Ephemeral;
+        if !prev_same {
+            ps.tokens.extend_from_slice(&self.tok_hist[..len]);
+        }
+        ps.has_mtp = final_has_mtp;
+        ps.has_df2 = final_has_df2;
+        ps.kind = prev_kind.max(kind);
+        ps.session_key = None;
+        ps.last_used_tick = tick;
+        ps.tail_base_slot = tail_base as u32;
+        Ok(())
     }
 
     fn save_prefix_ckpt_exact(
@@ -2965,13 +3153,8 @@ impl Qwen4Gpu {
             self.prefix_slots[slot_idx].exact_logits = None;
         }
 
-        let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
-        let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
         let tail_base = ((len & !3) & 4095) as u64;
-        let ring_layer_bytes = 4096 * idx_hd_bytes;
-        let tail_layer_bytes = 4 * idx_hd_bytes;
         {
-            let ps = &self.prefix_slots[slot_idx];
             let mut items = Vec::with_capacity(14 + 3 * self.n_qsa_total);
             if let Some((bi, sync_from)) = bank_plan {
                 // If MTP KV wasn't previously populated for `[0..sync_from]` on this bank, sync full `[0..len]` when `mtp_ok`.
@@ -2982,46 +3165,14 @@ impl Qwen4Gpu {
                 };
                 self.copy_attention_range(&self.attn_banks[bi], eff_from, len, true, &mut items);
             }
-            if !prev_same {
-                items.push(Item::Copy(
-                    &self.keep[self.i_gdn_state],
-                    (self.live_slot * self.gdn_state_bytes) as u64,
-                    &self.keep[ps.i_gdn],
-                    0,
-                    self.gdn_state_bytes as u64,
-                ));
-                items.push(Item::Copy(
-                    &self.keep[self.i_gdn_conv],
-                    (self.live_slot * self.gdn_conv_bytes) as u64,
-                    &self.keep[ps.i_gconv],
-                    0,
-                    self.gdn_conv_bytes as u64,
-                ));
-                items.push(Item::Copy(
-                    &self.keep[self.i_ple_conv],
-                    (self.live_slot * self.ple_conv_bytes) as u64,
-                    &self.keep[ps.i_pconv],
-                    0,
-                    self.ple_conv_bytes as u64,
-                ));
-                for l in 0..self.n_qsa_total as u64 {
-                    items.push(Item::Copy(
-                        &self.keep[self.i_idx_raw],
-                        l * ring_layer_bytes + tail_base * idx_hd_bytes,
-                        &self.keep[ps.i_idx_tail],
-                        l * tail_layer_bytes,
-                        tail_layer_bytes,
-                    ));
-                }
-            }
-            if mtp_ok && !prev_has_mtp {
-                items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, hc_bytes));
-            }
-            if df2_ok && !prev_has_df2 {
-                if let (Some(ref df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
-                    df2.append_save_kv_items(&self.keep[i_dkv], &mut items);
-                }
-            }
+            self.push_anchor_snapshot_items(
+                &mut items,
+                slot_idx,
+                tail_base,
+                !prev_same,
+                mtp_ok && !prev_has_mtp,
+                df2_ok && !prev_has_df2,
+            );
             if !items.is_empty() {
                 gpu.run_items(&items, 1)?;
             }
@@ -3154,7 +3305,7 @@ impl Qwen4Gpu {
                     let tok_ok = b.tokens.len() >= l && b.tokens[..l] == ps.tokens[..l];
                     (tok_ok, tok_ok && ps.has_mtp && b.mtp_kv_len >= l)
                 }
-                AnchorBank::Unbanked => {
+                AnchorBank::Unbanked | AnchorBank::Ephemeral => {
                     let tok_ok = self.gpu_kv_tokens.len() >= l && self.gpu_kv_tokens[..l] == ps.tokens[..l];
                     let m_ok = tok_ok
                         && ps.has_mtp
@@ -3296,7 +3447,7 @@ impl Qwen4Gpu {
                     self.gpu_kv_tokens.extend_from_slice(&prompt[..l]);
                 }
             }
-            AnchorBank::Unbanked | AnchorBank::PendingLive => {
+            AnchorBank::Unbanked | AnchorBank::PendingLive | AnchorBank::Ephemeral => {
                 self.live_bank_idx = None;
                 self.live_restored_len = l;
                 self.gpu_kv_tokens.truncate(l);
@@ -3791,6 +3942,7 @@ impl Qwen4Gpu {
         self.cancel_flag
             .as_ref()
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+            || cancel::is_cancelled()
     }
 
     pub fn profile_prefill_at(&mut self, gpu: &Gpu, pos0: usize, n: usize) -> Result<()> {
@@ -3941,7 +4093,7 @@ impl Qwen4Gpu {
                     self.mtp_kv_len = pos0 + suffix.len() as u32;
                 }
             }
-            let _ = self.save_prefix_ckpt_exact(gpu, keep_mtp, None, None, prefix_cache::AnchorKind::PromptEnd);
+            let _ = self.save_prefix_ckpt_ephemeral(gpu, keep_mtp);
         }
         Ok(hit)
     }

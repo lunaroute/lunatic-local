@@ -12,6 +12,7 @@ cuda = ["dep:cuda", "cuda/cuda"]
 
 [dependencies]
 anyhow.workspace = true
+cancel = { path = "../cancel" }
 cuda = { path = "../cuda", optional = true }
 gguf = { path = "../gguf" }
 model = { path = "../model", default-features = false }

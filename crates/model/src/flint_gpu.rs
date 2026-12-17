@@ -1219,6 +1219,7 @@ impl FlintGpu {
         let mut off = 0usize;
 
         while off < prompt.len() {
+            cancel::check()?;
             let rem = prompt.len() - off;
             if self.prefill.is_none() || rem < 8 {
                 let (pred, s) = self.step(gpu, prompt[off], pos as u32)?;

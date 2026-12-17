@@ -2140,6 +2140,7 @@ impl Qwen4Cuda {
         let mut pos = 0usize;
         let mut last_m = 0usize;
         for ch in prompt.chunks(self.chunk) {
+            cancel::check_single_rank(self.tp_ep.is_some())?;
             let m = ch.len();
             self.fill_ple_host_seq(0, ch, true);
             let ch_i32: Vec<i32> = ch.iter().map(|&t| t as i32).collect();
@@ -2184,6 +2185,7 @@ impl Qwen4Cuda {
         let mut pos = self.slots[slot].pos;
         let mut last_m = 0usize;
         for ch in prompt.chunks(self.chunk) {
+            cancel::check_single_rank(self.tp_ep.is_some())?;
             let m = ch.len();
             self.fill_ple_host_seq(slot, ch, true);
             let ch_i32: Vec<i32> = ch.iter().map(|&t| t as i32).collect();

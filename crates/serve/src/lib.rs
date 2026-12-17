@@ -2009,10 +2009,9 @@ pub fn drain_generation_queue(
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
-            #[cfg(feature = "vulkan")]
-            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                q4.set_cancel_flag(Some(item.cancel.clone()));
-            }
+            // The engine mutex admits one request at a time, so the active cancel token describes
+            // the engine holder; the multi-slot batcher below tracks per-slot cancels separately.
+            let _cancel_scope = cancel::scope(item.cancel.clone());
             let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
             let stops = item.stops;
             let tx = item.tx;
@@ -2060,10 +2059,6 @@ pub fn drain_generation_queue(
                         true
                     })
                 })();
-                #[cfg(feature = "vulkan")]
-                if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                    q4.set_cancel_flag(None);
-                }
                 if let Err(e) = res {
                     let msg = format!("{e:#}");
                     if !cancel.load(std::sync::atomic::Ordering::Acquire) && !tx.is_closed() {
@@ -2114,10 +2109,6 @@ pub fn drain_generation_queue(
                     }
                     set_gen_error(&item.error_out, &msg);
                 }
-            }
-            #[cfg(feature = "vulkan")]
-            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                q4.set_cancel_flag(None);
             }
             continue;
         }

@@ -4166,6 +4166,92 @@ impl Qwen4Cuda {
         self.save_prefix_ckpt_kind(with_mtp, prefix_cache::AnchorKind::PromptEnd, true)
     }
 
+    /// Copy the live recurrent/index-tail/aux snapshot of `tok_hist[..len]` into
+    /// `prefix_slots[slot_idx]`, allocating the host anchor buffer lazily. Shared by the
+    /// persistent and ephemeral anchor writers so both snapshot the identical state.
+    fn write_q4_anchor_snapshot(
+        &mut self,
+        slot_idx: usize,
+        len: usize,
+        copy_recurrent: bool,
+        copy_aux: bool,
+    ) -> Result<()> {
+        if !copy_recurrent && !copy_aux {
+            return Ok(());
+        }
+        let hc_bytes = self.full_cfg.hc_dim() as usize * 4;
+        let idx_hd_bytes = self.full_cfg.idx_head_dim as usize * 2;
+        let tail_base = ((len & !3) & (IDX_RAW_RING - 1)) as u64;
+        let ring_layer_bytes = IDX_RAW_RING * idx_hd_bytes;
+        let tail_layer_bytes = 4 * idx_hd_bytes;
+        let (gdn_off, gconv_off, pconv_off, mtp_h_off, idx_tail_off, anchor_host_bytes) =
+            self.q4_anchor_host_offsets();
+
+        if let Q4AnchorStorage::Host { buf } = &mut self.prefix_slots[slot_idx].storage {
+            if buf.is_none() {
+                *buf = Some(HostMappedBuffer::alloc_zeroed(&self.ctx, anchor_host_bytes)?);
+            }
+        }
+        let (gdn_dst, gconv_dst, pconv_dst, mtp_h_dst, idx_tail_dst, is_vram) =
+            match &self.prefix_slots[slot_idx].storage {
+                Q4AnchorStorage::Vram { d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail } => (
+                    d_gdn.ptr(),
+                    d_gconv.ptr(),
+                    d_pconv.ptr(),
+                    d_mtp_h.ptr(),
+                    d_idx_tail.ptr(),
+                    true,
+                ),
+                Q4AnchorStorage::Host { buf } => {
+                    let base = buf.as_ref().unwrap().ptr();
+                    (
+                        base + gdn_off as u64,
+                        base + gconv_off as u64,
+                        base + pconv_off as u64,
+                        base + mtp_h_off as u64,
+                        base + idx_tail_off as u64,
+                        false,
+                    )
+                }
+            };
+        let copy_fn = |dst: u64, src: u64, bytes: usize| -> Result<()> {
+            if is_vram {
+                copy_dtod_async(dst, src, bytes, &self.stream)
+            } else {
+                copy_uva_async(dst, src, bytes, &self.stream)
+            }
+        };
+        if copy_recurrent {
+            copy_fn(
+                gdn_dst,
+                self.d_gdn_state.ptr() + (self.live_slot * self.gdn_state_bytes) as u64,
+                self.gdn_state_bytes,
+            )?;
+            copy_fn(
+                gconv_dst,
+                self.d_gdn_conv.ptr() + (self.live_slot * self.gdn_conv_bytes) as u64,
+                self.gdn_conv_bytes,
+            )?;
+            copy_fn(
+                pconv_dst,
+                self.d_ple_conv.ptr() + (self.live_slot * self.ple_conv_bytes) as u64,
+                self.ple_conv_bytes,
+            )?;
+            for l in 0..self.n_qsa_total {
+                copy_fn(
+                    idx_tail_dst + (l * tail_layer_bytes) as u64,
+                    self.d_idx_raw.ptr() + (l * ring_layer_bytes) as u64 + tail_base * idx_hd_bytes as u64,
+                    tail_layer_bytes,
+                )?;
+            }
+            self.prefix_slots[slot_idx].tail_base_slot = tail_base as u32;
+        }
+        if copy_aux && !self.skip_r1_mtp() {
+            copy_fn(mtp_h_dst, self.scratch.d_mtp_h_in.ptr(), hc_bytes)?;
+        }
+        Ok(())
+    }
+
     fn save_prefix_ckpt_kind(
         &mut self,
         with_mtp: bool,
@@ -4208,80 +4294,7 @@ impl Qwen4Cuda {
                 }
             }
         }
-
-        let hc_bytes = self.full_cfg.hc_dim() as usize * 4;
-        let idx_hd_bytes = self.full_cfg.idx_head_dim as usize * 2;
-        let tail_base = ((len & !3) & (IDX_RAW_RING - 1)) as u64;
-        let ring_layer_bytes = IDX_RAW_RING * idx_hd_bytes;
-        let tail_layer_bytes = 4 * idx_hd_bytes;
-        let (gdn_off, gconv_off, pconv_off, mtp_h_off, idx_tail_off, anchor_host_bytes) =
-            self.q4_anchor_host_offsets();
-
-        if plan.copy_recurrent || plan.copy_aux {
-            let slot_idx = plan.anchor_slot;
-            if let Q4AnchorStorage::Host { buf } = &mut self.prefix_slots[slot_idx].storage {
-                if buf.is_none() {
-                    *buf = Some(HostMappedBuffer::alloc_zeroed(&self.ctx, anchor_host_bytes)?);
-                }
-            }
-            let (gdn_dst, gconv_dst, pconv_dst, mtp_h_dst, idx_tail_dst, is_vram) =
-                match &self.prefix_slots[slot_idx].storage {
-                    Q4AnchorStorage::Vram { d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail } => (
-                        d_gdn.ptr(),
-                        d_gconv.ptr(),
-                        d_pconv.ptr(),
-                        d_mtp_h.ptr(),
-                        d_idx_tail.ptr(),
-                        true,
-                    ),
-                    Q4AnchorStorage::Host { buf } => {
-                        let base = buf.as_ref().unwrap().ptr();
-                        (
-                            base + gdn_off as u64,
-                            base + gconv_off as u64,
-                            base + pconv_off as u64,
-                            base + mtp_h_off as u64,
-                            base + idx_tail_off as u64,
-                            false,
-                        )
-                    }
-                };
-            let copy_fn = |dst: u64, src: u64, bytes: usize| -> Result<()> {
-                if is_vram {
-                    copy_dtod_async(dst, src, bytes, &self.stream)
-                } else {
-                    copy_uva_async(dst, src, bytes, &self.stream)
-                }
-            };
-            if plan.copy_recurrent {
-                copy_fn(
-                    gdn_dst,
-                    self.d_gdn_state.ptr() + (self.live_slot * self.gdn_state_bytes) as u64,
-                    self.gdn_state_bytes,
-                )?;
-                copy_fn(
-                    gconv_dst,
-                    self.d_gdn_conv.ptr() + (self.live_slot * self.gdn_conv_bytes) as u64,
-                    self.gdn_conv_bytes,
-                )?;
-                copy_fn(
-                    pconv_dst,
-                    self.d_ple_conv.ptr() + (self.live_slot * self.ple_conv_bytes) as u64,
-                    self.ple_conv_bytes,
-                )?;
-                for l in 0..self.n_qsa_total {
-                    copy_fn(
-                        idx_tail_dst + (l * tail_layer_bytes) as u64,
-                        self.d_idx_raw.ptr() + (l * ring_layer_bytes) as u64 + tail_base * idx_hd_bytes as u64,
-                        tail_layer_bytes,
-                    )?;
-                }
-                self.prefix_slots[slot_idx].tail_base_slot = tail_base as u32;
-            }
-            if plan.copy_aux && !self.skip_r1_mtp() {
-                copy_fn(mtp_h_dst, self.scratch.d_mtp_h_in.ptr(), hc_bytes)?;
-            }
-        }
+        self.write_q4_anchor_snapshot(plan.anchor_slot, len, plan.copy_recurrent, plan.copy_aux)?;
 
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
@@ -4293,6 +4306,37 @@ impl Qwen4Cuda {
             eff_kind,
             session_key,
             is_prompt_end,
+            false,
+        );
+        Ok(())
+    }
+
+    /// Save the one-off shared `/v1/decisions` state prefix as an ephemeral (live-only,
+    /// non-persistent) anchor: no host KV bank is chosen, synced, or evicted, so a decision
+    /// prime can never displace a chat session's warm conversation bank.
+    fn save_prefix_ckpt_ephemeral(&mut self, with_mtp: bool) -> Result<()> {
+        let len = self.tok_hist.len();
+        if len < prefix_cache::MIN_ANCHOR_LEN || self.prefix_slots.is_empty() {
+            return Ok(());
+        }
+        let mtp_ok = with_mtp && self.has_mtp && self.mtp_kv_len == len;
+        let Some(plan) = self.prefix_index.plan_save_ephemeral(&self.tok_hist, mtp_ok) else {
+            return Ok(());
+        };
+        self.prefix_index.pre_invalidate_for_save(&plan);
+
+        self.ctx.bind()?;
+        self.write_q4_anchor_snapshot(plan.anchor_slot, len, plan.copy_recurrent, plan.copy_aux)?;
+
+        self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
+        self.prefix_index.commit_save(
+            &plan,
+            &self.tok_hist,
+            prefix_cache::AnchorKind::PromptEnd,
+            None,
+            true,
             false,
         );
         Ok(())
@@ -5786,6 +5830,7 @@ impl Qwen4Cuda {
 
         let mut off = 0usize;
         while off < prompt.len() {
+            cancel::check_single_rank(self.tp_ep.is_some() || self.pp.pp_stages > 1)?;
             let take = (prompt.len() - off).min(self.chunk);
             let mut ga = Q4QscPleArgs {
                 row_indices: d_rows_all.ptr() + (off * *local_heads * 4) as u64,
@@ -7091,6 +7136,7 @@ impl Qwen4Cuda {
         let mut off = 0usize;
         let mut last_tok = 0u32;
         while off < prompt.len() {
+            cancel::check_single_rank(self.tp_ep.is_some() || self.pp.pp_stages > 1)?;
             let rem = prompt.len() - off;
             let mut take = rem.min(self.chunk);
             if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
@@ -7603,6 +7649,7 @@ impl Qwen4Cuda {
         let mut off = 0usize;
         let mut last_tok = 0u32;
         while off < prompt.len() {
+            cancel::check_single_rank(self.tp_ep.is_some() || self.pp.pp_stages > 1)?;
             let rem = prompt.len() - off;
             let mut take = rem.min(self.chunk);
             if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
@@ -8061,6 +8108,7 @@ impl Qwen4Cuda {
         let mut off = 0usize;
         let mut last_pred = 0u32;
         while off < prompt.len() {
+            cancel::check_single_rank(self.tp_ep.is_some() || self.pp.pp_stages > 1)?;
             let rem = prompt.len() - off;
             let mut take = rem.min(self.chunk);
             if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
@@ -8156,13 +8204,15 @@ impl Qwen4Cuda {
         let suffix = &prefix[hit..];
         let keep_mtp = want_mtp && self.mtp_is_synced();
         if !suffix.is_empty() {
-            // The trailing `PromptEnd` save below is the point of priming; interior (periodic) anchors
-            // on a shared decision prefix would only evict chat anchors from the bounded pool.
+            // The trailing ephemeral `PromptEnd` save below is the point of priming; interior
+            // (periodic) anchors on a shared decision prefix would only evict chat anchors from
+            // the bounded pool.
             let prev = self.suppress_interior_anchors.swap(true, Ordering::Relaxed);
             let res = self.prefill(suffix, keep_mtp);
             self.suppress_interior_anchors.store(prev, Ordering::Relaxed);
             let _ = res?;
-            let _ = self.save_prefix_ckpt_kind(keep_mtp, prefix_cache::AnchorKind::PromptEnd, true);
+            // Ephemeral: a one-off decision state must never occupy a conversation KV bank.
+            let _ = self.save_prefix_ckpt_ephemeral(keep_mtp);
         }
         Ok(hit)
     }

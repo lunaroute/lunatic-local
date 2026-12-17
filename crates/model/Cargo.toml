@@ -10,6 +10,7 @@ vulkan = ["dep:vk", "dep:kernels", "dep:image"]
 metal = ["vulkan"]
 
 [dependencies]
+cancel = { path = "../cancel" }
 gguf = { path = "../gguf" }
 prefix-cache = { path = "../prefix-cache" }
 quant = { path = "../quant" }

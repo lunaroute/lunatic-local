@@ -1730,6 +1730,7 @@ impl Qwen35Gpu {
         let mut off = 0usize;
         let mut total_secs = 0.0;
         while off < tokens.len() {
+            cancel::check()?;
             let chunk_n = (tokens.len() - off).min(chunk_cap);
             let slice = &tokens[off..off + chunk_n];
             let mut embs = vec![0.0f32; chunk_n * e];
@@ -2211,6 +2212,7 @@ impl Qwen35Gpu {
 
         let mut pos = 0usize;
         while pos < total {
+            cancel::check()?;
             let chunk_n = (total - pos).min(chunk_cap);
             let mut frame = vec![0u32; 8 + chunk_n * 3];
             frame[0] = pos as u32;

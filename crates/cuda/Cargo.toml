@@ -11,6 +11,7 @@ cuda = ["dep:cudarc"]
 
 [dependencies]
 anyhow.workspace = true
+cancel = { path = "../cancel" }
 bytemuck.workspace = true
 half.workspace = true
 libc.workspace = true

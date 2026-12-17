@@ -1539,6 +1539,7 @@ impl FlintCuda {
         let mut off = 0usize;
         let mut last_pred = 0u32;
         while off < prompt.len() {
+            cancel::check_single_rank(self.tp_ep.is_some())?;
             let take = (prompt.len() - off).min(self.chunk);
             let slice = &prompt[off..off + take];
             let is_last = off + take == prompt.len();

@@ -405,6 +405,7 @@ impl Qwen35MetalEngine {
 
         let mut cur = start_pos;
         while cur < ids.len() {
+            cancel::check()?;
             let mut chunk_end = (cur + PF_CHUNK).min(ids.len());
             if let Some(&(tp, _)) = targets.get(next_target_idx) {
                 if cur < tp && chunk_end > tp {

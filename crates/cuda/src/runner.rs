@@ -2457,6 +2457,7 @@ impl InklingCuda {
         }
         let mut cursor = 0usize;
         while cursor < ids.len() {
+            cancel::check_single_rank(self.tp_ep.is_some())?;
             let step = (ids.len() - cursor).min(max_r);
             let is_last = cursor + step == ids.len();
             let i32_toks: Vec<i32> = ids[cursor..cursor + step].iter().map(|&t| t as i32).collect();
@@ -2582,7 +2583,12 @@ impl InklingCuda {
             return Ok(0);
         }
         self.reset()?;
-        let _ = self.prefill(prefix, self.mtp.is_some())?;
+        // `save_anchors = false` suppresses the interior periodic targets and the persistent
+        // prompt-end bank sync of this prefill: a one-off `/v1/decisions` state must not occupy a
+        // conversation bank. The shared state is snapshotted once, ephemerally, below.
+        let _ = self.prefill_ex(prefix, self.mtp.is_some(), false)?;
+        let aux_ok = self.mtp.is_some() && self.slot.mtp_len == self.slot.pos;
+        self.save_inkling_anchor_ephemeral(prefix, aux_ok)?;
         Ok(self.last_prefix_hit())
     }
 
@@ -2740,6 +2746,49 @@ impl InklingCuda {
             eff_kind,
             session_key,
             is_prompt_end,
+            false,
+        );
+        Ok(())
+    }
+
+    /// Save a one-off anchor (the shared `/v1/decisions` state prefix) as ephemeral: the snapshot
+    /// lives only in `anchor_slots[si]` and no host KV bank is chosen, copied, or evicted, so
+    /// priming a decision state can never displace a chat session's warm conversation bank.
+    fn save_inkling_anchor_ephemeral(&mut self, tokens: &[u32], aux_ok: bool) -> Result<()> {
+        if !self.prefix_cache.enabled || tokens.len() < prefix_cache::MIN_ANCHOR_LEN {
+            return Ok(());
+        }
+        let Some(plan) = self.prefix_cache.index.plan_save_ephemeral(tokens, aux_ok) else {
+            return Ok(());
+        };
+        self.prefix_cache.index.pre_invalidate_for_save(&plan);
+
+        if plan.copy_recurrent || plan.copy_aux {
+            let si = plan.anchor_slot;
+            if self.prefix_cache.anchor_slots[si].is_none() {
+                self.prefix_cache.anchor_slots[si] = Some(
+                    crate::runtime::HostMappedBuffer::alloc_zeroed(
+                        &self.ctx,
+                        self.slot.local_state_bytes,
+                    )?,
+                );
+            }
+            if let Some(hm) = &self.prefix_cache.anchor_slots[si] {
+                crate::runtime::copy_uva_async(
+                    hm.ptr(),
+                    self.slot.arena.ptr(),
+                    self.slot.local_state_bytes,
+                    &self.stream,
+                )?;
+            }
+        }
+        self.stream.synchronize()?;
+        self.prefix_cache.index.commit_save(
+            &plan,
+            tokens,
+            prefix_cache::AnchorKind::PromptEnd,
+            None,
+            true,
             false,
         );
         Ok(())
@@ -2969,6 +3018,7 @@ impl InklingCuda {
         let mut next_anchor_idx = 0usize;
 
         while cursor < ids.len() {
+            cancel::check_single_rank(self.tp_ep.is_some())?;
             let mut step = (ids.len() - cursor).min(self.chunk);
             if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
                 let d = tp.saturating_sub(cursor);

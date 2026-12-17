@@ -1971,6 +1971,7 @@ impl Qwen35Cuda {
         let use_mtp = with_mtp && self.has_mtp;
         let mut off = 0usize;
         while off < ids.len() {
+            cancel::check_single_rank(self.tp_ep.is_some())?;
             let m = (ids.len() - off).min(self.chunk);
             let is_last = off + m == ids.len();
             let pos0 = self.tok_hist.len();

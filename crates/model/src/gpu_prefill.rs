@@ -610,6 +610,7 @@ impl GpuPrefill {
         let mut offset = 0usize;
 
         while offset < tokens.len() {
+            cancel::check()?;
             let chunk_len = (tokens.len() - offset).min(self.max_batch);
             let is_last_chunk = offset + chunk_len == tokens.len();
             let n_tok = chunk_len as u32;
