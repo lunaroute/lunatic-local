@@ -1058,13 +1058,11 @@ pub fn prepare_prompt(
         });
     }
 
+    let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
     let prompt = match dialect {
         ModelDialect::Inkling => unreachable!(),
-        ModelDialect::Flint => crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages),
-        ModelDialect::Qwen => {
-            let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
-            crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort)
-        }
+        ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
+        ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
     };
     let (ids, mm) = if images.is_empty() {
         let ids = tok

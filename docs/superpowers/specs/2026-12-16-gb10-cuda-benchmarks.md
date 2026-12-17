@@ -95,4 +95,24 @@ Each benchmark below ran 4 interleaved trials (`A1 -> B1 -> B2 -> A2`, where `A 
 | Insertions / Deletions vs `origin/main` | `+4,299 / -1,636` | `+6,839 / -2,042` | **-2,540 fewer added lines (-37%)** |
 | Release binary size (`aarch64` `lunatic-local`) | **`30 MiB`** (`4` shared libs: `libc`, `libm`, `libgcc_s`, `ld-linux`) | `31 MiB` (pulls `image`, `png`, `zune-jpeg`, `image-webp`, `moxcms`, `flate2`) | Leaner zero-media dependency tree |
 | Excluded out-of-scope churn | `0` edits to `crates/vk/*`, `crates/model/src/sample.rs`, `examples/cuda_replay.rs`, or CUDA vision/MP4 `ffmpeg` subprocesses | Touched `crates/vk/*` (`7` files), dead `presence_penalty` across `sample.rs`, `examples/cuda_replay.rs`, and `vision.rs` / `media.rs` / `vision_ops.cu` | Zero cross-backend blast radius |
-| Gap porting assessment | Every single kernel & end-to-end throughput metric is within `±0.8%` (`< 1.5%` noise floor) with **100% bit-exact SHA-256 token digests**, while fixing 3 concrete defects in PR 46 (`pp_qwen4_parity` hang on 2-queue GB10, Anthropic `/v1/messages` unsplit `<think>`, and `400` instead of `413` on `> 32 MiB` bodies). No additional port from PR 46 was needed. | — | Strictly cleaner + more correct |
+| Gap porting assessment | Every single baseline kernel & end-to-end throughput metric matched within `±0.8%` with **100% bit-exact SHA-256 token digests**, and Section 5's physical-edge pass then pushed `feat/gb10-cuda` **`1.40×–2.32×` ahead of `origin/pr-46`** across `T > 0` Inkling-2, Qwen4 `"prediction"` `BurstEdit` / GPU-resident PLE, Qwen3.6 `ShadowBurstDrafter` / `BurstEdit`, and Flint `ShadowBurstDrafter` / `BurstEdit` + `reasoning_effort: "none"` while fixing 3 concrete defects in PR 46. | — | **`1.40×–2.32×` faster + cleaner** |
+
+---
+
+## 5. Physical-Edge Pass (`2026-12-17-gb10-edge-opt`) — Measured Gains on Identical `GB10` (`mach=155073`)
+
+Verified on Vast.ai contract `66359353` (same physical machine `155073`, destroyed immediately after log retrieval — `0` active `GB10` instances verified; **`230/230` release tests PASS**, `0` `ptxas` spills on `q4_ple_ngram_gather_dev` / `q4_ple_advance_prev`, `0` `compute-sanitizer` errors):
+
+| Optimization / Workload (`ctx=32768`) | Baseline / `origin/pr-46` | Physical-Edge `feat/gb10-cuda` | Speedup | Exactness / Parity |
+|---|---:|---:|---:|---|
+| **Containerized Cgroup v2 UMA Headroom** (`memory.max=116.8 GiB`, `77.7 GiB` OS file cache) | `22.4 GiB` (`cuMemGetInfo` `MemFree`) | **`116.6 GiB`** (`memory.max - non_reclaimable`) | **`5.2×` headroom** | Fail-closed if `memory.current` missing; caps small containers strictly |
+| **Qwen4 NVFP4 + DFlash2** OpenAI `"prediction"` `BurstEdit` HTTP e2e (`512` tok) | `150.7 tok/s` | **`306.0 tok/s`** | **`2.03×`** | **100% SHA-256 match** (`f618b4a90e45070f`) |
+| **Qwen4 NVFP4 + DFlash2** GPU-Resident 128-Shard `20.5B` PLE (`LUNATIC_DEVICE_PLE=1`) | `93.8` cold / `173.2` warm (`code`), `3,075.2` `pp4096` | **`177.3` (`code`), `212.2` (`struct`), `223.2` (`T=0.6` `struct`), `3,115.1` `pp4096`** | **`1.89×` cold / `+2.4%` warm** | **`3/3` exact greedy & `3/3` exact sampled** (`0` cold page faults) |
+| **Inkling-2-Mini + DSpark** `T=0.6` Sampled CLI (`256` tok) | `44.5 tok/s` *(PR 46 `M=1` fallback)* | **`83.65 tok/s`** (`3.48 tok/rnd`) | **`1.88×`** | **`5/5 exact` vs seeded `M=1`** (`--verify-sampled`) |
+| **Inkling-2-Mini + Inco DFlash2** `T=0.6` Sampled CLI (`256` tok) | `44.5 tok/s` *(PR 46 `M=1` fallback)* | **`103.19 tok/s`** (`4.70 tok/rnd`, `64.1%` acc) | **`2.32×`** | **`5/5 exact` vs seeded `M=1`** (`--verify-sampled`) |
+| **Inkling-2-Mini + Inco DFlash2** Live HTTP `T=0.6, seed=42` (`128` tok) | `44.5 tok/s` e2e | **`102.7 tok/s` e2e** | **`2.31×`** | Deterministic position-seeded GPU target draws |
+| **Inkling-2-Mini + Inco DFlash2** Rare-Identifier Dynamic Shortlist HTTP (`160` tok) | Static 61,440 shortlist only | **`152.7 tok/s` e2e** | Dynamic `4,096` shortlist active | `note_tokens_async` wired on prefill + decode |
+| **Qwen3.6-35B-A3B `UD-IQ4_XS`** JSON Shadow-View Tool Call HTTP (`384` tok, zero draft model) | `74.9 tok/s` e2e | **`163.7 tok/s` e2e** (`77.3 t/s` prose = `0%` drag) | **`2.19×`** | **100% SHA-256 match** (`47d39e165cb1f05a` vs `M=1`) |
+| **Qwen3.6-35B-A3B `UD-IQ4_XS`** OpenAI `"prediction"` `BurstEdit` HTTP (`384` tok) | `74.9 tok/s` e2e | **`169.0 tok/s` e2e** | **`2.26×`** | **100% SHA-256 match** (`debb99bfea8d5bb1` vs `M=1`) |
+| **Flint v1.1 `NVFP4`** JSON Shadow-View Tool Call HTTP (`384` tok, `reasoning_effort: "none"`) | `105.2 tok/s` *(PR 46 also lacked `<think></think>` on `none`)* | **`148.0 tok/s` e2e** (`114.8 t/s` prose = `0%` drag) | **`1.41×`** | **100% SHA-256 match** (`074f63a839f128ba` vs `M=1`) |
+| **Flint v1.1 `NVFP4`** OpenAI `"prediction"` `BurstEdit` HTTP (`384` tok, `reasoning_effort: "none"`) | `105.1 tok/s` e2e | **`147.3 tok/s` e2e** | **`1.40×`** | **100% SHA-256 match** (`5fdcaa935cd7e8e4` vs `M=1`) |

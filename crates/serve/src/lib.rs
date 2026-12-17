@@ -1327,7 +1327,7 @@ impl Engine {
         } else if self.is_qwen4() {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
         } else if self.is_flint() {
-            Self::render_chat_flint(system, messages)
+            Self::render_chat_flint_effort(system, messages, reasoning_effort)
         } else {
             Self::render_chat_effort(system, messages, reasoning_effort)
         }
@@ -1563,6 +1563,14 @@ impl Engine {
     }
 
     pub fn render_chat_flint(system: Option<&str>, messages: &[(String, String)]) -> String {
+        Self::render_chat_flint_effort(system, messages, None)
+    }
+
+    pub fn render_chat_flint_effort(
+        system: Option<&str>,
+        messages: &[(String, String)],
+        reasoning_effort: Option<&str>,
+    ) -> String {
         let mut s = String::new();
         if let Some(sys) = system {
             s.push_str("<|system|>");
@@ -1578,6 +1586,12 @@ impl Engine {
             }
         }
         s.push_str("<|assistant|>");
+        if matches!(
+            reasoning_effort.map(str::trim),
+            Some("none") | Some("off") | Some("0") | Some("0.0")
+        ) {
+            s.push_str("<think></think>");
+        }
         s
     }
 

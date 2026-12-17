@@ -1520,14 +1520,14 @@ const _: () = assert!(std::mem::size_of::<Q4PleArgs>() == 120);
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Q4PleDevGatherArgs {
-    pub shard_ptrs: [DPtr; 16],
     pub multipliers: [u64; 8],
+    pub shard_ptrs: DPtr,            // const u64* [n_shards]
+    pub prefix_rows: DPtr,           // const u32* [n_shards]
     pub tok_ids: DPtr,
     pub d_prev: DPtr,
     pub fp8_lut: DPtr,
     pub out_bf16: DPtr,
     pub d_accepted: DPtr,
-    pub prefix_rows: [u32; 16],
     pub head_offsets: [u32; 32],
     pub head_vocab_sizes: [u32; 32],
     pub m: i32,
@@ -1544,7 +1544,8 @@ impl Default for Q4PleDevGatherArgs {
         unsafe { std::mem::zeroed() }
     }
 }
-const _: () = assert!(std::mem::size_of::<Q4PleDevGatherArgs>() == 584);
+const _: () = assert!(std::mem::size_of::<Q4PleDevGatherArgs>() == 408);
+impl_kargs!(Q4PleDevGatherArgs);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

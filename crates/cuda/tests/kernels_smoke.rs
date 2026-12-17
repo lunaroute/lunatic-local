@@ -135,18 +135,19 @@ fn sm121a_capabilities_and_cgroup_budget_guards() {
 fn qwen4_device_ple_headroom_policy_requires_16gib_reserve() {
     use cuda::host::should_upload_device_ple;
     let ple_20g = 21usize << 30;
-    // 32 GiB RTX 5090 (~13 GiB free after trunk): stays on mmap PLE.
-    assert!(!should_upload_device_ple(13usize << 30, ple_20g, 1, 1, false));
-    // 128 GiB GB10 (~95 GiB reclaimable UMA free after trunk): uploads PLE to device!
-    assert!(should_upload_device_ple(95usize << 30, ple_20g, 1, 1, false));
+    // Default (opt-in unset) stays on instant zero-copy mmap startup.
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 1, 1, false));
+    // 32 GiB RTX 5090 (~13 GiB free after trunk): stays on mmap PLE even when requested.
+    assert!(!should_upload_device_ple(13usize << 30, ple_20g, 1, 1, true));
+    // 128 GiB GB10 (~95 GiB reclaimable UMA free after trunk) with LUNATIC_DEVICE_PLE=1: uploads PLE!
+    assert!(should_upload_device_ple(95usize << 30, ple_20g, 1, 1, true));
     // Exact boundary: ple_bytes + 16 GiB passes, 1 byte less rejects.
-    assert!(should_upload_device_ple(ple_20g + (16usize << 30), ple_20g, 1, 1, false));
-    assert!(!should_upload_device_ple(ple_20g + (16usize << 30) - 1, ple_20g, 1, 1, false));
-    // Multi-slot, TP>1, empty table, or opt-out flag stays on mmap PLE.
-    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 4, 1, false));
-    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 1, 2, false));
-    assert!(!should_upload_device_ple(95usize << 30, 0, 1, 1, false));
-    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 1, 1, true));
+    assert!(should_upload_device_ple(ple_20g + (16usize << 30), ple_20g, 1, 1, true));
+    assert!(!should_upload_device_ple(ple_20g + (16usize << 30) - 1, ple_20g, 1, 1, true));
+    // Multi-slot, TP>1, or empty table stays on mmap PLE.
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 4, 1, true));
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 1, 2, true));
+    assert!(!should_upload_device_ple(95usize << 30, 0, 1, 1, true));
 }
 
 #[test]

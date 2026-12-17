@@ -183,9 +183,9 @@ pub fn should_upload_device_ple(
     ple_bytes: usize,
     n_slots: usize,
     tp_size: usize,
-    disabled_by_env: bool,
+    enabled_by_env: bool,
 ) -> bool {
-    !disabled_by_env
+    enabled_by_env
         && n_slots == 1
         && tp_size == 1
         && ple_bytes > 0
@@ -200,15 +200,6 @@ pub fn max_burst_draft_tokens(emitted: usize, max_new: usize, pos: usize, ctx_ca
     let tok_room = max_new.saturating_sub(emitted).saturating_sub(1);
     let ctx_room = ctx_cap.saturating_sub(pos.saturating_add(1));
     tok_room.min(ctx_room).min(3)
-}
-
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn unbounded_host_memory() -> Option<usize> {
-    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    if !parse_unbounded_cgroup_v2(&groups, Path::new("/sys/fs/cgroup")) {
-        return None;
-    }
-    available_host_memory()
 }
 
 pub fn markov_row_norm(row: &[u8]) -> f32 {

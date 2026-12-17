@@ -673,7 +673,7 @@ impl Qwen4Cuda {
                 ple.total_bytes(),
                 n_slots,
                 tp_w,
-                env_flag("LUNATIC_NO_DEVICE_PLE"),
+                env_flag("LUNATIC_DEVICE_PLE") && !env_flag("LUNATIC_NO_DEVICE_PLE"),
             );
             if upload_ok {
                 if let Ok(Some(dev_ple)) = ple.try_upload_device(&ctx) {
@@ -926,14 +926,14 @@ impl Qwen4Cuda {
     fn make_dev_ple_args(&self, slot: usize, tok_ids_ptr: u64, m: usize, d_accepted: u64) -> Option<Q4PleDevGatherArgs> {
         let dp = self.weights.device_ple.as_ref()?;
         Some(Q4PleDevGatherArgs {
-            shard_ptrs: dp.shard_ptrs,
             multipliers: dp.multipliers,
+            shard_ptrs: dp.d_shard_ptrs.ptr(),
+            prefix_rows: dp.d_prefix_rows.ptr(),
             tok_ids: tok_ids_ptr,
             d_prev: self.slots[slot].d_ple_prev.ptr(),
             fp8_lut: dp.fp8_lut.as_ref().map_or(0, DeviceBuffer::ptr),
             out_bf16: self.scratch.ple_emb_dev.ptr(),
             d_accepted,
-            prefix_rows: dp.prefix_rows,
             head_offsets: dp.head_offsets,
             head_vocab_sizes: dp.head_vocab_sizes,
             m: m as i32,

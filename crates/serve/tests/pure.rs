@@ -22,6 +22,15 @@ fn chat_render_shape() {
     let s2 = Engine::render_chat(None, &[("user".into(), "hi".into())]);
     assert!(s2.starts_with("<|im_start|>user\n"));
     assert!(s2.ends_with("<|im_start|>assistant\n"));
+
+    assert_eq!(
+        Engine::render_chat_flint_effort(None, &[("user".into(), "hi".into())], None),
+        "<|user|>hi<|assistant|>"
+    );
+    assert_eq!(
+        Engine::render_chat_flint_effort(None, &[("user".into(), "hi".into())], Some("none")),
+        "<|user|>hi<|assistant|><think></think>"
+    );
 }
 
 #[test]

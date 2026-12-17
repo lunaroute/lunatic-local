@@ -119,9 +119,9 @@ pub struct Qwen4PleTable {
 
 pub struct Qwen4DevicePle {
     pub shards: Vec<DeviceBuffer>,
+    pub d_shard_ptrs: DeviceBuffer,
+    pub d_prefix_rows: DeviceBuffer,
     pub fp8_lut: Option<DeviceBuffer>,
-    pub shard_ptrs: [u64; 16],
-    pub prefix_rows: [u32; 16],
     pub multipliers: [u64; 8],
     pub head_offsets: [u32; 32],
     pub head_vocab_sizes: [u32; 32],
@@ -280,13 +280,13 @@ impl Qwen4PleTable {
     }
 
     pub fn try_upload_device(&self, ctx: &Context) -> Result<Option<Qwen4DevicePle>> {
-        if self.shards.len() > 16 || self.n_heads > 32 || self.ngram_size > 8 {
+        if self.shards.is_empty() || self.shards.len() > 256 || self.n_heads > 32 || self.ngram_size > 8 {
             return Ok(None);
         }
         let elem_b = if self.is_fp8 { 1usize } else { 2usize };
         let mut dev_shards = Vec::with_capacity(self.shards.len());
-        let mut shard_ptrs = [0u64; 16];
-        let mut prefix_rows = [0u32; 16];
+        let mut shard_ptrs = Vec::with_capacity(self.shards.len());
+        let mut prefix_rows = Vec::with_capacity(self.shards.len());
         for (si, &(ptr, nrows)) in self.shards.iter().enumerate() {
             let bytes_len = nrows.saturating_mul(self.head_dim).saturating_mul(elem_b);
             let buf = DeviceBuffer::alloc(ctx, bytes_len)?;
@@ -294,14 +294,27 @@ impl Qwen4PleTable {
             let mut off = 0usize;
             while off < bytes_len {
                 let take = (bytes_len - off).min(chunk_b);
-                let src = unsafe { std::slice::from_raw_parts(ptr.add(off), take) };
+                let src_ptr = unsafe { ptr.add(off) };
+                let src = unsafe { std::slice::from_raw_parts(src_ptr, take) };
                 buf.write(off, src)?;
+                let page = 4096usize;
+                let p_beg = (src_ptr as usize).next_multiple_of(page);
+                let p_end = (src_ptr as usize + take) & !(page - 1);
+                if p_end > p_beg {
+                    unsafe {
+                        libc::madvise(p_beg as *mut libc::c_void, p_end - p_beg, libc::MADV_DONTNEED);
+                    }
+                }
                 off += take;
             }
-            shard_ptrs[si] = buf.ptr();
-            prefix_rows[si] = self.prefix_rows[si] as u32;
+            shard_ptrs.push(buf.ptr());
+            prefix_rows.push(self.prefix_rows[si] as u32);
             dev_shards.push(buf);
         }
+        let d_shard_ptrs = DeviceBuffer::alloc(ctx, shard_ptrs.len() * 8)?;
+        d_shard_ptrs.write(0, bytemuck::cast_slice(&shard_ptrs))?;
+        let d_prefix_rows = DeviceBuffer::alloc(ctx, prefix_rows.len() * 4)?;
+        d_prefix_rows.write(0, bytemuck::cast_slice(&prefix_rows))?;
         let fp8_lut = if self.is_fp8 {
             let lut_buf = DeviceBuffer::alloc(ctx, 512)?;
             lut_buf.write(0, bytemuck::cast_slice(&self.fp8_lut))?;
@@ -318,9 +331,9 @@ impl Qwen4PleTable {
         head_vocab_sizes[..self.n_heads].copy_from_slice(&self.head_vocab_sizes[..self.n_heads]);
         Ok(Some(Qwen4DevicePle {
             shards: dev_shards,
+            d_shard_ptrs,
+            d_prefix_rows,
             fp8_lut,
-            shard_ptrs,
-            prefix_rows,
             multipliers,
             head_offsets,
             head_vocab_sizes,

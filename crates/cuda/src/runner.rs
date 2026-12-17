@@ -1734,10 +1734,10 @@ impl InklingCuda {
             for &w in warm_widths {
                 let idx = w - 1;
                 self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&real_hdr), &self.stream)?;
-                self.pipelined_spec_round_body(w, bs)?;
+                self.pipelined_spec_round_body(w, bs, false)?;
                 self.slot.round_w_warmed[idx] = true;
                 self.slot.graph_round_w[idx] =
-                    try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs))?;
+                    try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs, false))?;
                 self.stream.synchronize()?;
                 if let Some(exec) = self.slot.graph_round_w[idx].as_ref() {
                     let t0 = std::time::Instant::now();
@@ -3386,9 +3386,14 @@ impl InklingCuda {
         let sampling = sample.filter(|(sc, _)| sc.temp > 0.0);
         let greedy = sampling.is_none();
         let gpu_sample = sampling.is_some() && self.tp_ep.is_none();
+        let bs = self.cfg.mtp.as_ref().map_or(8, |m| m.block_size);
         let use_spec = self.mtp.is_some()
             && self.slot.mtp_len == self.slot.pos
-            && (greedy || (gpu_sample && self.opts.adaptive_spec));
+            && (greedy
+                || (gpu_sample
+                    && self.opts.adaptive_spec
+                    && max_new > 1
+                    && self.slot.pos + ids.len() + 2 * bs <= self.slot.ctx_cap));
         let mut rng = sample.map_or(1u64, |(_, seed)| seed.max(1));
 
         let t_pre = std::time::Instant::now();
@@ -3411,7 +3416,6 @@ impl InklingCuda {
             return Ok((out, stats));
         }
 
-        let bs = self.cfg.mtp.as_ref().map_or(8, |m| m.block_size);
         let gamma = bs.saturating_sub(1);
         let adaptive_spec = self.opts.adaptive_spec && bs == 8;
 

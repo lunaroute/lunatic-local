@@ -147,17 +147,18 @@ fn dspark_and_m1_sampled_gpu_are_bit_identical_across_rejections() -> Result<()>
     }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
-    let dev = cuda::runtime::Device::get(0)?;
     let prompt: Vec<u32> = vec![3, 14, 15, 92, 65, 35, 89, 79, 32, 38];
     let scfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.02 };
 
-    let mut spec = InklingCuda::open_on_device(dir.path(), dev, 256, 32, cuda::CudaOpts::fast(true))?;
-    let mut plain = InklingCuda::open_on_device(dir.path(), dev, 256, 32, cuda::CudaOpts::fast(false))?;
+    let mut spec = InklingCuda::open_with_cuda_opts(dir.path(), 256, 32, cuda::CudaOpts::fast(true))?;
+    let mut plain = InklingCuda::open_with_cuda_opts(dir.path(), 256, 32, cuda::CudaOpts::fast(false))?;
 
-    let (spec_toks, spec_stats) = spec.generate_stream(&prompt, 40, Some((&scfg, 42)), &mut |_| true)?;
     let (plain_toks, _) = plain.generate_stream(&prompt, 40, Some((&scfg, 42)), &mut |_| true)?;
+    spec.perturb_mtp_for_test(&plain_toks[1..18])?;
+    let (spec_toks, spec_stats) = spec.generate_stream(&prompt, 40, Some((&scfg, 42)), &mut |_| true)?;
     assert_eq!(spec_toks.len(), 40);
     assert!(spec_stats.drafted > 0, "expected speculative drafting at temp=0.6 under CudaOpts::fast");
+    assert!(spec_stats.accepted > 0, "expected accepted speculative tokens at temp=0.6");
     assert_eq!(spec_toks, plain_toks, "seeded T>0 speculative decode must match M=1 bit-exactly");
 
     // Different seed must alter output while remaining deterministic on replay.

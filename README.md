@@ -123,11 +123,13 @@ cargo build --release --no-default-features --features cuda --bins
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
 
 # NVIDIA DGX Spark (GB10, ARM64 sm_121a, 128 GB unified LPDDR5x):
-# - Native HF Qwen4-35B-A3B-NVFP4 + Dflash2: 211–222 tok/s JSON, 151–175 tok/s code, 3,097 tok/s pp4096, multi-turn PromptCache
-# - Inkling-2-Mini + Inco Inkling-2-Mini-DFlash2: 101.5 tok/s (2.11x plain, 5/5 exact), 3,438 tok/s pp2048, 32K NIAH PASS, lazy DFlash2 ring prefix snapshots
+# - Native HF Qwen4-35B-A3B-NVFP4 + Dflash2: 211–223 tok/s JSON, 153–177 tok/s code, 306.0 tok/s OpenAI "prediction" BurstEdit, 3,115 tok/s pp4096 (opt-in LUNATIC_DEVICE_PLE=1 pins 20.5B PLE on GPU)
+# - Inkling-2-Mini + Inco Inkling-2-Mini-DFlash2: 101.5 tok/s greedy / 103.2 tok/s @ T=0.6 (2.32x faster than M=1 T>0, 5/5 exact), 152.7 tok/s dynamic-shortlist HTTP, 3,438 tok/s pp2048, 32K NIAH PASS
+# - Qwen3.6-35B-A3B (UD-IQ4_XS) & Flint v1.1 (NVFP4): draft-free CUDA ShadowBurstDrafter + "prediction" BurstEdit -> 163.7–169.0 tok/s (2.26x) on Qwen3.6 and 147.3–148.0 tok/s (1.41x) on Flint
 ./target/release/lunatic-local serve /path/to/Qwen4-35B-A3B-NVFP4 --draft /path/to/Qwen4-35B-A3B-Dflash2 --port 8080 --ctx 32768
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --port 8080 --ctx 32768
 ./target/release/perf_inkling --model /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --verify-parity
+./target/release/perf_inkling --model /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --verify-sampled
 
 # NVIDIA RTX 5090 single-user near-lossless overdrive (700–1,001 tok/s on code/structured generation)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768 --spec-margin 0.7

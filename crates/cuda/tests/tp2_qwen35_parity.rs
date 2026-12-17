@@ -458,14 +458,32 @@ fn qwen35_burst_verify_without_mtp_matches_m1_bit_exact() -> Result<()> {
     assert_eq!(burst_out, plain_ref, "Qwen35 BurstEdit verification diverged from plain M=1");
     assert!(burst_stats.drafted > 0, "expected Qwen35 ShadowBurstDrafter to draft without MTP");
 
-    // Turn-2 PrefixSlot restore after mixed verify_batch + M=1 steps must match cold run!
+    // 1. Multi-turn PrefixSlot restore after mixed verify_batch (live_slot != 0) + M=1 steps
+    //    must match plain M=1 multi-turn chat_stream bit-for-bit!
     let mut turn2 = prompt.clone();
     turn2.extend_from_slice(&burst_out);
     turn2.extend_from_slice(&[9, 15, 21, 27]);
-    let (t2_burst, t2_st) = eng.chat_stream_with_prediction(&turn2, 8, None, Some(&pred_buf), &[], &mut |_| true)?;
+    let (t2_burst, t2_st) = eng.chat_stream_with_prediction(&turn2, 10, None, Some(&pred_buf), &[], &mut |_| true)?;
     assert!(t2_st.cached_tokens >= prompt.len(), "expected Turn-2 prefix hit after BurstEdit");
+
+    let mut eng_plain = CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 1, Some("0"))?;
+    let (p1_chat, _) = eng_plain.chat_stream(&prompt, 18, None, &mut |_| true)?;
+    assert_eq!(p1_chat, burst_out);
+    let (t2_plain_chat, t2_plain_st) = eng_plain.chat_stream(&turn2, 10, None, &mut |_| true)?;
+    assert_eq!(t2_st.cached_tokens, t2_plain_st.cached_tokens);
+    assert_eq!(t2_burst, t2_plain_chat, "Qwen35 Turn-2 after BurstEdit diverged from plain M=1 chat_stream");
+
+    // 2. Multi-chunk interior checkpoint (`2 * chunk + 3`) + BurstEdit Turn 1 -> Turn 2 matches cold generate_stream!
+    let chunk = eng.chunk();
+    let history: Vec<u32> = prompt.iter().copied().cycle().take(2 * chunk + 3).collect();
     eng.reset()?;
-    let (t2_cold, _) = eng.generate_stream(&turn2, 8, None, &mut |_| true)?;
-    assert_eq!(t2_burst, t2_cold, "Qwen35 Turn-2 after BurstEdit diverged from cold M=1");
+    eng.chat_stream_with_prediction(&history, 12, None, Some(&pred_buf), &[], &mut |_| true)?;
+    let mut extended = history.clone();
+    extended.extend_from_slice(&[9, 15, 21, 27]);
+    let (t2_ext_burst, ext_st) = eng.chat_stream_with_prediction(&extended, 10, None, Some(&pred_buf), &[], &mut |_| true)?;
+    assert_eq!(ext_st.cached_tokens, 2 * chunk);
+    eng.reset()?;
+    let (t2_ext_cold, _) = eng.generate_stream(&extended, 10, None, &mut |_| true)?;
+    assert_eq!(t2_ext_burst, t2_ext_cold, "Qwen35 multi-chunk Turn-2 BurstEdit diverged from cold generate_stream");
     Ok(())
 }
