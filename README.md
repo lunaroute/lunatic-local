@@ -10,6 +10,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 | Platform | Backend | Status |
 |---|---|---|
 | **NVIDIA Blackwell** (RTX 5090, `sm_120a`, 32 GB GDDR7) | CUDA (native FP4/FP8 MMA + CUDA Graphs) | **Supported** (tuned & benchmarked) |
+| **NVIDIA DGX Spark** (`GB10`, ARM64 `sm_121a`, 48 SMs, 128 GB unified LPDDR5x) | CUDA (`sm_121a` FP4/FP8 MMA + `4×2` tiled FP8 `hc_down` + decode QSA indexer + paired DFlash2 ring attention + cgroup-safe UMA budget) | **Supported** (tuned & benchmarked — [`docs/superpowers/specs/2026-12-16-gb10-cuda-benchmarks.md`](docs/superpowers/specs/2026-12-16-gb10-cuda-benchmarks.md)) |
 | **NVIDIA Blackwell Mainstream** (1× or 2× RTX 5060 Ti 16GB PCIe `TP=1\|2`, `sm_120a`, 16/32 GB GDDR7, 36 SMs) | CUDA (Blackwell PDL + 1–8 bit `.qsc` 2-row/IMMA32 + HF `Qwen4-35B-A3B-NVFP4` + `DFlash2` PCIe `TP=2` + `< 20 GiB` auto `Q8_0`/`FP8` KV & OOM-guarded PLE) | **Supported** (tuned & benchmarked) |
 | **NVIDIA Ampere Workstation** (1× or 2× RTX A6000 PCIe / NVLink 3.0 `TP=1\|2`, `sm_86`, 48/96 GB GDDR6) | CUDA (`154.8 TFLOPS` `W8A16` + bit-exact `NVFP4→BF16` HMMA MoE + `IQ4_XS` header-cached 2-stage `IMMA.16832` + NVLink 3.0 / `PeerDmaFp8` + PCIe DMA overlap + auto 48 GB VRAM PLE/embed) | **Supported** (tuned & benchmarked) |
 | **NVIDIA Ampere Consumer** (1× or 2× RTX 3090 PCIe `TP=1\|2`, `sm_86`, 24/48 GB GDDR6X) | CUDA (native `IMMA.16816` `2*E2M1` + zero-NCCL PCIe `TP=2` CUDA Graphs) | **Supported** (tuned & benchmarked) |
@@ -110,7 +111,8 @@ CARGO_PROFILE_RELEASE_LTO=thin cargo build --release --bin perf_graph
 ./target/release/perf_graph --model models/Qwen3.5-4B-IQ4_XS.gguf --pp 512
 ./target/release/perf_graph --model models/Qwen3.5-4B-IQ4_XS.gguf --dflash models/qwen35-4b-dflash-Q4_K_M.gguf --n-gen 256
 
-# Native NVIDIA Blackwell + Ampere dual-arch CUDA build (embeds both sm_120a & sm_86 cubins, zero cuBLAS/NCCL, no glslc/Vulkan required)
+# Native NVIDIA CUDA build (defaults to sm_120a + sm_86 on x86_64, or sm_121a on Linux AArch64 / DGX Spark with CUDA 13+;
+# override with CUDA_ARCHS=sm_120a,sm_86,sm_121a; zero cuBLAS/NCCL, no glslc/Vulkan required)
 cargo build --release --no-default-features --features cuda --bins
 ```
 
@@ -119,6 +121,13 @@ cargo build --release --no-default-features --features cuda --bins
 ```bash
 # NVIDIA RTX 5090 (CUDA sm_120a): loads Thinking Machines' native safetensors + mtp.safetensors (w<=16 DSpark + SuffixHashTable, zero-cuBLAS, 18.93 GiB / 19,380 MiB VRAM @ 32K default)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
+
+# NVIDIA DGX Spark (GB10, ARM64 sm_121a, 128 GB unified LPDDR5x):
+# - Native HF Qwen4-35B-A3B-NVFP4 + Dflash2: 211–222 tok/s JSON, 151–175 tok/s code, 3,097 tok/s pp4096, multi-turn PromptCache
+# - Inkling-2-Mini + Inco Inkling-2-Mini-DFlash2: 101.5 tok/s (2.11x plain, 5/5 exact), 3,438 tok/s pp2048, 32K NIAH PASS, lazy DFlash2 ring prefix snapshots
+./target/release/lunatic-local serve /path/to/Qwen4-35B-A3B-NVFP4 --draft /path/to/Qwen4-35B-A3B-Dflash2 --port 8080 --ctx 32768
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --port 8080 --ctx 32768
+./target/release/perf_inkling --model /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --verify-parity
 
 # NVIDIA RTX 5090 single-user near-lossless overdrive (700–1,001 tok/s on code/structured generation)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768 --spec-margin 0.7
