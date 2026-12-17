@@ -1158,3 +1158,139 @@ LF_KERNEL(q4_mslot_pos_expand, Q4Df2SelectArgs) {
     }
     lf_pdl_launch();
 }
+
+// 14. GPU-Resident Sharded Engram PLE N-Gram Hash & BF16 Gather (`grid = [m, 1, 1]`, `block = [256, 1, 1]`):
+//     Eliminates CPU `mmap` page faults and inter-chunk `stream.synchronize()` stalls on 128 GB UMA (`GB10`).
+struct Q4PleDevGatherArgs {
+    const void* shard_ptrs[16];
+    uint64_t multipliers[8];
+    const int32_t* tok_ids;
+    int32_t* d_prev;
+    const uint16_t* fp8_lut;
+    uint16_t* out_bf16;
+    const int32_t* d_accepted;
+    uint32_t prefix_rows[16];
+    uint32_t head_offsets[32];
+    uint32_t head_vocab_sizes[32];
+    int32_t m;
+    int32_t n_shards;
+    int32_t ngram_size;
+    int32_t heads_per_ngram;
+    int32_t n_heads;
+    int32_t head_dim;
+    uint32_t eos_token_id;
+    int32_t is_fp8;
+};
+static_assert(sizeof(Q4PleDevGatherArgs) == 584, "Q4PleDevGatherArgs ABI mismatch");
+
+LF_KERNEL(q4_ple_ngram_gather_dev, Q4PleDevGatherArgs) {
+    __shared__ uint16_t s_lut[256];
+    __shared__ uint64_t s_ctx[8];
+    __shared__ uint32_t s_rows[32];
+    lf_pdl_wait();
+    const int row = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (row >= a.m) {
+        lf_pdl_launch();
+        return;
+    }
+    if (a.is_fp8) {
+        s_lut[tid] = __ldg(a.fp8_lut + tid);
+    }
+    if (tid == 0) {
+        s_ctx[0] = (uint64_t)(uint32_t)a.tok_ids[row];
+        bool cut = false;
+        const int hist_cap = a.ngram_size - 1;
+        for (int s = 1; s < a.ngram_size && s < 8; ++s) {
+            int32_t prev_t = -1;
+            if (row >= s) {
+                prev_t = a.tok_ids[row - s];
+            } else {
+                const int pidx = (s - 1) - row;
+                if (pidx < hist_cap) prev_t = a.d_prev[pidx];
+            }
+            if (!cut && prev_t >= 0 && (uint32_t)prev_t != a.eos_token_id) {
+                s_ctx[s] = (uint64_t)(uint32_t)prev_t;
+            } else {
+                cut = true;
+                s_ctx[s] = (uint64_t)a.eos_token_id;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < a.n_heads && tid < 32) {
+        const int n = 2 + (tid / a.heads_per_ngram);
+        uint64_t mixed = s_ctx[0] * a.multipliers[0];
+        for (int j = 1; j < n && j < 8; ++j) {
+            mixed ^= s_ctx[j] * a.multipliers[j];
+        }
+        const uint64_t vsz = (uint64_t)a.head_vocab_sizes[tid];
+        s_rows[tid] = (uint32_t)(mixed % vsz) + a.head_offsets[tid];
+    }
+    __syncthreads();
+
+    const int hd = a.head_dim;
+    const int total = a.n_heads * hd;
+    uint16_t* row_dst = a.out_bf16 + (int64_t)row * total;
+    if ((hd & 7) == 0) {
+        const int total8 = total >> 3;
+        for (int i8 = tid; i8 < total8; i8 += 256) {
+            const int elem = i8 << 3;
+            const int h = elem / hd;
+            const int d = elem - h * hd;
+            const uint32_t r = s_rows[h];
+            int si = a.n_shards - 1;
+            while (si > 0 && r < a.prefix_rows[si]) --si;
+            const uint32_t local_r = r - a.prefix_rows[si];
+            if (a.is_fp8) {
+                const uint8_t* base = (const uint8_t*)a.shard_ptrs[si];
+                const uint2 raw8 = __ldg((const uint2*)(base + (int64_t)local_r * hd + d));
+                const uint8_t* bytes = (const uint8_t*)&raw8;
+                uint16_t out8[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) out8[k] = s_lut[bytes[k]];
+                *(uint4*)(row_dst + elem) = *(const uint4*)out8;
+            } else {
+                const uint16_t* base = (const uint16_t*)a.shard_ptrs[si];
+                *(uint4*)(row_dst + elem) = __ldg((const uint4*)(base + (int64_t)local_r * hd + d));
+            }
+        }
+    } else {
+        for (int elem = tid; elem < total; elem += 256) {
+            const int h = elem / hd;
+            const int d = elem - h * hd;
+            const uint32_t r = s_rows[h];
+            int si = a.n_shards - 1;
+            while (si > 0 && r < a.prefix_rows[si]) --si;
+            const uint32_t local_r = r - a.prefix_rows[si];
+            if (a.is_fp8) {
+                const uint8_t* base = (const uint8_t*)a.shard_ptrs[si];
+                row_dst[elem] = s_lut[__ldg(base + (int64_t)local_r * hd + d)];
+            } else {
+                const uint16_t* base = (const uint16_t*)a.shard_ptrs[si];
+                row_dst[elem] = __ldg(base + (int64_t)local_r * hd + d);
+            }
+        }
+    }
+    lf_pdl_launch();
+}
+
+LF_KERNEL(q4_ple_advance_prev, Q4PleDevGatherArgs) {
+    lf_pdl_wait();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int hist_len = a.ngram_size - 1;
+        int count = a.d_accepted ? (a.d_accepted[0] + 1) : a.m;
+        if (count > a.m) count = a.m;
+        if (count < 0) count = 0;
+        int32_t next_prev[8];
+        for (int s = 0; s < hist_len && s < 8; ++s) {
+            const int step_back = s + 1;
+            next_prev[s] = (count >= step_back) ? a.tok_ids[count - step_back] : a.d_prev[s - count];
+        }
+        for (int s = 0; s < hist_len && s < 8; ++s) {
+            a.d_prev[s] = next_prev[s];
+        }
+    }
+    lf_pdl_launch();
+}

@@ -1518,6 +1518,35 @@ pub struct Q4PleArgs {
 const _: () = assert!(std::mem::size_of::<Q4PleArgs>() == 120);
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Q4PleDevGatherArgs {
+    pub shard_ptrs: [DPtr; 16],
+    pub multipliers: [u64; 8],
+    pub tok_ids: DPtr,
+    pub d_prev: DPtr,
+    pub fp8_lut: DPtr,
+    pub out_bf16: DPtr,
+    pub d_accepted: DPtr,
+    pub prefix_rows: [u32; 16],
+    pub head_offsets: [u32; 32],
+    pub head_vocab_sizes: [u32; 32],
+    pub m: i32,
+    pub n_shards: i32,
+    pub ngram_size: i32,
+    pub heads_per_ngram: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub eos_token_id: u32,
+    pub is_fp8: i32,
+}
+impl Default for Q4PleDevGatherArgs {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+const _: () = assert!(std::mem::size_of::<Q4PleDevGatherArgs>() == 584);
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Q4GdnPrepArgs {
     pub qkvz: DPtr,         // const bf16* [M, conv_dim + val_dim]

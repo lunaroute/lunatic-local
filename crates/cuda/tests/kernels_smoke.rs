@@ -132,6 +132,24 @@ fn sm121a_capabilities_and_cgroup_budget_guards() {
 }
 
 #[test]
+fn qwen4_device_ple_headroom_policy_requires_16gib_reserve() {
+    use cuda::host::should_upload_device_ple;
+    let ple_20g = 21usize << 30;
+    // 32 GiB RTX 5090 (~13 GiB free after trunk): stays on mmap PLE.
+    assert!(!should_upload_device_ple(13usize << 30, ple_20g, 1, 1, false));
+    // 128 GiB GB10 (~95 GiB reclaimable UMA free after trunk): uploads PLE to device!
+    assert!(should_upload_device_ple(95usize << 30, ple_20g, 1, 1, false));
+    // Exact boundary: ple_bytes + 16 GiB passes, 1 byte less rejects.
+    assert!(should_upload_device_ple(ple_20g + (16usize << 30), ple_20g, 1, 1, false));
+    assert!(!should_upload_device_ple(ple_20g + (16usize << 30) - 1, ple_20g, 1, 1, false));
+    // Multi-slot, TP>1, empty table, or opt-out flag stays on mmap PLE.
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 4, 1, false));
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 1, 2, false));
+    assert!(!should_upload_device_ple(95usize << 30, 0, 1, 1, false));
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 1, 1, true));
+}
+
+#[test]
 fn df2_candidate_prior_excludes_padding_and_orders_equal_norms_by_id() {
     use half::bf16;
     let values = [3.0f32, 4.0, 0.0, 5.0, 6.0, 0.0, 100.0, 100.0];

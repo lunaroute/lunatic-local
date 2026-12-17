@@ -103,6 +103,8 @@ pub struct Qwen4PleTable {
     _st: Safetensors,
     shards: Vec<(*const u8, usize)>, // (ptr, n_rows) per shard
     prefix_rows: Vec<usize>,         // cumulative starting row of each shard
+    warm_ranges: Vec<(std::path::PathBuf, u64, u64)>,
+    total_bytes: usize,
     head_dim: usize,
     is_fp8: bool,
     fp8_lut: [u16; 256],
@@ -113,6 +115,23 @@ pub struct Qwen4PleTable {
     pub multipliers: Vec<u64>,
     pub head_offsets: Vec<u32>,
     pub head_vocab_sizes: Vec<u32>,
+}
+
+pub struct Qwen4DevicePle {
+    pub shards: Vec<DeviceBuffer>,
+    pub fp8_lut: Option<DeviceBuffer>,
+    pub shard_ptrs: [u64; 16],
+    pub prefix_rows: [u32; 16],
+    pub multipliers: [u64; 8],
+    pub head_offsets: [u32; 32],
+    pub head_vocab_sizes: [u32; 32],
+    pub n_shards: usize,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub eos_token_id: u32,
+    pub is_fp8: bool,
 }
 
 unsafe impl Send for Qwen4PleTable {}
@@ -194,47 +213,15 @@ impl Qwen4PleTable {
         }
         ensure!(total_rows > 0, "empty PLE table");
 
-        // Warm strictly the PLE tensor byte ranges into OS page cache in the background when host
-        // RAM has >= 2x headroom (avoids polluting RAM with trunk weights on 110 GB BF16 checkpoints).
         let elem_b = if is_fp8 { 1usize } else { 2usize };
         let total_ple_bytes = total_rows.saturating_mul(hdim).saturating_mul(elem_b);
-        if total_ple_bytes >= (64 << 20)
-            && !warm_ranges.is_empty()
-            && std::env::var("LUNATIC_NO_PLE_WARM").ok().as_deref() != Some("1")
-        {
-            let mem_avail = crate::host::integrated_host_memory()
-                .or_else(crate::runtime::available_host_memory)
-                .unwrap_or(0);
-            if mem_avail >= total_ple_bytes.saturating_mul(2) {
-                std::thread::spawn(move || {
-                    for (p, off, len) in warm_ranges {
-                        if let Ok(f) = std::fs::File::open(&p) {
-                            use std::os::unix::io::AsRawFd;
-                            let fd = f.as_raw_fd();
-                            let step: u64 = 64 << 20;
-                            let mut done = 0u64;
-                            while done < len {
-                                let take = (len - done).min(step);
-                                unsafe {
-                                    libc::posix_fadvise(
-                                        fd,
-                                        (off + done) as libc::off_t,
-                                        take as libc::off_t,
-                                        libc::POSIX_FADV_WILLNEED,
-                                    );
-                                }
-                                done += take;
-                            }
-                        }
-                    }
-                });
-            }
-        }
 
         Ok(Some(Self {
             _st: st,
             shards,
             prefix_rows,
+            warm_ranges,
+            total_bytes: total_ple_bytes,
             head_dim: hdim,
             is_fp8,
             fp8_lut: build_e4m3_lut(scale),
@@ -245,6 +232,105 @@ impl Qwen4PleTable {
             multipliers: mults,
             head_offsets: offs,
             head_vocab_sizes: vsz,
+        }))
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Warm strictly the PLE tensor byte ranges into OS page cache in the background when host
+    /// RAM has >= 2x headroom (skipped when PLE is uploaded directly to device memory).
+    pub fn spawn_background_warm(&mut self) {
+        let warm_ranges = std::mem::take(&mut self.warm_ranges);
+        if self.total_bytes < (64 << 20)
+            || warm_ranges.is_empty()
+            || std::env::var("LUNATIC_NO_PLE_WARM").ok().as_deref() == Some("1")
+        {
+            return;
+        }
+        let mem_avail = crate::host::integrated_host_memory()
+            .or_else(crate::runtime::available_host_memory)
+            .unwrap_or(0);
+        if mem_avail < self.total_bytes.saturating_mul(2) {
+            return;
+        }
+        std::thread::spawn(move || {
+            for (p, off, len) in warm_ranges {
+                if let Ok(f) = std::fs::File::open(&p) {
+                    use std::os::unix::io::AsRawFd;
+                    let fd = f.as_raw_fd();
+                    let step: u64 = 64 << 20;
+                    let mut done = 0u64;
+                    while done < len {
+                        let take = (len - done).min(step);
+                        unsafe {
+                            libc::posix_fadvise(
+                                fd,
+                                (off + done) as libc::off_t,
+                                take as libc::off_t,
+                                libc::POSIX_FADV_WILLNEED,
+                            );
+                        }
+                        done += take;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn try_upload_device(&self, ctx: &Context) -> Result<Option<Qwen4DevicePle>> {
+        if self.shards.len() > 16 || self.n_heads > 32 || self.ngram_size > 8 {
+            return Ok(None);
+        }
+        let elem_b = if self.is_fp8 { 1usize } else { 2usize };
+        let mut dev_shards = Vec::with_capacity(self.shards.len());
+        let mut shard_ptrs = [0u64; 16];
+        let mut prefix_rows = [0u32; 16];
+        for (si, &(ptr, nrows)) in self.shards.iter().enumerate() {
+            let bytes_len = nrows.saturating_mul(self.head_dim).saturating_mul(elem_b);
+            let buf = DeviceBuffer::alloc(ctx, bytes_len)?;
+            let chunk_b = 64usize << 20;
+            let mut off = 0usize;
+            while off < bytes_len {
+                let take = (bytes_len - off).min(chunk_b);
+                let src = unsafe { std::slice::from_raw_parts(ptr.add(off), take) };
+                buf.write(off, src)?;
+                off += take;
+            }
+            shard_ptrs[si] = buf.ptr();
+            prefix_rows[si] = self.prefix_rows[si] as u32;
+            dev_shards.push(buf);
+        }
+        let fp8_lut = if self.is_fp8 {
+            let lut_buf = DeviceBuffer::alloc(ctx, 512)?;
+            lut_buf.write(0, bytemuck::cast_slice(&self.fp8_lut))?;
+            Some(lut_buf)
+        } else {
+            None
+        };
+        let mut multipliers = [0u64; 8];
+        let m_take = self.multipliers.len().min(8);
+        multipliers[..m_take].copy_from_slice(&self.multipliers[..m_take]);
+        let mut head_offsets = [0u32; 32];
+        let mut head_vocab_sizes = [0u32; 32];
+        head_offsets[..self.n_heads].copy_from_slice(&self.head_offsets[..self.n_heads]);
+        head_vocab_sizes[..self.n_heads].copy_from_slice(&self.head_vocab_sizes[..self.n_heads]);
+        Ok(Some(Qwen4DevicePle {
+            shards: dev_shards,
+            fp8_lut,
+            shard_ptrs,
+            prefix_rows,
+            multipliers,
+            head_offsets,
+            head_vocab_sizes,
+            n_shards: self.shards.len(),
+            ngram_size: self.ngram_size,
+            heads_per_ngram: self.heads_per_ngram,
+            n_heads: self.n_heads,
+            head_dim: self.head_dim,
+            eos_token_id: self.eos_token_id,
+            is_fp8: self.is_fp8,
         }))
     }
 
@@ -372,6 +458,7 @@ pub struct Qwen4Weights {
     pub vocab_off: usize,
     pub layers: Vec<Qwen4LayerWeights>,
     pub ple_table: Option<Qwen4PleTable>,
+    pub device_ple: Option<Qwen4DevicePle>,
 }
 
 fn slice_2d_cols(raw: &[u8], rows: usize, full_row_bytes: usize, col_byte0: usize, local_row_bytes: usize) -> Vec<u8> {
@@ -1121,6 +1208,7 @@ impl Qwen4Weights {
             vocab_off,
             layers,
             ple_table,
+            device_ple: None,
         })
     }
 }

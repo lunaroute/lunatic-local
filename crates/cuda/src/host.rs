@@ -178,6 +178,20 @@ pub fn integrated_host_memory() -> Option<usize> {
     integrated_available_memory(host_avail, &groups, Path::new("/sys/fs/cgroup"))
 }
 
+pub fn should_upload_device_ple(
+    available_bytes: usize,
+    ple_bytes: usize,
+    n_slots: usize,
+    tp_size: usize,
+    disabled_by_env: bool,
+) -> bool {
+    !disabled_by_env
+        && n_slots == 1
+        && tp_size == 1
+        && ple_bytes > 0
+        && available_bytes >= ple_bytes.saturating_add(16usize << 30)
+}
+
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn unbounded_host_memory() -> Option<usize> {
     let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;

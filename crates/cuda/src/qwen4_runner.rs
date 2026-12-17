@@ -212,6 +212,7 @@ impl PromptCache {
 
 struct SeqSlot {
     ple_hist: DeviceBuffer,
+    d_ple_prev: DeviceBuffer,
     gdn: Vec<GdnSlotBufs>,
     qsa: Vec<QsaSlotBufs>,
     ple_prev: [Option<u32>; 2],
@@ -532,7 +533,7 @@ impl Qwen4Cuda {
         kernels: Kernels,
         full_cfg: Qwen4HfConfig,
         cfg: Qwen4HfConfig,
-        weights: Qwen4Weights,
+        mut weights: Qwen4Weights,
         ctx_len: usize,
         chunk: usize,
         opts: CudaOpts,
@@ -623,6 +624,8 @@ impl Qwen4Cuda {
         for _ in 0..n_slots {
             let ple_hist = DeviceBuffer::alloc(&ctx, ple_hist_bytes_per_slot.max(16))?;
             ple_hist.zero()?;
+            let d_ple_prev = DeviceBuffer::alloc(&ctx, 32)?;
+            d_ple_prev.write(0, bytemuck::cast_slice(&[-1i32; 8]))?;
             let mut gdn = Vec::with_capacity(n_gdn);
             for _ in 0..n_gdn {
                 let ssm_b = DeviceBuffer::alloc(
@@ -653,12 +656,34 @@ impl Qwen4Cuda {
             }
             slots.push(SeqSlot {
                 ple_hist,
+                d_ple_prev,
                 gdn,
                 qsa,
                 ple_prev: [None, None],
                 pos: 0,
                 suffix: SuffixHashTable::new(),
             });
+        }
+
+        if let Some(ple) = weights.ple_table.as_mut() {
+            let avail_after_slots = ctx.memory_for_slots().unwrap_or(0);
+            let tp_w = if tp_ep.is_some() { 2 } else { 1 };
+            let upload_ok = crate::host::should_upload_device_ple(
+                avail_after_slots,
+                ple.total_bytes(),
+                n_slots,
+                tp_w,
+                env_flag("LUNATIC_NO_DEVICE_PLE"),
+            );
+            if upload_ok {
+                if let Ok(Some(dev_ple)) = ple.try_upload_device(&ctx) {
+                    weights.device_ple = Some(dev_ple);
+                } else {
+                    ple.spawn_background_warm();
+                }
+            } else {
+                ple.spawn_background_warm();
+            }
         }
 
         // Build slot pointer tables on device
@@ -878,13 +903,61 @@ impl Qwen4Cuda {
         for q in &s.qsa {
             q.idx_k_tail.zero_async(&self.stream)?;
         }
+        s.d_ple_prev.write_async(0, bytemuck::cast_slice(&[-1i32; 8]), &self.stream)?;
         s.ple_prev = [None, None];
         s.pos = 0;
         s.suffix.clear();
         Ok(())
     }
 
+    pub fn has_device_ple(&self) -> bool {
+        self.weights.device_ple.is_some()
+    }
+
+    pub fn seed_prediction(&mut self, toks: &[u32]) {
+        if !toks.is_empty() {
+            self.suffix.push_tokens(toks);
+            if !self.slots.is_empty() {
+                self.slots[0].suffix.push_tokens(toks);
+            }
+        }
+    }
+
+    fn make_dev_ple_args(&self, slot: usize, tok_ids_ptr: u64, m: usize, d_accepted: u64) -> Option<Q4PleDevGatherArgs> {
+        let dp = self.weights.device_ple.as_ref()?;
+        Some(Q4PleDevGatherArgs {
+            shard_ptrs: dp.shard_ptrs,
+            multipliers: dp.multipliers,
+            tok_ids: tok_ids_ptr,
+            d_prev: self.slots[slot].d_ple_prev.ptr(),
+            fp8_lut: dp.fp8_lut.as_ref().map_or(0, DeviceBuffer::ptr),
+            out_bf16: self.scratch.ple_emb_dev.ptr(),
+            d_accepted,
+            prefix_rows: dp.prefix_rows,
+            head_offsets: dp.head_offsets,
+            head_vocab_sizes: dp.head_vocab_sizes,
+            m: m as i32,
+            n_shards: dp.n_shards as i32,
+            ngram_size: dp.ngram_size as i32,
+            heads_per_ngram: dp.heads_per_ngram as i32,
+            n_heads: dp.n_heads as i32,
+            head_dim: dp.head_dim as i32,
+            eos_token_id: dp.eos_token_id,
+            is_fp8: i32::from(dp.is_fp8),
+        })
+    }
+
     fn fill_ple_host_seq(&mut self, slot: usize, toks: &[u32], advance_prev: bool) {
+        if self.weights.device_ple.is_some() {
+            if advance_prev {
+                let mut prev = self.slots[slot].ple_prev;
+                for &tok in toks {
+                    prev = [Some(tok), prev[0]];
+                }
+                self.slots[slot].ple_prev = prev;
+            }
+            return;
+        }
         let Some(ple) = &self.weights.ple_table else {
             return;
         };
@@ -1350,13 +1423,25 @@ impl Qwen4Cuda {
         for (l, lw) in self.weights.layers.iter().enumerate() {
             // Optional PLE at Layer 1 (before attn_hc!)
             if let Some(ple_w) = &lw.ple {
-                // Fast 1-shot async UVA copy `ple_emb_host -> ple_emb_dev` (`2us` vs `2.32ms` repeated PCIe reads!)
-                crate::runtime::copy_uva_async(
-                    self.scratch.ple_emb_dev.ptr(),
-                    self.scratch.ple_emb_host.ptr(),
-                    m * self.cfg.ple_embed_dim * 2,
-                    &self.stream,
-                )?;
+                if !batched && self.weights.device_ple.is_some() {
+                    let mut dga = self.make_dev_ple_args(slot, tok_ids_ptr, m, 0).unwrap();
+                    let mut lcfg_dg = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream);
+                    lcfg_dg.pdl = use_pdl;
+                    unsafe { self.kernels.launch("q4_ple_ngram_gather_dev", &lcfg_dg, &mut dga)? };
+                    if !spec_verify {
+                        let mut lcfg_ap = LaunchConfig::new([1, 1, 1], [1, 1, 1], &self.stream);
+                        lcfg_ap.pdl = use_pdl;
+                        unsafe { self.kernels.launch("q4_ple_advance_prev", &lcfg_ap, &mut dga)? };
+                    }
+                } else {
+                    // Fast 1-shot async UVA copy `ple_emb_host -> ple_emb_dev` (`2us` vs `2.32ms` repeated PCIe reads!)
+                    crate::runtime::copy_uva_async(
+                        self.scratch.ple_emb_dev.ptr(),
+                        self.scratch.ple_emb_host.ptr(),
+                        m * self.cfg.ple_embed_dim * 2,
+                        &self.stream,
+                    )?;
+                }
                 // Project `ple_emb_dev [m, ple_embed_dim]` -> `ple_kv_out [m, (hc+1)*H]`
                 ple_w.kv_proj.as_ref().gemm_bf16_ex(
                     &self.kernels,
@@ -2164,6 +2249,7 @@ impl Qwen4Cuda {
         let mut regions = vec![(hidden, self.cfg.hidden_size * 2)];
         let mut add = |b: &DeviceBuffer| regions.push((b.ptr(), b.len()));
         add(&slot.ple_hist);
+        add(&slot.d_ple_prev);
         for layer in &slot.gdn {
             add(&layer.ssm_state);
             add(&layer.conv_state);
@@ -2258,7 +2344,7 @@ impl Qwen4Cuda {
         let mut pos = self.slots[slot].pos;
         let mut hidden = self.scratch.mixed_bf16.ptr();
         for (i, ch) in prompt.chunks(self.chunk).enumerate() {
-            if i != 0 && self.weights.ple_table.is_some() {
+            if i != 0 && self.weights.ple_table.is_some() && self.weights.device_ple.is_none() {
                 self.stream.synchronize()?;
             }
             let m = ch.len();
@@ -2450,6 +2536,16 @@ impl Qwen4Cuda {
             let mut lcfg_pc = LaunchConfig::new([(self.cfg.hc_dim() as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream);
             lcfg_pc.pdl = use_pdl;
             unsafe { self.kernels.launch("q4_ple_commit_hist", &lcfg_pc, &mut pca)? };
+            if let Some(mut dga) = self.make_dev_ple_args(
+                0,
+                self.scratch.verify_toks_host.ptr(),
+                w,
+                self.scratch.d_accepted.ptr(),
+            ) {
+                let mut lcfg_ap = LaunchConfig::new([1, 1, 1], [1, 1, 1], &self.stream);
+                lcfg_ap.pdl = use_pdl;
+                unsafe { self.kernels.launch("q4_ple_advance_prev", &lcfg_ap, &mut dga)? };
+            }
         }
 
         if let Some(df2) = &self.dflash2 {

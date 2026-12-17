@@ -1,7 +1,10 @@
 #![cfg(feature = "cuda")]
 
 use anyhow::Result;
-use cuda::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4HcMixArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs};
+use cuda::params::{
+    Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4HcMixArgs, Q4MoeArgs, Q4PleDevGatherArgs, Q4QsaArgs,
+    Q4QscPleArgs,
+};
 use cuda::runtime::{init, kernel_names_from_elf, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
 use half::bf16;
 
@@ -2004,4 +2007,187 @@ fn qwen4_pageable_stage_guarantees_8byte_alignment_and_pdl_pairing() {
     let dp_end = gemv_src[dp_idx..].find("void qsc_gemv_q8_m4").unwrap();
     let dp_body = &gemv_src[dp_idx..dp_idx + dp_end];
     assert!(dp_body.matches("lf_pdl_launch();").count() >= 4, "qsc_gemv_dp4a_impl missing lf_pdl_launch() on scalar early return");
+}
+
+#[test]
+fn qwen4_device_ple_gather_matches_cpu_across_shards_and_eos() -> Result<()> {
+    for &(arch, cubins) in cuda::CUBIN_TABLES {
+        let (_, bytes) = cubins
+            .iter()
+            .copied()
+            .find(|&(name, _)| name == "qwen4_hc_ple")
+            .unwrap_or_else(|| panic!("missing qwen4_hc_ple cubin for {arch}"));
+        let syms = kernel_names_from_elf(bytes);
+        for req in ["q4_ple_ngram_gather_dev", "q4_ple_advance_prev"] {
+            assert!(syms.iter().any(|s| s == req), "missing {req} in qwen4_hc_ple ({arch})");
+        }
+    }
+
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+
+    let ngram_size = 3usize;
+    let heads_per_ngram = 8usize;
+    let n_heads = (ngram_size - 1) * heads_per_ngram; // 16
+    let head_dim = 128usize;
+    let embed_dim = n_heads * head_dim; // 2048
+    let eos = 151_645u32;
+    let multipliers = [0x9E37_79B9_7F4A_7C15u64, 0xBF58_476D_1CE4_E5B9, 0x94D0_49BB_1331_11EB];
+    let shard_Lens = [97usize, 131, 113]; // total = 341 rows across 3 non-power-of-2 shards
+    let prefix_rows_vec = [0u32, 97, 228];
+    let total_rows: usize = shard_Lens.iter().sum();
+
+    let mut head_offsets = [0u32; 32];
+    let mut head_vocab_sizes = [0u32; 32];
+    for h in 0..n_heads {
+        head_offsets[h] = ((h * 19) % (total_rows - 40)) as u32;
+        head_vocab_sizes[h] = 37;
+    }
+
+    let scale = 0.375f32;
+    let mut fp8_lut = [0u16; 256];
+    for c in 0..256usize {
+        let s = ((c as u32 & 0x80) << 24);
+        let e = (c as u32 >> 3) & 0x0F;
+        let m = (c as u32) & 0x07;
+        let f = if e == 15 && m == 7 {
+            0.0
+        } else if e == 0 {
+            let v = (m as f32) * (1.0 / 512.0);
+            if s != 0 { -v } else { v }
+        } else {
+            f32::from_bits(s | ((e + 120) << 23) | (m << 20))
+        };
+        fp8_lut[c] = bf16::from_f32(f * scale).to_bits();
+    }
+
+    // Exercise every byte value 0..=255 (including 0x7F/0xFF NaN -> 0.0 and subnormals)
+    let mut raw_fp8_all = vec![0u8; total_rows * head_dim];
+    for (i, b) in raw_fp8_all.iter_mut().enumerate() {
+        *b = ((i * 73 + 19) & 0xFF) as u8;
+    }
+    let mut raw_bf16_all = vec![0u16; total_rows * head_dim];
+    for (i, w) in raw_bf16_all.iter_mut().enumerate() {
+        *w = fp8_lut[raw_fp8_all[i] as usize];
+    }
+
+    let toks: [u32; 10] = [17, 42, eos, 99, 105, 8, eos, eos, 31, 77];
+    let init_prev = [Some(501u32), Some(eos)];
+
+    // CPU reference matching Qwen4PleTable::compute_rows + gather_token_bf16
+    let mut cpu_out = vec![0u16; toks.len() * embed_dim];
+    let mut cpu_prev = init_prev;
+    for (ti, &tok) in toks.iter().enumerate() {
+        let mut ctx_toks = [0u64; 8];
+        ctx_toks[0] = tok as u64;
+        let mut cut = false;
+        for s in 1..ngram_size {
+            let pt = if cut { None } else { cpu_prev[s - 1] };
+            match pt {
+                Some(t) if t != eos => ctx_toks[s] = t as u64,
+                _ => {
+                    cut = true;
+                    ctx_toks[s] = eos as u64;
+                }
+            }
+        }
+        for n in 2..=ngram_size {
+            let mut mixed = ctx_toks[0].wrapping_mul(multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx_toks[j].wrapping_mul(multipliers[j]);
+            }
+            let base = (n - 2) * heads_per_ngram;
+            for g in 0..heads_per_ngram {
+                let hi = base + g;
+                let r = ((mixed % (head_vocab_sizes[hi] as u64)) as usize) + head_offsets[hi] as usize;
+                cpu_out[ti * embed_dim + hi * head_dim..ti * embed_dim + (hi + 1) * head_dim]
+                    .copy_from_slice(&raw_bf16_all[r * head_dim..(r + 1) * head_dim]);
+            }
+        }
+        cpu_prev = [Some(tok), cpu_prev[0]];
+    }
+
+    let d_lut = DeviceBuffer::alloc(&ctx, 512)?;
+    d_lut.write(0, bytemuck::cast_slice(&fp8_lut))?;
+    let toks_i32: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+    let d_toks = DeviceBuffer::alloc(&ctx, toks_i32.len() * 4)?;
+    d_toks.write(0, bytemuck::cast_slice(&toks_i32))?;
+    let d_acc = DeviceBuffer::alloc(&ctx, 4)?;
+    let acc_val = [6i32]; // accepted=6 -> advance by 7 tokens (toks[0..7], ending at toks[6]=eos, toks[5]=8)
+    d_acc.write(0, bytemuck::cast_slice(&acc_val))?;
+
+    for is_fp8 in [true, false] {
+        let mut dev_shards = Vec::new();
+        let mut shard_ptrs = [0u64; 16];
+        let mut prefix_rows = [0u32; 16];
+        for (si, &nrows) in shard_Lens.iter().enumerate() {
+            let r0 = prefix_rows_vec[si] as usize;
+            prefix_rows[si] = prefix_rows_vec[si];
+            let buf = if is_fp8 {
+                let slice = &raw_fp8_all[r0 * head_dim..(r0 + nrows) * head_dim];
+                let b = DeviceBuffer::alloc(&ctx, slice.len())?;
+                b.write(0, slice)?;
+                b
+            } else {
+                let slice = &raw_bf16_all[r0 * head_dim..(r0 + nrows) * head_dim];
+                let b = DeviceBuffer::alloc(&ctx, slice.len() * 2)?;
+                b.write(0, bytemuck::cast_slice(slice))?;
+                b
+            };
+            shard_ptrs[si] = buf.ptr();
+            dev_shards.push(buf);
+        }
+
+        let d_prev = DeviceBuffer::alloc(&ctx, 32)?;
+        let init_prev_i32 = [501i32, eos as i32, -1, -1, -1, -1, -1, -1];
+        d_prev.write(0, bytemuck::cast_slice(&init_prev_i32))?;
+        let d_out = DeviceBuffer::alloc(&ctx, cpu_out.len() * 2)?;
+        d_out.zero()?;
+
+        let mut mult_arr = [0u64; 8];
+        mult_arr[..3].copy_from_slice(&multipliers);
+        let mut args = Q4PleDevGatherArgs {
+            shard_ptrs,
+            multipliers: mult_arr,
+            tok_ids: d_toks.ptr(),
+            d_prev: d_prev.ptr(),
+            fp8_lut: if is_fp8 { d_lut.ptr() } else { 0 },
+            out_bf16: d_out.ptr(),
+            d_accepted: d_acc.ptr(),
+            prefix_rows,
+            head_offsets,
+            head_vocab_sizes,
+            m: toks.len() as i32,
+            n_shards: shard_Lens.len() as i32,
+            ngram_size: ngram_size as i32,
+            heads_per_ngram: heads_per_ngram as i32,
+            n_heads: n_heads as i32,
+            head_dim: head_dim as i32,
+            eos_token_id: eos,
+            is_fp8: i32::from(is_fp8),
+        };
+        unsafe {
+            kernels.launch(
+                "q4_ple_ngram_gather_dev",
+                &LaunchConfig::new([toks.len() as u32, 1, 1], [256, 1, 1], &stream),
+                &mut args,
+            )?;
+            kernels.launch(
+                "q4_ple_advance_prev",
+                &LaunchConfig::new([1, 1, 1], [1, 1, 1], &stream),
+                &mut args,
+            )?;
+        }
+        stream.synchronize()?;
+
+        let mut got = vec![0u16; cpu_out.len()];
+        d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+        assert_eq!(got, cpu_out, "device PLE gather mismatch (is_fp8={is_fp8})");
+
+        let mut got_prev = [0i32; 2];
+        d_prev.read(0, bytemuck::cast_slice_mut(&mut got_prev))?;
+        assert_eq!(got_prev, [eos as i32, 8], "q4_ple_advance_prev mismatch (is_fp8={is_fp8})");
+    }
+    Ok(())
 }
