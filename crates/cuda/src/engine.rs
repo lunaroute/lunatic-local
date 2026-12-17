@@ -910,6 +910,7 @@ enum Q4PpCmd {
     CommitNonLast { toks: Vec<u32>, pos: usize },
     MtpDraftInitial { next_tok: u32, pos: usize, k_draft: usize },
     MtpPostCommitAndDraft { kept_toks: Vec<u32>, bonus: u32, pos_prev: usize, mtp_kv_has_block0: bool, k_run: usize },
+    MtpTailSync { tok: u32, pos: usize },
     VramUsed,
     Shutdown,
 }
@@ -1032,6 +1033,9 @@ impl PpTpQwen4 {
                                 }
                                 Q4PpCmd::MtpPostCommitAndDraft { kept_toks, bonus, pos_prev, mtp_kv_has_block0, k_run } => {
                                     runner.pp_post_commit_and_draft(&kept_toks, bonus, pos_prev, mtp_kv_has_block0, k_run).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::MtpTailSync { tok, pos } => {
+                                    runner.sync_mtp_tail_token(tok, pos).map(|()| Q4PpAck::Ok)
                                 }
                                 Q4PpCmd::VramUsed => Ok(Q4PpAck::Vram(runner.vram_used_bytes())),
                             };
@@ -1323,6 +1327,7 @@ impl PpTpQwen4 {
         stats.draft_secs += td0.elapsed().as_secs_f64();
         let mut mtp_kv_has_block0 = true;
         let mut stopped = false;
+        let mut last_kept = 0usize;
 
         while !stopped && emitted < max_new && pos + m_max <= self.lead.ctx_cap {
             let mut block = Vec::with_capacity(1 + pending_drafts.len());
@@ -1367,6 +1372,7 @@ impl PpTpQwen4 {
             stats.rounds += 1;
             stats.accepted += n_acc;
             let n_kept = n_acc + 1;
+            last_kept = n_kept;
             let pos_prev = pos;
             pos += n_kept;
 
@@ -1466,7 +1472,15 @@ impl PpTpQwen4 {
             }
         }
 
-        // Tail M=1 decode if close to ctx_cap
+        // Tail M=1 decode if close to ctx_cap: the spec loop only refreshes MTP KV for the tokens
+        // of a verified block, so keep the MTP KV and aux shadow in step here too — otherwise
+        // `mtp_kv_len` ends short of `tok_hist.len()` and the GenEnd anchor drops `has_aux`.
+        if last_kept > 0 {
+            // `run_mtp_step` pairs slot `pos` with `h[pos-1]` from `d_mtp_h_in`; a post-verify
+            // draft chain of >= 2 tokens leaves the MTP's own hidden there, so re-stage the
+            // trunk residual row of the last kept token.
+            self.lead.stage_mtp_prev_h(last_kept - 1)?;
+        }
         while !stopped && emitted < max_new && pos < self.lead.ctx_cap {
             let tv = std::time::Instant::now();
             let pred = if greedy {
@@ -1482,6 +1496,27 @@ impl PpTpQwen4 {
                 self.wait_all_ok()?;
                 r0?
             };
+            if tp_mtp {
+                if let Some(peer) = self.last_stage_peer() {
+                    peer.tx.send(Q4PpCmd::MtpTailSync { tok: next_tok, pos })?;
+                }
+            }
+            let r0 = self.lead.sync_mtp_tail_token(next_tok, pos);
+            let r1: Result<()> = if tp_mtp {
+                if let Some(peer) = self.last_stage_peer() {
+                    match peer.rx.recv() {
+                        Ok(Q4PpAck::Err(e)) => Err(anyhow::anyhow!("Qwen4 PP MTP peer error: {e}")),
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(anyhow::anyhow!("Qwen4 PP MTP peer disconnected: {e}")),
+                    }
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            };
+            r0?;
+            r1?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;

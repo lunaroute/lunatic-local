@@ -1710,7 +1710,14 @@ impl InklingCuda {
 
         let tp_div = if tp_ep.is_some() { 2 } else { 1 };
         let host_budget = if pf_enabled {
-            crate::runtime::host_prefix_cache_budget_bytes(tp_div)
+            // A host-mapped embedding table is pinned outside the Tier-2 allowance but inside the
+            // same cgroup charge, so subtract this rank's pinned bytes from the derived budget.
+            let pinned_embed_bytes = if weights.embed_w.is_host_mapped() {
+                weights.embed_w.len()
+            } else {
+                0
+            };
+            crate::runtime::host_prefix_cache_budget_bytes_net(tp_div, pinned_embed_bytes)
         } else {
             0
         };
@@ -2894,7 +2901,17 @@ impl InklingCuda {
                         }
                         self.slot.pos = cached_len;
                         self.prefix_cache.index.commit_restore(&plan, ids);
-                        self.slot.mtp_len = self.prefix_cache.index.live_aux_kv_tokens().len();
+                        // `local_state_bytes` (MTP local SWA rings + `d_mtp_f_rnn`) is copied from the anchor
+                        // unconditionally, but a `has_aux=false` anchor's snapshot is stale — it was saved
+                        // while taps were not captured, so the MTP rings never advanced. A degraded
+                        // (trunk-only) restore keeps a live aux KV prefix the snapshot does not describe, so
+                        // leave `mtp_len` at 0: `eff_cap_taps`/`use_spec` gate on `mtp_len == pos` and stay
+                        // off instead of decoding against stale MTP-local state.
+                        self.slot.mtp_len = if plan.restore_aux {
+                            self.prefix_cache.index.live_aux_kv_tokens().len()
+                        } else {
+                            0
+                        };
                         cursor = cached_len;
                         self.prefix_cache.last_hit = cached_len;
                     } else {

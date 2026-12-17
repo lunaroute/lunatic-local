@@ -500,8 +500,8 @@ pub fn parse_openai_decision(body: &[u8]) -> Result<ParsedOpenAiDecision, Decisi
                     .get("choices")
                     .and_then(|c| c.as_array())
                     .ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].choices is required")))?;
-                if carr.len() < 2 || carr.len() > 255 {
-                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].choices must have 2..=255 items")));
+                if carr.len() < 2 || carr.len() > MAX_CODED_LABELS {
+                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].choices must have 2..={MAX_CODED_LABELS} items")));
                 }
                 let mut seen = HashSet::new();
                 let mut options = Vec::with_capacity(carr.len());
@@ -535,8 +535,8 @@ pub fn parse_openai_decision(body: &[u8]) -> Result<ParsedOpenAiDecision, Decisi
                     .get("levels")
                     .and_then(|l| l.as_array())
                     .ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels is required")))?;
-                if larr.len() < 2 || larr.len() > 64 {
-                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels must have 2..=64 items")));
+                if larr.len() < 2 || larr.len() > MAX_CODED_LABELS {
+                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels must have 2..={MAX_CODED_LABELS} items")));
                 }
                 let mut levels = Vec::with_capacity(larr.len());
                 for (li, lv) in larr.iter().enumerate() {
@@ -709,6 +709,20 @@ pub fn format_openai_response(
                     "probabilities": plist,
                 })
             }
+            (
+                QuestionKind::Box { .. },
+                DecisionAnswer::Box { top, bottom, left, right, confidence },
+            ) => json!({
+                "type": "box",
+                "name": name_v,
+                "box": {
+                    "top": round6(*top),
+                    "bottom": round6(*bottom),
+                    "left": round6(*left),
+                    "right": round6(*right),
+                },
+                "confidence": confidence.map(round6),
+            }),
             _ => json!({"type": "refusal", "name": name_v}),
         };
         ans_arr.push(obj);
@@ -888,10 +902,10 @@ pub fn parse_systemone_request(
                 let cobj = qv.get("criteria").and_then(|c| c.as_object()).ok_or_else(|| {
                     DecisionErr::systemone_val(&["body", "questions", qname, "criteria"], "Field required", "missing")
                 })?;
-                if cobj.is_empty() || cobj.len() > 255 {
+                if cobj.is_empty() || cobj.len() > MAX_CODED_LABELS {
                     return Err(DecisionErr::systemone_bad(
                         StatusCode::BAD_REQUEST,
-                        format!("choice question '{qname}' criteria must have 1..=255 options"),
+                        format!("choice question '{qname}' criteria must have 1..={MAX_CODED_LABELS} options"),
                     ));
                 }
                 let mut options = Vec::with_capacity(cobj.len());
@@ -914,10 +928,10 @@ pub fn parse_systemone_request(
                 let carr = qv.get("criteria").and_then(|c| c.as_array()).ok_or_else(|| {
                     DecisionErr::systemone_val(&["body", "questions", qname, "criteria"], "Field required", "missing")
                 })?;
-                if carr.is_empty() || carr.len() > 64 {
+                if carr.is_empty() || carr.len() > MAX_CODED_LABELS {
                     return Err(DecisionErr::systemone_bad(
                         StatusCode::BAD_REQUEST,
-                        format!("score question '{qname}' criteria must have 1..=64 levels"),
+                        format!("score question '{qname}' criteria must have 1..={MAX_CODED_LABELS} levels"),
                     ));
                 }
                 let levels = carr
@@ -1045,7 +1059,7 @@ pub fn format_systemone_response(
 
 const SYSTEM_PROMPT: &str = "You are a precise classification and scoring engine. Read the provided content and answer the evaluation question by outputting ONLY the exact single answer token requested, with no explanation.";
 
-fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
+fn format_shared_prefix(dialect: ModelDialect, is_qwen4: bool, rendered_state: &str) -> String {
     match dialect {
         ModelDialect::Inkling => format!(
             "<|message_system|><|content_text|>{SYSTEM_PROMPT}<|end_message|>\
@@ -1055,6 +1069,15 @@ fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
         ModelDialect::Flint => format!(
             "<|system|>{SYSTEM_PROMPT}<|user|>Content to evaluate:\n{rendered_state}\n\n"
         ),
+        // Qwen4's encoder opens every chat with a `Reasoning effort is set to {effort}.` system
+        // block, and its effort-off generation prompt is `<|im_start|>assistant\n<think></think>`.
+        // Decisions never opens a thinking turn (the Qwen3.5 scaffold is the non-thinking
+        // `<think>\n\n</think>\n\n`), so Qwen4 renders at effort `off` here too.
+        ModelDialect::Qwen if is_qwen4 => format!(
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+             <|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
+             <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
+        ),
         ModelDialect::Qwen => format!(
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
@@ -1062,18 +1085,25 @@ fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
     }
 }
 
-fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
+fn format_assistant_anchor(dialect: ModelDialect, is_qwen4: bool) -> &'static str {
     match dialect {
         ModelDialect::Inkling => {
             "<|end_message|><|message_model|><|content_thinking|>Respond directly.<|end_message|>\
              <|message_model|><|content_text|>"
         }
         ModelDialect::Flint => "<|assistant|><think></think>",
+        ModelDialect::Qwen if is_qwen4 => "<|im_end|>\n<|im_start|>assistant\n<think></think>",
         ModelDialect::Qwen => "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
     }
 }
 
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// Option/level counts above this would need multi-character codes (`"63"`..`"255"`), which a
+/// Qwen-family pre-tokenizer splits into one token per digit. `score_label_groups` reads exactly
+/// one token of the final position's logits, so such a label has no reading of its own: any
+/// substitute is another label's logit published under this label's name.
+const MAX_CODED_LABELS: usize = CODE_ALPHABET.len();
 
 fn choice_code(idx: usize) -> String {
     if idx < CODE_ALPHABET.len() {
@@ -1083,7 +1113,7 @@ fn choice_code(idx: usize) -> String {
     }
 }
 
-fn format_question_suffix(dialect: ModelDialect, q: &DecisionQuestion) -> (String, Vec<Vec<String>>) {
+fn format_question_suffix(dialect: ModelDialect, is_qwen4: bool, q: &DecisionQuestion) -> (String, Vec<Vec<String>>) {
     let mut s = String::new();
     let mut label_variants: Vec<Vec<String>> = Vec::new();
     match &q.kind {
@@ -1173,7 +1203,7 @@ fn format_question_suffix(dialect: ModelDialect, q: &DecisionQuestion) -> (Strin
             }
         }
     }
-    s.push_str(format_assistant_anchor(dialect));
+    s.push_str(format_assistant_anchor(dialect, is_qwen4));
     (s, label_variants)
 }
 
@@ -1274,6 +1304,16 @@ pub fn decode_chat_image_raw_base64(b64: &str) -> Result<Vec<u8>, DecisionErr> {
     Ok(raw)
 }
 
+/// The single token a label can be read out of at the scored position, if it has exactly one.
+fn single_token_id(tok: &Tokenizer, text: &str, n_logits: usize) -> Option<usize> {
+    let ids = tok.encode(text).ok()?;
+    if ids.len() != 1 {
+        return None;
+    }
+    let tid = ids[0] as usize;
+    (tid < n_logits).then_some(tid)
+}
+
 /// Score each candidate label group from `logits` by `logsumexp` over unique single-token encodings.
 pub fn score_label_groups(tok: &Tokenizer, logits: &[f32], groups: &[Vec<String>]) -> Vec<f64> {
     let mut scores = Vec::with_capacity(groups.len());
@@ -1281,25 +1321,19 @@ pub fn score_label_groups(tok: &Tokenizer, logits: &[f32], groups: &[Vec<String>
     for variants in groups {
         let mut class_logits = Vec::new();
         for text in variants {
-            if let Ok(ids) = tok.encode(text) {
-                if ids.len() == 1 {
-                    let tid = ids[0] as usize;
-                    if tid < logits.len() && claimed.insert(tid) {
-                        class_logits.push(logits[tid] as f64);
-                    }
+            if let Some(tid) = single_token_id(tok, text, logits.len()) {
+                if claimed.insert(tid) {
+                    class_logits.push(logits[tid] as f64);
                 }
             }
         }
-        // Fallback: if all single-token variants collided, take first token of first variant
+        // Fallback: every single-token variant collided with an earlier group's token (a
+        // tokenizer that merges two variants into one token). Reuse that shared token so the
+        // group is scored at all. A label that is not a single token has no reading here and is
+        // left unscored (`-inf`) instead of borrowing an unrelated label's first token.
         if class_logits.is_empty() {
-            if let Some(first) = variants.first() {
-                if let Ok(ids) = tok.encode(first) {
-                    if let Some(&tid) = ids.first() {
-                        if (tid as usize) < logits.len() {
-                            class_logits.push(logits[tid as usize] as f64);
-                        }
-                    }
-                }
+            if let Some(tid) = variants.iter().find_map(|text| single_token_id(tok, text, logits.len())) {
+                class_logits.push(logits[tid] as f64);
             }
         }
         scores.push(logsumexp(&class_logits));
@@ -1346,6 +1380,7 @@ pub fn evaluate_decisions(
 
     let t0 = Instant::now();
     let dialect = eng.model_dialect();
+    let is_qwen4 = eng.is_qwen4();
     let has_images = !input.images.is_empty();
     let encoded_images = if has_images {
         let mut enc = Vec::with_capacity(input.images.len());
@@ -1362,7 +1397,7 @@ pub fn evaluate_decisions(
     let image_tok_count: usize = encoded_images.iter().map(|i| i.n_tokens).sum();
 
     let rendered_state_eff = render_state_with_image_sentinels(input);
-    let shared_prefix_str = format_shared_prefix(dialect, &rendered_state_eff);
+    let shared_prefix_str = format_shared_prefix(dialect, is_qwen4, &rendered_state_eff);
     let shared_prefix_ids = if !has_images {
         let ids = eng
             .tok
@@ -1395,7 +1430,7 @@ pub fn evaluate_decisions(
             _ => {}
         }
 
-        let (q_suffix, label_groups) = format_question_suffix(dialect, q);
+        let (q_suffix, label_groups) = format_question_suffix(dialect, is_qwen4, q);
 
         // Box questions generate normalized `[top, bottom, left, right]` coordinates via VLM decode
         if matches!(&q.kind, QuestionKind::Box { .. }) {
@@ -1432,7 +1467,20 @@ pub fn evaluate_decisions(
             })
             .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("box generate: {e}")))?;
             let gen_text = tok_arc.decode(&gen_ids).unwrap_or_default();
-            let (top, bottom, left, right) = parse_box_coords(&gen_text).unwrap_or((0.0, 1.0, 0.0, 1.0));
+            // A truncated or prose decode is not a whole-image box: the wire carries
+            // `confidence: null` for a parsed box and a fallback alike, so a fabricated
+            // full-frame box is byte-identical to a real answer. Same status as the engine
+            // failure above — the server produced no coordinates.
+            let (top, bottom, left, right) = parse_box_coords(&gen_text).ok_or_else(|| {
+                mk_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "box decode produced no parseable coordinates in {} tokens: {:?}",
+                        gen_ids.len(),
+                        gen_text.chars().take(160).collect::<String>(),
+                    ),
+                )
+            })?;
             answers.push(DecisionAnswer::Box {
                 top,
                 bottom,

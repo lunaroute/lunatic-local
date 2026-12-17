@@ -722,21 +722,41 @@ pub fn default_prefix_slots(total_vram_bytes: usize, ctx_len: usize) -> usize {
 /// Per-rank pinned host RAM budget for Tier-2 prefix-cache recurrent anchors and
 /// delta-synced KV bank mirrors (0 disables host-side prefix tiering).
 /// Deterministic across TP/PP ranks: reads `LUNATIC_HOST_CACHE_MB` (total process MiB)
-/// or defaults to `clamp(MemTotal / 6, 512 MiB, 8 GiB)` divided by `tp_size`.
+/// or defaults to `clamp(envelope / 6, 512 MiB, 8 GiB)` divided by `tp_size`, where the
+/// envelope is the smallest of `MemTotal`, `MemAvailable`, and the cgroup memory headroom.
 pub fn host_prefix_cache_budget_bytes(tp_size: usize) -> usize {
+    host_prefix_cache_budget_bytes_net(tp_size, 0)
+}
+
+/// Same as [`host_prefix_cache_budget_bytes`], minus `pinned_bytes` that the calling rank already
+/// keeps in pinned host RAM (a host-mapped `token_embd` table on a < 40 GiB card, say) — the
+/// mlocked embedding pages are charged to the same cgroup, so they must come out of the
+/// allowance instead of sitting on top of it. `LUNATIC_HOST_CACHE_MB` stays exact.
+pub fn host_prefix_cache_budget_bytes_net(tp_size: usize, pinned_bytes: usize) -> usize {
     let div = tp_size.max(1);
     if let Ok(v) = std::env::var("LUNATIC_HOST_CACHE_MB") {
         if let Ok(mb) = v.trim().parse::<usize>() {
             return (mb << 20) / div;
         }
     }
-    let total_mem = read_linux_mem_total_bytes();
-    let proc_budget = if total_mem > 0 {
-        (total_mem / 6).clamp(512 << 20, 8192 << 20)
+    // Pinned pages count against the container's cgroup limit, not only the host's RAM: a
+    // 256 GiB host under a 4 GiB `memory.max` must not hand out an 8 GiB pinned allowance.
+    // A `0` reading means "unknown / no limit", so it is dropped from the min.
+    let envelope = [
+        read_linux_mem_total_bytes(),
+        read_linux_mem_available_bytes(),
+        read_cgroup_mem_headroom_bytes(),
+    ]
+    .into_iter()
+    .filter(|&b| b > 0)
+    .min()
+    .unwrap_or(0);
+    let proc_budget = if envelope > 0 {
+        (envelope / 6).clamp(512 << 20, 8192 << 20)
     } else {
         1024 << 20
     };
-    proc_budget / div
+    (proc_budget / div).saturating_sub(pinned_bytes)
 }
 
 fn read_linux_mem_total_bytes() -> usize {
@@ -751,6 +771,47 @@ fn read_linux_mem_total_bytes() -> usize {
         }
     }
     0
+}
+
+fn read_linux_mem_available_bytes() -> usize {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                return kb.saturating_mul(1024);
+            }
+        }
+    }
+    0
+}
+
+/// Headroom under the process's cgroup memory limit (`memory.max` on v2, `memory.limit_in_bytes`
+/// on v1) net of current charge; `0` when the cgroup sets no limit (v2 `max`, v1 unlimited) or
+/// neither file exists. The mount-namespaced root is the container's own cgroup.
+fn read_cgroup_mem_headroom_bytes() -> usize {
+    const V2_MAX: &str = "/sys/fs/cgroup/memory.max";
+    const V2_CURRENT: &str = "/sys/fs/cgroup/memory.current";
+    const V1_LIMIT: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
+    const V1_USAGE: &str = "/sys/fs/cgroup/memory/memory.usage_in_bytes";
+    fn read_num(path: &str) -> Option<usize> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let t = text.trim();
+        if t.is_empty() || t == "max" {
+            return None;
+        }
+        t.parse::<usize>().ok()
+    }
+    let Some(limit) = read_num(V2_MAX).or_else(|| read_num(V1_LIMIT)) else {
+        return 0;
+    };
+    // cgroup v1 spells "unlimited" as a page-rounded `long` max (~2^63).
+    if limit >= (1usize << 62) {
+        return 0;
+    }
+    let usage = read_num(V2_CURRENT).or_else(|| read_num(V1_USAGE)).unwrap_or(0);
+    limit.saturating_sub(usage)
 }
 
 /// Query minimum total VRAM across the target `TP` device(s) using `cuDeviceTotalMem_v2`

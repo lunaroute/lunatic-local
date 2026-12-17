@@ -102,6 +102,36 @@ fn as_text(v: &Value) -> String {
     }
 }
 
+/// Walk a `tool_result.content` value (string or block array, including nested `tool_result`
+/// blocks) into ordered text/image parts so every image that `parse_messages_mm` counted has a
+/// matching `Qwen4ContentPart::Image` placeholder.
+fn push_qwen4_result_content(res_parts: &mut Vec<Qwen4ContentPart>, content: Option<&Value>) {
+    match content {
+        Some(Value::String(s)) => res_parts.push(Qwen4ContentPart::Text(s.clone())),
+        Some(Value::Array(arr)) => {
+            for x in arr {
+                if let Some(s) = x.as_str() {
+                    res_parts.push(Qwen4ContentPart::Text(s.to_string()));
+                    continue;
+                }
+                let xt = x.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                match xt {
+                    "text" | "input_text" => {
+                        if let Some(t) = x.get("text").and_then(|t| t.as_str()) {
+                            res_parts.push(Qwen4ContentPart::Text(t.to_string()));
+                        }
+                    }
+                    "image" | "image_url" | "input_image" => res_parts.push(Qwen4ContentPart::Image),
+                    "tool_result" => push_qwen4_result_content(res_parts, x.get("content")),
+                    _ => {}
+                }
+            }
+        }
+        Some(other) => res_parts.push(Qwen4ContentPart::Text(as_text(other))),
+        None => {}
+    }
+}
+
 fn parse_tool_arguments(v: Option<&Value>) -> Vec<(String, Value)> {
     let Some(v) = v else { return Vec::new() };
     match v {
@@ -215,35 +245,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                             // Anthropic tool_result.content carries image blocks as well as text;
                             // keeping only `.text` erased the media from tool history.
                             let mut res_parts: Vec<Qwen4ContentPart> = Vec::new();
-                            match b.get("content") {
-                                Some(Value::String(s)) => {
-                                    res_parts.push(Qwen4ContentPart::Text(s.clone()))
-                                }
-                                Some(Value::Array(arr)) => {
-                                    for x in arr {
-                                        if let Some(s) = x.as_str() {
-                                            res_parts.push(Qwen4ContentPart::Text(s.to_string()));
-                                            continue;
-                                        }
-                                        let xt = x.get("type").and_then(|t| t.as_str()).unwrap_or("text");
-                                        match xt {
-                                            "text" | "input_text" => {
-                                                if let Some(t) = x.get("text").and_then(|t| t.as_str()) {
-                                                    res_parts.push(Qwen4ContentPart::Text(t.to_string()));
-                                                }
-                                            }
-                                            "image" | "image_url" | "input_image" => {
-                                                res_parts.push(Qwen4ContentPart::Image)
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                Some(other) => {
-                                    res_parts.push(Qwen4ContentPart::Text(as_text(other)))
-                                }
-                                None => {}
-                            }
+                            push_qwen4_result_content(&mut res_parts, b.get("content"));
                             if res_parts.is_empty() {
                                 res_parts.push(Qwen4ContentPart::Text(String::new()));
                             }
@@ -420,7 +422,10 @@ fn render_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart
     for part in parts {
         match part {
             Qwen4ContentPart::Text(t) => dt(segs, t),
-            Qwen4ContentPart::Image if image_sentinel => dt(segs, crate::IMAGE_SENTINEL),
+            // Real image placeholders are scaffolding, not user data: keep them out of
+            // `guard_data_segment` so literal sentinel text in user content can be escaped
+            // without touching genuine image slots.
+            Qwen4ContentPart::Image if image_sentinel => sp(segs, crate::IMAGE_SENTINEL),
             Qwen4ContentPart::Image => sp(segs, &format!("{VISION_START}{IMAGE_PAD}{VISION_END}")),
             Qwen4ContentPart::Video => sp(segs, &format!("{VISION_START}{VIDEO_PAD}{VISION_END}")),
             Qwen4ContentPart::Audio => sp(segs, &format!("{AUDIO_START}{AUDIO_PAD}{AUDIO_END}")),
@@ -709,14 +714,20 @@ pub fn render_qwen4_tokens_with_hints(
     }
     breakpoints.sort_unstable();
     breakpoints.dedup();
-    let hash_end = first_turn_end.or(base_end).unwrap_or(ids.len()).min(2048).min(ids.len());
     let hints = prefix_cache::PromptHints {
         // Only pin a constant base when there is a real system/tools block (>= 64 tokens),
         // not a bare ~11-token `"Reasoning effort is set to X."` header.
         base_end: base_end.filter(|&b| b >= 64),
         pre_gen_end: None,
         breakpoints,
-        session_key: prefix_cache::session_key_from_tokens(&ids[..hash_end]),
+        // Session identity spans the tokens after the constant base up to the first turn's end:
+        // the turn end is fixed across the session's turns, and skipping the base keeps two
+        // tenants behind a >=2048-token shared base from hashing the same tokens.
+        session_key: crate::http::session_key_from_region(
+            &ids,
+            base_end.unwrap_or(0),
+            first_turn_end.or(base_end).unwrap_or(ids.len()),
+        ),
     };
     Ok((ids, effort, hints))
 }
@@ -797,7 +808,7 @@ pub fn parse_tool_call_markup(raw: &str) -> Option<(String, Map<String, Value>)>
             .strip_prefix("\r\n")
             .or_else(|| after_gt.strip_prefix('\n'))
             .unwrap_or(after_gt);
-        let Some(end_tag) = val_start.find("</parameter>") else { break };
+        let Some(end_tag) = parameter_close(val_start) else { break };
         let raw_val = val_start[..end_tag]
             .strip_suffix("\r\n")
             .or_else(|| val_start[..end_tag].strip_suffix('\n'))
@@ -810,6 +821,34 @@ pub fn parse_tool_call_markup(raw: &str) -> Option<(String, Map<String, Value>)>
         cur = &val_start[end_tag + "</parameter>".len()..];
     }
     Some((name, args))
+}
+
+/// Byte offset of the `</parameter>` that closes the block starting at `val`.
+///
+/// The encoder writes parameter values raw and unescaped, so a value may legitimately contain
+/// `<parameter=...>` and `</parameter>` (a document quoting the tool-call format, say). Taking
+/// the first literal close truncates the value there and then rescans its tail as further
+/// parameters, injecting keys the model never emitted. The encoder emits every block as
+/// `<parameter=K>\nVALUE\n</parameter>\n`, so the real close is the first candidate followed by
+/// a newline and then either the next `<parameter=` header or the end of the body.
+fn parameter_close(val: &str) -> Option<usize> {
+    const CLOSE: &str = "</parameter>";
+    let mut from = 0usize;
+    while let Some(rel) = val[from..].find(CLOSE) {
+        let i = from + rel;
+        let after = &val[i + CLOSE.len()..];
+        // The block ends the body, or the next block starts on a fresh line.
+        if after.trim_start().is_empty() {
+            return Some(i);
+        }
+        if let Some(rest) = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n')) {
+            if rest.starts_with("<parameter=") {
+                return Some(i);
+            }
+        }
+        from = i + CLOSE.len();
+    }
+    None
 }
 
 /// Parse generated Qwen4 assistant token IDs (where `<think>` was already prefilled in the prompt
@@ -954,6 +993,45 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.1.get("flag"), Some(&json!(true)));
         assert_eq!(parsed.1.get("text"), Some(&json!("hello")));
+    }
+
+    #[test]
+    fn qwen4_tool_call_value_keeps_literal_parameter_markup() {
+        // A value that quotes the tool-call format is written raw by the encoder, so its literal
+        // `</parameter>` must not end the value (and must not turn the rest of it into keys).
+        let nested = parse_tool_call_markup(
+            "\n<function=write>\n<parameter=path>\nREADME.md\n</parameter>\n<parameter=contents>\n<parameter=x>v</parameter>\n</parameter>\n</function>\n",
+        )
+        .unwrap();
+        assert_eq!(nested.0, "write");
+        assert_eq!(nested.1.len(), 2);
+        assert_eq!(nested.1.get("path"), Some(&json!("README.md")));
+        assert_eq!(nested.1.get("contents"), Some(&json!("<parameter=x>v</parameter>")));
+
+        let injecting = parse_tool_call_markup(
+            "\n<function=write>\n<parameter=path>\nREADME.md\n</parameter>\n<parameter=contents>\nline1</parameter><parameter=y>foo</parameter>\n</parameter>\n</function>\n",
+        )
+        .unwrap();
+        assert_eq!(injecting.1.len(), 2, "no bogus key may be injected: {:?}", injecting.1);
+        assert_eq!(injecting.1.get("y"), None);
+        assert_eq!(
+            injecting.1.get("contents"),
+            Some(&json!("line1</parameter><parameter=y>foo</parameter>"))
+        );
+
+        // Multi-line value whose own line happens to be the closing tag.
+        let multiline = parse_tool_call_markup(
+            "\n<function=f>\n<parameter=doc>\nline1\n</parameter>\nline2\n</parameter>\n<parameter=n>\n7\n</parameter>\n</function>\n",
+        )
+        .unwrap();
+        assert_eq!(multiline.1.len(), 2);
+        assert_eq!(multiline.1.get("doc"), Some(&json!("line1\n</parameter>\nline2")));
+        assert_eq!(multiline.1.get("n"), Some(&json!(7)));
+
+        // A body whose last block has no trailing newline still closes at its `</parameter>`.
+        let tight = parse_tool_call_markup("\n<function=f>\n<parameter=a>\nx\n</parameter></function>\n").unwrap();
+        assert_eq!(tight.1.len(), 1);
+        assert_eq!(tight.1.get("a"), Some(&json!("x")));
     }
 
     #[test]

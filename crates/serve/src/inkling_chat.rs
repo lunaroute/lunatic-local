@@ -229,6 +229,18 @@ fn dt(segs: &mut Vec<EncodeSegment>, text: &str) {
     }
 }
 
+/// Emit message content as data segments, expanding each genuine `IMAGE_SENTINEL` (inserted by
+/// `parse_rich_messages` for one image block) into an `allow_special` `IMAGE_SENTINEL` segment.
+/// Literal sentinel text typed by the user was escaped at parse time, so it stays in data text.
+fn dt_with_images(segs: &mut Vec<EncodeSegment>, content: &str) {
+    for (i, part) in content.split(crate::IMAGE_SENTINEL).enumerate() {
+        if i > 0 {
+            sp(segs, crate::IMAGE_SENTINEL);
+        }
+        dt(segs, part);
+    }
+}
+
 fn write_sorted_json(v: &Value, out: &mut String) {
     match v {
         Value::Null => out.push_str("null"),
@@ -288,28 +300,29 @@ fn value_to_map(v: Option<&Value>) -> Map<String, Value> {
 
 fn content_value_to_text(v: Option<&Value>) -> String {
     match v {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => crate::escape_literal_sentinels(s),
         Some(Value::Array(blocks)) => {
             let mut out = String::new();
             for b in blocks {
                 if let Some(s) = b.as_str() {
-                    out.push_str(s);
+                    out.push_str(&crate::escape_literal_sentinels(s));
                     continue;
                 }
                 let bt = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                 match bt {
                     "text" | "input_text" => {
                         if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-                            out.push_str(t);
+                            out.push_str(&crate::escape_literal_sentinels(t));
                         }
                     }
                     "image" | "image_url" | "input_image" => out.push_str(crate::IMAGE_SENTINEL),
+                    "tool_result" => out.push_str(&content_value_to_text(b.get("content"))),
                     _ => {}
                 }
             }
             out
         }
-        Some(other) => other.to_string(),
+        Some(other) => crate::escape_literal_sentinels(&other.to_string()),
         None => String::new(),
     }
 }
@@ -341,7 +354,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
         if !sys.is_empty() {
             out.push(InklingMessage {
                 role: "system".to_string(),
-                content: Some(sys.to_string()),
+                content: Some(crate::escape_literal_sentinels(sys)),
                 ..Default::default()
             });
         }
@@ -373,14 +386,14 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
         let mut cache_control = m.get("cache_control").is_some_and(|v| !v.is_null());
         match m.get("content") {
             Some(Value::String(s)) => {
-                text.push_str(s);
+                text.push_str(&crate::escape_literal_sentinels(s));
                 has_content = true;
             }
             Some(Value::Array(blocks)) => {
                 has_content = true;
                 for b in blocks {
                     if let Some(s) = b.as_str() {
-                        text.push_str(s);
+                        text.push_str(&crate::escape_literal_sentinels(s));
                         continue;
                     }
                     let block_cc = b.get("cache_control").is_some_and(|v| !v.is_null());
@@ -391,7 +404,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                     match bt {
                         "text" | "input_text" => {
                             if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-                                text.push_str(t);
+                                text.push_str(&crate::escape_literal_sentinels(t));
                             }
                         }
                         "image" | "image_url" | "input_image" => text.push_str(crate::IMAGE_SENTINEL),
@@ -623,7 +636,7 @@ fn encode_inkling_segments_marked(
             if !skip_empty_assistant {
                 emit_tool_header(&mut segs, role_tok, header_name.as_deref());
                 sp(&mut segs, CONTENT_TEXT);
-                dt(&mut segs, content);
+                dt_with_images(&mut segs, content);
                 sp(&mut segs, END_MESSAGE);
             }
         }
@@ -726,14 +739,20 @@ pub fn render_inkling_tokens_with_hints(
     }
     breakpoints.sort_unstable();
     breakpoints.dedup();
-    let hash_end = first_turn_end.or(base_end).unwrap_or(ids.len()).min(2048).min(ids.len());
     let hints = prefix_cache::PromptHints {
         // Only pin a constant base when there is a real system/tools block (>= 64 tokens),
         // not a bare 15-token `"Thinking effort level: X"` header.
         base_end: base_end.filter(|&b| b >= 64),
         pre_gen_end,
         breakpoints,
-        session_key: prefix_cache::session_key_from_tokens(&ids[..hash_end]),
+        // Session identity spans the tokens after the constant base up to the first turn's end:
+        // the turn end is fixed across the session's turns, and skipping the base keeps two
+        // tenants behind a >=2048-token shared base from hashing the same tokens.
+        session_key: crate::http::session_key_from_region(
+            &ids,
+            base_end.unwrap_or(0),
+            first_turn_end.or(base_end).unwrap_or(ids.len()),
+        ),
     };
     Ok((ids, hints))
 }

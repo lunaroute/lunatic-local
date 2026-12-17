@@ -1925,6 +1925,10 @@ impl Qwen35Gpu {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
+        // Take the pending draft hints before any fallible prefill/restore step: an `Err` must not
+        // leave another request's prediction/shadow tokens attached to this engine.
+        let pred_tokens = self.prediction_tokens.take();
+        let shadow_views = std::mem::take(&mut self.shadow_views);
         if suffix.is_empty() || max_new == 0 {
             return Ok(0);
         }
@@ -1951,8 +1955,6 @@ impl Qwen35Gpu {
         }
         let mut pos = self.tok_hist.len() as u32;
         let mut emitted = 0usize;
-        let pred_tokens = self.prediction_tokens.take();
-        let shadow_views = std::mem::take(&mut self.shadow_views);
         let use_suffix = greedy && self.prefill.is_some() && self.cmd_ver_q6kp_m4.is_some() && suffix_enabled();
         if use_suffix {
             let mut drafter = SuffixDrafter::new(&self.tok_hist)
@@ -2025,6 +2027,10 @@ impl Qwen35Gpu {
         if !self.has_mtp || self.cmd_m2.is_none() || self.cmd_mtp_draft.is_none() {
             return self.generate_stream(gpu, suffix, max_new, None, sink);
         }
+        // Take the pending draft hints before any fallible prefill/restore step: an `Err` must not
+        // leave another request's prediction/shadow tokens attached to this engine.
+        let pred_tokens = self.prediction_tokens.take();
+        let shadow_views = std::mem::take(&mut self.shadow_views);
         if suffix.is_empty() || max_new == 0 {
             return Ok(0);
         }
@@ -2056,8 +2062,6 @@ impl Qwen35Gpu {
         let mut pos = self.tok_hist.len() as u32;
         let mut emitted = 0usize;
         let mut emb_tmp = vec![0.0f32; e];
-        let pred_tokens = self.prediction_tokens.take();
-        let shadow_views = std::mem::take(&mut self.shadow_views);
         let use_suffix = self.prefill.is_some() && self.cmd_ver_q6kp_m4.is_some() && suffix_enabled();
         let mut drafter = if use_suffix {
             Some(

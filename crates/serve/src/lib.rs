@@ -229,6 +229,17 @@ pub struct VisionImage {
 /// Sentinel inserted into rendered prompts where an encoded image's token embeddings go.
 pub const IMAGE_SENTINEL: &str = "\u{E000}LUNATIC_IMG\u{E001}";
 
+/// Rendering of a literal `IMAGE_SENTINEL` typed by a user inside data text. Escaping keeps the
+/// text instead of deleting it, while ensuring `split_prompt_with_images` only ever splits on
+/// placeholders emitted for real images (so every sentinel in a rendered prompt maps to one entry
+/// of the request's image list, in order).
+pub(crate) const IMAGE_SENTINEL_TEXT: &str = "\\u{E000}LUNATIC_IMG\\u{E001}";
+
+/// Neutralize literal sentinel text in a user-data string without deleting it.
+pub(crate) fn escape_literal_sentinels(s: &str) -> String {
+    s.replace(IMAGE_SENTINEL, IMAGE_SENTINEL_TEXT)
+}
+
 /// Private markers emitted by the image-sentinel renderers around `allow_special == false` data
 /// segments that contain special-token-like text. `split_prompt_with_images` encodes guarded
 /// spans without special recognition so literal user text cannot become control tokens.
@@ -244,6 +255,10 @@ pub(crate) fn strip_data_guards(s: &str) -> String {
 }
 
 pub(crate) fn guard_data_segment(text: String) -> String {
+    // Only renderers emit genuine `IMAGE_SENTINEL` placeholders, and they keep them in
+    // `allow_special` segments that never pass through here, so any sentinel left in data text is
+    // literal user content.
+    let text = escape_literal_sentinels(&text);
     fn risky(t: &str) -> bool {
         t.contains("<|")
             || t.contains("<think>")
@@ -255,18 +270,9 @@ pub(crate) fn guard_data_segment(text: String) -> String {
         return text;
     }
     let mut out = String::with_capacity(text.len() + 2 * DATA_GUARD_OPEN.len());
-    for (i, part) in text.split(IMAGE_SENTINEL).enumerate() {
-        if i > 0 {
-            out.push_str(IMAGE_SENTINEL);
-        }
-        if risky(part) && !part.is_empty() {
-            out.push_str(DATA_GUARD_OPEN);
-            out.push_str(part);
-            out.push_str(DATA_GUARD_CLOSE);
-        } else {
-            out.push_str(part);
-        }
-    }
+    out.push_str(DATA_GUARD_OPEN);
+    out.push_str(&text);
+    out.push_str(DATA_GUARD_CLOSE);
     out
 }
 
@@ -922,9 +928,21 @@ impl Engine {
                     ModelGraph::Flint(_) => 0,
                 };
                 if cfg!(target_os = "macos") {
-                    // Lazy UMA vision residency: validate header & `proj_dim` now (<1 ms, 0 MB GPU wired memory),
-                    // materialize `VisionEncoder` GPU buffers only when the first image request arrives!
-                    match gguf::Gguf::open(mp).and_then(|vg| model::vision::VisionConfig::from_gguf(&vg)) {
+                    // Lazy UMA vision residency: validate the projector header, its full tensor
+                    // contract, `proj_dim`, and the coopmat capability now (<1 ms, 0 MB GPU wired
+                    // memory); materialize `VisionEncoder` GPU buffers only when the first image
+                    // request arrives. An unopenable projector is rejected up front instead of
+                    // accepting it as `vision: true` and failing on every image request.
+                    let probe = (|| -> Result<model::vision::VisionConfig> {
+                        if !gpu.coopmat.supported {
+                            bail!("VisionEncoder requires VK_KHR_cooperative_matrix (Intel Xe2/Xe3 XMX)");
+                        }
+                        let vg = gguf::Gguf::open(mp)?;
+                        let vcfg = model::vision::VisionConfig::from_gguf(&vg)?;
+                        vcfg.validate_contract(&vg)?;
+                        Ok(vcfg)
+                    })();
+                    match probe {
                         Ok(vcfg) if expected_proj_dim == 0 || vcfg.proj_dim == expected_proj_dim as usize => {
                             eprintln!(
                                 "lunatic-local: registered lazy vision encoder {} ({:?}, {}L, proj_dim={}, 0 MB UMA until first image)",
@@ -1198,21 +1216,17 @@ impl Engine {
 
     /// Split a rendered prompt containing `n_images` occurrences of `IMAGE_SENTINEL` into `n_images + 1`
     /// tokenized text chunks with model-specific image start/end markers attached cleanly.
+    ///
+    /// Invariant: the rendered prompt contains exactly one `IMAGE_SENTINEL` per supplied image, in
+    /// request order (renderers emit genuine placeholders in `allow_special` segments and escape
+    /// literal sentinel text in user data). A count mismatch is a renderer/protocol bug, so fail
+    /// closed instead of deleting text or splicing the image after the generation header.
     pub fn split_prompt_with_images(&self, prompt: &str, n_images: usize) -> Result<Vec<Vec<u32>>> {
         let dialect = self.model_dialect();
-        let parts: Vec<&str> = prompt.split(IMAGE_SENTINEL).collect();
+        let parts = split_image_sentinel_parts(prompt, n_images)?;
         let mut text_strs: Vec<String> = Vec::with_capacity(n_images + 1);
-        if parts.len() == n_images + 1 {
-            for p in parts {
-                text_strs.push(p.to_string());
-            }
-        } else {
-            // Fallback: place all images at the first sentinel or right after the user header
-            let clean = prompt.replace(IMAGE_SENTINEL, "");
-            text_strs.push(clean);
-            for _ in 0..n_images {
-                text_strs.push(String::new());
-            }
+        for p in parts {
+            text_strs.push(p.to_string());
         }
         // Attach architecture-native vision delimiters around each image slot:
         // - Qwen4 / Qwen3.8: `<|vision_start|>` [IMG] `<|vision_end|>`
@@ -1389,7 +1403,7 @@ impl Engine {
         } else if self.is_qwen4() {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
         } else if self.is_flint() {
-            Self::render_chat_flint(system, messages)
+            Self::render_chat_flint(system, messages, reasoning_effort)
         } else {
             Self::render_chat_effort(system, messages, reasoning_effort)
         }
@@ -1675,7 +1689,11 @@ impl Engine {
         s
     }
 
-    pub fn render_chat_flint(system: Option<&str>, messages: &[(String, String)]) -> String {
+    pub fn render_chat_flint(
+        system: Option<&str>,
+        messages: &[(String, String)],
+        reasoning_effort: Option<&str>,
+    ) -> String {
         let mut s = String::new();
         if let Some(sys) = system {
             s.push_str("<|system|>");
@@ -1691,6 +1709,12 @@ impl Engine {
             }
         }
         s.push_str("<|assistant|>");
+        // Flint's generation prompt normally ends inside an open thinking block; the
+        // non-thinking convention is an empty `<think></think>` pair (same rule as
+        // `chat_effort_scaffold`, same prompt decisions.rs builds for Flint).
+        if !Self::chat_effort_scaffold(reasoning_effort).is_empty() {
+            s.push_str("<think></think>");
+        }
         s
     }
 
@@ -1752,6 +1776,9 @@ pub struct QueuedGenReq {
     pub shadow_views: Vec<Vec<u32>>,
     pub prompt_hints: prefix_cache::PromptHints,
     pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Real prompt token count once the worker knows it: the vision path replaces the HTTP
+    /// handler's text-only estimate with `text chunk tokens + Σ image rows` before prefilling.
+    pub prompt_tokens_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub prefix_report_out: Option<Arc<Mutex<Option<prefix_cache::PrefixReport>>>>,
     /// Worker-side generation failure, read by the HTTP handler after the token stream closes.
     pub error_out: Option<Arc<Mutex<Option<String>>>>,
@@ -1791,6 +1818,56 @@ fn queue_max_wait() -> Option<std::time::Duration> {
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|&s| s.is_finite() && s > 0.0)
         .map(std::time::Duration::from_secs_f64)
+}
+
+/// Split a rendered multimodal prompt into `n_images + 1` text parts around genuine
+/// `IMAGE_SENTINEL` placeholders. A mismatch means the renderer and the image list disagree;
+/// erroring keeps user text intact and prevents placing image embeddings inside the assistant
+/// prefill.
+fn split_image_sentinel_parts<'a>(prompt: &'a str, n_images: usize) -> Result<Vec<&'a str>> {
+    let parts: Vec<&str> = prompt.split(IMAGE_SENTINEL).collect();
+    if parts.len() != n_images + 1 {
+        bail!(
+            "rendered prompt has {} image marker(s) for {n_images} supplied image(s)",
+            parts.len() - 1
+        );
+    }
+    Ok(parts)
+}
+
+/// Publish a request's prefix outcome and mirror it to the opt-in stderr log line.
+fn publish_prefix_report(
+    tok: &Tokenizer,
+    report: prefix_cache::PrefixReport,
+    report_out: &Option<Arc<Mutex<Option<prefix_cache::PrefixReport>>>>,
+) {
+    if log_prefix_enabled() {
+        eprintln!(
+            "{}",
+            report.format_log_line(|ids| tok.decode(ids).unwrap_or_default())
+        );
+    }
+    if let Some(ref out) = report_out {
+        *out.lock().unwrap() = Some(report);
+    }
+}
+
+/// Step constant the cuda c=1 samplers advance by between sampling calls (`next_seed` in the
+/// engine, and the `+ 0x9E37...` the GPU sampler adds inside each call). Batched decode advances
+/// each slot's seed by the same constant so an explicit client seed yields the same sequence
+/// regardless of slot index or arrival order.
+#[cfg(feature = "cuda")]
+const BATCH_SEED_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// A batched request never consults the prefix cache (its KV lives in the multi-slot pool, not the
+/// single-slot arena the cache anchors into), so `cached_tokens = 0` is truthful and the outcome
+/// is attributed as `disabled` at admit time, before the handler can read the report.
+fn publish_batched_disabled_prefix(tok: &Tokenizer, req: &QueuedGenReq) {
+    publish_prefix_report(
+        tok,
+        prefix_cache::PrefixReport::disabled(req.ids.len()),
+        &req.prefix_report_out,
+    );
 }
 
 /// Index of the request to run next: the least uncached work, ties to the earliest queued.
@@ -1941,6 +2018,8 @@ pub fn drain_generation_queue(
             let tx = item.tx;
             let cancel = item.cancel;
             if let Some((prompt_str, img_bytes_list)) = item.mm {
+                // Provisional disabled report (text-only token estimate) until the worker tokenizes
+                // the multimodal chunks and publishes the exact count below.
                 if let Some(ref rep_out) = item.prefix_report_out {
                     *rep_out.lock().unwrap() =
                         Some(prefix_cache::PrefixReport::disabled(item.ids.len()));
@@ -1954,6 +2033,22 @@ pub fn drain_generation_queue(
                         enc_imgs.push(eng.encode_image_bytes(b)?);
                     }
                     let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
+                    // `item.ids` is the sentinel-stripped text encode; the prefill also carries
+                    // the per-image delimiter tokens and one row per encoded image, so report the
+                    // count the engine will actually run instead of that estimate.
+                    let prompt_toks: usize = chunks.iter().map(|c| c.len()).sum::<usize>()
+                        + enc_imgs.iter().map(|i| i.n_tokens).sum::<usize>();
+                    if let Some(ref p_out) = item.prompt_tokens_out {
+                        p_out.store(prompt_toks, std::sync::atomic::Ordering::Release);
+                    }
+                    // Multimodal is a prefix-cache bypass; publish the disabled report and the
+                    // LUNATIC_LOG_PREFIX line here because streaming responses have no header
+                    // channel of their own for it.
+                    publish_prefix_report(
+                        &eng.tok,
+                        prefix_cache::PrefixReport::disabled(prompt_toks),
+                        &item.prefix_report_out,
+                    );
                     eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
                         if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                             return false;
@@ -2028,6 +2123,7 @@ pub fn drain_generation_queue(
         }
 
         // Multi-slot continuous batching path for InklingGpu!
+        let eng_tok = eng.tok.clone();
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan { gpu, graph: ModelGraph::Inkling(ig, _), .. } = &mut eng.backend {
             struct SlotState {
@@ -2060,14 +2156,22 @@ pub fn drain_generation_queue(
                             break;
                         }
                         let req = q.pop_front().unwrap();
-                        if req.tx.is_closed()
-                            || req.cancel.load(std::sync::atomic::Ordering::Acquire)
-                            || req.ids.is_empty()
-                            || req.max_new == 0
-                            || req.ids.len() as u32 >= ig.ctx
-                        {
+                        if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
                             continue;
                         }
+                        if req.ids.is_empty() || req.max_new == 0 || req.ids.len() as u32 >= ig.ctx {
+                            set_gen_error(
+                                &req.error_out,
+                                &format!(
+                                    "prompt length {} / max_new {} cannot be admitted to a batched slot (ctx {})",
+                                    req.ids.len(),
+                                    req.max_new,
+                                    ig.ctx
+                                ),
+                            );
+                            continue;
+                        }
+                        publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
                         let sl = free_slots.pop().unwrap();
                         to_admit.push((sl, req));
                     }
@@ -2090,33 +2194,47 @@ pub fn drain_generation_queue(
                         let pairs: Vec<(usize, &[u32])> = to_admit.iter().map(|(sl, r)| (*sl, r.ids.as_slice())).collect();
                         match ig.prefill_ragged_slots(gpu, &pairs) {
                             Ok((first_toks, _)) => {
-                                for ((sl, req), tok0) in to_admit.into_iter().zip(first_toks) {
-                                    if req.stops.contains(&tok0) || !req.tx.send(tok0).is_ok() || req.max_new <= 1 {
-                                        free_slots.push(sl);
-                                    } else {
-                                        active.push(SlotState {
-                                            slot: sl,
-                                            cur_tok: tok0,
-                                            pos: req.ids.len() as u32,
-                                            emitted: 1,
-                                            max_new: req.max_new,
-                                            stops: req.stops,
-                                            error_out: req.error_out,
-                                            tx: req.tx,
-                                        });
+                                if first_toks.len() != to_admit.len() {
+                                    let msg = format!(
+                                        "prefill_ragged_slots returned {} token(s) for {} request(s)",
+                                        first_toks.len(),
+                                        to_admit.len()
+                                    );
+                                    for (sl, req) in &to_admit {
+                                        set_gen_error(&req.error_out, &msg);
+                                        free_slots.push(*sl);
+                                    }
+                                } else {
+                                    for ((sl, req), tok0) in to_admit.into_iter().zip(first_toks) {
+                                        if req.stops.contains(&tok0) || !req.tx.send(tok0).is_ok() || req.max_new <= 1 {
+                                            free_slots.push(sl);
+                                        } else {
+                                            active.push(SlotState {
+                                                slot: sl,
+                                                cur_tok: tok0,
+                                                pos: req.ids.len() as u32,
+                                                emitted: 1,
+                                                max_new: req.max_new,
+                                                stops: req.stops,
+                                                error_out: req.error_out,
+                                                tx: req.tx,
+                                            });
+                                        }
                                     }
                                 }
                             }
                             Err(e) => {
+                                // Fail only the requests being admitted; already-active slots run on
+                                // step_decode_slots (which surfaces its own errors if the device is
+                                // genuinely broken).
                                 let msg = format!("{e:#}");
                                 eprintln!("prefill_ragged_slots failed: {msg}");
                                 for (_, req) in &to_admit {
                                     set_gen_error(&req.error_out, &msg);
                                 }
-                                for st in &active {
-                                    set_gen_error(&st.error_out, &msg);
+                                for (sl, _) in &to_admit {
+                                    free_slots.push(*sl);
                                 }
-                                break;
                             }
                         }
                     }
@@ -2191,14 +2309,22 @@ pub fn drain_generation_queue(
                             break;
                         }
                         let req = q.pop_front().unwrap();
-                        if req.tx.is_closed()
-                            || req.cancel.load(std::sync::atomic::Ordering::Acquire)
-                            || req.ids.is_empty()
-                            || req.max_new == 0
-                            || req.ids.len() >= slot_ctx_cap
-                        {
+                        if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
                             continue;
                         }
+                        if req.ids.is_empty() || req.max_new == 0 || req.ids.len() >= slot_ctx_cap {
+                            set_gen_error(
+                                &req.error_out,
+                                &format!(
+                                    "prompt length {} / max_new {} cannot be admitted to a batched slot (slot_ctx_cap {})",
+                                    req.ids.len(),
+                                    req.max_new,
+                                    slot_ctx_cap
+                                ),
+                            );
+                            continue;
+                        }
+                        publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
                         let sl = free_slots.pop().unwrap();
                         to_admit.push((sl, req));
                     }
@@ -2218,10 +2344,12 @@ pub fn drain_generation_queue(
                         }
                     }
                     if ok {
+                        // Pass the client seed unchanged so the batched prefill sampler gets the
+                        // same first seed as the c=1 path; slot/arrival jitter broke explicit-seed
+                        // reproducibility. Each later step advances by `BATCH_SEED_STEP` below.
                         let admit_samples: Vec<Option<(cuda::CudaSampleCfg, u64)>> = to_admit
                             .iter()
-                            .enumerate()
-                            .map(|(idx, (sl, r))| {
+                            .map(|(_, r)| {
                                 r.sample.as_ref().map(|(c, seed)| {
                                     (
                                         cuda::CudaSampleCfg {
@@ -2230,7 +2358,7 @@ pub fn drain_generation_queue(
                                             top_p: c.top_p,
                                             min_p: c.min_p,
                                         },
-                                        seed.wrapping_add(((*sl as u64 + 1) ^ (idx as u64 * 0x9E37_79B9)).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                                        *seed,
                                     )
                                 })
                             })
@@ -2245,37 +2373,50 @@ pub fn drain_generation_queue(
                         };
                         match prefill_res {
                             Ok(first_toks) => {
-                                for (((sl, req), tok0), cs) in
-                                    to_admit.into_iter().zip(first_toks).zip(admit_samples)
-                                {
-                                    if req.stops.contains(&tok0) || req.tx.send(tok0).is_err() || req.max_new <= 1 {
-                                        free_slots.push(sl);
-                                    } else {
-                                        let next_cs = cs.map(|(cfg, s)| (cfg, s.wrapping_add(0x9E37_79B9_7F4A_7C15)));
-                                        active.push(CudaSlotState {
-                                            slot: sl,
-                                            cur_tok: tok0,
-                                            pos: req.ids.len(),
-                                            emitted: 1,
-                                            max_new: req.max_new,
-                                            sample: next_cs,
-                                            stops: req.stops,
-                                            error_out: req.error_out,
-                                            tx: req.tx,
-                                        });
+                                if first_toks.len() != to_admit.len() {
+                                    let msg = format!(
+                                        "cuda prefill_ragged_slots returned {} token(s) for {} request(s)",
+                                        first_toks.len(),
+                                        to_admit.len()
+                                    );
+                                    for (sl, req) in &to_admit {
+                                        set_gen_error(&req.error_out, &msg);
+                                        free_slots.push(*sl);
+                                    }
+                                } else {
+                                    for (((sl, req), tok0), cs) in
+                                        to_admit.into_iter().zip(first_toks).zip(admit_samples)
+                                    {
+                                        if req.stops.contains(&tok0) || req.tx.send(tok0).is_err() || req.max_new <= 1 {
+                                            free_slots.push(sl);
+                                        } else {
+                                            let next_cs = cs.map(|(cfg, s)| (cfg, s.wrapping_add(BATCH_SEED_STEP)));
+                                            active.push(CudaSlotState {
+                                                slot: sl,
+                                                cur_tok: tok0,
+                                                pos: req.ids.len(),
+                                                emitted: 1,
+                                                max_new: req.max_new,
+                                                sample: next_cs,
+                                                stops: req.stops,
+                                                error_out: req.error_out,
+                                                tx: req.tx,
+                                            });
+                                        }
                                     }
                                 }
                             }
                             Err(e) => {
+                                // Fail only the requests being admitted; already-active slots keep
+                                // stepping and surface their own errors if the device is broken.
                                 let msg = format!("{e:#}");
                                 eprintln!("cuda prefill_ragged_slots failed: {msg}");
                                 for (_, req) in &to_admit {
                                     set_gen_error(&req.error_out, &msg);
                                 }
-                                for st in &active {
-                                    set_gen_error(&st.error_out, &msg);
+                                for (sl, _) in &to_admit {
+                                    free_slots.push(*sl);
                                 }
-                                break;
                             }
                         }
                     }
@@ -2366,19 +2507,23 @@ pub fn drain_generation_queue(
                     }
                     st.cur_tok = tok;
                     if let Some((_, ref mut seed)) = st.sample {
-                        *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        *seed = seed.wrapping_add(BATCH_SEED_STEP);
                     }
                     next_active.push(st);
                 }
                 active = next_active;
             }
         }
+        let _ = &eng_tok;
     }
 }
 
 #[cfg(test)]
 mod queue_order_tests {
-    use super::{pick_next, pick_next_aged};
+    use super::{
+        escape_literal_sentinels, pick_next, pick_next_aged, split_image_sentinel_parts,
+        IMAGE_SENTINEL, IMAGE_SENTINEL_TEXT,
+    };
     use std::time::Duration;
 
     #[test]
@@ -2403,5 +2548,26 @@ mod queue_order_tests {
         assert_eq!(pick_next_aged(&uncached, &waited, None), Some(1));
         assert_eq!(pick_next_aged(&uncached, &waited, Some(Duration::from_secs(180))), Some(1));
         assert_eq!(pick_next_aged(&uncached, &waited, Some(Duration::from_secs(120))), Some(0));
+    }
+
+    #[test]
+    fn literal_sentinel_escape_preserves_user_text() {
+        let s = format!("before {IMAGE_SENTINEL} after");
+        let e = escape_literal_sentinels(&s);
+        assert_eq!(e.matches(IMAGE_SENTINEL).count(), 0);
+        assert!(e.contains("before") && e.contains("after"));
+        assert!(e.contains(IMAGE_SENTINEL_TEXT));
+    }
+
+    #[test]
+    fn split_image_sentinel_parts_requires_exact_count_and_keeps_text() {
+        let prompt = format!("a{IMAGE_SENTINEL}b");
+        let parts = split_image_sentinel_parts(&prompt, 1).unwrap();
+        assert_eq!(parts, vec!["a", "b"]);
+        // A mismatch fails closed instead of deleting sentinel-like text or splicing an image
+        // after the generation header.
+        let extra = format!("a{IMAGE_SENTINEL}b{IMAGE_SENTINEL}c");
+        assert!(split_image_sentinel_parts(&extra, 1).is_err());
+        assert!(split_image_sentinel_parts(&prompt, 0).is_err());
     }
 }

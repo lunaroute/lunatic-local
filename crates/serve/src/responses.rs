@@ -56,7 +56,29 @@ pub fn responses_input_to_chat(v: &Value) -> Result<(Value, Value), String> {
                 Some(other) => {
                     return Err(format!("unsupported tool type: {other} (only function tools are served)"));
                 }
-                None => {}
+                // A typeless tool object is out of schema but the sibling surfaces type it
+                // `function` (`qwen4_chat::normalize_tools`), so dropping it here silently
+                // removed a tool the other endpoints render; mirror that coercion instead.
+                None => {
+                    if !t.is_object() {
+                        continue;
+                    }
+                    let f = if let Some(f) = t.get("function") {
+                        f.clone()
+                    } else if let Some(inp_schema) = t.get("input_schema") {
+                        let mut f = Map::new();
+                        for k in ["name", "description"] {
+                            if let Some(val) = t.get(k) {
+                                f.insert(k.to_string(), val.clone());
+                            }
+                        }
+                        f.insert("parameters".to_string(), inp_schema.clone());
+                        Value::Object(f)
+                    } else {
+                        t.clone()
+                    };
+                    tools.push(json!({"type": "function", "function": f}));
+                }
             }
         }
     }

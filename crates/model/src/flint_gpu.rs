@@ -427,6 +427,43 @@ struct FlPrefixSlot {
     i_swa_kv_copy: usize,
 }
 
+/// Bounds every `step_batch` argument against the engine's allocation: the batched shaders index
+/// slot pools, the KV position and the token embedding with no clamp of their own, so an
+/// out-of-range value writes another slot's KV or past the pool instead of failing.
+fn check_batch_bounds(
+    n_slots: usize,
+    ctx: u32,
+    vocab: usize,
+    slot_ids: &[usize],
+    toks: &[u32],
+    positions: &[u32],
+) -> Result<()> {
+    let b = slot_ids.len();
+    if b == 0 || b > 16 || toks.len() != b || positions.len() != b {
+        bail!("invalid step_batch size {b}");
+    }
+    if b > n_slots {
+        bail!("step_batch b={b} exceeds n_slots={n_slots}");
+    }
+    for k in 0..b {
+        if slot_ids[k] >= n_slots {
+            bail!("step_batch slot_id {} >= n_slots {n_slots}", slot_ids[k]);
+        }
+        if positions[k] >= ctx {
+            bail!("step_batch pos {} >= ctx {ctx}", positions[k]);
+        }
+        if toks[k] as usize >= vocab {
+            bail!("step_batch token {} >= vocab {vocab}", toks[k]);
+        }
+    }
+    // The batched attention shader decides `is_batched` from `grid.z > 1`, so a single-row batch
+    // reads slot 0's pool and position frame even when the writer packs another slot id.
+    if b == 1 && slot_ids[0] != 0 {
+        bail!("step_batch b=1 must target slot 0, got {}", slot_ids[0]);
+    }
+    Ok(())
+}
+
 pub struct FlintGpu {
     pub cfg: FlintConfig,
     pub ctx: u32,
@@ -444,6 +481,7 @@ pub struct FlintGpu {
     i_frame: usize,
     i_kv_swa: usize,
     swa_kv_bytes: usize,
+    n_slots: usize,
     i_logits: usize,
     i_argmax: usize,
     emb_bytes: Vec<u8>,
@@ -775,6 +813,7 @@ impl FlintGpu {
             i_frame,
             i_kv_swa,
             swa_kv_bytes,
+            n_slots,
             i_logits,
             i_argmax,
             emb_bytes,
@@ -1027,12 +1066,18 @@ impl FlintGpu {
     }
 
     pub fn reset_state(&mut self) {
-        self.tok_hist.clear();
-        self.gpu_kv_tokens.clear();
-        self.last_prefix_hit = 0;
+        self.clear_live_state();
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
         }
+    }
+
+    /// Drop the live sequence shadows, keeping `prefix_slots[].tokens` so the next miss report
+    /// can still attribute against the anchors this engine saved.
+    fn clear_live_state(&mut self) {
+        self.tok_hist.clear();
+        self.gpu_kv_tokens.clear();
+        self.last_prefix_hit = 0;
     }
 
     fn record_kv_written(&mut self, pos0: usize, toks: &[u32]) {
@@ -1127,7 +1172,7 @@ impl FlintGpu {
             false,
         );
         let Some((si, l)) = best else {
-            self.reset_state();
+            self.clear_live_state();
             return Ok(0);
         };
         let src_buf = self.prefix_slots[si].i_swa_kv_copy;
@@ -1279,6 +1324,10 @@ impl FlintGpu {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(f64, f64, usize)> {
+        // Take the pending draft hints before any fallible prefill/restore step: an `Err` must not
+        // leave another request's prediction/shadow tokens attached to this engine.
+        let pred_tokens = self.prediction_tokens.take();
+        let shadow_views = std::mem::take(&mut self.shadow_views);
         if prompt.is_empty() {
             bail!("empty prompt");
         }
@@ -1309,8 +1358,6 @@ impl FlintGpu {
         let mut dec_gpu_secs = 0.0f64;
         let mut emitted = 0usize;
         let use_pld = greedy && self.prefill.is_some() && suffix_enabled();
-        let pred_tokens = self.prediction_tokens.take();
-        let shadow_views = std::mem::take(&mut self.shadow_views);
         if use_pld {
             let mut suffix = SuffixDrafter::new(&self.tok_hist)
                 .with_prediction(pred_tokens.as_deref())
@@ -1349,6 +1396,11 @@ impl FlintGpu {
                         }
                     }
                     if stopped {
+                        // `verify_burst` wrote the whole draft burst into the shadows, but only
+                        // `burst[1..=n_acc]` were accepted and `cur_tok` was emitted at `pos`:
+                        // committed length is `pos + 1`, not `pos`.
+                        self.tok_hist.truncate(pos as usize + 1);
+                        self.gpu_kv_tokens.truncate(pos as usize + 1);
                         break;
                     }
                     suffix.push(cur_tok);
@@ -1409,7 +1461,8 @@ impl FlintGpu {
         Ok((out_toks, secs))
     }
 
-    /// Multi-slot lockstep batched decode (`B = 2..=8` concurrent slots in ONE recorded RDNA 3.5 WMMA command buffer!).
+    /// Multi-slot lockstep batched decode (`B = 1..=16` concurrent slots in ONE recorded RDNA 3.5
+    /// WMMA command buffer!).
     /// Reads shared dense/attention/lm_head weights ONCE across all `B` slots and deduplicates MoE experts!
     pub fn step_batch(
         &mut self,
@@ -1418,10 +1471,15 @@ impl FlintGpu {
         toks: &[u32],
         positions: &[u32],
     ) -> Result<(Vec<u32>, f64)> {
+        check_batch_bounds(
+            self.n_slots,
+            self.ctx,
+            self.cfg.vocab_size as usize,
+            slot_ids,
+            toks,
+            positions,
+        )?;
         let b = slot_ids.len();
-        if b == 0 || b > 16 || toks.len() != b || positions.len() != b {
-            bail!("invalid step_batch size {b}");
-        }
         let e = self.cfg.n_embd as usize;
         let mut h_in = vec![0.0f32; b * e];
         for (bi, &tok) in toks.iter().enumerate() {
@@ -1440,6 +1498,10 @@ impl FlintGpu {
         let secs = pf.run_batch(gpu, b)?;
         let mut out_toks = vec![0u32; b];
         gpu.read_buf(&pf.bufs[pf.i_ver_argmax], bytemuck::cast_slice_mut(&mut out_toks))?;
+        // A batch that wrote slot 0 overwrote the live KV the single-sequence shadow describes.
+        if slot_ids.contains(&0) {
+            self.clear_live_state();
+        }
         Ok((out_toks, secs))
     }
 
@@ -1761,5 +1823,35 @@ impl FlPrefill {
             println!("  {name:20}: {:7.2} ms ({:4.1}%) | {:4} dispatches ({:6.1} us/ea)", ms, 100.0 * ms / sum_ms, cnt, ms * 1e3 / cnt as f64);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_batch_bounds_reject_oob_slot_position_and_token() {
+        // Valid multi-slot call passes untouched.
+        assert!(check_batch_bounds(2, 4096, 151936, &[0, 1], &[5, 6], &[10, 10]).is_ok());
+        // Batch larger than the allocated slot pools.
+        assert!(check_batch_bounds(1, 4096, 151936, &[0, 1], &[5, 6], &[10, 10]).is_err());
+        // Slot id past the pool.
+        assert!(check_batch_bounds(2, 4096, 151936, &[0, 2], &[5, 6], &[10, 10]).is_err());
+        // Position at/after ctx wraps the SWA ring and reads OOB in attention.
+        assert!(check_batch_bounds(2, 4096, 151936, &[0, 1], &[5, 6], &[4096, 10]).is_err());
+        // Token id past vocab would panic in embed_token.
+        assert!(check_batch_bounds(2, 4096, 151936, &[0, 1], &[5, 151936], &[10, 10]).is_err());
+        // Size mismatches.
+        assert!(check_batch_bounds(2, 4096, 151936, &[], &[], &[]).is_err());
+        assert!(check_batch_bounds(2, 4096, 151936, &[0, 1], &[5], &[10, 10]).is_err());
+    }
+
+    #[test]
+    fn step_batch_bounds_single_row_must_target_slot_zero() {
+        // b == 1 makes the attention reader fall back to the single-slot layout (slot 0), so any
+        // other slot id would have the writer and reader disagree on the pool.
+        assert!(check_batch_bounds(4, 4096, 151936, &[0], &[5], &[10]).is_ok());
+        assert!(check_batch_bounds(4, 4096, 151936, &[1], &[5], &[10]).is_err());
     }
 }

@@ -1978,18 +1978,28 @@ impl Qwen35Cuda {
             self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(slice), &self.stream)?;
             let fr = [pos0 as u32, self.live_slot as u32, n_slots, 0u32];
             self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
-            self.launch_trunk_body(m, is_last, false, is_last && self.has_mtp)?;
+            self.launch_trunk_body(m, is_last, false, false)?;
             self.stream.synchronize()?;
+            if is_last && self.has_mtp {
+                // The first MTP draft reads `d_mtp_last_h` row 0 as `h[N-1]`; keep that row alone there so the
+                // prefill layout matches the `verify_batch` layout (row i = h[pos0+i], read at `pos0 = pos-1`).
+                let e = self.full_cfg.n_embd as usize;
+                let src = self.scratch.d_h.ptr() + ((m - 1) * e * 4) as u64;
+                copy_dtod_async(self.scratch.d_mtp_last_h.ptr(), src, e * 4, &self.stream)?;
+            }
             self.record_kv_written(pos0, slice);
             self.tok_hist.extend_from_slice(slice);
 
             if use_mtp {
-                // Prime MTP KV for every prompt token (note: MTP pos i takes `(tok[i+1], h[i])`; for prompt priming
-                // we process pairs `(tok[pos+1], h[pos])` inside this chunk; the last token waits for next_tok!).
+                // MTP KV slot `pos0+j` holds the pair `(tok[pos0+j+1], h[pos0+j])`. Every non-final chunk has
+                // both operands in hand (`ids[off+m]` is the next chunk's first token), so only the final
+                // token of the final chunk is deferred: the first draft at `pos = tok_hist.len()-1` writes it.
                 let e = self.full_cfg.n_embd as usize;
-                for j in 0..m.saturating_sub(1) {
+                let n_pairs = if is_last { m.saturating_sub(1) } else { m };
+                for j in 0..n_pairs {
                     let h_ptr = self.scratch.d_h.ptr() + (j * e * 4) as u64;
-                    let _ = self.run_mtp_step(slice[j + 1], h_ptr, pos0 + j, false)?;
+                    let tok_next = if j + 1 < m { slice[j + 1] } else { ids[off + m] };
+                    let _ = self.run_mtp_step(tok_next, h_ptr, pos0 + j, false)?;
                 }
             }
             off += m;

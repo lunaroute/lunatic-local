@@ -55,7 +55,9 @@ impl HybridPrefixCache {
     }
 
     /// Find the longest cached checkpoint matching a prefix of `ids`.
-    /// When `allow_full_match` is `false`, requires `entry.tokens.len() < ids.len()` unless `entry.last_logits.is_some()`.
+    /// An exact-length match is only usable when the entry carries the logits of a forward pass
+    /// over `ids`: no consumer can serve a full-length restore without them, so it would fall back
+    /// to re-prefilling and must not be reported as a hit.
     fn find_best(&mut self, ids: &[u32], allow_full_match: bool) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None; // (idx, len)
         for (i, e) in self.entries.iter().enumerate() {
@@ -63,7 +65,7 @@ impl HybridPrefixCache {
             if l == 0 || l > ids.len() {
                 continue;
             }
-            if l == ids.len() && !allow_full_match && e.last_logits.is_none() {
+            if l == ids.len() && (!allow_full_match || e.last_logits.is_none()) {
                 continue;
             }
             if ids[..l] == e.tokens[..] && best.map_or(true, |(_, bl)| l > bl) {
@@ -86,7 +88,7 @@ impl HybridPrefixCache {
                 let l = e.tokens.len();
                 l > 0
                     && l <= ids.len()
-                    && (l < ids.len() || allow_full_match || e.last_logits.is_some())
+                    && (l < ids.len() || (allow_full_match && e.last_logits.is_some()))
                     && ids[..l] == e.tokens[..]
             })
             .map(|e| e.tokens.len())
@@ -94,22 +96,17 @@ impl HybridPrefixCache {
             .unwrap_or(0)
     }
 
-    fn find_best_with_report(
-        &mut self,
-        ids: &[u32],
-        allow_full_match: bool,
-    ) -> (Option<usize>, prefix_cache::PrefixReport) {
-        let idx = self.find_best(ids, allow_full_match);
-        let restored = idx.map(|i| self.entries[i].tokens.len()).unwrap_or(0);
-        let report = prefix_cache::build_simple_report(
+    /// Attributed report for a restore of `restored` tokens, so a caller whose restore fell back
+    /// to a shorter anchor can republish a report that matches the state it actually got.
+    fn report_for_restored(&self, ids: &[u32], restored: usize) -> prefix_cache::PrefixReport {
+        prefix_cache::build_simple_report(
             ids,
             restored,
             self.entries.iter().map(|e| e.tokens.as_slice()),
             false,
             false,
             false,
-        );
-        (idx, report)
+        )
     }
 
     fn insert(&mut self, mut entry: HybridPrefixEntry) {
@@ -377,6 +374,13 @@ impl Qwen35MetalEngine {
         start_pos: usize,
         save_final_logits: bool,
     ) -> Result<Vec<f32>> {
+        // A zero-length suffix means no forward pass runs over `ids`, so the logits role buffer
+        // still holds an earlier request's residual; never snapshot that as `PromptEnd`.
+        ensure!(
+            start_pos < ids.len(),
+            "prefill_suffix_and_cache requires a non-empty suffix (start_pos {start_pos} >= len {})",
+            ids.len()
+        );
         // Detect trailing `<think>\n</think>\n\n` boundary so multi-turn chats with `reasoning_effort="none"`
         // save a prefix checkpoint right at `<|im_start|>assistant\n` (before `<think>`), ensuring 100% prefix match on Turn 2+!
         let think_split = self.think_tok_id.and_then(|tid| {
@@ -476,11 +480,12 @@ impl Qwen35MetalEngine {
             self.dec.ctx
         );
         if let Some(idx) = self.cache.find_best(prefix, true) {
-            let (hit_len, has_logits) = (
-                self.cache.entries[idx].tokens.len(),
-                self.cache.entries[idx].last_logits.is_some(),
-            );
-            if hit_len == prefix.len() && has_logits {
+            let hit_len = self.cache.entries[idx].tokens.len();
+            if hit_len == prefix.len() {
+                // Exact-length anchor: its state is already the one a forward pass over `prefix`
+                // wrote, so restore it and stop. Prefilling an empty suffix would republish an
+                // earlier request's logits residual as this entry's `PromptEnd` logits.
+                let _ = self.restore_entry_by_idx(gpu, idx)?;
                 return Ok(hit_len);
             }
             let (restored_len, _) = self.restore_entry_by_idx(gpu, idx)?;
@@ -557,8 +562,7 @@ impl Qwen35MetalEngine {
         self.governor.reset_for_request();
 
         // 1. Restore longest prefix checkpoint or cold prefill via `GpuPrefill`
-        let (best_idx, report) = self.cache.find_best_with_report(ids, true);
-        self.last_prefix_report = report;
+        let best_idx = self.cache.find_best(ids, true);
         let (logits0, cached_tokens) = if let Some(idx) = best_idx {
             let (restored_len, saved_logits) = self.restore_entry_by_idx(gpu, idx)?;
             if restored_len == ids.len() {
@@ -586,6 +590,9 @@ impl Qwen35MetalEngine {
             let l = self.prefill_suffix_and_cache(gpu, g, ids, 0, true)?;
             (l, 0)
         };
+        // Publish the report only once the restore has settled: the `[prefix]` log line and the
+        // `x-lunatic-prefix-*` headers must carry the length this request actually restored.
+        self.last_prefix_report = self.cache.report_for_restored(ids, cached_tokens);
 
         let mut pending = sample::sample(&logits0, &scfg, &mut rng);
         let mut pos = ids.len() as u32;

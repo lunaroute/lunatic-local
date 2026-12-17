@@ -98,7 +98,6 @@ impl InklingPrefixCache {
         need_draft: bool,
     ) -> (Option<usize>, prefix_cache::PrefixReport) {
         let mut best: Option<(usize, usize)> = None;
-        let mut had_mode_mismatch = false;
         for (i, e) in self.entries.iter().enumerate() {
             let l = e.tokens.len();
             if l == 0 || l >= ids.len() {
@@ -108,7 +107,6 @@ impl InklingPrefixCache {
                 continue;
             }
             if need_draft && e.draft.is_none() {
-                had_mode_mismatch = true;
                 continue;
             }
             if best.map_or(true, |(_, bl)| l > bl) {
@@ -116,20 +114,31 @@ impl InklingPrefixCache {
             }
         }
         let restored = best.map(|(_, l)| l).unwrap_or(0);
-        let report = prefix_cache::build_simple_report(
-            ids,
-            restored,
-            self.entries.iter().map(|e| e.tokens.as_slice()),
-            had_mode_mismatch && restored == 0,
-            false,
-            false,
-        );
+        let report = self.report_for(ids, restored, need_draft);
         let idx = best.map(|(i, _)| {
             self.tick += 1;
             self.entries[i].last_used_tick = self.tick;
             i
         });
         (idx, report)
+    }
+
+    /// Attributed report for a restore of `restored` tokens. `restored == 0` after a failed
+    /// restore, so a published report never claims tokens the request did not get.
+    fn report_for(&self, ids: &[u32], restored: usize, need_draft: bool) -> prefix_cache::PrefixReport {
+        let had_mode_mismatch = need_draft
+            && self.entries.iter().any(|e| {
+                let l = e.tokens.len();
+                l > 0 && l < ids.len() && ids[..l] == e.tokens[..] && e.draft.is_none()
+            });
+        prefix_cache::build_simple_report(
+            ids,
+            restored,
+            self.entries.iter().map(|e| e.tokens.as_slice()),
+            had_mode_mismatch && restored == 0,
+            false,
+            false,
+        )
     }
 
     fn reusable_len(&self, ids: &[u32], need_draft: bool) -> usize {
@@ -1805,6 +1814,10 @@ impl InklingGpu {
                         ds.reset(gpu)?;
                     }
                     self.last_prefix_len.set(0);
+                    // Republish for the cold state this request actually got: the lookup report was
+                    // frozen before the restore attempt and would otherwise claim the lost anchor.
+                    *self.last_prefix_report.borrow_mut() =
+                        self.prefix_cache.borrow().report_for(ids, 0, need_draft);
                     return Ok(0);
                 }
             }
@@ -3307,32 +3320,37 @@ impl InklingGpu {
         Ok(out)
     }
 
-    /// Single-pass evaluation returning `(softcapped_final_logits[..vocab_unpadded], cached_tokens=0)`.
+    /// Single-pass evaluation returning `(softcapped_final_logits[..vocab_unpadded], cached_tokens)`.
+    /// Restores the longest cached strict prefix first, so `/v1/decisions` and `/v1/systemone`
+    /// report the same `cached_tokens` as the CUDA Inkling port (`prefill_ex` + `last_prefix_hit`).
     pub fn eval_logits(&self, gpu: &Gpu, g: &Gguf, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() {
             bail!("empty prompt");
         }
-        self.reset_state(gpu)?;
+        let prefix = self.restore_prefix_or_reset(gpu, None, ids)?;
+        let suffix = &ids[prefix..];
         let mut last_slot = 0usize;
-        if ids.len() >= 16 {
-            let _ = self.prefill(gpu, ids, 0, true)?;
+        // A restored prefix forces the GEMM prefill path even for a tiny suffix: the restored KV
+        // rows were written by a GEMM prefill, and GEMV-stepped KV is not bit-identical to it.
+        if suffix.len() >= 16 || prefix > 0 {
+            let _ = self.prefill(gpu, suffix, prefix as u32, true)?;
         } else {
             let mut pos = 0usize;
             if self.batch_m > 1 {
-                while pos + self.batch_m <= ids.len() {
-                    let _ = self.step_batch(gpu, &ids[pos..pos + self.batch_m], pos as u32)?;
+                while pos + self.batch_m <= suffix.len() {
+                    let _ = self.step_batch(gpu, &suffix[pos..pos + self.batch_m], pos as u32)?;
                     self.commit_conv(gpu, self.batch_m)?;
                     last_slot = self.batch_m - 1;
                     pos += self.batch_m;
                 }
             }
-            while pos < ids.len() {
-                let _ = self.step(gpu, g, ids[pos], pos as u32)?;
+            while pos < suffix.len() {
+                let _ = self.step(gpu, g, suffix[pos], pos as u32)?;
                 last_slot = 0;
                 pos += 1;
             }
         }
-        Ok((self.read_softcapped_logits_slot(gpu, last_slot)?, 0))
+        Ok((self.read_softcapped_logits_slot(gpu, last_slot)?, prefix))
     }
 
     /// Streaming generation (chunked GEMM prefill + decode) matching `GpuDecode`'s sink interface for `crates/serve`.

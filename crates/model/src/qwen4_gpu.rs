@@ -2544,6 +2544,20 @@ impl Qwen4Gpu {
         self.live_bank_idx = None;
         self.live_restored_len = 0;
         self.clear_restored_exact();
+        self.clear_pending_live_anchors();
+        self.gpu_df2_kv_tokens.clear();
+        if let Some(ref df2) = self.dflash2 {
+            df2.reset_state(gpu)?;
+        }
+
+        Ok(())
+    }
+
+    /// Drop mid-prefill anchors whose attention KV was never bound to a bank (`PendingLive`).
+    /// They are unusable by `best_prefix_with_report` (the lookup arm rejects them), and the only
+    /// producer that can make them restorable is `save_prefix_ckpt_exact`'s binding loop, so any
+    /// that survive an abort/sweep are strandable slot occupants.
+    fn clear_pending_live_anchors(&mut self) {
         for ps in &mut self.prefix_slots {
             if ps.bank == AnchorBank::PendingLive {
                 ps.tokens.clear();
@@ -2552,12 +2566,6 @@ impl Qwen4Gpu {
                 ps.exact_logits = None;
             }
         }
-        self.gpu_df2_kv_tokens.clear();
-        if let Some(ref df2) = self.dflash2 {
-            df2.reset_state(gpu)?;
-        }
-
-        Ok(())
     }
 
     fn record_df2_kv_written(&mut self, pos0: usize, toks: &[u32]) {
@@ -2649,6 +2657,19 @@ impl Qwen4Gpu {
                 }) {
                     return Some(i);
                 }
+            }
+        }
+        // 3c. Prefer a `PendingLive` slot that this save's binding loop is guaranteed to clear
+        //     (its tokens are not a prefix of `tok_hist[..len]`): reusing it costs no live anchor.
+        if bank_plan.is_some() {
+            if let Some(i) = self.prefix_slots.iter().position(|s| {
+                if s.bank != AnchorBank::PendingLive || s.tokens.is_empty() {
+                    return false;
+                }
+                let al = s.tokens.len();
+                !(al <= len && al <= self.tok_hist.len() && self.tok_hist[..al] == s.tokens[..])
+            }) {
+                return Some(i);
             }
         }
 
@@ -3141,7 +3162,9 @@ impl Qwen4Gpu {
                         && self.gpu_mtp_kv_tokens[..l] == ps.tokens[..l];
                     (tok_ok, m_ok)
                 }
-                AnchorBank::PendingLive => (false, false),
+                // Mid-prefill anchor whose KV never synced to a bank: unusable here, but nothing
+                // was evicted, so it must not be attributed as `KvEvicted`.
+                AnchorBank::PendingLive => continue,
             };
             if !trunk_kv_ok {
                 had_kv_evicted = true;
@@ -3591,6 +3614,7 @@ impl Qwen4Gpu {
 
         while off < prompt.len() {
             if self.is_cancelled() {
+                self.clear_pending_live_anchors();
                 bail!("generation cancelled during prefill");
             }
             let rem = prompt.len() - off;
@@ -3903,6 +3927,10 @@ impl Qwen4Gpu {
                 for (i, &tok) in suffix.iter().enumerate() {
                     let p = pos0 + i as u32;
                     let _ = self.step(gpu, tok, p)?;
+                    if let Some(ref df2) = self.dflash2 {
+                        df2.commit_staged_taps(gpu, 1, p)?;
+                        self.record_df2_kv_written(p as usize, &[tok]);
+                    }
                     if keep_mtp {
                         let _ = self.mtp_catchup_staged(gpu, tok, p);
                         let _ = gpu.submit_recorded(&self.cmd_copy_res_to_mtp[0]);
@@ -3937,9 +3965,17 @@ impl Qwen4Gpu {
             let _ = self.prefill_fast(gpu, suffix, false)?;
         } else {
             for (i, &tok) in suffix.iter().enumerate() {
-                let _ = self.step(gpu, tok, pos0 + i as u32)?;
+                let p = pos0 + i as u32;
+                let _ = self.step(gpu, tok, p)?;
+                if let Some(ref df2) = self.dflash2 {
+                    df2.commit_staged_taps(gpu, 1, p)?;
+                    self.record_df2_kv_written(p as usize, &[tok]);
+                }
             }
         }
+        // `eval_logits` never syncs a prompt-end anchor, so any mid-prefill `PendingLive` anchors
+        // its `prefill_fast` call planted can never be bound; sweep them instead of stranding slots.
+        self.clear_pending_live_anchors();
         let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
         self.read_full_logits(gpu, &mut logits)?;
         Ok((logits, hit))

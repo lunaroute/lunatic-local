@@ -500,7 +500,10 @@ impl CacheConfig {
         };
         Self {
             n_conv_banks,
-            has_base_bank,
+            // `PinnedBase` anchors are the base bank's only writer, so a pool that can never
+            // hold one (`max_pinned_bases == 0`, i.e. `n_anchors < 2`) must not advertise or
+            // allocate a base bank it can never populate.
+            has_base_bank: has_base_bank && max_pinned_bases > 0,
             n_anchors,
             max_pinned_bases,
         }
@@ -567,6 +570,16 @@ pub struct PrefixCacheIndex {
 
 impl PrefixCacheIndex {
     pub fn new(cfg: CacheConfig) -> Self {
+        // Enforce the same invariant for hand-built `CacheConfig` literals: no pinned capacity
+        // means no base bank, so `config()`, `base_bank_id()` and `banks()` never disagree.
+        let cfg = if cfg.max_pinned_bases == 0 {
+            CacheConfig {
+                has_base_bank: false,
+                ..cfg
+            }
+        } else {
+            cfg
+        };
         let mut banks = Vec::with_capacity(cfg.n_conv_banks + usize::from(cfg.has_base_bank));
         for _ in 0..cfg.n_conv_banks {
             banks.push(KvBankMeta::new(false));
@@ -998,17 +1011,26 @@ impl PrefixCacheIndex {
                     && !b.tokens.is_empty()
                     && b.tokens.len() < len
                     && tok_hist[..b.tokens.len()] == b.tokens[..];
-                if b.tokens.is_empty() || already_covered || pure_ext {
+                if b.tokens.is_empty() {
                     admit_to_base_bank = true;
-                } else {
+                } else if seen_cnt >= 2 {
+                    // The one-off guard applies to covering and extending variants too: they
+                    // would rewrite the sole pinned anchor's key (and, for an extension, the
+                    // resident base bytes) on behalf of a base seen exactly once.
                     let stale = self.tick.saturating_sub(b.last_used_tick) >= 16
                         && len.saturating_mul(2) >= b.tokens.len();
-                    if seen_cnt >= 2 && (seen_cnt >= self.base_bank_hits || stale) {
+                    if already_covered || pure_ext || seen_cnt >= self.base_bank_hits || stale {
                         admit_to_base_bank = true;
                     } else {
                         eff_kind = AnchorKind::Structural;
                     }
+                } else {
+                    eff_kind = AnchorKind::Structural;
                 }
+            } else if self.cfg.max_pinned_bases == 0 {
+                // No slot can ever hold a `PinnedBase` anchor, so this save belongs to neither
+                // a base bank nor a pinned slot: store it as `Structural` instead of dropping it.
+                eff_kind = AnchorKind::Structural;
             }
         }
 
@@ -1094,9 +1116,20 @@ impl PrefixCacheIndex {
             && existing.tokens[..] == tok_hist[..len];
 
         let (copy_recurrent, copy_aux, final_has_aux) = if exact_same {
-            // Identical token prefix -> recurrent state is identical! Only copy aux if upgrading false -> true.
-            let upgrade_aux = eff_aux_ok && !existing.has_aux;
-            (false, upgrade_aux, existing.has_aux || eff_aux_ok)
+            // Identical token prefix -> recurrent state is identical! Only copy aux if upgrading
+            // false -> true. Re-derive the aux claim from the store that actually backs the
+            // anchor: a raw `has_aux` can outlive the bank aux bytes it described, and
+            // propagating it into `bank.aux_kv_len` would advertise aux that was never DMA'd.
+            let backed_aux = match existing.backing {
+                AnchorBacking::PendingLive => {
+                    existing.has_aux
+                        && self.live_aux_kv_tokens.len() >= len
+                        && self.live_aux_kv_tokens[..len] == tok_hist[..len]
+                }
+                _ => self.anchor_kv_validity(existing).1,
+            };
+            let upgrade_aux = eff_aux_ok && !backed_aux;
+            (false, upgrade_aux, backed_aux || eff_aux_ok)
         } else {
             (true, eff_aux_ok, eff_aux_ok)
         };
@@ -1171,7 +1204,10 @@ impl PrefixCacheIndex {
                     bank.tokens.extend_from_slice(&tok_hist[..len]);
                 }
             }
-            if plan.final_has_aux {
+            // `bank.aux_kv_len` records aux bytes a real aux DMA (or the untouched resident
+            // bank) actually holds; the anchor's `final_has_aux` claim never authorizes bytes
+            // the bank does not have.
+            if bs.sync_aux_from.is_some() {
                 bank.aux_kv_len = bank.aux_kv_len.max(len);
             } else if !covering {
                 bank.aux_kv_len = bank.aux_kv_len.min(bs.sync_from);
@@ -1195,12 +1231,16 @@ impl PrefixCacheIndex {
             } else {
                 self.live_bank_idx = Some(bi);
                 self.live_restored_len = len;
+                let bank_aux_kv_len = self.banks[bi].aux_kv_len;
                 // Bind any mid-prefill `PendingLive` anchors from this request directly to `Bank(bi)`.
                 for a in &mut self.anchors {
                     if a.backing == AnchorBacking::PendingLive {
                         let al = a.tokens.len();
                         if al > 0 && al <= len && tok_hist[..al] == a.tokens[..] {
                             a.backing = AnchorBacking::Bank(bi);
+                            // The bank may hold aux for less than `al` after a trunk-only sync,
+                            // so the anchor's aux claim cannot outlive the bytes behind it.
+                            a.has_aux = a.has_aux && bank_aux_kv_len >= al;
                         } else {
                             a.tokens.clear();
                             a.has_aux = false;
@@ -1213,13 +1253,17 @@ impl PrefixCacheIndex {
         }
 
         // If `kind == PinnedBase` was NOT admitted to `base_bank`, store it as `Structural` so it
-        // does not take up a `PinnedBase` protection slot on a churnable conversation bank.
-        let effective_commit_kind =
-            if kind == AnchorKind::PinnedBase && !matches!(plan.bank_sync, Some(bs) if bs.is_base_bank) && self.base_bank_id().is_some() {
-                AnchorKind::Structural
-            } else {
-                kind
-            };
+        // does not take up a `PinnedBase` protection slot on a churnable conversation bank. The
+        // same demotion applies when the pool has no pinned capacity at all (mirroring
+        // `plan_save`), otherwise the commit would pin an anchor no `PinnedBase` save may own.
+        let effective_commit_kind = if kind == AnchorKind::PinnedBase
+            && !matches!(plan.bank_sync, Some(bs) if bs.is_base_bank)
+            && (self.base_bank_id().is_some() || self.cfg.max_pinned_bases == 0)
+        {
+            AnchorKind::Structural
+        } else {
+            kind
+        };
         let a = &mut self.anchors[plan.anchor_slot];
         let upgraded_kind = if !a.tokens.is_empty() && a.tokens[..] == tok_hist[..len] {
             a.kind.max(effective_commit_kind)
@@ -1381,6 +1425,27 @@ impl PrefixCacheIndex {
             }
         }
 
+        // 3c. Prefer a `PendingLive` slot that this save's binding loop is guaranteed to clear
+        //     (its tokens are not a prefix of the incoming `tok_hist`): reusing it costs no live
+        //     anchor. The binding loop runs for every non-base conv-bank sync regardless of
+        //     whether any bytes are DMA'd, so this covers the covering case (`sync_from ==
+        //     sync_to`) too. No `eligible` kind filter applies: the slot is wiped either way, so
+        //     reusing it is strictly better than evicting a restorable anchor.
+        if let Some(bs) = bank_sync {
+            if !bs.is_base_bank {
+                if let Some(i) = self.anchors.iter().position(|a| {
+                    !a.is_empty()
+                        && a.backing == AnchorBacking::PendingLive
+                        && {
+                            let al = a.tokens.len();
+                            al > len || tok_hist[..al] != a.tokens[..]
+                        }
+                }) {
+                    return Some(i);
+                }
+            }
+        }
+
         // 4. Compute per-bank anchor counts and per-session tip slots so eviction protects
         //    each bank's sole anchor and each active session's newest tip when alternatives exist.
         let mut bank_counts = vec![0usize; self.banks.len()];
@@ -1410,6 +1475,10 @@ impl PrefixCacheIndex {
                     && !other.is_empty()
                     && other.kind != AnchorKind::PinnedBase
                     && other.session_key == Some(sk)
+                    // Only a newer anchor of at least this priority retires it as the session's
+                    // tip: an opportunistic `GenEnd` (or interior `Periodic`) appended to the
+                    // same turn must never demote the session's `PromptEnd` tip.
+                    && other.kind >= a.kind
                     && other.last_used_tick > a.last_used_tick
             })
         };
@@ -2187,5 +2256,305 @@ mod tests {
             idx.plan_save(&p, AnchorKind::GenEnd, true, Some(1), false).is_none(),
             "GenEnd must never evict Periodic or PromptEnd"
         );
+    }
+
+    /// An anchor's `has_aux` may not outlive the bank aux bytes it described, and a bank may
+    /// not be credited aux bytes that no DMA wrote: both would make `plan_restore` serve stale
+    /// aux to the speculative head and report `degraded_spec = false`.
+    #[test]
+    fn pending_live_binding_and_exact_resave_never_fabricate_bank_aux() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(1, false, 4));
+
+        // A: bank 0 holds an aux-valid 32-token sequence.
+        let t = seq(1, 32);
+        idx.record_live_written(0, &t, true);
+        let pa = idx
+            .plan_save(&t, AnchorKind::PromptEnd, true, Some(1), true)
+            .unwrap();
+        idx.pre_invalidate_for_save(&pa);
+        idx.commit_save(&pa, &t, AnchorKind::PromptEnd, Some(1), true, false);
+        assert_eq!(idx.banks()[0].aux_kv_len, 32);
+
+        // B: a mid-prefill (bank-unsynced) anchor carrying aux.
+        let x = seq(100, 16);
+        idx.on_live_reset();
+        idx.record_live_written(0, &x, true);
+        let p_pend = idx
+            .plan_save(&x, AnchorKind::Periodic, true, Some(2), false)
+            .unwrap();
+        assert_eq!(p_pend.target_backing, AnchorBacking::PendingLive);
+        idx.commit_save(&p_pend, &x, AnchorKind::Periodic, Some(2), false, false);
+        let pend_slot = p_pend.anchor_slot;
+        assert!(idx.anchors()[pend_slot].has_aux);
+
+        // C: a trunk-only PromptEnd save of X+Z overwrites bank 0 from token 0 and binds the
+        // PendingLive anchor to bank 0 — the bank now holds no aux for it at all.
+        let mut xz = x.clone();
+        xz.extend(seq(300, 8));
+        idx.record_live_written(16, &xz[16..], false);
+        let pc = idx
+            .plan_save(&xz, AnchorKind::PromptEnd, false, Some(2), true)
+            .unwrap();
+        idx.pre_invalidate_for_save(&pc);
+        idx.commit_save(&pc, &xz, AnchorKind::PromptEnd, Some(2), true, false);
+        assert_eq!(idx.banks()[0].aux_kv_len, 0);
+        assert_eq!(idx.anchors()[pend_slot].backing, AnchorBacking::Bank(0));
+        assert!(
+            !idx.anchors()[pend_slot].has_aux,
+            "a bound anchor must not keep aux the bank no longer holds"
+        );
+
+        // D: re-saving exactly that length trunk-only must not promote bank aux back to 16.
+        idx.on_live_reset();
+        idx.record_live_written(0, &x, false);
+        let pd = idx
+            .plan_save(&x, AnchorKind::Periodic, false, Some(2), true)
+            .unwrap();
+        assert_eq!(pd.anchor_slot, pend_slot);
+        assert!(!pd.final_has_aux);
+        idx.pre_invalidate_for_save(&pd);
+        idx.commit_save(&pd, &x, AnchorKind::Periodic, Some(2), false, false);
+        assert_eq!(idx.banks()[0].aux_kv_len, 0, "no aux DMA -> no aux bytes claimed");
+
+        // E: the restore must report the truth instead of consuming stale aux.
+        let mut prompt = x.clone();
+        prompt.extend(seq(500, 16));
+        let (r, rep) = idx.plan_restore(&prompt, true, true, false);
+        let r = r.expect("trunk hit");
+        assert_eq!(r.len, 16);
+        assert!(!r.restore_aux);
+        assert!(rep.degraded_spec);
+    }
+
+    /// `commit_save`'s binding loop clears every `PendingLive` anchor that is not a prefix of the
+    /// incoming save, so that slot must be the first victim — never a still-restorable Bank anchor.
+    #[test]
+    fn doomed_pending_live_slot_is_reused_before_a_restorable_bank_anchor() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(2, true, 4));
+        // Slot 0: PinnedBase on the base bank.
+        let base = seq(1, 32);
+        idx.record_live_written(0, &base, true);
+        let pb = idx
+            .plan_save(&base, AnchorKind::PinnedBase, true, Some(1), false)
+            .unwrap();
+        idx.pre_invalidate_for_save(&pb);
+        idx.commit_save(&pb, &base, AnchorKind::PinnedBase, Some(1), false, false);
+        assert_eq!(
+            idx.anchors()[pb.anchor_slot].backing,
+            AnchorBacking::Bank(idx.base_bank_id().unwrap())
+        );
+
+        // Slots 1 + 2: session B's Structural(40) and PromptEnd(64) share conv bank 0.
+        idx.on_live_reset();
+        let b64 = seq(500, 64);
+        idx.record_live_written(0, &b64[..40], true);
+        let b_struct = idx
+            .plan_save(&b64[..40], AnchorKind::Structural, true, Some(2), false)
+            .unwrap();
+        idx.commit_save(&b_struct, &b64[..40], AnchorKind::Structural, Some(2), false, false);
+        idx.record_live_written(40, &b64[40..], true);
+        let b_end = idx
+            .plan_save(&b64, AnchorKind::PromptEnd, true, Some(2), true)
+            .unwrap();
+        idx.pre_invalidate_for_save(&b_end);
+        idx.commit_save(&b_end, &b64, AnchorKind::PromptEnd, Some(2), true, false);
+        assert_eq!(idx.anchors()[b_struct.anchor_slot].backing, AnchorBacking::Bank(0));
+
+        // Slot 3: a bank-unsynced PendingLive PromptEnd(80) that the next save dooms.
+        let c80 = seq(700, 80);
+        idx.on_live_reset();
+        idx.record_live_written(0, &c80, true);
+        let c_pend = idx
+            .plan_save(&c80, AnchorKind::PromptEnd, true, Some(3), false)
+            .unwrap();
+        assert_eq!(c_pend.target_backing, AnchorBacking::PendingLive);
+        idx.commit_save(&c_pend, &c80, AnchorKind::PromptEnd, Some(3), false, false);
+        let doomed_slot = c_pend.anchor_slot;
+
+        // Session B's next turn restores PromptEnd(64) and extends bank 0 to 96.
+        let mut b96 = b64.clone();
+        b96.extend(seq(900, 32));
+        let (r, _) = idx.plan_restore(&b96, true, true, false);
+        let r = r.unwrap();
+        assert_eq!(r.len, 64);
+        idx.commit_restore(&r, &b96);
+        idx.record_live_written(64, &b96[64..], true);
+        let op = idx
+            .plan_save(&b96, AnchorKind::PromptEnd, true, Some(2), true)
+            .unwrap();
+        assert_eq!(
+            op.anchor_slot, doomed_slot,
+            "the doomed PendingLive slot must be the victim, not a restorable Bank anchor"
+        );
+        idx.pre_invalidate_for_save(&op);
+        idx.commit_save(&op, &b96, AnchorKind::PromptEnd, Some(2), true, false);
+
+        // Session B's Structural(40) anchor is still restorable after a mutation at token 50.
+        let mut mutated = b64.clone();
+        mutated[50] = 4242;
+        let (rm, rep) = idx.plan_restore(&mutated, true, true, false);
+        assert_eq!(rm.expect("Structural(40) survived").len, 40);
+        assert_eq!(rep.reason, MissReason::PrefixHit);
+    }
+
+    /// The session tip is the highest-priority anchor, not the newest tick: a `GenEnd` appended
+    /// after the turn must not demote the session's `PromptEnd`.
+    #[test]
+    fn gen_end_does_not_steal_session_tip_protection_from_prompt_end() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(3, false, 4));
+        let mut gen_slots = Vec::new();
+        for (sess, start) in [(1u64, 1u32), (2u64, 500u32)] {
+            idx.on_live_reset();
+            let p200 = seq(start, 200);
+            idx.record_live_written(0, &p200, true);
+            let pe = idx
+                .plan_save(&p200, AnchorKind::PromptEnd, true, Some(sess), true)
+                .unwrap();
+            idx.pre_invalidate_for_save(&pe);
+            idx.commit_save(&pe, &p200, AnchorKind::PromptEnd, Some(sess), true, false);
+
+            let mut p220 = p200.clone();
+            p220.extend(seq(start + 1000, 20));
+            idx.record_live_written(200, &p220[200..], true);
+            let ge = idx
+                .plan_save(&p220, AnchorKind::GenEnd, true, Some(sess), true)
+                .unwrap();
+            idx.pre_invalidate_for_save(&ge);
+            idx.commit_save(&ge, &p220, AnchorKind::GenEnd, Some(sess), false, false);
+            gen_slots.push(ge.anchor_slot);
+        }
+
+        // Session C's PromptEnd lands on the still-empty third conv bank; all 4 slots are full.
+        idx.on_live_reset();
+        let c200 = seq(900, 200);
+        idx.record_live_written(0, &c200, true);
+        let c_pe = idx
+            .plan_save(&c200, AnchorKind::PromptEnd, true, Some(3), true)
+            .unwrap();
+        assert_eq!(
+            c_pe.anchor_slot, gen_slots[0],
+            "the victim must be session A's opportunistic GenEnd, not its PromptEnd tip"
+        );
+        idx.pre_invalidate_for_save(&c_pe);
+        idx.commit_save(&c_pe, &c200, AnchorKind::PromptEnd, Some(3), true, false);
+
+        // Session A's PromptEnd(200) tip is still restorable.
+        let mut a_next = seq(1, 200);
+        a_next.extend(seq(4000, 20));
+        let (ra, rep) = idx.plan_restore(&a_next, true, true, false);
+        assert_eq!(ra.expect("session A PromptEnd tip survived").len, 200);
+        assert_eq!(rep.reason, MissReason::PrefixHit);
+    }
+
+    /// `seen_count == 1` never clobbers an occupied hot `base_bank`: covering and extending
+    /// variants of the resident base hit the same one-off guard as an unrelated base.
+    #[test]
+    fn one_off_base_variant_never_clobbers_hot_pinned_base() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(2, true, 2));
+        let base = seq(1, 128);
+
+        idx.record_live_written(0, &base, true);
+        let hot = idx
+            .plan_save(&base, AnchorKind::PinnedBase, true, Some(1), false)
+            .unwrap();
+        assert!(hot.bank_sync.unwrap().is_base_bank);
+        idx.pre_invalidate_for_save(&hot);
+        idx.commit_save(&hot, &base, AnchorKind::PinnedBase, Some(1), false, false);
+        let base_bank = idx.base_bank_id().unwrap();
+        assert_eq!(idx.banks()[base_bank].tokens, base[..]);
+
+        let mut hot_next = base.clone();
+        hot_next.extend(seq(900, 40));
+        assert_eq!(
+            idx.plan_restore(&hot_next, true, true, false).0.map(|r| r.len),
+            Some(128)
+        );
+
+        // One-off (seen once) *superset* of the hot base.
+        idx.on_live_reset();
+        let mut superset = base.clone();
+        superset.extend(seq(2000, 32));
+        idx.record_live_written(0, &superset, true);
+        let p_sup = idx
+            .plan_save(&superset, AnchorKind::PinnedBase, true, Some(9), false)
+            .unwrap();
+        assert!(
+            p_sup.bank_sync.is_none(),
+            "one-off base variant must not sync the occupied base bank"
+        );
+        assert_ne!(p_sup.anchor_slot, hot.anchor_slot);
+        idx.pre_invalidate_for_save(&p_sup);
+        idx.commit_save(&p_sup, &superset, AnchorKind::PinnedBase, Some(9), false, false);
+        assert_eq!(idx.banks()[base_bank].tokens, base[..]);
+        assert_eq!(
+            idx.plan_restore(&hot_next, true, true, false).0.map(|r| r.len),
+            Some(128)
+        );
+
+        // One-off (seen once) *shorter covering* variant of the hot base.
+        idx.on_live_reset();
+        let shorter = base[..64].to_vec();
+        idx.record_live_written(0, &shorter, true);
+        let p_short = idx
+            .plan_save(&shorter, AnchorKind::PinnedBase, true, Some(10), false)
+            .unwrap();
+        assert!(p_short.bank_sync.is_none());
+        idx.pre_invalidate_for_save(&p_short);
+        idx.commit_save(&p_short, &shorter, AnchorKind::PinnedBase, Some(10), false, false);
+        assert_eq!(
+            idx.plan_restore(&hot_next, true, true, false).0.map(|r| r.len),
+            Some(128)
+        );
+    }
+
+    /// A single-slot pool can never hold a `PinnedBase` anchor, so it must not advertise or
+    /// allocate a base bank it cannot write, and a base-boundary save is demoted, not dropped.
+    #[test]
+    fn single_anchor_pool_does_not_advertise_an_unusable_base_bank() {
+        let cfg = CacheConfig::banked(2, true, 1);
+        assert_eq!(cfg.max_pinned_bases, 0);
+        assert!(!cfg.has_base_bank, "no pinned capacity -> no base bank to populate");
+
+        let mut idx = PrefixCacheIndex::new(cfg);
+        assert_eq!(idx.base_bank_id(), None);
+        assert_eq!(idx.banks().len(), 2);
+        assert!(idx.banks().iter().all(|b| !b.is_base_bank));
+
+        // A hand-built config is normalized to the same invariant.
+        let raw = PrefixCacheIndex::new(CacheConfig {
+            n_conv_banks: 2,
+            has_base_bank: true,
+            n_anchors: 1,
+            max_pinned_bases: 0,
+        });
+        assert_eq!(raw.base_bank_id(), None);
+        assert!(!raw.config().has_base_bank);
+
+        // The base-boundary save is demoted to `Structural` instead of vanishing.
+        let base = seq(1, 128);
+        idx.record_live_written(0, &base, true);
+        let p = idx
+            .plan_save(&base, AnchorKind::PinnedBase, true, Some(1), false)
+            .unwrap();
+        assert!(p.bank_sync.is_none());
+        idx.pre_invalidate_for_save(&p);
+        idx.commit_save(&p, &base, AnchorKind::PinnedBase, Some(1), false, false);
+        assert_eq!(idx.anchors()[p.anchor_slot].kind, AnchorKind::Structural);
+        assert!(idx.banks().iter().all(|b| b.tokens.is_empty()));
+
+        // The per-turn PromptEnd tip contract is intact in the single slot.
+        let mut prompt = base.clone();
+        prompt.extend(seq(500, 64));
+        idx.record_live_written(128, &prompt[128..], true);
+        let pe = idx
+            .plan_save(&prompt, AnchorKind::PromptEnd, true, Some(1), true)
+            .unwrap();
+        idx.pre_invalidate_for_save(&pe);
+        idx.commit_save(&pe, &prompt, AnchorKind::PromptEnd, Some(1), true, false);
+
+        let mut next = prompt.clone();
+        next.extend(seq(900, 16));
+        let (r, _) = idx.plan_restore(&next, true, true, false);
+        assert_eq!(r.expect("PromptEnd tip still restorable").len, prompt.len());
     }
 }

@@ -2814,6 +2814,9 @@ pub struct Qwen4Cuda {
     host_kv_banks: Vec<Q4HostKvBank>,
     host_bank_max_tokens: usize,
     prompt_hints: prefix_cache::PromptHints,
+    /// Set while an ephemeral prefill (a one-off `/v1/decisions` payload or a primed shared prefix)
+    /// must not emit interior (periodic) anchors that would evict chat anchors.
+    suppress_interior_anchors: AtomicBool,
     last_prefix_report: prefix_cache::PrefixReport,
     tok_hist: Vec<u32>,
     mtp_kv_len: usize,
@@ -3745,7 +3748,14 @@ impl Qwen4Cuda {
         };
         let n_vram_slots = crate::runtime::default_prefix_slots(cluster_total_vram, ctx_aligned);
         let tp_div = if tp_ep.is_some() { 2 } else { 1 } * pp.pp_stages.max(1);
-        let host_budget = crate::runtime::host_prefix_cache_budget_bytes(tp_div);
+        // A host-mapped `token_embd` is pinned outside the Tier-2 allowance but inside the same
+        // cgroup charge, so subtract this rank's pinned tables from the derived budget.
+        let pinned_embed_bytes = if weights.embed_w.is_host_mapped() {
+            weights.embed_w.len()
+        } else {
+            0
+        };
+        let host_budget = crate::runtime::host_prefix_cache_budget_bytes_net(tp_div, pinned_embed_bytes);
         let n_host_slots = if let Ok(v) = std::env::var("LUNATIC_HOST_PREFIX_SLOTS") {
             v.trim().parse::<usize>().unwrap_or(0).min(32)
         } else if host_budget > 0 && anchor_host_bytes > 0 {
@@ -3896,6 +3906,7 @@ impl Qwen4Cuda {
             host_kv_banks,
             host_bank_max_tokens,
             prompt_hints: prefix_cache::PromptHints::default(),
+            suppress_interior_anchors: AtomicBool::new(false),
             last_prefix_report: prefix_cache::PrefixReport::default(),
             tok_hist: Vec::new(),
             mtp_kv_len: 0,
@@ -4384,7 +4395,7 @@ impl Qwen4Cuda {
     }
 
     fn plan_mid_prefill_anchors(&self, pos0: usize, suffix_len: usize) -> Vec<(usize, prefix_cache::AnchorKind)> {
-        if self.prefix_slots.len() < 2 {
+        if self.prefix_slots.len() < 2 || self.suppress_interior_anchors.load(Ordering::Relaxed) {
             return Vec::new();
         }
         let max_periodic = self.prefix_slots.len().saturating_sub(2).min(6);
@@ -7321,6 +7332,7 @@ impl Qwen4Cuda {
         let mut mtp_kv_has_block0 = true;
         let mut last_was_suffix = false;
         let mut suffix_cooldown = 0usize;
+        let mut last_kept = 0usize;
 
         while emitted < max_new && pos + m_max <= self.ctx_cap {
             let td = std::time::Instant::now();
@@ -7360,6 +7372,7 @@ impl Qwen4Cuda {
             stats.rounds += 1;
             stats.accepted += n_acc;
             let n_kept = n_acc + 1;
+            last_kept = n_kept;
 
             self.commit_state(n_kept)?;
             for j in 0..n_kept {
@@ -7504,12 +7517,25 @@ impl Qwen4Cuda {
             }
         }
 
+        // M=1 tail: the spec loop only refreshes MTP KV for the tokens of a verified block, so
+        // keep the MTP KV and aux shadow in step here too — otherwise `mtp_kv_len` ends short of
+        // `tok_hist.len()` and the GenEnd anchor below drops `has_aux`.
+        let aux_tail = self.has_mtp && !skip_r1;
+        if aux_tail && last_kept > 0 {
+            // `run_mtp_step` pairs slot `pos` with `h[pos-1]` from `d_mtp_h_in`; a post-verify
+            // draft chain of >= 2 tokens leaves the MTP's own hidden there, so re-stage the
+            // trunk residual row of the last kept token.
+            self.stage_mtp_prev_h(last_kept - 1)?;
+        }
         while !stopped && emitted < max_new && pos < self.ctx_cap {
             let tv = std::time::Instant::now();
             let si = next_seed(&mut rng);
             let pred = self.step_m1_sampled(next_tok, pos, cfg, si)?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
+            if aux_tail {
+                self.sync_mtp_tail_token(next_tok, pos)?;
+            }
             pos += 1;
             if !sink(pred) {
                 break;
@@ -7812,6 +7838,30 @@ impl Qwen4Cuda {
         copy_dtod_async(self.scratch.d_mtp_h_in.ptr(), self.scratch.d_mtp_hc_out.ptr(), hc_bytes, &self.stream)
     }
 
+    /// Stage the trunk hidden state of residual row `res_slot` as the MTP `h_prev` (`d_mtp_h_in`).
+    pub fn stage_mtp_prev_h(&mut self, res_slot: usize) -> Result<()> {
+        if self.has_mtp {
+            self.copy_res_slot_to_mtp_h(res_slot)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the MTP KV and aux shadow in step with one trunk-only `M=1` tail token at `pos`.
+    /// MTP KV slot `pos` pairs `(tok, h[pos-1])` read from `d_mtp_h_in`, then the trunk's residual
+    /// row 0 (`h[pos]`) becomes the next `h_prev`. `mtp_kv_len` mirrors the aux shadow rather than
+    /// `pos+1`, so a tail that spans `ctx_cap` cannot over-claim aux rows it did not shadow.
+    pub fn sync_mtp_tail_token(&mut self, tok: u32, pos: usize) -> Result<()> {
+        if !self.has_mtp {
+            return Ok(());
+        }
+        self.run_mtp_step(tok, pos, true)?;
+        self.copy_res_slot_to_mtp_h(0)?;
+        self.record_kv_written(pos, &[tok], true);
+        let aux_len = self.prefix_index.live_aux_kv_tokens().len();
+        self.mtp_kv_len = aux_len;
+        Ok(())
+    }
+
     fn run_mtp_step(&mut self, tok: u32, pos: usize, kv_only: bool) -> Result<u32> {
         self.ctx.bind()?;
         if self.mtp_dma_pending {
@@ -8106,7 +8156,12 @@ impl Qwen4Cuda {
         let suffix = &prefix[hit..];
         let keep_mtp = want_mtp && self.mtp_is_synced();
         if !suffix.is_empty() {
-            let _ = self.prefill(suffix, keep_mtp)?;
+            // The trailing `PromptEnd` save below is the point of priming; interior (periodic) anchors
+            // on a shared decision prefix would only evict chat anchors from the bounded pool.
+            let prev = self.suppress_interior_anchors.swap(true, Ordering::Relaxed);
+            let res = self.prefill(suffix, keep_mtp);
+            self.suppress_interior_anchors.store(prev, Ordering::Relaxed);
+            let _ = res?;
             let _ = self.save_prefix_ckpt_kind(keep_mtp, prefix_cache::AnchorKind::PromptEnd, true);
         }
         Ok(hit)
@@ -8119,9 +8174,13 @@ impl Qwen4Cuda {
         let suffix = &ids[hit..];
         let keep_mtp = want_mtp && self.mtp_is_synced();
         if !suffix.is_empty() {
-            // Suppress mid-prefill anchor creation on ephemeral decision question suffixes.
+            // Suppress mid-prefill anchor creation on ephemeral decision question suffixes: the
+            // `prompt_hints` take drops hint-derived targets and the flag drops the periodic
+            // interiors that `plan_prefill_anchors` would otherwise still emit.
             let saved_hints = std::mem::take(&mut self.prompt_hints);
+            let prev = self.suppress_interior_anchors.swap(true, Ordering::Relaxed);
             let res = self.prefill(suffix, keep_mtp);
+            self.suppress_interior_anchors.store(prev, Ordering::Relaxed);
             self.prompt_hints = saved_hints;
             res?;
         }
@@ -8254,6 +8313,7 @@ impl Qwen4Cuda {
         let mut mtp_kv_has_block0 = true;
         let mut last_was_suffix = false;
         let mut suffix_cooldown = 0usize;
+        let mut last_kept = 0usize;
 
         while emitted < max_new && pos + m_max <= self.ctx_cap {
             // 1. Draft tokens on Rank 0 (round 0 uses `run_mtp_draft_chain`; steady-state rounds
@@ -8315,6 +8375,7 @@ impl Qwen4Cuda {
             }
             stats.accepted += n_acc;
             let n_kept = n_acc + 1;
+            last_kept = n_kept;
 
             // 4. Zero-copy circular commit of GDN / conv / PLE state + suffix table update
             self.commit_state(n_kept)?;
@@ -8461,12 +8522,24 @@ impl Qwen4Cuda {
             }
         }
 
-        // Fallback M=1 tail if within `m` tokens of `ctx_cap`
+        // Fallback M=1 tail if within `m` tokens of `ctx_cap`: the spec loop only refreshes MTP KV
+        // for the tokens of a verified block, so keep the MTP KV and aux shadow in step here too —
+        // otherwise `mtp_kv_len` ends short of `tok_hist.len()` and the GenEnd anchor drops `has_aux`.
+        let aux_tail = self.has_mtp && !skip_r1;
+        if aux_tail && last_kept > 0 {
+            // `run_mtp_step` pairs slot `pos` with `h[pos-1]` from `d_mtp_h_in`; a post-verify
+            // draft chain of >= 2 tokens leaves the MTP's own hidden there, so re-stage the
+            // trunk residual row of the last kept token.
+            self.stage_mtp_prev_h(last_kept - 1)?;
+        }
         while !stopped && emitted < max_new && pos < self.ctx_cap {
             let tv = std::time::Instant::now();
             let pred = self.step_m1(next_tok, pos)?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
+            if aux_tail {
+                self.sync_mtp_tail_token(next_tok, pos)?;
+            }
             pos += 1;
             if !sink(pred) {
                 break;

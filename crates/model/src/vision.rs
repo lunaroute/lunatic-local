@@ -49,7 +49,10 @@ impl VisionConfig {
             .or_else(|| g.meta.get_str("clip.vision.projector_type"))
             .context("mmproj missing clip.projector_type")?;
         let arch = match ptype {
-            "qwen3vl_merger" | "qwen2.5vl_merger" => VisionArch::Qwen3Vl,
+            // Qwen2.5-VL ("qwen2.5vl_merger") is NOT accepted: its projector has no
+            // v.position_embd.weight, weight-only ln1/ln2/post_ln, split attn q/k/v and a SwiGLU
+            // FFN, none of which VisionEncoder::open reads; aliasing it to Qwen3Vl fails mid-load.
+            "qwen3vl_merger" => VisionArch::Qwen3Vl,
             "inkling2v" => VisionArch::Inkling2v,
             other => bail!("unsupported mmproj projector_type: {other}"),
         };
@@ -117,6 +120,150 @@ impl VisionConfig {
             min_pixels,
         })
     }
+
+    /// Validate that `g` satisfies every tensor-presence and shape contract `VisionEncoder::open`
+    /// relies on, using GGUF metadata only (no weight reads, no GPU work). Lazy registration calls
+    /// this before advertising `vision: true` so an unopenable projector is rejected up front
+    /// while keeping the intentional 0 MB UMA residency until the first image request.
+    pub fn validate_contract(&self, g: &Gguf) -> Result<()> {
+        let e = self.n_embd;
+        if e == 0 {
+            bail!("clip.vision.embedding_length is 0");
+        }
+        if self.d_head == 0 {
+            bail!(
+                "clip.vision.attention head_count {} leaves zero head dim for embedding_length {e}",
+                self.n_head
+            );
+        }
+        if self.n_ff == 0 {
+            bail!("clip.vision.feed_forward_length is 0");
+        }
+        if self.proj_dim == 0 {
+            bail!("clip.vision.projection_dim is 0");
+        }
+        let k_patch = 3 * self.patch_size * self.patch_size;
+        let m_dim = e * self.n_merge * self.n_merge;
+        let ff = self.n_ff;
+
+        // Patch conv (`patch_embd.weight`, with optional temporal `.1` summed in) and biases.
+        require_numel(g, "v.patch_embd.weight", e * k_patch)?;
+        require_optional_numel(g, "v.patch_embd.weight.1", e * k_patch)?;
+        require_optional_numel(g, "v.patch_embd.bias", e)?;
+
+        // Learned position grid: `open` splits it by `n_embd` and requires a square token count.
+        let pos = tensor_by_name(g, "v.position_embd.weight")?;
+        check_tensor_type("v.position_embd.weight", pos)?;
+        let pos_n = tensor_numel(pos);
+        if pos_n % e != 0 {
+            bail!("v.position_embd.weight length {pos_n} is not a multiple of n_embd {e}");
+        }
+        let pos_tokens = pos_n / e;
+        let pos_side = (pos_tokens as f64).sqrt().round() as usize;
+        if pos_tokens == 0 || pos_side == 0 || pos_side * pos_side != pos_tokens {
+            bail!("non-square v.position_embd.weight: {pos_tokens} tokens");
+        }
+        require_optional_numel(g, "v.class_embd", e)?;
+        require_optional_numel(g, "v.class_position_embd.weight", e)?;
+
+        if has_tensor(g, "v.pre_ln.weight") {
+            require_numel(g, "v.pre_ln.weight", e)?;
+            require_numel(g, "v.pre_ln.bias", e)?;
+        }
+
+        for il in 0..self.n_layer {
+            let pfx = |s: &str| format!("v.blk.{il}.{s}");
+            require_numel(g, &pfx("ln1.weight"), e)?;
+            require_numel(g, &pfx("ln1.bias"), e)?;
+            require_numel(g, &pfx("ln2.weight"), e)?;
+            require_numel(g, &pfx("ln2.bias"), e)?;
+            if has_tensor(g, &pfx("attn_qkv.weight")) {
+                require_matrix(g, &pfx("attn_qkv.weight"), e, 3 * e)?;
+                require_numel(g, &pfx("attn_qkv.bias"), 3 * e)?;
+            } else {
+                for w in ["attn_q.weight", "attn_k.weight", "attn_v.weight"] {
+                    require_matrix(g, &pfx(w), e, e)?;
+                }
+                for b in ["attn_q.bias", "attn_k.bias", "attn_v.bias"] {
+                    require_numel(g, &pfx(b), e)?;
+                }
+            }
+            require_matrix(g, &pfx("attn_out.weight"), e, e)?;
+            require_numel(g, &pfx("attn_out.bias"), e)?;
+            require_optional_numel(g, &pfx("ls1.weight"), e)?;
+            require_matrix(g, &pfx("ffn_up.weight"), e, ff)?;
+            require_numel(g, &pfx("ffn_up.bias"), ff)?;
+            require_matrix(g, &pfx("ffn_down.weight"), ff, e)?;
+            require_numel(g, &pfx("ffn_down.bias"), e)?;
+            require_optional_numel(g, &pfx("ls2.weight"), e)?;
+        }
+
+        if has_tensor(g, "v.post_ln.weight") {
+            require_numel(g, "v.post_ln.weight", e)?;
+            require_numel(g, "v.post_ln.bias", e)?;
+        }
+
+        let (mm0, mm0_b, mm1, mm1_b) = match self.arch {
+            VisionArch::Qwen3Vl => ("mm.0.weight", Some("mm.0.bias"), "mm.2.weight", Some("mm.2.bias")),
+            VisionArch::Inkling2v => ("mm.1.weight", None, "mm.2.weight", None),
+        };
+        require_matrix(g, mm0, m_dim, m_dim)?;
+        if let Some(b) = mm0_b {
+            require_optional_numel(g, b, m_dim)?;
+        }
+        require_matrix(g, mm1, m_dim, self.proj_dim)?;
+        if let Some(b) = mm1_b {
+            require_optional_numel(g, b, self.proj_dim)?;
+        }
+        Ok(())
+    }
+}
+
+fn tensor_by_name<'a>(g: &'a Gguf, name: &str) -> Result<&'a gguf::TensorInfo> {
+    g.tensors
+        .iter()
+        .find(|t| t.name == name)
+        .with_context(|| format!("mmproj missing {name}"))
+}
+
+fn tensor_numel(t: &gguf::TensorInfo) -> usize {
+    t.dims.iter().product::<u64>() as usize
+}
+
+fn check_tensor_type(name: &str, t: &gguf::TensorInfo) -> Result<()> {
+    let ty = t.ty.with_context(|| format!("mmproj {name} unknown ggml type {}", t.ty_raw))?;
+    if Canonical::from_ggml(ty).is_none() {
+        bail!("mmproj {name} has unmapped ggml type {}", t.ty_raw);
+    }
+    Ok(())
+}
+
+fn require_numel(g: &Gguf, name: &str, expected: usize) -> Result<()> {
+    let t = tensor_by_name(g, name)?;
+    check_tensor_type(name, t)?;
+    let got = tensor_numel(t);
+    if got != expected {
+        bail!("mmproj {name} has {got} element(s), expected {expected}");
+    }
+    Ok(())
+}
+
+fn require_optional_numel(g: &Gguf, name: &str, expected: usize) -> Result<()> {
+    if has_tensor(g, name) {
+        require_numel(g, name, expected)?;
+    }
+    Ok(())
+}
+
+fn require_matrix(g: &Gguf, name: &str, k: usize, rows: usize) -> Result<()> {
+    let t = tensor_by_name(g, name)?;
+    check_tensor_type(name, t)?;
+    let got_k = t.dims.first().copied().unwrap_or(0) as usize;
+    let got_rows = t.dims.get(1).copied().unwrap_or(1) as usize;
+    if got_k != k || got_rows != rows || tensor_numel(t) != k * rows {
+        bail!("mmproj {name} dims {:?} do not match expected [{k}, {rows}]", t.dims);
+    }
+    Ok(())
 }
 
 /// Output of `VisionEncoder::encode_image_bytes`: projected LLM-ready vision embeddings.
@@ -867,5 +1014,162 @@ impl VisionEncoder {
                 (patches_f16, pos_init, pos_wh)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use std::io::Write;
+
+    enum Kv {
+        Str(String),
+        U32(u32),
+    }
+
+    fn put_u32(b: &mut Vec<u8>, v: u32) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u64(b: &mut Vec<u8>, v: u64) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_str(b: &mut Vec<u8>, s: &str) {
+        put_u64(b, s.len() as u64);
+        b.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_gguf(kvs: &[(&str, Kv)], tensors: &[(&str, Vec<u64>, u32)]) -> tempfile::NamedTempFile {
+        let mut b = Vec::new();
+        put_u32(&mut b, 0x4655_4747);
+        put_u32(&mut b, 3);
+        put_u64(&mut b, tensors.len() as u64);
+        put_u64(&mut b, kvs.len() as u64);
+        for (k, v) in kvs {
+            put_str(&mut b, k);
+            match v {
+                Kv::Str(s) => {
+                    put_u32(&mut b, 8);
+                    put_str(&mut b, s);
+                }
+                Kv::U32(x) => {
+                    put_u32(&mut b, 4);
+                    put_u32(&mut b, *x);
+                }
+            }
+        }
+        for (name, dims, ty) in tensors {
+            put_str(&mut b, name);
+            put_u32(&mut b, dims.len() as u32);
+            for &d in dims {
+                put_u64(&mut b, d);
+            }
+            put_u32(&mut b, *ty);
+            put_u64(&mut b, 0);
+        }
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(&b).unwrap();
+        f.flush().unwrap();
+        f
+    }
+
+    fn base_kvs() -> Vec<(&'static str, Kv)> {
+        vec![
+            ("clip.projector_type", Kv::Str("qwen3vl_merger".into())),
+            ("clip.vision.block_count", Kv::U32(1)),
+            ("clip.vision.embedding_length", Kv::U32(32)),
+            ("clip.vision.attention.head_count", Kv::U32(2)),
+            ("clip.vision.feed_forward_length", Kv::U32(16)),
+            ("clip.vision.projection_dim", Kv::U32(8)),
+            ("clip.vision.patch_size", Kv::U32(2)),
+            ("clip.vision.spatial_merge_size", Kv::U32(2)),
+        ]
+    }
+
+    fn qwen3vl_tensors() -> Vec<(&'static str, Vec<u64>, u32)> {
+        // n_embd=32, n_head=2, n_ff=16, n_merge=2 (m_dim=128), patch_size=2 (k_patch=12).
+        vec![
+            ("v.patch_embd.weight", vec![12, 32], 0),
+            ("v.position_embd.weight", vec![16, 32], 0),
+            ("v.blk.0.ln1.weight", vec![32], 0),
+            ("v.blk.0.ln1.bias", vec![32], 0),
+            ("v.blk.0.ln2.weight", vec![32], 0),
+            ("v.blk.0.ln2.bias", vec![32], 0),
+            ("v.blk.0.attn_qkv.weight", vec![32, 96], 0),
+            ("v.blk.0.attn_qkv.bias", vec![96], 0),
+            ("v.blk.0.attn_out.weight", vec![32, 32], 0),
+            ("v.blk.0.attn_out.bias", vec![32], 0),
+            ("v.blk.0.ffn_up.weight", vec![32, 16], 0),
+            ("v.blk.0.ffn_up.bias", vec![16], 0),
+            ("v.blk.0.ffn_down.weight", vec![16, 32], 0),
+            ("v.blk.0.ffn_down.bias", vec![32], 0),
+            ("mm.0.weight", vec![128, 128], 0),
+            ("mm.0.bias", vec![128], 0),
+            ("mm.2.weight", vec![128, 8], 0),
+            ("mm.2.bias", vec![8], 0),
+        ]
+    }
+
+    fn validate(kvs: &[(&str, Kv)], tensors: &[(&str, Vec<u64>, u32)]) -> Result<()> {
+        let f = write_gguf(kvs, tensors);
+        let g = Gguf::open(f.path())?;
+        let cfg = VisionConfig::from_gguf(&g)?;
+        cfg.validate_contract(&g)
+    }
+
+    #[test]
+    fn header_only_projector_is_rejected() {
+        let err = validate(&base_kvs(), &[]).unwrap_err().to_string();
+        assert!(err.contains("mmproj missing v.patch_embd.weight"), "{err}");
+    }
+
+    #[test]
+    fn minimal_qwen3vl_projector_passes_contract() {
+        validate(&base_kvs(), &qwen3vl_tensors()).unwrap();
+    }
+
+    #[test]
+    fn missing_required_tensor_is_rejected() {
+        let mut tensors = qwen3vl_tensors();
+        tensors.retain(|(n, _, _)| *n != "v.blk.0.ffn_down.bias");
+        let err = validate(&base_kvs(), &tensors).unwrap_err().to_string();
+        assert!(err.contains("mmproj missing v.blk.0.ffn_down.bias"), "{err}");
+    }
+
+    #[test]
+    fn non_square_position_grid_is_rejected() {
+        let mut tensors = qwen3vl_tensors();
+        for (n, dims, _) in &mut tensors {
+            if *n == "v.position_embd.weight" {
+                *dims = vec![15, 32];
+            }
+        }
+        let err = validate(&base_kvs(), &tensors).unwrap_err().to_string();
+        assert!(err.contains("non-square v.position_embd.weight"), "{err}");
+    }
+
+    #[test]
+    fn wrong_matrix_shape_is_rejected() {
+        let mut tensors = qwen3vl_tensors();
+        for (n, dims, _) in &mut tensors {
+            if *n == "v.blk.0.ffn_up.weight" {
+                *dims = vec![32, 15];
+            }
+        }
+        let err = validate(&base_kvs(), &tensors).unwrap_err().to_string();
+        assert!(err.contains("do not match expected [32, 16]"), "{err}");
+    }
+
+    #[test]
+    fn unmapped_tensor_type_is_rejected() {
+        let mut tensors = qwen3vl_tensors();
+        for (n, _, ty) in &mut tensors {
+            if *n == "v.patch_embd.weight" {
+                *ty = 999;
+            }
+        }
+        let err = validate(&base_kvs(), &tensors).unwrap_err().to_string();
+        assert!(err.contains("unknown ggml type 999"), "{err}");
     }
 }
