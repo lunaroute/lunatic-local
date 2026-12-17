@@ -97,25 +97,26 @@ kernel void main0(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (row_valid) {
-            uint tile_iters = tile_blks >> 1u;
-            for (uint it = 0u; it < tile_iters; ++it) {
-                uint tb  = it * 2u + lb;
-                uint blk = k_tile + tb;
-                uint2 w  = *reinterpret_cast<device const uint2*>(qs + qrow + (blk & ~1u) * 32u + lane * 2u);
-                uint2 sp = *reinterpret_cast<device const uint2*>(sc + srow + blk * 2u);
-                uint ls  = ((sp.y >> (4u * ib)) & 0xFu) | ((((sp.x >> 16u) >> (2u * ib)) & 3u) << 4u);
-                float dl = float(as_type<half2>(sp.x).x) * (float(ls) - 32.0f);
-                float4 wl0 = expand4_f4(w.x, pair_tab), wh0 = expand4_f4(w.x >> 4u, pair_tab);
-                float4 wl1 = expand4_f4(w.y, pair_tab), wh1 = expand4_f4(w.y >> 4u, pair_tab);
-                #pragma unroll
-                for (uint m2 = 0u; m2 < M; ++m2) {
-                    uint sb = (m2 * tile_blks + tb) * 8u + ib;
-                    uint a2 = sb * SB_STRIDE + hlane * 4u;
-                    float4 s4 = wl0 * float4(half4(sh_af[a2 + 0u], sh_af[a2 + 1u]));
-                    s4 = fma(wh0, float4(half4(sh_af[a2 + 8u],  sh_af[a2 + 9u])),  s4);
-                    s4 = fma(wl1, float4(half4(sh_af[a2 + 2u],  sh_af[a2 + 3u])),  s4);
-                    s4 = fma(wh1, float4(half4(sh_af[a2 + 10u], sh_af[a2 + 11u])), s4);
-                    acc[m2] = fma(dl * sh_sa[sb], (s4.x + s4.y) + (s4.z + s4.w), acc[m2]);
+            for (uint lb_off = 0u; lb_off < tile_blks; lb_off += 2u) {
+                uint tb  = lb_off + lb;
+                if (tb < tile_blks) {
+                    uint blk = k_tile + tb;
+                    uint2 w  = *reinterpret_cast<device const uint2*>(qs + qrow + blk * 32u + sub16 * 2u);
+                    uint2 sp = *reinterpret_cast<device const uint2*>(sc + srow + blk * 2u);
+                    uint ls  = ((sp.y >> (4u * ib)) & 0xFu) | ((((sp.x >> 16u) >> (2u * ib)) & 3u) << 4u);
+                    float dl = float(as_type<half2>(sp.x).x) * (float(ls) - 32.0f);
+                    float4 wl0 = expand4_f4(w.x, pair_tab), wh0 = expand4_f4(w.x >> 4u, pair_tab);
+                    float4 wl1 = expand4_f4(w.y, pair_tab), wh1 = expand4_f4(w.y >> 4u, pair_tab);
+                    #pragma unroll
+                    for (uint m2 = 0u; m2 < M; ++m2) {
+                        uint sb = (m2 * tile_blks + tb) * 8u + ib;
+                        uint a2 = sb * SB_STRIDE + hlane * 4u;
+                        float4 s4 = wl0 * float4(half4(sh_af[a2 + 0u], sh_af[a2 + 1u]));
+                        s4 = fma(wh0, float4(half4(sh_af[a2 + 8u],  sh_af[a2 + 9u])),  s4);
+                        s4 = fma(wl1, float4(half4(sh_af[a2 + 2u],  sh_af[a2 + 3u])),  s4);
+                        s4 = fma(wh1, float4(half4(sh_af[a2 + 10u], sh_af[a2 + 11u])), s4);
+                        acc[m2] = fma(dl * sh_sa[sb], (s4.x + s4.y) + (s4.z + s4.w), acc[m2]);
+                    }
                 }
             }
         }

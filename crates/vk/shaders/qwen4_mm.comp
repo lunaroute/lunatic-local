@@ -431,6 +431,21 @@ void load_w_tile(uint r_base, uint k0, uint total_rows) {
             sh_a[dst + 1u] = f16vec2((float(bitfieldExtract(g1, 16, 8)) + dv) * dl, (float(bitfieldExtract(g1, 24, 8)) + dv) * dl);
             sh_a[dst + 2u] = f16vec2((float(bitfieldExtract(g2,  0, 8)) + dv) * dl, (float(bitfieldExtract(g2,  8, 8)) + dv) * dl);
             sh_a[dst + 3u] = f16vec2((float(bitfieldExtract(g2, 16, 8)) + dv) * dl, (float(bitfieldExtract(g2, 24, 8)) + dv) * dl);
+#ifdef RDNA3_WMMA
+        } else if (FMT == 23u) {
+            // Q4_1 encoder weights packed by 32-row tiles at load time.
+            // All 32 lanes read consecutive words, sharing the scale per row.
+            uint block = (row & ~31u) * n_blk32 + blk32 * 32u + (row & 31u);
+            vec2 dm = unpackHalf2x16(p.params[block]);
+            uvec4 bytes = uvec4(c.codes[block * 4u + sub]) >> uvec4(0, 8, 16, 24);
+            vec4 lo = vec4(bytes & 15u) * dm.x + dm.y;
+            vec4 hi = vec4((bytes >> 4u) & 15u) * dm.x + dm.y;
+            uint base = r_loc * STRIDE2 + sub * 2u;
+            sh_a[base] = f16vec2(lo.xy);
+            sh_a[base + 1u] = f16vec2(lo.zw);
+            sh_a[base + 8u] = f16vec2(hi.xy);
+            sh_a[base + 9u] = f16vec2(hi.zw);
+#endif
         } else if (FMT >= 18u && FMT <= 22u) {
             // 18=Q4_0, 19=Q4_1, 20=Q5_0, 21=Q5_1, 22=IQ4_NL (32-elem blocks)
             uint PB = (FMT == 18u || FMT == 22u) ? 2u : ((FMT == 19u) ? 4u : ((FMT == 20u) ? 6u : 8u));

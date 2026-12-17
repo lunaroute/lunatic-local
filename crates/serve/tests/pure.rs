@@ -17,11 +17,16 @@ fn chat_render_shape() {
          <|im_start|>user\nhi<|im_end|>\n\
          <|im_start|>assistant\nhello<|im_end|>\n\
          <|im_start|>user\nbye<|im_end|>\n\
-         <|im_start|>assistant\n"
+         <|im_start|>assistant\n<think>\n"
     );
     let s2 = Engine::render_chat(None, &[("user".into(), "hi".into())]);
     assert!(s2.starts_with("<|im_start|>user\n"));
-    assert!(s2.ends_with("<|im_start|>assistant\n"));
+    assert!(s2.ends_with("<|im_start|>assistant\n<think>\n"));
+
+    let s_off = Engine::render_chat_effort(None, &[("user".into(), "hi".into())], Some("none"));
+    assert!(s_off.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    let s_high = Engine::render_chat_effort(None, &[("user".into(), "hi".into())], Some("high"));
+    assert!(s_high.ends_with("<|im_start|>assistant\n<think>\n"));
 
     assert_eq!(
         Engine::render_chat_flint_effort(None, &[("user".into(), "hi".into())], None),
@@ -719,22 +724,23 @@ fn qwen35_chat_closes_an_empty_reasoning_span_like_the_checkpoint() {
     };
     let head = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
     let closed = tok.encode(&format!("{head}<think>\n\n</think>\n\n")).unwrap();
-    let plain = tok.encode(head).unwrap();
+    let open = tok.encode(&format!("{head}<think>\n")).unwrap();
     let off = serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}});
     let disabled = serde_json::json!({"thinking": {"type": "disabled"}});
     let enabled = serde_json::json!({"thinking": {"type": "enabled"}});
-    for (effort, default, raw, ids) in [
-        (Some("none"), None, None, &closed),
-        (None, Some("off"), None, &closed),
-        (None, None, Some(&off), &closed),
-        (None, Some("high"), Some(&disabled), &closed),
-        (None, Some("none"), Some(&enabled), &plain),
-        (Some("low"), Some("none"), None, &plain),
-        (None, None, None, &plain),
+    for (effort, default, raw, ids, expect_open) in [
+        (Some("none"), None, None, &closed, false),
+        (None, Some("off"), None, &closed, false),
+        (None, None, Some(&off), &closed, false),
+        (None, Some("high"), Some(&disabled), &closed, false),
+        (None, Some("none"), Some(&enabled), &open, true),
+        (Some("low"), Some("none"), None, &open, true),
+        (None, None, None, &open, true),
     ] {
         req.reasoning_effort = effort.map(str::to_owned);
         let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], default, &req, vec![], raw).unwrap();
         assert_eq!(&p.ids, ids);
+        assert_eq!(p.qwen4_thinking_open, expect_open);
     }
 }
 
@@ -746,15 +752,16 @@ fn qwen35_and_flint_chat_and_messages_route_only_a_leading_reasoning_span() {
     assert!(!tok.is_qwen4());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        for (source, reason, answer, finish, anth_stop, anth_seq) in [
-            ("<think>未完…", "未完…", "", "length", "max_tokens", None),
-            ("<think>STOP before</think>408STOP", "STOP before", "408", "stop", "stop_sequence", Some("STOP")),
-            ("<think></think>answer", "", "answer", "stop", "end_turn", None),
-            ("</think>answer", "", "answer", "stop", "end_turn", None),
-            ("plain", "", "plain", "stop", "end_turn", None),
-            ("say <think>x</think>", "", "say <think>x</think>", "stop", "end_turn", None),
-            ("<think>a</think><think>b</think>", "a", "<think>b</think>", "stop", "end_turn", None),
-            ("<think>a</think><tool_call>x</tool_call>!", "a", "<tool_call>x</tool_call>!", "stop", "end_turn", None),
+        for (thinking_open, source, reason, answer, finish, anth_stop, anth_seq) in [
+            (false, "<think>未完…", "未完…", "", "length", "max_tokens", None),
+            (false, "<think>STOP before</think>408STOP", "STOP before", "408", "stop", "stop_sequence", Some("STOP")),
+            (true, "STOP before</think>408STOP", "STOP before", "408", "stop", "stop_sequence", Some("STOP")),
+            (false, "<think></think>answer", "", "answer", "stop", "end_turn", None),
+            (false, "</think>answer", "", "answer", "stop", "end_turn", None),
+            (false, "plain", "", "plain", "stop", "end_turn", None),
+            (false, "say <think>x</think>", "", "say <think>x</think>", "stop", "end_turn", None),
+            (false, "<think>a</think><think>b</think>", "a", "<think>b</think>", "stop", "end_turn", None),
+            (false, "<think>a</think><tool_call>x</tool_call>!", "a", "<tool_call>x</tool_call>!", "stop", "end_turn", None),
         ] {
             let ids = tok.encode(source).unwrap();
             let cap = ids.len() + usize::from(finish != "length" && !source.ends_with("STOP"));
@@ -769,7 +776,7 @@ fn qwen35_and_flint_chat_and_messages_route_only_a_leading_reasoning_span() {
             let (n, why) = drive_openai_chat_stream(
                 &tok,
                 true,
-                false,
+                thinking_open,
                 false,
                 false,
                 cap,
@@ -798,6 +805,7 @@ fn qwen35_and_flint_chat_and_messages_route_only_a_leading_reasoning_span() {
             let msg = collect_anthropic_text_message(
                 &tok,
                 true,
+                thinking_open,
                 cap,
                 vec!["STOP".into()],
                 rx_m,

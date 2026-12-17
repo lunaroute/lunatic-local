@@ -103,9 +103,8 @@ fn try_vk_gpu() -> Option<Gpu> {
 fn gemv_q8_and_nvfp4_id_and_misc_match_cpu_ref() {
     let Some(gpu) = try_vk_gpu() else { return };
 
-    // 1. gemv_q8 (k=256, rows=19 — tests non-multiple-of-8 rows too!)
-    {
-        let k = 256usize;
+    // Scalar tail, full unrolled tiles, and a partial tile with odd scale stride.
+    for k in [256usize, 2048, 4096 + 32] {
         let rows = 19usize;
         let nb = k / 32;
         let mut raw = vec![0u8; rows * nb * 34];
@@ -175,9 +174,6 @@ fn gemv_q8_and_nvfp4_id_and_misc_match_cpu_ref() {
         let bid = buf_u32(&gpu, &ids);
         let bws = buf_f32(&gpu, &w_scale);
         let brw = buf_f32(&gpu, &r_weight);
-        let bo = buf_f32(&gpu, &vec![0.0; 2 * rows]);
-
-        let pipe = pipe_nvfp4_id(&gpu, &bc, &bp, &bq, &bs, &bid, &bws, &brw, &bo).unwrap();
         let pc = PcNvfp4Id {
             n_rows: rows as u32,
             n_blocks64: nb64 as u32,
@@ -185,9 +181,7 @@ fn gemv_q8_and_nvfp4_id_and_misc_match_cpu_ref() {
             sa_stride: (k / 32) as u32,
             apply_rw: 1,
         };
-        gpu.run_items(&[Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), 2, true)], 1).unwrap();
-        let got = read_f32(&gpu, &bo, 2 * rows);
-
+        let mut expected = Vec::with_capacity(2 * rows);
         let exp_c = rows * nb64 * 32;
         let exp_p = rows * nb64 * 4;
         for (slot, (&eid, xs)) in ids.iter().zip([&x0, &x1]).enumerate() {
@@ -201,7 +195,19 @@ fn gemv_q8_and_nvfp4_id_and_misc_match_cpu_ref() {
                 xs,
             );
             for v in &mut want { *v *= w_scale[e] * r_weight[slot]; }
-            assert_close(&format!("gemv_nvfp4_id slot {slot}"), &got[slot * rows..(slot + 1) * rows], &want, 1e-4);
+            expected.extend(want);
+        }
+        for (swar, two_rows) in [(false, false), (false, true), (true, false), (true, true)] {
+            let bo = buf_f32(&gpu, &vec![0.0; 2 * rows]);
+            let pipe = pipe_nvfp4_id_m_opt(
+                &gpu, 1, swar, two_rows, &bc, &bp, &bq, &bs, &bid, &bws, &brw, &bo,
+            ).unwrap();
+            let gx = (rows as u32).div_ceil(if two_rows { 16 } else { 8 });
+            gpu.run_items(&[Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), gx, 2, true)], 1).unwrap();
+            let got = read_f32(&gpu, &bo, 2 * rows);
+            for (slot, (actual, want)) in got.chunks_exact(rows).zip(expected.chunks_exact(rows)).enumerate() {
+                assert_close(&format!("nvfp4 slot={slot} swar={swar} two_rows={two_rows}"), actual, want, 1e-4);
+            }
         }
     }
 

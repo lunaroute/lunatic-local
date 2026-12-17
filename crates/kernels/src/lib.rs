@@ -6,6 +6,8 @@
 //!   format, which is 56% of this model's bytes.
 //! - `gemv` — the generic decode-then-dot kernel for every other format.
 
+pub mod cohere_asr;
+pub mod nemotron_asr;
 pub mod elementwise;
 pub mod flint;
 pub mod inkling;

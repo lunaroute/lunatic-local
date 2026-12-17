@@ -1,5 +1,6 @@
 # model weights (14 GB, re-downloadable)
 models/
+.lunatic-*.asrc
 
 # build outputs
 build-vulkan/

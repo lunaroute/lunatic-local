@@ -2,6 +2,12 @@
 //! engines for `lunatic-local` (`qwen35`, `inkling2_loop`, and `dflash`/DSpark).
 pub mod blocks;
 pub mod burst_draft;
+pub mod cohere_asr;
+#[cfg(feature = "vulkan")]
+mod asr_cache;
+#[cfg(feature = "vulkan")]
+pub mod cohere_asr_gpu;
+pub mod cohere_audio;
 pub mod config;
 pub mod cpu;
 pub mod cpu_lane;
@@ -21,6 +27,10 @@ pub mod gpu_prefill;
 pub mod inkling;
 #[cfg(feature = "vulkan")]
 pub mod inkling_gpu;
+pub mod nemotron_asr;
+#[cfg(feature = "vulkan")]
+pub mod nemotron_asr_gpu;
+pub mod nemotron_transcribe;
 pub mod qwen35;
 #[cfg(feature = "vulkan")]
 pub mod qwen35_gpu;
@@ -33,6 +43,7 @@ pub mod qwen4;
 pub mod qwen4_dflash2_gpu;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_gpu;
+pub mod safetensors;
 pub mod suffix;
 #[cfg(feature = "vulkan")]
 mod qwen4_prefill;

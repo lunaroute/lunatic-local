@@ -1059,6 +1059,10 @@ pub fn prepare_prompt(
     }
 
     let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
+    let effort_off = matches!(
+        effort.map(str::trim),
+        Some("none") | Some("off") | Some("0") | Some("0.0")
+    );
     let prompt = match dialect {
         ModelDialect::Inkling => unreachable!(),
         ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
@@ -1087,7 +1091,7 @@ pub fn prepare_prompt(
         ids,
         mm,
         stops,
-        qwen4_thinking_open: false,
+        qwen4_thinking_open: dialect == ModelDialect::Qwen && !effort_off,
         inkling_thinking_open: false,
         prediction_tokens,
         shadow_views,
@@ -1862,7 +1866,7 @@ async fn collect_chat_text(
     let (n, finish, matched) = drive_openai_chat_stream_inner(
         &job.tok,
         job.split_reasoning,
-        false,
+        job.qwen4_thinking_open,
         job.is_inkling,
         job.inkling_thinking_open,
         job.max_new,
@@ -1885,6 +1889,7 @@ async fn collect_chat_text(
 pub async fn collect_anthropic_text_message(
     tok: &tokenizer::Tokenizer,
     split_reasoning: bool,
+    thinking_open: bool,
     max_new: usize,
     stop_seqs: Vec<String>,
     rx: mpsc::UnboundedReceiver<u32>,
@@ -1894,7 +1899,7 @@ pub async fn collect_anthropic_text_message(
     let (n, finish, matched) = drive_openai_chat_stream_inner(
         tok,
         split_reasoning,
-        false,
+        thinking_open,
         false,
         false,
         max_new,
@@ -2774,7 +2779,15 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         })))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let parsed = collect_anthropic_text_message(&job.tok, job.split_reasoning, job.max_new, stop_seqs, rx).await;
+        let parsed = collect_anthropic_text_message(
+            &job.tok,
+            job.split_reasoning,
+            job.qwen4_thinking_open,
+            job.max_new,
+            stop_seqs,
+            rx,
+        )
+        .await;
         guard.disarm();
         let n = parsed["output_tokens"].as_u64().unwrap_or(0);
         Ok(full_json(json!({

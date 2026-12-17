@@ -74,7 +74,27 @@ void main() {
 
     if (M <= 4u) {
         float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-        for (uint blk = blk0; blk < pc.n_blocks; blk += blk_step) {
+        uint blk = blk0;
+        // Issue four independent sets of loads before consuming them. Keep
+        // the original accumulation order and leave partial tiles to the tail.
+        if (M == 1u && ONE_ROW == 0u) {
+            for (; blk + 48u < pc.n_blocks; blk += 64u) {
+                uint i = blk * 2u + sub;
+                ivec4 w0 = c.codes[cbase + i], w1 = c.codes[cbase + i + 32u];
+                ivec4 a0 = act.a[i], a1 = act.a[i + 32u];
+                float d0 = h16_idx(pbase + blk), d1 = h16_idx(pbase + blk + 16u);
+                float s0 = asc.s[blk], s1 = asc.s[blk + 16u];
+                ivec4 w2 = c.codes[cbase + i + 64u], w3 = c.codes[cbase + i + 96u];
+                ivec4 a2 = act.a[i + 64u], a3 = act.a[i + 96u];
+                float d2 = h16_idx(pbase + blk + 32u), d3 = h16_idx(pbase + blk + 48u);
+                float s2 = asc.s[blk + 32u], s3 = asc.s[blk + 48u];
+                acc0 += float(dp4a_v4(w0, a0)) * d0 * s0;
+                acc0 += float(dp4a_v4(w1, a1)) * d1 * s1;
+                acc0 += float(dp4a_v4(w2, a2)) * d2 * s2;
+                acc0 += float(dp4a_v4(w3, a3)) * d3 * s3;
+            }
+        }
+        for (; blk < pc.n_blocks; blk += blk_step) {
             ivec4 wv = c.codes[cbase + blk * 2u + sub];
             float d = h16_idx(pbase + blk);
             {

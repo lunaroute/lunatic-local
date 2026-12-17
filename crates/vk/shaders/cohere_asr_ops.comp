@@ -1,0 +1,314 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#include "asr_common.glsl"
+
+// OP values follow kernels::cohere_asr. Nano uses three elements per lane,
+// Full five. Specialize to keep the attention accumulators in registers.
+layout(constant_id=1) const uint HEAD = 160;
+const uint WIDTH = HEAD / 32;
+
+void quantize(float v, uint i) {
+    float scale = subgroupMax(abs(v)) / 127.0;
+    uint q = uint(int(roundEven(scale > 0 ? v / scale : 0.0))) & 255;
+    uint word = q | (subgroupShuffleXor(q, 1) << 8);
+    word |= subgroupShuffleXor(word, 2) << 16;
+    if (lane % 4 == 0) {
+        if (OP == 10) u3[i/4] = word;
+        else if (OP == 13) u2[i/4] = word;
+        else u1[i/4] = word;
+    }
+    if (lane == 0) {
+        if (OP == 10) b4[i/32] = scale;
+        else if (OP == 13) b3[i/32] = scale;
+        else b2[i/32] = scale;
+    }
+}
+
+void rmsNorm(bool decoder) {
+    uint d = pc.a0, base = gx*d;
+    float ss = 0;
+    for (uint i = tid; i < d; i += 256) {
+        float v = b0[base+i];
+        if (decoder && pc.a1 != 0) v += b5[i];
+        if (!decoder && pc.a2 != 0) v += pc.f1 * (float(h3[base+i]) + b4[i]);
+        b0[base+i] = v;
+        ss += v*v;
+    }
+    float scale = inversesqrt(groupSum(vec2(ss,0)).x / float(d) + pc.f0);
+    for (uint i = tid; i < d; i += 256) {
+        float v = b0[base+i] * scale * b1[i];
+        if (decoder || pc.a1 != 0) b2[base+i] = v;
+        else h2[base+i] = float16_t(v);
+        if (decoder && pc.a2 != 0) quantize(v, i);
+    }
+}
+
+// Encoder split-half rotary embeddings and cross-attention cache preparation.
+void prepareHeads(bool crossKV) {
+    uint dh = pc.a2, d = pc.a1 * dh;
+    uint src = gx * (crossKV ? 2 : 3) * d + gy*dh;
+    uint dst = (gy*pc.a0 + gx)*dh;
+    if (crossKV) {
+        float k = float(h0[src+tid]);
+        float scale = inversesqrt(groupSum(vec2(k*k,0)).x / float(dh) + pc.f0);
+        h2[dst+tid] = float16_t(k * scale * b1[tid]);
+        h3[dst+tid] = h0[src+d+tid];
+        return;
+    }
+    uint mid = dh / 2;
+    vec2 lo = vec2(0), hi = vec2(0);
+    if (tid < mid) {
+        lo = vec2(h0[src+tid], h0[src+d+tid]);
+        hi = vec2(h0[src+tid+mid], h0[src+d+tid+mid]);
+    }
+    vec2 scale = inversesqrt(groupSum(lo*lo + hi*hi) / float(dh) + pc.f0);
+    if (tid < dh) h5[dst+tid] = h0[src+2*d+tid];
+    if (tid < mid) {
+        lo *= scale * vec2(b1[tid], b2[tid]);
+        hi *= scale * vec2(b1[mid+tid], b2[mid+tid]);
+        uint r = gx*dh + 2*tid;
+        vec2 a = lo*b6[r] - hi*b6[r+1], b = hi*b6[r] + lo*b6[r+1];
+        h3[dst+tid] = float16_t(a.x);
+        h4[dst+tid] = float16_t(a.y);
+        h3[dst+mid+tid] = float16_t(b.x);
+        h4[dst+mid+tid] = float16_t(b.y);
+    }
+}
+
+// Tiny inputs cannot supply even a single complete WMMA key tile.
+void shortAttention() {
+    uint frames = pc.a0, base = gy * frames * HEAD + lane;
+    for (uint t = sg; t < frames; t += gl_NumSubgroups) {
+        float q[WIDTH], acc[WIDTH];
+        for (uint i = 0; i < WIDTH; ++i) {
+            q[i] = float(h0[base+t*HEAD+32*i])*pc.f0;
+            acc[i] = 0;
+        }
+        float m = -3.402823e38, z = 0;
+        for (uint p = 0; p < frames; ++p) {
+            uint off = base+p*HEAD;
+            float s = 0;
+            for (uint i = 0; i < WIDTH; ++i) s += q[i]*float(h1[off+32*i]);
+            s = subgroupAdd(s);
+            float peak = max(m,s), a = exp(m-peak), w = exp(s-peak);
+            for (uint i = 0; i < WIDTH; ++i) acc[i] = acc[i]*a + w*float(h2[off+32*i]);
+            z = z*a+w;
+            m = peak;
+        }
+        uint dst = (t*pc.a1+gy)*HEAD + lane;
+        for (uint i = 0; i < WIDTH; ++i) h3[dst+32*i] = float16_t(acc[i]/z);
+    }
+}
+
+// Two independent waves per workgroup. Form K @ Q^T so each RDNA WMMA
+// accumulator column is one query, split between lanes c and c+16. This
+// keeps the online softmax and output rescaling in registers.
+const uint TILES = HEAD / 16;
+shared float16_t probabilities[2*256];
+void encoderAttention() {
+    uint n = pc.a0;
+    if (n < 16) { shortAttention(); return; }
+    uint first = gx*32 + sg*16;
+    if (first >= n) return;
+    uint col = lane % 16, parity = lane / 16;
+    // Slide incomplete tiles back into the valid range; suppress duplicate
+    // query stores and mask already-consumed keys. No padded KV reads.
+    uint query = min(first, n-16), base = gy*n*HEAD;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[TILES];
+    [[unroll]] for (uint j = 0; j < TILES; ++j)
+        acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    float peak = -3.402823e38, norm = 0.0;
+    for (uint p = 0; p < n; p += 16) {
+        uint key = min(p, n-16);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> score =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+        [[unroll]] for (uint j = 0; j < TILES; ++j) {
+            coopMatLoad(a, h1, base + key*HEAD + 16*j, HEAD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, h0, base + query*HEAD + 16*j, HEAD, gl_CooperativeMatrixLayoutColumnMajor);
+            score = coopMatMulAdd(a, b, score);
+        }
+        float next = peak;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            score[i] = key + 2*i + parity < p ? -3.402823e38 : score[i]*pc.f0;
+            next = max(next, score[i]);
+        }
+        next = max(next, subgroupShuffleXor(next, 16));
+        float rescale = exp(peak-next), sum = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            float w = exp(score[i]-next);
+            probabilities[sg*256 + (2*i+parity)*16 + col] = float16_t(w);
+            sum += w;
+        }
+        norm = norm*rescale + (sum + subgroupShuffleXor(sum, 16));
+        peak = next;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        coopMatLoad(b, probabilities, sg*256, 16, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        [[unroll]] for (uint j = 0; j < TILES; ++j) {
+            coopMatLoad(a, h2, base + key*HEAD + 16*j, HEAD, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0; i < 8; ++i) acc[j][i] *= rescale;
+            acc[j] = coopMatMulAdd(a, b, acc[j]);
+        }
+    }
+    if (query + col >= first) {
+        uint dst = ((query+col)*pc.a1 + gy)*HEAD + parity;
+        [[unroll]] for (uint j = 0; j < TILES; ++j)
+            [[unroll]] for (uint i = 0; i < 8; ++i)
+                h3[dst + 16*j + 2*i] = float16_t(acc[j][i] / norm);
+    }
+}
+
+vec4 rotateHead(vec4 q, uint pos) {
+    uint r = 4 + pos*128 + 2*lane;
+    vec2 c = vec2(b5[r], b5[r+64]), s = vec2(b5[r+1], b5[r+65]);
+    return vec4(q.xy*c - q.zw*s, q.zw*c + q.xy*s);
+}
+
+void decoderAttention(bool causal) {
+    uint head = causal ? sg : gx, col = head*128 + lane;
+    uint n = causal ? u5[1]+1 : u4[2];
+    vec4 q, norm;
+    for (uint i = 0; i < 4; ++i) {
+        q[i] = b0[col+32*i];
+        norm[i] = b1[lane+32*i];
+    }
+    q *= norm * inversesqrt(subgroupAdd(dot(q,q))/128.0 + pc.f0);
+    if (causal) {
+        q = rotateHead(q, n-1);
+        // First four waves append K,V; all eight waves consume the new entry.
+        if (head < 4) {
+            vec4 k;
+            for (uint i = 0; i < 4; ++i) {
+                k[i] = b0[1024+col+32*i];
+                norm[i] = b2[lane+32*i];
+            }
+            k *= norm * inversesqrt(subgroupAdd(dot(k,k))/128.0 + pc.f0);
+            k = rotateHead(k, n-1);
+            uint dst = (head*pc.a0+n-1)*128+lane;
+            for (uint i = 0; i < 4; ++i) {
+                h3[dst+32*i] = float16_t(k[i]);
+                h4[dst+32*i] = float16_t(b0[1536+col+32*i]);
+            }
+        }
+        groupMemoryBarrier();
+        barrier();
+    }
+    q *= 0.0883883476;
+    uint base = (causal ? (head/2)*pc.a0 : head*n)*128 + lane;
+    vec4 acc = vec4(0);
+    float z = 0, m = -3.402823e38;
+    for (uint p = causal ? 0 : sg; p < n; p += causal ? 1 : 4) {
+        vec4 k, v;
+        for (uint i = 0; i < 4; ++i) {
+            uint j = base+p*128+32*i;
+            k[i] = causal ? float(h3[j]) : float(h2[j]);
+            v[i] = causal ? float(h4[j]) : float(h3[j]);
+        }
+        float s = subgroupAdd(dot(q,k));
+        float peak = max(m,s), a = exp(m-peak), w = exp(s-peak);
+        acc = acc*a + w*v;
+        z = z*a+w;
+        m = peak;
+    }
+    if (causal) {
+        for (uint i = 0; i < 4; ++i) b6[col+32*i] = acc[i]/z;
+    } else {
+        vec4 outv = mergeAttention(acc, m, z);
+        if (sg == 0) for (uint i = 0; i < 4; ++i) b5[col+32*i] = outv[i];
+    }
+}
+
+uint halfword(uint i) { return (u1[i/2] >> ((i&1)*16)) & 65535; }
+// Four lanes cover one 32-element block. Each lane reads one packed word
+// and consumes both halves, sharing the activation vectors across two rows.
+layout(binding=2) readonly buffer Activations { vec4 x4[]; };
+float packedDot(uint block, uint sub, vec4 x, vec4 y) {
+    uint word = u0[block*4 + sub];
+    uvec4 bytes = uvec4(word) >> uvec4(0, 8, 16, 24);
+    uvec4 lo = bytes & 15u, hi = (bytes >> 4) & 15u;
+    vec2 dm;
+    if (OP == 20) {
+        dm = unpackHalf2x16(u1[block]);
+    } else if (OP == 18) {
+        float d = float(h1[block]);
+        dm = vec2(d, -8.0*d);
+    } else {
+        uint high = halfword(block*3+1) | (halfword(block*3+2) << 16);
+        uvec4 bits = uvec4(high >> (sub*4)) >> uvec4(0,1,2,3);
+        lo |= (bits & 1u) << 4;
+        hi |= (bits >> 12) & 16u;
+        float d = float(h1[block*3]);
+        dm = vec2(d, -16.0*d);
+    }
+    return dot(vec4(lo)*dm.x + dm.y, x) + dot(vec4(hi)*dm.x + dm.y, y);
+}
+
+void gemv() {
+    bool packedWeights = OP != 14 && OP != 22;
+    uint k = packedWeights ? pc.a1*32 : pc.a1;
+    uint count = packedWeights ? 2 : 1;
+    uint row = (gx*gl_NumSubgroups+sg)*count;
+    if (row >= pc.a0) return;
+    vec2 sum = vec2(0);
+    if (packedWeights) {
+        uint sub = lane % 4;
+        for (uint b = lane / 4; b < pc.a1; b += 8) {
+            vec4 x = x4[b*8+sub], y = x4[b*8+sub+4];
+            uint block = row*pc.a1+b;
+            sum.x += packedDot(block, sub, x, y);
+            if (row+1 < pc.a0) sum.y += packedDot(block+pc.a1, sub, x, y);
+        }
+    } else {
+        for (uint i = lane; i < k; i += 32) {
+            uint p = row*k+i;
+            float w = OP == 14 ? float(h0[p]) : uintBitsToFloat((u0[p/2] >> ((p&1)*16)) << 16);
+            sum.x += w*b1[i];
+        }
+    }
+    sum = subgroupAdd(sum);
+    if (lane == 0) {
+        if (!packedWeights) b2[row] = sum.x;
+        else {
+            b3[row] = sum.x;
+            if (row+1 < pc.a0) b3[row+1] = sum.y;
+        }
+    }
+}
+
+void main() {
+    uint d = pc.a0;
+    if (OP <= 1) subsample(false, OP == 1);
+    else if (OP == 19) transposePixel(false);
+    else if (OP == 2 || OP == 10) rmsNorm(OP == 10);
+    else if (OP == 3 && idx < d) {
+        uint p = gy*2*d+idx;
+        h2[gy*d+idx] = float16_t(silu(float(h0[p])+b1[idx]) * (float(h0[p+d])+b1[idx+d]));
+    } else if (OP == 4) residual();
+    else if (OP == 5 || OP == 8) prepareHeads(OP == 8);
+    else if (OP == 6) encoderAttention();
+    else if (OP == 7) conformerConv(false);
+    else if (OP == 9 && idx < d) {
+        if (pc.a2 != 0 && idx == 0) u1[1] = pc.a1;
+        uint token = pc.a2 != 0 ? u3[pc.a1] : u1[0];
+        b2[idx] = float(h0[token*d+idx]);
+    } else if (OP == 11 || OP == 12) decoderAttention(OP == 11);
+    else if (OP == 13 && idx < d) {
+        float v = silu(b0[idx])*b0[d+idx];
+        b1[idx] = v;
+        if (pc.a1 != 0) quantize(v, idx);
+    } else if (OP == 15) {
+        uint token = argmax(0, d);
+        if (tid == 0) {
+            u2[pc.a2] = token;
+            if (pc.a1 != 0) { u1[0] = token; u1[1]++; }
+        }
+    } else if (OP == 16 && idx < d) quantize(b0[idx], idx);
+    else if (OP == 17 && idx < d) b0[idx] += b1[idx];
+    else if (OP == 14 || OP == 18 || OP >= 20) gemv();
+}

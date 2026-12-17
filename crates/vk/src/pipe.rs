@@ -246,12 +246,15 @@ impl Gpu {
                         &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                         None,
                     )?;
+                    // spec_data is tightly packed in caller order. Shader IDs can
+                    // be sparse (e.g. ASR uses 0 for the op and 2 for local size).
                     let spec_entries: Vec<vk::SpecializationMapEntry> = spec
                         .iter()
-                        .map(|(id, _)| {
+                        .enumerate()
+                        .map(|(index, (id, _))| {
                             vk::SpecializationMapEntry::default()
                                 .constant_id(*id)
-                                .offset(*id * 4)
+                                .offset(index as u32 * 4)
                                 .size(4)
                         })
                         .collect();

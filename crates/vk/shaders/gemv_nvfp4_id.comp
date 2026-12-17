@@ -1,6 +1,6 @@
 #version 450
 // Expert-indexed NVFP4 decode GEMV via dp4a (`uvec2` codes + `ivec4` acts).
-// - M == 1: direct streaming with spec-const SWAR/pair_tab, 1-in-4 params shuffle, optional 2-row/warp MLP,
+// - M == 1: direct streaming with spec-const SWAR/pair_tab, coalesced parameter loads, optional 2-row/warp MLP,
 //   and arbitrary K (handles Flint w_o K=4096 and w_down K=6144 with zero LDS overhead).
 // - M > 1 (up to M=8): LDS-pinned activations + scales (`sh_act`, `sh_sa`) + `ue4m3_tab` LUT so 100% of
 //   VMEM bandwidth stays dedicated to streaming shared NVFP4 expert weights across deduplicated slots.
@@ -63,12 +63,13 @@ float ue4m3_half(uint u) {
 int e2m1_pack4(uint nibs) {
     if (M == 1u && USE_SWAR != 0u) {
         uint m = nibs & 0x07070707u;
-        uint ge5 = ((m + 0x03030303u) >> 3u) & 0x01010101u;
-        uint ge6 = ((m + 0x02020202u) >> 3u) & 0x01010101u;
-        uint eq7 = ((m + 0x01010101u) >> 3u) & 0x01010101u;
-        uint mag = m + ge5 + ge6 + eq7 * 3u;
-        uint nz  = ((m + 0x07070707u) >> 3u) & 0x01010101u;
-        uint s   = ((nibs >> 3u) & 0x01010101u) & nz;
+        // Codes 4..7 double their low two bits, with an extra 2 for 7.
+        uint hi = m & 0x04040404u;
+        uint extra = m & (hi - (hi >> 2u));
+        uint eq7 = (m + 0x01010101u) & 0x08080808u;
+        uint mag = m + extra + (eq7 >> 2u);
+        // Suppress negative zero to prevent carries into adjacent bytes.
+        uint s = (nibs & (m + 0x07070707u) & 0x08080808u) >> 3u;
         return int((mag ^ (s * 0xFFu)) + s);
     }
     uint i01 = (nibs & 15u) | (((nibs >> 8u) & 15u) << 4u);
@@ -97,7 +98,8 @@ void main() {
         uint warp = t >> 5u;
         uint lb = lane >> 2u;
         uint sub = lane & 3u;
-        uint leader = lane & ~3u;
+        // Adjacent groups of four lanes read the same word. Let the memory
+        // coalescer broadcast it, avoiding divergent loads and wave-local indices.
 
         if (TWO_ROWS != 0u) {
             uint row0 = (gl_WorkGroupID.x * 8u + warp) * 2u;
@@ -119,11 +121,9 @@ void main() {
             float acc0 = 0.0, acc1 = 0.0;
             for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
                 uint blk = base + lb;
-                uint p0_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pb0 + blk] : 0u;
-                uint p1_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pb1 + blk] : 0u;
-                uint pw0 = subgroupShuffle(p0_own, leader);
-                uint pw1 = subgroupShuffle(p1_own, leader);
                 if (blk < pc.n_blocks64) {
+                    uint pw0 = p.params[pb0 + blk];
+                    uint pw1 = p.params[pb1 + blk];
                     uvec2 v0 = c2.codes2[cb0 + blk * 4u + sub];
                     uvec2 v1 = c2.codes2[cb1 + blk * 4u + sub];
                     ivec4 av = act4.a4[a4_off + blk * 4u + sub];
@@ -167,9 +167,8 @@ void main() {
         float acc = 0.0;
         for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
             uint blk = base + lb;
-            uint p_own = (sub == 0u && blk < pc.n_blocks64) ? p.params[pbase + blk] : 0u;
-            uint p_word = subgroupShuffle(p_own, leader);
             if (blk < pc.n_blocks64) {
+                uint p_word = p.params[pbase + blk];
                 uvec2 v = c2.codes2[cbase + blk * 4u + sub];
                 float ds = ue4m3_half((p_word >> (sub * 8u)) & 0xFFu);
                 uint q8_blk = blk * 2u + (sub >> 1u);

@@ -29,6 +29,7 @@ fn usage() -> ! {
     eprintln!(
         "usage:
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
+  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
   lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
@@ -300,6 +301,34 @@ fn main() -> Result<()> {
                 if has_vision { ", vision=mmproj" } else { "" },
             );
             tokio_main(bind_addr, default_effort, engine)?;
+        }
+        #[cfg(any(feature = "cuda", feature = "vulkan"))]
+        Some("transcribe") => {
+            use lunatic_local::asr::{Engine, Model};
+            let model_dir = Path::new(positional.get(1).context("model directory required")?);
+            let wav_path = Path::new(positional.get(2).context("WAV audio path required")?);
+            let lang = flag_str("--lang");
+            let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
+            let quant_s = flag_str("--quant").unwrap_or_else(|| "q4_1".into());
+            let max_tokens = flag("--max-tokens", 448) as usize;
+            let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
+            let cfg_txt = std::fs::read_to_string(model_dir.join("config.json"))
+                .with_context(|| format!("read {}/config.json", model_dir.display()))?;
+            let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
+            let model = if cfg_txt.contains("\"cohere_asr_v2\"") {
+                Model::Cohere(model::cohere_asr::CohereQuant::from_str(&quant_s)?)
+            } else if cfg_txt.contains("\"nemotron3_5_asr\"") || cfg_txt.contains("\"nemotron_asr_streaming\"") {
+                Model::Nemotron(model::cohere_asr::WeightFmt::from_str(&quant_s)?)
+            } else {
+                anyhow::bail!("unsupported ASR model in {} (expected cohere_asr_v2 or nemotron3_5_asr)", model_dir.display());
+            };
+            let mut engine = Engine::load(model_dir, model, device)?;
+            let (text, tm) = engine.transcribe(&pcm, lang.as_deref(), &mode, max_tokens)?;
+            eprintln!(
+                "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
+                tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens
+            );
+            println!("{text}");
         }
         _ => usage(),
     }

@@ -79,8 +79,8 @@ kernel void main0(
 ) {
 #if SPEC_0 == 5u || SPEC_0 == 6u || SPEC_0 == 7u
     constexpr uint SB_STRIDE = 17u;
-    constexpr uint SH_SB     = SPEC_5 ? SPEC_5 * 8u : (M >= 4u) ? 256u : 128u; // M<=2: 9.2 KiB (3 WGs/core!); M>=4: 18.4 KiB (2x bigger TILE_K -> 2x fewer barriers!)
     constexpr uint TILE_K    = (M == 1u) ? 16u : ((M <= 4u) ? 8u : ((M <= 8u) ? 4u : 2u));
+    constexpr uint SH_SB     = M * ((SPEC_5 != 0u && SPEC_5 < TILE_K) ? SPEC_5 : TILE_K) * 8u; // Exact tile sub-blocks for all M and SPEC_5!
     threadgroup half2 sh_af[SH_SB * SB_STRIDE];
     threadgroup float sh_sa[SH_SB];
     #if SPEC_0 == 5u || SPEC_0 == 6u
@@ -90,14 +90,21 @@ kernel void main0(
     (void)tid;
 #endif
 
+    constexpr uint nb_c      = SPEC_5;
     uint warps = tgsz.x >> 5u;
+    #if SPEC_0 == 7u && SPEC_5 == 1u
+    // Single-block (K=256) Q6_K fast path: two 16-lane half-warps per warp process 16 rows/WG (0% idle lanes!).
+    uint half_warp = lane >> 4u;
+    uint row = tgid.x * (warps * 2u) + warp * 2u + half_warp;
+    #else
     uint row = tgid.x * warps + warp;
+    #endif
     bool row_valid = (row < pc.n_rows);
 #if !(SPEC_0 == 5u || SPEC_0 == 6u || SPEC_0 == 7u)
     if (!row_valid) return;
 #endif
 
-    uint nb = SPEC_5 ? SPEC_5 : pc.n_blocks;
+    uint nb = nb_c ? nb_c : pc.n_blocks;
     uint AB  = nb * 64u;
     uint ABs = nb * 8u;
     float acc[M];
@@ -115,14 +122,14 @@ kernel void main0(
     #elif SPEC_0 == 6u
     uint pair  = sub16 >> 2u;
     uint qlane = sub16 & 3u;
-    uint cbase_u32 = row * pc.n_blocks * 40u;
-    uint pbase_u32 = row * pc.n_blocks * 4u;
+    uint cbase_u32 = row * nb * 40u;
+    uint pbase_u32 = row * nb * 4u;
     #else
     uint half128 = sub16 >> 3u;
     uint l8      = sub16 & 7u;
     uint h16     = l8 >> 2u;
-    uint cbase_u32 = row * pc.n_blocks * 48u;
-    uint pbase     = row * pc.n_blocks * PB;
+    uint cbase_u32 = row * nb * 48u;
+    uint pbase     = row * nb * PB;
     #endif
 
     for (uint k_tile = 0u; k_tile < nb; k_tile += TILE_K) {
@@ -160,6 +167,43 @@ kernel void main0(
         #endif
 
         if (row_valid) {
+            #if SPEC_0 == 7u && SPEC_5 == 1u
+            if (true) {
+                constexpr uint b = 0u;
+                {
+                    uint pb = pbase;
+                    device const char* ps8 = reinterpret_cast<device const char*>(params) + pb + half128 * 8u + h16;
+                    float d25 = 0.25f * float(*reinterpret_cast<device const half*>(reinterpret_cast<device const uchar*>(params) + pb + 16u));
+                    float ds0 = d25 * float(ps8[0]);
+                    float ds1 = d25 * float(ps8[2]);
+                    float ds2 = d25 * float(ps8[4]);
+                    float ds3 = d25 * float(ps8[6]);
+                    uint c_u32 = cbase_u32;
+                    uint ql0 = codes[c_u32 + half128 * 16u + l8];
+                    uint ql1 = codes[c_u32 + half128 * 16u + 8u + l8];
+                    uint qhw = codes[c_u32 + 32u + half128 * 8u + l8];
+                    float4 w0 = float4(as_type<char4>((((ql0 & 0x0F0F0F0Fu) << 2u) | ((qhw & 0x03030303u) << 6u)) ^ 0x80808080u));
+                    float4 w1 = float4(as_type<char4>((((ql1 & 0x0F0F0F0Fu) << 2u) | (((qhw >> 2u) & 0x03030303u) << 6u)) ^ 0x80808080u));
+                    float4 w2 = float4(as_type<char4>((((ql0 >> 2u) & 0x3C3C3C3Cu) | (((qhw >> 4u) & 0x03030303u) << 6u)) ^ 0x80808080u));
+                    float4 w3 = float4(as_type<char4>((((ql1 >> 2u) & 0x3C3C3C3Cu) | (((qhw >> 6u) & 0x03030303u) << 6u)) ^ 0x80808080u));
+                    uint sb_base = half128 * 4u;
+                    #pragma unroll
+                    for (uint m2 = 0u; m2 < M; ++m2) {
+                        uint sc_idx = m2 * 8u + sb_base;
+                        uint a2_0   = sc_idx * SB_STRIDE + l8 * 2u;
+                        float4 a0 = float4(half4(sh_af[a2_0 + 0u],                sh_af[a2_0 + 1u]));
+                        float4 a1 = float4(half4(sh_af[a2_0 + SB_STRIDE + 0u],    sh_af[a2_0 + SB_STRIDE + 1u]));
+                        float4 a2 = float4(half4(sh_af[a2_0 + 2u*SB_STRIDE + 0u], sh_af[a2_0 + 2u*SB_STRIDE + 1u]));
+                        float4 a3 = float4(half4(sh_af[a2_0 + 3u*SB_STRIDE + 0u], sh_af[a2_0 + 3u*SB_STRIDE + 1u]));
+                        acc[m2] = fma(sh_sa[sc_idx + 0u] * ds0, dot(w0, a0), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 1u] * ds1, dot(w1, a1), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 2u] * ds2, dot(w2, a2), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 3u] * ds3, dot(w3, a3), acc[m2]);
+                    }
+                    (void)b;
+                }
+            }
+            #else
             for (uint lb_off = 0u; lb_off < tile_blks; lb_off += 2u) {
                 uint tb = lb_off + lb2;
                 if (tb < tile_blks) {
@@ -257,10 +301,39 @@ kernel void main0(
                     #endif
                 }
             }
+            #endif
         }
         if (k_tile + TILE_K < nb) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+#if SPEC_0 == 7u && SPEC_5 == 1u
+    #pragma unroll
+    for (uint m2 = 0u; m2 < M; ++m2) {
+        float v = acc[m2];
+        v += simd_shuffle_xor(v, 8u);
+        v += simd_shuffle_xor(v, 4u);
+        v += simd_shuffle_xor(v, 2u);
+        v += simd_shuffle_xor(v, 1u);
+        acc[m2] = v;
+    }
     if (!row_valid) return;
+    if (sub16 == 0u) {
+        if (CONTIG != 0u) {
+            for (uint m2 = 0u; m2 < M; ++m2) o0[m2 * pc.n_rows + row] = acc[m2];
+        } else {
+            o0[row] = acc[0];
+            if (M > 1u) o1[row] = acc[min(1u, M - 1u)];
+            if (M > 2u) o2[row] = acc[min(2u, M - 1u)];
+            if (M > 3u) o3[row] = acc[min(3u, M - 1u)];
+            if (M > 4u) o4[row] = acc[min(4u, M - 1u)];
+            if (M > 5u) o5[row] = acc[min(5u, M - 1u)];
+            if (M > 6u) o6[row] = acc[min(6u, M - 1u)];
+            if (M > 7u) o7[row] = acc[min(7u, M - 1u)];
+        }
+    }
+    return;
+#else
+    if (!row_valid) return;
+#endif
 #else
     uint ib = lane & 7u;
     uint lb = lane >> 3u;

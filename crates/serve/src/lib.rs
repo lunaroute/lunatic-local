@@ -1558,6 +1558,8 @@ impl Engine {
             Some("none") | Some("off") | Some("0") | Some("0.0")
         ) {
             s.push_str("<think>\n\n</think>\n\n");
+        } else {
+            s.push_str("<think>\n");
         }
         s
     }

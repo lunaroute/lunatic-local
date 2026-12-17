@@ -1,0 +1,151 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "asr_common.glsl"
+
+// OP values follow kernels::nemotron_asr. All matrix projections in the
+// encoder use the shared qwen4_mm WMMA pipeline outside this shader.
+void layerNorm(bool activate) {
+    uint d = pc.a0, base = gx * d;
+    vec2 stats = vec2(0);
+    for (uint i = tid; i < d; i += 256) {
+        float v = b0[base+i];
+        if (pc.a1 != 0) {
+            v += pc.f1 * float(h4[base+i]);
+            b0[base+i] = v;
+        }
+        stats += vec2(v, v*v);
+    }
+    stats = groupSum(stats) / float(d);
+    float scale = inversesqrt(max(0.0, stats.y - stats.x * stats.x) + pc.f0);
+    for (uint i = tid; i < d; i += 256) {
+        float v = (b0[base+i] - stats.x) * scale * b1[i] + b2[i];
+        if (pc.a3 != 0) b0[base+i] = v;
+        else h3[base+i] = float16_t(activate ? silu(v) : v);
+    }
+}
+
+// Transformer-XL: queries see their whole chunk and a fixed number of
+// previous chunks. The relative key for (t,p) is centered at pc.a4.
+void relativeAttention() {
+    uint d = pc.a1 * 128, col = gy * 128 + lane;
+    uint chunk = gx / pc.a2;
+    uint start = (chunk - min(chunk, pc.a3)) * pc.a2;
+    uint end = min(pc.a0, (chunk + 1) * pc.a2);
+    vec4 qu, qv;
+    for (uint i = 0; i < 4; ++i) {
+        uint c = col + 32*i;
+        float q = float(h0[gx * 3*d + c]);
+        qu[i] = (q + b2[c]) * pc.f0;
+        qv[i] = (q + b3[c]) * pc.f0;
+    }
+    float m = -3.402823e38, z = 0;
+    vec4 acc = vec4(0);
+    for (uint p = start + sg; p < end; p += 4) {
+        vec4 k, r, v;
+        for (uint i = 0; i < 4; ++i) {
+            uint c = col + 32*i;
+            k[i] = float(h0[(3*p+1)*d+c]);
+            v[i] = float(h0[(3*p+2)*d+c]);
+            r[i] = float(h1[(pc.a4+p-gx)*d+c]);
+        }
+        float score = subgroupAdd(dot(qu,k) + dot(qv,r));
+        float peak = max(m, score), a = exp(m-peak), w = exp(score-peak);
+        acc = acc*a + w*v;
+        z = z*a + w;
+        m = peak;
+    }
+    vec4 result = mergeAttention(acc, m, z);
+    if (sg == 0) for (uint i = 0; i < 4; ++i) h4[gx*d+col+32*i] = float16_t(result[i]);
+}
+
+// Stage the four-frame joint activation once per eight vocabulary rows.
+// Keep frames in separate planes so adjacent lanes read adjacent LDS banks.
+shared float jointInput[4*640];
+void joint(bool quant) {
+    uint d = pc.a1, frames = quant ? u6[1] : u5[1], start = quant ? u6[0] : u5[0];
+    for (uint i = tid; i < d; i += 256) {
+        float pred = quant ? b4[i] : b3[i];
+        for (uint f = 0; f < 4; ++f) {
+            uint j = (start + min(f, frames-1))*d + i;
+            jointInput[f*640+i] = max((quant ? b3[j] : b2[j]) + pred, 0.0);
+        }
+    }
+    barrier();
+    uint row = gx*8 + sg;
+    if (row >= pc.a0) return;
+    vec4 sums = vec4(0);
+    for (uint i = lane; i < d; i += 32) {
+        float w = quant ? q41(row*d+i) : float(h0[row*d+i]);
+        sums += w * vec4(jointInput[i], jointInput[640+i], jointInput[1280+i], jointInput[1920+i]);
+    }
+    sums = subgroupAdd(sums);
+    if (lane == 0) for (uint f = 0; f < frames; ++f) {
+        if (quant) b5[f*pc.a0+row] = sums[f] + b2[row];
+        else b4[f*pc.a0+row] = sums[f] + b1[row];
+    }
+}
+
+void predictor(bool quant, bool projection) {
+    uint d = pc.a0, k = projection ? d : 2*d;
+    uint row = (gx*8+sg)*(quant ? 2 : 1);
+    if (row >= (projection ? d : pc.a1)) return;
+    vec2 sum = vec2(0);
+    for (uint i = lane; i < d; i += 32) {
+        if (quant) {
+            float x = pc.a2 != 0 ? float(h3[u6[0]*d+i]) : b3[i];
+            uint p = row*k+i;
+            sum += vec2(q41(p), q41(p+k))*x + vec2(q41(p+d), q41(p+k+d))*b4[i];
+        } else {
+            float x = pc.a2 != 0 ? float(h2[u5[0]*d+i]) : b2[i];
+            sum.x += float(h0[row*k+i])*x;
+            if (!projection) sum.x += float(h0[row*k+i+d])*b3[i];
+        }
+    }
+    sum = subgroupAdd(sum);
+    if (lane == 0) {
+        if (quant) {
+            b5[row] = sum.x + b2[row];
+            b5[row+1] = sum.y + b2[row+1];
+        } else if (projection) b3[row] = sum.x + b1[row];
+        else b4[row] = sum.x + b1[row];
+    }
+}
+
+void main() {
+    uint d = pc.a0, i = gy*d + idx;
+    if (OP <= 1) subsample(true, OP == 1);
+    if (OP == 2) transposePixel(true);
+    if (OP == 3 || OP == 7) layerNorm(OP == 7);
+    if (OP == 4 && idx < d) h0[i] = float16_t(silu(float(h0[i])));
+    if (OP == 5) residual();
+    if (OP == 6) conformerConv(true);
+    if (OP == 8) relativeAttention();
+    if (OP == 9 && idx < d) {
+        float v = float(h0[i]) + b1[idx];
+        h0[i] = float16_t(pc.a1 != 0 ? max(v, 0.0) : v);
+    }
+    if (OP == 10 && idx < d) b2[i] = float(h0[i]) + b1[idx];
+    if (OP == 11 || OP == 17) joint(OP == 17);
+    if (OP == 12 && gx < u2[1]) {
+        uint token = argmax(gx*d, d);
+        if (tid == 0) u1[gx] = token;
+    }
+    if (OP == 13 || OP == 15 || OP == 18) predictor(OP == 18, OP == 15);
+    if (OP == 14 && idx < d) {
+        float cell = sigmoid(b0[d+idx])*b2[idx] + sigmoid(b0[idx])*tanh(b0[2*d+idx]);
+        b2[idx] = cell;
+        b1[idx] = sigmoid(b0[3*d+idx])*tanh(cell);
+    }
+    if (OP == 16 && gx < d && tid < pc.a1) {
+        // Single Mamba-2 state step, not a complete transcribe-30B graph.
+        uint p = gx * pc.a1 + tid, base = (gx / (d / pc.a3)) * pc.a2;
+        float dt = b3[gx], decay = exp(dt*b3[d+gx]), x = b0[p];
+        float y = b3[2*d+gx]*x;
+        for (uint j = 0; j < pc.a2; ++j) {
+            uint s = p*pc.a2+j;
+            b4[s] = decay*b4[s] + dt*b1[base+j]*x;
+            y += b4[s]*b2[base+j];
+        }
+        b5[p] = y;
+    }
+}

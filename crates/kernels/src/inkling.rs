@@ -180,6 +180,21 @@ pub fn pipe_kq_contig_m(
     sa: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
+    pipe_kq_contig_m_spec(gpu, canon, m, 0, codes, params, q8, sa, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_kq_contig_m_spec(
+    gpu: &Gpu,
+    canon: quant::Canonical,
+    m: u32,
+    spec5_nb: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
     let (fmt, cb, pb) = match canon {
         quant::Canonical::Q2K => (2u32, 64u32, 20u32),
         quant::Canonical::Q3K => (3u32, 96u32, 14u32),
@@ -188,12 +203,21 @@ pub fn pipe_kq_contig_m(
         quant::Canonical::Q6K => (7, 192, 18),
         other => anyhow::bail!("pipe_kq_contig_m: unsupported format {other:?}"),
     };
+    anyhow::ensure!(
+        spec5_nb == 0 || cfg!(target_os = "macos"),
+        "pipe_kq_contig_m_spec: non-zero spec5_nb ({spec5_nb}) is only supported on Metal (macOS)"
+    );
+    let contig = u32::from(m > 1);
+    let mut spec = vec![(0, fmt), (1, cb), (2, pb), (3, m), (4, contig)];
+    if spec5_nb != 0 {
+        spec.push((5, spec5_nb));
+    }
     gpu.new_pipe(
         crate::KQ_SPV,
         &[codes, params, q8, sa, out, out, out, out, out, out, out, out],
         8,
         256,
-        &[(0, fmt), (1, cb), (2, pb), (3, m), (4, 1)],
+        &spec,
     )
 }
 

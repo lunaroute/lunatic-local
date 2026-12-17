@@ -20,20 +20,20 @@ fn main() {
     use std::process::Command;
     let out = std::env::var("OUT_DIR").unwrap();
     let vk_shaders = std::path::Path::new("../vk/shaders").canonicalize().expect("shader dir");
-    for s in OWNED {
-        println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{s}.comp")).display());
-    }
+    println!("cargo:rerun-if-changed={}", vk_shaders.join("asr_common.glsl").display());
     println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv_tables.inc").display());
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED {
+    for shader in OWNED.iter().copied().chain(["cohere_asr_ops", "nemotron_asr_ops"]) {
+        println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
         let combined = src.replace("// TABLES-HERE", &tables);
         let tmp = format!("{out}/{shader}_combined.comp");
         std::fs::write(&tmp, &combined).expect("write combined shader");
         let ok = Command::new("glslc")
+            .arg(format!("-I{}", vk_shaders.display()))
             .args([
                 "--target-env=vulkan1.3", "-O",
                 "-o", &format!("{out}/{shader}.spv"),
@@ -156,6 +156,16 @@ fn main() {
         if !std::path::Path::new(&p).exists() {
             std::fs::write(&p, pack_stub_metal()).unwrap_or_else(|e| panic!("write {w}.spv: {e}"));
         }
+    }
+    // macOS-only native Metal shaders (no Vulkan GLSL counterpart needed yet).
+    for mshader in ["cohere_asr_ops", "nemotron_asr_ops"] {
+        let msl_path = metal_dir.join(format!("{mshader}.metal"));
+        println!("cargo:rerun-if-changed={}", msl_path.display());
+        let msl = std::fs::read_to_string(&msl_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", msl_path.display()));
+        let blob = pack_native_metal(&msl);
+        std::fs::write(format!("{out}/{mshader}.spv"), blob)
+            .unwrap_or_else(|e| panic!("write {mshader}.spv: {e}"));
     }
 }
 

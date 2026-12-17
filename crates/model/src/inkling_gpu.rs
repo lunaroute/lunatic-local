@@ -59,13 +59,38 @@ fn prefix_cache_enabled() -> bool {
     })
 }
 
-const PREFIX_CACHE_MAX_BYTES: usize = 1536 * 1024 * 1024; // 1.5 GiB
+const PREFIX_CACHE_MIN_BYTES: usize = 1536 * 1024 * 1024; // 1.5 GiB floor
+const PREFIX_CACHE_MAX_CAP_BYTES: usize = 8192 * 1024 * 1024; // 8 GiB ceiling
 const PREFIX_CACHE_MAX_ENTRIES: usize = 3;
+
+/// Compute the byte budget for `InklingPrefixCache` from `LUNATIC_PREFIX_CACHE_MB`
+/// or `max_mem_alloc_size / 12`, clamped to `[1.5 GiB, 8 GiB]`.
+fn compute_prefix_cache_max_bytes(max_mem_alloc_size: u64, env_mb: Option<&str>) -> usize {
+    if let Some(raw) = env_mb {
+        if let Ok(mb) = raw.trim().parse::<usize>() {
+            return mb.saturating_mul(1024 * 1024);
+        }
+    }
+    let scaled = usize::try_from(max_mem_alloc_size / 12).unwrap_or(usize::MAX);
+    scaled.clamp(PREFIX_CACHE_MIN_BYTES, PREFIX_CACHE_MAX_CAP_BYTES)
+}
+
+fn prefix_cache_max_bytes(gpu: &Gpu) -> usize {
+    let env_val = std::env::var("LUNATIC_PREFIX_CACHE_MB").ok();
+    compute_prefix_cache_max_bytes(gpu.max_mem_alloc_size, env_val.as_deref())
+}
 
 /// Prefill-written state at a prefix boundary: conv planes, the SWA KV ring (whole,
 /// it wraps), full-attn KV rows `[0, p)` per visit, and the draft snapshot.
 /// Restoring this and prefilling the suffix is bit-identical to a cold full prefill
 /// (same kernels, same chunking, same reduction order for the restored rows).
+fn draft_snapshot_bytes(d: &crate::dspark_gpu::DraftPrefixSnapshot) -> usize {
+    d.k_rows.iter().map(Vec::len).sum::<usize>()
+        + d.v_rows.iter().map(Vec::len).sum::<usize>()
+        + d.f_rnn.len()
+        + d.state_w1.len()
+}
+
 struct InklingPrefixEntry {
     tokens: Vec<u32>,
     conv: Vec<u8>,
@@ -81,12 +106,13 @@ struct InklingPrefixEntry {
 struct InklingPrefixCache {
     entries: Vec<InklingPrefixEntry>,
     total_bytes: usize,
+    max_bytes: usize,
     tick: u64,
 }
 
 impl InklingPrefixCache {
-    fn new() -> Self {
-        Self { entries: Vec::new(), total_bytes: 0, tick: 0 }
+    fn new(max_bytes: usize) -> Self {
+        Self { entries: Vec::new(), total_bytes: 0, max_bytes, tick: 0 }
     }
 
     /// Longest cached strict prefix of `ids`. An entry equal to `ids` is unusable
@@ -110,7 +136,7 @@ impl InklingPrefixCache {
     }
 
     fn insert(&mut self, mut e: InklingPrefixEntry) {
-        if e.tokens.is_empty() || e.approx_bytes > PREFIX_CACHE_MAX_BYTES {
+        if self.max_bytes == 0 || e.tokens.is_empty() || e.approx_bytes > self.max_bytes {
             return;
         }
         self.tick += 1;
@@ -119,16 +145,26 @@ impl InklingPrefixCache {
             // A draft-less re-insert (e.g. a sampled request) keeps the existing draft
             // snapshot: same tokens => same prefill-written draft state.
             if e.draft.is_none() {
-                e.draft = self.entries[pos].draft.take();
+                if let Some(d) = self.entries[pos].draft.take() {
+                    e.approx_bytes = e.approx_bytes.saturating_add(draft_snapshot_bytes(&d));
+                    e.draft = Some(d);
+                }
             }
-            self.total_bytes = self.total_bytes.saturating_sub(self.entries[pos].approx_bytes);
-            self.total_bytes += e.approx_bytes;
-            self.entries[pos] = e;
-            return;
+            let remaining = self.total_bytes.saturating_sub(self.entries[pos].approx_bytes);
+            if e.approx_bytes <= self.max_bytes && remaining.saturating_add(e.approx_bytes) <= self.max_bytes {
+                self.total_bytes = remaining.saturating_add(e.approx_bytes);
+                self.entries[pos] = e;
+                return;
+            }
+            let removed = self.entries.swap_remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            if e.approx_bytes > self.max_bytes {
+                return;
+            }
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= PREFIX_CACHE_MAX_ENTRIES
-                || self.total_bytes + e.approx_bytes > PREFIX_CACHE_MAX_BYTES)
+                || self.total_bytes.saturating_add(e.approx_bytes) > self.max_bytes)
         {
             let victim = self
                 .entries
@@ -140,7 +176,7 @@ impl InklingPrefixCache {
             let removed = self.entries.swap_remove(victim);
             self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
         }
-        self.total_bytes += e.approx_bytes;
+        self.total_bytes = self.total_bytes.saturating_add(e.approx_bytes);
         self.entries.push(e);
     }
 }
@@ -1501,7 +1537,7 @@ impl InklingGpu {
             emb_bytes,
             emb_norm_w,
             elide_barriers: true,
-            prefix_cache: RefCell::new(InklingPrefixCache::new()),
+            prefix_cache: RefCell::new(InklingPrefixCache::new(prefix_cache_max_bytes(gpu))),
             last_prefix_len: Cell::new(0),
         })
     }
@@ -1608,6 +1644,28 @@ impl InklingGpu {
         (self.cfg.n_head_kv * self.cfg.head_dim / 2) as u64
     }
 
+    fn estimate_prefix_bytes(&self, p: usize, _has_draft: bool) -> usize {
+        let kvw2 = self.kvw2_u64() as usize;
+        let swa_bytes = self
+            .swa_slot_idx
+            .len()
+            .saturating_mul(self.swa_ring as usize)
+            .saturating_mul(kvw2)
+            .saturating_mul(4);
+        let full_row = kvw2.saturating_mul(4);
+        let full_kv_bytes = self
+            .full_slot_idx
+            .len()
+            .saturating_mul(p)
+            .saturating_mul(full_row)
+            .saturating_mul(2);
+        // Conservative lower bound when `has_draft` is true (draft snapshot adds >= 0 bytes).
+        p.saturating_mul(4)
+            .saturating_add(self.conv_state_bytes)
+            .saturating_add(swa_bytes.saturating_mul(2))
+            .saturating_add(full_kv_bytes)
+    }
+
     /// Snapshot the prefill-written state (conv, SWA ring, full-attn rows `[0, p)`, draft).
     fn snapshot_prefix(&self, gpu: &Gpu, draft: Option<&DsparkGpu>, tokens: &[u32]) -> Result<InklingPrefixEntry> {
         let p = tokens.len();
@@ -1645,12 +1703,7 @@ impl InklingGpu {
             + swa_v.len()
             + full_k.iter().map(Vec::len).sum::<usize>()
             + full_v.iter().map(Vec::len).sum::<usize>()
-            + draft_snap.as_ref().map_or(0, |d| {
-                d.k_rows.iter().map(Vec::len).sum::<usize>()
-                    + d.v_rows.iter().map(Vec::len).sum::<usize>()
-                    + d.f_rnn.len()
-                    + d.state_w1.len()
-            });
+            + draft_snap.as_ref().map_or(0, draft_snapshot_bytes);
         Ok(InklingPrefixEntry {
             tokens: tokens.to_vec(),
             conv,
@@ -1749,13 +1802,21 @@ impl InklingGpu {
         let suffix = &prefix[restored..];
         let pos0 = restored as u32;
         let p_len = prefix.len();
+        let cache_max_bytes = if prefix_cache_enabled() {
+            self.prefix_cache.borrow().max_bytes
+        } else {
+            0
+        };
         let mut pending_snap: Option<InklingPrefixEntry> = None;
         if let Some(d) = ds.as_deref_mut() {
             let mut inj = 0.0f64;
             self.prefill_with_hook(gpu, suffix, pos0, true, Some(|taps: &Buf, cpos: u32, n: usize| {
                 inj += d.inject_from_taps(gpu, taps, cpos, n)?;
                 let boundary = cpos as usize + n;
-                if boundary < p_len {
+                if boundary < p_len
+                    && cache_max_bytes > 0
+                    && self.estimate_prefix_bytes(boundary, true) <= cache_max_bytes
+                {
                     pending_snap = Some(self.snapshot_prefix(gpu, Some(&*d), &prefix[..boundary])?);
                 }
                 Ok(())
@@ -1763,7 +1824,10 @@ impl InklingGpu {
         } else {
             self.prefill_with_hook(gpu, suffix, pos0, true, Some(|_taps: &Buf, cpos: u32, n: usize| {
                 let boundary = cpos as usize + n;
-                if boundary < p_len {
+                if boundary < p_len
+                    && cache_max_bytes > 0
+                    && self.estimate_prefix_bytes(boundary, false) <= cache_max_bytes
+                {
                     pending_snap = Some(self.snapshot_prefix(gpu, None, &prefix[..boundary])?);
                 }
                 Ok(())
@@ -3247,6 +3311,11 @@ impl InklingGpu {
         // tail is not token-boundary stable, so a full-position snapshot never matches).
         let p_len = prompt.len();
         let mut pending_snap: Option<InklingPrefixEntry> = None;
+        let cache_max_bytes = if prefix_cache_enabled() {
+            self.prefix_cache.borrow().max_bytes
+        } else {
+            0
+        };
         if suffix.len() >= 16 || prefix > 0 {
             let (tok, _) = self.prefill_with_hook(
                 gpu,
@@ -3255,7 +3324,10 @@ impl InklingGpu {
                 true,
                 Some(|_taps: &Buf, cpos: u32, t: usize| -> Result<()> {
                     let boundary = cpos as usize + t;
-                    if boundary < p_len {
+                    if boundary < p_len
+                        && cache_max_bytes > 0
+                        && self.estimate_prefix_bytes(boundary, false) <= cache_max_bytes
+                    {
                         pending_snap = Some(self.snapshot_prefix(gpu, None, &prompt[..boundary])?);
                     }
                     Ok(())
@@ -3353,6 +3425,11 @@ impl InklingGpu {
         let mut last_slot = 0usize;
         // Snapshot at the last chunk boundary < prompt.len() (see generate_stream).
         let p_len = prompt.len();
+        let cache_max_bytes = if prefix_cache_enabled() {
+            self.prefix_cache.borrow().max_bytes
+        } else {
+            0
+        };
         let mut pending_snap: Option<InklingPrefixEntry> = None;
         if suffix.len() >= 16 || prefix > 0 {
             let mut inj_secs = 0.0f64;
@@ -3364,7 +3441,10 @@ impl InklingGpu {
                 Some(|taps_buf: &Buf, cpos: u32, n_tok: usize| -> Result<()> {
                     inj_secs += draft.inject_from_taps(gpu, taps_buf, cpos, n_tok)?;
                     let boundary = cpos as usize + n_tok;
-                    if boundary < p_len {
+                    if boundary < p_len
+                        && cache_max_bytes > 0
+                        && self.estimate_prefix_bytes(boundary, true) <= cache_max_bytes
+                    {
                         pending_snap = Some(self.snapshot_prefix(gpu, Some(&*draft), &prompt[..boundary])?);
                     }
                     Ok(())
@@ -3714,5 +3794,65 @@ impl InklingGpu {
             pos += n_commit;
         }
         Ok((out, stats))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_entry(tokens: &[u32], approx_bytes: usize) -> InklingPrefixEntry {
+        InklingPrefixEntry {
+            tokens: tokens.to_vec(),
+            conv: Vec::new(),
+            swa_k: Vec::new(),
+            swa_v: Vec::new(),
+            full_k: Vec::new(),
+            full_v: Vec::new(),
+            draft: None,
+            approx_bytes,
+            last_used_tick: 0,
+        }
+    }
+
+    #[test]
+    fn prefix_cache_budget_clamping_and_env_override() {
+        let gib: u64 = 1024 * 1024 * 1024;
+        // 8 GiB max_mem_alloc -> scaled 682 MiB -> clamped to 1.5 GiB floor
+        assert_eq!(compute_prefix_cache_max_bytes(8 * gib, None), PREFIX_CACHE_MIN_BYTES);
+        // 80 GiB max_mem_alloc -> ~6.67 GiB within [1.5 GiB, 8 GiB]
+        let scaled_80g = compute_prefix_cache_max_bytes(80 * gib, None);
+        assert_eq!(scaled_80g, (80 * gib / 12) as usize);
+        // 256 GiB max_mem_alloc -> clamped to 8 GiB cap
+        assert_eq!(compute_prefix_cache_max_bytes(256 * gib, None), PREFIX_CACHE_MAX_CAP_BYTES);
+        // Env override takes precedence (including 0 to disable)
+        assert_eq!(compute_prefix_cache_max_bytes(80 * gib, Some("4096")), 4096 * 1024 * 1024);
+        assert_eq!(compute_prefix_cache_max_bytes(80 * gib, Some("0")), 0);
+        // Invalid env falls back to automatic clamping
+        assert_eq!(compute_prefix_cache_max_bytes(80 * gib, Some("invalid")), scaled_80g);
+    }
+
+    #[test]
+    fn prefix_cache_insert_eviction_and_bounds() {
+        let mut cache = InklingPrefixCache::new(1000);
+        cache.insert(dummy_entry(&[1, 2], 1200));
+        assert!(cache.entries.is_empty());
+
+        cache.insert(dummy_entry(&[1, 2], 600));
+        cache.insert(dummy_entry(&[3, 4], 400));
+        assert_eq!(cache.total_bytes, 1000);
+        // Touch [1, 2] so [3, 4] becomes LRU
+        assert_eq!(cache.find_best(&[1, 2, 9]), Some(0));
+        cache.insert(dummy_entry(&[5, 6], 400));
+        assert_eq!(cache.total_bytes, 1000);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.find_best(&[3, 4, 9]).is_none());
+        assert!(cache.find_best(&[1, 2, 9]).is_some());
+        assert!(cache.find_best(&[5, 6, 9]).is_some());
+
+        // Zero budget rejects all inserts safely
+        let mut zero_cache = InklingPrefixCache::new(0);
+        zero_cache.insert(dummy_entry(&[1], 16));
+        assert!(zero_cache.entries.is_empty());
     }
 }
