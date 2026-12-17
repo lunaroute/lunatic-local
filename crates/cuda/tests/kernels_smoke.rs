@@ -150,6 +150,16 @@ fn qwen4_device_ple_headroom_policy_requires_16gib_reserve() {
 }
 
 #[test]
+fn inkling_sample_seed_is_bijective_across_positions() {
+    use cuda::host::inkling_sample_seed;
+    use std::collections::HashSet;
+    let seeds: HashSet<u64> = (0..1024).map(|pos| inkling_sample_seed(42, pos)).collect();
+    assert_eq!(seeds.len(), 1024);
+    assert_ne!(inkling_sample_seed(42, 0), 42);
+    assert_ne!(inkling_sample_seed(42, 7), inkling_sample_seed(43, 7));
+}
+
+#[test]
 fn df2_candidate_prior_excludes_padding_and_orders_equal_norms_by_id() {
     use half::bf16;
     let values = [3.0f32, 4.0, 0.0, 5.0, 6.0, 0.0, 100.0, 100.0];

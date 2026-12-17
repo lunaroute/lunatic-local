@@ -192,6 +192,10 @@ pub fn should_upload_device_ple(
         && available_bytes >= ple_bytes.saturating_add(16usize << 30)
 }
 
+pub fn inkling_sample_seed(base_seed: u64, out_idx: usize) -> u64 {
+    base_seed.wrapping_add((out_idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn unbounded_host_memory() -> Option<usize> {
     let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;

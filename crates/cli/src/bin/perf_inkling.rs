@@ -59,6 +59,8 @@ fn run_cuda(
     niah_len: usize,
     ppl_path: Option<String>,
     verify_parity: bool,
+    verify_sampled: bool,
+    cuda_sample: Option<(cuda::CudaSampleCfg, u64)>,
 ) -> Result<()> {
     let tok = if model_path.is_dir() {
         Tokenizer::from_hf_dir(model_path)?
@@ -341,11 +343,20 @@ fn run_cuda(
             "Summarize the trade-off between B-trees and LSM-trees for write-heavy storage engines.",
         ];
         let mut spec_outs = Vec::with_capacity(prompts.len());
+        let sample_ref = if verify_sampled {
+            Some((
+                cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 },
+                42u64,
+            ))
+        } else {
+            None
+        };
         for p in &prompts {
             let rendered = serve::Engine::render_chat_inkling(None, &[("user".into(), (*p).into())]);
             let ids = tok.encode(&rendered)?;
             runner.reset()?;
-            spec_outs.push(runner.generate_stream(&ids, 96, None, &mut |t| t != tok.eos() && t != 200_010)?);
+            let sref = sample_ref.as_ref().map(|(c, s)| (c, *s));
+            spec_outs.push(runner.generate_stream(&ids, 96, sref, &mut |t| t != tok.eos() && t != 200_010)?);
         }
         drop(runner);
 
@@ -355,7 +366,8 @@ fn run_cuda(
             let rendered = serve::Engine::render_chat_inkling(None, &[("user".into(), (*p).into())]);
             let ids = tok.encode(&rendered)?;
             plain_runner.reset()?;
-            let (p_out, _) = plain_runner.generate_stream(&ids, 96, None, &mut |t| t != tok.eos() && t != 200_010)?;
+            let sref = sample_ref.as_ref().map(|(c, s)| (c, *s));
+            let (p_out, _) = plain_runner.generate_stream(&ids, 96, sref, &mut |t| t != tok.eos() && t != 200_010)?;
             let same = p_out == s_out;
             if same {
                 exact_matches += 1;
@@ -376,9 +388,10 @@ fn run_cuda(
                 stats.drafted
             );
         }
-        println!("5-prompt plain vs {draft_name} greedy summary: {exact_matches}/5 exact");
+        let mode_lbl = if verify_sampled { "sampled" } else { "greedy" };
+        println!("5-prompt plain vs {draft_name} {mode_lbl} summary: {exact_matches}/5 exact");
         if exact_matches != prompts.len() {
-            bail!("greedy verification disagreed with plain decoding");
+            bail!("{mode_lbl} verification disagreed with plain decoding");
         }
         return Ok(());
     }
@@ -414,14 +427,15 @@ fn run_cuda(
     );
     let prompt = tok.encode(&prompt_str)?;
 
+    let sref = cuda_sample.as_ref().map(|(c, s)| (c, *s));
     // Warmup pass (captures both m=1 and bs=8 CUDA Graphs!)
     runner.reset()?;
-    let _ = runner.generate_stream(&prompt, 24, None, &mut |_| true)?;
+    let _ = runner.generate_stream(&prompt, 24, sref, &mut |_| true)?;
 
     // Timed steady-state pass (CUDA Graphs hot)
     runner.reset()?;
     let t_wall = std::time::Instant::now();
-    let (out, stats) = runner.generate_stream(&prompt, n_iters as usize, None, &mut |_| true)?;
+    let (out, stats) = runner.generate_stream(&prompt, n_iters as usize, sref, &mut |_| true)?;
     let wall = t_wall.elapsed().as_secs_f64();
     let decode_wall = (wall - stats.prefill_secs).max(1e-6);
     let n_gen = out.len();
@@ -514,9 +528,13 @@ OPTIONS:
     let ppl_path = flag_str("--ppl");
     let pp_len = flag_u32("--pp", 0) as usize;
     let niah_len = flag_u32("--niah", 0) as usize;
-    let verify_parity = args.iter().any(|a| a == "--verify-parity");
-    let temp = flag_str("--temp").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-    let seed = flag_u32("--seed", 1) as u64;
+    let verify_sampled = args.iter().any(|a| a == "--verify-sampled");
+    let verify_parity = args.iter().any(|a| a == "--verify-parity") || verify_sampled;
+    let sampled_flag = args.iter().any(|a| a == "--sampled");
+    let temp = flag_str("--temp")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(if sampled_flag { 0.6 } else { 0.0 });
+    let seed = flag_u32("--seed", if sampled_flag { 42 } else { 1 }) as u64;
     let dump_tokens = args.iter().any(|a| a == "--dump-tokens");
     let sample_cfg = if temp > 0.0 {
         Some(model::sample::SampleCfg { temp, top_k: 40, top_p: 0.95, min_p: 0.0 })
@@ -549,6 +567,10 @@ OPTIONS:
             let ctx = flag_u32("--ctx", default_ctx as u32) as usize;
             let default_chunk = if tp_size <= 1 && ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD { 1024 } else { 4096 };
             let chunk = flag_u32("--chunk", default_chunk as u32) as usize;
+            let cuda_sample = (temp > 0.0).then_some((
+                cuda::CudaSampleCfg { temp, top_k: 20, top_p: 0.95, min_p: 0.0 },
+                seed,
+            ));
             return run_cuda(
                 model,
                 draft_opt.as_deref().map(Path::new),
@@ -564,11 +586,13 @@ OPTIONS:
                 niah_len,
                 ppl_path,
                 verify_parity,
+                verify_sampled,
+                cuda_sample,
             );
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (tp_size, devices_spec, draft_opt, n_iters, no_draft, bf16, kv_bf16, ppl_path, pp_len, niah_len, verify_parity);
+            let _ = (tp_size, devices_spec, draft_opt, n_iters, no_draft, bf16, kv_bf16, ppl_path, pp_len, niah_len, verify_parity, verify_sampled);
             bail!("{} requires `--features cuda`", model.display());
         }
     }

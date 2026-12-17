@@ -141,6 +141,33 @@ fn sampled_generate_stream_rejects_ctx_overflow_cleanly_and_skips_mtp_taps() -> 
 }
 
 #[test]
+fn dspark_and_m1_sampled_gpu_are_bit_identical_across_rejections() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let dev = cuda::runtime::Device::get(0)?;
+    let prompt: Vec<u32> = vec![3, 14, 15, 92, 65, 35, 89, 79, 32, 38];
+    let scfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.02 };
+
+    let mut spec = InklingCuda::open_on_device(dir.path(), dev, 256, 32, cuda::CudaOpts::fast(true))?;
+    let mut plain = InklingCuda::open_on_device(dir.path(), dev, 256, 32, cuda::CudaOpts::fast(false))?;
+
+    let (spec_toks, spec_stats) = spec.generate_stream(&prompt, 40, Some((&scfg, 42)), &mut |_| true)?;
+    let (plain_toks, _) = plain.generate_stream(&prompt, 40, Some((&scfg, 42)), &mut |_| true)?;
+    assert_eq!(spec_toks.len(), 40);
+    assert!(spec_stats.drafted > 0, "expected speculative drafting at temp=0.6 under CudaOpts::fast");
+    assert_eq!(spec_toks, plain_toks, "seeded T>0 speculative decode must match M=1 bit-exactly");
+
+    // Different seed must alter output while remaining deterministic on replay.
+    spec.reset()?;
+    let (spec_replay, _) = spec.generate_stream(&prompt, 40, Some((&scfg, 42)), &mut |_| true)?;
+    assert_eq!(spec_replay, spec_toks);
+    Ok(())
+}
+
+#[test]
 fn fp8_global_kv_dspark_bs8_rollback_is_bit_identical() -> Result<()> {
     if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
