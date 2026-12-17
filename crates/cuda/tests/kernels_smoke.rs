@@ -68,7 +68,9 @@ fn safetensors_rejects_truncated_and_oob_offsets() -> Result<()> {
 
 #[test]
 fn sm121a_capabilities_and_cgroup_budget_guards() {
-    use cuda::host::{parse_unbounded_cgroup_v2, Sm};
+    use cuda::host::{
+        cgroup_v2_available_memory, integrated_available_memory, parse_unbounded_cgroup_v2, Sm,
+    };
 
     let sm86 = Sm::from_cc((8, 6));
     assert_eq!(sm86, Sm::Sm86);
@@ -94,10 +96,39 @@ fn sm121a_capabilities_and_cgroup_budget_guards() {
     std::fs::write(tmp.path().join("user.slice/sub/memory.max"), "max\n").unwrap();
     assert!(parse_unbounded_cgroup_v2("0::/user.slice/sub\n", tmp.path()));
 
-    // Numeric container limit anywhere in the chain rejects host MemAvailable.
-    std::fs::write(tmp.path().join("user.slice/memory.max"), "68719476736\n").unwrap();
+    // Numeric container limit anywhere in the chain rejects unbounded check,
+    // and fails closed (`None`) when `memory.current` is absent.
+    std::fs::write(tmp.path().join("user.slice/memory.max"), "125433806848\n").unwrap();
     assert!(!parse_unbounded_cgroup_v2("0::/user.slice/sub\n", tmp.path()));
     assert!(!parse_unbounded_cgroup_v2("1:name=systemd:/\n", tmp.path()));
+    assert_eq!(cgroup_v2_available_memory("0::/user.slice/sub\n", tmp.path()), None);
+
+    // Full-machine Docker/Vast.ai container (`125.4 GB` cap, `90 GB` current, `89 GB` reclaimable file+slab)
+    // reclaims page cache (`125.4 - (90 - 89) = 124.4 GB`), bounded by host `MemAvailable` (`122.7 GB`).
+    std::fs::write(tmp.path().join("user.slice/memory.current"), "90000000000\n").unwrap();
+    std::fs::write(
+        tmp.path().join("user.slice/memory.stat"),
+        "anon 1000000000\nfile 88500000000\ninactive_file 88000000000\nslab_reclaimable 1000000000\n",
+    )
+    .unwrap();
+    assert_eq!(
+        cgroup_v2_available_memory("0::/user.slice/sub\n", tmp.path()),
+        Some(124_433_806_848),
+    );
+    assert_eq!(
+        integrated_available_memory(122_756_388_000, "0::/user.slice/sub\n", tmp.path()),
+        Some(122_756_388_000),
+    );
+
+    // Tighter nested container (`16 GiB` cap, `6 GB` current, `2 GB` inactive_file -> `16 GiB - 4 GB`)
+    // strictly caps integrated headroom below host `MemAvailable`.
+    std::fs::write(tmp.path().join("user.slice/sub/memory.max"), "17179869184\n").unwrap();
+    std::fs::write(tmp.path().join("user.slice/sub/memory.current"), "6000000000\n").unwrap();
+    std::fs::write(tmp.path().join("user.slice/sub/memory.stat"), "inactive_file 2000000000\n").unwrap();
+    assert_eq!(
+        integrated_available_memory(122_756_388_000, "0::/user.slice/sub\n", tmp.path()),
+        Some(13_179_869_184),
+    );
 }
 
 #[test]

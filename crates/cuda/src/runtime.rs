@@ -224,12 +224,13 @@ impl Context {
     }
 
     /// Available memory for context/slot admission before scratch reserve.
-    /// On integrated GB10 (`Sm121a`), `cuMemGetInfo` tracks `MemFree` and omits reclaimable file cache.
+    /// On integrated GB10 (`Sm121a`), `cuMemGetInfo` tracks `MemFree` and omits reclaimable file cache;
+    /// `integrated_host_memory()` bounds `MemAvailable` by cgroup v2 reclaimable headroom.
     pub fn memory_for_slots(&self) -> Result<usize> {
         let (free, total) = self.mem_info()?;
         let device = self.device();
         if matches!(device.sm(), Ok(Sm::Sm121a)) && matches!(device.is_integrated(), Ok(true)) {
-            if let Some(available) = crate::host::unbounded_host_memory() {
+            if let Some(available) = crate::host::integrated_host_memory() {
                 return Ok(available.min(total));
             }
         }

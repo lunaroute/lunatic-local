@@ -1167,7 +1167,9 @@ impl PleMmapTable {
         // the OS page cache asynchronously in the background so cold request #1 runs at full RAM speed!
         let ple_bytes = (n_rows as usize).saturating_mul(row_bytes);
         if ple_bytes >= (64 << 20) && !env_flag("LUNATIC_NO_PLE_WARM") {
-            let mem_avail = crate::runtime::available_host_memory().unwrap_or(0);
+            let mem_avail = crate::host::integrated_host_memory()
+                .or_else(crate::runtime::available_host_memory)
+                .unwrap_or(0);
             if mem_avail >= ple_bytes.saturating_mul(2) {
                 let warm_path = path.to_path_buf();
                 let warm_off = data_offset as u64;

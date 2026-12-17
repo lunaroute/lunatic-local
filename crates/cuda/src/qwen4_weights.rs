@@ -202,7 +202,9 @@ impl Qwen4PleTable {
             && !warm_ranges.is_empty()
             && std::env::var("LUNATIC_NO_PLE_WARM").ok().as_deref() != Some("1")
         {
-            let mem_avail = crate::runtime::available_host_memory().unwrap_or(0);
+            let mem_avail = crate::host::integrated_host_memory()
+                .or_else(crate::runtime::available_host_memory)
+                .unwrap_or(0);
             if mem_avail >= total_ple_bytes.saturating_mul(2) {
                 std::thread::spawn(move || {
                     for (p, off, len) in warm_ranges {

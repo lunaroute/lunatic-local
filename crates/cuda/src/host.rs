@@ -114,6 +114,70 @@ pub fn parse_unbounded_cgroup_v2(cgroup_text: &str, root: &Path) -> bool {
     true
 }
 
+fn parse_cgroup_dir_available(dir: &Path, root_optional: bool) -> Option<usize> {
+    let max_path = dir.join("memory.max");
+    if root_optional && !max_path.is_file() {
+        return Some(usize::MAX);
+    }
+    let raw_max = std::fs::read_to_string(&max_path).ok()?;
+    let trimmed = raw_max.trim();
+    if trimmed == "max" {
+        return Some(usize::MAX);
+    }
+    let limit = trimmed.parse::<usize>().ok()?;
+    let current = std::fs::read_to_string(dir.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    let reclaimable = std::fs::read_to_string(dir.join("memory.stat"))
+        .ok()
+        .map(|stat| {
+            let mut sum = 0usize;
+            for line in stat.lines() {
+                let mut parts = line.split_whitespace();
+                if matches!(parts.next(), Some("inactive_file" | "slab_reclaimable")) {
+                    if let Some(v) = parts.next().and_then(|s| s.parse::<usize>().ok()) {
+                        sum = sum.saturating_add(v);
+                    }
+                }
+            }
+            sum
+        })
+        .unwrap_or(0)
+        .min(current);
+    Some(limit.saturating_sub(current - reclaimable))
+}
+
+/// Returns the tightest cgroup v2 memory headroom (`usize::MAX` if every ancestor is `"max"`),
+/// counting `inactive_file + slab_reclaimable` inside numeric `memory.max` levels as reclaimable
+/// and failing closed (`None`) if any numeric level lacks a readable `memory.current`.
+pub fn cgroup_v2_available_memory(cgroup_text: &str, root: &Path) -> Option<usize> {
+    let relative = cgroup_text.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    if !root.join("cgroup.controllers").is_file() {
+        return None;
+    }
+    let mut avail = parse_cgroup_dir_available(root, true)?;
+    let mut dir = root.to_path_buf();
+    for component in Path::new(relative).components() {
+        let std::path::Component::Normal(name) = component else { return None };
+        dir.push(name);
+        avail = avail.min(parse_cgroup_dir_available(&dir, false)?);
+    }
+    Some(avail)
+}
+
+pub fn integrated_available_memory(host_avail: usize, cgroup_text: &str, root: &Path) -> Option<usize> {
+    Some(host_avail.min(cgroup_v2_available_memory(cgroup_text, root)?))
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn integrated_host_memory() -> Option<usize> {
+    let host_avail = available_host_memory()?;
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    integrated_available_memory(host_avail, &groups, Path::new("/sys/fs/cgroup"))
+}
+
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn unbounded_host_memory() -> Option<usize> {
     let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
