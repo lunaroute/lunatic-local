@@ -669,9 +669,13 @@ fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
     let mut configs: Vec<(usize, usize, PleModePref)> = vec![
         (2, 1, PleModePref::GpuVram),
         (2, 1, PleModePref::CpuPread),
-        (4, 1, PleModePref::GpuVram),
-        (2, 2, PleModePref::GpuVram),
     ];
+    // Integrated Tegra/GB10 (`sm_121a`) exposes 2 hardware compute queues, so simulating >2
+    // mutually spin-waiting GPU ranks on a single integrated GPU aliases odd stages onto one queue.
+    if n_gpus >= 4 || !dev0.is_integrated().unwrap_or(false) {
+        configs.push((4, 1, PleModePref::GpuVram));
+        configs.push((2, 2, PleModePref::GpuVram));
+    }
     if n_gpus >= 6 {
         // Test 6-GPU topology (`PP=3 x TP=2`) on multi-GPU hosts (`infer1` has 7 RTX 3090s)!
         configs.push((3, 2, PleModePref::GpuVram));

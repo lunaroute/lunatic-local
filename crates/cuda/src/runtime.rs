@@ -117,6 +117,10 @@ impl Device {
         self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
     }
 
+    pub fn is_integrated(&self) -> Result<bool> {
+        Ok(self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)? != 0)
+    }
+
     pub fn l2_cache_bytes(&self) -> Result<usize> {
         Ok(self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?.max(0) as usize)
     }
@@ -224,9 +228,7 @@ impl Context {
     pub fn memory_for_slots(&self) -> Result<usize> {
         let (free, total) = self.mem_info()?;
         let device = self.device();
-        if matches!(device.sm(), Ok(Sm::Sm121a))
-            && matches!(device.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED), Ok(1))
-        {
+        if matches!(device.sm(), Ok(Sm::Sm121a)) && matches!(device.is_integrated(), Ok(true)) {
             if let Some(available) = crate::host::unbounded_host_memory() {
                 return Ok(available.min(total));
             }

@@ -542,6 +542,7 @@ OPTIONS:
     };
 
     if model.is_dir() || use_cuda_for_model {
+        let _ = (seed, dump_tokens, &sample_cfg);
         #[cfg(feature = "cuda")]
         {
             let default_ctx = (niah_len + 4096).max(32_768);
