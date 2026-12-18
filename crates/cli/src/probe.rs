@@ -776,11 +776,30 @@ fn detect_linux() -> HostInfo {
                     let sms = dev.sm_count().ok();
                     let is_integrated = dev.is_integrated().unwrap_or(false)
                         || matches!(cc, Some((12, 1)));
-                    let (free_bytes, total_bytes) = match cuda::runtime::Context::primary(&dev)
-                        .and_then(|ctx| ctx.mem_info())
-                    {
-                        Ok((f, t)) => (Some(f), t),
-                        Err(_) => (None, dev.total_mem().unwrap_or(0)),
+                    let (free_bytes, total_bytes) = match cuda::runtime::Context::primary(&dev) {
+                        Ok(ctx) => {
+                            let (raw_free, total) = ctx
+                                .mem_info()
+                                .unwrap_or((0, dev.total_mem().unwrap_or(0)));
+                            // On integrated GB10 (sm_121a), cuMemGetInfo omits reclaimable
+                            // page cache; memory_for_slots() uses cgroup-bounded MemAvailable.
+                            let free = if is_integrated {
+                                ctx.memory_for_slots().ok().or_else(|| {
+                                    ram_available_gib.map(|g| (g * GIB) as usize)
+                                })
+                            } else {
+                                Some(raw_free)
+                            };
+                            (free, total)
+                        }
+                        Err(_) => (
+                            if is_integrated {
+                                ram_available_gib.map(|g| (g * GIB) as usize)
+                            } else {
+                                None
+                            },
+                            dev.total_mem().unwrap_or(0),
+                        ),
                     };
                     let vram_total_gib = total_bytes as f64 / GIB;
                     let vram_free_gib = free_bytes.map(|b| b as f64 / GIB);
@@ -1105,6 +1124,35 @@ mod tests {
         asr_models.sort_unstable();
         asr_models.dedup();
         assert_eq!(asr_models.len(), 3);
+    }
+
+    #[test]
+    fn dgx_spark_gb10_fits_qwen4_and_flash_next() {
+        let host = HostInfo {
+            os: "Linux".into(),
+            os_version: Some("Ubuntu 24.04".into()),
+            arch: "aarch64".into(),
+            cpu_model: Some("NVIDIA Grace".into()),
+            ram_total_gib: 128.0,
+            ram_available_gib: Some(118.0),
+            gpus: vec![DetectedGpu {
+                index: 0,
+                name: "NVIDIA GB10".into(),
+                vendor: GpuVendor::Nvidia,
+                backend: BackendKind::Cuda,
+                is_integrated: true,
+                vram_total_gib: 128.0,
+                vram_free_gib: Some(118.0),
+                effective_budget_gib: 115.2,
+                detail: "sm_121, 48 SMs, UMA".into(),
+                cuda_cc: Some((12, 1)),
+            }],
+            matched_target_id: Some("nvidia-dgx-spark"),
+            notes: Vec::new(),
+        };
+        let entries = evaluate_fit(&host, &ProbeOptions::default());
+        assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));
+        assert!(entries.iter().any(|e| e.model.id == "qwen38-flash-next" && e.quant.name == "IQ4_XS" && e.status.runnable()));
     }
 
     #[cfg(target_os = "macos")]
