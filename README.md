@@ -5,45 +5,40 @@
 <h1 align="center">lunatic-local</h1>
 
 <p align="center">
-  <strong>Zero-bloat, bandwidth-saturated local AI inference server in Rust.</strong><br />
-  LLMs, Vision, Speech-to-Text, and Calibrated Decisions across Apple Silicon, NVIDIA CUDA, AMD RDNA, and Intel Arc.<br />
-  <em>A project by <a href="https://www.lunaroute.com">LunaRoute</a> — part of the <strong>Lunatic</strong> optimized inference engines initiative.</em>
+  <strong>Zero-bloat, bandwidth-saturated local AI inference in Rust.</strong><br />
+  By <a href="https://www.lunaroute.com">LunaRoute</a> · Part of the <strong>Lunatic</strong> optimized inference engines initiative.
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> ·
   <a href="#for-ai-agents">For AI Agents</a> ·
   <a href="#supported-models--hardware">Models &amp; Hardware</a> ·
-  <a href="#embeddable-rust-asr-crate-lunatic-asr">Rust ASR Crate</a> ·
   <a href="docs/BENCHMARKS.md">Benchmarks</a> ·
-  <a href="AGENTS.md">Agent Guide</a>
+  <a href="AGENTS.md">AGENTS.md</a>
 </p>
 
 ---
 
 ## Why lunatic-local?
 
-- **Single binary, zero runtime bloat:** Pure Rust with no Python, no `cuBLAS`, no `NCCL`, and zero external dependencies on macOS (links only Apple system frameworks).
-- **Native silicon saturation:** Hand-written **Metal 4** (macOS), **CUDA** (`sm_86` / `sm_120a` / `sm_121a`), and **Vulkan 1.3 CoopMat** (AMD RDNA WMMA / Intel Arc XMX) kernels across all 23 GGUF quantization formats.
-- **Lossless speculative decoding built in:** MTP, DFlash / DSpark, Prompt Lookup, and `BurstEdit` (`prediction`) deliver **2–3.5×** faster generation with exact greedy parity.
-- **One loaded model for both Chat & Calibrated Decisions (shared cache):** Serve generative LLM endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) **and** calibrated decision endpoints (`/v1/decisions`, `/v1/systemone`) from the **exact same loaded model** — even smaller models — sharing the GPU prefix/KV cache between them without loading two separate models.
-- **Full OpenAI & Anthropic API coverage:** Also serves Speech-to-Text (`/v1/audio/transcriptions`, `/v1/audio/translations`) with drop-in client compatibility.
-- **Zero-copy `.qsc` sidecar caching:** Automatically builds a lossless, page-aligned `.qsc` sidecar once per GGUF for near-instant reloads and zero-copy unified-memory mapping.
+- **Single binary, zero bloat:** Pure Rust — no Python, `cuBLAS`, `NCCL`, or external deps on macOS.
+- **Native GPU kernels:** Hand-written **Metal 4**, **CUDA** (`sm_86`/`120a`/`121a`), and **Vulkan 1.3** (AMD WMMA / Intel XMX) across all 23 GGUF quants.
+- **One model, Chat + Decisions:** Run LLM endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) **and** calibrated decisions (`/v1/decisions`, `/v1/systemone`) on the **same loaded model** with a shared GPU prefix cache — no second model needed.
+- **Built-in lossless acceleration:** MTP, DFlash / DSpark, Prompt Lookup, and `BurstEdit` (`prediction`) for **2–3.5×** faster decode with exact greedy parity.
+- **LLMs, Vision & Speech in one place:** Drop-in OpenAI/Anthropic HTTP APIs (including `/v1/audio/transcriptions` & `translations`) plus the embeddable [`lunatic-asr`](#embeddable-rust-asr-crate-lunatic-asr) Rust crate.
 
 ### Headline Numbers
 
 | Platform | Workload | Result |
 |---|---|---|
-| **Apple M4 (16 GB, Metal 4)** | Qwen3.5-4B decode | **99.8%** of physical DRAM ceiling (`96.2 / 96.4 GB/s`) |
-| **Apple M4 Max (128 GB, Metal 4)** | Nemotron-3.5-Lightning-30B-A3B (`Q4_K_M`) | **212 tok/s** MTP+Burst (`2.24× llama.cpp`), **1,530 tok/s** prefill |
-| **Apple M4 Max (128 GB, Metal 4)** | `/v1/systemone` segmented batching (Qwen4-35B) | **3.5–5.0× faster**, bit-identical probabilities (`BAT = 100.0`) |
-| **Apple M4 Max (128 GB, Metal 4)** | Nemotron-3.5-Decision-8B (`Q8_0`) | **93.3%** JevBench accuracy (`Brier 0.0314`), exact `BAT = 0.0` |
-| **NVIDIA RTX 5090 (CUDA `sm_120a`)** | Qwen4-35B-A3B (`--slots 64`, DFlash2) | **6,511 tok/s** aggregate JSON · **1,130 tok/s** single-stream |
-| **NVIDIA RTX 3090 (CUDA `sm_86`)** | 1× / 2× PCIe `TP=2` & 8× `PP×TP` | **128K–512K** NIAH pass · native Whisper / Cohere / Nemotron ASR |
-| **AMD RDNA 3.5 (Vulkan `RADV`)** | Radeon 890M / Strix Halo | **90.2%** DRAM ceiling · 128K context · Wave32 Vision & Whisper |
-| **Intel Arc B390 (Vulkan `ANV` XMX)** | Qwen3.6-35B-A3B / Flint v1.1 | **73–108 tok/s** lossless burst · hardware XMX ViT vision |
+| **Apple M4 (Metal 4)** | Qwen3.5-4B decode | **99.8%** of DRAM ceiling (`96.2 / 96.4 GB/s`) |
+| **Apple M4 Max (Metal 4)** | Nemotron-3.5-Lightning-30B (`Q4_K_M`) | **212 tok/s** MTP+Burst (`2.24× llama.cpp`) · **1,530 tok/s** prefill |
+| **Apple M4 Max (Metal 4)** | `/v1/systemone` batched · Decision-8B | **3.5–5× faster** (`BAT = 100.0`) · **93.3%** JevBench (`Brier 0.0314`) |
+| **NVIDIA RTX 5090 (CUDA)** | Qwen4-35B-A3B (`--slots 64`, DFlash2) | **6,511 tok/s** aggregate · **1,130 tok/s** single-stream |
+| **AMD RDNA 3.5 (Vulkan)** | Radeon 890M / Strix Halo | **90.2%** DRAM ceiling · 128K ctx · Wave32 Vision &amp; Whisper |
+| **Intel Arc B390 (Vulkan)** | Qwen3.6-35B-A3B / Flint v1.1 | **73–108 tok/s** lossless burst · XMX ViT vision |
 
-*Full per-GPU benchmark tables, accuracy validation, and tuning flags: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · Per-model serving guides: **[recipes/](recipes/)**.*
+*Full benchmark tables & tuning flags: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · Per-model guides: **[recipes/](recipes/)**.*
 
 ---
 
