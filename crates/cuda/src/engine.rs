@@ -1732,7 +1732,7 @@ impl CudaEngine {
         devices_spec: Option<&str>,
     ) -> Result<Self> {
         let load_mtp = n_draft > 0;
-        let batch_m = if load_mtp { (n_draft + 1).min(4) } else { 1 };
+        let batch_m = if load_mtp { n_draft.saturating_add(1).min(4) } else { 1 };
         if pp_size <= 1 {
             let devs = resolve_tp_devices(tp_size, devices_spec)?;
             if tp_size == 1 {
@@ -1771,7 +1771,7 @@ impl CudaEngine {
         ple_pref: PleModePref,
     ) -> Result<Self> {
         let load_mtp = n_draft > 0;
-        let batch_m = if load_mtp { (n_draft + 1).min(4) } else { 1 };
+        let batch_m = if load_mtp { n_draft.saturating_add(1).min(4) } else { 1 };
         let stage_devs = vec![vec![dev; tp_size]; pp_size];
         let bundle = Qwen4Cuda::open_pp_tp(
             &stage_devs, g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
@@ -1820,7 +1820,7 @@ impl CudaEngine {
         ple_pref: PleModePref,
     ) -> Result<Self> {
         let load_mtp = n_draft > 0;
-        let batch_m = if load_mtp { (n_draft + 1).min(4) } else { 1 };
+        let batch_m = if load_mtp { n_draft.saturating_add(1).min(4) } else { 1 };
         let (r0, r1, comm) =
             Qwen4Cuda::open_tp2([dev, dev], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp)?;
         Ok(Self::Qwen4Tp2(Box::new(Tp2Qwen4::spawn(r0, r1, comm, n_draft))))

@@ -229,3 +229,44 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
         }
     }
 }
+
+/// Regression (#59): ViT FFN `gelu_tanh` must stay finite for large activations.
+/// Fast-math `tanh` evaluates (e^2v - 1)/(e^2v + 1) and overflows to inf/inf = NaN above |v| ~ 44
+/// (|x| ~ 10.2), poisoning the entire ViT residual stream on real images.
+#[test]
+fn vit_gelu_tanh_is_finite_for_large_activations() {
+    let gpu = match Gpu::new() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let m = 4320usize;
+    let n = 1usize;
+    let vals: Vec<f32> = vec![
+        -65504.0, -1000.0, -111.5, -50.0, -10.5, -9.0, -1.0, 0.0, 1.0, 9.0, 10.0, 10.5, 50.0, 102.68, 111.2,
+        1000.0, 65504.0,
+    ];
+    let mut x = vec![0f32; n * m];
+    for (i, v) in vals.iter().enumerate() {
+        x[i] = *v;
+    }
+    let dummy = gpu.alloc(16).unwrap();
+    let b_x = gpu.alloc((n * m * 4) as u64).unwrap();
+    let b_out = gpu.alloc((n * m * 2) as u64).unwrap();
+    gpu.write_buf(&b_x, bytemuck::cast_slice(&x)).unwrap();
+    gpu.write_buf(&b_out, &vec![0u8; n * m * 2]).unwrap();
+    let p = pipe_vit_op(&gpu, VIT_OP_BIAS_GELU_F16, &b_x, &dummy, &b_out, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+    let push = q4_op_push(VIT_OP_BIAS_GELU_F16, m as u32, 0, 0, 0, 0, 0.0, 0.0);
+    gpu.run_items(&[Item::Dispatch2(&p, &push, ((m / 2) as u32).div_ceil(256), n as u32, false)], 1).unwrap();
+    let mut got = vec![0u16; n * m];
+    gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut got)).unwrap();
+    let mut worst = 0.0f32;
+    for (i, v) in vals.iter().enumerate() {
+        let g = half::f16::from_bits(got[i]).to_f32();
+        let arg = 0.7978845608028654f32 * v * (1.0 + 0.044715 * v * v);
+        let r = 0.5 * v * (1.0 + arg.tanh());
+        assert!(g.is_finite(), "gelu_tanh({v}) = {g} is not finite");
+        worst = nan_max(worst, (g - r).abs() / r.abs().max(1.0));
+    }
+    eprintln!("vit_ops GELU tanh large-activation worst_rel={worst:.6}");
+    assert!(worst < 2e-3, "worst_rel={worst}");
+}

@@ -4,7 +4,8 @@
 // Op IDs and bindings match kernels::whisper. Encoder attention and decoder
 // GEMVs use the shared Wave32 implementations in cohere_asr_ops.comp.
 float gelu(float x) {
-    return 0.5*x*(1.0+tanh(0.7978845608*x*(1.0+0.044715*x*x)));
+    float c = clamp(0.7978845608*x*(1.0+0.044715*x*x), -15.0, 15.0);
+    return 0.5*x*(1.0+tanh(c));
 }
 
 void quantize(float v, uint i) {
