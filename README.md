@@ -29,6 +29,10 @@
 
 ### Headline Numbers
 
+<p align="center">
+  <img src="assets/benchmarks-qwen4.svg" alt="Qwen4-35B-A3B Decode Throughput: lunatic-local vs llama.cpp across NVIDIA CUDA and Apple Silicon Metal 4" width="100%" />
+</p>
+
 | Platform | Workload | `lunatic-local` | What It Beats |
 |---|---|---|---|
 | **Apple M4 Max (Metal 4)** | Nemotron-3.5-Lightning-30B (`Q4_K_M`) | **212 tok/s** MTP+Burst · **1,530 tok/s** prefill | **2.24× `llama.cpp`** decode (`95 tok/s`) · **1.08×** prefill |
