@@ -11,6 +11,9 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
+pub mod stream;
+pub use stream::{join_words, AsrStream, StreamConfig, StreamUpdate};
+
 pub use model::cohere_asr::{
     align_word_timestamps_dtw, estimate_word_timestamps, is_cjk_char, CohereQuant, CohereTiming,
     WeightFmt, WordTimestamp,
@@ -208,7 +211,7 @@ pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
             family: ModelFamily::CohereTranscribe,
             arch: "cohere_asr_v2",
             languages: COHERE_LANGUAGES,
-            supports_streaming: false,
+            supports_streaming: true,
             timestamps: TimestampQuality::Exact,
             supports_translate: false,
             default_quant: "hybrid",
@@ -230,7 +233,7 @@ pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
             family: ModelFamily::Whisper,
             arch: "whisper",
             languages: WHISPER_LANGUAGES,
-            supports_streaming: false,
+            supports_streaming: true,
             timestamps: TimestampQuality::Estimated,
             supports_translate: true,
             default_quant: "hybrid",
@@ -416,6 +419,11 @@ impl AsrEngine {
             #[cfg(not(any(feature = "gpu", feature = "cuda")))]
             _ => unreachable!(),
         }
+    }
+
+    /// Open a streaming transcription session borrowing this engine.
+    pub fn stream(&mut self, cfg: StreamConfig) -> AsrStream<'_> {
+        AsrStream::new(self, cfg)
     }
 
     /// Explicitly release all GPU buffers and device handles held by this engine.
