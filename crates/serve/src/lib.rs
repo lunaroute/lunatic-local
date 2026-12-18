@@ -1659,6 +1659,18 @@ pub fn run_generation(
     })
 }
 
+/// A lost GPU device cannot recover: without this, every later request returns an
+/// empty 200 while `/health` still reports ok, so no supervisor ever restarts us.
+fn exit_if_device_lost(e: &anyhow::Error) {
+    #[cfg(feature = "vulkan")]
+    if ::vk::is_device_lost(e) {
+        eprintln!("lunatic: Vulkan device lost; exiting so a supervisor can restart the server");
+        std::process::exit(70);
+    }
+    #[cfg(not(feature = "vulkan"))]
+    let _ = e;
+}
+
 pub struct QueuedGenReq {
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
@@ -1936,6 +1948,7 @@ pub fn drain_generation_queue(
                 if let Err(e) = res {
                     if !gone {
                         eprintln!("multimodal chat error: {e:#}");
+                        exit_if_device_lost(&e);
                     }
                 }
                 continue;
@@ -1964,6 +1977,10 @@ pub fn drain_generation_queue(
             );
             let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
             let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
+            if let Err(ref e) = res {
+                eprintln!("lunatic: generation failed: {e:#}");
+                exit_if_device_lost(e);
+            }
             eprintln!("{}", done_line(unix_ms(), &item.agent, item.ids.len(), cached, first_tok, n_gen, t_run.elapsed().as_millis(), gone));
             if res.is_ok() {
                 if let Some(ref c_out) = item.cached_out {
