@@ -1055,8 +1055,10 @@ kernel void main0(
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
             auto coords = cT.get_multidimensional_index(i);
-            uint row = r_base + m_off + uint(coords[0]);
-            uint tok = n_base + n_off + uint(coords[1]);
+            // Destination extents are (N, M), innermost first (MPPTensorOpsMatMul2d.h example:
+            // C.static_slice<32, 64>(n, m) for a 64x32 M x N tile), so coords[0] = token, coords[1] = row.
+            uint row = r_base + m_off + uint(coords[1]);
+            uint tok = n_base + n_off + uint(coords[0]);
             if (row < pc.M && tok < pc.N) {
                 float val = cT[i] * ws_nax;
 #if SPEC_2 == 1u
