@@ -99,7 +99,7 @@ fn qwen4_tp2_budget_policy_16gib_rtx5060ti() {
 #[test]
 #[ignore]
 fn diag_real_gguf_vs_cpu_oracle_tok0() {
-    std::env::set_var("INK_NO_WARMUP", "1");
+    unsafe { std::env::set_var("INK_NO_WARMUP", "1"); }
     let gg_path = std::path::Path::new("/home/eran/work/lunatic-local/models/Inkling-2-Mini-UD-IQ4_XS.gguf");
     let ds_path = std::path::Path::new("/home/eran/work/lunatic-local/models/dspark-Inkling-2-Mini-Q8_0.gguf");
     let g = gguf::Gguf::open(gg_path).unwrap();
