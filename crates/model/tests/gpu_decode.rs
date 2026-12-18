@@ -83,7 +83,8 @@ fn gpu_graph_reproduces_llama_fixtures() {
 #[test]
 #[ignore = "needs the 27B model, sidecar and GPU"]
 fn gpu_graph_reproduces_fixtures_with_cpu_lane() {
-    std::env::set_var("QWEN_CPU_SHARE", "0.315");
+    // FIXME: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var("QWEN_CPU_SHARE", "0.315") };
     let model = Path::new("../../models/Qwen3.8-27B-UD-IQ4_XS.gguf");
     let fixtures: Vec<Fixture> = serde_json::from_str(
         &std::fs::read_to_string("tests/fixtures/llama_parity.json").unwrap(),

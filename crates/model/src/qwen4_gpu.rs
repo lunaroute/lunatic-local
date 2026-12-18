@@ -1572,7 +1572,7 @@ impl Qwen4Gpu {
             }
 
             // Optional DFlash 2 tap capture (`attn_hc` mixed output `i_cur` at `l in [20, 24, 28, 32, 36]` -> F16 `taps_buf`)!
-            if let (Some(il), Some(ref df2)) = (il_opt, &dflash2) {
+            if let (Some(il), Some(df2)) = (il_opt, &dflash2) {
                 if let Some(ti) = df2.cfg.target_layers.iter().position(|&tl| tl == il) {
                     let n_taps = df2.cfg.target_layers.len() as u32;
                     let p_tap = push_pipe(
@@ -2879,7 +2879,7 @@ impl Qwen4Gpu {
                 items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, hc_bytes));
             }
             if df2_ok {
-                if let (Some(ref df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
+                if let (Some(df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
                     df2.append_save_kv_items(&self.keep[i_dkv], &mut items);
                 }
             }
@@ -3073,7 +3073,7 @@ impl Qwen4Gpu {
                 items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, hc_bytes));
             }
             if df2_ok {
-                if let (Some(ref df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
+                if let (Some(df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
                     df2.append_save_kv_items(&self.keep[i_dkv], &mut items);
                 }
             }
@@ -3268,7 +3268,7 @@ impl Qwen4Gpu {
                 items.push(Item::Copy(&self.keep[ps.i_mtp_h], 0, &self.keep[self.i_mtp_h_in], 0, hc_bytes));
             }
             if need_df2 {
-                if let (Some(ref df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
+                if let (Some(df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
                     df2.append_restore_kv_items(&self.keep[i_dkv], &mut items);
                 }
             }
@@ -3515,7 +3515,7 @@ impl Qwen4Gpu {
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut all_out))?;
         all_out.truncate(n);
         if let Some(ref mut lo) = logits_out {
-            if let Some(Some(ref fl_cmd)) = self.cmd_lm_full_batch.get(b_m) {
+            if let Some(Some(fl_cmd)) = self.cmd_lm_full_batch.get(b_m) {
                 secs += gpu.submit_recorded(fl_cmd)?;
             }
             let vocab = self.cfg.vocab_size as usize;
@@ -4853,7 +4853,7 @@ impl Qwen4Gpu {
         let mut mtp_emb_ab = vec![0.0f32; 2 * self.cfg.n_embd as usize];
         let mut mtp_emb_b = vec![0.0f32; self.cfg.n_embd as usize];
 
-        if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+        if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
             if prompt.is_empty() {
                 df2.observe_tokens(gpu, sc, &self.tok_hist)?;
             } else {
@@ -4939,7 +4939,7 @@ impl Qwen4Gpu {
         }
         let mut gen_tokens = 1usize;
         let mut df_block = Vec::with_capacity(16);
-        if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+        if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
             df2.observe_tokens(gpu, sc, &[cur_tok])?;
         }
         if !sink(cur_tok) || gen_tokens >= max_new {
@@ -5023,7 +5023,7 @@ impl Qwen4Gpu {
                 cur_pos += 1;
                 cur_tok = next_t;
                 gen_tokens += 1;
-                if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+                if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                     df2.observe_tokens(gpu, sc, &[cur_tok])?;
                 }
                 if !sink(cur_tok) {
@@ -5176,7 +5176,7 @@ impl Qwen4Gpu {
                 cur_pos += 1;
                 cur_tok = next_t;
                 gen_tokens += 1;
-                if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+                if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                     df2.observe_tokens(gpu, sc, &[cur_tok])?;
                 }
                 if !sink(cur_tok) {
@@ -5278,7 +5278,7 @@ impl Qwen4Gpu {
                     .record_spec_step(t_spec.elapsed().as_secs_f64() * 1000.0, n_kept);
             }
 
-            if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+            if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                 df2.observe_tokens(gpu, sc, &verify_in[1..n_kept])?;
                 if !stop && gen_tokens < max_new {
                     df2.observe_tokens(gpu, sc, &[bonus_tok])?;

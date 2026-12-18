@@ -12,7 +12,8 @@ fn try_nax_gpu() -> Option<Gpu> {
     if std::env::var_os("LUNATIC_FORCE_NO_GPU").is_some() {
         return None;
     }
-    std::env::set_var("LUNATIC_ENABLE_NAX", "1");
+    // FIXME: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var("LUNATIC_ENABLE_NAX", "1") };
     match Gpu::new() {
         Ok(g) if g.has_nax() && g.coopmat.supported => Some(g),
         Ok(_) => {

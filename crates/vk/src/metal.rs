@@ -65,7 +65,7 @@ struct LmtlOp {
     fill_val: u32,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn lmtl_device_create(err_out: *mut c_char, err_cap: usize) -> *mut LmtlDevice;
     fn lmtl_device_destroy(dev: *mut LmtlDevice);
     fn lmtl_device_get_info(dev: *mut LmtlDevice, out_info: *mut LmtlDeviceInfo);
@@ -276,9 +276,9 @@ impl Buf {
 
     /// # Safety
     /// caller must ensure no GPU work is in flight on this buffer
-    pub unsafe fn as_slice_mut<'a>(&self, len: usize) -> &'a mut [u8] {
+    pub unsafe fn as_slice_mut<'a>(&self, len: usize) -> &'a mut [u8] { unsafe {
         std::slice::from_raw_parts_mut(self.ptr, len)
-    }
+    }}
 }
 
 pub struct Pipe {
@@ -343,9 +343,9 @@ impl Gpu {
             let mut guard = SHARED_METAL_DEV.lock().unwrap();
             if let Some((cached_m4, ref weak)) = *guard {
                 if cached_m4 == want_m4 {
-                    if let Some(existing) = weak.upgrade() {
+                    match weak.upgrade() { Some(existing) => {
                         existing
-                    } else {
+                    } _ => {
                         let mut err = [0 as c_char; 1024];
                         let raw_dev = unsafe { lmtl_device_create(err.as_mut_ptr(), err.len()) };
                         if raw_dev.is_null() {
@@ -358,7 +358,7 @@ impl Gpu {
                         });
                         *guard = Some((want_m4, Arc::downgrade(&created)));
                         created
-                    }
+                    }}
                 } else {
                     let mut err = [0 as c_char; 1024];
                     let raw_dev = unsafe { lmtl_device_create(err.as_mut_ptr(), err.len()) };
@@ -609,13 +609,13 @@ impl Gpu {
         let region = {
             let mut cache = self.dev.region_cache.lock().unwrap();
             cache.retain(|w| w.strong_count() > 0);
-            if let Some(existing) = cache
+            match cache
                 .iter()
                 .filter_map(|w| w.upgrade())
                 .find(|r| r.base == base && r.aligned_len == aligned_len)
-            {
+            { Some(existing) => {
                 existing
-            } else {
+            } _ => {
                 let mut err = [0 as c_char; 512];
                 let raw_parent = unsafe {
                     lmtl_buf_import(
@@ -637,7 +637,7 @@ impl Gpu {
                 });
                 cache.push(Arc::downgrade(&reg));
                 reg
-            }
+            }}
         };
         let sub_raw = unsafe { lmtl_buf_subview(region.raw_buf, rel_off, sub_len) };
         if sub_raw.is_null() {

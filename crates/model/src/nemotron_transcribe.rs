@@ -159,16 +159,16 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         if crate::cohere_asr_gpu::check_asr_device(&gpu).is_err() { return Ok(()); }
         let (h_heads, p_dim, n_state, n_groups) = (64usize, 64usize, 128usize, 8usize);
-        let gen = |n: usize, seed: usize, scale: f32| -> Vec<f32> {
+        let r#gen = |n: usize, seed: usize, scale: f32| -> Vec<f32> {
             (0..n).map(|i| ((((i + seed) * 2654435761) >> 16) as i16 as f32 / 32768.0) * scale).collect()
         };
-        let x = gen(h_heads * p_dim, 1, 0.5);
-        let b_vec = gen(n_groups * n_state, 2, 0.2);
-        let c_vec = gen(n_groups * n_state, 3, 0.2);
+        let x = r#gen(h_heads * p_dim, 1, 0.5);
+        let b_vec = r#gen(n_groups * n_state, 2, 0.2);
+        let c_vec = r#gen(n_groups * n_state, 3, 0.2);
         let dt: Vec<f32> = (0..h_heads).map(|i| 0.02 + 0.001 * i as f32).collect();
         let a: Vec<f32> = (0..h_heads).map(|i| -0.5 - 0.02 * i as f32).collect();
-        let d_skip = gen(h_heads, 4, 1.0);
-        let mut st_cpu = gen(h_heads * p_dim * n_state, 5, 0.1);
+        let d_skip = r#gen(h_heads, 4, 1.0);
+        let mut st_cpu = r#gen(h_heads * p_dim * n_state, 5, 0.1);
         let st_init = st_cpu.clone();
 
         let ref_y = mamba2_step_cpu(&x, &b_vec, &c_vec, &dt, &a, &d_skip, &mut st_cpu, h_heads, p_dim, n_state, n_groups);

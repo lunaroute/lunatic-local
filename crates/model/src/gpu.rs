@@ -216,7 +216,7 @@ impl GpuDecode {
         let q8_attn = alloc(&mut keep, gpu, nh * hd / 4 + 4)?;
         let sa_attn = alloc(&mut keep, gpu, nh * hd / 32 + 4)?;
         macro_rules! b {
-            ($i:expr) => {
+            ($i:expr_2021) => {
                 &keep[$i as usize]
             };
         }
@@ -254,7 +254,7 @@ impl GpuDecode {
         let mut role_idx = std::collections::HashMap::new();
         {
             macro_rules! role {
-                ($n:expr, $i:expr, $l:expr) => {
+                ($n:expr_2021, $i:expr_2021, $l:expr_2021) => {
                     role_idx.insert($n, ($i, $l));
                 };
             }
@@ -1880,7 +1880,7 @@ fn build_verify(
     let i_gb_hist   = if fast_v8 { alloc(&mut keep, gpu, n_gdn * l * 2 * hv)? } else { i_dummy };
     let i_gdn_all   = if fast_v8 { alloc(&mut keep, gpu, l * inner)? } else { i_dummy };
     macro_rules! b {
-        ($i:expr) => {
+        ($i:expr_2021) => {
             &keep[$i as usize]
         };
     }
@@ -2688,7 +2688,7 @@ fn build_mtp(
     let i_dummy = alloc(&mut keep, gpu, 4)?;
     gpu.write_buf(&keep[i_dummy], &[0u8; 16])?;
     macro_rules! b {
-        ($i:expr) => {
+        ($i:expr_2021) => {
             &keep[$i as usize]
         };
     }

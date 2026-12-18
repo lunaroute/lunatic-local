@@ -887,7 +887,7 @@ impl WhisperCuda {
 
         let mut out_ids = Vec::with_capacity(max_gen.min(128));
         let mut batch_toks = [0u32; DEC_BATCH_K];
-        'gen: while out_ids.len() < max_gen {
+        'gen_loop: while out_ids.len() < max_gen {
             if let Some(ref g) = self.dec_batch_graph {
                 g.launch(&self.stream)?;
             } else {
@@ -897,7 +897,7 @@ impl WhisperCuda {
             self.keep[self.i_out_toks].read(0, bytemuck::cast_slice_mut(&mut batch_toks))?;
             for &next_tok in &batch_toks {
                 if next_tok == self.cfg.eos_token_id || out_ids.len() >= max_gen {
-                    break 'gen;
+                    break 'gen_loop;
                 }
                 out_ids.push(next_tok);
             }

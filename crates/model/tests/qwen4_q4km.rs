@@ -242,7 +242,7 @@ fn build_single_file_qwen4_q4km(dir: &Path) -> Result<std::path::PathBuf> {
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
     macro_rules! kv {
-        ($e:expr) => {{
+        ($e:expr_2021) => {{
             $e;
             n_kv += 1;
         }};
@@ -311,10 +311,10 @@ fn build_single_file_qwen4_q4km(dir: &Path) -> Result<std::path::PathBuf> {
         *seed += 1;
         tensors.push(TensorDef { name, dims, ty: 14, bytes: pack_q6_k(ne, *seed, scale) });
     }
-    macro_rules! add_f32 { ($n:expr, $d:expr, $s:expr, $b:expr) => { push_f32(&mut tensors, &mut seed, $n, $d, $s, $b) }; }
-    macro_rules! add_bf16 { ($n:expr, $d:expr, $s:expr) => { push_bf16(&mut tensors, &mut seed, $n, $d, $s) }; }
-    macro_rules! add_q4k { ($n:expr, $d:expr, $s:expr) => { push_q4k(&mut tensors, &mut seed, $n, $d, $s) }; }
-    macro_rules! add_q6k { ($n:expr, $d:expr, $s:expr) => { push_q6k(&mut tensors, &mut seed, $n, $d, $s) }; }
+    macro_rules! add_f32 { ($n:expr_2021, $d:expr_2021, $s:expr_2021, $b:expr_2021) => { push_f32(&mut tensors, &mut seed, $n, $d, $s, $b) }; }
+    macro_rules! add_bf16 { ($n:expr_2021, $d:expr_2021, $s:expr_2021) => { push_bf16(&mut tensors, &mut seed, $n, $d, $s) }; }
+    macro_rules! add_q4k { ($n:expr_2021, $d:expr_2021, $s:expr_2021) => { push_q4k(&mut tensors, &mut seed, $n, $d, $s) }; }
+    macro_rules! add_q6k { ($n:expr_2021, $d:expr_2021, $s:expr_2021) => { push_q6k(&mut tensors, &mut seed, $n, $d, $s) }; }
 
     // Match ggml-org/Qwen4-35B-A3B-Q4_K_M.gguf tensor types 1:1
     add_q4k!("token_embd.weight".into(), vec![n_embd as u64, vocab as u64], 0.35);
@@ -1147,7 +1147,7 @@ fn qwen4_3shard_split_and_exotic_quants_end_to_end_parity() -> Result<()> {
 
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen4-3Shard-AllQuants"));
     kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", n_trunk as u32));
@@ -1403,7 +1403,7 @@ fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
     macro_rules! kv {
-        ($e:expr) => {{
+        ($e:expr_2021) => {{
             $e;
             n_kv += 1;
         }};
@@ -1432,7 +1432,7 @@ fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
     let mut tensors = Vec::<TensorDef>::new();
     let mut seed = 1700u64;
     macro_rules! push_f32 {
-        ($name:expr, $dims:expr, $scale:expr, $bias:expr) => {{
+        ($name:expr_2021, $dims:expr_2021, $scale:expr_2021, $bias:expr_2021) => {{
             seed += 1;
             let dims: Vec<u64> = $dims;
             let ne: usize = dims.iter().product::<u64>() as usize;
@@ -1441,7 +1441,7 @@ fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
         }};
     }
     macro_rules! push_q4k {
-        ($name:expr, $dims:expr) => {{
+        ($name:expr_2021, $dims:expr_2021) => {{
             seed += 1;
             let dims: Vec<u64> = $dims;
             let k = dims[0] as usize;
@@ -1450,7 +1450,7 @@ fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
         }};
     }
     macro_rules! push_q8 {
-        ($name:expr, $dims:expr) => {{
+        ($name:expr_2021, $dims:expr_2021) => {{
             seed += 1;
             let dims: Vec<u64> = $dims;
             let k = dims[0] as usize;
@@ -1742,7 +1742,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
     macro_rules! kv {
-        ($e:expr) => {{
+        ($e:expr_2021) => {{
             $e;
             n_kv += 1;
         }};
@@ -1789,7 +1789,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
     let mut tensors = Vec::<TensorDef>::new();
     let mut seed = 4200u64;
     macro_rules! t_f32 {
-        ($name:expr, $dims:expr, $val:expr) => {{
+        ($name:expr_2021, $dims:expr_2021, $val:expr_2021) => {{
             let dims: Vec<u64> = $dims;
             let ne: usize = dims.iter().product::<u64>() as usize;
             let vals = vec![$val as f32; ne];
@@ -1797,7 +1797,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
         }};
     }
     macro_rules! t_bf16 {
-        ($name:expr, $dims:expr) => {{
+        ($name:expr_2021, $dims:expr_2021) => {{
             let dims: Vec<u64> = $dims;
             let ne: usize = dims.iter().product::<u64>() as usize;
             let bits = f16::from_f32(0.01).to_bits();
@@ -1806,7 +1806,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
         }};
     }
     macro_rules! t_q4k {
-        ($name:expr, $dims:expr) => {{
+        ($name:expr_2021, $dims:expr_2021) => {{
             seed += 1;
             let dims: Vec<u64> = $dims;
             let ne: usize = dims.iter().product::<u64>() as usize;
@@ -1906,7 +1906,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
         let mut dkv = Vec::new();
         let mut dn_kv = 0u64;
         macro_rules! dkv {
-            ($e:expr) => {{
+            ($e:expr_2021) => {{
                 $e;
                 dn_kv += 1;
             }};
@@ -1934,7 +1934,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
 
         let mut dt = Vec::<TensorDef>::new();
         macro_rules! df_f32 {
-            ($name:expr, $dims:expr, $val:expr) => {{
+            ($name:expr_2021, $dims:expr_2021, $val:expr_2021) => {{
                 let dims: Vec<u64> = $dims;
                 let ne: usize = dims.iter().product::<u64>() as usize;
                 let vals = vec![$val as f32; ne];
@@ -1942,7 +1942,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
             }};
         }
         macro_rules! df_q4k {
-            ($name:expr, $dims:expr) => {{
+            ($name:expr_2021, $dims:expr_2021) => {{
                 seed += 1;
                 let dims: Vec<u64> = $dims;
                 let ne: usize = dims.iter().product::<u64>() as usize;
@@ -2364,7 +2364,7 @@ fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity(
 
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
     kv!(put_kv_str(&mut kv, "general.name", "Swift-Qwen4-35B-A3B-GSQ-RCO"));
     kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", n_trunk as u32));
@@ -2834,7 +2834,7 @@ fn bench_swift_qwen4_35b_gsq_rco_iq3s_on_m4() -> Result<()> {
 
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
-    macro_rules! kv { ($ex:expr) => {{ $ex; n_kv += 1; }}; }
+    macro_rules! kv { ($ex:expr_2021) => {{ $ex; n_kv += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
     kv!(put_kv_str(&mut kv, "general.name", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S"));
     kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", block_count as u32));
@@ -3217,7 +3217,7 @@ fn qwen4_issue27_ud_q6k_xl_gt80_gt512_prefill_and_q8_hc_mtp_parity() -> Result<(
 
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
-    macro_rules! kv { ($ex:expr) => {{ $ex; n_kv += 1; }}; }
+    macro_rules! kv { ($ex:expr_2021) => {{ $ex; n_kv += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
     kv!(put_kv_str(&mut kv, "general.name", "Qwen4-35B-A3B-abliterated-UD-Q6_K_XL"));
     kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", block_count as u32));
@@ -3504,8 +3504,10 @@ impl EnvRestore {
         for &(k, v) in pairs {
             prev.push((k, std::env::var(k).ok()));
             match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                Some(val) => unsafe { std::env::set_var(k, val) },
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                None => unsafe { std::env::remove_var(k) },
             }
         }
         Self { prev }
@@ -3516,8 +3518,10 @@ impl Drop for EnvRestore {
     fn drop(&mut self) {
         for (k, v) in self.prev.drain(..) {
             match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                Some(val) => unsafe { std::env::set_var(k, val) },
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                None => unsafe { std::env::remove_var(k) },
             }
         }
     }

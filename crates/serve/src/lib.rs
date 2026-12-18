@@ -1912,7 +1912,7 @@ pub struct QueuedGenReq {
 /// One stderr line per finished request (no request content): caller, prompt and cached tokens, first-token and total
 /// milliseconds, tokens generated. `gone`: nobody was reading any more (the client left, or the handler matched a
 /// text stop), so the run stopped at its next prefill chunk or token.
-pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, gen: usize, total_ms: u128,
+pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, r#gen: usize, total_ms: u128,
                  gone: bool) -> String {
     let first = first_ms.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
     let gone = if gone { " gone=1" } else { "" };

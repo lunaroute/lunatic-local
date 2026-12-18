@@ -81,13 +81,13 @@ EXAMPLES:
         graph.reset_state(&gpu)?;
         let (mut next, _) = pf.run(&graph, &gpu, &g, &test_ids, 0)?;
         let mut pos = test_ids.len() as u32;
-        let mut gen = vec![next];
+        let mut r#gen = vec![next];
         for _ in 0..15 {
             next = graph.step(&gpu, &g, next, pos)?.0;
             pos += 1;
-            gen.push(next);
+            r#gen.push(next);
         }
-        println!("prefill->decode greedy verify: {}{}", test_p, tk.decode(&gen)?);
+        println!("prefill->decode greedy verify: {}{}", test_p, tk.decode(&r#gen)?);
 
         // 2. Warmup + 3 timed `pp{n_pp}` trials (matching `llama-bench -p 512 -r 3` / `mlx_lm.benchmark -p 512 -n 3`)
         let pp_tokens: Vec<u32> = (0..n_pp).map(|i| ((i % 1000) + 10) as u32).collect();
@@ -511,13 +511,13 @@ EXAMPLES:
             next = graph.step(&gpu, &g, id, pos)?.0;
             pos += 1;
         }
-        let mut gen = vec![next];
+        let mut r#gen = vec![next];
         for _ in 0..23 {
             next = graph.step(&gpu, &g, next, pos)?.0;
             pos += 1;
-            gen.push(next);
+            r#gen.push(next);
         }
-        println!("greedy text: {}{}", prompt, tk.decode(&gen)?);
+        println!("greedy text: {}{}", prompt, tk.decode(&r#gen)?);
         tok = pos + 1;
     }
     // warm the GPU clocks, then measure

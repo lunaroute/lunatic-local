@@ -625,7 +625,7 @@ fn detect_macos() -> HostInfo {
 #[cfg(target_os = "macos")]
 fn sysctl_string(name: &str) -> Option<String> {
     use std::ffi::{c_char, c_int, c_void, CString};
-    extern "C" {
+    unsafe extern "C" {
         fn sysctlbyname(
             name: *const c_char,
             oldp: *mut c_void,
@@ -662,7 +662,7 @@ fn sysctl_string(name: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn sysctl_u64(name: &str) -> Option<u64> {
     use std::ffi::{c_char, c_int, c_void, CString};
-    extern "C" {
+    unsafe extern "C" {
         fn sysctlbyname(
             name: *const c_char,
             oldp: *mut c_void,
@@ -722,7 +722,7 @@ fn macos_available_ram_bytes() -> Option<u64> {
         internal_page_count: u32,
         total_uncompressed_pages_in_compressor: u64,
     }
-    extern "C" {
+    unsafe extern "C" {
         fn mach_host_self() -> u32;
         fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
         fn host_statistics64(

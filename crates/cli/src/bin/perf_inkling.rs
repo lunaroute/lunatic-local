@@ -545,7 +545,8 @@ OPTIONS:
     let devices_spec = flag_str("--devices");
     let draft_opt = flag_str("--draft");
     if let Some(sm) = flag_str("--spec-margin") {
-        std::env::set_var("INK_SPEC_MARGIN", sm);
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("INK_SPEC_MARGIN", sm) };
     }
 
     let use_cuda_for_model = {

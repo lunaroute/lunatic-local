@@ -192,7 +192,7 @@ fn build_synth_qwen35_dense(ctx: u32) -> Result<(tempfile::TempDir, Gguf, Sideca
 
     let mut kv = Vec::new();
     let mut n_kv_cnt = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv_cnt += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen35"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35-BatchParity"));
     kv!(put_kv_u32(&mut kv, "qwen35.block_count", n_trunk as u32));
@@ -402,7 +402,7 @@ fn build_synth_qwen35_moe(ctx: u32) -> Result<(tempfile::TempDir, Gguf, Sidecar,
 
     let mut kv = Vec::new();
     let mut n_kv_cnt = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv_cnt += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen35moe"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35MoE-BatchParity"));
     kv!(put_kv_u32(&mut kv, "qwen35moe.block_count", n_trunk as u32));
@@ -556,7 +556,7 @@ fn build_synth_flint(ctx: u32) -> Result<(tempfile::TempDir, Gguf, Sidecar, usiz
 
     let mut kv = Vec::new();
     let mut n_kv_cnt = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv_cnt += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "flint"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Flint-BatchParity"));
     kv!(put_kv_u32(&mut kv, "flint.block_count", n_layer as u32));
@@ -731,7 +731,7 @@ fn inkling_eval_logits_batch_swa_wrap_prefix_cache_and_chat_interleave() -> Resu
 
     let mut kv = Vec::new();
     let mut n_kv_cnt = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv_cnt += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "inkling2_loop"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Inkling-BatchParity"));
     kv!(put_kv_u32(&mut kv, "inkling2_loop.block_count", n_phys as u32));

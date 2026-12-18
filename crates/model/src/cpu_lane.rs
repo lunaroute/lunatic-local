@@ -343,7 +343,7 @@ unsafe fn iq4xs_rows_dbg(t: CpuTensor, lo: u32, hi: u32, dbg: bool, _wid: u32) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn iq4xs_rows_dbg(t: CpuTensor, lo: u32, hi: u32, dbg: bool, _wid: u32) {
+unsafe fn iq4xs_rows_dbg(t: CpuTensor, lo: u32, hi: u32, dbg: bool, _wid: u32) { unsafe {
     use std::arch::aarch64::*;
     const K_LUT: [i8; 16] = quant::ggml_tables::KVALUES_IQ4NL;
     let mask4 = vdupq_n_u8(0x0F);
@@ -387,4 +387,4 @@ unsafe fn iq4xs_rows_dbg(t: CpuTensor, lo: u32, hi: u32, dbg: bool, _wid: u32) {
             *t.out.add(r as usize) = acc_f;
         }
     }
-}
+}}

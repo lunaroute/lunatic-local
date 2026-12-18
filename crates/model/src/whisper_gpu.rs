@@ -807,12 +807,12 @@ impl WhisperGpu {
 
         let mut out_ids = Vec::with_capacity(max_gen.min(128));
         let mut batch_toks = [0u32; DEC_BATCH_K];
-        'gen: while out_ids.len() < max_gen {
+        'r#gen: while out_ids.len() < max_gen {
             let _ = gpu.submit_recorded(&self.dec_batch_cmd)?;
             gpu.read_buf(&self.keep[self.i_out_toks], bytemuck::cast_slice_mut(&mut batch_toks))?;
             for &next_tok in &batch_toks {
                 if next_tok == self.cfg.eos_token_id || out_ids.len() >= max_gen {
-                    break 'gen;
+                    break 'r#gen;
                 }
                 out_ids.push(next_tok);
             }

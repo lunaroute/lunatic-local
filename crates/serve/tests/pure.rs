@@ -995,7 +995,7 @@ fn issue27_live_http_qwen4_messages_and_tcp_disconnect_cancels_generation() -> a
 
         let mut kv = Vec::new();
         let mut n_kv = 0u64;
-        macro_rules! kv { ($ex:expr) => {{ $ex; n_kv += 1; }}; }
+        macro_rules! kv { ($ex:expr_2021) => {{ $ex; n_kv += 1; }}; }
         kv!(kv_str(&mut kv, "general.architecture", "qwen4exp"));
         kv!(kv_str(&mut kv, "general.name", "Qwen4-HTTP-Test"));
         kv!(kv_str(&mut kv, "tokenizer.ggml.model", "gpt2"));

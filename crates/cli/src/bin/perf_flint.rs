@@ -247,7 +247,8 @@ fn main() -> Result<()> {
     let devices_spec = flag_s("--devices");
     let batch_b = flag_u("--batch", 0);
     if batch_b > 1 {
-        std::env::set_var("LUNATIC_SLOTS", batch_b.to_string());
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_SLOTS", batch_b.to_string()) };
     }
 
     let use_cuda = {

@@ -2788,7 +2788,7 @@ impl NemotronHGpu {
             if off + chunk == tokens.len() && want_logits {
                 last_logits = logits.into_iter().next();
             }
-            if let (Some(mtp_all), Some(ref mkv)) = (mtp_next_tokens, &self.mtp_kv_prefill) {
+            if let (Some(mtp_all), Some(mkv)) = (mtp_next_tokens, &self.mtp_kv_prefill) {
                 let m_n = mtp_all.len().saturating_sub(off).min(chunk);
                 if m_n > 0 {
                     let mtp_slice = &mtp_all[off..off + m_n];

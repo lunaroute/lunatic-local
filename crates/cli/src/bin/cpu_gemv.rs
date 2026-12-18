@@ -43,7 +43,7 @@ fn subblock_dot_i32(qs: &[u8], acts: &[i8]) -> i32 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn subblock_dot_i32_neon(qs: &[u8], acts: &[i8]) -> i32 {
+unsafe fn subblock_dot_i32_neon(qs: &[u8], acts: &[i8]) -> i32 { unsafe {
     let mask4 = vdupq_n_u8(0x0F);
     let klut = vld1q_s8(K_LUT.as_ptr());
     let q = vld1q_u8(qs.as_ptr());
@@ -54,7 +54,7 @@ unsafe fn subblock_dot_i32_neon(qs: &[u8], acts: &[i8]) -> i32 {
     let s0 = vdotq_s32(vdupq_n_s32(0), wlo, a0);
     let s1 = vdotq_s32(s0, whi, a1);
     vaddvq_s32(s1)
-}
+}}
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]

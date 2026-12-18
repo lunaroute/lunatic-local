@@ -75,17 +75,21 @@ fn main() -> Result<()> {
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
     if let Some(ple) = flag_str("--ple") {
-        std::env::set_var("LUNATIC_PLE_PATH", ple);
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_PLE_PATH", ple) };
     }
     let ple_gpu = args.iter().any(|a| a == "--ple-gpu");
     let ple_cpu = args.iter().any(|a| a == "--ple-cpu");
     if ple_gpu {
-        std::env::set_var("LUNATIC_PLE_MODE", "gpu");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_PLE_MODE", "gpu") };
     } else if ple_cpu {
-        std::env::set_var("LUNATIC_PLE_MODE", "cpu");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_PLE_MODE", "cpu") };
     }
     if args.iter().any(|a| a == "--leading-space-words") {
-        std::env::set_var("LUNATIC_ASR_LEADING_SPACE_WORDS", "1");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_ASR_LEADING_SPACE_WORDS", "1") };
     }
     let positional = lunatic_local::parse_positional(&args, lunatic_local::BOOL_FLAGS);
 
@@ -302,14 +306,17 @@ fn main() -> Result<()> {
                 .or_else(|| std::env::var("LUNATIC_TP").ok().and_then(|s| s.parse().ok()))
                 .unwrap_or(1);
             if let Some(pp) = flag_opt("--pp") {
-                std::env::set_var("LUNATIC_PP", pp.to_string());
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_PP", pp.to_string()) };
             }
             let devices_spec = flag_str("--devices").or_else(|| std::env::var("LUNATIC_DEVICES").ok());
             if let Some(sl) = flag_opt("--slots") {
-                std::env::set_var("LUNATIC_SLOTS", sl.to_string());
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_SLOTS", sl.to_string()) };
             }
             if let Some(sm) = flag_str("--spec-margin") {
-                std::env::set_var("INK_SPEC_MARGIN", sm);
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("INK_SPEC_MARGIN", sm) };
             }
             let draft = flag_str("--draft");
             let mmproj = flag_str("--mmproj");
