@@ -69,6 +69,17 @@ impl Engine {
         mode: &str,
         max_tokens: usize,
     ) -> Result<(String, CohereTiming)> {
+        self.transcribe_with_task(pcm, lang, mode, "transcribe", max_tokens)
+    }
+
+    pub fn transcribe_with_task(
+        &mut self,
+        pcm: &[f32],
+        lang: Option<&str>,
+        mode: &str,
+        task: &str,
+        max_tokens: usize,
+    ) -> Result<(String, CohereTiming)> {
         match self {
             #[cfg(feature = "cuda")]
             Self::CohereCuda(e) => e.transcribe(pcm, lang, mode, true, max_tokens),
@@ -79,7 +90,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Self::Nemotron(e, gpu) => e.transcribe(gpu, pcm, lang),
             #[cfg(feature = "vulkan")]
-            Self::Whisper(e, gpu) => e.transcribe(gpu, pcm, lang, "transcribe", max_tokens),
+            Self::Whisper(e, gpu) => e.transcribe(gpu, pcm, lang, task, max_tokens),
         }
     }
 }

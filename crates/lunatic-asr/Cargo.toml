@@ -1,0 +1,27 @@
+[package]
+name = "lunatic-asr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lean embeddable GPU ASR library (Cohere Transcribe 2.0, Nemotron 3.5 ASR, Whisper Large v3) for macOS Metal, Linux Vulkan, and NVIDIA CUDA"
+
+[features]
+default = ["gpu"]
+# Cross-platform native GPU backend: Metal on macOS Apple Silicon, Vulkan on Linux (AMD RDNA / Intel Arc).
+gpu = ["dep:vk", "model/vulkan"]
+# Explicit macOS Apple Silicon Metal backend alias (does not link Vulkan on macOS).
+metal = ["gpu", "model/metal"]
+# Explicit Linux Vulkan backend alias.
+vulkan = ["gpu"]
+# Optional NVIDIA CUDA backend (Linux sm_86 / sm_120a / sm_121a).
+cuda = ["dep:cuda", "cuda/cuda"]
+
+[dependencies]
+anyhow.workspace = true
+model = { path = "../model", default-features = false }
+vk = { path = "../vk", optional = true }
+cuda = { path = "../cuda", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -257,13 +257,18 @@ fn handle_conn(
                     "id": model_name,
                     "object": "model",
                     "owned_by": "lunatic-local",
-                    "surfaces": ["audio/transcriptions"]
+                    "surfaces": ["audio/transcriptions", "audio/translations"]
                 }]
             })
             .to_string();
             write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
         }
-        ("POST", "/v1/audio/transcriptions") => {
+        ("POST", "/v1/audio/transcriptions") | ("POST", "/v1/audio/translations") => {
+            let mut task = if path == "/v1/audio/translations" {
+                "translate".to_string()
+            } else {
+                "transcribe".to_string()
+            };
             let body = match read_http_body(&mut reader, &headers) {
                 Ok(b) => b,
                 Err(e) => {
@@ -290,6 +295,11 @@ fn handle_conn(
                 .get("mode")
                 .cloned()
                 .unwrap_or_else(|| default_mode.to_string());
+            if let Some(t) = qparams.get("task") {
+                if t == "translate" || t == "transcribe" {
+                    task = t.clone();
+                }
+            }
             let mut max_tokens = qparams
                 .get("max_tokens")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -322,6 +332,14 @@ fn handle_conn(
                     if let Ok(s) = std::str::from_utf8(v) {
                         if !s.trim().is_empty() {
                             mode = s.trim().to_string();
+                        }
+                    }
+                }
+                if let Some(v) = fields.get("task") {
+                    if let Ok(s) = std::str::from_utf8(v) {
+                        let t = s.trim();
+                        if t == "translate" || t == "transcribe" {
+                            task = t.to_string();
                         }
                     }
                 }
@@ -370,7 +388,7 @@ fn handle_conn(
                 let mut guard = engine
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ASR engine lock poisoned"))?;
-                guard.transcribe(&pcm, lang.as_deref(), &mode, max_tokens)
+                guard.transcribe_with_task(&pcm, lang.as_deref(), &mode, &task, max_tokens)
             };
             match res {
                 Ok((text, tm)) => {
