@@ -185,4 +185,5 @@ engine.release();
 - **[AGENTS.md](AGENTS.md)** — Agent setup & complete HTTP/CLI schema reference
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — Full hardware benchmarks, accuracy validation, workspace layout & tuning knobs
 - **[recipes/](recipes/)** — Per-model, per-GPU serving guides
+- **[CONTRIBUTORS.md](CONTRIBUTORS.md)** — Project contributors & acknowledgments
 - **License:** [Apache-2.0](LICENSE) (`Copyright 2026 LunaRoute, Inc.`)
