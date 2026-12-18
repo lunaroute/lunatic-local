@@ -587,14 +587,40 @@ On a Radeon 890M (RADV), a 131-token prompt gave the following **single-run** ti
 | Qwen3.6-35B-A3B UD-IQ4_XS | 4.57 s | 0.45 s | 0.99604 |
 | Qwen3.8-27B UD-IQ4_XS | 23.89 s | 2.18 s | 0.99998 |
 
-For greedy text generation, prefer a GGUF with an embedded MTP block (`--n-draft 1`); use `--no-draft` to compare. A separate Qwen3.5-4B DFlash GGUF is **opt-in** for dense targets with a Q6_K output head and burst verification enabled (hidden width below 4096):
+For greedy text generation, prefer a GGUF with an embedded MTP block (`--n-draft 1`); use `--no-draft` to compare. A matching external DFlash GGUF is **opt-in** for dense Wave32 Qwen3.x targets with Q5_K or Q6_K output heads:
 
 ```bash
 ./target/release/lunatic-local serve models/Qwen3.5-4B/Qwen3.5-4B-Q4_K_M.gguf \
   --ctx 2048 --draft models/dflash35/qwen35-4b-dflash-Q4_0.gguf --n-draft 7
 ```
 
-This path supports 128-wide draft heads, context up to 65,536 and blocks up to 16. It verifies linear proposals against the target, rebuilds draft state for each prompt instead of reusing text-only prefix checkpoints, and switches to serial decode on low acceptance. It does not use Weaver or speculative sampling. DFlash can speed up predictable continuations but slow down prose. Batched and serial floating-point reductions differ, so near-tied greedy choices can change. For reproducible comparisons, set `QWEN35_TEST_MODEL` to an absolute GGUF path with a built `.qsc` and run `cargo test --release -p model --test qwen35_wmma prefill -- --ignored --nocapture`.
+This path supports 128-wide draft heads, context up to 65,536 and blocks up to 16. Partial hits replay the accepted recurrent updates from saved projections, not the entire transformer. Set `LUNATIC_SPEC_PROFILE=1` for per-round proposal counts and draft/verify timings on stderr (DFlash verification includes commit, with recurrent replay also reported separately; MTP verification excludes KV catch-up). It verifies linear proposals against the target, rebuilds draft state for each prompt instead of reusing text-only prefix checkpoints, and switches to serial decode on low acceptance. It does not use Weaver or speculative sampling. DFlash can speed up predictable continuations but slow down prose. Batched and serial floating-point reductions differ, so near-tied greedy choices can change. For reproducible comparisons, set `QWEN35_TEST_MODEL` to an absolute GGUF path with a built `.qsc` and run `cargo test --release -p model --test qwen35_wmma prefill -- --ignored --nocapture`.
+
+### Wave32 decode and long context
+
+Radeon 890M, RADV, Qwen3.5-4B Q4_K_M, 16,384 context, Q8 KV. Mean of two warm greedy HTTP counting requests per depth (48 completion tokens). Decode rate is `(completion_tokens - 1) / seconds after first content`; it excludes prefill. Each row compares the **same checkpoint and mode** against `e7bab46`. MTP rows use the separate embedded-MTP checkpoint.
+
+| Prompt tokens | Mode | Before (tok/s) | Wave32 split-K (tok/s) |
+|---:|---|---:|---:|
+| 109 | Plain | 28.1 | 28.9 |
+| 2,029 | Plain | 22.6 | 28.1 |
+| 8,173 | Plain | 13.9 | 26.4 |
+| 109 | MTP | 48.5 | 50.4 |
+| 2,029 | MTP | 38.4 | 48.4 |
+
+These are attention-path measurements, not Strix Halo estimates. A separate 4B `--no-draft` retrieval smoke test recovered a six-digit code near the start of 32,760, 65,528 and 131,032 token prompts (63, 174 and 537 seconds to first content). Qwen4-35B-A3B UD-IQ4_XS recovered it at 2,503 and 8,195 tokens with sparse attention. Repeated filler tests check capacity, not general long-document accuracy. External DFlash matched 40-token counting output on 4B, 9B and 27B, but was not consistently faster than plain decode. Compare on your own prompts.
+
+```bash
+bin=target/release/lunatic-local
+model=models/Qwen3.5-4B/Qwen3.5-4B-Q4_K_M.gguf
+"$bin" info "$model" --ctx 16384 --slots 1
+python scripts/rdna_bench.py "$model" --ctx 16384 --depths 128,2048,8192 --tokens 48 --runs 2
+# For the long run, check the larger allocation first.
+"$bin" info "$model" --ctx 131072 --slots 1
+python scripts/rdna_bench.py "$model" --ctx 131072 --depths 32768,65536,131040 --tokens 12 --task retrieve --runs 1
+```
+
+Use `--mode mtp` with an embedded-MTP model or `--draft FILE` for DFlash. `--reuse` adds a follow-up with a shared prefix. JSONL includes reported cached tokens, TTFT, output text and hash, process peak RSS (**not** total GPU memory) and a post-request GPU temperature sample where available.
 
 ### Vision on AMD RDNA 3.5 (Vulkan)
 

@@ -205,7 +205,12 @@ impl Qwen4Prefill {
         let nk = cfg.n_group as usize;
         let d_state = cfg.d_state as usize;
         // QWEN4_PF_NCAP raises the chunk buffer size above PF_CHUNK (tuning; scratch grows linearly).
-        let n_cap = (ctx as usize).min(pf_ncap()).max(64);
+        // Bound the duration of each recorded graph on integrated RDNA GPUs.
+        let wave32 = use_qsa_wave32(gpu);
+        let allow_sparse = gpu.coopmat.f16_m == 8 || (wave32 && nh == nkv * 8 && hd == 256
+            && idx_h == 4 && idx_hd == 128 && top_blk == 512);
+        let cap = if wave32 { pf_ncap().min(512) } else { pf_ncap() };
+        let n_cap = (ctx as usize).min(cap).max(64);
 
         let mut bufs: Vec<Buf> = Vec::new();
         let mut pipes: Vec<Pipe> = Vec::new();
@@ -551,7 +556,6 @@ impl Qwen4Prefill {
                         &mut pipes,
                         pipe_q4_qsa_fa_opt(gpu, kv_q8, false, &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_med0], &bufs[i_pf_frame], dummy, dummy)?,
                     );
-                    let allow_sparse = gpu.coopmat.f16_m == 8;
                     let (pi_sparse, pi_iq_mm, pi_iq_mm_lg, pi_iq_prep, pi_idx_sc, pi_idx_top, pi_idx_union) = if allow_sparse {
                         let pi_sparse = push_pipe(
                             &mut pipes,
@@ -776,7 +780,7 @@ impl Qwen4Prefill {
             cached_mtp: false,
             cached_mode: 0,
             cached_sparse_key: 0,
-            allow_sparse: gpu.coopmat.f16_m == 8,
+            allow_sparse,
             cached_cmd: None,
             last_layer_kv_done_idx,
             i_res_hc_m1,

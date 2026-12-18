@@ -860,11 +860,13 @@ impl Engine {
                 };
                 let load_mtp = df.is_none() && eff_nd > 0 && cfg.has_mtp_block();
                 let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
-                let mut q35 = model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?;
-                if let Some(path) = df {
-                    q35.load_dflash(&gpu, &g, &sc, path)?;
+                let q35 = if let Some(path) = df {
+                    let model = model::qwen35_gpu::Qwen35Gpu::with_dflash(&g, &cfg, &sc, &gpu, ctx, path)?;
                     eprintln!("lunatic-local: loaded Wave32 DFlash {}", path.display());
-                }
+                    model
+                } else {
+                    model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?
+                };
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
                     if v.len() == 1 {

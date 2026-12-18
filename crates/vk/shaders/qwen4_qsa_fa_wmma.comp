@@ -30,7 +30,16 @@ layout(binding = 2) readonly buffer Kv  { uint  u[]; } kv;
 layout(binding = 3) writeonly buffer Ou { uint  u[]; } ou;
 layout(binding = 4) readonly buffer Fr  { uint  u[]; } fr;
 layout(binding = 5) readonly buffer Sm  { uint  u[]; } smask;
+#ifdef GATHER
+// The sparse variant maps four queries x eight grouped heads onto 32 rows.
+shared uint keyPos[32], visibility[32];
+#define ROW(r) ((q_start + (r)/8u) * pc.n_head + h*8u + (r)%8u)
+#define KEY(c) keyPos[c]
+#else
 layout(binding = 6) readonly buffer Tm  { uint  u[]; } tmask;
+#define ROW(r) ((q_start + (r)) * pc.n_head + h)
+#define KEY(c) (k_start + (c))
+#endif
 
 layout(push_constant) uniform PC {
     uint layer;
@@ -38,9 +47,14 @@ layout(push_constant) uniform PC {
     uint n_head;       // 16
     uint n_kv;         // 2
     uint n_tokens;     // N (if 0, read fr.u[3])
+#ifdef GATHER
+    uint top_blk;
+    float scale;
+#else
     float scale;       // 1/sqrt(256) = 0.0625
     uint mask_stride;  // u32s per query row in smask
     uint tmask_stride; // u32s per q_blk in tmask
+#endif
 } pc;
 
 const uint BR = 32u;
@@ -98,12 +112,19 @@ void main() {
 
     uint pos0 = fr.u[0];
     uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x7FFFFFFFu);
+#ifdef GATHER
+    uint q_start = q_blk * 4u;
+    if (q_start >= N) return;
+    uint q_len = min(4u, N-q_start)*8u;
+    uint kvh = h;
+#else
     uint q_start = q_blk * BR;
     if (q_start >= N) { return; }
     uint q_len = min(BR, N - q_start);
 
     uint gqa_rep = pc.n_head / pc.n_kv;
     uint kvh = h / gqa_rep;
+#endif
     uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
     uint slot_stride = 2u * pc.n_kv * head_u32;
     uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
@@ -113,7 +134,7 @@ void main() {
     for (uint r = sg; r < BR; r += 8u) {
         uint dst = r * SD;
         if (r < q_len) {
-            uint base = ((q_start + r) * pc.n_head + h) * HD;
+            uint base = ROW(r) * HD;
             [[unroll]] for (uint p = 0u; p < 4u; ++p) {
                 uint k2 = p * 32u + lane;
                 sh_q[dst + k2] = f16vec2(vec2(qb.f[base + k2 * 2u], qb.f[base + k2 * 2u + 1u]) * q_scale_l2);
@@ -144,6 +165,35 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
 
+#ifdef GATHER
+    uint unionBase = q_blk*2049u;
+    uint blocks = min(smask.u[unionBase],2048u);
+    uint tail = (pos0+q_start+1u) & ~3u;
+    uint end = pos0+q_start+q_len/8u;
+    uint keys = blocks*4u + (end > tail ? end-tail : 0u);
+    for (uint k_start = 0u; k_start < keys; k_start += BC) {
+        uint k_len = min(BC,keys-k_start);
+        if (tid < BC) {
+            uint i = k_start + tid;
+            uint mask = 0u, p = 0u;
+            if (i < blocks*4u) {
+                uint entry = smask.u[unionBase+1u+i/4u];
+                p = (entry>>4u)*4u + i%4u;
+                mask = entry & 15u;
+            } else if (i < keys) {
+                // An incomplete block is not selected by the indexer. Include
+                // it only on rows where it has not yet become a full block.
+                p = tail + (i-blocks*4u);
+                for (uint j=0u; j<q_len/8u; j++) {
+                    uint limit = pos0+q_start+j+1u;
+                    if (p >= (limit & ~3u) && p < limit) mask |= 1u<<j;
+                }
+            }
+            keyPos[tid] = p;
+            visibility[tid] = mask;
+        }
+        barrier();
+#else
     uint max_k_pos = pos0 + q_start + q_len;
     uint tail_safe_limit = (pos0 + q_start) & ~3u;
 
@@ -155,12 +205,13 @@ void main() {
             }
         }
         uint k_len = min(BC, max_k_pos - k_start);
+#endif
 
         // 2. Load K[k_start..k_start+k_len] into sh_kv
         for (uint c = sg; c < BC; c += 8u) {
             uint dst = c * SD;
             if (c < k_len) {
-                uint kb = kv_layer_base + (k_start + c) * slot_stride + kvh * head_u32;
+                uint kb = kv_layer_base + KEY(c) * slot_stride + kvh * head_u32;
                 load_kv_row_w32(kb, dst, lane);
             } else {
                 [[unroll]] for (uint p = 0u; p < 4u; ++p) {
@@ -181,6 +232,13 @@ void main() {
                 s_tile = coopMatMulAdd(ma, mb, s_tile);
             }
             uint col = c0 + col_id;
+#ifdef GATHER
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                uint r = r0 + row_half + 2u * e;
+                bool keep = (visibility[col] & (1u << (r/8u))) != 0u;
+                sh_s[r * SCF + col] = keep ? s_tile[e] : -3.4e38;
+            }
+#else
             uint k_pos = k_start + col;
             uint blk = k_pos >> 2u;
             uint bw = blk >> 5u;
@@ -205,6 +263,7 @@ void main() {
                     sh_s[r * SCF + col] = keep ? s_tile[e] : -3.4e38;
                 }
             }
+#endif
         }
         barrier();
 
@@ -240,7 +299,7 @@ void main() {
         for (uint c = sg; c < BC; c += 8u) {
             uint dst = c * SD;
             if (c < k_len) {
-                uint vb = kv_layer_base + (k_start + c) * slot_stride + (pc.n_kv + kvh) * head_u32;
+                uint vb = kv_layer_base + KEY(c) * slot_stride + (pc.n_kv + kvh) * head_u32;
                 load_kv_row_w32(vb, dst, lane);
             } else {
                 [[unroll]] for (uint p = 0u; p < 4u; ++p) {
@@ -283,12 +342,12 @@ void main() {
             float v0 = 0.0;
             if (r < q_len) {
                 float inv_l = (sh_l[r] > 0.0) ? (1.0 / sh_l[r]) : 0.0;
-                float gv = gb.f[((q_start + r) * pc.n_head + h) * HD + col];
+                float gv = gb.f[ROW(r) * HD + col];
                 v0 = (o_reg[d][e] * inv_l) / (1.0 + exp(-gv));
             }
             float v1 = subgroupShuffleXor(v0, 1u);
             if (r < q_len && (col_id & 1u) == 0u) {
-                ou.u[((q_start + r) * pc.n_head + h) * HD2 + (col >> 1u)] = packHalf2x16(vec2(v0, v1));
+                ou.u[ROW(r) * HD2 + (col >> 1u)] = packHalf2x16(vec2(v0, v1));
             }
         }
     }

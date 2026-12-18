@@ -294,9 +294,15 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         assert!(max_err < 2e-3, "gemv batched {canon:?} err {max_err}");
     }
 
-    // 4. Dynamic-GQA Split-K XMX dense decode (`qwen4_qsa_dec_xmx.comp`, KV_Q8=1) for 4:1, 6:1, 8:1, 16:1!
-    for &(nh, nkv) in &[(8usize, 2usize), (24usize, 4usize), (16usize, 2usize), (32usize, 2usize)] {
-        let (hd, ctx, seq_len, sk) = (256usize, 128usize, 45usize, 4usize);
+    // 4. Dense split-K decode for 4:1, 6:1, 8:1, 16:1 GQA. Exercise inactive
+    // splits and a non-divisible sequence filling all 32 splits on Wave32.
+    let mut cases = vec![(8usize, 2usize, 45usize), (24, 4, 45), (16, 2, 45), (32, 2, 45)];
+    if use_qsa_wave32(&gpu) {
+        cases.extend([(8, 2, 1), (24, 4, 1027)]);
+    }
+    for (nh, nkv, seq_len) in cases {
+        let sk = if use_qsa_wave32(&gpu) { 32usize } else { 4 };
+        let (hd, ctx) = (256usize, seq_len.max(128));
         let scale = (hd as f32).sqrt().recip();
         let q: Vec<f32> = (0..nh * hd).map(|i| (((i * 13 + 5) % 83) as f32 - 41.0) * 0.03).collect();
         let gate: Vec<f32> = (0..nh * hd).map(|i| (((i * 7 + 2) % 41) as f32 - 20.0) * 0.05).collect();
@@ -366,6 +372,7 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
                 let gsig = 1.0 / (1.0 + (-gate[h * hd + j]).exp());
                 let ref_v = acc as f32 * gsig;
                 let got_v = oq8[h * hd + j] as f32 * osa[h * (hd / 32) + j / 32];
+                assert!(got_v.is_finite(), "non-finite attention output at head {h}, channel {j}");
                 max_err = max_err.max((ref_v - got_v).abs());
             }
         }

@@ -25,7 +25,7 @@ fn main() {
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED.iter().copied().chain(["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "vit_rope_wmma", "dflash35"]) {
+    for shader in OWNED.iter().copied().chain(["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32"]) {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
@@ -48,12 +48,13 @@ fn main() {
             .unwrap_or_else(|e| panic!("copy {shader}.spv -> {shader}_sc.spv: {e}"));
     }
     // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm & qwen4_moe_mm!
-    for shader in ["qwen4_mm", "qwen4_moe_mm"] {
+    for shader in ["qwen4_mm", "qwen4_moe_mm", "qwen4_qsa_idx", "qwen4_qsa_fa_wmma"] {
+        let variant = if shader == "qwen4_qsa_fa_wmma" { "gather" } else { "wmma" };
         let tmp = format!("{out}/{shader}_combined.comp");
         let ok = Command::new("glslc")
             .args([
-                "--target-env=vulkan1.3", "-O", "-DRDNA3_WMMA=1",
-                "-o", &format!("{out}/{shader}_wmma.spv"),
+                "--target-env=vulkan1.3", "-O", if variant == "gather" { "-DGATHER=1" } else { "-DRDNA3_WMMA=1" },
+                "-o", &format!("{out}/{shader}_{variant}.spv"),
                 &tmp,
             ])
             .status()

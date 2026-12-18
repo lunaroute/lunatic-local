@@ -119,6 +119,11 @@ pub(crate) struct Qwen35Prefill {
     gdn_snap_stride: u32,
     large_tile_threshold: usize,
     layer_inputs: Vec<usize>,
+    // Convolution, decay/beta and GDN pipeline indices in execution order.
+    recurrent_ops: Vec<[usize; 3]>,
+    replay_inputs: Option<usize>,
+    i_big0: usize,
+    i_ba: usize,
     bufs: Vec<Buf>,
     pipes: Vec<Pipe>,
     trunk_steps: Vec<PfStep>,
@@ -392,6 +397,7 @@ impl Qwen35Prefill {
         // ---- Build trunk steps ----
         let mut trunk_steps: Vec<PfStep> = Vec::with_capacity(blocks.len() * 14 + 4);
         let mut layer_inputs = Vec::with_capacity(blocks.len());
+        let mut recurrent_ops = Vec::new();
         for (il, blk) in blocks.iter().enumerate() {
             // 1. Attention RMSNorm (fuses previous dense block's FFN residual add when il > 0 && !is_moe!)
             let add_prev = il > 0 && !is_moe;
@@ -455,6 +461,7 @@ impl Qwen35Prefill {
                         &mut pipes,
                         pipe_q4_gdn_chunk_opt(gpu, true, &bufs[i_big1], &bufs[i_gb], &keep[i_gdn_state], &bufs[i_big2], &bufs[i_pf_frame])?,
                     );
+                    recurrent_ops.push([p_cs, p_gb, p_gdn]);
                     trunk_steps.push(PfStep::Gdn { pi: p_gdn, gdn_idx: *gdn_idx, bar: true });
 
                     // Gated RMSNorm with silu(z) (`a4 = 1`, `a2 = 0`, `a3 = val_dim`!)
@@ -623,6 +630,10 @@ impl Qwen35Prefill {
             pipes,
             trunk_steps,
             layer_inputs,
+            recurrent_ops,
+            replay_inputs: None,
+            i_big0,
+            i_ba,
             mtp_steps,
             i_pf_frame,
             i_pf_h,
@@ -635,6 +646,11 @@ impl Qwen35Prefill {
             && layers.iter().all(|&l| l < self.layer_inputs.len()), "invalid DFlash target layers");
         let e = self.cfg.n_embd;
         let stride = e * layers.len() as u32;
+        // Keep only the input projections needed to commit up to 16 accepted
+        // rows. Attention KV and DFlash taps are already valid for that prefix.
+        let row = self.cfg.conv_dim() * 2 + self.cfg.dt_rank * 2 * 4;
+        self.replay_inputs = Some(alloc_bytes(&mut self.bufs, gpu,
+            self.recurrent_ops.len() as u64 * 16 * row as u64)?);
         let idx = alloc_bytes(&mut self.bufs, gpu, self.n_cap as u64 * stride as u64 * 2)?;
         let h = &self.bufs[self.i_pf_h];
         let taps = &self.bufs[idx];
@@ -659,7 +675,19 @@ impl Qwen35Prefill {
         &self.bufs[idx]
     }
 
-    pub fn run_chunk(&self, gpu: &Gpu, _pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
+    pub fn run_chunk(&self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
+        self.execute(gpu, pos0, n, with_mtp, false)
+    }
+
+    pub fn replay_accepted(&self, gpu: &Gpu, pos: u32, slot: usize, slots: usize, n: usize) -> Result<()> {
+        anyhow::ensure!(self.replay_inputs.is_some() && (1..=16).contains(&n), "invalid DFlash replay length");
+        let frame = [pos, slot as u32, slots as u32, n as u32, 0, 0, 0, 0];
+        gpu.write_buf(self.buf(self.i_pf_frame), bytemuck::cast_slice(&frame))?;
+        self.execute(gpu, pos as usize, n, false, true)?;
+        Ok(())
+    }
+
+    fn execute(&self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool, replay: bool) -> Result<f64> {
         let n32 = n as u32;
         let use_lg = n >= self.large_tile_threshold;
         let bn_moe = if n >= 512 { PF_MOE_BN_LARGE } else { PF_MOE_BN_SMALL };
@@ -748,17 +776,40 @@ impl Qwen35Prefill {
             }
         }
 
-        let items: Vec<Item> = meta
-            .iter()
-            .zip(pushes.iter())
-            .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
-            .collect();
+        let mut items = Vec::with_capacity(meta.len());
+        let mut layer = 0;
+        for (&(pi, gx, gy, gz, bar), push) in meta.iter().zip(&pushes) {
+            if let Some(saved) = self.replay_inputs.filter(|_| n <= 16) {
+                let ops = self.recurrent_ops.get(layer);
+                if replay && !ops.is_some_and(|ids| ids.contains(&pi)) { continue; }
+                if ops.is_some_and(|ids| pi == ids[0]) {
+                    // QKV is packed FP16, beta/alpha FP32. Capture before the
+                    // convolution reuses scratch. Replaying copies only the prefix.
+                    let qkv = conv_dim as u64 * 2;
+                    let ba = nv as u64 * 8;
+                    let base = layer as u64 * 16 * (qkv + ba);
+                    for (src, off, bytes) in [(self.i_big0, base, qkv), (self.i_ba, base + 16*qkv, ba)] {
+                        let len = n as u64 * bytes;
+                        items.push(if replay {
+                            Item::Copy(self.buf(saved), off, self.buf(src), 0, len)
+                        } else {
+                            Item::Copy(self.buf(src), 0, self.buf(saved), off, len)
+                        });
+                    }
+                }
+                if ops.is_some_and(|ids| pi == ids[2]) { layer += 1; }
+            }
+            items.push(Item::Dispatch3(&self.pipes[pi], push, gx, gy, gz, bar));
+        }
         // A single 27B dispatch graph can exceed the AMD compute-ring
         // watchdog. Bound work per submit without shrinking the GEMM tiles.
         // run_items waits for completion before the next submit.
-        if gpu.coopmat.f16_m == 16 && (self.cfg.n_embd >= 4096 || n > 512) {
+        let attention_work = (pos0 + n) * n;
+        if gpu.coopmat.f16_m == 16 && (self.cfg.n_embd >= 4096 || n > 512 || attention_work > 8 << 20) {
+            // FA work grows with both the cached prefix and the new queries.
+            let group = if attention_work > 32 << 20 { 32 } else { 128 };
             let mut secs = 0.0;
-            for batch in items.chunks(128) {
+            for batch in items.chunks(group) {
                 secs += gpu.run_items(batch, 1)?;
             }
             Ok(secs)

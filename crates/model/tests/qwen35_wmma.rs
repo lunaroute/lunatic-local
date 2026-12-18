@@ -44,7 +44,7 @@ fn prefill_matches_serial_and_mrope() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Use the 4B MTP GGUF or set QWEN35_TEST_DFLASH to the matching draft for the plain 4B.
+/// Use an MTP GGUF or set QWEN35_TEST_DFLASH to the matching external draft.
 #[test]
 #[ignore = "requires a Qwen3.5-4B checkpoint with embedded MTP or external DFlash"]
 fn speculative_greedy_matches_plain() -> anyhow::Result<()> {
@@ -54,7 +54,11 @@ fn speculative_greedy_matches_plain() -> anyhow::Result<()> {
     let gpu = vk::Gpu::new()?;
     let cfg = Qwen35Config::from_gguf(&g)?;
     let draft = std::env::var_os("QWEN35_TEST_DFLASH").map(PathBuf::from);
-    let mut model = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 2048, 2, draft.is_none())?;
+    let mut model = if let Some(path) = &draft {
+        Qwen35Gpu::with_dflash(&g, &cfg, &sc, &gpu, 2048, path)?
+    } else {
+        Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 2048, 2, true)?
+    };
     // Qwen3.5 chat template: Count from 1 to 30 separated by commas.
     let prompt = [
         248045, 846, 198, 2427, 494, 220, 16, 310, 220, 18, 15, 18101, 539, 73982, 13, 248046, 198,
@@ -71,8 +75,7 @@ fn speculative_greedy_matches_plain() -> anyhow::Result<()> {
         spec.push(id);
         true
     };
-    if let Some(path) = draft {
-        model.load_dflash(&gpu, &g, &sc, &path)?;
+    if draft.is_some() {
         model.generate_stream_dflash(&gpu, &g, &prompt, 37, 7, &mut sink)?;
     } else {
         assert!(model.has_mtp);

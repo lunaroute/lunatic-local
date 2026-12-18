@@ -150,15 +150,24 @@ void main() {
             }
         }
 
+        // Staging above uses logical 16-lane groups on both devices. Each
+        // Wave32 then computes a 16x16 tile (even/odd rows per half-wave).
+#ifdef RDNA3_WMMA
+        const uint TM = 16u;
+        uint sg_q = gl_SubgroupID & 1u;
+        uint sg_k = gl_SubgroupID >> 1u;
+#else
+        const uint TM = 8u;
         uint sg_q = sg & 3u;
         uint sg_k = sg >> 2u;
-        uint r0 = sg_q * 8u;
+#endif
+        uint r0 = sg_q * TM;
         uint c0 = sg_k * 16u;
 
         float tot[8];
         [[unroll]] for (uint e = 0u; e < 8u; ++e) { tot[e] = 0.0; }
 
-        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma;
+        coopmat<float16_t, gl_ScopeSubgroup, TM, 16, gl_MatrixUseA> ma;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
 
         [[unroll]] for (uint h = 0u; h < 4u; ++h) {
@@ -179,8 +188,8 @@ void main() {
             }
             barrier();
 
-            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> dot32 =
-                coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float, gl_ScopeSubgroup, TM, 16, gl_MatrixUseAccumulator> dot32 =
+                coopmat<float, gl_ScopeSubgroup, TM, 16, gl_MatrixUseAccumulator>(0.0);
             [[unroll]] for (uint ks = 0u; ks < 8u; ++ks) {
                 coopMatLoad(ma, sh_q, r0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(mb, sh_k, c0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutColumnMajor);
@@ -196,7 +205,11 @@ void main() {
         uint col = k0 + c0 + lane;
         uint col2 = col >> 1u;
         [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+#ifdef RDNA3_WMMA
+            uint r = r0 + 2u*e + (gl_SubgroupInvocationID >> 4u);
+#else
             uint r = r0 + e;
+#endif
             float v0 = tot[e] * pc.scale;
             float v1 = subgroupShuffleXor(v0, 1u);
             if (r < q_len && (lane & 1u) == 0u && col < pc.max_pool) {
