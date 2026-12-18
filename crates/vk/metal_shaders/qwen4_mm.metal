@@ -64,11 +64,16 @@ constexpr constant uint STRIDE2  = STRIDE_H >> 1u;
 // WG=512  -> 16 simdgroups (4x4 -> 32x32 on 128x128)
 // WG=256  ->  8 simdgroups (2x4 on 64x128, 4x2 on 128x64 -> 32x32)
 // WG=128  ->  4 simdgroups (2x2 -> 32x32 on 64x64, 4x1 -> 16x16 on 64x16, 2x2 -> 16x8 on 32x16, 4x1 -> 8x8 on 32x8)
-constexpr constant uint N_SG  = WG_SIZE >> 5u;
-constexpr constant uint SG_M  = (N_SG >= 16u || BM == 128u || (BM == 64u && BN == 16u && N_SG == 4u) || (BN == 8u && N_SG == 4u)) ? 4u : 2u;
+// Macros so the NAX `#if` below can test the sub-tile shape; the constants come from them.
+#define QMM_N_SG  (SPEC_5 >> 5u)
+#define QMM_SG_M  ((QMM_N_SG >= 16u || SPEC_3 == 128u || (SPEC_3 == 64u && SPEC_4 == 16u && QMM_N_SG == 4u) || (SPEC_4 == 8u && QMM_N_SG == 4u)) ? 4u : 2u)
+#define QMM_SUB_M (SPEC_3 / QMM_SG_M)
+#define QMM_SUB_N (SPEC_4 / (QMM_N_SG / QMM_SG_M))
+constexpr constant uint N_SG  = QMM_N_SG;
+constexpr constant uint SG_M  = QMM_SG_M;
 constexpr constant uint SG_N  = N_SG / SG_M;
-constexpr constant uint SUB_M = BM / SG_M;
-constexpr constant uint SUB_N = BN / SG_N;
+constexpr constant uint SUB_M = QMM_SUB_M;
+constexpr constant uint SUB_N = QMM_SUB_N;
 constexpr constant uint RM8   = SUB_M >> 3u;
 constexpr constant uint CN8   = SUB_N >> 3u;
 
@@ -1018,7 +1023,9 @@ kernel void main0(
     }
     return;
 #else
-#if USE_M5_NAX && (SPEC_2 == 0u || SPEC_2 == 1u) && SPEC_6 == 0u
+// matmul2d needs M or N to be a multiple of 16 (MPPTensorOpsMatMul2dImpl.h static_assert); smaller
+// sub-tiles (8x8 for 32x8 at WG=128) take the simdgroup path below.
+#if USE_M5_NAX && (SPEC_2 == 0u || SPEC_2 == 1u) && SPEC_6 == 0u && (QMM_SUB_M % 16u == 0u || QMM_SUB_N % 16u == 0u)
     // Metal 4 M5 GPU Neural Accelerator (NAX) `matmul2d` cooperative_tensor path (F32 & F16 outputs)!
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         int(SUB_M), int(SUB_N), int(BK), false, true, false,
