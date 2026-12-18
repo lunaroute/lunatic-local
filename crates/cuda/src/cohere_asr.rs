@@ -281,6 +281,7 @@ pub struct CohereAsrCuda {
     i_dec_gu: usize,
     i_dec_mlp: usize,
     i_dec_logits: usize,
+    i_cross_attn_w: usize,
 
     enc_graphs: HashMap<(usize, usize), GraphExec>,
     dec_prompt_graph: Option<GraphExec>,
@@ -608,6 +609,11 @@ impl CohereAsrCuda {
         let i_dec_gu = alloc_buf(&mut keep, &ctx, 2 * cfg.dec_inter * 4)?;
         let i_dec_mlp = alloc_buf(&mut keep, &ctx, cfg.dec_inter * 4)?;
         let i_dec_logits = alloc_buf(&mut keep, &ctx, cfg.vocab_size * 4)?;
+        let i_cross_attn_w = alloc_buf(
+            &mut keep,
+            &ctx,
+            MAX_DEC_TOKENS * cfg.dec_heads * MAX_ENC_FRAMES * 4,
+        )?;
 
         let gpu_mem_bytes: u64 = keep.iter().map(|b| b.len() as u64).sum();
         let mut engine = Self {
@@ -618,7 +624,7 @@ impl CohereAsrCuda {
             i_enc_gu, i_enc_act, i_enc_tmp, i_enc_qkv, i_enc_q, i_enc_k, i_enc_v, i_enc_attn_o,
             i_enc_bridge_out, i_cross_kv_tmp,
             i_state, i_prompt_buf, i_out_toks, i_dec_h, i_dec_x, i_dec_q8, q8_ds_off,
-            i_dec_qkv, i_dec_attn, i_dec_sub, i_dec_gu, i_dec_mlp, i_dec_logits,
+            i_dec_qkv, i_dec_attn, i_dec_sub, i_dec_gu, i_dec_mlp, i_dec_logits, i_cross_attn_w,
             enc_graphs: HashMap::new(),
             dec_prompt_graph: None,
             dec_batch_graph: None,
@@ -782,8 +788,10 @@ impl CohereAsrCuda {
                 b3: self.keep[dl.cross_v_cache].ptr(),
                 b4: self.keep[self.i_state].ptr(),
                 b5: if want_q8 != 0 { self.keep[self.i_dec_q8].ptr() } else { self.keep[self.i_dec_attn].ptr() },
+                b6: self.keep[self.i_cross_attn_w].ptr(),
                 a0: MAX_ENC_FRAMES as u32,
                 a1: ds_off_u32,
+                a2: if l == 0 { 1 } else { 2 },
                 f0: self.cfg.dec_rms_eps,
                 ..Default::default()
             };
@@ -1219,13 +1227,53 @@ impl CohereAsrCuda {
             }
         }
         let dec_ms = t_dec_start.elapsed().as_secs_f64() * 1e3;
-        let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
         let text = self.tok.decode(&out_ids);
+
+        // Extract frame-accurate word timestamps via cross-attention DTW.
+        let words = if !out_ids.is_empty() && t_enc > 0 {
+            let n_heads = self.cfg.dec_heads;
+            let row_floats = n_heads * MAX_ENC_FRAMES;
+            let start_row = PROMPT_LEN_FIXED - 1;
+            let total_floats = out_ids.len() * row_floats;
+            let mut attn_w = vec![0.0f32; total_floats];
+            let byte_off = start_row * row_floats * 4;
+            if self.keep[self.i_cross_attn_w]
+                .read(byte_off, bytemuck::cast_slice_mut(&mut attn_w))
+                .is_ok()
+            {
+                model::cohere_asr::align_word_timestamps_dtw(
+                    &self.tok,
+                    &out_ids,
+                    &attn_w,
+                    n_heads,
+                    t_enc,
+                    MAX_ENC_FRAMES,
+                    0.0,
+                    audio_s,
+                )
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let timestamps_exact = !words.is_empty();
+        let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
 
         Ok((
             text,
             out_ids.clone(),
-            CohereTiming { audio_s, mel_ms, enc_ms, dec_ms, total_ms, enc_frames: t_enc, n_tokens: out_ids.len(), ..Default::default() },
+            CohereTiming {
+                audio_s,
+                mel_ms,
+                enc_ms,
+                dec_ms,
+                total_ms,
+                enc_frames: t_enc,
+                n_tokens: out_ids.len(),
+                words,
+                timestamps_exact,
+            },
         ))
     }
 
@@ -1243,11 +1291,26 @@ impl CohereAsrCuda {
             return Ok((txt, tm));
         }
         let mut texts = Vec::with_capacity(chunks.len());
-        let mut total = CohereTiming { audio_s: pcm.len() as f64 / SAMPLE_RATE as f64, ..Default::default() };
+        let mut total = CohereTiming {
+            audio_s: pcm.len() as f64 / SAMPLE_RATE as f64,
+            timestamps_exact: true,
+            ..Default::default()
+        };
+        let mut offset_samples = 0usize;
         for ch in chunks {
+            let offset_s = offset_samples as f64 / SAMPLE_RATE as f64;
             let (txt, _, tm) = self.transcribe_chunk(ch, lang, mode, pnc, max_tokens)?;
-            if !txt.is_empty() {
+            let has_text = !txt.is_empty();
+            if has_text {
                 texts.push(txt);
+            }
+            for mut w in tm.words {
+                w.start = ((w.start + offset_s) * 100.0).round() / 100.0;
+                w.end = ((w.end + offset_s) * 100.0).round() / 100.0;
+                total.words.push(w);
+            }
+            if !tm.timestamps_exact && has_text {
+                total.timestamps_exact = false;
             }
             total.mel_ms += tm.mel_ms;
             total.enc_ms += tm.enc_ms;
@@ -1255,6 +1318,7 @@ impl CohereAsrCuda {
             total.total_ms += tm.total_ms;
             total.enc_frames += tm.enc_frames;
             total.n_tokens += tm.n_tokens;
+            offset_samples += ch.len();
         }
         Ok((texts.join(" "), total))
     }

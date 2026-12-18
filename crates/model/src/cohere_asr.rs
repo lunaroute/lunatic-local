@@ -107,6 +107,182 @@ pub fn estimate_word_timestamps(text: &str, offset_s: f64, duration_s: f64) -> V
     out
 }
 
+/// Align generated Cohere ASR tokens to encoder frames via monotonic DTW over
+/// layer/head-averaged cross-attention weights, then group SentencePiece tokens
+/// into word-level timestamps (`[offset_s, offset_s + duration_s]`).
+///
+/// `attn_weights` has layout `[out_ids.len(), n_heads, stride]` where only the
+/// first `t_enc` frames per head are valid.
+pub fn align_word_timestamps_dtw(
+    tok: &CohereAsrTokenizer,
+    out_ids: &[u32],
+    attn_weights: &[f32],
+    n_heads: usize,
+    t_enc: usize,
+    stride: usize,
+    offset_s: f64,
+    duration_s: f64,
+) -> Vec<WordTimestamp> {
+    if out_ids.is_empty() || n_heads == 0 || t_enc == 0 || stride < t_enc || duration_s <= 0.0 {
+        return Vec::new();
+    }
+    let word_spans = tok.decode_word_token_spans(out_ids);
+    if word_spans.is_empty() {
+        return Vec::new();
+    }
+
+    // Collect only non-special token indices that participate in words.
+    let mut tok_indices: Vec<usize> = Vec::with_capacity(out_ids.len());
+    for &(ref _w, s, e) in &word_spans {
+        for idx in s..=e {
+            if tok_indices.last().copied() != Some(idx) {
+                tok_indices.push(idx);
+            }
+        }
+    }
+    let n_tok = tok_indices.len();
+    if n_tok == 0 {
+        return Vec::new();
+    }
+
+    // 1. Average across heads and z-score normalize each token row across 0..t_enc.
+    let mut mat = vec![0.0f32; n_tok * t_enc];
+    let inv_h = 1.0f32 / n_heads as f32;
+    for (row_i, &orig_i) in tok_indices.iter().enumerate() {
+        let base_tok = orig_i * n_heads * stride;
+        if base_tok + n_heads * stride > attn_weights.len() {
+            return estimate_word_timestamps(&tok.decode(out_ids), offset_s, duration_s);
+        }
+        let row = &mut mat[row_i * t_enc..(row_i + 1) * t_enc];
+        let mut sum = 0.0f64;
+        for p in 0..t_enc {
+            let mut acc = 0.0f32;
+            for h in 0..n_heads {
+                acc += attn_weights[base_tok + h * stride + p];
+            }
+            let v = acc * inv_h;
+            row[p] = v;
+            sum += v as f64;
+        }
+        let mean = (sum / t_enc as f64) as f32;
+        let mut var = 0.0f64;
+        for &v in row.iter() {
+            let d = (v - mean) as f64;
+            var += d * d;
+        }
+        let std = (var / t_enc as f64).sqrt().max(1e-6) as f32;
+        for v in row.iter_mut() {
+            *v = (*v - mean) / std;
+        }
+    }
+
+    // 2. Smooth each token row with a 3-frame median filter (240ms at 12.5 Hz) to
+    //    suppress isolated attention spikes without smearing word boundaries.
+    if t_enc >= 3 {
+        let mut tmp = vec![0.0f32; t_enc];
+        for row_i in 0..n_tok {
+            let row = &mut mat[row_i * t_enc..(row_i + 1) * t_enc];
+            tmp[0] = row[0];
+            tmp[t_enc - 1] = row[t_enc - 1];
+            for p in 1..(t_enc - 1) {
+                let (a, b, c) = (row[p - 1], row[p], row[p + 1]);
+                tmp[p] = a.max(b).min(b.max(c)).min(a.max(c));
+            }
+            row.copy_from_slice(&tmp);
+        }
+    }
+
+    // 3. Monotonic DTW on cost = -mat from (0, 0) to (n_tok, t_enc).
+    let cols = t_enc + 1;
+    let mut dp = vec![f32::INFINITY; (n_tok + 1) * cols];
+    let mut trace = vec![0u8; (n_tok + 1) * cols]; // 0 = diag, 1 = up (adv tok), 2 = left (adv frame)
+    dp[0] = 0.0;
+    for i in 1..=n_tok {
+        for j in 1..=t_enc {
+            let cost = -mat[(i - 1) * t_enc + (j - 1)];
+            let c_diag = dp[(i - 1) * cols + (j - 1)];
+            let c_up = dp[(i - 1) * cols + j];
+            let c_left = dp[i * cols + (j - 1)];
+            let (best, dir) = if c_diag <= c_up && c_diag <= c_left {
+                (c_diag, 0u8)
+            } else if c_up <= c_left {
+                (c_up, 1u8)
+            } else {
+                (c_left, 2u8)
+            };
+            dp[i * cols + j] = cost + best;
+            trace[i * cols + j] = dir;
+        }
+    }
+
+    // Backtrack to find [start_frame, end_frame] (inclusive) for each row_i in 0..n_tok.
+    let mut tok_start = vec![usize::MAX; n_tok];
+    let mut tok_end = vec![0usize; n_tok];
+    let mut i = n_tok;
+    let mut j = t_enc;
+    while i > 0 && j > 0 {
+        let r = i - 1;
+        let f = j - 1;
+        if f < tok_start[r] {
+            tok_start[r] = f;
+        }
+        if f > tok_end[r] {
+            tok_end[r] = f;
+        }
+        match trace[i * cols + j] {
+            0 => {
+                i -= 1;
+                j -= 1;
+            }
+            1 => {
+                i -= 1;
+            }
+            _ => {
+                j -= 1;
+            }
+        }
+    }
+
+    // Build lookup from original token index -> row_i in tok_indices.
+    let mut orig_to_row = vec![usize::MAX; out_ids.len()];
+    for (row_i, &orig_i) in tok_indices.iter().enumerate() {
+        orig_to_row[orig_i] = row_i;
+    }
+
+    let frame_s = duration_s / t_enc as f64;
+    let mut out = Vec::with_capacity(word_spans.len());
+    let mut prev_end = offset_s;
+    for (word, s_idx, e_idx) in word_spans {
+        let mut f_min = usize::MAX;
+        let mut f_max = 0usize;
+        for orig_i in s_idx..=e_idx {
+            let r = orig_to_row[orig_i];
+            if r != usize::MAX && tok_start[r] != usize::MAX {
+                f_min = f_min.min(tok_start[r]);
+                f_max = f_max.max(tok_end[r]);
+            }
+        }
+        let (start, end) = if f_min == usize::MAX {
+            (prev_end, (prev_end + frame_s).min(offset_s + duration_s))
+        } else {
+            let st = (offset_s + f_min as f64 * frame_s)
+                .max(prev_end)
+                .min(offset_s + duration_s);
+            let en = (offset_s + (f_max + 1) as f64 * frame_s)
+                .max(st)
+                .min(offset_s + duration_s);
+            (st, en)
+        };
+        prev_end = end;
+        out.push(WordTimestamp {
+            word,
+            start: (start * 100.0).round() / 100.0,
+            end: (end * 100.0).round() / 100.0,
+        });
+    }
+    out
+}
+
 impl CohereTiming {
     pub fn rtfx(&self) -> f64 {
         if self.total_ms > 0.0 {
@@ -565,6 +741,62 @@ impl CohereAsrTokenizer {
         let s = String::from_utf8_lossy(&bytes);
         s.strip_prefix(' ').unwrap_or(&s).to_string()
     }
+
+    /// Group generated token IDs into `(word, first_tok_idx, last_tok_idx)` spans
+    /// using SentencePiece `▁` word boundaries (matching `decode()`).
+    pub fn decode_word_token_spans(&self, ids: &[u32]) -> Vec<(String, usize, usize)> {
+        let mut out: Vec<(String, usize, usize)> = Vec::new();
+        let mut cur_bytes: Vec<u8> = Vec::new();
+        let mut cur_start: Option<usize> = None;
+        let mut cur_end: usize = 0;
+
+        let flush = |out: &mut Vec<(String, usize, usize)>,
+                     cur_bytes: &mut Vec<u8>,
+                     cur_start: &mut Option<usize>,
+                     cur_end: usize| {
+            if let Some(st) = cur_start.take() {
+                let s = String::from_utf8_lossy(cur_bytes);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push((trimmed.to_string(), st, cur_end));
+                }
+            }
+            cur_bytes.clear();
+        };
+
+        for (i, &id) in ids.iter().enumerate() {
+            if self.special_ids.contains(&id) {
+                continue;
+            }
+            let Some(piece) = self.id_to_piece.get(id as usize) else {
+                continue;
+            };
+            if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
+                if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
+                    if cur_start.is_none() {
+                        cur_start = Some(i);
+                    }
+                    cur_end = i;
+                    cur_bytes.push(b);
+                    continue;
+                }
+            }
+            for ch in piece.chars() {
+                if ch == '▁' || ch.is_whitespace() {
+                    flush(&mut out, &mut cur_bytes, &mut cur_start, cur_end);
+                } else {
+                    if cur_start.is_none() {
+                        cur_start = Some(i);
+                    }
+                    cur_end = i;
+                    let mut buf = [0u8; 4];
+                    cur_bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+        flush(&mut out, &mut cur_bytes, &mut cur_start, cur_end);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -600,5 +832,48 @@ mod tests {
             special_ids: [0u32].into_iter().collect(),
         };
         assert_eq!(tok.decode(&[1, 2, 3, 4, 0]), "Hello é");
+    }
+
+    #[test]
+    fn dtw_word_timestamps_track_cross_attention_peaks_with_trailing_silence() {
+        let tok = CohereAsrTokenizer {
+            id_to_piece: vec![
+                "<|endoftext|>".into(),
+                "▁hello".into(),
+                "▁wor".into(),
+                "ld".into(),
+            ],
+            piece_to_id: HashMap::new(),
+            special_ids: [0u32].into_iter().collect(),
+        };
+        // 50 encoder frames = 4.0s (0.08s/frame); speech happens in frames 5..20,
+        // followed by 2.4s of trailing silence (frames 20..50).
+        let ids = [1u32, 2, 3];
+        let n_heads = 2;
+        let t_enc = 50;
+        let stride = 64;
+        let mut w = vec![0.01f32; ids.len() * n_heads * stride];
+        // Token 0 ("▁hello") peaks around frames 6..10
+        for h in 0..n_heads {
+            for p in 6..=10 {
+                w[(0 * n_heads + h) * stride + p] = 0.25;
+            }
+            // Token 1 ("▁wor") peaks around frames 12..15
+            for p in 12..=15 {
+                w[(1 * n_heads + h) * stride + p] = 0.25;
+            }
+            // Token 2 ("ld") peaks around frames 16..19
+            for p in 16..=19 {
+                w[(2 * n_heads + h) * stride + p] = 0.25;
+            }
+        }
+        let words = align_word_timestamps_dtw(&tok, &ids, &w, n_heads, t_enc, stride, 0.0, 4.0);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].word, "hello");
+        assert_eq!(words[1].word, "world");
+        // "hello" must finish well before the 2.4s trailing silence (unlike linear estimation which puts it at ~2.0s)
+        assert!(words[0].end < 1.2, "hello end should be < 1.2s, got {}", words[0].end);
+        assert!(words[1].start >= words[0].end);
+        assert!(words[1].start < 1.5, "world start should be < 1.5s, got {}", words[1].start);
     }
 }

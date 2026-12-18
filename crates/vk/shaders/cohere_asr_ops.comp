@@ -211,6 +211,7 @@ void decoderAttention(bool causal) {
             v[i] = causal ? float(h4[j]) : float(h3[j]);
         }
         float s = subgroupAdd(dot(q,k));
+        if (!causal && pc.a2 != 0 && lane == 0 && p < 512) glu[p] = s;
         float peak = max(m,s), a = exp(m-peak), w = exp(s-peak);
         acc = acc*a + w*v;
         z = z*a+w;
@@ -221,6 +222,18 @@ void decoderAttention(bool causal) {
     } else {
         vec4 outv = mergeAttention(acc, m, z);
         if (sg == 0) for (uint i = 0; i < 4; ++i) b5[col+32*i] = outv[i];
+        if (pc.a2 != 0) {
+            float peak = max(max(partials[0].x, partials[1].x), max(partials[2].x, partials[3].x));
+            float norm = 0.0;
+            for (uint i = 0; i < 4; ++i) norm += exp(partials[i].x - peak) * partials[i].y;
+            float inv_l = norm > 0.0 ? (1.0 / norm) : 0.0;
+            uint pos = u4[1];
+            uint dst_base = (pos * 8 + head) * pc.a0;
+            for (uint p = tid; p < n && p < 512; p += 128) {
+                float w = exp(glu[p] - peak) * inv_l;
+                b6[dst_base + p] = (pc.a2 == 1) ? w : (b6[dst_base + p] + w);
+            }
+        }
     }
 }
 

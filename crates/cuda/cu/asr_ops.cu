@@ -1010,6 +1010,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void asr_cohere_dec_cross_attn(c
     __shared__ float sh_m[16];
     __shared__ float sh_l[16];
     __shared__ float4 sh_o[16][32];
+    __shared__ float sh_dots[512];
     uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     uint32_t h = blockIdx.x;
     uint32_t T_enc = ((const uint32_t*)a.b4)[2];
@@ -1030,6 +1031,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void asr_cohere_dec_cross_attn(c
         uint2 ku = __ldg(kc4 + off4);
         float2 k0 = asr_unpack_half2(ku.x), k1 = asr_unpack_half2(ku.y);
         float dot = lf_warp_sum(qv.x * k0.x + qv.y * k0.y + qv.z * k1.x + qv.w * k1.y);
+        if (a.b6 != 0 && lane == 0u && p < 512u) sh_dots[p] = dot;
         float m_new = fmaxf(m_cur, dot);
         float al = (m_cur > -1e30f) ? __expf(m_cur - m_new) : 0.f;
         float w = __expf(dot - m_new);
@@ -1090,6 +1092,22 @@ extern "C" __global__ __launch_bounds__(512, 2) void asr_cohere_dec_cross_attn(c
             }
         } else {
             ((float4*)a.b5)[qb4 + lane] = make_float4(y0, y1, y2, y3);
+        }
+        if (a.b6 != 0 && lane == 0u) {
+            sh_m[0] = gm;
+            sh_l[0] = inv_l;
+        }
+    }
+    if (a.b6 != 0) {
+        __syncthreads();
+        uint32_t pos = ((const uint32_t*)a.b4)[1];
+        uint32_t stride = a.a0;
+        float gm_all = sh_m[0];
+        float inv_l_all = sh_l[0];
+        float* dst = ((float*)a.b6) + (int64_t)(pos * 8u + h) * stride;
+        for (uint32_t p = tid; p < T_enc && p < 512u; p += 512u) {
+            float w = __expf(sh_dots[p] - gm_all) * inv_l_all;
+            dst[p] = (a.a2 == 1u) ? w : (dst[p] + w);
         }
     }
 }

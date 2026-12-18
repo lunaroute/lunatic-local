@@ -84,6 +84,9 @@ fn main() -> Result<()> {
     } else if ple_cpu {
         std::env::set_var("LUNATIC_PLE_MODE", "cpu");
     }
+    if args.iter().any(|a| a == "--leading-space-words") {
+        std::env::set_var("LUNATIC_ASR_LEADING_SPACE_WORDS", "1");
+    }
     let positional = lunatic_local::parse_positional(&args, lunatic_local::BOOL_FLAGS);
 
     match positional.first().copied() {

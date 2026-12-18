@@ -28,6 +28,7 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--all-quants",
     "--all",
     "--json",
+    "--leading-space-words",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

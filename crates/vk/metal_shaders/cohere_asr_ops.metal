@@ -700,6 +700,7 @@ kernel void main0(
         threadgroup float sh_m[4];
         threadgroup float sh_l[4];
         threadgroup float sh_o[4 * 128];
+        threadgroup float sh_dots[512];
         uint h = tgid.x;
         uint T_enc = reinterpret_cast<device const uint*>(b4)[2];
         uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
@@ -720,6 +721,9 @@ kernel void main0(
             float dot = q0 * float(kc[off + d0]) + q1 * float(kc[off + d1])
                       + q2 * float(kc[off + d2]) + q3 * float(kc[off + d3]);
             dot = simd_sum(dot);
+            if (pc.a2 != 0u && lane == 0u && p < 512u) {
+                sh_dots[p] = dot;
+            }
             float m_new = max(m_cur, dot);
             float a = exp(m_cur - m_new);
             float w = exp(dot - m_new);
@@ -748,6 +752,22 @@ kernel void main0(
             b5[qb + d1] = (sh_o[0*128u + d1]*w0 + sh_o[1*128u + d1]*w1 + sh_o[2*128u + d1]*w2 + sh_o[3*128u + d1]*w3) * inv_l;
             b5[qb + d2] = (sh_o[0*128u + d2]*w0 + sh_o[1*128u + d2]*w1 + sh_o[2*128u + d2]*w2 + sh_o[3*128u + d2]*w3) * inv_l;
             b5[qb + d3] = (sh_o[0*128u + d3]*w0 + sh_o[1*128u + d3]*w1 + sh_o[2*128u + d3]*w2 + sh_o[3*128u + d3]*w3) * inv_l;
+            if (pc.a2 != 0u && lane == 0u) {
+                sh_m[0] = gm;
+                sh_l[0] = inv_l;
+            }
+        }
+        if (pc.a2 != 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint pos = reinterpret_cast<device const uint*>(b4)[1];
+            uint stride = pc.a0;
+            uint base = (pos * 8u + h) * stride;
+            float gm_all = sh_m[0];
+            float inv_l_all = sh_l[0];
+            for (uint p = tid; p < T_enc && p < 512u; p += 128u) {
+                float w = exp(sh_dots[p] - gm_all) * inv_l_all;
+                b6[base + p] = (pc.a2 == 1u) ? w : (b6[base + p] + w);
+            }
         }
         return;
     }

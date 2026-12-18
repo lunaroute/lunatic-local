@@ -47,6 +47,18 @@ pub fn format_transcription_response(
     lang: Option<&str>,
     response_format: &str,
 ) -> (String, &'static str) {
+    format_transcription_response_with_opts(text, tm, lang, response_format, false)
+}
+
+/// Build the OpenAI-compatible response payload with optional leading-space word formatting
+/// (`leading_space_words = true` emits `" word"` entries for `whisper_streaming` / WLK compatibility).
+pub fn format_transcription_response_with_opts(
+    text: &str,
+    tm: &CohereTiming,
+    lang: Option<&str>,
+    response_format: &str,
+    leading_space_words: bool,
+) -> (String, &'static str) {
     match response_format {
         "text" => (format!("{text}\n"), "text/plain; charset=utf-8"),
         "verbose_json" => {
@@ -57,7 +69,14 @@ pub fn format_transcription_response(
             };
             let words_json: Vec<Value> = words_vec
                 .iter()
-                .map(|w| json!({ "word": w.word, "start": w.start, "end": w.end }))
+                .map(|w| {
+                    let word = if leading_space_words && !w.word.starts_with(' ') {
+                        format!(" {}", w.word)
+                    } else {
+                        w.word.clone()
+                    };
+                    json!({ "word": word, "start": w.start, "end": w.end })
+                })
                 .collect();
             let dur = (tm.audio_s * 1000.0).round() / 1000.0;
             let body = json!({
@@ -267,6 +286,13 @@ fn handle_conn(
                 .get("max_tokens")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(default_max_tokens);
+            let mut leading_space_words = matches!(
+                std::env::var("LUNATIC_ASR_LEADING_SPACE_WORDS").ok().as_deref(),
+                Some("1" | "true" | "TRUE" | "yes")
+            );
+            if let Some(v) = qparams.get("leading_space_words") {
+                leading_space_words = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+            }
 
             let pcm_res = if let Some(boundary) = extract_boundary(ct) {
                 let fields = parse_multipart(&body, &boundary);
@@ -296,6 +322,11 @@ fn handle_conn(
                         if let Ok(n) = s.trim().parse::<usize>() {
                             max_tokens = n;
                         }
+                    }
+                }
+                if let Some(v) = fields.get("leading_space_words") {
+                    if let Ok(s) = std::str::from_utf8(v) {
+                        leading_space_words = matches!(s.trim(), "1" | "true" | "TRUE" | "yes");
                     }
                 }
                 if let Some(audio_bytes) = fields.get("file") {
@@ -335,8 +366,13 @@ fn handle_conn(
             };
             match res {
                 Ok((text, tm)) => {
-                    let (resp_body, resp_ct) =
-                        format_transcription_response(&text, &tm, lang.as_deref(), &response_format);
+                    let (resp_body, resp_ct) = format_transcription_response_with_opts(
+                        &text,
+                        &tm,
+                        lang.as_deref(),
+                        &response_format,
+                        leading_space_words,
+                    );
                     write_http(&mut stream, 200, "OK", resp_ct, resp_body.as_bytes())?;
                 }
                 Err(e) => {
@@ -579,5 +615,11 @@ mod tests {
         assert_eq!(v["words"].as_array().unwrap().len(), 2);
         assert_eq!(v["words"][0]["word"], "hello");
         assert_eq!(v["words"][1]["word"], "world");
+
+        let (s_ls, _) =
+            format_transcription_response_with_opts("hello world", &tm, Some("en"), "verbose_json", true);
+        let v_ls: Value = serde_json::from_str(&s_ls).unwrap();
+        assert_eq!(v_ls["words"][0]["word"], " hello");
+        assert_eq!(v_ls["words"][1]["word"], " world");
     }
 }

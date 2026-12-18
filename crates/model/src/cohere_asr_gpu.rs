@@ -193,9 +193,10 @@ pub struct CohereAsrGpu {
     i_cross_kv_tmp: usize,
 
     // Decoder scratch & state buffers
-    i_state: usize,      // [4] u32: [tok_id, pos, t_enc, pad]
-    i_prompt_buf: usize, // [16] u32
-    i_out_toks: usize,   // [DEC_BATCH_K] u32
+    i_state: usize,        // [4] u32: [tok_id, pos, t_enc, pad]
+    i_prompt_buf: usize,   // [16] u32
+    i_out_toks: usize,     // [DEC_BATCH_K] u32
+    i_cross_attn_w: usize, // [MAX_DEC_TOKENS, dec_heads, MAX_ENC_FRAMES] F32 (layer-summed cross-attn weights for DTW)
 
     // Reusable GPU pipelines & recorded graphs
     _dec_pipes: Vec<Pipe>,
@@ -656,6 +657,11 @@ impl CohereAsrGpu {
         let i_dec_gu = alloc_bytes(&mut keep, gpu, (2 * cfg.dec_inter * 4) as u64)?;
         let i_dec_mlp = alloc_bytes(&mut keep, gpu, (cfg.dec_inter * 4) as u64)?;
         let i_dec_logits = alloc_bytes(&mut keep, gpu, (cfg.vocab_size * 4) as u64)?;
+        let i_cross_attn_w = alloc_bytes(
+            &mut keep,
+            gpu,
+            (MAX_DEC_TOKENS * cfg.dec_heads * MAX_ENC_FRAMES * 4) as u64,
+        )?;
 
         // 5. Build static decoder pipelines & recorded graphs:
         //    - `dec_prompt_cmd`: runs all 5 prompt tokens (0..5) in ONE GPU submission
@@ -764,9 +770,10 @@ impl CohereAsrGpu {
             let p_ca = push_pipe(&mut pipes, pipe_cohere_op(
                 gpu, COHERE_OP_DEC_CROSS_ATTN, 128,
                 &keep[i_dec_qkv], &keep[dl.cross_q_norm],
-                &keep[dl.cross_k_cache], &keep[dl.cross_v_cache], &keep[i_state], &keep[i_dec_attn], d,
+                &keep[dl.cross_k_cache], &keep[dl.cross_v_cache], &keep[i_state], &keep[i_dec_attn], &keep[i_cross_attn_w],
             )?);
-            layer_body.push((p_ca, cohere_push(MAX_ENC_FRAMES as u32, 0, 0, 0, 0, 0, cfg.dec_rms_eps, 0.0), cfg.dec_heads as u32, 1, 1, true));
+            let ca_rec_mode = if l == 0 { 1u32 } else { 2u32 };
+            layer_body.push((p_ca, cohere_push(MAX_ENC_FRAMES as u32, 0, ca_rec_mode, 0, 0, 0, cfg.dec_rms_eps, 0.0), cfg.dec_heads as u32, 1, 1, true));
 
             if dec_mode == WeightFmt::Q8_0 {
                 layer_body.push((p_quant_attn, cohere_push(q_dim as u32, 0, 0, 0, 0, 0, 0.0, 0.0), (q_dim as u32).div_ceil(256), 1, 1, true));
@@ -835,7 +842,7 @@ impl CohereAsrGpu {
             dec_layers,
             i_mel_in, i_sub0, i_sub1, i_sub_dw, i_sub_pw, i_sub_flat, i_enc_h, i_enc_norm, i_enc_gu, i_enc_act,
             i_enc_tmp, i_enc_qkv, i_enc_q, i_enc_k, i_enc_v, i_enc_attn_o, i_enc_bridge_out, i_cross_kv_tmp,
-            i_state, i_prompt_buf, i_out_toks,
+            i_state, i_prompt_buf, i_out_toks, i_cross_attn_w,
             _dec_pipes: pipes, enc_cmds: HashMap::new(), dec_batch_cmd, dec_prompt_cmd,
         })
     }
@@ -1162,8 +1169,38 @@ impl CohereAsrGpu {
             }
         }
         let dec_ms = t_dec_start.elapsed().as_secs_f64() * 1e3;
-        let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
         let text = self.tok.decode(&out_ids);
+
+        // Extract frame-accurate word timestamps via cross-attention DTW.
+        let words = if !out_ids.is_empty() && t_enc > 0 {
+            let n_heads = self.cfg.dec_heads;
+            let row_floats = n_heads * MAX_ENC_FRAMES;
+            let start_row = PROMPT_LEN_FIXED - 1;
+            let total_floats = out_ids.len() * row_floats;
+            let mut attn_w = vec![0.0f32; total_floats];
+            let byte_off = (start_row * row_floats * 4) as u64;
+            if gpu
+                .read_buf_at(&self.keep[self.i_cross_attn_w], byte_off, bytemuck::cast_slice_mut(&mut attn_w))
+                .is_ok()
+            {
+                crate::cohere_asr::align_word_timestamps_dtw(
+                    &self.tok,
+                    &out_ids,
+                    &attn_w,
+                    n_heads,
+                    t_enc,
+                    MAX_ENC_FRAMES,
+                    0.0,
+                    audio_s,
+                )
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let timestamps_exact = !words.is_empty();
+        let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
 
         Ok((
             text,
@@ -1176,7 +1213,8 @@ impl CohereAsrGpu {
                 total_ms,
                 enc_frames: t_enc,
                 n_tokens: out_ids.len(),
-                ..Default::default()
+                words,
+                timestamps_exact,
             },
         ))
     }
@@ -1197,11 +1235,26 @@ impl CohereAsrGpu {
             return Ok((txt, timing));
         }
         let mut texts = Vec::with_capacity(chunks.len());
-        let mut total = CohereTiming { audio_s: pcm.len() as f64 / SAMPLE_RATE as f64, ..Default::default() };
+        let mut total = CohereTiming {
+            audio_s: pcm.len() as f64 / SAMPLE_RATE as f64,
+            timestamps_exact: true,
+            ..Default::default()
+        };
+        let mut offset_samples = 0usize;
         for ch in chunks {
+            let offset_s = offset_samples as f64 / SAMPLE_RATE as f64;
             let (txt, _, tm) = self.transcribe_chunk(gpu, ch, lang, mode, pnc, max_tokens)?;
-            if !txt.is_empty() {
+            let has_text = !txt.is_empty();
+            if has_text {
                 texts.push(txt);
+            }
+            for mut w in tm.words {
+                w.start = ((w.start + offset_s) * 100.0).round() / 100.0;
+                w.end = ((w.end + offset_s) * 100.0).round() / 100.0;
+                total.words.push(w);
+            }
+            if !tm.timestamps_exact && has_text {
+                total.timestamps_exact = false;
             }
             total.mel_ms += tm.mel_ms;
             total.enc_ms += tm.enc_ms;
@@ -1209,6 +1262,7 @@ impl CohereAsrGpu {
             total.total_ms += tm.total_ms;
             total.enc_frames += tm.enc_frames;
             total.n_tokens += tm.n_tokens;
+            offset_samples += ch.len();
         }
         Ok((texts.join(" "), total))
     }
@@ -1273,6 +1327,89 @@ impl CohereAsrGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_attn_records_softmax_weights_across_layers() -> Result<()> {
+        let gpu = match Gpu::new() {
+            Ok(g) => g,
+            Err(e) if std::env::var_os("LUNATIC_REQUIRE_GPU").is_some() => return Err(e),
+            Err(_) => return Ok(()),
+        };
+        #[cfg(not(target_os = "macos"))]
+        if let Err(e) = check_asr_device(&gpu) {
+            if std::env::var_os("LUNATIC_REQUIRE_GPU").is_some() { return Err(e); }
+            return Ok(());
+        }
+        let t_enc = 16usize;
+        let stride = 32usize;
+        let n_heads = 8usize;
+        let target_frame = 11usize;
+        let pos = 5usize;
+
+        let q = vec![1.0f32; n_heads * 128];
+        let q_norm = vec![1.0f32; 128];
+        let mut cross_k = vec![f16::from_f32(0.0).to_bits(); n_heads * t_enc * 128];
+        let cross_v = vec![f16::from_f32(1.0).to_bits(); n_heads * t_enc * 128];
+        for h in 0..n_heads {
+            for d in 0..128 {
+                cross_k[(h * t_enc + target_frame) * 128 + d] = f16::from_f32(4.0).to_bits();
+            }
+        }
+        let state: [u32; 4] = [0, pos as u32, t_enc as u32, 0];
+
+        let mut keep = Vec::new();
+        let b_q = upload_f32(&mut keep, &gpu, &q)?;
+        let b_qn = upload_f32(&mut keep, &gpu, &q_norm)?;
+        let b_ck = alloc_bytes(&mut keep, &gpu, (cross_k.len() * 2) as u64)?;
+        gpu.write_buf(&keep[b_ck], bytemuck::cast_slice(&cross_k))?;
+        let b_cv = alloc_bytes(&mut keep, &gpu, (cross_v.len() * 2) as u64)?;
+        gpu.write_buf(&keep[b_cv], bytemuck::cast_slice(&cross_v))?;
+        let b_st = alloc_bytes(&mut keep, &gpu, 16)?;
+        gpu.write_buf(&keep[b_st], bytemuck::cast_slice(&state))?;
+        let b_out = alloc_bytes(&mut keep, &gpu, (n_heads * 128 * 4) as u64)?;
+        let b_w = alloc_bytes(&mut keep, &gpu, ((pos + 1) * n_heads * stride * 4) as u64)?;
+
+        let pipe = pipe_cohere_op(
+            &gpu,
+            COHERE_OP_DEC_CROSS_ATTN,
+            128,
+            &keep[b_q],
+            &keep[b_qn],
+            &keep[b_ck],
+            &keep[b_cv],
+            &keep[b_st],
+            &keep[b_out],
+            &keep[b_w],
+        )?;
+
+        // Layer 0 (a2=1: overwrite) + Layer 1 (a2=2: accumulate)
+        let pc1 = cohere_push(stride as u32, 0, 1, 0, 0, 0, 1e-6, 0.0);
+        let pc2 = cohere_push(stride as u32, 0, 2, 0, 0, 0, 1e-6, 0.0);
+        let cmd = gpu.record_items(&[
+            Item::Dispatch3(&pipe, &pc1, n_heads as u32, 1, 1, true),
+            Item::Dispatch3(&pipe, &pc2, n_heads as u32, 1, 1, true),
+        ])?;
+        gpu.submit_recorded(&cmd)?;
+
+        let mut got = vec![0.0f32; n_heads * stride];
+        let off = (pos * n_heads * stride * 4) as u64;
+        gpu.read_buf_at(&keep[b_w], off, bytemuck::cast_slice_mut(&mut got))?;
+
+        for h in 0..n_heads {
+            let row = &got[h * stride..h * stride + t_enc];
+            let sum: f32 = row.iter().sum();
+            assert!((sum - 2.0).abs() < 1e-3, "head {h} sum={sum}, expected ~2.0");
+            let peak = row
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            assert_eq!(peak, target_frame, "head {h} peak={peak}, expected {target_frame}");
+            assert!(row[target_frame] > 1.8, "head {h} peak weight={}", row[target_frame]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn decoder_gemv_quant_formats_match_cpu() -> Result<()> {
