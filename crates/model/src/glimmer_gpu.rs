@@ -135,15 +135,17 @@ impl GlimmerConfig {
     }
 }
 
+use crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu;
 use sidecar::Sidecar;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 const CHUNK: u32 = 256;
 const TILE: u32 = 128;
-const EXACT: u32 = 8;
+const EXACT: u32 = 4;
 enum Batch {
     Rows,
     Skip,
+    Output(Pipe),
     Matrix {
         xmx: Pipe,
         exact: Pipe,
@@ -161,6 +163,8 @@ pub struct GlimmerGpu {
     cmd: RecordedCmd,
     steps: Vec<Step>,
     head: usize,
+    draft: Option<Qwen4DFlash2Gpu>,
+    x: Buf,
     _weights: Vec<Buf>,
     frame: Buf,
     logits: Buf,
@@ -170,6 +174,16 @@ pub struct GlimmerGpu {
 
 impl GlimmerGpu {
     pub fn new(g: &Gguf, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
+        Self::with_draft(g, sc, gpu, ctx, None)
+    }
+
+    pub fn with_draft(
+        g: &Gguf,
+        sc: &Sidecar,
+        gpu: &Gpu,
+        ctx: u32,
+        path: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let cfg = GlimmerConfig::from_gguf(g)?;
         ensure!(
             gpu.props.vendor_id == 0x8086
@@ -184,6 +198,9 @@ impl GlimmerGpu {
             need <= gpu.device_local_heap_bytes(),
             "Glimmer requires {need} bytes on GPU"
         );
+        let draft = path
+            .map(|path| Qwen4DFlash2Gpu::open(path, g, sc, gpu, CHUNK as usize))
+            .transpose()?;
         let mut keep = vec![];
         let mut weights = std::collections::HashMap::new();
         for t in &g.tensors {
@@ -217,7 +234,7 @@ impl GlimmerGpu {
             sc.advise_dontneed(e);
         }
         let frame = gpu.alloc(u64::from(CHUNK + 2) * 4)?;
-        let logits = gpu.alloc(VOCAB as u64 * 4)?;
+        let logits = gpu.alloc(u64::from(VOCAB * EXACT) * 4)?;
         let alloc = |n: u32| gpu.alloc(u64::from(n) * 4 * u64::from(CHUNK));
         let h = alloc(H)?;
         let x = alloc(H)?;
@@ -278,7 +295,16 @@ impl GlimmerGpu {
                 out,
             )?;
             let batch = if n == VOCAB {
-                Batch::Skip
+                Batch::Output(kernels::inkling::pipe_kq_contig_m(
+                    gpu,
+                    quant::Canonical::Q4K,
+                    EXACT,
+                    &keep[i],
+                    &keep[i + 1],
+                    &q8,
+                    &sa,
+                    out,
+                )?)
             } else {
                 use kernels::qwen4::{Q4_MM_Q4K, pipe_q4_mm};
                 let mm = pipe_q4_mm(
@@ -322,6 +348,38 @@ impl GlimmerGpu {
         steps.push(simple(0, H, &keep[emb], &keep[emb + 1], &x)?);
         steps.push(simple(1, H, &x, &x, &h)?);
         for (i, &local) in cfg.local.iter().enumerate() {
+            if let Some(ref df) = draft {
+                if let Some(j) = df.cfg.target_layers.iter().position(|&tap| tap == i) {
+                    use kernels::qwen4::{Q4_OP_PACK_TAP_F16, pipe_q4_op, q4_op_push};
+                    let pipe = pipe_q4_op(
+                        gpu,
+                        Q4_OP_PACK_TAP_F16,
+                        1,
+                        &h,
+                        df.taps_buf(),
+                        &h,
+                        &h,
+                        &h,
+                        &h,
+                    )?;
+                    let push = q4_op_push(
+                        Q4_OP_PACK_TAP_F16,
+                        H,
+                        H * df.cfg.target_layers.len() as u32,
+                        j as u32 * H,
+                        0,
+                        0,
+                        0.,
+                        0.,
+                    );
+                    steps.push(Step {
+                        pipe,
+                        push,
+                        x: H.div_ceil(512),
+                        batch: Batch::Rows,
+                    });
+                }
+            }
             let name = |s: &str| format!("blk.{i}.{s}.weight");
             let norm = |s: &str| weight(&name(s));
             // Keep the oldest query's window intact while scattering the whole chunk.
@@ -378,11 +436,13 @@ impl GlimmerGpu {
             .collect();
         let cmd = gpu.record_items(&items)?;
         keep.extend(caches);
-        keep.extend([h, x, res, q, k, v, gate, up, tmp, q8, sa]);
+        keep.extend([h, res, q, k, v, gate, up, tmp, q8, sa]);
         Ok(Self {
             cmd,
             steps,
             head,
+            draft,
+            x,
             _weights: keep,
             frame,
             logits,
@@ -406,6 +466,9 @@ impl GlimmerGpu {
             "invalid Glimmer prompt"
         );
         self.next = 0;
+        if let Some(d) = &self.draft {
+            d.reset_state(gpu)?;
+        }
         let width = if xmx { CHUNK } else { EXACT };
         for chunk in ids.chunks(width as usize) {
             let n = chunk.len() as u32;
@@ -416,6 +479,7 @@ impl GlimmerGpu {
             let (body, head) = self.steps.split_at_mut(self.head);
             for s in body {
                 match &mut s.batch {
+                    Batch::Output(_) => unreachable!(),
                     Batch::Skip if xmx => {}
                     Batch::Rows | Batch::Skip => {
                         items.push(Item::Dispatch2(&s.pipe, &s.push, s.x, n, true))
@@ -442,9 +506,73 @@ impl GlimmerGpu {
                 );
             }
             gpu.run_items(&items, 1)?;
+            if let Some(d) = &self.draft {
+                d.commit_staged_taps(gpu, n as usize, self.next)?;
+            }
             self.next += n;
         }
         self.read_logits(gpu)
+    }
+
+    /// Verify a draft with the scalar Q8 arithmetic. Only accepted inputs advance either KV cache.
+    pub fn draft_round(
+        &mut self,
+        gpu: &Gpu,
+        sc: &Sidecar,
+        anchor: u32,
+        limit: usize,
+        stops: &[u32],
+    ) -> Result<Vec<u32>> {
+        let d = self.draft.as_mut().context("no Glimmer draft loaded")?;
+        ensure!(
+            anchor < VOCAB && self.next < self.ctx && limit > 0,
+            "invalid draft request"
+        );
+        gpu.write_buf(&self.frame, bytemuck::bytes_of(&[self.next, 1, anchor]))?;
+        let lookup = &self.steps[0];
+        gpu.run(&lookup.pipe, &lookup.push, lookup.x, 1)?;
+        let mut emb = vec![0f32; H as usize];
+        gpu.read_buf(&self.x, bytemuck::cast_slice_mut(&mut emb))?;
+        let mut block = Vec::new();
+        d.propose_block(gpu, anchor, &emb, self.next, &mut block)?;
+        block.truncate(
+            limit
+                .min(EXACT as usize)
+                .min((self.ctx - self.next) as usize),
+        );
+        ensure!(
+            block.first() == Some(&anchor) && block.iter().all(|&id| id < VOCAB),
+            "invalid Glimmer draft block"
+        );
+        let n = block.len() as u32;
+        let mut frame = vec![self.next, n];
+        frame.extend_from_slice(&block);
+        gpu.write_buf(&self.frame, bytemuck::cast_slice(&frame))?;
+        let items: Vec<_> = self
+            .steps
+            .iter()
+            .map(|s| match &s.batch {
+                Batch::Matrix { exact, .. } | Batch::Output(exact) => {
+                    Item::Dispatch2(exact, &s.push, s.x, 1, true)
+                }
+                _ => Item::Dispatch2(&s.pipe, &s.push, s.x, n, true),
+            })
+            .collect();
+        gpu.run_items(&items, 1)?;
+        let mut logits = vec![0f32; block.len() * VOCAB as usize];
+        gpu.read_buf(&self.logits, bytemuck::cast_slice_mut(&mut logits))?;
+        let mut out = Vec::new();
+        for row in logits.chunks_exact(VOCAB as usize) {
+            let id = crate::sample::argmax(row);
+            out.push(id);
+            if stops.contains(&id) || block.get(out.len()) != Some(&id) {
+                break;
+            }
+        }
+        d.commit_staged_taps(gpu, out.len(), self.next)?;
+        d.observe_tokens(gpu, sc, &block[..out.len()])?;
+        self.next += out.len() as u32;
+        Ok(out)
     }
 
     pub fn step_logits(&mut self, gpu: &Gpu, id: u32, pos: u32) -> Result<Vec<f32>> {

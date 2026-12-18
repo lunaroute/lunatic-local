@@ -12,6 +12,39 @@ fn glimmer_rejects_empty_benchmark() {
 }
 
 #[test]
+#[ignore = "requires official GLIMMER and GLIMMER_DRAFT checkpoints and Xe3"]
+fn glimmer_dflash_matches_target() {
+    let run = |draft: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_perf_glimmer"));
+        cmd.args([
+            "--model",
+            &std::env::var("GLIMMER").unwrap(),
+            "--prompt",
+            "Write Python code for a stable merge sort and include examples and unit tests.",
+            "--gen",
+            "64",
+        ]);
+        if draft {
+            cmd.arg("--dflash")
+                .arg(std::env::var("GLIMMER_DRAFT").unwrap());
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let reference = run(false);
+    let draft = run(true);
+    assert_eq!(reference["tokens"].as_array().unwrap().len(), 64);
+    assert_eq!(draft["tokens"], reference["tokens"]);
+    assert!(draft["accepted"].as_u64().unwrap() > 0);
+    assert!(draft["rounds"].as_u64().unwrap() > 16);
+}
+
+#[test]
 #[ignore = "requires official GLIMMER checkpoint and Xe3"]
 fn glimmer_reference_tokens() {
     let out = Command::new(env!("CARGO_BIN_EXE_perf_glimmer"))

@@ -36,7 +36,7 @@ void main() {
         uint q=(w>>((i%4)*8+(j%2)*4))&15;
         c[base+i]=dm.x*float(sc*q)-dm.y*float(mn);
     } else if(OP==1 || OP==2 || OP==3 || OP==9) { // embedding, weighted pre-norm, post-norm + residual, last row
-        uint src=OP==9 ? (count-1)*pc.width : base;
+        uint src=OP==9 && gl_NumWorkGroups.y==1 ? (count-1)*pc.width : base;
         float sum=0;
         for(uint j=t;j<pc.width;j+=128) sum+=a[src+j]*a[src+j];
         float inv=rms(sum,pc.width,OP==3 ? 1e-8 : 1e-5);
@@ -92,6 +92,6 @@ void main() {
     } else if(OP==7) {
         if(i<pc.width) c[base+i]=a[base+i]/(1.+exp(-a[base+i]))*b[base+i];
     } else if(OP==8) {
-        if(i<pc.width) a[i]=20.*tanh(a[i]*0.1961161345243454/20.);
+        if(i<pc.width) a[base+i]=20.*tanh(a[base+i]*0.1961161345243454/20.);
     }
 }

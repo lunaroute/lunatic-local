@@ -10,6 +10,7 @@ fn main() -> anyhow::Result<()> {
     use model::glimmer_gpu::{GlimmerConfig, GlimmerGpu};
     use std::{path::PathBuf, time::Instant};
     let mut args = std::env::args().skip(1);
+    let mut draft = None;
     let (mut path, mut prompt, mut ids) = (None, None, None);
     let (mut ctx, mut count, mut repeat, mut xmx) = (8192u32, 64usize, 1usize, false);
     while let Some(arg) = args.next() {
@@ -19,6 +20,7 @@ fn main() -> anyhow::Result<()> {
         };
         match arg.as_str() {
             "--model" => path = Some(PathBuf::from(value()?)),
+            "--dflash" => draft = Some(PathBuf::from(value()?)),
             "--prompt" => prompt = Some(value()?),
             "--ids" => ids = Some(serde_json::from_str::<Vec<u32>>(&value()?)?),
             "--ctx" => ctx = value()?.parse()?,
@@ -27,7 +29,7 @@ fn main() -> anyhow::Result<()> {
             "--xmx" => xmx = true,
             "--help" | "-h" => {
                 println!(
-                    "perf_glimmer --model FILE (--prompt TEXT | --ids JSON_ARRAY) [--ctx 8192] [--gen 64] [--repeat 1] [--xmx]\nRaw completion. --prompt prepends BOS; --ids is verbatim. --xmx uses FP16 prefill, which may change output."
+                    "perf_glimmer --model FILE (--prompt TEXT | --ids JSON_ARRAY) [--ctx 8192] [--gen 64] [--repeat 1] [--xmx] [--dflash FILE]\nRaw completion. --prompt prepends BOS; --ids is verbatim. --xmx uses FP16 prefill, which may change output."
                 );
                 return Ok(());
             }
@@ -59,7 +61,12 @@ fn main() -> anyhow::Result<()> {
             && ids.len().saturating_add(count) <= ctx as usize,
         "invalid prompt or prompt + generation exceeds --ctx"
     );
-    let need = cfg.kv_bytes(ctx)? + path.metadata()?.len() + (128 << 20);
+    let extra = if let Some(d) = &draft {
+        d.metadata()?.len() + (1536 << 20)
+    } else {
+        0
+    };
+    let need = cfg.kv_bytes(ctx)? + path.metadata()?.len() + (128 << 20) + extra;
     let mem = std::fs::read_to_string("/proc/meminfo")?;
     let available: u64 = mem
         .lines()
@@ -83,7 +90,7 @@ fn main() -> anyhow::Result<()> {
             sidecar::Sidecar::open(&cache)?
         }
     };
-    let mut model = GlimmerGpu::new(&g, &sc, &gpu, ctx)?;
+    let mut model = GlimmerGpu::with_draft(&g, &sc, &gpu, ctx, draft.as_deref())?;
     let eot = g.meta.get_u32("tokenizer.ggml.eot_token_id");
     for _ in 0..repeat {
         let start = Instant::now();
@@ -96,7 +103,16 @@ fn main() -> anyhow::Result<()> {
         let ttft = start.elapsed().as_secs_f64();
         let start = Instant::now();
         let mut tokens = vec![id];
+        let mut rounds = 0usize;
+        let stops = [tok.eos(), eot.unwrap_or(tok.eos())];
         while tokens.len() < count && id != tok.eos() && Some(id) != eot {
+            if draft.is_some() {
+                let block = model.draft_round(&gpu, &sc, id, count - tokens.len(), &stops)?;
+                id = *block.last().context("empty draft round")?;
+                tokens.extend(block);
+                rounds += 1;
+                continue;
+            }
             let logits = model.step_logits(&gpu, id, (ids.len() + tokens.len() - 1) as u32)?;
             id = model::sample::argmax(&logits);
             tokens.push(id);
@@ -104,7 +120,7 @@ fn main() -> anyhow::Result<()> {
         let elapsed = start.elapsed().as_secs_f64();
         println!(
             "{}",
-            serde_json::json!({"prompt_ids":ids,"tokens":tokens,"text":tok.decode(&tokens)?,"xmx":xmx,"prefill_tps":ids.len() as f64/ttft,"ttft_ms":ttft*1000.,"decode_tps":(tokens.len()-1) as f64/elapsed})
+            serde_json::json!({"rounds":rounds,"accepted":if rounds>0{tokens.len()-1-rounds}else{0},"prompt_ids":ids,"tokens":tokens,"text":tok.decode(&tokens)?,"xmx":xmx,"prefill_tps":ids.len() as f64/ttft,"ttft_ms":ttft*1000.,"decode_tps":(tokens.len()-1) as f64/elapsed})
         );
     }
     Ok(())

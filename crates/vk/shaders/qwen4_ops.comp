@@ -983,7 +983,7 @@ void main() {
                 sm_eid[half_d + t] = floatBitsToInt(x1 * cs + x0 * sn);
             }
             barrier();
-            uint v_base_u = (8u * kv_dim) >> 1u;
+            uint v_base_u = (gl_NumWorkGroups.y * kv_dim) >> 1u;
             if (t < half_d) {
                 float k_lo = intBitsToFloat(sm_eid[2u * t]);
                 float k_hi = intBitsToFloat(sm_eid[2u * t + 1u]);

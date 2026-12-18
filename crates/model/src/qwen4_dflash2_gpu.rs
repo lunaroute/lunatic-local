@@ -393,6 +393,16 @@ impl Qwen4DFlash2Gpu {
         let full_vocab = lm_ent.rows as usize;
         let cfg = Qwen4DFlash2Config::from_gguf(&dg, full_vocab)?;
         let flint = g_tgt.meta.get_u32("flint.block_count").is_some();
+        let glimmer = g_tgt.meta.get_str("general.architecture") == Some("muse-glimmer");
+        if glimmer {
+            ensure!(cfg.h == 6656 && cfg.inter == 19968 && cfg.n_layer == 5 && cfg.nh == 32 && cfg.nkv == 8
+                && cfg.hd == 128 && cfg.block_size == 16 && cfg.target_layers == [2, 14, 26, 38, 50]
+                && cfg.mask_token_id == 201818 && cfg.selector_rank == 256 && cfg.selector_top_k == 16
+                && cfg.conv_kernel == 2 && cfg.conv_group_size == 16 && cfg.sliding_window == 2048
+                && full_vocab == 202048 && dg.vocab.tokens == g_tgt.vocab.tokens
+                && dg.meta.get_bool("dflash.attention.causal") == Some(false),
+                "expected a matching Glimmer 1.5 DFlash2 draft and target vocabulary");
+        }
         if flint {
             ensure!(cfg.h == 2048 && cfg.inter == 6144 && cfg.n_layer == 5 && cfg.nh == 32 && cfg.nkv == 8
                 && cfg.hd == 128 && cfg.block_size == 8 && cfg.target_layers == [6, 16, 27, 37, 47]
@@ -875,7 +885,7 @@ impl Qwen4DFlash2Gpu {
                 ));
                 meta.push((p_ap, (nh + nkv) as u32, bs32, 1, true));
 
-                let split_ring = flint && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
+                let split_ring = (flint || glimmer) && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
                 let p_ar = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
@@ -897,7 +907,7 @@ impl Qwen4DFlash2Gpu {
                     hd as u32,
                     win as u32,
                     bs32,
-                    if flint && dg.meta.get_bool("dflash.attention.causal") == Some(false) { 1.0 } else { 0.0 },
+                    if (flint || glimmer) && dg.meta.get_bool("dflash.attention.causal") == Some(false) { 1.0 } else { 0.0 },
                     0.0,
                 ));
                 meta.push((p_ar, (if split_ring { nh } else { nkv }) as u32, bs32, 1, true));
