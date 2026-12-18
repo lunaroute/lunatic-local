@@ -3,7 +3,7 @@
 //! Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming 0.6B, and Whisper Large v3 / Turbo.
 
 use anyhow::{bail, Context, Result};
-use model::cohere_asr::{estimate_word_timestamps, CohereTiming};
+use model::cohere_asr::{estimate_word_timestamps, is_cjk_char, CohereTiming};
 use model::cohere_audio::{decode_audio_16k_mono, load_wav_16k_mono};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -70,7 +70,8 @@ pub fn format_transcription_response_with_opts(
             let words_json: Vec<Value> = words_vec
                 .iter()
                 .map(|w| {
-                    let word = if leading_space_words && !w.word.starts_with(' ') {
+                    let starts_cjk = w.word.chars().next().is_some_and(is_cjk_char);
+                    let word = if leading_space_words && !starts_cjk && !w.word.starts_with(' ') {
                         format!(" {}", w.word)
                     } else {
                         w.word.clone()

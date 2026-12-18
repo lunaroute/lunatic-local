@@ -743,12 +743,16 @@ impl CohereAsrTokenizer {
     }
 
     /// Group generated token IDs into `(word, first_tok_idx, last_tok_idx)` spans
-    /// using SentencePiece `▁` word boundaries (matching `decode()`).
+    /// using SentencePiece `▁` word boundaries (matching `decode()`), while emitting
+    /// per-token (or per-character for byte-fallback) spans for CJK scripts that do not
+    /// use whitespace separators.
     pub fn decode_word_token_spans(&self, ids: &[u32]) -> Vec<(String, usize, usize)> {
         let mut out: Vec<(String, usize, usize)> = Vec::new();
         let mut cur_bytes: Vec<u8> = Vec::new();
         let mut cur_start: Option<usize> = None;
         let mut cur_end: usize = 0;
+        let mut byte_buf: Vec<u8> = Vec::new();
+        let mut byte_start: Option<usize> = None;
 
         let flush = |out: &mut Vec<(String, usize, usize)>,
                      cur_bytes: &mut Vec<u8>,
@@ -773,18 +777,70 @@ impl CohereAsrTokenizer {
             };
             if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
                 if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
-                    if cur_start.is_none() {
-                        cur_start = Some(i);
+                    if byte_start.is_none() {
+                        byte_start = Some(i);
                     }
-                    cur_end = i;
-                    cur_bytes.push(b);
+                    byte_buf.push(b);
+                    if let Ok(s) = std::str::from_utf8(&byte_buf) {
+                        let b_st = byte_start.take().unwrap_or(i);
+                        if s.chars().any(is_cjk_char) {
+                            flush(&mut out, &mut cur_bytes, &mut cur_start, cur_end);
+                            out.push((s.to_string(), b_st, i));
+                        } else if s.chars().all(is_cjk_punct) {
+                            flush(&mut out, &mut cur_bytes, &mut cur_start, cur_end);
+                            if let Some(prev) = out.last_mut() {
+                                prev.0.push_str(s);
+                                prev.2 = i;
+                            } else {
+                                out.push((s.to_string(), b_st, i));
+                            }
+                        } else {
+                            if cur_start.is_none() {
+                                cur_start = Some(b_st);
+                            }
+                            cur_end = i;
+                            cur_bytes.extend_from_slice(&byte_buf);
+                        }
+                        byte_buf.clear();
+                    }
                     continue;
                 }
             }
+            if !byte_buf.is_empty() {
+                let b_st = byte_start.take().unwrap_or(i);
+                if cur_start.is_none() {
+                    cur_start = Some(b_st);
+                }
+                cur_end = i.saturating_sub(1);
+                cur_bytes.extend_from_slice(&byte_buf);
+                byte_buf.clear();
+            }
+
+            let mut cjk_buf = String::new();
+            let flush_cjk = |out: &mut Vec<(String, usize, usize)>, cjk_buf: &mut String, idx: usize| {
+                if !cjk_buf.is_empty() {
+                    out.push((std::mem::take(cjk_buf), idx, idx));
+                }
+            };
+
             for ch in piece.chars() {
                 if ch == '▁' || ch.is_whitespace() {
+                    flush_cjk(&mut out, &mut cjk_buf, i);
                     flush(&mut out, &mut cur_bytes, &mut cur_start, cur_end);
+                } else if is_cjk_char(ch) {
+                    flush(&mut out, &mut cur_bytes, &mut cur_start, cur_end);
+                    cjk_buf.push(ch);
+                } else if is_cjk_punct(ch) {
+                    flush_cjk(&mut out, &mut cjk_buf, i);
+                    flush(&mut out, &mut cur_bytes, &mut cur_start, cur_end);
+                    if let Some(prev) = out.last_mut() {
+                        prev.0.push(ch);
+                        prev.2 = i;
+                    } else {
+                        out.push((ch.to_string(), i, i));
+                    }
                 } else {
+                    flush_cjk(&mut out, &mut cjk_buf, i);
                     if cur_start.is_none() {
                         cur_start = Some(i);
                     }
@@ -793,10 +849,37 @@ impl CohereAsrTokenizer {
                     cur_bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
             }
+            flush_cjk(&mut out, &mut cjk_buf, i);
         }
         flush(&mut out, &mut cur_bytes, &mut cur_start, cur_end);
         out
     }
+}
+
+/// True for CJK ideographs, Kana, and Hangul scripts that do not use spaces between words.
+pub fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x309F   // Hiragana
+        | 0x30A0..=0x30FF // Katakana
+        | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xAC00..=0xD7AF // Hangul Syllables
+        | 0x1100..=0x11FF // Hangul Jamo
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0x20000..=0x2FA1F // CJK Extensions B..F & Compatibility Supplement
+    )
+}
+
+fn is_cjk_punct(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x303F   // CJK Symbols and Punctuation (、。「」 etc.)
+        | 0xFF01..=0xFF0F // Fullwidth punctuation (！＂＃...／)
+        | 0xFF1A..=0xFF20 // Fullwidth ：；＜＝＞？＠
+        | 0xFF3B..=0xFF40
+        | 0xFF5B..=0xFF65
+    )
 }
 
 #[cfg(test)]
@@ -875,5 +958,35 @@ mod tests {
         assert!(words[0].end < 1.2, "hello end should be < 1.2s, got {}", words[0].end);
         assert!(words[1].start >= words[0].end);
         assert!(words[1].start < 1.5, "world start should be < 1.5s, got {}", words[1].start);
+    }
+
+    #[test]
+    fn cjk_word_spans_emit_per_token_and_handle_mixed_latin_and_byte_fallback() {
+        let tok = CohereAsrTokenizer {
+            id_to_piece: vec![
+                "<|endoftext|>".into(), // 0
+                "今天".into(),          // 1 (2-char CJK token)
+                "天".into(),            // 2
+                "氣".into(),            // 3
+                "。".into(),            // 4 (CJK punct attaches to previous)
+                "我".into(),            // 5
+                "用".into(),            // 6
+                "i".into(),             // 7
+                "Phone".into(),         // 8
+                "<0xE5>".into(),        // 9  \
+                "<0xA5>".into(),        // 10  } byte-fallback "好" (U+597D = E5 A5 BD)
+                "<0xBD>".into(),        // 11 /
+            ],
+            piece_to_id: HashMap::new(),
+            special_ids: [0u32].into_iter().collect(),
+        };
+        let ids = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let spans = tok.decode_word_token_spans(&ids);
+        let words: Vec<&str> = spans.iter().map(|(w, _, _)| w.as_str()).collect();
+        assert_eq!(words, vec!["今天", "天", "氣。", "我", "用", "iPhone", "好"]);
+        assert_eq!(spans[0], ("今天".into(), 0, 0));
+        assert_eq!(spans[2], ("氣。".into(), 2, 3));
+        assert_eq!(spans[5], ("iPhone".into(), 6, 7));
+        assert_eq!(spans[6], ("好".into(), 8, 10));
     }
 }
