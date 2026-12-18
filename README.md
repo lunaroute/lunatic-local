@@ -27,11 +27,14 @@
 - **Built-in lossless acceleration:** MTP, DFlash / DSpark, Prompt Lookup, and `BurstEdit` (`prediction`) for **2–3.5×** faster decode with exact greedy parity.
 - **LLMs, Vision & Speech in one place:** Drop-in OpenAI/Anthropic HTTP APIs (including `/v1/audio/transcriptions` & `translations`) plus the embeddable [`lunatic-asr`](#embeddable-rust-asr-crate-lunatic-asr) Rust crate.
 
-### Headline Numbers
+### Performance
 
 <p align="center">
   <img src="assets/benchmarks-qwen4.svg" alt="Qwen4-35B-A3B Decode Throughput: lunatic-local vs llama.cpp across NVIDIA CUDA and Apple Silicon Metal 4" width="100%" />
 </p>
+
+<details>
+<summary><strong>More headline numbers across Apple Silicon, NVIDIA, AMD &amp; Intel</strong></summary>
 
 | Platform | Workload | `lunatic-local` | What It Beats |
 |---|---|---|---|
@@ -42,6 +45,8 @@
 | **NVIDIA RTX 5090 (CUDA)** | Qwen4-35B-A3B (`DFlash2`) | **1,130 tok/s** `c=1` · **6,511 tok/s** `c=64` | Zero `cuBLAS` / `NCCL` · 64-stream batched speculative decode |
 | **Intel Arc B390 (Vulkan)** | Decode bandwidth · Qwen3.6 / Flint burst | **103.5 GB/s** · **73–108 tok/s** | **1.26× `llama.cpp`** (`82 GB/s`) · **2.2–2.4×** over plain decode |
 | **AMD RDNA 3.5 (Vulkan)** | Inkling-2-Mini (`UD-IQ4_XS`, 890M) | **657 tok/s** prefill · **24.6–127 tok/s** decode | **3.0× `llama.cpp` ROCm/Vulkan** prefill (`218–232 tok/s`) · **1.56–1.77×** cold decode |
+
+</details>
 
 *Full benchmark tables &amp; methodology: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · Per-model guides: **[recipes/](recipes/)**.*
 
