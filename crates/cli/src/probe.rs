@@ -1,0 +1,1118 @@
+//! Local hardware detection and model/quantization fit evaluator (`lunatic-local probe`).
+//!
+//! Supports macOS (Apple Silicon Metal + unified memory) and Linux (NVIDIA CUDA multi-GPU /
+//! DGX Spark UMA, AMD RDNA Vulkan RADV discrete & UMA/TTM, Intel Arc Vulkan ANV discrete & UMA).
+
+use crate::catalog::{
+    estimate_mem_gib, find_hardware, BackendKind, ModelKind, ModelSpec, QuantEntry, MODELS,
+};
+use anyhow::Result;
+use serde_json::{json, Value};
+
+const GIB: f64 = 1_073_741_824.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Apple,
+    Nvidia,
+    Amd,
+    Intel,
+    Other,
+}
+
+impl GpuVendor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GpuVendor::Apple => "apple",
+            GpuVendor::Nvidia => "nvidia",
+            GpuVendor::Amd => "amd",
+            GpuVendor::Intel => "intel",
+            GpuVendor::Other => "other",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuVendor::Apple => "Apple",
+            GpuVendor::Nvidia => "NVIDIA",
+            GpuVendor::Amd => "AMD",
+            GpuVendor::Intel => "Intel",
+            GpuVendor::Other => "Other",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedGpu {
+    pub index: usize,
+    pub name: String,
+    pub vendor: GpuVendor,
+    pub backend: BackendKind,
+    pub is_integrated: bool,
+    pub vram_total_gib: f64,
+    pub vram_free_gib: Option<f64>,
+    /// Effective per-GPU memory budget usable for model weights + KV + scratch.
+    pub effective_budget_gib: f64,
+    /// Short hardware capability summary (e.g. "Apple9, Metal 4", "sm_120a, 170 SMs", "RADV, UMA").
+    pub detail: String,
+    /// Compute capability (major, minor) if NVIDIA CUDA.
+    pub cuda_cc: Option<(i32, i32)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostInfo {
+    pub os: String,
+    pub os_version: Option<String>,
+    pub arch: String,
+    pub cpu_model: Option<String>,
+    pub ram_total_gib: f64,
+    pub ram_available_gib: Option<f64>,
+    pub gpus: Vec<DetectedGpu>,
+    pub matched_target_id: Option<&'static str>,
+    pub notes: Vec<String>,
+}
+
+impl HostInfo {
+    /// Primary GPUs matching the selected target backend.
+    pub fn primary_gpus(&self) -> Vec<&DetectedGpu> {
+        let Some(target_id) = self.matched_target_id else {
+            return Vec::new();
+        };
+        let Some(target) = find_hardware(target_id) else {
+            return Vec::new();
+        };
+        self.gpus
+            .iter()
+            .filter(|g| g.backend == target.backend)
+            .collect()
+    }
+
+    /// Available tensor-parallelism degrees on this machine for the matched target.
+    pub fn supported_tp_degrees(&self) -> Vec<u32> {
+        let Some(target_id) = self.matched_target_id else {
+            return Vec::new();
+        };
+        let Some(target) = find_hardware(target_id) else {
+            return Vec::new();
+        };
+        let n = self.primary_gpus().len() as u32;
+        if n == 0 {
+            return Vec::new();
+        }
+        target
+            .tp_modes
+            .iter()
+            .copied()
+            .filter(|&tp| tp <= n)
+            .collect()
+    }
+
+    /// Effective per-GPU budget for a given `tp` degree (minimum across the first `tp` GPUs).
+    pub fn budget_per_gpu_gib(&self, tp: u32) -> f64 {
+        let gpus = self.primary_gpus();
+        if gpus.is_empty() {
+            return 0.0;
+        }
+        let take = (tp.max(1) as usize).min(gpus.len());
+        gpus.iter()
+            .take(take)
+            .map(|g| g.effective_budget_gib)
+            .fold(f64::INFINITY, f64::min)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitStatus {
+    Recommended,
+    Fits,
+    Tight,
+    TooLarge,
+}
+
+impl FitStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FitStatus::Recommended => "recommended",
+            FitStatus::Fits => "fits",
+            FitStatus::Tight => "tight",
+            FitStatus::TooLarge => "too_large",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FitStatus::Recommended => "Recommended",
+            FitStatus::Fits => "Fits",
+            FitStatus::Tight => "Tight",
+            FitStatus::TooLarge => "Too large",
+        }
+    }
+
+    pub fn runnable(self) -> bool {
+        !matches!(self, FitStatus::TooLarge)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FitEntry {
+    pub model: &'static ModelSpec,
+    pub quant: &'static QuantEntry,
+    pub tp: u32,
+    pub est_mem_per_gpu_gib: f64,
+    pub budget_per_gpu_gib: f64,
+    pub status: FitStatus,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeOptions {
+    pub ctx: u32,
+    pub slots: u32,
+    pub kind: Option<ModelKind>,
+    pub show_all: bool,
+    pub json: bool,
+}
+
+impl Default for ProbeOptions {
+    fn default() -> Self {
+        Self {
+            ctx: 8192,
+            slots: 1,
+            kind: None,
+            show_all: false,
+            json: false,
+        }
+    }
+}
+
+/// Evaluate every catalog `(model, quant)` against a detected `HostInfo`.
+pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
+    let Some(target_id) = host.matched_target_id else {
+        return Vec::new();
+    };
+    let tp_degrees = host.supported_tp_degrees();
+    if tp_degrees.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for model in MODELS {
+        if let Some(k) = opts.kind {
+            if model.kind != k {
+                continue;
+            }
+        }
+        let candidate_tps: Vec<u32> = if model.supports_tp {
+            tp_degrees.clone()
+        } else {
+            vec![1]
+        };
+
+        for quant in model.quants {
+            if !quant.hardware_ids.contains(&target_id) {
+                continue;
+            }
+
+            let mut best: Option<FitEntry> = None;
+            for &tp in &candidate_tps {
+                if tp < quant.min_tp {
+                    continue;
+                }
+                let budget = host.budget_per_gpu_gib(tp);
+                let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp);
+                let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
+                let status = if ratio <= 0.80 && quant.recommended {
+                    FitStatus::Recommended
+                } else if ratio <= 0.90 {
+                    FitStatus::Fits
+                } else if ratio <= 0.98 {
+                    FitStatus::Tight
+                } else {
+                    FitStatus::TooLarge
+                };
+                let hint = build_hint(model, quant, tp, est, budget, status);
+                let entry = FitEntry {
+                    model,
+                    quant,
+                    tp,
+                    est_mem_per_gpu_gib: est,
+                    budget_per_gpu_gib: budget,
+                    status,
+                    hint,
+                };
+                if status.runnable() {
+                    // Pick the smallest TP degree that fits.
+                    best = Some(entry);
+                    break;
+                }
+                // Otherwise keep the largest TP degree so shortfall is accurate.
+                best = Some(entry);
+            }
+
+            if let Some(entry) = best {
+                if entry.status.runnable() || opts.show_all {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_hint(
+    model: &ModelSpec,
+    quant: &QuantEntry,
+    tp: u32,
+    est: f64,
+    budget: f64,
+    status: FitStatus,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if tp > 1 {
+        let devs: Vec<String> = (0..tp).map(|i| i.to_string()).collect();
+        parts.push(format!("--tp {tp} --devices {}", devs.join(",")));
+    }
+    match status {
+        FitStatus::TooLarge => {
+            let short = (est - budget).max(0.0);
+            parts.push(format!("needs +{short:.1} GiB/GPU"));
+        }
+        FitStatus::Tight => {
+            if model.kind == ModelKind::Llm {
+                parts.push("tight; try lower --ctx".to_string());
+            } else {
+                parts.push("tight".to_string());
+            }
+        }
+        _ => {
+            if !quant.notes.is_empty() {
+                parts.push(quant.notes.to_string());
+            }
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Detect the current machine's OS, CPU, RAM, GPUs, and matched hardware target.
+pub fn detect_host() -> HostInfo {
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        detect_linux()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        HostInfo {
+            os: std::env::consts::OS.to_string(),
+            os_version: None,
+            arch: std::env::consts::ARCH.to_string(),
+            cpu_model: None,
+            ram_total_gib: 0.0,
+            ram_available_gib: None,
+            gpus: Vec::new(),
+            matched_target_id: None,
+            notes: vec!["Unsupported OS: lunatic-local currently supports Linux and macOS.".into()],
+        }
+    }
+}
+
+pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
+    let entries = evaluate_fit(host, opts);
+
+    if opts.json {
+        let target_obj = host
+            .matched_target_id
+            .and_then(find_hardware)
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "name": t.name,
+                    "backend": t.backend.as_str(),
+                    "memory_model": t.memory_model.as_str(),
+                })
+            });
+        let serialize_entries = |kind: ModelKind| -> Vec<Value> {
+            entries
+                .iter()
+                .filter(|e| e.model.kind == kind)
+                .map(|e| {
+                    json!({
+                        "model_id": e.model.id,
+                        "model": e.model.name,
+                        "type": e.model.kind.as_str(),
+                        "arch": e.model.arch,
+                        "params": e.model.params,
+                        "quant": e.quant.name,
+                        "tp": e.tp,
+                        "est_mem_per_gpu_gib": (e.est_mem_per_gpu_gib * 100.0).round() / 100.0,
+                        "budget_per_gpu_gib": (e.budget_per_gpu_gib * 100.0).round() / 100.0,
+                        "status": e.status.as_str(),
+                        "runnable": e.status.runnable(),
+                        "hint": e.hint,
+                    })
+                })
+                .collect()
+        };
+        let payload = json!({
+            "host": {
+                "os": host.os,
+                "os_version": host.os_version,
+                "arch": host.arch,
+                "cpu": host.cpu_model,
+                "ram_total_gib": (host.ram_total_gib * 100.0).round() / 100.0,
+                "ram_available_gib": host.ram_available_gib.map(|v| (v * 100.0).round() / 100.0),
+            },
+            "gpus": host.gpus.iter().map(|g| json!({
+                "index": g.index,
+                "name": g.name,
+                "vendor": g.vendor.as_str(),
+                "backend": g.backend.as_str(),
+                "integrated": g.is_integrated,
+                "vram_total_gib": (g.vram_total_gib * 100.0).round() / 100.0,
+                "vram_free_gib": g.vram_free_gib.map(|v| (v * 100.0).round() / 100.0),
+                "effective_budget_gib": (g.effective_budget_gib * 100.0).round() / 100.0,
+                "detail": g.detail,
+            })).collect::<Vec<_>>(),
+            "matched_target": target_obj,
+            "tp_degrees": host.supported_tp_degrees(),
+            "notes": host.notes,
+            "options": {
+                "ctx": opts.ctx,
+                "slots": opts.slots,
+                "show_all": opts.show_all,
+            },
+            "models": {
+                "llm": serialize_entries(ModelKind::Llm),
+                "asr": serialize_entries(ModelKind::Asr),
+            }
+        });
+        return Ok(serde_json::to_string_pretty(&payload)? + "\n");
+    }
+
+    let mut out = String::new();
+    out.push_str("lunatic-local — Machine Hardware Probe & Runnable Models\n");
+    out.push_str("========================================================\n\n");
+
+    // Host summary
+    let os_ver = host
+        .os_version
+        .as_deref()
+        .map(|v| format!(" {v}"))
+        .unwrap_or_default();
+    let cpu = host
+        .cpu_model
+        .as_deref()
+        .map(|c| format!(" · {c}"))
+        .unwrap_or_default();
+    out.push_str(&format!("Host:   {}{} ({}){}\n", host.os, os_ver, host.arch, cpu));
+
+    if let Some(avail) = host.ram_available_gib {
+        out.push_str(&format!(
+            "RAM:    {:.1} GiB total ({:.1} GiB available)\n",
+            host.ram_total_gib, avail
+        ));
+    } else if host.ram_total_gib > 0.0 {
+        out.push_str(&format!("RAM:    {:.1} GiB total\n", host.ram_total_gib));
+    }
+
+    if host.gpus.is_empty() {
+        out.push_str("GPUs:   none detected\n");
+    } else {
+        out.push_str(&format!("GPUs:   {} detected\n", host.gpus.len()));
+        for g in &host.gpus {
+            let mem_str = if g.is_integrated {
+                format!("effective GPU budget {:.1} GiB", g.effective_budget_gib)
+            } else if let Some(free) = g.vram_free_gib {
+                format!("{:.1} GiB VRAM ({:.1} GiB free)", g.vram_total_gib, free)
+            } else {
+                format!("{:.1} GiB VRAM", g.vram_total_gib)
+            };
+            out.push_str(&format!(
+                "  [{}] {} ({}) · {} · {}\n",
+                g.index,
+                g.name,
+                g.backend.label(),
+                mem_str,
+                g.detail
+            ));
+        }
+    }
+
+    match host.matched_target_id.and_then(find_hardware) {
+        Some(t) => {
+            let tps: Vec<String> = host.supported_tp_degrees().iter().map(|v| v.to_string()).collect();
+            out.push_str(&format!(
+                "Target: {} [id: {}] · TP={}\n",
+                t.name,
+                t.id,
+                tps.join("|")
+            ));
+        }
+        None => {
+            out.push_str("Target: none (no supported GPU/backend matched)\n");
+        }
+    }
+
+    for note in &host.notes {
+        out.push_str(&format!("Note:   {note}\n"));
+    }
+
+    if host.matched_target_id.is_none() {
+        out.push_str("\nRun 'lunatic-local catalog' to view all supported hardware targets.\n");
+        return Ok(out);
+    }
+
+    let show_tp = host.supported_tp_degrees().iter().any(|&tp| tp > 1);
+
+    for kind in [ModelKind::Llm, ModelKind::Asr] {
+        if let Some(k) = opts.kind {
+            if k != kind {
+                continue;
+            }
+        }
+        let rows: Vec<&FitEntry> = entries.iter().filter(|e| e.model.kind == kind).collect();
+        let header = match kind {
+            ModelKind::Llm => format!("\nLLM Models (ctx={}, slots={}):\n", opts.ctx, opts.slots),
+            ModelKind::Asr => "\nASR Models:\n".to_string(),
+        };
+        out.push_str(&header);
+
+        if rows.is_empty() {
+            out.push_str("  (no fitting models at this memory budget; pass --all to view shortfalls)\n");
+            continue;
+        }
+
+        if show_tp && kind == ModelKind::Llm {
+            out.push_str(&format!(
+                "  {:<24} {:<12} {:>3}  {:>11}  {:<12} {}\n",
+                "Model", "Quant", "TP", "Est/GPU", "Status", "Notes"
+            ));
+            out.push_str(&format!("  {}\n", "-".repeat(86)));
+            for r in rows {
+                out.push_str(&format!(
+                    "  {:<24} {:<12} {:>3}  {:>8.1} GiB  {:<12} {}\n",
+                    r.model.name,
+                    r.quant.name,
+                    r.tp,
+                    r.est_mem_per_gpu_gib,
+                    r.status.label(),
+                    r.hint
+                ));
+            }
+        } else {
+            out.push_str(&format!(
+                "  {:<24} {:<12} {:>11}  {:<12} {}\n",
+                "Model", "Quant", "Est Mem", "Status", "Notes"
+            ));
+            out.push_str(&format!("  {}\n", "-".repeat(82)));
+            for r in rows {
+                out.push_str(&format!(
+                    "  {:<24} {:<12} {:>8.1} GiB  {:<12} {}\n",
+                    r.model.name,
+                    r.quant.name,
+                    r.est_mem_per_gpu_gib,
+                    r.status.label(),
+                    r.hint
+                ));
+            }
+        }
+    }
+
+    if !opts.show_all {
+        out.push_str("\nTip: pass --all to include models that exceed memory, --ctx N to test larger context, or --json for JSON.\n");
+    }
+    Ok(out)
+}
+
+// ── Platform-specific detection ─────────────────────────────────────────────
+
+#[cfg(target_os = "macos")]
+fn detect_macos() -> HostInfo {
+    let arch = std::env::consts::ARCH.to_string();
+    let cpu_model = sysctl_string("machdep.cpu.brand_string");
+    let os_version = sysctl_string("kern.osproductversion");
+    let mut ram_total_gib = sysctl_u64("hw.memsize").map(|b| b as f64 / GIB).unwrap_or(0.0);
+    let ram_available_gib = macos_available_ram_bytes().map(|b| b as f64 / GIB);
+    let mut gpus = Vec::new();
+    let mut notes = Vec::new();
+    let mut matched_target_id = None;
+
+    if arch != "aarch64" {
+        notes.push("Intel Macs (x86_64) are not supported; Apple Silicon (M1-M5+) with Metal is required.".into());
+        return HostInfo {
+            os: "macOS".into(),
+            os_version,
+            arch,
+            cpu_model,
+            ram_total_gib,
+            ram_available_gib,
+            gpus,
+            matched_target_id,
+            notes,
+        };
+    }
+
+    #[cfg(feature = "vulkan")]
+    {
+        match vk::Gpu::new() {
+            Ok(gpu) => {
+                let rec_ws_gib = gpu.device_local_heap_bytes() as f64 / GIB;
+                let total_from_metal = gpu.total_heap_bytes() as f64 / GIB;
+                if total_from_metal > 0.0 {
+                    ram_total_gib = total_from_metal;
+                }
+                let metal_ver = if gpu.has_metal4() { "Metal 4" } else { "Metal 3" };
+                let nax = if gpu.has_nax() { ", NAX" } else { "" };
+                let detail = format!("Apple{} family, {metal_ver}{nax}, UMA", gpu.apple_family());
+                gpus.push(DetectedGpu {
+                    index: 0,
+                    name: gpu.device_name(),
+                    vendor: GpuVendor::Apple,
+                    backend: BackendKind::Metal,
+                    is_integrated: true,
+                    vram_total_gib: ram_total_gib,
+                    vram_free_gib: ram_available_gib,
+                    effective_budget_gib: rec_ws_gib,
+                    detail,
+                    cuda_cc: None,
+                });
+                matched_target_id = Some("apple-silicon");
+                if let Some(avail) = ram_available_gib {
+                    if avail < rec_ws_gib * 0.65 {
+                        notes.push(format!(
+                            "Only {avail:.1} GiB RAM is currently free/reclaimable vs {rec_ws_gib:.1} GiB Metal working set; close memory-heavy apps before loading large models."
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                notes.push(format!("Metal device probe failed: {e}"));
+            }
+        }
+    }
+
+    HostInfo {
+        os: "macOS".into(),
+        os_version,
+        arch,
+        cpu_model,
+        ram_total_gib,
+        ram_available_gib,
+        gpus,
+        matched_target_id,
+        notes,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_string(name: &str) -> Option<String> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+    let cname = CString::new(name).ok()?;
+    let mut len: usize = 0;
+    let rc = unsafe { sysctlbyname(cname.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null(), 0) };
+    if rc != 0 || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let rc = unsafe {
+        sysctlbyname(
+            cname.as_ptr(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    String::from_utf8(buf).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u64(name: &str) -> Option<u64> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+    let cname = CString::new(name).ok()?;
+    let mut val: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        sysctlbyname(
+            cname.as_ptr(),
+            (&mut val as *mut u64) as *mut c_void,
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc == 0 && len == std::mem::size_of::<u64>() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_available_ram_bytes() -> Option<u64> {
+    // Query Mach VM statistics: (free + inactive + purgeable) * page_size.
+    const HOST_VM_INFO64: i32 = 4;
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: i32,
+            host_info_out: *mut u32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    let host = unsafe { mach_host_self() };
+    let mut page_size: usize = 0;
+    if unsafe { host_page_size(host, &mut page_size) } != 0 || page_size == 0 {
+        return None;
+    }
+    let mut stats = VmStatistics64::default();
+    let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<u32>()) as u32;
+    let kr = unsafe {
+        host_statistics64(
+            host,
+            HOST_VM_INFO64,
+            (&mut stats as *mut VmStatistics64) as *mut u32,
+            &mut count,
+        )
+    };
+    if kr != 0 {
+        return None;
+    }
+    let avail_pages = stats.free_count as u64
+        + stats.inactive_count as u64
+        + stats.purgeable_count as u64;
+    Some(avail_pages.saturating_mul(page_size as u64))
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux() -> HostInfo {
+    let arch = std::env::consts::ARCH.to_string();
+    let os_version = read_linux_os_version();
+    let cpu_model = read_linux_cpu_model();
+    let (mut ram_total_gib, mut ram_available_gib) = read_linux_meminfo();
+    let mut notes = Vec::new();
+
+    if let Some(cgroup_gib) = read_cgroup_v2_limit_gib() {
+        if cgroup_gib > 0.0 && cgroup_gib < ram_total_gib {
+            notes.push(format!(
+                "cgroup v2 memory limit active ({cgroup_gib:.1} GiB vs {ram_total_gib:.1} GiB host RAM)."
+            ));
+            ram_total_gib = cgroup_gib;
+            if let Some(avail) = ram_available_gib {
+                ram_available_gib = Some(avail.min(cgroup_gib));
+            }
+        }
+    }
+
+    let mut gpus: Vec<DetectedGpu> = Vec::new();
+    let mut matched_target_id: Option<&'static str> = None;
+    let mut has_cuda_nvidia = false;
+
+    // 1. Probe NVIDIA CUDA GPUs (dlopen libcuda.so.1)
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(count) = cuda::runtime::Device::count() {
+            for i in 0..count {
+                if let Ok(dev) = cuda::runtime::Device::get(i) {
+                    let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU {i}"));
+                    let cc = dev.compute_capability().ok();
+                    let sms = dev.sm_count().ok();
+                    let is_integrated = dev.is_integrated().unwrap_or(false)
+                        || matches!(cc, Some((12, 1)));
+                    let (free_bytes, total_bytes) = match cuda::runtime::Context::primary(&dev)
+                        .and_then(|ctx| ctx.mem_info())
+                    {
+                        Ok((f, t)) => (Some(f), t),
+                        Err(_) => (None, dev.total_mem().unwrap_or(0)),
+                    };
+                    let vram_total_gib = total_bytes as f64 / GIB;
+                    let vram_free_gib = free_bytes.map(|b| b as f64 / GIB);
+                    let effective_budget_gib = if is_integrated {
+                        // DGX Spark / unified CUDA: cap by cgroup-safe RAM
+                        let uma = ram_total_gib.min(vram_total_gib.max(ram_total_gib));
+                        uma * 0.90
+                    } else {
+                        vram_total_gib
+                    };
+                    let cc_str = cc
+                        .map(|(maj, min)| format!("sm_{maj}{min}"))
+                        .unwrap_or_else(|| "sm_?".into());
+                    let sm_str = sms.map(|s| format!(", {s} SMs")).unwrap_or_default();
+                    let uma_str = if is_integrated { ", UMA" } else { "" };
+                    let detail = format!("{cc_str}{sm_str}{uma_str}");
+
+                    if matched_target_id.is_none() {
+                        matched_target_id = match cc {
+                            Some((12, 1)) => Some("nvidia-dgx-spark"),
+                            Some((12, _)) => Some("nvidia-blackwell"),
+                            Some((8, 6)) => Some("nvidia-ampere"),
+                            Some((maj, min)) => {
+                                notes.push(format!(
+                                    "Detected NVIDIA {name} (sm_{maj}{min}), but native CUDA kernels target sm_86, sm_120a, and sm_121a."
+                                ));
+                                None
+                            }
+                            None => None,
+                        };
+                    }
+
+                    has_cuda_nvidia = true;
+                    gpus.push(DetectedGpu {
+                        index: gpus.len(),
+                        name,
+                        vendor: GpuVendor::Nvidia,
+                        backend: BackendKind::Cuda,
+                        is_integrated,
+                        vram_total_gib,
+                        vram_free_gib,
+                        effective_budget_gib,
+                        detail,
+                        cuda_cc: cc,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Probe Vulkan GPUs (AMD RDNA, Intel Arc, and NVIDIA fallback if CUDA not present)
+    #[cfg(feature = "vulkan")]
+    {
+        if let Ok(vk_devs) = vk::enumerate_devices() {
+            let ttm_limit_gib = read_amd_ttm_limit_gib();
+            for d in vk_devs {
+                if d.device_type == vk::VkDeviceKind::Cpu {
+                    continue;
+                }
+                let vendor = match d.vendor_id {
+                    0x1002 => GpuVendor::Amd,
+                    0x8086 => GpuVendor::Intel,
+                    0x10de => GpuVendor::Nvidia,
+                    _ => GpuVendor::Other,
+                };
+                if vendor == GpuVendor::Nvidia && has_cuda_nvidia {
+                    continue;
+                }
+                let is_integrated = d.device_type == vk::VkDeviceKind::Integrated;
+                let dev_local_gib = d.device_local_bytes as f64 / GIB;
+                let host_vis_gib = d.host_visible_bytes as f64 / GIB;
+                let (vram_total_gib, effective_budget_gib, mem_note) = if is_integrated {
+                    match vendor {
+                        GpuVendor::Amd => {
+                            let budget = ttm_limit_gib
+                                .unwrap_or_else(|| dev_local_gib.max(host_vis_gib).max(ram_total_gib * 0.5))
+                                .min(ram_total_gib);
+                            let note = if ttm_limit_gib.is_some() {
+                                "RADV, Integrated UMA (TTM limit)"
+                            } else {
+                                "RADV, Integrated UMA"
+                            };
+                            (ram_total_gib, budget, note)
+                        }
+                        GpuVendor::Intel => {
+                            let heap_max = dev_local_gib.max(host_vis_gib);
+                            let budget = if heap_max > 1.0 {
+                                heap_max.min(ram_total_gib)
+                            } else {
+                                ram_total_gib * 0.75
+                            };
+                            (ram_total_gib, budget, "ANV, Integrated UMA")
+                        }
+                        _ => (ram_total_gib, dev_local_gib.max(ram_total_gib * 0.5), "Integrated UMA"),
+                    }
+                } else {
+                    let driver = match vendor {
+                        GpuVendor::Amd => "RADV, Discrete",
+                        GpuVendor::Intel => "ANV, Discrete",
+                        _ => "Vulkan, Discrete",
+                    };
+                    (dev_local_gib, dev_local_gib, driver)
+                };
+                let cm = if d.has_coopmat_ext { ", CoopMat" } else { "" };
+                let detail = format!(
+                    "{mem_note}{cm}, Vulkan {}.{}.{}",
+                    d.api_version.0, d.api_version.1, d.api_version.2
+                );
+
+                if matched_target_id.is_none() {
+                    matched_target_id = match (vendor, is_integrated) {
+                        (GpuVendor::Amd, true) => Some("amd-rdna-apu"),
+                        (GpuVendor::Amd, false) => Some("amd-rdna-dgpu"),
+                        (GpuVendor::Intel, _) => Some("intel-arc"),
+                        _ => None,
+                    };
+                }
+
+                gpus.push(DetectedGpu {
+                    index: gpus.len(),
+                    name: d.name,
+                    vendor,
+                    backend: BackendKind::Vulkan,
+                    is_integrated,
+                    vram_total_gib,
+                    vram_free_gib: if is_integrated { ram_available_gib } else { None },
+                    effective_budget_gib,
+                    detail,
+                    cuda_cc: None,
+                });
+            }
+        }
+    }
+
+    if gpus.is_empty() {
+        notes.push("No CUDA or Vulkan GPUs detected. Ensure GPU drivers (libcuda.so.1 or Vulkan ICD) are installed.".into());
+    }
+
+    HostInfo {
+        os: "Linux".into(),
+        os_version,
+        arch,
+        cpu_model,
+        ram_total_gib,
+        ram_available_gib,
+        gpus,
+        matched_target_id,
+        notes,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_os_version() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+            return Some(rest.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_cpu_model() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("model name") {
+            if let Some((_, val)) = rest.split_once(':') {
+                let s = val.trim();
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_meminfo() -> (f64, Option<f64>) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0.0, None);
+    };
+    let mut total_kib: Option<u64> = None;
+    let mut avail_kib: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+    }
+    let total = total_kib.map(|k| k as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
+    let avail = avail_kib.map(|k| k as f64 / (1024.0 * 1024.0));
+    (total, avail)
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_v2_limit_gib() -> Option<f64> {
+    let raw = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
+    let trimmed = raw.trim();
+    if trimmed == "max" {
+        return None;
+    }
+    let bytes: u64 = trimmed.parse().ok()?;
+    Some(bytes as f64 / GIB)
+}
+
+#[cfg(target_os = "linux")]
+fn read_amd_ttm_limit_gib() -> Option<f64> {
+    let raw = std::fs::read_to_string("/sys/module/ttm/parameters/pages_limit").ok()?;
+    let pages: u64 = raw.trim().parse().ok()?;
+    if pages == 0 {
+        return None;
+    }
+    Some((pages * 4096) as f64 / GIB)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_mac(total_gib: f64, ws_gib: f64) -> HostInfo {
+        HostInfo {
+            os: "macOS".into(),
+            os_version: Some("15.4".into()),
+            arch: "aarch64".into(),
+            cpu_model: Some("Apple M4 Max".into()),
+            ram_total_gib: total_gib,
+            ram_available_gib: Some(ws_gib * 0.9),
+            gpus: vec![DetectedGpu {
+                index: 0,
+                name: "Apple M4 Max".into(),
+                vendor: GpuVendor::Apple,
+                backend: BackendKind::Metal,
+                is_integrated: true,
+                vram_total_gib: total_gib,
+                vram_free_gib: Some(ws_gib * 0.9),
+                effective_budget_gib: ws_gib,
+                detail: "Apple9 family, Metal 3, UMA".into(),
+                cuda_cc: None,
+            }],
+            matched_target_id: Some("apple-silicon"),
+            notes: Vec::new(),
+        }
+    }
+
+    fn mock_cuda_pair(name: &str, vram_gib: f64, cc: (i32, i32), target: &'static str, count: usize) -> HostInfo {
+        let gpus = (0..count)
+            .map(|i| DetectedGpu {
+                index: i,
+                name: name.into(),
+                vendor: GpuVendor::Nvidia,
+                backend: BackendKind::Cuda,
+                is_integrated: false,
+                vram_total_gib: vram_gib,
+                vram_free_gib: Some(vram_gib - 0.5),
+                effective_budget_gib: vram_gib,
+                detail: format!("sm_{}{}", cc.0, cc.1),
+                cuda_cc: Some(cc),
+            })
+            .collect();
+        HostInfo {
+            os: "Linux".into(),
+            os_version: Some("Ubuntu 24.04".into()),
+            arch: "x86_64".into(),
+            cpu_model: Some("AMD Ryzen 9".into()),
+            ram_total_gib: 64.0,
+            ram_available_gib: Some(54.0),
+            gpus,
+            matched_target_id: Some(target),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mac_16gb_fits_small_models_and_asr_but_not_qwen4_q8() {
+        let host = mock_mac(16.0, 11.5);
+        let entries = evaluate_fit(&host, &ProbeOptions::default());
+        assert!(entries.iter().any(|e| e.model.id == "qwen35-4b" && e.status.runnable()));
+        assert!(entries.iter().any(|e| e.model.id == "flint-v1.1" && e.quant.name == "IQ4_XS" && e.status.runnable()));
+        assert!(entries.iter().any(|e| e.model.kind == ModelKind::Asr && e.status.runnable()));
+        assert!(!entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0"));
+    }
+
+    #[test]
+    fn dual_5060ti_unlocks_tp2_for_qwen4_nvfp4() {
+        let host = mock_cuda_pair("RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 2);
+        let entries = evaluate_fit(&host, &ProbeOptions::default());
+        let qwen4_nvfp4 = entries
+            .iter()
+            .find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4")
+            .expect("Qwen4 NVFP4 should fit with TP=2 on 2x 16GB RTX 5060 Ti");
+        assert_eq!(qwen4_nvfp4.tp, 2);
+        assert!(qwen4_nvfp4.status.runnable());
+        assert!(qwen4_nvfp4.hint.contains("--tp 2"));
+    }
+
+    #[test]
+    fn render_probe_json_and_text_split_llm_and_asr() {
+        let host = mock_mac(64.0, 48.0);
+        let text = render_probe(&host, &ProbeOptions::default()).unwrap();
+        assert!(text.contains("LLM Models"));
+        assert!(text.contains("ASR Models"));
+        assert!(text.contains("Qwen4-35B-A3B"));
+        assert!(text.contains("Whisper Large v3"));
+
+        let json_str = render_probe(
+            &host,
+            &ProbeOptions {
+                json: true,
+                ..ProbeOptions::default()
+            },
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(v["matched_target"]["id"], "apple-silicon");
+        assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
+        let asr_rows = v["models"]["asr"].as_array().unwrap();
+        assert_eq!(asr_rows.len(), 12); // 3 ASR models x 4 quants
+        let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
+        asr_models.sort_unstable();
+        asr_models.dedup();
+        assert_eq!(asr_models.len(), 3);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_live_host_probe_succeeds() {
+        let host = detect_host();
+        assert_eq!(host.os, "macOS");
+        assert!(host.ram_total_gib > 4.0);
+        assert!(host.ram_available_gib.unwrap_or(0.0) > 0.0);
+    }
+}

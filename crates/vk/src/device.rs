@@ -492,3 +492,93 @@ impl Gpu {
 
     pub fn note_buf_hotness(&self, _touches: &[(&Buf, u32)], _decay_shift: u32) {}
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VkDeviceKind {
+    Discrete,
+    Integrated,
+    Virtual,
+    Cpu,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct VkDeviceProbe {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub device_type: VkDeviceKind,
+    pub api_version: (u32, u32, u32),
+    pub device_local_bytes: u64,
+    pub host_visible_bytes: u64,
+    pub total_heap_bytes: u64,
+    pub max_mem_alloc_bytes: u64,
+    pub has_coopmat_ext: bool,
+}
+
+/// Lightweight Vulkan physical-device enumeration without creating a logical device,
+/// queues, or pipelines. Used by `lunatic-local probe`.
+pub fn enumerate_devices() -> Result<Vec<VkDeviceProbe>> {
+    unsafe {
+        let entry = ash::Entry::load()?;
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"lunatic-local-probe")
+            .api_version(vk::make_api_version(0, 1, 3, 0));
+        let instance = entry.create_instance(
+            &vk::InstanceCreateInfo::default().application_info(&app_info),
+            None,
+        )?;
+        let physicals = instance.enumerate_physical_devices()?;
+        let mut out = Vec::with_capacity(physicals.len());
+        for physical in physicals {
+            let props = instance.get_physical_device_properties(physical);
+            let mem_props = instance.get_physical_device_memory_properties(physical);
+            let mut m3 = vk::PhysicalDeviceMaintenance3Properties::default();
+            {
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m3);
+                instance.get_physical_device_properties2(physical, &mut p2);
+            }
+            let exts = instance.enumerate_device_extension_properties(physical).unwrap_or_default();
+            let has_coopmat_ext = exts.iter().any(|e| {
+                CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::cooperative_matrix::NAME
+            });
+            let heap_count = (mem_props.memory_heap_count as usize).min(mem_props.memory_heaps.len());
+            let mut device_local_bytes = 0u64;
+            let mut host_visible_bytes = 0u64;
+            let mut total_heap_bytes = 0u64;
+            for h in &mem_props.memory_heaps[..heap_count] {
+                total_heap_bytes = total_heap_bytes.saturating_add(h.size);
+                if h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                    device_local_bytes = device_local_bytes.max(h.size);
+                } else {
+                    host_visible_bytes = host_visible_bytes.max(h.size);
+                }
+            }
+            let device_type = match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => VkDeviceKind::Discrete,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => VkDeviceKind::Integrated,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => VkDeviceKind::Virtual,
+                vk::PhysicalDeviceType::CPU => VkDeviceKind::Cpu,
+                _ => VkDeviceKind::Other,
+            };
+            out.push(VkDeviceProbe {
+                name: cstr(&props.device_name),
+                vendor_id: props.vendor_id,
+                device_id: props.device_id,
+                device_type,
+                api_version: (
+                    vk::api_version_major(props.api_version),
+                    vk::api_version_minor(props.api_version),
+                    vk::api_version_patch(props.api_version),
+                ),
+                device_local_bytes,
+                host_visible_bytes,
+                total_heap_bytes,
+                max_mem_alloc_bytes: m3.max_memory_allocation_size,
+                has_coopmat_ext,
+            });
+        }
+        instance.destroy_instance(None);
+        Ok(out)
+    }
+}

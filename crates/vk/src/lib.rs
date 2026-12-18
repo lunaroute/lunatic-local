@@ -10,7 +10,7 @@ mod pipe;
 mod metal;
 
 #[cfg(not(target_os = "macos"))]
-pub use device::{CoopMatCaps, Gpu};
+pub use device::{enumerate_devices, CoopMatCaps, Gpu, VkDeviceKind, VkDeviceProbe};
 #[cfg(not(target_os = "macos"))]
 pub use pipe::{Buf, Item, Pipe, RecordedCmd};
 

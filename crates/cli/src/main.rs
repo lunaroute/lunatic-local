@@ -28,6 +28,8 @@ fn open_or_build(model: &Path, align: u64) -> Result<sidecar::Sidecar> {
 fn usage() -> ! {
     eprintln!(
         "usage:
+  lunatic-local probe [--ctx N] [--slots N] [--type llm|asr] [--all] [--json]
+  lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
   lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
@@ -85,6 +87,33 @@ fn main() -> Result<()> {
     let positional = lunatic_local::parse_positional(&args, lunatic_local::BOOL_FLAGS);
 
     match positional.first().copied() {
+        Some("catalog") => {
+            let kind = flag_str("--type")
+                .map(|s| lunatic_local::catalog::ModelKind::parse(&s))
+                .transpose()?;
+            let filter = lunatic_local::catalog::CatalogFilter {
+                hardware: flag_str("--hardware"),
+                kind,
+                model: flag_str("--model"),
+                all_quants: args.iter().any(|a| a == "--all-quants"),
+                json: args.iter().any(|a| a == "--json"),
+            };
+            print!("{}", lunatic_local::catalog::render_catalog(&filter)?);
+        }
+        Some("probe") => {
+            let kind = flag_str("--type")
+                .map(|s| lunatic_local::catalog::ModelKind::parse(&s))
+                .transpose()?;
+            let opts = lunatic_local::probe::ProbeOptions {
+                ctx: flag("--ctx", 8192) as u32,
+                slots: flag("--slots", 1) as u32,
+                kind,
+                show_all: args.iter().any(|a| a == "--all"),
+                json: args.iter().any(|a| a == "--json"),
+            };
+            let host = lunatic_local::probe::detect_host();
+            print!("{}", lunatic_local::probe::render_probe(&host, &opts)?);
+        }
         Some("sidecar") => {
             let model = positional.get(2).context("model path required")?;
             let align = flag("--align", DEFAULT_SIDECAR_ALIGN);

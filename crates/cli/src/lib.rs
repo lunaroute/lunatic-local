@@ -5,6 +5,8 @@ pub mod asr;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub mod asr_http;
 pub mod budget;
+pub mod catalog;
+pub mod probe;
 
 pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
@@ -23,11 +25,16 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--kv-fp8",
     "--ple-gpu",
     "--ple-cpu",
+    "--all-quants",
+    "--all",
+    "--json",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpTopic {
     Overview,
+    Catalog,
+    Probe,
     Serve,
     Info,
     Bench,
@@ -37,6 +44,8 @@ pub enum HelpTopic {
 
 fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
     match cmd {
+        "catalog" => Some(HelpTopic::Catalog),
+        "probe" => Some(HelpTopic::Probe),
         "serve" => Some(HelpTopic::Serve),
         "info" => Some(HelpTopic::Info),
         "bench" => Some(HelpTopic::Bench),
@@ -71,6 +80,8 @@ USAGE:
   lunatic-local <COMMAND> [OPTIONS]
 
 COMMANDS:
+  probe [OPTIONS]                 Detect this machine's hardware & list runnable models/quantizations (LLM & ASR)
+  catalog [OPTIONS]               List all supported hardware targets, models (LLM & ASR) & quantizations
   serve <model.gguf | ckpt_dir>   Start the local HTTP server (OpenAI, Anthropic & SystemOne APIs)
   info <model.gguf>               Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
@@ -112,6 +123,14 @@ HTTP ENDPOINTS (`lunatic-local serve`):
   POST /v1/decisions              OpenAI Decisions API (`predicate`, `choice`, `score`) with shared-prefix caching
 
 EXAMPLES:
+  # Detect this machine's GPU/RAM and see which LLMs & ASR models can run here
+  lunatic-local probe
+  lunatic-local probe --ctx 16384 --json
+
+  # Browse all supported hardware targets, models, and quantizations
+  lunatic-local catalog
+  lunatic-local catalog --hardware apple-silicon --type llm
+
   # Check memory footprint for 8K context before serving
   lunatic-local info Qwen3.5-4B-IQ4_XS.gguf --ctx 8192
 
@@ -127,6 +146,45 @@ EXAMPLES:
   lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --devices 0,1 --port 8080 --ctx 32768
 
 See `AGENTS.md` (included in release archives) for complete HTTP JSON schemas and automation patterns.
+"
+        ),
+        HelpTopic::Catalog => format!(
+            "{ver} — `catalog` command
+
+USAGE:
+  lunatic-local catalog [OPTIONS]
+
+DESCRIPTION:
+  Lists all supported hardware targets (macOS & Linux), all supported models grouped by type
+  (LLM and ASR), and the relevant/recommended quantizations for each (hardware, model) pair.
+
+OPTIONS:
+  --hardware <ID>                 Filter by hardware target ID or name substring
+                                  (e.g. apple-silicon, nvidia-blackwell, nvidia-dgx-spark,
+                                   nvidia-ampere, amd-rdna-apu, amd-rdna-dgpu, intel-arc)
+  --type <llm|asr>                Filter by model type
+  --model <NAME>                  Filter by model ID or name substring
+  --all-quants                    Include full 23-format .qsc support summary per hardware target
+  --json                          Emit machine-readable JSON
+"
+        ),
+        HelpTopic::Probe => format!(
+            "{ver} — `probe` command
+
+USAGE:
+  lunatic-local probe [OPTIONS]
+
+DESCRIPTION:
+  Detects the current machine's OS, CPU, system RAM, GPUs (Apple Silicon Metal, NVIDIA CUDA
+  multi-GPU / DGX Spark UMA, AMD RDNA Vulkan RADV, Intel Arc Vulkan ANV), and effective GPU
+  memory budget, then lists every LLM and ASR model + quantization that can run on this hardware.
+
+OPTIONS:
+  --ctx <TOKENS>                  Context length for LLM fit estimate [default: 8192]
+  --slots <N>                     Concurrent KV slots for fit estimate [default: 1]
+  --type <llm|asr>                Filter output by model type
+  --all                           Also display models/quantizations that exceed memory (with shortfall)
+  --json                          Emit machine-readable JSON (ideal for agents & automation)
 "
         ),
         HelpTopic::Serve => format!(

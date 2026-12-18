@@ -35,14 +35,17 @@ A `lunatic-local` release archive contains:
 
 ## 2. Recommended Agent Workflow (Step-by-Step)
 
-### Step 1: Discover CLI Options & Verify Version
+### Step 1: Probe Hardware & Discover Runnable Models (`lunatic-local probe` / `catalog`)
+Before selecting or downloading a model on an unfamiliar machine, run `probe` to detect the exact hardware (Apple Silicon unified memory + Metal working set, NVIDIA CUDA GPU count/SM/VRAM, or AMD/Intel Vulkan GPU + UMA/TTM memory) and see which LLM and ASR models + quantizations actually fit:
 ```bash
 ./lunatic-local --version
-./lunatic-local --help
-./lunatic-local serve --help
+./lunatic-local probe              # human-readable table of detected hardware & runnable LLMs/ASR
+./lunatic-local probe --json       # machine-readable JSON (best for agents/orchestrators)
+./lunatic-local probe --ctx 16384  # test fit at a larger context window
+./lunatic-local catalog            # browse all supported hardware targets, models & quantizations
 ```
 
-### Step 2: Check Memory Budget Before Loading (`lunatic-local info`)
+### Step 2: Check Exact GGUF Memory Budget Before Loading (`lunatic-local info`)
 Always run `info` before `serve` on an unfamiliar machine or context size to confirm `total GiB` fits within `GPU heap GiB`:
 ```bash
 ./lunatic-local info /path/to/model.gguf --ctx 8192 --slots 1
@@ -88,6 +91,8 @@ curl -fsS http://127.0.0.1:8080/v1/models
 
 ### Step 4: Clean Shutdown
 Send `SIGTERM` (`kill "$SERVER_PID"`) when finished so GPU/UMA residency sets and sockets close cleanly.
+
+> **Maintainer / Agent Note (Catalog & Probe Parity):** Whenever a new model, model architecture, ASR backend, quantization profile, or hardware target is added to `lunatic-local`, update `crates/cli/src/catalog.rs` (hardware targets, model specs, quantizations) and `crates/cli/src/probe.rs` (hardware detection / target matching) in the same change so `lunatic-local catalog` and `lunatic-local probe` remain accurate.
 
 ---
 
