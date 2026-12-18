@@ -29,16 +29,17 @@
 
 ### Headline Numbers
 
-| Platform | Workload | Result |
-|---|---|---|
-| **Apple M4 (Metal 4)** | Qwen3.5-4B decode | **99.8%** of DRAM ceiling (`96.2 / 96.4 GB/s`) |
-| **Apple M4 Max (Metal 4)** | Nemotron-3.5-Lightning-30B (`Q4_K_M`) | **212 tok/s** MTP+Burst (`2.24× llama.cpp`) · **1,530 tok/s** prefill |
-| **Apple M4 Max (Metal 4)** | `/v1/systemone` batched · Decision-8B | **3.5–5× faster** (`BAT = 100.0`) · **93.3%** JevBench (`Brier 0.0314`) |
-| **NVIDIA RTX 5090 (CUDA)** | Qwen4-35B-A3B (`--slots 64`, DFlash2) | **6,511 tok/s** aggregate · **1,130 tok/s** single-stream |
-| **AMD RDNA 3.5 (Vulkan)** | Radeon 890M / Strix Halo | **90.2%** DRAM ceiling · 128K ctx · Wave32 Vision &amp; Whisper |
-| **Intel Arc B390 (Vulkan)** | Qwen3.6-35B-A3B / Flint v1.1 | **73–108 tok/s** lossless burst · XMX ViT vision |
+| Platform | Workload | `lunatic-local` | What It Beats |
+|---|---|---|---|
+| **Apple M4 Max (Metal 4)** | Nemotron-3.5-Lightning-30B (`Q4_K_M`) | **212 tok/s** MTP+Burst · **1,530 tok/s** prefill | **2.24× `llama.cpp`** decode (`95 tok/s`) · **1.08×** prefill |
+| **Apple M4 Max (Metal 4)** | Nemotron-3-Nano-4B (`Q8_0` Burst) | **292 tok/s** decode · **1,536 tok/s** prefill | **3.51× `llama.cpp`** (`83 tok/s`) · **1.17–1.24× `mlx-lm`** prefill |
+| **Apple M4 Max (Metal 4)** | `/v1/systemone` multi-question decisions | **194 ms** (`Q=5`) · **93.3%** Decision-8B | **3.5–5.0× faster** than sequential (bit-identical, `BAT = 100.0`) |
+| **Apple M4 (16 GB, Metal 4)** | Qwen3.5-4B (`IQ4_XS`) decode | **96.2 GB/s** | **99.8%** of M4's physical DRAM ceiling (`96.4 GB/s`) |
+| **NVIDIA RTX 5090 (CUDA)** | Qwen4-35B-A3B (`DFlash2`) | **1,130 tok/s** `c=1` · **6,511 tok/s** `c=64` | Zero `cuBLAS` / `NCCL` · 64-stream batched speculative decode |
+| **Intel Arc B390 (Vulkan)** | Decode bandwidth · Qwen3.6 / Flint burst | **103.5 GB/s** · **73–108 tok/s** | **1.26× `llama.cpp`** (`82 GB/s`) · **2.2–2.4×** over plain decode |
+| **AMD RDNA 3.5 (Vulkan)** | Radeon 890M / Strix Halo | **90.2%** DRAM ceiling · **127 tok/s** burst | Up to **128K** ctx · native Wave32 Vision &amp; Whisper |
 
-*Full benchmark tables & tuning flags: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · Per-model guides: **[recipes/](recipes/)**.*
+*Full benchmark tables &amp; methodology: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · Per-model guides: **[recipes/](recipes/)**.*
 
 ---
 
