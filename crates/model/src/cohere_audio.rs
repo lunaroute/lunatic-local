@@ -6,7 +6,9 @@
 
 use anyhow::{bail, Context, Result};
 use std::f32::consts::PI;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const N_FFT: usize = 512;
@@ -23,8 +25,121 @@ pub const MIN_ENERGY_WIN_SAMPLES: usize = 1600; // 100ms
 
 /// Load a WAV file as mono `f32` PCM resampled to 16 kHz (`[-1.0, 1.0]`).
 pub fn load_wav_16k_mono(path: &Path) -> Result<(Vec<f32>, f64)> {
-    let bytes = std::fs::read(path).with_context(|| format!("read WAV {}", path.display()))?;
-    decode_wav_16k_mono(&bytes)
+    let bytes = std::fs::read(path).with_context(|| format!("read audio {}", path.display()))?;
+    decode_audio_16k_mono(&bytes)
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn sniff_audio_ext(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return "wav";
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return "m4a";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return "ogg";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        return "flac";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"\x1a\x45\xdf\xa3" {
+        return "webm";
+    }
+    if (bytes.len() >= 3 && &bytes[0..3] == b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        return "mp3";
+    }
+    "bin"
+}
+
+fn make_temp_path(ext: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("lunatic-asr-{}-{n}.{ext}", std::process::id()))
+}
+
+/// Decode any audio payload (WAV natively in pure Rust; MP3, M4A/MP4 incl. AAC & AMR-NB,
+/// OGG/Opus, FLAC, WebM via `ffmpeg` or macOS `afconvert`) into 16 kHz mono `f32` PCM.
+pub fn decode_audio_16k_mono(bytes: &[u8]) -> Result<(Vec<f32>, f64)> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return decode_wav_16k_mono(bytes);
+    }
+    if bytes.is_empty() {
+        bail!("empty audio payload");
+    }
+
+    // Write to a seekable temp file so non-faststart MP4/M4A (moov at EOF, e.g. Android MediaRecorder)
+    // decodes cleanly in both ffmpeg and macOS afconvert.
+    let ext = sniff_audio_ext(bytes);
+    let in_path = make_temp_path(ext);
+    std::fs::write(&in_path, bytes).with_context(|| format!("write temp audio {}", in_path.display()))?;
+    let _in_guard = TempFileGuard(in_path.clone());
+
+    let mut errs: Vec<String> = Vec::new();
+
+    // 1. Try `ffmpeg` (handles MP3, M4A/AAC, M4A/AMR-NB, OGG/Opus, WebM, FLAC on Linux & macOS).
+    match Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(&in_path)
+        .args(["-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1"])
+        .output()
+    {
+        Ok(out) if out.status.success() && out.stdout.len() >= 2 => {
+            let n = out.stdout.len() / 2;
+            let mut pcm = Vec::with_capacity(n);
+            for chunk in out.stdout.chunks_exact(2) {
+                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32;
+                pcm.push(s * (1.0 / 32768.0));
+            }
+            let dur = pcm.len() as f64 / SAMPLE_RATE as f64;
+            return Ok((pcm, dur));
+        }
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            errs.push(format!("ffmpeg: {}", if msg.is_empty() { "empty output" } else { &msg }));
+        }
+        Err(e) => errs.push(format!("ffmpeg unavailable: {e}")),
+    }
+
+    // 2. macOS built-in fallback: `/usr/bin/afconvert` (handles M4A/AAC, M4A/AMR-NB, MP3, CAF, AIFF).
+    #[cfg(target_os = "macos")]
+    {
+        let out_path = make_temp_path("wav");
+        let _out_guard = TempFileGuard(out_path.clone());
+        match Command::new("/usr/bin/afconvert")
+            .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
+            .arg(&in_path)
+            .arg(&out_path)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                if let Ok(wav_bytes) = std::fs::read(&out_path) {
+                    if let Ok(res) = decode_wav_16k_mono(&wav_bytes) {
+                        return Ok(res);
+                    }
+                }
+                errs.push("afconvert produced unreadable WAV".to_string());
+            }
+            Ok(out) => {
+                let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                errs.push(format!("afconvert: {}", if msg.is_empty() { "failed" } else { &msg }));
+            }
+            Err(e) => errs.push(format!("afconvert unavailable: {e}")),
+        }
+    }
+
+    bail!(
+        "unsupported non-WAV audio ({ext}); install `ffmpeg` to decode MP3/M4A/OGG/Opus/WebM ({})",
+        errs.join("; ")
+    )
 }
 
 pub fn decode_wav_16k_mono(bytes: &[u8]) -> Result<(Vec<f32>, f64)> {
@@ -477,5 +592,38 @@ mod tests {
         let chunks = split_audio_chunks(&long);
         assert!(chunks.len() >= 2);
         assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), long.len());
+    }
+
+    #[test]
+    fn decode_audio_handles_wav_and_m4a() {
+        let samples: Vec<i16> = (0..4000)
+            .map(|i| ((i as f32 * 0.15).sin() * 12_000.0) as i16)
+            .collect();
+        let wav = make_pcm16_wav(&samples, 16_000, 1);
+        let (pcm, dur) = decode_audio_16k_mono(&wav).unwrap();
+        assert_eq!(pcm.len(), 4000);
+        assert!((dur - 0.25).abs() < 1e-6);
+
+        // If macOS afconvert is available, encode to M4A/AAC and decode back via decode_audio_16k_mono.
+        #[cfg(target_os = "macos")]
+        {
+            let wav_p = make_temp_path("wav");
+            let m4a_p = make_temp_path("m4a");
+            let _g1 = TempFileGuard(wav_p.clone());
+            let _g2 = TempFileGuard(m4a_p.clone());
+            std::fs::write(&wav_p, &wav).unwrap();
+            let status = Command::new("/usr/bin/afconvert")
+                .args(["-f", "m4af", "-d", "aac"])
+                .arg(&wav_p)
+                .arg(&m4a_p)
+                .status();
+            if matches!(status, Ok(s) if s.success()) {
+                let m4a_bytes = std::fs::read(&m4a_p).unwrap();
+                assert_eq!(sniff_audio_ext(&m4a_bytes), "m4a");
+                let (pcm2, dur2) = decode_audio_16k_mono(&m4a_bytes).unwrap();
+                assert!(pcm2.len() >= 3000, "decoded M4A too short: {}", pcm2.len());
+                assert!(dur2 > 0.18 && dur2 < 0.45, "unexpected M4A duration: {dur2}");
+            }
+        }
     }
 }

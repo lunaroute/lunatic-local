@@ -4,7 +4,7 @@
 
 use anyhow::{bail, Context, Result};
 use model::cohere_asr::{estimate_word_timestamps, CohereTiming};
-use model::cohere_audio::{decode_wav_16k_mono, load_wav_16k_mono};
+use model::cohere_audio::{decode_audio_16k_mono, load_wav_16k_mono};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -161,7 +161,7 @@ fn handle_jsonl_line(
         load_wav_16k_mono(Path::new(p))?.0
     } else if let Some(b64) = v.get("wav_base64").and_then(|x| x.as_str()) {
         let bytes = decode_base64(b64)?;
-        decode_wav_16k_mono(&bytes)?.0
+        decode_audio_16k_mono(&bytes)?.0
     } else if let Some(b64) = v.get("pcm_s16le_base64").and_then(|x| x.as_str()) {
         let bytes = decode_base64(b64)?;
         decode_pcm_s16le(&bytes)
@@ -277,6 +277,13 @@ fn handle_conn(
             let mut response_format = qparams
                 .get("response_format")
                 .cloned()
+                .or_else(|| {
+                    qparams.get("output").and_then(|o| match o.as_str() {
+                        "txt" | "text" => Some("text".to_string()),
+                        "json" => Some("json".to_string()),
+                        _ => None,
+                    })
+                })
                 .unwrap_or_else(|| "json".to_string());
             let mut mode = qparams
                 .get("mode")
@@ -294,7 +301,7 @@ fn handle_conn(
                 leading_space_words = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
             }
 
-            let pcm_res = if let Some(boundary) = extract_boundary(ct) {
+            let pcm_res = if let Some(boundary) = extract_boundary_or_sniff(ct, &body) {
                 let fields = parse_multipart(&body, &boundary);
                 if let Some(v) = fields.get("language").or_else(|| fields.get("lang")) {
                     if let Ok(s) = std::str::from_utf8(v) {
@@ -329,8 +336,8 @@ fn handle_conn(
                         leading_space_words = matches!(s.trim(), "1" | "true" | "TRUE" | "yes");
                     }
                 }
-                if let Some(audio_bytes) = fields.get("file") {
-                    decode_wav_16k_mono(audio_bytes).map(|(p, _)| p)
+                if let Some(audio_bytes) = fields.get("file").or_else(|| fields.get("audio_file")) {
+                    decode_audio_16k_mono(audio_bytes).map(|(p, _)| p)
                 } else {
                     Err(anyhow::anyhow!("multipart body missing 'file' field"))
                 }
@@ -341,7 +348,7 @@ fn handle_conn(
                     Ok(decode_pcm_s16le(&body))
                 }
             } else {
-                decode_wav_16k_mono(&body).map(|(p, _)| p)
+                decode_audio_16k_mono(&body).map(|(p, _)| p)
             };
 
             let pcm = match pcm_res {
@@ -462,6 +469,24 @@ pub fn extract_boundary(ct: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Extract `boundary=` from `Content-Type`, or sniff it from the first `--<boundary>\r\n`
+/// line of the body when a client (e.g. `triggered-whisper` / OkHttp with manual
+/// `Content-Type: multipart/form-data`) omits the `boundary=` parameter.
+pub fn extract_boundary_or_sniff(ct: &str, body: &[u8]) -> Option<String> {
+    if let Some(b) = extract_boundary(ct) {
+        return Some(b);
+    }
+    if !ct.to_ascii_lowercase().contains("multipart/form-data") || !body.starts_with(b"--") {
+        return None;
+    }
+    let line_end = body.iter().position(|&b| b == b'\r' || b == b'\n')?;
+    let candidate = std::str::from_utf8(&body[2..line_end]).ok()?.trim();
+    if candidate.is_empty() || candidate.ends_with("--") {
+        return None;
+    }
+    Some(candidate.to_string())
 }
 
 pub fn parse_multipart<'a>(body: &'a [u8], boundary: &str) -> HashMap<String, &'a [u8]> {
@@ -594,6 +619,10 @@ mod tests {
         let fields = parse_multipart(body.as_bytes(), &b);
         assert_eq!(fields.get("language").copied(), Some(&b"en"[..]));
         assert_eq!(fields.get("file").copied(), Some(&b"RIFF1234"[..]));
+
+        // Clients like triggered-whisper send `Content-Type: multipart/form-data` without `boundary=`.
+        let sniffed = extract_boundary_or_sniff("multipart/form-data", body.as_bytes()).unwrap();
+        assert_eq!(sniffed, "----WebKitFormBoundary7MA4YWxkTrZu0gW");
     }
 
     #[test]
