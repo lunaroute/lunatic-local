@@ -10,7 +10,7 @@ layout(binding=2) buffer C { float c[]; };
 layout(binding=3) buffer D { float d[]; };
 layout(binding=4) buffer E { float e[]; };
 layout(binding=5) buffer F { float f[]; };
-layout(binding=6) readonly buffer Frame { uint start; uint tokens[]; };
+layout(binding=6) readonly buffer Frame { uint start; uint count; uint tokens[]; };
 layout(binding=0) readonly buffer Codes { uint codes[]; };
 layout(binding=1) readonly buffer Params { uint params[]; };
 layout(binding=1) buffer Bytes { uint packed_q[]; };
@@ -35,12 +35,13 @@ void main() {
         uint w=codes[block*32+(j/2)*8+(i%32)/4];
         uint q=(w>>((i%4)*8+(j%2)*4))&15;
         c[base+i]=dm.x*float(sc*q)-dm.y*float(mn);
-    } else if(OP==1 || OP==2 || OP==3) { // embedding, weighted pre-norm, post-norm + residual
+    } else if(OP==1 || OP==2 || OP==3 || OP==9) { // embedding, weighted pre-norm, post-norm + residual, last row
+        uint src=OP==9 ? (count-1)*pc.width : base;
         float sum=0;
-        for(uint j=t;j<pc.width;j+=128) sum+=a[base+j]*a[base+j];
+        for(uint j=t;j<pc.width;j+=128) sum+=a[src+j]*a[src+j];
         float inv=rms(sum,pc.width,OP==3 ? 1e-8 : 1e-5);
         for(uint j=t;j<pc.width;j+=128) {
-            float x=a[base+j]*inv;
+            float x=a[src+j]*inv;
             if(OP!=1) x*=b[j];
             if(OP==3) x+=c[base+j];
             c[base+j]=x;

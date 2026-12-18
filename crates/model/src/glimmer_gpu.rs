@@ -123,114 +123,343 @@ impl GlimmerConfig {
         Ok(self
             .local
             .iter()
-            .map(|&local| u64::from(if local { ctx.min(WINDOW) } else { ctx }) * u64::from(KV) * 4)
+            .map(|&local| {
+                u64::from(if local {
+                    ctx.min(WINDOW + CHUNK - 1)
+                } else {
+                    ctx
+                }) * u64::from(KV)
+                    * 4
+            })
             .sum())
     }
 }
 
 use sidecar::Sidecar;
-use vk::{Buf,Gpu,Item,Pipe,RecordedCmd};
+use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
-struct Step { pipe: Pipe, push: Vec<u8>, x:u32, y:u32 }
+const CHUNK: u32 = 256;
+const TILE: u32 = 128;
+const EXACT: u32 = 8;
+enum Batch {
+    Rows,
+    Skip,
+    Matrix {
+        xmx: Pipe,
+        exact: Pipe,
+        pc: [u32; 5],
+    },
+}
+struct Step {
+    pipe: Pipe,
+    push: Vec<u8>,
+    x: u32,
+    batch: Batch,
+}
 
 pub struct GlimmerGpu {
     cmd: RecordedCmd,
-    _steps: Vec<Step>,
+    steps: Vec<Step>,
+    head: usize,
     _weights: Vec<Buf>,
     frame: Buf,
     logits: Buf,
-    ctx:u32,
-    next:u32,
+    ctx: u32,
+    next: u32,
 }
 
 impl GlimmerGpu {
-    pub fn new(g:&Gguf,sc:&Sidecar,gpu:&Gpu,ctx:u32)->Result<Self>{
-        let cfg=GlimmerConfig::from_gguf(g)?;
-        ensure!(gpu.props.vendor_id==0x8086 && gpu.coopmat.supported && gpu.coopmat.f16_m==8 && gpu.required_subgroup_size==Some(32),"Glimmer requires Intel XMX and SIMD32");
-        ensure!(!sc.needs_rebuild(g),"stale Glimmer sidecar");
-        let need=cfg.kv_bytes(ctx)?+sc.raw_bytes().len() as u64+(64<<20);
-        ensure!(need<=gpu.device_local_heap_bytes(),"Glimmer requires {need} bytes on GPU");
-        let mut keep=vec![];
-        let mut weights=std::collections::HashMap::new();
+    pub fn new(g: &Gguf, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
+        let cfg = GlimmerConfig::from_gguf(g)?;
+        ensure!(
+            gpu.props.vendor_id == 0x8086
+                && gpu.coopmat.supported
+                && gpu.coopmat.f16_m == 8
+                && gpu.required_subgroup_size == Some(32),
+            "Glimmer requires Intel XMX and SIMD32"
+        );
+        ensure!(!sc.needs_rebuild(g), "stale Glimmer sidecar");
+        let need = cfg.kv_bytes(ctx)? + sc.raw_bytes().len() as u64 + (128 << 20);
+        ensure!(
+            need <= gpu.device_local_heap_bytes(),
+            "Glimmer requires {need} bytes on GPU"
+        );
+        let mut keep = vec![];
+        let mut weights = std::collections::HashMap::new();
         for t in &g.tensors {
-            let e=sc.tensor(&t.name).context("missing Glimmer weight in sidecar")?;
-            ensure!(e.dims==t.dims && e.canonical==quant::Canonical::from_ggml(t.ty.context("invalid GGUF type")?).context("unsupported GGUF type")? && e.codes_len+e.params_len==t.nbytes,"invalid sidecar weight {}",t.name);
-            weights.insert(t.name.as_str(),keep.len());
-            keep.push(kernels::upload_sidecar_stream(gpu,sc,e.codes_off,sc.codes(e))?);
-            if e.params_len!=0 { keep.push(kernels::upload_sidecar_stream(gpu,sc,e.params_off,sc.params(e))?); }
+            let e = sc
+                .tensor(&t.name)
+                .context("missing Glimmer weight in sidecar")?;
+            ensure!(
+                e.dims == t.dims
+                    && e.canonical
+                        == quant::Canonical::from_ggml(t.ty.context("invalid GGUF type")?)
+                            .context("unsupported GGUF type")?
+                    && e.codes_len + e.params_len == t.nbytes,
+                "invalid sidecar weight {}",
+                t.name
+            );
+            weights.insert(t.name.as_str(), keep.len());
+            keep.push(kernels::upload_sidecar_stream(
+                gpu,
+                sc,
+                e.codes_off,
+                sc.codes(e),
+            )?);
+            if e.params_len != 0 {
+                keep.push(kernels::upload_sidecar_stream(
+                    gpu,
+                    sc,
+                    e.params_off,
+                    sc.params(e),
+                )?);
+            }
             sc.advise_dontneed(e);
         }
-        let frame=gpu.alloc(8)?;
-        let logits=gpu.alloc(VOCAB as u64*4)?;
-        let alloc=|n:u32|gpu.alloc(n as u64*4);
-        let h=alloc(H)?; let x=alloc(H)?; let res=alloc(H)?;
-        let q=alloc(Q)?; let k=alloc(KV)?; let v=alloc(KV)?;
-        let gate=alloc(FF)?;let up=alloc(FF)?;let tmp=alloc(FF)?;
-        let q8=alloc(FF/4)?;let sa=alloc(FF/32)?;
-        let mut steps=vec![];
-        let mut caches=vec![];
-        let weight=|name:&str|&keep[weights[name]];
-        let op=|op:u32,groups:u32,pc:[u32;3],bufs:[&Buf;6]|->Result<Step>{
-            let [a,b,c,d,e,f]=bufs;
-            let pipe=gpu.new_pipe(kernels::GLIMMER_SPV,&[a,b,c,d,e,f,&frame],12,128,&[(0,op)])?;
-            Ok(Step{pipe,push:bytemuck::bytes_of(&pc).to_vec(),x:groups,y:1})
+        let frame = gpu.alloc(u64::from(CHUNK + 2) * 4)?;
+        let logits = gpu.alloc(VOCAB as u64 * 4)?;
+        let alloc = |n: u32| gpu.alloc(u64::from(n) * 4 * u64::from(CHUNK));
+        let h = alloc(H)?;
+        let x = alloc(H)?;
+        let res = alloc(H)?;
+        let q = alloc(Q)?;
+        let k = alloc(KV)?;
+        let v = alloc(KV)?;
+        let gate = alloc(FF)?;
+        let up = alloc(FF)?;
+        let tmp = alloc(FF)?;
+        let q8 = gpu.alloc(u64::from(FF * EXACT))?;
+        let sa = gpu.alloc(u64::from(FF * EXACT / 8))?;
+        let mut steps = vec![];
+        let mut caches = vec![];
+        let weight = |name: &str| &keep[weights[name]];
+        let op = |op: u32, groups: u32, pc: [u32; 3], bufs: [&Buf; 6]| -> Result<Step> {
+            let [a, b, c, d, e, f] = bufs;
+            let pipe = gpu.new_pipe(
+                kernels::GLIMMER_SPV,
+                &[a, b, c, d, e, f, &frame],
+                12,
+                128,
+                &[(0, op)],
+            )?;
+            Ok(Step {
+                pipe,
+                push: bytemuck::bytes_of(&pc).to_vec(),
+                x: groups,
+                batch: if op == 4 { Batch::Skip } else { Batch::Rows },
+            })
         };
-        let simple=|id:u32,n:u32,a:&Buf,b:&Buf,c:&Buf|op(id,if matches!(id,1..=3){1}else{n.div_ceil(128)},[n,0,0],[a,b,c,&x,&x,&x]);
-        let quant=|src:&Buf,n:u32|simple(4,n,src,&q8,&sa);
-        let mv=|name:&str,out:&Buf|->Result<Step>{
-            let i=weights[name];
-            let e=sc.tensor(name).context("missing matrix")?;
-            let n=e.dims[1] as u32; let nb=e.dims[0] as u32/256;
-            let pipe=kernels::inkling::pipe_kq_contig_m(gpu,quant::Canonical::Q4K,1,&keep[i],&keep[i+1],&q8,&sa,out)?;
-            Ok(Step{pipe,push:bytemuck::bytes_of(&[n,nb]).to_vec(),x:n.div_ceil(8),y:1})
+        let simple = |id: u32, n: u32, a: &Buf, b: &Buf, c: &Buf| {
+            op(
+                id,
+                if matches!(id, 1..=3) {
+                    1
+                } else {
+                    n.div_ceil(128)
+                },
+                [n, 0, 0],
+                [a, b, c, &x, &x, &x],
+            )
         };
-        let emb=weights["token_embd.weight"];
-        steps.push(simple(0,H,&keep[emb],&keep[emb+1],&x)?);
-        steps.push(simple(1,H,&x,&x,&h)?);
-        for (i,&local) in cfg.local.iter().enumerate(){
-            let name=|s:&str|format!("blk.{i}.{s}.weight");
-            let norm=|s:&str|weight(&name(s));
-            let ring=if local{WINDOW.min(ctx)}else{ctx};
-            let cache=alloc(ring*KV)?;
-            let pc=[Q,ring,u32::from(local)];
-            steps.push(simple(2,H,&h,norm("attn_norm"),&x)?);
-            steps.push(quant(&x,H)?);
-            for (suffix,out) in [("attn_q",&q),("attn_k",&k),("attn_v",&v),("attn_gate",&gate)] {
-                steps.push(mv(&name(suffix),out)?);
+        let quant = |src: &Buf, n: u32| simple(4, n, src, &q8, &sa);
+        let mv = |name: &str, src: &Buf, out: &Buf| -> Result<Step> {
+            let i = weights[name];
+            let e = sc.tensor(name).context("missing matrix")?;
+            let n = e.dims[1] as u32;
+            let nb = e.dims[0] as u32 / 256;
+            let pipe = kernels::inkling::pipe_kq_contig_m(
+                gpu,
+                quant::Canonical::Q4K,
+                1,
+                &keep[i],
+                &keep[i + 1],
+                &q8,
+                &sa,
+                out,
+            )?;
+            let batch = if n == VOCAB {
+                Batch::Skip
+            } else {
+                use kernels::qwen4::{Q4_MM_Q4K, pipe_q4_mm};
+                let mm = pipe_q4_mm(
+                    gpu,
+                    Q4_MM_Q4K,
+                    false,
+                    0,
+                    TILE,
+                    TILE,
+                    &keep[i],
+                    &keep[i + 1],
+                    src,
+                    out,
+                    &x,
+                    &x,
+                )?;
+                let exact = kernels::inkling::pipe_kq_contig_m(
+                    gpu,
+                    quant::Canonical::Q4K,
+                    EXACT,
+                    &keep[i],
+                    &keep[i + 1],
+                    &q8,
+                    &sa,
+                    out,
+                )?;
+                Batch::Matrix {
+                    xmx: mm,
+                    exact,
+                    pc: [n, 0, nb * 256, 1, 0],
+                }
+            };
+            Ok(Step {
+                pipe,
+                push: bytemuck::bytes_of(&[n, nb]).to_vec(),
+                x: n.div_ceil(8),
+                batch,
+            })
+        };
+        let emb = weights["token_embd.weight"];
+        steps.push(simple(0, H, &keep[emb], &keep[emb + 1], &x)?);
+        steps.push(simple(1, H, &x, &x, &h)?);
+        for (i, &local) in cfg.local.iter().enumerate() {
+            let name = |s: &str| format!("blk.{i}.{s}.weight");
+            let norm = |s: &str| weight(&name(s));
+            // Keep the oldest query's window intact while scattering the whole chunk.
+            let ring = if local {
+                (WINDOW + CHUNK - 1).min(ctx)
+            } else {
+                ctx
+            };
+            let cache = gpu.alloc(u64::from(ring * KV) * 4)?;
+            let pc = [Q, ring, u32::from(local)];
+            steps.push(simple(2, H, &h, norm("attn_norm"), &x)?);
+            steps.push(quant(&x, H)?);
+            for (suffix, out) in [
+                ("attn_q", &q),
+                ("attn_k", &k),
+                ("attn_v", &v),
+                ("attn_gate", &gate),
+            ] {
+                steps.push(mv(&name(suffix), &x, out)?);
             }
-            steps.push(op(5,34,pc,[&q,&k,&v,norm("attn_q_norm"),&cache,norm("attn_k_norm")])?);
-            steps.push(op(6,8,pc,[&q,&gate,&tmp,&x,&cache,&x])?);
-            steps.push(quant(&tmp,Q)?);
-            steps.push(mv(&name("attn_output"),&res)?);
-            steps.push(simple(3,H,&res,norm("post_attention_norm"),&h)?);
-            steps.push(simple(2,H,&h,norm("ffn_norm"),&x)?);
-            steps.push(quant(&x,H)?);
-            steps.push(mv(&name("ffn_gate"),&gate)?);
-            steps.push(mv(&name("ffn_up"),&up)?);
-            steps.push(simple(7,FF,&gate,&up,&tmp)?);
-            steps.push(quant(&tmp,FF)?);
-            steps.push(mv(&name("ffn_down"),&res)?);
-            steps.push(simple(3,H,&res,norm("post_ffw_norm"),&h)?);
+            steps.push(op(
+                5,
+                34,
+                pc,
+                [&q, &k, &v, norm("attn_q_norm"), &cache, norm("attn_k_norm")],
+            )?);
+            steps.push(op(6, 8, pc, [&q, &gate, &tmp, &x, &cache, &x])?);
+            steps.push(quant(&tmp, Q)?);
+            steps.push(mv(&name("attn_output"), &tmp, &res)?);
+            steps.push(simple(3, H, &res, norm("post_attention_norm"), &h)?);
+            steps.push(simple(2, H, &h, norm("ffn_norm"), &x)?);
+            steps.push(quant(&x, H)?);
+            steps.push(mv(&name("ffn_gate"), &x, &gate)?);
+            steps.push(mv(&name("ffn_up"), &x, &up)?);
+            steps.push(simple(7, FF, &gate, &up, &tmp)?);
+            steps.push(quant(&tmp, FF)?);
+            steps.push(mv(&name("ffn_down"), &tmp, &res)?);
+            steps.push(simple(3, H, &res, norm("post_ffw_norm"), &h)?);
             caches.push(cache);
         }
-        steps.push(simple(2,H,&h,weight("output_norm.weight"),&x)?);
-        steps.push(quant(&x,H)?);
-        steps.push(mv("output.weight",&logits)?);
-        steps.push(simple(8,VOCAB,&logits,&x,&x)?);
-        let items:Vec<_>=steps.iter().map(|s|Item::Dispatch2(&s.pipe,&s.push,s.x,s.y,true)).collect();
-        let cmd=gpu.record_items(&items)?;
+        let head = steps.len();
+        steps.push(op(
+            9,
+            1,
+            [H, 0, 0],
+            [&h, weight("output_norm.weight"), &x, &x, &x, &x],
+        )?);
+        steps.push(quant(&x, H)?);
+        steps.push(mv("output.weight", &x, &logits)?);
+        steps.push(simple(8, VOCAB, &logits, &x, &x)?);
+        let items: Vec<_> = steps
+            .iter()
+            .map(|s| Item::Dispatch2(&s.pipe, &s.push, s.x, 1, true))
+            .collect();
+        let cmd = gpu.record_items(&items)?;
         keep.extend(caches);
-        keep.extend([h,x,res,q,k,v,gate,up,tmp,q8,sa]);
-        Ok(Self{cmd,_steps:steps,_weights:keep,frame,logits,ctx,next:0})
+        keep.extend([h, x, res, q, k, v, gate, up, tmp, q8, sa]);
+        Ok(Self {
+            cmd,
+            steps,
+            head,
+            _weights: keep,
+            frame,
+            logits,
+            ctx,
+            next: 0,
+        })
     }
 
-    pub fn step_logits(&mut self,gpu:&Gpu,id:u32,pos:u32)->Result<Vec<f32>>{
-        ensure!(id<VOCAB && pos<self.ctx && (pos==0 || pos==self.next),"invalid Glimmer token or position");
-        gpu.write_buf(&self.frame,bytemuck::bytes_of(&[pos,id]))?;
+    pub fn prefill_logits(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
+        self.prefill(gpu, ids, false)
+    }
+
+    /// FP16 XMX prefill is faster but can change near-tied predictions vs Q8 GEMV.
+    pub fn prefill_xmx(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
+        self.prefill(gpu, ids, true)
+    }
+
+    fn prefill(&mut self, gpu: &Gpu, ids: &[u32], xmx: bool) -> Result<Vec<f32>> {
+        ensure!(
+            !ids.is_empty() && ids.len() <= self.ctx as usize && ids.iter().all(|&id| id < VOCAB),
+            "invalid Glimmer prompt"
+        );
+        self.next = 0;
+        let width = if xmx { CHUNK } else { EXACT };
+        for chunk in ids.chunks(width as usize) {
+            let n = chunk.len() as u32;
+            let mut frame = vec![self.next, n];
+            frame.extend_from_slice(chunk);
+            gpu.write_buf(&self.frame, bytemuck::cast_slice(&frame))?;
+            let mut items = Vec::with_capacity(self.steps.len());
+            let (body, head) = self.steps.split_at_mut(self.head);
+            for s in body {
+                match &mut s.batch {
+                    Batch::Skip if xmx => {}
+                    Batch::Rows | Batch::Skip => {
+                        items.push(Item::Dispatch2(&s.pipe, &s.push, s.x, n, true))
+                    }
+                    Batch::Matrix { exact, .. } if !xmx => {
+                        items.push(Item::Dispatch2(exact, &s.push, s.x, 1, true))
+                    }
+                    Batch::Matrix { xmx, pc, .. } => {
+                        pc[1] = n;
+                        items.push(Item::Dispatch2(
+                            xmx,
+                            bytemuck::bytes_of(pc),
+                            pc[0].div_ceil(TILE),
+                            n.div_ceil(TILE),
+                            true,
+                        ));
+                    }
+                }
+            }
+            if self.next + n == ids.len() as u32 {
+                items.extend(
+                    head.iter()
+                        .map(|s| Item::Dispatch2(&s.pipe, &s.push, s.x, 1, true)),
+                );
+            }
+            gpu.run_items(&items, 1)?;
+            self.next += n;
+        }
+        self.read_logits(gpu)
+    }
+
+    pub fn step_logits(&mut self, gpu: &Gpu, id: u32, pos: u32) -> Result<Vec<f32>> {
+        ensure!(
+            id < VOCAB && pos < self.ctx && (pos == 0 || pos == self.next),
+            "invalid Glimmer token or position"
+        );
+        gpu.write_buf(&self.frame, bytemuck::bytes_of(&[pos, 1, id]))?;
         gpu.submit_recorded(&self.cmd)?;
-        let mut out=vec![0f32;VOCAB as usize];
-        gpu.read_buf(&self.logits,bytemuck::cast_slice_mut(&mut out))?;
-        self.next=pos+1;
+        self.next = pos + 1;
+        self.read_logits(gpu)
+    }
+    fn read_logits(&self, gpu: &Gpu) -> Result<Vec<f32>> {
+        let mut out = vec![0f32; VOCAB as usize];
+        gpu.read_buf(&self.logits, bytemuck::cast_slice_mut(&mut out))?;
         Ok(out)
     }
 }
@@ -241,26 +470,62 @@ mod tests {
     #[test]
     #[ignore = "requires Intel Xe3, GLIMMER and sibling QSC"]
     fn glimmer_decode() -> Result<()> {
-        let g=Gguf::open(std::path::Path::new(&std::env::var("GLIMMER")?))?;
-        let sc=sidecar::Sidecar::open(&g.path.with_extension("qsc"))?;
-        let gpu=vk::Gpu::new()?;
-        let mut model=GlimmerGpu::new(&g,&sc,&gpu,8192)?;
-        for (prompt,expected) in [
-            (&[200000,954,7963,323,11698,373][..],&[13796,26,589,7963,323,11698,373,13796][..]),
-            (&[200000,1251,20694,50535,23101,1960,257],&[563,5654,23101,21,5475,220,29,600]),
+        let g = Gguf::open(std::path::Path::new(&std::env::var("GLIMMER")?))?;
+        let sc = sidecar::Sidecar::open(&g.path.with_extension("qsc"))?;
+        let gpu = vk::Gpu::new()?;
+        let mut model = GlimmerGpu::new(&g, &sc, &gpu, 8192)?;
+        for (prompt, expected) in [
+            (
+                &[200000, 954, 7963, 323, 11698, 373][..],
+                &[13796, 26, 589, 7963, 323, 11698, 373, 13796][..],
+            ),
+            (
+                &[200000, 1251, 20694, 50535, 23101, 1960, 257],
+                &[563, 5654, 23101, 21, 5475, 220, 29, 600],
+            ),
         ] {
-            let mut logits=Vec::new();
-            for (i,&id) in prompt.iter().enumerate(){logits=model.step_logits(&gpu,id,i as u32)?;}
-            let start=std::time::Instant::now();
-            let mut got=vec![];
-            for i in 0..expected.len(){
-                ensure!(logits.len()==VOCAB as usize && logits.iter().all(|v| v.is_finite() && v.abs()<=20.001));
-                let id=logits.iter().enumerate().max_by(|a,b|a.1.total_cmp(b.1)).unwrap().0 as u32;
-                got.push(id);
-                logits=model.step_logits(&gpu,id,(prompt.len()+i) as u32)?;
+            let mut logits = Vec::new();
+            for (i, &id) in prompt.iter().enumerate() {
+                logits = model.step_logits(&gpu, id, i as u32)?;
             }
-            eprintln!("decode: {:.2} tok/s",got.len() as f64/start.elapsed().as_secs_f64());
-            assert_eq!(got,expected);
+            let batch = model.prefill_xmx(&gpu, prompt)?;
+            let dot = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                    .sum::<f64>()
+            };
+            let cos = dot(&batch, &logits) / (dot(&batch, &batch) * dot(&logits, &logits)).sqrt();
+            eprintln!("logit cosine {cos}");
+            assert!(cos > 0.995);
+            let exact = model.prefill_logits(&gpu, prompt)?;
+            assert_eq!(exact.iter().zip(&logits).filter(|(a, b)| a != b).count(), 0);
+            let start = std::time::Instant::now();
+            let mut got = vec![];
+            for i in 0..expected.len() {
+                ensure!(
+                    logits.len() == VOCAB as usize
+                        && logits.iter().all(|v| v.is_finite() && v.abs() <= 20.001)
+                );
+                let id = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0 as u32;
+                got.push(id);
+                logits = model.step_logits(&gpu, id, (prompt.len() + i) as u32)?;
+            }
+            eprintln!(
+                "decode: {:.2} tok/s",
+                got.len() as f64 / start.elapsed().as_secs_f64()
+            );
+            assert_eq!(got, expected);
+            let long = prompt.iter().copied().cycle().take(512).collect::<Vec<_>>();
+            let start = std::time::Instant::now();
+            let last = model.prefill_xmx(&gpu, &long)?;
+            eprintln!("pp512 {:.1} tok/s", 512. / start.elapsed().as_secs_f64());
+            assert!(last.iter().all(|v| v.is_finite()));
         }
         Ok(())
     }
@@ -269,7 +534,7 @@ mod tests {
     fn glimmer_layout() -> anyhow::Result<()> {
         let mut g = gguf::Gguf::open(std::path::Path::new(&std::env::var("GLIMMER")?))?;
         let cfg = GlimmerConfig::from_gguf(&g)?;
-        assert_eq!(cfg.kv_bytes(8192)?, 182 * 1024 * 1024);
+        assert_eq!(cfg.kv_bytes(8192)?, 182 * 1024 * 1024 + 255 * 39 * 1024);
         assert_eq!(cfg.kv_bytes(1024)?, 52 * 1024 * 1024);
         assert!(cfg.kv_bytes(0).is_err());
         assert!(cfg.kv_bytes(1_048_577).is_err());
