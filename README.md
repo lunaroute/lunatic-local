@@ -26,7 +26,8 @@
 - **Single binary, zero runtime bloat:** Pure Rust with no Python, no `cuBLAS`, no `NCCL`, and zero external dependencies on macOS (links only Apple system frameworks).
 - **Native silicon saturation:** Hand-written **Metal 4** (macOS), **CUDA** (`sm_86` / `sm_120a` / `sm_121a`), and **Vulkan 1.3 CoopMat** (AMD RDNA WMMA / Intel Arc XMX) kernels across all 23 GGUF quantization formats.
 - **Lossless speculative decoding built in:** MTP, DFlash / DSpark, Prompt Lookup, and `BurstEdit` (`prediction`) deliver **2–3.5×** faster generation with exact greedy parity.
-- **One server for every API surface:** OpenAI `/v1/chat/completions`, `/v1/responses`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/decisions`, Anthropic `/v1/messages`, and calibrated multi-question `/v1/systemone`.
+- **One loaded model for both Chat & Calibrated Decisions (shared cache):** Serve generative LLM endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) **and** calibrated decision endpoints (`/v1/decisions`, `/v1/systemone`) from the **exact same loaded model** — even smaller models — sharing the GPU prefix/KV cache between them without loading two separate models.
+- **Full OpenAI & Anthropic API coverage:** Also serves Speech-to-Text (`/v1/audio/transcriptions`, `/v1/audio/translations`) with drop-in client compatibility.
 - **Zero-copy `.qsc` sidecar caching:** Automatically builds a lossless, page-aligned `.qsc` sidecar once per GGUF for near-instant reloads and zero-copy unified-memory mapping.
 
 ### Headline Numbers
@@ -109,7 +110,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
     "messages": [{"role": "user", "content": "Explain unified memory in two sentences."}]
   }'
 
-# Calibrated multi-question decisions in a single shared-prefix pass
+# Calibrated multi-question decisions on the SAME loaded model (shares the GPU prefix cache with chat!)
 curl -fsS http://127.0.0.1:8080/v1/systemone \
   -H "Content-Type: application/json" \
   -d '{
@@ -143,7 +144,7 @@ Have your agent read **[AGENTS.md](AGENTS.md)** (also bundled inside every relea
 | Category | Model Families |
 |---|---|
 | **LLMs & Vision (VLMs)** | Qwen 4 (`qwen4exp`), Qwen 3.5 / 3.6 / 3.8 Dense & MoE, NVIDIA Nemotron 3 / 3.5 Hybrid (Nano-4B, Lightning-30B-A3B, Super-120B-A12B), RecursiveSI Flint v1.1, Inkling-2-Mini (+ `mmproj` Vision) |
-| **Calibrated Decisions** | NVIDIA Nemotron-3.5-Decision-8B (`mistral3` bidirectional encoder) + batched `/v1/systemone` & `/v1/decisions` across all LLMs |
+| **Calibrated Decisions** | Dedicated NVIDIA Nemotron-3.5-Decision-8B (`mistral3` bidirectional encoder) **or** reuse any loaded LLM above via `/v1/systemone` & `/v1/decisions` with shared prefix caching (no second model needed) |
 | **Speech-to-Text (ASR)** | Cohere Transcribe 2.0 (w/ cross-attention DTW word timestamps + CJK), NVIDIA Nemotron 3.5 ASR Streaming 0.6B, OpenAI Whisper Large v3 / v3-Turbo (transcribe & translate) |
 
 | Platform | Backend |
