@@ -37,7 +37,7 @@
 | **Apple M4 (16 GB, Metal 4)** | Qwen3.5-4B (`IQ4_XS`) decode | **96.2 GB/s** | **99.8%** of M4's physical DRAM ceiling (`96.4 GB/s`) |
 | **NVIDIA RTX 5090 (CUDA)** | Qwen4-35B-A3B (`DFlash2`) | **1,130 tok/s** `c=1` · **6,511 tok/s** `c=64` | Zero `cuBLAS` / `NCCL` · 64-stream batched speculative decode |
 | **Intel Arc B390 (Vulkan)** | Decode bandwidth · Qwen3.6 / Flint burst | **103.5 GB/s** · **73–108 tok/s** | **1.26× `llama.cpp`** (`82 GB/s`) · **2.2–2.4×** over plain decode |
-| **AMD RDNA 3.5 (Vulkan)** | Radeon 890M / Strix Halo | **90.2%** DRAM ceiling · **127 tok/s** burst | Up to **128K** ctx · native Wave32 Vision &amp; Whisper |
+| **AMD RDNA 3.5 (Vulkan)** | Inkling-2-Mini (`UD-IQ4_XS`, 890M) | **657 tok/s** prefill · **24.6–127 tok/s** decode | **3.0× `llama.cpp` ROCm/Vulkan** prefill (`218–232 tok/s`) · **1.56–1.77×** cold decode |
 
 *Full benchmark tables &amp; methodology: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · Per-model guides: **[recipes/](recipes/)**.*
 
