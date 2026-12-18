@@ -462,6 +462,9 @@ mod tests {
     #[cfg(all(feature = "gpu", target_os = "macos"))]
     #[test]
     fn metal_device_enumeration_finds_apple_gpu() {
+        if vk::Gpu::new().is_err() && std::env::var_os("LUNATIC_REQUIRE_GPU").is_none() {
+            return; // Headless macOS CI VM without Metal GPU
+        }
         let devs = devices();
         assert!(!devs.is_empty(), "expected at least one Metal GPU");
         assert_eq!(devs[0].backend, BackendKind::Metal);
