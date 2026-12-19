@@ -861,6 +861,7 @@ impl Module {
             || name == "fl_attn_prefill_tc"
             || name == "gl_attn_prefill_tc"
             || name == "gl_attn_prefill_q8_tc"
+            || name == "gl_attn_gqa16_tc_part_m16"
             || name == "ink2_w8a16_hmma_bf16_128x128"
             || name == "ink2_nvfp4_w13_swiglu"
             || name == "ink2_nvfp4_w2"

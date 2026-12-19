@@ -30,7 +30,9 @@ const GLIMMER_MAX_DFLASH_M: usize = 16;
 const GLIMMER_MAX_VERIFY_M: usize = 32;
 const GLIMMER_MAX_BURST_M: usize = 32;
 const GLIMMER_HEAD_PARTS: usize = 64;
-const GLIMMER_MAX_SPLIT_K: usize = 64;
+const GLIMMER_MAX_SPLIT_K: usize = 96;
+const GLIMMER_PART_ROWS_CAP: usize = 4096; // >= 32 * 96 (3072) and covers m <= 512 tail Split-K!
+const GLIMMER_PF_RING_SLOTS: usize = 8;
 pub const GLIMMER_DEFAULT_TAPS: [usize; 5] = [2, 14, 26, 38, 50];
 
 #[inline]
@@ -419,6 +421,7 @@ impl GlimmerWeights {
 }
 
 struct GlimmerScratch {
+    max_rows: usize,
     d_tokens: DeviceBuffer,
     d_frame: DeviceBuffer,
     d_h: DeviceBuffer,
@@ -470,11 +473,18 @@ impl GlimmerScratch {
         // Dedicated scratch holding `x_nvfp4` (`fp4` + `sf` + `outer`) plus up to `4` Split-K partial planes (zero aliasing!).
         let x_nvfp4_cap = rows_pad * max_in_dim * 2 + 65_536;
         let sk_part_cap = (max_rows.min(512) * max_out_dim * 4 * 4).max(max_rows * h * 4 * 4);
-        let splitk_bytes = (x_nvfp4_cap + sk_part_cap).max(32 * 1024 * 1024);
+        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let min_sk_cap = if total_vram >= 40 * (1usize << 30) {
+            160 * 1024 * 1024
+        } else {
+            32 * 1024 * 1024
+        };
+        let splitk_bytes = (x_nvfp4_cap + sk_part_cap).max(min_sk_cap);
 
         Ok(Self {
-            d_tokens: DeviceBuffer::alloc(ctx, (max_rows * 4).max(64))?,
-            d_frame: DeviceBuffer::alloc(ctx, 64)?,
+            max_rows,
+            d_tokens: DeviceBuffer::alloc(ctx, (max_rows * 4 * GLIMMER_PF_RING_SLOTS).max(256))?,
+            d_frame: DeviceBuffer::alloc(ctx, 64 * GLIMMER_PF_RING_SLOTS)?,
             d_h: DeviceBuffer::alloc(ctx, (max_rows * h * 4).max(64))?,
             d_xn_bf16: DeviceBuffer::alloc(ctx, (max_rows * max_in_dim * 2).max(64))?,
             d_xn_q8: DeviceBuffer::alloc(ctx, (max_rows * max_in_dim).max(64))?,
@@ -484,8 +494,8 @@ impl GlimmerScratch {
             d_v: DeviceBuffer::alloc(ctx, (max_rows * kv_dim * 4).max(64))?,
             d_gate: DeviceBuffer::alloc(ctx, (max_rows * q_dim * 4).max(64))?,
             d_q_out: DeviceBuffer::alloc(ctx, (max_rows * q_dim * 4).max(64))?,
-            d_part_o: DeviceBuffer::alloc(ctx, (verify_cap * GLIMMER_MAX_SPLIT_K * q_dim * 4).max(64))?,
-            d_part_ml: DeviceBuffer::alloc(ctx, (verify_cap * GLIMMER_MAX_SPLIT_K * nh * 8).max(64))?,
+            d_part_o: DeviceBuffer::alloc(ctx, (GLIMMER_PART_ROWS_CAP.max(verify_cap * GLIMMER_MAX_SPLIT_K) * q_dim * 4).max(64))?,
+            d_part_ml: DeviceBuffer::alloc(ctx, (GLIMMER_PART_ROWS_CAP.max(verify_cap * GLIMMER_MAX_SPLIT_K) * nh * 8).max(64))?,
             d_attn_bf16: DeviceBuffer::alloc(ctx, (max_rows * q_dim * 2).max(64))?,
             d_attn_q8: DeviceBuffer::alloc(ctx, (max_rows * q_dim).max(64))?,
             d_attn_ds: DeviceBuffer::alloc(ctx, (max_rows * (q_dim / 16) * 8).max(64))?,
@@ -929,10 +939,21 @@ impl GlimmerCuda {
     }
 
     fn select_decode_split_k(&self, m: usize, is_swa: bool) -> usize {
+        let nh = self.cfg.n_head as usize;
+        let nkv = (self.cfg.n_kv as usize).max(1);
+        let group = nh / nkv;
+        let wide_q256 = self.kernels.sm.has_nvfp4_hw()
+            && !env_flag("LUNATIC_NO_WIDE_M16_ATTN")
+            && m <= GLIMMER_MAX_VERIFY_M
+            && m * group > 128
+            && m * group <= 256;
         if is_swa {
             if self.kernels.sm_count >= 128 { 8 } else { 4 }
         } else if m == 1 {
             if self.kernels.sm_count >= 128 { GLIMMER_MAX_SPLIT_K } else { 16 }
+        } else if wide_q256 && self.kernels.sm_count >= 128 {
+            // `gx == 1` (`1 x nkv x split_k` CTAs): fill every SM (`2 * 94 = 188` CTAs on RTX PRO 6000) with `1x` KV DRAM read!
+            ((self.kernels.sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
         } else if self.kernels.sm_count >= 128 {
             32
         } else {
@@ -941,6 +962,18 @@ impl GlimmerCuda {
     }
 
     fn launch_trunk_body(&self, m: usize, head: GlimmerHeadMode) -> Result<()> {
+        self.launch_trunk_body_ex(m, head, self.dflash2.is_some(), 0, 0, 0)
+    }
+
+    fn launch_trunk_body_ex(
+        &self,
+        m: usize,
+        head: GlimmerHeadMode,
+        record_taps: bool,
+        tok_byte_off: u64,
+        frame_byte_off: u64,
+        known_pos0: usize,
+    ) -> Result<()> {
         let h = self.cfg.n_embd as usize;
         let n_ff = self.cfg.n_ff as usize;
         let nh = self.cfg.n_head as usize;
@@ -951,7 +984,7 @@ impl GlimmerCuda {
         let qkvg_dim = q_dim + 2 * kv_dim + q_dim;
         let n_layer = self.cfg.n_layer as usize;
         let n_taps = self.target_layers.len() as i32;
-        let use_pdl = m <= 4;
+        let use_pdl = false;
         let norm_threads: u32 = if h >= 2048 && (h % 512 == 0) { 512 } else { 256 };
         let splitk_scratch = Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len()));
         // When `sm_120a` repacked `W4A4` / `W4A16` (`m <= 32`) / `MXFP8` (`m >= 256`) kernels are active, no projection reads `Q8_1_16`!
@@ -969,7 +1002,7 @@ impl GlimmerCuda {
 
         // 1. Token embedding + unweighted RMSNorm + blk.0.attn_norm -> xn_bf16 (+ optional Q8_1_16)
         let mut emb = GlimmerElemArgs {
-            tokens: self.scratch.d_tokens.ptr(),
+            tokens: self.scratch.d_tokens.ptr() + tok_byte_off,
             embed_w: self.weights.embed_w.ptr(),
             h: self.scratch.d_h.ptr(),
             sub_in: 0,
@@ -1049,15 +1082,37 @@ impl GlimmerCuda {
             } else {
                 (self.d_kv_glob.ptr(), self.ctx_cap as i32, self.glob_kv_q8, 0)
             };
+            let wide_q256 = self.kernels.sm.has_nvfp4_hw()
+                && !env_flag("LUNATIC_NO_WIDE_M16_ATTN")
+                && m <= GLIMMER_MAX_VERIFY_M
+                && m * group > 128
+                && m * group <= 256;
+            // Use Split-K GQA Tensor-Core attention not only for `m <= 32` decode/verify,
+            // but also for long-context (`known_pos0 >= 2048`) Global NoPE tail chunks `32 < m <= 512`
+            // (e.g. `m = 158` at 8K or `m = 69` at 128K where non-Split-K FA2 only launches 18..40 CTAs on 188 SMs!).
+            let tail_global_split_k = if !lw.is_swa && m > GLIMMER_MAX_VERIFY_M && m <= 512 && known_pos0 >= 2048 {
+                let base_ctas = m.div_ceil(toks_per_cta) * nkv;
+                let target_ctas = (self.kernels.sm_count as usize).saturating_mul(2).max(128);
+                let max_buf_sk = (GLIMMER_PART_ROWS_CAP / m).min(32);
+                if base_ctas < target_ctas && max_buf_sk >= 2 {
+                    target_ctas.div_ceil(base_ctas.max(1)).clamp(2, max_buf_sk)
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            let use_split_k_path = m <= GLIMMER_MAX_VERIFY_M || tail_global_split_k > 1;
             let split_k = if m <= GLIMMER_MAX_VERIFY_M {
                 self.select_decode_split_k(m, lw.is_swa)
             } else {
-                1
+                tail_global_split_k
             };
             let flags = (split_k as i32)
                 | ((layer_kv_q8 as i32) << 16)
                 | ((lw.use_rope as i32) << 17)
-                | ((fused_qkvg as i32) << 18);
+                | ((fused_qkvg as i32) << 18)
+                | ((wide_q256 as i32) << 19);
 
             let mut aa = GlimmerAttnArgs {
                 q_out: self.scratch.d_q_out.ptr(),
@@ -1072,7 +1127,7 @@ impl GlimmerCuda {
                 out_bf16: self.scratch.d_attn_bf16.ptr(),
                 out_q8: attn_q8_ptr,
                 out_ds: attn_ds_ptr,
-                frame: self.scratch.d_frame.ptr(),
+                frame: self.scratch.d_frame.ptr() + frame_byte_off,
                 m: m as i32,
                 layer_slot: lw.kv_slot as i32,
                 kv_len,
@@ -1093,13 +1148,23 @@ impl GlimmerCuda {
                     &pdl_cfg([(nh + nkv) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
                     &mut aa,
                 )?;
-                if m <= GLIMMER_MAX_VERIFY_M {
-                    let gx = (m as u32).div_ceil(toks_per_cta as u32);
-                    self.kernels.launch(
-                        "gl_attn_gqa16_tc_part",
-                        &pdl_cfg([gx, nkv as u32, split_k as u32], [256, 1, 1], &self.stream, use_pdl),
-                        &mut aa,
-                    )?;
+                if use_split_k_path {
+                    if wide_q256 {
+                        let wide_toks = (256 / group).max(1);
+                        let gx = (m as u32).div_ceil(wide_toks as u32);
+                        self.kernels.launch(
+                            "gl_attn_gqa16_tc_part_m16",
+                            &pdl_cfg([gx, nkv as u32, split_k as u32], [512, 1, 1], &self.stream, use_pdl),
+                            &mut aa,
+                        )?;
+                    } else {
+                        let gx = (m as u32).div_ceil(toks_per_cta as u32);
+                        self.kernels.launch(
+                            "gl_attn_gqa16_tc_part",
+                            &pdl_cfg([gx, nkv as u32, split_k as u32], [256, 1, 1], &self.stream, use_pdl),
+                            &mut aa,
+                        )?;
+                    }
                     self.kernels.launch(
                         "gl_attn_reduce_gate_q8",
                         &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
@@ -1107,7 +1172,7 @@ impl GlimmerCuda {
                     )?;
                 } else {
                     let gx = (m as u32).div_ceil(toks_per_cta as u32);
-                    let pf_kname = if layer_kv_q8 || m < 256 {
+                    let pf_kname = if layer_kv_q8 || (known_pos0 == 0 && m < 256) {
                         "gl_attn_prefill_q8_tc"
                     } else {
                         "gl_attn_prefill_tc"
@@ -1257,7 +1322,7 @@ impl GlimmerCuda {
                 sub_in: self.scratch.d_sub_out.ptr(),
                 post_norm_w: lw.post_ffn_norm.ptr(),
                 pre_norm_w: next_pre,
-                taps_bf16: self.scratch.d_taps_bf16.ptr(),
+                taps_bf16: if record_taps { self.scratch.d_taps_bf16.ptr() } else { 0 },
                 out_bf16: self.scratch.d_xn_bf16.ptr(),
                 out_q8: xn_q8_ptr,
                 out_ds: xn_ds_ptr,
@@ -1327,7 +1392,7 @@ impl GlimmerCuda {
             )?;
             self.kernels.launch(
                 "gl_logit_argmax_stage2",
-                &pdl_cfg([1, head_m as u32, 1], [64, 1, 1], &self.stream, head_m == 1),
+                &pdl_cfg([1, head_m as u32, 1], [64, 1, 1], &self.stream, use_pdl),
                 &mut ha,
             )?;
         }
@@ -1410,21 +1475,8 @@ impl GlimmerCuda {
         self.verify_batch_greedy(blk16, 0)
     }
 
-    pub fn verify_batch_greedy(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
-        let m = toks.len();
-        ensure!(
-            (1..=GLIMMER_MAX_BURST_M).contains(&m),
-            "verify_batch_greedy expects 1..={GLIMMER_MAX_BURST_M} tokens, got {m}"
-        );
-        ensure!(pos0 + m <= self.ctx_cap, "GlimmerCuda verify context overflow: {} > {}", pos0 + m, self.ctx_cap);
-        self.ctx.bind()?;
-
-        let mut t_i32 = [0i32; GLIMMER_MAX_BURST_M];
-        for (i, &t) in toks.iter().enumerate() {
-            t_i32[i] = t as i32;
-        }
+    fn enqueue_verify_greedy(&mut self, m: usize, pos0: usize) -> Result<()> {
         let frame = [pos0 as u32, m as u32, 0u32, 0u32];
-        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&t_i32[..m]), &self.stream)?;
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
         let use_graph = !env_flag("INK_NO_GRAPH") && matches!(m, 8 | 16 | 32);
@@ -1479,6 +1531,24 @@ impl GlimmerCuda {
         } else {
             self.launch_trunk_body(m, GlimmerHeadMode::VerifyArgmaxAll)?;
         }
+        Ok(())
+    }
+
+    pub fn verify_batch_greedy(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
+        let m = toks.len();
+        ensure!(
+            (1..=GLIMMER_MAX_BURST_M).contains(&m),
+            "verify_batch_greedy expects 1..={GLIMMER_MAX_BURST_M} tokens, got {m}"
+        );
+        ensure!(pos0 + m <= self.ctx_cap, "GlimmerCuda verify context overflow: {} > {}", pos0 + m, self.ctx_cap);
+        self.ctx.bind()?;
+
+        let mut t_i32 = [0i32; GLIMMER_MAX_BURST_M];
+        for (i, &t) in toks.iter().enumerate() {
+            t_i32[i] = t as i32;
+        }
+        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&t_i32[..m]), &self.stream)?;
+        self.enqueue_verify_greedy(m, pos0)?;
 
         if self.tok_hist.len() > pos0 {
             self.tok_hist.truncate(pos0);
@@ -1495,6 +1565,32 @@ impl GlimmerCuda {
     }
 
     fn prefill_inner(&mut self, prompt: &[u32], want_last_logits: bool) -> Result<u32> {
+        let (pred, deferred) = self.prefill_inner_ex(prompt, want_last_logits, false)?;
+        debug_assert!(deferred.is_none());
+        Ok(pred)
+    }
+
+    fn finish_deferred_tail_df2(&mut self, tail_taps: Option<(u64, usize, usize)>, obs_toks: &[u32]) -> Result<()> {
+        if let Some(ref mut df2) = self.dflash2 {
+            if !obs_toks.is_empty() {
+                df2.observe_tokens(&self.kernels, &self.stream, &self.weights.w_output, obs_toks)?;
+            }
+            if let Some((ptr, cnt, pos)) = tail_taps {
+                df2.commit_taps(&self.kernels, &self.stream, ptr, cnt, pos)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Chunked prefill with 7-slot ring buffering (zero mid-prefill host-GPU sync stalls across non-tap chunks),
+    /// dead-tap elimination on `[0 .. prompt.len() - sliding_window)`, and optional deferral of the final chunk's
+    /// DFlash-2 tap commit + shortlist observation until AFTER token 1 has streamed over SSE (`TTFT`!).
+    fn prefill_inner_ex(
+        &mut self,
+        prompt: &[u32],
+        want_last_logits: bool,
+        defer_tail_df2: bool,
+    ) -> Result<(u32, Option<(u64, usize, usize)>)> {
         if prompt.is_empty() {
             bail!("GlimmerCuda::prefill called with empty prompt");
         }
@@ -1508,17 +1604,35 @@ impl GlimmerCuda {
         );
         self.ctx.bind()?;
 
+        let df2_win = self.dflash2.as_ref().map_or(0, |d| d.cfg.sliding_window);
+        let tail_start = prompt.len().saturating_sub(df2_win);
+        let ring_n = GLIMMER_PF_RING_SLOTS - 1; // slots 1..=7 (slot 0 reserved for captured decode/verify graphs)
+        let mut ring_flight = 0usize;
         let mut cur = 0usize;
+        let mut chunk_idx = 0usize;
         let mut last_pred = 0u32;
+        let mut deferred_tail: Option<(u64, usize, usize)> = None;
+        let mut t_i32: Vec<i32> = Vec::with_capacity(self.chunk);
+
         while cur < prompt.len() {
             let take = (prompt.len() - cur).min(self.chunk);
             let is_last = cur + take == prompt.len();
             let pos0 = start_pos + cur;
             let slice = &prompt[cur..cur + take];
-            let t_i32: Vec<i32> = slice.iter().map(|&x| x as i32).collect();
+            let need_taps = df2_win > 0 && (cur + take > tail_start);
+
+            let slot = 1 + (chunk_idx % ring_n);
+            let tok_off = slot * self.scratch.max_rows * 4;
+            let frame_off = slot * 64;
+            t_i32.clear();
+            t_i32.extend(slice.iter().map(|&x| x as i32));
             let frame = [pos0 as u32, take as u32, 0u32, 0u32];
-            self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&t_i32), &self.stream)?;
-            self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+            self.scratch
+                .d_tokens
+                .write_async(tok_off, bytemuck::cast_slice(&t_i32), &self.stream)?;
+            self.scratch
+                .d_frame
+                .write_async(frame_off, bytemuck::cast_slice(&frame), &self.stream)?;
 
             let head = if !is_last {
                 GlimmerHeadMode::None
@@ -1527,37 +1641,46 @@ impl GlimmerCuda {
             } else {
                 GlimmerHeadMode::LastArgmax
             };
-            self.launch_trunk_body(take, head)?;
-            if let Some(ref mut df2) = self.dflash2 {
-                df2.observe_tokens(&self.kernels, &self.stream, &self.weights.w_output, slice)?;
-                let win = df2.cfg.sliding_window;
-                let tail_start = prompt.len().saturating_sub(win);
-                if cur + take > tail_start {
-                    let skip = tail_start.saturating_sub(cur);
-                    let tap_row_bytes = (self.target_layers.len() * (self.cfg.n_embd as usize) * 2) as u64;
-                    df2.commit_taps(
-                        &self.kernels,
-                        &self.stream,
-                        self.scratch.d_taps_bf16.ptr() + (skip as u64) * tap_row_bytes,
-                        take - skip,
-                        pos0 + skip,
-                    )?;
+            self.launch_trunk_body_ex(take, head, need_taps, tok_off as u64, frame_off as u64, pos0)?;
+
+            if need_taps {
+                let skip = tail_start.saturating_sub(cur);
+                let tap_row_bytes = (self.target_layers.len() * (self.cfg.n_embd as usize) * 2) as u64;
+                let tap_ptr = self.scratch.d_taps_bf16.ptr() + (skip as u64) * tap_row_bytes;
+                let tap_cnt = take - skip;
+                let tap_pos = pos0 + skip;
+                if is_last && defer_tail_df2 {
+                    deferred_tail = Some((tap_ptr, tap_cnt, tap_pos));
+                } else if let Some(ref mut df2) = self.dflash2 {
+                    df2.commit_taps(&self.kernels, &self.stream, tap_ptr, tap_cnt, tap_pos)?;
                 }
             }
+
             self.tok_hist.extend_from_slice(slice);
             self.record_kv_written(pos0, slice);
             cur += take;
+            chunk_idx += 1;
+            ring_flight += 1;
 
             if is_last {
-                let mut id_bytes = [0u8; 4];
                 self.stream.synchronize()?;
-                self.scratch.d_next_ids.read(0, &mut id_bytes)?;
-                last_pred = u32::from_le_bytes(id_bytes);
-            } else {
+                if !want_last_logits {
+                    let mut id_bytes = [0u8; 4];
+                    self.scratch.d_next_ids.read(0, &mut id_bytes)?;
+                    last_pred = u32::from_le_bytes(id_bytes);
+                }
+            } else if ring_flight >= ring_n || need_taps {
                 self.stream.synchronize()?;
+                ring_flight = 0;
             }
         }
-        Ok(last_pred)
+
+        if !defer_tail_df2 {
+            let obs_tail = &prompt[prompt.len().saturating_sub(8192)..];
+            self.finish_deferred_tail_df2(None, obs_tail)?;
+            self.stream.synchronize()?;
+        }
+        Ok((last_pred, deferred_tail))
     }
 
     pub fn prefill(&mut self, prompt: &[u32]) -> Result<u32> {
@@ -1640,18 +1763,14 @@ impl GlimmerCuda {
         let mut rng_state = sample.map(|(_, seed)| if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }).unwrap_or(1);
         let vocab = self.cfg.vocab_size as usize;
 
-        let mut anchor = if greedy {
-            self.prefill_inner(suffix, false)?
+        let (mut anchor, deferred_tail) = if greedy {
+            self.prefill_inner_ex(suffix, false, true)?
         } else {
-            let _ = self.prefill_inner(suffix, true)?;
+            let (_, dt) = self.prefill_inner_ex(suffix, true, true)?;
             let mut logits = vec![0.0f32; vocab];
             self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-            sample_host_logits(&logits, sample.unwrap().0, &mut rng_state)
+            (sample_host_logits(&logits, sample.unwrap().0, &mut rng_state), dt)
         };
-        if let Some(ref mut df2) = self.dflash2 {
-            df2.observe_tokens(&self.kernels, &self.stream, &self.weights.w_output, &[anchor])?;
-        }
-        let _ = self.save_prefix_ckpt();
 
         let mut emitted = Vec::with_capacity(max_new);
         let mut stats = CudaSpecStats {
@@ -1659,12 +1778,23 @@ impl GlimmerCuda {
             ..Default::default()
         };
         if max_new == 0 {
+            let obs_tail = &suffix[suffix.len().saturating_sub(8192)..];
+            self.finish_deferred_tail_df2(deferred_tail, obs_tail)?;
+            let _ = self.save_prefix_ckpt();
             return Ok((emitted, stats));
         }
 
+        // Flush SSE token 1 (`anchor`) IMMEDIATELY for minimum TTFT, then enqueue async GPU DFlash-2 tap
+        // commit + PrefixSlot copy while overlapping CPU `SuffixDrafter` construction for free!
         emitted.push(anchor);
-        if !sink(anchor) {
-            let _ = self.save_prefix_ckpt();
+        let keep_going = sink(anchor);
+        let obs_tail = &suffix[suffix.len().saturating_sub(8192)..];
+        self.finish_deferred_tail_df2(deferred_tail, obs_tail)?;
+        if let Some(ref mut df2) = self.dflash2 {
+            df2.observe_tokens(&self.kernels, &self.stream, &self.weights.w_output, &[anchor])?;
+        }
+        let _ = self.save_prefix_ckpt();
+        if !keep_going {
             return Ok((emitted, stats));
         }
 
@@ -1672,9 +1802,13 @@ impl GlimmerCuda {
             && (prediction_tokens.is_some_and(|p| p.len() >= 4)
                 || !shadow_views.is_empty()
                 || prompt.len() >= 16);
-        let eager_sam = use_suffix && (prediction_tokens.is_some_and(|p| p.len() >= 4) || !shadow_views.is_empty() || !self.has_draft());
-        let mut sam: Option<SuffixDrafter> = eager_sam.then(|| {
-            SuffixDrafter::new(prompt)
+        let sam_prompt = if self.has_draft() && prediction_tokens.is_none() && shadow_views.is_empty() {
+            &prompt[prompt.len().saturating_sub(8192)..]
+        } else {
+            prompt
+        };
+        let mut sam: Option<SuffixDrafter> = use_suffix.then(|| {
+            SuffixDrafter::new(sam_prompt)
                 .with_prediction(prediction_tokens)
                 .with_shadow_views(shadow_views)
         });
@@ -1683,15 +1817,6 @@ impl GlimmerCuda {
         let (mut t_prop_s, mut t_ver_s, mut t_com_s) = (0.0f64, 0.0f64, 0.0f64);
 
         while emitted.len() < max_new && self.pos() < self.ctx_cap {
-            if use_suffix && sam.is_none() && emitted.len() >= 8 {
-                let mut d = SuffixDrafter::new(prompt)
-                    .with_prediction(prediction_tokens)
-                    .with_shadow_views(shadow_views);
-                for &prev_t in &emitted[..emitted.len() - 1] {
-                    d.push(prev_t);
-                }
-                sam = Some(d);
-            }
             let rem_gen = max_new - emitted.len();
             let rem_ctx = self.ctx_cap - self.pos();
             let max_step = rem_gen.min(rem_ctx);
@@ -1702,8 +1827,14 @@ impl GlimmerCuda {
             let mut from_sam = false;
             if max_step >= 2 && rem_ctx >= 2 {
                 if let Some(ref mut d) = sam {
-                    let cap = rem_ctx.min(rem_gen + 1).min(GLIMMER_MAX_BURST_M);
-                    let (cand, confident) = d.propose(anchor, cap);
+                    let burst_cap = if !self.has_draft() || prediction_tokens.is_some() || d.is_locked() {
+                        GLIMMER_MAX_BURST_M
+                    } else {
+                        GLIMMER_MAX_DFLASH_M
+                    };
+                    let min_m = if !self.has_draft() || prediction_tokens.is_some() { 8 } else { 14 };
+                    let cap = rem_ctx.min(rem_gen + 1).min(burst_cap);
+                    let (cand, confident) = d.propose_with_min_match(anchor, cap, min_m);
                     if confident && cand.len() >= 2 {
                         block.clear();
                         block.extend_from_slice(&cand);
@@ -1714,10 +1845,29 @@ impl GlimmerCuda {
             }
 
             // 2. Otherwise run CUDA-graphed non-causal block-16 DFlash-2 drafter if loaded
+            let mut df2_pipelined_want: Option<usize> = None;
             if !have_block && self.has_draft() && max_step >= 2 && rem_ctx >= 2 {
                 let want_nd = self.n_draft.min(rem_ctx - 1);
                 if want_nd >= 1 {
-                    if let Some(ref mut df2) = self.dflash2 {
+                    if greedy && !prof {
+                        self.ctx.bind()?;
+                        if let Some(ref mut df2) = self.dflash2 {
+                            let (want, d_out_ptr) = df2.enqueue_propose_block(
+                                &self.kernels,
+                                &self.stream,
+                                &self.weights.embed_w,
+                                &self.weights.w_output,
+                                anchor,
+                                cur_pos,
+                                want_nd,
+                            )?;
+                            if want >= 2 {
+                                copy_dtod_async(self.scratch.d_tokens.ptr(), d_out_ptr, want * 4, &self.stream)?;
+                                df2_pipelined_want = Some(want);
+                                have_block = true;
+                            }
+                        }
+                    } else if let Some(ref mut df2) = self.dflash2 {
                         let tp0 = std::time::Instant::now();
                         df2.propose_block(
                             &self.kernels,
@@ -1760,14 +1910,32 @@ impl GlimmerCuda {
             }
 
             // 4. Verify `block[0..m]` (`block[0] == anchor`, `block[1..m]` = proposals) in one target sweep!
-            let m = block.len();
+            let m = df2_pipelined_want.unwrap_or_else(|| block.len());
             let prop_n = m - 1;
             stats.rounds += 1;
             stats.drafted += prop_n;
 
             let tv0 = std::time::Instant::now();
             let (n_acc, bonus) = if greedy {
-                let preds = self.verify_batch_greedy(&block, cur_pos)?;
+                let preds = if let Some(want) = df2_pipelined_want {
+                    self.enqueue_verify_greedy(want, cur_pos)?;
+                    let mut preds = vec![0u32; want];
+                    self.stream.synchronize()?;
+                    if let Some(ref df2) = self.dflash2 {
+                        df2.read_proposed_block(want, &mut block)?;
+                    }
+                    self.scratch.d_next_ids.read(0, bytemuck::cast_slice_mut(&mut preds))?;
+                    if self.tok_hist.len() > cur_pos {
+                        self.tok_hist.truncate(cur_pos);
+                    }
+                    if self.tok_hist.len() == cur_pos {
+                        self.tok_hist.extend_from_slice(&block);
+                    }
+                    self.record_kv_written(cur_pos, &block);
+                    preds
+                } else {
+                    self.verify_batch_greedy(&block, cur_pos)?
+                };
                 let mut acc = 0usize;
                 while acc < prop_n && preds[acc] == block[acc + 1] {
                     acc += 1;

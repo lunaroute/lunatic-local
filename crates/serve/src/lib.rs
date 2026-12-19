@@ -2358,8 +2358,9 @@ impl Engine {
                     let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
                     let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                     let mut auto_views: Vec<Vec<u32>> = Vec::new();
+                    let skip_auto_views = runner.is_glimmer() && runner.has_draft();
                     let eff_views: &[Vec<u32>] = if greedy && model::suffix::suffix_enabled() {
-                        if shadow_views.is_empty() && ids.len() >= 32 {
+                        if shadow_views.is_empty() && !skip_auto_views && ids.len() >= 32 && ids.len() <= 8192 {
                             if let Ok(txt) = self.tok.decode(ids) {
                                 auto_views = model::suffix::build_shadow_texts(&txt)
                                     .into_iter()

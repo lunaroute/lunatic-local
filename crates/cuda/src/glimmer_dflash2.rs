@@ -10,7 +10,7 @@
 use crate::params::{GlimmerDf2Args, GlimmerElemArgs, QscQuantXArgs};
 use crate::qsc_cuda::{pdl_cfg, stream_bytes_per_block, QscLinear};
 use crate::runner::{env_flag, try_capture_graph};
-use crate::runtime::{copy_dtod_async, Context, DeviceBuffer, GraphExec, Kernels, LaunchConfig, MemBuffer, Stream};
+use crate::runtime::{copy_dtod_async, Context, DeviceBuffer, GraphExec, Kernels, MemBuffer, Stream};
 use crate::weights::upload_f32s;
 use anyhow::{ensure, Context as _, Result};
 use gguf::Gguf;
@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 const DF2_MAX_BLOCK: usize = 16;
 const DF2_TOPK_CHUNKS: usize = 32;
+const DF2_ATTN_SPLIT_K: usize = 20;
 const DF2_DEFAULT_SHORTLIST: usize = 49_152;
 const DF2_DYNAMIC_RING: usize = 4_096;
 
@@ -879,7 +880,7 @@ impl GlimmerDFlash2Cuda {
         let nkv = self.cfg.nkv;
         let win = self.cfg.sliding_window;
         let tap_cols = self.cfg.target_layers.len() * h;
-        let use_pdl = count <= 4;
+        let use_pdl = false;
 
         let need_q8 = !self.w_fc.nvfp4_rep_sm120
             || (33..256).contains(&count)
@@ -914,7 +915,7 @@ impl GlimmerDFlash2Cuda {
             1,
             0.0,
             0,
-            false,
+            true,
             sk_scratch,
         )?;
 
@@ -1069,6 +1070,7 @@ impl GlimmerDFlash2Cuda {
         let ffn_q8 = if need_q8 { self.d_blk_ffn_q8.ptr() } else { 0 };
         let ffn_ds = if need_q8 { self.d_blk_ffn_ds.ptr() } else { 0 };
 
+        let use_pdl = false;
         // 1. Initialize block [0..block_m) + blk.0.attn_norm
         let mut ia = GlimmerDf2Args {
             p0: self.d_frame.ptr(),
@@ -1087,7 +1089,7 @@ impl GlimmerDFlash2Cuda {
         unsafe {
             kernels.launch(
                 "gl_df2_init_block",
-                &LaunchConfig::new([block_m as u32, 1, 1], [256, 1, 1], stream),
+                &pdl_cfg([block_m as u32, 1, 1], [256, 1, 1], stream, use_pdl),
                 &mut ia,
             )?;
         }
@@ -1127,7 +1129,7 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_df2_dyn_conv2_q8",
-                    &LaunchConfig::new(conv0_grid, [256, 1, 1], stream),
+                    &pdl_cfg(conv0_grid, [256, 1, 1], stream, use_pdl),
                     &mut c0,
                 )?;
             }
@@ -1200,14 +1202,63 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_df2_qkv_prep",
-                    &LaunchConfig::new([(nh + nkv) as u32, block_m as u32, 1], [128, 1, 1], stream),
+                    &pdl_cfg([(nh + nkv) as u32, block_m as u32, 1], [128, 1, 1], stream, use_pdl),
                     &mut qp,
                 )?;
-                kernels.launch(
-                    "gl_df2_attn_prep_noncausal",
-                    &LaunchConfig::new([nkv as u32, block_m as u32, 1], [128, 1, 1], stream),
-                    &mut att,
-                )?;
+                let group = nh / nkv.max(1);
+                let use_tc_attn = block_m * group <= 128 && hd == 128 && !env_flag("LUNATIC_NO_DF2_TC_ATTN");
+                if use_tc_attn {
+                    let part_o_ptr = self.d_splitk.ptr();
+                    let part_o_bytes = (block_m * DF2_ATTN_SPLIT_K * nh * 128 * 4) as u64;
+                    let part_ml_ptr = part_o_ptr + part_o_bytes;
+                    let mut tc_part = GlimmerDf2Args {
+                        p0: self.d_blk_q_out.ptr(),
+                        p1: rings_base + lw.k_ring_off,
+                        p2: rings_base + lw.v_ring_off,
+                        p3: self.d_blk_k_noise.ptr(),
+                        p4: self.d_blk_v_noise.ptr(),
+                        p5: part_o_ptr,
+                        p6: part_ml_ptr,
+                        p8: self.d_frame.ptr(),
+                        i0: block_m as i32,
+                        i1: nh as i32,
+                        i2: nkv as i32,
+                        i3: self.cfg.sliding_window as i32,
+                        i4: i32::from(self.cfg.causal),
+                        i5: DF2_ATTN_SPLIT_K as i32,
+                        f0: kq_scale,
+                        ..Default::default()
+                    };
+                    let mut tc_red = GlimmerDf2Args {
+                        p0: part_o_ptr,
+                        p1: part_ml_ptr,
+                        p5: self.d_blk_attn_bf16.ptr(),
+                        p6: attn_q8,
+                        p7: attn_ds,
+                        p8: self.d_frame.ptr(),
+                        i0: block_m as i32,
+                        i1: nh as i32,
+                        i3: self.cfg.sliding_window as i32,
+                        i5: DF2_ATTN_SPLIT_K as i32,
+                        ..Default::default()
+                    };
+                    kernels.launch(
+                        "gl_df2_attn_tc_part",
+                        &pdl_cfg([1, nkv as u32, DF2_ATTN_SPLIT_K as u32], [256, 1, 1], stream, use_pdl),
+                        &mut tc_part,
+                    )?;
+                    kernels.launch(
+                        "gl_df2_attn_reduce",
+                        &pdl_cfg([nh as u32, block_m as u32, 1], [128, 1, 1], stream, use_pdl),
+                        &mut tc_red,
+                    )?;
+                } else {
+                    kernels.launch(
+                        "gl_df2_attn_prep_noncausal",
+                        &pdl_cfg([nkv as u32, block_m as u32, 1], [128, 1, 1], stream, use_pdl),
+                        &mut att,
+                    )?;
+                }
             }
 
             // 2c. Attention output + side-1 dynamic conv + residual add + ffn_norm
@@ -1235,7 +1286,7 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_df2_dyn_conv2_q8",
-                    &LaunchConfig::new([block_m as u32, 1, 1], [conv1_threads, 1, 1], stream),
+                    &pdl_cfg([block_m as u32, 1, 1], [conv1_threads, 1, 1], stream, use_pdl),
                     &mut c1,
                 )?;
             }
@@ -1270,7 +1321,7 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_df2_dyn_conv2_q8",
-                    &LaunchConfig::new(conv0_grid, [256, 1, 1], stream),
+                    &pdl_cfg(conv0_grid, [256, 1, 1], stream, use_pdl),
                     &mut fc0,
                 )?;
             }
@@ -1318,7 +1369,7 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_swiglu_q8",
-                    &LaunchConfig::new([sw_gx, block_m as u32, 1], [256, 1, 1], stream),
+                    &pdl_cfg([sw_gx, block_m as u32, 1], [256, 1, 1], stream, use_pdl),
                     &mut sw,
                 )?;
             }
@@ -1353,7 +1404,7 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_df2_dyn_conv2_q8",
-                    &LaunchConfig::new([block_m as u32, 1, 1], [conv1_threads, 1, 1], stream),
+                    &pdl_cfg([block_m as u32, 1, 1], [conv1_threads, 1, 1], stream, use_pdl),
                     &mut fc1,
                 )?;
             }
@@ -1437,24 +1488,25 @@ impl GlimmerDFlash2Cuda {
         unsafe {
             kernels.launch(
                 "gl_df2_topk16_stage1",
-                &LaunchConfig::new([n_chunks as u32, steps as u32, 1], [256, 1, 1], stream),
+                &pdl_cfg([n_chunks as u32, steps as u32, 1], [256, 1, 1], stream, use_pdl),
                 &mut t1,
             )?;
             kernels.launch(
                 "gl_df2_topk16_stage2",
-                &LaunchConfig::new([steps as u32, 1, 1], [256, 1, 1], stream),
+                &pdl_cfg([steps as u32, 1, 1], [256, 1, 1], stream, use_pdl),
                 &mut t2,
             )?;
             kernels.launch(
                 "gl_df2_selector_walk",
-                &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream),
+                &pdl_cfg([1, 1, 1], [256, 1, 1], stream, use_pdl),
                 &mut swalk,
             )?;
         }
         Ok(())
     }
 
-    pub fn propose_block(
+    /// Enqueue `propose_block` onto `stream` without host synchronization, returning `(want, d_out_block_ptr)`.
+    pub fn enqueue_propose_block(
         &mut self,
         kernels: &Kernels,
         stream: &Stream,
@@ -1463,17 +1515,12 @@ impl GlimmerDFlash2Cuda {
         anchor: u32,
         pos: usize,
         n_draft: usize,
-        out_block: &mut Vec<u32>,
-    ) -> Result<()> {
+    ) -> Result<(usize, u64)> {
         let max_nd = (self.cfg.block_size - 1).min(DF2_MAX_BLOCK - 1);
         let eff_nd = n_draft.clamp(1, max_nd);
-        // Non-causal DFlash-2 was trained at `block_size = 16` (`0..=15` noise window);
-        // run `block_m = 16` (or `8` when `eff_nd <= 7` and `block_size == 8` / explicit 8-mode) and take `[0..=eff_nd]`!
         let block_m = if self.cfg.block_size == 16 && eff_nd > 7 {
             16
         } else if eff_nd == 7 && !self.cfg.causal && !env_flag("GLIMMER_DF2_FORCE_8") {
-            // Non-causal Glimmer 1.5 DFlash-2 attends across all 16 block slots during training;
-            // running full 16-slot block and slicing `0..=eff_nd` preserves exact trained bidirectional mask!
             16
         } else if eff_nd == 7 {
             8
@@ -1520,11 +1567,27 @@ impl GlimmerDFlash2Cuda {
         } else {
             self.launch_propose_body(kernels, stream, target_embed, target_w_out, block_m)?;
         }
+        Ok((1 + eff_nd, self.d_out_block.ptr()))
+    }
 
-        let want = 1 + eff_nd;
+    pub fn read_proposed_block(&self, want: usize, out_block: &mut Vec<u32>) -> Result<()> {
         out_block.resize(want, 0);
+        self.d_out_block.read(0, bytemuck::cast_slice_mut(&mut out_block[..want]))
+    }
+
+    pub fn propose_block(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_embed: &MemBuffer,
+        target_w_out: &QscLinear,
+        anchor: u32,
+        pos: usize,
+        n_draft: usize,
+        out_block: &mut Vec<u32>,
+    ) -> Result<()> {
+        let (want, _) = self.enqueue_propose_block(kernels, stream, target_embed, target_w_out, anchor, pos, n_draft)?;
         stream.synchronize()?;
-        self.d_out_block.read(0, bytemuck::cast_slice_mut(&mut out_block[..want]))?;
-        Ok(())
+        self.read_proposed_block(want, out_block)
     }
 }

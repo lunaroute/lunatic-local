@@ -737,9 +737,9 @@ fn glimmer_racecheck_all_kernels_smoke() -> Result<()> {
     let dsc = Sidecar::open(&df_qsc_p)?;
 
     let mut eng = GlimmerCuda::open_default(&g, &sc, 128, 32, false, Some((&dg, &dsc)), 15, Some(0))?;
-    // 1. Prefill M = 20 (> 16 -> FA2 prefill + W4A4 sm_120a FFN + DFlash-2 commit_taps)
-    let prompt: Vec<u32> = (1..=20).collect();
-    // 2. Speculative DFlash-2 propose_block(16) + verify_batch(16)
+    // 1. Multi-chunk prefill M = 40 across chunk = 32 (> 16 -> FA2 prefill + W4A4 sm_120a FFN + deferred DFlash-2 commit_taps)
+    let prompt: Vec<u32> = (1..=40).collect();
+    // 2. Speculative DFlash-2 propose_block(16) (`gl_df2_attn_tc_part` + `gl_df2_attn_reduce`) + verify_batch(16) (`gl_attn_gqa16_tc_part_m16`)
     let (out, st) = eng.chat_stream_with_prediction(&prompt, 4, None, None, &[], &mut |_| true)?;
     assert_eq!(out.len(), 4);
     assert!(st.rounds >= 1);

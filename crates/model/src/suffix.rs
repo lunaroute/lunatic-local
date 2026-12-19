@@ -330,6 +330,10 @@ impl SuffixDrafter {
         }
     }
 
+    pub fn is_locked(&self) -> bool {
+        self.locked.is_some()
+    }
+
     /// Propose a burst starting with `cur_tok` (`out[0] == cur_tok`), up to `max_total` tokens total
     /// (`out.len() <= max_total`), returning `(draft_burst, confident_for_wide)`.
     ///
@@ -342,7 +346,7 @@ impl SuffixDrafter {
 
     /// Require a longer suffix for expensive verifiers. Explicit predictions
     /// need half as much evidence; a verified cursor needs no new search.
-    pub(crate) fn propose_with_min_match(
+    pub fn propose_with_min_match(
         &mut self, cur_tok: u32, max_total: usize, min_match: usize,
     ) -> (Vec<u32>, bool) {
         debug_assert!((8..=QUERY_TAIL).contains(&min_match));
