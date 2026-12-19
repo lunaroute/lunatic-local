@@ -46,6 +46,12 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 const PRE_QWEN35: &[&str] = &["(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"];
 /// GPT4O / inkling2 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_GPT4O)
 const PRE_GPT4O: &[&str] = &["[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"];
+// Hunyuan dense: split numbers, then CJK runs, then words and punctuation.
+const PRE_HUNYUAN: &[&str] = &[
+    r"\p{N}{1,3}",
+    r"[一-龥぀-ゟ゠-ヿ]+",
+    r"[[:punct:]][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
 /// FLINT 3-stage sequential pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_FLINT)
 const PRE_FLINT: &[&str] = &[
     "\\p{N}{1,3}",
@@ -171,13 +177,18 @@ impl Tokenizer {
             }
         }
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        let pre_name = m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35");
         let arch = m.get_str("general.architecture").unwrap_or("");
+        let pre_name = match m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35") {
+            // AtomicChat labels the identical Meta Glimmer vocabulary/merges llama4.
+            "llama4" if arch == "muse-glimmer" => "inkling2",
+            name => name,
+        };
         let is_qwen4 = pre_name == "qwen4" || arch == "qwen4exp";
         let (pre, ignore_merges) = match pre_name {
             "inkling2" | "gpt-4o" => (PRE_GPT4O, true),
             "qwen4" => (PRE_QWEN35, true),
             "flint" => (PRE_FLINT, false),
+            "hunyuan-dense" => (PRE_HUNYUAN, false),
             "pixtral" | "tekken" => (PRE_PIXTRAL, true),
             _ => (PRE_QWEN35, is_qwen4),
         };

@@ -11,6 +11,16 @@ constexpr constant uint ATTEND              = 1u;
 constexpr constant uint ATTEND_PREFILL      = 2u;
 constexpr constant uint ATTEND_SIGMUL_QUANT = 3u;
 constexpr constant uint ATTEND_DFLASH       = 4u;
+constexpr constant uint ATTEND_PLAIN_QUANT  = 6u; // Hy-MT3, 128-wide, no gate
+constexpr constant uint ATTEND_TRANSLATION_BATCH = 7u; // one query per independent KV slot
+constexpr constant uint ATTEND_PLAIN_PREFILL = 5u; // packed Q, pos = full-width pos0, ctx = token count
+#ifndef SPEC_0
+#define SPEC_0 256u
+#endif
+// Specialize the matrix tile at pipeline compilation; decode and DFlash keep the default.
+constexpr constant uint FA_HD = SPEC_0;
+constexpr constant uint KV_WARPS = 8u;
+constexpr constant uint KV_STRIDE = (FA_HD == 128u) ? 64u : 128u;
 
 struct Pc {
     uint  op;
@@ -38,6 +48,9 @@ kernel void main0(
     uint                warp  [[simdgroup_index_in_threadgroup]]
 ) {
     (void)scr;
+#ifdef SPEC_1
+    if (pc.op != SPEC_1 || pc.hd != FA_HD) return;
+#endif
     uint kvw  = pc.n_kv * pc.hd;
     uint kvw2 = kvw >> 1u;
 
@@ -51,8 +64,9 @@ kernel void main0(
         return;
     }
 
-    // Shared 28.1 KiB threadgroup pool used by both `ATTEND_PREFILL` (`simdgroup_matrix` FA) and `ATTEND` (`M=1` decode)!
-    constexpr uint STRIDE_H = 264u;
+    // Shared prefill / decode pool. The byte counts below are for FA_HD=256;
+    // at 128, sh_q and sh_kv shrink to 8704 and 4352 bytes respectively.
+    constexpr uint STRIDE_H = FA_HD + 8u;
     threadgroup half  sh_q[32u * STRIDE_H];  // 16,896 B (aliased as `sh_o[8][128]` = 8,192 B in `ATTEND`!)
     threadgroup half  sh_kv[16u * STRIDE_H]; //  8,448 B
     threadgroup float sh_s[32u * 17u];       //  2,176 B (aliased as `sm[8]` in fallback!)
@@ -60,15 +74,22 @@ kernel void main0(
     threadgroup float sh_alpha[32];          //    128 B (aliased as `sh_m[8]` in `ATTEND`!)
     threadgroup float sh_l[32];              //    128 B
 
-    if (pc.op == ATTEND_PREFILL && pc.hd == 256u) {
+    if ((pc.op == ATTEND_PREFILL || pc.op == ATTEND_PLAIN_PREFILL) && pc.hd == FA_HD) {
+        constexpr bool gated = FA_HD == 256u;
 
         bool is_seg   = (pc.pos == 0xFFFFFFFEu);
         device const uint* fr = reinterpret_cast<device const uint*>(scr);
-        uint pos0     = is_seg ? fr[0] : (pc.pos & 0xFFFFu);
-        uint l_main   = is_seg ? 0u : ((pc.pos >> 24u) & 0xFu);
+        uint pos0     = is_seg ? fr[0] : (gated ? (pc.pos & 0xFFFFu) : pc.pos);
+        uint slot = 0u;
+        if (!gated && !is_seg && (pos0 & 0x20000000u)) {
+            slot = fr[8];
+            pos0 &= 0x1FFFFFFFu;
+        }
+        uint l_main   = (is_seg || !gated) ? 0u : ((pc.pos >> 24u) & 0xFu);
         uint parent_b = is_seg ? 0u : (pc.pos >> 28u);
         // When `l_main == 0` (standard prefill chunk, e.g. `n_tok == 512 = 0x0200`), bits `16..31` hold full 16-bit `n_tok`!
         uint seg_off  = 0u;
+        uint kv_off   = 0u;
         uint n_tok;
         if (is_seg) {
             uint n_segs = fr[5];
@@ -76,6 +97,9 @@ kernel void main0(
             uint stab = fr[6] + wg_id.z * 4u;
             seg_off = fr[stab];
             n_tok   = fr[stab + 1u];
+            kv_off  = gated ? seg_off : fr[stab + 2u];
+        } else if (!gated) {
+            n_tok = pc.ctx;
         } else {
             n_tok = (l_main > 0u) ? ((pc.pos >> 16u) & 0xFFu) : (pc.pos >> 16u);
         }
@@ -86,7 +110,7 @@ kernel void main0(
 
         uint rep      = pc.n_heads / pc.n_kv;
         uint kvh      = h / rep;
-        uint q_stride = pc.n_heads * 256u;
+        uint q_stride = pc.n_heads * FA_HD;
 
         // Discover `simdgroup_float8x8` `(tr, tc)` mapping once
         if (t < 64u) sh_s[t] = float(t);
@@ -99,14 +123,14 @@ kernel void main0(
         uint tr1 = rc1 >> 3u, tc1 = rc1 & 7u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Cooperatively load `32 x 256` Q (`* pc.scale`) into `sh_q`
-        for (uint idx = t; idx < 32u * 256u; idx += 256u) {
-            uint qr = idx >> 8u;
-            uint qc = idx & 255u;
+        // Cooperatively load 32 query rows.
+        for (uint idx = t; idx < 32u * FA_HD; idx += 256u) {
+            uint qr = idx / FA_HD;
+            uint qc = idx % FA_HD;
             uint gt = q_base + qr;
             uint g_tok = seg_off + gt;
             sh_q[qr * STRIDE_H + qc] = (gt < n_tok)
-                ? half(A[(g_tok * 2u * q_stride) + h * 256u + qc] * pc.scale)
+                ? half(A[(g_tok * (gated ? 2u : 1u) * q_stride) + h * FA_HD + qc] * pc.scale)
                 : 0.0h;
         }
         if (t < 32u) {
@@ -115,13 +139,14 @@ kernel void main0(
         }
 
         uint sg_q = warp >> 1u;        // 0..3 -> Q rows `sg_q * 8 .. sg_q * 8 + 7`
-        uint sg_h = warp & 1u;         // 0..1 -> K half `0..7` / `8..15`, and V dims `0..127` / `128..255`
+        uint sg_h = warp & 1u;         // first or second half of the K rows and V columns
         uint q0   = sg_q * 8u;
-        uint d0   = sg_h * 128u;
+        uint d0   = sg_h * (FA_HD / 2u);
 
-        simdgroup_float8x8 o_acc[16];
+        constexpr uint tiles = FA_HD / 16u;
+        simdgroup_float8x8 o_acc[tiles];
         #pragma unroll
-        for (uint d8 = 0u; d8 < 16u; ++d8) {
+        for (uint d8 = 0u; d8 < tiles; ++d8) {
             o_acc[d8] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
 
@@ -134,24 +159,24 @@ kernel void main0(
         device const half* V_h = reinterpret_cast<device const half*>(V);
 
         for (uint k0 = 0u; k0 < max_kv; k0 += 16u) {
-            // 1. Load `16 x 256` K tile (`half4` vectorized: `16 * 64 = 1024` `half4`s across 256 threads = 4 `half4` loads/thread!)
-            for (uint idx4 = t; idx4 < 16u * 64u; idx4 += 256u) {
-                uint kr = idx4 >> 6u;
-                uint kc = (idx4 & 63u) * 4u;
+            // 1. Load 16 rows of K as half4 vectors.
+            for (uint idx4 = t; idx4 < 16u * (FA_HD / 4u); idx4 += 256u) {
+                uint kr = idx4 / (FA_HD / 4u);
+                uint kc = (idx4 % (FA_HD / 4u)) * 4u;
                 uint kp = k0 + kr;
-                uint kp_phys = (is_seg && kp >= pos0) ? (pos0 + seg_off + (kp - pos0)) : kp;
+                uint kp_phys = (is_seg && kp >= pos0) ? (kv_off + kp) : slot + kp;
                 half4 kv4 = (kp < max_kv)
-                    ? *reinterpret_cast<device const half4*>(K_h + (kp_phys * kvw + kvh * 256u + kc))
+                    ? *reinterpret_cast<device const half4*>(K_h + (kp_phys * kvw + kvh * FA_HD + kc))
                     : half4(0.0h);
                 *reinterpret_cast<threadgroup half4*>(sh_kv + kr * STRIDE_H + kc) = kv4;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // 2. Hardware `simdgroup_matrix` `Q[8x256] @ K[8x256]^T` (`1` `8x8` tile per warp!)
+            // 2. Q @ K^T: one 8x8 score tile per warp.
             simdgroup_float8x8 s_tile = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             uint k_sub = sg_h * 8u;
             #pragma unroll
-            for (uint ks = 0u; ks < 32u; ++ks) {
+            for (uint ks = 0u; ks < FA_HD / 8u; ++ks) {
                 simdgroup_half8x8 mq, mk;
                 simdgroup_load(mq, sh_q  + q0 * STRIDE_H + ks * 8u,    STRIDE_H, ulong2(0, 0), false);
                 simdgroup_load(mk, sh_kv + k_sub * STRIDE_H + ks * 8u, STRIDE_H, ulong2(0, 0), true);
@@ -198,35 +223,35 @@ kernel void main0(
                 }
             }
 
-            // While warp 0 finishes softmax, load `16 x 256` V tile after barrier!
+            // Wait for warp 0 to finish softmax before loading the V tile.
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Rescale `o_acc[0..15]` by per-row `alpha` (`tr0`, `tr1`) and load `V` into `sh_kv`
+            // Rescale the output tiles by per-row alpha and load V into sh_kv.
             float a_r0 = sh_alpha[q0 + tr0];
             float a_r1 = sh_alpha[q0 + tr1];
             #pragma unroll
-            for (uint d8 = 0u; d8 < 16u; ++d8) {
+            for (uint d8 = 0u; d8 < tiles; ++d8) {
                 o_acc[d8].thread_elements()[0] *= a_r0;
                 o_acc[d8].thread_elements()[1] *= a_r1;
             }
-            for (uint idx4 = t; idx4 < 16u * 64u; idx4 += 256u) {
-                uint vr = idx4 >> 6u;
-                uint vc = (idx4 & 63u) * 4u;
+            for (uint idx4 = t; idx4 < 16u * (FA_HD / 4u); idx4 += 256u) {
+                uint vr = idx4 / (FA_HD / 4u);
+                uint vc = (idx4 % (FA_HD / 4u)) * 4u;
                 uint vp = k0 + vr;
-                uint vp_phys = (is_seg && vp >= pos0) ? (pos0 + seg_off + (vp - pos0)) : vp;
+                uint vp_phys = (is_seg && vp >= pos0) ? (kv_off + vp) : slot + vp;
                 half4 vv4 = (vp < max_kv)
-                    ? *reinterpret_cast<device const half4*>(V_h + (vp_phys * kvw + kvh * 256u + vc))
+                    ? *reinterpret_cast<device const half4*>(V_h + (vp_phys * kvw + kvh * FA_HD + vc))
                     : half4(0.0h);
                 *reinterpret_cast<threadgroup half4*>(sh_kv + vr * STRIDE_H + vc) = vv4;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // 4. Hardware `simdgroup_matrix` `P[8x16] @ V[16x128]` (`16` `8x8` tiles per warp!)
+            // 4. P @ V: each warp owns half of the head's output channels.
             simdgroup_half8x8 mp0, mp1;
             simdgroup_load(mp0, sh_p + q0 * 16u + 0u, 16u, ulong2(0, 0), false);
             simdgroup_load(mp1, sh_p + q0 * 16u + 8u, 16u, ulong2(0, 0), false);
             #pragma unroll
-            for (uint d8 = 0u; d8 < 16u; ++d8) {
+            for (uint d8 = 0u; d8 < tiles; ++d8) {
                 simdgroup_half8x8 mv0, mv1;
                 simdgroup_load(mv0, sh_kv + 0u * STRIDE_H + d0 + d8 * 8u, STRIDE_H, ulong2(0, 0), false);
                 simdgroup_load(mv1, sh_kv + 8u * STRIDE_H + d0 + d8 * 8u, STRIDE_H, ulong2(0, 0), false);
@@ -245,18 +270,16 @@ kernel void main0(
         float inv0 = (gr0 < n_tok && sh_l[q0 + tr0] > 0.0f) ? (1.0f / sh_l[q0 + tr0]) : 0.0f;
         float inv1 = (gr1 < n_tok && sh_l[q0 + tr1] > 0.0f) ? (1.0f / sh_l[q0 + tr1]) : 0.0f;
         #pragma unroll
-        for (uint d8 = 0u; d8 < 16u; ++d8) {
+        for (uint d8 = 0u; d8 < tiles; ++d8) {
             uint col0 = d0 + d8 * 8u + tc0;
             uint col1 = d0 + d8 * 8u + tc1;
             if (gr0 < n_tok) {
-                float gv = A[(g_tok0 * 2u * q_stride) + q_stride + h * 256u + col0];
-                float sig = 1.0f / (1.0f + exp(-gv));
-                O_h[(g_tok0 * pc.n_heads + h) * 256u + col0] = half(o_acc[d8].thread_elements()[0] * inv0 * sig);
+                float sig = gated ? 1.0f / (1.0f + exp(-A[(g_tok0 * 2u + 1u) * q_stride + h * FA_HD + col0])) : 1.0f;
+                O_h[(g_tok0 * pc.n_heads + h) * FA_HD + col0] = half(o_acc[d8].thread_elements()[0] * inv0 * sig);
             }
             if (gr1 < n_tok) {
-                float gv = A[(g_tok1 * 2u * q_stride) + q_stride + h * 256u + col1];
-                float sig = 1.0f / (1.0f + exp(-gv));
-                O_h[(g_tok1 * pc.n_heads + h) * 256u + col1] = half(o_acc[d8].thread_elements()[1] * inv1 * sig);
+                float sig = gated ? 1.0f / (1.0f + exp(-A[(g_tok1 * 2u + 1u) * q_stride + h * FA_HD + col1])) : 1.0f;
+                O_h[(g_tok1 * pc.n_heads + h) * FA_HD + col1] = half(o_acc[d8].thread_elements()[1] * inv1 * sig);
             }
         }
         return;
@@ -264,14 +287,16 @@ kernel void main0(
 
     // ATTEND / ATTEND_SIGMUL_QUANT / ATTEND_DFLASH / ATTEND_PREFILL fallback: 1 WG (256 threads) per (token, Q head)!
     uint eff_pos = (pc.pos == 0xFFFFFFFFu) ? pos_buf[0] : pc.pos;
-    bool is_pf = (pc.op == ATTEND_PREFILL);
+    bool batch_row = pc.op == ATTEND_TRANSLATION_BATCH;
+    bool plain = pc.op == ATTEND_PLAIN_PREFILL || batch_row;
+    bool is_pf = (pc.op == ATTEND_PREFILL) || plain;
     bool is_df = (pc.op == ATTEND_DFLASH);
     bool is_seg_pf = is_pf && (pc.pos == 0xFFFFFFFEu);
     bool fuse_sigq = (pc.op == ATTEND_SIGMUL_QUANT);
     uint tok = (is_pf || is_df) ? (wg_id.x / pc.n_heads) : 0u;
     uint h   = (is_pf || is_df) ? (wg_id.x - tok * pc.n_heads) : wg_id.x;
     uint seg_off = 0u;
-    uint pos0_df = pc.pos & 0xFFFFu;
+    uint pos0_df = plain ? pc.pos : (pc.pos & 0xFFFFu);
     uint ntok_df = pc.pos >> 16u;
     if (is_seg_pf) {
         device const uint* fr = reinterpret_cast<device const uint*>(scr);
@@ -285,6 +310,12 @@ kernel void main0(
         ntok_df = seg_len;
     }
     if (is_pf || is_df) eff_pos = pos0_df + tok;
+    uint slot = 0u;
+    if (batch_row) {
+        device const uint* fr = reinterpret_cast<device const uint*>(scr);
+        slot = fr[8u + 2u * tok];
+        eff_pos = fr[9u + 2u * tok];
+    }
     uint g_tok = is_seg_pf ? (seg_off + tok) : tok;
     uint rep = pc.n_heads / pc.n_kv;
     uint kvh = h / rep;
@@ -300,7 +331,7 @@ kernel void main0(
         float2 q2[MAX_PAIRS_PER_LANE];
         float2 acc2[MAX_PAIRS_PER_LANE];
         uint q_stride = pc.n_heads * hd;
-        uint qb = is_pf ? (g_tok * 2u * q_stride + h * hd) : (is_df ? (tok * q_stride + h * hd) : (h * hd));
+        uint qb = g_tok * (is_pf && !plain ? 2u : 1u) * q_stride + h * hd;
         for (uint c = 0u; c < n_pairs; ++c) {
             uint d0 = (c * 32u + lane) * 2u;
             q2[c]   = float2(A[qb + d0], A[qb + d0 + 1u]) * pc.scale;
@@ -309,8 +340,45 @@ kernel void main0(
 
         float m_w = -3.4e38f;
         float l_w = 0.0f;
-        for (uint p = kv_start + warp; p < kv_len; p += 8u) {
-            uint kp_phys = (is_seg_pf && p >= pos0_df) ? (pos0_df + seg_off + (p - pos0_df)) : p;
+        uint cursor = kv_start + warp;
+#if defined(SPEC_1) && SPEC_1 == 6u && SPEC_0 == 128u && defined(SPEC_2) && SPEC_2 > 1
+        // Stage several independent KV loads per lane before the dependent
+        // online-softmax updates. The scalar tail never reads beyond kv_len.
+        constexpr uint batch = SPEC_2;
+        for (; cursor + (batch - 1u) * KV_WARPS < kv_len; cursor += batch * KV_WARPS) {
+            float scores[batch];
+            half2 values[batch][2];
+            #pragma unroll
+            for (uint i = 0; i < batch; ++i) {
+                uint base = (cursor + i * KV_WARPS) * kvw2 + kvh2 + lane;
+                float d = 0.0f;
+                #pragma unroll
+                for (uint c = 0; c < 2; ++c) {
+                    float2 k = float2(as_type<half2>(K[base + c * 32u]));
+                    values[i][c] = as_type<half2>(V[base + c * 32u]);
+                    d = fma(q2[c].x, k.x, fma(q2[c].y, k.y, d));
+                }
+                scores[i] = simd_sum(d);
+            }
+            #pragma unroll
+            for (uint i = 0; i < batch; ++i) {
+                float next = max(m_w, scores[i]);
+                float alpha = exp(m_w - next);
+                float w = exp(scores[i] - next);
+                l_w = l_w * alpha + w;
+                m_w = next;
+                #pragma unroll
+                for (uint c = 0; c < 2; ++c) {
+                    acc2[c] = fma(float2(w), float2(values[i][c]), acc2[c] * alpha);
+                }
+            }
+        }
+#endif
+        for (uint p = cursor; p < kv_len; p += KV_WARPS) {
+            // Independent translations share the read-only instruction KV at [0, pc.pos).
+            uint kp_phys = p;
+            if (is_seg_pf && p >= pos0_df) kp_phys += seg_off;
+            if (batch_row && p >= pc.pos) kp_phys += slot;
             uint row_u = kp_phys * kvw2 + kvh2;
             float dot_p = 0.0f;
             for (uint c = 0u; c < n_pairs; ++c) {
@@ -336,16 +404,17 @@ kernel void main0(
             sh_l[warp] = l_w;
         }
         for (uint c = 0u; c < n_pairs; ++c) {
-            sh_o[warp * 128u + c * 32u + lane] = acc2[c];
+            sh_o[warp * KV_STRIDE + c * 32u + lane] = acc2[c];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (fuse_sigq && hd == 256u) {
-            // All 256 threads (`8` warps x `32` lanes) reconstruct 1 output float `t in 0..255`,
-            // multiply by `sigmoid(gate)`, and quantize directly in registers to `O` (`q8_attn`) + `scr` (`sa_attn`)!
+        if ((fuse_sigq && hd == 256u) || pc.op == ATTEND_PLAIN_QUANT) {
+            // One SIMD group per 32-channel Q8 block. All 8 groups participated
+            // in the KV reduction; only four need to pack a 128-wide head.
+            if (t >= hd) return;
             float m_all = -3.4e38f;
             #pragma unroll
-            for (uint w = 0u; w < 8u; ++w) {
+            for (uint w = 0u; w < KV_WARPS; ++w) {
                 if (sh_l[w] > 0.0f) m_all = max(m_all, sh_m[w]);
             }
             float l_all = 0.0f;
@@ -353,16 +422,16 @@ kernel void main0(
             uint pair_i = t >> 1u;
             bool is_odd = (t & 1u) != 0u;
             #pragma unroll
-            for (uint w = 0u; w < 8u; ++w) {
+            for (uint w = 0u; w < KV_WARPS; ++w) {
                 if (sh_l[w] > 0.0f) {
                     float e_w = exp(sh_m[w] - m_all);
                     l_all += sh_l[w] * e_w;
-                    float2 p2 = sh_o[w * 128u + pair_i];
+                    float2 p2 = sh_o[w * KV_STRIDE + pair_i];
                     o_val = fma(is_odd ? p2.y : p2.x, e_w, o_val);
                 }
             }
-            float gv = A[q_stride + qb + t];
-            float y  = (o_val / l_all) / (1.0f + exp(-gv));
+            float y = fuse_sigq ? (o_val / l_all) / (1.0f + exp(-A[q_stride + qb + t]))
+                                : o_val * (1.0f / l_all);
             B[qb + t] = y;
             float amax = simd_max(fabs(y));
             float d    = amax * (1.0f / 127.0f);
@@ -371,7 +440,7 @@ kernel void main0(
             int q1 = simd_shuffle_xor(q0, 1u);
             int q2 = simd_shuffle_xor(q0, 2u);
             int q3 = simd_shuffle_xor(q1, 2u);
-            uint grp_idx = h * 8u + warp;
+            uint grp_idx = (qb >> 5u) + warp;
             if ((lane & 3u) == 0u) {
                 uint pk = (uint(q0) & 0xFFu)
                         | ((uint(q1) & 0xFFu) << 8u)
@@ -398,19 +467,19 @@ kernel void main0(
                 if (sh_l[w] > 0.0f) {
                     float e_w = exp(sh_m[w] - m_all);
                     l_all += sh_l[w] * e_w;
-                    o_all = fma(sh_o[w * 128u + t], float2(e_w), o_all);
+                    o_all = fma(sh_o[w * KV_STRIDE + t], float2(e_w), o_all);
                 }
             }
             float inv_l = 1.0f / l_all;
-            if (is_pf) {
+            if (is_pf && !plain) {
                 uint gb = qb + q_stride + t * 2u;
                 float g0 = 1.0f / (1.0f + exp(-A[gb + 0u]));
                 float g1 = 1.0f / (1.0f + exp(-A[gb + 1u]));
                 device half2* O_h2 = reinterpret_cast<device half2*>(O);
                 O_h2[(g_tok * pc.n_heads + h) * hd2 + t] = half2(half(o_all.x * inv_l * g0), half(o_all.y * inv_l * g1));
-            } else if (is_df) {
+            } else if (is_df || plain) {
                 device half2* O_h2 = reinterpret_cast<device half2*>(O);
-                O_h2[(tok * pc.n_heads + h) * hd2 + t] = half2(half(o_all.x * inv_l), half(o_all.y * inv_l));
+                O_h2[(g_tok * pc.n_heads + h) * hd2 + t] = half2(half(o_all.x * inv_l), half(o_all.y * inv_l));
             } else {
                 O[qb + t * 2u + 0u] = o_all.x * inv_l;
                 O[qb + t * 2u + 1u] = o_all.y * inv_l;

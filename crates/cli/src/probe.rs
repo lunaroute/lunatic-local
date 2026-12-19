@@ -207,6 +207,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 continue;
             }
         }
+        if model.arch == "muse-glimmer" && opts.slots != 1 { continue; }
         let candidate_tps: Vec<u32> = if model.supports_tp {
             tp_degrees.clone()
         } else {
@@ -273,6 +274,12 @@ fn build_hint(
     status: FitStatus,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if model.arch == "muse-glimmer" {
+        parts.push("native Metal; single-slot text only; excludes optional DFlash-2 (~1.89 GiB)".into());
+        if !matches!(quant.name, "IQ2_XS" | "Q3_K_M") {
+            parts.push("estimated fit; full checkpoint unverified".into());
+        }
+    }
     if tp > 1 {
         let devs: Vec<String> = (0..tp).map(|i| i.to_string()).collect();
         parts.push(format!("--tp {tp} --devices {}", devs.join(",")));
@@ -1124,10 +1131,32 @@ mod tests {
     }
 
     #[test]
+    fn glimmer_mac_fit_and_window() {
+        let opts = ProbeOptions::default();
+        let small = evaluate_fit(&mock_mac(16.0, 12.0), &opts);
+        let variants: Vec<_> = small.iter().filter(|e| e.model.arch == "muse-glimmer").map(|e| e.quant.name).collect();
+        for name in ["IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M"] {
+            assert!(variants.contains(&name), "missing {name}");
+        }
+        assert!(!variants.contains(&"IQ3_S"));
+        let roomy = evaluate_fit(&mock_mac(64.0, 48.0), &opts);
+        let all: Vec<_> = roomy.iter().filter(|e| e.model.arch == "muse-glimmer").collect();
+        assert_eq!(all.len(), 14);
+        assert!(all.iter().any(|e| e.quant.name == "Q8_0" && e.status.runnable()));
+        let large = evaluate_fit(&mock_mac(32.0, 24.0), &opts);
+        let g = large.iter().find(|e| e.model.arch == "muse-glimmer").unwrap();
+        let longer = estimate_mem_gib(g.model, g.quant, opts.ctx + 8192, 1, 1);
+        assert!((longer - g.est_mem_per_gpu_gib - 13.0 / 128.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn mac_16gb_fits_small_models_and_asr_but_not_qwen4_q8() {
         let host = mock_mac(16.0, 11.5);
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen35-4b" && e.status.runnable()));
+        let hy: Vec<_> = entries.iter().filter(|e| e.model.arch == "hunyuan-dense").collect();
+        assert_eq!(hy.len(), 2);
+        assert!(hy.iter().all(|e| e.status.runnable() && e.quant.hardware_ids == ["apple-silicon"]));
         assert!(entries.iter().any(|e| e.model.id == "flint-v1.1" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Asr && e.status.runnable()));
         assert!(!entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0"));

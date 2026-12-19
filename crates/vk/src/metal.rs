@@ -67,6 +67,7 @@ struct LmtlOp {
 
 unsafe extern "C" {
     fn lmtl_device_create(err_out: *mut c_char, err_cap: usize) -> *mut LmtlDevice;
+    fn lmtl_device_create_streaming(cap: u64, err_out: *mut c_char, err_cap: usize) -> *mut LmtlDevice;
     fn lmtl_device_destroy(dev: *mut LmtlDevice);
     fn lmtl_device_get_info(dev: *mut LmtlDevice, out_info: *mut LmtlDeviceInfo);
 
@@ -126,6 +127,13 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_cap: usize,
     ) -> *mut LmtlRecorded;
+    fn lmtl_submit_streaming(
+        dev: *mut LmtlDevice,
+        recs: *const *mut LmtlRecorded,
+        count: usize,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
     fn lmtl_submit_recorded(
         dev: *mut LmtlDevice,
         rec: *mut LmtlRecorded,
@@ -388,6 +396,24 @@ impl Gpu {
                 created
             }
         };
+        Self::from_device(dev)
+    }
+
+    /// Isolated Metal 3 queue: leave room outside the persistent residency
+    /// set for transient setBuffer bindings without changing other engines.
+    pub fn new_streaming(residency_cap: u64) -> Result<Self> {
+        if residency_cap == 0 { bail!("streaming requires a nonzero residency cap"); }
+        let mut err = [0 as c_char; 1024];
+        let raw = unsafe { lmtl_device_create_streaming(residency_cap, err.as_mut_ptr(), err.len()) };
+        if raw.is_null() { bail!("Metal streaming device init failed: {}", err_from_buf(&err)); }
+        Self::from_device(Arc::new(DevHandle {
+            raw,
+            pipe_cache: Mutex::new(HashMap::new()),
+            region_cache: Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn from_device(dev: Arc<DevHandle>) -> Result<Self> {
         let mut info: LmtlDeviceInfo = unsafe { std::mem::zeroed() };
         unsafe { lmtl_device_get_info(dev.raw, &mut info) };
 
@@ -732,7 +758,19 @@ impl Gpu {
         spec: &[(u32, u32)],
         _req_sg_override: impl Into<Option<u32>>,
     ) -> Result<Pipe> {
-        let parsed = parse_lmtl(spv)?;
+        self.compile_pipe(parse_lmtl(spv)?, bufs, push_size, local_size, spec)
+    }
+
+    /// Native MSL with contiguous buffer indices and push constants after the last binding.
+    pub fn native_pipe(&self, src: &str, bufs: &[&Buf], push_size: u32, local_size: u32) -> Result<Pipe> {
+        if bufs.len() > 30 { bail!("too many Metal bindings"); }
+        self.compile_pipe(ParsedLmtl {
+            n_slots: bufs.len(), push_slot: bufs.len() as u32, flags: 0,
+            slot_to_vk: std::array::from_fn(|i| i as u8), msl_src: src.as_bytes(),
+        }, bufs, push_size, local_size, &[])
+    }
+
+    fn compile_pipe(&self, parsed: ParsedLmtl<'_>, bufs: &[&Buf], push_size: u32, local_size: u32, spec: &[(u32, u32)]) -> Result<Pipe> {
         let key: PipeCacheKey = (fnv64(parsed.msl_src), parsed.msl_src.len(), spec.to_vec(), math_mode_tag());
         let raw_pipe = {
             let mut cache = self.dev.pipe_cache.lock().unwrap();
@@ -943,6 +981,20 @@ impl Gpu {
             raw,
             dev: Arc::clone(&self.dev),
         })
+    }
+
+    /// Submit a bounded Metal 3 chain and drain the queue before returning.
+    pub fn submit_streaming(&self, commands: &[RecordedCmd]) -> Result<()> {
+        if self.has_metal4() || commands.iter().any(|c| !Arc::ptr_eq(&self.dev, &c.dev)) {
+            bail!("streaming requires a single Metal 3 device");
+        }
+        let raw: Vec<_> = commands.iter().map(|c| c.raw).collect();
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_submit_streaming(self.dev.raw, raw.as_ptr(), raw.len(), err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 { bail!("Metal streaming failed: {}", err_from_buf(&err)); }
+        Ok(())
     }
 
     pub fn submit_recorded(&self, rec: &RecordedCmd) -> Result<f64> {

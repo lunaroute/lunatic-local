@@ -770,7 +770,7 @@ impl Qwen35Scratch {
 
         Ok(Self {
             d_tokens: alloc(max_rows * 4)?,
-            d_frame: alloc(16)?,
+            d_frame: alloc((8 + max_rows * 3) * 4)?,
             d_h: alloc(max_rows * e * 4)?,
             d_xn_bf16: alloc(max_rows * e * 2)?,
             d_xn_q8: alloc(max_rows * e)?,
@@ -859,6 +859,7 @@ pub struct Qwen35Cuda {
     d_mtp_kv_cache: Option<DeviceBuffer>,
     n_state_slots: usize,
     live_slot: usize,
+    mrope_delta: i32,
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
     mtp_kv_len: usize,
@@ -1094,6 +1095,7 @@ impl Qwen35Cuda {
             d_mtp_kv_cache,
             n_state_slots: n_slots,
             live_slot: 0,
+            mrope_delta: 0,
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
             mtp_kv_len: 0,
@@ -1130,6 +1132,7 @@ impl Qwen35Cuda {
         self.d_conv_state.zero()?;
         self.d_gdn_state.zero()?;
         self.live_slot = 0;
+        self.mrope_delta = 0;
         self.tok_hist.clear();
         self.gpu_kv_tokens.clear();
         self.mtp_kv_len = 0;
@@ -1224,7 +1227,33 @@ impl Qwen35Cuda {
         Ok(l)
     }
 
+    fn write_frame_1d(&self, pos0: usize, commit_ring: u32) -> Result<()> {
+        let n_slots = self.n_state_slots as u32;
+        if self.mrope_delta == 0 {
+            let fr = [pos0 as u32, self.live_slot as u32, n_slots, commit_ring];
+            self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
+        } else {
+            let rpos = (pos0 as i32 - self.mrope_delta).max(0) as u32;
+            let fr = [
+                pos0 as u32,
+                self.live_slot as u32,
+                n_slots,
+                commit_ring | 0x8000_0000u32,
+                1u32,
+                rpos,
+                0u32,
+                0u32,
+            ];
+            self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
+        }
+        Ok(())
+    }
+
     fn launch_trunk_body(&self, m: usize, head: Head, save_last_h: bool) -> Result<()> {
+        self.launch_trunk_body_inner(m, head, save_last_h, false)
+    }
+
+    fn launch_trunk_body_inner(&self, m: usize, head: Head, save_last_h: bool, skip_embed: bool) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -1243,17 +1272,19 @@ impl Qwen35Cuda {
         let partial_mode = if is_tp { 0 } else { 1 };
 
         // 1. Token embedding -> d_h [M, e] + Layer 0 attn_norm -> d_xn
-        let mut emb = FlintElemArgs {
-            tokens: self.scratch.d_tokens.ptr(),
-            embed_w: self.weights.embed_w.ptr(),
-            h: self.scratch.d_h.ptr(),
-            m: m as i32,
-            dim: e as i32,
-            ..Default::default()
-        };
         let use_pdl = m <= 4;
-        unsafe {
-            self.kernels.launch("fl_embed_lookup", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut emb)?;
+        if !skip_embed {
+            let mut emb = FlintElemArgs {
+                tokens: self.scratch.d_tokens.ptr(),
+                embed_w: self.weights.embed_w.ptr(),
+                h: self.scratch.d_h.ptr(),
+                m: m as i32,
+                dim: e as i32,
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch("fl_embed_lookup", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut emb)?;
+            }
         }
         let mut norm0 = FlintElemArgs {
             h: self.scratch.d_h.ptr(),
@@ -2010,7 +2041,6 @@ impl Qwen35Cuda {
         ensure!(self.tok_hist.len() + ids.len() <= self.ctx_cap, "prompt exceeds ctx_cap {}", self.ctx_cap);
         self.ctx.bind()?;
 
-        let n_slots = self.n_state_slots as u32;
         let use_mtp = with_mtp && self.has_mtp;
         let mut off = 0usize;
         while off < ids.len() {
@@ -2019,8 +2049,7 @@ impl Qwen35Cuda {
             let pos0 = self.tok_hist.len();
             let slice = &ids[off..off + m];
             self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(slice), &self.stream)?;
-            let fr = [pos0 as u32, self.live_slot as u32, n_slots, 0u32];
-            self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
+            self.write_frame_1d(pos0, 0)?;
             let head = if is_last { Head::LastArgmax } else { Head::Skip };
             self.launch_trunk_body(m, head, is_last && self.has_mtp)?;
             if is_last {
@@ -2062,10 +2091,8 @@ impl Qwen35Cuda {
     fn advance_m1(&mut self, tok: u32, pos: usize, head: Head) -> Result<()> {
         ensure!(pos < self.ctx_cap, "pos {pos} >= ctx_cap {}", self.ctx_cap);
         self.ctx.bind()?;
-        let n_slots = self.n_state_slots as u32;
-        let fr = [pos as u32, self.live_slot as u32, n_slots, 0u32];
         self.scratch.d_tokens.write_async(0, bytemuck::bytes_of(&tok), &self.stream)?;
-        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
+        self.write_frame_1d(pos, 0)?;
 
         let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
         let slot = usize::from(head == Head::LastLogits);
@@ -2093,10 +2120,8 @@ impl Qwen35Cuda {
         ensure!(pos0 + m <= self.ctx_cap, "verify_batch exceeds ctx_cap");
         ensure!(self.n_state_slots >= Q35_STATE_SLOTS, "verify_batch requires ring GDN state slots");
         self.ctx.bind()?;
-        let n_slots = self.n_state_slots as u32;
-        let fr = [pos0 as u32, self.live_slot as u32, n_slots, 1u32];
         self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(toks), &self.stream)?;
-        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
+        self.write_frame_1d(pos0, 1)?;
 
         let slot = m - 2;
         let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
@@ -2153,6 +2178,172 @@ impl Qwen35Cuda {
         let _ = self.prefill(suffix, false)?;
         let logits = self.read_local_logits()?;
         Ok((logits, hit))
+    }
+
+    /// Multimodal prefill with spliced text+image embeddings and exact 3D interleaved M-RoPE (`[11, 11, 10, 0]`).
+    pub fn prefill_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(u32, usize)> {
+        let e = self.full_cfg.n_embd as usize;
+        // Flatten into placeholder token IDs (`0` for image positions), per-token 3D M-RoPE coords,
+        // and image span descriptors `(global_start, img_ref)`.
+        let mut all_toks: Vec<u32> = Vec::new();
+        let mut all_mrope: Vec<(u32, u32, u32)> = Vec::new();
+        let mut img_spans: Vec<(usize, &model::vision::EncodedImage)> = Vec::new();
+        let mut rpos = 0u32;
+        for seg in segs {
+            match seg {
+                model::vision::InputSegment::Text(ids) => {
+                    for &tok in *ids {
+                        all_toks.push(tok);
+                        all_mrope.push((rpos, rpos, rpos));
+                        rpos += 1;
+                    }
+                }
+                model::vision::InputSegment::Image(img) => {
+                    ensure!(
+                        img.embds.len() == img.n_tokens * e,
+                        "qwen35 image embd dim mismatch: {} vs {}*{e}",
+                        img.embds.len(),
+                        img.n_tokens
+                    );
+                    let start = all_toks.len();
+                    img_spans.push((start, *img));
+                    let base = rpos;
+                    for i in 0..img.n_tokens {
+                        let iy = (i / img.nx) as u32;
+                        let ix = (i % img.nx) as u32;
+                        all_toks.push(0);
+                        all_mrope.push((base, base + iy, base + ix));
+                    }
+                    rpos += img.nx.max(img.ny) as u32;
+                }
+            }
+        }
+        let total = all_toks.len();
+        ensure!(total > 0, "empty multimodal prompt");
+        ensure!(total <= self.ctx_cap, "multimodal prompt len {total} exceeds ctx_cap {}", self.ctx_cap);
+
+        self.reset()?;
+        self.ctx.bind()?;
+        let n_slots = self.n_state_slots as u32;
+        let mut off = 0usize;
+        while off < total {
+            let m = (total - off).min(self.chunk);
+            let is_last = off + m == total;
+            let chunk_toks = &all_toks[off..off + m];
+
+            // 1. Lookup text embeddings on GPU into d_h [m, e]
+            self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(chunk_toks), &self.stream)?;
+            let mut emb = FlintElemArgs {
+                tokens: self.scratch.d_tokens.ptr(),
+                embed_w: self.weights.embed_w.ptr(),
+                h: self.scratch.d_h.ptr(),
+                m: m as i32,
+                dim: e as i32,
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch("fl_embed_lookup", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut emb)?;
+            }
+
+            // 2. Overlay any image token spans intersecting `[off .. off + m)` directly into d_h!
+            let mut synced = false;
+            for &(s0, img) in &img_spans {
+                let s1 = s0 + img.n_tokens;
+                let lo = s0.max(off);
+                let hi = s1.min(off + m);
+                if lo < hi {
+                    if !synced {
+                        self.stream.synchronize()?;
+                        synced = true;
+                    }
+                    let src_lo = (lo - s0) * e;
+                    let src_hi = (hi - s0) * e;
+                    let dst_byte = (lo - off) * e * 4;
+                    self.scratch.d_h.write(dst_byte, bytemuck::cast_slice(&img.embds[src_lo..src_hi]))?;
+                }
+            }
+
+            // 3. Upload 3D M-RoPE frame `[pos0, live_slot, n_slots, 0x80000000, 2, 0, 0, 0, t0, y0, x0, ...]`
+            let mut fr = vec![0u32; 8 + m * 3];
+            fr[0] = off as u32;
+            fr[1] = self.live_slot as u32;
+            fr[2] = n_slots;
+            fr[3] = 0x8000_0000u32;
+            fr[4] = 2u32;
+            for mi in 0..m {
+                let (pt, py, px) = all_mrope[off + mi];
+                fr[8 + mi * 3] = pt;
+                fr[8 + mi * 3 + 1] = py;
+                fr[8 + mi * 3 + 2] = px;
+            }
+            self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
+
+            let head = if is_last { Head::LastArgmax } else { Head::Skip };
+            self.launch_trunk_body_inner(m, head, false, true)?;
+            if is_last {
+                self.last_head_row0 = m - 1;
+            }
+            self.stream.synchronize()?;
+            self.tok_hist.extend_from_slice(chunk_toks);
+            off += m;
+        }
+        // Invalidate KV prefix-cache tracking for multimodal prompts and record exact M-RoPE decode delta
+        self.gpu_kv_tokens.clear();
+        self.mrope_delta = total as i32 - rpos as i32;
+
+        let mut next_tok = 0u32;
+        self.scratch.d_argmax.read(0, bytemuck::bytes_of_mut(&mut next_tok))?;
+        Ok((next_tok, total))
+    }
+
+    pub fn eval_local_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        let _ = self.prefill_mm(segs)?;
+        let logits = self.read_local_logits()?;
+        Ok((logits, 0))
+    }
+
+    pub fn generate_stream_mm(
+        &mut self,
+        segs: &[model::vision::InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        let (mut next_tok, _total) = self.prefill_mm(segs)?;
+        let mut rng = sample.map(|(_, s)| s).unwrap_or(1);
+        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
+        let mut logits = Vec::new();
+        if let Some((cfg, _)) = sampling {
+            logits = self.read_local_logits()?;
+            next_tok = sample_host_logits(&logits, cfg, &mut rng);
+        }
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        if max_new == 0 || !sink(next_tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.tok_hist.len();
+        while emitted < max_new && pos < self.ctx_cap {
+            let tv = std::time::Instant::now();
+            if let Some((cfg, _)) = sampling {
+                self.advance_m1(next_tok, pos, Head::LastLogits)?;
+                self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+                next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            } else {
+                next_tok = self.step_m1(next_tok, pos)?;
+            }
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            pos += 1;
+            emitted += 1;
+            if !sink(next_tok) {
+                break;
+            }
+        }
+        Ok(stats)
     }
 
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {

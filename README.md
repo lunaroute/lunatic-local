@@ -41,7 +41,7 @@
 | **Apple M4 Max (Metal 4)** | Nemotron-3.5-Lightning-30B (`Q4_K_M`) | **212 tok/s** MTP+Burst · **1,530 tok/s** prefill | **2.24× `llama.cpp`** decode (`95 tok/s`) · **1.08×** prefill |
 | **Apple M4 Max (Metal 4)** | Nemotron-3-Nano-4B (`Q8_0` Burst) | **292 tok/s** decode · **1,536 tok/s** prefill | **3.51× `llama.cpp`** (`83 tok/s`) · **1.17–1.24× `mlx-lm`** prefill |
 | **Apple M4 Max (Metal 4)** | `/v1/systemone` multi-question decisions | **194 ms** (`Q=5`) · **93.3%** Decision-8B | **3.5–5.0× faster** than sequential (bit-identical, `BAT = 100.0`) |
-| **Apple M4 (16 GB, Metal 4)** | Qwen3.5-4B (`IQ4_XS`) decode | **96.2 GB/s** | **99.8%** of M4's physical DRAM ceiling (`96.4 GB/s`) |
+| **Apple M4 (16 GB, Metal 4)** | Qwen3.5-4B (`IQ4_XS`) · Hy-MT3-1.8B (`Q4_K_M`) | **96.2 GB/s** · **278 tok/s** batched translate | **99.8%** of M4's physical DRAM ceiling (`96.4 GB/s`) |
 | **NVIDIA RTX 5090 (CUDA)** | Qwen4-35B-A3B (`DFlash2`) | **1,130 tok/s** `c=1` · **6,511 tok/s** `c=64` | Zero `cuBLAS` / `NCCL` · 64-stream batched speculative decode |
 | **Intel Arc B390 (Vulkan)** | Decode bandwidth · Qwen3.6 / Flint burst | **103.5 GB/s** · **73–108 tok/s** | **1.26× `llama.cpp`** (`82 GB/s`) · **2.2–2.4×** over plain decode |
 | **AMD RDNA 3.5 (Vulkan)** | Inkling-2-Mini (`UD-IQ4_XS`, 890M) | **657 tok/s** prefill · **24.6–127 tok/s** decode | **3.0× `llama.cpp` ROCm/Vulkan** prefill (`218–232 tok/s`) · **1.56–1.77×** cold decode |
@@ -148,9 +148,10 @@ Have your agent read **[AGENTS.md](AGENTS.md)** (also bundled inside every relea
 
 | Category | Model Families |
 |---|---|
-| **LLMs & Vision (VLMs)** | Qwen 4 (`qwen4exp`), Qwen 3.5 / 3.6 / 3.8 Dense & MoE, NVIDIA Nemotron 3 / 3.5 Hybrid (Nano-4B, Lightning-30B-A3B, Super-120B-A12B), RecursiveSI Flint v1.1, Inkling-2-Mini (+ `mmproj` Vision) |
-| **Calibrated Decisions** | Dedicated NVIDIA Nemotron-3.5-Decision-8B (`mistral3` bidirectional encoder) **or** reuse any loaded LLM above via `/v1/systemone` & `/v1/decisions` with shared prefix caching (no second model needed) |
-| **Speech-to-Text (ASR)** | Cohere Transcribe 2.0 (w/ cross-attention DTW word timestamps + CJK), NVIDIA Nemotron 3.5 ASR Streaming 0.6B, OpenAI Whisper Large v3 / v3-Turbo (transcribe & translate) |
+| **LLMs & Vision (VLMs)** | Qwen 4 (`qwen4exp`), Qwen 3.5 / 3.6 / 3.8 Dense & MoE, NVIDIA Nemotron 3 / 3.5 Hybrid (Nano-4B, Lightning-30B-A3B, Super-120B-A12B), RecursiveSI Flint v1.1, Inkling-2-Mini, Muse Glimmer 1.5 30B *(experimental Metal)* — with native `mmproj` Vision across Metal, CUDA &amp; Vulkan |
+| **Text Translation** | Tencent **Hy-MT3-1.8B** (`hunyuan-dense`, native Apple Silicon Metal + opt-in `LUNATIC_HY_BATCH=16` concurrent batching) |
+| **Calibrated Decisions** | Dedicated NVIDIA Nemotron-3.5-Decision-8B (`mistral3` bidirectional encoder) **or** reuse any loaded LLM above via `/v1/systemone` &amp; `/v1/decisions` with shared prefix caching (no second model needed) |
+| **Speech-to-Text (ASR)** | Cohere Transcribe 2.0 (w/ cross-attention DTW word timestamps + CJK), NVIDIA Nemotron 3.5 ASR Streaming 0.6B, **NVIDIA Nemotron-3.5-Transcribe-30B-A4B** *(CUDA SpeechLM, transcribe &amp; translate)*, OpenAI Whisper Large v3 / v3-Turbo (transcribe &amp; translate) |
 
 | Platform | Backend |
 |---|---|
@@ -167,7 +168,7 @@ Embedding GPU Speech-to-Text directly inside a Rust desktop or server app (witho
 
 ```toml
 # macOS Apple Silicon (Metal; no Vulkan linked, MSL compiled at runtime)
-lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.5.8", default-features = false, features = ["metal"] }
+lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.5.9", default-features = false, features = ["metal"] }
 ```
 
 ```rust

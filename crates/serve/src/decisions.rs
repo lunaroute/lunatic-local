@@ -1076,6 +1076,8 @@ fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
              <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
              <|message_user|><|content_text|>Content to evaluate:\n{rendered_state}\n\n"
         ),
+        ModelDialect::Hunyuan => format!("<｜hy_begin▁of▁sentence｜>{SYSTEM_PROMPT}<｜hy_place▁holder▁no▁3｜><｜hy_User｜>Content to evaluate:\n{rendered_state}\n\n"),
+        ModelDialect::Glimmer => format!("<|begin_of_text|><|start|>system<|message|>{SYSTEM_PROMPT}<|eot|><|start|>user<|message|>Content to evaluate:\n{rendered_state}\n\n"),
         ModelDialect::Flint => format!(
             "<|system|>{SYSTEM_PROMPT}<|user|>Content to evaluate:\n{rendered_state}\n\n"
         ),
@@ -1092,6 +1094,8 @@ fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
             "<|end_message|><|message_model|><|content_thinking|>Respond directly.<|end_message|>\
              <|message_model|><|content_text|>"
         }
+        ModelDialect::Hunyuan => "<｜hy_Assistant｜>",
+        ModelDialect::Glimmer => "<|eot|><|start|>assistant to=user<|message|>",
         ModelDialect::Flint => "<|assistant|><think></think>",
         ModelDialect::Qwen | ModelDialect::NemotronDecision => {
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"

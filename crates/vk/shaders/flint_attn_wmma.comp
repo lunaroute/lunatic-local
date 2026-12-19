@@ -331,12 +331,14 @@ void main() {
     uint k_min = (pc.n_swa > 0u && pos0 + q_wg + 1u > pc.n_swa) ? (pos0 + q_wg + 1u - pc.n_swa) : 0u;
     uint row_half = lane >> 4u; // RDNA 3 / 3.5 Wave32 coopmat row layout: row_half + 2*e
 
-    for (uint k0 = k_min; k0 < k_max; k0 += 32u) {
+    // Anchor reductions to logical positions across cached and cold prefill.
+    // Zero the leading padding rather than reading expired ring slots.
+    for (uint k0 = k_min & ~31u; k0 < k_max; k0 += 32u) {
         uint k_len = min(32u, k_max - k0);
         // 4 Wave32 subgroups cooperatively load 32 K rows & 32 V rows (8 rows/sg)
         for (uint rep = 0u; rep < 8u; ++rep) {
             uint r = sg * 8u + rep;
-            if (r < k_len) {
+            if (r < k_len && k0 + r >= k_min) {
                 uint t_log = k0 + r;
                 uint t = (t_log < pos0) ? t_log : (pos0 + seg_off + (t_log - pos0));
                 uint sl = (pc.n_swa > 0u) ? (t % pc.kv_len) : t;

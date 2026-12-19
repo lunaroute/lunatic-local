@@ -853,6 +853,9 @@ impl Module {
             || name.starts_with("asr_gemm_hmma_")
             || name.starts_with("asr_cohere_enc_attn")
             || name.starts_with("asr_whisp_enc_attn")
+            || name.starts_with("nt_pee_enc_attn")
+            || name.starts_with("vit_gemm_hmma_")
+            || name.starts_with("vit_fa_hmma_")
             || name == "fl_attn_prefill_tc"
             || name == "ink2_w8a16_hmma_bf16_128x128"
             || name == "ink2_nvfp4_w13_swiglu"
