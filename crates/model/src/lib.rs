@@ -18,6 +18,9 @@ pub mod dspark_gpu;
 pub mod flint;
 #[cfg(feature = "vulkan")]
 pub mod flint_gpu;
+pub mod glimmer;
+#[cfg(feature = "vulkan")]
+pub mod glimmer_gpu;
 pub mod forward;
 #[cfg(feature = "vulkan")]
 pub mod gpu;

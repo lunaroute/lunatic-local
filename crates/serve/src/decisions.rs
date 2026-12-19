@@ -1079,6 +1079,10 @@ fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
         ModelDialect::Flint => format!(
             "<|system|>{SYSTEM_PROMPT}<|user|>Content to evaluate:\n{rendered_state}\n\n"
         ),
+        ModelDialect::Glimmer => format!(
+            "<|start|>system to=assistant<|message|>{SYSTEM_PROMPT}\nReasoning: low<|eom|>\
+             <|start|>user to=assistant<|message|>Content to evaluate:\n{rendered_state}\n\n"
+        ),
         ModelDialect::Qwen | ModelDialect::NemotronDecision => format!(
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
@@ -1093,6 +1097,7 @@ fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
              <|message_model|><|content_text|>"
         }
         ModelDialect::Flint => "<|assistant|><think></think>",
+        ModelDialect::Glimmer => "<|eot|><|start|>assistant to=user<|message|>",
         ModelDialect::Qwen | ModelDialect::NemotronDecision => {
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         }

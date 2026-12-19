@@ -1091,6 +1091,7 @@ pub fn prepare_prompt(
             ));
         }
         ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
+        ModelDialect::Glimmer => crate::Engine::render_chat_glimmer_effort(req.system.as_deref(), &req.messages, effort),
         ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
     };
     let (ids, mm) = if images.is_empty() {

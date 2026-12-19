@@ -235,6 +235,7 @@ impl CudaGraph {
 pub enum ModelDialect {
     Qwen,
     Flint,
+    Glimmer,
     Inkling,
     NemotronDecision,
 }
@@ -263,6 +264,7 @@ pub enum ModelGraph {
     Qwen35(model::qwen35_gpu::Qwen35Gpu, usize),
     Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
     Flint(model::flint_gpu::FlintGpu),
+    Glimmer(Box<model::glimmer_gpu::GlimmerGpu>, Option<model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>),
     NemotronH(Box<model::nemotron_h_gpu::NemotronHGpu>, bool),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
     NemotronDecision {
@@ -899,6 +901,39 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Flint(fl), stops)
+            } else if arch == "muse-glimmer" {
+                let cfg = model::glimmer::GlimmerConfig::from_gguf(&g)?;
+                let gl = model::glimmer_gpu::GlimmerGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+                let df2 = if n_draft > 0 {
+                    if let Some(df_path) = model::qwen4_dflash2_gpu::discover_qwen4_dflash2(model, draft_path) {
+                        match model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu::open(&df_path, &g, &sc, &gpu, 256) {
+                            Ok(d) => {
+                                eprintln!("lunatic-local: loaded Muse Glimmer DFlash-2 drafter {}", df_path.display());
+                                Some(d)
+                            }
+                            Err(e) => {
+                                eprintln!("lunatic-local: DFlash-2 drafter {} skipped: {e:#}", df_path.display());
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut stops = Vec::new();
+                if let Some(eos) = g.meta.get_u32("tokenizer.ggml.eos_token_id") {
+                    stops.push(eos);
+                }
+                for s in ["<|eot|>"] {
+                    if let Ok(v) = tok.encode(s) {
+                        if v.len() == 1 && !stops.contains(&v[0]) {
+                            stops.push(v[0]);
+                        }
+                    }
+                }
+                (ModelGraph::Glimmer(Box::new(gl), df2), stops)
             } else if cfg!(target_os = "macos") && arch == "qwen35" {
                 let enable_spec = n_draft > 0;
                 let auto_df = if draft_path.is_none() && enable_spec {
@@ -953,7 +988,7 @@ impl Engine {
             };
             let is_nd = matches!(graph, ModelGraph::NemotronDecision { .. });
             let is_nh = matches!(graph, ModelGraph::NemotronH(..));
-            let resolved_mmproj = if no_mmproj || arch == "flint" || is_nd || is_nh {
+            let resolved_mmproj = if no_mmproj || arch == "flint" || arch == "muse-glimmer" || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -967,7 +1002,7 @@ impl Engine {
                     ModelGraph::Qwen35(q35, _) => q35.cfg.n_embd,
                     ModelGraph::Qwen4(q4, _) => q4.cfg.n_embd,
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
-                    ModelGraph::Flint(_) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
+                    ModelGraph::Flint(_) | ModelGraph::Glimmer(..) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
                 };
                 if cfg!(target_os = "macos") {
                     // Lazy UMA vision residency: validate header & `proj_dim` now (<1 ms, 0 MB GPU wired memory),
@@ -1131,7 +1166,7 @@ impl Engine {
                 ModelGraph::Qwen35Metal(qm) => qm.has_dflash(),
                 ModelGraph::Qwen35(q35, nd) => (q35.has_mtp || q35.has_dflash()) && *nd > 0,
                 ModelGraph::Qwen4(q4, nd) => (q4.dflash2.is_some() || q4.has_mtp) && *nd > 0,
-                ModelGraph::Flint(_) | ModelGraph::NemotronDecision { .. } => false,
+                ModelGraph::Flint(_) | ModelGraph::Glimmer(..) | ModelGraph::NemotronDecision { .. } => false,
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
@@ -1186,6 +1221,17 @@ impl Engine {
         }
     }
 
+    pub fn is_glimmer(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Glimmer(..)),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(_) => false,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
     pub fn is_nemotron_decision(&self) -> bool {
         match &self.backend {
             #[cfg(feature = "vulkan")]
@@ -1208,6 +1254,8 @@ impl Engine {
             ModelDialect::Inkling
         } else if self.is_flint() {
             ModelDialect::Flint
+        } else if self.is_glimmer() {
+            ModelDialect::Glimmer
         } else {
             ModelDialect::Qwen
         }
@@ -1333,7 +1381,7 @@ impl Engine {
                         text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
                     }
                 }
-                ModelDialect::Flint | ModelDialect::NemotronDecision => {}
+                ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
             }
         }
         let mut out = Vec::with_capacity(text_strs.len());
@@ -1374,6 +1422,7 @@ impl Engine {
                     ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                     ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
+                    ModelGraph::Glimmer(..) => anyhow::bail!("Muse Glimmer vision encoder is not yet enabled on Vulkan"),
                     ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
                     ModelGraph::NemotronDecision { .. } => {
                         anyhow::bail!("model is a decision-only model and does not support vision or generation")
@@ -1423,6 +1472,7 @@ impl Engine {
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
+                    ModelGraph::Glimmer(..) => anyhow::bail!("Muse Glimmer vision encoder is not yet enabled on Vulkan"),
                     ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
                     ModelGraph::NemotronDecision { .. } => {
                         anyhow::bail!("model is a decision-only model and does not support vision or generation")
@@ -1469,6 +1519,7 @@ impl Engine {
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits(gpu, ids),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
+                ModelGraph::Glimmer(gl, _) => Ok((gl.eval_logits(g, gpu, ids)?, 0)),
                 ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
                 ModelGraph::NemotronDecision { .. } => {
@@ -1499,7 +1550,7 @@ impl Engine {
                 ModelGraph::Flint(fl) => return fl.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g, prefix, suffixes),
                 ModelGraph::NemotronH(nh, _) => return nh.eval_logits_batch(gpu, prefix, suffixes),
-                ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
+                ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) | ModelGraph::Glimmer(..) => {}
             }
         }
         let mut out = Vec::with_capacity(suffixes.len());
@@ -1535,6 +1586,8 @@ impl Engine {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
         } else if self.is_flint() {
             Self::render_chat_flint_effort(system, messages, reasoning_effort)
+        } else if self.is_glimmer() {
+            Self::render_chat_glimmer_effort(system, messages, reasoning_effort)
         } else {
             Self::render_chat_effort(system, messages, reasoning_effort)
         }
@@ -1695,6 +1748,9 @@ impl Engine {
                             let suffix = &ids[prefix..];
                             let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
+                        ModelGraph::Glimmer(gl, df2) => {
+                            let _ = gl.generate_stream(g, sc, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
+                        }
                         ModelGraph::NemotronH(nh, use_mtp) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                             if greedy && *use_mtp {
@@ -1792,6 +1848,52 @@ impl Engine {
         } else {
             s.push_str("<think>\n");
         }
+        s
+    }
+
+    pub fn render_chat_glimmer_effort(
+        system: Option<&str>,
+        messages: &[(String, String)],
+        reasoning_effort: Option<&str>,
+    ) -> String {
+        let mut s = String::new();
+        let eff = match reasoning_effort.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+            Some("none") | Some("low") => "low",
+            Some("medium") => "medium",
+            Some("high") => "high",
+            Some("xhigh") | Some("max") => "xhigh",
+            _ => "low",
+        };
+        s.push_str("<|start|>system to=assistant<|message|>");
+        if let Some(sys) = system {
+            s.push_str(sys);
+            if !sys.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        s.push_str("Reasoning: ");
+        s.push_str(eff);
+        s.push_str("<|eom|>");
+        for (role, content) in messages {
+            match role.as_str() {
+                "assistant" => {
+                    s.push_str("<|start|>assistant to=user<|message|>");
+                    s.push_str(content);
+                    s.push_str("<|eot|>");
+                }
+                "system" => {
+                    s.push_str("<|start|>system to=assistant<|message|>");
+                    s.push_str(content);
+                    s.push_str("<|eom|>");
+                }
+                _ => {
+                    s.push_str("<|start|>user to=assistant<|message|>");
+                    s.push_str(content);
+                    s.push_str("<|eot|>");
+                }
+            }
+        }
+        s.push_str("<|start|>assistant");
         s
     }
 

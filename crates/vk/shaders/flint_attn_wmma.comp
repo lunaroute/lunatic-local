@@ -156,13 +156,13 @@ void main() {
     uint head_u32 = (KV_Q8 != 0u) ? 34u : HD2;
     uint slot_stride = 2u * pc.n_kv * head_u32;
 
-    // ---- OP 0: Split-K GQA-8 Wave32 Decode Partials (wg=256 = 8 Wave32 sgs = all 8 Q heads per KV head!) ----
-    // grid = (SK, n_kv, B)
+    // ---- OP 0: Split-K GQA-8/16 Wave32 Decode Partials (wg=256 = 8 Wave32 sgs = 8 Q heads per WG!) ----
+    // grid = (SK, n_head / 8, B)
     if (SPEC_OP == 0u) {
         uint sp = gl_WorkGroupID.x;
-        uint kh = gl_WorkGroupID.y;
+        uint qh = gl_WorkGroupID.y * 8u + sg;
+        uint kh = qh / (pc.n_head / pc.n_kv);
         uint b  = gl_WorkGroupID.z;
-        uint qh = kh * 8u + sg;
         uint sk = pc.split_k;
         bool is_batched = (gl_NumWorkGroups.z > 1u);
         uint pos0 = is_batched ? b4u.u[b * 2u] : b4u.u[0];
