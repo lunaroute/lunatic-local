@@ -308,6 +308,8 @@ curl -fsS http://127.0.0.1:8080/v1/decisions \
 
 ## 4. Direct CLI Speculative Decoding & Benchmarking (`perf_graph` / `perf_inkling` / `perf_nemotron`)
 
+**Source builds only:** [Glimmer 1.5 on Linux Intel B390](recipes/glimmer-1.5-arc-b390.md) uses `cargo build --release --locked --bin perf_glimmer`. Use the official INT4 Q4_K GGUF and `--prompt` for raw text or `--ids` for verbatim token IDs. `--dflash FILE` and `--xmx` are separate opt-ins. Do not use `serve`, `info`, `catalog` or `probe` to infer support for this experimental benchmark.
+
 When benchmarking raw silicon speed or running standalone batch generation without HTTP:
 
 ```bash

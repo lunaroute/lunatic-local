@@ -713,6 +713,8 @@ Native Wave32 `16×16×16` FP16 WMMA kernels (`flint_attn_wmma`, `qwen4_mm_wmma`
 
 ## Benchmarks (Intel Panther Lake — Arc B390 iGPU)
 
+[Meta Muse Glimmer 1.5 INT4 on B390](recipes/glimmer-1.5-arc-b390.md) is available as a source-only `perf_glimmer` text benchmark, not as a server or catalog model.
+
 Measured on Core Ultra X7 358H / Arc B390 iGPU (30 GiB unified RAM, `ttm.pages_limit=5997757` ->
 23.16 GiB Vulkan heap, 102 GB/s measured streaming ceiling, Mesa 26.2.5 ANV Vulkan 1.4, kernel
 7.2.15) against clean upstream `llama.cpp` Vulkan baselines (`-ngl 99 -fa 1`). Full architecture
