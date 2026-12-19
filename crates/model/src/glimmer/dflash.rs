@@ -43,6 +43,44 @@ pub(super) enum VerifyMode {
     None,
     Greedy,
     Sampled,
+    SampledDecode,
+}
+
+impl VerifyMode {
+    pub(super) fn sampled(kv_q8: bool) -> Self {
+        if kv_q8 { Self::SampledDecode } else { Self::Sampled }
+    }
+
+    pub(super) fn uses_verify_head(self) -> bool {
+        matches!(self, Self::Greedy | Self::Sampled)
+    }
+
+    pub(super) fn push_target_items<'a>(
+        self,
+        step: &'a Step,
+        n: u32,
+        projection: Projection,
+        items: &mut Vec<Item<'a>>,
+    ) {
+        if self != Self::SampledDecode {
+            step.push_items(n, Some(projection), false, false, items);
+            return;
+        }
+        // A tiled reduction can change a Q8 rounding decision, then alter
+        // every subsequent draw. Keep the causal batch, but compute each
+        // target row like plain decode, including the Metal soft-capped head.
+        if step.op == 0 && step.tiled.is_none() {
+            items.push(Item::Dispatch2(
+                &step.pipe,
+                bytemuck::cast_slice(&step.params),
+                step.params[1].div_ceil(8),
+                n,
+                step.barrier,
+            ));
+        } else {
+            items.push(step.item_with_projection(n, Projection::Decode));
+        }
+    }
 }
 
 impl Draft {
@@ -236,7 +274,7 @@ impl Draft {
     pub(super) fn tail(&self, mode: VerifyMode) -> impl Iterator<Item = &Step> {
         // Greedy needs both [verify_head, op 11 argmax]; Sampled reads raw logits directly and skips op 11.
         let count = match mode {
-            VerifyMode::None => 0,
+            VerifyMode::None | VerifyMode::SampledDecode => 0,
             VerifyMode::Sampled => 1,
             VerifyMode::Greedy => self.verify.len(),
         };
@@ -245,7 +283,7 @@ impl Draft {
 
     pub(super) fn inject_streaming(&self, gpu: &Gpu, n: u32, mode: VerifyMode) -> Result<()> {
         match mode {
-            VerifyMode::None => {}
+            VerifyMode::None | VerifyMode::SampledDecode => {}
             VerifyMode::Sampled => execute(gpu, &self.verify[..1], n)?,
             VerifyMode::Greedy => execute(gpu, &self.verify, n)?,
         }
@@ -359,20 +397,17 @@ fn verify_prefix_sampled(
     anyhow::ensure!(!block.is_empty(), "empty verification block");
     for i in 0..block.len() {
         let row = &mut logits_buf[i * vocab..(i + 1) * vocab];
-        for x in row.iter_mut() {
-            let mut v = *x * scale;
-            if cap > 0.0 {
-                v = cap * (v / cap).clamp(-10.0, 10.0).tanh();
+        if scale != 1.0 || cap > 0.0 {
+            for x in row.iter_mut() {
+                let mut v = *x * scale;
+                if cap > 0.0 {
+                    v = cap * (v / cap).clamp(-10.0, 10.0).tanh();
+                }
+                *x = v;
             }
-            *x = v;
         }
-        let (ids, probs) = sample::target_distribution(row, cfg);
-        // Single-draw coupling matches the target distribution AND keeps RNG state identical to --no-draft.
-        let token = if ids.is_empty() {
-            0
-        } else {
-            sample::draw_from_probs(&ids, &probs, rng)
-        };
+        // Consume exactly one target draw per emitted token, including rejections.
+        let token = sample::sample(row, cfg, rng);
         let matched = block.get(i + 1) == Some(&token);
         let stop = !sink(token);
         if !matched || stop {
@@ -819,7 +854,7 @@ impl Glimmer {
                     sam.push(anchor);
                 }
                 cooldown = cooldown.saturating_sub(1);
-                self.run(gpu, &[anchor], true)?;
+                self.run_token(gpu, anchor, sampled_cfg.is_some())?;
                 anchor = if let Some(cfg) = sampled_cfg {
                     sample::sample(&self.logits, cfg, &mut rng)
                 } else {
@@ -841,7 +876,7 @@ impl Glimmer {
             let n = block.len();
             let draft_time = begin.elapsed();
             let mode = if sampled_cfg.is_some() {
-                VerifyMode::Sampled
+                VerifyMode::sampled(self.kv_q8)
             } else {
                 VerifyMode::Greedy
             };
@@ -850,12 +885,12 @@ impl Glimmer {
                 let d = self.draft.as_mut().unwrap();
                 d.rounds += 1;
                 d.proposed += n - 1;
-                let hp = d.verify[1].params;
-                (
-                    d.winners,
-                    f32::from_bits(hp[6]),
-                    f32::from_bits(hp[7]),
-                )
+                if mode == VerifyMode::SampledDecode {
+                    (d.winners, 1.0, 0.0) // Target head already applied scale and soft cap.
+                } else {
+                    let hp = d.verify[1].params;
+                    (d.winners, f32::from_bits(hp[6]), f32::from_bits(hp[7]))
+                }
             };
             let (emitted, accepted, last, stop) = if let Some(cfg) = sampled_cfg {
                 raw_logits.resize(n * V as usize, 0.0);

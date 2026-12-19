@@ -127,11 +127,81 @@ fn glimmer_use_mpp(gpu: &Gpu) -> i32 {
     }
 }
 
+// Choose the reduction from the logical sequence length, not the number of
+// rows packed into a dispatch. Q8 KV can amplify even small rounding changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Projection {
+    Decode,
+    Tiled(usize),
+}
+
+impl Projection {
+    fn for_rows(n: u32) -> Self {
+        match n {
+            1..=2 => Self::Decode,
+            3..=8 => Self::Tiled(0),
+            9..=16 => Self::Tiled(1),
+            17..=32 => Self::Tiled(2),
+            _ => Self::Tiled(3),
+        }
+    }
+}
+
+// Replay the same chunk boundaries and reductions as a cold resident prefill,
+// even if a prefix hit lands part-way through a chunk. A 33..=48 row tail is
+// split to avoid paying for a full 64-row tile.
+fn prefill_span(pos: usize, end: usize, chunk: usize) -> (usize, Projection) {
+    let offset = pos % chunk;
+    let rows = (end - (pos - offset)).min(chunk);
+    let (width, done) = if (33..=48).contains(&rows) {
+        if offset < 32 { (32, offset) } else { (rows - 32, offset - 32) }
+    } else {
+        (rows, offset)
+    };
+    (width - done, Projection::for_rows(width as u32))
+}
+
+type DecisionBatch = (Projection, Vec<usize>);
+
+fn decision_batches(
+    prefix: usize,
+    suffixes: &[&[u32]],
+    chunk: usize,
+    cap: usize,
+) -> (Vec<DecisionBatch>, Vec<usize>) {
+    let mut groups = std::collections::BTreeMap::<Projection, Vec<usize>>::new();
+    let mut sequential = Vec::new();
+    for (i, suf) in suffixes.iter().enumerate() {
+        let (span, projection) = prefill_span(prefix, prefix + suf.len(), chunk);
+        // A suffix that spans two reductions needs ordinary chunked prefill.
+        if suf.len() > cap || span < suf.len() {
+            sequential.push(i);
+        } else {
+            groups.entry(projection).or_default().push(i);
+        }
+    }
+    let mut batches = Vec::new();
+    for (projection, indices) in groups {
+        let mut batch = Vec::new();
+        let mut rows = 0;
+        for i in indices {
+            if rows + suffixes[i].len() > cap || batch.len() == MAX_SEGS as usize {
+                batches.push((projection, std::mem::take(&mut batch)));
+                rows = 0;
+            }
+            batch.push(i);
+            rows += suffixes[i].len();
+        }
+        batches.push((projection, batch));
+    }
+    (batches, sequential)
+}
+
 impl Step {
     fn push_items<'a>(
         &'a self,
         n: u32,
-        forced_tiled: Option<usize>,
+        projection: Option<Projection>,
         segmented: bool,
         use_split_kv: bool,
         out: &mut Vec<Item<'a>>,
@@ -187,12 +257,12 @@ impl Step {
                 return;
             }
         }
-        out.push(self.item_tiled(n, forced_tiled));
+        out.push(self.item_with_projection(n, projection.unwrap_or_else(|| Projection::for_rows(n))));
     }
     fn item(&self, n: u32) -> Item<'_> {
-        self.item_tiled(n, None)
+        self.item_with_projection(n, Projection::for_rows(n))
     }
-    fn item_tiled(&self, n: u32, forced_tiled: Option<usize>) -> Item<'_> {
+    fn item_with_projection(&self, n: u32, projection: Projection) -> Item<'_> {
         let [k, m, ..] = self.params;
         let mut x;
         let mut y = 1;
@@ -201,26 +271,20 @@ impl Step {
             0 => {
                 x = m.div_ceil(8);
                 if let Some(p) = &self.tiled {
-                    if let Some(idx) = forced_tiled {
+                    // BF16 uses the smallest tile at decode. The proposal head
+                    // also needs a tile to skip its anchor row.
+                    let tile = match projection {
+                        Projection::Decode if self.params[3] == 30 || self.params[2] != 0 => Some(0),
+                        Projection::Decode => None,
+                        Projection::Tiled(idx) => Some(idx),
+                    };
+                    if let Some(idx) = tile {
                         let (rows, bn) = [(16u32, 8u32), (32, 16), (32, 32), (64, 64)][idx];
                         pipe = &p[idx];
                         x = m / rows;
                         y = n.saturating_sub(self.params[2]).max(1).div_ceil(bn);
-                    } else if n > 1 || self.params[3] == 30 {
-                        if n <= 2 && self.params[3] != 30 && self.params[2] == 0 {
-                            // The decode kernel can process one independent row per grid Y.
-                            y = n;
-                        } else {
-                            let (idx, rows, bn) = match n {
-                                1..=8 => (0, 16u32, 8u32),
-                                9..=16 => (1, 32, 16),
-                                17..=32 => (2, 32, 32),
-                                _ => (3, 64, 64),
-                            };
-                            pipe = &p[idx];
-                            x = m / rows;
-                            y = n.saturating_sub(self.params[2]).max(1).div_ceil(bn);
-                        }
+                    } else {
+                        y = n;
                     }
                 }
             }
@@ -945,10 +1009,10 @@ impl Glimmer {
             if let Some(d) = draft.as_mut() {
                 d.record_propose(gpu)?;
                 let rec = |n: u32, mode: VerifyMode| -> Result<RecordedCmd> {
-                    let end = p.steps.len() - 1;
+                    let end = p.steps.len() - usize::from(mode.uses_verify_head());
                     let mut items = Vec::with_capacity(end + 64);
                     for s in &p.steps[..end] {
-                        s.push_items(n, None, false, false, &mut items);
+                        mode.push_target_items(s, n, Projection::for_rows(n), &mut items);
                     }
                     items.extend(d.tail(mode).map(|s| s.item(n)));
                     gpu.record_items(&items)
@@ -956,8 +1020,8 @@ impl Glimmer {
                 Some([
                     rec(8, VerifyMode::Greedy)?,
                     rec(16, VerifyMode::Greedy)?,
-                    rec(8, VerifyMode::Sampled)?,
-                    rec(16, VerifyMode::Sampled)?,
+                    rec(8, VerifyMode::sampled(kv_q8))?,
+                    rec(16, VerifyMode::sampled(kv_q8))?,
                 ])
             } else {
                 None
@@ -1035,8 +1099,11 @@ impl Glimmer {
         Ok(inputs)
     }
 
-    fn run(&mut self, gpu: &Gpu, ids: &[u32], head: bool) -> Result<()> {
-        self.run_inner(gpu, ids, head, VerifyMode::None)
+    fn run_token(&mut self, gpu: &Gpu, token: u32, sampled: bool) -> Result<()> {
+        // Q8 sampled verification uses the unsplit attention reduction even
+        // past the long-context threshold. Plain steps must use it too.
+        let split = self.history.len() >= 256 && !(sampled && self.kv_q8);
+        self.run_projected(gpu, &[token], true, VerifyMode::None, Projection::Decode, split)
     }
     fn run_greedy_step(&mut self, gpu: &Gpu, token: u32) -> Result<u32> {
         let pos = self.history.len();
@@ -1059,6 +1126,17 @@ impl Glimmer {
         Ok(out[0])
     }
     fn run_inner(&mut self, gpu: &Gpu, ids: &[u32], head: bool, verify: VerifyMode) -> Result<()> {
+        self.run_projected(gpu, ids, head, verify, Projection::for_rows(ids.len() as u32), false)
+    }
+    fn run_projected(
+        &mut self,
+        gpu: &Gpu,
+        ids: &[u32],
+        head: bool,
+        verify: VerifyMode,
+        projection: Projection,
+        split: bool,
+    ) -> Result<()> {
         let pos = self.history.len();
         ensure!(
             !ids.is_empty() && ids.len() <= self.chunk as usize && pos + ids.len() <= self.ctx,
@@ -1070,10 +1148,10 @@ impl Glimmer {
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
         let resident = self.decode.len() == 1;
         let is_verify = verify != VerifyMode::None;
-        let result = if n == 1 && head && !is_verify {
+        let result = if n == 1 && head && !is_verify && projection == Projection::Decode {
             if self.decode.len() > 1 {
                 gpu.submit_streaming(&self.decode)
-            } else if pos >= 256 {
+            } else if split {
                 let cmd = self.decode_long.as_ref().unwrap_or(&self.decode[0]);
                 gpu.submit_recorded(cmd).map(|_| ())
             } else {
@@ -1081,19 +1159,19 @@ impl Glimmer {
             }
         } else if resident && is_verify && (n == 8 || n == 16) && self.verify_cmds.is_some() {
             let cmds = self.verify_cmds.as_ref().unwrap();
-            let idx = usize::from(n == 16) + 2 * usize::from(verify == VerifyMode::Sampled);
+            let idx = usize::from(n == 16) + 2 * usize::from(verify != VerifyMode::Greedy);
             gpu.submit_recorded(&cmds[idx]).map(|_| ())
         } else if resident && !head && !is_verify && n == self.chunk && self.prefill_chunk.is_some() {
             gpu.submit_recorded(self.prefill_chunk.as_ref().unwrap())
                 .map(|_| ())
         } else {
-            let end = self.steps.len() - usize::from(!head || is_verify);
+            let end = self.steps.len() - usize::from(!head || verify.uses_verify_head());
             self.steps[..end]
                 .chunks(self.submission_steps)
                 .try_for_each(|batch| {
                     let mut items = Vec::with_capacity(batch.len() + 64);
                     for s in batch {
-                        s.push_items(n, None, false, pos >= 256, &mut items);
+                        verify.push_target_items(s, n, projection, &mut items);
                     }
                     if let Some(d) = self.draft.as_ref().filter(|_| resident) {
                         items.extend(d.tail(verify).map(|s| s.item(n)));
@@ -1143,14 +1221,14 @@ impl Glimmer {
         }
         while self.history.len() < ids.len() {
             let remaining = &ids[self.history.len()..];
-            // On a resident graph, don't pay for 64 GEMM rows for a 33-token
-            // tail. Streaming needs a single pass to avoid a second page-in.
-            let n = if self.decode.len() == 1 && (33..=48).contains(&remaining.len()) {
-                32
+            let (n, projection) = if self.decode.len() == 1 {
+                prefill_span(self.history.len(), ids.len(), self.chunk as usize)
             } else {
-                remaining.len().min(self.chunk as usize)
+                // Streaming needs a single pass to avoid a second page-in.
+                let n = remaining.len().min(self.chunk as usize);
+                (n, Projection::for_rows(n as u32))
             };
-            self.run(gpu, &remaining[..n], head && n == remaining.len())?;
+            self.run_projected(gpu, &remaining[..n], head && n == remaining.len(), VerifyMode::None, projection, false)?;
         }
         Ok(hit)
     }
@@ -1220,28 +1298,8 @@ impl Glimmer {
         if eff_cap == 0 {
             return seq_eval(self, suffixes);
         }
-        let mut batches: Vec<Vec<usize>> = Vec::new();
-        let mut seq_indices: Vec<usize> = Vec::new();
-        let mut cur_sub: Vec<usize> = Vec::new();
-        let mut cur_toks = 0usize;
-        for (i, suf) in suffixes.iter().enumerate() {
-            if suf.len() > eff_cap {
-                seq_indices.push(i);
-                continue;
-            }
-            if !cur_sub.is_empty()
-                && (cur_toks + suf.len() > eff_cap || cur_sub.len() >= MAX_SEGS as usize)
-            {
-                batches.push(std::mem::take(&mut cur_sub));
-                cur_toks = 0;
-            }
-            cur_toks += suf.len();
-            cur_sub.push(i);
-        }
-        if !cur_sub.is_empty() {
-            batches.push(cur_sub);
-        }
-        if self.batch_head.is_none() && batches.iter().any(|b| !b.is_empty()) {
+        let (batches, seq_indices) = decision_batches(prefix.len(), suffixes, self.chunk as usize, eff_cap);
+        if self.batch_head.is_none() && !batches.is_empty() {
             let buf = gpu.alloc(u64::from(MAX_SEGS) * vocab as u64 * 4)?;
             if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
                 drop(buf);
@@ -1263,28 +1321,13 @@ impl Glimmer {
             self.batch_head = Some((pipe, buf));
         }
         let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
-        let mut total_hit = 0usize;
-        let mut primed = false;
+        let mut total_hit = self.prime_prefix(gpu, prefix)?;
         if !batches.is_empty() {
-            // Order-independent GEMM schedule across all sub-batches prevents kernel-boundary drift on permutation.
-            let batch_total: usize = batches
-                .iter()
-                .flat_map(|b| b.iter())
-                .map(|&qi| suffixes[qi].len())
-                .sum();
-            let batch_tiled = match batch_total.min(eff_cap) {
-                1..=8 => 0,
-                9..=16 => 1,
-                17..=32 => 2,
-                _ => 3,
-            };
-            total_hit += self.prime_prefix(gpu, prefix)?;
-            primed = true;
             let trunk_end = self.steps.len() - 1;
             let mut frame = vec![0u32; FRAME_WORDS as usize];
             let mut packed = Vec::with_capacity(eff_cap);
             let mut max_sub_n = 0usize;
-            for (bi, batch) in batches.iter().enumerate() {
+            for (bi, (projection, batch)) in batches.iter().enumerate() {
                 packed.clear();
                 frame.fill(0);
                 let n_segs = batch.len();
@@ -1315,7 +1358,7 @@ impl Glimmer {
                     let (batch_pipe, batch_buf) = self.batch_head.as_ref().unwrap();
                     let mut items = Vec::with_capacity(trunk_end + 1);
                     for s in &self.steps[..trunk_end] {
-                        s.push_items(sub_n, Some(batch_tiled), true, false, &mut items);
+                        s.push_items(sub_n, Some(*projection), true, false, &mut items);
                     }
                     items.push(Item::Dispatch2(
                         batch_pipe,
@@ -1363,21 +1406,15 @@ impl Glimmer {
             }
         }
         for (idx_pos, &qi) in seq_indices.iter().enumerate() {
-            if !primed && idx_pos == 0 {
-                // sequential eval_logits starts from current history/cache
-            }
             let mut full = Vec::with_capacity(prefix.len() + suffixes[qi].len());
             full.extend_from_slice(prefix);
             full.extend_from_slice(suffixes[qi]);
             let (logits, h) = self.eval_logits(gpu, &full)?;
-            total_hit += h;
-            results[qi] = Some(logits);
-            if idx_pos + 1 < seq_indices.len() {
-                let _ = self.prime_prefix(gpu, prefix)?;
+            if !batches.is_empty() || idx_pos != 0 {
+                total_hit += h;
             }
-        }
-        if !seq_indices.is_empty() && primed {
-            let _ = self.prime_prefix(gpu, prefix)?;
+            results[qi] = Some(logits);
+            self.prime_prefix(gpu, prefix)?;
         }
         Ok((results.into_iter().map(|r| r.unwrap()).collect(), total_hit))
     }
@@ -1432,7 +1469,7 @@ impl Glimmer {
                 }
                 break;
             }
-            self.run(gpu, &[token], true)?;
+            self.run_token(gpu, token, sampling.is_some_and(|(cfg, _)| cfg.temp > 0.0))?;
         }
         Ok(hit)
     }

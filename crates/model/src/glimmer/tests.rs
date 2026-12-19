@@ -747,6 +747,45 @@ fn greedy_gpu_argmax_matches_cpu() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn decision_batches_preserve_standalone_reductions() {
+    let tokens = [1u32; 65];
+    let suffixes = [2, 9, 3, 1, 8, 2, 16, 17, 32, 33, 48, 49, 64, 65].map(|n| &tokens[..n]);
+    let (batches, sequential) = decision_batches(64, &suffixes, 64, 64);
+    assert_eq!(sequential, [9, 10, 13]);
+    assert_eq!(batches, [
+        (Projection::Decode, vec![0, 3, 5]),
+        (Projection::Tiled(0), vec![2, 4]),
+        (Projection::Tiled(1), vec![1, 6]),
+        (Projection::Tiled(2), vec![7, 8]),
+        (Projection::Tiled(3), vec![11]),
+        (Projection::Tiled(3), vec![12]),
+    ]);
+    let (many, _) = decision_batches(64, &[&tokens[..1]; 34], 64, 64);
+    assert_eq!(many[0].1.len(), MAX_SEGS as usize);
+    assert_eq!(many[1], (Projection::Decode, vec![32, 33]));
+}
+
+#[test]
+fn cached_prefill_matches_cold_spans() {
+    for chunk in [64, 128, 256] {
+        for end in 1..=chunk * 2 + 48 {
+            let mut pos = 0;
+            while pos < end {
+                let left = end - pos;
+                let width = if (33..=48).contains(&left) { 32 } else { left.min(chunk) };
+                for skipped in 0..width {
+                    assert_eq!(
+                        prefill_span(pos + skipped, end, chunk),
+                        (width - skipped, Projection::for_rows(width as u32)),
+                    );
+                }
+                pos += width;
+            }
+        }
+    }
+}
+
 /// Verifies all 5 invariants from AGENTS.md §5 on real Glimmer (FP16 and Q8_0 KV).
 #[test]
 #[ignore = "set GLIMMER_GGUF to verify eval_logits_batch 5 invariants on hardware"]
@@ -789,6 +828,9 @@ fn glimmer_eval_logits_batch_five_invariants() -> Result<()> {
         assert!(err < tol, "SWA wrap batch q={qi} max diff {err} >= {tol}");
         assert_eq!(sample::argmax(got), sample::argmax(exp));
     }
+    // Packing additional short suffixes must not change their individual reductions.
+    let (short, _) = model.eval_logits_batch(&gpu, &prefix, &[&[44], &s3, &[55, 66], &s2])?;
+    assert!(short[1] == expected[2], "packed two-token suffix diverged from decode");
     // 3. Order invariance (reverse order == 0.000000 diff!) & multi-sub-batch consistency
     let (rev, _) = model.eval_logits_batch(&gpu, &prefix, &[&s4, &s3, &s2, &s1])?;
     for qi in 0..4 {
@@ -887,13 +929,33 @@ fn dflash_propose_and_verify_parity() -> Result<()> {
         .map(tok_id)
         .collect();
     let (gpu_plain, mut plain) = Glimmer::open(&mg, 512, None, 0)?;
-    let (gpu_draft, mut drafted) =
-        Glimmer::open(&mg, 512, Some(std::path::Path::new(&draft_path)), usize::MAX)?;
     let mut seq_out = Vec::new();
     plain.generate(&gpu_plain, &prompt, 64, None, &mut |id| {
         seq_out.push(id);
         true
     })?;
+    let scfg = sample::SampleCfg { temp: 0.6, top_k: 40, top_p: 0.95, min_p: 0.01 };
+    let mut sampled_ref = Vec::new();
+    plain.reset();
+    plain.generate(&gpu_plain, &prompt, 48, Some((&scfg, 12345)), &mut |id| {
+        sampled_ref.push(id);
+        true
+    })?;
+    // Compare full distributions across the 256-token split-KV threshold,
+    // not just the near-certain counting tokens.
+    let long_prompt: Vec<_> = prompt.iter().copied().cycle().take(252).collect();
+    let mut reference_rows = Vec::new();
+    if plain.is_kv_q8() {
+        plain.reset();
+        plain.prefill(&gpu_plain, &long_prompt, true)?;
+        for id in &seq_out[..11] {
+            plain.run_token(&gpu_plain, *id, true)?;
+            reference_rows.push(plain.logits.clone());
+        }
+    }
+    drop((plain, gpu_plain));
+    let (gpu_draft, mut drafted) =
+        Glimmer::open(&mg, 512, Some(std::path::Path::new(&draft_path)), usize::MAX)?;
     let mut dflash_out = Vec::new();
     drafted.generate(&gpu_draft, &prompt, 64, None, &mut |id| {
         dflash_out.push(id);
@@ -903,16 +965,29 @@ fn dflash_propose_and_verify_parity() -> Result<()> {
     let (rounds, accepted, proposed) = drafted.draft_stats().expect("draft stats");
     assert!(rounds > 0 && proposed > 0 && accepted * 2 >= proposed, "low DFlash counting yield: {accepted}/{proposed} in {rounds} rounds");
     // Also exercise T > 0 sampled DFlash-2 end-to-end with non-zero accepted proposals.
-    let scfg = sample::SampleCfg { temp: 0.6, top_k: 40, top_p: 0.95, min_p: 0.0 };
     drafted.reset();
     let mut sampled_out = Vec::new();
     drafted.generate(&gpu_draft, &prompt, 48, Some((&scfg, 12345u64)), &mut |id| {
         sampled_out.push(id);
         true
     })?;
-    assert_eq!(sampled_out.len(), 48);
+    assert_eq!(sampled_out, sampled_ref, "seeded sampling diverged from plain decode");
     let (_, acc2, prop2) = drafted.draft_stats().expect("sampled draft stats");
     assert!(prop2 > proposed && acc2 > accepted, "T=0.6 DFlash-2 made zero sampled progress");
+    if drafted.is_kv_q8() {
+        drafted.reset();
+        drafted.prefill(&gpu_draft, &long_prompt, true)?;
+        // Recorded width and a dynamically dispatched tail, including their KV handoff.
+        for range in [0..8, 8..11] {
+            drafted.run_inner(&gpu_draft, &seq_out[range.clone()], true, VerifyMode::sampled(true))?;
+            let vocab = drafted.logits.len();
+            let mut rows = vec![0f32; range.len() * vocab];
+            gpu_draft.read_buf(&drafted.buffers[2], bytemuck::cast_slice_mut(&mut rows))?;
+            for (i, row) in range.zip(rows.chunks_exact(vocab)) {
+                assert!(row == reference_rows[i], "Q8 sampled verification changed logits at row {i}");
+            }
+        }
+    }
     Ok(())
 }
 

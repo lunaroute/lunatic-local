@@ -209,12 +209,15 @@ inline void q4_pair(device const uchar *block, uint pair,
 kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
                   device float *out [[buffer(2)]], constant Frame &f [[buffer(3)]],
                   constant Params &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                  uint2 grid [[threadgroups_per_grid]],
                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint rows=(QTYPE==8 || QTYPE==11 || QTYPE==12 || IQ_GROUPED) ? 4 : 2;
     constexpr uint lanes=rows*4;
     uint row = group.x * 8 + sg*rows;
     constant uint *f_ext = reinterpret_cast<constant uint *>(&f);
-    uint t = (p.ring && f.flags) ? f_ext[520u + group.y] : (p.ring ? f.n - 1u : group.y);
+    // The target head scores the final row for prefill, segment ends for
+    // decisions, or every row for decode-equivalent sampled verification.
+    uint t = (p.ring && f.flags) ? f_ext[520u + group.y] : (p.ring && grid.y == 1u ? f.n - 1u : group.y);
     if (row >= p.m) return;
     float sums[rows] = {};
     uint pair = lane/2 % 4, j = (lane%2)*16, a = pair*2;
