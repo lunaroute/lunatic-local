@@ -49,11 +49,11 @@ The baseline already batched decode. All 32 output fingerprints matched between 
 
 ### Muse Glimmer 1.5 30B on Apple Silicon
 
-The experimental **native Metal** decoder reads Meta's [official Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (14.61 GiB) or [AtomicChat's IQ2_XS (8.12 GiB) and Q3_K_M (12.74 GiB) checkpoints](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF) directly. No external inference process, conversion, or `.qsc` copy is required. On a 16 GiB Mac use IQ2_XS: it mixes IQ2_XS projections, Q2_K embeddings and down projections, Q4_K values and a Q5_K head. Heavier checkpoints may page or fail to load. Check `info` against your Metal working set.
+The experimental **native Metal** decoder reads Meta's [official Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (14.61 GiB) or [AtomicChat's IQ2_XS (8.12 GiB), Q3_K_M (12.74 GiB), and Q8_0 (27.58 GiB) checkpoints](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF) directly. No external inference process, conversion, or `.qsc` copy is required. On a 16 GiB Mac use IQ2_XS: it mixes IQ2_XS projections, Q2_K embeddings and down projections, Q4_K values and a Q5_K head. Heavier checkpoints require 32 GiB+ Macs or may page/fail to load. Check `info` against your Metal working set.
 
 **Quantization coverage:** Glimmer reads single-file GGUF matrices in IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_K through Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, F16, BF16 and F32. Norm vectors must be F32. Names such as IQ2_M and Q4_K_M describe mixtures; the loader chooses a kernel per tensor. This does not change the required DFlash-2 assistant layout.
 
-Only IQ2_XS and Q3_K_M have been run as full 30B targets here. Other profiles in `catalog` and `probe` are memory estimates, not verified checkpoint compatibility or throughput. The projection tests compare all 20 formats to CPU dequantization. The `--extended` fixture below rotates the 14 additional formats through a reduced-width 52-layer model and compares logits with NumPy.
+IQ2_XS, Q3_K_M, official Q4_K, and full-quant Q8_0 have been validated as full 30B targets here. Other profiles in `catalog` and `probe` are memory estimates, not verified checkpoint compatibility or throughput. The projection tests compare all 20 formats to CPU dequantization. The `--extended` fixture below rotates the 14 additional formats through a reduced-width 52-layer model and compares logits with NumPy.
 
 ```bash
 model=models/glimmer/Muse-Glimmer-1.5-30B-IQ2_XS.gguf
@@ -63,7 +63,7 @@ lunatic-local bench "$model" --pp 512 --n-gen 64 --iters 3
 lunatic-local serve "$model" --ctx 8192 --port 8080
 ```
 
-This path supports one text slot, direct-answer chat and sequential decision scoring. It uses 64-token prefill chunks, recorded single-token decode, and FP16 KV (39 local 2048-token windows, 13 global layers). It supports opt-in DFlash-2 for greedy generation, but not vision, tools or the full reasoning/recipient protocol. AtomicChat Q3_K_M passed two short greedy chat smoke tests on a 16 GiB M4. The official Q4_K checkpoint is not yet validated.
+This path supports one text slot, direct-answer chat, greedy & `temperature > 0` DFlash-2 speculation, and segmented multi-question decision scoring (`/v1/decisions` and `/v1/systemone`, packing up to 32 suffixes per sub-batch). It uses dynamic prefill chunks (up to 256 tokens when resident on Metal 4; 64 tokens on 16 GiB / streaming Macs), recorded Metal 4 command buffers (`prefill_chunk`, `decode`, `verify`, `propose`), and FP16 KV (39 local 2048-token windows, 13 global layers) or opt-in `--kv-q8` (`LUNATIC_GLIMMER_KV_Q8=1`, 272 B/head, 46.9% KV RAM reduction), but not vision, tools or the full reasoning/recipient protocol. AtomicChat Q3_K_M passed two short greedy chat smoke tests on a 16 GiB M4; official Q4_K (`14.61 GiB`) and full-quant Q8_0 (`27.58 GiB`) passed full graph, DFlash-2 parity, and HTTP/CLI benchmark validation on a 128 GiB M4 Max (below).
 
 On a 16 GiB M4, Q3_K_M exceeds the recommended Metal working set. `serve` and `bench` automatically use a separate Metal 3 queue with an 11,392 MiB residency cap at 512 context on this machine. The decoder prioritizes the output head for residency and spreads nonresident layers across four-layer passes. It queues at most two passes at once so Metal can prepare the next pass while the GPU runs the current one. Larger Macs keep Metal 4 when the graph fits. Leave `LUNATIC_METAL4` and `LUNATIC_GPU_WS_MB` unset for automatic selection. Closing memory-heavy apps helps; paging can still dominate, particularly on the first request.
 
@@ -77,7 +77,7 @@ On the M4 the warmed benchmark above measured 48.65–48.99 prompt tok/s and 6.1
 
 #### Experimental Glimmer DFlash-2 (Metal)
 
-Pass Meta's [Q4_K assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) explicitly. It adds about 1.89 GiB including scratch. Use `temperature: 0` and `reasoning_effort: "none"`. The target verifies proposals in a causal batch; positive-temperature requests use ordinary target sampling. `--no-draft` or `--n-draft 0` skips loading the assistant. The benchmark reports accepted proposals; `LUNATIC_DFLASH_PROFILE=1` logs round timings and proposal sources.
+Pass Meta's [Q4_K assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) explicitly. It adds about 1.89 GiB including scratch. Set `reasoning_effort: "none"`. The target verifies proposals in a causal batch for both greedy (`temperature: 0`, argmax) and positive-temperature (`temperature > 0`, single-draw coupling over the target top-K/top-P/min-P distribution that preserves exact fixed-seed RNG parity and skips `op 11` argmax) requests. With `--kv-q8` and positive temperature, verification uses the plain decoder's per-row reductions and Metal output head. This avoids amplifying rounding differences through KV quantization, but can be slower than `--no-draft`. Greedy and FP16 KV verification still use tiled projections, so close predictions can differ from plain decode even with the same seed. `--no-draft` or `--n-draft 0` skips loading the assistant. The benchmark reports accepted proposals; `LUNATIC_DFLASH_PROFILE=1` logs round timings and proposal sources.
 
 With `--draft` alone, generation starts with ordinary target decoding. Three repeating output blocks (2–12 tokens each, at most one varying position) trigger DFlash at seven proposals. It widens to fifteen after a full match and returns to seven on rejection. Exact suffix matches in the prompt, generated history or OpenAI `prediction` can bypass the assistant and feed the same target verifier directly. Copy blocks start at 16 tokens including the anchor and can grow to 64 after a verified match. `LUNATIC_SUFFIX=0` disables lookup. Set `--n-draft 1..15` explicitly for a fixed assistant limit without lookup. In either mode two assistant rounds with less than one third accepted in aggregate switch off neural drafting for the rest of that request.
 
@@ -102,6 +102,22 @@ Observed streaming HTTP decode tok/s (intervals after the first visible token, o
 
 The copy request took 19.28 s without drafting and 8.80 s with drafting including prefill. The assistant stayed idle for binary search and prose. Use `--no-draft` to avoid assistant memory and feature collection overhead entirely. These are workload-specific measurements, not a quality comparison with higher-precision checkpoints.
 
+#### Apple M4 Max (128 GiB) — Official Q4_K & Full-Quant Q8_0 Validation
+
+Measured on Apple M4 Max (128 GiB unified memory, Metal 4 release build, pre-allocated Metal 4 residency). Baseline (`A`) vs optimized (`B`) interleaved `A1-B1-B2-A2` medians:
+
+| Checkpoint | Weights | `pp512` (tok/s, A → B) | `pp2048` (tok/s, A → B) | Greedy `tg128` (tok/s) | DFlash-2 Counting (tok/s) | `glimmer_quality.py` |
+|---|---:|---:|---:|---:|---:|---:|
+| Official `INT4-Q4_K` | 14.61 GiB | 166.85 → 212.59 (+27.4%, rested) | 143.53 → 166.59 (+16.1%, rested peak 209.6) | 23.26 → 23.74 (+2.1%, rested) | 76.52 adaptive / 100.12 accel | 19/24 (`math 5/6, logic 4/6, code 4/6, extr 6/6`) |
+| AtomicChat `Q8_0` | 27.58 GiB | 142.80 → 161.47 (+13.1%) | 141.13 → 170.55 (+20.8%) | 13.63 → 15.52 (+13.9%) | 53.99 adaptive / 57.40 accel | 19/24 (`math 6/6, logic 3/6, code 4/6, extr 6/6`) |
+
+Additional M4 Max feature measurements on official `INT4-Q4_K`:
+- **Positive-temperature DFlash-2 (`temperature: 0.6, top_p: 0.95`):** Counting accelerated from `19.77` (`--no-draft`) to `84.78 tok/s` (`4.29x`) with full `7/7`, `11/11`, and `15/15` accepted proposal rounds; prose (`LUNATIC_GLIMMER_PROSE=1`) measured `21.49` vs `20.86 tok/s`.
+- **`Q8_0` KV cache (`--kv-q8` at `--ctx 16384`):** Estimated KV footprint dropped from `0.28 GiB` to `0.15 GiB` (`272 / 512` B/head, −46.9%), `--pp 2048 --n-gen 64` held `189.5–191.0` pp / `21.33–21.43` tg tok/s, and `glimmer_quality.py` matched FP16 on **24 / 24** replies and finish reasons (`19 / 24` accuracy).
+- **`/v1/systemone` segmented decision batching (~1,500-token prefix, interleaved `A1-B1-B2-A2`):** These timings predate the parity fix. The current implementation groups suffixes by their standalone projection kernel and scores suffixes crossing a prefill chunk or tile split sequentially. Rebenchmark mixed lengths before relying on these speedups.
+  - *Cold document prefix* (one-time ~1,500-token prefill included): `Q = 8` yes/no questions dropped from `11,508.7 ms` to `9,230.1 ms` (**1.25x**, max prob delta `1e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `13,571.4 ms` to `10,726.1 ms` (**1.27x**, max delta `1.07e-4`, `0.0` reverse-order delta).
+  - *Warm cached prefix* (isolating batched question suffix scoring): `Q = 8` dropped from `1,921.5 ms` to `1,381.2 ms` (**1.39x**, max delta `2e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `3,815.3 ms` to `2,745.7 ms` (**1.39x**, max delta `3.5e-5`, `0.0` reverse-order delta).
+
 #### Measure single-stream Glimmer on M5 Max
 
 Use the same target and assistant for all trials. Run on an idle, plugged-in Mac with no other model servers. The script starts and stops each loopback server, warms it up, then measures **prose and counting separately**. It compares plain greedy, adaptive DFlash-2, and an experimental configuration with both matrix acceleration and timed drafting. Pass `--baseline /path/to/v0.5.10/lunatic-local` to use an older binary for the plain run.
@@ -116,9 +132,10 @@ python3 scripts/bench_glimmer_metal.py \
 
 The report shows median time to first visible content and approximate decode rate (completion tokens minus one, divided by time from first content to stream completion). Prefix caches can be warm; per-trial JSON includes the cached token count. A changed reply hash, finish reason or token count fails the comparison. `--quality` also checks the 24 short replies and finish reasons. Check the logs for accepted proposals and verification times. Counting results do **not** predict prose speed.
 
-To isolate the experimental changes when running `serve`:
+To configure experimental options when running `serve`:
 
-- `LUNATIC_ENABLE_NAX=1` requests Metal 4 cooperative matrix operations for Q4_K prefill and verification on M5+. `LUNATIC_GLIMMER_MPP=1` also permits the Metal Performance Primitives implementation on earlier Macs with Metal 4, without M5 hardware acceleration. Both keep FP32 inputs and accumulation. Different floating-point reduction orders can change close predictions.
+- `LUNATIC_ENABLE_NAX=1` requests Metal 4 cooperative matrix operations for prefill and verification on M5+. `LUNATIC_GLIMMER_MPP=0` opts out of Metal Performance Primitives on Metal 4 Macs (MPP is enabled by default on Metal 4, with automatic one-time fallback to SIMD if an MPP pipeline fails to compile); both keep FP32 inputs and accumulation, and different floating-point reduction orders can change close predictions.
+- `LUNATIC_GLIMMER_KV_Q8=1` (or `--kv-q8`) enables `Q8_0` KV cache compression (272 B/head instead of 512 B/head FP16).
 - `LUNATIC_GLIMMER_PROSE=1` with `--draft` and no explicit draft width tries speculation even without repeated text when the output budget is at least 32 tokens. After three greedy steps it measures the cost per emitted token over two rounds, widens profitable fully accepted blocks, and pauses losing drafts for 48–192 greedy steps. Trials can cost more than plain decoding, so this is off by default. `LUNATIC_DFLASH_PROFILE=1` logs round timings.
 
 #### Check Glimmer quality
