@@ -18,6 +18,8 @@ pub mod flint;
 #[cfg(feature = "cuda")]
 pub mod glimmer;
 #[cfg(feature = "cuda")]
+pub mod glimmer_dflash2;
+#[cfg(feature = "cuda")]
 pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod nemochonk_runner;

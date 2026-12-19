@@ -3,7 +3,9 @@
 mod common;
 use anyhow::Result;
 use common::finite_quant_blocks;
-use cuda::glimmer::GlimmerCuda;
+use cuda::glimmer::{sample_point_mass_spec_step, GlimmerCuda};
+use cuda::glimmer_dflash2::discover_glimmer_dflash2;
+use cuda::runner::CudaSampleCfg;
 use cuda::runtime::{cubin_kernel_names, has_cuda_gpu};
 use gguf::Gguf;
 use model::glimmer_vk::{GlimmerConfig, GlimmerCpu};
@@ -46,7 +48,201 @@ fn put_kv_bool_arr(out: &mut Vec<u8>, k: &str, vals: &[bool]) {
 }
 
 fn ggml_type_id(c: Canonical) -> u32 {
-    c.ggml() as u32
+    match c {
+        Canonical::F32 => 0,
+        Canonical::F16 => 1,
+        Canonical::Q8 => 8,
+        Canonical::Q4K => 12,
+        Canonical::Iq4Xs => 23,
+        Canonical::Bf16 => 30,
+        Canonical::Nvfp4 => 40,
+        _ => panic!("unmapped test type {c:?}"),
+    }
+}
+
+fn put_kv_u32_arr(out: &mut Vec<u8>, k: &str, vals: &[u32]) {
+    put_str(out, k);
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for &x in vals {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+fn put_kv_bool(out: &mut Vec<u8>, k: &str, v: bool) {
+    put_str(out, k);
+    out.extend_from_slice(&7u32.to_le_bytes());
+    out.push(u8::from(v));
+}
+
+fn bf16_bytes(n: usize, seed: u64, amp: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n * 2);
+    let mut s = seed ^ 0x517C_C1B7_2722_0A95;
+    for _ in 0..n {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u = ((s & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0;
+        let b = half::bf16::from_f32(u * amp);
+        out.extend_from_slice(&b.to_le_bytes());
+    }
+    out
+}
+
+fn write_glimmer_dflash2_gguf(
+    path: &Path,
+    n_layer: u32,
+    n_embd: u32,
+    n_ff: u32,
+    n_head: u32,
+    n_kv: u32,
+    head_dim: u32,
+    n_swa: u32,
+    vocab: u32,
+    target_layers: &[u32],
+    canon: Canonical,
+) -> Result<()> {
+    const ALIGN: u64 = 32;
+    let rank = 256u32;
+    let group_sz = 16u32;
+    let kern = 2u32;
+    let dyn_dim = 2 * kern * (n_embd / group_sz);
+    let mask_id = vocab - 1;
+
+    let mut kv = Vec::new();
+    let mut n_kv_entries = 0u64;
+    put_kv_u32(&mut kv, "general.alignment", ALIGN as u32);
+    n_kv_entries += 1;
+    put_kv_str(&mut kv, "general.architecture", "dflash");
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.block_count", n_layer);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.context_length", 8192);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.embedding_length", n_embd);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.feed_forward_length", n_ff);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.head_count", n_head);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.head_count_kv", n_kv);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.key_length", head_dim);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.value_length", head_dim);
+    n_kv_entries += 1;
+    put_kv_bool(&mut kv, "dflash.attention.causal", false);
+    n_kv_entries += 1;
+    put_kv_f32(&mut kv, "dflash.rope.freq_base", 500_000.0);
+    n_kv_entries += 1;
+    put_kv_f32(&mut kv, "dflash.attention.layer_norm_rms_epsilon", 1e-5);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.block_size", 16);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.conv_kernel_size", kern);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.conv_group_size", group_sz);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.selector_rank", rank);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.selector_top_k", 16);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.sliding_window", n_swa);
+    n_kv_entries += 1;
+    put_kv_u32_arr(&mut kv, "dflash.target_layers", target_layers);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "tokenizer.ggml.mask_token_id", mask_id);
+    n_kv_entries += 1;
+
+    let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let push_q = |tensors: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+                  name: &str,
+                  cols: u32,
+                  rows: u32,
+                  c: Canonical,
+                  scale: Option<f32>,
+                  seed: u64| {
+        let be = c.block_elems() as usize;
+        let nb = (cols as usize / be) * rows as usize;
+        tensors.push((
+            format!("{name}.weight"),
+            vec![cols as u64, rows as u64],
+            ggml_type_id(c),
+            finite_quant_blocks(c, nb, seed),
+        ));
+        if let Some(sc) = scale {
+            tensors.push((format!("{name}.scale"), vec![1], 0, sc.to_le_bytes().to_vec()));
+        }
+    };
+
+    tensors.push(("selector_hidden.weight".into(), vec![n_embd as u64, rank as u64], 30, bf16_bytes((n_embd * rank) as usize, 701, 0.05)));
+    tensors.push(("selector_predecessor.weight".into(), vec![rank as u64, vocab as u64], 30, bf16_bytes((rank * vocab) as usize, 702, 0.05)));
+    tensors.push(("selector_successor.weight".into(), vec![rank as u64, vocab as u64], 30, bf16_bytes((rank * vocab) as usize, 703, 0.05)));
+    let fc_sc = if canon == Canonical::Nvfp4 { Some(1.2e-4) } else { None };
+    push_q(&mut tensors, "fc", n_embd * target_layers.len() as u32, n_embd, canon, fc_sc, 704);
+    tensors.push(("enc.output_norm.weight".into(), vec![n_embd as u64], 0, f32_bytes(n_embd as usize, 705, 1.0, 0.1)));
+    tensors.push(("output_norm.weight".into(), vec![n_embd as u64], 0, f32_bytes(n_embd as usize, 706, 1.0, 0.1)));
+
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_kv * head_dim;
+    for l in 0..n_layer {
+        let p = format!("blk.{l}");
+        let sl = (l as u64 + 1) * 5000;
+        let asc = if canon == Canonical::Nvfp4 { Some(1.7e-4) } else { None };
+        let fsc = if canon == Canonical::Nvfp4 { Some(2.0e-4) } else { None };
+        tensors.push((format!("{p}.attn_norm.weight"), vec![n_embd as u64], 0, f32_bytes(n_embd as usize, sl + 1, 1.0, 0.1)));
+        tensors.push((format!("{p}.ffn_norm.weight"), vec![n_embd as u64], 0, f32_bytes(n_embd as usize, sl + 2, 1.0, 0.1)));
+        tensors.push((format!("{p}.attn_q_norm.weight"), vec![head_dim as u64], 0, f32_bytes(head_dim as usize, sl + 3, 1.0, 0.1)));
+        tensors.push((format!("{p}.attn_k_norm.weight"), vec![head_dim as u64], 0, f32_bytes(head_dim as usize, sl + 4, 1.0, 0.1)));
+        tensors.push((format!("{p}.attn_conv_base"), vec![n_embd as u64, 2, 2], 0, f32_bytes((n_embd * 4) as usize, sl + 5, 0.25, 0.1)));
+        tensors.push((format!("{p}.attn_conv_proj.weight"), vec![n_embd as u64, dyn_dim as u64], 30, bf16_bytes((n_embd * dyn_dim) as usize, sl + 6, 0.05)));
+        tensors.push((format!("{p}.ffn_conv_base"), vec![n_embd as u64, 2, 2], 0, f32_bytes((n_embd * 4) as usize, sl + 7, 0.25, 0.1)));
+        tensors.push((format!("{p}.ffn_conv_proj.weight"), vec![n_embd as u64, dyn_dim as u64], 30, bf16_bytes((n_embd * dyn_dim) as usize, sl + 8, 0.05)));
+
+        push_q(&mut tensors, &format!("{p}.attn_q"), n_embd, q_dim, canon, asc, sl + 10);
+        push_q(&mut tensors, &format!("{p}.attn_k"), n_embd, kv_dim, canon, asc, sl + 11);
+        push_q(&mut tensors, &format!("{p}.attn_v"), n_embd, kv_dim, canon, asc, sl + 12);
+        push_q(&mut tensors, &format!("{p}.attn_output"), q_dim, n_embd, canon, asc, sl + 13);
+        push_q(&mut tensors, &format!("{p}.ffn_gate"), n_embd, n_ff, canon, fsc, sl + 14);
+        push_q(&mut tensors, &format!("{p}.ffn_up"), n_embd, n_ff, canon, fsc, sl + 15);
+        push_q(&mut tensors, &format!("{p}.ffn_down"), n_ff, n_embd, canon, fsc, sl + 16);
+    }
+
+    let mut offs = Vec::with_capacity(tensors.len());
+    let mut off = 0u64;
+    for (_, _, _, data) in &tensors {
+        offs.push(off);
+        off = (off + data.len() as u64).div_ceil(ALIGN) * ALIGN;
+    }
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&n_kv_entries.to_le_bytes());
+    buf.extend_from_slice(&kv);
+    for ((name, dims, ty, _), o) in tensors.iter().zip(&offs) {
+        put_str(&mut buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&o.to_le_bytes());
+    }
+    while buf.len() as u64 % ALIGN != 0 {
+        buf.push(0);
+    }
+    let data_start = buf.len() as u64;
+    for ((_, _, _, data), o) in tensors.iter().zip(&offs) {
+        while buf.len() as u64 - data_start < *o {
+            buf.push(0);
+        }
+        buf.extend_from_slice(data);
+    }
+    std::fs::write(path, buf)?;
+    Ok(())
 }
 
 fn f32_bytes(n: usize, seed: u64, base: f32, amp: f32) -> Vec<u8> {
@@ -383,6 +579,137 @@ fn glimmer_cuda_nvfp4_and_q4k_trunk_verify16_and_prefix_invalidation_parity() ->
         let t1 = eng52.step_m1(t0, 5)?;
         assert!(t1 < 512);
     }
+
+    Ok(())
+}
+
+#[test]
+fn glimmer_dflash2_cubins_and_point_mass_rejection_sampling_edge_cases() -> Result<()> {
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        for req in [
+            "gl_df2_init_block",
+            "gl_df2_dyn_conv2_q8",
+            "gl_df2_kv_commit",
+            "gl_df2_attn_prep_noncausal",
+            "gl_df2_topk16_stage1",
+            "gl_df2_topk16_stage2",
+            "gl_df2_selector_walk",
+        ] {
+            assert!(names.contains(req), "{arch} missing {req}");
+        }
+    }
+
+    // 1. Edge case: p_target(d_k) == 1.0 (top_k = 1 on token 2) -> 100% accept, zero NaN/div-by-zero
+    let logits = [0.2f32, 1.1, 3.5, 2.0, -0.5, 0.8];
+    let cfg_top1 = CudaSampleCfg { temp: 0.8, top_k: 1, top_p: 1.0, min_p: 0.0 };
+    let mut rng = 12345u64;
+    for _ in 0..64 {
+        let (acc, tok) = sample_point_mass_spec_step(&logits, 2, &cfg_top1, &mut rng);
+        assert!(acc && tok == 2, "top_k=1 matching proposal must accept 100%");
+    }
+
+    // 2. Edge case: p_target(d_k) == 0.0 (top_k = 2 -> only tokens {2, 3} survive; propose token 4)
+    let cfg_top2 = CudaSampleCfg { temp: 0.8, top_k: 2, top_p: 1.0, min_p: 0.0 };
+    for _ in 0..64 {
+        let (acc, tok) = sample_point_mass_spec_step(&logits, 4, &cfg_top2, &mut rng);
+        assert!(!acc && (tok == 2 || tok == 3), "excluded proposal must reject and sample inside top-2");
+    }
+
+    // 3. Exact marginal distribution match across distinct proposals d_k
+    let cfg_mix = CudaSampleCfg { temp: 0.9, top_k: 5, top_p: 0.92, min_p: 0.03 };
+    let n_draws = 6000usize;
+    let mut direct_counts = [0usize; 6];
+    let mut r_dir = 0xCAFE_BABE_1234_5678u64;
+    for _ in 0..n_draws {
+        let t = cuda::runner::sample_host_logits(&logits, &cfg_mix, &mut r_dir) as usize;
+        direct_counts[t] += 1;
+    }
+    for prop in [0u32, 2, 3, 4] {
+        let mut spec_counts = [0usize; 6];
+        let mut r_sp = 0xDEAD_BEEF_8765_4321u64 ^ (prop as u64 * 99991);
+        for _ in 0..n_draws {
+            let (_, t) = sample_point_mass_spec_step(&logits, prop, &cfg_mix, &mut r_sp);
+            spec_counts[t as usize] += 1;
+        }
+        let max_tv = (0..6)
+            .map(|i| ((spec_counts[i] as f64 - direct_counts[i] as f64) / n_draws as f64).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_tv < 0.03, "prop={prop} marginal TV={max_tv:.4} >= 0.03");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn glimmer_dflash2_nvfp4_block16_greedy_burst_and_prefix_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_dflash2_nvfp4_block16_greedy_burst_and_prefix_parity: no CUDA GPU");
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let qsc_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.qsc");
+    let df_dir = tmp.path().join("dflash");
+    std::fs::create_dir_all(&df_dir)?;
+    let df_p = df_dir.join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let df_qsc_p = df_dir.join("dflash-Muse-Glimmer-1.5-30B-NVFP4.qsc");
+
+    write_glimmer_gguf(&gguf_p, 8, 256, 512, 32, 2, 128, 64, 512, Canonical::Nvfp4, false)?;
+    write_glimmer_dflash2_gguf(&df_p, 5, 256, 512, 32, 8, 128, 64, 512, &[1, 3, 5, 7, 8], Canonical::Nvfp4)?;
+
+    assert_eq!(discover_glimmer_dflash2(&gguf_p, None).as_deref(), Some(df_p.as_path()));
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    let mut plain_eng = GlimmerCuda::open_default(&g, &sc, 256, 64, false, None, 0, Some(0))?;
+    let mut spec_eng = GlimmerCuda::open_default(&g, &sc, 256, 64, false, Some((&dg, &dsc)), 15, Some(0))?;
+    assert!(spec_eng.has_draft());
+
+    let prompt: Vec<u32> = (0..24u32).map(|i| (i * 11 + 5) % 400).collect();
+    let (plain_ids, _) = plain_eng.generate_stream(&prompt, 40, None, &mut |_| true)?;
+
+    // 1. Greedy DFlash-2 (n_draft = 15 and n_draft = 7) bit-exact equivalence vs plain M = 1
+    for nd in [15usize, 7] {
+        spec_eng.reset()?;
+        spec_eng.set_n_draft(nd);
+        let (spec_ids, st) = spec_eng.chat_stream_with_prediction(&prompt, 40, None, None, &[], &mut |_| true)?;
+        assert_eq!(spec_ids, plain_ids, "DFlash-2 n_draft={nd} greedy tokens diverged from plain M=1");
+        assert!(st.drafted > 0 && st.rounds > 0, "DFlash-2 n_draft={nd} did not run speculative rounds");
+    }
+
+    // 2. Multi-turn PrefixSlot restore with DFlash-2 active matches cold plain M = 1
+    let mut turn2 = prompt.clone();
+    turn2.extend_from_slice(&plain_ids[..16]);
+    turn2.extend_from_slice(&[77, 88, 99, 111]);
+    plain_eng.reset()?;
+    let (plain_t2, _) = plain_eng.generate_stream(&turn2, 24, None, &mut |_| true)?;
+    let (spec_t2, st_t2) = spec_eng.chat_stream_with_prediction(&turn2, 24, None, None, &[], &mut |_| true)?;
+    assert!(st_t2.cached_tokens >= 24, "expected PrefixSlot hit on Turn 2, got {}", st_t2.cached_tokens);
+    assert_eq!(spec_t2, plain_t2, "Turn 2 PrefixSlot + DFlash-2 diverged from cold plain M=1");
+
+    // 3. BurstEdit (`prediction_tokens`) matching plain_ids achieves >= 14 accepted tokens in 1 M=16 round + exact parity
+    spec_eng.reset()?;
+    spec_eng.set_n_draft(15);
+    let mut pred_span = vec![123, 234];
+    pred_span.extend_from_slice(&plain_ids[..24]);
+    let (burst_ids, st_burst) =
+        spec_eng.chat_stream_with_prediction(&prompt, 40, None, Some(&pred_span), &[], &mut |_| true)?;
+    assert_eq!(burst_ids, plain_ids, "BurstEdit + DFlash-2 tokens diverged from plain M=1");
+    assert!(
+        st_burst.accepted >= 14,
+        "expected BurstEdit to accept >= 14 tokens from matching prediction span, got {}",
+        st_burst.accepted
+    );
 
     Ok(())
 }

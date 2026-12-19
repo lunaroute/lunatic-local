@@ -2266,7 +2266,8 @@ impl_kargs!(
     NcMoeMxfp4DedupArgs,
     GlimmerElemArgs,
     GlimmerAttnArgs,
-    GlimmerHeadArgs
+    GlimmerHeadArgs,
+    GlimmerDf2Args
 );
 
 #[repr(C)]
@@ -2337,3 +2338,27 @@ pub struct GlimmerHeadArgs {
     pub softcap: f32,
 }
 const _: () = assert!(std::mem::size_of::<GlimmerHeadArgs>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerDf2Args {
+    pub p0: DPtr,
+    pub p1: DPtr,
+    pub p2: DPtr,
+    pub p3: DPtr,
+    pub p4: DPtr,
+    pub p5: DPtr,
+    pub p6: DPtr,
+    pub p7: DPtr,
+    pub p8: DPtr,
+    pub p9: DPtr,
+    pub i0: i32,
+    pub i1: i32,
+    pub i2: i32,
+    pub i3: i32,
+    pub i4: i32,
+    pub i5: i32,
+    pub f0: f32,
+    pub f1: f32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerDf2Args>() == 112);
