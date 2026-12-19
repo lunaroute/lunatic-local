@@ -1666,3 +1666,84 @@ fn mistral_v15_chat_render_thinking_tool_calls_and_sse_stream() {
         assert_eq!(finish, "tool_calls");
     });
 }
+
+#[test]
+fn glimmer_effort_rendering_and_multi_recipient_stream_parser() {
+    use serve::http::{GlimmerStreamParser, OpenAiDelta};
+    use serve::Engine;
+
+    let msgs = vec![("user".to_string(), "Explain quicksort.".to_string())];
+    assert_eq!(
+        Engine::render_chat_glimmer_effort(Some("Be concise"), &msgs, None),
+        Engine::render_chat_glimmer(Some("Be concise"), &msgs)
+    );
+    assert_eq!(
+        Engine::render_chat_glimmer_effort(Some("Be concise"), &msgs, Some("none")),
+        Engine::render_chat_glimmer(Some("Be concise"), &msgs)
+    );
+
+    for (eff, strength) in [("low", 8), ("medium", 32), ("high", 256), ("xhigh", 512)] {
+        let p = Engine::render_chat_glimmer_effort(Some("Be concise"), &msgs, Some(eff));
+        assert!(p.contains(&format!("Reasoning strength: {strength}.")), "{eff}: {p}");
+        assert!(p.contains("# Valid recipients: \"self\", \"commentary\", \"user\"."), "{eff}: {p}");
+        assert!(p.ends_with("<|start|>assistant"), "{eff}: {p}");
+    }
+
+    let raw = " to=self<|message|>plan step<|eom|><|start|>assistant to=commentary<|message|>checking<|eom|><|start|>assistant to=user<|message|>done<|eot|>trailing_ignored";
+
+    // 1. Character-by-character split across every tag boundary
+    let mut p_char = GlimmerStreamParser::new();
+    let mut r1 = String::new();
+    let mut c1 = String::new();
+    for ch in raw.chars() {
+        let mut buf = [0u8; 4];
+        for d in p_char.push_chunk(ch.encode_utf8(&mut buf)) {
+            match d {
+                OpenAiDelta::Reasoning(s) => r1.push_str(&s),
+                OpenAiDelta::Content(s) => c1.push_str(&s),
+                OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+            }
+        }
+    }
+    for d in p_char.finish() {
+        match d {
+            OpenAiDelta::Reasoning(s) => r1.push_str(&s),
+            OpenAiDelta::Content(s) => c1.push_str(&s),
+            OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+        }
+    }
+    assert_eq!(r1, "plan step");
+    assert_eq!(c1, "checking\n\ndone");
+
+    // 2. Multi-token chunked splits
+    let mut p_multi = GlimmerStreamParser::new();
+    let mut r2 = String::new();
+    let mut c2 = String::new();
+    for chunk in [
+        " to=se",
+        "lf<|mess",
+        "age|>plan ",
+        "step<|eo",
+        "m|><|start|>assistant to=comm",
+        "entary<|message|>checking<|eom|><|st",
+        "art|>assistant to=user<|message|>done<|e",
+        "ot|>ignored",
+    ] {
+        for d in p_multi.push_chunk(chunk) {
+            match d {
+                OpenAiDelta::Reasoning(s) => r2.push_str(&s),
+                OpenAiDelta::Content(s) => c2.push_str(&s),
+                OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+            }
+        }
+    }
+    for d in p_multi.finish() {
+        match d {
+            OpenAiDelta::Reasoning(s) => r2.push_str(&s),
+            OpenAiDelta::Content(s) => c2.push_str(&s),
+            OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+        }
+    }
+    assert_eq!(r2, "plan step");
+    assert_eq!(c2, "checking\n\ndone");
+}

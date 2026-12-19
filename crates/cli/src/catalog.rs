@@ -138,8 +138,8 @@ pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
     QuantEntry {
         name, weights_gib, recommended: false, min_tp: 1,
-        hardware_ids: &["apple-silicon"],
-        notes: "AtomicChat; synthetic kernel tests only, full checkpoint unverified",
+        hardware_ids: &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"],
+        notes: "AtomicChat / Unsloth GGUF; single slot",
     }
 }
 
@@ -604,13 +604,13 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: false,
-        features: "Native Metal & Vulkan RDNA 3.5/XMX, SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
+        features: "Native CUDA Blackwell NVFP4 + Metal + Vulkan RDNA 3.5/XMX, SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
             recommended: false,
             min_tp: 1,
-            hardware_ids: &["apple-silicon"],
+            hardware_ids: &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"],
             notes: "AtomicChat IQ2_XS/Q2_K/Q4_K/Q5_K; single slot",
         },
         glimmer_profile("IQ2_S", 8.51),
@@ -623,7 +623,7 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 12.74,
             recommended: false,
             min_tp: 1,
-            hardware_ids: &["apple-silicon"],
+            hardware_ids: &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"],
             notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; single slot",
         },
         glimmer_profile("IQ4_XS", 14.18),
@@ -632,8 +632,16 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 14.61,
             recommended: true,
             min_tp: 1,
-            hardware_ids: &["apple-silicon", "amd-rdna-apu", "intel-arc-igpu"],
+            hardware_ids: &["apple-silicon", "nvidia-ampere", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc"],
             notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s)",
+        },
+        QuantEntry {
+            name: "NVFP4",
+            weights_gib: 15.24,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: CUDA_HW,
+            notes: "Meta QAT NVFP4 GGUF (unsloth/Muse-Glimmer-1.5-30B-GGUF + 1.75 GiB NVFP4 DFlash-2; Blackwell W4A4 FFN + W4A16 Attn)",
         },
         glimmer_profile("Q4_K_M", 15.78),
         glimmer_profile("Q5_K_M", 18.46),

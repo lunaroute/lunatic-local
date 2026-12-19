@@ -63,6 +63,9 @@ impl Hparams {
             let cfg = model::inkling::InklingConfig::from_gguf(g)?;
             let full = cfg.schedule().iter().filter(|&&(_, phys, _)| !cfg.is_swa[phys]).count() as u32;
             (full, 0)
+        } else if arch == "muse-glimmer" {
+            let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(g)?;
+            (cfg.n_global_layers() as u32, 0)
         } else {
             let full = g
                 .tensors
@@ -413,15 +416,19 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(g)?;
         let mut weights_bytes = 0u64;
         for t in &g.tensors {
-            if t.name == "token_embd.weight" && !embed_in_vram {
+            if t.name == "token_embd.weight" {
+                if embed_in_vram {
+                    weights_bytes += t.dims.iter().product::<u64>() * 2;
+                }
                 continue;
             }
             weights_bytes += t.nbytes;
         }
-        let kv_bytes_per_head = 34.0 * 4.0; // Q8_0 KV default (`hd=128`)
-        let swa_ring = cfg.n_swa as f64 + 256.0;
-        let swa_kv = (cfg.n_swa_layers() as f64) * swa_ring * 2.0 * (cfg.n_kv as f64) * kv_bytes_per_head;
-        let glob_kv = (cfg.n_global_layers() as f64) * (ctx as f64) * 2.0 * (cfg.n_kv as f64) * kv_bytes_per_head;
+        let swa_bytes_per_head = if is_cuda { 64.0 * 4.0 } else { 34.0 * 4.0 };
+        let glob_bytes_per_head = 34.0 * 4.0; // Q8_0 KV default (`hd=128`)
+        let swa_ring = cfg.n_swa as f64 + if is_cuda && limit_gib >= 40.0 { 2048.0 } else { 256.0 };
+        let swa_kv = (cfg.n_swa_layers() as f64) * swa_ring * 2.0 * (cfg.n_kv as f64) * swa_bytes_per_head;
+        let glob_kv = (cfg.n_global_layers() as f64) * (ctx as f64) * 2.0 * (cfg.n_kv as f64) * glob_bytes_per_head;
         let weights_gib = (weights_bytes as f64) / GIB;
         let kv_gib = (swa_kv + glob_kv) * slots as f64 / GIB;
         let state_gib = 0.25;
@@ -625,4 +632,26 @@ fn nemotron_h_and_decision_budgets_use_architecture_specific_paths() {
     assert_eq!(b_nd.state_gib, 0.0);
     assert!(b_nd.total_gib > 0.0);
     assert!(!b_nd.warn);
+
+    // 3. Synthetic 52-layer `muse-glimmer` GGUF: `Hparams::from_model` must count only the 13 global layers!
+    let gl_path = tmp.path().join("synth-glimmer.gguf");
+    let mut kv3 = Vec::new();
+    put_kv_str(&mut kv3, "general.architecture", "muse-glimmer");
+    put_kv_u32(&mut kv3, "muse-glimmer.block_count", 52);
+    put_kv_u32(&mut kv3, "muse-glimmer.embedding_length", 64);
+    put_kv_u32(&mut kv3, "muse-glimmer.feed_forward_length", 128);
+    put_kv_u32(&mut kv3, "muse-glimmer.attention.head_count", 4);
+    put_kv_u32(&mut kv3, "muse-glimmer.attention.head_count_kv", 2);
+    put_kv_u32(&mut kv3, "muse-glimmer.attention.key_length", 16);
+    put_kv_u32(&mut kv3, "muse-glimmer.attention.sliding_window", 2048);
+    let mut gl_tensors: Vec<(String, [u64; 2])> = Vec::new();
+    gl_tensors.push(("token_embd.weight".into(), [64, 32]));
+    for l in 0..52 {
+        gl_tensors.push((format!("blk.{l}.attn_q.weight"), [64, 64]));
+    }
+    let gl_refs: Vec<(&str, &[u64])> = gl_tensors.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
+    write_synth_budget_gguf(&gl_path, &kv3, 8, &gl_refs);
+    let g_gl = Gguf::open(&gl_path).unwrap();
+    let hp_gl = Hparams::from_model(&g_gl).unwrap();
+    assert_eq!(hp_gl.full_attn, 13, "muse-glimmer full_attn should be 13 global layers, got {}", hp_gl.full_attn);
 }

@@ -1310,6 +1310,10 @@ impl GlimmerCuda {
         Ok((best, logits))
     }
 
+    pub fn verify_block_check(&mut self, blk16: &[u32; 16]) -> Result<Vec<u32>> {
+        self.verify_batch_greedy(blk16, 0)
+    }
+
     pub fn verify_batch_greedy(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
         let m = toks.len();
         ensure!((1..=GLIMMER_MAX_VERIFY_M).contains(&m), "verify_batch_greedy expects 1..=16 tokens, got {m}");

@@ -1122,6 +1122,11 @@ pub fn prepare_prompt(
         effort.map(str::trim),
         Some("none") | Some("off") | Some("0") | Some("0.0")
     );
+    let glimmer_recipient_open = dialect == ModelDialect::Glimmer
+        && matches!(
+            effort.map(str::trim),
+            Some("low" | "medium" | "high" | "xhigh" | "max")
+        );
     let prompt = match dialect {
         ModelDialect::Inkling | ModelDialect::Mistral => unreachable!(),
         ModelDialect::NemotronDecision => {
@@ -1131,7 +1136,9 @@ pub fn prepare_prompt(
             ));
         }
         ModelDialect::Hunyuan => crate::Engine::render_chat_hunyuan(req.system.as_deref(), &req.messages),
-        ModelDialect::Glimmer => crate::Engine::render_chat_glimmer(req.system.as_deref(), &req.messages),
+        ModelDialect::Glimmer => {
+            crate::Engine::render_chat_glimmer_effort(req.system.as_deref(), &req.messages, effort)
+        }
         ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
         ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
     };
@@ -1146,7 +1153,12 @@ pub fn prepare_prompt(
     };
     let mut stops = vec![tok.eos()];
     if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan) {
-        stops.extend_from_slice(extra_stops);
+        let skip_eom = glimmer_recipient_open.then(|| tok.special_id("<|eom|>")).flatten();
+        for &st in extra_stops {
+            if Some(st) != skip_eom {
+                stops.push(st);
+            }
+        }
     }
     let pred_text = parse_prediction_text(raw_body);
     let (prediction_tokens, shadow_views) = if mm.is_none() {
@@ -1158,7 +1170,7 @@ pub fn prepare_prompt(
         ids,
         mm,
         stops,
-        qwen4_thinking_open: dialect == ModelDialect::Qwen && !effort_off,
+        qwen4_thinking_open: (dialect == ModelDialect::Qwen && !effort_off) || glimmer_recipient_open,
         inkling_thinking_open: false,
         prediction_tokens,
         shadow_views,
@@ -1178,6 +1190,7 @@ struct Job {
     is_inkling: bool,
     inkling_thinking_open: bool,
     is_mistral: bool,
+    is_glimmer_recipient: bool,
 }
 
 /// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
@@ -1203,6 +1216,7 @@ fn enqueue_prepared(
         is_inkling: ctx.dialect == ModelDialect::Inkling,
         inkling_thinking_open: prepared.inkling_thinking_open,
         is_mistral: ctx.dialect == ModelDialect::Mistral,
+        is_glimmer_recipient: ctx.dialect == ModelDialect::Glimmer && prepared.qwen4_thinking_open,
     });
     if max_new == 0 {
         drop(tx);
@@ -1369,6 +1383,169 @@ pub enum OpenAiDelta {
     },
 }
 
+/// Streaming multi-recipient parser for Muse Glimmer 1.5 (`to=self` -> `Reasoning`,
+/// `to=commentary` / `to=user` -> `Content`, continuing across `<|eom|>` and terminating on `<|eot|>`).
+pub struct GlimmerStreamParser {
+    in_header: bool,
+    is_reasoning: bool,
+    emitted_visible_msg: bool,
+    emitted_in_cur_visible: bool,
+    done: bool,
+    buf: String,
+}
+
+impl Default for GlimmerStreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlimmerStreamParser {
+    pub fn new() -> Self {
+        Self {
+            in_header: true,
+            is_reasoning: false,
+            emitted_visible_msg: false,
+            emitted_in_cur_visible: false,
+            done: false,
+            buf: String::new(),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub fn push_chunk(&mut self, text: &str) -> Vec<OpenAiDelta> {
+        if self.done || text.is_empty() {
+            return Vec::new();
+        }
+        self.buf.push_str(text);
+        let mut out = Vec::new();
+        self.drain(&mut out, false);
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<OpenAiDelta> {
+        if self.done {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.drain(&mut out, true);
+        self.done = true;
+        out
+    }
+
+    fn hold_back_tag_prefix(s: &str) -> usize {
+        const TAGS: &[&str] = &["<|eom|>", "<|eot|>", "<|end_of_text|>"];
+        if let Some(lt) = s.rfind('<') {
+            let tail = &s[lt..];
+            if TAGS.iter().any(|tag| tag.starts_with(tail)) {
+                return lt;
+            }
+        }
+        s.len()
+    }
+
+    fn emit_body(&mut self, seg: &str, out: &mut Vec<OpenAiDelta>) {
+        if seg.is_empty() {
+            return;
+        }
+        if self.is_reasoning {
+            out.push(OpenAiDelta::Reasoning(seg.to_string()));
+        } else {
+            if self.emitted_visible_msg && !self.emitted_in_cur_visible {
+                out.push(OpenAiDelta::Content("\n\n".to_string()));
+            }
+            self.emitted_in_cur_visible = true;
+            out.push(OpenAiDelta::Content(seg.to_string()));
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<OpenAiDelta>, flushing: bool) {
+        while !self.done && !self.buf.is_empty() {
+            if self.in_header {
+                let eot_pos = self
+                    .buf
+                    .find("<|eot|>")
+                    .into_iter()
+                    .chain(self.buf.find("<|end_of_text|>"))
+                    .min();
+                let msg_pos = self.buf.find("<|message|>");
+                if let Some(ep) = eot_pos {
+                    if msg_pos.is_none_or(|mp| ep < mp) {
+                        self.buf.clear();
+                        self.done = true;
+                        break;
+                    }
+                }
+                if let Some(mp) = msg_pos {
+                    let hdr = self.buf[..mp].to_string();
+                    self.buf.drain(..mp + "<|message|>".len());
+                    let recip = hdr
+                        .find("to=")
+                        .map(|idx| hdr[idx + 3..].trim())
+                        .unwrap_or("user");
+                    self.is_reasoning = recip == "self";
+                    self.emitted_in_cur_visible = false;
+                    self.in_header = false;
+                    continue;
+                }
+                if flushing {
+                    self.buf.clear();
+                }
+                break;
+            } else {
+                let mut earliest: Option<(usize, &str, bool)> = None;
+                for &(tag, ends_turn) in &[
+                    ("<|eom|>", false),
+                    ("<|eot|>", true),
+                    ("<|end_of_text|>", true),
+                ] {
+                    if let Some(pos) = self.buf.find(tag) {
+                        if earliest.is_none_or(|(ep, _, _)| pos < ep) {
+                            earliest = Some((pos, tag, ends_turn));
+                        }
+                    }
+                }
+                if let Some((pos, tag, ends_turn)) = earliest {
+                    let seg = self.buf[..pos].to_string();
+                    self.buf.drain(..pos + tag.len());
+                    self.emit_body(&seg, out);
+                    if !self.is_reasoning && self.emitted_in_cur_visible {
+                        self.emitted_visible_msg = true;
+                    }
+                    if ends_turn {
+                        self.buf.clear();
+                        self.done = true;
+                        break;
+                    } else {
+                        self.in_header = true;
+                        continue;
+                    }
+                }
+                let safe_end = if flushing {
+                    self.buf.len()
+                } else {
+                    Self::hold_back_tag_prefix(&self.buf)
+                };
+                if safe_end == 0 {
+                    break;
+                }
+                let seg = self.buf[..safe_end].to_string();
+                self.buf.drain(..safe_end);
+                self.emit_body(&seg, out);
+                if flushing && !self.is_reasoning && self.emitted_in_cur_visible {
+                    self.emitted_visible_msg = true;
+                }
+                if !flushing {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Decode OpenAI chat deltas with content-only stops across Qwen, Flint, and Inkling.
 pub async fn drive_openai_chat_stream(
     tok: &tokenizer::Tokenizer,
@@ -1437,6 +1614,17 @@ async fn drive_openai_chat_stream_inner(
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
     use crate::mistral_chat::{MistralBlock, MistralPhase, MistralStep};
     let is_mistral = tok.is_tekken();
+    let is_glimmer_recip = qwen4_thinking_open
+        && !split_reasoning
+        && !is_inkling
+        && !is_mistral
+        && tok.special_id("<|eom|>").is_some()
+        && tok.special_id("<|message|>").is_some();
+    let gl_id_start = is_glimmer_recip.then(|| tok.special_id("<|start|>")).flatten();
+    let gl_id_msg = is_glimmer_recip.then(|| tok.special_id("<|message|>")).flatten();
+    let gl_id_eom = is_glimmer_recip.then(|| tok.special_id("<|eom|>")).flatten();
+    let gl_id_eot = is_glimmer_recip.then(|| tok.special_id("<|eot|>")).flatten();
+    let mut gl_parser = is_glimmer_recip.then(GlimmerStreamParser::new);
     let mut phase = (split_reasoning && !is_mistral).then(|| ChatPhase::new(tok, qwen4_thinking_open));
     let mut ink = is_inkling.then(|| InklingPhase::new(tok, inkling_thinking_open));
     let mut mis = is_mistral.then(|| MistralPhase::new(tok, qwen4_thinking_open));
@@ -1468,6 +1656,62 @@ async fn drive_openai_chat_stream_inner(
         };
         let Some(t) = maybe_t else { break };
         count += 1;
+        if let Some(gp) = gl_parser.as_mut() {
+            let mut chunks: Vec<String> = Vec::new();
+            if Some(t) == gl_id_start {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|start|>".into());
+            } else if Some(t) == gl_id_msg {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|message|>".into());
+            } else if Some(t) == gl_id_eom {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|eom|>".into());
+            } else if Some(t) == gl_id_eot || t == tok.eos() {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|eot|>".into());
+            } else if let Some(d) = c_dec.push_token(tok, t) {
+                chunks.push(d);
+            }
+            for ch in chunks {
+                for delta in gp.push_chunk(&ch) {
+                    match delta {
+                        OpenAiDelta::Reasoning(r) => {
+                            if !emit(OpenAiDelta::Reasoning(r)) {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        OpenAiDelta::Content(c) => {
+                            let (keep_going, hit) =
+                                apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
+                            if let Some(s) = hit {
+                                matched = Some(s);
+                                break;
+                            }
+                            if !keep_going {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        OpenAiDelta::ToolCall { .. } => {}
+                    }
+                    if let Some(sx) = sx_opt {
+                        if !sx.flush().await {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed || matched.is_some() || gp.is_done() {
+                    break;
+                }
+            }
+            if closed || matched.is_some() || gp.is_done() {
+                break;
+            }
+            continue;
+        }
         if let Some(mp) = mis.as_mut() {
             match mp.step(t) {
                 MistralStep::Skip => continue,
@@ -1866,7 +2110,32 @@ async fn drive_openai_chat_stream_inner(
         }
     }
     if !closed && matched.is_none() {
-        if phase.as_ref().is_some_and(|p| p.in_tool_call) {
+        if let Some(gp) = gl_parser.as_mut() {
+            if let Some(rem) = c_dec.flush() {
+                for delta in gp.push_chunk(&rem) {
+                    match delta {
+                        OpenAiDelta::Reasoning(r) => { let _ = emit(OpenAiDelta::Reasoning(r)); }
+                        OpenAiDelta::Content(c) => {
+                            let (_, hit) = apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
+                            if hit.is_some() { matched = hit; break; }
+                        }
+                        OpenAiDelta::ToolCall { .. } => {}
+                    }
+                }
+            }
+            if matched.is_none() {
+                for delta in gp.finish() {
+                    match delta {
+                        OpenAiDelta::Reasoning(r) => { let _ = emit(OpenAiDelta::Reasoning(r)); }
+                        OpenAiDelta::Content(c) => {
+                            let (_, hit) = apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
+                            if hit.is_some() { matched = hit; break; }
+                        }
+                        OpenAiDelta::ToolCall { .. } => {}
+                    }
+                }
+            }
+        } else if phase.as_ref().is_some_and(|p| p.in_tool_call) {
             if let Some(rem) = tc_dec.flush() {
                 tc_buf.push_str(&rem);
             }
@@ -3117,7 +3386,7 @@ async fn sse_anthropic(
         return;
     }
 
-    if job.split_reasoning || job.is_inkling || job.is_mistral {
+    if job.split_reasoning || job.is_inkling || job.is_mistral || job.is_glimmer_recipient {
         // Track current open Anthropic block: 0 = none, 1 = thinking, 2 = text
         let mut cur_kind: u8 = 0;
         let mut next_idx: usize = 0;

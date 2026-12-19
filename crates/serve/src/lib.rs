@@ -46,6 +46,7 @@ pub enum CudaGraph {
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
     Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
     NemoChonk(Box<cuda::NemoChonkCuda>),
+    Glimmer(Box<cuda::GlimmerCuda>),
     NemotronH {
         runner: Box<cuda::NemotronHCuda>,
         use_spec: bool,
@@ -61,6 +62,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.reset(),
             Self::Qwen4HfTp2(r) => r.reset(),
             Self::NemoChonk(r) => r.reset(),
+            Self::Glimmer(r) => r.reset(),
             Self::NemotronH { runner, .. } => runner.reset(),
             Self::NemotronDecision(_) => Ok(()),
         }
@@ -71,6 +73,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
             Self::Qwen4HfTp2(r) => r.reset_seq_slot(slot),
             Self::NemoChonk(r) => r.reset_seq_slot(slot),
+            Self::Glimmer(r) => r.reset(),
             Self::NemotronH { runner, .. } => runner.reset(),
             Self::NemotronDecision(_) => Ok(()),
         }
@@ -81,6 +84,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.has_draft(),
             Self::Qwen4HfTp2(r) => r.has_draft(),
             Self::NemoChonk(r) => r.has_draft(),
+            Self::Glimmer(r) => r.has_draft(),
             Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
             Self::NemotronDecision(_) => false,
         }
@@ -91,7 +95,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.kv_fp8(),
             Self::Qwen4HfTp2(r) => r.kv_fp8(),
             Self::NemoChonk(r) => r.kv_fp8(),
-            Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
+            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
     }
     pub fn backend_summary(&self) -> String {
@@ -114,6 +118,7 @@ impl CudaGraph {
                 if r.has_draft() { "mtp-d3" } else { "plain" },
                 if r.kv_fp8() { "fp8_ds_mla" } else { "bf16" }
             ),
+            Self::Glimmer(r) => r.backend_summary(),
             Self::NemotronH { runner, .. } => runner.backend_summary(),
             Self::NemotronDecision(r) => r.backend_summary(),
         }
@@ -121,21 +126,34 @@ impl CudaGraph {
     pub fn is_inkling(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_inkling(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
+            Self::Qwen4Hf(_)
+            | Self::Qwen4HfTp2(_)
+            | Self::NemoChonk(_)
+            | Self::Glimmer(_)
+            | Self::NemotronH { .. }
+            | Self::NemotronDecision(_) => false,
         }
     }
     pub fn is_qwen4(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_qwen4(),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
-            Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
+            Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
     }
     pub fn is_flint(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_flint(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
+            Self::Qwen4Hf(_)
+            | Self::Qwen4HfTp2(_)
+            | Self::NemoChonk(_)
+            | Self::Glimmer(_)
+            | Self::NemotronH { .. }
+            | Self::NemotronDecision(_) => false,
         }
+    }
+    pub fn is_glimmer(&self) -> bool {
+        matches!(self, Self::Glimmer(_))
     }
     pub fn is_nemotron_decision(&self) -> bool {
         matches!(self, Self::NemotronDecision(_))
@@ -146,7 +164,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.num_slots(),
             Self::Qwen4HfTp2(r) => r.num_slots(),
             Self::NemoChonk(r) => r.num_slots(),
-            Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
+            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
         }
     }
     pub fn slot_ctx_cap(&self) -> usize {
@@ -155,6 +173,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.slot_ctx_cap(),
             Self::Qwen4HfTp2(r) => r.slot_ctx_cap(),
             Self::NemoChonk(r) => r.slot_ctx_cap(),
+            Self::Glimmer(r) => r.ctx_cap(),
             Self::NemotronH { runner, .. } => runner.ctx_cap,
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
         }
@@ -165,6 +184,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
             Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
+            Self::Glimmer(r) => r.prime_prefix(prefix),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
         }
     }
@@ -174,6 +194,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.last_prefix_hit(),
             Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => 0,
             Self::NemoChonk(r) => r.last_prefix_hit(),
+            Self::Glimmer(r) => r.last_prefix_hit(),
             Self::NemotronH { runner, .. } => runner.last_prefix_hit,
         }
     }
@@ -206,6 +227,9 @@ impl CudaGraph {
                 r.generate_stream(ids, max_new, sample, sink)
             }
             Self::NemoChonk(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
+            Self::Glimmer(r) => r
+                .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
+                .map(|(_, st)| st),
             Self::NemotronH { runner, use_spec } => runner
                 .generate_stream_with_burst(ids, max_new, sample, *use_spec, prediction_tokens, shadow_views, sink)
                 .map(|(_, st)| st),
@@ -227,6 +251,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::Qwen4HfTp2(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::NemoChonk(r) => r.generate_stream(ids, max_new, sample, sink),
+            Self::Glimmer(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::NemotronH { runner, use_spec } => runner
                 .generate_stream(ids, max_new, sample, *use_spec, sink)
                 .map(|(_, st)| st),
@@ -241,6 +266,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
             Self::NemoChonk(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
+            Self::Glimmer(r) => r.eval_logits(ids),
             Self::NemotronH { runner, .. } => runner.eval_logits(ids),
             Self::NemotronDecision(_) => {
                 bail!("model is a decision-only model and does not support next-token generation")
@@ -253,6 +279,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
+            Self::Glimmer(_) => bail!("Glimmer is text only"),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
         }
@@ -270,6 +297,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
+            Self::Glimmer(_) => bail!("Glimmer is text only"),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
         }
@@ -281,7 +309,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
                 bail!("multi-slot prefill_ragged_slots not supported for this CUDA engine")
             }
         }
@@ -296,14 +324,14 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
                 bail!("multi-slot step_batched_slots not supported for this CUDA engine")
             }
         }
     }
     pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
         }
     }
@@ -314,7 +342,7 @@ impl CudaGraph {
         positions: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
@@ -1011,6 +1039,79 @@ impl Engine {
                         extra_stops,
                     });
                 }
+                if arch == "muse-glimmer" {
+                    anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native Glimmer is single-GPU text only");
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    let sc_path = model.with_extension("qsc");
+                    let sc = match sidecar::Sidecar::open(&sc_path) {
+                        Ok(s) if !s.needs_rebuild(&g) => s,
+                        _ => {
+                            sidecar::build(&g, &sc_path, 4096)?;
+                            sidecar::Sidecar::open(&sc_path)?
+                        }
+                    };
+                    let df_loaded = if n_draft > 0 {
+                        if let Some(df_path) = cuda::glimmer_dflash2::discover_glimmer_dflash2(model, draft_path) {
+                            match gguf::Gguf::open(&df_path) {
+                                Ok(dg) => {
+                                    let dsc_path = df_path.with_extension("qsc");
+                                    let dsc = match sidecar::Sidecar::open(&dsc_path) {
+                                        Ok(s) if !s.needs_rebuild(&dg) => s,
+                                        _ => {
+                                            sidecar::build(&dg, &dsc_path, 4096)?;
+                                            sidecar::Sidecar::open(&dsc_path)?
+                                        }
+                                    };
+                                    eprintln!("lunatic-local: loaded Muse Glimmer CUDA DFlash-2 drafter {}", df_path.display());
+                                    Some((dg, dsc))
+                                }
+                                Err(e) => {
+                                    if draft_path.is_some() {
+                                        return Err(e);
+                                    }
+                                    eprintln!("lunatic-local: skipping DFlash-2 {}: {e:#}", df_path.display());
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, 1, devices_spec);
+                    let def_chunk = if vram0 >= 40 * (1usize << 30) {
+                        cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
+                    } else {
+                        cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
+                    };
+                    let gl = cuda::GlimmerCuda::open_default(
+                        &g,
+                        &sc,
+                        ctx as usize,
+                        chunk.unwrap_or(def_chunk),
+                        kv_bf16,
+                        df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+                        n_draft,
+                        first_cuda_device_ordinal(devices_spec),
+                    )?;
+                    let extra_stops = ["<|eot|>", "<|eom|>"]
+                        .iter()
+                        .filter_map(|s| tok.special_id(s))
+                        .collect();
+                    let max_model_len = gl.ctx_cap() as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::Glimmer(Box::new(gl)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops,
+                    });
+                }
                 if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35" | "qwen35moe") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
@@ -1613,7 +1714,7 @@ impl Engine {
             #[cfg(all(feature = "vulkan", target_os = "macos"))]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Glimmer(_)),
             #[cfg(feature = "cuda")]
-            Backend::Cuda { .. } => false,
+            Backend::Cuda { graph, .. } => graph.is_glimmer(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -2040,7 +2141,7 @@ impl Engine {
         if self.model_dialect() == ModelDialect::Hunyuan {
             Self::render_chat_hunyuan(system, messages)
         } else if self.model_dialect() == ModelDialect::Glimmer {
-            Self::render_chat_glimmer(system, messages)
+            Self::render_chat_glimmer_effort(system, messages, reasoning_effort)
         } else if self.tok.is_tekken() {
             mistral_chat::render_mistral_v15_simple(system, messages, reasoning_effort)
         } else if self.is_inkling() {
@@ -2361,6 +2462,45 @@ impl Engine {
             prompt.push_str(&format!("<|start|>{role}<|message|>{}<|eot|>", escape(text)));
         }
         prompt.push_str("<|start|>assistant to=user<|message|>");
+        prompt
+    }
+
+    pub fn render_chat_glimmer_effort(
+        system: Option<&str>,
+        messages: &[(String, String)],
+        reasoning_effort: Option<&str>,
+    ) -> String {
+        let strength = match reasoning_effort.map(str::trim) {
+            None | Some("none" | "off" | "0" | "0.0") => {
+                return Self::render_chat_glimmer(system, messages);
+            }
+            Some("low") => 8,
+            Some("medium") => 32,
+            Some("high") => 256,
+            Some("xhigh" | "max") => 512,
+            Some(_) => 8,
+        };
+        let escape = |s: &str| s.replace("<|", "< |");
+        let mut prompt = String::from(
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.",
+        );
+        if let Some(text) = system {
+            prompt.push_str("\n\n");
+            prompt.push_str(&escape(text));
+        }
+        prompt.push_str(&format!(
+            "\n\nReasoning strength: {strength}.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"
+        ));
+        for (role, text) in messages {
+            let role = match role.as_str() {
+                "assistant" => "assistant to=user",
+                "system" => "system",
+                "developer" => "developer",
+                _ => "user",
+            };
+            prompt.push_str(&format!("<|start|>{role}<|message|>{}<|eot|>", escape(text)));
+        }
+        prompt.push_str("<|start|>assistant");
         prompt
     }
 

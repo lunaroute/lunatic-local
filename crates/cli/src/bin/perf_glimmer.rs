@@ -2,33 +2,291 @@
 
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("perf_glimmer is the Linux Vulkan harness; on macOS use `lunatic-local glimmer`");
+    anyhow::bail!("perf_glimmer is the Linux CUDA/Vulkan harness; on macOS use `lunatic-local bench` / `serve`");
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(any(feature = "cuda", feature = "vulkan"))))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("perf_glimmer requires `--features cuda` or `--features vulkan`");
+}
+
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+fn main() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use cuda::glimmer_dflash2::discover_glimmer_dflash2;
+    use cuda::GlimmerCuda;
+    use gguf::Gguf;
+    use model::glimmer_vk::{GlimmerConfig, GlimmerCpu};
+    use sidecar::Sidecar;
+    use std::path::PathBuf;
+    use std::time::Instant;
+    use tokenizer::Tokenizer;
+
+    let args: Vec<String> = std::env::args().collect();
+    let get = |k: &str| -> Option<String> { args.windows(2).find(|w| w[0] == k).map(|w| w[1].clone()) };
+    let has = |k: &str| args.iter().any(|a| a == k);
+
+    let model_path = PathBuf::from(
+        get("--model").unwrap_or_else(|| "models/Muse-Glimmer-1.5-30B-NVFP4.gguf".into()),
+    );
+    let ctx: usize = get("--ctx").and_then(|s| s.parse().ok()).unwrap_or(32_768);
+    let chunk: usize = get("--chunk").and_then(|s| s.parse().ok()).unwrap_or(2048);
+    let n_gen: usize = get("--n-gen").and_then(|s| s.parse().ok()).unwrap_or(128);
+    let pp: usize = get("--pp").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let kv_bf16 = has("--kv-bf16");
+    let no_draft = has("--no-draft");
+    let n_draft: usize = if no_draft {
+        0
+    } else {
+        get("--n-draft").and_then(|s| s.parse().ok()).unwrap_or(15)
+    };
+    let explicit_dflash = get("--dflash").or_else(|| get("--draft")).map(PathBuf::from);
+    let prompt = get("--prompt").unwrap_or_else(|| "Write a complete Python LRU cache with type hints and unit tests.".into());
+    let ctx_sweep = get("--context-sweep");
+
+    let t0 = Instant::now();
+    let g = Gguf::open(&model_path).with_context(|| format!("open {}", model_path.display()))?;
+    let cfg = GlimmerConfig::from_gguf(&g)?;
+    let tok = Tokenizer::from_gguf(&g)?;
+    let sc_path = model_path.with_extension("qsc");
+    let sc = match Sidecar::open(&sc_path) {
+        Ok(s) if !s.needs_rebuild(&g) && s.header().align >= 4096 => s,
+        _ => {
+            eprintln!("Building sidecar {} ...", sc_path.display());
+            let ts = Instant::now();
+            let h = sidecar::build(&g, &sc_path, 4096)?;
+            eprintln!("Built sidecar: {} tensors in {:.1}s", h.tensors.len(), ts.elapsed().as_secs_f64());
+            Sidecar::open(&sc_path)?
+        }
+    };
+
+    let df_loaded = if n_draft > 0 {
+        if let Some(df_path) = discover_glimmer_dflash2(&model_path, explicit_dflash.as_deref()) {
+            let dg = Gguf::open(&df_path)?;
+            let dsc_path = df_path.with_extension("qsc");
+            let dsc = match Sidecar::open(&dsc_path) {
+                Ok(s) if !s.needs_rebuild(&dg) && s.header().align >= 4096 => s,
+                _ => {
+                    eprintln!("Building DFlash-2 sidecar {} ...", dsc_path.display());
+                    sidecar::build(&dg, &dsc_path, 4096)?;
+                    Sidecar::open(&dsc_path)?
+                }
+            };
+            eprintln!("Discovered DFlash-2 drafter: {}", df_path.display());
+            Some((dg, dsc))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut eng = GlimmerCuda::open_default(
+        &g,
+        &sc,
+        ctx,
+        chunk,
+        kv_bf16,
+        df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+        n_draft,
+        None,
+    )?;
+    eprintln!(
+        "Loaded {} in {:.2}s | ctx={} chunk={} VRAM={:.2} GiB",
+        eng.backend_summary(),
+        t0.elapsed().as_secs_f64(),
+        eng.ctx_cap(),
+        chunk,
+        eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
+    );
+
+    if has("--gpu-parity") {
+        let test_toks = [200000u32, 9906, 11, 1268];
+        eng.reset()?;
+        let (pf_log, _) = eng.eval_logits(&test_toks)?;
+        eng.reset()?;
+        let mut dec_log = Vec::new();
+        for (i, &t) in test_toks.iter().enumerate() {
+            dec_log = eng.step_logits(t, i)?.1;
+        }
+        let max_pf = pf_log.iter().zip(&dec_log).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let pf_top = pf_log.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let dec_top = dec_log.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        eprintln!("  prefill vs decode ({} toks): max_abs={max_pf:.5} | pf_top={pf_top} dec_top={dec_top}", test_toks.len());
+
+        let blk16: [u32; 16] = [
+            200000, 9906, 11, 1268, 527, 499, 30, 198,
+            40, 1097, 264, 15228, 315, 279, 1917, 13,
+        ];
+        eng.reset()?;
+        let v_ids = eng.verify_block_check(&blk16)?;
+        eng.reset()?;
+        let mut d_ids = Vec::with_capacity(16);
+        for (i, &t) in blk16.iter().enumerate() {
+            d_ids.push(eng.step_m1(t, i)?);
+        }
+        let matches = v_ids.iter().zip(&d_ids).filter(|(a, b)| a == b).count();
+        eprintln!("  verify_block16 vs decode: {matches}/16 exact argmax matches");
+        anyhow::ensure!(matches == 16, "verify_block16 mismatch: {v_ids:?} vs {d_ids:?}");
+        return Ok(());
+    }
+
+    if has("--parity") {
+        let test_toks = [200000u32, 9906, 11, 1268];
+        let mut cpu = GlimmerCpu::new(cfg.clone());
+        eng.reset()?;
+        for (i, &t) in test_toks.iter().enumerate() {
+            let c_log = cpu.step(&g, t)?;
+            let (_, g_log) = eng.step_logits(t, i)?;
+            let max_abs = c_log.iter().zip(&g_log).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let c_top = c_log.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+            let g_top = g_log.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+            eprintln!("  step {i} (tok={t}): max_abs={max_abs:.5} | cpu_top={c_top} | gpu_top={g_top}");
+        }
+        return Ok(());
+    }
+
+    if let Some(sweep_csv) = ctx_sweep {
+        let base_ids = tok.encode("fn fibonacci(n: u64) -> u64 { if n <= 1 { return n; } let (mut a, mut b) = (0, 1); for _ in 2..=n { let c = a + b; a = b; b = c; } b }\n")?;
+        for part in sweep_csv.split(',') {
+            let n_in: usize = part.trim().parse().context("parse --context-sweep length")?;
+            let mut prompt_ids = vec![200000u32];
+            while prompt_ids.len() < n_in {
+                let take = (n_in - prompt_ids.len()).min(base_ids.len());
+                prompt_ids.extend_from_slice(&base_ids[..take]);
+            }
+            // Warmup short pass
+            eng.reset()?;
+            let _ = eng.prefill(&prompt_ids[..16.min(prompt_ids.len())])?;
+            eng.reset()?;
+
+            let t_pf = Instant::now();
+            let first = eng.prefill(&prompt_ids)?;
+            let pf_dt = t_pf.elapsed().as_secs_f64();
+
+            // Plain M=1 decode rate at this context depth
+            let saved_nd = eng.n_draft();
+            eng.set_n_draft(0);
+            let mut cur_tok = first;
+            let plain_steps = 32usize.min(n_gen.max(1));
+            let t_p = Instant::now();
+            for step in 0..plain_steps {
+                cur_tok = eng.step_m1(cur_tok, n_in + step)?;
+            }
+            let plain_dt = t_p.elapsed().as_secs_f64();
+            eng.set_n_draft(saved_nd);
+
+            // Speculative DFlash-2 decode at this context depth
+            let (spec_tok_s, avg_acc) = if eng.has_draft() {
+                eng.reset()?;
+                let mut ttft = 0.0f64;
+                let t_all = Instant::now();
+                let mut seen = 0usize;
+                let (out, st) = eng.chat_stream_with_prediction(&prompt_ids, n_gen, None, None, &[], &mut |_| {
+                    seen += 1;
+                    if seen == 1 {
+                        ttft = t_all.elapsed().as_secs_f64();
+                    }
+                    true
+                })?;
+                let gen_dt = (t_all.elapsed().as_secs_f64() - ttft).max(1e-9);
+                let dec_n = out.len().saturating_sub(1);
+                let avg = (dec_n as f64) / (st.rounds.max(1) as f64);
+                (dec_n as f64 / gen_dt, avg)
+            } else {
+                (0.0, 1.0)
+            };
+
+            println!(
+                "CTX {:>7}: prefill={:>8.1} tok/s ({:>7.1} ms) | plain_m1={:>6.2} tok/s | dflash2={:>6.2} tok/s (avg_tok/rnd={:.2}) | vram={:.2} GiB",
+                n_in,
+                n_in as f64 / pf_dt,
+                pf_dt * 1000.0,
+                plain_steps as f64 / plain_dt,
+                spec_tok_s,
+                avg_acc,
+                eng.vram_used_bytes() as f64 / (1u64 << 30) as f64,
+            );
+        }
+        return Ok(());
+    }
+
+    if pp > 0 {
+        let toks: Vec<u32> = (0..pp).map(|i| 1000 + (i as u32 % 5000)).collect();
+        eng.reset()?;
+        let _ = eng.prefill(&toks[..16.min(pp)])?;
+        eng.reset()?;
+        let t_pf = Instant::now();
+        let _ = eng.prefill(&toks)?;
+        let dt = t_pf.elapsed().as_secs_f64();
+        eprintln!("PP{}: {:.2} ms ({:.1} tok/s)", pp, dt * 1000.0, pp as f64 / dt);
+    }
+
+    if n_gen > 0 {
+        let rendered = serve::Engine::render_chat_glimmer_effort(None, &[("user".into(), prompt)], Some("none"));
+        let ids = tok.encode(&rendered)?;
+        // Warm CUDA Graphs once
+        eng.reset()?;
+        let _ = eng.chat_stream_with_prediction(&ids, 18.min(n_gen), None, None, &[], &mut |_| true)?;
+        eng.reset()?;
+
+        let mut ttft = 0.0f64;
+        let mut seen = 0usize;
+        let t_all = Instant::now();
+        let (out_ids, st) = eng.chat_stream_with_prediction(&ids, n_gen, None, None, &[], &mut |t| {
+            seen += 1;
+            if seen == 1 {
+                ttft = t_all.elapsed().as_secs_f64();
+            }
+            t != 200001 && t != 200008
+        })?;
+        let total_dt = t_all.elapsed().as_secs_f64();
+        let dec_dt = (total_dt - ttft).max(1e-9);
+        let dec_n = out_ids.len().saturating_sub(1);
+        eprintln!(
+            "\n[CUDA Glimmer] Prefill {} toks TTFT={:.1} ms ({:.1} tok/s) | Gen {} toks in {:.2} s = {:.2} tok/s (e2e {:.2} tok/s) | rounds={} drafted={} accepted={} ({:.2} tok/rnd)",
+            ids.len(),
+            ttft * 1000.0,
+            ids.len() as f64 / ttft.max(1e-9),
+            dec_n,
+            dec_dt,
+            dec_n as f64 / dec_dt,
+            out_ids.len() as f64 / total_dt,
+            st.rounds,
+            st.drafted,
+            st.accepted,
+            (dec_n as f64) / (st.rounds.max(1) as f64),
+        );
+        println!("{}", tok.decode(&out_ids)?);
+    }
+
+    Ok(())
+}
+
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use anyhow::{Context, Result};
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use gguf::Gguf;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::flint::dequant_gguf_row;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::glimmer_vk::{GlimmerConfig, GlimmerCpu};
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::glimmer_gpu::GlimmerGpu;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use sidecar::Sidecar;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use std::path::PathBuf;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use std::time::Instant;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use tokenizer::Tokenizer;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use vk::{Gpu, Item};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let get = |k: &str| -> Option<String> {

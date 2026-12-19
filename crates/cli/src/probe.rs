@@ -275,8 +275,8 @@ fn build_hint(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if model.arch == "muse-glimmer" {
-        parts.push("native Metal; single-slot text only; excludes optional DFlash-2 (~1.89 GiB)".into());
-        if !matches!(quant.name, "IQ2_XS" | "Q3_K_M") {
+        parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
+        if !matches!(quant.name, "NVFP4" | "Q4_K" | "IQ2_XS" | "Q3_K_M") {
             parts.push("estimated fit; full checkpoint unverified".into());
         }
     }
@@ -1147,6 +1147,18 @@ mod tests {
         let g = large.iter().find(|e| e.model.arch == "muse-glimmer").unwrap();
         let longer = estimate_mem_gib(g.model, g.quant, opts.ctx + 8192, 1, 1);
         assert!((longer - g.est_mem_per_gpu_gib - 13.0 / 128.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn glimmer_blackwell_nvfp4_fit_and_recommendation() {
+        let host = mock_cuda_pair("NVIDIA RTX PRO 6000 Blackwell", 96.0, (12, 0), "nvidia-blackwell", 1);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 131_072, ..Default::default() });
+        let nv = entries
+            .iter()
+            .find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "NVFP4")
+            .expect("missing Muse Glimmer 1.5 NVFP4 on nvidia-blackwell");
+        assert!(nv.status.runnable());
+        assert!(nv.quant.recommended);
     }
 
     #[test]
