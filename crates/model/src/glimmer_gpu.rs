@@ -190,6 +190,16 @@ const CHUNK: u32 = 256;
 const BM: u32 = 128;
 const BN: u32 = 256;
 const EXACT: u32 = 4;
+const Q8_PREFILL: u32 = 8;
+fn q8_width(n: u32) -> u32 {
+    if n == 1 {
+        1
+    } else if n <= EXACT {
+        EXACT
+    } else {
+        Q8_PREFILL
+    }
+}
 enum Batch {
     Rows,
     Skip,
@@ -198,6 +208,7 @@ enum Batch {
     Matrix {
         xmx: Pipe,
         exact: Pipe,
+        prompt: Pipe,
         pc: [u32; 5],
     },
 }
@@ -299,7 +310,7 @@ impl GlimmerGpu {
         let tmp = alloc(FF)?;
         // Reuse the Q8 scratch for packed FP16 inputs during XMX prefill.
         let q8 = gpu.alloc(u64::from(FF * CHUNK * 2))?;
-        let sa = gpu.alloc(u64::from(FF * EXACT / 8))?;
+        let sa = gpu.alloc(u64::from(FF * Q8_PREFILL / 8))?;
         let mut steps = vec![];
         let mut caches = vec![];
         let weight = |name: &str| &keep[weights[name]];
@@ -397,6 +408,7 @@ impl GlimmerGpu {
                 Batch::Matrix {
                     xmx: mm,
                     exact,
+                    prompt: gemv(Q8_PREFILL)?,
                     pc: [n, 0, nb * 256, 1, 0],
                 }
             };
@@ -574,7 +586,7 @@ impl GlimmerGpu {
         if let Some(d) = &self.draft {
             d.reset_state(gpu)?;
         }
-        let width = if xmx { CHUNK } else { EXACT };
+        let width = if xmx { CHUNK } else { Q8_PREFILL };
         for chunk in ids.chunks(width as usize) {
             let n = chunk.len() as u32;
             let mut frame = vec![self.next, n];
@@ -592,8 +604,13 @@ impl GlimmerGpu {
                     Batch::Rows | Batch::Skip | Batch::Pack(_) => {
                         items.push(Item::Dispatch2(&s.pipe, &s.push, s.x, n, true))
                     }
-                    Batch::Matrix { exact, .. } if !xmx => {
-                        items.push(Item::Dispatch2(exact, &s.push, s.x, 1, true))
+                    Batch::Matrix { exact, prompt, .. } if !xmx => {
+                        let pipe = match q8_width(n) {
+                            1 => &s.pipe,
+                            EXACT => exact,
+                            _ => prompt,
+                        };
+                        items.push(Item::Dispatch2(pipe, &s.push, s.x, 1, true))
                     }
                     Batch::Matrix { xmx, pc, .. } => {
                         pc[1] = n;
@@ -775,6 +792,10 @@ mod tests {
     }
 
     #[test]
+    fn glimmer_projection_widths() {
+        assert_eq!([1, 2, 3, 4, 5, 7, 8].map(q8_width), [1, 4, 4, 4, 8, 8, 8]);
+    }
+    #[test]
     fn glimmer_uniform_q4k() {
         for min in 0..64u8 {
             let mut p = [1u8; 16];
@@ -844,6 +865,10 @@ mod tests {
                 got.len() as f64 / start.elapsed().as_secs_f64()
             );
             assert_eq!(got, expected);
+            // A second chunk with a partial tail must preserve the continuation, not just top-1.
+            let seq = [prompt, got.as_slice()].concat();
+            let exact = model.prefill_logits(&gpu, &seq)?;
+            assert_eq!(exact.iter().zip(&logits).filter(|(a, b)| a != b).count(), 0);
             let long = prompt.iter().copied().cycle().take(512).collect::<Vec<_>>();
             let start = std::time::Instant::now();
             let last = model.prefill_xmx(&gpu, &long)?;
