@@ -107,6 +107,38 @@ pub fn estimate_word_timestamps(text: &str, offset_s: f64, duration_s: f64) -> V
     out
 }
 
+/// Choose a peak within the inclusive DTW span, keeping the earliest frame on ties.
+fn dtw_trim_peak(row: &[f32], start: usize, end: usize) -> usize {
+    let peak = |lo: usize, hi: usize| {
+        (lo..=hi).fold(lo, |best, f| if row[f] > row[best] { f } else { best })
+    };
+    let strongest = peak(start, end);
+    // The three-frame median can leave a residual sink in the first or last
+    // two encoder frames. Only reconsider such peaks, and only if there is
+    // room for two distinct five-frame (~400 ms) regions. Interior peaks and
+    // short spans keep their original timing, important for streaming overlap.
+    const WIDTH: usize = 5;
+    let at_edge = |f: usize| f < 2 || f + 2 >= row.len();
+    if !at_edge(strongest) || end - start + 1 < 2 * WIDTH {
+        return strongest;
+    }
+    // Rank by local support rather than one tall spike. Discount boundary
+    // frames only for ranking; trim with the unmodified peak and weights so
+    // real speech can still extend all the way to the clip boundary.
+    let mut best_start = start;
+    let mut best_mass = 0.0;
+    for lo in start..=end + 1 - WIDTH {
+        let mass = (lo..lo + WIDTH)
+            .map(|f| if at_edge(f) { 0.25 * row[f] } else { row[f] })
+            .sum::<f32>();
+        if mass > best_mass {
+            best_mass = mass;
+            best_start = lo;
+        }
+    }
+    peak(best_start, best_start + WIDTH - 1)
+}
+
 /// Align generated Cohere ASR tokens to encoder frames via monotonic DTW over
 /// layer/head-averaged cross-attention weights, then group SentencePiece tokens
 /// into word-level timestamps (`[offset_s, offset_s + duration_s]`).
@@ -291,16 +323,10 @@ pub fn align_word_timestamps_dtw(
     for r in 0..n_tok {
         let s = tok_start[r];
         let e = tok_end[r];
-        if s < e && s != usize::MAX {
+        if s < e {
             let row = &clean[r * t_enc..(r + 1) * t_enc];
-            let mut pk_f = s;
-            let mut pk = row[s];
-            for f in (s + 1)..=e {
-                if row[f] > pk {
-                    pk = row[f];
-                    pk_f = f;
-                }
-            }
+            let pk_f = dtw_trim_peak(row, s, e);
+            let pk = row[pk_f];
             if pk > 1e-6 {
                 let thr = 0.25 * pk;
                 let mut ns = pk_f;
@@ -1200,6 +1226,50 @@ mod tests {
         assert!(words[0].end < 0.8, "word 0 should not swallow 5s pause, end={}", words[0].end);
         assert!(words[1].start >= 5.2 && words[1].start <= 5.8, "word 1 start={}", words[1].start);
         assert!(words[2].end < 7.2, "word 2 should not swallow trailing silence, end={}", words[2].end);
+    }
+
+    #[test]
+    fn dtw_trim_keeps_short_and_interior_peaks() {
+        // Do not move a streaming boundary word to a broader neighboring peak.
+        let mut row = [0.0; 24];
+        row[..2].fill(0.8);
+        row[4..9].fill(0.6);
+        assert_eq!(dtw_trim_peak(&row, 0, 8), 0);
+        row[18..20].fill(0.8);
+        assert_eq!(dtw_trim_peak(&row, 3, 23), 18);
+    }
+
+    #[test]
+    fn dtw_trims_to_supported_speech_instead_of_a_stronger_boundary_sink() {
+        // Cohere Full on a short phrase padded with silence: after the median
+        // filter, the residual at frames 0..1 (~0.32) beats the highest speech
+        // frame (~0.28), but the speech lobe has more support over frames 40..44.
+        let tok = test_tokenizer(&["<|endoftext|>", "▁What", "▁your", "▁country."]);
+        let ids = [1, 2, 3];
+        let n = 100;
+        let mut w = vec![0.0; ids.len() * n];
+        for row in w.chunks_exact_mut(n) {
+            row[0] = 2.0;
+        }
+        w[..5].copy_from_slice(&[2.58, 0.318, 0.172, 0.088, 0.038]);
+        w[40..45].copy_from_slice(&[0.144, 0.176, 0.253, 0.45, 0.279]);
+        w[n + 46..n + 50].fill(0.5);
+        w[2 * n + 52..2 * n + 58].fill(0.5);
+        for gain in [1.0, 0.7] {
+            // At lower gain even the unweighted five-frame sum favors the sink.
+            let mut weights = w.clone();
+            for v in &mut weights[40..45] {
+                *v *= gain;
+            }
+            for (index, center) in [(0, 3.4), (2, 4.6)] {
+                let words = align_word_timestamps_dtw(&tok, &ids, &weights, 1, n, n, 0.0, 8.0);
+                assert_eq!(words.len(), 3);
+                let word = &words[index];
+                assert!(word.start <= center && word.end >= center, "missed speech: {word:?}");
+                assert!(word.end - word.start < 0.8, "absorbed silence: {word:?}");
+                weights.reverse(); // Mirror token order and time to test the trailing edge.
+            }
+        }
     }
 
     #[test]
