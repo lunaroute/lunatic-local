@@ -51,6 +51,25 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn glimmer_xmx_input_rounding() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if gpu.props.vendor_id != 0x8086 || gpu.required_subgroup_size != Some(32) { return; }
+    let x: Vec<_> = (0..512).map(|i| ((i%71) as f32 - 22.)/321.).collect();
+    let input = upload_f32(&gpu, &x);
+    let packed = gpu.alloc(1024).unwrap();
+    zero_buf(&gpu, &packed);
+    let dummy = upload_f32(&gpu, &[0.;4]);
+    let pipe = gpu.new_pipe(kernels::GLIMMER_SPV, &[&input, &packed, &dummy, &dummy, &dummy, &dummy, &dummy], 12, 128, &[(0,10)]).unwrap();
+    let pc = [128u32,0,0];
+    gpu.run_items(&[vk::Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), 1, 4, true)], 1).unwrap();
+    for (i,pair) in read_u32(&gpu, &packed, 256).iter().enumerate() {
+        let expected = half::f16::from_f32(x[2*i]).to_bits() as u32 | ((half::f16::from_f32(x[2*i+1]).to_bits() as u32)<<16);
+        assert_eq!(*pair,expected);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn df2_glimmer_noise_planes() {
     let Ok(gpu) = Gpu::new() else { return };
     if !gpu.coopmat.supported || gpu.coopmat.f16_m != 8 { return; }

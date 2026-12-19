@@ -193,6 +193,7 @@ const EXACT: u32 = 4;
 enum Batch {
     Rows,
     Skip,
+    Pack(Pipe),
     Output(Pipe),
     Matrix {
         xmx: Pipe,
@@ -296,7 +297,8 @@ impl GlimmerGpu {
         let gate = alloc(FF)?;
         let up = alloc(FF)?;
         let tmp = alloc(FF)?;
-        let q8 = gpu.alloc(u64::from(FF * EXACT))?;
+        // Reuse the Q8 scratch for packed FP16 inputs during XMX prefill.
+        let q8 = gpu.alloc(u64::from(FF * CHUNK * 2))?;
         let sa = gpu.alloc(u64::from(FF * EXACT / 8))?;
         let mut steps = vec![];
         let mut caches = vec![];
@@ -329,8 +331,12 @@ impl GlimmerGpu {
                 [a, b, c, &x, &x, &x],
             )
         };
-        let quant = |src: &Buf, n: u32| simple(4, n, src, &q8, &sa);
-        let mv = |name: &str, src: &Buf, out: &Buf| -> Result<Step> {
+        let quant = |src: &Buf, n: u32| -> Result<Step> {
+            let mut s = simple(4, n, src, &q8, &sa)?;
+            s.batch = Batch::Pack(simple(10, n, src, &q8, &sa)?.pipe);
+            Ok(s)
+        };
+        let mv = |name: &str, out: &Buf| -> Result<Step> {
             let i = weights[name];
             let e = sc.tensor(name).context("missing matrix")?;
             let n = e.dims[1] as u32;
@@ -377,13 +383,13 @@ impl GlimmerGpu {
                     } else {
                         Q4_MM_Q4K
                     },
-                    false,
+                    true,
                     0,
                     BM,
                     BN,
                     &keep[i],
                     &keep[i + 1],
-                    src,
+                    &q8,
                     out,
                     &x,
                     &x,
@@ -488,7 +494,7 @@ impl GlimmerGpu {
                 ("attn_v", &v),
                 ("attn_gate", &gate),
             ] {
-                steps.push(mv(&name(suffix), &x, out)?);
+                steps.push(mv(&name(suffix), out)?);
             }
             steps.push(op(
                 5,
@@ -498,15 +504,15 @@ impl GlimmerGpu {
             )?);
             steps.push(op(6, 8, pc, [&q, &gate, &tmp, &x, &cache, &x])?);
             steps.push(quant(&tmp, Q)?);
-            steps.push(mv(&name("attn_output"), &tmp, &res)?);
+            steps.push(mv(&name("attn_output"), &res)?);
             steps.push(simple(3, H, &res, norm("post_attention_norm"), &h)?);
             steps.push(simple(2, H, &h, norm("ffn_norm"), &x)?);
             steps.push(quant(&x, H)?);
-            steps.push(mv(&name("ffn_gate"), &x, &gate)?);
-            steps.push(mv(&name("ffn_up"), &x, &up)?);
+            steps.push(mv(&name("ffn_gate"), &gate)?);
+            steps.push(mv(&name("ffn_up"), &up)?);
             steps.push(simple(7, FF, &gate, &up, &tmp)?);
             steps.push(quant(&tmp, FF)?);
-            steps.push(mv(&name("ffn_down"), &tmp, &res)?);
+            steps.push(mv(&name("ffn_down"), &res)?);
             steps.push(simple(3, H, &res, norm("post_ffw_norm"), &h)?);
             caches.push(cache);
         }
@@ -518,7 +524,7 @@ impl GlimmerGpu {
             [&h, weight("output_norm.weight"), &x, &x, &x, &x],
         )?);
         steps.push(quant(&x, H)?);
-        steps.push(mv("output.weight", &x, &logits)?);
+        steps.push(mv("output.weight", &logits)?);
         steps.push(simple(8, VOCAB, &logits, &x, &x)?);
         let items: Vec<_> = steps
             .iter()
@@ -580,7 +586,10 @@ impl GlimmerGpu {
                 match &mut s.batch {
                     Batch::Output(_) => unreachable!(),
                     Batch::Skip if xmx => {}
-                    Batch::Rows | Batch::Skip => {
+                    Batch::Pack(pipe) if xmx => {
+                        items.push(Item::Dispatch2(pipe, &s.push, s.x.div_ceil(2), n, true))
+                    }
+                    Batch::Rows | Batch::Skip | Batch::Pack(_) => {
                         items.push(Item::Dispatch2(&s.pipe, &s.push, s.x, n, true))
                     }
                     Batch::Matrix { exact, .. } if !xmx => {
@@ -604,7 +613,12 @@ impl GlimmerGpu {
                         .map(|s| Item::Dispatch2(&s.pipe, &s.push, s.x, 1, true)),
                 );
             }
-            gpu.run_items(&items, 1)?;
+            // A 256-token prefill across 52 layers can exceed the Xe job watchdog.
+            if xmx {
+                gpu.submit_chain(&gpu.record_chain(&items, 96)?)?;
+            } else {
+                gpu.run_items(&items, 1)?;
+            }
             if let Some(d) = &self.draft {
                 d.commit_staged_taps(gpu, n as usize, self.next)?;
             }
