@@ -22,11 +22,11 @@ Building a native zero-`cuBLAS` `GlimmerCuda` + `GlimmerDFlash2Cuda` engine in `
 ## 2. Goals, Non-Goals, and Anti-Goals
 
 ### Goals
-1. **Beat `muse-inference` (`cuda-nvfp4-text` + Helion + DFlash-2) head-to-head on the same `RTX PRO 6000`** across:
-   - End-to-end HTTP `/v1/chat/completions` (`scripts/compare_glimmer.py` AB/BA runs + `X-Muse-Inference-Timings: 1` internal prefill/decode telemetry + streaming TTFT).
-   - Cold prefill throughput across `512`, `2K`, `8K`, `32K`, and `128K` context lengths.
-   - Single-stream decode throughput across `128`, `2K`, `8K`, `32K`, and `128K` context lengths (plus `1M` context fit & decode verification on `96 GB` VRAM).
-   - Warm multi-turn agentic prefix-cache hit TTFT.
+1. **Beat `muse-inference` (`cuda-nvfp4-text` + Helion + DFlash-2) head-to-head on the same `RTX PRO 6000`** (5 warmed trials per point, summarized by **median** across `AB`/`BA` server order at `concurrency = 1`, `temperature = 0`; pass requires **both** higher median throughput `cand_tok_s > ref_tok_s` on every `tok/s` metric **and** lower median latency `cand_ms < ref_ms` on every TTFT / end-to-end wall-time metric below, not a cherry-picked subset):
+   - End-to-end HTTP `/v1/chat/completions`: faster median wall-clock `seconds` and higher median `end_to_end_tok_s` on all three `scripts/compare_glimmer.py` tasks (`code`, `prose`, `copy`), plus lower median streaming TTFT (`ms`) and higher internal prefill/decode `tok/s` vs `X-Muse-Inference-Timings: 1`.
+   - Cold prefill throughput (`tok/s`, higher) and cold TTFT (`ms`, lower) at every context point: `512`, `2K`, `8K`, `32K`, and `128K`.
+   - Single-stream decode throughput (`tok/s`, higher) at every context point: `128`, `2K`, `8K`, `32K`, and `128K` (plus `1M` active-context fit & decode verification on `96 GB` VRAM).
+   - Warm multi-turn agentic prefix-cache hit TTFT (`ms`, lower than `muse-inference` with its default `prefix_cache_entries = 8` enabled).
 2. **Exploit Meta's exact QAT `NVFP4` training recipe (`qat_quantization_spec.json`) on `sm_120a`:**
    - **FFN (`ffn_gate`, `ffn_up`, `ffn_down` — 73% of model FLOPs):** QAT-trained for **W4A4 NVFP4**; run native Blackwell `OMMA.SF.16864` (`mxf4nvf4.block_scale`) W4A4 Tensor Cores during prefill (`M > 16`).
    - **Attention (`q, k, v, gate, o`) & `lm_head` (27% of model FLOPs):** QAT-trained for **W4A16 NVFP4** (BF16 activations); run lossless `IMMA.16832` (`W4A8` sub-16 exact) / `HMMA.16816.F32.BF16` (`W4A16`) so attention and logits suffer zero W4A4 activation quantization loss.
@@ -55,10 +55,10 @@ Building a native zero-`cuBLAS` `GlimmerCuda` + `GlimmerDFlash2Cuda` engine in `
 
 ## 3. Constraints
 
-1. **Zero external CUDA libraries:** Pure embedded cubins compiled by `crates/cuda/build.rs` for `sm_120a` + `sm_86` (and `sm_121a` on ARM64), `dlopen("libcuda.so.1")` only, `glibc <= 2.35`.
+1. **Zero external CUDA libraries:** Pure embedded cubins compiled by `crates/cuda/build.rs` for `sm_120a` + `sm_86` (and `sm_121a` on ARM64), `dlopen("libcuda.so.1")` only, compatible with Linux runtime hosts running `glibc >= 2.35` (requiring no symbol newer than `GLIBC_2.35`, matching `AGENTS.md`).
 2. **Spill-free kernels:** Every kernel in `glimmer_ops.cu` and new `qsc_gemm_imma.cu` / `qsc_gemv.cu` kernels must compile with `0 bytes stack frame, 0 spill stores, 0 spill loads` under `ptxas -v` on both `sm_120a` and `sm_86`.
 3. **Deterministic `temperature = 0` execution:** No non-deterministic `atomicAdd` reductions on prefill or Split-K paths (use deterministic Split-K workspace planes + `qsc_splitk_reduce_f32` and deterministic lowest-ID tie-breaking on softcapped argmax).
-4. **VRAM discipline across GPU tiers:** Auto-place BF16 `token_embd` (`2.69 GiB`) and 4 SWA `PrefixSlot`s (`~327 MiB` each) in VRAM on `>= 40 GiB` GPUs (`RTX PRO 6000` 96 GB, `RTX A6000` 48 GB), while falling back to host-mapped `token_embd` and 2 `PrefixSlot`s on `24–32 GiB` GPUs (`RTX 3090` / `RTX 5090`) so the same engine runs cleanly everywhere.
+4. **Unified VRAM placement across GPU tiers:** Reuse `MemBuffer::upload_host_mapped_or_device` (`should_prefer_device_embed` in `crates/cuda/src/runtime.rs`: places BF16 `token_embd` `2.69 GiB` in GPU VRAM when `total_vram >= 40 GiB && free_vram >= embed_bytes + 24 GiB`, with `INK_DEVICE_EMBED`/`INK_HOST_EMBED` overrides, and otherwise uses `HostMapped` pinned RAM). After trunk, KV, and optional DFlash-2 allocation, allocate `4` SWA `PrefixSlot`s (`~184 MiB` each) when `total_vram >= 40 GiB && free_vram >= 4 GiB`, else `2` slots (`0` slots if `free_vram < 1 GiB`).
 
 ---
 
@@ -79,7 +79,7 @@ Building a native zero-`cuBLAS` `GlimmerCuda` + `GlimmerDFlash2Cuda` engine in `
 
 ### 5.1 Weight Layout, `.scale` Folding & Merged Projections (`crates/cuda/src/glimmer.rs`)
 - **Config (`GlimmerConfig::from_gguf`):** Shared from `model::glimmer_vk::GlimmerConfig` (`52` layers, `H = 6656`, `FFN = 19968`, `nh = 32`, `nkv = 2`, `hd = 128`, `rms_eps = 1e-5`, `post_norm_eps = 1e-8`, `rope_base = 500_000.0`, `n_swa = 2048`, `is_swa` `[T, T, T, F] × 13`, `logit_scale = 0.19611613`, `final_logit_softcapping = 20.0`, `vocab_size = 202048`).
-- **Embedding (`token_embd.weight`):** Dequantized in parallel (`std::thread::scope`) at load time into BF16 `[202048, 6656]` (`2.69 GiB`), multiplied by optional `token_embd.scale`; placed in `DeviceBuffer` when free VRAM `>= 32 GiB` (`RTX PRO 6000`), else `MemBuffer::HostMapped`.
+- **Embedding (`token_embd.weight`):** Dequantized in parallel (`std::thread::scope`) at load time into BF16 `[202048, 6656]` (`2.69 GiB`), multiplied by optional `token_embd.scale`, and uploaded via `MemBuffer::upload_host_mapped_or_device` (`DeviceBuffer` when `total_vram >= 40 GiB && free_vram >= embed_bytes + 24 GiB`, else `HostMapped`).
 - **Per-layer projections (`QscLinear` with F32 `.scale`):**
   - Read `blk.{l}.{attn_q,attn_k,attn_v,attn_gate,attn_output,ffn_gate,ffn_up,ffn_down}.scale` via `read_weight_scale_scalar`.
   - **`DevGlimmerQkvg`:** If `q, k, v, gate` share `(Canonical, scale)`, fuse via `QscLinear::upload_merged_rows` into one `[8704, 6656]` `QscLinear`; otherwise keep split `(w_q, w_k, w_v, w_gate)`.
@@ -124,27 +124,36 @@ Building a native zero-`cuBLAS` `GlimmerCuda` + `GlimmerDFlash2Cuda` engine in `
 - **Direct `.qsc` GGUF Loader:** Opens `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf` (or `Q4_K` / `Q8_0` / `BF16` DFlash-2 GGUF, auto-building `<dflash>.qsc` if needed). Auto-discovers from `--draft`, `./`, `./dflash/`, `./MTP/`, `../dflash/`, or `../MTP/`.
 - **Exact Glimmer 1.5 DFlash-2 Architecture (`5` layers, `H = 6656`, `FFN = 19968`, `32Q / 8KV × hd 128`, `SWA-2048`, `block_size = 16`, `MASK = 201818`, `causal = false`):**
   1. **`commit_ctx(count = 1..=chunk)`:** Projects `[count, 5 * 6656]` BF16 target taps through `fc.weight` (`QscLinear`, NVFP4 + `fc.scale`) → `enc.output_norm` (`eps = 1e-5`) → per-layer fused `[attn_k ; attn_v]` (`[2048, 6656]` `QscLinear`) → `gl_df2_kv_commit` (`attn_k_norm` + normal interleaved RoPE `theta = 500_000.0` at `start_pos + t` → `FP16` `[5, 2048, 1024]` KV rings). Pre-captures CUDA Graphs for `count ∈ {1..=16}` (`~0.35 ms` commit!).
-  2. **`propose_block16` (1 captured CUDA Graph, `~1.0–1.2 ms`):**
-     - Row 0 = raw unnormalized `token_embd[anchor]` (matching `glimmer_gpu.rs` & `dflash.rs`), rows `1..16` = `token_embd[201818]` (`MASK`).
-     - Across 5 layers (`M = 16` via `qsc_gemm_imma32_*_m16`):
-       - `attn_norm` → `attn_conv_proj` (`[1664, 6656]` BF16) + 2-tap grouped (`group_size = 16`) dynamic causal conv (`attn_conv_base`) → fused `[attn_q ; attn_k ; attn_v]` (`[6144, 6656]` NVFP4) → `attn_q_norm`/`attn_k_norm` + normal RoPE at `pos + row` → **non-causal** noise attention (`gl_df2_attn_noncausal`: each of the 16 block rows attends to committed ring keys `[max(0, pos - 2048) .. pos)` **plus all 16 noise keys `0..16`**!) → `attn_output` + residual.
+  2. **`propose_block16` (1 captured CUDA Graph, `M = 16` rows indexed `0..=15` = `1` anchor + up to `15` proposals, `~1.0–1.2 ms`):**
+     - Zero-based 16-row layout (`block_size = 16`, `n_draft ∈ 1..=15`): row `0` = raw unnormalized `token_embd[anchor]` (matching `glimmer_gpu.rs` & `dflash.rs`), rows `1..=15` = `15` masked slots initialized to `token_embd[201818]` (`MASK`).
+     - Across 5 layers (`M = 16` rows `0..=15` via `qsc_gemm_imma32_*_m16`):
+       - `attn_norm` → `attn_conv_proj` (`[1664, 6656]` BF16) + 2-tap grouped (`group_size = 16`) dynamic causal conv (`attn_conv_base`) → fused `[attn_q ; attn_k ; attn_v]` (`[6144, 6656]` NVFP4) → `attn_q_norm`/`attn_k_norm` + normal RoPE at `pos + row` (`row ∈ 0..=15`) → **non-causal** noise attention (`gl_df2_attn_noncausal`: each of the `16` block rows `0..=15` attends to committed ring keys `[max(0, pos - 2048) .. pos)` **plus all `16` noise keys `0..=15`**) → `attn_output` + residual.
        - `ffn_norm` → `ffn_conv_proj` + 2-tap dynamic causal conv (`ffn_conv_base`) → fused `[ffn_gate ; ffn_up]` (`[39936, 6656]` NVFP4) → `SwiGLU` → `ffn_down` (`[6656, 19968]` NVFP4) + residual.
-     - Final `output_norm` on rows `1..16` (`15` proposal positions, or `7` when `n_draft = 7`):
-       - Projects through a **`49,152`-row GPU `.qsc` shortlist** (`45,056` static BPE/code/ASCII prior ranked by `||pred||^2 + ||succ||^2` + `4,096` dynamic prompt/output token ring updated via on-GPU `DtoD` row gathers from target `w_output.{codes, params}`, sharing target `output.scale`, with `LUNATIC_DFLASH2_VOCAB=0` fallback to full `202,048` `w_output`), applies target `logit_scale` (`0.19611613`) + `softcap` (`20.0`), extracts top-16 `(logit, vocab_id)` per step, projects `selector_hidden.weight` (`[256, 6656]` BF16), and runs the 1-CTA 256-thread rank-256 bilinear Markov path walk (`selector_predecessor` + `selector_successor`, VRAM-resident `207 MiB` on `RTX PRO 6000`) to emit `15` draft tokens!
+     - Final `output_norm` on proposal rows `1..=n_draft` (up to `15` proposal positions; row `0` is the already-known anchor and is not predicted by the drafter, while target verification evaluates the `M_verify = 1 + n_draft <= 16` token block `[anchor, prop_1, ..., prop_{n_draft}]` so target row `k` verifies `prop_{k+1}` for `k = 0..n_draft-1` and row `n_acc` supplies the bonus token):
+       - Projects rows `1..=n_draft` through a **`49,152`-row GPU `.qsc` shortlist** (`45,056` static BPE/code/ASCII prior ranked by `||pred||^2 + ||succ||^2` + `4,096` dynamic prompt/output token ring updated via on-GPU `DtoD` row gathers from target `w_output.{codes, params}`, sharing target `output.scale`, with `LUNATIC_DFLASH2_VOCAB=0` fallback to full `202,048` `w_output`), applies target `logit_scale` (`0.19611613`) + `softcap` (`20.0`), extracts top-16 `(logit, vocab_id)` per proposal step `0..n_draft`, projects `selector_hidden.weight` (`[256, 6656]` BF16), and runs the 1-CTA 256-thread rank-256 bilinear Markov path walk (`selector_predecessor` + `selector_successor`, VRAM-resident `207 MiB` on `RTX PRO 6000`) starting from `anchor` to emit `n_draft` (`<= 15`) draft tokens!
 - **Adaptive Width + `SuffixHashTable` / `BurstEdit` + `T >= 0` Verification:**
-  - Supports `--n-draft 1..15` (default `15` on CUDA, matching `muse-inference`'s `dflash_n_draft = 15`, with live A/B check vs `n_draft = 7` / adaptive `7 ↔ 15` on RTX PRO 6000 so the faster setting wins by default!).
-  - When OpenAI `"prediction"` or prompt/history `SuffixHashTable` matches `>= 4` tokens, feeds a 16-token lookup continuation directly into `verify_batch(16)`, skipping the drafter launch (`0 ms` draft overhead), and batch-commits accepted taps into DFlash-2 so neural drafting stays warm immediately afterward.
+  - Supports `--n-draft 1..15` (default `15` on CUDA, matching `muse-inference`'s `dflash_n_draft = 15` and `M_verify = 16`, with live A/B check vs `n_draft = 7` / `M_verify = 8` or adaptive `7 ↔ 15` on RTX PRO 6000 so the faster setting wins by default!).
+  - When OpenAI `"prediction"` or prompt/history `SuffixHashTable` matches `>= 4` tokens, packs `1` anchor + up to `15` continuation tokens (`M_verify <= 16` rows `0..=15`) directly into `verify_batch`, skipping the drafter launch (`0 ms` draft overhead), and batch-commits the `1 + n_acc <= 16` accepted target taps into DFlash-2 so neural drafting stays warm immediately afterward.
   - Supports both lossless greedy (`temperature = 0`) and exact Leviathan/Chen rejection sampling (`temperature > 0`).
 
 ### 5.5 Multi-Turn Prefix Cache & Glimmer 1.5 Protocol (`crates/cuda/src/glimmer.rs`, `crates/serve/src/{lib.rs, http.rs}`)
 - **Zero-Global-Copy SWA `PrefixSlot` Cache:** Like `FlintCuda`, global NoPE KV `[0..pos)` stays untouched in place while 4 VRAM `PrefixSlot`s snapshot only the `163.5 MiB` SWA-2048 FP16 ring (`+ DFlash-2`'s `20 MiB` SWA-2048 KV rings!). Restoring a `32K` or `128K` multi-turn agentic prefix copies `< 185 MiB` `DtoD` (`~0.11 ms` on GDDR7!).
 - **Glimmer 1.5 Reasoning & Direct-Answer Modes:**
   - `"reasoning_effort": "none"` (or `"off"` / `"0"`): uses existing fast zero-thinking `Engine::render_chat_glimmer` (`to=user<|message|>`), preserving `glimmer_direct_chat_delimiters` and `scripts/glimmer_quality.py`.
-  - `"reasoning_effort": "low" | "medium" | "high" | "xhigh"`: renders Glimmer 1.5's native recipient prompt (`Reasoning strength: 8 | 32 | 256 | 512.`, `# Valid recipients: "self", "commentary", "user".`, `<|start|>assistant`) and splits `to=self<|message|>...<|eom|>` into `reasoning_content` (Anthropic `thinking` / Responses `reasoning`) and `to=user<|message|>...` into `content`, stopping on `<|eot|>` / `<|end_of_text|>`. This enables true apples-to-apples paired runs in `scripts/compare_glimmer.py` against `muse-inference`.
+  - `"reasoning_effort": "low" | "medium" | "high" | "xhigh"`: renders Glimmer 1.5's native recipient prompt (`Reasoning strength: 8 | 32 | 256 | 512.`, `# Valid recipients: "self", "commentary", "user".`, `<|start|>assistant`) and parses multi-message turns separated by `<|eom|>` until `<|eot|>` / `<|end_of_text|>`:
+    - `to=self<|message|>...<|eom|>` routes to private reasoning (`reasoning_content` on `/v1/chat/completions`, `thinking` on `/v1/messages`, `reasoning` item on `/v1/responses`).
+    - Both `to=commentary<|message|>...<|eom|>` (user-visible intermediate update before continuing the turn) and `to=user<|message|>...<|eot|>` (final user-visible answer) route to user-visible `content` (separated by `\n\n` if a turn emits `commentary` followed by `user`, matching Glimmer 1.5's `chat_template.jinja` definition). Unknown `to=<other>` headers in text-only no-tool mode also fall back to visible `content` rather than dropping tokens. This enables true apples-to-apples paired runs in `scripts/compare_glimmer.py` against `muse-inference`.
 
 ---
 
-## 6. Live `RTX PRO 6000` Verification & Head-to-Head Benchmark Plan
+## 6. Dependency-Ordered Milestones, Live `RTX PRO 6000` Verification & Benchmark Plan
+
+0. **Incremental Implementation Milestones (each gated by unit/parity tests before the next starts):**
+   - **M1 — Shared `QscLinear` NVFP4 Upgrades:** `qsc_gemv_nvfp4_m1_4row`, `qsc_gemm_imma32_*_{m8,m16}`, and `launch_prequant_w4a4` passing `ptxas -v` (`STACK:0, LOCAL:0`) and CPU-reference GEMV/GEMM parity tests across `M ∈ {1, 8, 16, 128}`.
+   - **M2 — `GlimmerCuda` Trunk + Hybrid KV + `PrefixSlot`s:** 52-layer synthetic NVFP4 & Q4_K GGUF fixture passing `M = 1` decode, `M = 16` verify (`16/16` argmax match vs sequential `M = 1`), `FA2` prefill vs `GlimmerCpu` F32 oracle, and `pos > 2048` SWA ring-wrap `PrefixSlot` restore parity.
+   - **M3 — `GlimmerDFlash2Cuda` + `SuffixHashTable`/`BurstEdit`:** Non-causal block-16 `commit_ctx` + `propose_block16` + `.qsc` shortlist passing bit-exact greedy (`T = 0`) speculative-vs-`M = 1` token equivalence and `T > 0` rejection-sampling invariants.
+   - **M4 — `serve` / CLI / `perf_glimmer` / `catalog` / `probe` Integration:** `Backend::Cuda` (`CudaGraph::Glimmer`), `lunatic-local info`/`serve`, `perf_glimmer` CUDA mode, `catalog`/`probe` tests, and Glimmer `to=self` / `to=commentary` / `to=user` streaming & buffered HTTP tests.
+   - **M5 — Live `RTX PRO 6000` Sanitizer, Head-to-Head vs `muse-inference`, Tuning & Docs.**
 
 1. **Local Host Verification (before renting any GPU):**
    - Compile dual-arch `CUDA_ARCHS=sm_120a,sm_86` (`lunatic-local`, `perf_glimmer`, and all CUDA test binaries).
