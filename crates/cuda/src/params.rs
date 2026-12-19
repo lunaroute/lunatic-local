@@ -2263,5 +2263,77 @@ impl_kargs!(
     NcMtpFuseNormCatArgs,
     NcPlainAddRmsNormArgs,
     NcMoeDedupBuildArgs,
-    NcMoeMxfp4DedupArgs
+    NcMoeMxfp4DedupArgs,
+    GlimmerElemArgs,
+    GlimmerAttnArgs,
+    GlimmerHeadArgs
 );
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerElemArgs {
+    pub tokens: DPtr,       // const i32* [M]
+    pub embed_w: DPtr,      // const bf16_t* [vocab, dim]
+    pub h: DPtr,            // f32* [M, dim]
+    pub sub_in: DPtr,       // const f32* ([M, dim] or gate_in [M, 2*dim]/[M, dim] for swiglu)
+    pub post_norm_w: DPtr,  // const f32* ([dim] or up_in for split swiglu)
+    pub pre_norm_w: DPtr,   // const f32* [dim]
+    pub taps_bf16: DPtr,    // bf16_t* [M, n_taps, dim]
+    pub out_bf16: DPtr,     // bf16_t* [M, dim]
+    pub out_q8: DPtr,       // i8* [M, dim]
+    pub out_ds: DPtr,       // float2* [M, dim / 16]
+    pub m: i32,
+    pub dim: i32,
+    pub tap_or_flags: i32,  // tap_slot (-1 = none, 0..n_taps-1) or bit0 = fused_gu for swiglu
+    pub n_taps: i32,
+    pub post_eps: f32,
+    pub pre_eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerElemArgs>() == 104);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerAttnArgs {
+    pub q_out: DPtr,           // f32* [M, n_head * 128]
+    pub qkvg_or_q: DPtr,       // const f32* (fused [M, qkvg_dim] or split q [M, n_head * 128])
+    pub k_in: DPtr,            // const f32* [M, n_kv * 128] (split only)
+    pub v_in: DPtr,            // const f32* [M, n_kv * 128] (split only)
+    pub gate_in: DPtr,         // const f32* (gate base ptr; stride = gate_row_stride)
+    pub qk_norms: DPtr,        // const f32* [256] ([q_norm[128], k_norm[128]])
+    pub kv_cache: DPtr,        // u32*
+    pub part_o: DPtr,          // f32* [M * split_k * n_head * 128]
+    pub part_ml: DPtr,         // float2* [M * split_k * n_head]
+    pub out_bf16: DPtr,        // bf16_t* [M, n_head * 128]
+    pub out_q8: DPtr,          // i8* [M, n_head * 128]
+    pub out_ds: DPtr,          // float2* [M, n_head * 8]
+    pub frame: DPtr,           // const u32* (frame[0] = pos0)
+    pub m: i32,
+    pub layer_slot: i32,
+    pub kv_len: i32,
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub n_swa: i32,            // 0 = global NoPE, >0 = sliding window (2048)
+    pub split_k_and_flags: i32,// [15:0]=split_k, bit 16=kv_q8, bit 17=use_rope, bit 18=fused_qkvg
+    pub gate_row_stride: i32,  // floats between token rows in gate_in
+    pub eps: f32,
+    pub rope_base: f32,
+    pub kq_scale: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerAttnArgs>() == 152);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerHeadArgs {
+    pub logits: DPtr,       // f32* [M, vocab]
+    pub part_vals: DPtr,    // f32* [M, num_parts]
+    pub part_idxs: DPtr,    // u32* [M, num_parts]
+    pub out_ids: DPtr,      // u32* [M]
+    pub m: i32,
+    pub vocab: i32,
+    pub num_parts: i32,
+    pub apply_in_place: i32,
+    pub logit_scale: f32,
+    pub softcap: f32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerHeadArgs>() == 56);
