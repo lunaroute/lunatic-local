@@ -249,13 +249,21 @@ struct Df2W {
 }
 
 impl Df2W {
-    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str) -> Result<Self> {
+    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str, glimmer: bool) -> Result<Self> {
         let e = sc.tensor(name).with_context(|| format!("DFlash2 sidecar missing {name}"))?;
         let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
         keep.push(cb);
         let ci = keep.len() - 1;
         let pi = if e.params_len > 0 {
-            let pb = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+            let pb = if glimmer && e.canonical == Canonical::Q4K {
+                #[cfg(target_os = "linux")]
+                let params = crate::glimmer_gpu::upload_params(gpu, sc, e)?;
+                #[cfg(not(target_os = "linux"))]
+                let params = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+                params
+            } else {
+                kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?
+            };
             keep.push(pb);
             keep.len() - 1
         } else {
@@ -265,7 +273,9 @@ impl Df2W {
         Ok(Self {
             ci,
             pi,
-            fmt: mm_fmt_df2(e.canonical)?,
+            fmt: if glimmer && e.canonical == Canonical::Q4K && keep[pi].size * 2 == e.params_len {
+                Q4_MM_Q4K_UNIFORM
+            } else { mm_fmt_df2(e.canonical)? },
             k: e.dims[0] as u32,
             rows: e.dims[1] as u32,
         })
@@ -439,7 +449,8 @@ impl Qwen4DFlash2Gpu {
         };
 
         // Upload DFlash2 weights
-        let w_fc = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, "fc.weight")?;
+        let upload = |keep: &mut Vec<Buf>, name: &str| Df2W::upload(gpu, &dsc, keep, i_dummy, name, glimmer);
+        let w_fc = upload(&mut keep, "fc.weight")?;
         let enc_norm_name = if dg.tensors.iter().any(|t| t.name == "enc.output_norm.weight") {
             "enc.output_norm.weight"
         } else {
@@ -447,7 +458,7 @@ impl Qwen4DFlash2Gpu {
         };
         let i_enc_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, enc_norm_name)?)?;
         let i_out_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, "output_norm.weight")?)?;
-        let w_sel_h = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, "selector_hidden.weight")?;
+        let w_sel_h = upload(&mut keep, "selector_hidden.weight")?;
 
         struct LayerW {
             i_attn_norm: usize,
@@ -472,11 +483,11 @@ impl Qwen4DFlash2Gpu {
             let i_attn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("attn_norm.weight"))?)?;
             let i_ffn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("ffn_norm.weight"))?)?;
             let i_attn_conv_base = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("attn_conv_base"))?)?;
-            let w_attn_conv_proj = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_conv_proj.weight"))?;
-            let w_q = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_q.weight"))?;
-            let w_k = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_k.weight"))?;
-            let w_v = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_v.weight"))?;
-            let w_out = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_output.weight"))?;
+            let w_attn_conv_proj = upload(&mut keep, &p("attn_conv_proj.weight"))?;
+            let w_q = upload(&mut keep, &p("attn_q.weight"))?;
+            let w_k = upload(&mut keep, &p("attn_k.weight"))?;
+            let w_v = upload(&mut keep, &p("attn_v.weight"))?;
+            let w_out = upload(&mut keep, &p("attn_output.weight"))?;
             let qn = dequant_gguf_f32(&dg, &p("attn_q_norm.weight"))?;
             let kn = dequant_gguf_f32(&dg, &p("attn_k_norm.weight"))?;
             let mut qkn = qn;
@@ -484,10 +495,10 @@ impl Qwen4DFlash2Gpu {
             let i_qk_norms = upload_f32(&mut keep, gpu, &qkn)?;
             let i_k_norm = upload_f32(&mut keep, gpu, &kn)?;
             let i_ffn_conv_base = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("ffn_conv_base"))?)?;
-            let w_ffn_conv_proj = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_conv_proj.weight"))?;
-            let w_gate = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_gate.weight"))?;
-            let w_up = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_up.weight"))?;
-            let w_down = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_down.weight"))?;
+            let w_ffn_conv_proj = upload(&mut keep, &p("ffn_conv_proj.weight"))?;
+            let w_gate = upload(&mut keep, &p("ffn_gate.weight"))?;
+            let w_up = upload(&mut keep, &p("ffn_up.weight"))?;
+            let w_down = upload(&mut keep, &p("ffn_down.weight"))?;
             lws.push(LayerW {
                 i_attn_norm,
                 i_ffn_norm,
@@ -1272,12 +1283,17 @@ impl Qwen4DFlash2Gpu {
         ctx_pos: u32,
         out_block: &mut Vec<u32>,
     ) -> Result<f64> {
+        gpu.write_buf(self.anchor_buf(), bytemuck::cast_slice(anchor_emb_f32))?;
+        self.propose_staged(gpu, anchor_tok, ctx_pos, out_block)
+    }
+
+    pub(crate) fn anchor_buf(&self) -> &Buf { &self.keep[self.i_anchor_emb] }
+
+    pub(crate) fn propose_staged(&mut self, gpu: &Gpu, anchor_tok: u32, ctx_pos: u32, out_block: &mut Vec<u32>) -> Result<f64> {
         let bs = self.cfg.block_size;
         let steps = bs - 1;
         let rank = self.cfg.selector_rank;
         let top_k = self.cfg.selector_top_k;
-
-        gpu.write_buf(&self.keep[self.i_anchor_emb], bytemuck::cast_slice(anchor_emb_f32))?;
         let frame = [ctx_pos, anchor_tok, 0, 0];
         gpu.write_buf(&self.keep[self.i_propose_frame], bytemuck::cast_slice(&frame))?;
         let secs = gpu.submit_recorded(&self.cmd_propose)?;

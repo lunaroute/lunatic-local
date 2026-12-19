@@ -173,6 +173,19 @@ fn compact_q4k(bytes: &[u8]) -> Option<Vec<[f32; 2]>> {
     Some(pairs)
 }
 
+pub(crate) fn upload_params(gpu: &Gpu, sc: &Sidecar, e: &sidecar::Entry) -> Result<Buf> {
+    if e.name != "token_embd.weight"
+        && e.canonical == quant::Canonical::Q4K
+        && let Some(pairs) = compact_q4k(sc.params(e))
+    {
+        let b = gpu.alloc(pairs.len() as u64 * 8)?;
+        gpu.write_buf(&b, bytemuck::cast_slice(&pairs))?;
+        Ok(b)
+    } else {
+        kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))
+    }
+}
+
 const CHUNK: u32 = 256;
 const BM: u32 = 128;
 const BN: u32 = 256;
@@ -198,8 +211,10 @@ pub struct GlimmerGpu {
     cmd: RecordedCmd,
     steps: Vec<Step>,
     head: usize,
+    verify: [Option<RecordedCmd>; EXACT as usize],
+    anchor: Option<Step>,
+    greedy: Option<(Step, Buf)>,
     draft: Option<Qwen4DFlash2Gpu>,
-    x: Buf,
     _weights: Vec<Buf>,
     frame: Buf,
     logits: Buf,
@@ -265,21 +280,7 @@ impl GlimmerGpu {
                 sc.codes(e),
             )?);
             if e.params_len != 0 {
-                if t.name != "token_embd.weight"
-                    && e.canonical == quant::Canonical::Q4K
-                    && let Some(pairs) = compact_q4k(sc.params(e))
-                {
-                    let b = gpu.alloc(pairs.len() as u64 * 8)?;
-                    gpu.write_buf(&b, bytemuck::cast_slice(&pairs))?;
-                    keep.push(b);
-                } else {
-                    keep.push(kernels::upload_sidecar_stream(
-                        gpu,
-                        sc,
-                        e.params_off,
-                        sc.params(e),
-                    )?);
-                }
+                keep.push(upload_params(gpu, sc, e)?);
             }
             sc.advise_dontneed(e);
         }
@@ -401,6 +402,39 @@ impl GlimmerGpu {
             })
         };
         let emb = weights["token_embd.weight"];
+        let (anchor, greedy) = if let Some(df) = &draft {
+            use kernels::flint::{FL_OP_ARGMAX_ROWS, pipe_flint_op};
+            let anchor = simple(0, H, &keep[emb], &keep[emb + 1], df.anchor_buf())?;
+            let ids = gpu.alloc(u64::from(EXACT) * 4)?;
+            let pipe = pipe_flint_op(
+                gpu,
+                FL_OP_ARGMAX_ROWS,
+                false,
+                &logits,
+                &x,
+                &x,
+                &ids,
+                &x,
+                &x,
+                &x,
+                &x,
+            )?;
+            let push = kernels::qwen4::q4_op_push(FL_OP_ARGMAX_ROWS, VOCAB, 0, 0, 0, 0, 0., 0.);
+            (
+                Some(anchor),
+                Some((
+                    Step {
+                        pipe,
+                        push,
+                        x: 1,
+                        batch: Batch::Skip,
+                    },
+                    ids,
+                )),
+            )
+        } else {
+            (None, None)
+        };
         steps.push(simple(0, H, &keep[emb], &keep[emb + 1], &x)?);
         steps.push(simple(1, H, &x, &x, &h)?);
         for (i, &local) in cfg.local.iter().enumerate() {
@@ -492,13 +526,15 @@ impl GlimmerGpu {
             .collect();
         let cmd = gpu.record_items(&items)?;
         keep.extend(caches);
-        keep.extend([h, res, q, k, v, gate, up, tmp, q8, sa]);
+        keep.extend([h, x, res, q, k, v, gate, up, tmp, q8, sa]);
         Ok(Self {
             cmd,
             steps,
             head,
+            verify: std::array::from_fn(|_| None),
+            anchor,
+            greedy,
             draft,
-            x,
             _weights: keep,
             frame,
             logits,
@@ -592,12 +628,10 @@ impl GlimmerGpu {
             "invalid draft request"
         );
         gpu.write_buf(&self.frame, bytemuck::bytes_of(&[self.next, 1, anchor]))?;
-        let lookup = &self.steps[0];
+        let lookup = self.anchor.as_ref().context("missing draft lookup")?;
         gpu.run(&lookup.pipe, &lookup.push, lookup.x, 1)?;
-        let mut emb = vec![0f32; H as usize];
-        gpu.read_buf(&self.x, bytemuck::cast_slice_mut(&mut emb))?;
         let mut block = Vec::new();
-        d.propose_block(gpu, anchor, &emb, self.next, &mut block)?;
+        d.propose_staged(gpu, anchor, self.next, &mut block)?;
         block.truncate(
             limit
                 .min(EXACT as usize)
@@ -611,22 +645,30 @@ impl GlimmerGpu {
         let mut frame = vec![self.next, n];
         frame.extend_from_slice(&block);
         gpu.write_buf(&self.frame, bytemuck::cast_slice(&frame))?;
-        let items: Vec<_> = self
-            .steps
-            .iter()
-            .map(|s| match &s.batch {
-                Batch::Matrix { exact, .. } | Batch::Output(exact) => {
-                    Item::Dispatch2(exact, &s.push, s.x, 1, true)
-                }
-                _ => Item::Dispatch2(&s.pipe, &s.push, s.x, n, true),
-            })
-            .collect();
-        gpu.run_items(&items, 1)?;
-        let mut logits = vec![0f32; block.len() * VOCAB as usize];
-        gpu.read_buf(&self.logits, bytemuck::cast_slice_mut(&mut logits))?;
+        let (greedy, ids) = self.greedy.as_ref().context("missing greedy reduction")?;
+        let slot = &mut self.verify[block.len() - 1];
+        if slot.is_none() {
+            let mut items: Vec<_> = self
+                .steps
+                .iter()
+                .map(|s| match &s.batch {
+                    Batch::Matrix { exact, .. } | Batch::Output(exact) => {
+                        Item::Dispatch2(exact, &s.push, s.x, 1, true)
+                    }
+                    _ => Item::Dispatch2(&s.pipe, &s.push, s.x, n, true),
+                })
+                .collect();
+            items.push(Item::Dispatch2(&greedy.pipe, &greedy.push, 1, n, true));
+            *slot = Some(gpu.record_items(&items)?);
+        }
+        gpu.submit_recorded(slot.as_ref().unwrap())?;
+        let mut predictions = [0u32; EXACT as usize];
+        gpu.read_buf(
+            ids,
+            bytemuck::cast_slice_mut(&mut predictions[..block.len()]),
+        )?;
         let mut out = Vec::new();
-        for row in logits.chunks_exact(VOCAB as usize) {
-            let id = crate::sample::argmax(row);
+        for &id in &predictions[..block.len()] {
             out.push(id);
             if stops.contains(&id) || block.get(out.len()) != Some(&id) {
                 break;
@@ -661,6 +703,63 @@ impl GlimmerGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires GLIMMER, GLIMMER_DRAFT and Xe3"]
+    fn glimmer_rejection_continuation() -> Result<()> {
+        let g = Gguf::open(std::path::Path::new(&std::env::var("GLIMMER")?))?;
+        let sc = Sidecar::open(&g.path.with_extension("qsc"))?;
+        let gpu = Gpu::new()?;
+        let draft = std::env::var("GLIMMER_DRAFT")?;
+        let mut model =
+            GlimmerGpu::with_draft(&g, &sc, &gpu, 4096, Some(std::path::Path::new(&draft)))?;
+        let prompt = [
+            200000, 10064, 13940, 2963, 393, 262, 16097, 20694, 5638, 341, 4440, 9759, 341, 4183,
+            9144, 26,
+        ];
+        let mut logits = model.prefill_logits(&gpu, &prompt)?;
+        let mut expected = Vec::new();
+        for i in 0..32 {
+            let id = crate::sample::argmax(&logits);
+            expected.push(id);
+            logits = model.step_logits(&gpu, id, prompt.len() as u32 + i)?;
+        }
+        let first = model.prefill_logits(&gpu, &prompt)?;
+        let mut generated = vec![crate::sample::argmax(&first)];
+        let mut rejected = false;
+        while generated.len() < expected.len() {
+            let left = expected.len() - generated.len();
+            let block = model.draft_round(&gpu, &sc, *generated.last().unwrap(), left, &[])?;
+            rejected |= block.len() < left.min(EXACT as usize);
+            generated.extend(block);
+        }
+        assert!(rejected);
+        assert!(
+            model.verify.iter().any(Option::is_some),
+            "verification wasn't recorded"
+        );
+        assert_eq!(expected, generated);
+        let next = model.step_logits(&gpu, generated[31], (prompt.len() + 31) as u32)?;
+        assert_eq!(
+            logits.iter().zip(next).filter(|(x, y)| **x != *y).count(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GLIMMER_DRAFT sidecar"]
+    fn glimmer_draft_qat_layout() -> Result<()> {
+        let sc = Sidecar::open(
+            &std::path::Path::new(&std::env::var("GLIMMER_DRAFT")?).with_extension("qsc"),
+        )?;
+        for name in ["fc.weight", "blk.0.ffn_down.weight", "blk.4.attn_q.weight"] {
+            let e = sc.tensor(name).unwrap();
+            let pairs = compact_q4k(sc.params(e)).context("draft is not uniform")?;
+            assert_eq!(pairs.len() as u64 * 16, e.params_len);
+        }
+        Ok(())
+    }
+
     #[test]
     fn glimmer_uniform_q4k() {
         for min in 0..64u8 {
