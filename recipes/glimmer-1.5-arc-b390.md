@@ -17,7 +17,7 @@ p='Write Python code for a stable merge sort and include examples and unit tests
 
 - Default: Q4_K weights, Q8 activations and FP16 KV. Only the local layers rotate Q/K. Local KV holds the 2,048-token window plus up to 255 rows for safe chunk writes. Global layers store all positions.
 - `--xmx`: FP16 matrix inputs with FP32 accumulation for prefill only. Faster on long prompts, but can change near-tied decisions. Compare against the same prompt path when checking speculative parity.
-- `--dflash FILE`: the official 16-token DFlash-2 drafter, not MTP. Verify up to four inputs at a time with the target's Q8 arithmetic. Only consumed inputs advance draft state. Target and draft transformer projections run on GPU; the shared DFlash-2 selector reranks shortlisted candidates on the host.
+- `--dflash FILE`: the official 16-token DFlash-2 drafter, not MTP. Verify up to four or eight inputs with the target's Q8 arithmetic. Start wide for prompts of at least 2,048 tokens; otherwise widen after a full four-token run. At long contexts stay wide unless the first proposal is rejected. Only consumed inputs advance draft state. Target and draft transformer projections run on GPU; the shared DFlash-2 selector reranks shortlisted candidates on the host.
 - Each JSON line includes prompt IDs, generated IDs, text, time to first token, prefill rate and decode rate. Decode counts tokens after the first and includes proposal, verification and state commits. It excludes model loading, tokenization and printing.
 
 ## B390 measurements
@@ -26,11 +26,13 @@ Median generated tokens/s from three sequential runs per cell, 8K context, 64 gr
 
 | Raw prompt | llama.cpp plain | Native | llama.cpp DFlash-2 default | Native + DFlash-2 |
 |---|---:|---:|---:|---:|
-| Merge sort, 16 tokens | 6.37 | 6.70 | 13.11 | 12.35 |
-| Tides, 19 tokens | 6.49 | 6.68 | 9.65 | 10.87 |
-| README, 512 tokens | 5.77 | 6.21 | 13.64 | 12.56 |
+| Merge sort, 16 tokens | 6.37 | 6.70 | 13.13 | 13.58 |
+| Tides, 19 tokens | 6.49 | 6.70 | 9.65 | 9.96 |
+| README, 512 tokens | 5.77 | 6.20 | 13.68 | 15.46 |
 
-For the second input use `Write a detailed 300 word explanation of tides and the lunar cycle for a science class.` For the third, prepend `Summarize the following documentation in six bullet points for an engineer.` and a newline to README.md at `0239635`, tokenize with BOS and keep the first 512 IDs. All 18 native outputs matched the corresponding plain llama.cpp token sequence. The llama.cpp speculative runs did not always produce the same tokens. The 512-token prompt processed at 263 vs 311 tokens/s plain and 157 vs 336 with drafting (native vs llama.cpp). No overall speculative or prefill win.
+For the second input use `Write a detailed 300 word explanation of tides and the lunar cycle for a science class.` For the third, prepend `Summarize the following documentation in six bullet points for an engineer.` and a newline to README.md at `0239635`, tokenize with BOS and keep the first 512 IDs. All 18 native outputs matched the corresponding plain llama.cpp token sequence. The llama.cpp speculative runs did not always produce the same tokens. The reference columns use the faster median per workload across the recorded llama.cpp runs. The 512-token prompt processed at 314 vs 311 tokens/s plain and 305 vs 336 with drafting (native vs llama.cpp). The previous native build (`6c06efb`) measured 263 and 157 respectively.
+
+The speculative lead depends on warm-up. First-run native DFlash-2 decode was 11.98, 9.61 and 14.60 tokens/s respectively. Relative to the previous build's medians (12.35, 10.87, 12.56), code and README improved but prose regressed in this run. A separate 2,333-token retrieval smoke test returned `582139` in all three runs, 20.86 tokens/s median vs one llama.cpp run at 19.49. That is not a matched three-run comparison. The pipelined attention test compares every output bit after local ring wrap; the live rejection test compares all 202,048 continuation logits on a short prompt.
 
 ## Recheck
 
