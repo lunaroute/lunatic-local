@@ -202,9 +202,11 @@ fn q8_width(n: u32) -> u32 {
 }
 enum Batch {
     Rows,
-    Skip,
-    Pack(Pipe),
-    Output(Pipe),
+    Prefill(Pipe, u32),
+    Output {
+        exact: Pipe,
+        prompt: Pipe,
+    },
     Matrix {
         xmx: Pipe,
         exact: Pipe,
@@ -221,9 +223,10 @@ struct Step {
 
 pub struct GlimmerGpu {
     cmd: RecordedCmd,
+    verify: [Option<RecordedCmd>; Q8_PREFILL as usize],
+    wide: bool,
     steps: Vec<Step>,
     head: usize,
-    verify: [Option<RecordedCmd>; EXACT as usize],
     anchor: Option<Step>,
     greedy: Option<(Step, Buf)>,
     draft: Option<Qwen4DFlash2Gpu>,
@@ -297,7 +300,7 @@ impl GlimmerGpu {
             sc.advise_dontneed(e);
         }
         let frame = gpu.alloc(u64::from(CHUNK + 2) * 4)?;
-        let logits = gpu.alloc(u64::from(VOCAB * EXACT) * 4)?;
+        let logits = gpu.alloc(u64::from(VOCAB * Q8_PREFILL) * 4)?;
         let alloc = |n: u32| gpu.alloc(u64::from(n) * 4 * u64::from(CHUNK));
         let h = alloc(H)?;
         let x = alloc(H)?;
@@ -327,7 +330,7 @@ impl GlimmerGpu {
                 pipe,
                 push: bytemuck::bytes_of(&pc).to_vec(),
                 x: groups,
-                batch: if op == 4 { Batch::Skip } else { Batch::Rows },
+                batch: Batch::Rows,
             })
         };
         let simple = |id: u32, n: u32, a: &Buf, b: &Buf, c: &Buf| {
@@ -344,7 +347,7 @@ impl GlimmerGpu {
         };
         let quant = |src: &Buf, n: u32| -> Result<Step> {
             let mut s = simple(4, n, src, &q8, &sa)?;
-            s.batch = Batch::Pack(simple(10, n, src, &q8, &sa)?.pipe);
+            s.batch = Batch::Prefill(simple(10, n, src, &q8, &sa)?.pipe, s.x.div_ceil(2));
             Ok(s)
         };
         let mv = |name: &str, out: &Buf| -> Result<Step> {
@@ -384,7 +387,10 @@ impl GlimmerGpu {
             let pipe = gemv(1)?;
             let exact = gemv(EXACT)?;
             let batch = if n == VOCAB {
-                Batch::Output(exact)
+                Batch::Output {
+                    exact,
+                    prompt: gemv(Q8_PREFILL)?,
+                }
             } else {
                 use kernels::qwen4::{Q4_MM_Q4K, Q4_MM_Q4K_UNIFORM, pipe_q4_mm};
                 let mm = pipe_q4_mm(
@@ -423,7 +429,7 @@ impl GlimmerGpu {
         let (anchor, greedy) = if let Some(df) = &draft {
             use kernels::flint::{FL_OP_ARGMAX_ROWS, pipe_flint_op};
             let anchor = simple(0, H, &keep[emb], &keep[emb + 1], df.anchor_buf())?;
-            let ids = gpu.alloc(u64::from(EXACT) * 4)?;
+            let ids = gpu.alloc(u64::from(Q8_PREFILL) * 4)?;
             let pipe = pipe_flint_op(
                 gpu,
                 FL_OP_ARGMAX_ROWS,
@@ -445,7 +451,7 @@ impl GlimmerGpu {
                         pipe,
                         push,
                         x: 1,
-                        batch: Batch::Skip,
+                        batch: Batch::Rows,
                     },
                     ids,
                 )),
@@ -514,7 +520,11 @@ impl GlimmerGpu {
                 pc,
                 [&q, &k, &v, norm("attn_q_norm"), &cache, norm("attn_k_norm")],
             )?);
-            steps.push(op(6, 8, pc, [&q, &gate, &tmp, &x, &cache, &x])?);
+            // Pipeline four KV loads per head for short batches. Large XMX batches already fill the GPU.
+            let inputs = [&q, &gate, &tmp, &x, &cache, &x];
+            let mut attention = op(11, 8, pc, inputs)?;
+            attention.batch = Batch::Prefill(op(6, 8, pc, inputs)?.pipe, 8);
+            steps.push(attention);
             steps.push(quant(&tmp, Q)?);
             steps.push(mv(&name("attn_output"), &res)?);
             steps.push(simple(3, H, &res, norm("post_attention_norm"), &h)?);
@@ -550,6 +560,7 @@ impl GlimmerGpu {
             steps,
             head,
             verify: std::array::from_fn(|_| None),
+            wide: false,
             anchor,
             greedy,
             draft,
@@ -583,6 +594,7 @@ impl GlimmerGpu {
             "invalid Glimmer prompt"
         );
         self.next = 0;
+        self.wide = ids.len() >= WINDOW as usize;
         if let Some(d) = &self.draft {
             d.reset_state(gpu)?;
         }
@@ -596,12 +608,11 @@ impl GlimmerGpu {
             let (body, head) = self.steps.split_at_mut(self.head);
             for s in body {
                 match &mut s.batch {
-                    Batch::Output(_) => unreachable!(),
-                    Batch::Skip if xmx => {}
-                    Batch::Pack(pipe) if xmx => {
-                        items.push(Item::Dispatch2(pipe, &s.push, s.x.div_ceil(2), n, true))
+                    Batch::Output { .. } => unreachable!(),
+                    Batch::Prefill(pipe, groups) if xmx => {
+                        items.push(Item::Dispatch2(pipe, &s.push, *groups, n, true))
                     }
-                    Batch::Rows | Batch::Skip | Batch::Pack(_) => {
+                    Batch::Rows | Batch::Prefill(..) => {
                         items.push(Item::Dispatch2(&s.pipe, &s.push, s.x, n, true))
                     }
                     Batch::Matrix { exact, prompt, .. } if !xmx => {
@@ -665,7 +676,7 @@ impl GlimmerGpu {
         d.propose_staged(gpu, anchor, self.next, &mut block)?;
         block.truncate(
             limit
-                .min(EXACT as usize)
+                .min(if self.wide { Q8_PREFILL } else { EXACT } as usize)
                 .min((self.ctx - self.next) as usize),
         );
         ensure!(
@@ -683,8 +694,14 @@ impl GlimmerGpu {
                 .steps
                 .iter()
                 .map(|s| match &s.batch {
-                    Batch::Matrix { exact, .. } | Batch::Output(exact) => {
-                        Item::Dispatch2(exact, &s.push, s.x, 1, true)
+                    Batch::Matrix { exact, prompt, .. } | Batch::Output { exact, prompt } => {
+                        Item::Dispatch2(
+                            if n > EXACT { prompt } else { exact },
+                            &s.push,
+                            s.x,
+                            1,
+                            true,
+                        )
                     }
                     _ => Item::Dispatch2(&s.pipe, &s.push, s.x, n, true),
                 })
@@ -693,7 +710,7 @@ impl GlimmerGpu {
             *slot = Some(gpu.record_items(&items)?);
         }
         gpu.submit_recorded(slot.as_ref().unwrap())?;
-        let mut predictions = [0u32; EXACT as usize];
+        let mut predictions = [0u32; Q8_PREFILL as usize];
         gpu.read_buf(
             ids,
             bytemuck::cast_slice_mut(&mut predictions[..block.len()]),
@@ -707,6 +724,8 @@ impl GlimmerGpu {
         }
         d.commit_staged_taps(gpu, out.len(), self.next)?;
         d.observe_tokens(gpu, sc, &block[..out.len()])?;
+        // Long contexts amortize attention over more rows; narrow on immediate rejection.
+        self.wide = out.len() >= EXACT as usize || (self.next >= WINDOW && out.len() > 1);
         self.next += out.len() as u32;
         Ok(out)
     }
@@ -756,6 +775,8 @@ mod tests {
         }
         let first = model.prefill_logits(&gpu, &prompt)?;
         let mut generated = vec![crate::sample::argmax(&first)];
+        // Force a wide proposal on the first round, then exercise adaptive tails.
+        model.wide = true;
         let mut rejected = false;
         while generated.len() < expected.len() {
             let left = expected.len() - generated.len();
@@ -764,10 +785,9 @@ mod tests {
             generated.extend(block);
         }
         assert!(rejected);
-        assert!(
-            model.verify.iter().any(Option::is_some),
-            "verification wasn't recorded"
-        );
+        assert!(model.verify[Q8_PREFILL as usize - 1].is_some());
+        assert!(model.verify[..EXACT as usize].iter().any(Option::is_some));
+
         assert_eq!(expected, generated);
         let next = model.step_logits(&gpu, generated[31], (prompt.len() + 31) as u32)?;
         assert_eq!(

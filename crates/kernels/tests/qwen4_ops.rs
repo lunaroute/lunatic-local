@@ -51,6 +51,35 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn glimmer_pipelined_attention_matches_serial() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if gpu.props.vendor_id != 0x8086 || gpu.required_subgroup_size != Some(32) { return; }
+    let data = |i: usize| ((i * 37 % 103) as f32 - 51.) / 31.;
+    let q = upload_f32(&gpu, &(0..8 * 4096).map(data).collect::<Vec<_>>());
+    let out = gpu.alloc(8 * 4096 * 4).unwrap();
+    let kv = gpu.alloc(4096 * 256 * 4).unwrap();
+    let values: Vec<_> = (0..4096 * 512).map(|i| half::f16::from_f32(data(i)).to_bits()).collect();
+    gpu.write_buf(&kv, bytemuck::cast_slice(&values)).unwrap();
+    let frame = gpu.alloc(8).unwrap();
+    let op = |id| gpu.new_pipe(kernels::GLIMMER_SPV, &[&q, &q, &out, &q, &kv, &q, &frame], 12, 128, &[(0, id)]).unwrap();
+    let (serial, pipelined) = (op(6), op(11));
+    for (pos, n, ring, local) in [(0u32, 1u32, 4096u32, 0u32), (128, 1, 4096, 0), (509, 4, 4096, 0), (2349, 8, 2303, 1)] {
+        gpu.write_buf(&frame, bytemuck::bytes_of(&[pos, n])).unwrap();
+        let pc = [4096, ring, local];
+        let run = |pipe: &vk::Pipe| {
+            zero_buf(&gpu, &out);
+            gpu.run_items(&[vk::Item::Dispatch2(pipe, bytemuck::bytes_of(&pc), 8, n, true)], 1).unwrap();
+            read_u32(&gpu, &out, 4096 * n as usize)
+        };
+        let expected = run(&serial);
+        assert!(expected.iter().any(|&v| v != 0));
+        let got = run(&pipelined);
+        assert_eq!(got.iter().zip(expected).filter(|(a, b)| **a != *b).count(), 0, "position {pos}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn glimmer_xmx_input_rounding() {
     let Ok(gpu) = Gpu::new() else { return };
     if gpu.props.vendor_id != 0x8086 || gpu.required_subgroup_size != Some(32) { return; }

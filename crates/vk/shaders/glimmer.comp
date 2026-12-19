@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x=128) in;
@@ -75,18 +76,26 @@ void main() {
                 kv[idx+128]=packHalf2x16(vec2(c[off+t],c[off+t+1]));
             }
         }
-    } else if(OP==6) { // online softmax, one SIMD32 per query head
+    } else if(OP==6 || OP==11) { // online softmax, one SIMD32 per query head
         uint head=i/32, off=row*4096+head*128+lane*4;
         vec4 q=vec4(a[off],a[off+1],a[off+2],a[off+3]);
         vec4 acc=vec4(0); float den=0, peak=-3.4e38;
         uint first=pc.local_layer!=0 && pos>=2048 ? pos+1-2048 : 0;
-        for(uint j=first;j<=pos;j++) {
-            uint idx=(j%pc.ring)*256+(head/16)*64+lane*2;
-            vec4 k=vec4(unpackHalf2x16(kv[idx]),unpackHalf2x16(kv[idx+1]));
-            vec4 v=vec4(unpackHalf2x16(kv[idx+128]),unpackHalf2x16(kv[idx+129]));
-            float score=subgroupAdd(dot(q,k))*0.0883883476483;
-            float next=max(peak,score), old=exp(peak-next), weight=exp(score-next);
-            acc=acc*old+v*weight; den=den*old+weight; peak=next;
+        const uint P = OP==11 ? 4u : 1u;
+        for(uint j=first;j<=pos;j+=P) {
+            vec4 values[P]; float scores[P];
+            [[unroll]] for(uint r=0;r<P;r++) {
+                uint idx=((j+r)%pc.ring)*256+(head/16)*64+lane*2;
+                vec4 k=vec4(unpackHalf2x16(kv[idx]),unpackHalf2x16(kv[idx+1]));
+                values[r]=vec4(unpackHalf2x16(kv[idx+128]),unpackHalf2x16(kv[idx+129]));
+                scores[r]=subgroupAdd(dot(q,k))*0.0883883476483;
+            }
+            [[unroll]] for(uint r=0;r<P;r++) {
+                if(j+r<=pos) {
+                    float next=max(peak,scores[r]), old=exp(peak-next), weight=exp(scores[r]-next);
+                    acc=acc*old+values[r]*weight; den=den*old+weight; peak=next;
+                }
+            }
         }
         for(uint j=0;j<4;j++) c[off+j]=acc[j]/den/(1.+exp(-b[off+j]));
     } else if(OP==7) {
