@@ -224,6 +224,7 @@ struct Step {
 pub struct GlimmerGpu {
     cmd: RecordedCmd,
     verify: [Option<RecordedCmd>; Q8_PREFILL as usize],
+    fused: std::collections::HashMap<usize, Pipe>,
     wide: bool,
     steps: Vec<Step>,
     head: usize,
@@ -315,6 +316,7 @@ impl GlimmerGpu {
         let q8 = gpu.alloc(u64::from(FF * CHUNK * 2))?;
         let sa = gpu.alloc(u64::from(FF * Q8_PREFILL / 8))?;
         let mut steps = vec![];
+        let mut fused = std::collections::HashMap::new();
         let mut caches = vec![];
         let weight = |name: &str| &keep[weights[name]];
         let op = |op: u32, groups: u32, pc: [u32; 3], bufs: [&Buf; 6]| -> Result<Step> {
@@ -530,6 +532,29 @@ impl GlimmerGpu {
             steps.push(simple(3, H, &res, norm("post_attention_norm"), &h)?);
             steps.push(simple(2, H, &h, norm("ffn_norm"), &x)?);
             steps.push(quant(&x, H)?);
+            if draft.is_some() {
+                let g = weights[name("ffn_gate").as_str()];
+                let u = weights[name("ffn_up").as_str()];
+                let bytes = u64::from(FF) * u64::from(H / 256) * 8;
+                if keep[g + 1].size == bytes && keep[u + 1].size == bytes {
+                    let pipe = gpu.new_pipe(
+                        kernels::GLIMMER_VERIFY_SPV,
+                        &[
+                            &keep[g],
+                            &keep[g + 1],
+                            &keep[u],
+                            &keep[u + 1],
+                            &q8,
+                            &sa,
+                            &tmp,
+                        ],
+                        8,
+                        64,
+                        &[(0, Q8_PREFILL)],
+                    )?;
+                    fused.insert(steps.len(), pipe);
+                }
+            }
             steps.push(mv(&name("ffn_gate"), &gate)?);
             steps.push(mv(&name("ffn_up"), &up)?);
             steps.push(simple(7, FF, &gate, &up, &tmp)?);
@@ -560,6 +585,7 @@ impl GlimmerGpu {
             steps,
             head,
             verify: std::array::from_fn(|_| None),
+            fused,
             wide: false,
             anchor,
             greedy,
@@ -690,10 +716,18 @@ impl GlimmerGpu {
         let (greedy, ids) = self.greedy.as_ref().context("missing greedy reduction")?;
         let slot = &mut self.verify[block.len() - 1];
         if slot.is_none() {
-            let mut items: Vec<_> = self
-                .steps
-                .iter()
-                .map(|s| match &s.batch {
+            let mut items = Vec::with_capacity(self.steps.len() + 1);
+            let mut steps = self.steps.iter().enumerate();
+            while let Some((i, s)) = steps.next() {
+                if n > EXACT
+                    && let Some(pipe) = self.fused.get(&i)
+                {
+                    // The fused gate also consumes the up projection and SwiGLU.
+                    items.push(Item::Dispatch2(pipe, &s.push, FF / 2, 1, true));
+                    steps.nth(1);
+                    continue;
+                }
+                items.push(match &s.batch {
                     Batch::Matrix { exact, prompt, .. } | Batch::Output { exact, prompt } => {
                         Item::Dispatch2(
                             if n > EXACT { prompt } else { exact },
@@ -704,8 +738,8 @@ impl GlimmerGpu {
                         )
                     }
                     _ => Item::Dispatch2(&s.pipe, &s.push, s.x, n, true),
-                })
-                .collect();
+                });
+            }
             items.push(Item::Dispatch2(&greedy.pipe, &greedy.push, 1, n, true));
             *slot = Some(gpu.record_items(&items)?);
         }
@@ -768,13 +802,18 @@ mod tests {
         ];
         let mut logits = model.prefill_logits(&gpu, &prompt)?;
         let mut expected = Vec::new();
+        let mut scalar_rows = Vec::new();
         for i in 0..32 {
             let id = crate::sample::argmax(&logits);
             expected.push(id);
             logits = model.step_logits(&gpu, id, prompt.len() as u32 + i)?;
+            if i < Q8_PREFILL {
+                scalar_rows.extend(logits.iter().map(|v| v.to_bits()));
+            }
         }
         let first = model.prefill_logits(&gpu, &prompt)?;
         let mut generated = vec![crate::sample::argmax(&first)];
+        assert_eq!(model.fused.len(), 52);
         // Force a wide proposal on the first round, then exercise adaptive tails.
         model.wide = true;
         let mut rejected = false;
@@ -793,6 +832,19 @@ mod tests {
         assert_eq!(
             logits.iter().zip(next).filter(|(x, y)| **x != *y).count(),
             0
+        );
+
+        // Replay the wide verifier on known inputs, checking even rows normally lost to rejection.
+        model.prefill_logits(&gpu, &prompt)?;
+        let mut frame = vec![prompt.len() as u32, Q8_PREFILL];
+        frame.extend_from_slice(&expected[..Q8_PREFILL as usize]);
+        gpu.write_buf(&model.frame, bytemuck::cast_slice(&frame))?;
+        gpu.submit_recorded(model.verify[Q8_PREFILL as usize - 1].as_ref().unwrap())?;
+        let mut wide = vec![0u32; scalar_rows.len()];
+        gpu.read_buf(&model.logits, bytemuck::cast_slice_mut(&mut wide))?;
+        assert_eq!(
+            wide.iter().zip(&scalar_rows).position(|(a, b)| a != b),
+            None
         );
         Ok(())
     }

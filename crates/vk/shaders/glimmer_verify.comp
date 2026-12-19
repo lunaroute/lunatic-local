@@ -1,0 +1,52 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Xe SIMD32: share one Q8 activation and offset sum across the two FFN projections.
+layout(local_size_x=64) in;
+layout(constant_id=0) const uint M=4;
+layout(binding=0) readonly buffer Gate { uvec4 gate[]; };
+layout(binding=1) readonly buffer GateScale { vec2 gs[]; };
+layout(binding=2) readonly buffer Up { uvec4 up[]; };
+layout(binding=3) readonly buffer UpScale { vec2 us[]; };
+layout(binding=4) readonly buffer Act { ivec4 x[]; };
+layout(binding=5) readonly buffer Scale { float scale[]; };
+layout(binding=6) writeonly buffer Out { float y[]; };
+layout(push_constant) uniform PC { uint rows; uint blocks; } pc;
+
+int dp(ivec4 w, ivec4 a) {
+    return dotPacked4x8EXT(w.x,a.x)+dotPacked4x8EXT(w.y,a.y)
+         + dotPacked4x8EXT(w.z,a.z)+dotPacked4x8EXT(w.w,a.w);
+}
+ivec4 unpack4(uvec4 w, uint shift) { return ivec4((w >> shift) & 0x0f0f0f0fu); }
+void main() {
+    uint row=gl_GlobalInvocationID.x/32, lane=gl_LocalInvocationIndex%32;
+    if(row>=pc.rows) return;
+    vec2 acc[M];
+    for(uint m=0;m<M;m++) acc[m]=vec2(0);
+    for(uint b=lane/8;b<pc.blocks;b+=4) {
+        uint block=row*pc.blocks+b;
+        uint w=block*8+(lane&6u), shift=(lane&1u)*4;
+        ivec4 g0=unpack4(gate[w],shift), g1=unpack4(gate[w+1],shift);
+        ivec4 u0=unpack4(up[w],shift), u1=unpack4(up[w+1],shift);
+        vec2 g=gs[block], u=us[block];
+        for(uint m=0;m<M;m++) {
+            uint j=(m*pc.blocks+b)*8+lane%8;
+            ivec4 a=x[j*2], c=x[j*2+1];
+            ivec4 ones=ivec4(0x01010101);
+            float sum=float(dp(ones,a)+dp(ones,c));
+            vec2 dots=vec2(dp(g0,a)+dp(g1,c),dp(u0,a)+dp(u1,c));
+            acc[m]+=scale[j]*(vec2(g.x,u.x)*dots-vec2(g.y,u.y)*sum);
+        }
+    }
+    for(uint m=0;m<M;m++) {
+        vec2 v=acc[m];
+        v+=subgroupShuffleXor(v,16u);
+        v+=subgroupShuffleXor(v,8u);
+        v+=subgroupShuffleXor(v,4u);
+        v+=subgroupShuffleXor(v,2u);
+        v+=subgroupShuffleXor(v,1u);
+        if(lane==0) y[m*pc.rows+row]=v.x/(1.+exp(-v.x))*v.y;
+    }
+}

@@ -43,6 +43,8 @@ pub const L4T_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_l4t.sp
 pub const IQ3_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_iq3.spv"));
 #[cfg(target_os = "linux")]
 pub const GLIMMER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glimmer.spv"));
+#[cfg(target_os = "linux")]
+pub const GLIMMER_VERIFY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glimmer_verify.spv"));
 pub const KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_kq.spv"));
 
 /// (FORMAT id, codes bytes per block, params bytes per block, weights per block)

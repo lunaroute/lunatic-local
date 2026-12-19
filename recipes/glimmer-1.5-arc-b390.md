@@ -34,6 +34,19 @@ For the second input use `Write a detailed 300 word explanation of tides and the
 
 The speculative lead depends on warm-up. First-run native DFlash-2 decode was 11.98, 9.61 and 14.60 tokens/s respectively. Relative to the previous build's medians (12.35, 10.87, 12.56), code and README improved but prose regressed in this run. A separate 2,333-token retrieval smoke test returned `582139` in all three runs, 20.86 tokens/s median vs one llama.cpp run at 19.49. That is not a matched three-run comparison. The pipelined attention test compares every output bit after local ring wrap; the live rejection test compares all 202,048 continuation logits on a short prompt.
 
+### Wide verification on Xe3
+
+For five to eight inputs, the verifier uses an eight-row SIMD32 kernel that shares Q8 activation reads between the gate and up projections and computes SwiGLU before writing the result. Both matrices must have uniform Q4_K parameters. Four-row verification, scalar decode and prefill keep their separate projections. The live rejection test also compares all 1,616,384 wide-row logits bit for bit with independent scalar steps.
+
+In a separate experiment, after one warm-up per prompt, alternating separate and fused verification in the same process gave these medians (four runs per path). The comparison rebuilds recorded verification commands on each switch. These small deltas are not a new llama.cpp comparison or a cold-start guarantee.
+
+| Decode tokens/s | Separate | Fused | Change |
+|---|---:|---:|---:|
+| Code | 13.63 | 13.75 | +0.9% |
+| Prose | 11.89 | 11.95 | +0.5% |
+| README | 15.22 | 15.38 | +1.1% |
+| Retrieval | 20.75 | 21.15 | +1.9% |
+
 ## Recheck
 
 ```bash
