@@ -153,22 +153,28 @@ void load_w_tile(uint r_base, uint k0, uint total_rows) {
             sh_a[dst + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 16, 8)), float(bitfieldExtract(int(w0), 24, 8))) * d);
             sh_a[dst + 2u] = f16vec2(vec2(float(bitfieldExtract(int(w1),  0, 8)), float(bitfieldExtract(int(w1),  8, 8))) * d);
             sh_a[dst + 3u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 16, 8)), float(bitfieldExtract(int(w1), 24, 8))) * d);
-        } else if (FMT == 1u) {
+        } else if (FMT == 1u || FMT == 24u) {
             uint n_blk256 = pc.K >> 8u;
             uint b256 = blk32 >> 3u;
             uint ib = blk32 & 7u;
             float ds = 0.0, dm = 0.0;
-            if (sub == 0u) {
-                uint pb = (row * n_blk256 + b256) * 16u;
-                float d = h16_p(pb);
-                float dmin = h16_p(pb + 2u);
-                uint sc, mn;
-                scale_min_k4(ib, pb + 4u, sc, mn);
-                ds = d * float(sc);
-                dm = dmin * float(mn);
+            if (FMT == 24u) { // uniform Q4_K in Glimmer
+                uint pair = (row * n_blk256 + b256) * 2u;
+                ds = uintBitsToFloat(p.params[pair]);
+                dm = uintBitsToFloat(p.params[pair + 1u]);
+            } else {
+                if (sub == 0u) {
+                    uint pb = (row * n_blk256 + b256) * 16u;
+                    float d = h16_p(pb);
+                    float dmin = h16_p(pb + 2u);
+                    uint sc, mn;
+                    scale_min_k4(ib, pb + 4u, sc, mn);
+                    ds = d * float(sc);
+                    dm = dmin * float(mn);
+                }
+                ds = subgroupShuffle(ds, leader);
+                dm = subgroupShuffle(dm, leader);
             }
-            ds = subgroupShuffle(ds, leader);
-            dm = subgroupShuffle(dm, leader);
             uint cb = (row * n_blk256 + b256) * 128u;
             uint qoff = ((cb + (ib >> 1u) * 32u) >> 2u) + sub * 2u;
             uint sh = (ib & 1u) * 4u;

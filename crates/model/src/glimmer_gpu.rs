@@ -115,6 +115,20 @@ impl GlimmerConfig {
         }
         Ok(Self { local, max_ctx })
     }
+    pub fn required_bytes(
+        &self,
+        ctx: u32,
+        weights: u64,
+        draft: Option<&std::path::Path>,
+    ) -> Result<u64> {
+        // Upper bound includes uncompressed target weights, batched scratch, and draft shortlist/KV.
+        let extra = if let Some(d) = draft {
+            d.metadata()?.len() + (1536 << 20)
+        } else {
+            0
+        };
+        Ok(self.kv_bytes(ctx)? + weights + (128 << 20) + extra)
+    }
     pub fn kv_bytes(&self, ctx: u32) -> Result<u64> {
         ensure!(
             ctx > 0 && ctx <= self.max_ctx,
@@ -139,8 +153,29 @@ use crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu;
 use sidecar::Sidecar;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
+// Meta's INT4 QAT export usually repeats one scale/min pair across all eight Q4_K groups.
+fn compact_q4k(bytes: &[u8]) -> Option<Vec<[f32; 2]>> {
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    if !tail.is_empty() {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(blocks.len());
+    for p in blocks {
+        let m = p[8] & 63;
+        if p[4..8] != [1; 4] || p[8..12] != [m | ((m >> 4) << 6); 4] || p[12..] != [(m << 4) | 1; 4]
+        {
+            return None;
+        }
+        let d = half::f16::from_le_bytes([p[0], p[1]]).to_f32();
+        let min = half::f16::from_le_bytes([p[2], p[3]]).to_f32() * f32::from(m);
+        pairs.push([d, min]);
+    }
+    Some(pairs)
+}
+
 const CHUNK: u32 = 256;
-const TILE: u32 = 128;
+const BM: u32 = 128;
+const BN: u32 = 256;
 const EXACT: u32 = 4;
 enum Batch {
     Rows,
@@ -193,7 +228,7 @@ impl GlimmerGpu {
             "Glimmer requires Intel XMX and SIMD32"
         );
         ensure!(!sc.needs_rebuild(g), "stale Glimmer sidecar");
-        let need = cfg.kv_bytes(ctx)? + sc.raw_bytes().len() as u64 + (128 << 20);
+        let need = cfg.required_bytes(ctx, sc.raw_bytes().len() as u64, path)?;
         ensure!(
             need <= gpu.device_local_heap_bytes(),
             "Glimmer requires {need} bytes on GPU"
@@ -212,7 +247,13 @@ impl GlimmerGpu {
                     && e.canonical
                         == quant::Canonical::from_ggml(t.ty.context("invalid GGUF type")?)
                             .context("unsupported GGUF type")?
-                    && e.codes_len + e.params_len == t.nbytes,
+                    && e.codes_len + e.params_len == t.nbytes
+                    && e.params_len
+                        == if e.canonical == quant::Canonical::Q4K {
+                            t.nbytes / 144 * 16
+                        } else {
+                            0
+                        },
                 "invalid sidecar weight {}",
                 t.name
             );
@@ -224,12 +265,21 @@ impl GlimmerGpu {
                 sc.codes(e),
             )?);
             if e.params_len != 0 {
-                keep.push(kernels::upload_sidecar_stream(
-                    gpu,
-                    sc,
-                    e.params_off,
-                    sc.params(e),
-                )?);
+                if t.name != "token_embd.weight"
+                    && e.canonical == quant::Canonical::Q4K
+                    && let Some(pairs) = compact_q4k(sc.params(e))
+                {
+                    let b = gpu.alloc(pairs.len() as u64 * 8)?;
+                    gpu.write_buf(&b, bytemuck::cast_slice(&pairs))?;
+                    keep.push(b);
+                } else {
+                    keep.push(kernels::upload_sidecar_stream(
+                        gpu,
+                        sc,
+                        e.params_off,
+                        sc.params(e),
+                    )?);
+                }
             }
             sc.advise_dontneed(e);
         }
@@ -284,52 +334,58 @@ impl GlimmerGpu {
             let e = sc.tensor(name).context("missing matrix")?;
             let n = e.dims[1] as u32;
             let nb = e.dims[0] as u32 / 256;
-            let pipe = kernels::inkling::pipe_kq_contig_m(
-                gpu,
-                quant::Canonical::Q4K,
-                1,
-                &keep[i],
-                &keep[i + 1],
-                &q8,
-                &sa,
-                out,
-            )?;
+            let compact = keep[i + 1].size * 2 == e.params_len;
+            let gemv = |m| {
+                gpu.new_pipe(
+                    kernels::KQ_SPV,
+                    &[
+                        &keep[i],
+                        &keep[i + 1],
+                        &q8,
+                        &sa,
+                        out,
+                        out,
+                        out,
+                        out,
+                        out,
+                        out,
+                        out,
+                        out,
+                    ],
+                    8,
+                    256,
+                    &[
+                        (0, 5),
+                        (1, 128),
+                        (2, if compact { 8 } else { 16 }),
+                        (3, m),
+                        (4, 1),
+                    ],
+                )
+            };
+            let pipe = gemv(1)?;
+            let exact = gemv(EXACT)?;
             let batch = if n == VOCAB {
-                Batch::Output(kernels::inkling::pipe_kq_contig_m(
-                    gpu,
-                    quant::Canonical::Q4K,
-                    EXACT,
-                    &keep[i],
-                    &keep[i + 1],
-                    &q8,
-                    &sa,
-                    out,
-                )?)
+                Batch::Output(exact)
             } else {
-                use kernels::qwen4::{Q4_MM_Q4K, pipe_q4_mm};
+                use kernels::qwen4::{Q4_MM_Q4K, Q4_MM_Q4K_UNIFORM, pipe_q4_mm};
                 let mm = pipe_q4_mm(
                     gpu,
-                    Q4_MM_Q4K,
+                    if compact {
+                        Q4_MM_Q4K_UNIFORM
+                    } else {
+                        Q4_MM_Q4K
+                    },
                     false,
                     0,
-                    TILE,
-                    TILE,
+                    BM,
+                    BN,
                     &keep[i],
                     &keep[i + 1],
                     src,
                     out,
                     &x,
                     &x,
-                )?;
-                let exact = kernels::inkling::pipe_kq_contig_m(
-                    gpu,
-                    quant::Canonical::Q4K,
-                    EXACT,
-                    &keep[i],
-                    &keep[i + 1],
-                    &q8,
-                    &sa,
-                    out,
                 )?;
                 Batch::Matrix {
                     xmx: mm,
@@ -451,6 +507,13 @@ impl GlimmerGpu {
         })
     }
 
+    pub fn observe_prompt(&mut self, gpu: &Gpu, sc: &Sidecar, ids: &[u32]) -> Result<()> {
+        if let Some(d) = &mut self.draft {
+            d.observe_tokens(gpu, sc, ids)?;
+        }
+        Ok(())
+    }
+
     pub fn prefill_logits(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
         self.prefill(gpu, ids, false)
     }
@@ -492,8 +555,8 @@ impl GlimmerGpu {
                         items.push(Item::Dispatch2(
                             xmx,
                             bytemuck::bytes_of(pc),
-                            pc[0].div_ceil(TILE),
-                            n.div_ceil(TILE),
+                            pc[0].div_ceil(BM),
+                            n.div_ceil(BN),
                             true,
                         ));
                     }
@@ -582,6 +645,9 @@ impl GlimmerGpu {
         );
         gpu.write_buf(&self.frame, bytemuck::bytes_of(&[pos, 1, id]))?;
         gpu.submit_recorded(&self.cmd)?;
+        if let Some(d) = &self.draft {
+            d.commit_staged_taps(gpu, 1, pos)?;
+        }
         self.next = pos + 1;
         self.read_logits(gpu)
     }
@@ -595,6 +661,22 @@ impl GlimmerGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glimmer_uniform_q4k() {
+        for min in 0..64u8 {
+            let mut p = [1u8; 16];
+            p[..4].copy_from_slice(&[0, 0x3c, 0, 0x38]);
+            p[8..12].fill(min | ((min >> 4) << 6));
+            p[12..].fill((min << 4) | 1);
+            assert_eq!(compact_q4k(&p).unwrap(), [[1., 0.5 * min as f32]]);
+            for j in 4..16 {
+                let mut bad = p;
+                bad[j] ^= 1;
+                assert!(compact_q4k(&bad).is_none());
+            }
+        }
+        assert!(compact_q4k(&[0; 15]).is_none());
+    }
     #[test]
     #[ignore = "requires Intel Xe3, GLIMMER and sibling QSC"]
     fn glimmer_decode() -> Result<()> {

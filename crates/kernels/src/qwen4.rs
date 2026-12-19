@@ -690,6 +690,8 @@ pub const Q4_MM_Q5_1: u32 = 21;
 pub const Q4_MM_IQ4NL: u32 = 22;
 /// Vulkan ASR: Q4_1 blocks in [row / 32, k / 32, row % 32] order.
 pub const Q4_MM_Q4_1_TILE: u32 = 23;
+/// Q4_K with one lossless FP32 scale/offset pair per 256 weights (Glimmer INT4).
+pub const Q4_MM_Q4K_UNIFORM: u32 = 24;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

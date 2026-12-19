@@ -61,12 +61,7 @@ fn main() -> anyhow::Result<()> {
             && ids.len().saturating_add(count) <= ctx as usize,
         "invalid prompt or prompt + generation exceeds --ctx"
     );
-    let extra = if let Some(d) = &draft {
-        d.metadata()?.len() + (1536 << 20)
-    } else {
-        0
-    };
-    let need = cfg.kv_bytes(ctx)? + path.metadata()?.len() + (128 << 20) + extra;
+    let need = cfg.required_bytes(ctx, path.metadata()?.len(), draft.as_deref())?;
     let mem = std::fs::read_to_string("/proc/meminfo")?;
     let available: u64 = mem
         .lines()
@@ -94,6 +89,7 @@ fn main() -> anyhow::Result<()> {
     let eot = g.meta.get_u32("tokenizer.ggml.eot_token_id");
     for _ in 0..repeat {
         let start = Instant::now();
+        model.observe_prompt(&gpu, &sc, &ids)?;
         let logits = if xmx {
             model.prefill_xmx(&gpu, &ids)?
         } else {
