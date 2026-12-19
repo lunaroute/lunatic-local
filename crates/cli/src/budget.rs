@@ -410,7 +410,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         });
     }
     if arch == "muse-glimmer" {
-        let cfg = model::glimmer::GlimmerConfig::from_gguf(g)?;
+        let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(g)?;
         let mut weights_bytes = 0u64;
         for t in &g.tensors {
             if t.name == "token_embd.weight" && !embed_in_vram {

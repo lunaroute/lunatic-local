@@ -2956,6 +2956,179 @@ impl InklingCuda {
         self.prefill_logits(ids, false)
     }
 
+    /// Multimodal chunked prefill for Inkling-2-Mini: text tokens go through `ink2_embed_lookup`
+    /// (with `token_embd_norm`), while projected `inkling2v` image embeddings bypass `token_embd_norm`
+    /// and are spliced directly into `d_partial` as BF16.
+    pub fn prefill_mm(
+        &mut self,
+        segs: &[model::vision::InputSegment<'_>],
+        want_full_logits: bool,
+    ) -> Result<(u32, usize)> {
+        let h = self.cfg.text.hidden_size;
+        let vocab_cap = self.cfg.text.vocab_size;
+        let mut all_toks: Vec<u32> = Vec::new();
+        let mut img_spans: Vec<(usize, &model::vision::EncodedImage)> = Vec::new();
+        for seg in segs {
+            match seg {
+                model::vision::InputSegment::Text(ids) => {
+                    if let Some(&bad) = ids.iter().find(|&&t| (t as usize) >= vocab_cap) {
+                        bail!("prompt token id {bad} out of range (vocab_size={vocab_cap})");
+                    }
+                    all_toks.extend_from_slice(ids);
+                }
+                model::vision::InputSegment::Image(img) => {
+                    if img.embds.len() != img.n_tokens * h {
+                        bail!("inkling2 image embd dim mismatch: {} vs {}*{h}", img.embds.len(), img.n_tokens);
+                    }
+                    img_spans.push((all_toks.len(), *img));
+                    all_toks.resize(all_toks.len() + img.n_tokens, 0);
+                }
+            }
+        }
+        let total = all_toks.len();
+        if total == 0 {
+            bail!("empty multimodal prompt");
+        }
+        if total > self.slot.ctx_cap {
+            bail!("multimodal prompt len {total} exceeds ctx {}", self.slot.ctx_cap);
+        }
+
+        self.reset()?;
+        self.prefix_cache.valid = false;
+        self.ctx.bind()?;
+
+        let mut cursor = 0usize;
+        while cursor < total {
+            let step = (total - cursor).min(self.chunk);
+            let is_last = cursor + step == total;
+            let i32s: Vec<i32> = all_toks[cursor..cursor + step].iter().map(|&t| t as i32).collect();
+            self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&i32s), &self.stream)?;
+            if step * 4 > 64 * 1024 {
+                self.stream.synchronize()?;
+            }
+            let mut emb = Ink2EmbedArgs {
+                tokens: self.scratch.d_tokens.ptr(),
+                embed_w: self.weights.embed_w.ptr(),
+                norm_w: self.weights.embed_norm_w.ptr(),
+                out: self.scratch.d_partial.ptr(),
+                num_tokens: step as i32,
+                hidden: h as i32,
+                eps: self.cfg.text.rms_norm_eps,
+                _pad: 0,
+            };
+            self.launch("ink2_embed_lookup", [step as u32, 1, 1], [256, 1, 1], &mut emb)?;
+
+            // Overlay any intersecting image spans directly into d_partial as BF16 (bypassing token_embd_norm!)
+            let mut synced = false;
+            for &(s0, img) in &img_spans {
+                let s1 = s0 + img.n_tokens;
+                let lo = s0.max(cursor);
+                let hi = s1.min(cursor + step);
+                if lo < hi {
+                    if !synced {
+                        self.stream.synchronize()?;
+                        synced = true;
+                    }
+                    let src_lo = (lo - s0) * h;
+                    let src_hi = (hi - s0) * h;
+                    let bf16s: Vec<u16> = img.embds[src_lo..src_hi]
+                        .iter()
+                        .map(|&v| half::bf16::from_f32(v).to_bits())
+                        .collect();
+                    let dst_byte = (lo - cursor) * h * 2;
+                    self.scratch.d_partial.write(dst_byte, bytemuck::cast_slice(&bf16s))?;
+                }
+            }
+
+            let start_pos = self.slot.pos;
+            let greedy_tail_out = if is_last && !want_full_logits && self.cfg.text.vocab_size > 16384 {
+                Some(self.scratch.d_argmax_ids.ptr())
+            } else {
+                None
+            };
+            self.forward_post_embed_body_ex(step, start_pos, false, true, false, false, usize::from(is_last), greedy_tail_out)?;
+            self.slot.pos += step;
+            cursor += step;
+        }
+        let next_tok = if !want_full_logits && self.cfg.text.vocab_size > 16384 {
+            self.stream.synchronize()?;
+            let mut id_bytes = [0u8; 4];
+            self.scratch.d_argmax_ids.read(0, &mut id_bytes)?;
+            i32::from_le_bytes(id_bytes) as u32
+        } else {
+            self.argmax_row0()?
+        };
+        Ok((next_tok, total))
+    }
+
+    pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        let _ = self.prefill_mm(segs, true)?;
+        let unpad = self.cfg.text.unpadded_vocab_size;
+        let mut raw = vec![0u8; unpad * 4];
+        self.scratch.read_logits(&mut raw)?;
+        let logits: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok((logits, 0))
+    }
+
+    pub fn generate_stream_mm(
+        &mut self,
+        segs: &[model::vision::InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        let mut stats = CudaSpecStats::default();
+        if max_new == 0 {
+            return Ok((Vec::new(), stats));
+        }
+        let sampling = sample.filter(|(sc, _)| sc.temp > 0.0);
+        let greedy = sampling.is_none();
+        let gpu_sample = sampling.is_some() && self.tp_ep.is_none();
+        let mut rng = sample.map_or(1u64, |(_, seed)| seed.max(1));
+
+        let t_pre = std::time::Instant::now();
+        let mut anchor = if greedy {
+            self.prefill_mm(segs, false)?.0
+        } else {
+            let (logits, _) = self.eval_logits_mm(segs)?;
+            if let Some((sc, _)) = sampling.filter(|_| gpu_sample) {
+                self.write_slot_sample_cfg(sc)?;
+            }
+            sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+        };
+        stats.prefill_secs = t_pre.elapsed().as_secs_f64();
+
+        let mut out = Vec::with_capacity(max_new);
+        out.push(anchor);
+        if !sink(anchor) || out.len() >= max_new || self.slot.pos >= self.slot.ctx_cap {
+            return Ok((out, stats));
+        }
+
+        while out.len() < max_new && self.slot.pos < self.slot.ctx_cap {
+            let pos = self.slot.pos;
+            let tv = std::time::Instant::now();
+            let tok = if greedy {
+                self.step_m1(anchor, pos)?
+            } else if let Some((_, base_seed)) = sampling.filter(|_| gpu_sample) {
+                self.step_m1_sampled_gpu(anchor, pos, crate::host::inkling_sample_seed(base_seed, out.len()))?
+            } else {
+                let (_, logits) = self.step_logits_inner(anchor, pos, false)?;
+                sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+            };
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            out.push(tok);
+            if !sink(tok) {
+                break;
+            }
+            anchor = tok;
+        }
+        Ok((out, stats))
+    }
+
     fn prefill_logits(&mut self, ids: &[u32], capture: bool) -> Result<(Vec<f32>, usize)> {
         let (&last, prefix) = ids.split_last().expect("nonempty prompt");
         let cached = if prefix.is_empty() { 0 } else { self.prefill_with_stats(prefix, capture)?.1 };

@@ -203,10 +203,26 @@ LF_DEV void q4_warp_store_bf16_q8(
 // `grid = [M, 1, 1], block = [256, 1, 1]`
 // Looks up `tokens[m]` in `embed_w [vocab, n_embd]` (BF16), writes optional `out_f32 [M, n_embd]` &
 // `out_bf16 [M, n_embd]`, and broadcasts across `res_hc [M, hc, n_embd]` when `res_hc != nullptr`.
+// When `a.flags == 1` (multimodal image splice): reads `a.out_f32 [m * n_embd + i]` and broadcasts
+// across `res_hc[(a.stride + m), 0..hc, i]` without touching `embed_w`!
 LF_KERNEL(q4_embed_broadcast_hc, Q4HcArgs) {
     lf_pdl_wait();
     int m = (int)blockIdx.x;
     if (m >= a.m || a.n_embd <= 0) { lf_pdl_launch(); return; }
+    if (a.flags == 1) {
+        const float* src = a.out_f32 + (int64_t)m * a.n_embd;
+        int64_t m_base = (int64_t)(a.stride + m) * a.hc * a.n_embd;
+        for (int i = (int)threadIdx.x; i < a.n_embd; i += (int)blockDim.x) {
+            float v = src[i];
+            if (a.res_hc) {
+                for (int s = 0; s < a.hc; ++s) {
+                    a.res_hc[m_base + (int64_t)s * a.n_embd + i] = v;
+                }
+            }
+        }
+        lf_pdl_launch();
+        return;
+    }
     int tok = a.tokens[m];
     const bf16_t* erow = a.embed_w + (int64_t)tok * a.n_embd;
     for (int i = (int)threadIdx.x; i < a.n_embd; i += (int)blockDim.x) {
@@ -1672,7 +1688,7 @@ LF_KERNEL(q4_qsc_ple_conv_add, Q4QscPleArgs) {
 
     uint32_t src_slot = a.frame[1];
     uint32_t n_slots = max(a.frame[2], 1u);
-    bool ring = (a.frame[3] != 0u) && (a.m > 1);
+    bool ring = ((a.frame[3] & 1u) != 0u) && (a.m > 1);
     int64_t snap_stride = (int64_t)ch * 9;
     int64_t so = (int64_t)c * 9;
     int64_t sso = (int64_t)src_slot * snap_stride + so;
@@ -1768,7 +1784,7 @@ LF_KERNEL(q4_gdn_conv_silu, Q4GdnArgs) {
 
     uint32_t src_slot = a.frame[1];
     uint32_t n_slots = max(a.frame[2], 1u);
-    bool ring = (a.frame[3] != 0u) && (a.m > 1);
+    bool ring = ((a.frame[3] & 1u) != 0u) && (a.m > 1);
     int64_t snap_stride = (int64_t)a.n_gdn * conv_dim * 3;
     int64_t layer_off = (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
     int64_t sso = (int64_t)src_slot * snap_stride + layer_off;
@@ -1912,7 +1928,7 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
 
     uint32_t src_slot = a.frame[1];
     uint32_t n_slots = max(a.frame[2], 1u);
-    bool ring = (a.frame[3] != 0u) && (a.m > 1);
+    bool ring = ((a.frame[3] & 1u) != 0u) && (a.m > 1);
 
     int64_t snap_stride4 = (int64_t)a.n_gdn * a.n_v_heads * 128 * 32;
     int64_t head_base4 = ((int64_t)a.gdn_idx * a.n_v_heads + h) * 128 * 32;
@@ -2018,7 +2034,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_gdn_prep_m4(const __grid
 
     uint32_t src_slot = a.frame[1];
     uint32_t n_slots = max(a.frame[2], 1u);
-    bool ring = (a.frame[3] != 0u) && (a.m > 1);
+    bool ring = ((a.frame[3] & 1u) != 0u) && (a.m > 1);
     int64_t snap_stride = (int64_t)a.n_gdn * conv_dim * 3;
     int64_t layer_off = (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
     int64_t sso = (int64_t)src_slot * snap_stride + layer_off;
@@ -2076,7 +2092,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_gdn_state_step_256(const
 
     uint32_t src_slot = a.frame[1];
     uint32_t n_slots = max(a.frame[2], 1u);
-    bool ring = (a.frame[3] != 0u) && (a.m > 1);
+    bool ring = ((a.frame[3] & 1u) != 0u) && (a.m > 1);
 
     int64_t snap_stride4 = (int64_t)a.n_gdn * a.n_v_heads * 128 * 32;
     int64_t head_base4 = ((int64_t)a.gdn_idx * a.n_v_heads + h) * 128 * 32;
@@ -3020,13 +3036,40 @@ LF_KERNEL(q4_gdn_norm_gate_q8, Q4GdnArgs) {
 static constexpr uint32_t Q4_IDX_RAW_RING = 4096u;
 static constexpr uint32_t Q4_IDX_RAW_MASK = 4095u;
 
-LF_DEV float q4_apply_partial_neox_rope(float v, int tid, uint32_t pos, int n_rot, float base, float* sm_rope) {
+// Read 3D M-RoPE `(pt, py, px)` for token `m + delta` from `frame` without touching `frame[4..]`
+// unless `frame[3] & 0x80000000u` is set (preserving 100% compatibility with 16-byte `d_frame` callers!).
+LF_DEV uint3 q4_read_mrope_offset(const uint32_t* frame, int m, int delta, uint32_t default_pos) {
+    if ((frame[3] & 0x80000000u) == 0u) return make_uint3(default_pos, default_pos, default_pos);
+    uint32_t mode = frame[4];
+    if (mode == 2u) {
+        int idx = m + delta;
+        if (idx >= 0) {
+            int b = 8 + idx * 3;
+            return make_uint3(frame[b], frame[b + 1], frame[b + 2]);
+        }
+        uint32_t p = (uint32_t)((int)frame[8] + idx);
+        return make_uint3(p, p, p);
+    }
+    if (mode == 1u) {
+        uint32_t p = (uint32_t)((int)frame[5] + m + delta);
+        return make_uint3(p, p, p);
+    }
+    return make_uint3(default_pos, default_pos, default_pos);
+}
+
+// Partial NeoX / Interleaved 3D M-RoPE (`sections = [11, 11, 10, 0]`, identical to Vulkan `qwen4_qsa.comp`!).
+// When `rp.x == rp.y == rp.z`, degenerates bit-identically to 1D partial NeoX RoPE.
+LF_DEV float q4_apply_partial_imrope(float v, int tid, uint3 rp, int n_rot, float base, float* sm_rope) {
     if (tid < n_rot) sm_rope[tid] = v;
     __syncthreads();
     float out_v = v;
     if (tid < n_rot) {
         int half_r = n_rot >> 1;
         int pair = (tid < half_r) ? tid : (tid - half_r);
+        uint32_t pos = rp.x;
+        int rem = pair % 3;
+        if (rem == 1 && pair < 33) pos = rp.y;
+        else if (rem == 2 && pair < 30) pos = rp.z;
         float freq = powf(base, -2.f * (float)pair / (float)n_rot);
         float ang = (float)pos * freq;
         float s, c;
@@ -3105,7 +3148,7 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
         float tot = (lane < 8) ? sm[lane] : 0.f;
         float sc = rsqrtf(lf_warp_sum(tot) * (1.f / 256.f) + a.eps);
         qv = qv * sc * a.qk_norms[tid];
-        qv = q4_apply_partial_neox_rope(qv, tid, pos, a.n_rot, a.rope_base, sm_rope);
+        qv = q4_apply_partial_imrope(qv, tid, q4_read_mrope_offset(a.frame, m, 0, pos), a.n_rot, a.rope_base, sm_rope);
         a.q_out[out_base + tid] = qv;
     } else if (wg < a.n_head + a.n_kv) {
         int h = wg - a.n_head;
@@ -3125,7 +3168,7 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
         float tot = (lane < 8) ? sm[lane] : 0.f;
         float sc = rsqrtf(lf_warp_sum(tot) * (1.f / 256.f) + a.eps);
         kv = kv * sc * a.qk_norms[256 + tid];
-        kv = q4_apply_partial_neox_rope(kv, tid, pos, a.n_rot, a.rope_base, sm_rope);
+        kv = q4_apply_partial_imrope(kv, tid, q4_read_mrope_offset(a.frame, m, 0, pos), a.n_rot, a.rope_base, sm_rope);
         if (!kv_q8) {
             float kv_hi = __shfl_xor_sync(0xffffffffu, kv, 1);
             float vv_hi = __shfl_xor_sync(0xffffffffu, vv, 1);
@@ -3175,7 +3218,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void q4_qsa_idx_prep_par(const _
         __syncthreads();
         float sc = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.f / 128.f) + a.eps);
         qv = qv * sc * __ldg(a.idx_norms + tid);
-        qv = q4_apply_partial_neox_rope(qv, tid, pos, a.n_rot, a.rope_base, sm_rope);
+        qv = q4_apply_partial_imrope(qv, tid, q4_read_mrope_offset(a.frame, m, 0, pos), a.n_rot, a.rope_base, sm_rope);
         a.idx_q[off + tid] = qv;
     } else if (wg == a.idx_n_head) {
         int64_t raw_layer_off = (int64_t)a.layer * Q4_IDX_RAW_RING * 64;
@@ -3212,7 +3255,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void q4_qsa_idx_prep_par(const _
             __syncthreads();
             float sc = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.f / 128.f) + a.eps);
             avg = avg * sc * __ldg(a.idx_norms + 128 + tid);
-            avg = q4_apply_partial_neox_rope(avg, tid, b_start, a.n_rot, a.rope_base, sm_rope);
+            avg = q4_apply_partial_imrope(avg, tid, q4_read_mrope_offset(a.frame, m, -3, b_start), a.n_rot, a.rope_base, sm_rope);
             float a_hi = __shfl_xor_sync(0xffffffffu, avg, 1);
             if ((tid & 1) == 0) {
                 a.idx_pool[pool_layer_off + (b_start >> 2) * 64 + (tid >> 1)] = q4_pack_half2(avg, a_hi);
@@ -3254,7 +3297,7 @@ LF_KERNEL(q4_qsa_idx_prep, Q4QsaArgs) {
             __syncthreads();
             float sc = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.f / 128.f) + a.eps);
             qv = qv * sc * a.idx_norms[tid];
-            qv = q4_apply_partial_neox_rope(qv, tid, pos, a.n_rot, a.rope_base, sm_rope);
+            qv = q4_apply_partial_imrope(qv, tid, q4_read_mrope_offset(a.frame, m, 0, pos), a.n_rot, a.rope_base, sm_rope);
             a.idx_q[off + tid] = qv;
         }
     } else if (wg == a.idx_n_head) {
@@ -3285,7 +3328,7 @@ LF_KERNEL(q4_qsa_idx_prep, Q4QsaArgs) {
                 __syncthreads();
                 float sc = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.f / 128.f) + a.eps);
                 avg = avg * sc * a.idx_norms[128 + tid];
-                avg = q4_apply_partial_neox_rope(avg, tid, b_start, a.n_rot, a.rope_base, sm_rope);
+                avg = q4_apply_partial_imrope(avg, tid, q4_read_mrope_offset(a.frame, m, -3, b_start), a.n_rot, a.rope_base, sm_rope);
                 float a_hi = __shfl_xor_sync(0xffffffffu, avg, 1);
                 if ((tid & 1) == 0) {
                     a.idx_pool[pool_layer_off + (b_start >> 2) * 64 + (tid >> 1)] = q4_pack_half2(avg, a_hi);

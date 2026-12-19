@@ -167,6 +167,7 @@ dependencies = [
  "cudarc",
  "gguf",
  "half",
+ "image",
  "libc",
  "memmap2",
  "model",

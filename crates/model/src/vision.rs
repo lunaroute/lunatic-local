@@ -7,10 +7,14 @@ use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use image::imageops::FilterType;
 use image::GenericImageView;
+#[cfg(feature = "vulkan")]
 use kernels::qwen4::*;
+#[cfg(feature = "vulkan")]
 use kernels::vision::*;
 use quant::{dequant_row, Canonical};
+#[cfg(feature = "vulkan")]
 use std::path::Path;
+#[cfg(feature = "vulkan")]
 use vk::{Buf, Gpu, Item, Pipe};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +129,7 @@ pub enum InputSegment<'a> {
     Image(&'a EncodedImage),
 }
 
-fn read_f32_tensor(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+pub fn read_f32_tensor(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("mmproj missing {name}"))?;
     let ne: usize = t.dims.iter().product::<u64>() as usize;
     let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
@@ -134,12 +138,305 @@ fn read_f32_tensor(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-fn has_tensor(g: &Gguf, name: &str) -> bool {
+pub fn has_tensor(g: &Gguf, name: &str) -> bool {
     g.tensors.iter().any(|t| t.name == name)
+}
+
+/// Shared CPU image decoding + architecture-exact resize returning raw RGB8 bytes `(rw, rh, pw, ph, rgb8)`
+/// (where `rw <= pw, rh <= ph`; for `Qwen3Vl`, `rw == pw` and `rh == ph`; for `Inkling2v`, pixels outside
+/// `(rw, rh)` are padded with `-1.0` before normalization on GPU).
+pub fn preprocess_image_rgb8(cfg: &VisionConfig, bytes: &[u8]) -> Result<(usize, usize, usize, usize, Vec<u8>)> {
+    let img = image::load_from_memory(bytes).context("decode image bytes")?;
+    let (orig_w, orig_h) = img.dimensions();
+    let (orig_w, orig_h) = (orig_w as usize, orig_h as usize);
+    let factor = cfg.patch_size * cfg.n_merge;
+    match cfg.arch {
+        VisionArch::Qwen3Vl => {
+            let (h, w) = (orig_h as f64, orig_w as f64);
+            let f = factor as f64;
+            let mut h_bar = ((h / f).round() as usize).max(1) * factor;
+            let mut w_bar = ((w / f).round() as usize).max(1) * factor;
+            if h_bar * w_bar > cfg.max_pixels {
+                let beta = (h * w / cfg.max_pixels as f64).sqrt();
+                h_bar = ((h / beta / f).floor() as usize).max(1) * factor;
+                w_bar = ((w / beta / f).floor() as usize).max(1) * factor;
+            } else if h_bar * w_bar < cfg.min_pixels {
+                let beta = (cfg.min_pixels as f64 / (h * w)).sqrt();
+                h_bar = ((h * beta / f).ceil() as usize).max(1) * factor;
+                w_bar = ((w * beta / f).ceil() as usize).max(1) * factor;
+            }
+            let resized = if w_bar == orig_w && h_bar == orig_h {
+                img.to_rgb8()
+            } else {
+                img.resize_exact(w_bar as u32, h_bar as u32, FilterType::CatmullRom).to_rgb8()
+            };
+            Ok((w_bar, h_bar, w_bar, h_bar, resized.into_raw()))
+        }
+        VisionArch::Inkling2v => {
+            let align_up = |v: usize| v.div_ceil(factor) * factor;
+            let shrink = align_up(orig_w).saturating_mul(align_up(orig_h)) > cfg.max_pixels;
+            let max_units = (cfg.max_pixels / (factor * factor)).max(1);
+            let (rw, rh, pw, ph) = if shrink {
+                let scale = (cfg.max_pixels as f64 / (orig_w as f64 * orig_h as f64)).sqrt();
+                let nw = ((orig_w as f64 * scale).floor() as usize).max(factor);
+                let nh = ((orig_h as f64 * scale).floor() as usize).max(factor);
+                let (up_w, up_h) = (align_up(nw), align_up(nh));
+                if up_w.saturating_mul(up_h) <= cfg.max_pixels {
+                    (nw, nh, up_w, up_h)
+                } else {
+                    let mut uw = (nw / factor).max(1).min(max_units);
+                    let mut uh = (nh / factor).max(1).min(max_units);
+                    if uw.saturating_mul(uh) > max_units {
+                        if uw >= uh {
+                            uw = (max_units / uh).max(1);
+                        } else {
+                            uh = (max_units / uw).max(1);
+                        }
+                    }
+                    let (pw, ph) = (uw * factor, uh * factor);
+                    (pw, ph, pw, ph)
+                }
+            } else {
+                (orig_w, orig_h, align_up(orig_w), align_up(orig_h))
+            };
+            let rgb = if rw == orig_w && rh == orig_h {
+                img.to_rgb8()
+            } else {
+                img.resize_exact(rw as u32, rh as u32, FilterType::CatmullRom).to_rgb8()
+            };
+            Ok((rw, rh, pw, ph, rgb.into_raw()))
+        }
+    }
+}
+
+/// Shared CPU image decoding + architecture-exact resize/normalization (`Qwen3Vl` or `Inkling2v`).
+pub fn preprocess_image_bytes(cfg: &VisionConfig, bytes: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
+    let img = image::load_from_memory(bytes).context("decode image bytes")?;
+    let (orig_w, orig_h) = img.dimensions();
+    Ok(preprocess_dynamic_image(cfg, &img, orig_w as usize, orig_h as usize))
+}
+
+pub fn preprocess_dynamic_image(
+    cfg: &VisionConfig,
+    img: &image::DynamicImage,
+    orig_w: usize,
+    orig_h: usize,
+) -> (usize, usize, Vec<f32>) {
+    let factor = cfg.patch_size * cfg.n_merge;
+    match cfg.arch {
+        VisionArch::Qwen3Vl => {
+            let (h, w) = (orig_h as f64, orig_w as f64);
+            let f = factor as f64;
+            let mut h_bar = ((h / f).round() as usize).max(1) * factor;
+            let mut w_bar = ((w / f).round() as usize).max(1) * factor;
+            if h_bar * w_bar > cfg.max_pixels {
+                let beta = (h * w / cfg.max_pixels as f64).sqrt();
+                h_bar = ((h / beta / f).floor() as usize).max(1) * factor;
+                w_bar = ((w / beta / f).floor() as usize).max(1) * factor;
+            } else if h_bar * w_bar < cfg.min_pixels {
+                let beta = (cfg.min_pixels as f64 / (h * w)).sqrt();
+                h_bar = ((h * beta / f).ceil() as usize).max(1) * factor;
+                w_bar = ((w * beta / f).ceil() as usize).max(1) * factor;
+            }
+            let resized = img.resize_exact(w_bar as u32, h_bar as u32, FilterType::CatmullRom).to_rgb8();
+            let mut out = vec![0.0f32; w_bar * h_bar * 3];
+            let inv_std = [1.0 / (255.0 * cfg.image_std[0]), 1.0 / (255.0 * cfg.image_std[1]), 1.0 / (255.0 * cfg.image_std[2])];
+            let bias = [-cfg.image_mean[0] / cfg.image_std[0], -cfg.image_mean[1] / cfg.image_std[1], -cfg.image_mean[2] / cfg.image_std[2]];
+            for (dst, px) in out.chunks_exact_mut(3).zip(resized.pixels()) {
+                dst[0] = (px[0] as f32).mul_add(inv_std[0], bias[0]);
+                dst[1] = (px[1] as f32).mul_add(inv_std[1], bias[1]);
+                dst[2] = (px[2] as f32).mul_add(inv_std[2], bias[2]);
+            }
+            (w_bar, h_bar, out)
+        }
+        VisionArch::Inkling2v => {
+            let align_up = |v: usize| v.div_ceil(factor) * factor;
+            let shrink = align_up(orig_w).saturating_mul(align_up(orig_h)) > cfg.max_pixels;
+            let max_units = (cfg.max_pixels / (factor * factor)).max(1);
+            let (rw, rh, pw, ph) = if shrink {
+                let scale = (cfg.max_pixels as f64 / (orig_w as f64 * orig_h as f64)).sqrt();
+                let nw = ((orig_w as f64 * scale).floor() as usize).max(factor);
+                let nh = ((orig_h as f64 * scale).floor() as usize).max(factor);
+                let (up_w, up_h) = (align_up(nw), align_up(nh));
+                if up_w.saturating_mul(up_h) <= cfg.max_pixels {
+                    (nw, nh, up_w, up_h)
+                } else {
+                    let mut uw = (nw / factor).max(1).min(max_units);
+                    let mut uh = (nh / factor).max(1).min(max_units);
+                    if uw.saturating_mul(uh) > max_units {
+                        if uw >= uh {
+                            uw = (max_units / uh).max(1);
+                        } else {
+                            uh = (max_units / uw).max(1);
+                        }
+                    }
+                    let (pw, ph) = (uw * factor, uh * factor);
+                    (pw, ph, pw, ph)
+                }
+            } else {
+                (orig_w, orig_h, align_up(orig_w), align_up(orig_h))
+            };
+            let rgb = if rw == orig_w && rh == orig_h {
+                img.to_rgb8()
+            } else {
+                img.resize_exact(rw as u32, rh as u32, FilterType::CatmullRom).to_rgb8()
+            };
+            let mut out = vec![-1.0f32; pw * ph * 3];
+            for y in 0..rh {
+                for x in 0..rw {
+                    let p = rgb.get_pixel(x as u32, y as u32);
+                    let off = (y * pw + x) * 3;
+                    out[off] = p[0] as f32;
+                    out[off + 1] = p[1] as f32;
+                    out[off + 2] = p[2] as f32;
+                }
+            }
+            for px in out.chunks_exact_mut(3) {
+                for c in 0..3 {
+                    px[c] = (px[c] - cfg.image_mean[c] * 255.0) / (cfg.image_std[c] * 255.0);
+                }
+            }
+            (pw, ph, out)
+        }
+    }
+}
+
+pub fn interp_pos_embd(
+    pos_embd: &[f32],
+    pos_side: usize,
+    e: usize,
+    nx_p: usize,
+    ny_p: usize,
+    align_corners: bool,
+) -> Vec<f32> {
+    if nx_p == pos_side && ny_p == pos_side {
+        return pos_embd.to_vec();
+    }
+    let side = pos_side;
+    let mut out = vec![0.0f32; nx_p * ny_p * e];
+    for y in 0..ny_p {
+        let fy = if align_corners {
+            if ny_p > 1 { y as f32 * (side - 1) as f32 / (ny_p - 1) as f32 } else { 0.0 }
+        } else {
+            ((y as f32 + 0.5) * side as f32 / ny_p as f32 - 0.5).clamp(0.0, (side - 1) as f32)
+        };
+        let y0 = (fy.floor() as usize).min(side - 1);
+        let y1 = (y0 + 1).min(side - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..nx_p {
+            let fx = if align_corners {
+                if nx_p > 1 { x as f32 * (side - 1) as f32 / (nx_p - 1) as f32 } else { 0.0 }
+            } else {
+                ((x as f32 + 0.5) * side as f32 / nx_p as f32 - 0.5).clamp(0.0, (side - 1) as f32)
+            };
+            let x0 = (fx.floor() as usize).min(side - 1);
+            let x1 = (x0 + 1).min(side - 1);
+            let wx = fx - x0 as f32;
+            let w00 = (1.0 - wy) * (1.0 - wx);
+            let w01 = (1.0 - wy) * wx;
+            let w10 = wy * (1.0 - wx);
+            let w11 = wy * wx;
+            let r00 = &pos_embd[(y0 * side + x0) * e..(y0 * side + x0 + 1) * e];
+            let r01 = &pos_embd[(y0 * side + x1) * e..(y0 * side + x1 + 1) * e];
+            let r10 = &pos_embd[(y1 * side + x0) * e..(y1 * side + x0 + 1) * e];
+            let r11 = &pos_embd[(y1 * side + x1) * e..(y1 * side + x1 + 1) * e];
+            let dst = &mut out[(y * nx_p + x) * e..(y * nx_p + x + 1) * e];
+            for i in 0..e {
+                dst[i] = w00 * r00[i] + w01 * r01[i] + w10 * r10[i] + w11 * r11[i];
+            }
+        }
+    }
+    out
+}
+
+/// Pack F16 patches + interpolated position embeddings + 2D RoPE coords (`(y,x)` for Qwen3VL, `(x+1,y+1)` for Inkling2v).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_patches_and_pos(
+    cfg: &VisionConfig,
+    pos_embd: &[f32],
+    pos_side: usize,
+    cls_embd: Option<&[f32]>,
+    k_patch_pad: usize,
+    rgb: &[f32],
+    img_w: usize,
+    nx_p: usize,
+    ny_p: usize,
+) -> (Vec<u16>, Vec<f32>, Vec<u32>) {
+    let e = cfg.n_embd;
+    let ps = cfg.patch_size;
+    let p_area = ps * ps;
+    let kp = k_patch_pad;
+    let align_corners = cfg.arch == VisionArch::Qwen3Vl;
+    let pos_grid = interp_pos_embd(pos_embd, pos_side, e, nx_p, ny_p, align_corners);
+    let pack_one = |yp: usize, xp: usize, dst: &mut [u16]| {
+        for py in 0..ps {
+            let row_off = (yp * ps + py) * img_w + xp * ps;
+            for px in 0..ps {
+                let src = (row_off + px) * 3;
+                let cell = py * ps + px;
+                dst[cell] = half::f16::from_f32(rgb[src]).to_bits();
+                dst[p_area + cell] = half::f16::from_f32(rgb[src + 1]).to_bits();
+                dst[2 * p_area + cell] = half::f16::from_f32(rgb[src + 2]).to_bits();
+            }
+        }
+    };
+
+    match cfg.arch {
+        VisionArch::Qwen3Vl => {
+            let m = cfg.n_merge;
+            let pw = nx_p / m;
+            let ph = ny_p / m;
+            let n_pos = nx_p * ny_p;
+            let mut patches_f16 = vec![0u16; n_pos * kp];
+            let mut pos_init = vec![0.0f32; n_pos * e];
+            let mut pos_yx = Vec::with_capacity(n_pos * 2);
+            let mut idx = 0usize;
+            for ty in 0..ph {
+                for tx in 0..pw {
+                    for dy in 0..m {
+                        for dx in 0..m {
+                            let y = ty * m + dy;
+                            let x = tx * m + dx;
+                            pack_one(y, x, &mut patches_f16[idx * kp..(idx + 1) * kp]);
+                            pos_init[idx * e..(idx + 1) * e]
+                                .copy_from_slice(&pos_grid[(y * nx_p + x) * e..(y * nx_p + x + 1) * e]);
+                            pos_yx.push(y as u32);
+                            pos_yx.push(x as u32);
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+            (patches_f16, pos_init, pos_yx)
+        }
+        VisionArch::Inkling2v => {
+            let n_pos = 1 + nx_p * ny_p;
+            let mut patches_f16 = vec![0u16; n_pos * kp];
+            let mut pos_init = vec![0.0f32; n_pos * e];
+            if let Some(cls) = cls_embd {
+                pos_init[..e].copy_from_slice(cls);
+            }
+            pos_init[e..].copy_from_slice(&pos_grid);
+            let mut pos_wh = Vec::with_capacity(n_pos * 2);
+            pos_wh.push(0);
+            pos_wh.push(0);
+            let mut idx = 1usize;
+            for y in 0..ny_p {
+                for x in 0..nx_p {
+                    pack_one(y, x, &mut patches_f16[idx * kp..(idx + 1) * kp]);
+                    pos_wh.push((x + 1) as u32);
+                    pos_wh.push((y + 1) as u32);
+                    idx += 1;
+                }
+            }
+            (patches_f16, pos_init, pos_wh)
+        }
+    }
 }
 
 /// Upload a 2D weight matrix `[K, M]` (GGUF dims `[k, rows]`) as packed F16 (`Q4_MM_F16`),
 /// padding `k -> k_pad` and `rows -> rows_pad` with zeros when needed (e.g. Qwen3VL `n_ff = 4304 -> 4320`).
+#[cfg(feature = "vulkan")]
 fn upload_mat_f16(
     gpu: &Gpu,
     g: &Gguf,
@@ -174,6 +471,7 @@ fn upload_mat_f16(
     Ok((keep.len() - 1, rows_pad as u32, k_pad as u32))
 }
 
+#[cfg(feature = "vulkan")]
 fn upload_f32_pad(gpu: &Gpu, keep: &mut Vec<Buf>, data: &[f32], pad_len: usize) -> Result<usize> {
     let mut v = vec![0.0f32; pad_len.max(data.len()).max(1)];
     v[..data.len()].copy_from_slice(data);
@@ -183,11 +481,13 @@ fn upload_f32_pad(gpu: &Gpu, keep: &mut Vec<Buf>, data: &[f32], pad_len: usize) 
     Ok(keep.len() - 1)
 }
 
+#[cfg(feature = "vulkan")]
 enum VitQkv {
     Fused { pi: usize },
     Split { pi_q: usize, pi_k: usize, pi_v: usize },
 }
 
+#[cfg(feature = "vulkan")]
 struct VitLayer {
     qkv: VitQkv,
     pi_o: usize,
@@ -203,6 +503,7 @@ struct VitLayer {
     p_post_ffn: usize,
 }
 
+#[cfg(feature = "vulkan")]
 pub struct VisionEncoder {
     pub cfg: VisionConfig,
     max_pos: usize,
@@ -233,6 +534,7 @@ pub struct VisionEncoder {
     i_mm_out: usize,
 }
 
+#[cfg(feature = "vulkan")]
 impl VisionEncoder {
     pub fn open(mmproj_path: &Path, gpu: &Gpu) -> Result<Self> {
         if !gpu.coopmat.supported {

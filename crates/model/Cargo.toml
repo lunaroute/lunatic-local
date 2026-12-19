@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["vulkan"]
-vulkan = ["dep:vk", "dep:kernels", "dep:image"]
+vulkan = ["dep:vk", "dep:kernels"]
 metal = ["vulkan"]
 
 [dependencies]
@@ -17,7 +17,7 @@ sidecar = { path = "../sidecar" }
 vk = { path = "../vk", optional = true }
 anyhow = "1"
 half.workspace = true
-image = { workspace = true, optional = true }
+image.workspace = true
 libc.workspace = true
 memmap2.workspace = true
 bytemuck = "1"

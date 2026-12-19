@@ -564,6 +564,7 @@ pub struct Qwen4CudaConfig {
     pub ple_head_dim: u32,
     pub ple_conv_kernel: u32,
     pub ple_eos_token_id: u32,
+    pub ple_image_token_id: u32,
     pub ple_layer_multipliers: Vec<u64>,
     pub ple_head_offsets: Vec<u32>,
     pub ple_head_vocab_sizes: Vec<u32>,
@@ -623,6 +624,7 @@ impl Qwen4CudaConfig {
             ple_head_dim,
             ple_conv_kernel,
             ple_eos_token_id,
+            ple_image_token_id,
             ple_layer_multipliers,
             ple_head_offsets,
             ple_head_vocab_sizes,
@@ -633,6 +635,7 @@ impl Qwen4CudaConfig {
             let hdim = req("embedding_length_per_layer_input")?;
             let ck = req("ple.conv_kernel")?;
             let eos = req("ple.eos_token_id")?;
+            let img_tok = m.get_u32("qwen4exp.ple.image_token_id").filter(|&v| v != 0).unwrap_or(eos);
             let mults = m.get_u64_array("qwen4exp.ple.layer_multipliers").context("missing ple.layer_multipliers")?;
             let offs: Vec<u32> = m
                 .get_u64_array("qwen4exp.ple.head_offsets")
@@ -646,9 +649,9 @@ impl Qwen4CudaConfig {
                 .into_iter()
                 .map(|x| x as u32)
                 .collect();
-            (ngram, hpn, n_heads, hdim, ck, eos, mults, offs, vocabs)
+            (ngram, hpn, n_heads, hdim, ck, eos, img_tok, mults, offs, vocabs)
         } else {
-            (0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new())
+            (0, 0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new())
         };
 
         let vocab_size = g
@@ -694,6 +697,7 @@ impl Qwen4CudaConfig {
             ple_head_dim,
             ple_conv_kernel,
             ple_eos_token_id,
+            ple_image_token_id,
             ple_layer_multipliers,
             ple_head_offsets,
             ple_head_vocab_sizes,
@@ -2647,7 +2651,7 @@ impl Q4Scratch {
 
         Ok(Self {
             h_tokens: PinnedStage::alloc(ctx, align256(max_rows * 4)),
-            h_frame: PinnedStage::alloc(ctx, 64),
+            h_frame: PinnedStage::alloc(ctx, align256((8 + max_rows * 3) * 4)),
             h_ple_rows: PinnedStage::alloc(ctx, align256(max_rows * ple_heads * 4)),
             h_ple_bf16: PinnedStage::alloc(ctx, align256(max_rows * pe_dim * 2)),
             h_mtp_stage: PinnedStage::alloc(ctx, 64),
@@ -2655,7 +2659,7 @@ impl Q4Scratch {
             _d_phase_pool: d_phase_pool,
             _d_idx_exp_pool: d_idx_exp_pool,
             d_tokens: alloc(max_rows * 4)?,
-            d_frame: alloc(16)?,
+            d_frame: alloc((8 + max_rows * 3) * 4)?,
             d_res_hc: alloc(max_rows * hc_dim * 4)?,
             d_ple_rows: alloc(max_rows * ple_heads * 4)?,
             d_ple_emb_bf16: alloc(max_rows * pe_dim * 2)?,
@@ -2780,6 +2784,7 @@ pub struct Qwen4Cuda {
     gdn_fp16: bool,
     n_state_slots: usize,
     live_slot: usize,
+    mrope_delta: i32,
     d_gdn_state: DeviceBuffer,
     gdn_state_bytes: usize,
     d_gdn_conv: DeviceBuffer,
@@ -3788,6 +3793,7 @@ impl Qwen4Cuda {
             prefix_slots,
             next_prefix_evict: 0,
             tok_hist: Vec::new(),
+            mrope_delta: 0,
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
             mtp_kv_len: 0,
@@ -3887,6 +3893,7 @@ impl Qwen4Cuda {
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
         self.live_slot = 0;
+        self.mrope_delta = 0;
         self.tok_hist.clear();
         self.suffix.clear();
         self.gpu_kv_tokens.clear();
@@ -5554,6 +5561,10 @@ impl Qwen4Cuda {
 
     /// Stage entry: optional distributed all-GPU PLE gather+scatter, then embed (Stage 0) or `pp_in` pull (Stage > 0).
     fn launch_stage_entry(&self, m: usize, allow_dma: bool, skip_ple_scatter: bool) -> Result<()> {
+        self.launch_stage_entry_ex(m, allow_dma, skip_ple_scatter, false)
+    }
+
+    fn launch_stage_entry_ex(&self, m: usize, allow_dma: bool, skip_ple_scatter: bool, skip_embed: bool) -> Result<()> {
         if !skip_ple_scatter {
             if let Some(ref pp_ple) = self.pp.pp_ple {
                 if let Some(CudaPleStore::VramSharded {
@@ -5590,17 +5601,19 @@ impl Qwen4Cuda {
             }
         }
         if self.pp.is_first() {
-            let mut emb = Q4HcArgs {
-                tokens: self.scratch.d_tokens.ptr(),
-                embed_w: self.weights.embed_w.ptr(),
-                res_hc: self.scratch.d_res_hc.ptr(),
-                m: m as i32,
-                n_embd: self.full_cfg.n_embd as i32,
-                hc: self.full_cfg.hc_mult as i32,
-                ..Default::default()
-            };
-            unsafe {
-                self.kernels.launch("q4_embed_broadcast_hc", &self.lcfg([m as u32, 1, 1], [256, 1, 1], &self.stream, m), &mut emb)?;
+            if !skip_embed {
+                let mut emb = Q4HcArgs {
+                    tokens: self.scratch.d_tokens.ptr(),
+                    embed_w: self.weights.embed_w.ptr(),
+                    res_hc: self.scratch.d_res_hc.ptr(),
+                    m: m as i32,
+                    n_embd: self.full_cfg.n_embd as i32,
+                    hc: self.full_cfg.hc_mult as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_embed_broadcast_hc", &self.lcfg([m as u32, 1, 1], [256, 1, 1], &self.stream, m), &mut emb)?;
+                }
             }
         } else if let Some(ref pp_in) = self.pp.pp_in {
             pp_in.launch_pull_f32(
@@ -5695,10 +5708,14 @@ impl Qwen4Cuda {
     }
 
     fn launch_trunk_body_ex(&self, m: usize, compute_head_tail_rows: usize, allow_dma: bool, skip_ple_scatter: bool) -> Result<()> {
+        self.launch_trunk_body_inner(m, compute_head_tail_rows, allow_dma, skip_ple_scatter, false)
+    }
+
+    fn launch_trunk_body_inner(&self, m: usize, compute_head_tail_rows: usize, allow_dma: bool, skip_ple_scatter: bool, skip_embed: bool) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
-        self.launch_stage_entry(m, allow_dma, skip_ple_scatter)?;
+        self.launch_stage_entry_ex(m, allow_dma, skip_ple_scatter, skip_embed)?;
 
         let chain_hc = self.tp_ep.is_some() && std::env::var("LUNATIC_HC_CHAIN").ok().as_deref() != Some("0");
         let n_blk = self.weights.blocks.len();
@@ -6645,10 +6662,24 @@ impl Qwen4Cuda {
             }
         }
         {
-            let frame = [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, u32::from(ring_commit)];
-            self.scratch.h_frame.as_mut_slice()[..16].copy_from_slice(bytemuck::cast_slice(&frame));
+            let frame = if self.mrope_delta == 0 {
+                [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, u32::from(ring_commit), 0u32, 0u32, 0u32, 0u32]
+            } else {
+                let rpos = (pos0 as i32 - self.mrope_delta).max(0) as u32;
+                [
+                    pos0 as u32,
+                    self.live_slot as u32,
+                    self.n_state_slots as u32,
+                    u32::from(ring_commit) | 0x8000_0000u32,
+                    1u32,
+                    rpos,
+                    0u32,
+                    0u32,
+                ]
+            };
+            self.scratch.h_frame.as_mut_slice()[..32].copy_from_slice(bytemuck::cast_slice(&frame));
             unsafe {
-                self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 16, &self.stream)?;
+                self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 32, &self.stream)?;
             }
         }
 
@@ -7795,6 +7826,199 @@ impl Qwen4Cuda {
         }
         let logits = self.read_local_logits()?;
         Ok((logits, hit))
+    }
+
+    /// Multimodal chunked prefill for Qwen4-35B-A3B / Qwen3.8-Flash-Next with spliced HC embeddings,
+    /// `ple_image_token_id` PLE lookups, and exact 3D interleaved M-RoPE (`sections = [11, 11, 10, 0]`).
+    pub fn prefill_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(u32, usize)> {
+        let e = self.full_cfg.n_embd as usize;
+        let hc = self.full_cfg.hc_mult as i32;
+        let img_ple_tok = self.full_cfg.ple_image_token_id;
+
+        let mut all_ple_toks: Vec<u32> = Vec::new();
+        let mut all_mrope: Vec<(u32, u32, u32)> = Vec::new();
+        let mut img_spans: Vec<(usize, &model::vision::EncodedImage)> = Vec::new();
+        let mut rpos = 0u32;
+        for seg in segs {
+            match seg {
+                model::vision::InputSegment::Text(ids) => {
+                    for &tok in *ids {
+                        all_ple_toks.push(tok);
+                        all_mrope.push((rpos, rpos, rpos));
+                        rpos += 1;
+                    }
+                }
+                model::vision::InputSegment::Image(img) => {
+                    ensure!(
+                        img.embds.len() == img.n_tokens * e,
+                        "qwen4 image embd dim mismatch: {} vs {}*{e}",
+                        img.embds.len(),
+                        img.n_tokens
+                    );
+                    let start = all_ple_toks.len();
+                    img_spans.push((start, *img));
+                    let base = rpos;
+                    for i in 0..img.n_tokens {
+                        let iy = (i / img.nx) as u32;
+                        let ix = (i % img.nx) as u32;
+                        all_ple_toks.push(img_ple_tok);
+                        all_mrope.push((base, base + iy, base + ix));
+                    }
+                    rpos += img.nx.max(img.ny) as u32;
+                }
+            }
+        }
+        let total = all_ple_toks.len();
+        ensure!(total > 0, "empty multimodal prompt");
+        ensure!(total <= self.ctx_cap, "multimodal prompt len {total} exceeds ctx {}", self.ctx_cap);
+
+        self.reset()?;
+        self.ctx.bind()?;
+        let _ple_bulk = self.launch_async_ple_prefill(&all_ple_toks, 0)?;
+        let skip_ple = _ple_bulk.is_some();
+
+        let mut off = 0usize;
+        let mut last_pred = 0u32;
+        while off < total {
+            let take = (total - off).min(self.chunk);
+            let slice = &all_ple_toks[off..off + take];
+            let is_last = off + take == total;
+
+            // 1. Stage PLE + tokens (sets d_tokens = slice with ple_image_token_id at image positions)
+            self.stage_trunk_inputs_ex(slice, off, false, skip_ple)?;
+
+            // 2. Overwrite d_frame with per-token 3D M-RoPE table `[pos0, live, n_slots, 0x80000000, 2, 0, 0, 0, t0, y0, x0, ...]`
+            if self.stage_dma_pending {
+                self.ev_stage_dma.synchronize()?;
+                self.stage_dma_pending = false;
+            }
+            let n_u32 = 8 + take * 3;
+            {
+                let dst = bytemuck::cast_slice_mut::<u8, u32>(&mut self.scratch.h_frame.as_mut_slice()[..n_u32 * 4]);
+                dst[0] = off as u32;
+                dst[1] = self.live_slot as u32;
+                dst[2] = self.n_state_slots as u32;
+                dst[3] = 0x8000_0000u32;
+                dst[4] = 2u32;
+                dst[5] = 0u32;
+                dst[6] = 0u32;
+                dst[7] = 0u32;
+                for mi in 0..take {
+                    let (pt, py, px) = all_mrope[off + mi];
+                    dst[8 + mi * 3] = pt;
+                    dst[8 + mi * 3 + 1] = py;
+                    dst[8 + mi * 3 + 2] = px;
+                }
+                unsafe {
+                    self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), n_u32 * 4, &self.stream)?;
+                }
+            }
+
+            // 3. On Stage 0: embed text rows into res_hc, then splice image rows via d_cur_f32 + q4_embed_broadcast_hc(flags=1)!
+            if self.pp.is_first() {
+                let mut emb = Q4HcArgs {
+                    tokens: self.scratch.d_tokens.ptr(),
+                    embed_w: self.weights.embed_w.ptr(),
+                    res_hc: self.scratch.d_res_hc.ptr(),
+                    m: take as i32,
+                    n_embd: e as i32,
+                    hc,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_embed_broadcast_hc", &self.lcfg([take as u32, 1, 1], [256, 1, 1], &self.stream, take), &mut emb)?;
+                }
+                for &(s0, img) in &img_spans {
+                    let s1 = s0 + img.n_tokens;
+                    let lo = s0.max(off);
+                    let hi = s1.min(off + take);
+                    if lo < hi {
+                        let n_img = hi - lo;
+                        let src_lo = (lo - s0) * e;
+                        let src_hi = (hi - s0) * e;
+                        self.stream.synchronize()?;
+                        self.scratch.d_cur_f32.write(0, bytemuck::cast_slice(&img.embds[src_lo..src_hi]))?;
+                        let mut ov = Q4HcArgs {
+                            res_hc: self.scratch.d_res_hc.ptr(),
+                            out_f32: self.scratch.d_cur_f32.ptr(),
+                            m: n_img as i32,
+                            n_embd: e as i32,
+                            hc,
+                            stride: (lo - off) as i32,
+                            flags: 1,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            self.kernels.launch("q4_embed_broadcast_hc", &LaunchConfig::new([n_img as u32, 1, 1], [256, 1, 1], &self.stream), &mut ov)?;
+                        }
+                    }
+                }
+            }
+
+            // 4. Run full trunk (skipping duplicate embed on Stage 0)
+            self.launch_trunk_body_inner(take, usize::from(is_last), self.pp.pp_stages > 1, skip_ple, true)?;
+            self.stream.synchronize()?;
+            if is_last && skip_ple {
+                self.ple_stream.synchronize()?;
+            }
+            self.stage_dma_pending = false;
+            self.tok_hist.extend_from_slice(slice);
+            off += take;
+            if is_last && self.pp.is_last() {
+                let mut id_bytes = [0u8; 4];
+                self.scratch.d_argmax.read(0, &mut id_bytes)?;
+                last_pred = i32::from_le_bytes(id_bytes) as u32;
+            }
+        }
+        self.gpu_kv_tokens.clear();
+        self.mrope_delta = total as i32 - rpos as i32;
+        Ok((last_pred, total))
+    }
+
+    pub fn eval_local_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        let _ = self.prefill_mm(segs)?;
+        let logits = self.read_local_logits()?;
+        Ok((logits, 0))
+    }
+
+    pub fn generate_stream_mm(
+        &mut self,
+        segs: &[model::vision::InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats::default();
+        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
+
+        let t0 = std::time::Instant::now();
+        let (mut next_tok, _total) = self.prefill_mm(segs)?;
+        let mut logits = Vec::new();
+        if !greedy {
+            logits = self.read_local_logits()?;
+            next_tok = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+        }
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        let mut pos = self.tok_hist.len();
+        for i in 0..max_new {
+            if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx_cap {
+                break;
+            }
+            let tv = std::time::Instant::now();
+            next_tok = if greedy {
+                self.step_m1(next_tok, pos)?
+            } else {
+                self.advance_sampled(next_tok, pos, None)?;
+                self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+                sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+            };
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            pos += 1;
+        }
+        Ok(stats)
     }
 
     /// Plain autoregressive streaming decode (greedy or sampled on `TP=1`; greedy on `TP=2` or coordinated externally).

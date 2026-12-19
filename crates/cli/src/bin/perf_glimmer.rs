@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use gguf::Gguf;
 use model::flint::dequant_gguf_row;
-use model::glimmer::{GlimmerConfig, GlimmerCpu};
+use model::glimmer_vk::{GlimmerConfig, GlimmerCpu};
 use model::glimmer_gpu::GlimmerGpu;
 use model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu;
 use sidecar::Sidecar;

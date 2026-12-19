@@ -127,6 +127,9 @@ pub struct Qwen35MetalEngine {
     pub pf: GpuPrefill,
     dflash: Option<LoadedDFlash>,
     cache: HybridPrefixCache,
+    // Dense causal attention can reuse any prefix still resident in the live KV buffers.
+    // Unlike GDN, it does not need a snapshot at the exact point of divergence.
+    live_prompt: Option<(Vec<u32>, Vec<f32>)>,
     governor: SpecGovernor,
     think_tok_id: Option<u32>,
     pub p_min: f32,
@@ -141,7 +144,14 @@ impl Qwen35MetalEngine {
         draft_path: Option<&Path>,
         enable_spec: bool,
     ) -> Result<Self> {
-        let cfg = Config::from_gguf(g)?;
+        let cfg = if g.meta.get_str("general.architecture") == Some("hunyuan-dense") {
+            ensure!(cfg!(target_os = "macos") && draft_path.is_none(), "Hy-MT3 requires Metal without a drafter");
+            let cfg = Config::hy_mt3(g)?;
+            ensure!(ctx <= cfg.ctx_len, "Hy-MT3 context exceeds {} tokens", cfg.ctx_len);
+            cfg
+        } else {
+            Config::from_gguf(g)?
+        };
         let dec = GpuDecode::new(g, &cfg, sc, gpu, ctx)?;
         let mut pf = GpuPrefill::new(&dec, g, sc, gpu, PF_CHUNK)?;
 
@@ -202,6 +212,7 @@ impl Qwen35MetalEngine {
             pf,
             dflash,
             cache: HybridPrefixCache::new(),
+            live_prompt: None,
             governor: SpecGovernor::new(),
             think_tok_id,
             p_min: 0.26,
@@ -372,6 +383,7 @@ impl Qwen35MetalEngine {
     }
 
     pub fn prime_prefix(&mut self, gpu: &Gpu, g: &Gguf, prefix: &[u32]) -> Result<usize> {
+        self.live_prompt = None;
         if prefix.is_empty() {
             return Ok(0);
         }
@@ -396,6 +408,7 @@ impl Qwen35MetalEngine {
     /// Single-pass hardware-matrix evaluation of `ids` returning `(final_logits, cached_prefix_tokens)`.
     /// Accelerates `/v1/systemone` and `/v1/decisions` by 5-15x via `GpuPrefill` + `HybridPrefixCache`!
     pub fn eval_logits(&mut self, gpu: &Gpu, g: &Gguf, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        self.live_prompt = None;
         ensure!(!ids.is_empty(), "empty prompt");
         ensure!(
             ids.len() <= self.dec.ctx as usize,
@@ -429,6 +442,7 @@ impl Qwen35MetalEngine {
     /// Evaluate all `suffixes` sharing `prefix` in packed read-only segmented `GpuPrefill` sub-batches.
     /// Leaves prefix GDN/conv state and full KV `[0..prefix.len())` intact across sub-batches.
     pub fn eval_logits_batch(&mut self, gpu: &Gpu, g: &Gguf, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
+        self.live_prompt = None;
         if suffixes.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -525,6 +539,86 @@ impl Qwen35MetalEngine {
         unsafe { std::slice::from_raw_parts(ptr, n) }
     }
 
+    /// Greedy Hy-MT3 throughput mode. Each prompt reserves a disjoint KV range;
+    /// compact only the active row indices, never the cache, as sequences finish.
+    pub fn translate_batch(
+        &mut self, gpu: &Gpu, g: &Gguf, requests: &[(&[u32], usize)],
+        mut emit: impl FnMut(usize, u32) -> bool,
+    ) -> Result<()> {
+        ensure!(self.cfg.hunyuan && (1..=self.pf.max_spec).contains(&requests.len()), "invalid translation batch");
+        let mut used = 0usize;
+        let mut bases = Vec::with_capacity(requests.len());
+        for &(prompt, limit) in requests {
+            ensure!(!prompt.is_empty() && limit > 0 && prompt.iter().all(|&t| t < self.dec.vocab), "invalid translation prompt or limit");
+            bases.push(used as u32);
+            used = used.saturating_add(prompt.len()).saturating_add(limit);
+            ensure!(used <= self.dec.ctx as usize, "translation batch exceeds context");
+        }
+        self.live_prompt = None;
+        let mut active = Vec::new();
+        let mut tokens = Vec::new();
+        let mut slots = Vec::new();
+        // Repeated instructions/glossaries need only one prefill. Keep at least
+        // one suffix token per row to produce the first logits independently.
+        let reference = requests[0].0;
+        let mut shared = reference.len() - 1;
+        for &(prompt, _) in &requests[1..] {
+            shared = shared.min(prompt.len() - 1);
+            shared = reference[..shared].iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        }
+        // Tiny prefixes do not amortize the extra dispatch. Chunked long prompts
+        // need a private contiguous history and use the ordinary prefill path.
+        if shared < 16 || requests.len() < 3 || requests.iter().any(|(p, _)| p.len() - shared > self.pf.max_batch) {
+            shared = 0;
+        }
+        if shared > 0 {
+            self.pf.run_translation(&self.dec, gpu, g, &reference[..shared], 0)?;
+        }
+        let prompts: Vec<_> = requests.iter().map(|&(prompt, _)| &prompt[shared..]).collect();
+        let mut start = 0;
+        while start < prompts.len() {
+            let mut end = start + 1;
+            let mut total = prompts[start].len();
+            while end < prompts.len() && total + prompts[end].len() <= self.pf.max_batch {
+                total += prompts[end].len();
+                end += 1;
+            }
+            let first = if shared == 0 && end == start + 1 {
+                // Also covers prompts longer than the prefill buffer (chunked).
+                vec![self.pf.translation_prompt(&self.dec, gpu, g, prompts[start], bases[start])?]
+            } else {
+                self.pf.translation_prompts(&self.dec, gpu, g, &prompts[start..end], &bases[start..end], shared as u32)?
+            };
+            for (i, token) in (start..end).zip(first) {
+                if emit(i, token) && requests[i].1 > 1 {
+                    active.push(i);
+                    tokens.push(token);
+                    slots.push([bases[i], requests[i].0.len() as u32]);
+                }
+            }
+            start = end;
+        }
+        let mut generated = 1;
+        while !active.is_empty() {
+            let (next, _) = self.pf.run_rows(&self.dec, gpu, g, &tokens, shared as u32, None, true, &slots)?;
+            generated += 1;
+            let mut keep = 0;
+            for (row, token) in next.into_iter().enumerate() {
+                let i = active[row];
+                if emit(i, token) && generated < requests[i].1 {
+                    active[keep] = i;
+                    tokens[keep] = token;
+                    slots[keep] = [bases[i], slots[row][1] + 1];
+                    keep += 1;
+                }
+            }
+            active.truncate(keep);
+            tokens.truncate(keep);
+            slots.truncate(keep);
+        }
+        Ok(())
+    }
+
     /// Generate up to `max_new` tokens with automatic prefix-cache restore, `DFlash + Weaver` (if loaded),
     /// `ShadowBurstDrafter` (warm forward cursor + shadow views + optional `prediction_tokens`),
     /// Ratio-of-Sums `SpecGovernor`, and exact `T >= 0` speculative rejection sampling.
@@ -557,7 +651,19 @@ impl Qwen35MetalEngine {
         self.governor.reset_for_request();
 
         // 1. Restore longest prefix checkpoint or cold prefill via `GpuPrefill`
-        let (logits0, cached_tokens) = if let Some(idx) = self.cache.find_best(ids, true) {
+        let (logits0, cached_tokens) = if self.cfg.hunyuan {
+            // Decode only appends KV past the prompt. Invalidate before overwriting
+            // any rows so a failed prefill cannot leave a stale cache hit.
+            let (prev, logits) = self.live_prompt.take().unwrap_or_default();
+            if prev == ids {
+                (logits, ids.len())
+            } else {
+                let shared = prev.iter().zip(ids).take_while(|(a, b)| a == b).count();
+                let start = shared.min(ids.len() - 1);
+                self.pf.run_translation(&self.dec, gpu, g, &ids[start..], start as u32)?;
+                (self.dec.read_role(gpu, "logits")?, start)
+            }
+        } else if let Some(idx) = self.cache.find_best(ids, true) {
             let (restored_len, saved_logits) = self.restore_entry_by_idx(gpu, idx)?;
             if restored_len == ids.len() {
                 if let Some(l) = saved_logits {
@@ -586,6 +692,9 @@ impl Qwen35MetalEngine {
         };
 
         let mut pending = sample::sample(&logits0, &scfg, &mut rng);
+        if self.cfg.hunyuan {
+            self.live_prompt = Some((ids.to_vec(), logits0));
+        }
         let mut pos = ids.len() as u32;
         let mut emitted = 0usize;
         let mut committed_tokens: Vec<u32> = Vec::with_capacity(ids.len() + max_new);
@@ -994,7 +1103,7 @@ impl Qwen35MetalEngine {
 
         // Save post-turn checkpoint (`committed_tokens` matches the exact KV + GDN + DFlash state at `pos`!)
         // so the next multi-turn agent request skips prefill of BOTH the prompt AND this assistant reply!
-        if committed_tokens.len() > ids.len() && committed_tokens.len() <= ctx_cap {
+        if !self.cfg.hunyuan && committed_tokens.len() > ids.len() && committed_tokens.len() <= ctx_cap {
             if let Ok(snap) = self.snapshot_state(gpu, &committed_tokens, None) {
                 self.cache.insert(snap);
             }

@@ -134,8 +134,7 @@ fn lane_consumes(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn add_matvec(
+fn add_matvec<const HY_MT3: bool>(
     gpu: &Gpu,
     sc: &Sidecar,
     keep: &[Buf],
@@ -149,7 +148,9 @@ fn add_matvec(
     out: usize,
 ) -> Result<()> {
     let plan = kernels::Resident::plan(sc, name)?;
-    let (pipe, meta) = kernels::matvec_auto(gpu, sc, &plan, &keep[x], &keep[xq], &keep[xsa], &keep[out])?;
+    let (pipe, meta) = kernels::matvec_with_metal_tiles(
+        gpu, sc, &plan, &keep[x], &keep[xq], &keep[xsa], &keep[out], HY_MT3,
+    )?;
     mv_idx.insert(name.to_string(), push_pipe(pipes, pipe));
     metas.push(meta);
     Ok(())
@@ -158,7 +159,7 @@ fn add_matvec(
 impl GpuDecode {
     pub fn new(g: &Gguf, cfg: &Config, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
         let share = std::env::var("QWEN_CPU_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        Self::with_cpu_share(g, cfg, sc, gpu, ctx, share)
+        Self::with_cpu_share(g, cfg, sc, gpu, ctx, if cfg.hunyuan { 0.0 } else { share })
     }
 
     pub fn has_cpu_lane(&self) -> bool { self.lane.is_some() }
@@ -192,7 +193,7 @@ impl GpuDecode {
         }
 
         fn alloc(keep: &mut Vec<Buf>, gpu: &Gpu, n: usize) -> Result<usize> {
-            let b = gpu.alloc((n * 4) as u64)?;
+            let b = gpu.alloc((n.max(1) * 4) as u64)?;
             keep.push(b);
             Ok(keep.len() - 1)
         }
@@ -308,6 +309,7 @@ impl GpuDecode {
         let mut knorm_idx = HashMap::new();
         let mut attn_prep_idx = HashMap::new();
         let mut attend_fused_idx = HashMap::new();
+        let add_matvec = if cfg.hunyuan { add_matvec::<true> } else { add_matvec::<false> };
         let mut conv_ab_idx = HashMap::new();
         let mut append_idx = HashMap::new();
         let mut attend_idx = HashMap::new();
@@ -331,7 +333,7 @@ impl GpuDecode {
             };
             rms_idx.insert(il, push_pipe(&mut pipes, p));
             // post norm: A=h, W=post_attention_norm, O=h_normed
-            let w = dequant_full(g, &format!("blk.{il}.post_attention_norm.weight"))?;
+            let w = dequant_full(g, &cfg.ffn_norm(il))?;
             let wi2 = {
                 let wb = gpu.alloc(w.len() as u64 * 4)?;
                 gpu.write_buf(&wb, bytemuck::cast_slice(&w))?;
@@ -475,16 +477,13 @@ impl GpuDecode {
                         )?
                         .pipe;
                         attn_prep_idx.insert(il, push_pipe(&mut pipes, p_prep));
-                        let p_af = kernels::attn_pipe_pos(
-                            gpu,
-                            b!(i_qg),
-                            b!(i_attn),
-                            b!(ikv),
-                            b!(ivv),
-                            b!(q8_attn),
-                            b!(sa_attn),
-                            b!(i_pos_buf),
-                        )?;
+                        // Specialize the 128-wide decode pipeline so Metal can eliminate
+                        // the matrix prefill scratch and gated attention branches.
+                        // Stage eight KV rows per SIMD group without changing reduction order.
+                        let specs = [(0, cfg.head_dim), (1, 6), (2, 8)];
+                        let p_af = gpu.new_pipe(kernels::ATTN_SPV, &[
+                            b!(i_qg), b!(i_attn), b!(ikv), b!(ivv), b!(q8_attn), b!(sa_attn), b!(i_pos_buf),
+                        ], 28, 256, if cfg.hunyuan { &specs } else { &[] })?;
                         attend_fused_idx.insert(il, push_pipe(&mut pipes, p_af));
                     }
                 }
@@ -556,7 +555,6 @@ impl GpuDecode {
         let _quant_gdn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gdn), b!(i_y), b!(i_h), b!(sa_gdn), b!(q8_gdn))?.pipe);
         let _quant_hnorm = push_pipe(&mut pipes, Elem::new(gpu, b!(i_hnorm), b!(i_y), b!(i_h), b!(sa_hnorm), b!(q8_hnorm))?.pipe);
         let _quant_ffnmid = push_pipe(&mut pipes, Elem::new(gpu, b!(i_gatef), b!(i_y), b!(i_h), b!(sa_ffnmid), b!(q8_ffnmid))?.pipe);
-        let _quant_attn = push_pipe(&mut pipes, Elem::new(gpu, b!(i_attn), b!(i_y), b!(i_h), b!(sa_attn), b!(q8_attn))?.pipe);
 
         // ---- CPU lane (v1: IQ4_XS row-split on the plain graph) ----
         let mut lane: Option<cpu_lane::CpuLane> = None;
@@ -786,7 +784,7 @@ impl GpuDecode {
                         waves.push(mk_wave(sc, &keep, &specs, wave_no, (e / 4) as u32, &staging_of)?);
                         wave_no += 1;
                     }
-                    if fuse_add_norm && !axn_part && hd == 256 {
+                    if fuse_add_norm && !axn_part && (hd == 256 || cfg.hunyuan) {
                         steps.push(Step::Fixed(
                             attn_prep_idx[&il],
                             push(
@@ -795,7 +793,7 @@ impl GpuDecode {
                                 eps,
                                 cfg.rope_base,
                                 nh as u32,
-                                cfg.rope_dims,
+                                cfg.rope_dims | ((cfg.hunyuan as u32) << 31),
                                 0xFFFF_FFFF,
                             ),
                             (nh + nkv) as u32,
@@ -803,7 +801,7 @@ impl GpuDecode {
                         steps.push(Step::Fixed(
                             attend_fused_idx[&il],
                             bytemuck::bytes_of(&AttnPush {
-                                op: 3,
+                                op: if cfg.hunyuan { 6 } else { 3 }, // fused Q8, without / with sigmoid
                                 pos: 0xFFFF_FFFF,
                                 ctx,
                                 n_heads: cfg.head_count,
@@ -948,7 +946,7 @@ impl GpuDecode {
 
         let lane_plan = waves.into_iter().map(std::sync::Arc::new).collect();
         let v = build_verify(g, cfg, sc, gpu, &keep, &matvecs, &kv_idx, i_ssm, i_conv_state, ctx, 3, false)?;
-        let v8 = if fuse_add_norm {
+        let v8 = if fuse_add_norm && !cfg.hunyuan {
             Some(build_verify(g, cfg, sc, gpu, &keep, &matvecs, &kv_idx, i_ssm, i_conv_state, ctx, 8, true)?)
         } else {
             None
@@ -1714,7 +1712,7 @@ fn build_verify(
     let mut keep: Vec<Buf> = Vec::new();
 
     fn alloc(keep: &mut Vec<Buf>, gpu: &Gpu, n: usize) -> Result<usize> {
-        let b = gpu.alloc((n * 4) as u64)?;
+        let b = gpu.alloc((n.max(1) * 4) as u64)?;
         keep.push(b);
         Ok(keep.len() - 1)
     }
@@ -1787,7 +1785,7 @@ fn build_verify(
             v[m] = push_pipe(&mut pipes, p);
         }
         rms_idx.insert(il, v);
-        let w = dequant_full(g, &format!("blk.{il}.post_attention_norm.weight"))?;
+        let w = dequant_full(g, &cfg.ffn_norm(il))?;
         let wi = wup(gpu, &mut keep, &w)?;
         let mut v = vec![0usize; l];
         for m in 0..l {

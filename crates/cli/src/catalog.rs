@@ -132,6 +132,23 @@ pub struct ModelSpec {
 
 const ALL_23_QSC: &str = "All 23 canonical .qsc formats: BF16, F16, F32, NVFP4, Q8_0, Q6_K, Q5_K, Q5_1, Q5_0, Q4_K, Q4_1, Q4_0, Q3_K, Q2_K, IQ4_XS, IQ4_NL, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S";
 
+pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
+
+// AtomicChat results.json checkpoint sizes, not nominal bits per weight.
+const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
+    QuantEntry {
+        name, weights_gib, recommended: false, min_tp: 1,
+        hardware_ids: &["apple-silicon"],
+        notes: "AtomicChat; synthetic kernel tests only, full checkpoint unverified",
+    }
+}
+
+// FP16 K + V, two 128-wide KV heads. Allow one physical microbatch past the SWA window.
+pub fn glimmer_kv_gib(ctx: u32, slots: u32) -> f64 {
+    let ctx = f64::from(ctx);
+    (13.0 * ctx + 39.0 * ctx.min(2048.0 + 64.0)) * 1024.0 * f64::from(slots) / 1_073_741_824.0
+}
+
 const ALL_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
@@ -559,28 +576,76 @@ pub const MODELS: &[ModelSpec] = &[
         ],
     },
     ModelSpec {
+        id: "hy-mt3-1.8b",
+        name: "Tencent Hy-MT3-1.8B",
+        kind: ModelKind::Llm,
+        arch: "hunyuan-dense",
+        params: "1.8B",
+        kv_bytes_per_tok: 32.0 * 4.0 * 128.0 * 4.0, // FP16 K and V
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.48,
+        replicated_weight_frac: 0.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "Text translation via chat, native Metal, tied embeddings",
+        quants: &[
+            QuantEntry {
+                name: "Q4_K_M", weights_gib: 1.26, recommended: true, min_tp: 1,
+                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+            },
+            QuantEntry {
+                name: "Q8_0", weights_gib: 1.78, recommended: false, min_tp: 1,
+                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+            },
+        ],
+    },
+    ModelSpec {
         id: "muse-glimmer-1.5-30b",
         name: "Muse Glimmer 1.5 30B",
         kind: ModelKind::Llm,
         arch: "muse-glimmer",
-        params: "29.6B dense",
-        kv_bytes_per_tok: 7_072.0,
-        state_bytes_per_slot: 48_863_232.0,
-        fixed_gib: 0.75,
-        replicated_weight_frac: 0.10,
+        params: "30B",
+        kv_bytes_per_tok: 13.0 * 1024.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: GLIMMER_SCRATCH_GIB,
+        replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: false,
-        features: "SWA-2048 + Global NoPE, GQA-16, Q8_0 KV, DFlash-2 speculative decoding",
-        quants: &[
-            QuantEntry {
-                name: "Q4_K",
-                weights_gib: 14.3,
-                recommended: true,
-                min_tp: 1,
-                hardware_ids: ALL_HW,
-                notes: "Meta QAD native INT4 weights stored losslessly as Q4_K (+1.88 GiB DFlash-2 drafter)",
-            },
-        ],
+        features: "Native Metal & Vulkan RDNA 3.5/XMX, SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
+        quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
+            name: "IQ2_XS",
+            weights_gib: 8.12,
+            recommended: false,
+            min_tp: 1,
+            hardware_ids: &["apple-silicon"],
+            notes: "AtomicChat IQ2_XS/Q2_K/Q4_K/Q5_K; single slot",
+        },
+        glimmer_profile("IQ2_S", 8.51),
+        glimmer_profile("IQ2_M", 9.17),
+        glimmer_profile("Q2_K", 9.96),
+        glimmer_profile("IQ3_XXS", 10.38),
+        glimmer_profile("IQ3_S", 11.67),
+        QuantEntry {
+            name: "Q3_K_M",
+            weights_gib: 12.74,
+            recommended: false,
+            min_tp: 1,
+            hardware_ids: &["apple-silicon"],
+            notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; single slot",
+        },
+        glimmer_profile("IQ4_XS", 14.18),
+        QuantEntry {
+            name: "Q4_K",
+            weights_gib: 14.61,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: &["apple-silicon", "amd-rdna-apu", "intel-arc-igpu"],
+            notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s)",
+        },
+        glimmer_profile("Q4_K_M", 15.78),
+        glimmer_profile("Q5_K_M", 18.46),
+        glimmer_profile("Q6_K", 21.30),
+        glimmer_profile("Q8_0", 27.58)],
     },
     ModelSpec {
         id: "flint-v1.1",
@@ -980,6 +1045,9 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
         let sharded = quant.weights_gib * (1.0 - model.replicated_weight_frac);
         rep + sharded / tp
     };
+    if model.arch == "muse-glimmer" {
+        return weights_per_gpu + glimmer_kv_gib(ctx, slots) + model.fixed_gib;
+    }
     let kv_gib = (model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB) / tp.min(2.0);
     let state_gib = (model.state_bytes_per_slot * slots as f64 / GIB) / tp.min(2.0);
     weights_per_gpu + kv_gib + state_gib + model.fixed_gib

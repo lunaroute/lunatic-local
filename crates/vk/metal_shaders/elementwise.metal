@@ -551,13 +551,25 @@ kernel void main0(
             uint hf       = rd >> 1u;
             bool is_k     = (pc.a2 & 0x80000000u) != 0u;
             bool no_gate  = (pc.a2 & 0x40000000u) != 0u;
-            uint pos0     = pc.a2 & 0x3FFFFFFFu;
+            // Hy-MT3: bits 29/28 select a relocated prompt / independent decode rows.
+            // Each decode pair is (physical slot base, logical position).
+            bool batch = (pc.a2 & 0x10000000u) != 0u;
+            uint pos0 = pc.a2 & 0x0FFFFFFFu;
+            uint slot = 0u;
+            if (batch) {
+                uint row = g / nh_kvh;
+                slot = pos_buf[8u + 2u * row];
+                pos0 = pos_buf[9u + 2u * row];
+            } else if ((pc.a2 & 0x20000000u) != 0u) {
+                slot = pos_buf[8u + seg_off];
+            }
             if (!is_k) {
                 uint nh        = nh_kvh;
                 uint tok_local = g / nh;
                 uint h         = g - tok_local * nh;
                 uint tok       = seg_off + tok_local;
                 uint rope_pos  = (l_main > 0u && tok >= l_main) ? (pos0 + parent_b + 1u + (tok - l_main)) : (pos0 + tok_local);
+                if (batch) rope_pos = pos0;
                 uint src       = no_gate ? ((tok * nh + h) * hd) : ((tok * nh + h) * (2u * hd));
                 uint q_dst     = no_gate ? src : ((tok * 2u * nh + h) * hd);
                 float v       = (t < hd) ? A[src + t] : 0.0f;
@@ -584,6 +596,7 @@ kernel void main0(
                 uint kvh       = g - tok_local * nkv;
                 uint tok       = seg_off + tok_local;
                 uint rope_pos  = (l_main > 0u && tok >= l_main) ? (pos0 + parent_b + 1u + (tok - l_main)) : (pos0 + tok_local);
+                if (batch) rope_pos = pos0;
                 uint base     = (tok * nkv + kvh) * hd;
                 float kv_val = (t < hd) ? A[base + t] : 0.0f;
                 float ss = simd_sum(kv_val * kv_val);
@@ -602,7 +615,8 @@ kernel void main0(
                 }
                 threadgroup_barrier(mem_flags::mem_device);
                 if (t < hd) {
-                    uint kv_off = ((pos0 + tok) * nkv + kvh) * hd + t;
+                    uint kv_tok = (pc.a2 & 0x20000000u) ? tok_local : tok;
+                    uint kv_off = ((slot + pos0 + (batch ? 0u : kv_tok)) * nkv + kvh) * hd + t;
                     reinterpret_cast<device half*>(V)[kv_off] = half(A[base + t]);
                     reinterpret_cast<device half*>(O)[kv_off] = half(B[base + t]);
                 }
@@ -780,14 +794,15 @@ kernel void main0(
             uint hd  = pc.n & 0xFFFFu;
             uint nkv = pc.n >> 16u;
             uint nh  = pc.a0;
-            uint rd  = pc.a1;
+            bool packed_q = (pc.a1 >> 31u) != 0u;
+            uint rd  = pc.a1 & 0x7FFFFFFFu;
             uint hf  = rd >> 1u;
             uint pos = (pc.a2 == 0xFFFFFFFFu) ? pos_buf[0] : pc.a2;
             if (g < nh) {
                 uint h   = g;
-                uint src = h * 2u * hd;
+                uint src = h * (packed_q ? 1u : 2u) * hd;
                 float v  = (t < hd) ? A[src + t] : 0.0f;
-                if (t < hd) O[nh * hd + h * hd + t] = A[src + hd + t];
+                if (!packed_q && t < hd) O[nh * hd + h * hd + t] = A[src + hd + t];
                 float ss = simd_sum(v * v);
                 if (lane == 0u) sm[warp] = ss;
                 threadgroup_barrier(mem_flags::mem_threadgroup);

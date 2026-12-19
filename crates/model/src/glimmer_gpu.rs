@@ -10,7 +10,7 @@
 //!   + global NoPE `Q8_0` (or `F16`) KV cache (`7.07 KiB/tok` global -> fits 128K+ context on 32-64 GB UMA).
 
 use crate::flint::dequant_gguf_row;
-use crate::glimmer::GlimmerConfig;
+use crate::glimmer_vk::GlimmerConfig;
 use crate::sample::{sample as sample_logits, Rng, SampleCfg};
 use anyhow::{bail, Context, Result};
 use gguf::Gguf;

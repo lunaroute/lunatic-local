@@ -41,6 +41,8 @@ pub mod runtime;
 #[cfg(feature = "cuda")]
 pub mod tp;
 #[cfg(feature = "cuda")]
+pub mod vision;
+#[cfg(feature = "cuda")]
 pub mod weights;
 #[cfg(feature = "cuda")]
 pub mod whisper;
@@ -63,5 +65,7 @@ pub use qwen4::{PleModePref, Qwen4Cuda as Qwen4QscCuda, Qwen4CudaConfig};
 pub use qwen4_runner::Qwen4Cuda;
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
+#[cfg(feature = "cuda")]
+pub use vision::VisionEncoderCuda;
 #[cfg(feature = "cuda")]
 pub use whisper::WhisperCuda;

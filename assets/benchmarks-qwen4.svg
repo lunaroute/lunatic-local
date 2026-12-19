@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 485" width="880" height="485" role="img" aria-label="Qwen4-35B-A3B decode throughput: lunatic-local vs llama.cpp across NVIDIA CUDA and Apple Silicon Metal 4">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020" />
+      <stop offset="100%" stop-color="#111827" />
+    </linearGradient>
+    <linearGradient id="lunaticGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6366f1" />
+      <stop offset="100%" stop-color="#22d3ee" />
+    </linearGradient>
+    <style>
+      .title { font: 700 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f8fafc; }
+      .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #94a3b8; }
+      .legend { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e2e8f0; }
+      .hw { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f8fafc; }
+      .hwsub { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #64748b; }
+      .valHi { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #67e8f9; }
+      .valBase { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #94a3b8; }
+      .axis { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #64748b; }
+      .badgeTxt { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #34d399; }
+      .foot { font: 500 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #94a3b8; }
+      .footHi { font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e2e8f0; }
+    </style>
+  </defs>
+
+  <!-- Card background -->
+  <rect x="0" y="0" width="880" height="485" rx="14" fill="url(#bgGrad)" stroke="#1e293b" stroke-width="1.5" />
+
+  <!-- Header -->
+  <text x="32" y="40" class="title">Qwen4-35B-A3B (IQ4_XS) — lunatic-local vs. llama.cpp</text>
+  <text x="32" y="61" class="subtitle">Single-stream decode throughput (tokens/sec, higher is better · 100% lossless greedy parity)</text>
+
+  <!-- Legend -->
+  <rect x="32" y="79" width="14" height="12" rx="3" fill="url(#lunaticGrad)" />
+  <text x="52" y="89" class="legend">lunatic-local</text>
+  <rect x="160" y="79" width="14" height="12" rx="3" fill="#475569" />
+  <text x="180" y="89" class="legend">llama.cpp</text>
+
+  <!-- Vertical gridlines (x = 225 to 725 => 500px = 360 tok/s) -->
+  <g stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4">
+    <line x1="225" y1="108" x2="225" y2="418" stroke-dasharray="none" stroke="#334155" />
+    <line x1="363.9" y1="108" x2="363.9" y2="418" />
+    <line x1="502.8" y1="108" x2="502.8" y2="418" />
+    <line x1="641.7" y1="108" x2="641.7" y2="418" />
+  </g>
+  <text x="225" y="435" text-anchor="middle" class="axis">0</text>
+  <text x="363.9" y="435" text-anchor="middle" class="axis">100 t/s</text>
+  <text x="502.8" y="435" text-anchor="middle" class="axis">200 t/s</text>
+  <text x="641.7" y="435" text-anchor="middle" class="axis">300 t/s</text>
+
+  <!-- Row 1: 2x RTX 3090 -->
+  <g transform="translate(0, 114)">
+    <text x="210" y="16" text-anchor="end" class="hw">2× RTX 3090</text>
+    <text x="210" y="32" text-anchor="end" class="hwsub">CUDA · PCIe TP=2</text>
+    <rect x="225" y="2" width="467.4" height="17" rx="4" fill="url(#lunaticGrad)" />
+    <text x="701" y="15" class="valHi">336.5 t/s</text>
+    <rect x="225" y="23" width="182.6" height="13" rx="3.5" fill="#475569" />
+    <text x="416" y="34" class="valBase">131.5 t/s</text>
+    <rect x="782" y="7" width="68" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1" />
+    <text x="816" y="23" text-anchor="middle" class="badgeTxt">2.56×</text>
+  </g>
+
+  <!-- Row 2: 1x RTX 3090 -->
+  <g transform="translate(0, 165)">
+    <text x="210" y="16" text-anchor="end" class="hw">1× RTX 3090</text>
+    <text x="210" y="32" text-anchor="end" class="hwsub">CUDA · 24 GB</text>
+    <rect x="225" y="2" width="355.7" height="17" rx="4" fill="url(#lunaticGrad)" />
+    <text x="589" y="15" class="valHi">256.1 t/s</text>
+    <rect x="225" y="23" width="182.5" height="13" rx="3.5" fill="#475569" />
+    <text x="416" y="34" class="valBase">131.4 t/s</text>
+    <rect x="782" y="7" width="68" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1" />
+    <text x="816" y="23" text-anchor="middle" class="badgeTxt">1.95×</text>
+  </g>
+
+  <!-- Row 3: 2x RTX 5060 Ti 16GB -->
+  <g transform="translate(0, 216)">
+    <text x="210" y="16" text-anchor="end" class="hw">2× RTX 5060 Ti 16GB</text>
+    <text x="210" y="32" text-anchor="end" class="hwsub">CUDA · PCIe TP=2</text>
+    <rect x="225" y="2" width="304.2" height="17" rx="4" fill="url(#lunaticGrad)" />
+    <text x="538" y="15" class="valHi">219.0 t/s</text>
+    <rect x="225" y="23" width="120.7" height="13" rx="3.5" fill="#475569" />
+    <text x="354" y="34" class="valBase">86.9 t/s</text>
+    <rect x="782" y="7" width="68" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1" />
+    <text x="816" y="23" text-anchor="middle" class="badgeTxt">2.52×</text>
+  </g>
+
+  <!-- Row 4: 2x RTX A6000 -->
+  <g transform="translate(0, 267)">
+    <text x="210" y="16" text-anchor="end" class="hw">2× RTX A6000</text>
+    <text x="210" y="32" text-anchor="end" class="hwsub">CUDA · NVLink TP=2</text>
+    <rect x="225" y="2" width="299.6" height="17" rx="4" fill="url(#lunaticGrad)" />
+    <text x="533" y="15" class="valHi">215.7 t/s</text>
+    <rect x="225" y="23" width="154.2" height="13" rx="3.5" fill="#475569" />
+    <text x="388" y="34" class="valBase">111.0 t/s</text>
+    <rect x="782" y="7" width="68" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1" />
+    <text x="816" y="23" text-anchor="middle" class="badgeTxt">1.94×</text>
+  </g>
+
+  <!-- Row 5: 1x RTX A6000 -->
+  <g transform="translate(0, 318)">
+    <text x="210" y="16" text-anchor="end" class="hw">1× RTX A6000</text>
+    <text x="210" y="32" text-anchor="end" class="hwsub">CUDA · 48 GB</text>
+    <rect x="225" y="2" width="247.1" height="17" rx="4" fill="url(#lunaticGrad)" />
+    <text x="481" y="15" class="valHi">177.9 t/s</text>
+    <rect x="225" y="23" width="146.7" height="13" rx="3.5" fill="#475569" />
+    <text x="380" y="34" class="valBase">105.6 t/s</text>
+    <rect x="782" y="7" width="68" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1" />
+    <text x="816" y="23" text-anchor="middle" class="badgeTxt">1.69×</text>
+  </g>
+
+  <!-- Row 6: Apple M4 Max -->
+  <g transform="translate(0, 369)">
+    <text x="210" y="16" text-anchor="end" class="hw">Apple M4 Max</text>
+    <text x="210" y="32" text-anchor="end" class="hwsub">Metal 4 · 128 GB UMA</text>
+    <rect x="225" y="2" width="176.4" height="17" rx="4" fill="url(#lunaticGrad)" />
+    <text x="410" y="15" class="valHi">127.0 t/s</text>
+    <rect x="225" y="23" width="96.8" height="13" rx="3.5" fill="#475569" />
+    <text x="330" y="34" class="valBase">69.7 t/s</text>
+    <rect x="782" y="7" width="68" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1" />
+    <text x="816" y="23" text-anchor="middle" class="badgeTxt">1.82×</text>
+  </g>
+
+  <!-- Footer callout -->
+  <rect x="32" y="447" width="816" height="26" rx="6" fill="#0f172a" stroke="#1e293b" stroke-width="1" />
+  <text x="440" y="464" text-anchor="middle" class="foot">
+    Also: <tspan class="footHi">RTX 5090 NVFP4 + DFlash2</tspan> hits <tspan class="footHi">1,130 t/s</tspan> (c=1) / <tspan class="footHi">6,511 t/s</tspan> (c=64) · <tspan class="footHi">AMD RDNA 3.5 Vulkan</tspan> hits <tspan class="footHi">3.0× llama.cpp</tspan> ROCm/Vulkan prefill
+  </text>
+</svg>

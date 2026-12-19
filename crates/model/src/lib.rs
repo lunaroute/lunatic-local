@@ -16,10 +16,12 @@ pub mod dflash_gpu;
 #[cfg(feature = "vulkan")]
 pub mod dspark_gpu;
 pub mod flint;
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub mod glimmer;
+pub mod glimmer_vk;
 #[cfg(feature = "vulkan")]
 pub mod flint_gpu;
-pub mod glimmer;
-#[cfg(feature = "vulkan")]
+#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
 pub mod glimmer_gpu;
 pub mod forward;
 #[cfg(feature = "vulkan")]
@@ -56,7 +58,6 @@ pub mod suffix;
 #[cfg(feature = "vulkan")]
 mod qwen4_prefill;
 pub mod sample;
-#[cfg(feature = "vulkan")]
 pub mod vision;
 pub mod whisper;
 #[cfg(feature = "vulkan")]

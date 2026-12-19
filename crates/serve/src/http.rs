@@ -1090,8 +1090,9 @@ pub fn prepare_prompt(
                 "this model is a decision-only model; use /v1/decisions or /v1/systemone".into(),
             ));
         }
+        ModelDialect::Hunyuan => crate::Engine::render_chat_hunyuan(req.system.as_deref(), &req.messages),
+        ModelDialect::Glimmer => crate::Engine::render_chat_glimmer(req.system.as_deref(), &req.messages),
         ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
-        ModelDialect::Glimmer => crate::Engine::render_chat_glimmer_effort(req.system.as_deref(), &req.messages, effort),
         ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
     };
     let (ids, mm) = if images.is_empty() {
@@ -1104,7 +1105,7 @@ pub fn prepare_prompt(
         (est_ids, Some((prompt, images)))
     };
     let mut stops = vec![tok.eos()];
-    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint) {
+    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan) {
         stops.extend_from_slice(extra_stops);
     }
     let pred_text = parse_prediction_text(raw_body);
