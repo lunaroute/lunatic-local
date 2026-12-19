@@ -1412,7 +1412,10 @@ impl GlimmerCuda {
 
     pub fn verify_batch_greedy(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
         let m = toks.len();
-        ensure!((1..=GLIMMER_MAX_BURST_M).contains(&m), "verify_batch_greedy expects 1..=64 tokens, got {m}");
+        ensure!(
+            (1..=GLIMMER_MAX_BURST_M).contains(&m),
+            "verify_batch_greedy expects 1..={GLIMMER_MAX_BURST_M} tokens, got {m}"
+        );
         ensure!(pos0 + m <= self.ctx_cap, "GlimmerCuda verify context overflow: {} > {}", pos0 + m, self.ctx_cap);
         self.ctx.bind()?;
 
@@ -1587,7 +1590,10 @@ impl GlimmerCuda {
 
     fn verify_batch_logits(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<f32>> {
         let m = toks.len();
-        ensure!((1..=GLIMMER_MAX_BURST_M).contains(&m), "verify_batch_logits expects 1..=64 tokens, got {m}");
+        ensure!(
+            (1..=GLIMMER_MAX_BURST_M).contains(&m),
+            "verify_batch_logits expects 1..={GLIMMER_MAX_BURST_M} tokens, got {m}"
+        );
         ensure!(pos0 + m <= self.ctx_cap, "GlimmerCuda verify context overflow: {} > {}", pos0 + m, self.ctx_cap);
         self.ctx.bind()?;
 
