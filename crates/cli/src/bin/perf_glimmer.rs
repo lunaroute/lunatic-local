@@ -30,7 +30,9 @@ fn main() -> anyhow::Result<()> {
         get("--model").unwrap_or_else(|| "models/Muse-Glimmer-1.5-30B-NVFP4.gguf".into()),
     );
     let ctx: usize = get("--ctx").and_then(|s| s.parse().ok()).unwrap_or(32_768);
-    let chunk: usize = get("--chunk").and_then(|s| s.parse().ok()).unwrap_or(2048);
+    let chunk: usize = get("--chunk")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM);
     let n_gen: usize = get("--n-gen").and_then(|s| s.parse().ok()).unwrap_or(128);
     let pp: usize = get("--pp").and_then(|s| s.parse().ok()).unwrap_or(0);
     let kv_bf16 = has("--kv-bf16");

@@ -80,6 +80,7 @@ pub struct Tokenizer {
     tok_raw: Vec<Box<[u8]>>,
     /// special tokens (control/user-defined, len > 2), longest-first
     specials: Vec<(String, u32)>,
+    all_specials_lt: bool,
     /// exact special-token string -> id (for O(1) control token lookup)
     special_id_of: HashMap<String, u32>,
     tok_text: Vec<String>,
@@ -90,6 +91,7 @@ pub struct Tokenizer {
     is_tekken: bool,
     res: Vec<fancy_regex::Regex>,
     ignore_merges: bool,
+    seg_cache: std::sync::Mutex<Vec<(u64, String, Vec<u32>)>>,
 }
 
 impl Tokenizer {
@@ -217,6 +219,7 @@ impl Tokenizer {
             .collect::<std::result::Result<_, _>>()?;
         let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
             Self::build_fast_tables(&tokens, &id_of, &rank_of);
+        let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
         Ok(Self {
             id_of,
             rank_of,
@@ -226,6 +229,7 @@ impl Tokenizer {
             pair_merge,
             tok_raw,
             specials,
+            all_specials_lt,
             special_id_of,
             tok_text: tokens,
             bos,
@@ -235,6 +239,7 @@ impl Tokenizer {
             is_tekken: false,
             res,
             ignore_merges,
+            seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
         })
     }
 
@@ -328,6 +333,7 @@ impl Tokenizer {
         let eos = special_id_of.get("</s>").copied().unwrap_or(2);
         let res = vec![fancy_regex::Regex::new(pattern)?];
 
+        let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
         Ok(Self {
             id_of,
             rank_of: HashMap::new(),
@@ -337,6 +343,7 @@ impl Tokenizer {
             pair_merge: FxMap::default(),
             tok_raw,
             specials,
+            all_specials_lt,
             special_id_of,
             tok_text,
             bos,
@@ -346,6 +353,7 @@ impl Tokenizer {
             is_tekken: true,
             res,
             ignore_merges: true,
+            seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
         })
     }
 
@@ -594,6 +602,7 @@ impl Tokenizer {
             .collect::<std::result::Result<_, _>>()?;
         let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
             Self::build_fast_tables(&tok_text, &id_of, &rank_of);
+        let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
         Ok(Self {
             id_of,
             rank_of,
@@ -603,6 +612,7 @@ impl Tokenizer {
             pair_merge,
             tok_raw,
             specials,
+            all_specials_lt,
             special_id_of,
             tok_text,
             bos,
@@ -612,6 +622,7 @@ impl Tokenizer {
             is_tekken: false,
             res,
             ignore_merges,
+            seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
         })
     }
 
@@ -735,9 +746,30 @@ impl Tokenizer {
 
     /// earliest special-token match in text (longest on position ties)
     fn find_special(&self, text: &str) -> Option<(usize, usize, u32)> {
+        if self.specials.is_empty() || text.is_empty() {
+            return None;
+        }
+        if self.all_specials_lt {
+            let mut off = 0usize;
+            while let Some(rel) = text[off..].find('<') {
+                let p = off + rel;
+                let tail = &text[p..];
+                for (s, id) in &self.specials {
+                    if tail.starts_with(s.as_str()) {
+                        return Some((p, p + s.len(), *id));
+                    }
+                }
+                off = p + 1;
+            }
+            return None;
+        }
         let mut best: Option<(usize, usize, u32)> = None;
         for (s, id) in &self.specials {
-            if let Some(pos) = text.find(s.as_str()) {
+            let search_in = match best {
+                Some((bp, _, _)) => &text[..(bp + s.len()).min(text.len())],
+                None => text,
+            };
+            if let Some(pos) = search_in.find(s.as_str()) {
                 let better = match best {
                     None => true,
                     Some((bp, be, _)) => pos < bp || (pos == bp && s.len() > be - bp),
@@ -837,7 +869,7 @@ impl Tokenizer {
         }
     }
 
-    fn encode_plain(&self, text: &str, res: &[fancy_regex::Regex], out: &mut Vec<u32>) -> Result<()> {
+    fn encode_plain_serial(&self, text: &str, res: &[fancy_regex::Regex], out: &mut Vec<u32>) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -912,6 +944,99 @@ impl Tokenizer {
         }
         for (seg, _) in pieces {
             emit_seg(seg, out)?;
+        }
+        Ok(())
+    }
+
+    fn encode_plain(&self, text: &str, res: &[fancy_regex::Regex], out: &mut Vec<u32>) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let cacheable = text.len() >= 1024 && text.len() <= 1_048_576;
+        let h = if cacheable {
+            let mut fx = FxHasher::default();
+            fx.write(text.as_bytes());
+            fx.finish()
+        } else {
+            0
+        };
+        if cacheable {
+            if let Ok(mut guard) = self.seg_cache.lock() {
+                if let Some(pos) = guard.iter().position(|(eh, es, _)| *eh == h && es == text) {
+                    let entry = guard.remove(pos);
+                    out.extend_from_slice(&entry.2);
+                    guard.push(entry);
+                    return Ok(());
+                }
+            }
+        }
+
+        let start_len = out.len();
+
+        // Parallel newline-boundary chunking for long single-regex spans (`PRE_QWEN35` / `PRE_GPT4O`):
+        // Splitting right after `\n` when the next byte is an ASCII letter (`a-zA-Z`) or `'#'` is 100%
+        // regex-boundary invariant because `[\r\n]+` / `[^\s\p{L}\p{N}]+[\r\n/]*` never consume a trailing letter or `'#'`!
+        let mut did_par = false;
+        let par_ok = res.len() == 1
+            && text.len() >= 16_384
+            && std::env::var("LUNATIC_PAR_BPE").ok().as_deref() != Some("0");
+        if par_ok {
+            let n_thr = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(2, 16)
+                .min(text.len() / 4096);
+            if n_thr >= 2 {
+                let bytes = text.as_bytes();
+                let mut splits = Vec::with_capacity(n_thr + 1);
+                splits.push(0usize);
+                for ti in 1..n_thr {
+                    let mut idx = (text.len() * ti) / n_thr;
+                    while idx + 1 < bytes.len() {
+                        if bytes[idx] == b'\n' && (bytes[idx + 1].is_ascii_alphabetic() || bytes[idx + 1] == b'#') {
+                            idx += 1;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    if idx > *splits.last().unwrap() && idx < bytes.len() {
+                        splits.push(idx);
+                    }
+                }
+                splits.push(bytes.len());
+                if splits.len() >= 3 {
+                    let parts: Result<Vec<Vec<u32>>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = splits
+                            .windows(2)
+                            .map(|w| {
+                                let sub = &text[w[0]..w[1]];
+                                s.spawn(move || {
+                                    let mut loc = Vec::with_capacity(sub.len() / 3);
+                                    self.encode_plain_serial(sub, res, &mut loc)?;
+                                    Ok::<Vec<u32>, anyhow::Error>(loc)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|jh| jh.join().unwrap()).collect()
+                    });
+                    for part in parts? {
+                        out.extend_from_slice(&part);
+                    }
+                    did_par = true;
+                }
+            }
+        }
+
+        if !did_par {
+            self.encode_plain_serial(text, res, out)?;
+        }
+        if cacheable {
+            let seg_toks = out[start_len..].to_vec();
+            if let Ok(mut guard) = self.seg_cache.lock() {
+                if guard.len() >= 16 {
+                    guard.remove(0);
+                }
+                guard.push((h, text.to_string(), seg_toks));
+            }
         }
         Ok(())
     }

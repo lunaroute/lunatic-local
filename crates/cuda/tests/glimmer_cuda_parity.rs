@@ -713,3 +713,39 @@ fn glimmer_dflash2_nvfp4_block16_greedy_burst_and_prefix_parity() -> Result<()> 
 
     Ok(())
 }
+
+#[test]
+fn glimmer_racecheck_all_kernels_smoke() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("glimmer_rc.gguf");
+    let qsc_p = tmp.path().join("glimmer_rc.qsc");
+    let df_p = tmp.path().join("dflash_rc.gguf");
+    let df_qsc_p = tmp.path().join("dflash_rc.qsc");
+
+    // 4-layer target (3 SWA + 1 Global) + 2-layer DFlash-2 (`H = 1024` exercises `m1_4row`, `m16`, `w4a4`, and all 18 `gl_*` kernels)
+    write_glimmer_gguf(&gguf_p, 4, 1024, 1024, 32, 2, 128, 32, 512, Canonical::Nvfp4, false)?;
+    write_glimmer_dflash2_gguf(&df_p, 2, 1024, 1024, 32, 8, 128, 32, 512, &[1, 4], Canonical::Nvfp4)?;
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    let mut eng = GlimmerCuda::open_default(&g, &sc, 128, 32, false, Some((&dg, &dsc)), 15, Some(0))?;
+    // 1. Prefill M = 20 (> 16 -> FA2 prefill + W4A4 sm_120a FFN + DFlash-2 commit_taps)
+    let prompt: Vec<u32> = (1..=20).collect();
+    // 2. Speculative DFlash-2 propose_block(16) + verify_batch(16)
+    let (out, st) = eng.chat_stream_with_prediction(&prompt, 4, None, None, &[], &mut |_| true)?;
+    assert_eq!(out.len(), 4);
+    assert!(st.rounds >= 1);
+    // 3. M = 1 step (`qsc_gemv_nvfp4_m1_4row` + `gl_attn_gqa16_tc_part` M=1)
+    let pos = eng.pos();
+    let t1 = eng.step_m1(out[3], pos)?;
+    assert!(t1 < 512);
+    Ok(())
+}

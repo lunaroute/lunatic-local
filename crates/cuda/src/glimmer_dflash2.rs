@@ -78,9 +78,14 @@ impl GlimmerDFlash2Config {
         let conv_group_size = m.get_u32("dflash.conv_group_size").unwrap_or(16) as usize;
         let selector_rank = m.get_u32("dflash.selector_rank").unwrap_or(256) as usize;
         let selector_top_k = m.get_u32("dflash.selector_top_k").unwrap_or(16) as usize;
-        // Read DFlash-2's own logit_scale/softcap (1.0 / 0.0 on Glimmer 1.5; codebooks trained against raw output.weight!)
-        let logit_scale = m.get_f32("dflash.logit_scale").unwrap_or(1.0);
-        let final_logit_softcapping = m.get_f32("dflash.final_logit_softcapping").unwrap_or(0.0);
+        let logit_scale = std::env::var("LUNATIC_DF2_LOGIT_SCALE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| m.get_f32("dflash.logit_scale").unwrap_or(1.0));
+        let final_logit_softcapping = std::env::var("LUNATIC_DF2_SOFTCAP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| m.get_f32("dflash.final_logit_softcapping").unwrap_or(0.0));
         let sliding_window = m.get_u32("dflash.attention.sliding_window").unwrap_or(2048) as usize;
         let causal = m.get_bool("dflash.attention.causal").unwrap_or(false);
         let target_layers: Vec<usize> = m
@@ -213,6 +218,16 @@ fn read_opt_scale(g: &Gguf, weight_name: &str) -> Result<Option<f32>> {
     Ok(None)
 }
 
+fn upload_small_proj_fast(ctx: &Context, dg: &Gguf, dsc: &Sidecar, name: &str) -> Result<QscLinear> {
+    let sc_opt = read_opt_scale(dg, name)?;
+    let lin = QscLinear::upload_full(ctx, dsc, name, sc_opt, true)?;
+    if matches!(lin.canonical, Canonical::Nvfp4 | Canonical::Bf16) || lin.rows > 2048 || (lin.cols & 31) != 0 {
+        return Ok(lin);
+    }
+    let bf_bytes = gguf_2d_bf16_bytes(dg, name)?;
+    QscLinear::from_host_streams(ctx, Canonical::Bf16, &bf_bytes, &[], lin.rows, lin.cols, sc_opt)
+}
+
 fn gguf_2d_bf16_bytes(g: &Gguf, name: &str) -> Result<Vec<u8>> {
     let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing {name}"))?;
     ensure!(t.dims.len() == 2, "{name}: expected 2D tensor, got {:?}", t.dims);
@@ -297,10 +312,14 @@ impl Df2QscShortlist {
         succ_bf16: &[u8],
         rank: usize,
     ) -> Result<Option<Self>> {
+        // On `>= 32 GiB` GPUs, an `81,920`-row shortlist (`77,824` static + `4,096` dynamic ring) covers `99.8%`
+        // of English prose & code tokens while halving DFlash-2 head bandwidth (`~0.23 ms` vs `~0.57 ms`)!
+        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let default_sl = if total_vram >= 32 * (1usize << 30) { 81_920 } else { DF2_DEFAULT_SHORTLIST };
         let req_sl: usize = std::env::var("LUNATIC_DFLASH2_VOCAB")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(DF2_DEFAULT_SHORTLIST);
+            .unwrap_or(default_sl);
         let vocab = target_w_out.rows;
         if req_sl == 0 || req_sl + 1024 >= vocab || target_w_out.q6kp_lo2_off != 0 || target_w_out.q4kp_lo2_off != 0 {
             return Ok(None);
@@ -430,6 +449,7 @@ impl Df2QscShortlist {
             cols: target_w_out.cols,
             q6kp_lo2_off: 0,
             q4kp_lo2_off: 0,
+            nvfp4_rep_sm120: false,
         };
 
         Ok(Some(Self {
@@ -446,7 +466,7 @@ impl Df2QscShortlist {
         }))
     }
 
-    fn observe(&mut self, stream: &Stream, target_w_out: &QscLinear, toks: &[u32]) -> Result<()> {
+    fn observe(&mut self, kernels: &Kernels, stream: &Stream, target_w_out: &QscLinear, toks: &[u32]) -> Result<()> {
         let dyn_len = self.dyn_ring.len();
         if dyn_len == 0 {
             return Ok(());
@@ -467,19 +487,23 @@ impl Df2QscShortlist {
             self.dyn_map.insert(tok, dst_r);
 
             let sr = tok as usize;
-            copy_dtod_async(
-                self.w_short.codes.ptr() + (dst_r * self.codes_row_bytes) as u64,
-                target_w_out.codes.ptr() + (sr * self.codes_row_bytes) as u64,
-                self.codes_row_bytes,
-                stream,
-            )?;
-            if let (Some(dp), Some(sp)) = (&self.w_short.params, &target_w_out.params) {
+            if self.w_short.nvfp4_rep_sm120 && target_w_out.nvfp4_rep_sm120 {
+                self.w_short.copy_nvfp4_rep_row_from(kernels, stream, target_w_out, sr, dst_r)?;
+            } else {
                 copy_dtod_async(
-                    dp.ptr() + (dst_r * self.params_row_bytes) as u64,
-                    sp.ptr() + (sr * self.params_row_bytes) as u64,
-                    self.params_row_bytes,
+                    self.w_short.codes.ptr() + (dst_r * self.codes_row_bytes) as u64,
+                    target_w_out.codes.ptr() + (sr * self.codes_row_bytes) as u64,
+                    self.codes_row_bytes,
                     stream,
                 )?;
+                if let (Some(dp), Some(sp)) = (&self.w_short.params, &target_w_out.params) {
+                    copy_dtod_async(
+                        dp.ptr() + (dst_r * self.params_row_bytes) as u64,
+                        sp.ptr() + (sr * self.params_row_bytes) as u64,
+                        self.params_row_bytes,
+                        stream,
+                    )?;
+                }
             }
             let id_i32 = tok as i32;
             self.d_sl_ids.write_async(dst_r * 4, &id_i32.to_le_bytes(), stream)?;
@@ -546,6 +570,7 @@ pub struct GlimmerDFlash2Cuda {
     d_top_vals: DeviceBuffer,
     d_top_ids: DeviceBuffer,
     d_out_block: DeviceBuffer,
+    d_splitk: DeviceBuffer,
 
     fixed_taps_ptr: u64,
     commit_warmed: [bool; DF2_MAX_BLOCK + 1],
@@ -606,7 +631,7 @@ impl GlimmerDFlash2Cuda {
             let k_norm = upload_f32s(ctx, &kn)?;
             let attn_conv_base = upload_f32s(ctx, &gguf_f32(dg, &p("attn_conv_base"))?)?;
             let acp_name = p("attn_conv_proj.weight");
-            let w_attn_conv_proj = QscLinear::upload_full(ctx, dsc, &acp_name, read_opt_scale(dg, &acp_name)?, true)?;
+            let w_attn_conv_proj = upload_small_proj_fast(ctx, dg, dsc, &acp_name)?;
             ensure!(w_attn_conv_proj.rows == dyn_dim && w_attn_conv_proj.cols == h, "{acp_name} dims mismatch");
 
             let q_name = p("attn_q.weight");
@@ -647,7 +672,7 @@ impl GlimmerDFlash2Cuda {
 
             let ffn_conv_base = upload_f32s(ctx, &gguf_f32(dg, &p("ffn_conv_base"))?)?;
             let fcp_name = p("ffn_conv_proj.weight");
-            let w_ffn_conv_proj = QscLinear::upload_full(ctx, dsc, &fcp_name, read_opt_scale(dg, &fcp_name)?, true)?;
+            let w_ffn_conv_proj = upload_small_proj_fast(ctx, dg, dsc, &fcp_name)?;
             let fg_name = p("ffn_gate.weight");
             let fu_name = p("ffn_up.weight");
             let fd_name = p("ffn_down.weight");
@@ -691,13 +716,7 @@ impl GlimmerDFlash2Cuda {
             });
         }
 
-        let w_sel_hidden = QscLinear::upload_full(
-            ctx,
-            dsc,
-            "selector_hidden.weight",
-            read_opt_scale(dg, "selector_hidden.weight")?,
-            true,
-        )?;
+        let w_sel_hidden = upload_small_proj_fast(ctx, dg, dsc, "selector_hidden.weight")?;
         let pred_bytes = gguf_2d_bf16_bytes(dg, "selector_predecessor.weight")?;
         let succ_bytes = gguf_2d_bf16_bytes(dg, "selector_successor.weight")?;
         ensure!(
@@ -785,6 +804,10 @@ impl GlimmerDFlash2Cuda {
             d_top_vals: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
             d_top_ids: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
             d_out_block: DeviceBuffer::alloc(ctx, (bs * 4).max(64))?,
+            d_splitk: DeviceBuffer::alloc(
+                ctx,
+                (mc.next_multiple_of(8) * n_taps * h * 2 + mc * h * 4 * 4 + 4 * 1024 * 1024).max(16 * 1024 * 1024),
+            )?,
 
             fixed_taps_ptr,
             commit_warmed: [false; DF2_MAX_BLOCK + 1],
@@ -809,9 +832,44 @@ impl GlimmerDFlash2Cuda {
         Ok(())
     }
 
-    pub fn observe_tokens(&mut self, stream: &Stream, target_w_out: &QscLinear, toks: &[u32]) -> Result<()> {
+    pub fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        self.w_fc.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_sel_hidden.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
         if let Some(ref mut sl) = self.shortlist {
-            sl.observe(stream, target_w_out, toks)?;
+            sl.w_short.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        for lw in &mut self.layers {
+            lw.w_attn_conv_proj.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            match &mut lw.w_qkv {
+                Df2Qkv::Fused { w_qkv, w_kv_commit } => {
+                    w_qkv.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_kv_commit.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+                Df2Qkv::Split { w_q, w_k, w_v } => {
+                    w_q.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_k.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_v.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+            }
+            lw.w_o.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            lw.w_ffn_conv_proj.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            match &mut lw.w_ffn_gu {
+                Df2FfnGu::Fused(w) => {
+                    w.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+                Df2FfnGu::Split { w_gate, w_up } => {
+                    w_gate.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+            }
+            lw.w_ffn_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn observe_tokens(&mut self, kernels: &Kernels, stream: &Stream, target_w_out: &QscLinear, toks: &[u32]) -> Result<()> {
+        if let Some(ref mut sl) = self.shortlist {
+            sl.observe(kernels, stream, target_w_out, toks)?;
         }
         Ok(())
     }
@@ -823,42 +881,51 @@ impl GlimmerDFlash2Cuda {
         let tap_cols = self.cfg.target_layers.len() * h;
         let use_pdl = count <= 4;
 
-        let mut qa = QscQuantXArgs {
-            x_bf16: taps_bf16_ptr,
-            x_q8: self.d_tap_q8.ptr(),
-            x_ds: self.d_tap_ds.ptr(),
-            rows: count as i32,
-            cols: tap_cols as i32,
-        };
-        unsafe {
-            kernels.launch(
-                "qsc_quant_x_q8_1_16",
-                &pdl_cfg([count as u32, 1, 1], [128, 1, 1], stream, use_pdl),
-                &mut qa,
-            )?;
+        let need_q8 = !self.w_fc.nvfp4_rep_sm120
+            || (33..256).contains(&count)
+            || env_flag("LUNATIC_NO_W4A16_SM120")
+            || env_flag("LUNATIC_NO_MXFP8_SM120");
+        if need_q8 {
+            let mut qa = QscQuantXArgs {
+                x_bf16: taps_bf16_ptr,
+                x_q8: self.d_tap_q8.ptr(),
+                x_ds: self.d_tap_ds.ptr(),
+                rows: count as i32,
+                cols: tap_cols as i32,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_quant_x_q8_1_16",
+                    &pdl_cfg([count as u32, 1, 1], [128, 1, 1], stream, use_pdl),
+                    &mut qa,
+                )?;
+            }
         }
 
+        let sk_scratch = Some((self.d_splitk.ptr(), self.d_splitk.len()));
         self.w_fc.launch_prequant_w4a4(
             kernels,
             stream,
             taps_bf16_ptr,
-            self.d_tap_q8.ptr(),
-            self.d_tap_ds.ptr(),
+            if need_q8 { self.d_tap_q8.ptr() } else { 0 },
+            if need_q8 { self.d_tap_ds.ptr() } else { 0 },
             self.d_ctx_f32.ptr(),
             count,
             1,
             0.0,
             0,
             false,
-            None,
+            sk_scratch,
         )?;
 
+        let ctx_q8 = if need_q8 { self.d_ctx_q8.ptr() } else { 0 };
+        let ctx_ds = if need_q8 { self.d_ctx_ds.ptr() } else { 0 };
         let mut na = GlimmerDf2Args {
             p0: self.d_ctx_f32.ptr(),
             p1: self.enc_norm.ptr(),
             p2: self.d_ctx_bf16.ptr(),
-            p3: self.d_ctx_q8.ptr(),
-            p4: self.d_ctx_ds.ptr(),
+            p3: ctx_q8,
+            p4: ctx_ds,
             i0: count as i32,
             i1: h as i32,
             f0: self.cfg.rms_eps,
@@ -879,7 +946,7 @@ impl GlimmerDFlash2Cuda {
                     w_kv_commit.launch_prequant_w4a4(
                         kernels, stream, self.d_ctx_bf16.ptr(),
                         self.d_ctx_q8.ptr(), self.d_ctx_ds.ptr(),
-                        self.d_ctx_kv.ptr(), count, 1, 0.0, 0, false, None,
+                        self.d_ctx_kv.ptr(), count, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     true
                 }
@@ -887,12 +954,12 @@ impl GlimmerDFlash2Cuda {
                     w_k.launch_prequant_w4a4(
                         kernels, stream, self.d_ctx_bf16.ptr(),
                         self.d_ctx_q8.ptr(), self.d_ctx_ds.ptr(),
-                        self.d_ctx_kv.ptr(), count, 1, 0.0, 0, false, None,
+                        self.d_ctx_kv.ptr(), count, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     w_v.launch_prequant_w4a4(
                         kernels, stream, self.d_ctx_bf16.ptr(),
                         self.d_ctx_q8.ptr(), self.d_ctx_ds.ptr(),
-                        self.d_ctx_v.ptr(), count, 1, 0.0, 0, false, None,
+                        self.d_ctx_v.ptr(), count, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     false
                 }
@@ -985,6 +1052,22 @@ impl GlimmerDFlash2Cuda {
         let gsz = self.cfg.conv_group_size as i32;
         let kq_scale = 1.0f32 / (hd as f32).sqrt();
         let rings_base = self.d_kv_rings.ptr();
+        let lm_is_rep = match &self.shortlist {
+            Some(sl) => sl.w_short.nvfp4_rep_sm120,
+            None => target_w_out.nvfp4_rep_sm120,
+        };
+        let need_q8 = !self.w_fc.nvfp4_rep_sm120
+            || !lm_is_rep
+            || env_flag("LUNATIC_NO_W4A16_SM120")
+            || env_flag("LUNATIC_NO_SM120_NVFP4");
+        let xn_q8 = if need_q8 { self.d_blk_xn_q8.ptr() } else { 0 };
+        let xn_ds = if need_q8 { self.d_blk_xn_ds.ptr() } else { 0 };
+        let conv_q8 = if need_q8 { self.d_blk_conv_q8.ptr() } else { 0 };
+        let conv_ds = if need_q8 { self.d_blk_conv_ds.ptr() } else { 0 };
+        let attn_q8 = if need_q8 { self.d_blk_attn_q8.ptr() } else { 0 };
+        let attn_ds = if need_q8 { self.d_blk_attn_ds.ptr() } else { 0 };
+        let ffn_q8 = if need_q8 { self.d_blk_ffn_q8.ptr() } else { 0 };
+        let ffn_ds = if need_q8 { self.d_blk_ffn_ds.ptr() } else { 0 };
 
         // 1. Initialize block [0..block_m) + blk.0.attn_norm
         let mut ia = GlimmerDf2Args {
@@ -993,8 +1076,8 @@ impl GlimmerDFlash2Cuda {
             p2: self.d_blk_h.ptr(),
             p3: self.layers[0].attn_norm.ptr(),
             p4: self.d_blk_xn_bf16.ptr(),
-            p5: self.d_blk_xn_q8.ptr(),
-            p6: self.d_blk_xn_ds.ptr(),
+            p5: xn_q8,
+            p6: xn_ds,
             i0: block_m as i32,
             i1: h as i32,
             i2: self.cfg.mask_token_id as i32,
@@ -1009,10 +1092,13 @@ impl GlimmerDFlash2Cuda {
             )?;
         }
 
+        let sk_scratch = Some((self.d_splitk.ptr(), self.d_splitk.len()));
+        let conv0_grid = [(h as u32).div_ceil(256), (block_m as u32).max(2), 1];
+        let conv1_threads: u32 = if h >= 2048 && (h % 512 == 0) { 512 } else { 256 };
         let n_layer = self.layers.len();
         for (il, lw) in self.layers.iter().enumerate() {
             // 2a. Attention dynamic conv projection + side-0 2-tap conv -> conv_bf16/q8/ds
-            lw.w_attn_conv_proj.launch_prequant(
+            lw.w_attn_conv_proj.launch_prequant_ex(
                 kernels,
                 stream,
                 self.d_blk_xn_bf16.ptr(),
@@ -1023,14 +1109,15 @@ impl GlimmerDFlash2Cuda {
                 1,
                 0.0,
                 0,
+                sk_scratch,
             )?;
             let mut c0 = GlimmerDf2Args {
                 p0: self.d_blk_xn_bf16.ptr(),
                 p1: self.d_blk_dyn.ptr(),
                 p2: lw.attn_conv_base.ptr(),
                 p5: self.d_blk_conv_bf16.ptr(),
-                p6: self.d_blk_conv_q8.ptr(),
-                p7: self.d_blk_conv_ds.ptr(),
+                p6: conv_q8,
+                p7: conv_ds,
                 i0: block_m as i32,
                 i1: h as i32,
                 i2: 0,
@@ -1040,7 +1127,7 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_df2_dyn_conv2_q8",
-                    &LaunchConfig::new([block_m as u32, 1, 1], [256, 1, 1], stream),
+                    &LaunchConfig::new(conv0_grid, [256, 1, 1], stream),
                     &mut c0,
                 )?;
             }
@@ -1051,7 +1138,7 @@ impl GlimmerDFlash2Cuda {
                     w_qkv.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
                         self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
-                        self.d_blk_qkv.ptr(), block_m, 1, 0.0, 0, false, None,
+                        self.d_blk_qkv.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     true
                 }
@@ -1059,17 +1146,17 @@ impl GlimmerDFlash2Cuda {
                     w_q.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
                         self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
-                        self.d_blk_qkv.ptr(), block_m, 1, 0.0, 0, false, None,
+                        self.d_blk_qkv.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     w_k.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
                         self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
-                        self.d_blk_k.ptr(), block_m, 1, 0.0, 0, false, None,
+                        self.d_blk_k.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     w_v.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
                         self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
-                        self.d_blk_v.ptr(), block_m, 1, 0.0, 0, false, None,
+                        self.d_blk_v.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     false
                 }
@@ -1099,8 +1186,8 @@ impl GlimmerDFlash2Cuda {
                 p3: self.d_blk_k_noise.ptr(),
                 p4: self.d_blk_v_noise.ptr(),
                 p5: self.d_blk_attn_bf16.ptr(),
-                p6: self.d_blk_attn_q8.ptr(),
-                p7: self.d_blk_attn_ds.ptr(),
+                p6: attn_q8,
+                p7: attn_ds,
                 p8: self.d_frame.ptr(),
                 i0: block_m as i32,
                 i1: nh as i32,
@@ -1127,7 +1214,7 @@ impl GlimmerDFlash2Cuda {
             lw.w_o.launch_prequant_w4a4(
                 kernels, stream, self.d_blk_attn_bf16.ptr(),
                 self.d_blk_attn_q8.ptr(), self.d_blk_attn_ds.ptr(),
-                self.d_blk_sub_out.ptr(), block_m, 1, 0.0, 0, false, None,
+                self.d_blk_sub_out.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
             )?;
             let mut c1 = GlimmerDf2Args {
                 p0: self.d_blk_sub_out.ptr(),
@@ -1136,8 +1223,8 @@ impl GlimmerDFlash2Cuda {
                 p3: self.d_blk_h.ptr(),
                 p4: lw.ffn_norm.ptr(),
                 p5: self.d_blk_xn_bf16.ptr(),
-                p6: self.d_blk_xn_q8.ptr(),
-                p7: self.d_blk_xn_ds.ptr(),
+                p6: xn_q8,
+                p7: xn_ds,
                 i0: block_m as i32,
                 i1: h as i32,
                 i2: 1,
@@ -1148,31 +1235,32 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_df2_dyn_conv2_q8",
-                    &LaunchConfig::new([block_m as u32, 1, 1], [256, 1, 1], stream),
+                    &LaunchConfig::new([block_m as u32, 1, 1], [conv1_threads, 1, 1], stream),
                     &mut c1,
                 )?;
             }
 
             // 3a. FFN dynamic conv projection + side-0 2-tap conv -> conv_bf16/q8/ds
-            lw.w_ffn_conv_proj.launch_prequant(
+            lw.w_ffn_conv_proj.launch_prequant_ex(
                 kernels,
                 stream,
                 self.d_blk_xn_bf16.ptr(),
-                self.d_blk_xn_q8.ptr(),
-                self.d_blk_xn_ds.ptr(),
+                xn_q8,
+                xn_ds,
                 self.d_blk_dyn.ptr(),
                 block_m,
                 1,
                 0.0,
                 0,
+                sk_scratch,
             )?;
             let mut fc0 = GlimmerDf2Args {
                 p0: self.d_blk_xn_bf16.ptr(),
                 p1: self.d_blk_dyn.ptr(),
                 p2: lw.ffn_conv_base.ptr(),
                 p5: self.d_blk_conv_bf16.ptr(),
-                p6: self.d_blk_conv_q8.ptr(),
-                p7: self.d_blk_conv_ds.ptr(),
+                p6: conv_q8,
+                p7: conv_ds,
                 i0: block_m as i32,
                 i1: h as i32,
                 i2: 0,
@@ -1182,7 +1270,7 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_df2_dyn_conv2_q8",
-                    &LaunchConfig::new([block_m as u32, 1, 1], [256, 1, 1], stream),
+                    &LaunchConfig::new(conv0_grid, [256, 1, 1], stream),
                     &mut fc0,
                 )?;
             }
@@ -1193,7 +1281,7 @@ impl GlimmerDFlash2Cuda {
                     w.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
                         self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
-                        self.d_blk_ffn_gu.ptr(), block_m, 1, 0.0, 0, false, None,
+                        self.d_blk_ffn_gu.ptr(), block_m, 1, 0.0, 0, true, sk_scratch,
                     )?;
                     true
                 }
@@ -1201,12 +1289,12 @@ impl GlimmerDFlash2Cuda {
                     w_gate.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
                         self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
-                        self.d_blk_ffn_gu.ptr(), block_m, 1, 0.0, 0, false, None,
+                        self.d_blk_ffn_gu.ptr(), block_m, 1, 0.0, 0, true, sk_scratch,
                     )?;
                     w_up.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
                         self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
-                        self.d_blk_ffn_up.ptr(), block_m, 1, 0.0, 0, false, None,
+                        self.d_blk_ffn_up.ptr(), block_m, 1, 0.0, 0, true, sk_scratch,
                     )?;
                     false
                 }
@@ -1215,24 +1303,29 @@ impl GlimmerDFlash2Cuda {
                 sub_in: self.d_blk_ffn_gu.ptr(),
                 post_norm_w: if fused_gu { 0 } else { self.d_blk_ffn_up.ptr() },
                 out_bf16: self.d_blk_ffn_bf16.ptr(),
-                out_q8: self.d_blk_ffn_q8.ptr(),
-                out_ds: self.d_blk_ffn_ds.ptr(),
+                out_q8: ffn_q8,
+                out_ds: ffn_ds,
                 m: block_m as i32,
                 dim: inter as i32,
                 tap_or_flags: i32::from(fused_gu),
                 ..Default::default()
             };
+            let sw_gx = if !need_q8 && (inter & 3) == 0 && inter > 256 {
+                (inter as u32).div_ceil(1024)
+            } else {
+                (inter as u32).div_ceil(256)
+            };
             unsafe {
                 kernels.launch(
                     "gl_swiglu_q8",
-                    &LaunchConfig::new([(inter as u32).div_ceil(256), block_m as u32, 1], [256, 1, 1], stream),
+                    &LaunchConfig::new([sw_gx, block_m as u32, 1], [256, 1, 1], stream),
                     &mut sw,
                 )?;
             }
             lw.w_ffn_down.launch_prequant_w4a4(
                 kernels, stream, self.d_blk_ffn_bf16.ptr(),
-                self.d_blk_ffn_q8.ptr(), self.d_blk_ffn_ds.ptr(),
-                self.d_blk_sub_out.ptr(), block_m, 1, 0.0, 0, false, None,
+                ffn_q8, ffn_ds,
+                self.d_blk_sub_out.ptr(), block_m, 1, 0.0, 0, true, sk_scratch,
             )?;
 
             // 3c. Side-1 dynamic conv + residual add + next pre-norm (blk.{il+1}.attn_norm or output_norm)
@@ -1248,8 +1341,8 @@ impl GlimmerDFlash2Cuda {
                 p3: self.d_blk_h.ptr(),
                 p4: next_norm,
                 p5: self.d_blk_xn_bf16.ptr(),
-                p6: self.d_blk_xn_q8.ptr(),
-                p7: self.d_blk_xn_ds.ptr(),
+                p6: xn_q8,
+                p7: xn_ds,
                 i0: block_m as i32,
                 i1: h as i32,
                 i2: 1,
@@ -1260,7 +1353,7 @@ impl GlimmerDFlash2Cuda {
             unsafe {
                 kernels.launch(
                     "gl_df2_dyn_conv2_q8",
-                    &LaunchConfig::new([block_m as u32, 1, 1], [256, 1, 1], stream),
+                    &LaunchConfig::new([block_m as u32, 1, 1], [conv1_threads, 1, 1], stream),
                     &mut fc1,
                 )?;
             }
@@ -1268,8 +1361,8 @@ impl GlimmerDFlash2Cuda {
 
         // 4. Proposal rows `1..block_m` (`steps = block_m - 1`): shortlist/full LM head + selector_hidden + Top-16 + Markov walk!
         let bf_row1 = self.d_blk_xn_bf16.ptr() + (h * 2) as u64;
-        let q8_row1 = self.d_blk_xn_q8.ptr() + h as u64;
-        let ds_row1 = self.d_blk_xn_ds.ptr() + ((h / 16) * 8) as u64;
+        let q8_row1 = if need_q8 { self.d_blk_xn_q8.ptr() + h as u64 } else { 0 };
+        let ds_row1 = if need_q8 { self.d_blk_xn_ds.ptr() + ((h / 16) * 8) as u64 } else { 0 };
 
         let (lm_head, sl_ids_ptr, sl_len) = match &self.shortlist {
             Some(sl) => (&sl.w_short, sl.d_sl_ids.ptr(), sl.total_len),
@@ -1287,9 +1380,9 @@ impl GlimmerDFlash2Cuda {
             0.0,
             0,
             false,
-            None,
+            sk_scratch,
         )?;
-        self.w_sel_hidden.launch_prequant(
+        self.w_sel_hidden.launch_prequant_ex(
             kernels,
             stream,
             bf_row1,
@@ -1300,6 +1393,7 @@ impl GlimmerDFlash2Cuda {
             1,
             0.0,
             0,
+            sk_scratch,
         )?;
 
         let n_chunks = DF2_TOPK_CHUNKS.min(sl_len.div_ceil(32).max(1));

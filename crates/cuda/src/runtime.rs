@@ -473,7 +473,7 @@ impl DeviceBuffer {
         }
         let _g = CtxGuard::push(self.ctx.raw())?;
         check(
-            sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src as *const c_void, len, stream.raw()),
+            unsafe { sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src as *const c_void, len, stream.raw()) },
             "cuMemcpyHtoDAsync_v2",
         )
     }
@@ -859,6 +859,8 @@ impl Module {
             || name.starts_with("vit_fa_hmma_")
             || name.starts_with("nd_seg_fa_hmma_")
             || name == "fl_attn_prefill_tc"
+            || name == "gl_attn_prefill_tc"
+            || name == "gl_attn_prefill_q8_tc"
             || name == "ink2_w8a16_hmma_bf16_128x128"
             || name == "ink2_nvfp4_w13_swiglu"
             || name == "ink2_nvfp4_w2"
