@@ -137,6 +137,32 @@ This measures warmed, single-request end-to-end tokens/s including prefill and H
 
 ---
 
+## Benchmarks (NVIDIA RTX PRO 6000 — 96 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
+
+Measured on `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB` GDDR7, CC `12.0` / `sm_120a`, driver `620.70.10`, CUDA `13.2`, `0` `cuBLAS`/`NCCL`/`libcudart` dependencies, `STACK:0, LOCAL:0`, `0` `compute-sanitizer` `memcheck`/`racecheck` errors) running `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf`, `16.36 GB` + `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`, `1.88 GB`, `24/24` identical greedy replies vs `--no-draft` on `scripts/glimmer_quality.py`) head-to-head on the **same idle GPU** against Meta's [`muse-inference`](https://github.com/DimensionLab/muse-inference) (`cuda-nvfp4-text` + Helion autotuned kernels + CUDA Graphs + `DFlash-2` `w = 16`, `--concurrency 1`). Full tables & methodology in [`docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md) and step-by-step guide in [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md):
+
+### 1. Paired 5-Trial `AB` / `BA` End-to-End HTTP Head-to-Head (`scripts/compare_glimmer.py`, `512` tok, `temp = 0`)
+
+| Task / Workload | **`lunatic-local` CUDA (`NVFP4` + `DFlash-2`)** | Meta `muse-inference` (`cuda-nvfp4-text` + Helion + `DFlash-2`) | Result |
+|---|---:|---:|---|
+| **`code`** *(Python interval merge + tests)* | **`411.60 tok/s`** *(`1.244 s` median, `1.130 s` / `453.1 tok/s` best)* | `393.88` / `393.93 tok/s` *(`1.300 s` median)* | **`+4.5%` faster** (`AB` & `BA`) |
+| **`prose`** *(4-paragraph technical note)* | **`166.74 tok/s`** *(`3.071 s` median, `2.800 s` / `182.9 tok/s` best)* | `164.60` / `164.68 tok/s` *(`3.111` / `3.109 s` median)* | **`+1.3%` faster** (`AB` & `BA`) |
+| **`copy`** *(quoted YAML -> JSON)* | **`663.66 tok/s`** *(`0.771 s` median, `0.691 s` / `741.0 tok/s` best)* | `535.63` / `537.07 tok/s` *(`0.956` / `0.953 s` median)* | **`+23.6%..+23.9%` faster** |
+| **Warm `32K` Multi-Turn Prefix-Cache TTFT** *(`33,480` pt, `33,448` cached)* | **`46.8 ms` median** *(`46.6 ms` best, up to `471.4 tok/s` decode)* | `157.5 ms` median *(`152.4 ms` best)* | **`3.37×` lower warm TTFT** |
+| **Cold `~512` HTTP TTFT & Decode** *(`548` pt, `128` ct)* | **`78.1 ms` TTFT** *(`7,013 tok/s`)* · **`222.5 tok/s` decode** | `89.7 ms` TTFT *(`6,106 tok/s`)* · `213.4 tok/s` decode | **`-12.9%` TTFT · `+4.3%` decode** |
+| **`BurstEdit` Code Refactor** *(`1,200–1,400` tok, `"prediction"`)* | **`1,322.8–1,433.8 tok/s`** *(`0.837–1.058 s` wall)* | *Unsupported* | Dual-view `SuffixDrafter` cursor |
+
+### 2. Direct Silicon Context Sweep (`perf_glimmer`, `512..128K`) & Full `1M` (`1,048,576`) Active Context
+
+| Context Depth | GPU Prefill (`perf_glimmer`) | Plain `M = 1` Decode | `DFlash-2 + Burst` Decode | Allocated VRAM |
+|---:|---:|---:|---:|---:|
+| **`512`** | **`10,295.6 tok/s`** (`49.7 ms`) | `77.42 tok/s` | **`1,283.9 tok/s`** | `26.79 GiB` *(at `--ctx 135168`)* |
+| **`2,048` / `8,192`** | **`11,891.6`** (`172.2 ms`) / **`11,964.4 tok/s`** (`684.7 ms`) | `71.91` / `71.32 tok/s` | **`1,451.4`** / **`1,391.4 tok/s`** | `26.79 GiB` *(at `--ctx 135168`)* |
+| **`32,768` / `131,072` (`128K`)** | **`10,786.9`** (`3.04 s`) / **`7,695.4–7,778.8 tok/s`** (`16.85–17.03 s`) | `68.15` / `57.99 tok/s` | **`1,207.4`** / **`843.6 tok/s`** | `26.79 GiB` *(at `--ctx 135168`)* |
+| **`1,048,576` (`1M`, `FP16` / `Q8_0` KV)** | Full `1M` context allocated (`muse-inference` caps at `876,544`) | — | **`107.97`** / **`99.94 tok/s`** *(prose)* | **`34.83 GiB`** (`FP16`) / **`28.74 GiB`** (`LUNATIC_GLIMMER_KV_Q8=1`) |
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
 
 Measured on NVIDIA GeForce RTX 5090 (32 GB GDDR7 @ 1,792 GB/s, CC `12.0` / `sm_120a`, 575W power limit,
