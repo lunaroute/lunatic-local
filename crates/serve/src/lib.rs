@@ -1550,6 +1550,11 @@ impl Engine {
                     if matches!(graph, ModelGraph::NemotronDecision { .. }) {
                         return format!("{rt} (nemotron-decision)");
                     }
+                    if let ModelGraph::Glimmer(gl) = graph {
+                        let spec = if gl.has_draft() { "dflash2" } else { "plain" };
+                        let kv = if gl.is_kv_q8() { "+kv_q8" } else { "" };
+                        return format!("{rt} (glimmer/{spec}{kv})");
+                    }
                     return rt.into();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -1590,7 +1595,7 @@ impl Engine {
                 ModelGraph::GlimmerVk(_, df2) => df2.is_some(),
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 #[cfg(target_os = "macos")]
-                ModelGraph::Glimmer(_) => false,
+                ModelGraph::Glimmer(gl) => gl.has_draft(),
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -2041,7 +2046,7 @@ impl Engine {
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => {} // sequential fallback below
                 #[cfg(target_os = "macos")]
-                ModelGraph::Glimmer(_) => {} // sequential fallback below
+                ModelGraph::Glimmer(gl) => return gl.eval_logits_batch(gpu, prefix, suffixes),
             }
         }
         #[cfg(feature = "cuda")]

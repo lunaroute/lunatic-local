@@ -16,11 +16,13 @@ pub(super) struct Draft {
     encode: Vec<Step>,
     layers: Vec<Vec<Step>>,
     output: Vec<Step>,
+    propose_head: Step,
     verify: Vec<Step>,
     gate: usize,
     shortlist: Step,
     pairs: usize,
     winners: usize,
+    propose_cmds: Option<[RecordedCmd; 2]>,
     mapping: Arc<memmap2::Mmap>,
     prev: usize,
     next: usize,
@@ -36,10 +38,18 @@ fn execute(gpu: &Gpu, steps: &[Step], n: u32) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerifyMode {
+    None,
+    Greedy,
+    Sampled,
+}
+
 impl Draft {
     pub(super) fn build(
         p: &mut Plan<'_>,
         ctx: u32,
+        chunk: u32,
         width: usize,
         taps: usize,
         norm: usize,
@@ -77,18 +87,19 @@ impl Draft {
         }
         let (prev, _) = check_tensor(g, "selector_predecessor.weight", &[256, V as u64])?;
         let (next, _) = check_tensor(g, "selector_successor.weight", &[256, V as u64])?;
-        let ring = ctx.min(WINDOW + CHUNK);
+        let ring = ctx.min(WINDOW + chunk);
         let x = 1;
-        let mixed = p.alloc(H * CHUNK)?;
-        let dynbuf = p.alloc(1664 * CHUNK)?;
-        let proj = p.alloc(H * CHUNK)?;
-        let q = p.alloc(4096 * CHUNK)?;
-        let k = p.alloc(1024 * CHUNK)?;
-        let v = p.alloc(1024 * CHUNK)?;
-        let att = p.alloc(4096 * CHUNK)?;
-        let a = p.alloc(19968 * CHUNK)?;
-        let b = p.alloc(19968 * CHUNK)?;
-        let gate = p.alloc(256 * CHUNK)?;
+        let mixed = p.alloc(H * 16)?;
+        let dynbuf = p.alloc(1664 * 16)?;
+        let proj = p.alloc(H * chunk)?;
+        let q = p.alloc(4096 * 16)?;
+        let k = p.alloc(1024 * chunk)?;
+        let v = p.alloc(1024 * chunk)?;
+        let att = p.alloc(4096 * 16)?;
+        let a = p.alloc(19968 * 16)?;
+        let b = p.alloc(19968 * 16)?;
+        let gate = p.alloc(256 * 16)?;
+        let rope_inv = p.inv_freq(500000.)?;
         p.linear("fc.weight", taps, proj, H * 5, H, true)?;
         p.norm("enc.output_norm.weight", proj, norm, H, EPS, false)?;
         let mut encode = std::mem::take(&mut p.steps);
@@ -116,7 +127,7 @@ impl Draft {
             let kv = |p: &mut Plan<'_>, input, params| -> Result<()> {
                 p.add(0, &[wk, input, k], [H, 1024, 0, t, 0, 0, 0, 0], true)?;
                 p.add(0, &[wv, input, v], [H, 1024, 0, t, 0, 0, 0, 0], false)?;
-                p.add(9, &[q, k, v, qw, kw, cache], params, true)
+                p.add(9, &[q, k, v, qw, kw, cache, rope_inv], params, true)
             };
             kv(p, norm, inject)?;
             encode.append(&mut p.steps);
@@ -157,6 +168,14 @@ impl Draft {
         p.linear("selector_hidden.weight", norm, gate, H, 256, true)?;
         let logits = 2;
         let output = std::mem::take(&mut p.steps);
+        // Multi-row tiled projection with ring=1 skips anchor row 0 and scores mask rows 1..n.
+        p.add(
+            0,
+            &[head, norm, logits],
+            [H, V, 1, head_params[3], 0, 0, 0, 0],
+            true,
+        )?;
+        let propose_head = p.steps.pop().unwrap();
         p.add(
             0,
             &[head, norm, logits],
@@ -173,17 +192,19 @@ impl Draft {
         let verify = std::mem::take(&mut p.steps);
         // At most 15 mask rows, each with 16 (score, id) pairs per partition.
         let pairs = p.alloc(15 * PAIRS_PER_ROW as u32 * 2)?;
-        p.add(13, &[logits, pairs], [V, 0, 0, 0, 0, 0, 0, 0], true)?;
+        p.add(13, &[logits, pairs], [V, 0, 1, 0, 0, 0, 0, 0], true)?;
         let shortlist = p.steps.pop().unwrap();
         Ok(Self {
             encode,
             layers,
             output,
+            propose_head,
             verify,
             gate,
             shortlist,
             pairs,
             winners,
+            propose_cmds: None,
             mapping: g.primary_mapping().0,
             prev,
             next,
@@ -193,16 +214,40 @@ impl Draft {
             proposed: 0,
         })
     }
-    // On a resident graph the target, optional verifier and feature injection
-    // share one frame. The first dispatch of each stage has a buffer barrier.
-    pub(super) fn tail(&self, verify: bool) -> impl Iterator<Item = &Step> {
-        let count = if verify { self.verify.len() } else { 0 };
+    pub(super) fn encode_iter(&self) -> impl Iterator<Item = &Step> {
+        self.encode.iter()
+    }
+    pub(super) fn record_propose(&mut self, gpu: &Gpu) -> Result<()> {
+        let rec = |n: u32| -> Result<RecordedCmd> {
+            let items: Vec<_> = self
+                .layers
+                .iter()
+                .flatten()
+                .chain(&self.output)
+                .chain(std::iter::once(&self.propose_head))
+                .chain(std::iter::once(&self.shortlist))
+                .map(|s| s.item(n))
+                .collect();
+            gpu.record_items(&items)
+        };
+        self.propose_cmds = Some([rec(8)?, rec(16)?]);
+        Ok(())
+    }
+    pub(super) fn tail(&self, mode: VerifyMode) -> impl Iterator<Item = &Step> {
+        // Greedy needs both [verify_head, op 11 argmax]; Sampled reads raw logits directly and skips op 11.
+        let count = match mode {
+            VerifyMode::None => 0,
+            VerifyMode::Sampled => 1,
+            VerifyMode::Greedy => self.verify.len(),
+        };
         self.verify[..count].iter().chain(&self.encode)
     }
 
-    pub(super) fn inject_streaming(&self, gpu: &Gpu, n: u32, verify: bool) -> Result<()> {
-        if verify {
-            execute(gpu, &self.verify, n)?;
+    pub(super) fn inject_streaming(&self, gpu: &Gpu, n: u32, mode: VerifyMode) -> Result<()> {
+        match mode {
+            VerifyMode::None => {}
+            VerifyMode::Sampled => execute(gpu, &self.verify[..1], n)?,
+            VerifyMode::Greedy => execute(gpu, &self.verify, n)?,
         }
         execute(gpu, &self.encode, n)
     }
@@ -276,7 +321,7 @@ fn shortlist_matches_stable_sort() -> Result<()> {
         scores[3 * v + i * 32] = 1.; // all winners in one lane
     }
     let logits = super::tests::upload(&gpu, &scores)?;
-    let frame = super::tests::upload(&gpu, &[0u32, 4])?;
+    let frame = super::tests::upload(&gpu, &[0u32, 4, 0, 0])?;
     let mut pairs = vec![[0f32; 2]; 3 * PAIRS_PER_ROW];
     let out = gpu.alloc((pairs.len() * 8) as u64)?;
     let step = Step {
@@ -297,6 +342,152 @@ fn shortlist_matches_stable_sort() -> Result<()> {
         let expected: Vec<_> = ids[..16].iter().map(|&i| [row[i], i as f32]).collect();
         assert_eq!(top16(shortlist).map(|i| shortlist[i]).as_slice(), expected);
     }
+    Ok(())
+}
+
+fn verify_prefix_sampled(
+    block: &[u32],
+    logits_buf: &mut [f32],
+    vocab: usize,
+    scale: f32,
+    cap: f32,
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+    sink: &mut dyn FnMut(u32) -> bool,
+) -> Result<(usize, usize, u32, bool)> {
+    anyhow::ensure!(!block.is_empty(), "empty verification block");
+    for i in 0..block.len() {
+        let row = &mut logits_buf[i * vocab..(i + 1) * vocab];
+        for x in row.iter_mut() {
+            let mut v = *x * scale;
+            if cap > 0.0 {
+                v = cap * (v / cap).clamp(-10.0, 10.0).tanh();
+            }
+            *x = v;
+        }
+        let (ids, probs) = sample::target_distribution(row, cfg);
+        // Single-draw coupling matches the target distribution AND keeps RNG state identical to --no-draft.
+        let token = if ids.is_empty() {
+            0
+        } else {
+            sample::draw_from_probs(&ids, &probs, rng)
+        };
+        let matched = block.get(i + 1) == Some(&token);
+        let stop = !sink(token);
+        if !matched || stop {
+            return Ok((i + 1, i + usize::from(matched), token, stop));
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn dflash_sampled_rejection_matches_target_distribution() -> Result<()> {
+    let vocab = 12usize;
+    let base_logits = [3.1f32, 2.7, 2.2, 1.5, 0.9, 0.1, -0.4, -1.2, -2.0, -3.5, 1.9, 0.5];
+    let cfgs = [
+        SampleCfg { temp: 0.3, top_k: 40, top_p: 0.95, min_p: 0.0 },
+        SampleCfg { temp: 0.8, top_k: 6, top_p: 0.90, min_p: 0.05 },
+        SampleCfg { temp: 1.2, top_k: 0, top_p: 1.0, min_p: 0.0 },
+    ];
+    let trials = 50_000usize;
+    for (ci, cfg) in cfgs.iter().enumerate() {
+        let mut scaled = base_logits;
+        let (scale, cap) = (0.7f32, 20.0f32);
+        for x in &mut scaled {
+            let v = *x * scale;
+            *x = cap * (v / cap).clamp(-10.0, 10.0).tanh();
+        }
+        let mut exact_counts = [0usize; 12];
+        let mut rng_ref = Rng::new(100 + ci as u64);
+        for _ in 0..trials {
+            exact_counts[sample::sample(&scaled, cfg, &mut rng_ref) as usize] += 1;
+        }
+        // Single-draw coupling must match exact sample() token-for-token and RNG-for-RNG at any draft_tok.
+        let mut rng_plain = Rng::new(4242 + ci as u64);
+        let mut rng_spec_seq = Rng::new(4242 + ci as u64);
+        for draft_tok in [0u32, 2u32, 9u32] {
+            let mut seq_buf = Vec::from(base_logits.as_slice());
+            seq_buf.extend_from_slice(&base_logits);
+            let mut got = Vec::new();
+            let _ = verify_prefix_sampled(
+                &[1, draft_tok],
+                &mut seq_buf,
+                vocab,
+                scale,
+                cap,
+                cfg,
+                &mut rng_spec_seq,
+                &mut |id| {
+                    got.push(id);
+                    false
+                },
+            )?;
+            let plain_tok = sample::sample(&scaled, cfg, &mut rng_plain);
+            assert_eq!(got[0], plain_tok, "T={} draft={draft_tok} broke exact seed parity", cfg.temp);
+            assert_eq!(rng_spec_seq.next_f64().to_bits(), rng_plain.next_f64().to_bits());
+            let mut spec_counts = [0usize; 12];
+            let mut rng_spec = Rng::new(900 + ci as u64 * 10 + draft_tok as u64);
+            let mut buf = Vec::with_capacity(2 * vocab);
+            for _ in 0..trials {
+                buf.clear();
+                buf.extend_from_slice(&base_logits);
+                buf.extend_from_slice(&base_logits);
+                let mut emitted = Vec::new();
+                verify_prefix_sampled(
+                    &[1, draft_tok],
+                    &mut buf,
+                    vocab,
+                    scale,
+                    cap,
+                    cfg,
+                    &mut rng_spec,
+                    &mut |id| {
+                        emitted.push(id);
+                        false // stop right after first token to inspect first-position marginal
+                    },
+                )?;
+                spec_counts[emitted[0] as usize] += 1;
+            }
+            let l1: f64 = (0..vocab)
+                .map(|k| ((exact_counts[k] as f64) - (spec_counts[k] as f64)).abs() / trials as f64)
+                .sum();
+            assert!(
+                l1 < 0.025,
+                "T={} draft={draft_tok}: marginal L1 divergence {l1:.4} too high",
+                cfg.temp
+            );
+        }
+    }
+    // Check bonus-token acceptance and mid-block stop/truncate invariants.
+    let mut one_hot = [0.0f32; 24];
+    one_hot[4] = 50.0;
+    one_hot[12 + 7] = 50.0;
+    let mut rng = Rng::new(42);
+    let mut out = Vec::new();
+    let cfg = SampleCfg { temp: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0 };
+    let res = verify_prefix_sampled(&[0, 4], &mut one_hot, vocab, 1.0, 0.0, &cfg, &mut rng, &mut |id| {
+        out.push(id);
+        true
+    })?;
+    assert_eq!(res, (2, 1, 7, false));
+    assert_eq!(out, vec![4, 7]);
+    // Single-token target distribution (top_k=1, p_d=1.0) must accept 100% and match ordinary RNG step.
+    let top1_cfg = SampleCfg { temp: 0.7, top_k: 1, top_p: 1.0, min_p: 0.0 };
+    let mut top1_logits = base_logits.to_vec();
+    top1_logits.extend_from_slice(&base_logits);
+    let mut rng_a = Rng::new(777);
+    let mut rng_b = Rng::new(777);
+    let mut top1_out = Vec::new();
+    let top1_res = verify_prefix_sampled(&[0, 0], &mut top1_logits, vocab, 1.0, 0.0, &top1_cfg, &mut rng_a, &mut |id| {
+        top1_out.push(id);
+        true
+    })?;
+    assert_eq!(top1_res, (2, 1, 0, false));
+    assert_eq!(top1_out, vec![0, 0]);
+    let _ = rng_b.next_f64();
+    let _ = rng_b.next_f64();
+    assert_eq!(rng_a.next_f64().to_bits(), rng_b.next_f64().to_bits());
     Ok(())
 }
 
@@ -482,10 +673,13 @@ impl Glimmer {
             n.to_string()
         };
         eprintln!(
-            "Glimmer DFlash-2: {width} proposals, {} MiB assistant, greedy only",
+            "Glimmer DFlash-2: {width} proposals, {} MiB assistant, greedy & sampled",
             bytes >> 20
         );
         Ok((gpu, model))
+    }
+    pub fn has_draft(&self) -> bool {
+        self.draft.is_some()
     }
     pub fn draft_stats(&self) -> Option<(usize, usize, usize)> {
         self.draft
@@ -513,28 +707,46 @@ impl Glimmer {
         }
         gpu.write_buf(
             &self.buffers[0],
-            bytemuck::cast_slice(&[self.history.len() as u32, n as u32]),
+            bytemuck::cast_slice(&[self.history.len() as u32, n as u32, 0, 0]),
         )?;
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
         // Don't wait for the CPU between the five assistant layers and the
         // head. Preserve bounded submissions when weights are being paged in.
-        let mut layers = d.layers.as_slice();
-        if self.decode.len() > 1 {
-            for layer in layers {
-                execute(gpu, layer, n as u32)?;
+        let resident = self.decode.len() == 1;
+        if let (true, true) = (resident, n == 8 || n == 16) {
+            if let Some(cmds) = d.propose_cmds.as_ref() {
+                gpu.submit_recorded(&cmds[usize::from(n == 16)])?;
+            } else {
+                let items: Vec<_> = d
+                    .layers
+                    .iter()
+                    .flatten()
+                    .chain(&d.output)
+                    .chain(std::iter::once(&d.propose_head))
+                    .chain(std::iter::once(&d.shortlist))
+                    .map(|s| s.item(n as u32))
+                    .collect();
+                gpu.run_items(&items, 1)?;
             }
-            layers = &[];
+        } else {
+            let mut layers = d.layers.as_slice();
+            if self.decode.len() > 1 {
+                for layer in layers {
+                    execute(gpu, layer, n as u32)?;
+                }
+                layers = &[];
+            }
+            // Assistant shares the raw target head, without its scale/softcap, skipping anchor row 0.
+            let items: Vec<_> = layers
+                .iter()
+                .flatten()
+                .chain(&d.output)
+                .chain(std::iter::once(&d.propose_head))
+                .chain(std::iter::once(&d.shortlist))
+                .map(|s| s.item(n as u32))
+                .collect();
+            gpu.run_items(&items, 1)?;
         }
-        // Assistant shares the raw target head, without its scale/softcap.
-        let items: Vec<_> = layers
-            .iter()
-            .flatten()
-            .chain(&d.output)
-            .chain(&d.verify[..1])
-            .chain(std::iter::once(&d.shortlist))
-            .map(|s| s.item(n as u32))
-            .collect();
-        gpu.run_items(&items, 1)?;
         let mut gates = vec![0f32; n * RANK];
         gpu.read_buf(&self.buffers[d.gate], bytemuck::cast_slice_mut(&mut gates))?;
         let mut pairs = vec![[0f32; 2]; (n - 1) * PAIRS_PER_ROW];
@@ -548,11 +760,18 @@ impl Glimmer {
         &mut self,
         gpu: &Gpu,
         count: usize,
+        sampling: Option<(&SampleCfg, u64)>,
         prediction: Option<&[u32]>,
         views: &[Vec<u32>],
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<()> {
-        let mut anchor = sample::argmax(&self.logits);
+        let sampled_cfg = sampling.and_then(|(cfg, _)| (cfg.temp > 0.).then_some(cfg));
+        let mut rng = Rng::new(sampling.map_or(1, |s| s.1));
+        let mut anchor = if let Some(cfg) = sampled_cfg {
+            sample::sample(&self.logits, cfg, &mut rng)
+        } else {
+            sample::argmax(&self.logits)
+        };
         let mut left = count - 1;
         if !sink(anchor) {
             return Ok(());
@@ -576,6 +795,7 @@ impl Glimmer {
         });
         let mut copy_width = 16;
         let mut cooldown: usize = 0;
+        let mut raw_logits = Vec::new();
         while left > 0 {
             let start = self.history.len();
             let begin = Instant::now();
@@ -599,7 +819,11 @@ impl Glimmer {
                 }
                 cooldown = cooldown.saturating_sub(1);
                 self.run(gpu, &[anchor], true)?;
-                anchor = sample::argmax(&self.logits);
+                anchor = if let Some(cfg) = sampled_cfg {
+                    sample::sample(&self.logits, cfg, &mut rng)
+                } else {
+                    sample::argmax(&self.logits)
+                };
                 if let Some(p) = &mut pacer {
                     p.observe_plain(begin.elapsed());
                 }
@@ -615,17 +839,46 @@ impl Glimmer {
             };
             let n = block.len();
             let draft_time = begin.elapsed();
-            self.run_inner(gpu, &block, true, true)?;
-            let d = self.draft.as_mut().unwrap();
-            d.rounds += 1;
-            d.proposed += n - 1;
-            let mut winners = [0u32; CHUNK as usize];
-            gpu.read_buf(
-                &self.buffers[d.winners],
-                bytemuck::cast_slice_mut(&mut winners[..n]),
-            )?;
+            let mode = if sampled_cfg.is_some() {
+                VerifyMode::Sampled
+            } else {
+                VerifyMode::Greedy
+            };
+            self.run_inner(gpu, &block, true, mode)?;
+            let (winners_buf, scale, cap) = {
+                let d = self.draft.as_mut().unwrap();
+                d.rounds += 1;
+                d.proposed += n - 1;
+                let hp = d.verify[1].params;
+                (
+                    d.winners,
+                    f32::from_bits(hp[6]),
+                    f32::from_bits(hp[7]),
+                )
+            };
+            let (emitted, accepted, last, stop) = if let Some(cfg) = sampled_cfg {
+                raw_logits.resize(n * V as usize, 0.0);
+                gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut raw_logits))?;
+                verify_prefix_sampled(
+                    &block,
+                    &mut raw_logits,
+                    V as usize,
+                    scale,
+                    cap,
+                    cfg,
+                    &mut rng,
+                    sink,
+                )?
+            } else {
+                let mut winners = [0u32; CHUNK as usize];
+                gpu.read_buf(
+                    &self.buffers[winners_buf],
+                    bytemuck::cast_slice_mut(&mut winners[..n]),
+                )?;
+                verify_prefix(&block, |i| Ok(winners[i]), sink)?
+            };
             let round_time = begin.elapsed();
-            let (emitted, accepted, last, stop) = verify_prefix(&block, |i| Ok(winners[i]), sink)?;
+            let d = self.draft.as_mut().unwrap();
             // The last emitted token is the next anchor, not cached yet.
             // Tentative KV above this cursor is invisible to both graphs.
             self.history.truncate(start + emitted);

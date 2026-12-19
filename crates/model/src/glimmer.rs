@@ -6,7 +6,42 @@ use std::sync::Arc;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 pub const CHUNK: u32 = 64;
+const MAX_CHUNK: u32 = 256;
+const MAX_SEGS: u32 = 32;
+const FRAME_WORDS: u32 = 8 + 2 * MAX_CHUNK + MAX_SEGS;
 const WINDOW: u32 = 2048;
+
+pub fn kv_q8_enabled() -> bool {
+    std::env::var("LUNATIC_GLIMMER_KV_Q8")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn kv_bytes_for(ctx: u32, chunk: u32, kv_q8: bool) -> u64 {
+    let per_head = if kv_q8 { 272u64 } else { 512u64 };
+    (13 * u64::from(ctx) + 39 * u64::from(ctx.min(WINDOW + chunk))) * 2 * per_head
+}
+
+fn choose_chunk(g: &Gguf, gpu: &Gpu, ctx: u32, draft_bytes: u64, streaming: bool, kv_q8: bool) -> u32 {
+    if streaming || !gpu.has_metal4() || ctx <= CHUNK {
+        return CHUNK;
+    }
+    if let Ok(val) = std::env::var("LUNATIC_GLIMMER_CHUNK") {
+        if let Ok(parsed) = val.parse::<u32>() {
+            if matches!(parsed, 64 | 128 | 256) {
+                return parsed;
+            }
+        }
+    }
+    let budget = gpu.device_local_heap_bytes();
+    let kv = kv_bytes_for(ctx, MAX_CHUNK, kv_q8);
+    let weights = g.primary_mapping().0.len() as u64 + draft_bytes;
+    let scratch_est = 1300u64 << 20; // ~1.1 GiB + extra 256-tok scratch margin
+    if weights + kv + scratch_est + (2 << 30) <= budget {
+        MAX_CHUNK
+    } else {
+        CHUNK
+    }
+}
 
 fn reusable(history: &[u32], ids: &[u32], oldest: usize, head: bool) -> usize {
     // Scoring and generation always leave a token to evaluate the output head.
@@ -24,7 +59,7 @@ fn reusable(history: &[u32], ids: &[u32], oldest: usize, head: bool) -> usize {
     }
 }
 mod dflash;
-use dflash::Draft;
+use dflash::{Draft, VerifyMode};
 const MSL: &str = concat!(
     include_str!("glimmer.metal"),
     "\n",
@@ -39,7 +74,7 @@ pub fn device(g: &Gguf, ctx: u32) -> Result<Gpu> {
 fn device_for(g: &Gguf, ctx: u32, draft_bytes: u64) -> Result<Gpu> {
     let gpu = Gpu::new()?;
     let budget = gpu.device_local_heap_bytes();
-    let kv = (13 * u64::from(ctx) + 39 * u64::from(ctx.min(2048 + CHUNK))) * 1024;
+    let kv = kv_bytes_for(ctx, CHUNK, kv_q8_enabled());
     let weights = g.primary_mapping().0.len() as u64 + draft_bytes;
     if weights + kv + (128 << 20) <= budget || std::env::var("LUNATIC_METAL4").as_deref() == Ok("1")
     {
@@ -76,8 +111,19 @@ struct Step {
     barrier: bool,
 }
 
+fn glimmer_use_mpp(gpu: &Gpu) -> i32 {
+    if std::env::var("LUNATIC_GLIMMER_MPP").as_deref() == Ok("0") {
+        -1
+    } else {
+        i32::from(gpu.has_metal4())
+    }
+}
+
 impl Step {
     fn item(&self, n: u32) -> Item<'_> {
+        self.item_tiled(n, None)
+    }
+    fn item_tiled(&self, n: u32, forced_tiled: Option<usize>) -> Item<'_> {
         let [k, m, ..] = self.params;
         let mut x;
         let mut y = 1;
@@ -85,25 +131,31 @@ impl Step {
         match self.op {
             0 => {
                 x = m.div_ceil(8);
-                if n > 1 || self.params[3] == 30 {
-                    if let Some(p) = &self.tiled {
-                        if n <= 2 && self.params[3] != 30 {
+                if let Some(p) = &self.tiled {
+                    if let Some(idx) = forced_tiled {
+                        let (rows, bn) = [(16u32, 8u32), (32, 16), (32, 32), (64, 64)][idx];
+                        pipe = &p[idx];
+                        x = m / rows;
+                        y = n.saturating_sub(self.params[2]).max(1).div_ceil(bn);
+                    } else if n > 1 || self.params[3] == 30 {
+                        if n <= 2 && self.params[3] != 30 && self.params[2] == 0 {
                             // The decode kernel can process one independent row per grid Y.
                             y = n;
                         } else {
-                            let (idx, rows) = match n {
-                                1..=8 => (0, 16),
-                                9..=16 => (1, 32),
-                                17..=32 => (2, 32),
-                                _ => (3, 64),
+                            let (idx, rows, bn) = match n {
+                                1..=8 => (0, 16u32, 8u32),
+                                9..=16 => (1, 32, 16),
+                                17..=32 => (2, 32, 32),
+                                _ => (3, 64, 64),
                             };
                             pipe = &p[idx];
                             x = m / rows;
+                            y = n.saturating_sub(self.params[2]).max(1).div_ceil(bn);
                         }
                     }
                 }
             }
-            1 | 7 | 11 => x = n,
+            1 | 7 | 11 | 14 => x = n,
             2 | 9 => {
                 x = k + m;
                 y = n;
@@ -124,6 +176,10 @@ impl Step {
 }
 
 fn pipeline(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf]) -> Result<Pipe> {
+    pipeline_with_kv(gpu, op, ty, bufs, false)
+}
+
+fn pipeline_with_kv(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf], kv_q8: bool) -> Result<Pipe> {
     let fmt = gguf::GgufType::from_u32(ty).context("unknown Glimmer type")?;
     // Metal walks 256 elements at a time, including eight classic GGML blocks.
     let bytes = fmt.block_bytes() * (256 / fmt.block_elems());
@@ -179,37 +235,49 @@ fn pipeline(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf]) -> Result<Pipe> {
     } else {
         ""
     };
-    // Metal 4 also implements MPP on pre-M5 hardware. Allow an explicit
-    // opt-in for parity testing without pretending the device has NAX.
-    let mpp = u32::from(ty == 12 && std::env::var("LUNATIC_GLIMMER_MPP").as_deref() == Ok("1"));
-    let src = format!(
-        "#define OP {op}\n#define QTYPE {ty}\n#define BLOCK_BYTES {bytes}\n#define GLIMMER_REQUEST_MPP {mpp}\n{grid}\n{MSL}"
-    );
-    gpu.native_pipe(
-        &src,
-        bufs,
+    let q8 = u32::from(kv_q8);
+    let threads = [
+        if matches!(ty, 8 | 11 | 12 | 16..=18 | 21..=22) {
+            64
+        } else {
+            128
+        },
+        256,
         32,
-        [
-            if matches!(ty, 11 | 12 | 16..=18 | 21..=22) {
-                64
-            } else {
-                128
-            },
-            256,
-            32,
-            256,
-            256,
-            128,
-            256,
-            256,
-            256,
-            32,
-            if ty == 12 { 64 } else { 32 },
-            256,
-            32,
-            32,
-        ][op as usize],
-    )
+        256,
+        256,
+        128,
+        256,
+        256,
+        256,
+        32,
+        if ty == 12 { 64 } else { 32 },
+        256,
+        32,
+        32,
+        256,
+    ][op as usize];
+    let compile = |mpp_req: i32| -> Result<Pipe> {
+        let src = format!(
+            "#define OP {op}\n#define QTYPE {ty}\n#define BLOCK_BYTES {bytes}\n#define GLIMMER_REQUEST_MPP {mpp_req}\n#define KV_Q8 {q8}\n{grid}\n{MSL}"
+        );
+        gpu.native_pipe(&src, bufs, 32, threads)
+    };
+    let mpp = glimmer_use_mpp(gpu);
+    if mpp > 0 && matches!(op, 5 | 6 | 10 | 12) {
+        match compile(mpp) {
+            Ok(pipe) => Ok(pipe),
+            Err(err) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    eprintln!("Glimmer: Metal MPP pipeline compile failed ({err}); falling back to SIMD");
+                });
+                compile(-1)
+            }
+        }
+    } else {
+        compile(mpp)
+    }
 }
 
 struct Plan<'a> {
@@ -217,6 +285,7 @@ struct Plan<'a> {
     g: &'a Gguf,
     buffers: Vec<Buf>,
     steps: Vec<Step>,
+    weights_1d: std::collections::HashMap<String, usize>,
 }
 
 impl Plan<'_> {
@@ -224,7 +293,26 @@ impl Plan<'_> {
         self.buffers.push(self.gpu.alloc(4 * floats as u64)?);
         Ok(self.buffers.len() - 1)
     }
+    fn inv_freq(&mut self, theta: f32) -> Result<usize> {
+        let data: Vec<f32> = (0..32)
+            .flat_map(|i| {
+                [
+                    theta.powf(-(2 * i) as f32 / 64.),
+                    theta.powf(-(2 * i + 1) as f32 / 64.),
+                ]
+            })
+            .collect();
+        let buf = self.gpu.alloc(4 * data.len() as u64)?;
+        self.gpu.write_buf(&buf, bytemuck::cast_slice(&data))?;
+        self.buffers.push(buf);
+        Ok(self.buffers.len() - 1)
+    }
     fn weight(&mut self, name: &str, shape: &[u64]) -> Result<(usize, u32)> {
+        if shape.len() == 1 {
+            if let Some(&id) = self.weights_1d.get(name) {
+                return Ok((id, 0));
+            }
+        }
         let (offset, ty) = check_tensor(self.g, name, shape)?;
         let (map, _) = self.g.primary_mapping();
         let bytes = self.g.tensor_bytes(name)?;
@@ -249,15 +337,43 @@ impl Plan<'_> {
                 .import_from_mmap(&map, offset as u64, bytes.len() as u64)?
         };
         self.buffers.push(buf);
-        Ok((self.buffers.len() - 1, ty))
+        let id = self.buffers.len() - 1;
+        if shape.len() == 1 {
+            self.weights_1d.insert(name.to_owned(), id);
+        }
+        Ok((id, ty))
     }
     fn add(&mut self, op: u32, ids: &[usize], params: [u32; 8], barrier: bool) -> Result<()> {
+        self.add_inner(op, ids, params, barrier, false, op == 0)
+    }
+    fn add_head(&mut self, ids: &[usize], params: [u32; 8], barrier: bool) -> Result<()> {
+        self.add_inner(0, ids, params, barrier, false, false)
+    }
+    fn add_kv(
+        &mut self,
+        op: u32,
+        ids: &[usize],
+        params: [u32; 8],
+        barrier: bool,
+        kv_q8: bool,
+    ) -> Result<()> {
+        self.add_inner(op, ids, params, barrier, kv_q8, false)
+    }
+    fn add_inner(
+        &mut self,
+        op: u32,
+        ids: &[usize],
+        params: [u32; 8],
+        barrier: bool,
+        kv_q8: bool,
+        allow_tiled: bool,
+    ) -> Result<()> {
         let mut refs: Vec<_> = ids.iter().map(|&i| &self.buffers[i]).collect();
         refs.push(&self.buffers[0]); // dynamic frame
                                      // The window word is unused for projections; carry the GGML type there.
         let ty = if op == 0 { params[3] } else { 0 };
-        let pipe = pipeline(self.gpu, op, ty, &refs)?;
-        let tiled = if op == 0 && params[2] == 0 {
+        let pipe = pipeline_with_kv(self.gpu, op, ty, &refs, kv_q8)?;
+        let tiled = if allow_tiled {
             ensure!(params[1] % 64 == 0, "unaligned Glimmer GEMM output");
             Some([
                 pipeline(self.gpu, 12, ty, &refs)?,
@@ -283,6 +399,40 @@ impl Plan<'_> {
             1,
             &[x, w, y],
             [k, post as u32, 0, 0, eps.to_bits(), 0, 0, 0],
+            true,
+        )
+    }
+    fn fused_norm(
+        &mut self,
+        proj: usize,
+        post_w: &str,
+        x: usize,
+        next_w: &str,
+        norm: usize,
+        taps: Option<(usize, usize)>,
+        k: u32,
+        eps_post: f32,
+        eps_next: f32,
+    ) -> Result<()> {
+        let (wp, _) = self.weight(post_w, &[k as u64])?;
+        let (wn, _) = self.weight(next_w, &[k as u64])?;
+        let (tap_buf, tap_en, tap_idx) = match taps {
+            Some((dst, idx)) => (dst, 1u32, idx as u32),
+            None => (x, 0u32, 0u32),
+        };
+        self.add(
+            14,
+            &[proj, wp, x, wn, norm, tap_buf],
+            [
+                k,
+                tap_en,
+                tap_idx,
+                0,
+                eps_post.to_bits(),
+                eps_next.to_bits(),
+                0,
+                0,
+            ],
             true,
         )
     }
@@ -346,6 +496,8 @@ fn check_tensor(g: &Gguf, name: &str, shape: &[u64]) -> Result<(usize, u32)> {
 
 pub struct Glimmer {
     decode: Vec<RecordedCmd>,
+    prefill_chunk: Option<RecordedCmd>,
+    verify_cmds: Option<[RecordedCmd; 4]>,
     submission_steps: usize,
     steps: Vec<Step>,
     buffers: Vec<Buf>,
@@ -358,12 +510,23 @@ pub struct Glimmer {
     hidden: usize,
     eps: f32,
     ctx: usize,
+    chunk: u32,
+    swa_ring: u32,
+    kv_q8: bool,
+    norm_buf: usize,
+    head_buf: usize,
+    head_ty: u32,
+    head_params: [u32; 8],
+    batch_head: Option<(Pipe, Buf)>,
     history: Vec<u32>,
     // Earliest live local KV entry. A rewind cannot resurrect evicted keys.
     oldest: usize,
 }
 
 impl Glimmer {
+    pub fn is_kv_q8(&self) -> bool {
+        self.kv_q8
+    }
     pub fn new(g: &Gguf, gpu: &Gpu, ctx: u32) -> Result<Self> {
         Self::build(g, gpu, ctx, None)
     }
@@ -432,18 +595,37 @@ impl Glimmer {
         let cap = m
             .get_f32("muse-glimmer.final_logit_softcapping")
             .unwrap_or(0.);
+        ensure!(
+            eps.is_finite()
+                && eps > 0.0
+                && theta.is_finite()
+                && theta > 0.0
+                && scale.is_finite()
+                && scale > 0.0
+                && cap.is_finite()
+                && cap >= 0.0,
+            "invalid Glimmer numerical metadata"
+        );
         let (emb, ty) = check_tensor(g, "token_embd.weight", &[h as u64, vocab as u64])?;
         let emb_type = gguf::GgufType::from_u32(ty)
             .and_then(quant::Canonical::from_ggml)
             .context("invalid embedding type")?;
+        let streaming =
+            !gpu.has_metal4() && g.primary_mapping().0.len() as u64 > gpu.device_local_heap_bytes();
+        let kv_q8 = kv_q8_enabled();
+        let draft_bytes = draft
+            .map(|(dg, n)| dg.primary_mapping().0.len() as u64 + ((if n == usize::MAX { 136 } else { 96 }) << 20))
+            .unwrap_or(0);
+        let chunk = choose_chunk(g, gpu, ctx, draft_bytes, streaming, kv_q8);
         let mut p = Plan {
             gpu,
             g,
             buffers: vec![],
             steps: vec![],
+            weights_1d: std::collections::HashMap::new(),
         };
-        p.alloc(2)?; // frame
-        let x = p.alloc(h * CHUNK)?;
+        p.alloc(FRAME_WORDS)?; // frame + segmented batch metadata
+        let x = p.alloc(h * chunk)?;
         let logits = p.alloc(
             vocab
                 * match draft {
@@ -453,28 +635,27 @@ impl Glimmer {
                 },
         )?;
         let taps = if draft.is_some() {
-            Some(p.alloc(h * 5 * CHUNK)?)
+            Some(p.alloc(h * 5 * chunk)?)
         } else {
             None
         };
-        let norm = p.alloc(h * CHUNK)?;
-        let proj = p.alloc(h * CHUNK)?;
+        let norm = p.alloc(h * chunk)?;
+        let proj = p.alloc(h * chunk)?;
         let qd = heads * 128;
         let kd = kv * 128;
-        let q = p.alloc(qd * CHUNK)?;
-        let k = p.alloc(kd * CHUNK)?;
-        let v = p.alloc(kd * CHUNK)?;
-        let gate = p.alloc(qd * CHUNK)?;
-        let att = p.alloc(qd * CHUNK)?;
-        let a = p.alloc(ff * CHUNK)?;
-        let b = p.alloc(ff * CHUNK)?;
+        let q = p.alloc(qd * chunk)?;
+        let k = p.alloc(kd * chunk)?;
+        let v = p.alloc(kd * chunk)?;
+        let gate = p.alloc(qd * chunk)?;
+        let att = p.alloc(qd * chunk)?;
+        let a = p.alloc(ff * chunk)?;
+        let b = p.alloc(ff * chunk)?;
+        let rope_inv = p.inv_freq(theta)?;
         let (head, ty) = p.weight("output.weight", &[h as u64, vocab as u64])?;
         ensure!(
             !matches!(ty, 11 | 16..=18 | 21..=22) || vocab % 4 == 0,
             "Q3_K/IQ2/IQ3 head requires four-row alignment"
         );
-        let streaming =
-            !gpu.has_metal4() && g.primary_mapping().0.len() as u64 > gpu.device_local_heap_bytes();
         let mut blocks = Vec::new();
         let mut order: Vec<_> = pattern.into_iter().enumerate().collect();
         if streaming {
@@ -484,61 +665,79 @@ impl Glimmer {
             gpu.note_buf_hotness(&[(&p.buffers[head], 64)], 0);
             order.sort_by_key(|(i, _)| i.reverse_bits());
         }
+        p.norm("blk.0.attn_norm.weight", x, norm, h, eps, false)?;
+        let pre_step = std::mem::take(&mut p.steps);
         for (i, local) in order {
             let name = |key: &str| format!("blk.{i}.{key}.weight");
             let win = if local { window } else { 0 };
             // Preserve the oldest key needed by the first query while writing a whole chunk.
-            let ring = if local { ctx.min(window + CHUNK) } else { ctx };
-            let cache = p.alloc(ring * kd)?; // half K + half V
+            let ring = if local { ctx.min(window + chunk) } else { ctx };
+            let cache_words = if kv_q8 { kv * 68 } else { kv * 128 };
+            let cache = p.alloc(ring * cache_words)?; // FP16 or Q8_0 K+V
             let params = [heads, kv, ring, win, eps.to_bits(), theta.to_bits(), 0, 0];
-            p.norm(&name("attn_norm"), x, norm, h, eps, false)?;
             p.linear(&name("attn_q"), norm, q, h, qd, true)?;
             p.linear(&name("attn_k"), norm, k, h, kd, false)?;
             p.linear(&name("attn_v"), norm, v, h, kd, false)?;
             p.linear(&name("attn_gate"), norm, gate, h, qd, false)?;
             let (qw, _) = p.weight(&name("attn_q_norm"), &[128])?;
             let (kw, _) = p.weight(&name("attn_k_norm"), &[128])?;
-            p.add(2, &[q, k, v, qw, kw, cache], params, true)?;
-            p.add(3, &[q, cache, gate, att], params, true)?;
+            p.add_kv(2, &[q, k, v, qw, kw, cache, rope_inv], params, true, kv_q8)?;
+            p.add_kv(3, &[q, cache, gate, att], params, true, kv_q8)?;
             p.linear(&name("attn_output"), att, proj, qd, h, true)?;
-            p.norm(&name("post_attention_norm"), proj, x, h, 1e-8, true)?;
-            p.norm(&name("ffn_norm"), x, norm, h, eps, false)?;
+            p.fused_norm(
+                proj,
+                &name("post_attention_norm"),
+                x,
+                &name("ffn_norm"),
+                norm,
+                None,
+                h,
+                1e-8,
+                eps,
+            )?;
             p.linear(&name("ffn_gate"), norm, a, h, ff, true)?;
             p.linear(&name("ffn_up"), norm, b, h, ff, false)?;
             p.add(4, &[a, b], [ff, 0, 0, 0, 0, 0, 0, 0], true)?;
             p.linear(&name("ffn_down"), a, proj, ff, h, true)?;
-            if let Some((dst, tap)) = taps.zip(dflash::TAPS.iter().position(|&l| l == i + 1)) {
-                let (w, _) = p.weight(&name("post_ffw_norm"), &[h as u64])?;
-                p.add(
-                    7,
-                    &[proj, w, x, dst],
-                    [h, 1, tap as u32, 0, 1e-8f32.to_bits(), 0, 0, 0],
-                    true,
-                )?;
+            let next_norm = if i + 1 < layers as usize {
+                format!("blk.{}.attn_norm.weight", i + 1)
             } else {
-                p.norm(&name("post_ffw_norm"), proj, x, h, 1e-8, true)?;
-            }
+                "output_norm.weight".to_owned()
+            };
+            let tap = taps.zip(dflash::TAPS.iter().position(|&l| l == i + 1));
+            p.fused_norm(
+                proj,
+                &name("post_ffw_norm"),
+                x,
+                &next_norm,
+                norm,
+                tap,
+                h,
+                1e-8,
+                eps,
+            )?;
             blocks.push((i, std::mem::take(&mut p.steps)));
         }
         blocks.sort_by_key(|(i, _)| *i);
-        p.steps = blocks.into_iter().flat_map(|(_, steps)| steps).collect();
-        p.norm("output_norm.weight", x, norm, h, eps, false)?;
-        p.add(
-            0,
-            &[head, norm, logits],
-            [h, vocab, 1, ty, 0, 0, scale.to_bits(), cap.to_bits()],
-            true,
-        )?;
-        let draft = if let Some((dg, n)) = draft {
+        p.steps = pre_step
+            .into_iter()
+            .chain(blocks.into_iter().flat_map(|(_, steps)| steps))
+            .collect();
+        let swa_ring = ctx.min(window + chunk);
+        let head_params = [h, vocab, 1, ty, 0, 0, scale.to_bits(), cap.to_bits()];
+        p.add_head(&[head, norm, logits], head_params, true)?;
+        let mut draft = if let Some((dg, n)) = draft {
             ensure!(
                 h == 6656 && vocab == 202048,
                 "DFlash requires Glimmer 1.5 30B"
             );
             let steps = std::mem::take(&mut p.steps);
             p.g = dg;
+            p.weights_1d.clear();
             let d = Draft::build(
                 &mut p,
                 ctx,
+                chunk,
                 n,
                 taps.unwrap(),
                 norm,
@@ -573,14 +772,47 @@ impl Glimmer {
             .map(|batch| {
                 let mut items: Vec<_> = batch.iter().map(|s| s.item(1)).collect();
                 if let Some(d) = draft.as_ref().filter(|_| resident) {
-                    items.extend(d.tail(false).map(|s| s.item(1)));
+                    items.extend(d.tail(VerifyMode::None).map(|s| s.item(1)));
                 }
                 gpu.record_items(&items)
             })
             .collect::<Result<Vec<_>>>()?;
+        let prefill_chunk = if resident {
+            let end = p.steps.len() - 1;
+            let mut items: Vec<_> = p.steps[..end].iter().map(|s| s.item(chunk)).collect();
+            if let Some(d) = draft.as_ref() {
+                items.extend(d.encode_iter().map(|s| s.item(chunk)));
+            }
+            Some(gpu.record_items(&items)?)
+        } else {
+            None
+        };
+        let verify_cmds = if resident {
+            if let Some(d) = draft.as_mut() {
+                d.record_propose(gpu)?;
+                let rec = |n: u32, mode: VerifyMode| -> Result<RecordedCmd> {
+                    let end = p.steps.len() - 1;
+                    let mut items: Vec<_> = p.steps[..end].iter().map(|s| s.item(n)).collect();
+                    items.extend(d.tail(mode).map(|s| s.item(n)));
+                    gpu.record_items(&items)
+                };
+                Some([
+                    rec(8, VerifyMode::Greedy)?,
+                    rec(16, VerifyMode::Greedy)?,
+                    rec(8, VerifyMode::Sampled)?,
+                    rec(16, VerifyMode::Sampled)?,
+                ])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Self {
             draft,
             decode,
+            prefill_chunk,
+            verify_cmds,
             submission_steps,
             steps: p.steps,
             buffers: p.buffers,
@@ -591,20 +823,20 @@ impl Glimmer {
             hidden: h as usize,
             eps,
             ctx: ctx as usize,
+            chunk,
+            swa_ring,
+            kv_q8,
+            norm_buf: norm,
+            head_buf: head,
+            head_ty: ty,
+            head_params,
+            batch_head: None,
             history: vec![],
             oldest: 0,
         })
     }
 
-    fn run(&mut self, gpu: &Gpu, ids: &[u32], head: bool) -> Result<()> {
-        self.run_inner(gpu, ids, head, false)
-    }
-    fn run_inner(&mut self, gpu: &Gpu, ids: &[u32], head: bool, verify: bool) -> Result<()> {
-        let pos = self.history.len();
-        ensure!(
-            !ids.is_empty() && ids.len() <= CHUNK as usize && pos + ids.len() <= self.ctx,
-            "Glimmer context exceeded"
-        );
+    fn embed_tokens(&self, ids: &[u32]) -> Result<Vec<f32>> {
         let mut inputs = vec![0f32; ids.len() * self.hidden];
         let bytes = self.hidden / self.emb_type.block_elems() as usize
             * self.emb_type.block_bytes() as usize;
@@ -619,25 +851,39 @@ impl Glimmer {
                 *v *= inv;
             }
         }
+        Ok(inputs)
+    }
+
+    fn run(&mut self, gpu: &Gpu, ids: &[u32], head: bool) -> Result<()> {
+        self.run_inner(gpu, ids, head, VerifyMode::None)
+    }
+    fn run_inner(&mut self, gpu: &Gpu, ids: &[u32], head: bool, verify: VerifyMode) -> Result<()> {
+        let pos = self.history.len();
+        ensure!(
+            !ids.is_empty() && ids.len() <= self.chunk as usize && pos + ids.len() <= self.ctx,
+            "Glimmer context exceeded"
+        );
+        let inputs = self.embed_tokens(ids)?;
         let n = ids.len() as u32;
-        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&[pos as u32, n]))?;
+        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&[pos as u32, n, 0, 0]))?;
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
         let resident = self.decode.len() == 1;
-        let result = if n == 1 && head && !verify {
+        let is_verify = verify != VerifyMode::None;
+        let result = if n == 1 && head && !is_verify {
             if self.decode.len() > 1 {
                 gpu.submit_streaming(&self.decode)
             } else {
                 gpu.submit_recorded(&self.decode[0]).map(|_| ())
             }
+        } else if resident && is_verify && (n == 8 || n == 16) && self.verify_cmds.is_some() {
+            let cmds = self.verify_cmds.as_ref().unwrap();
+            let idx = usize::from(n == 16) + 2 * usize::from(verify == VerifyMode::Sampled);
+            gpu.submit_recorded(&cmds[idx]).map(|_| ())
+        } else if resident && !head && !is_verify && n == self.chunk && self.prefill_chunk.is_some() {
+            gpu.submit_recorded(self.prefill_chunk.as_ref().unwrap())
+                .map(|_| ())
         } else {
-            let end = self.steps.len()
-                - if verify {
-                    1
-                } else if head {
-                    0
-                } else {
-                    2
-                };
+            let end = self.steps.len() - usize::from(!head || is_verify);
             self.steps[..end]
                 .chunks(self.submission_steps)
                 .try_for_each(|batch| {
@@ -661,8 +907,8 @@ impl Glimmer {
         self.history.extend_from_slice(ids);
         self.oldest = self
             .oldest
-            .max(self.history.len().saturating_sub((WINDOW + CHUNK) as usize));
-        if head && !verify {
+            .max(self.history.len().saturating_sub((WINDOW + self.chunk) as usize));
+        if head && !is_verify {
             gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut self.logits))?;
         }
         Ok(())
@@ -695,7 +941,7 @@ impl Glimmer {
             let n = if self.decode.len() == 1 && (33..=48).contains(&remaining.len()) {
                 32
             } else {
-                remaining.len().min(CHUNK as usize)
+                remaining.len().min(self.chunk as usize)
             };
             self.run(gpu, &remaining[..n], head && n == remaining.len())?;
         }
@@ -710,6 +956,223 @@ impl Glimmer {
     pub fn eval_logits(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         let hit = self.prefill(gpu, ids, true)?;
         Ok((self.logits.clone(), hit))
+    }
+
+    pub fn eval_logits_batch(
+        &mut self,
+        gpu: &Gpu,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        ensure!(
+            !suffixes.iter().any(|s| s.is_empty()),
+            "empty suffix in eval_logits_batch"
+        );
+        let vocab = self.logits.len();
+        ensure!(
+            prefix.iter().all(|&t| (t as usize) < vocab),
+            "invalid Glimmer token"
+        );
+        for suf in suffixes {
+            ensure!(
+                prefix.len() + suf.len() <= self.ctx,
+                "invalid Glimmer prompt length"
+            );
+            ensure!(
+                suf.iter().all(|&t| (t as usize) < vocab),
+                "invalid Glimmer token"
+            );
+        }
+        let seq_eval = |this: &mut Self, items: &[&[u32]]| -> Result<(Vec<Vec<f32>>, usize)> {
+            let mut out = Vec::with_capacity(items.len());
+            let mut total_hit = 0usize;
+            for &suf in items {
+                let mut full = Vec::with_capacity(prefix.len() + suf.len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suf);
+                let (logits, h) = this.eval_logits(gpu, &full)?;
+                total_hit += h;
+                out.push(logits);
+            }
+            Ok((out, total_hit))
+        };
+        if prefix.is_empty() || suffixes.len() == 1 || self.decode.len() > 1 {
+            return seq_eval(self, suffixes);
+        }
+        let global_free = self.ctx.saturating_sub(prefix.len());
+        let swa_free = (self.swa_ring as usize).saturating_sub(WINDOW as usize);
+        let swa_cap = if self.ctx > WINDOW as usize && prefix.len() + self.chunk as usize > WINDOW as usize {
+            swa_free
+        } else {
+            self.chunk as usize
+        };
+        let eff_cap = (self.chunk as usize).min(global_free).min(swa_cap);
+        if eff_cap == 0 {
+            return seq_eval(self, suffixes);
+        }
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut seq_indices: Vec<usize> = Vec::new();
+        let mut cur_sub: Vec<usize> = Vec::new();
+        let mut cur_toks = 0usize;
+        for (i, suf) in suffixes.iter().enumerate() {
+            if suf.len() > eff_cap {
+                seq_indices.push(i);
+                continue;
+            }
+            if !cur_sub.is_empty()
+                && (cur_toks + suf.len() > eff_cap || cur_sub.len() >= MAX_SEGS as usize)
+            {
+                batches.push(std::mem::take(&mut cur_sub));
+                cur_toks = 0;
+            }
+            cur_toks += suf.len();
+            cur_sub.push(i);
+        }
+        if !cur_sub.is_empty() {
+            batches.push(cur_sub);
+        }
+        if self.batch_head.is_none() && batches.iter().any(|b| !b.is_empty()) {
+            let buf = gpu.alloc(u64::from(MAX_SEGS) * vocab as u64 * 4)?;
+            if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
+                drop(buf);
+                let _ = gpu.nonresident_import_bytes();
+                return seq_eval(self, suffixes);
+            }
+            let pipe = pipeline_with_kv(
+                gpu,
+                0,
+                self.head_ty,
+                &[
+                    &self.buffers[self.head_buf],
+                    &self.buffers[self.norm_buf],
+                    &buf,
+                    &self.buffers[0],
+                ],
+                false,
+            )?;
+            self.batch_head = Some((pipe, buf));
+        }
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut total_hit = 0usize;
+        let mut primed = false;
+        if !batches.is_empty() {
+            // Order-independent GEMM schedule across all sub-batches prevents kernel-boundary drift on permutation.
+            let batch_total: usize = batches
+                .iter()
+                .flat_map(|b| b.iter())
+                .map(|&qi| suffixes[qi].len())
+                .sum();
+            let batch_tiled = match batch_total.min(eff_cap) {
+                1..=8 => 0,
+                9..=16 => 1,
+                17..=32 => 2,
+                _ => 3,
+            };
+            total_hit += self.prime_prefix(gpu, prefix)?;
+            primed = true;
+            let trunk_end = self.steps.len() - 1;
+            let mut frame = vec![0u32; FRAME_WORDS as usize];
+            let mut packed = Vec::with_capacity(eff_cap);
+            let mut max_sub_n = 0usize;
+            for (bi, batch) in batches.iter().enumerate() {
+                packed.clear();
+                frame.fill(0);
+                let n_segs = batch.len();
+                let mut seg_out_idx = 0usize;
+                for (si, &qi) in batch.iter().enumerate() {
+                    let suf = suffixes[qi];
+                    let seg0 = packed.len() as u32;
+                    for (local_i, &tok) in suf.iter().enumerate() {
+                        let gi = packed.len();
+                        frame[8 + gi] = (prefix.len() + local_i) as u32;
+                        frame[8 + MAX_CHUNK as usize + gi] = seg0;
+                        packed.push(tok);
+                    }
+                    seg_out_idx = packed.len() - 1;
+                    frame[8 + 2 * MAX_CHUNK as usize + si] = seg_out_idx as u32;
+                }
+                let _ = seg_out_idx;
+                let sub_n = packed.len() as u32;
+                max_sub_n = max_sub_n.max(sub_n as usize);
+                frame[0] = prefix.len() as u32;
+                frame[1] = sub_n;
+                frame[2] = 1; // segmented batch mode
+                frame[3] = n_segs as u32;
+                let step_res: Result<Vec<f32>> = (|| {
+                    let inputs = self.embed_tokens(&packed)?;
+                    gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame))?;
+                    gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
+                    let (batch_pipe, batch_buf) = self.batch_head.as_ref().unwrap();
+                    let mut items: Vec<_> = self.steps[..trunk_end]
+                        .iter()
+                        .map(|s| s.item_tiled(sub_n, Some(batch_tiled)))
+                        .collect();
+                    items.push(Item::Dispatch2(
+                        batch_pipe,
+                        bytemuck::cast_slice(&self.head_params),
+                        (vocab as u32).div_ceil(8),
+                        n_segs as u32,
+                        true,
+                    ));
+                    gpu.run_items(&items, 1)?;
+                    let mut flat = vec![0f32; n_segs * vocab];
+                    gpu.read_buf(batch_buf, bytemuck::cast_slice_mut(&mut flat))?;
+                    Ok(flat)
+                })();
+                let flat = match step_res {
+                    Ok(flat) => flat,
+                    Err(err) => {
+                        self.reset();
+                        let _ = gpu.write_buf(
+                            &self.buffers[0],
+                            bytemuck::cast_slice(&[0u32, 0, 0, 0]),
+                        );
+                        return Err(err);
+                    }
+                };
+                for (&qi, chunk_logits) in batch.iter().zip(flat.chunks_exact(vocab)) {
+                    results[qi] = Some(chunk_logits.to_vec());
+                }
+                if bi == 0 {
+                    total_hit += n_segs.saturating_sub(1) * prefix.len();
+                } else {
+                    total_hit += n_segs * prefix.len();
+                }
+            }
+            // Account for SWA slots overwritten by segmented suffix writes during rewind checks.
+            self.oldest = self
+                .oldest
+                .max((prefix.len() + max_sub_n).saturating_sub(self.swa_ring as usize));
+            // Invariant 1: clear segmented frame flags right after use.
+            if let Err(err) = gpu.write_buf(
+                &self.buffers[0],
+                bytemuck::cast_slice(&[prefix.len() as u32, 0u32, 0, 0]),
+            ) {
+                self.reset();
+                return Err(err);
+            }
+        }
+        for (idx_pos, &qi) in seq_indices.iter().enumerate() {
+            if !primed && idx_pos == 0 {
+                // sequential eval_logits starts from current history/cache
+            }
+            let mut full = Vec::with_capacity(prefix.len() + suffixes[qi].len());
+            full.extend_from_slice(prefix);
+            full.extend_from_slice(suffixes[qi]);
+            let (logits, h) = self.eval_logits(gpu, &full)?;
+            total_hit += h;
+            results[qi] = Some(logits);
+            if idx_pos + 1 < seq_indices.len() {
+                let _ = self.prime_prefix(gpu, prefix)?;
+            }
+        }
+        if !seq_indices.is_empty() && primed {
+            let _ = self.prime_prefix(gpu, prefix)?;
+        }
+        Ok((results.into_iter().map(|r| r.unwrap()).collect(), total_hit))
     }
     pub fn generate(
         &mut self,
@@ -735,8 +1198,8 @@ impl Glimmer {
         let hit = self.prefill(gpu, ids, true)?;
         let mut rng = Rng::new(sampling.map_or(1, |s| s.1));
         let count = max.min(self.ctx - ids.len() + 1);
-        if self.draft.is_some() && count > 0 && sampling.is_none_or(|(cfg, _)| cfg.temp <= 0.) {
-            if let Err(err) = self.speculate(gpu, count, prediction, views, sink) {
+        if self.draft.is_some() && count > 0 {
+            if let Err(err) = self.speculate(gpu, count, sampling, prediction, views, sink) {
                 self.reset();
                 return Err(err);
             }
