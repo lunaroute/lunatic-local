@@ -132,6 +132,7 @@ fn matvec_gguf(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
     let row_bytes = (k / canon.block_elems() as usize) * canon.block_bytes() as usize;
     let bytes = g.tensor_bytes(name)?;
+    let sc = crate::flint::read_weight_scale_scalar(g, name)? as f64;
     let mut row_buf = vec![0.0f32; k];
     let mut out = vec![0.0f32; rows];
     for r in 0..rows {
@@ -140,7 +141,7 @@ fn matvec_gguf(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
         for i in 0..k {
             s += (row_buf[i] as f64) * (x[i] as f64);
         }
-        out[r] = s as f32;
+        out[r] = (s * sc) as f32;
     }
     Ok(out)
 }

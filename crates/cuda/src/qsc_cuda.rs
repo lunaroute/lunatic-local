@@ -700,10 +700,29 @@ impl QscLinear {
         m: usize,
         mode: i32,
         mut la: QscLinearArgs,
+        allow_w4a4_sm120: bool,
         splitk_scratch: Option<(u64, usize)>,
     ) -> Result<bool> {
         if m < 9 || !kernels.sm.has_imma_s8() {
             return Ok(false);
+        }
+        // Swap-AB `IMMA.16832 / 16816` verify/drafter kernel for `9 <= m <= 16` (`BM = 16, BN = 64`, deterministic `split_k = 1`!)
+        if m <= 16 && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 262_144 {
+            let km16 = match self.canonical {
+                Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_nvfp4_m16"),
+                Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m16"),
+                Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_m16"),
+                Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m16"),
+                _ => None,
+            };
+            if let Some(kname) = km16 {
+                let gn = (self.rows as u32).div_ceil(64);
+                la.mode = mode | (1 << 8);
+                unsafe {
+                    kernels.launch(kname, &LaunchConfig::new([gn, 1, 1], [128, 1, 1], stream), &mut la)?;
+                }
+                return Ok(true);
+            }
         }
         let clamp_sk = |raw_sk: u32| -> (u32, u64) {
             if raw_sk <= 1 {
@@ -751,7 +770,7 @@ impl QscLinear {
             && kernels.sm.has_nvfp4_hw()
             && x_bf16_ptr != 0
             && (self.cols & 63) == 0
-            && (la.x_is_q8 == 0 || crate::runner::env_flag("LUNATIC_NVFP4_DENSE_W4A4"))
+            && (la.x_is_q8 == 0 || allow_w4a4_sm120 || crate::runner::env_flag("LUNATIC_NVFP4_DENSE_W4A4"))
             && !crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4");
         if la.x_is_q8 != 0 && !force_nvfp4_w4a4 {
             let kimma32 = match self.canonical {
@@ -1097,6 +1116,40 @@ impl QscLinear {
         unpadded_n: usize,
         splitk_scratch: Option<(u64, usize)>,
     ) -> Result<()> {
+        self.launch_prequant_w4a4(
+            kernels,
+            stream,
+            x_bf16_ptr,
+            x_q8_ptr,
+            x_ds_ptr,
+            out_ptr,
+            m,
+            mode,
+            softcap,
+            unpadded_n,
+            false,
+            splitk_scratch,
+        )
+    }
+
+    /// Like `launch_prequant_ex`, with caller-scoped `allow_w4a4_sm120` enabling Blackwell `OMMA.SF.16864`
+    /// W4A4 NVFP4 prefill (`M > 16`) on QAT-trained FFN projections while keeping attention / `lm_head` W4A8/W4A16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_prequant_w4a4(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        mode: i32,
+        softcap: f32,
+        unpadded_n: usize,
+        allow_w4a4_sm120: bool,
+        splitk_scratch: Option<(u64, usize)>,
+    ) -> Result<()> {
         if m == 0 || self.rows == 0 {
             return Ok(());
         }
@@ -1171,10 +1224,11 @@ impl QscLinear {
                     };
                 }
             }
-            // Swap-AB `IMMA.16832` verify kernel for `5 <= m <= 8` (`256 <= rows <= 65536`, deterministic `split_k=1`!)
-            if m >= 5 && kernels.sm.has_imma_s8() && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536 {
+            // Swap-AB `IMMA.16832` verify kernel for `5 <= m <= 8` (`256 <= rows <= 262144`, deterministic `split_k=1`!)
+            if m >= 5 && kernels.sm.has_imma_s8() && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 262_144 {
                 let km8 = match self.canonical {
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m8"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_nvfp4_m8"),
                     Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m8"),
                     Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m8"),
                     Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_m8"),
@@ -1187,6 +1241,19 @@ impl QscLinear {
                         kernels.launch(kname, &LaunchConfig::new([gn, 1, 1], [128, 1, 1], stream), &mut la)
                     };
                 }
+            }
+            // 4-row/warp + `L2::evict_first` `M == 1` `NVFP4` GEMV (`16` rows/CTA, 4x less x_q8 traffic!)
+            if m == 1
+                && self.canonical == Canonical::Nvfp4
+                && (self.cols & 63) == 0
+                && self.rows >= 1024
+                && self.cols >= 2048
+                && std::env::var("LUNATIC_NVFP4_4ROW").ok().as_deref() != Some("0")
+            {
+                let grid = [(self.rows as u32).div_ceil(16), 1, 1];
+                return unsafe {
+                    kernels.launch("qsc_gemv_nvfp4_m1_4row", &pdl_cfg(grid, [128, 1, 1], stream, true), &mut la)
+                };
             }
             // 2-row/warp ILP M=1 specialized GEMV (`8` rows/CTA, 2x less x_q8 L1 traffic, 2x GDDR6X MLP!)
             // Gate on `rows >= 512` (or `>= 256` for long-K `>= 2048`) so tiny matrices keep high CTA count!
@@ -1294,7 +1361,17 @@ impl QscLinear {
             unsafe { kernels.launch(kname, &pdl_cfg(grid, [128, 1, 1], stream, use_pdl), &mut la) }
         } else {
             // Pure `HMMA.16816.F32.BF16` / `IMMA.16832` prefill (deterministic Split-K via `splitk_scratch`)
-            if self.try_launch_hmma_prefill(kernels, stream, x_bf16_ptr, out_ptr, m, mode, la, splitk_scratch)? {
+            if self.try_launch_hmma_prefill(
+                kernels,
+                stream,
+                x_bf16_ptr,
+                out_ptr,
+                m,
+                mode,
+                la,
+                allow_w4a4_sm120,
+                splitk_scratch,
+            )? {
                 return Ok(());
             }
             if m >= 64 {
