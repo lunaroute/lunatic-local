@@ -95,13 +95,40 @@ impl SimdPath {
     }
 }
 
+fn default_parallelism() -> usize {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut cores = std::collections::HashSet::new();
+            let mut phys = 0u64;
+            let mut have_phys = false;
+            for line in text.lines() {
+                if line.starts_with("physical id") {
+                    if let Some((_, v)) = line.split_once(':') {
+                        phys = v.trim().parse().unwrap_or(0);
+                        have_phys = true;
+                    }
+                } else if line.starts_with("core id") {
+                    if let Some((_, v)) = line.split_once(':') {
+                        let core = v.trim().parse().unwrap_or(0);
+                        cores.insert((phys, core));
+                    }
+                }
+            }
+            if have_phys && !cores.is_empty() {
+                return (cores.len() as usize).max(1).min(logical);
+            }
+        }
+    }
+    logical
+}
+
 pub(crate) fn resolve_threads(requested: Option<&str>) -> anyhow::Result<usize> {
-    let default_threads = || {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .max(1)
-    };
+    let default_threads = default_parallelism;
     let Some(requested) = requested else {
         return Ok(default_threads());
     };
@@ -330,8 +357,15 @@ mod x86 {
             unsafe { *self.0.add(idx) = value };
         }
     }
+    impl SyncPtr<f32> {
+        unsafe fn copy_block(self, off: usize, block: &[f32; 32]) {
+            unsafe { std::ptr::copy_nonoverlapping(block.as_ptr(), self.0.add(off), 32) };
+        }
+        unsafe fn at(self, idx: usize) -> *const f32 {
+            unsafe { self.0.add(idx) as *const f32 }
+        }
+    }
 
-    const MT: usize = 16;
     const NR: usize = 16;
 
     #[target_feature(enable = "avx2,fma,f16c")]
@@ -583,28 +617,6 @@ mod x86 {
         _mm_cvtss_f32(_mm_add_ss(s, sh))
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn dot32_avx2(a: *const f32, b: *const f32) -> f32 {
-        let mut acc = _mm256_setzero_ps();
-        for g in 0..4 {
-            let va = unsafe { _mm256_loadu_ps(a.add(g * 8)) };
-            let vb = unsafe { _mm256_loadu_ps(b.add(g * 8)) };
-            acc = _mm256_fmadd_ps(va, vb, acc);
-        }
-        unsafe { hsum256(acc) }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    unsafe fn dot32_avx512(a: *const f32, b: *const f32) -> f32 {
-        let mut acc = _mm512_setzero_ps();
-        for g in 0..2 {
-            let va = unsafe { _mm512_loadu_ps(a.add(g * 16)) };
-            let vb = unsafe { _mm512_loadu_ps(b.add(g * 16)) };
-            acc = _mm512_fmadd_ps(va, vb, acc);
-        }
-        _mm512_reduce_add_ps(acc)
-    }
-
     #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) unsafe fn gemm_avx2(
         mat: &PackedMat,
@@ -616,9 +628,26 @@ mod x86 {
         let rows = mat.rows;
         let k = mat.k;
         let nb = k / 32;
-        let m_tiles = m.div_ceil(MT);
-        let n_tiles = rows.div_ceil(NR);
-        let total_tiles = m_tiles * n_tiles;
+        let mut wbuf = vec![0.0f32; rows * k];
+        let wptr = SyncPtr(wbuf.as_mut_ptr());
+        let next = AtomicUsize::new(0);
+        pool.run(&|_worker| loop {
+            let r = next.fetch_add(1, Ordering::Relaxed);
+            if r >= rows {
+                break;
+            }
+            let mut block = [0.0f32; 32];
+            for b in 0..nb {
+                unsafe {
+                    dequant_block_avx2(mat.fmt, &mat.codes, &mat.params, r * nb + b, &mut block)
+                };
+                unsafe { wptr.copy_block(r * k + b * 32, &block) };
+            }
+        });
+
+        let m_blocks = m.div_ceil(64);
+        let row_tiles = rows.div_ceil(NR);
+        let total_tiles = m_blocks * row_tiles;
         let next = AtomicUsize::new(0);
         let yptr = SyncPtr(y.as_mut_ptr());
         pool.run(&|_worker| loop {
@@ -626,38 +655,125 @@ mod x86 {
             if tile >= total_tiles {
                 break;
             }
-            let mt = tile / n_tiles;
-            let nt = tile % n_tiles;
-            let m0 = mt * MT;
-            let n0 = nt * NR;
-            let vm = (m - m0).min(MT);
-            let vn = (rows - n0).min(NR);
-            let mut acc = [0.0f32; MT * NR];
-            let mut w_block = [[0.0f32; 32]; NR];
-            for kb in 0..nb {
-                for ri in 0..vn {
-                    unsafe {
-                        dequant_block_avx2(
-                            mat.fmt,
-                            &mat.codes,
-                            &mat.params,
-                            (n0 + ri) * nb + kb,
-                            &mut w_block[ri],
-                        );
+            let mb = tile / row_tiles;
+            let rt = tile % row_tiles;
+            let m_start = mb * 64;
+            let m_end = (m_start + 64).min(m);
+            let r0 = rt * NR;
+            let r1 = (r0 + NR).min(rows);
+            let mut m0 = m_start;
+            while m0 < m_end {
+            let vm_end = (m0 + 4).min(m_end);
+            if vm_end - m0 == 4 {
+                let x0 = unsafe { x.as_ptr().add(m0 * k) };
+                let x1 = unsafe { x.as_ptr().add((m0 + 1) * k) };
+                let x2 = unsafe { x.as_ptr().add((m0 + 2) * k) };
+                let x3 = unsafe { x.as_ptr().add((m0 + 3) * k) };
+                let mut r = r0;
+                while r + 3 <= r1 {
+                    let w0 = unsafe { wptr.at(r * k) };
+                    let w1 = unsafe { wptr.at((r + 1) * k) };
+                    let w2 = unsafe { wptr.at((r + 2) * k) };
+                    let mut a00 = _mm256_setzero_ps();
+                    let mut a01 = _mm256_setzero_ps();
+                    let mut a02 = _mm256_setzero_ps();
+                    let mut a10 = _mm256_setzero_ps();
+                    let mut a11 = _mm256_setzero_ps();
+                    let mut a12 = _mm256_setzero_ps();
+                    let mut a20 = _mm256_setzero_ps();
+                    let mut a21 = _mm256_setzero_ps();
+                    let mut a22 = _mm256_setzero_ps();
+                    let mut a30 = _mm256_setzero_ps();
+                    let mut a31 = _mm256_setzero_ps();
+                    let mut a32 = _mm256_setzero_ps();
+                    let mut kk = 0usize;
+                    while kk < k {
+                        let wv0 = unsafe { _mm256_loadu_ps(w0.add(kk)) };
+                        let wv1 = unsafe { _mm256_loadu_ps(w1.add(kk)) };
+                        let wv2 = unsafe { _mm256_loadu_ps(w2.add(kk)) };
+                        let xv = unsafe { _mm256_loadu_ps(x0.add(kk)) };
+                        a00 = _mm256_fmadd_ps(wv0, xv, a00);
+                        a01 = _mm256_fmadd_ps(wv1, xv, a01);
+                        a02 = _mm256_fmadd_ps(wv2, xv, a02);
+                        let xv = unsafe { _mm256_loadu_ps(x1.add(kk)) };
+                        a10 = _mm256_fmadd_ps(wv0, xv, a10);
+                        a11 = _mm256_fmadd_ps(wv1, xv, a11);
+                        a12 = _mm256_fmadd_ps(wv2, xv, a12);
+                        let xv = unsafe { _mm256_loadu_ps(x2.add(kk)) };
+                        a20 = _mm256_fmadd_ps(wv0, xv, a20);
+                        a21 = _mm256_fmadd_ps(wv1, xv, a21);
+                        a22 = _mm256_fmadd_ps(wv2, xv, a22);
+                        let xv = unsafe { _mm256_loadu_ps(x3.add(kk)) };
+                        a30 = _mm256_fmadd_ps(wv0, xv, a30);
+                        a31 = _mm256_fmadd_ps(wv1, xv, a31);
+                        a32 = _mm256_fmadd_ps(wv2, xv, a32);
+                        kk += 8;
                     }
+                    let vals = [
+                        [unsafe { hsum256(a00) }, unsafe { hsum256(a01) }, unsafe { hsum256(a02) }],
+                        [unsafe { hsum256(a10) }, unsafe { hsum256(a11) }, unsafe { hsum256(a12) }],
+                        [unsafe { hsum256(a20) }, unsafe { hsum256(a21) }, unsafe { hsum256(a22) }],
+                        [unsafe { hsum256(a30) }, unsafe { hsum256(a31) }, unsafe { hsum256(a32) }],
+                    ];
+                    for (ti, row) in vals.into_iter().enumerate() {
+                        for (ri, v) in row.into_iter().enumerate() {
+                            unsafe { yptr.write((m0 + ti) * rows + r + ri, v) };
+                        }
+                    }
+                    r += 3;
                 }
+                while r < r1 {
+                    let w0 = unsafe { wptr.at(r * k) };
+                    let mut a0 = _mm256_setzero_ps();
+                    let mut a1 = _mm256_setzero_ps();
+                    let mut a2 = _mm256_setzero_ps();
+                    let mut a3 = _mm256_setzero_ps();
+                    let mut kk = 0usize;
+                    while kk < k {
+                        let wv = unsafe { _mm256_loadu_ps(w0.add(kk)) };
+                        let xv = unsafe { _mm256_loadu_ps(x0.add(kk)) };
+                        a0 = _mm256_fmadd_ps(wv, xv, a0);
+                        let xv = unsafe { _mm256_loadu_ps(x1.add(kk)) };
+                        a1 = _mm256_fmadd_ps(wv, xv, a1);
+                        let xv = unsafe { _mm256_loadu_ps(x2.add(kk)) };
+                        a2 = _mm256_fmadd_ps(wv, xv, a2);
+                        let xv = unsafe { _mm256_loadu_ps(x3.add(kk)) };
+                        a3 = _mm256_fmadd_ps(wv, xv, a3);
+                        kk += 8;
+                    }
+                    for (ti, val) in [
+                        unsafe { hsum256(a0) },
+                        unsafe { hsum256(a1) },
+                        unsafe { hsum256(a2) },
+                        unsafe { hsum256(a3) },
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        unsafe { yptr.write((m0 + ti) * rows + r, val) };
+                    }
+                    r += 1;
+                }
+            } else {
+                let vm = vm_end - m0;
                 for ti in 0..vm {
-                    let xseg = unsafe { x.as_ptr().add((m0 + ti) * k + kb * 32) };
-                    for ri in 0..vn {
-                        let d = unsafe { dot32_avx2(xseg, w_block[ri].as_ptr()) };
-                        acc[ti * NR + ri] += d;
+                    let xrow = unsafe { x.as_ptr().add((m0 + ti) * k) };
+                    for r in r0..r1 {
+                        let wrow = unsafe { wptr.at(r * k) };
+                        let mut acc = _mm256_setzero_ps();
+                        let mut kk = 0usize;
+                        while kk < k {
+                            let wv = unsafe { _mm256_loadu_ps(wrow.add(kk)) };
+                            let xv = unsafe { _mm256_loadu_ps(xrow.add(kk)) };
+                            acc = _mm256_fmadd_ps(wv, xv, acc);
+                            kk += 8;
+                        }
+                        let val = unsafe { hsum256(acc) };
+                        unsafe { yptr.write((m0 + ti) * rows + r, val) };
                     }
                 }
             }
-            for ti in 0..vm {
-                for ri in 0..vn {
-                    unsafe { yptr.write((m0 + ti) * rows + (n0 + ri), acc[ti * NR + ri]) };
-                }
+            m0 += 4;
             }
         });
     }
@@ -673,9 +789,26 @@ mod x86 {
         let rows = mat.rows;
         let k = mat.k;
         let nb = k / 32;
-        let m_tiles = m.div_ceil(MT);
-        let n_tiles = rows.div_ceil(NR);
-        let total_tiles = m_tiles * n_tiles;
+        let mut wbuf = vec![0.0f32; rows * k];
+        let wptr = SyncPtr(wbuf.as_mut_ptr());
+        let next = AtomicUsize::new(0);
+        pool.run(&|_worker| loop {
+            let r = next.fetch_add(1, Ordering::Relaxed);
+            if r >= rows {
+                break;
+            }
+            let mut block = [0.0f32; 32];
+            for b in 0..nb {
+                unsafe {
+                    dequant_block_avx512(mat.fmt, &mat.codes, &mat.params, r * nb + b, &mut block)
+                };
+                unsafe { wptr.copy_block(r * k + b * 32, &block) };
+            }
+        });
+
+        let m_blocks = m.div_ceil(64);
+        let row_tiles = rows.div_ceil(NR);
+        let total_tiles = m_blocks * row_tiles;
         let next = AtomicUsize::new(0);
         let yptr = SyncPtr(y.as_mut_ptr());
         pool.run(&|_worker| loop {
@@ -683,95 +816,439 @@ mod x86 {
             if tile >= total_tiles {
                 break;
             }
-            let mt = tile / n_tiles;
-            let nt = tile % n_tiles;
-            let m0 = mt * MT;
-            let n0 = nt * NR;
-            let vm = (m - m0).min(MT);
-            let vn = (rows - n0).min(NR);
-            let mut acc = [0.0f32; MT * NR];
-            let mut w_block = [[0.0f32; 32]; NR];
-            for kb in 0..nb {
-                for ri in 0..vn {
-                    unsafe {
-                        dequant_block_avx512(
-                            mat.fmt,
-                            &mat.codes,
-                            &mat.params,
-                            (n0 + ri) * nb + kb,
-                            &mut w_block[ri],
-                        );
+            let mb = tile / row_tiles;
+            let rt = tile % row_tiles;
+            let m_start = mb * 64;
+            let m_end = (m_start + 64).min(m);
+            let r0 = rt * NR;
+            let r1 = (r0 + NR).min(rows);
+            let mut m0 = m_start;
+            while m0 < m_end {
+            let vm_end = (m0 + 4).min(m_end);
+            if vm_end - m0 == 4 {
+                let x0 = unsafe { x.as_ptr().add(m0 * k) };
+                let x1 = unsafe { x.as_ptr().add((m0 + 1) * k) };
+                let x2 = unsafe { x.as_ptr().add((m0 + 2) * k) };
+                let x3 = unsafe { x.as_ptr().add((m0 + 3) * k) };
+                let mut r = r0;
+                while r + 4 <= r1 {
+                    let w0 = unsafe { wptr.at(r * k) };
+                    let w1 = unsafe { wptr.at((r + 1) * k) };
+                    let w2 = unsafe { wptr.at((r + 2) * k) };
+                    let w3 = unsafe { wptr.at((r + 3) * k) };
+                    let mut a00 = _mm512_setzero_ps();
+                    let mut a01 = _mm512_setzero_ps();
+                    let mut a02 = _mm512_setzero_ps();
+                    let mut a03 = _mm512_setzero_ps();
+                    let mut a10 = _mm512_setzero_ps();
+                    let mut a11 = _mm512_setzero_ps();
+                    let mut a12 = _mm512_setzero_ps();
+                    let mut a13 = _mm512_setzero_ps();
+                    let mut a20 = _mm512_setzero_ps();
+                    let mut a21 = _mm512_setzero_ps();
+                    let mut a22 = _mm512_setzero_ps();
+                    let mut a23 = _mm512_setzero_ps();
+                    let mut a30 = _mm512_setzero_ps();
+                    let mut a31 = _mm512_setzero_ps();
+                    let mut a32 = _mm512_setzero_ps();
+                    let mut a33 = _mm512_setzero_ps();
+                    let mut kk = 0usize;
+                    while kk < k {
+                        let wv0 = unsafe { _mm512_loadu_ps(w0.add(kk)) };
+                        let wv1 = unsafe { _mm512_loadu_ps(w1.add(kk)) };
+                        let wv2 = unsafe { _mm512_loadu_ps(w2.add(kk)) };
+                        let wv3 = unsafe { _mm512_loadu_ps(w3.add(kk)) };
+                        let xv = unsafe { _mm512_loadu_ps(x0.add(kk)) };
+                        a00 = _mm512_fmadd_ps(wv0, xv, a00);
+                        a01 = _mm512_fmadd_ps(wv1, xv, a01);
+                        a02 = _mm512_fmadd_ps(wv2, xv, a02);
+                        a03 = _mm512_fmadd_ps(wv3, xv, a03);
+                        let xv = unsafe { _mm512_loadu_ps(x1.add(kk)) };
+                        a10 = _mm512_fmadd_ps(wv0, xv, a10);
+                        a11 = _mm512_fmadd_ps(wv1, xv, a11);
+                        a12 = _mm512_fmadd_ps(wv2, xv, a12);
+                        a13 = _mm512_fmadd_ps(wv3, xv, a13);
+                        let xv = unsafe { _mm512_loadu_ps(x2.add(kk)) };
+                        a20 = _mm512_fmadd_ps(wv0, xv, a20);
+                        a21 = _mm512_fmadd_ps(wv1, xv, a21);
+                        a22 = _mm512_fmadd_ps(wv2, xv, a22);
+                        a23 = _mm512_fmadd_ps(wv3, xv, a23);
+                        let xv = unsafe { _mm512_loadu_ps(x3.add(kk)) };
+                        a30 = _mm512_fmadd_ps(wv0, xv, a30);
+                        a31 = _mm512_fmadd_ps(wv1, xv, a31);
+                        a32 = _mm512_fmadd_ps(wv2, xv, a32);
+                        a33 = _mm512_fmadd_ps(wv3, xv, a33);
+                        kk += 16;
                     }
+                    let vals = [
+                        [_mm512_reduce_add_ps(a00), _mm512_reduce_add_ps(a01), _mm512_reduce_add_ps(a02), _mm512_reduce_add_ps(a03)],
+                        [_mm512_reduce_add_ps(a10), _mm512_reduce_add_ps(a11), _mm512_reduce_add_ps(a12), _mm512_reduce_add_ps(a13)],
+                        [_mm512_reduce_add_ps(a20), _mm512_reduce_add_ps(a21), _mm512_reduce_add_ps(a22), _mm512_reduce_add_ps(a23)],
+                        [_mm512_reduce_add_ps(a30), _mm512_reduce_add_ps(a31), _mm512_reduce_add_ps(a32), _mm512_reduce_add_ps(a33)],
+                    ];
+                    for (ti, row) in vals.into_iter().enumerate() {
+                        for (ri, v) in row.into_iter().enumerate() {
+                            unsafe { yptr.write((m0 + ti) * rows + r + ri, v) };
+                        }
+                    }
+                    r += 4;
                 }
+                while r < r1 {
+                    let w0 = unsafe { wptr.at(r * k) };
+                    let mut a0 = _mm512_setzero_ps();
+                    let mut a1 = _mm512_setzero_ps();
+                    let mut a2 = _mm512_setzero_ps();
+                    let mut a3 = _mm512_setzero_ps();
+                    let mut kk = 0usize;
+                    while kk < k {
+                        let wv = unsafe { _mm512_loadu_ps(w0.add(kk)) };
+                        let xv = unsafe { _mm512_loadu_ps(x0.add(kk)) };
+                        a0 = _mm512_fmadd_ps(wv, xv, a0);
+                        let xv = unsafe { _mm512_loadu_ps(x1.add(kk)) };
+                        a1 = _mm512_fmadd_ps(wv, xv, a1);
+                        let xv = unsafe { _mm512_loadu_ps(x2.add(kk)) };
+                        a2 = _mm512_fmadd_ps(wv, xv, a2);
+                        let xv = unsafe { _mm512_loadu_ps(x3.add(kk)) };
+                        a3 = _mm512_fmadd_ps(wv, xv, a3);
+                        kk += 16;
+                    }
+                    for (ti, val) in [
+                        _mm512_reduce_add_ps(a0),
+                        _mm512_reduce_add_ps(a1),
+                        _mm512_reduce_add_ps(a2),
+                        _mm512_reduce_add_ps(a3),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        unsafe { yptr.write((m0 + ti) * rows + r, val) };
+                    }
+                    r += 1;
+                }
+            } else {
+                let vm = vm_end - m0;
                 for ti in 0..vm {
-                    let xseg = unsafe { x.as_ptr().add((m0 + ti) * k + kb * 32) };
-                    for ri in 0..vn {
-                        let d = unsafe { dot32_avx512(xseg, w_block[ri].as_ptr()) };
-                        acc[ti * NR + ri] += d;
+                    let xrow = unsafe { x.as_ptr().add((m0 + ti) * k) };
+                    for r in r0..r1 {
+                        let wrow = unsafe { wptr.at(r * k) };
+                        let mut acc = _mm512_setzero_ps();
+                        let mut kk = 0usize;
+                        while kk < k {
+                            let wv = unsafe { _mm512_loadu_ps(wrow.add(kk)) };
+                            let xv = unsafe { _mm512_loadu_ps(xrow.add(kk)) };
+                            acc = _mm512_fmadd_ps(wv, xv, acc);
+                            kk += 16;
+                        }
+                        let val = _mm512_reduce_add_ps(acc);
+                        unsafe { yptr.write((m0 + ti) * rows + r, val) };
                     }
                 }
             }
-            for ti in 0..vm {
-                for ri in 0..vn {
-                    unsafe { yptr.write((m0 + ti) * rows + (n0 + ri), acc[ti * NR + ri]) };
-                }
+            m0 += 4;
             }
         });
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub(super) unsafe fn gemv_avx2(mat: &PackedMat, x: &[f32], y: &mut [f32], pool: &Pool) {
-        let rows = mat.rows;
-        let k = mat.k;
-        let nb = k / 32;
-        let next = AtomicUsize::new(0);
-        let yptr = SyncPtr(y.as_mut_ptr());
-        pool.run(&|_worker| loop {
-            let r = next.fetch_add(1, Ordering::Relaxed);
-            if r >= rows {
-                break;
-            }
-            let mut acc = _mm256_setzero_ps();
-            let mut w = [0.0f32; 32];
-            for kb in 0..nb {
-                unsafe { dequant_block_avx2(mat.fmt, &mat.codes, &mat.params, r * nb + kb, &mut w) };
-                for g in 0..4 {
-                    let xv = unsafe { _mm256_loadu_ps(x.as_ptr().add(kb * 32 + g * 8)) };
-                    let wv = unsafe { _mm256_loadu_ps(w.as_ptr().add(g * 8)) };
-                    acc = _mm256_fmadd_ps(wv, xv, acc);
+    unsafe fn gemv_row_avx2(
+        fmt: WeightFmt,
+        codes: &[u8],
+        params: &[u8],
+        r: usize,
+        nb: usize,
+        x: *const f32,
+    ) -> f32 {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        match fmt {
+            WeightFmt::Q4_0 | WeightFmt::Q4_1 => {
+                let mask = _mm_set1_epi8(0x0F);
+                for kb in 0..nb {
+                    let q = unsafe {
+                        _mm_loadu_si128(
+                            codes.as_ptr().add((r * nb + kb) * 16) as *const __m128i
+                        )
+                    };
+                    let lo = _mm_and_si128(q, mask);
+                    let hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+                    let f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo));
+                    let f1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(lo)));
+                    let f2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi));
+                    let f3 =
+                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(hi)));
+                    let (w0, w1, w2, w3) = if fmt == WeightFmt::Q4_0 {
+                        let d = f16::from_bits(read_u16(params, (r * nb + kb) * 2)).to_f32();
+                        let dv = _mm256_set1_ps(d);
+                        let off = _mm256_set1_ps(-8.0 * d);
+                        (
+                            _mm256_fmadd_ps(f0, dv, off),
+                            _mm256_fmadd_ps(f1, dv, off),
+                            _mm256_fmadd_ps(f2, dv, off),
+                            _mm256_fmadd_ps(f3, dv, off),
+                        )
+                    } else {
+                        let d = f16::from_bits(read_u16(params, (r * nb + kb) * 4)).to_f32();
+                        let m =
+                            f16::from_bits(read_u16(params, (r * nb + kb) * 4 + 2)).to_f32();
+                        let dv = _mm256_set1_ps(d);
+                        let mv = _mm256_set1_ps(m);
+                        (
+                            _mm256_fmadd_ps(f0, dv, mv),
+                            _mm256_fmadd_ps(f1, dv, mv),
+                            _mm256_fmadd_ps(f2, dv, mv),
+                            _mm256_fmadd_ps(f3, dv, mv),
+                        )
+                    };
+                    let xb = unsafe { x.add(kb * 32) };
+                    let x0 = unsafe { _mm256_loadu_ps(xb) };
+                    let x1 = unsafe { _mm256_loadu_ps(xb.add(8)) };
+                    let x2 = unsafe { _mm256_loadu_ps(xb.add(16)) };
+                    let x3 = unsafe { _mm256_loadu_ps(xb.add(24)) };
+                    acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+                    acc1 = _mm256_fmadd_ps(w1, x1, acc1);
+                    acc2 = _mm256_fmadd_ps(w2, x2, acc2);
+                    acc3 = _mm256_fmadd_ps(w3, x3, acc3);
                 }
             }
-            unsafe { yptr.write(r, hsum256(acc)) };
+            WeightFmt::Q5_0 => {
+                let mut w = [0.0f32; 32];
+                for kb in 0..nb {
+                    unsafe {
+                        dequant_block_avx2(fmt, codes, params, r * nb + kb, &mut w)
+                    };
+                    let xb = unsafe { x.add(kb * 32) };
+                    let wv = unsafe { _mm256_loadu_ps(w.as_ptr()) };
+                    let xv = unsafe { _mm256_loadu_ps(xb) };
+                    acc0 = _mm256_fmadd_ps(wv, xv, acc0);
+                    let wv = unsafe { _mm256_loadu_ps(w.as_ptr().add(8)) };
+                    let xv = unsafe { _mm256_loadu_ps(xb.add(8)) };
+                    acc1 = _mm256_fmadd_ps(wv, xv, acc1);
+                    let wv = unsafe { _mm256_loadu_ps(w.as_ptr().add(16)) };
+                    let xv = unsafe { _mm256_loadu_ps(xb.add(16)) };
+                    acc2 = _mm256_fmadd_ps(wv, xv, acc2);
+                    let wv = unsafe { _mm256_loadu_ps(w.as_ptr().add(24)) };
+                    let xv = unsafe { _mm256_loadu_ps(xb.add(24)) };
+                    acc3 = _mm256_fmadd_ps(wv, xv, acc3);
+                }
+            }
+            WeightFmt::Q8_0 => {
+                for kb in 0..nb {
+                    let d = f16::from_bits(read_u16(params, (r * nb + kb) * 2)).to_f32();
+                    let dv = _mm256_set1_ps(d);
+                    let src = unsafe { codes.as_ptr().add((r * nb + kb) * 32) };
+                    let xb = unsafe { x.add(kb * 32) };
+                    for g in 0..4 {
+                        let b = unsafe { _mm_loadl_epi64(src.add(g * 8) as *const __m128i) };
+                        let f = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)), dv);
+                        let xv = unsafe { _mm256_loadu_ps(xb.add(g * 8)) };
+                        match g {
+                            0 => acc0 = _mm256_fmadd_ps(f, xv, acc0),
+                            1 => acc1 = _mm256_fmadd_ps(f, xv, acc1),
+                            2 => acc2 = _mm256_fmadd_ps(f, xv, acc2),
+                            _ => acc3 = _mm256_fmadd_ps(f, xv, acc3),
+                        }
+                    }
+                }
+            }
+            WeightFmt::F16 => {
+                for kb in 0..nb {
+                    let src = unsafe { codes.as_ptr().add((r * nb + kb) * 64) };
+                    let xb = unsafe { x.add(kb * 32) };
+                    for g in 0..4 {
+                        let bits = unsafe {
+                            _mm_loadu_si128(src.add(g * 16) as *const __m128i)
+                        };
+                        let f = _mm256_cvtph_ps(bits);
+                        let xv = unsafe { _mm256_loadu_ps(xb.add(g * 8)) };
+                        match g {
+                            0 => acc0 = _mm256_fmadd_ps(f, xv, acc0),
+                            1 => acc1 = _mm256_fmadd_ps(f, xv, acc1),
+                            2 => acc2 = _mm256_fmadd_ps(f, xv, acc2),
+                            _ => acc3 = _mm256_fmadd_ps(f, xv, acc3),
+                        }
+                    }
+                }
+            }
+            WeightFmt::Bf16 => {
+                for kb in 0..nb {
+                    let src = unsafe { codes.as_ptr().add((r * nb + kb) * 64) };
+                    let xb = unsafe { x.add(kb * 32) };
+                    for g in 0..4 {
+                        let bits = unsafe {
+                            _mm_loadu_si128(src.add(g * 16) as *const __m128i)
+                        };
+                        let i32v = _mm256_cvtepu16_epi32(bits);
+                        let f = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(i32v));
+                        let xv = unsafe { _mm256_loadu_ps(xb.add(g * 8)) };
+                        match g {
+                            0 => acc0 = _mm256_fmadd_ps(f, xv, acc0),
+                            1 => acc1 = _mm256_fmadd_ps(f, xv, acc1),
+                            2 => acc2 = _mm256_fmadd_ps(f, xv, acc2),
+                            _ => acc3 = _mm256_fmadd_ps(f, xv, acc3),
+                        }
+                    }
+                }
+            }
+        }
+        let s = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        unsafe { hsum256(s) }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn gemv_avx2(mat: &PackedMat, x: &[f32], y: &mut [f32], pool: &Pool) {
+        let rows = mat.rows;
+        let nb = mat.k / 32;
+        let yptr = SyncPtr(y.as_mut_ptr());
+        let threads = pool.threads();
+        let chunk = rows.div_ceil(threads);
+        pool.run(&|worker| {
+            let lo = worker * chunk;
+            let hi = (lo + chunk).min(rows);
+            for r in lo..hi {
+                let val = unsafe {
+                    gemv_row_avx2(mat.fmt, &mat.codes, &mat.params, r, nb, x.as_ptr())
+                };
+                unsafe { yptr.write(r, val) };
+            }
         });
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
+    unsafe fn gemv_row_avx512(
+        fmt: WeightFmt,
+        codes: &[u8],
+        params: &[u8],
+        r: usize,
+        nb: usize,
+        x: *const f32,
+    ) -> f32 {
+        let mut acc0 = _mm512_setzero_ps();
+        let mut acc1 = _mm512_setzero_ps();
+        match fmt {
+            WeightFmt::Q4_0 | WeightFmt::Q4_1 => {
+                let mask = _mm_set1_epi8(0x0F);
+                for kb in 0..nb {
+                    let q = unsafe {
+                        _mm_loadu_si128(
+                            codes.as_ptr().add((r * nb + kb) * 16) as *const __m128i
+                        )
+                    };
+                    let lo = _mm_and_si128(q, mask);
+                    let hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+                    let f0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(lo));
+                    let f1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(hi));
+                    let (w0, w1) = if fmt == WeightFmt::Q4_0 {
+                        let d = f16::from_bits(read_u16(params, (r * nb + kb) * 2)).to_f32();
+                        let dv = _mm512_set1_ps(d);
+                        let off = _mm512_set1_ps(-8.0 * d);
+                        (
+                            _mm512_fmadd_ps(f0, dv, off),
+                            _mm512_fmadd_ps(f1, dv, off),
+                        )
+                    } else {
+                        let d = f16::from_bits(read_u16(params, (r * nb + kb) * 4)).to_f32();
+                        let m =
+                            f16::from_bits(read_u16(params, (r * nb + kb) * 4 + 2)).to_f32();
+                        let dv = _mm512_set1_ps(d);
+                        let mv = _mm512_set1_ps(m);
+                        (
+                            _mm512_fmadd_ps(f0, dv, mv),
+                            _mm512_fmadd_ps(f1, dv, mv),
+                        )
+                    };
+                    let xb = unsafe { x.add(kb * 32) };
+                    let x0 = unsafe { _mm512_loadu_ps(xb) };
+                    let x1 = unsafe { _mm512_loadu_ps(xb.add(16)) };
+                    acc0 = _mm512_fmadd_ps(w0, x0, acc0);
+                    acc1 = _mm512_fmadd_ps(w1, x1, acc1);
+                }
+            }
+            WeightFmt::Q5_0 => {
+                let mut w = [0.0f32; 32];
+                for kb in 0..nb {
+                    unsafe { dequant_block_avx512(fmt, codes, params, r * nb + kb, &mut w) };
+                    let xb = unsafe { x.add(kb * 32) };
+                    let wv = unsafe { _mm512_loadu_ps(w.as_ptr()) };
+                    let xv = unsafe { _mm512_loadu_ps(xb) };
+                    acc0 = _mm512_fmadd_ps(wv, xv, acc0);
+                    let wv = unsafe { _mm512_loadu_ps(w.as_ptr().add(16)) };
+                    let xv = unsafe { _mm512_loadu_ps(xb.add(16)) };
+                    acc1 = _mm512_fmadd_ps(wv, xv, acc1);
+                }
+            }
+            WeightFmt::Q8_0 => {
+                for kb in 0..nb {
+                    let d = f16::from_bits(read_u16(params, (r * nb + kb) * 2)).to_f32();
+                    let dv = _mm512_set1_ps(d);
+                    let src = unsafe { codes.as_ptr().add((r * nb + kb) * 32) };
+                    let xb = unsafe { x.add(kb * 32) };
+                    for g in 0..2 {
+                        let b = unsafe { _mm_loadu_si128(src.add(g * 16) as *const __m128i) };
+                        let f = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)), dv);
+                        let xv = unsafe { _mm512_loadu_ps(xb.add(g * 16)) };
+                        if g == 0 {
+                            acc0 = _mm512_fmadd_ps(f, xv, acc0);
+                        } else {
+                            acc1 = _mm512_fmadd_ps(f, xv, acc1);
+                        }
+                    }
+                }
+            }
+            WeightFmt::F16 => {
+                for kb in 0..nb {
+                    let src = unsafe { codes.as_ptr().add((r * nb + kb) * 64) };
+                    let xb = unsafe { x.add(kb * 32) };
+                    let bits = unsafe { _mm256_loadu_si256(src as *const __m256i) };
+                    let f = _mm512_cvtph_ps(bits);
+                    let xv = unsafe { _mm512_loadu_ps(xb) };
+                    acc0 = _mm512_fmadd_ps(f, xv, acc0);
+                    let bits = unsafe { _mm256_loadu_si256(src.add(32) as *const __m256i) };
+                    let f = _mm512_cvtph_ps(bits);
+                    let xv = unsafe { _mm512_loadu_ps(xb.add(16)) };
+                    acc1 = _mm512_fmadd_ps(f, xv, acc1);
+                }
+            }
+            WeightFmt::Bf16 => {
+                for kb in 0..nb {
+                    let src = unsafe { codes.as_ptr().add((r * nb + kb) * 64) };
+                    let xb = unsafe { x.add(kb * 32) };
+                    let bits = unsafe { _mm256_loadu_si256(src as *const __m256i) };
+                    let i32v = _mm512_cvtepu16_epi32(bits);
+                    let f = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(i32v));
+                    let xv = unsafe { _mm512_loadu_ps(xb) };
+                    acc0 = _mm512_fmadd_ps(f, xv, acc0);
+                    let bits = unsafe { _mm256_loadu_si256(src.add(32) as *const __m256i) };
+                    let i32v = _mm512_cvtepu16_epi32(bits);
+                    let f = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(i32v));
+                    let xv = unsafe { _mm512_loadu_ps(xb.add(16)) };
+                    acc1 = _mm512_fmadd_ps(f, xv, acc1);
+                }
+            }
+        }
+        _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1))
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
     pub(super) unsafe fn gemv_avx512(mat: &PackedMat, x: &[f32], y: &mut [f32], pool: &Pool) {
         let rows = mat.rows;
-        let k = mat.k;
-        let nb = k / 32;
-        let next = AtomicUsize::new(0);
+        let nb = mat.k / 32;
         let yptr = SyncPtr(y.as_mut_ptr());
-        pool.run(&|_worker| loop {
-            let r = next.fetch_add(1, Ordering::Relaxed);
-            if r >= rows {
-                break;
-            }
-            let mut acc = _mm512_setzero_ps();
-            let mut w = [0.0f32; 32];
-            for kb in 0..nb {
-                unsafe {
-                    dequant_block_avx512(mat.fmt, &mat.codes, &mat.params, r * nb + kb, &mut w)
+        let threads = pool.threads();
+        let chunk = rows.div_ceil(threads);
+        pool.run(&|worker| {
+            let lo = worker * chunk;
+            let hi = (lo + chunk).min(rows);
+            for r in lo..hi {
+                let val = unsafe {
+                    gemv_row_avx512(mat.fmt, &mat.codes, &mat.params, r, nb, x.as_ptr())
                 };
-                for g in 0..2 {
-                    let xv = unsafe { _mm512_loadu_ps(x.as_ptr().add(kb * 32 + g * 16)) };
-                    let wv = unsafe { _mm512_loadu_ps(w.as_ptr().add(g * 16)) };
-                    acc = _mm512_fmadd_ps(wv, xv, acc);
-                }
+                unsafe { yptr.write(r, val) };
             }
-            unsafe { yptr.write(r, _mm512_reduce_add_ps(acc)) };
         });
     }
+
 }
 
 #[cfg(test)]

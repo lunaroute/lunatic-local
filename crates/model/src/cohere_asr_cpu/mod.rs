@@ -489,7 +489,7 @@ impl Encoder {
         for layer in &self.layers {
             encoder_layer_forward(layer, cfg, &mut h, t_enc, simd, pool)?;
         }
-        rms_norm_rows(&mut h, t_enc, d, &self.final_norm, cfg.enc_rms_eps);
+        rms_norm_rows_par(&mut h, t_enc, d, &self.final_norm, cfg.enc_rms_eps, pool);
         let mut out = vec![0.0f32; t_enc * cfg.dec_dim];
         run_gemm(&self.bridge, &h, t_enc, &mut out, simd, pool);
         Ok(out)
@@ -516,117 +516,128 @@ fn subsample_forward(
 
     // Layer 0: Conv2d 1 -> 256, k=3 s=2 p=1, SiLU, layout [C, T1, F1].
     let mut sub0 = vec![0.0f32; channels * t1 * f1];
-    for ti in 0..t1 {
-        for fi in 0..f1 {
-            let mut patch = [0.0f32; 9];
-            for kt in 0..3 {
-                let it = ti as isize * 2 + kt as isize - 1;
-                for kf in 0..3 {
-                    let jf = fi as isize * 2 + kf as isize - 1;
-                    if it >= 0
-                        && it < mel_frames as isize
-                        && jf >= 0
-                        && jf < f0 as isize
-                    {
-                        patch[kt * 3 + kf] = mel[it as usize * f0 + jf as usize];
-                    }
+    let sub0_ptr = SharedPtr(sub0.as_mut_ptr());
+    par_for_each(pool, t1 * f1, |idx| {
+        let ti = idx / f1;
+        let fi = idx % f1;
+        let mut patch = [0.0f32; 9];
+        for kt in 0..3 {
+            let it = ti as isize * 2 + kt as isize - 1;
+            for kf in 0..3 {
+                let jf = fi as isize * 2 + kf as isize - 1;
+                if it >= 0
+                    && it < mel_frames as isize
+                    && jf >= 0
+                    && jf < f0 as isize
+                {
+                    patch[kt * 3 + kf] = mel[it as usize * f0 + jf as usize];
                 }
-            }
-            for c in 0..channels {
-                let mut acc = sub.c0_b[c];
-                for k in 0..9 {
-                    acc += sub.c0_w[c * 9 + k] * patch[k];
-                }
-                sub0[(c * t1 + ti) * f1 + fi] = silu_f(acc);
             }
         }
-    }
+        for c in 0..channels {
+            let mut acc = sub.c0_b[c];
+            for k in 0..9 {
+                acc += sub.c0_w[c * 9 + k] * patch[k];
+            }
+            unsafe { sub0_ptr.write((c * t1 + ti) * f1 + fi, silu_f(acc)) };
+        }
+    });
 
     // Layer 1: depthwise k=3 s=2 p=1 -> [T2*F2, C], pointwise 256x256 -> bias+SiLU+transpose [C, T2, F2].
     let mut dw1 = vec![0.0f32; t2 * f2 * channels];
-    for to in 0..t2 {
-        for fo in 0..f2 {
-            let p = to * f2 + fo;
-            for c in 0..channels {
-                let mut acc = sub.c2_b[c];
-                for kt in 0..3 {
-                    let it = to * 2 + kt;
-                    if it == 0 || it - 1 >= t1 {
+    let dw1_ptr = SharedPtr(dw1.as_mut_ptr());
+    par_for_each(pool, t2 * f2, |p| {
+        let to = p / f2;
+        let fo = p % f2;
+        for c in 0..channels {
+            let mut acc = sub.c2_b[c];
+            for kt in 0..3 {
+                let it = to as isize * 2 + kt as isize - 1;
+                if it < 0 || it >= t1 as isize {
+                    continue;
+                }
+                for kf in 0..3 {
+                    let jf = fo as isize * 2 + kf as isize - 1;
+                    if jf < 0 || jf >= f1 as isize {
                         continue;
                     }
-                    let it = it - 1;
-                    for kf in 0..3 {
-                        let jf = fo * 2 + kf;
-                        if jf == 0 || jf - 1 >= f1 {
-                            continue;
-                        }
-                        let jf = jf - 1;
-                        acc += sub.c2_w[c * 9 + kt * 3 + kf] * sub0[(c * t1 + it) * f1 + jf];
-                    }
+                    acc += sub.c2_w[c * 9 + kt * 3 + kf]
+                        * unsafe { sub0_ptr.read((c * t1 + it as usize) * f1 + jf as usize) };
                 }
-                dw1[p * channels + c] = acc;
             }
+            unsafe { dw1_ptr.write(p * channels + c, acc) };
         }
-    }
+    });
     let mut pw1 = vec![0.0f32; t2 * f2 * channels];
     run_gemm(&sub.c3_w, &dw1, t2 * f2, &mut pw1, simd, pool);
     let mut sub1 = vec![0.0f32; channels * t2 * f2];
-    for to in 0..t2 {
-        for fo in 0..f2 {
-            let p = to * f2 + fo;
-            for c in 0..channels {
-                sub1[(c * t2 + to) * f2 + fo] = silu_f(pw1[p * channels + c] + sub.c3_b[c]);
-            }
+    let sub1_ptr = SharedPtr(sub1.as_mut_ptr());
+    par_for_each(pool, t2 * f2, |p| {
+        let to = p / f2;
+        let fo = p % f2;
+        for c in 0..channels {
+            unsafe {
+                sub1_ptr.write(
+                    (c * t2 + to) * f2 + fo,
+                    silu_f(pw1[p * channels + c] + sub.c3_b[c]),
+                )
+            };
         }
-    }
+    });
 
     // Layer 2: same depthwise/pointwise, then flatten [T3, C*F3] in frame/channel/freq order.
     let mut dw2 = vec![0.0f32; t3 * f3 * channels];
-    for to in 0..t3 {
-        for fo in 0..f3 {
-            let p = to * f3 + fo;
-            for c in 0..channels {
-                let mut acc = sub.c5_b[c];
-                for kt in 0..3 {
-                    let it = to * 2 + kt;
-                    if it == 0 || it - 1 >= t2 {
+    let dw2_ptr = SharedPtr(dw2.as_mut_ptr());
+    par_for_each(pool, t3 * f3, |p| {
+        let to = p / f3;
+        let fo = p % f3;
+        for c in 0..channels {
+            let mut acc = sub.c5_b[c];
+            for kt in 0..3 {
+                let it = to as isize * 2 + kt as isize - 1;
+                if it < 0 || it >= t2 as isize {
+                    continue;
+                }
+                for kf in 0..3 {
+                    let jf = fo as isize * 2 + kf as isize - 1;
+                    if jf < 0 || jf >= f2 as isize {
                         continue;
                     }
-                    let it = it - 1;
-                    for kf in 0..3 {
-                        let jf = fo * 2 + kf;
-                        if jf == 0 || jf - 1 >= f2 {
-                            continue;
-                        }
-                        let jf = jf - 1;
-                        acc += sub.c5_w[c * 9 + kt * 3 + kf] * sub1[(c * t2 + it) * f2 + jf];
-                    }
+                    acc += sub.c5_w[c * 9 + kt * 3 + kf]
+                        * unsafe { sub1_ptr.read((c * t2 + it as usize) * f2 + jf as usize) };
                 }
-                dw2[p * channels + c] = acc;
             }
+            unsafe { dw2_ptr.write(p * channels + c, acc) };
         }
-    }
+    });
     let mut pw2 = vec![0.0f32; t3 * f3 * channels];
     run_gemm(&sub.c6_w, &dw2, t3 * f3, &mut pw2, simd, pool);
     let flat_k = channels * f3;
     anyhow::ensure!(sub.out_w.k == flat_k, "unexpected pre_encode.out k {}", sub.out_w.k);
     let mut flat = vec![0.0f32; t3 * flat_k];
-    for to in 0..t3 {
-        for fo in 0..f3 {
-            let p = to * f3 + fo;
-            for c in 0..channels {
-                flat[to * flat_k + c * f3 + fo] = silu_f(pw2[p * channels + c] + sub.c6_b[c]);
-            }
+    let flat_ptr = SharedPtr(flat.as_mut_ptr());
+    par_for_each(pool, t3 * f3, |p| {
+        let to = p / f3;
+        let fo = p % f3;
+        for c in 0..channels {
+            unsafe {
+                flat_ptr.write(
+                    to * flat_k + c * f3 + fo,
+                    silu_f(pw2[p * channels + c] + sub.c6_b[c]),
+                )
+            };
         }
-    }
+    });
     let d = cfg.enc_dim;
     let mut out = vec![0.0f32; t3 * d];
     run_gemm(&sub.out_w, &flat, t3, &mut out, simd, pool);
-    for t in 0..t3 {
+    let out_ptr = SharedPtr(out.as_mut_ptr());
+    par_for_each(pool, t3, |ti| {
         for i in 0..d {
-            out[t * d + i] += sub.out_b[i];
+            let v = unsafe { out_ptr.read(ti * d + i) };
+            unsafe { out_ptr.write(ti * d + i, v + sub.out_b[i]) };
         }
-    }
+    });
     Ok(out)
 }
 
@@ -645,97 +656,78 @@ fn encoder_layer_forward(
 
     // FF1
     let mut n = h.to_vec();
-    rms_norm_rows(&mut n, t, d, &l.norm_ff1, eps);
+    rms_norm_rows_par(&mut n, t, d, &l.norm_ff1, eps, pool);
     let mut gu = vec![0.0f32; t * 2 * inters];
     run_gemm(&l.ff1_gu, &n, t, &mut gu, simd, pool);
     let mut act = vec![0.0f32; t * inters];
-    for ti in 0..t {
-        for i in 0..inters {
-            let g = gu[ti * 2 * inters + i] + l.ff1_gu_b[i];
-            let u = gu[ti * 2 * inters + inters + i] + l.ff1_gu_b[inters + i];
-            act[ti * inters + i] = silu_f(g) * u;
-        }
-    }
+    swiglu_rows(&gu, &l.ff1_gu_b, &mut act, t, inters, pool);
     let mut ff = vec![0.0f32; t * d];
     run_gemm(&l.ff1_dn, &act, t, &mut ff, simd, pool);
-    for ti in 0..t {
-        for i in 0..d {
-            h[ti * d + i] += scale * (ff[ti * d + i] + l.ff1_dn_b[i]);
-        }
-    }
+    add_scaled_bias(h, &ff, &l.ff1_dn_b, t, d, scale, pool);
 
     // Self-attention
     let mut n = h.to_vec();
-    rms_norm_rows(&mut n, t, d, &l.norm_attn, eps);
+    rms_norm_rows_par(&mut n, t, d, &l.norm_attn, eps, pool);
     let mut qkv = vec![0.0f32; t * 3 * d];
     run_gemm(&l.qkv, &n, t, &mut qkv, simd, pool);
-    let attn = encoder_attention(&qkv, l, cfg, t);
+    let attn = encoder_attention(&qkv, l, cfg, t, pool);
     let mut ao = vec![0.0f32; t * d];
     run_gemm(&l.o_proj, &attn, t, &mut ao, simd, pool);
-    for ti in 0..t {
-        for i in 0..d {
-            h[ti * d + i] += ao[ti * d + i] + l.o_bias[i];
-        }
-    }
+    add_scaled_bias(h, &ao, &l.o_bias, t, d, 1.0, pool);
 
     // Conformer convolution module
     let mut n = h.to_vec();
-    rms_norm_rows(&mut n, t, d, &l.norm_conv, eps);
+    rms_norm_rows_par(&mut n, t, d, &l.norm_conv, eps, pool);
     let mut gu = vec![0.0f32; t * 2 * d];
     run_gemm(&l.pw1, &n, t, &mut gu, simd, pool);
     let mut glu = vec![0.0f32; t * d];
-    for ti in 0..t {
+    let glu_ptr = SharedPtr(glu.as_mut_ptr());
+    par_for_each(pool, t, |ti| {
+        let base = ti * 2 * d;
         for c in 0..d {
-            let a = gu[ti * 2 * d + c] + l.pw1_b[c];
-            let b = gu[ti * 2 * d + d + c] + l.pw1_b[d + c];
-            glu[ti * d + c] = a * sigmoid_f(b);
+            let a = gu[base + c] + l.pw1_b[c];
+            let b = gu[base + d + c] + l.pw1_b[d + c];
+            unsafe { glu_ptr.write(ti * d + c, a * sigmoid_f(b)) };
         }
-    }
+    });
     let mut conv = vec![0.0f32; t * d];
-    for ti in 0..t {
+    let conv_ptr = SharedPtr(conv.as_mut_ptr());
+    par_for_each(pool, t, |ti| {
         for c in 0..d {
             let mut s = l.dw_b[c];
             for k in 0..9 {
                 let it = ti as isize + k as isize - 4;
                 if it >= 0 && it < t as isize {
-                    s += l.dw_w[c * 9 + k] * glu[it as usize * d + c];
+                    s += l.dw_w[c * 9 + k] * unsafe { glu_ptr.read(it as usize * d + c) };
                 }
             }
-            conv[ti * d + c] = silu_f(s);
+            unsafe { conv_ptr.write(ti * d + c, silu_f(s)) };
         }
-    }
+    });
     let mut pw2 = vec![0.0f32; t * d];
     run_gemm(&l.pw2, &conv, t, &mut pw2, simd, pool);
-    for ti in 0..t {
-        for i in 0..d {
-            h[ti * d + i] += pw2[ti * d + i] + l.pw2_b[i];
-        }
-    }
+    add_scaled_bias(h, &pw2, &l.pw2_b, t, d, 1.0, pool);
 
     // FF2
     let mut n = h.to_vec();
-    rms_norm_rows(&mut n, t, d, &l.norm_ff2, eps);
+    rms_norm_rows_par(&mut n, t, d, &l.norm_ff2, eps, pool);
     let mut gu = vec![0.0f32; t * 2 * inters];
     run_gemm(&l.ff2_gu, &n, t, &mut gu, simd, pool);
     let mut act = vec![0.0f32; t * inters];
-    for ti in 0..t {
-        for i in 0..inters {
-            let g = gu[ti * 2 * inters + i] + l.ff2_gu_b[i];
-            let u = gu[ti * 2 * inters + inters + i] + l.ff2_gu_b[inters + i];
-            act[ti * inters + i] = silu_f(g) * u;
-        }
-    }
+    swiglu_rows(&gu, &l.ff2_gu_b, &mut act, t, inters, pool);
     let mut ff = vec![0.0f32; t * d];
     run_gemm(&l.ff2_dn, &act, t, &mut ff, simd, pool);
-    for ti in 0..t {
-        for i in 0..d {
-            h[ti * d + i] += scale * (ff[ti * d + i] + l.ff2_dn_b[i]);
-        }
-    }
+    add_scaled_bias(h, &ff, &l.ff2_dn_b, t, d, scale, pool);
     Ok(())
 }
 
-fn encoder_attention(qkv: &[f32], l: &EncLayer, cfg: &CohereAsrConfig, t: usize) -> Vec<f32> {
+fn encoder_attention(
+    qkv: &[f32],
+    l: &EncLayer,
+    cfg: &CohereAsrConfig,
+    t: usize,
+    pool: &Pool,
+) -> Vec<f32> {
     let d = cfg.enc_dim;
     let heads = cfg.enc_heads;
     let dh = cfg.enc_head_dim;
@@ -744,81 +736,121 @@ fn encoder_attention(qkv: &[f32], l: &EncLayer, cfg: &CohereAsrConfig, t: usize)
     let mut q = vec![0.0f32; heads * t * dh];
     let mut k = vec![0.0f32; heads * t * dh];
     let mut v = vec![0.0f32; heads * t * dh];
-    for h in 0..heads {
-        for ti in 0..t {
-            let qbase = ti * 3 * d + h * dh;
-            let kbase = ti * 3 * d + d + h * dh;
-            let vbase = ti * 3 * d + 2 * d + h * dh;
-            let row = (h * t + ti) * dh;
-            let mut qss = 0.0f32;
-            let mut kss = 0.0f32;
-            for j in 0..dh {
-                let qv = qkv[qbase + j];
-                let kv = qkv[kbase + j];
-                q[row + j] = qv * l.q_norm[j];
-                k[row + j] = kv * l.k_norm[j];
-                v[row + j] = qkv[vbase + j];
-                qss += qv * qv;
-                kss += kv * kv;
-            }
-            let qscale = (qss / dh as f32 + cfg.enc_rms_eps).sqrt().recip();
-            let kscale = (kss / dh as f32 + cfg.enc_rms_eps).sqrt().recip();
-            for j in 0..dh {
-                q[row + j] *= qscale;
-                k[row + j] *= kscale;
-            }
-            for i in 0..half {
-                let inv_freq =
-                    (cfg.enc_rope_theta as f64).powf(-(2.0 * i as f64) / dh as f64);
-                let ang = ti as f64 * inv_freq;
-                let (cos, sin) = (ang.cos() as f32, ang.sin() as f32);
-                let (q0, q1) = rope_pair(q[row + i], q[row + i + half], cos, sin);
-                q[row + i] = q0;
-                q[row + i + half] = q1;
-                let (k0, k1) = rope_pair(k[row + i], k[row + i + half], cos, sin);
-                k[row + i] = k0;
-                k[row + i + half] = k1;
+    let qp = SharedPtr(q.as_mut_ptr());
+    let kp = SharedPtr(k.as_mut_ptr());
+    let vp = SharedPtr(v.as_mut_ptr());
+    par_for_each(pool, heads * t, |idx| {
+        let h = idx / t;
+        let ti = idx % t;
+        let qbase = ti * 3 * d + h * dh;
+        let kbase = ti * 3 * d + d + h * dh;
+        let vbase = ti * 3 * d + 2 * d + h * dh;
+        let row = idx * dh;
+        let mut qtmp = vec![0.0f32; dh];
+        let mut ktmp = vec![0.0f32; dh];
+        let mut qss = 0.0f32;
+        let mut kss = 0.0f32;
+        for j in 0..dh {
+            let qv = qkv[qbase + j];
+            let kv = qkv[kbase + j];
+            qtmp[j] = qv * l.q_norm[j];
+            ktmp[j] = kv * l.k_norm[j];
+            unsafe { vp.write(row + j, qkv[vbase + j]) };
+            qss += qv * qv;
+            kss += kv * kv;
+        }
+        let qscale = (qss / dh as f32 + cfg.enc_rms_eps).sqrt().recip();
+        let kscale = (kss / dh as f32 + cfg.enc_rms_eps).sqrt().recip();
+        for j in 0..dh {
+            qtmp[j] *= qscale;
+            ktmp[j] *= kscale;
+        }
+        for i in 0..half {
+            let inv_freq = (cfg.enc_rope_theta as f64).powf(-(2.0 * i as f64) / dh as f64);
+            let ang = ti as f64 * inv_freq;
+            let (cos, sin) = (ang.cos() as f32, ang.sin() as f32);
+            let (a, b) = rope_pair(qtmp[i], qtmp[i + half], cos, sin);
+            qtmp[i] = a;
+            qtmp[i + half] = b;
+            let (a, b) = rope_pair(ktmp[i], ktmp[i + half], cos, sin);
+            ktmp[i] = a;
+            ktmp[i + half] = b;
+        }
+        for j in 0..dh {
+            unsafe {
+                qp.write(row + j, qtmp[j] * scale);
+                kp.write(row + j, ktmp[j]);
             }
         }
-    }
+    });
     let mut out = vec![0.0f32; t * d];
-    let mut scores = vec![0.0f32; t];
-    for h in 0..heads {
-        for tq in 0..t {
+    let outp = SharedPtr(out.as_mut_ptr());
+    let chunks = ((t + 15) / 16).clamp(1, 8);
+    par_for_each(pool, heads * chunks, |task| {
+        let h = task / chunks;
+        let ci = task % chunks;
+        let per = t.div_ceil(chunks);
+        let qs = ci * per;
+        let qe = (qs + per).min(t);
+        if qs >= qe {
+            return;
+        }
+        let mut acc = vec![0.0f32; dh];
+        let mut scores = vec![0.0f32; t];
+        for tq in qs..qe {
+            for x in acc.iter_mut() {
+                *x = 0.0;
+            }
             let qrow = (h * t + tq) * dh;
-            let q = &q[qrow..qrow + dh];
-            let mut max_s = f32::NEG_INFINITY;
+            let mut m = f32::NEG_INFINITY;
             for tk in 0..t {
                 let krow = (h * t + tk) * dh;
-                let k = &k[krow..krow + dh];
-                let mut dot = 0.0f32;
-                for j in 0..dh {
-                    dot += q[j] * k[j];
+                let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let mut j = 0usize;
+                while j + 4 <= dh {
+                    s0 += q[qrow + j] * k[krow + j];
+                    s1 += q[qrow + j + 1] * k[krow + j + 1];
+                    s2 += q[qrow + j + 2] * k[krow + j + 2];
+                    s3 += q[qrow + j + 3] * k[krow + j + 3];
+                    j += 4;
                 }
-                let s = dot * scale;
-                scores[tk] = s;
-                if s > max_s {
-                    max_s = s;
+                let mut dot = (s0 + s1) + (s2 + s3);
+                while j < dh {
+                    dot += q[qrow + j] * k[krow + j];
+                    j += 1;
+                }
+                scores[tk] = dot;
+                if dot > m {
+                    m = dot;
                 }
             }
-            let mut sum = 0.0f32;
-            for s in scores.iter_mut() {
-                *s = (*s - max_s).exp();
-                sum += *s;
-            }
-            let inv_sum = 1.0 / sum;
+            let mut z = 0.0f32;
             for tk in 0..t {
-                let w = scores[tk] * inv_sum;
+                let w = (scores[tk] - m).exp();
+                z += w;
                 let vrow = (h * t + tk) * dh;
-                let v = &v[vrow..vrow + dh];
-                for j in 0..dh {
-                    out[tq * d + h * dh + j] += w * v[j];
+                let mut j = 0usize;
+                while j + 4 <= dh {
+                    acc[j] += w * v[vrow + j];
+                    acc[j + 1] += w * v[vrow + j + 1];
+                    acc[j + 2] += w * v[vrow + j + 2];
+                    acc[j + 3] += w * v[vrow + j + 3];
+                    j += 4;
                 }
+                while j < dh {
+                    acc[j] += w * v[vrow + j];
+                    j += 1;
+                }
+            }
+            let inv = 1.0 / z;
+            for j in 0..dh {
+                unsafe { outp.write(tq * d + h * dh + j, acc[j] * inv) };
             }
         }
-    }
+    });
     out
 }
+
 
 pub(crate) struct DecLayer {
     self_norm: Vec<f32>,
@@ -863,6 +895,112 @@ fn accumulate_cross_row(row: &mut [f32], weights: &[f32]) {
 
 fn run_gemv(mat: &PackedMat, x: &[f32], y: &mut [f32], simd: SimdPath, pool: &Pool) {
     gemv(mat, x, y, simd, pool);
+}
+
+#[derive(Clone, Copy)]
+struct SharedPtr<T>(*mut T);
+unsafe impl<T> Send for SharedPtr<T> {}
+unsafe impl<T> Sync for SharedPtr<T> {}
+impl<T> SharedPtr<T> {
+    #[inline]
+    unsafe fn write(self, idx: usize, v: T) {
+        unsafe { *self.0.add(idx) = v };
+    }
+}
+impl SharedPtr<f32> {
+    #[inline]
+    unsafe fn read(self, idx: usize) -> f32 {
+        unsafe { *self.0.add(idx) }
+    }
+}
+
+fn par_for_each(pool: &Pool, n: usize, task: impl Fn(usize) + Sync) {
+    if n == 0 {
+        return;
+    }
+    if n < 4 || pool.threads() <= 1 {
+        for i in 0..n {
+            task(i);
+        }
+        return;
+    }
+    let threads = pool.threads();
+    pool.run(&|worker| {
+        let mut i = worker;
+        while i < n {
+            task(i);
+            i += threads;
+        }
+    });
+}
+
+fn rms_norm_rows_par(
+    x: &mut [f32],
+    rows: usize,
+    dim: usize,
+    w: &[f32],
+    eps: f32,
+    pool: &Pool,
+) {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(w.len(), dim);
+    if rows <= 1 || pool.threads() <= 1 {
+        rms_norm_rows(x, rows, dim, w, eps);
+        return;
+    }
+    let ptr = SharedPtr(x.as_mut_ptr());
+    par_for_each(pool, rows, |r| {
+        let base = r * dim;
+        let mut ss = 0.0f32;
+        for i in 0..dim {
+            let v = unsafe { ptr.read(base + i) };
+            ss += v * v;
+        }
+        let scale = (ss / dim as f32 + eps).sqrt().recip();
+        for i in 0..dim {
+            let v = unsafe { ptr.read(base + i) };
+            unsafe { ptr.write(base + i, v * scale * w[i]) };
+        }
+    });
+}
+
+fn swiglu_rows(
+    gu: &[f32],
+    bias: &[f32],
+    act: &mut [f32],
+    rows: usize,
+    inter: usize,
+    pool: &Pool,
+) {
+    let ptr = SharedPtr(act.as_mut_ptr());
+    par_for_each(pool, rows, |ti| {
+        let gbase = ti * 2 * inter;
+        let abase = ti * inter;
+        for i in 0..inter {
+            let g = gu[gbase + i] + bias[i];
+            let u = gu[gbase + inter + i] + bias[inter + i];
+            unsafe { ptr.write(abase + i, silu_f(g) * u) };
+        }
+    });
+}
+
+fn add_scaled_bias(
+    h: &mut [f32],
+    out: &[f32],
+    bias: &[f32],
+    rows: usize,
+    dim: usize,
+    scale: f32,
+    pool: &Pool,
+) {
+    let ptr = SharedPtr(h.as_mut_ptr());
+    par_for_each(pool, rows, |ti| {
+        let base = ti * dim;
+        for i in 0..dim {
+            let v = unsafe { ptr.read(base + i) };
+            unsafe { ptr.write(base + i, v + scale * (out[base + i] + bias[i])) };
+        }
+    });
 }
 
 fn packed_bytes(mat: &PackedMat) -> usize {
