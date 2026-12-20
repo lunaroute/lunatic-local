@@ -1081,7 +1081,7 @@ impl Engine {
                         None
                     };
                     let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, 1, devices_spec);
-                    let def_chunk = if vram0 >= 40 * (1usize << 30) {
+                    let def_chunk = if vram0 >= 30 * (1usize << 30) {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD

@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 
 const DF2_MAX_BLOCK: usize = 16;
 const DF2_TOPK_CHUNKS: usize = 32;
-const DF2_ATTN_SPLIT_K: usize = 20;
 const DF2_DEFAULT_SHORTLIST: usize = 49_152;
 const DF2_DYNAMIC_RING: usize = 4_096;
 
@@ -313,10 +312,10 @@ impl Df2QscShortlist {
         succ_bf16: &[u8],
         rank: usize,
     ) -> Result<Option<Self>> {
-        // On `>= 32 GiB` GPUs, an `81,920`-row shortlist (`77,824` static + `4,096` dynamic ring) covers `99.8%`
-        // of English prose & code tokens while halving DFlash-2 head bandwidth (`~0.23 ms` vs `~0.57 ms`)!
+        // On `>= 30 GiB` GPUs (RTX 5090 / RTX PRO 6000), an `81,920`-row shortlist (`77,824` static + `4,096`
+        // dynamic ring) covers `99.8%` of English prose & code tokens while halving DFlash-2 head bandwidth!
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let default_sl = if total_vram >= 32 * (1usize << 30) { 81_920 } else { DF2_DEFAULT_SHORTLIST };
+        let default_sl = if total_vram >= 30 * (1usize << 30) { 81_920 } else { DF2_DEFAULT_SHORTLIST };
         let req_sl: usize = std::env::var("LUNATIC_DFLASH2_VOCAB")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -1208,8 +1207,9 @@ impl GlimmerDFlash2Cuda {
                 let group = nh / nkv.max(1);
                 let use_tc_attn = block_m * group <= 128 && hd == 128 && !env_flag("LUNATIC_NO_DF2_TC_ATTN");
                 if use_tc_attn {
+                    let df2_sk = ((kernels.sm_count as usize) / nkv.max(1)).clamp(20, 24);
                     let part_o_ptr = self.d_splitk.ptr();
-                    let part_o_bytes = (block_m * DF2_ATTN_SPLIT_K * nh * 128 * 4) as u64;
+                    let part_o_bytes = (block_m * df2_sk * nh * 128 * 4) as u64;
                     let part_ml_ptr = part_o_ptr + part_o_bytes;
                     let mut tc_part = GlimmerDf2Args {
                         p0: self.d_blk_q_out.ptr(),
@@ -1225,7 +1225,7 @@ impl GlimmerDFlash2Cuda {
                         i2: nkv as i32,
                         i3: self.cfg.sliding_window as i32,
                         i4: i32::from(self.cfg.causal),
-                        i5: DF2_ATTN_SPLIT_K as i32,
+                        i5: df2_sk as i32,
                         f0: kq_scale,
                         ..Default::default()
                     };
@@ -1239,12 +1239,12 @@ impl GlimmerDFlash2Cuda {
                         i0: block_m as i32,
                         i1: nh as i32,
                         i3: self.cfg.sliding_window as i32,
-                        i5: DF2_ATTN_SPLIT_K as i32,
+                        i5: df2_sk as i32,
                         ..Default::default()
                     };
                     kernels.launch(
                         "gl_df2_attn_tc_part",
-                        &pdl_cfg([1, nkv as u32, DF2_ATTN_SPLIT_K as u32], [256, 1, 1], stream, use_pdl),
+                        &pdl_cfg([1, nkv as u32, df2_sk as u32], [256, 1, 1], stream, use_pdl),
                         &mut tc_part,
                     )?;
                     kernels.launch(

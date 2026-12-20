@@ -617,10 +617,8 @@ impl GlimmerCuda {
         };
         let mut weights = GlimmerWeights::load(&ctx, g, sc, &cfg, &target_layers)?;
 
-        let max_ch = if total_vram >= 48 * (1usize << 30) {
+        let max_ch = if total_vram >= 30 * (1usize << 30) {
             GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
-        } else if total_vram >= 30 * (1usize << 30) {
-            2048
         } else {
             1024
         };
@@ -632,10 +630,10 @@ impl GlimmerCuda {
         let swa_kv_bytes = (cfg.n_swa_layers() * swa_ring_len * 2 * nkv * swa_head_u32 * 4).max(16);
         let fp16_glob_bytes = cfg.n_global_layers() * ctx_aligned * 2 * nkv * 64 * 4;
         let (free_after_weights, _) = ctx.mem_info().unwrap_or((0, 0));
-        // Use uncompressed FP16 Global KV automatically when plenty of VRAM remains (`>= 6 GiB` headroom after FP16 KV,
-        // e.g. up to full `1M` context on 96 GiB RTX PRO 6000!) unless `LUNATIC_GLIMMER_KV_Q8=1` forces `Q8_0`.
-        let auto_fp16_fits = total_vram >= 40 * (1usize << 30)
-            && free_after_weights >= fp16_glob_bytes.saturating_add(6 * (1usize << 30));
+        // Use uncompressed FP16 Global KV automatically when plenty of VRAM remains (`>= 7 GiB` headroom after FP16 KV,
+        // e.g. 128K–512K on 32 GiB RTX 5090 and full `1M` context on 96 GiB RTX PRO 6000!) unless `LUNATIC_GLIMMER_KV_Q8=1` forces `Q8_0`.
+        let auto_fp16_fits = total_vram >= 30 * (1usize << 30)
+            && free_after_weights >= fp16_glob_bytes.saturating_add(7 * (1usize << 30));
         let glob_kv_q8 = if env_flag("LUNATIC_GLIMMER_KV_Q8") {
             true
         } else if kv_bf16 || env_flag("LUNATIC_GLIMMER_KV_F16") || auto_fp16_fits {
@@ -680,7 +678,7 @@ impl GlimmerCuda {
         let slot_snap_bytes = swa_kv_bytes + df2_ring_bytes;
         let n_prefix_slots = if total_vram >= 48 * GIB && free_after_kv >= 8 * GIB {
             8usize
-        } else if total_vram >= 40 * GIB && free_after_kv >= 4 * GIB {
+        } else if total_vram >= 30 * GIB && free_after_kv >= 4 * GIB {
             4usize
         } else if free_after_kv >= GIB || slot_snap_bytes <= 24 * (1 << 20) {
             2usize
@@ -950,9 +948,13 @@ impl GlimmerCuda {
         if is_swa {
             if self.kernels.sm_count >= 128 { 8 } else { 4 }
         } else if m == 1 {
-            if self.kernels.sm_count >= 128 { GLIMMER_MAX_SPLIT_K } else { 16 }
+            if self.kernels.sm_count >= 128 {
+                ((self.kernels.sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
+            } else {
+                16
+            }
         } else if wide_q256 && self.kernels.sm_count >= 128 {
-            // `gx == 1` (`1 x nkv x split_k` CTAs): fill every SM (`2 * 94 = 188` CTAs on RTX PRO 6000) with `1x` KV DRAM read!
+            // `gx == 1` (`1 x nkv x split_k` CTAs): fill every SM (`2 * 85 = 170` on RTX 5090, `2 * 94 = 188` on RTX PRO 6000) with `1x` KV DRAM read!
             ((self.kernels.sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
         } else if self.kernels.sm_count >= 128 {
             32
