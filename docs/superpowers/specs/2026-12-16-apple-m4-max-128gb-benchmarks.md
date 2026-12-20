@@ -42,6 +42,8 @@ See the [serving recipe](../../../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-max.md)
 
 The `116.9 GB/s` measurement is from the M4 Max, not the 10-core M4 (`96.4 GB/s` streaming peak). Bandwidth alone cannot identify the limiting resource. On a 40-core M4 Max (`422.9 GB/s`), `IQ4_XS`, `Q5_K`, and `NVFP4` GEMV reach only 23–28% of memory bandwidth. *(PR #41 in `v0.4.10` updated `gemv_kq.metal` and `gemv_id_misc.metal` for Flint, leaving `gemv_l4t.metal` `IQ4_XS` untouched.)*
 
+**Read the table above as a single-point measurement, not a format ranking.** Each row is one `32768×4096` `M=1` dispatch on one 40-core M4 Max, captured at `8c17940` **before** PR #47 (`e1c9acc`) revised `gemv_l4t.metal` (`IQ4_XS`) and `gemv_kq.metal` (`Q5_K`, `Q6_K`). Repeating this test on a 10-core M4 at `main` (`18dcadb`) puts every format between `88.6` and `102.9 GB/s` against a `95.6 GB/s` roof, with `IQ4_XS` at `92.7%`, `Q5_K` at `102.3%` and `NVFP4` at `107.6%` (51–92 MB tensors partially hit SLC across the timed iterations): the format ordering inverts and no format is an outlier. The per-format `lunatic-local bench` totals in [the M2 Ultra recipe](../../../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m2-ultra.md) ([#105](https://github.com/lunaroute/lunatic-local/pull/105)) are a different measurement again — they sum a model's tensors per format, so small totals (e.g. `Q8_0` `0.88 GB` at `43.8 GB/s`) are dispatch-overhead bound. Do not choose a GGUF quantization from any of these tables; the bytes dominate, and a like-for-like `A-B-B-A` token-throughput comparison on your own machine is the only useful signal.
+
 ---
 
 ## 2. Kernel Prefill, End-to-End HTTP Speed & `llama.cpp 1.1.1` Baselines
@@ -191,6 +193,7 @@ These are reports from the benchmark campaign, not a retest of every issue on th
    - At `8c17940`, `InklingPrefixCache` in `crates/model/src/inkling_gpu.rs` skips snapshots larger than `PREFIX_CACHE_MAX_BYTES` (1.5 GiB). Full-attention KV grows with prefix length. Check `approx_bytes` at insertion before treating the miss as a defect; snapshot size was not recorded.
 4. **40-core GEMV profiling (`IQ4_XS`, `Q5_K`, `NVFP4`):**
    - Profile occupancy, memory traffic and instruction throughput before choosing a kernel optimization. Different quantization formats need not reach the same effective bandwidth.
+   - The 23–28% figures are single-shape, single-machine and pre-PR #47 (see the note under §1.1); they do not reproduce on a 10-core M4 at `main`. Re-measure before treating any format as a tuning target.
 5. **UX / Build — `lunatic-local info` Silent Fallback & macOS 27.2 CLT Build:**
    - When Metal init fails, `info` silently reports `LIMIT_GIB = 15.43` (`crates/cli/src/budget.rs:32`) instead of surfacing device init failure. On macOS 27.2 paired with Xcode 16.4, the reported build used Rust `1.100.1` and `DEVELOPER_DIR=/Library/Developer/CommandLineTools MACOSX_DEPLOYMENT_TARGET=15.0`.
 6. **Changes after `8c17940`:**
