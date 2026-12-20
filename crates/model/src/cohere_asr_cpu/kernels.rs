@@ -20,6 +20,101 @@ impl SimdPath {
     }
 }
 
+impl SimdPath {
+    pub fn detect_best() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512bw")
+                && std::is_x86_feature_detected!("avx512dq")
+                && std::is_x86_feature_detected!("avx512vl")
+                && std::is_x86_feature_detected!("f16c")
+            {
+                return Self::Avx512;
+            }
+            if std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma")
+                && std::is_x86_feature_detected!("f16c")
+            {
+                return Self::Avx2;
+            }
+        }
+        Self::Scalar
+    }
+
+    pub fn resolve(requested: Option<&str>) -> anyhow::Result<Self> {
+        let Some(requested) = requested else {
+            return Ok(Self::detect_best());
+        };
+        let low = requested.trim().to_ascii_lowercase();
+        if low.is_empty() || low == "auto" {
+            return Ok(Self::detect_best());
+        }
+        let path = match low.as_str() {
+            "scalar" => Self::Scalar,
+            "avx2" => Self::Avx2,
+            "avx512" => Self::Avx512,
+            other => anyhow::bail!(
+                "unknown LUNATIC_ASR_SIMD value '{other}' (expected auto, scalar, avx2, avx512)"
+            ),
+        };
+        #[cfg(target_arch = "x86_64")]
+        {
+            let available = match path {
+                Self::Scalar => true,
+                Self::Avx2 => {
+                    std::is_x86_feature_detected!("avx2")
+                        && std::is_x86_feature_detected!("fma")
+                        && std::is_x86_feature_detected!("f16c")
+                }
+                Self::Avx512 => {
+                    std::is_x86_feature_detected!("avx512f")
+                        && std::is_x86_feature_detected!("avx512bw")
+                        && std::is_x86_feature_detected!("avx512dq")
+                        && std::is_x86_feature_detected!("avx512vl")
+                        && std::is_x86_feature_detected!("f16c")
+                }
+            };
+            anyhow::ensure!(
+                available,
+                "LUNATIC_ASR_SIMD={} requested but this CPU lacks the required SIMD features",
+                path.as_str()
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            anyhow::ensure!(
+                path == Self::Scalar,
+                "LUNATIC_ASR_SIMD={} requested but only scalar is available on {}",
+                path.as_str(),
+                std::env::consts::ARCH
+            );
+        }
+        Ok(path)
+    }
+}
+
+pub(crate) fn resolve_threads(requested: Option<&str>) -> anyhow::Result<usize> {
+    let default_threads = || {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1)
+    };
+    let Some(requested) = requested else {
+        return Ok(default_threads());
+    };
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Ok(default_threads());
+    }
+    let n: usize = trimmed
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid LUNATIC_ASR_THREADS value '{requested}'"))?;
+    anyhow::ensure!(n > 0, "LUNATIC_ASR_THREADS must be >= 1");
+    Ok(n)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PackedMat {
     pub codes: Vec<u8>,
@@ -362,6 +457,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolve_simd_and_threads_parse() {
+        assert_eq!(SimdPath::resolve(Some("scalar")).unwrap(), SimdPath::Scalar);
+        assert!(SimdPath::resolve(Some("bogus")).is_err());
+        assert_eq!(SimdPath::resolve(None).unwrap(), SimdPath::detect_best());
+        assert!(resolve_threads(Some("0")).is_err());
+        assert_eq!(resolve_threads(Some("3")).unwrap(), 3);
+        assert!(resolve_threads(None).unwrap() >= 1);
     }
 
     #[test]
