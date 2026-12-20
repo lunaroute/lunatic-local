@@ -88,7 +88,7 @@ pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path
     let fp16_kv = glimmer_kv_gib(ctx as u32, 1) / f64::from(tp.min(2));
     let force_f16 = flag("LUNATIC_GLIMMER_KV_F16");
     let q8 = match backend {
-        BackendKind::Metal => force_q8,
+        BackendKind::Metal | BackendKind::Cpu => force_q8,
         BackendKind::Vulkan => !force_f16,
         BackendKind::Cuda => {
             let roomy = primary.first().is_some_and(|gpu| gpu.vram_total_gib >= 40.0)

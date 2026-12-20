@@ -34,7 +34,7 @@ fn usage() -> ! {
   lunatic-local probe [--ctx N] [--slots N] [--type llm|asr] [--all] [--json]
   lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
-  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
+  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
   lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
@@ -142,12 +142,17 @@ fn main() -> Result<()> {
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
             if model.is_dir() {
-                #[cfg(feature = "cuda")]
-                if cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
-                    let cfg = cuda::nemochonk_config::NemoChonkConfig::from_dir(model)?;
+                if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
+                    let cfg = model::nemochonk_config::NemoChonkConfig::from_dir(model)?;
                     let ctx = flag("--ctx", 131_072) as usize;
                     let slots = flag("--slots", 1) as usize;
+                    anyhow::ensure!(
+                        slots == 1,
+                        "native NemoChonk supports only 1 slot (got --slots {slots})"
+                    );
+                    let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(512);
                     let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
+                    #[cfg(feature = "cuda")]
                     if let Ok(dev) = cuda::runtime::Device::get(0) {
                         if let Ok(total) = dev.total_mem() {
                             let gib = total as f64 / (1u64 << 30) as f64;
@@ -156,36 +161,59 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    // Weights footprint after BF16/qscale -> 1x32 MXFP8 conversion (~51.93 GiB on 95B w/ MTP)
-                    let st = cuda::safetensors::Safetensors::open_dir(model)?;
-                    let _ = st;
-                    let mxfp8_b = |elems: usize| elems + elems / 32;
-                    let weights_bytes: usize = {
-                        let emb = cfg.vocab_size * cfg.dim * 2 + mxfp8_b(cfg.vocab_size * cfg.dim); // BF16 embed + MXFP8 output
-                        let moe_blocks = cfg.blocks.iter().filter(|b| b.ffn == cuda::nemochonk_config::NemoFfnKind::LatentMoE).count()
+                    #[cfg(all(target_os = "macos", feature = "vulkan"))]
+                    if let Ok(gpu) = vk::Gpu::new() {
+                        let gib = gpu.device_local_heap_bytes() as f64 / (1u64 << 30) as f64;
+                        if gib > 1.0 {
+                            heap_gib = gib;
+                        }
+                    }
+                    let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
+                    let bf16 = args.iter().any(|a| a == "--bf16");
+                    #[cfg(all(target_os = "macos", feature = "vulkan"))]
+                    let (weights_bytes, kv_bytes, state_bytes, fixed_bytes) = {
+                        let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
+                        opts.fp8_weights = !bf16;
+                        opts.kv_fp8 = !kv_bf16;
+                        let est = model::nemochonk::estimate_metal_budget_bytes(&cfg, ctx, chunk, opts)?;
+                        (est.weights as usize, est.kv as usize, est.state as usize, est.fixed as usize)
+                    };
+                    #[cfg(not(all(target_os = "macos", feature = "vulkan")))]
+                    let (weights_bytes, kv_bytes, state_bytes, fixed_bytes) = {
+                        let mxfp8_b = |elems: usize| elems + elems / 32;
+                        let lin_b = |elems: usize| if bf16 { elems * 2 } else { mxfp8_b(elems) };
+                        let emb = cfg.vocab_size * cfg.dim * 2 + lin_b(cfg.vocab_size * cfg.dim);
+                        let moe_blocks = cfg.blocks.iter().filter(|b| b.ffn == model::nemochonk_config::NemoFfnKind::LatentMoE).count()
                             + usize::from(cfg.mtp_n_layers > 0 && cfg.mtp_is_moe);
+                        let dense_blocks = cfg.blocks.iter().filter(|b| b.ffn == model::nemochonk_config::NemoFfnKind::Dense).count();
                         let moe_per = cfg.moe_num_experts
                             * (cfg.moe_expert_hidden_dim * (cfg.moe_latent_dim / 2 + cfg.moe_latent_dim / 32)
                                 + cfg.moe_latent_dim * (cfg.moe_expert_hidden_dim / 2 + cfg.moe_expert_hidden_dim / 32))
                             + (cfg.moe_num_experts + cfg.moe_latent_dim) * cfg.dim * 2
-                            + mxfp8_b(cfg.moe_latent_dim * cfg.dim)
-                            + 2 * mxfp8_b(cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts * cfg.dim);
-                        let gdp_per = mxfp8_b((cfg.gdp_conv_dim() + cfg.gdp_o_dim() + cfg.gdp_v_heads * 4) * cfg.dim)
-                            + mxfp8_b(cfg.dim * cfg.gdp_o_dim());
-                        let dsa_per = mxfp8_b(((cfg.n_heads + 2) * cfg.head_dim + cfg.n_heads * cfg.head_dim
+                            + lin_b(cfg.moe_latent_dim * cfg.dim)
+                            + 2 * lin_b(cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts * cfg.dim);
+                        let dense_per = 2 * lin_b(cfg.hidden_dim * cfg.dim);
+                        let gdp_per = lin_b((cfg.gdp_conv_dim() + cfg.gdp_o_dim() + cfg.gdp_v_heads * (1 + cfg.gdp_num_householder)) * cfg.dim)
+                            + lin_b(cfg.dim * cfg.gdp_o_dim());
+                        let dsa_per = lin_b(((cfg.n_heads + 2 * cfg.n_kv_heads) * cfg.head_dim + cfg.n_heads * cfg.head_dim
                             + cfg.dsa_n_heads * cfg.dsa_head_dim)
                             * cfg.dim)
                             + (cfg.dsa_head_dim + cfg.dsa_n_heads) * cfg.dim * 2;
-                        emb + moe_blocks * moe_per + cfg.num_gdp_blocks() * gdp_per + (cfg.num_dsa_blocks() + cfg.mtp_n_layers) * dsa_per
+                        let mtp_fuse = if cfg.mtp_n_layers > 0 { lin_b(cfg.dim * cfg.dim * 2) } else { 0 };
+                        let wb = emb + moe_blocks * moe_per + dense_blocks * dense_per
+                            + cfg.num_gdp_blocks() * gdp_per + (cfg.num_dsa_blocks() + cfg.mtp_n_layers) * dsa_per + mtp_fuse;
+                        let trunk_fp8 = cfg.dsa_fp8_kv_cache && !kv_bf16;
+                        let t_kv_row = if trunk_fp8 { 2 * cfg.head_dim + 16 } else { 2 * cfg.head_dim * 2 };
+                        let m_kv_row = if cfg.mtp_fp8_kv_cache && !kv_bf16 { 2 * cfg.head_dim + 16 } else { 2 * cfg.head_dim * 2 };
+                        let idx_row = cfg.dsa_head_dim + 4;
+                        let kb = ctx * slots * (cfg.num_dsa_blocks() * (t_kv_row + idx_row)
+                            + cfg.mtp_n_layers * (m_kv_row + idx_row));
+                        let sb = slots * cfg.num_gdp_blocks()
+                            * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
+                                + cfg.gdp_conv_dim() * (cfg.gdp_conv_kernel - 1) * 2);
+                        let fb = (640usize << 20) + 16 * sb + 128 * ctx * 2;
+                        (wb, kb, sb, fb)
                     };
-                    let kv_bytes = ctx * slots * (cfg.num_dsa_blocks() * (528 + 132)
-                        + cfg.mtp_n_layers * ((if cfg.mtp_fp8_kv_cache { 528 } else { 2 * cfg.head_dim * 2 }) + 132));
-                    let state_bytes = slots * cfg.num_gdp_blocks()
-                        * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
-                            + cfg.gdp_conv_dim() * 3 * 2);
-                    let ring_bytes = 16 * state_bytes;
-                    let score_strip_bytes = 128 * ctx * 2;
-                    let fixed_bytes = (640usize << 20) + ring_bytes + score_strip_bytes;
                     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
                     let total_gib = gib(weights_bytes + kv_bytes + state_bytes + fixed_bytes);
                     println!(
@@ -383,14 +411,14 @@ fn main() -> Result<()> {
                 .with_context(|| format!("invalid --host IP address '{host_str}'"))?;
             let port = flag("--port", 8080);
             let bind_addr = std::net::SocketAddr::new(host_ip, port as u16);
-            #[cfg(any(feature = "cuda", feature = "vulkan"))]
+            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {
                 let quant_opt = flag_str("--quant");
                 if let Some(info) = lunatic_asr::inspect_model(model_path)? {
-                    let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
+                    let device = flag_str("--device");
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
-                    let engine = lunatic_asr::AsrEngine::load(model_path, quant_opt.as_deref(), device)?;
+                    let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     return lunatic_local::asr_http::serve_asr_http(bind_addr, info.name, engine, mode, max_tokens);
                 }
             }
@@ -455,7 +483,7 @@ fn main() -> Result<()> {
             );
             tokio_main(bind_addr, default_effort, engine)?;
         }
-        #[cfg(any(feature = "cuda", feature = "vulkan"))]
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
         Some("transcribe") => {
             use lunatic_local::asr_http::run_stdin_jsonl;
             let model_dir = Path::new(positional.get(1).context("model directory required")?);
@@ -464,8 +492,8 @@ fn main() -> Result<()> {
             let task = lunatic_asr::Task::from_str(&flag_str("--task").unwrap_or_else(|| "transcribe".into()))?;
             let quant_opt = flag_str("--quant");
             let max_tokens = flag("--max-tokens", 448) as usize;
-            let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
-            let mut engine = lunatic_asr::AsrEngine::load(model_dir, quant_opt.as_deref(), device)?;
+            let device = flag_str("--device");
+            let mut engine = lunatic_local::asr::load_engine(model_dir, quant_opt.as_deref(), device.as_deref())?;
             if args.iter().any(|a| a == "--stdin-jsonl") {
                 run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
             } else {

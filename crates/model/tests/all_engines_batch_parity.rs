@@ -895,6 +895,22 @@ fn inkling_eval_logits_batch_swa_wrap_prefix_cache_and_chat_interleave() -> Resu
     assert!(eng.eval_logits_batch(&gpu, &g, &prefix, &[&[]]).is_err());
     assert!(eng.eval_logits_batch(&gpu, &g, &vec![1u32; 252], &[&[2, 3, 4, 5, 6]]).is_err());
 
+    // Issue #120: oversize prompts must return an error before prefill/snapshot touches KV past ctx.
+    let too_long = vec![5u32; 257];
+    let mut emitted = 0usize;
+    let err = eng
+        .generate_stream(&gpu, &g, &too_long, 4, None, &mut |_| {
+            emitted += 1;
+            true
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds ctx"), "{err:#}");
+    assert_eq!(emitted, 0);
+    let seg = [model::vision::InputSegment::Text(&too_long)];
+    assert!(eng.eval_logits_mm(&gpu, &seg).is_err());
+    assert!(eng.generate_stream_mm(&gpu, &g, &seg, 4, None, &mut |_| true).is_err());
+    assert!(eng.prefill(&gpu, &too_long, 0, true).is_err());
+
     // Post-batch sequential eval_logits reusing primed prefix + chat generate_stream interleave!
     let mut full0 = prefix.clone();
     full0.extend_from_slice(&s0);

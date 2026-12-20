@@ -1,4 +1,5 @@
-//! Zero-copy mmap safetensors reader for HuggingFace checkpoints (`CohereAsrV2`, etc.).
+//! Strict bounds-checked zero-copy mmap safetensors reader & test writer for
+//! HuggingFace and Mistral consolidated checkpoints (`CohereAsrV2`, `NemoChonk`, etc.).
 
 use anyhow::{bail, Context, Result};
 use half::{bf16, f16};
@@ -10,39 +11,49 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dtype {
     Bf16,
-    F16,
     F32,
-    I64,
+    F8E4M3,
     U8,
     I8,
+    F8E5M2,
+    F8E8M0,
+    F16,
+    I16,
+    U16,
     I32,
     U32,
+    I64,
+    U64,
+    F64,
     Bool,
 }
 
+const DTYPES: [(Dtype, &str, usize); 16] = [
+    (Dtype::Bf16, "BF16", 16),
+    (Dtype::F32, "F32", 32),
+    (Dtype::F8E4M3, "F8_E4M3", 8),
+    (Dtype::U8, "U8", 8),
+    (Dtype::I8, "I8", 8),
+    (Dtype::F8E5M2, "F8_E5M2", 8),
+    (Dtype::F8E8M0, "F8_E8M0", 8),
+    (Dtype::F16, "F16", 16),
+    (Dtype::I16, "I16", 16),
+    (Dtype::U16, "U16", 16),
+    (Dtype::I32, "I32", 32),
+    (Dtype::U32, "U32", 32),
+    (Dtype::I64, "I64", 64),
+    (Dtype::U64, "U64", 64),
+    (Dtype::F64, "F64", 64),
+    (Dtype::Bool, "BOOL", 8),
+];
+
 impl Dtype {
     pub fn from_header(s: &str) -> Option<Self> {
-        match s {
-            "BF16" => Some(Self::Bf16),
-            "F16" => Some(Self::F16),
-            "F32" => Some(Self::F32),
-            "I64" => Some(Self::I64),
-            "U8" => Some(Self::U8),
-            "I8" => Some(Self::I8),
-            "I32" => Some(Self::I32),
-            "U32" => Some(Self::U32),
-            "BOOL" => Some(Self::Bool),
-            _ => None,
-        }
+        DTYPES.iter().find(|(_, n, _)| *n == s).map(|(d, _, _)| *d)
     }
 
     pub fn size_bytes(self) -> usize {
-        match self {
-            Self::Bf16 | Self::F16 => 2,
-            Self::F32 | Self::I32 | Self::U32 => 4,
-            Self::I64 => 8,
-            Self::U8 | Self::I8 | Self::Bool => 1,
-        }
+        DTYPES.iter().find(|(d, _, _)| *d == self).map(|(_, _, b)| *b / 8).unwrap_or(0)
     }
 }
 
@@ -56,19 +67,31 @@ pub struct TensorView {
 }
 
 pub struct Safetensors {
+    paths: Vec<PathBuf>,
     maps: Vec<Mmap>,
     pub(crate) source_stamp: Option<Vec<u8>>,
     index: HashMap<String, TensorView>,
 }
 
 impl Safetensors {
+    /// Open a model directory: resolves `model.safetensors.index.json` /
+    /// `consolidated.safetensors.index.json` if present, else single-file
+    /// `{model,consolidated}[-00001-of-00001].safetensors`.
     pub fn open_dir(dir: &Path) -> Result<Self> {
-        let idx_path = dir.join("model.safetensors.index.json");
-        let files: Vec<PathBuf> = if idx_path.is_file() {
+        let model_idx = dir.join("model.safetensors.index.json");
+        let cons_idx = dir.join("consolidated.safetensors.index.json");
+        let idx_path = if model_idx.is_file() {
+            Some(model_idx)
+        } else if cons_idx.is_file() {
+            Some(cons_idx)
+        } else {
+            None
+        };
+        let files: Vec<PathBuf> = if let Some(idx_path) = idx_path {
             let txt = std::fs::read_to_string(&idx_path)
                 .with_context(|| format!("read {}", idx_path.display()))?;
             let root: serde_json::Value =
-                serde_json::from_str(&txt).context("parse model.safetensors.index.json")?;
+                serde_json::from_str(&txt).context("parse safetensors index.json")?;
             let wmap = root
                 .get("weight_map")
                 .and_then(|v| v.as_object())
@@ -81,14 +104,22 @@ impl Safetensors {
                 bail!("empty weight_map in {}", idx_path.display());
             }
             uniq.into_iter().map(|f| dir.join(f)).collect()
-        } else if dir.join("model.safetensors").is_file() {
-            vec![dir.join("model.safetensors")]
         } else if dir.join("model-00001-of-00001.safetensors").is_file() {
             vec![dir.join("model-00001-of-00001.safetensors")]
+        } else if dir.join("model.safetensors").is_file() {
+            vec![dir.join("model.safetensors")]
+        } else if dir.join("consolidated-00001-of-00001.safetensors").is_file() {
+            vec![dir.join("consolidated-00001-of-00001.safetensors")]
+        } else if dir.join("consolidated.safetensors").is_file() {
+            vec![dir.join("consolidated.safetensors")]
         } else {
-            bail!("no model*.safetensors found in {}", dir.display());
+            bail!("no {{model,consolidated}}*.safetensors found in {}", dir.display());
         };
         Self::open_files(&files)
+    }
+
+    pub fn open_file(path: &Path) -> Result<Self> {
+        Self::open_files(&[path.to_path_buf()])
     }
 
     pub fn open_files(files: &[PathBuf]) -> Result<Self> {
@@ -105,73 +136,137 @@ impl Safetensors {
             let mmap = unsafe { Mmap::map(&f) }
                 .with_context(|| format!("mmap {}", path.display()))?;
             if mmap.len() < 8 {
-                bail!("truncated safetensors header in {}", path.display());
+                bail!("{}: truncated safetensors (< 8 bytes)", path.display());
             }
-            let hlen = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
+            let hdr_len_u64 = u64::from_le_bytes(mmap[0..8].try_into().unwrap());
+            let hdr_len = usize::try_from(hdr_len_u64).context("header length overflow")?;
             let data_off = 8usize
-                .checked_add(hlen)
+                .checked_add(hdr_len)
                 .filter(|&e| e <= mmap.len())
-                .with_context(|| format!("invalid header length in {}", path.display()))?;
-            let hdr: serde_json::Value = serde_json::from_slice(&mmap[8..data_off])
-                .with_context(|| format!("parse header JSON in {}", path.display()))?;
-            let obj = hdr.as_object().context("safetensors header is not an object")?;
-            for (name, val) in obj {
+                .with_context(|| {
+                    format!(
+                        "{}: header length {hdr_len} exceeds file size {}",
+                        path.display(),
+                        mmap.len()
+                    )
+                })?;
+            let hdr: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&mmap[8..data_off])
+                    .with_context(|| format!("{}: invalid JSON header", path.display()))?;
+            for (name, val) in hdr {
                 if name == "__metadata__" {
                     continue;
                 }
-                let dtype_s = val
+                let obj = val
+                    .as_object()
+                    .with_context(|| format!("{name}: entry not object"))?;
+                let dtype_s = obj
                     .get("dtype")
                     .and_then(|v| v.as_str())
-                    .with_context(|| format!("missing dtype for {name}"))?;
-                let Some(dtype) = Dtype::from_header(dtype_s) else {
-                    continue;
-                };
-                let shape: Vec<usize> = val
+                    .with_context(|| format!("{name}: missing dtype"))?;
+                let dtype = Dtype::from_header(dtype_s)
+                    .with_context(|| format!("{name}: unsupported dtype {dtype_s}"))?;
+                let shape_arr = obj
                     .get("shape")
                     .and_then(|v| v.as_array())
-                    .with_context(|| format!("missing shape for {name}"))?
-                    .iter()
-                    .map(|d| d.as_u64().map(|x| x as usize).context("bad shape dim"))
-                    .collect::<Result<_>>()?;
-                let offs = val
+                    .with_context(|| format!("{name}: missing shape"))?;
+                let mut shape = Vec::with_capacity(shape_arr.len());
+                let mut elems = 1usize;
+                for dim in shape_arr {
+                    let d = dim
+                        .as_u64()
+                        .with_context(|| format!("{name}: invalid dim"))? as usize;
+                    elems = elems
+                        .checked_mul(d)
+                        .with_context(|| format!("{name}: shape product overflow"))?;
+                    shape.push(d);
+                }
+                let want_bytes = elems
+                    .checked_mul(dtype.size_bytes())
+                    .with_context(|| format!("{name}: byte size overflow"))?;
+                let offs = obj
                     .get("data_offsets")
                     .and_then(|v| v.as_array())
                     .filter(|a| a.len() == 2)
-                    .with_context(|| format!("missing data_offsets for {name}"))?;
-                let rel_start = offs[0].as_u64().context("bad start offset")? as usize;
-                let rel_end = offs[1].as_u64().context("bad end offset")? as usize;
-                let start = data_off.checked_add(rel_start).context("offset overflow")?;
-                let end = data_off.checked_add(rel_end).context("offset overflow")?;
-                if start > end || end > mmap.len() {
-                    bail!("out-of-bounds tensor {name} in {}", path.display());
+                    .with_context(|| format!("{name}: invalid data_offsets"))?;
+                let rel_start = offs[0]
+                    .as_u64()
+                    .with_context(|| format!("{name}: bad start"))? as usize;
+                let rel_end = offs[1]
+                    .as_u64()
+                    .with_context(|| format!("{name}: bad end"))? as usize;
+                if rel_end < rel_start || rel_end - rel_start != want_bytes {
+                    bail!("{name}: data_offsets [{rel_start}, {rel_end}) != expected {want_bytes} bytes");
                 }
-                let expected = shape.iter().try_fold(dtype.size_bytes(), |acc, &d| acc.checked_mul(d))
-                    .context("shape overflow")?;
-                if end - start != expected {
-                    bail!("size mismatch for {name}: file has {}, shape needs {expected}", end - start);
+                let start = data_off
+                    .checked_add(rel_start)
+                    .with_context(|| format!("{name}: offset overflow"))?;
+                let end = data_off
+                    .checked_add(rel_end)
+                    .filter(|&e| e <= mmap.len())
+                    .with_context(|| format!("{name}: data_offsets exceed file EOF ({})", mmap.len()))?;
+                if index
+                    .insert(name.clone(), TensorView { file: fi, dtype, shape, start, end })
+                    .is_some()
+                {
+                    bail!("duplicate tensor {name} across safetensors shards");
                 }
-                index.insert(name.clone(), TensorView { file: fi, dtype, shape, start, end });
             }
             maps.push(mmap);
         }
         Ok(Self {
+            paths: files.to_vec(),
             maps,
-            index,
             source_stamp,
+            index,
         })
+    }
+
+    /// Returns `(shard_path, file_byte_offset, byte_len)` for a tensor so callers can advise
+    /// OS page-cache prefetch (`POSIX_FADV_WILLNEED`) strictly on the tensor's own file range.
+    pub fn tensor_file_range(&self, name: &str) -> Option<(PathBuf, u64, u64)> {
+        let e = self.index.get(name)?;
+        Some((self.paths[e.file].clone(), e.start as u64, (e.end - e.start) as u64))
     }
 
     pub fn view(&self, name: &str) -> Result<&TensorView> {
         self.index.get(name).with_context(|| format!("missing tensor {name}"))
     }
 
+    pub fn info(&self, name: &str) -> Option<&TensorView> {
+        self.index.get(name)
+    }
+
     pub fn contains(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    pub fn has(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }
 
     pub fn raw(&self, name: &str) -> Result<(&TensorView, &[u8])> {
         let v = self.view(name)?;
         Ok((v, &self.maps[v.file][v.start..v.end]))
+    }
+
+    pub fn get(&self, name: &str, want_dtype: Dtype, want_shape: &[usize]) -> Result<&[u8]> {
+        let e = self.index.get(name).with_context(|| format!("missing tensor {name}"))?;
+        if e.dtype != want_dtype {
+            bail!("tensor {name}: expected dtype {want_dtype:?}, got {:?}", e.dtype);
+        }
+        if e.shape != want_shape {
+            bail!("tensor {name}: expected shape {want_shape:?}, got {:?}", e.shape);
+        }
+        Ok(&self.maps[e.file][e.start..e.end])
+    }
+
+    pub fn get_any_dtype(&self, name: &str, want_shape: &[usize]) -> Result<(Dtype, &[u8])> {
+        let e = self.index.get(name).with_context(|| format!("missing tensor {name}"))?;
+        if e.shape != want_shape {
+            bail!("tensor {name}: expected shape {want_shape:?}, got {:?}", e.shape);
+        }
+        Ok((e.dtype, &self.maps[e.file][e.start..e.end]))
     }
 
     /// Borrow native, aligned F32 weights directly from the mapping. Unaligned
@@ -252,4 +347,28 @@ impl Safetensors {
         }
         Ok(out)
     }
+}
+
+/// Write `(name, dtype_str, shape, bytes)` tensors to a safetensors file (for synthetic tests).
+pub fn write_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]) -> Result<()> {
+    let mut header = serde_json::Map::new();
+    let mut off = 0usize;
+    for (name, dtype, shape, bytes) in tensors {
+        header.insert(
+            (*name).to_string(),
+            serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [off, off + bytes.len()] }),
+        );
+        off += bytes.len();
+    }
+    let mut h = serde_json::Value::Object(header).to_string().into_bytes();
+    while !h.len().is_multiple_of(8) {
+        h.push(b' ');
+    }
+    let mut out = Vec::with_capacity(8 + h.len() + off);
+    out.extend_from_slice(&(h.len() as u64).to_le_bytes());
+    out.extend_from_slice(&h);
+    for (_, _, _, bytes) in tensors {
+        out.extend_from_slice(bytes);
+    }
+    std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
 }

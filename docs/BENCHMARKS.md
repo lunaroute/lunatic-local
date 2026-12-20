@@ -118,6 +118,27 @@ Additional M4 Max feature measurements on official `INT4-Q4_K`:
   - *Cold document prefix* (one-time ~1,500-token prefill included): `Q = 8` yes/no questions dropped from `11,508.7 ms` to `9,230.1 ms` (**1.25x**, max prob delta `1e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `13,571.4 ms` to `10,726.1 ms` (**1.27x**, max delta `1.07e-4`, `0.0` reverse-order delta).
   - *Warm cached prefix* (isolating batched question suffix scoring): `Q = 8` dropped from `1,921.5 ms` to `1,381.2 ms` (**1.39x**, max delta `2e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `3,815.3 ms` to `2,745.7 ms` (**1.39x**, max delta `3.5e-5`, `0.0` reverse-order delta).
 
+### NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) on Apple Silicon
+
+Native Metal 4 / Metal 3 backend reading Mistral's 7 consolidated safetensors files directly (no conversion step), using MXFP4 routed experts, MXFP8 dense projections, `fp8_ds_mla` sparse KV cache, built-in depth-3 MTP speculative decoding, strip-mined prefill (`chunk=512`), and Metal 4 `RecordedCmd` replay. Requires **`>= 96 GiB`** unified memory. See the [Apple Silicon recipe](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-apple-silicon.md) for build and serving instructions.
+
+Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)**, `--chunk 512`, `recorded=true`, `kv=fp8_ds_mla`, `w=mxfp4+mxfp8`:
+
+| Benchmark | Result | Notes |
+|---|---:|---|
+| Model load | **19.60–25.29 s** | `36.08 s` on cold 64K NIAH; `weights=51.93 GiB`, `total_alloc=52.89 GiB` @ 32K ctx / `53.51 GiB` @ 128K ctx (`info`: `53.52 GiB`) |
+| `pp512` prefill | **701.9 tok/s** | median of 3 (`729.33 / 730.62 / 729.48 ms`), 3.45× vs `chunk=128` baseline (`203.4 tok/s`) |
+| `pp2048` prefill | **597.9 tok/s** | median of 3 (`3,425.35 / 3,426.32 / 3,425.42 ms`) |
+| `pp4096` prefill | **535.7 tok/s** | median of 3 (`7,578.52 / 7,646.16 / 7,958.87 ms`, peak `540.5 tok/s`) |
+| `tg256` adaptive MTP | **39.9 tok/s** | median of 3 (`39.9 / 39.9 / 40.2`), `1.74 tok/verify` (`108/197`, `146` rounds), `draft=4.99 ms/rnd`, `verify=38.72 ms/rnd` (+10.2% vs plain) |
+| `tg256` plain `M=1` | **36.2 tok/s** | 100% token-exact 256-token SHA-256 parity (`a10b7f683ca09f96...`) across `recorded`, `plain M=1`, `NO_RECORD=1`, `MPP=0`, and `MPP=1` |
+| Agentic warm TTFT (4K → 64K) | **204.3–217.5 ms** | `99.7–100.0%` prefix-cache hit (`38.1×` @ 4K, `165.3×` @ 16K, `342.1×` @ 32K, `753.3×` @ 64K; cold `402.8 tok/s` / `162.6 s` @ 64K) |
+| NIAH `32,768` / `65,536` tokens | **exact pass** | `"73918426"` recalled verbatim (`71.0 s` TTFT @ 32K, `141.3 s` TTFT @ 64K, `--ctx 131072`) |
+
+Hardware note: Metal 4 MPP paths in `OP 10`/`OP 12` follow the `SUB_M=16, SUB_N=16` and `(N, M)` coordinate conventions for Apple10 (M5 NAX), but M5 hardware has not been benchmarked here.
+
+Configuration notes: the Metal loader validates the checkpoint profile before allocating (`head_dim == 256` when FP8 DSA KV cache is enabled, one MoE MTP layer, FP8 indexer and latent RMSNorm enabled) and honors `moe.shortcut_moe_pos1` and `dsa.fp8_kv_cache` when disabled. `--slots` must be `1` for NemoChonk; `info` honors `--chunk` and reports the full workspace budget (`53.52 GiB` at `--ctx 131072 --chunk 512`, matching the measured `53.51 GiB` runtime allocation).
+
 #### Measure single-stream Glimmer on M5 Max
 
 Use the same target and assistant for all trials. Run on an idle, plugged-in Mac with no other model servers. The script starts and stops each loopback server, warms it up, then measures **prose and counting separately**. It compares plain greedy, adaptive DFlash-2, and an experimental configuration with both matrix acceleration and timed drafting. Pass `--baseline /path/to/v0.5.10/lunatic-local` to use an older binary for the plain run.
@@ -212,18 +233,30 @@ Measured on both `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
-Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `550 W` Vast.ai power cap [stock `575 W`], driver `595.112.07`, `CUDA 13.1`, contract destroyed after artifact retrieval) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). Full tables, A/Bs and saved artifacts in [`docs/superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md`](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md), [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json), and [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md).
+Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).
 
-| Workload / Metric (`RTX 5090`, `550 W`, `NVFP4` + `DFlash-2`) | `lunatic-local` CUDA | Notes |
+| Workload / Metric (`RTX 5090`, `600 W`, default 16-node tree) | `lunatic-local` CUDA | Notes |
 |---|---:|---|
-| **`compare_glimmer.py` — `code` (`512` tok, 5-trial median)** | **`498.5 tok/s`** (`1.027 s`, best **`523`**) | Tree-verified DFlash-2; `24/24` identical greedy replies vs `--no-draft` |
-| **`compare_glimmer.py` — `prose` (`512` tok, 5-trial median)** | **`259.8 tok/s`** (`1.971 s`, best **`265`**) | `+33%` vs linear verification |
-| **`compare_glimmer.py` — `copy` (`512` tok, 5-trial median)** | **`726.2 tok/s`** (`0.705 s`, best **`820`**) | Suffix `BurstEdit` + DFlash-2 |
-| **Standard LRU decode (`perf_glimmer`, DFlash-2 tree)** | **`435.3 tok/s`** `n=256` (`6.07 tok/rnd`) · **`521.7 tok/s`** `n=512` (`7.41 tok/rnd`) · plain `M=1` **`85.1 tok/s`** | Tree verification on FP16 KV; `LUNATIC_GLIMMER_TREE=0` linear `382 tok/s` |
-| **RAW `perf_glimmer` prefill (`ctx 135168`, `chunk 4096`)** | **`10,703`** (`512`) · **`12,760`** (`2K`) · **`12,035`** (`8K`) · **`10,288`** (`32K`) · **`6,616 tok/s`** (`128K`, `19.8 s`) | auto FP16 Global KV (`+98%` `128K` vs `Q8`) |
-| **Cold HTTP TTFT & Decode (`serve --ctx 131072`, `max_tokens 128`)** | **`83.9 ms`** `512` · **`196.1 ms`** `2K` · **`694.8 ms`** `8K` · **`3,058 ms`** `32K` (`10,225 tok/s`) · **`18.48 s`** `128K` (`6,751 tok/s`) | `307–404 tok/s` decode |
-| **Warm `32K` Multi-Turn Prefix-Cache (`31,283` cached)** | **`42.5 ms` TTFT** · **`459.6 tok/s` decode** | 4 SWA `PrefixSlot`s |
-| **Full `1M` (`1,048,576`) Active Context** | **`27.94 GiB` VRAM** (auto `Q8_0` Global KV) · `512K` FP16 **`27.54 GiB`** | Fits 32 GB RTX 5090 |
+| **`compare_glimmer.py` — `code` (`512` tok, 5-trial median)** | **`498.8 tok/s`** (`1.027 s`, best **`523`**) | `24/24` short quality replies matched plain greedy, not a guarantee on longer tasks |
+| **`compare_glimmer.py` — `prose` (`512` tok, 5-trial median)** | **`259.7 tok/s`** (`1.971 s`, best **`265`**) | `+32%` vs linear verification |
+| **`compare_glimmer.py` — `copy` (`512` tok, 5-trial median)** | **`726.6 tok/s`** (`0.705 s`, best **`840`**) | Suffix `BurstEdit` + DFlash-2 |
+| **Standard LRU decode (`perf_glimmer`, DFlash-2 tree)** | **`435.3 tok/s`** `n=256` (`6.07 tok/rnd`) · **`521.7 tok/s`** `n=512` (`7.41 tok/rnd`) | Tree verification on FP16 KV; `LUNATIC_GLIMMER_TREE=0` linear `382 tok/s` |
+| **RAW `perf_glimmer` prefill (`ctx 135168`, `chunk 4096`)** | **`11,091`** (`512`) · **`13,152`** (`2K`) · **`12,542`** (`8K`) · **`10,643`** (`32K`) · **`6,739 tok/s`** (`128K`, `19.45 s`) | FP16 Global KV; plain `M=1` decode `86.43` at `512` → `66.73 tok/s` at `128K` |
+| **Cold HTTP TTFT & Decode (`serve --ctx 131072`, `max_tokens 128`)** | **`80.4 ms`** `512` · **`193.0 ms`** `2K` · **`678.3 ms`** `8K` · **`2,988 ms`** `32K` (`10,465 tok/s`) · **`18.23 s`** `128K` (`6,842 tok/s`) | `287–347 tok/s` decode |
+| **Warm `32K` Multi-Turn Prefix-Cache (`31,283` cached)** | **`41.4 ms` TTFT** · **`480 tok/s` decode** | 4 SWA `PrefixSlot`s |
+| **Full `1M` (`1,048,576`) Active Context** | **`27.94 GiB` VRAM** (auto `Q8_0` Global KV) · `512K` FP16 **`27.54 GiB`** | Capacity check on the earlier 550 W card; Q8 disables tree verification |
+
+### RTX 5090: separate 32-node experiment
+
+The [research patch](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md#5-32-node-experiment) is not enabled in normal builds. Direct decode is the median of three fresh processes generating 512 tokens on the LRU prompt. HTTP is the median of five requests per task, including prompt processing. [Trial data](../recipes/muse-glimmer-1.5/rtx5090-tree32/results.json) · [Method and checks](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md#7-32-node-experiment).
+
+| Mode (draft predictor scale) | LRU decode (tok/s) | HTTP code / prose / copy (tok/s) | HTTP matches vs plain |
+|---|---:|---:|---:|
+| Fast (1.00) | 701.17 | 624.4 / 299.4 / 912.2 | 0/15 |
+| Fast (1.02, tuned on LRU) | **713.43** | 614.5 / 296.6 / 912.9 | 0/15 |
+| Ordered (1.00) | **582.64** | 598.1 / 284.3 / 754.2 | 15/15 |
+
+Only ordered mode reproduced the tested plain answers. The **762.32 tok/s** run generated 1,024 tokens; the 750 tok/s goal at 512 was not met.
 
 ---
 

@@ -25,7 +25,12 @@ fn full_body(b: Bytes) -> Body {
 }
 
 fn full_json(v: Value) -> Response<Body> {
+    json_resp(v, StatusCode::OK)
+}
+
+fn json_resp(v: Value, status: StatusCode) -> Response<Body> {
     Response::builder()
+        .status(status)
         .header("content-type", "application/json")
         .body(full_body(Bytes::from(v.to_string())))
         .unwrap()
@@ -175,6 +180,9 @@ struct SrvCtx {
     default_effort: Option<String>,
     queue: Mutex<VecDeque<QueuedGenReq>>,
     worker_active: AtomicBool,
+    /// Set if the generation worker unwinds. The engine mutex is poisoned by then and
+    /// the server can never recover without a restart, so `/health` must report failure.
+    worker_panicked: AtomicBool,
     /// When this server started serving (unix ms), reported by `/health`.
     started_ms: u128,
 }
@@ -208,10 +216,18 @@ impl SrvCtx {
             default_effort,
             queue: Mutex::new(VecDeque::new()),
             worker_active: AtomicBool::new(false),
+            worker_panicked: AtomicBool::new(false),
             started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
         })
     }
+
+    fn is_unhealthy(&self) -> bool {
+        self.worker_panicked.load(Ordering::Acquire) || self.engine.is_poisoned()
+    }
 }
+
+const UNHEALTHY_MSG: &str =
+    "server unavailable: a previous request panicked while holding the engine lock; restart required";
 
 /// Resets `worker_active` if the generation worker unwinds while holding the flag, so a
 /// panicking request cannot wedge the queue with no worker ever spawned again.
@@ -335,6 +351,16 @@ fn health_body(model: &str, vision: bool, started_ms: u128) -> Value {
     json!({ "status": "ok", "model": model, "vision": vision, "started_ms": started_ms })
 }
 
+fn unhealthy_health_body(model: &str, vision: bool, started_ms: u128) -> Value {
+    json!({
+        "status": "unhealthy",
+        "model": model,
+        "vision": vision,
+        "started_ms": started_ms,
+        "error": UNHEALTHY_MSG,
+    })
+}
+
 async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     let h = req.headers();
     let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
@@ -374,8 +400,20 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
         }
         Err(_) => return Ok(err_resp("invalid request body", StatusCode::BAD_REQUEST)),
     };
+    if path != "/health" && ctx.is_unhealthy() {
+        return Ok(err_resp(UNHEALTHY_MSG, StatusCode::SERVICE_UNAVAILABLE));
+    }
     let res = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms))),
+        ("GET", "/health") => {
+            if ctx.is_unhealthy() {
+                Ok(json_resp(
+                    unhealthy_health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ))
+            } else {
+                Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms)))
+            }
+        }
         ("GET", "/v1/models") => Ok(full_json(format_models_list_with_surfaces(
             &ctx.model_name,
             ctx.created,
@@ -1201,13 +1239,24 @@ struct Job {
     is_glimmer_recipient: bool,
 }
 
+fn check_prompt_len(prompt_tokens: usize, max_model_len: u32) -> Result<(), (StatusCode, String)> {
+    if prompt_tokens > max_model_len as usize {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("prompt length {prompt_tokens} exceeds context window {max_model_len}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
 fn enqueue_prepared(
     ctx: Arc<SrvCtx>,
     prepared: PreparedPrompt,
     max_new: usize,
     sample: Option<(model::sample::SampleCfg, u64)>,
-) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
+) -> Result<(Arc<Job>, mpsc::UnboundedReceiver<u32>), (StatusCode, String)> {
+    check_prompt_len(prepared.ids.len(), ctx.max_model_len)?;
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
     let cached_tokens = Arc::new(AtomicUsize::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1228,7 +1277,7 @@ fn enqueue_prepared(
     });
     if max_new == 0 {
         drop(tx);
-        return (job, rx);
+        return Ok((job, rx));
     }
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
         ids: prepared.ids,
@@ -1253,25 +1302,32 @@ fn enqueue_prepared(
         tokio::task::spawn_blocking(move || {
             let armed = std::cell::Cell::new(true);
             let _guard = WorkerActiveGuard { ctx: &ctx_w, armed: &armed };
-            loop {
-                drain_generation_queue(&ctx_w.engine, &ctx_w.queue);
-                ctx_w.worker_active.store(false, Ordering::Release);
-                armed.set(false);
-                if ctx_w.queue.lock().unwrap().is_empty() {
-                    break;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loop {
+                    drain_generation_queue(&ctx_w.engine, &ctx_w.queue);
+                    ctx_w.worker_active.store(false, Ordering::Release);
+                    armed.set(false);
+                    if ctx_w.queue.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+                        break;
+                    }
+                    if ctx_w
+                        .worker_active
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    armed.set(true);
                 }
-                if ctx_w
-                    .worker_active
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    break;
-                }
-                armed.set(true);
+            }));
+            if outcome.is_err() {
+                ctx_w.worker_panicked.store(true, Ordering::Release);
+                ctx_w.queue.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                eprintln!("lunatic: generation worker panicked; marking server unhealthy so /health fails");
             }
         });
     }
-    (job, rx)
+    Ok((job, rx))
 }
 
 fn rand_id() -> String {
@@ -2321,7 +2377,10 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
     let mut stop_ids = vec![ctx.tok.eos()];
     stop_ids.extend_from_slice(&ctx.extra_stops);
     let prepared = PreparedPrompt { ids, mm: None, stops: stop_ids, qwen4_thinking_open: false, inkling_thinking_open: false, prediction_tokens: None, shadow_views: Vec::new() };
-    let (job, rx) = enqueue_prepared(ctx, prepared, max_new, sample_of(&v));
+    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample_of(&v)) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let id = format!("cmpl-{}", rand_id());
     let model = job.model.clone();
 
@@ -2517,7 +2576,10 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -2877,7 +2939,10 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let id = format!("resp_{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -3232,7 +3297,10 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+        Ok(x) => x,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
     if stream {
@@ -3645,7 +3713,10 @@ async fn decisions_systemone(
 
 #[cfg(test)]
 mod access_log_tests {
-    use super::{access_line, agent_header_from, automatic_shadow_source, caller_name, health_body};
+    use super::{
+        access_line, agent_header_from, automatic_shadow_source, caller_name, check_prompt_len,
+        health_body, unhealthy_health_body, UNHEALTHY_MSG,
+    };
 
     #[test]
     fn names_the_caller_by_the_configured_header_then_user_agent() {
@@ -3687,6 +3758,18 @@ mod access_log_tests {
         let h = health_body("m", false, 1_797_350_000_123);
         assert_eq!(h["status"], "ok");
         assert_eq!(h["started_ms"], 1_797_350_000_123u64);
+        let bad = unhealthy_health_body("m", false, 1_797_350_000_123);
+        assert_eq!(bad["status"], "unhealthy");
+        assert_eq!(bad["error"], UNHEALTHY_MSG);
+    }
+
+    #[test]
+    fn prompt_length_guard_rejects_only_over_context() {
+        assert!(check_prompt_len(0, 2048).is_ok());
+        assert!(check_prompt_len(2048, 2048).is_ok());
+        let (st, msg) = check_prompt_len(2049, 2048).unwrap_err();
+        assert_eq!(st, hyper::StatusCode::BAD_REQUEST);
+        assert!(msg.contains("exceeds context window 2048"), "{msg}");
     }
 }
 

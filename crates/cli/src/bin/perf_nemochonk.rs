@@ -6,7 +6,8 @@
 //!     [--ctx 131072] [--chunk 512] [--pp 4096] [--n-gen 256] [--no-draft] \
 //!     [--verify-parity] [--niah 131072] [--temp 0.0] [--seed 42] [--runs 3] [--prompt "..."]
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+#[cfg(feature = "cuda")]
 use cuda::{CudaOpts, CudaSampleCfg, NemoChonkCuda};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -88,6 +89,7 @@ fn median(mut xs: Vec<f64>) -> f64 {
     }
 }
 
+#[cfg(feature = "cuda")]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if has_flag(&args, "--help") || has_flag(&args, "-h") {
@@ -562,4 +564,360 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "vulkan", not(feature = "cuda")))]
+fn main() -> Result<()> {
+    use model::nemochonk::{NemoChonkMetal, NemoChonkMetalOpts, NemoSampleCfg};
+    let args: Vec<String> = std::env::args().collect();
+    if has_flag(&args, "--help") || has_flag(&args, "-h") {
+        println!(
+            "perf_nemochonk --model <nemochonk_dir> [--ctx 32768] [--chunk 512] [--pp N] [--n-gen 128]\n  \
+             [--no-draft] [--n-draft 1..3] [--verify-parity] [--niah CTX] [--agentic-bench L1,L2,...]\n  \
+             [--maxctx-bench L1,L2,...] [--bf16] [--kv-bf16] [--temp F] [--seed U64] [--runs 3] [--warmup 1]\n  \
+             [--prompt \"...\"] [--write-toy <dir>]"
+        );
+        return Ok(());
+    }
+    if let Some(toy_dir) = parse_arg::<PathBuf>(&args, "--write-toy") {
+        let cfg = model::nemochonk_config::write_toy_nemochonk_checkpoint(&toy_dir)?;
+        println!(
+            "Wrote synthetic NemoChonk checkpoint ({} blocks, vocab {}) to {}",
+            cfg.blocks.len(),
+            cfg.vocab_size,
+            toy_dir.display()
+        );
+        return Ok(());
+    }
+
+    let model_dir: PathBuf = parse_arg(&args, "--model").context("--model <nemochonk_dir> required")?;
+    let ctx: usize = parse_arg(&args, "--ctx").unwrap_or(32_768);
+    let chunk_req: usize = parse_arg(&args, "--chunk").unwrap_or(512);
+    ensure!(chunk_req >= 1 && chunk_req <= 1024, "--chunk must be in 1..=1024 (got {chunk_req})");
+    let chunk = chunk_req;
+    let pp: Option<usize> = parse_arg(&args, "--pp");
+    let n_gen: usize = parse_arg(&args, "--n-gen").unwrap_or(128);
+    let n_draft: Option<usize> = parse_arg(&args, "--n-draft");
+    let no_draft = has_flag(&args, "--no-draft") || n_draft == Some(0);
+    let verify_parity = has_flag(&args, "--verify-parity");
+    let niah_len: Option<usize> = parse_arg(&args, "--niah");
+    let agentic_spec: Option<String> = parse_arg(&args, "--agentic-bench");
+    let agentic_lens: Vec<usize> = agentic_spec
+        .as_deref()
+        .map(|s| s.split(',').filter_map(|p| p.trim().parse::<usize>().ok()).collect())
+        .unwrap_or_default();
+    let maxctx_spec: Option<String> = parse_arg(&args, "--maxctx-bench");
+    let maxctx_lens: Vec<usize> = maxctx_spec
+        .as_deref()
+        .map(|s| s.split(',').filter_map(|p| p.trim().parse::<usize>().ok()).collect())
+        .unwrap_or_default();
+    let bf16 = has_flag(&args, "--bf16");
+    let kv_bf16 = has_flag(&args, "--kv-bf16");
+    let temp: f32 = parse_arg(&args, "--temp").unwrap_or(0.0);
+    let seed: u64 = parse_arg(&args, "--seed").unwrap_or(42);
+    let runs: usize = parse_arg(&args, "--runs").unwrap_or(3);
+    let warmup: usize = parse_arg(&args, "--warmup").unwrap_or(1);
+    let prompt_str: Option<String> = parse_arg(&args, "--prompt");
+
+    let tok = tokenizer::Tokenizer::from_hf_dir(Path::new(&model_dir))
+        .with_context(|| format!("load Tekken tokenizer from {}", model_dir.display()))?;
+
+    let max_agentic = agentic_lens.iter().copied().max().unwrap_or(0);
+    let max_mc = maxctx_lens.iter().copied().max().unwrap_or(0);
+    let eff_ctx = niah_len
+        .map_or(ctx, |n| ctx.max(n + n_gen + 256))
+        .max(if max_agentic > 0 { max_agentic + 2 * n_gen + 1024 } else { 0 })
+        .max(max_mc);
+
+    let t_load = Instant::now();
+    let mut opts = NemoChonkMetalOpts::default();
+    opts.fp8_weights = !bf16;
+    opts.kv_fp8 = !kv_bf16;
+    opts.load_mtp = !no_draft;
+    let mut runner = NemoChonkMetal::open(&model_dir, eff_ctx, chunk, opts)?;
+    if let Some(nd) = n_draft.filter(|&d| d > 0) {
+        runner.set_mtp_depth(Some(nd));
+    }
+    let load_s = t_load.elapsed().as_secs_f64();
+    println!(
+        "NemoChonkMetal loaded in {:.2}s | {} | weights={:.2} GiB | total_alloc={:.2} GiB | ctx={} | chunk={} | recorded={}",
+        load_s,
+        runner.backend_summary(),
+        runner.weights_bytes() as f64 / (1u64 << 30) as f64,
+        runner.total_alloc_bytes as f64 / (1u64 << 30) as f64,
+        runner.slot_ctx_cap(),
+        runner.chunk_size(),
+        opts.use_recorded,
+    );
+
+    if !maxctx_lens.is_empty() {
+        let gen_len = n_gen.max(32);
+        let tail = tok.encode("\n[TOOL_RESULTS]{\"status\":\"ok\",\"lsn\":42}[/TOOL_RESULTS][INST]Write a concise Rust binary_search function over &[i32].[/INST][THINK][/THINK]")?;
+        let seed_tok = *tail.first().unwrap_or(&32);
+        for &target_mc in &maxctx_lens {
+            let cap = runner.slot_ctx_cap();
+            let active_base = target_mc.min(cap.saturating_sub(tail.len() + gen_len + 16));
+            let mut prompt = runner.seed_synthetic_active_context(active_base, seed_tok)?;
+            prompt.extend_from_slice(&tail);
+            let total_prompt = prompt.len();
+            let mut out_mtp = Vec::with_capacity(gen_len);
+            let st = runner.generate_stream(&prompt, gen_len, None, &mut |t| {
+                out_mtp.push(t);
+                true
+            })?;
+            let dec_s = (st.draft_secs + st.verify_secs).max(1e-9);
+            let mtp_rate = out_mtp.len().saturating_sub(1) as f64 / dec_s;
+            let acc_rnd = if st.rounds > 0 {
+                (st.accepted + st.rounds) as f64 / st.rounds as f64
+            } else {
+                1.0
+            };
+            println!(
+                "MAXCTX target={} (active={}..{}): cached={} ({:.3}%) | APPEND_HIT_TTFT={:.1} ms | MTP_DECODE={:.1} tok/s ({:.2} tok/verify) | sha256={}",
+                target_mc,
+                total_prompt,
+                total_prompt + out_mtp.len(),
+                st.cached_tokens,
+                100.0 * st.cached_tokens as f64 / total_prompt as f64,
+                st.prefill_secs * 1e3,
+                mtp_rate,
+                acc_rnd,
+                &sha256_tokens(&out_mtp)[..16],
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(pp_len) = pp {
+        let base_ids = tok.encode("The architecture of hybrid recurrent and sparse attention transformers enables constant-memory state tracking alongside exact long-range retrieval. ")?;
+        let mut ids = Vec::with_capacity(pp_len);
+        ids.push(1);
+        while ids.len() < pp_len {
+            let take = (pp_len - ids.len()).min(base_ids.len().max(1));
+            if base_ids.is_empty() {
+                ids.push(1001 + (ids.len() as u32 % 16));
+            } else {
+                ids.extend_from_slice(&base_ids[..take]);
+            }
+        }
+        ids.truncate(pp_len);
+        for _ in 0..warmup {
+            runner.clear_prefix_cache();
+            runner.reset()?;
+            let _ = runner.generate_stream(&ids, 1, None, &mut |_| true)?;
+        }
+        let mut pp_rates = Vec::with_capacity(runs);
+        for r in 0..runs {
+            runner.clear_prefix_cache();
+            runner.reset()?;
+            let t0 = Instant::now();
+            let _ = runner.generate_stream(&ids, 1, None, &mut |_| true)?;
+            let dt = t0.elapsed().as_secs_f64();
+            let rate = (pp_len as f64) / dt;
+            pp_rates.push(rate);
+            println!("  [pp{pp_len} run {}/{}] {:.2} ms -> {:.1} tok/s", r + 1, runs, dt * 1e3, rate);
+        }
+        println!("PP{pp_len} MEDIAN: {:.1} tok/s", median(pp_rates));
+    }
+
+    if !agentic_lens.is_empty() {
+        let header = tok.encode(
+            "<s>[SYSTEM_PROMPT]You are an autonomous Rust coding agent operating on a large repository.[/SYSTEM_PROMPT][INST]Review the repository modules below:\n",
+        )?;
+        let file_block = tok.encode(
+            "\n// File: crates/engine/src/scheduler.rs\npub struct SlotScheduler { pub cap: usize, pub active: Vec<u64>, pub ring_head: usize, pub ring_tail: usize }\n",
+        )?;
+        let task_t1 = tok.encode("\nAdd a pop_front method to SlotScheduler.[/INST][THINK][/THINK]")?;
+        for &target_len in &agentic_lens {
+            let mut turn1 = header.clone();
+            while turn1.len() + file_block.len() + task_t1.len() < target_len {
+                turn1.extend_from_slice(&file_block);
+            }
+            turn1.extend_from_slice(&task_t1);
+            runner.clear_prefix_cache();
+            runner.reset()?;
+            let mut out1 = Vec::new();
+            let st1 = runner.generate_stream(&turn1, n_gen.min(64), None, &mut |t| { out1.push(t); true })?;
+            let mut turn2 = turn1.clone();
+            turn2.extend_from_slice(&out1);
+            let t2_suf = tok.encode("[INST]Now add a clear method.[/INST][THINK][/THINK]")?;
+            turn2.extend_from_slice(&t2_suf);
+            let mut out2 = Vec::new();
+            let st2 = runner.generate_stream(&turn2, n_gen.min(64), None, &mut |t| { out2.push(t); true })?;
+            let dec1 = (st1.draft_secs + st1.verify_secs).max(1e-9);
+            let dec2 = (st2.draft_secs + st2.verify_secs).max(1e-9);
+            println!(
+                "AGENTIC len={}: COLD_TTFT={:.1}ms ({:.1} tok/s) | WARM_TTFT={:.1}ms cached={}/{} ({:.1}%) | T1_DEC={:.1} tok/s T2_DEC={:.1} tok/s",
+                turn1.len(),
+                st1.prefill_secs * 1e3,
+                turn1.len() as f64 / st1.prefill_secs.max(1e-9),
+                st2.prefill_secs * 1e3,
+                st2.cached_tokens,
+                turn2.len(),
+                100.0 * st2.cached_tokens as f64 / turn2.len() as f64,
+                out1.len().saturating_sub(1) as f64 / dec1,
+                out2.len().saturating_sub(1) as f64 / dec2,
+            );
+        }
+        if niah_len.is_none() && !verify_parity && prompt_str.is_none() {
+            return Ok(());
+        }
+    }
+
+    if let Some(target_niah) = niah_len {
+        let needle = "The secret launch passcode for Harbor-7 is 73918426.";
+        let filler = "The harbor logs record steady tides, moderate westerly winds, and routine cargo inspections throughout the morning watch. ";
+        let prefix_txt = format!("<s>[INST]Read the following log carefully and answer the question at the end.\n");
+        let suffix_txt = format!("\nQuestion: What is the secret launch passcode for Harbor-7? Reply with just the digits.[/INST][THINK][/THINK]");
+        let p_ids = tok.encode(&prefix_txt)?;
+        let f_ids = tok.encode(filler)?;
+        let n_ids = tok.encode(&format!("\n{needle}\n"))?;
+        let s_ids = tok.encode(&suffix_txt)?;
+        let mut ids = Vec::with_capacity(target_niah);
+        let overhead = p_ids.len() + n_ids.len() + s_ids.len();
+        ensure!(target_niah > overhead, "--niah {target_niah} must exceed framing length {overhead}");
+        let pad_budget = target_niah - overhead;
+        let half = pad_budget / 2;
+        ids.extend_from_slice(&p_ids);
+        while ids.len() < p_ids.len() + half {
+            let take = (p_ids.len() + half - ids.len()).min(f_ids.len());
+            ids.extend_from_slice(&f_ids[..take]);
+        }
+        ids.extend_from_slice(&n_ids);
+        while ids.len() + s_ids.len() < target_niah {
+            let take = (target_niah - s_ids.len() - ids.len()).min(f_ids.len());
+            ids.extend_from_slice(&f_ids[..take]);
+        }
+        ids.extend_from_slice(&s_ids);
+        runner.clear_prefix_cache();
+        runner.reset()?;
+        let mut out = Vec::new();
+        let st = runner.generate_stream(&ids, 48, None, &mut |t| {
+            if t == tok.eos() {
+                return false;
+            }
+            out.push(t);
+            true
+        })?;
+        let ans = tok.decode(&out).unwrap_or_default();
+        let hit = ans.contains("73918426");
+        println!(
+            "NIAH len={}: hit={} | ttft={:.1}ms | answer={:?}",
+            ids.len(),
+            hit,
+            st.prefill_secs * 1e3,
+            ans.chars().take(120).collect::<String>(),
+        );
+        if !hit {
+            bail!("NIAH recall failed at len={} (got {:?})", ids.len(), ans);
+        }
+        if !verify_parity && prompt_str.is_none() {
+            return Ok(());
+        }
+    }
+
+    if n_gen == 0 {
+        return Ok(());
+    }
+
+    let prompt_txt = prompt_str.unwrap_or_else(|| {
+        "<s>[INST]Write a clean, idiomatic Rust implementation of binary_search over a sorted slice &[i32], plus a brief explanation of edge cases.[/INST][THINK][/THINK]".to_string()
+    });
+    let prompt_ids = tok.encode(&prompt_txt)?;
+    let sample_cfg = if temp > 0.0 {
+        Some(NemoSampleCfg { temp, top_p: 0.95, top_k: 40, min_p: 0.0, rep_penalty: 1.0 })
+    } else {
+        None
+    };
+    let sref = sample_cfg.as_ref().map(|c| (c, seed));
+
+    for _ in 0..warmup {
+        runner.clear_prefix_cache();
+        runner.reset()?;
+        let _ = runner.generate_stream(&prompt_ids, n_gen.min(32), sref, &mut |_| true)?;
+    }
+
+    let mut tg_rates = Vec::with_capacity(runs);
+    let mut last_toks = Vec::new();
+    let mut last_rounds = 0usize;
+    for r in 0..runs {
+        runner.clear_prefix_cache();
+        runner.reset()?;
+        let mut out_toks = Vec::with_capacity(n_gen);
+        let st = runner.generate_stream(&prompt_ids, n_gen, sref, &mut |t| {
+            out_toks.push(t);
+            true
+        })?;
+        let dec_s = (st.draft_secs + st.verify_secs).max(1e-9);
+        let dec_toks = out_toks.len().saturating_sub(1);
+        let rate = dec_toks as f64 / dec_s;
+        tg_rates.push(rate);
+        let acc_per_round = if st.rounds > 0 {
+            (st.accepted + st.rounds) as f64 / st.rounds as f64
+        } else {
+            1.0
+        };
+        println!(
+            "  [tg{} run {}/{}] {:.1} tok/s | rounds={} drafted={} accepted={} ({:.2} tok/verify) | draft={:.2}ms/rnd verify={:.2}ms/rnd | sha256={}",
+            out_toks.len(),
+            r + 1,
+            runs,
+            rate,
+            st.rounds,
+            st.drafted,
+            st.accepted,
+            acc_per_round,
+            if st.rounds > 0 { st.draft_secs * 1e3 / st.rounds as f64 } else { 0.0 },
+            if st.rounds > 0 { st.verify_secs * 1e3 / st.rounds as f64 } else { st.verify_secs * 1e3 / dec_toks.max(1) as f64 },
+            &sha256_tokens(&out_toks)[..16]
+        );
+        last_rounds = st.rounds;
+        last_toks = out_toks;
+    }
+
+    let text_preview = tok.decode(&last_toks).unwrap_or_default();
+    println!(
+        "TG{} MEDIAN: {:.1} tok/s | sha256={} | preview={:?}",
+        last_toks.len(),
+        median(tg_rates),
+        sha256_tokens(&last_toks),
+        text_preview.chars().take(180).collect::<String>()
+    );
+
+    if verify_parity && !no_draft && temp <= 0.0 {
+        ensure!(
+            runner.has_draft() && last_rounds > 0 && !last_toks.is_empty(),
+            "verify-parity requires an active drafter, >= 1 verify round, and non-empty output"
+        );
+        drop(runner);
+        let mut p_opts = NemoChonkMetalOpts::default();
+        p_opts.fp8_weights = !bf16;
+        p_opts.kv_fp8 = !kv_bf16;
+        p_opts.load_mtp = false;
+        let mut plain = NemoChonkMetal::open(&model_dir, eff_ctx, chunk, p_opts)?;
+        let mut plain_toks = Vec::with_capacity(n_gen);
+        let t0 = Instant::now();
+        let st_p = plain.generate_stream(&prompt_ids, n_gen, None, &mut |t| {
+            plain_toks.push(t);
+            true
+        })?;
+        let plain_rate = plain_toks.len().saturating_sub(1) as f64 / st_p.verify_secs.max(1e-9);
+        let _ = t0;
+        let h_mtp = sha256_tokens(&last_toks);
+        let h_plain = sha256_tokens(&plain_toks);
+        println!("PLAIN M=1: {:.1} tok/s | sha256={h_plain}", plain_rate);
+        println!("PARITY CHECK: mtp_sha256={h_mtp} plain_sha256={h_plain}");
+        if last_toks != plain_toks {
+            let first_diff = last_toks.iter().zip(plain_toks.iter()).position(|(a, b)| a != b);
+            bail!("MTP vs Plain M=1 greedy parity mismatch at {:?}!", first_diff);
+        }
+        println!("PARITY OK: 100% token-exact match across {} tokens!", last_toks.len());
+    }
+
+    Ok(())
+}
+
+#[cfg(not(any(feature = "cuda", all(target_os = "macos", feature = "vulkan"))))]
+fn main() -> Result<()> {
+    bail!("perf_nemochonk requires either feature `cuda` or macOS feature `vulkan`/`metal`");
 }

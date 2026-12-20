@@ -512,7 +512,7 @@ pub fn quantize_bf16_qscale_to_mxfp8_cpu(
             let exp = ((s_bits >> 23) & 0xFF) as u8;
             ensure!((1..=254).contains(&exp), "MXFP8 qscale_weight exponent {exp} out of [1, 254]");
             e8m0[s_idx] = exp;
-            let inv_scale = f32::from_bits(((254 - exp as u32) & 0xFF) << 23);
+            let inv_scale = 1.0f32 / f32::from_bits(s_bits);
             let base = r * cols + g * 32;
             for j in 0..32 {
                 let idx = base + j;

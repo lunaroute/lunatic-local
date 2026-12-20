@@ -1323,7 +1323,9 @@ fn prefill_gemm_and_moe_group_match_cpu_ref() {
         }
     }
 
-    // 4. OP_MOE_GROUP + gemm_misc_moe across all 7 non-NVFP4 formats (T=41 -> 328 slots)
+    // 4. OP_MOE_GROUP + gemm_misc_moe across all supported non-NVFP4 formats (T=41 -> 328 slots)
+    let tv = kernels::tables_u32();
+    let btab = buf_bytes(&gpu, bytemuck::cast_slice(&tv));
     for (fmt_id, canon, k) in [
         (MISC_Q5_0, Canonical::Q5_0, 256usize),
         (MISC_IQ4_NL, Canonical::Iq4Nl, 256usize),
@@ -1333,6 +1335,17 @@ fn prefill_gemm_and_moe_group_match_cpu_ref() {
         (MISC_Q8_0, Canonical::Q8, 256usize),
         (MISC_Q6_K, Canonical::Q6K, 512usize),
         (MISC_Q2_K, Canonical::Q2K, 512usize),
+        (MISC_IQ3_S, Canonical::Iq3S, 512usize),
+        (MISC_Q3_K, Canonical::Q3K, 512usize),
+        (MISC_Q4_0, Canonical::Q4_0, 256usize),
+        (MISC_Q4_1, Canonical::Q4_1, 256usize),
+        (MISC_Q5_1, Canonical::Q5_1, 256usize),
+        (MISC_IQ3_XXS, Canonical::Iq3Xxs, 512usize),
+        (MISC_IQ2_S, Canonical::Iq2S, 512usize),
+        (MISC_IQ2_XS, Canonical::Iq2Xs, 512usize),
+        (MISC_IQ2_XXS, Canonical::Iq2Xxs, 512usize),
+        (MISC_IQ1_S, Canonical::Iq1S, 512usize),
+        (MISC_IQ1_M, Canonical::Iq1M, 512usize),
     ] {
         let t_m = 41usize;
         let k_exp = 8usize;
@@ -1346,7 +1359,7 @@ fn prefill_gemm_and_moe_group_match_cpu_ref() {
         for blk in raw.chunks_exact_mut(bb) {
             let d = half::f16::from_f32(0.03 * ((blk[0] & 7) + 1) as f32).to_le_bytes();
             let dm = half::f16::from_f32(0.02 * ((blk[2] & 7) + 1) as f32).to_le_bytes();
-            if canon == Canonical::Q6K {
+            if canon == Canonical::Q6K || canon == Canonical::Q3K {
                 blk[bb - 2..bb].copy_from_slice(&d);
             } else if canon == Canonical::Q2K {
                 blk[80..82].copy_from_slice(&d);
@@ -1355,6 +1368,13 @@ fn prefill_gemm_and_moe_group_match_cpu_ref() {
                 blk[0..2].copy_from_slice(&d);
                 if matches!(canon, Canonical::Q4K | Canonical::Q5K) {
                     blk[2..4].copy_from_slice(&dm);
+                }
+                if canon == Canonical::Iq1M {
+                    let d_bits = half::f16::from_f32(0.03 * ((blk[2] & 7) + 1) as f32).to_bits();
+                    for (i, off) in [49usize, 51, 53, 55].into_iter().enumerate() {
+                        let nib = ((d_bits >> (4 * i)) & 0xF) as u8;
+                        blk[off] = (blk[off] & 0x0F) | (nib << 4);
+                    }
                 }
             }
         }
@@ -1387,7 +1407,7 @@ fn prefill_gemm_and_moe_group_match_cpu_ref() {
         let bs = buf_f32(&gpu, &sa_tok);
         let brw = buf_f32(&gpu, &rw);
         let bo = buf_f32(&gpu, &vec![0.0; n_slots * rows]);
-        let p_gu = pipe_gemm_misc_moe(&gpu, fmt_id, &bc, &bp, &ba, &bs, &b_tiles, &b_sorted, &brw, &bo, 0).unwrap();
+        let p_gu = pipe_gemm_misc_moe(&gpu, fmt_id, &bc, &bp, &ba, &bs, &b_tiles, &b_sorted, &brw, &bo, 0, &btab).unwrap();
         let pc = PcIdMisc { n_rows: rows as u32, n_blocks: nb as u32, act_stride_u32: (k / 4) as u32, sa_stride: (k / 32) as u32, apply_rw: 0 };
         gpu.run_items(&[Item::Dispatch2(&p_gu, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(64), max_tiles as u32, true)], 1).unwrap();
         let got = read_f32(&gpu, &bo, n_slots * rows);

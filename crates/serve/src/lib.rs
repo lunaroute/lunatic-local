@@ -395,6 +395,8 @@ pub enum ModelGraph {
     NemotronH(Box<model::nemotron_h_gpu::NemotronHGpu>, bool),
     #[cfg(target_os = "macos")]
     Glimmer(Box<model::glimmer::Glimmer>),
+    #[cfg(target_os = "macos")]
+    NemoChonk(Box<model::nemochonk::NemoChonkMetal>),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
     NemotronDecision {
         engine: Box<model::nemotron_decision_gpu::NemotronDecisionGpu>,
@@ -411,7 +413,7 @@ pub enum Backend {
         vision: Option<Mutex<VisionSlot>>,
         gpu: vk::Gpu,
         sc: Option<sidecar::Sidecar>,
-        g: gguf::Gguf,
+        g: Option<gguf::Gguf>,
     },
     #[cfg(feature = "cuda")]
     Cuda {
@@ -781,6 +783,59 @@ impl Engine {
     ) -> Result<Self> {
         let _ = (mmproj_path, no_mmproj);
         if model.is_dir() {
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
+                anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native NemoChonk Metal is single-GPU text only");
+                if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                    if let Ok(n) = raw.parse::<usize>() {
+                        anyhow::ensure!(n <= 1, "native NemoChonk Metal supports only 1 slot (got LUNATIC_SLOTS={n})");
+                    }
+                }
+                let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
+                let extra_stops = tok.extra_stops().to_vec();
+                let model_name = model
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("NemoChonk-Nano-95B-A7B-Preview")
+                    .to_string();
+                let eff_chunk = chunk.unwrap_or(512);
+                let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
+                if bf16 {
+                    opts.fp8_weights = false;
+                }
+                if kv_bf16 {
+                    opts.kv_fp8 = false;
+                }
+                if n_draft == 0 {
+                    opts.load_mtp = false;
+                }
+                let gpu = vk::Gpu::new()?;
+                let mut engine = model::nemochonk::NemoChonkMetal::open(
+                    model,
+                    ctx as usize,
+                    eff_chunk,
+                    opts,
+                )?;
+                if n_draft == usize::MAX {
+                    engine.set_mtp_depth(None);
+                } else if n_draft > 0 {
+                    engine.set_mtp_depth(Some(n_draft.min(3)));
+                }
+                let max_model_len = engine.slot_ctx_cap() as u32;
+                return Ok(Self {
+                    backend: Backend::Vulkan {
+                        graph: ModelGraph::NemoChonk(Box::new(engine)),
+                        vision: None,
+                        gpu,
+                        sc: None,
+                        g: None,
+                    },
+                    tok,
+                    model_name,
+                    max_model_len,
+                    extra_stops,
+                });
+            }
             #[cfg(feature = "cuda")]
             {
                 let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
@@ -1294,7 +1349,7 @@ impl Engine {
                     let extra_stops = ["<|eot|>", "<|eom|>"].iter().filter_map(|s| tok.special_id(s)).collect();
                     let graph = ModelGraph::Glimmer(Box::new(glimmer));
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
-                    return Ok(Self { backend: Backend::Vulkan { graph, vision: None, gpu, sc: None, g }, tok, model_name, max_model_len: ctx, extra_stops });
+                    return Ok(Self { backend: Backend::Vulkan { graph, vision: None, gpu, sc: None, g: Some(g) }, tok, model_name, max_model_len: ctx, extra_stops });
                 }
             }
             let sc = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
@@ -1550,7 +1605,7 @@ impl Engine {
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::GlimmerVk(..) => 0,
                     #[cfg(target_os = "macos")]
-                    ModelGraph::Glimmer(_) => 0,
+                    ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) => 0,
                 };
                 if cfg!(target_os = "macos") {
                     // Lazy UMA vision residency: validate header & `proj_dim` now (<1 ms, 0 MB GPU wired memory),
@@ -1630,7 +1685,7 @@ impl Engine {
             };
             let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
             return Ok(Self {
-                backend: Backend::Vulkan { g, sc: Some(sc), gpu, graph, vision },
+                backend: Backend::Vulkan { g: Some(g), sc: Some(sc), gpu, graph, vision },
                 tok,
                 model_name,
                 max_model_len: ctx,
@@ -1684,6 +1739,9 @@ impl Engine {
                         let kv = if gl.is_kv_q8() { "+kv_q8" } else { "" };
                         return format!("{rt} (glimmer/{spec}{kv})");
                     }
+                    if let ModelGraph::NemoChonk(nc) = graph {
+                        return nc.backend_summary();
+                    }
                     return rt.into();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -1725,6 +1783,8 @@ impl Engine {
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.has_draft(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.has_draft(),
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -1737,7 +1797,11 @@ impl Engine {
     pub fn kv_fp8(&self) -> bool {
         match &self.backend {
             #[cfg(feature = "vulkan")]
-            Backend::Vulkan { .. } => false,
+            Backend::Vulkan { graph, .. } => match graph {
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.kv_fp8(),
+                _ => false,
+            },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph: r, .. } => r.kv_fp8(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
@@ -2023,12 +2087,14 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen(_, qg) => qg.eval_logits_mm(gpu, g, &segs),
-                ModelGraph::Qwen35Metal(qm) => qm.dec.eval_logits_mm(gpu, g, &segs),
+                ModelGraph::Qwen(_, qg) => qg.eval_logits_mm(gpu, g.as_ref().expect("gguf"), &segs),
+                ModelGraph::Qwen35Metal(qm) => qm.dec.eval_logits_mm(gpu, g.as_ref().expect("gguf"), &segs),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
@@ -2072,15 +2138,17 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
-                ModelGraph::Qwen35Metal(qm) => qm.dec.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
+                ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
+                ModelGraph::Qwen35Metal(qm) => qm.dec.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
                 ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                 ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
-                ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
+                ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
                 ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
                 ModelGraph::NemotronDecision { .. } => {
@@ -2108,14 +2176,16 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen35Metal(qm) => qm.prime_prefix(gpu, g, prefix),
+                ModelGraph::Qwen35Metal(qm) => qm.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
                 ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 ModelGraph::NemotronH(nh, _) => nh.prime_prefix(gpu, prefix, true),
-                ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g, prefix, dspark.as_mut()),
+                ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix, dspark.as_mut()),
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
@@ -2132,17 +2202,22 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen(_, qg) => qg.eval_logits(gpu, g, ids),
-                ModelGraph::Qwen35Metal(qm) => qm.eval_logits(gpu, g, ids),
+                ModelGraph::Qwen(_, qg) => qg.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
+                ModelGraph::Qwen35Metal(qm) => qm.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits(gpu, ids),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.eval_logits(gpu, ids),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => {
+                    let logits = nc.eval_logits(ids)?;
+                    Ok((logits, nc.last_prefix_hit()))
+                }
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g, gpu, ids)?, 0)),
+                ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g.as_ref().expect("gguf"), gpu, ids)?, 0)),
                 ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
-                ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
+                ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
                 ModelGraph::NemotronDecision { .. } => {
                     anyhow::bail!("model is a decision-only model and does not support next-token generation")
                 }
@@ -2167,15 +2242,17 @@ impl Engine {
             match graph {
                 ModelGraph::Qwen4(q4, _) => return q4.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::Qwen35(q35, _) => return q35.eval_logits_batch(gpu, prefix, suffixes),
-                ModelGraph::Qwen35Metal(qm) => return qm.eval_logits_batch(gpu, g, prefix, suffixes),
+                ModelGraph::Qwen35Metal(qm) => return qm.eval_logits_batch(gpu, g.as_ref().expect("gguf"), prefix, suffixes),
                 ModelGraph::Flint(fl) => return fl.eval_logits_batch(gpu, prefix, suffixes),
-                ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g, prefix, suffixes),
+                ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g.as_ref().expect("gguf"), prefix, suffixes),
                 ModelGraph::NemotronH(nh, _) => return nh.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => {} // sequential fallback below
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => return gl.eval_logits_batch(gpu, prefix, suffixes),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(_) => {} // sequential fallback below (prefix cache reuses common prefix)
             }
         }
         #[cfg(feature = "cuda")]
@@ -2281,12 +2358,12 @@ impl Engine {
                         ModelGraph::Qwen(_, qg) => {
                             qg.reset_state(gpu)?;
                             qg.reset_draft_kv(gpu)?;
-                            let _ = qg.mtp_generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                            let _ = qg.mtp_generate_stream(gpu, g.as_ref().expect("gguf"), ids, max_new, sample, &mut s)?;
                         }
                         ModelGraph::Qwen35Metal(qm) => {
                             let (_, c_tok) = qm.generate_stream(
                                 gpu,
-                                g,
+                                g.as_ref().expect("gguf"),
                                 ids,
                                 max_new,
                                 sample,
@@ -2316,10 +2393,10 @@ impl Engine {
                             if *nd > 0 && (q35.has_dflash() || (greedy && q35.has_mtp))
                                 && (greedy || sample_draft) && !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
                                 && std::env::var("LUNATIC_SPEC_AUTO").as_deref() == Ok("1") {
-                                q35.generate_adaptive(gpu, g, ids, max_new, *nd, sample, &mut s)?;
+                                q35.generate_adaptive(gpu, g.as_ref().expect("gguf"), ids, max_new, *nd, sample, &mut s)?;
                                 cached = q35.last_prefix_hit;
                             } else if q35.has_dflash() && (greedy || sample_draft) {
-                                q35.generate_dflash(gpu, g, ids, max_new, *nd, sample, &mut s)?;
+                                q35.generate_dflash(gpu, g.as_ref().expect("gguf"), ids, max_new, *nd, sample, &mut s)?;
                                 cached = q35.last_prefix_hit;
                             } else {
                                 let use_mtp = greedy && q35.has_mtp && *nd > 0;
@@ -2368,6 +2445,24 @@ impl Engine {
                         ModelGraph::Glimmer(gl) => {
                             cached = gl.generate_with_views(gpu, ids, max_new, sample, prediction_tokens, shadow_views, &mut s)?;
                         }
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::NemoChonk(nc) => {
+                            let nsc = sample.map(|(sc, seed)| {
+                                (
+                                    model::nemochonk::NemoSampleCfg {
+                                        temp: sc.temp,
+                                        top_p: sc.top_p,
+                                        top_k: sc.top_k as usize,
+                                        min_p: sc.min_p,
+                                        rep_penalty: 1.0,
+                                    },
+                                    seed,
+                                )
+                            });
+                            let sref = nsc.as_ref().map(|(c, seed)| (c, *seed));
+                            let st = nc.chat_stream_with_prediction(ids, max_new, sref, prediction_tokens, &mut s)?;
+                            cached = st.cached_tokens;
+                        }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                             if greedy && model::flint_gpu::FlintGpu::suffix_enabled(gpu) {
@@ -2392,7 +2487,7 @@ impl Engine {
                         #[cfg(not(target_os = "macos"))]
                         ModelGraph::GlimmerVk(gl, df2) => {
                             let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
-                            let _ = gl.generate_stream(g, sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
+                            let _ = gl.generate_stream(g.as_ref().expect("gguf"), sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
                         }
                         ModelGraph::NemotronH(nh, use_mtp) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
@@ -2410,9 +2505,9 @@ impl Engine {
                             // DSpark serves both greedy (argmax verify) and T > 0 (exact
                             // Leviathan/Chen rejection sampling) when the draft is present.
                             if let Some(ds) = dspark.as_mut() {
-                                let _ = ig.generate_stream_spec(gpu, g, ds, ids, max_new, sample, &mut s)?;
+                                let _ = ig.generate_stream_spec(gpu, g.as_ref().expect("gguf"), ds, ids, max_new, sample, &mut s)?;
                             } else {
-                                let _ = ig.generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                                let _ = ig.generate_stream(gpu, g.as_ref().expect("gguf"), ids, max_new, sample, &mut s)?;
                             }
                             cached = ig.last_prefix_len();
                         }
@@ -2818,7 +2913,7 @@ fn hunyuan_metal_translation() -> Result<()> {
         inputs[7].1 = 4;
         let mut run = |inputs: &[(&[u32], usize)]| -> Result<Vec<Vec<u32>>> {
             let mut results = vec![Vec::new(); inputs.len()];
-            qm.translate_batch(gpu, g, inputs, |i, t| {
+            qm.translate_batch(gpu, g.as_ref().expect("gguf"), inputs, |i, t| {
                 results[i].push(t);
                 results[i].len() < 9
             })?;
@@ -3036,7 +3131,7 @@ pub fn drain_generation_queue(
                         ((std::mem::take(&mut r.ids), r.max_new), Some((r, None, 0usize)))
                     }).unzip();
                     let inputs: Vec<_> = prompts.iter().map(|(ids, limit)| (ids.as_slice(), *limit)).collect();
-                    let res = qm.translate_batch(gpu, g, &inputs, |i, t| {
+                    let res = qm.translate_batch(gpu, g.as_ref().expect("gguf"), &inputs, |i, t| {
                         let Some((r, first, count)) = &mut live[i] else { return false };
                         let mut gone = r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire);
                         if !gone && !r.stops.contains(&t) {

@@ -1,8 +1,8 @@
 //! The `lunatic-local` binary's library half, so the budget maths and CLI parser are testable.
 
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 pub mod asr;
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 pub mod asr_http;
 pub mod budget;
 pub mod catalog;
@@ -91,7 +91,7 @@ COMMANDS:
   info <model.gguf | ckpt_dir>    Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
-  transcribe <model_dir> <wav>    Speech to text with Cohere, Nemotron or Whisper
+  transcribe <model_dir> <wav>    Speech to text with Cohere (including x86_64 CPU), Nemotron or Whisper
   help [command]                  Show general help or detailed help for a specific command
 
 GLOBAL OPTIONS:
@@ -213,7 +213,8 @@ DESCRIPTION:
   OpenAI, Anthropic, and SystemOne decision endpoints.
   For a speech checkpoint directory, serves /v1/audio/transcriptions instead. Whisper Large v3
   (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
-  ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>.
+  ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>,
+  --device <N|cpu> (CPU Cohere Nano works on x86_64 without a GPU).
 
 OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
@@ -302,10 +303,11 @@ USAGE:
 MODELS:
   Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B,
   and Whisper Large v3 / Turbo on NVIDIA CUDA, Intel Arc XMX, AMD RDNA WMMA
-  or Apple Silicon Metal.
+  or Apple Silicon Metal. Cohere Transcribe 2.0 Nano also runs on x86_64 CPU
+  (AVX2/FMA/AVX-512 when available, scalar fallback).
 
 OPTIONS:
-  --device <N>        Select a CUDA device
+  --device <N|cpu>    Select a CUDA device, or `cpu` for Cohere on CPU
   --lang <code>       Language hint, e.g. en or de
   --quant <format>    q4_1 (default), q4_0, q5_0, q8_0, f16, bf16
                       Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
@@ -443,5 +445,6 @@ mod tests {
         assert!(overview.contains("/v1/decisions"));
         assert!(overview.contains("/v1/chat/completions"));
         assert!(render_help(HelpTopic::Serve).contains("--reasoning-effort"));
+        assert!(render_help(HelpTopic::Transcribe).contains("--device <N|cpu>"));
     }
 }

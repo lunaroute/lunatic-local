@@ -1,9 +1,10 @@
 # Meta Muse Glimmer 1.5 30B (`muse-glimmer`) on NVIDIA `RTX 5090` (`32 GB`, `sm_120a`) — Optimization & Benchmarks
 
 **Date:** 2026-12-20  
-**Hardware:** `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `550 W` Vast.ai power cap [stock default `575 W`], driver `595.112.07`, `48` host cores; contract destroyed immediately after artifact retrieval).  
+**Hardware (§§1–4):** `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `550 W` Vast.ai power cap [stock default `575 W`], driver `595.112.07`, `48` host cores).
+
 **Recipe:** [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md`](../../../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md)  
-**Saved Record:** [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json`](../../../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json)
+**Records:** [550 W baseline](../../../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json) · [600 W experiment](../../../recipes/muse-glimmer-1.5/rtx5090-tree32/results.json). Sections 5–7 use a second RTX 5090 (600 W, driver `595.91.07`). Both rental instances were destroyed after the measurements were saved.
 
 ---
 
@@ -87,7 +88,63 @@ Verified on the same `600 W` RTX 5090 (`NVFP4` + DFlash-2):
 
 - **Standard LRU code prompt (`perf_glimmer --n-gen 512`, 3 trials):** **`521.7 tok/s`** median (`519.6 / 522.1 / 521.7`, **`7.41 tok/round`**) — **beats the RTX 3090 Q4_K TP=1 tree result (`394–402 tok/s`) by `+30%`** and matches RTX 3090 TP=2 (`502.4 tok/s`).
 - **`perf_glimmer --n-gen 256` (`ctx 32768`):** **`435.3 tok/s`** (`6.07 tok/round`, up from `381.9` linear).
-- **`compare_glimmer.py` 5-trial median:** `code` **`498.5 tok/s`** (`1.027 s`, best 523), `prose` **`259.8 tok/s`** (`1.971 s`, `+33%` vs linear), `copy` **`726.2 tok/s`** (`0.705 s`; suffix-burst path unchanged).
+- **`compare_glimmer.py` 5-trial median:** `code` **`498.8 tok/s`** (`1.027 s`, best 523), `prose` **`259.7 tok/s`** (`1.971 s`, `+32%` vs linear), `copy` **`726.6 tok/s`** (`0.705 s`; suffix-burst path unchanged). Rates use the recorded wall times before rounding to milliseconds.
 - **HTTP (`serve --ctx 131072`):** cold decode `287` @512 · `347` @2K · `343` @8K · `330` @32K · **`303 tok/s` @128K** (vs `246` linear); warm `32K` `41.4 ms` TTFT / `480 tok/s`.
 - **Prefill unchanged:** `13,152 tok/s` @2K, `12,542` @8K, `10,643` @32K, `6,739 tok/s` @128K (`19.45 s`); plain `M=1` `86.4` @512 → `66.7` @128K.
 - **Parity / quality:** `glimmer_cuda_parity` **5/5** on live 5090 (tree path exercised by `n_draft=15` greedy parity); `--gpu-parity` `max_abs=0.00000` / `16/16`; `glimmer_quality.py` plain `20/24` vs tree `20/24`, **`24/24` identical replies**; counting prompt **`870.9 tok/s`** (`14.14 tok/round`).
+
+## 7. 32-node experiment
+
+**The 750 tok/s goal at 512 output tokens was not met.** Fast mode reached **713.43 tok/s**, but its output differed from plain greedy. Ordered mode matched the tested plain outputs at **582.64 tok/s**. The [research patch and reproduction instructions](../../../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md#5-32-node-experiment) are separate from the default 16-node build in §6.
+
+### What changed
+
+The block-16 drafter still predicts at most 15 positions. The verifier evaluates an anchor plus 31 candidate nodes, including alternative branches, **not** 31 consecutive draft tokens. It uses ancestor masks for visibility and logical positions, then compacts the accepted branch's KV and hidden states. Fast attention shares work across queries; ordered attention gathers each branch in logical order and uses the single-token attention partitions.
+
+| Cumulative change | Fast, scale 1.00 | Fast, scale 1.02 | Ordered, scale 1.00 |
+|---|---:|---:|---:|
+| Wider tree, attention partitioning and draft projection loads | 610.15 | — | 517.60 |
+| Specialized 32-row GEMMs, packed queries and fused activation quantization | 658.62 | — | 549.72 |
+| Projection lookahead and fused Split-K reductions | 692.05 | 703.41 | 575.83 |
+| Parallel candidate selection, cached transition scores and retiled output projection | **701.17** | **713.43** | **582.64** |
+
+Each cell is median decode tok/s over three fresh processes generating 512 tokens. The tree inverse temperature (0.75) and draft predictor multiplier (1.02) were tuned on this prompt, not on held-out data. At 1.00 the final build used 57 rounds. Scaling the draft predictor saved one round without changing this answer or target scoring. The last kernel changes reduced time per round from 12.973 to 12.790 ms at the same 56 rounds. Reaching 750 would require 12.167 ms per round or at most 53 rounds at the measured cost.
+
+### What limited throughput
+
+On the preceding 703.41 tok/s build, Nsight Systems attributed about 7.20 ms per round to verifier W4A4 projections, 1.97 ms to W4A16 attention projections and 0.49 ms to the output head. Profiled timings are excluded from the medians. Across 294 diagnostic probes of candidate ranking, depth, fanout and reranking (including controls and repeats), none beat 56 rounds and only 22 preserved the full 512-token reference. Increasing tree width alone does not extend the drafter's 15-position horizon.
+
+### Final direct runs
+
+`perf_glimmer` used its default prompt, “Write a complete Python LRU cache with type hints and unit tests.” (68 input tokens), standard 18-token warmup and reset, `--ctx 8192 --n-draft 15`, chunk 4,096, FP16 SWA and global KV, 81,920 shortlist rows and host-mapped embeddings (21.68 GiB with the drafter). Decode excludes the first token; end-to-end includes prompt processing. Neither includes model load. See the [individual trials and output hashes](../../../recipes/muse-glimmer-1.5/rtx5090-tree32/results.json).
+
+| Output tokens | Mode | Decode tok/s | End-to-end tok/s | Rounds | Decode tokens/round | Text vs plain |
+|---:|---|---:|---:|---:|---:|---|
+| 512 | Fast, 1.00 | 701.17 | 681.37 | 57 | 8.96 | Different |
+| 512 | Fast, 1.02 | 713.43 | 692.93 | 56 | 9.12 | Different |
+| 512 | Ordered, 1.00 | 582.64 | 569.11 | 65 | 7.86 | Matched |
+| 512 | Plain, no draft or suffix lookup (one run) | 90.70 | 90.51 | 511 | 1.00 | Reference |
+| 1,024 | Fast, 1.02 | 762.32 | 750.40 | 103 | 9.93 | Not tested |
+
+**Control for shared kernel changes:** with 32-node mode off, a single patched 16-node run reached 559.71 tok/s versus 521.12 tok/s in a single unpatched rerun. Both took 69 rounds, accepted 442 draft tokens and returned byte-identical text. The §6 three-run median of 521.7 tok/s remains the stock benchmark. The difference between 521.7 and 713.43 cannot be attributed to tree width alone.
+
+The longer answer continued into unit tests. It yielded more tokens per round, even though rounds took **longer** (13.029 ms). At 1,024 tokens the preceding build already reached 753.40 tok/s, so the same-length gain was **1.18%**. Both builds returned identical text at that length with normal suffix lookup enabled.
+
+### HTTP, prefill and correctness
+
+`compare_glimmer.py` ran five trials per task at temperature 0, low reasoning effort, `--ctx 131072`, up to 512 output tokens. Rates are medians of actual output tokens divided by client wall time. Matching requires the same prompt token count, reply, output count and finish reason as the plain run for that prompt. Copy benefits from suffix lookup.
+
+| Server | Code tok/s | Prose tok/s | Copy tok/s | Matched plain |
+|---|---:|---:|---:|---:|
+| Unpatched 16-node (§6) | 498.8 | 259.7 | 726.6 | 0/15 |
+| Fast, 1.00 | 624.4 | 299.4 | 912.2 | 0/15 |
+| Fast, 1.02 | 614.5 | 296.6 | 912.9 | 0/15 |
+| Ordered, 1.00 | 598.1 | 284.3 | 754.2 | 15/15 |
+| Plain, no draft or suffix lookup | 89.6 | 89.6 | 78.9 | Reference |
+
+Increasing the predictor scale from 1.00 to 1.02 changed five code and four prose replies, but no copy replies. The unscaled predictor was faster on HTTP code and prose. For the matched ordered/plain pairs, the median per-request speedups were 6.67× for code, 3.17× for prose and 9.56× for copy. No paired speedup is claimed for different answers.
+
+All four experimental-build configurations scored 20/24 on `glimmer_quality.py` with identical short replies and finish reasons. **Those checks did not predict agreement on longer answers.** Ordered mode's observed matches do not prove universal token or logit equivalence.
+
+- **Prefill:** one fast 1.02 sweep (`--ctx 135168`, 23.25 GiB) measured 11,526 / 13,491 / 12,763 / 10,777 / 6,795 tok/s at 512 / 2K / 8K / 32K / 128K inputs. The 128K prefill took 19.29 s. The synthetic input repeats, so its decode rates are excluded.
+- **GPU checks:** fast and ordered each passed `glimmer_cuda_parity` 5/5 and `--gpu-parity` (prefill/decode max absolute difference 0.00000, block-16 argmax 16/16). The [standalone check](../../../recipes/muse-glimmer-1.5/rtx5090-tree32/cross.cpp) matched every W4A16 Split-K plane on seven shapes, top-16 scores and IDs on 12 randomized or tie-heavy cases, and tokens and parents on 24 trees against the serial selector. Built for `sm_120a` and `sm_86`; only `sm_120a` was tested on hardware.

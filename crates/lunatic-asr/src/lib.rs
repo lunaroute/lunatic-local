@@ -1,8 +1,11 @@
 //! Lean, embeddable Rust ASR library for **Cohere Transcribe 2.0**, **NVIDIA Nemotron 3.5 ASR**,
-//! and **OpenAI Whisper Large v3 / v3-Turbo** across Apple Silicon Metal, Linux Vulkan (AMD RDNA /
-//! Intel Arc), and NVIDIA CUDA — without pulling in `tokio`, `hyper`, or the CLI HTTP server.
+//! and **OpenAI Whisper Large v3 / v3-Turbo** across x86_64 CPU (Cohere Nano), Apple Silicon Metal,
+//! Linux Vulkan (AMD RDNA / Intel Arc), and NVIDIA CUDA — without pulling in `tokio`, `hyper`, or
+//! the CLI HTTP server.
 //!
 //! # Supported Platforms & Features
+//! - **x86_64 CPU (`--no-default-features`):** Cohere Transcribe 2.0 on CPU with AVX2/FMA/AVX-512
+//!   dispatch and scalar fallback (`AsrEngine::load_cpu` or automatic fallback for Nano).
 //! - **macOS (Apple Silicon `aarch64`, macOS 15+):** `default-features = false, features = ["metal"]`
 //!   (or default `gpu` feature). Compiles embedded MSL shaders at runtime; no Xcode Metal CLI needed.
 //! - **Linux (`x86_64`, AMD RDNA / Intel Arc):** `features = ["vulkan"]` (or default `gpu`).
@@ -19,6 +22,7 @@ pub use model::cohere_asr::{
     WeightFmt, WordTimestamp,
 };
 pub use model::cohere_audio::{decode_audio_16k_mono, decode_wav_16k_mono, load_wav_16k_mono, SAMPLE_RATE};
+use model::cohere_asr::CohereAsrConfig;
 
 /// Alias for per-utterance transcription timing & word timestamps.
 pub type TranscribeTiming = CohereTiming;
@@ -320,6 +324,7 @@ impl Default for TranscribeOptions {
 }
 
 enum BackendEngine {
+    CohereCpu(model::cohere_asr_cpu::CohereAsrCpu),
     #[cfg(feature = "cuda")]
     CohereCuda(cuda::CohereAsrCuda),
     #[cfg(feature = "cuda")]
@@ -346,77 +351,231 @@ pub struct AsrEngine {
     inner: BackendEngine,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoChoice {
+    Cuda,
+    Gpu,
+    Cpu,
+    Unsupported,
+}
+
+fn choose_auto_backend(
+    family: ModelFamily,
+    nano_compatible: bool,
+    cuda_ready: bool,
+    gpu_ready: bool,
+) -> AutoChoice {
+    if cuda_ready {
+        return AutoChoice::Cuda;
+    }
+    if gpu_ready {
+        return AutoChoice::Gpu;
+    }
+    if family == ModelFamily::CohereTranscribe && nano_compatible {
+        AutoChoice::Cpu
+    } else {
+        AutoChoice::Unsupported
+    }
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn select_cuda_ordinal(caps: &[Option<(i32, i32)>], env: Option<&str>) -> Option<usize> {
+    let supported =
+        |cc: Option<(i32, i32)>| matches!(cc, Some((8, 6)) | Some((12, 0)) | Some((12, 1)));
+    if let Some(raw) = env {
+        let ord: usize = raw.trim().parse().ok()?;
+        return (ord < caps.len() && supported(caps[ord])).then_some(ord);
+    }
+    caps.iter().position(|cc| supported(*cc))
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_asr_device() -> Option<usize> {
+    let count = cuda::runtime::Device::count().ok()?;
+    let mut caps = Vec::with_capacity(count);
+    let mut devices = Vec::with_capacity(count);
+    for i in 0..count {
+        match cuda::runtime::Device::get(i) {
+            Ok(dev) => {
+                caps.push(dev.compute_capability().ok());
+                devices.push(Some(dev));
+            }
+            Err(_) => {
+                caps.push(None);
+                devices.push(None);
+            }
+        }
+    }
+    let env = std::env::var("LUNATIC_CUDA_DEVICE").ok();
+    let ord = select_cuda_ordinal(&caps, env.as_deref())?;
+    let dev = devices.get(ord).and_then(|d| d.as_ref())?;
+    cuda::runtime::Context::primary(dev).ok().map(|_| ord)
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_asr_available() -> bool {
+    match vk::Gpu::new() {
+        Ok(gpu) => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = gpu;
+                true
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                gpu.supports_asr()
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn load_cuda_engine(
+    info: &ModelInfo,
+    dir: &Path,
+    quant_s: &str,
+    device: Option<usize>,
+) -> Result<BackendEngine> {
+    Ok(match info.family {
+        ModelFamily::CohereTranscribe => {
+            let q = CohereQuant::from_str(quant_s)?;
+            BackendEngine::CohereCuda(cuda::CohereAsrCuda::load(dir, q, device)?)
+        }
+        ModelFamily::NemotronAsr => {
+            let q = WeightFmt::from_str(quant_s)?;
+            BackendEngine::NemotronCuda(cuda::NemotronAsrCuda::load(dir, q, device)?)
+        }
+        ModelFamily::NemotronTranscribe30B => {
+            let q = WeightFmt::from_str(quant_s)?;
+            BackendEngine::NemotronTranscribe30BCuda(cuda::Nemotron35TranscribeCuda::load(dir, q, device)?)
+        }
+        ModelFamily::Whisper => {
+            let q = CohereQuant::from_str(quant_s)?;
+            BackendEngine::WhisperCuda(cuda::WhisperCuda::load(dir, q, device)?)
+        }
+    })
+}
+
+#[cfg(feature = "gpu")]
+fn load_vulkan_engine(info: &ModelInfo, dir: &Path, quant_s: &str) -> Result<BackendEngine> {
+    let gpu = vk::Gpu::new()?;
+    Ok(match info.family {
+        ModelFamily::CohereTranscribe => {
+            let q = CohereQuant::from_str(quant_s)?;
+            BackendEngine::Cohere(model::cohere_asr_gpu::CohereAsrGpu::load(&gpu, dir, q)?, gpu)
+        }
+        ModelFamily::NemotronAsr => {
+            let q = WeightFmt::from_str(quant_s)?;
+            BackendEngine::Nemotron(model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, dir, q)?, gpu)
+        }
+        ModelFamily::NemotronTranscribe30B => {
+            bail!("Nemotron 3.5 Transcribe 30B-A4B requires an NVIDIA CUDA GPU (--features cuda)")
+        }
+        ModelFamily::Whisper => {
+            let q = CohereQuant::from_str(quant_s)?;
+            BackendEngine::Whisper(model::whisper_gpu::WhisperGpu::load(&gpu, dir, q)?, gpu)
+        }
+    })
+}
+
 impl AsrEngine {
+    /// Load the CPU Cohere engine explicitly (any architecture; AVX2/AVX-512 dispatched when
+    /// available). Only `cohere_asr_v2` checkpoints are supported on CPU.
+    pub fn load_cpu(dir: &Path, quant: Option<&str>) -> Result<Self> {
+        let info = inspect_model(dir)?
+            .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2)", dir.display()))?;
+        anyhow::ensure!(
+            info.family == ModelFamily::CohereTranscribe,
+            "CPU backend supports Cohere Transcribe 2.0 only (got {})",
+            info.family.as_str()
+        );
+        let quant_s = quant.unwrap_or(info.default_quant);
+        let q = CohereQuant::from_str(quant_s)?;
+        let e = model::cohere_asr_cpu::CohereAsrCpu::load(dir, q)?;
+        Ok(Self { info, inner: BackendEngine::CohereCpu(e) })
+    }
+
     /// Load an ASR model directory (`cohere_asr_v2`, `nemotron3_5_asr`, or `whisper`).
     ///
     /// - `quant`: optional quantization preset (e.g. `"hybrid"`, `"q4_1"`, `"q8_0"`, `"f16"`).
     ///   Defaults to [`ModelInfo::default_quant`].
-    /// - `device`: optional CUDA device ordinal (or `None` to auto-select).
+    /// - `device`: optional CUDA device ordinal (or `None` to auto-select). With `None`, a
+    ///   capable GPU is preflighted first; Cohere Nano falls back to the CPU engine when none
+    ///   is usable. An explicit ordinal never falls back to CPU.
     pub fn load(dir: &Path, quant: Option<&str>, device: Option<usize>) -> Result<Self> {
         let info = inspect_model(dir)?
             .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2, nemotron3_5_asr, or whisper)", dir.display()))?;
         let quant_s = quant.unwrap_or(info.default_quant);
 
-        #[cfg(feature = "cuda")]
-        if !cfg!(feature = "gpu")
-            || device.is_some()
-            || cuda::runtime::Device::count().unwrap_or(0) > 0
-        {
-            match info.family {
-                ModelFamily::CohereTranscribe => {
-                    let q = CohereQuant::from_str(quant_s)?;
-                    let e = cuda::CohereAsrCuda::load(dir, q, device)?;
-                    return Ok(Self { info, inner: BackendEngine::CohereCuda(e) });
-                }
-                ModelFamily::NemotronAsr => {
-                    let q = WeightFmt::from_str(quant_s)?;
-                    let e = cuda::NemotronAsrCuda::load(dir, q, device)?;
-                    return Ok(Self { info, inner: BackendEngine::NemotronCuda(e) });
-                }
-                ModelFamily::NemotronTranscribe30B => {
-                    let q = WeightFmt::from_str(quant_s)?;
-                    let e = cuda::Nemotron35TranscribeCuda::load(dir, q, device)?;
-                    return Ok(Self { info, inner: BackendEngine::NemotronTranscribe30BCuda(e) });
-                }
-                ModelFamily::Whisper => {
-                    let q = CohereQuant::from_str(quant_s)?;
-                    let e = cuda::WhisperCuda::load(dir, q, device)?;
-                    return Ok(Self { info, inner: BackendEngine::WhisperCuda(e) });
-                }
+        if device.is_some() {
+            #[cfg(feature = "cuda")]
+            {
+                let inner = load_cuda_engine(&info, dir, quant_s, device)?;
+                return Ok(Self { info, inner });
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "gpu"))]
+            {
+                let _ = device;
+                let inner = load_vulkan_engine(&info, dir, quant_s)?;
+                return Ok(Self { info, inner });
+            }
+            #[cfg(not(any(feature = "cuda", feature = "gpu")))]
+            {
+                let _ = device;
+                bail!("explicit GPU device requested but lunatic-asr was built without a GPU backend; use --device cpu");
             }
         }
 
-        #[cfg(all(feature = "cuda", not(feature = "gpu")))]
-        unreachable!();
-
+        #[cfg(feature = "cuda")]
+        let cuda_device = cuda_asr_device();
+        #[cfg(not(feature = "cuda"))]
+        let cuda_device: Option<usize> = None;
+        let cuda_ready = cuda_device.is_some();
         #[cfg(feature = "gpu")]
-        {
-            let _ = device;
-            let gpu = vk::Gpu::new()?;
-            let inner = match info.family {
-                ModelFamily::CohereTranscribe => {
-                    let q = CohereQuant::from_str(quant_s)?;
-                    BackendEngine::Cohere(model::cohere_asr_gpu::CohereAsrGpu::load(&gpu, dir, q)?, gpu)
-                }
-                ModelFamily::NemotronAsr => {
-                    let q = WeightFmt::from_str(quant_s)?;
-                    BackendEngine::Nemotron(model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, dir, q)?, gpu)
-                }
-                ModelFamily::NemotronTranscribe30B => {
-                    bail!("Nemotron 3.5 Transcribe 30B-A4B requires an NVIDIA CUDA GPU (--features cuda)")
-                }
-                ModelFamily::Whisper => {
-                    let q = CohereQuant::from_str(quant_s)?;
-                    BackendEngine::Whisper(model::whisper_gpu::WhisperGpu::load(&gpu, dir, q)?, gpu)
-                }
+        let gpu_ready = gpu_asr_available();
+        #[cfg(not(feature = "gpu"))]
+        let gpu_ready = false;
+        let nano_compatible = info.family == ModelFamily::CohereTranscribe
+            && match CohereAsrConfig::from_dir(dir) {
+                Ok(cfg) => model::cohere_asr_cpu::CohereAsrCpu::supports_auto_fallback(&cfg),
+                Err(_) => false,
             };
-            Ok(Self { info, inner })
-        }
-
-        #[cfg(not(any(feature = "gpu", feature = "cuda")))]
-        {
-            let _ = (quant_s, device);
-            bail!("lunatic-asr built without any GPU backend; enable `metal`, `vulkan`, `gpu`, or `cuda`")
+        match choose_auto_backend(info.family, nano_compatible, cuda_ready, gpu_ready) {
+            AutoChoice::Cuda => {
+                #[cfg(feature = "cuda")]
+                {
+                    let inner = load_cuda_engine(&info, dir, quant_s, cuda_device)?;
+                    return Ok(Self { info, inner });
+                }
+                #[cfg(not(feature = "cuda"))]
+                unreachable!()
+            }
+            AutoChoice::Gpu => {
+                #[cfg(feature = "gpu")]
+                {
+                    let inner = load_vulkan_engine(&info, dir, quant_s)?;
+                    return Ok(Self { info, inner });
+                }
+                #[cfg(not(feature = "gpu"))]
+                unreachable!()
+            }
+            AutoChoice::Cpu => {
+                let q = CohereQuant::from_str(quant_s)?;
+                let e = model::cohere_asr_cpu::CohereAsrCpu::load(dir, q)?;
+                Ok(Self { info, inner: BackendEngine::CohereCpu(e) })
+            }
+            AutoChoice::Unsupported => {
+                if info.family == ModelFamily::CohereTranscribe {
+                    bail!(
+                        "no ASR-capable GPU available for Cohere Transcribe 2.0; CPU auto-fallback is validated only for Cohere Transcribe 2.0 Nano — pass --device cpu (or call AsrEngine::load_cpu) to force the CPU engine"
+                    );
+                }
+                bail!(
+                    "no ASR-capable GPU available for {} (CPU backend supports Cohere Transcribe 2.0 only)",
+                    info.family.as_str()
+                );
+            }
         }
     }
 
@@ -440,6 +599,9 @@ impl AsrEngine {
         }
         let lang = opts.language.as_deref();
         match &mut self.inner {
+            BackendEngine::CohereCpu(e) => {
+                e.transcribe(pcm_16k_mono, lang, &opts.mode, opts.punctuation, opts.max_tokens)
+            }
             #[cfg(feature = "cuda")]
             BackendEngine::CohereCuda(e) => {
                 e.transcribe(pcm_16k_mono, lang, &opts.mode, opts.punctuation, opts.max_tokens)
@@ -464,8 +626,6 @@ impl AsrEngine {
             BackendEngine::Whisper(e, gpu) => {
                 e.transcribe(gpu, pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens)
             }
-            #[cfg(not(any(feature = "gpu", feature = "cuda")))]
-            _ => unreachable!(),
         }
     }
 
@@ -517,6 +677,38 @@ mod tests {
         for device in devices().into_iter().filter(|d| d.backend == BackendKind::Vulkan) {
             assert!(probes[device.id].supports_asr);
         }
+    }
+
+    #[test]
+    fn choose_auto_backend_rules() {
+        use super::{choose_auto_backend, AutoChoice};
+        assert!(matches!(choose_auto_backend(ModelFamily::CohereTranscribe, true, false, false), AutoChoice::Cpu));
+        assert!(matches!(choose_auto_backend(ModelFamily::CohereTranscribe, true, true, false), AutoChoice::Cuda));
+        assert!(matches!(choose_auto_backend(ModelFamily::CohereTranscribe, true, false, true), AutoChoice::Gpu));
+        assert!(matches!(choose_auto_backend(ModelFamily::CohereTranscribe, false, false, false), AutoChoice::Unsupported));
+        assert!(matches!(choose_auto_backend(ModelFamily::Whisper, false, false, false), AutoChoice::Unsupported));
+    }
+
+    #[test]
+    fn cuda_preflight_picks_capable_device_and_honors_env() {
+        let caps = [Some((7, 5)), Some((8, 6)), Some((12, 0))];
+        assert_eq!(select_cuda_ordinal(&caps, None), Some(1));
+        assert_eq!(select_cuda_ordinal(&caps, Some("2")), Some(2));
+        assert_eq!(select_cuda_ordinal(&caps, Some("0")), None);
+        assert_eq!(select_cuda_ordinal(&caps, Some("9")), None);
+        assert_eq!(select_cuda_ordinal(&caps, Some("x")), None);
+        assert_eq!(select_cuda_ordinal(&[Some((7, 5))], None), None);
+    }
+
+    #[test]
+    fn cpu_family_rejects_non_cohere() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "nemotron3_5_asr"}"#).unwrap();
+        let err = match AsrEngine::load_cpu(dir.path(), None) {
+            Ok(_) => panic!("expected non-Cohere rejection"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Cohere Transcribe 2.0 only"), "unexpected error: {err}");
     }
 
     #[test]

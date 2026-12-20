@@ -206,7 +206,7 @@ enum PrefillOp {
     KvPrep { pi: usize, pc_base: PcInkKvPrep, seq_kv_pages: u32, gx: u32, bar: bool },
     ShortConv { pi: usize, pi_seg: usize, e: u32, st_off: u32, flags: u32, sc: f32, bar: bool },
     MoeGroup { pi: usize, bar: bool },
-    MoeGemm { pi: usize, push: Vec<u8>, gx: u32, bar: bool },
+    MoeGemm { pi: usize, push: Vec<u8>, gx: u32, nvfp4: bool, bar: bool },
     MiscDense { pi: usize, push: Vec<u8>, gx: u32, mul8: bool, bar: bool },
     AttnPrefill { pi: usize, pi_ragged: usize, pc_base: PcInkAttn, seq_kv_pages: u32, gx: u32, bar: bool },
     FillZero { bi: usize, words_per_tok: u32, bar: bool },
@@ -1780,6 +1780,11 @@ impl InklingGpu {
     /// Snapshot the prefill-written state (conv, SWA ring, full-attn rows `[0, p)`, draft).
     fn snapshot_prefix(&self, gpu: &Gpu, draft: Option<&DsparkGpu>, tokens: &[u32]) -> Result<InklingPrefixEntry> {
         let p = tokens.len();
+        anyhow::ensure!(
+            p <= self.ctx as usize,
+            "prefix snapshot length {p} exceeds ctx {}",
+            self.ctx
+        );
         let kvw2 = self.kvw2_u64();
         let mut conv = vec![0u8; self.conv_state_bytes];
         gpu.read_buf(&self.keep[self.i_conv_state], &mut conv)?;
@@ -2135,6 +2140,34 @@ impl InklingGpu {
         let i_tiles = alloc_f32(&mut bufs, gpu, 1 + max_tiles * 3)?;
         let i_sorted = alloc_f32(&mut bufs, gpu, t_cap * k_exp)?;
         let is_gemm_moe_fmt = |c: Canonical| -> bool {
+            // Every integer/misc expert format handled by the batched MoE GEMM (`gemm_misc_moe`).
+            // BF16/F16 stay on the `gemv_id_misc` fallback (they need float weights).
+            matches!(
+                c,
+                Canonical::Nvfp4
+                    | Canonical::Q5_0
+                    | Canonical::Iq4Nl
+                    | Canonical::Iq4Xs
+                    | Canonical::Q4K
+                    | Canonical::Q5K
+                    | Canonical::Q8
+                    | Canonical::Q6K
+                    | Canonical::Q2K
+                    | Canonical::Iq3S
+                    | Canonical::Q3K
+                    | Canonical::Q4_0
+                    | Canonical::Q4_1
+                    | Canonical::Q5_1
+                    | Canonical::Iq3Xxs
+                    | Canonical::Iq2S
+                    | Canonical::Iq2Xs
+                    | Canonical::Iq2Xxs
+                    | Canonical::Iq1S
+                    | Canonical::Iq1M
+            )
+        };
+        // RDNA3 WMMA (`gemm_misc_moe_wmma`) + fused SiTU / atomic down only cover FMT 0..=7.
+        let is_wmma_gemm_fmt = |c: Canonical| -> bool {
             matches!(
                 c,
                 Canonical::Nvfp4
@@ -2148,8 +2181,8 @@ impl InklingGpu {
                     | Canonical::Q2K
             )
         };
-        let has_ext_gu = self.phys_layers.iter().any(|pl| !is_gemm_moe_fmt(pl.gu_exps.2));
-        let has_ext_dn = self.phys_layers.iter().any(|pl| !is_gemm_moe_fmt(pl.dn_exps.2));
+        let has_ext_gu = self.phys_layers.iter().any(|pl| !is_wmma_gemm_fmt(pl.gu_exps.2));
+        let has_ext_dn = self.phys_layers.iter().any(|pl| !is_wmma_gemm_fmt(pl.dn_exps.2));
         let fuse_gu_situ = gpu.coop_mat_i8_rdna3 && !has_ext_gu;
         let i_gu_out = alloc_f32(&mut bufs, gpu, if fuse_gu_situ { 1 } else { t_cap * k_exp * 2 * n_ff })?;
         let i_q8_mid = alloc_f32(&mut bufs, gpu, t_cap * k_exp * (n_ff / 4))?;
@@ -2551,7 +2584,7 @@ impl InklingGpu {
                     )
                 };
                 let p_gu = push_pipe(&mut pipes, pipe_gemm_nvfp4_moe(gpu, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], ws_buf, rw_buf, out_buf)?);
-                ops.push(PrefillOp::MoeGemm { pi: p_gu, push: bytemuck::bytes_of(&gu_pc).to_vec(), gx: ((2 * n_ff) as u32).div_ceil(tn_nv), bar: true });
+                ops.push(PrefillOp::MoeGemm { pi: p_gu, push: bytemuck::bytes_of(&gu_pc).to_vec(), gx: ((2 * n_ff) as u32).div_ceil(tn_nv), nvfp4: true, bar: true });
             } else if is_gemm_moe_fmt(gu_c) {
                 let fmt = misc_fmt(gu_c)?;
                 let nb = (e / gu_c.block_elems() as usize) as u32;
@@ -2580,11 +2613,11 @@ impl InklingGpu {
                         },
                     )
                 };
-                let p_gu = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], rw_buf, out_buf, gu_pc.apply_rw)?);
-                ops.push(PrefillOp::MoeGemm { pi: p_gu, push: bytemuck::bytes_of(&gu_pc).to_vec(), gx: ((2 * n_ff) as u32).div_ceil(64), bar: true });
+                let p_gu = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[gu_ci], &self.keep[gu_pi], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_tiles], &bufs[i_sorted], rw_buf, out_buf, gu_pc.apply_rw, tab)?);
+                ops.push(PrefillOp::MoeGemm { pi: p_gu, push: bytemuck::bytes_of(&gu_pc).to_vec(), gx: ((2 * n_ff) as u32).div_ceil(64), nvfp4: false, bar: true });
             } else {
-                // Extended expert formats (`Q4_0`, `Q4_1`, `Q5_1`, `Q3_K`, `IQ1_*`, `IQ2_*`, `IQ3_*`, `BF16`, `F16`):
-                // `gemv_id_misc` (`apply_rw == 0` -> `act_slot = slot >> 3 = tok`) handles `T * 8` slots natively!
+                // Extended expert formats (`BF16`, `F16`) stay on the decode kernel: `gemv_id_misc`
+                // (`apply_rw == 0` -> `act_slot = slot >> 3 = tok`) handles `T * 8` slots natively.
                 let fmt = misc_fmt(gu_c)?;
                 let nb = if matches!(gu_c, Canonical::Bf16 | Canonical::F16) {
                     (e / 32) as u32
@@ -2643,13 +2676,13 @@ impl InklingGpu {
                 let ws_buf = dn_sc.map(|idx| &self.keep[idx]).unwrap_or(ones_ws);
                 let p_dn = push_pipe(&mut pipes, pipe_gemm_nvfp4_moe(gpu, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], ws_buf, &bufs[i_exp_w], &bufs[i_dn_out])?);
                 let pc = PcNvfp4Id { n_rows: e as u32, n_blocks64: (n_ff / 64) as u32, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: dn_rw_mode };
-                ops.push(PrefillOp::MoeGemm { pi: p_dn, push: bytemuck::bytes_of(&pc).to_vec(), gx: (e as u32).div_ceil(tn_nv), bar: true });
+                ops.push(PrefillOp::MoeGemm { pi: p_dn, push: bytemuck::bytes_of(&pc).to_vec(), gx: (e as u32).div_ceil(tn_nv), nvfp4: true, bar: true });
             } else if is_gemm_moe_fmt(dn_c) {
                 let fmt = misc_fmt(dn_c)?;
                 let nb = (n_ff / dn_c.block_elems() as usize) as u32;
-                let p_dn = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], &bufs[i_exp_w], &bufs[i_dn_out], dn_rw_mode)?);
+                let p_dn = push_pipe(&mut pipes, pipe_gemm_misc_moe(gpu, fmt, &self.keep[dn_ci], &self.keep[dn_pi], &bufs[i_q8_mid], &bufs[i_sa_mid], &bufs[i_tiles], &bufs[i_sorted], &bufs[i_exp_w], &bufs[i_dn_out], dn_rw_mode, tab)?);
                 let pc = PcIdMisc { n_rows: e as u32, n_blocks: nb, act_stride_u32: (n_ff / 4) as u32, sa_stride: (n_ff / 32) as u32, apply_rw: dn_rw_mode };
-                ops.push(PrefillOp::MoeGemm { pi: p_dn, push: bytemuck::bytes_of(&pc).to_vec(), gx: (e as u32).div_ceil(64), bar: true });
+                ops.push(PrefillOp::MoeGemm { pi: p_dn, push: bytemuck::bytes_of(&pc).to_vec(), gx: (e as u32).div_ceil(64), nvfp4: false, bar: true });
             } else {
                 let fmt = misc_fmt(dn_c)?;
                 let nb = if matches!(dn_c, Canonical::Bf16 | Canonical::F16) {
@@ -2794,6 +2827,14 @@ impl InklingGpu {
         if tokens.is_empty() {
             return Ok((None, 0.0));
         }
+        anyhow::ensure!(
+            (pos0 as usize)
+                .checked_add(tokens.len())
+                .is_some_and(|end| end <= self.ctx as usize),
+            "prefill length {} at pos {pos0} exceeds ctx {}",
+            tokens.len(),
+            self.ctx
+        );
         let p = self.ensure_prefill_plan(gpu)?;
         let e = self.cfg.n_embd;
         let mut total_secs = 0.0f64;
@@ -2992,6 +3033,12 @@ impl InklingGpu {
             if ids.is_empty() {
                 bail!("empty prompt in prefill_ragged_slots");
             }
+            anyhow::ensure!(
+                ids.len() <= self.ctx as usize,
+                "prompt length {} exceeds ctx {}",
+                ids.len(),
+                self.ctx
+            );
             if slot >= self.n_seq_slots {
                 bail!("slot {slot} >= n_seq_slots {}", self.n_seq_slots);
             }
@@ -3177,10 +3224,10 @@ impl InklingGpu {
         for (idx, op) in p.ops.iter().enumerate() {
             let tag = match op {
                 PrefillOp::Gemm { n_blocks, .. } => if *n_blocks >= 32 { "gemm_q8" } else { "gemm_kq" },
-                PrefillOp::MoeGemm { pi, push, .. } => {
+                PrefillOp::MoeGemm { push, nvfp4, .. } => {
                     let apply_rw = u32::from_le_bytes(push[16..20].try_into().unwrap());
                     let is_gu = apply_rw == 0 || apply_rw == 3;
-                    if p.pipes[*pi].n_bufs == 9 {
+                    if *nvfp4 {
                         if is_gu { "moe_nvfp4_gu" } else { "moe_nvfp4_dn" }
                     } else if is_gu {
                         "moe_misc_gu"
@@ -3253,6 +3300,13 @@ impl InklingGpu {
         if n_tok == 0 || embds.len() != n_tok * e {
             return Ok((None, 0.0));
         }
+        anyhow::ensure!(
+            (pos0 as usize)
+                .checked_add(n_tok)
+                .is_some_and(|end| end <= self.ctx as usize),
+            "multimodal prefill length {n_tok} at pos {pos0} exceeds ctx {}",
+            self.ctx
+        );
         let p = self.ensure_prefill_plan(gpu)?;
         let mut total_secs = 0.0f64;
         let mut offset = 0usize;
@@ -3313,6 +3367,11 @@ impl InklingGpu {
                 crate::vision::InputSegment::Image(img) => img.n_tokens,
             })
             .sum();
+        anyhow::ensure!(
+            total <= self.ctx as usize,
+            "multimodal prompt length {total} exceeds ctx {}",
+            self.ctx
+        );
         let mut out = vec![0.0f32; total * e];
         let mut cur = 0usize;
         for seg in segs {
@@ -3597,6 +3656,12 @@ impl InklingGpu {
         if prompt.is_empty() {
             return Ok(Vec::new());
         }
+        anyhow::ensure!(
+            prompt.len() <= self.ctx as usize,
+            "prompt length {} exceeds ctx {}",
+            prompt.len(),
+            self.ctx
+        );
         let prefix = self.restore_prefix_or_reset(gpu, None, prompt)?;
         let suffix = &prompt[prefix..];
         let mut rng = Rng::new(sample.map(|(_, s)| s).unwrap_or(1));
@@ -3705,6 +3770,12 @@ impl InklingGpu {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, SpecStats)> {
         let mut stats = SpecStats::default();
+        anyhow::ensure!(
+            prompt.len() <= self.ctx as usize,
+            "prompt length {} exceeds ctx {}",
+            prompt.len(),
+            self.ctx
+        );
         if prompt.is_empty() || max_new == 0 {
             return Ok((Vec::new(), stats));
         }

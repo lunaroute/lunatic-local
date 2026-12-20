@@ -374,8 +374,10 @@ pub fn pipe_gemm_misc_moe(
     r_weight: &Buf,
     out: &Buf,
     apply_rw: u32,
+    tab: &Buf,
 ) -> Result<Pipe> {
-    // `LUNATIC_MISC_MOE_NATIVE` (default ON): native Metal `simdgroup_matrix` kernel for FMT 0..=5 + apply_rw 0/1.
+    // `LUNATIC_MISC_MOE_NATIVE` (default ON): native Metal `simdgroup_matrix` kernel for the
+    // formats it implements (FMT 0..=5 plus the IQ/K/Q4/Q5 extended formats 8..=18) with apply_rw 0/1.
     // `=0` reverts to the SPIRV-Cross path for all formats (restores the pre-native numerics/canaries).
     static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let native = *NATIVE.get_or_init(|| {
@@ -383,7 +385,10 @@ pub fn pipe_gemm_misc_moe(
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true)
     });
-    if gpu.coop_mat_i8_rdna3 {
+    // IQ codebook tables are only read by FMT 8/13..=18; the binding is passed for every format so
+    // all backends share one pipeline ABI.
+    if gpu.coop_mat_i8_rdna3 && fmt <= 7 {
+        // RDNA3 WMMA variant still implements FMT 0..=7 (and the fused-SiTU/atomic apply_rw modes).
         gpu.new_pipe_sg(
             GEMM_MISC_MOE_WMMA_SPV,
             &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
@@ -392,20 +397,21 @@ pub fn pipe_gemm_misc_moe(
             &[(0, fmt)],
             Some(32),
         )
-    } else if native && fmt <= 5 && apply_rw <= 1 {
-        // Native Metal kernel on macOS (SPIRV-Cross elsewhere); both are correct for FMT 0..=5.
+    } else if cfg!(target_os = "macos") && native && (fmt <= 5 || (8..=18).contains(&fmt)) && apply_rw <= 1 {
+        // Native Metal kernel on macOS (SPIRV-Cross elsewhere).
         gpu.new_pipe(
             GEMM_MISC_MOE_SPV,
-            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
+            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out, tab],
             20,
             128,
             &[(0, fmt)],
         )
     } else {
-        // SPIRV-Cross fallback (Q6_K / Q2_K split-halves scales, fused SiTU, atomic down).
+        // SPIRV-Cross fallback on macOS (Q6_K / Q2_K split-halves scales, fused SiTU, atomic down),
+        // and the direct Vulkan path on Linux (incl. RDNA3 extended formats).
         gpu.new_pipe(
             GEMM_MISC_MOE_SC_SPV,
-            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
+            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out, tab],
             20,
             256,
             &[(0, fmt)],
