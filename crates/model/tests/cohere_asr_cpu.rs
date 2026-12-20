@@ -423,8 +423,8 @@ fn scalar_vs_simd_end_to_end_parity() {
         let words = tm.words.clone();
         (text, tm, words)
     };
-    let best_env = if std::env::consts::ARCH == "x86_64"
-        && std::is_x86_feature_detected!("avx2")
+    #[cfg(target_arch = "x86_64")]
+    let best_env = if std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("fma")
         && std::is_x86_feature_detected!("f16c")
     {
@@ -432,6 +432,8 @@ fn scalar_vs_simd_end_to_end_parity() {
     } else {
         None
     };
+    #[cfg(not(target_arch = "x86_64"))]
+    let best_env: Option<&str> = None;
     let (simd_text, simd_tm, simd_words) = {
         let _g = ENV_LOCK.lock().unwrap();
         if let Some(v) = best_env {
