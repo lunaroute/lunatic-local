@@ -228,20 +228,35 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
   values keep existing behavior. Update usage/help strings to `--device <N|cpu>` and mention
   CPU ASR. `cargo build --release --no-default-features --features cpu --bin lunatic-local`
   must work on a non-Vulkan host.
-- `catalog.rs`: add `BackendKind::Cpu` and an `x86-cpu` hardware target (x86_64 CPU,
-  AVX2/FMA baseline + AVX-512 dispatch, Cohere Nano only). Add `x86-cpu` only to Cohere Nano's
-  quant presets (q4_1, hybrid, q8_0, f16); Full/Whisper/Nemotron stay GPU-only.
-- `probe.rs`: detect CPU ASR path (x86_64 with AVX2+FMA+F16C; report AVX-512 when present)
-  and expose it in JSON/text. On a host with a matched GPU target that lacks
-  `supports_asr` (or has no matched GPU), keep the GPU as `matched_target` so GPU/LLM rows,
-  existing fields and tests are unchanged, but evaluate the ASR section against the
-  `x86-cpu` target and a system-RAM budget (prefer available RAM, else total). ASR rows are
-  then Cohere Nano CPU rows with CPU hints/notes, and the JSON `host` object records the CPU
-  SIMD path. On a CPU-only host (no GPU matched), detection may match `x86-cpu` directly so
-  `probe` shows the ASR rows and no GPU target. On GPU-ASR hosts keep existing GPU rows and
-  add a note that CPU is also available. Non-x86/older hosts without the AVX2 baseline are
-  not listed as runnable in `probe` (scalar fallback remains reachable via `--device cpu`
-  and is noted as slow).
+- `catalog.rs`: add `BackendKind::Cpu`, `MemoryModel::SystemRam` (label "System RAM") and
+  an `x86-cpu` hardware target (x86_64 CPU, AVX2/FMA baseline + AVX-512 dispatch, Cohere
+  Nano only). Add `x86-cpu` only to Cohere Nano's quant presets (q4_1, hybrid, q8_0, f16);
+  Full/Whisper/Nemotron stay GPU-only. Catalog tests cover `--hardware x86-cpu --type asr`
+  (only Cohere Nano presets) and `memory_model` serialization.
+- `probe.rs`: detect CPU ASR support (x86_64 with AVX2+FMA+F16C; report AVX-512 when
+  present) into new `HostInfo` fields (e.g. `cpu_asr: bool`, `cpu_simd: Option<String>`,
+  `cpu_threads: usize`), exposed in JSON as `host.cpu_asr = {supported, simd, threads,
+  target_id: "x86-cpu", budget_gib}`. Do not route CPU through the GPU-only
+  `primary_gpus()`/`supported_tp_degrees()`/`budget_per_gpu_gib()` helpers and do not let
+  `evaluate_fit()` return early when there is no GPU target or no TP degrees.
+  - Keep existing GPU `evaluate_fit` rows for LLM/GPU-ASR cases unchanged (preserve existing
+    probe tests and `matched_target` semantics).
+  - Add a separate ASR CPU evaluation pass whenever the host has `cpu_asr` and the primary
+    GPU does not support ASR (no GPU, or `supports_asr=false`): evaluate ASR models/quants
+    whose `hardware_ids` contain `x86-cpu` with `tp = 1` and a system-RAM budget
+    (`ram_available_gib.or(ram_total_gib)`), using the same `estimate_mem_gib` and
+    `FitStatus` thresholds. `FitEntry` carries an optional/target id so JSON ASR rows can
+    identify `x86-cpu` without changing GPU row shape beyond additive fields.
+  - `render_probe`: on a CPU-only host (`matched_target_id == None`, `cpu_asr == true`) do
+    not return early before ASR; print the host/CPU note and the ASR table with CPU rows.
+    On a GPU host whose GPU lacks `supports_asr`, keep showing LLM rows and show the CPU
+    ASR rows instead of the current hard "ASR unavailable" continuation. On GPU-ASR hosts
+    keep existing GPU ASR rows and add a note that `--device cpu` is also available.
+  - Non-x86/older hosts without the AVX2 baseline are not listed as runnable in `probe`
+    (scalar fallback remains reachable via `--device cpu` and is noted as slow).
+  - Add probe unit tests for: CPU-only host (Nano rows runnable + RAM budget + JSON
+    `host.cpu_asr`), GPU host with `supports_asr=false` (LLM rows preserved, CPU ASR rows
+    shown), and GPU-ASR host (existing rows/fields unchanged).
 - Docs: update `AGENTS.md` (ASR section: CPU mode, `--device cpu`, quant/threads/env, probe),
   `README.md` (ASR support line), `crates/lunatic-asr` docs, `recipes/asr-arc-b390.md`
   ("no CPU fallback" sentence), and add a short
@@ -279,7 +294,8 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
 - Auto fallback may use the scalar path on non-AVX2/non-x86 hosts; it logs the path. `probe`
   only advertises the `x86-cpu` target on x86_64 with AVX2+FMA+F16C.
 - On a GPU host without `supports_asr`, `probe` keeps the GPU as `matched_target` and
-  switches only the ASR section to the `x86-cpu` target with a RAM budget.
+  adds CPU ASR rows from the `x86-cpu` target with a RAM budget via a separate ASR pass (not
+  the GPU TP helpers); CPU-only hosts render the ASR table instead of early-returning.
 
 ## What's left to the builder
 
