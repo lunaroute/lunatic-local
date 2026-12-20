@@ -763,6 +763,7 @@ impl QscLinear {
                 Canonical::Iq3S if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3s_128x128", 128u32, 128u32)),
                 Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3xxs_128x128", 128u32, 128u32)),
                 Canonical::Iq4Nl if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_iq4nl_128x128", 128u32, 128u32)),
+                Canonical::Q5_0 if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_128x128", 128u32, 128u32)),
                 Canonical::Iq2Xxs if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_128x128", 128u32, 128u32)),
                 Canonical::Iq1S if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1s_128x128", 128u32, 128u32)),
                 Canonical::Iq2S if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2s_128x128", 128u32, 128u32)),
@@ -914,6 +915,138 @@ impl QscLinear {
         Ok(true)
     }
 
+    /// Batch-invariant prequant launch (used by `NemotronDecisionCuda`): locks ONE fixed kernel
+    /// and a `(N, K)`-only `split_k` (independent of `m`!) so `Q = 1` and `Q = N` share identical
+    /// accumulation trees (`0.000000` JevBench BAT invariance!) while saturating all SMs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_prequant_bat_invariant(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        mode: i32,
+        splitk_scratch: Option<(u64, usize)>,
+    ) -> Result<()> {
+        if m == 0 || self.rows == 0 {
+            return Ok(());
+        }
+        let is_scalar = matches!(self.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16);
+        let (x_ptr, ds_ptr, x_is_q8) = if is_scalar {
+            (x_bf16_ptr, 0, 0)
+        } else {
+            ensure!(self.cols % 16 == 0, "QscLinear cols {} must be divisible by 16", self.cols);
+            (x_q8_ptr, x_ds_ptr, 1)
+        };
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x: x_ptr,
+            x_q8_ds: ds_ptr,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            out: out_ptr,
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode,
+            softcap: 0.0,
+            unpadded_n: 0,
+            x_is_q8,
+        };
+        if !is_scalar && kernels.sm.has_imma_s8() && x_is_q8 != 0 {
+            let kimma32 = match self.canonical {
+                Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_128x128"),
+                Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_128x128"),
+                Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_128x128"),
+                Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q6k_128x128"),
+                Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_128x128"),
+                Canonical::Q5_0 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q5_0_128x128"),
+                Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq3s_128x128"),
+                Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq3xxs_128x128"),
+                Canonical::Iq4Nl if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_iq4nl_128x128"),
+                Canonical::Iq2Xxs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq2xxs_128x128"),
+                Canonical::Iq1S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1s_128x128"),
+                Canonical::Iq2S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq2s_128x128"),
+                Canonical::Iq2Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq2xs_128x128"),
+                Canonical::Iq1M if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1m_128x128"),
+                Canonical::Q3K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q3k_128x128"),
+                Canonical::Q2K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q2k_128x128"),
+                Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_nvfp4_128x128"),
+                _ => None,
+            };
+            if let Some(kname) = kimma32 {
+                let gn = (self.rows as u32).div_ceil(128);
+                let gm = (m as u32).div_ceil(128);
+                // Strictly `(N, K)`-dependent `split_k` (never depends on `m`!) so Q=1 and Q=N
+                // accumulate in bit-identical order while saturating all SMs (narrow w_k/w_v/w_q/w_o/w_down AND w_gate/w_up)!
+                let max_sk = ((self.cols / 128).max(1) / 2).clamp(1, 16) as u32;
+                let want_sk = if gn <= 16 {
+                    16u32.min(max_sk)
+                } else if gn <= 32 {
+                    8u32.min(max_sk)
+                } else if gn <= 128 {
+                    2u32.min(max_sk)
+                } else {
+                    1u32
+                };
+                let (sk, sp_ptr) = if want_sk > 1 {
+                    if let Some((ptr, bytes)) = splitk_scratch {
+                        let need = m.saturating_mul(self.rows).saturating_mul(4).saturating_mul(want_sk as usize);
+                        if ptr != 0 && bytes >= need { (want_sk, ptr) } else { (1u32, out_ptr) }
+                    } else { (1u32, out_ptr) }
+                } else { (1u32, out_ptr) };
+                la.out = sp_ptr;
+                la.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8);
+                unsafe {
+                    kernels.launch(kname, &LaunchConfig::new([gm, gn, sk], [256, 1, 1], stream), &mut la)?;
+                }
+                if sk > 1 {
+                    let total = (m * self.rows) as i32;
+                    let mut ra = QscSplitKReduceArgs {
+                        partials: sp_ptr,
+                        out: out_ptr,
+                        total_elems: total,
+                        split_k: sk as i32,
+                        mode,
+                        unpadded_n: 0,
+                        n: self.rows as i32,
+                        softcap: 0.0,
+                    };
+                    unsafe {
+                        kernels.launch("qsc_splitk_reduce_f32", &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], stream), &mut ra)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if is_scalar && (self.cols & 63) == 0 {
+            let ksc = match self.canonical {
+                Canonical::Bf16 => Some("qsc_gemm_hmma_bf16_bf16_128x128"),
+                Canonical::F16 => Some("qsc_gemm_hmma_bf16_f16_128x128"),
+                Canonical::F32 => Some("qsc_gemm_hmma_bf16_f32_128x128"),
+                _ => None,
+            };
+            if let Some(kname) = ksc {
+                let gn = (self.rows as u32).div_ceil(128);
+                let gm = (m as u32).div_ceil(128);
+                la.mode = mode | (1 << 8);
+                return unsafe {
+                    kernels.launch(kname, &LaunchConfig::new([gm, gn, 1], [256, 1, 1], stream), &mut la)
+                };
+            }
+        }
+        let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(32), 1];
+        let kname = match self.canonical {
+            Canonical::Nvfp4 => "qsc_gemm_imma_nvfp4_64x32",
+            _ => "qsc_gemm_imma_64x32",
+        };
+        unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
+    }
+
     /// Launch using already-quantized `Q8_1_16` `(x_q8_ptr, x_ds_ptr)` (plus `x_bf16_ptr` for scalar weights),
     /// eliminating redundant `qsc_quant_x_q8_1_16` launches when multiple projections share one input!
     /// Uses `split_k = 1` (100% deterministic); call `launch_prequant_ex` with a dedicated scratch buffer
@@ -1011,6 +1144,83 @@ impl QscLinear {
                 kernels.launch("qsc_gemv_q6kp_m4", &pdl_cfg(grid, [128, 1, 1], stream, true), &mut la)
             };
         }
+        // Coalesced `L2::256B` BF16 GEMV for `9 <= m <= 16` (eliminates 87.5%-padded `128x128` HMMA on BF16 DFlash2 B=16!)
+        if (9..=16).contains(&m)
+            && self.canonical == Canonical::Bf16
+            && x_bf16_ptr != 0
+            && (self.cols & 7) == 0
+            && std::env::var("LUNATIC_COAL_M16").ok().as_deref() != Some("0")
+        {
+            la.x = x_bf16_ptr;
+            la.x_q8_ds = 0;
+            la.x_is_q8 = 0;
+            let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+            return unsafe {
+                kernels.launch("qsc_gemv_bf16_m16_coal", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+            };
+        }
+        // 100%-coalesced Swap-AB `IMMA.16832.S32.S8` verify GEMM for `9 <= m <= 16` (`284 TOPS` + coalesced GDDR6X!)
+        // (For `5 <= m <= 8`, zero-SMEM `qsc_gemv_*_m8_coal` wins by +25% via higher occupancy & zero sync!)
+        if (9..=16).contains(&m)
+            && kernels.sm.has_imma_s8()
+            && !is_scalar
+            && la.x_is_q8 != 0
+            && self.rows >= 1024
+            && std::env::var("LUNATIC_COAL_TC_M16").ok().as_deref() != Some("0")
+        {
+            let ktc = match self.canonical {
+                Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m16_tc"),
+                Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m16_tc"),
+                Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m16_tc"),
+                Canonical::Q8 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q8_m16_tc"),
+                Canonical::Iq4Nl if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_iq4nl_m16_tc"),
+                Canonical::Q5_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_0_m16_tc"),
+                _ => None,
+            };
+            if let Some(kname) = ktc {
+                let gn = (self.rows as u32).div_ceil(64);
+                return unsafe {
+                    kernels.launch(kname, &LaunchConfig::new([gn, 1, 1], [128, 1, 1], stream), &mut la)
+                };
+            }
+        }
+        // 100%-coalesced L2::256B verify GEMV fallback for `5 <= m <= 16` (`Q6_K`, narrow N < 1024, non-128 K)
+        if (5..=16).contains(&m)
+            && !is_scalar
+            && la.x_is_q8 != 0
+            && (self.cols & 31) == 0
+            && std::env::var("LUNATIC_COAL_M16").ok().as_deref() != Some("0")
+        {
+            let kcoal = if m <= 8 {
+                match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m8_coal"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m8_coal"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m8_coal"),
+                    Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m8_coal"),
+                    Canonical::Q8 => Some("qsc_gemv_q8_m8_coal"),
+                    Canonical::Iq4Nl => Some("qsc_gemv_iq4nl_m8_coal"),
+                    Canonical::Q5_0 => Some("qsc_gemv_q5_0_m8_coal"),
+                    _ => None,
+                }
+            } else {
+                match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m16_coal"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m16_coal"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m16_coal"),
+                    Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m16_coal"),
+                    Canonical::Q8 => Some("qsc_gemv_q8_m16_coal"),
+                    Canonical::Iq4Nl => Some("qsc_gemv_iq4nl_m16_coal"),
+                    Canonical::Q5_0 => Some("qsc_gemv_q5_0_m16_coal"),
+                    _ => None,
+                }
+            };
+            if let Some(kname) = kcoal {
+                let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+                return unsafe {
+                    kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                };
+            }
+        }
         if m <= 8 {
             let use_pdl = m <= 4;
             if is_scalar && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
@@ -1039,7 +1249,7 @@ impl QscLinear {
                 }
             }
             // Swap-AB `IMMA.16832` verify kernel for `5 <= m <= 8` (`256 <= rows <= 65536`, deterministic `split_k=1`!)
-            if m >= 5 && kernels.sm.has_imma_s8() && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536 {
+            if m >= 5 && m <= 8 && kernels.sm.has_imma_s8() && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536 {
                 let km8 = match self.canonical {
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m8"),
                     Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m8"),
@@ -1073,6 +1283,7 @@ impl QscLinear {
                     Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some("qsc_gemv_iq3xxs_m1"),
                     Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemv_iq3s_m1"),
                     Canonical::Iq4Nl => Some("qsc_gemv_iq4nl_m1"),
+                    Canonical::Q5_0 => Some("qsc_gemv_q5_0_m1"),
                     Canonical::Q2K if (self.cols & 255) == 0 => Some("qsc_gemv_q2k_m1"),
                     Canonical::Q3K if (self.cols & 255) == 0 => Some("qsc_gemv_q3k_m1"),
                     _ => None,
@@ -1111,6 +1322,12 @@ impl QscLinear {
                     (Canonical::Q6K, 2, _) if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_2r_m2_pf"),
                     (Canonical::Q6K, 3, _) if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_2r_m3_pf"),
                     (Canonical::Q6K, _, _) if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_2r_m4_pf"),
+                    (Canonical::Iq4Nl, 2, _) => Some("qsc_gemv_iq4nl_2r_m2_pf"),
+                    (Canonical::Iq4Nl, 3, _) => Some("qsc_gemv_iq4nl_2r_m3_pf"),
+                    (Canonical::Iq4Nl, _, _) => Some("qsc_gemv_iq4nl_2r_m4_pf"),
+                    (Canonical::Q5_0, 2, _) => Some("qsc_gemv_q5_0_2r_m2_pf"),
+                    (Canonical::Q5_0, 3, _) => Some("qsc_gemv_q5_0_2r_m3_pf"),
+                    (Canonical::Q5_0, _, _) => Some("qsc_gemv_q5_0_2r_m4_pf"),
                     _ => None,
                 };
                 if let Some(kname) = k2r_m {
@@ -1143,6 +1360,7 @@ impl QscLinear {
                     Canonical::Iq3Xxs => "qsc_gemv_iq3xxs_m4",
                     Canonical::Iq3S => "qsc_gemv_iq3s_m4",
                     Canonical::Iq4Nl => "qsc_gemv_iq4nl_m4",
+                    Canonical::Q5_0 => "qsc_gemv_q5_0_m4",
                     Canonical::Q2K => "qsc_gemv_q2k_m4",
                     Canonical::Q3K => "qsc_gemv_q3k_m4",
                     _ => "qsc_gemv_dp4a",

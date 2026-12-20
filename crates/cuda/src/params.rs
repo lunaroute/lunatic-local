@@ -1877,3 +1877,391 @@ pub struct AsrOpArgs {
 const _: () = assert!(std::mem::size_of::<AsrOpArgs>() == 88);
 
 impl_kargs!(AsrGemmArgs, AsrOpArgs);
+
+// ===================== NemoChonk (`Mistral 5` / `nc_*`) Kernel Argument Structs =====================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcEmbedWideArgs {
+    pub tokens: DPtr,      // const i32* [num_tokens]
+    pub embed_w: DPtr,     // const bf16* [vocab_size, dim]
+    pub streams_out: DPtr, // bf16* [num_tokens, num_residuals, dim]
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub num_residuals: i32,
+    pub vocab_size: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcEmbedWideArgs>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcWideResArgs {
+    pub streams: DPtr,         // bf16* [num_tokens, num_residuals, dim] (in-place updated if update != 0)
+    pub update: DPtr,          // const bf16* [num_tokens, dim] (0 to skip write)
+    pub extra_update: DPtr,    // const bf16* [num_tokens, dim] (optional second branch addend, e.g. shared_out)
+    pub write_logit: DPtr,     // const bf16* [num_residuals]
+    pub retention_logit: DPtr, // const bf16* [num_residuals] (0 => retention = 1.0)
+    pub read_logit1: DPtr,     // const bf16* [num_residuals] (0 to skip read 1)
+    pub norm_w1: DPtr,         // const bf16* [dim]
+    pub out1: DPtr,            // bf16* [num_tokens, dim]
+    pub read_logit2: DPtr,     // const bf16* [num_residuals] (0 to skip read 2)
+    pub norm_w2: DPtr,         // const bf16* [dim]
+    pub out2: DPtr,            // bf16* [num_tokens, dim]
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub num_residuals: i32,
+    pub max_forget: f32,
+    pub eps: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcWideResArgs>() == 112);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcClampRelu2Args {
+    pub inp: DPtr, // const bf16* [n_elems]
+    pub out: DPtr, // bf16* [n_elems]
+    pub n_elems: i32,
+    pub clamp_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<NcClampRelu2Args>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcLayerNormArgs {
+    pub inp: DPtr,    // const bf16* [rows, dim]
+    pub weight: DPtr, // const bf16* [dim]
+    pub bias: DPtr,   // const bf16* [dim]
+    pub out: DPtr,    // bf16* [rows, dim]
+    pub rows: i32,
+    pub dim: i32,
+    pub eps: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcLayerNormArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcGdpConvArgs {
+    pub proj_all: DPtr,   // const bf16* [num_tokens, proj_stride] (first conv_dim cols are Q|K|V)
+    pub conv_w: DPtr,     // const bf16* [conv_dim, 4]
+    pub conv_state: DPtr, // bf16* [conv_dim, 3] (rolling causal history)
+    pub qkv_out: DPtr,    // bf16* [num_tokens, conv_dim]
+    pub conv_ckpts: DPtr, // optional bf16* [num_tokens - 1, conv_dim, 3] (0 to skip)
+    pub num_tokens: i32,
+    pub conv_dim: i32,
+    pub proj_stride: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcGdpConvArgs>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcGdpPrepArgs {
+    pub qkv_conv: DPtr,    // const bf16* [num_tokens, conv_dim]
+    pub proj_all: DPtr,    // const bf16* [num_tokens, proj_stride]
+    pub a_log: DPtr,       // const bf16* [n_heads]
+    pub dt_bias: DPtr,     // const bf16* [n_heads]
+    pub prep_qk_out: DPtr, // f32* [num_tokens, n_heads, 4, 128] ([k0, k1, k2, q_scaled])
+    pub prep_gb_out: DPtr, // f32* [num_tokens, n_heads, 4] ([g, beta0, beta1, beta2])
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub proj_stride: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcGdpPrepArgs>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcGdpRecurArgs {
+    pub qkv_conv: DPtr,    // const bf16* [num_tokens, conv_dim]
+    pub proj_all: DPtr,    // const bf16* [num_tokens, proj_stride] (cols conv_dim.. hold gate|decay|beta)
+    pub a_log: DPtr,       // const bf16* [n_heads]
+    pub dt_bias: DPtr,     // const bf16* [n_heads]
+    pub o_norm_w: DPtr,    // const bf16* [n_heads * 64]
+    pub gdp_state: DPtr,   // f32* [n_heads * 8, 32, 32] (or [n_heads * 4, 64, 32])
+    pub o_raw_f32: DPtr,   // f32* [num_tokens, n_heads * 64] (pre-RMSNorm gated readout)
+    pub out: DPtr,         // bf16* [num_tokens, n_heads * 64]
+    pub state_ckpts: DPtr, // optional f32* [num_tokens - 1, n_heads * 8, 32, 32] (0 to skip)
+    pub prep_qk: DPtr,     // optional const f32* [num_tokens, n_heads, 4, 128] (0 => inline norm)
+    pub prep_gb: DPtr,     // optional const f32* [num_tokens, n_heads, 4] (0 => inline norm)
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub proj_stride: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 104);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaKvWriteArgs {
+    pub qkv: DPtr,             // const bf16* [num_tokens, (n_heads + 2) * head_dim]
+    pub iq_bf16: DPtr,         // const bf16* [num_tokens, dsa_n_heads * dsa_head_dim]
+    pub ik_weights_bf16: DPtr, // const bf16* [num_tokens, dsa_head_dim + dsa_n_heads]
+    pub k_norm_w: DPtr,        // const bf16* [dsa_head_dim]
+    pub k_norm_b: DPtr,        // const bf16* [dsa_head_dim]
+    pub kv_cache: DPtr,        // u8* [max_ctx, 528] (fp8_ds_mla) or bf16* [max_ctx, 512]
+    pub idx_cache: DPtr,       // u8* [max_ctx, 132]
+    pub iq_fp8_out: DPtr,      // u8* [num_tokens, dsa_n_heads * dsa_head_dim]
+    pub iw_scaled_out: DPtr,   // f32* [num_tokens, dsa_n_heads]
+    pub pos_ptr: DPtr,         // const i32* [1] (optional CUDA-Graph device pos; if 0 uses base_pos)
+    pub base_pos: i32,
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub dsa_n_heads: i32,
+    pub dsa_head_dim: i32,
+    pub fp8_kv_cache: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaKvWriteArgs>() == 112);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaIndexerScoreArgs {
+    pub iq_fp8: DPtr,     // const u8* [num_tokens, 4 * 128]
+    pub iw_scaled: DPtr,  // const f32* [num_tokens, 4]
+    pub idx_cache: DPtr,  // const u8* [max_ctx, 132]
+    pub scores_out: DPtr, // f32* [num_tokens, max_seq_kv]
+    pub pos_ptr: DPtr,    // const i32* [1] (0 => base_pos)
+    pub base_pos: i32,
+    pub num_tokens: i32,
+    pub max_seq_kv: i32,
+    pub dsa_n_heads: i32,
+    pub dsa_head_dim: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaIndexerScoreArgs>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaTopkArgs {
+    pub scores: DPtr,   // const f32* [num_tokens, score_stride]
+    pub topk_out: DPtr, // i32* [num_tokens, topk] (-1 padded)
+    pub pos_ptr: DPtr,  // const i32* [1] (0 => base_pos)
+    pub base_pos: i32,
+    pub num_tokens: i32,
+    pub score_stride: i32,
+    pub topk: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaTopkArgs>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaTopkParArgs {
+    pub scores: DPtr,    // const f32* [num_tokens, score_stride]
+    pub hist16: DPtr,    // u32* [num_tokens, 65536]
+    pub b16_state: DPtr, // i32* [num_tokens, 4] ([chosen_b16, write_cnt, tie_cnt, _])
+    pub tie_ords: DPtr,  // u32* [num_tokens, max_ties]
+    pub tie_idxs: DPtr,  // i32* [num_tokens, max_ties]
+    pub topk_out: DPtr,  // i32* [num_tokens, topk]
+    pub pos_ptr: DPtr,   // const i32* [1] (0 => base_pos)
+    pub base_pos: i32,
+    pub num_tokens: i32,
+    pub score_stride: i32,
+    pub topk: i32,
+    pub max_ties: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaTopkParArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaMqaArgs {
+    pub qkv: DPtr,          // const bf16* [num_tokens, qkv_stride]
+    pub kv_cache: DPtr,     // const u8* [max_ctx, 528] or const bf16* [max_ctx, 512]
+    pub topk_indices: DPtr, // const i32* [num_tokens, topk]
+    pub attn_out: DPtr,     // bf16* [num_tokens, n_heads * head_dim]
+    pub split_acc: DPtr,    // f32* [num_tokens, n_heads, num_splits, head_dim]
+    pub split_lse: DPtr,    // f32* [num_tokens, n_heads, num_splits, 2] ([m_max, l_sum])
+    pub pos_ptr: DPtr,      // const i32* [1]
+    pub base_pos: i32,
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub qkv_stride: i32,
+    pub topk: i32,
+    pub fp8_kv_cache: i32,
+    pub num_splits: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaMqaArgs>() == 96);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeRouterArgs {
+    pub gate_and_down: DPtr, // const bf16* [num_tokens, num_experts + latent_dim]
+    pub router_biases: DPtr, // const f32* [num_experts]
+    pub z_out: DPtr,         // f32* [num_tokens, latent_dim]
+    pub top_ids: DPtr,       // i32* [num_tokens, top_k]
+    pub top_weights: DPtr,   // f32* [num_tokens, top_k]
+    pub num_tokens: i32,
+    pub num_experts: i32,
+    pub latent_dim: i32,
+    pub top_k: i32,
+    pub routed_scale: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeRouterArgs>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeGroupBuildArgs {
+    pub top_ids: DPtr,        // const i32* [total_pairs]
+    pub expert_offsets: DPtr, // i32* [num_experts + 1]
+    pub sorted_pairs: DPtr,   // i32* [total_pairs] (pair = t * top_k + slot)
+    pub tile_map: DPtr,       // int2* [max_tiles] ({eid, start_offset_in_sorted})
+    pub num_tiles_out: DPtr,  // i32* [1]
+    pub total_pairs: i32,
+    pub num_experts: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeGroupBuildArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeActQuantArgs {
+    pub inp_f32: DPtr,   // const f32* [rows, cols]
+    pub out_e4m3: DPtr,  // u8* [rows, cols]
+    pub out_ue8m0: DPtr, // u8* [rows, cols / 32]
+    pub rows: i32,
+    pub cols: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeActQuantArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeMxfp4Args {
+    pub inp_f32: DPtr,        // const f32* ([M, in_dim] if is_w1==1 else [M * top_k, in_dim])
+    pub weights_u8: DPtr,     // const u8* [E, out_dim, in_dim / 2]
+    pub scales_u8: DPtr,      // const u8* [E, out_dim, in_dim / 32]
+    pub top_ids: DPtr,        // const i32* [M * top_k]
+    pub sorted_pairs: DPtr,   // const i32* [M * top_k] (grouped TC path)
+    pub expert_offsets: DPtr, // const i32* [E + 1] (grouped TC path)
+    pub tile_map: DPtr,       // const int2* [max_tiles] (grouped TC path)
+    pub num_tiles_ptr: DPtr,  // const i32* [1] (grouped TC path)
+    pub out_f32: DPtr,        // f32* [M * top_k, out_dim]
+    pub act_e4m3: DPtr,       // optional const u8* ([M, in_dim] or [M * top_k, in_dim]) (pre-quantized)
+    pub act_ue8m0: DPtr,      // optional const u8* ([M, in_dim/32] or [M * top_k, in_dim/32])
+    pub num_tokens: i32,
+    pub top_k: i32,
+    pub out_dim: i32,
+    pub in_dim: i32,
+    pub is_w1: i32,
+    pub clamp_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeMxfp4Args>() == 112);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcBf16QscaleMxfp8Args {
+    pub bf16_in: DPtr,   // const bf16* [rows, cols]
+    pub qscale_in: DPtr, // const f32* [rows, cols / 32]
+    pub e4m3_out: DPtr,  // u8* [rows, cols]
+    pub ue8m0_out: DPtr, // u8* [rows, cols / 32]
+    pub rows: i32,
+    pub cols: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcBf16QscaleMxfp8Args>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeReduceNormArgs {
+    pub partials_f32: DPtr, // const f32* [num_tokens, top_k, latent_dim]
+    pub top_weights: DPtr,  // const f32* [num_tokens, top_k]
+    pub norm_w: DPtr,       // const bf16* [latent_dim]
+    pub out_bf16: DPtr,     // bf16* [num_tokens, latent_dim]
+    pub num_tokens: i32,
+    pub top_k: i32,
+    pub latent_dim: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeReduceNormArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMtpFuseNormCatArgs {
+    pub tok_ids: DPtr,   // const i32* [num_tokens] (if 0, uses tok_slot)
+    pub embed_w: DPtr,   // const bf16* [vocab_size, dim]
+    pub hidden_in: DPtr, // const bf16* [num_tokens, dim]
+    pub norm_e_w: DPtr,  // const bf16* [dim]
+    pub norm_h_w: DPtr,  // const bf16* [dim]
+    pub cat_out: DPtr,   // bf16* [num_tokens, 2 * dim]
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub tok_slot: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<NcMtpFuseNormCatArgs>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcPlainAddRmsNormArgs {
+    pub residual: DPtr,     // bf16* [num_tokens, dim] (in-place updated: residual += add1 + add2)
+    pub add1: DPtr,         // const bf16* [num_tokens, dim]
+    pub add2: DPtr,         // const bf16* [num_tokens, dim] (optional 0)
+    pub norm_w: DPtr,       // const bf16* [dim]
+    pub normed_out: DPtr,   // bf16* [num_tokens, dim]
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub eps: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcPlainAddRmsNormArgs>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeDedupBuildArgs {
+    pub top_ids: DPtr,      // const i32* [total_pairs]
+    pub unique_eids: DPtr,  // i32* [total_pairs]
+    pub unique_cnts: DPtr,  // i32* [total_pairs]
+    pub unique_pairs: DPtr, // i32* [total_pairs * 4]
+    pub num_unique: DPtr,   // i32* [1]
+    pub total_pairs: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeDedupBuildArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeMxfp4DedupArgs {
+    pub inp_f32: DPtr,       // const f32* ([M, in_dim] if is_w1==1 else [M * top_k, in_dim])
+    pub weights_u8: DPtr,    // const u8* [E, out_dim, in_dim / 2]
+    pub scales_u8: DPtr,     // const u8* [E, out_dim, in_dim / 32]
+    pub unique_eids: DPtr,   // const i32* [M * top_k]
+    pub unique_cnts: DPtr,   // const i32* [M * top_k]
+    pub unique_pairs: DPtr,  // const i32* [M * top_k * 4]
+    pub num_unique_ptr: DPtr,// const i32* [1]
+    pub out_f32: DPtr,       // f32* [M * top_k, out_dim]
+    pub top_k: i32,
+    pub out_dim: i32,
+    pub in_dim: i32,
+    pub is_w1: i32,
+    pub clamp_scale: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeMxfp4DedupArgs>() == 88);
+
+impl_kargs!(
+    NcEmbedWideArgs,
+    NcWideResArgs,
+    NcClampRelu2Args,
+    NcLayerNormArgs,
+    NcGdpConvArgs,
+    NcGdpPrepArgs,
+    NcGdpRecurArgs,
+    NcDsaKvWriteArgs,
+    NcDsaIndexerScoreArgs,
+    NcDsaTopkArgs,
+    NcDsaTopkParArgs,
+    NcDsaMqaArgs,
+    NcMoeRouterArgs,
+    NcMoeGroupBuildArgs,
+    NcMoeActQuantArgs,
+    NcMoeMxfp4Args,
+    NcBf16QscaleMxfp8Args,
+    NcMoeReduceNormArgs,
+    NcMtpFuseNormCatArgs,
+    NcPlainAddRmsNormArgs,
+    NcMoeDedupBuildArgs,
+    NcMoeMxfp4DedupArgs
+);

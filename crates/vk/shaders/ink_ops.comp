@@ -56,6 +56,7 @@ const uint OP_ARGMAX_REDUCE     = 14u;
 const uint OP_DEPTH_MIX_NORM_Q  = 15u;
 const uint OP_ROUTER_DEDUP      = 16u;
 const uint OP_MOE_GROUP         = 17u;
+const uint OP_GATE_Q8_F32       = 18u;
 
 shared float sm[8];
 shared float sm_mix[8][6];
@@ -104,6 +105,15 @@ void warp_quant_store_b3_b4(float val, uint q8_blk_idx, uint sa_idx) {
     if (lane == 0u) {
         b4f.f[sa_idx] = d;
     }
+}
+
+// Q8_0 codes and FP16 block scales stay packed in the sidecar. For the
+// attention gate, avoid a second quantization of the normalized activation.
+vec4 dense_weight(uint op, uint i) {
+    if (op != OP_GATE_Q8_F32) return b0v4.v4[i];
+    uint x = b0u.u[i];
+    ivec4 q = bitfieldExtract(ivec4(x, x >> 8u, x >> 16u, x >> 24u), 0, 8);
+    return vec4(q) * unpackHalf2x16(b3u.u[i >> 4u])[(i >> 3u) & 1u];
 }
 
 void main() {
@@ -331,7 +341,7 @@ void main() {
         return;
     }
 
-    if (op == OP_GEMV_F32) {
+    if (op == OP_GEMV_F32 || op == OP_GATE_Q8_F32) {
         uint k4 = pc.a1 >> 2u;
         uint x_stride4 = ((pc.a4 != 0u) ? pc.a4 : pc.a1) >> 2u;
         uint xbase0 = pc.a2 >> 2u;
@@ -367,7 +377,7 @@ void main() {
 
             for (uint kb4 = 0u; kb4 < k4; kb4 += 4u) {
                 bool k_ok = (kb4 + lc4 < k4);
-                vec4 wv = (r_ok && k_ok) ? b0v4.v4[r_load * k4 + kb4 + lc4] : vec4(0.0);
+                vec4 wv = (r_ok && k_ok) ? dense_weight(op, r_load * k4 + kb4 + lc4) : vec4(0.0);
                 vec4 xv = (m_ok && k_ok) ? b1v4.v4[m_load * x_stride4 + xbase0 + kb4 + lc4] : vec4(0.0);
                 uint cbase = lr * 17u + lc4 * 4u;
                 sh_f32_w[cbase]      = wv.x; sh_f32_w[cbase + 1u] = wv.y;
@@ -424,7 +434,7 @@ void main() {
             float acc[BATCH_M];
             for (uint m = 0u; m < BATCH_M; ++m) { acc[m] = 0.0; }
             for (uint i = t; i < k4; i += 256u) {
-                vec4 wv = b0v4.v4[rbase + i];
+                vec4 wv = dense_weight(op, rbase + i);
                 for (uint m = 0u; m < BATCH_M; ++m) {
                     acc[m] += dot(wv, b1v4.v4[m * x_stride4 + xbase0 + i]);
                 }
@@ -446,7 +456,7 @@ void main() {
         float acc[BATCH_M];
         for (uint m = 0u; m < BATCH_M; ++m) { acc[m] = 0.0; }
         for (uint i = lane; i < k4; i += 32u) {
-            vec4 wv = b0v4.v4[rbase + i];
+            vec4 wv = dense_weight(op, rbase + i);
             for (uint m = 0u; m < BATCH_M; ++m) {
                 acc[m] += dot(wv, b1v4.v4[m * x_stride4 + xbase0 + i]);
             }

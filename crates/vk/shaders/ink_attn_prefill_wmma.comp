@@ -187,12 +187,14 @@ void main() {
     uint row_half = lane >> 4u;
 
     // 2. Main FlashAttention-2 KV tile loop (Bc = 32)
-    for (uint kb = k_start; kb < k_end; kb += BC) {
+    // Anchor reductions to logical positions, not the chunk's SWA start.
+    // Zero the leading padding rather than reading expired ring slots.
+    for (uint kb = k_start - k_start % BC; kb < k_end; kb += BC) {
         uint k_len = min(BC, k_end - kb);
         // Cooperative 128-bit uvec4 copy of K[32][128] and V[32][128] into LDS (ZERO unpack!)
         for (uint rr = 0u; rr < 4u; ++rr) {
             uint j = qr_in + rr * 8u;
-            if (j < k_len) {
+            if (j < k_len && kb + j >= k_start) {
                 uint k_log = kb + j;
                 uint k_phys = (is_seg && k_log >= base_pos) ? (base_pos + seg_off + (k_log - base_pos)) : k_log;
                 uint row = k_phys & pc.ring_mask;

@@ -132,6 +132,23 @@ pub struct ModelSpec {
 
 const ALL_23_QSC: &str = "All 23 canonical .qsc formats: BF16, F16, F32, NVFP4, Q8_0, Q6_K, Q5_K, Q5_1, Q5_0, Q4_K, Q4_1, Q4_0, Q3_K, Q2_K, IQ4_XS, IQ4_NL, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S";
 
+pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
+
+// AtomicChat results.json checkpoint sizes, not nominal bits per weight.
+const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
+    QuantEntry {
+        name, weights_gib, recommended: false, min_tp: 1,
+        hardware_ids: &["apple-silicon"],
+        notes: "AtomicChat; synthetic kernel tests only, full checkpoint unverified",
+    }
+}
+
+// FP16 K + V, two 128-wide KV heads. Allow one physical microbatch past the SWA window.
+pub fn glimmer_kv_gib(ctx: u32, slots: u32) -> f64 {
+    let ctx = f64::from(ctx);
+    (13.0 * ctx + 39.0 * ctx.min(2048.0 + 64.0)) * 1024.0 * f64::from(slots) / 1_073_741_824.0
+}
+
 const ALL_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
@@ -151,13 +168,6 @@ const CUDA_HW: &[&str] = &[
 const BLACKWELL_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
-];
-
-const METAL_AND_VULKAN_HW: &[&str] = &[
-    "apple-silicon",
-    "amd-rdna-apu",
-    "amd-rdna-dgpu",
-    "intel-arc",
 ];
 
 const UMA_AND_LARGE_HW: &[&str] = &[
@@ -180,12 +190,12 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
     },
     HardwareTarget {
         id: "nvidia-blackwell",
-        name: "NVIDIA Blackwell dGPU (RTX 5090 / RTX 5060 Ti · sm_120a)",
+        name: "NVIDIA Blackwell dGPU (RTX PRO 6000 / RTX 5090 / RTX 5060 Ti · sm_120a)",
         os: "Linux x86_64",
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Discrete,
         tp_modes: &[1, 2],
-        summary: "Native FP4/FP8 MMA, CUDA Graphs, zero-NCCL PCIe TP=1|2, multi-slot batching",
+        summary: "Native FP4/FP8 MMA, CUDA Graphs, zero-NCCL PCIe TP=1|2, multi-slot batching, up to 1M ctx on 96 GB RTX PRO 6000",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -242,7 +252,7 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
 
 impl ModelSpec {
     pub fn supports_translate(&self) -> bool {
-        self.id == "whisper-large-v3"
+        self.id == "whisper-large-v3" || self.id == "nemotron-3.5-transcribe-30b-a4b"
     }
 }
 
@@ -559,6 +569,78 @@ pub const MODELS: &[ModelSpec] = &[
         ],
     },
     ModelSpec {
+        id: "hy-mt3-1.8b",
+        name: "Tencent Hy-MT3-1.8B",
+        kind: ModelKind::Llm,
+        arch: "hunyuan-dense",
+        params: "1.8B",
+        kv_bytes_per_tok: 32.0 * 4.0 * 128.0 * 4.0, // FP16 K and V
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.48,
+        replicated_weight_frac: 0.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "Text translation via chat, native Metal, tied embeddings",
+        quants: &[
+            QuantEntry {
+                name: "Q4_K_M", weights_gib: 1.26, recommended: true, min_tp: 1,
+                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+            },
+            QuantEntry {
+                name: "Q8_0", weights_gib: 1.78, recommended: false, min_tp: 1,
+                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "muse-glimmer-1.5-30b",
+        name: "Muse Glimmer 1.5 30B",
+        kind: ModelKind::Llm,
+        arch: "muse-glimmer",
+        params: "30B",
+        kv_bytes_per_tok: 13.0 * 1024.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: GLIMMER_SCRATCH_GIB,
+        replicated_weight_frac: 0.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "Native Metal & Vulkan RDNA 3.5/XMX, SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
+        quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
+            name: "IQ2_XS",
+            weights_gib: 8.12,
+            recommended: false,
+            min_tp: 1,
+            hardware_ids: &["apple-silicon"],
+            notes: "AtomicChat IQ2_XS/Q2_K/Q4_K/Q5_K; single slot",
+        },
+        glimmer_profile("IQ2_S", 8.51),
+        glimmer_profile("IQ2_M", 9.17),
+        glimmer_profile("Q2_K", 9.96),
+        glimmer_profile("IQ3_XXS", 10.38),
+        glimmer_profile("IQ3_S", 11.67),
+        QuantEntry {
+            name: "Q3_K_M",
+            weights_gib: 12.74,
+            recommended: false,
+            min_tp: 1,
+            hardware_ids: &["apple-silicon"],
+            notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; single slot",
+        },
+        glimmer_profile("IQ4_XS", 14.18),
+        QuantEntry {
+            name: "Q4_K",
+            weights_gib: 14.61,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: &["apple-silicon", "amd-rdna-apu", "intel-arc-igpu"],
+            notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s)",
+        },
+        glimmer_profile("Q4_K_M", 15.78),
+        glimmer_profile("Q5_K_M", 18.46),
+        glimmer_profile("Q6_K", 21.30),
+        glimmer_profile("Q8_0", 27.58)],
+    },
+    ModelSpec {
         id: "flint-v1.1",
         name: "Flint v1.1",
         kind: ModelKind::Llm,
@@ -689,7 +771,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 22.5,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "default fast 4-bit with inline MTP",
             },
             QuantEntry {
@@ -697,7 +779,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 30.0,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "near-lossless 8-bit",
             },
         ],
@@ -721,7 +803,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 3.9,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "near-lossless 8-bit, fits all devices",
             },
             QuantEntry {
@@ -729,7 +811,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 2.6,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "compact 4-bit",
             },
         ],
@@ -753,7 +835,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 68.0,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "128+ GiB unified memory",
             },
             QuantEntry {
@@ -761,7 +843,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 62.0,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "compact 4-bit for 96+ GiB UMA",
             },
         ],
@@ -785,7 +867,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 4.8,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "fast calibrated decision scoring",
             },
             QuantEntry {
@@ -793,10 +875,32 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 8.4,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "highest Brier/accuracy 8-bit",
             },
         ],
+    },
+    ModelSpec {
+        id: "nemochonk-nano-95b-a7b",
+        name: "NemoChonk-Nano-95B-A7B",
+        kind: ModelKind::Llm,
+        arch: "nemochonk",
+        params: "95B MoE (6.7B active)",
+        kv_bytes_per_tok: 5_940.0,
+        state_bytes_per_slot: 30_408_704.0,
+        fixed_gib: 1.50,
+        replicated_weight_frac: 0.06,
+        supports_vision: false,
+        supports_tp: false,
+        features: "Mistral 5 Nano consolidated MXFP4 ShortcutMoE + GDP + DSA + depth-3 MTP + 1M ctx",
+        quants: &[QuantEntry {
+            name: "MXFP4+MXFP8",
+            weights_gib: 51.9,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: BLACKWELL_HW,
+            notes: "native Mistral consolidated-*.safetensors + depth-3 MTP on 96 GB RTX PRO 6000 / 128 GB DGX Spark",
+        }],
     },
     // ── ASR ─────────────────────────────────────────────────────────────────
     ModelSpec {
@@ -907,6 +1011,38 @@ pub const MODELS: &[ModelSpec] = &[
         features: "multilingual transcription and translation to English",
         quants: &speech_presets([1.2, 1.9, 3.1, 2.45]),
     },
+    ModelSpec {
+        id: "nemotron-3.5-transcribe-30b-a4b",
+        name: "Nemotron 3.5 Transcribe 30B-A4B",
+        kind: ModelKind::Asr,
+        arch: "nemotron_h_moe_transcribe",
+        params: "30B MoE (4B active) + PEE",
+        kv_bytes_per_tok: 3_072.0,
+        state_bytes_per_slot: 50_331_648.0,
+        fixed_gib: 1.60,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "40-language ASR + speech translation, 1-hour audio, zero-cuBLAS CUDA",
+        quants: &[
+            QuantEntry {
+                name: "IQ4_NL",
+                weights_gib: 18.2,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE)",
+            },
+            QuantEntry {
+                name: "NVFP4",
+                weights_gib: 20.6,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "native NVFP4 GGUF (24–32 GiB GPU)",
+            },
+        ],
+    },
 ];
 
 pub fn find_hardware(id: &str) -> Option<&'static HardwareTarget> {
@@ -924,6 +1060,9 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
         let sharded = quant.weights_gib * (1.0 - model.replicated_weight_frac);
         rep + sharded / tp
     };
+    if model.arch == "muse-glimmer" {
+        return weights_per_gpu + glimmer_kv_gib(ctx, slots) + model.fixed_gib;
+    }
     let kv_gib = (model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB) / tp.min(2.0);
     let state_gib = (model.state_bytes_per_slot * slots as f64 / GIB) / tp.min(2.0);
     weights_per_gpu + kv_gib + state_gib + model.fixed_gib
@@ -1114,6 +1253,7 @@ mod tests {
         assert!(text.contains("LLM Models:"));
         assert!(text.contains("ASR Models:"));
         assert!(text.contains("Qwen4-35B-A3B"));
+        assert!(text.contains("NemoChonk-Nano-95B-A7B"));
         assert!(text.contains("Nemotron-3.5-Lightning-30B-A3B"));
         assert!(text.contains("Nemotron-3.5-Decision-8B"));
         assert!(text.contains("Cohere Transcribe 2.0"));
@@ -1145,14 +1285,16 @@ mod tests {
             let rendered: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
-            assert_eq!(rows.len(), 5, "{}", hw.id);
+            let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 };
+            assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
-                assert_eq!(row["quantizations"].as_array().unwrap().len(), 4);
-                assert_eq!(row["supports_translate"], id == "whisper-large-v3");
+                let is_30b = id == "nemotron-3.5-transcribe-30b-a4b";
+                assert_eq!(row["quantizations"].as_array().unwrap().len(), if is_30b { 2 } else { 4 });
+                assert_eq!(row["supports_translate"], id == "whisper-large-v3" || is_30b);
                 let recommended: Vec<_> = row["quantizations"].as_array().unwrap().iter()
                     .filter(|q| q["recommended"] == true).map(|q| q["name"].as_str().unwrap()).collect();
-                assert_eq!(recommended, ["q4_1"]);
+                assert_eq!(recommended, [if is_30b { "IQ4_NL" } else { "q4_1" }]);
             }
         }
     }

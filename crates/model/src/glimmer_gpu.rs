@@ -1,0 +1,1273 @@
+//! Meta Muse Glimmer 1.0 / 1.5 (`muse-glimmer`, 30B dense) Vulkan compute engine.
+//!
+//! Optimized for AMD RDNA 3.5 (Strix Point / Radeon 890M) & Intel Xe / Apple Silicon:
+//! - Bandwidth-saturated `Q4_K` dp4a decode (`gemv_kq` with compile-time unrolled `BLOCKS`)
+//! - Hardware INT8 WMMA (`16x16x16 s8xs8->s32`, `gemm_kq_wmma`) for `M = 16` DFlash-2 verify AND prefill!
+//!   Matches Muse Glimmer 1.5's native INT4w/INT8a quantization scheme with 2x the throughput of FP16 WMMA.
+//! - Ultra-fused `glimmer_ops` (4-in-1 post-norm + residual + optional DFlash-2 tap + pre-norm + Q8)
+//! - Zero-barrier concurrent `Q/K/V/Gate` and `FFN Gate/Up` dispatches
+//! - Split-K Wave32 GQA-16 decode attention & WMMA FA2 prefill (`flint_attn_wmma`) with compact SWA-2048 ring
+//!   + global NoPE `Q8_0` (or `F16`) KV cache (`7.07 KiB/tok` global -> fits 128K+ context on 32-64 GB UMA).
+
+use crate::flint::dequant_gguf_row;
+use crate::glimmer_vk::GlimmerConfig;
+use crate::sample::{sample as sample_logits, Rng, SampleCfg};
+use anyhow::{bail, Context, Result};
+use gguf::Gguf;
+use kernels::flint::{pipe_flint_attn, PcFlintAttn};
+use kernels::glimmer::*;
+use kernels::inkling::{pipe_gemm_kq, PcGemm};
+use kernels::qwen4::q4_op_push;
+use quant::{dequant_row, Canonical};
+use sidecar::Sidecar;
+use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
+
+const PF_CHUNK: usize = 256;
+const VERIFY_B: usize = 16;
+const DEC_SK: u32 = 8;
+
+struct GlStep(usize, Vec<u8>, u32, u32, bool);
+
+fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
+    pipes.push(p);
+    pipes.len() - 1
+}
+
+fn alloc_f32(keep: &mut Vec<Buf>, gpu: &Gpu, n: usize) -> Result<usize> {
+    let b = gpu.alloc((n.max(1) * 4) as u64)?;
+    keep.push(b);
+    Ok(keep.len() - 1)
+}
+
+fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
+    let b = gpu.alloc(bytes.max(4))?;
+    keep.push(b);
+    Ok(keep.len() - 1)
+}
+
+fn upload_f32(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[f32]) -> Result<usize> {
+    let b = gpu.alloc((data.len().max(1) * 4) as u64)?;
+    if !data.is_empty() {
+        gpu.write_buf(&b, bytemuck::cast_slice(data))?;
+    }
+    keep.push(b);
+    Ok(keep.len() - 1)
+}
+
+fn dequant_gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing {name}"))?;
+    let ne: usize = t.dims.iter().product::<u64>() as usize;
+    let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
+    let mut out = vec![0.0f32; ne];
+    dequant_row(canon, g.tensor_bytes(name)?, &mut out);
+    Ok(out)
+}
+
+fn upload_sidecar_tensor(
+    gpu: &Gpu,
+    sc: &Sidecar,
+    keep: &mut Vec<Buf>,
+    i_dummy: usize,
+    name: &str,
+) -> Result<(usize, usize, Canonical, Vec<u64>)> {
+    let e = sc.tensor(name).with_context(|| format!("no tensor {name} in sidecar"))?;
+    let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
+    keep.push(cb);
+    let ci = keep.len() - 1;
+
+    let pi = if e.params_len > 0 {
+        let pb = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+        keep.push(pb);
+        keep.len() - 1
+    } else {
+        i_dummy
+    };
+
+    sc.advise_dontneed(e);
+    Ok((ci, pi, e.canonical, e.dims.clone()))
+}
+
+struct GlDenseW {
+    ci: usize,
+    pi: usize,
+    canon: Canonical,
+    k: u32,
+    rows: u32,
+}
+
+impl GlDenseW {
+    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str) -> Result<Self> {
+        let (ci, pi, canon, dims) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
+        let k = dims[0] as u32;
+        let rows = dims.get(1).copied().unwrap_or(1) as u32;
+        Ok(Self { ci, pi, canon, k, rows })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pipe_decode(
+        &self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        pipes: &mut Vec<Pipe>,
+        x_f32: usize,
+        q8: usize,
+        sa: usize,
+        out: usize,
+        i_tab: usize,
+    ) -> Result<(usize, Vec<u8>, u32)> {
+        let (fmt, cb, pb, _we) = kernels::layout(self.canon)
+            .with_context(|| format!("unsupported canon {:?} in GlimmerGpu", self.canon))?;
+        match self.canon {
+            Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
+                let nb = self.k / 256;
+                let bufs = [
+                    &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+                    &keep[out], &keep[out], &keep[out], &keep[out],
+                    &keep[out], &keep[out], &keep[out], &keep[out],
+                ];
+                let has_asum = u32::from(self.canon == Canonical::Q4K);
+                let nr = if has_asum == 1 && self.rows >= 1024 { 2u32 } else { 1u32 };
+                let p = gpu.new_pipe_sg(
+                    kernels::KQ_SPV,
+                    &bufs,
+                    8,
+                    256,
+                    &[(0, fmt), (1, cb), (2, pb), (3, 1u32), (4, 1u32), (5, nb), (7, has_asum), (8, nr)],
+                    32,
+                )?;
+                let pi = push_pipe(pipes, p);
+                let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: nb };
+                let gx = self.rows.div_ceil(8 * nr);
+                Ok((pi, bytemuck::bytes_of(&pc).to_vec(), gx))
+            }
+            Canonical::Iq4Xs => {
+                let nb = self.k / 256;
+                let bufs = [
+                    &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+                    &keep[out], &keep[out], &keep[out], &keep[out],
+                    &keep[out], &keep[out], &keep[out], &keep[out],
+                ];
+                let p = gpu.new_pipe_sg(kernels::L4T_SPV, &bufs, 8, 256, &[(0, 1u32), (1, 1u32)], 32)?;
+                let pi = push_pipe(pipes, p);
+                let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: nb };
+                Ok((pi, bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8)))
+            }
+            Canonical::Q8 => {
+                let nb = self.k / 32;
+                let bufs = [
+                    &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+                    &keep[out], &keep[out], &keep[out], &keep[out],
+                    &keep[out], &keep[out], &keep[out], &keep[out],
+                ];
+                let p = gpu.new_pipe_sg(kernels::inkling::GEMV_Q8_SPV, &bufs, 8, 256, &[(0, 1u32), (1, 1u32)], 32)?;
+                let pi = push_pipe(pipes, p);
+                let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: nb };
+                Ok((pi, bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8)))
+            }
+            _ => {
+                let (p, push, gx) = kernels::gemv_generic_pipe(
+                    gpu, self.canon, self.rows, self.k,
+                    &keep[self.ci], &keep[self.pi], &keep[x_f32], &keep[out],
+                    &keep[q8], &keep[sa], &keep[i_tab],
+                )?;
+                let pi = push_pipe(pipes, p);
+                Ok((pi, push, gx))
+            }
+        }
+    }
+
+    /// Multi-token coalesced dp4a GEMV (`gemv_kq.comp` with `M = batch, CONTIG = 1`):
+    /// 100% coalesced 512-byte Wave32 bursts, ZERO SLM, ZERO barriers!
+    #[allow(clippy::too_many_arguments)]
+    fn pipe_gemv_kq_m(
+        &self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        pipes: &mut Vec<Pipe>,
+        q8: usize,
+        sa: usize,
+        out: usize,
+        batch: u32,
+    ) -> Result<(usize, Vec<u8>, u32)> {
+        let (fmt, cb, pb, _) = kernels::layout(self.canon)
+            .with_context(|| format!("unsupported canon {:?}", self.canon))?;
+        let nb = self.k / 256;
+        let bufs = [
+            &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+            &keep[out], &keep[out], &keep[out], &keep[out],
+            &keep[out], &keep[out], &keep[out], &keep[out],
+        ];
+        let has_asum = u32::from(self.canon == Canonical::Q4K);
+        let req_nr: u32 = std::env::var("LUNATIC_GLIMMER_NR")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2);
+        let nr = if has_asum == 1 && batch <= 8 && self.rows >= 1024 {
+            match req_nr {
+                4 => 4,
+                2 => 2,
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        let p = gpu.new_pipe_sg(
+            kernels::KQ_SPV,
+            &bufs,
+            8,
+            256,
+            &[(0, fmt), (1, cb), (2, pb), (3, batch), (4, 1u32), (5, nb), (7, has_asum), (8, nr)],
+            32,
+        )?;
+        let pi = push_pipe(pipes, p);
+        let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: nb };
+        let gx = self.rows.div_ceil(8 * nr);
+        Ok((pi, bytemuck::bytes_of(&pc).to_vec(), gx))
+    }
+
+    /// Batched INT8 WMMA GEMM (`16x16x16 s8xs8->s32`, `gemm_kq_wmma.comp`):
+    /// Takes Q8_0 activations (`q8`, `sa`), outputs F32 `[n_tok, n_rows]`.
+    fn pipe_gemm_kq(
+        &self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        pipes: &mut Vec<Pipe>,
+        q8: usize,
+        sa: usize,
+        out: usize,
+    ) -> Result<usize> {
+        let p = pipe_gemm_kq(gpu, self.canon, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
+        Ok(push_pipe(pipes, p))
+    }
+}
+
+struct GlLayerW {
+    wq: GlDenseW,
+    wk: GlDenseW,
+    wv: GlDenseW,
+    wgate: GlDenseW,
+    wo: GlDenseW,
+    wff_gate: GlDenseW,
+    wff_up: GlDenseW,
+    wff_down: GlDenseW,
+    i_attn_norm: usize,
+    i_post_attn_norm: usize,
+    i_ffn_norm: usize,
+    i_post_ffn_norm: usize,
+    i_qk_norm: usize,
+}
+
+struct GlPfLayerPipes {
+    v_q: usize,
+    v_k: usize,
+    v_v: usize,
+    v_gate: usize,
+    v_o: usize,
+    v_ff_gate: usize,
+    v_ff_up: usize,
+    v_ff_down: usize,
+    mm_q: usize,
+    mm_k: usize,
+    mm_v: usize,
+    mm_gate: usize,
+    mm_o: usize,
+    mm_ff_gate: usize,
+    mm_ff_up: usize,
+    mm_ff_down: usize,
+    op_qk_rope: usize,
+    op_attn_pf: usize,
+    op_attn_gate_q: usize,
+    op_post_attn: usize,
+    op_swiglu_q: usize,
+    op_post_ffn: usize,
+    pool_idx: u32,
+    is_swa: bool,
+    use_rope: bool,
+    tap_idx: u32,
+}
+
+pub struct GlimmerGpu {
+    pub cfg: GlimmerConfig,
+    pub ctx: u32,
+    pub swa_ring_len: u32,
+    pub kv_q8: bool,
+    pub pos: u32,
+    pub target_layers: Vec<usize>,
+
+    keep: Vec<Buf>,
+    pipes: Vec<Pipe>,
+
+    i_raw_emb: usize,
+    i_logits: usize,
+    i_argmax: usize,
+    i_frame: usize,
+    i_pf_raw_emb: usize,
+    i_pf_argmax: usize,
+    i_pf_frame: usize,
+    i_tap_f16: usize,
+    i_dec_tap_f16: usize,
+
+    pub i_lm_codes: usize,
+    pub i_lm_params: usize,
+    pub lm_canon: Canonical,
+
+    dec_cmd: RecordedCmd,
+    dec_greedy_cmd: RecordedCmd,
+    verify8_cmd: RecordedCmd,
+    verify16_cmd: RecordedCmd,
+
+    pf_embd_pipe: usize,
+    pf_layers: Vec<GlPfLayerPipes>,
+    pf_copy_q8_pipe: usize,
+    pf_copy_sa_pipe: usize,
+    pf_lm_head_pipe: usize,
+    pf_lm_head_push: Vec<u8>,
+    pf_lm_head_gx: u32,
+    pf_logit_scale_pipe: usize,
+
+    host_emb: Vec<f32>,
+    host_pf_emb: Vec<f32>,
+    host_logits: Vec<f32>,
+}
+
+impl GlimmerGpu {
+    pub fn new(g: &Gguf, cfg: &GlimmerConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
+        let target_layers = vec![2usize, 14, 26, 38, 50];
+        Self::new_with_taps(g, cfg, sc, gpu, ctx, target_layers)
+    }
+
+    pub fn new_with_taps(
+        g: &Gguf,
+        cfg: &GlimmerConfig,
+        sc: &Sidecar,
+        gpu: &Gpu,
+        ctx: u32,
+        target_layers: Vec<usize>,
+    ) -> Result<Self> {
+        let kv_q8 = std::env::var("LUNATIC_GLIMMER_KV_F16")
+            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let h = cfg.n_embd as usize;
+        let n_ff = cfg.n_ff as usize;
+        let nh = cfg.n_head as usize;
+        let nkv = cfg.n_kv as usize;
+        let hd = cfg.head_dim as usize;
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let vocab = cfg.vocab_size as usize;
+        let n_layer = cfg.n_layer as usize;
+        let n_taps = target_layers.len().max(1);
+
+        let swa_ring_len = cfg.n_swa + PF_CHUNK as u32;
+        let head_u32: u64 = if kv_q8 { 34 } else { (hd / 2) as u64 };
+        let slot_stride_u32: u64 = 2 * (nkv as u64) * head_u32;
+
+        let mut keep: Vec<Buf> = Vec::new();
+        let mut pipes: Vec<Pipe> = Vec::new();
+
+        let i_dummy = alloc_f32(&mut keep, gpu, 64)?;
+        let i_tab = {
+            let tab = kernels::tables_u32();
+            let b = gpu.alloc((tab.len() * 4) as u64)?;
+            gpu.write_buf(&b, bytemuck::cast_slice(&tab))?;
+            keep.push(b);
+            keep.len() - 1
+        };
+
+        let i_no_sinks = upload_f32(&mut keep, gpu, &vec![-1e10f32; nh])?;
+
+        let n_swa_layers = cfg.n_swa_layers() as u64;
+        let n_glob_layers = cfg.n_global_layers() as u64;
+        let swa_bytes = n_swa_layers.max(1) * (swa_ring_len as u64) * slot_stride_u32 * 4;
+        let glob_bytes = n_glob_layers.max(1) * (ctx as u64) * slot_stride_u32 * 4;
+        let i_kv_swa = alloc_bytes(&mut keep, gpu, swa_bytes)?;
+        let i_kv_glob = alloc_bytes(&mut keep, gpu, glob_bytes)?;
+
+        let mut layers = Vec::with_capacity(n_layer);
+        for l in 0..n_layer {
+            let wq = GlDenseW::upload(gpu, sc, &mut keep, i_dummy, &format!("blk.{l}.attn_q.weight"))?;
+            let wk = GlDenseW::upload(gpu, sc, &mut keep, i_dummy, &format!("blk.{l}.attn_k.weight"))?;
+            let wv = GlDenseW::upload(gpu, sc, &mut keep, i_dummy, &format!("blk.{l}.attn_v.weight"))?;
+            let wgate = GlDenseW::upload(gpu, sc, &mut keep, i_dummy, &format!("blk.{l}.attn_gate.weight"))?;
+            let wo = GlDenseW::upload(gpu, sc, &mut keep, i_dummy, &format!("blk.{l}.attn_output.weight"))?;
+            let wff_gate = GlDenseW::upload(gpu, sc, &mut keep, i_dummy, &format!("blk.{l}.ffn_gate.weight"))?;
+            let wff_up = GlDenseW::upload(gpu, sc, &mut keep, i_dummy, &format!("blk.{l}.ffn_up.weight"))?;
+            let wff_down = GlDenseW::upload(gpu, sc, &mut keep, i_dummy, &format!("blk.{l}.ffn_down.weight"))?;
+
+            let i_attn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &format!("blk.{l}.attn_norm.weight"))?)?;
+            let i_post_attn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &format!("blk.{l}.post_attention_norm.weight"))?)?;
+            let i_ffn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &format!("blk.{l}.ffn_norm.weight"))?)?;
+            let i_post_ffn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &format!("blk.{l}.post_ffw_norm.weight"))?)?;
+            let mut qkn = dequant_gguf_f32(g, &format!("blk.{l}.attn_q_norm.weight"))?;
+            qkn.extend(dequant_gguf_f32(g, &format!("blk.{l}.attn_k_norm.weight"))?);
+            let i_qk_norm = upload_f32(&mut keep, gpu, &qkn)?;
+
+            layers.push(GlLayerW {
+                wq, wk, wv, wgate, wo, wff_gate, wff_up, wff_down,
+                i_attn_norm, i_post_attn_norm, i_ffn_norm, i_post_ffn_norm, i_qk_norm,
+            });
+        }
+        let i_out_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, "output_norm.weight")?)?;
+        let w_lm = GlDenseW::upload(gpu, sc, &mut keep, i_dummy, "output.weight")?;
+        let i_lm_codes = w_lm.ci;
+        let i_lm_params = w_lm.pi;
+        let lm_canon = w_lm.canon;
+
+        // Decode activation buffers (M = 1)
+        let max_q_dim = h.max(n_ff).max(q_dim);
+        let i_raw_emb = alloc_f32(&mut keep, gpu, h)?;
+        let i_h = alloc_f32(&mut keep, gpu, h)?;
+        let i_y = alloc_f32(&mut keep, gpu, h)?;
+        let i_q8 = alloc_bytes(&mut keep, gpu, max_q_dim as u64)?;
+        let i_sa = alloc_f32(&mut keep, gpu, (max_q_dim / 32) * 2)?;
+        let i_q_raw = alloc_f32(&mut keep, gpu, q_dim)?;
+        let i_k_raw = alloc_f32(&mut keep, gpu, kv_dim)?;
+        let i_v_raw = alloc_f32(&mut keep, gpu, kv_dim)?;
+        let i_gate = alloc_f32(&mut keep, gpu, q_dim)?;
+        let i_q_out = alloc_f32(&mut keep, gpu, q_dim)?;
+        let i_part_o = alloc_f32(&mut keep, gpu, (DEC_SK as usize) * nh * hd)?;
+        let i_part_ml = alloc_f32(&mut keep, gpu, (DEC_SK as usize) * nh * 2)?;
+        let i_attn_f16 = alloc_bytes(&mut keep, gpu, (q_dim * 2) as u64)?;
+        let i_ff_gate = alloc_f32(&mut keep, gpu, n_ff)?;
+        let i_ff_up = alloc_f32(&mut keep, gpu, n_ff)?;
+        let i_logits = alloc_f32(&mut keep, gpu, vocab)?;
+        let i_argmax = alloc_bytes(&mut keep, gpu, 16)?;
+        let i_frame = alloc_bytes(&mut keep, gpu, 64 * 4)?;
+        let i_dec_tap_f16 = alloc_bytes(&mut keep, gpu, (n_taps * h * 2) as u64)?;
+
+        // Prefill & M=16 verify activation buffers (Q8_0 activations for INT8 WMMA!)
+        let i_pf_raw_emb = alloc_f32(&mut keep, gpu, PF_CHUNK * h)?;
+        let i_pf_h = alloc_f32(&mut keep, gpu, PF_CHUNK * h)?;
+        let i_pf_y = alloc_f32(&mut keep, gpu, PF_CHUNK * h)?;
+        let i_pf_q8 = alloc_bytes(&mut keep, gpu, (PF_CHUNK * max_q_dim) as u64)?;
+        let i_pf_sa = alloc_f32(&mut keep, gpu, PF_CHUNK * (max_q_dim / 32) * 2)?;
+        let i_pf_q_raw = alloc_f32(&mut keep, gpu, PF_CHUNK * q_dim)?;
+        let i_pf_k_raw = alloc_f32(&mut keep, gpu, PF_CHUNK * kv_dim)?;
+        let i_pf_v_raw = alloc_f32(&mut keep, gpu, PF_CHUNK * kv_dim)?;
+        let i_pf_gate = alloc_f32(&mut keep, gpu, PF_CHUNK * q_dim)?;
+        let i_pf_q_out = alloc_f32(&mut keep, gpu, PF_CHUNK * q_dim)?;
+        let i_pf_attn_f16 = alloc_bytes(&mut keep, gpu, (PF_CHUNK * q_dim * 2) as u64)?;
+        let i_pf_ff_gate = alloc_f32(&mut keep, gpu, PF_CHUNK * n_ff)?;
+        let i_pf_ff_up = alloc_f32(&mut keep, gpu, PF_CHUNK * n_ff)?;
+        let i_pf_logits = alloc_f32(&mut keep, gpu, VERIFY_B * vocab)?;
+        let i_pf_argmax = alloc_bytes(&mut keep, gpu, (VERIFY_B * 4) as u64)?;
+        let i_pf_frame = alloc_bytes(&mut keep, gpu, 64 * 4)?;
+        let i_tap_f16 = alloc_bytes(&mut keep, gpu, (PF_CHUNK * n_taps * h * 2) as u64)?;
+
+        let mut swa_idx = 0u32;
+        let mut glob_idx = 0u32;
+        let mut pool_indices = Vec::with_capacity(n_layer);
+        for l in 0..n_layer {
+            if cfg.is_swa[l] {
+                pool_indices.push(swa_idx);
+                swa_idx += 1;
+            } else {
+                pool_indices.push(glob_idx);
+                glob_idx += 1;
+            }
+        }
+        let tap_for_after_layer = |l: usize| -> u32 {
+            target_layers
+                .iter()
+                .position(|&tl| tl == l + 1)
+                .map(|idx| idx as u32)
+                .unwrap_or(u32::MAX)
+        };
+
+        let attn_scale = 1.0f32 / (hd as f32).sqrt();
+
+        // ==================== Build M = 1 Decode Command Buffer ====================
+        let mut dec_steps: Vec<GlStep> = Vec::with_capacity(n_layer * 14 + 8);
+        let p_emb = push_pipe(
+            &mut pipes,
+            pipe_glimmer_op(
+                gpu, GL_OP_EMBD_NORM_PRE_NORM_Q, kv_q8,
+                &keep[i_raw_emb], &keep[i_h], &keep[layers[0].i_attn_norm],
+                &keep[i_dummy], &keep[i_q8], &keep[i_sa], &keep[i_dummy], &keep[i_dummy],
+            )?,
+        );
+        let asum_f: u32 = u32::from(layers[0].wq.canon == Canonical::Q4K);
+        dec_steps.push(GlStep(p_emb, q4_op_push(GL_OP_EMBD_NORM_PRE_NORM_Q, h as u32, 0, 0, 0, asum_f, cfg.rms_eps, 0.0), 1, 1, true));
+
+        for l in 0..n_layer {
+            let lw = &layers[l];
+            let is_swa = cfg.is_swa[l];
+            let use_rope = cfg.use_rope[l];
+            let kv_pool = if is_swa { i_kv_swa } else { i_kv_glob };
+            let kv_len = if is_swa { swa_ring_len } else { ctx };
+
+            let (pq, qpush, qgx) = lw.wq.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_q_raw, i_tab)?;
+            let (pk, kpush, kgx) = lw.wk.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_k_raw, i_tab)?;
+            let (pv, vpush, vgx) = lw.wv.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_v_raw, i_tab)?;
+            let (pg, gpush, ggx) = lw.wgate.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_gate, i_tab)?;
+            dec_steps.push(GlStep(pq, qpush, qgx, 1, true));
+            dec_steps.push(GlStep(pk, kpush, kgx, 1, false));
+            dec_steps.push(GlStep(pv, vpush, vgx, 1, false));
+            dec_steps.push(GlStep(pg, gpush, ggx, 1, false));
+
+            let p_qk = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_QK_NORM_ROPE_KV, kv_q8,
+                    &keep[i_q_raw], &keep[i_k_raw], &keep[i_v_raw], &keep[lw.i_qk_norm],
+                    &keep[kv_pool], &keep[i_dummy], &keep[i_q_out], &keep[i_frame],
+                )?,
+            );
+            let flags = ((use_rope as u32) << 1) | (is_swa as u32);
+            dec_steps.push(GlStep(
+                p_qk,
+                q4_op_push(GL_OP_QK_NORM_ROPE_KV, pool_indices[l], kv_len, ((nh as u32) << 16) | (nkv as u32), flags, 0, cfg.rms_eps, cfg.rope_base),
+                (nh + nkv) as u32, 1, true,
+            ));
+
+            let p_a0 = push_pipe(
+                &mut pipes,
+                pipe_flint_attn(gpu, 0, kv_q8, &keep[i_q_out], &keep[kv_pool], &keep[i_part_o], &keep[i_part_ml], &keep[i_frame])?,
+            );
+            let p_a3 = push_pipe(
+                &mut pipes,
+                pipe_flint_attn(gpu, 3, kv_q8, &keep[i_no_sinks], &keep[i_part_o], &keep[i_part_ml], &keep[i_attn_f16], &keep[i_dummy])?,
+            );
+            let pc_a = PcFlintAttn {
+                layer: pool_indices[l], kv_len, n_head: nh as u32, n_kv: nkv as u32,
+                n_swa: if is_swa { cfg.n_swa } else { 0 }, split_k: DEC_SK, scale: attn_scale,
+            };
+            let apush = bytemuck::bytes_of(&pc_a).to_vec();
+            dec_steps.push(GlStep(p_a0, apush.clone(), DEC_SK, (nh / 8) as u32, true));
+            dec_steps.push(GlStep(p_a3, apush, nh as u32, 1, true));
+
+            let p_ag = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_ATTN_GATE_Q, kv_q8,
+                    &keep[i_attn_f16], &keep[i_gate], &keep[i_dummy], &keep[i_dummy],
+                    &keep[i_q8], &keep[i_sa], &keep[i_dummy], &keep[i_dummy],
+                )?,
+            );
+            dec_steps.push(GlStep(p_ag, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, asum_f, 0.0, 0.0), (q_dim / 256) as u32, 1, true));
+
+            let (po, opush, ogx) = lw.wo.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_y, i_tab)?;
+            dec_steps.push(GlStep(po, opush, ogx, 1, true));
+
+            let p_pa = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_POST_NORM_RES_PRE_NORM_Q, kv_q8,
+                    &keep[i_y], &keep[i_h], &keep[lw.i_post_attn_norm], &keep[lw.i_ffn_norm],
+                    &keep[i_q8], &keep[i_sa], &keep[i_dummy], &keep[i_dummy],
+                )?,
+            );
+            dec_steps.push(GlStep(p_pa, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), 1, 1, true));
+
+            let (pfg, fgpush, fggx) = lw.wff_gate.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_ff_gate, i_tab)?;
+            let (pfu, fupush, fugx) = lw.wff_up.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_ff_up, i_tab)?;
+            dec_steps.push(GlStep(pfg, fgpush, fggx, 1, true));
+            dec_steps.push(GlStep(pfu, fupush, fugx, 1, false));
+
+            let p_sw = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_SWIGLU_Q, kv_q8,
+                    &keep[i_ff_gate], &keep[i_ff_up], &keep[i_dummy], &keep[i_dummy],
+                    &keep[i_q8], &keep[i_sa], &keep[i_dummy], &keep[i_dummy],
+                )?,
+            );
+            dec_steps.push(GlStep(p_sw, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, asum_f, 0.0, 0.0), (n_ff / 256) as u32, 1, true));
+
+            let (pfd, fdpush, fdgx) = lw.wff_down.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_y, i_tab)?;
+            dec_steps.push(GlStep(pfd, fdpush, fdgx, 1, true));
+
+            let next_norm = if l + 1 < n_layer { layers[l + 1].i_attn_norm } else { i_out_norm };
+            let tap_idx = tap_for_after_layer(l);
+            let p_pf = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_POST_NORM_RES_PRE_NORM_Q, kv_q8,
+                    &keep[i_y], &keep[i_h], &keep[lw.i_post_ffn_norm], &keep[next_norm],
+                    &keep[i_q8], &keep[i_sa], &keep[i_dec_tap_f16], &keep[i_dummy],
+                )?,
+            );
+            dec_steps.push(GlStep(p_pf, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, tap_idx, n_taps as u32, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), 1, 1, true));
+        }
+
+        let (plm, lmpush, lmgx) = w_lm.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_logits, i_tab)?;
+        dec_steps.push(GlStep(plm, lmpush.clone(), lmgx, 1, true));
+
+        let p_sc = push_pipe(
+            &mut pipes,
+            pipe_glimmer_op(
+                gpu, GL_OP_LOGIT_SCALE_SOFTCAP, kv_q8,
+                &keep[i_logits], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy],
+                &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy],
+            )?,
+        );
+        dec_steps.push(GlStep(
+            p_sc,
+            q4_op_push(GL_OP_LOGIT_SCALE_SOFTCAP, vocab as u32, 0, 0, 0, 0, cfg.logit_scale, cfg.final_logit_softcapping),
+            (vocab as u32).div_ceil(256), 1, true,
+        ));
+
+        let items: Vec<Item> = dec_steps.iter().map(|s| Item::Dispatch2(&pipes[s.0], &s.1, s.2, s.3, s.4)).collect();
+        let dec_cmd = gpu.record_items(&items)?;
+
+        let p_am = push_pipe(
+            &mut pipes,
+            pipe_glimmer_op(
+                gpu, GL_OP_ARGMAX_ROWS, kv_q8,
+                &keep[i_logits], &keep[i_argmax], &keep[i_dummy], &keep[i_dummy],
+                &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy],
+            )?,
+        );
+        dec_steps.push(GlStep(p_am, q4_op_push(GL_OP_ARGMAX_ROWS, vocab as u32, 0, 0, 0, 0, 0.0, 0.0), 1, 1, true));
+        let items_g: Vec<Item> = dec_steps.iter().map(|s| Item::Dispatch2(&pipes[s.0], &s.1, s.2, s.3, s.4)).collect();
+        let dec_greedy_cmd = gpu.record_items(&items_g)?;
+
+        // ==================== Build INT8 WMMA Prefill + M=16 Verify Pipelines ====================
+        let pf_embd_pipe = push_pipe(
+            &mut pipes,
+            pipe_glimmer_op(
+                gpu, GL_OP_EMBD_NORM_PRE_NORM_Q, kv_q8,
+                &keep[i_pf_raw_emb], &keep[i_pf_h], &keep[layers[0].i_attn_norm],
+                &keep[i_dummy], &keep[i_pf_q8], &keep[i_pf_sa], &keep[i_dummy], &keep[i_dummy],
+            )?,
+        );
+
+        let mut pf_layers = Vec::with_capacity(n_layer);
+        for l in 0..n_layer {
+            let lw = &layers[l];
+            let is_swa = cfg.is_swa[l];
+            let use_rope = cfg.use_rope[l];
+            let kv_pool = if is_swa { i_kv_swa } else { i_kv_glob };
+            let next_norm = if l + 1 < n_layer { layers[l + 1].i_attn_norm } else { i_out_norm };
+
+            let (v_q, _, _) = lw.wq.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_q_raw, VERIFY_B as u32)?;
+            let (v_k, _, _) = lw.wk.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_k_raw, VERIFY_B as u32)?;
+            let (v_v, _, _) = lw.wv.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_v_raw, VERIFY_B as u32)?;
+            let (v_gate, _, _) = lw.wgate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_gate, VERIFY_B as u32)?;
+            let (v_o, _, _) = lw.wo.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
+            let (v_ff_gate, _, _) = lw.wff_gate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_gate, VERIFY_B as u32)?;
+            let (v_ff_up, _, _) = lw.wff_up.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_up, VERIFY_B as u32)?;
+            let (v_ff_down, _, _) = lw.wff_down.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
+
+            let mm_q = lw.wq.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_q_raw)?;
+            let mm_k = lw.wk.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_k_raw)?;
+            let mm_v = lw.wv.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_v_raw)?;
+            let mm_gate = lw.wgate.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_gate)?;
+            let mm_o = lw.wo.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y)?;
+            let mm_ff_gate = lw.wff_gate.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_gate)?;
+            let mm_ff_up = lw.wff_up.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_up)?;
+            let mm_ff_down = lw.wff_down.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y)?;
+
+            let op_qk_rope = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_QK_NORM_ROPE_KV, kv_q8,
+                    &keep[i_pf_q_raw], &keep[i_pf_k_raw], &keep[i_pf_v_raw], &keep[lw.i_qk_norm],
+                    &keep[kv_pool], &keep[i_dummy], &keep[i_pf_q_out], &keep[i_pf_frame],
+                )?,
+            );
+            let op_attn_pf = push_pipe(
+                &mut pipes,
+                pipe_flint_attn(
+                    gpu, 2, kv_q8,
+                    &keep[i_pf_q_out], &keep[kv_pool], &keep[i_no_sinks], &keep[i_pf_attn_f16], &keep[i_pf_frame],
+                )?,
+            );
+            let op_attn_gate_q = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_ATTN_GATE_Q, kv_q8,
+                    &keep[i_pf_attn_f16], &keep[i_pf_gate], &keep[i_dummy], &keep[i_dummy],
+                    &keep[i_pf_q8], &keep[i_pf_sa], &keep[i_dummy], &keep[i_dummy],
+                )?,
+            );
+            let op_post_attn = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_POST_NORM_RES_PRE_NORM_Q, kv_q8,
+                    &keep[i_pf_y], &keep[i_pf_h], &keep[lw.i_post_attn_norm], &keep[lw.i_ffn_norm],
+                    &keep[i_pf_q8], &keep[i_pf_sa], &keep[i_dummy], &keep[i_dummy],
+                )?,
+            );
+            let op_swiglu_q = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_SWIGLU_Q, kv_q8,
+                    &keep[i_pf_ff_gate], &keep[i_pf_ff_up], &keep[i_dummy], &keep[i_dummy],
+                    &keep[i_pf_q8], &keep[i_pf_sa], &keep[i_dummy], &keep[i_dummy],
+                )?,
+            );
+            let op_post_ffn = push_pipe(
+                &mut pipes,
+                pipe_glimmer_op(
+                    gpu, GL_OP_POST_NORM_RES_PRE_NORM_Q, kv_q8,
+                    &keep[i_pf_y], &keep[i_pf_h], &keep[lw.i_post_ffn_norm], &keep[next_norm],
+                    &keep[i_pf_q8], &keep[i_pf_sa], &keep[i_tap_f16], &keep[i_dummy],
+                )?,
+            );
+
+            pf_layers.push(GlPfLayerPipes {
+                v_q, v_k, v_v, v_gate, v_o, v_ff_gate, v_ff_up, v_ff_down,
+                mm_q, mm_k, mm_v, mm_gate, mm_o, mm_ff_gate, mm_ff_up, mm_ff_down,
+                op_qk_rope, op_attn_pf, op_attn_gate_q, op_post_attn, op_swiglu_q, op_post_ffn,
+                pool_idx: pool_indices[l],
+                is_swa,
+                use_rope,
+                tap_idx: tap_for_after_layer(l),
+            });
+        }
+
+        // Pre-record M = 16 coalesced dp4a verify command buffer!
+        let (v_lm, v_lm_push, v_lm_gx) = w_lm.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_logits, VERIFY_B as u32)?;
+        let v_am = push_pipe(
+            &mut pipes,
+            pipe_glimmer_op(
+                gpu, GL_OP_ARGMAX_ROWS, kv_q8,
+                &keep[i_pf_logits], &keep[i_pf_argmax], &keep[i_dummy], &keep[i_dummy],
+                &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy],
+            )?,
+        );
+
+        let mut v_steps: Vec<GlStep> = Vec::with_capacity(n_layer * 14 + 8);
+        let vb = VERIFY_B as u32;
+        v_steps.push(GlStep(
+            pf_embd_pipe,
+            q4_op_push(GL_OP_EMBD_NORM_PRE_NORM_Q, h as u32, 0, 0, 0, asum_f, cfg.rms_eps, 0.0),
+            vb, 1, true,
+        ));
+        for (l, pl) in pf_layers.iter().enumerate() {
+            let lw = &layers[l];
+            let kv_len = if pl.is_swa { swa_ring_len } else { ctx };
+            let pc_k = |w: &GlDenseW| bytemuck::bytes_of(&kernels::PcL4t { n_rows: w.rows, n_blocks: w.k / 256 }).to_vec();
+            v_steps.push(GlStep(pl.v_q, pc_k(&lw.wq), lw.wq.rows.div_ceil(8), 1, true));
+            v_steps.push(GlStep(pl.v_k, pc_k(&lw.wk), lw.wk.rows.div_ceil(8), 1, false));
+            v_steps.push(GlStep(pl.v_v, pc_k(&lw.wv), lw.wv.rows.div_ceil(8), 1, false));
+            v_steps.push(GlStep(pl.v_gate, pc_k(&lw.wgate), lw.wgate.rows.div_ceil(8), 1, false));
+
+            let flags = ((pl.use_rope as u32) << 1) | (pl.is_swa as u32);
+            v_steps.push(GlStep(
+                pl.op_qk_rope,
+                q4_op_push(GL_OP_QK_NORM_ROPE_KV, pl.pool_idx, kv_len, ((nh as u32) << 16) | (nkv as u32), flags, 0, cfg.rms_eps, cfg.rope_base),
+                (nh + nkv) as u32, vb, true,
+            ));
+
+            let pc_a = PcFlintAttn {
+                layer: pl.pool_idx, kv_len, n_head: nh as u32, n_kv: nkv as u32,
+                n_swa: if pl.is_swa { cfg.n_swa } else { 0 }, split_k: vb, scale: attn_scale,
+            };
+            v_steps.push(GlStep(pl.op_attn_pf, bytemuck::bytes_of(&pc_a).to_vec(), 1, nh as u32, true));
+            v_steps.push(GlStep(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, asum_f, 0.0, 0.0), (q_dim / 256) as u32, vb, true));
+
+            v_steps.push(GlStep(pl.v_o, pc_k(&lw.wo), lw.wo.rows.div_ceil(8), 1, true));
+            v_steps.push(GlStep(pl.op_post_attn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), vb, 1, true));
+
+            v_steps.push(GlStep(pl.v_ff_gate, pc_k(&lw.wff_gate), lw.wff_gate.rows.div_ceil(8), 1, true));
+            v_steps.push(GlStep(pl.v_ff_up, pc_k(&lw.wff_up), lw.wff_up.rows.div_ceil(8), 1, false));
+            v_steps.push(GlStep(pl.op_swiglu_q, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, asum_f, 0.0, 0.0), (n_ff / 256) as u32, vb, true));
+
+            v_steps.push(GlStep(pl.v_ff_down, pc_k(&lw.wff_down), lw.wff_down.rows.div_ceil(8), 1, true));
+            v_steps.push(GlStep(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), vb, 1, true));
+        }
+        v_steps.push(GlStep(v_lm, v_lm_push, v_lm_gx, 1, true));
+        // logit_scale > 0 and softcap * tanh(x / softcap) are strictly monotonic -> skip before greedy argmax!
+        v_steps.push(GlStep(v_am, q4_op_push(GL_OP_ARGMAX_ROWS, vocab as u32, 0, 0, 0, 0, 0.0, 0.0), vb, 1, true));
+
+        let v_items: Vec<Item> = v_steps.iter().map(|s| Item::Dispatch2(&pipes[s.0], &s.1, s.2, s.3, s.4)).collect();
+        let verify16_cmd = gpu.record_items(&v_items)?;
+
+        // Pre-record M = 8 coalesced dp4a verify command buffer!
+        let v8b = 8u32;
+        let mut v8_steps: Vec<GlStep> = Vec::with_capacity(n_layer * 14 + 8);
+        v8_steps.push(GlStep(
+            pf_embd_pipe,
+            q4_op_push(GL_OP_EMBD_NORM_PRE_NORM_Q, h as u32, 0, 0, 0, asum_f, cfg.rms_eps, 0.0),
+            v8b, 1, true,
+        ));
+        for (l, pl) in pf_layers.iter().enumerate() {
+            let lw = &layers[l];
+            let kv_len = if pl.is_swa { swa_ring_len } else { ctx };
+            let (q8p, q8push, q8gx) = lw.wq.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_q_raw, v8b)?;
+            let (k8p, k8push, k8gx) = lw.wk.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_k_raw, v8b)?;
+            let (v8p, v8push, v8gx) = lw.wv.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_v_raw, v8b)?;
+            let (g8p, g8push, g8gx) = lw.wgate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_gate, v8b)?;
+            let (o8p, o8push, o8gx) = lw.wo.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y, v8b)?;
+            let (fg8p, fg8push, fg8gx) = lw.wff_gate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_gate, v8b)?;
+            let (fu8p, fu8push, fu8gx) = lw.wff_up.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_up, v8b)?;
+            let (fd8p, fd8push, fd8gx) = lw.wff_down.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y, v8b)?;
+
+            v8_steps.push(GlStep(q8p, q8push, q8gx, 1, true));
+            v8_steps.push(GlStep(k8p, k8push, k8gx, 1, false));
+            v8_steps.push(GlStep(v8p, v8push, v8gx, 1, false));
+            v8_steps.push(GlStep(g8p, g8push, g8gx, 1, false));
+
+            let flags = ((pl.use_rope as u32) << 1) | (pl.is_swa as u32);
+            v8_steps.push(GlStep(
+                pl.op_qk_rope,
+                q4_op_push(GL_OP_QK_NORM_ROPE_KV, pl.pool_idx, kv_len, ((nh as u32) << 16) | (nkv as u32), flags, 0, cfg.rms_eps, cfg.rope_base),
+                (nh + nkv) as u32, v8b, true,
+            ));
+            let pc_a = PcFlintAttn {
+                layer: pl.pool_idx, kv_len, n_head: nh as u32, n_kv: nkv as u32,
+                n_swa: if pl.is_swa { cfg.n_swa } else { 0 }, split_k: v8b, scale: attn_scale,
+            };
+            v8_steps.push(GlStep(pl.op_attn_pf, bytemuck::bytes_of(&pc_a).to_vec(), 1, nh as u32, true));
+            v8_steps.push(GlStep(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, asum_f, 0.0, 0.0), (q_dim / 256) as u32, v8b, true));
+            v8_steps.push(GlStep(o8p, o8push, o8gx, 1, true));
+            v8_steps.push(GlStep(pl.op_post_attn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), v8b, 1, true));
+            v8_steps.push(GlStep(fg8p, fg8push, fg8gx, 1, true));
+            v8_steps.push(GlStep(fu8p, fu8push, fu8gx, 1, false));
+            v8_steps.push(GlStep(pl.op_swiglu_q, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, asum_f, 0.0, 0.0), (n_ff / 256) as u32, v8b, true));
+            v8_steps.push(GlStep(fd8p, fd8push, fd8gx, 1, true));
+            v8_steps.push(GlStep(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), v8b, 1, true));
+        }
+        let (v8_lm, v8_lm_push, v8_lm_gx) = w_lm.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_logits, v8b)?;
+        v8_steps.push(GlStep(v8_lm, v8_lm_push, v8_lm_gx, 1, true));
+        v8_steps.push(GlStep(v_am, q4_op_push(GL_OP_ARGMAX_ROWS, vocab as u32, 0, 0, 0, 0, 0.0, 0.0), v8b, 1, true));
+        let v8_items: Vec<Item> = v8_steps.iter().map(|s| Item::Dispatch2(&pipes[s.0], &s.1, s.2, s.3, s.4)).collect();
+        let verify8_cmd = gpu.record_items(&v8_items)?;
+
+        // Prefill tail: copy last token's Q8 & scales -> i_q8 / i_sa, then run fast 1-row gemv_kq LM head (HAS_ASUM=false)!
+        let (pf_lm_head_pipe, pf_lm_head_push, pf_lm_head_gx) = if w_lm.canon == Canonical::Q4K {
+            let (fmt, cb, pb, _) = kernels::layout(w_lm.canon).unwrap();
+            let nb = w_lm.k / 256;
+            let bufs = [
+                &keep[w_lm.ci], &keep[w_lm.pi], &keep[i_q8], &keep[i_sa],
+                &keep[i_logits], &keep[i_logits], &keep[i_logits], &keep[i_logits],
+                &keep[i_logits], &keep[i_logits], &keep[i_logits], &keep[i_logits],
+            ];
+            let p = gpu.new_pipe_sg(
+                kernels::KQ_SPV,
+                &bufs,
+                8,
+                256,
+                &[(0, fmt), (1, cb), (2, pb), (3, 1u32), (4, 1u32), (5, nb), (7, 0u32)],
+                32,
+            )?;
+            let pi = push_pipe(&mut pipes, p);
+            let pc = kernels::PcL4t { n_rows: w_lm.rows, n_blocks: nb };
+            (pi, bytemuck::bytes_of(&pc).to_vec(), w_lm.rows.div_ceil(8))
+        } else {
+            (plm, lmpush, lmgx)
+        };
+        let pf_copy_q8_pipe = push_pipe(
+            &mut pipes,
+            pipe_glimmer_op(
+                gpu, GL_OP_COPY_LAST, kv_q8,
+                &keep[i_pf_q8], &keep[i_q8], &keep[i_dummy], &keep[i_dummy],
+                &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy],
+            )?,
+        );
+        let pf_copy_sa_pipe = push_pipe(
+            &mut pipes,
+            pipe_glimmer_op(
+                gpu, GL_OP_COPY_LAST, kv_q8,
+                &keep[i_pf_sa], &keep[i_sa], &keep[i_dummy], &keep[i_dummy],
+                &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy],
+            )?,
+        );
+
+        Ok(Self {
+            cfg: cfg.clone(),
+            ctx,
+            swa_ring_len,
+            kv_q8,
+            pos: 0,
+            target_layers,
+            keep,
+            pipes,
+            i_raw_emb,
+            i_logits,
+            i_argmax,
+            i_frame,
+            i_pf_raw_emb,
+            i_pf_argmax,
+            i_pf_frame,
+            i_tap_f16,
+            i_dec_tap_f16,
+            i_lm_codes,
+            i_lm_params,
+            lm_canon,
+            dec_cmd,
+            dec_greedy_cmd,
+            verify8_cmd,
+            verify16_cmd,
+            pf_embd_pipe,
+            pf_layers,
+            pf_copy_q8_pipe,
+            pf_copy_sa_pipe,
+            pf_lm_head_pipe,
+            pf_lm_head_push,
+            pf_lm_head_gx,
+            pf_logit_scale_pipe: p_sc,
+            host_emb: vec![0.0f32; h],
+            host_pf_emb: vec![0.0f32; PF_CHUNK * h],
+            host_logits: vec![0.0f32; vocab],
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    pub fn set_pos(&mut self, pos: u32) {
+        self.pos = pos;
+    }
+
+    pub fn lm_head_bufs(&self) -> (&Buf, &Buf, Canonical) {
+        (&self.keep[self.i_lm_codes], &self.keep[self.i_lm_params], self.lm_canon)
+    }
+
+    pub fn verify_tap_f16_buf(&self) -> &Buf {
+        &self.keep[self.i_tap_f16]
+    }
+
+    pub fn decode_tap_f16_buf(&self) -> &Buf {
+        &self.keep[self.i_dec_tap_f16]
+    }
+
+    fn write_dec_frame(&self, gpu: &Gpu, pos: u32) -> Result<()> {
+        let mut fr = [0u32; 8];
+        fr[0] = pos;
+        fr[2] = self.cfg.n_swa_layers() as u32;
+        fr[4] = self.cfg.n_global_layers() as u32;
+        gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&fr))
+    }
+
+    fn write_pf_frame(&self, gpu: &Gpu, pos0: u32, n_tok: u32) -> Result<()> {
+        let mut fr = [0u32; 8];
+        fr[0] = pos0;
+        fr[1] = 0;
+        fr[2] = self.cfg.n_swa_layers() as u32;
+        fr[3] = n_tok;
+        fr[4] = self.cfg.n_global_layers() as u32;
+        gpu.write_buf(&self.keep[self.i_pf_frame], bytemuck::cast_slice(&fr))
+    }
+
+    pub fn step(&mut self, g: &Gguf, gpu: &Gpu, tok: u32) -> Result<&[f32]> {
+        if self.pos >= self.ctx {
+            bail!("GlimmerGpu: context full (pos={} >= ctx={})", self.pos, self.ctx);
+        }
+        dequant_gguf_row(g, "token_embd.weight", tok as usize, &mut self.host_emb)?;
+        gpu.write_buf(&self.keep[self.i_raw_emb], bytemuck::cast_slice(&self.host_emb))?;
+        self.write_dec_frame(gpu, self.pos)?;
+        gpu.submit_recorded(&self.dec_cmd)?;
+        self.pos += 1;
+        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut self.host_logits))?;
+        Ok(&self.host_logits)
+    }
+
+    pub fn step_greedy(&mut self, g: &Gguf, gpu: &Gpu, tok: u32) -> Result<u32> {
+        if self.pos >= self.ctx {
+            bail!("GlimmerGpu: context full (pos={} >= ctx={})", self.pos, self.ctx);
+        }
+        dequant_gguf_row(g, "token_embd.weight", tok as usize, &mut self.host_emb)?;
+        gpu.write_buf(&self.keep[self.i_raw_emb], bytemuck::cast_slice(&self.host_emb))?;
+        self.write_dec_frame(gpu, self.pos)?;
+        gpu.submit_recorded(&self.dec_greedy_cmd)?;
+        self.pos += 1;
+        let mut out = [0u32; 1];
+        gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out[0])
+    }
+
+    pub fn verify_block8_greedy(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32; 8]) -> Result<[u32; 8]> {
+        if self.pos + 8 > self.ctx {
+            bail!("GlimmerGpu: context full in verify_block8 (pos={} + 8 > ctx={})", self.pos, self.ctx);
+        }
+        let h = self.cfg.n_embd as usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            dequant_gguf_row(g, "token_embd.weight", tok as usize, &mut self.host_pf_emb[i * h..(i + 1) * h])?;
+        }
+        gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..8 * h]))?;
+        self.write_pf_frame(gpu, self.pos, 8)?;
+        gpu.submit_recorded(&self.verify8_cmd)?;
+        self.pos += 8;
+        let mut out = [0u32; 8];
+        gpu.read_buf(&self.keep[self.i_pf_argmax], bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
+    pub fn verify_block16_greedy(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32; VERIFY_B]) -> Result<[u32; VERIFY_B]> {
+        if self.pos + VERIFY_B as u32 > self.ctx {
+            bail!("GlimmerGpu: context full in verify_block16 (pos={} + 16 > ctx={})", self.pos, self.ctx);
+        }
+        let h = self.cfg.n_embd as usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            dequant_gguf_row(g, "token_embd.weight", tok as usize, &mut self.host_pf_emb[i * h..(i + 1) * h])?;
+        }
+        gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..VERIFY_B * h]))?;
+        self.write_pf_frame(gpu, self.pos, VERIFY_B as u32)?;
+        gpu.submit_recorded(&self.verify16_cmd)?;
+        self.pos += VERIFY_B as u32;
+        let mut out = [0u32; VERIFY_B];
+        gpu.read_buf(&self.keep[self.i_pf_argmax], bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
+    pub fn prefill(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32]) -> Result<&[f32]> {
+        self.prefill_with_hook(g, gpu, tokens, |_, _, _| Ok(()))
+    }
+
+    pub fn prefill_with_hook<F>(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32], mut on_chunk: F) -> Result<&[f32]>
+    where
+        F: FnMut(&Buf, usize, u32) -> Result<()>,
+    {
+        if tokens.is_empty() {
+            bail!("GlimmerGpu::prefill: empty tokens");
+        }
+        if tokens.len() == 1 {
+            let start_pos = self.pos;
+            let _ = self.step(g, gpu, tokens[0])?;
+            on_chunk(&self.keep[self.i_dec_tap_f16], 1, start_pos)?;
+            return Ok(&self.host_logits);
+        }
+        let h = self.cfg.n_embd as usize;
+        let n_ff = self.cfg.n_ff as usize;
+        let nh = self.cfg.n_head as usize;
+        let nkv = self.cfg.n_kv as usize;
+        let q_dim = nh * self.cfg.head_dim as usize;
+        let kv_dim = nkv * self.cfg.head_dim as usize;
+        let vocab = self.cfg.vocab_size as usize;
+        let n_taps = self.target_layers.len().max(1);
+        let attn_scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let chunk = (tokens.len() - off).min(PF_CHUNK);
+            let is_last = off + chunk == tokens.len();
+            let start_pos = self.pos;
+            if self.pos + chunk as u32 > self.ctx {
+                bail!("GlimmerGpu::prefill: exceeds ctx={}", self.ctx);
+            }
+            for i in 0..chunk {
+                dequant_gguf_row(
+                    g, "token_embd.weight", tokens[off + i] as usize,
+                    &mut self.host_pf_emb[i * h..(i + 1) * h],
+                )?;
+            }
+            gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..chunk * h]))?;
+            self.write_pf_frame(gpu, self.pos, chunk as u32)?;
+
+            let m = chunk as u32;
+            let gy_m = m.div_ceil(64);
+            let pc_g = |rows: usize, k: usize| {
+                bytemuck::bytes_of(&PcGemm { n_rows: rows as u32, n_blocks: (k / 256) as u32, n_tok: m, pad: 0 }).to_vec()
+            };
+
+            let mut steps: Vec<GlStep> = Vec::with_capacity(self.pf_layers.len() * 14 + 6);
+            steps.push(GlStep(
+                self.pf_embd_pipe,
+                q4_op_push(GL_OP_EMBD_NORM_PRE_NORM_Q, h as u32, 0, 0, 0, 0, self.cfg.rms_eps, 0.0),
+                m, 1, true,
+            ));
+
+            for pl in &self.pf_layers {
+                let kv_len = if pl.is_swa { self.swa_ring_len } else { self.ctx };
+                steps.push(GlStep(pl.mm_q, pc_g(q_dim, h), (q_dim as u32).div_ceil(64), gy_m, true));
+                steps.push(GlStep(pl.mm_k, pc_g(kv_dim, h), (kv_dim as u32).div_ceil(64), gy_m, false));
+                steps.push(GlStep(pl.mm_v, pc_g(kv_dim, h), (kv_dim as u32).div_ceil(64), gy_m, false));
+                steps.push(GlStep(pl.mm_gate, pc_g(q_dim, h), (q_dim as u32).div_ceil(64), gy_m, false));
+
+                let flags = ((pl.use_rope as u32) << 1) | (pl.is_swa as u32);
+                steps.push(GlStep(
+                    pl.op_qk_rope,
+                    q4_op_push(GL_OP_QK_NORM_ROPE_KV, pl.pool_idx, kv_len, ((nh as u32) << 16) | (nkv as u32), flags, 0, self.cfg.rms_eps, self.cfg.rope_base),
+                    (nh + nkv) as u32, m, true,
+                ));
+
+                let pc_a = PcFlintAttn {
+                    layer: pl.pool_idx, kv_len, n_head: nh as u32, n_kv: nkv as u32,
+                    n_swa: if pl.is_swa { self.cfg.n_swa } else { 0 }, split_k: m, scale: attn_scale,
+                };
+                steps.push(GlStep(pl.op_attn_pf, bytemuck::bytes_of(&pc_a).to_vec(), m.div_ceil(64), nh as u32, true));
+                steps.push(GlStep(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, 0, 0.0, 0.0), (q_dim / 256) as u32, m, true));
+
+                steps.push(GlStep(pl.mm_o, pc_g(h, q_dim), (h as u32).div_ceil(64), gy_m, true));
+                steps.push(GlStep(pl.op_post_attn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, 0, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, true));
+
+                steps.push(GlStep(pl.mm_ff_gate, pc_g(n_ff, h), (n_ff as u32).div_ceil(64), gy_m, true));
+                steps.push(GlStep(pl.mm_ff_up, pc_g(n_ff, h), (n_ff as u32).div_ceil(64), gy_m, false));
+                steps.push(GlStep(pl.op_swiglu_q, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, 0, 0.0, 0.0), (n_ff / 256) as u32, m, true));
+
+                steps.push(GlStep(pl.mm_ff_down, pc_g(h, n_ff), (h as u32).div_ceil(64), gy_m, true));
+                steps.push(GlStep(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, 0, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, true));
+            }
+
+            if is_last {
+                let q8_u32 = (h / 4) as u32;
+                let sa_u32 = (h / 32) as u32;
+                steps.push(GlStep(
+                    self.pf_copy_q8_pipe,
+                    q4_op_push(GL_OP_COPY_LAST, q8_u32, (chunk as u32 - 1) * q8_u32, 0, 0, 0, 0.0, 0.0),
+                    q8_u32.div_ceil(256), 1, true,
+                ));
+                steps.push(GlStep(
+                    self.pf_copy_sa_pipe,
+                    q4_op_push(GL_OP_COPY_LAST, sa_u32, (chunk as u32 - 1) * sa_u32, 0, 0, 0, 0.0, 0.0),
+                    sa_u32.div_ceil(256), 1, false,
+                ));
+                steps.push(GlStep(self.pf_lm_head_pipe, self.pf_lm_head_push.clone(), self.pf_lm_head_gx, 1, true));
+                steps.push(GlStep(
+                    self.pf_logit_scale_pipe,
+                    q4_op_push(GL_OP_LOGIT_SCALE_SOFTCAP, vocab as u32, 0, 0, 0, 0, self.cfg.logit_scale, self.cfg.final_logit_softcapping),
+                    (vocab as u32).div_ceil(256), 1, true,
+                ));
+            }
+
+            let items: Vec<Item> = steps.iter().map(|s| Item::Dispatch2(&self.pipes[s.0], &s.1, s.2, s.3, s.4)).collect();
+            gpu.run_items(&items, 1)?;
+            on_chunk(&self.keep[self.i_tap_f16], chunk, start_pos)?;
+            self.pos += m;
+            off += chunk;
+        }
+
+        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut self.host_logits))?;
+        Ok(&self.host_logits)
+    }
+
+    pub fn sample_next(&self, cfg: &SampleCfg, rng: &mut Rng) -> u32 {
+        sample_logits(&self.host_logits, cfg, rng)
+    }
+
+    /// Evaluate logits for the final token of `ids` (for `/v1/decisions` & `/v1/systemone`).
+    pub fn eval_logits(&mut self, g: &Gguf, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
+        self.reset();
+        Ok(self.prefill(g, gpu, ids)?.to_vec())
+    }
+
+    /// Streaming text generation (uses DFlash-2 block-8/16 speculative decoding when `df2` is attached & greedy).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream<F>(
+        &mut self,
+        g: &Gguf,
+        sc: &Sidecar,
+        gpu: &Gpu,
+        mut df2: Option<&mut crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        mut on_tok: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut rng_state = sample.map(|(s, seed)| (s, Rng::new(seed)));
+        let greedy = rng_state.as_ref().map(|(s, _)| s.temp <= 0.0).unwrap_or(true);
+        self.reset();
+        let mut out = Vec::new();
+        if max_new == 0 || prompt.is_empty() {
+            return Ok(out);
+        }
+
+        if let (true, Some(df)) = (greedy, df2.as_deref_mut()) {
+            df.reset_state(gpu)?;
+            df.observe_tokens(gpu, sc, prompt)?;
+            let n_taps = df.cfg.target_layers.len();
+            let h = self.cfg.n_embd as usize;
+            let tap_row_bytes = (n_taps * h * 2) as u64;
+
+            let logits = self.prefill_with_hook(g, gpu, prompt, |tap_buf, chunk, start_pos| {
+                let bytes = chunk as u64 * tap_row_bytes;
+                gpu.run_items(&[Item::Copy(tap_buf, 0, df.taps_buf(), 0, bytes)], 1)?;
+                df.commit_staged_taps(gpu, chunk, start_pos)?;
+                Ok(())
+            })?;
+            let first = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            out.push(first);
+            if !on_tok(first) || out.len() >= max_new {
+                return Ok(out);
+            }
+            df.observe_tokens(gpu, sc, &[first])?;
+
+            let mut anchor = first;
+            let mut anchor_emb = vec![0.0f32; h];
+            let mut block = Vec::with_capacity(df.cfg.block_size);
+            let mut ema_acc = 4.0f32;
+            let mut use_16 = false;
+            while out.len() < max_new && self.pos + 8 <= self.ctx {
+                dequant_gguf_row(g, "token_embd.weight", anchor as usize, &mut anchor_emb)?;
+                df.propose_block(gpu, anchor, &anchor_emb, self.pos, &mut block)?;
+                let old_pos = self.pos;
+                let (n_acc, bonus) = if use_16 && self.pos + 16 <= self.ctx && block.len() >= 16 {
+                    let mut blk16 = [0u32; 16];
+                    blk16.copy_from_slice(&block[..16]);
+                    let pred = self.verify_block16_greedy(g, gpu, &blk16)?;
+                    let mut a = 0usize;
+                    while a < 15 && pred[a] == blk16[a + 1] {
+                        a += 1;
+                    }
+                    (a, pred[a])
+                } else {
+                    let mut blk8 = [0u32; 8];
+                    blk8.copy_from_slice(&block[..8]);
+                    let pred = self.verify_block8_greedy(g, gpu, &blk8)?;
+                    let mut a = 0usize;
+                    while a < 7 && pred[a] == blk8[a + 1] {
+                        a += 1;
+                    }
+                    (a, pred[a])
+                };
+                let n_commit = 1 + n_acc;
+                ema_acc = ema_acc * 0.65 + (n_commit as f32) * 0.35;
+                if !use_16 && ema_acc >= 5.5 {
+                    use_16 = true;
+                } else if use_16 && ema_acc < 4.5 {
+                    use_16 = false;
+                }
+                self.set_pos(old_pos + n_commit as u32);
+
+                let bytes = n_commit as u64 * tap_row_bytes;
+                gpu.run_items(&[Item::Copy(self.verify_tap_f16_buf(), 0, df.taps_buf(), 0, bytes)], 1)?;
+                df.commit_staged_taps(gpu, n_commit, old_pos)?;
+
+                let mut emitted = Vec::with_capacity(n_commit);
+                let mut stop = false;
+                for k in 0..n_acc {
+                    let tk = block[1 + k];
+                    out.push(tk);
+                    emitted.push(tk);
+                    if !on_tok(tk) || out.len() >= max_new {
+                        stop = true;
+                        break;
+                    }
+                }
+                if stop {
+                    break;
+                }
+                out.push(bonus);
+                emitted.push(bonus);
+                if !on_tok(bonus) || out.len() >= max_new {
+                    break;
+                }
+                df.observe_tokens(gpu, sc, &emitted)?;
+                anchor = bonus;
+            }
+            return Ok(out);
+        }
+
+        // Standard (sampled or non-draft) decode
+        let logits = self.prefill(g, gpu, prompt)?;
+        let mut next = match rng_state.as_mut() {
+            Some((sc_cfg, rng)) if sc_cfg.temp > 0.0 => sample_logits(logits, sc_cfg, rng),
+            _ => logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32,
+        };
+        out.push(next);
+        if !on_tok(next) {
+            return Ok(out);
+        }
+        while out.len() < max_new && self.pos < self.ctx {
+            next = match rng_state.as_mut() {
+                Some((sc_cfg, rng)) if sc_cfg.temp > 0.0 => {
+                    let lg = self.step(g, gpu, next)?;
+                    sample_logits(lg, sc_cfg, rng)
+                }
+                _ => self.step_greedy(g, gpu, next)?,
+            };
+            out.push(next);
+            if !on_tok(next) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}

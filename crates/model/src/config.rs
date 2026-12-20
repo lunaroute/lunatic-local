@@ -5,6 +5,7 @@ use gguf::{Gguf, Value};
 /// Field names follow llama.cpp's hparams where there is a 1:1 mapping.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    pub hunyuan: bool,
     pub n_embd: u32,
     pub block_count: u32, // trunk + MTP layers
     pub nextn_layers: u32,
@@ -60,6 +61,7 @@ impl Config {
         let block_count = req("block_count")?;
         let nextn_layers = m.get_u32("qwen35.nextn_predict_layers").unwrap_or(0);
         let cfg = Config {
+            hunyuan: false,
             n_embd: req("embedding_length")?,
             block_count,
             nextn_layers,
@@ -97,6 +99,38 @@ impl Config {
             );
         }
         Ok(cfg)
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn hy_mt3(g: &Gguf) -> Result<Self> {
+        let m = &g.meta;
+        // Only the 1.8B layout is supported. The GGUF base already includes NTK scaling.
+        for (key, value) in [
+            ("block_count", 32), ("embedding_length", 2048), ("feed_forward_length", 6144),
+            ("attention.head_count", 16), ("attention.head_count_kv", 4),
+            ("attention.key_length", 128), ("attention.value_length", 128),
+        ] {
+            if m.get_u32(&format!("hunyuan-dense.{key}")) != Some(value) {
+                bail!("unsupported Hunyuan layout: Hy-MT3-1.8B requires {key}={value}");
+            }
+        }
+        if !g.tensors.iter().any(|t| t.name == "token_embd.weight" && t.dims == [2048, 120818]) {
+            bail!("expected Hy-MT3-1.8B token embeddings");
+        }
+        Ok(Self {
+            hunyuan: true, n_embd: 2048, block_count: 32, nextn_layers: 0, n_ff: 6144,
+            head_count: 16, head_count_kv: 4, head_dim: 128, full_attn_interval: 1,
+            rms_eps: m.get_f32("hunyuan-dense.attention.layer_norm_rms_epsilon").context("missing RMS epsilon")?,
+            rope_dims: 128, rope_base: m.get_f32("hunyuan-dense.rope.freq_base").context("missing RoPE base")?,
+            rope_sections: [0; 4], ctx_len: m.get_u32("hunyuan-dense.context_length").context("missing context length")?,
+            d_inner: 0, d_state: 0, conv_kernel: 0, n_group: 0, dt_rank: 0,
+        })
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn ffn_norm(&self, il: u32) -> String {
+        let norm = if self.hunyuan { "ffn_norm" } else { "post_attention_norm" };
+        format!("blk.{il}.{norm}.weight")
     }
 
     /// Trunk blocks, excluding MTP layers.

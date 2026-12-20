@@ -46,6 +46,12 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 const PRE_QWEN35: &[&str] = &["(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"];
 /// GPT4O / inkling2 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_GPT4O)
 const PRE_GPT4O: &[&str] = &["[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"];
+// Hunyuan dense: split numbers, then CJK runs, then words and punctuation.
+const PRE_HUNYUAN: &[&str] = &[
+    r"\p{N}{1,3}",
+    r"[一-龥぀-ゟ゠-ヿ]+",
+    r"[[:punct:]][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
 /// FLINT 3-stage sequential pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_FLINT)
 const PRE_FLINT: &[&str] = &[
     "\\p{N}{1,3}",
@@ -81,6 +87,7 @@ pub struct Tokenizer {
     eos: u32,
     extra_stops: Vec<u32>,
     is_qwen4: bool,
+    is_tekken: bool,
     res: Vec<fancy_regex::Regex>,
     ignore_merges: bool,
 }
@@ -171,13 +178,18 @@ impl Tokenizer {
             }
         }
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        let pre_name = m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35");
         let arch = m.get_str("general.architecture").unwrap_or("");
+        let pre_name = match m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35") {
+            // AtomicChat labels the identical Meta Glimmer vocabulary/merges llama4.
+            "llama4" if arch == "muse-glimmer" => "inkling2",
+            name => name,
+        };
         let is_qwen4 = pre_name == "qwen4" || arch == "qwen4exp";
         let (pre, ignore_merges) = match pre_name {
             "inkling2" | "gpt-4o" => (PRE_GPT4O, true),
             "qwen4" => (PRE_QWEN35, true),
             "flint" => (PRE_FLINT, false),
+            "hunyuan-dense" => (PRE_HUNYUAN, false),
             "pixtral" | "tekken" => (PRE_PIXTRAL, true),
             _ => (PRE_QWEN35, is_qwen4),
         };
@@ -220,14 +232,129 @@ impl Tokenizer {
             eos,
             extra_stops,
             is_qwen4,
+            is_tekken: false,
             res,
             ignore_merges,
         })
     }
 
+    /// Load a Mistral Tekken (`tekken.json`) tokenizer directly (`default_num_special_tokens` special IDs
+    /// followed by `rank`-ordered base64 BPE vocabulary pieces, with anti-injection control-token separation).
+    pub fn from_tekken_file(path: &std::path::Path) -> Result<Self> {
+        use anyhow::Context;
+
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("read {}", path.display()))?;
+        let root: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parse {}", path.display()))?;
+        let cfg = root.get("config").context("tekken.json missing config")?;
+        let pattern = cfg
+            .get("pattern")
+            .and_then(|v| v.as_str())
+            .context("tekken.json missing config.pattern")?;
+        let num_special = cfg
+            .get("default_num_special_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1000) as usize;
+        let default_vocab_size = cfg
+            .get("default_vocab_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(262_144) as usize;
+        let num_ordinary = default_vocab_size.saturating_sub(num_special);
+
+        let vocab_arr = root
+            .get("vocab")
+            .and_then(|v| v.as_array())
+            .context("tekken.json missing vocab array")?;
+        let mut tok_text = vec![String::new(); default_vocab_size];
+        let mut tok_raw: Vec<Box<[u8]>> = vec![Box::default(); default_vocab_size];
+        let mut id_of = HashMap::with_capacity(num_ordinary);
+        let mut raw_id_of: FxMap<Box<[u8]>, u32> =
+            FxMap::with_capacity_and_hasher(num_ordinary, Default::default());
+        let mut byte_ids = [u32::MAX; 256];
+
+        for item in vocab_arr {
+            let rank = item
+                .get("rank")
+                .and_then(|v| v.as_u64())
+                .context("tekken vocab entry missing rank")? as usize;
+            if rank >= num_ordinary {
+                continue;
+            }
+            let b64 = item
+                .get("token_bytes")
+                .and_then(|v| v.as_str())
+                .context("tekken vocab entry missing token_bytes")?;
+            let bytes = decode_base64(b64).context("tekken vocab invalid base64")?;
+            let id = (num_special + rank) as u32;
+            let enc = Self::byte_encode(&bytes);
+            if bytes.len() == 1 && byte_ids[bytes[0] as usize] == u32::MAX {
+                byte_ids[bytes[0] as usize] = id;
+            }
+            tok_text[id as usize] = enc.clone();
+            id_of.insert(enc, id);
+            raw_id_of.insert(bytes.clone().into_boxed_slice(), id);
+            tok_raw[id as usize] = bytes.into_boxed_slice();
+        }
+        let has_all_byte_ids = byte_ids.iter().all(|&x| x != u32::MAX);
+
+        let mut specials = Vec::new();
+        let mut special_id_of = HashMap::new();
+        if let Some(sp_arr) = root.get("special_tokens").and_then(|v| v.as_array()) {
+            for item in sp_arr {
+                let rank = item
+                    .get("rank")
+                    .and_then(|v| v.as_u64())
+                    .context("tekken special_tokens entry missing rank")? as usize;
+                if rank >= num_special {
+                    continue;
+                }
+                let s = item
+                    .get("token_str")
+                    .and_then(|v| v.as_str())
+                    .context("tekken special_tokens entry missing token_str")?;
+                let id = rank as u32;
+                tok_text[id as usize] = Self::byte_encode(s.as_bytes());
+                tok_raw[id as usize] = s.as_bytes().to_vec().into_boxed_slice();
+                special_id_of.insert(s.to_string(), id);
+                if !s.is_empty() {
+                    specials.push((s.to_string(), id));
+                }
+            }
+        }
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let bos = special_id_of.get("<s>").copied();
+        let eos = special_id_of.get("</s>").copied().unwrap_or(2);
+        let res = vec![fancy_regex::Regex::new(pattern)?];
+
+        Ok(Self {
+            id_of,
+            rank_of: HashMap::new(),
+            raw_id_of,
+            byte_ids,
+            has_all_byte_ids,
+            pair_merge: FxMap::default(),
+            tok_raw,
+            specials,
+            special_id_of,
+            tok_text,
+            bos,
+            eos,
+            extra_stops: Vec::new(),
+            is_qwen4: false,
+            is_tekken: true,
+            res,
+            ignore_merges: true,
+        })
+    }
+
     /// Load a HuggingFace `tokenizer.json`, `tokenizer-compat/tokenizer.json`,
-    /// or `tiktoken.model` + `tokenizer_config.json` directory.
+    /// `tekken.json`, or `tiktoken.model` + `tokenizer_config.json` directory.
     pub fn from_hf_dir(dir: &std::path::Path) -> Result<Self> {
+        if dir.join("tekken.json").is_file() {
+            return Self::from_tekken_file(&dir.join("tekken.json"));
+        }
         use anyhow::Context;
 
         let cfg_val: Option<serde_json::Value> = std::fs::read_to_string(dir.join("config.json"))
@@ -482,6 +609,7 @@ impl Tokenizer {
             eos,
             extra_stops,
             is_qwen4,
+            is_tekken: false,
             res,
             ignore_merges,
         })
@@ -491,6 +619,7 @@ impl Tokenizer {
     pub fn eos(&self) -> u32 { self.eos }
     pub fn extra_stops(&self) -> &[u32] { &self.extra_stops }
     pub fn is_qwen4(&self) -> bool { self.is_qwen4 }
+    pub fn is_tekken(&self) -> bool { self.is_tekken }
     pub fn vocab_size(&self) -> usize { self.tok_text.len() }
 
     /// Look up an exact special/control token ID (e.g. `"<think>"`, `"</think>"`, `"<tool_call>"`).

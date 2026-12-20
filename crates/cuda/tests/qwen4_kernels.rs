@@ -1728,6 +1728,7 @@ fn qwen4_host_mmap_ple_matches_pread() -> Result<()> {
         ple_head_dim: 160,
         ple_conv_kernel: 4,
         ple_eos_token_id: 248044,
+        ple_image_token_id: 248056,
         ple_layer_multipliers: vec![1_000_003, 1_000_033, 1_000_037],
         ple_head_offsets: (0..8).map(|i| i * 1000).collect(),
         ple_head_vocab_sizes: vec![997; 8],

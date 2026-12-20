@@ -69,7 +69,7 @@ fn dflash_partial_commit_matches_prefill() -> Result<()> {
     model.run_pf_slice(&gpu, &[248045, 846, 198], 0, false)?;
     model.backup_ver_state(&gpu, false)?;
     let burst = [2427, 494, 220, 16, 310, 220, 18, 15];
-    let state_width = if matches!(std::env::var("QWEN35_GDN_F32").as_deref(), Ok("1" | "true")) { 4 } else { 2 };
+    let state_width = model.gdn_state_bytes / (cfg.n_gdn() as usize * cfg.dt_rank as usize * (cfg.d_state as usize).pow(2));
     for n in [8, 1, 3, 7] {
         model.restore_ver_state(&gpu, false)?;
         model.run_pf_slice(&gpu, &burst, 3, false)?;
@@ -1253,8 +1253,14 @@ impl Qwen35Gpu {
             None
         };
 
-        // Persistent recurrent + KV state buffers (`gdn_f16` halves GDN state bandwidth & VRAM, matching Qwen4!)
-        let gdn_f16 = !matches!(std::env::var("QWEN35_GDN_F32").ok().as_deref(), Some("1" | "true"));
+        // Deep dense Wave32 targets accumulate enough recurrent rounding error
+        // to change greedy decisions even with F16 KV. Keep the 27B state in
+        // F32; smaller models retain the bandwidth-saving half-width state.
+        let gdn_f16 = match std::env::var("QWEN35_GDN_F32").as_deref() {
+            Ok("1" | "true") => false,
+            Ok("0" | "false") => true,
+            _ => !(use_qsa_wave32(gpu) && !is_moe && n_gdn >= 48),
+        };
         let n_state_slots = if has_mtp { m_cap + 1 } else { 1 };
         let gdn_state_elems = n_gdn * nv * ds * ds;
         let gdn_state_bytes = gdn_state_elems * if gdn_f16 { 2 } else { 4 };

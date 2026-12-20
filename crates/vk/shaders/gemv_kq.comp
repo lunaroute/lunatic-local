@@ -27,13 +27,17 @@ layout(constant_id = 2) const uint PB = 16;     // params bytes per block
 layout(constant_id = 3) const uint M = 1;       // tokens per sweep (verify)
 layout(constant_id = 6) const bool SINGLE_BLOCK = false; // K=256: four independent rows per SIMD32
 layout(constant_id = 4) const uint CONTIG = 0;  // 0 = o0..o7 per token, 1 = contiguous o0[m * n_rows + row]
+layout(constant_id = 7) const bool HAS_ASUM = false; // binding 3 is vec2(scale, scale*sum_q) -> eliminates 50% of dp4a ALU!
+layout(constant_id = 8) const uint NR = 1u; // 1, 2, or 4 weight rows per warp -> cuts act loads & boosts MLP!
 
 layout(binding = 0) readonly buffer Cd  { uint codes[]; } c;
 layout(binding = 0) readonly buffer Cd4 { uvec4 codes4[]; } c4;
 layout(binding = 1) readonly buffer Pr  { uint params[]; } p;
+layout(binding = 1) readonly buffer Pr4 { uvec4 params4[]; } p4;
 layout(binding = 2) readonly buffer A   { int a[]; } act;
 layout(binding = 2) readonly buffer A4  { ivec4 a4[]; } act4;
 layout(binding = 3) readonly buffer S  { float s[]; } asc;
+layout(binding = 3) readonly buffer S2 { vec2 s2[]; } asc2;
 layout(binding = 4)  writeonly buffer O0 { float outv[]; } o0;
 layout(binding = 5)  writeonly buffer O1 { float outv[]; } o1;
 layout(binding = 6)  writeonly buffer O2 { float outv[]; } o2;
@@ -64,6 +68,25 @@ void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
     }
 }
 
+// Fast in-register Q4_K scale/min decode from a single 128-bit uvec4 params load!
+// pw.x = (d | dmin<<16), pw.y = scales[0..3], pw.z = scales[4..7], pw.w = scales[8..11]
+void decode_k4_u4(uvec4 pw, uint j, out float dls, out float dmn) {
+    vec2 dm = unpackHalf2x16(pw.x);
+    uint sc, mn;
+    if (j < 4u) {
+        uint sh = j * 8u;
+        sc = (pw.y >> sh) & 63u;
+        mn = (pw.z >> sh) & 63u;
+    } else {
+        uint sh = (j - 4u) * 8u;
+        uint b8 = (pw.w >> sh) & 0xFFu;
+        sc = (b8 & 0xFu) | (((pw.y >> sh) >> 6u & 3u) << 4u);
+        mn = (b8 >> 4u)  | (((pw.z >> sh) >> 6u & 3u) << 4u);
+    }
+    dls = dm.x * float(sc);
+    dmn = -dm.y * float(mn);
+}
+
 const uint ONES = 0x01010101u;
 
 void main() {
@@ -71,17 +94,184 @@ void main() {
     uint lane = gl_LocalInvocationIndex % width;
     uint warp = gl_LocalInvocationIndex / width;
     uint warps = gl_WorkGroupSize.x / width;
-    uint row = gl_WorkGroupID.x * warps + warp;
-    if (row >= pc.n_rows) { return; }
-
     uint ib = lane % 8u;   // sub-block within the block
     uint lb = lane / 8u;   // block within this warp iteration
     uint nb = BLOCKS != 0u ? BLOCKS : pc.n_blocks;
-    uint cbase = row * nb * CB;
-    uint pbase = row * nb * PB;
     // per-token act row strides (u32s and scale slots)
     uint AB = nb * 64u;
     uint ABs = nb * 8u;
+
+    if (NR == 4u && FORMAT == 5u && HAS_ASUM) {
+        uint row0 = (gl_WorkGroupID.x * warps + warp) * 4u;
+        if (row0 >= pc.n_rows) { return; }
+        uint r1 = min(row0 + 1u, pc.n_rows - 1u);
+        uint r2 = min(row0 + 2u, pc.n_rows - 1u);
+        uint r3 = min(row0 + 3u, pc.n_rows - 1u);
+        uint cbase0 = row0 * nb * CB, pbase0 = row0 * nb * PB;
+        uint cbase1 = r1   * nb * CB, pbase1 = r1   * nb * PB;
+        uint cbase2 = r2   * nb * CB, pbase2 = r2   * nb * PB;
+        uint cbase3 = r3   * nb * CB, pbase3 = r3   * nb * PB;
+        uint AB4 = AB >> 2u;
+        uint sh = (ib & 1u) * 4u;
+        float acc0[M], acc1[M], acc2[M], acc3[M];
+        for (uint m0 = 0u; m0 < M; ++m0) { acc0[m0] = 0.0; acc1[m0] = 0.0; acc2[m0] = 0.0; acc3[m0] = 0.0; }
+
+        for (uint it = 0u; it < (nb + 3u) / 4u; ++it) {
+            uint b = it * 4u + lb;
+            if (b < nb) {
+                uint pb0 = pbase0 + b * PB, pb1 = pbase1 + b * PB, pb2 = pbase2 + b * PB, pb3 = pbase3 + b * PB;
+                uint sc0, mn0, sc1, mn1, sc2, mn2, sc3, mn3;
+                scale_min_k4(ib, pb0 + 4u, sc0, mn0);
+                scale_min_k4(ib, pb1 + 4u, sc1, mn1);
+                scale_min_k4(ib, pb2 + 4u, sc2, mn2);
+                scale_min_k4(ib, pb3 + 4u, sc3, mn3);
+                float dls0 = h16_at(pb0) * float(sc0), dmn0 = -h16_at(pb0 + 2u) * float(mn0);
+                float dls1 = h16_at(pb1) * float(sc1), dmn1 = -h16_at(pb1 + 2u) * float(mn1);
+                float dls2 = h16_at(pb2) * float(sc2), dmn2 = -h16_at(pb2 + 2u) * float(mn2);
+                float dls3 = h16_at(pb3) * float(sc3), dmn3 = -h16_at(pb3 + 2u) * float(mn3);
+
+                uint off_b = b * CB + (ib >> 1u) * 32u;
+                uint q4_0 = (cbase0 + off_b) >> 4u;
+                uint q4_1 = (cbase1 + off_b) >> 4u;
+                uint q4_2 = (cbase2 + off_b) >> 4u;
+                uint q4_3 = (cbase3 + off_b) >> 4u;
+                uvec4 w0_0 = (c4.codes4[q4_0] >> sh) & 0x0F0F0F0Fu, w0_1 = (c4.codes4[q4_0 + 1u] >> sh) & 0x0F0F0F0Fu;
+                uvec4 w1_0 = (c4.codes4[q4_1] >> sh) & 0x0F0F0F0Fu, w1_1 = (c4.codes4[q4_1 + 1u] >> sh) & 0x0F0F0F0Fu;
+                uvec4 w2_0 = (c4.codes4[q4_2] >> sh) & 0x0F0F0F0Fu, w2_1 = (c4.codes4[q4_2 + 1u] >> sh) & 0x0F0F0F0Fu;
+                uvec4 w3_0 = (c4.codes4[q4_3] >> sh) & 0x0F0F0F0Fu, w3_1 = (c4.codes4[q4_3 + 1u] >> sh) & 0x0F0F0F0Fu;
+
+                uint ao4 = (b * 64u + ib * 8u) >> 2u;
+                uint s_off = b * 8u + ib;
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    ivec4 a0 = act4.a4[m2 * AB4 + ao4];
+                    ivec4 a1 = act4.a4[m2 * AB4 + ao4 + 1u];
+                    vec2 sa_am = asc2.s2[m2 * ABs + s_off];
+                    int dm0 = dotPacked4x8EXT(int(w0_0.x), a0.x) + dotPacked4x8EXT(int(w0_0.y), a0.y)
+                            + dotPacked4x8EXT(int(w0_0.z), a0.z) + dotPacked4x8EXT(int(w0_0.w), a0.w)
+                            + dotPacked4x8EXT(int(w0_1.x), a1.x) + dotPacked4x8EXT(int(w0_1.y), a1.y)
+                            + dotPacked4x8EXT(int(w0_1.z), a1.z) + dotPacked4x8EXT(int(w0_1.w), a1.w);
+                    int dm1 = dotPacked4x8EXT(int(w1_0.x), a0.x) + dotPacked4x8EXT(int(w1_0.y), a0.y)
+                            + dotPacked4x8EXT(int(w1_0.z), a0.z) + dotPacked4x8EXT(int(w1_0.w), a0.w)
+                            + dotPacked4x8EXT(int(w1_1.x), a1.x) + dotPacked4x8EXT(int(w1_1.y), a1.y)
+                            + dotPacked4x8EXT(int(w1_1.z), a1.z) + dotPacked4x8EXT(int(w1_1.w), a1.w);
+                    int dm2 = dotPacked4x8EXT(int(w2_0.x), a0.x) + dotPacked4x8EXT(int(w2_0.y), a0.y)
+                            + dotPacked4x8EXT(int(w2_0.z), a0.z) + dotPacked4x8EXT(int(w2_0.w), a0.w)
+                            + dotPacked4x8EXT(int(w2_1.x), a1.x) + dotPacked4x8EXT(int(w2_1.y), a1.y)
+                            + dotPacked4x8EXT(int(w2_1.z), a1.z) + dotPacked4x8EXT(int(w2_1.w), a1.w);
+                    int dm3 = dotPacked4x8EXT(int(w3_0.x), a0.x) + dotPacked4x8EXT(int(w3_0.y), a0.y)
+                            + dotPacked4x8EXT(int(w3_0.z), a0.z) + dotPacked4x8EXT(int(w3_0.w), a0.w)
+                            + dotPacked4x8EXT(int(w3_1.x), a1.x) + dotPacked4x8EXT(int(w3_1.y), a1.y)
+                            + dotPacked4x8EXT(int(w3_1.z), a1.z) + dotPacked4x8EXT(int(w3_1.w), a1.w);
+                    acc0[m2] = fma(dls0, sa_am.x * float(dm0), fma(dmn0, sa_am.y, acc0[m2]));
+                    acc1[m2] = fma(dls1, sa_am.x * float(dm1), fma(dmn1, sa_am.y, acc1[m2]));
+                    acc2[m2] = fma(dls2, sa_am.x * float(dm2), fma(dmn2, sa_am.y, acc2[m2]));
+                    acc3[m2] = fma(dls3, sa_am.x * float(dm3), fma(dmn3, sa_am.y, acc3[m2]));
+                }
+            }
+        }
+        for (uint m2 = 0u; m2 < M; ++m2) {
+            if (!SINGLE_BLOCK) {
+                acc0[m2] += subgroupShuffleXor(acc0[m2], 16u); acc0[m2] += subgroupShuffleXor(acc0[m2], 8u);
+                acc1[m2] += subgroupShuffleXor(acc1[m2], 16u); acc1[m2] += subgroupShuffleXor(acc1[m2], 8u);
+                acc2[m2] += subgroupShuffleXor(acc2[m2], 16u); acc2[m2] += subgroupShuffleXor(acc2[m2], 8u);
+                acc3[m2] += subgroupShuffleXor(acc3[m2], 16u); acc3[m2] += subgroupShuffleXor(acc3[m2], 8u);
+            }
+            acc0[m2] += subgroupShuffleXor(acc0[m2], 4u); acc0[m2] += subgroupShuffleXor(acc0[m2], 2u); acc0[m2] += subgroupShuffleXor(acc0[m2], 1u);
+            acc1[m2] += subgroupShuffleXor(acc1[m2], 4u); acc1[m2] += subgroupShuffleXor(acc1[m2], 2u); acc1[m2] += subgroupShuffleXor(acc1[m2], 1u);
+            acc2[m2] += subgroupShuffleXor(acc2[m2], 4u); acc2[m2] += subgroupShuffleXor(acc2[m2], 2u); acc2[m2] += subgroupShuffleXor(acc2[m2], 1u);
+            acc3[m2] += subgroupShuffleXor(acc3[m2], 4u); acc3[m2] += subgroupShuffleXor(acc3[m2], 2u); acc3[m2] += subgroupShuffleXor(acc3[m2], 1u);
+        }
+        if (lane == 0u) {
+            for (uint m2 = 0u; m2 < M; ++m2) {
+                uint ob = m2 * pc.n_rows + row0;
+                o0.outv[ob] = acc0[m2];
+                if (row0 + 1u < pc.n_rows) { o0.outv[ob + 1u] = acc1[m2]; }
+                if (row0 + 2u < pc.n_rows) { o0.outv[ob + 2u] = acc2[m2]; }
+                if (row0 + 3u < pc.n_rows) { o0.outv[ob + 3u] = acc3[m2]; }
+            }
+        }
+        return;
+    }
+
+    if (NR == 2u && FORMAT == 5u && HAS_ASUM) {
+        uint row0 = (gl_WorkGroupID.x * warps + warp) * 2u;
+        if (row0 >= pc.n_rows) { return; }
+        bool has_r1 = (row0 + 1u) < pc.n_rows;
+        uint cbase0 = row0 * nb * CB;
+        uint pbase0 = row0 * nb * PB;
+        uint cbase1 = has_r1 ? ((row0 + 1u) * nb * CB) : cbase0;
+        uint pbase1 = has_r1 ? ((row0 + 1u) * nb * PB) : pbase0;
+        uint AB4 = AB >> 2u;
+        uint sh = (ib & 1u) * 4u;
+        float acc0[M];
+        float acc1[M];
+        for (uint m0 = 0u; m0 < M; ++m0) { acc0[m0] = 0.0; acc1[m0] = 0.0; }
+
+        for (uint it = 0u; it < (nb + 3u) / 4u; ++it) {
+            uint b = it * 4u + lb;
+            if (b < nb) {
+                uvec4 pw0 = p4.params4[row0 * nb + b];
+                uvec4 pw1 = p4.params4[(has_r1 ? (row0 + 1u) : row0) * nb + b];
+                float dls0, dmn0, dls1, dmn1;
+                decode_k4_u4(pw0, ib, dls0, dmn0);
+                decode_k4_u4(pw1, ib, dls1, dmn1);
+
+                uint q4_0 = (cbase0 + b * CB + (ib >> 1u) * 32u) >> 4u;
+                uint q4_1 = (cbase1 + b * CB + (ib >> 1u) * 32u) >> 4u;
+                uvec4 w0_0 = (c4.codes4[q4_0]      >> sh) & 0x0F0F0F0Fu;
+                uvec4 w0_1 = (c4.codes4[q4_0 + 1u] >> sh) & 0x0F0F0F0Fu;
+                uvec4 w1_0 = (c4.codes4[q4_1]      >> sh) & 0x0F0F0F0Fu;
+                uvec4 w1_1 = (c4.codes4[q4_1 + 1u] >> sh) & 0x0F0F0F0Fu;
+
+                uint ao4 = (b * 64u + ib * 8u) >> 2u;
+                uint s_off = b * 8u + ib;
+                for (uint m2 = 0u; m2 < M; ++m2) {
+                    ivec4 a0 = act4.a4[m2 * AB4 + ao4];
+                    ivec4 a1 = act4.a4[m2 * AB4 + ao4 + 1u];
+                    vec2 sa_am = asc2.s2[m2 * ABs + s_off];
+                    int dm0 = dotPacked4x8EXT(int(w0_0.x), a0.x) + dotPacked4x8EXT(int(w0_0.y), a0.y)
+                            + dotPacked4x8EXT(int(w0_0.z), a0.z) + dotPacked4x8EXT(int(w0_0.w), a0.w)
+                            + dotPacked4x8EXT(int(w0_1.x), a1.x) + dotPacked4x8EXT(int(w0_1.y), a1.y)
+                            + dotPacked4x8EXT(int(w0_1.z), a1.z) + dotPacked4x8EXT(int(w0_1.w), a1.w);
+                    int dm1 = dotPacked4x8EXT(int(w1_0.x), a0.x) + dotPacked4x8EXT(int(w1_0.y), a0.y)
+                            + dotPacked4x8EXT(int(w1_0.z), a0.z) + dotPacked4x8EXT(int(w1_0.w), a0.w)
+                            + dotPacked4x8EXT(int(w1_1.x), a1.x) + dotPacked4x8EXT(int(w1_1.y), a1.y)
+                            + dotPacked4x8EXT(int(w1_1.z), a1.z) + dotPacked4x8EXT(int(w1_1.w), a1.w);
+                    acc0[m2] = fma(dls0, sa_am.x * float(dm0), fma(dmn0, sa_am.y, acc0[m2]));
+                    acc1[m2] = fma(dls1, sa_am.x * float(dm1), fma(dmn1, sa_am.y, acc1[m2]));
+                }
+            }
+        }
+        for (uint m2 = 0u; m2 < M; ++m2) {
+            if (!SINGLE_BLOCK) {
+                acc0[m2] += subgroupShuffleXor(acc0[m2], 16u);
+                acc0[m2] += subgroupShuffleXor(acc0[m2], 8u);
+                acc1[m2] += subgroupShuffleXor(acc1[m2], 16u);
+                acc1[m2] += subgroupShuffleXor(acc1[m2], 8u);
+            }
+            acc0[m2] += subgroupShuffleXor(acc0[m2], 4u);
+            acc0[m2] += subgroupShuffleXor(acc0[m2], 2u);
+            acc0[m2] += subgroupShuffleXor(acc0[m2], 1u);
+            acc1[m2] += subgroupShuffleXor(acc1[m2], 4u);
+            acc1[m2] += subgroupShuffleXor(acc1[m2], 2u);
+            acc1[m2] += subgroupShuffleXor(acc1[m2], 1u);
+        }
+        if (lane == 0u) {
+            for (uint m2 = 0u; m2 < M; ++m2) {
+                o0.outv[m2 * pc.n_rows + row0] = acc0[m2];
+                if (has_r1) {
+                    o0.outv[m2 * pc.n_rows + row0 + 1u] = acc1[m2];
+                }
+            }
+        }
+        return;
+    }
+
+    uint row = gl_WorkGroupID.x * warps + warp;
+    if (row >= pc.n_rows) { return; }
+
+    uint cbase = row * nb * CB;
+    uint pbase = row * nb * PB;
     float acc[M];
     for (uint m0 = 0u; m0 < M; ++m0) { acc[m0] = 0.0; }
 
@@ -93,8 +283,10 @@ void main() {
             // this sub-block's 32 acts: u32s [ao .. ao+8), per token m
             uint ao = (b * 256u + ib * 32u) / 4u;
             float sag[M];
-            for (uint m = 0u; m < M; ++m) {
-                sag[m] = asc.s[m * ABs + b * 8u + ib];
+            if (!HAS_ASUM) {
+                for (uint m = 0u; m < M; ++m) {
+                    sag[m] = asc.s[m * ABs + b * 8u + ib];
+                }
             }
             if (FORMAT == 2u) {
                 // Q2_K: params = scales[16] (lo4=sc, hi4=m) + fp16 d (off 16) + fp16 dmin (off 18);
@@ -127,17 +319,15 @@ void main() {
                 }
             } else if (FORMAT == 5u) {
                 // Q4_K: 128-bit uvec4/ivec4 loads (2x4 words = 32 weights per sub-block).
-                float d, dmin, ls = 1.0, fmn = 1.0;
+                float dls, dmn;
                 if (PB == 8u) { // uniform Q4_K: lossless FP32 scale and offset
-                    d = uintBitsToFloat(p.params[pb >> 2u]);
-                    dmin = uintBitsToFloat(p.params[(pb >> 2u) + 1u]);
+                    dls = uintBitsToFloat(p.params[pb >> 2u]);
+                    dmn = -uintBitsToFloat(p.params[(pb >> 2u) + 1u]);
                 } else {
-                    d = h16_at(pb);
-                    dmin = h16_at(pb + 2u);
                     uint sc, mn;
                     scale_min_k4(ib, pb + 4u, sc, mn);
-                    ls = float(sc);
-                    fmn = float(mn);
+                    dls = h16_at(pb) * float(sc);
+                    dmn = -h16_at(pb + 2u) * float(mn);
                 }
                 uint q4 = (cb + (ib >> 1u) * 32u) >> 4u;
                 uint sh = (ib & 1u) * 4u;
@@ -145,6 +335,7 @@ void main() {
                 uvec4 wq1 = (c4.codes4[q4 + 1u] >> sh) & 0x0F0F0F0Fu;
                 uint ao4 = ao >> 2u;
                 uint AB4 = AB >> 2u;
+                uint s_off = b * 8u + ib;
                 for (uint m2 = 0u; m2 < M; ++m2) {
                     ivec4 a0 = act4.a4[m2 * AB4 + ao4];
                     ivec4 a1 = act4.a4[m2 * AB4 + ao4 + 1u];
@@ -152,11 +343,16 @@ void main() {
                            + dotPacked4x8EXT(int(wq0.z), a0.z) + dotPacked4x8EXT(int(wq0.w), a0.w)
                            + dotPacked4x8EXT(int(wq1.x), a1.x) + dotPacked4x8EXT(int(wq1.y), a1.y)
                            + dotPacked4x8EXT(int(wq1.z), a1.z) + dotPacked4x8EXT(int(wq1.w), a1.w);
-                    int am = dotPacked4x8EXT(a0.x, int(ONES)) + dotPacked4x8EXT(a0.y, int(ONES))
-                           + dotPacked4x8EXT(a0.z, int(ONES)) + dotPacked4x8EXT(a0.w, int(ONES))
-                           + dotPacked4x8EXT(a1.x, int(ONES)) + dotPacked4x8EXT(a1.y, int(ONES))
-                           + dotPacked4x8EXT(a1.z, int(ONES)) + dotPacked4x8EXT(a1.w, int(ONES));
-                    acc[m2] += sag[m2] * (d * ls * float(dm) - dmin * fmn * float(am));
+                    if (HAS_ASUM) {
+                        vec2 sa_am = asc2.s2[m2 * ABs + s_off];
+                        acc[m2] = fma(dls, sa_am.x * float(dm), fma(dmn, sa_am.y, acc[m2]));
+                    } else {
+                        int am = dotPacked4x8EXT(a0.x, int(ONES)) + dotPacked4x8EXT(a0.y, int(ONES))
+                               + dotPacked4x8EXT(a0.z, int(ONES)) + dotPacked4x8EXT(a0.w, int(ONES))
+                               + dotPacked4x8EXT(a1.x, int(ONES)) + dotPacked4x8EXT(a1.y, int(ONES))
+                               + dotPacked4x8EXT(a1.z, int(ONES)) + dotPacked4x8EXT(a1.w, int(ONES));
+                        acc[m2] += sag[m2] * (dls * float(dm) + dmn * float(am));
+                    }
                 }
             } else if (FORMAT == 6u) {
                 // Q5_K: 128-bit uvec4/ivec4 loads (qh + qs + acts).

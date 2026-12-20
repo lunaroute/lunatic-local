@@ -559,3 +559,111 @@ fn asr_whisper_enc_attn_d64_and_dec_attns_match_cpu() -> Result<()> {
     assert!(sp_err < 1e-4 && cosine(&got_sp, &got_ca) > 0.99999, "Split-K cross-attn diverged: err={sp_err}");
     Ok(())
 }
+
+#[test]
+fn nemotron35_transcribe_m1_vs_batch_and_pee_match_cpu() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else { return Ok(()); };
+    // 1. PEE Encoder FlashAttention-2 Dh=128 vs CPU reference (T=130, non-64 tail!)
+    let (h_heads, t_len, dh) = (10usize, 130usize, 128usize);
+    let scale = 1.0f32 / (dh as f32).sqrt();
+    let q = gen_f32(h_heads * t_len * dh, 101, 0.5);
+    let k = gen_f32(h_heads * t_len * dh, 131, 0.5);
+    let v = gen_f32(h_heads * t_len * dh, 151, 0.5);
+    let to_h = |arr: &[f32]| -> Vec<u16> { arr.iter().map(|&x| f16::from_f32(x).to_bits()).collect() };
+    let (qh, kh, vh) = (to_h(&q), to_h(&k), to_h(&v));
+    let dq = DeviceBuffer::alloc(&ctx, qh.len() * 2)?; dq.write(0, bytemuck::cast_slice(&qh))?;
+    let dk = DeviceBuffer::alloc(&ctx, kh.len() * 2)?; dk.write(0, bytemuck::cast_slice(&kh))?;
+    let dv = DeviceBuffer::alloc(&ctx, vh.len() * 2)?; dv.write(0, bytemuck::cast_slice(&vh))?;
+    let dout = DeviceBuffer::alloc(&ctx, t_len * h_heads * dh * 2)?;
+    let mut aa = AsrOpArgs {
+        b0: dq.ptr(), b1: dk.ptr(), b2: dv.ptr(), b3: dout.ptr(),
+        a0: t_len as u32, a1: h_heads as u32, f0: scale, ..Default::default()
+    };
+    unsafe {
+        kernels.launch("nt_pee_enc_attn_d128", &LaunchConfig::new([t_len.div_ceil(64) as u32, h_heads as u32, 1], [128, 1, 1], &stream), &mut aa)?;
+    }
+    stream.synchronize()?;
+    let mut got_u16 = vec![0u16; t_len * h_heads * dh];
+    dout.read(0, bytemuck::cast_slice_mut(&mut got_u16))?;
+    let got: Vec<f32> = got_u16.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+    let mut ref_o = vec![0.0f32; t_len * h_heads * dh];
+    for h in 0..h_heads {
+        for qt in 0..t_len {
+            let mut scores = vec![0.0f32; t_len];
+            let mut mx = f32::NEG_INFINITY;
+            for kt in 0..t_len {
+                let mut s = 0.0f32;
+                for d in 0..dh {
+                    s += f16::from_bits(qh[(h * t_len + qt) * dh + d]).to_f32()
+                        * f16::from_bits(kh[(h * t_len + kt) * dh + d]).to_f32();
+                }
+                s *= scale;
+                scores[kt] = s;
+                mx = mx.max(s);
+            }
+            let mut sum = 0.0f32;
+            for s in &mut scores { *s = (*s - mx).exp(); sum += *s; }
+            for d in 0..dh {
+                let mut acc = 0.0f32;
+                for kt in 0..t_len {
+                    acc += (scores[kt] / sum) * f16::from_bits(vh[(h * t_len + kt) * dh + d]).to_f32();
+                }
+                ref_o[qt * (h_heads * dh) + h * dh + d] = acc;
+            }
+        }
+    }
+    let att_err = got.iter().zip(&ref_o).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(cosine(&got, &ref_o) > 0.9999 && att_err < 3e-3, "nt_pee_enc_attn_d128: cos={} err={att_err}", cosine(&got, &ref_o));
+
+    // 2. Mamba-2 Conv1d + SSM Scan: T=16 batch vs 16 x T=1 step parity!
+    let t_seq = 16usize;
+    let zxb_f = gen_f32(t_seq * 10304, 211, 0.5);
+    let zxb_b: Vec<u16> = zxb_f.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect();
+    let cw = gen_f32(6144 * 4, 223, 0.3);
+    let cb = gen_f32(6144, 227, 0.1);
+    let dtb = gen_f32(64, 229, 0.5);
+    let ssm_a: Vec<f32> = (0..64).map(|i| -0.2 - 0.05 * i as f32).collect();
+    let ssm_d = gen_f32(64, 233, 1.0);
+    let d_zxb = DeviceBuffer::alloc(&ctx, zxb_b.len() * 2)?; d_zxb.write(0, bytemuck::cast_slice(&zxb_b))?;
+    let d_cw = DeviceBuffer::alloc(&ctx, cw.len() * 4)?; d_cw.write(0, bytemuck::cast_slice(&cw))?;
+    let d_cb = DeviceBuffer::alloc(&ctx, cb.len() * 4)?; d_cb.write(0, bytemuck::cast_slice(&cb))?;
+    let d_dtb = DeviceBuffer::alloc(&ctx, dtb.len() * 4)?; d_dtb.write(0, bytemuck::cast_slice(&dtb))?;
+    let d_a = DeviceBuffer::alloc(&ctx, ssm_a.len() * 4)?; d_a.write(0, bytemuck::cast_slice(&ssm_a))?;
+    let d_d = DeviceBuffer::alloc(&ctx, ssm_d.len() * 4)?; d_d.write(0, bytemuck::cast_slice(&ssm_d))?;
+
+    let d_cst_b = DeviceBuffer::alloc(&ctx, 3 * 6144 * 4)?;
+    let d_sst_b = DeviceBuffer::alloc(&ctx, 4096 * 128 * 4)?;
+    let d_xbc_b = DeviceBuffer::alloc(&ctx, t_seq * 6144 * 4)?;
+    let d_y_b = DeviceBuffer::alloc(&ctx, t_seq * 4096 * 4)?;
+    d_cst_b.write(0, &vec![0u8; 3 * 6144 * 4])?;
+    d_sst_b.write(0, &vec![0u8; 4096 * 128 * 4])?;
+    let mut cv_b = AsrOpArgs { b0: d_zxb.ptr(), b1: d_cw.ptr(), b2: d_cb.ptr(), b3: d_cst_b.ptr(), b4: d_xbc_b.ptr(), a0: t_seq as u32, a1: 6144, a2: 10304, a3: 4096, ..Default::default() };
+    let mut sc_b = AsrOpArgs { b0: d_zxb.ptr(), b1: d_xbc_b.ptr(), b2: d_dtb.ptr(), b3: d_a.ptr(), b4: d_d.ptr(), b5: d_sst_b.ptr(), b6: d_y_b.ptr(), a0: t_seq as u32, a1: 10304, a2: 10240, ..Default::default() };
+    unsafe {
+        kernels.launch("nt_mamba2_conv1d_silu", &LaunchConfig::new([6144u32.div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut cv_b)?;
+        kernels.launch("nt_mamba2_ssm_scan_f32", &LaunchConfig::new([512, 1, 1], [256, 1, 1], &stream), &mut sc_b)?;
+    }
+
+    let d_cst_s = DeviceBuffer::alloc(&ctx, 3 * 6144 * 4)?;
+    let d_sst_s = DeviceBuffer::alloc(&ctx, 4096 * 128 * 4)?;
+    let d_xbc_s = DeviceBuffer::alloc(&ctx, 6144 * 4)?;
+    let d_y_s = DeviceBuffer::alloc(&ctx, t_seq * 4096 * 4)?;
+    d_cst_s.write(0, &vec![0u8; 3 * 6144 * 4])?;
+    d_sst_s.write(0, &vec![0u8; 4096 * 128 * 4])?;
+    for step in 0..t_seq {
+        let mut cv_s = AsrOpArgs { b0: d_zxb.ptr() + (step * 10304 * 2) as u64, b1: d_cw.ptr(), b2: d_cb.ptr(), b3: d_cst_s.ptr(), b4: d_xbc_s.ptr(), a0: 1, a1: 6144, a2: 10304, a3: 4096, ..Default::default() };
+        let mut sc_s = AsrOpArgs { b0: d_zxb.ptr() + (step * 10304 * 2) as u64, b1: d_xbc_s.ptr(), b2: d_dtb.ptr(), b3: d_a.ptr(), b4: d_d.ptr(), b5: d_sst_s.ptr(), b6: d_y_s.ptr() + (step * 4096 * 4) as u64, a0: 1, a1: 10304, a2: 10240, ..Default::default() };
+        unsafe {
+            kernels.launch("nt_mamba2_conv1d_silu", &LaunchConfig::new([6144u32.div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut cv_s)?;
+            kernels.launch("nt_mamba2_ssm_scan_f32", &LaunchConfig::new([512, 1, 1], [256, 1, 1], &stream), &mut sc_s)?;
+        }
+    }
+    stream.synchronize()?;
+    let mut yb = vec![0.0f32; t_seq * 4096];
+    let mut ys = vec![0.0f32; t_seq * 4096];
+    d_y_b.read(0, bytemuck::cast_slice_mut(&mut yb))?;
+    d_y_s.read(0, bytemuck::cast_slice_mut(&mut ys))?;
+    let m_err = yb.iter().zip(&ys).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(m_err < 1e-5, "Mamba-2 batch vs step max_err={m_err}");
+    Ok(())
+}

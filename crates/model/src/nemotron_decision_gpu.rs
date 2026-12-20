@@ -541,44 +541,7 @@ pub struct NemotronDecisionGpu {
     ws: NdWorkspace,
 }
 
-/// Pre-dequantize specific rows from `output.weight` (falling back to `token_embd.weight` if tied).
-pub fn read_decision_output_rows(
-    g: &Gguf,
-    cfg: &NemotronDecisionConfig,
-    token_ids: &[u32],
-) -> Result<Vec<f32>> {
-    let name = if g.tensors.iter().any(|t| t.name == "output.weight") {
-        "output.weight"
-    } else {
-        "token_embd.weight"
-    };
-    let t = g
-        .tensors
-        .iter()
-        .find(|t| t.name == name)
-        .with_context(|| format!("missing {name}"))?;
-    let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
-    let n_embd = cfg.n_embd as usize;
-    let row_bytes = (n_embd / canon.block_elems() as usize) * canon.block_bytes() as usize;
-    let bytes = g.tensor_bytes(name)?;
-    let scale = read_weight_scale_scalar(g, name)?;
-
-    let mut out = vec![0.0f32; token_ids.len() * n_embd];
-    for (idx, &tid) in token_ids.iter().enumerate() {
-        let tid_u = tid as usize;
-        if (tid_u + 1) * row_bytes > bytes.len() {
-            bail!("token_id {tid} out of range for {name}");
-        }
-        let dst = &mut out[idx * n_embd..(idx + 1) * n_embd];
-        dequant_row(canon, &bytes[tid_u * row_bytes..(tid_u + 1) * row_bytes], dst);
-        if scale != 1.0 {
-            for v in dst.iter_mut() {
-                *v *= scale;
-            }
-        }
-    }
-    Ok(out)
-}
+pub use crate::nemotron_decision::read_decision_output_rows;
 
 impl NemotronDecisionGpu {
     pub fn new(g: &Gguf, cfg: &NemotronDecisionConfig, sc: &Sidecar, gpu: &Gpu) -> Result<Self> {

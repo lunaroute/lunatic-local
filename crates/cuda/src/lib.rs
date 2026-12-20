@@ -4,6 +4,7 @@ include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 
 pub mod config;
 pub mod host;
+pub mod nemochonk_config;
 pub mod qwen4_config;
 pub mod safetensors;
 pub mod toy_ckpt;
@@ -11,13 +12,25 @@ pub mod toy_ckpt;
 #[cfg(feature = "cuda")]
 pub mod cohere_asr;
 #[cfg(feature = "cuda")]
+pub mod dflash;
+#[cfg(feature = "cuda")]
 pub mod engine;
 #[cfg(feature = "cuda")]
 pub mod flint;
 #[cfg(feature = "cuda")]
 pub mod mtp;
 #[cfg(feature = "cuda")]
+pub mod nemochonk_runner;
+#[cfg(feature = "cuda")]
+pub mod nemochonk_weights;
+#[cfg(feature = "cuda")]
 pub mod nemotron_asr;
+#[cfg(feature = "cuda")]
+pub mod nemotron_decision;
+#[cfg(feature = "cuda")]
+pub mod nemotron_h;
+#[cfg(feature = "cuda")]
+pub mod nemotron_transcribe;
 #[cfg(feature = "cuda")]
 pub mod params;
 #[cfg(feature = "cuda")]
@@ -39,6 +52,8 @@ pub mod runtime;
 #[cfg(feature = "cuda")]
 pub mod tp;
 #[cfg(feature = "cuda")]
+pub mod vision;
+#[cfg(feature = "cuda")]
 pub mod weights;
 #[cfg(feature = "cuda")]
 pub mod whisper;
@@ -46,11 +61,21 @@ pub mod whisper;
 #[cfg(feature = "cuda")]
 pub use cohere_asr::CohereAsrCuda;
 #[cfg(feature = "cuda")]
+pub use dflash::{discover_dflash_gguf, DFlashCuda, DFlashGgufConfig, DFlashProposal};
+#[cfg(feature = "cuda")]
 pub use engine::CudaEngine;
 #[cfg(feature = "cuda")]
 pub use flint::{FlintCuda, FlintCudaConfig};
 #[cfg(feature = "cuda")]
+pub use nemochonk_runner::NemoChonkCuda;
+#[cfg(feature = "cuda")]
 pub use nemotron_asr::NemotronAsrCuda;
+#[cfg(feature = "cuda")]
+pub use nemotron_decision::NemotronDecisionCuda;
+#[cfg(feature = "cuda")]
+pub use nemotron_h::NemotronHCuda;
+#[cfg(feature = "cuda")]
+pub use nemotron_transcribe::Nemotron35TranscribeCuda;
 #[cfg(feature = "cuda")]
 pub use qwen35::{Qwen35Cuda, Qwen35CudaConfig};
 #[cfg(feature = "cuda")]
@@ -59,5 +84,7 @@ pub use qwen4::{PleModePref, Qwen4Cuda as Qwen4QscCuda, Qwen4CudaConfig};
 pub use qwen4_runner::Qwen4Cuda;
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
+#[cfg(feature = "cuda")]
+pub use vision::VisionEncoderCuda;
 #[cfg(feature = "cuda")]
 pub use whisper::WhisperCuda;

@@ -101,6 +101,44 @@ fn try_vk_gpu() -> Option<Gpu> {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn wave32_q8_gate_matches_f32_input_oracle() {
+    let Some(gpu) = try_vk_gpu() else { return };
+    if !kernels::qwen4::use_qsa_wave32(&gpu) { return; }
+    // Cross both tile boundaries, exercise signed codes and both packed scales.
+    let (rows, k, tokens) = (73usize, 96usize, 67usize);
+    let codes = det_bytes(rows * k, 42);
+    let scales: Vec<_> = (0..rows * k / 32).map(|i| half::f16::from_f32((i % 7 + 1) as f32 / 512.0)).collect();
+    let x: Vec<_> = (0..tokens * k).map(|i| (i as f32 * 0.127).sin()).collect();
+    let mut want = Vec::new();
+    for input in x.chunks_exact(k) {
+        for row in 0..rows {
+            want.push(input.iter().enumerate().map(|(j, &v)| {
+                let i = row * k + j;
+                v * codes[i] as i8 as f32 * scales[i / 32].to_f32()
+            }).sum::<f32>());
+        }
+    }
+    let c = buf_u32(&gpu, bytemuck::cast_slice(&codes));
+    let mut bits: Vec<_> = scales.iter().map(|s| s.to_bits()).collect();
+    bits.push(0);
+    let s = buf_u32(&gpu, bytemuck::cast_slice(&bits));
+    let a = buf_f32(&gpu, &x);
+    let d = buf_u32(&gpu, &[0]);
+    for m in [1, 4, 0] {
+        let n = if m == 0 { tokens } else { m as usize };
+        let out = buf_f32(&gpu, &vec![f32::NAN; rows * n]);
+        let pipe = pipe_ink_op_m(&gpu, OP_GATE_Q8_F32, m, &c, &a, &out, &s, &d, &d).unwrap();
+        let (gx, gy, count) = if m == 0 { (rows.div_ceil(64), n.div_ceil(64), n * 2) } else { (rows.div_ceil(8), 1, 0) };
+        let push = ink_op_push(OP_GATE_Q8_F32, rows as u32, k as u32, 0, count as u32, k as u32, 0.0, 0.0);
+        gpu.run_items(&[Item::Dispatch2(&pipe, &push, gx as u32, gy as u32, true)], 1).unwrap();
+        let got = read_f32(&gpu, &out, rows * n);
+        assert!(got.iter().all(|v| v.is_finite()));
+        assert_close("Q8 gate", &got, &want[..rows * n], 1e-5);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn iq_contiguous_verify_matches_two_decode_steps() {
     let Some(gpu) = try_vk_gpu() else { return };
     if gpu.coopmat.f16_m != 8 { return; }

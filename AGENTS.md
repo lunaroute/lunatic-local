@@ -14,7 +14,9 @@ A `lunatic-local` release archive contains:
 | `lunatic-local transcribe` / `serve <asr_dir>` | Speech CLI, JSONL worker or persistent HTTP server using a local Hugging Face checkpoint directory. |
 | `perf_graph` *(macOS)* | Direct Metal 4 benchmark & speculative decoding runner (`--pp`, `M=1` decode, `--lookup`, `--dflash` + 2-branch Weaver tree). |
 | `perf_inkling` | Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness. |
+| `perf_nemochonk` *(CUDA)* | Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) CUDA `sm_120a` benchmark, depth-3 MTP parity, `16K–128K` multi-turn agentic cache & `128K–1M` active-context / NIAH harness. |
 | `perf_nemotron` | Nemotron 3 / 3.5 Hybrid (`nemotron_h`, `nemotron_h_moe`) benchmark, CPU parity, MTP equivalence & perplexity harness. |
+| `perf_glimmer` *(Vulkan)* | Meta Muse Glimmer 1.5 (`muse-glimmer`) Vulkan benchmark, CPU/GPU parity & DFlash-2 speculative decoding harness. |
 | `AGENTS.md` | This agent operational guide and exact HTTP/CLI schema reference. |
 | `README.md` | Architecture overview and hardware benchmark tables. |
 | `LICENSE` / `NOTICE` | Apache License 2.0 & attribution notice (`Copyright 2026 LunaRoute, Inc.`). |
@@ -22,8 +24,15 @@ A `lunatic-local` release archive contains:
 ### Supported Backends & Model Architectures (Auto-Detected)
 - **macOS (`aarch64-apple-darwin`, `macOS 15.0+`, Apple Silicon M1, M2, M3, M4 & M5+):** Zero external dependencies (links only Apple system frameworks). Uses native **Metal 4** (`MTL4CommandQueue` + `MTL4ArgumentTable` + `MTLResidencySet`) on macOS 26+ and **Metal 3 + `MTLResidencySet`** on macOS 15 across `MTLGPUFamilyApple7..Apple10` (with portable bitwise `BF16` for M1/M2 and opt-in `LUNATIC_ENABLE_NAX=1` Metal 4 `matmul2d` cooperative-tensor dispatch for M5+).
 - **Linux (`x86_64-unknown-linux-gnu`, `glibc >= 2.35`):** Dynamically `dlopen`s **NVIDIA CUDA** (`sm_120a` Blackwell & `sm_86` Ampere, `TP=1` or PCIe `TP=2`, zero `cuBLAS`/`NCCL`) or **Vulkan 1.3** (Intel Xe2/Xe3 XMX, AMD RDNA 3/3.5 WMMA).
-- **Model Families & Quantizations:** `qwen35` (Qwen 3.5 / 3.8 dense, auto-discovering sibling `*dflash*.gguf`), `qwen35moe` (Qwen 3.5 / 3.6 MoE), `qwen4` / `qwen4exp` (single-file or `-00001-of-0000N.gguf` multi-shard, auto-discovering sibling or `MTP/dflash-*.gguf` block-8 **DFlash 2** drafters and `mtp-*.gguf` heads, plus `BurstEdit` / OpenAI `"prediction"` and `T > 0` speculative rejection sampling), `nemotron_h` / `nemotron_h_moe` (**Nemotron-3-Nano-4B**, **Nemotron-3.5-Lightning-30B-A3B**, **Nemotron-3.5-Super-120B-A12B** LatentMoE; hybrid Mamba-2 SSM + NoPE GQA + ReLU² Dense/MoE/LatentMoE, inline `blk.N.nextn.*` or auto-discovered external `mtp-*.gguf` MTP speculative decoding with dual-bank Mamba-2 rollback, and segmented `eval_logits_batch` across `/v1/decisions` & `/v1/systemone`), `mistral3` (**Nemotron-3.5-Decision-8B** bidirectional encoder with `is_causal=false`, decision-only surfaces `["decisions", "systemone"]`, exact batch invariance `BAT = 0.00000000`, and optional `LUNATIC_NEMOTRON_DECISION_LAYOUT=state_sees_no_questions` for ~3.3× lower latency), `inkling2_loop` (Thinking Machines Inkling-2-Mini GGUF or native HF safetensors directory on CUDA), and `flint` (RecursiveSI Flint v1.1) across all 23 canonical `.qsc` formats (`BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`).
+- **Model Families & Quantizations:** `nemochonk` (`mistralai/NemoChonk-Nano-95B-A7B-Preview` / Mistral 5 Nano native consolidated `consolidated-*.safetensors` + `params.json` + Tekken v15 `tekken.json` directory on CUDA `sm_120a` with built-in depth-3 `MTP` and up to `1M` context), `hunyuan-dense` (Tencent Hy-MT3-1.8B text translation, official Q4_K_M and Q8_0 GGUF on Apple Silicon Metal; send a translation instruction and source text as a user message to `/v1/chat/completions`), `qwen35` (Qwen 3.5 / 3.8 dense, auto-discovering sibling `*dflash*.gguf`), `qwen35moe` (Qwen 3.5 / 3.6 MoE), `qwen4` / `qwen4exp` (single-file or `-00001-of-0000N.gguf` multi-shard, auto-discovering sibling or `MTP/dflash-*.gguf` block-8 **DFlash 2** drafters and `mtp-*.gguf` heads, plus `BurstEdit` / OpenAI `"prediction"` and `T > 0` speculative rejection sampling), `nemotron_h` / `nemotron_h_moe` (**Nemotron-3-Nano-4B**, **Nemotron-3.5-Lightning-30B-A3B**, **Nemotron-3.5-Super-120B-A12B** LatentMoE; hybrid Mamba-2 SSM + NoPE GQA + ReLU² Dense/MoE/LatentMoE, inline `blk.N.nextn.*` or auto-discovered external `mtp-*.gguf` MTP speculative decoding with dual-bank Mamba-2 rollback, and segmented `eval_logits_batch` across `/v1/decisions` & `/v1/systemone`), `mistral3` (**Nemotron-3.5-Decision-8B** bidirectional encoder with `is_causal=false`, decision-only surfaces `["decisions", "systemone"]`, exact batch invariance `BAT = 0.00000000`, and optional `LUNATIC_NEMOTRON_DECISION_LAYOUT=state_sees_no_questions` for ~3.3× lower latency), `inkling2_loop` (Thinking Machines Inkling-2-Mini GGUF or native HF safetensors directory on CUDA), `muse-glimmer` (Meta Muse Glimmer 1.5 30B dense SWA-2048 + Global NoPE + Gated Attention, native Metal on macOS and Vulkan RDNA 3.5 / XMX with auto-discovered DFlash-2 speculative decoding on Linux), and `flint` (RecursiveSI Flint v1.1) across all 23 canonical `.qsc` formats (`BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`).
 - **Multimodal Vision (`mmproj`):** Automatically discovers a sibling `mmproj*.gguf` in the same directory as `<model.gguf>` (or pass `--mmproj <path>` / `--no-mmproj`), enabling image inputs across `/v1/chat/completions`, `/v1/messages`, `/v1/systemone`, and `/v1/decisions`.
+
+### Hy-MT3 text translation (Apple Silicon Metal)
+
+- Use Tencent's official `Hy-MT3-1.8B-GGUF` Q4_K_M or Q8_0. Send a single user message with the translation instruction, target language and source text to `/v1/chat/completions`. Do not supply role tokens, a vision projector or a draft model.
+- For interactive work, leave `LUNATIC_HY_BATCH` unset. Keep instructions and glossaries first so consecutive prompts reuse the matching prefix. For throughput, set `LUNATIC_HY_BATCH=16` before `serve` and send concurrent requests with `temperature: 0` and explicit `max_tokens`. Budget the sum of prompt and reserved output tokens within `--ctx`; this is not `--slots`. Batched FP16 arithmetic can change wording. Within-batch prefix sharing is not reported as a cross-request cache hit.
+- From a source checkout, run `python3 scripts/bench_hy_mt3.py --port 8080 --concurrency 16 --runs 3` with and without `--same-target` for aggregate throughput. Omit `--concurrency` for single-request warm decode. Compare output fingerprints between like configurations. See the README for the M4 reference results.
+- After serving once to build the sidecar, run `HY_MT3_GGUF=/path/to/model.gguf cargo test --release --locked --features metal -p serve --lib hunyuan_metal_translation -- --ignored` on a Mac. This covers cache invalidation, isolated KV ranges, row retirement, reordering and chunked prefill.
 
 ### Speech recognition (ASR)
 
@@ -64,10 +73,11 @@ Before selecting or downloading a model on an unfamiliar machine, run `probe` to
 ./lunatic-local probe --type asr    # speech only; --ctx and --slots are LLM settings
 ```
 
-### Step 2: Check Exact GGUF Memory Budget Before Loading (`lunatic-local info`)
-Always run `info` before `serve` on an unfamiliar machine or context size to confirm `total GiB` fits within `GPU heap GiB`:
+### Step 2: Check Exact Memory Budget Before Loading (`lunatic-local info`)
+Always run `info` before `serve` on an unfamiliar machine or context size to confirm `total GiB` fits within `GPU heap GiB` (supports `.gguf` files as well as Mistral 5 `NemoChonk` consolidated directories on CUDA):
 ```bash
 ./lunatic-local info /path/to/model.gguf --ctx 8192 --slots 1
+./lunatic-local info /path/to/NemoChonk-Nano-95B-A7B-Preview --ctx 131072 --slots 1
 ```
 - If `total` approaches or exceeds `GPU heap` (or unified memory working set on macOS), lower `--ctx` (e.g. `--ctx 4096`), reduce `--slots`, use a smaller quantization (`IQ4_XS` / `Q4_K_M` / `UD-IQ3_XXS`), or shard across 2 CUDA GPUs (`--tp 2 --devices 0,1`).
 - **Qwen4 / Swift-Qwen4 Standalone Engram & N-Gram PLE Tables (`qwen4exp`):** `Swift-Qwen4-35B-A3B` (`GSQ-RCO`, `ukisai`, `IsValorum`, `bartowski`) ships `per_layer_token_embd.weight` outside the trunk shards as a standalone `engram/*.{gguf,gguf_file}` or `ngram/*.{gguf,gguf_file}`. `lunatic-local` auto-discovers it from `./`, `./engram/`, `./ngram/`, `../engram/`, or `../ngram/` (preferring compact `IQ4_NL`/`Q5_1`/`Q8_0` over 41 GiB `BF16` and paging via zero-copy `mmap` with `0 GiB` GPU VRAM on macOS), or you can pass `--ple /path/to/engram.gguf_file` explicitly. External `*mtp*.gguf` heads (e.g. `Strata_mtp-*.gguf`) and `dflash-Qwen4-*.gguf` drafters in `./` or `./MTP/` are also auto-discovered.
@@ -343,6 +353,12 @@ Refactor the function below...<|im_end|>
 
 " \
   --n-gen 128
+
+# 4. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) on NVIDIA RTX PRO 6000 (96 GB, sm_120a):
+#    pp4096 + tg256 SHA-256 M=1 parity, 16K..128K multi-turn agentic sweep, 256K NIAH & 128K..1M active-context sweep
+./perf_nemochonk --model /path/to/NemoChonk-Nano-95B-A7B-Preview --ctx 32768 --chunk 2048 --pp 4096 --n-gen 256 --verify-parity
+./perf_nemochonk --model /path/to/NemoChonk-Nano-95B-A7B-Preview --ctx 135168 --chunk 2048 --n-gen 128 --agentic-bench 16384,32768,65536,131072
+./perf_nemochonk --model /path/to/NemoChonk-Nano-95B-A7B-Preview --chunk 2048 --n-gen 128 --maxctx-bench 131072,262144,524288,1048576
 ```
 
 ---
@@ -376,6 +392,7 @@ All `Q` suffixes are packed contiguously into a single sub-batch activation buff
 | `Qwen35MetalEngine` / `GpuPrefill` | Qwen 3.5 / 3.8 dense on macOS Metal 4 (`qwen35`) | `i_frame` bit-30 frame (`elementwise.metal` `PF_GDN_AB_CONV` `a1=4`, `attn.metal` sentinel `pos=0xFFFFFFFE`) | `qwen4_gdn_chunk.metal` read-only `tgid.z`; `PF_ATTN_PREP_KV` `a0 |= seg_off << 16`; `attn.metal` `wg_id.z` | `pf.max_batch` |
 | `FlintGpu` / `FlPrefill` | RecursiveSI Flint (`flint`, SWA ring + NoPE global) | `i_pf_frame[3] |= 0x4000_0000`, `frame[8..]` = `pos_rope`, `stab = 8 + sub_n` | `flint_ops` (`FL_OP_QK_NORM_ROPE_KV`) writes physical `pos % kv_len` with `pos_rope`; `flint_attn` OP 2 `tgid.z = seg_idx` | `<= min(swa_free, 383)` (`swa_free = swa_ring_len - n_swa`; preserves `use_bn64=false`) |
 | `InklingGpu` / `PrefillPlan` | Inkling 2 Mini (`inkling2_loop`, SWA/full + short-conv + rel bias) | `ink_kv_prep` `has_dyn |= 4`, `OP_SHORT_CONV` `flags |= 32`, `ink_attn_prefill` `use_frame = 4` | `i_frame[1..=sub_n]` keeps exact `tau`; `i_frame[2048..]` holds `local_t` (mirrored into `conv_state[conv_meta_slot]`); `OP_SHORT_CONV` `flags & 8` commit skipped; `gl_WorkGroupID.z` / `wg_id.z = seg_idx` | `<= min(t_cap, 2047, swa_free)` |
+| `Glimmer` (`crates/model/src/glimmer.rs`) | Muse Glimmer 1.5 (`muse-glimmer` macOS Metal) | `Frame.flags = 1`, `n_segs <= 32`, `frame[8..]` `tok_pos`, `frame[264..]` `tok_seg0`, `frame[520..]` `seg_out` | `OP 2` uses `tok_pos` for RoPE & `f.pos + g.y` physical KV write; `OP 3` (`FP16`/`Q8_0`) maps `j >= f.pos` via `f.pos + seg0 + (j - f.pos)`; `OP 0` head projects `seg_out[group.y]`; zero DFlash `tail` | `<= min(chunk, global_free, swa_free)` |
 
 ### 7 Non-Negotiable Contributor & Agent Invariants
 

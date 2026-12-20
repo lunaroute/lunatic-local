@@ -41,6 +41,7 @@ constexpr constant uint Q4_OP_DF2_TOPK16         = 21u;
 constexpr constant uint Q4_OP_PACK_TAP_F16       = 22u;
 constexpr constant uint Q4_OP_DF2_SWIGLU_F16     = 23u;
 constexpr constant uint Q4_OP_DF2_INIT_BLOCK     = 24u;
+constexpr constant uint Q4_OP_F16_TO_Q8          = 25u;
 
 struct Pc {
     uint  op;
@@ -875,7 +876,9 @@ kernel void main0(
         uint kh = wg_id.x;
         uint row = wg_id.y;
         uint nkv = pc.a1, hd = pc.a2, win = pc.a3;
-        uint start_pos = (pc.a0 != 0u) ? b5u[0] : pc.a4;
+        bool dyn_pos = (pc.a0 & 1u) != 0u;
+        bool normal_rope = (pc.a0 & 2u) != 0u;
+        uint start_pos = dyn_pos ? b5u[0] : pc.a4;
         uint pos = start_pos + row;
         uint slot = pos % win;
         uint kv_off = (row * nkv + kh) * hd;
@@ -893,8 +896,13 @@ kernel void main0(
         if (t < hf) {
             float ang = float(pos) * pow(pc.f1, -2.0f * float(t) / float(hd));
             float cs = cos(ang), sn = sin(ang);
-            kr[t]      = half(fma(s_k[t], cs, -s_k[t + hf] * sn));
-            kr[t + hf] = half(fma(s_k[t], sn,  s_k[t + hf] * cs));
+            if (normal_rope) {
+                kr[2u * t]      = half(fma(s_k[2u * t], cs, -s_k[2u * t + 1u] * sn));
+                kr[2u * t + 1u] = half(fma(s_k[2u * t], sn,  s_k[2u * t + 1u] * cs));
+            } else {
+                kr[t]      = half(fma(s_k[t], cs, -s_k[t + hf] * sn));
+                kr[t + hf] = half(fma(s_k[t], sn,  s_k[t + hf] * cs));
+            }
         }
         if (t < hd) {
             vr[t] = half(b1f[kv_off + t]);
@@ -902,16 +910,13 @@ kernel void main0(
         return;
     }
 
-    // 19: DFlash2 block-8 Q/K Norm + RoPE prep.
-    // Dispatch: (nh + nkv, 8, 1), 256 threads.
-    // b0=q_raw [8, nh*hd] F32 (updated in-place), b1=k_raw [8, nkv*hd] F32, b2=v_raw [8, nkv*hd] F32,
-    // b3=qk_norms [2*hd] F32 (q_norm @ 0, k_norm @ hd), b4=kv_noise [2, 8, nkv*hd] F16, b5=frame ([ctx_len, anchor]).
-    // Push: a0=nh(16), a1=nkv(2), a2=hd(128), f0=eps, f1=rope_theta.
     if (op == Q4_OP_DF2_ATTN_PREP) {
         threadgroup float s_v[256];
         uint blk = wg_id.x;
         uint row = wg_id.y;
         uint nh = pc.a0, nkv = pc.a1, hd = pc.a2;
+        bool normal_rope = (pc.a3 & 1u) != 0u;
+        uint bs = (pc.a4 != 0u) ? pc.a4 : 8u;
         uint pos = b5u[0] + row;
         uint hf = hd >> 1u;
         if (blk < nh) {
@@ -926,8 +931,13 @@ kernel void main0(
             if (t < hf) {
                 float ang = float(pos) * pow(pc.f1, -2.0f * float(t) / float(hd));
                 float cs = cos(ang), sn = sin(ang);
-                b0f[q_off + t]      = fma(s_v[t], cs, -s_v[t + hf] * sn);
-                b0f[q_off + t + hf] = fma(s_v[t], sn,  s_v[t + hf] * cs);
+                if (normal_rope) {
+                    b0f[q_off + 2u * t]      = fma(s_v[2u * t], cs, -s_v[2u * t + 1u] * sn);
+                    b0f[q_off + 2u * t + 1u] = fma(s_v[2u * t], sn,  s_v[2u * t + 1u] * cs);
+                } else {
+                    b0f[q_off + t]      = fma(s_v[t], cs, -s_v[t + hf] * sn);
+                    b0f[q_off + t + hf] = fma(s_v[t], sn,  s_v[t + hf] * cs);
+                }
             }
         } else {
             uint kh = blk - nh;
@@ -939,14 +949,19 @@ kernel void main0(
             float rrms = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3])) / float(hd) + pc.f0);
             if (t < hd) s_v[t] = v * rrms * b3f[hd + t];
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint noise_stride = 8u * nkv * hd;
+            uint noise_stride = bs * nkv * hd;
             device half* kn = reinterpret_cast<device half*>(b4f) + kv_off;
             device half* vn = reinterpret_cast<device half*>(b4f) + noise_stride + kv_off;
             if (t < hf) {
                 float ang = float(pos) * pow(pc.f1, -2.0f * float(t) / float(hd));
                 float cs = cos(ang), sn = sin(ang);
-                kn[t]      = half(fma(s_v[t], cs, -s_v[t + hf] * sn));
-                kn[t + hf] = half(fma(s_v[t], sn,  s_v[t + hf] * cs));
+                if (normal_rope) {
+                    kn[2u * t]      = half(fma(s_v[2u * t], cs, -s_v[2u * t + 1u] * sn));
+                    kn[2u * t + 1u] = half(fma(s_v[2u * t], sn,  s_v[2u * t + 1u] * cs));
+                } else {
+                    kn[t]      = half(fma(s_v[t], cs, -s_v[t + hf] * sn));
+                    kn[t + hf] = half(fma(s_v[t], sn,  s_v[t + hf] * cs));
+                }
             }
             if (t < hd) {
                 vn[t] = half(b2f[kv_off + t]);
@@ -1129,6 +1144,46 @@ kernel void main0(
         float rrms = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7])) / float(h) + pc.f0);
         for (uint c = t; c < h; c += 256u) {
             norm_out[c] = half(b3f[row * h + c] * rrms * b2f[c]);
+        }
+        return;
+    }
+
+    if (op == Q4_OP_F16_TO_Q8) {
+        uint K = pc.a0;
+        uint row = wg_id.y;
+        uint idx = wg_id.x * 256u + t;
+        uint g_off = row * K + idx;
+        half2 v2 = as_type<half2>(b0u[g_off >> 1u]);
+        float val = float(((idx & 1u) == 0u) ? v2.x : v2.y);
+        float amax = simd_max(fabs(val));
+        float d = amax / 127.0f;
+        float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = clamp(int(rint(val * inv)), -127, 127);
+        int q1 = simd_shuffle_xor(q, 1u);
+        int q2 = simd_shuffle_xor(q, 2u);
+        int q3 = simd_shuffle_xor(q1, 2u);
+        uint nq = K >> 5u;
+        uint qblk = row * nq + (wg_id.x << 3u) + warp;
+        if ((lane & 3u) == 0u) {
+            uint packed = (uint(q) & 0xFFu)
+                        | ((uint(q1) & 0xFFu) << 8u)
+                        | ((uint(q2) & 0xFFu) << 16u)
+                        | ((uint(q3) & 0xFFu) << 24u);
+            b1u[qblk * 8u + (lane >> 2u)] = packed;
+        }
+        if (pc.a1 != 0u) {
+            int qsum = q;
+            qsum += simd_shuffle_xor(qsum, 16u);
+            qsum += simd_shuffle_xor(qsum, 8u);
+            qsum += simd_shuffle_xor(qsum, 4u);
+            qsum += simd_shuffle_xor(qsum, 2u);
+            qsum += simd_shuffle_xor(qsum, 1u);
+            if (lane == 0u) {
+                b2f[qblk * 2u]      = d;
+                b2f[qblk * 2u + 1u] = d * float(qsum);
+            }
+        } else {
+            if (lane == 0u) { b2f[qblk] = d; }
         }
         return;
     }

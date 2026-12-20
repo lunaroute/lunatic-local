@@ -23,6 +23,7 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--bf16",
     "--kv-bf16",
     "--kv-fp8",
+    "--kv-q8",
     "--ple-gpu",
     "--ple-cpu",
     "--all-quants",
@@ -74,8 +75,8 @@ pub fn render_help(topic: HelpTopic) -> String {
     match topic {
         HelpTopic::Overview => format!(
             "{ver} — High-throughput local LLM/VLM inference & calibrated decision server
-Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86 (Linux)
-Architectures: qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, mmproj ViT
+Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86/sm_121a (Linux)
+Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Apple Silicon), muse-glimmer (Muse Glimmer 1.5, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, mmproj ViT
 
 USAGE:
   lunatic-local <COMMAND> [OPTIONS]
@@ -84,7 +85,7 @@ COMMANDS:
   probe [OPTIONS]                 Detect this machine's hardware & list runnable models/quantizations (LLM & ASR)
   catalog [OPTIONS]               List all supported hardware targets, models (LLM & ASR) & quantizations
   serve <model.gguf | ckpt_dir>   Start the local HTTP server (OpenAI, Anthropic & SystemOne APIs)
-  info <model.gguf>               Inspect model architecture & estimate GPU memory budget before loading
+  info <model.gguf | ckpt_dir>    Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
   transcribe <model_dir> <wav>    Speech to text with Cohere, Nemotron or Whisper
@@ -109,6 +110,7 @@ KEY `serve` OPTIONS:
   --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
   --no-mmproj                     Disable automatic sibling mmproj vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
+  --kv-q8                         Use Q8_0 KV cache compression (Muse Glimmer Metal, ~47% less KV RAM)
   --bf16                          Force BF16 compute path where supported
   --chunk <TOKENS>                Prefill chunk size override
   --tp <1|2>                      Tensor-parallel GPU count (CUDA TP=1 or PCIe TP=2) [default: 1]
@@ -143,6 +145,9 @@ EXAMPLES:
 
   # Serve with reasoning disabled by default for low-latency direct replies
   lunatic-local serve Qwen3.5-4B-IQ4_XS.gguf --port 8080 --ctx 8192 --reasoning-effort none
+
+  # Serve NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) on NVIDIA RTX PRO 6000 (96 GB, up to 1M ctx)
+  lunatic-local serve /path/to/NemoChonk-Nano-95B-A7B-Preview --port 8080 --ctx 131072
 
   # Serve Inkling-2-Mini on NVIDIA CUDA (1x RTX 5090/3090 or 2x RTX 3090 PCIe TP=2)
   lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
@@ -218,11 +223,15 @@ OPTIONS:
   --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash), or native Inkling Inco
                                   DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
+  Muse Glimmer 1.5                Native Metal IQ2–4, K-quants, Q4/5/8, F16/BF16/F32; one text slot, FP16 or --kv-q8 KV
+                                  Opt-in --draft <DFlash-2 GGUF>, greedy & T>0 sampled; adaptive by default
+                                  --n-draft 1..15 fixes the proposal limit and disables suffix bursts
   --n-draft <N>                   Draft tokens proposed per verification step
   --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance
   --chunk <TOKENS>                Prefill chunk size override
   --bf16                          Prefer BF16 execution path
   --kv-bf16 | --kv-fp8            KV cache precision override
+  --kv-q8                         Q8_0 KV cache compression (Muse Glimmer Metal)
   --tp <1|2>                      CUDA tensor parallelism degree (1 or 2 GPUs) [default: 1]
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
   --devices <d0[,d1]>             Explicit CUDA GPU indices (e.g. `0` or `0,1`)
@@ -241,13 +250,13 @@ ENDPOINTS:
             "{ver} — `info` command
 
 USAGE:
-  lunatic-local info <model.gguf> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2>]
+  lunatic-local info <model.gguf | nemochonk_dir> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2>]
 
 DESCRIPTION:
-  Reads GGUF metadata without loading full weights onto the GPU, prints layer composition
-  (full-attention vs linear/GDN blocks, hidden size, architecture), and estimates per-GPU
-  memory footprint (weights + KV cache + recurrent state + fixed scratch) against detected
-  GPU memory.
+  Reads GGUF or Mistral 5 (`NemoChonk`) consolidated metadata without loading full weights onto
+  the GPU, prints layer composition (full/sparse-attention vs linear/GDN/GDP blocks, hidden size,
+  architecture), and estimates per-GPU memory footprint (weights + KV cache + recurrent state +
+  fixed scratch) against detected GPU memory.
 
 OPTIONS:
   --ctx <TOKENS>                  Context length to budget for [default: 8192]

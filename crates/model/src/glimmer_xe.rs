@@ -270,7 +270,7 @@ impl GlimmerGpu {
             "Glimmer requires {need} bytes on GPU"
         );
         let draft = path
-            .map(|path| Qwen4DFlash2Gpu::open(path, g, sc, gpu, CHUNK as usize))
+            .map(|path| Qwen4DFlash2Gpu::open_impl(path, g, sc, gpu, CHUNK as usize, true))
             .transpose()?;
         let mut keep = vec![];
         let mut weights = std::collections::HashMap::new();
@@ -820,6 +820,10 @@ mod tests {
         let first = model.prefill_logits(&gpu, &prompt)?;
         let mut generated = vec![crate::sample::argmax(&first)];
         assert_eq!(model.fused.len(), 52);
+        assert!(
+            !model.draft.as_ref().unwrap().normal_rope,
+            "the assistant uses split-half RoPE"
+        );
         // This prompt starts with a confident proposal and exercises both widths.
         let mut rejected = false;
         while generated.len() < expected.len() {

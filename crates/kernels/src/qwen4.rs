@@ -846,6 +846,7 @@ pub const Q4_OP_DF2_TOPK16: u32 = 21;
 pub const Q4_OP_PACK_TAP_F16: u32 = 22;
 pub const Q4_OP_DF2_SWIGLU_F16: u32 = 23;
 pub const Q4_OP_DF2_INIT_BLOCK: u32 = 24;
+pub const Q4_OP_F16_TO_Q8: u32 = 25;
 
 // qwen4_qsa.comp op codes
 pub const QSA_OP_PREP: u32 = 0;

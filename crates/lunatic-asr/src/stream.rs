@@ -11,13 +11,13 @@ use anyhow::Result;
 pub struct StreamConfig {
     /// Underlying transcription options (language, task, mode, punctuation, max_tokens).
     pub transcribe: TranscribeOptions,
-    /// Minimum newly pushed audio (seconds) before running a decode step (default `0.5`).
+    /// Minimum newly pushed audio (seconds) before running a decode step (default `1.0`).
     pub step_s: f64,
     /// Maximum rolling audio buffer duration (seconds) before force-trimming (default `20.0`).
     pub max_window_s: f64,
     /// Consecutive agreeing steps required to commit a prefix (`>= 2`, default `2`, i.e. LocalAgreement-2).
     pub agreement_n: usize,
-    /// Overlap margin (seconds) retained before the last committed word when trimming PCM (default `0.15`).
+    /// Context margin (seconds) retained before the last committed word when trimming PCM (default `2.0`).
     pub trim_margin_s: f64,
 }
 
@@ -25,10 +25,10 @@ impl Default for StreamConfig {
     fn default() -> Self {
         Self {
             transcribe: TranscribeOptions::default(),
-            step_s: 0.5,
+            step_s: 1.0,
             max_window_s: 20.0,
             agreement_n: 2,
-            trim_margin_s: 0.15,
+            trim_margin_s: 2.0,
         }
     }
 }
@@ -151,16 +151,32 @@ impl AgreementState {
 
         // Compute how much PCM can be safely trimmed from the front of the rolling buffer.
         let mut trim_samples = 0usize;
-        // Keep sentence context: decoding only a short trailing margin can invent words.
-        if !is_final && buffered_s >= self.max_window_s {
-            let half = self.max_window_s * 0.5;
-            let safe = self.committed_words.last().map_or(0., |w| {
-                (w.end - self.trim_margin_s - self.buffer_offset_s).max(0.)
-            });
-            let advance = if remaining_partial.is_empty() { half } else { safe.min(half) };
-            let advance = advance.max(buffered_s - self.max_window_s);
-            trim_samples = (advance * SAMPLE_RATE as f64) as usize;
-            self.buffer_offset_s += trim_samples as f64 / SAMPLE_RATE as f64;
+        if !is_final {
+            // Trim committed audio once we can reclaim >= 1.5s past the retained context margin
+            // (i.e. >= 3.5s of committed audio ahead with default 2.0s margin), keeping ~2s of
+            // sentence context so the rolling buffer stays bounded instead of growing to max_window_s.
+            if let Some(last) = self.committed_words.last() {
+                let target_offset = (last.end - self.trim_margin_s).max(self.buffer_offset_s);
+                let advance_s = target_offset - self.buffer_offset_s;
+                if advance_s >= 1.5 {
+                    let max_trim_s = (buffered_s - 0.5).max(0.0);
+                    let actual_advance = advance_s.min(max_trim_s);
+                    if actual_advance > 0.0 {
+                        trim_samples = (actual_advance * SAMPLE_RATE as f64) as usize;
+                        self.buffer_offset_s += trim_samples as f64 / SAMPLE_RATE as f64;
+                    }
+                }
+            }
+            if trim_samples == 0 && buffered_s >= self.max_window_s {
+                let half = self.max_window_s * 0.5;
+                let safe = self.committed_words.last().map_or(0., |w| {
+                    (w.end - self.trim_margin_s - self.buffer_offset_s).max(0.)
+                });
+                let advance = if remaining_partial.is_empty() { half } else { safe.min(half) };
+                let advance = advance.max(buffered_s - self.max_window_s);
+                trim_samples = (advance * SAMPLE_RATE as f64) as usize;
+                self.buffer_offset_s += trim_samples as f64 / SAMPLE_RATE as f64;
+            }
         }
 
         let partial = join_words(&remaining_partial, !self.committed_text.is_empty());
@@ -174,32 +190,48 @@ impl AgreementState {
         (update, trim_samples)
     }
 
-    /// Strip leading words in `words` that overlap already-committed words from the trimmed margin.
+    /// Strip leading words in `words` that overlap already-committed words.
+    ///
+    /// Follows `whisper_streaming`'s `HypothesisBuffer` order:
+    /// 1. Filter out words whose `start <= last_end - 0.10s` so earlier revisions in the
+    ///    retained audio context can never defeat overlap stripping.
+    /// 2. Run 1..=5-word suffix deduplication against `committed_words` on the remaining tail
+    ///    when the first remaining word starts near `last_end`, preventing duplicates even if
+    ///    a boundary word's timestamp drifts slightly forward.
     fn strip_committed_overlap(&self, words: Vec<WordTimestamp>) -> Vec<WordTimestamp> {
         if self.committed_words.is_empty() || words.is_empty() {
             return words;
         }
         let last_end = self.committed_words.last().unwrap().end;
-        // 1. Drop words whose midpoint is strictly before the last committed word's end
-        //    if they match a recent committed suffix, or match the exact committed suffix text.
-        let max_k = self.committed_words.len().min(words.len());
-        for k in (1..=max_k).rev() {
-            let comm_suf = &self.committed_words[self.committed_words.len() - k..];
-            let cand_pre = &words[..k];
-            let text_match = comm_suf
-                .iter()
-                .zip(cand_pre.iter())
-                .all(|(a, b)| normalize_word(&a.word) == normalize_word(&b.word));
-            if text_match && cand_pre[0].start <= last_end + 0.6 {
-                return words[k..].to_vec();
+
+        // 1. Timestamp filter first: drop words that started before the end of the last
+        //    committed word (with 0.10s tolerance).
+        let remaining: Vec<WordTimestamp> = words
+            .into_iter()
+            .filter(|w| w.start > last_end - 0.10)
+            .collect();
+        if remaining.is_empty() {
+            return remaining;
+        }
+
+        // 2. N-gram suffix dedup (1..=5 words) on the remaining tail if near `last_end`.
+        if remaining[0].start <= last_end + 1.0 {
+            let max_k = self.committed_words.len().min(remaining.len()).min(5);
+            for k in (1..=max_k).rev() {
+                let comm_suf = &self.committed_words[self.committed_words.len() - k..];
+                let cand_pre = &remaining[..k];
+                let text_match = comm_suf.iter().zip(cand_pre.iter()).all(|(a, b)| {
+                    let na = normalize_word(&a.word);
+                    let nb = normalize_word(&b.word);
+                    !na.is_empty() && na == nb
+                });
+                if text_match {
+                    return remaining[k..].to_vec();
+                }
             }
         }
-        // 2. Fallback: drop any leading word that clearly ended well before `last_end - 0.1s`.
-        let skip = words
-            .iter()
-            .take_while(|w| w.end <= last_end - 0.10)
-            .count();
-        words[skip..].to_vec()
+
+        remaining
     }
 }
 
@@ -475,5 +507,129 @@ mod tests {
         assert_eq!(u.committed, "one two");
         assert_eq!(u.partial, " three four");
         assert!(trim > 0);
+    }
+
+    #[test]
+    fn earlier_revision_and_timestamp_drift_never_duplicate_committed_words() {
+        let mut st = AgreementState::new(2, 2.0, 20.0);
+
+        // Steps 1-2: commit "Well, no one knows for certain" (ending at 1.80s).
+        let _ = st.ingest_hypothesis(
+            vec![
+                wt("Well,", 0.0, 0.25),
+                wt("no", 0.30, 0.45),
+                wt("one", 0.46, 0.65),
+                wt("knows", 0.70, 1.05),
+                wt("for", 1.10, 1.35),
+                wt("certain", 1.40, 1.80),
+                wt("wh", 1.82, 1.95),
+            ],
+            2.0,
+            false,
+        );
+        let (u2, _) = st.ingest_hypothesis(
+            vec![
+                wt("Well,", 0.0, 0.25),
+                wt("no", 0.30, 0.45),
+                wt("one", 0.46, 0.65),
+                wt("knows", 0.70, 1.05),
+                wt("for", 1.10, 1.35),
+                wt("certain", 1.40, 1.80),
+                wt("who", 1.80, 2.05),
+                wt("wrote", 2.05, 2.40),
+            ],
+            2.5,
+            false,
+        );
+        assert_eq!(u2.committed, "Well, no one knows for certain");
+        assert_eq!(u2.partial, " who wrote");
+
+        // Step 3: model revises earlier "no one" -> "noone" in the retained window.
+        // Timestamp filter must drop everything up through "certain" (start 1.40 <= 1.70),
+        // keeping only "who wrote life," and committing "who wrote" without duplicating "certain".
+        let (u3, _) = st.ingest_hypothesis(
+            vec![
+                wt("Well,", 0.0, 0.25),
+                wt("noone", 0.30, 0.65),
+                wt("knows", 0.70, 1.05),
+                wt("for", 1.10, 1.35),
+                wt("certain", 1.40, 1.80),
+                wt("who", 1.80, 2.05),
+                wt("wrote", 2.05, 2.40),
+                wt("life,", 2.45, 2.85),
+            ],
+            3.0,
+            false,
+        );
+        assert_eq!(u3.committed, "Well, no one knows for certain who wrote");
+        assert_eq!(u3.partial, " life,");
+
+        // Step 4: commit "life," at [2.45, 2.85].
+        let (u4, _) = st.ingest_hypothesis(
+            vec![
+                wt("for", 1.10, 1.35),
+                wt("certain", 1.40, 1.80),
+                wt("who", 1.80, 2.05),
+                wt("wrote", 2.05, 2.40),
+                wt("life,", 2.45, 2.85),
+                wt("early", 2.90, 3.30),
+            ],
+            3.5,
+            false,
+        );
+        assert_eq!(u4.committed, "Well, no one knows for certain who wrote life,");
+
+        // Step 5: "life," drifts forward to [2.80, 3.10] (> last_end - 0.10 = 2.75).
+        // Suffix n-gram dedup must still strip "life," so it is never committed twice.
+        let (u5, _) = st.ingest_hypothesis(
+            vec![
+                wt("wrote", 2.10, 2.45),
+                wt("life,", 2.80, 3.10),
+                wt("early", 3.15, 3.55),
+                wt("in", 3.60, 3.80),
+            ],
+            4.0,
+            false,
+        );
+        assert_eq!(u5.committed, "Well, no one knows for certain who wrote life, early");
+        assert_eq!(u5.partial, " in");
+    }
+
+    #[test]
+    fn default_config_keeps_context_margin_and_trims_bounded_window() {
+        let cfg = StreamConfig::default();
+        assert_eq!(cfg.step_s, 1.0);
+        assert_eq!(cfg.trim_margin_s, 2.0);
+
+        let mut st = AgreementState::new(cfg.agreement_n, cfg.trim_margin_s, cfg.max_window_s);
+        // Simulate 1s steps where committed words reach 3.5s -> should trim ~1.5s, keeping 2.0s context.
+        let _ = st.ingest_hypothesis(
+            vec![
+                wt("a", 0.2, 0.8),
+                wt("b", 1.0, 1.8),
+                wt("c", 2.0, 2.8),
+                wt("d", 3.0, 3.5),
+                wt("e", 3.6, 4.0),
+            ],
+            4.0,
+            false,
+        );
+        let (u2, trim2) = st.ingest_hypothesis(
+            vec![
+                wt("a", 0.2, 0.8),
+                wt("b", 1.0, 1.8),
+                wt("c", 2.0, 2.8),
+                wt("d", 3.0, 3.5),
+                wt("f", 3.6, 4.2),
+            ],
+            5.0,
+            false,
+        );
+        assert_eq!(u2.committed, "a b c d");
+        assert!(trim2 > 0, "expected PCM trim once committed >= 3.5s ahead");
+        assert!(
+            (st.buffer_offset_s - 1.5).abs() < 0.01,
+            "expected ~2.0s context retained before 3.5s"
+        );
     }
 }

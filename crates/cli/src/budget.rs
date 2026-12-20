@@ -409,6 +409,34 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
             warn: total_gib > limit_gib * MARGIN,
         });
     }
+    if arch == "muse-glimmer" {
+        let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(g)?;
+        let mut weights_bytes = 0u64;
+        for t in &g.tensors {
+            if t.name == "token_embd.weight" && !embed_in_vram {
+                continue;
+            }
+            weights_bytes += t.nbytes;
+        }
+        let kv_bytes_per_head = 34.0 * 4.0; // Q8_0 KV default (`hd=128`)
+        let swa_ring = cfg.n_swa as f64 + 256.0;
+        let swa_kv = (cfg.n_swa_layers() as f64) * swa_ring * 2.0 * (cfg.n_kv as f64) * kv_bytes_per_head;
+        let glob_kv = (cfg.n_global_layers() as f64) * (ctx as f64) * 2.0 * (cfg.n_kv as f64) * kv_bytes_per_head;
+        let weights_gib = (weights_bytes as f64) / GIB;
+        let kv_gib = (swa_kv + glob_kv) * slots as f64 / GIB;
+        let state_gib = 0.25;
+        let fixed_gib = DRIVER_GIB;
+        let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
+        return Ok(Budget {
+            weights_gib,
+            kv_gib,
+            state_gib,
+            fixed_gib,
+            total_gib,
+            limit_gib,
+            warn: total_gib > limit_gib * MARGIN,
+        });
+    }
     if arch != "inkling2_loop" {
         let hp = Hparams::from_model(g)?;
         let mut b = report_with_limit(&hp, ctx, slots, limit_gib);

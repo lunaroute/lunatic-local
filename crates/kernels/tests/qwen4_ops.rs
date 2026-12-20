@@ -107,8 +107,8 @@ fn df2_glimmer_noise_planes() {
     let noise = gpu.alloc(16 * 128 * 4).unwrap();
     let query = upload_f32(&gpu, &[0.; 16 * 128]);
     let pipe = pipe_q4_op(&gpu, Q4_OP_DF2_ATTN_PREP, 1, &query, &zeros, &ones, &ones, &noise, &zeros).unwrap();
-    let push = q4_op_push(Q4_OP_DF2_ATTN_PREP, 1, 1, 128, 0, 0, 1e-5, 500000.);
     for n in [8, 16] {
+        let push = q4_op_push(Q4_OP_DF2_ATTN_PREP, 1, 1, 128, 1, n, 1e-5, 500000.);
         zero_buf(&gpu, &noise);
         gpu.run_items(&[vk::Item::Dispatch2(&pipe, &push, 2, n, true)], 1).unwrap();
         let data = read_u32(&gpu, &noise, n as usize * 128);

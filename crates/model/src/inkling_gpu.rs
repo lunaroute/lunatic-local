@@ -201,6 +201,7 @@ enum PrefillOp {
     PerTok { pi: usize, push: Vec<u8>, gx: u32, mul8: bool, bar: bool },
     Gemm { pi: usize, n_rows: u32, n_blocks: u32, tile_n: u32, bar: bool },
     F32Gemv { pi: usize, rows: u32, k: u32, x_off: u32, x_stride: u32, bar: bool },
+    GateQ8 { pi: usize, rows: u32, k: u32 },
     LoopUp { pi: usize, e: u32, c_off: u32, m_off: u32, d_off: u32, up_strides: u32, bar: bool },
     KvPrep { pi: usize, pc_base: PcInkKvPrep, seq_kv_pages: u32, gx: u32, bar: bool },
     ShortConv { pi: usize, pi_seg: usize, e: u32, st_off: u32, flags: u32, sc: f32, bar: bool },
@@ -298,6 +299,7 @@ impl PrefillPlan {
                     x_stride: *x_stride,
                 })
                 .to_vec(),
+                PrefillOp::GateQ8 { rows, k, .. } => ink_op_push(OP_GATE_Q8_F32, *rows, *k, 0, t_u32 << 1, *k, 0.0, 0.0),
                 PrefillOp::LoopUp { e, c_off, m_off, d_off, up_strides, .. } => ink_op_push(
                     OP_LOOP_CTRL_UP,
                     *e,
@@ -403,6 +405,7 @@ impl PrefillPlan {
                 PrefillOp::F32Gemv { pi, rows, bar, .. } => {
                     Item::Dispatch2(&self.pipes[*pi], push, rows.div_ceil(32), gy_64, *bar)
                 }
+                PrefillOp::GateQ8 { pi, rows, .. } => Item::Dispatch2(&self.pipes[*pi], push, rows.div_ceil(64), gy_64, false),
                 PrefillOp::LoopUp { pi, e, bar, .. } => {
                     Item::Dispatch2(&self.pipes[*pi], push, e.div_ceil(64), gy_64, *bar)
                 }
@@ -713,6 +716,15 @@ struct PhysLayer {
     loop_down: Option<[DenseW; 4]>,
     loop_gain: Option<[usize; 4]>,
     loop_forget: Option<[usize; 4]>,
+}
+
+impl PhysLayer {
+    // Match the gate to the attention sink's input precision. When the
+    // sink uses packed activations keep the gate on that same path.
+    fn use_f32_gate(&self, gpu: &Gpu) -> bool {
+        kernels::qwen4::use_qsa_wave32(gpu)
+            && self.wgate.canon == Canonical::Q8 && self.wsink.canon == Canonical::F32
+    }
 }
 
 impl InklingGpu {
@@ -1253,7 +1265,14 @@ impl InklingGpu {
                 let (pk, pushk, gk, gyk) = pl.wk.pipe_m(gpu, &keep, pipes, m, in_x1, in_q8_1, in_sa_1, i_k_raw, 0, e as u32, 0, dec_aux)?;
                 let (pv, pushv, gv, gyv) = pl.wv.pipe_m(gpu, &keep, pipes, m, in_x2, in_q8_2, in_sa_2, i_v_raw, 0, e as u32, 0, dec_aux)?;
                 let (pr, pushr, gr, gyr) = pl.wrel.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_r, 0, e as u32, 0, dec_aux)?;
-                let (pg, pushg, gg, gyg) = pl.wgate.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_gate, 0, e as u32, 0, dec_aux)?;
+                let (pg, pushg, gg, gyg) = if pl.use_f32_gate(gpu) {
+                    let w = &pl.wgate;
+                    let d = &keep[i_dummy];
+                    let pi = push_pipe(pipes, pipe_ink_op_m(gpu, OP_GATE_Q8_F32, m, &keep[w.ci], &keep[i_x0], &keep[i_gate], &keep[w.pi], d, d)?);
+                    (pi, ink_op_push(OP_GATE_Q8_F32, w.rows, w.k, 0, 0, w.k, 0.0, 0.0), w.rows.div_ceil(8), 1)
+                } else {
+                    pl.wgate.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_gate, 0, e as u32, 0, dec_aux)?
+                };
                 let (ps, pushs, gs, gys) = pl.wsink.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_sinks, 0, e as u32, 0, dec_aux)?;
                 steps.push(InkStep(pq, pushq, gq, gyq, true));
                 steps.push(InkStep(pk, pushk, gk, gyk, false));
@@ -2379,7 +2398,13 @@ impl InklingGpu {
             add_dense(&pl.wk, &mut pipes, &mut ops, in_x1, in_q8_1, in_sa_1, i_k_raw, 0, e as u32, false)?;
             add_dense(&pl.wv, &mut pipes, &mut ops, in_x2, in_q8_2, in_sa_2, i_v_raw, 0, e as u32, false)?;
             add_dense(&pl.wrel, &mut pipes, &mut ops, i_x0, i_q8_0, i_sa_0, i_r, 0, e as u32, false)?;
-            add_dense(&pl.wgate, &mut pipes, &mut ops, i_x0, i_q8_0, i_sa_0, i_gate, 0, e as u32, false)?;
+            if pl.use_f32_gate(gpu) {
+                let w = &pl.wgate;
+                let pi = push_pipe(&mut pipes, pipe_ink_op_m(gpu, OP_GATE_Q8_F32, 0, &self.keep[w.ci], &bufs[i_x0], &bufs[i_gate], &self.keep[w.pi], dummy, dummy)?);
+                ops.push(PrefillOp::GateQ8 { pi, rows: w.rows, k: w.k });
+            } else {
+                add_dense(&pl.wgate, &mut pipes, &mut ops, i_x0, i_q8_0, i_sa_0, i_gate, 0, e as u32, false)?;
+            }
             add_dense(&pl.wsink, &mut pipes, &mut ops, i_x0, i_q8_0, i_sa_0, i_sinks, 0, e as u32, false)?;
             if !pl.is_swa {
                 add_dense(pl.wk_conv_proj.as_ref().unwrap(), &mut pipes, &mut ops, in_x1, in_q8_1, in_sa_1, i_k_dyn, 0, e as u32, false)?;
@@ -3122,6 +3147,7 @@ impl InklingGpu {
                     }
                 }
                 PrefillOp::F32Gemv { .. } => "op_gemv_f32",
+                PrefillOp::GateQ8 { .. } => "gate_q8_f32",
                 PrefillOp::MiscDense { mul8, .. } => if *mul8 { "moe_misc_ext" } else { "gemm_misc_ext" },
                 PrefillOp::LoopUp { .. } => "op_loop_up",
                 PrefillOp::KvPrep { .. } => "kv_prep",

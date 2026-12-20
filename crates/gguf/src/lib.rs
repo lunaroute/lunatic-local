@@ -27,7 +27,7 @@ pub struct Gguf {
     pub tensors: Vec<TensorInfo>,
     pub vocab: Vocab,
     pub path: PathBuf,
-    mmap: memmap2::Mmap,
+    mmap: std::sync::Arc<memmap2::Mmap>,
     data_start: u64,
     extra_shards: Vec<(memmap2::Mmap, u64)>,
 }
@@ -190,7 +190,7 @@ impl Gguf {
             }
         }
 
-        Ok(Gguf { meta, tensors, vocab, path: path.to_path_buf(), mmap, data_start, extra_shards })
+        Ok(Gguf { meta, tensors, vocab, path: path.to_path_buf(), mmap: mmap.into(), data_start, extra_shards })
     }
 
     pub fn open_header_only(path: &Path) -> Result<(Meta, Vec<TensorInfo>, u64)> {
@@ -264,6 +264,11 @@ impl Gguf {
         }
     }
 
+    /// Retain the original mapping for zero-copy GPU imports of unsharded weights.
+    pub fn primary_mapping(&self) -> (std::sync::Arc<memmap2::Mmap>, u64) {
+        (self.mmap.clone(), self.data_start)
+    }
+
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let t = self.tensors.iter().find(|t| t.name == name)
             .ok_or_else(|| anyhow!("no tensor named {name}"))?;
@@ -271,7 +276,7 @@ impl Gguf {
             bail!("tensor {name} has unsupported type id {}", t.ty_raw);
         }
         let (mm, ds) = if t.shard == 0 {
-            (&self.mmap, self.data_start)
+            (self.mmap.as_ref(), self.data_start)
         } else {
             let (smm, sds) = &self.extra_shards[t.shard - 1];
             (smm, *sds)

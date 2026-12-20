@@ -71,13 +71,22 @@ pub struct Safetensors {
 }
 
 impl Safetensors {
-    /// Open a model directory: resolves `model.safetensors.index.json` if present, else
-    /// `model-00001-of-00001.safetensors` or `model.safetensors`.
+    /// Open a model directory: resolves `model.safetensors.index.json` /
+    /// `consolidated.safetensors.index.json` if present, else single-file
+    /// `{model,consolidated}[-00001-of-00001].safetensors`.
     pub fn open_dir(dir: &Path) -> Result<Self> {
-        let idx_path = dir.join("model.safetensors.index.json");
-        let files: Vec<PathBuf> = if idx_path.is_file() {
+        let model_idx = dir.join("model.safetensors.index.json");
+        let cons_idx = dir.join("consolidated.safetensors.index.json");
+        let idx_path = if model_idx.is_file() {
+            Some(model_idx)
+        } else if cons_idx.is_file() {
+            Some(cons_idx)
+        } else {
+            None
+        };
+        let files: Vec<PathBuf> = if let Some(idx_path) = idx_path {
             let txt = std::fs::read_to_string(&idx_path).with_context(|| format!("read {}", idx_path.display()))?;
-            let root: serde_json::Value = serde_json::from_str(&txt).context("parse model.safetensors.index.json")?;
+            let root: serde_json::Value = serde_json::from_str(&txt).context("parse safetensors index.json")?;
             let wmap = root
                 .get("weight_map")
                 .and_then(|v| v.as_object())
@@ -93,8 +102,12 @@ impl Safetensors {
             vec![dir.join("model-00001-of-00001.safetensors")]
         } else if dir.join("model.safetensors").is_file() {
             vec![dir.join("model.safetensors")]
+        } else if dir.join("consolidated-00001-of-00001.safetensors").is_file() {
+            vec![dir.join("consolidated-00001-of-00001.safetensors")]
+        } else if dir.join("consolidated.safetensors").is_file() {
+            vec![dir.join("consolidated.safetensors")]
         } else {
-            bail!("no model*.safetensors found in {}", dir.display());
+            bail!("no {{model,consolidated}}*.safetensors found in {}", dir.display());
         };
         Self::open_files(&files)
     }

@@ -9,17 +9,20 @@ fn sidecar_path(model: &Path) -> PathBuf {
     model.with_extension("qsc")
 }
 
-fn open_or_build(model: &Path, align: u64) -> Result<sidecar::Sidecar> {
-    let g = gguf::Gguf::open(model)?;
+mod glimmer;
+
+fn open_or_build(g: &gguf::Gguf, align: u64) -> Result<sidecar::Sidecar> {
+    anyhow::ensure!(!glimmer::matches(g), "Muse Glimmer uses raw GGUF; use serve instead of the .qsc tools");
+    let model = &g.path;
     let sc = sidecar_path(model);
     let stale = match sidecar::Sidecar::open(&sc) {
-        Ok(s) => s.needs_rebuild(&g) || s.header().align < align,
+        Ok(s) => s.needs_rebuild(g) || s.header().align < align,
         Err(_) => true,
     };
     if stale {
         println!("building sidecar {} (one pass over the weights)...", sc.display());
         let sr = std::fs::metadata(model)?.len() as f64 / 1e9;
-        let h = sidecar::build(&g, &sc, align)?;
+        let h = sidecar::build(g, &sc, align)?;
         println!("built: {} tensors, {:.2} GB source, align {}", h.tensors.len(), sr, h.align);
     }
     sidecar::Sidecar::open(&sc)
@@ -32,7 +35,7 @@ fn usage() -> ! {
   lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
-  lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
+  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
 
@@ -74,6 +77,11 @@ fn main() -> Result<()> {
     let bf16 = args.iter().any(|a| a == "--bf16");
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    let kv_q8 = args.iter().any(|a| a == "--kv-q8");
+    if kv_q8 {
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_GLIMMER_KV_Q8", "1") };
+    }
     if let Some(ple) = flag_str("--ple") {
         // FIXME: Audit that the environment access only happens in single-threaded code.
         unsafe { std::env::set_var("LUNATIC_PLE_PATH", ple) };
@@ -124,13 +132,91 @@ fn main() -> Result<()> {
         Some("sidecar") => {
             let model = positional.get(2).context("model path required")?;
             let align = flag("--align", DEFAULT_SIDECAR_ALIGN);
-            let sc = open_or_build(Path::new(model), align)?;
+            let sc = open_or_build(&gguf::Gguf::open(Path::new(model))?, align)?;
             println!("ok: {} tensors, codes+params, align {}", sc.header().tensors.len(), sc.header().align);
         }
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
+            if model.is_dir() {
+                #[cfg(feature = "cuda")]
+                if cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
+                    let cfg = cuda::nemochonk_config::NemoChonkConfig::from_dir(model)?;
+                    let ctx = flag("--ctx", 131_072) as usize;
+                    let slots = flag("--slots", 1) as usize;
+                    let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
+                    if let Ok(dev) = cuda::runtime::Device::get(0) {
+                        if let Ok(total) = dev.total_mem() {
+                            let gib = total as f64 / (1u64 << 30) as f64;
+                            if gib > 1.0 {
+                                heap_gib = gib;
+                            }
+                        }
+                    }
+                    // Weights footprint after BF16/qscale -> 1x32 MXFP8 conversion (~51.93 GiB on 95B w/ MTP)
+                    let st = cuda::safetensors::Safetensors::open_dir(model)?;
+                    let _ = st;
+                    let mxfp8_b = |elems: usize| elems + elems / 32;
+                    let weights_bytes: usize = {
+                        let emb = cfg.vocab_size * cfg.dim * 2 + mxfp8_b(cfg.vocab_size * cfg.dim); // BF16 embed + MXFP8 output
+                        let moe_blocks = cfg.blocks.iter().filter(|b| b.ffn == cuda::nemochonk_config::NemoFfnKind::LatentMoE).count()
+                            + usize::from(cfg.mtp_n_layers > 0 && cfg.mtp_is_moe);
+                        let moe_per = cfg.moe_num_experts
+                            * (cfg.moe_expert_hidden_dim * (cfg.moe_latent_dim / 2 + cfg.moe_latent_dim / 32)
+                                + cfg.moe_latent_dim * (cfg.moe_expert_hidden_dim / 2 + cfg.moe_expert_hidden_dim / 32))
+                            + (cfg.moe_num_experts + cfg.moe_latent_dim) * cfg.dim * 2
+                            + mxfp8_b(cfg.moe_latent_dim * cfg.dim)
+                            + 2 * mxfp8_b(cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts * cfg.dim);
+                        let gdp_per = mxfp8_b((cfg.gdp_conv_dim() + cfg.gdp_o_dim() + cfg.gdp_v_heads * 4) * cfg.dim)
+                            + mxfp8_b(cfg.dim * cfg.gdp_o_dim());
+                        let dsa_per = mxfp8_b(((cfg.n_heads + 2) * cfg.head_dim + cfg.n_heads * cfg.head_dim
+                            + cfg.dsa_n_heads * cfg.dsa_head_dim)
+                            * cfg.dim)
+                            + (cfg.dsa_head_dim + cfg.dsa_n_heads) * cfg.dim * 2;
+                        emb + moe_blocks * moe_per + cfg.num_gdp_blocks() * gdp_per + (cfg.num_dsa_blocks() + cfg.mtp_n_layers) * dsa_per
+                    };
+                    let kv_bytes = ctx * slots * (cfg.num_dsa_blocks() * (528 + 132)
+                        + cfg.mtp_n_layers * ((if cfg.mtp_fp8_kv_cache { 528 } else { 2 * cfg.head_dim * 2 }) + 132));
+                    let state_bytes = slots * cfg.num_gdp_blocks()
+                        * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
+                            + cfg.gdp_conv_dim() * 3 * 2);
+                    let ring_bytes = 16 * state_bytes;
+                    let score_strip_bytes = 128 * ctx * 2;
+                    let fixed_bytes = (640usize << 20) + ring_bytes + score_strip_bytes;
+                    let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+                    let total_gib = gib(weights_bytes + kv_bytes + state_bytes + fixed_bytes);
+                    println!(
+                        "{}: {} blocks ({} DSA-attention, {} GDP-linear), hidden {}, arch nemochonk (MTP depth {})",
+                        model.display(),
+                        cfg.blocks.len(),
+                        cfg.num_dsa_blocks(),
+                        cfg.num_gdp_blocks(),
+                        cfg.dim,
+                        cfg.mtp_depth,
+                    );
+                    println!(
+                        "\n  ctx {} x {} slot(s) @ TP=1\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
+                        ctx,
+                        slots,
+                        gib(weights_bytes),
+                        gib(kv_bytes),
+                        gib(state_bytes),
+                        gib(fixed_bytes),
+                        total_gib,
+                        heap_gib
+                    );
+                    if total_gib > heap_gib * 0.96 {
+                        println!("  warning: over the soft limit; lower --ctx if load fails");
+                    }
+                    return Ok(());
+                }
+            }
             let g = gguf::Gguf::open(model)?;
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
+            if glimmer::matches(&g) {
+                let draft = flag_str("--draft");
+                let path = draft.as_deref().map(Path::new).filter(|_| !no_draft && flag_opt("--n-draft") != Some(0));
+                return glimmer::info(&g, flag("--ctx", 8192), flag("--slots", 1), path);
+            }
             let hp = lunatic_local::budget::Hparams::from_model(&g)?;
             let ctx = flag("--ctx", 8192) as u32;
             let slots = flag("--slots", 1) as u32;
@@ -201,8 +287,14 @@ fn main() -> Result<()> {
             #[cfg(feature = "vulkan")]
             {
                 let model = Path::new(positional.get(1).context("model path required")?);
-                let _g = gguf::Gguf::open(model)?;
-                let sc = open_or_build(model, flag("--align", DEFAULT_SIDECAR_ALIGN))?;
+                let g = gguf::Gguf::open(model)?;
+                #[cfg(target_os = "macos")]
+                if glimmer::matches(&g) {
+                    let n = if no_draft { 0 } else { flag("--n-draft", u64::MAX) as usize };
+                    return glimmer::bench(&g, flag("--pp", 512), flag("--n-gen", 64), flag("--iters", 3),
+                        flag_str("--draft").as_deref().map(Path::new), n);
+                }
+                let sc = open_or_build(&g, flag("--align", DEFAULT_SIDECAR_ALIGN))?;
                 let gpu = vk::Gpu::new()?;
                 let iters = flag("--iters", 3) as u32;
                 let chunk_gib: u64 = flag("--chunk-gib", 8);
@@ -287,13 +379,13 @@ fn main() -> Result<()> {
             let port = flag("--port", 8080);
             let bind_addr = std::net::SocketAddr::new(host_ip, port as u16);
             #[cfg(any(feature = "cuda", feature = "vulkan"))]
-            if model_path.is_dir() {
-                let quant_s = flag_str("--quant").unwrap_or_else(|| "q4_1".into());
+            {
+                let quant_opt = flag_str("--quant");
                 if let Some(info) = lunatic_asr::inspect_model(model_path)? {
                     let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
-                    let engine = lunatic_asr::AsrEngine::load(model_path, Some(&quant_s), device)?;
+                    let engine = lunatic_asr::AsrEngine::load(model_path, quant_opt.as_deref(), device)?;
                     return lunatic_local::asr_http::serve_asr_http(bind_addr, info.name, engine, mode, max_tokens);
                 }
             }
@@ -325,8 +417,14 @@ fn main() -> Result<()> {
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
             let engine = {
                 if !model_path.is_dir() {
-                    let sc = open_or_build(model_path, DEFAULT_SIDECAR_ALIGN)?;
-                    drop(sc);
+                    let g = gguf::Gguf::open(model_path)?;
+                    if glimmer::matches(&g) {
+                        anyhow::ensure!(!kv_fp8 && !kv_bf16 && !bf16, "Glimmer supports GGUF quants (IQ2..Q8_0) with FP16 or --kv-q8 KV");
+                        let path = draft.as_deref().map(Path::new).filter(|_| n_draft != 0);
+                        glimmer::info(&g, ctx, flag("--slots", 1), path)?;
+                    } else {
+                        open_or_build(&g, DEFAULT_SIDECAR_ALIGN)?;
+                    }
                 }
                 serve::Engine::open_with_all_opts(
                     model_path,
@@ -358,17 +456,18 @@ fn main() -> Result<()> {
             let model_dir = Path::new(positional.get(1).context("model directory required")?);
             let lang = flag_str("--lang");
             let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
-            let quant_s = flag_str("--quant").unwrap_or_else(|| "q4_1".into());
+            let task = lunatic_asr::Task::from_str(&flag_str("--task").unwrap_or_else(|| "transcribe".into()))?;
+            let quant_opt = flag_str("--quant");
             let max_tokens = flag("--max-tokens", 448) as usize;
             let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
-            let mut engine = lunatic_asr::AsrEngine::load(model_dir, Some(&quant_s), device)?;
+            let mut engine = lunatic_asr::AsrEngine::load(model_dir, quant_opt.as_deref(), device)?;
             if args.iter().any(|a| a == "--stdin-jsonl") {
                 run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
             } else {
                 let wav_path = Path::new(positional.get(2).context("WAV audio path required (or pass --stdin-jsonl)")?);
                 let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
                 let (text, tm) = engine.transcribe(&pcm, &lunatic_asr::TranscribeOptions {
-                    language: lang, mode, max_tokens, ..Default::default()
+                    language: lang, task, mode, max_tokens, ..Default::default()
                 })?;
                 eprintln!(
                     "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",

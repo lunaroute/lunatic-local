@@ -175,6 +175,217 @@ fn burst_cap_never_commits_past_max_new_or_ctx() {
 }
 
 #[test]
+fn nemochonk_params_parses_72_sublayers_into_40_blocks_and_mtp() -> Result<()> {
+    use cuda::nemochonk_config::{NemoChonkConfig, NemoFfnKind, NemoMixerKind};
+
+    let raw_params = r#"{
+      "dim": 3072,
+      "n_layers": 72,
+      "head_dim": 256,
+      "hidden_dim": 12288,
+      "n_heads": 16,
+      "n_kv_heads": 1,
+      "rope_theta": 10000.0,
+      "norm_eps": 1e-05,
+      "vocab_size": 262144,
+      "tied_embeddings": false,
+      "max_position_embeddings": 1048576,
+      "nope": "nope",
+      "dsa": {
+        "topk": 2048,
+        "n_heads": 4,
+        "head_dim": 128,
+        "rope_head_dim": 0,
+        "match_nope": true,
+        "norm_eps": 1e-06,
+        "sharing": "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off",
+        "fp8_indexer": true,
+        "fp8_kv_cache": true
+      },
+      "moe": {
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "routed_scale": 3.16,
+        "expert_hidden_dim": 4096,
+        "num_shared_experts": 1,
+        "expert_latent_dim": 768,
+        "expert_latent_rms_norm": true,
+        "shortcut_moe_pos1": true,
+        "experts_fake_quant": "mxfp4",
+        "renorm_strategy": "NORMALIZED_SIGMOID",
+        "use_load_balancing_bias": true,
+        "router_bias_space": "score"
+      },
+      "mtp": {
+        "n_layers": 1,
+        "depth": 3,
+        "norm_strategy": "megatron",
+        "is_moe": true,
+        "nope": "nope",
+        "shortcut_moe": true,
+        "dsa": {
+          "topk": 2048,
+          "n_heads": 4,
+          "head_dim": 128,
+          "norm_eps": 1e-06,
+          "fp8_indexer": true,
+          "fp8_kv_cache": false
+        }
+      },
+      "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+      "ffn_type": "squared_relu",
+      "squared_relu_tanh_clamp_scale": 16.0,
+      "gdp": {
+        "n_qk_heads": 24,
+        "n_v_heads": 24,
+        "qk_head_dim": 128,
+        "v_head_dim": 64,
+        "conv_kernel_size": 4,
+        "output_gate": "mamba2",
+        "num_householder": 3
+      },
+      "residual": {
+        "wide_residual": {
+          "num_residuals": 3,
+          "retention": {
+            "init": 0.999,
+            "max_forget": 0.1
+          }
+        }
+      }
+    }"#;
+
+    let cfg = NemoChonkConfig::from_params_json_str(raw_params)?;
+    assert_eq!(cfg.blocks.len(), 40);
+    assert_eq!(cfg.num_gdp_blocks(), 32);
+    assert_eq!(cfg.num_dsa_blocks(), 8);
+    assert_eq!(cfg.blocks[0].mixer, NemoMixerKind::Gdp);
+    assert_eq!(cfg.blocks[0].ffn, NemoFfnKind::Dense);
+    assert_eq!(cfg.blocks[0].mixer_sublayer, 0);
+    assert_eq!(cfg.blocks[0].ffn_sublayer, Some(1));
+    assert_eq!(cfg.blocks[2].mixer, NemoMixerKind::Gdp);
+    assert_eq!(cfg.blocks[2].ffn, NemoFfnKind::None);
+    assert_eq!(cfg.blocks[2].ffn_sublayer, None);
+    assert_eq!(cfg.blocks[3].mixer, NemoMixerKind::Dsa { has_indexer: true });
+    assert_eq!(cfg.blocks[3].ffn, NemoFfnKind::LatentMoE);
+    assert_eq!(cfg.blocks[3].mixer_sublayer, 5);
+    assert_eq!(cfg.blocks[3].ffn_sublayer, Some(6));
+    assert_eq!(cfg.blocks[39].mixer_sublayer, 70);
+    assert_eq!(cfg.blocks[39].ffn_sublayer, Some(71));
+    assert_eq!(cfg.mtp_depth, 3);
+    assert_eq!(cfg.gdp_conv_dim(), 3072 + 3 * (3072 + 1536));
+    Ok(())
+}
+
+#[test]
+fn nemochonk_mxfp8_conversion_and_cpu_reference_oracles_match_spec() -> Result<()> {
+    use cuda::nemochonk_config::{
+        cpu_clamped_relu2, cpu_gdp_h3_step_and_gated_norm, cpu_sigmoid_bias_topk,
+        cpu_wide_write_read_rmsnorm, quantize_bf16_qscale_to_mxfp8_cpu,
+    };
+    use half::bf16;
+
+    // 1. BF16 + power-of-two F32 qscale_weight [1, 2] -> MXFP8 E4M3 [1, 64] + UE8M0 [1, 2]
+    let mut bf16_row = vec![0u8; 64 * 2];
+    for i in 0..32 {
+        let b = bf16::from_f32(1.5).to_le_bytes();
+        bf16_row[2 * i..2 * i + 2].copy_from_slice(&b);
+    }
+    for i in 32..64 {
+        let b = bf16::from_f32(-6.0).to_le_bytes();
+        bf16_row[2 * i..2 * i + 2].copy_from_slice(&b);
+    }
+    let scales_f32 = [0.5f32, 2.0f32]; // 2^-1 (exp=126), 2^1 (exp=128) -> scaled values +3.0 and -3.0
+    let (codes, e8m0) = quantize_bf16_qscale_to_mxfp8_cpu(&bf16_row, bytemuck::cast_slice(&scales_f32), 1, 64)?;
+    assert_eq!(e8m0, vec![126u8, 128u8]);
+    assert_eq!(codes.len(), 64);
+
+    // 2. Clamped squared ReLU: negative -> 0, huge positive -> saturates at 16^2 = 256
+    assert_eq!(cpu_clamped_relu2(-5.0, 16.0), 0.0);
+    assert!((cpu_clamped_relu2(1000.0, 16.0) - 256.0).abs() < 1e-3);
+
+    // 3. Score-space sigmoid router with load-balancing bias & routed_scale = 3.16
+    let logits = [0.0f32, -2.0, 2.0, 0.1]; // sigmoids: [0.5, 0.1192, 0.8808, 0.5250]
+    let bias = [0.5f32, 0.0, -0.5, 0.0];   // keys:     [1.0, 0.1192, 0.3808, 0.5250] -> top-2 ids = [0, 3]!
+    let (ids, wts) = cpu_sigmoid_bias_topk(&logits, &bias, 2, 3.16);
+    assert_eq!(ids, vec![0, 3]);
+    assert!((wts.iter().sum::<f32>() - 3.16).abs() < 1e-5);
+
+    // 4. WideResidual BF16 read-factor rounding & dual update
+    let mut streams = vec![bf16::from_f32(1.0); 3 * 4];
+    let update = vec![bf16::from_f32(0.5); 4];
+    let extra = vec![bf16::from_f32(0.5); 4];
+    let norm_w = vec![bf16::from_f32(1.0); 4];
+    let w_l = [bf16::from_f32(0.0); 3];
+    let r_l = [bf16::from_f32(0.0); 3];
+    let rd_l = [bf16::from_f32(0.0); 3];
+    let out = cpu_wide_write_read_rmsnorm(
+        &mut streams,
+        Some(&update),
+        Some(&extra),
+        Some(&w_l),
+        Some(&r_l),
+        0.1,
+        &rd_l,
+        &norm_w,
+        1e-5,
+        1,
+        4,
+    );
+    assert_eq!(out.len(), 4);
+
+    // 5. 3-Householder GDP single-decay + post-gate RMSNorm (`norm_before_gate = False`)
+    let mut state = vec![0.0f32; 2 * 4 * 8]; // 2 heads, V=4, K=8
+    let q = vec![1.0f32; 2 * 8];
+    let k = vec![0.5f32; 2 * 3 * 8];
+    let v = vec![2.0f32; 2 * 3 * 4];
+    let gate = vec![1.0f32; 2 * 4];
+    let o_norm_w = vec![1.0f32; 2 * 4];
+    let out_gdp = cpu_gdp_h3_step_and_gated_norm(
+        &mut state,
+        &q,
+        &k,
+        &v,
+        &[0.1, -0.2],
+        &[0.0; 6],
+        &[0.0, 0.0],
+        &[0.0, 0.0],
+        &gate,
+        &o_norm_w,
+        1e-5,
+        2,
+        3,
+        8,
+        4,
+    );
+    assert_eq!(out_gdp.len(), 8);
+    assert!(out_gdp.iter().all(|x| x.is_finite() && x.abs() > 0.0));
+    Ok(())
+}
+
+#[test]
+fn nemochonk_toy_checkpoint_roundtrips_consolidated_safetensors_and_tekken() -> Result<()> {
+    use cuda::nemochonk_config::{cpu_nemochonk_forward_logits, write_toy_nemochonk_checkpoint, NemoChonkConfig};
+
+    let dir = tempfile::tempdir()?;
+    let cfg = write_toy_nemochonk_checkpoint(dir.path())?;
+    assert!(NemoChonkConfig::is_nemochonk_dir(dir.path()));
+    let loaded = NemoChonkConfig::from_dir(dir.path())?;
+    assert_eq!(loaded.blocks.len(), cfg.blocks.len());
+
+    let tok = tokenizer::Tokenizer::from_hf_dir(dir.path())?;
+    assert!(tok.is_tekken());
+    let st = cuda::safetensors::Safetensors::open_dir(dir.path())?;
+    assert!(st.has("tok_embeddings.weight"));
+    assert!(st.has("mtp_linear.weight"));
+
+    let logits = cpu_nemochonk_forward_logits(dir.path(), &[1, 1001, 1002, 1003])?;
+    assert_eq!(logits.len(), cfg.vocab_size);
+    assert!(logits.iter().all(|v| v.is_finite()));
+    Ok(())
+}
+
+#[test]
 fn df2_candidate_prior_excludes_padding_and_orders_equal_norms_by_id() {
     use half::bf16;
     let values = [3.0f32, 4.0, 0.0, 5.0, 6.0, 0.0, 100.0, 100.0];

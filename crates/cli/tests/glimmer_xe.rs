@@ -3,7 +3,7 @@ use std::process::Command;
 
 #[test]
 fn glimmer_rejects_empty_benchmark() {
-    let out = Command::new(env!("CARGO_BIN_EXE_perf_glimmer"))
+    let out = Command::new(env!("CARGO_BIN_EXE_perf_glimmer_xe"))
         .args(["--model", "absent.gguf", "--prompt", "Hello", "--gen", "0"])
         .output()
         .unwrap();
@@ -15,7 +15,7 @@ fn glimmer_rejects_empty_benchmark() {
 #[ignore = "requires official GLIMMER and GLIMMER_DRAFT checkpoints and Xe3"]
 fn glimmer_dflash_matches_target() {
     let run = |draft: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_perf_glimmer"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_perf_glimmer_xe"));
         cmd.args([
             "--model",
             &std::env::var("GLIMMER").unwrap(),
@@ -47,7 +47,7 @@ fn glimmer_dflash_matches_target() {
 #[test]
 #[ignore = "requires official GLIMMER checkpoint and Xe3"]
 fn glimmer_reference_tokens() {
-    let out = Command::new(env!("CARGO_BIN_EXE_perf_glimmer"))
+    let out = Command::new(env!("CARGO_BIN_EXE_perf_glimmer_xe"))
         .args([
             "--model",
             &std::env::var("GLIMMER").unwrap(),

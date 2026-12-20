@@ -1,13 +1,13 @@
 //! Single-slot greedy benchmark for Meta's Glimmer 1.5 INT4 GGUF.
 #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("perf_glimmer requires Linux Intel Vulkan")
+    anyhow::bail!("perf_glimmer_xe requires Linux Intel Vulkan")
 }
 
 #[cfg(all(target_os = "linux", feature = "vulkan"))]
 fn main() -> anyhow::Result<()> {
     use anyhow::{Context, bail, ensure};
-    use model::glimmer_gpu::{GlimmerConfig, GlimmerGpu};
+    use model::glimmer_xe::{GlimmerConfig, GlimmerGpu};
     use std::{path::PathBuf, time::Instant};
     let mut args = std::env::args().skip(1);
     let mut draft = None;
@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
             "--xmx" => xmx = true,
             "--help" | "-h" => {
                 println!(
-                    "perf_glimmer --model FILE (--prompt TEXT | --ids JSON_ARRAY) [--ctx 8192] [--gen 64] [--repeat 1] [--xmx] [--dflash FILE]\nRaw completion. --prompt prepends BOS; --ids is verbatim. --xmx uses FP16 prefill, which may change output."
+                    "perf_glimmer_xe --model FILE (--prompt TEXT | --ids JSON_ARRAY) [--ctx 8192] [--gen 64] [--repeat 1] [--xmx] [--dflash FILE]\nRaw completion. --prompt prepends BOS; --ids is verbatim. --xmx uses FP16 prefill, which may change output."
                 );
                 return Ok(());
             }

@@ -131,6 +131,7 @@ pub fn devices() -> Vec<DeviceInfo> {
 pub enum ModelFamily {
     CohereTranscribe,
     NemotronAsr,
+    NemotronTranscribe30B,
     Whisper,
 }
 
@@ -139,6 +140,7 @@ impl ModelFamily {
         match self {
             Self::CohereTranscribe => "cohere_asr_v2",
             Self::NemotronAsr => "nemotron3_5_asr",
+            Self::NemotronTranscribe30B => "nemotron_h_moe_transcribe",
             Self::Whisper => "whisper",
         }
     }
@@ -181,6 +183,12 @@ pub const COHERE_LANGUAGES: &[&str] = &[
 
 pub const NEMOTRON_LANGUAGES: &[&str] = &["en"];
 
+pub const NEMOTRON35_TRANSCRIBE_LANGUAGES: &[&str] = &[
+    "en", "ar", "zh", "fr", "de", "hi", "it", "ja", "es", "ko", "pt", "ru", "th", "hy", "no", "bg",
+    "hr", "cs", "da", "nl", "et", "fi", "el", "he", "hu", "id", "lv", "lt", "mt", "ta", "bn", "pl",
+    "ro", "sk", "sl", "sv", "tr", "tl", "uk", "vi",
+];
+
 pub const WHISPER_LANGUAGES: &[&str] = &[
     "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv",
     "it", "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no",
@@ -194,17 +202,29 @@ pub const WHISPER_LANGUAGES: &[&str] = &[
 /// Inspect a HuggingFace checkpoint directory (`config.json`) and return its [`ModelInfo`]
 /// without loading weights onto the GPU.
 pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("asr-model")
+        .to_string();
+    if model::nemotron_transcribe::resolve_nemotron35_transcribe_paths(dir)?.is_some() {
+        return Ok(Some(ModelInfo {
+            name,
+            family: ModelFamily::NemotronTranscribe30B,
+            arch: "nemotron_h_moe_transcribe",
+            languages: NEMOTRON35_TRANSCRIBE_LANGUAGES,
+            supports_streaming: false,
+            timestamps: TimestampQuality::Estimated,
+            supports_translate: true,
+            default_quant: "f16",
+        }));
+    }
     let cfg_path = dir.join("config.json");
     if !cfg_path.is_file() {
         return Ok(None);
     }
     let cfg_txt = std::fs::read_to_string(&cfg_path)
         .with_context(|| format!("read {}", cfg_path.display()))?;
-    let name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asr-model")
-        .to_string();
 
     if cfg_txt.contains("\"cohere_asr_v2\"") {
         Ok(Some(ModelInfo {
@@ -305,6 +325,8 @@ enum BackendEngine {
     #[cfg(feature = "cuda")]
     NemotronCuda(cuda::NemotronAsrCuda),
     #[cfg(feature = "cuda")]
+    NemotronTranscribe30BCuda(cuda::Nemotron35TranscribeCuda),
+    #[cfg(feature = "cuda")]
     WhisperCuda(cuda::WhisperCuda),
     // Field order matters: drop the model and its buffers before dropping `vk::Gpu`.
     #[cfg(feature = "gpu")]
@@ -351,6 +373,11 @@ impl AsrEngine {
                     let e = cuda::NemotronAsrCuda::load(dir, q, device)?;
                     return Ok(Self { info, inner: BackendEngine::NemotronCuda(e) });
                 }
+                ModelFamily::NemotronTranscribe30B => {
+                    let q = WeightFmt::from_str(quant_s)?;
+                    let e = cuda::Nemotron35TranscribeCuda::load(dir, q, device)?;
+                    return Ok(Self { info, inner: BackendEngine::NemotronTranscribe30BCuda(e) });
+                }
                 ModelFamily::Whisper => {
                     let q = CohereQuant::from_str(quant_s)?;
                     let e = cuda::WhisperCuda::load(dir, q, device)?;
@@ -374,6 +401,9 @@ impl AsrEngine {
                 ModelFamily::NemotronAsr => {
                     let q = WeightFmt::from_str(quant_s)?;
                     BackendEngine::Nemotron(model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, dir, q)?, gpu)
+                }
+                ModelFamily::NemotronTranscribe30B => {
+                    bail!("Nemotron 3.5 Transcribe 30B-A4B requires an NVIDIA CUDA GPU (--features cuda)")
                 }
                 ModelFamily::Whisper => {
                     let q = CohereQuant::from_str(quant_s)?;
@@ -416,6 +446,10 @@ impl AsrEngine {
             }
             #[cfg(feature = "cuda")]
             BackendEngine::NemotronCuda(e) => e.transcribe(pcm_16k_mono, lang),
+            #[cfg(feature = "cuda")]
+            BackendEngine::NemotronTranscribe30BCuda(e) => {
+                e.transcribe(pcm_16k_mono, lang, opts.task.as_str(), None, opts.max_tokens)
+            }
             #[cfg(feature = "cuda")]
             BackendEngine::WhisperCuda(e) => {
                 e.transcribe(pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens)

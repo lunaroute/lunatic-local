@@ -107,6 +107,38 @@ pub fn estimate_word_timestamps(text: &str, offset_s: f64, duration_s: f64) -> V
     out
 }
 
+/// Choose a peak within the inclusive DTW span, keeping the earliest frame on ties.
+fn dtw_trim_peak(row: &[f32], start: usize, end: usize) -> usize {
+    let peak = |lo: usize, hi: usize| {
+        (lo..=hi).fold(lo, |best, f| if row[f] > row[best] { f } else { best })
+    };
+    let strongest = peak(start, end);
+    // The three-frame median can leave a residual sink in the first or last
+    // two encoder frames. Only reconsider such peaks, and only if there is
+    // room for two distinct five-frame (~400 ms) regions. Interior peaks and
+    // short spans keep their original timing, important for streaming overlap.
+    const WIDTH: usize = 5;
+    let at_edge = |f: usize| f < 2 || f + 2 >= row.len();
+    if !at_edge(strongest) || end - start + 1 < 2 * WIDTH {
+        return strongest;
+    }
+    // Rank by local support rather than one tall spike. Discount boundary
+    // frames only for ranking; trim with the unmodified peak and weights so
+    // real speech can still extend all the way to the clip boundary.
+    let mut best_start = start;
+    let mut best_mass = 0.0;
+    for lo in start..=end + 1 - WIDTH {
+        let mass = (lo..lo + WIDTH)
+            .map(|f| if at_edge(f) { 0.25 * row[f] } else { row[f] })
+            .sum::<f32>();
+        if mass > best_mass {
+            best_mass = mass;
+            best_start = lo;
+        }
+    }
+    peak(best_start, best_start + WIDTH - 1)
+}
+
 /// Align generated Cohere ASR tokens to encoder frames via monotonic DTW over
 /// layer/head-averaged cross-attention weights, then group SentencePiece tokens
 /// into word-level timestamps (`[offset_s, offset_s + duration_s]`).
@@ -145,54 +177,95 @@ pub fn align_word_timestamps_dtw(
         return Vec::new();
     }
 
-    // 1. Average across heads and z-score normalize each token row across 0..t_enc.
-    let mut mat = vec![0.0f32; n_tok * t_enc];
+    // 1. Average cross-attention weights across heads into [n_tok, t_enc].
+    let mut clean = vec![0.0f32; n_tok * t_enc];
     let inv_h = 1.0f32 / n_heads as f32;
     for (row_i, &orig_i) in tok_indices.iter().enumerate() {
         let base_tok = orig_i * n_heads * stride;
         if base_tok + n_heads * stride > attn_weights.len() {
             return estimate_word_timestamps(&tok.decode(out_ids), offset_s, duration_s);
         }
-        let row = &mut mat[row_i * t_enc..(row_i + 1) * t_enc];
-        let mut sum = 0.0f64;
+        let row = &mut clean[row_i * t_enc..(row_i + 1) * t_enc];
         for p in 0..t_enc {
             let mut acc = 0.0f32;
             for h in 0..n_heads {
-                acc += attn_weights[base_tok + h * stride + p];
+                let w = attn_weights[base_tok + h * stride + p];
+                if w.is_finite() && w > 0.0 {
+                    acc += w;
+                }
             }
-            let v = acc * inv_h;
-            row[p] = v;
-            sum += v as f64;
-        }
-        let mean = (sum / t_enc as f64) as f32;
-        let mut var = 0.0f64;
-        for &v in row.iter() {
-            let d = (v - mean) as f64;
-            var += d * d;
-        }
-        let std = (var / t_enc as f64).sqrt().max(1e-6) as f32;
-        for v in row.iter_mut() {
-            *v = (*v - mean) / std;
+            row[p] = acc * inv_h;
         }
     }
 
-    // 2. Smooth each token row with a 3-frame median filter (240ms at 12.5 Hz) to
-    //    suppress isolated attention spikes without smearing word boundaries.
+    // 2. Suppress stationary cross-token attention sinks (frame 0 and interior
+    //    silence/register frames that attract high mass on every token regardless
+    //    of word position, especially in Cohere Transcribe 2.0 Full's 8-layer
+    //    decoder). Using the per-frame median across tokens leaves localized speech
+    //    peaks intact while removing constant sinks of any frame width.
+    if n_tok >= 3 {
+        let mut col = vec![0.0f32; n_tok];
+        let mid = n_tok / 2;
+        for p in 0..t_enc {
+            for r in 0..n_tok {
+                col[r] = clean[r * t_enc + p];
+            }
+            let (_, hi_ref, _) = col.select_nth_unstable_by(mid, f32::total_cmp);
+            let hi = *hi_ref;
+            let med = if n_tok % 2 == 1 {
+                hi
+            } else {
+                let lo = col[..mid].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                0.5 * (lo + hi)
+            };
+            for r in 0..n_tok {
+                let v = &mut clean[r * t_enc + p];
+                *v = (*v - med).max(0.0);
+            }
+        }
+    }
+
+    // 3. Smooth each token row with a zero-padded 3-frame median filter (240ms at
+    //    12.5 Hz) *before* z-scoring. Zero-padding the edges crushes isolated
+    //    single-frame boundary spikes (e.g. residual frame-0 / end-frame sink
+    //    variance, or sinks on 1-2 token clips) before they can inflate row
+    //    variance or lure DTW into vertical stalls, while preserving genuine
+    //    multi-frame speech starting at frame 0 or ending at t_enc - 1.
     if t_enc >= 3 {
         let mut tmp = vec![0.0f32; t_enc];
+        let med3 = |a: f32, b: f32, c: f32| a.max(b).min(b.max(c)).min(a.max(c));
         for row_i in 0..n_tok {
-            let row = &mut mat[row_i * t_enc..(row_i + 1) * t_enc];
-            tmp[0] = row[0];
-            tmp[t_enc - 1] = row[t_enc - 1];
+            let row = &mut clean[row_i * t_enc..(row_i + 1) * t_enc];
+            tmp[0] = med3(0.0, row[0], row[1]);
+            tmp[t_enc - 1] = med3(row[t_enc - 2], row[t_enc - 1], 0.0);
             for p in 1..(t_enc - 1) {
-                let (a, b, c) = (row[p - 1], row[p], row[p + 1]);
-                tmp[p] = a.max(b).min(b.max(c)).min(a.max(c));
+                tmp[p] = med3(row[p - 1], row[p], row[p + 1]);
             }
             row.copy_from_slice(&tmp);
         }
     }
 
-    // 3. Monotonic DTW on cost = -mat from (0, 0) to (n_tok, t_enc).
+    // 4. Z-score normalize each cleaned token row across 0..t_enc for DTW.
+    let mut mat = vec![0.0f32; n_tok * t_enc];
+    for row_i in 0..n_tok {
+        let src = &clean[row_i * t_enc..(row_i + 1) * t_enc];
+        let dst = &mut mat[row_i * t_enc..(row_i + 1) * t_enc];
+        let sum: f64 = src.iter().map(|&v| v as f64).sum();
+        let mean = (sum / t_enc as f64) as f32;
+        let var: f64 = src.iter().map(|&v| {
+            let d = (v - mean) as f64;
+            d * d
+        }).sum();
+        let std = (var / t_enc as f64).sqrt();
+        if std >= 1e-6 {
+            let inv_std = (1.0 / std) as f32;
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = (s - mean) * inv_std;
+            }
+        }
+    }
+
+    // 5. Monotonic DTW on cost = -mat from (0, 0) to (n_tok, t_enc).
     let cols = t_enc + 1;
     let mut dp = vec![f32::INFINITY; (n_tok + 1) * cols];
     let mut trace = vec![0u8; (n_tok + 1) * cols]; // 0 = diag, 1 = up (adv tok), 2 = left (adv frame)
@@ -239,6 +312,33 @@ pub fn align_word_timestamps_dtw(
             }
             _ => {
                 j -= 1;
+            }
+        }
+    }
+
+    // 6. Trim leading/trailing silence and inter-word pauses absorbed by a token's
+    //    DTW span by expanding outward from the token's local attention peak
+    //    within [s, e]. Because [ns, ne] is a subset of [s, e], monotonicity is
+    //    preserved while words no longer swallow multi-second pauses.
+    for r in 0..n_tok {
+        let s = tok_start[r];
+        let e = tok_end[r];
+        if s < e {
+            let row = &clean[r * t_enc..(r + 1) * t_enc];
+            let pk_f = dtw_trim_peak(row, s, e);
+            let pk = row[pk_f];
+            if pk > 1e-6 {
+                let thr = 0.25 * pk;
+                let mut ns = pk_f;
+                while ns > s && row[ns - 1] >= thr {
+                    ns -= 1;
+                }
+                let mut ne = pk_f;
+                while ne < e && row[ne + 1] >= thr {
+                    ne += 1;
+                }
+                tok_start[r] = ns.saturating_sub(1).max(s);
+                tok_end[r] = (ne + 1).min(e);
             }
         }
     }
@@ -988,5 +1088,247 @@ mod tests {
         assert_eq!(spans[2], ("氣。".into(), 2, 3));
         assert_eq!(spans[5], ("iPhone".into(), 6, 7));
         assert_eq!(spans[6], ("好".into(), 8, 10));
+    }
+
+    fn test_tokenizer(pieces: &[&str]) -> CohereAsrTokenizer {
+        CohereAsrTokenizer {
+            id_to_piece: pieces.iter().map(|s| (*s).to_string()).collect(),
+            piece_to_id: HashMap::new(),
+            special_ids: [0u32].into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn dtw_resists_strong_frame0_attention_sink_across_all_heads() {
+        // Reproduces Cohere Transcribe 2.0 Full's cross-attention sink where
+        // ~20-35% of attention mass across every head and token lands on frame 0
+        // (with token-to-token amplitude variance), while true speech peaks sit
+        // monotonically across the utterance.
+        let tok = test_tokenizer(&[
+            "<|endoftext|>",
+            "▁one",
+            "▁two",
+            "▁three",
+            "▁four",
+            "▁five",
+            "▁six",
+        ]);
+        let ids = [1u32, 2, 3, 4, 5, 6];
+        let n_heads = 8;
+        let t_enc = 150; // 12.0s at 0.08s/frame
+        let stride = 160;
+        let mut w = vec![0.01f32; ids.len() * n_heads * stride];
+        let centers = [20usize, 40, 60, 80, 100, 125];
+        for (ti, &center) in centers.iter().enumerate() {
+            // Vary the frame-0 sink amplitude across tokens (1.5..3.0) just like
+            // real 8-layer summed cross-attention weights.
+            let sink_amp = 1.5 + 0.3 * ti as f32;
+            for h in 0..n_heads {
+                let row_off = (ti * n_heads + h) * stride;
+                w[row_off] = sink_amp;
+                for p in (center - 1)..=(center + 1) {
+                    w[row_off + p] = 0.85;
+                }
+            }
+        }
+        let words = align_word_timestamps_dtw(&tok, &ids, &w, n_heads, t_enc, stride, 0.0, 12.0);
+        assert_eq!(words.len(), 6);
+        let frame_s = 12.0 / t_enc as f64;
+        for (i, (&center, word)) in centers.iter().zip(&words).enumerate() {
+            let expected = center as f64 * frame_s;
+            assert!(
+                (word.start - expected).abs() < 0.35,
+                "word {i} '{}' start={} expected ~{expected:.2} (collapsed to frame 0?)",
+                word.word,
+                word.start
+            );
+            assert!(
+                word.end > word.start,
+                "word {i} '{}' has zero/negative duration [{}, {}]",
+                word.word,
+                word.start,
+                word.end
+            );
+            if i > 0 {
+                assert!(word.start >= words[i - 1].end);
+            }
+        }
+    }
+
+    #[test]
+    fn dtw_resists_end_frame_and_multiframe_interior_attention_sinks() {
+        let tok = test_tokenizer(&[
+            "<|endoftext|>",
+            "▁alpha",
+            "▁beta",
+            "▁gamma",
+            "▁delta",
+            "▁epsilon",
+        ]);
+        let ids = [1u32, 2, 3, 4, 5];
+        let n_heads = 4;
+        let t_enc = 100; // 8.0s at 0.08s/frame
+        let stride = 128;
+        let mut w = vec![0.01f32; ids.len() * n_heads * stride];
+        let centers = [12usize, 28, 45, 72, 86];
+        for (ti, &center) in centers.iter().enumerate() {
+            for h in 0..n_heads {
+                let row_off = (ti * n_heads + h) * stride;
+                // End-frame 1-frame sink + 2-frame interior silence sink at 58..=59.
+                w[row_off + (t_enc - 1)] = 2.2;
+                w[row_off + 58] = 0.7;
+                w[row_off + 59] = 0.7;
+                for p in (center - 1)..=(center + 1) {
+                    w[row_off + p] = 0.9;
+                }
+            }
+        }
+        let words = align_word_timestamps_dtw(&tok, &ids, &w, n_heads, t_enc, stride, 0.0, 8.0);
+        assert_eq!(words.len(), 5);
+        let frame_s = 8.0 / t_enc as f64;
+        for (i, (&center, word)) in centers.iter().zip(&words).enumerate() {
+            let expected = center as f64 * frame_s;
+            assert!(
+                (word.start - expected).abs() < 0.35,
+                "word {i} '{}' start={} expected ~{expected:.2}",
+                word.word,
+                word.start
+            );
+            assert!(word.end > word.start);
+        }
+    }
+
+    #[test]
+    fn dtw_preserves_real_speech_at_frame_zero_and_trims_long_pauses() {
+        let tok = test_tokenizer(&["<|endoftext|>", "▁start", "▁after", "▁pause"]);
+        let ids = [1u32, 2, 3];
+        let n_heads = 2;
+        let t_enc = 125; // 10.0s at 0.08s/frame
+        let stride = 128;
+        let mut w = vec![0.005f32; ids.len() * n_heads * stride];
+        for h in 0..n_heads {
+            // Word 0 starts immediately at frame 0 (0.00s..0.32s), followed by a 5s pause.
+            for p in 0..=3 {
+                w[(0 * n_heads + h) * stride + p] = 0.9;
+            }
+            // Word 1 at frames 70..=74 (5.60s..6.00s).
+            for p in 70..=74 {
+                w[(1 * n_heads + h) * stride + p] = 0.9;
+            }
+            // Word 2 at frames 78..=82 (6.24s..6.64s), followed by 3.3s trailing silence.
+            for p in 78..=82 {
+                w[(2 * n_heads + h) * stride + p] = 0.9;
+            }
+        }
+        let words = align_word_timestamps_dtw(&tok, &ids, &w, n_heads, t_enc, stride, 0.0, 10.0);
+        assert_eq!(words.len(), 3);
+        assert!(words[0].start <= 0.08, "real frame-0 speech start={}", words[0].start);
+        assert!(words[0].end < 0.8, "word 0 should not swallow 5s pause, end={}", words[0].end);
+        assert!(words[1].start >= 5.2 && words[1].start <= 5.8, "word 1 start={}", words[1].start);
+        assert!(words[2].end < 7.2, "word 2 should not swallow trailing silence, end={}", words[2].end);
+    }
+
+    #[test]
+    fn dtw_trim_keeps_short_and_interior_peaks() {
+        // Do not move a streaming boundary word to a broader neighboring peak.
+        let mut row = [0.0; 24];
+        row[..2].fill(0.8);
+        row[4..9].fill(0.6);
+        assert_eq!(dtw_trim_peak(&row, 0, 8), 0);
+        row[18..20].fill(0.8);
+        assert_eq!(dtw_trim_peak(&row, 3, 23), 18);
+    }
+
+    #[test]
+    fn dtw_trims_to_supported_speech_instead_of_a_stronger_boundary_sink() {
+        // Cohere Full on a short phrase padded with silence: after the median
+        // filter, the residual at frames 0..1 (~0.32) beats the highest speech
+        // frame (~0.28), but the speech lobe has more support over frames 40..44.
+        let tok = test_tokenizer(&["<|endoftext|>", "▁What", "▁your", "▁country."]);
+        let ids = [1, 2, 3];
+        let n = 100;
+        let mut w = vec![0.0; ids.len() * n];
+        for row in w.chunks_exact_mut(n) {
+            row[0] = 2.0;
+        }
+        w[..5].copy_from_slice(&[2.58, 0.318, 0.172, 0.088, 0.038]);
+        w[40..45].copy_from_slice(&[0.144, 0.176, 0.253, 0.45, 0.279]);
+        w[n + 46..n + 50].fill(0.5);
+        w[2 * n + 52..2 * n + 58].fill(0.5);
+        for gain in [1.0, 0.7] {
+            // At lower gain even the unweighted five-frame sum favors the sink.
+            let mut weights = w.clone();
+            for v in &mut weights[40..45] {
+                *v *= gain;
+            }
+            for (index, center) in [(0, 3.4), (2, 4.6)] {
+                let words = align_word_timestamps_dtw(&tok, &ids, &weights, 1, n, n, 0.0, 8.0);
+                assert_eq!(words.len(), 3);
+                let word = &words[index];
+                assert!(word.start <= center && word.end >= center, "missed speech: {word:?}");
+                assert!(word.end - word.start < 0.8, "absorbed silence: {word:?}");
+                weights.reverse(); // Mirror token order and time to test the trailing edge.
+            }
+        }
+    }
+
+    #[test]
+    fn dtw_handles_degenerate_sizes_constant_rows_nans_and_cjk_with_sink() {
+        let tok = test_tokenizer(&["<|endoftext|>", "▁hi", "今天", "氣", "。"]);
+
+        // Empty / invalid inputs
+        assert!(align_word_timestamps_dtw(&tok, &[], &[], 2, 10, 10, 0.0, 1.0).is_empty());
+        assert!(align_word_timestamps_dtw(&tok, &[1], &[1.0; 10], 0, 10, 10, 0.0, 1.0).is_empty());
+        assert!(align_word_timestamps_dtw(&tok, &[1], &[1.0; 10], 1, 0, 10, 0.0, 1.0).is_empty());
+        assert!(align_word_timestamps_dtw(&tok, &[1], &[1.0; 10], 1, 10, 10, 0.0, 0.0).is_empty());
+
+        // t_enc == 1, 2 with n_tok == 1, n_heads == 1
+        let w1 = align_word_timestamps_dtw(&tok, &[1], &[0.5], 1, 1, 1, 1.0, 0.08);
+        assert_eq!(w1.len(), 1);
+        assert!(w1[0].start >= 1.0 && w1[0].end <= 1.08);
+
+        let w2 = align_word_timestamps_dtw(&tok, &[1], &[0.2, 0.8], 1, 2, 2, 0.0, 0.16);
+        assert_eq!(w2.len(), 1);
+        assert!(w2[0].start >= 0.0 && w2[0].end <= 0.16);
+
+        // Single token with strong frame-0 sink and speech at frames 12..=15
+        let mut w_single = vec![0.01f32; 30];
+        w_single[0] = 3.0;
+        for p in 12..=15 {
+            w_single[p] = 0.6;
+        }
+        let ws = align_word_timestamps_dtw(&tok, &[1], &w_single, 1, 30, 30, 0.0, 2.4);
+        assert_eq!(ws.len(), 1);
+        assert!(ws[0].start >= 0.7 && ws[0].start <= 1.1, "single-token start={}", ws[0].start);
+
+        // All-zero / constant / NaN / Inf rows never panic or emit NaN
+        let mut w_bad = vec![0.0f32; 3 * 2 * 16];
+        w_bad[0] = f32::NAN;
+        w_bad[1] = f32::INFINITY;
+        w_bad[2] = f32::NEG_INFINITY;
+        let wb = align_word_timestamps_dtw(&tok, &[1, 2, 3], &w_bad, 2, 16, 16, 0.0, 1.28);
+        assert_eq!(wb.len(), 3);
+        for w in &wb {
+            assert!(w.start.is_finite() && w.end.is_finite() && w.end >= w.start);
+        }
+
+        // CJK + punctuation with strong frame-0 sink
+        let cjk_ids = [2u32, 3, 4]; // "今天", "氣。"
+        let mut w_cjk = vec![0.01f32; cjk_ids.len() * 2 * 40];
+        for (ti, center) in [10usize, 22, 24].iter().enumerate() {
+            for h in 0..2 {
+                let off = (ti * 2 + h) * 40;
+                w_cjk[off] = 2.5;
+                for p in (center - 1)..=(center + 1) {
+                    w_cjk[off + p] = 0.8;
+                }
+            }
+        }
+        let wc = align_word_timestamps_dtw(&tok, &cjk_ids, &w_cjk, 2, 40, 40, 0.0, 3.2);
+        assert_eq!(wc.len(), 2);
+        assert_eq!(wc[0].word, "今天");
+        assert_eq!(wc[1].word, "氣。");
+        assert!(wc[0].start >= 0.5 && wc[0].end < 1.3);
+        assert!(wc[1].start >= 1.4 && wc[1].end > wc[1].start);
     }
 }

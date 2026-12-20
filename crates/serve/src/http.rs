@@ -1077,19 +1077,61 @@ pub fn prepare_prompt(
         });
     }
 
+    if dialect == ModelDialect::Mistral {
+        let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
+        let tools = raw_body.and_then(|v| v.get("tools"));
+        let rich = if let Some(v) = raw_body {
+            crate::inkling_chat::parse_rich_messages(req.system.as_deref(), &v["messages"])
+        } else {
+            let mut msgs = Vec::new();
+            if let Some(sys) = req.system.as_deref() {
+                msgs.push(crate::inkling_chat::InklingMessage {
+                    role: "system".to_string(),
+                    content: Some(sys.to_string()),
+                    ..Default::default()
+                });
+            }
+            for (role, content) in &req.messages {
+                msgs.push(crate::inkling_chat::InklingMessage {
+                    role: role.clone(),
+                    content: Some(content.clone()),
+                    ..Default::default()
+                });
+            }
+            msgs
+        };
+        let ids = crate::mistral_chat::render_mistral_v15_tokens(tok, &rich, tools, effort)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+        let pred_text = parse_prediction_text(raw_body);
+        let (prediction_tokens, shadow_views) = build_shadow_views(tok, &req.messages, pred_text.as_deref());
+        let mut stops = vec![tok.eos()];
+        stops.extend_from_slice(extra_stops);
+        return Ok(PreparedPrompt {
+            ids,
+            mm: None,
+            stops,
+            qwen4_thinking_open: false,
+            inkling_thinking_open: false,
+            prediction_tokens,
+            shadow_views,
+        });
+    }
+
     let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
     let effort_off = matches!(
         effort.map(str::trim),
         Some("none") | Some("off") | Some("0") | Some("0.0")
     );
     let prompt = match dialect {
-        ModelDialect::Inkling => unreachable!(),
+        ModelDialect::Inkling | ModelDialect::Mistral => unreachable!(),
         ModelDialect::NemotronDecision => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "this model is a decision-only model; use /v1/decisions or /v1/systemone".into(),
             ));
         }
+        ModelDialect::Hunyuan => crate::Engine::render_chat_hunyuan(req.system.as_deref(), &req.messages),
+        ModelDialect::Glimmer => crate::Engine::render_chat_glimmer(req.system.as_deref(), &req.messages),
         ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
         ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
     };
@@ -1103,7 +1145,7 @@ pub fn prepare_prompt(
         (est_ids, Some((prompt, images)))
     };
     let mut stops = vec![tok.eos()];
-    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint) {
+    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan) {
         stops.extend_from_slice(extra_stops);
     }
     let pred_text = parse_prediction_text(raw_body);
@@ -1135,6 +1177,7 @@ struct Job {
     qwen4_thinking_open: bool,
     is_inkling: bool,
     inkling_thinking_open: bool,
+    is_mistral: bool,
 }
 
 /// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
@@ -1159,6 +1202,7 @@ fn enqueue_prepared(
         qwen4_thinking_open: prepared.qwen4_thinking_open,
         is_inkling: ctx.dialect == ModelDialect::Inkling,
         inkling_thinking_open: prepared.inkling_thinking_open,
+        is_mistral: ctx.dialect == ModelDialect::Mistral,
     });
     if max_new == 0 {
         drop(tx);
@@ -1353,6 +1397,30 @@ pub async fn drive_openai_chat_stream(
     (n, finish)
 }
 
+pub async fn drive_openai_chat_stream_mistral(
+    tok: &tokenizer::Tokenizer,
+    thinking_open: bool,
+    max_new: usize,
+    stop_seqs: Vec<String>,
+    rx: mpsc::UnboundedReceiver<u32>,
+    emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
+) -> (usize, &'static str) {
+    let (n, finish, _) = drive_openai_chat_stream_inner(
+        tok,
+        false,
+        thinking_open,
+        false,
+        false,
+        max_new,
+        stop_seqs,
+        rx,
+        None,
+        emit,
+    )
+    .await;
+    (n, finish)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_openai_chat_stream_inner(
     tok: &tokenizer::Tokenizer,
@@ -1367,8 +1435,11 @@ async fn drive_openai_chat_stream_inner(
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
 ) -> (usize, &'static str, Option<String>) {
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
-    let mut phase = split_reasoning.then(|| ChatPhase::new(tok, qwen4_thinking_open));
+    use crate::mistral_chat::{MistralBlock, MistralPhase, MistralStep};
+    let is_mistral = tok.is_tekken();
+    let mut phase = (split_reasoning && !is_mistral).then(|| ChatPhase::new(tok, qwen4_thinking_open));
     let mut ink = is_inkling.then(|| InklingPhase::new(tok, inkling_thinking_open));
+    let mut mis = is_mistral.then(|| MistralPhase::new(tok, qwen4_thinking_open));
     let mut r_dec = Utf8Decoder::new();
     let mut c_dec = Utf8Decoder::new();
     let mut tc_dec = Utf8Decoder::new();
@@ -1397,6 +1468,113 @@ async fn drive_openai_chat_stream_inner(
         };
         let Some(t) = maybe_t else { break };
         count += 1;
+        if let Some(mp) = mis.as_mut() {
+            match mp.step(t) {
+                MistralStep::Skip => continue,
+                MistralStep::Done => break,
+                MistralStep::Reasoning => {
+                    if let Some(d) = r_dec.push_token(tok, t) {
+                        if !emit(OpenAiDelta::Reasoning(d)) {
+                            closed = true;
+                            break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                MistralStep::ReasoningEnd => {
+                    if let Some(rem) = r_dec.flush() {
+                        if !emit(OpenAiDelta::Reasoning(rem)) {
+                            closed = true;
+                            break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                MistralStep::Content => {
+                    if let Some(d) = c_dec.push_token(tok, t) {
+                        let (keep_going, hit) =
+                            apply_stop_step(&mut matcher, &d, &mut |s| emit(OpenAiDelta::Content(s)));
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        if let Some(s) = hit {
+                            matched = Some(s);
+                            break;
+                        }
+                        if !keep_going {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                MistralStep::ToolName => {
+                    if let Some(d) = name_dec.push_token(tok, t) {
+                        name_buf.push_str(&d);
+                    }
+                    continue;
+                }
+                MistralStep::ToolStart => {
+                    if let Some(rem) = name_dec.flush() {
+                        name_buf.push_str(&rem);
+                    }
+                    tc_buf.clear();
+                    tc_dec = Utf8Decoder::new();
+                    continue;
+                }
+                MistralStep::ToolBody => {
+                    if let Some(d) = tc_dec.push_token(tok, t) {
+                        tc_buf.push_str(&d);
+                    }
+                    continue;
+                }
+                MistralStep::ToolEndAndNext => {
+                    if let Some(rem) = tc_dec.flush() {
+                        tc_buf.push_str(&rem);
+                    }
+                    let call_name = name_buf.trim().to_string();
+                    if !call_name.is_empty() {
+                        let args = crate::mistral_chat::parse_mistral_tool_args(&tc_buf);
+                        let ok = emit(OpenAiDelta::ToolCall {
+                            index: tc_count,
+                            name: call_name,
+                            arguments: Value::Object(args).to_string(),
+                        });
+                        tc_count += 1;
+                        if !ok {
+                            closed = true;
+                            break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    name_buf.clear();
+                    tc_buf.clear();
+                    name_dec = Utf8Decoder::new();
+                    tc_dec = Utf8Decoder::new();
+                    continue;
+                }
+            }
+        }
         if let Some(ip) = ink.as_mut() {
             match ip.step(t) {
                 InklingStep::Skip => continue,
@@ -1703,6 +1881,46 @@ async fn drive_openai_chat_stream_inner(
         } else if phase.as_ref().is_some_and(|p| p.in_thinking) {
             if let Some(rem) = r_dec.flush() {
                 let _ = emit(OpenAiDelta::Reasoning(rem));
+            }
+        } else if let Some(mp) = mis.as_ref() {
+            match mp.state() {
+                MistralBlock::Reasoning => {
+                    if let Some(rem) = r_dec.flush() {
+                        let _ = emit(OpenAiDelta::Reasoning(rem));
+                    }
+                }
+                MistralBlock::Content => {
+                    if let Some(rem) = c_dec.flush() {
+                        let (_, hit) = apply_stop_step(&mut matcher, &rem, &mut |s| {
+                            emit(OpenAiDelta::Content(s))
+                        });
+                        matched = hit;
+                    }
+                }
+                MistralBlock::ToolName | MistralBlock::ToolCallId | MistralBlock::ToolArgs => {
+                    if let Some(rem) = name_dec.flush() {
+                        name_buf.push_str(&rem);
+                    }
+                    if let Some(rem) = tc_dec.flush() {
+                        tc_buf.push_str(&rem);
+                    }
+                    let call_name = name_buf.trim().to_string();
+                    if !call_name.is_empty() && mp.state() == MistralBlock::ToolArgs {
+                        let args = crate::mistral_chat::parse_mistral_tool_args(&tc_buf);
+                        let _ = emit(OpenAiDelta::ToolCall {
+                            index: tc_count,
+                            name: call_name,
+                            arguments: Value::Object(args).to_string(),
+                        });
+                        tc_count += 1;
+                    }
+                }
+            }
+            if matched.is_none() {
+                let tail = matcher.finish();
+                if !tail.is_empty() {
+                    let _ = emit(OpenAiDelta::Content(tail));
+                }
             }
         } else if let Some(ip) = ink.as_ref() {
             match ip.state() {
@@ -2104,35 +2322,48 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
                       "total_tokens": job.prompt_tokens + ids.len(),
                       "prompt_tokens_details": {"cached_tokens": cached}}
         })))
-    } else if job.is_inkling {
+    } else if job.is_inkling || job.is_mistral {
         use crate::inkling_chat::{InklingPhase, InklingStep};
+        use crate::mistral_chat::{MistralPhase, MistralStep};
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut ip = InklingPhase::new(&job.tok, job.inkling_thinking_open);
+        let mut ip = job.is_inkling.then(|| InklingPhase::new(&job.tok, job.inkling_thinking_open));
+        let mut mp = job.is_mistral.then(|| MistralPhase::new(&job.tok, false));
         let mut c_dec = Utf8Decoder::new();
         let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
         let mut matched_stop = false;
         while let Some(t) = rx.recv().await {
             ids.push(t);
-            match ip.step(t) {
-                InklingStep::Done => break,
-                InklingStep::Content if !matcher.is_empty() => {
-                    if let Some(d) = c_dec.push_token(&job.tok, t) {
-                        if matches!(matcher.push(&d), StopStep::Matched { .. }) {
-                            matched_stop = true;
-                            break;
-                        }
+            let is_content = if let Some(ref mut ik) = ip {
+                match ik.step(t) {
+                    InklingStep::Done => break,
+                    InklingStep::Content => true,
+                    _ => false,
+                }
+            } else if let Some(ref mut mk) = mp {
+                match mk.step(t) {
+                    MistralStep::Done => break,
+                    MistralStep::Content => true,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if is_content && !matcher.is_empty() {
+                if let Some(d) = c_dec.push_token(&job.tok, t) {
+                    if matches!(matcher.push(&d), StopStep::Matched { .. }) {
+                        matched_stop = true;
+                        break;
                     }
                 }
-                _ => {}
             }
         }
         guard.disarm();
-        let mut parsed = crate::inkling_chat::parse_inkling_generated_ids(
-            &job.tok,
-            &ids,
-            job.inkling_thinking_open,
-        );
+        let mut parsed = if job.is_mistral {
+            crate::mistral_chat::parse_mistral_generated_ids(&job.tok, &ids, false)
+        } else {
+            crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open)
+        };
         if !stop_seqs.is_empty() {
             if let Some(c) = parsed.content.take() {
                 if let Some((pos, _)) = find_earliest_stop(&c, &stop_seqs) {
@@ -2383,31 +2614,31 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(resp)
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let (n, finish, mut output) = if job.is_qwen4 || job.is_inkling {
+        let (n, finish, mut output) = if job.is_qwen4 || job.is_inkling || job.is_mistral {
             let mut ids: Vec<u32> = Vec::new();
             while let Some(t) = rx.recv().await {
                 ids.push(t);
             }
             let finish = if ids.len() >= job.max_new { "length" } else { "stop" };
-            let (reasoning, content, calls) = if job.is_qwen4 {
-                let parsed = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
-                let calls: Vec<(usize, String, Value)> = parsed
-                    .tool_calls
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (n, a))| (i, n, Value::Object(a)))
-                    .collect();
-                (parsed.reasoning_content, parsed.content, calls)
+            let parsed = if job.is_qwen4 {
+                let p = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+                crate::inkling_chat::ParsedAssistantResponse {
+                    reasoning_content: p.reasoning_content,
+                    content: p.content,
+                    tool_calls: p.tool_calls,
+                }
+            } else if job.is_mistral {
+                crate::mistral_chat::parse_mistral_generated_ids(&job.tok, &ids, false)
             } else {
-                let parsed = crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open);
-                let calls: Vec<(usize, String, Value)> = parsed
-                    .tool_calls
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (n, a))| (i, n, Value::Object(a)))
-                    .collect();
-                (parsed.reasoning_content, parsed.content, calls)
+                crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open)
             };
+            let calls: Vec<(usize, String, Value)> = parsed
+                .tool_calls
+                .into_iter()
+                .enumerate()
+                .map(|(i, (n, a))| (i, n, Value::Object(a)))
+                .collect();
+            let (reasoning, content) = (parsed.reasoning_content, parsed.content);
             (ids.len(), finish, crate::responses::build_output_items(reasoning.as_deref(), content.as_deref(), &calls))
         } else {
             let (n, finish, _, reasoning, text) = collect_chat_text(&job, Vec::new(), rx).await;
@@ -2736,11 +2967,13 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             sse_anthropic(j, rx, stop_seqs, &sx, &id2, &model2).await;
         });
         Ok(resp)
-    } else if job.is_qwen4 || job.is_inkling {
+    } else if job.is_qwen4 || job.is_inkling || job.is_mistral {
         use crate::inkling_chat::{InklingPhase, InklingStep};
+        use crate::mistral_chat::{MistralPhase, MistralStep};
         let mut guard = CancelOnDrop::new(job.cancel.clone());
         let mut phase = job.is_qwen4.then(|| ChatPhase::new(&job.tok, job.qwen4_thinking_open));
         let mut ip = job.is_inkling.then(|| InklingPhase::new(&job.tok, job.inkling_thinking_open));
+        let mut mp = job.is_mistral.then(|| MistralPhase::new(&job.tok, false));
         let mut c_dec = Utf8Decoder::new();
         let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
@@ -2753,6 +2986,12 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
                 match ik.step(t) {
                     InklingStep::Done => break,
                     InklingStep::Content => true,
+                    _ => false,
+                }
+            } else if let Some(ref mut mk) = mp {
+                match mk.step(t) {
+                    MistralStep::Done => break,
+                    MistralStep::Content => true,
                     _ => false,
                 }
             } else {
@@ -2770,6 +3009,9 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         guard.disarm();
         let (mut reasoning_content, mut content, tool_calls) = if job.is_qwen4 {
             let p = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+            (p.reasoning_content, p.content, p.tool_calls)
+        } else if job.is_mistral {
+            let p = crate::mistral_chat::parse_mistral_generated_ids(&job.tok, &ids, false);
             (p.reasoning_content, p.content, p.tool_calls)
         } else {
             let p = crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open);
@@ -2875,7 +3117,7 @@ async fn sse_anthropic(
         return;
     }
 
-    if job.split_reasoning || job.is_inkling {
+    if job.split_reasoning || job.is_inkling || job.is_mistral {
         // Track current open Anthropic block: 0 = none, 1 = thinking, 2 = text
         let mut cur_kind: u8 = 0;
         let mut next_idx: usize = 0;

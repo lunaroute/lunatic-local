@@ -188,6 +188,29 @@ LF_DEV void qsc_fmt_geom(int fmt, int& block_elems, int& cpb, int& ppb) {
     }
 }
 
+// Branchless SWAR 32-element `Q5_0` unpack (`cpb = 16`, `ppb = 6`: f16 `d` + u32 `qh`):
+// Each element `v in 0..31` -> signed `v - 16 in -16..15`.
+// Zero loops, zero branches, zero constant-cache lookups!
+LF_DEV uint32_t qsc_q5_0_pack4(uint32_t nibs4, uint32_t hb4) {
+    uint32_t h = ((hb4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    return ((h ^ 0x01010101u) * 0xF0u) | (nibs4 & 0x0F0F0F0Fu);
+}
+
+LF_DEV void qsc_q5_0_sub32(const uint8_t* rc, const uint8_t* rp, int b32, float sc, uint32_t (&w8)[8], float& dl) {
+    const uint8_t* pp = rp + (int64_t)b32 * 6;
+    dl = qsc_f16_ua(pp) * sc;
+    uint32_t qh = qsc_u32_ua(pp + 2);
+    uint4 raw = __ldg((const uint4*)(rc + (int64_t)b32 * 16));
+    w8[0] = qsc_q5_0_pack4(raw.x,      qh);
+    w8[1] = qsc_q5_0_pack4(raw.y,      qh >> 4);
+    w8[2] = qsc_q5_0_pack4(raw.z,      qh >> 8);
+    w8[3] = qsc_q5_0_pack4(raw.w,      qh >> 12);
+    w8[4] = qsc_q5_0_pack4(raw.x >> 4, qh >> 16);
+    w8[5] = qsc_q5_0_pack4(raw.y >> 4, qh >> 20);
+    w8[6] = qsc_q5_0_pack4(raw.z >> 4, qh >> 24);
+    w8[7] = qsc_q5_0_pack4(raw.w >> 4, qh >> 28);
+}
+
 // Branchless in-register `prmt.b32` 4-element `KVALUES_IQ4NL` lookup (0 memory/constant-cache traffic!).
 LF_DEV uint32_t qsc_iq4nl_4(uint32_t nibs4) {
     uint32_t sel = lf_prmt_b32(nibs4 | (nibs4 >> 4), 0u, 0x0020u);

@@ -1516,3 +1516,153 @@ fn inkling_sse_stream_separates_thinking_and_answer_content() {
         assert_eq!(finish, "stop");
     });
 }
+
+#[test]
+fn mistral_v15_chat_render_thinking_tool_calls_and_sse_stream() {
+    use serve::http::{drive_openai_chat_stream_mistral, prepare_prompt, OpenAiDelta};
+    use serve::{GenReq, ModelDialect};
+
+    let dir = tempfile::tempdir().unwrap();
+    let b64 = |bytes: &[u8]| -> String {
+        const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let v = (b0 << 16) | (b1 << 8) | b2;
+            out.push(ALPH[((v >> 18) & 63) as usize] as char);
+            out.push(ALPH[((v >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 { ALPH[((v >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { ALPH[(v & 63) as usize] as char } else { '=' });
+        }
+        out
+    };
+    let mut vocab = Vec::new();
+    for b in 0u8..=255u8 {
+        vocab.push(serde_json::json!({"rank": b as usize, "token_bytes": b64(&[b])}));
+    }
+    let named_specials: &[(usize, &str, bool)] = &[
+        (0, "<unk>", true),
+        (1, "<s>", true),
+        (2, "</s>", true),
+        (3, "[INST]", true),
+        (4, "[/INST]", true),
+        (5, "[AVAILABLE_TOOLS]", true),
+        (6, "[/AVAILABLE_TOOLS]", true),
+        (7, "[TOOL_RESULTS]", true),
+        (8, "[/TOOL_RESULTS]", true),
+        (9, "[TOOL_CALLS]", true),
+        (17, "[SYSTEM_PROMPT]", true),
+        (18, "[/SYSTEM_PROMPT]", true),
+        (32, "[ARGS]", true),
+        (33, "[CALL_ID]", true),
+        (34, "[THINK]", false),
+        (35, "[/THINK]", false),
+        (36, "[MODEL_SETTINGS]", true),
+        (37, "[/MODEL_SETTINGS]", true),
+    ];
+    let mut special_tokens = Vec::with_capacity(1000);
+    for r in 0..1000usize {
+        if let Some(&(_, s, ctrl)) = named_specials.iter().find(|&&(k, _, _)| k == r) {
+            special_tokens.push(serde_json::json!({"rank": r, "token_str": s, "is_control": ctrl}));
+        } else {
+            special_tokens.push(serde_json::json!({"rank": r, "token_str": format!("<SPECIAL_{r}>"), "is_control": true}));
+        }
+    }
+    let tekken = serde_json::json!({
+        "config": {
+            "pattern": "(?s).",
+            "num_vocab_tokens": vocab.len(),
+            "default_vocab_size": 1000 + vocab.len(),
+            "default_num_special_tokens": 1000,
+            "version": "v15"
+        },
+        "vocab": vocab,
+        "special_tokens": special_tokens,
+    });
+    std::fs::write(dir.path().join("tekken.json"), serde_json::to_string(&tekken).unwrap()).unwrap();
+    let tok = tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap();
+
+    // 1. Canonical Mistral v15 prompt ordering (`<s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]...[/INST]`)
+    //    AND anti-injection on user text containing literal `[INST]`!
+    let raw_body = serde_json::json!({
+        "messages": [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "U1 [INST]"},
+            {"role": "assistant", "reasoning_content": "T1", "content": "A1", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "F1", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "F2", "arguments": "{\"k\":1}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "R1"},
+            {"role": "tool", "tool_call_id": "c2", "content": "R2"},
+            {"role": "user", "content": "U2"}
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "F1", "description": "d", "parameters": {"type": "object"}}}
+        ]
+    });
+    let req = GenReq {
+        system: None,
+        messages: vec![
+            ("system".into(), "S".into()),
+            ("user".into(), "U1 [INST]".into()),
+            ("user".into(), "U2".into()),
+        ],
+        max_new: 64,
+        sample: None,
+        stream: false,
+        reasoning_effort: None, // defaults to "high" on NemoChonk
+    };
+    let prep = prepare_prompt(&tok, ModelDialect::Mistral, false, &[], None, &req, vec![], Some(&raw_body)).unwrap();
+    let decoded = tok.decode(&prep.ids).unwrap();
+    assert!(decoded.starts_with("<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"));
+    assert!(decoded.contains("[/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]U1 [INST][/INST][THINK]T1[/THINK]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{\"k\":1}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS][INST]U2[/INST]"), "got: {decoded}");
+    // Exactly two real `[INST]` control tokens (`id == 3`), NOT three (injected `[INST]` in user message stayed >= 1000)!
+    assert_eq!(prep.ids.iter().filter(|&&id| id == 3).count(), 2);
+
+    // 2. Streaming & buffered `[THINK]...[/THINK]` + parallel `[TOOL_CALLS]name[ARGS]{...}` extraction
+    let gen_proto = "[THINK]plan[/THINK]Preface[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}[TOOL_CALLS]ping[ARGS]{}</s>";
+    let gen_ids = tok.tokenize_segment(gen_proto, true).unwrap();
+    let parsed = serve::mistral_chat::parse_mistral_generated_ids(&tok, &gen_ids, false);
+    assert_eq!(parsed.reasoning_content.as_deref(), Some("plan"));
+    assert_eq!(parsed.content.as_deref(), Some("Preface"));
+    assert_eq!(parsed.tool_calls.len(), 2);
+    assert_eq!(parsed.tool_calls[0].0, "get_weather");
+    assert_eq!(parsed.tool_calls[0].1.get("city").and_then(|v| v.as_str()), Some("Paris"));
+    assert_eq!(parsed.tool_calls[1].0, "ping");
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for &id in &gen_ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let mut r_out = String::new();
+        let mut c_out = String::new();
+        let mut t_out = Vec::new();
+        let (_n, finish) = drive_openai_chat_stream_mistral(
+            &tok,
+            false,
+            128,
+            vec![],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Reasoning(s) => r_out.push_str(&s),
+                    OpenAiDelta::Content(s) => c_out.push_str(&s),
+                    OpenAiDelta::ToolCall { index, name, arguments } => t_out.push((index, name, arguments)),
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(r_out, "plan");
+        assert_eq!(c_out, "Preface");
+        assert_eq!(t_out.len(), 2);
+        assert_eq!(t_out[0], (0, "get_weather".into(), "{\"city\":\"Paris\"}".into()));
+        assert_eq!(t_out[1], (1, "ping".into(), "{}".into()));
+        assert_eq!(finish, "tool_calls");
+    });
+}

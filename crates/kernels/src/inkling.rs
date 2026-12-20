@@ -63,6 +63,8 @@ pub const OP_ARGMAX_REDUCE: u32 = 14;
 pub const OP_DEPTH_MIX_NORM_Q: u32 = 15;
 pub const OP_ROUTER_DEDUP: u32 = 16;
 pub const OP_MOE_GROUP: u32 = 17;
+/// Wave32 attention gate: packed Q8_0 weights times unquantized F32 input.
+pub const OP_GATE_Q8_F32: u32 = 18;
 
 // gemv_id_misc.comp FMT spec-const values
 pub const MISC_Q5_0: u32 = 0;
