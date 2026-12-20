@@ -9,6 +9,8 @@ use crate::weights::{upload_bytes, upload_f32s, DevExperts, LinearWeight};
 use anyhow::{bail, ensure, Context as _, Result};
 use half::bf16;
 
+mod mxfp8;
+
 fn bf16_bytes_to_f32_vec(raw: &[u8], add_one: bool) -> Vec<f32> {
     let mut out = Vec::with_capacity(raw.len() / 2);
     for c in raw.chunks_exact(2) {
@@ -450,7 +452,7 @@ pub struct Qwen4LayerWeights {
     pub mixer: Qwen4MixerWeights,
     pub mlp_hc: Qwen4HcWeights,
     pub gate_w: DeviceBuffer,       // bf16 [n_experts, H]
-    pub experts: DevExperts,        // Nvfp4 (repacked!)
+    pub experts: DevExperts,        // NVFP4 or MXFP8
     pub shexp_gate_inp: DeviceBuffer, // bf16 [H]
     pub shexp_w13: LinearWeight,    // [2 * inter_sh, H] ([gate_proj; up_proj])
     pub shexp_down: LinearWeight,   // [H, inter_sh]
@@ -469,17 +471,14 @@ pub struct Qwen4Weights {
     pub experts_precision: Qwen4ExpertsPrecision,
 }
 
-/// How a Qwen4 HF checkpoint's routed MoE experts are stored on the GPU.
-///
-/// Only checkpoints that already ship NVFP4 experts (`*.weight` `U8` + `*.weight_scale`
-/// `F8E4M3` + `*.weight_scale_2`) keep their stored precision. Every other source dtype
-/// (FP8 E4M3 128x128, BF16, F32) is re-quantized to NVFP4 at load time by uncalibrated RTN,
-/// which is lossy. This enum records what happened so the loader can warn and
-/// `backend_summary()` can report `experts=...` instead of silently running 4-bit experts.
+/// Actual GPU storage for the routed experts. MXFP8 keeps 8-bit values but
+/// changes the scale grid; it is not bit-exact HF block FP8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qwen4ExpertsPrecision {
     /// Checkpoint stores NVFP4 experts natively; no re-quantization.
     NativeNvfp4,
+    /// HF E4M3 weights rescaled to E4M3 + one UE8M0 scale per 32 values.
+    Mxfp8,
     /// FP8 (E4M3, 128x128 block-wise) experts re-quantized to NVFP4 on load.
     RequantizedFromFp8,
     /// BF16 experts re-quantized to NVFP4 on load.
@@ -489,8 +488,10 @@ pub enum Qwen4ExpertsPrecision {
 }
 
 impl Qwen4ExpertsPrecision {
-    fn from_src_dtype(dtype: Dtype) -> Result<Self> {
+    fn from_src_dtype(dtype: Dtype, nvfp4_moe: bool) -> Result<Self> {
         Ok(match dtype {
+            Dtype::U8 => Self::NativeNvfp4,
+            Dtype::F8E4M3 if !nvfp4_moe => Self::Mxfp8,
             Dtype::F8E4M3 => Self::RequantizedFromFp8,
             Dtype::Bf16 => Self::RequantizedFromBf16,
             Dtype::F32 => Self::RequantizedFromF32,
@@ -500,14 +501,15 @@ impl Qwen4ExpertsPrecision {
 
     /// True when the checkpoint's experts were converted to 4-bit NVFP4 at load time.
     pub fn is_requantized(self) -> bool {
-        !matches!(self, Self::NativeNvfp4)
+        !matches!(self, Self::NativeNvfp4 | Self::Mxfp8)
     }
 
     /// Compact label for `backend_summary()` / perf banners:
-    /// `nvfp4(native)`, `nvfp4(requantized:fp8)`, `nvfp4(requantized:bf16)`, `nvfp4(requantized:f32)`.
+    /// `mxfp8`, `nvfp4(native)` or `nvfp4(requantized:SOURCE)`.
     pub fn label(self) -> &'static str {
         match self {
             Self::NativeNvfp4 => "nvfp4(native)",
+            Self::Mxfp8 => "mxfp8",
             Self::RequantizedFromFp8 => "nvfp4(requantized:fp8)",
             Self::RequantizedFromBf16 => "nvfp4(requantized:bf16)",
             Self::RequantizedFromF32 => "nvfp4(requantized:f32)",
@@ -518,7 +520,7 @@ impl Qwen4ExpertsPrecision {
     pub fn source_label(self) -> &'static str {
         match self {
             Self::NativeNvfp4 => "native NVFP4",
-            Self::RequantizedFromFp8 => "FP8 (E4M3, 128x128 blocked)",
+            Self::Mxfp8 | Self::RequantizedFromFp8 => "FP8 (E4M3, 128x128 blocked)",
             Self::RequantizedFromBf16 => "BF16",
             Self::RequantizedFromF32 => "F32",
         }
@@ -666,6 +668,17 @@ impl Qwen4Weights {
         tp_size: usize,
         shared_embed: Option<&MemBuffer>,
     ) -> Result<Self> {
+        Self::load_sharded_with_mode(ctx, stream, kernels, dir, full_cfg, local_cfg, use_fp8_dense,
+            use_fp8_lm_head, rank, tp_size, shared_embed, crate::runner::env_flag("LUNATIC_QWEN4_NVFP4_MOE"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_sharded_with_mode(
+        ctx: &Context, stream: &Stream, kernels: &Kernels, dir: &std::path::Path,
+        full_cfg: &Qwen4HfConfig, local_cfg: &Qwen4HfConfig, use_fp8_dense: bool,
+        use_fp8_lm_head: bool, rank: usize, tp_size: usize, shared_embed: Option<&MemBuffer>,
+        nvfp4_moe: bool,
+    ) -> Result<Self> {
         ensure!(tp_size == 1 || tp_size == 2, "unsupported tp_size={tp_size}");
         ensure!(rank < tp_size, "rank {rank} >= tp_size {tp_size}");
         let cfg = full_cfg;
@@ -724,16 +737,35 @@ impl Qwen4Weights {
         let lm_bf16 = upload_bytes(ctx, lm_slice_b)?;
         let lm_head = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, lm_bf16, local_vocab, h, use_fp8_lm_head)?;
 
-        // Staging buffers for MoE repacking (`e * 2 * inter * (h/2)` per rank!)
+        // Reject impossible FP8 loads before converting dozens of layers. Never
+        // silently choose a different expert precision based on free memory.
+        let mx_layers = (0..cfg.num_hidden_layers).filter(|l| {
+            let base = format!("{prefix}layers.{l}.mlp.experts");
+            !nvfp4_moe && st.info(&format!("{base}.0.gate_proj.weight"))
+                .or_else(|| st.info(&format!("{base}.gate_up_proj")))
+                .is_some_and(|info| info.dtype == Dtype::F8E4M3)
+        }).count();
+        if mx_layers > 0 {
+            let bytes = mx_layers as u128 * e as u128 * 3 * inter as u128 * h as u128 * 33 / 32;
+            let free = ctx.memory_for_slots()?;
+            ensure!(bytes <= free as u128,
+                "Qwen4 MXFP8 experts alone require {:.2} GiB on rank {rank}, only {:.2} GiB free; \
+                 use a larger GPU, TP=2 or opt into lossy 4-bit RTN with --nvfp4-moe",
+                bytes as f64 / 1073741824.0, free as f64 / 1073741824.0);
+        }
+        // Only the NVFP4 path requires full-layer host staging.
         let w13_bytes_total = e * 2 * inter * (h / 2);
         let s13_bytes_total = e * 2 * inter * (h / 16);
         let w2_bytes_total = e * h * (inter / 2);
         let s2_bytes_total = e * h * (inter / 16);
-        let repack_staging = DeviceBuffer::alloc(ctx, w13_bytes_total.max(w2_bytes_total).max(16))?;
-        let mut host_w13 = vec![0u8; w13_bytes_total];
-        let mut host_s13 = vec![0u8; s13_bytes_total];
-        let mut host_w2 = vec![0u8; w2_bytes_total];
-        let mut host_s2 = vec![0u8; s2_bytes_total];
+        let all_mx = mx_layers == cfg.num_hidden_layers;
+        let staging_bytes = if all_mx { e.min(32) * inter * h } else { w13_bytes_total.max(w2_bytes_total) };
+        let repack_staging = DeviceBuffer::alloc(ctx, staging_bytes.max(16))?;
+        let nv_staging = |bytes| vec![0u8; if all_mx { 0 } else { bytes }];
+        let mut host_w13 = nv_staging(w13_bytes_total);
+        let mut host_s13 = nv_staging(s13_bytes_total);
+        let mut host_w2 = nv_staging(w2_bytes_total);
+        let mut host_s2 = nv_staging(s2_bytes_total);
         let mut host_a13 = vec![0.0f32; 2 * e];
         let mut host_a2 = vec![0.0f32; e];
 
@@ -748,6 +780,7 @@ impl Qwen4Weights {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let mut experts_precision: Option<Qwen4ExpertsPrecision> = None;
         let mut experts_mixed = false;
+        let mut requantized = None;
         for l in 0..cfg.num_hidden_layers {
             let p = format!("{prefix}layers.{l}");
 
@@ -923,17 +956,15 @@ impl Qwen4Weights {
             };
 
             let r0_exp = rank * inter;
-            {
-                let layer_precision = if is_native_nvfp4 {
-                    Qwen4ExpertsPrecision::NativeNvfp4
-                } else {
-                    Qwen4ExpertsPrecision::from_src_dtype(src_dtype)?
-                };
-                match experts_precision {
-                    None => experts_precision = Some(layer_precision),
-                    Some(prev) if prev != layer_precision => experts_mixed = true,
-                    _ => {}
-                }
+            let layer_precision = Qwen4ExpertsPrecision::from_src_dtype(src_dtype, nvfp4_moe)?;
+            let use_mx = layer_precision == Qwen4ExpertsPrecision::Mxfp8;
+            if layer_precision.is_requantized() {
+                requantized.get_or_insert(layer_precision);
+            }
+            match experts_precision {
+                None => experts_precision = Some(layer_precision),
+                Some(prev) if prev != layer_precision => experts_mixed = true,
+                _ => {}
             }
             if is_native_nvfp4 {
                 let row_w13_b = h / 2;
@@ -985,12 +1016,12 @@ impl Qwen4Weights {
                             .copy_from_slice(&ds_w[r * row_s2_f + c_s0..r * row_s2_f + c_s0 + row_s2_l]);
                     }
                 }
-            } else {
-                // FP8-128x128 (`Qwen/Qwen4-35B-A3B-FP8`) or BF16/F32 (split or fused 3D): shard & quantize on GPU -> NVFP4!
+            } else if !use_mx {
+                // Legacy NVFP4 RTN: BF16/F32 and explicitly requested FP8 conversion.
                 let is_fp8_w = src_dtype == Dtype::F8E4M3;
                 let gpu_elem_bytes = if is_fp8_w { 1 } else { 2 };
                 let max_elem_bytes = (inter * h * gpu_elem_bytes).max(h * inter * gpu_elem_bytes);
-                if q_src_staging.is_none() {
+                if q_src_staging.as_ref().is_none_or(|buf| buf.len() < max_elem_bytes) {
                     q_src_staging = Some(DeviceBuffer::alloc(ctx, max_elem_bytes)?);
                     q_sc_staging = Some(DeviceBuffer::alloc(ctx, 4096)?);
                     q_scratch_max = Some(DeviceBuffer::alloc(ctx, 16)?);
@@ -1215,34 +1246,34 @@ impl Qwen4Weights {
                 }
             }
 
-            let can_repack = (2 * inter).is_multiple_of(16) && h.is_multiple_of(64) && inter.is_multiple_of(64);
-            let (w13, w13_scale, w2, w2_scale) = if can_repack {
-                (
-                    repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", &host_w13, e, 2 * inter, h / 2, 32)?,
-                    repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", &host_s13, e, 2 * inter, h / 16, 4)?,
-                    repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_moe_codes_mma", &host_w2, e, h, inter / 2, 32)?,
-                    repack_moe_buf(ctx, stream, kernels, &repack_staging, "ink2_repack_nvfp4_scales_mma", &host_s2, e, h, inter / 16, 4)?,
-                )
+            let experts = if use_mx {
+                mxfp8::load(ctx, stream, kernels, &repack_staging, &st, &p, is_fused_3d, e, h, inter_f, inter, rank)
+                    .with_context(|| format!("{p}: packing MXFP8 experts (use --nvfp4-moe to opt into lower-memory 4-bit RTN)"))?
             } else {
-                (
-                    upload_bytes(ctx, &host_w13)?,
-                    upload_bytes(ctx, &host_s13)?,
-                    upload_bytes(ctx, &host_w2)?,
-                    upload_bytes(ctx, &host_s2)?,
-                )
-            };
-            stream.synchronize()?;
-
-            let experts = DevExperts::Nvfp4 {
-                w13,
-                w13_scale,
-                w13_amax: upload_f32s(ctx, &host_a13)?,
-                w13_denom: upload_f32s(ctx, &[1.0f32])?,
-                w2,
-                w2_scale,
-                w2_amax: upload_f32s(ctx, &host_a2)?,
-                w2_denom: upload_f32s(ctx, &[1.0f32])?,
-                repacked: can_repack,
+                let repacked = h.is_multiple_of(64) && inter.is_multiple_of(64);
+                let pack = |name: &str, src: &[u8], rows, cols, div| {
+                    if repacked {
+                        repack_moe_buf(ctx, stream, kernels, &repack_staging, name, src, e, rows, cols, div)
+                    } else {
+                        upload_bytes(ctx, src)
+                    }
+                };
+                let w13 = pack("ink2_repack_moe_codes_mma", &host_w13, 2 * inter, h / 2, 32)?;
+                let w13_scale = pack("ink2_repack_nvfp4_scales_mma", &host_s13, 2 * inter, h / 16, 4)?;
+                let w2 = pack("ink2_repack_moe_codes_mma", &host_w2, h, inter / 2, 32)?;
+                let w2_scale = pack("ink2_repack_nvfp4_scales_mma", &host_s2, h, inter / 16, 4)?;
+                stream.synchronize()?;
+                DevExperts::Nvfp4 {
+                    w13,
+                    w13_scale,
+                    w13_amax: upload_f32s(ctx, &host_a13)?,
+                    w13_denom: upload_f32s(ctx, &[1.0f32])?,
+                    w2,
+                    w2_scale,
+                    w2_amax: upload_f32s(ctx, &host_a2)?,
+                    w2_denom: upload_f32s(ctx, &[1.0f32])?,
+                    repacked,
+                }
             };
 
             // Shared expert (sharded along `inter_sh` at TP=2; `shexp_gate_inp` replicated!)
@@ -1279,7 +1310,13 @@ impl Qwen4Weights {
         let ple_table = Qwen4PleTable::open(dir, cfg, prefix)?;
 
         let experts_precision = experts_precision.unwrap_or(Qwen4ExpertsPrecision::NativeNvfp4);
-        if rank == 0 && experts_precision.is_requantized() {
+        if rank == 0 && mx_layers > 0 {
+            eprintln!("qwen4: FP8 experts rescaled to MXFP8 (E4M3 + UE8M0 per 32 values); not bit-exact HF block FP8");
+            if !use_fp8_dense {
+                eprintln!("qwen4: WARNING: --bf16 covers dense, lm_head and MTP only; FP8 experts run as MXFP8, not BF16");
+            }
+        }
+        if let Some(experts_precision) = requantized.filter(|_| rank == 0) {
             eprintln!(
                 "qwen4: WARNING: MoE experts are re-quantized to 4-bit NVFP4 on load by uncalibrated RTN, from {} \
                  (over 90% of the model's weights). Outputs and calibrated decision scores will differ from the \

@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   ./target/release/perf_qwen4_cuda --model /path/to/Qwen4-35B-A3B-NVFP4 [--draft /path/to/Qwen4-35B-A3B-Dflash2]
-//!       [--iters 128] [--ctx 32768] [--chunk 1024] [--no-draft] [--bf16] [--kv-bf16]
+//!       [--iters 128] [--ctx 32768] [--chunk 1024] [--no-draft] [--bf16] [--kv-bf16] [--nvfp4-moe]
 //!       [--sampled] [--print-ids] [--pp 4096] [--verify-parity | --verify-sampled] [--niah 65536]
 
 use anyhow::Result;
@@ -50,6 +50,7 @@ fn main() -> Result<()> {
         let tok = tokenizer::Tokenizer::from_hf_dir(model_dir)?;
 
         let mut opts = cuda::CudaOpts::fast(!no_draft);
+        opts.qwen4_nvfp4_moe |= has("--nvfp4-moe");
         if bf16 {
             opts.disable_fp8_weights();
         }

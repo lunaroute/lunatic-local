@@ -77,6 +77,10 @@ fn main() -> Result<()> {
     let bf16 = args.iter().any(|a| a == "--bf16");
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    if args.iter().any(|a| a == "--nvfp4-moe") {
+        // Set before creating any worker threads, like the other CUDA overrides.
+        unsafe { std::env::set_var("LUNATIC_QWEN4_NVFP4_MOE", "1") };
+    }
     let kv_q8 = args.iter().any(|a| a == "--kv-q8");
     if kv_q8 {
         // FIXME: Audit that the environment access only happens in single-threaded code.

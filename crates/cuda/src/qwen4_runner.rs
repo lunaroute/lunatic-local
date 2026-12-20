@@ -275,13 +275,13 @@ struct Qwen4Scratch {
     moe_weights: DeviceBuffer,     // f32 [max_m * top_k]
     moe_dst2src: DeviceBuffer,     // i32 [max_m * top_k]
     moe_offsets: DeviceBuffer,     // i32 [n_experts + 640]
-    moe_xq: DeviceBuffer,          // u8 [max_m, H / 2]
-    moe_xs: DeviceBuffer,          // u8 [max_m, H / 16]
-    moe_xamax: DeviceBuffer,       // f32 [max_m]
+    moe_xq: DeviceBuffer,          // NVFP4 or MXFP8 [max_m, H]
+    moe_xs: DeviceBuffer,          // u8 per 16 (NVFP4) or 32 (MXFP8) values
+    moe_xamax: DeviceBuffer,       // f32 [max_m] (NVFP4 only)
     moe_mid_bf16: DeviceBuffer,    // bf16 [max_m * top_k, inter]
-    moe_mid_q: DeviceBuffer,       // u8 [max_m * top_k, inter / 2]
-    moe_mid_s: DeviceBuffer,       // u8 [max_m * top_k, inter / 16]
-    moe_mid_amax: DeviceBuffer,    // f32 [max_m * top_k]
+    moe_mid_q: DeviceBuffer,       // NVFP4 or MXFP8 [max_m * top_k, inter]
+    moe_mid_s: DeviceBuffer,       // u8 per 16 (NVFP4) or 32 (MXFP8) values
+    moe_mid_amax: DeviceBuffer,    // f32 [max_m * top_k] (NVFP4 only)
     moe_partials: DeviceBuffer,    // f32 [max_m * top_k, H]
     shexp_w13: DeviceBuffer,       // bf16 [max_m, 2 * inter_sh]
     shexp_mid: DeviceBuffer,       // bf16 [max_m, inter_sh]
@@ -385,14 +385,9 @@ impl Qwen4Cuda {
         let ctx = Context::primary(&dev)?;
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
-        let weights = Qwen4Weights::load(
-            &ctx,
-            &stream,
-            &kernels,
-            dir,
-            &full_cfg,
-            opts.fp8_dense_in,
-            opts.fp8_unembed,
+        let weights = Qwen4Weights::load_sharded_with_mode(
+            &ctx, &stream, &kernels, dir, &full_cfg, &full_cfg,
+            opts.fp8_dense_in, opts.fp8_unembed, 0, 1, None, opts.qwen4_nvfp4_moe,
         )?;
         Self::finish_open(
             dir,
@@ -449,7 +444,7 @@ impl Qwen4Cuda {
             syncs_per_step.max(TP2_DEFAULT_SYNCS_PER_STEP),
         )?);
 
-        let w0 = Qwen4Weights::load_sharded(
+        let w0 = Qwen4Weights::load_sharded_with_mode(
             &ctx0,
             &s0,
             &k0,
@@ -461,8 +456,9 @@ impl Qwen4Cuda {
             0,
             2,
             None,
+            opts.qwen4_nvfp4_moe,
         )?;
-        let w1 = Qwen4Weights::load_sharded(
+        let w1 = Qwen4Weights::load_sharded_with_mode(
             &ctx1,
             &s1,
             &k1,
@@ -474,6 +470,7 @@ impl Qwen4Cuda {
             1,
             2,
             Some(&w0.embed_w),
+            opts.qwen4_nvfp4_moe,
         )?;
 
         let r0 = Self::finish_open(
@@ -730,6 +727,18 @@ impl Qwen4Cuda {
         let top_k = cfg.num_experts_per_tok;
         let inter = cfg.moe_intermediate_size;
         let inter_sh = cfg.shared_expert_intermediate_size;
+        // Shared across layers: MXFP8 needs larger codes, NVFP4 more scales and row amax.
+        let has_nvfp4 = weights.layers.iter().any(|lw| matches!(&lw.experts, DevExperts::Nvfp4 { .. }));
+        let has_mxfp8 = weights.layers.iter().any(|lw| matches!(&lw.experts, DevExperts::Mxfp8 { .. }));
+        if has_mxfp8 {
+            ensure!(
+                h.is_multiple_of(32) && inter.is_multiple_of(32),
+                "Qwen4 MXFP8 requires hidden size {h} and local expert width {inter} divisible by 32"
+            );
+        }
+        let codes_per_byte = if has_mxfp8 { 1 } else { 2 };
+        let scale_block = if has_nvfp4 { 16 } else { 32 };
+        let amax_bytes = if has_nvfp4 { 4 } else { 0 };
         let max_splits = 16usize;
         let qsa_scores_rows = MAX_BATCH_SLOTS.max(256); // sub-batch QSA indexer/attn in tiles of 256 during prefill!
         let split_rows = MAX_BATCH_SLOTS.max(64); // split-K buffers only used when m < 128 (num_splits > 1)
@@ -792,13 +801,13 @@ impl Qwen4Cuda {
                 b.zero()?;
                 b
             },
-            moe_xq: DeviceBuffer::alloc(&ctx, max_m * (h / 2))?,
-            moe_xs: DeviceBuffer::alloc(&ctx, max_m * (h / 16))?,
-            moe_xamax: DeviceBuffer::alloc(&ctx, max_m * 4)?,
+            moe_xq: DeviceBuffer::alloc(&ctx, max_m * (h / codes_per_byte))?,
+            moe_xs: DeviceBuffer::alloc(&ctx, max_m * (h / scale_block))?,
+            moe_xamax: DeviceBuffer::alloc(&ctx, max_m * amax_bytes)?,
             moe_mid_bf16: DeviceBuffer::alloc(&ctx, max_m * top_k * inter * 2)?,
-            moe_mid_q: DeviceBuffer::alloc(&ctx, max_m * top_k * (inter / 2))?,
-            moe_mid_s: DeviceBuffer::alloc(&ctx, max_m * top_k * (inter / 16))?,
-            moe_mid_amax: DeviceBuffer::alloc(&ctx, max_m * top_k * 4)?,
+            moe_mid_q: DeviceBuffer::alloc(&ctx, max_m * top_k * (inter / codes_per_byte))?,
+            moe_mid_s: DeviceBuffer::alloc(&ctx, max_m * top_k * (inter / scale_block))?,
+            moe_mid_amax: DeviceBuffer::alloc(&ctx, max_m * top_k * amax_bytes)?,
             moe_partials: DeviceBuffer::alloc(&ctx, max_m * top_k * h * 4)?,
             shexp_w13: DeviceBuffer::alloc(&ctx, max_m * 2 * inter_sh * 2)?,
             shexp_mid: DeviceBuffer::alloc(&ctx, max_m * inter_sh * 2)?,
@@ -1209,23 +1218,14 @@ impl Qwen4Cuda {
         )?;
 
         // 2. Routed MoE (`ink2_moe_prep_fused` for `m <= 64`, or `launch_bf16_linear_f32` + `route_topk8` + `build_offsets` + `quant_x` for prefill)
-        let DevExperts::Nvfp4 {
-            w13,
-            w13_scale,
-            w13_amax,
-            w13_denom,
-            w2,
-            w2_scale,
-            w2_amax,
-            w2_denom,
-            repacked,
-        } = &lw.experts
-        else {
-            bail!("Qwen4Cuda requires NVFP4 experts");
+        let (is_mxfp8, repacked) = match &lw.experts {
+            DevExperts::Nvfp4 { repacked, .. } => (false, *repacked),
+            DevExperts::Mxfp8 { repacked, .. } => (true, *repacked),
+            _ => bail!("Qwen4Cuda requires NVFP4 or MXFP8 experts"),
         };
-
-        let use_m8 = m <= 64 && *repacked && !env_flag("Q4_NO_MOE_M8");
-        if m <= 64 {
+        let fused_prep = m <= 64;
+        let use_m8 = fused_prep && repacked && !env_flag("Q4_NO_MOE_M8");
+        if fused_prep {
             let mut pf = Ink2MoePrepFusedArgs {
                 x: self.scratch.mixed_bf16.ptr(),
                 gate_w: lw.gate_w.ptr(),
@@ -1237,13 +1237,13 @@ impl Qwen4Cuda {
                 expert_offsets: self.scratch.moe_offsets.ptr(),
                 x_q: self.scratch.moe_xq.ptr(),
                 x_scale: self.scratch.moe_xs.ptr(),
-                x_amax: self.scratch.moe_xamax.ptr(),
+                x_amax: if is_mxfp8 { 0 } else { self.scratch.moe_xamax.ptr() },
                 tokens: m as i32,
                 hidden: h as i32,
                 n_experts: e as i32,
                 top_k: top_k as i32,
                 route_scale: 1.0,
-                is_mxfp8: (if use_m8 { 4 } else { 0 }) | 8, // bit 2 = want_bdesc, bit 3 = softmax_route!
+                is_mxfp8: i32::from(is_mxfp8) | (if use_m8 { 4 } else { 0 }) | 8, // bit 2 = want_bdesc, bit 3 = softmax_route
             };
             let rtr_ctas = if e == 256 && h == 2048 {
                 64u32 // split2_q4_rtr: 64 CTAs saturating Blackwell SMs (-0.47ms/round!)
@@ -1285,19 +1285,67 @@ impl Qwen4Cuda {
                 n_experts: e as i32,
             };
             unsafe { self.kernels.launch("ink2_moe_build_offsets", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ba)? };
-            let mut qa = Ink2MoeNvfp4Args {
-                x: self.scratch.mixed_bf16.ptr(),
-                x_q: self.scratch.moe_xq.ptr(),
-                x_scale: self.scratch.moe_xs.ptr(),
-                x_amax: self.scratch.moe_xamax.ptr(),
-                tokens: m as i32,
-                hidden: h as i32,
-                ..Default::default()
-            };
-            unsafe { self.kernels.launch("ink2_nvfp4_quant_x", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut qa)? };
         }
 
-        // 3. NVFP4 MoE W13 + SwiGLU + quant_mid + W2 (`_pad = repacked | 4` enables Qwen4 dual-amax + post-W2 router weight!)
+        // 3. Both formats write weighted FP32 partials for the shared expert merge (and TP allreduce).
+        let moe_flags = i32::from(repacked) | 4; // Qwen4 applies router weights after W2.
+        if let DevExperts::Mxfp8 { w13, w13_scale, w2, w2_scale, .. } = &lw.experts {
+            let mut mx = Ink2MoeMxfp8Args {
+                x: self.scratch.mixed_bf16.ptr(),
+                ids: self.scratch.moe_ids.ptr(),
+                weights: self.scratch.moe_weights.ptr(),
+                dst2src: self.scratch.moe_dst2src.ptr(),
+                expert_offsets: self.scratch.moe_offsets.ptr(),
+                w13: w13.ptr(),
+                w13_scale: w13_scale.ptr(),
+                w2: w2.ptr(),
+                w2_scale: w2_scale.ptr(),
+                x_q: self.scratch.moe_xq.ptr(),
+                x_scale: self.scratch.moe_xs.ptr(),
+                mid_bf16: self.scratch.moe_mid_bf16.ptr(),
+                mid_q: self.scratch.moe_mid_q.ptr(),
+                mid_scale: self.scratch.moe_mid_s.ptr(),
+                partials: self.scratch.moe_partials.ptr(),
+                out: self.scratch.blk_out.ptr(),
+                tokens: m as i32,
+                hidden: h as i32,
+                inter: inter as i32,
+                top_k: top_k as i32,
+                n_experts: e as i32,
+                gate_cap: 0.0,
+                up_cap: 0.0,
+                _pad: moe_flags,
+            };
+            if !fused_prep {
+                let lcfg = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream);
+                unsafe { self.kernels.launch("ink2_mxfp8_quant_x", &lcfg, &mut mx)? };
+            }
+            // Four warps cover 64 interleaved gate/up rows or 64 output rows per CTA.
+            let batches = (m * top_k).min(if use_m8 { 512 } else { 256 }) as u32;
+            let mut lcfg_w13 = LaunchConfig::new([batches, (inter / 32) as u32, 1], [128, 1, 1], &self.stream);
+            let mut lcfg_w2 = LaunchConfig::new([batches, h.div_ceil(64) as u32, 1], [128, 1, 1], &self.stream);
+            lcfg_w13.pdl = use_pdl;
+            lcfg_w2.pdl = use_pdl;
+            if use_m8 {
+                // MXFP8 m8 quantizes each 32-value intermediate block inside W13.
+                unsafe { self.kernels.launch("ink2_mxfp8_w13_m8", &lcfg_w13, &mut mx)? };
+                unsafe { self.kernels.launch("ink2_mxfp8_w2_m8", &lcfg_w2, &mut mx)? };
+            } else {
+                let mut lcfg_qm = LaunchConfig::new([(m * top_k) as u32, 1, 1], [256, 1, 1], &self.stream);
+                lcfg_qm.pdl = use_pdl;
+                unsafe { self.kernels.launch("ink2_mxfp8_w13_swiglu", &lcfg_w13, &mut mx)? };
+                unsafe { self.kernels.launch("ink2_mxfp8_quant_mid", &lcfg_qm, &mut mx)? };
+                unsafe { self.kernels.launch("ink2_mxfp8_w2", &lcfg_w2, &mut mx)? };
+            }
+            return Ok(());
+        }
+
+        let DevExperts::Nvfp4 {
+            w13, w13_scale, w13_amax, w13_denom, w2, w2_scale, w2_amax, w2_denom, ..
+        } = &lw.experts else {
+            unreachable!("expert format checked before routing");
+        };
+        let split_m64 = use_m8 && m == 1;
         let mut ma = Ink2MoeNvfp4Args {
             x: self.scratch.mixed_bf16.ptr(),
             ids: self.scratch.moe_ids.ptr(),
@@ -1328,11 +1376,12 @@ impl Qwen4Cuda {
             top_k: top_k as i32,
             gate_cap: 0.0,
             up_cap: 0.0,
-            _pad: i32::from(*repacked) | 4, // bit 2 = qwen4_moe!
+            _pad: moe_flags | if split_m64 { 8 } else { 0 }, // bit 3 = 64 rows/CTA on m=1
         };
-
-        let split_m64 = use_m8 && m == 1;
-        ma._pad = i32::from(*repacked) | 4 | if split_m64 { 8 } else { 0 }; // bit 2 = qwen4_moe, bit 3 = 64 rows/CTA on m=1
+        if !fused_prep {
+            let lcfg = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream);
+            unsafe { self.kernels.launch("ink2_nvfp4_quant_x", &lcfg, &mut ma)? };
+        }
 
         if use_m8 {
             let max_batches = (m * top_k).min(512) as u32;
@@ -1965,7 +2014,11 @@ impl Qwen4Cuda {
             } else {
                 self.weights.head_hc.norm.ptr()
             };
-            if let Some(ep) = &self.tp_ep {
+            // q4_moe_hc_combine_norm hard-codes eight partials per token in
+            // both its vector and scalar paths. Other routing widths must use
+            // the top_k-aware merge, even without a TP all-reduce.
+            let fused_merge = self.tp_ep.is_none() && self.cfg.num_experts_per_tok == 8;
+            if !fused_merge {
                 let mut sm = Q4ShexpArgs {
                     moe_partials: self.scratch.moe_partials.ptr(),
                     shexp_out: self.scratch.shexp_out.ptr(),
@@ -1978,7 +2031,8 @@ impl Qwen4Cuda {
                 let mut lcfg_sm = LaunchConfig::new([(h as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream);
                 lcfg_sm.pdl = use_pdl;
                 unsafe { self.kernels.launch("q4_moe_shexp_merge", &lcfg_sm, &mut sm)? };
-
+            }
+            if let Some(ep) = &self.tp_ep {
                 ep.launch_allreduce_bf16(
                     &self.kernels,
                     &self.stream,
@@ -1994,34 +2048,25 @@ impl Qwen4Cuda {
                     h,
                     0.0,
                 )?;
-                let mut fna = Q4HcNormArgs {
-                    res_hc: self.scratch.res_hc.ptr(),
-                    blk_out: self.scratch.blk_out.ptr(),
-                    shexp_out: 0,
-                    inject: self.scratch.hc_inject.ptr(),
-                    w_norm: next_norm_ptr,
-                    xn_out: if next_norm_ptr != 0 { self.scratch.xn_hc.ptr() } else { 0 },
-                    m: m as i32,
-                    hidden: h as i32,
-                    hc: hc as i32,
-                    eps: self.cfg.rms_norm_eps,
-                };
-                unsafe { self.kernels.launch("q4_hc_combine_norm", &lcfg_mn, &mut fna)? };
-            } else {
-                let mut fna = Q4HcNormArgs {
-                    res_hc: self.scratch.res_hc.ptr(),
-                    blk_out: self.scratch.moe_partials.ptr(),
-                    shexp_out: self.scratch.shexp_out.ptr(),
-                    inject: self.scratch.hc_inject.ptr(),
-                    w_norm: next_norm_ptr,
-                    xn_out: if next_norm_ptr != 0 { self.scratch.xn_hc.ptr() } else { 0 },
-                    m: m as i32,
-                    hidden: h as i32,
-                    hc: hc as i32,
-                    eps: self.cfg.rms_norm_eps,
-                };
-                unsafe { self.kernels.launch("q4_moe_hc_combine_norm", &lcfg_mn, &mut fna)? };
             }
+            let (kernel, blk_out, shexp_out) = if fused_merge {
+                ("q4_moe_hc_combine_norm", self.scratch.moe_partials.ptr(), self.scratch.shexp_out.ptr())
+            } else {
+                ("q4_hc_combine_norm", self.scratch.blk_out.ptr(), 0)
+            };
+            let mut fna = Q4HcNormArgs {
+                res_hc: self.scratch.res_hc.ptr(),
+                blk_out,
+                shexp_out,
+                inject: self.scratch.hc_inject.ptr(),
+                w_norm: next_norm_ptr,
+                xn_out: if next_norm_ptr != 0 { self.scratch.xn_hc.ptr() } else { 0 },
+                m: m as i32,
+                hidden: h as i32,
+                hc: hc as i32,
+                eps: self.cfg.rms_norm_eps,
+            };
+            unsafe { self.kernels.launch(kernel, &lcfg_mn, &mut fna)? };
         }
 
         // Final HC head mixer (`has_inject = false`) -> `mixed_bf16 [m, H]`

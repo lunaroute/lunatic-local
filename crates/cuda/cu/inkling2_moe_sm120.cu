@@ -1859,6 +1859,20 @@ LF_KERNEL(ink2_mxfp8_quant_x, Ink2MoeMxfp8Args) {
     lf_pdl_launch();
 }
 
+// Qwen4 (_pad bit 2) quantizes uncapped, unweighted SwiGLU and routes only
+// after the BF16 rounding of W2. Inkling routes before mid quantization.
+LF_DEV float ink2_mxfp8_swiglu(const Ink2MoeMxfp8Args& a, int pid, float gate, float up) {
+    if ((a._pad & 4) != 0) return ink2_capped_swiglu(gate, up, 1.f, 0.f, 0.f);
+    return ink2_capped_swiglu(gate, up, __ldg(a.weights + pid), a.gate_cap, a.up_cap);
+}
+
+LF_DEV void ink2_mxfp8_store_w2(const Ink2MoeMxfp8Args& a, int pid, int col, float lo, float hi) {
+    const float outer = (a._pad & 4) != 0 ? __ldg(a.weights + pid) : 1.f;
+    float* dst = a.partials + (int64_t)pid * a.hidden + col;
+    dst[0] = lf_rbf(lo) * outer;
+    dst[8] = lf_rbf(hi) * outer;
+}
+
 LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
     __shared__ int32_t s_off[513];
     union SmemU {
@@ -1923,8 +1937,6 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
             int my_tok = my_pid / a.top_k;
             int ep_pid0 = (2 * t0 < cnt) ? a.dst2src[base_pos + 2 * t0] : 0;
             int ep_pid1 = (2 * t0 + 1 < cnt) ? a.dst2src[base_pos + 2 * t0 + 1] : 0;
-            float gamma0 = (2 * t0 < cnt) ? a.weights[ep_pid0] : 0.f;
-            float gamma1 = (2 * t0 + 1 < cnt) ? a.weights[ep_pid1] : 0.f;
             const uint8_t* my_xr = a.x_q + (int64_t)my_tok * K;
             const uint8_t* my_xs = a.x_scale + (int64_t)my_tok * k32_steps;
 
@@ -2008,24 +2020,16 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
                     int inter_c0 = (m_tile + g) >> 1;
                     int inter_c1 = (m_tile + g + 8) >> 1;
                     if (2 * t0 < cnt) {
-                        float g0 = lf_rbf(d[0]);
-                        float u0 = lf_rbf(partner0);
                         a.mid_bf16[(int64_t)ep_pid0 * a.inter + inter_c0] =
-                            lf_tobf(ink2_capped_swiglu(g0, u0, gamma0, a.gate_cap, a.up_cap));
-                        float g1 = lf_rbf(d[2]);
-                        float u1 = lf_rbf(partner2);
+                            lf_tobf(ink2_mxfp8_swiglu(a, ep_pid0, lf_rbf(d[0]), lf_rbf(partner0)));
                         a.mid_bf16[(int64_t)ep_pid0 * a.inter + inter_c1] =
-                            lf_tobf(ink2_capped_swiglu(g1, u1, gamma0, a.gate_cap, a.up_cap));
+                            lf_tobf(ink2_mxfp8_swiglu(a, ep_pid0, lf_rbf(d[2]), lf_rbf(partner2)));
                     }
                     if (2 * t0 + 1 < cnt) {
-                        float g0 = lf_rbf(d[1]);
-                        float u0 = lf_rbf(partner1);
                         a.mid_bf16[(int64_t)ep_pid1 * a.inter + inter_c0] =
-                            lf_tobf(ink2_capped_swiglu(g0, u0, gamma1, a.gate_cap, a.up_cap));
-                        float g1 = lf_rbf(d[3]);
-                        float u1 = lf_rbf(partner3);
+                            lf_tobf(ink2_mxfp8_swiglu(a, ep_pid1, lf_rbf(d[1]), lf_rbf(partner1)));
                         a.mid_bf16[(int64_t)ep_pid1 * a.inter + inter_c1] =
-                            lf_tobf(ink2_capped_swiglu(g1, u1, gamma1, a.gate_cap, a.up_cap));
+                            lf_tobf(ink2_mxfp8_swiglu(a, ep_pid1, lf_rbf(d[3]), lf_rbf(partner3)));
                     }
                 }
             }
@@ -2129,15 +2133,14 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
                                     int n = 2 * t0 + col_off;
                                     if (n < cnt) {
                                         int pid = a.dst2src[base_pos + sb * 8 + n];
-                                        float gamma = a.weights[pid];
                                         float g0 = lf_rbf(col_off == 0 ? d[sb][0] : d[sb][1]);
                                         float u0 = lf_rbf(col_off == 0 ? partner0 : partner1);
                                         a.mid_bf16[(int64_t)pid * a.inter + inter_c0] =
-                                            lf_tobf(ink2_capped_swiglu(g0, u0, gamma, a.gate_cap, a.up_cap));
+                                            lf_tobf(ink2_mxfp8_swiglu(a, pid, g0, u0));
                                         float g1 = lf_rbf(col_off == 0 ? d[sb][2] : d[sb][3]);
                                         float u1 = lf_rbf(col_off == 0 ? partner2 : partner3);
                                         a.mid_bf16[(int64_t)pid * a.inter + inter_c1] =
-                                            lf_tobf(ink2_capped_swiglu(g1, u1, gamma, a.gate_cap, a.up_cap));
+                                            lf_tobf(ink2_mxfp8_swiglu(a, pid, g1, u1));
                                     }
                                 }
                             }
@@ -2203,15 +2206,14 @@ LF_KERNEL(ink2_mxfp8_w13_swiglu, Ink2MoeMxfp8Args) {
                                 int n = 2 * t0 + col_off;
                                 if (n < cnt) {
                                     int pid = a.dst2src[base_pos + sb * 8 + n];
-                                    float gamma = a.weights[pid];
                                     float g0 = lf_rbf(col_off == 0 ? d[sb][0] : d[sb][1]);
                                     float u0 = lf_rbf(col_off == 0 ? partner0 : partner1);
                                     a.mid_bf16[(int64_t)pid * a.inter + inter_c0] =
-                                        lf_tobf(ink2_capped_swiglu(g0, u0, gamma, a.gate_cap, a.up_cap));
+                                        lf_tobf(ink2_mxfp8_swiglu(a, pid, g0, u0));
                                     float g1 = lf_rbf(col_off == 0 ? d[sb][2] : d[sb][3]);
                                     float u1 = lf_rbf(col_off == 0 ? partner2 : partner3);
                                     a.mid_bf16[(int64_t)pid * a.inter + inter_c1] =
-                                        lf_tobf(ink2_capped_swiglu(g1, u1, gamma, a.gate_cap, a.up_cap));
+                                        lf_tobf(ink2_mxfp8_swiglu(a, pid, g1, u1));
                                 }
                             }
                         }
@@ -2394,12 +2396,10 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
                     }
                 }
                 if (2 * t0 < cnt) {
-                    a.partials[(int64_t)ep_pid0 * M_total + m_tile + g] = lf_rbf(d[0]);
-                    a.partials[(int64_t)ep_pid0 * M_total + m_tile + g + 8] = lf_rbf(d[2]);
+                    ink2_mxfp8_store_w2(a, ep_pid0, m_tile + g, d[0], d[2]);
                 }
                 if (2 * t0 + 1 < cnt) {
-                    a.partials[(int64_t)ep_pid1 * M_total + m_tile + g] = lf_rbf(d[1]);
-                    a.partials[(int64_t)ep_pid1 * M_total + m_tile + g + 8] = lf_rbf(d[3]);
+                    ink2_mxfp8_store_w2(a, ep_pid1, m_tile + g, d[1], d[3]);
                 }
             }
             if (stage64) __syncthreads();
@@ -2494,10 +2494,7 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
                                 int n = 2 * t0 + col_off;
                                 if (n < cnt) {
                                     int pid = s_pid[sb * 8 + n];
-                                    a.partials[(int64_t)pid * M_total + m_tile + g] =
-                                        lf_rbf(col_off == 0 ? d[sb][0] : d[sb][1]);
-                                    a.partials[(int64_t)pid * M_total + m_tile + g + 8] =
-                                        lf_rbf(col_off == 0 ? d[sb][2] : d[sb][3]);
+                                    ink2_mxfp8_store_w2(a, pid, m_tile + g, d[sb][col_off], d[sb][2 + col_off]);
                                 }
                             }
                         }
@@ -2554,10 +2551,7 @@ LF_KERNEL(ink2_mxfp8_w2, Ink2MoeMxfp8Args) {
                             int n = 2 * t0 + col_off;
                             if (n < cnt) {
                                 int pid = a.dst2src[base_pos + sb * 8 + n];
-                                a.partials[(int64_t)pid * M_total + m_tile + g] =
-                                    lf_rbf(col_off == 0 ? d[sb][0] : d[sb][1]);
-                                a.partials[(int64_t)pid * M_total + m_tile + g + 8] =
-                                    lf_rbf(col_off == 0 ? d[sb][2] : d[sb][3]);
+                                ink2_mxfp8_store_w2(a, pid, m_tile + g, d[sb][col_off], d[sb][2 + col_off]);
                             }
                         }
                     }
@@ -4347,7 +4341,7 @@ LF_KERNEL(ink2_mxfp8_mlp_persistent, Ink2MoeMxfp8Args) {
     const uint64_t ev_pol = ink2_evict_first_policy();
     const bool repacked = (a._pad & 1) != 0;
 
-    // ---------------- Phase 1: Dynamic W13 + Capped SwiGLU + Inline MXFP8 Block Quant ----------------
+    // ---------------- Phase 1: Dynamic W13 + SwiGLU + Inline MXFP8 Block Quant ----------------
     const int K1 = a.hidden;
     const int M1 = 2 * a.inter;
     const int k32_1 = K1 >> 5;
@@ -4376,8 +4370,6 @@ LF_KERNEL(ink2_mxfp8_mlp_persistent, Ink2MoeMxfp8Args) {
             int my_tok = my_pid / a.top_k;
             int ep_pid0 = (2 * t0 < cnt) ? a.dst2src[base_pos + 2 * t0] : 0;
             int ep_pid1 = (2 * t0 + 1 < cnt) ? a.dst2src[base_pos + 2 * t0 + 1] : 0;
-            float gamma0 = (2 * t0 < cnt) ? a.weights[ep_pid0] : 0.f;
-            float gamma1 = (2 * t0 + 1 < cnt) ? a.weights[ep_pid1] : 0.f;
             const uint8_t* my_xr = a.x_q + (int64_t)my_tok * K1;
             const uint8_t* my_xs = a.x_scale + (int64_t)my_tok * k32_1;
 
@@ -4446,12 +4438,12 @@ LF_KERNEL(ink2_mxfp8_mlp_persistent, Ink2MoeMxfp8Args) {
                 int loc_c0 = wid * 8 + (g >> 1);
                 int loc_c1 = wid * 8 + 4 + (g >> 1);
                 if (2 * t0 < cnt) {
-                    s_mid32[2 * t0][loc_c0] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[0]), lf_rbf(partner0), gamma0, a.gate_cap, a.up_cap));
-                    s_mid32[2 * t0][loc_c1] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[2]), lf_rbf(partner2), gamma0, a.gate_cap, a.up_cap));
+                    s_mid32[2 * t0][loc_c0] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid0, lf_rbf(d[0]), lf_rbf(partner0)));
+                    s_mid32[2 * t0][loc_c1] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid0, lf_rbf(d[2]), lf_rbf(partner2)));
                 }
                 if (2 * t0 + 1 < cnt) {
-                    s_mid32[2 * t0 + 1][loc_c0] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[1]), lf_rbf(partner1), gamma1, a.gate_cap, a.up_cap));
-                    s_mid32[2 * t0 + 1][loc_c1] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[3]), lf_rbf(partner3), gamma1, a.gate_cap, a.up_cap));
+                    s_mid32[2 * t0 + 1][loc_c0] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid1, lf_rbf(d[1]), lf_rbf(partner1)));
+                    s_mid32[2 * t0 + 1][loc_c1] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid1, lf_rbf(d[3]), lf_rbf(partner3)));
                 }
             }
         }
@@ -4566,12 +4558,10 @@ LF_KERNEL(ink2_mxfp8_mlp_persistent, Ink2MoeMxfp8Args) {
         }
 
         if (2 * t0 < cnt) {
-            a.partials[(int64_t)ep_pid0 * M2 + m_tile + g] = lf_rbf(d[0]);
-            a.partials[(int64_t)ep_pid0 * M2 + m_tile + g + 8] = lf_rbf(d[2]);
+            ink2_mxfp8_store_w2(a, ep_pid0, m_tile + g, d[0], d[2]);
         }
         if (2 * t0 + 1 < cnt) {
-            a.partials[(int64_t)ep_pid1 * M2 + m_tile + g] = lf_rbf(d[1]);
-            a.partials[(int64_t)ep_pid1 * M2 + m_tile + g + 8] = lf_rbf(d[3]);
+            ink2_mxfp8_store_w2(a, ep_pid1, m_tile + g, d[1], d[3]);
         }
     }
     lf_pdl_launch();
@@ -5017,8 +5007,6 @@ LF_KERNEL(ink2_mxfp8_w13_m8, Ink2MoeMxfp8Args) {
     const int my_tok = my_pid / a.top_k;
     const int ep_pid0 = (2 * t0 < cnt) ? a.dst2src[base_pos + 2 * t0] : 0;
     const int ep_pid1 = (2 * t0 + 1 < cnt) ? a.dst2src[base_pos + 2 * t0 + 1] : 0;
-    const float gamma0 = (2 * t0 < cnt) ? a.weights[ep_pid0] : 0.f;
-    const float gamma1 = (2 * t0 + 1 < cnt) ? a.weights[ep_pid1] : 0.f;
     const uint8_t* my_xr = a.x_q + (int64_t)my_tok * K;
     const uint8_t* my_xs = a.x_scale + (int64_t)my_tok * k32_steps;
 
@@ -5091,12 +5079,12 @@ LF_KERNEL(ink2_mxfp8_w13_m8, Ink2MoeMxfp8Args) {
         int loc_c0 = wid * 8 + (g >> 1);
         int loc_c1 = wid * 8 + 4 + (g >> 1);
         if (2 * t0 < cnt) {
-            s_mid32[2 * t0][loc_c0] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[0]), lf_rbf(partner0), gamma0, a.gate_cap, a.up_cap));
-            s_mid32[2 * t0][loc_c1] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[2]), lf_rbf(partner2), gamma0, a.gate_cap, a.up_cap));
+            s_mid32[2 * t0][loc_c0] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid0, lf_rbf(d[0]), lf_rbf(partner0)));
+            s_mid32[2 * t0][loc_c1] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid0, lf_rbf(d[2]), lf_rbf(partner2)));
         }
         if (2 * t0 + 1 < cnt) {
-            s_mid32[2 * t0 + 1][loc_c0] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[1]), lf_rbf(partner1), gamma1, a.gate_cap, a.up_cap));
-            s_mid32[2 * t0 + 1][loc_c1] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[3]), lf_rbf(partner3), gamma1, a.gate_cap, a.up_cap));
+            s_mid32[2 * t0 + 1][loc_c0] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid1, lf_rbf(d[1]), lf_rbf(partner1)));
+            s_mid32[2 * t0 + 1][loc_c1] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid1, lf_rbf(d[3]), lf_rbf(partner3)));
         }
     }
     __syncthreads();
@@ -5218,12 +5206,10 @@ LF_KERNEL(ink2_mxfp8_w2_m8, Ink2MoeMxfp8Args) {
 
     lf_pdl_launch();
     if (2 * t0 < cnt) {
-        a.partials[(int64_t)ep_pid0 * M_total + m_tile + g] = lf_rbf(d[0]);
-        a.partials[(int64_t)ep_pid0 * M_total + m_tile + g + 8] = lf_rbf(d[2]);
+        ink2_mxfp8_store_w2(a, ep_pid0, m_tile + g, d[0], d[2]);
     }
     if (2 * t0 + 1 < cnt) {
-        a.partials[(int64_t)ep_pid1 * M_total + m_tile + g] = lf_rbf(d[1]);
-        a.partials[(int64_t)ep_pid1 * M_total + m_tile + g + 8] = lf_rbf(d[3]);
+        ink2_mxfp8_store_w2(a, ep_pid1, m_tile + g, d[1], d[3]);
     }
 }
 
@@ -5663,8 +5649,6 @@ ink2_mxfp8_mlp_fused_m8(const __grid_constant__ Ink2MoeMxfp8Args a) {
                 const int my_tok = my_pid / a.top_k;
                 const int ep_pid0 = (2 * t0 < cnt) ? __ldg(a.dst2src + base_pos + 2 * t0) : 0;
                 const int ep_pid1 = (2 * t0 + 1 < cnt) ? __ldg(a.dst2src + base_pos + 2 * t0 + 1) : 0;
-                const float gamma0 = (2 * t0 < cnt) ? __ldg(a.weights + ep_pid0) : 0.f;
-                const float gamma1 = (2 * t0 + 1 < cnt) ? __ldg(a.weights + ep_pid1) : 0.f;
                 const uint8_t* my_xr = a.x_q + (int64_t)my_tok * K1;
                 const uint8_t* my_xs = a.x_scale + (int64_t)my_tok * k32_1;
 
@@ -5733,12 +5717,12 @@ ink2_mxfp8_mlp_fused_m8(const __grid_constant__ Ink2MoeMxfp8Args a) {
                     int loc_c0 = wid * 8 + (g >> 1);
                     int loc_c1 = wid * 8 + 4 + (g >> 1);
                     if (2 * t0 < cnt) {
-                        s_mid32[2 * t0][loc_c0] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[0]), lf_rbf(partner0), gamma0, a.gate_cap, a.up_cap));
-                        s_mid32[2 * t0][loc_c1] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[2]), lf_rbf(partner2), gamma0, a.gate_cap, a.up_cap));
+                        s_mid32[2 * t0][loc_c0] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid0, lf_rbf(d[0]), lf_rbf(partner0)));
+                        s_mid32[2 * t0][loc_c1] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid0, lf_rbf(d[2]), lf_rbf(partner2)));
                     }
                     if (2 * t0 + 1 < cnt) {
-                        s_mid32[2 * t0 + 1][loc_c0] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[1]), lf_rbf(partner1), gamma1, a.gate_cap, a.up_cap));
-                        s_mid32[2 * t0 + 1][loc_c1] = lf_rbf(ink2_capped_swiglu(lf_rbf(d[3]), lf_rbf(partner3), gamma1, a.gate_cap, a.up_cap));
+                        s_mid32[2 * t0 + 1][loc_c0] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid1, lf_rbf(d[1]), lf_rbf(partner1)));
+                        s_mid32[2 * t0 + 1][loc_c1] = lf_rbf(ink2_mxfp8_swiglu(a, ep_pid1, lf_rbf(d[3]), lf_rbf(partner3)));
                     }
                 }
             }
@@ -5844,12 +5828,10 @@ ink2_mxfp8_mlp_fused_m8(const __grid_constant__ Ink2MoeMxfp8Args a) {
 
             if (m_tile < M2) {
                 if (2 * t0 < cnt) {
-                    a.partials[(int64_t)ep_pid0 * M2 + m_tile + g] = lf_rbf(d[0]);
-                    a.partials[(int64_t)ep_pid0 * M2 + m_tile + g + 8] = lf_rbf(d[2]);
+                    ink2_mxfp8_store_w2(a, ep_pid0, m_tile + g, d[0], d[2]);
                 }
                 if (2 * t0 + 1 < cnt) {
-                    a.partials[(int64_t)ep_pid1 * M2 + m_tile + g] = lf_rbf(d[1]);
-                    a.partials[(int64_t)ep_pid1 * M2 + m_tile + g + 8] = lf_rbf(d[3]);
+                    ink2_mxfp8_store_w2(a, ep_pid1, m_tile + g, d[1], d[3]);
                 }
             }
         }

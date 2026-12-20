@@ -275,7 +275,7 @@ pub struct Ink2MoeMxfp8Args {
     pub n_experts: i32,
     pub gate_cap: f32,
     pub up_cap: f32,
-    pub _pad: i32,
+    pub _pad: i32, // bit 0: MMA repack; bit 2: Qwen4 (uncapped SwiGLU, route after W2)
 }
 
 #[repr(C)]
@@ -870,6 +870,7 @@ impl_kargs!(
     Q4Df2AttnArgs,
     Q4Df2SelectArgs,
     Q4QuantNvfp4Args,
+    Q4PackMxfp8Args,
     Q4MtpPrepArgs,
     Q4MslotBindArgs,
 );
@@ -1946,6 +1947,24 @@ pub struct Q4QuantNvfp4Args {
     pub blk_size: i32,      // 128 for 128x128 FP8 block scale, 0 for scalar scale / BF16
 }
 const _: () = assert!(std::mem::size_of::<Q4QuantNvfp4Args>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q4PackMxfp8Args {
+    pub src: DPtr,
+    pub scales: DPtr,
+    pub codes: DPtr,
+    pub dst_scales: DPtr,
+    pub rows: i32,
+    pub cols: i32,
+    pub scale_rows: i32,
+    pub scale_cols: i32,
+    pub row_offset: i32,
+    pub col_offset: i32,
+    pub projection: i32,
+    pub repack: i32,
+}
+const _: () = assert!(std::mem::size_of::<Q4PackMxfp8Args>() == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

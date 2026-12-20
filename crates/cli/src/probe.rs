@@ -219,7 +219,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
             for &tp in &tp_degrees {
                 // Add TP=4 only for Glimmer Q4_K; preserve the existing
                 // TP choices (including eight-card runs) for other models.
-                let supported = if model.arch == "muse-glimmer" {
+                let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
+                    matches!(tp, 1 | 2)
+                } else if model.arch == "muse-glimmer" {
                     tp == 1 || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
                 } else {
                     tp == 1 || (model.supports_tp && tp != 4)
@@ -278,6 +280,9 @@ fn build_hint(
     status: FitStatus,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if model.arch == "qwen4exp" && quant.name == "MXFP8" {
+        parts.push("HF FP8; host PLE, excludes draft; --nvfp4-moe trades precision for memory".into());
+    }
     if model.arch == "muse-glimmer" {
         parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
         if (target_id == "nvidia-ampere" && quant.name == "Q4_K") || tp > 1 {
@@ -1203,6 +1208,16 @@ mod tests {
         assert!(entries.iter().any(|e| e.model.id == "flint-v1.1" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Asr && e.status.runnable()));
         assert!(!entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0"));
+    }
+
+    #[test]
+    fn hf_mxfp8_only_uses_supported_cuda_tp_degrees() {
+        for (vram, count, want_tp) in [(48.0, 1, Some(1)), (24.0, 2, Some(2)), (16.0, 8, None)] {
+            let host = mock_cuda_pair("Ampere", vram, (8, 6), "nvidia-ampere", count);
+            let entries = evaluate_fit(&host, &ProbeOptions::default());
+            let fit = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8");
+            assert_eq!(fit.map(|e| e.tp), want_tp);
+        }
     }
 
     #[test]

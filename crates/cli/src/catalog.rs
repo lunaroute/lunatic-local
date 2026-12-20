@@ -298,6 +298,15 @@ pub const MODELS: &[ModelSpec] = &[
                 notes: "native FP4 MMA on Blackwell; HMMA on Ampere",
             },
             QuantEntry {
+                name: "MXFP8",
+                // 40 × 256 × 3 × 2048 × 512 routed weights: +14.06 GiB vs NVFP4.
+                weights_gib: 33.3,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "HF FP8 experts rescaled to MXFP8; TP=1/2, host PLE, excludes optional draft",
+            },
+            QuantEntry {
                 name: "IQ4_XS",
                 weights_gib: 18.8,
                 recommended: true,

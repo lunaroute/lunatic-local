@@ -23,6 +23,7 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--stdin-jsonl",
     "--no-mmproj",
     "--bf16",
+    "--nvfp4-moe",
     "--kv-bf16",
     "--kv-fp8",
     "--kv-q8",
@@ -113,7 +114,8 @@ KEY `serve` OPTIONS:
   --no-mmproj                     Disable automatic sibling mmproj vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
   --kv-q8                         Use Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
-  --bf16                          Force BF16 compute path where supported
+  --bf16                          Prefer BF16 where supported (not Qwen4 HF routed experts)
+  --nvfp4-moe                     CUDA Qwen4 HF: down-quantize FP8 experts to NVFP4 instead of MXFP8
   --chunk <TOKENS>                Prefill chunk size override
   --tp <1|2|4>                    CUDA GPU count (model-dependent; Glimmer Q4_K supports TP=1|2|4) [default: 1]
   --pp <1..8>                     Pipeline-parallel stage count for Qwen4 / Qwen3.8-Flash-Next (e.g. --pp 4 --tp 2 on 8x GPU) [default: 1]
@@ -234,7 +236,9 @@ OPTIONS:
   --n-draft <N>                   Draft tokens proposed per verification step
   --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance
   --chunk <TOKENS>                Prefill chunk size override
-  --bf16                          Prefer BF16 execution path
+  --bf16                          Prefer BF16 (Qwen4 HF: dense, lm_head and MTP only)
+  --nvfp4-moe                     CUDA Qwen4 HF: opt into lossy 4-bit RTN for FP8 experts (default MXFP8).
+                                  BF16/F32 experts still use NVFP4 RTN with a warning.
   --kv-bf16 | --kv-fp8            KV cache precision override
   --kv-q8                         Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
   --tp <1|2|4>                    CUDA tensor parallelism degree (model-dependent) [default: 1]
@@ -362,6 +366,7 @@ mod tests {
             "serve",
             "--no-draft",
             "--bf16",
+            "--nvfp4-moe",
             "--kv-bf16",
             "--kv-fp8",
             "/models/Inkling-2-Mini",
