@@ -9,12 +9,15 @@ pub(crate) use kernels::{
 };
 
 use half::{bf16, f16};
+use std::path::Path;
+use std::time::Instant;
 
 use crate::asr_cache::Cache;
 use crate::cohere_asr::{
-    quantize_q4_0_rows, quantize_q4_1_rows, quantize_q5_0_rows, quantize_q8_0_rows, CohereAsrConfig,
-    WeightFmt,
+    align_word_timestamps_dtw, quantize_q4_0_rows, quantize_q4_1_rows, quantize_q5_0_rows,
+    quantize_q8_0_rows, CohereAsrConfig, CohereAsrTokenizer, CohereQuant, CohereTiming, WeightFmt,
 };
+use crate::cohere_audio::{split_audio_chunks, MelFrontend, SAMPLE_RATE};
 use crate::safetensors::Safetensors;
 use pool::Pool;
 
@@ -48,6 +51,14 @@ pub(crate) fn validate_config(cfg: &CohereAsrConfig) -> anyhow::Result<()> {
     anyhow::ensure!(cfg.enc_sub_channels == 256, "unsupported subsampling_conv_channels {}", cfg.enc_sub_channels);
     anyhow::ensure!(cfg.dec_inter > 0, "decoder intermediate size must be > 0");
     anyhow::ensure!(cfg.vocab_size > 0, "vocab_size must be > 0");
+    anyhow::ensure!(cfg.enc_dim % 32 == 0, "enc_dim must be a multiple of 32, got {}", cfg.enc_dim);
+    anyhow::ensure!(cfg.enc_inter % 32 == 0, "enc_inter must be a multiple of 32, got {}", cfg.enc_inter);
+    anyhow::ensure!(cfg.dec_dim % 32 == 0, "dec_dim must be a multiple of 32, got {}", cfg.dec_dim);
+    anyhow::ensure!(cfg.dec_inter % 32 == 0, "dec_inter must be a multiple of 32, got {}", cfg.dec_inter);
+    anyhow::ensure!(
+        (cfg.dec_heads * cfg.dec_head_dim) % 32 == 0,
+        "dec_heads * dec_head_dim must be a multiple of 32"
+    );
     Ok(())
 }
 
@@ -808,6 +819,806 @@ fn encoder_attention(qkv: &[f32], l: &EncLayer, cfg: &CohereAsrConfig, t: usize)
     out
 }
 
+pub(crate) struct DecLayer {
+    self_norm: Vec<f32>,
+    self_qkv: PackedMat,
+    self_q_norm: Vec<f32>,
+    self_k_norm: Vec<f32>,
+    self_o: PackedMat,
+    cross_norm: Vec<f32>,
+    cross_q: PackedMat,
+    cross_q_norm: Vec<f32>,
+    cross_kv: PackedMat,
+    cross_k_norm: Vec<f32>,
+    cross_o: PackedMat,
+    ffn_norm: Vec<f32>,
+    ffn_gu: PackedMat,
+    ffn_dn: PackedMat,
+}
+
+struct CrossCache {
+    k: Vec<f32>,
+    v: Vec<f32>,
+}
+
+const MAX_MEL_FRAMES: usize = 3600;
+const MAX_ENC_FRAMES: usize = 512;
+const MAX_DEC_TOKENS: usize = 512;
+const PROMPT_LEN_FIXED: usize = 6;
+
+fn max_gen_tokens(prompt_len: usize, max_tokens: usize) -> usize {
+    max_tokens.min(MAX_DEC_TOKENS.saturating_sub(prompt_len))
+}
+
+fn should_record_cross_row(pos: usize) -> bool {
+    pos >= PROMPT_LEN_FIXED - 1
+}
+
+fn accumulate_cross_row(row: &mut [f32], weights: &[f32]) {
+    for (r, w) in row.iter_mut().zip(weights.iter()) {
+        *r += *w;
+    }
+}
+
+fn run_gemv(mat: &PackedMat, x: &[f32], y: &mut [f32], _simd: SimdPath, _pool: &Pool) {
+    gemv_scalar(mat, x, y);
+}
+
+fn packed_bytes(mat: &PackedMat) -> usize {
+    mat.codes.len() + mat.params.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gqa_self_attention(
+    qkv: &[f32],
+    q_norm: &[f32],
+    k_norm: &[f32],
+    rope_row: &[f32],
+    dec_heads: usize,
+    dec_kv_heads: usize,
+    dh: usize,
+    pos: usize,
+    max_pos: usize,
+    eps: f32,
+    cache_k: &mut [f32],
+    cache_v: &mut [f32],
+) -> Vec<f32> {
+    let q_dim = dec_heads * dh;
+    let kv_dim = dec_kv_heads * dh;
+    assert_eq!(cache_k.len(), dec_kv_heads * max_pos * dh);
+    assert_eq!(cache_v.len(), cache_k.len());
+    let half = dh / 2;
+    let group = dec_heads / dec_kv_heads;
+    for kvh in 0..dec_kv_heads {
+        let ksrc = &qkv[q_dim + kvh * dh..q_dim + (kvh + 1) * dh];
+        let vsrc = &qkv[q_dim + kv_dim + kvh * dh..q_dim + kv_dim + (kvh + 1) * dh];
+        let mut kn = ksrc.to_vec();
+        let ss: f32 = kn.iter().map(|v| v * v).sum();
+        let sc = (ss / dh as f32 + eps).sqrt().recip();
+        for j in 0..dh {
+            kn[j] *= sc * k_norm[j];
+        }
+        for i in 0..half {
+            let (a, b) = rope_pair(kn[i], kn[i + half], rope_row[2 * i], rope_row[2 * i + 1]);
+            kn[i] = a;
+            kn[i + half] = b;
+        }
+        let co = (kvh * max_pos + pos) * dh;
+        cache_k[co..co + dh].copy_from_slice(&kn);
+        cache_v[co..co + dh].copy_from_slice(vsrc);
+    }
+    let mut out = vec![0.0f32; q_dim];
+    let qscale = (dh as f32).sqrt().recip();
+    let mut scores = vec![0.0f32; pos + 1];
+    for hq in 0..dec_heads {
+        let kvh = hq / group;
+        let mut q = qkv[hq * dh..(hq + 1) * dh].to_vec();
+        let ss: f32 = q.iter().map(|v| v * v).sum();
+        let sc = (ss / dh as f32 + eps).sqrt().recip();
+        for j in 0..dh {
+            q[j] *= sc * q_norm[j];
+        }
+        for i in 0..half {
+            let (a, b) = rope_pair(q[i], q[i + half], rope_row[2 * i], rope_row[2 * i + 1]);
+            q[i] = a;
+            q[i + half] = b;
+        }
+        for v in q.iter_mut() {
+            *v *= qscale;
+        }
+        let mut max_s = f32::NEG_INFINITY;
+        for p in 0..=pos {
+            let kb = (kvh * max_pos + p) * dh;
+            let mut dot = 0.0f32;
+            for j in 0..dh {
+                dot += q[j] * cache_k[kb + j];
+            }
+            scores[p] = dot;
+            if dot > max_s {
+                max_s = dot;
+            }
+        }
+        let mut sum = 0.0f32;
+        for s in scores.iter_mut() {
+            *s = (*s - max_s).exp();
+            sum += *s;
+        }
+        let inv = 1.0 / sum;
+        for p in 0..=pos {
+            let w = scores[p] * inv;
+            let vb = (kvh * max_pos + p) * dh;
+            for j in 0..dh {
+                out[hq * dh + j] += w * cache_v[vb + j];
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cross_attention(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    q_norm: &[f32],
+    dec_heads: usize,
+    dh: usize,
+    t_enc: usize,
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let q_dim = dec_heads * dh;
+    assert_eq!(q.len(), q_dim);
+    let mut out = vec![0.0f32; q_dim];
+    let mut weights = vec![0.0f32; dec_heads * t_enc];
+    let qscale = (dh as f32).sqrt().recip();
+    let mut scores = vec![0.0f32; t_enc];
+    for h in 0..dec_heads {
+        let mut qn = q[h * dh..(h + 1) * dh].to_vec();
+        let ss: f32 = qn.iter().map(|v| v * v).sum();
+        let sc = (ss / dh as f32 + eps).sqrt().recip() * qscale;
+        for j in 0..dh {
+            qn[j] *= sc * q_norm[j];
+        }
+        let mut max_s = f32::NEG_INFINITY;
+        for p in 0..t_enc {
+            let kb = (h * t_enc + p) * dh;
+            let mut dot = 0.0f32;
+            for j in 0..dh {
+                dot += qn[j] * k_cache[kb + j];
+            }
+            scores[p] = dot;
+            if dot > max_s {
+                max_s = dot;
+            }
+        }
+        let mut sum = 0.0f32;
+        for s in scores.iter_mut() {
+            *s = (*s - max_s).exp();
+            sum += *s;
+        }
+        let inv = 1.0 / sum;
+        for p in 0..t_enc {
+            let w = scores[p] * inv;
+            weights[h * t_enc + p] = w;
+            let vb = (h * t_enc + p) * dh;
+            for j in 0..dh {
+                out[h * dh + j] += w * v_cache[vb + j];
+            }
+        }
+    }
+    (out, weights)
+}
+
+fn embed_row(embed: &PackedMat, tok: usize, dec_dim: usize) -> anyhow::Result<Vec<f32>> {
+    anyhow::ensure!(tok < embed.rows, "token id {tok} out of range {}", embed.rows);
+    let nb = dec_dim / 32;
+    let mut out = vec![0.0f32; dec_dim];
+    let mut block = [0.0f32; 32];
+    for b in 0..nb {
+        dequant_block_scalar(embed.fmt, &embed.codes, &embed.params, tok * nb + b, &mut block);
+        out[b * 32..(b + 1) * 32].copy_from_slice(&block);
+    }
+    Ok(out)
+}
+
+fn build_cross_caches(
+    layers: &[DecLayer],
+    enc: &[f32],
+    cfg: &CohereAsrConfig,
+    t_enc: usize,
+    simd: SimdPath,
+    pool: &Pool,
+) -> anyhow::Result<Vec<CrossCache>> {
+    let heads = cfg.dec_heads;
+    let dh = cfg.dec_head_dim;
+    let q_dim = heads * dh;
+    let eps = cfg.dec_rms_eps;
+    let mut out = Vec::with_capacity(layers.len());
+    for dl in layers {
+        let mut kv = vec![0.0f32; t_enc * 2 * q_dim];
+        run_gemm(&dl.cross_kv, enc, t_enc, &mut kv, simd, pool);
+        let mut k = vec![0.0f32; heads * t_enc * dh];
+        let mut v = vec![0.0f32; heads * t_enc * dh];
+        for t in 0..t_enc {
+            for h in 0..heads {
+                let kraw = &kv[t * 2 * q_dim + h * dh..t * 2 * q_dim + (h + 1) * dh];
+                let mut ss = 0.0f32;
+                for &x in kraw {
+                    ss += x * x;
+                }
+                let sc = (ss / dh as f32 + eps).sqrt().recip();
+                let kbase = (h * t_enc + t) * dh;
+                let vbase = (h * t_enc + t) * dh;
+                for j in 0..dh {
+                    k[kbase + j] = kraw[j] * sc * dl.cross_k_norm[j];
+                    v[vbase + j] = kv[t * 2 * q_dim + q_dim + h * dh + j];
+                }
+            }
+        }
+        out.push(CrossCache { k, v });
+    }
+    Ok(out)
+}
+
+struct DecodeCtx<'a> {
+    cfg: &'a CohereAsrConfig,
+    layers: &'a [DecLayer],
+    final_norm: &'a [f32],
+    embed: &'a PackedMat,
+    lm_head: Option<&'a PackedMat>,
+    rope: &'a [f32],
+    cross: &'a [CrossCache],
+    t_enc: usize,
+    simd: SimdPath,
+    pool: &'a Pool,
+}
+
+impl<'a> DecodeCtx<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &self,
+        tok: u32,
+        pos: usize,
+        self_k: &mut [Vec<f32>],
+        self_v: &mut [Vec<f32>],
+        record_weights: bool,
+        mut cross_row: Option<&mut [f32]>,
+    ) -> anyhow::Result<u32> {
+        let cfg = self.cfg;
+        let dec_dim = cfg.dec_dim;
+        let heads = cfg.dec_heads;
+        let kv_heads = cfg.dec_kv_heads;
+        let dh = cfg.dec_head_dim;
+        let q_dim = heads * dh;
+        let kv_dim = kv_heads * dh;
+        let eps = cfg.dec_rms_eps;
+        let mut h = embed_row(self.embed, tok as usize, dec_dim)?;
+        let half = dh / 2;
+        let rope_row = &self.rope[pos * half * 2..(pos + 1) * half * 2];
+        for (li, dl) in self.layers.iter().enumerate() {
+            let mut n = h.clone();
+            rms_norm_rows(&mut n, 1, dec_dim, &dl.self_norm, eps);
+            let mut qkv = vec![0.0f32; q_dim + 2 * kv_dim];
+            run_gemv(&dl.self_qkv, &n, &mut qkv, self.simd, self.pool);
+            let attn_out = gqa_self_attention(
+                &qkv,
+                &dl.self_q_norm,
+                &dl.self_k_norm,
+                rope_row,
+                heads,
+                kv_heads,
+                dh,
+                pos,
+                MAX_DEC_TOKENS,
+                eps,
+                &mut self_k[li],
+                &mut self_v[li],
+            );
+            let mut sub = vec![0.0f32; dec_dim];
+            run_gemv(&dl.self_o, &attn_out, &mut sub, self.simd, self.pool);
+            for i in 0..dec_dim {
+                h[i] += sub[i];
+            }
+
+            let mut n = h.clone();
+            rms_norm_rows(&mut n, 1, dec_dim, &dl.cross_norm, eps);
+            let mut q = vec![0.0f32; q_dim];
+            run_gemv(&dl.cross_q, &n, &mut q, self.simd, self.pool);
+            let (cout, weights) = cross_attention(
+                &q,
+                &self.cross[li].k,
+                &self.cross[li].v,
+                &dl.cross_q_norm,
+                heads,
+                dh,
+                self.t_enc,
+                eps,
+            );
+            if record_weights {
+                if let Some(row) = cross_row.as_deref_mut() {
+                    accumulate_cross_row(row, &weights);
+                }
+            }
+            let mut sub = vec![0.0f32; dec_dim];
+            run_gemv(&dl.cross_o, &cout, &mut sub, self.simd, self.pool);
+            for i in 0..dec_dim {
+                h[i] += sub[i];
+            }
+
+            let mut n = h.clone();
+            rms_norm_rows(&mut n, 1, dec_dim, &dl.ffn_norm, eps);
+            let mut gu = vec![0.0f32; 2 * cfg.dec_inter];
+            run_gemv(&dl.ffn_gu, &n, &mut gu, self.simd, self.pool);
+            let mut act = vec![0.0f32; cfg.dec_inter];
+            for i in 0..cfg.dec_inter {
+                act[i] = silu_f(gu[i]) * gu[cfg.dec_inter + i];
+            }
+            let mut sub = vec![0.0f32; dec_dim];
+            run_gemv(&dl.ffn_dn, &act, &mut sub, self.simd, self.pool);
+            for i in 0..dec_dim {
+                h[i] += sub[i];
+            }
+        }
+        rms_norm_rows(&mut h, 1, dec_dim, self.final_norm, eps);
+        let lm = self.lm_head.unwrap_or(self.embed);
+        let mut logits = vec![0.0f32; cfg.vocab_size];
+        run_gemv(lm, &h, &mut logits, self.simd, self.pool);
+        let mut best = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best = i;
+            }
+        }
+        Ok(best as u32)
+    }
+}
+
+impl Encoder {
+    fn packed_bytes(&self) -> usize {
+        let mut total = packed_bytes(&self.sub.c3_w)
+            + packed_bytes(&self.sub.c6_w)
+            + packed_bytes(&self.sub.out_w)
+            + packed_bytes(&self.bridge);
+        for l in &self.layers {
+            total += packed_bytes(&l.ff1_gu)
+                + packed_bytes(&l.ff1_dn)
+                + packed_bytes(&l.qkv)
+                + packed_bytes(&l.o_proj)
+                + packed_bytes(&l.pw1)
+                + packed_bytes(&l.pw2)
+                + packed_bytes(&l.ff2_gu)
+                + packed_bytes(&l.ff2_dn);
+        }
+        total
+    }
+}
+
+fn accumulate_chunk_timing(
+    total: &mut CohereTiming,
+    tm: CohereTiming,
+    offset_s: f64,
+    has_text: bool,
+) {
+    for mut w in tm.words {
+        w.start = ((w.start + offset_s) * 100.0).round() / 100.0;
+        w.end = ((w.end + offset_s) * 100.0).round() / 100.0;
+        total.words.push(w);
+    }
+    if !tm.timestamps_exact && has_text {
+        total.timestamps_exact = false;
+    }
+    total.mel_ms += tm.mel_ms;
+    total.enc_ms += tm.enc_ms;
+    total.dec_ms += tm.dec_ms;
+    total.total_ms += tm.total_ms;
+    total.enc_frames += tm.enc_frames;
+    total.n_tokens += tm.n_tokens;
+}
+
+pub struct CohereAsrCpu {
+    cfg: CohereAsrConfig,
+    simd: SimdPath,
+    threads: usize,
+    tok: CohereAsrTokenizer,
+    mel: MelFrontend,
+    encoder: Encoder,
+    dec_layers: Vec<DecLayer>,
+    dec_final_norm: Vec<f32>,
+    embed: PackedMat,
+    lm_head: Option<PackedMat>,
+    dec_rope: Vec<f32>,
+}
+
+impl CohereAsrCpu {
+    pub fn load(dir: &Path, quant: CohereQuant) -> anyhow::Result<Self> {
+        let t0 = Instant::now();
+        let cfg = CohereAsrConfig::from_dir(dir)?;
+        validate_config(&cfg)?;
+        let simd = SimdPath::resolve(std::env::var("LUNATIC_ASR_SIMD").ok().as_deref())?;
+        let threads = resolve_threads(std::env::var("LUNATIC_ASR_THREADS").ok().as_deref())?;
+        let tok = CohereAsrTokenizer::from_dir(dir)?;
+        let st = Safetensors::open_dir(dir)?;
+        let fb_opt = if st.contains("preprocessor.featurizer.fb") {
+            Some(st.read_f32("preprocessor.featurizer.fb")?)
+        } else {
+            None
+        };
+        let win_opt = if st.contains("preprocessor.featurizer.window") {
+            Some(st.read_f32("preprocessor.featurizer.window")?)
+        } else {
+            None
+        };
+        let mel = MelFrontend::new(fb_opt, win_opt);
+        let enc_mode = quant.enc;
+        let dec_mode = quant.dec;
+        let mut cache = Cache::open(dir, &st, &format!("cohere-cpu-{enc_mode:?}-{dec_mode:?}"));
+        let mut scratch = Vec::new();
+        let encoder = Encoder::load(&mut cache, &st, &cfg, enc_mode, &mut scratch)?;
+        let dec_dim = cfg.dec_dim;
+        let dec_heads = cfg.dec_heads;
+        let dec_kv_heads = cfg.dec_kv_heads;
+        let dec_dh = cfg.dec_head_dim;
+        let q_dim = dec_heads * dec_dh;
+        let kv_dim = dec_kv_heads * dec_dh;
+        let mut dec_layers = Vec::with_capacity(cfg.dec_layers);
+        for l in 0..cfg.dec_layers {
+            let p = format!("transf_decoder._decoder.layers.{l}");
+            let names = |suffixes: &[&str]| -> Vec<String> {
+                suffixes.iter().map(|s| format!("{p}.{s}")).collect()
+            };
+            let self_qkv = load_packed_mat(
+                &mut cache,
+                &st,
+                &names(&[
+                    "self_attention.q_proj.weight",
+                    "self_attention.k_proj.weight",
+                    "self_attention.v_proj.weight",
+                ]),
+                q_dim + 2 * kv_dim,
+                dec_dim,
+                dec_mode,
+                &mut scratch,
+            )?;
+            let self_o = load_packed_mat(
+                &mut cache,
+                &st,
+                &names(&["self_attention.o_proj.weight"]),
+                dec_dim,
+                q_dim,
+                dec_mode,
+                &mut scratch,
+            )?;
+            let cross_q = load_packed_mat(
+                &mut cache,
+                &st,
+                &names(&["cross_attention.q_proj.weight"]),
+                q_dim,
+                dec_dim,
+                dec_mode,
+                &mut scratch,
+            )?;
+            let cross_kv = load_packed_mat(
+                &mut cache,
+                &st,
+                &names(&[
+                    "cross_attention.k_proj.weight",
+                    "cross_attention.v_proj.weight",
+                ]),
+                2 * q_dim,
+                dec_dim,
+                WeightFmt::F16,
+                &mut scratch,
+            )?;
+            let cross_o = load_packed_mat(
+                &mut cache,
+                &st,
+                &names(&["cross_attention.o_proj.weight"]),
+                dec_dim,
+                q_dim,
+                dec_mode,
+                &mut scratch,
+            )?;
+            let ffn_gu = load_packed_mat(
+                &mut cache,
+                &st,
+                &names(&["ffn.gate_proj.weight", "ffn.up_proj.weight"]),
+                2 * cfg.dec_inter,
+                dec_dim,
+                dec_mode,
+                &mut scratch,
+            )?;
+            let ffn_dn = load_packed_mat(
+                &mut cache,
+                &st,
+                &names(&["ffn.down_proj.weight"]),
+                dec_dim,
+                cfg.dec_inter,
+                dec_mode,
+                &mut scratch,
+            )?;
+            dec_layers.push(DecLayer {
+                self_norm: read_tensor(&st, &format!("{p}.self_norm.weight"))?,
+                self_qkv,
+                self_q_norm: read_tensor(&st, &format!("{p}.self_attention.q_norm.weight"))?,
+                self_k_norm: read_tensor(&st, &format!("{p}.self_attention.k_norm.weight"))?,
+                self_o,
+                cross_norm: read_tensor(&st, &format!("{p}.cross_norm.weight"))?,
+                cross_q,
+                cross_q_norm: read_tensor(&st, &format!("{p}.cross_attention.q_norm.weight"))?,
+                cross_kv,
+                cross_k_norm: read_tensor(&st, &format!("{p}.cross_attention.k_norm.weight"))?,
+                cross_o,
+                ffn_norm: read_tensor(&st, &format!("{p}.ffn_norm.weight"))?,
+                ffn_gu,
+                ffn_dn,
+            });
+        }
+        let dec_final_norm = read_tensor(&st, "transf_decoder._decoder.final_norm.weight")?;
+        let embed = load_packed_mat(
+            &mut cache,
+            &st,
+            &["transf_decoder._decoder.embedding.token_embedding.weight".into()],
+            cfg.vocab_size,
+            dec_dim,
+            WeightFmt::F16,
+            &mut scratch,
+        )?;
+        let lm_head = if dec_mode == WeightFmt::F16 {
+            None
+        } else {
+            Some(load_packed_mat(
+                &mut cache,
+                &st,
+                &["transf_decoder._decoder.embedding.token_embedding.weight".into()],
+                cfg.vocab_size,
+                dec_dim,
+                dec_mode,
+                &mut scratch,
+            )?)
+        };
+        let half = dec_dh / 2;
+        let mut dec_rope = Vec::with_capacity(MAX_DEC_TOKENS * half * 2);
+        for pos in 0..MAX_DEC_TOKENS {
+            for i in 0..half {
+                let inv_freq = (cfg.dec_rope_theta as f64).powf(-(2.0 * i as f64) / dec_dh as f64);
+                let ang = pos as f64 * inv_freq;
+                dec_rope.push(ang.cos() as f32);
+                dec_rope.push(ang.sin() as f32);
+            }
+        }
+        cache.finish();
+        let mut weight_bytes = encoder.packed_bytes() + packed_bytes(&embed);
+        if let Some(lm) = &lm_head {
+            weight_bytes += packed_bytes(lm);
+        }
+        for dl in &dec_layers {
+            weight_bytes += packed_bytes(&dl.self_qkv)
+                + packed_bytes(&dl.self_o)
+                + packed_bytes(&dl.cross_q)
+                + packed_bytes(&dl.cross_kv)
+                + packed_bytes(&dl.cross_o)
+                + packed_bytes(&dl.ffn_gu)
+                + packed_bytes(&dl.ffn_dn);
+        }
+        eprintln!(
+            "CohereAsrCpu loaded: {}L enc (d={}) + {}L dec (d={}) [{:?}] {:.1} MiB CPU [{} , {} threads] in {:.0} ms",
+            cfg.enc_layers,
+            cfg.enc_dim,
+            cfg.dec_layers,
+            cfg.dec_dim,
+            quant,
+            weight_bytes as f64 / (1024.0 * 1024.0),
+            simd.as_str(),
+            threads,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(Self {
+            cfg,
+            simd,
+            threads,
+            tok,
+            mel,
+            encoder,
+            dec_layers,
+            dec_final_norm,
+            embed,
+            lm_head,
+            dec_rope,
+        })
+    }
+
+    pub fn supports_auto_fallback(cfg: &CohereAsrConfig) -> bool {
+        is_nano_config(cfg)
+    }
+
+    pub fn simd_path(&self) -> SimdPath {
+        self.simd
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    pub fn transcribe(
+        &mut self,
+        pcm: &[f32],
+        lang: Option<&str>,
+        mode: &str,
+        pnc: bool,
+        max_tokens: usize,
+    ) -> anyhow::Result<(String, CohereTiming)> {
+        let chunks = split_audio_chunks(pcm);
+        if chunks.len() == 1 {
+            let (txt, _, tm) = self.transcribe_chunk(chunks[0], lang, mode, pnc, max_tokens)?;
+            return Ok((txt, tm));
+        }
+        let mut texts = Vec::with_capacity(chunks.len());
+        let mut total = CohereTiming {
+            audio_s: pcm.len() as f64 / SAMPLE_RATE as f64,
+            timestamps_exact: true,
+            ..Default::default()
+        };
+        let mut offset_samples = 0usize;
+        for ch in chunks {
+            let offset_s = offset_samples as f64 / SAMPLE_RATE as f64;
+            let (txt, _, tm) = self.transcribe_chunk(ch, lang, mode, pnc, max_tokens)?;
+            let has_text = !txt.is_empty();
+            if has_text {
+                texts.push(txt);
+            }
+            accumulate_chunk_timing(&mut total, tm, offset_s, has_text);
+            offset_samples += ch.len();
+        }
+        Ok((texts.join(" "), total))
+    }
+
+    fn transcribe_chunk(
+        &self,
+        pcm: &[f32],
+        lang: Option<&str>,
+        mode: &str,
+        pnc: bool,
+        max_tokens: usize,
+    ) -> anyhow::Result<(String, Vec<u32>, CohereTiming)> {
+        let t_all = Instant::now();
+        let audio_s = pcm.len() as f64 / SAMPLE_RATE as f64;
+        let t_mel = Instant::now();
+        let (mel_data, mel_frames) = self.mel.extract(pcm);
+        let mel_ms = t_mel.elapsed().as_secs_f64() * 1e3;
+        if mel_frames == 0 {
+            return Ok((
+                String::new(),
+                Vec::new(),
+                CohereTiming { audio_s, mel_ms, ..Default::default() },
+            ));
+        }
+        anyhow::ensure!(mel_frames <= MAX_MEL_FRAMES, "mel_frames {mel_frames} exceeds {MAX_MEL_FRAMES}");
+        let t_enc = self.cfg.subsampled_len(mel_frames);
+        anyhow::ensure!(t_enc <= MAX_ENC_FRAMES, "t_enc {t_enc} exceeds {MAX_ENC_FRAMES}");
+        let pool = Pool::new(self.threads)?;
+
+        let t_enc_start = Instant::now();
+        let enc_out = self.encoder.forward(
+            &self.cfg,
+            &mel_data,
+            mel_frames,
+            t_enc,
+            self.simd,
+            &pool,
+        )?;
+        let cross = build_cross_caches(
+            &self.dec_layers,
+            &enc_out,
+            &self.cfg,
+            t_enc,
+            self.simd,
+            &pool,
+        )?;
+        let enc_ms = t_enc_start.elapsed().as_secs_f64() * 1e3;
+
+        let t_dec_start = Instant::now();
+        let prompt = self.tok.build_prompt(lang, mode, pnc)?;
+        anyhow::ensure!(
+            prompt.len() == PROMPT_LEN_FIXED,
+            "expected {PROMPT_LEN_FIXED} prompt tokens, got {}",
+            prompt.len()
+        );
+        let max_gen = max_gen_tokens(prompt.len(), max_tokens);
+        let mut self_k = vec![
+            vec![0.0f32; self.cfg.dec_kv_heads * MAX_DEC_TOKENS * self.cfg.dec_head_dim];
+            self.cfg.dec_layers
+        ];
+        let mut self_v = self_k.clone();
+        let ctx = DecodeCtx {
+            cfg: &self.cfg,
+            layers: &self.dec_layers,
+            final_norm: &self.dec_final_norm,
+            embed: &self.embed,
+            lm_head: self.lm_head.as_ref(),
+            rope: &self.dec_rope,
+            cross: &cross,
+            t_enc,
+            simd: self.simd,
+            pool: &pool,
+        };
+        for pos in 0..(PROMPT_LEN_FIXED - 1) {
+            ctx.step(prompt[pos], pos, &mut self_k, &mut self_v, false, None)?;
+        }
+        let mut out_ids = Vec::new();
+        let mut attn_w = Vec::new();
+        if max_gen > 0 {
+            let mut pos = PROMPT_LEN_FIXED - 1;
+            let mut row = vec![0.0f32; self.cfg.dec_heads * t_enc];
+            let mut tok = ctx.step(
+                prompt[PROMPT_LEN_FIXED - 1],
+                pos,
+                &mut self_k,
+                &mut self_v,
+                should_record_cross_row(pos),
+                Some(&mut row),
+            )?;
+            loop {
+                if tok == self.cfg.eos_token_id || out_ids.len() >= max_gen {
+                    break;
+                }
+                out_ids.push(tok);
+                attn_w.extend_from_slice(&row);
+                if out_ids.len() >= max_gen {
+                    break;
+                }
+                pos += 1;
+                if pos >= MAX_DEC_TOKENS {
+                    break;
+                }
+                row.fill(0.0);
+                tok = ctx.step(
+                    tok,
+                    pos,
+                    &mut self_k,
+                    &mut self_v,
+                    should_record_cross_row(pos),
+                    Some(&mut row),
+                )?;
+            }
+        }
+        let dec_ms = t_dec_start.elapsed().as_secs_f64() * 1e3;
+        let text = self.tok.decode(&out_ids);
+        let words = if !out_ids.is_empty() && t_enc > 0 {
+            align_word_timestamps_dtw(
+                &self.tok,
+                &out_ids,
+                &attn_w,
+                self.cfg.dec_heads,
+                t_enc,
+                t_enc,
+                0.0,
+                audio_s,
+            )
+        } else {
+            Vec::new()
+        };
+        let timestamps_exact = !words.is_empty();
+        let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+        Ok((
+            text,
+            out_ids.clone(),
+            CohereTiming {
+                audio_s,
+                mel_ms,
+                enc_ms,
+                dec_ms,
+                total_ms,
+                enc_frames: t_enc,
+                n_tokens: out_ids.len(),
+                words,
+                timestamps_exact,
+            },
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,5 +1846,177 @@ mod tests {
         let mut cache4 = Cache::open(dir.path(), &st, "cohere-cpu-test");
         assert!(load_packed_mat(&mut cache4, &st, &names, 5, 64, WeightFmt::Q4_1, &mut scratch).is_err());
         assert!(load_packed_mat(&mut cache4, &st, &["missing".to_string()], 4, 64, WeightFmt::Q4_1, &mut scratch).is_err());
+    }
+
+    #[test]
+    fn decoder_gqa_attention_toy_values() {
+        let dec_heads = 2usize;
+        let dec_kv_heads = 1usize;
+        let dh = 4usize;
+        let max_pos = 8usize;
+        let mut cache_k = vec![0.0f32; dec_kv_heads * max_pos * dh];
+        let mut cache_v = vec![0.0f32; dec_kv_heads * max_pos * dh];
+        for j in 0..dh {
+            cache_v[7 * dh + j] = 9.0;
+        }
+        let q_norm = vec![1.0f32; dh];
+        let k_norm = vec![1.0f32; dh];
+        let rope = [1.0f32, 0.0, 1.0, 0.0];
+        let qkv0 = vec![
+            1.0, 0.0, 0.0, 0.0, // q head 0
+            0.0, 1.0, 0.0, 0.0, // q head 1
+            1.0, 0.0, 0.0, 0.0, // k kv head 0
+            2.0, 3.0, 4.0, 5.0, // v kv head 0
+        ];
+        let out0 = gqa_self_attention(
+            &qkv0, &q_norm, &k_norm, &rope, dec_heads, dec_kv_heads, dh, 0, max_pos, 1e-6,
+            &mut cache_k, &mut cache_v,
+        );
+        for h in 0..dec_heads {
+            for j in 0..dh {
+                assert!((out0[h * dh + j] - [2.0, 3.0, 4.0, 5.0][j]).abs() < 1e-5);
+            }
+        }
+        let qkv1 = vec![
+            0.0, 1.0, 0.0, 0.0, // q head 0
+            0.0, 0.0, 1.0, 0.0, // q head 1
+            0.0, 1.0, 0.0, 0.0, // k kv head 0
+            1.0, 0.0, 0.0, 0.0, // v kv head 0
+        ];
+        let out1 = gqa_self_attention(
+            &qkv1, &q_norm, &k_norm, &rope, dec_heads, dec_kv_heads, dh, 1, max_pos, 1e-6,
+            &mut cache_k, &mut cache_v,
+        );
+        for j in 0..dh {
+            assert!((cache_v[dh + j] - qkv1[12 + j]).abs() < 1e-5);
+        }
+        let e2 = (2.0f32).exp();
+        let w1 = e2 / (1.0 + e2);
+        let w0 = 1.0 - w1;
+        let v0 = [2.0f32, 3.0, 4.0, 5.0];
+        let v1 = [1.0f32, 0.0, 0.0, 0.0];
+        for j in 0..dh {
+            let expect0 = w0 * v0[j] + w1 * v1[j];
+            assert!((out1[j] - expect0).abs() < 1e-4, "head0 j={j}: {} vs {expect0}", out1[j]);
+            let expect1 = 0.5 * v0[j] + 0.5 * v1[j];
+            assert!((out1[4 + j] - expect1).abs() < 1e-4, "head1 j={j}: {} vs {expect1}", out1[4 + j]);
+        }
+    }
+
+    #[test]
+    fn cross_attention_records_row_per_generation_step() {
+        let dec_heads = 2usize;
+        let dh = 4usize;
+        let t_enc = 3usize;
+        let k: Vec<f32> = (0..dec_heads * t_enc * dh)
+            .map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.4)
+            .collect();
+        let v: Vec<f32> = (0..dec_heads * t_enc * dh)
+            .map(|i| ((i * 5) % 11) as f32 * 0.2 - 0.5)
+            .collect();
+        let q: Vec<f32> = (0..dec_heads * dh)
+            .map(|i| ((i * 3) % 7) as f32 * 0.3 - 0.6)
+            .collect();
+        let q_norm = vec![1.0f32; dh];
+        let (out, weights) = cross_attention(&q, &k, &v, &q_norm, dec_heads, dh, t_enc, 1e-6);
+        assert_eq!(out.len(), dec_heads * dh);
+        assert_eq!(weights.len(), dec_heads * t_enc);
+        for h in 0..dec_heads {
+            let s: f32 = weights[h * t_enc..(h + 1) * t_enc].iter().sum();
+            assert!((s - 1.0).abs() < 1e-5, "head {h} weights sum {s}");
+            assert!(weights[h * t_enc..(h + 1) * t_enc].iter().all(|&w| w >= 0.0));
+        }
+        let mut row = vec![0.0f32; dec_heads * t_enc];
+        for _ in 0..2 {
+            accumulate_cross_row(&mut row, &weights);
+        }
+        for h in 0..dec_heads {
+            let s: f32 = row[h * t_enc..(h + 1) * t_enc].iter().sum();
+            assert!((s - 2.0).abs() < 1e-4, "head {h} row sum {s}");
+        }
+        for pos in 0..5 {
+            assert!(!should_record_cross_row(pos));
+        }
+        assert!(should_record_cross_row(5));
+        assert!(should_record_cross_row(6));
+    }
+
+    #[test]
+    fn max_tokens_cap_math() {
+        assert_eq!(max_gen_tokens(6, 0), 0);
+        assert_eq!(max_gen_tokens(6, 448), 448);
+        assert_eq!(max_gen_tokens(6, 1000), 506);
+    }
+
+    #[test]
+    fn nano_fallback_only_for_nano() {
+        let nano = test_support::nano_config();
+        assert!(CohereAsrCpu::supports_auto_fallback(&nano));
+        let mut full = nano.clone();
+        full.enc_layers = 48;
+        full.enc_dim = 1280;
+        full.enc_head_dim = 160;
+        full.enc_inter = 3840;
+        full.dec_layers = 8;
+        full.dec_inter = 3840;
+        assert!(!CohereAsrCpu::supports_auto_fallback(&full));
+        assert!(!CohereAsrCpu::supports_auto_fallback(&test_support::tiny_config(1)));
+    }
+
+    #[test]
+    fn chunk_timing_offsets_words_and_accumulates() {
+        let mut total = CohereTiming { timestamps_exact: true, ..Default::default() };
+        let tm = CohereTiming {
+            mel_ms: 1.0,
+            enc_ms: 2.0,
+            dec_ms: 3.0,
+            total_ms: 6.0,
+            enc_frames: 5,
+            n_tokens: 7,
+            timestamps_exact: true,
+            words: vec![crate::cohere_asr::WordTimestamp {
+                word: "hi".into(),
+                start: 1.0,
+                end: 1.5,
+            }],
+            ..Default::default()
+        };
+        accumulate_chunk_timing(&mut total, tm, 10.0, true);
+        assert_eq!(total.words.len(), 1);
+        assert!((total.words[0].start - 11.0).abs() < 1e-6);
+        assert!((total.words[0].end - 11.5).abs() < 1e-6);
+        assert_eq!(total.enc_frames, 5);
+        assert_eq!(total.n_tokens, 7);
+        assert!((total.total_ms - 6.0).abs() < 1e-6);
+        assert!(total.timestamps_exact);
+        let tm2 = CohereTiming { timestamps_exact: false, ..Default::default() };
+        accumulate_chunk_timing(&mut total, tm2, 20.0, true);
+        assert!(!total.timestamps_exact);
+    }
+
+    #[test]
+    fn encoder_ff_scale_applied_in_full_model_math() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_support::tiny_config(1);
+        test_support::write_tiny_encoder(dir.path(), &cfg, false).unwrap();
+        let st = Safetensors::open_dir(dir.path()).unwrap();
+        let mut cache = Cache::default();
+        let mut scratch = Vec::new();
+        let enc = Encoder::load(&mut cache, &st, &cfg, WeightFmt::F16, &mut scratch).unwrap();
+        let mel_frames = 9usize;
+        let mel: Vec<f32> = (0..mel_frames * 128)
+            .map(|i| (((i * 17) % 89) as f32 / 89.0 - 0.45) * 0.4)
+            .collect();
+        let pool = Pool::new(1).unwrap();
+        let a = enc.forward(&cfg, &mel, mel_frames, 2, SimdPath::Scalar, &pool).unwrap();
+        let mut cfg2 = cfg.clone();
+        cfg2.enc_ff_scale = 0.25;
+        let b = enc.forward(&cfg2, &mel, mel_frames, 2, SimdPath::Scalar, &pool).unwrap();
+        let diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff > 1e-5, "ff scale diff={diff}");
     }
 }

@@ -235,3 +235,34 @@ pub(crate) fn write_tiny_encoder(dir: &Path, cfg: &CohereAsrConfig, zero_layers:
         .collect();
     write_safetensors(dir, &refs)
 }
+
+#[allow(dead_code)]
+pub(crate) fn nano_config() -> CohereAsrConfig {
+    CohereAsrConfig {
+        enc_layers: 24,
+        enc_dim: 768,
+        enc_heads: 8,
+        enc_head_dim: 96,
+        enc_inter: 2304,
+        enc_conv_kernel: 9,
+        enc_ff_scale: 0.5,
+        enc_rms_eps: 2.44140625e-10,
+        enc_rope_theta: 10_000.0,
+        enc_sub_channels: 256,
+        enc_sub_factor: 8,
+        num_mel_bins: 128,
+        dec_layers: 4,
+        dec_dim: 1024,
+        dec_heads: 8,
+        dec_kv_heads: 4,
+        dec_head_dim: 128,
+        dec_inter: 3072,
+        dec_rms_eps: 2.44140625e-10,
+        dec_rope_theta: 10_000.0,
+        dec_max_pos: 4096,
+        vocab_size: 16384,
+        eos_token_id: 3,
+        bos_token_id: 4,
+        decoder_start_token_id: 13764,
+    }
+}
