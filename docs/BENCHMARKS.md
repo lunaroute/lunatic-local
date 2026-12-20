@@ -959,7 +959,11 @@ greedy decoding, `LUNATIC_SUFFIX=0`, `--ctx 32768 --slots 1`. Cold = unique prom
 | Cyber IQ4_XS, external MTP | 22,142 | 18.7–18.8 s | 90.8 tok/s | **92.5 tok/s** |
 
 On the same Cyber checkpoint, the external MTP head improved warm decode by **24%** but increased cold
-prefill time. The separate `--no-draft` run reached 66.9 tok/s. In the `lunatic-local bench` matvec
+prefill time. The separate `--no-draft` run reached 66.9 tok/s. In v0.5.10, the MTP-less default’s
+higher prompt-echo rate included `ShadowBurstDrafter` copy-burst proposals from automatic JSON/diff
+shadow views of the multiline prompt even with `LUNATIC_SUFFIX=0`; `--no-draft` disables all
+speculative verification. Current builds suppress automatic shadow views under `LUNATIC_SUFFIX=0`,
+while an explicit OpenAI `prediction` remains opt-in. In the `lunatic-local bench` matvec
 microbenchmark, composed bandwidth was 385.4 GB/s for stock (`IQ4_XS` kernels: 427.5 GB/s) and 425.0 GB/s
 for Cyber. See the [M2 Ultra recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m2-ultra.md) for checkpoint
 links, Metal head discovery, memory budgets, accuracy and observed greedy output differences.

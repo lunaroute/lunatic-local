@@ -823,6 +823,14 @@ fn parse_prediction_text(v: Option<&Value>) -> Option<String> {
     None
 }
 
+fn automatic_shadow_source(messages: &[(String, String)]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .find(|(role, content)| role != "assistant" && content.len() >= 96 && content.contains('\n'))
+        .map(|(_, content)| content.as_str())
+}
+
 /// Build lazy JSON-escaped and unified-diff shadow tokenizations for code/tool-edit prompts.
 fn build_shadow_views(
     tok: &tokenizer::Tokenizer,
@@ -841,32 +849,32 @@ fn build_shadow_views(
             }
         }
     }
-    // Check last multi-line user/tool message (capped at 16 KiB so shadow tokenization takes < 0.3 ms)
-    if let Some((_, last_txt)) = messages
-        .iter()
-        .rev()
-        .find(|(r, c)| r != "assistant" && c.len() >= 96 && c.contains('\n'))
-    {
-        let start = if last_txt.len() > 16384 {
-            let mut idx = last_txt.len() - 16384;
-            while idx < last_txt.len() && !last_txt.is_char_boundary(idx) {
-                idx += 1;
+    // Automatic prompt-derived views are lookup drafting and follow
+    // `LUNATIC_SUFFIX=0`. An explicit OpenAI `prediction` remains active.
+    if model::suffix::suffix_enabled() {
+        // Check last multi-line user/tool message (capped at 16 KiB so shadow tokenization takes < 0.3 ms)
+        if let Some(last_txt) = automatic_shadow_source(messages) {
+            let start = if last_txt.len() > 16384 {
+                let mut idx = last_txt.len() - 16384;
+                while idx < last_txt.len() && !last_txt.is_char_boundary(idx) {
+                    idx += 1;
+                }
+                idx
+            } else {
+                0
+            };
+            let slice = &last_txt[start..];
+            let esc = model::burst_draft::json_escape_shadow(slice);
+            if let Ok(t) = tok.encode(&esc) {
+                if !t.is_empty() {
+                    shadows.push(t);
+                }
             }
-            idx
-        } else {
-            0
-        };
-        let slice = &last_txt[start..];
-        let esc = model::burst_draft::json_escape_shadow(slice);
-        if let Ok(t) = tok.encode(&esc) {
-            if !t.is_empty() {
-                shadows.push(t);
-            }
-        }
-        let (plus, _) = model::burst_draft::diff_shadow_views(slice);
-        if let Ok(t) = tok.encode(&plus) {
-            if !t.is_empty() {
-                shadows.push(t);
+            let (plus, _) = model::burst_draft::diff_shadow_views(slice);
+            if let Ok(t) = tok.encode(&plus) {
+                if !t.is_empty() {
+                    shadows.push(t);
+                }
             }
         }
     }
@@ -3637,7 +3645,7 @@ async fn decisions_systemone(
 
 #[cfg(test)]
 mod access_log_tests {
-    use super::{access_line, agent_header_from, caller_name, health_body};
+    use super::{access_line, agent_header_from, automatic_shadow_source, caller_name, health_body};
 
     #[test]
     fn names_the_caller_by_the_configured_header_then_user_agent() {
@@ -3659,6 +3667,19 @@ mod access_log_tests {
         assert_eq!(agent_header_from(None), None);
         assert_eq!(agent_header_from(Some(" ".into())), None);
         assert_eq!(agent_header_from(Some("X-Agent".into())), Some("x-agent".into()));
+    }
+
+    #[test]
+    fn automatic_shadow_views_require_multiline_user_text() {
+        let short = vec![("user".into(), "line 1\nline 2".into())];
+        assert!(automatic_shadow_source(&short).is_none());
+        let oneline = vec![("user".into(), "a".repeat(120))];
+        assert!(automatic_shadow_source(&oneline).is_none());
+        let multiline = vec![("user".into(), format!("first line\n{}", "x".repeat(100)))];
+        assert_eq!(automatic_shadow_source(&multiline), Some(multiline[0].1.as_str()));
+        let mut with_reply = multiline;
+        with_reply.push(("assistant".into(), "reply\n".repeat(40)));
+        assert_eq!(automatic_shadow_source(&with_reply), Some(with_reply[0].1.as_str()));
     }
 
     #[test]
