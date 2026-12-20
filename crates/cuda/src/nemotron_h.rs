@@ -19,6 +19,7 @@ use sidecar::{canonical_id, Sidecar};
 use std::time::Instant;
 
 use crate::cohere_asr::resolve_asr_device;
+use crate::glimmer_q4k::GlimmerTpEndpoints;
 use crate::params::{AsrOpArgs, FlintElemArgs, Q4ArgmaxArgs, QscMoeArgs};
 use crate::qsc_cuda::QscLinear;
 use crate::runner::{env_flag, sample_host_logits, CudaSampleCfg, CudaSpecStats};
@@ -29,6 +30,47 @@ use crate::runtime::{
 
 const NH_STATE_BANKS: usize = 4;
 const NH_SPLIT_K: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+struct NhLocal {
+    rank: usize,
+    n: usize,
+}
+
+impl NhLocal {
+    fn single() -> Self { Self { rank: 0, n: 1 } }
+    fn new(rank: usize, n: usize) -> Self { Self { rank, n } }
+    fn qd(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_head as usize / self.n).max(1) * cfg.head_dim as usize }
+    fn kvd(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_kv as usize / self.n).max(1) * cfg.head_dim as usize }
+    fn nh(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_head as usize / self.n).max(1) }
+    fn nkv(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_kv as usize / self.n).max(1) }
+    fn d_inner(&self, cfg: &NemotronHConfig) -> usize { (cfg.ssm_d_inner as usize / self.n).max(1) }
+    fn ssm_h(&self, cfg: &NemotronHConfig) -> usize { (cfg.ssm_n_head as usize / self.n).max(1) }
+    fn ssm_g(&self, cfg: &NemotronHConfig) -> usize { (cfg.ssm_n_group as usize / self.n).max(1) }
+    fn d_xbc(&self, cfg: &NemotronHConfig) -> usize {
+        self.d_inner(cfg) + 2 * self.ssm_g(cfg) * cfg.ssm_d_state as usize
+    }
+    fn d_in(&self, cfg: &NemotronHConfig) -> usize {
+        self.d_inner(cfg) + self.d_xbc(cfg) + self.ssm_h(cfg)
+    }
+    fn ff_dense(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_ff_dense as usize / self.n).max(1) }
+    fn ff_exp(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_ff_exp as usize / self.n).max(1) }
+    fn ff_sh(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_ff_sh as usize / self.n).max(1) }
+}
+
+#[derive(Clone)]
+pub struct NhTpConfig {
+    pub rank: usize,
+    pub n_ranks: usize,
+    pub ep: GlimmerTpEndpoints,
+    pub syncs_per_step: i32,
+}
+
+struct NhTpState {
+    local: NhLocal,
+    ep: GlimmerTpEndpoints,
+    syncs_per_step: i32,
+}
 
 fn align256(n: usize) -> usize {
     n.max(16).next_multiple_of(256)
@@ -98,10 +140,42 @@ fn upload_f32(ctx: &Context, data: &[f32]) -> Result<DeviceBuffer> {
     Ok(b)
 }
 
-fn upload_qsc(ctx: &Context, g: &Gguf, sc: &Sidecar, name: &str) -> Result<QscLinear> {
+fn qsc_scale_opt(g: &Gguf, name: &str) -> Result<Option<f32>> {
     let s = model::flint::read_weight_scale_scalar(g, name)?;
-    let opt = if (s - 1.0).abs() > 1e-7 { Some(s) } else { None };
-    QscLinear::upload_full(ctx, sc, name, opt, true)
+    Ok(if (s - 1.0).abs() > 1e-7 { Some(s) } else { None })
+}
+
+fn upload_qsc(ctx: &Context, g: &Gguf, sc: &Sidecar, name: &str) -> Result<QscLinear> {
+    QscLinear::upload_full(ctx, sc, name, qsc_scale_opt(g, name)?, true)
+}
+
+fn upload_qsc_rows(ctx: &Context, g: &Gguf, sc: &Sidecar, name: &str, ranges: &[(usize, usize)]) -> Result<QscLinear> {
+    let cols = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?.dims[0] as usize;
+    QscLinear::upload_row_ranges(ctx, sc, name, ranges, 0, cols, qsc_scale_opt(g, name)?, true)
+}
+
+fn upload_qsc_cols(ctx: &Context, g: &Gguf, sc: &Sidecar, name: &str, rows: usize, col0: usize, n_cols: usize) -> Result<QscLinear> {
+    QscLinear::upload_submatrix(ctx, sc, name, 0, rows, col0, n_cols, qsc_scale_opt(g, name)?, true)
+}
+
+fn upload_qsc_subrows(ctx: &Context, g: &Gguf, sc: &Sidecar, name: &str, row0: usize, n_rows: usize) -> Result<QscLinear> {
+    let cols = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?.dims[0] as usize;
+    QscLinear::upload_submatrix(ctx, sc, name, row0, n_rows, 0, cols, qsc_scale_opt(g, name)?, true)
+}
+
+fn upload_qsc_rows_exact(ctx: &Context, sc: &Sidecar, name: &str, ranges: &[(usize, usize)], scale: Option<f32>) -> Result<QscLinear> {
+    let cols = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?.dims[0] as usize;
+    QscLinear::upload_row_ranges(ctx, sc, name, ranges, 0, cols, scale, true)
+}
+
+fn upload_qsc_cols_exact(ctx: &Context, sc: &Sidecar, name: &str, rows: usize, col0: usize, n_cols: usize, scale: Option<f32>) -> Result<QscLinear> {
+    QscLinear::upload_submatrix(ctx, sc, name, 0, rows, col0, n_cols, scale, true)
+}
+
+impl NhLocal {
+    fn moe_rows(&self, _cfg: &NemotronHConfig, sc: &Sidecar, name: &str) -> Result<usize> {
+        Ok(sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?.rows as usize)
+    }
 }
 
 fn try_capture_graph<F>(stream: &Stream, f: F) -> Result<Option<GraphExec>>
@@ -238,28 +312,29 @@ struct NhScratch {
 }
 
 impl NhScratch {
-    fn alloc(ctx: &Context, cfg: &NemotronHConfig, max_rows: usize) -> Result<Self> {
+    fn alloc(ctx: &Context, cfg: &NemotronHConfig, max_rows: usize, local: NhLocal) -> Result<Self> {
         let a = |bytes: usize| DeviceBuffer::alloc(ctx, align256(bytes));
         let e = cfg.n_embd as usize;
-        let qd = (cfg.q_dim() as usize).max(1);
-        let kvd = (cfg.kv_dim() as usize).max(1);
-        let nh = (cfg.n_head as usize).max(1);
-        let d_in = (cfg.ssm_in_proj_dim() as usize).max(1);
-        let d_xbc = (cfg.ssm_xbc_dim() as usize).max(1);
-        let d_inner = (cfg.ssm_d_inner as usize).max(1);
-        let ff_max = (cfg.n_ff_dense as usize)
-            .max(cfg.n_ff_sh as usize)
+        let qd = local.qd(cfg).max(1);
+        let kvd = local.kvd(cfg).max(1);
+        let nh = local.nh(cfg).max(1);
+        let d_in = local.d_in(cfg).max(1);
+        let d_xbc = local.d_xbc(cfg).max(1);
+        let d_inner = local.d_inner(cfg).max(1);
+        let ff_max = local.ff_dense(cfg)
+            .max(local.ff_sh(cfg))
+            .max(local.ff_exp(cfg))
             .max(2 * e)
             .max(d_inner)
             .max(qd);
         let n_exp = (cfg.n_expert as usize).max(1);
         let k_exp = (cfg.k_exp as usize).max(1);
-        let n_ff_exp = (cfg.n_ff_exp as usize).max(16);
+        let n_ff_exp = local.ff_exp(cfg).max(16);
         let moe_inp = (cfg.moe_inp_dim() as usize).max(1);
         let vocab = cfg.vocab_size as usize;
-        let max_q8_dim = e.max(d_inner).max(qd).max(moe_inp);
+        let max_q8_dim = e.max(d_inner).max(qd).max(moe_inp).max(2 * e);
         let max_chunks = max_rows.div_ceil(64).max(1);
-        let ssm_h = (cfg.ssm_n_head as usize).max(1);
+        let ssm_h = local.ssm_h(cfg).max(1);
         let ssm_p = (cfg.ssm_head_dim as usize).max(1);
         let d_eoff = a((n_exp * 2 + 64) * 4)?;
         d_eoff.zero()?;
@@ -366,9 +441,10 @@ pub struct NemotronHCuda {
     mtp_warmed: bool,
     last_head_row0: usize,
     vram_baseline_free: usize,
+    tp: Option<NhTpState>,
 }
 
-fn load_moe_weights(ctx: &Context, g: &Gguf, sc: &Sidecar, cfg: &NemotronHConfig, il: u32) -> Result<NhMoeWeights> {
+fn load_moe_weights(ctx: &Context, g: &Gguf, sc: &Sidecar, cfg: &NemotronHConfig, il: u32, local: NhLocal) -> Result<NhMoeWeights> {
     let pfx = |s: &str| format!("blk.{il}.{s}");
     let w_router = upload_f32(ctx, &dequant_gguf_f32(g, &pfx("ffn_gate_inp.weight"))?)?;
     let exp_bias = if g.tensors.iter().any(|t| t.name == pfx("exp_probs_b.bias")) {
@@ -399,13 +475,39 @@ fn load_moe_weights(ctx: &Context, g: &Gguf, sc: &Sidecar, cfg: &NemotronHConfig
     } else {
         None
     };
-    let w_up_exps = QscLinear::upload_full(ctx, sc, &pfx("ffn_up_exps.weight"), None, true)?;
-    let w_dn_exps = QscLinear::upload_full(ctx, sc, &pfx("ffn_down_exps.weight"), None, true)?;
-    let (w_sh_up, w_sh_dn) = if cfg.n_ff_sh > 0 && g.tensors.iter().any(|t| t.name == pfx("ffn_up_shexp.weight")) {
+    let up_name = pfx("ffn_up_exps.weight");
+    let dn_name = pfx("ffn_down_exps.weight");
+    let (w_up_exps, w_dn_exps) = if local.n > 1 {
+        let inter = cfg.n_ff_exp as usize;
+        let local_inter = inter / local.n;
+        ensure!(inter % local.n == 0, "MoE inter {inter} not divisible by TP={}", local.n);
+        let up_ranges: Vec<(usize, usize)> = (0..n_exp)
+            .map(|e| (e * inter + local.rank * local_inter, local_inter))
+            .collect();
+        let up = upload_qsc_rows_exact(ctx, sc, &up_name, &up_ranges, None)?;
+        let dn_rows = local.moe_rows(cfg, sc, &dn_name)?;
+        let dn = upload_qsc_cols_exact(ctx, sc, &dn_name, dn_rows, local.rank * local_inter, local_inter, None)?;
+        (up, dn)
+    } else {
         (
-            Some(upload_qsc(ctx, g, sc, &pfx("ffn_up_shexp.weight"))?),
-            Some(upload_qsc(ctx, g, sc, &pfx("ffn_down_shexp.weight"))?),
+            QscLinear::upload_full(ctx, sc, &up_name, None, true)?,
+            QscLinear::upload_full(ctx, sc, &dn_name, None, true)?,
         )
+    };
+    let (w_sh_up, w_sh_dn) = if cfg.n_ff_sh > 0 && g.tensors.iter().any(|t| t.name == pfx("ffn_up_shexp.weight")) {
+        let up_name = pfx("ffn_up_shexp.weight");
+        let dn_name = pfx("ffn_down_shexp.weight");
+        if local.n > 1 {
+            let full_sh = cfg.n_ff_sh as usize;
+            let local_sh = full_sh / local.n;
+            ensure!(full_sh % local.n == 0, "shared FFN {full_sh} not divisible by TP={}", local.n);
+            let e = cfg.n_embd as usize;
+            let up = upload_qsc_subrows(ctx, g, sc, &up_name, local.rank * local_sh, local_sh)?;
+            let dn = upload_qsc_cols(ctx, g, sc, &dn_name, e, local.rank * local_sh, local_sh)?;
+            (Some(up), Some(dn))
+        } else {
+            (Some(upload_qsc(ctx, g, sc, &up_name)?), Some(upload_qsc(ctx, g, sc, &dn_name)?))
+        }
     } else {
         (None, None)
     };
@@ -424,6 +526,33 @@ fn load_moe_weights(ctx: &Context, g: &Gguf, sc: &Sidecar, cfg: &NemotronHConfig
 }
 
 impl NemotronHCuda {
+    fn local(&self) -> NhLocal {
+        self.tp.as_ref().map(|t| t.local).unwrap_or_else(NhLocal::single)
+    }
+
+    fn tp_begin(&self) -> Result<()> {
+        if let Some(tp) = &self.tp {
+            tp.ep.begin_step(&self.kernels, &self.stream)?;
+        }
+        Ok(())
+    }
+
+    fn tp_allreduce_sub(&self, sync_idx: i32, rows: usize) -> Result<()> {
+        if let Some(tp) = &self.tp {
+            ensure!(sync_idx >= 0 && sync_idx < tp.syncs_per_step, "Nemotron TP sync_idx {sync_idx} >= {}", tp.syncs_per_step);
+            tp.ep.allreduce_f32(
+                &self.kernels,
+                &self.stream,
+                sync_idx,
+                self.scratch.d_sub.ptr(),
+                self.scratch.d_sub.ptr(),
+                rows,
+                self.cfg.n_embd as usize,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn open_on_device(
         dev: Device,
         g: &Gguf,
@@ -433,6 +562,20 @@ impl NemotronHCuda {
         ext_mtp: Option<(&Gguf, &Sidecar)>,
         load_mtp: bool,
     ) -> Result<Self> {
+        Self::open_on_device_tp(dev, g, sc, ctx_len, chunk, ext_mtp, load_mtp, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_on_device_tp(
+        dev: Device,
+        g: &Gguf,
+        sc: &Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        ext_mtp: Option<(&Gguf, &Sidecar)>,
+        load_mtp: bool,
+        tp: Option<NhTpConfig>,
+    ) -> Result<Self> {
         let t0 = Instant::now();
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
@@ -441,12 +584,25 @@ impl NemotronHCuda {
         let kernels = Kernels::load_auto(&ctx, sm)?;
 
         let cfg = NemotronHConfig::from_gguf(g)?;
+        let local = tp.as_ref().map(|t| NhLocal::new(t.rank, t.n_ranks)).unwrap_or_else(NhLocal::single);
         ensure!(cfg.n_embd % 32 == 0, "nemotron_h n_embd {} must be divisible by 32", cfg.n_embd);
         if cfg.n_attn_layers > 0 {
             ensure!(cfg.head_dim == 128, "NemotronHCuda expects attention head_dim == 128, got {}", cfg.head_dim);
         }
         if cfg.n_mamba_layers > 0 {
             ensure!(cfg.ssm_d_state == 128 && cfg.ssm_d_conv == 4, "NemotronHCuda expects ssm d_state=128 d_conv=4");
+        }
+        if local.n > 1 {
+            ensure!(local.n == 2, "NemotronHCuda supports TP=1 or TP=2 (got TP={})", local.n);
+            if cfg.n_attn_layers > 0 {
+                ensure!(cfg.n_head as usize % local.n == 0 && cfg.n_kv as usize % local.n == 0 && cfg.n_kv >= local.n as u32, "attention heads not divisible by TP={}", local.n);
+            }
+            if cfg.n_mamba_layers > 0 {
+                ensure!(cfg.ssm_n_head as usize % local.n == 0 && cfg.ssm_n_group as usize % local.n == 0 && cfg.ssm_d_inner as usize % local.n == 0, "Mamba-2 geometry not divisible by TP={}", local.n);
+            }
+            if cfg.n_ff_dense > 0 { ensure!(cfg.n_ff_dense as usize % local.n == 0, "dense FFN {} not divisible by TP={}", cfg.n_ff_dense, local.n); }
+            if cfg.n_ff_exp > 0 { ensure!(cfg.n_ff_exp as usize % local.n == 0, "MoE inter {} not divisible by TP={}", cfg.n_ff_exp, local.n); }
+            if cfg.n_ff_sh > 0 { ensure!(cfg.n_ff_sh as usize % local.n == 0, "shared FFN {} not divisible by TP={}", cfg.n_ff_sh, local.n); }
         }
 
         let ctx_cap = ctx_len.min(cfg.ctx_len as usize).max(64);
@@ -471,38 +627,117 @@ impl NemotronHCuda {
             let attn_norm = upload_f32(&ctx, &dequant_gguf_f32(g, &pfx("attn_norm.weight"))?)?;
             let body = match kind {
                 NemotronHLayerKind::Mamba2 => {
-                    let w_in = upload_qsc(&ctx, g, sc, &pfx("ssm_in.weight"))?;
-                    let conv_w = upload_f32(&ctx, &dequant_gguf_f32(g, &pfx("ssm_conv1d.weight"))?)?;
-                    let conv_b = upload_f32(&ctx, &dequant_gguf_f32(g, &pfx("ssm_conv1d.bias"))?)?;
-                    let dt_b = dequant_gguf_f32(g, &pfx("ssm_dt.bias"))?;
-                    let ssm_a = dequant_gguf_f32(g, &pfx("ssm_a"))?;
-                    let ssm_d = dequant_gguf_f32(g, &pfx("ssm_d"))?;
-                    let mut pcat = Vec::with_capacity(dt_b.len() * 3);
-                    pcat.extend_from_slice(&dt_b);
-                    pcat.extend_from_slice(&ssm_a);
-                    pcat.extend_from_slice(&ssm_d);
-                    let params_cat = upload_f32(&ctx, &pcat)?;
-                    let ssm_norm = upload_f32(&ctx, &dequant_gguf_f32(g, &pfx("ssm_norm.weight"))?)?;
-                    let w_out = upload_qsc(&ctx, g, sc, &pfx("ssm_out.weight"))?;
+                    let (w_in, conv_w, conv_b, params_cat, ssm_norm, w_out) = if local.n > 1 {
+                        let full_inner = cfg.ssm_d_inner as usize;
+                        let full_group = cfg.ssm_n_group as usize;
+                        let d_state = cfg.ssm_d_state as usize;
+                        let li = local.d_inner(&cfg);
+                        let lg = local.ssm_g(&cfg);
+                        let lh = local.ssm_h(&cfg);
+                        let ld_xbc = local.d_xbc(&cfg);
+                        let wi_name = pfx("ssm_in.weight");
+                        let wi_rows = local.d_in(&cfg);
+                        let ranges = vec![
+                            (local.rank * li, li),
+                            (full_inner + local.rank * li, li),
+                            (2 * full_inner + local.rank * lg * d_state, lg * d_state),
+                            (2 * full_inner + full_group * d_state + local.rank * lg * d_state, lg * d_state),
+                            (2 * full_inner + 2 * full_group * d_state + local.rank * lh, lh),
+                        ];
+                        let w_in = upload_qsc_rows(&ctx, g, sc, &wi_name, &ranges)?;
+                        ensure!(w_in.rows == wi_rows, "ssm_in local rows {} != {}", w_in.rows, wi_rows);
+                        let full_conv_w = dequant_gguf_f32(g, &pfx("ssm_conv1d.weight"))?;
+                        let full_conv_b = dequant_gguf_f32(g, &pfx("ssm_conv1d.bias"))?;
+                        let conv_k = cfg.ssm_d_conv as usize;
+                        let mut cw = Vec::with_capacity(ld_xbc * conv_k);
+                        let mut cb = Vec::with_capacity(ld_xbc);
+                        let ch_ranges = [
+                            (local.rank * li, li),
+                            (full_inner + local.rank * lg * d_state, lg * d_state),
+                            (full_inner + full_group * d_state + local.rank * lg * d_state, lg * d_state),
+                        ];
+                        for (c0, nc) in ch_ranges {
+                            cb.extend_from_slice(&full_conv_b[c0..c0 + nc]);
+                            for c in c0..c0 + nc {
+                                cw.extend_from_slice(&full_conv_w[c * conv_k..(c + 1) * conv_k]);
+                            }
+                        }
+                        let conv_w = upload_f32(&ctx, &cw)?;
+                        let conv_b = upload_f32(&ctx, &cb)?;
+                        let dt_b = dequant_gguf_f32(g, &pfx("ssm_dt.bias"))?;
+                        let ssm_a = dequant_gguf_f32(g, &pfx("ssm_a"))?;
+                        let ssm_d = dequant_gguf_f32(g, &pfx("ssm_d"))?;
+                        let h0 = local.rank * lh;
+                        let mut pcat = Vec::with_capacity(3 * lh);
+                        pcat.extend_from_slice(&dt_b[h0..h0 + lh]);
+                        pcat.extend_from_slice(&ssm_a[h0..h0 + lh]);
+                        pcat.extend_from_slice(&ssm_d[h0..h0 + lh]);
+                        let params_cat = upload_f32(&ctx, &pcat)?;
+                        let full_norm = dequant_gguf_f32(g, &pfx("ssm_norm.weight"))?;
+                        let ssm_norm = upload_f32(&ctx, &full_norm[local.rank * li..(local.rank + 1) * li])?;
+                        let won_name = pfx("ssm_out.weight");
+                        let w_out = upload_qsc_cols(&ctx, g, sc, &won_name, cfg.n_embd as usize, local.rank * li, li)?;
+                        (w_in, conv_w, conv_b, params_cat, ssm_norm, w_out)
+                    } else {
+                        let w_in = upload_qsc(&ctx, g, sc, &pfx("ssm_in.weight"))?;
+                        let conv_w = upload_f32(&ctx, &dequant_gguf_f32(g, &pfx("ssm_conv1d.weight"))?)?;
+                        let conv_b = upload_f32(&ctx, &dequant_gguf_f32(g, &pfx("ssm_conv1d.bias"))?)?;
+                        let dt_b = dequant_gguf_f32(g, &pfx("ssm_dt.bias"))?;
+                        let ssm_a = dequant_gguf_f32(g, &pfx("ssm_a"))?;
+                        let ssm_d = dequant_gguf_f32(g, &pfx("ssm_d"))?;
+                        let mut pcat = Vec::with_capacity(dt_b.len() * 3);
+                        pcat.extend_from_slice(&dt_b);
+                        pcat.extend_from_slice(&ssm_a);
+                        pcat.extend_from_slice(&ssm_d);
+                        let params_cat = upload_f32(&ctx, &pcat)?;
+                        let ssm_norm = upload_f32(&ctx, &dequant_gguf_f32(g, &pfx("ssm_norm.weight"))?)?;
+                        let w_out = upload_qsc(&ctx, g, sc, &pfx("ssm_out.weight"))?;
+                        (w_in, conv_w, conv_b, params_cat, ssm_norm, w_out)
+                    };
                     let cur = m_idx;
                     m_idx += 1;
                     NhBlockBody::Mamba2 { m_idx: cur, w_in, conv_w, conv_b, params_cat, ssm_norm, w_out }
                 }
                 NemotronHLayerKind::Attention => {
-                    let w_q = upload_qsc(&ctx, g, sc, &pfx("attn_q.weight"))?;
-                    let w_k = upload_qsc(&ctx, g, sc, &pfx("attn_k.weight"))?;
-                    let w_v = upload_qsc(&ctx, g, sc, &pfx("attn_v.weight"))?;
-                    let w_o = upload_qsc(&ctx, g, sc, &pfx("attn_output.weight"))?;
+                    let (w_q, w_k, w_v, w_o) = if local.n > 1 {
+                        let lqd = local.qd(&cfg);
+                        let lkvd = local.kvd(&cfg);
+                        let full_qd = cfg.q_dim() as usize;
+                        let full_kvd = cfg.kv_dim() as usize;
+                        let q = upload_qsc_subrows(&ctx, g, sc, &pfx("attn_q.weight"), local.rank * lqd, lqd)?;
+                        let k = upload_qsc_subrows(&ctx, g, sc, &pfx("attn_k.weight"), local.rank * lkvd, lkvd)?;
+                        let v = upload_qsc_subrows(&ctx, g, sc, &pfx("attn_v.weight"), local.rank * lkvd, lkvd)?;
+                        let o = upload_qsc_cols(&ctx, g, sc, &pfx("attn_output.weight"), cfg.n_embd as usize, local.rank * lqd, lqd)?;
+                        ensure!(q.rows == lqd && k.rows == lkvd && v.rows == lkvd && o.cols == lqd && full_qd == q.rows * local.n && full_kvd == k.rows * local.n, "attention TP dims mismatch");
+                        (q, k, v, o)
+                    } else {
+                        (
+                            upload_qsc(&ctx, g, sc, &pfx("attn_q.weight"))?,
+                            upload_qsc(&ctx, g, sc, &pfx("attn_k.weight"))?,
+                            upload_qsc(&ctx, g, sc, &pfx("attn_v.weight"))?,
+                            upload_qsc(&ctx, g, sc, &pfx("attn_output.weight"))?,
+                        )
+                    };
                     let cur = a_idx;
                     a_idx += 1;
                     NhBlockBody::Attention { a_idx: cur, w_q, w_k, w_v, w_o }
                 }
                 NemotronHLayerKind::DenseMlp => {
-                    let w_up = upload_qsc(&ctx, g, sc, &pfx("ffn_up.weight"))?;
-                    let w_dn = upload_qsc(&ctx, g, sc, &pfx("ffn_down.weight"))?;
+                    let (w_up, w_dn) = if local.n > 1 {
+                        let lff = local.ff_dense(&cfg);
+                        (
+                            upload_qsc_subrows(&ctx, g, sc, &pfx("ffn_up.weight"), local.rank * lff, lff)?,
+                            upload_qsc_cols(&ctx, g, sc, &pfx("ffn_down.weight"), cfg.n_embd as usize, local.rank * lff, lff)?,
+                        )
+                    } else {
+                        (
+                            upload_qsc(&ctx, g, sc, &pfx("ffn_up.weight"))?,
+                            upload_qsc(&ctx, g, sc, &pfx("ffn_down.weight"))?,
+                        )
+                    };
                     NhBlockBody::DenseMlp { w_up, w_dn }
                 }
-                NemotronHLayerKind::Moe => NhBlockBody::Moe(Box::new(load_moe_weights(&ctx, g, sc, &cfg, il_u)?)),
+                NemotronHLayerKind::Moe => NhBlockBody::Moe(Box::new(load_moe_weights(&ctx, g, sc, &cfg, il_u, local)?)),
             };
             blocks.push(NhBlock { attn_norm, body });
         }
@@ -530,13 +765,32 @@ impl NemotronHCuda {
                 let hnorm = upload_f32(&ctx, &dequant_gguf_f32(mg, &pfx("nextn.hnorm.weight"))?)?;
                 let w_eh = upload_qsc(&ctx, mg, msc, &pfx("nextn.eh_proj.weight"))?;
                 let attn_norm = upload_f32(&ctx, &dequant_gguf_f32(mg, &pfx("attn_norm.weight"))?)?;
-                let w_q = upload_qsc(&ctx, mg, msc, &pfx("attn_q.weight"))?;
-                let w_k = upload_qsc(&ctx, mg, msc, &pfx("attn_k.weight"))?;
-                let w_v = upload_qsc(&ctx, mg, msc, &pfx("attn_v.weight"))?;
-                let w_o = upload_qsc(&ctx, mg, msc, &pfx("attn_output.weight"))?;
+                let (w_q, w_k, w_v, w_o) = if local.n > 1 {
+                    let lqd = local.qd(&cfg);
+                    let lkvd = local.kvd(&cfg);
+                    (
+                        upload_qsc_subrows(&ctx, mg, msc, &pfx("attn_q.weight"), local.rank * lqd, lqd)?,
+                        upload_qsc_subrows(&ctx, mg, msc, &pfx("attn_k.weight"), local.rank * lkvd, lkvd)?,
+                        upload_qsc_subrows(&ctx, mg, msc, &pfx("attn_v.weight"), local.rank * lkvd, lkvd)?,
+                        upload_qsc_cols(&ctx, mg, msc, &pfx("attn_output.weight"), cfg.n_embd as usize, local.rank * lqd, lqd)?,
+                    )
+                } else {
+                    (
+                        upload_qsc(&ctx, mg, msc, &pfx("attn_q.weight"))?,
+                        upload_qsc(&ctx, mg, msc, &pfx("attn_k.weight"))?,
+                        upload_qsc(&ctx, mg, msc, &pfx("attn_v.weight"))?,
+                        upload_qsc(&ctx, mg, msc, &pfx("attn_output.weight"))?,
+                    )
+                };
                 let post_attn_norm = upload_f32(&ctx, &dequant_gguf_f32(mg, &pfx("post_attention_norm.weight"))?)?;
                 let ffn = if mg.tensors.iter().any(|t| t.name == pfx("ffn_up_exps.weight")) {
-                    NhMtpFfn::Moe(Box::new(load_moe_weights(&ctx, mg, msc, &cfg, il)?))
+                    NhMtpFfn::Moe(Box::new(load_moe_weights(&ctx, mg, msc, &cfg, il, local)?))
+                } else if local.n > 1 {
+                    let lff = local.ff_dense(&cfg);
+                    NhMtpFfn::Dense {
+                        w_up: upload_qsc_subrows(&ctx, mg, msc, &pfx("ffn_up.weight"), local.rank * lff, lff)?,
+                        w_dn: upload_qsc_cols(&ctx, mg, msc, &pfx("ffn_down.weight"), cfg.n_embd as usize, local.rank * lff, lff)?,
+                    }
                 } else {
                     NhMtpFfn::Dense {
                         w_up: upload_qsc(&ctx, mg, msc, &pfx("ffn_up.weight"))?,
@@ -573,8 +827,9 @@ impl NemotronHCuda {
         let has_mtp = mtp.is_some();
 
         let n_mamba = cfg.n_mamba_layers as usize;
-        let d_xbc = cfg.ssm_xbc_dim() as usize;
-        let d_inner = cfg.ssm_d_inner as usize;
+        let d_xbc = local.d_xbc(&cfg);
+        let d_inner = local.d_inner(&cfg);
+        let n_kv_local = local.nkv(&cfg);
         let conv_bank_bytes = (n_mamba * d_xbc * 3 * 4).max(256);
         let ssm_bank_bytes = (n_mamba * d_inner * 128 * 4).max(256);
         let d_conv_state = DeviceBuffer::alloc(&ctx, align256(NH_STATE_BANKS * conv_bank_bytes))?;
@@ -582,16 +837,16 @@ impl NemotronHCuda {
         d_conv_state.zero()?;
         d_ssm_state.zero()?;
 
-        let kv_bytes = (cfg.n_attn_layers as usize * ctx_cap * 2 * cfg.n_kv as usize * 128 * 2).max(256);
+        let kv_bytes = (cfg.n_attn_layers as usize * ctx_cap * 2 * n_kv_local * 128 * 2).max(256);
         let d_kv_cache = DeviceBuffer::alloc(&ctx, align256(kv_bytes))?;
         let d_mtp_kv_cache = if has_mtp {
-            let b = DeviceBuffer::alloc(&ctx, align256((ctx_cap * 2 * cfg.n_kv as usize * 128 * 2).max(256)))?;
+            let b = DeviceBuffer::alloc(&ctx, align256((ctx_cap * 2 * n_kv_local * 128 * 2).max(256)))?;
             Some(b)
         } else {
             None
         };
 
-        let scratch = NhScratch::alloc(&ctx, &cfg, chunk)?;
+        let scratch = NhScratch::alloc(&ctx, &cfg, chunk, local)?;
         let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
         let n_prefix_slots = if free_now > (conv_bank_bytes + ssm_bank_bytes) * 4 + (2usize << 30) {
             2usize
@@ -665,6 +920,7 @@ impl NemotronHCuda {
             mtp_warmed: false,
             last_head_row0: 0,
             vram_baseline_free,
+            tp: tp.map(|t| NhTpState { local, ep: t.ep, syncs_per_step: t.syncs_per_step }),
         })
     }
 
@@ -804,8 +1060,9 @@ impl NemotronHCuda {
         let e = self.cfg.n_embd as usize;
         let n_exp = self.cfg.n_expert as usize;
         let k_exp = self.cfg.k_exp as usize;
-        let n_ff_exp = self.cfg.n_ff_exp as usize;
-        let n_ff_sh = self.cfg.n_ff_sh as usize;
+        let local = self.local();
+        let n_ff_exp = local.ff_exp(&self.cfg);
+        let n_ff_sh = local.ff_sh(&self.cfg);
         let moe_inp = self.cfg.moe_inp_dim() as usize;
 
         // 1. Optional shared expert on un-compressed `xn` -> d_sh_sub [m, e] F32
@@ -1083,17 +1340,19 @@ impl NemotronHCuda {
         seg_info: Option<(usize, u32)>, // (n_segs, max_seg_len)
     ) -> Result<()> {
         let e = self.cfg.n_embd as usize;
-        let nh = self.cfg.n_head as usize;
-        let nkv = self.cfg.n_kv as usize;
-        let qd = self.cfg.q_dim() as usize;
-        let d_inner = self.cfg.ssm_d_inner as usize;
-        let d_xbc = self.cfg.ssm_xbc_dim() as usize;
-        let d_in = self.cfg.ssm_in_proj_dim() as usize;
-        let ssm_h = self.cfg.ssm_n_head as usize;
+        let local = self.local();
+        let nh = local.nh(&self.cfg);
+        let nkv = local.nkv(&self.cfg);
+        let qd = local.qd(&self.cfg);
+        let d_inner = local.d_inner(&self.cfg);
+        let d_xbc = local.d_xbc(&self.cfg);
+        let d_in = local.d_in(&self.cfg);
+        let ssm_h = local.ssm_h(&self.cfg);
         let ssm_p = self.cfg.ssm_head_dim as usize;
-        let ssm_g = self.cfg.ssm_n_group as usize;
-        let ff_dense = self.cfg.n_ff_dense as usize;
+        let ssm_g = local.ssm_g(&self.cfg);
+        let ff_dense = local.ff_dense(&self.cfg);
         let eps = self.cfg.rms_eps;
+        self.tp_begin()?;
         let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
         let seg_ptr = if seg_info.is_some() { self.scratch.d_seg_bounds.ptr() } else { 0 };
         let n_segs = seg_info.map_or(1u32, |(ns, _)| ns as u32);
@@ -1333,6 +1592,7 @@ impl NemotronHCuda {
                     self.launch_moe_ffn(moe, m)?;
                 }
             }
+            self.tp_allreduce_sub(il as i32, m)?;
 
             // Fused residual add (`d_h += d_sub`) + next layer's `attn_norm` (or final `output_norm`!)
             let next_norm_ptr = if il + 1 < n_blk {
@@ -1434,10 +1694,12 @@ impl NemotronHCuda {
         let mtp = self.mtp.as_ref().context("MTP weights not loaded")?;
         let mtp_kv = self.d_mtp_kv_cache.as_ref().context("MTP KV cache missing")?;
         let e = self.cfg.n_embd as usize;
-        let nh = self.cfg.n_head as usize;
-        let nkv = self.cfg.n_kv as usize;
-        let ff_dense = self.cfg.n_ff_dense as usize;
+        let local = self.local();
+        let nh = local.nh(&self.cfg);
+        let nkv = local.nkv(&self.cfg);
+        let ff_dense = local.ff_dense(&self.cfg);
         let eps = self.cfg.rms_eps;
+        self.tp_begin()?;
         let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
 
         // 1. Concat [RMSNorm(emb(tok), enorm) | RMSNorm(h_trunk, hnorm)] -> [1, 2*E] -> BF16 + Q8_1_32 -> eh_proj -> d_mtp_h
@@ -1529,6 +1791,7 @@ impl NemotronHCuda {
             self.kernels.launch("nh_attn_nope_decode_reduce_q8", &LaunchConfig::new([nh as u32, 1, 1], [128, 1, 1], &self.stream), &mut p2)?;
         }
         mtp.w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_sub.ptr(), 1, 1, 0.0, 0)?;
+        self.tp_allreduce_sub(0, 1)?;
 
         // 3. Fused residual add + post_attention_norm -> MTP FFN (MoE or Dense ReLU^2)
         let mut pan = FlintElemArgs {
@@ -1566,6 +1829,7 @@ impl NemotronHCuda {
             }
             NhMtpFfn::Moe(moe) => self.launch_moe_ffn(moe, 1)?,
         }
+        self.tp_allreduce_sub(1, 1)?;
         let mut add = AsrOpArgs {
             b0: self.scratch.d_mtp_h.ptr(),
             b1: self.scratch.d_sub.ptr(),
@@ -2114,5 +2378,68 @@ impl NemotronHCuda {
         }
         let _ = self.save_prefix_ckpt();
         Ok((out, stats))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lightning_cfg() -> NemotronHConfig {
+        NemotronHConfig {
+            arch: "nemotron_h_moe".into(),
+            n_trunk_layers: 52,
+            layers: Vec::new(),
+            has_inline_mtp: true,
+            mtp_layer_idx: Some(52),
+            n_embd: 2688,
+            vocab_size: 131072,
+            ctx_len: 1_048_576,
+            rms_eps: 1e-5,
+            layer_norm_eps: 1e-5,
+            n_head: 32,
+            n_kv: 2,
+            head_dim: 128,
+            attn_scale: 1.0 / 128f32.sqrt(),
+            n_attn_layers: 6,
+            ssm_d_inner: 4096,
+            ssm_d_state: 128,
+            ssm_n_group: 8,
+            ssm_n_head: 64,
+            ssm_head_dim: 64,
+            ssm_d_conv: 4,
+            n_mamba_layers: 23,
+            n_ff_dense: 1856,
+            n_expert: 128,
+            k_exp: 6,
+            n_ff_exp: 1856,
+            n_ff_sh: 3712,
+            moe_latent_size: 0,
+            expert_weights_norm: true,
+            expert_weights_scale: 2.5,
+        }
+    }
+
+    #[test]
+    fn tp2_local_dims_partition_lightning() {
+        let cfg = lightning_cfg();
+        for rank in 0..2 {
+            let l = NhLocal::new(rank, 2);
+            assert_eq!(l.d_inner(&cfg) * 2, cfg.ssm_d_inner as usize);
+            assert_eq!(l.d_xbc(&cfg) * 2, cfg.ssm_xbc_dim() as usize);
+            assert_eq!(l.d_in(&cfg) * 2, cfg.ssm_in_proj_dim() as usize);
+            assert_eq!(l.nh(&cfg) * 2, cfg.n_head as usize);
+            assert_eq!(l.nkv(&cfg) * 2, cfg.n_kv as usize);
+            assert_eq!(l.ssm_h(&cfg) * 2, cfg.ssm_n_head as usize);
+            assert_eq!(l.ssm_g(&cfg) * 2, cfg.ssm_n_group as usize);
+            assert_eq!(l.ff_exp(&cfg) * 2, cfg.n_ff_exp as usize);
+            assert_eq!(l.ff_sh(&cfg) * 2, cfg.n_ff_sh as usize);
+            // 928 is 32-element group aligned for Q5_0/Q5_1 expert slices.
+            assert_eq!(l.ff_exp(&cfg) % 32, 0);
+        }
+        let l0 = NhLocal::new(0, 2);
+        let l1 = NhLocal::new(1, 2);
+        assert_ne!(l0.qd(&cfg), 0);
+        assert_eq!(l0.qd(&cfg), l1.qd(&cfg));
     }
 }

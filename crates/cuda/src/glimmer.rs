@@ -172,7 +172,11 @@ fn read_opt_scale(g: &Gguf, weight_name: &str) -> Result<Option<f32>> {
 
 fn gguf_2d_bf16(g: &Gguf, name: &str) -> Result<Vec<u8>> {
     let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing {name}"))?;
-    ensure!(t.dims.len() == 2, "{name}: expected 2D tensor, got {:?}", t.dims);
+    ensure!(
+        t.dims.len() >= 2 && t.dims[2..].iter().all(|&d| d == 1),
+        "{name}: expected 2D tensor, got {:?}",
+        t.dims
+    );
     let cols = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
     let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
@@ -180,7 +184,7 @@ fn gguf_2d_bf16(g: &Gguf, name: &str) -> Result<Vec<u8>> {
     let src = g.tensor_bytes(name)?;
     let scale = read_weight_scale_scalar(g, name)?;
     let mut out = vec![0u8; rows * cols * 2];
-    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16).max(1);
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(64).max(1);
     let rows_per = rows.div_ceil(n_threads).max(1);
     std::thread::scope(|s| {
         for (ti, dst_chunk) in out.chunks_mut(rows_per * cols * 2).enumerate() {

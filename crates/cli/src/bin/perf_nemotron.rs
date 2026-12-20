@@ -46,7 +46,7 @@ fn open_sidecar(g: &Gguf, path: &Path) -> Result<Sidecar> {
 
 fn usage() -> ! {
     eprintln!(
-        "Usage: perf_nemotron --model <MODEL.gguf> [--mtp <MTP.gguf> | --no-mtp] [--ctx 8192] [--chunk 512] [--pp 512] [--n-gen 128] [--device N] [--vulkan] [--prompt TEXT] [--check-cpu-parity] [--verify-mtp-parity] [--ppl FILE] [--max-ppl-tokens 512]"
+        "Usage: perf_nemotron --model <MODEL.gguf> [--mtp <MTP.gguf> | --no-mtp] [--ctx 8192] [--chunk 512] [--tp 1|2] [--devices 0,1] [--pp 512] [--n-gen 128] [--device N] [--vulkan] [--prompt TEXT] [--check-cpu-parity] [--verify-mtp-parity] [--ppl FILE] [--max-ppl-tokens 512]"
     );
     std::process::exit(2);
 }
@@ -66,6 +66,8 @@ fn run_cuda(
     n_gen: usize,
     use_spec: bool,
     device_ord: Option<usize>,
+    tp_size: usize,
+    devices_spec: Option<&str>,
     prompt_arg: Option<&str>,
     ppl_file: Option<&str>,
     max_ppl: usize,
@@ -73,15 +75,30 @@ fn run_cuda(
     verify_mtp: bool,
     t_load: Instant,
 ) -> Result<()> {
-    let mut rt = cuda::NemotronHCuda::open_default(
-        g,
-        sc,
-        ctx as usize,
-        chunk,
-        ext_mtp.map(|(mg, msc)| (mg, msc)),
-        use_spec,
-        device_ord,
-    )?;
+    let mut rt = if tp_size > 1 {
+        anyhow::ensure!(tp_size == 2, "perf_nemotron supports --tp 1 or --tp 2");
+        let devs = cuda::tp::resolve_tp_devices(2, devices_spec)?;
+        let devs: [cuda::runtime::Device; 2] = devs.try_into().map_err(|_| anyhow::anyhow!("--tp 2 requires 2 CUDA devices"))?;
+        cuda::NemotronHRunner::open_tp2(
+            devs,
+            g,
+            sc,
+            ctx as usize,
+            chunk,
+            ext_mtp.map(|(mg, msc)| (mg, msc)),
+            use_spec,
+        )?
+    } else {
+        cuda::NemotronHRunner::open_default(
+            g,
+            sc,
+            ctx as usize,
+            chunk,
+            ext_mtp.map(|(mg, msc)| (mg, msc)),
+            use_spec,
+            device_ord,
+        )?
+    };
     println!(
         "Loaded {} (arch={}, trunk={}L, mamba={}, attn={}, moe={}, latent={}, mtp={} [spec={use_spec}]) in {:.2}s | CUDA {}",
         model_path.file_name().and_then(|s| s.to_str()).unwrap_or("model"),
@@ -285,6 +302,8 @@ fn main() -> Result<()> {
     let max_ppl = flag_u("--max-ppl-tokens", 512);
     let check_cpu = has("--check-cpu-parity");
     let verify_mtp = has("--verify-mtp-parity");
+    let tp_size: usize = flag_s("--tp").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let devices_spec = flag_s("--devices");
 
     let t_load = Instant::now();
     let g = Gguf::open(&model_path)?;
@@ -325,6 +344,8 @@ fn main() -> Result<()> {
             n_gen,
             use_spec,
             device_ord,
+            tp_size,
+            devices_spec.as_deref(),
             prompt_arg.as_deref(),
             ppl_file.as_deref(),
             max_ppl,

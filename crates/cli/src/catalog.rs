@@ -835,16 +835,24 @@ pub const MODELS: &[ModelSpec] = &[
         fixed_gib: 0.70,
         replicated_weight_frac: 0.12,
         supports_vision: false,
-        supports_tp: false,
-        features: "Mamba-2 + NoPE GQA, inline/external MTP, eval_logits_batch",
+        supports_tp: true,
+        features: "Mamba-2 + NoPE GQA, inline/external MTP, eval_logits_batch, TP=2",
         quants: &[
             QuantEntry {
                 name: "Q4_K_M",
-                weights_gib: 22.5,
+                weights_gib: 23.5,
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "default fast 4-bit with inline MTP",
+                notes: "default fast 4-bit with inline MTP; fits 2x 16 GiB at TP=2",
+            },
+            QuantEntry {
+                name: "Q4_0",
+                weights_gib: 17.6,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "official NVIDIA GGUF; external MTP, lowest VRAM at TP=1/2",
             },
             QuantEntry {
                 name: "Q8_0",

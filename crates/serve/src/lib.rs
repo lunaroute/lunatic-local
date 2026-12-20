@@ -48,7 +48,7 @@ pub enum CudaGraph {
     NemoChonk(Box<cuda::NemoChonkCuda>),
     Glimmer(Box<cuda::GlimmerCuda>),
     NemotronH {
-        runner: Box<cuda::NemotronHCuda>,
+        runner: Box<cuda::NemotronHRunner>,
         use_spec: bool,
     },
     NemotronDecision(Box<cuda::NemotronDecisionCuda>),
@@ -1066,15 +1066,30 @@ impl Engine {
                         None
                     };
                     let eff_chunk = chunk.unwrap_or(512);
-                    let nh = cuda::NemotronHCuda::open_default(
-                        &g,
-                        &sc,
-                        ctx as usize,
-                        eff_chunk,
-                        ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
-                        use_spec,
-                        first_cuda_device_ordinal(devices_spec),
-                    )?;
+                    let nh = if tp_size > 1 {
+                        anyhow::ensure!(tp_size == 2, "Nemotron-H CUDA supports --tp 1 or --tp 2, got --tp {tp_size}");
+                        let devs = cuda::tp::resolve_tp_devices(2, devices_spec)?;
+                        let devs: [cuda::runtime::Device; 2] = devs.try_into().map_err(|_| anyhow::anyhow!("--tp 2 requires 2 CUDA devices"))?;
+                        cuda::NemotronHRunner::open_tp2(
+                            devs,
+                            &g,
+                            &sc,
+                            ctx as usize,
+                            eff_chunk,
+                            ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                            use_spec,
+                        )?
+                    } else {
+                        cuda::NemotronHRunner::open_default(
+                            &g,
+                            &sc,
+                            ctx as usize,
+                            eff_chunk,
+                            ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                            use_spec,
+                            first_cuda_device_ordinal(devices_spec),
+                        )?
+                    };
                     let mut extra_stops = Vec::new();
                     if let Ok(v) = tok.encode("<|im_end|>") {
                         if v.len() == 1 {

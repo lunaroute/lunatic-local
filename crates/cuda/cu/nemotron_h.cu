@@ -1211,7 +1211,7 @@ LF_DEV void nt_moe_up_relu2_batch_impl(const QscMoeArgs& a) {
             float r = fmaxf(s_out[wid][lane], 0.f);
             float v = r * r; // ReLU^2!
             float amax = lf_warp_max(v);
-            float d = amax / 127.f;
+            float d = amax * (1.f / 127.f);
             float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
             int q = max(-127, min(127, __float2int_rn(v * inv)));
             a.mid_q8[(int64_t)pid * a.inter + col] = (int8_t)q;

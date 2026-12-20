@@ -35,6 +35,8 @@ pub mod nemotron_asr;
 pub mod nemotron_decision;
 #[cfg(feature = "cuda")]
 pub mod nemotron_h;
+pub mod nemotron_h_runner;
+pub use nemotron_h_runner::NemotronHRunner;
 #[cfg(feature = "cuda")]
 pub mod nemotron_transcribe;
 #[cfg(feature = "cuda")]

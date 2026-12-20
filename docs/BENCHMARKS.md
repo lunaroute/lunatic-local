@@ -348,7 +348,7 @@ At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out 
 
 ## Benchmarks (NVIDIA GeForce RTX 5060 Ti 16GB — 1× 16 GB `TP=1` & 2× 32 GB PCIe `TP=2`, `sm_120a` CUDA)
 
-Measured on `2× NVIDIA GeForce RTX 5060 Ti 16GB` (`16,311 MiB` GDDR7 @ `448 GB/s` each, `sm_120a`, `36 SMs`, `32 MiB L2`, cross-socket `SYS` PCIe x8 `HostMappedPush`, driver `580.126.09`, CUDA `13.0.48`, `GLIBC <= 2.34`, `0` `compute-sanitizer --tool racecheck` hazards, `STACK:0` on `sm_120a + sm_86`) vs clean upstream `llama.cpp` `5e2a182` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`). Full architecture notes & per-quant breakdowns in [`docs/superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md`](./superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md) and step-by-step recipes ([Qwen4](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md), [Flint v1.1](../recipes/flint-v1.1/flint-v1.1-rtx5060ti.md), [Inkling-2-Mini](../recipes/inkling-2-mini/inkling-2-mini-rtx5060ti.md), [Qwen3.5](../recipes/qwen35-27b/qwen35-27b-rtx5060ti.md)):
+Measured on `2× NVIDIA GeForce RTX 5060 Ti 16GB` (`16,311 MiB` GDDR7 @ `448 GB/s` each, `sm_120a`, `36 SMs`, `32 MiB L2`, cross-socket `SYS` PCIe x8 `HostMappedPush`; first pass driver `580.126.09`, CUDA `13.0.48`, `GLIBC <= 2.34`; Glimmer/Nemotron pass driver `615.71.09`, CUDA `13.2`) vs clean upstream `llama.cpp` `5e2a182` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`). Full architecture notes & per-quant breakdowns in [`docs/superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md`](./superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md) and [`docs/superpowers/specs/2026-12-21-rtx5060ti-glimmer-nemotron-benchmarks.md`](./superpowers/specs/2026-12-21-rtx5060ti-glimmer-nemotron-benchmarks.md), plus step-by-step recipes ([Qwen4](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md), [Flint v1.1](../recipes/flint-v1.1/flint-v1.1-rtx5060ti.md), [Inkling-2-Mini](../recipes/inkling-2-mini/inkling-2-mini-rtx5060ti.md), [Qwen3.5](../recipes/qwen35-27b/qwen35-27b-rtx5060ti.md), [Muse Glimmer 1.5](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5060ti.md), [Nemotron 3/3.5](../recipes/nemotron-3.5/nemotron-3.5-rtx5060ti.md)):
 
 | Model Family | GPUs | Quant / Checkpoint | `pp512` (t/s) | `pp2048` (t/s) | `tg` Plain | `tg` Spec | `llama.cpp` `tg` | Speedup | Long-Ctx NIAH | VRAM / Card |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---|---:|
@@ -361,6 +361,14 @@ Measured on `2× NVIDIA GeForce RTX 5060 Ti 16GB` (`16,311 MiB` GDDR7 @ `448 GB/
 | **Inkling-2-Mini** (`26.1B`) | `2×` | GGUF `UD-IQ4_XS` / **HF + `mtp`** | **2,770** / **3,203** | **3,657** / **4,052** | **111.0** / **111.3** | **217.4** / **251.0** | 34.8 *(OOM spill)* | **6.25×** / **7.21×** | **124K PASS** (`126.1 t/s` @ 121K) | 10.1 / 10.8 GiB |
 | **Qwen3.5** (`9B` / `27B`) | `1×` | `9B Q8_0` / `27B UD-IQ2_XXS..Q3_K_S` | **3,478** / **1,038** | 3,381 / **1,009** | **47.5** / **41.0–33.1** | — | 47.1 / 34.6–30.6 | **+0.9%** / **+8.2%..+18.5%** | — | 8.7 / 9.3–12.8 GiB |
 | **Qwen3.5-27B** (`26.9B`) | `2×` | `IQ4_XS` / `Q4_K_M` / `Q6_K` | **1,439** / **1,301** / **1,057** | 1,534 / 1,382 / 1,122 | **49.0** / **44.3** / **34.6** | — | 26.8 / 24.2 / 18.6 | **1.83×–1.86×** | **114K PASS** (`IQ4_XS`) | 8.3 / 9.1 / 11.6 GiB |
+| **Muse Glimmer 1.5 30B** | `1×` | `UD-IQ2_XS` (+ Q4_K_M DFlash-2) | **1,068.3** | — | **33.2** | **51.3** *(DFlash-2)* | — | — | — | 11.5 / 13.7 GiB |
+| **Muse Glimmer 1.5 30B** | `1×` | `UD-Q3_K_XL` | **1,156.4** | — | **28.0** | — | — | — | — | 13.8 GiB |
+| **Muse Glimmer 1.5 30B** | `2×` | **`INT4-Q4_K` + DFlash-2** | **1,349.3** | — | **52.6** | **256.6** *(DFlash-2)* | — | — | — | 11.5 / 7.4 GiB |
+| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | **`Q4_0` + MTP** | **1,910.8** | — | **158.0** | **219–249** *(MTP)* | — | — | — | 9.7 GiB *(10.1 @ 128K)* |
+| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | **`UD-Q4_K_M` (inline MTP)** | **1,704.1** | — | **150.6** | **197–235** *(MTP)* | — | — | — | 12.4 GiB |
+| **Nemotron-3-Nano-4B** | `1×` | `Q4_K_M` | **5,859.1** | — | **135.6** | — | — | — | — | 3.4 GiB |
+| **Nemotron-3-Nano-4B** | `2×` | `Q4_K_M` | 4,045.9 | — | 192.2 | — | — | — | — | 2.1 GiB |
+| **Nemotron-3.5-Decision-8B** | `1×` | `Q4_K_M` | — | — | 96 ms `/v1/decisions` | — | — | — | — | 5.1 GiB |
 
 ## Benchmarks (NVIDIA GeForce RTX 3090 — 1× 24 GB `TP=1` & 2× 48 GB PCIe-Only `TP=2`, `sm_86` CUDA)
 
