@@ -318,7 +318,7 @@ curl -fsS http://127.0.0.1:8080/v1/decisions \
 
 ## 4. Direct CLI Speculative Decoding & Benchmarking (`perf_graph` / `perf_inkling` / `perf_nemotron`)
 
-**Source builds only:** [Glimmer 1.5 on Linux Intel B390](recipes/glimmer-1.5-arc-b390.md) uses `cargo build --release --locked --bin perf_glimmer`. Use the official INT4 Q4_K GGUF and `--prompt` for raw text or `--ids` for verbatim token IDs. `--dflash FILE` and `--xmx` are separate opt-ins. Do not use `serve`, `info`, `catalog` or `probe` to infer support for this experimental benchmark.
+**Linux Intel B390, source builds only:** build `cargo build --release --locked --bin perf_glimmer_xe` for the [Glimmer 1.5 INT4 Xe benchmark](recipes/glimmer-1.5-arc-b390.md). This is separate from `perf_glimmer` and the Metal `glimmer` command. Pass `--model` with Meta's official Q4_K GGUF and `--prompt` or `--ids`. `--dflash FILE` enables confidence-based verification; `--xmx` separately enables FP16 prefill, which can change close predictions. Compare tokens with the same prefill mode. [Saved inputs and results](recipes/glimmer-1.5-arc-b390-2026-12-19.json) cover greedy text only, not Intel `serve`, `info`, `catalog`, `probe` or vision support. Muse Inference has no measured Intel baseline.
 
 When benchmarking raw silicon speed or running standalone batch generation without HTTP:
 

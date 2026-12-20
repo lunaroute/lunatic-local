@@ -640,6 +640,20 @@ notes, Intel Xe3 fixes & multi-context-length sweeps (`512 → 125K`) in
 and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md),
 [Qwen 3.5 / 3.6 + Vision](../recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
 
+### Muse Glimmer 1.5 30B INT4 on Arc B390
+
+[December 19 snapshot and reproduction commands](../recipes/glimmer-1.5-arc-b390.md) · [60 measurements, prompt IDs and output hashes](../recipes/glimmer-1.5-arc-b390-2026-12-19.json). Linux 7.3.6, Meta Q4_K, 8K context, single-user greedy text, three runs per cell. The source-only Intel harness is now `perf_glimmer_xe`, separate from the Radeon `perf_glimmer` above. The table reports median decode tok/s, not prompt or HTTP throughput.
+
+| Prompt → output tokens | llama.cpp plain | Xe plain | llama.cpp DFlash-2 | Xe DFlash-2 |
+|---|---:|---:|---:|---:|
+| Code 16 → 64 | 5.48 | 6.55 | 11.03 | 14.17 |
+| Prose 19 → 64 | 6.24 | 6.58 | 7.36 | 12.72 |
+| README 512 → 64 | 6.25 | 6.18 | 13.47 | 15.50 |
+| Retrieval 2,333 → 43 | 6.32 | 4.30 | 18.99 | 21.76 |
+| Code 16 → 256 | 6.42 | 6.45 | 15.95 | 16.83 |
+
+Xe DFlash-2 matched all 1,473 Xe plain output IDs. Against llama.cpp, the first three cases matched throughout; retrieval differed at token 43 and sustained code at token 100. Faster speculative decode did not always mean faster completion: retrieval took about 12.24 s including prefill vs 9.54 s for llama.cpp. [Meta Muse Inference](https://github.com/meta-models/muse-inference) does not list Intel GPU support; no direct speed comparison was made.
+
 ### Qwen4-35B-A3B (`UD-IQ4_XS`, 35B MoE + 20.5B SSD PLE + 2B MTP, `qwen4exp`, 2.65 GB active/tok)
 
 Measured on the same Core Ultra X7 358H / Arc B390 (`ttm.pages_limit=5997757` -> 23.16 GiB Vulkan heap,

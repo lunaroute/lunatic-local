@@ -1,13 +1,13 @@
 # Muse Glimmer 1.5 30B INT4 — Linux Intel Arc B390
 
-`perf_glimmer` runs single-user greedy text completions on Vulkan with Intel Xe SIMD32 and SIMD16 XMX. It is a source benchmark, not a chat server. No projector, tool parsing, sampling or automatic draft discovery. Use [Meta's official GGUF export](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), not Q4_K_M or NVFP4.
+`perf_glimmer_xe` runs single-user greedy text completions on Vulkan with Intel Xe SIMD32 and SIMD16 XMX. It is a source benchmark, not a chat server. No projector, tool parsing, sampling or automatic draft discovery. Use [Meta's official GGUF export](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), not Q4_K_M or NVFP4.
 
 ```bash
-cargo build --release --locked --bin perf_glimmer
+cargo build --release --locked --bin perf_glimmer_xe
 dir="$PWD/models/Muse-Glimmer-1.5-30B-GGUF"
 export GLIMMER="$dir/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
 export GLIMMER_DRAFT="$dir/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
-b=target/release/perf_glimmer
+b=target/release/perf_glimmer_xe
 p='Write Python code for a stable merge sort and include examples and unit tests.'
 "$b" --model "$GLIMMER" --prompt "$p" --ctx 8192 --gen 64 --repeat 3
 "$b" --model "$GLIMMER" --prompt "$p" --ctx 8192 --gen 64 --repeat 3 --dflash "$GLIMMER_DRAFT"
@@ -22,7 +22,11 @@ p='Write Python code for a stable merge sort and include examples and unit tests
 
 ## B390 benchmark — 2026-12-19
 
-[Inputs and all 60 measurements](glimmer-1.5-arc-b390-2026-12-19.json) · Lunatic `b8af11f` vs llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` on Intel Arc B390 Xe3 UMA, Linux 7.3.6-17-omarchy. Official target and draft, context 8192, one user, greedy, three sequential requests per cell in a fresh process, no prompt reuse. Each engine ran separately, llama.cpp first. The first request is included in each median; model load is not. Native here means `perf_glimmer`, not an HTTP server. DFlash-2 is opt-in in both engines.
+[Inputs and all 60 measurements](glimmer-1.5-arc-b390-2026-12-19.json) · Lunatic `b8af11f` vs llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` on Intel Arc B390 Xe3 UMA, Linux 7.3.6-17-omarchy. Official target and draft, context 8192, one user, greedy, three sequential requests per cell in a fresh process, no prompt reuse. Each engine ran separately, llama.cpp first. The first request is included in each median; model load is not. Native here means the Xe harness at `b8af11f`, not an HTTP server. DFlash-2 is opt-in in both engines.
+
+**Version note:** The snapshot predates integration with upstream `cb8c05d`. At `b8af11f` the Xe binary was named `perf_glimmer`; on the integrated branch use `perf_glimmer_xe`. The separate upstream `perf_glimmer` uses a different CLI and graph. The Xe harness uses adjacent-pair rotation for local target attention and split-half rotation for the 16-row DFlash-2 assistant. Do not apply the target's rotary layout to the assistant: output parity alone will not catch the resulting loss of draft acceptance.
+
+**Integration check (`3f378cb`).** Replaying all five cases three times per Xe mode after the upstream merge reproduced every saved output hash and every DFlash round count. Xe draft decode medians in table order were 13.35, 12.72, 15.54, 21.73 and 20.81 tok/s. This was an Xe-only recheck, not a new paired comparison. The original results below remain unchanged.
 
 **Median decode tokens/s** (excludes first token). The last two columns give the first request alone, not a cold disk load.
 
@@ -85,9 +89,9 @@ In a separate experiment, after one warm-up per prompt, alternating separate and
 ## Recheck
 
 ```bash
-cargo test --release --locked -p model --lib glimmer -- --include-ignored --test-threads=1
+cargo test --release --locked -p model --lib glimmer_xe -- --include-ignored --test-threads=1
 cargo test --release --locked -p kernels --test qwen4_ops -- --test-threads=1
-cargo test --release --locked -p lunatic-local --test glimmer -- --include-ignored --test-threads=1
+cargo test --release --locked -p lunatic-local --test glimmer_xe -- --include-ignored --test-threads=1
 ```
 
-For a reference use llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` with `-dev Vulkan0 -ngl all -fa on -c 8192 -np 1 --no-mmproj --fit off`. For speculative runs add `--spec-type draft-dflash2 -md "$GLIMMER_DRAFT" -ngld all`. Submit verbatim token arrays to `/completion` with `temperature: 0`, `cache_prompt: false`, `return_tokens: true`, `ignore_eos: true`, `seed: 42`, `n_predict` equal to the row's output count. Confirm `cache_n: 0` and the full `prompt_n`. Compare against both plain and default speculative settings. [Muse Inference](https://dev.meta.ai/docs/muse-glimmer/muse-inference) does not list an Intel GPU backend; this is not a performance comparison with that engine.
+For a reference use llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` with `-dev Vulkan0 -ngl all -fa on -c 8192 -np 1 --no-mmproj --fit off`. For speculative runs add `--spec-type draft-dflash2 -md "$GLIMMER_DRAFT" -ngld all`. Submit verbatim token arrays to `/completion` with `temperature: 0`, `cache_prompt: false`, `return_tokens: true`, `ignore_eos: true`, `seed: 42`, `n_predict` equal to the row's output count. Confirm `cache_n: 0` and the full `prompt_n`. Compare against both plain and default speculative settings. [Meta Muse Inference](https://github.com/meta-models/muse-inference) lists Apple Silicon, NVIDIA CUDA and AMD ROCm, not Intel Vulkan. The B390 can run this Xe harness, but the results establish no speed advantage over Muse Inference.

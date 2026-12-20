@@ -43,6 +43,7 @@
 | **Apple M4 Max (Metal 4)** | `/v1/systemone` multi-question decisions | **194 ms** (`Q=5`) · **93.3%** Decision-8B | **3.5–5.0× faster** than sequential (bit-identical, `BAT = 100.0`) |
 | **Apple M4 (16 GB, Metal 4)** | Qwen3.5-4B (`IQ4_XS`) · Hy-MT3-1.8B (`Q4_K_M`) | **96.2 GB/s** · **278 tok/s** batched translate | **99.8%** of M4's physical DRAM ceiling (`96.4 GB/s`) |
 | **NVIDIA RTX 5090 (CUDA)** | Qwen4-35B-A3B (`DFlash2`) | **1,130 tok/s** `c=1` · **6,511 tok/s** `c=64` | Zero `cuBLAS` / `NCCL` · 64-stream batched speculative decode |
+| **Intel Arc B390 (Vulkan)** | [Muse Glimmer 1.5 30B INT4](recipes/glimmer-1.5-arc-b390.md) · source-only Xe harness | **14.17 tok/s** DFlash-2 · **6.55 tok/s** plain | Merge sort, 16 input / 64 output; [60-run comparison and limits](docs/BENCHMARKS.md#muse-glimmer-15-30b-int4-on-arc-b390) |
 | **Intel Arc B390 (Vulkan)** | Decode bandwidth · Qwen3.6 / Flint burst | **103.5 GB/s** · **73–108 tok/s** | **1.26× `llama.cpp`** (`82 GB/s`) · **2.2–2.4×** over plain decode |
 | **AMD RDNA 3.5 (Vulkan)** | Inkling-2-Mini (`UD-IQ4_XS`, 890M) | **657 tok/s** prefill · **24.6–127 tok/s** decode | **3.0× `llama.cpp` ROCm/Vulkan** prefill (`218–232 tok/s`) · **1.56–1.77×** cold decode |
 | **AMD RDNA 3.5 (Vulkan)** | Muse Glimmer 1.5 30B (`Q4_K` + DFlash-2, 890M) | **137.9 tok/s** prefill · **18.57 tok/s** DFlash-2 (`5.34` M=1) | **93.17% of raw DRAM ceiling** (`73.70 / 79.10 GB/s`, `94.15%` verify) · **3.50×** over M=1 |
