@@ -20,6 +20,7 @@ layout(binding = 1) buffer B1v4 { vec4 v4[]; } b1v4;
 layout(binding = 1) buffer B1u { uint  u[]; } b1u;
 layout(binding = 2) buffer B2f { float f[]; } b2f;
 layout(binding = 2) buffer B2v4 { vec4 v4[]; } b2v4;
+layout(binding = 2) buffer B2u { uint  u[]; } b2u;
 layout(binding = 3) buffer B3f { float f[]; } b3f;
 layout(binding = 3) buffer B3u { uint  u[]; } b3u;
 layout(binding = 3) buffer B3i { int   i[]; } b3i;
@@ -77,6 +78,15 @@ float warp_sum(float v) {
     return v;
 }
 
+float ink_tanh(float x) {
+    float a = abs(x), e = exp(-2.0 * a);
+    return (x >= 0.0) ? ((1.0 - e) / (1.0 + e)) : ((e - 1.0) / (1.0 + e));
+}
+float ink_sigmoid(float x) {
+    float a = abs(x), e = exp(-a);
+    float r = e / (1.0 + e);
+    return (x >= 0.0) ? (1.0 - r) : r;
+}
 float warp_max(float v) {
     v = max(v, subgroupShuffleXor(v, 16u));
     v = max(v, subgroupShuffleXor(v, 8u));
@@ -529,8 +539,8 @@ void main() {
                 if (m_base >= n_tok) { break; }
                 for (uint i = 0u; i < 4u; ++i) {
                     uint idx = ty * 65u + tx + i * 16u;
-                    sh_f32_w[idx] = tanh(g[i][sp]);
-                    sh_f32_u[idx] = tanh(f[i][sp]);
+                    sh_f32_w[idx] = ink_tanh(g[i][sp]);
+                    sh_f32_u[idx] = ink_tanh(f[i][sp]);
                 }
                 barrier();
                 uint m_lim = min(16u, n_tok - m_base);
@@ -570,7 +580,7 @@ void main() {
             if (sub_lane == 0u) {
                 float cv = b3f.f[m * cur_stride + pc.a1 + row];
                 float mv = b4f.f[m * msg_stride + pc.a2 + row];
-                b5f.f[m * dst_stride + pc.a3 + row] = (cv - tanh(f_acc) * cv) + tanh(g_acc) * mv;
+                b5f.f[m * dst_stride + pc.a3 + row] = (cv - ink_tanh(f_acc) * cv) + ink_tanh(g_acc) * mv;
             }
         }
         return;
@@ -750,7 +760,7 @@ void main() {
         uint g = gl_WorkGroupID.x * 8u + warp;
         if (g >= pc.a0) { return; }
         uint i = g * 32u + lane;
-        float val = b0f.f[i] * (1.0 / (1.0 + exp(-b1f.f[i])));
+        float val = b0f.f[i] * ink_sigmoid(b1f.f[i]);
         warp_quant_store_b3_b4(val, g, g);
         return;
     }
@@ -763,10 +773,10 @@ void main() {
         uint o_base = tok_m * pc.a2;
         uint i0 = lane, i1 = lane + 32u, i2 = lane + 64u, i3 = lane + 96u;
         bool hb = pc.a1 != 0u;
-        float p0 = (i0 < n_exp) ? 1.0 / (1.0 + exp(-b0f.f[r_base + i0])) : 0.0;
-        float p1 = (i1 < n_exp) ? 1.0 / (1.0 + exp(-b0f.f[r_base + i1])) : 0.0;
-        float p2 = (i2 < n_exp) ? 1.0 / (1.0 + exp(-b0f.f[r_base + i2])) : 0.0;
-        float p3 = (i3 < n_exp) ? 1.0 / (1.0 + exp(-b0f.f[r_base + i3])) : 0.0;
+        float p0 = (i0 < n_exp) ? ink_sigmoid(b0f.f[r_base + i0]) : 0.0;
+        float p1 = (i1 < n_exp) ? ink_sigmoid(b0f.f[r_base + i1]) : 0.0;
+        float p2 = (i2 < n_exp) ? ink_sigmoid(b0f.f[r_base + i2]) : 0.0;
+        float p3 = (i3 < n_exp) ? ink_sigmoid(b0f.f[r_base + i3]) : 0.0;
         float s0 = (i0 < n_exp) ? (p0 + (hb ? b1f.f[i0] : 0.0)) : -3.4e38;
         float s1 = (i1 < n_exp) ? (p1 + (hb ? b1f.f[i1] : 0.0)) : -3.4e38;
         float s2 = (i2 < n_exp) ? (p2 + (hb ? b1f.f[i2] : 0.0)) : -3.4e38;
@@ -883,10 +893,11 @@ void main() {
         uint n_ff = pc.a0;
         uint i = g * 32u + lane;
         uint base = slot * (2u * n_ff);
-        float gv = b0f.f[base + i];
-        float uv = b0f.f[base + n_ff + i];
-        float act = pc.f0 * tanh(gv / pc.f0) * (1.0 / (1.0 + exp(-gv)));
-        float lin = (pc.f1 > 0.0) ? (pc.f1 * tanh(uv / pc.f1)) : uv;
+        float expert_scale = (pc.a2 != 0u) ? b1f.f[b2u.u[slot]] : 1.0;
+        float gv = b0f.f[base + i] * expert_scale;
+        float uv = b0f.f[base + n_ff + i] * expert_scale;
+        float act = pc.f0 * ink_tanh(gv / pc.f0) * ink_sigmoid(gv);
+        float lin = (pc.f1 > 0.0) ? (pc.f1 * ink_tanh(uv / pc.f1)) : uv;
         uint q8_blk = slot * pc.a1 + g;
         warp_quant_store_b3_b4(act * lin, q8_blk, q8_blk);
         return;
@@ -922,7 +933,7 @@ void main() {
         for (uint i = gl_WorkGroupID.x * 256u + t; i < n; i += stride) {
             float v = b0f.f[lbase + i];
             if (pc.a1 != 0u && pc.f0 > 0.0) {
-                v = pc.f0 * tanh(v / pc.f0);
+                v = pc.f0 * ink_tanh(v / pc.f0);
                 b0f.f[lbase + i] = v;
             }
             if (v > best) { best = v; bi = i; }

@@ -224,6 +224,7 @@ pub struct Gpu {
     pub coopmat: CoopMatCaps,
     pub coopmat_modes: Vec<String>,
     pub allocated: AtomicU64,
+    residency_checked: AtomicU64,
 }
 
 unsafe impl Send for Gpu {}
@@ -462,6 +463,7 @@ impl Gpu {
             coopmat,
             coopmat_modes,
             allocated: AtomicU64::new(0),
+            residency_checked: AtomicU64::new(0),
         })
     }
 
@@ -686,6 +688,28 @@ impl Gpu {
     /// Check after allocating scratch: pinned allocations reduce the import budget.
     pub fn nonresident_import_bytes(&self) -> u64 {
         unsafe { lmtl_nonresident_import_bytes(self.dev.raw) }
+    }
+
+    /// Metal 4 accesses imported buffers by raw address, so a model whose
+    /// weights do not fit in the residency working set silently reads zeros.
+    pub fn ensure_imports_resident(&self, owner: &str) -> Result<()> {
+        if !self.has_metal4() {
+            return Ok(());
+        }
+        let used = self.allocated.load(std::sync::atomic::Ordering::Relaxed);
+        if self.residency_checked.load(std::sync::atomic::Ordering::Relaxed) == used {
+            return Ok(());
+        }
+        let missing = self.nonresident_import_bytes();
+        if missing != 0 {
+            bail!(
+                "{owner}: {:.0} MiB of model weights are outside the Metal working set ({:.2} GiB available); refusing to run with silently unreadable weights. Reduce --ctx or --slots, choose a smaller quantization, or increase the wired memory limit.",
+                missing as f64 / (1u64 << 20) as f64,
+                self.device_local_heap_bytes() as f64 / (1u64 << 30) as f64,
+            );
+        }
+        self.residency_checked.store(used, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Feed `ds4`-style decayed routing/miss hotness updates to `MTLResidencySet` window pinning.
@@ -948,6 +972,7 @@ impl Gpu {
     }
 
     pub fn run_items(&self, items: &[Item], iters: u32) -> Result<f64> {
+        self.ensure_imports_resident("Metal")?;
         let ops: Vec<LmtlOp> = items.iter().map(|it| Self::item_to_op(it, true)).collect();
         let mut mean_secs = 0.0f64;
         let mut err = [0 as c_char; 1024];
@@ -998,6 +1023,7 @@ impl Gpu {
     }
 
     pub fn submit_recorded(&self, rec: &RecordedCmd) -> Result<f64> {
+        self.ensure_imports_resident("Metal")?;
         let mut secs = 0.0f64;
         let mut err = [0 as c_char; 1024];
         let rc = unsafe {

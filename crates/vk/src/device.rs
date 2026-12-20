@@ -395,6 +395,11 @@ impl Gpu {
     }
 
     /// Total GPU-addressable memory across all Vulkan heaps in bytes.
+    /// Non-Metal backends have no MTLResidencySet eviction path.
+    pub fn ensure_imports_resident(&self, _owner: &str) -> Result<()> {
+        Ok(())
+    }
+
     pub fn total_heap_bytes(&self) -> u64 {
         (0..self.mem_props.memory_heap_count as usize)
             .map(|i| self.mem_props.memory_heaps[i].size)

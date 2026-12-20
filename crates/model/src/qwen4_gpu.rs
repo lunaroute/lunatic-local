@@ -2391,6 +2391,7 @@ impl Qwen4Gpu {
         // Boost Metal `MTLResidencySet` hotness of active trunk weights (`keep`) so expert windows stay prioritized!
         let hot_touches: Vec<(&Buf, u32)> = keep.iter().map(|b| (b, 4u32)).collect();
         gpu.note_buf_hotness(&hot_touches, 0);
+        gpu.ensure_imports_resident("Qwen4")?;
 
         let mut this = Self {
             cfg: cfg.clone(),
