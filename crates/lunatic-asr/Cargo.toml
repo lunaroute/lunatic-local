@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Lean embeddable GPU ASR library (Cohere Transcribe 2.0, Nemotron 3.5 ASR, Whisper Large v3) for macOS Metal, Linux Vulkan, and NVIDIA CUDA"
+description = "Lean embeddable ASR library (Cohere Transcribe 2.0 on CPU/Metal/Vulkan/CUDA, Nemotron 3.5 ASR, Whisper Large v3)"
 
 [features]
 default = ["gpu"]

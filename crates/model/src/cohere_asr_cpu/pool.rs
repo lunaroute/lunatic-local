@@ -55,6 +55,7 @@ impl Pool {
         Ok(Self { workers, done_rx, threads })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn threads(&self) -> usize {
         self.threads
     }

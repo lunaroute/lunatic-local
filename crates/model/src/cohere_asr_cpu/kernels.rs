@@ -244,6 +244,7 @@ pub(crate) fn gemv_scalar(mat: &PackedMat, x: &[f32], y: &mut [f32]) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn dequant_block(
     fmt: WeightFmt,
     codes: &[u8],
