@@ -4,6 +4,7 @@ pub mod asr_cache;
 pub mod blocks;
 pub mod burst_draft;
 pub mod cohere_asr;
+pub mod cohere_asr_cpu;
 #[cfg(feature = "vulkan")]
 pub mod cohere_asr_gpu;
 pub mod cohere_audio;
