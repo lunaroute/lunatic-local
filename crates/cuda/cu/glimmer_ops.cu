@@ -338,6 +338,55 @@ extern "C" __global__ __launch_bounds__(512, 3) void gl_embed_unweighted_rmsnorm
     const bf16_t* erow = a.embed_w + (int64_t)tok * a.dim;
     float* hrow = a.h + (int64_t)row * a.dim;
 
+    if (bdim == 512 && a.dim <= 8192 && (a.dim & 7) == 0) {
+        __shared__ __align__(16) bf16_t s_row[8192];
+        int n8 = a.dim >> 3;
+        const uint4* erow8 = (const uint4*)erow;
+        for (int base = tid; base < n8; base += 1024) {
+            int b1 = base + 512;
+            uint4 u0 = __ldg(erow8 + base);
+            uint4 u1 = (b1 < n8) ? __ldg(erow8 + b1) : make_uint4(0u, 0u, 0u, 0u);
+            ((uint4*)s_row)[base] = u0;
+            if (b1 < n8) ((uint4*)s_row)[b1] = u1;
+        }
+        __syncthreads();
+        float ss_e = 0.f;
+        for (int i = tid; i < a.dim; i += bdim) {
+            float v = lf_bf(s_row[i]);
+            ss_e += v * v;
+        }
+        ss_e = lf_warp_sum(ss_e);
+        if (lane == 0) sm0[wid] = ss_e;
+        __syncthreads();
+        float tot_e = 0.f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) tot_e += sm0[w];
+        float sc_e = rsqrtf(tot_e / (float)a.dim + a.pre_eps);
+        float ss_h = 0.f;
+        for (int i = tid; i < a.dim; i += bdim) {
+            float hv = lf_bf(s_row[i]) * sc_e;
+            hrow[i] = hv;
+            ss_h += hv * hv;
+        }
+        ss_h = lf_warp_sum(ss_h);
+        if (lane == 0) sm1[wid] = ss_h;
+        __syncthreads();
+        float tot_h = 0.f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) tot_h += sm1[w];
+        float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+        int n_b32 = a.dim >> 5;
+        int64_t r_elem = (int64_t)row * a.dim;
+        int64_t r_ds = (int64_t)row * (a.dim >> 4);
+        for (int b32 = wid; b32 < n_b32; b32 += n_warps) {
+            int col = b32 * 32 + lane;
+            float v = hrow[col] * sc_h * __ldg(a.pre_norm_w + col);
+            gl_warp_store_bf16_q8(v, r_elem + b32 * 32, r_ds + b32 * 2, a.out_bf16, a.out_q8, a.out_ds);
+        }
+        lf_pdl_launch();
+        return;
+    }
+
     float ss_e = 0.f;
     for (int i = tid; i < a.dim; i += bdim) {
         float v = lf_bf(erow[i]);
@@ -2416,6 +2465,7 @@ extern "C" __global__ __launch_bounds__(64, 8) void gl_logit_argmax_stage2(const
 extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_init_block(const __grid_constant__ GlimmerDf2Args a) {
     lf_pdl_wait();
     __shared__ float sm[8];
+    __shared__ __align__(16) bf16_t s_row[8192];
     int row = (int)blockIdx.x;
     int m = a.i0;
     int dim = a.i1;
@@ -2428,19 +2478,55 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_init_block(const __g
     const bf16_t* embed_w = (const bf16_t*)a.p1;
     float* hrow = ((float*)a.p2) + (int64_t)row * dim;
     const float* norm_w = (const float*)a.p3;
-    uint32_t tok = (row == 0) ? frame[1] : (uint32_t)a.i2;
-    const bf16_t* erow = embed_w + (int64_t)tok * dim;
-
-    float ss = 0.f;
-    for (int i = tid; i < dim; i += 256) {
-        float v = lf_bf(erow[i]);
-        hrow[i] = v;
-        ss += v * v;
+    const bf16_t* erow;
+    if (row == 0) {
+        uint32_t tok = frame[1];
+        erow = embed_w + (int64_t)tok * dim;
+    } else {
+        erow = (const bf16_t*)a.p7;
     }
-    ss = lf_warp_sum(ss);
-    if (lane == 0) sm[wid] = ss;
-    __syncthreads();
-    float sc = rsqrtf((sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7]) / (float)dim + a.f0);
+
+    float sc;
+    if (dim <= 8192 && (dim & 7) == 0) {
+        int n8 = dim >> 3;
+        const uint4* erow8 = (const uint4*)erow;
+        int base = tid;
+        uint4 u0 = (base < n8) ? __ldg(erow8 + base) : make_uint4(0u, 0u, 0u, 0u);
+        int i1 = base + 256;
+        uint4 u1 = (i1 < n8) ? __ldg(erow8 + i1) : make_uint4(0u, 0u, 0u, 0u);
+        int i2 = base + 512;
+        uint4 u2 = (i2 < n8) ? __ldg(erow8 + i2) : make_uint4(0u, 0u, 0u, 0u);
+        int i3 = base + 768;
+        uint4 u3 = (i3 < n8) ? __ldg(erow8 + i3) : make_uint4(0u, 0u, 0u, 0u);
+        if (base < n8) ((uint4*)s_row)[base] = u0;
+        if (i1 < n8) ((uint4*)s_row)[i1] = u1;
+        if (i2 < n8) ((uint4*)s_row)[i2] = u2;
+        if (i3 < n8) ((uint4*)s_row)[i3] = u3;
+        __syncthreads();
+        float ss = 0.f;
+        for (int i = tid; i < dim; i += 256) {
+            float v = lf_bf(s_row[i]);
+            hrow[i] = v;
+            ss += v * v;
+        }
+        ss = lf_warp_sum(ss);
+        if (lane == 0) sm[wid] = ss;
+        __syncthreads();
+        float tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
+        sc = rsqrtf(tot / (float)dim + a.f0);
+    } else {
+        float ss = 0.f;
+        for (int i = tid; i < dim; i += 256) {
+            float v = lf_bf(erow[i]);
+            hrow[i] = v;
+            ss += v * v;
+        }
+        ss = lf_warp_sum(ss);
+        if (lane == 0) sm[wid] = ss;
+        __syncthreads();
+        float tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
+        sc = rsqrtf(tot / (float)dim + a.f0);
+    }
 
     int n_b32 = dim >> 5;
     int64_t r_elem = (int64_t)row * dim;

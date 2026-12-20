@@ -1460,7 +1460,9 @@ impl QscLinear {
                 // Target ~2 CTAs/SM (`gn128 * split_k ≈ 2 * sm_count`) on >=128-SM Blackwell parts so narrow
                 // attention projections (`w_o`, `qkv`) keep enough warps in flight; keep old heuristic on smaller SMs.
                 let want_sk = if kernels.sm_count >= 128 {
-                    kernels.sm_count.saturating_mul(2).div_ceil(gn128.max(1)).clamp(1, max_sk)
+                    // Target ~2 CTAs/SM (`gn128 * split_k ≈ 2 * sm_count`, min 2 splits for large `lm_head` grids).
+                    let sk = kernels.sm_count.saturating_mul(2).div_ceil(gn128.max(1)).clamp(1, max_sk);
+                    sk.max(2.min(max_sk))
                 } else if gn32 < kernels.sm_count.saturating_mul(2) {
                     4u32.min(max_sk)
                 } else if gn32 < kernels.sm_count.saturating_mul(4) {

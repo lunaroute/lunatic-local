@@ -563,6 +563,8 @@ pub struct GlimmerDFlash2Cuda {
     d_blk_ffn_q8: DeviceBuffer,
     d_blk_ffn_ds: DeviceBuffer,
 
+    d_mask_embed: DeviceBuffer,
+    mask_embed_ready: bool,
     d_sel_h: DeviceBuffer,
     d_logits: DeviceBuffer,
     d_part_vals: DeviceBuffer,
@@ -797,6 +799,8 @@ impl GlimmerDFlash2Cuda {
             d_blk_ffn_q8: DeviceBuffer::alloc(ctx, (bs * inter).max(64))?,
             d_blk_ffn_ds: DeviceBuffer::alloc(ctx, (bs * (inter / 16) * 8).max(64))?,
 
+            d_mask_embed: DeviceBuffer::alloc(ctx, (h * 2).max(16))?,
+            mask_embed_ready: false,
             d_sel_h: DeviceBuffer::alloc(ctx, (max_steps * rank * 4).max(64))?,
             d_logits: DeviceBuffer::alloc(ctx, (max_steps * sl_len * 4).max(64))?,
             d_part_vals: DeviceBuffer::alloc(ctx, (max_steps * DF2_TOPK_CHUNKS * 16 * 4).max(64))?,
@@ -1082,6 +1086,7 @@ impl GlimmerDFlash2Cuda {
             i0: block_m as i32,
             i1: h as i32,
             i2: self.cfg.mask_token_id as i32,
+            p7: self.d_mask_embed.ptr(),
             f0: self.cfg.rms_eps,
             ..Default::default()
         };
@@ -1562,6 +1567,13 @@ impl GlimmerDFlash2Cuda {
         } else {
             self.cfg.block_size.min(eff_nd + 1).max(2)
         };
+
+        if !self.mask_embed_ready {
+            let row_bytes = self.cfg.h * 2;
+            let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
+            copy_dtod_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
+            self.mask_embed_ready = true;
+        }
 
         let frame = [pos as u32, anchor, 0u32, 0u32];
         self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
