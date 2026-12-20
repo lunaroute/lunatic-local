@@ -191,6 +191,11 @@ const BM: u32 = 128;
 const BN: u32 = 256;
 const EXACT: u32 = 4;
 const Q8_PREFILL: u32 = 8;
+// Only a fourth accepted proposal can make the eight-row sweep pay off.
+// Use a lower margin threshold after a successful run or in long contexts.
+fn verify_wide(margin: f32, favor_wide: bool) -> bool {
+    margin >= if favor_wide { 0.35 } else { 0.8 }
+}
 fn q8_width(n: u32) -> u32 {
     if n == 1 {
         1
@@ -699,10 +704,11 @@ impl GlimmerGpu {
         let lookup = self.anchor.as_ref().context("missing draft lookup")?;
         gpu.run(&lookup.pipe, &lookup.push, lookup.x, 1)?;
         let mut block = Vec::new();
-        d.propose_staged(gpu, anchor, self.next, &mut block)?;
+        let (_, margin) = d.propose_staged(gpu, anchor, self.next, &mut block)?;
+        let wide = verify_wide(margin, self.wide);
         block.truncate(
             limit
-                .min(if self.wide { Q8_PREFILL } else { EXACT } as usize)
+                .min(if wide { Q8_PREFILL } else { EXACT } as usize)
                 .min((self.ctx - self.next) as usize),
         );
         ensure!(
@@ -814,8 +820,7 @@ mod tests {
         let first = model.prefill_logits(&gpu, &prompt)?;
         let mut generated = vec![crate::sample::argmax(&first)];
         assert_eq!(model.fused.len(), 52);
-        // Force a wide proposal on the first round, then exercise adaptive tails.
-        model.wide = true;
+        // This prompt starts with a confident proposal and exercises both widths.
         let mut rejected = false;
         while generated.len() < expected.len() {
             let left = expected.len() - generated.len();
@@ -863,6 +868,16 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn glimmer_confidence_width() {
+        assert!(!verify_wide(0.05, true));
+        assert!(verify_wide(2.5, false));
+        assert!(verify_wide(0.6, true));
+        assert!(!verify_wide(0.6, false));
+        assert!(verify_wide(0.35, true));
+        assert!(verify_wide(0.8, false));
+        assert!(!verify_wide(f32::NAN, true));
+    }
     #[test]
     fn glimmer_projection_widths() {
         assert_eq!([1, 2, 3, 4, 5, 7, 8].map(q8_width), [1, 4, 4, 4, 8, 8, 8]);

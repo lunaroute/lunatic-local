@@ -1285,11 +1285,15 @@ impl Qwen4DFlash2Gpu {
     ) -> Result<f64> {
         gpu.write_buf(self.anchor_buf(), bytemuck::cast_slice(anchor_emb_f32))?;
         self.propose_staged(gpu, anchor_tok, ctx_pos, out_block)
+            .map(|(secs, _)| secs)
     }
 
     pub(crate) fn anchor_buf(&self) -> &Buf { &self.keep[self.i_anchor_emb] }
 
-    pub(crate) fn propose_staged(&mut self, gpu: &Gpu, anchor_tok: u32, ctx_pos: u32, out_block: &mut Vec<u32>) -> Result<f64> {
+    /// Return GPU seconds and the smallest reranked top-two gap in the first four proposals.
+    pub(crate) fn propose_staged(
+        &mut self, gpu: &Gpu, anchor_tok: u32, ctx_pos: u32, out_block: &mut Vec<u32>,
+    ) -> Result<(f64, f32)> {
         let bs = self.cfg.block_size;
         let steps = bs - 1;
         let rank = self.cfg.selector_rank;
@@ -1310,16 +1314,18 @@ impl Qwen4DFlash2Gpu {
         let mut succ_vec = vec![0.0f32; rank];
         let mut q_vec = vec![0.0f32; rank];
         let mut pred_tok = anchor_tok;
+        let mut margin = f32::INFINITY;
 
         for step in 0..steps {
             self.pred_book.decode_row(pred_tok, &mut pred_vec);
-            // `sel_h_out` was computed for all `bs = 8` rows; proposal step `0..steps` corresponds to row `1 + step`!
+            // Row zero is the anchor; proposals start at row one.
             let h_row = &self.sel_h_host[(1 + step) * rank..(2 + step) * rank];
             for r in 0..rank {
                 q_vec[r] = pred_vec[r] * h_row[r];
             }
 
             let mut best_score = f32::NEG_INFINITY;
+            let mut second = f32::NEG_INFINITY;
             let mut best_tok = self.top_ids_host[step * top_k];
             for k in 0..top_k {
                 let cand = self.top_ids_host[step * top_k + k];
@@ -1331,13 +1337,19 @@ impl Qwen4DFlash2Gpu {
                 }
                 let score = unary + dot;
                 if score > best_score {
+                    second = best_score;
                     best_score = score;
                     best_tok = cand;
+                } else if score > second {
+                    second = score;
                 }
+            }
+            if step < 4 {
+                margin = margin.min(best_score - second);
             }
             out_block.push(best_tok);
             pred_tok = best_tok;
         }
-        Ok(secs)
+        Ok((secs, margin))
     }
 }
