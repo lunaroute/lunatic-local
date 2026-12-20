@@ -5,7 +5,8 @@ mod test_support;
 pub use kernels::SimdPath;
 #[allow(unused_imports)]
 pub(crate) use kernels::{
-    dequant_block_scalar, gemm_scalar, gemv_scalar, packed_sizes, resolve_threads, PackedMat,
+    dequant_block, dequant_block_scalar, gemm, gemm_scalar, gemv, gemv_scalar, packed_sizes,
+    resolve_threads, PackedMat,
 };
 
 use half::{bf16, f16};
@@ -257,8 +258,8 @@ fn rms_norm_rows(x: &mut [f32], rows: usize, dim: usize, w: &[f32], eps: f32) {
     }
 }
 
-fn run_gemm(mat: &PackedMat, x: &[f32], m: usize, y: &mut [f32], _simd: SimdPath, _pool: &Pool) {
-    gemm_scalar(mat, x, m, y);
+fn run_gemm(mat: &PackedMat, x: &[f32], m: usize, y: &mut [f32], simd: SimdPath, pool: &Pool) {
+    gemm(mat, x, m, y, simd, pool);
 }
 
 fn read_tensor(st: &Safetensors, name: &str) -> anyhow::Result<Vec<f32>> {
@@ -860,8 +861,8 @@ fn accumulate_cross_row(row: &mut [f32], weights: &[f32]) {
     }
 }
 
-fn run_gemv(mat: &PackedMat, x: &[f32], y: &mut [f32], _simd: SimdPath, _pool: &Pool) {
-    gemv_scalar(mat, x, y);
+fn run_gemv(mat: &PackedMat, x: &[f32], y: &mut [f32], simd: SimdPath, pool: &Pool) {
+    gemv(mat, x, y, simd, pool);
 }
 
 fn packed_bytes(mat: &PackedMat) -> usize {
@@ -1992,6 +1993,54 @@ mod tests {
         let tm2 = CohereTiming { timestamps_exact: false, ..Default::default() };
         accumulate_chunk_timing(&mut total, tm2, 20.0, true);
         assert!(!total.timestamps_exact);
+    }
+
+    #[test]
+    fn decoder_logits_simd_argmax_match_scalar() {
+        let (rows, k) = (65usize, 64usize);
+        let w: Vec<f32> = (0..rows * k)
+            .map(|i| (((i * 43 + 7) % 97) as f32 - 48.0) / 90.0)
+            .collect();
+        let x: Vec<f32> = (0..k)
+            .map(|i| (((i * 53 + 11) % 71) as f32 - 35.0) / 50.0)
+            .collect();
+        let (codes, params) = quantize_q4_1_rows(&w, rows, k);
+        let mat = PackedMat {
+            codes,
+            params: bytemuck::cast_slice::<u16, u8>(&params).to_vec(),
+            rows,
+            k,
+            fmt: WeightFmt::Q4_1,
+        };
+        let mut scalar_logits = vec![0.0f32; rows];
+        gemv_scalar(&mat, &x, &mut scalar_logits);
+        let path = if SimdPath::resolve(Some("avx2")).is_ok() {
+            SimdPath::Avx2
+        } else {
+            SimdPath::Scalar
+        };
+        let pool = Pool::new(4).unwrap();
+        let mut simd_logits = vec![0.0f32; rows];
+        gemv(&mat, &x, &mut simd_logits, path, &pool);
+        let max_diff = scalar_logits
+            .iter()
+            .zip(simd_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-3, "max_diff={max_diff}");
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &val)| {
+                    if val > bv {
+                        (i, val)
+                    } else {
+                        (bi, bv)
+                    }
+                })
+                .0
+        };
+        assert_eq!(argmax(&scalar_logits), argmax(&simd_logits));
     }
 
     #[test]

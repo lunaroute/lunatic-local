@@ -1,6 +1,7 @@
 //! Packed weight formats and CPU GEMM/GEMV kernels.
 
 use crate::cohere_asr::WeightFmt;
+use crate::cohere_asr_cpu::pool::Pool;
 use half::{bf16, f16};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +244,535 @@ pub(crate) fn gemv_scalar(mat: &PackedMat, x: &[f32], y: &mut [f32]) {
     }
 }
 
+pub(crate) fn dequant_block(
+    fmt: WeightFmt,
+    codes: &[u8],
+    params: &[u8],
+    block: usize,
+    out: &mut [f32; 32],
+    path: SimdPath,
+) {
+    #[cfg(target_arch = "x86_64")]
+    match path {
+        SimdPath::Scalar => dequant_block_scalar(fmt, codes, params, block, out),
+        SimdPath::Avx2 => unsafe { x86::dequant_block_avx2(fmt, codes, params, block, out) },
+        SimdPath::Avx512 => unsafe { x86::dequant_block_avx512(fmt, codes, params, block, out) },
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = path;
+        dequant_block_scalar(fmt, codes, params, block, out);
+    }
+}
+
+pub(crate) fn gemm(
+    mat: &PackedMat,
+    x: &[f32],
+    m: usize,
+    y: &mut [f32],
+    path: SimdPath,
+    pool: &Pool,
+) {
+    if m == 0 {
+        return;
+    }
+    if m == 1 {
+        gemv(mat, &x[..mat.k], y, path, pool);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match path {
+        SimdPath::Scalar => gemm_scalar(mat, x, m, y),
+        SimdPath::Avx2 => unsafe { x86::gemm_avx2(mat, x, m, y, pool) },
+        SimdPath::Avx512 => unsafe { x86::gemm_avx512(mat, x, m, y, pool) },
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (path, pool);
+        gemm_scalar(mat, x, m, y);
+    }
+}
+
+pub(crate) fn gemv(
+    mat: &PackedMat,
+    x: &[f32],
+    y: &mut [f32],
+    path: SimdPath,
+    pool: &Pool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    match path {
+        SimdPath::Scalar => gemv_scalar(mat, x, y),
+        SimdPath::Avx2 => unsafe { x86::gemv_avx2(mat, x, y, pool) },
+        SimdPath::Avx512 => unsafe { x86::gemv_avx512(mat, x, y, pool) },
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (path, pool);
+        gemv_scalar(mat, x, y);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::*;
+    use std::arch::x86_64::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    struct SyncPtr<T>(*mut T);
+    unsafe impl<T> Send for SyncPtr<T> {}
+    unsafe impl<T> Sync for SyncPtr<T> {}
+    impl<T> SyncPtr<T> {
+        #[inline]
+        unsafe fn write(self, idx: usize, value: T) {
+            unsafe { *self.0.add(idx) = value };
+        }
+    }
+
+    const MT: usize = 16;
+    const NR: usize = 16;
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn nibbles16(
+        bytes: __m128i,
+        scale: __m256,
+        offset: __m256,
+        out: *mut f32,
+    ) {
+        let b0 = _mm256_cvtepu8_epi32(bytes);
+        let b1 = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(bytes));
+        let f0 = _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(b0), scale), offset);
+        let f1 = _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(b1), scale), offset);
+        unsafe {
+            _mm256_storeu_ps(out, f0);
+            _mm256_storeu_ps(out.add(8), f1);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn dequant_block_avx2(
+        fmt: WeightFmt,
+        codes: &[u8],
+        params: &[u8],
+        block: usize,
+        out: &mut [f32; 32],
+    ) {
+        let dst = out.as_mut_ptr();
+        match fmt {
+            WeightFmt::Q4_0 => {
+                let q = unsafe {
+                    _mm_loadu_si128(codes.as_ptr().add(block * 16) as *const __m128i)
+                };
+                let mask = _mm_set1_epi8(0x0F);
+                let lo = _mm_and_si128(q, mask);
+                let hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+                let d = f16::from_bits(read_u16(params, block * 2)).to_f32();
+                let dv = _mm256_set1_ps(d);
+                let off = _mm256_set1_ps(-8.0 * d);
+                unsafe {
+                    nibbles16(lo, dv, off, dst);
+                    nibbles16(hi, dv, off, dst.add(16));
+                }
+            }
+            WeightFmt::Q4_1 => {
+                let q = unsafe {
+                    _mm_loadu_si128(codes.as_ptr().add(block * 16) as *const __m128i)
+                };
+                let mask = _mm_set1_epi8(0x0F);
+                let lo = _mm_and_si128(q, mask);
+                let hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+                let d = f16::from_bits(read_u16(params, block * 4)).to_f32();
+                let m = f16::from_bits(read_u16(params, block * 4 + 2)).to_f32();
+                let dv = _mm256_set1_ps(d);
+                let mv = _mm256_set1_ps(m);
+                unsafe {
+                    nibbles16(lo, dv, mv, dst);
+                    nibbles16(hi, dv, mv, dst.add(16));
+                }
+            }
+            WeightFmt::Q5_0 => {
+                let q = unsafe {
+                    _mm_loadu_si128(codes.as_ptr().add(block * 16) as *const __m128i)
+                };
+                let mask = _mm_set1_epi8(0x0F);
+                let d = f16::from_bits(read_u16(params, block * 6)).to_f32();
+                let qh = read_u16(params, block * 6 + 2) as u32
+                    | ((read_u16(params, block * 6 + 4) as u32) << 16);
+                let mut hi_lo = [0u8; 16];
+                let mut hi_hi = [0u8; 16];
+                for j in 0..16 {
+                    if (qh >> j) & 1 != 0 {
+                        hi_lo[j] = 16;
+                    }
+                    if (qh >> (j + 16)) & 1 != 0 {
+                        hi_hi[j] = 16;
+                    }
+                }
+                let hlo = unsafe { _mm_loadu_si128(hi_lo.as_ptr() as *const __m128i) };
+                let hhi = unsafe { _mm_loadu_si128(hi_hi.as_ptr() as *const __m128i) };
+                let lo = _mm_add_epi8(_mm_and_si128(q, mask), hlo);
+                let hi = _mm_add_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), mask), hhi);
+                let dv = _mm256_set1_ps(d);
+                let off = _mm256_set1_ps(-16.0 * d);
+                unsafe {
+                    nibbles16(lo, dv, off, dst);
+                    nibbles16(hi, dv, off, dst.add(16));
+                }
+            }
+            WeightFmt::Q8_0 => {
+                let d = f16::from_bits(read_u16(params, block * 2)).to_f32();
+                let dv = _mm256_set1_ps(d);
+                let src = unsafe { codes.as_ptr().add(block * 32) };
+                for g in 0..4 {
+                    let b = unsafe {
+                        _mm_loadl_epi64(src.add(g * 8) as *const __m128i)
+                    };
+                    let v = _mm256_mul_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)),
+                        dv,
+                    );
+                    unsafe { _mm256_storeu_ps(dst.add(g * 8), v) };
+                }
+            }
+            WeightFmt::F16 => {
+                let src = unsafe { codes.as_ptr().add(block * 64) };
+                for g in 0..4 {
+                    let bits = unsafe {
+                        _mm_loadu_si128(src.add(g * 16) as *const __m128i)
+                    };
+                    let v = _mm256_cvtph_ps(bits);
+                    unsafe { _mm256_storeu_ps(dst.add(g * 8), v) };
+                }
+            }
+            WeightFmt::Bf16 => {
+                let src = unsafe { codes.as_ptr().add(block * 64) };
+                for g in 0..4 {
+                    let bits = unsafe {
+                        _mm_loadu_si128(src.add(g * 16) as *const __m128i)
+                    };
+                    let i32v = _mm256_cvtepu16_epi32(bits);
+                    let v = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(i32v));
+                    unsafe { _mm256_storeu_ps(dst.add(g * 8), v) };
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
+    unsafe fn nibbles16_512(
+        bytes: __m128i,
+        scale: __m512,
+        offset: __m512,
+        out: *mut f32,
+    ) {
+        let i = _mm512_cvtepu8_epi32(bytes);
+        let f = _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(i), scale), offset);
+        unsafe { _mm512_storeu_ps(out, f) };
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
+    pub(super) unsafe fn dequant_block_avx512(
+        fmt: WeightFmt,
+        codes: &[u8],
+        params: &[u8],
+        block: usize,
+        out: &mut [f32; 32],
+    ) {
+        let dst = out.as_mut_ptr();
+        match fmt {
+            WeightFmt::Q4_0 => {
+                let q = unsafe {
+                    _mm_loadu_si128(codes.as_ptr().add(block * 16) as *const __m128i)
+                };
+                let mask = _mm_set1_epi8(0x0F);
+                let lo = _mm_and_si128(q, mask);
+                let hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+                let d = f16::from_bits(read_u16(params, block * 2)).to_f32();
+                let dv = _mm512_set1_ps(d);
+                let off = _mm512_set1_ps(-8.0 * d);
+                unsafe {
+                    nibbles16_512(lo, dv, off, dst);
+                    nibbles16_512(hi, dv, off, dst.add(16));
+                }
+            }
+            WeightFmt::Q4_1 => {
+                let q = unsafe {
+                    _mm_loadu_si128(codes.as_ptr().add(block * 16) as *const __m128i)
+                };
+                let mask = _mm_set1_epi8(0x0F);
+                let lo = _mm_and_si128(q, mask);
+                let hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+                let d = f16::from_bits(read_u16(params, block * 4)).to_f32();
+                let m = f16::from_bits(read_u16(params, block * 4 + 2)).to_f32();
+                let dv = _mm512_set1_ps(d);
+                let mv = _mm512_set1_ps(m);
+                unsafe {
+                    nibbles16_512(lo, dv, mv, dst);
+                    nibbles16_512(hi, dv, mv, dst.add(16));
+                }
+            }
+            WeightFmt::Q5_0 => {
+                let q = unsafe {
+                    _mm_loadu_si128(codes.as_ptr().add(block * 16) as *const __m128i)
+                };
+                let mask = _mm_set1_epi8(0x0F);
+                let d = f16::from_bits(read_u16(params, block * 6)).to_f32();
+                let qh = read_u16(params, block * 6 + 2) as u32
+                    | ((read_u16(params, block * 6 + 4) as u32) << 16);
+                let mut hi_lo = [0u8; 16];
+                let mut hi_hi = [0u8; 16];
+                for j in 0..16 {
+                    if (qh >> j) & 1 != 0 {
+                        hi_lo[j] = 16;
+                    }
+                    if (qh >> (j + 16)) & 1 != 0 {
+                        hi_hi[j] = 16;
+                    }
+                }
+                let hlo = unsafe { _mm_loadu_si128(hi_lo.as_ptr() as *const __m128i) };
+                let hhi = unsafe { _mm_loadu_si128(hi_hi.as_ptr() as *const __m128i) };
+                let lo = _mm_add_epi8(_mm_and_si128(q, mask), hlo);
+                let hi = _mm_add_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), mask), hhi);
+                let dv = _mm512_set1_ps(d);
+                let off = _mm512_set1_ps(-16.0 * d);
+                unsafe {
+                    nibbles16_512(lo, dv, off, dst);
+                    nibbles16_512(hi, dv, off, dst.add(16));
+                }
+            }
+            WeightFmt::Q8_0 => {
+                let d = f16::from_bits(read_u16(params, block * 2)).to_f32();
+                let dv = _mm512_set1_ps(d);
+                let src = unsafe { codes.as_ptr().add(block * 32) };
+                for g in 0..2 {
+                    let b = unsafe { _mm_loadu_si128(src.add(g * 16) as *const __m128i) };
+                    let v = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)), dv);
+                    unsafe { _mm512_storeu_ps(dst.add(g * 16), v) };
+                }
+            }
+            WeightFmt::F16 => {
+                let src = unsafe { codes.as_ptr().add(block * 64) };
+                for g in 0..2 {
+                    let bits = unsafe { _mm256_loadu_si256(src.add(g * 32) as *const __m256i) };
+                    let v = _mm512_cvtph_ps(bits);
+                    unsafe { _mm512_storeu_ps(dst.add(g * 16), v) };
+                }
+            }
+            WeightFmt::Bf16 => {
+                let src = unsafe { codes.as_ptr().add(block * 64) };
+                for g in 0..2 {
+                    let bits = unsafe { _mm256_loadu_si256(src.add(g * 32) as *const __m256i) };
+                    let i32v = _mm512_cvtepu16_epi32(bits);
+                    let v = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(i32v));
+                    unsafe { _mm512_storeu_ps(dst.add(g * 16), v) };
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let lo = _mm256_castps256_ps128(v);
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let s = _mm_add_ps(lo, hi);
+        let sh = _mm_movehl_ps(s, s);
+        let s = _mm_add_ps(s, sh);
+        let sh = _mm_shuffle_ps::<0x55>(s, s);
+        _mm_cvtss_f32(_mm_add_ss(s, sh))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot32_avx2(a: *const f32, b: *const f32) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for g in 0..4 {
+            let va = unsafe { _mm256_loadu_ps(a.add(g * 8)) };
+            let vb = unsafe { _mm256_loadu_ps(b.add(g * 8)) };
+            acc = _mm256_fmadd_ps(va, vb, acc);
+        }
+        unsafe { hsum256(acc) }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn dot32_avx512(a: *const f32, b: *const f32) -> f32 {
+        let mut acc = _mm512_setzero_ps();
+        for g in 0..2 {
+            let va = unsafe { _mm512_loadu_ps(a.add(g * 16)) };
+            let vb = unsafe { _mm512_loadu_ps(b.add(g * 16)) };
+            acc = _mm512_fmadd_ps(va, vb, acc);
+        }
+        _mm512_reduce_add_ps(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn gemm_avx2(
+        mat: &PackedMat,
+        x: &[f32],
+        m: usize,
+        y: &mut [f32],
+        pool: &Pool,
+    ) {
+        let rows = mat.rows;
+        let k = mat.k;
+        let nb = k / 32;
+        let m_tiles = m.div_ceil(MT);
+        let n_tiles = rows.div_ceil(NR);
+        let total_tiles = m_tiles * n_tiles;
+        let next = AtomicUsize::new(0);
+        let yptr = SyncPtr(y.as_mut_ptr());
+        pool.run(&|_worker| loop {
+            let tile = next.fetch_add(1, Ordering::Relaxed);
+            if tile >= total_tiles {
+                break;
+            }
+            let mt = tile / n_tiles;
+            let nt = tile % n_tiles;
+            let m0 = mt * MT;
+            let n0 = nt * NR;
+            let vm = (m - m0).min(MT);
+            let vn = (rows - n0).min(NR);
+            let mut acc = [0.0f32; MT * NR];
+            let mut w_block = [[0.0f32; 32]; NR];
+            for kb in 0..nb {
+                for ri in 0..vn {
+                    unsafe {
+                        dequant_block_avx2(
+                            mat.fmt,
+                            &mat.codes,
+                            &mat.params,
+                            (n0 + ri) * nb + kb,
+                            &mut w_block[ri],
+                        );
+                    }
+                }
+                for ti in 0..vm {
+                    let xseg = unsafe { x.as_ptr().add((m0 + ti) * k + kb * 32) };
+                    for ri in 0..vn {
+                        let d = unsafe { dot32_avx2(xseg, w_block[ri].as_ptr()) };
+                        acc[ti * NR + ri] += d;
+                    }
+                }
+            }
+            for ti in 0..vm {
+                for ri in 0..vn {
+                    unsafe { yptr.write((m0 + ti) * rows + (n0 + ri), acc[ti * NR + ri]) };
+                }
+            }
+        });
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
+    pub(super) unsafe fn gemm_avx512(
+        mat: &PackedMat,
+        x: &[f32],
+        m: usize,
+        y: &mut [f32],
+        pool: &Pool,
+    ) {
+        let rows = mat.rows;
+        let k = mat.k;
+        let nb = k / 32;
+        let m_tiles = m.div_ceil(MT);
+        let n_tiles = rows.div_ceil(NR);
+        let total_tiles = m_tiles * n_tiles;
+        let next = AtomicUsize::new(0);
+        let yptr = SyncPtr(y.as_mut_ptr());
+        pool.run(&|_worker| loop {
+            let tile = next.fetch_add(1, Ordering::Relaxed);
+            if tile >= total_tiles {
+                break;
+            }
+            let mt = tile / n_tiles;
+            let nt = tile % n_tiles;
+            let m0 = mt * MT;
+            let n0 = nt * NR;
+            let vm = (m - m0).min(MT);
+            let vn = (rows - n0).min(NR);
+            let mut acc = [0.0f32; MT * NR];
+            let mut w_block = [[0.0f32; 32]; NR];
+            for kb in 0..nb {
+                for ri in 0..vn {
+                    unsafe {
+                        dequant_block_avx512(
+                            mat.fmt,
+                            &mat.codes,
+                            &mat.params,
+                            (n0 + ri) * nb + kb,
+                            &mut w_block[ri],
+                        );
+                    }
+                }
+                for ti in 0..vm {
+                    let xseg = unsafe { x.as_ptr().add((m0 + ti) * k + kb * 32) };
+                    for ri in 0..vn {
+                        let d = unsafe { dot32_avx512(xseg, w_block[ri].as_ptr()) };
+                        acc[ti * NR + ri] += d;
+                    }
+                }
+            }
+            for ti in 0..vm {
+                for ri in 0..vn {
+                    unsafe { yptr.write((m0 + ti) * rows + (n0 + ri), acc[ti * NR + ri]) };
+                }
+            }
+        });
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn gemv_avx2(mat: &PackedMat, x: &[f32], y: &mut [f32], pool: &Pool) {
+        let rows = mat.rows;
+        let k = mat.k;
+        let nb = k / 32;
+        let next = AtomicUsize::new(0);
+        let yptr = SyncPtr(y.as_mut_ptr());
+        pool.run(&|_worker| loop {
+            let r = next.fetch_add(1, Ordering::Relaxed);
+            if r >= rows {
+                break;
+            }
+            let mut acc = _mm256_setzero_ps();
+            let mut w = [0.0f32; 32];
+            for kb in 0..nb {
+                unsafe { dequant_block_avx2(mat.fmt, &mat.codes, &mat.params, r * nb + kb, &mut w) };
+                for g in 0..4 {
+                    let xv = unsafe { _mm256_loadu_ps(x.as_ptr().add(kb * 32 + g * 8)) };
+                    let wv = unsafe { _mm256_loadu_ps(w.as_ptr().add(g * 8)) };
+                    acc = _mm256_fmadd_ps(wv, xv, acc);
+                }
+            }
+            unsafe { yptr.write(r, hsum256(acc)) };
+        });
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
+    pub(super) unsafe fn gemv_avx512(mat: &PackedMat, x: &[f32], y: &mut [f32], pool: &Pool) {
+        let rows = mat.rows;
+        let k = mat.k;
+        let nb = k / 32;
+        let next = AtomicUsize::new(0);
+        let yptr = SyncPtr(y.as_mut_ptr());
+        pool.run(&|_worker| loop {
+            let r = next.fetch_add(1, Ordering::Relaxed);
+            if r >= rows {
+                break;
+            }
+            let mut acc = _mm512_setzero_ps();
+            let mut w = [0.0f32; 32];
+            for kb in 0..nb {
+                unsafe {
+                    dequant_block_avx512(mat.fmt, &mat.codes, &mat.params, r * nb + kb, &mut w)
+                };
+                for g in 0..2 {
+                    let xv = unsafe { _mm512_loadu_ps(x.as_ptr().add(kb * 32 + g * 16)) };
+                    let wv = unsafe { _mm512_loadu_ps(w.as_ptr().add(g * 16)) };
+                    acc = _mm512_fmadd_ps(wv, xv, acc);
+                }
+            }
+            unsafe { yptr.write(r, _mm512_reduce_add_ps(acc)) };
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,9 +994,181 @@ mod tests {
         assert_eq!(SimdPath::resolve(Some("scalar")).unwrap(), SimdPath::Scalar);
         assert!(SimdPath::resolve(Some("bogus")).is_err());
         assert_eq!(SimdPath::resolve(None).unwrap(), SimdPath::detect_best());
+        #[cfg(target_arch = "x86_64")]
+        if !(std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512dq")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("f16c"))
+        {
+            assert!(SimdPath::resolve(Some("avx512")).is_err());
+        }
         assert!(resolve_threads(Some("0")).is_err());
         assert_eq!(resolve_threads(Some("3")).unwrap(), 3);
         assert!(resolve_threads(None).unwrap() >= 1);
+    }
+
+    fn make_mat_for_test(fmt: WeightFmt, rows: usize, k: usize, data: &[f32]) -> PackedMat {
+        match fmt {
+            WeightFmt::Q4_0 => {
+                let (c, p) = quantize_q4_0_rows(data, rows, k);
+                PackedMat { codes: c, params: bytemuck::cast_slice::<u16, u8>(&p).to_vec(), rows, k, fmt }
+            }
+            WeightFmt::Q4_1 => {
+                let (c, p) = quantize_q4_1_rows(data, rows, k);
+                PackedMat { codes: c, params: bytemuck::cast_slice::<u16, u8>(&p).to_vec(), rows, k, fmt }
+            }
+            WeightFmt::Q5_0 => {
+                let (c, p) = quantize_q5_0_rows(data, rows, k);
+                PackedMat { codes: c, params: bytemuck::cast_slice::<u16, u8>(&p).to_vec(), rows, k, fmt }
+            }
+            WeightFmt::Q8_0 => {
+                let (c, p) = quantize_q8_0_rows(data, rows, k);
+                PackedMat { codes: c, params: bytemuck::cast_slice::<u16, u8>(&p).to_vec(), rows, k, fmt }
+            }
+            WeightFmt::F16 | WeightFmt::Bf16 => {
+                PackedMat { codes: bytes_from_f32_weights(data, fmt), params: Vec::new(), rows, k, fmt }
+            }
+        }
+    }
+
+    #[test]
+    fn dequant_block_simd_matches_scalar() {
+        let rows = 1usize;
+        let k = 64usize;
+        let data: Vec<f32> = (0..rows * k)
+            .map(|i| (((i * 29 + 7) % 53) as f32 / 53.0 - 0.45) * 1.3)
+            .collect();
+        let paths: Vec<SimdPath> = {
+            let mut v = vec![SimdPath::Scalar];
+            if SimdPath::resolve(Some("avx2")).is_ok() {
+                v.push(SimdPath::Avx2);
+            }
+            if SimdPath::resolve(Some("avx512")).is_ok() {
+                v.push(SimdPath::Avx512);
+            }
+            v
+        };
+        for fmt in [
+            WeightFmt::Q4_0,
+            WeightFmt::Q4_1,
+            WeightFmt::Q5_0,
+            WeightFmt::Q8_0,
+            WeightFmt::F16,
+            WeightFmt::Bf16,
+        ] {
+            let mat = make_mat_for_test(fmt, rows, k, &data);
+            let mut expected = [0.0f32; 32];
+            dequant_block_scalar(mat.fmt, &mat.codes, &mat.params, 0, &mut expected);
+            for path in &paths {
+                let mut got = [0.0f32; 32];
+                dequant_block(fmt, &mat.codes, &mat.params, 0, &mut got, *path);
+                for i in 0..32 {
+                    assert!(
+                        (got[i] - expected[i]).abs() < 1e-6,
+                        "{fmt:?} {path:?} idx {i}: {} vs {}",
+                        got[i],
+                        expected[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gemm_gemv_simd_match_scalar() {
+        use crate::cohere_asr_cpu::pool::Pool;
+        let (rows, k) = (33usize, 96usize);
+        let w: Vec<f32> = (0..rows * k)
+            .map(|i| (((i * 41 + 17) % 113) as f32 - 56.0) / 80.0)
+            .collect();
+        let max_m = 17usize;
+        let x: Vec<f32> = (0..max_m * k)
+            .map(|i| (((i * 59 + 3) % 103) as f32 - 51.0) / 70.0)
+            .collect();
+        let pool = Pool::new(4).unwrap();
+        let mut paths = vec![SimdPath::Scalar];
+        if SimdPath::resolve(Some("avx2")).is_ok() {
+            paths.push(SimdPath::Avx2);
+        }
+        if SimdPath::resolve(Some("avx512")).is_ok() {
+            paths.push(SimdPath::Avx512);
+        }
+        for fmt in [
+            WeightFmt::Q4_0,
+            WeightFmt::Q4_1,
+            WeightFmt::Q5_0,
+            WeightFmt::Q8_0,
+            WeightFmt::F16,
+            WeightFmt::Bf16,
+        ] {
+            let mat = make_mat_for_test(fmt, rows, k, &w);
+            for m in [1usize, 3, 17] {
+                let mut expected = vec![0.0f32; m * rows];
+                gemm_scalar(&mat, &x[..m * k], m, &mut expected);
+                let mut expected_v = vec![0.0f32; rows];
+                gemv_scalar(&mat, &x[..k], &mut expected_v);
+                for path in &paths {
+                    let mut got = vec![0.0f32; m * rows];
+                    gemm(&mat, &x[..m * k], m, &mut got, *path, &pool);
+                    for i in 0..got.len() {
+                        let tol = 1e-3 * expected[i].abs().max(1.0);
+                        assert!(
+                            (got[i] - expected[i]).abs() <= tol,
+                            "{fmt:?} {path:?} m={m} idx={i}: {} vs {}",
+                            got[i],
+                            expected[i]
+                        );
+                    }
+                    let mut got_v = vec![0.0f32; rows];
+                    gemv(&mat, &x[..k], &mut got_v, *path, &pool);
+                    for i in 0..rows {
+                        let tol = 1e-3 * expected_v[i].abs().max(1.0);
+                        assert!(
+                            (got_v[i] - expected_v[i]).abs() <= tol,
+                            "{fmt:?} {path:?} gemv idx={i}: {} vs {}",
+                            got_v[i],
+                            expected_v[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_dispatch_uses_pool_threads_safely() {
+        use crate::cohere_asr_cpu::pool::Pool;
+        let (rows, k, m) = (33usize, 96usize, 17usize);
+        let w: Vec<f32> = (0..rows * k)
+            .map(|i| (((i * 23 + 5) % 89) as f32 - 44.0) / 70.0)
+            .collect();
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 31 + 9) % 83) as f32 - 41.0) / 60.0)
+            .collect();
+        let mat = make_mat_for_test(WeightFmt::Q4_1, rows, k, &w);
+        let mut expected = vec![0.0f32; m * rows];
+        gemm_scalar(&mat, &x, m, &mut expected);
+        let mut expected_v = vec![0.0f32; rows];
+        gemv_scalar(&mat, &x[..k], &mut expected_v);
+        let pool = Pool::new(4).unwrap();
+        let path = if SimdPath::resolve(Some("avx2")).is_ok() {
+            SimdPath::Avx2
+        } else {
+            SimdPath::Scalar
+        };
+        for _ in 0..5 {
+            let mut y = vec![0.0f32; m * rows];
+            gemm(&mat, &x, m, &mut y, path, &pool);
+            for i in 0..y.len() {
+                assert!((y[i] - expected[i]).abs() < 1e-3 * expected[i].abs().max(1.0));
+            }
+            let mut yv = vec![0.0f32; rows];
+            gemv(&mat, &x[..k], &mut yv, path, &pool);
+            for i in 0..rows {
+                assert!((yv[i] - expected_v[i]).abs() < 1e-3 * expected_v[i].abs().max(1.0));
+            }
+        }
     }
 
     #[test]

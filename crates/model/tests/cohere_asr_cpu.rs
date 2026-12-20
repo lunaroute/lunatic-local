@@ -4,6 +4,14 @@ use model::cohere_asr::CohereQuant;
 use model::cohere_asr_cpu::CohereAsrCpu;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn load_engine(dir: &Path, quant: CohereQuant) -> CohereAsrCpu {
+    let _g = ENV_LOCK.lock().unwrap();
+    CohereAsrCpu::load(dir, quant).unwrap()
+}
 
 #[derive(Clone)]
 struct TinyCfg {
@@ -273,7 +281,7 @@ fn all_six_formats_load_cache_and_transcribe() {
     let audio = pcm(0.2);
     for quant in ["q4_0", "q4_1", "q5_0", "q8_0", "f16", "bf16"] {
         let q = CohereQuant::from_str(quant).unwrap();
-        let mut engine = CohereAsrCpu::load(dir.path(), q).unwrap();
+        let mut engine = load_engine(dir.path(), q);
         assert!(engine.threads() >= 1);
         let (text1, tm1) = engine.transcribe(&audio, Some("en"), "verbatim", true, 2).unwrap();
         assert!(tm1.enc_frames > 0, "{quant}");
@@ -290,7 +298,7 @@ fn all_six_formats_load_cache_and_transcribe() {
             })
             .count();
         assert!(cache_files > 0, "{quant}: no cpu cache file");
-        let mut engine2 = CohereAsrCpu::load(dir.path(), q).unwrap();
+        let mut engine2 = load_engine(dir.path(), q);
         let (text3, _) = engine2.transcribe(&audio, Some("en"), "verbatim", true, 2).unwrap();
         assert_eq!(text1, text3, "{quant} cache-hit");
     }
@@ -304,7 +312,7 @@ fn different_head_layout_loads_and_transcribes() {
     cfg.dec_kv_heads = 2;
     cfg.dec_head_dim = 8;
     build_tiny_checkpoint(dir.path(), &cfg, None).unwrap();
-    let mut engine = CohereAsrCpu::load(dir.path(), CohereQuant::from_str("q4_1").unwrap()).unwrap();
+    let mut engine = load_engine(dir.path(), CohereQuant::from_str("q4_1").unwrap());
     let (text, tm) = engine.transcribe(&pcm(0.4), Some("en"), "verbatim", true, 2).unwrap();
     assert!(tm.enc_frames > 0);
     assert!(tm.n_tokens <= 2);
@@ -331,7 +339,7 @@ fn invalid_checkpoint_tensor_shape_errors() {
 fn empty_audio_and_high_max_tokens_are_safe() {
     let dir = tempfile::tempdir().unwrap();
     build_tiny_checkpoint(dir.path(), &TinyCfg::tiny(), None).unwrap();
-    let mut engine = CohereAsrCpu::load(dir.path(), CohereQuant::from_str("f16").unwrap()).unwrap();
+    let mut engine = load_engine(dir.path(), CohereQuant::from_str("f16").unwrap());
     let (text, tm) = engine.transcribe(&[], Some("en"), "verbatim", true, 4).unwrap();
     assert!(text.is_empty());
     assert_eq!(tm.n_tokens, 0);
@@ -345,7 +353,7 @@ fn empty_audio_and_high_max_tokens_are_safe() {
 fn repeated_transcriptions_do_not_leak_state() {
     let dir = tempfile::tempdir().unwrap();
     build_tiny_checkpoint(dir.path(), &TinyCfg::tiny(), None).unwrap();
-    let mut engine = CohereAsrCpu::load(dir.path(), CohereQuant::from_str("f16").unwrap()).unwrap();
+    let mut engine = load_engine(dir.path(), CohereQuant::from_str("f16").unwrap());
     let short = pcm(0.2);
     let long = pcm(1.0);
     let (t1, tm1) = engine.transcribe(&short, Some("en"), "verbatim", true, 3).unwrap();
@@ -361,7 +369,7 @@ fn repeated_transcriptions_do_not_leak_state() {
 fn transcribe_handles_empty_and_long_audio() {
     let dir = tempfile::tempdir().unwrap();
     build_tiny_checkpoint(dir.path(), &TinyCfg::tiny(), None).unwrap();
-    let mut engine = CohereAsrCpu::load(dir.path(), CohereQuant::from_str("f16").unwrap()).unwrap();
+    let mut engine = load_engine(dir.path(), CohereQuant::from_str("f16").unwrap());
     let (text, tm) = engine.transcribe(&[], Some("en"), "verbatim", true, 1).unwrap();
     assert!(text.is_empty());
     assert_eq!(tm.n_tokens, 0);
@@ -371,4 +379,53 @@ fn transcribe_handles_empty_and_long_audio() {
     let (_, tm) = engine.transcribe(&chunk, Some("en"), "verbatim", true, 1).unwrap();
     assert!((tm.audio_s - 1.1).abs() < 0.01);
     assert!(tm.enc_frames > 0);
+}
+
+#[test]
+fn scalar_vs_simd_end_to_end_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    build_tiny_checkpoint(dir.path(), &TinyCfg::tiny(), None).unwrap();
+    let audio = pcm(0.5);
+    let q = CohereQuant::from_str("q4_1").unwrap();
+    let (scalar_text, scalar_tm, scalar_words) = {
+        let _g = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::set_var("LUNATIC_ASR_SIMD", "scalar") };
+        let mut e = CohereAsrCpu::load(dir.path(), q).unwrap();
+        let (text, tm) = e.transcribe(&audio, Some("en"), "verbatim", true, 4).unwrap();
+        unsafe { std::env::remove_var("LUNATIC_ASR_SIMD") };
+        let words = tm.words.clone();
+        (text, tm, words)
+    };
+    let best_env = if std::env::consts::ARCH == "x86_64"
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+        && std::is_x86_feature_detected!("f16c")
+    {
+        Some("avx2")
+    } else {
+        None
+    };
+    let (simd_text, simd_tm, simd_words) = {
+        let _g = ENV_LOCK.lock().unwrap();
+        if let Some(v) = best_env {
+            unsafe { std::env::set_var("LUNATIC_ASR_SIMD", v) };
+        } else {
+            unsafe { std::env::remove_var("LUNATIC_ASR_SIMD") };
+        }
+        let mut e = CohereAsrCpu::load(dir.path(), q).unwrap();
+        let (text, tm) = e.transcribe(&audio, Some("en"), "verbatim", true, 4).unwrap();
+        unsafe { std::env::remove_var("LUNATIC_ASR_SIMD") };
+        let words = tm.words.clone();
+        (text, tm, words)
+    };
+    assert_eq!(scalar_text, simd_text);
+    assert_eq!(scalar_tm.n_tokens, simd_tm.n_tokens);
+    assert_eq!(scalar_tm.enc_frames, simd_tm.enc_frames);
+    assert_eq!(scalar_tm.timestamps_exact, simd_tm.timestamps_exact);
+    assert_eq!(scalar_words.len(), simd_words.len());
+    for (a, b) in scalar_words.iter().zip(simd_words.iter()) {
+        assert_eq!(a.word, b.word);
+        assert!((a.start - b.start).abs() < 1e-3);
+        assert!((a.end - b.end).abs() < 1e-3);
+    }
 }
