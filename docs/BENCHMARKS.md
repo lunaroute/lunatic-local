@@ -212,18 +212,20 @@ Measured on both `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
-Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `550 W` Vast.ai power cap [stock `575 W`], driver `595.112.07`, `CUDA 13.1`, contract destroyed after artifact retrieval) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). Full tables, A/Bs and saved artifacts in [`docs/superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md`](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md), [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json), and [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md).
+Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).
 
-| Workload / Metric (`RTX 5090`, `550 W`, `NVFP4` + `DFlash-2`) | `lunatic-local` CUDA | Notes |
+| Workload / Metric (`RTX 5090`, `600 W`, default 16-node tree) | `lunatic-local` CUDA | Notes |
 |---|---:|---|
-| **`compare_glimmer.py` — `code` (`512` tok, 5-trial median)** | **`498.5 tok/s`** (`1.027 s`, best **`523`**) | Tree-verified DFlash-2; `24/24` identical greedy replies vs `--no-draft` |
-| **`compare_glimmer.py` — `prose` (`512` tok, 5-trial median)** | **`259.8 tok/s`** (`1.971 s`, best **`265`**) | `+33%` vs linear verification |
-| **`compare_glimmer.py` — `copy` (`512` tok, 5-trial median)** | **`726.2 tok/s`** (`0.705 s`, best **`820`**) | Suffix `BurstEdit` + DFlash-2 |
-| **Standard LRU decode (`perf_glimmer`, DFlash-2 tree)** | **`435.3 tok/s`** `n=256` (`6.07 tok/rnd`) · **`521.7 tok/s`** `n=512` (`7.41 tok/rnd`) · plain `M=1` **`85.1 tok/s`** | Tree verification on FP16 KV; `LUNATIC_GLIMMER_TREE=0` linear `382 tok/s` |
-| **RAW `perf_glimmer` prefill (`ctx 135168`, `chunk 4096`)** | **`10,703`** (`512`) · **`12,760`** (`2K`) · **`12,035`** (`8K`) · **`10,288`** (`32K`) · **`6,616 tok/s`** (`128K`, `19.8 s`) | auto FP16 Global KV (`+98%` `128K` vs `Q8`) |
-| **Cold HTTP TTFT & Decode (`serve --ctx 131072`, `max_tokens 128`)** | **`83.9 ms`** `512` · **`196.1 ms`** `2K` · **`694.8 ms`** `8K` · **`3,058 ms`** `32K` (`10,225 tok/s`) · **`18.48 s`** `128K` (`6,751 tok/s`) | `307–404 tok/s` decode |
-| **Warm `32K` Multi-Turn Prefix-Cache (`31,283` cached)** | **`42.5 ms` TTFT** · **`459.6 tok/s` decode** | 4 SWA `PrefixSlot`s |
-| **Full `1M` (`1,048,576`) Active Context** | **`27.94 GiB` VRAM** (auto `Q8_0` Global KV) · `512K` FP16 **`27.54 GiB`** | Fits 32 GB RTX 5090 |
+| **`compare_glimmer.py` — `code` (`512` tok, 5-trial median)** | **`498.8 tok/s`** (`1.027 s`, best **`523`**) | `24/24` short quality replies matched plain greedy, not a guarantee on longer tasks |
+| **`compare_glimmer.py` — `prose` (`512` tok, 5-trial median)** | **`259.7 tok/s`** (`1.971 s`, best **`265`**) | `+32%` vs linear verification |
+| **`compare_glimmer.py` — `copy` (`512` tok, 5-trial median)** | **`726.6 tok/s`** (`0.705 s`, best **`840`**) | Suffix `BurstEdit` + DFlash-2 |
+| **Standard LRU decode (`perf_glimmer`, DFlash-2 tree)** | **`435.3 tok/s`** `n=256` (`6.07 tok/rnd`) · **`521.7 tok/s`** `n=512` (`7.41 tok/rnd`) | Tree verification on FP16 KV; `LUNATIC_GLIMMER_TREE=0` linear `382 tok/s` |
+| **RAW `perf_glimmer` prefill (`ctx 135168`, `chunk 4096`)** | **`11,091`** (`512`) · **`13,152`** (`2K`) · **`12,542`** (`8K`) · **`10,643`** (`32K`) · **`6,739 tok/s`** (`128K`, `19.45 s`) | FP16 Global KV; plain `M=1` decode `86.43` at `512` → `66.73 tok/s` at `128K` |
+| **Cold HTTP TTFT & Decode (`serve --ctx 131072`, `max_tokens 128`)** | **`80.4 ms`** `512` · **`193.0 ms`** `2K` · **`678.3 ms`** `8K` · **`2,988 ms`** `32K` (`10,465 tok/s`) · **`18.23 s`** `128K` (`6,842 tok/s`) | `287–347 tok/s` decode |
+| **Warm `32K` Multi-Turn Prefix-Cache (`31,283` cached)** | **`41.4 ms` TTFT** · **`480 tok/s` decode** | 4 SWA `PrefixSlot`s |
+| **Full `1M` (`1,048,576`) Active Context** | **`27.94 GiB` VRAM** (auto `Q8_0` Global KV) · `512K` FP16 **`27.54 GiB`** | Capacity check on the earlier 550 W card; Q8 disables tree verification |
+
+**Separate [32-node experiment](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md#7-32-node-experiment):** on the same 600 W card, fast mode reached **713.43 tok/s** generating 512 tokens after tuning on the LRU prompt. Its replies differed from plain greedy. Ordered mode reached **582.64 tok/s** and matched the tested plain replies. The **762.32 tok/s** run generated 1,024 tokens; it did not meet the 750 tok/s goal at 512. These are not default server rates.
 
 ---
 
