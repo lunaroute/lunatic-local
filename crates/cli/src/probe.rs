@@ -78,6 +78,9 @@ pub struct HostInfo {
 }
 
 fn detect_cpu_asr() -> (bool, Option<&'static str>) {
+    if !cfg!(any(feature = "cuda", feature = "vulkan", feature = "cpu")) {
+        return (false, None);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2")
@@ -1419,6 +1422,12 @@ mod tests {
             cpu_simd: Some("avx2"),
             cpu_threads: 4,
         }
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "vulkan", feature = "cpu")))]
+    #[test]
+    fn probe_hides_cpu_asr_without_asr_feature() {
+        assert!(!detect_cpu_asr().0, "CLI without ASR feature must not advertise CPU ASR");
     }
 
     #[test]
