@@ -34,7 +34,7 @@ fn usage() -> ! {
   lunatic-local probe [--ctx N] [--slots N] [--type llm|asr] [--all] [--json]
   lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
-  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
+  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
   lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
@@ -383,14 +383,14 @@ fn main() -> Result<()> {
                 .with_context(|| format!("invalid --host IP address '{host_str}'"))?;
             let port = flag("--port", 8080);
             let bind_addr = std::net::SocketAddr::new(host_ip, port as u16);
-            #[cfg(any(feature = "cuda", feature = "vulkan"))]
+            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {
                 let quant_opt = flag_str("--quant");
                 if let Some(info) = lunatic_asr::inspect_model(model_path)? {
-                    let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
+                    let device = flag_str("--device");
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
-                    let engine = lunatic_asr::AsrEngine::load(model_path, quant_opt.as_deref(), device)?;
+                    let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     return lunatic_local::asr_http::serve_asr_http(bind_addr, info.name, engine, mode, max_tokens);
                 }
             }
@@ -455,7 +455,7 @@ fn main() -> Result<()> {
             );
             tokio_main(bind_addr, default_effort, engine)?;
         }
-        #[cfg(any(feature = "cuda", feature = "vulkan"))]
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
         Some("transcribe") => {
             use lunatic_local::asr_http::run_stdin_jsonl;
             let model_dir = Path::new(positional.get(1).context("model directory required")?);
@@ -464,8 +464,8 @@ fn main() -> Result<()> {
             let task = lunatic_asr::Task::from_str(&flag_str("--task").unwrap_or_else(|| "transcribe".into()))?;
             let quant_opt = flag_str("--quant");
             let max_tokens = flag("--max-tokens", 448) as usize;
-            let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
-            let mut engine = lunatic_asr::AsrEngine::load(model_dir, quant_opt.as_deref(), device)?;
+            let device = flag_str("--device");
+            let mut engine = lunatic_local::asr::load_engine(model_dir, quant_opt.as_deref(), device.as_deref())?;
             if args.iter().any(|a| a == "--stdin-jsonl") {
                 run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
             } else {

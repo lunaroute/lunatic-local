@@ -3,6 +3,40 @@ use anyhow::{Context, Result};
 use lunatic_asr::{load_wav_16k_mono, AsrEngine, ModelFamily, TranscribeOptions};
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrDeviceArg {
+    Auto,
+    Cpu,
+    Gpu(usize),
+}
+
+pub fn parse_device_arg(s: Option<&str>) -> Result<AsrDeviceArg> {
+    match s {
+        None => Ok(AsrDeviceArg::Auto),
+        Some(v) => {
+            let t = v.trim();
+            if t.eq_ignore_ascii_case("auto") {
+                Ok(AsrDeviceArg::Auto)
+            } else if t.eq_ignore_ascii_case("cpu") {
+                Ok(AsrDeviceArg::Cpu)
+            } else {
+                let n: usize = t.parse().with_context(|| {
+                    format!("invalid --device value '{v}' (expected numeric GPU ordinal, 'cpu', or 'auto')")
+                })?;
+                Ok(AsrDeviceArg::Gpu(n))
+            }
+        }
+    }
+}
+
+pub fn load_engine(dir: &Path, quant: Option<&str>, device: Option<&str>) -> Result<AsrEngine> {
+    match parse_device_arg(device)? {
+        AsrDeviceArg::Auto => AsrEngine::load(dir, quant, None),
+        AsrDeviceArg::Cpu => AsrEngine::load_cpu(dir, quant),
+        AsrDeviceArg::Gpu(n) => AsrEngine::load(dir, quant, Some(n)),
+    }
+}
+
 pub fn benchmark(cohere: bool) -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let flag = |key: &str| args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str());
@@ -12,7 +46,7 @@ pub fn benchmark(cohere: bool) -> Result<()> {
             .unwrap_or(default)
     };
     if args.len() == 1 || args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: {} --model <DIR> (--wav <FILE> | --wav-list <TSV>) [--lang en|de|fr|auto] [--quant f16|bf16|q8_0|q5_0|q4_1|q4_0] [--runs N] [--warmup N] [--device N]", args[0]);
+        println!("Usage: {} --model <DIR> (--wav <FILE> | --wav-list <TSV>) [--lang en|de|fr|auto] [--quant f16|bf16|q8_0|q5_0|q4_1|q4_0] [--runs N] [--warmup N] [--device N|cpu]", args[0]);
         if cohere {
             println!("Cohere: [--mode verbatim|clean] [--max-tokens N] [--quant hybrid|hybrid_q4|q8_q4_1|<enc>:<dec>]");
         }
@@ -27,7 +61,7 @@ pub fn benchmark(cohere: bool) -> Result<()> {
         max_tokens: num("--max-tokens", 448),
         ..Default::default()
     };
-    let load = || AsrEngine::load(dir, flag("--quant"), flag("--device").map(str::parse).transpose()?);
+    let load = || load_engine(dir, flag("--quant"), flag("--device"));
     if let Some(list) = flag("--wav-list") {
         let lines = std::fs::read_to_string(list).with_context(|| format!("read {list}"))?;
         let mut engine = load()?;
@@ -64,4 +98,19 @@ pub fn benchmark(cohere: bool) -> Result<()> {
     println!("median ({runs} runs): total={:.2} ms (RTFx={:.1}x) | mel={:.2} ms | enc={:.2} ms ({} frames) | dec={:.2} ms ({} toks{rate})", med.total_ms, med.rtfx(), med.mel_ms, med.enc_ms, med.enc_frames, med.dec_ms, med.n_tokens);
     println!("transcript: {last}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_device_arg, AsrDeviceArg};
+
+    #[test]
+    fn parse_device_arg_variants() {
+        assert_eq!(parse_device_arg(None).unwrap(), AsrDeviceArg::Auto);
+        assert_eq!(parse_device_arg(Some("auto")).unwrap(), AsrDeviceArg::Auto);
+        assert_eq!(parse_device_arg(Some("CPU")).unwrap(), AsrDeviceArg::Cpu);
+        assert_eq!(parse_device_arg(Some("2")).unwrap(), AsrDeviceArg::Gpu(2));
+        assert!(parse_device_arg(Some("gpu")).is_err());
+        assert!(parse_device_arg(Some("x")).is_err());
+    }
 }
