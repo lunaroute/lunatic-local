@@ -23,6 +23,7 @@ fn run_cuda(
     do_parity: bool,
     ppl_file: Option<String>,
     max_ppl_toks: usize,
+    dflash_path: Option<&Path>,
 ) -> Result<()> {
     let t0 = Instant::now();
     let g = gguf::Gguf::open(model_path)?;
@@ -53,6 +54,9 @@ fn run_cuda(
         tp_size,
         devices_spec,
     )?;
+    if let Some(dp) = dflash_path {
+        eng.attach_dflash(dp, &g, &sc)?;
+    }
     let vram_gib = eng.vram_used_bytes() as f64 / (1u64 << 30) as f64;
     println!(
         "loaded qwen4exp CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
@@ -188,19 +192,20 @@ fn run_cuda(
             println!("  want: {expected_24:?}");
         }
 
-        if eng.has_mtp() {
+        if eng.has_mtp() || eng.has_dflash() {
+            let lbl = if eng.has_dflash() { "df2  " } else { "mtp  " };
             eng.reset()?;
             let (mtp_toks, st_m) = eng.generate_stream(&ids, 24, None, &mut |_| true)?;
             let mtp_match = mtp_toks.iter().zip(&plain_toks).filter(|(a, b)| a == b).count();
             println!(
-                "[mtp  ] 24-tok vs plain: {mtp_match}/24 | drafted={} acc={} ({:.1}%) | text={:?}",
+                "[{lbl}] 24-tok vs plain: {mtp_match}/24 | drafted={} acc={} ({:.1}%) | text={:?}",
                 st_m.drafted,
                 st_m.accepted,
                 if st_m.drafted > 0 { 100.0 * st_m.accepted as f64 / st_m.drafted as f64 } else { 0.0 },
                 tok.decode(&mtp_toks)
             );
             if mtp_match < 24 {
-                println!("  mtp  : {mtp_toks:?}");
+                println!("  spec : {mtp_toks:?}");
                 println!("  plain: {plain_toks:?}");
             }
         }
@@ -225,6 +230,70 @@ fn run_cuda(
             1000.0 / wall_p.max(1e-9),
             eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
         );
+
+        if eng.has_dflash() {
+            eng.reset()?;
+            let t_m = Instant::now();
+            let (out_spec, st_m) = eng.generate_stream(&ids, n_gen, None, &mut |_| true)?;
+            let dt_m = t_m.elapsed().as_secs_f64();
+            let dec_m = (dt_m - st_m.prefill_secs).max(1e-9);
+            let wall_m = (out_spec.len().saturating_sub(1)) as f64 / dec_m;
+            let exact = out_spec.iter().zip(&out_plain).take_while(|(a, b)| a == b).count();
+            let avg_tok = if st_m.rounds > 0 { (st_m.accepted + st_m.rounds) as f64 / st_m.rounds as f64 } else { 1.0 };
+            println!(
+                "[bench df2  ] gen={} tok | wall_tg={:.2} t/s ({:.2} ms/tok, {:.2}x) | exact={exact}/{} | acc={}/{} ({:.1}%, {avg_tok:.2} tok/rnd) | draft={:.1}ms ver={:.1}ms | VRAM={:.2} GiB",
+                out_spec.len(),
+                wall_m,
+                1000.0 / wall_m.max(1e-9),
+                wall_m / wall_p.max(1e-9),
+                out_plain.len(),
+                st_m.accepted,
+                st_m.drafted,
+                100.0 * st_m.accepted as f64 / st_m.drafted.max(1) as f64,
+                st_m.draft_secs * 1e3,
+                st_m.verify_secs * 1e3,
+                eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
+            );
+            for (name, p) in [
+                ("math", "<|im_start|>user\nDerive the sum of the first n squares concisely.<|im_end|>\n<|im_start|>assistant\n<think></think>"),
+                ("python", "<|im_start|>user\nWrite a Python function `quicksort(xs)` cleanly.<|im_end|>\n<|im_start|>assistant\n<think></think>"),
+                ("json", "<|im_start|>user\nReturn a JSON array of 10 planets with name, mass_earth, and moons.<|im_end|>\n<|im_start|>assistant\n<think></think>"),
+            ] {
+                let pids = tok.encode(p)?;
+                eng.reset()?;
+                let tp = Instant::now();
+                let (op, sp) = eng.generate_stream_plain_qwen4(&pids, n_gen, &mut |_| true)?;
+                let tps_p = op.len().saturating_sub(1) as f64 / (tp.elapsed().as_secs_f64() - sp.prefill_secs).max(1e-9);
+                eng.reset()?;
+                let td = Instant::now();
+                let (od, sd) = eng.generate_stream(&pids, n_gen, None, &mut |_| true)?;
+                let tps_d = od.len().saturating_sub(1) as f64 / (td.elapsed().as_secs_f64() - sd.prefill_secs).max(1e-9);
+                let ex = od.iter().zip(&op).take_while(|(a, b)| a == b).count();
+                let atr = if sd.rounds > 0 { (sd.accepted + sd.rounds) as f64 / sd.rounds as f64 } else { 1.0 };
+                println!(
+                    "  [df2 {name:6}] exact={ex:3}/{} | plain={tps_p:6.2} t/s -> df2={tps_d:6.2} t/s ({:.2}x) | acc={}/{} ({:.1}%, {atr:.2} tok/rnd) | draft={:.1}ms ver={:.1}ms",
+                    op.len(),
+                    tps_d / tps_p.max(1e-9),
+                    sd.accepted,
+                    sd.drafted,
+                    100.0 * sd.accepted as f64 / sd.drafted.max(1) as f64,
+                    sd.draft_secs * 1e3,
+                    sd.verify_secs * 1e3,
+                );
+                if ex < op.len() && do_parity {
+                    let lo = ex.saturating_sub(2);
+                    let hi = (ex + 6).min(op.len()).min(od.len());
+                    println!(
+                        "    diverge @{ex}: plain={:?} ({:?}) | df2={:?} ({:?})",
+                        &op[lo..hi],
+                        tok.decode(&op[lo..hi]).unwrap_or_default(),
+                        &od[lo..hi],
+                        tok.decode(&od[lo..hi]).unwrap_or_default(),
+                    );
+                }
+            }
+            return Ok(());
+        }
 
         if eng.has_mtp() {
             eng.reset()?;
@@ -319,6 +388,7 @@ fn main() -> Result<()> {
     )
     .max(1) as usize;
     let devices_spec = flag_str("--devices");
+    let dflash_path = flag_str("--dflash").map(PathBuf::from);
 
     let use_cuda = {
         #[cfg(feature = "cuda")]
@@ -361,6 +431,7 @@ fn main() -> Result<()> {
                 do_parity,
                 ppl_file,
                 max_ppl,
+                dflash_path.as_deref(),
             );
         }
     }

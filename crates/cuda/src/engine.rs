@@ -1697,12 +1697,17 @@ impl CudaEngine {
 
         let vram0 = devs.iter().filter_map(|d| d.total_mem().ok()).min().unwrap_or(0);
         if arch == "qwen4exp" {
-            let n_draft = if opts.load_mtp { 1 } else { 0 };
             let ple_pref = PleModePref::from_env();
             let pp_size = pp_size_from_env();
+            let df_cand = if opts.load_mtp && tp_size == 1 && pp_size == 1 {
+                crate::dflash::discover_dflash_gguf(model_path, draft_path)
+            } else {
+                None
+            };
+            let n_draft = if df_cand.is_some() || !opts.load_mtp { 0 } else { 1 };
             let def_ch = crate::qwen4::default_qwen4_prefill_chunk(tp_size * pp_size, vram0, ctx_len);
             let eff_chunk = chunk.clamp(16, def_ch);
-            return Self::open_qwen4_pp_tp_from_loaded(
+            let mut eng = Self::open_qwen4_pp_tp_from_loaded(
                 &g,
                 &sc,
                 ctx_len,
@@ -1713,7 +1718,13 @@ impl CudaEngine {
                 pp_size,
                 tp_size,
                 devices_spec,
-            );
+            )?;
+            if let Some(df_path) = df_cand {
+                if let Err(e) = eng.attach_dflash(&df_path, &g, &sc) {
+                    eprintln!("lunatic-local CUDA: DFlash2 {} skipped: {e:#}", df_path.display());
+                }
+            }
+            return Ok(eng);
         }
 
         if arch == "flint" {
@@ -1726,7 +1737,15 @@ impl CudaEngine {
             let n_draft = if opts.load_mtp { 1 } else { 0 };
             let def_ch = crate::runtime::default_prefill_chunk(tp_size, vram0);
             let eff_chunk = chunk.min(def_ch).max(16);
-            return Self::open_qwen35_from_loaded(&g, &sc, ctx_len, eff_chunk, n_draft, tp_size, devices_spec);
+            let mut eng = Self::open_qwen35_from_loaded(&g, &sc, ctx_len, eff_chunk, n_draft, tp_size, devices_spec)?;
+            if opts.load_mtp && tp_size == 1 {
+                if let Some(df_path) = crate::dflash::discover_dflash_gguf(model_path, draft_path) {
+                    if let Err(e) = eng.attach_dflash(&df_path, &g, &sc) {
+                        eprintln!("lunatic-local CUDA: DFlash {} skipped: {e:#}", df_path.display());
+                    }
+                }
+            }
+            return Ok(eng);
         }
 
         if arch != "inkling2_loop" && arch != "inkling2" {
@@ -2098,7 +2117,13 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, n_draft } => format!(
                 "cuda {}, qwen4exp {}, ple={}, kv={}",
                 self.device_summary(),
-                if runner.has_mtp && *n_draft > 0 { format!("mtp n_draft={n_draft}") } else { "plain m=1".into() },
+                if let Some(ds) = runner.dflash_summary() {
+                    ds
+                } else if runner.has_mtp && *n_draft > 0 {
+                    format!("mtp n_draft={n_draft}")
+                } else {
+                    "plain m=1".into()
+                },
                 runner.ple_mode_label(),
                 if runner.kv_q8 { "q8_0" } else { "f16" }
             ),
@@ -2130,7 +2155,13 @@ impl CudaEngine {
                 "cuda {}, {} {}, kv={}",
                 self.device_summary(),
                 if runner.full_cfg.routed.is_some() { "qwen35moe" } else { "qwen35" },
-                if runner.has_mtp && *n_draft > 0 { format!("mtp n_draft={n_draft}") } else { "plain m=1".into() },
+                if let Some(ds) = runner.dflash_summary() {
+                    ds
+                } else if runner.has_mtp && *n_draft > 0 {
+                    format!("mtp n_draft={n_draft}")
+                } else {
+                    "plain m=1".into()
+                },
                 if runner.kv_q8 { "q8_0" } else { "f16" }
             ),
             Self::Qwen35Tp2(tp) => format!(
@@ -2204,6 +2235,28 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.pos(),
             Self::Qwen35Tp1 { runner, .. } => runner.pos(),
             Self::Qwen35Tp2(tp) => tp.rank0.pos(),
+        }
+    }
+
+    pub fn attach_dflash(&mut self, draft_path: &Path, g: &gguf::Gguf, sc: &sidecar::Sidecar) -> Result<bool> {
+        match self {
+            Self::Qwen35Tp1 { runner, .. } => {
+                runner.attach_dflash(draft_path, g, sc)?;
+                Ok(true)
+            }
+            Self::Qwen4Tp1 { runner, .. } => {
+                runner.attach_dflash(draft_path, g, sc)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        match self {
+            Self::Qwen35Tp1 { runner, .. } => runner.has_dflash(),
+            Self::Qwen4Tp1 { runner, .. } => runner.has_dflash(),
+            _ => false,
         }
     }
 
@@ -3049,7 +3102,9 @@ impl CudaEngine {
                     out.push(t);
                     sink(t)
                 };
-                let stats = if greedy && runner.has_mtp && *n_draft > 0 {
+                let stats = if greedy && runner.has_dflash() {
+                    runner.generate_stream_dflash(ids, max_new, &mut wrapped)?
+                } else if greedy && runner.has_mtp && *n_draft > 0 {
                     runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
                 } else if let Some((sc, seed)) = sample {
                     if !greedy && runner.has_mtp && *n_draft > 0 && Qwen4Cuda::can_stochastic_mtp(sc) {

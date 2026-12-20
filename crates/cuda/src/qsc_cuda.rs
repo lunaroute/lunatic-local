@@ -1774,12 +1774,13 @@ impl QscLinear {
                 return Ok(());
             }
         }
-        // Fast `HMMA.16816.F32.BF16` small-M (`5 <= m <= 16`) for narrow `BF16` matrices (`w_attn_conv_proj`, `w_ffn_conv_proj`, `w_sel_hidden`)!
+        // Fast `HMMA.16816.F32.BF16` small-M (`5 <= m <= 16`) with Split-K for narrow `BF16` matrices (`w_attn_conv_proj`, `w_ffn_conv_proj`, `w_sel_hidden`)!
         if (5..=16).contains(&m)
             && self.canonical == Canonical::Bf16
             && x_bf16_ptr != 0
             && (self.cols & 31) == 0
             && kernels.sm.has_imma_s8()
+            && splitk_scratch.is_some()
         {
             let gn32 = (self.rows as u32).div_ceil(32);
             let max_sk = ((self.cols / 32) / 4).clamp(1, 8) as u32;
@@ -1836,6 +1837,83 @@ impl QscLinear {
             }
             return Ok(());
         }
+        // Coalesced `L2::256B` BF16 GEMV for `9 <= m <= 16` (eliminates 87.5%-padded `128x128` HMMA on BF16 DFlash2 B=16!)
+        if (9..=16).contains(&m)
+            && self.canonical == Canonical::Bf16
+            && x_bf16_ptr != 0
+            && (self.cols & 7) == 0
+            && std::env::var("LUNATIC_COAL_M16").ok().as_deref() != Some("0")
+        {
+            la.x = x_bf16_ptr;
+            la.x_q8_ds = 0;
+            la.x_is_q8 = 0;
+            let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+            return unsafe {
+                kernels.launch("qsc_gemv_bf16_m16_coal", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+            };
+        }
+        // 100%-coalesced Swap-AB `IMMA.16832.S32.S8` verify GEMM for `9 <= m <= 16` (`284 TOPS` + coalesced GDDR6X!)
+        // (For `5 <= m <= 8`, zero-SMEM `qsc_gemv_*_m8_coal` wins by +25% via higher occupancy & zero sync!)
+        if (9..=16).contains(&m)
+            && kernels.sm.has_imma_s8()
+            && !is_scalar
+            && la.x_is_q8 != 0
+            && self.rows >= 1024
+            && std::env::var("LUNATIC_COAL_TC_M16").ok().as_deref() != Some("0")
+        {
+            let ktc = match self.canonical {
+                Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m16_tc"),
+                Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m16_tc"),
+                Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m16_tc"),
+                Canonical::Q8 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q8_m16_tc"),
+                Canonical::Iq4Nl if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_iq4nl_m16_tc"),
+                Canonical::Q5_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_0_m16_tc"),
+                _ => None,
+            };
+            if let Some(kname) = ktc {
+                let gn = (self.rows as u32).div_ceil(64);
+                return unsafe {
+                    kernels.launch(kname, &LaunchConfig::new([gn, 1, 1], [128, 1, 1], stream), &mut la)
+                };
+            }
+        }
+        // 100%-coalesced L2::256B verify GEMV fallback for `5 <= m <= 16` (`Q6_K`, narrow N < 1024, non-128 K)
+        if (5..=16).contains(&m)
+            && !is_scalar
+            && la.x_is_q8 != 0
+            && (self.cols & 31) == 0
+            && std::env::var("LUNATIC_COAL_M16").ok().as_deref() != Some("0")
+        {
+            let kcoal = if m <= 8 {
+                match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m8_coal"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m8_coal"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m8_coal"),
+                    Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m8_coal"),
+                    Canonical::Q8 => Some("qsc_gemv_q8_m8_coal"),
+                    Canonical::Iq4Nl => Some("qsc_gemv_iq4nl_m8_coal"),
+                    Canonical::Q5_0 => Some("qsc_gemv_q5_0_m8_coal"),
+                    _ => None,
+                }
+            } else {
+                match self.canonical {
+                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m16_coal"),
+                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m16_coal"),
+                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m16_coal"),
+                    Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m16_coal"),
+                    Canonical::Q8 => Some("qsc_gemv_q8_m16_coal"),
+                    Canonical::Iq4Nl => Some("qsc_gemv_iq4nl_m16_coal"),
+                    Canonical::Q5_0 => Some("qsc_gemv_q5_0_m16_coal"),
+                    _ => None,
+                }
+            };
+            if let Some(kname) = kcoal {
+                let grid = [(self.rows as u32).div_ceil(4), 1, 1];
+                return unsafe {
+                    kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
+                };
+            }
+        }
         if m <= 8 {
             let use_pdl = m <= 4;
             if is_scalar && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
@@ -1864,7 +1942,7 @@ impl QscLinear {
                 }
             }
             // Swap-AB `IMMA.16832` verify kernel for `5 <= m <= 8` (`256 <= rows <= 262144`, deterministic `split_k=1`!)
-            if m >= 5 && kernels.sm.has_imma_s8() && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 262_144 {
+            if (5..=8).contains(&m) && kernels.sm.has_imma_s8() && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 262_144 {
                 let km8 = match self.canonical {
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m8"),
                     Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_nvfp4_m8"),

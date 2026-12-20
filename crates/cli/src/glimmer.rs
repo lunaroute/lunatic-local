@@ -71,7 +71,10 @@ pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path
         "Glimmer requires one slot and 1..1048576 context tokens"
     );
     let budget = lunatic_local::probe::detect_host().budget_per_gpu_gib(1);
-    let kv = glimmer_kv_gib(ctx as u32, 1);
+    let q8 = std::env::var("LUNATIC_GLIMMER_KV_Q8")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let kv = glimmer_kv_gib(ctx as u32, 1) * if q8 { 272.0 / 512.0 } else { 1.0 };
+    let kv_kind = if q8 { "Q8_0" } else { "FP16" };
     let weights = g.path.metadata()?.len() as f64 / 1_073_741_824.0;
     let mut total = weights + kv + GLIMMER_SCRATCH_GIB;
     if let Some(path) = draft {
@@ -80,7 +83,7 @@ pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path
         println!("DFlash-2 weights + KV/scratch ~{assistant:.2} GiB");
         total += assistant;
     }
-    println!("Muse Glimmer · native Metal · {ctx} tokens\nweights {weights:.2} GiB, FP16 KV (39 SWA + 13 global) {kv:.2} GiB, scratch ~{GLIMMER_SCRATCH_GIB} GiB\nestimated total {total:.2} GiB / Metal budget {budget:.2} GiB");
+    println!("Muse Glimmer · native Metal · {ctx} tokens\nweights {weights:.2} GiB, {kv_kind} KV (39 SWA + 13 global) {kv:.2} GiB, scratch ~{GLIMMER_SCRATCH_GIB} GiB\nestimated total {total:.2} GiB / Metal budget {budget:.2} GiB");
     if total > budget {
         eprintln!("warning: exceeds working set; expect paging or allocation failure");
     }

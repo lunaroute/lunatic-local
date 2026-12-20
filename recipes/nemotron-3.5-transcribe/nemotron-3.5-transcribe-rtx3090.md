@@ -35,6 +35,7 @@ Measured live (`--warmup 1 --runs 5`, `IQ4_NL` LLM + `F16` PEE encoder = **`19.8
 | **All 28 FLEURS Clips (`488.4 s`, 14 Langs)** (`q8_0` PEE, `19.21 GiB`) | — | — | — | — | **`11.19 s`** (**43.6×** pooled) |
 
 - **Verification:** `100%` bit-identical greedy output between batched prefill (`chunk=512`) and step-by-step prefill (`chunk=1`), `cos = 0.999565` across all 52 layers, `7/7` `asr_cuda_parity` GPU tests pass, `0` `compute-sanitizer --tool memcheck` errors, `0` `compute-sanitizer --tool racecheck` hazards, and `STACK:0 LOCAL:0` on all 25 kernels in `nemotron_h.cubin`.
+- **External `DFlash 2` Speculative Decoding (`1×` RTX 3090, `20.97 GiB` VRAM):** Pair with `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-DFlash2-BF16.gguf` (`--dflash` or sibling auto-discovery) for **`58.0×–61.0×` RTFx** (`164.3–172.8 ms`, `exact=true`, `7.25–9.67 tok/rnd`) on `10.02 s` EN and **`77.7×` RTFx** (`330.4 ms`, `~333 tok/s` pure decode) on `25.68 s` EN. See [`recipes/dflash-rtx3090.md`](../dflash-rtx3090.md).
 
 ---
 

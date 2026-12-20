@@ -25,11 +25,14 @@ use crate::cohere_asr::{
     alloc_buf, launch_asr_gemm, resolve_asr_device, upload_asr_mat, upload_bytes_buf,
     upload_f32_buf, AsrMat,
 };
-use crate::params::{AsrOpArgs, QscMoeArgs};
+use crate::params::{AsrOpArgs, Q4ArgmaxArgs, QscMoeArgs};
 use crate::qsc_cuda::QscLinear;
 use crate::runtime::{
-    memset_zero_async, Context, DeviceBuffer, Graph, GraphExec, Kernels, LaunchConfig, Stream,
+    copy_dtod_async, memset_zero_async, Context, DeviceBuffer, Graph, GraphExec, Kernels,
+    LaunchConfig, Stream,
 };
+use crate::runner::CudaSpecStats;
+use std::path::PathBuf;
 
 const PREFILL_CHUNK: usize = 512;
 const DEFAULT_MAX_CTX: usize = 16_384;
@@ -228,6 +231,22 @@ enum LlmLayerBufs {
 // Main Engine: `Nemotron35TranscribeCuda`
 // ============================================================================
 
+struct NtDFlashState {
+    dflash: crate::dflash::DFlashCuda,
+    max_b: usize,
+    d_logits: DeviceBuffer,
+    d_am_vals: DeviceBuffer,
+    d_am_idxs: DeviceBuffer,
+    d_argmax: DeviceBuffer,
+    d_backup_conv: DeviceBuffer,
+    d_backup_ssm: DeviceBuffer,
+    d_replay_zxbcdt: DeviceBuffer,
+    conv_bytes: usize,
+    ssm_bytes: usize,
+    zxbcdt_row_bytes: usize,
+    verify_graphs: std::collections::HashMap<usize, GraphExec>,
+}
+
 pub struct Nemotron35TranscribeCuda {
     pub pee_cfg: PeeConfig,
     pub llm_cfg: NemotronHMoeConfig,
@@ -237,8 +256,10 @@ pub struct Nemotron35TranscribeCuda {
     pub max_ctx: usize,
     pub gpu_mem_bytes: u64,
     pub device_name: String,
+    pub last_spec_stats: Option<CudaSpecStats>,
+    llm_path: PathBuf,
 
-    _ctx: Context,
+    ctx: Context,
     stream: Stream,
     kernels: Kernels,
     keep: Vec<DeviceBuffer>,
@@ -311,6 +332,7 @@ pub struct Nemotron35TranscribeCuda {
     i_out_tok: usize,      // [4] u32
 
     dec_graph: Option<GraphExec>,
+    dflash: Option<NtDFlashState>,
 }
 
 impl Nemotron35TranscribeCuda {
@@ -483,7 +505,7 @@ impl Nemotron35TranscribeCuda {
         let i_router_lg = alloc_buf(&mut keep, &ctx, PREFILL_CHUNK * llm_cfg.n_routed_experts * 4)?;
         let i_top_ids = alloc_buf(&mut keep, &ctx, PREFILL_CHUNK * llm_cfg.num_experts_per_tok * 4)?;
         let i_top_w = alloc_buf(&mut keep, &ctx, PREFILL_CHUNK * llm_cfg.num_experts_per_tok * 4)?;
-        let i_exp_off = alloc_buf(&mut keep, &ctx, (llm_cfg.n_routed_experts + 1 + llm_cfg.num_experts_per_tok) * 4)?;
+        let i_exp_off = alloc_buf(&mut keep, &ctx, (llm_cfg.n_routed_experts + 2 + 128) * 4)?;
         let i_dst2src = alloc_buf(&mut keep, &ctx, PREFILL_CHUNK * llm_cfg.num_experts_per_tok * 4)?;
         let i_mid_q8 = alloc_buf(&mut keep, &ctx, PREFILL_CHUNK * llm_cfg.num_experts_per_tok * llm_cfg.moe_intermediate_size)?;
         let i_mid_ds = alloc_buf(&mut keep, &ctx, PREFILL_CHUNK * llm_cfg.num_experts_per_tok * (llm_cfg.moe_intermediate_size / 16) * 8)?;
@@ -502,7 +524,9 @@ impl Nemotron35TranscribeCuda {
 
         let mut engine = Self {
             pee_cfg, llm_cfg, tok, mel, enc_fmt, max_ctx, gpu_mem_bytes, device_name: device_name.clone(),
-            _ctx: ctx, stream, kernels, keep,
+            last_spec_stats: None,
+            llm_path: llm_path.clone(),
+            ctx, stream, kernels, keep,
             asr_branch, diar_branch, diar_enc_proj, i_diar_enc_proj_b, i_diar_upsample_w, i_diar_upsample_b,
             diar_h2h, i_diar_h2h_b, diar_spks, i_fuse_p24, i_fuse_diar_kernel, i_fuse_asr_ln_w, i_fuse_asr_ln_b,
             fuse_proj, i_fuse_proj_b,
@@ -513,15 +537,97 @@ impl Nemotron35TranscribeCuda {
             i_sub_bf16, i_router_lg, i_top_ids, i_top_w, i_exp_off, i_dst2src, i_mid_q8, i_mid_ds,
             i_partials, i_shexp_mid, i_shexp_out, i_attn_q, i_attn_k, i_attn_v, i_attn_o, i_logits, i_out_tok,
             dec_graph: None,
+            dflash: None,
         };
         engine.capture_decode_graph()?;
+        if std::env::var("LUNATIC_NO_DFLASH").ok().as_deref() != Some("1") {
+            if let Some(dp) = crate::dflash::discover_dflash_gguf(&llm_path, None) {
+                if let Err(e) = engine.attach_dflash(&dp) {
+                    eprintln!("Nemotron35TranscribeCuda: warning: failed to auto-attach DFlash {}: {e:#}", dp.display());
+                }
+            }
+        }
         eprintln!(
-            "Nemotron35TranscribeCuda loaded ({device_name} {}, TP=1): PEE (32L ASR + 31L Diar [{enc_fmt:?}]) + 52L nemotron_h_moe ({:.2} GiB VRAM) in {:.0} ms",
+            "Nemotron35TranscribeCuda loaded ({device_name} {}, TP=1): PEE (32L ASR + 31L Diar [{enc_fmt:?}]) + 52L nemotron_h_moe{} ({:.2} GiB VRAM) in {:.0} ms",
             sm.arch_name(),
-            gpu_mem_bytes as f64 / 1_073_741_824.0,
+            engine.dflash_summary().map(|s| format!(" + {s}")).unwrap_or_default(),
+            engine.gpu_mem_bytes as f64 / 1_073_741_824.0,
             t0.elapsed().as_secs_f64() * 1e3
         );
         Ok(engine)
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub fn dflash_summary(&self) -> Option<String> {
+        self.dflash.as_ref().map(|d| {
+            format!(
+                "{} bs={}",
+                if d.dflash.cfg.is_dflash2 { "dflash2" } else { "dflash" },
+                d.dflash.cfg.block_size
+            )
+        })
+    }
+
+    pub fn attach_dflash(&mut self, draft_path: &Path) -> Result<()> {
+        self.ctx.bind()?;
+        let g_tgt = Gguf::open(&self.llm_path).with_context(|| format!("open target LLM {}", self.llm_path.display()))?;
+        let sc_tgt = open_or_build_qsc(&g_tgt, &self.llm_path)?;
+        let dflash = crate::dflash::DFlashCuda::open_from_path(
+            &self.ctx,
+            draft_path,
+            &g_tgt,
+            &sc_tgt,
+            self.llm_cfg.vocab_size,
+            self.max_ctx,
+            PREFILL_CHUNK,
+        )?;
+        ensure!(
+            dflash.cfg.n_embd == self.llm_cfg.hidden_size,
+            "DFlash H={} != Nemotron35Transcribe H={}",
+            dflash.cfg.n_embd,
+            self.llm_cfg.hidden_size
+        );
+        let max_b = dflash.cfg.block_size.max(8);
+        let n_mamba = self.layers.iter().filter(|l| matches!(l, LlmLayerBufs::Mamba(_))).count();
+        let conv_bytes = 6144 * 3 * 4;
+        let ssm_bytes = 64 * 64 * 128 * 4;
+        let zxbcdt_row_bytes = 10304 * 2;
+        let align = |n: usize| (n.max(1) + 255) & !255;
+        let d_logits = DeviceBuffer::alloc(&self.ctx, align(max_b * self.llm_cfg.vocab_size * 4))?;
+        let d_am_vals = DeviceBuffer::alloc(&self.ctx, align(max_b * 64 * 4))?;
+        let d_am_idxs = DeviceBuffer::alloc(&self.ctx, align(max_b * 64 * 4))?;
+        let d_argmax = DeviceBuffer::alloc(&self.ctx, align(max_b * 4))?;
+        let d_backup_conv = DeviceBuffer::alloc(&self.ctx, align(n_mamba.max(1) * conv_bytes))?;
+        let d_backup_ssm = DeviceBuffer::alloc(&self.ctx, align(n_mamba.max(1) * ssm_bytes))?;
+        let d_replay_zxbcdt = DeviceBuffer::alloc(&self.ctx, align(n_mamba.max(1) * max_b * zxbcdt_row_bytes))?;
+        let extra_bytes = dflash.vram_bytes()
+            + (d_logits.len()
+                + d_am_vals.len()
+                + d_am_idxs.len()
+                + d_argmax.len()
+                + d_backup_conv.len()
+                + d_backup_ssm.len()
+                + d_replay_zxbcdt.len()) as u64;
+        self.gpu_mem_bytes += extra_bytes;
+        self.dflash = Some(NtDFlashState {
+            dflash,
+            max_b,
+            d_logits,
+            d_am_vals,
+            d_am_idxs,
+            d_argmax,
+            d_backup_conv,
+            d_backup_ssm,
+            d_replay_zxbcdt,
+            conv_bytes,
+            ssm_bytes,
+            zxbcdt_row_bytes,
+            verify_graphs: std::collections::HashMap::new(),
+        });
+        Ok(())
     }
 
     // ------------------------------------------------------------------------
@@ -771,12 +877,15 @@ impl Nemotron35TranscribeCuda {
     // 52-Layer Hybrid `nemotron_h_moe` LLM Forward Pass (Prefill & Graphed M=1)
     // ------------------------------------------------------------------------
 
-    fn reset_llm_states(&self) -> Result<()> {
+    fn reset_llm_states(&mut self) -> Result<()> {
         for layer in &self.layers {
             if let LlmLayerBufs::Mamba(ml) = layer {
                 memset_zero_async(self.keep[ml.conv_state].ptr(), self.keep[ml.conv_state].len(), &self.stream)?;
                 memset_zero_async(self.keep[ml.ssm_state].ptr(), self.keep[ml.ssm_state].len(), &self.stream)?;
             }
+        }
+        if let Some(df) = &mut self.dflash {
+            df.dflash.reset();
         }
         Ok(())
     }
@@ -806,6 +915,17 @@ impl Nemotron35TranscribeCuda {
     }
 
     fn launch_llm_layers(&self, n_tok: usize, pos0: usize, use_state_pos: bool) -> Result<()> {
+        self.launch_llm_layers_dflash(n_tok, pos0, use_state_pos, false, false)
+    }
+
+    fn launch_llm_layers_dflash(
+        &self,
+        n_tok: usize,
+        pos0: usize,
+        use_state_pos: bool,
+        capture_taps: bool,
+        save_replay: bool,
+    ) -> Result<()> {
         let d = self.llm_cfg.hidden_size;
         let d32 = d as u32;
         let t32 = n_tok as u32;
@@ -817,8 +937,17 @@ impl Nemotron35TranscribeCuda {
         let inter = self.llm_cfg.moe_intermediate_size;
         let attn_scale = 1.0f32 / (self.llm_cfg.head_dim as f32).sqrt();
         let gqa_ratio = (self.llm_cfg.num_attention_heads / self.llm_cfg.num_key_value_heads) as u32;
+        let tap_pre = std::env::var("LUNATIC_NT_DF_TAP0").ok().as_deref() == Some("1");
+        let mut mamba_idx = 0usize;
 
-        for layer in &self.layers {
+        for (il, layer) in self.layers.iter().enumerate() {
+            if capture_taps && tap_pre {
+                if let Some(df) = &self.dflash {
+                    if let Some(ti) = df.dflash.cfg.target_layers.iter().position(|&tl| tl == il) {
+                        df.dflash.tap_pack_async(&self.kernels, &self.stream, self.keep[self.i_h].ptr(), false, n_tok, ti)?;
+                    }
+                }
+            }
             match layer {
                 LlmLayerBufs::Mamba(ml) => {
                     // Fused RMSNorm -> BF16 + inline Q8_1_16 (zero extra quant kernel!)
@@ -833,6 +962,18 @@ impl Nemotron35TranscribeCuda {
                     };
                     unsafe { self.kernels.launch("nt_rmsnorm_f32_to_bf16", &LaunchConfig::new([t32, 1, 1], [256, 1, 1], &self.stream), &mut rn)?; }
                     ml.ssm_in.launch_prequant(&self.kernels, &self.stream, self.keep[self.i_xn].ptr(), xq8_p, xds_p, self.keep[self.i_zxbcdt].ptr(), n_tok, 0, 0.0, 0)?;
+
+                    if save_replay {
+                        if let Some(df) = &self.dflash {
+                            copy_dtod_async(
+                                df.d_replay_zxbcdt.ptr() + (mamba_idx * df.max_b * df.zxbcdt_row_bytes) as u64,
+                                self.keep[self.i_zxbcdt].ptr(),
+                                n_tok * df.zxbcdt_row_bytes,
+                                &self.stream,
+                            )?;
+                        }
+                    }
+                    mamba_idx += 1;
 
                     let mut cv = AsrOpArgs {
                         b0: self.keep[self.i_zxbcdt].ptr(),
@@ -960,26 +1101,40 @@ impl Nemotron35TranscribeCuda {
                         _pad_w3: 0,
                     };
                     if n_tok == 1 {
+                        // Use 32-elem Q8_1 `nh_moe_up_relu2_*_m1` + 8-lane `qsc_moe_w2_*_m1_8l` for bit-exact parity with batch verify!
                         let k_up = match ml.up_exps.canonical {
-                            Canonical::Iq4Nl => "nt_moe_up_relu2_iq4nl_m1",
-                            Canonical::Nvfp4 => "nt_moe_up_relu2_nvfp4_m1",
-                            _ => "nt_moe_up_relu2_generic_m1",
+                            Canonical::Iq4Nl => "nh_moe_up_relu2_iq4nl_m1",
+                            Canonical::Nvfp4 => "nh_moe_up_relu2_nvfp4_m1",
+                            _ => "nh_moe_up_relu2_generic_m1",
                         };
                         unsafe {
-                            self.kernels.launch(k_up, &LaunchConfig::new([top_k as u32, (inter as u32) / 16, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                            self.kernels.launch(k_up, &LaunchConfig::new([top_k as u32, (inter as u32) / 32, 1], [256, 1, 1], &self.stream), &mut ma)?;
                         }
-                        let k_dn = match ml.down_exps.canonical {
-                            Canonical::Iq4Nl => "qsc_moe_w2_iq4nl_m1",
-                            Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_m1",
-                            Canonical::Q8 => "qsc_moe_w2_q8_m1",
-                            Canonical::Iq4Xs => "qsc_moe_w2_iq4xs_m1",
-                            Canonical::Q4K => "qsc_moe_w2_q4k_m1",
-                            Canonical::Q5K => "qsc_moe_w2_q5k_m1",
-                            _ => "qsc_moe_w2_dp4a",
-                        };
-                        let rows_per_cta = 8u32;
-                        unsafe {
-                            self.kernels.launch(k_dn, &LaunchConfig::new([top_k as u32, (d as u32).div_ceil(rows_per_cta), 1], [256, 1, 1], &self.stream), &mut ma)?;
+                        let use_8l = (inter & 255) == 0
+                            && matches!(ml.down_exps.canonical, Canonical::Iq4Nl | Canonical::Iq4Xs | Canonical::Q5K | Canonical::Q8);
+                        if use_8l {
+                            let k_dn = match ml.down_exps.canonical {
+                                Canonical::Iq4Nl => "qsc_moe_w2_iq4nl_m1_8l",
+                                Canonical::Iq4Xs => "qsc_moe_w2_iq4xs_m1_8l",
+                                Canonical::Q5K => "qsc_moe_w2_q5k_m1_8l",
+                                _ => "qsc_moe_w2_q8_m1_8l",
+                            };
+                            unsafe {
+                                self.kernels.launch(k_dn, &LaunchConfig::new([(d as u32).div_ceil(32), top_k as u32, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                            }
+                        } else {
+                            let k_dn = match ml.down_exps.canonical {
+                                Canonical::Iq4Nl => "qsc_moe_w2_iq4nl_m1",
+                                Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_m1",
+                                Canonical::Q8 => "qsc_moe_w2_q8_m1",
+                                Canonical::Iq4Xs => "qsc_moe_w2_iq4xs_m1",
+                                Canonical::Q4K => "qsc_moe_w2_q4k_m1",
+                                Canonical::Q5K => "qsc_moe_w2_q5k_m1",
+                                _ => "qsc_moe_w2_dp4a",
+                            };
+                            unsafe {
+                                self.kernels.launch(k_dn, &LaunchConfig::new([top_k as u32, (d as u32).div_ceil(8), 1], [256, 1, 1], &self.stream), &mut ma)?;
+                            }
                         }
                     } else {
                         let total_pairs = n_tok * top_k;
@@ -993,14 +1148,29 @@ impl Nemotron35TranscribeCuda {
                         }
                         let has_imma32 = self.kernels.sm.has_imma_s8();
                         if total_pairs <= 128 || !has_imma32 {
-                            let k_dn = match ml.down_exps.canonical {
-                                Canonical::Iq4Nl => "qsc_moe_w2_iq4nl_dp4a",
-                                Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_dp4a",
-                                Canonical::Q8 => "qsc_moe_w2_q8_dp4a",
-                                _ => "qsc_moe_w2_dp4a",
-                            };
-                            unsafe {
-                                self.kernels.launch(k_dn, &LaunchConfig::new([total_pairs as u32, (d as u32).div_ceil(8), 1], [256, 1, 1], &self.stream), &mut ma)?;
+                            let use_8l_lpt = total_pairs <= 128
+                                && (inter & 255) == 0
+                                && matches!(ml.down_exps.canonical, Canonical::Iq4Nl | Canonical::Iq4Xs | Canonical::Q5K | Canonical::Q8);
+                            if use_8l_lpt {
+                                let k_dn = match ml.down_exps.canonical {
+                                    Canonical::Iq4Nl => "qsc_moe_w2_iq4nl_o1_8l_lpt",
+                                    Canonical::Iq4Xs => "qsc_moe_w2_iq4xs_o1_8l_lpt",
+                                    Canonical::Q5K => "qsc_moe_w2_q5k_o1_8l_lpt",
+                                    _ => "qsc_moe_w2_q8_o1_8l_lpt",
+                                };
+                                unsafe {
+                                    self.kernels.launch(k_dn, &LaunchConfig::new([(d as u32).div_ceil(32), total_pairs as u32, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                                }
+                            } else {
+                                let k_dn = match ml.down_exps.canonical {
+                                    Canonical::Iq4Nl => "qsc_moe_w2_iq4nl_dp4a",
+                                    Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_dp4a",
+                                    Canonical::Q8 => "qsc_moe_w2_q8_dp4a",
+                                    _ => "qsc_moe_w2_dp4a",
+                                };
+                                unsafe {
+                                    self.kernels.launch(k_dn, &LaunchConfig::new([total_pairs as u32, (d as u32).div_ceil(8), 1], [256, 1, 1], &self.stream), &mut ma)?;
+                                }
                             }
                         } else {
                             let n2_tiles = (d as u32).div_ceil(64);
@@ -1092,6 +1262,137 @@ impl Nemotron35TranscribeCuda {
                     };
                     unsafe { self.kernels.launch("nt_add_bf16_to_f32", &LaunchConfig::new([((n_tok * d) as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut add)?; }
                 }
+            }
+            if capture_taps && !tap_pre {
+                if let Some(df) = &self.dflash {
+                    if let Some(ti) = df.dflash.cfg.target_layers.iter().position(|&tl| tl == il + 1) {
+                        df.dflash.tap_pack_async(&self.kernels, &self.stream, self.keep[self.i_h].ptr(), false, n_tok, ti)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn launch_verify_dflash_body(&self, m: usize) -> Result<()> {
+        let df = self.dflash.as_ref().context("DFlash not attached")?;
+        let d = self.llm_cfg.hidden_size;
+        let d32 = d as u32;
+        let q8_sc = (self.keep[self.i_xq8].ptr(), self.keep[self.i_xds].ptr());
+
+        // Backup Mamba-2 states before speculative forward (`~60 us` for 50 MiB DtoD)
+        let mut mi = 0usize;
+        for layer in &self.layers {
+            if let LlmLayerBufs::Mamba(ml) = layer {
+                copy_dtod_async(df.d_backup_conv.ptr() + (mi * df.conv_bytes) as u64, self.keep[ml.conv_state].ptr(), df.conv_bytes, &self.stream)?;
+                copy_dtod_async(df.d_backup_ssm.ptr() + (mi * df.ssm_bytes) as u64, self.keep[ml.ssm_state].ptr(), df.ssm_bytes, &self.stream)?;
+                mi += 1;
+            }
+        }
+
+        let mut emb = AsrOpArgs {
+            b0: self.keep[self.i_tok_embd].ptr(),
+            b1: self.keep[self.i_h].ptr(),
+            b2: self.keep[self.i_tok_ids].ptr(),
+            a0: d32, a1: 0,
+            ..Default::default()
+        };
+        unsafe { self.kernels.launch("nt_embed_bf16_to_f32", &LaunchConfig::new([d32.div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut emb)?; }
+        // `use_state_pos = true`: `nt_kv_store_f16` & `nt_attn_nope_gqa_d128` read `pos0` dynamically from `i_state[1]`!
+        self.launch_llm_layers_dflash(m, 0, true, true, true)?;
+
+        let mut on = AsrOpArgs {
+            b0: self.keep[self.i_h].ptr(),
+            b1: self.keep[self.i_output_norm].ptr(),
+            b2: self.keep[self.i_xn].ptr(),
+            b4: q8_sc.0,
+            b5: q8_sc.1,
+            a0: d32, f0: self.llm_cfg.rms_norm_eps,
+            ..Default::default()
+        };
+        unsafe { self.kernels.launch("nt_rmsnorm_f32_to_bf16", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut on)?; }
+        self.lm_head.launch_prequant(&self.kernels, &self.stream, self.keep[self.i_xn].ptr(), q8_sc.0, q8_sc.1, df.d_logits.ptr(), m, 1, 0.0, 0)?;
+
+        let vocab = self.llm_cfg.vocab_size as i32;
+        let num_parts = 64.min(vocab.max(1));
+        let mut aa = Q4ArgmaxArgs {
+            logits: df.d_logits.ptr(),
+            part_vals: df.d_am_vals.ptr(),
+            part_idxs: df.d_am_idxs.ptr(),
+            out_toks: df.d_argmax.ptr(),
+            m: m as i32,
+            vocab,
+            num_parts,
+            _pad: 0,
+        };
+        unsafe {
+            self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
+            self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, m as u32, 1], [64, 1, 1], &self.stream), &mut aa)?;
+        }
+        Ok(())
+    }
+
+    fn verify_dflash(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
+        let m = toks.len();
+        let max_b = self.dflash.as_ref().context("DFlash not attached")?.max_b;
+        ensure!((2..=max_b).contains(&m), "verify_dflash m={m} out of 2..={max_b}");
+
+        let st_pos: [u32; 4] = [0, pos0 as u32, 0, 0];
+        self.keep[self.i_state].write_async(0, bytemuck::cast_slice(&st_pos), &self.stream)?;
+        self.keep[self.i_tok_ids].write_async(0, bytemuck::cast_slice(toks), &self.stream)?;
+
+        let use_graph = std::env::var("ASR_NO_GRAPH").ok().as_deref() != Some("1");
+        if use_graph {
+            if !self.dflash.as_ref().unwrap().verify_graphs.contains_key(&m) {
+                let cap = Graph::begin_capture_relaxed(&self.stream)?;
+                self.launch_verify_dflash_body(m)?;
+                let ge = cap.end()?.instantiate(0)?;
+                ge.upload(&self.stream)?;
+                self.dflash.as_mut().unwrap().verify_graphs.insert(m, ge);
+            }
+            self.dflash.as_ref().unwrap().verify_graphs.get(&m).unwrap().launch(&self.stream)?;
+        } else {
+            self.launch_verify_dflash_body(m)?;
+        }
+        self.stream.synchronize()?;
+        let mut out_i32 = vec![0i32; m];
+        self.dflash.as_ref().unwrap().d_argmax.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        Ok(out_i32.into_iter().map(|x| x as u32).collect())
+    }
+
+    fn rollback_and_replay_mamba(&self, n_keep: usize) -> Result<()> {
+        let df = self.dflash.as_ref().context("DFlash not attached")?;
+        let mut mi = 0usize;
+        for layer in &self.layers {
+            if let LlmLayerBufs::Mamba(ml) = layer {
+                copy_dtod_async(self.keep[ml.conv_state].ptr(), df.d_backup_conv.ptr() + (mi * df.conv_bytes) as u64, df.conv_bytes, &self.stream)?;
+                copy_dtod_async(self.keep[ml.ssm_state].ptr(), df.d_backup_ssm.ptr() + (mi * df.ssm_bytes) as u64, df.ssm_bytes, &self.stream)?;
+                if n_keep > 0 {
+                    let z_ptr = df.d_replay_zxbcdt.ptr() + (mi * df.max_b * df.zxbcdt_row_bytes) as u64;
+                    let mut cv = AsrOpArgs {
+                        b0: z_ptr,
+                        b1: self.keep[ml.conv_w].ptr(),
+                        b2: self.keep[ml.conv_b].ptr(),
+                        b3: self.keep[ml.conv_state].ptr(),
+                        b4: self.keep[self.i_xbc_f32].ptr(),
+                        a0: n_keep as u32, a1: 6144, a2: 10304, a3: 4096,
+                        ..Default::default()
+                    };
+                    unsafe { self.kernels.launch("nt_mamba2_conv1d_silu", &LaunchConfig::new([6144u32.div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut cv)?; }
+                    let mut sc_op = AsrOpArgs {
+                        b0: z_ptr,
+                        b1: self.keep[self.i_xbc_f32].ptr(),
+                        b2: self.keep[ml.dt_bias].ptr(),
+                        b3: self.keep[ml.ssm_a].ptr(),
+                        b4: self.keep[ml.ssm_d].ptr(),
+                        b5: self.keep[ml.ssm_state].ptr(),
+                        b6: self.keep[self.i_mamba_y].ptr(),
+                        a0: n_keep as u32, a1: 10304, a2: 10240,
+                        ..Default::default()
+                    };
+                    unsafe { self.kernels.launch("nt_mamba2_ssm_scan_f32", &LaunchConfig::new([512, 1, 1], [256, 1, 1], &self.stream), &mut sc_op)?; }
+                }
+                mi += 1;
             }
         }
         Ok(())
@@ -1196,6 +1497,7 @@ impl Nemotron35TranscribeCuda {
 
         // Single contiguous spliced prefill when the whole prompt fits in one chunk (saves 2x 52L weight reads!),
         // falling back seamlessly to chunked prefill for long-form audio (> ~35 s).
+        let has_df = self.dflash.is_some();
         let last_m: usize;
         if prompt_len <= pf_chunk {
             self.stream.synchronize()?;
@@ -1219,37 +1521,63 @@ impl Nemotron35TranscribeCuda {
                 ..Default::default()
             };
             unsafe { self.kernels.launch("nt_embed_bf16_to_f32", &LaunchConfig::new([d32.div_ceil(256), suffix_ids.len() as u32, 1], [256, 1, 1], &self.stream), &mut emb_s)?; }
-            self.launch_llm_layers(prompt_len, 0, false)?;
+            self.launch_llm_layers_dflash(prompt_len, 0, false, has_df, false)?;
+            if let Some(df) = &mut self.dflash {
+                df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &self.lm_head, &prefix_ids)?;
+                df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &self.lm_head, &suffix_ids)?;
+                df.dflash.commit_taps_async(&self.kernels, &self.stream, 0, 0, prompt_len)?;
+            }
             pos = prompt_len;
             last_m = prompt_len;
         } else {
-            let prefill_toks = |ids: &[u32], pos: &mut usize| -> Result<()> {
-                for ch in ids.chunks(pf_chunk) {
-                    let m = ch.len();
-                    self.stream.synchronize()?;
-                    self.keep[self.i_tok_ids].write(0, bytemuck::cast_slice(ch))?;
-                    let mut emb = AsrOpArgs {
-                        b0: self.keep[self.i_tok_embd].ptr(),
-                        b1: self.keep[self.i_h].ptr(),
-                        b2: self.keep[self.i_tok_ids].ptr(),
-                        a0: d32, a1: 0,
-                        ..Default::default()
-                    };
-                    unsafe { self.kernels.launch("nt_embed_bf16_to_f32", &LaunchConfig::new([d32.div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut emb)?; }
-                    self.launch_llm_layers(m, *pos, false)?;
-                    *pos += m;
+            for ch in prefix_ids.chunks(pf_chunk) {
+                let m = ch.len();
+                self.stream.synchronize()?;
+                self.keep[self.i_tok_ids].write(0, bytemuck::cast_slice(ch))?;
+                let mut emb = AsrOpArgs {
+                    b0: self.keep[self.i_tok_embd].ptr(),
+                    b1: self.keep[self.i_h].ptr(),
+                    b2: self.keep[self.i_tok_ids].ptr(),
+                    a0: d32, a1: 0,
+                    ..Default::default()
+                };
+                unsafe { self.kernels.launch("nt_embed_bf16_to_f32", &LaunchConfig::new([d32.div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut emb)?; }
+                self.launch_llm_layers_dflash(m, pos, false, has_df, false)?;
+                if let Some(df) = &mut self.dflash {
+                    df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &self.lm_head, ch)?;
+                    df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, m)?;
                 }
-                Ok(())
-            };
-            prefill_toks(&prefix_ids, &mut pos)?;
+                pos += m;
+            }
             for ch_s in (0..t_enc).step_by(pf_chunk) {
                 let m = (t_enc - ch_s).min(pf_chunk);
                 self.stream.synchronize()?;
                 self.keep[self.i_h].write(0, bytemuck::cast_slice(&audio_emb[ch_s * d..(ch_s + m) * d]))?;
-                self.launch_llm_layers(m, pos, false)?;
+                self.launch_llm_layers_dflash(m, pos, false, has_df, false)?;
+                if let Some(df) = &mut self.dflash {
+                    df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, m)?;
+                }
                 pos += m;
             }
-            prefill_toks(&suffix_ids, &mut pos)?;
+            for ch in suffix_ids.chunks(pf_chunk) {
+                let m = ch.len();
+                self.stream.synchronize()?;
+                self.keep[self.i_tok_ids].write(0, bytemuck::cast_slice(ch))?;
+                let mut emb = AsrOpArgs {
+                    b0: self.keep[self.i_tok_embd].ptr(),
+                    b1: self.keep[self.i_h].ptr(),
+                    b2: self.keep[self.i_tok_ids].ptr(),
+                    a0: d32, a1: 0,
+                    ..Default::default()
+                };
+                unsafe { self.kernels.launch("nt_embed_bf16_to_f32", &LaunchConfig::new([d32.div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut emb)?; }
+                self.launch_llm_layers_dflash(m, pos, false, has_df, false)?;
+                if let Some(df) = &mut self.dflash {
+                    df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &self.lm_head, ch)?;
+                    df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, m)?;
+                }
+                pos += m;
+            }
             last_m = ((suffix_ids.len() - 1) % pf_chunk) + 1;
         }
 
@@ -1282,19 +1610,114 @@ impl Nemotron35TranscribeCuda {
         let mut out_ids = Vec::with_capacity(max_gen.min(256));
 
         let mut cur_tok = tok_out[0];
-        while cur_tok != eos_id && out_ids.len() < max_gen {
-            out_ids.push(cur_tok);
-            if out_ids.len() >= max_gen {
-                break;
+        if self.dflash.is_some() {
+            let mut st = CudaSpecStats {
+                prefill_secs: prefill_ms * 1e-3,
+                ..Default::default()
+            };
+            let cfg_bs = self.dflash.as_ref().unwrap().dflash.cfg.block_size;
+            let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(cfg_bs)
+                .clamp(2, cfg_bs);
+            let emb_base = self.keep[self.i_tok_embd].ptr();
+            while cur_tok != eos_id && out_ids.len() < max_gen {
+                out_ids.push(cur_tok);
+                if out_ids.len() >= max_gen {
+                    break;
+                }
+                let rem_ctx = self.max_ctx.saturating_sub(pos);
+                let rem_gen = max_gen - out_ids.len();
+                let block_len = req_bs.min(rem_ctx).min(rem_gen + 1);
+                if block_len < 2 {
+                    let st_cur: [u32; 4] = [cur_tok, pos as u32, 0, 0];
+                    self.keep[self.i_state].write(0, bytemuck::cast_slice(&st_cur))?;
+                    if let Some(ref g) = self.dec_graph {
+                        g.launch(&self.stream)?;
+                    } else {
+                        self.launch_decode_step()?;
+                    }
+                    self.stream.synchronize()?;
+                    self.keep[self.i_out_tok].read(0, bytemuck::cast_slice_mut(&mut tok_out))?;
+                    cur_tok = tok_out[0];
+                    pos += 1;
+                    st.rounds += 1;
+                    continue;
+                }
+
+                let td = Instant::now();
+                let anc_ptr = emb_base + (cur_tok as u64) * (d as u64) * 2;
+                let prop = self.dflash.as_mut().unwrap().dflash.propose_block(
+                    &self.kernels,
+                    &self.stream,
+                    None,
+                    &self.lm_head,
+                    cur_tok,
+                    Some((anc_ptr, true)),
+                    pos,
+                    block_len,
+                )?;
+                let d_use = prop.tokens.len();
+                st.draft_secs += td.elapsed().as_secs_f64();
+
+                let mut batch = Vec::with_capacity(1 + d_use);
+                batch.push(cur_tok);
+                batch.extend_from_slice(&prop.tokens[..d_use]);
+
+                let tv = Instant::now();
+                let preds = self.verify_dflash(&batch, pos)?;
+                let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+                let bonus = preds[n_acc];
+
+                let mut stopped_at: Option<usize> = None;
+                for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                    if dt == eos_id {
+                        stopped_at = Some(j + 1);
+                        break;
+                    }
+                    out_ids.push(dt);
+                    if out_ids.len() >= max_gen {
+                        stopped_at = Some(j + 1);
+                        break;
+                    }
+                }
+                let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                if eff_keep < batch.len() {
+                    self.rollback_and_replay_mamba(eff_keep)?;
+                }
+                if let Some(df) = &mut self.dflash {
+                    df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &self.lm_head, &batch[..eff_keep])?;
+                    df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
+                }
+                st.verify_secs += tv.elapsed().as_secs_f64();
+                st.rounds += 1;
+                st.drafted += d_use;
+                st.accepted += n_acc;
+                pos += eff_keep;
+
+                if stopped_at.is_some() || out_ids.len() >= max_gen {
+                    break;
+                }
+                cur_tok = bonus;
             }
-            if let Some(ref g) = self.dec_graph {
-                g.launch(&self.stream)?;
-            } else {
-                self.launch_decode_step()?;
+            self.last_spec_stats = Some(st);
+        } else {
+            self.last_spec_stats = None;
+            while cur_tok != eos_id && out_ids.len() < max_gen {
+                out_ids.push(cur_tok);
+                if out_ids.len() >= max_gen {
+                    break;
+                }
+                if let Some(ref g) = self.dec_graph {
+                    g.launch(&self.stream)?;
+                } else {
+                    self.launch_decode_step()?;
+                }
+                self.stream.synchronize()?;
+                self.keep[self.i_out_tok].read(0, bytemuck::cast_slice_mut(&mut tok_out))?;
+                cur_tok = tok_out[0];
             }
-            self.stream.synchronize()?;
-            self.keep[self.i_out_tok].read(0, bytemuck::cast_slice_mut(&mut tok_out))?;
-            cur_tok = tok_out[0];
         }
 
         let gen_ms = t_gen_s.elapsed().as_secs_f64() * 1e3;
@@ -1326,7 +1749,7 @@ impl Nemotron35TranscribeCuda {
         ))
     }
 
-    fn debug_layer_parity(&self, toks: &[u32]) -> Result<()> {
+    fn debug_layer_parity(&mut self, toks: &[u32]) -> Result<()> {
         let m = toks.len();
         let d = self.llm_cfg.hidden_size;
         let d32 = d as u32;

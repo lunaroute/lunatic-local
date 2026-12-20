@@ -47,18 +47,19 @@ Inspect exact VRAM budgets at `128K` (`131,072`) or `1M` (`1,048,576`) context b
   --port 8080 \
   --ctx 131072
 
-# Full 1M (1,048,576) context (35.63 GiB default FP16 Global KV, or 29.54 GiB with LUNATIC_GLIMMER_KV_Q8=1)
-LUNATIC_GLIMMER_KV_Q8=1 ./target/release/lunatic-local serve \
+# Full 1M (1,048,576) context (35.6–38.1 GiB default FP16 Global KV, or 29.54 GiB with --kv-q8)
+./target/release/lunatic-local serve \
   models/glimmer-nvfp4/Muse-Glimmer-1.5-30B-NVFP4.gguf \
   --host 127.0.0.1 \
   --port 8080 \
-  --ctx 1048576
+  --ctx 1048576 \
+  --kv-q8
 ```
 
-- **Direct fast replies (`453.8 tok/s` code, `771.9 tok/s` copy, `184.0 tok/s` prose)**: pass `"reasoning_effort": "none"` (or `"low"`).
+- **Direct fast replies (`408.4–453.8 tok/s` code, `713.5–771.9 tok/s` copy, `175.5–184.0 tok/s` prose)**: pass `"reasoning_effort": "none"` (or `"low"`).
 - **Glimmer 1.5 recipient reasoning (`to=self` / `to=commentary` / `to=user`)**: pass `"reasoning_effort": "low" | "medium" | "high"`; internal `to=self` reasoning streams cleanly into `reasoning_content` while `to=user` / `to=commentary` emit visible `content` without leaking header tokens.
-- **Code / file edits (`1,595–1,624 tok/s` HTTP `BurstEdit`)**: pass `"prediction": {"type": "content", "content": "<existing file text>"}`.
-- **Calibrated decisions (`/v1/systemone` & `/v1/decisions`)**: supported on the same loaded server instance, sharing the 8-slot GPU prefix cache (`37.0 ms` warm `32K` TTFT).
+- **Code / file edits (`1,572–1,624 tok/s` HTTP `BurstEdit`)**: pass `"prediction": {"type": "content", "content": "<existing file text>"}`.
+- **Calibrated decisions (`/v1/systemone` & `/v1/decisions`)**: supported on the same loaded server instance, sharing the 8-slot GPU prefix cache (`37.0–43.0 ms` warm `32K` TTFT, `4.28×` faster than `muse-inference`).
 
 ---
 
@@ -83,3 +84,21 @@ LUNATIC_GLIMMER_KV_Q8=1 ./target/release/lunatic-local serve \
 python3 scripts/glimmer_quality.py --port 8080 /tmp/glimmer_dflash2_quality.json
 python3 scripts/compare_glimmer.py record /tmp/lunatic_glimmer.json --port 8080 --tokens 512 --trials 5
 ```
+
+---
+
+## 5. Verified Reference Throughput vs Meta `muse-inference` (`0.1.0rc7`, Same `RTX PRO 6000`)
+
+5-trial warmed median head-to-head on `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`600 W`, `--ctx 131072`, `temperature = 0`, `concurrency = 1`; full methodology & `450 W` Workstation Edition tables in [`../../docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md`](../../docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md)):
+
+| Workload | **`lunatic-local` CUDA (`NVFP4` + `DFlash-2`)** | Meta `muse-inference` (`cuda-nvfp4-text` + Helion + `DFlash-2`) | Advantage |
+|---|---:|---:|---|
+| **`compare_glimmer.py` — `code` (`512` tok)** | **`402.3–408.4 tok/s`** *(Workstation: **`453.8`**)* | `327.3–330.6 tok/s` *(Workstation: `439.3–440.0`)* | **`+22.9%..+23.5%` faster** |
+| **`compare_glimmer.py` — `prose` (`512` tok)** | **`173.1–175.5 tok/s`** *(Workstation: **`184.0`**)* | `163.4–164.9 tok/s` *(Workstation: `179.3–179.7`)* | **`+5.9%..+6.4%` faster** |
+| **`compare_glimmer.py` — `copy` (`512` tok)** | **`707.2–713.5 tok/s`** *(Workstation: **`771.9`**)* | `517.5–520.5 tok/s` *(Workstation: `538.4–538.7`)* | **`+36.7%..+43.4%` faster** |
+| **Cold HTTP TTFT (`512` / `2K` / `8K`)** | **`75.9 ms` / `187.7 ms` / `681.2 ms`** *(up to **`12,389 tok/s`**)* | `96.5 ms` / `206.3 ms` / `737.1 ms` | **`+8.2%..+27.1%` faster prefill** |
+| **Cold HTTP TTFT (`32K` / `128K`)** | **`2.85 s` (`11,861 tok/s`) / `14.83 s` (`8,566 tok/s`)** | `3.20 s` (`10,570 tok/s`) / `16.33 s` (`7,781 tok/s`) | **`-348 ms` @ `32K` · `-1.50 s` @ `128K`** |
+| **Cold `128K` Long-Context Decode** | **`162.9 tok/s`** *(best `194.5`)* | `123.0 tok/s` | **`+32.4%` faster decode** |
+| **Warm `32K` Multi-Turn (`33,448` cached)** | **`43.0 ms` TTFT** · **`475.2 tok/s` decode** *(WS: `37.0 ms` / `524.2`)* | `184.1 ms` TTFT · `382.4 tok/s` decode | **`4.28×` lower TTFT · `+24.3%` decode** |
+| **`BurstEdit` (`"prediction"`, `1,600` tok)** | **`1,571.8–1,624.3 tok/s`** | *Unsupported* | Dual-view `SuffixDrafter` |
+| **Full `1M` (`1,048,576`) Active Context** | **`29.54 GiB` (`--kv-q8`) / `38.14 GiB` (`FP16`) · `274.1 tok/s`** | Hard-capped at `876,544` | **Full `1M` context on 1 GPU** |

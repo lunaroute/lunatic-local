@@ -80,7 +80,7 @@ impl CudaGraph {
     }
     pub fn has_draft(&self) -> bool {
         match self {
-            Self::Engine(r) => r.has_mtp(),
+            Self::Engine(r) => r.has_mtp() || r.has_dflash(),
             Self::Qwen4Hf(r) => r.has_draft(),
             Self::Qwen4HfTp2(r) => r.has_draft(),
             Self::NemoChonk(r) => r.has_draft(),
@@ -1128,9 +1128,20 @@ impl Engine {
                     let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
-                        let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
+                        let df_cand = if n_draft > 0 && tp_size == 1 && pp_size == 1 {
+                            cuda::dflash::discover_dflash_gguf(model, draft_path)
+                        } else {
+                            None
+                        };
+                        let eff_nd = if df_cand.is_some() {
+                            0
+                        } else if n_draft == usize::MAX {
+                            1
+                        } else {
+                            n_draft
+                        };
                         let eff_chunk = chunk.unwrap_or_else(|| cuda::qwen4::default_qwen4_prefill_chunk(pp_size * tp_size, vram0, ctx_usize));
-                        cuda::CudaEngine::open_qwen4_pp_tp(
+                        let mut eng = cuda::CudaEngine::open_qwen4_pp_tp(
                             model,
                             ctx_usize,
                             eff_chunk,
@@ -1140,14 +1151,41 @@ impl Engine {
                             pp_size,
                             tp_size,
                             devices_spec,
-                        )?
+                        )?;
+                        if let Some(df_path) = df_cand {
+                            let g_df = gguf::Gguf::open(model)?;
+                            let sc_df = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
+                            if let Err(e) = eng.attach_dflash(&df_path, &g_df, &sc_df) {
+                                eprintln!("lunatic-local serve CUDA: DFlash2 {} skipped: {e:#}", df_path.display());
+                            }
+                        }
+                        eng
                     } else if is_flint {
                         let eff_chunk = chunk.unwrap_or(def_qsc_chunk);
                         cuda::CudaEngine::open_flint(model, ctx_usize, eff_chunk, tp_size, devices_spec)?
                     } else if is_qwen35 {
-                        let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
-                        let eff_chunk = chunk.unwrap_or(def_qsc_chunk);
-                        cuda::CudaEngine::open_qwen35(model, ctx_usize, eff_chunk, eff_nd, tp_size, devices_spec)?
+                        let df_cand = if n_draft > 0 && tp_size == 1 {
+                            cuda::dflash::discover_dflash_gguf(model, draft_path)
+                        } else {
+                            None
+                        };
+                        let eff_nd = if df_cand.is_some() {
+                            0
+                        } else if n_draft == usize::MAX {
+                            1
+                        } else {
+                            n_draft
+                        };
+                        let eff_chunk = chunk.unwrap_or(def_qsc_chunk.min(1024));
+                        let mut eng = cuda::CudaEngine::open_qwen35(model, ctx_usize, eff_chunk, eff_nd, tp_size, devices_spec)?;
+                        if let Some(df_path) = df_cand {
+                            let g_df = gguf::Gguf::open(model)?;
+                            let sc_df = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
+                            if let Err(e) = eng.attach_dflash(&df_path, &g_df, &sc_df) {
+                                eprintln!("lunatic-local serve CUDA: DFlash {} skipped: {e:#}", df_path.display());
+                            }
+                        }
+                        eng
                     } else {
                         let auto_fp8_kv = cuda::runner::should_auto_fp8_kv(vram0, tp_size, ctx_usize);
                         let def_ink_chunk = if auto_fp8_kv {
@@ -1162,7 +1200,7 @@ impl Engine {
                             .ok()
                             .and_then(|s| s.parse::<usize>().ok())
                             .unwrap_or(1);
-                        let mut opts = cuda::CudaOpts::fast(n_draft > 0 && draft_path.is_some());
+                        let mut opts = cuda::CudaOpts::fast(n_draft > 0 && (draft_path.is_some() || is_qwen4 || is_qwen35));
                         if auto_fp8_kv && !kv_bf16 {
                             opts.kv_fp8 = true;
                         }
@@ -1613,6 +1651,11 @@ impl Engine {
                     if matches!(graph, ModelGraph::NemotronDecision { .. }) {
                         return format!("{rt} (nemotron-decision)");
                     }
+                    if let ModelGraph::Glimmer(gl) = graph {
+                        let spec = if gl.has_draft() { "dflash2" } else { "plain" };
+                        let kv = if gl.is_kv_q8() { "+kv_q8" } else { "" };
+                        return format!("{rt} (glimmer/{spec}{kv})");
+                    }
                     return rt.into();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -1653,7 +1696,7 @@ impl Engine {
                 ModelGraph::GlimmerVk(_, df2) => df2.is_some(),
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 #[cfg(target_os = "macos")]
-                ModelGraph::Glimmer(_) => false,
+                ModelGraph::Glimmer(gl) => gl.has_draft(),
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -2104,7 +2147,7 @@ impl Engine {
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => {} // sequential fallback below
                 #[cfg(target_os = "macos")]
-                ModelGraph::Glimmer(_) => {} // sequential fallback below
+                ModelGraph::Glimmer(gl) => return gl.eval_logits_batch(gpu, prefix, suffixes),
             }
         }
         #[cfg(feature = "cuda")]

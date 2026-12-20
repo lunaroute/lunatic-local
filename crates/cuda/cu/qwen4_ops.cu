@@ -1703,7 +1703,7 @@ LF_KERNEL(q4_qsc_ple_conv_add, Q4QscPleArgs) {
         int64_t idx = (int64_t)m * ch + c;
         float x = a.normed[idx];
         float acc = h0 * w0 + h3 * w1 + h6 * w2 + x * w3;
-        a.res_hc[idx] += a.gated[idx] + lf_silu(acc);
+        if (a.res_hc) a.res_hc[idx] += a.gated[idx] + lf_silu(acc);
         h0 = h1; h1 = h2; h2 = h3; h3 = h4; h4 = h5; h5 = h6; h6 = h7; h7 = h8; h8 = x;
         if (ring) {
             uint32_t dst_slot = (src_slot + (uint32_t)m + 1u) % n_slots;
@@ -1714,9 +1714,11 @@ LF_KERNEL(q4_qsc_ple_conv_add, Q4QscPleArgs) {
         }
     }
     if (!ring) {
-        a.conv_state[sso + 0] = h0; a.conv_state[sso + 1] = h1; a.conv_state[sso + 2] = h2;
-        a.conv_state[sso + 3] = h3; a.conv_state[sso + 4] = h4; a.conv_state[sso + 5] = h5;
-        a.conv_state[sso + 6] = h6; a.conv_state[sso + 7] = h7; a.conv_state[sso + 8] = h8;
+        uint32_t dst_slot = ((a.frame[3] & 2u) != 0u) ? ((src_slot + 1u) % n_slots) : src_slot;
+        int64_t dso = (int64_t)dst_slot * snap_stride + so;
+        a.conv_state[dso + 0] = h0; a.conv_state[dso + 1] = h1; a.conv_state[dso + 2] = h2;
+        a.conv_state[dso + 3] = h3; a.conv_state[dso + 4] = h4; a.conv_state[dso + 5] = h5;
+        a.conv_state[dso + 6] = h6; a.conv_state[dso + 7] = h7; a.conv_state[dso + 8] = h8;
     }
 }
 
@@ -1805,7 +1807,9 @@ LF_KERNEL(q4_gdn_conv_silu, Q4GdnArgs) {
         }
     }
     if (!ring) {
-        a.conv_state[sso + 0] = h0; a.conv_state[sso + 1] = h1; a.conv_state[sso + 2] = h2;
+        uint32_t dst_slot = ((a.frame[3] & 2u) != 0u) ? ((src_slot + 1u) % n_slots) : src_slot;
+        int64_t dso = (int64_t)dst_slot * snap_stride + layer_off;
+        a.conv_state[dso + 0] = h0; a.conv_state[dso + 1] = h1; a.conv_state[dso + 2] = h2;
     }
 }
 
@@ -1859,8 +1863,10 @@ LF_KERNEL(q4_gdn_conv_state_tail, Q4GdnArgs) {
     if (c >= conv_dim || a.m < 3) return;
 
     uint32_t src_slot = a.frame[1];
+    uint32_t n_slots = max(a.frame[2], 1u);
+    uint32_t dst_slot = ((a.frame[3] & 2u) != 0u) ? ((src_slot + 1u) % n_slots) : src_slot;
     int64_t snap_stride = (int64_t)a.n_gdn * conv_dim * 3;
-    int64_t sso = (int64_t)src_slot * snap_stride + (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
+    int64_t sso = (int64_t)dst_slot * snap_stride + (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
     a.conv_state[sso + 0] = a.qkvz[(int64_t)(a.m - 3) * qkvz_dim + c];
     a.conv_state[sso + 1] = a.qkvz[(int64_t)(a.m - 2) * qkvz_dim + c];
     a.conv_state[sso + 2] = a.qkvz[(int64_t)(a.m - 1) * qkvz_dim + c];
@@ -1981,9 +1987,10 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
     }
 
     if (!ring) {
+        uint32_t dst_slot = ((a.frame[3] & 2u) != 0u) ? ((src_slot + 1u) % n_slots) : src_slot;
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            q4_store_st4(a.gdn_state, (int64_t)src_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane, st[r], fp16_state);
+            q4_store_st4(a.gdn_state, (int64_t)dst_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane, st[r], fp16_state);
         }
     }
 }
@@ -2066,9 +2073,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_gdn_prep_m4(const __grid
         a.qkv_silu[(int64_t)m * conv_dim + c] = y;
     }
     if (!ring) {
-        a.conv_state[sso + 0] = h0;
-        a.conv_state[sso + 1] = h1;
-        a.conv_state[sso + 2] = h2;
+        uint32_t dst_slot = ((a.frame[3] & 2u) != 0u) ? ((src_slot + 1u) % n_slots) : src_slot;
+        int64_t dso = (int64_t)dst_slot * snap_stride + layer_off;
+        a.conv_state[dso + 0] = h0;
+        a.conv_state[dso + 1] = h1;
+        a.conv_state[dso + 2] = h2;
     }
 }
 
@@ -2148,9 +2157,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_gdn_state_step_256(const
     }
 
     if (!ring) {
-        int64_t src_base = (int64_t)src_slot * snap_stride4 + head_base4;
-        q4_store_st4(a.gdn_state, src_base + (j_start + 0) * 32 + lane, st0, fp16_state);
-        q4_store_st4(a.gdn_state, src_base + (j_start + 1) * 32 + lane, st1, fp16_state);
+        uint32_t dst_slot = ((a.frame[3] & 2u) != 0u) ? ((src_slot + 1u) % n_slots) : src_slot;
+        int64_t dst_base = (int64_t)dst_slot * snap_stride4 + head_base4;
+        q4_store_st4(a.gdn_state, dst_base + (j_start + 0) * 32 + lane, st0, fp16_state);
+        q4_store_st4(a.gdn_state, dst_base + (j_start + 1) * 32 + lane, st1, fp16_state);
     }
 }
 
@@ -2589,10 +2599,12 @@ extern "C" __global__ __launch_bounds__(128, 3) void q4_gdn_chunk16_tc(const __g
     }
 
     // 5. Write final state back to HBM once!
+    uint32_t dst_slot_c16 = ((a.frame[3] & 2u) != 0u) ? ((src_slot + 1u) % max(a.frame[2], 1u)) : src_slot;
+    int64_t dst_base4_c16 = (int64_t)dst_slot_c16 * snap_stride4 + (int64_t)a.gdn_idx * a.n_v_heads * 128 * 32 + (int64_t)h * 128 * 32;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         int j = wid * 8 + r;
-        q4_store_st4(a.gdn_state, base4 + (int64_t)(j_base + j) * 32 + lane, *(const float4*)&s_S[j][lane * 4], fp16_state);
+        q4_store_st4(a.gdn_state, dst_base4_c16 + (int64_t)(j_base + j) * 32 + lane, *(const float4*)&s_S[j][lane * 4], fp16_state);
     }
 }
 

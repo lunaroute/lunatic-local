@@ -12,6 +12,8 @@ pub mod toy_ckpt;
 #[cfg(feature = "cuda")]
 pub mod cohere_asr;
 #[cfg(feature = "cuda")]
+pub mod dflash;
+#[cfg(feature = "cuda")]
 pub mod engine;
 #[cfg(feature = "cuda")]
 pub mod flint;
@@ -62,6 +64,8 @@ pub mod whisper;
 
 #[cfg(feature = "cuda")]
 pub use cohere_asr::CohereAsrCuda;
+#[cfg(feature = "cuda")]
+pub use dflash::{discover_dflash_gguf, DFlashCuda, DFlashGgufConfig, DFlashProposal};
 #[cfg(feature = "cuda")]
 pub use engine::CudaEngine;
 #[cfg(feature = "cuda")]

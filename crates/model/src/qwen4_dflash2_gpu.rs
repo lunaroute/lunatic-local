@@ -249,13 +249,21 @@ struct Df2W {
 }
 
 impl Df2W {
-    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str) -> Result<Self> {
+    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str, glimmer: bool) -> Result<Self> {
         let e = sc.tensor(name).with_context(|| format!("DFlash2 sidecar missing {name}"))?;
         let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
         keep.push(cb);
         let ci = keep.len() - 1;
         let pi = if e.params_len > 0 {
-            let pb = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+            let pb = if glimmer && e.canonical == Canonical::Q4K {
+                #[cfg(target_os = "linux")]
+                let params = crate::glimmer_xe::upload_params(gpu, sc, e)?;
+                #[cfg(not(target_os = "linux"))]
+                let params = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+                params
+            } else {
+                kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?
+            };
             keep.push(pb);
             keep.len() - 1
         } else {
@@ -265,7 +273,9 @@ impl Df2W {
         Ok(Self {
             ci,
             pi,
-            fmt: mm_fmt_df2(e.canonical)?,
+            fmt: if glimmer && e.canonical == Canonical::Q4K && keep[pi].size * 2 == e.params_len {
+                Q4_MM_Q4K_UNIFORM
+            } else { mm_fmt_df2(e.canonical)? },
             k: e.dims[0] as u32,
             rows: e.dims[1] as u32,
         })
@@ -371,6 +381,12 @@ impl Qwen4DFlash2Gpu {
         gpu: &Gpu,
         max_commit: usize,
     ) -> Result<Self> {
+        Self::open_impl(draft_path, g_tgt, sc_tgt, gpu, max_commit, false)
+    }
+
+    pub(crate) fn open_impl(
+        draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar, gpu: &Gpu, max_commit: usize, xe_glimmer: bool,
+    ) -> Result<Self> {
         ensure!(
             gpu.coopmat.supported,
             "Qwen4 DFlash2 GPU engine requires hardware simdgroup_matrix / cooperative matrix support"
@@ -394,8 +410,17 @@ impl Qwen4DFlash2Gpu {
         let full_vocab = lm_ent.rows as usize;
         let mut cfg = Qwen4DFlash2Config::from_gguf(&dg, full_vocab)?;
         let flint = g_tgt.meta.get_u32("flint.block_count").is_some();
-        let normal_rope = g_tgt.meta.get_str("general.architecture") == Some("muse-glimmer");
-        if let Some(bs_ov) = std::env::var("LUNATIC_DFLASH2_BS").ok().and_then(|s| s.parse::<usize>().ok()) {
+        // The official assistant uses split-half RoPE, unlike its target (see glimmer/dflash.metal).
+        let normal_rope = !xe_glimmer && g_tgt.meta.get_str("general.architecture") == Some("muse-glimmer");
+        if xe_glimmer {
+            ensure!(cfg.h == 6656 && cfg.inter == 19968 && cfg.n_layer == 5 && cfg.nh == 32 && cfg.nkv == 8
+                && cfg.hd == 128 && cfg.block_size == 16 && cfg.target_layers == [2, 14, 26, 38, 50]
+                && cfg.mask_token_id == 201818 && cfg.selector_rank == 256 && cfg.selector_top_k == 16
+                && cfg.conv_kernel == 2 && cfg.conv_group_size == 16 && cfg.sliding_window == 2048
+                && full_vocab == 202048 && dg.vocab.tokens == g_tgt.vocab.tokens
+                && dg.meta.get_bool("dflash.attention.causal") == Some(false),
+                "expected a matching Glimmer 1.5 DFlash2 draft and target vocabulary");
+        } else if let Some(bs_ov) = std::env::var("LUNATIC_DFLASH2_BS").ok().and_then(|s| s.parse::<usize>().ok()) {
             if bs_ov >= 2 && bs_ov <= cfg.block_size {
                 cfg.block_size = bs_ov;
             }
@@ -442,7 +467,8 @@ impl Qwen4DFlash2Gpu {
         };
 
         // Upload DFlash2 weights
-        let w_fc = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, "fc.weight")?;
+        let upload = |keep: &mut Vec<Buf>, name: &str| Df2W::upload(gpu, &dsc, keep, i_dummy, name, xe_glimmer);
+        let w_fc = upload(&mut keep, "fc.weight")?;
         let enc_norm_name = if dg.tensors.iter().any(|t| t.name == "enc.output_norm.weight") {
             "enc.output_norm.weight"
         } else {
@@ -450,7 +476,7 @@ impl Qwen4DFlash2Gpu {
         };
         let i_enc_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, enc_norm_name)?)?;
         let i_out_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, "output_norm.weight")?)?;
-        let w_sel_h = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, "selector_hidden.weight")?;
+        let w_sel_h = upload(&mut keep, "selector_hidden.weight")?;
 
         struct LayerW {
             i_attn_norm: usize,
@@ -475,11 +501,11 @@ impl Qwen4DFlash2Gpu {
             let i_attn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("attn_norm.weight"))?)?;
             let i_ffn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("ffn_norm.weight"))?)?;
             let i_attn_conv_base = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("attn_conv_base"))?)?;
-            let w_attn_conv_proj = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_conv_proj.weight"))?;
-            let w_q = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_q.weight"))?;
-            let w_k = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_k.weight"))?;
-            let w_v = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_v.weight"))?;
-            let w_out = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_output.weight"))?;
+            let w_attn_conv_proj = upload(&mut keep, &p("attn_conv_proj.weight"))?;
+            let w_q = upload(&mut keep, &p("attn_q.weight"))?;
+            let w_k = upload(&mut keep, &p("attn_k.weight"))?;
+            let w_v = upload(&mut keep, &p("attn_v.weight"))?;
+            let w_out = upload(&mut keep, &p("attn_output.weight"))?;
             let qn = dequant_gguf_f32(&dg, &p("attn_q_norm.weight"))?;
             let kn = dequant_gguf_f32(&dg, &p("attn_k_norm.weight"))?;
             let mut qkn = qn;
@@ -487,10 +513,10 @@ impl Qwen4DFlash2Gpu {
             let i_qk_norms = upload_f32(&mut keep, gpu, &qkn)?;
             let i_k_norm = upload_f32(&mut keep, gpu, &kn)?;
             let i_ffn_conv_base = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("ffn_conv_base"))?)?;
-            let w_ffn_conv_proj = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_conv_proj.weight"))?;
-            let w_gate = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_gate.weight"))?;
-            let w_up = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_up.weight"))?;
-            let w_down = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_down.weight"))?;
+            let w_ffn_conv_proj = upload(&mut keep, &p("ffn_conv_proj.weight"))?;
+            let w_gate = upload(&mut keep, &p("ffn_gate.weight"))?;
+            let w_up = upload(&mut keep, &p("ffn_up.weight"))?;
+            let w_down = upload(&mut keep, &p("ffn_down.weight"))?;
             lws.push(LayerW {
                 i_attn_norm,
                 i_ffn_norm,
@@ -1057,7 +1083,7 @@ impl Qwen4DFlash2Gpu {
                 ));
                 meta.push((p_ap, (nh + nkv) as u32, bs32, 1, true));
 
-                let split_ring = flint && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
+                let split_ring = (flint || xe_glimmer) && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
                 let p_ar = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
@@ -1489,12 +1515,21 @@ impl Qwen4DFlash2Gpu {
         ctx_pos: u32,
         out_block: &mut Vec<u32>,
     ) -> Result<f64> {
+        gpu.write_buf(self.anchor_buf(), bytemuck::cast_slice(anchor_emb_f32))?;
+        self.propose_staged(gpu, anchor_tok, ctx_pos, out_block)
+            .map(|(secs, _)| secs)
+    }
+
+    pub(crate) fn anchor_buf(&self) -> &Buf { &self.keep[self.i_anchor_emb] }
+
+    /// Return GPU seconds and the smallest reranked top-two gap in the first four proposals.
+    pub(crate) fn propose_staged(
+        &mut self, gpu: &Gpu, anchor_tok: u32, ctx_pos: u32, out_block: &mut Vec<u32>,
+    ) -> Result<(f64, f32)> {
         let bs = self.cfg.block_size;
         let steps = bs - 1;
         let rank = self.cfg.selector_rank;
         let top_k = self.cfg.selector_top_k;
-
-        gpu.write_buf(&self.keep[self.i_anchor_emb], bytemuck::cast_slice(anchor_emb_f32))?;
         let frame = [ctx_pos, anchor_tok, 0, 0];
         gpu.write_buf(&self.keep[self.i_propose_frame], bytemuck::cast_slice(&frame))?;
         let secs = gpu.submit_recorded(&self.cmd_propose)?;
@@ -1511,16 +1546,18 @@ impl Qwen4DFlash2Gpu {
         let mut succ_vec = vec![0.0f32; rank];
         let mut q_vec = vec![0.0f32; rank];
         let mut pred_tok = anchor_tok;
+        let mut margin = f32::INFINITY;
 
         for step in 0..steps {
             self.pred_book.decode_row(pred_tok, &mut pred_vec);
-            // `sel_h_out` was computed for all `bs = 8` rows; proposal step `0..steps` corresponds to row `1 + step`!
+            // Row zero is the anchor; proposals start at row one.
             let h_row = &self.sel_h_host[(1 + step) * rank..(2 + step) * rank];
             for r in 0..rank {
                 q_vec[r] = pred_vec[r] * h_row[r];
             }
 
             let mut best_score = f32::NEG_INFINITY;
+            let mut second = f32::NEG_INFINITY;
             let mut best_tok = self.top_ids_host[step * top_k];
             for k in 0..top_k {
                 let cand = self.top_ids_host[step * top_k + k];
@@ -1532,13 +1569,19 @@ impl Qwen4DFlash2Gpu {
                 }
                 let score = unary + dot;
                 if score > best_score {
+                    second = best_score;
                     best_score = score;
                     best_tok = cand;
+                } else if score > second {
+                    second = score;
                 }
+            }
+            if step < 4 {
+                margin = margin.min(best_score - second);
             }
             out_block.push(best_tok);
             pred_tok = best_tok;
         }
-        Ok(secs)
+        Ok((secs, margin))
     }
 }

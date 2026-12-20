@@ -93,3 +93,5 @@ Pair any `Swift-Qwen4-35B-A3B` GGUF (`GSQ-RCO-IQ3_S`, etc.) with a standalone En
 ./perf_qwen4 --model ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tp 1 --ctx 131072 --long-test 125000
 ./perf_qwen4 --model ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tp 2 --ctx 131072 --long-test 125000
 ```
+
+- **External `DFlash 2` Speculative Decoding (`1×` RTX 3090, `19.40 GiB` VRAM):** Pair with `dflash-Qwen4-35B-A3B-Q8_0.gguf` (`--draft` or sibling auto-discovery) for up to **`509.4 tok/s`** JSON (**`2.99×`**, `7.11 tok/rnd`), **`453.2 tok/s`** Python (`2.68×`), **`322.0 tok/s`** math (`1.91×`), and **`301 ms`** live `/v1/chat/completions` (128 tok JSON). See [`recipes/dflash-rtx3090.md`](../dflash-rtx3090.md).

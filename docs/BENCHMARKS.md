@@ -49,11 +49,11 @@ The baseline already batched decode. All 32 output fingerprints matched between 
 
 ### Muse Glimmer 1.5 30B on Apple Silicon
 
-The experimental **native Metal** decoder reads Meta's [official Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (14.61 GiB) or [AtomicChat's IQ2_XS (8.12 GiB) and Q3_K_M (12.74 GiB) checkpoints](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF) directly. No external inference process, conversion, or `.qsc` copy is required. On a 16 GiB Mac use IQ2_XS: it mixes IQ2_XS projections, Q2_K embeddings and down projections, Q4_K values and a Q5_K head. Heavier checkpoints may page or fail to load. Check `info` against your Metal working set.
+The experimental **native Metal** decoder reads Meta's [official Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (14.61 GiB) or [AtomicChat's IQ2_XS (8.12 GiB), Q3_K_M (12.74 GiB), and Q8_0 (27.58 GiB) checkpoints](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF) directly. No external inference process, conversion, or `.qsc` copy is required. On a 16 GiB Mac use IQ2_XS: it mixes IQ2_XS projections, Q2_K embeddings and down projections, Q4_K values and a Q5_K head. Heavier checkpoints require 32 GiB+ Macs or may page/fail to load. Check `info` against your Metal working set.
 
 **Quantization coverage:** Glimmer reads single-file GGUF matrices in IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_K through Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, F16, BF16 and F32. Norm vectors must be F32. Names such as IQ2_M and Q4_K_M describe mixtures; the loader chooses a kernel per tensor. This does not change the required DFlash-2 assistant layout.
 
-Only IQ2_XS and Q3_K_M have been run as full 30B targets here. Other profiles in `catalog` and `probe` are memory estimates, not verified checkpoint compatibility or throughput. The projection tests compare all 20 formats to CPU dequantization. The `--extended` fixture below rotates the 14 additional formats through a reduced-width 52-layer model and compares logits with NumPy.
+IQ2_XS, Q3_K_M, official Q4_K, and full-quant Q8_0 have been validated as full 30B targets here. Other profiles in `catalog` and `probe` are memory estimates, not verified checkpoint compatibility or throughput. The projection tests compare all 20 formats to CPU dequantization. The `--extended` fixture below rotates the 14 additional formats through a reduced-width 52-layer model and compares logits with NumPy.
 
 ```bash
 model=models/glimmer/Muse-Glimmer-1.5-30B-IQ2_XS.gguf
@@ -63,7 +63,7 @@ lunatic-local bench "$model" --pp 512 --n-gen 64 --iters 3
 lunatic-local serve "$model" --ctx 8192 --port 8080
 ```
 
-This path supports one text slot, direct-answer chat and sequential decision scoring. It uses 64-token prefill chunks, recorded single-token decode, and FP16 KV (39 local 2048-token windows, 13 global layers). It supports opt-in DFlash-2 for greedy generation, but not vision, tools or the full reasoning/recipient protocol. AtomicChat Q3_K_M passed two short greedy chat smoke tests on a 16 GiB M4. The official Q4_K checkpoint is not yet validated.
+This path supports one text slot, direct-answer chat, greedy & `temperature > 0` DFlash-2 speculation, and segmented multi-question decision scoring (`/v1/decisions` and `/v1/systemone`, packing up to 32 suffixes per sub-batch). It uses dynamic prefill chunks (up to 256 tokens when resident on Metal 4; 64 tokens on 16 GiB / streaming Macs), recorded Metal 4 command buffers (`prefill_chunk`, `decode`, `verify`, `propose`), and FP16 KV (39 local 2048-token windows, 13 global layers) or opt-in `--kv-q8` (`LUNATIC_GLIMMER_KV_Q8=1`, 272 B/head, 46.9% KV RAM reduction), but not vision, tools or the full reasoning/recipient protocol. AtomicChat Q3_K_M passed two short greedy chat smoke tests on a 16 GiB M4; official Q4_K (`14.61 GiB`) and full-quant Q8_0 (`27.58 GiB`) passed full graph, DFlash-2 parity, and HTTP/CLI benchmark validation on a 128 GiB M4 Max (below).
 
 On a 16 GiB M4, Q3_K_M exceeds the recommended Metal working set. `serve` and `bench` automatically use a separate Metal 3 queue with an 11,392 MiB residency cap at 512 context on this machine. The decoder prioritizes the output head for residency and spreads nonresident layers across four-layer passes. It queues at most two passes at once so Metal can prepare the next pass while the GPU runs the current one. Larger Macs keep Metal 4 when the graph fits. Leave `LUNATIC_METAL4` and `LUNATIC_GPU_WS_MB` unset for automatic selection. Closing memory-heavy apps helps; paging can still dominate, particularly on the first request.
 
@@ -77,7 +77,7 @@ On the M4 the warmed benchmark above measured 48.65–48.99 prompt tok/s and 6.1
 
 #### Experimental Glimmer DFlash-2 (Metal)
 
-Pass Meta's [Q4_K assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) explicitly. It adds about 1.89 GiB including scratch. Use `temperature: 0` and `reasoning_effort: "none"`. The target verifies proposals in a causal batch; positive-temperature requests use ordinary target sampling. `--no-draft` or `--n-draft 0` skips loading the assistant. The benchmark reports accepted proposals; `LUNATIC_DFLASH_PROFILE=1` logs round timings and proposal sources.
+Pass Meta's [Q4_K assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) explicitly. It adds about 1.89 GiB including scratch. Set `reasoning_effort: "none"`. The target verifies proposals in a causal batch for both greedy (`temperature: 0`, argmax) and positive-temperature (`temperature > 0`, single-draw coupling over the target top-K/top-P/min-P distribution that preserves exact fixed-seed RNG parity and skips `op 11` argmax) requests. With `--kv-q8` and positive temperature, verification uses the plain decoder's per-row reductions and Metal output head. This avoids amplifying rounding differences through KV quantization, but can be slower than `--no-draft`. Greedy and FP16 KV verification still use tiled projections, so close predictions can differ from plain decode even with the same seed. `--no-draft` or `--n-draft 0` skips loading the assistant. The benchmark reports accepted proposals; `LUNATIC_DFLASH_PROFILE=1` logs round timings and proposal sources.
 
 With `--draft` alone, generation starts with ordinary target decoding. Three repeating output blocks (2–12 tokens each, at most one varying position) trigger DFlash at seven proposals. It widens to fifteen after a full match and returns to seven on rejection. Exact suffix matches in the prompt, generated history or OpenAI `prediction` can bypass the assistant and feed the same target verifier directly. Copy blocks start at 16 tokens including the anchor and can grow to 64 after a verified match. `LUNATIC_SUFFIX=0` disables lookup. Set `--n-draft 1..15` explicitly for a fixed assistant limit without lookup. In either mode two assistant rounds with less than one third accepted in aggregate switch off neural drafting for the rest of that request.
 
@@ -102,6 +102,42 @@ Observed streaming HTTP decode tok/s (intervals after the first visible token, o
 
 The copy request took 19.28 s without drafting and 8.80 s with drafting including prefill. The assistant stayed idle for binary search and prose. Use `--no-draft` to avoid assistant memory and feature collection overhead entirely. These are workload-specific measurements, not a quality comparison with higher-precision checkpoints.
 
+#### Apple M4 Max (128 GiB) — Official Q4_K & Full-Quant Q8_0 Validation
+
+Measured on Apple M4 Max (128 GiB unified memory, Metal 4 release build, pre-allocated Metal 4 residency). Baseline (`A`) vs optimized (`B`) interleaved `A1-B1-B2-A2` medians:
+
+| Checkpoint | Weights | `pp512` (tok/s, A → B) | `pp2048` (tok/s, A → B) | Greedy `tg128` (tok/s) | DFlash-2 Counting (tok/s) | `glimmer_quality.py` |
+|---|---:|---:|---:|---:|---:|---:|
+| Official `INT4-Q4_K` | 14.61 GiB | 166.85 → 212.59 (+27.4%, rested) | 143.53 → 166.59 (+16.1%, rested peak 209.6) | 23.26 → 23.74 (+2.1%, rested) | 76.52 adaptive / 100.12 accel | 19/24 (`math 5/6, logic 4/6, code 4/6, extr 6/6`) |
+| AtomicChat `Q8_0` | 27.58 GiB | 142.80 → 161.47 (+13.1%) | 141.13 → 170.55 (+20.8%) | 13.63 → 15.52 (+13.9%) | 53.99 adaptive / 57.40 accel | 19/24 (`math 6/6, logic 3/6, code 4/6, extr 6/6`) |
+
+Additional M4 Max feature measurements on official `INT4-Q4_K`:
+- **Positive-temperature DFlash-2 (`temperature: 0.6, top_p: 0.95`):** Counting accelerated from `19.77` (`--no-draft`) to `84.78 tok/s` (`4.29x`) with full `7/7`, `11/11`, and `15/15` accepted proposal rounds; prose (`LUNATIC_GLIMMER_PROSE=1`) measured `21.49` vs `20.86 tok/s`.
+- **`Q8_0` KV cache (`--kv-q8` at `--ctx 16384`):** Estimated KV footprint dropped from `0.28 GiB` to `0.15 GiB` (`272 / 512` B/head, −46.9%), `--pp 2048 --n-gen 64` held `189.5–191.0` pp / `21.33–21.43` tg tok/s, and `glimmer_quality.py` matched FP16 on **24 / 24** replies and finish reasons (`19 / 24` accuracy).
+- **`/v1/systemone` segmented decision batching (~1,500-token prefix, interleaved `A1-B1-B2-A2`):** These timings predate the parity fix. The current implementation groups suffixes by their standalone projection kernel and scores suffixes crossing a prefill chunk or tile split sequentially. Rebenchmark mixed lengths before relying on these speedups.
+  - *Cold document prefix* (one-time ~1,500-token prefill included): `Q = 8` yes/no questions dropped from `11,508.7 ms` to `9,230.1 ms` (**1.25x**, max prob delta `1e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `13,571.4 ms` to `10,726.1 ms` (**1.27x**, max delta `1.07e-4`, `0.0` reverse-order delta).
+  - *Warm cached prefix* (isolating batched question suffix scoring): `Q = 8` dropped from `1,921.5 ms` to `1,381.2 ms` (**1.39x**, max delta `2e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `3,815.3 ms` to `2,745.7 ms` (**1.39x**, max delta `3.5e-5`, `0.0` reverse-order delta).
+
+#### Measure single-stream Glimmer on M5 Max
+
+Use the same target and assistant for all trials. Run on an idle, plugged-in Mac with no other model servers. The script starts and stops each loopback server, warms it up, then measures **prose and counting separately**. It compares plain greedy, adaptive DFlash-2, and an experimental configuration with both matrix acceleration and timed drafting. Pass `--baseline /path/to/v0.5.10/lunatic-local` to use an older binary for the plain run.
+
+```bash
+cargo build --release --locked --features metal --bin lunatic-local
+python3 scripts/bench_glimmer_metal.py \
+  /path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  /path/to/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --trials 3 --tokens 128 --quality --output /tmp/glimmer-results
+```
+
+The report shows median time to first visible content and approximate decode rate (completion tokens minus one, divided by time from first content to stream completion). Prefix caches can be warm; per-trial JSON includes the cached token count. A changed reply hash, finish reason or token count fails the comparison. `--quality` also checks the 24 short replies and finish reasons. Check the logs for accepted proposals and verification times. Counting results do **not** predict prose speed.
+
+To configure experimental options when running `serve`:
+
+- `LUNATIC_ENABLE_NAX=1` requests Metal 4 cooperative matrix operations for prefill and verification on M5+. `LUNATIC_GLIMMER_MPP=0` opts out of Metal Performance Primitives on Metal 4 Macs (MPP is enabled by default on Metal 4, with automatic one-time fallback to SIMD if an MPP pipeline fails to compile); both keep FP32 inputs and accumulation, and different floating-point reduction orders can change close predictions.
+- `LUNATIC_GLIMMER_KV_Q8=1` (or `--kv-q8`) enables `Q8_0` KV cache compression (272 B/head instead of 512 B/head FP16).
+- `LUNATIC_GLIMMER_PROSE=1` with `--draft` and no explicit draft width tries speculation even without repeated text when the output budget is at least 32 tokens. After three greedy steps it measures the cost per emitted token over two rounds, widens profitable fully accepted blocks, and pauses losing drafts for 48–192 greedy steps. Trials can cost more than plain decoding, so this is off by default. `LUNATIC_DFLASH_PROFILE=1` logs round timings.
+
 #### Check Glimmer quality
 
 [AtomicChat's published neutral evaluation](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF/blob/main/results.json) reports perplexity 3.746 for IQ2_XS versus 3.132 for Q3_K_M and top-1 agreement with the reference of 81.42% versus 91.64% (16 chunks, 2,048 tokens each). These are publisher measurements, not local accuracy scores.
@@ -110,7 +146,13 @@ To check a running local server, run `python3 scripts/glimmer_quality.py /tmp/pl
 
 #### Reproduce Glimmer Metal checks without downloading weights
 
-The optional fixture generator requires Python `gguf` and `numpy`. It writes a reduced-width 52-layer graph with synthetic weights and reference logits, not a chat model. The bandwidth probe measures one 6,656 × 19,968 projection, not generation speed.
+To isolate Q4_K performance on an idle Mac, run the following probe. It times both directions of the 6,656 × 19,968 feed-forward projections with synthetic weights. Compare `N=1` for greedy decode, `N=8/16` for short speculative blocks, and `N=32/64` for longer batches. Each result is the median of nine warmed samples of five dispatches each. GB/s counts encoded weight bytes per second, not measured DRAM traffic or end-to-end generation speed.
+
+```bash
+cargo test --release --locked --features metal -p model --lib q4_k_projection_bench -- --ignored --nocapture
+```
+
+The optional fixture generator requires Python `gguf` and `numpy`. It writes a reduced-width 52-layer graph with synthetic weights and reference logits, not a chat model.
 
 ```bash
 d=$(mktemp -d)
@@ -139,7 +181,7 @@ This measures warmed, single-request end-to-end tokens/s including prefill and H
 
 ## Benchmarks (NVIDIA RTX PRO 6000 — 96 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
-Measured on `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`97,887 MiB` GDDR7, CC `12.0` / `sm_120a`, `188` SMs, `450 W`, driver `595.99.02`, CUDA `13.2`, `0` `cuBLAS`/`NCCL`/`libcudart` dependencies, `GLIBC <= 2.34` on Ubuntu 22.04, `STACK:0, LOCAL:0`, `0` `compute-sanitizer` `memcheck`/`racecheck` errors) running `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf`, `16.36 GB` + `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`, `1.88 GB`, `24/24` identical greedy replies vs `--no-draft` on `scripts/glimmer_quality.py`) head-to-head on the **exact same physical GPU** against Meta's [`muse-inference`](https://github.com/meta-models/muse-inference) `0.1.0rc7` (`cuda-nvfp4-text` ExecuTorch AOTI + Helion `sm_120` kernels + `DFlash-2` `w = 16`, `--concurrency 1`). Full tables & methodology in [`docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md) and step-by-step guide in [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md):
+Measured on both `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB` GDDR7, CC `12.0` / `sm_120a`, `188` SMs, `600 W`, driver `580.178.04`) and `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`450 W`, driver `595.99.02`, `0` `cuBLAS`/`NCCL`/`libcudart` dependencies, `GLIBC <= 2.34` on Ubuntu 22.04, `STACK:0, LOCAL:0`, `0` `compute-sanitizer` `memcheck`/`racecheck` errors) running `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf`, `16.36 GB` + `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`, `1.88 GB`, `24/24` identical greedy replies vs `--no-draft` on `scripts/glimmer_quality.py`) head-to-head on the **exact same physical GPU** against Meta's [`muse-inference`](https://github.com/meta-models/muse-inference) `0.1.0rc7` (`cuda-nvfp4-text` ExecuTorch AOTI + Helion `sm_120` kernels + `DFlash-2` `w = 16`, `--concurrency 1`). Full tables & methodology in [`docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md) and step-by-step guide in [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md):
 
 ### 1. Paired 5-Trial `AB` / `BA` End-to-End & Cold/Warm HTTP Sweep (`RTX PRO 6000 Server Edition` `600 W`, `512..128K` + `1M` Context)
 
@@ -158,6 +200,13 @@ Measured on `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`97,887 MiB
 | **Full `1M` (`1,048,576`) Active Context (`Q8_0` / `FP16` KV)** | **`29.54–38.14 GiB`** (**`274.1 tok/s`** `DFlash-2` decode) | Hard-capped at `876,544` | **Full `1M` context in `< 30–39 GiB`** |
 
 *(On a higher-IPC desktop-clocked `450 W` `RTX PRO 6000 Workstation Edition`, `lunatic-local` reaches **`453.79 tok/s` `code`, `771.92 tok/s` `copy`, `183.97 tok/s` `prose`, `65.9 ms` `512` TTFT, `37.0 ms` warm `32K` TTFT, and `524.2 tok/s` warm `32K` decode**, also beating `muse-inference` across every paired category; see [`2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md).)*
+
+### 2. Key RTX PRO 6000 `sm_120a` Kernel & Runtime Highlights
+
+- **Fused `SwiGLU + NVFP4` & `PostNorm + Residual + PreNorm + NVFP4` + `BK = 128` `W4A4` (`OMMA.SF.16864`) FFN:** `gl_swiglu_quant_nvfp4_sm120` and `gl_postnorm_res_prenorm_nvfp4_sm120` write `NVFP4` + `UE4M3` scales directly into `d_splitk` (eliminating `112` CUDA Graph launches per speculative round and `136+ GiB` / `544+ GiB` of `BF16` DRAM traffic on `PP32768` / `PP131072`), while 4-slot `BK = 128` `qsc_gemm_imma32_nvfp4_w4a4_rep_128x128_sm120` halves prefill CTA barriers (`12,968 tok/s` raw `PP2048`, `12,258 tok/s` HTTP `8K`, `11,861 tok/s` HTTP `32K`, `14.83 s` HTTP `128K` TTFT).
+- **Software-Pipelined Double-Buffered `W4A16` (`HMMA.16816.F16`) & L2-Unpacked `MXFP8` (`QMMA.SF.16832`) Attention / `lm_head`:** `qsc_gemm_nvfp4_w4a16_rep_smallm_sm120` double-buffers `s_x_f16[2][32][36]` and prefetches `q_nxt`/`sfa_nxt` across `X` global-to-shared + `HMMA` (`M <= 32`), paired with 1-shot L2-resident `W_mxfp8` unpack (`gm >= 8`) and 1-sync `enqueue_propose_block -> copy_dtod -> enqueue_verify_greedy` pipelining.
+- **`512`-Thread `gx = 1` Target `M = 16` Split-K Global Attention + Tensor-Core Split-K `DFlash-2` Attention + Exact FlashAttention Rescale/`FP16`-Zero Skips:** `gl_attn_gqa16_tc_part_m16` (`Split-K = 94` across `188` SMs) and `gl_df2_attn_tc_part` (`Split-K = 20`) halve long-context Global KV and DFlash-2 ring DRAM reads, while pre-scaled `Q * (kq_scale * LOG2E)`, exact `m_tile > M` `o *= 1.0f` skip, and `FP16`-zero `P @ V` skip (with exact FP32 `p_sum` denominator preservation) cut `32K..128K` Global NoPE latency by `~25%`.
+- **Zero-Stall 7-Slot Ring Prefill + Post-TTFT Deferred `DFlash-2` Priming + Pure-ASCII `PRE_GPT4O` DFA:** Flushes SSE token 1 immediately after prefill before `df2.commit_taps` / `PrefixSlots` checkpointing / `SuffixDrafter`, skips redundant `auto_views` re-tokenization when `DFlash-2` is active, and runs an O(N) pure-ASCII `PRE_GPT4O` scanner (`10,011/10,011` exact regex parity) + 32-thread parallel BPE.
 
 ---
 
@@ -360,6 +409,16 @@ Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` lazily (`0 
 | **Qwen4-35B-A3B (`UD-IQ4_XS`)** | `Qwen3Vl` 27L (`944 MiB`) | **453 ms** | **24.38 ms** (`13.94 ms` GPU) | **39.96 ms** (`33.77 ms` GPU) | **308 ms** (**90 ms** TTFT, `176 t/s`) | Decisions **188 ms** (`1.000`/`0.998`); SystemOne **416 ms** (pixel-exact `box`!) |
 | **Qwen3.5-27B (`IQ4_XS`)** | `Qwen3Vl` 27L (`978 MiB`) | **469 ms** | **25.45 ms** (`14.21 ms` GPU) | **42.79 ms** (`34.42 ms` GPU) | **793 ms** (**228 ms** TTFT) | Decisions **458 ms** (`0.967`/`0.951`); SystemOne **1,118 ms** (`choice` + `box`) |
 | **Inkling-2-Mini (GGUF / HF)** | `Inkling2v` 23L (`692 MiB`) | **264–269 ms** | **10.40–10.46 ms** (`9.81 ms` GPU) | **26.86 ms** (`20.95 ms` GPU) | **322–395 ms** (**137–141 ms** TTFT) | Decisions **317–325 ms** (`1.000`/`1.000`); SystemOne **715–727 ms** (`choice` + `box`) |
+
+### 8. Native `DFlash` & `DFlash 2` Speculative Decoding on `1×` RTX 3090 (`sm_86`, Zero `cuBLAS`)
+
+Unified zero-`cuBLAS` CUDA block-diffusion drafter (`dflash_ops.cu` — 14 kernels, all `STACK:0 LOCAL:0`, `0` `racecheck` hazards; dynamic 57K GPU shortlist LM head; zero-VRAM pinned host 256-rank bilinear Markov selector codebooks; coalesced `M=5..=16` verify GEMV + Swap-AB `IMMA32` `M=9..=16` GEMM + `qsc_gemv_bf16_m16_coal`; read-only recurrent replay `ro_scratch`; per-`M` CUDA Graph `verify_dflash`) wired across `Qwen4Cuda`, `Qwen35Cuda`, `Nemotron35TranscribeCuda`, and `lunatic-local serve` (`--draft` + sibling auto-discovery). See [`recipes/dflash-rtx3090.md`](../recipes/dflash-rtx3090.md).
+
+| Target + Drafter (`1×` RTX 3090, `TP=1`) | Plain (`M=1`) | **DFlash / DFlash 2 (Graphed Verify)** | Peak Speedup | Accept / Tok per Round | Live HTTP / Audio E2E & VRAM |
+|---|---:|---:|---:|---|---|
+| **Qwen4-35B-A3B (`UD-IQ4_XS`) + DFlash 2 (`Q8_0`, `B=8`)** | `168.8–170.1 t/s` | **`322.0 t/s`** math · **`453.2 t/s`** py · **`509.4 t/s`** JSON | **2.99×** | `51.3%`–**`89.4%`** (`4.57`–**`7.11 tok/rnd`** / 8) | `/v1/chat`: **`301 ms`** (128 tok JSON = **`425 t/s`** E2E HTTP!), **`19.40 GiB`** |
+| **Qwen3.5-27B (`IQ4_XS` Dense) + DFlash (`Q4_K_M`, `B=16`)** | `53.6–62.9 t/s` | **`118.0 t/s`** math · **`84.0 t/s`** py · **`168.1 t/s`** JSON | **2.67×** | `48.4%`–**`68.7%`** (`3.56`–**`10.50 tok/rnd`** / 16) | `/v1/chat`: **`813 ms`** (128 tok JSON = **`157 t/s`** E2E HTTP!), **`17.74 GiB`** |
+| **Nemotron-3.5-Transcribe-30B-A4B + DFlash 2 (`BF16`, `B=16`)** | `42.1×` (10s) / `57.1×` (25s) | **`58.0×–61.0×`** (10s EN) · **`77.7×`** (25.7s EN, ~`333 t/s` dec) | **1.36×–1.44×** E2E | `52.2%`–**`89.3%`** (`7.25`–**`9.67 tok/rnd`**) | `10.02 s` EN in **`164.3 ms`** (`exact=true`), `25.68 s` EN in **`330.4 ms`**, **`20.97 GiB`** |
 
 ## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
 
@@ -611,6 +670,20 @@ notes, Intel Xe3 fixes & multi-context-length sweeps (`512 → 125K`) in
 [`docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md`](./superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md)
 and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md),
 [Qwen 3.5 / 3.6 + Vision](../recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
+
+### Muse Glimmer 1.5 30B INT4 on Arc B390
+
+[December 19 snapshot and reproduction commands](../recipes/glimmer-1.5-arc-b390.md) · [60 measurements, prompt IDs and output hashes](../recipes/glimmer-1.5-arc-b390-2026-12-19.json). Linux 7.3.6, Meta Q4_K, 8K context, single-user greedy text, three runs per cell. The source-only Intel harness is now `perf_glimmer_xe`, separate from the Radeon `perf_glimmer` above. The table reports median decode tok/s, not prompt or HTTP throughput.
+
+| Prompt → output tokens | llama.cpp plain | Xe plain | llama.cpp DFlash-2 | Xe DFlash-2 |
+|---|---:|---:|---:|---:|
+| Code 16 → 64 | 5.48 | 6.55 | 11.03 | 14.17 |
+| Prose 19 → 64 | 6.24 | 6.58 | 7.36 | 12.72 |
+| README 512 → 64 | 6.25 | 6.18 | 13.47 | 15.50 |
+| Retrieval 2,333 → 43 | 6.32 | 4.30 | 18.99 | 21.76 |
+| Code 16 → 256 | 6.42 | 6.45 | 15.95 | 16.83 |
+
+Xe DFlash-2 matched all 1,473 Xe plain output IDs. Against llama.cpp, the first three cases matched throughout; retrieval differed at token 43 and sustained code at token 100. Faster speculative decode did not always mean faster completion: retrieval took about 12.24 s including prefill vs 9.54 s for llama.cpp. [Meta Muse Inference](https://github.com/meta-models/muse-inference) does not list Intel GPU support; no direct speed comparison was made.
 
 ### Qwen4-35B-A3B (`UD-IQ4_XS`, 35B MoE + 20.5B SSD PLE + 2B MTP, `qwen4exp`, 2.65 GB active/tok)
 
@@ -871,6 +944,25 @@ For a [high-reuse function rename](../recipes/flint-v1.1/flint-v1.1-m4-16gb.md#w
   Halves 30-layer GDN recurrent state storage (`60 -> 30 MiB/slot`, finite-clamped FP16 storage with FP32 register math and bit-exact per-token FP16 state rounding across `M = 1..8`, `cos = 0.999933–0.999973`) and replaces the 9-slot speculative state ring with zero-write read-only verify + `< 0.3 ms` in-place `ReplaySSM` commit (**`-382 MiB` UMA RAM** across live + 3 `PrefixSlot`s, including `100 µs` `DFlash 2` KV-ring prefix snapshots), combined with `ShadowBurstDrafter` / OpenAI `"prediction"` and exact `accept_or_resample_f32` sampling.
 - **Multi-Chunk Prefill & UMA Oversubscription Optimizations:**
   Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk `MADV_WILLNEED` / NVMe prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
+
+### Qwen4-35B-A3B on Apple M2 Ultra (60-core GPU, 192 GB UMA) — measured on `0.5.10`
+
+[@gutelius reported](https://github.com/lunaroute/lunatic-local/issues/102) these results on a **prompt-echo task**
+(listing handler names), not free-form prose. Setup: macOS 26.7.4, one model and client at a time,
+greedy decoding, `LUNATIC_SUFFIX=0`, `--ctx 32768 --slots 1`. Cold = unique prompt; warm = exact repeat.
+
+| Qwen4-35B-A3B checkpoint | Prompt tokens | Cold prefill | Cold decode | Warm decode |
+|---|---:|---:|---:|---:|
+| Stock UD-IQ4_XS, inline MTP | 782 | 845 ms | 92.7 tok/s | — |
+| Stock UD-IQ4_XS, inline MTP | 22,142 | 19.1 s | 94.4 tok/s | — |
+| Cyber IQ4_XS, no MTP | 22,142 | 17.8–18.1 s | 74.3 tok/s | 74.8 tok/s |
+| Cyber IQ4_XS, external MTP | 22,142 | 18.7–18.8 s | 90.8 tok/s | **92.5 tok/s** |
+
+On the same Cyber checkpoint, the external MTP head improved warm decode by **24%** but increased cold
+prefill time. The separate `--no-draft` run reached 66.9 tok/s. In the `lunatic-local bench` matvec
+microbenchmark, composed bandwidth was 385.4 GB/s for stock (`IQ4_XS` kernels: 427.5 GB/s) and 425.0 GB/s
+for Cyber. See the [M2 Ultra recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m2-ultra.md) for checkpoint
+links, Metal head discovery, memory budgets, accuracy and observed greedy output differences.
 
 ## Development & Testing
 

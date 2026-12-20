@@ -21,12 +21,14 @@ fn main() -> anyhow::Result<()> {
 
     if has("--help") || has("-h") || args.len() < 2 {
         println!(
-            "Usage: perf_nemotron_transcribe --model <DIR_OR_GGUF> (--wav <FILE> | --wav-list <TSV>) [--lang en|de|fr|...] [--task transcribe|translate] [--prompt <TEXT>] [--quant f16|q8_0|q4_1] [--runs N] [--warmup N] [--max-tokens N] [--device N]"
+            "Usage: perf_nemotron_transcribe --model <DIR_OR_GGUF> (--wav <FILE> | --wav-list <TSV>) [--dflash <GGUF>] [--parity] [--lang en|de|fr|...] [--task transcribe|translate] [--prompt <TEXT>] [--quant f16|q8_0|q4_1] [--runs N] [--warmup N] [--max-tokens N] [--device N]"
         );
         return Ok(());
     }
 
     let model_path = PathBuf::from(flag_s("--model").context("--model <DIR_OR_GGUF> required")?);
+    let dflash_path = flag_s("--dflash").map(PathBuf::from);
+    let do_parity = has("--parity");
     let wav_list_path = flag_s("--wav-list");
     let wav_path = if wav_list_path.is_none() {
         Some(PathBuf::from(flag_s("--wav").context("--wav <FILE> or --wav-list <TSV> required")?))
@@ -43,6 +45,11 @@ fn main() -> anyhow::Result<()> {
     let device_ord = flag_s("--device").and_then(|s| s.parse::<usize>().ok());
 
     let mut engine = cuda::Nemotron35TranscribeCuda::load(&model_path, enc_fmt, device_ord)?;
+    if let Some(ref dp) = dflash_path {
+        if !do_parity {
+            engine.attach_dflash(dp)?;
+        }
+    }
 
     if let Some(list_p) = wav_list_path {
         let lines = std::fs::read_to_string(&list_p).with_context(|| format!("read {list_p}"))?;
@@ -66,15 +73,67 @@ fn main() -> anyhow::Result<()> {
         bail!("empty audio file {}", wav_path.display());
     }
 
+    if do_parity {
+        if let Some(ref dp) = dflash_path {
+            let (plain_txt, plain_tm) = engine.transcribe(&pcm, lang.as_deref(), &task, prompt.as_deref(), max_tokens)?;
+            println!(
+                "[plain] total={:.2} ms (RTFx={:.1}x) | dec={:.2} ms ({} toks, {:.1} tok/s) | text={:?}",
+                plain_tm.total_ms, plain_tm.rtfx(), plain_tm.dec_ms, plain_tm.n_tokens, plain_tm.dec_tok_s(), plain_txt
+            );
+            engine.attach_dflash(dp)?;
+            for _ in 0..warmup {
+                let _ = engine.transcribe(&pcm, lang.as_deref(), &task, prompt.as_deref(), max_tokens)?;
+            }
+            let mut dtimings = Vec::with_capacity(runs);
+            let mut dtxt = String::new();
+            let mut dspec = None;
+            for _ in 0..runs {
+                let (t, tm) = engine.transcribe(&pcm, lang.as_deref(), &task, prompt.as_deref(), max_tokens)?;
+                dtxt = t;
+                dtimings.push(tm);
+                dspec = engine.last_spec_stats.clone();
+            }
+            dtimings.sort_by(|a, b| a.total_ms.total_cmp(&b.total_ms));
+            let med = &dtimings[dtimings.len() / 2];
+            let exact = dtxt == plain_txt;
+            let spec_str = dspec.map(|s| {
+                let atr = if s.rounds > 0 { (s.accepted + s.rounds) as f64 / s.rounds as f64 } else { 1.0 };
+                format!(
+                    " | acc={}/{} ({:.1}%, {atr:.2} tok/rnd) draft={:.1}ms ver={:.1}ms",
+                    s.accepted,
+                    s.drafted,
+                    100.0 * s.accepted as f64 / s.drafted.max(1) as f64,
+                    s.draft_secs * 1e3,
+                    s.verify_secs * 1e3
+                )
+            }).unwrap_or_default();
+            println!(
+                "[df2  ] median ({runs} runs): total={:.2} ms (RTFx={:.1}x, {:.2}x total) | dec={:.2} ms ({} toks, {:.1} tok/s, {:.2}x dec){spec_str} | exact={exact} | VRAM={:.2} GiB",
+                med.total_ms,
+                med.rtfx(),
+                plain_tm.total_ms / med.total_ms.max(1e-6),
+                med.dec_ms,
+                med.n_tokens,
+                med.dec_tok_s(),
+                med.dec_tok_s() / plain_tm.dec_tok_s().max(1e-6),
+                engine.gpu_mem_bytes as f64 / 1_073_741_824.0,
+            );
+            println!("transcript: {dtxt}");
+            return Ok(());
+        }
+    }
+
     for _ in 0..warmup {
         let _ = engine.transcribe(&pcm, lang.as_deref(), &task, prompt.as_deref(), max_tokens)?;
     }
     let mut timings = Vec::with_capacity(runs);
     let mut last_text = String::new();
+    let mut last_spec = None;
     for _ in 0..runs {
         let (text, tm) = engine.transcribe(&pcm, lang.as_deref(), &task, prompt.as_deref(), max_tokens)?;
         last_text = text;
         timings.push(tm);
+        last_spec = engine.last_spec_stats.clone();
     }
     timings.sort_by(|a, b| a.total_ms.total_cmp(&b.total_ms));
     let med = &timings[timings.len() / 2];
@@ -84,6 +143,16 @@ fn main() -> anyhow::Result<()> {
         "median ({} runs): total={:.2} ms (RTFx={:.1}x) | mel={:.2} ms | enc={:.2} ms ({} frames) | dec={:.2} ms ({} toks, {:.1} tok/s)",
         runs, med.total_ms, med.rtfx(), med.mel_ms, med.enc_ms, med.enc_frames, med.dec_ms, med.n_tokens, med.dec_tok_s()
     );
+    if let Some(s) = last_spec {
+        let atr = if s.rounds > 0 { (s.accepted + s.rounds) as f64 / s.rounds as f64 } else { 1.0 };
+        println!(
+            "dflash: rounds={} acc={}/{} ({:.1}%, {atr:.2} tok/rnd) | draft={:.1}ms ver={:.1}ms | VRAM={:.2} GiB",
+            s.rounds, s.accepted, s.drafted,
+            100.0 * s.accepted as f64 / s.drafted.max(1) as f64,
+            s.draft_secs * 1e3, s.verify_secs * 1e3,
+            engine.gpu_mem_bytes as f64 / 1_073_741_824.0
+        );
+    }
     println!("transcript: {last_text}");
     Ok(())
 }

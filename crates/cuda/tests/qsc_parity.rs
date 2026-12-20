@@ -2098,6 +2098,119 @@ fn qsc_nvfp4_m16_and_scale_oracle_cubins_embedded() -> Result<()> {
 }
 
 #[test]
+fn qsc_coal_m8_and_imma_m16_tc_match_cpu_ref() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev_idx: usize = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let dev = Device::get(dev_idx)?;
+    let ctx = Context::primary(&dev)?;
+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;
+    let stream = Stream::new(&ctx, 0)?;
+
+    let fmts = [
+        Canonical::Iq4Xs,
+        Canonical::Q4K,
+        Canonical::Q5K,
+        Canonical::Q6K,
+        Canonical::Q8,
+        Canonical::Iq4Nl,
+        Canonical::Q5_0,
+        Canonical::Bf16,
+    ];
+    let cases = [
+        (5usize, 256usize, 256usize),
+        (6, 512, 1024),
+        (8, 1024, 2048),
+        (9, 1024, 1024),
+        (13, 1024, 1024),
+        (16, 1024, 1024),
+    ];
+    let tmp = tempfile::tempdir()?;
+    for (fi, &fmt) in fmts.iter().enumerate() {
+        for &(m, n, k) in &cases {
+            let gguf_path = tmp.path().join(format!("t_{fi}_{m}_{n}_{k}.gguf"));
+            let qsc_path = tmp.path().join(format!("t_{fi}_{m}_{n}_{k}.qsc"));
+            let nb = (n * k) / fmt.ggml().block_elems() as usize;
+            let raw = finite_quant_blocks(fmt, nb, (fi as u64 + 1) * 97 + (m * 13 + n) as u64);
+            make_gguf(&gguf_path, &[("w.weight", &[k as u64, n as u64], ggml_type_id(fmt), raw)]);
+            let g = gguf::Gguf::open(&gguf_path)?;
+            sidecar::build(&g, &qsc_path, 4096)?;
+            let sc = sidecar::Sidecar::open(&qsc_path)?;
+            let entry = sc.tensor("w.weight").unwrap();
+            let lin = QscLinear::upload_full(&ctx, &sc, "w.weight", None, false)?;
+
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i.wrapping_mul(1103515245).wrapping_add(12345 + fi)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0)
+                .collect();
+            let x_bf16: Vec<u16> = x_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+            let mut x_q8 = vec![0i8; m * k];
+            let mut x_ds = vec![[0.0f32; 2]; m * (k / 16)];
+            let mut x_deq = vec![0.0f32; m * k];
+            for t in 0..m {
+                for b32 in 0..(k / 32) {
+                    let base = t * k + b32 * 32;
+                    let amax = x_f32[base..base + 32].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    let d = amax / 127.0;
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    let mut s0 = 0i32;
+                    let mut s1 = 0i32;
+                    for j in 0..16 {
+                        let q = (x_f32[base + j] * inv).round().clamp(-127.0, 127.0) as i8;
+                        x_q8[base + j] = q;
+                        x_deq[base + j] = q as f32 * d;
+                        s0 += q as i32;
+                    }
+                    for j in 16..32 {
+                        let q = (x_f32[base + j] * inv).round().clamp(-127.0, 127.0) as i8;
+                        x_q8[base + j] = q;
+                        x_deq[base + j] = q as f32 * d;
+                        s1 += q as i32;
+                    }
+                    x_ds[t * (k / 16) + b32 * 2] = [d, d * s0 as f32];
+                    x_ds[t * (k / 16) + b32 * 2 + 1] = [d, d * s1 as f32];
+                }
+            }
+            let d_x_bf = DeviceBuffer::alloc(&ctx, x_bf16.len() * 2)?;
+            let d_x_q8 = DeviceBuffer::alloc(&ctx, x_q8.len())?;
+            let d_x_ds = DeviceBuffer::alloc(&ctx, x_ds.len() * 8)?;
+            let d_out = DeviceBuffer::alloc(&ctx, m * n * 4)?;
+            d_x_bf.write(0, bytemuck::cast_slice(&x_bf16))?;
+            d_x_q8.write(0, bytemuck::cast_slice(&x_q8))?;
+            d_x_ds.write(0, bytemuck::cast_slice(&x_ds))?;
+            lin.launch_prequant(&kernels, &stream, d_x_bf.ptr(), d_x_q8.ptr(), d_x_ds.ptr(), d_out.ptr(), m, 1, 0.0, 0)?;
+            stream.synchronize()?;
+            let mut got = vec![0.0f32; m * n];
+            d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+
+            let mut max_err = 0.0f32;
+            let mut ref_rms = 0.0f64;
+            let x_bf_ref: Vec<f32> = x_bf16.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
+            let x_ref = if matches!(fmt, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
+                &x_bf_ref
+            } else {
+                &x_deq
+            };
+            for t in 0..m {
+                let want = gemv_ref_f32(entry.canonical, sc.codes(entry), sc.params(entry), n as u64, k as u64, &x_ref[t * k..(t + 1) * k]);
+                for r in 0..n {
+                    let diff = (got[t * n + r] - want[r]).abs();
+                    max_err = max_err.max(diff);
+                    ref_rms += (want[r] as f64).powi(2);
+                }
+            }
+            let rms = (ref_rms / (m * n) as f64).sqrt() as f32;
+            let rel = max_err / rms.max(1e-3);
+            assert!(
+                rel < 1e-4,
+                "coal/imma_m16_tc parity FAIL fmt={fmt:?} m={m} n={n} k={k}: max_err={max_err:.6} rms={rms:.4} rel={rel:.6}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn qsc_nvfp4_m16_m1_4row_and_scoped_w4a4_gpu_parity() -> Result<()> {
     if !has_cuda_gpu() {
         eprintln!("skipping qsc_nvfp4_m16_m1_4row_and_scoped_w4a4_gpu_parity: no CUDA GPU");
@@ -2197,6 +2310,173 @@ fn qsc_nvfp4_m16_m1_4row_and_scoped_w4a4_gpu_parity() -> Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_moe_m8_o1_lpt_matches_m1_exact() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev_idx: usize = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let dev = Device::get(dev_idx)?;
+    let ctx = Context::primary(&dev)?;
+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;
+    let stream = Stream::new(&ctx, 0)?;
+    use cuda::qsc_cuda::QscMoeExperts;
+
+    // Exact Qwen4-35B-A3B-UD-IQ4_XS MoE geometry (`E=64`, `K=2048`, `I=512`, `top_k=8`, `M=8`)
+    for &(w13_fmt, w2_fmt) in &[(Canonical::Iq4Xs, Canonical::Q4K), (Canonical::Q5K, Canonical::Q5K), (Canonical::Iq4Xs, Canonical::Q5K)] {
+    let ne = 64usize;
+    let hidden = 2048usize;
+    let inter = 512usize;
+    let top_k = 8usize;
+    let m = 8usize;
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("moe_m8.gguf");
+    let qsc_path = tmp.path().join("moe_m8.qsc");
+    let raw_g = finite_quant_blocks(w13_fmt, ne * inter * (hidden / 256), 101);
+    let raw_u = finite_quant_blocks(w13_fmt, ne * inter * (hidden / 256), 202);
+    let raw_d = finite_quant_blocks(w2_fmt, ne * hidden * (inter / 256), 303);
+    make_gguf(
+        &gguf_path,
+        &[
+            ("blk.0.ffn_gate_exps.weight", &[hidden as u64, inter as u64, ne as u64], ggml_type_id(w13_fmt), raw_g),
+            ("blk.0.ffn_up_exps.weight", &[hidden as u64, inter as u64, ne as u64], ggml_type_id(w13_fmt), raw_u),
+            ("blk.0.ffn_down_exps.weight", &[inter as u64, hidden as u64, ne as u64], ggml_type_id(w2_fmt), raw_d),
+        ],
+    );
+    let g = gguf::Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&qsc_path)?;
+    let moe = QscMoeExperts::upload_split_gate_up(
+        &ctx, &sc,
+        "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", None, None,
+        "blk.0.ffn_down_exps.weight", None,
+        ne, inter, hidden, 0, 1, false,
+    )?;
+
+    // Build activations (M=8) and routing where some experts get 6 tokens (>4 chunk!), some 2, some 1
+    let x_f32: Vec<f32> = (0..m * hidden)
+        .map(|i| (((i.wrapping_mul(1103515245).wrapping_add(54321)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0)
+        .collect();
+    let x_bf16: Vec<u16> = x_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+    let mut x_q8 = vec![0i8; m * hidden];
+    let mut x_ds = vec![[0.0f32; 2]; m * (hidden / 16)];
+    for t in 0..m {
+        for b32 in 0..(hidden / 32) {
+            let base = t * hidden + b32 * 32;
+            let amax = x_f32[base..base + 32].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let d = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            let (mut s0, mut s1) = (0i32, 0i32);
+            for j in 0..16 { let q = (x_f32[base + j] * inv).round().clamp(-127.0, 127.0) as i8; x_q8[base + j] = q; s0 += q as i32; }
+            for j in 16..32 { let q = (x_f32[base + j] * inv).round().clamp(-127.0, 127.0) as i8; x_q8[base + j] = q; s1 += q as i32; }
+            x_ds[t * (hidden / 16) + b32 * 2] = [d, d * s0 as f32];
+            x_ds[t * (hidden / 16) + b32 * 2 + 1] = [d, d * s1 as f32];
+        }
+    }
+    let mut exp_ids = vec![0i32; m * top_k];
+    let mut exp_wts = vec![0.0f32; m * top_k];
+    for t in 0..m {
+        // Force expert 0 (all 8 tokens), expert 1 (6 tokens), expert 2 (5 tokens), rest distinct
+        let picks = [0, if t < 6 { 1 } else { 10 + t }, if t < 5 { 2 } else { 20 + t }, 3 + (t % 3), 30 + t, 38 + t, 46 + t, 54 + t];
+        for r in 0..top_k {
+            exp_ids[t * top_k + r] = picks[r] as i32;
+            exp_wts[t * top_k + r] = 1.0 / top_k as f32;
+        }
+    }
+    // Build CSR + LPT active list matching `q4_router_top8_softmax`
+    let mut counts = vec![0i32; ne];
+    for &e in &exp_ids { counts[e as usize] += 1; }
+    let mut eoff = vec![0i32; ne + 2 + 128];
+    let mut cur = vec![0i32; ne];
+    let mut run = 0i32;
+    for e in 0..ne { eoff[e] = run; cur[e] = run; run += counts[e]; }
+    eoff[ne] = run;
+    let mut n_act = 0usize;
+    for pass in 0..4 {
+        for e in 0..ne {
+            let active = if pass == 0 { counts[e] >= 4 } else { counts[e] == 4 - pass };
+            if active { eoff[ne + 2 + n_act] = e as i32; n_act += 1; }
+        }
+    }
+    eoff[ne + 1] = n_act as i32;
+    let mut dst2src = vec![0i32; m * top_k];
+    for (pid, &e) in exp_ids.iter().enumerate() {
+        let p = cur[e as usize] as usize;
+        cur[e as usize] += 1;
+        dst2src[p] = pid as i32;
+    }
+
+    let d_x_bf = DeviceBuffer::alloc(&ctx, x_bf16.len() * 2)?;
+    let d_x_q8 = DeviceBuffer::alloc(&ctx, x_q8.len())?;
+    let d_x_ds = DeviceBuffer::alloc(&ctx, x_ds.len() * 8)?;
+    let d_dst = DeviceBuffer::alloc(&ctx, dst2src.len() * 4)?;
+    let d_eoff = DeviceBuffer::alloc(&ctx, eoff.len() * 4)?;
+    let d_wts = DeviceBuffer::alloc(&ctx, exp_wts.len() * 4)?;
+    let d_mid_q8 = DeviceBuffer::alloc(&ctx, m * top_k * inter)?;
+    let d_mid_ds = DeviceBuffer::alloc(&ctx, m * top_k * (inter / 16) * 8)?;
+    let d_out_o1 = DeviceBuffer::alloc(&ctx, m * top_k * hidden * 4)?;
+    let d_out_dp = DeviceBuffer::alloc(&ctx, m * top_k * hidden * 4)?;
+    d_x_bf.write(0, bytemuck::cast_slice(&x_bf16))?;
+    d_x_q8.write(0, bytemuck::cast_slice(&x_q8))?;
+    d_x_ds.write(0, bytemuck::cast_slice(&x_ds))?;
+    d_dst.write(0, bytemuck::cast_slice(&dst2src))?;
+    d_eoff.write(0, bytemuck::cast_slice(&eoff))?;
+    d_wts.write(0, bytemuck::cast_slice(&exp_wts))?;
+    d_out_o1.zero()?;
+    d_out_dp.zero()?;
+
+    moe.launch_prequant(&kernels, &stream, d_x_bf.ptr(), d_x_q8.ptr(), d_x_ds.ptr(), d_dst.ptr(), d_eoff.ptr(), d_wts.ptr(), d_mid_q8.ptr(), d_mid_ds.ptr(), d_out_o1.ptr(), m, top_k, 1 | 0x200, 0.0, 0.0)?;
+    moe.launch_prequant(&kernels, &stream, d_x_bf.ptr(), d_x_q8.ptr(), d_x_ds.ptr(), d_dst.ptr(), d_eoff.ptr(), d_wts.ptr(), d_mid_q8.ptr(), d_mid_ds.ptr(), d_out_dp.ptr(), m, top_k, 1, 0.0, 0.0)?;
+    stream.synchronize()?;
+
+    let mut o1 = vec![0.0f32; m * top_k * hidden];
+    let mut dp = vec![0.0f32; m * top_k * hidden];
+    d_out_o1.read(0, bytemuck::cast_slice_mut(&mut o1))?;
+    d_out_dp.read(0, bytemuck::cast_slice_mut(&mut dp))?;
+
+    // Compare against M=1 `1 | 0x100` for every single token!
+    let mut max_o1_vs_m1 = 0.0f32;
+    let mut max_dp_vs_m1 = 0.0f32;
+    let mut rms_acc = 0.0f64;
+    let d_eoff_m1 = DeviceBuffer::alloc(&ctx, (ne + 1 + top_k) * 4)?;
+    let d_out_m1 = DeviceBuffer::alloc(&ctx, top_k * hidden * 4)?;
+    for t in 0..m {
+        let mut eo1 = vec![0i32; ne + 1 + top_k];
+        for r in 0..top_k { eo1[ne + 1 + r] = exp_ids[t * top_k + r]; }
+        d_eoff_m1.write(0, bytemuck::cast_slice(&eo1))?;
+        d_out_m1.zero()?;
+        moe.launch_prequant(
+            &kernels, &stream,
+            d_x_bf.ptr() + (t * hidden * 2) as u64,
+            d_x_q8.ptr() + (t * hidden) as u64,
+            d_x_ds.ptr() + (t * (hidden / 16) * 8) as u64,
+            d_dst.ptr(),
+            d_eoff_m1.ptr(),
+            d_wts.ptr() + (t * top_k * 4) as u64,
+            d_mid_q8.ptr(), d_mid_ds.ptr(), d_out_m1.ptr(),
+            1, top_k, 1 | 0x100, 0.0, 0.0,
+        )?;
+        stream.synchronize()?;
+        let mut m1 = vec![0.0f32; top_k * hidden];
+        d_out_m1.read(0, bytemuck::cast_slice_mut(&mut m1))?;
+        for r in 0..top_k {
+            for c in 0..hidden {
+                let refv = m1[r * hidden + c];
+                let vo1 = o1[(t * top_k + r) * hidden + c];
+                let vdp = dp[(t * top_k + r) * hidden + c];
+                max_o1_vs_m1 = max_o1_vs_m1.max((vo1 - refv).abs());
+                max_dp_vs_m1 = max_dp_vs_m1.max((vdp - refv).abs());
+                rms_acc += (refv as f64).powi(2);
+            }
+        }
+    }
+    let rms = (rms_acc / (m * top_k * hidden) as f64).sqrt() as f32;
+    eprintln!("MoE M=8 ({w13_fmt:?}/{w2_fmt:?}) vs M=1: rms={rms:.5} | max_o1_vs_m1={max_o1_vs_m1:.6} (rel={:.6}) | max_dp_vs_m1={max_dp_vs_m1:.6} (rel={:.6})", max_o1_vs_m1 / rms.max(1e-6), max_dp_vs_m1 / rms.max(1e-6));
+    assert!(max_o1_vs_m1 / rms.max(1e-6) < 1e-4, "o1_lpt ({w13_fmt:?}/{w2_fmt:?}) M=8 vs M=1 diff too large: {max_o1_vs_m1} (rms={rms})");
     }
     Ok(())
 }

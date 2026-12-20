@@ -50,9 +50,9 @@ Raw `perf_glimmer` GPU prefill on the `600 W` `RTX PRO 6000 Server Edition` reac
 
 ---
 
-## 3. Paired `AB` / `BA` End-to-End Head-to-Head (`RTX PRO 6000 Workstation Edition`, `450 W`, `scripts/compare_glimmer.py`)
+## 3. Paired `AB` / `BA` End-to-End & Cold/Warm HTTP Head-to-Head (`RTX PRO 6000 Workstation Edition`, `450 W`)
 
-5 warmed trials per task (`--tokens 512 --trials 5`, `temperature = 0`, `reasoning_effort = "low"`, `concurrency = 1`), recorded in both `AB` (`muse-inference` then `lunatic-local`) and `BA` (`lunatic-local` then `muse-inference`) order on the exact same `RTX PRO 6000`:
+5 warmed trials per task (`--tokens 512 --trials 5`, `temperature = 0`, `reasoning_effort = "low"`, `concurrency = 1`), recorded in both `AB` (`muse-inference` then `lunatic-local`) and `BA` (`lunatic-local` then `muse-inference`) order on the exact same `450 W` `RTX PRO 6000 Workstation Edition`:
 
 | Task (`512` output tokens) | `muse-inference` (`AB` / `BA` median) | **`lunatic-local` CUDA (median / best)** | Median Latency (`lunatic` vs `muse`) | Result |
 |---|---:|---:|---:|---|
@@ -62,11 +62,9 @@ Raw `perf_glimmer` GPU prefill on the `600 W` `RTX PRO 6000 Server Edition` reac
 
 `lunatic-local` beats `muse-inference` across **all 3 tasks (`code`, `prose`, `copy`)** in both `AB` and `BA` pairings on **both** median end-to-end throughput (`tok/s`) and median wall-clock latency (`s`).
 
----
+### Cold (`512..128K`) & Warm Multi-Turn (`32K`) HTTP Sweep (`RTX PRO 6000 Workstation Edition`, `450 W`)
 
-## 3. End-to-End HTTP Cold (`512..128K`) & Warm Multi-Turn (`32K`) Head-to-Head
-
-Measured over live `/v1/chat/completions` (`stream: true`, `temperature: 0`, `reasoning_effort: "low"`, `max_tokens: 128`, `5` warmed trials at `512..8K` and `warm_32k`, `3` warmed trials at `32K` and `128K`) on the same `RTX PRO 6000`:
+Measured over live `/v1/chat/completions` (`stream: true`, `temperature: 0`, `reasoning_effort: "low"`, `max_tokens: 128`, `5` warmed trials at `512..8K` and `warm_32k`, `3` warmed trials at `32K` and `128K`) on the same `450 W` `RTX PRO 6000 Workstation Edition`:
 
 | HTTP Workload (`pt` prompt tokens) | **`lunatic-local` HTTP TTFT (`ms` / `pf tok/s`)** | `muse-inference` HTTP TTFT (`ms` / `pf tok/s`) | **`lunatic-local` Decode (`tok/s`)** | `muse-inference` Decode (`tok/s`) | Result |
 |---|---:|---:|---:|---:|---|
@@ -99,10 +97,10 @@ Measured on the `450 W` `RTX PRO 6000 Workstation Edition` (`--n-draft 15 --ctx 
 
 While `muse-inference` (`cuda-nvfp4-text`) caps `max_seq_len` at `876,544`, `lunatic-local` allocates and decodes cleanly at the full **`1,048,576` (`1M`)** architectural context in **both** Global KV formats on a single `96 GB` `RTX PRO 6000`:
 
-| `--ctx 1048576` Mode | Total Allocated VRAM (`target + DFlash-2 + 1M KV + 8 PrefixSlots`) | Free VRAM Headroom | `DFlash-2` Decode (`65`-tok prompt, `63`-tok prose reply) |
+| `--ctx 1048576` Mode | Total Allocated VRAM (`target + DFlash-2 + 1M KV + 8 PrefixSlots`) | Free VRAM Headroom | `DFlash-2` Decode |
 |---|---:|---:|---:|
-| **Default `FP16` Global KV** (`swa_f16 + glob_f16`) | **`35.63 GiB`** | `> 59 GiB` free | **`116.89 tok/s`** (`22.9 ms` TTFT) |
-| **Opt-in `Q8_0` Global KV** (`LUNATIC_GLIMMER_KV_Q8=1`, `swa_f16 + glob_q8_0`) | **`29.54 GiB`** | `> 65 GiB` free | **`131.66 tok/s`** (`22.8 ms` TTFT) |
+| **Default `FP16` Global KV** (`swa_f16 + glob_f16`) | **`35.63–38.14 GiB`** | `> 57 GiB` free | **`116.89–273.87 tok/s`** (`50.7 ms` `PP512`) |
+| **Opt-in `Q8_0` Global KV** (`--kv-q8` / `LUNATIC_GLIMMER_KV_Q8=1`, `swa_f16 + glob_q8_0`) | **`29.54 GiB`** | `> 65 GiB` free | **`131.66–274.10 tok/s`** (`50.6 ms` `PP512`) |
 
 ---
 
@@ -123,6 +121,8 @@ While `muse-inference` (`cuda-nvfp4-text`) caps `max_seq_len` at `876,544`, `lun
    Matches Meta's QAT recipe: FFN uses 1-wave `(64, 8)` `OMMA.SF.16864` (`M <= 32`) + 3-stage `cp.async.cg` `128×128` `OMMA.SF.16864` (`M > 32`) with single-read register-cached `qsc_quant_x_nvfp4_sm120`; Attention, `81,920`-row DFlash-2 shortlist, and `lm_head` use `256`-thread shared-`X` `W4A16` (`M <= 32`) and 1-shot L2-unpacked `W_mxfp8` + zero-ALU `QMMA.SF.16832` (`gm >= 8`), plus 1-sync `enqueue_propose_block -> copy_dtod -> enqueue_verify_greedy` pipelining.
 3. **512-Thread `gx = 1` (`Split-K <= 96`) Target `M = 16` Global Attention + Tensor-Core Split-K GQA-4 `DFlash-2` Attention:**
    `gl_attn_gqa16_tc_part_m16` packs all `16 × 16 = 256` target verify queries into `gx = 1` CTA (`1 × 2 × 94 = 188` CTAs across `188` SMs), cutting `32K–128K` Global KV DRAM traffic in half (`1×` vs `2×`), while `gl_df2_attn_tc_part` + `gl_df2_attn_reduce` replace `16×`-redundant scalar KV ring scans with `HMMA.16816.F16` Split-K GQA-4 attention (`+25–45%` long-context decode).
+4. **Zero-Stall Ring Prefill + Deferred Post-TTFT `DFlash-2` Tap Commit + Pure-ASCII `PRE_GPT4O` DFA:**
+   7-slot ring-buffered prefill skips dead `d_taps_bf16` writes before `sliding_window`, flushes SSE token 1 (`anchor`) before running `df2.commit_taps` / `save_prefix_ckpt` / `SuffixDrafter::new`, and pairs an O(N) zero-backtracking pure-ASCII `PRE_GPT4O` scanner (`10,011/10,011` exact regex parity) with `>= 2 KiB` 32-thread parallel BPE.
 5. **Fused `SwiGLU + NVFP4` & `PostNorm + Residual + PreNorm + NVFP4` Quantizers + `BK = 128` `W4A4` Prefill + Software-Pipelined Double-Buffered `W4A16` + Lossless `m_tile > M` FlashAttention Rescale Skip:**
    - `gl_swiglu_quant_nvfp4_sm120` and `gl_postnorm_res_prenorm_nvfp4_sm120` round through `BF16` in registers and write `NVFP4` (`x_fp4` + `UE4M3` `x_sf` + `x_outer`) directly into `d_splitk`, eliminating **`112` CUDA Graph kernel launches per speculative round** and **`136+ GiB`** of `d_ffn_bf16` / `d_xn_bf16` GDDR7 traffic on `PP32768` (`544+ GiB` on `PP131072`).
    - `qsc_gemm_imma32_nvfp4_w4a4_rep_128x128_sm120` unrolls `BK = 128` (`2` `64`-element K-blocks per stage in `37.4 KiB` SMEM, `2` CTAs/SM), cutting CTA barriers and `cp.async.wait_group` stalls in half (`12,968 tok/s` `PP2048`, `12,389 tok/s` HTTP `8K` prefill, `11,861 tok/s` HTTP `32K` prefill, `8,566 tok/s` / `14.83 s` HTTP `128K` TTFT).
