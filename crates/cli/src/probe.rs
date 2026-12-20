@@ -261,7 +261,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
                             matches!(tp, 1 | 2)
                         } else if model.arch == "muse-glimmer" {
-                            tp == 1 || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                            tp == 1
+                                || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                                || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -1340,6 +1342,9 @@ mod tests {
         let q4k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q4_K").unwrap();
         assert_eq!(q4k.tp, 2);
         assert!(q4k.status.runnable());
+        let q5k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q5_K_M").unwrap();
+        assert_eq!(q5k.tp, 2);
+        assert!(q5k.status.runnable());
         let multi_slot = ProbeOptions { slots: 2, ..opts };
         assert!(!evaluate_fit(&host, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
     }

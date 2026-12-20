@@ -364,8 +364,10 @@ Measured on `2× NVIDIA GeForce RTX 5060 Ti 16GB` (`16,311 MiB` GDDR7 @ `448 GB/
 | **Muse Glimmer 1.5 30B** | `1×` | `UD-IQ2_XS` (+ Q4_K_M DFlash-2) | **1,068.3** | — | **33.2** | **51.3** *(DFlash-2)* | — | — | — | 11.5 / 13.7 GiB |
 | **Muse Glimmer 1.5 30B** | `1×` | `UD-Q3_K_XL` | **1,156.4** | — | **28.0** | — | — | — | — | 13.8 GiB |
 | **Muse Glimmer 1.5 30B** | `2×` | **`INT4-Q4_K` + DFlash-2** | **1,349.3** | — | **52.6** | **256.6** *(DFlash-2)* | — | — | — | 11.5 / 7.4 GiB |
-| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | **`Q4_0` + MTP** | **1,910.8** | — | **158.0** | **219–249** *(MTP)* | — | — | — | 9.7 GiB *(10.1 @ 128K)* |
-| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | **`UD-Q4_K_M` (inline MTP)** | **1,704.1** | — | **150.6** | **197–235** *(MTP)* | — | — | — | 12.4 GiB |
+| **Muse Glimmer 1.5 30B** | `2×` | `UD-Q5_K_M` + DFlash-2 | — | — | — | 134.4 *(DFlash-2)* | — | — | — | 12.1 / 9.1 GiB |
+| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | **`Q4_0` + MTP** | **1,910.8** | — | **183.3** | **212–249** *(MTP)* | — | — | — | 9.7 GiB *(10.1 @ 128K)* |
+| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | **`UD-Q4_K_M` (inline MTP)** | **1,700.2** | — | **163.3** | **197–226** *(MTP)* | — | — | — | 12.4 GiB |
+| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | `UD-Q5_K_M` (inline MTP) | **1,860.2** | — | **158.6** | **210–266** *(MTP)* | — | — | — | 14.6 GiB *(tight @ 8K)* |
 | **Nemotron-3-Nano-4B** | `1×` | `Q4_K_M` | **5,859.1** | — | **135.6** | — | — | — | — | 3.4 GiB |
 | **Nemotron-3-Nano-4B** | `2×` | `Q4_K_M` | 4,045.9 | — | 192.2 | — | — | — | — | 2.1 GiB |
 | **Nemotron-3.5-Decision-8B** | `1×` | `Q4_K_M` | — | — | 96 ms `/v1/decisions` | — | — | — | — | 5.1 GiB |

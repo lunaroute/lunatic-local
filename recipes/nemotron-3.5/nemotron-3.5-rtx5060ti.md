@@ -67,11 +67,13 @@ Prefill and `tg128` from `perf_nemotron` (`ctx 8192`, `chunk 512`, `pp512`), plu
 
 | Model / GPUs | Quant | `pp512` (t/s) | Plain decode (t/s) | MTP+Burst (t/s) | MTP parity | VRAM / card |
 |---|---|---:|---:|---:|---|---:|
-| **Lightning-30B-A3B / 2× TP=2** | `Q4_0` (18.9 GB) | **1,910.8** | 158.0 | **219–249** | **128/128 × 3** | 9.73 GiB @ 8K · 10.14 @ 128K |
-| **Lightning-30B-A3B / 2× TP=2** | `UD-Q4_K_M` (25.3 GB) | 1,704.1 | 150.6 | **197–235** | **64/64 × 3** | 12.37 GiB @ 8K |
-| **Nano-4B / 1× TP=1** | `Q4_K_M` | **5,859.1** | **135.6** | — | — | 3.41 GiB |
-| **Nano-4B / 2× TP=2** | `Q4_K_M` | 4,045.9 | 192.2 | — | — | 2.08 GiB |
-| **Decision-8B / 1× TP=1** | `Q4_K_M` | — | single `/v1/decisions` 96 ms (cold) | — | — | 5.13 GiB |
+| **Lightning-30B-A3B / 2× TP=2** | `Q4_0` (18.9 GB) | **1,910.8** | **183.3** | **212–249** | **128/128 × 3** | 9.73 GiB @ 8K · 10.14 @ 128K |
+| **Lightning-30B-A3B / 2× TP=2** | `UD-Q4_K_M` (25.3 GB) | 1,700.2 | **163.3** | **197–226** | **64/64 × 3** | 12.37 GiB @ 8K |
+| **Lightning-30B-A3B / 2× TP=2** | `NVFP4` (19.8 GB, tested) | 1,797.5 | 152.1 | 204–242 | **128/128 × 3** | 13.34 GiB @ 8K (down-expert Q8 repack) |
+| **Lightning-30B-A3B / 2× TP=2** | `UD-Q5_K_M` (30.2 GB, inline MTP) | **1,860.2** | 158.6 | **210–266** | **64/64 × 3** | **14.62 GiB @ 8K** (tight; use Q4_K_M for >8K ctx) |
+| **Nano-4B / 1× TP=1** | `Q4_K_M` / `Q8_0` | **5,859.1** / 6,409.6 | **135.6** / 97.7 | — | — | 3.41 / 4.56 GiB |
+| **Nano-4B / 2× TP=2** | `Q4_K_M` / `Q8_0` | 4,045.9 / 4,085.6 | 192.2 / 158.1 | — | — | 2.08 / 2.56 GiB |
+| **Decision-8B / 1× TP=1** | `Q4_K_M` / `Q8_0` | — | single `/v1/decisions` 96 ms (cold); Q8 PASS | — | — | 5.13 / 7.98 GiB |
 
 Direct commands:
 
@@ -82,6 +84,8 @@ Direct commands:
 ./target/release/perf_nemotron --model models/nemotron-nano/NVIDIA-Nemotron-3-Nano-4B-Q4_K_M.gguf \
   --tp 1 --device 0 --no-mtp --ctx 8192 --chunk 512 --pp 512 --n-gen 128
 ```
+
+**Quantization coverage:** `Q4_0` is the fastest and smallest 2×16 GiB path. `UD-Q4_K_M` (25.3 GB) fits with ~3 GiB/card headroom and exact MTP parity. `UD-Q5_K_M` (30.2 GB, near the 2×16 GiB ceiling) also passes exact MTP parity at **14.62 GiB/card @ 8K**, but leaves little room for long context; use `UD-Q4_K_M` for 128K. `NVFP4` (19.8 GB) also runs exact, but the 928-wide TP=2 down-expert slice forces a lossless Q8 repack, so it uses 13.3 GiB/card and is not faster; use Q4_0/UD-Q4_K_M/UD-Q5_K_M. `Q6_K_XL` (35 GB) exceeds 2×16 GiB.
 
 How TP=2 works:
 - Attention heads (`32Q/2KV`), Mamba-2 heads (`64` heads / `8` groups), dense/shared FFN intermediate widths and MoE expert intermediate dimensions are split per rank; norms, routers, embeddings and the output head are replicated. Each trunk layer's row-parallel partial `d_sub` is summed across both ranks with the existing host-mapped F32 `tpn_push_sum_f32` ring (`GlimmerTpComm`).
