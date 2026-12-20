@@ -1487,42 +1487,42 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
                     M[r] = m_new;
                 }
             }
+            float p_sum[2] = {0.f, 0.f};
+            if (full_interior) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    float p0 = exp2f(s[nt][0] - M[0]);
+                    float p1 = exp2f(s[nt][1] - M[0]);
+                    float p2 = exp2f(s[nt][2] - M[1]);
+                    float p3 = exp2f(s[nt][3] - M[1]);
+                    s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;
+                    p_sum[0] += p0 + p1;
+                    p_sum[1] += p2 + p3;
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        int r = c >> 1;
+                        float sv = s[nt][c];
+                        float pv = (sv > -FLT_MAX) ? exp2f(sv - M[r]) : 0.f;
+                        s[nt][c] = pv;
+                        p_sum[r] += pv;
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                p_sum[r] += __shfl_xor_sync(0xffffffffu, p_sum[r], 1);
+                p_sum[r] += __shfl_xor_sync(0xffffffffu, p_sum[r], 2);
+                l[r] += p_sum[r];
+            }
             bool tile_all_zero_fp16 = __all_sync(
                 0xffffffffu,
                 (m_tile[0] < M[0] - 25.0f) && (m_tile[1] < M[1] - 25.0f)
             );
             if (!tile_all_zero_fp16) {
-                float p_sum[2] = {0.f, 0.f};
-                if (full_interior) {
-#pragma unroll
-                    for (int nt = 0; nt < 4; ++nt) {
-                        float p0 = exp2f(s[nt][0] - M[0]);
-                        float p1 = exp2f(s[nt][1] - M[0]);
-                        float p2 = exp2f(s[nt][2] - M[1]);
-                        float p3 = exp2f(s[nt][3] - M[1]);
-                        s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;
-                        p_sum[0] += p0 + p1;
-                        p_sum[1] += p2 + p3;
-                    }
-                } else {
-#pragma unroll
-                    for (int nt = 0; nt < 4; ++nt) {
-#pragma unroll
-                        for (int c = 0; c < 4; ++c) {
-                            int r = c >> 1;
-                            float sv = s[nt][c];
-                            float pv = (sv > -FLT_MAX) ? exp2f(sv - M[r]) : 0.f;
-                            s[nt][c] = pv;
-                            p_sum[r] += pv;
-                        }
-                    }
-                }
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    p_sum[r] += __shfl_xor_sync(0xffffffffu, p_sum[r], 1);
-                    p_sum[r] += __shfl_xor_sync(0xffffffffu, p_sum[r], 2);
-                    l[r] += p_sum[r];
-                }
 #pragma unroll
                 for (int kk = 0; kk < 2; ++kk) {
                     uint32_t pa[4] = {
