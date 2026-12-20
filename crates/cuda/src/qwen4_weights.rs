@@ -264,14 +264,7 @@ impl Qwen4PleTable {
                     let mut done = 0u64;
                     while done < len {
                         let take = (len - done).min(step);
-                        unsafe {
-                            libc::posix_fadvise(
-                                fd,
-                                (off + done) as libc::off_t,
-                                take as libc::off_t,
-                                libc::POSIX_FADV_WILLNEED,
-                            );
-                        }
+                        crate::host::fadvise::will_need(fd, off + done, take);
                         done += take;
                     }
                 }
@@ -472,6 +465,64 @@ pub struct Qwen4Weights {
     pub layers: Vec<Qwen4LayerWeights>,
     pub ple_table: Option<Qwen4PleTable>,
     pub device_ple: Option<Qwen4DevicePle>,
+    /// How the routed MoE experts are stored (native NVFP4 vs. re-quantized on load).
+    pub experts_precision: Qwen4ExpertsPrecision,
+}
+
+/// How a Qwen4 HF checkpoint's routed MoE experts are stored on the GPU.
+///
+/// Only checkpoints that already ship NVFP4 experts (`*.weight` `U8` + `*.weight_scale`
+/// `F8E4M3` + `*.weight_scale_2`) keep their stored precision. Every other source dtype
+/// (FP8 E4M3 128x128, BF16, F32) is re-quantized to NVFP4 at load time by uncalibrated RTN,
+/// which is lossy. This enum records what happened so the loader can warn and
+/// `backend_summary()` can report `experts=...` instead of silently running 4-bit experts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4ExpertsPrecision {
+    /// Checkpoint stores NVFP4 experts natively; no re-quantization.
+    NativeNvfp4,
+    /// FP8 (E4M3, 128x128 block-wise) experts re-quantized to NVFP4 on load.
+    RequantizedFromFp8,
+    /// BF16 experts re-quantized to NVFP4 on load.
+    RequantizedFromBf16,
+    /// F32 experts re-quantized to NVFP4 on load.
+    RequantizedFromF32,
+}
+
+impl Qwen4ExpertsPrecision {
+    fn from_src_dtype(dtype: Dtype) -> Result<Self> {
+        Ok(match dtype {
+            Dtype::F8E4M3 => Self::RequantizedFromFp8,
+            Dtype::Bf16 => Self::RequantizedFromBf16,
+            Dtype::F32 => Self::RequantizedFromF32,
+            other => bail!("unsupported MoE expert source dtype {other:?}"),
+        })
+    }
+
+    /// True when the checkpoint's experts were converted to 4-bit NVFP4 at load time.
+    pub fn is_requantized(self) -> bool {
+        !matches!(self, Self::NativeNvfp4)
+    }
+
+    /// Compact label for `backend_summary()` / perf banners:
+    /// `nvfp4(native)`, `nvfp4(requantized:fp8)`, `nvfp4(requantized:bf16)`, `nvfp4(requantized:f32)`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NativeNvfp4 => "nvfp4(native)",
+            Self::RequantizedFromFp8 => "nvfp4(requantized:fp8)",
+            Self::RequantizedFromBf16 => "nvfp4(requantized:bf16)",
+            Self::RequantizedFromF32 => "nvfp4(requantized:f32)",
+        }
+    }
+
+    /// Human-readable name of the checkpoint precision the experts came from.
+    pub fn source_label(self) -> &'static str {
+        match self {
+            Self::NativeNvfp4 => "native NVFP4",
+            Self::RequantizedFromFp8 => "FP8 (E4M3, 128x128 blocked)",
+            Self::RequantizedFromBf16 => "BF16",
+            Self::RequantizedFromF32 => "F32",
+        }
+    }
 }
 
 fn slice_2d_cols(raw: &[u8], rows: usize, full_row_bytes: usize, col_byte0: usize, local_row_bytes: usize) -> Vec<u8> {
@@ -695,6 +746,8 @@ impl Qwen4Weights {
         let mut q_tmp_amax: Option<DeviceBuffer> = None;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut experts_precision: Option<Qwen4ExpertsPrecision> = None;
+        let mut experts_mixed = false;
         for l in 0..cfg.num_hidden_layers {
             let p = format!("{prefix}layers.{l}");
 
@@ -870,6 +923,18 @@ impl Qwen4Weights {
             };
 
             let r0_exp = rank * inter;
+            {
+                let layer_precision = if is_native_nvfp4 {
+                    Qwen4ExpertsPrecision::NativeNvfp4
+                } else {
+                    Qwen4ExpertsPrecision::from_src_dtype(src_dtype)?
+                };
+                match experts_precision {
+                    None => experts_precision = Some(layer_precision),
+                    Some(prev) if prev != layer_precision => experts_mixed = true,
+                    _ => {}
+                }
+            }
             if is_native_nvfp4 {
                 let row_w13_b = h / 2;
                 let row_s13_b = h / 16;
@@ -1213,6 +1278,30 @@ impl Qwen4Weights {
         drop(repack_staging);
         let ple_table = Qwen4PleTable::open(dir, cfg, prefix)?;
 
+        let experts_precision = experts_precision.unwrap_or(Qwen4ExpertsPrecision::NativeNvfp4);
+        if rank == 0 && experts_precision.is_requantized() {
+            eprintln!(
+                "qwen4: WARNING: MoE experts are re-quantized to 4-bit NVFP4 on load by uncalibrated RTN, from {} \
+                 (over 90% of the model's weights). Outputs and calibrated decision scores will differ from the \
+                 checkpoint; load a native NVFP4 checkpoint to keep its stored precision. Reported as `experts={}`.",
+                experts_precision.source_label(),
+                experts_precision.label(),
+            );
+            if !use_fp8_dense {
+                eprintln!(
+                    "qwen4: WARNING: bf16 dense mode (--bf16) covers the dense, lm_head and MTP weights only \
+                     — MoE experts remain 4-bit NVFP4 ({}); there is no bf16 expert path yet.",
+                    experts_precision.label(),
+                );
+            }
+        }
+        if rank == 0 && experts_mixed {
+            eprintln!(
+                "qwen4: WARNING: layers load mixed expert source dtypes; reported precision {} is the first layer's",
+                experts_precision.label()
+            );
+        }
+
         Ok(Self {
             embed_w,
             head_hc,
@@ -1222,6 +1311,7 @@ impl Qwen4Weights {
             layers,
             ple_table,
             device_ple: None,
+            experts_precision,
         })
     }
 }

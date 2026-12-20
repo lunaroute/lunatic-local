@@ -874,6 +874,10 @@ impl Qwen4Cuda {
     pub fn sm(&self) -> Sm { self.sm }
     pub fn has_draft(&self) -> bool { self.dflash2.is_some() }
     pub fn kv_fp8(&self) -> bool { self.opts.kv_fp8 }
+    /// How the routed MoE experts are stored (native NVFP4 vs. re-quantized on load).
+    pub fn experts_precision(&self) -> crate::qwen4_weights::Qwen4ExpertsPrecision {
+        self.weights.experts_precision
+    }
     pub fn num_slots(&self) -> usize { self.n_slots }
     pub fn slot_ctx_cap(&self) -> usize { self.slot_ctx_cap }
     pub fn vram_used_bytes(&self) -> usize { self.vram_used }

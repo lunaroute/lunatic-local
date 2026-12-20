@@ -102,15 +102,17 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.backend_summary(),
             Self::Qwen4Hf(r) => format!(
-                "cuda qwen4-hf {}, kv={}",
+                "cuda qwen4-hf {}, kv={}, experts={}",
                 if r.has_draft() { "dflash2" } else { "plain" },
-                if r.kv_fp8() { "fp8" } else { "bf16" }
+                if r.kv_fp8() { "fp8" } else { "bf16" },
+                r.experts_precision().label()
             ),
             Self::Qwen4HfTp2(r) => format!(
-                "cuda tp=2 ({:?}) qwen4-hf {}, kv={}",
+                "cuda tp=2 ({:?}) qwen4-hf {}, kv={}, experts={}",
                 r.transport_mode(),
                 if r.has_draft() { "dflash2" } else { "plain" },
-                if r.kv_fp8() { "fp8" } else { "bf16" }
+                if r.kv_fp8() { "fp8" } else { "bf16" },
+                r.experts_precision().label()
             ),
             Self::NemoChonk(r) => format!(
                 "cuda nemochonk ({}) {}, kv={}",
