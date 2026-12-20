@@ -1780,6 +1780,11 @@ impl InklingGpu {
     /// Snapshot the prefill-written state (conv, SWA ring, full-attn rows `[0, p)`, draft).
     fn snapshot_prefix(&self, gpu: &Gpu, draft: Option<&DsparkGpu>, tokens: &[u32]) -> Result<InklingPrefixEntry> {
         let p = tokens.len();
+        anyhow::ensure!(
+            p <= self.ctx as usize,
+            "prefix snapshot length {p} exceeds ctx {}",
+            self.ctx
+        );
         let kvw2 = self.kvw2_u64();
         let mut conv = vec![0u8; self.conv_state_bytes];
         gpu.read_buf(&self.keep[self.i_conv_state], &mut conv)?;
@@ -2794,6 +2799,14 @@ impl InklingGpu {
         if tokens.is_empty() {
             return Ok((None, 0.0));
         }
+        anyhow::ensure!(
+            (pos0 as usize)
+                .checked_add(tokens.len())
+                .is_some_and(|end| end <= self.ctx as usize),
+            "prefill length {} at pos {pos0} exceeds ctx {}",
+            tokens.len(),
+            self.ctx
+        );
         let p = self.ensure_prefill_plan(gpu)?;
         let e = self.cfg.n_embd;
         let mut total_secs = 0.0f64;
@@ -2992,6 +3005,12 @@ impl InklingGpu {
             if ids.is_empty() {
                 bail!("empty prompt in prefill_ragged_slots");
             }
+            anyhow::ensure!(
+                ids.len() <= self.ctx as usize,
+                "prompt length {} exceeds ctx {}",
+                ids.len(),
+                self.ctx
+            );
             if slot >= self.n_seq_slots {
                 bail!("slot {slot} >= n_seq_slots {}", self.n_seq_slots);
             }
@@ -3253,6 +3272,13 @@ impl InklingGpu {
         if n_tok == 0 || embds.len() != n_tok * e {
             return Ok((None, 0.0));
         }
+        anyhow::ensure!(
+            (pos0 as usize)
+                .checked_add(n_tok)
+                .is_some_and(|end| end <= self.ctx as usize),
+            "multimodal prefill length {n_tok} at pos {pos0} exceeds ctx {}",
+            self.ctx
+        );
         let p = self.ensure_prefill_plan(gpu)?;
         let mut total_secs = 0.0f64;
         let mut offset = 0usize;
@@ -3313,6 +3339,11 @@ impl InklingGpu {
                 crate::vision::InputSegment::Image(img) => img.n_tokens,
             })
             .sum();
+        anyhow::ensure!(
+            total <= self.ctx as usize,
+            "multimodal prompt length {total} exceeds ctx {}",
+            self.ctx
+        );
         let mut out = vec![0.0f32; total * e];
         let mut cur = 0usize;
         for seg in segs {
@@ -3597,6 +3628,12 @@ impl InklingGpu {
         if prompt.is_empty() {
             return Ok(Vec::new());
         }
+        anyhow::ensure!(
+            prompt.len() <= self.ctx as usize,
+            "prompt length {} exceeds ctx {}",
+            prompt.len(),
+            self.ctx
+        );
         let prefix = self.restore_prefix_or_reset(gpu, None, prompt)?;
         let suffix = &prompt[prefix..];
         let mut rng = Rng::new(sample.map(|(_, s)| s).unwrap_or(1));
@@ -3705,6 +3742,12 @@ impl InklingGpu {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, SpecStats)> {
         let mut stats = SpecStats::default();
+        anyhow::ensure!(
+            prompt.len() <= self.ctx as usize,
+            "prompt length {} exceeds ctx {}",
+            prompt.len(),
+            self.ctx
+        );
         if prompt.is_empty() || max_new == 0 {
             return Ok((Vec::new(), stats));
         }

@@ -1236,6 +1236,45 @@ fn issue27_live_http_qwen4_messages_and_tcp_disconnect_cancels_generation() -> a
             "expected disconnected SSE stream to cancel immediately; follow-up took {follow_ms:.1} ms"
         );
 
+        // 3. Issue #120: once the engine job panics and poisons the mutex, `/health` must fail
+        //    (503) and later requests must return 503 instead of silently succeeding empty 200.
+        let poison = shared.clone();
+        std::thread::spawn(move || {
+            let _g = poison.lock().unwrap();
+            panic!("simulated engine panic for issue #120");
+        })
+        .join()
+        .ok();
+        let (health_status, health_body) = tokio::task::spawn_blocking(move || -> anyhow::Result<(u16, String)> {
+            let mut s = std::net::TcpStream::connect(addr)?;
+            s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+            let mut resp = String::new();
+            s.read_to_string(&mut resp)?;
+            let status = resp.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let body = resp.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
+            Ok((status, body))
+        })
+        .await??;
+        assert_eq!(health_status, 503, "health body: {health_body}");
+        assert!(health_body.contains("\"status\":\"unhealthy\""), "{health_body}");
+        let (req_status, req_body) = tokio::task::spawn_blocking(move || -> anyhow::Result<(u16, String)> {
+            let body_s = serde_json::json!({"prompt":[65],"max_tokens":1,"stream":false}).to_string();
+            let req_s = format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_s}",
+                body_s.len()
+            );
+            let mut s = std::net::TcpStream::connect(addr)?;
+            s.write_all(req_s.as_bytes())?;
+            let mut resp = String::new();
+            s.read_to_string(&mut resp)?;
+            let status = resp.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let body = resp.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
+            Ok((status, body))
+        })
+        .await??;
+        assert_eq!(req_status, 503, "post-poison request body: {req_body}");
+        assert!(req_body.contains("server unavailable"), "{req_body}");
+
         srv_handle.abort();
         Ok::<(), anyhow::Error>(())
     })?;
