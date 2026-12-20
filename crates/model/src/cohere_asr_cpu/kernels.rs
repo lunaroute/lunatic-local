@@ -95,7 +95,7 @@ impl SimdPath {
     }
 }
 
-fn default_parallelism() -> usize {
+pub fn default_thread_count() -> usize {
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -128,7 +128,7 @@ fn default_parallelism() -> usize {
 }
 
 pub(crate) fn resolve_threads(requested: Option<&str>) -> anyhow::Result<usize> {
-    let default_threads = default_parallelism;
+    let default_threads = default_thread_count;
     let Some(requested) = requested else {
         return Ok(default_threads());
     };
@@ -1484,6 +1484,7 @@ mod tests {
         assert!(resolve_threads(Some("0")).is_err());
         assert_eq!(resolve_threads(Some("3")).unwrap(), 3);
         assert!(resolve_threads(None).unwrap() >= 1);
+        assert_eq!(resolve_threads(None).unwrap(), default_thread_count());
     }
 
     fn make_mat_for_test(fmt: WeightFmt, rows: usize, k: usize, data: &[f32]) -> PackedMat {

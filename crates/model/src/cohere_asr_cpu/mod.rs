@@ -2,13 +2,14 @@ mod kernels;
 mod pool;
 #[cfg(test)]
 mod test_support;
-pub use kernels::SimdPath;
+pub use kernels::{default_thread_count, SimdPath};
 #[allow(unused_imports)]
 pub(crate) use kernels::{
     dequant_block, dequant_block_scalar, gemm, gemm_scalar, gemv, gemv_scalar, packed_sizes,
     resolve_threads, PackedMat,
 };
 
+use anyhow::Context;
 use half::{bf16, f16};
 use std::path::Path;
 use std::time::Instant;
@@ -92,6 +93,32 @@ pub(crate) fn load_packed_mat(
     scratch: &mut Vec<f32>,
 ) -> anyhow::Result<PackedMat> {
     anyhow::ensure!(!names.is_empty(), "empty tensor name list for packed matrix");
+    let mut total_rows = 0usize;
+    for name in names {
+        let v = st.view(name)?;
+        let mut dims: &[usize] = &v.shape;
+        while dims.len() > 2 && dims.last() == Some(&1) {
+            dims = &dims[..dims.len() - 1];
+        }
+        anyhow::ensure!(
+            dims.len() == 2,
+            "{name}: expected 2D matrix shape [rows, {k}], got {:?}",
+            v.shape
+        );
+        anyhow::ensure!(
+            dims[1] == k,
+            "{name}: expected inner dimension {k}, got shape {:?}",
+            v.shape
+        );
+        total_rows = total_rows
+            .checked_add(dims[0])
+            .context("matrix row count overflow")?;
+    }
+    anyhow::ensure!(
+        total_rows == rows,
+        "{}: expected {rows} total rows, got {total_rows}",
+        names.join("+")
+    );
     let (nc, np) = packed_sizes(fmt, rows, k);
     let key = format!("{}:{}:{}:{fmt:?}\0", names.join("+"), rows, k);
     if let Some((codes, params)) = cache.get(key.as_bytes(), nc, np) {

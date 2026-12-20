@@ -100,7 +100,7 @@ fn detect_cpu_asr() -> (bool, Option<&'static str>) {
 }
 
 fn cpu_threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1)
+    model::cohere_asr_cpu::default_thread_count()
 }
 
 impl HostInfo {

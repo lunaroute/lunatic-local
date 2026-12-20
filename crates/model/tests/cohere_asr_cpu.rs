@@ -122,7 +122,7 @@ fn build_tiny_checkpoint(
     cfg: &TinyCfg,
     skip_tensor: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    build_tiny_checkpoint_inner(dir, cfg, skip_tensor, None)
+    build_tiny_checkpoint_inner(dir, cfg, skip_tensor, None, None)
 }
 
 fn build_tiny_checkpoint_inner(
@@ -130,6 +130,7 @@ fn build_tiny_checkpoint_inner(
     cfg: &TinyCfg,
     skip_tensor: Option<&str>,
     bad_len: Option<(&str, usize)>,
+    bad_shape: Option<(&str, Vec<usize>)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = json!({
         "model_type": "cohere_asr_v2",
@@ -274,6 +275,14 @@ fn build_tiny_checkpoint_inner(
             if n == name {
                 data.resize(new_len, 0.0);
                 *shape = vec![new_len];
+                break;
+            }
+        }
+    }
+    if let Some((name, new_shape)) = bad_shape {
+        for (n, shape, _) in owned.iter_mut() {
+            if n == name {
+                *shape = new_shape;
                 break;
             }
         }
@@ -456,11 +465,29 @@ fn invalid_checkpoint_non_matrix_tensor_shape_errors() {
         ("transf_decoder._decoder.layers.0.self_norm.weight", 3usize),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        build_tiny_checkpoint_inner(dir.path(), &TinyCfg::tiny(), None, Some((tensor, new_len))).unwrap();
+        build_tiny_checkpoint_inner(dir.path(), &TinyCfg::tiny(), None, Some((tensor, new_len)), None).unwrap();
         let err = match CohereAsrCpu::load(dir.path(), q) {
             Ok(_) => panic!("expected shape error for {tensor}"),
             Err(e) => e.to_string(),
         };
         assert!(err.contains(tensor), "unexpected error for {tensor}: {err}");
     }
+}
+
+#[test]
+fn invalid_checkpoint_same_count_matrix_shape_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    build_tiny_checkpoint_inner(
+        dir.path(),
+        &TinyCfg::tiny(),
+        None,
+        None,
+        Some(("encoder.layers.0.feed_forward1.gate_proj.weight", vec![32, 64])),
+    )
+    .unwrap();
+    let err = match CohereAsrCpu::load(dir.path(), CohereQuant::from_str("q4_1").unwrap()) {
+        Ok(_) => panic!("expected transposed matrix shape error"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("gate_proj.weight"), "unexpected error: {err}");
 }
