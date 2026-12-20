@@ -29,6 +29,17 @@
     "tree_nodes": 32,
     "tree_inverse_temperature": 0.75,
     "method": "Each sample is a fresh perf_glimmer process with an 18-token warmup. Decode excludes token one. SHA-256 covers stdout including the final newline.",
+    "controls_16_nodes": {
+      "n_gen": 512,
+      "tree_inverse_temperature": 0.5,
+      "unpatched_three_trial_median_tok_s": 521.7,
+      "unpatched_single_rerun_tok_s": 521.12,
+      "patched_single_run_tok_s": 559.71,
+      "rounds_per_run": 69,
+      "drafted_per_run": 1020,
+      "accepted_per_run": 442,
+      "shared_stdout_sha256_for_single_runs": "93eefba3a2e4c370ff2563a96eb6c78c379449ff99a4537d7e0d1c620870e65d"
+    },
     "previous_stages_decode_tok_s_512": {
       "wider_tree": {
         "fast_1.00": [610.51, 609.32, 610.15],
@@ -142,6 +153,20 @@
         "ms": 19289.6
       }
     ]
+  },
+  "verification": {
+    "gpu_arch": "sm_120a",
+    "tested_modes": ["fast_1.02", "ordered_1.00"],
+    "gpu_tests_passed_per_mode": 5,
+    "gpu_tests_total_per_mode": 5,
+    "prefill_vs_decode_max_abs": 0.0,
+    "verify_block16_argmax_matches_per_mode": 16,
+    "split_k_shapes_matched": 7,
+    "top_16_cases_matched": 12,
+    "trees_matched": 24,
+    "short_quality_cases": 24,
+    "short_correct_per_mode": 20,
+    "short_replies_matching_plain_per_mode": 24
   },
   "http": {
     "ctx": 131072,

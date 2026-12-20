@@ -110,6 +110,10 @@ The block-16 drafter still predicts at most 15 positions. The verifier evaluates
 
 Each cell is median decode tok/s over three fresh processes generating 512 tokens. The tree inverse temperature (0.75) and draft predictor multiplier (1.02) were tuned on this prompt, not on held-out data. At 1.00 the final build used 57 rounds. Scaling the draft predictor saved one round without changing this answer or target scoring. The last kernel changes reduced time per round from 12.973 to 12.790 ms at the same 56 rounds. Reaching 750 would require 12.167 ms per round or at most 53 rounds at the measured cost.
 
+### What limited throughput
+
+On the preceding 703.41 tok/s build, Nsight Systems attributed about 7.20 ms per round to verifier W4A4 projections, 1.97 ms to W4A16 attention projections and 0.49 ms to the output head. Profiled timings are excluded from the medians. Across 294 diagnostic probes of candidate ranking, depth, fanout and reranking (including controls and repeats), none beat 56 rounds and only 22 preserved the full 512-token reference. Increasing tree width alone does not extend the drafter's 15-position horizon.
+
 ### Final direct runs
 
 `perf_glimmer` used its default prompt, “Write a complete Python LRU cache with type hints and unit tests.” (68 input tokens), standard 18-token warmup and reset, `--ctx 8192 --n-draft 15`, chunk 4,096, FP16 SWA and global KV, 81,920 shortlist rows and host-mapped embeddings (21.68 GiB with the drafter). Decode excludes the first token; end-to-end includes prompt processing. Neither includes model load. See the [individual trials and output hashes](../../../recipes/muse-glimmer-1.5/rtx5090-tree32/results.json).
@@ -121,6 +125,8 @@ Each cell is median decode tok/s over three fresh processes generating 512 token
 | 512 | Ordered, 1.00 | 582.64 | 569.11 | 65 | 7.86 | Matched |
 | 512 | Plain, no draft or suffix lookup (one run) | 90.70 | 90.51 | 511 | 1.00 | Reference |
 | 1,024 | Fast, 1.02 | 762.32 | 750.40 | 103 | 9.93 | Not tested |
+
+**Control for shared kernel changes:** with 32-node mode off, a single patched 16-node run reached 559.71 tok/s versus 521.12 tok/s in a single unpatched rerun. Both took 69 rounds, accepted 442 draft tokens and returned byte-identical text. The §6 three-run median of 521.7 tok/s remains the stock benchmark. The difference between 521.7 and 713.43 cannot be attributed to tree width alone.
 
 The longer answer continued into unit tests. It yielded more tokens per round, even though rounds took **longer** (13.029 ms). At 1,024 tokens the preceding build already reached 753.40 tok/s, so the same-length gain was **1.18%**. Both builds returned identical text at that length with normal suffix lookup enabled.
 
@@ -136,7 +142,9 @@ The longer answer continued into unit tests. It yielded more tokens per round, e
 | Ordered, 1.00 | 598.1 | 284.3 | 754.2 | 15/15 |
 | Plain, no draft or suffix lookup | 89.6 | 89.6 | 78.9 | Reference |
 
-The untuned predictor was faster on HTTP code and prose. All four experimental-build configurations scored 20/24 on `glimmer_quality.py` with identical short replies and finish reasons. **Those checks did not predict agreement on longer answers.** Ordered mode's observed matches do not prove universal token or logit equivalence.
+Increasing the predictor scale from 1.00 to 1.02 changed five code and four prose replies, but no copy replies. The unscaled predictor was faster on HTTP code and prose. For the matched ordered/plain pairs, the median per-request speedups were 6.67× for code, 3.17× for prose and 9.56× for copy. No paired speedup is claimed for different answers.
+
+All four experimental-build configurations scored 20/24 on `glimmer_quality.py` with identical short replies and finish reasons. **Those checks did not predict agreement on longer answers.** Ordered mode's observed matches do not prove universal token or logit equivalence.
 
 - **Prefill:** one fast 1.02 sweep (`--ctx 135168`, 23.25 GiB) measured 11,526 / 13,491 / 12,763 / 10,777 / 6,795 tok/s at 512 / 2K / 8K / 32K / 128K inputs. The 128K prefill took 19.29 s. The synthetic input repeats, so its decode rates are excluded.
 - **GPU checks:** fast and ordered each passed `glimmer_cuda_parity` 5/5 and `--gpu-parity` (prefill/decode max absolute difference 0.00000, block-16 argmax 16/16). The [standalone check](../../../recipes/muse-glimmer-1.5/rtx5090-tree32/cross.cpp) matched every W4A16 Split-K plane on seven shapes, top-16 scores and IDs on 12 randomized or tie-heavy cases, and tokens and parents on 24 trees against the serial selector. Built for `sm_120a` and `sm_86`; only `sm_120a` was tested on hardware.

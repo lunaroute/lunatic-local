@@ -30,7 +30,9 @@ A `lunatic-local` release archive contains:
 
 ### Meta Muse Glimmer 1.5 30B (`NVFP4` / GGUF + block-16 `DFlash-2`)
 
-- **NVIDIA Blackwell / Ampere CUDA (`sm_120a` / `sm_86`, [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md`](recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md), [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md`](recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md)):** Serve `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` or any of the 23 `.qsc` GGUF quantizations); `lunatic-local` auto-discovers `./dflash-Muse-Glimmer-*.gguf` or `./dflash/dflash-Muse-Glimmer-*.gguf` for non-causal block-16 `DFlash-2` speculative decoding (`24/24` bit-identical greedy replies vs `--no-draft`), supports `"reasoning_effort": "none" | "low" | "medium" | "high"` with multi-recipient `to=self` / `to=commentary` / `to=user` stream separation, `"prediction"` `BurstEdit` (`1,572–1,624 tok/s`), `/v1/systemone` & `/v1/decisions` with 8-slot GPU prefix caching (`37–43 ms` warm `32K` TTFT), and up to `--ctx 1048576` (`1M`) active context (`29.54 GiB` with `--kv-q8`, `35.6–38.1 GiB` with default `FP16` Global KV). On RTX 5090 (32 GB), `lunatic-local` auto-selects `chunk = 4096`, 4 SWA `PrefixSlot`s and flush `FP16` SWA+Global KV up to ~512K context (`23.25 GiB` @ `128K`, `27.54 GiB` @ `512K`), falling back to `Q8_0` Global KV at full `1M` (`27.94 GiB`), reaching `12.8k tok/s` prefill (`6.6k` @ `128K`) and `454 / 194 / 755 tok/s` `code`/`prose`/`copy` end-to-end HTTP.
+- **NVIDIA Blackwell / Ampere CUDA (`sm_120a` / `sm_86`, [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md`](recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md), [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md`](recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md)):** Serve `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` or any of the 23 `.qsc` GGUF quantizations); `lunatic-local` auto-discovers `./dflash-Muse-Glimmer-*.gguf` or `./dflash/dflash-Muse-Glimmer-*.gguf` for non-causal block-16 `DFlash-2` speculative decoding (`24/24` short replies matched `--no-draft`; longer answers can differ), supports `"reasoning_effort": "none" | "low" | "medium" | "high"` with multi-recipient `to=self` / `to=commentary` / `to=user` stream separation, `"prediction"` `BurstEdit` (`1,572–1,624 tok/s`), `/v1/systemone` & `/v1/decisions` with 8-slot GPU prefix caching (`37–43 ms` warm `32K` TTFT), and up to `--ctx 1048576` (`1M`) active context (`29.54 GiB` with `--kv-q8`, `35.6–38.1 GiB` with default `FP16` Global KV).
+- **RTX 5090 (32 GB):** The default NVFP4 configuration uses chunk 4,096, four SWA prefix slots and FP16 SWA + global KV (23.25 GiB at 128K, 27.54 GiB at 512K). At 1M, Q8_0 global KV fits in 27.94 GiB and disables tree verification. At temperature zero with FP16 KV and 15 draft tokens, the default 16-node tree measured **521.7 tok/s** on the 512-output-token LRU task (600 W). Prefill was 13.2k tok/s at 2K and 6.7k at 128K; end-to-end HTTP was 499 / 260 / 727 tok/s for code / prose / copy.
+- **Benchmarking:** Use a fresh `perf_glimmer` process for each RTX 5090 trial; reset retains the dynamic draft shortlist. The [32-node experiment](recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md#5-32-node-experiment) requires a separate patched build. Its `LUNATIC_GLIMMER_TREE_32` and `LUNATIC_GLIMMER_TREE_PRED_SCALE` switches are not release options.
 - **Apple Silicon Metal & Linux Vulkan:** Native Metal (`IQ2_XS..Q8_0`, `--kv-q8`, greedy & `T > 0` sampled `DFlash-2`, segmented `eval_logits_batch`) and Linux Vulkan RDNA 3.5 WMMA (`serve` / `perf_glimmer`) plus source-only Intel Arc B390 Xe harness (`perf_glimmer_xe`, [`recipes/glimmer-1.5-arc-b390.md`](recipes/glimmer-1.5-arc-b390.md)).
 
 ### Hy-MT3 text translation (Apple Silicon Metal)
@@ -386,6 +388,11 @@ Refactor the function below...<|im_end|>
 # 5. Meta Muse Glimmer 1.5 30B (`NVFP4` + block-16 `DFlash-2`) on NVIDIA RTX PRO 6000 (96 GB, sm_120a):
 ./perf_glimmer --model /path/to/Muse-Glimmer-1.5-30B-NVFP4.gguf --gpu-parity
 ./perf_glimmer --model /path/to/Muse-Glimmer-1.5-30B-NVFP4.gguf --dflash /path/to/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf --n-draft 15 --ctx 135168 --n-gen 128 --context-sweep 128,512,2048,8192,32768,131072
+
+# 6. RTX 5090 NVFP4: default 16-node tree. Take the median Gen rate, not the context-sweep decode rate.
+for i in 1 2 3; do
+  ./perf_glimmer --model /path/to/Muse-Glimmer-1.5-30B-NVFP4.gguf --ctx 8192 --n-draft 15 --n-gen 512
+done
 ```
 
 ---

@@ -225,7 +225,17 @@ Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC
 | **Warm `32K` Multi-Turn Prefix-Cache (`31,283` cached)** | **`41.4 ms` TTFT** · **`480 tok/s` decode** | 4 SWA `PrefixSlot`s |
 | **Full `1M` (`1,048,576`) Active Context** | **`27.94 GiB` VRAM** (auto `Q8_0` Global KV) · `512K` FP16 **`27.54 GiB`** | Capacity check on the earlier 550 W card; Q8 disables tree verification |
 
-**Separate [32-node experiment](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md#7-32-node-experiment):** on the same 600 W card, fast mode reached **713.43 tok/s** generating 512 tokens after tuning on the LRU prompt. Its replies differed from plain greedy. Ordered mode reached **582.64 tok/s** and matched the tested plain replies. The **762.32 tok/s** run generated 1,024 tokens; it did not meet the 750 tok/s goal at 512. These are not default server rates.
+### RTX 5090: separate 32-node experiment
+
+The [research patch](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md#5-32-node-experiment) is not enabled in normal builds. Direct decode is the median of three fresh processes generating 512 tokens on the LRU prompt. HTTP is the median of five requests per task, including prompt processing. [Trial data](../recipes/muse-glimmer-1.5/rtx5090-tree32/results.json) · [Method and checks](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md#7-32-node-experiment).
+
+| Mode (draft predictor scale) | LRU decode (tok/s) | HTTP code / prose / copy (tok/s) | HTTP matches vs plain |
+|---|---:|---:|---:|
+| Fast (1.00) | 701.17 | 624.4 / 299.4 / 912.2 | 0/15 |
+| Fast (1.02, tuned on LRU) | **713.43** | 614.5 / 296.6 / 912.9 | 0/15 |
+| Ordered (1.00) | **582.64** | 598.1 / 284.3 / 754.2 | 15/15 |
+
+Only ordered mode reproduced the tested plain answers. The **762.32 tok/s** run generated 1,024 tokens; the 750 tok/s goal at 512 was not met.
 
 ---
 
