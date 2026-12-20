@@ -41,6 +41,7 @@ pub enum BackendKind {
     Metal,
     Cuda,
     Vulkan,
+    Cpu,
 }
 
 impl BackendKind {
@@ -49,6 +50,7 @@ impl BackendKind {
             BackendKind::Metal => "metal",
             BackendKind::Cuda => "cuda",
             BackendKind::Vulkan => "vulkan",
+            BackendKind::Cpu => "cpu",
         }
     }
 
@@ -57,6 +59,7 @@ impl BackendKind {
             BackendKind::Metal => "Metal 3/4",
             BackendKind::Cuda => "CUDA",
             BackendKind::Vulkan => "Vulkan 1.3",
+            BackendKind::Cpu => "CPU",
         }
     }
 }
@@ -65,6 +68,7 @@ impl BackendKind {
 pub enum MemoryModel {
     Unified,
     Discrete,
+    SystemRam,
 }
 
 impl MemoryModel {
@@ -72,6 +76,7 @@ impl MemoryModel {
         match self {
             MemoryModel::Unified => "unified",
             MemoryModel::Discrete => "discrete",
+            MemoryModel::SystemRam => "system_ram",
         }
     }
 
@@ -79,6 +84,7 @@ impl MemoryModel {
         match self {
             MemoryModel::Unified => "Unified Memory (UMA)",
             MemoryModel::Discrete => "Discrete VRAM",
+            MemoryModel::SystemRam => "System RAM",
         }
     }
 }
@@ -161,6 +167,19 @@ const ALL_HW: &[&str] = &[
     "amd-rdna-dgpu",
     "intel-arc",
 ];
+
+const ALL_HW_PLUS_CPU: &[&str] = &[
+    "apple-silicon",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "intel-arc",
+    "x86-cpu",
+];
+
+const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
 const CUDA_HW: &[&str] = &[
     "nvidia-blackwell",
@@ -251,12 +270,39 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT and ASR (SIMD16 + SIMD32)",
         all_formats_note: ALL_23_QSC,
     },
+    HardwareTarget {
+        id: "x86-cpu",
+        name: "x86_64 CPU (AVX2/FMA, AVX-512 dispatch)",
+        os: "Linux / macOS x86_64",
+        backend: BackendKind::Cpu,
+        memory_model: MemoryModel::SystemRam,
+        tp_modes: &[1],
+        summary: "Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano: AVX2/FMA (Zen/Haswell+) with AVX-512 dispatch and scalar fallback",
+        all_formats_note: "Cohere Nano CPU presets: q4_0, q4_1, q5_0, q8_0, f16, bf16, hybrid (.asrc cache)",
+    },
 ];
 
 impl ModelSpec {
     pub fn supports_translate(&self) -> bool {
         self.id == "whisper-large-v3" || self.id == "nemotron-3.5-transcribe-30b-a4b"
     }
+}
+
+// Cohere Nano adds x86-cpu to the shared ASR presets plus runtime-only formats.
+const fn cohere_nano_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 7] {
+    let base = QuantEntry {
+        name: "q4_1", weights_gib: q4, recommended: true, min_tp: 1,
+        hardware_ids: ALL_HW_PLUS_CPU, notes: "CLI and HTTP default",
+    };
+    [
+        base,
+        QuantEntry { name: "hybrid", weights_gib: hybrid, recommended: false, hardware_ids: ALL_HW_PLUS_CPU, notes: "Rust default: F16 encoder / Q8_0 decoder", ..base },
+        QuantEntry { name: "q8_0", weights_gib: q8, recommended: false, hardware_ids: ALL_HW_PLUS_CPU, notes: "8-bit", ..base },
+        QuantEntry { name: "f16", weights_gib: f16, recommended: false, hardware_ids: ALL_HW_PLUS_CPU, notes: "full FP16 weights", ..base },
+        QuantEntry { name: "q4_0", weights_gib: q4 * 0.95, recommended: false, min_tp: 1, hardware_ids: X86_CPU_HW, notes: "CPU runtime format" },
+        QuantEntry { name: "q5_0", weights_gib: q4 * 1.15, recommended: false, min_tp: 1, hardware_ids: X86_CPU_HW, notes: "CPU runtime format" },
+        QuantEntry { name: "bf16", weights_gib: f16, recommended: false, min_tp: 1, hardware_ids: X86_CPU_HW, notes: "CPU runtime format" },
+    ]
 }
 
 // Encoder-decoder profiles in GiB, before the per-model scratch allowance.
@@ -935,8 +981,8 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "multilingual transcription, verbatim/clean modes",
-        quants: &speech_presets([0.25, 0.45, 0.85, 0.82]),
+        features: "multilingual transcription, verbatim/clean modes; x86_64 CPU",
+        quants: &cohere_nano_presets([0.25, 0.45, 0.85, 0.82]),
     },
     ModelSpec {
         id: "cohere-transcribe-2.0",
@@ -1282,6 +1328,41 @@ mod tests {
     }
 
     #[test]
+    fn x86_cpu_catalog_lists_only_cohere_nano_formats() {
+        assert_eq!(MemoryModel::SystemRam.as_str(), "system_ram");
+        let filter = CatalogFilter {
+            hardware: Some("x86-cpu".into()),
+            kind: Some(ModelKind::Asr),
+            json: true,
+            ..Default::default()
+        };
+        let j = render_catalog(&filter).unwrap();
+        let v: Value = serde_json::from_str(&j).unwrap();
+        let hw = &v["hardware"][0];
+        assert_eq!(hw["id"], "x86-cpu");
+        assert_eq!(hw["memory_model"], "system_ram");
+        let rows = hw["models"]["asr"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "only Cohere Nano should be advertised on x86-cpu");
+        assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
+        let qs = rows[0]["quantizations"].as_array().unwrap();
+        assert_eq!(qs.len(), 7);
+        let names: Vec<&str> = qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
+        for want in ["q4_0", "q4_1", "q5_0", "q8_0", "f16", "bf16", "hybrid"] {
+            assert!(names.contains(&want), "missing {want}: {names:?}");
+        }
+        let text = render_catalog(&CatalogFilter {
+            hardware: Some("x86-cpu".into()),
+            kind: Some(ModelKind::Asr),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(text.contains("x86_64 CPU"));
+        assert!(text.contains("Cohere Transcribe 2.0 Nano"));
+        assert!(!text.contains("Whisper Large v3"));
+        assert!(!text.contains("Nemotron"));
+    }
+
+    #[test]
     fn catalog_json_is_valid_and_filters_work() {
         let j = render_catalog(&CatalogFilter {
             hardware: Some("apple-silicon".into()),
@@ -1306,6 +1387,13 @@ mod tests {
             let rendered: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
+            if hw.id == "x86-cpu" {
+                assert_eq!(rows.len(), 1, "x86-cpu");
+                assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
+                assert_eq!(rows[0]["quantizations"].as_array().unwrap().len(), 7);
+                assert_eq!(rows[0]["supports_translate"], false);
+                continue;
+            }
             let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 };
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
