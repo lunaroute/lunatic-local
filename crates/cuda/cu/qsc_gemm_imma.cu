@@ -5737,27 +5737,37 @@ extern "C" __global__ __launch_bounds__(256, 3) void qsc_gemm_nvfp4_w4a16_rep_sm
     };
 
     uint4 q_cur = make_uint4(0u, 0u, 0u, 0u);
+    uint4 q_nxt = make_uint4(0u, 0u, 0u, 0u);
     uint32_t sfa_cur = 0u;
+    uint32_t sfa_nxt = 0u;
     if (mt_ok) {
         asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
             : "=r"(q_cur.x), "=r"(q_cur.y), "=r"(q_cur.z), "=r"(q_cur.w)
             : "l"(w_rep + (int64_t)b64_lo * 32 + lane));
         sfa_cur = __ldg(ws_rep + (int64_t)b64_lo * 16 + m_sf);
+        if (b64_lo + 1 < b64_hi) {
+            asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                : "=r"(q_nxt.x), "=r"(q_nxt.y), "=r"(q_nxt.z), "=r"(q_nxt.w)
+                : "l"(w_rep + (int64_t)(b64_lo + 1) * 32 + lane));
+            sfa_nxt = __ldg(ws_rep + (int64_t)(b64_lo + 1) * 16 + m_sf);
+        }
     }
     load_x_stage(0, b64_lo);
     __syncthreads();
 
     for (int ks = b64_lo; ks < b64_hi; ++ks) {
         int st = (ks - b64_lo) & 1;
-        uint4 q_nxt = make_uint4(0u, 0u, 0u, 0u);
-        uint32_t sfa_nxt = 0u;
-        if (ks + 1 < b64_hi) {
+        uint4 q_nxt2 = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t sfa_nxt2 = 0u;
+        if (ks + 2 < b64_hi) {
             if (mt_ok) {
                 asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                    : "=r"(q_nxt.x), "=r"(q_nxt.y), "=r"(q_nxt.z), "=r"(q_nxt.w)
-                    : "l"(w_rep + (int64_t)(ks + 1) * 32 + lane));
-                sfa_nxt = __ldg(ws_rep + (int64_t)(ks + 1) * 16 + m_sf);
+                    : "=r"(q_nxt2.x), "=r"(q_nxt2.y), "=r"(q_nxt2.z), "=r"(q_nxt2.w)
+                    : "l"(w_rep + (int64_t)(ks + 2) * 32 + lane));
+                sfa_nxt2 = __ldg(ws_rep + (int64_t)(ks + 2) * 16 + m_sf);
             }
+        }
+        if (ks + 1 < b64_hi) {
             load_x_stage(st ^ 1, ks + 1);
         }
 
@@ -5810,6 +5820,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void qsc_gemm_nvfp4_w4a16_rep_sm
             __syncthreads();
             q_cur = q_nxt;
             sfa_cur = sfa_nxt;
+            q_nxt = q_nxt2;
+            sfa_nxt = sfa_nxt2;
         }
     }
 

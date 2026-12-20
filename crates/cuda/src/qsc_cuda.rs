@@ -1457,8 +1457,11 @@ impl QscLinear {
                 let gn32 = (self.rows as u32).div_ceil(32);
                 let gn128 = (self.rows as u32).div_ceil(128);
                 let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
-                // Preserve exact `gn32`-based Split-K count -> 100% bit-identical output with 4x shared-X reuse!
-                let want_sk = if gn32 < kernels.sm_count.saturating_mul(2) {
+                // Target ~2 CTAs/SM (`gn128 * split_k ≈ 2 * sm_count`) on >=128-SM Blackwell parts so narrow
+                // attention projections (`w_o`, `qkv`) keep enough warps in flight; keep old heuristic on smaller SMs.
+                let want_sk = if kernels.sm_count >= 128 {
+                    kernels.sm_count.saturating_mul(2).div_ceil(gn128.max(1)).clamp(1, max_sk)
+                } else if gn32 < kernels.sm_count.saturating_mul(2) {
                     4u32.min(max_sk)
                 } else if gn32 < kernels.sm_count.saturating_mul(4) {
                     2u32.min(max_sk)
