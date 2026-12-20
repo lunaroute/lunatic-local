@@ -1161,11 +1161,14 @@ impl QscLinear {
         }
         // 100%-coalesced Swap-AB `IMMA.16832.S32.S8` verify GEMM for `9 <= m <= 16` (`284 TOPS` + coalesced GDDR6X!)
         // (For `5 <= m <= 8`, zero-SMEM `qsc_gemv_*_m8_coal` wins by +25% via higher occupancy & zero sync!)
+        let m16_mode = std::env::var("LUNATIC_M16_MODE").unwrap_or_default();
         if (9..=16).contains(&m)
             && kernels.sm.has_imma_s8()
             && !is_scalar
             && la.x_is_q8 != 0
             && self.rows >= 1024
+            && m16_mode != "coal"
+            && m16_mode != "block"
             && std::env::var("LUNATIC_COAL_TC_M16").ok().as_deref() != Some("0")
         {
             let ktc = match self.canonical {
@@ -1249,7 +1252,8 @@ impl QscLinear {
                 }
             }
             // Swap-AB `IMMA.16832` verify kernel for `5 <= m <= 8` (`256 <= rows <= 65536`, deterministic `split_k=1`!)
-            if m >= 5 && m <= 8 && kernels.sm.has_imma_s8() && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536 {
+            if m >= 5 && m <= 8 && kernels.sm.has_imma_s8() && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536
+                && m16_mode != "coal" {
                 let km8 = match self.canonical {
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m8"),
                     Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m8"),

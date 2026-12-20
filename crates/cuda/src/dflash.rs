@@ -9,9 +9,10 @@
 //!   parallel top-16 extraction + single-CTA 256-rank low-rank bilinear Markov path walk over zero-VRAM pinned
 //!   host-mapped BF16 codebooks (`pred_book` / `succ_book`).
 //!
-//! Borrows the target model's `token_embd.weight` and `output.weight` (or builds a lossless 57,344-row dynamic GPU
+//! Borrows the target model's `token_embd.weight` and `output.weight` (or builds a dynamic GPU
 //! shortlist LM head for 248K-vocab targets for ~4.3× faster draft LM head).
 
+use crate::glimmer_q4k::{build_tiled_q4k, launch_q4k_m16_into, launch_q4k_m16_tiled_into, GlTiledW};
 use crate::params::{AsrOpArgs, FlintElemArgs};
 use crate::qsc_cuda::QscLinear;
 use crate::runtime::{
@@ -266,6 +267,8 @@ struct DfConvWeights {
     attn_conv_proj: QscLinear,    // [dyn_dim, H]
     ffn_conv_base: DeviceBuffer,  // F32 [2, kern, H]
     ffn_conv_proj: QscLinear,     // [dyn_dim, H]
+    tiled_attn_proj: Option<GlTiledW>,
+    tiled_ffn_proj: Option<GlTiledW>,
 }
 
 struct DfLayer {
@@ -280,6 +283,13 @@ struct DfLayer {
     w_gate: QscLinear,
     w_up: QscLinear,
     w_down: QscLinear,
+    tiled_q: Option<GlTiledW>,
+    tiled_k: Option<GlTiledW>,
+    tiled_v: Option<GlTiledW>,
+    tiled_o: Option<GlTiledW>,
+    tiled_gate: Option<GlTiledW>,
+    tiled_up: Option<GlTiledW>,
+    tiled_down: Option<GlTiledW>,
     conv: Option<DfConvWeights>,
     k_ring: DeviceBuffer, // F16 [ring_cap, nkv, hd]
     v_ring: DeviceBuffer, // F16 [ring_cap, nkv, hd]
@@ -290,6 +300,7 @@ struct DfLayer {
 
 struct DfSelector {
     w_hidden: QscLinear,         // [rank, H]
+    tiled_hidden: Option<GlTiledW>,
     pred_book: HostMappedBuffer, // BF16 [vocab, rank] (0 MiB VRAM!)
     succ_book: HostMappedBuffer, // BF16 [vocab, rank] (0 MiB VRAM!)
     d_h_proj: DeviceBuffer,      // F32 [B, rank]
@@ -303,6 +314,7 @@ struct DfSelector {
 
 struct DfShortlist {
     lm: QscLinear,              // [short_cap, H] packed target LM head rows!
+    tiled_lm: Option<GlTiledW>,
     d_sl_ids: DeviceBuffer,     // i32 [short_cap] -> target vocab IDs
     d_pairs: DeviceBuffer,      // u32 [2 * 512] staging for dynamic GPU gathers
     codes_row_bytes: usize,
@@ -310,6 +322,7 @@ struct DfShortlist {
     static_len: usize,
     dyn_cap: usize,
     dyn_cursor: usize,
+    initial_dynamic: Vec<u32>,
     d2t: Vec<u32>,
     t2d: Vec<u32>,
 }
@@ -324,8 +337,11 @@ pub struct DFlashCuda {
     pub cfg: DFlashGgufConfig,
     pub max_tap_rows: usize,
     pub draft_vocab: usize,
+    /// Inverse temperature for ranking tree edges, never for target sampling.
+    pub(crate) tree_inv_temp: Option<f32>,
 
     fc: QscLinear,
+    tiled_fc: Option<GlTiledW>,
     enc_out_norm: DeviceBuffer, // F32 [H]
     out_norm: DeviceBuffer,     // F32 [H]
     d_mask_emb: DeviceBuffer,   // F32 [H]
@@ -370,6 +386,8 @@ pub struct DFlashCuda {
     d_t2_pi: DeviceBuffer,       // [B, 32, 2] i32
     d_t2_out: DeviceBuffer,      // [4 * B] u32
 
+    // Split-K partial scratch for M<=16 Q4_K draft GEMMs
+    d_gemm_partials: DeviceBuffer,
     // Track committed KV length
     pub committed_len: usize,
     // Keep sidecar alive if we built/opened it internally (optional)
@@ -470,9 +488,33 @@ fn read_scalar_scale(g: &Gguf, name: &str) -> Option<f32> {
     (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-fn upload_qsc(ctx: &Context, g: &Gguf, sc: &Sidecar, name: &str) -> Result<QscLinear> {
+/// Upload the standard row-major matrix and, when requested and memory allows, a tiled Q4_K copy
+/// used for the `2 <= m <= 16` block-proposal GEMMs (verified standard fallback remains resident).
+fn upload_qsc_opt(
+    ctx: &Context,
+    g: &Gguf,
+    sc: &Sidecar,
+    name: &str,
+    want_tiled: bool,
+) -> Result<(QscLinear, Option<GlTiledW>)> {
     let scalar_scale = read_scalar_scale(g, name);
-    QscLinear::upload_full(ctx, sc, name, scalar_scale, false)
+    let w = QscLinear::upload_full(ctx, sc, name, scalar_scale, false)?;
+    let tw = if want_tiled && scalar_scale.map(|s| (s - 1.0).abs() <= 1e-7).unwrap_or(true) {
+        if let Some(e) = sc.tensor(name) {
+            let rows = e.rows as usize;
+            let cols = e.dims[0] as usize;
+            if e.canonical == Canonical::Q4K && cols % 256 == 0 && cols > 0 {
+                build_tiled_q4k(ctx, sc.codes(e), sc.params(e), rows, cols, true).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((w, tw))
 }
 
 fn build_shortlist(
@@ -481,11 +523,24 @@ fn build_shortlist(
     sc_tgt: &Sidecar,
     h: usize,
     full_vocab: usize,
+    want_tiled: bool,
+    tree: bool,
 ) -> Result<Option<DfShortlist>> {
+    let glimmer = g_tgt.meta.get_str("general.architecture") == Some("muse-glimmer");
+    let default_vocab = if full_vocab <= 160_000 {
+        0
+    } else if glimmer && tree {
+        // Alternate edges need broader candidate coverage than a single chain.
+        102_400
+    } else if glimmer {
+        65_536
+    } else {
+        57_344
+    };
     let req_short: usize = std::env::var("LUNATIC_DFLASH_VOCAB")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(if full_vocab > 160_000 { 57_344 } else { 0 });
+        .unwrap_or(default_vocab);
     if req_short < 4096 || req_short.saturating_add(1024) >= full_vocab {
         return Ok(None);
     }
@@ -525,6 +580,17 @@ fn build_shortlist(
     // (a) Special / control tokens at vocab tail
     for tid in full_vocab.saturating_sub(512)..full_vocab {
         if push_tok(tid, static_len) { break; }
+    }
+    // Glimmer's chat delimiters start at BOS, well before the final 512
+    // reserved rows. Keep them available from the first proposal. Bound the
+    // range for custom tokenizers with a low BOS or very small shortlists.
+    if glimmer {
+        if let Some(bos) = g_tgt.meta.get_u32("tokenizer.ggml.bos_token_id") {
+            let start = (bos as usize).max(full_vocab.saturating_sub((short_cap / 2).min(4096)));
+            for tid in start..full_vocab.saturating_sub(512) {
+                if push_tok(tid, static_len) { break; }
+            }
+        }
     }
     // (b) Lowest-rank 8,192 BPE tokens
     for tid in 0..8192.min(full_vocab) {
@@ -584,6 +650,15 @@ fn build_shortlist(
     }
     let scalar_scale = read_scalar_scale(g_tgt, lm_name);
     let lm = QscLinear::from_host_streams(ctx, can, &short_codes, &short_params, short_cap, h, scalar_scale)?;
+    let tiled_lm = if want_tiled
+        && can == Canonical::Q4K
+        && h % 256 == 0
+        && scalar_scale.map(|s| (s - 1.0).abs() <= 1e-7).unwrap_or(true)
+    {
+        build_tiled_q4k(ctx, &short_codes, &short_params, short_cap, h, false).ok()
+    } else {
+        None
+    };
     let d_sl_ids = DeviceBuffer::alloc(ctx, align256(short_cap * 4))?;
     let sl_i32: Vec<i32> = d2t.iter().map(|&x| x as i32).collect();
     d_sl_ids.write(0, bytemuck::cast_slice(&sl_i32))?;
@@ -591,6 +666,7 @@ fn build_shortlist(
 
     Ok(Some(DfShortlist {
         lm,
+        tiled_lm,
         d_sl_ids,
         d_pairs,
         codes_row_bytes: codes_row,
@@ -598,6 +674,7 @@ fn build_shortlist(
         static_len,
         dyn_cap,
         dyn_cursor: 0,
+        initial_dynamic: d2t[static_len..].to_vec(),
         d2t,
         t2d,
     }))
@@ -615,6 +692,23 @@ impl DFlashCuda {
         ctx_cap: usize,
         max_tap_rows: usize,
     ) -> Result<Self> {
+        Self::open_from_path_opts(ctx, draft_path, g_tgt, sc_tgt, target_vocab, ctx_cap, max_tap_rows, false, None)
+    }
+
+    /// Like [`Self::open_from_path`], optionally building tiled Q4_K copies of draft weights for faster
+    /// `2 <= m <= 16` block-proposal GEMMs (standard copies remain for `m > 16` fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_from_path_opts(
+        ctx: &Context,
+        draft_path: &Path,
+        g_tgt: &Gguf,
+        sc_tgt: &Sidecar,
+        target_vocab: usize,
+        ctx_cap: usize,
+        max_tap_rows: usize,
+        want_tiled: bool,
+        tree_inv_temp: Option<f32>,
+    ) -> Result<Self> {
         let g_dft = Gguf::open(draft_path)
             .with_context(|| format!("open DFlash GGUF {}", draft_path.display()))?;
         let sc_path = draft_path.with_extension("qsc");
@@ -626,7 +720,9 @@ impl DFlashCuda {
                 Sidecar::open(&sc_path)?
             }
         };
-        let mut me = Self::open(ctx, &g_dft, &sc_dft, g_tgt, sc_tgt, target_vocab, ctx_cap, max_tap_rows)?;
+        let mut me = Self::open_opts(
+            ctx, &g_dft, &sc_dft, g_tgt, sc_tgt, target_vocab, ctx_cap, max_tap_rows, want_tiled, tree_inv_temp,
+        )?;
         me._draft_sc = Some(sc_dft);
         Ok(me)
     }
@@ -642,6 +738,22 @@ impl DFlashCuda {
         ctx_cap: usize,
         max_tap_rows: usize,
     ) -> Result<Self> {
+        Self::open_opts(ctx, g_dft, sc_dft, g_tgt, sc_tgt, target_vocab, ctx_cap, max_tap_rows, false, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_opts(
+        ctx: &Context,
+        g_dft: &Gguf,
+        sc_dft: &Sidecar,
+        g_tgt: &Gguf,
+        sc_tgt: &Sidecar,
+        target_vocab: usize,
+        ctx_cap: usize,
+        max_tap_rows: usize,
+        want_tiled: bool,
+        tree_inv_temp: Option<f32>,
+    ) -> Result<Self> {
         ctx.bind()?;
         let cfg = DFlashGgufConfig::from_gguf(g_dft, target_vocab)?;
         let h = cfg.n_embd;
@@ -653,7 +765,7 @@ impl DFlashCuda {
         let taps_dim = n_taps * h;
         let max_tap_rows = max_tap_rows.max(bs).max(COMMIT_CHUNK);
 
-        let fc = upload_qsc(ctx, g_dft, sc_dft, "fc.weight")?;
+        let (fc, tiled_fc) = upload_qsc_opt(ctx, g_dft, sc_dft, "fc.weight", want_tiled)?;
         ensure!(
             fc.rows == h && fc.cols == taps_dim,
             "DFlash fc.weight shape ({}, {}) != expected ({h}, {taps_dim})",
@@ -674,24 +786,28 @@ impl DFlashCuda {
             let ffn_norm = upload_f32(ctx, &dequant_gguf_f32(g_dft, &pfx("ffn_norm.weight"))?)?;
             let q_norm = upload_f32(ctx, &dequant_gguf_f32(g_dft, &pfx("attn_q_norm.weight"))?)?;
             let k_norm = upload_f32(ctx, &dequant_gguf_f32(g_dft, &pfx("attn_k_norm.weight"))?)?;
-            let w_q = upload_qsc(ctx, g_dft, sc_dft, &pfx("attn_q.weight"))?;
-            let w_k = upload_qsc(ctx, g_dft, sc_dft, &pfx("attn_k.weight"))?;
-            let w_v = upload_qsc(ctx, g_dft, sc_dft, &pfx("attn_v.weight"))?;
-            let w_o = upload_qsc(ctx, g_dft, sc_dft, &pfx("attn_output.weight"))?;
-            let w_gate = upload_qsc(ctx, g_dft, sc_dft, &pfx("ffn_gate.weight"))?;
-            let w_up = upload_qsc(ctx, g_dft, sc_dft, &pfx("ffn_up.weight"))?;
-            let w_down = upload_qsc(ctx, g_dft, sc_dft, &pfx("ffn_down.weight"))?;
+            let (w_q, tiled_q) = upload_qsc_opt(ctx, g_dft, sc_dft, &pfx("attn_q.weight"), want_tiled)?;
+            let (w_k, tiled_k) = upload_qsc_opt(ctx, g_dft, sc_dft, &pfx("attn_k.weight"), want_tiled)?;
+            let (w_v, tiled_v) = upload_qsc_opt(ctx, g_dft, sc_dft, &pfx("attn_v.weight"), want_tiled)?;
+            let (w_o, tiled_o) = upload_qsc_opt(ctx, g_dft, sc_dft, &pfx("attn_output.weight"), want_tiled)?;
+            let (w_gate, tiled_gate) = upload_qsc_opt(ctx, g_dft, sc_dft, &pfx("ffn_gate.weight"), want_tiled)?;
+            let (w_up, tiled_up) = upload_qsc_opt(ctx, g_dft, sc_dft, &pfx("ffn_up.weight"), want_tiled)?;
+            let (w_down, tiled_down) = upload_qsc_opt(ctx, g_dft, sc_dft, &pfx("ffn_down.weight"), want_tiled)?;
 
             let conv = if cfg.has_conv {
                 let attn_conv_base = upload_f32(ctx, &dequant_gguf_f32(g_dft, &pfx("attn_conv_base"))?)?;
-                let attn_conv_proj = upload_qsc(ctx, g_dft, sc_dft, &pfx("attn_conv_proj.weight"))?;
+                let (attn_conv_proj, tiled_attn_proj) =
+                    upload_qsc_opt(ctx, g_dft, sc_dft, &pfx("attn_conv_proj.weight"), want_tiled)?;
                 let ffn_conv_base = upload_f32(ctx, &dequant_gguf_f32(g_dft, &pfx("ffn_conv_base"))?)?;
-                let ffn_conv_proj = upload_qsc(ctx, g_dft, sc_dft, &pfx("ffn_conv_proj.weight"))?;
+                let (ffn_conv_proj, tiled_ffn_proj) =
+                    upload_qsc_opt(ctx, g_dft, sc_dft, &pfx("ffn_conv_proj.weight"), want_tiled)?;
                 Some(DfConvWeights {
                     attn_conv_base,
                     attn_conv_proj,
                     ffn_conv_base,
                     ffn_conv_proj,
+                    tiled_attn_proj,
+                    tiled_ffn_proj,
                 })
             } else {
                 None
@@ -717,6 +833,13 @@ impl DFlashCuda {
                 w_gate,
                 w_up,
                 w_down,
+                tiled_q,
+                tiled_k,
+                tiled_v,
+                tiled_o,
+                tiled_gate,
+                tiled_up,
+                tiled_down,
                 conv,
                 k_ring,
                 v_ring,
@@ -727,7 +850,8 @@ impl DFlashCuda {
         }
 
         let selector = if cfg.is_dflash2 {
-            let w_hidden = upload_qsc(ctx, g_dft, sc_dft, "selector_hidden.weight")?;
+            let (w_hidden, tiled_hidden) =
+                upload_qsc_opt(ctx, g_dft, sc_dft, "selector_hidden.weight", want_tiled)?;
             let pred_bytes = dequant_gguf_to_bf16_bytes(g_dft, "selector_predecessor.weight")?;
             let succ_bytes = dequant_gguf_to_bf16_bytes(g_dft, "selector_successor.weight")?;
             let pred_book = HostMappedBuffer::from_bytes(ctx, &pred_bytes)?;
@@ -736,6 +860,7 @@ impl DFlashCuda {
             let k = cfg.selector_top_k;
             Some(DfSelector {
                 w_hidden,
+                tiled_hidden,
                 pred_book,
                 succ_book,
                 d_h_proj: DeviceBuffer::alloc(ctx, align256(bs * r * 4))?,
@@ -750,7 +875,8 @@ impl DFlashCuda {
             None
         };
 
-        let shortlist = build_shortlist(ctx, g_tgt, sc_tgt, h, target_vocab)?;
+        let tree_inv_temp = tree_inv_temp.filter(|_| cfg.is_dflash2 && cfg.block_size <= 16);
+        let shortlist = build_shortlist(ctx, g_tgt, sc_tgt, h, target_vocab, want_tiled, tree_inv_temp.is_some())?;
         let draft_vocab = shortlist.as_ref().map_or(target_vocab, |s| s.lm.rows);
 
         let a = |bytes: usize| DeviceBuffer::alloc(ctx, align256(bytes));
@@ -761,7 +887,9 @@ impl DFlashCuda {
             cfg,
             max_tap_rows,
             draft_vocab,
+            tree_inv_temp,
             fc,
+            tiled_fc,
             enc_out_norm,
             out_norm,
             d_mask_emb,
@@ -800,6 +928,7 @@ impl DFlashCuda {
             d_t2_pf: a(bs * TOPK_CHUNKS * 3 * 4)?,
             d_t2_pi: a(bs * TOPK_CHUNKS * 2 * 4)?,
             d_t2_out: a(4 * bs * 4)?,
+            d_gemm_partials: DeviceBuffer::alloc(ctx, 8 << 20)?,
             committed_len: 0,
             _draft_sc: None,
         };
@@ -897,6 +1026,35 @@ impl DFlashCuda {
         tot
     }
 
+    /// A fresh Glimmer request must not inherit proposals from the previous
+    /// request. Restore only changed rows, including after a ring wrap.
+    pub(crate) fn reset_glimmer(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_lm_head: &QscLinear,
+    ) -> Result<()> {
+        self.reset();
+        let Some(sl) = &mut self.shortlist else { return Ok(()) };
+        sl.dyn_cursor = 0;
+        let mut pairs = Vec::new();
+        // Invalidate all displaced IDs first: an initial ID can now be in
+        // a different ring slot, so restoring one slot at a time is unsafe.
+        for (i, &tok) in sl.initial_dynamic.iter().enumerate() {
+            let slot = sl.static_len + i;
+            let old = sl.d2t[slot];
+            if old != tok {
+                sl.t2d[old as usize] = u32::MAX;
+                pairs.extend([slot as u32, tok]);
+            }
+        }
+        for pair in pairs.chunks_exact(2) {
+            sl.d2t[pair[0] as usize] = pair[1];
+            sl.t2d[pair[1] as usize] = pair[0];
+        }
+        Self::gather_shortlist(sl, kernels, stream, target_lm_head, &pairs)
+    }
+
     /// Update the dynamic GPU shortlist ring for any prompt/generated tokens not yet present (zero host LM readback!).
     pub fn ensure_shortlist_tokens_async(
         &mut self,
@@ -931,23 +1089,31 @@ impl DFlashCuda {
                 }
             }
         }
+        Self::gather_shortlist(sl, kernels, stream, target_lm_head, &pairs)
+    }
+
+    fn gather_shortlist(
+        sl: &DfShortlist,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_lm_head: &QscLinear,
+        pairs: &[u32],
+    ) -> Result<()> {
         if pairs.is_empty() {
             return Ok(());
         }
         let n_pairs = pairs.len() / 2;
-        sl.d_pairs.write_async(0, bytemuck::cast_slice(&pairs), stream)?;
-        // Also update `d_sl_ids` slots on GPU (copy whole small array? No, only update changed slots!)
-        for ch in pairs.chunks_exact(2) {
-            let slot = ch[0] as usize;
-            let tok_i32 = ch[1] as i32;
-            sl.d_sl_ids.write_async(slot * 4, bytemuck::bytes_of(&tok_i32), stream)?;
-        }
+        sl.d_pairs.write_async(0, bytemuck::cast_slice(pairs), stream)?;
+        // One transfer for the entire ring (at most 2 KiB), even on wrap.
+        sl.d_sl_ids.write_async(sl.static_len * 4, bytemuck::cast_slice(&sl.d2t[sl.static_len..]), stream)?;
         let mut ga = AsrOpArgs {
             b0: target_lm_head.codes.ptr(),
             b1: sl.lm.codes.ptr(),
             b2: target_lm_head.params.as_ref().map_or(0, DeviceBuffer::ptr),
             b3: sl.lm.params.as_ref().map_or(0, DeviceBuffer::ptr),
             b4: sl.d_pairs.ptr(),
+            b5: sl.tiled_lm.as_ref().map_or(0, |t| t.codes.ptr()),
+            b6: sl.tiled_lm.as_ref().map_or(0, |t| t.params.ptr()),
             a0: sl.codes_row_bytes as u32,
             a1: sl.params_row_bytes as u32,
             ..Default::default()
@@ -960,6 +1126,66 @@ impl DFlashCuda {
             )?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_linear_m(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        w: &QscLinear,
+        tw: Option<&GlTiledW>,
+        x_bf16: u64,
+        x_q8: u64,
+        x_ds: u64,
+        out: u64,
+        m: usize,
+    ) -> Result<()> {
+        if let Some(t) = tw {
+            if launch_q4k_m16_tiled_into(
+                kernels,
+                stream,
+                w,
+                t,
+                m,
+                out,
+                x_q8,
+                x_ds,
+                self.d_gemm_partials.ptr(),
+                self.d_gemm_partials.len(),
+                false,
+            )? {
+                return Ok(());
+            }
+        }
+        if crate::glimmer_q4k::launch_bf16_m16_into(
+            kernels,
+            stream,
+            w,
+            m,
+            out,
+            x_bf16,
+            self.d_gemm_partials.ptr(),
+            self.d_gemm_partials.len(),
+            1,
+        )? {
+            return Ok(());
+        }
+        if launch_q4k_m16_into(
+            kernels,
+            stream,
+            w,
+            m,
+            out,
+            x_q8,
+            x_ds,
+            self.d_gemm_partials.ptr(),
+            self.d_gemm_partials.len(),
+            false,
+        )? {
+            return Ok(());
+        }
+        w.launch_prequant(kernels, stream, x_bf16, x_q8, x_ds, out, m, 1, 0.0, 0)
     }
 
     /// Pack target hidden states `src [m, H]` (F32 or BF16) into `d_taps [m, n_taps * H]` at tap slot `tap_idx`.
@@ -1035,21 +1261,20 @@ impl DFlashCuda {
             unsafe {
                 kernels.launch(
                     "df_rows_to_bf16_q8",
-                    &LaunchConfig::new([n as u32, 1, 1], [256, 1, 1], stream),
+                    &LaunchConfig::new([n as u32, taps_dim.div_ceil(256) as u32, 1], [256, 1, 1], stream),
                     &mut q8,
                 )?;
             }
-            self.fc.launch_prequant(
+            self.launch_linear_m(
                 kernels,
                 stream,
+                &self.fc,
+                self.tiled_fc.as_ref(),
                 tap_src,
                 self.d_taps_q8.ptr(),
                 self.d_taps_ds.ptr(),
                 self.d_ctx_f32.ptr(),
                 n,
-                1,
-                0.0,
-                0,
             )?;
             let mut norm = FlintElemArgs {
                 h: self.d_ctx_f32.ptr(),
@@ -1072,29 +1297,27 @@ impl DFlashCuda {
             }
             let cur_pos = (pos0 + done) as u32;
             for lyr in &self.layers {
-                lyr.w_k.launch_prequant(
+                self.launch_linear_m(
                     kernels,
                     stream,
+                    &lyr.w_k,
+                    lyr.tiled_k.as_ref(),
                     self.d_ctx_bf16.ptr(),
                     self.d_ctx_q8.ptr(),
                     self.d_ctx_ds.ptr(),
                     self.d_ctx_k.ptr(),
                     n,
-                    1,
-                    0.0,
-                    0,
                 )?;
-                lyr.w_v.launch_prequant(
+                self.launch_linear_m(
                     kernels,
                     stream,
+                    &lyr.w_v,
+                    lyr.tiled_v.as_ref(),
                     self.d_ctx_bf16.ptr(),
                     self.d_ctx_q8.ptr(),
                     self.d_ctx_ds.ptr(),
                     self.d_ctx_v.ptr(),
                     n,
-                    1,
-                    0.0,
-                    0,
                 )?;
                 let mut kc = AsrOpArgs {
                     b0: self.d_ctx_k.ptr(),
@@ -1138,7 +1361,28 @@ impl DFlashCuda {
         pos0: usize,
         block_len: usize,
     ) -> Result<DFlashProposal> {
+        self.propose_block_inner(
+            kernels, stream, g_tgt, target_lm_head, anchor_tok, anchor_emb_gpu, pos0, block_len, None,
+        )
+    }
+
+    /// With `parents`, return nodes in parent-before-child order. Row zero
+    /// is the anchor; the caller verifies the tree rather than using p1/p2.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_block_inner(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        g_tgt: Option<&Gguf>,
+        target_lm_head: &QscLinear,
+        anchor_tok: u32,
+        anchor_emb_gpu: Option<(u64, bool)>,
+        pos0: usize,
+        block_len: usize,
+        parents: Option<&mut [u32; 16]>,
+    ) -> Result<DFlashProposal> {
         let bs = block_len.clamp(2, self.cfg.block_size);
+        ensure!(parents.is_none() || (bs <= 16 && self.selector.is_some()), "invalid tree geometry");
         let steps = bs - 1;
         let h = self.cfg.n_embd;
         let ff = self.cfg.n_ff;
@@ -1148,6 +1392,7 @@ impl DFlashCuda {
         let kv_dim = nkv * hd;
         let norm_tpb: u32 = if h >= 4096 { 1024 } else if h >= 1024 { 512 } else { 256 };
         let scale = 1.0f32 / (hd as f32).sqrt();
+        let conv_chunks = (h as u32).div_ceil(256);
 
         // 0. Ensure anchor token is in dynamic shortlist if shortlisted
         self.ensure_shortlist_tokens_async(kernels, stream, target_lm_head, &[anchor_tok])?;
@@ -1207,17 +1452,16 @@ impl DFlashCuda {
         for (l, lyr) in self.layers.iter().enumerate() {
             // 2a. Optional Attention dynamic causal conv prepare
             let (qkv_bf16, qkv_q8, qkv_ds) = if let Some(cv) = &lyr.conv {
-                cv.attn_conv_proj.launch_prequant(
+                self.launch_linear_m(
                     kernels,
                     stream,
+                    &cv.attn_conv_proj,
+                    cv.tiled_attn_proj.as_ref(),
                     self.d_xn_bf16.ptr(),
                     self.d_xn_q8.ptr(),
                     self.d_xn_ds.ptr(),
                     self.d_dyn.ptr(),
                     bs,
-                    1,
-                    0.0,
-                    0,
                 )?;
                 let mut cp = AsrOpArgs {
                     b0: self.d_xn_bf16.ptr(),
@@ -1234,7 +1478,7 @@ impl DFlashCuda {
                 unsafe {
                     kernels.launch(
                         "df_conv_op_q8",
-                        &LaunchConfig::new([bs as u32, 1, 1], [256, 1, 1], stream),
+                        &LaunchConfig::new([bs as u32, conv_chunks, 1], [256, 1, 1], stream),
                         &mut cp,
                     )?;
                 }
@@ -1244,9 +1488,9 @@ impl DFlashCuda {
             };
 
             // 2b. Q, K, V projections + QK-norm/RoPE + Split-KV block attention -> fused Q8_1_16 + o_proj
-            lyr.w_q.launch_prequant(kernels, stream, qkv_bf16, qkv_q8, qkv_ds, self.d_q.ptr(), bs, 1, 0.0, 0)?;
-            lyr.w_k.launch_prequant(kernels, stream, qkv_bf16, qkv_q8, qkv_ds, self.d_k.ptr(), bs, 1, 0.0, 0)?;
-            lyr.w_v.launch_prequant(kernels, stream, qkv_bf16, qkv_q8, qkv_ds, self.d_v.ptr(), bs, 1, 0.0, 0)?;
+            self.launch_linear_m(kernels, stream, &lyr.w_q, lyr.tiled_q.as_ref(), qkv_bf16, qkv_q8, qkv_ds, self.d_q.ptr(), bs)?;
+            self.launch_linear_m(kernels, stream, &lyr.w_k, lyr.tiled_k.as_ref(), qkv_bf16, qkv_q8, qkv_ds, self.d_k.ptr(), bs)?;
+            self.launch_linear_m(kernels, stream, &lyr.w_v, lyr.tiled_v.as_ref(), qkv_bf16, qkv_q8, qkv_ds, self.d_v.ptr(), bs)?;
 
             let mut qp = AsrOpArgs {
                 b0: self.d_q.ptr(),
@@ -1291,17 +1535,16 @@ impl DFlashCuda {
                     &mut att,
                 )?;
             }
-            lyr.w_o.launch_prequant(
+            self.launch_linear_m(
                 kernels,
                 stream,
+                &lyr.w_o,
+                lyr.tiled_o.as_ref(),
                 self.d_xn_bf16.ptr(),
                 self.d_xn_q8.ptr(),
                 self.d_xn_ds.ptr(),
                 self.d_sub.ptr(),
                 bs,
-                1,
-                0.0,
-                0,
             )?;
 
             // 2c. Attention residual add (+ optional conv finish) + FFN RMSNorm
@@ -1319,7 +1562,7 @@ impl DFlashCuda {
                 unsafe {
                     kernels.launch(
                         "df_conv_op_q8",
-                        &LaunchConfig::new([bs as u32, 1, 1], [256, 1, 1], stream),
+                        &LaunchConfig::new([bs as u32, conv_chunks, 1], [256, 1, 1], stream),
                         &mut cf,
                     )?;
                 }
@@ -1347,17 +1590,16 @@ impl DFlashCuda {
 
             // 2d. Optional MLP dynamic conv prepare
             let (ff_bf16, ff_q8, ff_ds) = if let Some(cv) = &lyr.conv {
-                cv.ffn_conv_proj.launch_prequant(
+                self.launch_linear_m(
                     kernels,
                     stream,
+                    &cv.ffn_conv_proj,
+                    cv.tiled_ffn_proj.as_ref(),
                     self.d_xn_bf16.ptr(),
                     self.d_xn_q8.ptr(),
                     self.d_xn_ds.ptr(),
                     self.d_dyn.ptr(),
                     bs,
-                    1,
-                    0.0,
-                    0,
                 )?;
                 let mut cp = AsrOpArgs {
                     b0: self.d_xn_bf16.ptr(),
@@ -1374,7 +1616,7 @@ impl DFlashCuda {
                 unsafe {
                     kernels.launch(
                         "df_conv_op_q8",
-                        &LaunchConfig::new([bs as u32, 1, 1], [256, 1, 1], stream),
+                        &LaunchConfig::new([bs as u32, conv_chunks, 1], [256, 1, 1], stream),
                         &mut cp,
                     )?;
                 }
@@ -1384,8 +1626,8 @@ impl DFlashCuda {
             };
 
             // 2e. SwiGLU FFN
-            lyr.w_gate.launch_prequant(kernels, stream, ff_bf16, ff_q8, ff_ds, self.d_gate.ptr(), bs, 1, 0.0, 0)?;
-            lyr.w_up.launch_prequant(kernels, stream, ff_bf16, ff_q8, ff_ds, self.d_up.ptr(), bs, 1, 0.0, 0)?;
+            self.launch_linear_m(kernels, stream, &lyr.w_gate, lyr.tiled_gate.as_ref(), ff_bf16, ff_q8, ff_ds, self.d_gate.ptr(), bs)?;
+            self.launch_linear_m(kernels, stream, &lyr.w_up, lyr.tiled_up.as_ref(), ff_bf16, ff_q8, ff_ds, self.d_up.ptr(), bs)?;
             let mut sw = AsrOpArgs {
                 b0: self.d_gate.ptr(),
                 b1: self.d_up.ptr(),
@@ -1403,17 +1645,16 @@ impl DFlashCuda {
                     &mut sw,
                 )?;
             }
-            lyr.w_down.launch_prequant(
+            self.launch_linear_m(
                 kernels,
                 stream,
+                &lyr.w_down,
+                lyr.tiled_down.as_ref(),
                 self.d_ff_bf16.ptr(),
                 self.d_ff_q8.ptr(),
                 self.d_ff_ds.ptr(),
                 self.d_sub.ptr(),
                 bs,
-                1,
-                0.0,
-                0,
             )?;
 
             // 2f. MLP residual add (+ optional conv finish) + next layer norm (or final `output_norm`)
@@ -1431,7 +1672,7 @@ impl DFlashCuda {
                 unsafe {
                     kernels.launch(
                         "df_conv_op_q8",
-                        &LaunchConfig::new([bs as u32, 1, 1], [256, 1, 1], stream),
+                        &LaunchConfig::new([bs as u32, conv_chunks, 1], [256, 1, 1], stream),
                         &mut cf,
                     )?;
                 }
@@ -1467,38 +1708,36 @@ impl DFlashCuda {
         let x_bf16_s = self.d_xn_bf16.ptr() + (h * 2) as u64;
         let x_q8_s = self.d_xn_q8.ptr() + h as u64;
         let x_ds_s = self.d_xn_ds.ptr() + ((h / 16) * 8) as u64;
-        let (lm_ref, sl_ids_ptr) = match &self.shortlist {
-            Some(sl) => (&sl.lm, sl.d_sl_ids.ptr()),
-            None => (target_lm_head, 0u64),
+        let (lm_ref, lm_tw, sl_ids_ptr) = match &self.shortlist {
+            Some(sl) => (&sl.lm, sl.tiled_lm.as_ref(), sl.d_sl_ids.ptr()),
+            None => (target_lm_head, None, 0u64),
         };
         let dv = lm_ref.rows;
-        lm_ref.launch_prequant(
+        self.launch_linear_m(
             kernels,
             stream,
+            lm_ref,
+            lm_tw,
             x_bf16_s,
             x_q8_s,
             x_ds_s,
             self.d_logits.ptr(),
             steps,
-            1,
-            0.0,
-            0,
         )?;
 
         // 4a. DFlash 2 path: selector_hidden -> parallel Top-16 -> single-CTA 256-rank bilinear Markov path walk!
         if let Some(sel) = &self.selector {
             let k = self.cfg.selector_top_k;
-            sel.w_hidden.launch_prequant(
+            self.launch_linear_m(
                 kernels,
                 stream,
+                &sel.w_hidden,
+                sel.tiled_hidden.as_ref(),
                 x_bf16_s,
                 x_q8_s,
                 x_ds_s,
                 sel.d_h_proj.ptr(),
                 steps,
-                1,
-                0.0,
-                0,
             )?;
             let mut tk1 = AsrOpArgs {
                 b0: self.d_logits.ptr(),
@@ -1532,6 +1771,7 @@ impl DFlashCuda {
                 a1: steps as u32,
                 a2: k as u32,
                 a3: self.cfg.selector_rank as u32,
+                f0: self.tree_inv_temp.unwrap_or(1.0),
                 ..Default::default()
             };
             unsafe {
@@ -1546,7 +1786,7 @@ impl DFlashCuda {
                     &mut tk2,
                 )?;
                 kernels.launch(
-                    "df_selector_walk",
+                    if parents.is_some() { "df_selector_tree" } else { "df_selector_walk" },
                     &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream),
                     &mut walk,
                 )?;
@@ -1555,7 +1795,11 @@ impl DFlashCuda {
             let mut out_i32 = vec![0i32; steps + 1];
             let mut out_p1 = vec![0.0f32; steps];
             sel.d_out_toks.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
-            sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut out_p1))?;
+            if let Some(parents) = parents {
+                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut parents[1..bs]))?;
+            } else {
+                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut out_p1))?;
+            }
             let tokens: Vec<u32> = out_i32[1..].iter().map(|&x| x as u32).collect();
             return Ok(DFlashProposal {
                 top2: tokens.clone(),

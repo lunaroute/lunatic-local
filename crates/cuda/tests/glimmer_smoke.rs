@@ -1,0 +1,727 @@
+#![cfg(feature = "cuda")]
+//! Synthetic small `muse-glimmer` GGUF end-to-end parity test (GPU vs. CPU F32 oracle).
+
+use anyhow::Result;
+use cuda::runtime::{init, Device};
+use cuda::{GlimmerQ4kCuda, GlimmerCudaConfig};
+use gguf::Gguf;
+use quant::{dequant_row, Canonical};
+use std::path::Path;
+use std::sync::Arc;
+
+fn put_u32(v: &mut Vec<u8>, x: u32) { v.extend_from_slice(&x.to_le_bytes()); }
+fn put_u64(v: &mut Vec<u8>, x: u64) { v.extend_from_slice(&x.to_le_bytes()); }
+fn put_str(v: &mut Vec<u8>, s: &str) { put_u64(v, s.len() as u64); v.extend_from_slice(s.as_bytes()); }
+fn put_kv_str(v: &mut Vec<u8>, k: &str, val: &str) { put_str(v, k); put_u32(v, 8); put_str(v, val); }
+fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) { put_str(v, k); put_u32(v, 4); put_u32(v, val); }
+fn put_kv_f32(v: &mut Vec<u8>, k: &str, val: f32) { put_str(v, k); put_u32(v, 6); v.extend_from_slice(&val.to_le_bytes()); }
+fn put_kv_bool_arr(v: &mut Vec<u8>, k: &str, vals: &[bool]) {
+    put_str(v, k); put_u32(v, 9); put_u32(v, 7); put_u64(v, vals.len() as u64);
+    for &b in vals { v.push(u8::from(b)); }
+}
+
+struct TensorDef {
+    name: String,
+    dims: Vec<u64>,
+    ty: u32,
+    bytes: Vec<u8>,
+}
+
+fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Result<()> {
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(b"GGUF");
+    put_u32(&mut hdr, 3);
+    put_u64(&mut hdr, tensors.len() as u64);
+    put_u64(&mut hdr, n_kv);
+    hdr.extend_from_slice(kvs);
+    let mut cur_off = 0u64;
+    for t in tensors {
+        put_str(&mut hdr, &t.name);
+        put_u32(&mut hdr, t.dims.len() as u32);
+        for &d in &t.dims { put_u64(&mut hdr, d); }
+        put_u32(&mut hdr, t.ty);
+        put_u64(&mut hdr, cur_off);
+        cur_off = (cur_off + t.bytes.len() as u64).next_multiple_of(32);
+    }
+    let data_start = hdr.len().next_multiple_of(32);
+    hdr.resize(data_start, 0);
+    let mut file_bytes = hdr;
+    for t in tensors {
+        file_bytes.extend_from_slice(&t.bytes);
+        let pad = file_bytes.len().next_multiple_of(32) - file_bytes.len();
+        file_bytes.resize(file_bytes.len() + pad, 0);
+    }
+    std::fs::write(path, file_bytes)?;
+    Ok(())
+}
+
+fn gen_f32(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+        let u = ((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32);
+        out.push((u * 2.0 - 1.0) * scale);
+    }
+    out
+}
+
+fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals { out.extend_from_slice(&v.to_le_bytes()); }
+    out
+}
+
+struct Dims {
+    n_layer: usize,
+    n_embd: usize,
+    n_ff: usize,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    vocab: usize,
+    n_swa: u32,
+}
+
+fn q4k_block_bytes(seed: u64) -> Vec<u8> {
+    let mut s = seed.wrapping_add(0xD1B5_4A32_D192_ED03);
+    let mut b = vec![0u8; 144];
+    let d = half::f16::from_f32(0.0009765625).to_bits().to_le_bytes();
+    let mn = half::f16::from_f32(0.00048828125).to_bits().to_le_bytes();
+    b[0..2].copy_from_slice(&d);
+    b[2..4].copy_from_slice(&mn);
+    for v in b[4..].iter_mut() {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+        *v = (s >> 40) as u8;
+    }
+    b
+}
+
+fn build_toy_glimmer(path: &Path, q4k: bool, h: usize, n_layer: usize) -> Result<Dims> {
+    let d = Dims {
+        n_layer,
+        n_embd: h,
+        n_ff: 512,
+        n_head: 4,
+        n_kv: 1,
+        hd: 128,
+        vocab: 257, // Exercise a final 64-row tile with just one valid row.
+        n_swa: 16,
+    };
+    let mut kv = Vec::new();
+    let mut n_kv_cnt = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "muse-glimmer"));
+    kv!(put_kv_str(&mut kv, "general.name", "Toy-Glimmer"));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.block_count", d.n_layer as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.embedding_length", d.n_embd as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.feed_forward_length", d.n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.head_count", d.n_head as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.head_count_kv", d.n_kv as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.key_length", d.hd as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.value_length", d.hd as u32));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.rope.freq_base_swa", 500000.0));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.logit_scale", 0.25));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.final_logit_softcapping", 20.0));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.sliding_window", d.n_swa));
+    kv!({
+        let pat: Vec<bool> = (0..d.n_layer).map(|i| i % 2 == 0).collect();
+        put_kv_bool_arr(&mut kv, "muse-glimmer.attention.sliding_window_pattern", &pat)
+    });
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.context_length", 4096));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.bos_token_id", 1));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.eos_token_id", 2));
+
+    let mut tensors: Vec<TensorDef> = Vec::new();
+    fn push_tensor(tensors: &mut Vec<TensorDef>, q4k: bool, name: &str, dims: Vec<u64>, seed: u64, scale: f32) {
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        if q4k && dims.len() == 2 && (dims[0] as usize) % 256 == 0 {
+            let n_blocks = ne / 256;
+            let mut bytes = Vec::with_capacity(n_blocks * 144);
+            for blk in 0..n_blocks {
+                bytes.extend_from_slice(&q4k_block_bytes(seed.wrapping_mul(131).wrapping_add(blk as u64)));
+            }
+            tensors.push(TensorDef { name: name.to_string(), dims, ty: 12, bytes });
+        } else {
+            tensors.push(TensorDef { name: name.to_string(), dims, ty: 0, bytes: f32_bytes(&gen_f32(ne, seed, scale)) });
+        }
+    }
+    let h = d.n_embd as u64;
+    let qd = (d.n_head * d.hd) as u64;
+    let kvd = (d.n_kv * d.hd) as u64;
+    let ff = d.n_ff as u64;
+    push_tensor(&mut tensors, q4k, "token_embd.weight", vec![h, d.vocab as u64], 11, 0.5);
+    push_tensor(&mut tensors, q4k, "output.weight", vec![h, d.vocab as u64], 12, 0.1);
+    push_tensor(&mut tensors, q4k, "output_norm.weight", vec![h], 13, 1.0);
+    for l in 0..d.n_layer {
+        let s = 100 + l as u64 * 40;
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_q.weight"), vec![h, qd], s + 1, 0.05);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_k.weight"), vec![h, kvd], s + 2, 0.05);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_v.weight"), vec![h, kvd], s + 3, 0.05);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_gate.weight"), vec![h, qd], s + 4, 0.05);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_output.weight"), vec![qd, h], s + 5, 0.05);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.ffn_gate.weight"), vec![h, ff], s + 6, 0.05);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.ffn_up.weight"), vec![h, ff], s + 7, 0.05);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.ffn_down.weight"), vec![ff, h], s + 8, 0.05);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_norm.weight"), vec![h], s + 9, 1.0);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.post_attention_norm.weight"), vec![h], s + 10, 1.0);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.ffn_norm.weight"), vec![h], s + 11, 1.0);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.post_ffw_norm.weight"), vec![h], s + 12, 1.0);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_q_norm.weight"), vec![d.hd as u64], s + 13, 1.0);
+        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_k_norm.weight"), vec![d.hd as u64], s + 14, 1.0);
+    }
+    write_gguf(path, &kv, n_kv_cnt, &tensors)?;
+    Ok(d)
+}
+
+fn rms_norm(x: &mut [f32], w: Option<&[f32]>, eps: f32) {
+    let ss: f64 = x.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let sc = (ss / x.len() as f64 + eps as f64).sqrt().recip() as f32;
+    if let Some(w) = w {
+        for (v, &wi) in x.iter_mut().zip(w.iter()) { *v = *v * sc * wi; }
+    } else {
+        for v in x.iter_mut() { *v *= sc; }
+    }
+}
+
+fn matvec(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+    let t = g.tensors.iter().find(|t| t.name == name).unwrap();
+    let k = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    let canon = Canonical::from_ggml(t.ty.unwrap()).unwrap();
+    let be = canon.block_elems() as usize;
+    let bb = canon.block_bytes() as usize;
+    let row_bytes = (k / be) * bb;
+    let bytes = g.tensor_bytes(name)?;
+    // W4A8 path: emulate the GPU's Q8_1_16 activation quantization (d = amax/127 per 32-block).
+    // GPU norms round activations to BF16 before feeding either BF16 HMMA or Q8_1_16 quantization.
+    let xb: Vec<f32> = x.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+    let xq: Vec<f32> = if canon == Canonical::Q4K || canon == Canonical::Q5K || canon == Canonical::Q6K || canon == Canonical::Q8 {
+        let mut v = vec![0.0f32; k];
+        for b in 0..(k / 32) {
+            let blk = &xb[b * 32..(b + 1) * 32];
+            let amax = blk.iter().fold(0.0f32, |m, &a| m.max(a.abs()));
+            let d = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            for i in 0..32 {
+                // Match __float2int_rn, including exact half-way inputs.
+                let q = (blk[i] * inv).round_ties_even().clamp(-127.0, 127.0);
+                v[b * 32 + i] = q * d;
+            }
+        }
+        v
+    } else {
+        xb
+    };
+    let mut row_buf = vec![0.0f32; k];
+    let mut out = vec![0.0f32; rows];
+    for r in 0..rows {
+        dequant_row(canon, &bytes[r * row_bytes..(r + 1) * row_bytes], &mut row_buf);
+        let mut s = 0.0f64;
+        for i in 0..k { s += (row_buf[i] as f64) * (xq[i] as f64); }
+        out[r] = s as f32;
+    }
+    Ok(out)
+}
+
+fn dequant_vec(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g.tensors.iter().find(|t| t.name == name).unwrap();
+    let ne: usize = t.dims.iter().product::<u64>() as usize;
+    let canon = Canonical::from_ggml(t.ty.unwrap()).unwrap();
+    let mut out = vec![0.0f32; ne];
+    dequant_row(canon, g.tensor_bytes(name)?, &mut out);
+    Ok(out)
+}
+
+fn apply_rope_head(v: &mut [f32], pos: usize, base: f32) {
+    let hd = v.len();
+    let half = hd / 2;
+    for i in 0..half {
+        let freq = (base as f64).powf(-(2.0 * i as f64) / hd as f64);
+        let ang = pos as f64 * freq;
+        let (sn, cs) = ang.sin_cos();
+        let x0 = v[2 * i] as f64;
+        let x1 = v[2 * i + 1] as f64;
+        v[2 * i] = (x0 * cs - x1 * sn) as f32;
+        v[2 * i + 1] = (x0 * sn + x1 * cs) as f32;
+    }
+}
+
+struct CpuState {
+    cfg: GlimmerCudaConfig,
+    k_cache: Vec<Vec<Vec<f32>>>,
+    v_cache: Vec<Vec<Vec<f32>>>,
+}
+
+fn cpu_step(g: &Gguf, st: &mut CpuState, tok: u32, prefill_tc: bool) -> Result<Vec<f32>> {
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    let c = st.cfg.clone();
+    let h = c.n_embd as usize;
+    let nh = c.n_head as usize;
+    let nkv = c.n_kv as usize;
+    let hd = c.head_dim as usize;
+    let gqa = nh / nkv;
+    let pos = st.k_cache[0].len();
+    let mut x = vec![0.0f32; h];
+    // token embedding row (supports F32 or Q4_K)
+    let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").unwrap();
+    let cols = t.dims[0] as usize;
+    let canon = Canonical::from_ggml(t.ty.unwrap()).unwrap();
+    let row_bytes = (cols / canon.block_elems() as usize) * canon.block_bytes() as usize;
+    let raw = g.tensor_bytes("token_embd.weight")?;
+    let off = tok as usize * row_bytes;
+    dequant_row(canon, &raw[off..off + row_bytes], &mut x);
+    rms_norm(&mut x, None, c.rms_eps);
+    let attn_scale = 1.0f32 / (hd as f32).sqrt();
+    for l in 0..c.n_layer as usize {
+        let attn_norm = dequant_vec(g, &format!("blk.{l}.attn_norm.weight"))?;
+        let mut attn_inp = x.clone();
+        rms_norm(&mut attn_inp, Some(&attn_norm), c.rms_eps);
+        let mut q = matvec(g, &format!("blk.{l}.attn_q.weight"), &attn_inp)?;
+        let mut k = matvec(g, &format!("blk.{l}.attn_k.weight"), &attn_inp)?;
+        let v = matvec(g, &format!("blk.{l}.attn_v.weight"), &attn_inp)?;
+        let qn = dequant_vec(g, &format!("blk.{l}.attn_q_norm.weight"))?;
+        let kn = dequant_vec(g, &format!("blk.{l}.attn_k_norm.weight"))?;
+        for ih in 0..nh { rms_norm(&mut q[ih * hd..(ih + 1) * hd], Some(&qn), c.rms_eps); }
+        for ik in 0..nkv { rms_norm(&mut k[ik * hd..(ik + 1) * hd], Some(&kn), c.rms_eps); }
+        if c.use_rope[l] {
+            for ih in 0..nh { apply_rope_head(&mut q[ih * hd..(ih + 1) * hd], pos, c.rope_base); }
+            for ik in 0..nkv { apply_rope_head(&mut k[ik * hd..(ik + 1) * hd], pos, c.rope_base); }
+        }
+        // Both GPU attention paths read back a packed F16 KV cache.
+        let cache_row = |row: Vec<f32>| row.into_iter().map(|x| half::f16::from_f32(x).to_f32()).collect();
+        st.k_cache[l].push(cache_row(k));
+        st.v_cache[l].push(cache_row(v));
+        let t_start = if c.is_swa[l] && pos + 1 > c.n_swa as usize { pos + 1 - c.n_swa as usize } else { 0 };
+        let mut attn_out = vec![0.0f32; nh * hd];
+        for ih in 0..nh {
+            let ik = ih / gqa;
+            let mut scores = Vec::new();
+            let mut m = f32::NEG_INFINITY;
+            for t in t_start..=pos {
+                let kt = &st.k_cache[l][t][ik * hd..(ik + 1) * hd];
+                let mut dot = 0.0f64;
+                for d in 0..hd {
+                    let (qv, kv) = (q[ih * hd + d], kt[d]);
+                    let (qv, kv) = if prefill_tc { (bf(qv), bf(kv)) } else { (qv, kv) };
+                    dot += (qv as f64) * (kv as f64);
+                }
+                let s = (dot as f32) * attn_scale;
+                if s > m { m = s; }
+                scores.push(s);
+            }
+            let out = &mut attn_out[ih * hd..(ih + 1) * hd];
+            if prefill_tc {
+                // Single-split Tensor Core prefill rounds P and V before PV,
+                // but uses unrounded probabilities for the softmax denominator.
+                // The 32-key tiles begin at the CTA's earliest visible key.
+                let group_rows = 128 / gqa;
+                let q0 = pos / group_rows * group_rows;
+                let k0 = if c.is_swa[l] { (q0 + 1).saturating_sub(c.n_swa as usize) } else { 0 };
+                let mut peak = f32::NEG_INFINITY;
+                let mut sum = 0.0f32;
+                for start in (k0..=pos).step_by(32) {
+                    let end = (start + 32).min(pos + 1);
+                    let first = start.max(t_start);
+                    if first >= end { continue; }
+                    let tile = &scores[first - t_start..end - t_start];
+                    let next = tile.iter().copied().fold(peak, f32::max);
+                    let alpha = (peak - next).exp();
+                    peak = next;
+                    sum *= alpha;
+                    for v in out.iter_mut() { *v *= alpha; }
+                    for (i, &score) in tile.iter().enumerate() {
+                        let p = (score - peak).exp();
+                        sum += p;
+                        let vt = &st.v_cache[l][first + i][ik * hd..(ik + 1) * hd];
+                        for d in 0..hd { out[d] += bf(p) * bf(vt[d]); }
+                    }
+                }
+                for v in out { *v = bf(*v / sum); }
+            } else {
+                let mut sum = 0.0f64;
+                for s in &mut scores { let e = (*s - m).exp(); *s = e; sum += e as f64; }
+                let inv = (1.0 / sum) as f32;
+                for (idx, t) in (t_start..=pos).enumerate() {
+                    let w = scores[idx] * inv;
+                    let vt = &st.v_cache[l][t][ik * hd..(ik + 1) * hd];
+                    for d in 0..hd { out[d] += w * vt[d]; }
+                }
+            }
+        }
+        let gate = matvec(g, &format!("blk.{l}.attn_gate.weight"), &attn_inp)?;
+        for i in 0..attn_out.len() {
+            attn_out[i] *= 1.0f32 / (1.0f32 + (-gate[i]).exp());
+        }
+        let mut o = matvec(g, &format!("blk.{l}.attn_output.weight"), &attn_out)?;
+        let post_attn = dequant_vec(g, &format!("blk.{l}.post_attention_norm.weight"))?;
+        rms_norm(&mut o, Some(&post_attn), c.post_norm_eps);
+        for i in 0..h { x[i] += o[i]; }
+        let ffn_norm = dequant_vec(g, &format!("blk.{l}.ffn_norm.weight"))?;
+        let mut ffn_in = x.clone();
+        rms_norm(&mut ffn_in, Some(&ffn_norm), c.rms_eps);
+        let fg = matvec(g, &format!("blk.{l}.ffn_gate.weight"), &ffn_in)?;
+        let fu = matvec(g, &format!("blk.{l}.ffn_up.weight"), &ffn_in)?;
+        let mut fmid = vec![0.0f32; fg.len()];
+        for i in 0..fg.len() {
+            let silu = fg[i] / (1.0f32 + (-fg[i]).exp());
+            fmid[i] = silu * fu[i];
+        }
+        let mut ffn_out = matvec(g, &format!("blk.{l}.ffn_down.weight"), &fmid)?;
+        let post_ffn = dequant_vec(g, &format!("blk.{l}.post_ffw_norm.weight"))?;
+        rms_norm(&mut ffn_out, Some(&post_ffn), c.post_norm_eps);
+        for i in 0..h { x[i] += ffn_out[i]; }
+    }
+    let out_norm = dequant_vec(g, "output_norm.weight")?;
+    rms_norm(&mut x, Some(&out_norm), c.rms_eps);
+    let mut logits = matvec(g, "output.weight", &x)?;
+    for v in &mut logits {
+        *v *= c.logit_scale;
+        let cap = c.final_logit_softcapping;
+        if cap > 0.0 { *v = (*v / cap).tanh() * cap; }
+    }
+    Ok(logits)
+}
+
+/// Opt-in real-checkpoint regression for the documented TP=1 code prompt.
+/// Requires the model, its prebuilt sidecar and the sibling DFlash-2 GGUF.
+#[test]
+#[ignore = "set GLIMMER_TEST_GGUF to the Muse Glimmer 1.5 30B Q4_K GGUF"]
+fn glimmer_dflash_reset_parity() -> Result<()> {
+    let Some(path) = std::env::var_os("GLIMMER_TEST_GGUF") else { return Ok(()) };
+    let path = Path::new(&path);
+    let draft = cuda::glimmer_q4k::discover_glimmer_dflash(path, None)
+        .ok_or_else(|| anyhow::anyhow!("missing sibling DFlash-2 GGUF"))?;
+    init()?;
+    let ord = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let g = Arc::new(Gguf::open(path)?);
+    let sc = sidecar::Sidecar::open(&path.with_extension("qsc"))?;
+    let tokenizer = tokenizer::Tokenizer::from_gguf(&g)?;
+    let mut prompt = vec![g.meta.get_u32("tokenizer.ggml.bos_token_id").unwrap()];
+    prompt.extend(tokenizer.encode(concat!(
+        "Write a complete Python implementation of a binary search tree with insert, delete, ",
+        "search, and in-order traversal methods. Include type hints and docstrings. ",
+        "Then explain the time complexity of each operation.",
+    ))?);
+    let mut engine = GlimmerQ4kCuda::open(Device::get(ord)?, g, &sc, 8192, 512, None)?;
+    let generate = |engine: &mut GlimmerQ4kCuda| -> Result<_> {
+        engine.reset()?;
+        let mut ids = Vec::new();
+        let stats = engine.generate_stream(&prompt, 512, None, &mut |id| {
+            ids.push(id);
+            true
+        })?;
+        assert_eq!(ids.len(), 512);
+        Ok((ids, stats.rounds, stats.accepted))
+    };
+    let (greedy, _, _) = generate(&mut engine)?;
+    engine.attach_dflash(&draft)?;
+    let first = generate(&mut engine)?;
+    assert_eq!(first.0, greedy);
+    assert!(first.2 > 0);
+    // The first generation changes the shortlist. Reset must restore both
+    // token IDs and weights, not merely rewind the target KV position.
+    assert_eq!(generate(&mut engine)?, first);
+    Ok(())
+}
+
+#[test]
+fn glimmer_toy_parity() -> Result<()> {
+    init()?;
+    let dir = tempfile::tempdir()?;
+    let model_path = dir.path().join("toy-glimmer.gguf");
+    let q4k = std::env::var("GLIMMER_TOY_Q4K").map(|v| v == "1").unwrap_or(false);
+    let h: usize = std::env::var("GLIMMER_TOY_H").ok().and_then(|s| s.parse().ok()).unwrap_or(512);
+    let nl: usize = std::env::var("GLIMMER_TOY_L").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    build_toy_glimmer(&model_path, q4k, h, nl)?;
+    let g = Arc::new(Gguf::open(&model_path)?);
+    let sc_path = model_path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let cfg = GlimmerCudaConfig::from_gguf(&g)?;
+    let ord: usize = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let dev = Device::get(ord)?;
+    // Keep the longest parity prefix in a single prefill launch so it
+    // exercises a third 64-token tile and the split-K heuristic cutover.
+    let mut eng = GlimmerQ4kCuda::open(dev, g.clone(), &sc, 256, 192, None)?;
+
+    let toks = [1u32, 7, 19, 250];
+    let mut cpu = CpuState { cfg: cfg.clone(), k_cache: vec![Vec::new(); cfg.n_layer as usize], v_cache: vec![Vec::new(); cfg.n_layer as usize] };
+    let mut cpu_logits = Vec::new();
+    for &t in &toks { cpu_logits = cpu_step(&g, &mut cpu, t, false)?; }
+
+    eng.reset()?;
+    let gpu = eng.prefill_logits(&toks, false)?;
+    let max_abs = cpu_logits.iter().zip(gpu.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let cpu_top = cpu_logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+    let gpu_top = gpu.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+    eprintln!("prefill vs CPU: max_abs={max_abs:.6} cpu_top={:?} gpu_top={:?}", cpu_top, gpu_top);
+    for i in 0..8 { eprintln!("  [{i}] cpu={:.5} gpu={:.5}", cpu_logits[i], gpu[i]); }
+
+    eng.reset()?;
+    let mut step_logits = Vec::new();
+    for (i, &t) in toks.iter().enumerate() {
+        let pos = eng.pos();
+        let (_, l) = eng.step_logits(t, pos)?;
+        step_logits = l;
+        let _ = i;
+    }
+    let max_step = cpu_logits.iter().zip(step_logits.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("step vs CPU: max_abs={max_step:.6}");
+    for i in 0..8 { eprintln!("  [{i}] cpu={:.5} step={:.5}", cpu_logits[i], step_logits[i]); }
+    assert!(max_abs < 5e-2, "prefill parity failed: {max_abs}");
+    assert!(max_step < 5e-2, "step parity failed: {max_step}");
+
+    // Exercise partial and full grouped verify tiles and the prefill cutover.
+    // Compare the same prefix to the sequential oracle across the SWA boundary.
+    let mut prefix = toks.to_vec();
+    for len in [15, 16, 17, 32, 63, 64, 65, 129] {
+        if len == 17 {
+            // Above 16 the entire prefix uses single-split BF16 attention.
+            for layer in cpu.k_cache.iter_mut().chain(&mut cpu.v_cache) { layer.clear(); }
+            for &t in &prefix { cpu_step(&g, &mut cpu, t, true)?; }
+        }
+        while prefix.len() < len {
+            let t = (prefix.len() * 37 % cfg.vocab_size as usize) as u32;
+            cpu_logits = cpu_step(&g, &mut cpu, t, len > 16)?;
+            prefix.push(t);
+        }
+        eng.reset()?;
+        let logits = eng.prefill_logits(&prefix, false)?;
+        assert_eq!(logits.len(), cpu_logits.len());
+        for (i, (&expected, &actual)) in cpu_logits.iter().zip(&logits).enumerate() {
+            assert!((expected - actual).abs() < 5e-2,
+                "m={len}, logit {i}: CPU {expected}, GPU {actual}");
+        }
+    }
+    Ok(())
+}
+
+/// Compare the overlapped projection/transport/norm path to a whole-buffer
+/// FP8 collective on the same two ranks. Include the DFlash taps for every
+/// row, not just the last-token logits. Run with `--ignored` on a GPU pair.
+#[test]
+#[ignore = "requires two CUDA devices"]
+fn glimmer_tp_prefill_pipeline_parity() -> Result<()> {
+    use cuda::glimmer_q4k::{GlimmerHead, GlimmerRank, GlimmerTpComm};
+    use cuda::runtime::{Context, DeviceBuffer};
+
+    init()?;
+    let dir = tempfile::tempdir()?;
+    let model = dir.path().join("tp-glimmer.gguf");
+    let (h, chunk, layers) = (1024, 512, 2);
+    build_toy_glimmer(&model, true, h, layers)?;
+    let g = Arc::new(Gguf::open(&model)?);
+    let cfg = GlimmerCudaConfig::from_gguf(&g)?;
+    let sc_path = model.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let first = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let devices = [Device::get(first)?, Device::get(first + 1)?];
+    let ctxs = [Context::primary(&devices[0])?, Context::primary(&devices[1])?];
+    let comm = GlimmerTpComm::open(&ctxs, h * 16, h * chunk, 64)?;
+    let mut ranks = Vec::new();
+    for (r, dev) in devices.into_iter().enumerate() {
+        let sc = sidecar::Sidecar::open(&sc_path)?;
+        let mut rank = GlimmerRank::open(
+            dev, g.clone(), &sc, cfg.clone(), cfg.shard(r, 2)?, chunk, chunk,
+            Some(comm.endpoints[r].clone()), 0,
+        )?;
+        let taps = DeviceBuffer::alloc(&rank.ctx, chunk * h * layers * 2)?;
+        rank.set_dflash_taps(taps.ptr(), vec![1, 2]);
+        ranks.push((rank, taps));
+    }
+    for m in [256, 385, 512] {
+        let ids: Vec<u32> = (0..m).map(|i| (i * 37 % 257) as u32).collect();
+        let mut run = |min_bytes: usize, sentinel: u8| -> Result<Vec<_>> {
+            std::thread::scope(|scope| {
+                let mut jobs = Vec::new();
+                for (rank, taps) in &mut ranks {
+                    let ids = &ids;
+                    jobs.push(scope.spawn(move || -> Result<_> {
+                        rank.tp.as_mut().unwrap().dma_min_bytes = min_bytes;
+                        let mut bytes = vec![sentinel; m * h * layers * 2];
+                        taps.write(0, &bytes)?;
+                        rank.prefill_chunk(ids, 0, GlimmerHead::LastLogits, true)?;
+                        taps.read(0, &mut bytes)?;
+                        Ok((bytes, rank.read_local_logits(1)?))
+                    }));
+                }
+                jobs.into_iter().map(|job| job.join().unwrap()).collect()
+            })
+        };
+        // Only the unsliced payload meets this threshold; both cases use FP8.
+        let serial = run(m * h * 2, 0xaa)?;
+        let piped = run(1, 0x55)?;
+        for (r, (a, b)) in serial.iter().zip(&piped).enumerate() {
+            assert!(a.0 == b.0, "rank {r}, m={m}: DFlash tap mismatch");
+            assert_eq!(a.1, b.1, "rank {r}, m={m}: logits mismatch");
+        }
+    }
+    Ok(())
+}
+
+// Exercise the 6656-wide fast path and the packed half-warp sums. Unit
+// residuals and a zero projection make the pre-norm weights the output.
+#[test]
+fn glimmer_post_norm_half_warp_sums() -> Result<()> {
+    use cuda::params::GlimmerPostArgs;
+    use cuda::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
+
+    init()?;
+    let ord = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let dev = Device::get(ord)?;
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;
+    let n = 6656usize;
+    let expected: Vec<i8> = (0..n).map(|i| match (i / 32) % 5 {
+        0 => 0,
+        1 => -127,
+        2 => 127,
+        3 if i % 32 < 16 => -127,
+        3 => 127,
+        _ if i % 32 == 0 => 127,
+        _ => (((i * 73) % 255) as i16 - 127) as i8,
+    }).collect();
+    let weights: Vec<f32> = expected.iter().map(|&q| q as f32).collect();
+    let alloc = |bytes| DeviceBuffer::alloc(&ctx, bytes);
+    let residual = alloc(n * 4)?;
+    residual.write(0, bytemuck::cast_slice(&vec![1.0f32; n]))?;
+    let sub = alloc(n * 4)?;
+    sub.zero()?;
+    let pre = alloc(n * 4)?;
+    pre.write(0, bytemuck::cast_slice(&weights))?;
+    let bf = alloc(n * 2)?;
+    let q8 = alloc(n)?;
+    let ds = alloc(n / 16 * 8)?;
+    let mut args = GlimmerPostArgs {
+        sub_in: sub.ptr(), h: residual.ptr(), post_norm_w: pre.ptr(), pre_norm_w: pre.ptr(),
+        out_bf16: bf.ptr(), out_q8: q8.ptr(), out_ds: ds.ptr(),
+        m: 1, dim: n as i32, eps_post: 1e-5, eps_pre: 0.0, ..Default::default()
+    };
+    unsafe {
+        kernels.launch("gl_post_norm_res_pre_norm_q8",
+            &LaunchConfig::new([1, 1, 1], [512, 1, 1], &stream), &mut args)?;
+    }
+    stream.synchronize()?;
+    let mut actual = vec![0i8; n];
+    let mut scales = vec![[0f32; 2]; n / 16];
+    q8.read(0, bytemuck::cast_slice_mut(&mut actual))?;
+    ds.read(0, bytemuck::cast_slice_mut(&mut scales))?;
+    for (i, block) in expected.chunks_exact(16).enumerate() {
+        assert_eq!(block, &actual[i * 16..(i + 1) * 16], "Q8 block {i}");
+        let d = if (i / 2) % 5 == 0 { 0.0 } else { 1.0 };
+        assert_eq!(scales[i], [d, block.iter().map(|&q| q as f32).sum()], "DS block {i}");
+    }
+    Ok(())
+}
+
+// Isolate projection parity from the F16/BF16 attention rounding above.
+// Compare the raw bytes, including each unreduced plane for uneven split-K.
+#[test]
+fn glimmer_prefill_tiles_match_imma32() -> Result<()> {
+    use cuda::params::QscLinearArgs;
+    use cuda::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+
+    init()?;
+    let ord = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let dev = Device::get(ord)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if sm.cc_num() != 86 { return Ok(()); }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let (n, k, max_m) = (256usize, 1280usize, 193usize);
+    let upload = |bytes: &[u8]| -> Result<DeviceBuffer> {
+        let d = DeviceBuffer::alloc(&ctx, bytes.len())?;
+        d.write(0, bytes)?;
+        Ok(d)
+    };
+    let mut params = Vec::new();
+    let mut codes = Vec::new();
+    for i in 0..n * k / 256 {
+        let block = q4k_block_bytes(i as u64 + 1);
+        params.extend_from_slice(&block[..16]);
+        codes.extend_from_slice(&block[16..]);
+    }
+    let codes = upload(&codes)?;
+    let params = upload(&params)?;
+    let mut uniform = Vec::new();
+    let mut packed = Vec::new();
+    for i in 0..(n * k / 256) as u32 {
+        let min = (i % 32 * 2 + 1) as u8;
+        let d = (i * 19) % 8192;
+        let bias = (i * 23) % 8192;
+        uniform.extend((0x1000 + d as u16).to_le_bytes());
+        uniform.extend((bias as u16).to_le_bytes());
+        uniform.extend([1; 4]);
+        uniform.extend([min | ((min >> 4) << 6); 4]);
+        uniform.extend([(min << 4) | 1; 4]);
+        packed.extend((d | (bias << 13) | ((i % 32) << 27)).to_le_bytes());
+    }
+    let uniform = upload(&uniform)?;
+    let packed = upload(&packed)?;
+    let x: Vec<i8> = (0..max_m * k).map(|i| ((i * 37) % 255) as i8).collect();
+    let mut ds = Vec::new();
+    for (i, chunk) in x.chunks_exact(16).enumerate() {
+        let d = (1 + (i / 2) % 31) as f32 * 0.001;
+        ds.extend([d, d * chunk.iter().map(|&q| q as f32).sum::<f32>()]);
+    }
+    let x = upload(bytemuck::cast_slice(&x))?;
+    let ds = upload(bytemuck::cast_slice(&ds))?;
+    for (m, split, mode) in [(17usize, 1usize, 0), (64, 1, 1), (65, 3, 1), (129, 1, 0), (193, 3, 0)] {
+        let bytes = m * n * split * if split == 1 && mode == 0 { 2 } else { 4 };
+        let run = |kernel: &str, tile: usize, sentinel: u8, params: &DeviceBuffer, fmt: i32| -> Result<Vec<u8>> {
+            let mut data = vec![sentinel; bytes];
+            let out = upload(&data)?;
+            let mut args = QscLinearArgs {
+                codes: codes.ptr(), params: params.ptr(), x: x.ptr(), x_q8_ds: ds.ptr(), out: out.ptr(),
+                m: m as i32, n: n as i32, k: k as i32, fmt, x_is_q8: 1,
+                mode: mode | ((split as i32) << 8), ..Default::default()
+            };
+            let grid = [m.div_ceil(tile) as u32, (n / 128) as u32, split as u32];
+            unsafe { kernels.launch(kernel, &LaunchConfig::new(grid, [256, 1, 1], &stream), &mut args)?; }
+            stream.synchronize()?;
+            out.read(0, &mut data)?;
+            Ok(data)
+        };
+        let generic = "qsc_gemm_imma32_q4k_tiled_128x128";
+        let reference = run(generic, 128, 0xaa, &params, 5)?;
+        let actual = run("gl_prefill_q4k_64x128", 64, 0x55, &params, 5)?;
+        let diff = reference.iter().zip(&actual).position(|(a, b)| a != b);
+        assert_eq!(diff, None, "first differing byte at m={m}, split={split}, mode={mode}");
+        let reference = run(generic, 128, 0xaa, &uniform, 5)?;
+        for (kernel, tile) in [(generic, 128), ("gl_prefill_q4k_compact_64x128", 64)] {
+            let actual = run(kernel, tile, 0x55, &packed, -0x1001)?;
+            let diff = reference.iter().zip(&actual).position(|(a, b)| a != b);
+            assert_eq!(diff, None, "{kernel} compact m={m}, split={split}, mode={mode}");
+        }
+    }
+    for m in [1usize, 7, 16] {
+        let run = |compact: bool| -> Result<Vec<u8>> {
+            let mut bytes = vec![if compact { 0xaa } else { 0x55 }; m * n * 2 * 4];
+            let out = upload(&bytes)?;
+            let mut args = cuda::params::GlimmerGemmArgs {
+                codes: codes.ptr(), params: if compact { packed.ptr() } else { uniform.ptr() },
+                x_q8: x.ptr(), x_ds: ds.ptr(), out: out.ptr(), partials: out.ptr(),
+                n: n as i32, k: k as i32, m: m as i32, split_k: 2,
+                out_is_bf16: 0, compact_base: if compact { 0x1001 } else { 0 },
+            };
+            let kernel = match (m, compact) {
+                (1, _) => "gl_gemv_q4k_m1_tiled",
+                (_, true) => "gl_gemm_q4k_m16_compact",
+                _ => "gl_gemm_q4k_m16_tiled4",
+            };
+            let cfg = LaunchConfig::new([(n / 64) as u32, 2, 1], [128, 1, 1], &stream);
+            unsafe { kernels.launch(kernel, &cfg, &mut args)?; }
+            stream.synchronize()?;
+            out.read(0, &mut bytes)?;
+            Ok(bytes)
+        };
+        let (reference, actual) = (run(false)?, run(true)?);
+        let diff = reference.iter().zip(&actual).position(|(a, b)| a != b);
+        assert_eq!(diff, None, "compact split planes at m={m}");
+    }
+    Ok(())
+}

@@ -1,34 +1,39 @@
 //! Benchmark, CPU-parity, and DFlash-2 speculative decoding harness for Meta Muse Glimmer 1.5 (`muse-glimmer`).
 
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+fn main() -> anyhow::Result<()> {
+    lunatic_local::glimmer_bench_cuda::run()
+}
+
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("perf_glimmer is the Linux Vulkan harness; on macOS use `lunatic-local glimmer`");
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use anyhow::{Context, Result};
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use gguf::Gguf;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use model::flint::dequant_gguf_row;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use model::glimmer_vk::{GlimmerConfig, GlimmerCpu};
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use model::glimmer_gpu::GlimmerGpu;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use sidecar::Sidecar;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use std::path::PathBuf;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use std::time::Instant;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use tokenizer::Tokenizer;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 use vk::{Gpu, Item};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let get = |k: &str| -> Option<String> {

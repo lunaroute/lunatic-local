@@ -39,7 +39,11 @@ path = "src/bin/perf_flint.rs"
 [[bin]]
 name = "perf_glimmer"
 path = "src/bin/perf_glimmer.rs"
-required-features = ["vulkan"]
+
+[[bin]]
+name = "perf_glimmer_cuda"
+path = "src/bin/perf_glimmer_cuda.rs"
+required-features = ["cuda"]
 
 [[bin]]
 name = "perf_nemotron"

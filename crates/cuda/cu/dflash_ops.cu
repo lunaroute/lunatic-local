@@ -21,15 +21,25 @@ static_assert(sizeof(AsrOpArgs) == 88, "AsrOpArgs ABI mismatch");
 
 // Shared 32-element group Q8_1_16 quantizer (exact `IMMA32` + `dp4a` layout: `ds[2*g].x == ds[2*g+1].x == d32`).
 LF_DEV void df_warp_quant_q8_16(float v, uint32_t lane, int64_t g32, int8_t* out_q8, float2* out_ds) {
+#if LF_ARCH >= 800
+    float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(v))));
+#else
     float amax = lf_warp_max(fabsf(v));
+#endif
     float d = amax / 127.f;
     float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
     int q = max(-127, min(127, __float2int_rn(v * inv)));
     out_q8[g32 * 32 + (int64_t)lane] = (int8_t)q;
-    uint32_t hmask = (lane < 16u) ? 0x0000FFFFu : 0xFFFF0000u;
+#if LF_ARCH >= 800
+    // Each biased 16-lane sum fits in 12 bits; reduce both in one REDUX.
+    uint32_t shift = lane & 16u;
+    uint32_t sums = __reduce_add_sync(0xffffffffu, (uint32_t)(q + 127) << shift);
+    int s16 = (int)((sums >> shift) & 0xffffu) - 16 * 127;
+#else
     int s16 = q;
 #pragma unroll
-    for (int off = 8; off > 0; off >>= 1) s16 += __shfl_xor_sync(hmask, s16, off);
+    for (int off = 8; off > 0; off >>= 1) s16 += __shfl_xor_sync(0xffffffffu, s16, off);
+#endif
     if ((lane & 15u) == 0u) {
         out_ds[g32 * 2 + (int64_t)(lane >> 4)] = make_float2(d, d * (float)s16);
     }
@@ -67,13 +77,15 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_init_block_f32(const __g
 }
 
 // 3. F32 (a1==0) or BF16 (a1==1) -> BF16 (optional if b1!=0) + 32-elem-scale Q8_1_16 (supports any `dim % 32 == 0`!).
-//    `grid = [T, 1, 1], block = [256, 1, 1]`.
+//    `grid = [T, ceil(dim / 256), 1], block = [256, 1, 1]`.
 //    b0=src [T, dim], b1=out_bf16 (or 0 if src already BF16!), b2=out_q8, b3=out_ds, a0=dim, a1=src_is_bf16.
 extern "C" __global__ __launch_bounds__(256, 4) void df_rows_to_bf16_q8(const __grid_constant__ AsrOpArgs a) {
     uint32_t tok = blockIdx.x;
     uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     uint32_t dim = a.a0;
     uint32_t n_b32 = dim >> 5;
+    uint32_t first = blockIdx.y * 8u + wid;
+    uint32_t stride = gridDim.y * 8u;
     int64_t base = (int64_t)tok * dim;
     int64_t g_base = (int64_t)tok * n_b32;
     bf16_t* obf = (a.b1 != 0ull) ? (((bf16_t*)a.b1) + base) : nullptr;
@@ -81,7 +93,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_rows_to_bf16_q8(const __
     float2* ods = (float2*)a.b3;
     if (a.a1 != 0u) {
         const bf16_t* src = ((const bf16_t*)a.b0) + base;
-        for (uint32_t b32 = wid; b32 < n_b32; b32 += 8u) {
+        for (uint32_t b32 = first; b32 < n_b32; b32 += stride) {
             uint32_t i = b32 * 32u + lane;
             bf16_t b = src[i];
             if (obf) obf[i] = b;
@@ -89,7 +101,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_rows_to_bf16_q8(const __
         }
     } else {
         const float* src = ((const float*)a.b0) + base;
-        for (uint32_t b32 = wid; b32 < n_b32; b32 += 8u) {
+        for (uint32_t b32 = first; b32 < n_b32; b32 += stride) {
             uint32_t i = b32 * 32u + lane;
             float v = src[i];
             if (obf) obf[i] = lf_tobf(v);
@@ -104,12 +116,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_rows_to_bf16_q8(const __
 //    - `side == 1` (finish): `x_in` is F32 `[B, H]` (sublayer output) -> adds `out[t, c]` into `res [B, H]` F32 (`b3`),
 //      and if `norm_w != 0` (`a4 != 0`? passed in `b2`? Wait: `AsrOpArgs` has 7 ptrs `b0..b6` -> for `side == 1`,
 //      writes `res[t, c] += out[t, c]` in-place; follow with `fl_res_add_rmsnorm_q8(flags=2)` for next norm!).
-//    `grid = [B, 1, 1], block = [256, 1, 1]`.
+//    `grid = [B, ceil(H / 256), 1], block = [256, 1, 1]`.
 //    b0=x_in (BF16 if side==0 else F32), b1=base_k [2, kern, H] F32, b2=dyn_k [B, 2*kern*ng] F32,
 //    b3=res [B, H] F32 (only side==1), b4=out_bf16 (side==0), b5=out_q8 (side==0), b6=out_ds (side==0).
 //    a0=H, a1=kern | (group_size << 16), a2=side (0 or 1).
 extern "C" __global__ __launch_bounds__(256, 4) void df_conv_op_q8(const __grid_constant__ AsrOpArgs a) {
     uint32_t t = blockIdx.x;
+    uint32_t chunk = blockIdx.y;
+    uint32_t chunks = gridDim.y;
     uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     uint32_t H = a.a0;
     uint32_t kern = a.a1 & 0xFFFFu;
@@ -128,7 +142,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_conv_op_q8(const __grid_
         int8_t* oq8 = (int8_t*)a.b5;
         float2* ods = (float2*)a.b6;
         int64_t g_base = (int64_t)t * n_b32;
-        for (uint32_t b32 = wid; b32 < n_b32; b32 += 8u) {
+        for (uint32_t b32 = chunk * 8u + wid; b32 < n_b32; b32 += chunks * 8u) {
             uint32_t c = b32 * 32u + lane;
             uint32_t grp = c / gsz;
             float acc = 0.f;
@@ -144,7 +158,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_conv_op_q8(const __grid_
     } else {
         const float* xin = (const float*)a.b0;
         float* res = ((float*)a.b3) + (int64_t)t * H;
-        for (uint32_t c = tid; c < H; c += 256u) {
+        for (uint32_t c = chunk * 256u + tid; c < H; c += chunks * 256u) {
             uint32_t grp = c / gsz;
             float acc = 0.f;
             for (uint32_t tap = 0u; tap < kern; ++tap) {
@@ -330,11 +344,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_attn_attend_d128_q8(cons
     float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
     float mx = -FLT_MAX, den = 0.f;
 
+    // Pipeline adjacent KV loads without changing the online softmax order.
+#pragma unroll 4
     for (uint32_t p = start + wid; p < end; p += 8u) {
         const __half* kp;
         const __half* vp;
         if (p < ctx_len) {
-            int64_t off = ((int64_t)(p % ring_cap) * nkv + kvh) * 128 + lane * 4;
+            uint32_t slot = (p < ring_cap) ? p : p % ring_cap;
+            int64_t off = ((int64_t)slot * nkv + kvh) * 128 + lane * 4;
             kp = k_ring + off;
             vp = v_ring + off;
         } else {
@@ -342,15 +359,17 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_attn_attend_d128_q8(cons
             kp = k_noise + off;
             vp = v_noise + off;
         }
-        float2 k01 = __half22float2(*(const __half2*)(kp + 0));
-        float2 k23 = __half22float2(*(const __half2*)(kp + 2));
+        const uint2 kv = __ldg((const uint2*)kp);
+        const uint2 vv = __ldg((const uint2*)vp);
+        float2 k01 = __half22float2(*((const __half2*)&kv.x));
+        float2 k23 = __half22float2(*((const __half2*)&kv.y));
         float dot = fmaf(qr0, k01.x, fmaf(qr1, k01.y, fmaf(qr2, k23.x, qr3 * k23.y)));
         dot = lf_warp_sum(dot);
         float nm = fmaxf(mx, dot);
         float alpha = (mx > -1e29f) ? expf(mx - nm) : 0.f;
         float prob = expf(dot - nm);
-        float2 v01 = __half22float2(*(const __half2*)(vp + 0));
-        float2 v23 = __half22float2(*(const __half2*)(vp + 2));
+        float2 v01 = __half22float2(*((const __half2*)&vv.x));
+        float2 v23 = __half22float2(*((const __half2*)&vv.y));
         o0 = fmaf(o0, alpha, prob * v01.x);
         o1 = fmaf(o1, alpha, prob * v01.y);
         o2 = fmaf(o2, alpha, prob * v23.x);
@@ -532,10 +551,11 @@ extern "C" __global__ __launch_bounds__(32, 4) void df_top2_softmax_stage2(const
 // 10a. DFlash 2 Top-K (`K <= 16`) Stage 1 (`grid = [32, steps, 1], block = [256, 1, 1]`):
 //      b0=logits [steps, stride] F32, b1=part_vals [steps, 32, K] F32, b2=part_ids [steps, 32, K] i32.
 //      a0=vocab, a1=stride, a2=K.
-extern "C" __global__ __launch_bounds__(256, 4) void df_topk_stage1(const __grid_constant__ AsrOpArgs a) {
+extern "C" __global__ __launch_bounds__(256, 3) void df_topk_stage1(const __grid_constant__ AsrOpArgs a) {
     __shared__ float s_val[8];
     __shared__ int32_t s_idx[8];
-    __shared__ int32_t s_picked[16];
+    __shared__ float s_cut_score;
+    __shared__ int32_t s_cut_id;
     uint32_t chunk = blockIdx.x, step = blockIdx.y;
     uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     uint32_t n = a.a0, K = a.a2, n_chunks = gridDim.x;
@@ -545,18 +565,64 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_topk_stage1(const __grid
     const float* row = ((const float*)a.b0) + (int64_t)step * a.a1;
     int64_t out_base = ((int64_t)step * n_chunks + chunk) * K;
 
+#if LF_ARCH >= 800
+    // Up to 131072 rows over 32 chunks. Keep each lane's strided
+    // candidates in registers, invalidating just the previous winner.
+    if (per <= 16 * 256) {
+        float scores[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint32_t i = beg + tid + j * 256;
+            scores[j] = i < end && row[i] >= -FLT_MAX ? row[i] : -INFINITY;
+        }
+        for (uint32_t k = 0; k < K; ++k) {
+            int prev = k ? s_cut_id : -1;
+            float best = -INFINITY;
+            int idx = INT_MAX;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                int i = beg + tid + j * 256;
+                if (i == prev) scores[j] = -INFINITY;
+                if (scores[j] > best) idx = i;
+                best = fmaxf(best, scores[j]);
+            }
+            // Monotone integer representation, with -0 and +0 tied.
+            auto warp_best = [](float& v, int& i) {
+                uint32_t bits = __float_as_uint(v == 0.f ? 0.f : v);
+                uint32_t key = (bits >> 31) ? ~bits : bits ^ 0x80000000u;
+                uint32_t win = __reduce_max_sync(0xffffffffu, key);
+                i = __reduce_min_sync(0xffffffffu, key == win ? i : INT_MAX);
+                v = __uint_as_float((win >> 31) ? win ^ 0x80000000u : ~win);
+            };
+            warp_best(best, idx);
+            if (!lane) { s_val[wid] = best; s_idx[wid] = idx; }
+            __syncthreads();
+            if (!wid) {
+                best = s_val[lane & 7];
+                idx = s_idx[lane & 7];
+                warp_best(best, idx);
+                if (!lane) {
+                    s_cut_id = idx;
+                    ((float*)a.b1)[out_base + k] = idx == INT_MAX ? -FLT_MAX : best;
+                    ((int32_t*)a.b2)[out_base + k] = idx == INT_MAX ? -1 : idx;
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+#endif
     for (uint32_t k = 0u; k < K; ++k) {
         float bv = -FLT_MAX;
         int32_t bi = -1;
+        // Winners are ordered by decreasing score, then increasing column.
+        // One comparison with the previous winner excludes the whole prefix.
+        float cut = k ? s_cut_score : FLT_MAX;
+        int32_t prev = k ? s_cut_id : -1;
         for (uint32_t i = beg + tid; i < end; i += 256u) {
-            bool skip = false;
-            for (uint32_t p = 0u; p < k; ++p) {
-                if ((int32_t)i == s_picked[p]) { skip = true; break; }
-            }
-            if (!skip) {
-                float v = row[i];
-                if (v > bv || (v == bv && (bi < 0 || (int32_t)i < bi))) { bv = v; bi = (int32_t)i; }
-            }
+            float v = row[i];
+            if (k && (v > cut || (v == cut && (int32_t)i <= prev))) continue;
+            if (v > bv || (v == bv && bi < 0)) { bv = v; bi = (int32_t)i; }
         }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -574,7 +640,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_topk_stage1(const __grid
                     gv = s_val[w]; gi = s_idx[w];
                 }
             }
-            s_picked[k] = gi;
+            s_cut_score = gv;
+            s_cut_id = gi;
             ((float*)a.b1)[out_base + k] = gv;
             ((int32_t*)a.b2)[out_base + k] = gi;
         }
@@ -638,10 +705,17 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_topk_stage2(const __grid
 //     b3=pred_book [vocab, 256] BF16, b4=succ_book [vocab, 256] BF16, b5=out_toks [steps + 1] i32,
 //     b6=out_p1 [steps] F32 (or 0).
 //     a0=anchor_tok, a1=steps, a2=K, a3=rank (256).
-extern "C" __global__ __launch_bounds__(256, 1) void df_selector_walk(const __grid_constant__ AsrOpArgs a) {
+template<bool Tree>
+__device__ __forceinline__ void df_select(const AsrOpArgs& a) {
     __shared__ float s_pred_h[256];
     __shared__ float s_scores[16];
     __shared__ int32_t s_pred_tok;
+    __shared__ uint32_t depth[16];
+    __shared__ float path_score[16], cutoff[16];
+    __shared__ int best_col[16];
+    __shared__ float warp_val[8];
+    __shared__ int warp_idx[8];
+    float frontier = -INFINITY;
 
     uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     uint32_t steps = a.a1, K = a.a2, rank = a.a3;
@@ -656,10 +730,12 @@ extern "C" __global__ __launch_bounds__(256, 1) void df_selector_walk(const __gr
     if (tid == 0u) {
         s_pred_tok = (int32_t)a.a0;
         out_toks[0] = (int32_t)a.a0;
+        if (Tree) { depth[0] = 0; path_score[0] = 0.f; }
     }
     __syncthreads();
 
-    for (uint32_t s = 0u; s < steps; ++s) {
+    for (uint32_t node = 0u; node < steps; ++node) {
+        uint32_t s = Tree ? depth[node] : node;
         int32_t pred = s_pred_tok;
         if (tid < rank) {
             float pv = lf_bf(__ldg(pred_book + (int64_t)pred * rank + tid));
@@ -691,23 +767,113 @@ extern "C" __global__ __launch_bounds__(256, 1) void df_selector_walk(const __gr
             for (uint32_t k = 0u; k < K; ++k) {
                 if (s_scores[k] > bs) { bs = s_scores[k]; bk = k; }
             }
-            if (out_p1) {
+            if (Tree) {
+                best_col[node] = bk;
+                float mass = 0.f;
+                // Flatten the selector scores for ranking draft paths only.
+                // Target verification is still greedy over the full vocabulary.
+                for (uint32_t k = 0; k < K; ++k) mass += __expf((s_scores[k] - bs) * a.f0);
+                cutoff[node] = path_score[node] - __logf(mass);
+            } else if (out_p1) {
                 float mass = 0.f;
                 for (uint32_t k = 0u; k < K; ++k) mass += __expf(s_scores[k] - bs);
                 out_p1[s] = (mass > 0.f) ? (1.f / mass) : 0.f;
             }
-            int32_t chosen = top_i[(int64_t)s * K + bk];
-            s_pred_tok = chosen;
-            out_toks[1u + s] = chosen;
+            if (!Tree) {
+                int32_t chosen = top_i[(int64_t)s * K + bk];
+                s_pred_tok = chosen;
+                out_toks[1u + s] = chosen;
+            }
         }
         __syncthreads();
+        if (Tree) {
+            // One pending edge per thread (parent * 16 + candidate).
+            // Expand the highest scoring path, reusing the same Markov
+            // logits for every parent at a given depth, not physical row.
+            uint32_t k = tid & 15u;
+            if ((tid >> 4) == node && k < K) {
+                int bk = best_col[node];
+                frontier = cutoff[node] + (s_scores[k] - s_scores[bk]) * a.f0;
+                if (!isfinite(frontier)) frontier = -FLT_MAX;
+            }
+            float value = frontier;
+            int win = tid;
+#pragma unroll
+            for (int off = 16; off; off >>= 1) {
+                float v = __shfl_down_sync(0xffffffffu, value, off);
+                int i = __shfl_down_sync(0xffffffffu, win, off);
+                if (v > value || (v == value && i < win)) { value = v; win = i; }
+            }
+            if (!lane) { warp_val[wid] = value; warp_idx[wid] = win; }
+            __syncthreads();
+            int w = 0;
+#pragma unroll
+            for (int i = 1; i < 8; ++i) if (warp_val[i] > warp_val[w]) w = i;
+            int edge = warp_idx[w];
+            if (tid == edge) {
+                int parent = edge >> 4;
+                uint32_t d = depth[parent];
+                s_pred_tok = top_i[d * K + k];
+                out_toks[1 + node] = s_pred_tok;
+                ((uint32_t*)a.b6)[node] = parent;
+                depth[1 + node] = d + 1;
+                path_score[1 + node] = frontier;
+                frontier = -INFINITY;
+            }
+            __syncthreads();
+        }
     }
+}
+
+extern "C" __global__ __launch_bounds__(256, 1) void df_selector_walk(const __grid_constant__ AsrOpArgs a) {
+    df_select<false>(a);
+}
+
+// Glimmer: at most 15 edges. b6 returns parent rows instead of probabilities.
+extern "C" __global__ __launch_bounds__(256, 1) void df_selector_tree(const __grid_constant__ AsrOpArgs a) {
+    df_select<true>(a);
+}
+
+// One CTA per 512-byte stripe. Warp r copies selected row r. Read the
+// whole stripe before writing so overlapping moves are safe, even on wrap.
+// b0,b1 = SWA/global KV, b2 = taps, b3 = packed source rows (4 bits each).
+// b4 = stripes per KV row, b5 = tap row stride in uint4s.
+// a0..5 = pos, count, SWA layers, total layers, ring length, global length.
+extern "C" __global__ __launch_bounds__(512, 1) void gl_commit_path(const __grid_constant__ AsrOpArgs a) {
+    uint32_t r = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    uint32_t src = (a.b3 >> (4 * r)) & 15u;
+    uint32_t kv_stripes = a.b4;
+    uint32_t layer = blockIdx.x / kv_stripes;
+    uint4* base;
+    uint32_t in_row, out_row, stride;
+    if (layer < a.a3) {
+        bool swa = layer < a.a2;
+        uint32_t len = swa ? a.a4 : a.a5;
+        stride = kv_stripes * 32;
+        base = (uint4*)(swa ? a.b0 : a.b1) + (int64_t)(swa ? layer : layer - a.a2) * len * stride
+             + (blockIdx.x % kv_stripes) * 32 + lane;
+        in_row = (a.a0 + src) % len;
+        out_row = (a.a0 + r) % len;
+    } else {
+        stride = a.b5;
+        uint32_t col = (blockIdx.x - a.a3 * kv_stripes) * 32 + lane;
+        if (col >= stride) return;
+        base = (uint4*)a.b2 + col;
+        in_row = src;
+        out_row = r;
+    }
+    uint4 v;
+    if (r < a.a1) v = base[(int64_t)in_row * stride];
+    __syncthreads();
+    if (r < a.a1 && src != r) base[(int64_t)out_row * stride] = v;
 }
 
 // 12. Dynamic Shortlist Row Gather on GPU (`grid = [n_pairs, 1, 1], block = [256, 1, 1]`):
 //     Copies `codes` row (`codes_row_bytes`) + optional `params` row (`params_row_bytes`) from target LM head
 //     to dynamic shortlist slots (`pairs[2*i] = dst_slot, pairs[2*i+1] = src_tok`).
 //     b0=src_codes, b1=dst_codes, b2=src_params (or 0), b3=dst_params (or 0), b4=pairs [2*n] u32.
+//     b5/b6 = optional tiled Q4_K codes/params. Update both resident layouts
+//     before the next proposal, including the M=1 canonical fallback.
 //     a0=codes_row_bytes (multiple of 4), a1=params_row_bytes (multiple of 4).
 extern "C" __global__ __launch_bounds__(256, 4) void df_gather_shortlist_rows(const __grid_constant__ AsrOpArgs a) {
     uint32_t idx = blockIdx.x, tid = threadIdx.x;
@@ -718,12 +884,29 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_gather_shortlist_rows(co
     uint32_t cw = a.a0 >> 2;
     const uint32_t* sc = (const uint32_t*)(((const uint8_t*)a.b0) + (int64_t)src_tok * a.a0);
     uint32_t* dc = (uint32_t*)(((uint8_t*)a.b1) + (int64_t)dst_slot * a.a0);
-    for (uint32_t i = tid; i < cw; i += 256u) dc[i] = sc[i];
+    const int64_t tile = dst_slot >> 6;
+    const uint32_t row = dst_slot & 63u;
+    for (uint32_t i = tid; i < cw; i += 256u) {
+        uint32_t v = sc[i];
+        dc[i] = v;
+        if (a.b5) {
+            // Q4_K: 32 code words and four parameter words per block.
+            int64_t off = tile * 64 * cw + ((i >> 5) * 64 + row) * 32 + (i & 31);
+            ((uint32_t*)a.b5)[off] = v;
+        }
+    }
 
     if (a.a1 > 0u && a.b2 != 0ull && a.b3 != 0ull) {
         uint32_t pw = a.a1 >> 2;
         const uint32_t* sp = (const uint32_t*)(((const uint8_t*)a.b2) + (int64_t)src_tok * a.a1);
         uint32_t* dp = (uint32_t*)(((uint8_t*)a.b3) + (int64_t)dst_slot * a.a1);
-        for (uint32_t i = tid; i < pw; i += 256u) dp[i] = sp[i];
+        for (uint32_t i = tid; i < pw; i += 256u) {
+            uint32_t v = sp[i];
+            dp[i] = v;
+            if (a.b6) {
+                int64_t off = tile * 64 * pw + ((i >> 2) * 64 + row) * 4 + (i & 3);
+                ((uint32_t*)a.b6)[off] = v;
+            }
+        }
     }
 }

@@ -214,8 +214,8 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         os: "Linux x86_64",
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Discrete,
-        tp_modes: &[1, 2, 8],
-        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8",
+        tp_modes: &[1, 2, 4, 8],
+        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|4|8, native Muse Glimmer TP=1|2|4 + DFlash-2",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -603,8 +603,8 @@ pub const MODELS: &[ModelSpec] = &[
         fixed_gib: GLIMMER_SCRATCH_GIB,
         replicated_weight_frac: 0.0,
         supports_vision: false,
-        supports_tp: false,
-        features: "Native Metal & Vulkan RDNA 3.5/XMX, SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
+        supports_tp: true,
+        features: "Native Metal, Vulkan RDNA 3.5/XMX, and CUDA RTX 3090 (sm_86) TP=1/2/4; SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
@@ -632,8 +632,8 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 14.61,
             recommended: true,
             min_tp: 1,
-            hardware_ids: &["apple-silicon", "amd-rdna-apu", "intel-arc-igpu"],
-            notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s)",
+            hardware_ids: &["apple-silicon", "amd-rdna-apu", "intel-arc-igpu", "nvidia-ampere"],
+            notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 and RTX 3090 CUDA TP=1|2|4)",
         },
         glimmer_profile("Q4_K_M", 15.78),
         glimmer_profile("Q5_K_M", 18.46),
@@ -1061,7 +1061,8 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
         rep + sharded / tp
     };
     if model.arch == "muse-glimmer" {
-        return weights_per_gpu + glimmer_kv_gib(ctx, slots) + model.fixed_gib;
+        let kv_scale = if tp <= 1.0 { 1.0 } else { 0.5 }; // TP>=2 shards/replicates to 1 local KV head
+        return weights_per_gpu + glimmer_kv_gib(ctx, slots) * kv_scale + model.fixed_gib;
     }
     let kv_gib = (model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB) / tp.min(2.0);
     let state_gib = (model.state_bytes_per_slot * slots as f64 / GIB) / tp.min(2.0);

@@ -275,9 +275,13 @@ fn build_hint(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if model.arch == "muse-glimmer" {
-        parts.push("native Metal; single-slot text only; excludes optional DFlash-2 (~1.89 GiB)".into());
-        if !matches!(quant.name, "IQ2_XS" | "Q3_K_M") {
-            parts.push("estimated fit; full checkpoint unverified".into());
+        if quant.name == "Q4_K" {
+            parts.push("Q4_K verified on Metal, Vulkan and CUDA (RTX 3090 TP=1|2|4); single-slot text only; excludes optional DFlash-2 (~1.89 GiB)".into());
+        } else {
+            parts.push("native Metal/Vulkan; single-slot text only; excludes optional DFlash-2 (~1.89 GiB)".into());
+            if !matches!(quant.name, "IQ2_XS" | "Q3_K_M") {
+                parts.push("estimated fit; full checkpoint unverified".into());
+            }
         }
     }
     if tp > 1 {

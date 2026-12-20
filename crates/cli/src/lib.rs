@@ -6,6 +6,8 @@ pub mod asr;
 pub mod asr_http;
 pub mod budget;
 pub mod catalog;
+#[cfg(feature = "cuda")]
+pub mod glimmer_bench_cuda;
 pub mod probe;
 
 pub fn version_string() -> String {
@@ -100,8 +102,8 @@ KEY `serve` OPTIONS:
   --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
-  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash), or native Inkling Inco
-                                  DFlash2 directory (CUDA, TP=1, one slot)
+  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
+                                  or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable automatic speculative decoding / MTP
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
@@ -218,10 +220,10 @@ OPTIONS:
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
-  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash), or native Inkling Inco
-                                  DFlash2 directory (CUDA, TP=1, one slot)
+  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
+                                  or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
-  Muse Glimmer 1.5                Native Metal IQ2–4, K-quants, Q4/5/8, F16/BF16/F32; one text slot, FP16 KV
+  Muse Glimmer 1.5                Native Metal IQ2–4, K-quants, Q4/5/8, F16/BF16/F32; CUDA RTX 3090 (sm_86) Q4_K TP=1|2|4; one text slot, FP16 KV
                                   Opt-in --draft <DFlash-2 GGUF>, greedy only; adaptive by default
                                   --n-draft 1..15 fixes the proposal limit and disables suffix bursts
   --n-draft <N>                   Draft tokens proposed per verification step
@@ -229,9 +231,9 @@ OPTIONS:
   --chunk <TOKENS>                Prefill chunk size override
   --bf16                          Prefer BF16 execution path
   --kv-bf16 | --kv-fp8            KV cache precision override
-  --tp <1|2>                      CUDA tensor parallelism degree (1 or 2 GPUs) [default: 1]
+  --tp <1|2|4>                    CUDA tensor parallelism degree (1, 2 or 4 GPUs) [default: 1]
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
-  --devices <d0[,d1]>             Explicit CUDA GPU indices (e.g. `0` or `0,1`)
+  --devices <d0[,d1]>             Explicit CUDA GPU indices (e.g. `0`, `0,1` or `0,1,2,3`)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file (`*.gguf` or `*.gguf_file`)
   --ple-gpu | --ple-cpu           Qwen4 PLE table placement override
 

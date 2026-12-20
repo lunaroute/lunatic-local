@@ -3,6 +3,7 @@
 //! (`Inkling-2-Mini`, `Qwen4-35B-A3B`).
 
 use crate::flint::FlintCuda;
+use crate::glimmer_q4k::{GlimmerQ4kCuda, TpNGlimmer};
 use crate::qwen35::Qwen35Cuda;
 use crate::qwen4::{PleModePref, Qwen4Cuda, Qwen4PpBundle, TpDraftSync};
 use crate::qwen4_runner::Qwen4Cuda as Qwen4HfCuda;
@@ -1647,6 +1648,8 @@ pub enum CudaEngine {
     Qwen4Pp(Box<PpTpQwen4>),
     FlintTp1(Box<FlintCuda>),
     FlintTp2(Box<Tp2Flint>),
+    GlimmerTp1(Box<GlimmerQ4kCuda>),
+    GlimmerTpN(Box<TpNGlimmer>),
     Qwen35Tp1 { runner: Box<Qwen35Cuda>, n_draft: usize },
     Qwen35Tp2(Box<Tp2Qwen35>),
 }
@@ -1692,6 +1695,31 @@ impl CudaEngine {
         let g = gguf::Gguf::open(model_path)?;
         let arch = g.meta.get_str("general.architecture").unwrap_or("");
         let sc_path = model_path.with_extension("qsc");
+        if arch == "muse-glimmer" {
+            let sc = match sidecar::Sidecar::open(&sc_path) {
+                Ok(s) if !s.needs_rebuild(&g) && s.header().align >= 4096 => s,
+                _ => {
+                    sidecar::build(&g, &sc_path, 4096)?;
+                    sidecar::Sidecar::open(&sc_path)?
+                }
+            };
+            drop(sc);
+            let draft = if opts.load_mtp {
+                crate::glimmer_q4k::discover_glimmer_dflash(model_path, draft_path)
+            } else {
+                draft_path.map(|p| p.to_path_buf())
+            };
+            let eff_chunk = chunk.clamp(16, 1024);
+            if tp_size == 1 {
+                let g_arc = std::sync::Arc::new(g);
+                let sc2 = sidecar::Sidecar::open(&sc_path)?;
+                let eng = GlimmerQ4kCuda::open(devs[0], g_arc, &sc2, ctx_len, eff_chunk, draft.as_deref())?;
+                return Ok(Self::GlimmerTp1(Box::new(eng)));
+            }
+            let g_arc = std::sync::Arc::new(g);
+            let eng = TpNGlimmer::open(devs, g_arc, &sc_path, ctx_len, eff_chunk, draft.as_deref())?;
+            return Ok(Self::GlimmerTpN(Box::new(eng)));
+        }
         let sc = sidecar::Sidecar::open(&sc_path)
             .with_context(|| format!("open sidecar {}", sc_path.display()))?;
 
@@ -1780,6 +1808,36 @@ impl CudaEngine {
             n_slots,
         )?;
         Ok(Self::InklingTp2(Box::new(Tp2Inkling::spawn(r0, r1, comm))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_glimmer(
+        model_path: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let g = std::sync::Arc::new(gguf::Gguf::open(model_path)?);
+        let sc_path = model_path.with_extension("qsc");
+        let sc = match sidecar::Sidecar::open(&sc_path) {
+            Ok(s) if !s.needs_rebuild(&g) && s.header().align >= 4096 => s,
+            _ => {
+                sidecar::build(&g, &sc_path, 4096)?;
+                sidecar::Sidecar::open(&sc_path)?
+            }
+        };
+        let devs = resolve_tp_devices(tp_size, devices_spec)?;
+        let eff_chunk = chunk.clamp(16, 1024);
+        if tp_size == 1 {
+            let eng = GlimmerQ4kCuda::open(devs[0], g, &sc, ctx_len, eff_chunk, draft_path)?;
+            Ok(Self::GlimmerTp1(Box::new(eng)))
+        } else {
+            drop(sc);
+            let eng = TpNGlimmer::open(devs, g, &sc_path, ctx_len, eff_chunk, draft_path)?;
+            Ok(Self::GlimmerTpN(Box::new(eng)))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2058,10 +2116,16 @@ impl CudaEngine {
         matches!(self, Self::Qwen35Tp1 { .. } | Self::Qwen35Tp2(_))
     }
 
+    pub fn is_glimmer(&self) -> bool {
+        matches!(self, Self::GlimmerTp1(_) | Self::GlimmerTpN(_))
+    }
+
     pub fn tp_size(&self) -> usize {
         match self {
-            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. } => 1,
+            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. }
+            | Self::GlimmerTp1(_) => 1,
             Self::InklingTp2(_) | Self::Qwen4Tp2(_) | Self::FlintTp2(_) | Self::Qwen35Tp2(_) => 2,
+            Self::GlimmerTpN(g) => g.tp,
             Self::Qwen4Pp(pp) => pp.tp_size,
         }
     }
@@ -2075,7 +2139,9 @@ impl CudaEngine {
 
     pub fn transport_mode(&self) -> Option<TpTransportMode> {
         match self {
-            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. } => None,
+            Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. }
+            | Self::GlimmerTp1(_) => None,
+            Self::GlimmerTpN(_) => Some(TpTransportMode::HostMappedPush),
             Self::InklingTp2(tp) => Some(tp.comm.mode),
             Self::Qwen4Tp2(tp) => Some(tp.comm.mode),
             Self::Qwen4Pp(pp) => pp._tp_comms.first().map(|c| c.mode),
@@ -2099,6 +2165,8 @@ impl CudaEngine {
             Self::FlintTp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
             Self::Qwen35Tp1 { runner, .. } => format!("TP=1 ({})", runner.device_name()),
             Self::Qwen35Tp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
+            Self::GlimmerTp1(r) => format!("TP=1 ({})", r.rank.device_name()),
+            Self::GlimmerTpN(g) => g.device_summary(),
         }
     }
 
@@ -2171,6 +2239,16 @@ impl CudaEngine {
                 if tp.rank0.has_mtp && tp.n_draft > 0 { format!("mtp n_draft={}", tp.n_draft) } else { "plain m=1".into() },
                 if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
             ),
+            Self::GlimmerTp1(r) => format!(
+                "cuda {}, muse-glimmer q4_k {}",
+                self.device_summary(),
+                if r.has_dflash() { r.dflash_summary().unwrap_or_default() } else { "plain m=1".into() }
+            ),
+            Self::GlimmerTpN(g) => format!(
+                "cuda {}, muse-glimmer q4_k {}",
+                self.device_summary(),
+                if g.has_dflash() { g.dflash_summary().unwrap_or_default() } else { "plain m=1".into() }
+            ),
         }
     }
 
@@ -2194,6 +2272,8 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.sm,
             Self::Qwen35Tp1 { runner, .. } => runner.sm,
             Self::Qwen35Tp2(tp) => tp.rank0.sm,
+            Self::GlimmerTp1(r) => r.rank.sm,
+            Self::GlimmerTpN(g) => g.rank0.sm,
         }
     }
 
@@ -2207,6 +2287,8 @@ impl CudaEngine {
             Self::FlintTp1(_) | Self::FlintTp2(_) => CudaOpts::fast(false),
             Self::Qwen35Tp1 { runner, .. } => CudaOpts::fast(runner.has_mtp),
             Self::Qwen35Tp2(tp) => CudaOpts::fast(tp.rank0.has_mtp),
+            Self::GlimmerTp1(r) => CudaOpts::fast(r.has_dflash()),
+            Self::GlimmerTpN(g) => CudaOpts::fast(g.has_dflash()),
         }
     }
 
@@ -2221,6 +2303,8 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.chunk,
             Self::Qwen35Tp1 { runner, .. } => runner.chunk,
             Self::Qwen35Tp2(tp) => tp.rank0.chunk,
+            Self::GlimmerTp1(r) => r.rank.chunk,
+            Self::GlimmerTpN(g) => g.rank0.chunk,
         }
     }
 
@@ -2235,6 +2319,8 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.pos(),
             Self::Qwen35Tp1 { runner, .. } => runner.pos(),
             Self::Qwen35Tp2(tp) => tp.rank0.pos(),
+            Self::GlimmerTp1(r) => r.pos(),
+            Self::GlimmerTpN(g) => g.pos(),
         }
     }
 
@@ -2248,6 +2334,14 @@ impl CudaEngine {
                 runner.attach_dflash(draft_path, g, sc)?;
                 Ok(true)
             }
+            Self::GlimmerTp1(r) => {
+                r.attach_dflash(draft_path)?;
+                Ok(true)
+            }
+            Self::GlimmerTpN(g) => {
+                g.attach_dflash(draft_path)?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -2256,6 +2350,8 @@ impl CudaEngine {
         match self {
             Self::Qwen35Tp1 { runner, .. } => runner.has_dflash(),
             Self::Qwen4Tp1 { runner, .. } => runner.has_dflash(),
+            Self::GlimmerTp1(r) => r.has_dflash(),
+            Self::GlimmerTpN(g) => g.has_dflash(),
             _ => false,
         }
     }
@@ -2277,6 +2373,8 @@ impl CudaEngine {
             Self::FlintTp1(_) | Self::FlintTp2(_) => false,
             Self::Qwen35Tp1 { runner, n_draft } => runner.has_mtp && *n_draft > 0,
             Self::Qwen35Tp2(tp) => tp.rank0.has_mtp && tp.n_draft > 0,
+            Self::GlimmerTp1(r) => r.has_dflash(),
+            Self::GlimmerTpN(g) => g.has_dflash(),
         }
     }
 
@@ -2291,6 +2389,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.kv_q8,
             Self::Qwen35Tp1 { runner, .. } => runner.kv_q8,
             Self::Qwen35Tp2(tp) => tp.rank0.kv_q8,
+            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => false,
         }
     }
 
@@ -2313,6 +2412,8 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.ctx_cap,
             Self::Qwen35Tp1 { runner, .. } => runner.ctx_cap,
             Self::Qwen35Tp2(tp) => tp.rank0.ctx_cap,
+            Self::GlimmerTp1(r) => r.rank.ctx_cap,
+            Self::GlimmerTpN(g) => g.rank0.ctx_cap,
         }
     }
 
@@ -2375,6 +2476,8 @@ impl CudaEngine {
                 };
                 Ok(vec![v0, v1])
             }
+            Self::GlimmerTp1(r) => Ok(vec![r.rank.vram_used_bytes()]),
+            Self::GlimmerTpN(g) => g.vram_used_per_rank(),
         }
     }
 
@@ -2414,6 +2517,8 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r0.and(r1)
             }
+            Self::GlimmerTp1(r) => r.reset(),
+            Self::GlimmerTpN(g) => g.reset(),
         }
     }
 
@@ -2451,6 +2556,8 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::GlimmerTp1(r) => r.prime_prefix(prefix),
+            Self::GlimmerTpN(g) => g.prime_prefix(prefix),
         }
     }
 
@@ -2500,6 +2607,8 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::GlimmerTp1(r) => r.restore_prefix_or_reset(prompt),
+            Self::GlimmerTpN(g) => g.restore_prefix_or_reset(prompt),
         }
     }
 
@@ -2556,6 +2665,8 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::GlimmerTp1(r) => r.prefill(ids, capture_taps),
+            Self::GlimmerTpN(g) => g.prefill(ids, capture_taps),
         }
     }
 
@@ -2606,6 +2717,8 @@ impl CudaEngine {
                 l0.extend_from_slice(&l1);
                 Ok((arg, l0))
             }
+            Self::GlimmerTp1(r) => r.step_logits(tok, pos),
+            Self::GlimmerTpN(g) => g.step_logits(tok, pos),
         }
     }
 
@@ -2658,6 +2771,8 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::GlimmerTp1(r) => r.step_m1(tok, pos),
+            Self::GlimmerTpN(g) => g.step_m1(tok, pos),
         }
     }
 
@@ -2708,6 +2823,8 @@ impl CudaEngine {
                 l0.extend_from_slice(&l1);
                 Ok((l0, hit))
             }
+            Self::GlimmerTp1(r) => r.eval_logits(ids),
+            Self::GlimmerTpN(g) => g.eval_logits(ids),
         }
     }
 
@@ -2754,6 +2871,9 @@ impl CudaEngine {
             }
             Self::FlintTp1(_) | Self::FlintTp2(_) => {
                 bail!("multimodal vision input is not supported by Flint")
+            }
+            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {
+                bail!("multimodal vision input is not supported by Glimmer")
             }
         }
     }
@@ -2961,6 +3081,9 @@ impl CudaEngine {
             Self::FlintTp1(_) | Self::FlintTp2(_) => {
                 bail!("multimodal vision input is not supported by Flint")
             }
+            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {
+                bail!("multimodal vision input is not supported by Glimmer")
+            }
         }
     }
 
@@ -2976,6 +3099,8 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.last_prefix_hit,
             Self::Qwen35Tp1 { runner, .. } => runner.last_prefix_hit,
             Self::Qwen35Tp2(tp) => tp.rank0.last_prefix_hit,
+            Self::GlimmerTp1(r) => r.last_prefix_hit,
+            Self::GlimmerTpN(g) => g.last_prefix_hit,
         }
     }
 
@@ -2990,6 +3115,8 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.full_cfg.n_embd as usize,
             Self::Qwen35Tp1 { runner, .. } => runner.full_cfg.n_embd as usize,
             Self::Qwen35Tp2(tp) => tp.rank0.full_cfg.n_embd as usize,
+            Self::GlimmerTp1(r) => r.cfg.n_embd as usize,
+            Self::GlimmerTpN(g) => g.cfg.n_embd as usize,
         }
     }
 
@@ -3311,6 +3438,22 @@ impl CudaEngine {
                     r1?;
                     Ok((out, r0?))
                 }
+            }
+            Self::GlimmerTp1(r) => {
+                let mut out = Vec::with_capacity(max_new.min(256));
+                let stats = r.generate_stream(ids, max_new, sample, &mut |t| {
+                    out.push(t);
+                    sink(t)
+                })?;
+                Ok((out, stats))
+            }
+            Self::GlimmerTpN(g) => {
+                let mut out = Vec::with_capacity(max_new.min(256));
+                let stats = g.generate_stream(ids, max_new, sample, &mut |t| {
+                    out.push(t);
+                    sink(t)
+                })?;
+                Ok((out, stats))
             }
         }
     }

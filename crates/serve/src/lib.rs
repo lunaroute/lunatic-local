@@ -131,6 +131,12 @@ impl CudaGraph {
             Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
     }
+    pub fn is_glimmer(&self) -> bool {
+        match self {
+            Self::Engine(r) => r.is_glimmer(),
+            _ => false,
+        }
+    }
     pub fn is_flint(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_flint(),
@@ -1011,12 +1017,13 @@ impl Engine {
                         extra_stops,
                     });
                 }
-                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35" | "qwen35moe") || !cfg!(feature = "vulkan") || tp_size > 1 {
+                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35" | "qwen35moe" | "muse-glimmer") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                     let is_qwen4 = arch == "qwen4exp";
                     let is_flint = arch == "flint";
                     let is_qwen35 = matches!(arch, "qwen35" | "qwen35moe");
+                    let is_glimmer = arch == "muse-glimmer";
                     drop(g);
                     let ctx_usize = ctx as usize;
                     let pp_size = std::env::var("LUNATIC_PP")
@@ -1085,6 +1092,26 @@ impl Engine {
                             }
                         }
                         eng
+                    } else if is_glimmer {
+                        let eff_chunk = chunk
+                            .or_else(|| std::env::var("LUNATIC_GLIMMER_CHUNK").ok().and_then(|s| s.parse().ok()))
+                            .unwrap_or(512)
+                            .clamp(16, 1024);
+                        let draft = if n_draft > 0 {
+                            draft_path
+                                .map(Path::to_path_buf)
+                                .or_else(|| cuda::glimmer::discover_glimmer_dflash(model, None))
+                        } else {
+                            None
+                        };
+                        cuda::CudaEngine::open_glimmer(
+                            model,
+                            draft.as_deref(),
+                            ctx_usize,
+                            eff_chunk,
+                            tp_size,
+                            devices_spec,
+                        )?
                     } else {
                         let auto_fp8_kv = cuda::runner::should_auto_fp8_kv(vram0, tp_size, ctx_usize);
                         let def_ink_chunk = if auto_fp8_kv {
@@ -1126,6 +1153,8 @@ impl Engine {
                         &["<|im_end|>"]
                     } else if is_flint {
                         &["<|end_of_text|>", "<|user|>", "<|observation|>"]
+                    } else if is_glimmer {
+                        &["<|eot|>", "<|eom|>"]
                     } else {
                         &["<|end_message|>"]
                     };
@@ -1136,7 +1165,7 @@ impl Engine {
                             }
                         }
                     }
-                    let expected_proj = if is_flint { 0 } else { runner.n_embd() };
+                    let expected_proj = if is_flint || is_glimmer { 0 } else { runner.n_embd() };
                     let vision = resolve_cuda_vision_slot(model, mmproj_path, no_mmproj, expected_proj, devices_spec)?;
                     let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {
@@ -1651,7 +1680,7 @@ impl Engine {
             #[cfg(all(feature = "vulkan", target_os = "macos"))]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Glimmer(_)),
             #[cfg(feature = "cuda")]
-            Backend::Cuda { .. } => false,
+            Backend::Cuda { graph, .. } => graph.is_glimmer(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
