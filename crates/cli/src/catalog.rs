@@ -283,8 +283,8 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Cpu,
         memory_model: MemoryModel::SystemRam,
         tp_modes: &[1],
-        summary: "Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano: AVX2/FMA (Zen/Haswell+) with AVX-512 dispatch and scalar fallback",
-        all_formats_note: "Cohere Nano CPU presets: q4_0, q4_1, q5_0, q8_0, f16, bf16, hybrid (.asrc cache)",
+        summary: "Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano and Full: AVX2/FMA (Zen/Haswell+), AVX-512 dispatch, int8-activation decoder GEMV, scalar fallback",
+        all_formats_note: "Cohere Nano and Full CPU presets: q4_0, q4_1, q5_0, q8_0, f16, bf16, hybrid (.asrc cache)",
     },
 ];
 
@@ -294,8 +294,8 @@ impl ModelSpec {
     }
 }
 
-// Cohere Nano adds x86-cpu to the shared ASR presets plus runtime-only formats.
-const fn cohere_nano_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 7] {
+// Cohere Nano/Full add x86-cpu to the shared ASR presets plus runtime-only formats.
+const fn cohere_cpu_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 7] {
     let base = QuantEntry {
         name: "q4_1", weights_gib: q4, recommended: true, min_tp: 1,
         hardware_ids: ALL_HW_PLUS_CPU, notes: "CLI and HTTP default",
@@ -988,7 +988,7 @@ pub const MODELS: &[ModelSpec] = &[
         supports_vision: false,
         supports_tp: false,
         features: "multilingual transcription, verbatim/clean modes; x86_64 CPU",
-        quants: &cohere_nano_presets([0.25, 0.45, 0.85, 0.82]),
+        quants: &cohere_cpu_presets([0.25, 0.45, 0.85, 0.82]),
     },
     ModelSpec {
         id: "cohere-transcribe-2.0",
@@ -1002,8 +1002,8 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "multilingual transcription, verbatim/clean modes",
-        quants: &speech_presets([1.2, 2.2, 4.0, 3.9]),
+        features: "multilingual transcription, verbatim/clean modes; x86_64 CPU",
+        quants: &cohere_cpu_presets([1.2, 2.2, 4.0, 3.9]),
     },
     ModelSpec {
         id: "nemotron-3.5-asr",
@@ -1334,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn x86_cpu_catalog_lists_only_cohere_nano_formats() {
+    fn x86_cpu_catalog_lists_cohere_nano_and_full_formats() {
         assert_eq!(MemoryModel::SystemRam.as_str(), "system_ram");
         let filter = CatalogFilter {
             hardware: Some("x86-cpu".into()),
@@ -1348,13 +1348,16 @@ mod tests {
         assert_eq!(hw["id"], "x86-cpu");
         assert_eq!(hw["memory_model"], "system_ram");
         let rows = hw["models"]["asr"].as_array().unwrap();
-        assert_eq!(rows.len(), 1, "only Cohere Nano should be advertised on x86-cpu");
+        assert_eq!(rows.len(), 2, "Cohere Nano and Full should be advertised on x86-cpu");
         assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
-        let qs = rows[0]["quantizations"].as_array().unwrap();
-        assert_eq!(qs.len(), 7);
-        let names: Vec<&str> = qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
-        for want in ["q4_0", "q4_1", "q5_0", "q8_0", "f16", "bf16", "hybrid"] {
-            assert!(names.contains(&want), "missing {want}: {names:?}");
+        assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
+        for row in rows {
+            let qs = row["quantizations"].as_array().unwrap();
+            assert_eq!(qs.len(), 7);
+            let names: Vec<&str> = qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
+            for want in ["q4_0", "q4_1", "q5_0", "q8_0", "f16", "bf16", "hybrid"] {
+                assert!(names.contains(&want), "missing {want}: {names:?}");
+            }
         }
         let text = render_catalog(&CatalogFilter {
             hardware: Some("x86-cpu".into()),
@@ -1364,6 +1367,7 @@ mod tests {
         .unwrap();
         assert!(text.contains("x86_64 CPU"));
         assert!(text.contains("Cohere Transcribe 2.0 Nano"));
+        assert!(text.contains("Cohere Transcribe 2.0 Full"));
         assert!(!text.contains("Whisper Large v3"));
         assert!(!text.contains("Nemotron"));
     }
@@ -1394,10 +1398,13 @@ mod tests {
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
             if hw.id == "x86-cpu" {
-                assert_eq!(rows.len(), 1, "x86-cpu");
+                assert_eq!(rows.len(), 2, "x86-cpu");
                 assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
-                assert_eq!(rows[0]["quantizations"].as_array().unwrap().len(), 7);
-                assert_eq!(rows[0]["supports_translate"], false);
+                assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
+                for row in rows {
+                    assert_eq!(row["quantizations"].as_array().unwrap().len(), 7);
+                    assert_eq!(row["supports_translate"], false);
+                }
                 continue;
             }
             let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 };

@@ -568,7 +568,7 @@ impl AsrEngine {
             AutoChoice::Unsupported => {
                 if info.family == ModelFamily::CohereTranscribe {
                     bail!(
-                        "no ASR-capable GPU available for Cohere Transcribe 2.0; CPU auto-fallback is validated only for Cohere Transcribe 2.0 Nano — pass --device cpu (or call AsrEngine::load_cpu) to force the CPU engine"
+                        "no ASR-capable GPU available for Cohere Transcribe 2.0; CPU auto-fallback is validated only for Cohere Transcribe 2.0 Nano and Full — pass --device cpu (or call AsrEngine::load_cpu) to force the CPU engine"
                     );
                 }
                 bail!(

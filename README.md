@@ -156,7 +156,7 @@ Have your agent read **[AGENTS.md](AGENTS.md)** (also bundled inside every relea
 | **LLMs & Vision (VLMs)** | Mistral 5 Nano (`nemochonk`, NemoChonk-Nano-95B-A7B on RTX PRO 6000 and Apple Silicon Metal), Qwen 4 (`qwen4exp`), Qwen 3.5 / 3.6 / 3.8 Dense & MoE, NVIDIA Nemotron 3 / 3.5 Hybrid (Nano-4B, Lightning-30B-A3B, Super-120B-A12B), RecursiveSI Flint v1.1, Inkling-2-Mini, Muse Glimmer 1.5 30B *(CUDA `sm_120a`/`sm_86`, Metal & Vulkan RDNA 3.5 / Intel Xe + DFlash-2)* — with native `mmproj` Vision across Metal, CUDA &amp; Vulkan |
 | **Text Translation** | Tencent **Hy-MT3-1.8B** (`hunyuan-dense`, native Apple Silicon Metal + opt-in `LUNATIC_HY_BATCH=16` concurrent batching) |
 | **Calibrated Decisions** | Dedicated NVIDIA Nemotron-3.5-Decision-8B (`mistral3` bidirectional encoder) **or** reuse any loaded LLM above via `/v1/systemone` &amp; `/v1/decisions` with shared prefix caching (no second model needed) |
-| **Speech-to-Text (ASR)** | Cohere Transcribe 2.0 (w/ cross-attention DTW word timestamps + CJK; **Nano also on x86_64 CPU** with AVX2/FMA/AVX-512 dispatch), NVIDIA Nemotron 3.5 ASR Streaming 0.6B, **NVIDIA Nemotron-3.5-Transcribe-30B-A4B** *(CUDA SpeechLM, transcribe &amp; translate)*, OpenAI Whisper Large v3 / v3-Turbo (transcribe &amp; translate) |
+| **Speech-to-Text (ASR)** | Cohere Transcribe 2.0 (w/ cross-attention DTW word timestamps + CJK; **Nano and Full also on x86_64 CPU** with AVX2/FMA/AVX-512 dispatch), NVIDIA Nemotron 3.5 ASR Streaming 0.6B, **NVIDIA Nemotron-3.5-Transcribe-30B-A4B** *(CUDA SpeechLM, transcribe &amp; translate)*, OpenAI Whisper Large v3 / v3-Turbo (transcribe &amp; translate) |
 
 | Platform | Backend |
 |---|---|
@@ -164,7 +164,17 @@ Have your agent read **[AGENTS.md](AGENTS.md)** (also bundled inside every relea
 | **NVIDIA Blackwell & Ampere** | Native **CUDA** `sm_120a` (RTX PRO 6000 / 5090 / 5060 Ti), `sm_121a` (DGX Spark GB10 UMA), `sm_86` (RTX 3090 / A6000), `TP=1\|2\|4\|8` |
 | **AMD RDNA 3 / 3.5 / 4** | **Vulkan 1.3** `RADV` Wave32 WMMA + ACE (Radeon 890M, Strix Halo, discrete GPUs) |
 | **Intel Arc Xe2 / Xe3** | **Vulkan 1.3** `ANV` XMX CoopMat + `Q6KP` (Arc B390 / Panther Lake) |
-| **x86_64 CPU (Zen/Haswell+)** | Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano: AVX2/FMA + AVX-512 dispatch, scalar fallback (`--no-default-features --features cpu` or `--device cpu`) |
+| **x86_64 CPU (Zen/Haswell+)** | Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano and Full: AVX2/FMA + AVX-512 dispatch, int8-activation decoder GEMV, scalar fallback (`--no-default-features --features cpu` or `--device cpu`) |
+
+### CPU-only x86_64 ASR (no GPU)
+
+Cohere Transcribe 2.0 **Nano** and **Full** also run pure-Rust on x86_64 CPUs with no GPU (`--no-default-features --features cpu`): runtime-dispatched **AVX2/FMA/F16C** kernels (AVX-512 when detected), a scalar fallback, and an AVX2 integer-dot decoder GEMV that is on by default (`LUNATIC_ASR_ACT_Q8=0` disables it). All seven presets work (`q4_1` default, `hybrid`, `q8_0`, `f16`, `q4_0`, `q5_0`, `bf16`). Use `--device cpu`, or let auto-selection fall back to CPU when no ASR-capable GPU is present. `lunatic-local catalog --hardware x86-cpu --type asr` lists the CPU options, `lunatic-local probe --type asr` reports RAM-budgeted `x86-cpu` rows, and the [Cohere CPU recipe](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) has build/benchmark details.
+
+```bash
+cargo build --release --no-default-features --features cpu --bin lunatic-local --bin perf_cohere_asr
+./target/release/lunatic-local probe --type asr
+./target/release/lunatic-local transcribe /path/to/cohere-transcribe-2.0-nano audio.wav --lang en --device cpu --quant q4_1
+```
 
 ---
 
@@ -176,7 +186,7 @@ Embedding GPU Speech-to-Text directly inside a Rust desktop or server app (witho
 # macOS Apple Silicon (Metal; no Vulkan linked, MSL compiled at runtime)
 lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.5.9", default-features = false, features = ["metal"] }
 
-# Linux x86_64 CPU only (Cohere Transcribe 2.0 Nano, no GPU features):
+# Linux x86_64 CPU only (Cohere Transcribe 2.0 Nano/Full, no GPU features):
 # lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", default-features = false }
 ```
 

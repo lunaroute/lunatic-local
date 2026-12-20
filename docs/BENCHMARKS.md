@@ -636,6 +636,26 @@ Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wa
 | Whisper Large v3 Turbo (full 30 s window) | 442.65 ms | 58.0× |
 | Whisper Large v3 (full 30 s window) | 1,004.90 ms | 25.6× |
 
+### Speech to text on x86_64 CPU (CPU-only build, AVX2/AVX-512)
+
+Cohere Transcribe 2.0 **Nano** (`CohereLabs/cohere-transcribe-2.0-nano`) and **Full** (`CohereLabs/cohere-transcribe-2.0`) run pure-Rust on x86_64 CPUs with no GPU (`cargo build --release --no-default-features --features cpu`). Runtime dispatch selects AVX-512 (`avx512f/bw/dq/vl` + F16C), AVX2/FMA/F16C, or a scalar fallback; threads default to physical cores. The AVX2 integer-dot decoder GEMV (`vpmaddubsw`/`vpmaddwd` on int8-quantized activations) is enabled automatically on AVX2/AVX-512 (`LUNATIC_ASR_ACT_Q8=0` disables it, `auto` follows the SIMD path). `--device cpu` selects the CPU engine explicitly, and auto-selection falls back to CPU for validated Nano/Full checkpoints when no ASR-capable GPU exists. Use `lunatic-local catalog --hardware x86-cpu --type asr` and `lunatic-local probe --type asr` for the static presets and RAM-budgeted rows; probe shows `CPU ASR: avx2 (x86_64, 8 threads, int8-act GEMV)` and JSON `host.cpu_asr.act_q8`. See the [CPU recipe](../recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) for run commands and transcripts.
+
+**AMD Ryzen 7 5800X** (Zen 3, 8C/16T, AVX2/FMA/F16C, no AVX-512), release build, default 8 threads, warm cache, shared host (load average ~20, so single-session medians vary ±15%). JFK is 11.00 s (176,000 samples, 138 encoder frames); the long clip is `tests/audio/en_us-1852__row_000300.wav` (25.68 s, 321 encoder frames). Peak RSS measured with `getrusage(RUSAGE_CHILDREN)` on one warm JFK run including load.
+
+| Model / Quant | JFK total (enc / dec) | JFK RTFx | 25.68 s total (enc / dec) | 25.68 s RTFx | Warm load | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Nano `q4_1` | 512.0 ms (354.1 / 151.0) | 21.5× | 1170.8 ms (753.2 / 411.5) | 21.9× | ~300 ms | 675 MiB |
+| Nano `hybrid` (F16 enc, Q8_0 dec) | 580.0 ms (327.1 / 248.6) | 19.0× | 1255.0 ms (737.1 / 510.5) | 20.5× | ~720 ms | 1.63 GiB |
+| Nano `q8_0` | 555.7 ms (346.2 / 204.4) | 19.8× | 1289.8 ms (715.3 / 566.4) | 19.9× | ~450 ms | 1.01 GiB |
+| Full `q4_1` | 1911.6 ms (1632.4 / 275.7) | 5.8× | 4323.5 ms (3606.4 / 708.4) | 5.9× | ~1.0 s | 2.67 GiB |
+| Full `f16` | 2181.3 ms (1591.5 / 586.9) | 5.0× | — | — | — | — |
+
+Before the AVX2 optimization pass, Nano `q4_1` measured 1128 ms (929 / 195; 9.8×) on JFK and 2889 ms (2283 / 600; 8.9×) on the 25.68 s clip — the current path is ~2.2–2.5× faster overall. Main changes: direct F16C conversion and unchecked u16 reads in SIMD kernels, per-tile weight dequantization (no full-matrix f32 scratch), hoisted RoPE table + AVX2 encoder/decoder attention kernels, vectorized exp-based softmax/SiLU/GLU/RMSNorm/residual, channel-last vectorized subsampler, reused encoder scratch buffers, spin-then-park worker pool, 4-row blocked GEMV for all formats, and default int8-activation decoder GEMV (decoder ~10–20% faster: interleaved A/B JFK 26 tokens ~139 → ~118 ms, 25.68 s ~415 → ~350 ms; microbench `16384x1024` q4_1 29.6 → 52.9 GB/s at 8 threads).
+
+Validation: on Nano's 28-clip `tests/samples.json`, `f16` verbatim **28/28 exact**, `q4_1` **21/28 exact** with the float GEMV and **20/28 exact** with the default int8-activation GEMV (extra difference: `vi_vn-1675` `"she"` → `"si"`; set `LUNATIC_ASR_ACT_Q8=0` for the float path). Full's 28-clip set: `f16` **27/28 exact**, `q4_1` **21/28 exact**; JFK and 25.68 s transcripts are unchanged across both paths. `cpu_live` (CLI + streaming) passes; `model` 104, `lunatic-asr` 16, and `lunatic-local` 33 tests pass; scalar/SIMD parity tests still pass. All seven formats (`q4_0`, `q4_1`, `q5_0`, `q8_0`, `f16`, `bf16`, `hybrid`) transcribe JFK exactly.
+
+Skipped/unchecked: AVX-512 helper kernels (attention, activations, subsampler, int8 GEMV) dispatch to AVX2 on AVX-512 CPUs — only the GEMM/GEMV AVX-512 paths are 512-bit; SMT (`LUNATIC_ASR_THREADS=16`) was tested and is much slower with the spin-wait pool; Full with HTTP `serve`/streaming/chunking was not exercised.
+
 ### Qwen3.5 / 3.6 / 3.8 on AMD RDNA 3.5 (Vulkan)
 
 Wave32 devices with 16×16×16 FP16 cooperative matrices and FP32 accumulation use batched dense projections, chunked Gated DeltaNet, causal attention and grouped MoE. Large graphs are submitted in smaller batches to stay below the AMD compute-ring watchdog. Image prompts use the same prefill engine with 3D M-RoPE.
