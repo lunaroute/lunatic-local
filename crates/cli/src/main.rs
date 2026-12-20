@@ -35,7 +35,7 @@ fn usage() -> ! {
   lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
-  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2]
+  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
 
@@ -77,6 +77,10 @@ fn main() -> Result<()> {
     let bf16 = args.iter().any(|a| a == "--bf16");
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    if args.iter().any(|a| a == "--nvfp4-moe") {
+        // Set before creating any worker threads, like the other CUDA overrides.
+        unsafe { std::env::set_var("LUNATIC_QWEN4_NVFP4_MOE", "1") };
+    }
     let kv_q8 = args.iter().any(|a| a == "--kv-q8");
     if kv_q8 {
         // FIXME: Audit that the environment access only happens in single-threaded code.
@@ -215,7 +219,8 @@ fn main() -> Result<()> {
             if glimmer::matches(&g) {
                 let draft = flag_str("--draft");
                 let path = draft.as_deref().map(Path::new).filter(|_| !no_draft && flag_opt("--n-draft") != Some(0));
-                return glimmer::info(&g, flag("--ctx", 8192), flag("--slots", 1), path);
+                let tp = flag("--tp", 1).max(1) as u32;
+                return glimmer::info(&g, flag("--ctx", 8192), flag("--slots", 1), path, tp);
             }
             let hp = lunatic_local::budget::Hparams::from_model(&g)?;
             let ctx = flag("--ctx", 8192) as u32;
@@ -421,7 +426,7 @@ fn main() -> Result<()> {
                     if glimmer::matches(&g) {
                         anyhow::ensure!(!kv_fp8 && !kv_bf16 && !bf16, "Glimmer supports GGUF quants (IQ2..Q8_0) with FP16 or --kv-q8 KV");
                         let path = draft.as_deref().map(Path::new).filter(|_| n_draft != 0);
-                        glimmer::info(&g, ctx, flag("--slots", 1), path)?;
+                        glimmer::info(&g, ctx, flag("--slots", 1), path, tp as u32)?;
                     } else {
                         open_or_build(&g, DEFAULT_SIDECAR_ALIGN)?;
                     }

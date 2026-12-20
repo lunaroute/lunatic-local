@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   ./target/release/perf_qwen4_cuda --model /path/to/Qwen4-35B-A3B-NVFP4 [--draft /path/to/Qwen4-35B-A3B-Dflash2]
-//!       [--iters 128] [--ctx 32768] [--chunk 1024] [--no-draft] [--bf16] [--kv-bf16]
+//!       [--iters 128] [--ctx 32768] [--chunk 1024] [--no-draft] [--bf16] [--kv-bf16] [--nvfp4-moe]
 //!       [--sampled] [--print-ids] [--pp 4096] [--verify-parity | --verify-sampled] [--niah 65536]
 
 use anyhow::Result;
@@ -50,6 +50,7 @@ fn main() -> Result<()> {
         let tok = tokenizer::Tokenizer::from_hf_dir(model_dir)?;
 
         let mut opts = cuda::CudaOpts::fast(!no_draft);
+        opts.qwen4_nvfp4_moe |= has("--nvfp4-moe");
         if bf16 {
             opts.disable_fp8_weights();
         }
@@ -72,12 +73,12 @@ fn main() -> Result<()> {
             }
             fn summary(&self) -> String {
                 match self {
-                    Self::Tp1(r) => format!("TP=1 ({}, {:?}) | chunk={} dflash2={} dev_ple={} kv_fp8={} | VRAM={:.2} GiB",
-                        r.device_name(), r.sm(), r.chunk, r.has_draft(), r.has_device_ple(), r.kv_fp8(), r.vram_used_bytes() as f64 / (1u64 << 30) as f64),
+                    Self::Tp1(r) => format!("TP=1 ({}, {:?}) | chunk={} dflash2={} dev_ple={} kv_fp8={} experts={} | VRAM={:.2} GiB",
+                        r.device_name(), r.sm(), r.chunk, r.has_draft(), r.has_device_ple(), r.kv_fp8(), r.experts_precision().label(), r.vram_used_bytes() as f64 / (1u64 << 30) as f64),
                     Self::Tp2(r) => {
                         let [v0, v1] = r.vram_used_bytes_per_rank().unwrap_or([0, 0]);
-                        format!("TP=2 ({} + {}, {:?}) | dflash2={} kv_fp8={} | max_rank_VRAM={:.2} GiB",
-                            r.device_names()[0], r.device_names()[1], r.transport_mode(), r.has_draft(), r.kv_fp8(), v0.max(v1) as f64 / (1u64 << 30) as f64)
+                        format!("TP=2 ({} + {}, {:?}) | dflash2={} kv_fp8={} experts={} | max_rank_VRAM={:.2} GiB",
+                            r.device_names()[0], r.device_names()[1], r.transport_mode(), r.has_draft(), r.kv_fp8(), r.experts_precision().label(), v0.max(v1) as f64 / (1u64 << 30) as f64)
                     }
                 }
             }

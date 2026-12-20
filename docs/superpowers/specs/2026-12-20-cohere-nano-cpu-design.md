@@ -307,18 +307,24 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
 
 ## Implementation stages and gates
 
-1. **Scalar engine + model loading/cache.** `model::cohere_asr_cpu` scalar kernels, matrix
-   loader/cache, subsampler/encoder/decoder/DTW, tiny synthetic end-to-end tests and a real
-   Nano smoke transcription. Gate: CPU-only `model`/`lunatic-asr` tests pass; transcript
-   works on real Nano with q4_1 and hybrid.
-2. **SIMD and threading.** AVX2+F16C and AVX-512 kernels with scalar-parity tests, scoped
+1. **Loader, cache and scalar format kernels.** Matrix loader and CPU-specific `.asrc` cache,
+   scalar dequant/GEMM/GEMV primitives with per-format parity tests, config validation.
+   Gate: unit tests pass and cache rebuild/hit works.
+2. **Subsampler and Conformer encoder.** Subsampler, encoder blocks, final norm,
+   encoder bridge and cross-KV preparation with scalar reference checks.
+   Gate: encoder/subsampler numerical tests pass on a synthetic checkpoint.
+3. **Decoder, timestamps and end-to-end synthetic model.** Prompt/greedy decoder with KV
+   caches, cross-attention DTW weights, chunking/timing/streaming; tiny synthetic checkpoint
+   end-to-end (including configured `enc_ff_scale != 0.5`), then a real Nano smoke
+   transcription. Gate: end-to-end tests pass; real Nano q4_1 and hybrid transcribe.
+4. **SIMD and threading.** AVX2+FMA+F16C and AVX-512 kernels with scalar-parity tests, scoped
    thread pool, `LUNATIC_ASR_SIMD`/`LUNATIC_ASR_THREADS`, benchmark/tune to meet the RTFx
    target. Gate: kernel parity tests pass; Zen 2 benchmark meets acceptance.
-3. **Backend selection, CLI and probe/catalog.** `AsrEngine::load_cpu`/auto fallback,
+5. **Backend selection, CLI and probe/catalog.** `AsrEngine::load_cpu`/auto fallback,
    `--device cpu`, `cpu` CLI feature/build, probe CPU target/RAM budget and catalog entries,
    docs. Gate: CPU-only build + CLI/HTTP/JSONL smoke tests, probe/catalog tests, existing
    GPU-feature build checks pass.
-4. **Real-model validation and recipe.** Full official sample set (languages/modes/quant
+6. **Real-model validation and recipe.** Full official sample set (languages/modes/quant
    formats/timestamps), JFK streaming, benchmarks recorded, validation instructions for
    AVX-512 machines. Gate: parity/acceptance checks above and docs updated.
 

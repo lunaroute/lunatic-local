@@ -207,21 +207,26 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 continue;
             }
         }
-        if model.arch == "muse-glimmer" && opts.slots != 1 { continue; }
-        let candidate_tps: Vec<u32> = if model.supports_tp {
-            tp_degrees.clone()
-        } else {
-            vec![1]
-        };
-
+        if model.arch == "muse-glimmer" && (opts.slots != 1 || !(1..=1_048_576).contains(&opts.ctx)) {
+            continue;
+        }
         for quant in model.quants {
             if !quant.hardware_ids.contains(&target_id) {
                 continue;
             }
 
             let mut best: Option<FitEntry> = None;
-            for &tp in &candidate_tps {
-                if tp < quant.min_tp {
+            for &tp in &tp_degrees {
+                // Add TP=4 only for Glimmer Q4_K; preserve the existing
+                // TP choices (including eight-card runs) for other models.
+                let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
+                    matches!(tp, 1 | 2)
+                } else if model.arch == "muse-glimmer" {
+                    tp == 1 || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                } else {
+                    tp == 1 || (model.supports_tp && tp != 4)
+                };
+                if tp < quant.min_tp || !supported {
                     continue;
                 }
                 let budget = host.budget_per_gpu_gib(tp);
@@ -236,7 +241,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 } else {
                     FitStatus::TooLarge
                 };
-                let hint = build_hint(model, quant, tp, est, budget, status);
+                let hint = build_hint(model, quant, target_id, tp, est, budget, status);
                 let entry = FitEntry {
                     model,
                     quant,
@@ -268,14 +273,21 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
 fn build_hint(
     model: &ModelSpec,
     quant: &QuantEntry,
+    target_id: &str,
     tp: u32,
     est: f64,
     budget: f64,
     status: FitStatus,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if model.arch == "qwen4exp" && quant.name == "MXFP8" {
+        parts.push("HF FP8; host PLE, excludes draft; --nvfp4-moe trades precision for memory".into());
+    }
     if model.arch == "muse-glimmer" {
         parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
+        if (target_id == "nvidia-ampere" && quant.name == "Q4_K") || tp > 1 {
+            parts.push("FP16 KV; greedy-only DFlash-2".into());
+        }
         if !matches!(quant.name, "NVFP4" | "Q4_K" | "IQ2_XS" | "Q3_K_M") {
             parts.push("estimated fit; full checkpoint unverified".into());
         }
@@ -1162,6 +1174,30 @@ mod tests {
     }
 
     #[test]
+    fn glimmer_cuda_tp_is_limited_by_quant_and_engine() {
+        let opts = ProbeOptions { show_all: true, ..Default::default() };
+        for (budget, tp, runnable) in [(24.0, 1, true), (10.0, 2, true), (6.0, 4, true), (4.0, 4, false)] {
+            let host = mock_cuda_pair("RTX 3090", budget, (8, 6), "nvidia-ampere", 8);
+            assert_eq!(host.supported_tp_degrees(), [1, 2, 4, 8]);
+            let entries = evaluate_fit(&host, &opts);
+            assert!(entries.iter().all(|e| e.tp != 4 || e.model.arch == "muse-glimmer"));
+            let glimmer = entries.iter().filter(|e| e.model.arch == "muse-glimmer");
+            assert!(glimmer.clone().all(|e| e.tp == 1 || e.quant.name == "Q4_K"));
+            let rows: Vec<_> = glimmer.filter(|e| e.quant.name == "Q4_K").collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].quant.name, rows[0].tp, rows[0].status.runnable()), ("Q4_K", tp, runnable));
+            assert!(rows[0].hint.contains("greedy-only"));
+        }
+        let host = mock_cuda_pair("RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 2);
+        let entries = evaluate_fit(&host, &opts);
+        let nv = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "NVFP4").unwrap();
+        assert_eq!(nv.tp, 1);
+        assert_eq!(nv.status, FitStatus::TooLarge);
+        let multi_slot = ProbeOptions { slots: 2, ..opts };
+        assert!(!evaluate_fit(&host, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
+    }
+
+    #[test]
     fn mac_16gb_fits_small_models_and_asr_but_not_qwen4_q8() {
         let host = mock_mac(16.0, 11.5);
         let entries = evaluate_fit(&host, &ProbeOptions::default());
@@ -1172,6 +1208,16 @@ mod tests {
         assert!(entries.iter().any(|e| e.model.id == "flint-v1.1" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Asr && e.status.runnable()));
         assert!(!entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0"));
+    }
+
+    #[test]
+    fn hf_mxfp8_only_uses_supported_cuda_tp_degrees() {
+        for (vram, count, want_tp) in [(48.0, 1, Some(1)), (24.0, 2, Some(2)), (16.0, 8, None)] {
+            let host = mock_cuda_pair("Ampere", vram, (8, 6), "nvidia-ampere", count);
+            let entries = evaluate_fit(&host, &ProbeOptions::default());
+            let fit = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8");
+            assert_eq!(fit.map(|e| e.tp), want_tp);
+        }
     }
 
     #[test]

@@ -48,6 +48,14 @@ fn main() -> anyhow::Result<()> {
 
     let t0 = Instant::now();
     let g = Gguf::open(&model_path).with_context(|| format!("open {}", model_path.display()))?;
+    let tp = get("--tp").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(1);
+    if cuda::glimmer_q4k::prefer_q4k(&g, tp, get("--devices").as_deref())?
+        && (tp > 1 || ctx_sweep.is_none())
+    {
+        anyhow::ensure!(ctx_sweep.is_none(), "--context-sweep requires TP=1");
+        drop(g);
+        return lunatic_local::glimmer_bench_cuda::run();
+    }
     let cfg = GlimmerConfig::from_gguf(&g)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let sc_path = model_path.with_extension("qsc");

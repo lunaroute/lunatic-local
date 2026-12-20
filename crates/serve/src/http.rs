@@ -823,6 +823,14 @@ fn parse_prediction_text(v: Option<&Value>) -> Option<String> {
     None
 }
 
+fn automatic_shadow_source(messages: &[(String, String)]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .find(|(role, content)| role != "assistant" && content.len() >= 96 && content.contains('\n'))
+        .map(|(_, content)| content.as_str())
+}
+
 /// Build lazy JSON-escaped and unified-diff shadow tokenizations for code/tool-edit prompts.
 fn build_shadow_views(
     tok: &tokenizer::Tokenizer,
@@ -841,32 +849,32 @@ fn build_shadow_views(
             }
         }
     }
-    // Check last multi-line user/tool message (capped at 16 KiB so shadow tokenization takes < 0.3 ms)
-    if let Some((_, last_txt)) = messages
-        .iter()
-        .rev()
-        .find(|(r, c)| r != "assistant" && c.len() >= 96 && c.contains('\n'))
-    {
-        let start = if last_txt.len() > 16384 {
-            let mut idx = last_txt.len() - 16384;
-            while idx < last_txt.len() && !last_txt.is_char_boundary(idx) {
-                idx += 1;
+    // Automatic prompt-derived views are lookup drafting and follow
+    // `LUNATIC_SUFFIX=0`. An explicit OpenAI `prediction` remains active.
+    if model::suffix::suffix_enabled() {
+        // Check last multi-line user/tool message (capped at 16 KiB so shadow tokenization takes < 0.3 ms)
+        if let Some(last_txt) = automatic_shadow_source(messages) {
+            let start = if last_txt.len() > 16384 {
+                let mut idx = last_txt.len() - 16384;
+                while idx < last_txt.len() && !last_txt.is_char_boundary(idx) {
+                    idx += 1;
+                }
+                idx
+            } else {
+                0
+            };
+            let slice = &last_txt[start..];
+            let esc = model::burst_draft::json_escape_shadow(slice);
+            if let Ok(t) = tok.encode(&esc) {
+                if !t.is_empty() {
+                    shadows.push(t);
+                }
             }
-            idx
-        } else {
-            0
-        };
-        let slice = &last_txt[start..];
-        let esc = model::burst_draft::json_escape_shadow(slice);
-        if let Ok(t) = tok.encode(&esc) {
-            if !t.is_empty() {
-                shadows.push(t);
-            }
-        }
-        let (plus, _) = model::burst_draft::diff_shadow_views(slice);
-        if let Ok(t) = tok.encode(&plus) {
-            if !t.is_empty() {
-                shadows.push(t);
+            let (plus, _) = model::burst_draft::diff_shadow_views(slice);
+            if let Ok(t) = tok.encode(&plus) {
+                if !t.is_empty() {
+                    shadows.push(t);
+                }
             }
         }
     }
@@ -3637,7 +3645,7 @@ async fn decisions_systemone(
 
 #[cfg(test)]
 mod access_log_tests {
-    use super::{access_line, agent_header_from, caller_name, health_body};
+    use super::{access_line, agent_header_from, automatic_shadow_source, caller_name, health_body};
 
     #[test]
     fn names_the_caller_by_the_configured_header_then_user_agent() {
@@ -3662,9 +3670,111 @@ mod access_log_tests {
     }
 
     #[test]
+    fn automatic_shadow_views_require_multiline_user_text() {
+        let short = vec![("user".into(), "line 1\nline 2".into())];
+        assert!(automatic_shadow_source(&short).is_none());
+        let oneline = vec![("user".into(), "a".repeat(120))];
+        assert!(automatic_shadow_source(&oneline).is_none());
+        let multiline = vec![("user".into(), format!("first line\n{}", "x".repeat(100)))];
+        assert_eq!(automatic_shadow_source(&multiline), Some(multiline[0].1.as_str()));
+        let mut with_reply = multiline;
+        with_reply.push(("assistant".into(), "reply\n".repeat(40)));
+        assert_eq!(automatic_shadow_source(&with_reply), Some(with_reply[0].1.as_str()));
+    }
+
+    #[test]
     fn health_carries_the_start_time_so_a_restart_is_visible() {
         let h = health_body("m", false, 1_797_350_000_123);
         assert_eq!(h["status"], "ok");
         assert_eq!(h["started_ms"], 1_797_350_000_123u64);
+    }
+}
+
+#[cfg(test)]
+mod shadow_view_tests {
+    use super::build_shadow_views;
+    use std::sync::Mutex;
+
+    /// Serializes the `LUNATIC_SUFFIX` env mutations below; other tests in this binary do not read it.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_suffix<T>(val: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("LUNATIC_SUFFIX").ok();
+        match val {
+            // SAFETY: guarded by `ENV_LOCK`; `build_shadow_views` reads the variable synchronously.
+            Some(v) => unsafe { std::env::set_var("LUNATIC_SUFFIX", v) },
+            None => unsafe { std::env::remove_var("LUNATIC_SUFFIX") },
+        }
+        let out = f();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("LUNATIC_SUFFIX", v) },
+            None => unsafe { std::env::remove_var("LUNATIC_SUFFIX") },
+        }
+        out
+    }
+
+    /// Real byte-level `Tokenizer` (all 256 bytes + Qwen4 specials) built via `from_hf_dir`.
+    fn byte_tokenizer() -> tokenizer::Tokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), serde_json::json!(b as u32));
+        }
+        let added: Vec<serde_json::Value> = [
+            (256u32, "<|im_start|>"),
+            (257, "<|im_end|>"),
+            (258, "<|endoftext|>"),
+            (259, "<think>"),
+            (260, "</think>"),
+        ]
+        .iter()
+        .map(|(id, content)| serde_json::json!({"id": id, "content": content, "special": true}))
+        .collect();
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": added
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+        std::fs::write(dir.path().join("config.json"), serde_json::json!({"model_type": "qwen4"}).to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({"eos_token": "<|im_end|>"}).to_string(),
+        )
+        .unwrap();
+        tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn lunatic_suffix_zero_suppresses_automatic_shadow_views_but_keeps_explicit_prediction() {
+        let tok = byte_tokenizer();
+        let prompt = format!(
+            "def f(x):\n    return x + 1\nfor i in range(4):\n    print(f(i))\n{}",
+            "# padding line so the message clears the 96-byte floor\n".repeat(3)
+        );
+        let msgs = vec![("user".to_string(), prompt)];
+        let pred = "def f(x):\n    return x + 2\n";
+
+        // `LUNATIC_SUFFIX=0`: no prompt-derived (lookup) views at all.
+        let (pred_none, off) = with_suffix(Some("0"), || build_shadow_views(&tok, &msgs, None));
+        assert!(pred_none.is_none());
+        assert!(off.is_empty(), "LUNATIC_SUFFIX=0 must not derive shadow views from the prompt, got {}", off.len());
+
+        // Explicit OpenAI `prediction` is opt-in, so its own escaped view survives the gate.
+        let (pred_tokens, off_pred) = with_suffix(Some("0"), || build_shadow_views(&tok, &msgs, Some(pred)));
+        assert!(pred_tokens.is_some_and(|t| !t.is_empty()), "explicit prediction tokens must still be drafted");
+        assert_eq!(off_pred.len(), 1, "only the explicit-prediction escaped view should remain under LUNATIC_SUFFIX=0");
+
+        // Default: the multiline prompt contributes the JSON-escaped + unified-diff pair again.
+        let (_, on) = with_suffix(None, || build_shadow_views(&tok, &msgs, None));
+        assert_eq!(on.len(), 2, "default build derives 2 automatic views from a multiline prompt");
     }
 }

@@ -102,15 +102,17 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.backend_summary(),
             Self::Qwen4Hf(r) => format!(
-                "cuda qwen4-hf {}, kv={}",
+                "cuda qwen4-hf {}, kv={}, experts={}",
                 if r.has_draft() { "dflash2" } else { "plain" },
-                if r.kv_fp8() { "fp8" } else { "bf16" }
+                if r.kv_fp8() { "fp8" } else { "bf16" },
+                r.experts_precision().label()
             ),
             Self::Qwen4HfTp2(r) => format!(
-                "cuda tp=2 ({:?}) qwen4-hf {}, kv={}",
+                "cuda tp=2 ({:?}) qwen4-hf {}, kv={}, experts={}",
                 r.transport_mode(),
                 if r.has_draft() { "dflash2" } else { "plain" },
-                if r.kv_fp8() { "fp8" } else { "bf16" }
+                if r.kv_fp8() { "fp8" } else { "bf16" },
+                r.experts_precision().label()
             ),
             Self::NemoChonk(r) => format!(
                 "cuda nemochonk ({}) {}, kv={}",
@@ -153,7 +155,7 @@ impl CudaGraph {
         }
     }
     pub fn is_glimmer(&self) -> bool {
-        matches!(self, Self::Glimmer(_))
+        matches!(self, Self::Glimmer(_)) || matches!(self, Self::Engine(r) if r.is_glimmer())
     }
     pub fn is_nemotron_decision(&self) -> bool {
         matches!(self, Self::NemotronDecision(_))
@@ -1039,8 +1041,16 @@ impl Engine {
                         extra_stops,
                     });
                 }
-                if arch == "muse-glimmer" {
-                    anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native Glimmer is single-GPU text only");
+                let pp_size = std::env::var("LUNATIC_PP")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&p| (1..=8).contains(&p))
+                    .unwrap_or(1);
+                let is_glimmer = arch == "muse-glimmer";
+                if is_glimmer {
+                    anyhow::ensure!(mmproj_path.is_none() && pp_size == 1, "Glimmer is text only and does not support pipeline parallelism");
+                }
+                if is_glimmer && !cuda::glimmer_q4k::prefer_q4k(&g, tp_size, devices_spec)? {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                     let sc_path = model.with_extension("qsc");
@@ -1112,7 +1122,7 @@ impl Engine {
                         extra_stops,
                     });
                 }
-                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35" | "qwen35moe") || !cfg!(feature = "vulkan") || tp_size > 1 {
+                if is_glimmer || matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35" | "qwen35moe") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                     let is_qwen4 = arch == "qwen4exp";
@@ -1120,11 +1130,6 @@ impl Engine {
                     let is_qwen35 = matches!(arch, "qwen35" | "qwen35moe");
                     drop(g);
                     let ctx_usize = ctx as usize;
-                    let pp_size = std::env::var("LUNATIC_PP")
-                        .ok()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .filter(|&p| (1..=8).contains(&p))
-                        .unwrap_or(1);
                     let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
@@ -1186,6 +1191,27 @@ impl Engine {
                             }
                         }
                         eng
+                    } else if is_glimmer {
+                        let eff_chunk = chunk
+                            .or_else(|| std::env::var("LUNATIC_GLIMMER_CHUNK").ok().and_then(|s| s.parse().ok()))
+                            .unwrap_or(512)
+                            .clamp(16, 1024);
+                        let draft = if n_draft > 0 {
+                            draft_path
+                                .map(Path::to_path_buf)
+                                .or_else(|| cuda::glimmer_q4k::discover_glimmer_dflash(model, None))
+                        } else {
+                            None
+                        };
+                        cuda::CudaEngine::open_glimmer(
+                            model,
+                            draft.as_deref(),
+                            n_draft,
+                            ctx_usize,
+                            eff_chunk,
+                            tp_size,
+                            devices_spec,
+                        )?
                     } else {
                         let auto_fp8_kv = cuda::runner::should_auto_fp8_kv(vram0, tp_size, ctx_usize);
                         let def_ink_chunk = if auto_fp8_kv {
@@ -1227,6 +1253,8 @@ impl Engine {
                         &["<|im_end|>"]
                     } else if is_flint {
                         &["<|end_of_text|>", "<|user|>", "<|observation|>"]
+                    } else if is_glimmer {
+                        &["<|eot|>", "<|eom|>"]
                     } else {
                         &["<|end_message|>"]
                     };
@@ -1237,7 +1265,7 @@ impl Engine {
                             }
                         }
                     }
-                    let expected_proj = if is_flint { 0 } else { runner.n_embd() };
+                    let expected_proj = if is_flint || is_glimmer { 0 } else { runner.n_embd() };
                     let vision = resolve_cuda_vision_slot(model, mmproj_path, no_mmproj, expected_proj, devices_spec)?;
                     let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {

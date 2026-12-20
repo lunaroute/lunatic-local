@@ -275,7 +275,7 @@ pub struct Ink2MoeMxfp8Args {
     pub n_experts: i32,
     pub gate_cap: f32,
     pub up_cap: f32,
-    pub _pad: i32,
+    pub _pad: i32, // bit 0: MMA repack; bit 2: Qwen4 (uncapped SwiGLU, route after W2)
 }
 
 #[repr(C)]
@@ -870,6 +870,7 @@ impl_kargs!(
     Q4Df2AttnArgs,
     Q4Df2SelectArgs,
     Q4QuantNvfp4Args,
+    Q4PackMxfp8Args,
     Q4MtpPrepArgs,
     Q4MslotBindArgs,
 );
@@ -1492,6 +1493,149 @@ pub struct FlintMoeArgs {
 }
 const _: () = assert!(std::mem::size_of::<FlintMoeArgs>() == 184);
 
+// ===================== Muse Glimmer 1.5 (`muse-glimmer`) Kernel Argument Structs =====================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerEmbArgs {
+    pub raw_emb: DPtr,    // const float* [m, dim]
+    pub h: DPtr,          // float* [m, dim] (out: unweighted RMSNorm residual x)
+    pub pre_norm_w: DPtr, // const float* [dim]
+    pub out_bf16: DPtr,   // bf16_t* [m, dim]
+    pub out_q8: DPtr,     // int8_t* [m, dim]
+    pub out_ds: DPtr,     // float2* [m, dim/16]
+    pub m: i32,
+    pub dim: i32,
+    pub eps: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerEmbArgs>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerPostArgs {
+    pub sub_in: DPtr,      // const float* or bf16_t* [m, dim] (bit0 of flags = bf16)
+    pub h: DPtr,           // float* [m, dim] (in/out residual x)
+    pub post_norm_w: DPtr, // const float* [dim]
+    pub pre_norm_w: DPtr,  // const float* [dim]
+    pub out_bf16: DPtr,    // bf16_t* [m, dim]
+    pub out_q8: DPtr,      // int8_t* [m, dim]
+    pub out_ds: DPtr,      // float2* [m, dim/16]
+    pub tap_out: DPtr,     // bf16_t* [m, tap_row_stride] base (or 0)
+    pub m: i32,
+    pub dim: i32,
+    pub flags: i32,        // bit0: sub_in is bf16
+    pub tap_col_off: i32,  // element offset inside tap row (tap_idx * dim)
+    pub tap_row_stride: i32,
+    pub eps_post: f32,
+    pub eps_pre: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerPostArgs>() == 96);
+
+
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerQ4kAttnArgs {
+    pub q: DPtr,        // float* [m, n_head*128] (in: raw Q; out: normalized+RoPE Q)
+    pub k_in: DPtr,     // const float* [m, n_kv*128]
+    pub v_in: DPtr,     // const float* [m, n_kv*128]
+    pub qk_norms: DPtr, // const float* [256] (q_norm[128], k_norm[128])
+    pub kv_cache: DPtr, // uint32_t* packed F16 KV [layer_slot, kv_len, 2*n_kv, 64 u32]
+    pub part_o: DPtr,   // float* [split_k * m * n_head * 128]
+    pub part_ml: DPtr,  // float2* [split_k * m * n_head]
+    pub out_bf16: DPtr, // bf16_t* [m, n_head*128]
+    pub out_q8: DPtr,   // int8_t* [m, n_head*128]
+    pub out_ds: DPtr,   // float2* [m, n_head*8]
+    pub gate: DPtr,     // const float* [m, n_head*128] (optional, 0 = none)
+    pub frame: DPtr,    // const int32_t* frame: frame[0] = pos0 (device-updated for CUDA Graphs)
+    pub m: i32,
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub layer_slot: i32,
+    pub kv_len: i32,
+    pub n_swa: i32,
+    pub split_k: i32,
+    pub flags: i32,     // bit0: is_swa, bit1: use_rope
+    pub eps: f32,
+    pub rope_base: f32,
+    pub scale: f32,
+    pub _pad: i32,
+    pub q_src: DPtr, // optional split-K Q partial planes (0 = read a.q directly)
+    pub q_split: i32,
+    pub k_split: i32,
+    pub v_split: i32,
+    pub gate_split: i32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerQ4kAttnArgs>() == 168);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerTpArgs {
+    pub state: DPtr,     // TpNState* (same layout as Tp2State)
+    pub local_in: DPtr,  // const float* [rows, hidden] (or local logits [rows, local_vocab])
+    pub sum_out: DPtr,   // float* [rows, hidden]
+    pub inboxes: DPtr,   // host-mapped float* reserved slot payload rings
+    pub flags: DPtr,     // host-mapped uint64_t* release/acquire flags
+    pub pkts: DPtr,      // host-mapped 16B vocab packet rings
+    pub out_toks: DPtr,  // int32_t* [rows]
+    pub rank: i32,
+    pub n_ranks: i32,
+    pub slot_stride_elems: i32,
+    pub rows: i32,
+    pub hidden: i32,
+    pub sync_idx: i32,
+    pub syncs_per_step: i32,
+    pub local_vocab: i32,
+    pub vocab_offset: i32,
+    pub unpadded_vocab: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerTpArgs>() == 104);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerGemmArgs {
+    pub codes: DPtr,    // const uint8_t* [n, k/256 * 128]
+    pub params: DPtr,   // const uint8_t* [n, k/256 * 16]
+    pub x_q8: DPtr,     // const int8_t* [m, k]
+    pub x_ds: DPtr,     // const float2* [m, k/16]
+    pub out: DPtr,      // float* [m, n] (split_k == 1)
+    pub partials: DPtr, // float* [split_k, m, n] (split_k > 1)
+    pub n: i32,
+    pub k: i32,
+    pub m: i32,
+    pub split_k: i32,
+    pub out_is_bf16: i32,
+    pub compact_base: i32, // zero or one plus the FP16 scale base in tiled headers
+}
+const _: () = assert!(std::mem::size_of::<GlimmerGemmArgs>() == 72);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerGemmGroup {
+    pub proj: [GlimmerGemmArgs; 4],
+    pub end: [i32; 4], // exclusive CTA offsets in the flattened grid
+}
+const _: () = assert!(std::mem::size_of::<GlimmerGemmGroup>() == 304);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerSwigluArgs {
+    pub gate: DPtr,
+    pub up: DPtr,
+    pub out_bf16: DPtr,
+    pub out_q8: DPtr,
+    pub out_ds: DPtr,
+    pub dim: i32,
+    pub split_k: i32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerSwigluArgs>() == 48);
+
+impl_kargs!(GlimmerEmbArgs, GlimmerPostArgs, GlimmerQ4kAttnArgs, GlimmerTpArgs, GlimmerGemmArgs, GlimmerGemmGroup, GlimmerSwigluArgs);
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Q4PleArgs {
@@ -1803,6 +1947,24 @@ pub struct Q4QuantNvfp4Args {
     pub blk_size: i32,      // 128 for 128x128 FP8 block scale, 0 for scalar scale / BF16
 }
 const _: () = assert!(std::mem::size_of::<Q4QuantNvfp4Args>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q4PackMxfp8Args {
+    pub src: DPtr,
+    pub scales: DPtr,
+    pub codes: DPtr,
+    pub dst_scales: DPtr,
+    pub rows: i32,
+    pub cols: i32,
+    pub scale_rows: i32,
+    pub scale_cols: i32,
+    pub row_offset: i32,
+    pub col_offset: i32,
+    pub projection: i32,
+    pub repack: i32,
+}
+const _: () = assert!(std::mem::size_of::<Q4PackMxfp8Args>() == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

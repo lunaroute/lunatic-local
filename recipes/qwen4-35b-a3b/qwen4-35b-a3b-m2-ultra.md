@@ -21,9 +21,14 @@ expect smaller gains on free-form prose.
   On first load the engine builds a `.qsc` sidecar next to the `mtp-*.gguf`.
   The tested head has 30 `blk.40.*` tensors, including 6 `blk.40.nextn.*` tensors.
 - **Check for inline MTP.** `lunatic-local info <gguf>` reports `41 blocks` for the stock file
-  (40 trunk + 1 MTP). The 40-block Cyber file has no `blk.40.*` tensors. With no external drafter,
-  the default still allocates `batch_m=8` and was about 13% faster than `--no-draft` in one 22k run
-  (75.7 vs 66.8 tok/s). The cause is unknown; this is not evidence of MTP speedup.
+  (40 trunk + 1 MTP). The 40-block Cyber file has no `blk.40.*` tensors. In v0.5.10, the default
+  (no external drafter, `batch_m=8`) was about 13% faster than `--no-draft` in one 22k prompt-echo
+  run (75.7 vs 66.8 tok/s). `LUNATIC_SUFFIX=0` disabled suffix lookup but not automatic JSON/diff
+  shadow views, so a multiline prompt still enabled `ShadowBurstDrafter` copy-burst speculation.
+  `--no-draft` set `batch_m=1`, disabling speculative verification entirely. `--n-draft 1/2/4` all
+  allowed up to seven shadow proposals, explaining their equal speed. Current builds suppress
+  automatic shadow views when `LUNATIC_SUFFIX=0`; use `--no-draft` for a plain baseline. Explicit
+  OpenAI `prediction` remains opt-in.
 - **`--n-draft` beyond 1 buys nothing here.** At 22k tokens, 2/4/7 give 92.3 / 92.1 / 92.1 tok/s
   warm against 92.5 with the default `1`.
 - **Exact prompt repeats** took 0–1 ms of prefill with every token cached. Changing the final

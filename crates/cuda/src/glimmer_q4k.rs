@@ -1,0 +1,3921 @@
+//! Native zero-`cuBLAS` / zero-`NCCL` Muse Glimmer 1.5 (`muse-glimmer`, 30B dense Q4_K) CUDA engine.
+//!
+//! Supports `TP = 1 | 2 | 4` across RTX 3090 (`sm_86`) and Blackwell (`sm_120a`) via zero-NCCL
+//! host-mapped posted-write AllReduce rings and vocab-parallel argmax, plus optional `DFlash 2`
+//! block speculative decoding (5-layer drafter reusing [`crate::dflash::DFlashCuda`]).
+//!
+//! Architecture (52 dense layers, `H = 6656`, `FF = 19968`, `32Q / 2KV x 128`, GQA-16):
+//! - unweighted RMSNorm on token embeddings, per-head Q/K RMSNorm (`eps = 1e-5`)
+//! - hybrid SWA-2048 (39 local layers, normal interleaved RoPE) + Global NoPE (13 layers)
+//! - gated attention (`attn_out * sigmoid(attn_gate @ attn_inp)`), post-norm before residual add
+//! - SwiGLU FFN, final `output_norm -> output.weight * logit_scale -> softcap * tanh(x / softcap)`
+
+use crate::dflash::DFlashCuda;
+use crate::params::{
+    GlimmerQ4kAttnArgs, GlimmerEmbArgs, GlimmerGemmArgs, GlimmerGemmGroup, GlimmerPostArgs, GlimmerSwigluArgs, GlimmerTpArgs,
+    Q4ArgmaxArgs, QscLinearArgs, QscSplitKReduceArgs, Tp2StepArgs,
+};
+use crate::qsc_cuda::{pdl_cfg, QscLinear};
+use crate::runner::{sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
+use crate::runtime::{
+    Context, Device, DeviceBuffer, Event, GraphExec, HostMappedBuffer, Kernels, LaunchConfig, Sm, Stream,
+};
+use anyhow::{bail, ensure, Context as _, Result};
+use gguf::Gguf;
+use quant::{dequant_row, Canonical};
+use sidecar::Sidecar;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Keep the existing general CUDA engine for other GGUF formats and
+/// Blackwell TP=1. The RTX 3090 tree path requires Q4_K and FP16 KV.
+pub fn prefer_q4k(g: &Gguf, tp: usize, devices: Option<&str>) -> Result<bool> {
+    // A mixed K-quant checkpoint may also have a Q4_K first projection.
+    let mut matrices = g.tensors.iter().filter(|t| t.dims.len() == 2);
+    let q4k = matrices.clone().any(|t| t.name == "blk.0.attn_q.weight")
+        && matrices.all(|t| matches!(t.ty, Some(gguf::GgufType::Q4K)));
+    let q8 = std::env::var("LUNATIC_GLIMMER_KV_Q8")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if tp != 1 {
+        ensure!(matches!(tp, 2 | 4) && q4k && !q8, "Glimmer TP=2/4 requires Q4_K weights and FP16 KV");
+        return Ok(true);
+    }
+    Ok(q4k && !q8 && crate::tp::resolve_tp_devices(1, devices)?[0].sm()?.cc_num() == 86)
+}
+
+pub const GLIMMER_MAX_SMALL_M: usize = 16;
+
+pub const GLIMMER_TP_RING_SLOTS: usize = 4;
+// The last slot of the preceding collective can still be read by a slower
+// peer when the next collective starts. Never queue a full ring of writes.
+const MAX_DMA_WAVES: usize = GLIMMER_TP_RING_SLOTS - 1;
+const PIPELINE_MIN_ROWS: usize = 256;
+
+// ============================ Configuration & sharding ============================
+
+#[derive(Debug, Clone)]
+pub struct GlimmerCudaConfig {
+    pub n_layer: u32,
+    pub n_embd: u32,
+    pub n_ff: u32,
+    pub n_head: u32,
+    pub n_kv: u32,
+    pub head_dim: u32,
+    pub rms_eps: f32,
+    pub post_norm_eps: f32,
+    pub rope_base: f32,
+    pub n_swa: u32,
+    pub is_swa: Vec<bool>,
+    pub use_rope: Vec<bool>,
+    pub logit_scale: f32,
+    pub final_logit_softcapping: f32,
+    pub vocab_size: u32,
+    pub max_ctx: u32,
+}
+
+impl GlimmerCudaConfig {
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let m = &g.meta;
+        let arch = m.get_str("general.architecture").unwrap_or("");
+        if arch != "muse-glimmer" {
+            bail!("GlimmerCudaConfig: expected architecture 'muse-glimmer', got '{arch}'");
+        }
+        let n_layer = m.get_u32("muse-glimmer.block_count").context("muse-glimmer.block_count")?;
+        let n_embd = m.get_u32("muse-glimmer.embedding_length").context("muse-glimmer.embedding_length")?;
+        let n_ff = m.get_u32("muse-glimmer.feed_forward_length").context("muse-glimmer.feed_forward_length")?;
+        let n_head = m.get_u32("muse-glimmer.attention.head_count").context("muse-glimmer.attention.head_count")?;
+        let n_kv = m.get_u32("muse-glimmer.attention.head_count_kv").context("muse-glimmer.attention.head_count_kv")?;
+        let head_dim = m.get_u32("muse-glimmer.attention.key_length").unwrap_or(128);
+        let rms_eps = m.get_f32("muse-glimmer.attention.layer_norm_rms_epsilon").unwrap_or(1e-5);
+        let post_norm_eps = 1e-8f32;
+        let rope_base = m
+            .get_f32("muse-glimmer.rope.freq_base_swa")
+            .or_else(|| m.get_f32("muse-glimmer.rope.freq_base"))
+            .unwrap_or(500_000.0);
+        let n_swa = m.get_u32("muse-glimmer.attention.sliding_window").unwrap_or(2048);
+        let is_swa = if let Some(arr) = m.get_bool_array("muse-glimmer.attention.sliding_window_pattern") {
+            arr
+        } else {
+            let period = m.get_u32("muse-glimmer.attention.sliding_window_pattern").unwrap_or(4).max(1) as usize;
+            (0..n_layer as usize).map(|i| (i + 1) % period != 0).collect()
+        };
+        ensure!(is_swa.len() as u32 == n_layer, "sliding_window_pattern len != block_count");
+        let use_rope = is_swa.clone();
+        let logit_scale = m.get_f32("muse-glimmer.logit_scale").unwrap_or(1.0);
+        let final_logit_softcapping = m.get_f32("muse-glimmer.final_logit_softcapping").unwrap_or(0.0);
+        let vocab_size = g
+            .tensors
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .and_then(|t| t.dims.get(1).copied())
+            .context("token_embd.weight dims")? as u32;
+        let max_ctx = m.get_u32("muse-glimmer.context_length").unwrap_or(1_048_576);
+        ensure!(head_dim == 128, "Glimmer CUDA requires head_dim == 128 (got {head_dim})");
+        ensure!(n_embd % 256 == 0, "Glimmer CUDA requires n_embd % 256 == 0 (got {n_embd})");
+        ensure!(n_ff % 256 == 0, "Glimmer CUDA requires n_ff % 256 == 0 (got {n_ff})");
+        Ok(Self {
+            n_layer,
+            n_embd,
+            n_ff,
+            n_head,
+            n_kv,
+            head_dim,
+            rms_eps,
+            post_norm_eps,
+            rope_base,
+            n_swa,
+            is_swa,
+            use_rope,
+            logit_scale,
+            final_logit_softcapping,
+            vocab_size,
+            max_ctx,
+        })
+    }
+
+    pub fn n_swa_layers(&self) -> usize {
+        self.is_swa.iter().filter(|&&b| b).count()
+    }
+
+    pub fn n_global_layers(&self) -> usize {
+        self.n_layer as usize - self.n_swa_layers()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GlimmerShard {
+    pub rank: usize,
+    pub tp: usize,
+    pub n_head: usize,
+    pub q_head0: usize,
+    pub n_kv: usize,
+    pub kv_head0: usize,
+    pub gqa: usize,
+    pub n_ff: usize,
+    pub ff_off: usize,
+    pub local_vocab: usize,
+    pub vocab_offset: usize,
+}
+
+impl GlimmerCudaConfig {
+    pub fn shard(&self, rank: usize, tp: usize) -> Result<GlimmerShard> {
+        ensure!(matches!(tp, 1 | 2 | 4), "Glimmer CUDA supports TP=1|2|4 (got {tp})");
+        ensure!(self.n_head as usize % tp == 0, "n_head {} not divisible by tp {tp}", self.n_head);
+        let gqa = (self.n_head / self.n_kv).max(1) as usize;
+        let n_head = self.n_head as usize / tp;
+        let q_head0 = rank * n_head;
+        let n_kv = if self.n_kv as usize >= tp { self.n_kv as usize / tp } else { 1 };
+        let kv_head0 = q_head0 / gqa;
+        ensure!(
+            (q_head0 % gqa) + n_head <= n_kv * gqa,
+            "TP={tp} rank={rank} Q heads {q_head0}..{} cross local KV coverage {kv_head0}..{}",
+            q_head0 + n_head,
+            kv_head0 + n_kv
+        );
+        let blocks = self.n_ff as usize / 256;
+        ensure!(blocks >= tp, "n_ff blocks {blocks} < tp {tp}");
+        let base = blocks / tp;
+        let rem = blocks % tp;
+        let b0 = rank * base + rank.min(rem);
+        let nb = base + usize::from(rank < rem);
+        let n_ff = nb * 256;
+        let ff_off = b0 * 256;
+        let vocab = self.vocab_size as usize;
+        let vbase = vocab / tp;
+        let vrem = vocab % tp;
+        let local_vocab = vbase + usize::from(rank < vrem);
+        let vocab_offset = rank * vbase + rank.min(vrem);
+        Ok(GlimmerShard {
+            rank,
+            tp,
+            n_head,
+            q_head0,
+            n_kv,
+            kv_head0,
+            // Attention kernels see only local Q heads. When KV is replicated
+            // (TP4), one warp covers two tokens rather than one.
+            gqa: n_head / n_kv,
+            n_ff,
+            ff_off,
+            local_vocab,
+            vocab_offset,
+        })
+    }
+}
+
+// ============================ TP endpoints ============================
+
+/// Projection -> FP8 pack/D2H -> peer wait/H2D/sum. CUDA stream waits
+/// capture the latest event record at submission, so each edge needs only
+/// one reusable event, not a separate allocation per layer or wave.
+struct PrefillPipeline {
+    tx: Stream,
+    rx: Stream,
+    projected: Event,
+    sent: Event,
+    prefix_ready: Event,
+    tail_ready: Event,
+}
+
+impl PrefillPipeline {
+    fn new(ctx: &Context) -> Result<Self> {
+        Ok(Self {
+            tx: Stream::new(ctx, 0)?,
+            rx: Stream::new(ctx, 0)?,
+            projected: Event::new_disable_timing(ctx)?,
+            sent: Event::new_disable_timing(ctx)?,
+            prefix_ready: Event::new_disable_timing(ctx)?,
+            tail_ready: Event::new_disable_timing(ctx)?,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct GlimmerTpEndpoints {
+    pub rank: usize,
+    pub n_ranks: usize,
+    pub state_ptr: u64,
+    pub inbox_ptr: u64,
+    pub bulk_inbox_ptr: u64,
+    pub flags_ptr: u64,
+    pub pkts_ptr: u64,
+    pub slot_stride_elems: usize,
+    pub bulk_slot_stride_elems: usize,
+    pub syncs_per_step: i32,
+    // Copy-Engine DMA bulk path (large payloads)
+    pub dma_host_base: usize,
+    pub dma_slot_bytes: usize,
+    pub dma_slot_elems: usize,
+    pub dma_staging_ptr: u64,
+    pub dma_pack_ptr: u64,
+    pub dma_min_bytes: usize,
+}
+
+impl GlimmerTpEndpoints {
+    pub fn begin_step(&self, k: &Kernels, s: &Stream) -> Result<()> {
+        let mut a = Tp2StepArgs { state: self.state_ptr };
+        unsafe { k.launch("tp2_begin_step", &LaunchConfig::new([1, 1, 1], [1, 1, 1], s), &mut a) }
+    }
+
+    pub fn allreduce_f32(
+        &self,
+        k: &Kernels,
+        s: &Stream,
+        sync_idx: i32,
+        local_in: u64,
+        sum_out: u64,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        let total = rows * hidden;
+        ensure!(total <= self.slot_stride_elems, "TP allreduce payload {total} > slot {}", self.slot_stride_elems);
+        let ctas = (total as u32).div_ceil(4 * 256 * 2).clamp(1, 64);
+        let mut a = GlimmerTpArgs {
+            state: self.state_ptr,
+            local_in,
+            sum_out,
+            inboxes: self.inbox_ptr,
+            flags: self.flags_ptr,
+            pkts: self.pkts_ptr,
+            out_toks: 0,
+            rank: self.rank as i32,
+            n_ranks: self.n_ranks as i32,
+            slot_stride_elems: self.slot_stride_elems as i32,
+            rows: rows as i32,
+            hidden: hidden as i32,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            ..Default::default()
+        };
+        unsafe {
+            k.launch(
+                "tpn_push_sum_f32",
+                &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], s),
+                &mut a,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_dma_allreduce(
+        &self,
+        k: &Kernels,
+        s: &Stream,
+        sync_idx: i32,
+        local_in_bf16: u64,
+        sum_out_f32: u64,
+        rows: usize,
+        hidden: usize,
+        pipeline: Option<&PrefillPipeline>,
+    ) -> Result<bool> {
+        let total = rows * hidden;
+        let payload_bytes = total * 2;
+        if !(payload_bytes >= self.dma_min_bytes && payload_bytes <= self.dma_slot_bytes && (total & 31) == 0) {
+            return Ok(false);
+        }
+        let n = self.n_ranks;
+        let slot = (sync_idx as usize) & (GLIMMER_TP_RING_SLOTS - 1);
+        let packed_len = total + (total / 32) * 2;
+        ensure!(
+            packed_len <= self.dma_slot_bytes,
+            "FP8 packed payload {packed_len} > slot {}",
+            self.dma_slot_bytes
+        );
+        let own_off = (slot * n + self.rank) * self.dma_slot_bytes;
+        let own_host = (self.dma_host_base + own_off) as *mut u8;
+        let mut fa = GlimmerTpArgs {
+            state: self.state_ptr,
+            local_in: local_in_bf16,
+            sum_out: self.dma_pack_ptr,
+            inboxes: self.bulk_inbox_ptr,
+            flags: self.flags_ptr,
+            pkts: self.pkts_ptr,
+            out_toks: 0,
+            rank: self.rank as i32,
+            n_ranks: n as i32,
+            slot_stride_elems: self.bulk_slot_stride_elems as i32,
+            rows: rows as i32,
+            hidden: hidden as i32,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            ..Default::default()
+        };
+        unsafe {
+            let pctas = ((total / 32) as u32).div_ceil(8 * 2).clamp(1, 2048);
+            k.launch("tpn_pack_fp8", &LaunchConfig::new([pctas, 1, 1], [256, 1, 1], s), &mut fa)?;
+            crate::runtime::copy_dtoh_raw_async(own_host, self.dma_pack_ptr, packed_len, s)?;
+            let s = if let Some(pipe) = pipeline {
+                pipe.sent.record(s)?;
+                pipe.sent.wait_on(&pipe.rx)?;
+                &pipe.rx
+            } else {
+                s
+            };
+            let mut ra = fa;
+            ra.sum_out = sum_out_f32;
+            k.launch("tpn_bulk_release_wait", &LaunchConfig::new([1, 1, 1], [n as u32, 1, 1], s), &mut ra)?;
+            let mut pi = 0usize;
+            for src in 0..n {
+                if src == self.rank {
+                    continue;
+                }
+                let src_host = (self.dma_host_base + (slot * n + src) * self.dma_slot_bytes) as *const u8;
+                let dst_dev = self.dma_staging_ptr + (pi * self.dma_slot_bytes) as u64;
+                crate::runtime::copy_htod_raw_async(dst_dev, src_host, packed_len, s)?;
+                pi += 1;
+            }
+            let mut sa = ra;
+            sa.inboxes = self.dma_staging_ptr;
+            sa.slot_stride_elems = self.dma_slot_bytes as i32;
+            let ctas = (total as u32).div_ceil(32 * 8 * 2).clamp(1, 2048);
+            k.launch("tpn_bulk_sum_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], s), &mut sa)?;
+            Ok(true)
+        }
+    }
+
+    pub fn allreduce_bf16(
+        &self,
+        k: &Kernels,
+        s: &Stream,
+        sync_idx: i32,
+        local_in_bf16: u64,
+        sum_out_f32: u64,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        let total = rows * hidden;
+        if self.try_dma_allreduce(k, s, sync_idx, local_in_bf16, sum_out_f32, rows, hidden, None)? {
+            Ok(())
+        } else {
+            ensure!(
+                total <= self.bulk_slot_stride_elems,
+                "TP small allreduce payload {total} > slot {}",
+                self.bulk_slot_stride_elems
+            );
+            let ctas = (total as u32).div_ceil(8 * 256 * 2).clamp(1, 64);
+            let mut a = GlimmerTpArgs {
+                state: self.state_ptr,
+                local_in: local_in_bf16,
+                sum_out: sum_out_f32,
+                inboxes: self.bulk_inbox_ptr,
+                flags: self.flags_ptr,
+                pkts: self.pkts_ptr,
+                out_toks: 0,
+                rank: self.rank as i32,
+                n_ranks: self.n_ranks as i32,
+                slot_stride_elems: self.bulk_slot_stride_elems as i32,
+                rows: rows as i32,
+                hidden: hidden as i32,
+                sync_idx,
+                syncs_per_step: self.syncs_per_step,
+                ..Default::default()
+            };
+            unsafe {
+                k.launch(
+                    "tpn_push_sum_bf16",
+                    &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], s),
+                    &mut a,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vocab_argmax(
+        &self,
+        k: &Kernels,
+        s: &Stream,
+        sync_idx: i32,
+        local_logits: u64,
+        out_toks: u64,
+        rows: usize,
+        local_vocab: usize,
+        vocab_offset: usize,
+        full_vocab: usize,
+    ) -> Result<()> {
+        ensure!(rows <= 64, "tpn_vocab_argmax supports rows <= 64 (got {rows})");
+        let mut a = GlimmerTpArgs {
+            state: self.state_ptr,
+            local_in: local_logits,
+            sum_out: 0,
+            inboxes: self.inbox_ptr,
+            flags: self.flags_ptr,
+            pkts: self.pkts_ptr,
+            out_toks,
+            rank: self.rank as i32,
+            n_ranks: self.n_ranks as i32,
+            slot_stride_elems: self.slot_stride_elems as i32,
+            rows: rows as i32,
+            hidden: 0,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            local_vocab: local_vocab as i32,
+            vocab_offset: vocab_offset as i32,
+            unpadded_vocab: full_vocab as i32,
+            ..Default::default()
+        };
+        unsafe {
+            k.launch(
+                "tpn_vocab_argmax",
+                &LaunchConfig::new([1, 1, 1], [256, 1, 1], s),
+                &mut a,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vocab_argmax_parts(
+        &self,
+        k: &Kernels,
+        s: &Stream,
+        sync_idx: i32,
+        part_vals: u64,
+        part_idxs: u64,
+        out_toks: u64,
+        rows: usize,
+        num_parts: usize,
+        local_vocab: usize,
+        vocab_offset: usize,
+        full_vocab: usize,
+    ) -> Result<()> {
+        ensure!(rows <= 64, "tpn_vocab_argmax_parts supports rows <= 64 (got {rows})");
+        let mut a = GlimmerTpArgs {
+            state: self.state_ptr,
+            local_in: part_vals,
+            sum_out: part_idxs,
+            inboxes: self.inbox_ptr,
+            flags: self.flags_ptr,
+            pkts: self.pkts_ptr,
+            out_toks,
+            rank: self.rank as i32,
+            n_ranks: self.n_ranks as i32,
+            slot_stride_elems: self.slot_stride_elems as i32,
+            rows: rows as i32,
+            hidden: num_parts as i32,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            local_vocab: local_vocab as i32,
+            vocab_offset: vocab_offset as i32,
+            unpadded_vocab: full_vocab as i32,
+            ..Default::default()
+        };
+        unsafe {
+            k.launch(
+                "tpn_vocab_argmax_parts",
+                &LaunchConfig::new([1, 1, 1], [256, 1, 1], s),
+                &mut a,
+            )
+        }
+    }
+}
+
+/// Shared N-rank (`N = 2 | 4`) host-mapped posted-write ring transport.
+pub struct GlimmerTpComm {
+    pub n_ranks: usize,
+    pub endpoints: Vec<GlimmerTpEndpoints>,
+    _states: Vec<DeviceBuffer>,
+    _inboxes: HostMappedBuffer,
+    _bulk: HostMappedBuffer,
+    _bulk_dma: HostMappedBuffer,
+    _bulk_staging: Vec<DeviceBuffer>,
+    _bulk_pack: Vec<DeviceBuffer>,
+    _flags: HostMappedBuffer,
+    _pkts: HostMappedBuffer,
+}
+
+impl GlimmerTpComm {
+    pub fn open(
+        ctxs: &[Context],
+        small_slot_elems: usize,
+        bulk_slot_elems: usize,
+        syncs_per_step: i32,
+    ) -> Result<Self> {
+        let n = ctxs.len();
+        ensure!(n == 2 || n == 4, "GlimmerTpComm supports 2 or 4 ranks (got {n})");
+        let slots = GLIMMER_TP_RING_SLOTS;
+        let small_slot = small_slot_elems.max(128).next_multiple_of(128);
+        let bulk_slot = bulk_slot_elems.max(128).next_multiple_of(128);
+        let inbox_bytes = slots * n * small_slot * 4;
+        let bulk_bytes = slots * n * small_slot * 2; // SM-push ring for small payloads only
+        let dma_slot_bytes = bulk_slot * 2;
+        let bulk_dma_bytes = slots * n * dma_slot_bytes;
+        let flag_bytes = slots * n * 16 * 8;
+        let pkt_bytes = slots * n * 64 * 16;
+        let base = &ctxs[0];
+        let inboxes = HostMappedBuffer::alloc_zeroed_wc(base, inbox_bytes)?;
+        let bulk = HostMappedBuffer::alloc_zeroed_wc(base, bulk_bytes)?;
+        let bulk_dma = HostMappedBuffer::alloc_zeroed(base, bulk_dma_bytes)?;
+        let flags = HostMappedBuffer::alloc_zeroed(base, flag_bytes)?;
+        let pkts = HostMappedBuffer::alloc_zeroed_wc(base, pkt_bytes)?;
+        let dma_min_bytes: usize = std::env::var("LUNATIC_GLIMMER_DMA_MIN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(96 * 1024);
+        let mut states = Vec::with_capacity(n);
+        let mut endpoints = Vec::with_capacity(n);
+        let mut staging = Vec::with_capacity(n);
+        let mut packs = Vec::with_capacity(n);
+        for (r, ctx) in ctxs.iter().enumerate() {
+            let st = DeviceBuffer::alloc(ctx, 512)?;
+            st.zero()?;
+            let state_ptr = st.ptr();
+            states.push(st);
+            let stg = DeviceBuffer::alloc(ctx, ((n - 1) * dma_slot_bytes).max(256))?;
+            let dma_staging_ptr = stg.ptr();
+            staging.push(stg);
+            let pk = DeviceBuffer::alloc(ctx, dma_slot_bytes.max(256))?;
+            let dma_pack_ptr = pk.ptr();
+            packs.push(pk);
+            endpoints.push(GlimmerTpEndpoints {
+                rank: r,
+                n_ranks: n,
+                state_ptr,
+                inbox_ptr: inboxes.device_ptr_for(ctx)?,
+                bulk_inbox_ptr: bulk.device_ptr_for(ctx)?,
+                flags_ptr: flags.device_ptr_for(ctx)?,
+                pkts_ptr: pkts.device_ptr_for(ctx)?,
+                slot_stride_elems: small_slot,
+                bulk_slot_stride_elems: small_slot,
+                syncs_per_step,
+                dma_host_base: bulk_dma.host_ptr() as usize,
+                dma_slot_bytes,
+                dma_slot_elems: bulk_slot,
+                dma_staging_ptr,
+                dma_pack_ptr,
+                dma_min_bytes,
+            });
+        }
+        Ok(Self {
+            n_ranks: n,
+            endpoints,
+            _states: states,
+            _inboxes: inboxes,
+            _bulk: bulk,
+            _bulk_dma: bulk_dma,
+            _bulk_staging: staging,
+            _bulk_pack: packs,
+            _flags: flags,
+            _pkts: pkts,
+        })
+    }
+}
+
+// ============================ Shared helpers ============================
+
+fn gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing {name}"))?;
+    let ne: usize = t.dims.iter().product::<u64>() as usize;
+    let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
+    let mut out = vec![0.0f32; ne];
+    dequant_row(canon, g.tensor_bytes(name)?, &mut out);
+    Ok(out)
+}
+
+#[inline]
+fn q4k_scale_min(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn dequant_q4k_row_avx2(src: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let nb = out.len() / 256;
+    for b in 0..nb {
+        let s = src.as_ptr().add(b * 144);
+        let d = half::f16::from_bits(u16::from_le_bytes([*s, *s.add(1)])).to_f32();
+        let min = half::f16::from_bits(u16::from_le_bytes([*s.add(2), *s.add(3)])).to_f32();
+        let sc = std::slice::from_raw_parts(s.add(4), 12);
+        let qbase = s.add(16);
+        let obase = out.as_mut_ptr().add(b * 256);
+        for g in 0..4 {
+            let (s1, m1) = q4k_scale_min(2 * g, sc);
+            let (s2, m2) = q4k_scale_min(2 * g + 1, sc);
+            let d1v = _mm256_set1_ps(d * s1 as f32);
+            let n1v = _mm256_set1_ps(min * m1 as f32);
+            let d2v = _mm256_set1_ps(d * s2 as f32);
+            let n2v = _mm256_set1_ps(min * m2 as f32);
+            let q = qbase.add(g * 32);
+            let o = obase.add(g * 64);
+            for t in 0..4 {
+                let x = (q.add(t * 8) as *const u64).read_unaligned();
+                let xl = x & 0x0F0F_0F0F_0F0F_0F0Fu64;
+                let lo = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(xl as i64));
+                let lof = _mm256_cvtepi32_ps(lo);
+                _mm256_storeu_ps(o.add(t * 8), _mm256_sub_ps(_mm256_mul_ps(d1v, lof), n1v));
+                let xh = (x >> 4) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+                let hi = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(xh as i64));
+                let hif = _mm256_cvtepi32_ps(hi);
+                _mm256_storeu_ps(o.add(32 + t * 8), _mm256_sub_ps(_mm256_mul_ps(d2v, hif), n2v));
+            }
+        }
+    }
+}
+
+#[inline]
+fn dequant_q4k_row_fast(src: &[u8], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::OnceLock;
+        static AVX2: OnceLock<bool> = OnceLock::new();
+        let avail = *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"));
+        if avail {
+            unsafe {
+                dequant_q4k_row_avx2(src, out);
+            }
+            return;
+        }
+    }
+    dequant_q4k_row_scalar(src, out);
+}
+
+/// Fast Q4_K row dequant (bit-identical operation order to `quant::dequant_row`).
+fn dequant_q4k_row_scalar(src: &[u8], out: &mut [f32]) {
+    let nb = out.len() / 256;
+    for b in 0..nb {
+        let s = &src[b * 144..(b + 1) * 144];
+        let d = half::f16::from_bits(u16::from_le_bytes([s[0], s[1]])).to_f32();
+        let min = half::f16::from_bits(u16::from_le_bytes([s[2], s[3]])).to_f32();
+        let sc = &s[4..16];
+        let qs = &s[16..144];
+        let mut yi = b * 256;
+        let mut qo = 0usize;
+        let mut is = 0usize;
+        for _ in 0..4 {
+            let (s1, m1) = q4k_scale_min(is, sc);
+            let (s2, m2) = q4k_scale_min(is + 1, sc);
+            let d1 = d * s1 as f32;
+            let n1 = min * m1 as f32;
+            let d2 = d * s2 as f32;
+            let n2 = min * m2 as f32;
+            let q = &qs[qo..qo + 32];
+            let dst = &mut out[yi..yi + 32];
+            for l in 0..32 {
+                dst[l] = d1 * (q[l] & 0xF) as f32 - n1;
+            }
+            let dst2 = &mut out[yi + 32..yi + 64];
+            for l in 0..32 {
+                dst2[l] = d2 * (q[l] >> 4) as f32 - n2;
+            }
+            yi += 64;
+            qo += 32;
+            is += 2;
+        }
+    }
+}
+
+fn upload_f32(ctx: &Context, data: &[f32]) -> Result<DeviceBuffer> {
+    let buf = DeviceBuffer::alloc(ctx, data.len().max(1) * 4)?;
+    buf.write(0, bytemuck::cast_slice(data))?;
+    Ok(buf)
+}
+
+fn align_bytes(n: usize) -> usize {
+    (n.max(1) + 255) & !255
+}
+
+pub(crate) struct GlTiledW {
+    pub codes: DeviceBuffer,
+    pub params: DeviceBuffer,
+    // Zero for ordinary Q4_K. Otherwise one plus the smallest FP16 d bit pattern.
+    compact_base: i32,
+}
+
+struct GlTiledLayer {
+    wq: Option<GlTiledW>,
+    wk: Option<GlTiledW>,
+    wv: Option<GlTiledW>,
+    wgate: Option<GlTiledW>,
+    wo: Option<GlTiledW>,
+    wff_gate: Option<GlTiledW>,
+    wff_up: Option<GlTiledW>,
+    wff_down: Option<GlTiledW>,
+}
+
+pub struct GlLayerW {
+    wq: QscLinear,
+    wk: QscLinear,
+    wv: QscLinear,
+    wgate: QscLinear,
+    wo: QscLinear,
+    wff_gate: QscLinear,
+    wff_up: QscLinear,
+    wff_down: QscLinear,
+    attn_norm: DeviceBuffer,
+    post_attn_norm: DeviceBuffer,
+    ffn_norm: DeviceBuffer,
+    post_ffn_norm: DeviceBuffer,
+    qk_norms: DeviceBuffer,
+    tiled: Option<GlTiledLayer>,
+}
+
+/// Muse INT4 exports often repeat the same (scale=1, odd min) pair
+/// across all eight K32 groups. Encode those headers *losslessly*, only
+/// if the entire matrix qualifies. Keep both FP16 fields as integer bits:
+/// 13-bit delta from the matrix minimum, 14-bit minimum scale, 5-bit min/2.
+fn compact_q4k_headers(headers: &[u8]) -> Option<(i32, Vec<u8>)> {
+    let mut lo = u16::MAX;
+    let mut hi = 0;
+    for h in headers.chunks_exact(16) {
+        let d = u16::from_le_bytes([h[0], h[1]]);
+        let min = h[8] & 63;
+        if d >= 0x7c00 || h[3] >= 64 || min & 1 == 0 || h[4..8] != [1; 4]
+            || h[8..12] != [min | ((min >> 4) << 6); 4] || h[12..16] != [(min << 4) | 1; 4]
+        {
+            return None;
+        }
+        lo = lo.min(d);
+        hi = hi.max(d);
+    }
+    if lo > hi || hi - lo >= 8192 {
+        return None;
+    }
+    let mut packed = Vec::with_capacity(headers.len() / 4);
+    for h in headers.chunks_exact(16) {
+        let d = u16::from_le_bytes([h[0], h[1]]);
+        let m = u16::from_le_bytes([h[2], h[3]]);
+        let word = (d - lo) as u32 | ((m as u32) << 13) | (((h[8] as u32 & 63) >> 1) << 27);
+        packed.extend_from_slice(&word.to_le_bytes());
+    }
+    Some((lo as i32 + 1, packed))
+}
+
+/// Layout: codes `[tile][blk256][row][128B]`, immutable params 4 or 16 bytes per block.
+/// Mutable shortlists always use 16 bytes, as replacement rows may not qualify.
+pub(crate) fn build_tiled_q4k(
+    ctx: &Context,
+    codes: &[u8],
+    params: &[u8],
+    rows: usize,
+    cols: usize,
+    immutable: bool,
+) -> Result<GlTiledW> {
+    ensure!(
+        cols % 256 == 0 && rows > 0,
+        "tiled Q4_K requires cols % 256 == 0 (rows={rows}, cols={cols})"
+    );
+    let blocks = cols / 256;
+    let tiles = rows.div_ceil(64);
+    let tile_c = 64 * blocks * 128;
+    let tile_p = 64 * blocks * 16;
+    ensure!(codes.len() >= rows * blocks * 128, "tiled codes slice too short");
+    ensure!(params.len() >= rows * blocks * 16, "tiled params slice too short");
+    let mut tc = vec![0u8; tiles * tile_c];
+    let mut tp = vec![0u8; tiles * tile_p];
+    let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(1, 16).min(tiles);
+    let chunk_tiles = tiles.div_ceil(n_thr);
+    std::thread::scope(|scope| {
+        let mut cres: &mut [u8] = &mut tc;
+        let mut pres: &mut [u8] = &mut tp;
+        for tid in 0..n_thr {
+            let t0 = tid * chunk_tiles;
+            if t0 >= tiles {
+                break;
+            }
+            let nt = (tiles - t0).min(chunk_tiles);
+            let (cpart, crest) = cres.split_at_mut(nt * tile_c);
+            cres = crest;
+            let (ppart, prest) = pres.split_at_mut(nt * tile_p);
+            pres = prest;
+            scope.spawn(move || {
+                for ti in 0..nt {
+                    let tile = t0 + ti;
+                    let dc_tile = &mut cpart[ti * tile_c..(ti + 1) * tile_c];
+                    let dp_tile = &mut ppart[ti * tile_p..(ti + 1) * tile_p];
+                    for blk in 0..blocks {
+                        for r in 0..64 {
+                            let gr = tile * 64 + r;
+                            if gr >= rows {
+                                break;
+                            }
+                            let dc = (blk * 64 + r) * 128;
+                            let sc = (gr * blocks + blk) * 128;
+                            dc_tile[dc..dc + 128].copy_from_slice(&codes[sc..sc + 128]);
+                            let dp = (blk * 64 + r) * 16;
+                            let sp = (gr * blocks + blk) * 16;
+                            dp_tile[dp..dp + 16].copy_from_slice(&params[sp..sp + 16]);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    ctx.bind()?;
+    let codes_b = crate::weights::upload_bytes(ctx, &tc)?;
+    let (compact_base, headers) = if immutable && rows % 64 == 0 {
+        compact_q4k_headers(&tp).unwrap_or((0, tp))
+    } else {
+        (0, tp)
+    };
+    let params_b = crate::weights::upload_bytes(ctx, &headers)?;
+    Ok(GlTiledW { codes: codes_b, params: params_b, compact_base })
+}
+
+fn upload_gl_weight(
+    ctx: &Context,
+    sc: &Sidecar,
+    name: &str,
+    row0: usize,
+    n_rows: usize,
+    col0: usize,
+    n_cols: usize,
+    want_tiled: bool,
+) -> Result<(QscLinear, Option<GlTiledW>)> {
+    let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+    let total_cols = e.dims[0] as usize;
+    let (canon, c_bytes, p_bytes) =
+        crate::qsc_cuda::slice_qsc_submatrix_host(sc, e, total_cols, row0, n_rows, col0, n_cols)?;
+    let tiled = if want_tiled && canon == Canonical::Q4K && nelems_ok(n_cols) && !p_bytes.is_empty() {
+        build_tiled_q4k(ctx, &c_bytes, &p_bytes, n_rows, n_cols, true).ok()
+    } else {
+        None
+    };
+    let w = if tiled.is_some() {
+        // Tiled layout is the sole resident copy; keep a tiny metadata-only QscLinear for dispatch.
+        QscLinear::from_host_streams(ctx, canon, &[0u8; 16], &[], n_rows, n_cols, None)?
+    } else {
+        QscLinear::from_host_streams(ctx, canon, &c_bytes, &p_bytes, n_rows, n_cols, None)?
+    };
+    Ok((w, tiled))
+}
+
+#[inline]
+fn nelems_ok(cols: usize) -> bool {
+    cols % 256 == 0
+}
+
+fn upload_tiled_slice_only(
+    ctx: &Context,
+    sc: &Sidecar,
+    name: &str,
+    row0: usize,
+    n_rows: usize,
+    col0: usize,
+    n_cols: usize,
+) -> Result<Option<GlTiledW>> {
+    let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+    let total_cols = e.dims[0] as usize;
+    let (canon, c_bytes, p_bytes) =
+        crate::qsc_cuda::slice_qsc_submatrix_host(sc, e, total_cols, row0, n_rows, col0, n_cols)?;
+    if canon == Canonical::Q4K && nelems_ok(n_cols) && !p_bytes.is_empty() {
+        Ok(build_tiled_q4k(ctx, &c_bytes, &p_bytes, n_rows, n_cols, true).ok())
+    } else {
+        Ok(None)
+    }
+}
+
+pub struct GlimmerScratch {
+    raw_emb: DeviceBuffer, // f32 [cap, H]
+    h: DeviceBuffer,       // f32 [cap, H]
+    xn_bf16: DeviceBuffer, // bf16 [cap, H]
+    xn_q8: DeviceBuffer,   // i8 [cap, H]
+    xn_ds: DeviceBuffer,   // float2 [cap, H/16]
+    q_raw: DeviceBuffer,   // f32 [cap, q_dim_local]
+    k_raw: DeviceBuffer,   // f32 [cap, kv_dim_local]
+    v_raw: DeviceBuffer,   // f32 [cap, kv_dim_local]
+    gate_f32: DeviceBuffer, // f32 [cap, q_dim_local]
+    attn_part_o: DeviceBuffer,
+    attn_part_ml: DeviceBuffer,
+    attn_out_bf16: DeviceBuffer,
+    attn_out_q8: DeviceBuffer,
+    attn_out_ds: DeviceBuffer,
+    y_f32: DeviceBuffer,  // f32 [cap, H]
+    y_bf16: DeviceBuffer, // bf16 [cap, H]
+    ff_gate: DeviceBuffer, // f32 [cap, n_ff_local]
+    ff_up: DeviceBuffer,   // f32 [cap, n_ff_local]
+    ff_bf16: DeviceBuffer, // bf16 [cap, n_ff_local]
+    ff_q8: DeviceBuffer,   // i8 [cap, n_ff_local]
+    ff_ds: DeviceBuffer,   // float2 [cap, n_ff_local/16]
+    gemm_partials: DeviceBuffer, // f32 split-K partial planes for M<=16 verify GEMM
+    logits: DeviceBuffer,  // f32 [16, local_vocab]
+    arg_part_vals: DeviceBuffer, // f32 [16 * 64]
+    arg_part_idxs: DeviceBuffer, // i32 [16 * 64]
+    argmax: DeviceBuffer,  // i32 [16]
+    frame: DeviceBuffer,   // position, M, tree flag, 16 ancestor masks
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GlimmerHead {
+    Skip,
+    LastArgmax,
+    AllArgmax,
+    LastLogits,
+    AllLogits,
+}
+
+pub struct GlimmerRank {
+    pub dev: Device,
+    pub sm: Sm,
+    pub ctx: Context,
+    pub stream: Stream,
+    pub kernels: Kernels,
+    pub full_cfg: GlimmerCudaConfig,
+    pub shard: GlimmerShard,
+    pub g: Arc<Gguf>,
+    pub ctx_cap: usize,
+    pub chunk: usize,
+    pub swa_ring_len: usize,
+    pub kv_swa: DeviceBuffer,
+    pub kv_glob: DeviceBuffer,
+    pub layers: Vec<GlLayerW>,
+    pub out_norm: DeviceBuffer,
+    pub w_output: QscLinear,
+    tiled_output: Option<GlTiledW>,
+    pub scratch: GlimmerScratch,
+    pub tp: Option<GlimmerTpEndpoints>,
+    pipeline: Option<PrefillPipeline>,
+    pub tap_buf: u64,
+    pub tap_layers: Vec<usize>,
+    pub tap_n_taps: usize,
+    pub graph_m1: Option<GraphExec>,
+    pub m1_warmed: bool,
+    pub graph_verify: HashMap<usize, GraphExec>,
+    pub verify_warmed: HashMap<usize, bool>,
+    pub no_graph: bool,
+    pub free_before: usize,
+    host_emb: Vec<f32>,
+}
+
+impl GlimmerRank {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        dev: Device,
+        g: Arc<Gguf>,
+        sc: &Sidecar,
+        full_cfg: GlimmerCudaConfig,
+        shard: GlimmerShard,
+        ctx_len: usize,
+        chunk: usize,
+        tp: Option<GlimmerTpEndpoints>,
+        free_before: usize,
+    ) -> Result<Self> {
+        let ctx = Context::primary(&dev)?;
+        ctx.bind()?;
+        let sm = dev.sm()?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let stream = Stream::new(&ctx, 0)?;
+
+        let h = full_cfg.n_embd as usize;
+        let nh = shard.n_head;
+        let nkv = shard.n_kv;
+        let hd = full_cfg.head_dim as usize;
+        let q_dim_local = nh * hd;
+        let kv_dim_local = nkv * hd;
+        let n_layer = full_cfg.n_layer as usize;
+        let ctx_aligned = ctx_len.next_multiple_of(64).max(64);
+        let chunk = chunk.max(GLIMMER_MAX_SMALL_M).min(ctx_aligned);
+        let pipeline = if tp.is_some() && chunk >= PIPELINE_MIN_ROWS {
+            Some(PrefillPipeline::new(&ctx)?)
+        } else {
+            None
+        };
+        let swa_ring_len = full_cfg.n_swa as usize + chunk;
+        let kv_u32_per_tok = 2 * nkv * 64; // F16 packed (2 heads * 128 dims / 2)
+        let swa_bytes = (full_cfg.n_swa_layers() * swa_ring_len * kv_u32_per_tok * 4).max(256);
+        let glob_bytes = (full_cfg.n_global_layers() * ctx_aligned * kv_u32_per_tok * 4).max(256);
+        let kv_swa = DeviceBuffer::alloc(&ctx, swa_bytes)?;
+        let kv_glob = DeviceBuffer::alloc(&ctx, glob_bytes)?;
+
+        // ---- weights ----
+        // Tiled Q4_K layout is the sole resident layer-weight copy (no VRAM duplication):
+        // verify (m<=16), M=1 decode and prefill all dispatch through tiled kernels.
+        let want_tiled = std::env::var("LUNATIC_GLIMMER_TILED").ok().as_deref() != Some("0");
+        let mut layers = Vec::with_capacity(n_layer);
+        for l in 0..n_layer {
+            let nm = |s: &str| format!("blk.{l}.{s}.weight");
+            let (wq, tq) = upload_gl_weight(
+                &ctx, sc, &nm("attn_q"), shard.q_head0 * hd, q_dim_local, 0, h, want_tiled,
+            )?;
+            let (wgate, tgate) = upload_gl_weight(
+                &ctx, sc, &nm("attn_gate"), shard.q_head0 * hd, q_dim_local, 0, h, want_tiled,
+            )?;
+            let (wk, tk) = upload_gl_weight(
+                &ctx, sc, &nm("attn_k"), shard.kv_head0 * hd, kv_dim_local, 0, h, want_tiled,
+            )?;
+            let (wv, tv) = upload_gl_weight(
+                &ctx, sc, &nm("attn_v"), shard.kv_head0 * hd, kv_dim_local, 0, h, want_tiled,
+            )?;
+            let (wo, two) = upload_gl_weight(
+                &ctx, sc, &nm("attn_output"), 0, h, shard.q_head0 * hd, q_dim_local, want_tiled,
+            )?;
+            let (wff_gate, tff_gate) = upload_gl_weight(
+                &ctx, sc, &nm("ffn_gate"), shard.ff_off, shard.n_ff, 0, h, want_tiled,
+            )?;
+            let (wff_up, tff_up) = upload_gl_weight(
+                &ctx, sc, &nm("ffn_up"), shard.ff_off, shard.n_ff, 0, h, want_tiled,
+            )?;
+            let (wff_down, tff_down) = upload_gl_weight(
+                &ctx, sc, &nm("ffn_down"), 0, h, shard.ff_off, shard.n_ff, want_tiled,
+            )?;
+            let tiled = if want_tiled
+                && (tq.is_some()
+                    || tgate.is_some()
+                    || tk.is_some()
+                    || tv.is_some()
+                    || two.is_some()
+                    || tff_gate.is_some()
+                    || tff_up.is_some()
+                    || tff_down.is_some())
+            {
+                Some(GlTiledLayer {
+                    wq: tq,
+                    wk: tk,
+                    wv: tv,
+                    wgate: tgate,
+                    wo: two,
+                    wff_gate: tff_gate,
+                    wff_up: tff_up,
+                    wff_down: tff_down,
+                })
+            } else {
+                None
+            };
+            let attn_norm = upload_f32(&ctx, &gguf_f32(&g, &nm("attn_norm"))?)?;
+            let post_attn_norm = upload_f32(&ctx, &gguf_f32(&g, &nm("post_attention_norm"))?)?;
+            let ffn_norm = upload_f32(&ctx, &gguf_f32(&g, &nm("ffn_norm"))?)?;
+            let post_ffn_norm = upload_f32(&ctx, &gguf_f32(&g, &nm("post_ffw_norm"))?)?;
+            let mut qkn = gguf_f32(&g, &nm("attn_q_norm"))?;
+            ensure!(qkn.len() == 128, "attn_q_norm must be 128 wide");
+            qkn.extend(gguf_f32(&g, &nm("attn_k_norm"))?);
+            let qk_norms = upload_f32(&ctx, &qkn)?;
+            layers.push(GlLayerW {
+                wq,
+                wk,
+                wv,
+                wgate,
+                wo,
+                wff_gate,
+                wff_up,
+                wff_down,
+                attn_norm,
+                post_attn_norm,
+                ffn_norm,
+                post_ffn_norm,
+                qk_norms,
+                tiled,
+            });
+        }
+        let out_norm = upload_f32(&ctx, &gguf_f32(&g, "output_norm.weight")?)?;
+        let w_output = QscLinear::upload_submatrix(
+            &ctx,
+            sc,
+            "output.weight",
+            shard.vocab_offset,
+            shard.local_vocab,
+            0,
+            h,
+            None,
+            false,
+        )?;
+        let tiled_output = if want_tiled {
+            let out_bytes = shard.local_vocab.div_ceil(64) * 64 * (h / 256) * 144;
+            let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+            if free_now > out_bytes.saturating_add(1usize << 30) {
+                upload_tiled_slice_only(
+                    &ctx,
+                    sc,
+                    "output.weight",
+                    shard.vocab_offset,
+                    shard.local_vocab,
+                    0,
+                    h,
+                )?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // ---- scratch ----
+        let cap = chunk;
+        let alloc = |bytes: usize| DeviceBuffer::alloc(&ctx, align_bytes(bytes));
+        let scratch = GlimmerScratch {
+            raw_emb: alloc(cap * h * 4)?,
+            h: alloc(cap * h * 4)?,
+            xn_bf16: alloc(cap * h * 2)?,
+            xn_q8: alloc(cap * h)?,
+            xn_ds: alloc(cap * (h / 16) * 8)?,
+            q_raw: alloc(cap * q_dim_local * 4)?,
+            k_raw: alloc(cap * kv_dim_local * 4)?,
+            v_raw: alloc(cap * kv_dim_local * 4)?,
+            gate_f32: alloc(cap * q_dim_local * 4)?,
+            attn_part_o: alloc(GLIMMER_MAX_SMALL_M * GLIMMER_MAX_SMALL_M * nh * 128 * 4)?,
+            attn_part_ml: alloc(GLIMMER_MAX_SMALL_M * GLIMMER_MAX_SMALL_M * nh * 8)?,
+            attn_out_bf16: alloc(cap * q_dim_local * 2)?,
+            attn_out_q8: alloc(cap * q_dim_local)?,
+            attn_out_ds: alloc(cap * (q_dim_local / 16) * 8)?,
+            y_f32: alloc(cap * h * 4)?,
+            y_bf16: alloc(cap * h * 2)?,
+            ff_gate: alloc(cap * shard.n_ff * 4)?,
+            ff_up: alloc(cap * shard.n_ff * 4)?,
+            ff_bf16: alloc(cap * shard.n_ff * 2)?,
+            ff_q8: alloc(cap * shard.n_ff)?,
+            ff_ds: alloc(cap * (shard.n_ff / 16) * 8)?,
+            gemm_partials: alloc(64 << 20)?,
+            logits: alloc(GLIMMER_MAX_SMALL_M * shard.local_vocab * 4)?,
+            arg_part_vals: alloc(GLIMMER_MAX_SMALL_M * 64 * 4)?,
+            arg_part_idxs: alloc(GLIMMER_MAX_SMALL_M * 64 * 4)?,
+            argmax: alloc(GLIMMER_MAX_SMALL_M * 4)?,
+            frame: alloc(19 * 4)?,
+        };
+
+        let no_graph = std::env::var("LUNATIC_GLIMMER_NO_GRAPH").ok().as_deref() == Some("1");
+        Ok(Self {
+            dev,
+            sm,
+            ctx,
+            stream,
+            kernels,
+            full_cfg,
+            shard,
+            g,
+            ctx_cap: ctx_aligned,
+            chunk,
+            swa_ring_len,
+            kv_swa,
+            kv_glob,
+            layers,
+            out_norm,
+            w_output,
+            tiled_output,
+            scratch,
+            tp,
+            pipeline,
+            tap_buf: 0,
+            tap_layers: Vec::new(),
+            tap_n_taps: 0,
+            graph_m1: None,
+            m1_warmed: false,
+            graph_verify: HashMap::new(),
+            verify_warmed: HashMap::new(),
+            no_graph,
+            free_before,
+            host_emb: vec![0.0f32; cap * h],
+        })
+    }
+
+    fn tree_inv_temp(&self) -> Option<f32> {
+        // TP's BF16/FP8 reductions change the features seen by the drafter.
+        // A slightly sharper ranking worked better with those features.
+        (self.sm.cc_num() == 86 && matches!(self.shard.gqa, 8 | 16)
+            && std::env::var("LUNATIC_GLIMMER_TREE").as_deref() != Ok("0"))
+            .then_some(if self.shard.tp == 1 { 0.55 } else { 0.575 })
+    }
+
+    pub fn set_dflash_taps(&mut self, ptr: u64, target_layers: Vec<usize>) {
+        self.tap_buf = ptr;
+        self.tap_n_taps = target_layers.len().max(1);
+        self.tap_layers = target_layers;
+        self.graph_m1 = None;
+        self.m1_warmed = false;
+        self.graph_verify.clear();
+        self.verify_warmed.clear();
+    }
+
+    pub fn clear_graphs(&mut self) {
+        self.graph_m1 = None;
+        self.m1_warmed = false;
+        self.graph_verify.clear();
+        self.verify_warmed.clear();
+    }
+
+    pub fn device_name(&self) -> String {
+        self.dev.name().unwrap_or_else(|_| "CUDA".to_string())
+    }
+
+    pub fn vram_used_bytes(&self) -> usize {
+        let (free_now, total) = self.ctx.mem_info().unwrap_or((0, 0));
+        if self.free_before > free_now {
+            self.free_before - free_now
+        } else {
+            total.saturating_sub(free_now)
+        }
+    }
+
+    /// Dequantize `tokens` embedding rows from the host GGUF into `scratch.raw_emb` (f32 `[m, H]`).
+    pub fn upload_embeds(&mut self, tokens: &[u32]) -> Result<()> {
+        let m = tokens.len();
+        let h = self.full_cfg.n_embd as usize;
+        let chunk = self.chunk;
+        ensure!(m <= chunk, "upload_embeds m={m} > chunk={chunk}");
+        let t = self
+            .g
+            .tensors
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .context("missing token_embd.weight")?;
+        let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
+        let cols = t.dims[0] as usize;
+        ensure!(cols == h, "token_embd cols {cols} != H {h}");
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let row_bytes = (cols / be) * bb;
+        let raw = self.g.tensor_bytes("token_embd.weight")?;
+        let dst = &mut self.host_emb[..m * h];
+        // Reuse the projection scratch before the first layer. A block-16
+        // verify then uploads 59,904 bytes instead of 425,984 bytes.
+        if (2..=GLIMMER_MAX_SMALL_M).contains(&m) && canon == Canonical::Q4K && h % 256 == 0
+            && m * row_bytes <= self.scratch.gemm_partials.len()
+        {
+            let packed = &mut bytemuck::cast_slice_mut::<f32, u8>(dst)[..m * row_bytes];
+            for (&tok, row) in tokens.iter().zip(packed.chunks_exact_mut(row_bytes)) {
+                let b = tok as usize * row_bytes;
+                row.copy_from_slice(raw.get(b..b + row_bytes).context("token_embd row out of range")?);
+            }
+            self.ctx.bind()?;
+            let s = &self.scratch;
+            s.gemm_partials.write_async(0, packed, &self.stream)?;
+            let mut args = GlimmerEmbArgs {
+                raw_emb: s.gemm_partials.ptr(), h: s.raw_emb.ptr(), ..Default::default()
+            };
+            let cfg = LaunchConfig::new([(m * h / 256) as u32, 1, 1], [256, 1, 1], &self.stream);
+            unsafe { self.kernels.launch("gl_unpack_embedding_q4k", &cfg, &mut args)?; }
+            return Ok(());
+        }
+        let max_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(1, 16);
+        let n_thr = m.div_ceil(4).clamp(1, max_thr);
+        let fast_q4k = canon == Canonical::Q4K && h % 256 == 0;
+        let deq_row = |tok: u32, out: &mut [f32]| -> Result<()> {
+            let b = tok as usize * row_bytes;
+            ensure!(b + row_bytes <= raw.len(), "token_embd row {tok} out of range");
+            if fast_q4k {
+                dequant_q4k_row_fast(&raw[b..b + row_bytes], out);
+            } else {
+                dequant_row(canon, &raw[b..b + row_bytes], out);
+            }
+            Ok(())
+        };
+        if m <= 16 || n_thr <= 1 {
+            for (i, &tok) in tokens.iter().enumerate() {
+                deq_row(tok, &mut dst[i * h..(i + 1) * h])?;
+            }
+        } else {
+            let chunk_r = m.div_ceil(n_thr).max(1);
+            let res: Result<()> = std::thread::scope(|scope| {
+                let mut rest = dst;
+                let mut err: Option<anyhow::Error> = None;
+                let mut handles = Vec::new();
+                for tid in 0..n_thr {
+                    let r0 = tid * chunk_r;
+                    if r0 >= m {
+                        break;
+                    }
+                    let rc = (m - r0).min(chunk_r);
+                    let (part, next) = rest.split_at_mut(rc * h);
+                    rest = next;
+                    let toks = &tokens[r0..r0 + rc];
+                    let deq_ref = &deq_row;
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        for (i, &tok) in toks.iter().enumerate() {
+                            deq_ref(tok, &mut part[i * h..(i + 1) * h])?;
+                        }
+                        Ok(())
+                    }));
+                }
+                for hnd in handles {
+                    match hnd.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if err.is_none() {
+                                err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if err.is_none() {
+                                err = Some(anyhow::anyhow!("embedding dequant thread panicked"));
+                            }
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            });
+            res?;
+        }
+        self.ctx.bind()?;
+        self.scratch
+            .raw_emb
+            .write_async(0, bytemuck::cast_slice(&self.host_emb[..m * h]), &self.stream)?;
+        Ok(())
+    }
+
+    fn write_frame(&self, pos: usize, m: usize) -> Result<()> {
+        let fr = [pos as i32, m as i32, 0i32, 0i32, 0, 0, 0, 0];
+        self.scratch.frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)
+    }
+
+    fn gl_attn_common(&self, l: usize, m: usize, split_k: i32) -> GlimmerQ4kAttnArgs {
+        let cfg = &self.full_cfg;
+        let sh = self.shard;
+        let is_swa = cfg.is_swa[l];
+        let (kv_ptr, kv_len) = if is_swa {
+            (self.kv_swa.ptr(), self.swa_ring_len as i32)
+        } else {
+            (self.kv_glob.ptr(), self.ctx_cap as i32)
+        };
+        GlimmerQ4kAttnArgs {
+            q: self.scratch.q_raw.ptr(),
+            k_in: self.scratch.k_raw.ptr(),
+            v_in: self.scratch.v_raw.ptr(),
+            qk_norms: self.layers[l].qk_norms.ptr(),
+            kv_cache: kv_ptr,
+            part_o: self.scratch.attn_part_o.ptr(),
+            part_ml: self.scratch.attn_part_ml.ptr(),
+            out_bf16: self.scratch.attn_out_bf16.ptr(),
+            out_q8: self.scratch.attn_out_q8.ptr(),
+            out_ds: self.scratch.attn_out_ds.ptr(),
+            gate: self.scratch.gate_f32.ptr(),
+            frame: self.scratch.frame.ptr(),
+            m: m as i32,
+            n_head: sh.n_head as i32,
+            n_kv: sh.n_kv as i32,
+            layer_slot: if is_swa {
+                (0..l).filter(|&j| cfg.is_swa[j]).count() as i32
+            } else {
+                (0..l).filter(|&j| !cfg.is_swa[j]).count() as i32
+            },
+            kv_len,
+            n_swa: if is_swa { cfg.n_swa as i32 } else { 0 },
+            split_k,
+            flags: (u32::from(is_swa) | (u32::from(cfg.use_rope[l]) << 1)) as i32,
+            eps: cfg.rms_eps,
+            rope_base: cfg.rope_base,
+            scale: 1.0f32 / (cfg.head_dim as f32).sqrt(),
+            _pad: 0,
+            q_src: 0,
+            q_split: 1,
+            k_split: 1,
+            v_split: 1,
+            gate_split: 1,
+        }
+    }
+
+    /// Dedicated Q4_K M<=16 verify GEMM (`gl_gemm_q4k_m16` / tiled variant) with split-K across K.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gemm_m16_into_buf(
+        &self,
+        w: &QscLinear,
+        tw: Option<&GlTiledW>,
+        m: usize,
+        out_ptr: u64,
+        x_q8: u64,
+        x_ds: u64,
+        out_bf16: bool,
+    ) -> Result<()> {
+        launch_q4k_m16_into_impl(
+            &self.kernels,
+            &self.stream,
+            w,
+            tw,
+            m,
+            out_ptr,
+            x_q8,
+            x_ds,
+            self.scratch.gemm_partials.ptr(),
+            self.scratch.gemm_partials.len(),
+            out_bf16,
+        )?;
+        Ok(())
+    }
+
+    fn launch_tiled_m1(
+        &self,
+        w: &QscLinear,
+        tw: &GlTiledW,
+        out_ptr: u64,
+        x_q8: u64,
+        x_ds: u64,
+        out_bf16: bool,
+    ) -> Result<()> {
+        let n = w.rows;
+        let k = w.cols;
+        let tiles = n.div_ceil(64).max(1);
+        let split = self.tiled_m1_split(w);
+        let mut a = GlimmerGemmArgs {
+            codes: tw.codes.ptr(),
+            params: tw.params.ptr(),
+            compact_base: tw.compact_base,
+            x_q8,
+            x_ds,
+            out: out_ptr,
+            partials: self.scratch.gemm_partials.ptr(),
+            n: n as i32,
+            k: k as i32,
+            m: 1,
+            split_k: split as i32,
+            out_is_bf16: i32::from(out_bf16 && split == 1),
+        };
+        unsafe {
+            self.kernels.launch(
+                "gl_gemv_q4k_m1_tiled",
+                &LaunchConfig::new([tiles as u32, split as u32, 1], [128, 1, 1], &self.stream),
+                &mut a,
+            )?;
+        }
+        if split > 1 {
+            let mut ra = QscSplitKReduceArgs {
+                partials: self.scratch.gemm_partials.ptr(),
+                out: out_ptr,
+                total_elems: n as i32,
+                split_k: split as i32,
+                mode: if out_bf16 { 0 } else { 1 },
+                unpadded_n: 0,
+                n: n as i32,
+                softcap: 0.0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "qsc_splitk_reduce_f32",
+                    &LaunchConfig::new([(n as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
+                    &mut ra,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_tiled_prefill(
+        &self,
+        w: &QscLinear,
+        tw: &GlTiledW,
+        m: usize,
+        out_ptr: u64,
+        x_q8: u64,
+        x_ds: u64,
+        mode: i32,
+        plan_m: usize,
+    ) -> Result<()> {
+        let gm = (m as u32).div_ceil(128);
+        let plan_gm = plan_m.div_ceil(128);
+        let gn = (w.rows as u32).div_ceil(128);
+        let smc = self.kernels.sm_count.max(1) as usize;
+        let n_b128 = (w.cols / 128).max(1);
+        let max_sk = (n_b128 / 2).clamp(1, 16);
+        let tiles = plan_gm * gn as usize;
+        let target = if plan_gm == 1 { smc * 2 } else { smc };
+        let mut split = if tiles < target {
+            target.div_ceil(tiles).clamp(1, max_sk)
+        } else {
+            1
+        };
+        if split > 1 {
+            let cap_floats = self.scratch.gemm_partials.len() / 4;
+            let per_split = plan_m.saturating_mul(w.rows);
+            if per_split > 0 {
+                split = split.min((cap_floats / per_split).max(1));
+            }
+        }
+        let use_partials = split > 1;
+        let k_out = if use_partials {
+            self.scratch.gemm_partials.ptr()
+        } else {
+            out_ptr
+        };
+        let mut la = QscLinearArgs {
+            codes: tw.codes.ptr(),
+            params: tw.params.ptr(),
+            x: x_q8,
+            x_q8_ds: x_ds,
+            tensor_sc: 0,
+            out: k_out,
+            m: m as i32,
+            n: w.rows as i32,
+            k: w.cols as i32,
+            // Tiled prefill has a fixed Q4_K format. Negative fmt encodes
+            // the compact header base without changing the QSC ABI.
+            fmt: if tw.compact_base > 0 { -tw.compact_base } else { w.fmt },
+            mode: mode | ((split as i32) << 8),
+            softcap: 0.0,
+            unpadded_n: 0,
+            x_is_q8: 1,
+        };
+        // Keep the 128-row split heuristic above: changing it changes the
+        // accumulation tree. The 64-row kernel only changes CTA ownership.
+        let (kernel, grid_m) = if self.kernels.sm.cc_num() == 86
+            && w.rows % 128 == 0
+            && m.saturating_mul(w.cols) <= i32::MAX as usize
+            && matches!(mode, 0 | 1)
+        {
+            let name = if tw.compact_base > 0 { "gl_prefill_q4k_compact_64x128" } else { "gl_prefill_q4k_64x128" };
+            (name, (m as u32).div_ceil(64))
+        } else if gm == 1 {
+            ("qsc_gemm_imma32_q4k_tiled_short_128x128", gm)
+        } else {
+            ("qsc_gemm_imma32_q4k_tiled_128x128", gm)
+        };
+        unsafe {
+            self.kernels.launch(
+                kernel,
+                &LaunchConfig::new([grid_m, gn, split as u32], [256, 1, 1], &self.stream),
+                &mut la,
+            )?;
+        }
+        if use_partials {
+            let total = m * w.rows;
+            let mut ra = QscSplitKReduceArgs {
+                partials: self.scratch.gemm_partials.ptr(),
+                out: out_ptr,
+                total_elems: total as i32,
+                split_k: split as i32,
+                mode,
+                unpadded_n: 0,
+                n: w.rows as i32,
+                softcap: 0.0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "qsc_splitk_reduce_f32",
+                    &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
+                    &mut ra,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tiled_m1_split(&self, w: &QscLinear) -> usize {
+        let target = self.kernels.sm_count.max(1) as usize * 2;
+        let fit = self.scratch.gemm_partials.len() / 4 / w.rows.max(1);
+        target.div_ceil(w.rows.div_ceil(64).max(1)).clamp(1, (w.cols / 256).min(fit).max(1))
+    }
+
+    /// Plan the entire group before launching: if any matrix isn't tiled or the
+    /// disjoint split planes don't fit, use independent projections instead.
+    fn plan_group(&self, m: usize, inputs: &[(&QscLinear, Option<&GlTiledW>, u64)]) -> Option<GlimmerGemmGroup> {
+        if !matches!(inputs.len(), 2 | 4) || m > GLIMMER_MAX_SMALL_M || !self.kernels.sm.has_imma_s8() {
+            return None;
+        }
+        let scratch = &self.scratch.gemm_partials;
+        let mut group = GlimmerGemmGroup::default();
+        let mut offset = 0usize;
+        let mut ctas = 0;
+        for (i, &(w, tw, dst)) in inputs.iter().enumerate() {
+            let t = tw?;
+            // Separate M16 kernels so the two layouts don't each reserve
+            // 15 KiB of shared memory in the same CTA.
+            if m > 1 && i > 0 && (t.compact_base > 0) != (group.proj[0].compact_base > 0) {
+                return None;
+            }
+            let split = if m == 1 {
+                self.tiled_m1_split(w)
+            } else {
+                q4k_m16_plan(&self.kernels, w, tw, m, scratch.len())?
+            };
+            let out = if split == 1 {
+                dst
+            } else {
+                let ptr = scratch.ptr() + offset as u64;
+                offset += (split * m * w.rows * 4).next_multiple_of(256);
+                if offset > scratch.len() {
+                    return None;
+                }
+                ptr
+            };
+            group.proj[i] = GlimmerGemmArgs {
+                codes: t.codes.ptr(),
+                params: t.params.ptr(),
+                compact_base: t.compact_base,
+                x_q8: self.scratch.xn_q8.ptr(),
+                x_ds: self.scratch.xn_ds.ptr(),
+                out,
+                partials: out,
+                n: w.rows as i32,
+                k: w.cols as i32,
+                m: m as i32,
+                split_k: split as i32,
+                out_is_bf16: 0,
+            };
+            ctas += split * w.rows.div_ceil(64);
+            group.end[i] = ctas as i32;
+        }
+        group.end[inputs.len()..].fill(ctas as i32);
+        Some(group)
+    }
+
+    /// Return (source, split count) for each consumer. The group owns the
+    /// split scratch until the last consumer (attention or SwiGLU) finishes.
+    fn launch_projections<const N: usize>(
+        &self,
+        m: usize,
+        inputs: [(&QscLinear, Option<&GlTiledW>, u64); N],
+    ) -> Result<[(u64, i32); N]> {
+        if let Some(mut group) = self.plan_group(m, &inputs) {
+            let kernel = if m == 1 {
+                "gl_group_q4k_m1"
+            } else if group.proj[0].compact_base > 0 {
+                "gl_group_q4k_m16_compact"
+            } else {
+                "gl_group_q4k_m16"
+            };
+            let launch = LaunchConfig::new([group.end[3] as u32, 1, 1], [128, 1, 1], &self.stream);
+            unsafe { self.kernels.launch(kernel, &launch, &mut group)?; }
+            Ok(std::array::from_fn(|i| (group.proj[i].out, group.proj[i].split_k)))
+        } else {
+            for (w, tw, out) in inputs {
+                self.launch_gemv(w, tw, m, 1, out)?;
+            }
+            Ok(inputs.map(|(_, _, out)| (out, 1)))
+        }
+    }
+
+    /// Dispatch one dense projection through tiled kernels when available (all m), else standard.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_linear_auto(
+        &self,
+        w: &QscLinear,
+        tw: Option<&GlTiledW>,
+        m: usize,
+        out_ptr: u64,
+        x_bf16: u64,
+        x_q8: u64,
+        x_ds: u64,
+        mode: i32,
+        out_bf16: bool,
+    ) -> Result<()> {
+        let can_fast = w.canonical == Canonical::Q4K
+            && (w.cols & 255) == 0
+            && self.kernels.sm.has_imma_s8()
+            && w.q6kp_lo2_off == 0
+            && w.q4kp_lo2_off == 0;
+        if let Some(t) = tw.filter(|_| can_fast) {
+            if m == 1 {
+                return self.launch_tiled_m1(w, t, out_ptr, x_q8, x_ds, out_bf16);
+            }
+            if m <= GLIMMER_MAX_SMALL_M {
+                return self.launch_gemm_m16_into_buf(w, Some(t), m, out_ptr, x_q8, x_ds, out_bf16);
+            }
+            return self.launch_tiled_prefill(w, t, m, out_ptr, x_q8, x_ds, mode, m);
+        }
+        if (2..=GLIMMER_MAX_SMALL_M).contains(&m) && can_fast {
+            return self.launch_gemm_m16_into_buf(w, None, m, out_ptr, x_q8, x_ds, out_bf16);
+        }
+        w.launch_prequant(
+            &self.kernels,
+            &self.stream,
+            x_bf16,
+            x_q8,
+            x_ds,
+            out_ptr,
+            m,
+            mode,
+            0.0,
+            0,
+        )
+    }
+
+    fn launch_gemv(
+        &self,
+        w: &QscLinear,
+        tw: Option<&GlTiledW>,
+        m: usize,
+        mode: i32,
+        out_ptr: u64,
+    ) -> Result<()> {
+        self.launch_linear_auto(
+            w,
+            tw,
+            m,
+            out_ptr,
+            self.scratch.xn_bf16.ptr(),
+            self.scratch.xn_q8.ptr(),
+            self.scratch.xn_ds.ptr(),
+            mode,
+            false,
+        )
+    }
+
+    /// Wo and FFN-down both project into disjoint token rows. On long TP
+    /// prefills, start moving each slice while the next slice computes.
+    fn project_residual(&self, m: usize, l: usize, is_ffn: bool, capture_taps: bool) -> Result<()> {
+        let lw = &self.layers[l];
+        let tl = lw.tiled.as_ref();
+        let s = &self.scratch;
+        let (w, tw, x_bf16, x_q8, x_ds) = if is_ffn {
+            (&lw.wff_down, tl.and_then(|t| t.wff_down.as_ref()),
+                s.ff_bf16.ptr(), s.ff_q8.ptr(), s.ff_ds.ptr())
+        } else {
+            (&lw.wo, tl.and_then(|t| t.wo.as_ref()),
+                s.attn_out_bf16.ptr(), s.attn_out_q8.ptr(), s.attn_out_ds.ptr())
+        };
+        let sync_idx = (2 * l + is_ffn as usize) as i32;
+        let post = |start, rows| self.launch_sublayer_post(start, rows, l, is_ffn, capture_taps, false);
+        let y = self.scratch.y_f32.ptr();
+        let Some(ep) = &self.tp else {
+            // For a two-plane projection the post-norm kernel can add both
+            // FP32 inputs directly. No intermediate reduction or copy to y.
+            if let Some(t) = tw.filter(|_| w.rows == 6656
+                && q4k_m16_plan(&self.kernels, w, tw, m, s.gemm_partials.len()) == Some(2))
+            {
+                let mut ga = GlimmerGemmArgs {
+                    codes: t.codes.ptr(), params: t.params.ptr(), x_q8, x_ds,
+                    out: y, partials: s.gemm_partials.ptr(),
+                    n: w.rows as i32, k: w.cols as i32, m: m as i32,
+                    split_k: 2, out_is_bf16: 0, compact_base: t.compact_base,
+                };
+                let cfg = LaunchConfig::new([w.rows.div_ceil(64) as u32, 2, 1], [128, 1, 1], &self.stream);
+                let kernel = if t.compact_base > 0 { "gl_gemm_q4k_m16_compact" } else { "gl_gemm_q4k_m16_tiled4" };
+                unsafe { self.kernels.launch(kernel, &cfg, &mut ga)?; }
+                return self.launch_sublayer_post(0, m, l, is_ffn, capture_taps, true);
+            }
+            self.launch_linear_auto(w, tw, m, y, x_bf16, x_q8, x_ds, 1, false)?;
+            return post(0, m);
+        };
+        let local = self.scratch.y_bf16.ptr();
+        let h = self.full_cfg.n_embd as usize;
+        // All ranks must agree on the boundaries and slot sequence, even
+        // with unequal FFN shards. TP2 benefits from wider GEMMs on short
+        // chunks. Never change a BF16 collective to FP8 (or vice versa).
+        let waves = if ep.n_ranks == 2 && m < 448 { 2 } else { MAX_DMA_WAVES };
+        let tiles = m / 64;
+        let pipe = self.pipeline.as_ref().filter(|_| {
+            m >= PIPELINE_MIN_ROWS
+                && h % 32 == 0
+                && m * h * 2 <= ep.dma_slot_bytes
+                && (tiles / waves) * 64 * h * 2 >= ep.dma_min_bytes
+                && ep.syncs_per_step > (2 * self.layers.len() * waves) as i32
+        });
+        let Some(pipe) = pipe else {
+            self.launch_linear_auto(w, tw, m, local, x_bf16, x_q8, x_ds, 0, true)?;
+            ep.allreduce_bf16(&self.kernels, &self.stream, sync_idx, local, y, m, h)?;
+            return post(0, m);
+        };
+
+        // Only communication geometry must agree across ranks. When a rank
+        // doesn't have tiled weights it may still send slices of a full GEMM.
+        let tiled = tw.filter(|_| self.kernels.sm.has_imma_s8());
+        if tiled.is_none() {
+            self.launch_linear_auto(w, tw, m, local, x_bf16, x_q8, x_ds, 0, true)?;
+        }
+        let mut start = 0;
+        let tail = (waves - 1) * tiles / waves * 64;
+        for wave in 0..waves {
+            let end = if wave + 1 == waves { m } else { (wave + 1) * tiles / waves * 64 };
+            let rows = end - start;
+            let partial = local + (start * h * 2) as u64;
+            if let Some(t) = tiled {
+                // Preserve the unsliced reduction tree, including partials capacity.
+                let x_off = start * w.cols;
+                self.launch_tiled_prefill(
+                    w, t, rows, partial, x_q8 + x_off as u64,
+                    x_ds + (x_off / 16 * 8) as u64, 0, m,
+                )?;
+            }
+            pipe.projected.record(&self.stream)?;
+            pipe.projected.wait_on(&pipe.tx)?;
+            // Number waves consecutively so the next projection's TX never
+            // overwrites the last slot still being read by a slower peer.
+            let seq = sync_idx * waves as i32 + wave as i32;
+            ensure!(ep.try_dma_allreduce(
+                &self.kernels, &pipe.tx, seq, partial, y + (start * h * 4) as u64,
+                rows, h, Some(pipe),
+            )?, "invalid Glimmer prefill DMA wave");
+            if end == tail {
+                pipe.prefix_ready.record(&pipe.rx)?;
+            }
+            start = end;
+        }
+        // Normalize the first rows while the final peer reads are in flight.
+        pipe.tail_ready.record(&pipe.rx)?;
+        pipe.prefix_ready.wait_on(&self.stream)?;
+        post(0, tail)?;
+        pipe.tail_ready.wait_on(&self.stream)?;
+        post(tail, m - tail)
+    }
+
+    fn launch_sublayer_post(
+        &self,
+        start: usize,
+        m: usize,
+        l: usize,
+        is_ffn: bool,
+        capture_taps: bool,
+        merge_pair: bool,
+    ) -> Result<()> {
+        let lw = &self.layers[l];
+        let h = self.full_cfg.n_embd as usize;
+        let (post_w, next_w) = if is_ffn {
+            let next = if l + 1 < self.layers.len() {
+                self.layers[l + 1].attn_norm.ptr()
+            } else {
+                self.out_norm.ptr()
+            };
+            (lw.post_ffn_norm.ptr(), next)
+        } else {
+            (lw.post_attn_norm.ptr(), lw.ffn_norm.ptr())
+        };
+        let mut tap_ptr = 0u64;
+        let mut tap_col = 0i32;
+        if is_ffn && capture_taps && self.tap_buf != 0 {
+            if let Some(ti) = self.tap_layers.iter().position(|&tl| tl == l + 1) {
+                tap_ptr = self.tap_buf;
+                tap_col = (ti * h) as i32;
+            }
+        }
+        let off = (start * h) as u64;
+        if tap_ptr != 0 {
+            tap_ptr += off * self.tap_n_taps as u64 * 2;
+        }
+        let mut pa = GlimmerPostArgs {
+            sub_in: if merge_pair { self.scratch.gemm_partials.ptr() } else { self.scratch.y_f32.ptr() + off * 4 },
+            h: self.scratch.h.ptr() + off * 4,
+            post_norm_w: post_w,
+            pre_norm_w: next_w,
+            out_bf16: self.scratch.xn_bf16.ptr() + off * 2,
+            out_q8: self.scratch.xn_q8.ptr() + off,
+            out_ds: self.scratch.xn_ds.ptr() + off / 16 * 8,
+            tap_out: tap_ptr,
+            m: m as i32,
+            dim: h as i32,
+            flags: 0,
+            tap_col_off: tap_col,
+            tap_row_stride: (self.tap_n_taps * h) as i32,
+            eps_post: self.full_cfg.post_norm_eps,
+            eps_pre: self.full_cfg.rms_eps,
+            _pad: 0,
+        };
+        let use_pdl = m <= 4;
+        let tpb = if h == 6656 { 512u32 } else { 256u32 };
+        unsafe {
+            self.kernels.launch(
+                if merge_pair { "gl_post_norm_pair_q8" } else { "gl_post_norm_res_pre_norm_q8" },
+                &pdl_cfg([m as u32, 1, 1], [tpb, 1, 1], &self.stream, use_pdl),
+                &mut pa,
+            )
+        }
+    }
+
+    /// Launch one full trunk forward (`m` tokens starting at `frame[0]`) and head.
+    pub fn launch_trunk(&self, m: usize, head: GlimmerHead, capture_taps: bool) -> Result<()> {
+        ensure!(m >= 1 && m <= self.chunk, "launch_trunk m={m} out of 1..={}", self.chunk);
+        let cfg = &self.full_cfg;
+        let sh = self.shard;
+        let h = cfg.n_embd as usize;
+        let use_pdl = m <= 4;
+
+        if let Some(ep) = &self.tp {
+            ep.begin_step(&self.kernels, &self.stream)?;
+        }
+
+        // 1. Embedding unweighted RMSNorm -> h, pre-attn RMSNorm -> xn q8
+        {
+            let mut ea = GlimmerEmbArgs {
+                raw_emb: self.scratch.raw_emb.ptr(),
+                h: self.scratch.h.ptr(),
+                pre_norm_w: self.layers[0].attn_norm.ptr(),
+                out_bf16: self.scratch.xn_bf16.ptr(),
+                out_q8: self.scratch.xn_q8.ptr(),
+                out_ds: self.scratch.xn_ds.ptr(),
+                m: m as i32,
+                dim: h as i32,
+                eps: cfg.rms_eps,
+                _pad: 0,
+            };
+            let tpb = if h == 6656 { 512u32 } else { 256u32 };
+            unsafe {
+                self.kernels.launch(
+                    "gl_emb_norm_q8",
+                    &pdl_cfg([m as u32, 1, 1], [tpb, 1, 1], &self.stream, use_pdl),
+                    &mut ea,
+                )?;
+            }
+        }
+
+        for l in 0..self.layers.len() {
+            let lw = &self.layers[l];
+            // 2. Q, Gate, K, V projections (split-K reductions folded into qk_norm / attention gate)
+            let tl = lw.tiled.as_ref();
+            let inputs = [
+                (&lw.wq, tl.and_then(|t| t.wq.as_ref()), self.scratch.q_raw.ptr()),
+                (&lw.wgate, tl.and_then(|t| t.wgate.as_ref()), self.scratch.gate_f32.ptr()),
+                (&lw.wk, tl.and_then(|t| t.wk.as_ref()), self.scratch.k_raw.ptr()),
+                (&lw.wv, tl.and_then(|t| t.wv.as_ref()), self.scratch.v_raw.ptr()),
+            ];
+            let split_k = if m == 1 { 32 } else if m <= GLIMMER_MAX_SMALL_M { 16 } else { 1 };
+            let mut aa = self.gl_attn_common(l, m, split_k);
+            let [q, gate, k, v] = self.launch_projections(m, inputs)?;
+            (aa.q_src, aa.q_split) = q;
+            (aa.gate, aa.gate_split) = gate;
+            (aa.k_in, aa.k_split) = k;
+            (aa.v_in, aa.v_split) = v;
+
+            // 3–4. Normalize/store QKV and attend before Wo reuses gemm_partials.
+            unsafe {
+                self.kernels.launch(
+                    "gl_q4k_qk_norm_rope_kv",
+                    &pdl_cfg([(sh.n_head + sh.n_kv) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
+                    &mut aa,
+                )?;
+                if m == 1 {
+                    self.kernels.launch(
+                        "gl_attn_decode_gqa",
+                        &pdl_cfg([sh.n_kv as u32, split_k as u32, 1], [sh.gqa.max(8) as u32 * 32, 1, 1], &self.stream, true),
+                        &mut aa,
+                    )?;
+                } else {
+                    let toks_per_cta = (128 / sh.gqa).max(1);
+                    self.kernels.launch(
+                        "gl_q4k_attn_prefill_tc",
+                        &LaunchConfig::new(
+                            [m.div_ceil(toks_per_cta) as u32, sh.n_kv as u32, split_k as u32],
+                            [256, 1, 1],
+                            &self.stream,
+                        ),
+                        &mut aa,
+                    )?;
+                }
+                if split_k > 1 {
+                    self.kernels.launch(
+                        if split_k == 16 && aa.gate_split == 2 {
+                            "gl_attn_merge16_gate2_q8"
+                        } else {
+                            "gl_q4k_attn_reduce_gate_q8"
+                        },
+                        &pdl_cfg([sh.n_head as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
+                        &mut aa,
+                    )?;
+                }
+            }
+
+            // 5. Output projection Wo + post-attn norm/residual/pre-norm (+ TP allreduce)
+            self.project_residual(m, l, false, false)?;
+
+            // 6. FFN gate/up + SwiGLU
+            {
+                let [(gate, split_k), (up, up_split)] = self.launch_projections(m, [
+                    (&lw.wff_gate, tl.and_then(|t| t.wff_gate.as_ref()), self.scratch.ff_gate.ptr()),
+                    (&lw.wff_up, tl.and_then(|t| t.wff_up.as_ref()), self.scratch.ff_up.ptr()),
+                ])?;
+                ensure!(split_k == up_split, "Glimmer FFN gate/up split mismatch");
+                let mut sw = GlimmerSwigluArgs {
+                    gate,
+                    up,
+                    split_k,
+                    out_bf16: self.scratch.ff_bf16.ptr(),
+                    out_q8: self.scratch.ff_q8.ptr(),
+                    out_ds: self.scratch.ff_ds.ptr(),
+                    dim: sh.n_ff as i32,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "gl_q4k_swiglu_q8",
+                        &pdl_cfg(
+                            [((sh.n_ff / 256).max(1)) as u32, m as u32, 1],
+                            [256, 1, 1],
+                            &self.stream,
+                            use_pdl,
+                        ),
+                        &mut sw,
+                    )?;
+                }
+            }
+
+            // 7. FFN down + post-ffn norm/residual/pre-norm (+ optional DFlash tap + TP allreduce)
+            self.project_residual(m, l, true, capture_taps)?;
+        }
+
+        // 8. LM head + optional argmax
+        self.launch_head(m, head)?;
+        Ok(())
+    }
+
+    fn launch_head(&self, m: usize, head: GlimmerHead) -> Result<()> {
+        let (row_off, rows, want_argmax, write_logits) = match head {
+            GlimmerHead::Skip => return Ok(()),
+            GlimmerHead::LastArgmax => (m - 1, 1usize, true, true),
+            GlimmerHead::AllArgmax => (0, m, true, true),
+            GlimmerHead::LastLogits => (m - 1, 1, false, true),
+            GlimmerHead::AllLogits => (0, m, false, true),
+        };
+        let h = self.full_cfg.n_embd as usize;
+        let x_bf16 = self.scratch.xn_bf16.ptr() + (row_off * h * 2) as u64;
+        let x_q8 = self.scratch.xn_q8.ptr() + (row_off * h) as u64;
+        let x_ds = self.scratch.xn_ds.ptr() + (row_off * (h / 16) * 8) as u64;
+        if write_logits {
+            self.launch_linear_auto(
+                &self.w_output,
+                self.tiled_output.as_ref(),
+                rows,
+                self.scratch.logits.ptr(),
+                x_bf16,
+                x_q8,
+                x_ds,
+                1,
+                false,
+            )?;
+        }
+        if !want_argmax {
+            return Ok(());
+        }
+        if let Some(ep) = &self.tp {
+            let num_parts = 64.min(self.shard.local_vocab.max(1)) as i32;
+            let mut aa = Q4ArgmaxArgs {
+                logits: self.scratch.logits.ptr(),
+                part_vals: self.scratch.arg_part_vals.ptr(),
+                part_idxs: self.scratch.arg_part_idxs.ptr(),
+                out_toks: self.scratch.argmax.ptr(),
+                m: rows as i32,
+                vocab: self.shard.local_vocab as i32,
+                num_parts,
+                _pad: 0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "q4_argmax_stage1",
+                    &pdl_cfg([num_parts as u32, rows as u32, 1], [256, 1, 1], &self.stream, rows <= 4),
+                    &mut aa,
+                )?;
+            }
+            ep.vocab_argmax_parts(
+                &self.kernels,
+                &self.stream,
+                ep.syncs_per_step - 1,
+                self.scratch.arg_part_vals.ptr(),
+                self.scratch.arg_part_idxs.ptr(),
+                self.scratch.argmax.ptr(),
+                rows,
+                num_parts as usize,
+                self.shard.local_vocab,
+                self.shard.vocab_offset,
+                self.full_cfg.vocab_size as usize,
+            )
+        } else {
+            let num_parts = 64.min(self.shard.local_vocab.max(1)) as i32;
+            let mut aa = Q4ArgmaxArgs {
+                logits: self.scratch.logits.ptr(),
+                part_vals: self.scratch.arg_part_vals.ptr(),
+                part_idxs: self.scratch.arg_part_idxs.ptr(),
+                out_toks: self.scratch.argmax.ptr(),
+                m: rows as i32,
+                vocab: self.shard.local_vocab as i32,
+                num_parts,
+                _pad: 0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "q4_argmax_stage1",
+                    &pdl_cfg([num_parts as u32, rows as u32, 1], [256, 1, 1], &self.stream, rows <= 4),
+                    &mut aa,
+                )?;
+                self.kernels.launch(
+                    "q4_argmax_stage2",
+                    &pdl_cfg([1, rows as u32, 1], [64, 1, 1], &self.stream, rows <= 4),
+                    &mut aa,
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
+        self.ctx.bind()?;
+        let mut out = vec![0i32; rows];
+        self.scratch.argmax.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out.into_iter().map(|x| x as u32).collect())
+    }
+
+    pub fn read_local_logits(&self, rows: usize) -> Result<Vec<f32>> {
+        self.ctx.bind()?;
+        let mut out = vec![0.0f32; rows * self.shard.local_vocab];
+        self.scratch.logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
+    /// Single-token decode (greedy argmax or logits).
+    pub fn step_m1(&mut self, tok: u32, pos: usize, head: GlimmerHead) -> Result<()> {
+        ensure!(pos < self.ctx_cap, "pos {pos} exceeds ctx {}", self.ctx_cap);
+        self.ctx.bind()?;
+        self.upload_embeds(&[tok])?;
+        self.write_frame(pos, 1)?;
+        let want_graph = !self.no_graph && head == GlimmerHead::LastArgmax;
+        if want_graph {
+            if let Some(exec) = self.graph_m1.as_ref() {
+                exec.launch(&self.stream)?;
+            } else if !self.m1_warmed {
+                self.launch_trunk(1, head, false)?;
+                self.m1_warmed = true;
+            } else {
+                self.graph_m1 = try_capture_graph(&self.stream, || self.launch_trunk(1, head, false))?;
+            }
+        } else {
+            self.launch_trunk(1, head, false)?;
+        }
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    /// Verify a block of `toks` (2..=16) starting at `pos`, returning argmax predictions for every row.
+    pub fn verify_block(&mut self, toks: &[u32], pos: usize, capture_taps: bool) -> Result<Vec<u32>> {
+        self.verify_rows(toks, pos, capture_taps, None)
+    }
+
+    fn verify_rows(&mut self, toks: &[u32], pos: usize, capture_taps: bool, tree: Option<&[u32; 16]>) -> Result<Vec<u32>> {
+        let m = toks.len();
+        ensure!((2..=GLIMMER_MAX_SMALL_M).contains(&m), "verify_block m={m} out of 2..={GLIMMER_MAX_SMALL_M}");
+        ensure!(pos + m <= self.ctx_cap, "verify_block exceeds ctx");
+        self.ctx.bind()?;
+        self.upload_embeds(toks)?;
+        if let Some(parents) = tree {
+            let mut fr = [0u32; 19];
+            fr[..4].copy_from_slice(&[pos as u32, m as u32, 1, 1]);
+            for i in 1..m {
+                let parent = parents[i] as usize;
+                ensure!(parent < i, "invalid draft parent {parent} for node {i}");
+                fr[3 + i] = fr[3 + parent] | (1 << i);
+            }
+            self.scratch.frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
+        } else {
+            self.write_frame(pos, m)?;
+        }
+        let want_graph = !self.no_graph;
+        let gkey = m + (usize::from(capture_taps) << 8);
+        if want_graph {
+            if let Some(exec) = self.graph_verify.get(&gkey) {
+                exec.launch(&self.stream)?;
+            } else if !self.verify_warmed.get(&gkey).copied().unwrap_or(false) {
+                self.launch_trunk(m, GlimmerHead::AllArgmax, capture_taps)?;
+                self.verify_warmed.insert(gkey, true);
+            } else {
+                let exec = try_capture_graph(&self.stream, || {
+                    self.launch_trunk(m, GlimmerHead::AllArgmax, capture_taps)
+                })?;
+                if let Some(e) = exec {
+                    self.graph_verify.insert(gkey, e);
+                } else {
+                    self.no_graph = true;
+                }
+            }
+        } else {
+            self.launch_trunk(m, GlimmerHead::AllArgmax, capture_taps)?;
+        }
+        self.stream.synchronize()?;
+        self.read_argmax(m)
+    }
+
+    fn compact_path(&self, pos: usize, path: &[usize]) -> Result<()> {
+        if path.iter().copied().eq(0..path.len()) { return Ok(()); }
+        // Path rows are strictly increasing. Pack the gather map into one
+        // kernel argument; KV (including the SWA ring) and taps move together.
+        let mut packed = 0u64;
+        for (r, &src) in path.iter().enumerate() {
+            packed |= (src as u64) << (4 * r);
+        }
+        let tap_stride = self.tap_n_taps * self.full_cfg.n_embd as usize / 8;
+        let mut args = crate::params::AsrOpArgs {
+            b0: self.kv_swa.ptr(), b1: self.kv_glob.ptr(), b2: self.tap_buf,
+            b3: packed, b4: self.shard.n_kv as u64, b5: tap_stride as u64,
+            a0: pos as u32, a1: path.len() as u32,
+            a2: self.full_cfg.n_swa_layers() as u32, a3: self.full_cfg.n_layer,
+            a4: self.swa_ring_len as u32, a5: self.ctx_cap as u32,
+            ..Default::default()
+        };
+        let grid = args.a3 * self.shard.n_kv as u32 + tap_stride.div_ceil(32) as u32;
+        unsafe {
+            self.kernels.launch("gl_commit_path", &LaunchConfig::new([grid, 1, 1], [512, 1, 1], &self.stream), &mut args)?;
+        }
+        Ok(())
+    }
+
+    /// Prefill one chunk (no graph), caller synchronizes and reads head.
+    pub fn prefill_chunk(&mut self, toks: &[u32], pos: usize, head: GlimmerHead, capture_taps: bool) -> Result<()> {
+        let m = toks.len();
+        ensure!(m >= 1 && m <= self.chunk, "prefill_chunk m={m} out of 1..={}", self.chunk);
+        ensure!(pos + m <= self.ctx_cap, "prefill_chunk exceeds ctx");
+        self.ctx.bind()?;
+        self.upload_embeds(toks)?;
+        self.write_frame(pos, m)?;
+        self.launch_trunk(m, head, capture_taps)?;
+        self.stream.synchronize()?;
+        Ok(())
+    }
+}
+
+/// Launch the dedicated Q4_K M<=16 verify GEMM with split-K into an f32 output buffer.
+/// Returns `Ok(true)` if launched (caller-provided scratch must be >= needed partials, else split clamps to 1).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_q4k_m16_into(
+    kernels: &Kernels,
+    stream: &Stream,
+    w: &QscLinear,
+    m: usize,
+    out_ptr: u64,
+    x_q8: u64,
+    x_ds: u64,
+    partials_ptr: u64,
+    partials_bytes: usize,
+    out_bf16: bool,
+) -> Result<bool> {
+    launch_q4k_m16_into_impl(
+        kernels, stream, w, None, m, out_ptr, x_q8, x_ds, partials_ptr, partials_bytes, out_bf16,
+    )
+}
+
+/// Dedicated BF16 `M <= 16` HMMA tensor-core GEMM (`gl_gemm_bf16_m16`) with split-K.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_bf16_m16_into(
+    kernels: &Kernels,
+    stream: &Stream,
+    w: &QscLinear,
+    m: usize,
+    out_ptr: u64,
+    x_bf16: u64,
+    partials_ptr: u64,
+    partials_bytes: usize,
+    mode: i32,
+) -> Result<bool> {
+    if !(1..=GLIMMER_MAX_SMALL_M).contains(&m)
+        || w.canonical != Canonical::Bf16
+        || (w.cols & 63) != 0
+        || w.cols == 0
+        || !kernels.sm.has_imma_s8()
+    {
+        return Ok(false);
+    }
+    let n = w.rows;
+    let k = w.cols;
+    let tiles = n.div_ceil(64).max(1);
+    let n_b64 = (k / 64).max(1);
+    let smc = kernels.sm_count.max(1) as usize;
+    let target = smc * 2;
+    let mut split = if tiles >= target {
+        1
+    } else {
+        target.div_ceil(tiles).clamp(1, n_b64.min(16))
+    };
+    let cap_floats = partials_bytes / 4;
+    if split > 1 && split.saturating_mul(m).saturating_mul(n) > cap_floats {
+        split = (cap_floats / (m.max(1) * n.max(1))).max(1);
+    }
+    let out_sel = if split > 1 { partials_ptr } else { out_ptr };
+    let mut a = QscLinearArgs {
+        codes: w.codes.ptr(),
+        params: 0,
+        x: x_bf16,
+        x_q8_ds: 0,
+        tensor_sc: w.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+        out: out_sel,
+        m: m as i32,
+        n: n as i32,
+        k: k as i32,
+        fmt: w.fmt,
+        mode: (mode & 0xFF) | ((split as i32) << 8),
+        softcap: 0.0,
+        unpadded_n: 0,
+        x_is_q8: 0,
+    };
+    unsafe {
+        kernels.launch(
+            "gl_gemm_bf16_m16",
+            &LaunchConfig::new([tiles as u32, split as u32, 1], [128, 1, 1], stream),
+            &mut a,
+        )?;
+    }
+    if split > 1 {
+        let total = m * n;
+        let mut ra = QscSplitKReduceArgs {
+            partials: partials_ptr,
+            out: out_ptr,
+            total_elems: total as i32,
+            split_k: split as i32,
+            mode: mode & 0xFF,
+            unpadded_n: 0,
+            n: n as i32,
+            softcap: 0.0,
+        };
+        unsafe {
+            kernels.launch(
+                "qsc_splitk_reduce_f32",
+                &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], stream),
+                &mut ra,
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_q4k_m16_tiled_into(
+    kernels: &Kernels,
+    stream: &Stream,
+    w: &QscLinear,
+    tw: &GlTiledW,
+    m: usize,
+    out_ptr: u64,
+    x_q8: u64,
+    x_ds: u64,
+    partials_ptr: u64,
+    partials_bytes: usize,
+    out_bf16: bool,
+) -> Result<bool> {
+    launch_q4k_m16_into_impl(
+        kernels,
+        stream,
+        w,
+        Some(tw),
+        m,
+        out_ptr,
+        x_q8,
+        x_ds,
+        partials_ptr,
+        partials_bytes,
+        out_bf16,
+    )
+}
+
+fn q4k_m16_plan(
+    kernels: &Kernels,
+    w: &QscLinear,
+    tiled: Option<&GlTiledW>,
+    m: usize,
+    partials_bytes: usize,
+) -> Option<usize> {
+    if !(2..=GLIMMER_MAX_SMALL_M).contains(&m)
+        || w.canonical != Canonical::Q4K
+        || (w.cols & 255) != 0
+        || (w.cols / 128) == 0
+        || !kernels.sm.has_imma_s8()
+        || w.q6kp_lo2_off != 0
+        || w.q4kp_lo2_off != 0
+    {
+        return None;
+    }
+    let tiled = tiled.filter(|_| (w.cols & 255) == 0);
+    let n = w.rows;
+    let k = w.cols;
+    let n_tiles = if tiled.is_some() { (k / 256).max(1) } else { (k / 128).max(1) };
+    let base_ctas = n.div_ceil(64).max(1);
+    let smc = kernels.sm_count.max(1) as usize;
+    let target = if tiled.is_some() { smc * 3 / 2 } else { smc * 3 };
+    let mut split = if base_ctas >= target { 1 } else { target.div_ceil(base_ctas).clamp(1, n_tiles) };
+    let cap_floats = partials_bytes / 4;
+    if split > 1 && split.saturating_mul(m).saturating_mul(n) > cap_floats {
+        let fit = cap_floats / (m.max(1) * n.max(1));
+        split = fit.max(1);
+    }
+    Some(split)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_q4k_m16_into_impl(
+    kernels: &Kernels,
+    stream: &Stream,
+    w: &QscLinear,
+    tiled: Option<&GlTiledW>,
+    m: usize,
+    out_ptr: u64,
+    x_q8: u64,
+    x_ds: u64,
+    partials_ptr: u64,
+    partials_bytes: usize,
+    out_bf16: bool,
+) -> Result<bool> {
+    let Some(split) = q4k_m16_plan(kernels, w, tiled, m, partials_bytes) else {
+        return Ok(false);
+    };
+    let tiled = tiled.filter(|_| (w.cols & 255) == 0);
+    let n = w.rows;
+    let k = w.cols;
+    let base_ctas = n.div_ceil(64).max(1);
+    let (codes_ptr, params_ptr) = match tiled {
+        Some(t) => (t.codes.ptr(), t.params.ptr()),
+        None => (w.codes.ptr(), w.params.as_ref().map_or(0, DeviceBuffer::ptr)),
+    };
+    let mut a = GlimmerGemmArgs {
+        codes: codes_ptr,
+        params: params_ptr,
+        compact_base: tiled.map_or(0, |t| t.compact_base),
+        x_q8,
+        x_ds,
+        out: out_ptr,
+        partials: partials_ptr,
+        n: n as i32,
+        k: k as i32,
+        m: m as i32,
+        split_k: split as i32,
+        out_is_bf16: i32::from(out_bf16 && split == 1),
+    };
+    let kname = match tiled {
+        Some(t) if t.compact_base > 0 => "gl_gemm_q4k_m16_compact",
+        Some(_) => "gl_gemm_q4k_m16_tiled4",
+        None => "gl_gemm_q4k_m16",
+    };
+    unsafe {
+        kernels.launch(
+            kname,
+            &LaunchConfig::new([base_ctas as u32, split as u32, 1], [128, 1, 1], stream),
+            &mut a,
+        )?;
+    }
+    if split > 1 {
+        let total = m * n;
+        let mut ra = QscSplitKReduceArgs {
+            partials: partials_ptr,
+            out: out_ptr,
+            total_elems: total as i32,
+            split_k: split as i32,
+            mode: if out_bf16 { 0 } else { 1 },
+            unpadded_n: 0,
+            n: n as i32,
+            softcap: 0.0,
+        };
+        unsafe {
+            kernels.launch(
+                "qsc_splitk_reduce_f32",
+                &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], stream),
+                &mut ra,
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+// Nodes arrive in topological order. Only accept a child of the current
+// node matching its full target argmax. Compact IDs in place but retain
+// physical source rows for the same KV gather on every rank.
+fn accepted_path(
+    batch: &mut [u32], preds: &[u32], parents: Option<&[u32; 16]>,
+) -> ([usize; GLIMMER_MAX_SMALL_M], usize, u32) {
+    let mut path = [0; GLIMMER_MAX_SMALL_M];
+    let mut n = 0;
+    for i in 1..batch.len() {
+        let prev = path[n];
+        if parents.is_some_and(|p| p[i] as usize != prev) { continue; }
+        if preds[prev] == batch[i] {
+            n += 1;
+            path[n] = i;
+            batch[n] = batch[i];
+        } else if parents.is_none() { break; }
+    }
+    (path, n, preds[path[n]])
+}
+
+// ============================ Single-rank / DFlash driver ============================
+
+pub struct GlimmerQ4kCuda {
+    pub rank: GlimmerRank,
+    pub cfg: GlimmerCudaConfig,
+    pub dflash: Option<DFlashCuda>,
+    pub dflash_lm_head: Option<QscLinear>,
+    anchor_emb: DeviceBuffer,
+    anchor_host: Vec<f32>,
+    pub tok_hist: Vec<u32>,
+    pub last_prefix_hit: usize,
+}
+
+impl GlimmerQ4kCuda {
+    pub fn open(
+        dev: Device,
+        g: Arc<Gguf>,
+        sc: &Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        draft_path: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let cfg = GlimmerCudaConfig::from_gguf(&g)?;
+        let shard = cfg.shard(0, 1)?;
+        let free_before = {
+            let c = Context::primary(&dev)?;
+            c.mem_info().map(|(f, _)| f).unwrap_or(0)
+        };
+        let rank = GlimmerRank::open(dev, g.clone(), sc, cfg.clone(), shard, ctx_len, chunk, None, free_before)?;
+        let h = cfg.n_embd as usize;
+        let anchor_emb = DeviceBuffer::alloc(&rank.ctx, align_bytes(h * 2))?;
+        let anchor_host = vec![0.0f32; h];
+        let mut me = Self {
+            rank,
+            cfg,
+            dflash: None,
+            dflash_lm_head: None,
+            anchor_emb,
+            anchor_host,
+            tok_hist: Vec::new(),
+            last_prefix_hit: 0,
+        };
+        if let Some(dp) = draft_path {
+            me.attach_dflash(dp)?;
+        }
+        Ok(me)
+    }
+
+    fn want_tiled_dflash(&self, draft_path: &std::path::Path) -> bool {
+        if std::env::var("LUNATIC_DFLASH_TILED").ok().as_deref() == Some("0") {
+            return false;
+        }
+        let len = draft_path.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let (free, _) = self.rank.ctx.mem_info().unwrap_or((0, 0));
+        len > 0 && free > len.saturating_mul(2).saturating_add(2usize << 30)
+    }
+
+    pub fn attach_dflash(&mut self, draft_path: &std::path::Path) -> Result<()> {
+        let ctx = &self.rank.ctx;
+        let g_tgt = &self.rank.g.clone();
+        // Re-open the target sidecar lazily for the drafter (it borrows target embeddings + lm shortlist).
+        let sc_path = g_tgt.path.with_extension("qsc");
+        let sc_tgt = Sidecar::open(&sc_path).with_context(|| format!("open sidecar {}", sc_path.display()))?;
+        let want_tiled = self.want_tiled_dflash(draft_path);
+        let df = DFlashCuda::open_from_path_opts(
+            ctx,
+            draft_path,
+            g_tgt,
+            &sc_tgt,
+            self.cfg.vocab_size as usize,
+            self.rank.ctx_cap,
+            self.rank.chunk.max(GLIMMER_MAX_SMALL_M).max(64),
+            want_tiled,
+            self.rank.tree_inv_temp(),
+        )?;
+        ensure!(
+            df.cfg.n_embd == self.cfg.n_embd as usize,
+            "DFlash H={} != Glimmer H={}",
+            df.cfg.n_embd,
+            self.cfg.n_embd
+        );
+        let target_layers = df.cfg.target_layers.clone();
+        self.rank.set_dflash_taps(df.d_taps.ptr(), target_layers);
+        self.dflash = Some(df);
+        Ok(())
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub fn dflash_summary(&self) -> Option<String> {
+        self.dflash.as_ref().map(|d| {
+            format!("dflash2 bs={}", d.cfg.block_size)
+        })
+    }
+
+    pub fn pos(&self) -> usize {
+        self.tok_hist.len()
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.tok_hist.clear();
+        self.last_prefix_hit = 0;
+        if let Some(df) = &mut self.dflash {
+            df.reset_glimmer(&self.rank.kernels, &self.rank.stream, &self.rank.w_output)?;
+        }
+        Ok(())
+    }
+
+    fn full_logits_from_local(&self, local: Vec<f32>, rows: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(local.len());
+        let scale = self.cfg.logit_scale;
+        let cap = self.cfg.final_logit_softcapping;
+        for v in local.into_iter().take(rows * self.cfg.vocab_size as usize) {
+            let mut x = v * scale;
+            if cap > 0.0 {
+                x = (x / cap).tanh() * cap;
+            }
+            out.push(x);
+        }
+        out
+    }
+
+    fn prepare_anchor(&mut self, tok: u32) -> Result<()> {
+        let h = self.cfg.n_embd as usize;
+        let t = self
+            .rank
+            .g
+            .tensors
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .context("missing token_embd.weight")?;
+        let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let row_bytes = (h / be) * bb;
+        let raw = self.rank.g.tensor_bytes("token_embd.weight")?;
+        let b = tok as usize * row_bytes;
+        ensure!(b + row_bytes <= raw.len(), "token_embd row {tok} out of range");
+        if canon == Canonical::Q4K && h % 256 == 0 {
+            dequant_q4k_row_fast(&raw[b..b + row_bytes], &mut self.anchor_host);
+        } else {
+            dequant_row(canon, &raw[b..b + row_bytes], &mut self.anchor_host);
+        }
+        let mut bf = vec![0u8; h * 2];
+        for (i, &v) in self.anchor_host.iter().enumerate() {
+            let bits = half::bf16::from_f32(v).to_bits().to_le_bytes();
+            bf[i * 2] = bits[0];
+            bf[i * 2 + 1] = bits[1];
+        }
+        self.anchor_emb.write_async(0, &bf, &self.rank.stream)?;
+        Ok(())
+    }
+
+    pub fn prefill(&mut self, prompt: &[u32], capture_taps: bool) -> Result<u32> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        self.rank.ctx.bind()?;
+        let mut pos = self.tok_hist.len();
+        ensure!(pos + prompt.len() <= self.rank.ctx_cap, "prompt exceeds ctx");
+        let mut off = 0usize;
+        let mut last_tok = 0u32;
+        while off < prompt.len() {
+            let take = (prompt.len() - off).min(self.rank.chunk);
+            let slice = &prompt[off..off + take];
+            let is_last = off + take == prompt.len();
+            let head = if is_last { GlimmerHead::LastArgmax } else { GlimmerHead::Skip };
+            self.rank.prefill_chunk(slice, pos, head, capture_taps && self.dflash.is_some())?;
+            if let Some(df) = &mut self.dflash {
+                // Commit draft KV in <=16-row slices (commit_taps' internal fc/w_k/w_v path is tuned for small n).
+                let mut r = 0usize;
+                while r < take {
+                    let cnt = (take - r).min(GLIMMER_MAX_SMALL_M);
+                    df.commit_taps_async(&self.rank.kernels, &self.rank.stream, pos + r, r, cnt)?;
+                    r += cnt;
+                }
+                df.ensure_shortlist_tokens_async(
+                    &self.rank.kernels,
+                    &self.rank.stream,
+                    &self.rank.w_output,
+                    slice,
+                )?;
+                self.rank.stream.synchronize()?;
+            }
+            self.tok_hist.extend_from_slice(slice);
+            pos += take;
+            off += take;
+            if is_last {
+                let arg = self.rank.read_argmax(1)?;
+                last_tok = arg[0];
+            }
+        }
+        Ok(last_tok)
+    }
+
+    pub fn prefill_logits(&mut self, prompt: &[u32], capture_taps: bool) -> Result<Vec<f32>> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        self.rank.ctx.bind()?;
+        let mut pos = self.tok_hist.len();
+        ensure!(pos + prompt.len() <= self.rank.ctx_cap, "prompt exceeds ctx");
+        let mut off = 0usize;
+        while off < prompt.len() {
+            let take = (prompt.len() - off).min(self.rank.chunk);
+            let slice = &prompt[off..off + take];
+            let is_last = off + take == prompt.len();
+            let head = if is_last { GlimmerHead::LastLogits } else { GlimmerHead::Skip };
+            self.rank.prefill_chunk(slice, pos, head, capture_taps && self.dflash.is_some())?;
+            if let Some(df) = &mut self.dflash {
+                // Commit draft KV in <=16-row slices (commit_taps' internal fc/w_k/w_v path is tuned for small n).
+                let mut r = 0usize;
+                while r < take {
+                    let cnt = (take - r).min(GLIMMER_MAX_SMALL_M);
+                    df.commit_taps_async(&self.rank.kernels, &self.rank.stream, pos + r, r, cnt)?;
+                    r += cnt;
+                }
+                df.ensure_shortlist_tokens_async(
+                    &self.rank.kernels,
+                    &self.rank.stream,
+                    &self.rank.w_output,
+                    slice,
+                )?;
+                self.rank.stream.synchronize()?;
+            }
+            self.tok_hist.extend_from_slice(slice);
+            pos += take;
+            off += take;
+        }
+        let local = self.rank.read_local_logits(1)?;
+        Ok(self.full_logits_from_local(local, 1))
+    }
+
+    pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
+        self.rank.step_m1(tok, pos, GlimmerHead::LastArgmax)?;
+        let a = self.rank.read_argmax(1)?;
+        if self.tok_hist.len() <= pos {
+            self.tok_hist.resize(pos + 1, 0);
+        }
+        self.tok_hist[pos] = tok;
+        Ok(a[0])
+    }
+
+    pub fn step_logits(&mut self, tok: u32, pos: usize) -> Result<(u32, Vec<f32>)> {
+        self.rank.step_m1(tok, pos, GlimmerHead::LastLogits)?;
+        let local = self.rank.read_local_logits(1)?;
+        let logits = self.full_logits_from_local(local, 1);
+        let arg = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+        if self.tok_hist.len() <= pos {
+            self.tok_hist.resize(pos + 1, 0);
+        }
+        self.tok_hist[pos] = tok;
+        Ok((arg, logits))
+    }
+
+    pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        self.reset()?;
+        let logits = self.prefill_logits(ids, false)?;
+        Ok((logits, 0))
+    }
+
+    pub fn prime_prefix(&mut self, _prefix: &[u32]) -> Result<usize> {
+        Ok(0)
+    }
+
+    pub fn restore_prefix_or_reset(&mut self, _prompt: &[u32]) -> Result<usize> {
+        self.reset()?;
+        Ok(0)
+    }
+
+    pub fn generate_stream(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
+        if sampling.is_none() && self.dflash.is_some() {
+            return self.generate_stream_dflash(prompt, max_new, sink);
+        }
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
+        let mut next_tok;
+        if let Some((cfg, _)) = sampling {
+            let logits = self.prefill_logits(prompt, false)?;
+            next_tok = sample_host_logits(&logits, cfg, &mut rng);
+        } else {
+            next_tok = self.prefill(prompt, false)?;
+        }
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+        if max_new == 0 || !sink(next_tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.tok_hist.len();
+        while emitted < max_new && pos < self.rank.ctx_cap {
+            let tv = std::time::Instant::now();
+            if let Some((cfg, _)) = sampling {
+                let (_, logits) = self.step_logits(next_tok, pos)?;
+                next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            } else {
+                next_tok = self.step_m1(next_tok, pos)?;
+            }
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            pos += 1;
+            emitted += 1;
+            if !sink(next_tok) {
+                break;
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn generate_stream_dflash(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        ensure!(self.dflash.is_some(), "generate_stream_dflash requires DFlash");
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        let mut next_tok = self.prefill(prompt, true)?;
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+        if max_new == 0 || !sink(next_tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.tok_hist.len();
+        let cfg_bs = self.dflash.as_ref().unwrap().cfg.block_size.min(GLIMMER_MAX_SMALL_M);
+        let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(cfg_bs)
+            .clamp(2, cfg_bs);
+
+        while emitted < max_new && pos < self.rank.ctx_cap {
+            let rem_ctx = self.rank.ctx_cap - pos;
+            let rem_gen = max_new - emitted;
+            let tree = self.dflash.as_ref().unwrap().tree_inv_temp.is_some();
+            let block_len = req_bs.min(rem_ctx).min(rem_gen + 1);
+            if block_len < 2 {
+                let tv = std::time::Instant::now();
+                let pred = self.step_m1(next_tok, pos)?;
+                stats.verify_secs += tv.elapsed().as_secs_f64();
+                stats.rounds += 1;
+                pos += 1;
+                emitted += 1;
+                next_tok = pred;
+                if !sink(pred) {
+                    break;
+                }
+                continue;
+            }
+            let td = std::time::Instant::now();
+            self.prepare_anchor(next_tok)?;
+            let mut parents = [0u32; 16];
+            let prop = {
+                let df = self.dflash.as_mut().unwrap();
+                let w_out = &self.rank.w_output;
+                df.propose_block_inner(
+                    &self.rank.kernels,
+                    &self.rank.stream,
+                    Some(self.rank.g.as_ref()),
+                    w_out,
+                    next_tok,
+                    Some((self.anchor_emb.ptr(), true)),
+                    pos,
+                    block_len,
+                    tree.then_some(&mut parents),
+                )?
+            };
+            let d_use = prop.tokens.len();
+            stats.draft_secs += td.elapsed().as_secs_f64();
+
+            let mut batch = Vec::with_capacity(1 + d_use);
+            batch.push(next_tok);
+            batch.extend_from_slice(&prop.tokens);
+
+            let tv = std::time::Instant::now();
+            let preds = self.rank.verify_rows(&batch, pos, true, tree.then_some(&parents))?;
+            let (path, n_acc, bonus) = accepted_path(&mut batch, &preds, tree.then_some(&parents));
+
+            let mut stopped_at: Option<usize> = None;
+            for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                emitted += 1;
+                if !sink(dt) || emitted >= max_new {
+                    stopped_at = Some(j + 1);
+                    break;
+                }
+            }
+            let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+            self.rank.compact_path(pos, &path[..eff_keep])?;
+            if let Some(df) = &mut self.dflash {
+                df.ensure_shortlist_tokens_async(
+                    &self.rank.kernels,
+                    &self.rank.stream,
+                    &self.rank.w_output,
+                    &batch[..eff_keep],
+                )?;
+                df.commit_taps_async(&self.rank.kernels, &self.rank.stream, pos, 0, eff_keep)?;
+            }
+            for (j, &t) in batch[..eff_keep].iter().enumerate() {
+                let p = pos + j;
+                if self.tok_hist.len() <= p {
+                    self.tok_hist.resize(p + 1, 0);
+                }
+                self.tok_hist[p] = t;
+            }
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            stats.drafted += d_use;
+            stats.accepted += n_acc;
+            pos += eff_keep;
+
+            if stopped_at.is_some() || emitted >= max_new {
+                break;
+            }
+            emitted += 1;
+            next_tok = bonus;
+            if !sink(bonus) {
+                break;
+            }
+        }
+        Ok(stats)
+    }
+}
+
+pub fn discover_glimmer_dflash(model_path: &std::path::Path, explicit: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let dir = model_path.parent()?;
+    let mut cands: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p != model_path
+                && p.extension().and_then(|s| s.to_str()) == Some("gguf")
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| n.to_ascii_lowercase().contains("dflash"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    cands.sort();
+    cands.into_iter().find(|p| {
+        Gguf::open(p).is_ok_and(|g| {
+            crate::glimmer_dflash2::GlimmerDFlash2Config::is_dflash2_gguf(&g)
+                && g.tensors.iter().any(|t| matches!(t.ty, Some(gguf::GgufType::Q4K)))
+        })
+    })
+}
+
+/// The verifier block includes the anchor in addition to the proposed tokens.
+/// Apply the user cap after allocating the checkpoint's full-size scratch.
+pub fn limit_proposals(draft: &mut Option<DFlashCuda>, n_draft: usize) {
+    if n_draft == 0 {
+        *draft = None;
+    } else if let Some(df) = draft {
+        df.cfg.block_size = df.cfg.block_size.min(n_draft.saturating_add(1));
+    }
+}
+
+
+// ============================ Multi-GPU TP=2 / TP=4 driver ============================
+
+enum TpCmd {
+    Reset,
+    PrefillChunk { toks: Vec<u32>, pos: usize, head: GlimmerHead, capture_taps: bool },
+    Verify { toks: Vec<u32>, pos: usize, parents: Option<[u32; 16]> },
+    Compact { pos: usize, path: [usize; GLIMMER_MAX_SMALL_M], keep: usize },
+    StepM1 { tok: u32, pos: usize, head: GlimmerHead },
+    VramUsed,
+    Shutdown,
+}
+
+#[allow(dead_code)]
+enum TpAck {
+    Ok,
+    Argmax(Vec<u32>),
+    Logits(Vec<f32>),
+    Vram(usize),
+    Err(String),
+}
+
+struct TpWorker {
+    cmd_tx: std::sync::mpsc::SyncSender<TpCmd>,
+    ack_rx: std::sync::mpsc::Receiver<TpAck>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TpWorker {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(TpCmd::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub struct TpNGlimmer {
+    pub rank0: GlimmerRank,
+    pub cfg: GlimmerCudaConfig,
+    pub tp: usize,
+    pub dflash: Option<DFlashCuda>,
+    pub dflash_lm_head: Option<QscLinear>,
+    pub tok_hist: Vec<u32>,
+    pub last_prefix_hit: usize,
+    workers: Vec<TpWorker>,
+    dev_names: Vec<String>,
+    anchor_emb: DeviceBuffer,
+    anchor_host: Vec<f32>,
+    local_vocabs: Vec<usize>,
+    _comm: GlimmerTpComm,
+}
+
+impl TpNGlimmer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        devices: Vec<Device>,
+        g: Arc<Gguf>,
+        sc_path: &std::path::Path,
+        ctx_len: usize,
+        chunk: usize,
+        draft_path: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let tp = devices.len();
+        ensure!(tp == 2 || tp == 4, "TpNGlimmer requires TP=2 or TP=4 (got {tp})");
+        let cfg = GlimmerCudaConfig::from_gguf(&g)?;
+        let h = cfg.n_embd as usize;
+        let syncs_per_step = 2 * cfg.n_layer as i32 * MAX_DMA_WAVES as i32 + 1;
+        let mut ctxs = Vec::with_capacity(tp);
+        for d in &devices {
+            ctxs.push(Context::primary(d)?);
+        }
+        let small_slot = GLIMMER_MAX_SMALL_M * h;
+        let bulk_slot = chunk.max(GLIMMER_MAX_SMALL_M) * h;
+        let comm = GlimmerTpComm::open(&ctxs, small_slot, bulk_slot, syncs_per_step)?;
+        let eps: Vec<GlimmerTpEndpoints> = comm.endpoints.clone();
+        let sc_path_owned = sc_path.to_path_buf();
+
+        // Open all ranks in parallel (host-side weight shard upload + sidecar reads).
+        let ranks: Result<Vec<GlimmerRank>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(tp);
+            for r in 0..tp {
+                let g2 = g.clone();
+                let sc_path2 = sc_path_owned.clone();
+                let cfg2 = cfg.clone();
+                let ep = eps[r].clone();
+                let dev = devices[r];
+                handles.push(scope.spawn(move || -> Result<GlimmerRank> {
+                    let c = Context::primary(&dev)?;
+                    let free_before = c.mem_info().map(|(f, _)| f).unwrap_or(0);
+                    let sc = Sidecar::open(&sc_path2)
+                        .with_context(|| format!("open sidecar {}", sc_path2.display()))?;
+                    let shard = cfg2.shard(r, tp)?;
+                    GlimmerRank::open(dev, g2, &sc, cfg2, shard, ctx_len, chunk, Some(ep), free_before)
+                }));
+            }
+            let mut out = Vec::with_capacity(tp);
+            for hnd in handles {
+                match hnd.join() {
+                    Ok(Ok(r)) => out.push(r),
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => bail!("Glimmer TP rank open thread panicked"),
+                }
+            }
+            Ok(out)
+        });
+        let mut ranks = ranks?;
+        let dev_names: Vec<String> = ranks.iter().map(|r| r.device_name()).collect();
+        let local_vocabs: Vec<usize> = ranks.iter().map(|r| r.shard.local_vocab).collect();
+        let rank0 = ranks.remove(0);
+
+        let mut workers = Vec::with_capacity(tp - 1);
+        for (i, mut r) in ranks.into_iter().enumerate() {
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<TpCmd>(4);
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<TpAck>(4);
+            let name = format!("lunatic-glimmer-tp{}", i + 1);
+            let handle = std::thread::Builder::new()
+                .name(name)
+                .spawn(move || {
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        let ack = match cmd {
+                            TpCmd::Shutdown => break,
+                            TpCmd::Reset => TpAck::Ok,
+                            TpCmd::VramUsed => TpAck::Vram(r.vram_used_bytes()),
+                            TpCmd::PrefillChunk { toks, pos, head, capture_taps } => {
+                                match r.prefill_chunk(&toks, pos, head, capture_taps) {
+                                    Ok(()) => match head {
+                                        GlimmerHead::LastArgmax => match r.read_argmax(1) {
+                                            Ok(v) => TpAck::Argmax(v),
+                                            Err(e) => TpAck::Err(format!("{e:#}")),
+                                        },
+                                        GlimmerHead::LastLogits => match r.read_local_logits(1) {
+                                            Ok(v) => TpAck::Logits(v),
+                                            Err(e) => TpAck::Err(format!("{e:#}")),
+                                        },
+                                        _ => TpAck::Ok,
+                                    },
+                                    Err(e) => TpAck::Err(format!("{e:#}")),
+                                }
+                            }
+                            TpCmd::Compact { pos, path, keep } => {
+                                match r.compact_path(pos, &path[..keep]) {
+                                    Ok(()) => TpAck::Ok,
+                                    Err(e) => TpAck::Err(format!("{e:#}")),
+                                }
+                            }
+                            TpCmd::Verify { toks, pos, parents } => {
+                                match r.verify_rows(&toks, pos, false, parents.as_ref()) {
+                                    Ok(_) => TpAck::Ok,
+                                    Err(e) => TpAck::Err(format!("{e:#}")),
+                                }
+                            }
+                            TpCmd::StepM1 { tok, pos, head } => match r.step_m1(tok, pos, head) {
+                                Ok(()) => match head {
+                                    GlimmerHead::LastArgmax => match r.read_argmax(1) {
+                                        Ok(v) => TpAck::Argmax(v),
+                                        Err(e) => TpAck::Err(format!("{e:#}")),
+                                    },
+                                    GlimmerHead::LastLogits => match r.read_local_logits(1) {
+                                        Ok(v) => TpAck::Logits(v),
+                                        Err(e) => TpAck::Err(format!("{e:#}")),
+                                    },
+                                    _ => TpAck::Ok,
+                                },
+                                Err(e) => TpAck::Err(format!("{e:#}")),
+                            },
+                        };
+                        if ack_tx.send(ack).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            workers.push(TpWorker { cmd_tx, ack_rx, handle: Some(handle) });
+        }
+
+        let anchor_emb = DeviceBuffer::alloc(&rank0.ctx, align_bytes(h * 2))?;
+        let anchor_host = vec![0.0f32; h];
+        let mut me = Self {
+            rank0,
+            cfg,
+            tp,
+            dflash: None,
+            dflash_lm_head: None,
+            tok_hist: Vec::new(),
+            last_prefix_hit: 0,
+            workers,
+            dev_names,
+            anchor_emb,
+            anchor_host,
+            local_vocabs,
+            _comm: comm,
+        };
+        if let Some(dp) = draft_path {
+            me.attach_dflash(dp)?;
+        }
+        Ok(me)
+    }
+
+    pub fn device_summary(&self) -> String {
+        format!(
+            "TP={} ({})",
+            self.tp,
+            self.dev_names.join(" + ")
+        )
+    }
+
+    pub fn vram_used_per_rank(&self) -> Result<Vec<usize>> {
+        let mut out = vec![self.rank0.vram_used_bytes()];
+        for w in &self.workers {
+            w.cmd_tx.send(TpCmd::VramUsed)?;
+        }
+        for w in &self.workers {
+            match w.ack_rx.recv()? {
+                TpAck::Vram(v) => out.push(v),
+                TpAck::Err(e) => bail!("Glimmer TP rank error: {e}"),
+                _ => bail!("unexpected Glimmer TP ack (expected vram)"),
+            }
+        }
+        Ok(out)
+    }
+
+    fn send_workers(&self, mut mk: impl FnMut() -> TpCmd) -> Result<()> {
+        for w in &self.workers {
+            w.cmd_tx.send(mk()).context("send Glimmer TP command")?;
+        }
+        Ok(())
+    }
+
+    fn wait_workers(&self) -> Result<Vec<TpAck>> {
+        let mut acks = Vec::with_capacity(self.workers.len());
+        for w in &self.workers {
+            let ack = w.ack_rx.recv().context("recv Glimmer TP ack")?;
+            if let TpAck::Err(e) = &ack {
+                bail!("Glimmer TP rank error: {e}");
+            }
+            acks.push(ack);
+        }
+        Ok(acks)
+    }
+
+    fn combine_logits(&self, local0: Vec<f32>, acks: &[TpAck], rows: usize) -> Vec<f32> {
+        let vocab = self.cfg.vocab_size as usize;
+        let mut out = vec![0.0f32; rows * vocab];
+        let mut shards: Vec<&[f32]> = Vec::with_capacity(self.tp);
+        shards.push(&local0);
+        for a in acks {
+            if let TpAck::Logits(v) = a {
+                shards.push(v);
+            }
+        }
+        for r in 0..rows {
+            let mut off = 0usize;
+            for (i, sh) in shards.iter().enumerate() {
+                let lv = self.local_vocabs[i];
+                out[r * vocab + off..r * vocab + off + lv]
+                    .copy_from_slice(&sh[r * lv..(r + 1) * lv]);
+                off += lv;
+            }
+        }
+        let scale = self.cfg.logit_scale;
+        let cap = self.cfg.final_logit_softcapping;
+        for v in &mut out {
+            *v *= scale;
+            if cap > 0.0 {
+                *v = (*v / cap).tanh() * cap;
+            }
+        }
+        out
+    }
+
+    fn want_tiled_dflash(&self, draft_path: &std::path::Path) -> bool {
+        if std::env::var("LUNATIC_DFLASH_TILED").ok().as_deref() == Some("0") {
+            return false;
+        }
+        let len = draft_path.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let (free, _) = self.rank0.ctx.mem_info().unwrap_or((0, 0));
+        len > 0 && free > len.saturating_mul(2).saturating_add(2usize << 30)
+    }
+
+    pub fn attach_dflash(&mut self, draft_path: &std::path::Path) -> Result<()> {
+        let sc_path = self.rank0.g.path.with_extension("qsc");
+        let sc = Sidecar::open(&sc_path).with_context(|| format!("open sidecar {}", sc_path.display()))?;
+        let full = if self.tp > 1 {
+            Some(QscLinear::upload_full(&self.rank0.ctx, &sc, "output.weight", None, false)?)
+        } else {
+            None
+        };
+        let want_tiled = self.want_tiled_dflash(draft_path);
+        let df = DFlashCuda::open_from_path_opts(
+            &self.rank0.ctx,
+            draft_path,
+            self.rank0.g.as_ref(),
+            &sc,
+            self.cfg.vocab_size as usize,
+            self.rank0.ctx_cap,
+            self.rank0.chunk.max(GLIMMER_MAX_SMALL_M).max(64),
+            want_tiled,
+            self.rank0.tree_inv_temp(),
+        )?;
+        ensure!(
+            df.cfg.n_embd == self.cfg.n_embd as usize,
+            "DFlash H={} != Glimmer H={}",
+            df.cfg.n_embd,
+            self.cfg.n_embd
+        );
+        let target_layers = df.cfg.target_layers.clone();
+        self.rank0.set_dflash_taps(df.d_taps.ptr(), target_layers);
+        self.dflash_lm_head = full;
+        self.dflash = Some(df);
+        Ok(())
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub fn dflash_summary(&self) -> Option<String> {
+        self.dflash.as_ref().map(|d| format!("dflash2 bs={}", d.cfg.block_size))
+    }
+
+    pub fn pos(&self) -> usize {
+        self.tok_hist.len()
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.tok_hist.clear();
+        self.last_prefix_hit = 0;
+        if let Some(df) = &mut self.dflash {
+            let lm = self.dflash_lm_head.as_ref().unwrap_or(&self.rank0.w_output);
+            df.reset_glimmer(&self.rank0.kernels, &self.rank0.stream, lm)?;
+        }
+        self.send_workers(|| TpCmd::Reset)?;
+        self.wait_workers()?;
+        Ok(())
+    }
+
+    fn prepare_anchor(&mut self, tok: u32) -> Result<()> {
+        let h = self.cfg.n_embd as usize;
+        let t = self
+            .rank0
+            .g
+            .tensors
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .context("missing token_embd.weight")?;
+        let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let row_bytes = (h / be) * bb;
+        let raw = self.rank0.g.tensor_bytes("token_embd.weight")?;
+        let b = tok as usize * row_bytes;
+        ensure!(b + row_bytes <= raw.len(), "token_embd row {tok} out of range");
+        if canon == Canonical::Q4K && h % 256 == 0 {
+            dequant_q4k_row_fast(&raw[b..b + row_bytes], &mut self.anchor_host);
+        } else {
+            dequant_row(canon, &raw[b..b + row_bytes], &mut self.anchor_host);
+        }
+        let mut bf = vec![0u8; h * 2];
+        for (i, &v) in self.anchor_host.iter().enumerate() {
+            let bits = half::bf16::from_f32(v).to_bits().to_le_bytes();
+            bf[i * 2] = bits[0];
+            bf[i * 2 + 1] = bits[1];
+        }
+        self.anchor_emb.write_async(0, &bf, &self.rank0.stream)?;
+        Ok(())
+    }
+
+    fn dflash_commit_prefill(&mut self, pos: usize, slice: &[u32]) -> Result<()> {
+        if self.dflash.is_none() {
+            return Ok(());
+        }
+        {
+            let df = self.dflash.as_mut().unwrap();
+            let mut r = 0usize;
+            while r < slice.len() {
+                let cnt = (slice.len() - r).min(GLIMMER_MAX_SMALL_M);
+                df.commit_taps_async(&self.rank0.kernels, &self.rank0.stream, pos + r, r, cnt)?;
+                r += cnt;
+            }
+            let lm_ref = self.dflash_lm_head.as_ref().unwrap_or(&self.rank0.w_output);
+            df.ensure_shortlist_tokens_async(&self.rank0.kernels, &self.rank0.stream, lm_ref, slice)?;
+        }
+        self.rank0.stream.synchronize()?;
+        Ok(())
+    }
+
+    pub fn prefill(&mut self, prompt: &[u32], capture_taps: bool) -> Result<u32> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        let mut pos = self.tok_hist.len();
+        ensure!(pos + prompt.len() <= self.rank0.ctx_cap, "prompt exceeds ctx");
+        let mut off = 0usize;
+        let mut last_tok = 0u32;
+        while off < prompt.len() {
+            let take = (prompt.len() - off).min(self.rank0.chunk);
+            let slice = &prompt[off..off + take];
+            let is_last = off + take == prompt.len();
+            let head = if is_last { GlimmerHead::LastArgmax } else { GlimmerHead::Skip };
+            let toks_v = slice.to_vec();
+            self.send_workers(|| TpCmd::PrefillChunk {
+                toks: toks_v.clone(),
+                pos,
+                head,
+                capture_taps: false,
+            })?;
+            self.rank0
+                .prefill_chunk(slice, pos, head, capture_taps && self.dflash.is_some())?;
+            if self.dflash.is_some() {
+                self.dflash_commit_prefill(pos, slice)?;
+            }
+            let _acks = self.wait_workers()?;
+            self.tok_hist.extend_from_slice(slice);
+            pos += take;
+            off += take;
+            if is_last {
+                let arg = self.rank0.read_argmax(1)?;
+                last_tok = arg[0];
+            }
+        }
+        Ok(last_tok)
+    }
+
+    pub fn prefill_logits(&mut self, prompt: &[u32], capture_taps: bool) -> Result<Vec<f32>> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        let mut pos = self.tok_hist.len();
+        ensure!(pos + prompt.len() <= self.rank0.ctx_cap, "prompt exceeds ctx");
+        let mut off = 0usize;
+        while off < prompt.len() {
+            let take = (prompt.len() - off).min(self.rank0.chunk);
+            let slice = &prompt[off..off + take];
+            let is_last = off + take == prompt.len();
+            let head = if is_last { GlimmerHead::LastLogits } else { GlimmerHead::Skip };
+            let toks_v = slice.to_vec();
+            self.send_workers(|| TpCmd::PrefillChunk {
+                toks: toks_v.clone(),
+                pos,
+                head,
+                capture_taps: false,
+            })?;
+            self.rank0
+                .prefill_chunk(slice, pos, head, capture_taps && self.dflash.is_some())?;
+            if self.dflash.is_some() {
+                self.dflash_commit_prefill(pos, slice)?;
+            }
+            let acks = self.wait_workers()?;
+            self.tok_hist.extend_from_slice(slice);
+            pos += take;
+            off += take;
+            if is_last {
+                let local = self.rank0.read_local_logits(1)?;
+                return Ok(self.combine_logits(local, &acks, 1));
+            }
+        }
+        bail!("prefill_logits: empty loop")
+    }
+
+    pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
+        self.send_workers(|| TpCmd::StepM1 { tok, pos, head: GlimmerHead::LastArgmax })?;
+        self.rank0.step_m1(tok, pos, GlimmerHead::LastArgmax)?;
+        let _acks = self.wait_workers()?;
+        let arg = self.rank0.read_argmax(1)?;
+        if self.tok_hist.len() <= pos {
+            self.tok_hist.resize(pos + 1, 0);
+        }
+        self.tok_hist[pos] = tok;
+        Ok(arg[0])
+    }
+
+    pub fn step_logits(&mut self, tok: u32, pos: usize) -> Result<(u32, Vec<f32>)> {
+        self.send_workers(|| TpCmd::StepM1 { tok, pos, head: GlimmerHead::LastLogits })?;
+        self.rank0.step_m1(tok, pos, GlimmerHead::LastLogits)?;
+        let acks = self.wait_workers()?;
+        let local = self.rank0.read_local_logits(1)?;
+        let logits = self.combine_logits(local, &acks, 1);
+        let arg = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+        if self.tok_hist.len() <= pos {
+            self.tok_hist.resize(pos + 1, 0);
+        }
+        self.tok_hist[pos] = tok;
+        Ok((arg, logits))
+    }
+
+    pub fn verify_block_greedy(&mut self, toks: &[u32], pos: usize, capture_taps: bool) -> Result<Vec<u32>> {
+        self.verify_rows(toks, pos, capture_taps, None)
+    }
+
+    fn verify_rows(&mut self, toks: &[u32], pos: usize, capture_taps: bool, parents: Option<&[u32; 16]>) -> Result<Vec<u32>> {
+        self.send_workers(|| TpCmd::Verify { toks: toks.to_vec(), pos, parents: parents.copied() })?;
+        let preds = self.rank0.verify_rows(toks, pos, capture_taps && self.dflash.is_some(), parents)?;
+        self.wait_workers()?;
+        Ok(preds)
+    }
+
+    fn compact_path(&self, pos: usize, path: [usize; GLIMMER_MAX_SMALL_M], keep: usize) -> Result<()> {
+        // Source rows increase strictly, so an unchanged last row implies
+        // an identity gather. Worker streams order the gather before the
+        // next verify. Only rank zero owns taps; no KV crosses PCIe.
+        if path[keep - 1] == keep - 1 { return Ok(()); }
+        self.send_workers(|| TpCmd::Compact { pos, path, keep })?;
+        self.rank0.compact_path(pos, &path[..keep])?;
+        self.wait_workers()?;
+        Ok(())
+    }
+
+    pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        self.reset()?;
+        let logits = self.prefill_logits(ids, false)?;
+        Ok((logits, 0))
+    }
+
+    pub fn prime_prefix(&mut self, _prefix: &[u32]) -> Result<usize> {
+        Ok(0)
+    }
+
+    pub fn restore_prefix_or_reset(&mut self, _prompt: &[u32]) -> Result<usize> {
+        self.reset()?;
+        Ok(0)
+    }
+
+    pub fn generate_stream(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
+        if sampling.is_none() && self.dflash.is_some() {
+            return self.generate_stream_dflash(prompt, max_new, sink);
+        }
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
+        let mut next_tok;
+        if let Some((cfg, _)) = sampling {
+            let logits = self.prefill_logits(prompt, false)?;
+            next_tok = sample_host_logits(&logits, cfg, &mut rng);
+        } else {
+            next_tok = self.prefill(prompt, false)?;
+        }
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+        if max_new == 0 || !sink(next_tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.tok_hist.len();
+        while emitted < max_new && pos < self.rank0.ctx_cap {
+            let tv = std::time::Instant::now();
+            if let Some((cfg, _)) = sampling {
+                let (_, logits) = self.step_logits(next_tok, pos)?;
+                next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            } else {
+                next_tok = self.step_m1(next_tok, pos)?;
+            }
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            pos += 1;
+            emitted += 1;
+            if !sink(next_tok) {
+                break;
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn generate_stream_dflash(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        ensure!(self.dflash.is_some(), "generate_stream_dflash requires DFlash");
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        let mut next_tok = self.prefill(prompt, true)?;
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+        if max_new == 0 || !sink(next_tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.tok_hist.len();
+        let tree = self.dflash.as_ref().unwrap().tree_inv_temp.is_some();
+        let cfg_bs = self.dflash.as_ref().unwrap().cfg.block_size.min(GLIMMER_MAX_SMALL_M);
+        let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(cfg_bs)
+            .clamp(2, cfg_bs);
+        while emitted < max_new && pos < self.rank0.ctx_cap {
+            let rem_ctx = self.rank0.ctx_cap - pos;
+            let rem_gen = max_new - emitted;
+            let block_len = req_bs.min(rem_ctx).min(rem_gen + 1);
+            if block_len < 2 {
+                let tv = std::time::Instant::now();
+                let pred = self.step_m1(next_tok, pos)?;
+                stats.verify_secs += tv.elapsed().as_secs_f64();
+                stats.rounds += 1;
+                pos += 1;
+                emitted += 1;
+                next_tok = pred;
+                if !sink(pred) {
+                    break;
+                }
+                continue;
+            }
+            let td = std::time::Instant::now();
+            self.prepare_anchor(next_tok)?;
+            let mut parents = [0u32; 16];
+            let prop = {
+                let df = self.dflash.as_mut().unwrap();
+                let lm = self.dflash_lm_head.as_ref().unwrap_or(&self.rank0.w_output);
+                df.propose_block_inner(
+                    &self.rank0.kernels,
+                    &self.rank0.stream,
+                    Some(self.rank0.g.as_ref()),
+                    lm,
+                    next_tok,
+                    Some((self.anchor_emb.ptr(), true)),
+                    pos,
+                    block_len,
+                    tree.then_some(&mut parents),
+                )?
+            };
+            let d_use = prop.tokens.len();
+            stats.draft_secs += td.elapsed().as_secs_f64();
+            let mut batch = Vec::with_capacity(1 + d_use);
+            batch.push(next_tok);
+            batch.extend_from_slice(&prop.tokens[..d_use]);
+
+            let tv = std::time::Instant::now();
+            let parents = tree.then_some(&parents);
+            let preds = self.verify_rows(&batch, pos, true, parents)?;
+            let (path, n_acc, bonus) = accepted_path(&mut batch, &preds, parents);
+            let mut stopped_at: Option<usize> = None;
+            for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                emitted += 1;
+                if !sink(dt) || emitted >= max_new {
+                    stopped_at = Some(j + 1);
+                    break;
+                }
+            }
+            let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+            self.compact_path(pos, path, eff_keep)?;
+            {
+                let df = self.dflash.as_mut().unwrap();
+                let lm = self.dflash_lm_head.as_ref().unwrap_or(&self.rank0.w_output);
+                df.ensure_shortlist_tokens_async(
+                    &self.rank0.kernels,
+                    &self.rank0.stream,
+                    lm,
+                    &batch[..eff_keep],
+                )?;
+                df.commit_taps_async(&self.rank0.kernels, &self.rank0.stream, pos, 0, eff_keep)?;
+            }
+            for (j, &t) in batch[..eff_keep].iter().enumerate() {
+                let p = pos + j;
+                if self.tok_hist.len() <= p {
+                    self.tok_hist.resize(p + 1, 0);
+                }
+                self.tok_hist[p] = t;
+            }
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            stats.drafted += d_use;
+            stats.accepted += n_acc;
+            pos += eff_keep;
+            if stopped_at.is_some() || emitted >= max_new {
+                break;
+            }
+            emitted += 1;
+            next_tok = bonus;
+            if !sink(bonus) {
+                break;
+            }
+        }
+        Ok(stats)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> GlimmerCudaConfig {
+        GlimmerCudaConfig {
+            n_layer: 4,
+            n_embd: 6656,
+            n_ff: 19968,
+            n_head: 32,
+            n_kv: 2,
+            head_dim: 128,
+            rms_eps: 1e-5,
+            post_norm_eps: 1e-8,
+            rope_base: 500_000.0,
+            n_swa: 2048,
+            is_swa: vec![true, true, true, false],
+            use_rope: vec![true, true, true, false],
+            logit_scale: 1.0,
+            final_logit_softcapping: 20.0,
+            vocab_size: 202_048,
+            max_ctx: 4096,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GLIMMER_TEST_GGUF and a GPU with room for the target"]
+    fn tree_paths_are_isolated_and_compact_across_swa_wrap() -> Result<()> {
+        let Some(path) = std::env::var_os("GLIMMER_TEST_GGUF") else { return Ok(()) };
+        let path = std::path::Path::new(&path);
+        crate::runtime::init()?;
+        let ord = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let g = Arc::new(Gguf::open(path)?);
+        let sc = Sidecar::open(&path.with_extension("qsc"))?;
+        let mut engine = GlimmerQ4kCuda::open(Device::get(ord)?, g, &sc, 4096, 512, None)?;
+        let rank = &mut engine.rank;
+        let tap_stride = 2 * rank.full_cfg.n_embd as usize * 2;
+        let taps = DeviceBuffer::alloc(&rank.ctx, 16 * tap_stride)?;
+        rank.set_dflash_taps(taps.ptr(), vec![2, 14]);
+        let vocab = rank.shard.local_vocab;
+        let nodes: [u32; 16] = std::array::from_fn(|i| (300 + i * 111) as u32);
+        let parents = [0, 0, 0, 1, 2, 2, 3, 5, 4, 7, 8, 9, 6, 11, 12, 13];
+        let path = [0, 2, 5, 7, 9, 11, 13, 15];
+        // At pos=0 each split covers exactly one key, so the reduction
+        // order of the selected keys matches a contiguous verification.
+        rank.verify_rows(&nodes, 0, true, Some(&parents))?;
+        let branched = rank.read_local_logits(16)?;
+        let mut chain = nodes;
+        for (i, &row) in path.iter().enumerate() { chain[i] = nodes[row]; }
+        rank.verify_block(&chain, 0, true)?;
+        let linear = rank.read_local_logits(16)?;
+        for (i, &row) in path.iter().enumerate() {
+            assert!(branched[row * vocab..(row + 1) * vocab] == linear[i * vocab..(i + 1) * vocab]);
+        }
+
+        let pos = rank.swa_ring_len - 4;
+        engine.prefill(&vec![31; pos], false)?;
+        let rank = &mut engine.rank;
+        rank.verify_rows(&nodes, pos, true, Some(&parents))?;
+        let reference = rank.read_local_logits(16)?;
+        let mut changed = nodes;
+        for (i, tok) in changed.iter_mut().enumerate() {
+            if !path.contains(&i) { *tok += 100; }
+        }
+        rank.verify_rows(&changed, pos, true, Some(&parents))?;
+        let second = rank.read_local_logits(16)?;
+        for &row in &path {
+            let span = row * vocab..(row + 1) * vocab;
+            assert!(reference[span.clone()] == second[span], "sibling leakage at row {row}");
+        }
+        let snapshot = |rows: &[usize]| -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            let mut append = |src: &DeviceBuffer, slot: usize, stride: usize| {
+                let start = bytes.len();
+                bytes.resize(start + stride, 0);
+                src.read(slot * stride, &mut bytes[start..])
+            };
+            let kv_stride = rank.shard.n_kv * 512;
+            for &row in rows {
+                append(&taps, row, tap_stride)?;
+                append(&rank.kv_swa, (pos + row) % rank.swa_ring_len, kv_stride)?;
+                append(&rank.kv_glob, pos + row, kv_stride)?;
+            }
+            Ok(bytes)
+        };
+        let expected = snapshot(&path)?;
+        rank.compact_path(pos, &path)?;
+        rank.stream.synchronize()?;
+        assert!(expected == snapshot(&(0..path.len()).collect::<Vec<_>>())?);
+        Ok(())
+    }
+
+    #[test]
+    fn path_ignores_matching_tokens_on_unrelated_branches() {
+        let mut nodes = [3, 4, 5, 6, 6, 7, 8];
+        let mut parents = [0; 16];
+        parents[..7].copy_from_slice(&[0, 0, 0, 1, 2, 3, 4]);
+        let preds = [5, 6, 6, 7, 8, 9, 10];
+        let (path, n, bonus) = accepted_path(&mut nodes, &preds, Some(&parents));
+        assert_eq!(&path[..=n], &[0, 2, 4, 6]);
+        assert_eq!(&nodes[..=n], &[3, 5, 6, 8]);
+        assert_eq!(bonus, 10);
+    }
+
+    #[test]
+    #[ignore = "requires GLIMMER_TEST_GGUF and GLIMMER_TEST_TP=2 or 4 consecutive GPUs"]
+    fn tp_tree_gather_matches_contiguous_verification() -> Result<()> {
+        let Some(model) = std::env::var_os("GLIMMER_TEST_GGUF") else { return Ok(()) };
+        let Ok(tp) = std::env::var("GLIMMER_TEST_TP") else { return Ok(()) };
+        let tp = tp.parse::<usize>()?;
+        let model = std::path::Path::new(&model);
+        crate::runtime::init()?;
+        let ord = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let devices = (ord..ord + tp).map(Device::get).collect::<Result<Vec<_>>>()?;
+        let mut engine = TpNGlimmer::open(devices, Arc::new(Gguf::open(model)?),
+            &model.with_extension("qsc"), 4096, 512, None)?;
+        // Odd M leaves half of the last warp inactive on TP4. Exercise graph
+        // replay with both masks and ordinary causal frames on every rank.
+        let nodes: [u32; 15] = std::array::from_fn(|i| (300 + i * 111) as u32);
+        let parents = [0, 0, 0, 1, 2, 2, 3, 5, 4, 7, 8, 9, 6, 11, 12, 0];
+        let chosen = [0, 2, 5, 7, 9, 11, 13];
+        let mut path = [0; 16];
+        path[..chosen.len()].copy_from_slice(&chosen);
+        let mut linear = nodes;
+        for (i, &src) in chosen.iter().enumerate() { linear[i] = nodes[src]; }
+        let vocab = engine.rank0.shard.local_vocab;
+        for _ in 0..2 {
+            let branched = engine.verify_rows(&nodes, 0, false, Some(&parents))?;
+            let scores = engine.rank0.read_local_logits(nodes.len())?;
+            engine.compact_path(0, path, chosen.len())?;
+            let (_, continuation) = engine.step_logits(77, chosen.len())?;
+            let chain = engine.verify_block_greedy(&linear, 0, false)?;
+            let reference = engine.rank0.read_local_logits(nodes.len())?;
+            for (i, &src) in chosen.iter().enumerate() {
+                assert_eq!(branched[src], chain[i]);
+                assert!(scores[src*vocab..(src+1)*vocab] == reference[i*vocab..(i+1)*vocab]);
+            }
+            // Complete vocabulary after a new token depends on every rank's KV.
+            let (_, expected) = engine.step_logits(77, chosen.len())?;
+            assert!(continuation == expected, "TP{tp} KV mismatch after compaction");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shard_covers_heads_kv_ff_vocab_for_tp_1_2_4() {
+        let cfg = test_cfg();
+        for tp in [1usize, 2, 4] {
+            let mut q_heads = Vec::new();
+            let mut kv_ranges = Vec::new();
+            let mut ff_bytes = Vec::new();
+            let mut vocab_ranges = Vec::new();
+            for r in 0..tp {
+                let sh = cfg.shard(r, tp).unwrap();
+                assert_eq!(sh.tp, tp);
+                assert_eq!(sh.rank, r);
+                assert_eq!(sh.n_head * tp, cfg.n_head as usize);
+                assert!(sh.n_kv >= 1);
+                assert_eq!(sh.gqa, sh.n_head / sh.n_kv);
+                assert_eq!(sh.n_ff % 256, 0);
+                // every local Q head must be covered by the locally replicated KV heads
+                let gqa = (cfg.n_head / cfg.n_kv) as usize;
+                let first_kv = sh.q_head0 / gqa;
+                let last_q = sh.q_head0 + sh.n_head - 1;
+                assert_eq!(first_kv, sh.kv_head0);
+                assert!(last_q / gqa < sh.kv_head0 + sh.n_kv);
+                q_heads.push((sh.q_head0, sh.n_head));
+                kv_ranges.push((sh.kv_head0, sh.n_kv));
+                ff_bytes.push((sh.ff_off, sh.n_ff));
+                vocab_ranges.push((sh.vocab_offset, sh.local_vocab));
+            }
+            // Q heads must partition exactly
+            q_heads.sort();
+            let mut next = 0usize;
+            for (off, n) in q_heads {
+                assert_eq!(off, next);
+                next += n;
+            }
+            assert_eq!(next, cfg.n_head as usize);
+            // FFN shards must partition exactly and stay 256-block aligned
+            ff_bytes.sort();
+            let mut next = 0usize;
+            for (off, n) in ff_bytes {
+                assert_eq!(off, next);
+                assert_eq!(off % 256, 0);
+                assert_eq!(n % 256, 0);
+                next += n;
+            }
+            assert_eq!(next, cfg.n_ff as usize);
+            // Vocab shards must partition exactly
+            vocab_ranges.sort();
+            let mut next = 0usize;
+            for (off, n) in vocab_ranges {
+                assert_eq!(off, next);
+                next += n;
+            }
+            assert_eq!(next, cfg.vocab_size as usize);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod q4k_fast_tests {
+    use super::*;
+
+    #[test]
+    fn compact_headers_are_lossless_or_rejected() {
+        let mut headers = Vec::new();
+        for j in 0..32u8 {
+            let min = 2 * j + 1;
+            let d: u16 = if j == 0 { 0x1000 } else { 0x2fff };
+            headers.extend(d.to_le_bytes());
+            headers.extend((0x3fff - j as u16).to_le_bytes());
+            headers.extend([1; 4]);
+            headers.extend([min | ((min >> 4) << 6); 4]);
+            headers.extend([(min << 4) | 1; 4]);
+        }
+        let (base, words) = compact_q4k_headers(&headers).unwrap();
+        assert_eq!(words.len(), 128);
+        for (h, bytes) in headers.chunks_exact(16).zip(words.chunks_exact(4)) {
+            let word = u32::from_le_bytes(bytes.try_into().unwrap());
+            assert_eq!(((word & 8191) + base as u32 - 1) as u16, u16::from_le_bytes([h[0], h[1]]));
+            assert_eq!(((word >> 13) & 16383) as u16, u16::from_le_bytes([h[2], h[3]]));
+            for k in 0..8 {
+                assert_eq!(q4k_scale_min(k, &h[4..]), (1, 2 * (word >> 27) as u8 + 1));
+            }
+        }
+        for (i, bit) in [(1, 0x80), (3, 0x40), (5, 1), (8, 1), (11, 64), (15, 16)] {
+            let mut bad = headers.clone();
+            bad[i] ^= bit;
+            assert!(compact_q4k_headers(&bad).is_none());
+        }
+        headers[16..18].copy_from_slice(&0x3000u16.to_le_bytes());
+        assert!(compact_q4k_headers(&headers).is_none());
+    }
+
+    #[test]
+    fn q4k_fast_dequant_matches_reference() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut bytes = vec![0u8; 144 * 8];
+        for b in &mut bytes {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+        // valid-ish f16 scale/min bytes keep values finite
+        for blk in 0..8 {
+            bytes[blk * 144] = 0x00;
+            bytes[blk * 144 + 1] = 0x3c; // d ~ 1.0
+            bytes[blk * 144 + 2] = 0x00;
+            bytes[blk * 144 + 3] = 0x38; // min ~ 0.5
+        }
+        let mut fast = vec![0f32; 256 * 8];
+        let mut refv = vec![0f32; 256 * 8];
+        dequant_q4k_row_fast(&bytes, &mut fast);
+        dequant_row(Canonical::Q4K, &bytes, &mut refv);
+        assert_eq!(fast.len(), refv.len());
+        for (i, (a, b)) in fast.iter().zip(refv.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "mismatch at {i}: {a} vs {b}");
+        }
+    }
+}

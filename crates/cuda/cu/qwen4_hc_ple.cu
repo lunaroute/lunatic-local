@@ -2,6 +2,47 @@
 // MTP prep, and multi-slot pointer binder kernels.
 #include "qwen4_common.cuh"
 
+struct Q4PackMxfp8Args {
+    const uint8_t* src;
+    const float* scales;
+    uint8_t* codes;
+    uint8_t* dst_scales;
+    int32_t rows, cols, scale_rows, scale_cols;
+    int32_t row_offset, col_offset, projection, repack;
+};
+static_assert(sizeof(Q4PackMxfp8Args) == 64, "Q4PackMxfp8Args size");
+
+// One warp per 32 values. Input matrices are TP-local, but their 128x128
+// scales address the full checkpoint; even shards within a block share it.
+// Write the final Inkling MMA layout directly, without a host round trip.
+LF_KERNEL(q4_pack_mxfp8_experts, Q4PackMxfp8Args) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.rows * a.cols) return;
+    const int e = blockIdx.y, r = i / a.cols, c = i % a.cols;
+    const int sr = (r + a.row_offset) / 128, sc = (c + a.col_offset) / 128;
+    const float scale = a.scales[(e * a.scale_rows + sr) * a.scale_cols + sc];
+    const uint8_t code = a.src[(int64_t)e * a.rows * a.cols + i];
+    const float v = lf_e4m3_to_f32(code) * scale;
+    float mx = fabsf(v);
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    const float p2 = lf_pow2ceil(fmaxf(__fdiv_rn(mx, 448.f), FLT_MIN));
+    const uint8_t q = lf_e4m3_from_f32(v / p2);
+    const int row = a.projection == 2 ? e * a.rows + r : 2 * (e * a.rows + r) + a.projection;
+    const int k = c / 32, steps = a.cols / 32;
+    int64_t dst = (int64_t)row * a.cols + c;
+    int64_t sdst = (int64_t)row * steps + k;
+    if (a.repack) {
+        // Same permutation as ink2_repack_moe_codes_mma and ink2_repack_mxfp8_scales_mma.
+        const int lane = (row & 7) * 4 + ((c >> 2) & 3);
+        const int word = ((row >> 3) & 1) + 2 * ((c >> 4) & 1);
+        dst = ((int64_t)(row >> 4) * steps + k) * 512 + lane * 16 + word * 4 + (c & 3);
+        sdst = ((int64_t)(row >> 4) * (steps / 2) + k / 2) * 32 + (row & 15) * 2 + (k & 1);
+    }
+    a.codes[dst] = q;
+    if ((c & 31) == 0) a.dst_scales[sdst] = mx == 0.f ? 0 : lf_e8m0_from_pow2(p2);
+}
+
 // 1. Token embedding lookup + broadcast across `hc` (`4`) residual streams:
 //    `res_hc[m, c * H + i] = embed_w[tokens[m], i]`.
 //    grid = [M * (H / 256), 1, 1] or [M, 1, 1], block = [256, 1, 1].

@@ -134,11 +134,14 @@ const ALL_23_QSC: &str = "All 23 canonical .qsc formats: BF16, F16, F32, NVFP4, 
 
 pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 
+// The general TP=1 engine remains available for mixed quantizations.
+const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"];
+
 // AtomicChat results.json checkpoint sizes, not nominal bits per weight.
 const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
     QuantEntry {
         name, weights_gib, recommended: false, min_tp: 1,
-        hardware_ids: &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"],
+        hardware_ids: GLIMMER_MULTI_QUANT_HW,
         notes: "AtomicChat / Unsloth GGUF; single slot",
     }
 }
@@ -214,8 +217,8 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         os: "Linux x86_64",
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Discrete,
-        tp_modes: &[1, 2, 8],
-        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8",
+        tp_modes: &[1, 2, 4, 8],
+        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8, native Muse Glimmer Q4_K TP=1|2|4 + DFlash-2",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -293,6 +296,15 @@ pub const MODELS: &[ModelSpec] = &[
                 min_tp: 1,
                 hardware_ids: CUDA_HW,
                 notes: "native FP4 MMA on Blackwell; HMMA on Ampere",
+            },
+            QuantEntry {
+                name: "MXFP8",
+                // 40 × 256 × 3 × 2048 × 512 routed weights: +14.06 GiB vs NVFP4.
+                weights_gib: 33.3,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "HF FP8 experts rescaled to MXFP8; TP=1/2, host PLE, excludes optional draft",
             },
             QuantEntry {
                 name: "IQ4_XS",
@@ -603,14 +615,14 @@ pub const MODELS: &[ModelSpec] = &[
         fixed_gib: GLIMMER_SCRATCH_GIB,
         replicated_weight_frac: 0.0,
         supports_vision: false,
-        supports_tp: false,
-        features: "Native CUDA Blackwell NVFP4 + Metal + Vulkan RDNA 3.5/XMX, SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
+        supports_tp: true,
+        features: "CUDA Blackwell NVFP4 TP=1, RTX 3090 (sm_86) Q4_K TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, DFlash-2, single-slot text only",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
             recommended: false,
             min_tp: 1,
-            hardware_ids: &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"],
+            hardware_ids: GLIMMER_MULTI_QUANT_HW,
             notes: "AtomicChat IQ2_XS/Q2_K/Q4_K/Q5_K; single slot",
         },
         glimmer_profile("IQ2_S", 8.51),
@@ -623,7 +635,7 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 12.74,
             recommended: false,
             min_tp: 1,
-            hardware_ids: &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"],
+            hardware_ids: GLIMMER_MULTI_QUANT_HW,
             notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; single slot",
         },
         glimmer_profile("IQ4_XS", 14.18),
@@ -632,8 +644,8 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 14.61,
             recommended: true,
             min_tp: 1,
-            hardware_ids: &["apple-silicon", "nvidia-ampere", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc"],
-            notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s)",
+            hardware_ids: ALL_HW,
+            notes: "Meta QAD native INT4 GGUF (verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s and RTX 3090 CUDA TP=1|2|4)",
         },
         QuantEntry {
             name: "NVFP4",
@@ -1069,7 +1081,8 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
         rep + sharded / tp
     };
     if model.arch == "muse-glimmer" {
-        return weights_per_gpu + glimmer_kv_gib(ctx, slots) + model.fixed_gib;
+        let kv_scale = if tp <= 1.0 { 1.0 } else { 0.5 }; // TP>=2 shards/replicates to 1 local KV head
+        return weights_per_gpu + glimmer_kv_gib(ctx, slots) * kv_scale + model.fixed_gib;
     }
     let kv_gib = (model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB) / tp.min(2.0);
     let state_gib = (model.state_bytes_per_slot * slots as f64 / GIB) / tp.min(2.0);

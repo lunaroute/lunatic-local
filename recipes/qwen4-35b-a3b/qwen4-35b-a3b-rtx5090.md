@@ -5,6 +5,19 @@ Native Blackwell (`sm_120a`) CUDA support for **`Qwen4-35B-A3B`** in `lunatic-lo
 directly in a single zero-CUDA-runtime-dependency binary (`dlopen("libcuda.so.1")`, `GLIBC <= 2.35`,
 no `libcublas`, no Python, no PyTorch, no checkpoint repacking).
 
+## Choosing expert precision for HF checkpoints
+
+These RTX 5090 benchmarks use **native NVFP4**. For `Qwen/Qwen4-35B-A3B-FP8`, CUDA instead defaults to `experts=mxfp8` at TP=1 or TP=2. It converts 128×128 E4M3 blocks to E4M3 with a power-of-two scale per 32 values. This keeps 8-bit codes, **not** the exact HF values. There is no automatic downgrade on allocation failure. The routed experts alone occupy about 30.94 GiB at TP=1 (14.06 GiB more than NVFP4), before dense weights, scratch, KV, PLE or a draft. Use two cards or a higher-memory GPU for this path.
+
+```bash
+# Preserve 8-bit expert storage across two cards
+./target/release/lunatic-local serve ./Qwen4-35B-A3B-FP8 --tp 2 --devices 0,1 --ctx 8192
+# Explicitly request the previous lossy 4-bit conversion on a single 32 GB card
+./target/release/lunatic-local serve ./Qwen4-35B-A3B-FP8 --nvfp4-moe --ctx 8192
+```
+
+Both `serve` and `perf_qwen4_cuda` accept `--nvfp4-moe` or `LUNATIC_QWEN4_NVFP4_MOE=1`. Check `experts=` in startup output. `--bf16` applies to dense projections, the head and MTP, **not** routed experts. BF16/F32 expert checkpoints still use NVFP4 round-to-nearest conversion with a warning. Native NVFP4 checkpoints and GGUF loading are unchanged.
+
 ## Verified Live 575 W RTX 5090 Benchmarks
 
 Measured live on a stock 575 W NVIDIA GeForce RTX 5090 (32 GB GDDR7) over `/v1/chat/completions`

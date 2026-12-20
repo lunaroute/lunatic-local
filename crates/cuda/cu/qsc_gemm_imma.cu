@@ -1921,6 +1921,8 @@ LF_DEV float2 qsc_magic_scale_pair(float dx) {
     return make_float2(sx, -12582912.0f * sx);
 }
 
+#include "glimmer_prefill.cuh"
+
 // Unpack 32 quantized weights directly to `int8_t[32]` (`2 x uint4`, ZERO I2F/FMUL/F2BF16!) + `(dl, ml)`.
 template <int FMT>
 LF_DEV void qsc_unpack32_s8(
@@ -2294,9 +2296,10 @@ LF_DEV void qsc_unpack64_s8_iq3xxs_smem(
 // FULL-RATE `284 TOPS` `IMMA.16832.S32.S8` `BK=128` Dense Prefill GEMM (`BN=128, BM=128, BK=128`, `256` threads):
 // - `41 KiB` smem (`2 CTAs/SM` @ 100 KiB carveout), 2x fewer barriers & 2x fewer Q4_K/Q5_K/IQ4_XS header/weight loads!
 // - `0x4B400000` magic seed (ZERO quarter-rate `I2FP`!), `cp.async.cg` X overlapped with `W` unpack!
-template <int FMT>
+template <int FMT, bool TILED = false>
 LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
     constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K);
+    static_assert(!TILED || FMT == QSC_FMT_Q4K, "tiled prefill kernel is Q4_K only");
     int m_cta = (int)blockIdx.x * 128;
     int n_cta = (int)blockIdx.y * 128;
     if (n_cta >= a.n || m_cta >= a.m || a.k <= 0) return;
@@ -2406,6 +2409,41 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
                     uint32_t sc2 = __ldg((const uint32_t*)(w_rp + (int64_t)blk64 * 4));
                     s_dw[tk64 * 2 + 0][nr_w] = __half2float(__ushort_as_half((uint16_t)(sc2 & 0xFFFFu))) * tsc;
                     s_dw[tk64 * 2 + 1][nr_w] = __half2float(__ushort_as_half((uint16_t)(sc2 >> 16))) * tsc;
+                } else if constexpr (TILED) {
+                    int tile = r_glob >> 6;
+                    int rr = r_glob & 63;
+                    int blk = blk64 >> 2;
+                    int g4 = blk64 & 3;
+                    int ib0 = g4 * 2;
+                    const uint8_t* qp =
+                        a.codes + ((int64_t)tile * n_blocks + blk) * (64 * 128) + rr * 128 + g4 * 32;
+                    int64_t header = ((int64_t)tile * n_blocks + blk) * 64 + rr;
+                    if (a.fmt < 0) {
+                        float2 dm = gl_compact_dm(__ldg((const uint32_t*)a.params + header), -a.fmt);
+                        s_dw[tk64 * 2][nr_w] = s_dw[tk64 * 2 + 1][nr_w] = dm.x * tsc;
+                        s_mw[tk64 * 2][nr_w] = s_mw[tk64 * 2 + 1][nr_w] = dm.y * tsc;
+                    } else {
+                        const uint8_t* pp = a.params + header * 16;
+                        float dt = qsc_f16_ua(pp) * tsc;
+                        float mt = qsc_f16_ua(pp + 2) * tsc;
+                        uint8_t sc0, mn0, sc1, mn1;
+                        qsc_scale_min_k4(ib0, pp + 4, sc0, mn0);
+                        qsc_scale_min_k4(ib0 + 1, pp + 4, sc1, mn1);
+                        s_dw[tk64 * 2 + 0][nr_w] = dt * (float)sc0;
+                        s_dw[tk64 * 2 + 1][nr_w] = dt * (float)sc1;
+                        s_mw[tk64 * 2 + 0][nr_w] = mt * (float)mn0;
+                        s_mw[tk64 * 2 + 1][nr_w] = mt * (float)mn1;
+                    }
+                    uint4 v0 = __ldg((const uint4*)(qp + 0));
+                    uint4 v1 = __ldg((const uint4*)(qp + 16));
+                    *(uint4*)(dst64 + 0)  = make_uint4(v0.x & 0x0F0F0F0Fu, v0.y & 0x0F0F0F0Fu,
+                                                       v0.z & 0x0F0F0F0Fu, v0.w & 0x0F0F0F0Fu);
+                    *(uint4*)(dst64 + 16) = make_uint4(v1.x & 0x0F0F0F0Fu, v1.y & 0x0F0F0F0Fu,
+                                                       v1.z & 0x0F0F0F0Fu, v1.w & 0x0F0F0F0Fu);
+                    *(uint4*)(dst64 + 32) = make_uint4((v0.x >> 4) & 0x0F0F0F0Fu, (v0.y >> 4) & 0x0F0F0F0Fu,
+                                                       (v0.z >> 4) & 0x0F0F0F0Fu, (v0.w >> 4) & 0x0F0F0F0Fu);
+                    *(uint4*)(dst64 + 48) = make_uint4((v1.x >> 4) & 0x0F0F0F0Fu, (v1.y >> 4) & 0x0F0F0F0Fu,
+                                                       (v1.z >> 4) & 0x0F0F0F0Fu, (v1.w >> 4) & 0x0F0F0F0Fu);
                 } else {
                     float dl0, ml0, dl1, ml1;
                     qsc_unpack64_s8<FMT>(w_rc, w_rp, blk64, tsc, dst64, dl0, ml0, dl1, ml1);
@@ -2478,7 +2516,7 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
         __syncthreads();
     }
 
-    if (base_mode == 0) {
+    if (base_mode == 0 && split_k == 1) {
         bf16_t* out_bf = (bf16_t*)a.out;
 #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
@@ -2497,7 +2535,7 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
                 }
             }
         }
-    } else if (base_mode == 1) {
+    } else if (base_mode == 1 || base_mode == 0) {
         float* out_f = (float*)a.out;
         if (split_k > 1) out_f += (int64_t)(int)blockIdx.z * (int64_t)a.m * a.n;
 #pragma unroll
@@ -2542,6 +2580,11 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
 
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq4xs_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ4XS>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q4k_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q4K>(a); }
+// A single M tile benefits from keeping two CTAs resident for split-K.
+// For larger prompts let ptxas use more than 128 registers: on sm_86 this
+// removes spills from every K32 iteration of the 64-accumulator inner loop.
+extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q4k_tiled_short_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q4K, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 1) void qsc_gemm_imma32_q4k_tiled_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q4K, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q5k_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q5K>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q8_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q8>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq3s_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ3S>(a); }
