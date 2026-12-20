@@ -89,6 +89,8 @@ pub use qwen4::{PleModePref, Qwen4Cuda as Qwen4QscCuda, Qwen4CudaConfig};
 #[cfg(feature = "cuda")]
 pub use qwen4_runner::Qwen4Cuda;
 #[cfg(feature = "cuda")]
+pub use qwen4_weights::Qwen4ExpertsPrecision;
+#[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 #[cfg(feature = "cuda")]
 pub use vision::VisionEncoderCuda;

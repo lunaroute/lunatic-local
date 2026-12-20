@@ -3560,6 +3560,10 @@ impl Tp2Qwen4Hf {
         self.rank0.kv_fp8()
     }
 
+    pub fn experts_precision(&self) -> crate::qwen4_weights::Qwen4ExpertsPrecision {
+        self.rank0.experts_precision()
+    }
+
     pub fn num_slots(&self) -> usize {
         self.rank0.num_slots()
     }
