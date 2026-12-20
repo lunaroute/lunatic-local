@@ -17,10 +17,45 @@ p='Write Python code for a stable merge sort and include examples and unit tests
 
 - Default: Q4_K weights, Q8 activations and FP16 KV. Only the local layers rotate Q/K. Local KV holds the 2,048-token window plus up to 255 rows for safe chunk writes. Global layers store all positions.
 - `--xmx`: FP16 matrix inputs with FP32 accumulation for prefill only. Faster on long prompts, but can change near-tied decisions. Compare against the same prompt path when checking speculative parity.
-- `--dflash FILE`: the official 16-token DFlash-2 drafter, not MTP. Verify up to four or eight inputs with the target's Q8 arithmetic. Start wide for prompts of at least 2,048 tokens; otherwise widen after a full four-token run. At long contexts stay wide unless the first proposal is rejected. Only consumed inputs advance draft state. Target and draft transformer projections run on GPU; the shared DFlash-2 selector reranks shortlisted candidates on the host.
+- `--dflash FILE`: the official 16-token DFlash-2 drafter, not MTP. Verify up to four or eight inputs with the target's Q8 arithmetic. Use the smallest gap between the two best reranked scores across the first four proposals. Verify wide for gaps ≥0.8, or ≥0.35 when recent acceptance or a long context favors widening. These are empirical thresholds, not calibrated probabilities. The target still decides each token. Only consumed inputs advance draft state. Target and draft transformer projections run on GPU; the shared DFlash-2 selector reranks shortlisted candidates on the host.
 - Each JSON line includes prompt IDs, generated IDs, text, time to first token, prefill rate and decode rate. Decode counts tokens after the first and includes proposal, verification and state commits. It excludes model loading, tokenization and printing.
 
-## B390 measurements
+## B390 benchmark — 2026-12-19
+
+[Inputs and all 60 measurements](glimmer-1.5-arc-b390-2026-12-19.json) · Lunatic `b8af11f` vs llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` on Intel Arc B390 Xe3 UMA, Linux 7.3.6-17-omarchy. Official target and draft, context 8192, one user, greedy, three sequential requests per cell in a fresh process, no prompt reuse. Each engine ran separately, llama.cpp first. The first request is included in each median; model load is not. Native here means `perf_glimmer`, not an HTTP server. DFlash-2 is opt-in in both engines.
+
+**Median decode tokens/s** (excludes first token). The last two columns give the first request alone, not a cold disk load.
+
+| Case (input → output) | llama plain | Native | llama draft | Native draft | First llama draft | First native draft |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 · Merge sort 16 → 64 | 5.48 | 6.55 | 11.03 | 14.17 | 10.27 | 11.91 |
+| 1 · Tides 19 → 64 | 6.24 | 6.58 | 7.36 | 12.72 | 6.87 | 12.19 |
+| 2 · README 512 → 64 | 6.25 | 6.18 | 13.47 | 15.50 | 11.64 | 14.56 |
+| 3 · Retrieval 2,333 → 43 | 6.32 | 4.30 | 18.99 | 21.76 | 18.11 | 19.14 |
+| 0s · Merge sort 16 → 256 | 6.42 | 6.45 | 15.95 | 16.83 | 15.52 | 15.31 |
+
+**Median prompt tokens/s** and approximate draft-enabled generation time in seconds. Time is the median of each run's reported prompt time plus `(output−1)/decode_rate`; not HTTP latency. Native prompt time includes the first prediction. llama.cpp reports prompt evaluation time. These boundaries are not identical.
+
+| Case | llama plain | Native | llama draft | Native draft | llama seconds | Native seconds |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 26.60 | 49.05 | 28.91 | 48.10 | 6.26 | 4.78 |
+| 1 | 48.52 | 40.46 | 33.72 | 39.39 | 9.10 | 5.44 |
+| 2 | 84.56 | 51.05 | 347.09 | 307.46 | 6.15 | 5.73 |
+| 3 | 342.36 | 222.98 | 323.19 | 226.13 | 9.54 | 12.24 |
+| 0s | 42.19 | 48.63 | 42.27 | 43.42 | 16.37 | 15.52 |
+
+**Parity and limits.** Native DFlash matched native plain on all 1,473 paired output IDs. Both engines agreed on every token in cases 0–2. In case 3 both returned `582139` after repetitive filler, then native emitted EOT and llama.cpp a newline at token 43. For 0s both native paths emitted `20694` at token 100 versus llama.cpp `1015`. The last two cases measure the same input and length, not identical continuations. The native draft median led on all five decode rows, but retrieval was slower including prefill. Power and memory traffic were not locked. In particular PP512 and the short llama.cpp rates varied substantially across sessions; do not treat this as a guaranteed speedup or replace faster earlier controls with slower ones.
+
+**What changed.** In separate alternating tests after one warm-up, current-proposal margins vs history alone raised sustained code from 19.87 to 20.80 tok/s (68 → 64 rounds), a 128-token heat-pump explanation from 13.63 to 14.73, and a 128-token LRU cache task from 14.02 to 15.48. README slipped from 15.61 to 15.48. Two measured runs per path; these are not the 60-run comparison above. Fusing SwiGLU with XMX packing showed no consistent gain and was reverted.
+
+**Replay.** Use `prompts["0"]` for both 0 and 0s. Cases 2 and 3 alone use `--xmx` in Lunatic. The JSON stores the exact IDs and SHA-256 of each output as consecutive little-endian u32s. `plain_prefix` is the common prefix length with the corresponding llama.cpp plain run. For instance:
+
+```bash
+ids=$(python -c 'import json; print(json.load(open("recipes/glimmer-1.5-arc-b390-2026-12-19.json"))["prompts"]["2"])')
+"$b" --model "$GLIMMER" --ids "$ids" --ctx 8192 --gen 64 --repeat 3 --xmx --dflash "$GLIMMER_DRAFT"
+```
+
+## Earlier B390 measurements (before confidence gating)
 
 Median generated tokens/s from three sequential runs per cell, 8K context, 64 greedy outputs per run. These are engine decode rates, not end-to-end HTTP latency. Rates vary with shared-memory traffic and power state. The short inputs use Q8 prefill; the 512-token input uses `--xmx` for `perf_glimmer`.
 
@@ -55,4 +90,4 @@ cargo test --release --locked -p kernels --test qwen4_ops -- --test-threads=1
 cargo test --release --locked -p lunatic-local --test glimmer -- --include-ignored --test-threads=1
 ```
 
-For a reference use llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` with `-dev Vulkan0 -ngl all -fa on -c 8192 -np 1 --no-mmproj --fit off`. For speculative runs add `--spec-type draft-dflash2 -md "$GLIMMER_DRAFT" -ngld all`. Submit verbatim token arrays to `/completion` with `temperature: 0`, `cache_prompt: false`, `return_tokens: true`, `n_predict: 64`. Compare against both plain and default speculative settings. [Muse Inference](https://dev.meta.ai/docs/muse-glimmer/muse-inference) does not list an Intel GPU backend; this is not a performance comparison with that engine.
+For a reference use llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` with `-dev Vulkan0 -ngl all -fa on -c 8192 -np 1 --no-mmproj --fit off`. For speculative runs add `--spec-type draft-dflash2 -md "$GLIMMER_DRAFT" -ngld all`. Submit verbatim token arrays to `/completion` with `temperature: 0`, `cache_prompt: false`, `return_tokens: true`, `ignore_eos: true`, `seed: 42`, `n_predict` equal to the row's output count. Confirm `cache_n: 0` and the full `prompt_n`. Compare against both plain and default speculative settings. [Muse Inference](https://dev.meta.ai/docs/muse-glimmer/muse-inference) does not list an Intel GPU backend; this is not a performance comparison with that engine.
