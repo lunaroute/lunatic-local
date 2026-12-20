@@ -96,7 +96,7 @@ python3 scripts/compare_glimmer.py record /tmp/lunatic_glimmer.json --port 8080 
 | **`compare_glimmer.py` — `code` (`512` tok)** | **`402.3–408.4 tok/s`** *(Workstation: **`453.8`**)* | `327.3–330.6 tok/s` *(Workstation: `439.3–440.0`)* | **`+22.9%..+23.5%` faster** |
 | **`compare_glimmer.py` — `prose` (`512` tok)** | **`173.1–175.5 tok/s`** *(Workstation: **`184.0`**)* | `163.4–164.9 tok/s` *(Workstation: `179.3–179.7`)* | **`+5.9%..+6.4%` faster** |
 | **`compare_glimmer.py` — `copy` (`512` tok)** | **`707.2–713.5 tok/s`** *(Workstation: **`771.9`**)* | `517.5–520.5 tok/s` *(Workstation: `538.4–538.7`)* | **`+36.7%..+43.4%` faster** |
-| **Cold HTTP TTFT (`512` / `2K` / `8K`)** | **`75.9 ms` / `187.7 ms` / `681.2 ms`** *(up to **`12,389 tok/s`**)* | `96.5 ms` / `206.3 ms` / `737.1 ms` | **`+8.2%..+27.1%` faster prefill** |
+| **Cold HTTP TTFT (`512` / `2K` / `8K`)** | **`75.9 ms` / `187.7 ms` / `681.2 ms`** *(up to **`12,285 tok/s`**)* | `96.5 ms` / `206.3 ms` / `737.1 ms` | **`+8.2%..+27.1%` faster prefill** |
 | **Cold HTTP TTFT (`32K` / `128K`)** | **`2.85 s` (`11,861 tok/s`) / `14.83 s` (`8,566 tok/s`)** | `3.20 s` (`10,570 tok/s`) / `16.33 s` (`7,781 tok/s`) | **`-348 ms` @ `32K` · `-1.50 s` @ `128K`** |
 | **Cold `128K` Long-Context Decode** | **`162.9 tok/s`** *(best `194.5`)* | `123.0 tok/s` | **`+32.4%` faster decode** |
 | **Warm `32K` Multi-Turn (`33,448` cached)** | **`43.0 ms` TTFT** · **`475.2 tok/s` decode** *(WS: `37.0 ms` / `524.2`)* | `184.1 ms` TTFT · `382.4 tok/s` decode | **`4.28×` lower TTFT · `+24.3%` decode** |

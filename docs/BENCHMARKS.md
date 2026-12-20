@@ -192,10 +192,10 @@ Measured on both `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB
 | **`compare_glimmer.py` — `copy` (`512` tok)** | **`707.20` / `713.55 tok/s`** *(`0.718 s`, best `0.666 s` / `768.8`)* | `517.51` / `520.51 tok/s` *(`0.989` / `0.984 s`)* | **`+36.7%..+37.1%` faster (`-266 ms`)** |
 | **Cold `~512` HTTP TTFT & Decode (`548` pt)** | **`75.9 ms`** *(`7,220 tok/s`)* · **`206.2 tok/s` dec** *(best `238.4`)* | `96.5 ms` *(`5,681 tok/s`)* · `185.1 tok/s` dec | **`+27.1%` prefill · `+11.4%` decode** |
 | **Cold `~2K` HTTP TTFT & Decode (`2,052` pt)** | **`187.7 ms`** *(`10,933 tok/s`, raw `12,968`)* · `177.9` *(mean **`190.8`**)* | `206.3 ms` *(`9,945 tok/s`)* · `181.6` *(mean `185.1`)* | **`+9.9%` prefill · `+3.1%` mean dec** |
-| **Cold `~8K` HTTP TTFT & Decode (`8,350` pt)** | **`681.2 ms`** *(`12,258 tok/s`, best `12,389`)* · **`206.9 tok/s` dec** | `737.1 ms` *(`11,328 tok/s`)* · `176.3 tok/s` dec | **`+8.2%` prefill · `+17.4%` decode** |
-| **Cold `~32K` HTTP TTFT & Decode (`33,803` pt)** | **`2,849.8 ms`** *(`11,861 tok/s`)* · **`183.1 tok/s` dec** *(best `216.1`)* | `3,198.0 ms` *(`10,570 tok/s`)* · `183.2 tok/s` dec | **`-348 ms` TTFT (`+12.2%` prefill)** |
+| **Cold `~8K` HTTP TTFT & Decode (`8,350` pt)** | **`681.2 ms`** *(`12,258 tok/s`, best `12,285`)* · **`206.9 tok/s` dec** | `737.1 ms` *(`11,328 tok/s`)* · `176.3 tok/s` dec | **`+8.2%` prefill · `+17.4%` decode** |
+| **Cold `~32K` HTTP TTFT & Decode (`33,803` pt)** | **`2,849.8 ms`** *(`11,861 tok/s`)* · **`183.1 tok/s` dec** *(best `193.9`)* | `3,198.0 ms` *(`10,570 tok/s`)* · `183.2 tok/s` dec | **`-348 ms` TTFT (`+12.2%` prefill)** |
 | **Cold `~128K` HTTP TTFT & Decode (`127,045` pt)** | **`14,831.4 ms`** *(`8,566 tok/s`)* · **`162.9 tok/s` dec** *(best `194.5`)* | `16,327.1 ms` *(`7,781 tok/s`)* · `123.0 tok/s` dec | **`-1.50 s` TTFT (`+10.1%` pf) · `+32.4%` decode** |
-| **Warm `32K` Multi-Turn Prefix-Cache (`33,448` cached)** | **`43.0 ms` TTFT** · **`475.2 tok/s` dec** *(best `558.9`)* | `184.1 ms` TTFT · `382.4 tok/s` dec | **`4.28×` lower TTFT · `+24.3%` decode** |
+| **Warm `32K` Multi-Turn Prefix-Cache (`33,448` cached)** | **`43.0 ms` TTFT** · **`475.2 tok/s` dec** *(best `554.1`)* | `184.1 ms` TTFT · `382.4 tok/s` dec | **`4.28×` lower TTFT · `+24.3%` decode** |
 | **`BurstEdit` Code Refactor (`1,600` tok, `"prediction"`)** | **`1,571.8–1,624.3 tok/s`** *(`0.862–1.018 s` wall)* | *Unsupported* | Dual-view `SuffixDrafter` cursor |
 | **Full `1M` (`1,048,576`) Active Context (`Q8_0` / `FP16` KV)** | **`29.54–38.14 GiB`** (**`274.1 tok/s`** `DFlash-2` decode) | Hard-capped at `876,544` | **Full `1M` context in `< 30–39 GiB`** |
 
