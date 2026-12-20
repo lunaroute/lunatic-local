@@ -122,6 +122,15 @@ fn build_tiny_checkpoint(
     cfg: &TinyCfg,
     skip_tensor: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    build_tiny_checkpoint_inner(dir, cfg, skip_tensor, None)
+}
+
+fn build_tiny_checkpoint_inner(
+    dir: &Path,
+    cfg: &TinyCfg,
+    skip_tensor: Option<&str>,
+    bad_len: Option<(&str, usize)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let config = json!({
         "model_type": "cohere_asr_v2",
         "vocab_size": cfg.vocab_size,
@@ -260,6 +269,15 @@ fn build_tiny_checkpoint(
         det(cfg.vocab_size * dd, 51, 0.1),
     );
 
+    if let Some((name, new_len)) = bad_len {
+        for (n, shape, data) in owned.iter_mut() {
+            if n == name {
+                data.resize(new_len, 0.0);
+                *shape = vec![new_len];
+                break;
+            }
+        }
+    }
     let refs: Vec<(&str, &[usize], &[f32])> = owned
         .iter()
         .filter(|(name, _, _)| skip_tensor != Some(name.as_str()))
@@ -427,5 +445,22 @@ fn scalar_vs_simd_end_to_end_parity() {
         assert_eq!(a.word, b.word);
         assert!((a.start - b.start).abs() < 1e-3);
         assert!((a.end - b.end).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn invalid_checkpoint_non_matrix_tensor_shape_errors() {
+    let q = CohereQuant::from_str("q4_1").unwrap();
+    for (tensor, new_len) in [
+        ("encoder.pre_encode.conv.0.bias", 100usize),
+        ("transf_decoder._decoder.layers.0.self_norm.weight", 3usize),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        build_tiny_checkpoint_inner(dir.path(), &TinyCfg::tiny(), None, Some((tensor, new_len))).unwrap();
+        let err = match CohereAsrCpu::load(dir.path(), q) {
+            Ok(_) => panic!("expected shape error for {tensor}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains(tensor), "unexpected error for {tensor}: {err}");
     }
 }

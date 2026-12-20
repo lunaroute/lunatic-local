@@ -262,12 +262,25 @@ fn run_gemm(mat: &PackedMat, x: &[f32], m: usize, y: &mut [f32], simd: SimdPath,
     gemm(mat, x, m, y, simd, pool);
 }
 
-fn read_tensor(st: &Safetensors, name: &str) -> anyhow::Result<Vec<f32>> {
-    st.read_f32(name)
+fn read_tensor(st: &Safetensors, name: &str, expected: usize) -> anyhow::Result<Vec<f32>> {
+    let values = st.read_f32(name)?;
+    anyhow::ensure!(
+        values.len() == expected,
+        "{name}: expected {expected} values, got {}",
+        values.len()
+    );
+    Ok(values)
 }
 
-fn concat_tensors(st: &Safetensors, names: &[String]) -> anyhow::Result<Vec<f32>> {
-    st.concat_f32(names)
+fn concat_tensors(st: &Safetensors, names: &[String], expected: usize) -> anyhow::Result<Vec<f32>> {
+    let values = st.concat_f32(names)?;
+    anyhow::ensure!(
+        values.len() == expected,
+        "{}: expected {expected} concatenated values, got {}",
+        names.join("+"),
+        values.len()
+    );
+    Ok(values)
 }
 
 impl Encoder {
@@ -284,10 +297,10 @@ impl Encoder {
         let inter = cfg.enc_inter;
         let out_k = cfg.enc_sub_channels * (cfg.num_mel_bins / cfg.enc_sub_factor);
         let sub = SubW {
-            c0_w: read_tensor(st, "encoder.pre_encode.conv.0.weight")?,
-            c0_b: read_tensor(st, "encoder.pre_encode.conv.0.bias")?,
-            c2_w: read_tensor(st, "encoder.pre_encode.conv.2.weight")?,
-            c2_b: read_tensor(st, "encoder.pre_encode.conv.2.bias")?,
+            c0_w: read_tensor(st, "encoder.pre_encode.conv.0.weight", 256 * 9)?,
+            c0_b: read_tensor(st, "encoder.pre_encode.conv.0.bias", 256)?,
+            c2_w: read_tensor(st, "encoder.pre_encode.conv.2.weight", 256 * 9)?,
+            c2_b: read_tensor(st, "encoder.pre_encode.conv.2.bias", 256)?,
             c3_w: load_packed_mat(
                 cache,
                 st,
@@ -297,9 +310,9 @@ impl Encoder {
                 WeightFmt::F16,
                 scratch,
             )?,
-            c3_b: read_tensor(st, "encoder.pre_encode.conv.3.bias")?,
-            c5_w: read_tensor(st, "encoder.pre_encode.conv.5.weight")?,
-            c5_b: read_tensor(st, "encoder.pre_encode.conv.5.bias")?,
+            c3_b: read_tensor(st, "encoder.pre_encode.conv.3.bias", 256)?,
+            c5_w: read_tensor(st, "encoder.pre_encode.conv.5.weight", 256 * 9)?,
+            c5_b: read_tensor(st, "encoder.pre_encode.conv.5.bias", 256)?,
             c6_w: load_packed_mat(
                 cache,
                 st,
@@ -309,7 +322,7 @@ impl Encoder {
                 WeightFmt::F16,
                 scratch,
             )?,
-            c6_b: read_tensor(st, "encoder.pre_encode.conv.6.bias")?,
+            c6_b: read_tensor(st, "encoder.pre_encode.conv.6.bias", 256)?,
             out_w: load_packed_mat(
                 cache,
                 st,
@@ -319,7 +332,7 @@ impl Encoder {
                 WeightFmt::F16,
                 scratch,
             )?,
-            out_b: read_tensor(st, "encoder.pre_encode.out.bias")?,
+            out_b: read_tensor(st, "encoder.pre_encode.out.bias", d)?,
         };
 
         let mut layers = Vec::with_capacity(cfg.enc_layers);
@@ -340,6 +353,7 @@ impl Encoder {
             let ff1_gu_b = concat_tensors(
                 st,
                 &names(&["feed_forward1.gate_proj.bias", "feed_forward1.up_proj.bias"]),
+                2 * inter,
             )?;
             let ff1_dn = load_packed_mat(
                 cache,
@@ -350,7 +364,7 @@ impl Encoder {
                 enc_mode,
                 scratch,
             )?;
-            let ff1_dn_b = read_tensor(st, &format!("{p}.feed_forward1.down_proj.bias"))?;
+            let ff1_dn_b = read_tensor(st, &format!("{p}.feed_forward1.down_proj.bias"), d)?;
 
             let qkv = load_packed_mat(
                 cache,
@@ -374,7 +388,7 @@ impl Encoder {
                 enc_mode,
                 scratch,
             )?;
-            let o_bias = read_tensor(st, &format!("{p}.self_attn.linear_out.bias"))?;
+            let o_bias = read_tensor(st, &format!("{p}.self_attn.linear_out.bias"), d)?;
 
             let pw1 = load_packed_mat(
                 cache,
@@ -385,7 +399,7 @@ impl Encoder {
                 enc_mode,
                 scratch,
             )?;
-            let pw1_b = read_tensor(st, &format!("{p}.conv.pointwise_conv1.bias"))?;
+            let pw1_b = read_tensor(st, &format!("{p}.conv.pointwise_conv1.bias"), 2 * d)?;
             let pw2 = load_packed_mat(
                 cache,
                 st,
@@ -395,13 +409,13 @@ impl Encoder {
                 enc_mode,
                 scratch,
             )?;
-            let pw2_b = read_tensor(st, &format!("{p}.conv.pointwise_conv2.bias"))?;
-            let dw_raw = read_tensor(st, &format!("{p}.conv.depthwise_conv.weight"))?;
-            let dw_b_raw = read_tensor(st, &format!("{p}.conv.depthwise_conv.bias"))?;
-            let bn_w = read_tensor(st, &format!("{p}.conv.batch_norm.weight"))?;
-            let bn_b = read_tensor(st, &format!("{p}.conv.batch_norm.bias"))?;
-            let bn_mean = read_tensor(st, &format!("{p}.conv.batch_norm.running_mean"))?;
-            let bn_var = read_tensor(st, &format!("{p}.conv.batch_norm.running_var"))?;
+            let pw2_b = read_tensor(st, &format!("{p}.conv.pointwise_conv2.bias"), d)?;
+            let dw_raw = read_tensor(st, &format!("{p}.conv.depthwise_conv.weight"), d * 9)?;
+            let dw_b_raw = read_tensor(st, &format!("{p}.conv.depthwise_conv.bias"), d)?;
+            let bn_w = read_tensor(st, &format!("{p}.conv.batch_norm.weight"), d)?;
+            let bn_b = read_tensor(st, &format!("{p}.conv.batch_norm.bias"), d)?;
+            let bn_mean = read_tensor(st, &format!("{p}.conv.batch_norm.running_mean"), d)?;
+            let bn_var = read_tensor(st, &format!("{p}.conv.batch_norm.running_var"), d)?;
             let (dw_w, dw_b) = fold_batch_norm(&dw_raw, &dw_b_raw, &bn_w, &bn_b, &bn_mean, &bn_var);
 
             let ff2_gu = load_packed_mat(
@@ -416,6 +430,7 @@ impl Encoder {
             let ff2_gu_b = concat_tensors(
                 st,
                 &names(&["feed_forward2.gate_proj.bias", "feed_forward2.up_proj.bias"]),
+                2 * inter,
             )?;
             let ff2_dn = load_packed_mat(
                 cache,
@@ -426,37 +441,36 @@ impl Encoder {
                 enc_mode,
                 scratch,
             )?;
-            let ff2_dn_b = read_tensor(st, &format!("{p}.feed_forward2.down_proj.bias"))?;
+            let ff2_dn_b = read_tensor(st, &format!("{p}.feed_forward2.down_proj.bias"), d)?;
 
             layers.push(EncLayer {
-                norm_ff1: read_tensor(st, &format!("{p}.norm_feed_forward1.weight"))?,
+                norm_ff1: read_tensor(st, &format!("{p}.norm_feed_forward1.weight"), d)?,
                 ff1_gu,
                 ff1_gu_b,
                 ff1_dn,
                 ff1_dn_b,
-                norm_attn: read_tensor(st, &format!("{p}.norm_self_att.weight"))?,
+                norm_attn: read_tensor(st, &format!("{p}.norm_self_att.weight"), d)?,
                 qkv,
-                q_norm: read_tensor(st, &format!("{p}.self_attn.q_norm.weight"))?,
-                k_norm: read_tensor(st, &format!("{p}.self_attn.k_norm.weight"))?,
+                q_norm: read_tensor(st, &format!("{p}.self_attn.q_norm.weight"), dh)?,
+                k_norm: read_tensor(st, &format!("{p}.self_attn.k_norm.weight"), dh)?,
                 o_proj,
                 o_bias,
-                norm_conv: read_tensor(st, &format!("{p}.norm_conv.weight"))?,
+                norm_conv: read_tensor(st, &format!("{p}.norm_conv.weight"), d)?,
                 pw1,
                 pw1_b,
                 dw_w,
                 dw_b,
                 pw2,
                 pw2_b,
-                norm_ff2: read_tensor(st, &format!("{p}.norm_feed_forward2.weight"))?,
+                norm_ff2: read_tensor(st, &format!("{p}.norm_feed_forward2.weight"), d)?,
                 ff2_gu,
                 ff2_gu_b,
                 ff2_dn,
                 ff2_dn_b,
             });
-            let _ = dh;
         }
 
-        let final_norm = read_tensor(st, "encoder.final_norm.weight")?;
+        let final_norm = read_tensor(st, "encoder.final_norm.weight", d)?;
         let bridge = load_packed_mat(
             cache,
             st,
@@ -1478,23 +1492,23 @@ impl CohereAsrCpu {
                 &mut scratch,
             )?;
             dec_layers.push(DecLayer {
-                self_norm: read_tensor(&st, &format!("{p}.self_norm.weight"))?,
+                self_norm: read_tensor(&st, &format!("{p}.self_norm.weight"), dec_dim)?,
                 self_qkv,
-                self_q_norm: read_tensor(&st, &format!("{p}.self_attention.q_norm.weight"))?,
-                self_k_norm: read_tensor(&st, &format!("{p}.self_attention.k_norm.weight"))?,
+                self_q_norm: read_tensor(&st, &format!("{p}.self_attention.q_norm.weight"), dec_dh)?,
+                self_k_norm: read_tensor(&st, &format!("{p}.self_attention.k_norm.weight"), dec_dh)?,
                 self_o,
-                cross_norm: read_tensor(&st, &format!("{p}.cross_norm.weight"))?,
+                cross_norm: read_tensor(&st, &format!("{p}.cross_norm.weight"), dec_dim)?,
                 cross_q,
-                cross_q_norm: read_tensor(&st, &format!("{p}.cross_attention.q_norm.weight"))?,
+                cross_q_norm: read_tensor(&st, &format!("{p}.cross_attention.q_norm.weight"), dec_dh)?,
                 cross_kv,
-                cross_k_norm: read_tensor(&st, &format!("{p}.cross_attention.k_norm.weight"))?,
+                cross_k_norm: read_tensor(&st, &format!("{p}.cross_attention.k_norm.weight"), dec_dh)?,
                 cross_o,
-                ffn_norm: read_tensor(&st, &format!("{p}.ffn_norm.weight"))?,
+                ffn_norm: read_tensor(&st, &format!("{p}.ffn_norm.weight"), dec_dim)?,
                 ffn_gu,
                 ffn_dn,
             });
         }
-        let dec_final_norm = read_tensor(&st, "transf_decoder._decoder.final_norm.weight")?;
+        let dec_final_norm = read_tensor(&st, "transf_decoder._decoder.final_norm.weight", dec_dim)?;
         let embed = load_packed_mat(
             &mut cache,
             &st,

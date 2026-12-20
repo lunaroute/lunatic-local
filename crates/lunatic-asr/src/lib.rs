@@ -378,20 +378,38 @@ fn choose_auto_backend(
     }
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn select_cuda_ordinal(caps: &[Option<(i32, i32)>], env: Option<&str>) -> Option<usize> {
+    let supported =
+        |cc: Option<(i32, i32)>| matches!(cc, Some((8, 6)) | Some((12, 0)) | Some((12, 1)));
+    if let Some(raw) = env {
+        let ord: usize = raw.trim().parse().ok()?;
+        return (ord < caps.len() && supported(caps[ord])).then_some(ord);
+    }
+    caps.iter().position(|cc| supported(*cc))
+}
+
 #[cfg(feature = "cuda")]
-fn cuda_asr_available() -> bool {
-    let Ok(count) = cuda::runtime::Device::count() else {
-        return false;
-    };
+fn cuda_asr_device() -> Option<usize> {
+    let count = cuda::runtime::Device::count().ok()?;
+    let mut caps = Vec::with_capacity(count);
+    let mut devices = Vec::with_capacity(count);
     for i in 0..count {
-        if let Ok(dev) = cuda::runtime::Device::get(i) {
-            let cc_ok = matches!(dev.compute_capability(), Ok((8, 6)) | Ok((12, 0)) | Ok((12, 1)));
-            if cc_ok && cuda::runtime::Context::primary(&dev).is_ok() {
-                return true;
+        match cuda::runtime::Device::get(i) {
+            Ok(dev) => {
+                caps.push(dev.compute_capability().ok());
+                devices.push(Some(dev));
+            }
+            Err(_) => {
+                caps.push(None);
+                devices.push(None);
             }
         }
     }
-    false
+    let env = std::env::var("LUNATIC_CUDA_DEVICE").ok();
+    let ord = select_cuda_ordinal(&caps, env.as_deref())?;
+    let dev = devices.get(ord).and_then(|d| d.as_ref())?;
+    cuda::runtime::Context::primary(dev).ok().map(|_| ord)
 }
 
 #[cfg(feature = "gpu")]
@@ -510,9 +528,10 @@ impl AsrEngine {
         }
 
         #[cfg(feature = "cuda")]
-        let cuda_ready = cuda_asr_available();
+        let cuda_device = cuda_asr_device();
         #[cfg(not(feature = "cuda"))]
-        let cuda_ready = false;
+        let cuda_device: Option<usize> = None;
+        let cuda_ready = cuda_device.is_some();
         #[cfg(feature = "gpu")]
         let gpu_ready = gpu_asr_available();
         #[cfg(not(feature = "gpu"))]
@@ -526,7 +545,7 @@ impl AsrEngine {
             AutoChoice::Cuda => {
                 #[cfg(feature = "cuda")]
                 {
-                    let inner = load_cuda_engine(&info, dir, quant_s, None)?;
+                    let inner = load_cuda_engine(&info, dir, quant_s, cuda_device)?;
                     return Ok(Self { info, inner });
                 }
                 #[cfg(not(feature = "cuda"))]
@@ -668,6 +687,17 @@ mod tests {
         assert!(matches!(choose_auto_backend(ModelFamily::CohereTranscribe, true, false, true), AutoChoice::Gpu));
         assert!(matches!(choose_auto_backend(ModelFamily::CohereTranscribe, false, false, false), AutoChoice::Unsupported));
         assert!(matches!(choose_auto_backend(ModelFamily::Whisper, false, false, false), AutoChoice::Unsupported));
+    }
+
+    #[test]
+    fn cuda_preflight_picks_capable_device_and_honors_env() {
+        let caps = [Some((7, 5)), Some((8, 6)), Some((12, 0))];
+        assert_eq!(select_cuda_ordinal(&caps, None), Some(1));
+        assert_eq!(select_cuda_ordinal(&caps, Some("2")), Some(2));
+        assert_eq!(select_cuda_ordinal(&caps, Some("0")), None);
+        assert_eq!(select_cuda_ordinal(&caps, Some("9")), None);
+        assert_eq!(select_cuda_ordinal(&caps, Some("x")), None);
+        assert_eq!(select_cuda_ordinal(&[Some((7, 5))], None), None);
     }
 
     #[test]
