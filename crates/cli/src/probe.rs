@@ -501,6 +501,8 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                     "simd": host.cpu_simd,
                     "threads": host.cpu_threads,
                     "act_q8": cpu_act_q8_default(host.cpu_simd),
+                    "avx_vnni": host.cpu_asr && model::cohere_asr_cpu::vnni_capabilities().0,
+                    "avx_vnni_int8": host.cpu_asr && model::cohere_asr_cpu::vnni_capabilities().1,
                     "target_id": "x86-cpu",
                     "budget_gib": (host.ram_available_gib.unwrap_or(host.ram_total_gib) * 100.0).round() / 100.0,
                 },
@@ -561,14 +563,16 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
 
     if host.cpu_asr {
         out.push_str(&format!(
-            "CPU ASR: {} (x86_64, {} threads{})\n",
+            "CPU ASR: {} (x86_64, {} threads{}){}{}\n",
             host.cpu_simd.unwrap_or("scalar"),
             host.cpu_threads,
             if cpu_act_q8_default(host.cpu_simd) {
                 ", int8-act GEMV"
             } else {
                 ""
-            }
+            },
+            if model::cohere_asr_cpu::vnni_capabilities().0 { ", AVX-VNNI available" } else { "" },
+            if model::cohere_asr_cpu::vnni_capabilities().1 { ", AVX-VNNI-INT8 available" } else { "" },
         ));
     }
 
@@ -1501,8 +1505,13 @@ mod tests {
         assert_eq!(v["host"]["cpu_asr"]["simd"], "avx2");
         assert_eq!(v["host"]["cpu_asr"]["threads"], 4);
         assert_eq!(v["host"]["cpu_asr"]["act_q8"], true);
+        let (unsigned, signed) = model::cohere_asr_cpu::vnni_capabilities();
+        assert_eq!(v["host"]["cpu_asr"]["avx_vnni"], unsigned);
+        assert_eq!(v["host"]["cpu_asr"]["avx_vnni_int8"], signed);
         assert_eq!(v["host"]["cpu_asr"]["target_id"], "x86-cpu");
         assert!(text.contains("CPU ASR: avx2 (x86_64, 4 threads, int8-act GEMV)"));
+        assert_eq!(text.contains("AVX-VNNI available"), unsigned);
+        assert_eq!(text.contains("AVX-VNNI-INT8 available"), signed);
         let rows = v["models"]["asr"].as_array().unwrap();
         assert_eq!(rows.len(), 11);
         for row in rows {

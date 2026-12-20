@@ -2,7 +2,7 @@ mod kernels;
 mod pool;
 #[cfg(test)]
 mod test_support;
-pub use kernels::{default_thread_count, SimdPath};
+pub use kernels::{default_thread_count, vnni_capabilities, SimdPath};
 #[allow(unused_imports)]
 pub(crate) use kernels::{
     dequant_block, dequant_block_scalar, gemm, gemm_scalar, gemv, gemv_act_q8, gemv_scalar,
@@ -1610,6 +1610,7 @@ pub struct CohereAsrCpu {
     cfg: CohereAsrConfig,
     simd: SimdPath,
     act_q8: bool,
+    vnni: kernels::Vnni,
     threads: usize,
     tok: CohereAsrTokenizer,
     mel: MelFrontend,
@@ -1628,6 +1629,10 @@ impl CohereAsrCpu {
         validate_config(&cfg)?;
         let simd = SimdPath::resolve(std::env::var("LUNATIC_ASR_SIMD").ok().as_deref())?;
         let act_q8 = resolve_act_q8(std::env::var("LUNATIC_ASR_ACT_Q8").ok().as_deref(), simd)?;
+        let vnni = kernels::Vnni::resolve(
+            std::env::var("LUNATIC_ASR_VNNI").ok().as_deref(),
+            simd, act_q8, is_full_config(&cfg), quant.enc, quant.dec,
+        )?;
         let threads = resolve_threads(std::env::var("LUNATIC_ASR_THREADS").ok().as_deref())?;
         let tok = CohereAsrTokenizer::from_dir(dir)?;
         let st = Safetensors::open_dir(dir)?;
@@ -1794,7 +1799,7 @@ impl CohereAsrCpu {
                 + packed_bytes(&dl.ffn_dn);
         }
         eprintln!(
-            "CohereAsrCpu loaded: {}L enc (d={}) + {}L dec (d={}) [{:?}] {:.1} MiB CPU [{} , {} threads{}] in {:.0} ms",
+            "CohereAsrCpu loaded: {}L enc (d={}) + {}L dec (d={}) [{:?}] {:.1} MiB CPU [{}, {} threads{}{}] in {:.0} ms",
             cfg.enc_layers,
             cfg.enc_dim,
             cfg.dec_layers,
@@ -1803,13 +1808,15 @@ impl CohereAsrCpu {
             weight_bytes as f64 / (1024.0 * 1024.0),
             simd.as_str(),
             threads,
-            if act_q8 { ", int8-act GEMV" } else { "" },
+            if act_q8 && !matches!(dec_mode, WeightFmt::F16 | WeightFmt::Bf16) { ", int8-act GEMV" } else { "" },
+            vnni.label(dec_mode),
             t0.elapsed().as_secs_f64() * 1e3
         );
         Ok(Self {
             cfg,
             simd,
             act_q8,
+            vnni,
             threads,
             tok,
             mel,
@@ -1894,7 +1901,8 @@ impl CohereAsrCpu {
         anyhow::ensure!(mel_frames <= MAX_MEL_FRAMES, "mel_frames {mel_frames} exceeds {MAX_MEL_FRAMES}");
         let t_enc = self.cfg.subsampled_len(mel_frames);
         anyhow::ensure!(t_enc <= MAX_ENC_FRAMES, "t_enc {t_enc} exceeds {MAX_ENC_FRAMES}");
-        let pool = Pool::new(self.threads)?;
+        let mut pool = Pool::new(self.threads)?;
+        pool.vnni = self.vnni;
 
         let t_enc_start = Instant::now();
         let enc_out = self.encoder.forward(

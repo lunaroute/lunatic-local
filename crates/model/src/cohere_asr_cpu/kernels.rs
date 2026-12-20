@@ -4,6 +4,97 @@ use crate::cohere_asr::WeightFmt;
 use crate::cohere_asr_cpu::pool::Pool;
 use half::{bf16, f16};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EncoderDot {
+    #[default]
+    Float,
+    Avx2,
+    Vnni,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Vnni {
+    encoder: EncoderDot,
+    decoder: bool,
+}
+
+impl Vnni {
+    fn unsigned() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return std::is_x86_feature_detected!("avxvnni");
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    fn signed() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return std::is_x86_feature_detected!("avxvnniint8");
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    pub(super) fn resolve(
+        mode: Option<&str>,
+        path: SimdPath,
+        act_q8: bool,
+        full: bool,
+        enc: WeightFmt,
+        dec: WeightFmt,
+    ) -> anyhow::Result<Self> {
+        let mode = mode.unwrap_or("auto").trim();
+        anyhow::ensure!(
+            matches!(mode, "auto" | "0" | "1" | "decoder" | "avx2"),
+            "invalid LUNATIC_ASR_VNNI (expected auto, 0, 1, decoder or avx2)"
+        );
+        if mode == "0" || !act_q8 || path != SimdPath::Avx2 {
+            return Ok(Self::default());
+        }
+        // Only Full Q4_1 reproduced the complete multilingual baseline with int8 GEMM.
+        if mode == "avx2" {
+            anyhow::ensure!(
+                enc == WeightFmt::Q4_1,
+                "LUNATIC_ASR_VNNI=avx2 requires a Q4_1 encoder"
+            );
+            return Ok(Self {
+                encoder: EncoderDot::Avx2,
+                decoder: false,
+            });
+        }
+        let encoder = if enc == WeightFmt::Q4_1
+            && Self::unsigned()
+            && (mode == "1" || (mode == "auto" && full && dec == WeightFmt::Q4_1))
+        {
+            EncoderDot::Vnni
+        } else {
+            EncoderDot::Float
+        };
+        let decoder = match dec {
+            WeightFmt::Q4_0 | WeightFmt::Q4_1 => Self::unsigned(),
+            WeightFmt::Q8_0 => Self::signed(),
+            // Q5 regressed on P-cores alone.
+            WeightFmt::Q5_0 => mode == "1" && Self::unsigned(),
+            _ => false,
+        };
+        Ok(Self { encoder, decoder })
+    }
+
+    pub(super) fn label(self, dec: WeightFmt) -> &'static str {
+        match (self.encoder, self.decoder, dec) {
+            (EncoderDot::Avx2, _, _) => ", AVX2 int8 GEMM",
+            (EncoderDot::Vnni, true, WeightFmt::Q8_0) => ", AVX-VNNI GEMM + AVX-VNNI-INT8 GEMV",
+            (EncoderDot::Vnni, true, _) => ", AVX-VNNI GEMM + GEMV",
+            (EncoderDot::Vnni, false, _) => ", AVX-VNNI GEMM",
+            (EncoderDot::Float, true, WeightFmt::Q8_0) => ", AVX-VNNI-INT8 GEMV",
+            (EncoderDot::Float, true, _) => ", AVX-VNNI GEMV",
+            _ => "",
+        }
+    }
+}
+
+pub fn vnni_capabilities() -> (bool, bool) {
+    (Vnni::unsigned(), Vnni::signed())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimdPath {
     Scalar,
@@ -95,6 +186,49 @@ impl SimdPath {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn l3_budget(list: &str, has_l3: impl Fn(usize) -> Option<bool>) -> Option<usize> {
+    let mut cached = 0;
+    let mut uncached = 0;
+    for part in list.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        for cpu in first.parse::<usize>().ok()?..=last.parse().ok()? {
+            if has_l3(cpu)? {
+                cached += 1;
+            } else {
+                uncached += 1;
+            }
+        }
+    }
+    (cached > 0 && uncached > 0).then_some(cached)
+}
+
+// On Linux hybrid CPUs, workers outside L3 can stall every decoder barrier.
+// Limit the count, not affinity. Leave other topologies and explicit overrides alone.
+#[cfg(target_os = "linux")]
+fn hybrid_budget() -> Option<usize> {
+    use std::{fs, path::Path};
+    if !Path::new("/sys/devices/cpu_atom/cpus").exists() {
+        return None;
+    }
+    let status = fs::read_to_string("/proc/thread-self/status").ok()?;
+    let allowed = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;
+    l3_budget(allowed.trim(), |cpu| {
+        let cache = format!("/sys/devices/system/cpu/cpu{cpu}/cache");
+        let mut seen = false;
+        for entry in fs::read_dir(cache).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_name().as_encoded_bytes().starts_with(b"index") {
+                seen = true;
+                if fs::read_to_string(entry.path().join("level")).ok()?.trim() == "3" {
+                    return Some(true);
+                }
+            }
+        }
+        seen.then_some(false)
+    })
+}
+
 pub fn default_thread_count() -> usize {
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -102,6 +236,7 @@ pub fn default_thread_count() -> usize {
         .max(1);
     #[cfg(target_os = "linux")]
     {
+        let logical = logical.min(hybrid_budget().unwrap_or(logical));
         if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
             let mut cores = std::collections::HashSet::new();
             let mut phys = 0u64;
@@ -311,6 +446,9 @@ pub(crate) fn gemm(
     #[cfg(target_arch = "x86_64")]
     match path {
         SimdPath::Scalar => gemm_scalar(mat, x, m, y),
+        SimdPath::Avx2 if mat.fmt == WeightFmt::Q4_1 && pool.vnni.encoder != EncoderDot::Float => unsafe {
+            x86::gemm_int(mat, x, m, y, pool, pool.vnni.encoder == EncoderDot::Vnni)
+        },
         SimdPath::Avx2 => unsafe { x86::gemm_avx2(mat, x, m, y, pool) },
         SimdPath::Avx512 => unsafe { x86::gemm_avx512(mat, x, m, y, pool) },
     }
@@ -383,7 +521,11 @@ pub(crate) fn gemv_act_q8(
             WeightFmt::Q4_0 | WeightFmt::Q4_1 | WeightFmt::Q5_0 | WeightFmt::Q8_0
         )
     {
-        unsafe { x86::gemv_act_q8_avx2(mat, x, y, pool) };
+        if pool.vnni.decoder && x86::has_dot(mat.fmt) {
+            unsafe { x86::gemv_vnni(mat, x, y, pool) };
+        } else {
+            unsafe { x86::gemv_act_q8_avx2(mat, x, y, pool) };
+        }
         return;
     }
     gemv(mat, x, y, path, pool);
@@ -1299,6 +1441,8 @@ mod x86 {
         let rows = mat.rows;
         let k = mat.k;
         let nb = k / 32;
+        // A full tile should divide evenly into the 4-frame × 3-output inner loop.
+        const NR: usize = 24;
         let m_blocks = m.div_ceil(64);
         let row_tiles = rows.div_ceil(NR);
         let total_tiles = m_blocks * row_tiles;
@@ -2003,8 +2147,29 @@ mod x86 {
         unsafe { [hsum256(a0), hsum256(a1), hsum256(a2), hsum256(a3)] }
     }
 
-    #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn gemv_act_q8_block4_avx2(
+    include!("vnni.rs");
+
+    pub(super) fn has_dot(fmt: WeightFmt) -> bool {
+        match fmt {
+            WeightFmt::Q8_0 => Vnni::signed(),
+            WeightFmt::Q4_0 | WeightFmt::Q4_1 | WeightFmt::Q5_0 => Vnni::unsigned(),
+            _ => false,
+        }
+    }
+
+    // Emit separate target-feature functions so the dot stays inlined in the hot loop.
+    macro_rules! dot {
+        (vnni, $w:expr, $x:expr) => { _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), $w, $x) };
+        (signed, $w:expr, $x:expr) => { _mm256_dpbssd_epi32(_mm256_setzero_si256(), $w, $x) };
+        (avx2, $w:expr, $x:expr) => {
+            _mm256_madd_epi16(_mm256_maddubs_epi16($w, $x), _mm256_set1_epi16(1))
+        };
+        (abs, $w:expr, $x:expr) => { dot!(avx2, _mm256_abs_epi8($w), _mm256_sign_epi8($x, $w)) };
+    }
+    macro_rules! block4 {
+        ($name:ident, $features:literal, $unsigned:ident, $signed:ident) => {
+    #[target_feature(enable = $features)]
+    unsafe fn $name(
         fmt: WeightFmt,
         codes: *const u8,
         params: *const u8,
@@ -2022,7 +2187,6 @@ mod x86 {
         let mut off1 = 0.0f32;
         let mut off2 = 0.0f32;
         let mut off3 = 0.0f32;
-        let ones16 = _mm256_set1_epi16(1);
         let mask = _mm_set1_epi8(0x0F);
         match fmt {
             WeightFmt::Q4_0 | WeightFmt::Q4_1 => {
@@ -2043,8 +2207,7 @@ mod x86 {
                                 _mm256_castsi128_si256(lo),
                                 hi,
                             );
-                            let p16 = _mm256_maddubs_epi16(wv, xv);
-                            let p32 = _mm256_madd_epi16(p16, ones16);
+                            let p32 = dot!($unsigned, wv, xv);
                             let (d, m) = if is_q41 {
                                 (
                                     unsafe { rd_f16(params, block * 4) },
@@ -2089,8 +2252,7 @@ mod x86 {
                                 _mm256_castsi128_si256(lo),
                                 hi,
                             );
-                            let p16 = _mm256_maddubs_epi16(wv, xv);
-                            let p32 = _mm256_madd_epi16(p16, ones16);
+                            let p32 = dot!($unsigned, wv, xv);
                             $acc = _mm256_fmadd_ps(
                                 _mm256_cvtepi32_ps(p32),
                                 _mm256_set1_ps(d * dxb),
@@ -2115,10 +2277,7 @@ mod x86 {
                             let w = unsafe {
                                 _mm256_loadu_si256(codes.add(block * 32) as *const __m256i)
                             };
-                            let aw = _mm256_abs_epi8(w);
-                            let ax = _mm256_sign_epi8(xv, w);
-                            let p16 = _mm256_maddubs_epi16(aw, ax);
-                            let p32 = _mm256_madd_epi16(p16, ones16);
+                            let p32 = dot!($signed, w, xv);
                             let d = unsafe { rd_f16(params, block * 2) };
                             $acc = _mm256_fmadd_ps(
                                 _mm256_cvtepi32_ps(p32),
@@ -2145,8 +2304,30 @@ mod x86 {
         }
     }
 
+        };
+    }
+    block4!(block_avx2, "avx2,fma,f16c", avx2, abs);
+    block4!(block_vnni, "avx2,fma,f16c,avxvnni", vnni, abs);
+    block4!(block_signed, "avx2,fma,f16c,avxvnniint8", avx2, signed);
+
+    pub(super) unsafe fn gemv_vnni(mat: &PackedMat, x: &[f32], y: &mut [f32], pool: &Pool) {
+        unsafe { gemv_impl::<true>(mat, x, y, pool) }
+    }
+    pub(super) unsafe fn gemv_act_q8_avx2(mat: &PackedMat, x: &[f32], y: &mut [f32], pool: &Pool) {
+        unsafe { gemv_impl::<false>(mat, x, y, pool) }
+    }
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn quant_decoder(x: &[f32], out: &mut [i8], scales: &mut [f32], sums: &mut [f32]) {
+        for (b, (xb, yb)) in x.chunks_exact(32).zip(out.chunks_exact_mut(32)).enumerate() {
+            let (q, scale, sum) = unsafe { quant_block::<true>(xb) };
+            scales[b] = scale;
+            sums[b] = sum;
+            unsafe { _mm256_storeu_si256(yb.as_mut_ptr().cast(), q) };
+        }
+    }
+
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub(super) unsafe fn gemv_act_q8_avx2(
+    unsafe fn gemv_impl<const FAST: bool>(
         mat: &PackedMat,
         x: &[f32],
         y: &mut [f32],
@@ -2158,26 +2339,7 @@ mod x86 {
         let mut xq = vec![0i8; k];
         let mut dx = vec![0.0f32; nb];
         let mut xsum = vec![0.0f32; nb];
-        for b in 0..nb {
-            let xb = &x[b * 32..(b + 1) * 32];
-            let mut maxa = 0.0f32;
-            for &v in xb {
-                let a = v.abs();
-                if a > maxa {
-                    maxa = a;
-                }
-            }
-            let d = maxa / 127.0;
-            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
-            let mut s = 0.0f32;
-            for j in 0..32 {
-                let q = (xb[j] * inv).round().clamp(-127.0, 127.0) as i8;
-                xq[b * 32 + j] = q;
-                s += xb[j];
-            }
-            dx[b] = d;
-            xsum[b] = s;
-        }
+        unsafe { quant_decoder(x, &mut xq, &mut dx, &mut xsum) };
         let yptr = SyncPtr(y.as_mut_ptr());
         let threads = pool.threads();
         let chunk = rows.div_ceil(threads);
@@ -2187,7 +2349,14 @@ mod x86 {
             let mut r = lo;
             while r + 4 <= hi {
                 let vals = unsafe {
-                    gemv_act_q8_block4_avx2(
+                    let kernel = if !FAST {
+                        block_avx2
+                    } else if mat.fmt == WeightFmt::Q8_0 {
+                        block_signed
+                    } else {
+                        block_vnni
+                    };
+                    kernel(
                         mat.fmt,
                         mat.codes.as_ptr(),
                         mat.params.as_ptr(),
@@ -3346,6 +3515,18 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hybrid_affinity() {
+        let cache = |cpu: usize| Some(cpu < 12);
+        assert_eq!(l3_budget("0-15", cache), Some(12));
+        assert_eq!(l3_budget("0,4-6,12-15", cache), Some(4));
+        assert_eq!(l3_budget("12-15", cache), None);
+        assert_eq!(l3_budget("0-3", cache), None);
+        assert_eq!(l3_budget("1,3-5", |_| None), None);
+        assert_eq!(l3_budget("invalid", cache), None);
+    }
+
     #[test]
     fn resolve_simd_and_threads_parse() {
         assert_eq!(SimdPath::resolve(Some("scalar")).unwrap(), SimdPath::Scalar);
@@ -3530,6 +3711,148 @@ mod tests {
     }
 
     #[test]
+    fn vnni_policy() {
+        let q4 = WeightFmt::Q4_1;
+        let q8 = WeightFmt::Q8_0;
+        let choose =
+            |mode, full, dec| Vnni::resolve(mode, SimdPath::Avx2, true, full, q4, dec).unwrap();
+        assert_eq!(choose(None, false, q4).encoder, EncoderDot::Float);
+        assert_eq!(choose(None, true, q8).encoder, EncoderDot::Float);
+        assert_eq!(choose(Some("0"), true, q4), Vnni::default());
+        assert_eq!(
+            Vnni::resolve(None, SimdPath::Scalar, true, true, q4, q4).unwrap(),
+            Vnni::default()
+        );
+        assert_eq!(
+            Vnni::resolve(None, SimdPath::Avx2, false, true, q4, q4).unwrap(),
+            Vnni::default()
+        );
+        assert!(Vnni::resolve(Some("bad"), SimdPath::Avx2, true, true, q4, q4).is_err());
+        let avx2 = choose(Some("avx2"), false, q4);
+        assert_eq!(avx2.encoder, EncoderDot::Avx2);
+        assert!(!avx2.decoder);
+        assert_eq!(
+            choose(None, true, q4).encoder == EncoderDot::Vnni,
+            Vnni::unsigned()
+        );
+        assert_eq!(
+            choose(Some("1"), false, q4).encoder == EncoderDot::Vnni,
+            Vnni::unsigned()
+        );
+        assert_eq!(choose(None, true, q8).decoder, Vnni::signed());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vnni_encoder_partial_tile() {
+        if SimdPath::resolve(Some("avx2")).is_err() {
+            return;
+        }
+        let (m, rows, k) = (43, 19, 96);
+        let w: Vec<_> = (0..rows * k)
+            .map(|i| ((i * 31 % 113) as f32 - 56.) / 80.)
+            .collect();
+        let mut x: Vec<_> = (0..m * k)
+            .map(|i| ((i * 59 % 103) as f32 - 51.) / 70.)
+            .collect();
+        x[..32].fill(0.);
+        let mat = make_mat_for_test(WeightFmt::Q4_1, rows, k, &w);
+        let mut actual = vec![0.; m * rows];
+        let mut expected = actual.clone();
+        gemm_scalar(&mat, &x, m, &mut expected);
+        let pool = crate::cohere_asr_cpu::pool::Pool::new(2).unwrap();
+        unsafe { super::x86::gemm_int(&mat, &x, m, &mut actual, &pool, false) };
+        if super::x86::has_dot(mat.fmt) {
+            let mut fast = vec![0.; m * rows];
+            unsafe { super::x86::gemm_int(&mat, &x, m, &mut fast, &pool, true) };
+            assert_eq!(fast, actual);
+        }
+        for (a, b) in actual.iter().zip(expected) {
+            assert!((a - b).abs() < 0.03, "{a} != {b}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn decoder_rounding() {
+        if SimdPath::resolve(Some("avx2")).is_err() {
+            return;
+        }
+        for j in 0..100 {
+            let mut x: [f32; 32] =
+                std::array::from_fn(|i| ((i * 31 + j * 17) % 509) as f32 * 0.5 - 127.);
+            x[0] = 127.;
+            x[1] = f32::from_bits(0.5f32.to_bits() - 1);
+            if j == 0 {
+                x.fill(0.);
+            }
+            let mut y = [0i8; 32];
+            unsafe { super::x86::quant_decoder(&x, &mut y, &mut [0.], &mut [0.]) };
+            assert_eq!(y, x.map(|a| a.round() as i8));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "manual paired AVX2/VNNI benchmark"]
+    fn bench_vnni() {
+        if SimdPath::resolve(Some("avx2")).is_err() {
+            return;
+        }
+        let threads = default_thread_count();
+        let pool = crate::cohere_asr_cpu::pool::Pool::new(threads).unwrap();
+        for fmt in [
+            WeightFmt::Q4_1,
+            WeightFmt::Q4_0,
+            WeightFmt::Q5_0,
+            WeightFmt::Q8_0,
+        ] {
+            if !super::x86::has_dot(fmt) {
+                continue;
+            }
+            for rows in [1024, 16384] {
+                let k = 1024;
+                let w: Vec<_> = (0..rows * k)
+                    .map(|i| ((i * 31 % 113) as f32 - 56.) / 80.)
+                    .collect();
+                let x: Vec<_> = (0..k)
+                    .map(|i| ((i * 59 % 103) as f32 - 51.) / 70.)
+                    .collect();
+                let mat = make_mat_for_test(fmt, rows, k, &w);
+                let mut y = vec![0.; rows];
+                let mut slow = y.clone();
+                let reps = 131072 / rows;
+                let mut timings = [vec![], vec![]];
+                for round in 0..20 {
+                    for pos in 0..2 {
+                        let fast = (round + pos) % 2;
+                        let start = std::time::Instant::now();
+                        for _ in 0..reps {
+                            unsafe {
+                                if fast == 1 {
+                                    super::x86::gemv_vnni(&mat, &x, &mut y, &pool);
+                                } else {
+                                    super::x86::gemv_act_q8_avx2(&mat, &x, &mut slow, &pool);
+                                }
+                            }
+                        }
+                        timings[fast].push(start.elapsed().as_secs_f64() * 1e6 / reps as f64);
+                    }
+                    assert_eq!(y, slow);
+                }
+                let [a, b] = timings.map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    v[10]
+                });
+                eprintln!(
+                    "{threads} {fmt:?} {rows}: {a:.2} -> {b:.2} us {:.3}x",
+                    a / b
+                );
+            }
+        }
+    }
+
+    #[test]
     fn act_q8_gemv_is_close_to_scalar() {
         #[cfg(target_arch = "x86_64")]
         {
@@ -3556,6 +3879,11 @@ mod tests {
                 gemv_scalar(&mat, &x, &mut expected);
                 let mut got = vec![0.0f32; rows];
                 unsafe { super::x86::gemv_act_q8_avx2(&mat, &x, &mut got, &pool) };
+                if super::x86::has_dot(fmt) {
+                    let mut fast = vec![0.0; rows];
+                    unsafe { super::x86::gemv_vnni(&mat, &x, &mut fast, &pool) };
+                    assert_eq!(fast, got, "{fmt:?}");
+                }
                 for i in 0..rows {
                     let tol = 2e-2 * expected[i].abs().max(1.0);
                     assert!(

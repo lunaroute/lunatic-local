@@ -96,6 +96,7 @@ fn worker_loop(sh: Arc<Shared>, id: usize) {
 }
 
 pub(crate) struct Pool {
+    pub(super) vnni: super::kernels::Vnni,
     workers: Vec<Worker>,
     shared: Arc<Shared>,
     threads: usize,
@@ -122,7 +123,7 @@ impl Pool {
                 .spawn(move || worker_loop(sh, id))?;
             workers.push(Worker { handle: Some(handle) });
         }
-        Ok(Self { workers, shared, threads })
+        Ok(Self { workers, shared, threads, vnni: Default::default() })
     }
 
     #[allow(dead_code)]
