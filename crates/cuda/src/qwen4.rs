@@ -952,9 +952,7 @@ impl PlePreadTable {
         let file = Arc::new(File::open(path)?);
         {
             use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
-            }
+            crate::host::fadvise::random(file.as_raw_fd());
         }
         let mut scale = 1.0f32;
         if let Some(st) = tensors.iter().find(|t| t.name == "per_layer_token_embd.scale") {
@@ -1186,14 +1184,7 @@ impl PleMmapTable {
                         let mut done = 0usize;
                         while done < warm_len {
                             let take = (warm_len - done).min(step);
-                            unsafe {
-                                libc::posix_fadvise(
-                                    fd,
-                                    (warm_off + done as u64) as libc::off_t,
-                                    take as libc::off_t,
-                                    libc::POSIX_FADV_WILLNEED,
-                                );
-                            }
+                            crate::host::fadvise::will_need(fd, warm_off + done as u64, take as u64);
                             done += take;
                         }
                     }
@@ -1443,9 +1434,7 @@ impl CudaPleStore {
             let file_off = base_off + ((row_start + done) * src_row_bytes) as u64;
             let raw_sl = &mut raw_buf[..take * src_row_bytes];
             file.read_exact_at(raw_sl, file_off)?;
-            unsafe {
-                libc::posix_fadvise(fd, file_off as libc::off_t, raw_sl.len() as libc::off_t, libc::POSIX_FADV_DONTNEED);
-            }
+            crate::host::fadvise::dont_need(fd, file_off, raw_sl.len() as u64);
             let c_sl = &mut c_buf[..take * c_row_bytes];
             let p_sl = &mut p_buf[..take * p_row_bytes];
             let (mut co, mut po) = (0usize, 0usize);

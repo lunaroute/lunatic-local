@@ -77,6 +77,11 @@ fn main() -> Result<()> {
     let bf16 = args.iter().any(|a| a == "--bf16");
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    let kv_q8 = args.iter().any(|a| a == "--kv-q8");
+    if kv_q8 {
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_GLIMMER_KV_Q8", "1") };
+    }
     if let Some(ple) = flag_str("--ple") {
         // FIXME: Audit that the environment access only happens in single-threaded code.
         unsafe { std::env::set_var("LUNATIC_PLE_PATH", ple) };
@@ -415,7 +420,7 @@ fn main() -> Result<()> {
                 if !model_path.is_dir() {
                     let g = gguf::Gguf::open(model_path)?;
                     if glimmer::matches(&g) {
-                        anyhow::ensure!(!kv_fp8 && !kv_bf16 && !bf16, "Glimmer supports IQ2_XS and K-quants with FP16 KV");
+                        anyhow::ensure!(!kv_fp8 && !kv_bf16 && !bf16, "Glimmer supports GGUF quants (IQ2..Q8_0) with FP16 or --kv-q8 KV");
                         let path = draft.as_deref().map(Path::new).filter(|_| n_draft != 0);
                         glimmer::info(&g, ctx, flag("--slots", 1), path, tp as u32)?;
                     } else {

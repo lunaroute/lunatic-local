@@ -342,3 +342,56 @@ impl PromptCacheKeys {
         (self.hit != 0).then_some((use_boundary, self.hit))
     }
 }
+
+/// Linux `posix_fadvise` page-cache hints.
+///
+/// These are pure performance hints (readahead tuning, prefetch, drop-after-read). They are
+/// no-ops on non-Linux hosts so that the CUDA host-side Rust code (`qwen4.rs`,
+/// `qwen4_weights.rs`) still type-checks with `cargo check -p cuda --features cuda` on macOS.
+#[allow(dead_code)]
+pub(crate) mod fadvise {
+    use std::os::unix::io::RawFd;
+
+    /// Disable readahead for the whole file (`POSIX_FADV_RANDOM`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn random(fd: RawFd) {
+        // SAFETY: `fd` is an open descriptor; `posix_fadvise` does not take ownership of it.
+        unsafe {
+            libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn random(_fd: RawFd) {}
+
+    /// Prefetch `[off, off + len)` into the page cache (`POSIX_FADV_WILLNEED`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn will_need(fd: RawFd, off: u64, len: u64) {
+        // SAFETY: `fd` is an open descriptor; `posix_fadvise` does not take ownership of it.
+        unsafe {
+            libc::posix_fadvise(
+                fd,
+                off as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn will_need(_fd: RawFd, _off: u64, _len: u64) {}
+
+    /// Drop `[off, off + len)` from the page cache (`POSIX_FADV_DONTNEED`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dont_need(fd: RawFd, off: u64, len: u64) {
+        // SAFETY: `fd` is an open descriptor; `posix_fadvise` does not take ownership of it.
+        unsafe {
+            libc::posix_fadvise(
+                fd,
+                off as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn dont_need(_fd: RawFd, _off: u64, _len: u64) {}
+}

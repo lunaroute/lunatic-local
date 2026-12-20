@@ -1497,3 +1497,49 @@ fn ink_attn_prefill_matches_scalar_ref() {
         assert_close(&format!("ink_attn_prefill op2 T={t_tok} pos={base_pos}"), &deq(&bq8_pre, &bsa_pre), &deq(&bq8_ref, &bsa_ref), 1.5e-2);
     }
 }
+
+#[test]
+fn ink_situ_handles_large_inputs_and_expert_scales() {
+    let Some(gpu) = try_vk_gpu() else { return };
+    let dummy = buf_f32(&gpu, &[0.0; 4]);
+    let n_ff = 64usize;
+    let n_grp = (n_ff / 32) as u32;
+    let ids_data = [3u32, 127, 0, 11, 64, 45, 99, 21];
+    let scales: Vec<f32> = (0..128).map(|i| 4.0e-5 + i as f32 * 1.0e-7).collect();
+    let mut gu = vec![0.0f32; 8 * 2 * n_ff];
+    for i in 0..gu.len() {
+        let sign = if i % 7 < 3 { -1.0 } else { 1.0 };
+        gu[i] = match i % 9 {
+            0 => sign * 55000.0,
+            1 => sign * 27000.0,
+            _ => (i as f32 * 0.17).sin() * 120.0,
+        };
+    }
+    let gb0 = buf_f32(&gpu, &gu);
+    let gb1 = buf_f32(&gpu, &scales);
+    let gb2 = buf_u32(&gpu, &ids_data);
+    let gb3 = gpu.alloc((8 * n_ff) as u64).unwrap();
+    let gb4 = buf_f32(&gpu, &vec![0.0; 8 * n_grp as usize]);
+    let pipe = pipe_ink_op(&gpu, &gb0, &gb1, &gb2, &gb3, &gb4, &dummy).unwrap();
+    let push = ink_op_push(OP_SITU_QUANT, n_ff as u32, n_grp, 1, 0, 0, 4.0, 25.0);
+    gpu.run_items(&[Item::Dispatch2(&pipe, &push, n_grp.div_ceil(8), 8, true)], 1).unwrap();
+    let got_sa = read_f32(&gpu, &gb4, 8 * n_grp as usize);
+    let got_q = read_u32(&gpu, &gb3, 8 * (n_ff / 4));
+    for slot in 0..8 {
+        let s = scales[ids_data[slot] as usize];
+        let mut mid = vec![0.0f32; n_ff];
+        for i in 0..n_ff {
+            let g = gu[slot * 2 * n_ff + i] * s;
+            let u = gu[slot * 2 * n_ff + n_ff + i] * s;
+            let sg = 1.0 / (1.0 + (-g).exp());
+            mid[i] = 4.0 * (g / 4.0).tanh() * sg * 25.0 * (u / 25.0).tanh();
+        }
+        let (wq, wsa) = quantize_acts(&mid);
+        assert!(got_sa[slot * n_grp as usize..(slot + 1) * n_grp as usize].iter().all(|v| v.is_finite()));
+        assert_close(&format!("SITU scale sa slot {slot}"), &got_sa[slot * n_grp as usize..(slot + 1) * n_grp as usize], &wsa, 1e-4);
+        for i in 0..n_ff {
+            let q = ((got_q[slot * (n_ff / 4) + i / 4] >> ((i % 4) * 8)) & 0xFF) as u8 as i8;
+            assert!((q as i32 - wq[i] as i32).abs() <= 1, "SITU scale q slot {slot} i {i}: {q} vs {}", wq[i]);
+        }
+    }
+}

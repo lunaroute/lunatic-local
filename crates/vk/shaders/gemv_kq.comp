@@ -319,12 +319,16 @@ void main() {
                 }
             } else if (FORMAT == 5u) {
                 // Q4_K: 128-bit uvec4/ivec4 loads (2x4 words = 32 weights per sub-block).
-                float d = h16_at(pb);
-                float dmin = h16_at(pb + 2u);
-                uint sc, mn;
-                scale_min_k4(ib, pb + 4u, sc, mn);
-                float dls = d * float(sc);
-                float dmn = -dmin * float(mn);
+                float dls, dmn;
+                if (PB == 8u) { // uniform Q4_K: lossless FP32 scale and offset
+                    dls = uintBitsToFloat(p.params[pb >> 2u]);
+                    dmn = -uintBitsToFloat(p.params[(pb >> 2u) + 1u]);
+                } else {
+                    uint sc, mn;
+                    scale_min_k4(ib, pb + 4u, sc, mn);
+                    dls = h16_at(pb) * float(sc);
+                    dmn = -h16_at(pb + 2u) * float(mn);
+                }
                 uint q4 = (cb + (ib >> 1u) * 32u) >> 4u;
                 uint sh = (ib & 1u) * 4u;
                 uvec4 wq0 = (c4.codes4[q4]      >> sh) & 0x0F0F0F0Fu;

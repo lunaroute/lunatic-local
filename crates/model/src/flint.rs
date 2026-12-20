@@ -149,5 +149,11 @@ pub fn dequant_gguf_row(g: &Gguf, name: &str, row: usize, out: &mut [f32]) -> Re
     let row_bytes = (cols / canon.block_elems() as usize) * canon.block_bytes() as usize;
     let bytes = g.tensor_bytes(name)?;
     dequant_row(canon, &bytes[row * row_bytes..(row + 1) * row_bytes], out);
+    let sc = read_weight_scale_scalar(g, name)?;
+    if sc != 1.0 {
+        for v in out.iter_mut() {
+            *v *= sc;
+        }
+    }
     Ok(())
 }

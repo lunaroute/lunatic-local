@@ -27,7 +27,7 @@ fn main() {
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED.iter().copied().chain(["asr_attn_xmx", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32"]) {
+    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32"]) {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");

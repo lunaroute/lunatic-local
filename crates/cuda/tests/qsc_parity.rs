@@ -2045,6 +2045,59 @@ fn qsc_nvfp4_sm120_dense_and_moe_parity() -> Result<()> {
 }
 
 #[test]
+fn qsc_nvfp4_m16_and_scale_oracle_cubins_embedded() -> Result<()> {
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        for req in [
+            "qsc_gemv_nvfp4_m1_4row",
+            "qsc_gemm_imma32_nvfp4_m8",
+            "qsc_gemm_imma32_nvfp4_m16",
+            "qsc_gemm_imma32_q4k_m16",
+            "qsc_gemm_imma32_q8_m16",
+            "qsc_gemm_imma32_iq4xs_m16",
+        ] {
+            assert!(names.contains(req), "{arch} missing {req}");
+        }
+    }
+
+    // Verify `dequant_gguf_row` and `GlimmerCpu` fold `.scale` tensors on NVFP4 GGUFs.
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("nvfp4_scale.gguf");
+    let k = 64usize;
+    let rows = 4usize;
+    let raw_nv = finite_quant_blocks(Canonical::Nvfp4, rows * (k / 64), 4242);
+    let sc_val = 2.5e-4f32;
+    make_gguf(
+        &path,
+        &[
+            ("token_embd.weight", &[k as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw_nv.clone()),
+            ("token_embd.scale", &[1u64], 0u32, sc_val.to_le_bytes().to_vec()),
+        ],
+    );
+    let g = gguf::Gguf::open(&path)?;
+    for r in 0..rows {
+        let mut got = vec![0.0f32; k];
+        model::flint::dequant_gguf_row(&g, "token_embd.weight", r, &mut got)?;
+        let mut unscaled = vec![0.0f32; k];
+        quant::dequant_row(Canonical::Nvfp4, &raw_nv[r * 36..(r + 1) * 36], &mut unscaled);
+        for i in 0..k {
+            let want = unscaled[i] * sc_val;
+            assert!(
+                (got[i] - want).abs() <= 1e-9,
+                "row {r} col {i}: dequant_gguf_row={} != unscaled*scale={}",
+                got[i],
+                want
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn qsc_coal_m8_and_imma_m16_tc_match_cpu_ref() -> Result<()> {
     if !has_cuda_gpu() {
         return Ok(());
@@ -2152,6 +2205,110 @@ fn qsc_coal_m8_and_imma_m16_tc_match_cpu_ref() -> Result<()> {
                 rel < 1e-4,
                 "coal/imma_m16_tc parity FAIL fmt={fmt:?} m={m} n={n} k={k}: max_err={max_err:.6} rms={rms:.4} rel={rel:.6}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_nvfp4_m16_m1_4row_and_scoped_w4a4_gpu_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping qsc_nvfp4_m16_m1_4row_and_scoped_w4a4_gpu_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let rows = 1536usize;
+    let k = 2048usize;
+    let max_m = 128usize;
+    let d_xbf = DeviceBuffer::alloc(&ctx, max_m * k * 2)?;
+    let d_xq8 = DeviceBuffer::alloc(&ctx, max_m * k)?;
+    let d_xds = DeviceBuffer::alloc(&ctx, max_m * (k / 16) * 8)?;
+    let d_out = DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+
+    let mut x_bf = vec![0u16; max_m * k];
+    let mut x_f32 = vec![vec![0.0f32; k]; max_m];
+    for m_i in 0..max_m {
+        for c in 0..k {
+            let v = (((m_i * 37 + c * 13) % 97) as f32 - 48.0) * 0.03125;
+            let b = bf16::from_f32(v);
+            x_bf[m_i * k + c] = b.to_bits();
+            x_f32[m_i][c] = b.to_f32();
+        }
+    }
+    d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+    let mut qa = cuda::params::QscQuantXArgs {
+        x_bf16: d_xbf.ptr(),
+        x_q8: d_xq8.ptr(),
+        x_ds: d_xds.ptr(),
+        rows: max_m as i32,
+        cols: k as i32,
+    };
+    unsafe {
+        kernels.launch(
+            "qsc_quant_x_q8_1_16",
+            &LaunchConfig::new([max_m as u32, 1, 1], [128, 1, 1], &stream),
+            &mut qa,
+        )?;
+    }
+
+    for &(canon, scale_opt) in &[
+        (Canonical::Nvfp4, Some(7.5204e-5f32)),
+        (Canonical::Q4K, None),
+        (Canonical::Q8, None),
+        (Canonical::Iq4Xs, None),
+    ] {
+        let be = canon.block_elems() as usize;
+        let bpr = k / be;
+        let raw = finite_quant_blocks(canon, rows * bpr, 8181 + canon as u64);
+        let tmp = tempfile::tempdir()?;
+        let gguf_p = tmp.path().join("m16.gguf");
+        let qsc_p = tmp.path().join("m16.qsc");
+        make_gguf(&gguf_p, &[("w.weight", &[k as u64, rows as u64], ggml_type_id(canon), raw)]);
+        let g = gguf::Gguf::open(&gguf_p)?;
+        sidecar::build(&g, &qsc_p, 4096)?;
+        let sc = sidecar::Sidecar::open(&qsc_p)?;
+        let lin = QscLinear::upload_full(&ctx, &sc, "w.weight", scale_opt, false)?;
+        let e = sc.tensor("w.weight").unwrap();
+        let sc_mul = scale_opt.unwrap_or(1.0);
+
+        for &m in &[1usize, 6, 8, 9, 15, 16, 128] {
+            for &allow_w4a4 in &[false, true] {
+                if allow_w4a4 && !(canon == Canonical::Nvfp4 && m == 128) {
+                    continue;
+                }
+                lin.launch_prequant_w4a4(
+                    &kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(),
+                    d_out.ptr(), m, 1, 0.0, 0, allow_w4a4, None,
+                )?;
+                stream.synchronize()?;
+                let mut got = vec![0.0f32; m * rows];
+                d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for t in 0..m {
+                    let want = gemv_ref_f32(canon, sc.codes(e), sc.params(e), rows as u64, k as u64, &x_f32[t]);
+                    for r in 0..rows {
+                        let wv = (want[r] * sc_mul) as f64;
+                        let gv = got[t * rows + r] as f64;
+                        dot += gv * wv;
+                        na += gv * gv;
+                        nb += wv * wv;
+                    }
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-20);
+                let floor = if allow_w4a4 { 0.992 } else { 0.9995 };
+                assert!(
+                    cos >= floor,
+                    "{canon:?} m={m} w4a4={allow_w4a4}: cos={cos:.6} < {floor}"
+                );
+            }
         }
     }
     Ok(())

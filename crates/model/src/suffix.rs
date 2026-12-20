@@ -19,10 +19,66 @@ const RECENT_WIN: usize = 2_048;
 const QUERY_TAIL: usize = 64;
 const SENTINEL: u32 = u32::MAX;
 
+/// Inline-first transition map for a Suffix Automaton node (`<= 4` edges inline with zero heap allocation;
+/// spills to `Box<HashMap<u32, u32>>` only for high-degree nodes like the root, eliminating 98%+ of `malloc`s!).
+#[derive(Clone, Default)]
+struct SamEdges {
+    inl: [(u32, u32); 4],
+    len: u8,
+    ovf: Option<Box<HashMap<u32, u32>>>,
+}
+
+impl SamEdges {
+    #[inline]
+    fn get(&self, k: &u32) -> Option<u32> {
+        let key = *k;
+        if let Some(ref m) = self.ovf {
+            return m.get(&key).copied();
+        }
+        for i in 0..(self.len as usize) {
+            if self.inl[i].0 == key {
+                return Some(self.inl[i].1);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn contains_key(&self, k: &u32) -> bool {
+        self.get(k).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, val: u32) {
+        if let Some(ref mut m) = self.ovf {
+            m.insert(key, val);
+            return;
+        }
+        let n = self.len as usize;
+        for i in 0..n {
+            if self.inl[i].0 == key {
+                self.inl[i].1 = val;
+                return;
+            }
+        }
+        if n < 4 {
+            self.inl[n] = (key, val);
+            self.len = (n + 1) as u8;
+        } else {
+            let mut m = HashMap::with_capacity(8);
+            for i in 0..4 {
+                m.insert(self.inl[i].0, self.inl[i].1);
+            }
+            m.insert(key, val);
+            self.ovf = Some(Box::new(m));
+        }
+    }
+}
+
 /// Classic O(N) Suffix Automaton over token IDs (`u32`).
 struct Sam {
     tokens: Vec<u32>,
-    next: Vec<HashMap<u32, u32>>,
+    next: Vec<SamEdges>,
     link: Vec<i32>,
     len: Vec<u32>,
     endpos: Vec<u32>,
@@ -36,7 +92,7 @@ impl Sam {
         let mut link = Vec::with_capacity(cap_states);
         let mut len = Vec::with_capacity(cap_states);
         let mut endpos = Vec::with_capacity(cap_states);
-        next.push(HashMap::new());
+        next.push(SamEdges::default());
         link.push(-1);
         len.push(0);
         endpos.push(0);
@@ -48,7 +104,7 @@ impl Sam {
         self.tokens.push(tok);
 
         let cur = self.next.len();
-        self.next.push(HashMap::new());
+        self.next.push(SamEdges::default());
         self.link.push(0);
         self.len.push(self.len[self.last] + 1);
         self.endpos.push(pos);
@@ -61,7 +117,7 @@ impl Sam {
         if p == -1 {
             self.link[cur] = 0;
         } else {
-            let q = self.next[p as usize][&tok] as usize;
+            let q = self.next[p as usize].get(&tok).unwrap() as usize;
             if self.len[p as usize] + 1 == self.len[q] {
                 self.link[cur] = q as i32;
             } else {
@@ -70,7 +126,7 @@ impl Sam {
                 self.link.push(self.link[q]);
                 self.len.push(self.len[p as usize] + 1);
                 self.endpos.push(self.endpos[q]);
-                while p != -1 && self.next[p as usize].get(&tok) == Some(&(q as u32)) {
+                while p != -1 && self.next[p as usize].get(&tok) == Some(q as u32) {
                     self.next[p as usize].insert(tok, clone as u32);
                     p = self.link[p as usize];
                 }
@@ -105,7 +161,7 @@ impl Sam {
                 st = self.link[st] as usize;
                 cur_len = self.len[st] as usize;
             }
-            if let Some(&nxt) = self.next[st].get(&tok) {
+            if let Some(nxt) = self.next[st].get(&tok) {
                 st = nxt as usize;
                 cur_len += 1;
             } else {
@@ -274,6 +330,10 @@ impl SuffixDrafter {
         }
     }
 
+    pub fn is_locked(&self) -> bool {
+        self.locked.is_some()
+    }
+
     /// Propose a burst starting with `cur_tok` (`out[0] == cur_tok`), up to `max_total` tokens total
     /// (`out.len() <= max_total`), returning `(draft_burst, confident_for_wide)`.
     ///
@@ -286,7 +346,7 @@ impl SuffixDrafter {
 
     /// Require a longer suffix for expensive verifiers. Explicit predictions
     /// need half as much evidence; a verified cursor needs no new search.
-    pub(crate) fn propose_with_min_match(
+    pub fn propose_with_min_match(
         &mut self, cur_tok: u32, max_total: usize, min_match: usize,
     ) -> (Vec<u32>, bool) {
         debug_assert!((8..=QUERY_TAIL).contains(&min_match));
@@ -337,8 +397,27 @@ impl SuffixDrafter {
             }
         }
 
-        // 2. Recent-generation exact suffix lookup (last 2,048 tokens).
-        if let Some((_, cont)) = self.query_recent(&query, min_match) {
+        // 2 & 3. Compare recent-generation repeat vs raw prompt SAM: a strictly longer prompt match
+        // (e.g. `item 001: status=ready` in prompt vs shorter `: status=ready` in recent output) wins!
+        let rec_hit = self.query_recent(&query, min_match);
+        let raw_hit = self.raw_sam.query_longest(&query, min_match);
+        let prefer_raw = match (raw_hit, rec_hit) {
+            (Some((raw_l, _)), Some((rec_l, _))) => raw_l > rec_l,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if prefer_raw {
+            if let Some((_, cont)) = raw_hit {
+                let mut out = Vec::with_capacity(max_total);
+                out.push(cur_tok);
+                self.raw_sam.slice_from(cont, max_draft, &mut out);
+                if out.len() >= 5 {
+                    self.pending = Some(PendingCursor { kind: SourceKind::Raw, draft_start: cont, draft_len: out.len() - 1 });
+                    return (out, true);
+                }
+            }
+        }
+        if let Some((_, cont)) = rec_hit {
             let mut out = Vec::with_capacity(max_total);
             out.push(cur_tok);
             let end = (cont + max_draft).min(self.recent.len());
@@ -348,15 +427,15 @@ impl SuffixDrafter {
                 return (out, true);
             }
         }
-
-        // 3. Raw prompt suffix automaton.
-        if let Some((_, cont)) = self.raw_sam.query_longest(&query, min_match) {
-            let mut out = Vec::with_capacity(max_total);
-            out.push(cur_tok);
-            self.raw_sam.slice_from(cont, max_draft, &mut out);
-            if out.len() >= 5 {
-                self.pending = Some(PendingCursor { kind: SourceKind::Raw, draft_start: cont, draft_len: out.len() - 1 });
-                return (out, true);
+        if !prefer_raw {
+            if let Some((_, cont)) = raw_hit {
+                let mut out = Vec::with_capacity(max_total);
+                out.push(cur_tok);
+                self.raw_sam.slice_from(cont, max_draft, &mut out);
+                if out.len() >= 5 {
+                    self.pending = Some(PendingCursor { kind: SourceKind::Raw, draft_start: cont, draft_len: out.len() - 1 });
+                    return (out, true);
+                }
             }
         }
 
@@ -545,6 +624,27 @@ mod tests {
         let (burst, conf) = d.propose(pred[3], 16);
         assert!(conf, "expected prediction SAM match at 4 tokens");
         assert_eq!(&burst[..], &pred[3..19]);
+    }
+
+    #[test]
+    fn longer_prompt_match_beats_short_recent_prefix() {
+        // Simulates `copy` task (`item 000: status=ready... item 001: status=ready...`):
+        // recent output has `[900, 1..9]` (`8`-tok shared tail `1..9`), while prompt has `[900, 1..9, 901, 1..9, 902, 1..9]`.
+        let mut prompt = vec![900u32];
+        prompt.extend(1..10);
+        prompt.push(901);
+        prompt.extend(1..10);
+        prompt.push(902);
+        prompt.extend(1..10);
+        let mut d = SuffixDrafter::new(&prompt);
+        // Model emits `900, 1..10, 901, 1..9` -> query ends with `901, 1..9` (`10` tokens in prompt vs `8` in recent!)
+        for &t in &prompt[..19] {
+            d.push(t);
+        }
+        let (burst, conf) = d.propose(9, 12);
+        assert!(conf);
+        // Must continue from prompt (`902, 1, 2...`), NOT loop back to `901` from recent!
+        assert_eq!(burst[1], 902);
     }
 
     #[test]

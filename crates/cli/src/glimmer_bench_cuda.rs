@@ -95,10 +95,8 @@ pub fn run() -> Result<()> {
     let prompt = get("--prompt").unwrap_or_else(|| "Write a fast Rust quicksort function.".into());
     let devices_spec = get("--devices");
     let tp: usize = get("--tp").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let dflash_path = if has("--no-draft") {
-        None
-    } else {
-        get("--dflash").map(PathBuf::from)
+    let n_draft = if has("--no-draft") { 0 } else {
+        get("--n-draft").map(|s| s.parse::<usize>()).transpose()?.unwrap_or(15)
     };
 
     let t0 = Instant::now();
@@ -114,13 +112,11 @@ pub fn run() -> Result<()> {
     );
 
     // Auto-discover DFlash-2 next to the model when --draft is not disabled and no explicit path was given.
-    let draft = if has("--no-draft") {
+    let draft = if n_draft == 0 {
         None
-    } else if dflash_path.is_some() {
-        dflash_path.clone()
     } else {
-        let cand = model_path.parent().map(|d| d.join("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"));
-        cand.filter(|p| p.is_file())
+        get("--dflash").or_else(|| get("--draft")).map(PathBuf::from)
+            .or_else(|| cuda::glimmer_q4k::discover_glimmer_dflash(&model_path, None))
     };
     if let Some(dp) = &draft {
         eprintln!("DFlash-2 drafter: {}", dp.display());
@@ -141,6 +137,7 @@ pub fn run() -> Result<()> {
             chunk,
             draft.as_deref(),
         )?;
+        cuda::glimmer_q4k::limit_proposals(&mut eng.dflash, n_draft);
         eprintln!(
             "Loaded Glimmer CUDA {} in {:.2}s | ctx={} chunk={} | dflash={}",
             eng.device_summary(),
@@ -240,15 +237,12 @@ pub fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let dev_ord: usize = devices_spec
-        .as_deref()
-        .and_then(|s| s.split(',').next())
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    let dev = cuda::runtime::Device::get(dev_ord)?;
+    let dev = cuda::tp::resolve_tp_devices(1, devices_spec.as_deref())?[0];
+    let dev_ord = dev.ordinal();
     eprintln!("Device: {} (ordinal {dev_ord}, sm {:?})", dev.name()?, dev.sm()?);
 
     let mut eng = cuda::GlimmerQ4kCuda::open(dev, g.clone(), &sc, ctx as usize, chunk, draft.as_deref())?;
+    cuda::glimmer_q4k::limit_proposals(&mut eng.dflash, n_draft);
     let cfg = eng.cfg.clone();
     eprintln!(
         "Loaded Glimmer CUDA in {:.2}s | ctx={} chunk={} | VRAM={:.2} GiB | dflash={}",

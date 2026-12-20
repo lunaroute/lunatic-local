@@ -134,12 +134,15 @@ const ALL_23_QSC: &str = "All 23 canonical .qsc formats: BF16, F16, F32, NVFP4, 
 
 pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 
+// The general TP=1 engine remains available for mixed quantizations.
+const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"];
+
 // AtomicChat results.json checkpoint sizes, not nominal bits per weight.
 const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
     QuantEntry {
         name, weights_gib, recommended: false, min_tp: 1,
-        hardware_ids: &["apple-silicon"],
-        notes: "AtomicChat; synthetic kernel tests only, full checkpoint unverified",
+        hardware_ids: GLIMMER_MULTI_QUANT_HW,
+        notes: "AtomicChat / Unsloth GGUF; single slot",
     }
 }
 
@@ -215,7 +218,7 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Discrete,
         tp_modes: &[1, 2, 4, 8],
-        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|4|8, native Muse Glimmer TP=1|2|4 + DFlash-2",
+        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8, native Muse Glimmer Q4_K TP=1|2|4 + DFlash-2",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -604,13 +607,13 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: true,
-        features: "Native Metal, Vulkan RDNA 3.5/XMX, and CUDA RTX 3090 (sm_86) TP=1/2/4; SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
+        features: "CUDA Blackwell NVFP4 TP=1, RTX 3090 (sm_86) Q4_K TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, DFlash-2, single-slot text only",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
             recommended: false,
             min_tp: 1,
-            hardware_ids: &["apple-silicon"],
+            hardware_ids: GLIMMER_MULTI_QUANT_HW,
             notes: "AtomicChat IQ2_XS/Q2_K/Q4_K/Q5_K; single slot",
         },
         glimmer_profile("IQ2_S", 8.51),
@@ -623,7 +626,7 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 12.74,
             recommended: false,
             min_tp: 1,
-            hardware_ids: &["apple-silicon"],
+            hardware_ids: GLIMMER_MULTI_QUANT_HW,
             notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; single slot",
         },
         glimmer_profile("IQ4_XS", 14.18),
@@ -632,8 +635,16 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 14.61,
             recommended: true,
             min_tp: 1,
-            hardware_ids: &["apple-silicon", "amd-rdna-apu", "intel-arc-igpu", "nvidia-ampere"],
-            notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 and RTX 3090 CUDA TP=1|2|4)",
+            hardware_ids: ALL_HW,
+            notes: "Meta QAD native INT4 GGUF (verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s and RTX 3090 CUDA TP=1|2|4)",
+        },
+        QuantEntry {
+            name: "NVFP4",
+            weights_gib: 15.24,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: CUDA_HW,
+            notes: "Meta QAT NVFP4 GGUF (unsloth/Muse-Glimmer-1.5-30B-GGUF + 1.75 GiB NVFP4 DFlash-2; Blackwell W4A4 FFN + W4A16 Attn)",
         },
         glimmer_profile("Q4_K_M", 15.78),
         glimmer_profile("Q5_K_M", 18.46),

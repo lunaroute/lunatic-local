@@ -428,6 +428,7 @@ fn glimmer_dflash_reset_parity() -> Result<()> {
 
 #[test]
 fn glimmer_toy_parity() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() { return Ok(()); }
     init()?;
     let dir = tempfile::tempdir()?;
     let model_path = dir.path().join("toy-glimmer.gguf");
@@ -565,6 +566,7 @@ fn glimmer_tp_prefill_pipeline_parity() -> Result<()> {
 // residuals and a zero projection make the pre-norm weights the output.
 #[test]
 fn glimmer_post_norm_half_warp_sums() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() { return Ok(()); }
     use cuda::params::GlimmerPostArgs;
     use cuda::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
 
@@ -621,6 +623,7 @@ fn glimmer_post_norm_half_warp_sums() -> Result<()> {
 // Compare the raw bytes, including each unreduced plane for uneven split-K.
 #[test]
 fn glimmer_prefill_tiles_match_imma32() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() { return Ok(()); }
     use cuda::params::QscLinearArgs;
     use cuda::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
 

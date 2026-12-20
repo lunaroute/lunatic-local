@@ -1092,7 +1092,6 @@ impl InklingGpu {
         let p_copy_prelude_to_cur = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_COPY_F32, &keep[i_prelude], &keep[i_cur], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?);
         let p_copy_blocks = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_COPY_F32, &keep[i_blocks], &keep[i_blocks], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?);
         let p_copy_cur_to_taps = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_COPY_F32, &keep[i_cur], &keep[i_taps], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?);
-        let p_situ_q = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SITU_QUANT, &keep[i_gu_out], &keep[i_dummy], &keep[i_dummy], &keep[i_q8_mid], &keep[i_sa_mid], &keep[i_dummy])?);
         let p_softcap = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SOFTCAP_ARGMAX, &keep[i_logits], &keep[i_am_val], &keep[i_dummy], &keep[i_am_idx], &keep[i_dummy], &keep[i_dummy])?);
         let p_am_red = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &keep[i_am_val], &keep[i_dummy], &keep[i_dummy], &keep[i_am_idx], &keep[i_argmax], &keep[i_dummy])?);
 
@@ -1446,9 +1445,30 @@ impl InklingGpu {
                 }
 
                 let n_grp = (n_ff / 32) as u32;
+                let (situ_scale, has_expert_scale) = if gu_c != Canonical::Nvfp4 {
+                    match gu_sc {
+                        Some(idx) => (&keep[idx], 1u32),
+                        None => (&keep[i_ones_ws], 0u32),
+                    }
+                } else {
+                    (&keep[i_ones_ws], 0u32) // NVFP4 gate_up applied its scale already.
+                };
+                let p_situ_q = push_pipe(
+                    pipes,
+                    pipe_ink_op_spec(
+                        gpu,
+                        OP_SITU_QUANT,
+                        &keep[i_gu_out],
+                        situ_scale,
+                        &keep[i_exp_ids],
+                        &keep[i_q8_mid],
+                        &keep[i_sa_mid],
+                        &keep[i_dummy],
+                    )?,
+                );
                 steps.push(InkStep(
                     p_situ_q,
-                    ink_op_push(OP_SITU_QUANT, n_ff as u32, n_grp, 0, 0, 0, cfg.situ_beta, cfg.situ_linear_beta),
+                    ink_op_push(OP_SITU_QUANT, n_ff as u32, n_grp, has_expert_scale, 0, 0, cfg.situ_beta, cfg.situ_linear_beta),
                     n_grp.div_ceil(8),
                     total_slots,
                     true,
@@ -1577,6 +1597,7 @@ impl InklingGpu {
         let emb_row_bytes = (e / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
         let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
         let emb_norm_w = dequant_gguf_f32(g, "token_embd_norm.weight")?;
+        gpu.ensure_imports_resident("Inkling")?;
 
         Ok(Self {
             cfg: cfg.clone(),
@@ -2156,7 +2177,6 @@ impl InklingGpu {
         let p_copy_pre_to_cur = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_COPY_F32, &bufs[i_prelude], &bufs[i_cur], dummy, dummy, dummy, dummy)?);
         let p_copy_blocks = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_COPY_F32, &bufs[i_blocks], &bufs[i_blocks], dummy, dummy, dummy, dummy)?);
         let p_copy_taps = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_COPY_F32, &bufs[i_cur], &bufs[i_taps], dummy, dummy, dummy, dummy)?);
-        let p_situ_q = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SITU_QUANT, &bufs[i_gu_out], dummy, dummy, &bufs[i_q8_mid], &bufs[i_sa_mid], dummy)?);
         let p_moe_grp = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_MOE_GROUP, &bufs[i_exp_ids], &bufs[i_tiles], dummy, &bufs[i_sorted], dummy, dummy)?);
 
         let tn_q8 = gemm_q8_tile_n(gpu);
@@ -2584,9 +2604,30 @@ impl InklingGpu {
 
             if !fuse_gu_situ {
                 let n_grp = (n_ff / 32) as u32;
+                let (situ_scale, has_expert_scale) = if gu_c != Canonical::Nvfp4 {
+                    match gu_sc {
+                        Some(idx) => (&self.keep[idx], 1u32),
+                        None => (ones_ws, 0u32),
+                    }
+                } else {
+                    (ones_ws, 0u32)
+                };
+                let p_situ_layer = push_pipe(
+                    &mut pipes,
+                    pipe_ink_op_spec(
+                        gpu,
+                        OP_SITU_QUANT,
+                        &bufs[i_gu_out],
+                        situ_scale,
+                        &bufs[i_exp_ids],
+                        &bufs[i_q8_mid],
+                        &bufs[i_sa_mid],
+                        dummy,
+                    )?,
+                );
                 ops.push(PrefillOp::PerTok {
-                    pi: p_situ_q,
-                    push: ink_op_push(OP_SITU_QUANT, n_ff as u32, n_grp, 0, 0, 0, cfg.situ_beta, cfg.situ_linear_beta),
+                    pi: p_situ_layer,
+                    push: ink_op_push(OP_SITU_QUANT, n_ff as u32, n_grp, has_expert_scale, 0, 0, cfg.situ_beta, cfg.situ_linear_beta),
                     gx: n_grp.div_ceil(8),
                     mul8: true,
                     bar: true,
@@ -2729,6 +2770,7 @@ impl InklingGpu {
             cmds.push(gpu.record_items(chunk_items)?);
         }
         plan.cmd_full = cmds;
+        gpu.ensure_imports_resident("Inkling")?;
 
         let _ = self.prefill_plan.set(plan);
         Ok(self.prefill_plan.get().unwrap())

@@ -5843,7 +5843,7 @@ fn xorshift_f64(state: &mut u64) -> f64 {
     ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / (1u64 << 53) as f64
 }
 
-pub(crate) fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
+pub fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
     if cfg.temp <= 0.0 {
         return logits
             .iter()

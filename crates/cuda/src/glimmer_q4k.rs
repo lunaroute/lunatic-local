@@ -27,6 +27,22 @@ use sidecar::Sidecar;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Keep the existing general CUDA engine for other GGUF formats and
+/// Blackwell TP=1. The RTX 3090 tree path requires Q4_K and FP16 KV.
+pub fn prefer_q4k(g: &Gguf, tp: usize, devices: Option<&str>) -> Result<bool> {
+    // A mixed K-quant checkpoint may also have a Q4_K first projection.
+    let mut matrices = g.tensors.iter().filter(|t| t.dims.len() == 2);
+    let q4k = matrices.clone().any(|t| t.name == "blk.0.attn_q.weight")
+        && matrices.all(|t| matches!(t.ty, Some(gguf::GgufType::Q4K)));
+    let q8 = std::env::var("LUNATIC_GLIMMER_KV_Q8")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if tp != 1 {
+        ensure!(matches!(tp, 2 | 4) && q4k && !q8, "Glimmer TP=2/4 requires Q4_K weights and FP16 KV");
+        return Ok(true);
+    }
+    Ok(q4k && !q8 && crate::tp::resolve_tp_devices(1, devices)?[0].sm()?.cc_num() == 86)
+}
+
 pub const GLIMMER_MAX_SMALL_M: usize = 16;
 
 pub const GLIMMER_TP_RING_SLOTS: usize = 4;
@@ -2939,7 +2955,22 @@ pub fn discover_glimmer_dflash(model_path: &std::path::Path, explicit: Option<&s
         })
         .collect();
     cands.sort();
-    cands.into_iter().next()
+    cands.into_iter().find(|p| {
+        Gguf::open(p).is_ok_and(|g| {
+            crate::glimmer_dflash2::GlimmerDFlash2Config::is_dflash2_gguf(&g)
+                && g.tensors.iter().any(|t| matches!(t.ty, Some(gguf::GgufType::Q4K)))
+        })
+    })
+}
+
+/// The verifier block includes the anchor in addition to the proposed tokens.
+/// Apply the user cap after allocating the checkpoint's full-size scratch.
+pub fn limit_proposals(draft: &mut Option<DFlashCuda>, n_draft: usize) {
+    if n_draft == 0 {
+        *draft = None;
+    } else if let Some(df) = draft {
+        df.cfg.block_size = df.cfg.block_size.min(n_draft.saturating_add(1));
+    }
 }
 
 

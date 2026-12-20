@@ -1814,6 +1814,7 @@ impl CudaEngine {
     pub fn open_glimmer(
         model_path: &Path,
         draft_path: Option<&Path>,
+        n_draft: usize,
         ctx_len: usize,
         chunk: usize,
         tp_size: usize,
@@ -1831,11 +1832,13 @@ impl CudaEngine {
         let devs = resolve_tp_devices(tp_size, devices_spec)?;
         let eff_chunk = chunk.clamp(16, 1024);
         if tp_size == 1 {
-            let eng = GlimmerQ4kCuda::open(devs[0], g, &sc, ctx_len, eff_chunk, draft_path)?;
+            let mut eng = GlimmerQ4kCuda::open(devs[0], g, &sc, ctx_len, eff_chunk, draft_path)?;
+            crate::glimmer_q4k::limit_proposals(&mut eng.dflash, n_draft);
             Ok(Self::GlimmerTp1(Box::new(eng)))
         } else {
             drop(sc);
-            let eng = TpNGlimmer::open(devs, g, &sc_path, ctx_len, eff_chunk, draft_path)?;
+            let mut eng = TpNGlimmer::open(devs, g, &sc_path, ctx_len, eff_chunk, draft_path)?;
+            crate::glimmer_q4k::limit_proposals(&mut eng.dflash, n_draft);
             Ok(Self::GlimmerTpN(Box::new(eng)))
         }
     }
@@ -3701,6 +3704,10 @@ impl Tp2Qwen4Hf {
 
     pub fn kv_fp8(&self) -> bool {
         self.rank0.kv_fp8()
+    }
+
+    pub fn experts_precision(&self) -> crate::qwen4_weights::Qwen4ExpertsPrecision {
+        self.rank0.experts_precision()
     }
 
     pub fn num_slots(&self) -> usize {

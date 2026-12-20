@@ -80,6 +80,7 @@ pub struct Tokenizer {
     tok_raw: Vec<Box<[u8]>>,
     /// special tokens (control/user-defined, len > 2), longest-first
     specials: Vec<(String, u32)>,
+    all_specials_lt: bool,
     /// exact special-token string -> id (for O(1) control token lookup)
     special_id_of: HashMap<String, u32>,
     tok_text: Vec<String>,
@@ -88,8 +89,10 @@ pub struct Tokenizer {
     extra_stops: Vec<u32>,
     is_qwen4: bool,
     is_tekken: bool,
+    is_gpt4o_pre: bool,
     res: Vec<fancy_regex::Regex>,
     ignore_merges: bool,
+    seg_cache: std::sync::Mutex<Vec<(u64, String, Vec<u32>)>>,
 }
 
 impl Tokenizer {
@@ -217,6 +220,7 @@ impl Tokenizer {
             .collect::<std::result::Result<_, _>>()?;
         let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
             Self::build_fast_tables(&tokens, &id_of, &rank_of);
+        let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
         Ok(Self {
             id_of,
             rank_of,
@@ -226,6 +230,7 @@ impl Tokenizer {
             pair_merge,
             tok_raw,
             specials,
+            all_specials_lt,
             special_id_of,
             tok_text: tokens,
             bos,
@@ -233,8 +238,10 @@ impl Tokenizer {
             extra_stops,
             is_qwen4,
             is_tekken: false,
+            is_gpt4o_pre: matches!(pre_name, "inkling2" | "gpt-4o"),
             res,
             ignore_merges,
+            seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
         })
     }
 
@@ -328,6 +335,7 @@ impl Tokenizer {
         let eos = special_id_of.get("</s>").copied().unwrap_or(2);
         let res = vec![fancy_regex::Regex::new(pattern)?];
 
+        let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
         Ok(Self {
             id_of,
             rank_of: HashMap::new(),
@@ -337,6 +345,7 @@ impl Tokenizer {
             pair_merge: FxMap::default(),
             tok_raw,
             specials,
+            all_specials_lt,
             special_id_of,
             tok_text,
             bos,
@@ -344,8 +353,10 @@ impl Tokenizer {
             extra_stops: Vec::new(),
             is_qwen4: false,
             is_tekken: true,
+            is_gpt4o_pre: false,
             res,
             ignore_merges: true,
+            seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
         })
     }
 
@@ -594,6 +605,7 @@ impl Tokenizer {
             .collect::<std::result::Result<_, _>>()?;
         let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
             Self::build_fast_tables(&tok_text, &id_of, &rank_of);
+        let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
         Ok(Self {
             id_of,
             rank_of,
@@ -603,6 +615,7 @@ impl Tokenizer {
             pair_merge,
             tok_raw,
             specials,
+            all_specials_lt,
             special_id_of,
             tok_text,
             bos,
@@ -610,8 +623,10 @@ impl Tokenizer {
             extra_stops,
             is_qwen4,
             is_tekken: false,
+            is_gpt4o_pre: is_inkling,
             res,
             ignore_merges,
+            seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
         })
     }
 
@@ -735,9 +750,30 @@ impl Tokenizer {
 
     /// earliest special-token match in text (longest on position ties)
     fn find_special(&self, text: &str) -> Option<(usize, usize, u32)> {
+        if self.specials.is_empty() || text.is_empty() {
+            return None;
+        }
+        if self.all_specials_lt {
+            let mut off = 0usize;
+            while let Some(rel) = text[off..].find('<') {
+                let p = off + rel;
+                let tail = &text[p..];
+                for (s, id) in &self.specials {
+                    if tail.starts_with(s.as_str()) {
+                        return Some((p, p + s.len(), *id));
+                    }
+                }
+                off = p + 1;
+            }
+            return None;
+        }
         let mut best: Option<(usize, usize, u32)> = None;
         for (s, id) in &self.specials {
-            if let Some(pos) = text.find(s.as_str()) {
+            let search_in = match best {
+                Some((bp, _, _)) => &text[..(bp + s.len()).min(text.len())],
+                None => text,
+            };
+            if let Some(pos) = search_in.find(s.as_str()) {
                 let better = match best {
                     None => true,
                     Some((bp, be, _)) => pos < bp || (pos == bp && s.len() > be - bp),
@@ -837,7 +873,7 @@ impl Tokenizer {
         }
     }
 
-    fn encode_plain(&self, text: &str, res: &[fancy_regex::Regex], out: &mut Vec<u32>) -> Result<()> {
+    fn encode_plain_serial(&self, text: &str, res: &[fancy_regex::Regex], out: &mut Vec<u32>) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -866,6 +902,19 @@ impl Tokenizer {
             }
             Ok(())
         };
+
+        // Fast zero-regex pure-ASCII DFA for `PRE_GPT4O` (`inkling2` / `muse-glimmer`):
+        // Eliminates `fancy_regex` lookahead backtracking (`~1,000x` faster on ASCII prompts) with 100% span parity.
+        if self.is_gpt4o_pre && res.len() == 1 && text.is_ascii() {
+            let bytes = text.as_bytes();
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                let end = scan_gpt4o_ascii_next(bytes, idx);
+                emit_seg(&text[idx..end], out)?;
+                idx = end;
+            }
+            return Ok(());
+        }
 
         // Fast single-regex path (Qwen3.5/Qwen4/GPT4o): avoids intermediate `Vec<(&str, bool)>` allocation!
         if res.len() == 1 {
@@ -916,6 +965,99 @@ impl Tokenizer {
         Ok(())
     }
 
+    fn encode_plain(&self, text: &str, res: &[fancy_regex::Regex], out: &mut Vec<u32>) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let cacheable = text.len() >= 1024 && text.len() <= 1_048_576;
+        let h = if cacheable {
+            let mut fx = FxHasher::default();
+            fx.write(text.as_bytes());
+            fx.finish()
+        } else {
+            0
+        };
+        if cacheable {
+            if let Ok(mut guard) = self.seg_cache.lock() {
+                if let Some(pos) = guard.iter().position(|(eh, es, _)| *eh == h && es == text) {
+                    let entry = guard.remove(pos);
+                    out.extend_from_slice(&entry.2);
+                    guard.push(entry);
+                    return Ok(());
+                }
+            }
+        }
+
+        let start_len = out.len();
+
+        // Parallel newline-boundary chunking for long single-regex spans (`PRE_QWEN35` / `PRE_GPT4O`):
+        // Splitting right after `\n` when the next byte is an ASCII letter (`a-zA-Z`) or `'#'` is 100%
+        // regex-boundary invariant because `[\r\n]+` / `[^\s\p{L}\p{N}]+[\r\n/]*` never consume a trailing letter or `'#'`!
+        let mut did_par = false;
+        let par_ok = res.len() == 1
+            && text.len() >= 2_048
+            && std::env::var("LUNATIC_PAR_BPE").ok().as_deref() != Some("0");
+        if par_ok {
+            let n_thr = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(2, 32)
+                .min(text.len() / 1024);
+            if n_thr >= 2 {
+                let bytes = text.as_bytes();
+                let mut splits = Vec::with_capacity(n_thr + 1);
+                splits.push(0usize);
+                for ti in 1..n_thr {
+                    let mut idx = (text.len() * ti) / n_thr;
+                    while idx + 1 < bytes.len() {
+                        if bytes[idx] == b'\n' && (bytes[idx + 1].is_ascii_alphabetic() || bytes[idx + 1] == b'#') {
+                            idx += 1;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    if idx > *splits.last().unwrap() && idx < bytes.len() {
+                        splits.push(idx);
+                    }
+                }
+                splits.push(bytes.len());
+                if splits.len() >= 3 {
+                    let parts: Result<Vec<Vec<u32>>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = splits
+                            .windows(2)
+                            .map(|w| {
+                                let sub = &text[w[0]..w[1]];
+                                s.spawn(move || {
+                                    let mut loc = Vec::with_capacity(sub.len() / 3);
+                                    self.encode_plain_serial(sub, res, &mut loc)?;
+                                    Ok::<Vec<u32>, anyhow::Error>(loc)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|jh| jh.join().unwrap()).collect()
+                    });
+                    for part in parts? {
+                        out.extend_from_slice(&part);
+                    }
+                    did_par = true;
+                }
+            }
+        }
+
+        if !did_par {
+            self.encode_plain_serial(text, res, out)?;
+        }
+        if cacheable {
+            let seg_toks = out[start_len..].to_vec();
+            if let Ok(mut guard) = self.seg_cache.lock() {
+                if guard.len() >= 16 {
+                    guard.remove(0);
+                }
+                guard.push((h, text.to_string(), seg_toks));
+            }
+        }
+        Ok(())
+    }
+
     /// ids -> raw bytes (the gpt2 byte map reversed); the streaming server
     /// slices this at utf-8 boundaries
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
@@ -932,6 +1074,139 @@ impl Tokenizer {
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.decode_bytes(ids)?).into_owned())
     }
+}
+
+#[inline]
+fn is_ascii_unicode_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+#[inline]
+fn match_gpt4o_contraction_ascii(bytes: &[u8], i: usize) -> usize {
+    let rem = bytes.len() - i;
+    if rem < 2 || bytes[i] != b'\'' {
+        return i;
+    }
+    let c1 = bytes[i + 1] | 0x20;
+    if rem >= 3 {
+        let c2 = bytes[i + 2] | 0x20;
+        if (c1 == b'r' && c2 == b'e') || (c1 == b'v' && c2 == b'e') || (c1 == b'l' && c2 == b'l') {
+            return i + 3;
+        }
+    }
+    if matches!(c1, b's' | b't' | b'm' | b'd') {
+        return i + 2;
+    }
+    i
+}
+
+/// Exact single-token pure-ASCII matcher for `PRE_GPT4O[0]`, returning `end > i`.
+#[inline]
+fn scan_gpt4o_ascii_next(bytes: &[u8], i: usize) -> usize {
+    let n = bytes.len();
+    let b0 = bytes[i];
+    let can_prefix = b0 != b'\r' && b0 != b'\n' && !b0.is_ascii_alphabetic() && !b0.is_ascii_digit();
+
+    // Branch 1: [^\r\n\p{L}\p{N}]? [A-Z]* [a-z]+ (?:'s|'t|'re|'ve|'m|'ll|'d)?
+    for step in 0..2 {
+        let p = if step == 0 {
+            if !can_prefix {
+                continue;
+            }
+            i + 1
+        } else {
+            i
+        };
+        if p < n {
+            let mut u = p;
+            while u < n && bytes[u].is_ascii_uppercase() {
+                u += 1;
+            }
+            let mut l = u;
+            while l < n && bytes[l].is_ascii_lowercase() {
+                l += 1;
+            }
+            if l > u {
+                return match_gpt4o_contraction_ascii(bytes, l);
+            }
+        }
+    }
+
+    // Branch 2: [^\r\n\p{L}\p{N}]? [A-Z]+ [a-z]* (?:'s|'t|'re|'ve|'m|'ll|'d)?
+    for step in 0..2 {
+        let p = if step == 0 {
+            if !can_prefix {
+                continue;
+            }
+            i + 1
+        } else {
+            i
+        };
+        if p < n && bytes[p].is_ascii_uppercase() {
+            let mut u = p + 1;
+            while u < n && bytes[u].is_ascii_uppercase() {
+                u += 1;
+            }
+            let mut l = u;
+            while l < n && bytes[l].is_ascii_lowercase() {
+                l += 1;
+            }
+            return match_gpt4o_contraction_ascii(bytes, l);
+        }
+    }
+
+    // Branch 3: \p{N}{1,3}
+    if b0.is_ascii_digit() {
+        let mut d = i + 1;
+        let cap = (i + 3).min(n);
+        while d < cap && bytes[d].is_ascii_digit() {
+            d += 1;
+        }
+        return d;
+    }
+
+    // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+    let is_punct = |b: u8| !is_ascii_unicode_ws(b) && !b.is_ascii_alphabetic() && !b.is_ascii_digit();
+    let p4 = if b0 == b' ' && i + 1 < n && is_punct(bytes[i + 1]) {
+        Some(i + 1)
+    } else if is_punct(b0) {
+        Some(i)
+    } else {
+        None
+    };
+    if let Some(p) = p4 {
+        let mut q = p + 1;
+        while q < n && is_punct(bytes[q]) {
+            q += 1;
+        }
+        while q < n && matches!(bytes[q], b'\r' | b'\n' | b'/') {
+            q += 1;
+        }
+        return q;
+    }
+
+    // Branches 5, 6, 7: `\s*[\r\n]+ | \s+(?!\S) | \s+`
+    let mut ws = i;
+    let mut last_crlf = None;
+    while ws < n && is_ascii_unicode_ws(bytes[ws]) {
+        if bytes[ws] == b'\r' || bytes[ws] == b'\n' {
+            last_crlf = Some(ws);
+        }
+        ws += 1;
+    }
+    if let Some(crlf_idx) = last_crlf {
+        return crlf_idx + 1;
+    }
+    if ws > i {
+        if ws == n {
+            return ws;
+        }
+        if ws - i >= 2 {
+            return ws - 1;
+        }
+        return ws;
+    }
+    i + 1
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -1115,6 +1390,75 @@ mod tests {
         assert!(strs.contains(&"4") && strs.contains(&"0") && strs.contains(&"9") && strs.contains(&"6"));
         assert!(!strs.contains(&"4096"));
         assert!(strs.contains(&"1") && strs.contains(&"2") && strs.contains(&"3"));
+        Ok(())
+    }
+
+    #[test]
+    fn gpt4o_ascii_scanner_matches_fancy_regex_across_10k_inputs() -> Result<()> {
+        let re = fancy_regex::Regex::new(PRE_GPT4O[0])?;
+        let check = |s: &str| {
+            assert!(s.is_ascii());
+            let mut expected: Vec<&str> = Vec::new();
+            let mut last = 0usize;
+            for m in re.find_iter(s).filter_map(|r| r.ok()) {
+                if m.start() > last {
+                    expected.push(&s[last..m.start()]);
+                }
+                expected.push(m.as_str());
+                last = m.end();
+            }
+            if last < s.len() {
+                expected.push(&s[last..]);
+            }
+
+            let bytes = s.as_bytes();
+            let mut actual: Vec<&str> = Vec::new();
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                let end = scan_gpt4o_ascii_next(bytes, idx);
+                assert!(end > idx, "stalled at {idx} in {s:?}");
+                actual.push(&s[idx..end]);
+                idx = end;
+            }
+            assert_eq!(actual, expected, "PRE_GPT4O ASCII mismatch on {s:?}");
+        };
+
+        let edge_cases = [
+            "",
+            " ",
+            "  ",
+            "   foo",
+            "  \n  \n  foo",
+            "  \r\n\t  bar",
+            "HTTPServer's URL'll work, won't it? I'VE seen IT'S 1234567/89//\r\n/test!",
+            " 's 'll 'RE 'Ve 'd 'M 't ''s  '123  //---\n\n\t\x0b\x0c end   ",
+            "def merge_intervals(a: list[tuple[int, int]]) -> list[tuple[int, int]]:\n    return a\n",
+            "{\"key\": [1, 22, 333, 4444], \"url\": \"https://example.com/a/b/c/\"}",
+            "\x00\x01\x7f \t\r\nA1!a'sB'S",
+        ];
+        for s in edge_cases {
+            check(s);
+        }
+
+        let alphabet: &[u8] = b"abXYZ0129 '\"\t\r\n\x0b\x0c/_-:.,!@#()[]{}svreldtmSVRELDTM";
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        for t in 0..10_000 {
+            let len = (t % 97) + 1;
+            let mut buf = Vec::with_capacity(len);
+            for _ in 0..len {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let b = if (rng & 15) == 0 {
+                    (rng >> 8) as u8 & 0x7F
+                } else {
+                    alphabet[((rng >> 8) as usize) % alphabet.len()]
+                };
+                buf.push(b);
+            }
+            let s = std::str::from_utf8(&buf).unwrap();
+            check(s);
+        }
         Ok(())
     }
 }

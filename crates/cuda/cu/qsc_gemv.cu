@@ -1472,6 +1472,100 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq4xs_m1_4row(cons
     }
 }
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_nvfp4_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_NVFP4>(a); }
+
+// 4-row/warp ILP `M == 1` `NVFP4` GEMV (`grid = [ceil(n / 16), 1, 1], block = [128, 1, 1]`):
+// Loads `x_q8` ONCE per 4 output rows and streams NVFP4 codes with `L1::no_allocate.L2::evict_first`
+// on `sm_80+` so 15 GB of dense weights never evict KV caches or DFlash-2 rings from L2!
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_nvfp4_m1_4row(const __grid_constant__ QscLinearArgs a) {
+    lf_pdl_wait();
+    if (a.m != 1 || a.k <= 0) {
+        lf_pdl_launch();
+        return;
+    }
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int r0 = (int)blockIdx.x * 16 + wid * 4;
+    if (r0 >= a.n) {
+        lf_pdl_launch();
+        return;
+    }
+
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    int n_blocks = a.k >> 6;
+    int n_b32 = a.k >> 5;
+    int64_t rc_stride = (int64_t)n_blocks * 32;
+    int64_t rp_stride = (int64_t)n_blocks * 4;
+    const int32_t* xq4 = (const int32_t*)a.x;
+    const float2* xds = a.x_q8_ds;
+
+    const uint8_t* rc[4];
+    const uint8_t* rp[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int rj = min(r0 + j, a.n - 1);
+        rc[j] = a.codes + (int64_t)rj * rc_stride;
+        rp[j] = a.params + (int64_t)rj * rp_stride;
+    }
+
+    auto ld_u4_evict = [](const void* ptr) -> uint4 {
+        return __ldcs((const uint4*)ptr);
+    };
+    auto pack4 = [](uint32_t nibs) -> uint32_t {
+        uint32_t p = (nibs & 0x000F000Fu) | ((nibs >> 4) & 0x00F000F0u);
+        return (p & 0xFFu) | ((p >> 8) & 0xFF00u);
+    };
+
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    int n_b32_round = (n_b32 + 31) & ~31;
+    int src_lane = lane & ~1;
+    int half32 = lane & 1;
+
+    for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
+        int blk = b32 >> 1;
+        uint32_t pw[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            pw[j] = (half32 == 0 && b32 < n_b32) ? __ldg((const uint32_t*)(rp[j] + (int64_t)blk * 4)) : 0u;
+            pw[j] = __shfl_sync(0xffffffffu, pw[j], src_lane);
+        }
+        if (b32 < n_b32) {
+            int4 xlo = __ldg((const int4*)(xq4 + b32 * 8));
+            int4 xhi = __ldg((const int4*)(xq4 + b32 * 8 + 4));
+            float dx = __ldg(xds + b32 * 2).x * tsc;
+            int64_t coff = (int64_t)blk * 32 + half32 * 16;
+            uint4 raw[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) raw[j] = ld_u4_evict(rc[j] + coff);
+            int sh0 = half32 * 16;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint8_t s0 = (uint8_t)((pw[j] >> sh0) & 0xFFu);
+                uint8_t s1 = (uint8_t)((pw[j] >> (sh0 + 8)) & 0xFFu);
+                float d0 = qsc_ue4m3_half(s0);
+                float d1 = qsc_ue4m3_half(s1);
+                int id0 = __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw[j].x & 0x0F0F0F0Fu)), xlo.x,
+                          __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw[j].y & 0x0F0F0F0Fu)), xlo.y,
+                          __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw[j].x >> 4) & 0x0F0F0F0Fu)), xlo.z,
+                          __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw[j].y >> 4) & 0x0F0F0F0Fu)), xlo.w, 0))));
+                int id1 = __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw[j].z & 0x0F0F0F0Fu)), xhi.x,
+                          __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw[j].w & 0x0F0F0F0Fu)), xhi.y,
+                          __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw[j].z >> 4) & 0x0F0F0F0Fu)), xhi.z,
+                          __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw[j].w >> 4) & 0x0F0F0F0Fu)), xhi.w, 0))));
+                acc[j] = fmaf(dx, fmaf(d0, (float)id0, d1 * (float)id1), acc[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float sum = lf_warp_sum(acc[j]);
+        if (lane == 0 && r0 + j < a.n) {
+            qsc_write_out_elem(a.out, r0 + j, r0 + j, sum, a.mode, a.softcap, a.unpadded_n);
+        }
+    }
+    lf_pdl_launch();
+}
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q8_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_Q8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q4k_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_Q4K>(a); }
 extern "C" __global__ __launch_bounds__(128, 8) void qsc_gemv_q5k_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_Q5K>(a); }
