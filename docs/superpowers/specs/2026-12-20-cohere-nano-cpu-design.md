@@ -143,7 +143,8 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
      F32 output `[T_enc, enc_dim]` (`T_enc = subsampled_len(mel_frames)`).
 - **Encoder block (24 layers Nano / 48 Full).** Pre-norm Macaron Conformer:
   - FF1: RMSNorm(`norm_feed_forward1`, eps) → concat `[gate_proj, up_proj]` `[2I,D]` →
-    `silu(g + bg) * (u + bu)` → `down_proj` `[D,I]` → `h += 0.5 * (out + b_dn)`.
+    `silu(g + bg) * (u + bu)` → `down_proj` `[D,I]` → `h += cfg.enc_ff_scale * (out + b_dn)`
+    (`enc_ff_scale` is 0.5 in official Nano; use the configured value).
   - Self-attn: RMSNorm(`norm_self_att`) → concat `[linear_q, linear_k, linear_v]` `[3D,D]`
     → per-head QK RMSNorm over `dh=D/H` (`q_norm`, `k_norm`) → split-half RoPE at position
     `t` (inv_freq `theta^(-2i/dh)`, `i<dh/2`) → full bidirectional attention scaled
@@ -152,8 +153,10 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
     `a * sigmoid(b)` (first/second halves) → depthwise Conv1d k=9 pad=4 with BatchNorm1d
     folded at load (`s = bn_w / sqrt(bn_var+1e-5)`, `w'=w*s`,
     `b'=(dw_b-bn_mean)*s+bn_b`) → SiLU → `pw2` `[D,D]` + bias → `h += out`.
-  - FF2: same as FF1 with `feed_forward2` weights, `h += 0.5 * (out + b_dn)`.
-  - After last layer: RMSNorm(`encoder.final_norm`) (fuses last FF2 residual as above).
+  - FF2: same as FF1 with `feed_forward2` weights,
+    `h += cfg.enc_ff_scale * (out + b_dn)`.
+  - After last layer: RMSNorm(`encoder.final_norm`) (fuses last FF2 residual with
+    `cfg.enc_ff_scale` as above).
   - `encoder_bridge` `[dec_dim,D]` → `[T_enc, dec_dim]`.
 - **Cross-attention KV prep:** per decoder layer, `cross_attention.k_proj`+`v_proj`
   concat `[2*q_dim,dec_dim]` → split into 8 heads ×128; apply `cross_attention.k_norm`
@@ -230,9 +233,12 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
   must work on a non-Vulkan host.
 - `catalog.rs`: add `BackendKind::Cpu`, `MemoryModel::SystemRam` (label "System RAM") and
   an `x86-cpu` hardware target (x86_64 CPU, AVX2/FMA baseline + AVX-512 dispatch, Cohere
-  Nano only). Add `x86-cpu` only to Cohere Nano's quant presets (q4_1, hybrid, q8_0, f16);
-  Full/Whisper/Nemotron stay GPU-only. Catalog tests cover `--hardware x86-cpu --type asr`
-  (only Cohere Nano presets) and `memory_model` serialization.
+  Nano only). Add `x86-cpu` to Cohere Nano's catalog entries for all six runtime formats:
+  the shared q4_1 / hybrid / q8_0 / f16 presets plus x86-cpu-only q4_0, q5_0 and bf16
+  entries (so GPU-host catalog rows stay 4 per model); explicit `<enc>:<dec>` pairs remain
+  runtime-only as today. Full/Whisper/Nemotron stay GPU-only. Catalog tests cover
+  `--hardware x86-cpu --type asr` (7 Cohere Nano rows, no other families) and
+  `memory_model` serialization.
 - `probe.rs`: detect CPU ASR support (x86_64 with AVX2+FMA+F16C; report AVX-512 when
   present) into new `HostInfo` fields (e.g. `cpu_asr: bool`, `cpu_simd: Option<String>`,
   `cpu_threads: usize`), exposed in JSON as `host.cpu_asr = {supported, simd, threads,
@@ -270,7 +276,9 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
   behavior; folded-BN/subsampler/attention reference checks against simple scalar formulas.
 - End-to-end tiny synthetic checkpoint test (test-generated safetensors + tokenizer, small
   dims/layers/vocab, temp dir; no GPU feature needed): load, transcribe, cache rebuild/hit,
-  DTW/timing fields, streaming; scalar vs AVX2 max logit/transcript agreement.
+  DTW/timing fields, streaming; scalar vs AVX2 max logit/transcript agreement; include a
+  synthetic checkpoint whose `feed_forward_residual_scale` differs from 0.5 and verify the
+  configured scale is applied in the FF residuals.
 - `cargo test -p model`, `cargo test -p lunatic-asr --no-default-features`,
   `cargo test -p lunatic-local --no-default-features --features cpu` (and default vulkan
   build checks); existing GPU probe/catalog/unit tests still pass.
@@ -296,6 +304,23 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
 - On a GPU host without `supports_asr`, `probe` keeps the GPU as `matched_target` and
   adds CPU ASR rows from the `x86-cpu` target with a RAM budget via a separate ASR pass (not
   the GPU TP helpers); CPU-only hosts render the ASR table instead of early-returning.
+
+## Implementation stages and gates
+
+1. **Scalar engine + model loading/cache.** `model::cohere_asr_cpu` scalar kernels, matrix
+   loader/cache, subsampler/encoder/decoder/DTW, tiny synthetic end-to-end tests and a real
+   Nano smoke transcription. Gate: CPU-only `model`/`lunatic-asr` tests pass; transcript
+   works on real Nano with q4_1 and hybrid.
+2. **SIMD and threading.** AVX2+F16C and AVX-512 kernels with scalar-parity tests, scoped
+   thread pool, `LUNATIC_ASR_SIMD`/`LUNATIC_ASR_THREADS`, benchmark/tune to meet the RTFx
+   target. Gate: kernel parity tests pass; Zen 2 benchmark meets acceptance.
+3. **Backend selection, CLI and probe/catalog.** `AsrEngine::load_cpu`/auto fallback,
+   `--device cpu`, `cpu` CLI feature/build, probe CPU target/RAM budget and catalog entries,
+   docs. Gate: CPU-only build + CLI/HTTP/JSONL smoke tests, probe/catalog tests, existing
+   GPU-feature build checks pass.
+4. **Real-model validation and recipe.** Full official sample set (languages/modes/quant
+   formats/timestamps), JFK streaming, benchmarks recorded, validation instructions for
+   AVX-512 machines. Gate: parity/acceptance checks above and docs updated.
 
 ## What's left to the builder
 

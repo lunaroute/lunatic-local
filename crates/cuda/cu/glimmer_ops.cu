@@ -321,7 +321,7 @@ LF_DEV void gl_store_kv128(uint32_t* head_dst, float val, int tid, int wid, int 
 // 1. Embedding lookup + unweighted RMSNorm (`pre_eps`) -> `h[M, dim]`, then `blk.0.attn_norm` (`pre_norm_w`, `pre_eps`)
 // -> `out_bf16` + `Q8_1_16` (`out_q8`, `out_ds`).
 // `grid = [M, 1, 1], block = [256, 1, 1]` (or 512).
-extern "C" __global__ __launch_bounds__(512, 3) void gl_embed_unweighted_rmsnorm_prenorm_q8(const __grid_constant__ GlimmerElemArgs a) {
+extern "C" __global__ __launch_bounds__(512, 2) void gl_embed_unweighted_rmsnorm_prenorm_q8(const __grid_constant__ GlimmerElemArgs a) {
     lf_pdl_wait();
     __shared__ float sm0[16];
     __shared__ float sm1[16];
