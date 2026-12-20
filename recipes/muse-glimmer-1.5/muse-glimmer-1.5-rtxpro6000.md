@@ -89,7 +89,7 @@ python3 scripts/compare_glimmer.py record /tmp/lunatic_glimmer.json --port 8080 
 
 ## 5. Verified Reference Throughput vs Meta `muse-inference` (`0.1.0rc7`, Same `RTX PRO 6000`)
 
-5-trial warmed median head-to-head on `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`600 W`, `--ctx 131072`, `temperature = 0`, `concurrency = 1`; full methodology & `450 W` Workstation Edition tables in [`../../docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md`](../../docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md)):
+5-trial warmed median head-to-head on `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`600 W`, `--ctx 131072`, `temperature = 0`, `concurrency = 1`; full methodology, `450 W` Workstation Edition tables, and saved per-trial JSON in [`../../docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md`](../../docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md) and [`./muse-glimmer-1.5-rtxpro6000-2026-12-19.json`](./muse-glimmer-1.5-rtxpro6000-2026-12-19.json)):
 
 | Workload | **`lunatic-local` CUDA (`NVFP4` + `DFlash-2`)** | Meta `muse-inference` (`cuda-nvfp4-text` + Helion + `DFlash-2`) | Advantage |
 |---|---:|---:|---|

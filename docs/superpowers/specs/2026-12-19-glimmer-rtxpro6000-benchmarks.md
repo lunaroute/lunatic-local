@@ -3,6 +3,7 @@
 **Date:** 2026-12-19
 **Spec:** [`docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-cuda-design.md`](./2026-12-19-glimmer-rtxpro6000-cuda-design.md)
 **Recipe:** [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md`](../../../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md)
+**Saved Trial Record:** [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000-2026-12-19.json`](../../../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000-2026-12-19.json)
 
 ---
 

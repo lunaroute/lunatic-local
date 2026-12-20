@@ -1,6 +1,7 @@
 # Meta Muse Glimmer 1.5 30B (`muse-glimmer`) Native `RTX PRO 6000` (`sm_120a`) CUDA Engine Design
 
 **Date:** 2026-12-19  
+**Status:** Implemented & Verified on `RTX PRO 6000` (`600 W` Server Edition & `450 W` Workstation Edition) — see [`2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./2026-12-19-glimmer-rtxpro6000-benchmarks.md) and [`muse-glimmer-1.5-rtxpro6000-2026-12-19.json`](../../../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000-2026-12-19.json)  
 **Target Hardware:** `1× NVIDIA RTX PRO 6000 Blackwell` (`sm_120a`, 96 GB GDDR7 @ `1,792 GB/s`, 188 SMs, 96–128 MiB L2)  
 **Target Checkpoints:**
 - Primary (Blackwell QAT `NVFP4`): `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf`, `16.36 GB` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`, `1.88 GB` — lossless GGUF packaging of Meta's ModelOpt QAT `Muse-Glimmer-1.5-30B-NVFP4` + `-NVFP4-assistant` with exact per-tensor F32 `.scale` = `weight_scale_2`)
