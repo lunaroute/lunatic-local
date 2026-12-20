@@ -1753,21 +1753,43 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_bf16_m16_coal(cons
 #pragma unroll
     for (int m = 0; m < 16; ++m) acc[m] = 0.f;
 
-    for (int i8 = lane; i8 < k8; i8 += 32) {
-        uint4 wv = qsc_ldcs_l2_256_u4(wrow + i8);
-        const bf16_t* wp = (const bf16_t*)&wv;
-        float wf[8];
+    if (m_act == 16) {
+        for (int i8 = lane; i8 < k8; i8 += 32) {
+            uint4 wv = qsc_ldcs_l2_256_u4(wrow + i8);
+            const bf16_t* wp = (const bf16_t*)&wv;
+            float wf[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) wf[j] = lf_bf(wp[j]);
+            for (int j = 0; j < 8; ++j) wf[j] = lf_bf(wp[j]);
+            uint4 xv[16];
 #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            if (m < m_act) {
-                uint4 xv = __ldg(xall + (int64_t)m * k8 + i8);
-                const bf16_t* xp = (const bf16_t*)&xv;
-                float s = acc[m];
+            for (int m = 0; m < 16; ++m) xv[m] = __ldg(xall + (int64_t)m * k8 + i8);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) s = fmaf(wf[j], lf_bf(xp[j]), s);
-                acc[m] = s;
+            for (int j = 0; j < 8; ++j) {
+                float wj = wf[j];
+#pragma unroll
+                for (int m = 0; m < 16; ++m) {
+                    const bf16_t* xp = (const bf16_t*)&xv[m];
+                    acc[m] = fmaf(wj, lf_bf(xp[j]), acc[m]);
+                }
+            }
+        }
+    } else {
+        for (int i8 = lane; i8 < k8; i8 += 32) {
+            uint4 wv = qsc_ldcs_l2_256_u4(wrow + i8);
+            const bf16_t* wp = (const bf16_t*)&wv;
+            float wf[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wf[j] = lf_bf(wp[j]);
+#pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                if (m < m_act) {
+                    uint4 xv = __ldg(xall + (int64_t)m * k8 + i8);
+                    const bf16_t* xp = (const bf16_t*)&xv;
+                    float s = acc[m];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) s = fmaf(wf[j], lf_bf(xp[j]), s);
+                    acc[m] = s;
+                }
             }
         }
     }

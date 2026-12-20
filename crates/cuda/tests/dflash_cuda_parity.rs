@@ -31,6 +31,60 @@ fn dflash_ops_cubin_is_embedded_for_each_build_target() {
 }
 
 #[test]
+fn df_shortlist_refresh_updates_canonical_and_tiled_rows() -> anyhow::Result<()> {
+    let Some(dev) = test_device() else { return Ok(()) };
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;
+    let upload = |words: &[u32]| -> anyhow::Result<DeviceBuffer> {
+        let buf = DeviceBuffer::alloc(&ctx, words.len() * 4)?;
+        buf.write(0, bytemuck::cast_slice(words))?;
+        Ok(buf)
+    };
+    // Two adjacent slots on opposite sides of a tile boundary, and one
+    // near the end of the second tile. Leave other rows as sentinels.
+    let pairs = [63u32, 2, 64, 0, 126, 1];
+    let map = upload(&pairs)?;
+    let blocks = 26;
+    let data = |words| (0..3 * blocks * words).map(|i| i as u32 + 1).collect::<Vec<_>>();
+    let codes = data(32);
+    let params = data(4);
+    let c = upload(&codes)?;
+    let p = upload(&params)?;
+    let empty = |words| upload(&vec![0; 128 * blocks * words]);
+    let (dc, dp, tc, tp) = (empty(32)?, empty(4)?, empty(32)?, empty(4)?);
+    let mut ga = AsrOpArgs {
+        b0: c.ptr(), b1: dc.ptr(), b2: p.ptr(), b3: dp.ptr(), b4: map.ptr(),
+        b5: tc.ptr(), b6: tp.ptr(), a0: (blocks * 128) as u32, a1: (blocks * 16) as u32,
+        ..Default::default()
+    };
+    unsafe {
+        kernels.launch("df_gather_shortlist_rows",
+            &LaunchConfig::new([3, 1, 1], [256, 1, 1], &stream), &mut ga)?;
+    }
+    stream.synchronize()?;
+    for (src, linear, tiled, words) in [(&codes, dc, tc, 32), (&params, dp, tp, 4)] {
+        let mut plain = vec![0u32; 128 * blocks * words];
+        let mut packed = plain.clone();
+        linear.read(0, bytemuck::cast_slice_mut(&mut plain))?;
+        tiled.read(0, bytemuck::cast_slice_mut(&mut packed))?;
+        for row in 0..128 {
+            let pair = pairs.chunks_exact(2).find(|pair| pair[0] == row as u32);
+            for b in 0..blocks {
+                let offset = (row * blocks + b) * words;
+                let tile = ((row / 64 * blocks + b) * 64 + row % 64) * words;
+                for i in 0..words {
+                    let want = pair.map_or(0, |pair| src[(pair[1] as usize * blocks + b) * words + i]);
+                    assert_eq!(plain[offset + i], want);
+                    assert_eq!(packed[tile + i], want);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn df_conv_op_kv_commit_and_block_attn_match_cpu() {
     let Some(dev) = test_device() else { return };
     let ctx = Context::primary(&dev).unwrap();
@@ -39,7 +93,7 @@ fn df_conv_op_kv_commit_and_block_attn_match_cpu() {
 
     // 1. Grouped Dynamic Causal Conv (`side=0` prepare & `side=1` finish+residual)
     let b = 8usize;
-    let h = 256usize;
+    let h = 672usize; // multiple CTAs per token, with a partial last CTA
     let kern = 2usize;
     let gsz = 16usize;
     let ng = h / gsz;
@@ -79,8 +133,9 @@ fn df_conv_op_kv_commit_and_block_attn_match_cpu() {
         ..Default::default()
     };
     unsafe {
-        kernels.launch("df_conv_op_q8", &LaunchConfig::new([b as u32, 1, 1], [256, 1, 1], &stream), &mut c0).unwrap();
-        kernels.launch("df_conv_op_q8", &LaunchConfig::new([b as u32, 1, 1], [256, 1, 1], &stream), &mut c1).unwrap();
+        let grid = [b as u32, h.div_ceil(256) as u32, 1];
+        kernels.launch("df_conv_op_q8", &LaunchConfig::new(grid, [256, 1, 1], &stream), &mut c0).unwrap();
+        kernels.launch("df_conv_op_q8", &LaunchConfig::new(grid, [256, 1, 1], &stream), &mut c1).unwrap();
     }
     stream.synchronize().unwrap();
 
@@ -100,7 +155,7 @@ fn df_conv_op_kv_commit_and_block_attn_match_cpu() {
             for tap in 0..kern {
                 if t >= tap {
                     let w0 = base_k[tap * h + c] + dyn_k[t * dyn_dim + tap * ng + grp];
-                    acc0 += w0 * x_bf_ref[(t - tap) * h + c];
+                    acc0 = w0.mul_add(x_bf_ref[(t - tap) * h + c], acc0);
                     let w1 = base_k[(kern + tap) * h + c] + dyn_k[t * dyn_dim + (kern + tap) * ng + grp];
                     acc1 += w1 * x_f32[(t - tap) * h + c];
                 }
@@ -112,6 +167,27 @@ fn df_conv_op_kv_commit_and_block_attn_match_cpu() {
     assert!(cosine(&cpu_c0, &gpu_c0) > 0.9999, "df_conv_op side=0 cos={}", cosine(&cpu_c0, &gpu_c0));
     assert!(cosine(&cpu_res, &gpu_res) > 0.99999, "df_conv_op side=1 cos={}", cosine(&cpu_res, &gpu_res));
 
+    // Requantize the CPU oracle using the same 32-wide scale, and verify
+    // each half-warp's signed sum. Use fused multiply-add like the GPU.
+    let mut gpu_codes = vec![0i8; b * h];
+    let mut gpu_ds = vec![[0f32; 2]; b * h / 16];
+    d_oq8.read(0, bytemuck::cast_slice_mut(&mut gpu_codes)).unwrap();
+    d_ods.read(0, bytemuck::cast_slice_mut(&mut gpu_ds)).unwrap();
+    for (group, xs) in cpu_c0.chunks_exact(32).enumerate() {
+        let peak = xs.iter().map(|x| x.abs()).fold(0f32, f32::max);
+        let inv = if peak > 0.0 { 127.0 / peak } else { 0.0 };
+        for (half, row) in xs.chunks_exact(16).enumerate() {
+            let i = 2 * group + half;
+            let mut sum = 0.0;
+            for (lane, x) in row.iter().enumerate() {
+                let code = (x * inv).round_ties_even().clamp(-127.0, 127.0);
+                assert_eq!(gpu_codes[i * 16 + lane], code as i8);
+                sum += code;
+            }
+            let d = peak / 127.0;
+            assert_eq!(gpu_ds[i], [d, d * sum]);
+        }
+    }
     // 2. KV Commit (with ring wrap!) + QK Prep + Block Attention (both causal+SWA and non-causal+full!)
     let nh = 8usize;
     let nkv = 2usize;
@@ -304,6 +380,14 @@ fn df_top2_softmax_topk16_and_selector_walk_match_cpu() {
     }
 
     // 2. DFlash 2 Top-16 + Single-CTA Bilinear Markov Selector over HostMappedBuffer BF16 codebooks!
+    // Force tied winners in the same stage-1 chunk, including multiple
+    // candidates per lane. Ties must be broken by raw column, not token ID.
+    let mut logits = logits;
+    for i in 0..k {
+        logits[i] = 9.0;
+        logits[i + 256] = 9.0;
+    }
+    d_logits.write(0, bytemuck::cast_slice(&logits)).unwrap();
     let pred_f: Vec<f32> = (0..full_vocab * rank).map(|i| (((i * 23 + 7) % 131) as f32 - 65.0) * 0.01).collect();
     let succ_f: Vec<f32> = (0..full_vocab * rank).map(|i| (((i * 31 + 11) % 137) as f32 - 68.0) * 0.01).collect();
     let h_proj: Vec<f32> = (0..steps * rank).map(|i| (((i * 43 + 5) % 149) as f32 - 74.0) * 0.02).collect();
@@ -341,6 +425,8 @@ fn df_top2_softmax_topk16_and_selector_walk_match_cpu() {
         kernels.launch("df_selector_walk", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut walk).unwrap();
     }
     stream.synchronize().unwrap();
+    let mut gpu_top = vec![0i32; steps * k];
+    d_ti.read(0, bytemuck::cast_slice_mut(&mut gpu_top)).unwrap();
     let mut gpu_toks = vec![0i32; steps + 1];
     d_ot.read(0, bytemuck::cast_slice_mut(&mut gpu_toks)).unwrap();
 
@@ -351,6 +437,9 @@ fn df_top2_softmax_topk16_and_selector_walk_match_cpu() {
         let row = &logits[s * vocab..(s + 1) * vocab];
         let mut ord: Vec<(f32, usize)> = row.iter().enumerate().map(|(i, &v)| (v, i)).collect();
         ord.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for j in 0..k {
+            assert_eq!(gpu_top[s * k + j], sl_ids[ord[j].1], "top-{j} at step {s}");
+        }
         let mut best_s = f32::NEG_INFINITY;
         let mut best_tok = 0usize;
         for &(val, raw_col) in &ord[..k] {
@@ -370,4 +459,48 @@ fn df_top2_softmax_topk16_and_selector_walk_match_cpu() {
         assert_eq!(gpu_toks[1 + s] as usize, best_tok, "selector mismatch at step {s}");
         pred = best_tok;
     }
+
+    // Tree ranking uses the same lattice, but expands the best pending
+    // edge across all parents. A sibling uses the parent's depth, not its
+    // physical row, to address both logits and projected features.
+    walk.f0 = 0.55;
+    unsafe {
+        kernels.launch("df_selector_tree", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut walk).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let mut parents = vec![0u32; steps];
+    let mut scores = vec![0f32; steps * k];
+    d_op.read(0, bytemuck::cast_slice_mut(&mut parents)).unwrap();
+    d_ot.read(0, bytemuck::cast_slice_mut(&mut gpu_toks)).unwrap();
+    d_tv.read(0, bytemuck::cast_slice_mut(&mut scores)).unwrap();
+    let mut nodes = vec![(anchor_tok as usize, 0usize, 0f32)];
+    let mut pending = Vec::new();
+    for i in 0..steps {
+        let (prev, depth, base) = nodes[i];
+        let mut logits = Vec::new();
+        for col in depth * k..(depth + 1) * k {
+            let tok = gpu_top[col] as usize;
+            let mut v = scores[col];
+            for r in 0..rank {
+                let p = half::bf16::from_bits(pred_bf[prev * rank + r]).to_f32();
+                let s = half::bf16::from_bits(succ_bf[tok * rank + r]).to_f32();
+                v += p * h_proj[depth * rank + r] * s;
+            }
+            logits.push((tok, v * walk.f0));
+        }
+        let max = logits.iter().map(|e| e.1).fold(f32::NEG_INFINITY, f32::max);
+        let norm = max + logits.iter().map(|e| (e.1 - max).exp()).sum::<f32>().ln();
+        for (tok, logit) in logits {
+            pending.push((i, tok, base + logit - norm));
+        }
+        let mut best = 0;
+        for j in 1..pending.len() {
+            if pending[j].2 > pending[best].2 { best = j; }
+        }
+        let (parent, tok, score) = pending.remove(best);
+        assert_eq!(parents[i] as usize, parent, "parent of node {}", i + 1);
+        assert_eq!(gpu_toks[i + 1] as usize, tok, "token at node {}", i + 1);
+        nodes.push((tok, nodes[parent].1 + 1, score));
+    }
+    assert!(parents.iter().enumerate().any(|(i, &p)| (p as usize) < i));
 }

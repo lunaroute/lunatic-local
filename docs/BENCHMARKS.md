@@ -357,6 +357,59 @@ Measured on the identical AMD EPYC 7262 + RTX 3090 PCIe host against clean upstr
 
 Live HTTP E2E verified on `2× RTX 3090` (`TP=2`, `VramSharded` PLE, `16,731 MiB / card` @ `ctx=32K`): `/v1/chat/completions` **`133.8 tok/s`** greedy / **`90.0 tok/s`** sampled, SSE early-disconnect + `/v1/messages` (`17*19=323`) in **`133.5 ms`**, `/v1/decisions` (`3` Qs sharing GPU `PrefixSlot`) in **`360.4 ms`** (`120 ms/q`), and `/v1/systemone` (`2` Qs) in **`263.8 ms`**.
 
+<a id="glimmer-cuda"></a>
+
+### 3a. Muse Glimmer 1.5 30B (`muse-glimmer`, Q4_K + DFlash-2) on `1×`, `2×`, `4×` RTX 3090 CUDA (`TP=1|2|4`)
+
+Measured on RTX 3090 (`sm_86`, PCIe only, no NVLink/P2P) with the Q4_K target and DFlash-2 block 16. The GPU ordinals were `5` for TP=1, `3,4` for TP=2 and `3,4,5,6` for TP=4. Verification and M=1 timings average ten warmed CUDA graph calls without a drafter. `pp512` reports the median of five runs on the same synthetic 512-token prompt, resetting the context between runs and checking the greedy next token. DFlash throughput and time to first token are medians of three separate process runs per TP size using the code prompt below. Throughput excludes prefill and the first token, so `n-gen=512` counts 511 timed tokens.
+
+The tiled Q4_K kernels keep codes packed through the shared-memory load. In the Muse INT4 export many matrices repeat the same scale/minimum pair across all eight 32-weight subgroups of each block. The loader validates **every** header in an immutable matrix before replacing its 16-byte headers with 4-byte words on GPU. These encode the exact FP16 scale bits relative to a matrix base, the exact FP16 minimum-scale bits and the odd minimum multiplier. This reduces each qualifying block from 144 to 132 bytes without rounding weights. Other matrices and the mutable shortlist retain full headers. The GGUF and `.qsc` formats are unchanged.
+
+Verification now reads K and V split planes together, writes adjacent FP32 attention outputs in pairs and uses a dedicated merge for 16 attention splits and two gate planes. A lower occupancy requirement keeps the attention accumulators in registers. The drafter retains small top-K partitions in registers and resolves ties by column index. For `M ≤ 16`, one grid handles Q/gate/K/V and another handles FFN gate/up. Attention and SwiGLU consume split-K planes in order without separate reduction launches. On `sm_86`, prefill uses the 64×128 kernel matching the header format for projections with a multiple of 128 output channels. It prefetches K tiles into registers, applies the two nibbles of each packed weight in sequence, and retains the original split-K partitions. Other shapes and architectures use the general 128×128 kernels. The PCIe bulk path packs block-scaled FP8 and polls peer flags in parallel; small transfers retain BF16.
+
+For TP prefills of at least 256 tokens per chunk, the attention output and FFN down projections overlap with PCIe transfers. Separate CUDA streams run projection, send and receive. While the final slice arrives, the compute stream normalizes earlier rows. A 512-token chunk uses three slices; TP=2 uses two below 448 tokens. The serial path remains in use when a slice would fall below the DMA threshold. Slicing preserves the full projection's split-K partitions, FP8 block boundaries and peer summation order.
+
+| Config | Verify M=16 | Decode M=1 | Prefill `pp512` | 40-token prompt to first token | DFlash-2 `n-gen=512` | VRAM/rank (`ctx=8192`, draft) |
+|---|---:|---:|---:|---:|---:|---:|
+| **1× RTX 3090 (`TP=1`)** | **19.49 ms** | 19.34 ms (51.7 tok/s) | **1,604.4 tok/s** | **51.0 ms** | **394.43 tok/s** (9.12 tok/step) | 17.88 GiB |
+| **2× RTX 3090 (`TP=2`)** | **15.52 ms** | 11.94 ms (83.8 tok/s) | **2,571.5 tok/s** | **40.0 ms** | **502.43 tok/s** (9.66 tok/step) | 11.74 / 7.37 GiB |
+| **4× RTX 3090 (`TP=4`)** | **13.17 ms** | 8.34 ms (120.0 tok/s) | **2,825.9 tok/s** | **35.6 ms** | **530.07 tok/s** (9.12 tok/step) | 8.51 / 4.14 / 3.83 / 3.83 GiB |
+
+**Multi-GPU tree verification:** TP=2 measured **502.43 / 505.56 / 502.38 tok/s**, up 13.9% from 441.13 with the previous chain. Rounds fell from 61 to 53 (784 drafted, 459 accepted). TP=4 measured **530.07 / 536.17 / 524.04 tok/s**, up 12.1% from 472.79. Rounds fell from 64 to 56 (822 drafted, 455 accepted). These gains came primarily from verifying fewer blocks, not faster individual passes. The larger shortlist costs about 0.26 GiB extra on rank zero. PP512 was slightly lower than the previous 2,593.5 / 2,857.0 tok/s at TP=2/4.
+
+**TP=1:** GPU 5 (350 W power limit) measured 394.16 / 394.43 / 394.79 tok/s. GPU 2 (420 W power limit, PCIe x8) measured 402.39 / 400.68 / 402.69 tok/s, median **402.39 tok/s** with 45.8 ms median time to first token. Both still took 56 rounds, essentially unchanged from previous medians of 394.50 and 402.69. The power limits were already set on this host; they were not changed for benchmarking. Use `tp=1; devices=2` below for the 420 W placement.
+
+On `sm_86` the drafter ranks alternate continuations from a 102,400-row shortlist by cumulative log probability (inverse temperature 0.55 at TP=1, 0.575 at TP=2/4, for ranking only). A single target pass verifies the anchor and up to 15 tree nodes. Each node sees only its ancestors and the shared prefix; RoPE uses tree depth. Rank zero sends the parent indices to all workers. With TP=4, a warp handles two queries with different ancestor masks because the KV heads are replicated. Every GPU compacts its own KV cache along the same accepted path; only rank zero gathers the hidden-state taps. `LUNATIC_GLIMMER_TREE=0` restores the 65,536-row linear chain at any TP size.
+
+Short blocks now upload packed GGUF embeddings (59,904 rather than 425,984 bytes for 16 rows) and expand them on GPU. On TP=1 the residual kernel adds the two FP32 projection planes directly before RMS normalization. Weight precision is unchanged. The compact headers reduced TP=1 memory use by 1.32 GiB with the same shortlist.
+
+**Output checks:** On TP=1 all 512 token IDs matched both the previous DFlash chain and greedy M=1 on this prompt. The real-model test also compares logits for branched vs. contiguous paths at position zero, checks that changing siblings cannot influence the selected path, and verifies KV and tap compaction across a sliding-window wrap. This is not a general guarantee of identical outputs: changing the proposal sequence can change verification block boundaries and floating-point reductions. All 512 token IDs also matched the previous linear chain within each TP=2 and TP=4 configuration on this prompt. Those chains first differed from their own M=1 generations at tokens 37 and 54 respectively. A separate multi-GPU test compares a branched block against a contiguous block at position zero, then checks the full next-token logits after compacting all ranks and replaying CUDA graphs.
+
+**Prompt sensitivity:** Separate TP=1 spot checks on GPU 5 with 512 generated tokens each measured 311.85 tok/s for a Python linked list, 368.24 for a Python LRU cache, 214.90 for Rust quicksort and 157.48 for a sky-color explanation. All token IDs matched the previous tree implementation on each prompt. In a separate comparison on those four prompts, TP=2 verification rounds fell from 90/73/110/176 (chain) to 69/61/93/136 (tree). TP=4 went from 94/67/100/185 to 75/70/91/137, including a regression on LRU. Tree and chain generated different token sequences on these prompts at both TP sizes, so these are not same-output speedups.
+
+The 6,656-channel residual kernel loads residuals and both sets of norm weights before writing the row. Its two RMS reductions use separate shared-memory slots. A single warp reduction computes both 16-element Q8 sums without changing quantization. Before this change M=1 decode ran at 46.3 / 73.9 / 105.3 tok/s and the same DFlash prompt at 270.47 / 303.09 / 365.51 tok/s. PP512 changed by about 1% or less.
+
+Before the 64×128 kernel, `pp512` was 1,419.1 / 2,107.6 / 2,341.2 tok/s and first-token latency was 93.4 / 63.3 / 50.8 ms on the same devices. The new tile reduces padding for short prompts: the 40-token prompt needs 64 rather than 128 rows.
+
+With the new tile but before PCIe overlap, the previous PP512 measurements were 1,590.7 / 2,320.9 / 2,531.8 tok/s. In a separate three-trial check returning full last-token logits, the median time at 512 tokens fell from 223.85 to 201.02 ms (TP=2) and 206.01 to 180.94 ms (TP=4). At 1,024 tokens it fell from 447.28 to 402.40 ms and 410.89 to 360.84 ms, respectively. Within each TP configuration the logits matched the serial implementation byte-for-byte at 255, 256, 257, 320, 384, 447, 512, 1,024 and 1,301 tokens.
+
+Before grouped projections and PCIe selection changes, the same host decoded at **244.18 / 281.51 / 324.36 tok/s** (`n-gen=512`). Its TP=4 set (`0,1,3,4`) included an x8 link. Keeping those same devices after the kernel changes gave **344.92 tok/s**. Linux auto-selection now prefers wider negotiated links for non-P2P pairs. Explicit ordinals still override this choice. All three TP configurations matched sequential argmax on the 16-token `--gpu-parity` block. This is a spot check, not a guarantee of identical outputs across different TP configurations.
+
+Build from the checkout and install the sibling drafter as in the [RTX 3090 recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx3090.md). Change `tp` and `devices` together for each row:
+
+```bash
+tp=4; devices=3,4,5,6
+model=models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+prompt='Write a complete Python implementation of a binary search tree with insert, delete, search, and in-order traversal methods. Include type hints and docstrings. Then explain the time complexity of each operation.'
+args=(--model "$model" --tp "$tp" --devices "$devices" --ctx 8192 --chunk 512)
+./target/release/perf_glimmer "${args[@]}" --no-draft --gpu-parity --bench-verify --pp 512 --iters 5 --n-gen 0
+for trial in 1 2 3; do
+  ./target/release/perf_glimmer "${args[@]}" --prompt "$prompt" --n-gen 512
+done
+```
+
+For context, LocalMaxxing reports **162.2 / 126.5 tok/s** decode and **2,172.7 / 2,059.6 tok/s** prefill for single-3090 **muse-inference 0.1.0rc5** (`cuda-int4-text`, bundled DFlash-2, reasoning-v1 / code-v1). Those workloads differ from the code prompt and synthetic prefill here, so these numbers do not establish a head-to-head speedup.
+
 ### 3b. Hybrid Multi-GPU `PP × TP` (`4×`–`8×` RTX 3090) & Qwen3.8-Flash-Next (`Q8_0`, 180B / 6B Active, `256K` Context)
 
 Native zero-`NCCL` hybrid Pipeline-Parallel × Tensor-Parallel (`--pp 2..8 --tp 1..2`) scales `Qwen4` and `Qwen3.8-Flash-Next` linearly across PCIe-only clusters using lock-free dual-ring coherent Copy-Engine DMA `PpLink` + graphed decode handoffs, weighted MTP stage partitioning (`16/17/15+MTP` on `6× 3090`, `12/13/12/11+MTP` on `8× 3090`), lifetime-aliased `Q4Scratch` pools (auto `chunk=1024` @ `256K` on `6× 3090`, `chunk=2048` on `7× 3090`), direct `cp.async.cg` `Q8_0` + L2-co-resident MoE `IMMA32` grids (`-33.8%` MoE prefill), full-rate `142 TFLOPS` `HMMA.16816.F16.F16` QSA indexers (`4.04×` faster `250K` decode `qsa_idx_sc`, `-38.7%` prefill `qsa_idx_sc`), 2-pass SMEM-cached `q4_qsa_idx_topk_fp16` (`-40%`), 4×-MLP burst KV sparse attention (`-36.2%` `qsa_attn`), 512-thread 4-stream-parallel `q4_hc_up_mix_q8_lr320` + BF16 `d_xn` `q4_hc_gate_mix_q8_v4`, zero-sync register-resident `inter=320` `Q8_0` MoE `w2`, per-rank parallel weight loading (`~64 s` for 125 GiB), adaptive `k ∈ {1,2,3}` MTP + suffix-automaton `k=3` verification, and async `ple_stream` distributed `VramSharded` PLE (`PpPleComm`). On live **`unsloth/Qwen3.8-Flash-Next-Q8_0`** (`180B / 6B` active + external `Q8_0` MTP, **`ctx = 262,144`**): **`6×` RTX 3090 (`PP=3 × TP=2`)** reaches **`118.5 t/s` plain / `226.5–228.6 t/s` 1024-tok code / `193.2 t/s` prose / `180.0 t/s` sampled (`temp=0.7`) / `196.5 t/s` @ `88K` / `196.1 t/s` @ `220K` / `9,535–9,617 tok/s` full `250K` prefill (`25.99–26.22 s`, +53.0%!) / `207.1 t/s` depth decode @ `250K` context** (`250K` NIAH PASS, `63.6–66.9 ms` Turn-2 cached TTFT, `23.22 GiB/card`), while **`7×` RTX 3090 (`PP=7 × TP=1`, `chunk=2048`)** hits **`15,526 tok/s` full `250K` prefill (`16.10 s`, +26.0%!, `250K` NIAH PASS, `84.9–86.1 ms` Turn-2 TTFT, `133–140 t/s` depth decode, `20.62 GiB/card`)**. On `Qwen4-35B-A3B` `125K` NIAH, `4×` RTX 3090 hits **`17,292–17,457 tok/s` (`7.16 s`, `91.1%` linear scaling over `1×`)** at `PP=4 × TP=1` and **`11,479 tok/s` / `286.1 t/s` depth MTP decode** at `PP=2 × TP=2` (`+89.1%` via async `ple_stream`); `6×` (`PP=3 × TP=2`) hits **`15,349 tok/s` (`8.14 s`) / `297.6 t/s` depth MTP decode**. See [`recipes/qwen38-flash-next/qwen38-flash-next-8x-rtx3090.md`](../recipes/qwen38-flash-next/qwen38-flash-next-8x-rtx3090.md) and [`docs/superpowers/specs/2026-12-15-rtx3090-qwen38-flash-next-optimization-loop.md`](./superpowers/specs/2026-12-15-rtx3090-qwen38-flash-next-optimization-loop.md).
@@ -959,7 +1012,11 @@ greedy decoding, `LUNATIC_SUFFIX=0`, `--ctx 32768 --slots 1`. Cold = unique prom
 | Cyber IQ4_XS, external MTP | 22,142 | 18.7–18.8 s | 90.8 tok/s | **92.5 tok/s** |
 
 On the same Cyber checkpoint, the external MTP head improved warm decode by **24%** but increased cold
-prefill time. The separate `--no-draft` run reached 66.9 tok/s. In the `lunatic-local bench` matvec
+prefill time. The separate `--no-draft` run reached 66.9 tok/s. In v0.5.10, the MTP-less default’s
+higher prompt-echo rate included `ShadowBurstDrafter` copy-burst proposals from automatic JSON/diff
+shadow views of the multiline prompt even with `LUNATIC_SUFFIX=0`; `--no-draft` disables all
+speculative verification. Current builds suppress automatic shadow views under `LUNATIC_SUFFIX=0`,
+while an explicit OpenAI `prediction` remains opt-in. In the `lunatic-local bench` matvec
 microbenchmark, composed bandwidth was 385.4 GB/s for stock (`IQ4_XS` kernels: 427.5 GB/s) and 425.0 GB/s
 for Cyber. See the [M2 Ultra recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m2-ultra.md) for checkpoint
 links, Metal head discovery, memory budgets, accuracy and observed greedy output differences.

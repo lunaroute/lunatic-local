@@ -1,5 +1,5 @@
 use anyhow::{ensure, Result};
-use lunatic_local::catalog::{glimmer_kv_gib, GLIMMER_SCRATCH_GIB};
+use lunatic_local::catalog::{glimmer_kv_gib, BackendKind, GLIMMER_SCRATCH_GIB};
 
 pub fn matches(g: &gguf::Gguf) -> bool {
     g.meta.get_str("general.architecture") == Some("muse-glimmer")
@@ -19,7 +19,7 @@ pub fn bench(
         pp > 0 && decode > 0 && trials > 0 && pp.saturating_add(decode) <= 1_048_576,
         "expected positive --pp, --n-gen and --iters within model context"
     );
-    info(g, pp + decode, 1, draft.filter(|_| n != 0))?;
+    info(g, pp + decode, 1, draft.filter(|_| n != 0), 1)?;
     let (gpu, mut graph) = model::glimmer::Glimmer::open(g, (pp + decode) as u32, draft, n)?;
     // Warm up the pipelines, but never count a prompt-cache hit as prefill.
     let mut ids: Vec<_> = (0..pp).map(|i| (i % 256) as u32).collect();
@@ -65,17 +65,46 @@ pub fn bench(
     Ok(())
 }
 
-pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path>) -> Result<()> {
+pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path>, tp: u32) -> Result<()> {
     ensure!(
         slots == 1 && (1..=1_048_576).contains(&ctx),
         "Glimmer requires one slot and 1..1048576 context tokens"
     );
-    let budget = lunatic_local::probe::detect_host().budget_per_gpu_gib(1);
-    let q8 = std::env::var("LUNATIC_GLIMMER_KV_Q8")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let kv = glimmer_kv_gib(ctx as u32, 1) * if q8 { 272.0 / 512.0 } else { 1.0 };
-    let kv_kind = if q8 { "Q8_0" } else { "FP16" };
-    let weights = g.path.metadata()?.len() as f64 / 1_073_741_824.0;
+    let host = lunatic_local::probe::detect_host();
+    let primary = host.primary_gpus();
+    let backend = primary.first().map(|gpu| gpu.backend).unwrap_or_else(|| {
+        if cfg!(target_os = "macos") { BackendKind::Metal }
+        else if cfg!(feature = "cuda") { BackendKind::Cuda }
+        else { BackendKind::Vulkan }
+    });
+    let cuda = backend == BackendKind::Cuda;
+    ensure!(tp == 1 || (cuda && matches!(tp, 2 | 4)), "Glimmer supports TP=1 or CUDA Q4_K TP=2|4");
+    let q4k = cuda && lunatic_local::budget::glimmer_cuda_q4k(g, tp)?;
+    let flag = |key| std::env::var(key).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let force_q8 = flag("LUNATIC_GLIMMER_KV_Q8");
+    ensure!(!q4k || !force_q8, "CUDA Glimmer Q4_K requires FP16 KV; remove --kv-q8");
+    let budget = host.budget_per_gpu_gib(tp);
+    let weights = g.path.metadata()?.len() as f64 / 1_073_741_824.0 / f64::from(tp);
+    let fp16_kv = glimmer_kv_gib(ctx as u32, 1) / f64::from(tp.min(2));
+    let force_f16 = flag("LUNATIC_GLIMMER_KV_F16");
+    let q8 = match backend {
+        BackendKind::Metal => force_q8,
+        BackendKind::Vulkan => !force_f16,
+        BackendKind::Cuda => {
+            let roomy = primary.first().is_some_and(|gpu| gpu.vram_total_gib >= 40.0)
+                && budget >= weights + fp16_kv + 6.0;
+            !q4k && (force_q8 || !(force_f16 || roomy))
+        }
+    };
+    let (kv, kv_kind) = if q8 && cuda {
+        // Blackwell always retains FP16 SWA; only the 13 global layers use Q8_0.
+        let global = 13.0 * ctx as f64 * 1024.0 / 1_073_741_824.0;
+        (fp16_kv - global * (1.0 - 272.0 / 512.0), "FP16 SWA + Q8_0 global")
+    } else if q8 {
+        (fp16_kv * (272.0 / 512.0), "Q8_0")
+    } else {
+        (fp16_kv, "FP16")
+    };
     let mut total = weights + kv + GLIMMER_SCRATCH_GIB;
     if let Some(path) = draft {
         // Budget for adaptive mode's full 64-token verifier scratch.
@@ -83,7 +112,10 @@ pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path
         println!("DFlash-2 weights + KV/scratch ~{assistant:.2} GiB");
         total += assistant;
     }
-    println!("Muse Glimmer · native Metal · {ctx} tokens\nweights {weights:.2} GiB, {kv_kind} KV (39 SWA + 13 global) {kv:.2} GiB, scratch ~{GLIMMER_SCRATCH_GIB} GiB\nestimated total {total:.2} GiB / Metal budget {budget:.2} GiB");
+    let label = if q4k { "CUDA Q4_K" } else { backend.label() };
+    println!(
+        "Muse Glimmer · native {label} · TP={tp} · {ctx} tokens\nweights {weights:.2} GiB/GPU, {kv_kind} KV (39 SWA + 13 global) {kv:.2} GiB/GPU, scratch ~{GLIMMER_SCRATCH_GIB} GiB\nestimated total {total:.2} GiB/GPU / {label} budget {budget:.2} GiB/GPU"
+    );
     if total > budget {
         eprintln!("warning: exceeds working set; expect paging or allocation failure");
     }

@@ -176,7 +176,7 @@ pub fn should_auto_vram_ple_tp2_gib(
     usable_bytes >= req
 }
 
-/// Accurate **per-card** GPU memory budget for any supported GGUF across `tp ∈ {1, 2}` cards (`limit_gib` = per-card VRAM, e.g. `24.0` GiB on RTX 3090).
+/// Per-card GPU memory budget across `tp` cards (`limit_gib` = per-card VRAM, e.g. `24.0` GiB on RTX 3090).
 pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -> Result<Budget> {
     report_gguf_tp_backend(g, ctx, slots, tp, limit_gib, !cfg!(target_os = "macos"))
 }
@@ -414,22 +414,29 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
     }
     if arch == "muse-glimmer" {
         let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(g)?;
+        anyhow::ensure!(slots == 1 && (tp == 1 || (is_cuda && matches!(tp, 2 | 4))),
+            "Glimmer requires one slot and TP=1 (CUDA Q4_K also supports TP=2 or 4)");
+        let q4k = is_cuda && glimmer_cuda_q4k(g, tp)?;
         let mut weights_bytes = 0u64;
         for t in &g.tensors {
             if t.name == "token_embd.weight" {
-                if embed_in_vram {
+                if !q4k && embed_in_vram {
                     weights_bytes += t.dims.iter().product::<u64>() * 2;
                 }
                 continue;
             }
             weights_bytes += t.nbytes;
         }
-        let swa_bytes_per_head = if is_cuda { 64.0 * 4.0 } else { 34.0 * 4.0 };
-        let glob_bytes_per_head = 34.0 * 4.0; // Q8_0 KV default (`hd=128`)
-        let swa_ring = cfg.n_swa as f64 + if is_cuda && limit_gib >= 40.0 { 2048.0 } else { 256.0 };
-        let swa_kv = (cfg.n_swa_layers() as f64) * swa_ring * 2.0 * (cfg.n_kv as f64) * swa_bytes_per_head;
-        let glob_kv = (cfg.n_global_layers() as f64) * (ctx as f64) * 2.0 * (cfg.n_kv as f64) * glob_bytes_per_head;
-        let weights_gib = (weights_bytes as f64) / GIB;
+        let weights_gib = weights_bytes as f64 / tp_f / GIB;
+        // Two KV heads: TP=4 replicates each head across a pair of ranks.
+        let local_nkv = (cfg.n_kv / tp).max(1) as f64;
+        let fp16 = cfg.head_dim as f64 * 2.0;
+        let q8 = 34.0 * 4.0; // Q8_0 per 128-wide head
+        let swa_bytes_per_head = if is_cuda { fp16 } else { q8 };
+        let glob_bytes_per_head = if q4k { fp16 } else { q8 };
+        let swa_ring = cfg.n_swa as f64 + if is_cuda && !q4k && limit_gib >= 40.0 { 2048.0 } else { 256.0 };
+        let swa_kv = cfg.n_swa_layers() as f64 * swa_ring * 2.0 * local_nkv * swa_bytes_per_head;
+        let glob_kv = cfg.n_global_layers() as f64 * ctx as f64 * 2.0 * local_nkv * glob_bytes_per_head;
         let kv_gib = (swa_kv + glob_kv) * slots as f64 / GIB;
         let state_gib = 0.25;
         let fixed_gib = DRIVER_GIB;
@@ -507,6 +514,20 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         limit_gib,
         warn: total_gib > limit_gib * MARGIN,
     })
+}
+
+/// Budget the same engine that serve will select, including explicit GPU ordinals.
+pub fn glimmer_cuda_q4k(g: &Gguf, tp: u32) -> Result<bool> {
+    #[cfg(feature = "cuda")]
+    {
+        let devices = std::env::args().skip_while(|s| s != "--devices").nth(1);
+        cuda::glimmer_q4k::prefer_q4k(g, tp as usize, devices.as_deref())
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = g;
+        Ok(tp > 1)
+    }
 }
 
 #[cfg(test)]
@@ -651,7 +672,21 @@ fn nemotron_h_and_decision_budgets_use_architecture_specific_paths() {
     }
     let gl_refs: Vec<(&str, &[u64])> = gl_tensors.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
     write_synth_budget_gguf(&gl_path, &kv3, 8, &gl_refs);
-    let g_gl = Gguf::open(&gl_path).unwrap();
+    let mut g_gl = Gguf::open(&gl_path).unwrap();
     let hp_gl = Hparams::from_model(&g_gl).unwrap();
     assert_eq!(hp_gl.full_attn, 13, "muse-glimmer full_attn should be 13 global layers, got {}", hp_gl.full_attn);
+    // Only the Q4_K engine supports sharding. Simulate its metadata without
+    // mapping a full checkpoint or requiring a CUDA device in this budget test.
+    #[cfg(feature = "cuda")]
+    assert!(report_gguf_tp_backend(&g_gl, 8192, 1, 2, 24.0, true).is_err());
+    for t in &mut g_gl.tensors {
+        t.ty = Some(gguf::GgufType::Q4K);
+        t.ty_raw = 12;
+        t.nbytes = t.dims.iter().product::<u64>() / 256 * 144;
+    }
+    let tp2 = report_gguf_tp_backend(&g_gl, 8192, 1, 2, 24.0, true).unwrap();
+    let tp4 = report_gguf_tp_backend(&g_gl, 8192, 1, 4, 24.0, true).unwrap();
+    assert_eq!(tp4.weights_gib * 2.0, tp2.weights_gib);
+    assert_eq!(tp4.kv_gib, tp2.kv_gib);
+    assert!(report_gguf_tp_backend(&g_gl, 8192, 1, 8, 24.0, true).is_err());
 }

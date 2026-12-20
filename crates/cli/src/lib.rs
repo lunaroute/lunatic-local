@@ -6,6 +6,8 @@ pub mod asr;
 pub mod asr_http;
 pub mod budget;
 pub mod catalog;
+#[cfg(feature = "cuda")]
+pub mod glimmer_bench_cuda;
 pub mod probe;
 
 pub fn version_string() -> String {
@@ -101,8 +103,8 @@ KEY `serve` OPTIONS:
   --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
-  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash), or native Inkling Inco
-                                  DFlash2 directory (CUDA, TP=1, one slot)
+  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
+                                  or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable automatic speculative decoding / MTP
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
@@ -110,12 +112,12 @@ KEY `serve` OPTIONS:
   --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
   --no-mmproj                     Disable automatic sibling mmproj vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
-  --kv-q8                         Use Q8_0 KV cache compression (Muse Glimmer Metal & CUDA, ~47% less Global KV RAM)
+  --kv-q8                         Use Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
   --bf16                          Force BF16 compute path where supported
   --chunk <TOKENS>                Prefill chunk size override
-  --tp <1|2>                      Tensor-parallel GPU count (CUDA TP=1 or PCIe TP=2) [default: 1]
+  --tp <1|2|4>                    CUDA GPU count (model-dependent; Glimmer Q4_K supports TP=1|2|4) [default: 1]
   --pp <1..8>                     Pipeline-parallel stage count for Qwen4 / Qwen3.8-Flash-Next (e.g. --pp 4 --tp 2 on 8x GPU) [default: 1]
-  --devices <d0[,d1]>             CUDA device ordinals (e.g. `0,1` for TP=2)
+  --devices <d0[,d1,...]>         CUDA device ordinals (e.g. `0,1,2,3` for TP=4)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
   --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM or host pread
 
@@ -220,21 +222,24 @@ OPTIONS:
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
-  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash), or native Inkling Inco
-                                  DFlash2 directory (CUDA, TP=1, one slot)
+  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
+                                  or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
-  Muse Glimmer 1.5                CUDA (NVFP4 & all 23 .qsc quants up to 1M ctx, auto-discovered block-16 DFlash-2),
-                                  native Metal (IQ2–4, K-quants, Q4/5/8, F16/BF16/F32) & Vulkan; FP16 or --kv-q8 KV
-                                  Greedy & T>0 sampled DFlash-2; --n-draft 1..15 fixes proposal limit
+  Muse Glimmer 1.5                One text slot, up to 1M context tokens. CUDA Blackwell TP=1: NVFP4 and all
+                                  23 .qsc quants, auto-discovered block-16 DFlash-2. Native Metal (IQ2–4,
+                                  K-quants, Q4/5/8, F16/BF16/F32) and Vulkan. Greedy or sampled DFlash-2
+                                  where supported; --n-draft 1..15 fixes the proposal limit.
+                                  CUDA RTX 3090 (sm_86) Q4_K TP=1|2|4: FP16 KV, greedy-only DFlash-2.
+                                  TP=2|4 requires Q4_K. Other CUDA formats use the general TP=1 engine.
   --n-draft <N>                   Draft tokens proposed per verification step
   --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance
   --chunk <TOKENS>                Prefill chunk size override
   --bf16                          Prefer BF16 execution path
   --kv-bf16 | --kv-fp8            KV cache precision override
-  --kv-q8                         Q8_0 KV cache compression (Muse Glimmer Metal & CUDA)
-  --tp <1|2>                      CUDA tensor parallelism degree (1 or 2 GPUs) [default: 1]
+  --kv-q8                         Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
+  --tp <1|2|4>                    CUDA tensor parallelism degree (model-dependent) [default: 1]
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
-  --devices <d0[,d1]>             Explicit CUDA GPU indices (e.g. `0` or `0,1`)
+  --devices <d0[,d1,...]>         Explicit CUDA GPU indices (e.g. `0`, `0,1` or `0,1,2,3`)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file (`*.gguf` or `*.gguf_file`)
   --ple-gpu | --ple-cpu           Qwen4 PLE table placement override
 
@@ -250,7 +255,7 @@ ENDPOINTS:
             "{ver} — `info` command
 
 USAGE:
-  lunatic-local info <model.gguf | nemochonk_dir> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2>]
+  lunatic-local info <model.gguf | nemochonk_dir> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2|4>]
 
 DESCRIPTION:
   Reads GGUF or Mistral 5 (`NemoChonk`) consolidated metadata without loading full weights onto
@@ -262,7 +267,8 @@ OPTIONS:
   --ctx <TOKENS>                  Context length to budget for [default: 8192]
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors
-  --tp <1|2>                      Tensor-parallel shard count [default: 1]
+  --tp <1|2|4>                    Tensor-parallel shard count (model-dependent) [default: 1]
+  --kv-q8                         Estimate Q8_0 KV for Muse Glimmer Metal or general CUDA TP=1
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file for budget estimation
 "
         ),

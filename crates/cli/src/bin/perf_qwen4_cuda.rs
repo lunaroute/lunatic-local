@@ -72,12 +72,12 @@ fn main() -> Result<()> {
             }
             fn summary(&self) -> String {
                 match self {
-                    Self::Tp1(r) => format!("TP=1 ({}, {:?}) | chunk={} dflash2={} dev_ple={} kv_fp8={} | VRAM={:.2} GiB",
-                        r.device_name(), r.sm(), r.chunk, r.has_draft(), r.has_device_ple(), r.kv_fp8(), r.vram_used_bytes() as f64 / (1u64 << 30) as f64),
+                    Self::Tp1(r) => format!("TP=1 ({}, {:?}) | chunk={} dflash2={} dev_ple={} kv_fp8={} experts={} | VRAM={:.2} GiB",
+                        r.device_name(), r.sm(), r.chunk, r.has_draft(), r.has_device_ple(), r.kv_fp8(), r.experts_precision().label(), r.vram_used_bytes() as f64 / (1u64 << 30) as f64),
                     Self::Tp2(r) => {
                         let [v0, v1] = r.vram_used_bytes_per_rank().unwrap_or([0, 0]);
-                        format!("TP=2 ({} + {}, {:?}) | dflash2={} kv_fp8={} | max_rank_VRAM={:.2} GiB",
-                            r.device_names()[0], r.device_names()[1], r.transport_mode(), r.has_draft(), r.kv_fp8(), v0.max(v1) as f64 / (1u64 << 30) as f64)
+                        format!("TP=2 ({} + {}, {:?}) | dflash2={} kv_fp8={} experts={} | max_rank_VRAM={:.2} GiB",
+                            r.device_names()[0], r.device_names()[1], r.transport_mode(), r.has_draft(), r.kv_fp8(), r.experts_precision().label(), v0.max(v1) as f64 / (1u64 << 30) as f64)
                     }
                 }
             }

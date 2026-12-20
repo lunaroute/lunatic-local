@@ -35,7 +35,7 @@ fn usage() -> ! {
   lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
-  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2]
+  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
 
@@ -215,7 +215,8 @@ fn main() -> Result<()> {
             if glimmer::matches(&g) {
                 let draft = flag_str("--draft");
                 let path = draft.as_deref().map(Path::new).filter(|_| !no_draft && flag_opt("--n-draft") != Some(0));
-                return glimmer::info(&g, flag("--ctx", 8192), flag("--slots", 1), path);
+                let tp = flag("--tp", 1).max(1) as u32;
+                return glimmer::info(&g, flag("--ctx", 8192), flag("--slots", 1), path, tp);
             }
             let hp = lunatic_local::budget::Hparams::from_model(&g)?;
             let ctx = flag("--ctx", 8192) as u32;
@@ -421,7 +422,7 @@ fn main() -> Result<()> {
                     if glimmer::matches(&g) {
                         anyhow::ensure!(!kv_fp8 && !kv_bf16 && !bf16, "Glimmer supports GGUF quants (IQ2..Q8_0) with FP16 or --kv-q8 KV");
                         let path = draft.as_deref().map(Path::new).filter(|_| n_draft != 0);
-                        glimmer::info(&g, ctx, flag("--slots", 1), path)?;
+                        glimmer::info(&g, ctx, flag("--slots", 1), path, tp as u32)?;
                     } else {
                         open_or_build(&g, DEFAULT_SIDECAR_ALIGN)?;
                     }
