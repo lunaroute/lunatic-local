@@ -1210,6 +1210,38 @@ impl QscLinear {
         )
     }
 
+    /// Returns `Some((x_fp4_ptr, x_sf_ptr))` inside `splitk_scratch` when `launch_prequant_w4a4(..., allow_w4a4_sm120 = true)`
+    /// will take the `sm_120a` `NVFP4` `W4A4` Tensor-Core path, allowing upstream kernels (SwiGLU / RMSNorm)
+    /// to fuse activation quantization directly into `splitk_scratch` and pass `x_bf16_ptr = u64::MAX`.
+    pub fn nvfp4_w4a4_prequant_layout(
+        &self,
+        kernels: &Kernels,
+        m: usize,
+        splitk_scratch: Option<(u64, usize)>,
+    ) -> Option<(u64, u64)> {
+        if m == 0
+            || self.rows == 0
+            || !self.nvfp4_rep_sm120
+            || !kernels.sm.has_nvfp4_hw()
+            || self.cols < 64
+            || self.cols % 64 != 0
+            || crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4")
+            || crate::runner::env_flag("LUNATIC_NO_FUSED_NVFP4_QUANT")
+        {
+            return None;
+        }
+        let (sp_ptr, sp_bytes) = splitk_scratch?;
+        let m_pad8 = (m + 7) & !7;
+        let fp4_bytes = (m_pad8 * (self.cols / 2) + 255) & !255;
+        let sf_and_outer = (m_pad8 * (self.cols / 16) + m_pad8 * 4 + 255) & !255;
+        let x_need = fp4_bytes + sf_and_outer;
+        if sp_ptr != 0 && sp_bytes >= x_need {
+            Some((sp_ptr, sp_ptr + fp4_bytes as u64))
+        } else {
+            None
+        }
+    }
+
     /// Like `launch_prequant_ex`, with caller-scoped `allow_w4a4_sm120` enabling Blackwell `OMMA.SF.16864`
     /// W4A4 NVFP4 prefill (`M > 16`) on QAT-trained FFN projections while keeping attention / `lm_head` W4A8/W4A16.
     #[allow(clippy::too_many_arguments)]
@@ -1278,6 +1310,7 @@ impl QscLinear {
         // Fast warp-coalesced `sm_120a` pre-repacked `NVFP4` (`M = 1..16` zero-barrier + `M > 16` 2-stage `cp.async.cg`)!
         if self.nvfp4_rep_sm120 {
             let use_pdl = false;
+            let already_nvfp4 = x_bf16_ptr == u64::MAX;
             let want_w4a4 = allow_w4a4_sm120
                 && kernels.sm.has_nvfp4_hw()
                 && x_bf16_ptr != 0
@@ -1293,29 +1326,31 @@ impl QscLinear {
                         let x_sf_ptr = sp_ptr + fp4_bytes as u64;
                         let rem_ptr = sp_ptr + x_need as u64;
                         let rem_bytes = sp_bytes - x_need;
-                        let mut qa = QscQuantXArgs {
-                            x_bf16: x_bf16_ptr,
-                            x_q8: x_fp4_ptr,
-                            x_ds: x_sf_ptr,
-                            rows: m as i32,
-                            cols: self.cols as i32,
-                        };
-                        let n_b64_q = self.cols / 64;
-                        let q_threads = if n_b64_q <= 128 {
-                            128u32
-                        } else if n_b64_q <= 256 {
-                            256u32
-                        } else if n_b64_q <= 320 {
-                            320u32
-                        } else {
-                            512u32
-                        };
-                        unsafe {
-                            kernels.launch(
-                                "qsc_quant_x_nvfp4_sm120",
-                                &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], stream, use_pdl),
-                                &mut qa,
-                            )?;
+                        if !already_nvfp4 {
+                            let mut qa = QscQuantXArgs {
+                                x_bf16: x_bf16_ptr,
+                                x_q8: x_fp4_ptr,
+                                x_ds: x_sf_ptr,
+                                rows: m as i32,
+                                cols: self.cols as i32,
+                            };
+                            let n_b64_q = self.cols / 64;
+                            let q_threads = if n_b64_q <= 128 {
+                                128u32
+                            } else if n_b64_q <= 256 {
+                                256u32
+                            } else if n_b64_q <= 320 {
+                                320u32
+                            } else {
+                                512u32
+                            };
+                            unsafe {
+                                kernels.launch(
+                                    "qsc_quant_x_nvfp4_sm120",
+                                    &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], stream, use_pdl),
+                                    &mut qa,
+                                )?;
+                            }
                         }
                         la.x = x_fp4_ptr;
                         la.x_q8_ds = x_sf_ptr;

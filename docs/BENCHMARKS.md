@@ -141,21 +141,23 @@ This measures warmed, single-request end-to-end tokens/s including prefill and H
 
 Measured on `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`97,887 MiB` GDDR7, CC `12.0` / `sm_120a`, `188` SMs, `450 W`, driver `595.99.02`, CUDA `13.2`, `0` `cuBLAS`/`NCCL`/`libcudart` dependencies, `GLIBC <= 2.34` on Ubuntu 22.04, `STACK:0, LOCAL:0`, `0` `compute-sanitizer` `memcheck`/`racecheck` errors) running `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf`, `16.36 GB` + `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`, `1.88 GB`, `24/24` identical greedy replies vs `--no-draft` on `scripts/glimmer_quality.py`) head-to-head on the **exact same physical GPU** against Meta's [`muse-inference`](https://github.com/meta-models/muse-inference) `0.1.0rc7` (`cuda-nvfp4-text` ExecuTorch AOTI + Helion `sm_120` kernels + `DFlash-2` `w = 16`, `--concurrency 1`). Full tables & methodology in [`docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md) and step-by-step guide in [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md):
 
-### 1. Paired 5-Trial `AB` / `BA` End-to-End & Cold/Warm HTTP Sweep (`512..128K` + `1M` Context)
+### 1. Paired 5-Trial `AB` / `BA` End-to-End & Cold/Warm HTTP Sweep (`RTX PRO 6000 Server Edition` `600 W`, `512..128K` + `1M` Context)
 
-| Workload / Metric | **`lunatic-local` CUDA (`NVFP4` + `DFlash-2`)** | Meta `muse-inference` (`cuda-nvfp4-text` + Helion + `DFlash-2`) | Result |
+| Workload / Metric (`600 W` `RTX PRO 6000 Server Edition`) | **`lunatic-local` CUDA (`NVFP4` + `DFlash-2`)** | Meta `muse-inference` (`cuda-nvfp4-text` + Helion + `DFlash-2`) | Result |
 |---|---:|---:|---|
-| **`compare_glimmer.py` — `code` (`512` tok)** | **`453.79 tok/s`** *(`1.128 s` median, `1.098 s` / `466.3 tok/s` best)* | `439.97` / `439.27 tok/s` *(`1.164` / `1.166 s`)* | **`+3.1%..+3.3%` faster** (`AB` & `BA`) |
-| **`compare_glimmer.py` — `prose` (`512` tok)** | **`183.97 tok/s`** *(`2.783 s` median, `2.638 s` / `194.1 tok/s` best)* | `179.65` / `179.34 tok/s` *(`2.850` / `2.855 s`)* | **`+2.4%..+2.6%` faster** (`AB` & `BA`) |
-| **`compare_glimmer.py` — `copy` (`512` tok)** | **`771.92 tok/s`** *(`0.663 s` median, `0.645 s` / `793.8 tok/s` best)* | `538.69` / `538.44 tok/s` *(`0.950` / `0.951 s`)* | **`+43.3%..+43.4%` faster** (`AB` & `BA`) |
-| **Cold `~512` HTTP TTFT (`548` pt)** | **`65.9 ms`** *(`8,317 tok/s`, best `65.5 ms`)* | `72.5 ms` *(`7,562 tok/s`)* | **`-9.1%` lower TTFT · `+10.0%` pf** |
-| **Cold `~2K` HTTP TTFT & Decode (`2,052` pt)** | **`205.7 ms`** *(`9,976 tok/s`)* · **`210.6 tok/s` dec** | `212.3 ms` *(`9,667 tok/s`)* · `193.3 tok/s` dec | **`-3.1%` TTFT · `+8.9%` decode** |
-| **Cold `~8K` HTTP TTFT & Decode (`8,350` pt)** | **`873.2 ms`** *(`9,562 tok/s`)* · **`285.7 tok/s` dec** | `889.3 ms` *(`9,389 tok/s`)* · `245.4 tok/s` dec | **`-1.8%` TTFT · `+16.4%` decode** |
-| **Cold `~32K` HTTP TTFT & Decode (`33,803` pt)** | **`3,887.9 ms`** *(`8,695 tok/s`)* · **`181.0 tok/s` dec** | `4,001.9 ms` *(`8,447 tok/s`)* · `170.8 tok/s` dec | **`-2.8%` TTFT · `+6.0%` decode** |
-| **Cold `~128K` HTTP TTFT & Decode (`127,045` pt)** | **`20,555.1 ms`** *(`6,181 tok/s`)* · **`162.2 tok/s` dec** | `20,911.4 ms` *(`6,075 tok/s`)* · `147.2 tok/s` dec | **`-1.7%` TTFT · `+10.2%` decode** |
-| **Warm `32K` Multi-Turn Prefix-Cache (`33,448` cached)** | **`37.0 ms` TTFT** · **`524.2 tok/s` dec** *(best `735.4`)* | `99.1 ms` TTFT · `460.8 tok/s` dec | **`2.68×` lower TTFT · `+13.8%` decode** |
-| **`BurstEdit` Code Refactor (`1,400` tok, `"prediction"`)** | **`1,595.3–1,624.3 tok/s`** *(`0.862 s` wall)* | *Unsupported* | Dual-view `SuffixDrafter` cursor |
-| **Full `1M` (`1,048,576`) Active Context (`FP16` / `Q8_0` KV)** | **`35.63 GiB`** (`116.9 tok/s`) / **`29.54 GiB`** (`131.7 tok/s`) | Hard-capped at `876,544` | **Full `1M` context in `< 30 GiB`** |
+| **`compare_glimmer.py` — `code` (`512` tok)** | **`402.26` / `408.36 tok/s`** *(`1.254 s`, best `1.173 s` / `436.5`)* | `327.28` / `330.63 tok/s` *(`1.564` / `1.549 s`)* | **`+22.9%..+23.5%` faster (`-295 ms`)** |
+| **`compare_glimmer.py` — `prose` (`512` tok)** | **`173.06` / `175.45 tok/s`** *(`2.918 s`, best `2.743 s` / `186.7`)* | `163.39` / `164.89 tok/s` *(`3.134` / `3.105 s`)* | **`+5.9%..+6.4%` faster (`-187 ms`)** |
+| **`compare_glimmer.py` — `copy` (`512` tok)** | **`707.20` / `713.55 tok/s`** *(`0.718 s`, best `0.666 s` / `768.8`)* | `517.51` / `520.51 tok/s` *(`0.989` / `0.984 s`)* | **`+36.7%..+37.1%` faster (`-266 ms`)** |
+| **Cold `~512` HTTP TTFT & Decode (`548` pt)** | **`75.9 ms`** *(`7,220 tok/s`)* · **`206.2 tok/s` dec** *(best `238.4`)* | `96.5 ms` *(`5,681 tok/s`)* · `185.1 tok/s` dec | **`+27.1%` prefill · `+11.4%` decode** |
+| **Cold `~2K` HTTP TTFT & Decode (`2,052` pt)** | **`187.7 ms`** *(`10,933 tok/s`, raw `12,968`)* · `177.9` *(mean **`190.8`**)* | `206.3 ms` *(`9,945 tok/s`)* · `181.6` *(mean `185.1`)* | **`+9.9%` prefill · `+3.1%` mean dec** |
+| **Cold `~8K` HTTP TTFT & Decode (`8,350` pt)** | **`681.2 ms`** *(`12,258 tok/s`, best `12,389`)* · **`206.9 tok/s` dec** | `737.1 ms` *(`11,328 tok/s`)* · `176.3 tok/s` dec | **`+8.2%` prefill · `+17.4%` decode** |
+| **Cold `~32K` HTTP TTFT & Decode (`33,803` pt)** | **`2,849.8 ms`** *(`11,861 tok/s`)* · **`183.1 tok/s` dec** *(best `216.1`)* | `3,198.0 ms` *(`10,570 tok/s`)* · `183.2 tok/s` dec | **`-348 ms` TTFT (`+12.2%` prefill)** |
+| **Cold `~128K` HTTP TTFT & Decode (`127,045` pt)** | **`14,831.4 ms`** *(`8,566 tok/s`)* · **`162.9 tok/s` dec** *(best `194.5`)* | `16,327.1 ms` *(`7,781 tok/s`)* · `123.0 tok/s` dec | **`-1.50 s` TTFT (`+10.1%` pf) · `+32.4%` decode** |
+| **Warm `32K` Multi-Turn Prefix-Cache (`33,448` cached)** | **`43.0 ms` TTFT** · **`475.2 tok/s` dec** *(best `558.9`)* | `184.1 ms` TTFT · `382.4 tok/s` dec | **`4.28×` lower TTFT · `+24.3%` decode** |
+| **`BurstEdit` Code Refactor (`1,600` tok, `"prediction"`)** | **`1,571.8–1,624.3 tok/s`** *(`0.862–1.018 s` wall)* | *Unsupported* | Dual-view `SuffixDrafter` cursor |
+| **Full `1M` (`1,048,576`) Active Context (`Q8_0` / `FP16` KV)** | **`29.54–38.14 GiB`** (**`274.1 tok/s`** `DFlash-2` decode) | Hard-capped at `876,544` | **Full `1M` context in `< 30–39 GiB`** |
+
+*(On a higher-IPC desktop-clocked `450 W` `RTX PRO 6000 Workstation Edition`, `lunatic-local` reaches **`453.79 tok/s` `code`, `771.92 tok/s` `copy`, `183.97 tok/s` `prose`, `65.9 ms` `512` TTFT, `37.0 ms` warm `32K` TTFT, and `524.2 tok/s` warm `32K` decode**, also beating `muse-inference` across every paired category; see [`2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md).)*
 
 ---
 

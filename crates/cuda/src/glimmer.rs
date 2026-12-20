@@ -1201,40 +1201,78 @@ impl GlimmerCuda {
                 splitk_scratch,
             )?;
 
-            // 4. Fused post_attention_norm + residual + ffn_norm -> xn_bf16 + Q8_1_16
-            let mut post_attn = GlimmerElemArgs {
-                tokens: 0,
-                embed_w: 0,
-                h: self.scratch.d_h.ptr(),
-                sub_in: self.scratch.d_sub_out.ptr(),
-                post_norm_w: lw.post_attn_norm.ptr(),
-                pre_norm_w: lw.ffn_norm.ptr(),
-                taps_bf16: 0,
-                out_bf16: self.scratch.d_xn_bf16.ptr(),
-                out_q8: xn_q8_ptr,
-                out_ds: xn_ds_ptr,
-                m: m as i32,
-                dim: h as i32,
-                tap_or_flags: -1,
-                n_taps,
-                post_eps: self.cfg.post_norm_eps,
-                pre_eps: self.cfg.rms_eps,
+            // 4. Fused post_attention_norm + residual + ffn_norm -> direct NVFP4 (`sm_120a` W4A4) or xn_bf16 + Q8_1_16
+            let prequant_gu = match &lw.w_ffn_gu {
+                DevGlimmerFfnGu::Fused(w) if !need_q8 => {
+                    w.nvfp4_w4a4_prequant_layout(&self.kernels, m, splitk_scratch)
+                }
+                _ => None,
             };
-            unsafe {
-                self.kernels.launch(
-                    "gl_postnorm_res_tap_prenorm_q8",
-                    &pdl_cfg([m as u32, 1, 1], [norm_threads, 1, 1], &self.stream, use_pdl),
-                    &mut post_attn,
-                )?;
+            if let Some((x_fp4_ptr, x_sf_ptr)) = prequant_gu {
+                let m_pad8 = (m + 7) & !7;
+                let n_b64_h = h / 64;
+                let q_threads = if n_b64_h <= 128 { 128u32 } else { 256u32 };
+                let mut post_attn_fp4 = GlimmerElemArgs {
+                    tokens: 0,
+                    embed_w: 0,
+                    h: self.scratch.d_h.ptr(),
+                    sub_in: self.scratch.d_sub_out.ptr(),
+                    post_norm_w: lw.post_attn_norm.ptr(),
+                    pre_norm_w: lw.ffn_norm.ptr(),
+                    taps_bf16: 0,
+                    out_bf16: 0,
+                    out_q8: x_fp4_ptr,
+                    out_ds: x_sf_ptr,
+                    m: m as i32,
+                    dim: h as i32,
+                    tap_or_flags: -1,
+                    n_taps,
+                    post_eps: self.cfg.post_norm_eps,
+                    pre_eps: self.cfg.rms_eps,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "gl_postnorm_res_prenorm_nvfp4_sm120",
+                        &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &self.stream, use_pdl),
+                        &mut post_attn_fp4,
+                    )?;
+                }
+            } else {
+                let mut post_attn = GlimmerElemArgs {
+                    tokens: 0,
+                    embed_w: 0,
+                    h: self.scratch.d_h.ptr(),
+                    sub_in: self.scratch.d_sub_out.ptr(),
+                    post_norm_w: lw.post_attn_norm.ptr(),
+                    pre_norm_w: lw.ffn_norm.ptr(),
+                    taps_bf16: 0,
+                    out_bf16: self.scratch.d_xn_bf16.ptr(),
+                    out_q8: xn_q8_ptr,
+                    out_ds: xn_ds_ptr,
+                    m: m as i32,
+                    dim: h as i32,
+                    tap_or_flags: -1,
+                    n_taps,
+                    post_eps: self.cfg.post_norm_eps,
+                    pre_eps: self.cfg.rms_eps,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "gl_postnorm_res_tap_prenorm_q8",
+                        &pdl_cfg([m as u32, 1, 1], [norm_threads, 1, 1], &self.stream, use_pdl),
+                        &mut post_attn,
+                    )?;
+                }
             }
 
             // 5. FFN Gate + Up projections (QAT-trained for Blackwell `sm_120a` W4A4 NVFP4: allow_w4a4_sm120 = true!)
+            let gu_x_bf16 = if prequant_gu.is_some() { u64::MAX } else { self.scratch.d_xn_bf16.ptr() };
             let fused_gu = match &lw.w_ffn_gu {
                 DevGlimmerFfnGu::Fused(w) => {
                     w.launch_prequant_w4a4(
                         &self.kernels,
                         &self.stream,
-                        self.scratch.d_xn_bf16.ptr(),
+                        gu_x_bf16,
                         self.scratch.d_xn_q8.ptr(),
                         self.scratch.d_xn_ds.ptr(),
                         self.scratch.d_ffn_gu.ptr(),
@@ -1262,42 +1300,85 @@ impl GlimmerCuda {
                 }
             };
 
-            let mut sw = GlimmerElemArgs {
-                tokens: 0,
-                embed_w: 0,
-                h: 0,
-                sub_in: self.scratch.d_ffn_gu.ptr(),
-                post_norm_w: if fused_gu { 0 } else { self.scratch.d_ffn_up.ptr() },
-                pre_norm_w: 0,
-                taps_bf16: 0,
-                out_bf16: self.scratch.d_ffn_bf16.ptr(),
-                out_q8: ffn_q8_ptr,
-                out_ds: ffn_ds_ptr,
-                m: m as i32,
-                dim: n_ff as i32,
-                tap_or_flags: i32::from(fused_gu),
-                n_taps: 0,
-                post_eps: 0.0,
-                pre_eps: 0.0,
-            };
-            let sw_gx = if !need_q8 && (n_ff & 3) == 0 && n_ff > 256 {
-                (n_ff as u32).div_ceil(1024)
+            let prequant_down = if !need_q8 {
+                lw.w_ffn_down.nvfp4_w4a4_prequant_layout(&self.kernels, m, splitk_scratch)
             } else {
-                (n_ff as u32).div_ceil(256)
+                None
             };
-            unsafe {
-                self.kernels.launch(
-                    "gl_swiglu_q8",
-                    &pdl_cfg([sw_gx, m as u32, 1], [256, 1, 1], &self.stream, use_pdl),
-                    &mut sw,
-                )?;
+            if let Some((x_fp4_ptr, x_sf_ptr)) = prequant_down {
+                let m_pad8 = (m + 7) & !7;
+                let n_b64_ff = n_ff / 64;
+                let q_threads = if n_b64_ff <= 128 {
+                    128u32
+                } else if n_b64_ff <= 256 {
+                    256u32
+                } else {
+                    320u32
+                };
+                let mut sw_fp4 = GlimmerElemArgs {
+                    tokens: 0,
+                    embed_w: 0,
+                    h: 0,
+                    sub_in: self.scratch.d_ffn_gu.ptr(),
+                    post_norm_w: if fused_gu { 0 } else { self.scratch.d_ffn_up.ptr() },
+                    pre_norm_w: 0,
+                    taps_bf16: 0,
+                    out_bf16: 0,
+                    out_q8: x_fp4_ptr,
+                    out_ds: x_sf_ptr,
+                    m: m as i32,
+                    dim: n_ff as i32,
+                    tap_or_flags: i32::from(fused_gu),
+                    n_taps: 0,
+                    post_eps: 0.0,
+                    pre_eps: 0.0,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "gl_swiglu_quant_nvfp4_sm120",
+                        &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &self.stream, use_pdl),
+                        &mut sw_fp4,
+                    )?;
+                }
+            } else {
+                let mut sw = GlimmerElemArgs {
+                    tokens: 0,
+                    embed_w: 0,
+                    h: 0,
+                    sub_in: self.scratch.d_ffn_gu.ptr(),
+                    post_norm_w: if fused_gu { 0 } else { self.scratch.d_ffn_up.ptr() },
+                    pre_norm_w: 0,
+                    taps_bf16: 0,
+                    out_bf16: self.scratch.d_ffn_bf16.ptr(),
+                    out_q8: ffn_q8_ptr,
+                    out_ds: ffn_ds_ptr,
+                    m: m as i32,
+                    dim: n_ff as i32,
+                    tap_or_flags: i32::from(fused_gu),
+                    n_taps: 0,
+                    post_eps: 0.0,
+                    pre_eps: 0.0,
+                };
+                let sw_gx = if !need_q8 && (n_ff & 3) == 0 && n_ff > 256 {
+                    (n_ff as u32).div_ceil(1024)
+                } else {
+                    (n_ff as u32).div_ceil(256)
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "gl_swiglu_q8",
+                        &pdl_cfg([sw_gx, m as u32, 1], [256, 1, 1], &self.stream, use_pdl),
+                        &mut sw,
+                    )?;
+                }
             }
 
             // 6. FFN Down projection (QAT-trained for Blackwell `sm_120a` W4A4 NVFP4: allow_w4a4_sm120 = true!)
+            let down_x_bf16 = if prequant_down.is_some() { u64::MAX } else { self.scratch.d_ffn_bf16.ptr() };
             lw.w_ffn_down.launch_prequant_w4a4(
                 &self.kernels,
                 &self.stream,
-                self.scratch.d_ffn_bf16.ptr(),
+                down_x_bf16,
                 self.scratch.d_ffn_q8.ptr(),
                 self.scratch.d_ffn_ds.ptr(),
                 self.scratch.d_sub_out.ptr(),
