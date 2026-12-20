@@ -35,9 +35,10 @@ and afterwards on a few other machines (including AVX-512 hosts) by the user.
 
 - CPU support for Whisper, Nemotron ASR or Nemotron Transcribe (Cohere-only CPU engine;
   other families still require a supported GPU).
-- Cohere Full (2.15B) CPU support as a delivered/validated target; the engine is
-  dimension-driven and will not reject Full, but only Nano is tested, benchmarked and listed
-  for `x86-cpu` in catalog/probe.
+- Cohere Full (2.15B) CPU support as a tested, benchmarked or advertised target: the CPU
+  loader is dimension-driven and accepts any structurally valid Cohere checkpoint
+  (including Full), but Full runtime CPU support is unvalidated and it is not listed for
+  `x86-cpu` in catalog/probe. Only Nano is tested, benchmarked and advertised.
 - CPU LLM inference, aarch64 NEON/SVE kernels (portable scalar fallback only), int8 activation
   quantization / VNNI / AMX / AVX512-BF16 paths, alignment head / CTC timestamps.
 - New crates or dependencies (no llama.cpp/ggml, no rayon/crossbeam).
@@ -102,7 +103,13 @@ and afterwards on a few other machines (including AVX-512 hosts) by the user.
       (CUDA device with supported compute capability + context/kernel initialization;
       Metal/Vulkan `Gpu::new()` + `supports_asr()` check). The first capable backend is
       used; once preflight succeeds, model/weight/OOM errors are fatal (no silent CPU
-      fallback). If no GPU backend passes preflight, Cohere falls back to the CPU engine.
+      fallback). If no GPU backend passes preflight, **auto fallback to the CPU engine only
+      happens for the validated Nano configuration** (checked from `CohereAsrConfig`, e.g.
+      `CohereAsrCpu::supports_auto_fallback(cfg)` requiring enc 768/24L/8H/96, dec
+      1024/4L/8Q/4KV/128, vocab 16384). A structurally valid non-Nano Cohere checkpoint
+      (e.g. Full) with no usable GPU and `device = None` returns an error telling the
+      caller to pass `--device cpu` / `load_cpu` explicitly; explicit `load_cpu` still
+      accepts structurally valid Cohere checkpoints unvalidated.
     - Non-Cohere families keep the current GPU-only errors.
   - The CPU engine is used for fallback whenever preflight fails, including hosts where
     only the scalar fallback is available (correctness over speed; load logs the chosen
@@ -114,10 +121,16 @@ and afterwards on a few other machines (including AVX-512 hosts) by the user.
 ### 2. Model math and weight loading (CPU engine)
 
 Keep all activations and accumulators in f32 (GPU stores several intermediates in f16; CPU
-f32 is closer to PyTorch FP32 and still matches transcripts). Structurally validate config
-(Cohere `cohere_asr_v2`; don't hardcode only 768/96). Shape assumptions: subsampler 3×
-stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256`,
-`conv_kernel_size = 9`; decoder `head_dim = 128`, `dec_heads % dec_kv_heads == 0`.
+f32 is closer to PyTorch FP32 and still matches transcripts). Structurally validate config (Cohere `cohere_asr_v2`; don't hardcode only 768/96/8Q). Derive
+all shapes from `enc_dim`, `enc_heads`, `enc_head_dim`, `enc_inter`, `enc_layers`, `enc_sub_factor`,
+`enc_sub_channels`, `num_mel_bins`, `dec_dim`, `dec_heads`, `dec_kv_heads`, `dec_head_dim`,
+`dec_inter`, `dec_layers`, `vocab_size`, and check structural invariants (`enc_dim % enc_heads ==
+0`, `enc_heads * enc_head_dim == enc_dim`, `enc_head_dim % 2 == 0`, `dec_heads % dec_kv_heads == 0`,
+`dec_head_dim % 2 == 0`,
+`enc_conv_kernel == 9`, subsampler 3× stride-2 with `enc_sub_factor == 8`,
+`num_mel_bins == 128`, `enc_sub_channels == 256`). No hardcoded 8Q/4KV/128 or group-of-2
+anywhere in the attention/KV code; a synthetic test uses a different valid head count/head_dim
+to verify dimension-driven behavior.
 `MAX_MEL_FRAMES = 3600`, `MAX_ENC_FRAMES = 512`, `MAX_DEC_TOKENS = 512`,
 `PROMPT_LEN_FIXED = 6`, `eos_token_id` from config.
 
@@ -158,29 +171,47 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
   - After last layer: RMSNorm(`encoder.final_norm`) (fuses last FF2 residual with
     `cfg.enc_ff_scale` as above).
   - `encoder_bridge` `[dec_dim,D]` → `[T_enc, dec_dim]`.
-- **Cross-attention KV prep:** per decoder layer, `cross_attention.k_proj`+`v_proj`
-  concat `[2*q_dim,dec_dim]` → split into 8 heads ×128; apply `cross_attention.k_norm`
-  RMSNorm per head to K, keep V raw; store `[H,T_enc,128]` f32 for the clip.
+- **Cross-attention KV prep:** per decoder layer,
+  `cross_attention.k_proj`+`v_proj` concat `[2*q_dim, dec_dim]` (where
+  `q_dim = dec_heads * dec_head_dim`) → split into `dec_heads` heads of `dec_head_dim`;
+  apply `cross_attention.k_norm` RMSNorm per head to K, keep V raw; store
+  `[dec_heads, T_enc, dec_head_dim]` f32 for the clip.
 - **Decoder (4 layers Nano / 8 Full).** Prompt = `tokenizer.build_prompt(lang, mode, pnc)`
-  (6 tokens: `▁`, `<|startofcontext|>`, `<|startoftranscript|>`, pnc, mode, lang). Process
-  prompt positions 0..5 sequentially with the same decoder step; self-attn RoPE uses
-  position 0..=pos with precomputed cos/sin table (theta 10000, split-half). Then greedy
-  generation:
-  - Per layer: `self_norm` RMSNorm → `self_qkv` `[q_dim+2*kv_dim,dec_dim]` (concat
-    q,k,v) → per-head QK RMSNorm (`self_q_norm`, `self_k_norm`) + RoPE → GQA causal
-    attention (8Q/4KV, group = head/2) over KV cache positions 0..=pos → `self_o` → residual.
-  - `cross_norm` RMSNorm → `cross_q` `[q_dim,dec_dim]` → per-head Q RMSNorm
-    (`cross_q_norm`) → attention over cached cross K/V, scale `1/sqrt(128)` → `cross_o` →
-    residual. For each generated token (positions >= 5), accumulate per-head softmax weights
-    over `t_enc` across decoder layers (sum) into a row `[H, t_enc]`.
+  (6 tokens: `▁`, `<|startofcontext|>`, `<|startoftranscript|>`, pnc, mode, lang). Position
+  mapping (matches the GPU/CUDA engines):
+  - Prefill prompt positions 0..=4 (tokens `prompt[0..5]`) with full decoder steps, writing
+    self-attention KV slots 0..=4.
+  - The position-5 step consumes `prompt[5]` and predicts the first output token by argmax;
+    this is the first generation step. Its cross-attention softmax row is row 5 (stored as
+    output-row 0).
+  - If that token is not EOS, append it to `out_ids`; the next step at position 6 consumes
+    it and predicts token 1, and so on. Output token `i` is predicted at decoder position
+    `5 + i` (self-attn KV written at that position, cross-attn row `5 + i`), stopping before
+    an EOS token is appended.
+  Self-attn RoPE uses the current position with the precomputed cos/sin table (theta 10000,
+  split-half). Greedy generation then uses:
+  - Per layer: `self_norm` RMSNorm → `self_qkv` `[q_dim + 2*kv_dim, dec_dim]` (concat
+    q,k,v where `kv_dim = dec_kv_heads * dec_head_dim`) → per-head QK RMSNorm
+    (`self_q_norm`, `self_k_norm`) + RoPE → GQA causal attention (`dec_heads` Q /
+    `dec_kv_heads` KV, group = `dec_heads / dec_kv_heads`, head_dim from config) over KV
+    cache positions 0..=pos → `self_o` → residual.
+  - `cross_norm` RMSNorm → `cross_q` `[q_dim, dec_dim]` → per-head Q RMSNorm
+    (`cross_q_norm`) → attention over cached cross K/V, scale `1/sqrt(dec_head_dim)` →
+    `cross_o` → residual. For each generation step (positions >= 5), accumulate per-head
+    softmax weights over `t_enc` across decoder layers (sum) into a row
+    `[dec_heads, t_enc]`; prompt-prefill rows 0..=4 are not stored.
   - `ffn_norm` RMSNorm → `[gate, up]` `[2I,dec_dim]` → SwiGLU → `down_proj` → residual.
     No biases anywhere in the decoder.
   - After last layer: `final_norm` → `lm_head` `[vocab,dec_dim]` → fp32 argmax (tie: lowest
     id). Embedding lookup uses the tied F16 embedding table.
   - EOS handling: stop when argmax == `eos_token_id`, without appending it. Max generated
-    tokens `min(max_tokens, MAX_DEC_TOKENS - (PROMPT_LEN_FIXED - 1))` (=507).
-  - Word timestamps: rows for accepted tokens in order, row index `i` corresponds to decoder
-    position `5+i` where that token was predicted; call
+    tokens `min(max_tokens, MAX_DEC_TOKENS.saturating_sub(prompt.len()))` (=506 for the
+    6-token prompt), matching the CUDA engine's output cap; the Metal engine's 504 is a
+    batch-4 scheduling artifact that CPU does not need. With this cap the highest decoder
+    position used is 510 (<= 511). Cover `max_tokens > 506` with a boundary test (no
+    out-of-bounds cache access, at most 506 tokens).
+  - Word timestamps: accepted-token rows in order in `attn_w`; row `i` is the cross-attention
+    row from decoder position `5 + i` that predicted `out_ids[i]`. Call
     `align_word_timestamps_dtw(&tok, &out_ids, &attn_w, dec_heads, t_enc, t_enc, 0.0,
     audio_s)`. If empty, `timestamps_exact=false` as today.
 - **Chunking and timing.** Mirror `CohereAsrGpu::transcribe`: `split_audio_chunks` (>30 s),
@@ -226,17 +257,21 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
 
 - `crates/cli`: add a `cpu` feature (enables `lunatic-asr`; default features unchanged), gate
   `asr`/`asr_http` and ASR command branches on `any(feature = "cuda", feature = "vulkan",
-  feature = "cpu")`. Parse `--device cpu` (case-insensitive) in `transcribe`, `serve` (ASR
-  path) and `perf_cohere_asr` (`asr.rs` benchmark) to call `AsrEngine::load_cpu`; numeric
-  values keep existing behavior. Update usage/help strings to `--device <N|cpu>` and mention
-  CPU ASR. `cargo build --release --no-default-features --features cpu --bin lunatic-local`
-  must work on a non-Vulkan host.
+  feature = "cpu")`. Update `crates/cli/src/bin/perf_cohere_asr.rs` to use the same feature
+  condition (so the CPU-only build exposes the benchmark); `perf_whisper` /
+  `perf_nemotron_asr` stay GPU-only. Parse `--device cpu` (case-insensitive) in `transcribe`,
+  `serve` (ASR path) and `perf_cohere_asr` (`asr.rs` benchmark) to call
+  `AsrEngine::load_cpu`; numeric values keep existing behavior. Update usage/help strings to
+  `--device <N|cpu>` and mention CPU ASR. `cargo build --release --no-default-features
+  --features cpu --bin lunatic-local --bin perf_cohere_asr` must work on a non-Vulkan host.
 - `catalog.rs`: add `BackendKind::Cpu`, `MemoryModel::SystemRam` (label "System RAM") and
   an `x86-cpu` hardware target (x86_64 CPU, AVX2/FMA baseline + AVX-512 dispatch, Cohere
   Nano only). Add `x86-cpu` to Cohere Nano's catalog entries for all six runtime formats:
   the shared q4_1 / hybrid / q8_0 / f16 presets plus x86-cpu-only q4_0, q5_0 and bf16
   entries (so GPU-host catalog rows stay 4 per model); explicit `<enc>:<dec>` pairs remain
-  runtime-only as today. Full/Whisper/Nemotron stay GPU-only. Catalog tests cover
+  runtime-only as today. Full/Whisper/Nemotron stay GPU-only in catalog/probe (the CPU
+  loader still accepts structurally valid Full checkpoints, unvalidated and unadvertised).
+  Catalog tests cover
   `--hardware x86-cpu --type asr` (7 Cohere Nano rows, no other families) and
   `memory_model` serialization.
 - `probe.rs`: detect CPU ASR support (x86_64 with AVX2+FMA+F16C; report AVX-512 when
@@ -250,9 +285,13 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
   - Add a separate ASR CPU evaluation pass whenever the host has `cpu_asr` and the primary
     GPU does not support ASR (no GPU, or `supports_asr=false`): evaluate ASR models/quants
     whose `hardware_ids` contain `x86-cpu` with `tp = 1` and a system-RAM budget
-    (`ram_available_gib.or(ram_total_gib)`), using the same `estimate_mem_gib` and
-    `FitStatus` thresholds. `FitEntry` carries an optional/target id so JSON ASR rows can
-    identify `x86-cpu` without changing GPU row shape beyond additive fields.
+    `ram_available_gib.unwrap_or(ram_total_gib)` using the same `estimate_mem_gib` and
+    `FitStatus` thresholds. Fit entries serialize both the existing GPU fields
+    (`est_mem_per_gpu_gib`/`budget_per_gpu_gib`, kept populated for compatibility) and
+    generic `est_mem_gib`/`budget_gib`, `memory_model` (`"system_ram"`/`"unified"`/
+    `"discrete"`) and `target_id` (`"x86-cpu"` etc.), so RAM estimates are not labeled as
+    GPU memory; text rendering labels CPU rows `Est RAM` / `RAM budget` and keeps existing
+    GPU labels for GPU rows.
   - `render_probe`: on a CPU-only host (`matched_target_id == None`, `cpu_asr == true`) do
     not return early before ASR; print the host/CPU note and the ASR table with CPU rows.
     On a GPU host whose GPU lacks `supports_asr`, keep showing LLM rows and show the CPU
@@ -276,9 +315,12 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
   behavior; folded-BN/subsampler/attention reference checks against simple scalar formulas.
 - End-to-end tiny synthetic checkpoint test (test-generated safetensors + tokenizer, small
   dims/layers/vocab, temp dir; no GPU feature needed): load, transcribe, cache rebuild/hit,
-  DTW/timing fields, streaming; scalar vs AVX2 max logit/transcript agreement; include a
-  synthetic checkpoint whose `feed_forward_residual_scale` differs from 0.5 and verify the
-  configured scale is applied in the FF residuals.
+  DTW/timing fields, streaming, configured `enc_ff_scale != 0.5`, max_tokens cap boundary,
+  and explicit/auto selection rules (non-Nano config does not auto-fallback, explicit
+  `load_cpu` accepts it). Run the scalar end-to-end load/cache/transcribe test across all
+  six formats (q4_0, q4_1, q5_0, q8_0, f16, bf16) so every advertised CPU format is exercised
+  through model loading/caching/transcription, not only kernel tests. Scalar-vs-AVX2 logit/
+  transcript parity is gated in stage 4 after the SIMD kernels exist.
 - `cargo test -p model`, `cargo test -p lunatic-asr --no-default-features`,
   `cargo test -p lunatic-local --no-default-features --features cpu` (and default vulkan
   build checks); existing GPU probe/catalog/unit tests still pass.
@@ -287,7 +329,8 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
   run q4_1, hybrid, q8_0, f16 via CLI/HTTP/JSONL, compare transcripts to the official sample
   reference and to the recorded GPU reference (`verify_cohere_v2_nano.json`), check
   `timestamps_exact`, monotonic word bounds, `--mode clean` and multiple languages, and JFK
-  streaming.
+  streaming; smoke one clip each for q4_0, q5_0 and bf16 to confirm real-checkpoint
+  load/cache/transcription for those formats.
 - Benchmark on this Zen 2 host: warm medians and enc/dec split for 10 s and ~25 s clips
   (q4_1/hybrid/q8_0), load time and RSS; record in the CPU recipe. Acceptance: Q4_1 warm
   RTFx >= 10x (stretch 20x+), no memory blowup (Nano Q4_1 RSS well under 1 GB).
@@ -315,16 +358,24 @@ stride-2 conv2d, `sub_factor = 8`, `num_mel_bins = 128`, `enc_sub_channels = 256
    Gate: encoder/subsampler numerical tests pass on a synthetic checkpoint.
 3. **Decoder, timestamps and end-to-end synthetic model.** Prompt/greedy decoder with KV
    caches, cross-attention DTW weights, chunking/timing/streaming; tiny synthetic checkpoint
-   end-to-end (including configured `enc_ff_scale != 0.5`), then a real Nano smoke
-   transcription. Gate: end-to-end tests pass; real Nano q4_1 and hybrid transcribe.
+   end-to-end (including configured `enc_ff_scale != 0.5` and a non-8Q/4KV head layout), then
+   a real Nano smoke transcription. Gate: end-to-end tests pass (including max_tokens cap
+   boundary); real Nano q4_1 and hybrid transcribe.
 4. **SIMD and threading.** AVX2+FMA+F16C and AVX-512 kernels with scalar-parity tests, scoped
    thread pool, `LUNATIC_ASR_SIMD`/`LUNATIC_ASR_THREADS`, benchmark/tune to meet the RTFx
-   target. Gate: kernel parity tests pass; Zen 2 benchmark meets acceptance.
-5. **Backend selection, CLI and probe/catalog.** `AsrEngine::load_cpu`/auto fallback,
-   `--device cpu`, `cpu` CLI feature/build, probe CPU target/RAM budget and catalog entries,
-   docs. Gate: CPU-only build + CLI/HTTP/JSONL smoke tests, probe/catalog tests, existing
-   GPU-feature build checks pass.
-6. **Real-model validation and recipe.** Full official sample set (languages/modes/quant
+   target. Gate: kernel parity tests and end-to-end scalar-vs-SIMD logit/transcript parity
+   pass; Zen 2 benchmark meets acceptance.
+5. **Library/backend selection.** `AsrEngine::load_cpu`, auto-fallback preflight logic,
+   Nano-only auto-fallback rule, CPU backend wiring into `BackendEngine`. Gate: library tests
+   for selection/fallback (including non-Nano auto refusal and explicit `load_cpu` acceptance)
+   and `--no-default-features` build pass.
+6. **CLI feature and device flag.** `cpu` feature, ASR module cfg, `--device cpu` parsing in
+   transcribe/serve/benchmark. Gate: CPU-only CLI build (`lunatic-local` and
+   `perf_cohere_asr`), CLI/HTTP/JSONL smoke tests and `perf_cohere_asr --device cpu` smoke.
+7. **Catalog and probe integration.** `x86-cpu` target/entries, `MemoryModel::SystemRam`,
+   CPU probe path/RAM budget and JSON/text rendering (kept together for parity). Gate:
+   catalog/probe tests pass and existing GPU-feature build checks pass.
+8. **Real-model validation and recipe.** Full official sample set (languages/modes/quant
    formats/timestamps), JFK streaming, benchmarks recorded, validation instructions for
    AVX-512 machines. Gate: parity/acceptance checks above and docs updated.
 
