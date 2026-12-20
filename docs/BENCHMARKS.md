@@ -216,10 +216,10 @@ Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC
 
 | Workload / Metric (`RTX 5090`, `550 W`, `NVFP4` + `DFlash-2`) | `lunatic-local` CUDA | Notes |
 |---|---:|---|
-| **`compare_glimmer.py` — `code` (`512` tok, 5-trial median)** | **`453.5 tok/s`** (`1.129 s`, best **`485.3`**) | `24/24` identical greedy replies vs `--no-draft` |
-| **`compare_glimmer.py` — `prose` (`512` tok, 5-trial median)** | **`193.6 tok/s`** (`2.644 s`, best **`207.5`**) | `24/24` identical greedy replies vs `--no-draft` |
-| **`compare_glimmer.py` — `copy` (`512` tok, 5-trial median)** | **`755.2 tok/s`** (`0.678 s`, best **`819.2`**) | Suffix `BurstEdit` + DFlash-2 |
-| **Standard LRU decode (`perf_glimmer`, 68-tok prompt)** | **`337.1 tok/s`** (`4.90 tok/rnd`) · plain `M=1` **`85.1 tok/s`** | `FP16` SWA+Global KV; `Q8` LRU `373 tok/s` |
+| **`compare_glimmer.py` — `code` (`512` tok, 5-trial median)** | **`498.5 tok/s`** (`1.027 s`, best **`523`**) | Tree-verified DFlash-2; `24/24` identical greedy replies vs `--no-draft` |
+| **`compare_glimmer.py` — `prose` (`512` tok, 5-trial median)** | **`259.8 tok/s`** (`1.971 s`, best **`265`**) | `+33%` vs linear verification |
+| **`compare_glimmer.py` — `copy` (`512` tok, 5-trial median)** | **`726.2 tok/s`** (`0.705 s`, best **`820`**) | Suffix `BurstEdit` + DFlash-2 |
+| **Standard LRU decode (`perf_glimmer`, DFlash-2 tree)** | **`435.3 tok/s`** `n=256` (`6.07 tok/rnd`) · **`521.7 tok/s`** `n=512` (`7.41 tok/rnd`) · plain `M=1` **`85.1 tok/s`** | Tree verification on FP16 KV; `LUNATIC_GLIMMER_TREE=0` linear `382 tok/s` |
 | **RAW `perf_glimmer` prefill (`ctx 135168`, `chunk 4096`)** | **`10,703`** (`512`) · **`12,760`** (`2K`) · **`12,035`** (`8K`) · **`10,288`** (`32K`) · **`6,616 tok/s`** (`128K`, `19.8 s`) | auto FP16 Global KV (`+98%` `128K` vs `Q8`) |
 | **Cold HTTP TTFT & Decode (`serve --ctx 131072`, `max_tokens 128`)** | **`83.9 ms`** `512` · **`196.1 ms`** `2K` · **`694.8 ms`** `8K` · **`3,058 ms`** `32K` (`10,225 tok/s`) · **`18.48 s`** `128K` (`6,751 tok/s`) | `307–404 tok/s` decode |
 | **Warm `32K` Multi-Turn Prefix-Cache (`31,283` cached)** | **`42.5 ms` TTFT** · **`459.6 tok/s` decode** | 4 SWA `PrefixSlot`s |

@@ -78,3 +78,16 @@ Added vectorized read-once host-embed loads with exact-order shared staging (`gl
 - **`perf_glimmer` context sweep (`ctx 135168`, `chunk 4096`):** prefill `13,203` @2K, `12,549` @8K, `10,639` @32K, `6,732 tok/s` @128K (`19.47 s`); DFlash-2+Burst `1,903` @512, `1,708` @2K, `1,642` @8K, `1,456` @32K, `1,008` @128K.
 - **`compare_glimmer.py` 5-trial median:** `code` **`462.1 tok/s`** (`1.108 s`, best 514.6), `prose` **`196.1 tok/s`** (`2.611 s`), `copy` **`773.4 tok/s`** (`0.662 s`).
 - **HTTP:** cold TTFT `80.3 ms` @512, `191.5 ms` @2K, `677.8 ms` @8K (`11,781 tok/s`), `2,995 ms` @32K (`10,442 tok/s`), `18.33 s` @128K (`6,808 tok/s`); warm `32K` `41.3 ms`, `479.3 tok/s` decode.
+
+## 6. DFlash-2 Tree Verification on RTX 5090 (`2026-12-20`, post-`origin/main` merge)
+
+Merged `origin/main` (including the RTX 3090 Q4_K / DFlash-2 tree-verification path) and ported **DFlash-2 tree verification** to the RTX 5090 `NVFP4` engine (`crates/cuda/src/glimmer.rs`, `crates/cuda/src/glimmer_dflash2.rs`, `crates/cuda/cu/glimmer_ops.cu`): a 16-node best-first selector tree (`gl_df2_selector_tree`, inverse temp default `0.5`), tree-masked decode/verify attention and logical-depth RoPE, and `gl_commit_path` KV/tap compaction of the accepted root-to-leaf path. Tree mode auto-enables on `sm_120a` with FP16 KV + `n_draft = 15` (`LUNATIC_GLIMMER_TREE=0` falls back to linear verification; `LUNATIC_GLIMMER_TREE_TEMP` tunes tree ranking).
+
+Verified on the same `600 W` RTX 5090 (`NVFP4` + DFlash-2):
+
+- **Standard LRU code prompt (`perf_glimmer --n-gen 512`, 3 trials):** **`521.7 tok/s`** median (`519.6 / 522.1 / 521.7`, **`7.41 tok/round`**) — **beats the RTX 3090 Q4_K TP=1 tree result (`394–402 tok/s`) by `+30%`** and matches RTX 3090 TP=2 (`502.4 tok/s`).
+- **`perf_glimmer --n-gen 256` (`ctx 32768`):** **`435.3 tok/s`** (`6.07 tok/round`, up from `381.9` linear).
+- **`compare_glimmer.py` 5-trial median:** `code` **`498.5 tok/s`** (`1.027 s`, best 523), `prose` **`259.8 tok/s`** (`1.971 s`, `+33%` vs linear), `copy` **`726.2 tok/s`** (`0.705 s`; suffix-burst path unchanged).
+- **HTTP (`serve --ctx 131072`):** cold decode `287` @512 · `347` @2K · `343` @8K · `330` @32K · **`303 tok/s` @128K** (vs `246` linear); warm `32K` `41.4 ms` TTFT / `480 tok/s`.
+- **Prefill unchanged:** `13,152 tok/s` @2K, `12,542` @8K, `10,643` @32K, `6,739 tok/s` @128K (`19.45 s`); plain `M=1` `86.4` @512 → `66.7` @128K.
+- **Parity / quality:** `glimmer_cuda_parity` **5/5** on live 5090 (tree path exercised by `n_draft=15` greedy parity); `--gpu-parity` `max_abs=0.00000` / `16/16`; `glimmer_quality.py` plain `20/24` vs tree `20/24`, **`24/24` identical replies**; counting prompt **`870.9 tok/s`** (`14.14 tok/round`).

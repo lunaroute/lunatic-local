@@ -572,6 +572,7 @@ pub struct GlimmerDFlash2Cuda {
     d_top_vals: DeviceBuffer,
     d_top_ids: DeviceBuffer,
     d_out_block: DeviceBuffer,
+    d_tree_parents: DeviceBuffer,
     d_splitk: DeviceBuffer,
 
     fixed_taps_ptr: u64,
@@ -579,8 +580,10 @@ pub struct GlimmerDFlash2Cuda {
     commit_graphs: [Option<GraphExec>; DF2_MAX_BLOCK + 1],
     propose8_warmed: bool,
     propose16_warmed: bool,
+    propose16_tree_warmed: bool,
     propose8_graph: Option<GraphExec>,
     propose16_graph: Option<GraphExec>,
+    propose16_tree_graph: Option<GraphExec>,
 }
 
 impl GlimmerDFlash2Cuda {
@@ -808,6 +811,7 @@ impl GlimmerDFlash2Cuda {
             d_top_vals: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
             d_top_ids: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
             d_out_block: DeviceBuffer::alloc(ctx, (bs * 4).max(64))?,
+            d_tree_parents: DeviceBuffer::alloc(ctx, (bs * 4).max(64))?,
             d_splitk: DeviceBuffer::alloc(
                 ctx,
                 (mc.next_multiple_of(8) * n_taps * h * 2 + mc * h * 4 * 4 + 4 * 1024 * 1024).max(16 * 1024 * 1024),
@@ -818,8 +822,10 @@ impl GlimmerDFlash2Cuda {
             commit_graphs: std::array::from_fn(|_| None),
             propose8_warmed: false,
             propose16_warmed: false,
+            propose16_tree_warmed: false,
             propose8_graph: None,
             propose16_graph: None,
+            propose16_tree_graph: None,
         })
     }
 
@@ -1046,6 +1052,7 @@ impl GlimmerDFlash2Cuda {
         target_embed: &MemBuffer,
         target_w_out: &QscLinear,
         block_m: usize,
+        tree: bool,
     ) -> Result<()> {
         let h = self.cfg.h;
         let inter = self.cfg.inter;
@@ -1512,6 +1519,11 @@ impl GlimmerDFlash2Cuda {
             i3: top_k,
             ..Default::default()
         };
+        let tree_temp: f32 = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.5);
+        let tree = tree && block_m == 16 && self.cfg.block_size == 16;
         let mut swalk = GlimmerDf2Args {
             p0: self.d_frame.ptr(),
             p1: self.d_sel_h.ptr(),
@@ -1520,9 +1532,11 @@ impl GlimmerDFlash2Cuda {
             p4: self.d_top_vals.ptr(),
             p5: self.d_top_ids.ptr(),
             p6: self.d_out_block.ptr(),
+            p7: if tree { self.d_tree_parents.ptr() } else { 0 },
             i0: steps as i32,
             i1: self.cfg.selector_rank as i32,
             i2: top_k,
+            f0: if tree { tree_temp } else { 1.0 },
             ..Default::default()
         };
         unsafe {
@@ -1537,7 +1551,7 @@ impl GlimmerDFlash2Cuda {
                 &mut t2,
             )?;
             kernels.launch(
-                "gl_df2_selector_walk",
+                if tree { "gl_df2_selector_tree" } else { "gl_df2_selector_walk" },
                 &pdl_cfg([1, 1, 1], [256, 1, 1], stream, use_pdl),
                 &mut swalk,
             )?;
@@ -1583,36 +1597,36 @@ impl GlimmerDFlash2Cuda {
             if let Some(exec) = &self.propose16_graph {
                 exec.launch(stream)?;
             } else if !self.propose16_warmed {
-                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16)?;
+                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, false)?;
                 self.propose16_warmed = true;
             } else {
                 self.propose16_graph = try_capture_graph(stream, || {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16)
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, false)
                 })?;
                 if let Some(exec) = &self.propose16_graph {
                     exec.launch(stream)?;
                 } else {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16)?;
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, false)?;
                 }
             }
         } else if use_graph && block_m == 8 {
             if let Some(exec) = &self.propose8_graph {
                 exec.launch(stream)?;
             } else if !self.propose8_warmed {
-                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8)?;
+                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8, false)?;
                 self.propose8_warmed = true;
             } else {
                 self.propose8_graph = try_capture_graph(stream, || {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8)
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8, false)
                 })?;
                 if let Some(exec) = &self.propose8_graph {
                     exec.launch(stream)?;
                 } else {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8)?;
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8, false)?;
                 }
             }
         } else {
-            self.launch_propose_body(kernels, stream, target_embed, target_w_out, block_m)?;
+            self.launch_propose_body(kernels, stream, target_embed, target_w_out, block_m, false)?;
         }
         Ok((1 + eff_nd, self.d_out_block.ptr()))
     }
@@ -1636,5 +1650,61 @@ impl GlimmerDFlash2Cuda {
         let (want, _) = self.enqueue_propose_block(kernels, stream, target_embed, target_w_out, anchor, pos, n_draft)?;
         stream.synchronize()?;
         self.read_proposed_block(want, out_block)
+    }
+
+    /// Propose a 16-node DFlash-2 tree (parent-before-child order, `out_block[0]` = anchor)
+    /// using best-first selector expansion; returns `(want, parents[1..want])`.
+    pub fn propose_tree_block(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_embed: &MemBuffer,
+        target_w_out: &QscLinear,
+        anchor: u32,
+        pos: usize,
+        n_draft: usize,
+        out_block: &mut Vec<u32>,
+        out_parents: &mut [u32; 16],
+    ) -> Result<usize> {
+        let max_nd = (self.cfg.block_size - 1).min(DF2_MAX_BLOCK - 1);
+        let eff_nd = n_draft.clamp(1, max_nd);
+        let want = 1 + eff_nd;
+        if !self.mask_embed_ready {
+            let row_bytes = self.cfg.h * 2;
+            let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
+            copy_dtod_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
+            self.mask_embed_ready = true;
+        }
+        let frame = [pos as u32, anchor, 0u32, 0u32];
+        self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
+        let use_graph = !env_flag("INK_NO_GRAPH");
+        if use_graph {
+            if let Some(exec) = &self.propose16_tree_graph {
+                exec.launch(stream)?;
+            } else if !self.propose16_tree_warmed {
+                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, true)?;
+                self.propose16_tree_warmed = true;
+            } else {
+                self.propose16_tree_graph = try_capture_graph(stream, || {
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, true)
+                })?;
+                if let Some(exec) = &self.propose16_tree_graph {
+                    exec.launch(stream)?;
+                } else {
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, true)?;
+                }
+            }
+        } else {
+            self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, true)?;
+        }
+        stream.synchronize()?;
+        out_block.resize(want, 0);
+        self.d_out_block.read(0, bytemuck::cast_slice_mut(&mut out_block[..want]))?;
+        let mut parents = [0u32; 16];
+        if want > 1 {
+            self.d_tree_parents.read(0, bytemuck::cast_slice_mut(&mut parents[1..want]))?;
+        }
+        *out_parents = parents;
+        Ok(want)
     }
 }

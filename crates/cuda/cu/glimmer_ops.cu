@@ -652,6 +652,10 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __
     bool use_rope = (a.split_k_and_flags & 0x20000) != 0;
     bool fused = (a.split_k_and_flags & 0x40000) != 0;
     uint32_t pos = a.frame[0] + (uint32_t)tok;
+    uint32_t rope_pos = pos;
+    if (a.frame[2] != 0) {
+        rope_pos = a.frame[0] + (uint32_t)__popc(a.frame[3 + tok]) - 1u;
+    }
 
     int q_dim = a.n_head * 128;
     int kv_dim = a.n_kv * 128;
@@ -676,7 +680,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __
             float x0 = sm_vec[pair * 2];
             float x1 = sm_vec[pair * 2 + 1];
             float freq = powf(a.rope_base, -(float)(pair * 2) * (1.f / 128.f));
-            float ang = (float)pos * freq;
+            float ang = (float)rope_pos * freq;
             float sn, cs;
             __sincosf(ang, &sn, &cs);
             out_q = ((tid & 1) == 0) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
@@ -707,7 +711,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __
             float x0 = sm_vec[pair * 2];
             float x1 = sm_vec[pair * 2 + 1];
             float freq = powf(a.rope_base, -(float)(pair * 2) * (1.f / 128.f));
-            float ang = (float)pos * freq;
+            float ang = (float)rope_pos * freq;
             float sn, cs;
             __sincosf(ang, &sn, &cs);
             k_rot = ((tid & 1) == 0) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
@@ -1036,8 +1040,10 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_attn_gqa16_tc_part_m16(c
     int t = lane & 3;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
     int base_pos = (int)a.frame[0] + tok_base;
+    bool tree = a.frame[2] != 0;
+    int root = (int)a.frame[0];
 
-    int q_pos_min = base_pos;
+    int q_pos_min = tree ? root : base_pos;
     int q_pos_max = base_pos + n_toks - 1;
     int k_lo_all = (a.n_swa > 0 && q_pos_min + 1 > a.n_swa) ? (q_pos_min + 1 - a.n_swa) : 0;
     int k_hi_all = q_pos_max;
@@ -1077,6 +1083,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_attn_gqa16_tc_part_m16(c
 
     int q_pos_a = base_pos + (q_idx_a / group);
     int q_pos_b = base_pos + (q_idx_b / group);
+    uint32_t anc_a = (tree && q_idx_a < total_q) ? a.frame[3 + tok_base + (q_idx_a / group)] : 0u;
+    uint32_t anc_b = (tree && q_idx_b < total_q) ? a.frame[3 + tok_base + (q_idx_b / group)] : 0u;
     constexpr float LOG2E = 1.4426950408889634074f;
     constexpr float LN2 = 0.6931471805599453094f;
     float q_sc = a.kq_scale * LOG2E;
@@ -1176,7 +1184,10 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_attn_gqa16_tc_part_m16(c
                         int r = c >> 1;
                         int qpos = (r == 0) ? q_pos_a : q_pos_b;
                         bool qok = (r == 0) ? qv_a : qv_b;
-                        bool valid = qok && (kp <= k_hi) && (kp <= qpos) && (a.n_swa <= 0 || (qpos - kp < a.n_swa));
+                        uint32_t ancestors = (r == 0) ? anc_a : anc_b;
+                        int logical = tree ? (root + __popc(ancestors) - 1) : qpos;
+                        bool visible = tree ? (kp < root || (((ancestors >> ((kp - root) & 31)) & 1u) != 0u)) : (kp <= qpos);
+                        bool valid = qok && (kp <= k_hi) && visible && (a.n_swa <= 0 || (logical - kp < a.n_swa));
                         if (!valid) {
                             s[nt][c] = -FLT_MAX;
                         } else {
@@ -3653,6 +3664,124 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_selector_walk(const 
             }
             s_pred_tok = best_cand;
             out_block[1 + step] = (uint32_t)best_cand;
+        }
+        __syncthreads();
+    }
+    lf_pdl_launch();
+}
+
+// D7b. Tree-best-first selector (Glimmer 1.5 DFlash-2 tree verification):
+// p0 = frame (frame[1]=anchor), p1 = h_proj [steps, rank], p2 = pred_book [vocab, rank],
+// p3 = succ_book [vocab, rank], p4 = top_vals [steps, top_k], p5 = top_ids [steps, top_k],
+// p6 = out_toks [1 + steps] (row 0 = anchor), p7 = out_parent [steps] (parent of node i+1),
+// i0 = steps, i1 = rank (256), i2 = top_k, f0 = inverse temperature for path ranking.
+extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const __grid_constant__ GlimmerDf2Args a) {
+    lf_pdl_wait();
+    __shared__ float s_pred_h[256];
+    __shared__ float s_scores[16];
+    __shared__ int32_t s_pred_tok;
+    __shared__ uint32_t depth[16];
+    __shared__ float path_score[16];
+    __shared__ float cutoff[16];
+    __shared__ int best_col[16];
+    __shared__ float warp_val[8];
+    __shared__ int warp_idx[8];
+    float frontier = -FLT_MAX;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    uint32_t steps = (uint32_t)a.i0;
+    uint32_t rank = (uint32_t)a.i1;
+    uint32_t K = (uint32_t)a.i2;
+    float inv_temp = a.f0;
+    const uint32_t* frame = (const uint32_t*)a.p0;
+    const float* h_proj = (const float*)a.p1;
+    const bf16_t* pred_book = (const bf16_t*)a.p2;
+    const bf16_t* succ_book = (const bf16_t*)a.p3;
+    const float* top_v = (const float*)a.p4;
+    const int32_t* top_i = (const int32_t*)a.p5;
+    uint32_t* out_toks = (uint32_t*)a.p6;
+    uint32_t* out_parent = (uint32_t*)a.p7;
+
+    if (tid == 0) {
+        int32_t anc = (int32_t)frame[1];
+        s_pred_tok = anc;
+        out_toks[0] = (uint32_t)anc;
+        depth[0] = 0;
+        path_score[0] = 0.f;
+    }
+    __syncthreads();
+
+    for (uint32_t node = 0; node < steps; ++node) {
+        uint32_t s = depth[node];
+        int32_t pred = s_pred_tok;
+        if ((uint32_t)tid < rank) {
+            float pv = lf_bf(__ldg(pred_book + (int64_t)pred * (int64_t)rank + tid));
+            float hv = h_proj[(int64_t)s * (int64_t)rank + tid];
+            s_pred_h[tid] = pv * hv;
+        }
+        __syncthreads();
+
+        for (int pass = 0; pass < 2; ++pass) {
+            uint32_t k = (uint32_t)(wid + pass * 8);
+            if (k < K) {
+                int32_t cand = top_i[(int64_t)s * (int64_t)K + k];
+                const uint4* sb = (const uint4*)(succ_book + (int64_t)cand * (int64_t)rank);
+                uint4 su = __ldg(sb + lane);
+                const bf16_t* sbp = (const bf16_t*)&su;
+                float dot = 0.f;
+                uint32_t r0 = (uint32_t)lane * 8u;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) dot = fmaf(s_pred_h[r0 + j], lf_bf(sbp[j]), dot);
+                dot = lf_warp_sum(dot);
+                if (lane == 0) s_scores[k] = top_v[(int64_t)s * (int64_t)K + k] + dot;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float bs = -FLT_MAX;
+            uint32_t bk = 0u;
+            for (uint32_t k = 0; k < K; ++k) {
+                if (s_scores[k] > bs) { bs = s_scores[k]; bk = k; }
+            }
+            best_col[node] = (int)bk;
+            float mass = 0.f;
+            for (uint32_t k = 0; k < K; ++k) mass += __expf((s_scores[k] - bs) * inv_temp);
+            cutoff[node] = path_score[node] - __logf(mass);
+        }
+        __syncthreads();
+
+        uint32_t k = (uint32_t)tid & 15u;
+        if ((uint32_t)(tid >> 4) == node && k < K) {
+            int bk = best_col[node];
+            frontier = cutoff[node] + (s_scores[k] - s_scores[bk]) * inv_temp;
+            if (!isfinite(frontier)) frontier = -FLT_MAX;
+        }
+        float value = frontier;
+        int win = tid;
+#pragma unroll
+        for (int off = 16; off; off >>= 1) {
+            float v = __shfl_down_sync(0xffffffffu, value, off);
+            int i = __shfl_down_sync(0xffffffffu, win, off);
+            if (v > value || (v == value && i < win)) { value = v; win = i; }
+        }
+        if (!lane) { warp_val[wid] = value; warp_idx[wid] = win; }
+        __syncthreads();
+        int w = 0;
+#pragma unroll
+        for (int i = 1; i < 8; ++i) if (warp_val[i] > warp_val[w]) w = i;
+        int edge = warp_idx[w];
+        if (tid == edge) {
+            int parent = edge >> 4;
+            uint32_t d = depth[parent];
+            s_pred_tok = top_i[(int64_t)d * (int64_t)K + k];
+            out_toks[1 + node] = (uint32_t)s_pred_tok;
+            out_parent[node] = (uint32_t)parent;
+            depth[1 + node] = d + 1;
+            path_score[1 + node] = frontier;
+            frontier = -FLT_MAX;
         }
         __syncthreads();
     }
