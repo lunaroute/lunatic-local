@@ -69,3 +69,12 @@ The Glimmer CUDA engine previously preferred `>= 40 GiB` VRAM tiers: on a 32 GB 
 - The rented Vast.ai RTX 5090 was capped at **`550 W`** (`nvidia-smi -pl` denied in container; stock default `575 W`); cold prefill and long-context numbers should rise slightly on a stock `575 W` card.
 - `Q8_0` Global KV still uses the older single-buffered `gl_attn_prefill_q8_tc` kernel (only selected on explicit `--kv-q8` or contexts where FP16 does not fit, e.g. `1M`). Rewriting it with a 2-stage async pipeline is the main remaining long-context opportunity.
 - `lunatic-local info` still reports the Metal budget model and does not yet reflect the 32 GB FP16/scratch policy; use live `perf_glimmer`/`serve` VRAM logs for exact budgets.
+
+## 5. Follow-up Optimization Pass (`600 W` RTX 5090, `2026-12-20`)
+
+Added vectorized read-once host-embed loads with exact-order shared staging (`gl_embed_unweighted_rmsnorm_prenorm_q8`, `gl_df2_init_block`), a one-time device-resident DFlash-2 mask embedding row (replacing 15 redundant PCIe reads per propose round), and `min 2` Split-K for large `lm_head` grids. All target/draft outputs are **bit-identical** (`OUTPUT IDENTICAL` vs pre-pass on the LRU prompt; parity `5/5`, `16/16`, quality `20/24`, plain-vs-DFlash `24/24`).
+
+- **`perf_glimmer` standard LRU decode:** **`381.9 tok/s`** (`5.31 tok/round`; propose `2.04 -> 1.81 ms/round`, verify `11.93 -> 11.91 ms/round`).
+- **`perf_glimmer` context sweep (`ctx 135168`, `chunk 4096`):** prefill `13,203` @2K, `12,549` @8K, `10,639` @32K, `6,732 tok/s` @128K (`19.47 s`); DFlash-2+Burst `1,903` @512, `1,708` @2K, `1,642` @8K, `1,456` @32K, `1,008` @128K.
+- **`compare_glimmer.py` 5-trial median:** `code` **`462.1 tok/s`** (`1.108 s`, best 514.6), `prose` **`196.1 tok/s`** (`2.611 s`), `copy` **`773.4 tok/s`** (`0.662 s`).
+- **HTTP:** cold TTFT `80.3 ms` @512, `191.5 ms` @2K, `677.8 ms` @8K (`11,781 tok/s`), `2,995 ms` @32K (`10,442 tok/s`), `18.33 s` @128K (`6,808 tok/s`); warm `32K` `41.3 ms`, `479.3 tok/s` decode.
