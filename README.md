@@ -53,6 +53,7 @@
 | **Intel Arc B390 (Vulkan)** | Decode bandwidth · Qwen3.6 / Flint burst | **103.5 GB/s** · **73–108 tok/s** | **1.26× `llama.cpp`** (`82 GB/s`) · **2.2–2.4×** over plain decode |
 | **AMD RDNA 3.5 (Vulkan)** | Inkling-2-Mini (`UD-IQ4_XS`, 890M) | **657 tok/s** prefill · **24.6–127 tok/s** decode | **3.0× `llama.cpp` ROCm/Vulkan** prefill (`218–232 tok/s`) · **1.56–1.77×** cold decode |
 | **AMD RDNA 3.5 (Vulkan)** | Muse Glimmer 1.5 30B (`Q4_K` + DFlash-2, 890M) | **137.9 tok/s** prefill · **18.57 tok/s** DFlash-2 (`5.34` M=1) | **93.17% of raw DRAM ceiling** (`73.70 / 79.10 GB/s`, `94.15%` verify) · **3.50×** over M=1 |
+| **AMD RDNA 3.5 (Vulkan)** | [Hy-MT3-1.8B (`Q4_K_M`, 890M)](recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) | **1,815 tok/s** prefill · **54.4 tok/s** `c=1` · **286–301 tok/s** `c=16` batched translate | **92.1–93.2% of the DRAM ceiling** (`72.9–73.7 / 79.1 GB/s`) via `Q6KP` + INT8/FP16 WMMA + `LUNATIC_HY_BATCH=16` |
 
 </details>
 
@@ -167,7 +168,7 @@ Have your agent read **[AGENTS.md](AGENTS.md)** (also bundled inside every relea
 | Category | Model Families |
 |---|---|
 | **LLMs & Vision (VLMs)** | Mistral 5 Nano (`nemochonk`, NemoChonk-Nano-95B-A7B on RTX PRO 6000 and Apple Silicon Metal), Qwen 4 (`qwen4exp`), Qwen 3.5 / 3.6 / 3.8 Dense & MoE, NVIDIA Nemotron 3 / 3.5 Hybrid (Nano-4B, Lightning-30B-A3B, Super-120B-A12B), RecursiveSI Flint v1.1, Inkling-2-Mini, Muse Glimmer 1.5 30B *(CUDA `sm_120a`/`sm_86`, Metal & Vulkan RDNA 3.5 / Intel Xe + DFlash-2)* — with native `mmproj` Vision across Metal, CUDA &amp; Vulkan |
-| **Text Translation** | Tencent **Hy-MT3-1.8B** (`hunyuan-dense`, native Apple Silicon Metal + opt-in `LUNATIC_HY_BATCH=16` concurrent batching) |
+| **Text Translation** | Tencent **Hy-MT3-1.8B** (`hunyuan-dense`, native Apple Silicon Metal and Linux Vulkan WMMA/XMX + `Q6KP` screened LM head + opt-in `LUNATIC_HY_BATCH=16` concurrent batching on both Metal and Vulkan) |
 | **Calibrated Decisions** | Dedicated NVIDIA Nemotron-3.5-Decision-8B (`mistral3` bidirectional encoder) **or** reuse any loaded LLM above via `/v1/systemone` &amp; `/v1/decisions` with shared prefix caching (no second model needed) |
 | **Speech-to-Text (ASR)** | Cohere Transcribe 2.0 (w/ cross-attention DTW word timestamps + CJK; **Nano and Full also on x86_64 CPU** with AVX2/FMA/AVX-512 dispatch), NVIDIA Nemotron 3.5 ASR Streaming 0.6B, **NVIDIA Nemotron-3.5-Transcribe-30B-A4B** *(CUDA SpeechLM, transcribe &amp; translate)*, OpenAI Whisper Large v3 / v3-Turbo (transcribe &amp; translate) |
 | **Text-to-Speech (TTS)** | **Qwen3-TTS-12Hz** *(first TTS model support in `lunatic-local`)*: `0.6B` &amp; `1.7B` **Base** (ECAPA-TDNN X-vector voice cloning from a reference WAV) and **CustomVoice** (9 preset voices + `1.7B` style/emotion `instruct`), 24 kHz WAV &amp; chunked streaming PCM, `.ttsc` packed weight cache — native **Apple Silicon Metal 4 &amp; Metal 3** (`q8_0` / `f16`) plus a cross-platform pure-Rust **CPU FP32 oracle** (`--cpu`) |

@@ -32,6 +32,12 @@ impl Config {
             .meta
             .get_str("general.architecture")
             .context("missing general.architecture")?;
+        if arch == "hunyuan-dense" {
+            #[cfg(feature = "vulkan")]
+            return Self::hy_mt3(g);
+            #[cfg(not(feature = "vulkan"))]
+            bail!("unsupported architecture {arch:?}: Hy-MT3 needs the Vulkan or Metal GPU backend");
+        }
         if arch != "qwen35" {
             bail!("unsupported architecture {arch:?}: this engine speaks qwen35 only");
         }

@@ -1406,7 +1406,16 @@ mod tests {
         assert!(entries.iter().any(|e| e.model.id == "qwen35-4b" && e.status.runnable()));
         let hy: Vec<_> = entries.iter().filter(|e| e.model.arch == "hunyuan-dense").collect();
         assert_eq!(hy.len(), 2);
-        assert!(hy.iter().all(|e| e.status.runnable() && e.quant.hardware_ids == ["apple-silicon"]));
+        assert!(hy.iter().all(|e| {
+            e.status.runnable()
+                && e.quant.hardware_ids == ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc"]
+        }));
+        let cuda_host = mock_cuda_pair("Ampere", 24.0, (8, 6), "nvidia-ampere", 1);
+        let cuda_entries = evaluate_fit(&cuda_host, &ProbeOptions::default());
+        assert!(
+            !cuda_entries.iter().any(|e| e.model.arch == "hunyuan-dense"),
+            "Hy-MT3 has no CUDA backend and must not be advertised as runnable on CUDA"
+        );
         assert!(entries.iter().any(|e| e.model.id == "flint-v1.1" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Asr && e.status.runnable()));
         assert!(!entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0"));

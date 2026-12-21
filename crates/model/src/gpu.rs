@@ -962,11 +962,11 @@ impl GpuDecode {
                     let sentinel_p1 = -1.0f32 - (*tok as f32);
                     rec_pushes.push(match which {
                         Dyn::RopeQ => elementwise::push(
-                            elementwise::ROPE, 256, cfg.rope_base, sentinel_p1,
+                            elementwise::ROPE, cfg.head_dim, cfg.rope_base, sentinel_p1,
                             cfg.head_count, cfg.rope_dims, 0,
                         ),
                         Dyn::RopeK => elementwise::push(
-                            elementwise::ROPE, 256, cfg.rope_base, sentinel_p1,
+                            elementwise::ROPE, cfg.head_dim, cfg.rope_base, sentinel_p1,
                             cfg.head_count_kv, cfg.rope_dims, 0,
                         ),
                         Dyn::Append => bytemuck::bytes_of(&AttnPush {
@@ -1092,11 +1092,11 @@ impl GpuDecode {
                 let pos = pos + *tok;
                 dyn_pushes.push(match which {
                     Dyn::RopeQ => elementwise::push(
-                        elementwise::ROPE, 256, self.cfg.rope_base, pos as f32,
+                        elementwise::ROPE, self.cfg.head_dim, self.cfg.rope_base, pos as f32,
                         self.cfg.head_count, self.cfg.rope_dims, 0,
                     ),
                     Dyn::RopeK => elementwise::push(
-                        elementwise::ROPE, 256, self.cfg.rope_base, pos as f32,
+                        elementwise::ROPE, self.cfg.head_dim, self.cfg.rope_base, pos as f32,
                         self.cfg.head_count_kv, self.cfg.rope_dims, 0,
                     ),
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
@@ -2791,11 +2791,11 @@ impl GpuDecode {
                 let pos = pos + tok;
                 dyn_pushes.push(match which {
                     Dyn::RopeQ => elementwise::push(
-                        elementwise::ROPE, 256, self.cfg.rope_base, pos as f32,
+                        elementwise::ROPE, self.cfg.head_dim, self.cfg.rope_base, pos as f32,
                         self.cfg.head_count, self.cfg.rope_dims, 0,
                     ),
                     Dyn::RopeK => elementwise::push(
-                        elementwise::ROPE, 256, self.cfg.rope_base, pos as f32,
+                        elementwise::ROPE, self.cfg.head_dim, self.cfg.rope_base, pos as f32,
                         self.cfg.head_count_kv, self.cfg.rope_dims, 0,
                     ),
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
@@ -2954,6 +2954,9 @@ impl GpuDecode {
 
     /// zero the draft's own attention KV (per-request reset; f16 bytes)
     pub fn reset_draft_kv(&self, gpu: &Gpu) -> Result<()> {
+        if self.mtp.keep.is_empty() || self.mtp.kv_floats == 0 {
+            return Ok(());
+        }
         let zeros = vec![0u8; self.mtp.kv_floats * 2];
         gpu.write_buf(&self.mtp.keep[self.mtp.i_kv], &zeros)?;
         gpu.write_buf(&self.mtp.keep[self.mtp.i_vv], &zeros)?;
@@ -2974,11 +2977,11 @@ impl GpuDecode {
             if let Step::Dyn(_, _, which, _) = st {
                 dyn_pushes.push(match which {
                     Dyn::RopeQ => elementwise::push(
-                        elementwise::ROPE, 256, self.cfg.rope_base, pos as f32,
+                        elementwise::ROPE, self.cfg.head_dim, self.cfg.rope_base, pos as f32,
                         self.cfg.head_count, self.cfg.rope_dims, 0,
                     ),
                     Dyn::RopeK => elementwise::push(
-                        elementwise::ROPE, 256, self.cfg.rope_base, pos as f32,
+                        elementwise::ROPE, self.cfg.head_dim, self.cfg.rope_base, pos as f32,
                         self.cfg.head_count_kv, self.cfg.rope_dims, 0,
                     ),
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
@@ -3312,11 +3315,11 @@ impl GpuDecode {
                 };
                 dyn_pushes.push(match which {
                     Dyn::RopeQ => elementwise::push(
-                        elementwise::ROPE, 256, self.cfg.rope_base, pt as f32,
+                        elementwise::ROPE, self.cfg.head_dim, self.cfg.rope_base, pt as f32,
                         self.cfg.head_count, self.cfg.rope_dims, a2_mrope,
                     ),
                     Dyn::RopeK => elementwise::push(
-                        elementwise::ROPE, 256, self.cfg.rope_base, pt as f32,
+                        elementwise::ROPE, self.cfg.head_dim, self.cfg.rope_base, pt as f32,
                         self.cfg.head_count_kv, self.cfg.rope_dims, a2_mrope,
                     ),
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {

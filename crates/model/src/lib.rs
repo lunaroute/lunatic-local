@@ -26,6 +26,8 @@ pub mod flint_gpu;
 pub mod glimmer_xe;
 #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
 pub mod glimmer_gpu;
+#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+pub mod hunyuan_gpu;
 pub mod forward;
 #[cfg(feature = "vulkan")]
 pub mod gpu;

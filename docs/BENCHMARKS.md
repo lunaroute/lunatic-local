@@ -10,7 +10,7 @@ Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse 
 
 ### Hy-MT3-1.8B translation on Apple Silicon
 
-Use Tencent's [official GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (`hunyuan-dense`, Q4_K_M or Q8_0) with the Metal build. This is a text translation model, not an audio translation endpoint. The server adds Hunyuan role tokens automatically; put the target language and source text in the user message. For repeated translations, keep the instruction and glossary identical and put changing text last. Metal reuses the matching token prefix from the preceding translation; check `usage.prompt_tokens_details.cached_tokens` to see the hit.
+Use Tencent's [official GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (`hunyuan-dense`, Q4_K_M or Q8_0) with the Metal build (it also runs on Vulkan: see [Hy-MT3 throughput on AMD RDNA 3.5](#hy-mt3-throughput-on-amd-rdna-35-vulkan)). This is a text translation model, not an audio translation endpoint. The server adds Hunyuan role tokens automatically; put the target language and source text in the user message. For repeated translations, keep the instruction and glossary identical and put changing text last. Metal reuses the matching token prefix from the preceding translation; check `usage.prompt_tokens_details.cached_tokens` to see the hit.
 
 ```bash
 model=Hy-MT3-1.8B-Q4_K_M.gguf
@@ -46,6 +46,71 @@ Apple M4 (10 GPU cores, 16 GB unified memory), Metal 4 release build, official Q
 | Shared French instruction | 203.70 | 278.31 | 36.6% |
 
 The baseline already batched decode. All 32 output fingerprints matched between these two builds. This comparison does not imply identical wording between batched and single-request inference. For a **single** warm request with batching disabled, the same machine measured 66.86 decode tokens/s at 80 prompt tokens and 55.27 at 3,545 prompt tokens (five-run medians, cached first token excluded).
+
+#### Hy-MT3 throughput on AMD RDNA 3.5 (Vulkan)
+
+The same checkpoints run on Linux Vulkan through `HunyuanGpu` (`crates/model/src/hunyuan_gpu.rs`; step-by-step recipe: [`recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md`](../recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md)):
+- **Single-stream `M = 1` decode**: pre-recorded static `RecordedCmd`, fused cross-layer
+  `FL_OP_RES_ADD_RMSNORM_Q`, 2-heads/WG `FL_OP_QK_NORM_ROPE_KV`, `hunyuan_attn.comp` GQA-4 split-K
+  (one F16 KV row read shared across all four query heads, `LOG2E` + `exp2`, and fused Wave32 `Q8_0`
+  quantization in the split-K merge epilogue), `pipe_kq_single` stride specialization on `Q6_K`
+  `ffn_down`, and **`Q6KP` exact bit-plane screened LM head** (`0` extra VRAM, `100%` bit-exact
+  greedy argmax).
+- **Batched prefill (`HY_PF_CHUNK = 512`) & segmented `eval_logits_batch`**: RDNA3 `16×16×16`
+  `s8×s8→s32` **INT8 WMMA** (`gemm_q8_wmma` + `gemm_kq_wmma`) + `flint_attn_wmma` `OP 2` Causal
+  FlashAttention-2 (with universal 23-format `qwen4_mm` FP16 WMMA/XMX fallback).
+- **Concurrent translation batching (`LUNATIC_HY_BATCH=16`)**: identical contract to Metal — shared
+  instruction/glossary prefixes (`>= 16` tokens across `>= 3` requests) prefill once at `[0..shared)`,
+  remaining prompt suffixes pack into `<= 512`-token INT8 WMMA groups, and lockstep `B = 1..16`
+  decode shares one zero-SLM `M = B` `gemv_{q8,kq}` weight sweep + batched `Q6KP` across active rows
+  with immediate per-row channel close on retirement.
+
+Measured on **AMD Ryzen AI 9 HX 370 w/ Radeon 890M** (`gfx1150`, 16 CUs, `79.10 GB/s` streaming read
+ceiling), RADV `STRIX1` Mesa `1.4.363`, official `Hy-MT3-1.8B-Q4_K_M.gguf`, `--ctx 4096`:
+
+```bash
+# 1. Per-depth cold TTFT/prefill + decode (same harness as Qwen/Flint/Glimmer):
+python3 scripts/rdna_bench.py Hy-MT3-1.8B-Q4_K_M.gguf --depths 128,512,2048 --tokens 48 --runs 2 --task count
+
+# 2. Single-stream warm decode (5-run medians, cached first token excluded):
+./target/release/lunatic-local serve Hy-MT3-1.8B-Q4_K_M.gguf --ctx 4096 --host 127.0.0.1 --port 8080
+python3 scripts/bench_hy_mt3.py --port 8080 --quant Q4_K_M --stream-gbs 79.1 --runs 5 --long
+
+# 3. 16-stream concurrent translation bursts (including HTTP, queueing & prefill):
+LUNATIC_HY_BATCH=16 ./target/release/lunatic-local serve Hy-MT3-1.8B-Q4_K_M.gguf --ctx 4096 --host 127.0.0.1 --port 8080
+python3 scripts/bench_hy_mt3.py --port 8080 --concurrency 16 --runs 3
+python3 scripts/bench_hy_mt3.py --port 8080 --concurrency 16 --same-target --runs 3
+```
+
+| Prompt tokens (`rdna_bench`, 2-run mean) | Cold TTFT | Cold Prefill | Decode (`rdna_bench`) |
+|---:|---:|---:|---:|
+| 98 | **87.6 ms** | **1,119 tok/s** | **53.81 tok/s** |
+| 482 | **266.6 ms** | **1,808 tok/s** *(1,815 best)* | **52.48 tok/s** |
+| 2,018 | **1,194.7 ms** | **1,689 tok/s** *(1,707 best)* | **49.69 tok/s** |
+
+| Warm decode (`bench_hy_mt3 --long`, 5-run median) | Rate | Effective BW | % of `79.1 GB/s` ceiling | Output fingerprint |
+|---|---:|---:|---:|---|
+| 80 prompt tokens (`40` out) | **54.38 tok/s** | **73.4 GB/s** | **92.8%** | `172c7708d71fb592` |
+| 465 prompt tokens (`40` out) | **53.61 tok/s** | **73.7 GB/s** | **93.2%** | `87eb6b5dc102d58e` |
+| 1,785 prompt tokens (`40` out) | **49.88 tok/s** | **72.9 GB/s** | **92.1%** | `87eb6b5dc102d58e` |
+| 3,545 prompt tokens (`40` out) | **46.64 tok/s** | **73.5 GB/s** | **93.0%** | `32bc2ed4399812c7` |
+
+| Concurrent bursts (`LUNATIC_HY_BATCH=16`, 3-run median incl. HTTP & prefill) | Radeon 890M (`79.1 GB/s` ceiling) | Apple M4 ref (`96.4 GB/s` ceiling) |
+|---|---:|---:|
+| Eight target languages (`16 × 40` out) | **286.08 aggregate tok/s** | 241.11 aggregate tok/s |
+| Shared French instruction (`--same-target`, `16 × 40` out) | **300.50 aggregate tok/s** | 278.31 aggregate tok/s |
+
+Segmented `/v1/decisions` (three questions, 297 input tokens) completes in **200.0 ms** cold and
+**105.4 ms** warm (`67` cached tokens).
+
+**Optimization ladder on Radeon 890M (`gfx1150`)** (every stage gated by `hunyuan_vulkan_translation`):
+
+| Stage | TTFT @ 482 | Prefill @ 2,018 | Decode @ 2,018 | Warm @ 465 | `c=16` (`--same-target`) |
+|---|---:|---:|---:|---:|---:|
+| 1. 3-lane `GpuDecode`, scalar `attn.comp` | 6,042 ms | 52 tok/s | 25.06 tok/s | 38.59 tok/s | — |
+| 2. + GQA-4 split-K attention & 8-lane `gemv_q8` sweeps | 2,037 ms | 205 tok/s | 42.11 tok/s | 44.86 tok/s | — |
+| 3. `HunyuanGpu`: static `RecordedCmd` + `Q6KP` + FP16 WMMA prefill | 350.5 ms | 1,350 tok/s | 50.28 tok/s | 52.81 tok/s | 84.86 tok/s |
+| 4. + RDNA3 **INT8 WMMA** prefill + zero-SLM `M=B` batched decode | **265.6 ms** | **1,707 tok/s** | **49.85 tok/s** | **53.61 tok/s** | **300.50 tok/s** |
 
 ### Muse Glimmer 1.5 30B on Apple Silicon
 
@@ -784,6 +849,7 @@ Native Wave32 `16×16×16` FP16 WMMA kernels (`flint_attn_wmma`, `qwen4_mm_wmma`
 | **Flint v1.1** (`Flint-v1.1-NVFP4.gguf`) | **`985.2`** (`pp512`) / **`1,014.2`** (`pp1024`) | **`38.8 t/s`** `c=1` (`36.9 t/s` @ 4K NIAH) · **`87.0 t/s`** `c=16` | **`1.33 s`** / **`1.32 s`** (`61–64%` KV hit) | **+42% faster prefill** than ArifiLabs `llama.cpp` v1.2.2 on Radeon 890M (`708.8`); 4K & 8K NIAH PASS; scales to `~116–130 t/s` `c=1` / `~260–295 t/s` `c=16` / `~4,000+ t/s` `pp2048` on 40-CU Strix Halo (`gfx1151`) — [`recipes/flint-v1.1/flint-v1.1-rdna35.md`](../recipes/flint-v1.1/flint-v1.1-rdna35.md) |
 | **Qwen4-35B-A3B / Swift-Qwen4-35B-A3B** (`UD-IQ4_XS` / `GSQ-RCO-IQ3_S` + zero-copy `mmap` Engram PLE) | **`599.5 t/s`** (`pp512`: `66.5 ms` 30L GDN + `7.1 ms` 10L QSA + `0.99 ms` 40L `moe_sort`) | **`26.91 t/s`** plain (`M=1`) · **`42.26 t/s`** MTP (`M=2`, 100% parity) · **`124.9–131.3 t/s`** `M=8` burst/DFlash2 verify | **`1.24 s`** / **`1.21 s`** (`64%` KV hit, **6.2× faster** vs scalar!) | Full RDNA 3.5 Wave32 WMMA + FP16 GDN + `ReplaySSM` (`batch_m=8`, `19.47 GiB` GPU, `0 GiB` VRAM PLE), single-pass batched `Q6KP`, 128-bit `ivec4`/`uvec4` Q8/Q4_K/Q5_K & 16-lane LDS `IQ3_S`/`IQ3_XXS`; scales to `~70+ t/s` plain / `~110+ t/s` MTP / `~330+ t/s` `M=8` / `~1,500+ t/s` `pp512` on 40-CU Strix Halo (`gfx1151`) — [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md) |
 | **Inkling 2 Mini** (`UD-IQ4_XS`) | **`656.9 t/s`** (`pp2048`) | **`30.9–35.2 t/s`** DSpark · **`203.9 t/s`** `c=48` | **`1.81 s`** / **`1.40 s`** | `LOG2E`/`exp2` + conditional `O`-rescale skip in `ink_attn_prefill_wmma` & `ink_attn` |
+| **Hy-MT3-1.8B** (`Hy-MT3-1.8B-Q4_K_M.gguf`) | **`1,815 t/s`** (`pp512`, INT8 WMMA) · **`1,707 t/s`** (`pp2048`) | **`54.4 t/s`** `c=1` (`46.6 t/s` @ 3.5K) · **`286.1–300.5 t/s`** `c=16` (`LUNATIC_HY_BATCH=16`) | **`0.20 s`** cold / **`0.11 s`** warm | **92.1–93.2% of raw DRAM ceiling** (`72.9–73.7 / 79.10 GB/s`); `Q6KP` screened LM head, GQA-4 split-K, segmented `eval_logits_batch` & shared-prefix batching — [`recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md`](../recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) |
 | **Muse Glimmer 1.5 30B** (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) | **`137.9 t/s`** (`pp512`, INT8 WMMA) | **`5.34 t/s`** plain (`M=1`, `96.7%` DRAM) · **`18.57 t/s`** DFlash-2 (`M=8`, `avg_accept=4.27`, **3.50×** over M=1) · **`16.27 t/s`** live HTTP | supported | **93.17% of raw DRAM ceiling** (`73.70 / 79.10 GB/s`) across full 57-layer speculative step (`14.69 GiB` @ `ctx=32768`, `Q8_0` KV); scales to `~50+ t/s` on 40-CU Strix Halo (`gfx1151`, `230 GB/s`) |
 
 #### Muse Glimmer 1.5 30B + DFlash-2 Bandwidth Breakdown (AMD Radeon 890M `gfx1150`, `79.10 GB/s` raw read)
@@ -808,6 +874,8 @@ Measured with `perf_glimmer --dflash models/Muse-Glimmer-1.5-30B/dflash-Muse-Gli
 | `LUNATIC_ATOMIC_F32` | `0` *(opt-in `1`)* | Set `1` to enable hardware GL2 `atomicAdd` MoE down-projection accumulation in prefill. |
 | `LUNATIC_VK_GFX_QUEUE` | `0` | Set `1` to use the Graphics+Compute queue instead of the dedicated Async Compute (`ACE`) queue. |
 | `LUNATIC_PREFILL_CHUNK` | `auto` (`2048` on ≥24G WMMA) | Override maximum prefill token chunk size. |
+| `LUNATIC_HY_BATCH` | `1` *(opt-in `2..16`)* | Coalesce up to `N` (`2..16`) concurrent greedy Hy-MT3 translation requests into shared-prefix INT8-WMMA prefill + lockstep `M=B` decode. |
+| `LUNATIC_HY_FP16_MM` | `0` | Set `1` to force the universal 23-format `qwen4_mm` FP16 WMMA/XMX prefill path on Hy-MT3 instead of `gemm_{q8,kq}_wmma` INT8 WMMA. |
 
 ## Benchmarks (Intel Panther Lake — Arc B390 iGPU)
 

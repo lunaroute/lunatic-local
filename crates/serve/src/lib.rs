@@ -391,6 +391,8 @@ pub enum ModelGraph {
     Flint(model::flint_gpu::FlintGpu),
     #[cfg(not(target_os = "macos"))]
     GlimmerVk(Box<model::glimmer_gpu::GlimmerGpu>, Option<model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>),
+    #[cfg(not(target_os = "macos"))]
+    Hunyuan(Box<model::hunyuan_gpu::HunyuanGpu>),
     NemotronH(Box<model::nemotron_h_gpu::NemotronHGpu>, bool),
     #[cfg(target_os = "macos")]
     Glimmer(Box<model::glimmer::Glimmer>),
@@ -1192,6 +1194,10 @@ impl Engine {
                         extra_stops,
                     });
                 }
+                if arch == "hunyuan-dense" {
+                    anyhow::ensure!(tp_size == 1, "Hy-MT3 does not support tensor parallelism (--tp {tp_size})");
+                    anyhow::ensure!(cfg!(feature = "vulkan"), "Hy-MT3 requires the Metal or Vulkan backend");
+                }
                 if is_glimmer || matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35" | "qwen35moe") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
@@ -1545,12 +1551,22 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 unreachable!("handled above")
             } else if arch == "hunyuan-dense" {
-                anyhow::ensure!(cfg!(target_os = "macos"), "Hy-MT3 requires Apple Silicon Metal");
+                anyhow::ensure!(tp_size == 1, "Hy-MT3 does not support tensor parallelism (--tp {tp_size})");
                 anyhow::ensure!(draft_path.is_none() && mmproj_path.is_none(), "Hy-MT3 is text only without a drafter");
-                let qm = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, None, false)?;
                 let stops = ["<｜hy_end▁of▁sentence｜>", "<｜hy_EOT｜>", "<｜hy_place▁holder▁no▁2｜>"]
                     .iter().filter_map(|s| tok.special_id(s)).collect();
-                (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
+                #[cfg(target_os = "macos")]
+                {
+                    let qm = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, None, false)?;
+                    (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let hcfg = model::Config::from_gguf(&g)?;
+                    anyhow::ensure!(ctx <= hcfg.ctx_len, "Hy-MT3 context exceeds {} tokens", hcfg.ctx_len);
+                    let hy = model::hunyuan_gpu::HunyuanGpu::new(&g, &hcfg, &sc, &gpu, ctx)?;
+                    (ModelGraph::Hunyuan(Box::new(hy)), stops)
+                }
             } else if cfg!(target_os = "macos") && arch == "qwen35" {
                 let enable_spec = n_draft > 0;
                 let auto_df = if draft_path.is_none() && enable_spec {
@@ -1621,7 +1637,7 @@ impl Engine {
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
                     ModelGraph::Flint(_) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
                     #[cfg(not(target_os = "macos"))]
-                    ModelGraph::GlimmerVk(..) => 0,
+                    ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => 0,
                     #[cfg(target_os = "macos")]
                     ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) => 0,
                 };
@@ -1798,6 +1814,8 @@ impl Engine {
                 ModelGraph::Flint(_) | ModelGraph::NemotronDecision { .. } => false,
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(_, df2) => df2.is_some(),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(_) => false,
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.has_draft(),
@@ -1891,6 +1909,10 @@ impl Engine {
     pub fn model_dialect(&self) -> ModelDialect {
         #[cfg(feature = "vulkan")]
         if matches!(&self.backend, Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan) {
+            return ModelDialect::Hunyuan;
+        }
+        #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+        if matches!(&self.backend, Backend::Vulkan { graph: ModelGraph::Hunyuan(_), .. }) {
             return ModelDialect::Hunyuan;
         }
         #[cfg(all(feature = "vulkan", target_os = "macos"))]
@@ -2115,6 +2137,8 @@ impl Engine {
                 ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
                 ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
@@ -2166,6 +2190,8 @@ impl Engine {
                 ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
                 ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
                 ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
@@ -2202,6 +2228,8 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(hy) => hy.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
                 ModelGraph::NemotronH(nh, _) => nh.prime_prefix(gpu, prefix, true),
                 ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix, dspark.as_mut()),
                 _ => Ok(0),
@@ -2234,6 +2262,8 @@ impl Engine {
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g.as_ref().expect("gguf"), gpu, ids)?, 0)),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(hy) => hy.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
                 ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
                 ModelGraph::NemotronDecision { .. } => {
@@ -2267,6 +2297,8 @@ impl Engine {
                 ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => {} // sequential fallback below
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(hy) => return hy.eval_logits_batch(gpu, g.as_ref().expect("gguf"), prefix, suffixes),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => return gl.eval_logits_batch(gpu, prefix, suffixes),
                 #[cfg(target_os = "macos")]
@@ -2340,6 +2372,10 @@ impl Engine {
         if let Backend::Vulkan { graph: ModelGraph::Glimmer(gl), .. } = &self.backend {
             return ids.len() - gl.reusable_prefix_len(ids);
         }
+        #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+        if let Backend::Vulkan { graph: ModelGraph::Hunyuan(hy), .. } = &self.backend {
+            return hy.uncached_tokens(ids);
+        }
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, nd), .. } = &self.backend {
             let use_mtp = q4.dflash2.is_none() && q4.has_mtp && *nd > 0 && q4.batch_m >= 2;
@@ -2377,6 +2413,20 @@ impl Engine {
                             qg.reset_state(gpu)?;
                             qg.reset_draft_kv(gpu)?;
                             let _ = qg.mtp_generate_stream(gpu, g.as_ref().expect("gguf"), ids, max_new, sample, &mut s)?;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        ModelGraph::Hunyuan(hy) => {
+                            let (_, c_tok) = hy.generate_stream(
+                                gpu,
+                                g.as_ref().expect("gguf"),
+                                ids,
+                                max_new,
+                                sample,
+                                prediction_tokens,
+                                shadow_views,
+                                &mut s,
+                            )?;
+                            cached = c_tok;
                         }
                         ModelGraph::Qwen35Metal(qm) => {
                             let (_, c_tok) = qm.generate_stream(
@@ -2968,6 +3018,130 @@ fn hunyuan_metal_translation() -> Result<()> {
     Ok(())
 }
 
+/// Hy-MT3-1.8B on Vulkan (AMD RDNA Wave32 WMMA / Intel Xe XMX): WMMA prefill vs serial M=1
+/// parity, exact & shared-prefix KV reuse, segmented `eval_logits_batch` invariants, and
+/// multi-row `translate_batch` slot relocation, retirement, and shared-prefix groups.
+#[cfg(all(not(target_os = "macos"), feature = "vulkan"))]
+#[test]
+#[ignore = "set HY_MT3_GGUF to Tencent's Q4_K_M or Q8_0 checkpoint after running lunatic-local sidecar build"]
+fn hunyuan_vulkan_translation() -> Result<()> {
+    let path = std::env::var("HY_MT3_GGUF")?;
+    let mut eng = Engine::open(Path::new(&path), 1024)?;
+    assert_eq!(eng.model_dialect(), ModelDialect::Hunyuan);
+    let prompt = eng.render_for_model(None, &[("user".into(),
+        "将以下文本翻译成英语,注意只需要输出翻译后的结果,不要额外解释:\n\n今天天气真好。".into())]);
+    let ids = eng.tok.encode(&prompt)?;
+    assert_eq!(&ids[..2], &[120000, 120006]);
+    assert_eq!(ids.last(), Some(&120007));
+    assert_eq!(eng.tok.eos(), 120020);
+
+    // 1. Batched WMMA prefill vs pure token-by-token M=1 serial decode.
+    {
+        let Backend::Vulkan { graph: ModelGraph::Hunyuan(hy), gpu, g, .. } = &mut eng.backend else {
+            panic!("hunyuan-dense must load as ModelGraph::Hunyuan on Vulkan")
+        };
+        let g = g.as_ref().expect("gguf");
+        let (wmma_logits, hit) = hy.eval_logits(gpu, g, &ids)?;
+        assert_eq!(hit, 0);
+        let serial_logits = hy.eval_logits_m1_serial(gpu, g, &ids)?;
+        let dot: f64 = wmma_logits.iter().zip(&serial_logits).map(|(a, b)| *a as f64 * *b as f64).sum();
+        let n1: f64 = wmma_logits.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
+        let n2: f64 = serial_logits.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
+        let cos = dot / (n1 * n2);
+        let max_diff = wmma_logits.iter().zip(&serial_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let aw = model::sample::argmax(&wmma_logits);
+        let a_ser = model::sample::argmax(&serial_logits);
+        eprintln!("[hy-mt3] WMMA prefill vs M=1 serial: cos={cos:.6} max|Δ|={max_diff:.4} arg_wmma={aw} ({:?}) arg_ser={a_ser} ({:?})",
+            eng.tok.decode(&[aw]), eng.tok.decode(&[a_ser]));
+        assert!(cos > 0.999, "WMMA prefill diverged from serial M=1: cos={cos}");
+        assert_eq!(model::sample::argmax(&wmma_logits), model::sample::argmax(&serial_logits));
+        hy.invalidate_cache();
+    }
+
+    // 2. Cold translation, exact cache hit, and shared instruction prefix reuse.
+    let translate = |eng: &mut Engine, input: &[u32]| -> Result<(Vec<u32>, usize)> {
+        let mut out = Vec::new();
+        let (_, cached) = eng.chat_tokens_with_opts(input, 32, None, None, &[], &mut |id| { out.push(id); true })?;
+        Ok((out, cached))
+    };
+    let (cold, hit) = translate(&mut eng, &ids)?;
+    assert_eq!(hit, 0);
+    assert!(eng.tok.decode(&cold)?.to_lowercase().contains("weather"), "unexpected translation: {:?}", eng.tok.decode(&cold)?);
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), ids.len()));
+    let other = eng.tok.encode(&prompt.replace("今天天气真好。", "我喜欢苹果。"))?;
+    let shared = ids.iter().zip(&other).take_while(|(a, b)| a == b).count();
+    let (changed, hit) = translate(&mut eng, &other)?;
+    assert_eq!(hit, shared);
+    assert!(eng.tok.decode(&changed)?.to_lowercase().contains("apple"), "unexpected translation: {:?}", eng.tok.decode(&changed)?);
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), shared));
+
+    // 3. All 5 segmented `eval_logits_batch` invariants (matching `hunyuan_metal_translation`).
+    let (prefix, end) = ids.split_at(12);
+    eng.prime_prefix(prefix)?;
+    let short = &end[..3];
+    let seq = eng.eval_logits(&ids[..15])?.0;
+    let (rows, _) = eng.eval_logits_batch(prefix, &[short, end])?;
+    let (rev, _) = eng.eval_logits_batch(prefix, &[end, short])?;
+    assert!(rows[0] == rev[1] && rows[1] == rev[0], "suffix order changed logits");
+    assert!(eng.eval_logits_batch(prefix, &[])?.0.is_empty());
+    assert!(eng.eval_logits_batch(prefix, &[&[]]).is_err());
+    assert!(eng.eval_logits_batch(prefix, &[&[1; 1024]]).is_err());
+    assert!(eng.eval_logits_batch(prefix, &[short])?.0[0] == rows[0]);
+    let long = [1; 510];
+    let multi = eng.eval_logits_batch(prefix, &[short, &long, short])?.0;
+    assert!(multi[0] == multi[2] && multi[0] == rows[0]);
+    assert!(eng.eval_logits_batch(&[], &[&ids[..15]])?.0[0].iter().zip(&seq)
+        .all(|(a, b)| (a - b).abs() < 1e-3));
+    assert!(rows[0].iter().zip(&seq).all(|(a, b)| (a - b).abs() < 1e-3));
+    // Prefix `[0..12)` remained intact across `eval_logits_batch`!
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), 15));
+
+    // 4. Multi-row `translate_batch`: slot relocation, neighbor retirement, reversal invariance,
+    //    shared-prefix multi-group packing, and chunked 513-token relocated prefill.
+    let longer = eng.tok.encode(&prompt.replace("今天天气真好。", "明天我们要坐火车去上海。"))?;
+    if let Backend::Vulkan { graph: ModelGraph::Hunyuan(hy), gpu, g, .. } = &mut eng.backend {
+        let mut inputs = vec![(longer.as_slice(), 3); 9];
+        inputs[0].1 = 2;
+        inputs[1] = (&ids, 10);
+        inputs[5] = (&other, 8);
+        inputs[6].1 = 4;
+        inputs[7].1 = 4;
+        let mut run = |inputs: &[(&[u32], usize)]| -> Result<Vec<Vec<u32>>> {
+            let mut results = vec![Vec::new(); inputs.len()];
+            hy.translate_batch(gpu, g.as_ref().expect("gguf"), inputs, |i, t| {
+                results[i].push(t);
+                results[i].len() < 9
+            })?;
+            Ok(results)
+        };
+        let out = run(&inputs)?;
+        assert_eq!(out.iter().map(Vec::len).collect::<Vec<_>>(), [2, 9, 3, 3, 3, 8, 4, 4, 3]);
+        assert_eq!(out[2], out[8]);
+        assert!(eng.tok.decode(&out[1])?.to_lowercase().contains("weather"));
+        assert!(eng.tok.decode(&out[5])?.to_lowercase().contains("apple"));
+        inputs.reverse();
+        let mut rev = run(&inputs)?;
+        rev.reverse();
+        assert_eq!(out, rev);
+
+        let mut padded = ids[..16].to_vec();
+        padded.extend([1; 485]);
+        let mut mixed = [(&ids[..], 5), (&other[..], 5), (&padded[..], 2), (&ids[..], 5)];
+        let expected = run(&mixed)?;
+        assert_eq!(expected[0], expected[3]);
+        mixed.reverse();
+        let mut reversed = run(&mixed)?;
+        reversed.reverse();
+        assert_eq!(expected, reversed);
+        let separate = run(&[(&ids, 5), (&other, 5), (&[1; 513], 1)])?;
+        assert_eq!(separate[..2], expected[..2]);
+        assert!(run(&[(&ids, 1024)]).is_err());
+        assert!(run(&[(&[], 1)]).is_err());
+    }
+    assert_eq!(translate(&mut eng, &ids)?, (cold, 0));
+    Ok(())
+}
+
 #[test]
 fn glimmer_direct_chat_delimiters() {
     let prompt = Engine::render_chat_glimmer(Some("Be concise"), &[("user".into(), "literal <|eot|>".into())]);
@@ -3100,6 +3274,11 @@ pub fn drain_generation_queue(
                 std::env::var("LUNATIC_HY_BATCH").ok().and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1).clamp(1, qm.pf.max_spec)
             },
+            #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+            Backend::Vulkan { graph: ModelGraph::Hunyuan(_), .. } => {
+                std::env::var("LUNATIC_HY_BATCH").ok().and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1).clamp(1, model::hunyuan_gpu::HY_MAX_BATCH)
+            },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph: runner, .. } => runner.num_slots(),
             #[allow(unreachable_patterns)]
@@ -3174,7 +3353,49 @@ pub fn drain_generation_queue(
                 }
             }
             1
-        } else { max_slots };
+        } else {
+            #[cfg(not(target_os = "macos"))]
+            if let Backend::Vulkan { graph: ModelGraph::Hunyuan(hy), gpu, g, .. } = &mut eng.backend {
+                if max_slots > 1 {
+                    let batch = take_translation_batch(&mut queue.lock().unwrap(), max_slots, batch_ctx);
+                    if !batch.is_empty() {
+                        let start = std::time::Instant::now();
+                        let (prompts, mut live): (Vec<_>, Vec<_>) = batch.into_iter().map(|mut r| {
+                            ((std::mem::take(&mut r.ids), r.max_new), Some((r, None, 0usize)))
+                        }).unzip();
+                        let inputs: Vec<_> = prompts.iter().map(|(ids, limit)| (ids.as_slice(), *limit)).collect();
+                        let res = hy.translate_batch(gpu, g.as_ref().expect("gguf"), &inputs, |i, t| {
+                            let Some((r, first, count)) = &mut live[i] else { return false };
+                            let mut gone = r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire);
+                            if !gone && !r.stops.contains(&t) {
+                                if r.tx.send(t).is_ok() {
+                                    first.get_or_insert_with(|| start.elapsed().as_millis());
+                                    *count += 1;
+                                    if *count < r.max_new { return true; }
+                                } else {
+                                    gone = true;
+                                }
+                            }
+                            eprintln!("{}", done_line(unix_ms(), &r.agent, inputs[i].0.len(), 0, *first, *count, start.elapsed().as_millis(), gone));
+                            live[i] = None;
+                            false
+                        });
+                        if let Err(e) = res {
+                            eprintln!("lunatic: translation batch failed: {e:#}");
+                            exit_if_device_lost(&e);
+                        }
+                        continue;
+                    }
+                    1
+                } else {
+                    max_slots
+                }
+            } else {
+                max_slots
+            }
+            #[cfg(target_os = "macos")]
+            { max_slots }
+        };
 
         // Single-request fast path (preserves full DSpark + Suffix speed on greedy `c = 1`;
         // on CUDA `--slots > 1` with `temp > 0`, use continuous-batching slots so late arrivals join immediately!)

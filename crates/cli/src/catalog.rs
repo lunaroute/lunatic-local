@@ -202,6 +202,13 @@ const BLACKWELL_AND_APPLE_HW: &[&str] = &[
     "nvidia-dgx-spark",
 ];
 
+const METAL_AND_VULKAN_HW: &[&str] = &[
+    "apple-silicon",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "intel-arc",
+];
+
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
@@ -648,15 +655,15 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: false,
-        features: "Text translation via chat, native Metal, tied embeddings",
+        features: "Text translation via chat, packed 128-wide Q without gate, tied embeddings, Metal & Vulkan WMMA prefill + LUNATIC_HY_BATCH=16 concurrent batching",
         quants: &[
             QuantEntry {
                 name: "Q4_K_M", weights_gib: 1.26, recommended: true, min_tp: 1,
-                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+                hardware_ids: METAL_AND_VULKAN_HW, notes: "tencent/Hy-MT3-1.8B-GGUF",
             },
             QuantEntry {
                 name: "Q8_0", weights_gib: 1.78, recommended: false, min_tp: 1,
-                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+                hardware_ids: METAL_AND_VULKAN_HW, notes: "tencent/Hy-MT3-1.8B-GGUF",
             },
         ],
     },
