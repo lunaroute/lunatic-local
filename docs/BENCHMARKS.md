@@ -47,6 +47,10 @@ Apple M4 (10 GPU cores, 16 GB unified memory), Metal 4 release build, official Q
 
 The baseline already batched decode. All 32 output fingerprints matched between these two builds. This comparison does not imply identical wording between batched and single-request inference. For a **single** warm request with batching disabled, the same machine measured 66.86 decode tokens/s at 80 prompt tokens and 55.27 at 3,545 prompt tokens (five-run medians, cached first token excluded).
 
+#### Hy-MT3 throughput on Intel Arc B390 (Vulkan)
+
+[Q4_K_M measurements and reproduction](../recipes/hy-mt3-1.8b/hy-mt3-1.8b-arc-b390.md) at `--ctx 4096`: cached, seeded single-request sampling improved from 54.65 to 66.48 tok/s at 80 input tokens and from 49.31 to 58.83 tok/s at 1,785. The CPU reads a full vocabulary row for sampling, but only token IDs for greedy translation. No greedy or batch speedup claimed.
+
 #### Hy-MT3 throughput on AMD RDNA 3.5 (Vulkan)
 
 The same checkpoints run on Linux Vulkan through `HunyuanGpu` (`crates/model/src/hunyuan_gpu.rs`; step-by-step recipe: [`recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md`](../recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md)):
