@@ -116,6 +116,18 @@ def best_mapping(ref_active, hyp_active):
     return {int(c): int(r) for r, c in zip(rows, cols) if overlap[r, c] > 0}
 
 
+def complete_mapping(mapping, ref_probs, hyp_probs):
+    """mapping extended to a full slot permutation: leftover hyp slots go to leftover ref slots by least summed
+    |prob difference|. best_mapping drops slots that never cross the threshold; their probabilities still count."""
+    left_ref = [r for r in range(ref_probs.shape[1]) if r not in mapping.values()]
+    left_hyp = [h for h in range(hyp_probs.shape[1]) if h not in mapping]
+    if left_ref and left_hyp:
+        cost = np.abs(ref_probs[:, left_ref, None] - hyp_probs[:, None, left_hyp]).sum(axis=0)
+        rows, cols = linear_sum_assignment(cost)
+        mapping = {**mapping, **{left_hyp[c]: left_ref[r] for r, c in zip(rows, cols)}}
+    return mapping
+
+
 def frame_agreement(ref_probs, hyp_probs, threshold=0.5):
     n = min(len(ref_probs), len(hyp_probs))
     ref_probs, hyp_probs = ref_probs[:n], hyp_probs[:n]
@@ -124,11 +136,12 @@ def frame_agreement(ref_probs, hyp_probs, threshold=0.5):
     num_slots = ref_probs.shape[1]
     mapped_active = np.zeros((n, num_slots + hyp_probs.shape[1]), bool)
     mapped_probs = np.zeros_like(ref_probs)
+    full_mapping = complete_mapping(mapping, ref_probs, hyp_probs)
+    for hyp_slot, target in full_mapping.items():
+        mapped_probs[:, target] = hyp_probs[:, hyp_slot]
     for hyp_slot in range(hyp_probs.shape[1]):
         target = mapping.get(hyp_slot, num_slots + hyp_slot)
         mapped_active[:, target] |= hyp_active[:, hyp_slot]
-        if target < num_slots:
-            mapped_probs[:, target] = hyp_probs[:, hyp_slot]
     ref_padded = np.concatenate([ref_active, np.zeros((n, hyp_probs.shape[1]), bool)], axis=1)
     speech = ref_padded.any(axis=1) | mapped_active.any(axis=1)
     same = (ref_padded == mapped_active).all(axis=1)

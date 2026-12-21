@@ -10,7 +10,7 @@ Python 3.13, transformers 5.27.1 (the first release with `nemotron3_diarization`
 
 ```bash
 python3.13 -m venv .venv
-.venv/bin/pip install torch transformers==5.27.1 numpy scipy safetensors soundfile pyannote.metrics
+.venv/bin/pip install torch transformers==5.27.1 numpy scipy safetensors soundfile pyannote.metrics pyarrow
 export NEMOTRON_DIAR_DIR=/path/to/nemotron-3-diarization   # config.json, model.safetensors, processor_config.json
 ```
 
@@ -54,7 +54,19 @@ and `meta.json` (the reference run's settings). The arrays are `probs` (`[T, 8]`
 `num_steps`, and per step `step{i:05d}_*` as in the step dump below. A float64 scalar (`frame_s`,
 `offset_s`) is stored as f32.
 
-AMI audio for `ami/wav` comes from `ami_extract.py ami/ihm/test-00000-of-00003.parquet ami/rttm ami/wav`.
+Where the inputs under `$NEMOTRON_DIAR_DATA` come from (the download commands are not run by any script here):
+
+- `ami/ihm/test-00000-of-00003.parquet`: Hugging Face dataset `diarizers-community/ami`, config `ihm`, test split,
+  shard 0 (`huggingface-cli download diarizers-community/ami --repo-type dataset --include 'ihm/test-00000-*'`).
+- `ami/rttm/*.rttm`: the forced-alignment RTTMs of the GitHub repository `nttcslab-sp/diar-forced-alignment`
+  (one `<meeting id>.rttm` per meeting, for example `EN2002b.rttm`).
+- `ami/wav/EN2002b.wav`: `ami_extract.py ami/ihm/test-00000-of-00003.parquet ami/rttm ami/wav`.
+- `yt/WhXPEmdNRpA.wav`: YouTube video `WhXPEmdNRpA`, fetched with `yt-dlp -x --audio-format wav` and converted with
+  `ffmpeg -i in.wav -ar 16000 -ac 1 WhXPEmdNRpA.wav`.
+- `nat-reference-16k.wav`: a private 31 s single-speaker voice memo, so you cannot download it. Any single-speaker
+  16 kHz mono recording of at least 10 s can stand in: save it as `$NEMOTRON_DIAR_DATA/nat-reference-16k.wav`
+  (`make_refs.sh` reads that path, and only its first 10 s). The Rust tests compare against whatever reference the
+  builder produced, so the stand-in only changes what `memo10s` contains.
 
 ## Parity workflow
 
@@ -67,6 +79,7 @@ AMI audio for `ami/wav` comes from `ami_extract.py ami/ihm/test-00000-of-00003.p
 # free-running comparison and accuracy
 ./run_reference.py clip.wav --device mps --dtype f16 --out clip.f16.npz
 ./score.py agree clip.f32.npz clip.f16.npz
+./score.py agree clip.f32.npz clip.f32.npz    # self-check: agreement 100%, max |dprob| 0.0000
 ./score.py der --pair clip.rttm clip.f32.npz
 ```
 
