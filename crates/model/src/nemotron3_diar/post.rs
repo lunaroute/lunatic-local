@@ -85,18 +85,29 @@ pub fn extract_segments(probs: &[[f32; 8]], frame_s: f64, threshold: f32) -> Vec
 }
 
 /// Segment the probabilities, drop slots with under `min_speaker_s` seconds of speech in the whole file and
-/// number the rest in order of first appearance.
+/// number the rest in order of first appearance. When no slot reaches `min_speaker_s` but some slot has speech,
+/// the slot with the most speech is kept (a short clip still has its speaker); pure silence gives none.
 pub fn finalize(probs: Vec<[f32; 8]>, opts: &DiarOptions, timing: DiarTiming) -> DiarResult {
     let raw = extract_segments(&probs, FRAME_S, opts.threshold);
     let mut speech = [0.0f64; N_SPK];
     for &(slot, s, e) in &raw {
         speech[slot] += e - s;
     }
+    let mut keep_only: Option<usize> = None;
+    if !speech.iter().any(|&x| x >= opts.min_speaker_s) {
+        let mut best = 0.0f64;
+        for (slot, &x) in speech.iter().enumerate() {
+            if x > best {
+                best = x;
+                keep_only = Some(slot);
+            }
+        }
+    }
     let mut slot_speaker = [None; N_SPK];
     let mut n_speakers = 0;
     let mut segments = Vec::new();
     for &(slot, s, e) in &raw {
-        if speech[slot] < opts.min_speaker_s {
+        if keep_only.map_or(speech[slot] < opts.min_speaker_s, |k| slot != k) {
             continue;
         }
         let spk = *slot_speaker[slot].get_or_insert_with(|| {

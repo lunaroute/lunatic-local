@@ -23,9 +23,21 @@ pub struct Labelled {
 /// whole clip when there are none.
 pub fn label_words(text: &str, tm: &CohereTiming, diar: &DiarResult) -> Labelled {
     let words = if tm.words.is_empty() { estimate_word_timestamps(text, 0.0, tm.audio_s) } else { tm.words.clone() };
-    let speakers = assign_speakers(&words, diar, LABEL_THRESHOLD);
+    let mut speakers = assign_speakers(&words, diar, LABEL_THRESHOLD);
+    let mut n_speakers = diar.n_speakers;
+    // Words but nobody found to attribute them to (a short or odd clip): one speaker, A.
+    if !words.is_empty() && speakers.iter().all(|s| s.is_none()) {
+        speakers = vec![Some(0); words.len()];
+        n_speakers = n_speakers.max(1);
+    }
     let turns = speaker_turns(&words, &speakers);
-    Labelled { words, speakers, turns, n_speakers: diar.n_speakers, diar_ms: diar.timing.total_ms }
+    // Each word carries its turn's speaker, so words and turns always agree.
+    for t in &turns {
+        for s in &mut speakers[t.words.clone()] {
+            *s = t.speaker;
+        }
+    }
+    Labelled { words, speakers, turns, n_speakers, diar_ms: diar.timing.total_ms }
 }
 
 fn round3(x: f64) -> f64 {
@@ -33,7 +45,8 @@ fn round3(x: f64) -> f64 {
 }
 
 fn speaker_json(s: Option<usize>) -> Value {
-    s.map_or(Value::Null, |i| Value::String(speaker_letter(i)))
+    // Words and turns always have a speaker once there are words; `A` only backs the empty edge.
+    Value::String(speaker_letter(s.unwrap_or(0)))
 }
 
 fn turn_text(l: &Labelled, t: &Turn) -> String {
@@ -69,8 +82,7 @@ pub fn format_diarized_json(text: &str, tm: &CohereTiming, l: &Labelled) -> Stri
                 "id": format!("seg_{i}"),
                 "start": t.start,
                 "end": t.end,
-                // OpenAI's schema needs a string; a turn has no speaker only when the diarizer found nobody.
-                "speaker": t.speaker.map_or_else(|| "unknown".to_string(), speaker_letter),
+                "speaker": speaker_json(t.speaker),
                 "text": turn_text(l, t),
             })
         })
@@ -139,7 +151,7 @@ pub fn format_verbose_json_diarized(
 pub fn format_speaker_text(l: &Labelled) -> String {
     l.turns
         .iter()
-        .map(|t| format!("Speaker {}: {}", t.speaker.map_or_else(|| "?".to_string(), speaker_letter), turn_text(l, t)))
+        .map(|t| format!("Speaker {}: {}", speaker_letter(t.speaker.unwrap_or(0)), turn_text(l, t)))
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -149,6 +161,7 @@ mod tests {
     use super::*;
     use crate::asr_http::format_transcription_response_with_opts;
     use lunatic_asr::{DiarTiming, Segment};
+    use lunatic_asr::assign_speakers;
     use std::collections::BTreeSet;
 
     fn keys(v: &Value) -> BTreeSet<String> {
@@ -273,17 +286,59 @@ mod tests {
 
     #[test]
     fn estimated_words_still_labelled() {
+        // Estimated word times over 2 s: hello 0-0.625, there 0.625-1.25, hi 1.25-1.5, back 1.5-2.0.
+        // Speaker A talks 0-0.1 s and B 1.9-2.0 s, so "there" is more than 0.5 s from any segment and gets
+        // no speaker from the diarizer; it must still carry its turn's letter.
+        let mut probs = vec![[0.0f32; 8]; 200];
+        for p in &mut probs[0..10] {
+            p[0] = 0.9;
+        }
+        for p in &mut probs[190..200] {
+            p[1] = 0.9;
+        }
+        let mut slot_speaker = [None; 8];
+        slot_speaker[0] = Some(0);
+        slot_speaker[1] = Some(1);
+        let d = DiarResult {
+            frame_s: 0.01,
+            probs,
+            slot_speaker,
+            segments: vec![
+                Segment { speaker: 0, start: 0.0, end: 0.1 },
+                Segment { speaker: 1, start: 1.9, end: 2.0 },
+            ],
+            n_speakers: 2,
+            timing: DiarTiming::default(),
+        };
         let tm = tm_words(&[], 2.0, false);
-        let d = diar(100, 100, 2);
         let text = "hello there hi back";
+        let raw = assign_speakers(&estimate_word_timestamps(text, 0.0, 2.0), &d, 0.5);
+        assert_eq!(raw[1], None, "setup: 'there' has no speaker from the diarizer");
         let l = label_words(text, &tm, &d);
         assert_eq!(l.words.len(), 4);
-        assert!(l.speakers.iter().all(|s| s.is_some()), "{:?}", l.speakers);
         let v: Value =
             serde_json::from_str(&format_verbose_json_diarized(text, &tm, None, Task::Transcribe, false, &l)).unwrap();
         assert_eq!(v["timestamps_exact"], false);
-        assert_eq!(v["words"].as_array().unwrap().len(), 4);
-        assert!(v["words"].as_array().unwrap().iter().all(|w| w["speaker"].is_string()));
+        let letters: Vec<&str> = v["words"].as_array().unwrap().iter().map(|w| w["speaker"].as_str().unwrap()).collect();
+        assert_eq!(letters, ["A", "A", "B", "B"]);
+        let segs = v["segments"].as_array().unwrap();
+        assert_eq!(segs[0]["text"], "hello there");
+        assert_eq!(segs[0]["speaker"], "A");
+    }
+
+    #[test]
+    fn words_without_any_speaker_are_labelled_a() {
+        let tm = tm_words(&[("hello", 0.0, 0.5), ("there", 0.5, 1.0)], 1.0, true);
+        let d = diar(0, 0, 0);
+        let l = label_words("hello there", &tm, &d);
+        assert_eq!(l.n_speakers, 1);
+        assert_eq!(l.turns.len(), 1);
+        let v: Value = serde_json::from_str(&format_diarized_json("hello there", &tm, &l)).unwrap();
+        assert_eq!(v["speakers"], 1);
+        assert_eq!(v["segments"][0]["speaker"], "A");
+        assert_eq!(v["segments"][0]["text"], "hello there");
+        assert_eq!(v["words"][1]["speaker"], "A");
+        assert_eq!(format_speaker_text(&l), "Speaker A: hello there");
     }
 
     #[test]

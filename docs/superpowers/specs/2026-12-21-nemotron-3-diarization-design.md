@@ -192,7 +192,8 @@ description of the speech engines; this choice replaces it.
 - Output: `DiarResult { frame_s: 0.01, probs: Vec<[f32; 8]>, segments: Vec<Segment
   { speaker, start, end }> , timing }`. Segments use the reference post-processing
   (`extract_speaker_dict`, threshold 0.5). Slots with under 5 s of speech in the whole
-  file are then dropped (`--min-speaker-s`, default 5). In the spike, multi-speaker files
+  file are then dropped (`--min-speaker-s`, default 5), unless no slot reaches it, in which
+  case the slot with the most speech is kept (pure silence gives no speakers). In the spike, multi-speaker files
   produced spurious slots of at most 3.5 s (2 of 11 files) and the smallest real speaker
   had 8.2 s; dropping them moved pooled AMI DER from 8.46% to 8.44%. Two cases are thin
   evidence, so 5 s is a starting value. The remaining slots are lettered A, B, … in order
@@ -206,7 +207,10 @@ description of the speech engines; this choice replaces it.
   with the largest summed probability over the word's span. A word with no speaker above
   threshold in its span takes the nearest speech segment's speaker within 0.5 s, otherwise
   none.
-- Speaker turns are consecutive words with the same speaker.
+- Speaker turns are consecutive words with the same speaker. A word with no speaker joins the
+  turn before it (or the next turn when it comes first). In responses each word carries its
+  turn's speaker, so words and turns agree. A transcript with words where no word has a
+  speaker is labelled A throughout, and `speakers` is 1.
 - Measured with this rule (spike A1, A6): Cohere's word starts fall a median 110–200 ms
   from the reference speaker change, p90 312–522 ms, with no bias either way, and word
   agreement with AssemblyAI is 98.89–99.79%. Some Cohere words stretch across pauses (up

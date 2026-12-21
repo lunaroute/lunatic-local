@@ -284,6 +284,24 @@ fn small_slots_dropped_and_letters_follow_first_appearance() {
 }
 
 #[test]
+fn short_clip_keeps_its_main_speaker() {
+    let opts = DiarOptions::default();
+    // 3 s of one slot, under the 5 s minimum: still one speaker
+    let r = finalize(frames(400, &[(4, 0.0, 3.0, 0.9)]), &opts, DiarTiming::default());
+    assert_eq!((r.n_speakers, r.segments.len()), (1, 1));
+    assert_eq!(r.slot_speaker[4], Some(0));
+    // two short slots (3 s and 1 s): only the one with the most speech is kept
+    let r = finalize(frames(600, &[(2, 0.0, 1.0, 0.9), (6, 1.0, 4.0, 0.9)]), &opts, DiarTiming::default());
+    assert_eq!(r.n_speakers, 1);
+    assert_eq!(r.slot_speaker[6], Some(0));
+    assert_eq!(r.slot_speaker[2], None);
+    assert_eq!(r.segments.len(), 1);
+    // silence gives none
+    let r = finalize(frames(300, &[]), &opts, DiarTiming::default());
+    assert_eq!((r.n_speakers, r.segments.len()), (0, 0));
+}
+
+#[test]
 fn segments_match_reference_tool() {
     let Ok(root) = std::env::var("NEMOTRON_DIAR_REF") else {
         eprintln!("skip: NEMOTRON_DIAR_REF not set");
