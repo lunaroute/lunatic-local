@@ -192,20 +192,26 @@ impl NemotronHRunner {
         let e = cfg.n_embd as usize;
         let syncs_per_step = cfg.n_trunk_layers as i32 + 4;
         let ctxs = [Context::primary(&devices[0])?, Context::primary(&devices[1])?];
-        let slot_elems = chunk.max(4).saturating_mul(e).max(128);
-        let comm = GlimmerTpComm::open(&ctxs, slot_elems, slot_elems, syncs_per_step)?;
+        let bulk_slot = chunk.max(16).saturating_mul(e).max(128);
+        let small_slot = if crate::runner::env_flag("NH_TP_F32") {
+            bulk_slot
+        } else {
+            16usize.saturating_mul(e).max(128)
+        };
+        let comm = GlimmerTpComm::open(&ctxs, small_slot, bulk_slot, syncs_per_step)?;
         let ep0 = comm.endpoints[0].clone();
         let ep1 = comm.endpoints[1].clone();
+        let vocab_gather = crate::nemotron_h::SharedVocabGather::new(2, cfg.vocab_size as usize);
         drop(ctxs);
         let rank0 = NemotronHCuda::open_on_device_tp(
             devices[0], g, sc, ctx_len, chunk, ext_mtp, load_mtp,
-            Some(NhTpConfig { rank: 0, n_ranks: 2, ep: ep0, syncs_per_step }),
+            Some(NhTpConfig { rank: 0, n_ranks: 2, ep: ep0, syncs_per_step, vocab_gather: vocab_gather.clone() }),
         )?;
         // Open rank 1 from a fresh sidecar mapping so page-cache warm-up is shared cleanly.
         let sc1 = Sidecar::open(sc.path())?;
         let rank1 = NemotronHCuda::open_on_device_tp(
             devices[1], g, &sc1, ctx_len, chunk, ext_mtp, load_mtp,
-            Some(NhTpConfig { rank: 1, n_ranks: 2, ep: ep1, syncs_per_step }),
+            Some(NhTpConfig { rank: 1, n_ranks: 2, ep: ep1, syncs_per_step, vocab_gather }),
         )?;
         let dev_names = [rank0.device_name(), rank1.device_name()];
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<NhCmd>(4);

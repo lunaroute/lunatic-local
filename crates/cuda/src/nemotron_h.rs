@@ -56,6 +56,43 @@ impl NhLocal {
     fn ff_dense(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_ff_dense as usize / self.n).max(1) }
     fn ff_exp(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_ff_exp as usize / self.n).max(1) }
     fn ff_sh(&self, cfg: &NemotronHConfig) -> usize { (cfg.n_ff_sh as usize / self.n).max(1) }
+    fn can_shard_vocab(&self, cfg: &NemotronHConfig) -> bool {
+        self.n > 1 && (cfg.vocab_size as usize).is_multiple_of(self.n * 64)
+    }
+    fn vocab_range(&self, cfg: &NemotronHConfig) -> (usize, usize) {
+        let v = cfg.vocab_size as usize;
+        if self.can_shard_vocab(cfg) {
+            let lv = v / self.n;
+            (self.rank * lv, lv)
+        } else {
+            (0, v)
+        }
+    }
+}
+
+pub struct SharedVocabGather {
+    buf: std::sync::Mutex<Vec<f32>>,
+    bar: std::sync::Barrier,
+}
+
+impl SharedVocabGather {
+    pub fn new(n_ranks: usize, full_vocab: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            buf: std::sync::Mutex::new(vec![0.0f32; full_vocab]),
+            bar: std::sync::Barrier::new(n_ranks),
+        })
+    }
+
+    fn gather(&self, off: usize, local_slice: &[f32]) -> Vec<f32> {
+        {
+            let mut g = self.buf.lock().unwrap();
+            g[off..off + local_slice.len()].copy_from_slice(local_slice);
+        }
+        self.bar.wait();
+        let out = self.buf.lock().unwrap().clone();
+        self.bar.wait();
+        out
+    }
 }
 
 #[derive(Clone)]
@@ -64,12 +101,14 @@ pub struct NhTpConfig {
     pub n_ranks: usize,
     pub ep: GlimmerTpEndpoints,
     pub syncs_per_step: i32,
+    pub vocab_gather: std::sync::Arc<SharedVocabGather>,
 }
 
 struct NhTpState {
     local: NhLocal,
     ep: GlimmerTpEndpoints,
     syncs_per_step: i32,
+    vocab_gather: std::sync::Arc<SharedVocabGather>,
 }
 
 fn align256(n: usize) -> usize {
@@ -298,6 +337,7 @@ struct NhScratch {
     d_moe_part: DeviceBuffer, // [max_rows * k_exp, moe_inp_dim] F32
     d_moe_lat: DeviceBuffer,  // [max_rows, moe_inp_dim] F32
     d_sh_sub: DeviceBuffer,   // [max_rows, E] F32
+    d_sub_bf16: DeviceBuffer, // [max_rows, E] BF16 (TP AllReduce staging)
     // MTP scratch (M=1..4)
     d_mtp_tokens: DeviceBuffer,
     d_mtp_frame: DeviceBuffer,
@@ -331,7 +371,7 @@ impl NhScratch {
         let k_exp = (cfg.k_exp as usize).max(1);
         let n_ff_exp = local.ff_exp(cfg).max(16);
         let moe_inp = (cfg.moe_inp_dim() as usize).max(1);
-        let vocab = cfg.vocab_size as usize;
+        let (_, vocab_local) = local.vocab_range(cfg);
         let max_q8_dim = e.max(d_inner).max(qd).max(moe_inp).max(2 * e);
         let max_chunks = max_rows.div_ceil(64).max(1);
         let ssm_h = local.ssm_h(cfg).max(1);
@@ -374,12 +414,13 @@ impl NhScratch {
             d_moe_part: a(max_rows * k_exp * moe_inp * 4)?,
             d_moe_lat: a(max_rows * moe_inp * 4)?,
             d_sh_sub: a(max_rows * e * 4)?,
+            d_sub_bf16: a(max_rows * e * 2)?,
             d_mtp_tokens: a(16)?,
             d_mtp_frame: a(64)?,
             d_mtp_h: a(4 * e * 4)?,
-            d_mtp_logits: a(vocab * 4)?,
+            d_mtp_logits: a(vocab_local * 4)?,
             d_mtp_argmax: a(16)?,
-            d_logits: a(4 * vocab * 4)?,
+            d_logits: a(4 * vocab_local * 4)?,
             d_pvals: a(4 * 256 * 4)?,
             d_pidxs: a(4 * 256 * 4)?,
             d_argmax: a(16)?,
@@ -537,18 +578,34 @@ impl NemotronHCuda {
         Ok(())
     }
 
-    fn tp_allreduce_sub(&self, sync_idx: i32, rows: usize) -> Result<()> {
+    fn tp_use_bf16_ar(&self) -> bool {
+        self.tp.is_some() && !env_flag("NH_TP_F32")
+    }
+
+    fn tp_allreduce_sub(&self, sync_idx: i32, rows: usize, sub_is_bf16: bool) -> Result<()> {
         if let Some(tp) = &self.tp {
             ensure!(sync_idx >= 0 && sync_idx < tp.syncs_per_step, "Nemotron TP sync_idx {sync_idx} >= {}", tp.syncs_per_step);
-            tp.ep.allreduce_f32(
-                &self.kernels,
-                &self.stream,
-                sync_idx,
-                self.scratch.d_sub.ptr(),
-                self.scratch.d_sub.ptr(),
-                rows,
-                self.cfg.n_embd as usize,
-            )?;
+            if sub_is_bf16 {
+                tp.ep.allreduce_bf16(
+                    &self.kernels,
+                    &self.stream,
+                    sync_idx,
+                    self.scratch.d_sub_bf16.ptr(),
+                    self.scratch.d_sub.ptr(),
+                    rows,
+                    self.cfg.n_embd as usize,
+                )?;
+            } else {
+                tp.ep.allreduce_f32(
+                    &self.kernels,
+                    &self.stream,
+                    sync_idx,
+                    self.scratch.d_sub.ptr(),
+                    self.scratch.d_sub.ptr(),
+                    rows,
+                    self.cfg.n_embd as usize,
+                )?;
+            }
         }
         Ok(())
     }
@@ -616,7 +673,12 @@ impl NemotronHCuda {
         } else {
             "token_embd.weight"
         };
-        let w_output = upload_qsc(&ctx, g, sc, out_name)?;
+        let (vocab_off, vocab_local) = local.vocab_range(&cfg);
+        let w_output = if local.can_shard_vocab(&cfg) {
+            upload_qsc_subrows(&ctx, g, sc, out_name, vocab_off, vocab_local)?
+        } else {
+            upload_qsc(&ctx, g, sc, out_name)?
+        };
 
         let mut blocks = Vec::with_capacity(cfg.layers.len());
         let mut m_idx = 0usize;
@@ -800,7 +862,11 @@ impl NemotronHCuda {
                 let shared_head_norm = upload_f32(&ctx, &dequant_gguf_f32(mg, &pfx("nextn.shared_head_norm.weight"))?)?;
                 let sh_head_name = pfx("nextn.shared_head.output.weight");
                 let w_head_own = if mg.tensors.iter().any(|t| t.name == sh_head_name) {
-                    Some(upload_qsc(&ctx, mg, msc, &sh_head_name)?)
+                    Some(if local.can_shard_vocab(&cfg) {
+                        upload_qsc_subrows(&ctx, mg, msc, &sh_head_name, vocab_off, vocab_local)?
+                    } else {
+                        upload_qsc(&ctx, mg, msc, &sh_head_name)?
+                    })
                 } else {
                     None
                 };
@@ -920,7 +986,12 @@ impl NemotronHCuda {
             mtp_warmed: false,
             last_head_row0: 0,
             vram_baseline_free,
-            tp: tp.map(|t| NhTpState { local, ep: t.ep, syncs_per_step: t.syncs_per_step }),
+            tp: tp.map(|t| NhTpState {
+                local,
+                ep: t.ep,
+                syncs_per_step: t.syncs_per_step,
+                vocab_gather: t.vocab_gather,
+            }),
         })
     }
 
@@ -1055,8 +1126,8 @@ impl NemotronHCuda {
         Ok(l)
     }
 
-    /// Launch MoE FFN (`xn` in `d_xn_{bf16,q8,ds}` -> residual added into `d_sub` F32).
-    fn launch_moe_ffn(&self, moe: &NhMoeWeights, m: usize) -> Result<()> {
+    /// Launch MoE FFN (`xn` in `d_xn_{bf16,q8,ds}` -> `d_sub` F32 or `d_sub_bf16` BF16; returns `sub_is_bf16`).
+    fn launch_moe_ffn(&self, moe: &NhMoeWeights, m: usize, want_bf16_sub: bool) -> Result<bool> {
         let e = self.cfg.n_embd as usize;
         let n_exp = self.cfg.n_expert as usize;
         let k_exp = self.cfg.k_exp as usize;
@@ -1168,6 +1239,9 @@ impl NemotronHCuda {
         if m == 1 {
             let k_up = match moe.w_up_exps.canonical {
                 Canonical::Iq4Nl => "nh_moe_up_relu2_iq4nl_m1",
+                Canonical::Q4_0 => "nh_moe_up_relu2_q4_0_m1",
+                Canonical::Q5_0 => "nh_moe_up_relu2_q5_0_m1",
+                Canonical::Q5_1 => "nh_moe_up_relu2_q5_1_m1",
                 Canonical::Nvfp4 => "nh_moe_up_relu2_nvfp4_m1",
                 _ => "nh_moe_up_relu2_generic_m1",
             };
@@ -1229,14 +1303,35 @@ impl NemotronHCuda {
                 self.kernels.launch("nt_moe_sort_csr", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut csr)?;
             }
             let grid_b = (total_pairs.clamp(32, 256)) as u32;
-            let k_up = match moe.w_up_exps.canonical {
-                Canonical::Iq4Nl => "nt_moe_up_relu2_iq4nl_batch",
-                _ => "nt_moe_up_relu2_generic_batch",
-            };
-            unsafe {
-                self.kernels.launch(k_up, &LaunchConfig::new([(n_ff_exp / 32) as u32, grid_b, 1], [256, 1, 1], &self.stream), &mut ma)?;
-            }
             let has_imma32 = self.kernels.sm.has_imma_s8();
+            let imma_up = if total_pairs > 128 && has_imma32 && (moe_inp & 31) == 0 && (n_ff_exp & 31) == 0 {
+                match moe.w_up_exps.canonical {
+                    Canonical::Q4_0 => Some("nh_moe_up_relu2_q4_0_imma32"),
+                    Canonical::Q5_0 => Some("nh_moe_up_relu2_q5_0_imma32"),
+                    Canonical::Q5_1 => Some("nh_moe_up_relu2_q5_1_imma32"),
+                    Canonical::Iq4Nl => Some("nh_moe_up_relu2_iq4nl_imma32"),
+                    Canonical::Q8 => Some("nh_moe_up_relu2_q8_imma32"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(k_up_tc) = imma_up {
+                unsafe {
+                    self.kernels.launch(k_up_tc, &LaunchConfig::new([(n_ff_exp as u32).div_ceil(64), grid_b, 1], [128, 1, 1], &self.stream), &mut ma)?;
+                }
+            } else {
+                let k_up = match moe.w_up_exps.canonical {
+                    Canonical::Iq4Nl => "nt_moe_up_relu2_iq4nl_batch",
+                    Canonical::Q4_0 => "nt_moe_up_relu2_q4_0_batch",
+                    Canonical::Q5_0 => "nt_moe_up_relu2_q5_0_batch",
+                    Canonical::Q5_1 => "nt_moe_up_relu2_q5_1_batch",
+                    _ => "nt_moe_up_relu2_generic_batch",
+                };
+                unsafe {
+                    self.kernels.launch(k_up, &LaunchConfig::new([(n_ff_exp / 32) as u32, grid_b, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                }
+            }
             if total_pairs <= 128 || !has_imma32 {
                 // Bit-identical 8-lane LPT `w2` matching `qsc_moe_w2_*_m1_8l` for 100% lossless MTP/Burst verify!
                 let k_lpt = match moe.w_dn_exps.canonical {
@@ -1272,8 +1367,11 @@ impl NemotronHCuda {
             } else {
                 let n2_tiles = (moe_inp as u32).div_ceil(64);
                 let (k_dn, g2) = match moe.w_dn_exps.canonical {
-                    Canonical::Iq4Nl if (n_ff_exp & 63) == 0 => ("qsc_moe_w2_iq4nl_imma32", [n2_tiles, grid_b, 1]),
-                    Canonical::Q8 if (n_ff_exp & 63) == 0 => ("qsc_moe_w2_q8_imma32", [n2_tiles, grid_b, 1]),
+                    Canonical::Iq4Nl if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_iq4nl_imma32", [n2_tiles, grid_b, 1]),
+                    Canonical::Q8 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q8_imma32", [n2_tiles, grid_b, 1]),
+                    Canonical::Q4_0 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q4_0_imma32", [n2_tiles, grid_b, 1]),
+                    Canonical::Q5_0 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q5_0_imma32", [n2_tiles, grid_b, 1]),
+                    Canonical::Q5_1 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q5_1_imma32", [n2_tiles, grid_b, 1]),
                     Canonical::Nvfp4 if (n_ff_exp & 63) == 0 => ("qsc_moe_w2_nvfp4_hmma", [grid_b, n2_tiles, 1]),
                     _ => ("qsc_moe_w2_imma", [grid_b, n2_tiles, 1]),
                 };
@@ -1319,20 +1417,22 @@ impl NemotronHCuda {
                     self.kernels.launch("nh_add_f32_inplace", &LaunchConfig::new([((m * e) as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut add)?;
                 }
             }
+            Ok(false)
         } else {
             let mut red = AsrOpArgs {
-                b0: self.scratch.d_sub.ptr(),
+                b0: if want_bf16_sub { self.scratch.d_sub_bf16.ptr() } else { self.scratch.d_sub.ptr() },
                 b1: self.scratch.d_moe_part.ptr(),
                 b2: if has_sh { self.scratch.d_sh_sub.ptr() } else { 0 },
                 a0: e as u32,
                 a1: k_exp as u32,
+                a2: u32::from(want_bf16_sub),
                 ..Default::default()
             };
             unsafe {
                 self.kernels.launch("nh_moe_reduce_f32", &LaunchConfig::new([(e as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut red)?;
             }
+            Ok(want_bf16_sub)
         }
-        Ok(())
     }
 
     fn launch_trunk_body(
@@ -1392,7 +1492,11 @@ impl NemotronHCuda {
         }
 
         let n_blk = self.blocks.len();
+        let want_bf16_ar = self.tp_use_bf16_ar();
+        let sub_out_ptr = if want_bf16_ar { self.scratch.d_sub_bf16.ptr() } else { self.scratch.d_sub.ptr() };
+        let sub_out_mode = if want_bf16_ar { 0 } else { 1 };
         for (il, blk) in self.blocks.iter().enumerate() {
+            let mut sub_is_bf16 = want_bf16_ar;
             match &blk.body {
                 NhBlockBody::Mamba2 { m_idx, w_in, conv_w, conv_b, params_cat, ssm_norm, w_out } => {
                     w_in.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_m_in.ptr(), m, 1, 0.0, 0)?;
@@ -1499,7 +1603,7 @@ impl NemotronHCuda {
                     unsafe {
                         self.kernels.launch("nh_mamba2_gnorm_q8", &LaunchConfig::new([ssm_g as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut gn)?;
                     }
-                    w_out.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_sub.ptr(), m, 1, 0.0, 0)?;
+                    w_out.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), sub_out_ptr, m, sub_out_mode, 0.0, 0)?;
                 }
                 NhBlockBody::Attention { a_idx, w_q, w_k, w_v, w_o } => {
                     w_q.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q.ptr(), m, 1, 0.0, 0)?;
@@ -1573,7 +1677,7 @@ impl NemotronHCuda {
                             self.kernels.launch("nd_f32_to_bf16_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut q8)?;
                         }
                     }
-                    w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_sub.ptr(), m, 1, 0.0, 0)?;
+                    w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), sub_out_ptr, m, sub_out_mode, 0.0, 0)?;
                 }
                 NhBlockBody::DenseMlp { w_up, w_dn } => {
                     w_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ff_f32.ptr(), m, 1, 0.0, 0)?;
@@ -1589,13 +1693,13 @@ impl NemotronHCuda {
                     unsafe {
                         self.kernels.launch("nh_relu2_q8", &LaunchConfig::new([gx, m as u32, 1], [256, 1, 1], &self.stream), &mut r2)?;
                     }
-                    w_dn.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), self.scratch.d_sub.ptr(), m, 1, 0.0, 0)?;
+                    w_dn.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), sub_out_ptr, m, sub_out_mode, 0.0, 0)?;
                 }
                 NhBlockBody::Moe(moe) => {
-                    self.launch_moe_ffn(moe, m)?;
+                    sub_is_bf16 = self.launch_moe_ffn(moe, m, want_bf16_ar)?;
                 }
             }
-            self.tp_allreduce_sub(il as i32, m)?;
+            self.tp_allreduce_sub(il as i32, m, sub_is_bf16)?;
 
             // Fused residual add (`d_h += d_sub`) + next layer's `attn_norm` (or final `output_norm`!)
             let next_norm_ptr = if il + 1 < n_blk {
@@ -1649,7 +1753,7 @@ impl NemotronHCuda {
                     0,
                 )?;
                 if head == HeadMode::LastArgmax {
-                    self.launch_argmax(self.scratch.d_logits.ptr(), self.scratch.d_argmax.ptr(), 1)?;
+                    self.launch_argmax(self.scratch.d_logits.ptr(), self.scratch.d_argmax.ptr(), 1, n_blk as i32)?;
                 }
             }
             HeadMode::VerifyAll => {
@@ -1665,28 +1769,48 @@ impl NemotronHCuda {
                     0.0,
                     0,
                 )?;
-                self.launch_argmax(self.scratch.d_logits.ptr(), self.scratch.d_argmax.ptr(), m)?;
+                self.launch_argmax(self.scratch.d_logits.ptr(), self.scratch.d_argmax.ptr(), m, n_blk as i32)?;
             }
         }
         Ok(())
     }
 
-    fn launch_argmax(&self, logits_ptr: u64, out_ptr: u64, rows: usize) -> Result<()> {
-        let vocab = self.cfg.vocab_size as usize;
-        let num_parts = 64usize.min(vocab.max(1));
+    fn launch_argmax(&self, logits_ptr: u64, out_ptr: u64, rows: usize, sync_idx: i32) -> Result<()> {
+        let local = self.local();
+        let (vocab_off, vocab_local) = local.vocab_range(&self.cfg);
+        let full_vocab = self.cfg.vocab_size as usize;
+        let num_parts = 64usize.min(vocab_local.max(1));
         let mut aa = Q4ArgmaxArgs {
             logits: logits_ptr,
             part_vals: self.scratch.d_pvals.ptr(),
             part_idxs: self.scratch.d_pidxs.ptr(),
             out_toks: out_ptr,
             m: rows as i32,
-            vocab: vocab as i32,
+            vocab: vocab_local as i32,
             num_parts: num_parts as i32,
             _pad: 0,
         };
         unsafe {
             self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, rows as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
-            self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, rows as u32, 1], [64, 1, 1], &self.stream), &mut aa)?;
+        }
+        if let Some(tp) = &self.tp && local.can_shard_vocab(&self.cfg) {
+            tp.ep.vocab_argmax_parts(
+                &self.kernels,
+                &self.stream,
+                sync_idx,
+                self.scratch.d_pvals.ptr(),
+                self.scratch.d_pidxs.ptr(),
+                out_ptr,
+                rows,
+                num_parts,
+                vocab_local,
+                vocab_off,
+                full_vocab,
+            )?;
+        } else {
+            unsafe {
+                self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, rows as u32, 1], [64, 1, 1], &self.stream), &mut aa)?;
+            }
         }
         Ok(())
     }
@@ -1793,8 +1917,11 @@ impl NemotronHCuda {
             self.kernels.launch("nh_attn_nope_decode_part_d128", &LaunchConfig::new([nh as u32, NH_SPLIT_K as u32, 1], [128, 1, 1], &self.stream), &mut p1)?;
             self.kernels.launch("nh_attn_nope_decode_reduce_q8", &LaunchConfig::new([nh as u32, 1, 1], [128, 1, 1], &self.stream), &mut p2)?;
         }
-        mtp.w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_sub.ptr(), 1, 1, 0.0, 0)?;
-        self.tp_allreduce_sub(0, 1)?;
+        let want_bf16_ar = self.tp_use_bf16_ar();
+        let sub_out_ptr = if want_bf16_ar { self.scratch.d_sub_bf16.ptr() } else { self.scratch.d_sub.ptr() };
+        let sub_out_mode = if want_bf16_ar { 0 } else { 1 };
+        mtp.w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), sub_out_ptr, 1, sub_out_mode, 0.0, 0)?;
+        self.tp_allreduce_sub(0, 1, want_bf16_ar)?;
 
         // 3. Fused residual add + post_attention_norm -> MTP FFN (MoE or Dense ReLU^2)
         let mut pan = FlintElemArgs {
@@ -1828,11 +1955,14 @@ impl NemotronHCuda {
                 unsafe {
                     self.kernels.launch("nh_relu2_q8", &LaunchConfig::new([gx, 1, 1], [256, 1, 1], &self.stream), &mut r2)?;
                 }
-                w_dn.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), self.scratch.d_sub.ptr(), 1, 1, 0.0, 0)?;
+                w_dn.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), sub_out_ptr, 1, sub_out_mode, 0.0, 0)?;
+                self.tp_allreduce_sub(1, 1, want_bf16_ar)?;
             }
-            NhMtpFfn::Moe(moe) => self.launch_moe_ffn(moe, 1)?,
+            NhMtpFfn::Moe(moe) => {
+                let sub_bf16 = self.launch_moe_ffn(moe, 1, want_bf16_ar)?;
+                self.tp_allreduce_sub(1, 1, sub_bf16)?;
+            }
         }
-        self.tp_allreduce_sub(1, 1)?;
         let mut add = AsrOpArgs {
             b0: self.scratch.d_mtp_h.ptr(),
             b1: self.scratch.d_sub.ptr(),
@@ -1856,7 +1986,7 @@ impl NemotronHCuda {
         }
         let head_w = mtp.w_head_own.as_ref().unwrap_or(&self.w_output);
         head_w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_mtp_logits.ptr(), 1, 1, 0.0, 0)?;
-        self.launch_argmax(self.scratch.d_mtp_logits.ptr(), self.scratch.d_mtp_argmax.ptr(), 1)
+        self.launch_argmax(self.scratch.d_mtp_logits.ptr(), self.scratch.d_mtp_argmax.ptr(), 1, 2)
     }
 
     fn run_mtp_step(&mut self, tok: u32, h_trunk_ptr: u64, mtp_pos: usize, want_logits: bool) -> Result<u32> {
@@ -1993,12 +2123,22 @@ impl NemotronHCuda {
         Ok(out.into_iter().map(|x| x as u32).collect())
     }
 
-    pub fn read_logits(&self) -> Result<Vec<f32>> {
+    fn read_vocab_buf(&self, buf: &DeviceBuffer) -> Result<Vec<f32>> {
         self.ctx.bind()?;
         self.stream.synchronize()?;
-        let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
-        self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-        Ok(logits)
+        let local = self.local();
+        let (v_off, v_local) = local.vocab_range(&self.cfg);
+        let mut part = vec![0.0f32; v_local];
+        buf.read(0, bytemuck::cast_slice_mut(&mut part))?;
+        if let Some(tp) = &self.tp && local.can_shard_vocab(&self.cfg) {
+            Ok(tp.vocab_gather.gather(v_off, &part))
+        } else {
+            Ok(part)
+        }
+    }
+
+    pub fn read_logits(&self) -> Result<Vec<f32>> {
+        self.read_vocab_buf(&self.scratch.d_logits)
     }
 
     pub fn step_logits(&mut self, tok: u32, pos: usize) -> Result<(u32, Vec<f32>)> {
@@ -2091,9 +2231,7 @@ impl NemotronHCuda {
 
         // 3. Project ONLY the `suffixes.len()` final rows through `w_output`!
         let e = self.cfg.n_embd as usize;
-        let vocab = self.cfg.vocab_size as usize;
         let mut results = Vec::with_capacity(suffixes.len());
-        let mut buf = vec![0.0f32; vocab];
         for row in last_rows {
             self.w_output.launch_prequant(
                 &self.kernels,
@@ -2107,9 +2245,7 @@ impl NemotronHCuda {
                 0.0,
                 0,
             )?;
-            self.stream.synchronize()?;
-            self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut buf))?;
-            results.push(buf.clone());
+            results.push(self.read_vocab_buf(&self.scratch.d_logits)?);
         }
         // Prefix KV slots `[0..pos0)` were untouched; invalidate `[pos0..)`
         self.gpu_kv_tokens.truncate(pos0);
@@ -2123,9 +2259,7 @@ impl NemotronHCuda {
         self.reset()?;
         let _ = self.prefill(prompt, true)?;
         let _ = self.run_mtp_step(next_tok, self.scratch.d_h_last.ptr(), prompt.len() - 1, true)?;
-        let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
-        self.scratch.d_mtp_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-        Ok(logits)
+        self.read_vocab_buf(&self.scratch.d_mtp_logits)
     }
 
     pub fn generate_stream(
@@ -2444,5 +2578,33 @@ mod tests {
         let l1 = NhLocal::new(1, 2);
         assert_ne!(l0.qd(&cfg), 0);
         assert_eq!(l0.qd(&cfg), l1.qd(&cfg));
+        assert_eq!(l0.vocab_range(&cfg), (0, 65536));
+        assert_eq!(l1.vocab_range(&cfg), (65536, 65536));
+    }
+
+    #[test]
+    fn nemotron_tp2_moe_imma32_and_spec_kernels_embedded() {
+        let mut names = std::collections::HashSet::new();
+        for &(_, tbl) in crate::CUBIN_TABLES {
+            names.clear();
+            for &(_, bytes) in tbl {
+                names.extend(crate::runtime::cubin_kernel_names(bytes).unwrap());
+            }
+            for req in [
+                "nh_moe_up_relu2_q4_0_m1",
+                "nh_moe_up_relu2_q5_0_m1",
+                "nt_moe_up_relu2_q4_0_batch",
+                "nt_moe_up_relu2_q5_0_batch",
+                "nh_moe_up_relu2_q4_0_imma32",
+                "nh_moe_up_relu2_q5_0_imma32",
+                "nh_moe_up_relu2_iq4nl_imma32",
+                "nh_moe_up_relu2_q8_imma32",
+                "qsc_moe_w2_q4_0_imma32",
+                "qsc_moe_w2_q5_0_imma32",
+                "qsc_moe_w2_q5_1_imma32",
+            ] {
+                assert!(names.contains(req), "missing cubin kernel {req}");
+            }
+        }
     }
 }

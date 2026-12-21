@@ -1054,6 +1054,23 @@ LF_DEV void nh_moe_up_relu2_m1_32_impl(const QscMoeArgs& a) {
                 acc[r] += fmaf(dl0 * ds0.x, (float)id0, dl1 * ds1.x * (float)id1);
             }
         }
+    } else if constexpr (FMT == QSC_FMT_Q5_0) {
+        for (int b32 = lane; b32 < n_b32; b32 += 32) {
+            int s0 = b32 * 2;
+            float2 ds0 = __ldg(a.x_ds + s0);
+            float2 ds1 = __ldg(a.x_ds + s0 + 1);
+            const int32_t* xbp = xq4 + b32 * 8;
+            int4 xlo = __ldg((const int4*)(xbp + 0));
+            int4 xhi = __ldg((const int4*)(xbp + 4));
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                uint32_t w8[8]; float dl;
+                qsc_q5_0_sub32(rc[r], rp[r], b32, exp_sc, w8, dl);
+                int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                acc[r] += dl * fmaf(ds0.x, (float)id0, ds1.x * (float)id1);
+            }
+        }
     } else {
         int fmt_rt = (FMT < 0) ? a.w13_fmt : FMT;
         for (int s16 = lane; s16 < n_sub16; s16 += 32) {
@@ -1084,6 +1101,9 @@ LF_DEV void nh_moe_up_relu2_m1_32_impl(const QscMoeArgs& a) {
 }
 
 extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_iq4nl_m1(const __grid_constant__ QscMoeArgs a)   { nh_moe_up_relu2_m1_32_impl<QSC_FMT_IQ4NL>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_q4_0_m1(const __grid_constant__ QscMoeArgs a)    { nh_moe_up_relu2_m1_32_impl<QSC_FMT_Q4_0>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_q5_0_m1(const __grid_constant__ QscMoeArgs a)    { nh_moe_up_relu2_m1_32_impl<QSC_FMT_Q5_0>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_q5_1_m1(const __grid_constant__ QscMoeArgs a)    { nh_moe_up_relu2_m1_32_impl<QSC_FMT_Q5_1>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_nvfp4_m1(const __grid_constant__ QscMoeArgs a)   { nh_moe_up_relu2_m1_32_impl<QSC_FMT_NVFP4>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_generic_m1(const __grid_constant__ QscMoeArgs a) { nh_moe_up_relu2_m1_32_impl<-1>(a); }
 
@@ -1158,10 +1178,11 @@ LF_DEV void nt_moe_up_relu2_batch_impl(const QscMoeArgs& a) {
             const uint8_t* rp = exp_p + (int64_t)ch * rp_stride;
             float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
 
-            if constexpr (FMT == QSC_FMT_IQ4NL) {
+            if constexpr (FMT == QSC_FMT_IQ4NL || FMT == QSC_FMT_Q5_0) {
                 for (int b32 = lane; b32 < n_b32; b32 += 32) {
                     uint32_t w8[8]; float dl;
-                    qsc_iq4nl_sub32(rc, rp, b32, exp_sc, w8, dl);
+                    if constexpr (FMT == QSC_FMT_IQ4NL) qsc_iq4nl_sub32(rc, rp, b32, exp_sc, w8, dl);
+                    else                                qsc_q5_0_sub32(rc, rp, b32, exp_sc, w8, dl);
                     int s0 = b32 * 2;
                     auto dot_m = [&](int m, float& acc_ref) {
                         if (m >= n_m) return;
@@ -1229,6 +1250,9 @@ LF_DEV void nt_moe_up_relu2_batch_impl(const QscMoeArgs& a) {
 }
 
 extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_iq4nl_batch(const __grid_constant__ QscMoeArgs a)   { nt_moe_up_relu2_batch_impl<QSC_FMT_IQ4NL>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_q4_0_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q4_0>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_q5_0_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q5_0>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_q5_1_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q5_1>(a); }
 extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_generic_batch(const __grid_constant__ QscMoeArgs a) { nt_moe_up_relu2_batch_impl<-1>(a); }
 
 // MoE Reduce + Shared Expert + Residual Add:
@@ -2123,7 +2147,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_reduce_f32(const __g
     for (uint32_t k = 0u; k < K; ++k) {
         sum += part[((int64_t)t * K + k) * D + d];
     }
-    ((float*)a.b0)[(int64_t)t * D + d] = sum;
+    if (a.a2 != 0u) ((bf16_t*)a.b0)[(int64_t)t * D + d] = lf_tobf(sum);
+    else            ((float*)a.b0)[(int64_t)t * D + d] = sum;
 }
 
 // ============================================================================
