@@ -13,6 +13,12 @@ LUNATIC_SUFFIX=0 "$b" --model "$m" --ctx 8192 --prompt-len 512 --iters 256 --spe
 LUNATIC_SUFFIX=1 "$b" --model "$m" --ctx 8192 --prompt-len 512 --iters 256 --spec-check
 ```
 
+## Sampled scalar readback (2026-12-20)
+
+The [seeded Responses comparison](../../docs/BENCHMARKS.md#inkling-and-flint-sampled-readback-on-arc-b390) measured **45.03 → 54.97 tok/s** on code and **44.32 → 55.30** on prose. Greedy was 55.29 → 55.46. Only the scalar vocabulary buffer (600,576 bytes) uses the Intel UMA readback preference. A separate pair of 8,500-token prompts matched outputs with zero reported cache hits; no speed claim for that pair.
+
+`perf_flint --model "$m" --ctx 8192 --prefix-test --iters 128` matched 16/16 after restoring 1,036 of 1,052 tokens. The pair and four-row probes require width-scaled scratch, not a single score row. An early allocation trial failed pair verification at token 11; the final code keeps the original allocation in those probes. The [pair check](#xe-q8-pair-verifier-opt-in-benchmark) matched 128/128 plus exact continuation on each prompt, with the same 66/427 (prose) and 42/582 (code) accepts on both builds.
+
 ## Measurements
 
 At 8192 context `info` estimated 21.22 GiB on a 23.16 GiB heap. The QSC tensors excluding token embeddings, counting 6/256 experts and halving FP32 router bytes for FP16 upload, total about 1.45 GB/step. At 94.7 GB/s that suggests ~65 tok/s before KV, intermediate traffic and dispatch overhead; caches can change actual traffic. Isolated GPU profiling at position 0 measured 23.09 ms/step, including roughly 10 ms dense projections and 6 ms routed experts (categories timed separately). A table-based unpack for 2048×4096 query projections matched scalar tokens but did not consistently improve wall throughput, so the original dispatch stays.

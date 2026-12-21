@@ -901,6 +901,29 @@ notes, Intel Xe3 fixes & multi-context-length sweeps (`512 → 125K`) in
 and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md),
 [Qwen 3.5 / 3.6 + Vision](../recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
 
+### Inkling and Flint sampled readback on Arc B390
+
+Core Ultra X7 358H on AC, 32 GB UMA, ANV 26.3.1. Mean Responses decode tok/s across two fresh processes per build. The [raw measurements](../recipes/arc-b390-readback-2026-12-20.csv) include TTFT, wall rates and hashes. Only compare like scopes: `short` is A/B/B/A (A and D baseline, B and C candidate); `long-pair` checks correctness only. Each sampled gain exceeded both within-build spreads in both pairs. Greedy differences were within noise.
+
+| Target | Sampled code | Sampled prose | Greedy control |
+|---|---:|---:|---:|
+| [Inkling-2-Mini UD-IQ4_XS + Q8_0 DSpark](../recipes/inkling-2-mini/inkling-2-mini-arc-b390.md#sampled-dspark-readback-2026-12-20) | 23.51 → 28.59 | 21.00 → 25.82 | 40.34 → 40.43 |
+| [Flint v1.1 NVFP4](../recipes/flint-v1.1/flint-v1.1-arc-b390.md#sampled-scalar-readback-2026-12-20) | 45.03 → 54.97 | 44.32 → 55.30 | 55.29 → 55.46 |
+
+Reproduce using `9ad0f03` and `fbfad3e`: `cargo build --release --locked --features vulkan -p lunatic-local --bin lunatic-local`, then `target/release/lunatic-local serve "$GGUF" --host 127.0.0.1 --port 18099 --ctx 32768 --slots 1 --no-mmproj`. Keep Inkling's sibling draft (default depth 3) and leave `LUNATIC_SUFFIX` unset for Flint. Follow the [seeded Responses protocol](../recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md#reproduction-and-checks). The long pair used `--context-file` with `crates/model/src/sample.rs` and `crates/vk/shaders/gemv_q8.comp` concatenated in that order. Only the single-row readback preference changed for Flint; measurements used the scalar path before the separate diagnostic verifier allocation was restored. The [Glimmer CLI](../recipes/glimmer-1.5-arc-b390.md#xe-greedy-readback--2026-12-20) uses a different graph; its `cli` rows are not HTTP results. `excluded` identifies the rejected Glimmer server experiment.
+
+<details><summary>Checkpoint SHA-256</summary>
+
+```text
+374970bf6f151fc50da49419751c3e77b82e373a3b9445ded617bd386cd12163  Inkling-2-Mini-UD-IQ4_XS.gguf
+3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0  dspark-Inkling-2-Mini-Q8_0.gguf
+f4a6e31e25ceb96a9b774d3981242e9fc702cb85003290d355cc917e94ed8529  Flint-v1.1-NVFP4.gguf
+b44f532a185ad2cef67742b4f844a179c75e3e973b4cfd8025fdcb796d17259a  Flint-DFlash2-Q8_0.gguf
+ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91  Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2  dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+```
+</details>
+
 ### Muse Glimmer 1.5 30B INT4 on Arc B390
 
 [December 19 snapshot and reproduction commands](../recipes/glimmer-1.5-arc-b390.md) · [60 measurements, prompt IDs and output hashes](../recipes/glimmer-1.5-arc-b390-2026-12-19.json). Linux 7.3.6, Meta Q4_K, 8K context, single-user greedy text, three runs per cell. The source-only Intel harness is now `perf_glimmer_xe`, separate from the Radeon `perf_glimmer` above. The table reports median decode tok/s, not prompt or HTTP throughput.
