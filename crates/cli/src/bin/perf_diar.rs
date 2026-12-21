@@ -63,15 +63,24 @@ fn run() -> anyhow::Result<i32> {
     let (profile, json) = (has("--profile"), has("--json"));
     let parity_dir = flag_s("--parity").map(PathBuf::from);
 
-    let (pcm, dur_s) = load_wav_16k_mono(&wav)?;
-    anyhow::ensure!(!pcm.is_empty(), "empty audio file {}", wav.display());
+    // Peak RSS so far after each stage, to stderr, so the stage that sets the peak is visible.
+    let stage = |name: &str| eprintln!("peak RSS after {name}: {:.1} MB", peak_rss_bytes() as f64 / 1e6);
+    // Load before decoding, as `lunatic-local diarize` does, so the checkpoint's mapped pages never
+    // overlap the whole-file PCM.
     let gpu = vk::Gpu::new()?;
     let t = std::time::Instant::now();
     let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir)?;
     let load_s = t.elapsed().as_secs_f64();
+    stage("load");
+    let (pcm, dur_s) = load_wav_16k_mono(&wav)?;
+    anyhow::ensure!(!pcm.is_empty(), "empty audio file {}", wav.display());
+    stage("decode");
     let opts = DiarOptions::default();
     for _ in 0..warmup {
         eng.diarize(&gpu, &pcm, &opts)?;
+    }
+    if warmup > 0 {
+        stage("warmup");
     }
     let mut timings: Vec<DiarTiming> = Vec::with_capacity(runs);
     let mut last = None;
@@ -80,6 +89,7 @@ fn run() -> anyhow::Result<i32> {
         timings.push(r.timing.clone());
         last = Some(r);
     }
+    stage("runs");
     let last = last.expect("runs >= 1");
     let med = |f: fn(&DiarTiming) -> f64| median(timings.iter().map(f).collect());
     let (mel, embed, steps, cache, total) =

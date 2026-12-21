@@ -105,10 +105,10 @@ pub fn run(
     opts: &lunatic_asr::DiarOptions,
     probs_out: Option<&Path>,
 ) -> Result<()> {
-    use anyhow::Context;
-    let bytes = std::fs::read(audio).with_context(|| format!("read {}", audio.display()))?;
-    let (pcm, _) = lunatic_asr::decode_audio_16k_mono(&bytes)?;
+    // Load before decoding, so the checkpoint's mapped pages are released before the whole-file PCM
+    // exists; the encoded bytes are dropped as soon as they are decoded.
     let mut diarizer = lunatic_asr::Diarizer::load(model_dir, None)?;
+    let (pcm, _) = lunatic_asr::load_wav_16k_mono(audio)?;
     let r = diarizer.diarize_with(&pcm, opts)?;
     eprintln!("{}", timing_line(&r));
     if let Some(p) = probs_out {
