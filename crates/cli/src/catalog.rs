@@ -197,6 +197,8 @@ const ALL_HW_PLUS_CPU: &[&str] = &[
 
 const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
+const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
+
 const CUDA_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
@@ -314,6 +316,11 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
 impl ModelSpec {
     pub fn supports_translate(&self) -> bool {
         self.id == "whisper-large-v3" || self.id == "nemotron-3.5-transcribe-30b-a4b"
+    }
+
+    /// False for the speaker diariser, which labels who spoke when and produces no text.
+    pub fn transcribes(&self) -> bool {
+        self.arch != "nemotron3_diarization"
     }
 }
 
@@ -1135,6 +1142,29 @@ pub const MODELS: &[ModelSpec] = &[
         ],
     },
     ModelSpec {
+        id: "nemotron-3-diarization",
+        name: "Nemotron-3-Diarization",
+        kind: ModelKind::Asr,
+        arch: "nemotron3_diarization",
+        params: "~0.1B speaker diariser (31L, d=512)",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        // Step scratch plus 2 KiB of resident embeddings per 80 ms of audio (about 0.09 GiB per hour).
+        fixed_gib: 0.20,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "speaker diarisation only, does not transcribe: up to 8 speakers, offline whole recordings; Apple Silicon Metal (diarize, transcribe --diarizer, serve --diarizer)",
+        quants: &[QuantEntry {
+            name: "f16",
+            weights_gib: 0.19,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: APPLE_ONLY_HW,
+            notes: "f16 matrix weights; Metal only (no Vulkan or Linux engine yet)",
+        }],
+    },
+    ModelSpec {
         id: "qwen3-tts-12hz-0.6b-base",
         name: "Qwen3-TTS-12Hz 0.6B Base",
         kind: ModelKind::Tts,
@@ -1317,6 +1347,7 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
                                 "supports_tp": m.supports_tp,
                                 "features": m.features,
                                 "supports_translate": m.supports_translate(),
+                                "transcribes": m.transcribes(),
                                 "quantizations": qs.into_iter().map(|q| json!({
                                     "name": q.name,
                                     "weights_gib": q.weights_gib,
@@ -1398,6 +1429,9 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
                 ));
                 if m.supports_translate() {
                     out.push_str("       Also supports translation to English.\n");
+                }
+                if !m.transcribes() {
+                    out.push_str("       Diarises only: labels speakers, does not transcribe; pair with an ASR model via --diarizer.\n");
                 }
             }
         }
@@ -1495,7 +1529,7 @@ mod tests {
         assert_eq!(hw.len(), 1);
         assert_eq!(hw[0]["id"], "apple-silicon");
         assert!(hw[0]["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 5);
+        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 6);
     }
 
     #[test]
@@ -1520,16 +1554,42 @@ mod tests {
                 }
                 continue;
             }
-            let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 };
+            let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 } + usize::from(hw.id == "apple-silicon");
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
+                if id == "nemotron-3-diarization" {
+                    continue;
+                }
                 let is_30b = id == "nemotron-3.5-transcribe-30b-a4b";
                 assert_eq!(row["quantizations"].as_array().unwrap().len(), if is_30b { 2 } else { 4 });
                 assert_eq!(row["supports_translate"], id == "whisper-large-v3" || is_30b);
                 let recommended: Vec<_> = row["quantizations"].as_array().unwrap().iter()
                     .filter(|q| q["recommended"] == true).map(|q| q["name"].as_str().unwrap()).collect();
                 assert_eq!(recommended, [if is_30b { "IQ4_NL" } else { "q4_1" }]);
+            }
+        }
+    }
+
+    #[test]
+    fn diariser_is_listed_on_apple_silicon_only() {
+        for hw in HARDWARE_TARGETS {
+            let filter = CatalogFilter { hardware: Some(hw.id.into()), kind: Some(ModelKind::Asr), json: true, ..Default::default() };
+            let v: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
+            let rows = v["hardware"][0]["models"]["asr"].as_array().unwrap();
+            let row = rows.iter().find(|r| r["id"] == "nemotron-3-diarization");
+            if hw.id == "apple-silicon" {
+                let row = row.expect("apple-silicon must list the diariser");
+                assert_eq!(row["transcribes"], false);
+                assert_eq!(row["supports_translate"], false);
+                let qs = row["quantizations"].as_array().unwrap();
+                assert_eq!(qs.len(), 1);
+                assert_eq!(qs[0]["name"], "f16");
+            } else {
+                assert!(row.is_none(), "{} must not list the diariser", hw.id);
+            }
+            for r in rows.iter().filter(|r| r["id"] != "nemotron-3-diarization") {
+                assert_eq!(r["transcribes"], true, "{}", r["id"]);
             }
         }
     }

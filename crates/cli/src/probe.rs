@@ -500,6 +500,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                         "arch": e.model.arch,
                         "params": e.model.params,
                         "supports_translate": e.model.supports_translate(),
+                        "transcribes": e.model.transcribes(),
                         "quant": e.quant.name,
                         "tp": e.tp,
                         "est_mem_per_gpu_gib": (e.est_mem_per_gpu_gib * 100.0).round() / 100.0,
@@ -1340,6 +1341,30 @@ mod tests {
     }
 
     #[test]
+    fn diariser_is_runnable_only_on_apple_silicon() {
+        let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
+        let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
+        assert!(row.status.runnable());
+        let text = render_probe(&mock_mac(16.0, 11.5), &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
+        assert!(text.contains("Nemotron-3-Diarization"));
+
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].supports_asr = true;
+        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"));
+        for target in ["nvidia-ampere", "nvidia-blackwell"] {
+            let cuda = mock_cuda_pair("CUDA", 24.0, (8, 6), target, 1);
+            let rows = evaluate_fit(&cuda, &ProbeOptions { show_all: true, ..Default::default() });
+            assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target}");
+        }
+        let cpu = evaluate_fit(&cpu_only_host(32.0), &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(!cpu.iter().any(|e| e.model.id == "nemotron-3-diarization"));
+    }
+
+    #[test]
     fn glimmer_mac_fit_and_window() {
         let opts = ProbeOptions::default();
         let small = evaluate_fit(&mock_mac(16.0, 12.0), &opts);
@@ -1512,11 +1537,15 @@ mod tests {
         assert_eq!(v["matched_target"]["id"], "apple-silicon");
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
         let asr_rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(asr_rows.len(), 20); // 5 checkpoints x 4 presets
+        assert_eq!(asr_rows.len(), 21); // 5 transcribers x 4 presets + the diariser's one f16 row
         let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
         asr_models.sort_unstable();
         asr_models.dedup();
-        assert_eq!(asr_models.len(), 5);
+        assert_eq!(asr_models.len(), 6);
+        let diar: Vec<_> = asr_rows.iter().filter(|r| r["model_id"] == "nemotron-3-diarization").collect();
+        assert_eq!(diar.len(), 1);
+        assert_eq!(diar[0]["transcribes"], false);
+        assert_eq!(diar[0]["runnable"], true);
         for (id, minimum) in [("cohere-transcribe-2.0", 4.02), ("whisper-large-v3", 2.65)] {
             let row = asr_rows.iter().find(|r| r["model_id"] == id && r["quant"] == "hybrid").unwrap();
             assert!(row["est_mem_per_gpu_gib"].as_f64().unwrap() >= minimum);
