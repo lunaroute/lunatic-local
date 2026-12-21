@@ -484,6 +484,9 @@ fn run_cuda(
                 }
             }
             verify_host_rejection_marginal(&sample_ref.as_ref().unwrap().0)?;
+            if tp_size == 1 && exact_matches != prompts.len() {
+                bail!("sampled TP=1 verification disagreed with plain decoding ({exact_matches}/{})", prompts.len());
+            }
             let tot_acc_pct = if total_drafted > 0 {
                 100.0 * total_accepted as f64 / total_drafted as f64
             } else {

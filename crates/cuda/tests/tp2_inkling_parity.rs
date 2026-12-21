@@ -210,3 +210,57 @@ fn tp2_inkling_host_kv_bank_pinned_base_and_mode_decoupling_bit_exact() -> Resul
     assert_eq!(comp_hit, 25, "Inkling PinnedBase(25) must survive 4 throwaway sessions, got {comp_hit}");
     Ok(())
 }
+
+#[test]
+fn tp2_inkling_sampled_spec_and_m1_fallback_stay_rank_locked_and_deterministic() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 16, top_p: 0.95, min_p: 0.02 };
+    let prompt: Vec<u32> = (0..24).map(|i| ((i * 7 + 5) % 180 + 2) as u32).collect();
+
+    for with_spec in [true, false] {
+        if with_spec {
+            unsafe { std::env::set_var("INK_SPEC_W", "4"); }
+        } else {
+            unsafe { std::env::remove_var("INK_SPEC_W"); }
+        }
+        let opts = CudaOpts::fast(with_spec);
+        let mut eng = if Device::count()? >= 2 {
+            CudaEngine::open_auto(dir.path(), None, 256, 32, opts, 1, 2, None)?
+        } else {
+            CudaEngine::open_hf_tp2_simulated_on_single_gpu(dir.path(), Device::get(0)?, 256, 32, opts, 1)?
+        };
+        let (toks_a, stats_a) = eng.generate_stream(&prompt, 18, Some((&scfg, 42)), &mut |_| true)?;
+        assert_eq!(toks_a.len(), 18);
+        if with_spec {
+            assert!(stats_a.drafted > 0, "TP=2 sampled Inkling with MTP must enter speculative verification");
+        }
+        // Replay with identical seed must produce identical tokens, and follow-up eval_logits on
+        // the extended history must match TP=1 (proving Rank 0 & Rank 1 never diverged!).
+        eng.reset()?;
+        let (toks_b, _) = eng.generate_stream(&prompt, 18, Some((&scfg, 42)), &mut |_| true)?;
+        unsafe { std::env::remove_var("INK_SPEC_W"); }
+        assert_eq!(toks_a, toks_b, "TP=2 sampled Inkling seed replay diverged (with_spec={with_spec})");
+
+        let mut ext = prompt.clone();
+        ext.extend_from_slice(&toks_a[..8]);
+        let (tp2_logits, _) = eng.eval_logits(&ext)?;
+        let mut tp1 = CudaEngine::open_auto(dir.path(), None, 256, 32, opts, 1, 1, Some("0"))?;
+        let (tp1_logits, _) = tp1.eval_logits(&ext)?;
+        let dot: f64 = tp1_logits.iter().zip(&tp2_logits).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let n1: f64 = tp1_logits.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+        let n2: f64 = tp2_logits.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+        let cos = dot / (n1 * n2);
+        let max_d = tp1_logits
+            .iter()
+            .zip(&tp2_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(cos > 0.965 && max_d < 0.85, "post-sampled TP=2 vs TP=1 logits diverged: cos={cos} max_d={max_d}");
+    }
+    Ok(())
+}
+

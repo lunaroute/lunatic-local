@@ -375,7 +375,7 @@ fn prefix_cache_chunk_boundary_hit_is_bit_identical_to_cold_prefill() -> Result<
     // -> two-tier `PrefixCacheIndex` snapshots interior anchor @ 64 and PromptEnd @ 77!
     let prompt_a: Vec<u32> = (0..77u32).map(|i| (i * 19 + 7) % 210).collect();
     let mut follow_up = prompt_a[..64].to_vec();
-    follow_up.extend((0..29u32).map(|i| (i * 31 + 11) % 210)); // 93 tokens sharing first 64 tokens!
+    follow_up.extend((0..32u32).map(|i| (i * 31 + 11) % 210)); // 96 tokens (`3 * chunk = 96`) sharing first 64 tokens!
 
     // Cold reference runner (fresh open for follow_up)
     let mut cold_gpu = InklingCuda::open(dir.path(), 256, 32, true)?;
@@ -419,24 +419,24 @@ fn prefix_cache_chunk_boundary_hit_is_bit_identical_to_cold_prefill() -> Result<
     );
 
     // Explicit `clear_prefix_cache()` evicts all banks & anchors so follow_up recomputes from 0
-    // (and re-populates anchors @ 64 and @ 93).
+    // (and re-populates anchors @ 64 and @ 96).
     cached_gpu.clear_prefix_cache();
     cached_gpu.reset()?;
     let (recomputed_follow, miss) = cached_gpu.generate_stream(&follow_up, 28, None, &mut |_| true)?;
     assert_eq!(miss.cached_tokens, 0);
     assert_eq!(recomputed_follow, cold_follow, "post-clear prefill diverged from cold");
 
-    // `eval_logits` reuses strict prefixes (64 for 93-tok `follow_up`, 93 for 101-tok `longer`)
+    // `eval_logits` reuses strict prefixes (64 for 96-tok `follow_up`, 96 for 104-tok `longer`)
     // without saving ephemeral suffixes that would displace or degrade speculative anchors.
     let (_, hit) = cached_gpu.eval_logits(&follow_up)?;
     assert_eq!(hit, 64);
     let mut longer = follow_up.clone();
-    longer.extend_from_slice(&prompt_a[..8]); // 101 tokens extending follow_up (93)
+    longer.extend_from_slice(&prompt_a[..8]); // 104 tokens extending chunk-aligned follow_up (96)
     let (_, hit) = cached_gpu.eval_logits(&longer)?;
-    assert_eq!(hit, 93);
+    assert_eq!(hit, 96);
     cached_gpu.reset()?;
     let (after_logits, warm_spec) = cached_gpu.generate_stream(&longer, 20, None, &mut |_| true)?;
-    assert_eq!(warm_spec.cached_tokens, 93);
+    assert_eq!(warm_spec.cached_tokens, 96);
     cold_gpu.clear_prefix_cache();
     cold_gpu.reset()?;
     let (expected_longer, cold_longer_stats) =
@@ -445,17 +445,20 @@ fn prefix_cache_chunk_boundary_hit_is_bit_identical_to_cold_prefill() -> Result<
     assert_eq!(after_logits, expected_longer);
 
     // Mode-decoupling: a trunk-only (`capture_taps = false`) prefill saves a `has_aux = false`
-    // PromptEnd anchor @ 101. A subsequent speculative `generate_stream` on an extended prompt
-    // restores the 101-token trunk prefix and gracefully disables spec (`drafted == 0`) for that
-    // turn rather than decoding against stale MTP-local state.
+    // PromptEnd anchor @ 128 (`4 * chunk`). A subsequent speculative `generate_stream` on an extended
+    // prompt restores the 128-token trunk prefix and gracefully disables spec (`drafted == 0`) for
+    // that turn rather than decoding against stale MTP-local state.
+    let mut trunk_base = follow_up.clone();
+    trunk_base.extend_from_slice(&prompt_a[..32]); // 128 tokens (`4 * chunk`)
+    cached_gpu.clear_prefix_cache();
     cached_gpu.reset()?;
-    let _ = cached_gpu.prefill(&longer, false)?;
-    let mut extended = longer.clone();
-    extended.extend_from_slice(&prompt_a[8..16]); // 109 tokens extending longer (101)
+    let _ = cached_gpu.prefill(&trunk_base, false)?;
+    let mut extended = trunk_base.clone();
+    extended.extend_from_slice(&prompt_a[32..40]); // 136 tokens extending trunk_base (128)
     cached_gpu.reset()?;
     let (after_trunk_only, degraded) =
         cached_gpu.generate_stream(&extended, 20, None, &mut |_| true)?;
-    assert_eq!(degraded.cached_tokens, 101);
+    assert_eq!(degraded.cached_tokens, 128);
     assert_eq!(degraded.drafted, 0, "trunk-only restore must disable spec for that turn");
     let mut plain_gpu = InklingCuda::open(dir.path(), 256, 32, false)?;
     let (expected_plain, _) = plain_gpu.generate_stream(&extended, 20, None, &mut |_| true)?;

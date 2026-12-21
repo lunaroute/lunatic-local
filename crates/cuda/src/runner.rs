@@ -2715,11 +2715,11 @@ impl InklingCuda {
             // `save_anchors = false` suppresses the interior periodic targets and the persistent
             // prompt-end bank sync of this prefill: a one-off `/v1/decisions` state must not
             // occupy a conversation bank. The shared state is snapshotted once, ephemerally, below.
-            let _ = self.prefill_with_stats_ex(prefix, self.mtp.is_some(), None, false)?;
+            let _ = self.prefill_with_stats_ex(prefix, self.mtp.is_some(), None, false, false)?;
             let aux_ok = self.mtp.is_some() && self.slot.mtp_len == self.slot.pos;
             self.save_inkling_anchor_ephemeral(prefix, aux_ok)?;
         } else {
-            let _ = self.prefill_with_stats_ex(prefix, self.mtp.is_some(), None, true)?;
+            let _ = self.prefill_with_stats_ex(prefix, self.mtp.is_some(), None, true, false)?;
         }
         Ok(self.last_prefix_hit())
     }
@@ -3056,7 +3056,7 @@ impl InklingCuda {
     }
 
     fn prefill_with_stats(&mut self, ids: &[u32], capture_taps: bool) -> Result<(u32, usize)> {
-        self.prefill_with_stats_ex(ids, capture_taps, None, true)
+        self.prefill_with_stats_ex(ids, capture_taps, None, true, false)
     }
 
     fn prefill_with_stats_ex(
@@ -3065,6 +3065,7 @@ impl InklingCuda {
         capture_taps: bool,
         sample_first_seed: Option<u64>,
         save_anchors: bool,
+        want_full_logits: bool,
     ) -> Result<(u32, usize)> {
         if ids.is_empty() {
             bail!("prefill requires at least 1 token");
@@ -3197,7 +3198,7 @@ impl InklingCuda {
             };
             self.launch("ink2_embed_lookup", [step as u32, 1, 1], [256, 1, 1], &mut emb)?;
             let start_pos = self.slot.pos;
-            let greedy_tail_out = if is_last && sample_first_seed.is_none() && self.cfg.text.vocab_size > 16384 {
+            let greedy_tail_out = if !want_full_logits && is_last && sample_first_seed.is_none() && self.cfg.text.vocab_size > 16384 {
                 Some(self.scratch.d_argmax_ids.ptr())
             } else {
                 None
@@ -3245,7 +3246,7 @@ impl InklingCuda {
             let mut id_bytes = [0u8; 4];
             self.scratch.d_argmax_ids.read(0, &mut id_bytes)?;
             Ok((i32::from_le_bytes(id_bytes) as u32, cached_tokens))
-        } else if self.cfg.text.vocab_size > 16384 {
+        } else if !want_full_logits && self.cfg.text.vocab_size > 16384 {
             self.stream.synchronize()?;
             let mut id_bytes = [0u8; 4];
             self.scratch.d_argmax_ids.read(0, &mut id_bytes)?;
@@ -3538,14 +3539,14 @@ impl InklingCuda {
         // so decision calls share the exact same prefix cache pool as speculative chat requests,
         // without saving ephemeral per-question suffixes as new conversation banks!
         let cap_taps = self.mtp.is_some();
-        let hit = if ids.len() > 1 {
-            let _ = self.prefill_with_stats_ex(&ids[..ids.len() - 1], cap_taps, None, false)?;
-            self.last_prefix_hit()
-        } else {
-            0
-        };
-        let eff_taps = cap_taps && self.slot.mtp_len == self.slot.pos;
-        let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], self.slot.pos, eff_taps)?;
+        let (_, hit) = self.prefill_with_stats_ex(ids, cap_taps, None, false, true)?;
+        let unpad = self.cfg.text.unpadded_vocab_size;
+        let mut raw = vec![0u8; unpad * 4];
+        self.scratch.read_logits(&mut raw)?;
+        let logits: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         Ok((logits, hit))
     }
 
@@ -4246,18 +4247,9 @@ impl InklingCuda {
         } else if let Some((sc, base_seed)) = sampling.filter(|_| gpu_sample) {
             self.ctx.bind()?;
             self.write_slot_sample_cfg(sc)?;
-            self.prefill_with_stats_ex(ids, use_spec, Some(crate::host::inkling_sample_seed(base_seed, 0)), true)?
+            self.prefill_with_stats_ex(ids, use_spec, Some(crate::host::inkling_sample_seed(base_seed, 0)), true, false)?
         } else {
-            let cached = if ids.len() > 1 {
-                self.prefill_with_stats(&ids[..ids.len() - 1], use_spec)?.1
-            } else {
-                0
-            };
-            let pos = self.slot.pos;
-            let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], pos, use_spec)?;
-            if use_spec && self.slot.mtp_len == self.slot.pos {
-                self.note_draft_tokens(ids.len() == 1, &ids[ids.len() - 1..])?;
-            }
+            let (_, cached) = self.prefill_with_stats_ex(ids, use_spec, None, true, true)?;
             let a = if is_follower {
                 // Rank 1 follows Rank 0's anchor verdict — never samples independently.
                 let (sync, _) = draft_sync.unwrap();
@@ -4267,6 +4259,13 @@ impl InklingCuda {
                 };
                 vt[0]
             } else {
+                let unpad = self.cfg.text.unpadded_vocab_size;
+                let mut raw = vec![0u8; unpad * 4];
+                self.scratch.read_logits(&mut raw)?;
+                let logits: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
                 let a = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
                 if let Some((sync, true)) = draft_sync {
                     sync.publish_verdict(verdict_round, 1, &[a]);
@@ -4537,9 +4536,22 @@ impl InklingCuda {
                     } else {
                         self.slot.graph_round_w[w_idx] = try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs, false))?;
                     }
+                } else if let Some((_, base_seed)) = sampling.filter(|_| gpu_sample) {
+                    let mut seeds = [0u64; MAX_SPEC_WIDTH];
+                    for (i, s) in seeds[..w].iter_mut().enumerate() {
+                        *s = crate::host::inkling_sample_seed(base_seed, out.len() + i);
+                    }
+                    self.slot.d_sample_seeds.write_async(0, bytemuck::cast_slice(&seeds[..w]), &self.stream)?;
+                    if let Some(exec) = self.slot.graph_round_w_sample[w_idx].as_ref() {
+                        exec.launch(&self.stream)?;
+                    } else if !self.slot.round_w_sample_warmed[w_idx] {
+                        self.pipelined_spec_round_body(w, bs, true)?;
+                        self.slot.round_w_sample_warmed[w_idx] = true;
+                    } else {
+                        self.slot.graph_round_w_sample[w_idx] = try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs, true))?;
+                    }
                 } else {
-                    // `temp > 0` verify: full-vocab softcapped logits for host-side rejection sampling
-                    // (upstream's `sampled` pipe samples on device; the rejection path here reads rows).
+                    // TP=2 `temp > 0` verify: full-vocab softcapped logits for host-side rejection sampling.
                     if let Some(exec) = self.slot.graph_round_w_sample[w_idx].as_ref() {
                         exec.launch(&self.stream)?;
                     } else if !self.slot.round_w_sample_warmed[w_idx] {
@@ -4555,7 +4567,7 @@ impl InklingCuda {
                 let mut emitted_toks = [0u32; MAX_SPEC_WIDTH];
                 let emitted;
                 let n_acc;
-                if greedy {
+                if greedy || gpu_sample {
                     // Read contiguous `[draft_toks[0..io_cap], spec_argmax[0..io_cap], confs[0..io_cap], emitted, emitted_toks[0..io_cap]]`!
                     let mut full_io = [0u8; (4 * MAX_SPEC_WIDTH + 1) * 4];
                     let read_len = (4 * io_cap + 1) * 4;
