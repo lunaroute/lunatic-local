@@ -89,7 +89,11 @@ fn refdir_live_clip_if_available() {
         return;
     };
     let r = RefDir::open(&Path::new(&root).join("memo10s")).unwrap();
-    println!("memo10s n_steps = {}", r.n_steps());
+    assert_eq!(r.n_steps(), 1);
+    // n + 1 rows: the reference keeps the centred STFT's extra last frame (10 s = 1000 mel frames)
+    let (probs, shape) = r.f32("probs").unwrap();
+    assert_eq!(shape, vec![1001, 8]);
+    assert_eq!(probs.len(), 1001 * 8);
 }
 
 use model::cohere_audio::{load_wav_16k_mono, mel_frame_count, MelFrontend};
@@ -215,11 +219,6 @@ fn compressed_cache_holds_one_silence_row_per_speaker_with_speech() {
     assert!(!groups[1].is_empty() && groups[1].iter().all(|v| (100..150).contains(v)), "{:?}", groups[1]);
     assert!(groups[2..8].iter().all(|g| g.is_empty()));
     assert_eq!(src.iter().filter(|&&v| v == SILENCE).count(), 8);
-    for (s, p) in c.cache_rows() {
-        if *s == SILENCE {
-            assert_eq!(*p, [0.0f32; 8]);
-        }
-    }
 }
 
 #[test]
@@ -235,75 +234,6 @@ fn equal_scores_break_by_lowest_index() {
     let mut want: Vec<i32> = (0..220).chain(264..300).collect();
     want.extend([SILENCE; 8]);
     assert_eq!(c.cache_sources(), want);
-}
-
-#[test]
-fn replay_matches_reference_steps() {
-    let Ok(root) = std::env::var("NEMOTRON_DIAR_REF") else {
-        eprintln!("skip: NEMOTRON_DIAR_REF not set");
-        return;
-    };
-    let cfg = real_cfg();
-    for clip in ["lisp2m", "en2002b"] {
-        let r = RefDir::open(&Path::new(&root).join(clip)).unwrap();
-        let n_steps = r.n_steps();
-        assert!(n_steps > 0, "{clip}: no steps");
-        let mut c = SpeakerCache::new(&cfg);
-        let (mut n_compressed, mut n_tie) = (0, 0);
-        for i in 0..n_steps {
-            let name = |f: &str| format!("step{i:05}_{f}");
-            let mut want = r.i32(&name("cache_src")).unwrap().0;
-            want.extend(r.i32(&name("fifo_src")).unwrap().0);
-            assert_eq!(c.step_sources(), want, "{clip} step {i}: step input rows");
-            let (p, shape) = r.f32(&name("probs80")).unwrap();
-            assert_eq!(shape[1], 8);
-            let probs: Vec<[f32; 8]> = p.chunks_exact(8).map(|r| r.try_into().unwrap()).collect();
-            let chunk_start = r.scalar(&name("chunk_start")).unwrap() as i32;
-            let n_chunk = r.scalar(&name("num_chunk_frames")).unwrap() as usize;
-            let up = c.update(&probs, chunk_start, n_chunk);
-            assert_eq!(up.compressed, r.scalar(&name("compressed")).unwrap() != 0, "{clip} step {i}");
-            let want_after = r.i32(&name("cache_src_after")).unwrap().0;
-            if up.compressed {
-                n_compressed += 1;
-                let ref_kept: Vec<usize> = r.i32(&name("kept")).unwrap().0.iter().map(|&k| k as usize).collect();
-                let mine = base_multiset(&c, &up.kept); // also checks the speaker-group layout of `kept`
-                if up.kept != ref_kept {
-                    // torch.topk(sorted=False) leaves the order among equal scores undefined. Accept a
-                    // selection whose scores before the top-k boosts (which do not depend on how ties were
-                    // broken) form the same multiset as the reference's; then adopt the reference's.
-                    let theirs = base_multiset(&c, &ref_kept);
-                    assert_eq!(mine, theirs, "{clip} step {i}: kept sets differ beyond ties");
-                    n_tie += 1;
-                    c.replace_kept(&ref_kept);
-                }
-            }
-            assert_eq!(c.cache_sources(), want_after, "{clip} step {i}: cache after update");
-        }
-        println!("{clip}: replayed {n_steps} steps, {n_compressed} compressions, {n_tie} needed the tie rule");
-    }
-}
-
-/// Multiset (sorted bit patterns) of the base scores of a kept list. Kept entries are speaker-major
-/// candidate frame indices; the candidate count `n` marks a speaker's silence row (+inf) for the first
-/// 8 occurrences and a sentinel (-inf pick) after them.
-fn base_multiset(c: &SpeakerCache, kept: &[usize]) -> Vec<u32> {
-    let (base, n) = (c.last_base_scores(), c.last_n_candidates());
-    let n_scored = base.len() / 8;
-    let mut spk = 0;
-    let mut out: Vec<f32> = kept
-        .iter()
-        .map(|&k| {
-            if k == n {
-                spk += 1;
-                if spk <= 8 { f32::INFINITY } else { f32::NEG_INFINITY }
-            } else {
-                assert!(spk < 8 && k < n, "kept index {k} after all speaker groups");
-                base[spk * n_scored + k]
-            }
-        })
-        .collect();
-    out.sort_by(|a, b| a.total_cmp(b));
-    out.iter().map(|v| v.to_bits()).collect()
 }
 
 // ---- Task 5: segments, speakers and words ----
@@ -428,17 +358,24 @@ fn none_words_join_neighbouring_turn() {
 fn agreement_finds_permutation() {
     let a = frames(1000, &[(0, 0.0, 4.0, 0.9), (1, 5.0, 9.0, 0.9)]);
     let swapped: Vec<[f32; 8]> = a.iter().map(|p| { let mut q = *p; q.swap(0, 1); q }).collect();
-    let (agree, map) = frame_agreement(&a, &swapped, 0.5);
+    let (agree, map) = frame_agreement(&a, &swapped, 0.5).unwrap();
     assert_eq!(agree, 1.0);
     assert_eq!(map, [1, 0, 2, 3, 4, 5, 6, 7]);
-    assert_eq!(max_abs_diff(&a, &a), 0.0);
-    assert!((max_abs_diff(&a, &swapped) - 0.89).abs() < 1e-6);
+    assert_eq!(max_abs_diff(&a, &a).unwrap(), 0.0);
+    assert!((max_abs_diff(&a, &swapped).unwrap() - 0.89).abs() < 1e-6);
     // one frame of 1000 differs: 800 speech frames, one extra speaker frame on the hyp side
     let mut h = swapped.clone();
     h[450][4] = 0.9;
-    let (agree, _) = frame_agreement(&a, &h, 0.5);
+    let (agree, _) = frame_agreement(&a, &h, 0.5).unwrap();
     assert!((agree - 800.0 / 801.0).abs() < 1e-12, "{agree}");
     // silence on both sides agrees by definition
     let s = frames(10, &[]);
-    assert_eq!(frame_agreement(&s, &s, 0.5).0, 1.0);
+    assert_eq!(frame_agreement(&s, &s, 0.5).unwrap().0, 1.0);
+    // unequal lengths and empty input are errors, not a score
+    assert!(frame_agreement(&a, &[], 0.5).is_err());
+    assert!(frame_agreement(&[], &[], 0.5).is_err());
+    assert!(frame_agreement(&a, &a[..10], 0.5).is_err());
+    assert!(max_abs_diff(&a, &a[..10]).is_err());
+    assert!(max_abs_diff(&a, &[]).is_err());
+    assert!(max_abs_diff(&[], &[]).is_err());
 }

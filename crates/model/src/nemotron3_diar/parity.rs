@@ -2,11 +2,20 @@
 
 use super::N_SPK;
 
-pub fn max_abs_diff(a: &[[f32; 8]], b: &[[f32; 8]]) -> f32 {
-    a.iter()
+/// Both arrays must be non-empty and the same length; the caller slices the reference explicitly.
+fn check_comparable(a: &[[f32; 8]], b: &[[f32; 8]]) -> anyhow::Result<()> {
+    anyhow::ensure!(!a.is_empty() && !b.is_empty(), "cannot compare empty probability arrays ({} vs {} rows)", a.len(), b.len());
+    anyhow::ensure!(a.len() == b.len(), "probability arrays differ in length ({} vs {} rows)", a.len(), b.len());
+    Ok(())
+}
+
+/// Largest absolute difference. Errors on unequal lengths or empty input.
+pub fn max_abs_diff(a: &[[f32; 8]], b: &[[f32; 8]]) -> anyhow::Result<f32> {
+    check_comparable(a, b)?;
+    Ok(a.iter()
         .zip(b)
         .flat_map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs()))
-        .fold(0.0, f32::max)
+        .fold(0.0, f32::max))
 }
 
 fn permutations(items: &[usize], k: usize, cur: &mut Vec<usize>, used: &mut [bool], out: &mut Vec<Vec<usize>>) {
@@ -28,10 +37,9 @@ fn permutations(items: &[usize], k: usize, cur: &mut Vec<usize>, used: &mut [boo
 /// Share of frames where either side has speech on which the binarised activity agrees, after the best
 /// one-to-one slot permutation (brute force over the slots active in either file; the permutation that
 /// maximises co-active frames, as `best_mapping` does). The array maps hyp slot -> reference slot; slots
-/// active in neither file map to themselves. Frames beyond the shorter array are ignored; no speech gives 1.0.
-pub fn frame_agreement(reference: &[[f32; 8]], hyp: &[[f32; 8]], threshold: f32) -> (f64, [usize; 8]) {
-    let n = reference.len().min(hyp.len());
-    let (reference, hyp) = (&reference[..n], &hyp[..n]);
+/// active in neither file map to themselves. Errors on unequal lengths or empty input; no speech gives 1.0.
+pub fn frame_agreement(reference: &[[f32; 8]], hyp: &[[f32; 8]], threshold: f32) -> anyhow::Result<(f64, [usize; 8])> {
+    check_comparable(reference, hyp)?;
     let mut active_any = [false; N_SPK];
     let mut overlap = [[0u64; N_SPK]; N_SPK]; // [ref][hyp]
     for (r, h) in reference.iter().zip(hyp) {
@@ -80,5 +88,5 @@ pub fn frame_agreement(reference: &[[f32; 8]], hyp: &[[f32; 8]], threshold: f32)
         }
     }
     let agree = if speech == 0 { 1.0 } else { same as f64 / speech as f64 };
-    (agree, map)
+    Ok((agree, map))
 }
