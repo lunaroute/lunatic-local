@@ -472,7 +472,7 @@ impl Nemotron3DiarGpu {
         Ok(StepOut { probs80: probs, logits10: logits })
     }
 
-    /// The dispatches of one step, in order: (name, pipeline index or `None` for the gather
+    /// The dispatches of one step, in order: (op kind, pipeline index or `None` for the gather
     /// pipeline, push constants, grid).
     fn step_ops(&self, l: usize, n_valid: usize) -> Vec<StepOp> {
         let c = &self.cfg;
@@ -483,43 +483,43 @@ impl Nemotron3DiarGpu {
         let elem_gx = |cols: u32| (cols / 4).div_ceil(DIAR_WG_ELEMENTWISE);
         let sh = &self.sh;
         let mut ops: Vec<StepOp> = Vec::new();
-        let mut op = |name: String, pipe: Option<usize>, (push, grid): (Vec<u8>, (u32, u32, u32))| {
-            ops.push(StepOp { name, pipe, push, grid })
+        let mut op = |kind: &'static str, pipe: Option<usize>, (push, grid): (Vec<u8>, (u32, u32, u32))| {
+            ops.push(StepOp { kind, pipe, push, grid })
         };
-        op("gather_ln".into(), None, (diar_push(l32, d32, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+        op("gather_ln", None, (diar_push(l32, d32, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
         for (li, lp) in self.layer_pipes.iter().enumerate() {
             let add = u32::from(li > 0);
-            op(format!("l{li}.ln1"), Some(lp.ln1), (whisp_push(d32, add, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
-            op(format!("l{li}.qkv"), Some(lp.qkv), gemm(sh.qkv, l32));
-            op(format!("l{li}.rope_split"), Some(self.p_rope), (diar_push(l32, h32, dh32, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
+            op("ln", Some(lp.ln1), (whisp_push(d32, add, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+            op("qkv_gemm", Some(lp.qkv), gemm(sh.qkv, l32));
+            op("rope_split", Some(self.p_rope), (diar_push(l32, h32, dh32, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
             op(
-                format!("l{li}.attn"),
+                "attn",
                 Some(self.p_attn),
                 (whisp_push(l32, h32, 0, keys, 0, 0, scale, 0.0), (l32.div_ceil(ATTN_ROWS), h32, 1)),
             );
-            op(format!("l{li}.o"), Some(lp.o), gemm(sh.o, l32));
-            op(format!("l{li}.ln2"), Some(lp.ln2), (whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
-            op(format!("l{li}.fc1"), Some(lp.fc1), gemm(sh.fc1, l32));
+            op("o_gemm", Some(lp.o), gemm(sh.o, l32));
+            op("ln", Some(lp.ln2), (whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+            op("fc1_gemm", Some(lp.fc1), gemm(sh.fc1, l32));
             op(
-                format!("l{li}.gelu"),
+                "gelu",
                 Some(lp.gelu),
                 (diar_push(sh.fc1.0, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(sh.fc1.0), l32, 1)),
             );
-            op(format!("l{li}.fc2"), Some(lp.fc2), gemm(sh.fc2, l32));
+            op("fc2_gemm", Some(lp.fc2), gemm(sh.fc2, l32));
         }
         let t = &self.tail;
-        op("final_ln".into(), Some(t.final_ln), (whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
-        op("proj".into(), Some(t.proj), gemm(sh.proj, l32));
-        op("proj_bias".into(), Some(t.proj_bias), (diar_push(hh32, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(hh32), l32, 1)));
-        op("im2col".into(), Some(t.im2col), (whisp_push(l32, hh32, 1, 1, 0, 0, 0.0, 0.0), (hh32.div_ceil(IM2COL_WG), l32, 1)));
-        op("conv".into(), Some(t.conv), gemm(sh.conv, l32));
+        op("final_ln", Some(t.final_ln), (whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+        op("proj_gemm", Some(t.proj), gemm(sh.proj, l32));
+        op("proj_bias", Some(t.proj_bias), (diar_push(hh32, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(hh32), l32, 1)));
+        op("im2col", Some(t.im2col), (whisp_push(l32, hh32, 1, 1, 0, 0, 0.0, 0.0), (hh32.div_ceil(IM2COL_WG), l32, 1)));
+        op("conv_gemm", Some(t.conv), gemm(sh.conv, l32));
         op(
-            "conv_bias_relu".into(),
+            "conv_bias_relu",
             Some(t.conv_bias_relu),
             (diar_push(sh.conv.0, l32, 1, 0, 0, 0, 0.0, 0.0), (elem_gx(sh.conv.0), l32, 1)),
         );
-        op("dense".into(), Some(t.dense), gemm(sh.dense, SUBSAMPLE as u32 * l32));
-        op("head_out".into(), Some(t.head_out), (diar_push(l32, hh32, 0, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
+        op("dense_gemm", Some(t.dense), gemm(sh.dense, SUBSAMPLE as u32 * l32));
+        op("head_out", Some(t.head_out), (diar_push(l32, hh32, 0, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
         ops
     }
 
@@ -529,9 +529,12 @@ impl Nemotron3DiarGpu {
 
     fn build_cmd(&self, gpu: &Gpu, l: usize, n_valid: usize) -> Result<RecordedCmd> {
         let gather = self.gather.as_ref().context("step command without the gather pipeline")?;
-        let ops = self.step_ops(l, n_valid);
+        self.record_ops(gpu, gather, self.step_ops(l, n_valid).iter())
+    }
+
+    /// One command buffer of `ops` in order, each dispatch after a barrier on the previous one.
+    fn record_ops<'a>(&self, gpu: &Gpu, gather: &Pipe, ops: impl Iterator<Item = &'a StepOp>) -> Result<RecordedCmd> {
         let items: Vec<Item> = ops
-            .iter()
             .enumerate()
             .map(|(i, op)| {
                 let (gx, gy, gz) = op.grid;
@@ -541,28 +544,48 @@ impl Nemotron3DiarGpu {
         gpu.record_items(&items)
     }
 
-    /// Times each dispatch of one step of `l` rows on its own (one warm-up submit, then the mean of
-    /// 5), with every row the silence embedding and no row masked. Needs a prior `embed` (the gather
-    /// pipeline binds the file's embeddings). Returns `(op name, ms)` in dispatch order; the step's
-    /// scratch is left overwritten.
-    pub fn profile_step(&mut self, gpu: &Gpu, l: usize) -> Result<Vec<(String, f64)>> {
-        const REPS: usize = 5;
+    /// Profiles one step of `l` rows by op kind, with every row the silence embedding and no row
+    /// masked. For each kind, one command buffer holds all of that kind's dispatches of the step (every
+    /// layer's instance, in step order, with the step's own buffers and push constants) and is
+    /// submitted once to warm up and then `REPS` times; the kind's time is the median submit minus the
+    /// median submit of a single one-workgroup dispatch (the submit overhead), floored at 0. Running a
+    /// kind's dispatches back to back without the ops between them reads the same buffers, so the
+    /// numbers are timings only. Needs a prior `embed` (the gather pipeline binds the file's
+    /// embeddings); the step's scratch is left overwritten.
+    pub fn profile_step(&self, gpu: &Gpu, l: usize) -> Result<StepProfile> {
+        const REPS: usize = 15;
         let max_l = self.cfg.max_step_frames();
         ensure!((1..=max_l).contains(&l), "step of {l} rows (1..={max_l} supported)");
         let gather = self.gather.as_ref().filter(|_| self.n_enc > 0).context("profile_step without a successful embed")?;
         gpu.write_buf(&self.keep[self.i_src], bytemuck::cast_slice(&vec![SILENCE; l]))?;
-        let mut out = Vec::new();
-        for op in self.step_ops(l, l) {
-            let (gx, gy, gz) = op.grid;
-            let cmd = gpu.record_items(&[Item::Dispatch3(self.op_pipe(gather, &op), &op.push, gx, gy, gz, false)])?;
-            gpu.submit_recorded(&cmd)?;
-            let t = Instant::now();
+        let median_ms = |cmd: &RecordedCmd| -> Result<f64> {
+            gpu.submit_recorded(cmd)?;
+            let mut ms = Vec::with_capacity(REPS);
             for _ in 0..REPS {
-                gpu.submit_recorded(&cmd)?;
+                let t = Instant::now();
+                gpu.submit_recorded(cmd)?;
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
             }
-            out.push((op.name, t.elapsed().as_secs_f64() * 1e3 / REPS as f64));
+            ms.sort_by(f64::total_cmp);
+            Ok(ms[REPS / 2])
+        };
+        let ops = self.step_ops(l, l);
+        let trivial = StepOp { grid: (1, 1, 1), ..ops[0].clone() };
+        // The whole step first, so the GPU is warm when the short submits are timed.
+        let step_ms = median_ms(&self.record_ops(gpu, gather, ops.iter())?)?;
+        let baseline_ms = median_ms(&self.record_ops(gpu, gather, std::iter::once(&trivial))?)?;
+        let mut order: Vec<&'static str> = Vec::new();
+        for op in &ops {
+            if !order.contains(&op.kind) {
+                order.push(op.kind);
+            }
         }
-        Ok(out)
+        let mut kinds = Vec::with_capacity(order.len());
+        for kind in order {
+            let cmd = self.record_ops(gpu, gather, ops.iter().filter(|op| op.kind == kind))?;
+            kinds.push((kind.to_string(), (median_ms(&cmd)? - baseline_ms).max(0.0)));
+        }
+        Ok(StepProfile { l, step_ms, baseline_ms, kinds })
     }
 
     /// Offline diarisation of a whole 16 kHz mono recording, as the reference's offline forward:
@@ -616,8 +639,22 @@ impl Nemotron3DiarGpu {
     }
 }
 
+/// A step's time by op kind, from `Nemotron3DiarGpu::profile_step`.
+pub struct StepProfile {
+    /// Rows of the step.
+    pub l: usize,
+    /// Median time of one submit of the whole recorded step (no upload or readback).
+    pub step_ms: f64,
+    /// Median time of one submit holding a single one-workgroup dispatch, subtracted from each kind.
+    pub baseline_ms: f64,
+    /// `(op kind, ms per step)` in order of each kind's first dispatch in the step.
+    pub kinds: Vec<(String, f64)>,
+}
+
+#[derive(Clone)]
 struct StepOp {
-    name: String,
+    /// What the dispatch does, shared by every layer's instance (`profile_step` groups by it).
+    kind: &'static str,
     pipe: Option<usize>,
     push: Vec<u8>,
     grid: (u32, u32, u32),

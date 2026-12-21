@@ -242,20 +242,40 @@ fn degenerate_audio_returns_empty() {
     assert_eq!(eng.diarize(&gpu, &tone, &opts).unwrap().probs.len(), 7);
 }
 
+/// The per-kind profile accounts for the measured step: the kinds' times, each with the submit
+/// overhead taken off, add up to the whole-step submit within 35%. Needs only the model.
 #[test]
-fn profile_step_times_every_dispatch() {
-    let Some((model_dir, _)) = env_dirs() else { return };
+fn profile_step_kinds_sum_to_step() {
+    let Ok(model_dir) = std::env::var("NEMOTRON_DIAR_DIR") else {
+        eprintln!("skip: NEMOTRON_DIAR_DIR must be set");
+        return;
+    };
     let gpu = Gpu::new().unwrap();
-    let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir).unwrap();
+    let mut eng = Nemotron3DiarGpu::load(&gpu, Path::new(&model_dir)).unwrap();
     assert!(eng.profile_step(&gpu, 684).is_err(), "profile_step needs an embedded file");
     eng.embed(&gpu, &vec![0.0f32; 16_000]).unwrap();
-    let layers = eng.config().layers;
     for l in [684usize, 380] {
-        let ops = eng.profile_step(&gpu, l).unwrap();
-        // gather + 9 dispatches per layer + final LN, proj, bias, im2col, conv, bias+ReLU, dense, head.
-        assert_eq!(ops.len(), 1 + 9 * layers + 8, "L {l}");
-        assert!(ops.iter().all(|(_, ms)| ms.is_finite() && *ms > 0.0), "{ops:?}");
-        let total: f64 = ops.iter().map(|o| o.1).sum();
-        println!("profile L={l}: {} dispatches, {total:.2} ms summed; first {:?}, last {:?}", ops.len(), ops[0], ops.last().unwrap());
+        let p = eng.profile_step(&gpu, l).unwrap();
+        // gather_ln; ln, qkv_gemm, rope_split, attn, o_gemm, fc1_gemm, gelu, fc2_gemm per layer; then
+        // final_ln, proj_gemm, proj_bias, im2col, conv_gemm, conv_bias_relu, dense_gemm, head_out.
+        assert_eq!(p.kinds.len(), 17, "L {l}: {:?}", p.kinds);
+        assert!(p.kinds.iter().all(|(_, ms)| ms.is_finite() && *ms >= 0.0), "{:?}", p.kinds);
+        assert!(p.step_ms.is_finite() && p.step_ms > 0.0 && p.baseline_ms.is_finite());
+        let sum: f64 = p.kinds.iter().map(|k| k.1).sum();
+        println!(
+            "profile L={l}: step {:.2} ms, kinds sum {sum:.2} ms ({:.0}% of step), submit baseline {:.3} ms",
+            p.step_ms,
+            100.0 * sum / p.step_ms,
+            p.baseline_ms
+        );
+        let mut by_share = p.kinds.clone();
+        by_share.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (kind, ms) in &by_share {
+            println!("  {kind:<15} {ms:7.3} ms {:5.1}%", 100.0 * ms / p.step_ms);
+        }
+        if l == 684 {
+            let ratio = sum / p.step_ms;
+            assert!((0.65..=1.35).contains(&ratio), "L {l}: kinds sum {sum:.2} ms vs step {:.2} ms", p.step_ms);
+        }
     }
 }
