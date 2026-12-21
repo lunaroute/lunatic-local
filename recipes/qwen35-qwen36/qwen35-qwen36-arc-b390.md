@@ -7,6 +7,41 @@ text, `qwen3vl` vision (`mmproj-F16.gguf`), `/v1/decisions`, and `/v1/systemone`
 bounding-box grounding) from one binary with automatic `.qsc` sidecar relayout and 128K `Q8_0` KV
 context on 32 GB laptops. See [`docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md`](../../docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md) for full Intel Panther Lake architecture and fix notes.
 
+## Sampled Responses on Xe3 (2026-12-20)
+
+The B390 now reads Qwen3.x scores from coherent host-cached memory when available. For sampling, it runs the full output head without first computing a greedy winner. A Q6_K head no longer does both screening and a second projection. Greedy decoding still uses screening. This is **single-token sampling**, not Qwen4's sampled MTP path.
+
+Core Ultra X7 358H, 32 GB UMA, AC, Mesa ANV 26.3.1. Mean stream decode tok/s, `d1b7395` → `6dab0c8`. [All 72 observations](qwen35-qwen36-arc-b390-sampling-2026-12-20.csv) include output hashes, TTFT and wall rates. Each model used four fresh processes in baseline / candidate / candidate / baseline order (CSV suffixes A / B / C / D). All 18 short workload outputs, lengths and cache counts matched across all four runs.
+
+| GGUF | Sampled code | Sampled prose | Greedy control |
+|---|---:|---:|---:|
+| Qwen3.5-4B Q4_K_M | 24.34 → 33.01 | 24.22 → 32.88 | 34.91 → 34.82 |
+| Qwen3.5-9B Q4_K_M | 15.33 → 19.10 | 15.25 → 19.10 | 20.12 → 20.11 |
+| Qwen3.5-35B-A3B UD-IQ4_XS + embedded MTP | 25.17 → 30.15 | 24.09 → 31.34 | 51.10 → 47.98 |
+| Qwen3.6-35B-A3B UD-IQ4_XS | 25.46 → 33.61 | 26.12 → 33.63 | 35.41 → 35.28 |
+| Qwen3.6-27B IQ4_XS | 6.13 → 6.56 | 6.00 → 6.55 | 6.65 → 6.69 |
+| Qwen3.8-27B UD-IQ4_XS | 6.59 → 6.89 | 6.55 → 6.91 | 6.90 → 6.92 |
+
+Two samples per arm are not a confidence interval. Qwen3.8 coding did not clearly beat run-to-run variation. Greedy results are controls, not a speed claim. Only the 3.5 MoE used embedded MTP for greedy in these default server runs.
+
+### Reproduction and checks
+
+Build `cargo build --release --locked --features vulkan -p lunatic-local --bin lunatic-local` at each revision. Serve one GGUF at a time; retain the sidecar and use the same file for all four processes. Run the candidate's benchmark script against both builds, first without `--compare` to save the baseline JSON, then with `--compare baseline.json` on subsequent runs:
+
+```sh
+target/release/lunatic-local serve "$GGUF" --host 127.0.0.1 --port 18099 --ctx 32768 --slots 1 --no-mmproj
+# In a second shell, once /v1/models returns 200:
+python3 scripts/bench_qwen4_b390.py --port 18099 > baseline.json
+# After stopping the server, check sampled vs standalone scores on the candidate:
+QWEN35_TEST_MODEL="$GGUF" cargo test --release --locked -p model --lib xe_sample_matches_standalone -- --ignored
+```
+
+The 32K setting is capacity. Requests after a 24-token warmup used 38/42 input tokens, no cached tokens, 128 sampled outputs, 96 greedy outputs, seed 42 and no reasoning. See the [stream timing definition](../qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark). The GPU test compared every f32 score after restoring a 16-token prefix with 1/7/8-token suffixes and checked the next greedy step on all six files. The older Qwen3.8 test against the separate legacy `GpuDecode` engine matched 22/24 tokens on **both** revisions; MTP vs plain matched 24/24. No tolerance was changed.
+
+### Native experiment (not shipped)
+
+On the first 32 Qwen3.5-35B shared experts, two Q8_0 512×2048 projections feed SwiGLU and Q8 activation quantization, followed by a Q8_0 2048×512 projection. With synthetic activations, all six intermediate and output buffers matched bit-for-bit at M=1 and M=2. One resident list per backend, 32 chains per submit/wait, 10 warmups and 100 timed lists, four alternating trials per backend: median per-chain Vulkan / Level Zero time was **44.58 / 38.27 µs** at M=1 and **51.57 / 40.20 µs** at M=2. This isolated DP4A experiment does not include routed experts, the rest of the model or interop costs. Production remains Vulkan.
+
 ## Verified Live Intel Arc B390 Benchmarks
 
 Measured on Intel Core Ultra X7 358H / Arc B390 iGPU (35 W PL1 laptop, 30 GiB RAM,
