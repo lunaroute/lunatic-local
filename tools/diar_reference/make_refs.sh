@@ -9,7 +9,7 @@
 #   NEMOTRON_DIAR_DATA   recordings: nat-reference-16k.wav, yt/WhXPEmdNRpA.wav, ami/wav/EN2002b.wav
 #                        [~/.local/share/lunatic-diar/data]
 #
-# Clips (each directory gets audio.wav, index.json, <array>.bin, meta.json):
+# Clips (each directory gets audio.wav, index.json, <array>.bin, meta.json, segments.json):
 #   memo10s     first 10 s of nat-reference-16k.wav
 #   silence5s   5 s of zeros
 #   lisp2m      WhXPEmdNRpA.wav from 600 s for 120 s (two speakers)
@@ -63,6 +63,7 @@ build() {
     rm -f "$dir"/*.bin "$dir/index.json"
     "$PY" -I "$HERE/export_raw.py" "$work/steps.npz" "$dir" --check
     "$PY" -I "$HERE/export_raw.py" "$work/probs.npz" "$dir" --merge --check
+    "$PY" -I "$HERE/segments.py" "$work/probs.npz" --format json > "$dir/segments.json"
     rm -rf "$work"
 }
 

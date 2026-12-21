@@ -2,9 +2,15 @@
 //! CPU-side code compiles on every platform; GPU code is added behind the macOS Metal cfg.
 
 pub mod cache;
+pub mod parity;
+pub mod post;
 pub mod refdata;
 
 pub use cache::{CacheUpdate, SpeakerCache, SILENCE};
+pub use post::{
+    assign_speakers, extract_segments, finalize, speaker_letter, speaker_turns, DiarOptions, DiarResult, DiarTiming, Segment,
+    Turn,
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;

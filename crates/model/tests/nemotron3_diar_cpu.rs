@@ -305,3 +305,125 @@ fn base_multiset(c: &SpeakerCache, kept: &[usize]) -> Vec<u32> {
     out.sort_by(|a, b| a.total_cmp(b));
     out.iter().map(|v| v.to_bits()).collect()
 }
+
+// ---- Task 5: segments, speakers and words ----
+
+use model::cohere_asr::WordTimestamp;
+use model::nemotron3_diar::parity::{frame_agreement, max_abs_diff};
+use model::nemotron3_diar::{
+    assign_speakers, extract_segments, finalize, speaker_letter, speaker_turns, DiarOptions, DiarTiming,
+};
+
+/// 10 ms frames, all slots at 0.01 except `on`: (slot, from_s, to_s, prob).
+fn frames(n: usize, on: &[(usize, f64, f64, f32)]) -> Vec<[f32; 8]> {
+    let mut v = vec![[0.01f32; 8]; n];
+    for &(slot, a, b, p) in on {
+        for f in (a * 100.0).round() as usize..(b * 100.0).round() as usize {
+            v[f][slot] = p;
+        }
+    }
+    v
+}
+
+fn word(w: &str, start: f64, end: f64) -> WordTimestamp {
+    WordTimestamp { word: w.into(), start, end }
+}
+
+#[test]
+fn small_slots_dropped_and_letters_follow_first_appearance() {
+    let probs = frames(2100, &[(3, 0.0, 10.0, 0.9), (1, 10.0, 20.0, 0.9), (5, 3.0, 6.5, 0.8)]);
+    let r = finalize(probs, &DiarOptions::default(), DiarTiming::default());
+    assert_eq!(r.slot_speaker[3], Some(0));
+    assert_eq!(r.slot_speaker[1], Some(1));
+    assert_eq!(r.slot_speaker[5], None);
+    assert_eq!(r.n_speakers, 2);
+    assert_eq!(r.segments.len(), 2);
+    assert_eq!((r.segments[0].speaker, r.segments[0].start, r.segments[0].end), (0, 0.0, 10.0));
+    assert_eq!((r.segments[1].speaker, r.segments[1].start, r.segments[1].end), (1, 10.0, 20.0));
+    assert_eq!(speaker_letter(0), "A");
+    assert_eq!(speaker_letter(1), "B");
+    assert_eq!(speaker_letter(25), "Z");
+    assert_eq!(speaker_letter(26), "AA");
+    // a slot's speech is the sum over its own segments: two 3 s runs make 6 s and stay
+    let probs = frames(1000, &[(2, 0.0, 3.0, 0.9), (2, 5.0, 8.0, 0.9)]);
+    let r = finalize(probs, &DiarOptions::default(), DiarTiming::default());
+    assert_eq!((r.n_speakers, r.segments.len()), (1, 2));
+    // empty and silent input give an empty result
+    let r = finalize(vec![], &DiarOptions::default(), DiarTiming::default());
+    assert_eq!((r.n_speakers, r.segments.len()), (0, 0));
+}
+
+#[test]
+fn segments_match_reference_tool() {
+    let Ok(root) = std::env::var("NEMOTRON_DIAR_REF") else {
+        eprintln!("skip: NEMOTRON_DIAR_REF not set");
+        return;
+    };
+    let dir = Path::new(&root).join("lisp2m");
+    let (flat, shape) = RefDir::open(&dir).unwrap().f32("probs").unwrap();
+    assert_eq!(shape[1], 8);
+    let probs: Vec<[f32; 8]> = flat.chunks_exact(8).map(|c| c.try_into().unwrap()).collect();
+    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("segments.json")).unwrap()).unwrap();
+    let want = json["segments"].as_array().unwrap();
+    let got = extract_segments(&probs, json["frame_s"].as_f64().unwrap(), json["threshold"].as_f64().unwrap() as f32);
+    assert!(want.len() > 2, "reference has {} segments", want.len());
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(want) {
+        assert_eq!(g.0 as u64, w["speaker"].as_u64().unwrap());
+        assert!((g.1 - w["start"].as_f64().unwrap()).abs() < 5e-4, "{g:?} vs {w}");
+        assert!((g.2 - w["end"].as_f64().unwrap()).abs() < 5e-4, "{g:?} vs {w}");
+    }
+}
+
+#[test]
+fn word_takes_speaker_with_most_mass_and_gap_word_takes_nearest() {
+    // A (slot 0) 0-10 s, B (slot 1) 10.4-20 s; slot 0 also carries the first 0.6 s of the overlap word below.
+    let probs = frames(2600, &[(0, 0.0, 10.0, 0.9), (1, 10.4, 20.0, 0.9), (0, 21.0, 21.6, 0.9), (1, 21.6, 22.0, 0.9)]);
+    let r = finalize(probs, &DiarOptions { threshold: 0.5, min_speaker_s: 0.0 }, DiarTiming::default());
+    assert_eq!((r.slot_speaker[0], r.slot_speaker[1]), (Some(0), Some(1)));
+    let words = [
+        word("overlap", 21.0, 22.0),  // 60 frames of A, 40 of B
+        word("gap", 10.0, 10.2),      // 0.2 s after A ends, no frame above threshold
+        word("mid", 5.0, 5.5),        // inside A
+        word("far", 24.0, 24.3),      // 2 s from any speech
+    ];
+    let got = assign_speakers(&words, &r, 0.5);
+    assert_eq!(got, vec![Some(0), Some(0), Some(0), None]);
+    // nearest wins between two neighbours: 10.2-10.3 is 0.1 s from B's start (10.4), 0.2 s from A's end (10.0)
+    let got = assign_speakers(&[word("near_b", 10.2, 10.3)], &r, 0.5);
+    assert_eq!(got, vec![Some(1)]);
+    // a zero-length word still reads one frame
+    assert_eq!(assign_speakers(&[word("z", 5.0, 5.0)], &r, 0.5), vec![Some(0)]);
+}
+
+#[test]
+fn none_words_join_neighbouring_turn() {
+    let w: Vec<WordTimestamp> = (0..5).map(|i| word("w", i as f64, i as f64 + 0.5)).collect();
+    let turns = speaker_turns(&w, &[None, Some(0), Some(0), None, Some(1)]);
+    assert_eq!(turns.len(), 2);
+    assert_eq!((turns[0].speaker, turns[0].words.clone(), turns[0].start, turns[0].end), (Some(0), 0..4, 0.0, 3.5));
+    assert_eq!((turns[1].speaker, turns[1].words.clone(), turns[1].start, turns[1].end), (Some(1), 4..5, 4.0, 4.5));
+    // no word has a speaker: one turn with None; no words: no turns
+    let t = speaker_turns(&w[..2], &[None, None]);
+    assert_eq!((t.len(), t[0].speaker, t[0].words.clone()), (1, None, 0..2));
+    assert!(speaker_turns(&[], &[]).is_empty());
+}
+
+#[test]
+fn agreement_finds_permutation() {
+    let a = frames(1000, &[(0, 0.0, 4.0, 0.9), (1, 5.0, 9.0, 0.9)]);
+    let swapped: Vec<[f32; 8]> = a.iter().map(|p| { let mut q = *p; q.swap(0, 1); q }).collect();
+    let (agree, map) = frame_agreement(&a, &swapped, 0.5);
+    assert_eq!(agree, 1.0);
+    assert_eq!(map, [1, 0, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(max_abs_diff(&a, &a), 0.0);
+    assert!((max_abs_diff(&a, &swapped) - 0.89).abs() < 1e-6);
+    // one frame of 1000 differs: 800 speech frames, one extra speaker frame on the hyp side
+    let mut h = swapped.clone();
+    h[450][4] = 0.9;
+    let (agree, _) = frame_agreement(&a, &h, 0.5);
+    assert!((agree - 800.0 / 801.0).abs() < 1e-12, "{agree}");
+    // silence on both sides agrees by definition
+    let s = frames(10, &[]);
+    assert_eq!(frame_agreement(&s, &s, 0.5).0, 1.0);
+}
