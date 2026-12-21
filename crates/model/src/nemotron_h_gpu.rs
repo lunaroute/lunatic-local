@@ -2736,7 +2736,15 @@ impl NemotronHGpu {
                 OwItem::D3(pi, p, gx, gy, gz, b) => Item::Dispatch3(&self.pipes[*pi], p, *gx, *gy, *gz, *b),
             })
             .collect();
-        let _ = gpu.run_items(&items, 1)?;
+        // A 2K prefill past 6K context exceeds Xe's 5s job timeout. Split submissions, not tokens.
+        #[cfg(target_os = "linux")]
+        if gpu.props.vendor_id == 0x8086 && n > 512 {
+            gpu.submit_chain(&gpu.record_chain(&items, 64)?)?;
+        } else {
+            gpu.run_items(&items, 1)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        gpu.run_items(&items, 1)?;
 
         let mut all_logits = vec![0.0f32; q * vocab];
         gpu.read_buf_at(&self.keep[self.i_pf_big0], 0, bytemuck::cast_slice_mut(&mut all_logits))?;
