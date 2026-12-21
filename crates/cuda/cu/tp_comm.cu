@@ -832,13 +832,14 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
 
     // Grid-wide arrive on `cta_arrive[slot]` (same protocol as `tp2_push_sum_fp8`): the release
     // flag is published only after every row's packet has been written by its CTA.
+    // CTAs `r >= rows` returned early above, so exactly `rows` CTAs arrive here.
     if (tid == 0) {
         __threadfence_system();
-        if (gridDim.x == 1) {
+        if (rows == 1) {
             tp2_st_release_sys_u64(rem_flag, seq);
         } else {
             uint32_t prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
-            if (prev + 1u == gridDim.x) {
+            if (prev + 1u == (uint32_t)rows) {
                 a.state->cta_arrive[slot] = 0u;
                 __threadfence_system();
                 tp2_st_release_sys_u64(rem_flag, seq);

@@ -3128,7 +3128,7 @@ void ink2_moe_prep_128_fast(const __grid_constant__ Ink2MoePrepFusedArgs a) {
             float red[32];
             float scales[3];
         } q;
-        float rtr_hi[4][8];
+        float rtr_hi[4][16];
         struct {
             int32_t counts[128];
             int32_t cursor[128];
@@ -3141,17 +3141,18 @@ void ink2_moe_prep_128_fast(const __grid_constant__ Ink2MoePrepFusedArgs a) {
 
     const int quant_ctas = ((a.is_mxfp8 & 16) != 0) ? 0 : T;
 
+    if (blk == 0 && (a.is_mxfp8 & 2) != 0) {
+        if (tid < 2) {
+            a.expert_offsets[130 + tid] = 0;
+        }
+        const int tot_p = T * 8;
+        if (tid < tot_p) {
+            a.expert_offsets[136 + tid] = 0;
+        }
+    }
+
     // 1. Activation quantization CTAs (`0 .. quant_ctas - 1`)
     if (blk < quant_ctas) {
-        if (blk == 0 && (a.is_mxfp8 & 2) != 0) {
-            if (tid < 2) {
-                a.expert_offsets[130 + tid] = 0;
-            }
-            const int tot_p = T * 8;
-            if (tid < tot_p) {
-                a.expert_offsets[136 + tid] = 0;
-            }
-        }
         lf_pdl_wait();
         const int row = blk;
         const bf16_t* src = a.x + (int64_t)row * 2304;
@@ -3330,7 +3331,7 @@ void ink2_moe_prep_128_fast(const __grid_constant__ Ink2MoePrepFusedArgs a) {
         float max_val = -FLT_MAX;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            float best_s = -FLT_MAX;
+            float best_s = -INFINITY;
             int best_e = INT32_MAX;
 #pragma unroll
             for (int q = 0; q < 8; ++q) {
@@ -3349,6 +3350,7 @@ void ink2_moe_prep_128_fast(const __grid_constant__ Ink2MoePrepFusedArgs a) {
                     best_e = oe;
                 }
             }
+            if ((uint32_t)best_e >= 128u) best_e = k;
             int win_sub = best_e & 15;
             int win_q = best_e >> 4;
             float my_win = (win_q < 4)
@@ -3362,14 +3364,14 @@ void ink2_moe_prep_128_fast(const __grid_constant__ Ink2MoePrepFusedArgs a) {
                 sm.tail.ids[tok * 8 + k] = best_e;
             }
             if (sub == win_sub) {
-                if (win_q == 0) r_sel[0] = -FLT_MAX;
-                else if (win_q == 1) r_sel[1] = -FLT_MAX;
-                else if (win_q == 2) r_sel[2] = -FLT_MAX;
-                else if (win_q == 3) r_sel[3] = -FLT_MAX;
-                else if (win_q == 4) r_sel[4] = -FLT_MAX;
-                else if (win_q == 5) r_sel[5] = -FLT_MAX;
-                else if (win_q == 6) r_sel[6] = -FLT_MAX;
-                else r_sel[7] = -FLT_MAX;
+                if (win_q == 0) r_sel[0] = -INFINITY;
+                else if (win_q == 1) r_sel[1] = -INFINITY;
+                else if (win_q == 2) r_sel[2] = -INFINITY;
+                else if (win_q == 3) r_sel[3] = -INFINITY;
+                else if (win_q == 4) r_sel[4] = -INFINITY;
+                else if (win_q == 5) r_sel[5] = -INFINITY;
+                else if (win_q == 6) r_sel[6] = -INFINITY;
+                else r_sel[7] = -INFINITY;
             }
         }
         if (active_tok && sub == 0) {

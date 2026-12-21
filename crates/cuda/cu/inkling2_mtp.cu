@@ -477,7 +477,7 @@ LF_KERNEL(ink2_mtp_gqa_block_splitk, Ink2MtpAttnArgs) {
     int kh = blockIdx.y;
     int split = blockIdx.z;
     lf_pdl_wait();
-    if (b >= b_cnt || kh >= a.n_kv || split >= num_splits || cur_bs <= 0 || cur_bs > 8 || a.head_dim != 128 || a.n_q != a.n_kv * 3) {
+    if (b >= b_cnt || kh >= a.n_kv || split >= num_splits || cur_bs <= 0 || cur_bs > 8 || a.head_dim != 128 || a.n_q != a.n_kv * 3 || blockDim.x != 256) {
         lf_pdl_launch();
         return;
     }

@@ -685,6 +685,9 @@ impl TpRankEndpoints {
         spec_margin: f32,
         verify_skip_last: i32,
     ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
         let mut a = Tp2VocabRedArgs {
             state: self.state_ptr,
             local_logits,
