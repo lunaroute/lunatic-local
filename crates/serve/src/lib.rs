@@ -1426,8 +1426,21 @@ impl Engine {
                         }
                         eng
                     } else if is_flint {
+                        let df_cand = if n_draft > 0 && tp_size == 1 {
+                            cuda::dflash::discover_dflash_gguf(model, draft_path)
+                        } else {
+                            None
+                        };
                         let eff_chunk = chunk.unwrap_or(def_qsc_chunk);
-                        cuda::CudaEngine::open_flint(model, ctx_usize, eff_chunk, tp_size, devices_spec)?
+                        let mut eng = cuda::CudaEngine::open_flint(model, ctx_usize, eff_chunk, tp_size, devices_spec)?;
+                        if let Some(df_path) = df_cand {
+                            let g_df = gguf::Gguf::open(model)?;
+                            let sc_df = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
+                            if let Err(e) = eng.attach_dflash(&df_path, &g_df, &sc_df) {
+                                eprintln!("lunatic-local serve CUDA: Flint DFlash {} skipped: {e:#}", df_path.display());
+                            }
+                        }
+                        eng
                     } else if is_qwen35 {
                         let df_cand = if n_draft > 0 && tp_size == 1 {
                             cuda::dflash::discover_dflash_gguf(model, draft_path)

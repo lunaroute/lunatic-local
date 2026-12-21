@@ -2,7 +2,7 @@
 
 Native portable dual-arch (`sm_86` RTX 3090 + `sm_120a` Blackwell) zero-`cuBLAS` CUDA multimodal Vision Transformer (`mmproj-F16.gguf` / `BF16` / `F32`) support across **all vision-capable architectures** in `lunatic-local`:
 
-- **`Qwen3Vl`** (`qwen3vl_merger` / `qwen2.5vl_merger`): **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Qwen3.5/3.6/3.8** dense & MoE — 27-layer ViT (`E=1152`, `16H × 72D`, Vision 2D M-RoPE, 2×2 spatial merge, 2-layer GELU projector) + exact 3D interleaved M-RoPE (`sections = [11, 11, 10, 0]`) + post-image `mrope_delta` offset-adjusted graphed decode + Qwen4 `ple_image_token_id` PLE gather.
+- **`Qwen3Vl`** (`qwen3vl_merger`): **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Qwen3.5/3.6/3.8** dense & MoE — 27-layer ViT (`E=1152`, `16H × 72D`, Vision 2D M-RoPE, 2×2 spatial merge, 2-layer GELU projector) + exact 3D interleaved M-RoPE (`sections = [11, 11, 10, 0]`) + post-image `mrope_delta` offset-adjusted graphed decode + Qwen4 `ple_image_token_id` PLE gather. (`qwen2.5vl_merger` projectors use a different tensor layout and are rejected explicitly at load time.)
 - **`Inkling2v`** (`inkling2v`): **Inkling-2-Mini** (both GGUF + `.qsc` **and** native HF safetensors directories) — 23-layer ViT (`E=1024`, `16H × 64D`, CLS token + `pre_ln` + LayerScale + 2D Normal RoPE + 2×2 spatial merge + 2-layer exact-`erff` GELU projector) + `token_embd_norm` bypass for projected image embeddings.
 
 Supports `TP=1`, PCIe `TP=2`, and hybrid `PP × TP` (`Qwen4`/`Qwen3.8-Flash-Next`), with lazy VRAM residency (`0 MiB` extra VRAM on text-only workloads; validates GGUF header & `proj_dim` in `<1 ms` on startup and materializes `VisionEncoderCuda` on the first image request, or eagerly with `LUNATIC_VISION_EAGER=1`).

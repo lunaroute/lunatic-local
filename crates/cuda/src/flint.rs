@@ -620,8 +620,8 @@ impl FlintScratch {
             d_q: alloc(max_rows * nh * hd * 4)?,
             d_k: alloc(max_rows * (nh + 2 * nkv) * hd * 4)?, // holds separate K OR fused `[Q ; K ; V]`
             d_v: alloc(max_rows * nkv * hd * 4)?,
-            d_part_o: alloc(4 * FLINT_SPLIT_K_GLOB * nh * hd * 4)?,
-            d_part_ml: alloc(4 * FLINT_SPLIT_K_GLOB * nh * 8)?,
+            d_part_o: alloc(8 * FLINT_SPLIT_K_GLOB * nh * hd * 4)?,
+            d_part_ml: alloc(8 * FLINT_SPLIT_K_GLOB * nh * 8)?,
             d_attn_bf16: alloc(max_rows * nh * hd * 2)?,
             d_attn_q8: alloc(max_rows * nh * hd)?,
             d_attn_ds: alloc(max_rows * (nh * hd / 16) * 8)?,
@@ -634,12 +634,12 @@ impl FlintScratch {
             d_ffn_ds: alloc(max_rows * (lff_max / 16).max(1) * 8)?,
             d_ffn_down: alloc(max_rows * e * 4)?,
             d_moe_bf16_part: alloc(max_rows * e * 2)?,
-            d_logits: alloc(4 * local_vocab * 4)?,
-            d_q6kp_xabs: alloc(4 * (e / 16).max(1) * 4)?,
-            d_q6kp_meta: alloc(4 * 32)?,
-            d_am_vals: alloc(4 * 64 * 4)?,
-            d_am_idxs: alloc(4 * 64 * 4)?,
-            d_argmax: alloc(16)?,
+            d_logits: alloc(8 * local_vocab * 4)?,
+            d_q6kp_xabs: alloc(8 * (e / 16).max(1) * 4)?,
+            d_q6kp_meta: alloc(8 * 32)?,
+            d_am_vals: alloc(8 * 64 * 4)?,
+            d_am_idxs: alloc(8 * 64 * 4)?,
+            d_argmax: alloc(8 * 4)?,
         })
     }
 }
@@ -650,11 +650,58 @@ enum FlintHead {
     LastArgmax,
     LastLogits,
     VerifyAll,
+    VerifyLogits,
 }
 
 struct FlintPrefixSlot {
     tokens: Vec<u32>,
     d_swa_kv_copy: DeviceBuffer,
+    df_kv_copy: Option<crate::dflash::DFlashKvSnapshot>,
+}
+
+struct FlintDFlashState {
+    dflash: crate::dflash::DFlashCuda,
+    graph_m1_tap: [Option<GraphExec>; 2],
+    m1_tap_warmed: [bool; 2],
+    graph_verify_tap: [Option<GraphExec>; 7],
+    verify_tap_warmed: [bool; 7],
+    graph_verify_logits_tap: [Option<GraphExec>; 7],
+    verify_logits_tap_warmed: [bool; 7],
+}
+
+pub fn validate_flint_dflash_cfg(
+    target_embd: usize,
+    target_layers_total: usize,
+    draft_embd: usize,
+    block_size: usize,
+    target_layers: &[usize],
+) -> Result<()> {
+    ensure!(
+        draft_embd == target_embd,
+        "Flint DFlash n_embd {draft_embd} != target n_embd {target_embd}"
+    );
+    ensure!(
+        (2..=8).contains(&block_size),
+        "Flint DFlash block_size {block_size} outside supported 2..=8"
+    );
+    ensure!(!target_layers.is_empty(), "Flint DFlash target_layers is empty");
+    for &tl in target_layers {
+        ensure!(
+            tl < target_layers_total,
+            "Flint DFlash target_layer {tl} >= target n_layer {target_layers_total}"
+        );
+    }
+    Ok(())
+}
+
+pub fn check_flint_dflash_vram_headroom(free_bytes: usize, force: bool) -> Result<()> {
+    const MIN_FREE: usize = 1usize << 30;
+    ensure!(
+        force || free_bytes >= MIN_FREE,
+        "insufficient free VRAM ({:.2} GiB < 1.00 GiB) to attach Flint DFlash drafter",
+        free_bytes as f64 / (1u64 << 30) as f64
+    );
+    Ok(())
 }
 
 pub struct FlintCuda {
@@ -686,9 +733,10 @@ pub struct FlintCuda {
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
     graph_m1: [Option<GraphExec>; 2],
-    graph_verify: [Option<GraphExec>; 3],
+    graph_verify: [Option<GraphExec>; 7],
     m1_warmed: [bool; 2],
-    verify_warmed: [bool; 3],
+    verify_warmed: [bool; 7],
+    dflash: Option<FlintDFlashState>,
     last_head_row0: usize,
     vram_baseline_free: usize,
 }
@@ -848,10 +896,11 @@ impl FlintCuda {
             prefix_slots.push(FlintPrefixSlot {
                 tokens: Vec::new(),
                 d_swa_kv_copy: DeviceBuffer::alloc(&ctx, swa_kv_bytes)?,
+                df_kv_copy: None,
             });
         }
 
-        let scratch = FlintScratch::allocate(&ctx, &full_cfg, &local_cfg, eff_chunk, weights.local_vocab)?;
+        let scratch = FlintScratch::allocate(&ctx, &full_cfg, &local_cfg, eff_chunk.max(8), weights.local_vocab)?;
         let stream_aux = Stream::new(&ctx, 0)?;
         let ev_fork = Event::new_disable_timing(&ctx)?;
         let ev_join = Event::new_disable_timing(&ctx)?;
@@ -885,12 +934,91 @@ impl FlintCuda {
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
             graph_m1: [None, None],
-            graph_verify: [None, None, None],
+            graph_verify: Default::default(),
             m1_warmed: [false, false],
-            verify_warmed: [false, false, false],
+            verify_warmed: [false; 7],
+            dflash: None,
             last_head_row0: 0,
             vram_baseline_free: free_before,
         })
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub fn dflash_summary(&self) -> Option<String> {
+        let df = self.dflash.as_ref()?;
+        let kind = if df.dflash.cfg.is_dflash2 { "dflash2" } else { "dflash" };
+        Some(format!("{kind} B={}", df.dflash.cfg.block_size))
+    }
+
+    pub fn attach_dflash(&mut self, draft_path: &std::path::Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
+        ensure!(self.tp_ep.is_none(), "FlintCuda DFlash requires TP=1");
+        self.ctx.bind()?;
+        let (free_b, _) = self.ctx.mem_info().unwrap_or((0, 0));
+        check_flint_dflash_vram_headroom(free_b, env_flag("LUNATIC_FORCE_DFLASH"))?;
+        let was_q6kp = self.weights.w_output.is_q6kp();
+        if was_q6kp {
+            let lm_name = if sc_tgt.tensor("output.weight").is_some() {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            let sc_f = g_tgt
+                .tensor_bytes(&format!("{lm_name}.scale"))
+                .ok()
+                .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            self.weights.w_output = QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?;
+            self.graph_m1 = [None, None];
+            self.graph_verify = Default::default();
+            self.m1_warmed = [false, false];
+            self.verify_warmed = [false; 7];
+        }
+        let dflash = match crate::dflash::DFlashCuda::open_from_path(
+            &self.ctx,
+            draft_path,
+            g_tgt,
+            sc_tgt,
+            self.full_cfg.vocab_size as usize,
+            self.ctx_cap,
+            self.chunk,
+        ) {
+            Ok(df) => df,
+            Err(e) => {
+                if was_q6kp {
+                    let _ = self.weights.w_output.enable_q6kp_screen(&self.ctx, &self.kernels, &self.stream);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = validate_flint_dflash_cfg(
+            self.full_cfg.n_embd as usize,
+            self.full_cfg.n_layer as usize,
+            dflash.cfg.n_embd,
+            dflash.cfg.block_size,
+            &dflash.cfg.target_layers,
+        ) {
+            drop(dflash);
+            if was_q6kp {
+                let _ = self.weights.w_output.enable_q6kp_screen(&self.ctx, &self.kernels, &self.stream);
+            }
+            return Err(e);
+        }
+        for ps in &mut self.prefix_slots {
+            ps.tokens.clear();
+            ps.df_kv_copy = None;
+        }
+        self.dflash = Some(FlintDFlashState {
+            dflash,
+            graph_m1_tap: [None, None],
+            m1_tap_warmed: [false, false],
+            graph_verify_tap: Default::default(),
+            verify_tap_warmed: [false; 7],
+            graph_verify_logits_tap: Default::default(),
+            verify_logits_tap_warmed: [false; 7],
+        });
+        Ok(())
     }
 
     pub fn device_name(&self) -> String {
@@ -914,8 +1042,12 @@ impl FlintCuda {
         self.tok_hist.clear();
         self.gpu_kv_tokens.clear();
         self.last_prefix_hit = 0;
+        if let Some(df) = &mut self.dflash {
+            df.dflash.reset();
+        }
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
+            ps.df_kv_copy = None;
         }
         Ok(())
     }
@@ -954,9 +1086,14 @@ impl FlintCuda {
             &self.stream,
         )?;
         self.stream.synchronize()?;
+        let df_snap = match &self.dflash {
+            Some(df) if df.dflash.committed_len >= len => Some(df.dflash.snapshot_kv(&self.stream, len)?),
+            _ => None,
+        };
         let ps = &mut self.prefix_slots[slot_idx];
         ps.tokens.clear();
         ps.tokens.extend_from_slice(&self.tok_hist);
+        ps.df_kv_copy = df_snap;
         Ok(())
     }
 
@@ -969,12 +1106,14 @@ impl FlintCuda {
     }
 
     pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
+        let need_df = self.dflash.is_some();
         self.prefix_slots
             .iter()
             .filter(|ps| {
                 let l = ps.tokens.len();
                 l > 0
                     && l < prompt.len()
+                    && (!need_df || ps.df_kv_copy.as_ref().is_some_and(|s| s.pos >= l))
                     && prompt[..l] == ps.tokens[..l]
                     && self.gpu_kv_tokens.len() >= l
                     && self.gpu_kv_tokens[..l] == ps.tokens[..l]
@@ -985,7 +1124,9 @@ impl FlintCuda {
     }
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32]) -> Result<usize> {
+        let need_df = self.dflash.is_some();
         let mut best: Option<(usize, usize)> = None;
+        let mut had_mode_mismatch = false;
         let mut had_kv_evicted = false;
         for (si, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
@@ -999,6 +1140,10 @@ impl FlintCuda {
                 had_kv_evicted = true;
                 continue;
             }
+            if need_df && ps.df_kv_copy.as_ref().is_none_or(|s| s.pos < l) {
+                had_mode_mismatch = true;
+                continue;
+            }
             if best.map(|(_, bl)| l > bl).unwrap_or(true) {
                 best = Some((si, l));
             }
@@ -1008,7 +1153,7 @@ impl FlintCuda {
             prompt,
             restored,
             self.prefix_slots.iter().map(|s| s.tokens.as_slice()),
-            false,
+            had_mode_mismatch && restored == 0,
             had_kv_evicted && restored == 0,
             false,
         );
@@ -1023,6 +1168,9 @@ impl FlintCuda {
             self.swa_kv_bytes,
             &self.stream,
         )?;
+        if let (Some(df), Some(snap)) = (&mut self.dflash, self.prefix_slots[si].df_kv_copy.as_ref()) {
+            df.dflash.restore_kv(&self.stream, snap)?;
+        }
         self.stream.synchronize()?;
         self.tok_hist.clear();
         self.tok_hist.extend_from_slice(&prompt[..l]);
@@ -1032,6 +1180,10 @@ impl FlintCuda {
     }
 
     fn launch_trunk_body(&self, m: usize, head: FlintHead) -> Result<()> {
+        self.launch_trunk_body_ex(m, head, false)
+    }
+
+    fn launch_trunk_body_ex(&self, m: usize, head: FlintHead, capture_taps: bool) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -1075,6 +1227,14 @@ impl FlintCuda {
 
         // 2. All 49 Transformer layers
         for (il, lw) in self.weights.layers.iter().enumerate() {
+            // Pre-layer residual tap capture (GGUF `dflash.target_layers` = `[6, 16, 27, 37, 47]` lists 0-based layer inputs!)
+            if capture_taps {
+                if let Some(df) = &self.dflash {
+                    if let Some(ti) = df.dflash.cfg.target_layers.iter().position(|&tl| tl == il) {
+                        df.dflash.tap_pack_async(&self.kernels, &self.stream, self.scratch.d_h.ptr(), false, m, ti)?;
+                    }
+                }
+            }
             // Q, K, V projections (single fused launch when scales match!)
             let fused_qkv = match &lw.w_qkv {
                 DevQkv::Fused(w_qkv) => {
@@ -1127,10 +1287,10 @@ impl FlintCuda {
             let gqa_rep = nh / nkv;
             unsafe {
                 self.kernels.launch("fl_qk_norm_rope_kv", &pdl_cfg([(nh + nkv) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl), &mut aa)?;
-                if m == 1 && gqa_rep <= 8 {
-                    self.kernels.launch("fl_attn_decode_gqa8_part", &pdl_cfg([nkv as u32, split_k as u32, 1], [256, 1, 1], &self.stream, true), &mut aa)?;
-                    self.kernels.launch("fl_attn_reduce_sink_q8", &pdl_cfg([nh as u32, 1, 1], [128, 1, 1], &self.stream, true), &mut aa)?;
-                } else if m > 4 && gqa_rep <= 128 && (128 % gqa_rep) == 0 {
+                if m <= 8 && gqa_rep <= 8 {
+                    self.kernels.launch("fl_attn_decode_gqa8_part", &pdl_cfg([nkv as u32, split_k as u32, m as u32], [256, 1, 1], &self.stream, use_pdl), &mut aa)?;
+                    self.kernels.launch("fl_attn_reduce_sink_q8", &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl), &mut aa)?;
+                } else if m > 8 && gqa_rep <= 128 && (128 % gqa_rep) == 0 {
                     let toks_per_cta = (128 / gqa_rep).max(1);
                     self.kernels.launch("fl_attn_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(toks_per_cta as u32), nkv as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
                 } else {
@@ -1404,12 +1564,15 @@ impl FlintCuda {
 
         // 3. Final output head
         if head != FlintHead::Skip {
-            let head_m = if head == FlintHead::VerifyAll { m } else { 1 };
+            let head_m = if matches!(head, FlintHead::VerifyAll | FlintHead::VerifyLogits) { m } else { 1 };
             let row0 = m - head_m;
             let bf_ptr = self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64;
             let q8_ptr = self.scratch.d_xn_q8.ptr() + (row0 * e) as u64;
             let ds_ptr = self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64;
-            if head != FlintHead::LastLogits && self.weights.w_output.is_q6kp() && head_m <= 4 {
+            if !matches!(head, FlintHead::LastLogits | FlintHead::VerifyLogits)
+                && self.weights.w_output.is_q6kp()
+                && head_m <= 4
+            {
                 if let Some(ep) = &self.tp_ep {
                     self.weights.w_output.launch_q6kp_screened_argmax(
                         &self.kernels,
@@ -1466,7 +1629,7 @@ impl FlintCuda {
                     0.0,
                     0,
                 )?;
-                if head == FlintHead::LastLogits {
+                if matches!(head, FlintHead::LastLogits | FlintHead::VerifyLogits) {
                     return Ok(());
                 }
                 if let Some(ep) = &self.tp_ep {
@@ -1537,7 +1700,27 @@ impl FlintCuda {
 
         let use_graph = !env_flag("FLINT_NO_GRAPH");
         let slot = usize::from(head == FlintHead::LastLogits);
-        if use_graph {
+        let has_df = self.dflash.is_some();
+        if has_df {
+            if use_graph {
+                let exec_opt = self.dflash.as_ref().and_then(|df| df.graph_m1_tap[slot].as_ref());
+                if let Some(exec) = exec_opt {
+                    exec.launch(&self.stream)?;
+                } else if !self.dflash.as_ref().unwrap().m1_tap_warmed[slot] {
+                    self.launch_trunk_body_ex(1, head, true)?;
+                    self.dflash.as_mut().unwrap().m1_tap_warmed[slot] = true;
+                } else {
+                    let g = try_capture_graph(&self.stream, || self.launch_trunk_body_ex(1, head, true))?;
+                    self.dflash.as_mut().unwrap().graph_m1_tap[slot] = g;
+                }
+            } else {
+                self.launch_trunk_body_ex(1, head, true)?;
+            }
+            if let Some(df) = &mut self.dflash {
+                df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &self.weights.w_output, &[tok])?;
+                df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, 1)?;
+            }
+        } else if use_graph {
             if let Some(exec) = self.graph_m1[slot].as_ref() {
                 exec.launch(&self.stream)?;
             } else if !self.m1_warmed[slot] {
@@ -1562,7 +1745,8 @@ impl FlintCuda {
 
     pub fn verify_batch(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
         let m = toks.len();
-        ensure!((2..=4).contains(&m), "Flint verify_batch expects m in 2..=4, got {m}");
+        let max_m = if self.weights.w_output.is_q6kp() { 4 } else { 8 };
+        ensure!((2..=max_m).contains(&m), "Flint verify_batch expects m in 2..={max_m}, got {m}");
         ensure!(pos0 + m <= self.ctx_cap, "Flint verify_batch exceeds ctx {}", self.ctx_cap);
         self.ctx.bind()?;
         let toks_i32: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
@@ -1589,6 +1773,60 @@ impl FlintCuda {
         let mut out = vec![0u32; m];
         self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out))?;
         Ok(out)
+    }
+
+    fn verify_dflash_tapped(&mut self, toks: &[u32], pos0: usize, head: FlintHead) -> Result<()> {
+        let m = toks.len();
+        ensure!((2..=8).contains(&m), "Flint DFlash verify expects m in 2..=8, got {m}");
+        ensure!(pos0 + m <= self.ctx_cap, "Flint DFlash verify exceeds ctx {}", self.ctx_cap);
+        self.ctx.bind()?;
+        let toks_i32: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&toks_i32), &self.stream)?;
+        let frame = [pos0 as u32, 0u32, 0u32, m as u32];
+        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+
+        let slot = m - 2;
+        let use_graph = !env_flag("FLINT_NO_GRAPH");
+        let is_logits = head == FlintHead::VerifyLogits;
+        if use_graph {
+            let has_exec = self.dflash.as_ref().is_some_and(|df| {
+                if is_logits { df.graph_verify_logits_tap[slot].is_some() } else { df.graph_verify_tap[slot].is_some() }
+            });
+            if has_exec {
+                let df = self.dflash.as_ref().unwrap();
+                let exec = if is_logits {
+                    df.graph_verify_logits_tap[slot].as_ref().unwrap()
+                } else {
+                    df.graph_verify_tap[slot].as_ref().unwrap()
+                };
+                exec.launch(&self.stream)?;
+            } else {
+                let warmed = self.dflash.as_ref().unwrap();
+                let w = if is_logits { warmed.verify_logits_tap_warmed[slot] } else { warmed.verify_tap_warmed[slot] };
+                if !w {
+                    self.launch_trunk_body_ex(m, head, true)?;
+                    let df = self.dflash.as_mut().unwrap();
+                    if is_logits {
+                        df.verify_logits_tap_warmed[slot] = true;
+                    } else {
+                        df.verify_tap_warmed[slot] = true;
+                    }
+                } else {
+                    let g = try_capture_graph(&self.stream, || self.launch_trunk_body_ex(m, head, true))?;
+                    let df = self.dflash.as_mut().unwrap();
+                    if is_logits {
+                        df.graph_verify_logits_tap[slot] = g;
+                    } else {
+                        df.graph_verify_tap[slot] = g;
+                    }
+                }
+            }
+        } else {
+            self.launch_trunk_body_ex(m, head, true)?;
+        }
+        self.stream.synchronize()?;
+        self.last_head_row0 = 0;
+        Ok(())
     }
 
     pub fn read_local_logits(&self) -> Result<Vec<f32>> {
@@ -1626,6 +1864,7 @@ impl FlintCuda {
         let mut pos = self.tok_hist.len();
         ensure!(pos + prompt.len() <= self.ctx_cap, "prompt len {} at pos {pos} exceeds ctx {}", prompt.len(), self.ctx_cap);
         self.ctx.bind()?;
+        let has_df = self.dflash.is_some();
         let mut off = 0usize;
         let mut last_pred = 0u32;
         while off < prompt.len() {
@@ -1638,10 +1877,15 @@ impl FlintCuda {
             let frame = [pos as u32, 0u32, 0u32, take as u32];
             self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
             let head = if is_last { FlintHead::LastArgmax } else { FlintHead::Skip };
-            self.launch_trunk_body(take, head)?;
+            self.launch_trunk_body_ex(take, head, has_df)?;
             if is_last {
                 self.last_head_row0 = take - 1;
             }
+            if let Some(df) = &mut self.dflash {
+                df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &self.weights.w_output, slice)?;
+                df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, take)?;
+            }
+            self.stream.synchronize()?;
             self.record_kv_written(pos, slice);
             self.tok_hist.extend_from_slice(slice);
             pos += take;
@@ -1650,7 +1894,6 @@ impl FlintCuda {
                 self.save_prefix_ckpt()?;
             }
             if is_last {
-                self.stream.synchronize()?;
                 let mut id_bytes = [0u8; 4];
                 self.scratch.d_argmax.read(0, &mut id_bytes)?;
                 last_pred = i32::from_le_bytes(id_bytes) as u32;
@@ -1722,6 +1965,138 @@ impl FlintCuda {
         }
         let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
+
+        // External block-8 `Flint-DFlash2` speculative decoding (`T = 0` greedy & `T > 0` exact point-mass rejection sampling)!
+        if self.dflash.is_some() && self.tp_ep.is_none() && !env_flag("LUNATIC_NO_DFLASH") {
+            let e = self.full_cfg.n_embd as usize;
+            let lv = self.weights.local_vocab;
+            let cfg_bs = self.dflash.as_ref().unwrap().dflash.cfg.block_size;
+            let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(cfg_bs)
+                .clamp(2, cfg_bs);
+            let p_min: f32 = std::env::var("LUNATIC_DFLASH_PMIN")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.45);
+            let mut batch_logits = if sampling.is_some() {
+                vec![0.0f32; req_bs * lv]
+            } else {
+                Vec::new()
+            };
+
+            while emitted < max_new && pos < self.ctx_cap {
+                let rem_ctx = self.ctx_cap - pos;
+                let rem_gen = max_new - emitted;
+                let block_len = req_bs.min(rem_ctx).min(rem_gen + 1);
+                if block_len < 2 {
+                    let tv = std::time::Instant::now();
+                    next_tok = if let Some((cfg, _)) = sampling {
+                        self.advance_m1(next_tok, pos, FlintHead::LastLogits)?;
+                        self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+                        sample_host_logits(&logits, cfg, &mut rng)
+                    } else {
+                        self.step_m1(next_tok, pos)?
+                    };
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    pos += 1;
+                    emitted += 1;
+                    if !sink(next_tok) {
+                        break;
+                    }
+                    continue;
+                }
+
+                let td = std::time::Instant::now();
+                let anc_ptr = self.weights.embed_w.ptr() + (next_tok as u64) * (e as u64) * 2;
+                let prop = self.dflash.as_mut().unwrap().dflash.propose_block(
+                    &self.kernels,
+                    &self.stream,
+                    None,
+                    &self.weights.w_output,
+                    next_tok,
+                    Some((anc_ptr, true)),
+                    pos,
+                    block_len,
+                )?;
+                stats.draft_secs += td.elapsed().as_secs_f64();
+
+                let d_use = if sampling.is_none() && p_min > 0.0 {
+                    prop.p1.iter().take_while(|&&p| p >= p_min).count().max(1)
+                } else {
+                    prop.tokens.len()
+                };
+                let mut batch = Vec::with_capacity(1 + d_use);
+                batch.push(next_tok);
+                batch.extend_from_slice(&prop.tokens[..d_use]);
+
+                let tv = std::time::Instant::now();
+                let (n_acc, bonus) = if let Some((cfg, _)) = sampling {
+                    self.verify_dflash_tapped(&batch, pos, FlintHead::VerifyLogits)?;
+                    let m = batch.len();
+                    self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut batch_logits[..m * lv]))?;
+                    let mut acc = 0usize;
+                    let mut bon = 0u32;
+                    for j in 0..=d_use {
+                        let drawn = sample_host_logits(&batch_logits[j * lv..(j + 1) * lv], cfg, &mut rng);
+                        if j < d_use && drawn == batch[j + 1] {
+                            acc += 1;
+                        } else {
+                            bon = drawn;
+                            break;
+                        }
+                    }
+                    (acc, bon)
+                } else {
+                    self.verify_dflash_tapped(&batch, pos, FlintHead::VerifyAll)?;
+                    let mut preds = vec![0u32; batch.len()];
+                    self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut preds))?;
+                    let acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+                    (acc, preds[acc])
+                };
+                stats.verify_secs += tv.elapsed().as_secs_f64();
+
+                let mut stopped_at: Option<usize> = None;
+                for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                    emitted += 1;
+                    if !sink(dt) || emitted >= max_new {
+                        stopped_at = Some(j + 1);
+                        break;
+                    }
+                }
+                let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                if let Some(df) = &mut self.dflash {
+                    df.dflash.ensure_shortlist_tokens_async(
+                        &self.kernels,
+                        &self.stream,
+                        &self.weights.w_output,
+                        &batch[..eff_keep],
+                    )?;
+                    df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
+                }
+                self.stream.synchronize()?;
+                self.record_kv_written(pos, &batch[..eff_keep]);
+                self.tok_hist.extend_from_slice(&batch[..eff_keep]);
+                stats.rounds += 1;
+                stats.drafted += d_use;
+                stats.accepted += n_acc;
+                pos += eff_keep;
+
+                if stopped_at.is_some() || emitted >= max_new {
+                    break;
+                }
+                emitted += 1;
+                next_tok = bonus;
+                if !sink(bonus) {
+                    break;
+                }
+            }
+            let _ = self.save_prefix_ckpt();
+            return Ok(stats);
+        }
+
         let use_burst = sampling.is_none()
             && self.tp_ep.is_none()
             && !env_flag("LUNATIC_NO_BURST")
@@ -1820,5 +2195,27 @@ impl FlintCuda {
         }
         let _ = self.save_prefix_ckpt();
         Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_flint_dflash_vram_headroom, validate_flint_dflash_cfg};
+
+    #[test]
+    fn flint_dflash_cfg_validation_rejects_mismatched_geometry() {
+        assert!(validate_flint_dflash_cfg(2048, 49, 2048, 8, &[6, 16, 27, 37, 47]).is_ok());
+        assert!(validate_flint_dflash_cfg(2048, 49, 1024, 8, &[6, 16, 27, 37, 47]).is_err());
+        assert!(validate_flint_dflash_cfg(2048, 49, 2048, 16, &[6, 16, 27, 37, 47]).is_err());
+        assert!(validate_flint_dflash_cfg(2048, 49, 2048, 8, &[]).is_err());
+        assert!(validate_flint_dflash_cfg(2048, 49, 2048, 8, &[6, 16, 27, 37, 49]).is_err());
+    }
+
+    #[test]
+    fn flint_dflash_vram_guard_rejects_under_1gib_headroom() {
+        assert!(check_flint_dflash_vram_headroom(512 << 20, false).is_err());
+        assert!(check_flint_dflash_vram_headroom((1usize << 30) - 1, false).is_err());
+        assert!(check_flint_dflash_vram_headroom(1usize << 30, false).is_ok());
+        assert!(check_flint_dflash_vram_headroom(256 << 20, true).is_ok());
     }
 }

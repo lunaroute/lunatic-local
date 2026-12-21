@@ -145,6 +145,19 @@ Notes:
 - Translation quality vs Q4_K_M on 8 test prompts: 3 identical outputs, 5 minor wording differences (e.g. "scheduled for this Friday" vs "scheduled"; "as clear as a mirror" retained in both). No accuracy failure in either.
 - Practical verdict on a 24 GB RTX 3090: memory is never the constraint (both fit with >20 GiB free), so Q8_0 is only warranted if you want the near-lossless quant; Q4_K_M gives +25 % decode for negligible quality cost, and Q8 is slightly ahead for prefill-heavy workloads or BurstEdit editing.
 
+## Benchmarks (NVIDIA RTX PRO 6000 Blackwell Workstation Edition 96 GB, `sm_120a`, 600 W)
+
+Measured with zero env flags on `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`1,792 GB/s` GDDR7, `188` SMs @ `3,090 MHz` max, `600.00 W`):
+
+| Workload (`600 W` `RTX PRO 6000`) | `Q4_K_M` (`2.39 GiB` @ `8K`) | `Q8_0` (`2.99 GiB` @ `8K`) | vs RTX 3090 (`sm_86`) |
+|---|---:|---:|---|
+| Decode, plain `M=1` greedy (`70`-tok ZH→EN / `183`-tok, `192` out) | **`764.1 / 753.1 tok/s`** (`1.31 ms/tok`, `1,027 GB/s`) | **`608.7 / 595.4 tok/s`** (`1.64 ms/tok`, `1,159 GB/s`) | **`1.69×`** (`453 / 360 tok/s`) |
+| Decode, `BurstEdit` / prompt-lookup (`183`-tok prompt, `192` out) | **`2,001.2 tok/s`** (`0.50 ms/tok`) | **`1,836.3 tok/s`** (`0.54 ms/tok`) | **`1.96–1.97×`** (`1,019 / 932 tok/s`) |
+| Prefill `pp256 / pp512 / pp2048 / pp4096 / pp8192` | **`31.3k / 37.2k / 30.3k / 23.8k / 16.7k tok/s`** | **`36.2k / 42.8k / 34.0k / 26.1k / 17.8k tok/s`** | **`2.24–2.28×` `pp512`** (`16.3k / 19.1k`) |
+| Decode across context `pp 64 / 512 / 2048 / 4096 / 8192` | `766.5 / 720.6 / 643.2 / 575.2 / 475.5 tok/s` | `610.7 / 571.6 / 520.7 / 477.7 / 406.7 tok/s` | `1.59–1.73×` across all depths |
+| 4K NIAH (`3,964` tok) & Prefix Cache (`1,037` tok, `99.4%` hit) | **PASS**, `23.6k` pf / `599.1` dec · `7.1 ms` TTFT (`5.5×`) | **PASS**, `25.8k` pf / `522.0` dec · `7.3 ms` TTFT (`4.6×`) | `cos(pf, dec) = 0.99982 / 0.99973` |
+| End-to-end HTTP (`/v1/chat/completions`, ZH→EN / EN→ZH / EN→DE Burst) | **`702.5 / 697.4 / 1,460.9 tok/s`** (`95 / 62 / 175 ms`) | **`571.7 / 566.0 / 1,225.1 tok/s`** (`117 / 71 / 209 ms`) | `0.83 / 1.22 s` cached load |
+
 ## Verification
 
 ```bash

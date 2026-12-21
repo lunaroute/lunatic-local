@@ -589,6 +589,13 @@ fn embedded_cubins_expose_all_required_elf_entrypoints_without_gpu() -> Result<(
         "ink2_gather_rows_bf16",
         "ink2_sconv_commit_ragged",
         "ink2_sample_rows_f32",
+        "qsc_gemv_nvfp4_2r_m2_pf",
+        "qsc_gemv_nvfp4_2r_m3_pf",
+        "qsc_gemv_nvfp4_2r_m4_pf",
+        "qsc_gemv_nvfp4_m8_coal",
+        "qsc_gemv_nvfp4_m16_coal",
+        "qsc_moe_w13_nvfp4_o1_16_lpt",
+        "nt_moe_up_relu2_nvfp4_batch",
     ];
     for &(arch, table) in cuda::CUBIN_TABLES {
         all_names.clear();

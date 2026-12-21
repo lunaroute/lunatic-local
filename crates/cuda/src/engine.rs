@@ -1958,7 +1958,15 @@ impl CudaEngine {
         if arch == "flint" {
             let def_ch = crate::runtime::default_prefill_chunk(tp_size, vram0);
             let eff_chunk = chunk.min(def_ch).max(16);
-            return Self::open_flint_from_loaded(&g, &sc, ctx_len, eff_chunk, tp_size, devices_spec);
+            let mut eng = Self::open_flint_from_loaded(&g, &sc, ctx_len, eff_chunk, tp_size, devices_spec)?;
+            if opts.load_mtp && tp_size == 1 {
+                if let Some(df_path) = crate::dflash::discover_dflash_gguf(model_path, draft_path) {
+                    if let Err(e) = eng.attach_dflash(&df_path, &g, &sc) {
+                        eprintln!("lunatic-local CUDA: Flint DFlash {} skipped: {e:#}", df_path.display());
+                    }
+                }
+            }
+            return Ok(eng);
         }
 
         if matches!(arch, "qwen35" | "qwen35moe") {
@@ -2419,8 +2427,9 @@ impl CudaEngine {
                 if pp.lead.kv_q8 { "q8_0" } else { "f16" }
             ),
             Self::FlintTp1(r) => format!(
-                "cuda {}, flint nvfp4, kv={}",
+                "cuda {}, flint nvfp4 {}, kv={}",
                 self.device_summary(),
+                r.dflash_summary().unwrap_or_else(|| "plain m=1".into()),
                 if r.kv_q8 { "q8_0" } else { "f16" }
             ),
             Self::FlintTp2(tp) => format!(
@@ -2535,6 +2544,10 @@ impl CudaEngine {
 
     pub fn attach_dflash(&mut self, draft_path: &Path, g: &gguf::Gguf, sc: &sidecar::Sidecar) -> Result<bool> {
         match self {
+            Self::FlintTp1(r) => {
+                r.attach_dflash(draft_path, g, sc)?;
+                Ok(true)
+            }
             Self::Qwen35Tp1 { runner, .. } => {
                 runner.attach_dflash(draft_path, g, sc)?;
                 Ok(true)
@@ -2561,6 +2574,7 @@ impl CudaEngine {
 
     pub fn has_dflash(&self) -> bool {
         match self {
+            Self::FlintTp1(r) => r.has_dflash(),
             Self::Qwen35Tp1 { runner, .. } => runner.has_dflash(),
             Self::Qwen4Tp1 { runner, .. } => runner.has_dflash(),
             Self::Qwen4Tp2(tp) => tp.rank0.has_dflash(),

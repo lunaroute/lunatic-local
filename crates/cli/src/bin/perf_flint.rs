@@ -9,6 +9,9 @@ use std::time::Instant;
 #[allow(clippy::too_many_arguments)]
 fn run_cuda(
     model_path: &Path,
+    dflash_path: Option<&Path>,
+    no_draft: bool,
+    verify_dflash_parity: bool,
     tp_size: usize,
     devices_spec: Option<&str>,
     ctx: usize,
@@ -38,6 +41,16 @@ fn run_cuda(
     };
     let tok = tokenizer::Tokenizer::from_gguf(&g)?;
     let mut eng = cuda::CudaEngine::open_flint_from_loaded(&g, &sc, ctx, chunk, tp_size, devices_spec)?;
+    let resolved_df = if no_draft || tp_size > 1 {
+        None
+    } else if let Some(p) = dflash_path {
+        Some(p.to_path_buf())
+    } else {
+        cuda::dflash::discover_dflash_gguf(model_path, None)
+    };
+    if let Some(ref df_p) = resolved_df {
+        eng.attach_dflash(df_p, &g, &sc)?;
+    }
     let vram_gib = eng.vram_used_bytes() as f64 / (1u64 << 30) as f64;
     println!(
         "loaded flint CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
@@ -47,6 +60,48 @@ fn run_cuda(
         vram_gib,
         t0.elapsed().as_secs_f64()
     );
+
+    if verify_dflash_parity {
+        anyhow::ensure!(eng.has_dflash(), "--verify-dflash-parity requires a loaded DFlash drafter");
+        let mut ref_eng = cuda::CudaEngine::open_flint_from_loaded(&g, &sc, ctx, chunk, tp_size, devices_spec)?;
+        let prompts = [
+            ("code", "<|user|>Write a clean Rust implementation of a ring buffer with push, pop, and unit tests.<|assistant|><think></think>"),
+            ("json", "<|user|>Emit a compact JSON array of 6 GPU server specifications with fields model, vram_gb, tdp_w, and arch.<|assistant|><think></think>"),
+            ("prose", "<|user|>Explain in three concise paragraphs how sliding-window attention and Mixture-of-Experts reduce KV and bandwidth costs.<|assistant|><think></think>"),
+        ];
+        for (label, ptxt) in prompts {
+            let pids = tok.encode(ptxt)?;
+            ref_eng.reset()?;
+            let tw_ref = Instant::now();
+            let (ref_out, st_ref) = ref_eng.generate_stream(&pids, iters, None, &mut |_| true)?;
+            let ref_dec_s = (tw_ref.elapsed().as_secs_f64() - st_ref.prefill_secs).max(1e-9);
+
+            eng.reset()?;
+            let tw_df = Instant::now();
+            let (df_out, st_df) = eng.generate_stream(&pids, iters, None, &mut |_| true)?;
+            let df_dec_s = (tw_df.elapsed().as_secs_f64() - st_df.prefill_secs).max(1e-9);
+
+            let matches = ref_out.iter().zip(&df_out).take_while(|(a, b)| a == b).count();
+            let dec_n = df_out.len().saturating_sub(1).max(1);
+            println!(
+                "DFlash parity [{label}]: exact={matches}/{} | acc={}/{} ({:.2} tok/round) | plain={:.2} t/s -> dflash={:.2} t/s ({:.2}x)",
+                ref_out.len(),
+                st_df.accepted,
+                st_df.drafted,
+                dec_n as f64 / st_df.rounds.max(1) as f64,
+                dec_n as f64 / ref_dec_s,
+                dec_n as f64 / df_dec_s,
+                ref_dec_s / df_dec_s,
+            );
+            anyhow::ensure!(
+                ref_out == df_out,
+                "Flint DFlash greedy parity mismatch on {label} at token {matches}: ref={:?} vs dflash={:?}",
+                ref_out.get(matches),
+                df_out.get(matches),
+            );
+        }
+        return Ok(());
+    }
 
     if do_niah {
         let target_len = prompt_len.max(4096);
@@ -204,7 +259,7 @@ fn run_cuda(
     let dec_toks = out_ids.len().saturating_sub(1);
     let wall_dec = (wall_s - st.prefill_secs).max(1e-9);
     println!(
-        "Flint CUDA ({}): prompt={} tok -> pf={:.1} t/s ({:.1} ms) | tg{}={:.2} t/s ({:.2} ms/tok) | VRAM={:.2} GiB",
+        "Flint CUDA ({}): prompt={} tok -> pf={:.1} t/s ({:.1} ms) | tg{}={:.2} t/s ({:.2} ms/tok) | spec rounds={} acc={}/{} | VRAM={:.2} GiB",
         eng.device_summary(),
         ids.len(),
         ids.len() as f64 / st.prefill_secs.max(1e-9),
@@ -212,6 +267,9 @@ fn run_cuda(
         iters,
         dec_toks as f64 / wall_dec,
         1e3 * wall_dec / dec_toks.max(1) as f64,
+        st.rounds,
+        st.accepted,
+        st.drafted,
         eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
     );
     if prompt_len == 0 {
@@ -262,17 +320,25 @@ fn main() -> Result<()> {
         }
     };
 
+    let dflash_opt = flag_s("--dflash").map(PathBuf::from);
+    let no_draft = has("--no-draft");
+    let verify_dflash_parity = has("--verify-dflash-parity");
+    let _ = (&dflash_opt, no_draft, verify_dflash_parity);
     anyhow::ensure!(!(has("--verify-pair") && has("--verify-four")), "choose one verification width");
     let verify = has("--verify-pair") || has("--verify-four");
     anyhow::ensure!(!has("--adaptive") || verify, "--adaptive requires --verify-pair or --verify-four");
     anyhow::ensure!(!verify || has("--dflash"), "--verify-pair/--verify-four require --dflash");
     if has("--dflash") {
         anyhow::ensure!(flag_s("--dflash").is_some_and(|s| !s.starts_with("--")), "--dflash requires a draft GGUF path");
-        anyhow::ensure!(!use_cuda && cfg!(target_os = "linux") && batch_b <= 1 && tp_size == 1,
-            "Flint DFlash2 probe requires single-slot Linux Vulkan");
-        anyhow::ensure!(prompt_len == 0 && !do_niah && !do_prefix_test && !do_prefill_parity && ppl_file.is_none()
-            && !has("--dense-override") && std::env::var_os("FLINT_DENSE_OVERRIDE").is_none()
-            && !has("--prediction-file") && !has("--profile-decode"), "--dflash is a standalone probe; use --prompt and --iters");
+        anyhow::ensure!(tp_size == 1 && batch_b <= 1, "Flint DFlash2 requires TP=1 single-slot execution");
+        if !use_cuda {
+            anyhow::ensure!(cfg!(target_os = "linux"), "Flint DFlash2 probe requires single-slot Linux Vulkan");
+            anyhow::ensure!(prompt_len == 0 && !do_niah && !do_prefix_test && !do_prefill_parity && ppl_file.is_none()
+                && !has("--dense-override") && std::env::var_os("FLINT_DENSE_OVERRIDE").is_none()
+                && !has("--prediction-file") && !has("--profile-decode"), "--dflash is a standalone probe; use --prompt and --iters");
+        } else {
+            anyhow::ensure!(!verify, "--verify-pair/--verify-four are Vulkan-only probes; CUDA verifies full block-8");
+        }
     }
     if use_cuda {
         #[cfg(feature = "cuda")]
@@ -284,6 +350,9 @@ fn main() -> Result<()> {
             let chunk = flag_u("--chunk", def_ch);
             return run_cuda(
                 &model_path,
+                dflash_opt.as_deref(),
+                no_draft,
+                verify_dflash_parity,
                 tp_size,
                 devices_spec.as_deref(),
                 ctx as usize,

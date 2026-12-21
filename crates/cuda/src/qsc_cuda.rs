@@ -2050,6 +2050,7 @@ impl QscLinear {
                     Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemv_iq3s_m8_coal"),
                     Canonical::Q2K if (self.cols & 255) == 0 => Some("qsc_gemv_q2k_m8_coal"),
                     Canonical::Q3K if (self.cols & 255) == 0 => Some("qsc_gemv_q3k_m8_coal"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_m8_coal"),
                     _ => None,
                 }
             } else {
@@ -2072,6 +2073,7 @@ impl QscLinear {
                     Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemv_iq3s_m16_coal"),
                     Canonical::Q2K if (self.cols & 255) == 0 => Some("qsc_gemv_q2k_m16_coal"),
                     Canonical::Q3K if (self.cols & 255) == 0 => Some("qsc_gemv_q3k_m16_coal"),
+                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_m16_coal"),
                     _ => None,
                 }
             };
@@ -2085,8 +2087,7 @@ impl QscLinear {
         if m <= 8 {
             let use_pdl = m <= 4;
             if is_scalar && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
-                let rtr_fast = m <= 4
-                    && self.rows <= 512
+                let rtr_fast = self.rows <= 512
                     && self.cols >= 1024
                     && std::env::var("LUNATIC_ROUTER_FAST").ok().as_deref() != Some("0");
                 let k_sc = match self.canonical {
@@ -2215,6 +2216,9 @@ impl QscLinear {
                     (Canonical::Q5_0, 2, _) => Some("qsc_gemv_q5_0_2r_m2_pf"),
                     (Canonical::Q5_0, 3, _) => Some("qsc_gemv_q5_0_2r_m3_pf"),
                     (Canonical::Q5_0, _, _) => Some("qsc_gemv_q5_0_2r_m4_pf"),
+                    (Canonical::Nvfp4, 2, _) if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_2r_m2_pf"),
+                    (Canonical::Nvfp4, 3, _) if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_2r_m3_pf"),
+                    (Canonical::Nvfp4, _, _) if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_2r_m4_pf"),
                     _ => None,
                 };
                 if let Some(kname) = k2r_m {
@@ -2224,7 +2228,8 @@ impl QscLinear {
                     };
                 }
             }
-            let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 {
+            // Keep `rows_per_cta = 4` (32-lane warp) on `NVFP4` so narrow-K `M=2..4` matches `M=1` warp reduction bit-for-bit!
+            let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 && self.canonical != Canonical::Nvfp4 {
                 let nb32 = self.cols / 32;
                 if nb32 <= 8 { 16 } else if nb32 <= 16 { 8 } else { 4 }
             } else {
@@ -2371,7 +2376,7 @@ impl QscMoeScratch {
     ) -> Result<Self> {
         let alloc = |n: usize| DeviceBuffer::alloc(ctx, crate::runner::align256(n.max(16)));
         let pairs = max_rows * top_k;
-        let offsets = alloc((n_exp + 1 + top_k) * 4)?;
+        let offsets = alloc((n_exp + 2 + 128.max(top_k)) * 4)?;
         offsets.zero()?;
         Ok(Self {
             router: alloc(max_rows * n_exp * 4)?,
@@ -2413,7 +2418,7 @@ impl QscMoeScratch {
         experts.launch_prequant(
             kernels, stream, x[0], x[1], x[2], ma.dst2src, ma.expert_offsets, ma.out_weights,
             self.mid_q8.ptr(), self.mid_ds.ptr(), ma.exp_partials, m, ma.top_k as usize,
-            if m == 1 { 1 | 0x100 } else { 1 }, 0.0, 0.0,
+            if m == 1 { 1 | 0x100 } else if m <= 8 { 1 | 0x200 } else { 1 }, 0.0, 0.0,
         )
     }
 }
@@ -2955,7 +2960,8 @@ impl QscMoeExperts {
                             | Canonical::Iq1S
                             | Canonical::Iq1M
                     ))
-                    || ((self.hidden & 31) == 0 && self.w13_canonical == Canonical::Q8));
+                    || ((self.hidden & 31) == 0 && self.w13_canonical == Canonical::Q8)
+                    || ((self.hidden & 63) == 0 && self.w13_canonical == Canonical::Nvfp4));
             let use_w13_16 = use_w13_16_iq4xs || use_w13_16_spec;
             let use_w2_4l = (act_kind & 0x200) != 0 && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0") && self.w2_canonical == Canonical::Q4K && self.inter > 0 && (self.inter & 255) == 0;
             let use_w2_8l_lpt = use_iq_fast
@@ -2975,7 +2981,8 @@ impl QscMoeExperts {
                             | Canonical::Iq1S
                             | Canonical::Iq1M
                     ))
-                    || ((self.inter & 31) == 0 && self.w2_canonical == Canonical::Q8));
+                    || ((self.inter & 31) == 0 && self.w2_canonical == Canonical::Q8)
+                    || ((self.inter & 63) == 0 && self.w2_canonical == Canonical::Nvfp4));
             let nb32_w2 = self.inter / 32;
             let use_pdl = tokens <= 4;
             let w2_rows_per_cta: u32 = if use_w2_4l {
@@ -3020,6 +3027,7 @@ impl QscMoeExperts {
                     Canonical::Iq1S if use_w13_16_spec => "qsc_moe_w13_iq1s_o1_16_lpt",
                     Canonical::Iq1M if use_w13_16_spec => "qsc_moe_w13_iq1m_o1_16_lpt",
                     Canonical::Q8 if use_w13_16_spec => "qsc_moe_w13_q8_o1_16_lpt",
+                    Canonical::Nvfp4 if use_w13_16_spec => "qsc_moe_w13_nvfp4_o1_16_lpt",
                     Canonical::Iq3S => "qsc_moe_w13_iq3s_dp4a",
                     Canonical::Iq3Xxs => "qsc_moe_w13_iq3xxs_dp4a",
                     Canonical::Iq2Xxs => "qsc_moe_w13_iq2xxs_dp4a",
@@ -3056,6 +3064,7 @@ impl QscMoeExperts {
                 Canonical::Iq1S if use_w2_8l_lpt => "qsc_moe_w2_iq1s_o1_8l_lpt",
                 Canonical::Iq1M if use_w2_8l_lpt => "qsc_moe_w2_iq1m_o1_8l_lpt",
                 Canonical::Q8 if use_w2_8l_lpt => "qsc_moe_w2_q8_o1_8l_lpt",
+                Canonical::Nvfp4 if use_w2_8l_lpt => "qsc_moe_w2_nvfp4_o1_8l_lpt",
                 Canonical::Iq3S => "qsc_moe_w2_iq3s_dp4a",
                 Canonical::Iq3Xxs => "qsc_moe_w2_iq3xxs_dp4a",
                 Canonical::Iq2Xxs => "qsc_moe_w2_iq2xxs_dp4a",
