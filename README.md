@@ -23,21 +23,21 @@ Run chat and vision models, translate text, transcribe audio, and generate speec
 
 - **Find a model that fits.** `lunatic-local probe` estimates memory use on your machine.
 - **Keep your tools.** Use OpenAI and Anthropic clients for local chat, streaming, and tool calls.
-- **Chat and make decisions with one model.** Even a 4B model can do both with shared weights and a shared prefix cache.
+- **Chat and make decisions with one model.** Even a 4B model can do both without loading a second copy. Supported backends can also reuse cached prompts.
 - **Run on native GPU kernels.** Metal, CUDA, and Vulkan backends support speculative decoding on selected models.
 
 ## Everyday performance
 
 Here's how fast **Qwen4-35B-A3B** generated text on laptops, Macs, and single graphics cards. Select a machine for the benchmark settings and commands.
 
-| Hardware | Quantization | Workload | Tokens/s |
-| :--- | :--- | :--- | ---: |
-| [Apple M4 · 16 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | `UD-IQ1_M` | Code generation, DFlash-2 | **50–55** |
-| [AMD Strix Point · Radeon 890M](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md) | `UD-IQ4_XS` | Sampled code | **39** |
-| [Intel Panther Lake · Arc B390](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark) | `UD-IQ4_XS` | Sampled code | **38** |
-| [Apple M4 Max · 128 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-max.md) | `UD-IQ4_XS` | Code generation | **98** |
-| [GeForce RTX 5060 Ti · 16 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md) | `UD-IQ2_M` | 128 tokens, plain / MTP | **124 / 202** |
-| [GeForce RTX 3090 · 24 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx3090.md) | `UD-IQ4_XS` | 128 tokens, plain / MTP | **176 / 256** |
+| Hardware | Tokens/s | Workload | Quantization |
+| :--- | ---: | :--- | :--- |
+| [Apple M4 · 16 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | **50–55** | Code generation, DFlash-2 | `UD-IQ1_M` |
+| [AMD Strix Point · Radeon 890M](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md) | **39** | Sampled code | `UD-IQ4_XS` |
+| [Intel Panther Lake · Arc B390](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark) | **38** | Sampled code | `UD-IQ4_XS` |
+| [Apple M4 Max · 128 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-max.md) | **98** | Code generation | `UD-IQ4_XS` |
+| [GeForce RTX 5060 Ti · 16 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md) | **124 / 202** | 128 tokens, plain / MTP | `UD-IQ2_M` |
+| [GeForce RTX 3090 · 24 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx3090.md) | **176 / 256** | 128 tokens, plain / MTP | `UD-IQ4_XS` |
 
 RTX results show plain decoding first, then multi-token prediction (MTP). Prompts, quantization, and sampling vary across machines, so these figures aren't a head-to-head comparison.
 
@@ -84,7 +84,9 @@ A support app can ask **Qwen3.5-4B** or **Nemotron-3-Nano-4B** to draft a custom
 | Generation | Text, code, or tool calls | `/v1/chat/completions` · `/v1/responses` · `/v1/messages` |
 | Decisions | Yes/no probabilities, choices, or scores without parsing prose | `/v1/decisions` · `/v1/systemone` |
 
-Both modes **share model weights and the GPU prefix cache**. No second server or second copy of the weights is needed. Requests can reuse cached work when their opening tokens match. Different prompt templates can limit reuse, even for the same document. Ask several decision questions together to reuse the common input within one request.
+Both modes **share the same model weights** on one server. On supported model and backend combinations, they also **share a GPU prefix cache**. Only matching opening tokens can be reused, so different prompt templates can limit reuse even for the same document.
+
+For models that support batched decisions, asking multiple questions together lets the engine process their common input once. Other backends evaluate questions sequentially. For example, Glimmer on Vulkan starts each evaluation with an empty cache.
 
 The dedicated Decision-8B encoder is optional and supports decisions only. Check `GET /v1/models` for the active model's `surfaces` and `vision` flag.
 
@@ -94,7 +96,7 @@ The dedicated Decision-8B encoder is optional and supports decisions only. Check
 
 ```mermaid
 flowchart TB
-    gen("Generation<br/>Chat · Code · Vision") --> llm("One language model<br/>Shared prefix cache")
+    gen("Generation<br/>Chat · Code · Vision") --> llm("One language model<br/>Shared weights")
     dec("Decisions<br/>Classify · Score") --> llm
     audio("Speech<br/>Transcribe · Speak") --> speech("Speech engines<br/>ASR or TTS checkpoint")
     llm --> gpu("Native GPU kernels<br/>Metal · CUDA · Vulkan")
@@ -122,7 +124,7 @@ flowchart TB
 | Bidirectional encoder | Nemotron-3.5-Decision-8B |
 | Speech encoder-decoder and neural audio generation | Whisper and Qwen3-TTS |
 
-The engine reads GGUF files and selected native checkpoint directories. For supported GGUF models, the first load builds a reusable `.qsc` weight cache beside the file. This disk cache is separate from the in-memory prompt cache.
+The engine reads GGUF files and selected native checkpoint directories. For most GGUF models, the first load builds a reusable `.qsc` weight cache beside the file. This disk cache is separate from the in-memory prompt cache.
 
 Depending on the model and backend, MTP, DFlash, or DSpark propose several tokens for the model to verify together. For edits, `BurstEdit` can reuse text supplied through the OpenAI `prediction` field. See the [engine layout](docs/BENCHMARKS.md#workspace-structure) and [decision batching design](AGENTS.md#core-architecture).
 
@@ -148,7 +150,9 @@ Support varies by model. For example, Qwen3-TTS GPU acceleration requires Apple 
 ./lunatic-local probe --ctx 8192
 ```
 
-**2. Choose a model.** For a CPU-only machine, try [speech recognition](docs/SPEECH.md#cpu-only-transcription). On a supported GPU, try [Qwen3.5-4B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/main/Qwen3.5-4B-Q4_K_M.gguf). Save the GGUF file alongside the binary and check the memory estimate before starting the server:
+If macOS blocks a browser download, verify the archive against its published checksum before following the [first-launch instructions](AGENTS.md#the-qsc-sidecar-cache-invariant).
+
+**2. Choose a model.** On a CPU-only x86-64 machine, try [Cohere speech recognition](AGENTS.md#speech-recognition-asr). On a supported GPU, try [Qwen3.5-4B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/main/Qwen3.5-4B-Q4_K_M.gguf). Save the GGUF file alongside the binary and check the memory estimate before starting the server:
 
 ```bash
 ./lunatic-local info Qwen3.5-4B-Q4_K_M.gguf --ctx 8192
