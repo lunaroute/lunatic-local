@@ -3141,7 +3141,7 @@ async fn sse_responses(
                 let call_id = format!("call_{}_{}", rand_id(), done_items.len());
                 let _ = resp_send(&sx_emit, "response.output_item.added", json!({
                     "output_index": out_idx,
-                    "item": {"type": "function_call", "id": item_id, "call_id": call_id, "name": "", "arguments": ""},
+                    "item": {"type": "function_call", "id": item_id, "call_id": call_id, "name": name, "arguments": ""},
                 }));
                 let _ = resp_send(&sx_emit, "response.function_call_arguments.delta", json!({
                     "item_id": item_id, "output_index": out_idx, "delta": arguments,
