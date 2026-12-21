@@ -878,7 +878,8 @@ impl InklingGpu {
         let i_dn_out = alloc_f32(&mut keep, gpu, m_cap * k_exp * e)?;
 
         // Output scratch
-        let i_logits = alloc_f32(&mut keep, gpu, m_cap * cfg.vocab_padded)?;
+        let i_logits = keep.len();
+        keep.push(gpu.alloc_readback(((m_cap * cfg.vocab_padded).max(1) * 4) as u64)?);
         let i_am_val = alloc_f32(&mut keep, gpu, m_cap * 64)?;
         let i_am_idx = alloc_f32(&mut keep, gpu, m_cap * 64)?;
         let i_argmax = alloc_f32(&mut keep, gpu, m_cap)?;
@@ -2038,9 +2039,13 @@ impl InklingGpu {
 
     /// Read softcapped logits `[0..vocab_unpadded]` for slot `slot` (`0` after `step()`, `0..batch_m` after `step_batch()`).
     pub fn read_softcapped_logits_slot(&self, gpu: &Gpu, slot: usize) -> Result<Vec<f32>> {
-        let mut all = vec![0.0f32; (slot + 1) * self.cfg.vocab_padded];
-        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut all))?;
-        let mut logits = all[slot * self.cfg.vocab_padded..slot * self.cfg.vocab_padded + self.cfg.vocab_unpadded].to_vec();
+        if slot >= self.batch_m.max(1) || self.cfg.vocab_unpadded > self.cfg.vocab_padded {
+            bail!("invalid Inkling logit slot {slot} or vocabulary size");
+        }
+        let offset = slot.checked_mul(self.cfg.vocab_padded).and_then(|n| n.checked_mul(4))
+            .context("Inkling logit offset overflow")?;
+        let mut logits = vec![0.0f32; self.cfg.vocab_unpadded];
+        gpu.read_buf_at(&self.keep[self.i_logits], offset as u64, bytemuck::cast_slice_mut(&mut logits))?;
         if self.cfg.final_logit_softcap > 0.0 {
             let cap = self.cfg.final_logit_softcap;
             for v in &mut logits {
@@ -4077,18 +4082,10 @@ impl InklingGpu {
                 // Sampled path: exact Leviathan/Chen rejection sampling (`accept_or_resample_f32`)
                 // over the softcapped verify logits. The marginal distribution is algebraically
                 // identical to plain sampling with the same `SampleCfg`.
-                let mut all = vec![0.0f32; (k + 1) * self.cfg.vocab_padded];
-                gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut all))?;
-                let cap = self.cfg.final_logit_softcap;
                 let r = rng.as_mut().unwrap();
                 let mut bonus: Option<u32> = None;
                 for j in 0..k {
-                    let mut row: Vec<f32> = all[j * self.cfg.vocab_padded..j * self.cfg.vocab_padded + self.cfg.vocab_unpadded].to_vec();
-                    if cap > 0.0 {
-                        for v in &mut row {
-                            *v = cap * (*v / cap).tanh();
-                        }
-                    }
+                    let row = self.read_softcapped_logits_slot(gpu, j)?;
                     let (ok, tok) = accept_or_resample_f32(&row, drafts[j], sc, r);
                     if ok {
                         n_acc += 1;
@@ -4099,15 +4096,7 @@ impl InklingGpu {
                 }
                 bonus_tok = match bonus {
                     Some(t) => t,
-                    None => {
-                        let mut row: Vec<f32> = all[k * self.cfg.vocab_padded..k * self.cfg.vocab_padded + self.cfg.vocab_unpadded].to_vec();
-                        if cap > 0.0 {
-                            for v in &mut row {
-                                *v = cap * (*v / cap).tanh();
-                            }
-                        }
-                        sample_logits(&row, sc, r)
-                    }
+                    None => sample_logits(&self.read_softcapped_logits_slot(gpu, k)?, sc, r),
                 };
             } else {
                 // Greedy path: exact argmax comparison (bit-identical to the pre-sampled behavior).
@@ -4169,6 +4158,37 @@ impl InklingGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Inkling-2-Mini GGUF, sidecar and GPU"]
+    fn inkling_logit_slots_match_padded_read() -> Result<()> {
+        let path = std::path::Path::new("../../models/Inkling-2-Mini-UD-IQ4_XS.gguf");
+        let g = Gguf::open(path)?;
+        let sc = Sidecar::open(&path.with_extension("qsc"))?;
+        let cfg = InklingConfig::from_gguf(&g)?;
+        let gpu = Gpu::new()?;
+        let graph = InklingGpu::new_with_batch(&g, &cfg, &sc, &gpu, 512, 4)?;
+        graph.reset_state(&gpu)?;
+        for (pos, ids) in [(0, &[100, 101, 102, 103][..]), (4, &[104, 105][..])] {
+            graph.step_batch_m(&gpu, ids, pos)?;
+            let mut all = vec![0.0f32; ids.len() * cfg.vocab_padded];
+            gpu.read_buf(&graph.keep[graph.i_logits], bytemuck::cast_slice_mut(&mut all))?;
+            for slot in [0, ids.len() - 1] {
+                let got = graph.read_softcapped_logits_slot(&gpu, slot)?;
+                assert_eq!(got.len(), cfg.vocab_unpadded);
+                let cap = cfg.final_logit_softcap;
+                for (i, x) in got.iter().enumerate() {
+                    let raw = all[slot * cfg.vocab_padded + i];
+                    let expected = if cap > 0.0 { cap * (raw / cap).tanh() } else { raw };
+                    assert_eq!(x.to_bits(), expected.to_bits(), "slot {slot}, score {i}");
+                }
+            }
+            graph.commit_conv(&gpu, ids.len())?;
+        }
+        assert!(graph.read_softcapped_logits_slot(&gpu, 4).is_err());
+        assert!(graph.read_softcapped_logits_slot(&gpu, usize::MAX).is_err());
+        Ok(())
+    }
 
     fn dummy_entry(tokens: &[u32], approx_bytes: usize) -> InklingPrefixEntry {
         InklingPrefixEntry {
