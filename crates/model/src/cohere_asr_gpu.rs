@@ -655,11 +655,8 @@ impl CohereAsrGpu {
         let i_dec_gu = alloc_bytes(&mut keep, gpu, (2 * cfg.dec_inter * 4) as u64)?;
         let i_dec_mlp = alloc_bytes(&mut keep, gpu, (cfg.dec_inter * 4) as u64)?;
         let i_dec_logits = alloc_bytes(&mut keep, gpu, (cfg.vocab_size * 4) as u64)?;
-        let i_cross_attn_w = alloc_bytes(
-            &mut keep,
-            gpu,
-            (MAX_DEC_TOKENS * cfg.dec_heads * MAX_ENC_FRAMES * 4) as u64,
-        )?;
+        let i_cross_attn_w = keep.len();
+        keep.push(gpu.alloc_readback((MAX_DEC_TOKENS * cfg.dec_heads * MAX_ENC_FRAMES * 4) as u64)?);
 
         // 5. Build static decoder pipelines & recorded graphs:
         //    - `dec_prompt_cmd`: runs all 5 prompt tokens (0..5) in ONE GPU submission
