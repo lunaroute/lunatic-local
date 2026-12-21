@@ -11,10 +11,10 @@ path = "src/lib.rs"
 
 [features]
 default = ["vulkan"]
-vulkan = ["dep:vk", "dep:kernels", "model/vulkan", "serve/vulkan", "lunatic-asr/vulkan"]
-metal = ["vulkan", "model/metal", "serve/metal", "lunatic-asr/metal"]
-cuda = ["serve/cuda", "dep:cuda", "cuda/cuda", "lunatic-asr/cuda"]
-cpu = ["lunatic-asr"]
+vulkan = ["dep:vk", "dep:kernels", "model/vulkan", "serve/vulkan", "lunatic-asr/vulkan", "lunatic-tts/vulkan"]
+metal = ["vulkan", "model/metal", "serve/metal", "lunatic-asr/metal", "lunatic-tts/metal"]
+cuda = ["serve/cuda", "dep:cuda", "cuda/cuda", "lunatic-asr/cuda", "lunatic-tts/cuda"]
+cpu = ["lunatic-asr", "lunatic-tts"]
 
 [[bin]]
 name = "m_batch_probe"
@@ -64,6 +64,11 @@ name = "perf_nemochonk"
 path = "src/bin/perf_nemochonk.rs"
 
 [[bin]]
+name = "perf_tts"
+path = "src/bin/perf_tts.rs"
+required-features = ["lunatic-tts", "lunatic-asr"]
+
+[[bin]]
 name = "cpu_gemv"
 path = "src/bin/cpu_gemv.rs"
 required-features = ["vulkan"]
@@ -105,6 +110,8 @@ required-features = ["vulkan"]
 
 [dependencies]
 lunatic-asr = { path = "../lunatic-asr", default-features = false, optional = true }
+lunatic-tts = { path = "../lunatic-tts", default-features = false, optional = true }
+libc.workspace = true
 anyhow.workspace = true
 cuda = { path = "../cuda", optional = true }
 gguf = { path = "../gguf" }

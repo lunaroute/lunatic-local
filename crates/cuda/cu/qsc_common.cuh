@@ -119,11 +119,17 @@ struct QscSplitKReduceArgs {
 static_assert(sizeof(QscSplitKReduceArgs) == 40, "QscSplitKReduceArgs ABI mismatch");
 
 LF_DEV uint16_t qsc_u16_ua(const uint8_t* p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    if (((uintptr_t)p & 1u) == 0u) return __ldg((const uint16_t*)p);
+    return (uint16_t)__ldg(p) | ((uint16_t)__ldg(p + 1) << 8);
 }
 
 LF_DEV uint32_t qsc_u32_ua(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    if (((uintptr_t)p & 3u) == 0u) return __ldg((const uint32_t*)p);
+    if (((uintptr_t)p & 1u) == 0u) {
+        return (uint32_t)__ldg((const uint16_t*)p) | ((uint32_t)__ldg((const uint16_t*)(p + 2)) << 16);
+    }
+    return (uint32_t)__ldg(p) | ((uint32_t)__ldg(p + 1) << 8)
+         | ((uint32_t)__ldg(p + 2) << 16) | ((uint32_t)__ldg(p + 3) << 24);
 }
 
 LF_DEV float qsc_f16_ua(const uint8_t* p) {
@@ -309,10 +315,11 @@ LF_DEV void qsc_iq3s_sub32_shfl(
         qh0 = qsc_u32_ua(pp + 2);
         qh1 = qsc_u32_ua(pp + 6);
     }
-    d = __shfl_sync(0xffffffffu, d, src_lane);
-    sc32 = __shfl_sync(0xffffffffu, sc32, src_lane);
-    qh0 = __shfl_sync(0xffffffffu, qh0, src_lane);
-    qh1 = __shfl_sync(0xffffffffu, qh1, src_lane);
+    unsigned act_mask = __activemask();
+    d = __shfl_sync(act_mask, d, src_lane);
+    sc32 = __shfl_sync(act_mask, sc32, src_lane);
+    qh0 = __shfl_sync(act_mask, qh0, src_lane);
+    qh1 = __shfl_sync(act_mask, qh1, src_lane);
     if (!active) { dl = 0.f; return; }
     int sc4 = (int)((sc32 >> (4 * ib32)) & 0xFu);
     dl = d * (float)(1 + 2 * sc4);

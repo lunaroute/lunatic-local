@@ -37,7 +37,12 @@ pub fn prefer_q4k(g: &Gguf, tp: usize, devices: Option<&str>) -> Result<bool> {
     let q8 = std::env::var("LUNATIC_GLIMMER_KV_Q8")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if tp != 1 {
-        ensure!(matches!(tp, 2 | 4) && q4k && !q8, "Glimmer TP=2/4 requires Q4_K weights and FP16 KV");
+        let has_nvfp4 = g.tensors.iter().any(|t| matches!(t.ty, Some(gguf::GgufType::Nvfp4 | gguf::GgufType::Mxfp4)));
+        if has_nvfp4 {
+            ensure!(tp == 2, "Glimmer NVFP4 multi-GPU supports TP=2 (got TP={tp})");
+            return Ok(false);
+        }
+        ensure!(matches!(tp, 2 | 4) && !q8, "Glimmer TP=2/4 requires FP16 KV (unset LUNATIC_GLIMMER_KV_Q8)");
         return Ok(true);
     }
     Ok(q4k && !q8 && crate::tp::resolve_tp_devices(1, devices)?[0].sm()?.cc_num() == 86)
@@ -984,6 +989,18 @@ pub struct GlimmerRank {
     host_emb: Vec<f32>,
 }
 
+pub fn glimmer_tree_inv_temp_for(sm: Sm, gqa: usize, tp: usize, tree_disabled: bool) -> Option<f32> {
+    (sm.has_imma_s8() && matches!(gqa, 8 | 16) && !tree_disabled)
+        .then_some(if tp == 1 { 0.55 } else { 0.575 })
+}
+
+pub fn glimmer_use_64x128_prefill(sm: Sm, rows: usize, m: usize, cols: usize, mode: i32) -> bool {
+    sm.has_imma_s8()
+        && rows.is_multiple_of(128)
+        && m.saturating_mul(cols) <= i32::MAX as usize
+        && matches!(mode, 0 | 1)
+}
+
 impl GlimmerRank {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -1206,9 +1223,12 @@ impl GlimmerRank {
     fn tree_inv_temp(&self) -> Option<f32> {
         // TP's BF16/FP8 reductions change the features seen by the drafter.
         // A slightly sharper ranking worked better with those features.
-        (self.sm.cc_num() == 86 && matches!(self.shard.gqa, 8 | 16)
-            && std::env::var("LUNATIC_GLIMMER_TREE").as_deref() != Ok("0"))
-            .then_some(if self.shard.tp == 1 { 0.55 } else { 0.575 })
+        glimmer_tree_inv_temp_for(
+            self.sm,
+            self.shard.gqa,
+            self.shard.tp,
+            std::env::var("LUNATIC_GLIMMER_TREE").as_deref() == Ok("0"),
+        )
     }
 
     pub fn set_dflash_taps(&mut self, ptr: u64, target_layers: Vec<usize>) {
@@ -1543,11 +1563,7 @@ impl GlimmerRank {
         };
         // Keep the 128-row split heuristic above: changing it changes the
         // accumulation tree. The 64-row kernel only changes CTA ownership.
-        let (kernel, grid_m) = if self.kernels.sm.cc_num() == 86
-            && w.rows % 128 == 0
-            && m.saturating_mul(w.cols) <= i32::MAX as usize
-            && matches!(mode, 0 | 1)
-        {
+        let (kernel, grid_m) = if glimmer_use_64x128_prefill(self.kernels.sm, w.rows, m, w.cols, mode) {
             let name = if tw.compact_base > 0 { "gl_prefill_q4k_compact_64x128" } else { "gl_prefill_q4k_64x128" };
             (name, (m as u32).div_ceil(64))
         } else if gm == 1 {

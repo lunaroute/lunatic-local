@@ -12,7 +12,9 @@ A `lunatic-local` release archive contains:
 |---|---|
 | `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`). |
 | `lunatic-local transcribe` / `serve <asr_dir>` | Speech CLI, JSONL worker or persistent HTTP server using a local Hugging Face checkpoint directory. |
+| `lunatic-local speak` / `serve <tts_dir>` | Qwen3-TTS-12Hz text-to-speech CLI, JSONL worker or persistent HTTP server (`/v1/audio/speech`, Apple Silicon Metal + CPU FP32 oracle). |
 | `perf_graph` *(macOS)* | Direct Metal 4 benchmark & speculative decoding runner (`--pp`, `M=1` decode, `--lookup`, `--dflash` + 2-branch Weaver tree). |
+| `perf_tts` *(macOS)* | Qwen3-TTS-12Hz Metal / CPU benchmark, TTFA/RTF breakdown & optional `lunatic-asr` round-trip harness. |
 | `perf_inkling` | Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness. |
 | `perf_nemochonk` *(CUDA / Apple Silicon Metal)* | Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) CUDA `sm_120a` or Apple Silicon Metal benchmark, depth-3 MTP parity, `16K–128K` multi-turn agentic cache & `128K–1M` active-context / NIAH harness. |
 | `perf_nemotron` | Nemotron 3 / 3.5 Hybrid (`nemotron_h`, `nemotron_h_moe`) benchmark, CPU parity, MTP equivalence & perplexity harness. |
@@ -24,8 +26,8 @@ A `lunatic-local` release archive contains:
 ### Supported Backends & Model Architectures (Auto-Detected)
 - **macOS (`aarch64-apple-darwin`, `macOS 15.0+`, Apple Silicon M1, M2, M3, M4 & M5+):** Zero external dependencies (links only Apple system frameworks). Uses native **Metal 4** (`MTL4CommandQueue` + `MTL4ArgumentTable` + `MTLResidencySet`) on macOS 26+ and **Metal 3 + `MTLResidencySet`** on macOS 15 across `MTLGPUFamilyApple7..Apple10` (with portable bitwise `BF16` for M1/M2 and opt-in `LUNATIC_ENABLE_NAX=1` Metal 4 `matmul2d` cooperative-tensor dispatch for M5+).
 - **Linux (`x86_64-unknown-linux-gnu`, `glibc >= 2.35`):** Dynamically `dlopen`s **NVIDIA CUDA** (`sm_120a` Blackwell & `sm_86` Ampere, `TP=1` or PCIe `TP=2`, zero `cuBLAS`/`NCCL`) or **Vulkan 1.3** (Intel Xe2/Xe3 XMX, AMD RDNA 3/3.5 WMMA).
-- **x86_64 CPU (Linux / macOS, `--no-default-features --features cpu` or automatic fallback):** Pure-Rust CPU ASR backend for Cohere Transcribe 2.0 Nano and Full with runtime-dispatched **AVX2/FMA** (Zen/Haswell+) and **AVX-512** kernels plus a scalar fallback. Other speech models remain GPU-only.
-- **Model Families & Quantizations:** `nemochonk` (`mistralai/NemoChonk-Nano-95B-A7B-Preview` / Mistral 5 Nano native consolidated `consolidated-*.safetensors` + `params.json` + Tekken v15 `tekken.json` directory on CUDA `sm_120a` or Apple Silicon Metal `>=96 GiB` with built-in depth-3 `MTP` and up to `1M` context), `hunyuan-dense` (Tencent Hy-MT3-1.8B text translation, official Q4_K_M and Q8_0 GGUF on Apple Silicon Metal; send a translation instruction and source text as a user message to `/v1/chat/completions`), `qwen35` (Qwen 3.5 / 3.8 dense, auto-discovering sibling `*dflash*.gguf`), `qwen35moe` (Qwen 3.5 / 3.6 MoE), `qwen4` / `qwen4exp` (single-file or `-00001-of-0000N.gguf` multi-shard, auto-discovering sibling or `MTP/dflash-*.gguf` block-8 **DFlash 2** drafters and `mtp-*.gguf` heads, plus `BurstEdit` / OpenAI `"prediction"` and `T > 0` speculative rejection sampling), `nemotron_h` / `nemotron_h_moe` (**Nemotron-3-Nano-4B**, **Nemotron-3.5-Lightning-30B-A3B**, **Nemotron-3.5-Super-120B-A12B** LatentMoE; hybrid Mamba-2 SSM + NoPE GQA + ReLU² Dense/MoE/LatentMoE, inline `blk.N.nextn.*` or auto-discovered external `mtp-*.gguf` MTP speculative decoding with dual-bank Mamba-2 rollback, and segmented `eval_logits_batch` across `/v1/decisions` & `/v1/systemone`), `mistral3` (**Nemotron-3.5-Decision-8B** bidirectional encoder with `is_causal=false`, decision-only surfaces `["decisions", "systemone"]`, exact batch invariance `BAT = 0.00000000`, and optional `LUNATIC_NEMOTRON_DECISION_LAYOUT=state_sees_no_questions` for ~3.3× lower latency), `inkling2_loop` (Thinking Machines Inkling-2-Mini GGUF or native HF safetensors directory on CUDA), `muse-glimmer` (Meta Muse Glimmer 1.5 30B dense SWA-2048 + Global NoPE + Gated Attention, native CUDA `sm_120a`/`sm_86` `NVFP4` & all 23 `.qsc` formats up to `1M` context with auto-discovered block-16 `DFlash-2` + `BurstEdit` + recipient reasoning, native Metal on macOS, and Vulkan RDNA 3.5 / XMX with auto-discovered DFlash-2 speculative decoding on Linux), and `flint` (RecursiveSI Flint v1.1) across all 23 canonical `.qsc` formats (`BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`).
+- **x86_64 CPU (Linux / macOS, `--no-default-features --features cpu` or automatic fallback):** Pure-Rust CPU ASR backend for Cohere Transcribe 2.0 Nano and Full with runtime-dispatched **AVX2/FMA** (Zen/Haswell+) and **AVX-512** kernels plus a scalar fallback (other ASR models remain GPU-only), plus the pure-Rust CPU FP32 reference oracle (`--cpu` / `--device cpu`) for Qwen3-TTS-12Hz (`qwen3_tts`).
+- **Model Families & Quantizations:** `nemochonk` (`mistralai/NemoChonk-Nano-95B-A7B-Preview` / Mistral 5 Nano native consolidated `consolidated-*.safetensors` + `params.json` + Tekken v15 `tekken.json` directory on CUDA `sm_120a` or Apple Silicon Metal `>=96 GiB` with built-in depth-3 `MTP` and up to `1M` context), `hunyuan-dense` (Tencent Hy-MT3-1.8B text translation, official Q4_K_M and Q8_0 GGUF on Apple Silicon Metal; send a translation instruction and source text as a user message to `/v1/chat/completions`), `qwen35` (Qwen 3.5 / 3.8 dense, auto-discovering sibling `*dflash*.gguf`), `qwen35moe` (Qwen 3.5 / 3.6 MoE), `qwen4` / `qwen4exp` (single-file or `-00001-of-0000N.gguf` multi-shard, auto-discovering sibling or `MTP/dflash-*.gguf` block-8 **DFlash 2** drafters and `mtp-*.gguf` heads, plus `BurstEdit` / OpenAI `"prediction"` and `T > 0` speculative rejection sampling), `nemotron_h` / `nemotron_h_moe` (**Nemotron-3-Nano-4B**, **Nemotron-3.5-Lightning-30B-A3B**, **Nemotron-3.5-Super-120B-A12B** LatentMoE; hybrid Mamba-2 SSM + NoPE GQA + ReLU² Dense/MoE/LatentMoE, inline `blk.N.nextn.*` or auto-discovered external `mtp-*.gguf` MTP speculative decoding with dual-bank Mamba-2 rollback, `TP=1|2` on CUDA (Nemotron-3.5-Lightning-30B-A3B fits 2× RTX 5060 Ti 16 GiB at TP=2), and segmented `eval_logits_batch` across `/v1/decisions` & `/v1/systemone`), `mistral3` (**Nemotron-3.5-Decision-8B** bidirectional encoder with `is_causal=false`, decision-only surfaces `["decisions", "systemone"]`, exact batch invariance `BAT = 0.00000000`, and optional `LUNATIC_NEMOTRON_DECISION_LAYOUT=state_sees_no_questions` for ~3.3× lower latency), `inkling2_loop` (Thinking Machines Inkling-2-Mini GGUF or native HF safetensors directory on CUDA), `muse-glimmer` (Meta Muse Glimmer 1.5 30B dense SWA-2048 + Global NoPE + Gated Attention, native CUDA `sm_120a`/`sm_86` `NVFP4` `TP=1|2` & all 23 `.qsc` formats up to `1M` context with auto-discovered block-16 `DFlash-2` + `BurstEdit` + recipient reasoning, RTX 5060 Ti 1× low-bit / 2× `Q4_K` & `NVFP4` `TP=2` recipes, native Metal on macOS, and Vulkan RDNA 3.5 / XMX with auto-discovered DFlash-2 speculative decoding on Linux), and `flint` (RecursiveSI Flint v1.1) across all 23 canonical `.qsc` formats (`BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`).
 - **Multimodal Vision (`mmproj`):** Automatically discovers a sibling `mmproj*.gguf` in the same directory as `<model.gguf>` (or pass `--mmproj <path>` / `--no-mmproj`), enabling image inputs across `/v1/chat/completions`, `/v1/messages`, `/v1/systemone`, and `/v1/decisions`.
 
 ### Meta Muse Glimmer 1.5 30B (`NVFP4` / GGUF + block-16 `DFlash-2`)
@@ -42,6 +44,23 @@ A `lunatic-local` release archive contains:
 - From a source checkout, run `python3 scripts/bench_hy_mt3.py --port 8080 --concurrency 16 --runs 3` with and without `--same-target` for aggregate throughput. Omit `--concurrency` for single-request warm decode. Compare output fingerprints between like configurations. See the README for the M4 reference results.
 - After serving once to build the sidecar, run `HY_MT3_GGUF=/path/to/model.gguf cargo test --release --locked --features metal -p serve --lib hunyuan_metal_translation -- --ignored` on a Mac. This covers cache invalidation, isolated KV ranges, row retirement, reordering and chunked prefill.
 
+### Text-to-speech (`lunatic-tts`, Qwen3-TTS-12Hz on Apple Silicon Metal)
+
+Use standard Hugging Face BF16/F16/F32 Qwen3-TTS-12Hz checkpoint directories (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`, `1.7B-Base`, `0.6B-CustomVoice`, `1.7B-CustomVoice`). MLX pre-quantized 8-bit checkpoints are rejected explicitly. Do not run GGUF `info` on TTS checkpoint directories; use `probe --type tts`.
+
+```bash
+./lunatic-local catalog --hardware apple-silicon --type tts --json
+./lunatic-local probe --type tts --json
+./lunatic-local speak /path/to/Qwen3-TTS-12Hz-1.7B-Base "Hello world." --ref-audio ref.wav --lang english --out out.wav
+./lunatic-local speak /path/to/Qwen3-TTS-12Hz-0.6B-CustomVoice "Hello world." --voice ryan --lang english --out out.wav
+./lunatic-local serve /path/to/Qwen3-TTS-12Hz-1.7B-Base --host 127.0.0.1 --port 8080 --quant q8_0
+./perf_tts --model /path/to/Qwen3-TTS-12Hz-1.7B-Base --ref-wav ref.wav --text "Hello world." --asr-model /path/to/cohere-transcribe-2.0-nano
+```
+
+- Native GPU acceleration currently targets **Apple Silicon Metal** (`metal` / `gpu` feature, Metal 4 & Metal 3) with a pure-Rust **CPU FP32 oracle** (`--cpu` / `TtsEngine::load_cpu`). Linux Vulkan/CUDA TTS GPU kernels and the Mimi ICL encoder are deferred to follow-up PRs; voice cloning uses X-vector ECAPA-TDNN conditioning.
+- `GET /v1/models` reports `surfaces: ["audio/speech"]`. `POST /v1/audio/speech` accepts JSON (with optional `ref_audio_base64`) or `multipart/form-data` (`ref_audio` WAV), enforces a 16 MiB body limit (HTTP 413), returns HTTP 400 on invalid inputs/combinations (including streaming WAV — use `response_format: "pcm"` with `stream: true`), and emits the chunked EOF marker only on verified clean EOS completion.
+- Packed Talker + Code Predictor weights are cached atomically in `.lunatic-tts-<quant>-v1.ttsc` (magic `LTTS\x01`). Set `LUNATIC_TTS_CACHE=0` to disable or `LUNATIC_TTS_CACHE_DIR=<dir>` to override the cache location.
+
 ### Speech recognition (ASR)
 
 For speech, use a **checkpoint directory** with `config.json`, tokenizer and safetensors, not a GGUF file. Keep Nemotron's `processor_config.json`. Do not run GGUF `info` on these directories.
@@ -57,6 +76,7 @@ For speech, use a **checkpoint directory** with `config.json`, tokenizer and saf
 - `catalog` is a static list of presets, not a scan of installed checkpoints. `probe` checks hardware and estimates memory including scratch. Use `models.asr[]` rows with `runnable: true`; `--all` includes oversized presets but cannot enable unsupported kernels. Check actual free memory separately. The CLI and server default to `q4_1`.
 - Metal, NVIDIA CUDA, Intel XMX (SIMD16 plus SIMD32) and AMD WMMA (Wave32) run Cohere Transcribe 2.0 Nano / Full, Nemotron 3.5 ASR Streaming 0.6B and Whisper Large v3 Turbo / Large v3. `--device` selects a CUDA ordinal; Vulkan uses physical device zero.
 - **x86_64 CPU** runs **Cohere Transcribe 2.0 Nano and Full** (`--no-default-features --features cpu`, or the default build on a host with no ASR-capable GPU). Use `--device cpu` / `AsrEngine::load_cpu` explicitly, or let auto-selection fall back for Nano and Full (other families are GPU-only). Dispatch/threads can be overridden with `LUNATIC_ASR_SIMD=auto|scalar|avx2|avx512` and `LUNATIC_ASR_THREADS=<N>`. The faster AVX2 integer-dot decoder GEMV (int8-quantized activations; slightly different numerics) is enabled automatically on AVX2/AVX-512; disable it with `LUNATIC_ASR_ACT_Q8=0` (`auto` follows the SIMD path, `=1` forces it and errors with `LUNATIC_ASR_SIMD=scalar`). `probe`/`catalog` report the `x86-cpu` target and RAM-budgeted rows for both models (`q4_0`, `q4_1`, `q5_0`, `q8_0`, `f16`, `bf16`, `hybrid`).
+- **AVX2 CPU VNNI:** `probe --type asr --json` reports `avx_vnni` and `avx_vnni_int8`. With int8 activations, `LUNATIC_ASR_VNNI=auto` enables supported Q4/Q8 decoder dots and Full Q4_1 int8 GEMMs. `decoder` preserves floating-point encoder activations; `0` disables VNNI. `avx2` opts into AVX2-only Q4_1 int8 encoder and decoder arithmetic on the AVX2 path. On Linux hybrid CPUs worker auto-selection accounts for CPUs outside L3; explicit thread overrides take priority. `1` also permits experimental Nano/mixed Q4_1 GEMMs (transcripts may change) and Q5_0 decoder dots. See the [CPU recipe](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md).
 - Poll `GET /health`, then check `GET /v1/models` for `data[0].surfaces`. Send multipart `file` and optional `language` to `POST /v1/audio/transcriptions`. Only full Whisper Large v3 supports `POST /v1/audio/translations` to English; do not infer support from the Whisper family name. Other checkpoints return HTTP 400 for translation.
 - Reuse checkpoint-local `.lunatic-*.asrc` packed weights (`cohere-cpu-<enc>-<dec>` is the separate x86 CPU cache variant). Cache files are per quantization, not audio or transcript storage. `LUNATIC_ASR_CACHE=0` bypasses reads and writes. GGUF `.qsc` instructions below apply to language models, not speech.
 
@@ -337,6 +357,46 @@ curl -fsS http://127.0.0.1:8080/v1/decisions \
       ]}
     ]
   }'
+```
+
+---
+
+### 3.6 OpenAI Text-to-Speech (`POST /v1/audio/speech`)
+
+Served when `lunatic-local serve <qwen3_tts_dir>` is started (`GET /v1/models` advertises `"surfaces": ["audio/speech"]`). Outputs 24 kHz mono 16-bit PCM WAV (`"response_format": "wav"`, buffered only) or raw signed 16-bit little-endian PCM (`"response_format": "pcm"`, buffered or `"stream": true` HTTP chunked streaming with `X-Sample-Rate: 24000`):
+
+```bash
+# 1. CustomVoice preset speaker (buffered WAV)
+curl -fsS http://127.0.0.1:8080/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": "Your deployment finished with zero errors.",
+    "voice": "ryan",
+    "language": "english",
+    "response_format": "wav"
+  }' \
+  --output out.wav
+
+# 2. Base X-vector voice cloning via multipart/form-data (or JSON "ref_audio_base64")
+curl -fsS http://127.0.0.1:8080/v1/audio/speech \
+  -F "input=Cloning a reference voice in pure Rust." \
+  -F "language=english" \
+  -F "response_format=wav" \
+  -F "ref_audio=@ref.wav" \
+  --output cloned.wav
+
+# 3. Low-latency chunked PCM streaming (24 kHz s16le; chunked EOF emitted only on clean EOS)
+curl -fsSN http://127.0.0.1:8080/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": "Streaming 24 kilohertz PCM chunks.",
+    "voice": "ryan",
+    "language": "english",
+    "response_format": "pcm",
+    "stream": true,
+    "chunk_frames": 4
+  }' \
+  --output stream.pcm
 ```
 
 ---

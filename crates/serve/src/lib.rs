@@ -48,7 +48,7 @@ pub enum CudaGraph {
     NemoChonk(Box<cuda::NemoChonkCuda>),
     Glimmer(Box<cuda::GlimmerCuda>),
     NemotronH {
-        runner: Box<cuda::NemotronHCuda>,
+        runner: Box<cuda::NemotronHRunner>,
         use_spec: bool,
     },
     NemotronDecision(Box<cuda::NemotronDecisionCuda>),
@@ -186,7 +186,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
-            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => Ok(0),
+            Self::Qwen4HfTp2(r) => r.prime_prefix(prefix),
+            Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
             Self::Glimmer(r) => r.prime_prefix(prefix),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
@@ -221,7 +222,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.last_prefix_hit(),
             Self::Qwen4Hf(r) => r.last_prefix_hit(),
-            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => 0,
+            Self::Qwen4HfTp2(r) => r.last_prefix_hit(),
+            Self::NemotronDecision(_) => 0,
             Self::NemoChonk(r) => r.last_prefix_hit(),
             Self::Glimmer(r) => r.last_prefix_hit(),
             Self::NemotronH { runner, .. } => runner.last_prefix_hit,
@@ -262,10 +264,7 @@ impl CudaGraph {
                 .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
                 .map(|(_, st)| st),
             Self::Qwen4Hf(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
-            Self::Qwen4HfTp2(r) => {
-                r.reset()?;
-                r.generate_stream(ids, max_new, sample, sink)
-            }
+            Self::Qwen4HfTp2(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::NemoChonk(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::Glimmer(r) => r
                 .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
@@ -304,7 +303,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.eval_logits(ids),
             Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
-            Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
+            Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::NemoChonk(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Glimmer(r) => r.eval_logits(ids),
             Self::NemotronH { runner, .. } => runner.eval_logits(ids),
@@ -1151,15 +1150,30 @@ impl Engine {
                         None
                     };
                     let eff_chunk = chunk.unwrap_or(512);
-                    let nh = cuda::NemotronHCuda::open_default(
-                        &g,
-                        &sc,
-                        ctx as usize,
-                        eff_chunk,
-                        ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
-                        use_spec,
-                        first_cuda_device_ordinal(devices_spec),
-                    )?;
+                    let nh = if tp_size > 1 {
+                        anyhow::ensure!(tp_size == 2, "Nemotron-H CUDA supports --tp 1 or --tp 2, got --tp {tp_size}");
+                        let devs = cuda::tp::resolve_tp_devices(2, devices_spec)?;
+                        let devs: [cuda::runtime::Device; 2] = devs.try_into().map_err(|_| anyhow::anyhow!("--tp 2 requires 2 CUDA devices"))?;
+                        cuda::NemotronHRunner::open_tp2(
+                            devs,
+                            &g,
+                            &sc,
+                            ctx as usize,
+                            eff_chunk,
+                            ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                            use_spec,
+                        )?
+                    } else {
+                        cuda::NemotronHRunner::open_default(
+                            &g,
+                            &sc,
+                            ctx as usize,
+                            eff_chunk,
+                            ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                            use_spec,
+                            first_cuda_device_ordinal(devices_spec),
+                        )?
+                    };
                     let mut extra_stops = Vec::new();
                     if let Ok(v) = tok.encode("<|im_end|>") {
                         if v.len() == 1 {
@@ -1236,7 +1250,7 @@ impl Engine {
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
                     };
-                    let gl = cuda::GlimmerCuda::open_default(
+                    let gl = cuda::GlimmerCuda::open_with_tp(
                         &g,
                         &sc,
                         ctx as usize,
@@ -1244,7 +1258,8 @@ impl Engine {
                         kv_bf16,
                         df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
                         n_draft,
-                        first_cuda_device_ordinal(devices_spec),
+                        tp_size,
+                        devices_spec,
                     )?;
                     let extra_stops = ["<|eot|>", "<|eom|>"]
                         .iter()
@@ -1273,7 +1288,7 @@ impl Engine {
                     let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
-                        let df_cand = if n_draft > 0 && tp_size == 1 && pp_size == 1 {
+                        let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2) && pp_size == 1 {
                             cuda::dflash::discover_dflash_gguf(model, draft_path)
                         } else {
                             None

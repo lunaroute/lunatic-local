@@ -38,7 +38,7 @@ use std::sync::{Arc, Condvar, Mutex};
 pub struct TpDraftSync {
     seq: AtomicU64,
     aborted: AtomicBool,
-    slots: [[AtomicU32; 16]; 4],
+    slots: [[AtomicU32; 18]; 4],
     post_seq: AtomicU64,
     post_slots: [[AtomicU32; 4]; 4],
     mismatches: AtomicU64,
@@ -96,14 +96,14 @@ impl TpDraftSync {
         let s = &self.slots[(round1 as usize) & 3];
         s[0].store(verify_m as u32, Ordering::Relaxed);
         s[1].store(n_drafts as u32, Ordering::Relaxed);
-        for (i, &t) in toks.iter().enumerate().take(14) {
+        for (i, &t) in toks.iter().enumerate().take(16) {
             s[2 + i].store(t, Ordering::Relaxed);
         }
         self.seq.store(round1, Ordering::Release);
     }
 
     #[inline]
-    pub fn wait_batch(&self, round1: u64, out: &mut [u32; 16]) -> Option<(usize, usize)> {
+    pub fn wait_batch(&self, round1: u64, out: &mut [u32]) -> Option<(usize, usize)> {
         loop {
             if self.seq.load(Ordering::Acquire) >= round1 {
                 break;
@@ -119,7 +119,7 @@ impl TpDraftSync {
             std::hint::spin_loop();
         }
         let s = &self.slots[(round1 as usize) & 3];
-        let vm = (s[0].load(Ordering::Relaxed) as usize).min(14);
+        let vm = (s[0].load(Ordering::Relaxed) as usize).min(16).min(out.len());
         let nd = (s[1].load(Ordering::Relaxed) as usize).min(vm.saturating_sub(1));
         for i in 0..vm {
             let v = s[2 + i].load(Ordering::Relaxed);
@@ -2750,8 +2750,22 @@ struct Q4PrefixSlot {
     df_kv_copy: Option<crate::dflash::DFlashKvSnapshot>,
 }
 
+fn dflash_head_slice_range(
+    vocab_offset: usize,
+    local_vocab: usize,
+    full_vocab: usize,
+    is_tp: bool,
+) -> (usize, usize) {
+    if is_tp {
+        (vocab_offset, local_vocab)
+    } else {
+        (0, full_vocab)
+    }
+}
+
 struct Q4DFlashState {
-    dflash: crate::dflash::DFlashCuda,
+    dflash: Option<crate::dflash::DFlashCuda>,
+    dflash_w_out: Option<QscLinear>,
     max_b: usize,
     d_logits: DeviceBuffer,
     d_am_vals: DeviceBuffer,
@@ -2762,6 +2776,7 @@ struct Q4DFlashState {
     d_replay_ple_norm: DeviceBuffer,
     qkvz_row_bytes: usize,
     ba_row_bytes: usize,
+    verify_warmed_mask: u32,
     verify_graphs: std::collections::HashMap<usize, GraphExec>,
 }
 
@@ -4176,21 +4191,33 @@ impl Qwen4Cuda {
     }
 
     pub fn has_dflash(&self) -> bool {
-        self.dflash.is_some()
+        self.dflash.as_ref().is_some_and(|d| d.dflash.is_some())
+    }
+
+    pub fn dflash_max_b(&self) -> usize {
+        self.dflash.as_ref().map_or(0, |d| d.max_b)
     }
 
     pub fn dflash_summary(&self) -> Option<String> {
-        self.dflash.as_ref().map(|d| {
-            format!(
+        self.dflash.as_ref().and_then(|d| {
+            let df = d.dflash.as_ref()?;
+            Some(format!(
                 "{} bs={}",
-                if d.dflash.cfg.is_dflash2 { "dflash2" } else { "dflash" },
-                d.dflash.cfg.block_size
-            )
+                if df.cfg.is_dflash2 { "dflash2" } else { "dflash" },
+                df.cfg.block_size
+            ))
         })
     }
 
-    pub fn attach_dflash(&mut self, draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
-        ensure!(self.tp_ep.is_none() && self.pp.pp_stages == 1, "Qwen4Cuda DFlash requires single-GPU TP=1 PP=1");
+    fn prepare_dflash_rank_state(
+        &mut self,
+        max_b: usize,
+        g_tgt: &Gguf,
+        sc_tgt: &Sidecar,
+        dflash: Option<crate::dflash::DFlashCuda>,
+        dflash_w_out: Option<QscLinear>,
+    ) -> Result<()> {
+        ensure!(self.pp.pp_stages == 1, "Qwen4Cuda DFlash requires PP=1");
         self.ctx.bind()?;
         if self.n_state_slots < 2 {
             self.n_state_slots = 2;
@@ -4201,6 +4228,13 @@ impl Qwen4Cuda {
             self.d_gdn_conv.zero()?;
             self.d_ple_conv.zero()?;
         }
+        let is_tp = self.tp_ep.is_some();
+        let (v_off, v_len) = dflash_head_slice_range(
+            self.weights.vocab_offset,
+            self.weights.local_vocab,
+            self.full_cfg.vocab_size as usize,
+            is_tp,
+        );
         if let Some(head) = &mut self.weights.head {
             if head.w_output.is_q6kp() {
                 let lm_name = if sc_tgt.tensor("output.weight").is_some() {
@@ -4212,7 +4246,21 @@ impl Qwen4Cuda {
                     .tensor_bytes(&format!("{lm_name}.scale"))
                     .ok()
                     .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
-                head.w_output = QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?;
+                head.w_output = if is_tp {
+                    QscLinear::upload_submatrix(
+                        &self.ctx,
+                        sc_tgt,
+                        lm_name,
+                        v_off,
+                        v_len,
+                        0,
+                        self.full_cfg.n_embd as usize,
+                        sc_f,
+                        false,
+                    )?
+                } else {
+                    QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?
+                };
                 self.graph_m1 = None;
                 self.graph_m1_sample = [None, None];
                 self.graph_batch = None;
@@ -4224,6 +4272,37 @@ impl Qwen4Cuda {
                 self.batch_warmed = false;
             }
         }
+        let max_b = max_b.max(8);
+        let nv = self.local_cfg.dt_rank as usize;
+        let ds = self.local_cfg.d_state as usize;
+        let qkvz_row_bytes = (self.local_cfg.conv_dim() as usize + nv * ds) * 4;
+        let ba_row_bytes = 2 * nv * 4;
+        let hc_dim = self.full_cfg.hc_dim() as usize;
+        let n_gdn = self.n_gdn_local.max(1);
+        let lv = self.weights.local_vocab;
+        let align = |n: usize| (n.max(1) + 255) & !255;
+        self.dflash = Some(Q4DFlashState {
+            dflash,
+            dflash_w_out,
+            max_b,
+            d_logits: DeviceBuffer::alloc(&self.ctx, align(max_b * lv * 4))?,
+            d_am_vals: DeviceBuffer::alloc(&self.ctx, align(max_b * 64 * 4))?,
+            d_am_idxs: DeviceBuffer::alloc(&self.ctx, align(max_b * 64 * 4))?,
+            d_argmax: DeviceBuffer::alloc(&self.ctx, align(max_b * 4))?,
+            d_replay_qkvz: DeviceBuffer::alloc(&self.ctx, align(n_gdn * max_b * qkvz_row_bytes))?,
+            d_replay_ba: DeviceBuffer::alloc(&self.ctx, align(n_gdn * max_b * ba_row_bytes))?,
+            d_replay_ple_norm: DeviceBuffer::alloc(&self.ctx, align(max_b * hc_dim * 4))?,
+            qkvz_row_bytes,
+            ba_row_bytes,
+            verify_warmed_mask: 0,
+            verify_graphs: std::collections::HashMap::new(),
+        });
+        Ok(())
+    }
+
+    pub fn attach_dflash(&mut self, draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
+        ensure!(self.pp.pp_stages == 1, "Qwen4Cuda DFlash requires PP=1");
+        self.ctx.bind()?;
         let dflash = crate::dflash::DFlashCuda::open_from_path(
             &self.ctx,
             draft_path,
@@ -4240,29 +4319,39 @@ impl Qwen4Cuda {
             self.full_cfg.n_embd
         );
         let max_b = dflash.cfg.block_size.max(8);
-        let nv = self.local_cfg.dt_rank as usize;
-        let ds = self.local_cfg.d_state as usize;
-        let qkvz_row_bytes = (self.local_cfg.conv_dim() as usize + nv * ds) * 4;
-        let ba_row_bytes = 2 * nv * 4;
-        let hc_dim = self.full_cfg.hc_dim() as usize;
-        let n_gdn = self.n_gdn_local.max(1);
-        let lv = self.weights.local_vocab;
-        let align = |n: usize| (n.max(1) + 255) & !255;
-        self.dflash = Some(Q4DFlashState {
-            dflash,
-            max_b,
-            d_logits: DeviceBuffer::alloc(&self.ctx, align(max_b * lv * 4))?,
-            d_am_vals: DeviceBuffer::alloc(&self.ctx, align(max_b * 64 * 4))?,
-            d_am_idxs: DeviceBuffer::alloc(&self.ctx, align(max_b * 64 * 4))?,
-            d_argmax: DeviceBuffer::alloc(&self.ctx, align(max_b * 4))?,
-            d_replay_qkvz: DeviceBuffer::alloc(&self.ctx, align(n_gdn * max_b * qkvz_row_bytes))?,
-            d_replay_ba: DeviceBuffer::alloc(&self.ctx, align(n_gdn * max_b * ba_row_bytes))?,
-            d_replay_ple_norm: DeviceBuffer::alloc(&self.ctx, align(max_b * hc_dim * 4))?,
-            qkvz_row_bytes,
-            ba_row_bytes,
-            verify_graphs: std::collections::HashMap::new(),
-        });
-        Ok(())
+        let dflash_w_out = if self.tp_ep.is_some() {
+            let lm_name = if sc_tgt.tensor("output.weight").is_some() {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            let sc_f = g_tgt
+                .tensor_bytes(&format!("{lm_name}.scale"))
+                .ok()
+                .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            let mut full_wo = QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?;
+            if full_wo.is_q6kp() {
+                // `ensure_shortlist_tokens_async` copies canonical `.qsc` rows; rebuild without Q6KP if needed.
+                let e = sc_tgt.tensor(lm_name).context("missing output.weight in sidecar")?;
+                full_wo = QscLinear::from_host_streams(
+                    &self.ctx,
+                    full_wo.canonical,
+                    sc_tgt.codes(e),
+                    sc_tgt.params(e),
+                    e.dims[1] as usize,
+                    e.dims[0] as usize,
+                    sc_f,
+                )?;
+            }
+            Some(full_wo)
+        } else {
+            None
+        };
+        self.prepare_dflash_rank_state(max_b, g_tgt, sc_tgt, Some(dflash), dflash_w_out)
+    }
+
+    pub fn attach_dflash_tp2_worker(&mut self, max_b: usize, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
+        self.prepare_dflash_rank_state(max_b, g_tgt, sc_tgt, None, None)
     }
 
 
@@ -4273,7 +4362,9 @@ impl Qwen4Cuda {
             bank.pages.clear();
         }
         if let Some(df) = &mut self.dflash {
-            df.dflash.reset();
+            if let Some(ref mut d) = df.dflash {
+                d.reset();
+            }
         }
         for ps in &mut self.prefix_slots {
             ps.df_kv_copy = None;
@@ -4446,8 +4537,8 @@ impl Qwen4Cuda {
         // A DFlash drafter's KV snapshot rides with its anchor; a drafter that has not committed
         // `len` tokens has none to bind, and the slot keeps `None` so a later restore will not
         // hand the drafter a foreign request's KV.
-        let df_snap = match &self.dflash {
-            Some(df) if df.dflash.committed_len >= len => Some(df.dflash.snapshot_kv(&self.stream, len)?),
+        let df_snap = match self.dflash.as_ref().and_then(|df| df.dflash.as_ref()) {
+            Some(d) if d.committed_len >= len => Some(d.snapshot_kv(&self.stream, len)?),
             _ => None,
         };
         let slot = plan.anchor_slot;
@@ -4475,8 +4566,8 @@ impl Qwen4Cuda {
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
-        let df_snap = match &self.dflash {
-            Some(df) if df.dflash.committed_len >= len => Some(df.dflash.snapshot_kv(&self.stream, len)?),
+        let df_snap = match self.dflash.as_ref().and_then(|df| df.dflash.as_ref()) {
+            Some(d) if d.committed_len >= len => Some(d.snapshot_kv(&self.stream, len)?),
             _ => None,
         };
         let slot = plan.anchor_slot;
@@ -4498,7 +4589,7 @@ impl Qwen4Cuda {
         // A DFlash drafter reads its own KV: an anchor saved without a snapshot covering `len`
         // would hand it a foreign request's rows, so that anchor is unusable here and the request
         // starts cold (the trunk state alone is not enough to draft from).
-        if self.dflash.is_some() {
+        if self.has_dflash() {
             if let Some(p) = &plan_opt {
                 let ok = self.prefix_slots[p.anchor_slot]
                     .df_kv_copy
@@ -4586,7 +4677,9 @@ impl Qwen4Cuda {
             layers: s.layers.clone(),
         });
         if let (Some(df), Some(snap)) = (&mut self.dflash, df_restore.as_ref()) {
-            df.dflash.restore_kv(&self.stream, snap)?;
+            if let Some(ref mut d) = df.dflash {
+                d.restore_kv(&self.stream, snap)?;
+            }
         }
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
@@ -5207,7 +5300,8 @@ impl Qwen4Cuda {
         let df_tap_slot = if capture_taps && !kv_only {
             self.dflash
                 .as_ref()
-                .and_then(|df| df.dflash.cfg.target_layers.iter().position(|&tl| tl == global_il))
+                .and_then(|df| df.dflash.as_ref())
+                .and_then(|d| d.cfg.target_layers.iter().position(|&tl| tl == global_il))
         } else {
             None
         };
@@ -5234,8 +5328,8 @@ impl Qwen4Cuda {
             false,
             need_mixer_bf16,
         )?;
-        if let (Some(ti), Some(df)) = (df_tap_slot, &self.dflash) {
-            df.dflash.tap_pack_async(&self.kernels, &self.stream, self.scratch.d_cur_bf16.ptr(), true, m, ti)?;
+        if let (Some(ti), Some(d)) = (df_tap_slot, self.dflash.as_ref().and_then(|df| df.dflash.as_ref())) {
+            d.tap_pack_async(&self.kernels, &self.stream, self.scratch.d_cur_bf16.ptr(), true, m, ti)?;
         }
         end_mark(&mut prof, "hc_pre", t_hc1)?;
 
@@ -6251,7 +6345,7 @@ impl Qwen4Cuda {
                 prev_chained,
                 next_norm,
                 Some(&mut prof),
-                self.dflash.is_some(),
+                self.has_dflash(),
                 false,
             )?;
         }
@@ -6296,7 +6390,7 @@ impl Qwen4Cuda {
     }
 
     fn launch_trunk_body_inner(&self, m: usize, compute_head_tail_rows: usize, allow_dma: bool, skip_ple_scatter: bool, skip_embed: bool) -> Result<()> {
-        self.launch_trunk_body_dflash(m, compute_head_tail_rows, allow_dma, skip_ple_scatter, skip_embed, self.dflash.is_some(), false)
+        self.launch_trunk_body_dflash(m, compute_head_tail_rows, allow_dma, skip_ple_scatter, skip_embed, self.has_dflash(), false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8480,10 +8574,13 @@ impl Qwen4Cuda {
                 self.record_kv_written(pos, slice, false);
             }
             if let Some(df) = &mut self.dflash {
-                if let Some(head) = &self.weights.head {
-                    df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &head.w_output, slice)?;
+                if let Some(ref mut d) = df.dflash {
+                    let wo = df.dflash_w_out.as_ref().or_else(|| self.weights.head.as_ref().map(|h| &h.w_output));
+                    if let Some(w) = wo {
+                        d.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w, slice)?;
+                    }
+                    d.commit_taps_async(&self.kernels, &self.stream, pos, 0, take)?;
                 }
-                df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, take)?;
             }
             self.tok_hist.extend_from_slice(slice);
             self.suffix.push_tokens(slice);
@@ -8845,18 +8942,23 @@ impl Qwen4Cuda {
                 self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 32, &self.stream)?;
             }
         }
-        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.tp_ep.is_none() && self.pp.pp_stages == 1;
+        let cap_taps = self.has_dflash();
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.pp.pp_stages == 1 && m < 32;
         if use_graph {
-            if !self.dflash.as_ref().unwrap().verify_graphs.contains_key(&m) {
-                let cap = crate::runtime::Graph::begin_capture_relaxed(&self.stream)?;
-                self.launch_trunk_body_dflash(m, m, false, false, false, true, true)?;
-                let ge = cap.end()?.instantiate(0)?;
-                ge.upload(&self.stream)?;
+            let bit = 1u32 << m;
+            let warmed = (self.dflash.as_ref().unwrap().verify_warmed_mask & bit) != 0;
+            if let Some(ge) = self.dflash.as_ref().unwrap().verify_graphs.get(&m) {
+                ge.launch(&self.stream)?;
+            } else if !warmed {
+                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true)?;
+                self.dflash.as_mut().unwrap().verify_warmed_mask |= bit;
+            } else if let Some(ge) = try_capture_graph(&self.stream, || {
+                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true)
+            })? {
                 self.dflash.as_mut().unwrap().verify_graphs.insert(m, ge);
             }
-            self.dflash.as_ref().unwrap().verify_graphs.get(&m).unwrap().launch(&self.stream)?;
         } else {
-            self.launch_trunk_body_dflash(m, m, false, false, false, true, true)?;
+            self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true)?;
         }
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
@@ -8959,13 +9061,26 @@ impl Qwen4Cuda {
         max_new: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_dflash_synced(prompt, max_new, None, sink)
+    }
+
+    pub fn generate_stream_dflash_synced(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        draft_sync: Option<(&TpDraftSync, bool)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
-        if self.dflash.is_none() {
+        let is_worker = matches!(draft_sync, Some((_, false)));
+        if self.dflash.is_none() || (!is_worker && !self.has_dflash()) {
             return self.generate_stream(prompt, max_new, None, sink);
         }
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut next_tok = self.prefill(prompt, false)?;
+        let hit = self.restore_prefix_or_reset(prompt, false)?;
+        let mut next_tok = self.prefill(&prompt[hit..], false)?;
+        stats.cached_tokens = hit;
         let _ = self.save_prefix_ckpt(false);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
@@ -8975,18 +9090,94 @@ impl Qwen4Cuda {
         let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
         let e = self.full_cfg.n_embd as usize;
-        let cfg_bs = self.dflash.as_ref().unwrap().dflash.cfg.block_size;
+        let cfg_bs = self
+            .dflash
+            .as_ref()
+            .and_then(|d| d.dflash.as_ref().map(|df| df.cfg.block_size))
+            .unwrap_or_else(|| self.dflash.as_ref().unwrap().max_b);
         let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(cfg_bs)
             .clamp(2, cfg_bs);
+        let mut sync_round = 0u64;
 
         while emitted < max_new && pos < self.ctx_cap {
+            sync_round += 1;
+            if let Some((sync, false)) = draft_sync {
+                let mut recv_blk = [0u32; 16];
+                let Some((verify_m, d_use)) = sync.wait_batch(sync_round, &mut recv_blk) else {
+                    break;
+                };
+                if verify_m == 0 {
+                    break;
+                }
+                if verify_m == 1 {
+                    let tv = std::time::Instant::now();
+                    let pred = self.step_m1(recv_blk[0], pos)?;
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    pos += 1;
+                    emitted += 1;
+                    next_tok = pred;
+                    if !sink(pred) {
+                        break;
+                    }
+                    continue;
+                }
+                let batch = &recv_blk[..verify_m];
+                let tv = std::time::Instant::now();
+                let preds = self.verify_dflash(batch, pos)?;
+                let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+                let bonus = preds[n_acc];
+
+                let mut stopped_at: Option<usize> = None;
+                for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                    emitted += 1;
+                    if !sink(dt) || emitted >= max_new {
+                        stopped_at = Some(j + 1);
+                        break;
+                    }
+                }
+                let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                if eff_keep == batch.len() {
+                    self.live_slot = (self.live_slot + 1) % self.n_state_slots;
+                } else {
+                    self.replay_state_accepted(pos, eff_keep)?;
+                }
+                self.record_kv_written(pos, &batch[..eff_keep], false);
+                for (j, &t) in batch[..eff_keep].iter().enumerate() {
+                    let p = pos + j;
+                    if self.tok_hist.len() <= p {
+                        self.tok_hist.resize(p + 1, 0);
+                    }
+                    self.tok_hist[p] = t;
+                }
+                self.suffix.push_tokens(&batch[..eff_keep]);
+                stats.verify_secs += tv.elapsed().as_secs_f64();
+                stats.rounds += 1;
+                stats.drafted += d_use;
+                stats.accepted += n_acc;
+                pos += eff_keep;
+
+                if stopped_at.is_some() || emitted >= max_new {
+                    break;
+                }
+                emitted += 1;
+                next_tok = bonus;
+                if !sink(bonus) {
+                    break;
+                }
+                continue;
+            }
+
             let rem_ctx = self.ctx_cap - pos;
             let rem_gen = max_new - emitted;
             let block_len = req_bs.min(rem_ctx).min(rem_gen + 1);
             if block_len < 2 {
+                if let Some((sync, true)) = draft_sync {
+                    sync.publish_batch(sync_round, 1, 0, &[next_tok]);
+                }
                 let tv = std::time::Instant::now();
                 let pred = self.step_m1(next_tok, pos)?;
                 stats.verify_secs += tv.elapsed().as_secs_f64();
@@ -9002,8 +9193,10 @@ impl Qwen4Cuda {
 
             let td = std::time::Instant::now();
             let anc_ptr = self.weights.embed_w.ptr() + (next_tok as u64) * (e as u64) * 2;
-            let w_out = &self.weights.head.as_ref().context("missing head")?.w_output;
-            let prop = self.dflash.as_mut().unwrap().dflash.propose_block(
+            let head_wo = &self.weights.head.as_ref().context("missing head")?.w_output;
+            let df_state = self.dflash.as_mut().unwrap();
+            let w_out = df_state.dflash_w_out.as_ref().unwrap_or(head_wo);
+            let prop = df_state.dflash.as_mut().unwrap().propose_block(
                 &self.kernels,
                 &self.stream,
                 None,
@@ -9019,6 +9212,9 @@ impl Qwen4Cuda {
             let mut batch = Vec::with_capacity(1 + d_use);
             batch.push(next_tok);
             batch.extend_from_slice(&prop.tokens[..d_use]);
+            if let Some((sync, true)) = draft_sync {
+                sync.publish_batch(sync_round, batch.len(), d_use, &batch);
+            }
 
             let tv = std::time::Instant::now();
             let preds = self.verify_dflash(&batch, pos)?;
@@ -9040,15 +9236,18 @@ impl Qwen4Cuda {
                 self.replay_state_accepted(pos, eff_keep)?;
             }
             if let Some(df) = &mut self.dflash {
-                if let Some(head) = &self.weights.head {
-                    df.dflash.ensure_shortlist_tokens_async(
-                        &self.kernels,
-                        &self.stream,
-                        &head.w_output,
-                        &batch[..eff_keep],
-                    )?;
+                if let Some(ref mut d) = df.dflash {
+                    let wo = df.dflash_w_out.as_ref().or_else(|| self.weights.head.as_ref().map(|h| &h.w_output));
+                    if let Some(w) = wo {
+                        d.ensure_shortlist_tokens_async(
+                            &self.kernels,
+                            &self.stream,
+                            w,
+                            &batch[..eff_keep],
+                        )?;
+                    }
+                    d.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
                 }
-                df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
             }
             self.record_kv_written(pos, &batch[..eff_keep], false);
             for (j, &t) in batch[..eff_keep].iter().enumerate() {
@@ -9073,6 +9272,9 @@ impl Qwen4Cuda {
             if !sink(bonus) {
                 break;
             }
+        }
+        if let Some((sync, true)) = draft_sync {
+            sync.publish_batch(sync_round + 1, 0, 0, &[]);
         }
         let _ = self.save_prefix_ckpt(false);
         Ok(stats)
@@ -9486,5 +9688,25 @@ impl Qwen4Cuda {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_dflash_verify_warm_mask_and_q6kp_shard_slice() {
+        assert_eq!(dflash_head_slice_range(0, 124160, 248320, true), (0, 124160));
+        assert_eq!(dflash_head_slice_range(124160, 124160, 248320, true), (124160, 124160));
+        assert_eq!(dflash_head_slice_range(0, 248320, 248320, false), (0, 248320));
+
+        let sync = TpDraftSync::new();
+        let blk = [101u32, 202, 303, 404, 505, 606, 707, 808];
+        sync.publish_batch(1, 8, 7, &blk);
+        let mut recv = [0u32; 16];
+        let got = sync.wait_batch(1, &mut recv);
+        assert_eq!(got, Some((8, 7)));
+        assert_eq!(&recv[..8], &blk);
     }
 }

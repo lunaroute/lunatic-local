@@ -42,12 +42,13 @@ fn run_cuda(
     let tok = tokenizer::Tokenizer::from_gguf(&g)?;
 
     let t_load = Instant::now();
+    let eff_n_draft = if dflash_path.is_some() { 0 } else { n_draft };
     let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded(
         &g,
         &sc,
         ctx,
         chunk,
-        n_draft,
+        eff_n_draft,
         ple_path,
         ple_pref,
         pp_size,

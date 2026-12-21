@@ -230,7 +230,11 @@ fn upload_small_proj_fast(ctx: &Context, dg: &Gguf, dsc: &Sidecar, name: &str) -
 
 fn gguf_2d_bf16_bytes(g: &Gguf, name: &str) -> Result<Vec<u8>> {
     let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing {name}"))?;
-    ensure!(t.dims.len() == 2, "{name}: expected 2D tensor, got {:?}", t.dims);
+    ensure!(
+        t.dims.len() >= 2 && t.dims[2..].iter().all(|&d| d == 1),
+        "{name}: expected 2D tensor, got {:?}",
+        t.dims
+    );
     let cols = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
     let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;

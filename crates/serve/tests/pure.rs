@@ -1633,6 +1633,10 @@ fn prepare_prompt_emits_structural_hints_and_session_keys() {
 fn live_http_prefix_cache_multi_turn_attribution_and_anthropic_usage() -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
+    if vk::Gpu::new().is_err() {
+        return Ok(());
+    }
+
     // Build a minimal 1-layer Qwen4 GGUF (same compact geometry as issue27 test) and open with `--slots 2`
     // so AttentionBanks + PinnedBase + multi-turn + /v1/decisions + attribution headers run live over TCP!
     let dir = tempfile::tempdir()?;

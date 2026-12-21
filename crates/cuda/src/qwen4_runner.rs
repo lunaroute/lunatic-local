@@ -170,6 +170,49 @@ impl SuffixHashTable {
         }
         out_len
     }
+
+    /// Try filling `block[1..16]` directly from an exact `>= min_ctx`-token history/prediction match
+    /// rooted at `[hist_tail, anchor]` (`block[0]`). Deterministic across TP=2 ranks.
+    fn try_burst_from_anchor(&self, block: &mut [u32; MAX_VERIFY_W], min_ctx: usize) -> Option<usize> {
+        let anchor = block[0];
+        let n_end = if self.hist.last() == Some(&anchor) {
+            self.hist.len().saturating_sub(1)
+        } else {
+            self.hist.len()
+        };
+        if n_end < 3 || min_ctx < 4 || n_end + 1 < min_ctx {
+            return None;
+        }
+        let k4 = Self::hash4(self.hist[n_end - 3], self.hist[n_end - 2], self.hist[n_end - 1], anchor);
+        let bi4 = (k4 as usize) & Self::MASK;
+        let mut best: Option<(usize, usize)> = None;
+        for &(key, pos) in &self.buckets[bi4] {
+            let p = pos as usize;
+            if key == k4
+                && p >= 4
+                && p <= n_end
+                && p + 15 <= n_end
+                && self.hist[p - 1] == anchor
+                && self.hist[p - 2] == self.hist[n_end - 1]
+                && self.hist[p - 3] == self.hist[n_end - 2]
+                && self.hist[p - 4] == self.hist[n_end - 3]
+            {
+                let mut mlen = 4usize;
+                let max_back = 16usize.min(p).min(n_end + 1);
+                while mlen < max_back && self.hist[p - 1 - mlen] == self.hist[n_end - mlen] {
+                    mlen += 1;
+                }
+                if mlen >= min_ctx && best.is_none_or(|(bl, _)| mlen > bl) {
+                    best = Some((mlen, p));
+                }
+            }
+        }
+        let (_, p) = best?;
+        for j in 0..15 {
+            block[1 + j] = self.hist[p + j];
+        }
+        Some(16)
+    }
 }
 
 struct QsaSlotBufs {
@@ -338,6 +381,7 @@ pub struct Qwen4Cuda {
     kernels: Kernels,
     weights: Qwen4Weights,
     dflash2: Option<Qwen4DFlash2>,
+    has_peer_df2: bool,
     slots: Vec<SeqSlot>,
     prefix: PromptCache,
     scratch: Qwen4Scratch,
@@ -558,9 +602,17 @@ impl Qwen4Cuda {
         };
         let eff_chunk = chunk.clamp(64, vram_ch_cap);
 
-        // Auto-load DFlash2 if enabled and found (bundled `dflash2/` or `--draft` or sibling `Qwen4-35B-A3B-Dflash2`)
-        let dflash2 = if opts.load_mtp {
-            if let Some(df_dir) = DFlash2Config::resolve_dir(dir, draft_path) {
+        // Auto-load DFlash2 if enabled and found (bundled `dflash2/` or `--draft` or sibling `Qwen4-35B-A3B-Dflash2`).
+        // On TP=2, only Rank 0 loads and runs DFlash2 (`~950 MiB` saved on Rank 1 + zero draft divergence!).
+        let is_tp_rank1 = tp_ep.as_ref().is_some_and(|e| e.rank != 0);
+        let resolved_df_dir = if opts.load_mtp {
+            DFlash2Config::resolve_dir(dir, draft_path)
+        } else {
+            None
+        };
+        let has_peer_df2 = is_tp_rank1 && resolved_df_dir.is_some();
+        let dflash2 = if !is_tp_rank1 {
+            if let Some(df_dir) = resolved_df_dir {
                 let st_main = crate::safetensors::Safetensors::open_dir(dir)?;
                 let emb_name = if st_main.has("model.language_model.embed_tokens.weight") {
                     "model.language_model.embed_tokens.weight"
@@ -713,7 +765,7 @@ impl Qwen4Cuda {
         let s0_gdn_s: Vec<u64> = (0..n_gdn).map(|l| slots[0].gdn[l].ssm_state.ptr()).collect();
         let s0_gdn_c: Vec<u64> = (0..n_gdn).map(|l| slots[0].gdn[l].conv_state.ptr()).collect();
 
-        let max_spec_m = verification_rows(n_slots, dflash2.is_some());
+        let max_spec_m = verification_rows(n_slots, dflash2.is_some() || has_peer_df2);
         let max_m = eff_chunk.max(max_spec_m);
         let spark_batch = sm == Sm::Sm121a && tp_ep.is_none() && n_slots > 1;
         let hc_split_limit = hc_split_limit(eff_chunk, max_spec_m, spark_batch);
@@ -867,6 +919,7 @@ impl Qwen4Cuda {
             kernels,
             weights,
             dflash2,
+            has_peer_df2,
             slots,
             prefix: PromptCache::default(),
             scratch,
@@ -887,7 +940,7 @@ impl Qwen4Cuda {
 
     pub fn device_name(&self) -> &str { &self.device_name }
     pub fn sm(&self) -> Sm { self.sm }
-    pub fn has_draft(&self) -> bool { self.dflash2.is_some() }
+    pub fn has_draft(&self) -> bool { self.dflash2.is_some() || self.has_peer_df2 }
     pub fn kv_fp8(&self) -> bool { self.opts.kv_fp8 }
     /// How the routed MoE experts are stored (native NVFP4 vs. re-quantized on load).
     pub fn experts_precision(&self) -> crate::qwen4_weights::Qwen4ExpertsPrecision {
@@ -2379,7 +2432,7 @@ impl Qwen4Cuda {
     }
 
     pub fn prime_prefix(&mut self, ids: &[u32]) -> Result<usize> {
-        if self.n_slots != 1 || self.tp_ep.is_some() || ids.is_empty() {
+        if self.n_slots != 1 || ids.is_empty() {
             return Ok(0);
         }
         let ids = &ids[..ids.len() / self.chunk * self.chunk];
@@ -2434,7 +2487,7 @@ impl Qwen4Cuda {
         self.ctx.bind()?;
         ensure!(!prompt.is_empty(), "empty prompt");
         ensure!(prompt.len() < self.slot_ctx_cap, "prompt {} >= ctx {}", prompt.len(), self.slot_ctx_cap);
-        let cache = self.n_slots == 1 && self.tp_ep.is_none();
+        let cache = self.n_slots == 1;
         let hit = if cache {
             self.begin_prompt(prompt, true, false)?
         } else {
@@ -2534,7 +2587,8 @@ impl Qwen4Cuda {
     fn launch_df2_round(&self, w: usize, short_ctx: bool, head: VerifyHead) -> Result<()> {
         let use_pdl = !env_flag("INK_NO_PDL");
         let n_gdn = self.cfg.num_gdn_layers();
-        self.forward_body(0, self.scratch.verify_toks_host.ptr(), w, 0, self.scratch.d_pos.ptr(), true, false, true, short_ctx)?;
+        let record_taps = self.dflash2.is_some();
+        self.forward_body(0, self.scratch.verify_toks_host.ptr(), w, 0, self.scratch.d_pos.ptr(), true, false, record_taps, short_ctx)?;
         let h = self.scratch.mixed_bf16.ptr();
         match head {
             VerifyHead::Greedy => self.launch_lm_head_greedy(h, w, self.scratch.out_toks.ptr())?,
@@ -2635,7 +2689,18 @@ impl Qwen4Cuda {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        self.generate_inner(prompt, max_new, sample, None, sink, false)
+        self.generate_inner(prompt, max_new, sample, None, None, sink, false)
+    }
+
+    pub fn generate_stream_synced(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        draft_sync: Option<(&crate::qwen4::TpDraftSync, bool)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        self.generate_inner(prompt, max_new, sample, None, draft_sync, sink, false)
     }
 
     pub fn chat_stream(
@@ -2656,19 +2721,33 @@ impl Qwen4Cuda {
         prediction_tokens: Option<&[u32]>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        let cache = self.n_slots == 1 && self.tp_ep.is_none();
+        self.chat_stream_with_prediction_synced(prompt, max_new, sample, prediction_tokens, None, sink)
+    }
+
+    pub fn chat_stream_with_prediction_synced(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        draft_sync: Option<(&crate::qwen4::TpDraftSync, bool)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let cache = self.n_slots == 1;
         if !cache {
             self.reset()?;
         }
-        self.generate_inner(prompt, max_new, sample, prediction_tokens, sink, cache)
+        self.generate_inner(prompt, max_new, sample, prediction_tokens, draft_sync, sink, cache)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_inner(
         &mut self,
         prompt: &[u32],
         max_new: usize,
         sample: Option<(&CudaSampleCfg, u64)>,
         prediction_tokens: Option<&[u32]>,
+        draft_sync: Option<(&crate::qwen4::TpDraftSync, bool)>,
         sink: &mut dyn FnMut(u32) -> bool,
         cache: bool,
     ) -> Result<CudaSpecStats> {
@@ -2679,7 +2758,9 @@ impl Qwen4Cuda {
         }
         let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
         let single_spark = self.sm == Sm::Sm121a && self.n_slots == 1 && self.tp_ep.is_none();
-        let use_df2 = self.dflash2.is_some() && (greedy || single_spark);
+        let dyn_shortlist = self.n_slots == 1 && !env_flag("Q4_NO_DYN_SHORTLIST");
+        let is_df2_worker = matches!(draft_sync, Some((_, false))) && self.has_peer_df2;
+        let use_df2 = (self.dflash2.is_some() || is_df2_worker) && (greedy || single_spark);
 
         let t_pf = std::time::Instant::now();
         let tok0 = self.prefill_first(0, prompt, sample, use_df2, cache)?;
@@ -2703,7 +2784,7 @@ impl Qwen4Cuda {
             }
             self.suffix.push_tokens(prompt);
             self.suffix.push_tokens(&[tok0]);
-            if let Some(df2) = self.dflash2.as_mut().filter(|_| single_spark) {
+            if let Some(df2) = self.dflash2.as_mut().filter(|_| dyn_shortlist) {
                 df2.note_tokens_async(&self.stream, &self.kernels, &self.weights.lm_head, &[tok0])?;
             }
             let allow_w16 = !env_flag("Q4_NO_W16");
@@ -2732,39 +2813,64 @@ impl Qwen4Cuda {
             }
             let mut ema_acc = 3.5f32;
             let mut finished = false;
+            let mut sync_round = 0u64;
             let t_dec = std::time::Instant::now();
             'verify: while emitted < max_new && room_for_round(self.slots[0].pos, self.slot_ctx_cap) {
+                sync_round += 1;
                 let mut block = [0u32; MAX_VERIFY_W];
-                {
-                    let hs: &[i32] = bytemuck::cast_slice(self.scratch.verify_toks_host.host_slice());
-                    for i in 0..8 {
-                        block[i] = hs[i] as u32;
+                let (w, short_ctx) = if let Some((sync, false)) = draft_sync {
+                    let Some((rw, _)) = sync.wait_batch(sync_round, &mut block) else {
+                        break 'verify;
+                    };
+                    if rw == 0 {
+                        break 'verify;
                     }
-                }
-                let extend = allow_w16 && ema_acc >= 2.0;
-                let periodic = extend && self.sm == Sm::Sm121a
-                    && self.suffix.propose_periodic(&mut block, self.cfg.vocab_size);
-                let ext_w = if periodic {
-                    16
-                } else if extend {
-                    self.suffix.try_extend(&mut block, 8)
-                } else {
-                    8
-                };
-                let w = if ext_w >= 16 {
-                    16
-                } else if ext_w >= 12 {
-                    12
-                } else if ema_acc < 2.15 {
-                    4
-                } else {
-                    8
-                };
-                let (w, short_ctx) = verify_span(self.slots[0].pos, w, self.cfg.indexer_budget);
-                if periodic || w > 8 {
+                    let (_, sc) = verify_span(self.slots[0].pos, rw, self.cfg.indexer_budget);
                     let hs: &mut [u32] = bytemuck::cast_slice_mut(self.scratch.verify_toks_host.host_slice_mut());
-                    hs[..w].copy_from_slice(&block[..w]);
-                }
+                    hs[..rw].copy_from_slice(&block[..rw]);
+                    (rw, sc)
+                } else {
+                    {
+                        let hs: &[i32] = bytemuck::cast_slice(self.scratch.verify_toks_host.host_slice());
+                        for i in 0..8 {
+                            block[i] = hs[i] as u32;
+                        }
+                    }
+                    let extend = allow_w16 && ema_acc >= 2.0;
+                    let burst_min = if prediction_tokens.is_some() { 6 } else { 10 };
+                    let anchor_burst = allow_w16
+                        && !env_flag("LUNATIC_NO_BURST")
+                        && self.suffix.try_burst_from_anchor(&mut block, burst_min) == Some(16);
+                    let periodic = !anchor_burst
+                        && extend
+                        && !env_flag("Q4_NO_PERIODIC")
+                        && self.suffix.propose_periodic(&mut block, self.cfg.vocab_size);
+                    let ext_w = if anchor_burst || periodic {
+                        16
+                    } else if extend {
+                        self.suffix.try_extend(&mut block, 8)
+                    } else {
+                        8
+                    };
+                    let w = if ext_w >= 16 {
+                        16
+                    } else if ext_w >= 12 {
+                        12
+                    } else if ema_acc < 2.15 {
+                        4
+                    } else {
+                        8
+                    };
+                    let (w, short_ctx) = verify_span(self.slots[0].pos, w, self.cfg.indexer_budget);
+                    if anchor_burst || periodic || w > 8 {
+                        let hs: &mut [u32] = bytemuck::cast_slice_mut(self.scratch.verify_toks_host.host_slice_mut());
+                        hs[..w].copy_from_slice(&block[..w]);
+                    }
+                    if let Some((sync, true)) = draft_sync {
+                        sync.publish_batch(sync_round, w, w.saturating_sub(1), &block[..w]);
+                    }
+                    (w, short_ctx)
+                };
 
                 self.fill_ple_host_seq(0, &block[..w], false);
                 let mut seeds = [0u64; MAX_VERIFY_W];
@@ -2807,9 +2913,12 @@ impl Qwen4Cuda {
                     }
                     cur_tok = t;
                 }
-                if let Some(df2) = self.dflash2.as_mut().filter(|_| single_spark) {
+                if let Some(df2) = self.dflash2.as_mut().filter(|_| dyn_shortlist) {
                     df2.note_tokens_async(&self.stream, &self.kernels, &self.weights.lm_head, &out_toks[..produced])?;
                 }
+            }
+            if let Some((sync, true)) = draft_sync {
+                sync.publish_batch(sync_round + 1, 0, 0, &[]);
             }
             stats.verify_secs = t_dec.elapsed().as_secs_f64();
             if finished {
@@ -3441,5 +3550,34 @@ impl Qwen4Cuda {
             out.push(toks);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suffix_table_anchor_burst_and_sm120_periodic() {
+        let mut st = SuffixHashTable::new();
+        let file: Vec<u32> = (1000..1040).collect();
+        st.push_tokens(&file);
+        // Push prompt tail ending right before anchor 1015: [1009..=1014]
+        st.push_tokens(&[1009, 1010, 1011, 1012, 1013, 1014]);
+        let mut block = [0u32; MAX_VERIFY_W];
+        block[0] = 1015;
+        let w = st.try_burst_from_anchor(&mut block, 6);
+        assert_eq!(w, Some(16));
+        for i in 0..16 {
+            assert_eq!(block[i], 1015 + i as u32);
+        }
+
+        // Short match (< min_ctx) must NOT override DFlash2's block
+        let mut st2 = SuffixHashTable::new();
+        st2.push_tokens(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+        st2.push_tokens(&[999, 2, 3, 4]);
+        let mut b2 = [0u32; MAX_VERIFY_W];
+        b2[0] = 5;
+        assert_eq!(st2.try_burst_from_anchor(&mut b2, 6), None);
     }
 }

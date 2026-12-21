@@ -4,6 +4,8 @@
 pub mod asr;
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 pub mod asr_http;
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+pub mod tts_http;
 pub mod budget;
 pub mod catalog;
 #[cfg(feature = "cuda")]
@@ -33,6 +35,7 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--all",
     "--json",
     "--leading-space-words",
+    "--cpu",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,7 @@ pub enum HelpTopic {
     Info,
     Bench,
     Transcribe,
+    Speak,
     Sidecar,
 }
 
@@ -55,6 +59,7 @@ fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
         "info" => Some(HelpTopic::Info),
         "bench" => Some(HelpTopic::Bench),
         "transcribe" => Some(HelpTopic::Transcribe),
+        "speak" => Some(HelpTopic::Speak),
         "sidecar" => Some(HelpTopic::Sidecar),
         _ => None,
     }
@@ -85,13 +90,14 @@ USAGE:
   lunatic-local <COMMAND> [OPTIONS]
 
 COMMANDS:
-  probe [OPTIONS]                 Detect this machine's hardware & list runnable models/quantizations (LLM & ASR)
-  catalog [OPTIONS]               List all supported hardware targets, models (LLM & ASR) & quantizations
-  serve <model.gguf | ckpt_dir>   Start the local HTTP server (OpenAI, Anthropic & SystemOne APIs)
+  probe [OPTIONS]                 Detect this machine's hardware & list runnable models/quantizations (LLM, ASR & TTS)
+  catalog [OPTIONS]               List all supported hardware targets, models (LLM, ASR & TTS) & quantizations
+  serve <model.gguf | ckpt_dir>   Start the local HTTP server (OpenAI, Anthropic, SystemOne, ASR & TTS APIs)
   info <model.gguf | ckpt_dir>    Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
   transcribe <model_dir> <wav>    Speech to text with Cohere (including x86_64 CPU), Nemotron or Whisper
+  speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal + CPU oracle)
   help [command]                  Show general help or detailed help for a specific command
 
 GLOBAL OPTIONS:
@@ -169,7 +175,7 @@ USAGE:
 
 DESCRIPTION:
   Lists all supported hardware targets (macOS & Linux), all supported models grouped by type
-  (LLM and ASR), and the relevant/recommended quantizations for each (hardware, model) pair.
+  (LLM, ASR and TTS), and the relevant/recommended quantizations for each (hardware, model) pair.
 
 OPTIONS:
   --hardware <ID>                 Filter by hardware target ID or name substring
@@ -275,6 +281,42 @@ OPTIONS:
   --tp <1|2|4>                    Tensor-parallel shard count (model-dependent) [default: 1]
   --kv-q8                         Estimate Q8_0 KV for Muse Glimmer Metal or general CUDA TP=1
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file for budget estimation
+"
+        ),
+        HelpTopic::Speak => format!(
+            "{ver} — `speak` command
+
+USAGE:
+  lunatic-local speak <model_dir> <text> [OPTIONS]
+  lunatic-local speak <model_dir> --stdin-jsonl [OPTIONS]
+
+DESCRIPTION:
+  Synthesizes 24 kHz mono PCM16 WAV speech using Qwen3-TTS-12Hz (0.6B/1.7B Base X-vector
+  voice cloning or CustomVoice preset speakers). Currently accelerated on Apple Silicon Metal
+  with a pure-Rust CPU FP32 reference oracle (`--cpu`).
+
+OPTIONS:
+  --out <FILE>                    Output WAV file path [default: out.wav]
+  --voice <NAME>                  Preset speaker name (CustomVoice models only)
+  --ref-audio <WAV>               Reference WAV clip for X-vector voice cloning (Base models only)
+  --lang <LANG>                   Language (`auto`, `english`, `spanish`, `chinese`, ...) [default: auto]
+  --instruct <TEXT>               Style/emotion instruction (1.7B CustomVoice only)
+  --quant <q8_0|f16>              Execution precision [default: q8_0]
+  --seed <N>                      Deterministic sampling seed [default: 42]
+  --temp <F>                      Sampling temperature (0.0 = greedy) [default: 0.6]
+  --top-k <N>                     Top-k cutoff (0 = full vocab) [default: 25]
+  --top-p <F>                     Nucleus top-p cutoff [default: 0.9]
+  --rep-penalty <F>               Signed repetition penalty (last 64 codec-0 frames) [default: 1.5]
+  --max-tokens <N>                Max 12.5 Hz codec frames [default: 320]
+  --chunk-frames <N>              Streaming vocoder chunk size (1..=16) [default: 4]
+  --device <N|cpu>                GPU device ordinal or 'cpu' for CPU FP32 oracle
+  --cpu                           Force CPU FP32 reference oracle
+  --stdin-jsonl                   Warm-model JSON-lines worker mode
+
+ENVIRONMENT:
+  LUNATIC_TTS_CACHE=0             Disable .ttsc packed weight cache
+  LUNATIC_TTS_CACHE_DIR=<DIR>     Store .ttsc cache files in a custom directory
+  LUNATIC_TTS_DEADLINE_S=<N>      Override per-request HTTP/JSONL wall deadline in seconds (0 = none)
 "
         ),
         HelpTopic::Sidecar => format!(

@@ -1879,3 +1879,16 @@ fn rtx5060ti_16gib_and_36sm_policies() {
 }
 
 
+
+#[cfg(feature = "cuda")]
+#[test]
+fn glimmer_q4k_enables_64x128_prefill_and_tree_verify_on_blackwell_sm120a() {
+    use cuda::runtime::Sm;
+    assert_eq!(cuda::glimmer_q4k::glimmer_tree_inv_temp_for(Sm::Sm120a, 16, 1, false), Some(0.55));
+    assert_eq!(cuda::glimmer_q4k::glimmer_tree_inv_temp_for(Sm::Sm120a, 16, 2, false), Some(0.575));
+    assert_eq!(cuda::glimmer_q4k::glimmer_tree_inv_temp_for(Sm::Sm120a, 8, 4, false), Some(0.575));
+    assert_eq!(cuda::glimmer_q4k::glimmer_tree_inv_temp_for(Sm::Sm120a, 16, 2, true), None);
+    assert!(cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm120a, 2048, 40, 6656, 1));
+    assert!(cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm86, 2048, 512, 6656, 0));
+    assert!(!cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm120a, 2000, 40, 6656, 1));
+}

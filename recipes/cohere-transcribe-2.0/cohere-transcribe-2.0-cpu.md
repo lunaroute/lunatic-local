@@ -18,11 +18,68 @@ The CPU backend is always compiled into `lunatic-asr`. `--device cpu` selects it
 
 Environment overrides:
 - `LUNATIC_ASR_SIMD=auto|scalar|avx2|avx512` — force a kernel path (an unavailable path errors at load).
-- `LUNATIC_ASR_THREADS=<N>` — worker threads (defaults to detected physical cores).
+- `LUNATIC_ASR_THREADS=<N>` — explicit worker count. By default, use physical cores capped by available parallelism. On Linux hybrid CPUs exposing `cpu_atom`, if only some allowed CPUs have L3, also cap workers by the number with L3. This does not pin workers or expand affinity. Missing topology data leaves the old default intact.
 - `LUNATIC_ASR_CACHE=0` / `LUNATIC_ASR_CACHE_DIR=<dir>` — disable/relocate the cache.
 - `LUNATIC_ASR_ACT_Q8=0|1|auto` — AVX2 integer-dot (`vpmaddubsw`/`vpmaddwd`) decoder GEMV that quantizes each 32-float activation block to int8 for q4_0/q4_1/q5_0/q8_0 decoder and lm_head. On by default on AVX2/AVX-512 (`auto` follows the SIMD path; `=1` forces it and errors with `LUNATIC_ASR_SIMD=scalar`). Microbench `16384x1024` q4_1: 29.6 → 52.9 GB/s at 8 threads (1.8×); end-to-end decoder ~10–20% faster (interleaved A/B: JFK 26 tokens ~139 → ~118 ms, 25.68 s ~415 → ~350 ms). Numerics differ slightly: Nano 28-clip `q4_1` verbatim 21/28 → 20/28 exact (one word differs on `vi_vn-1675`); JFK and the 25.68 s clip transcripts are unchanged. The startup line shows `int8-act GEMV` when active, and `probe` reports `act_q8`.
 
+- `LUNATIC_ASR_VNNI=auto|0|decoder|1|avx2` — applies to the AVX2 path with `ACT_Q8` enabled. `auto` uses AVX-VNNI for Q4_0/Q4_1 decoder dots and independently checks AVX-VNNI-INT8 for signed Q8_0 dots. Full Q4_1:Q4_1 also uses blockwise int8 activations for Q4_1 GEMMs, including cross-attention cache preparation. This can change transcripts. `decoder` keeps floating-point GEMMs; `0` uses floating-point GEMMs and AVX2 decoder dots. `avx2` opts into the Q4_1 int8 encoder using AVX2 byte multiply-adds instead of VNNI, with the AVX2 integer decoder. Set `LUNATIC_ASR_SIMD=avx2` to benchmark this on machines with AVX-512. Like the VNNI encoder, it can change Nano output. `1` also opts into Q4_1 GEMMs on Nano or mixed presets and Q5_0 decoder dots (slower on P-cores alone). Missing features always fall back. Scalar, AVX-512 and `LUNATIC_ASR_ACT_Q8=0` bypass these paths. `probe --type asr --json` reports CPU capabilities as `avx_vnni` and `avx_vnni_int8`; the load message identifies selected kernels.
+
 The CPU packed-weight cache is `.lunatic-cohere-cpu-<enc>-<dec>.asrc` next to the checkpoint (separate from the GPU `cohere-*` cache); keep it for fast subsequent loads.
+
+## Intel Core Ultra X7 358H (AVX2, AVX-VNNI, AVX-VNNI-INT8)
+
+### Main vs tuned CPU inference
+
+[Recorded per-run timings (CSV)](intel-x7-358h.csv), `vs-main` sweep. Same Q4_1 checkpoints, AVX2 base dispatch and int8 decoder activations on both builds, Rust 1.100.0 release, Linux x86_64. Main (`c510b71`) predates the VNNI switch. Each entry is the pair of five-run medians in milliseconds, first in forward order, then in reverse order. One warmup pair per process, alternating JFK (11 s) and short speech (1.76 s). Excludes model load. Fixed 12 workers on CPUs 0–11 throughout, so these comparisons do **not** include any benefit from changing the thread default.
+
+| Model | Clip | Main | Tuned, automatic |
+|---|---|---:|---:|
+| Nano | JFK | 183.29 / 192.98 | 183.35 / 180.55 |
+| Nano | Short | 42.69 / 44.01 | 41.14 / 41.26 |
+| Full | JFK | 1078.93 / 1056.37 | 645.31 / 649.06 |
+| Full | Short | 235.18 / 231.73 | 138.93 / 140.72 |
+
+Full latency dropped 39–41% on these inputs. Nano's JFK result was effectively tied in one direction. With no thread count or affinity override, separate five-run medians on JFK were 182.21 ms for Nano and 624.92 ms for Full. CPU clocks and scheduling vary; do not generalize to other CPUs.
+
+Input SHA-256 (16 kHz mono PCM WAV):
+- `jfk.wav`: `59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e`
+- `spk2_snt2.wav`: `589bcda06796c124544138d7ff40562c146be5e06c1765f2fb4d27c22d19ea8a`
+
+This laptop now defaults to 12 workers without pinning. For controlled comparisons use `taskset -c 0-11` and `LUNATIC_ASR_THREADS=12` to exclude the four cores outside the shared L3. Compare with the same weights, CPU set and activation mode:
+
+```bash
+for mode in 0 avx2 auto 1; do
+  LUNATIC_ASR_THREADS=12 LUNATIC_ASR_SIMD=avx2 LUNATIC_ASR_ACT_Q8=1 LUNATIC_ASR_VNNI=$mode \
+    taskset -c 0-11 ./perf_cohere_asr --model "$MODEL" --wav jfk.wav --device cpu --quant q4_1 --warmup 1 --runs 5
+done
+# Reproduce one automatic-dispatch pass: a warmup pair and five measured pairs.
+# Run with each release binary, first main → tuned, then tuned → main.
+for i in 0 1 2 3 4 5; do
+  printf '%s-j\ten\t%s/jfk.wav\n%s-s\ten\t%s/spk2_snt2.wav\n' "$i" "$PWD" "$i" "$PWD"
+done > clips.tsv
+LUNATIC_ASR_THREADS=12 LUNATIC_ASR_SIMD=avx2 LUNATIC_ASR_ACT_Q8=1 LUNATIC_ASR_VNNI=auto \
+  taskset -c 0-11 ./perf_cohere_asr --model "$MODEL" --wav-list clips.tsv --device cpu --quant q4_1
+
+# Paired kernel comparison, including 1024 and 16384 output rows:
+taskset -c 0-11 cargo test --locked --release --no-default-features -p model --lib bench_vnni -- --ignored --nocapture
+```
+
+### Isolating the second tuning pass
+
+Here “before” is the intermediate VNNI build **not** `main`: it already has the VNNI encoder and decoder but predates parallel packing, SIMD decoder quantization and the 24-row AVX2 tile. These are the `final` (forward) and `backwards` sweeps in the CSV. Q4_1 release benchmark, 12 threads. Each cell shows latency in ms for JFK (11 s) / short dictation (1.76 s), alternating both files with `--wav-list`, one warmup pair then medians of three pairs. Load excluded. Two sweeps in opposite order. Laptop clock changes affect absolute timings.
+
+| Model | Before tuning, auto | After tuning, auto | Before, AVX2 (`0`) | After, AVX2 (`0`) |
+|---|---:|---:|---:|---:|
+| Nano, first sweep | 174 / 41 | 167 / 39 | 177 / 42 | 168 / 40 |
+| Nano, reverse | 208 / 50 | 207 / 48 | 213 / 51 | 205 / 49 |
+| Full, first sweep | 558 / 116 | 527 / 113 | 901 / 192 | 860 / 187 |
+| Full, reverse | 662 / 138 | 550 / 121 | 1037 / 222 | 1001 / 217 |
+
+Separate int8 encoder comparison: Nano `avx2` 149 / 35 vs `1` 132 / 31; Full `avx2` 628 / 136 vs `1` 552 / 121. AVX2 was forced on the same Intel CPU, not measured on an older AVX2-only chip. Both paths pack activations in parallel. The AVX2 path sums 16 unsigned-nibble × signed-byte products per 16-bit lane (maximum absolute sum 30,720) before widening.
+
+For 16,384 × 1,024 decoder GEMV, paired medians on 12 threads were 113 → 104 µs (Q4_1) and 89 → 82 µs (Q8_0). Nano decoder-only gains were not consistent at the whole-transcript level.
+
+On the official 28-clip, 14-language verbatim sets, automatic dispatch reproduced all 56 previous transcripts. The AVX2 and VNNI integer encoders also matched each other on all 56 clips. With Q4_1 int8 GEMMs, Full retained 28/28 baseline transcripts (21/28 exact against the checkpoint's FP32 text). Nano changed 6/28, including one lost and one gained exact match (20/28 both ways), hence the Nano encoder is opt-in. This checks text, not word timing or general WER.
 
 ## Measured on AMD Ryzen Threadripper PRO 3945WX (Zen 2, 12C/24T, AVX2/FMA/F16C, no AVX-512)
 

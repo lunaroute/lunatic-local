@@ -5,9 +5,9 @@ Step-by-step recipe to run **Qwen4-35B-A3B** (`56.4B` total parameters: `35B` Mo
 - **1× RTX 5060 Ti 16GB (`--tp 1`, `HostPread` 20.5B PLE — `0 GiB` extra VRAM):**
   - **GGUF `UD-IQ2_M` (`14.26–15.12 GiB` @ `32K`):** **`201.68 tok/s`** `tg128` MTP `n_draft=2` (**`2.52×`** faster than `llama.cpp` `79.98 tok/s`, `24/24` exact vs plain), **`123.62 tok/s`** plain `m=1` (`+54.6%`), **`2,979.8 tok/s`** `pp512` (**`2.06×`** vs `1,443.9`), **`2,893.3 tok/s`** `pp2048` (`+19.0%`). **60K NIAH PASS** (`"582139"`, `14.64 GiB`, **`2,584.5 tok/s`** cold prefill, **`71.5 ms`** Turn-2 `99.9%` prefix-cache TTFT = **`325×`** faster).
 - **2× RTX 5060 Ti 16GB PCIe (`--tp 2`, zero NVLink / zero NCCL):**
-  - **Native HF `RadixArk/Qwen4-35B-A3B-NVFP4` + `DFlash2` (`11.32 GiB / card` @ `32K`, `11.85 GiB / card` @ `128K`):** **`339.4 tok/s`** structured JSON (`6.38 tok/rnd`, `30.4 ms` TTFT), **`220.0 tok/s`** Python code (`2.93 tok/rnd`, `30.8 ms` TTFT), **`138.5–140.1 tok/s`** plain `m=1` (`10.73 GiB / card`), **`4,012.9 tok/s`** `pp512`, **`4,777.8 tok/s`** `pp2048`; **124K NIAH PASS** (`"739184"`, **`2,579.9 tok/s`** prefill, **`11.85 GiB / card`**).
-  - **GGUF `UD-IQ3_XXS` (`9.27 GiB / card` @ `32K`):** **`234.26 tok/s`** `tg128` MTP `n_draft=2` (**`2.84×`** vs `llama.cpp` `82.35 tok/s`), **`166.24 tok/s`** plain (`2.02×`), **`3,460.6 tok/s`** `pp512` (`+83.5%`), **`4,061.6 tok/s`** `pp2048` (`+53.2%`).
-  - **GGUF `UD-IQ4_XS` (`10.74 GiB / card` @ `32K`, `24/24` bit-exact vs `llama.cpp`, auto `HostPread` OOM-protected):** **`219.01 tok/s`** `tg128` MTP `n_draft=2` (**`2.52×`** vs `llama.cpp` `86.90 tok/s`), **`142.23 tok/s`** plain (`+63.7%`), **`3,073.4 tok/s`** `pp512` (`+43.1%`), **`3,793.1 tok/s`** `pp2048` (`+81.9%`); **125K NIAH PASS** (`"582139"`, **`3,100.9 tok/s`** cold prefill, **`186.61 tok/s`** depth MTP decode, **`58.1 ms`** Turn-2 `100.0%` prefix-cache TTFT = **`694×`** faster, **`11.44 GiB / card`**).
+  - **GGUF `UD-IQ3_XXS` + Block-8 `DFlash-2` (`dflash-Qwen4-35B-A3B-Q8_0.gguf`, `ple=VramSharded`, `14.72 GiB / card` @ `8K`):** **`400.0 tok/s`** math (`5.12 tok/rnd`), **`427.0 tok/s`** Python code (`5.57 tok/rnd`, `128/128` exact), **`488.3 tok/s`** structured JSON (`6.68 tok/rnd`, `128/128` exact), **`182.2–183.6 tok/s`** plain `m=1` (or `234.26 tok/s` with built-in 2-tok MTP at `9.27 GiB/card` @ `32K`).
+  - **GGUF `UD-IQ4_XS` + Block-8 `DFlash-2` (`dflash-Qwen4-35B-A3B-Q8_0.gguf`, `ple=HostPread`, `10.78 GiB / card` @ `8K`):** **`322.7 tok/s`** math (`4.92 tok/rnd`), **`328.2 tok/s`** Python code (`4.92 tok/rnd`), **`457.6 tok/s`** structured JSON (`6.68 tok/rnd`, `128/128` exact, `24/24` bit-exact vs `llama.cpp`), **`153.6–157.4 tok/s`** plain `m=1` (or `219.01 tok/s` built-in 2-tok MTP at `10.74 GiB/card` @ `32K`; **125K NIAH PASS** `"582139"`, **`3,100.9 tok/s`** cold prefill, **`58.1 ms`** Turn-2 `100.0%` prefix-cache TTFT, `11.44 GiB / card`).
+  - **Native HF `RadixArk/Qwen4-35B-A3B-NVFP4` + `DFlash2` (`10.98 / 10.40 GiB` VRAM @ `16K`, `11.31 / 10.65 GiB` @ `32K`):** **`363.1–363.6 tok/s`** structured JSON (`6.35 tok/rnd`, `28.5 ms` TTFT), **`283.0 tok/s`** Python code (`4.10 tok/rnd`, `29.1 ms` TTFT), **`306.0 tok/s`** E2E HTTP `BurstEdit` + `PromptCache` (`cached_tokens: 768/843`), **`164.0 tok/s`** prose, **`149.6 tok/s`** plain `m=1` (`3/3` exact `--verify-parity`), **`4,012.9 tok/s`** `pp512`, **`4,777.8 tok/s`** `pp2048`; **124K NIAH PASS** (`"739184"`, **`2,579.9 tok/s`** prefill, **`11.85 GiB / card`**).
 
 ---
 
@@ -39,9 +39,10 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./models/Qwen4-35B-A3B-Df
 hf download unsloth/Qwen4-35B-A3B-GGUF \
   --include "UD-IQ2_M/*" --local-dir ./models/Qwen4-35B-A3B-GGUF
 
-# Dual 16 GB cards (9.27 GiB/card UD-IQ3_XXS or 10.74 GiB/card UD-IQ4_XS @ 32K)
-hf download unsloth/Qwen4-35B-A3B-GGUF \
-  --include "UD-IQ3_XXS/*" "UD-IQ4_XS/*" --local-dir ./models/Qwen4-35B-A3B-GGUF
+# Dual 16 GB cards (UD-IQ3_XXS or UD-IQ4_XS + optional block-8 DFlash-2 drafter!)
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ3_XXS/*" --local-dir ./models/Qwen4-35B-A3B-GGUF
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir ./models/Qwen4-35B-A3B-GGUF
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf" --local-dir ./models/Qwen4-35B-A3B-GGUF
 ```
 
 ---
@@ -59,10 +60,17 @@ hf download unsloth/Qwen4-35B-A3B-GGUF \
   --draft ./models/Qwen4-35B-A3B-Dflash2 \
   --tp 2 --devices 0,1 --ctx 131072 --port 8080
 
-# 2× RTX 5060 Ti 16GB: GGUF UD-IQ4_XS (219.0 tok/s MTP, 24/24 bit-exact, 10.74 GiB/card @ 32K, 11.44 GiB/card @ 128K!)
+# 2× RTX 5060 Ti 16GB: GGUF UD-IQ3_XXS + Block-8 DFlash-2 (400-488 tok/s, VramSharded PLE, 14.72 GiB/card @ 8K!)
+./target/release/lunatic-local serve \
+  ./models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf \
+  --draft ./models/Qwen4-35B-A3B-GGUF/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf \
+  --tp 2 --devices 0,1 --ctx 8192 --port 8080
+
+# 2× RTX 5060 Ti 16GB: GGUF UD-IQ4_XS + Block-8 DFlash-2 (323-458 tok/s, 10.78 GiB/card @ 8K, or omit --draft for 219 tok/s MTP @ 128K!)
 ./target/release/lunatic-local serve \
   ./models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --tp 2 --devices 0,1 --ctx 131072 --n-draft 2 --port 8080
+  --draft ./models/Qwen4-35B-A3B-GGUF/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf \
+  --tp 2 --devices 0,1 --ctx 32768 --port 8080
 ```
 
 ---
@@ -73,11 +81,11 @@ hf download unsloth/Qwen4-35B-A3B-GGUF \
 |---:|---|---|---:|---:|---:|---:|---|---:|
 | **1× 5060 Ti** | `UD-IQ2_M` (2-shard) | **`lunatic-local` CUDA (`HostPread` PLE, `q8_0` KV)** | **2,979.8** *(**2.06×**)* | **2,893.3** *(**+19.0%**)* | **123.62 t/s** *(**+54.6%**)* | **201.68 t/s** *(**2.52×**, `24/24`)* | **60K PASS** (`2,585 t/s` pf, `71.5 ms` T2 TTFT `325×`) | **14.27–15.12 GiB** *(14.64 @ 64K)* |
 | **1× 5060 Ti** | `UD-IQ2_M` | `llama.cpp` `5e2a182` CUDA | 1,443.9 | 2,431.0 | 79.98 t/s | — | — | ~14.5 GiB |
-| **2× 5060 Ti** | `UD-IQ3_XXS` (2-shard) | **`lunatic-local` CUDA `TP=2`** | **3,460.6** *(**+83.5%**)* | **4,061.6** *(**+53.2%**)* | **166.24 t/s** *(**2.02×**)* | **234.26 t/s** *(**2.84×**, `24/24`)* | — | **9.27–9.29 GiB** |
+| **2× 5060 Ti** | `UD-IQ3_XXS` (2-shard) | **`lunatic-local` CUDA `TP=2` + `DFlash-2` (`VramSharded` PLE)** | **3,460.6** | **4,061.6** | **182.2–183.6 t/s** | **400.0 t/s** *(math)* / **427.0 t/s** *(code)* / **488.3 t/s** *(JSON)* · `234.3` *(MTP)* | `128/128` exact code & JSON | **14.72 GiB** *(9.27 MTP)* |
 | **2× 5060 Ti** | `UD-IQ3_XXS` | `llama.cpp` `5e2a182` CUDA (`-sm layer`) | 1,885.7 | 2,650.5 | 82.35 t/s | — | — | ~9.5 GiB |
-| **2× 5060 Ti** | `UD-IQ4_XS` (2-shard) | **`lunatic-local` CUDA `TP=2`** | **3,073.4** *(**+43.1%**)* | **3,793.1** *(**+81.9%**)* | **142.23 t/s** *(**+63.7%**)* | **219.01 t/s** *(**2.52×**, `24/24` exact)* | **125K PASS** (`3,101 t/s` pf, `186.6 t/s` dec, `58.1 ms` T2 `694×`) | **10.74 GiB** *(11.44 @ 128K)* |
+| **2× 5060 Ti** | `UD-IQ4_XS` (2-shard) | **`lunatic-local` CUDA `TP=2` + `DFlash-2` (`HostPread` PLE)** | **3,073.4** | **3,793.1** | **153.6–157.4 t/s** | **322.7 t/s** *(math)* / **328.2 t/s** *(code)* / **457.6 t/s** *(JSON)* · `219.0` *(MTP)* | **125K PASS** (`3,101 t/s` pf, `58.1 ms` T2 `694×`) | **10.78 GiB** *(11.44 @ 128K)* |
 | **2× 5060 Ti** | `UD-IQ4_XS` | `llama.cpp` `5e2a182` CUDA (`-sm layer`) | 2,147.8 | 2,085.1 | 86.90 t/s | — | — | ~11.0 GiB |
-| **2× 5060 Ti** | **HF `RadixArk/Qwen4-35B-A3B-NVFP4` + `DFlash2`** | **`lunatic-local` CUDA `TP=2` (`Tp2Qwen4Hf`, `kv_fp8`)** | **4,012.9** | **4,777.8** | **138.5–140.1 t/s** | **220.0 t/s** *(code)* / **339.4 t/s** *(JSON)* | **124K PASS** (`2,580 t/s` pf, `67.0 t/s` dec, `11.85 GiB/card`) | **10.73–11.32 GiB** *(11.85 @ 128K)* |
+| **2× 5060 Ti** | **HF `RadixArk/Qwen4-35B-A3B-NVFP4` + `DFlash2`** | **`lunatic-local` CUDA `TP=2` (`Tp2Qwen4Hf`, Rank-0 `df2`, `kv_fp8`)** | **4,012.9** | **4,777.8** | **149.6 t/s** | **283.0 t/s** *(code)* / **363.6 t/s** *(JSON)* / **164.0 t/s** *(prose)* | **124K PASS** (`2,580 t/s` pf) · **306.0 t/s** HTTP BurstEdit+Cache | **10.98 / 10.40 GiB** *(11.85 @ 128K)* |
 
 ## 4. Live HTTP E2E Smoke Verification (`1×` & `2×` RTX 5060 Ti 16GB)
 

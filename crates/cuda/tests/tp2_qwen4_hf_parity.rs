@@ -306,6 +306,27 @@ fn compare_tp(fp8: bool) -> Result<()> {
         true
     })?;
     assert_eq!(out1, out2, "HF Qwen4 TP1 vs TP2 greedy decode sequence mismatch");
+
+    // 3. Multi-turn `chat_stream_with_prediction` prefix cache + prediction parity across TP=2
+    let p_len = chunk + 2;
+    let mut long_p: Vec<u32> = (0..p_len).map(|i| ((i * 3 + 1) % 250 + 1) as u32).collect();
+    tp1.reset()?;
+    tp2.reset()?;
+    let mut c1_a = Vec::new();
+    let mut c2_a = Vec::new();
+    let st1_a = tp1.chat_stream_with_prediction(&long_p, 4, None, Some(&out1), &mut |t| { c1_a.push(t); true })?;
+    let st2_a = tp2.chat_stream_with_prediction(&long_p, 4, None, Some(&out1), &mut |t| { c2_a.push(t); true })?;
+    assert_eq!(c1_a, c2_a, "HF Qwen4 TP1 vs TP2 turn-1 chat_stream_with_prediction mismatch");
+    assert_eq!(st1_a.cached_tokens, 0);
+    assert_eq!(st2_a.cached_tokens, 0);
+    long_p[p_len - 1] = (long_p[p_len - 1] % 250) + 1;
+    let mut c1_b = Vec::new();
+    let mut c2_b = Vec::new();
+    let st1_b = tp1.chat_stream_with_prediction(&long_p, 4, None, Some(&out1), &mut |t| { c1_b.push(t); true })?;
+    let st2_b = tp2.chat_stream_with_prediction(&long_p, 4, None, Some(&out1), &mut |t| { c2_b.push(t); true })?;
+    assert_eq!(c1_b, c2_b, "HF Qwen4 TP1 vs TP2 turn-2 cached chat_stream_with_prediction mismatch");
+    assert!(st2_b.cached_tokens >= chunk, "expected TP2 cached_tokens >= {chunk}, got {}", st2_b.cached_tokens);
+    assert_eq!(st1_b.cached_tokens, st2_b.cached_tokens);
     Ok(())
 }
 

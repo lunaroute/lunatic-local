@@ -44,6 +44,8 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// QWEN35 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_QWEN35)
 const PRE_QWEN35: &[&str] = &["(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"];
+/// QWEN2 pre-tokenizer (transformers Qwen2Tokenizer PRETOKENIZE_REGEX, paired with NFC normalization)
+const PRE_QWEN2: &[&str] = &[r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"];
 /// GPT4O / inkling2 pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_GPT4O)
 const PRE_GPT4O: &[&str] = &["[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"];
 // Hunyuan dense: split numbers, then CJK runs, then words and punctuation.
@@ -92,6 +94,7 @@ pub struct Tokenizer {
     is_gpt4o_pre: bool,
     res: Vec<fancy_regex::Regex>,
     ignore_merges: bool,
+    normalize_nfc: bool,
     seg_cache: std::sync::Mutex<Vec<(u64, String, Vec<u32>)>>,
 }
 
@@ -252,6 +255,7 @@ impl Tokenizer {
             is_gpt4o_pre: matches!(pre_name, "inkling2" | "gpt-4o"),
             res,
             ignore_merges,
+            normalize_nfc: false,
             seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
         })
     }
@@ -367,12 +371,13 @@ impl Tokenizer {
             is_gpt4o_pre: false,
             res,
             ignore_merges: true,
+            normalize_nfc: false,
             seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
         })
     }
 
     /// Load a HuggingFace `tokenizer.json`, `tokenizer-compat/tokenizer.json`,
-    /// `tekken.json`, or `tiktoken.model` + `tokenizer_config.json` directory.
+    /// `tekken.json`, `vocab.json` + `merges.txt`, or `tiktoken.model` + `tokenizer_config.json` directory.
     pub fn from_hf_dir(dir: &std::path::Path) -> Result<Self> {
         if dir.join("tekken.json").is_file() {
             return Self::from_tekken_file(&dir.join("tekken.json"));
@@ -403,6 +408,11 @@ impl Tokenizer {
         } else {
             None
         };
+
+        // Dedicated Qwen2 `vocab.json` + `merges.txt` + `tokenizer_config.json` loader (e.g. Qwen3-TTS).
+        if tok_json_path.is_none() && dir.join("vocab.json").is_file() && dir.join("merges.txt").is_file() {
+            return Self::from_qwen2_vocab_dir(dir, cfg_val.as_ref(), tok_cfg_val.as_ref());
+        }
 
         let mut rank_of = HashMap::new();
         let mut specials = Vec::new();
@@ -637,6 +647,151 @@ impl Tokenizer {
             is_gpt4o_pre: is_inkling,
             res,
             ignore_merges,
+            normalize_nfc: false,
+            seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
+        })
+    }
+
+    /// Load a Qwen2 byte-level BPE tokenizer from `vocab.json` + `merges.txt` + optional `tokenizer_config.json`.
+    /// Uses `PRE_QWEN2` + Unicode NFC normalization, preserves merge rank order (skipping `#version` only if
+    /// present), handles sparse `added_tokens_decoder` IDs, and keeps `ignore_merges = false`.
+    fn from_qwen2_vocab_dir(
+        dir: &std::path::Path,
+        cfg_val: Option<&serde_json::Value>,
+        tok_cfg_val: Option<&serde_json::Value>,
+    ) -> Result<Self> {
+        use anyhow::Context;
+
+        let vocab_path = dir.join("vocab.json");
+        let vocab_raw = std::fs::read_to_string(&vocab_path)
+            .with_context(|| format!("read {}", vocab_path.display()))?;
+        let vocab_val: serde_json::Value =
+            serde_json::from_str(&vocab_raw).context("parse vocab.json")?;
+        let vocab = vocab_val
+            .as_object()
+            .context("vocab.json must be a JSON object")?;
+
+        let mut max_id = 0usize;
+        for (_, v) in vocab {
+            let id = v.as_u64().context("non-u64 vocab id in vocab.json")? as usize;
+            max_id = max_id.max(id);
+        }
+
+        let added_dec = tok_cfg_val
+            .and_then(|c| c.get("added_tokens_decoder"))
+            .and_then(|v| v.as_object());
+        if let Some(map) = added_dec {
+            for k in map.keys() {
+                let id: usize = k.parse().context("added_tokens_decoder non-numeric key")?;
+                max_id = max_id.max(id);
+            }
+        }
+
+        let mut tok_text = vec![String::new(); max_id + 1];
+        let mut id_of = HashMap::with_capacity(vocab.len() + added_dec.map_or(0, |m| m.len()));
+        for (tok, v) in vocab {
+            let id = v.as_u64().unwrap() as u32;
+            tok_text[id as usize] = tok.clone();
+            id_of.insert(tok.clone(), id);
+        }
+
+        let mut specials = Vec::new();
+        let mut special_id_of = HashMap::new();
+        if let Some(map) = added_dec {
+            for (k, item) in map {
+                let id: u32 = k.parse().context("added_tokens_decoder non-u32 key")?;
+                let content = item
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .context("added_token missing content")?;
+                let is_special = item
+                    .get("special")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let enc = Self::byte_encode(content.as_bytes());
+                tok_text[id as usize] = enc.clone();
+                id_of.insert(enc, id);
+                if is_special {
+                    special_id_of.insert(content.to_string(), id);
+                    if !content.is_empty() {
+                        specials.push((content.to_string(), id));
+                    }
+                }
+            }
+        }
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let merges_path = dir.join("merges.txt");
+        let merges_raw = std::fs::read_to_string(&merges_path)
+            .with_context(|| format!("read {}", merges_path.display()))?;
+        let mut rank_of = HashMap::new();
+        let mut rank = 0u32;
+        for (idx, line) in merges_raw.lines().enumerate() {
+            if idx == 0 && line.starts_with("#version") {
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(sep) = line.as_bytes().get(1..).and_then(|b| b.iter().position(|&c| c == b' ')) {
+                let sep = sep + 1;
+                rank_of.insert((line[..sep].to_string(), line[sep + 1..].to_string()), rank);
+                rank += 1;
+            }
+        }
+
+        let parse_tok_str = |v: &serde_json::Value| -> Option<u32> {
+            v.as_u64()
+                .map(|n| n as u32)
+                .or_else(|| v.as_str().and_then(|s| special_id_of.get(s).copied()))
+        };
+        let add_bos = tok_cfg_val
+            .and_then(|c| c.get("add_bos_token"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let bos = if add_bos {
+            tok_cfg_val
+                .and_then(|c| c.get("bos_token"))
+                .and_then(parse_tok_str)
+                .or_else(|| cfg_val.and_then(|c| c.get("bos_token_id")).and_then(parse_tok_str))
+        } else {
+            None
+        };
+        let eos = tok_cfg_val
+            .and_then(|c| c.get("eos_token"))
+            .and_then(parse_tok_str)
+            .or_else(|| special_id_of.get("<|im_end|>").copied())
+            .or_else(|| special_id_of.get("<|endoftext|>").copied())
+            .unwrap_or(151_645);
+
+        let res: Vec<fancy_regex::Regex> = PRE_QWEN2
+            .iter()
+            .map(|p| fancy_regex::Regex::new(p))
+            .collect::<std::result::Result<_, _>>()?;
+        let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
+            Self::build_fast_tables(&tok_text, &id_of, &rank_of);
+        let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
+        Ok(Self {
+            id_of,
+            rank_of,
+            raw_id_of,
+            byte_ids,
+            has_all_byte_ids,
+            pair_merge,
+            tok_raw,
+            specials,
+            all_specials_lt,
+            special_id_of,
+            tok_text,
+            bos,
+            eos,
+            extra_stops: Vec::new(),
+            is_qwen4: false,
+            is_tekken: false,
+            is_gpt4o_pre: false,
+            res,
+            ignore_merges: false,
+            normalize_nfc: true,
             seg_cache: std::sync::Mutex::new(Vec::with_capacity(16)),
         })
     }
@@ -980,6 +1135,14 @@ impl Tokenizer {
         if text.is_empty() {
             return Ok(());
         }
+        let nfc_owned;
+        let text = if self.normalize_nfc && !text.is_ascii() {
+            use unicode_normalization::UnicodeNormalization;
+            nfc_owned = text.nfc().collect::<String>();
+            nfc_owned.as_str()
+        } else {
+            text
+        };
         let cacheable = text.len() >= 1024 && text.len() <= 1_048_576;
         let h = if cacheable {
             let mut fx = FxHasher::default();
@@ -1471,5 +1634,62 @@ mod tests {
             check(s);
         }
         Ok(())
+    }
+
+    #[test]
+    fn qwen2_vocab_dir_handles_nfc_sparse_specials_and_merges_without_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut next = 0u64;
+        for b in 0u8..=255u8 {
+            let enc = Tokenizer::byte_encode(&[b]);
+            vocab.insert(enc, serde_json::json!(next));
+            next += 1;
+        }
+        let merged_cafe = Tokenizer::byte_encode("café".as_bytes());
+        let ca = Tokenizer::byte_encode(b"ca");
+        let fe = Tokenizer::byte_encode("fé".as_bytes());
+        let e_ac = Tokenizer::byte_encode("é".as_bytes());
+        vocab.insert(ca.clone(), serde_json::json!(next)); next += 1;
+        vocab.insert(e_ac.clone(), serde_json::json!(next)); next += 1;
+        vocab.insert(fe.clone(), serde_json::json!(next)); next += 1;
+        vocab.insert(merged_cafe.clone(), serde_json::json!(next));
+        std::fs::write(dir.path().join("vocab.json"), serde_json::Value::Object(vocab).to_string()).unwrap();
+
+        let c = Tokenizer::byte_encode(b"c");
+        let a = Tokenizer::byte_encode(b"a");
+        let f = Tokenizer::byte_encode(b"f");
+        let eb0 = Tokenizer::byte_encode(&[0xC3]);
+        let eb1 = Tokenizer::byte_encode(&[0xA9]);
+        let merges_no_hdr = format!("{c} {a}\n{eb0} {eb1}\n{f} {e_ac}\n{ca} {fe}\n");
+        std::fs::write(dir.path().join("merges.txt"), &merges_no_hdr).unwrap();
+
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{
+              "add_bos_token": false,
+              "added_tokens_decoder": {
+                "151644": {"content": "<|im_start|>", "special": true},
+                "151645": {"content": "<|im_end|>", "special": true},
+                "151673": {"content": "<tts_text_eod>", "special": true}
+              }
+            }"#,
+        ).unwrap();
+
+        let tok = Tokenizer::from_hf_dir(dir.path()).unwrap();
+        assert_eq!(tok.bos(), None);
+        assert_eq!(tok.special_id("<tts_text_eod>"), Some(151_673));
+        let nfd = tok.encode("cafe\u{0301}").unwrap();
+        let nfc = tok.encode("café").unwrap();
+        assert_eq!(nfd, nfc);
+        assert_eq!(nfd.len(), 1);
+        let wrapped = tok.encode("<|im_start|>café<|im_end|>").unwrap();
+        assert_eq!(wrapped[0], 151_644);
+        assert_eq!(*wrapped.last().unwrap(), 151_645);
+        assert_eq!(wrapped.len(), 3);
+
+        std::fs::write(dir.path().join("merges.txt"), format!("#version: 0.2\n{merges_no_hdr}")).unwrap();
+        let tok_hdr = Tokenizer::from_hf_dir(dir.path()).unwrap();
+        assert_eq!(tok_hdr.encode("cafe\u{0301}").unwrap(), nfc);
     }
 }

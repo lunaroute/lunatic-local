@@ -54,6 +54,10 @@ pub mod qwen35_gpu;
 pub mod qwen35_metal;
 #[cfg(feature = "vulkan")]
 mod qwen35_prefill;
+pub mod qwen3_tts;
+pub mod qwen3_tts_audio;
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub mod qwen3_tts_gpu;
 pub mod qwen4;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_dflash2_gpu;
@@ -64,6 +68,7 @@ pub mod suffix;
 #[cfg(feature = "vulkan")]
 mod qwen4_prefill;
 pub mod sample;
+pub mod tts_cache;
 pub mod vision;
 pub mod whisper;
 #[cfg(feature = "vulkan")]

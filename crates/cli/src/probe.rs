@@ -271,7 +271,10 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
                             matches!(tp, 1 | 2)
                         } else if model.arch == "muse-glimmer" {
-                            tp == 1 || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                            tp == 1
+                                || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                                || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
+                                || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -501,6 +504,8 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                     "simd": host.cpu_simd,
                     "threads": host.cpu_threads,
                     "act_q8": cpu_act_q8_default(host.cpu_simd),
+                    "avx_vnni": host.cpu_asr && model::cohere_asr_cpu::vnni_capabilities().0,
+                    "avx_vnni_int8": host.cpu_asr && model::cohere_asr_cpu::vnni_capabilities().1,
                     "target_id": "x86-cpu",
                     "budget_gib": (host.ram_available_gib.unwrap_or(host.ram_total_gib) * 100.0).round() / 100.0,
                 },
@@ -528,6 +533,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
             "models": {
                 "llm": serialize_entries(ModelKind::Llm),
                 "asr": serialize_entries(ModelKind::Asr),
+                "tts": serialize_entries(ModelKind::Tts),
             }
         });
         return Ok(serde_json::to_string_pretty(&payload)? + "\n");
@@ -561,14 +567,16 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
 
     if host.cpu_asr {
         out.push_str(&format!(
-            "CPU ASR: {} (x86_64, {} threads{})\n",
+            "CPU ASR: {} (x86_64, {} threads{}){}{}\n",
             host.cpu_simd.unwrap_or("scalar"),
             host.cpu_threads,
             if cpu_act_q8_default(host.cpu_simd) {
                 ", int8-act GEMV"
             } else {
                 ""
-            }
+            },
+            if model::cohere_asr_cpu::vnni_capabilities().0 { ", AVX-VNNI available" } else { "" },
+            if model::cohere_asr_cpu::vnni_capabilities().1 { ", AVX-VNNI-INT8 available" } else { "" },
         ));
     }
 
@@ -621,7 +629,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
 
     let show_tp = host.supported_tp_degrees().iter().any(|&tp| tp > 1);
 
-    for kind in [ModelKind::Llm, ModelKind::Asr] {
+    for kind in [ModelKind::Llm, ModelKind::Asr, ModelKind::Tts] {
         if let Some(k) = opts.kind {
             if k != kind {
                 continue;
@@ -631,12 +639,17 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         let header = match kind {
             ModelKind::Llm => format!("\nLLM Models (ctx={}, slots={}):\n", opts.ctx, opts.slots),
             ModelKind::Asr => "\nASR Models:\n".to_string(),
+            ModelKind::Tts => "\nTTS Models:\n".to_string(),
         };
         out.push_str(&header);
 
         let gpu_supports_asr = host.primary_gpus().first().is_some_and(|g| g.supports_asr);
         if kind == ModelKind::Asr && rows.is_empty() && !gpu_supports_asr {
             out.push_str("  ASR unavailable on the selected GPU. Vulkan requires SIMD32 and compatible XMX or WMMA tiles.\n");
+            continue;
+        }
+        if kind == ModelKind::Tts && rows.is_empty() && host.matched_target_id != Some("apple-silicon") {
+            out.push_str("  GPU TTS currently targets Apple Silicon Metal (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
             continue;
         }
         if rows.is_empty() {
@@ -695,7 +708,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
     if entries.iter().any(|e| e.model.supports_translate() && e.status.runnable()) {
         out.push_str("\nTranslation to English: Whisper Large v3 only (not Turbo).\n");
     }
-    if !opts.show_all && opts.kind != Some(ModelKind::Asr) {
+    if !opts.show_all && !matches!(opts.kind, Some(ModelKind::Asr | ModelKind::Tts)) {
         out.push_str("\nTip: pass --all to include models that exceed memory, --ctx N to test larger context, or --json for JSON.\n");
     }
     Ok(out)
@@ -1351,8 +1364,14 @@ mod tests {
         let host = mock_cuda_pair("RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 2);
         let entries = evaluate_fit(&host, &opts);
         let nv = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "NVFP4").unwrap();
-        assert_eq!(nv.tp, 1);
-        assert_eq!(nv.status, FitStatus::TooLarge);
+        assert_eq!(nv.tp, 2);
+        assert!(nv.status.runnable());
+        let q4k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q4_K").unwrap();
+        assert_eq!(q4k.tp, 2);
+        assert!(q4k.status.runnable());
+        let q5k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q5_K_M").unwrap();
+        assert_eq!(q5k.tp, 2);
+        assert!(q5k.status.runnable());
         let multi_slot = ProbeOptions { slots: 2, ..opts };
         assert!(!evaluate_fit(&host, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
     }
@@ -1414,6 +1433,25 @@ mod tests {
         assert_eq!(qwen4_nvfp4.tp, 2);
         assert!(qwen4_nvfp4.status.runnable());
         assert!(qwen4_nvfp4.hint.contains("--tp 2"));
+    }
+
+    #[test]
+    fn dual_5060ti_unlocks_tp2_for_nemotron_lightning() {
+        let host = mock_cuda_pair("RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 2);
+        let entries = evaluate_fit(&host, &ProbeOptions::default());
+        let q4m = entries
+            .iter()
+            .find(|e| e.model.id == "nemotron-35-lightning-30b-a3b" && e.quant.name == "Q4_K_M")
+            .expect("Nemotron-3.5-Lightning Q4_K_M should fit at TP=2 on 2x 16GB RTX 5060 Ti");
+        assert_eq!(q4m.tp, 2);
+        assert!(q4m.status.runnable());
+        assert!(q4m.hint.contains("--tp 2"));
+        let q40 = entries
+            .iter()
+            .find(|e| e.model.id == "nemotron-35-lightning-30b-a3b" && e.quant.name == "Q4_0")
+            .expect("Nemotron-3.5-Lightning Q4_0 should fit at TP=2");
+        assert_eq!(q40.tp, 2);
+        assert!(q40.status.runnable());
     }
 
     #[test]
@@ -1501,8 +1539,13 @@ mod tests {
         assert_eq!(v["host"]["cpu_asr"]["simd"], "avx2");
         assert_eq!(v["host"]["cpu_asr"]["threads"], 4);
         assert_eq!(v["host"]["cpu_asr"]["act_q8"], true);
+        let (unsigned, signed) = model::cohere_asr_cpu::vnni_capabilities();
+        assert_eq!(v["host"]["cpu_asr"]["avx_vnni"], unsigned);
+        assert_eq!(v["host"]["cpu_asr"]["avx_vnni_int8"], signed);
         assert_eq!(v["host"]["cpu_asr"]["target_id"], "x86-cpu");
         assert!(text.contains("CPU ASR: avx2 (x86_64, 4 threads, int8-act GEMV)"));
+        assert_eq!(text.contains("AVX-VNNI available"), unsigned);
+        assert_eq!(text.contains("AVX-VNNI-INT8 available"), signed);
         let rows = v["models"]["asr"].as_array().unwrap();
         assert_eq!(rows.len(), 11);
         for row in rows {
@@ -1579,6 +1622,15 @@ mod tests {
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));
         assert!(entries.iter().any(|e| e.model.id == "qwen38-flash-next" && e.quant.name == "IQ4_XS" && e.status.runnable()));
+        let tts_text = render_probe(
+            &host,
+            &ProbeOptions {
+                kind: Some(ModelKind::Tts),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(tts_text.contains("GPU TTS currently targets Apple Silicon Metal"));
     }
 
     #[cfg(target_os = "macos")]
