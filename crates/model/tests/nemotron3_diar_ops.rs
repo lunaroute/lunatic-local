@@ -327,3 +327,76 @@ fn head_out_matches_cpu() {
     assert!(ep <= 1e-4, "probs80 err {ep}");
     assert!(ep_ref <= 1e-4, "probs80 vs cpu err {ep_ref}");
 }
+
+/// Whisper's encoder FlashAttention with the optional key count in push a2 (0 = all T keys,
+/// otherwise keys at index >= a2 are excluded), as the diariser uses it for the padded last frame.
+/// Q, K, V f16 `[H, T, 64]`, output f16 `[T, H*64]`.
+#[test]
+fn enc_attn_key_count() {
+    use kernels::whisper::{pipe_whisp_op, whisp_push, WHISP_OP_ENC_ATTN_D64};
+    const H: usize = 2;
+    const DH: usize = 64;
+    let t = L; // 381: neither the 64-row query tile nor the 32-key tile divides it
+    let scale = 1.0f32 / 8.0;
+    let gpu = Gpu::new().unwrap();
+    let mut rng = Rng(6);
+    // Queries lean positive and the last key is a large constant, so that key dominates every
+    // query's softmax: leaving it in or out changes the output far beyond f16 rounding.
+    let qv = rng.vec(H * t * DH, -0.5, 1.0);
+    let mut kv = rng.vec(H * t * DH, -1.0, 1.0);
+    let mut vv = rng.vec(H * t * DH, -1.0, 1.0);
+    for h in 0..H {
+        for d in 0..DH {
+            kv[(h * t + t - 1) * DH + d] = 1.5;
+            vv[(h * t + t - 1) * DH + d] = 3.0;
+        }
+    }
+    let (b_q, q) = buf_f16(&gpu, &qv);
+    let (b_k, k) = buf_f16(&gpu, &kv);
+    let (b_v, v) = buf_f16(&gpu, &vv);
+    let b_o = buf_zero(&gpu, t * H * DH * 2);
+    let dummy = buf_zero(&gpu, 4);
+    let pipe = pipe_whisp_op(&gpu, WHISP_OP_ENC_ATTN_D64, 256, &b_q, &b_k, &b_v, &b_o, &dummy, &dummy, &dummy).unwrap();
+    let out_bits = |a2: u32| -> Vec<u16> {
+        gpu.write_buf(&b_o, &vec![0u8; t * H * DH * 2]).unwrap();
+        run(&gpu, &pipe, &whisp_push(t as u32, H as u32, a2, 0, 0, 0, scale, 0.0), ((t as u32).div_ceil(64), H as u32, 1));
+        let mut bits = vec![0u16; t * H * DH];
+        gpu.read_buf(&b_o, bytemuck::cast_slice_mut(&mut bits)).unwrap();
+        bits
+    };
+    // Plain f64 softmax attention over keys 0..nk.
+    let cpu = |nk: usize| -> Vec<f64> {
+        let mut o = vec![0f64; t * H * DH];
+        for h in 0..H {
+            for i in 0..t {
+                let qi = &q[(h * t + i) * DH..][..DH];
+                let s: Vec<f64> = (0..nk)
+                    .map(|j| qi.iter().zip(&k[(h * t + j) * DH..][..DH]).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() * scale as f64)
+                    .collect();
+                let m = s.iter().cloned().fold(f64::MIN, f64::max);
+                let e: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
+                let z: f64 = e.iter().sum();
+                for d in 0..DH {
+                    o[i * H * DH + h * DH + d] = (0..nk).map(|j| e[j] * v[(h * t + j) * DH + d] as f64).sum::<f64>() / z;
+                }
+            }
+        }
+        o
+    };
+    let to_f32 = |bits: &[u16]| bits.iter().map(|&b| f16::from_bits(b).to_f32()).collect::<Vec<f32>>();
+
+    let all0 = out_bits(0);
+    let all_t = out_bits(t as u32);
+    assert_eq!(all0, all_t, "a2 = 0 and a2 = T must give bit-identical output");
+    let e_all = max_abs(&to_f32(&all0), &cpu(t));
+    for nk in [t - 1, 64, 33] {
+        let got = to_f32(&out_bits(nk as u32));
+        let want = cpu(nk);
+        let err = max_abs(&got, &want);
+        let vs_unmasked = max_abs(&got, &cpu(t));
+        println!("enc_attn keys {nk}/{t}: max abs err {err:.3e} (all keys: {e_all:.3e}); differs from all-keys cpu by {vs_unmasked:.3e}");
+        assert!(err <= 4e-3, "keys {nk}: err {err}");
+        assert!(vs_unmasked > 0.5, "keys {nk}: masking had no visible effect ({vs_unmasked})");
+    }
+    assert!(e_all <= 4e-3, "all keys: err {e_all}");
+}
