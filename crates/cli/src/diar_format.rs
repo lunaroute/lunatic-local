@@ -19,11 +19,30 @@ pub struct Labelled {
     pub diar_ms: f64,
 }
 
-/// Where `w` sits if `text` continues with it at `pos`, after any whitespace: its byte range.
+/// Whether `w` at byte `p` of `text` starts a token: at the start, after whitespace, or next to CJK
+/// (which has no spaces between words).
+fn starts_token(text: &str, p: usize, w: &str) -> bool {
+    match text[..p].chars().next_back() {
+        None => true,
+        Some(c) => c.is_whitespace() || is_cjk_char(c) || w.chars().next().is_some_and(is_cjk_char),
+    }
+}
+
+/// Whether `w` ending at byte `e` of `text` ends a token: at the end, before whitespace, or next to CJK.
+fn ends_token(text: &str, e: usize, w: &str) -> bool {
+    match text[e..].chars().next() {
+        None => true,
+        Some(c) => c.is_whitespace() || is_cjk_char(c) || w.chars().next_back().is_some_and(is_cjk_char),
+    }
+}
+
+/// Where `w` sits if `text` continues with it at `pos`, after any whitespace, as a whole token: its byte
+/// range. `pos` itself counts as a token start, since it is where the previous word ended.
 fn match_at(text: &str, pos: usize, w: &str) -> Option<(usize, usize)> {
     let rest = &text[pos..];
     let start = pos + rest.len() - rest.trim_start().len();
-    text[start..].starts_with(w).then(|| (start, start + w.len()))
+    let end = start + w.len();
+    (text[start..].starts_with(w) && ends_token(text, end, w)).then_some((start, end))
 }
 
 /// How many of `words` follow one another in `text` from `pos`, counting at most `cap`.
@@ -51,7 +70,8 @@ fn run_len(text: &str, mut pos: usize, words: &[WordTimestamp], cap: usize) -> u
 fn locate_words(text: &str, words: &[WordTimestamp]) -> Vec<Option<(usize, usize)>> {
     const RUN_CAP: usize = 8;
     const MIN_AWAY_RUN: usize = 3;
-    // Speech is about 15 characters a second; four times that, and at least 1 KB, covers untimed text.
+    // Speech is about 15 bytes a second (CJK up to 25); four times that covers untimed text, and the floor
+    // steps over a few mismatched tokens when there is no time gap.
     const WINDOW_BYTES_PER_S: f64 = 64.0;
     const MIN_WINDOW: usize = 1024;
     let (mut cur, mut prev_end) = (0usize, 0.0f64);
@@ -68,16 +88,18 @@ fn locate_words(text: &str, words: &[WordTimestamp]) -> Vec<Option<(usize, usize
             Some((r, run)) if run == cap => Some(r),
             _ => {
                 let window = MIN_WINDOW.max((WINDOW_BYTES_PER_S * (w.start - prev_end).max(0.0)) as usize);
-                let at_boundary = |p: usize| {
-                    p == 0 || text[..p].ends_with(char::is_whitespace) || needle.chars().next().is_some_and(is_cjk_char)
-                };
+                // Search only the window, so the scan per word is bounded by it.
+                let mut hay_end = (cur + window + needle.len()).min(text.len());
+                while !text.is_char_boundary(hay_end) {
+                    hay_end -= 1;
+                }
                 let mut best = direct.map(|((p, _), run)| (p, run));
-                for (off, _) in text[cur..].match_indices(needle) {
-                    if off > window {
-                        break;
-                    }
+                for (off, _) in text[cur..hay_end].match_indices(needle) {
                     let p = cur + off;
-                    if Some(p) == direct.map(|(r, _)| r.0) || !at_boundary(p) {
+                    if Some(p) == direct.map(|(r, _)| r.0)
+                        || !starts_token(text, p, needle)
+                        || !ends_token(text, p + needle.len(), needle)
+                    {
                         continue;
                     }
                     let run = run_len(text, p, &words[i..], cap);
@@ -520,6 +542,61 @@ mod tests {
         for (i, w) in l.words.iter().enumerate().skip(1) {
             assert_eq!(w.start, i as f64 * 0.5, "{} keeps its time", w.word);
         }
+    }
+
+    /// Words `(w, i * 0.1, i * 0.1 + 0.08)` for each whitespace token of `words`.
+    fn tm_even(words: &str, audio_s: f64) -> CohereTiming {
+        let ws: Vec<(&str, f64, f64)> =
+            words.split(' ').enumerate().map(|(i, w)| (w, i as f64 * 0.1, i as f64 * 0.1 + 0.08)).collect();
+        tm_words(&ws, audio_s, true)
+    }
+
+    #[test]
+    fn word_matches_whole_tokens_only() {
+        // The engine's "the" must not match the start of the text's "there".
+        let text = "we went there today";
+        let tm = tm_even("we went the today", 1.0);
+        let l = label_words(text, &tm, &diar(50, 50, 2));
+        assert_eq!(turns_text(&l).join(" "), text);
+        let got: Vec<&str> = l.words.iter().map(|w| w.word.as_str()).collect();
+        assert_eq!(got, ["we", "went", "there", "today"]);
+        assert_monotonic(&l);
+    }
+
+    #[test]
+    fn later_copy_beyond_window_is_not_taken() {
+        // "alpha" differs in case from the text's "Alpha"; the same phrase recurs after 300 timed filler words
+        // (about 1.4 KB), further on than the window allows for a word with no time gap before it.
+        let filler: Vec<String> = (0..300).map(|i| format!("w{i}")).collect();
+        let filler = filler.join(" ");
+        let text = format!("Alpha beta gamma delta {filler} alpha beta gamma delta");
+        assert!(text.len() > 1024 + 30, "setup: the later copy is beyond the 1 KB floor");
+        let tm = tm_even(&format!("alpha beta gamma delta {filler} alpha beta gamma delta"), 31.0);
+        let l = label_words(&text, &tm, &diar(1550, 1550, 2));
+        assert_eq!(turns_text(&l).join(" "), text);
+        assert_eq!(l.words.len(), 308);
+        assert_monotonic(&l);
+        for (i, w) in l.words.iter().enumerate().skip(1) {
+            assert!((w.start - i as f64 * 0.1).abs() < 1e-9, "{} keeps its time: {}", w.word, w.start);
+        }
+    }
+
+    #[test]
+    #[ignore = "open: the second saw is 14 bytes on with no time gap, inside any window floor of 14 bytes or more"]
+    fn untimed_text_ending_in_the_last_timed_word() {
+        // "dog then saw" has no times and ends with the same token as the timed "saw" before it. The later
+        // "saw" has the longer run, so it takes the timed word's place and the untimed text gets 0.3-0.3 s.
+        let text = "we saw dog then saw the cat ran";
+        let tm = tm_words(
+            &[("we", 0.0, 0.3), ("saw", 0.3, 0.6), ("the", 5.0, 5.2), ("cat", 5.2, 5.5), ("ran", 5.5, 6.0)],
+            6.0,
+            true,
+        );
+        let l = label_words(text, &tm, &diar(300, 300, 2));
+        assert_eq!(turns_text(&l).join(" "), text);
+        assert_monotonic(&l);
+        assert_eq!((l.words[1].start, l.words[1].end), (0.3, 0.6), "the timed saw is the first one");
+        assert!(l.words[2].start >= 0.6 && l.words[4].end <= 5.0, "dog then saw fill 0.6-5.0: {:?}", &l.words[2..5]);
     }
 
     #[test]
