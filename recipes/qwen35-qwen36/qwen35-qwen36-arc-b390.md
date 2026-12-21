@@ -11,18 +11,18 @@ context on 32 GB laptops. See [`docs/superpowers/specs/2026-12-13-intel-panther-
 
 The B390 now reads Qwen3.x scores from coherent host-cached memory when available. For sampling, it runs the full output head without first computing a greedy winner. A Q6_K head no longer does both screening and a second projection. Greedy decoding still uses screening. This is **single-token sampling**, not Qwen4's sampled MTP path.
 
-Core Ultra X7 358H, 32 GB UMA, AC, Mesa ANV 26.3.1. Mean stream decode tok/s, `d1b7395` → `6dab0c8`. [All 72 observations](qwen35-qwen36-arc-b390-sampling-2026-12-20.csv) include output hashes, TTFT and wall rates. Each model used four fresh processes in baseline / candidate / candidate / baseline order (CSV suffixes A / B / C / D). All 18 short workload outputs, lengths and cache counts matched across all four runs.
+Core Ultra X7 358H, 32 GB UMA, AC, Mesa ANV 26.3.1. Mean stream decode tok/s, `f9ce674` → `97a0d3d`. [Raw measurements](qwen35-qwen36-arc-b390-sampling-2026-12-20.csv) include output hashes, TTFT and wall rates. Each model used four fresh processes in baseline / candidate / candidate / baseline order (CSV suffixes F1 / F2 / F3 / F4). The earlier A / B / C / D run (`d1b7395` → `6dab0c8`) is included separately, not pooled. All 18 short workload outputs, lengths and cache counts matched across all four runs.
 
 | GGUF | Sampled code | Sampled prose | Greedy control |
 |---|---:|---:|---:|
-| Qwen3.5-4B Q4_K_M | 24.34 → 33.01 | 24.22 → 32.88 | 34.91 → 34.82 |
-| Qwen3.5-9B Q4_K_M | 15.33 → 19.10 | 15.25 → 19.10 | 20.12 → 20.11 |
-| Qwen3.5-35B-A3B UD-IQ4_XS + embedded MTP | 25.17 → 30.15 | 24.09 → 31.34 | 51.10 → 47.98 |
-| Qwen3.6-35B-A3B UD-IQ4_XS | 25.46 → 33.61 | 26.12 → 33.63 | 35.41 → 35.28 |
-| Qwen3.6-27B IQ4_XS | 6.13 → 6.56 | 6.00 → 6.55 | 6.65 → 6.69 |
-| Qwen3.8-27B UD-IQ4_XS | 6.59 → 6.89 | 6.55 → 6.91 | 6.90 → 6.92 |
+| Qwen3.5-4B Q4_K_M | 25.19 → 34.10 | 25.05 → 33.95 | 36.15 → 35.92 |
+| Qwen3.5-9B Q4_K_M | 15.39 → 19.09 | 15.39 → 19.13 | 20.12 → 20.10 |
+| Qwen3.5-35B-A3B UD-IQ4_XS + embedded MTP | 24.94 → 33.61 | 24.89 → 33.69 | 52.00 → 52.11 |
+| Qwen3.6-35B-A3B UD-IQ4_XS | 24.90 → 33.69 | 25.09 → 33.64 | 35.45 → 35.30 |
+| Qwen3.6-27B IQ4_XS | 5.87 → 6.42 | 5.79 → 6.41 | 6.47 → 6.55 |
+| Qwen3.8-27B UD-IQ4_XS | 6.53 → 6.84 | 6.49 → 6.89 | 6.87 → 6.89 |
 
-Two samples per arm are not a confidence interval. Qwen3.8 coding did not clearly beat run-to-run variation. Greedy results are controls, not a speed claim. Only the 3.5 MoE used embedded MTP for greedy in these default server runs.
+For each sampled case, both paired gains (F2 − F1 and F3 − F4) exceeded the larger within-build spread. Two samples per arm are not a confidence interval. Qwen3.8 coding did not clear this threshold in the earlier run. Greedy results are controls, not a speed claim. The earlier 3.5 MoE greedy comparison was 51.10 → 47.98 tok/s, with one candidate run at 45.62; the drop did not repeat. Only the 3.5 MoE used embedded MTP for greedy in these default server runs.
 
 ### Reproduction and checks
 
@@ -37,6 +37,19 @@ QWEN35_TEST_MODEL="$GGUF" cargo test --release --locked -p model --lib xe_sample
 ```
 
 The 32K setting is capacity. Requests after a 24-token warmup used 38/42 input tokens, no cached tokens, 128 sampled outputs, 96 greedy outputs, seed 42 and no reasoning. See the [stream timing definition](../qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark). The GPU test compared every f32 score after restoring a 16-token prefix with 1/7/8-token suffixes and checked the next greedy step on all six files. The older Qwen3.8 test against the separate legacy `GpuDecode` engine matched 22/24 tokens on **both** revisions; MTP vs plain matched 24/24. No tolerance was changed.
+
+Excluded: on Qwen3.5-4B and 3.5-35B, two fresh processes running the same `d1b7395` binary differed on **both** 9,430-token prompts (`--context-file` with that revision's `crates/model/src/sample.rs` followed by `crates/vk/shaders/gemv_q8.comp`, 256 outputs each, zero cached tokens). No long-context rate or determinism claim. In a separate diagnostic build, re-running the standalone projection on the same activations matched all 254,279,680 f32 scores across 1,024 rows. That checks the output head only. The 4B `read` tool prompt returned no function-call event on either build; the tool-call control was Qwen4, not Qwen3.x.
+
+Exact input files (SHA-256):
+
+```text
+00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4  Qwen3.5-4B-Q4_K_M.gguf
+03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8  Qwen3.5-9B-Q4_K_M.gguf
+7cc6ef70e7127c068518df70fb3332fe22bbf09f14361a4558d97324d15cfe05  Qwen3.5-35B-A3B-UD-IQ4_XS.gguf
+649d7508507b84638732c4f52c24c8b15843c6dca2f3ff793ae07c14a67ebbb3  Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+8a3365759dc1b33b52c4e7d91d5a67d5ee1418e8408aa54196f04a98da53e5dc  Qwen3.6-27B-IQ4_XS.gguf
+4b194b34ecec99fdfb74caef84445ccd01c987de87d96ae8ca50dc434b4b0a38  Qwen3.8-27B-UD-IQ4_XS.gguf
+```
 
 ### Native experiment (not shipped)
 

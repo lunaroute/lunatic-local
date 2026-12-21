@@ -903,7 +903,7 @@ Xe DFlash-2 matched all 1,473 Xe plain output IDs. Against llama.cpp, the first 
 
 ### Sampled Qwen3.x Responses on Arc B390
 
-At 32K capacity, one slot and 38 prompt tokens, sampled coding decode improved from 24.34 to 33.01 tok/s on Qwen3.5-4B Q4_K_M and from 25.46 to 33.61 on Qwen3.6-35B-A3B UD-IQ4_XS. Gains were smaller on dense 27B models. These are 128-token, text-only generations, not prefill or greedy MTP rates. [Six-model comparison, controls and raw measurements](../recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md#sampled-responses-on-xe3-2026-12-20).
+At 32K capacity, one slot and 38 prompt tokens, sampled coding decode improved from 25.19 to 34.10 tok/s on Qwen3.5-4B Q4_K_M and from 24.90 to 33.69 on Qwen3.6-35B-A3B UD-IQ4_XS. Gains were smaller on dense 27B models. These are 128-token, text-only generations, not prefill or greedy MTP rates. [Six-model comparison, controls and raw measurements](../recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md#sampled-responses-on-xe3-2026-12-20).
 
 ### Sampled Qwen4 Responses on Arc B390
 
