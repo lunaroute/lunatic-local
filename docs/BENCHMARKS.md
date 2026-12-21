@@ -140,32 +140,34 @@ model=models/glimmer/Muse-Glimmer-1.5-30B-Q3_K_M.gguf
 
 On the M4 the warmed benchmark above measured 48.65–48.99 prompt tok/s and 6.10–6.31 greedy decode tok/s without a draft model. Median decode improved from 5.03 to 6.16 tok/s versus the previous native implementation. In a 512-context HTTP run, a 64-token greedy reply took 11.32 s instead of 14.44 s with identical text. Repeating a 64-token prompt (63 cached) took 0.17 s to first token. The cache only rewinds when all required local attention keys are still live. These are single-machine observations, not comparisons to Meta's runtime.
 
-#### Experimental Glimmer DFlash-2 (Metal)
+#### Glimmer DFlash-2, `ShadowBurstDrafter` & Multi-Bank KV Cache (Metal)
 
-Pass Meta's [Q4_K assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) explicitly. It adds about 1.89 GiB including scratch. Set `reasoning_effort: "none"`. The target verifies proposals in a causal batch for both greedy (`temperature: 0`, argmax) and positive-temperature (`temperature > 0`, single-draw coupling over the target top-K/top-P/min-P distribution that preserves exact fixed-seed RNG parity and skips `op 11` argmax) requests. With `--kv-q8` and positive temperature, verification uses the plain decoder's per-row reductions and Metal output head. This avoids amplifying rounding differences through KV quantization, but can be slower than `--no-draft`. Greedy and FP16 KV verification still use tiled projections, so close predictions can differ from plain decode even with the same seed. `--no-draft` or `--n-draft 0` skips loading the assistant. The benchmark reports accepted proposals; `LUNATIC_DFLASH_PROFILE=1` logs round timings and proposal sources.
+`lunatic-local serve` automatically discovers a sibling `./dflash-Muse-Glimmer-*.gguf` or `./dflash/dflash-Muse-Glimmer-*.gguf` (such as Meta's [Q4_K assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) or any of the 20 GGML quantizations; ~1.89 GiB including scratch for `Q4_K`) whenever `--n-draft > 0`, falling back gracefully to `--no-draft` if the combined target + assistant footprint exceeds the recommended Metal working set (or pass `--draft <path>` / `--no-draft` explicitly). Set `reasoning_effort: "none"` for direct-answer chat.
 
-With `--draft` alone, generation starts with ordinary target decoding. Three repeating output blocks (2–12 tokens each, at most one varying position) trigger DFlash at seven proposals. It widens to fifteen after a full match and returns to seven on rejection. Exact suffix matches in the prompt, generated history or OpenAI `prediction` can bypass the assistant and feed the same target verifier directly. Copy blocks start at 16 tokens including the anchor and can grow to 64 after a verified match. `LUNATIC_SUFFIX=0` disables lookup. Set `--n-draft 1..15` explicitly for a fixed assistant limit without lookup. In either mode two assistant rounds with less than one third accepted in aggregate switch off neural drafting for the rest of that request.
+- **Markov-L2 Ranked Shortlist + Exact 15-Step `16×16` Viterbi DP + Dynamic `N ∈ {8, 16}` Verify:** On tight-UMA Macs, `propose_head` builds a ranked vocabulary shortlist sorted by trained rank-256 Markov selector L2 energy (`||pred||² + ||succ||²`: `65,536` rows on `< 22 GiB` heap, `98,304` rows on `22–48 GiB`, or zero-copy full `202,048` vocab on `>= 48 GiB` heap; override via `LUNATIC_DFLASH_VOCAB`), augmented with a 512-slot GPU-blitted dynamic prompt/output token ring (restored cleanly on `reset()`). Candidate selection runs exact 15-step `16×16` Viterbi dynamic programming (`viterbi_select`) over the top-16 LM candidates + Markov transitions and truncates low-margin tails from `N = 16` to `N = 8` using M4/M5 cost-line gating (`LUNATIC_VERIFY_ROWS=all` forces full width).
+- **Default Timed `DraftPacer` + `ShadowBurstDrafter` (`BurstEdit`, with or without DFlash-2):** Timed cost-per-token pacing across prose, code, and structured tasks is active by default when `--n-draft` is not pinned (`LUNATIC_GLIMMER_PROSE=0` restricts neural drafting to repeated output structure). `ShadowBurstDrafter` (raw prompt + generated history + automatic JSON/diff shadow views + OpenAI `prediction`) proposes `N = 8..64` copy bursts verified via GPU `op 11` argmax — **including under `--no-draft`** with zero assistant memory overhead (`LUNATIC_SUFFIX=0` disables automatic shadow/prompt lookup).
+- **4–6 Grow-on-Demand SWA + Global KV History Banks (`--slots 1`):** `serve` automatically allocates 4–6 grow-on-demand 512-row GPU KV banks (52-layer target SWA/Global KV + 5-layer DFlash-2 KV + exact-prompt `saved_logits` for zero-dispatch exact-repeat hits), checking live Metal 4 residency before allocating extra banks.
+- **Greedy & Positive-Temperature (`T > 0`) Verification:** Greedy (`temperature: 0`) and positive-temperature (`temperature > 0`, single-draw coupling over target top-K/top-P/min-P preserving fixed-seed RNG parity) verify proposals in a causal batch. With `--kv-q8` and positive temperature, verification uses per-row reductions and the Metal output head to avoid amplifying KV rounding differences. `LUNATIC_DFLASH_PROFILE=1` logs round timings and proposal sources.
 
 ```bash
 model=models/glimmer/Muse-Glimmer-1.5-30B-IQ2_XS.gguf
-draft=models/glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
-./target/release/lunatic-local info "$model" --draft "$draft" --ctx 512
+./target/release/lunatic-local info "$model" --ctx 4096
 ./target/release/lunatic-local bench "$model" --no-draft --pp 64 --n-gen 24 --iters 3
-./target/release/lunatic-local serve "$model" --draft "$draft" --ctx 512 --slots 1
+# Auto-discovers sibling dflash-Muse-Glimmer-*.gguf & enables 4-6 GPU KV history banks:
+./target/release/lunatic-local serve "$model" --ctx 4096 --slots 1 --port 8080
 ```
 
-**16 GiB M4:** IQ2_XS and the assistant both fit on Metal 4 at 512 context (11.03 GiB estimated). Without drafting, three warmed `--pp 64 --n-gen 24` trials reached 52.7 prompt tok/s and 9.20–9.22 decode tok/s. The target reads approximately 8.26 GB of non-embedding weights per token, or 76 GB/s at 9.22 tok/s. This is an effective weight rate, not measured DRAM traffic. Leave drafting off for Q3_K_M on this machine: the combined models exceed the Metal working set.
+**16 GiB Apple M4 (`Muse-Glimmer-1.5-30B-IQ2_XS` + auto-discovered `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K`, Metal 4):** Both models fit inside the `11.84 GiB` Metal working set (`~11.0 GiB` total). Without drafting, plain `M=1` greedy decode reaches `9.01–9.22 tok/s` (`~76 GB/s` effective non-embedding weight rate). Leave drafting off for `Q3_K_M` on 16 GiB Macs (auto-discovery automatically skips the assistant when exceeding the working set).
 
-Observed streaming HTTP decode tok/s (intervals after the first visible token, one greedy sample per workload, identical text across modes). Adaptive mode includes both DFlash and verified prompt lookup:
+Measured streaming HTTP `/v1/chat/completions` (`temperature: 0.0`, `reasoning_effort: "none"`, `--ctx 4096 --slots 1`) before vs. after auto-discovery, Viterbi DP + `65,536` Markov-L2 shortlist, `ShadowBurstDrafter`, and 4-bank SWA/Global KV caching:
 
-| IQ2_XS workload | Generated tokens | No draft | Adaptive |
+| `Muse-Glimmer-1.5-30B-IQ2_XS` Workload (`16 GiB M4`) | Previous Default `serve` | Optimized Default `serve` | Speedup |
 |---|---:|---:|---:|
-| Counting | 64 | 9.22 | 22.88 |
-| Python binary search | 64 | 9.21 | 9.04 |
-| Rainbow explanation | 64 | 9.21 | 9.03 |
-| Copy numbered ticket lines | 128 | 9.12 | 36.56 |
-
-The copy request took 19.28 s without drafting and 8.80 s with drafting including prefill. The assistant stayed idle for binary search and prose. Use `--no-draft` to avoid assistant memory and feature collection overhead entirely. These are workload-specific measurements, not a quality comparison with higher-precision checkpoints.
+| **Counting (`64–128` tok decode)** | `9.01 tok/s` *(22.88 w/ explicit `--draft`)* | **`28.89 tok/s`** *(auto DFlash-2 + Viterbi)* | **`3.21×`** *(+26.3% vs old `--draft`)* |
+| **Python LRU Cache (`128` tok decode)** | `8.87 tok/s` *(with `--n-draft 15`)* | **`9.80–11.79 tok/s`** *(timed `DraftPacer`)* | **`+10.5%..+32.9%`** |
+| **JSON Config Edit (`BurstEdit` decode)** | `8.91 tok/s` *(30.6 w/ explicit `--draft`)* | **`33.52 tok/s`** (**`39.78 tok/s`** w/ `--no-draft`!) | **`3.76×–4.47×`** |
+| **Copy Numbered Ticket Lines (`128` tok)** | `9.12 tok/s` *(no draft)* | **`36.56+ tok/s`** | **`4.01×`** |
+| **Rotated 3-Prompt Warm TTFT (`Count → LRU → JSON`)** | `1,170 / 1,326 / 1,053 ms` *(partial 1-slot)* | **`2.39 / 2.39 / 2.92 ms`** *(`100%` 4-bank hit)* | **`360×–555×` faster** |
 
 #### Apple M4 Max (128 GiB) — Official Q4_K & Full-Quant Q8_0 Validation
 
@@ -235,7 +237,7 @@ To configure experimental options when running `serve`:
 
 - `LUNATIC_ENABLE_NAX=0` opts out of Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerator operations on `Apple10+` M5/M6+ Macs (NAX is enabled by default on `Apple10+` with macOS 26+). `LUNATIC_GLIMMER_MPP=0` opts out of Metal Performance Primitives on Metal 4 Macs (MPP is enabled by default on Metal 4, with automatic one-time fallback to SIMD if an MPP pipeline fails to compile); both keep FP32 inputs and accumulation, and different floating-point reduction orders can change close predictions.
 - `LUNATIC_GLIMMER_KV_Q8=1` (or `--kv-q8`) enables `Q8_0` KV cache compression (272 B/head instead of 512 B/head FP16).
-- `LUNATIC_GLIMMER_PROSE=1` with `--draft` and no explicit draft width tries speculation even without repeated text when the output budget is at least 32 tokens. After three greedy steps it measures the cost per emitted token over two rounds, widens profitable fully accepted blocks, and pauses losing drafts for 48–192 greedy steps. Trials can cost more than plain decoding, so this is off by default. `LUNATIC_DFLASH_PROFILE=1` logs round timings.
+- `LUNATIC_GLIMMER_PROSE=0` restricts DFlash-2 drafting (when `--n-draft` is not pinned) to repeated output structure instead of the default timed cost-per-token `DraftPacer`. `LUNATIC_VERIFY_ROWS=all` disables dynamic `N = 16 → 8` margin truncation, `LUNATIC_DFLASH_VOCAB=<N>` overrides the Markov-L2 shortlist size (`0` = full `202,048` vocab), and `LUNATIC_DFLASH_PROFILE=1` logs round timings.
 
 #### Check Glimmer quality
 
@@ -1184,8 +1186,36 @@ Measured live head-to-head on a 10-core Apple M4 (`MTLGPUFamilyApple9`, `96.4 GB
 | **CLI Code Refactor (`--lookup`, 96 tok)** | **`114.3–142.8 tok/s`** *(up to `209.0 tok/s` burst)* | `99.1–103.5 tok/s` | — |
 | **HTTP `serve` Greedy Math (`T = 0`, 192 / 256 tok e2e)** | **`95.5` / `109.5 tok/s`** *(auto-discovers sibling `dflash.gguf`)* | `61.1 tok/s` *(+56–79%)* | `mlx_lm.server`: `30.0 tok/s` |
 | **HTTP `serve` Sampled Code (`T = 0.7`, 192 / 256 tok e2e)** | **`54.5` / `71.4 tok/s`** *(exact Leviathan rejection spec)* | `55.1 tok/s` | `mlx_lm.server`: `29.5 tok/s` |
-| **HTTP `serve` Code Edit / JSON `write_file` (`BurstEdit`)** | **`101.1–115.0 tok/s`** *(`108.9 tok/s` even w/ `--no-draft`!)* | `61.1 tok/s` *(+66–88%)* | `mlx_lm.server`: `32.9 tok/s` |
-| **HTTP `POST /v1/systemone` (3-Question Enterprise Ticket)** | **`1.50 s` cold -> `5.6–7.0 ms` warm** *(`HybridPrefixCache`)* | *(unsupported)* | *(unsupported)* |
+| **HTTP `serve` Code Edit / JSON `write_file` (`BurstEdit`)** | **`185.7–200.5 tok/s`** *(`Q4_K_M` + `DFlash` + `ShadowBurstDrafter`, `108.9+` `--no-draft`)* | `61.1 tok/s` *(+204–228%)* | `mlx_lm.server`: `32.9 tok/s` |
+| **HTTP `POST /v1/systemone` (3-Question Enterprise Ticket)** | **`1.50 s` cold -> `5.6–7.0 ms` warm** *(GPU `GpuHistoryCache`)* | *(unsupported)* | *(unsupported)* |
+
+### Metal 4 Kernel, `GpuHistoryCache` & `BurstEdit` Upgrades (`Qwen3.5-4B` Dense & `Qwen3.6-35B-A3B` MoE on 16 GiB Apple M4)
+
+Measured on the same **10-core Apple M4 (`16.0 GiB` UMA, `11.84 GiB` Metal working set, macOS 26.6.2, Metal 4)** over streaming `/v1/chat/completions` (`temperature: 0.0`, `reasoning_effort: "none"`, `--slots 1`):
+
+#### 1. `Qwen3.5-4B-Q4_K_M` + `qwen35-4b-dflash-Q4_K_M` (`Qwen35MetalEngine`)
+- **Kernels & Speculative Verification:** 2-row unrolled `KQ_TWO` (`Q4_K`/`Q5_K`) & `gemv_id_misc` (`IQ1_S/M`, `IQ2_*`, `IQ4_XS`) `M=1` GEMVs, zero-copy contiguous `ffn_gate + ffn_up` fusion across `DFlashGpu` layers, M5+ `Apple10+` NAX `64×8` `matmul2d` tiling (`rows >= 2048`, `32×8` `BK=64` on M1–M4) + wide `M = 64/128` `64×64` LM-head burst verification (`LUNATIC_WIDE_BURST=1` or auto on NAX), immediate first-token SSE flush before drafting, and `DFlash` draft bypass when `ShadowBurstDrafter` holds a locked cursor.
+- **Zero-Host-Copy `GpuHistoryCache`:** Up to 8 grow-on-demand 512-row GPU KV banks (trunk + 6-layer DFlash KV) + 16 periodic recurrent GDN/conv anchors via GPU `Item::Copy` blits and in-place live buffer reuse.
+
+| `Qwen3.5-4B-Q4_K_M` + `DFlash` Workload (`16 GiB M4`) | Before | After | Gain |
+|---|---:|---:|---:|
+| **`M=1` Plain Decode (`perf_graph`, `--no-draft`)** | `33.08 tok/s` *(`27.5 ms` mv)* | **`33.66 tok/s`** *(`26.5 ms` mv)* | `+1.8%` *(bit-exact)* |
+| **JSON Edit Cold (no `"prediction"`)** | `1,398.4 ms` TTFT · `159.3 tok/s` | **`1,280.6 ms`** TTFT · **`185.7 tok/s`** | **`+16.6%` decode** |
+| **JSON Edit Warm (no `"prediction"`)** | `79.58 ms` TTFT · `160.7 tok/s` | **`1.92 ms`** TTFT · **`186.1 tok/s`** | **`41.4×` TTFT · `+15.8%` decode** |
+| **JSON Edit Warm (with `"prediction"`)** | `79.97 ms` TTFT · `173.1 tok/s` | **`2.90 ms`** TTFT · **`200.5 tok/s`** | **`27.6×` TTFT · `+15.8%` decode** |
+| **Rotated 3-Prompt Warm TTFT (`A → B → C → A`)** | `56.0–73.6 ms` *(CPU `read_buf`)* | **`1.93–2.05 ms`** *(`100%` GPU bank hit)* | **`27×–38×` faster** |
+
+#### 2. `Qwen3.6-35B-A3B-UD-IQ1_M` (`Qwen35Gpu` / `qwen35moe`, `~9.1 GiB` wired in 16 GiB UMA)
+- **Zero-Copy `.qsc` UMA Import & Metal 4 Residency:** Imports `.qsc` streams zero-copy via `upload_sidecar_stream` (`newBufferWithBytesNoCopy`), skips duplicate `520 MiB` `Q6KP` planar repack & clamps prefill scratch `pf_cap = 512` on `< 24 GiB` Macs, enforces `ensure_imports_resident(...)`, and runs startup PSO warmup.
+- **Single-Slot `ReplaySSM` (`cmd_m2/m4/m8`) & Metal MoE Kernels:** Replaces multi-slot state duplication (`-52 MiB` RAM) with `cmd_replay_ssm` (`< 0.3 ms` recurrent commit), adds `pipe_q4_mm_q8`, `pipe_q8_m_mma`, 2-row unrolled `DenseW`/`ExpsW` + `i_dense_dedup`, fused shared-expert `w_gate_up`, 3-tier `BN ∈ {16, 32, 64}` Metal grouped MoE prefill (`64×64` dense clamp), `ShadowBurstDrafter` (`W = 4..64`, `T == 0` & `T > 0`), opt-in Metal `--draft` `DFlash`, and 6 grow-on-demand 512-row GPU KV banks + 12 recurrent anchors (`h_end` exact-retry snapshots).
+
+| `Qwen3.6-35B-A3B-UD-IQ1_M` Workload (`16 GiB M4`, `--ctx 8192`) | Before | After | Gain |
+|---|---:|---:|---:|
+| **Warm `.qsc` Startup to `/v1/models` HTTP 200** | `29.16 s` *(device copy + `Q6KP`)* | **`1.85–3.49 s`** *(zero-copy `.qsc`)* | **`8.4×–15.8×` faster** |
+| **1st-Request Cold TTFT (`Prose`, 25 tok)** | `5,179.41 ms` *(lazy PSO + page-in)* | **`316.75 ms`** *(warmed + resident)* | **`16.4×` faster** |
+| **Plain `M=1` Decode (`Prose` / `Math` / `Python`)** | `42.03 / 42.00 / 42.03 tok/s` | **`44.04 / 43.42 / 44.14 tok/s`** | **`+5.0%` faster** |
+| **Rotated 3-Prompt Warm TTFT (`A → B → C → A`)** | `1,302+ ms` *(`0%` hit on 5th turn)* | **`4.73–6.19 ms`** *(`100%` 6-bank hit)* | **`> 210×` faster** |
+| **JSON Edit Warm (`T = 0` / `"prediction"` / `T = 0.7`)** | `1,302.5 ms` TTFT · `41.7 tok/s` | **`5.93 ms`** TTFT · **`136.2–138.3 tok/s`** *(`134.9` @ `T=0.7`)* | **`220×` TTFT · `3.31×` decode** |
 
 ### Cohere Transcribe 2.0 (Nano 0.45B & Full 2.15B) & Nemotron 3.5 ASR on Apple Silicon (Metal 4) & NVIDIA RTX 3090 (CUDA)
 

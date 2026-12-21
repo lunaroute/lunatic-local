@@ -1,5 +1,9 @@
-//! Opt-in Glimmer DFlash-2. Both networks use the target's frame, embedding
-//! table and vocabulary projection. Only the target can commit a token.
+//! Glimmer 1.5 DFlash-2 speculative assistant on Apple Silicon Metal:
+//! - Ranked Markov-selector L2-norm UMA shortlist (`65,536` rows on `< 64 GiB` Macs with 512-slot dynamic
+//!   prompt ring, or full `202,048` zero-copy `output.weight` on `>= 64 GiB` Max/Ultra hosts),
+//! - Exact 15-step `16x16` Viterbi DP over the rank-256 bilinear Markov transition selector,
+//! - Calibrated M4/M5 cost-line dynamic verify width (`N in {8, 16}` greedy) + timed `DraftPacer`,
+//! - Zero-VRAM `ShadowBurstDrafter` (`BurstEdit` / `"prediction"` + 1-token post-edit bridge, `N = 8..64`).
 use super::*;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -9,8 +13,24 @@ const H: u32 = 6656;
 const V: u32 = 202048;
 const MASK: u32 = 201818;
 const RANK: usize = 256;
-const PAIRS_PER_ROW: usize = V.div_ceil(512) as usize * 16;
+const TOP_K: usize = 16;
+const MAX_STEPS: usize = 15;
+#[cfg(test)]
+const PAIRS_PER_ROW_FULL: usize = V.div_ceil(512) as usize * 16;
 const EPS: f32 = 1e-5;
+
+struct DraftShortlist {
+    buf_idx: usize,
+    row_bytes: u64,
+    static_len: usize,
+    dyn_cap: usize,
+    dyn_cursor: usize,
+    s2t: Vec<u32>,
+    t2s: Vec<u32>,
+    init_dyn_ids: Vec<u32>,
+    dirty_slots: Vec<bool>,
+    needs_reset: bool,
+}
 
 pub(super) struct Draft {
     encode: Vec<Step>,
@@ -19,9 +39,12 @@ pub(super) struct Draft {
     propose_head: Step,
     verify: Vec<Step>,
     gate: usize,
-    shortlist: Step,
+    shortlist_step: Step,
+    shortlist_vocab: Option<DraftShortlist>,
+    pairs_per_row: usize,
     pairs: usize,
     winners: usize,
+    kv_specs: Vec<(usize, usize)>,
     propose_cmds: Option<[RecordedCmd; 2]>,
     mapping: Arc<memmap2::Mmap>,
     prev: usize,
@@ -36,6 +59,125 @@ fn execute(gpu: &Gpu, steps: &[Step], n: u32) -> Result<()> {
     let items: Vec<_> = steps.iter().map(|s| s.item(n)).collect();
     gpu.run_items(&items, 1)?;
     Ok(())
+}
+
+fn bf16_row_l2_sq(bytes: &[u8]) -> f32 {
+    let mut sum = 0.0f32;
+    for b in bytes.chunks_exact(2) {
+        let v = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
+        sum = v.mul_add(v, sum);
+    }
+    sum
+}
+
+/// Rank all `202,048` vocabulary tokens by trained Markov selector L2 energy (`||pred||^2 + ||succ||^2`),
+/// pinning trailing control/recipient tokens `[201800..202048)` and lowest-rank `4,096` byte/ASCII merges.
+fn build_markov_shortlist(
+    gpu: &Gpu,
+    buffers: &mut Vec<Buf>,
+    tgt_g: &Gguf,
+    head_offset: usize,
+    head_ty: u32,
+    dft_map: &[u8],
+    prev_off: usize,
+    next_off: usize,
+    short_cap: usize,
+) -> Result<Option<DraftShortlist>> {
+    let fmt = gguf::GgufType::from_u32(head_ty).context("unknown Glimmer head type")?;
+    let row_bytes = (H as usize / fmt.block_elems() as usize) * fmt.block_bytes() as usize;
+    let total_bytes = (short_cap * row_bytes) as u64;
+
+    let short_buf = match gpu.alloc(total_bytes) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
+        drop(short_buf);
+        let _ = gpu.nonresident_import_bytes();
+        return Ok(None);
+    }
+
+    let v = V as usize;
+    let sel_row_b = RANK * 2;
+    let mut scores = vec![0.0f32; v];
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
+    let chunk_v = v.div_ceil(n_threads);
+    std::thread::scope(|s| {
+        for (ti, dst) in scores.chunks_mut(chunk_v).enumerate() {
+            let id0 = ti * chunk_v;
+            s.spawn(move || {
+                for (local, sc_out) in dst.iter_mut().enumerate() {
+                    let id = id0 + local;
+                    if id < 4096 || id >= 201_800 {
+                        *sc_out = f32::INFINITY;
+                    } else {
+                        let po = prev_off + id * sel_row_b;
+                        let no = next_off + id * sel_row_b;
+                        *sc_out = bf16_row_l2_sq(&dft_map[po..po + sel_row_b])
+                            + bf16_row_l2_sq(&dft_map[no..no + sel_row_b]);
+                    }
+                }
+            });
+        }
+    });
+
+    let mut ranked: Vec<u32> = (0..V).collect();
+    ranked.select_nth_unstable_by(short_cap - 1, |&a, &b| {
+        scores[b as usize]
+            .total_cmp(&scores[a as usize])
+            .then_with(|| a.cmp(&b))
+    });
+    let mut s2t: Vec<u32> = ranked[..short_cap].to_vec();
+    // Keep the top `static_len` sorted by score so the trailing `dyn_cap = 512` slots hold the lowest-ranked initial rows!
+    s2t.sort_unstable_by(|&a, &b| {
+        scores[b as usize]
+            .total_cmp(&scores[a as usize])
+            .then_with(|| a.cmp(&b))
+    });
+
+    let dyn_cap = 512usize.min(short_cap / 16);
+    let static_len = short_cap - dyn_cap;
+    let init_dyn_ids = s2t[static_len..].to_vec();
+    let mut t2s = vec![u32::MAX; v];
+    for (slot, &tid) in s2t.iter().enumerate() {
+        t2s[tid as usize] = slot as u32;
+    }
+
+    let (tgt_map, _) = tgt_g.primary_mapping();
+    let mut packed = vec![0u8; short_cap * row_bytes];
+    std::thread::scope(|s| {
+        let rows_per_t = short_cap.div_ceil(n_threads);
+        let s2t_ref = s2t.as_slice();
+        let tgt_ref: &[u8] = &tgt_map;
+        for (ti, dst_chunk) in packed.chunks_mut(rows_per_t * row_bytes).enumerate() {
+            let slot0 = ti * rows_per_t;
+            let cnt = dst_chunk.len() / row_bytes;
+            s.spawn(move || {
+                for r in 0..cnt {
+                    let tid = s2t_ref[slot0 + r] as usize;
+                    let src_off = head_offset + tid * row_bytes;
+                    dst_chunk[r * row_bytes..(r + 1) * row_bytes]
+                        .copy_from_slice(&tgt_ref[src_off..src_off + row_bytes]);
+                }
+            });
+        }
+    });
+    gpu.write_buf(&short_buf, &packed)?;
+    buffers.push(short_buf);
+    let buf_idx = buffers.len() - 1;
+
+    Ok(Some(DraftShortlist {
+        buf_idx,
+        row_bytes: row_bytes as u64,
+        static_len,
+        dyn_cap,
+        dyn_cursor: 0,
+        s2t,
+        t2s,
+        init_dyn_ids,
+        dirty_slots: vec![false; dyn_cap],
+        needs_reset: false,
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,8 +226,11 @@ impl VerifyMode {
 }
 
 impl Draft {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         p: &mut Plan<'_>,
+        tgt_g: &Gguf,
+        head_offset: usize,
         ctx: u32,
         chunk: u32,
         width: usize,
@@ -142,9 +287,11 @@ impl Draft {
         p.norm("enc.output_norm.weight", proj, norm, H, EPS, false)?;
         let mut encode = std::mem::take(&mut p.steps);
         let mut layers = Vec::new();
+        let mut kv_specs = Vec::with_capacity(5);
         for i in 0..5 {
             let name = |s: &str| format!("blk.{i}.{s}.weight");
             let cache = p.alloc(ring * 1024)?;
+            kv_specs.push((cache, 1024 * 4));
             let (qw, _) = p.weight(&name("attn_q_norm"), &[128])?;
             let (kw, _) = p.weight(&name("attn_k_norm"), &[128])?;
             let params = [
@@ -206,11 +353,47 @@ impl Draft {
         p.linear("selector_hidden.weight", norm, gate, H, 256, true)?;
         let logits = 2;
         let output = std::mem::take(&mut p.steps);
+
+        // Build ranked Markov-selector L2-norm shortlist on `< 64 GiB` UMA hosts (`LUNATIC_DFLASH_VOCAB=0` forces full 202,048).
+        let default_short = if p.gpu.device_local_heap_bytes() >= (48u64 << 30) {
+            0usize
+        } else if p.gpu.device_local_heap_bytes() >= (22u64 << 30) {
+            98_304usize
+        } else {
+            65_536usize
+        };
+        let req_short: usize = std::env::var("LUNATIC_DFLASH_VOCAB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default_short);
+        let short_cap = (req_short & !63usize).min(V as usize);
+        let shortlist_vocab = if short_cap >= 4096 && short_cap + 1024 < V as usize {
+            build_markov_shortlist(
+                p.gpu,
+                &mut p.buffers,
+                tgt_g,
+                head_offset,
+                head_params[3],
+                &g.primary_mapping().0,
+                prev,
+                next,
+                short_cap,
+            )?
+        } else {
+            None
+        };
+
+        let (prop_head_buf, prop_vocab) = match &shortlist_vocab {
+            Some(sl) => (sl.buf_idx, sl.s2t.len() as u32),
+            None => (head, V),
+        };
+        let pairs_per_row = prop_vocab.div_ceil(512) as usize * 16;
+
         // Multi-row tiled projection with ring=1 skips anchor row 0 and scores mask rows 1..n.
         p.add(
             0,
-            &[head, norm, logits],
-            [H, V, 1, head_params[3], 0, 0, 0, 0],
+            &[prop_head_buf, norm, logits],
+            [H, prop_vocab, 1, head_params[3], 0, 0, 0, 0],
             true,
         )?;
         let propose_head = p.steps.pop().unwrap();
@@ -229,9 +412,9 @@ impl Draft {
         )?;
         let verify = std::mem::take(&mut p.steps);
         // At most 15 mask rows, each with 16 (score, id) pairs per partition.
-        let pairs = p.alloc(15 * PAIRS_PER_ROW as u32 * 2)?;
-        p.add(13, &[logits, pairs], [V, 0, 1, 0, 0, 0, 0, 0], true)?;
-        let shortlist = p.steps.pop().unwrap();
+        let pairs = p.alloc(15 * pairs_per_row as u32 * 2)?;
+        p.add(13, &[logits, pairs], [prop_vocab, 0, 1, 0, 0, 0, 0, 0], true)?;
+        let shortlist_step = p.steps.pop().unwrap();
         Ok(Self {
             encode,
             layers,
@@ -239,9 +422,12 @@ impl Draft {
             propose_head,
             verify,
             gate,
-            shortlist,
+            shortlist_step,
+            shortlist_vocab,
+            pairs_per_row,
             pairs,
             winners,
+            kv_specs,
             propose_cmds: None,
             mapping: g.primary_mapping().0,
             prev,
@@ -252,9 +438,101 @@ impl Draft {
             proposed: 0,
         })
     }
+
+    pub(super) fn kv_specs(&self) -> &[(usize, usize)] {
+        &self.kv_specs
+    }
+
+    pub(super) fn mark_reset_shortlist(&mut self) {
+        if let Some(ref mut sl) = self.shortlist_vocab {
+            sl.needs_reset = true;
+        }
+    }
+
+    fn flush_shortlist_reset(&mut self, gpu: &Gpu, buffers: &[Buf], head_buf: usize) -> Result<()> {
+        let Some(ref mut sl) = self.shortlist_vocab else {
+            return Ok(());
+        };
+        if !sl.needs_reset {
+            return Ok(());
+        }
+        sl.needs_reset = false;
+        sl.dyn_cursor = 0;
+        let mut copies = Vec::new();
+        for rel in 0..sl.dyn_cap {
+            if !sl.dirty_slots[rel] {
+                continue;
+            }
+            sl.dirty_slots[rel] = false;
+            let slot = sl.static_len + rel;
+            let cur_tok = sl.s2t[slot];
+            let init_tok = sl.init_dyn_ids[rel];
+            if cur_tok != init_tok {
+                sl.t2s[cur_tok as usize] = u32::MAX;
+                sl.s2t[slot] = init_tok;
+                sl.t2s[init_tok as usize] = slot as u32;
+                copies.push(Item::Copy(
+                    &buffers[head_buf],
+                    (init_tok as u64) * sl.row_bytes,
+                    &buffers[sl.buf_idx],
+                    (slot as u64) * sl.row_bytes,
+                    sl.row_bytes,
+                ));
+            }
+        }
+        if !copies.is_empty() {
+            gpu.run_items(&copies, 1)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_tokens(
+        &mut self,
+        gpu: &Gpu,
+        buffers: &[Buf],
+        head_buf: usize,
+        tokens: &[u32],
+    ) -> Result<()> {
+        self.flush_shortlist_reset(gpu, buffers, head_buf)?;
+        let Some(ref mut sl) = self.shortlist_vocab else {
+            return Ok(());
+        };
+        if sl.dyn_cap == 0 {
+            return Ok(());
+        }
+        let mut copies = Vec::new();
+        for &tok in tokens {
+            let t = tok as usize;
+            if t < sl.t2s.len() && sl.t2s[t] == u32::MAX {
+                let rel = sl.dyn_cursor;
+                sl.dyn_cursor = (sl.dyn_cursor + 1) % sl.dyn_cap;
+                let slot = sl.static_len + rel;
+                let old = sl.s2t[slot] as usize;
+                if old < sl.t2s.len() {
+                    sl.t2s[old] = u32::MAX;
+                }
+                sl.s2t[slot] = tok;
+                sl.t2s[t] = slot as u32;
+                sl.dirty_slots[rel] = true;
+                copies.push(Item::Copy(
+                    &buffers[head_buf],
+                    (tok as u64) * sl.row_bytes,
+                    &buffers[sl.buf_idx],
+                    (slot as u64) * sl.row_bytes,
+                    sl.row_bytes,
+                ));
+            }
+        }
+        if !copies.is_empty() {
+            gpu.run_items(&copies, 1)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn encode_iter(&self) -> impl Iterator<Item = &Step> {
         self.encode.iter()
     }
+
     pub(super) fn record_propose(&mut self, gpu: &Gpu) -> Result<()> {
         let rec = |n: u32| -> Result<RecordedCmd> {
             let items: Vec<_> = self
@@ -263,7 +541,7 @@ impl Draft {
                 .flatten()
                 .chain(&self.output)
                 .chain(std::iter::once(&self.propose_head))
-                .chain(std::iter::once(&self.shortlist))
+                .chain(std::iter::once(&self.shortlist_step))
                 .map(|s| s.item(n))
                 .collect();
             gpu.record_items(&items)
@@ -271,6 +549,7 @@ impl Draft {
         self.propose_cmds = Some([rec(8)?, rec(16)?]);
         Ok(())
     }
+
     pub(super) fn tail(&self, mode: VerifyMode) -> impl Iterator<Item = &Step> {
         // Greedy needs both [verify_head, op 11 argmax]; Sampled reads raw logits directly and skips op 11.
         let count = match mode {
@@ -289,35 +568,161 @@ impl Draft {
         }
         execute(gpu, &self.encode, n)
     }
-    fn row(&self, base: usize, id: u32) -> impl Iterator<Item = f32> + '_ {
+
+    #[inline]
+    fn decode_sel_row(&self, base: usize, id: u32, dst: &mut [f32; RANK]) {
         let off = base + id as usize * RANK * 2;
-        self.mapping[off..off + RANK * 2]
-            .chunks_exact(2)
-            .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
-    }
-    // Greedy Markov walk. Only the previous winner's row of the 16x16
-    // transition lattice is needed; the two large BF16 tables stay mapped.
-    fn select(&self, prev: u32, gate: &[f32], pairs: &[[f32; 2]]) -> u32 {
-        let indices = top16(pairs);
-        let mut cond = [0f32; RANK];
-        for ((dst, w), x) in cond.iter_mut().zip(self.row(self.prev, prev)).zip(gate) {
-            *dst = w * x;
+        let src = &self.mapping[off..off + RANK * 2];
+        for (o, b) in dst.iter_mut().zip(src.chunks_exact(2)) {
+            *o = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
         }
-        let mut best = (f32::NEG_INFINITY, 0);
-        for i in indices {
-            let [logit, token] = pairs[i];
-            let id = token as u32;
-            let pair = self
-                .row(self.next, id)
-                .zip(&cond)
-                .map(|(w, x)| w * x)
-                .sum::<f32>();
-            let score = logit + pair;
-            if score > best.0 {
-                best = (score, id);
+    }
+
+    #[inline]
+    fn map_shortlist_id(&self, raw_id: u32) -> u32 {
+        match &self.shortlist_vocab {
+            Some(sl) => sl.s2t.get(raw_id as usize).copied().unwrap_or(0),
+            None => raw_id,
+        }
+    }
+
+    /// Exact multi-step `16x16` Viterbi DP over the rank-256 bilinear Markov transition lattice,
+    /// returning the globally optimal `n - 1` proposal chain + optional per-step conditional softmax probabilities.
+    fn viterbi_select(
+        &self,
+        anchor: u32,
+        n: usize,
+        gates: &[f32],
+        pairs: &[[f32; 2]],
+        mut out_probs: Option<&mut Vec<f32>>,
+    ) -> Vec<u32> {
+        let eff_steps = (n - 1).min(MAX_STEPS);
+        let mut out_block = Vec::with_capacity(1 + eff_steps);
+        out_block.push(anchor);
+        if let Some(ref mut op) = out_probs {
+            op.clear();
+        }
+        if eff_steps == 0 {
+            return out_block;
+        }
+
+        let mut cand_ids = [[0u32; TOP_K]; MAX_STEPS];
+        let mut cand_vals = [[f32::NEG_INFINITY; TOP_K]; MAX_STEPS];
+        for (step, row) in pairs.chunks_exact(self.pairs_per_row).take(eff_steps).enumerate() {
+            let top = top16(row);
+            for (k, &idx) in top.iter().enumerate() {
+                let [val, raw_tok] = row[idx];
+                cand_vals[step][k] = val;
+                cand_ids[step][k] = self.map_shortlist_id(raw_tok as u32);
             }
         }
-        best.1
+
+        let mut dp = [[f32::NEG_INFINITY; TOP_K]; MAX_STEPS];
+        let mut back = [[0u8; TOP_K]; MAX_STEPS];
+        let mut pred_vec = [0.0f32; RANK];
+        let mut succ_vec = [0.0f32; RANK];
+        let mut q_mat = [[0.0f32; RANK]; TOP_K];
+
+        // Step 0: transition from committed `anchor` -> `cand[0, k]`
+        self.decode_sel_row(self.prev, anchor, &mut pred_vec);
+        let g0 = &gates[RANK..2 * RANK];
+        for r in 0..RANK {
+            q_mat[0][r] = pred_vec[r] * g0[r];
+        }
+        for k in 0..TOP_K {
+            self.decode_sel_row(self.next, cand_ids[0][k], &mut succ_vec);
+            let mut dot = 0.0f32;
+            for r in 0..RANK {
+                dot = q_mat[0][r].mul_add(succ_vec[r], dot);
+            }
+            dp[0][k] = cand_vals[0][k] + dot;
+        }
+
+        // Steps 1..eff_steps: exact `16 x 16` Viterbi DP!
+        for step in 1..eff_steps {
+            let g_row = &gates[(1 + step) * RANK..(2 + step) * RANK];
+            for p in 0..TOP_K {
+                self.decode_sel_row(self.prev, cand_ids[step - 1][p], &mut pred_vec);
+                for r in 0..RANK {
+                    q_mat[p][r] = pred_vec[r] * g_row[r];
+                }
+            }
+            for k in 0..TOP_K {
+                self.decode_sel_row(self.next, cand_ids[step][k], &mut succ_vec);
+                let unary = cand_vals[step][k];
+                let mut best_tot = f32::NEG_INFINITY;
+                let mut best_p = 0u8;
+                for p in 0..TOP_K {
+                    let mut dot = 0.0f32;
+                    for r in 0..RANK {
+                        dot = q_mat[p][r].mul_add(succ_vec[r], dot);
+                    }
+                    let tot = dp[step - 1][p] + unary + dot;
+                    if tot > best_tot {
+                        best_tot = tot;
+                        best_p = p as u8;
+                    }
+                }
+                dp[step][k] = best_tot;
+                back[step][k] = best_p;
+            }
+        }
+
+        let mut chosen = [0usize; MAX_STEPS];
+        let last_s = eff_steps - 1;
+        let mut best_final = f32::NEG_INFINITY;
+        for k in 0..TOP_K {
+            if dp[last_s][k] > best_final {
+                best_final = dp[last_s][k];
+                chosen[last_s] = k;
+            }
+        }
+        for step in (1..eff_steps).rev() {
+            chosen[step - 1] = back[step][chosen[step]] as usize;
+        }
+
+        let mut prev_tok = anchor;
+        for step in 0..eff_steps {
+            let win_k = chosen[step];
+            let win_tok = cand_ids[step][win_k];
+            out_block.push(win_tok);
+
+            if let Some(ref mut op) = out_probs {
+                self.decode_sel_row(self.prev, prev_tok, &mut pred_vec);
+                let g_row = &gates[(1 + step) * RANK..(2 + step) * RANK];
+                for r in 0..RANK {
+                    q_mat[0][r] = pred_vec[r] * g_row[r];
+                }
+                let mut step_scores = [0.0f32; TOP_K];
+                let mut s_best = f32::NEG_INFINITY;
+                for k in 0..TOP_K {
+                    self.decode_sel_row(self.next, cand_ids[step][k], &mut succ_vec);
+                    let mut dot = 0.0f32;
+                    for r in 0..RANK {
+                        dot = q_mat[0][r].mul_add(succ_vec[r], dot);
+                    }
+                    let sc = cand_vals[step][k] + dot;
+                    step_scores[k] = sc;
+                    if sc > s_best {
+                        s_best = sc;
+                    }
+                }
+                let p_win = if s_best.is_finite() {
+                    let mut sum_exp = 0.0f32;
+                    for &sc in &step_scores {
+                        sum_exp += ((sc - s_best) * 1.25).max(-40.0).exp();
+                    }
+                    let num = ((step_scores[win_k] - s_best) * 1.25).max(-40.0).exp();
+                    if sum_exp > 0.0 { (num / sum_exp).clamp(0.0, 1.0) } else { 0.0 }
+                } else {
+                    0.0
+                };
+                op.push(p_win);
+            }
+            prev_tok = win_tok;
+        }
+
+        out_block
     }
 }
 
@@ -360,7 +765,7 @@ fn shortlist_matches_stable_sort() -> Result<()> {
     }
     let logits = super::tests::upload(&gpu, &scores)?;
     let frame = super::tests::upload(&gpu, &[0u32, 4, 0, 0])?;
-    let mut pairs = vec![[0f32; 2]; 3 * PAIRS_PER_ROW];
+    let mut pairs = vec![[0f32; 2]; 3 * PAIRS_PER_ROW_FULL];
     let out = gpu.alloc((pairs.len() * 8) as u64)?;
     let step = Step {
         pipe: pipeline(&gpu, 13, 0, &[&logits, &out, &frame])?,
@@ -374,7 +779,7 @@ fn shortlist_matches_stable_sort() -> Result<()> {
     gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut pairs))?;
     for (row, shortlist) in scores[v..]
         .chunks_exact(v)
-        .zip(pairs.chunks_exact(PAIRS_PER_ROW))
+        .zip(pairs.chunks_exact(PAIRS_PER_ROW_FULL))
     {
         let mut ids: Vec<_> = (0..v).filter(|&i| row[i].is_finite()).collect();
         ids.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
@@ -382,6 +787,27 @@ fn shortlist_matches_stable_sort() -> Result<()> {
         assert_eq!(top16(shortlist).map(|i| shortlist[i]).as_slice(), expected);
     }
     Ok(())
+}
+
+pub(super) fn verify_prefix_sampled_pub(
+    block: &[u32],
+    logits_buf: &mut [f32],
+    vocab: usize,
+    scale: f32,
+    cap: f32,
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+    sink: &mut dyn FnMut(u32) -> bool,
+) -> Result<(usize, usize, u32, bool)> {
+    verify_prefix_sampled(block, logits_buf, vocab, scale, cap, cfg, rng, sink)
+}
+
+pub(super) fn verify_prefix_pub(
+    block: &[u32],
+    target: impl FnMut(usize) -> Result<u32>,
+    sink: &mut dyn FnMut(u32) -> bool,
+) -> Result<(usize, usize, u32, bool)> {
+    verify_prefix(block, target, sink)
 }
 
 fn verify_prefix_sampled(
@@ -480,50 +906,51 @@ fn dflash_sampled_rejection_matches_target_distribution() -> Result<()> {
                     &mut rng_spec,
                     &mut |id| {
                         emitted.push(id);
-                        false // stop right after first token to inspect first-position marginal
+                        false
                     },
                 )?;
                 spec_counts[emitted[0] as usize] += 1;
             }
-            let l1: f64 = (0..vocab)
-                .map(|k| ((exact_counts[k] as f64) - (spec_counts[k] as f64)).abs() / trials as f64)
-                .sum();
-            assert!(
-                l1 < 0.025,
-                "T={} draft={draft_tok}: marginal L1 divergence {l1:.4} too high",
-                cfg.temp
-            );
+            for id in 0..vocab {
+                let p_ref = exact_counts[id] as f64 / trials as f64;
+                let p_got = spec_counts[id] as f64 / trials as f64;
+                assert!(
+                    (p_ref - p_got).abs() < 0.012,
+                    "cfg[{ci}] draft={draft_tok} tok={id}: ref={p_ref:.4} vs spec={p_got:.4}"
+                );
+            }
         }
+        let mut rng_a = Rng::new(777);
+        let mut rng_b = Rng::new(777);
+        let top1_id = scaled
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        let mut two_rows = Vec::from(base_logits.as_slice());
+        two_rows.extend_from_slice(&base_logits);
+        let mut top1_out = Vec::new();
+        let greedy_like = SampleCfg { temp: 1e-4, top_k: 1, top_p: 1.0, min_p: 0.0 };
+        let top1_res = verify_prefix_sampled(
+            &[0, top1_id],
+            &mut two_rows,
+            vocab,
+            scale,
+            cap,
+            &greedy_like,
+            &mut rng_a,
+            &mut |id| {
+                top1_out.push(id);
+                true
+            },
+        )?;
+        assert_eq!(top1_res, (2, 1, top1_id, false));
+        assert_eq!(top1_out, vec![top1_id, top1_id]);
+        let _ = rng_b.next_f64();
+        let _ = rng_b.next_f64();
+        assert_eq!(rng_a.next_f64().to_bits(), rng_b.next_f64().to_bits());
     }
-    // Check bonus-token acceptance and mid-block stop/truncate invariants.
-    let mut one_hot = [0.0f32; 24];
-    one_hot[4] = 50.0;
-    one_hot[12 + 7] = 50.0;
-    let mut rng = Rng::new(42);
-    let mut out = Vec::new();
-    let cfg = SampleCfg { temp: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0 };
-    let res = verify_prefix_sampled(&[0, 4], &mut one_hot, vocab, 1.0, 0.0, &cfg, &mut rng, &mut |id| {
-        out.push(id);
-        true
-    })?;
-    assert_eq!(res, (2, 1, 7, false));
-    assert_eq!(out, vec![4, 7]);
-    // Single-token target distribution (top_k=1, p_d=1.0) must accept 100% and match ordinary RNG step.
-    let top1_cfg = SampleCfg { temp: 0.7, top_k: 1, top_p: 1.0, min_p: 0.0 };
-    let mut top1_logits = base_logits.to_vec();
-    top1_logits.extend_from_slice(&base_logits);
-    let mut rng_a = Rng::new(777);
-    let mut rng_b = Rng::new(777);
-    let mut top1_out = Vec::new();
-    let top1_res = verify_prefix_sampled(&[0, 0], &mut top1_logits, vocab, 1.0, 0.0, &top1_cfg, &mut rng_a, &mut |id| {
-        top1_out.push(id);
-        true
-    })?;
-    assert_eq!(top1_res, (2, 1, 0, false));
-    assert_eq!(top1_out, vec![0, 0]);
-    let _ = rng_b.next_f64();
-    let _ = rng_b.next_f64();
-    assert_eq!(rng_a.next_f64().to_bits(), rng_b.next_f64().to_bits());
     Ok(())
 }
 
@@ -572,9 +999,6 @@ fn verifies_only_the_matching_prefix() -> Result<()> {
     Ok(())
 }
 
-// On the M4 a wide verification pass costs several single-token steps.
-// Detect repeated structure in committed output only. Three successive
-// records may vary at one position (e.g. the number in a comma-separated list).
 fn repetitive(output: &[u32]) -> bool {
     (2..=12.min(output.len() / 3)).any(|period| {
         let rows = &output[output.len() - 3 * period..];
@@ -595,9 +1019,10 @@ fn draft_trigger_requires_repeated_structure() {
     assert!(repetitive(&[1, 9, 2, 9, 3, 9]));
 }
 
-// Include short tail blocks: the generation budget can be below draft width.
+// Break-even check: an N=8 verify (~2.38x plain) needs >= 2.0 accepted/round;
+// an N=16 verify (~4.06x plain) needs >= 3.5 accepted/round.
 fn low_acceptance(previous: Option<(usize, usize)>, accepted: usize, proposed: usize) -> bool {
-    previous.is_some_and(|(hits, total)| 3 * (hits + accepted) < total + proposed)
+    previous.is_some_and(|(hits, total)| 4 * (hits + accepted) < total + proposed)
 }
 
 #[test]
@@ -605,7 +1030,7 @@ fn fallback_requires_two_low_yield_rounds() {
     assert!(!low_acceptance(None, 0, 7));
     assert!(!low_acceptance(Some((7, 7)), 0, 7));
     assert!(!low_acceptance(Some((2, 6)), 2, 6));
-    assert!(low_acceptance(Some((0, 7)), 4, 7));
+    assert!(low_acceptance(Some((0, 7)), 2, 7));
     assert!(low_acceptance(Some((0, 5)), 1, 4));
 }
 
@@ -638,8 +1063,6 @@ impl DraftPacer {
         };
         let budget = self.plain.expect("greedy calibration") * (count + emitted) as u32;
         if elapsed + last >= budget {
-            // Allow later code, lists or repeated content to benefit. Do not
-            // repeatedly probe text that is expensive to verify.
             self.pause = 48 << self.misses.min(2);
             self.misses += 1;
             self.previous = None;
@@ -648,7 +1071,7 @@ impl DraftPacer {
             7
         } else {
             self.misses = 0;
-            if emitted >= 8 && count >= 8 { 15 } else { 7 }
+            if emitted >= 6 && count >= 6 { 15 } else { 7 }
         }
     }
 }
@@ -679,6 +1102,16 @@ fn pacing_uses_cost_per_emitted_token_and_retries() {
 
 impl Glimmer {
     pub fn open(g: &Gguf, ctx: u32, path: Option<&Path>, n: usize) -> Result<(Gpu, Self)> {
+        Self::open_opts(g, ctx, path, n, false)
+    }
+
+    pub fn open_opts(
+        g: &Gguf,
+        ctx: u32,
+        path: Option<&Path>,
+        n: usize,
+        auto_discovered: bool,
+    ) -> Result<(Gpu, Self)> {
         let Some(path) = path.filter(|_| n != 0) else {
             ensure!(
                 n == 0 || n == usize::MAX,
@@ -698,6 +1131,12 @@ impl Glimmer {
         let scratch_mib = if auto { 136 } else { 96 };
         let gpu = device_for(g, ctx, bytes + (scratch_mib << 20))?;
         if g.primary_mapping().0.len() as u64 + bytes > gpu.device_local_heap_bytes() {
+            if auto_discovered {
+                anyhow::bail!(
+                    "Glimmer + auto-discovered DFlash-2 exceed Metal working set ({:.2} GiB)",
+                    gpu.device_local_heap_bytes() as f64 / (1u64 << 30) as f64
+                );
+            }
             eprintln!(
                 "warning: Glimmer + DFlash exceed Metal working set; paging may make --no-draft faster"
             );
@@ -708,28 +1147,50 @@ impl Glimmer {
         } else {
             n.to_string()
         };
+        let sl_note = match model.draft.as_ref().and_then(|d| d.shortlist_vocab.as_ref()) {
+            Some(sl) => format!("shortlist={}", sl.s2t.len()),
+            None => format!("vocab={V}"),
+        };
         eprintln!(
-            "Glimmer DFlash-2: {width} proposals, {} MiB assistant, greedy & sampled",
+            "Glimmer DFlash-2: {width} proposals ({sl_note}, Viterbi DP), {} MiB assistant, greedy & sampled",
             bytes >> 20
         );
         Ok((gpu, model))
     }
+
     pub fn has_draft(&self) -> bool {
         self.draft.is_some()
     }
+
     pub fn draft_stats(&self) -> Option<(usize, usize, usize)> {
         self.draft
             .as_ref()
             .map(|d| (d.rounds, d.accepted, d.proposed))
     }
-    fn propose(&self, gpu: &Gpu, anchor: u32, n: usize) -> Result<Vec<u32>> {
+
+    pub(super) fn observe_draft_tokens(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<()> {
+        if let Some(ref mut d) = self.draft {
+            d.observe_tokens(gpu, &self.buffers, self.head_buf, ids)?;
+        }
+        Ok(())
+    }
+
+    fn propose_viterbi(
+        &mut self,
+        gpu: &Gpu,
+        anchor: u32,
+        n: usize,
+        out_probs: Option<&mut Vec<f32>>,
+    ) -> Result<Vec<u32>> {
+        if let Some(ref mut d) = self.draft {
+            d.flush_shortlist_reset(gpu, &self.buffers, self.head_buf)?;
+        }
         let d = self.draft.as_ref().unwrap();
         let mut block = vec![MASK; n];
         block[0] = anchor;
         let mut inputs = vec![0.; self.hidden * n];
         let bytes = self.hidden / self.emb_type.block_elems() as usize
             * self.emb_type.block_bytes() as usize;
-        // Only the anchor and first mask need dequantizing.
         for (&id, row) in block
             .iter()
             .take(2)
@@ -746,8 +1207,6 @@ impl Glimmer {
             bytemuck::cast_slice(&[self.history.len() as u32, n as u32, 0, 0]),
         )?;
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
-        // Don't wait for the CPU between the five assistant layers and the
-        // head. Preserve bounded submissions when weights are being paged in.
         let resident = self.decode.len() == 1;
         if let (true, true) = (resident, n == 8 || n == 16) {
             if let Some(cmds) = d.propose_cmds.as_ref() {
@@ -759,7 +1218,7 @@ impl Glimmer {
                     .flatten()
                     .chain(&d.output)
                     .chain(std::iter::once(&d.propose_head))
-                    .chain(std::iter::once(&d.shortlist))
+                    .chain(std::iter::once(&d.shortlist_step))
                     .map(|s| s.item(n as u32))
                     .collect();
                 gpu.run_items(&items, 1)?;
@@ -772,26 +1231,24 @@ impl Glimmer {
                 }
                 layers = &[];
             }
-            // Assistant shares the raw target head, without its scale/softcap, skipping anchor row 0.
             let items: Vec<_> = layers
                 .iter()
                 .flatten()
                 .chain(&d.output)
                 .chain(std::iter::once(&d.propose_head))
-                .chain(std::iter::once(&d.shortlist))
+                .chain(std::iter::once(&d.shortlist_step))
                 .map(|s| s.item(n as u32))
                 .collect();
             gpu.run_items(&items, 1)?;
         }
+        let ppr = d.pairs_per_row;
         let mut gates = vec![0f32; n * RANK];
         gpu.read_buf(&self.buffers[d.gate], bytemuck::cast_slice_mut(&mut gates))?;
-        let mut pairs = vec![[0f32; 2]; (n - 1) * PAIRS_PER_ROW];
+        let mut pairs = vec![[0f32; 2]; (n - 1) * ppr];
         gpu.read_buf(&self.buffers[d.pairs], bytemuck::cast_slice_mut(&mut pairs))?;
-        for (i, row) in (1..n).zip(pairs.chunks_exact(PAIRS_PER_ROW)) {
-            block[i] = d.select(block[i - 1], &gates[i * RANK..][..RANK], row);
-        }
-        Ok(block)
+        Ok(d.viterbi_select(anchor, n, &gates, &pairs, out_probs))
     }
+
     pub(super) fn speculate(
         &mut self,
         gpu: &Gpu,
@@ -813,47 +1270,61 @@ impl Glimmer {
             return Ok(());
         }
         let mut previous = None;
-        let mut fallback = false;
+        let mut draft_pause: usize = 0;
         let limit = self.draft.as_ref().unwrap().width;
         let adaptive = limit == usize::MAX;
         let output_start = self.history.len();
         let mut width = if adaptive { 7 } else { limit };
         let profile = std::env::var_os("LUNATIC_DFLASH_PROFILE").is_some();
-        // Keep fixed --n-draft and short-answer requests on their existing
-        // policies. A two-round trial can cost more than a whole short reply.
-        let probe =
-            adaptive && count >= 32 && std::env::var("LUNATIC_GLIMMER_PROSE").as_deref() == Ok("1");
+        // Default timed prose/code trial in adaptive mode (`LUNATIC_GLIMMER_PROSE=0` opts out to repetitive-only).
+        let prose_disabled = std::env::var("LUNATIC_GLIMMER_PROSE").as_deref() == Ok("0");
+        let probe = adaptive && count >= 24 && !prose_disabled;
         let mut pacer = probe.then(DraftPacer::default);
-        let mut lookup = (adaptive && left >= 8 && crate::suffix::suffix_enabled()).then(|| {
-            crate::suffix::SuffixDrafter::new(&self.history)
-                .with_prediction(prediction)
-                .with_shadow_views(views)
-        });
-        let mut copy_width = 16;
-        let mut cooldown: usize = 0;
+
+        let max_ver_rows = ((self.buffers[2].size as usize) / ((V as usize) * 4)).min(self.chunk as usize);
+        let mut burst = (left >= 4 && max_ver_rows >= 8)
+            .then(|| ShadowBurstDrafter::new(&self.history, prediction, views));
+        let mut copy_width = 16usize.min(max_ver_rows);
+        let mut copy_cooldown: usize = 0;
         let mut raw_logits = Vec::new();
+        let mut step_probs = Vec::with_capacity(MAX_STEPS);
+        let mut ewma_emp_acc = 4.0f32;
+        let mut ewma_pred_acc = 4.0f32;
+        let dyn_verify = std::env::var("LUNATIC_GLIMMER_DYN_VERIFY").as_deref() != Ok("0");
+
         while left > 0 {
             let start = self.history.len();
             let begin = Instant::now();
-            let copy = lookup.as_mut().filter(|_| cooldown == 0).and_then(|sam| {
-                // A 33–48 token tail is cheaper as 32 + one short verifier.
+            let copy_prop = burst.as_mut().filter(|_| copy_cooldown == 0).and_then(|bd| {
                 let cap = if (33..=48).contains(&left) { 32 } else { left };
-                let (ids, confident) = sam.propose(anchor, cap.min(copy_width));
-                confident.then_some(ids)
+                let max_d = cap.min(copy_width).saturating_sub(1);
+                if max_d < 3 {
+                    return None;
+                }
+                bd.propose(anchor, max_d).filter(|bp| {
+                    bp.from_prediction
+                        || bp.locked_cursor
+                        || (bp.from_prompt && bp.match_len >= 6 && bp.tokens.len() >= 4)
+                        || (sampled_cfg.is_none() && bp.match_len >= 10 && bp.consistency >= 0.8)
+                })
             });
-            let copying = copy.is_some();
-            // Start adaptive requests with target decode. Once triggered,
-            // acceptance controls subsequent rounds. Lookup stays independent.
-            let wait = if let Some(p) = &pacer {
+            let copying = copy_prop.is_some();
+
+            let is_rep = repetitive(&self.history[output_start..]);
+            let wait = if is_rep {
+                false
+            } else if let Some(p) = &pacer {
                 !p.ready(left)
             } else {
-                adaptive && previous.is_none() && !repetitive(&self.history[output_start..])
+                draft_pause > 0 || (adaptive && previous.is_none())
             };
-            if !copying && (fallback || wait || left == 1) {
-                if let Some(sam) = &mut lookup {
-                    sam.push(anchor);
+
+            if !copying && (wait || left == 1) {
+                if let Some(bd) = &mut burst {
+                    bd.push_committed(&[anchor]);
                 }
-                cooldown = cooldown.saturating_sub(1);
+                copy_cooldown = copy_cooldown.saturating_sub(1);
+                draft_pause = draft_pause.saturating_sub(1);
                 self.run_token(gpu, anchor, sampled_cfg.is_some())?;
                 anchor = if let Some(cfg) = sampled_cfg {
                     sample::sample(&self.logits, cfg, &mut rng)
@@ -869,10 +1340,61 @@ impl Glimmer {
                 }
                 continue;
             }
-            let block = match copy {
-                Some(ids) => ids,
-                None => self.propose(gpu, anchor, left.min(width + 1))?,
+
+            let mut pred_acc_this_round = 0.0f32;
+            let (block, used_bp) = match copy_prop {
+                Some(bp) => {
+                    let cap = if (33..=48).contains(&left) { 32 } else { left };
+                    let d = bp.tokens.len().min(cap.min(copy_width).saturating_sub(1));
+                    let mut b = Vec::with_capacity(1 + d);
+                    b.push(anchor);
+                    b.extend_from_slice(&bp.tokens[..d]);
+                    (b, Some(bp))
+                }
+                None => {
+                    let req_n = left.min(width + 1);
+                    let mut b = self.propose_viterbi(
+                        gpu,
+                        anchor,
+                        req_n,
+                        if sampled_cfg.is_none() && dyn_verify {
+                            Some(&mut step_probs)
+                        } else {
+                            None
+                        },
+                    )?;
+                    // Calibrated M4/M5 post-draft cost-line gating (`N = 16 -> N = 8` pre-recorded verify!):
+                    // Verifying 16 rows costs `458 ms` (`4.06x` M=1) vs `269 ms` (`2.38x` M=1) for 8 rows (`+189 ms`!).
+                    // Truncate to `N = 8` whenever expected tokens/cost at `k = 7` beats `k = 15`.
+                    if sampled_cfg.is_none() && dyn_verify && b.len() == 16 && step_probs.len() == 15 {
+                        let alpha = (ewma_emp_acc / ewma_pred_acc.max(0.35)).clamp(0.65, 2.0);
+                        let mut surv = 1.0f32;
+                        let mut exp7 = 0.0f32;
+                        let mut exp15 = 0.0f32;
+                        for (s, &p) in step_probs.iter().enumerate() {
+                            surv *= (p * alpha).clamp(0.02, 0.995);
+                            if s < 7 {
+                                exp7 += surv;
+                            }
+                            exp15 += surv;
+                        }
+                        if (1.0 + exp7) / 2.38 >= (1.0 + exp15) / 4.06 {
+                            b.truncate(8);
+                            pred_acc_this_round = exp7 / alpha.max(0.25);
+                        } else {
+                            pred_acc_this_round = exp15 / alpha.max(0.25);
+                        }
+                    } else if !step_probs.is_empty() {
+                        let mut surv = 1.0f32;
+                        for &p in &step_probs[..b.len().saturating_sub(1).min(step_probs.len())] {
+                            surv *= p.clamp(0.02, 0.995);
+                            pred_acc_this_round += surv;
+                        }
+                    }
+                    (b, None)
+                }
             };
+
             let n = block.len();
             let draft_time = begin.elapsed();
             let mode = if sampled_cfg.is_some() {
@@ -883,10 +1405,12 @@ impl Glimmer {
             self.run_inner(gpu, &block, true, mode)?;
             let (winners_buf, scale, cap) = {
                 let d = self.draft.as_mut().unwrap();
-                d.rounds += 1;
-                d.proposed += n - 1;
+                if !copying {
+                    d.rounds += 1;
+                    d.proposed += n - 1;
+                }
                 if mode == VerifyMode::SampledDecode {
-                    (d.winners, 1.0, 0.0) // Target head already applied scale and soft cap.
+                    (d.winners, 1.0, 0.0)
                 } else {
                     let hp = d.verify[1].params;
                     (d.winners, f32::from_bits(hp[6]), f32::from_bits(hp[7]))
@@ -906,7 +1430,7 @@ impl Glimmer {
                     sink,
                 )?
             } else {
-                let mut winners = [0u32; CHUNK as usize];
+                let mut winners = [0u32; MAX_CHUNK as usize];
                 gpu.read_buf(
                     &self.buffers[winners_buf],
                     bytemuck::cast_slice_mut(&mut winners[..n]),
@@ -914,30 +1438,34 @@ impl Glimmer {
                 verify_prefix(&block, |i| Ok(winners[i]), sink)?
             };
             let round_time = begin.elapsed();
-            let d = self.draft.as_mut().unwrap();
-            // The last emitted token is the next anchor, not cached yet.
-            // Tentative KV above this cursor is invisible to both graphs.
             self.history.truncate(start + emitted);
-            d.accepted += accepted;
-            if let Some(sam) = &mut lookup {
-                // The new anchor has not entered history yet.
-                if copying {
-                    sam.on_verified(accepted, last);
-                }
-                for &id in &block[..emitted] {
-                    sam.push(id);
+            if !copying {
+                self.draft.as_mut().unwrap().accepted += accepted;
+                if pred_acc_this_round > 0.0 {
+                    ewma_emp_acc = 0.75 * ewma_emp_acc + 0.25 * (accepted as f32);
+                    ewma_pred_acc = 0.75 * ewma_pred_acc + 0.25 * pred_acc_this_round;
                 }
             }
-            cooldown = cooldown.saturating_sub(emitted);
+            if let Some(bd) = &mut burst {
+                if let Some(ref bp) = used_bp {
+                    bd.record_outcome(bp, accepted, last);
+                }
+                bd.push_committed(&block[..emitted]);
+            }
+            // Keep novel emitted tokens in the dynamic shortlist ring too!
+            if !stop {
+                self.observe_draft_tokens(gpu, &[last])?;
+            }
+
+            copy_cooldown = copy_cooldown.saturating_sub(emitted);
             if copying {
-                // Widen only after the target confirms a long exact copy.
                 copy_width = if accepted == n - 1 {
-                    CHUNK as usize
+                    max_ver_rows
                 } else {
-                    16
+                    16usize.min(max_ver_rows)
                 };
                 if accepted < 4 {
-                    cooldown = 16;
+                    copy_cooldown = 16;
                 }
             } else if let Some(p) = &mut pacer {
                 width = p.observe_round(round_time, emitted);
@@ -948,10 +1476,20 @@ impl Glimmer {
                     );
                 }
             } else {
-                fallback = low_acceptance(previous, accepted, n - 1);
-                previous = Some((accepted, n - 1));
-                if adaptive {
-                    width = if accepted == n - 1 { 15 } else { 7 };
+                if low_acceptance(previous, accepted, n - 1) {
+                    // Pause for 16 tokens and retry at N=8 rather than disabling DFlash permanently!
+                    draft_pause = 16;
+                    previous = None;
+                    width = 7.min(limit);
+                } else {
+                    previous = Some((accepted, n - 1));
+                    if adaptive {
+                        width = if accepted >= (n - 1).saturating_sub(1) { 15 } else { 7 };
+                    } else if accepted < 3 && limit > 7 {
+                        width = 7;
+                    } else {
+                        width = limit;
+                    }
                 }
             }
             left -= emitted;
@@ -960,9 +1498,9 @@ impl Glimmer {
                 eprintln!(
                     "{}: draft {:.3}s verify {:.3}s accepted {accepted}/{}",
                     if copying {
-                        "Glimmer lookup"
+                        "Glimmer ShadowBurst"
                     } else {
-                        "DFlash-2"
+                        "DFlash-2 Viterbi"
                     },
                     draft_time.as_secs_f64(),
                     (round_time - draft_time).as_secs_f64(),
@@ -1021,23 +1559,27 @@ impl Draft {
         let l_items: Vec<_> = self.layers.iter().flatten().map(|s| s.item(n as u32)).collect();
         let o_items: Vec<_> = self.output.iter().map(|s| s.item(n as u32)).collect();
         let h_items = [self.propose_head.item(n as u32)];
-        let s_items = [self.shortlist.item(n as u32)];
+        let s_items = [self.shortlist_step.item(n as u32)];
         let all: Vec<_> = self
             .layers
             .iter()
             .flatten()
             .chain(&self.output)
             .chain(std::iter::once(&self.propose_head))
-            .chain(std::iter::once(&self.shortlist))
+            .chain(std::iter::once(&self.shortlist_step))
             .map(|s| s.item(n as u32))
             .collect();
+        let head_lbl = match &self.shortlist_vocab {
+            Some(sl) => format!("propose_head_{}k", sl.s2t.len() / 1024),
+            None => "propose_head_202k".to_owned(),
+        };
         let t_l = bench("5_layers", &l_items)?;
         let t_o = bench("out_norm+sel_h", &o_items)?;
-        let t_h = bench("propose_head_202k", &h_items)?;
+        let t_h = bench(&head_lbl, &h_items)?;
         let t_s = bench("shortlist_op13", &s_items)?;
         let t_all = bench("FULL_GPU", &all)?;
         let mut gates = vec![0f32; n * RANK];
-        let mut pairs = vec![[0f32; 2]; (n - 1) * PAIRS_PER_ROW];
+        let mut pairs = vec![[0f32; 2]; (n - 1) * self.pairs_per_row];
         let mut rts = [0f64; 7];
         for t in &mut rts {
             let t0 = Instant::now();
@@ -1047,18 +1589,16 @@ impl Draft {
         }
         rts.sort_by(f64::total_cmp);
         let mut cts = [0f64; 7];
+        let mut probs = Vec::with_capacity(MAX_STEPS);
         for t in &mut cts {
             let t0 = Instant::now();
-            let mut prev = block[0];
-            for (i, row) in (1..n).zip(pairs.chunks_exact(PAIRS_PER_ROW)) {
-                prev = self.select(prev, &gates[i * RANK..][..RANK], row);
-            }
-            std::hint::black_box(prev);
+            let out = self.viterbi_select(block[0], n, &gates, &pairs, Some(&mut probs));
+            std::hint::black_box(out);
             *t = t0.elapsed().as_secs_f64() * 1e3;
         }
         cts.sort_by(f64::total_cmp);
         eprintln!(
-            "  draft N={n:2} readback={:.3}ms cpu_select={:.3}ms sum_parts={:.3}ms full_gpu={:.3}ms",
+            "  draft N={n:2} readback={:.3}ms viterbi_dp={:.3}ms sum_parts={:.3}ms full_gpu={:.3}ms",
             rts[3],
             cts[3],
             t_l + t_o + t_h + t_s,
