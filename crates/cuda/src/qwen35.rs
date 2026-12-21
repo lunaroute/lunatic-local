@@ -827,6 +827,7 @@ struct Q35PrefixSlot {
     mtp_primed: bool,
     d_conv_copy: DeviceBuffer,
     d_gdn_copy: DeviceBuffer,
+    d_mtp_h_last: Option<DeviceBuffer>,
     df_kv_copy: Option<crate::dflash::DFlashKvSnapshot>,
 }
 
@@ -878,6 +879,7 @@ pub struct Qwen35Cuda {
     mrope_delta: i32,
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
+    gpu_mtp_kv_tokens: Vec<u32>,
     mtp_kv_len: usize,
     // GPU prefix cache (PrefixCacheIndex priority/LRU + mode-decoupled tracking)
     prefix_slots: Vec<Q35PrefixSlot>,
@@ -1088,6 +1090,7 @@ impl Qwen35Cuda {
         } else {
             2usize
         };
+        let mtp_h_bytes = (full_cfg.n_embd as usize * 4).max(16);
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(Q35PrefixSlot {
@@ -1095,6 +1098,11 @@ impl Qwen35Cuda {
                 mtp_primed: false,
                 d_conv_copy: DeviceBuffer::alloc(&ctx, conv_slot_bytes)?,
                 d_gdn_copy: DeviceBuffer::alloc(&ctx, gdn_slot_bytes)?,
+                d_mtp_h_last: if has_mtp {
+                    Some(DeviceBuffer::alloc(&ctx, mtp_h_bytes)?)
+                } else {
+                    None
+                },
                 df_kv_copy: None,
             });
         }
@@ -1137,6 +1145,7 @@ impl Qwen35Cuda {
             mrope_delta: 0,
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
+            gpu_mtp_kv_tokens: Vec::new(),
             mtp_kv_len: 0,
             prefix_slots,
             next_prefix_evict: 0,
@@ -1257,6 +1266,7 @@ impl Qwen35Cuda {
         self.mrope_delta = 0;
         self.tok_hist.clear();
         self.gpu_kv_tokens.clear();
+        self.gpu_mtp_kv_tokens.clear();
         self.mtp_kv_len = 0;
         self.last_prefix_hit = 0;
         if let Some(df) = &mut self.dflash {
@@ -1313,7 +1323,7 @@ impl Qwen35Cuda {
                 let l = ps.tokens.len();
                 l > 0
                     && l < prompt.len()
-                    && (!need_mtp || ps.mtp_primed)
+                    && (!need_mtp || q35_slot_mtp_kv_valid(&ps.tokens, ps.mtp_primed, &self.gpu_mtp_kv_tokens))
                     && (!need_df || ps.df_kv_copy.as_ref().is_some_and(|s| s.pos >= l))
                     && prompt[..l] == ps.tokens[..l]
                     && self.gpu_kv_tokens.len() >= l
@@ -1361,13 +1371,31 @@ impl Qwen35Cuda {
             });
         let exact_same = self.prefix_slots[slot_idx].tokens.len() == len
             && self.prefix_slots[slot_idx].tokens == self.tok_hist;
-        let prev_mtp = exact_same && self.prefix_slots[slot_idx].mtp_primed;
-        if !exact_same {
+        let prev_mtp = exact_same
+            && q35_slot_mtp_kv_valid(
+                &self.prefix_slots[slot_idx].tokens,
+                self.prefix_slots[slot_idx].mtp_primed,
+                &self.gpu_mtp_kv_tokens,
+            );
+        let live_mtp_ok = self.has_mtp
+            && self.mtp_kv_len + 1 >= len
+            && self.gpu_mtp_kv_tokens.len() >= len
+            && self.gpu_mtp_kv_tokens[..len] == self.tok_hist[..len];
+        let new_mtp_primed = prev_mtp || live_mtp_ok;
+        let need_mtp_h_copy = self.prefix_slots[slot_idx].d_mtp_h_last.is_some()
+            && (!exact_same || (new_mtp_primed && !prev_mtp));
+        if !exact_same || need_mtp_h_copy {
             self.ctx.bind()?;
-            let src_conv = self.d_conv_state.ptr() + (self.live_slot * self.conv_slot_bytes) as u64;
-            let src_gdn = self.d_gdn_state.ptr() + (self.live_slot * self.gdn_slot_bytes) as u64;
-            copy_dtod_async(self.prefix_slots[slot_idx].d_conv_copy.ptr(), src_conv, self.conv_slot_bytes, &self.stream)?;
-            copy_dtod_async(self.prefix_slots[slot_idx].d_gdn_copy.ptr(), src_gdn, self.gdn_slot_bytes, &self.stream)?;
+            if !exact_same {
+                let src_conv = self.d_conv_state.ptr() + (self.live_slot * self.conv_slot_bytes) as u64;
+                let src_gdn = self.d_gdn_state.ptr() + (self.live_slot * self.gdn_slot_bytes) as u64;
+                copy_dtod_async(self.prefix_slots[slot_idx].d_conv_copy.ptr(), src_conv, self.conv_slot_bytes, &self.stream)?;
+                copy_dtod_async(self.prefix_slots[slot_idx].d_gdn_copy.ptr(), src_gdn, self.gdn_slot_bytes, &self.stream)?;
+            }
+            if let Some(ref dst_h) = self.prefix_slots[slot_idx].d_mtp_h_last.as_ref().filter(|_| need_mtp_h_copy) {
+                let e = self.full_cfg.n_embd as usize;
+                copy_dtod_async(dst_h.ptr(), self.scratch.d_mtp_last_h.ptr(), e * 4, &self.stream)?;
+            }
             self.stream.synchronize()?;
         }
         let df_snap = match &self.dflash {
@@ -1380,8 +1408,9 @@ impl Qwen35Cuda {
             ps.tokens.extend_from_slice(&self.tok_hist);
         }
         // `prefill`'s MTP priming loop runs `for j in 0..m-1`, and `run_mtp_step` sets
-        // `mtp_kv_len = pos + 1`, so a fully primed prompt of length `len` leaves `mtp_kv_len == len - 1`.
-        ps.mtp_primed = prev_mtp || self.mtp_kv_len + 1 >= len;
+        // `mtp_kv_len = pos + 1`, so a fully primed prompt of length `len` leaves `mtp_kv_len == len - 1`
+        // and `gpu_mtp_kv_tokens[..len] == tok_hist[..len]`.
+        ps.mtp_primed = new_mtp_primed;
         ps.df_kv_copy = df_snap;
         Ok(())
     }
@@ -1407,8 +1436,12 @@ impl Qwen35Cuda {
                 had_kv_evicted = true;
                 continue;
             }
-            if need_mtp && !ps.mtp_primed {
-                had_mode_mismatch = true;
+            if need_mtp && !q35_slot_mtp_kv_valid(&ps.tokens, ps.mtp_primed, &self.gpu_mtp_kv_tokens) {
+                if ps.mtp_primed {
+                    had_kv_evicted = true;
+                } else {
+                    had_mode_mismatch = true;
+                }
                 continue;
             }
             if best.map(|(_, bl)| l > bl).unwrap_or(true) {
@@ -1428,9 +1461,18 @@ impl Qwen35Cuda {
             self.clear_live_state()?;
             return Ok(0);
         };
+        let mtp_valid = q35_slot_mtp_kv_valid(
+            &self.prefix_slots[si].tokens,
+            self.prefix_slots[si].mtp_primed,
+            &self.gpu_mtp_kv_tokens,
+        );
         self.ctx.bind()?;
         copy_dtod_async(self.d_conv_state.ptr(), self.prefix_slots[si].d_conv_copy.ptr(), self.conv_slot_bytes, &self.stream)?;
         copy_dtod_async(self.d_gdn_state.ptr(), self.prefix_slots[si].d_gdn_copy.ptr(), self.gdn_slot_bytes, &self.stream)?;
+        if let Some(ref src_h) = self.prefix_slots[si].d_mtp_h_last {
+            let e = self.full_cfg.n_embd as usize;
+            copy_dtod_async(self.scratch.d_mtp_last_h.ptr(), src_h.ptr(), e * 4, &self.stream)?;
+        }
         if let (Some(df), Some(snap)) = (&mut self.dflash, self.prefix_slots[si].df_kv_copy.as_ref()) {
             df.dflash.restore_kv(&self.stream, snap)?;
         }
@@ -1439,9 +1481,9 @@ impl Qwen35Cuda {
         self.tok_hist.clear();
         self.tok_hist.extend_from_slice(&prompt[..l]);
         self.gpu_kv_tokens.truncate(l);
-        // Preserve valid MTP KV prefix on restore instead of clearing!
-        // A primed slot guarantees `l - 1` MTP KV entries (the pair convention of the priming loop).
-        self.mtp_kv_len = if self.prefix_slots[si].mtp_primed {
+        // Preserve valid MTP KV prefix on restore only when `d_mtp_kv_cache` still matches `ps.tokens`.
+        // A primed slot guarantees `l - 1` MTP KV entries (`0..l-1`), plus `d_mtp_last_h` row 0 = `h[l-1]`.
+        self.mtp_kv_len = if mtp_valid {
             l.saturating_sub(1)
         } else {
             0
@@ -2265,6 +2307,7 @@ impl Qwen35Cuda {
         // Wait: `gpu.rs` chains `t_h_nextn = RMS(post_ffn, shared_head_norm)`. Since `d_mtp_h` holds `post_ffn`, for multi-step
         // chaining (`n_draft >= 2`), normalize `d_mtp_h` in-place via `d_xn_bf16` if needed; for `n_draft = 1`, `d_mtp_h` is unused.
         self.mtp_kv_len = pos + 1;
+        record_q35_mtp_kv_step(&mut self.gpu_mtp_kv_tokens, &self.tok_hist, pos, tok);
         if !compute_head {
             self.stream.synchronize()?;
             return Ok(0);
@@ -2313,10 +2356,17 @@ impl Qwen35Cuda {
 
     pub fn prefill(&mut self, ids: &[u32], with_mtp: bool) -> Result<u32> {
         ensure!(!ids.is_empty(), "empty prefill prompt");
-        ensure!(self.tok_hist.len() + ids.len() <= self.ctx_cap, "prompt exceeds ctx_cap {}", self.ctx_cap);
+        let pos0_init = self.tok_hist.len();
+        ensure!(pos0_init + ids.len() <= self.ctx_cap, "prompt exceeds ctx_cap {}", self.ctx_cap);
         self.ctx.bind()?;
 
-        let use_mtp = with_mtp && self.has_mtp;
+        let use_mtp = with_mtp && self.has_mtp && (pos0_init == 0 || self.mtp_kv_len + 1 == pos0_init);
+        // After restoring an MTP-primed prefix of length `l = pos0_init > 0`, MTP KV slots `0..l-1`
+        // are intact and `d_mtp_last_h` row 0 holds `restored_h_last = h[l-1]`. Prime boundary slot
+        // `l - 1` with `(ids[0], restored_h_last)` BEFORE trunk launch / `d_mtp_last_h` update.
+        if q35_needs_boundary_mtp_prime(use_mtp, pos0_init, self.mtp_kv_len) {
+            let _ = self.run_mtp_step(ids[0], self.scratch.d_mtp_last_h.ptr(), pos0_init - 1, false)?;
+        }
         let has_df = self.dflash.is_some();
         let mut off = 0usize;
         while off < ids.len() {
@@ -2339,9 +2389,9 @@ impl Qwen35Cuda {
                 df.dflash.commit_taps_async(&self.kernels, &self.stream, pos0, 0, m)?;
             }
             self.stream.synchronize()?;
-            if is_last && self.has_mtp {
-                // The first MTP draft reads `d_mtp_last_h` row 0 as `h[N-1]`; keep that row alone there so the
-                // prefill layout matches the `verify_batch` layout (row i = h[pos0+i], read at `pos0 = pos-1`).
+            if self.has_mtp {
+                // Keep `d_mtp_last_h` row 0 = `h[pos0+m-1]` across both final and interior chunks so
+                // any `save_prefix_ckpt` (and the initial MTP draft at `N-1`) snapshots the exact tail `h`.
                 let e = self.full_cfg.n_embd as usize;
                 let src = self.scratch.d_h.ptr() + ((m - 1) * e * 4) as u64;
                 copy_dtod_async(self.scratch.d_mtp_last_h.ptr(), src, e * 4, &self.stream)?;
@@ -2697,6 +2747,7 @@ impl Qwen35Cuda {
         }
         // Invalidate KV prefix-cache tracking for multimodal prompts and record exact M-RoPE decode delta
         self.gpu_kv_tokens.clear();
+        self.gpu_mtp_kv_tokens.clear();
         self.mrope_delta = total as i32 - rpos as i32;
 
         let mut next_tok = 0u32;
@@ -3014,7 +3065,7 @@ impl Qwen35Cuda {
         n_draft: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        if !self.has_mtp || n_draft == 0 {
+        if !self.has_mtp || n_draft == 0 || !(self.tok_hist.is_empty() || self.mtp_kv_len + 1 == self.tok_hist.len()) {
             return self.generate_stream(prompt, max_new, None, sink);
         }
         let nd = n_draft.min(1); // clean exact 1-draft verified loop (zero chain drift!)
@@ -3094,5 +3145,100 @@ impl Qwen35Cuda {
         }
         let _ = self.save_generation_prefix();
         Ok(stats)
+    }
+}
+
+fn record_q35_mtp_kv_step(
+    gpu_mtp_kv_tokens: &mut Vec<u32>,
+    tok_hist: &[u32],
+    pos: usize,
+    tok_next: u32,
+) {
+    if pos == 0 {
+        gpu_mtp_kv_tokens.clear();
+        if let Some(&t0) = tok_hist.first() {
+            gpu_mtp_kv_tokens.push(t0);
+            gpu_mtp_kv_tokens.push(tok_next);
+        }
+    } else if gpu_mtp_kv_tokens.len() >= pos + 1
+        && tok_hist.len() >= pos + 1
+        && gpu_mtp_kv_tokens[..=pos] == tok_hist[..=pos]
+    {
+        gpu_mtp_kv_tokens.truncate(pos + 1);
+        gpu_mtp_kv_tokens.push(tok_next);
+    } else if gpu_mtp_kv_tokens.len() > pos + 1 {
+        gpu_mtp_kv_tokens.truncate(pos + 1);
+    }
+}
+
+#[inline]
+fn q35_slot_mtp_kv_valid(slot_tokens: &[u32], slot_mtp_primed: bool, gpu_mtp_kv_tokens: &[u32]) -> bool {
+    let l = slot_tokens.len();
+    slot_mtp_primed
+        && l > 0
+        && gpu_mtp_kv_tokens.len() >= l
+        && gpu_mtp_kv_tokens[..l] == slot_tokens[..l]
+}
+
+#[inline]
+fn q35_needs_boundary_mtp_prime(use_mtp: bool, pos0: usize, mtp_kv_len: usize) -> bool {
+    use_mtp && pos0 > 0 && mtp_kv_len + 1 == pos0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen35_mtp_kv_token_shadow_guards_foreign_kv_and_tracks_boundary_prime() {
+        let mut gpu_mtp_kv = Vec::new();
+        let p: Vec<u32> = (100..120).collect(); // len = 20
+
+        // Cold prefill of `p` primes slots `0..19` (`j = 0..19`, pairing `(p[j+1], h[j])`).
+        for j in 0..p.len() - 1 {
+            record_q35_mtp_kv_step(&mut gpu_mtp_kv, &p, j, p[j + 1]);
+        }
+        assert_eq!(gpu_mtp_kv, p);
+        assert!(q35_slot_mtp_kv_valid(&p, true, &gpu_mtp_kv));
+        assert!(!q35_slot_mtp_kv_valid(&p, false, &gpu_mtp_kv));
+
+        // Unrelated MTP request `q` overwrites `d_mtp_kv_cache` from `pos = 0`.
+        // Even if a later non-MTP request re-populates trunk KV for `p`, `d_mtp_kv_cache` holds `q`,
+        // so `q35_slot_mtp_kv_valid(&p, true, &gpu_mtp_kv)` MUST be false!
+        let q: Vec<u32> = (500..516).collect();
+        for j in 0..q.len() - 1 {
+            record_q35_mtp_kv_step(&mut gpu_mtp_kv, &q, j, q[j + 1]);
+        }
+        assert!(!q35_slot_mtp_kv_valid(&p, true, &gpu_mtp_kv));
+        assert!(q35_slot_mtp_kv_valid(&q, true, &gpu_mtp_kv));
+
+        // Re-prime `p` (len 20), then restore a 16-token prefix `p[..16]` (`mtp_kv_len = 15`) and
+        // prefill divergent suffix `suf = [901, 902, 903]`.
+        gpu_mtp_kv.clear();
+        for j in 0..p.len() - 1 {
+            record_q35_mtp_kv_step(&mut gpu_mtp_kv, &p, j, p[j + 1]);
+        }
+        let mut hist = p[..16].to_vec();
+        let mtp_kv_len = 15usize;
+        assert!(q35_needs_boundary_mtp_prime(true, hist.len(), mtp_kv_len));
+        assert!(!q35_needs_boundary_mtp_prime(false, hist.len(), mtp_kv_len));
+        assert!(!q35_needs_boundary_mtp_prime(true, 0, 0));
+
+        let suf = [901u32, 902, 903];
+        // Boundary slot `l - 1 = 15` primed BEFORE trunk launch extends `hist`!
+        record_q35_mtp_kv_step(&mut gpu_mtp_kv, &hist, hist.len() - 1, suf[0]);
+        hist.extend_from_slice(&suf);
+        for j in 0..suf.len() - 1 {
+            record_q35_mtp_kv_step(&mut gpu_mtp_kv, &hist, 16 + j, suf[j + 1]);
+        }
+        assert_eq!(gpu_mtp_kv, hist);
+        // Full 19-token warm turn is valid, 16-token shared prefix is still valid, old 20-token `p` is invalidated!
+        assert!(q35_slot_mtp_kv_valid(&hist, true, &gpu_mtp_kv));
+        assert!(q35_slot_mtp_kv_valid(&p[..16], true, &gpu_mtp_kv));
+        assert!(!q35_slot_mtp_kv_valid(&p, true, &gpu_mtp_kv));
+
+        // `reset()` clears `gpu_mtp_kv`, invalidating all MTP claims.
+        gpu_mtp_kv.clear();
+        assert!(!q35_slot_mtp_kv_valid(&hist, true, &gpu_mtp_kv));
     }
 }

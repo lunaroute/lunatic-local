@@ -301,6 +301,7 @@ enum Q4Rank1Cmd {
     },
     SavePrefixCkpt {
         with_mtp: bool,
+        kind: prefix_cache::AnchorKind,
     },
     ReadLocalLogits,
     GenerateGreedy {
@@ -437,8 +438,8 @@ impl Tp2Qwen4 {
                         Q4Rank1Cmd::RestorePrefixOrReset { prompt, need_mtp } => {
                             rank1.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q4Rank1Ack::Ok)
                         }
-                        Q4Rank1Cmd::SavePrefixCkpt { with_mtp } => {
-                            rank1.save_prefix_ckpt(with_mtp).map(|()| Q4Rank1Ack::Ok)
+                        Q4Rank1Cmd::SavePrefixCkpt { with_mtp, kind } => {
+                            rank1.save_prefix_ckpt_kind(with_mtp, kind, true).map(|()| Q4Rank1Ack::Ok)
                         }
                         Q4Rank1Cmd::ReadLocalLogits => {
                             rank1.read_local_logits().map(Q4Rank1Ack::Logits)
@@ -652,8 +653,12 @@ impl Tp2Qwen4 {
         let _ = r0?;
         let logits0 = self.read_full_logits()?;
         let mut next_tok = sample_host_logits(&logits0, cfg, &mut rng);
-        self.cmd_tx.send(Q4Rank1Cmd::SavePrefixCkpt { with_mtp: false })?;
-        let _ = self.rank0.save_prefix_ckpt(false);
+        let prompt_end_len = self.rank0.pos();
+        self.cmd_tx.send(Q4Rank1Cmd::SavePrefixCkpt {
+            with_mtp: false,
+            kind: prefix_cache::AnchorKind::PromptEnd,
+        })?;
+        let _ = self.rank0.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::PromptEnd, true);
         let _ = self.wait_ok();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
@@ -674,9 +679,14 @@ impl Tp2Qwen4 {
             next_tok = sample_host_logits(&l0, cfg, &mut rng);
             pos += 1;
         }
-        self.cmd_tx.send(Q4Rank1Cmd::SavePrefixCkpt { with_mtp: false })?;
-        let _ = self.rank0.save_prefix_ckpt(false);
-        let _ = self.wait_ok();
+        if self.rank0.pos() > prompt_end_len {
+            self.cmd_tx.send(Q4Rank1Cmd::SavePrefixCkpt {
+                with_mtp: false,
+                kind: prefix_cache::AnchorKind::GenEnd,
+            })?;
+            let _ = self.rank0.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::GenEnd, true);
+            let _ = self.wait_ok();
+        }
         Ok(stats)
     }
 }
@@ -1135,11 +1145,12 @@ enum Q4PpCmd {
     PrimePrefix { prefix: Vec<u32>, ephemeral: bool },
     SetPromptHints { hints: prefix_cache::PromptHints },
     RestorePrefixOrReset { prompt: Vec<u32>, need_mtp: bool },
-    SavePrefixCkpt { with_mtp: bool },
+    SavePrefixCkpt { with_mtp: bool, kind: prefix_cache::AnchorKind },
     ReadLocalLogits,
     CommitNonLast { toks: Vec<u32>, pos: usize },
     MtpDraftInitial { next_tok: u32, pos: usize, k_draft: usize },
     MtpPostCommitAndDraft { kept_toks: Vec<u32>, bonus: u32, pos_prev: usize, mtp_kv_has_block0: bool, k_run: usize },
+    StageMtpPrevH { res_slot: usize },
     MtpTailSync { tok: u32, pos: usize },
     EvalLogitsMm { segs: Vec<OwnedSegment> },
     PrefillMm { segs: Vec<OwnedSegment> },
@@ -1264,8 +1275,8 @@ impl PpTpQwen4 {
                                 Q4PpCmd::RestorePrefixOrReset { prompt, need_mtp } => {
                                     runner.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q4PpAck::Ok)
                                 }
-                                Q4PpCmd::SavePrefixCkpt { with_mtp } => {
-                                    runner.save_prefix_ckpt(with_mtp).map(|()| Q4PpAck::Ok)
+                                Q4PpCmd::SavePrefixCkpt { with_mtp, kind } => {
+                                    runner.save_prefix_ckpt_kind(with_mtp, kind, true).map(|()| Q4PpAck::Ok)
                                 }
                                 Q4PpCmd::ReadLocalLogits => {
                                     runner.read_local_logits().map(Q4PpAck::Logits)
@@ -1278,6 +1289,9 @@ impl PpTpQwen4 {
                                 }
                                 Q4PpCmd::MtpPostCommitAndDraft { kept_toks, bonus, pos_prev, mtp_kv_has_block0, k_run } => {
                                     runner.pp_post_commit_and_draft(&kept_toks, bonus, pos_prev, mtp_kv_has_block0, k_run).map(|_| Q4PpAck::Ok)
+                                }
+                                Q4PpCmd::StageMtpPrevH { res_slot } => {
+                                    runner.stage_mtp_prev_h(res_slot).map(|()| Q4PpAck::Ok)
                                 }
                                 Q4PpCmd::MtpTailSync { tok, pos } => {
                                     runner.sync_mtp_tail_token(tok, pos).map(|()| Q4PpAck::Ok)
@@ -1383,14 +1397,15 @@ impl PpTpQwen4 {
         Ok(l0)
     }
 
-    fn save_prefix_ckpt_all(&mut self, with_mtp: bool) -> Result<()> {
+    fn save_prefix_ckpt_all(&mut self, with_mtp: bool, kind: prefix_cache::AnchorKind) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
         if let Err(e) = self.send_all(|s, _| Q4PpCmd::SavePrefixCkpt {
             with_mtp: with_mtp && s + 1 == self.pp_stages,
+            kind,
         }) {
             first_err = Some(e);
         }
-        if let Err(e) = self.lead.save_prefix_ckpt(with_mtp) {
+        if let Err(e) = self.lead.save_prefix_ckpt_kind(with_mtp, kind, true) {
             if first_err.is_none() {
                 first_err = Some(e);
             }
@@ -1445,7 +1460,8 @@ impl PpTpQwen4 {
             let logits = self.read_full_logits()?;
             sample_host_logits(&logits, cfg, &mut rng)
         };
-        self.save_prefix_ckpt_all(false)?;
+        let prompt_end_len = self.lead.pos();
+        self.save_prefix_ckpt_all(false, prefix_cache::AnchorKind::PromptEnd)?;
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         let mut pos = self.lead.pos();
@@ -1479,7 +1495,9 @@ impl PpTpQwen4 {
             stats.rounds += 1;
             pos += 1;
         }
-        self.save_prefix_ckpt_all(false)?;
+        if self.lead.pos() > prompt_end_len {
+            self.save_prefix_ckpt_all(false, prefix_cache::AnchorKind::GenEnd)?;
+        }
         Ok(stats)
     }
 
@@ -1531,7 +1549,8 @@ impl PpTpQwen4 {
             self.wait_all_ok()?;
             r0?
         };
-        self.save_prefix_ckpt_all(true)?;
+        let prompt_end_len = self.lead.pos();
+        self.save_prefix_ckpt_all(true, prefix_cache::AnchorKind::PromptEnd)?;
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         if max_new == 0 || !sink(next_tok) {
@@ -1539,13 +1558,13 @@ impl PpTpQwen4 {
         }
         let mut emitted = 1usize;
         let mut pos = self.lead.pos();
-        if emitted >= max_new || pos + m_max > self.lead.ctx_cap {
+        if emitted >= max_new || pos >= self.lead.ctx_cap {
             return Ok(stats);
         }
 
-        // Initial MTP draft on Stage PP-1 (overlapped with nothing yet, zero traffic on Stages 0..PP-2)
-        let td0 = std::time::Instant::now();
-        let mut pending_drafts = {
+        // Initial MTP draft on Stage PP-1 when a full spec batch still fits in `ctx_cap`
+        let mut pending_drafts = if pos + m_max <= self.lead.ctx_cap {
+            let td0 = std::time::Instant::now();
             if tp_mtp {
                 if let Some(peer) = self.last_stage_peer() {
                     peer.tx.send(Q4PpCmd::MtpDraftInitial { next_tok, pos, k_draft: k_base })?;
@@ -1567,9 +1586,11 @@ impl PpTpQwen4 {
             };
             let d = r0?;
             r1?;
+            stats.draft_secs += td0.elapsed().as_secs_f64();
             d
+        } else {
+            Vec::new()
         };
-        stats.draft_secs += td0.elapsed().as_secs_f64();
         let mut mtp_kv_has_block0 = true;
         let mut stopped = false;
         let mut last_kept = 0usize;
@@ -1723,8 +1744,28 @@ impl PpTpQwen4 {
         if last_kept > 0 {
             // `run_mtp_step` pairs slot `pos` with `h[pos-1]` from `d_mtp_h_in`; a post-verify
             // draft chain of >= 2 tokens leaves the MTP's own hidden there, so re-stage the
-            // trunk residual row of the last kept token.
-            self.lead.stage_mtp_prev_h(last_kept - 1)?;
+            // trunk residual row of the last kept token on both TP ranks of the last PP stage.
+            if tp_mtp {
+                if let Some(peer) = self.last_stage_peer() {
+                    peer.tx.send(Q4PpCmd::StageMtpPrevH { res_slot: last_kept - 1 })?;
+                }
+            }
+            let r0 = self.lead.stage_mtp_prev_h(last_kept - 1);
+            let r1: Result<()> = if tp_mtp {
+                if let Some(peer) = self.last_stage_peer() {
+                    match peer.rx.recv() {
+                        Ok(Q4PpAck::Err(e)) => Err(anyhow::anyhow!("Qwen4 PP MTP peer error: {e}")),
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(anyhow::anyhow!("Qwen4 PP MTP peer disconnected: {e}")),
+                    }
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            };
+            r0?;
+            r1?;
         }
         while !stopped && emitted < max_new && pos < self.lead.ctx_cap {
             let tv = std::time::Instant::now();
@@ -1771,7 +1812,9 @@ impl PpTpQwen4 {
             emitted += 1;
             next_tok = pred;
         }
-        self.save_prefix_ckpt_all(true)?;
+        if self.lead.pos() > prompt_end_len {
+            self.save_prefix_ckpt_all(true, prefix_cache::AnchorKind::GenEnd)?;
+        }
         Ok(stats)
     }
 }
@@ -3555,7 +3598,7 @@ impl CudaEngine {
                     out.push(t);
                     sink(t)
                 };
-                let stats = if greedy && runner.has_dflash() {
+                let stats = if greedy && runner.has_dflash() && runner.dflash_is_synced() {
                     runner.generate_stream_dflash(ids, max_new, &mut wrapped)?
                 } else if greedy && runner.has_mtp && *n_draft > 0 {
                     runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
@@ -3582,7 +3625,7 @@ impl CudaEngine {
                     return Ok((out, stats));
                 }
                 let gate = Arc::new(TpSinkGate::new());
-                if tp.rank0.has_dflash() {
+                if tp.rank0.has_dflash() && tp.rank0.dflash_is_synced() {
                     let draft_sync = Arc::new(TpDraftSync::new());
                     if let Ok(mut g) = tp.active_draft_sync.lock() {
                         *g = Some(Arc::clone(&draft_sync));

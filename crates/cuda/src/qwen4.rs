@@ -3039,6 +3039,9 @@ impl Qwen4Cuda {
         };
 
         let weights = Qwen4Weights::load(&ctx, g, sc, &full_cfg, &full_cfg, None, 0, 1, false, load_mtp, ext_mtp)?;
+        let unique_pinned_embed_bytes = sum_unique_host_mapped_bytes([&weights.embed_w]);
+        let per_rank_host_budget =
+            crate::runtime::host_prefix_cache_budget_bytes_net(1, unique_pinned_embed_bytes);
         let pp = PpStageSpec::single(full_cfg.n_layer() as usize);
         Self::finish_open(
             dev,
@@ -3057,6 +3060,7 @@ impl Qwen4Cuda {
             pp,
             free_before,
             total_vram,
+            per_rank_host_budget,
         )
     }
 
@@ -3152,6 +3156,9 @@ impl Qwen4Cuda {
             None => (None, None),
         };
 
+        let unique_pinned_embed_bytes = sum_unique_host_mapped_bytes([&w0.embed_w, &w1.embed_w]);
+        let per_rank_host_budget =
+            crate::runtime::host_prefix_cache_budget_bytes_net(2, unique_pinned_embed_bytes);
         let pp = PpStageSpec::single(full_cfg.n_layer() as usize);
         let r0 = Self::finish_open(
             devices[0],
@@ -3170,6 +3177,7 @@ impl Qwen4Cuda {
             pp.clone(),
             free0_before,
             cluster_total_vram,
+            per_rank_host_budget,
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -3188,6 +3196,7 @@ impl Qwen4Cuda {
             pp,
             free1_before,
             cluster_total_vram,
+            per_rank_host_budget,
         )?;
         Ok((r0, r1, comm))
     }
@@ -3399,11 +3408,24 @@ impl Qwen4Cuda {
             && distinct_stage_devs
             && std::env::var("LUNATIC_PARALLEL_LOAD").ok().as_deref() != Some("0");
 
-        let mut stages_out: Vec<Vec<Qwen4Cuda>> = Vec::with_capacity(pp_stages);
+        struct LoadedPpRank {
+            dev: Device,
+            sm: Sm,
+            ctx: Context,
+            stream: Stream,
+            kernels: Kernels,
+            w: Qwen4Weights,
+            rank_ple: Option<CudaPleStore>,
+            tp_ep: Option<TpRankEndpoints>,
+            pp_spec: PpStageSpec,
+            free_b: usize,
+        }
+
+        let mut flat_loaded: Vec<LoadedPpRank> = Vec::with_capacity(world_size);
         if use_parallel_load {
             // Spawn 1 loader thread per GPU rank (`pp_stages * tp_size`, e.g. 6 threads on PP=3xTP=2!)
             // so all GPUs stream concurrently over PCIe (~2x faster startup for TP=2!).
-            let mut rank_results: Vec<Option<Result<Qwen4Cuda>>> = (0..world_size).map(|_| None).collect();
+            let mut rank_results: Vec<Option<Result<LoadedPpRank>>> = (0..world_size).map(|_| None).collect();
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(world_size);
                 for (s, row) in stage_ctxs.into_iter().enumerate() {
@@ -3424,7 +3446,7 @@ impl Qwen4Cuda {
                         let pp_out = pp_out_row[r].clone();
                         handles.push((
                             global_rank,
-                            scope.spawn(move || -> Result<Qwen4Cuda> {
+                            scope.spawn(move || -> Result<LoadedPpRank> {
                                 ctx.bind()?;
                                 let ple_sharded_k = pp_stages == 1 && tp_size == 2 && want_dist_vram_ple;
                                 let w = Qwen4Weights::load_stage(
@@ -3471,24 +3493,18 @@ impl Qwen4Cuda {
                                     world_size,
                                 };
                                 let tp_ep = tp_comm_ref.map(|c| c.endpoints[r].clone());
-                                Self::finish_open(
+                                Ok(LoadedPpRank {
                                     dev,
                                     sm,
                                     ctx,
                                     stream,
                                     kernels,
-                                    full_cfg_ref.clone(),
-                                    local_cfg_ref.clone(),
                                     w,
                                     rank_ple,
-                                    ctx_len,
-                                    eff_chunk,
-                                    batch_m,
                                     tp_ep,
                                     pp_spec,
                                     free_b,
-                                    min_total_vram,
-                                )
+                                })
                             }),
                         ));
                     }
@@ -3501,17 +3517,8 @@ impl Qwen4Cuda {
                     rank_results[gr] = Some(res);
                 }
             });
-            let mut flat = Vec::with_capacity(world_size);
             for res in rank_results {
-                flat.push(res.unwrap()?);
-            }
-            let mut it = flat.into_iter();
-            for _ in 0..pp_stages {
-                let mut row = Vec::with_capacity(tp_size);
-                for _ in 0..tp_size {
-                    row.push(it.next().unwrap());
-                }
-                stages_out.push(row);
+                flat_loaded.push(res.unwrap()?);
             }
             g.advise_dontneed();
             sc.advise_dontneed_all();
@@ -3521,7 +3528,6 @@ impl Qwen4Cuda {
                 let (l0, l1) = layer_ranges[s];
                 let is_first = s == 0;
                 let is_last = s + 1 == pp_stages;
-                let mut stage_ranks = Vec::with_capacity(tp_size);
                 for (r, (dev, sm, ctx, stream, kernels, free_b, _total_b)) in row.into_iter().enumerate() {
                     let global_rank = s * tp_size + r;
                     let ple_sharded_k = pp_stages == 1 && tp_size == 2 && want_dist_vram_ple;
@@ -3574,28 +3580,55 @@ impl Qwen4Cuda {
                         world_size,
                     };
                     let tp_ep = if tp_size == 2 { Some(tp_comms[s].endpoints[r].clone()) } else { None };
-                    let eng = Self::finish_open(
+                    flat_loaded.push(LoadedPpRank {
                         dev,
                         sm,
                         ctx,
                         stream,
                         kernels,
-                        full_cfg.clone(),
-                        local_cfg.clone(),
                         w,
                         rank_ple,
-                        ctx_len,
-                        eff_chunk,
-                        batch_m,
                         tp_ep,
                         pp_spec,
                         free_b,
-                        min_total_vram,
-                    )?;
-                    stage_ranks.push(eng);
+                    });
                 }
-                stages_out.push(stage_ranks);
             }
+        }
+
+        let unique_pinned_embed_bytes =
+            sum_unique_host_mapped_bytes(flat_loaded.iter().map(|r| &r.w.embed_w));
+        let per_rank_host_budget =
+            crate::runtime::host_prefix_cache_budget_bytes_net(world_size, unique_pinned_embed_bytes);
+        let mut stages_out: Vec<Vec<Qwen4Cuda>> = Vec::with_capacity(pp_stages);
+        let mut it = flat_loaded.into_iter();
+        for _ in 0..pp_stages {
+            let mut stage_ranks = Vec::with_capacity(tp_size);
+            for _ in 0..tp_size {
+                let item = it.next().unwrap();
+                item.ctx.bind()?;
+                let eng = Self::finish_open(
+                    item.dev,
+                    item.sm,
+                    item.ctx,
+                    item.stream,
+                    item.kernels,
+                    full_cfg.clone(),
+                    local_cfg.clone(),
+                    item.w,
+                    item.rank_ple,
+                    ctx_len,
+                    eff_chunk,
+                    batch_m,
+                    item.tp_ep,
+                    item.pp_spec,
+                    item.free_b,
+                    min_total_vram,
+                    per_rank_host_budget,
+                )?;
+                stage_ranks.push(eng);
+            }
+            stages_out.push(stage_ranks);
         }
 
         Ok(Qwen4PpBundle {
@@ -3652,6 +3685,7 @@ impl Qwen4Cuda {
         pp: PpStageSpec,
         free_before: usize,
         cluster_total_vram: usize,
+        per_rank_host_budget: usize,
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
             let _ = head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
@@ -3783,33 +3817,16 @@ impl Qwen4Cuda {
             (trunk_b + mtp_b + pool_b).max(256)
         };
         let n_vram_slots = crate::runtime::default_prefix_slots(cluster_total_vram, ctx_aligned);
-        let tp_div = if tp_ep.is_some() { 2 } else { 1 } * pp.pp_stages.max(1);
-        // A host-mapped `token_embd` is pinned outside the Tier-2 allowance but inside the same
-        // cgroup charge, so subtract this rank's pinned tables from the derived budget.
-        let pinned_embed_bytes = if weights.embed_w.is_host_mapped() {
-            weights.embed_w.len()
-        } else {
-            0
-        };
-        let host_budget = crate::runtime::host_prefix_cache_budget_bytes_net(tp_div, pinned_embed_bytes);
-        let n_host_slots = if let Ok(v) = std::env::var("LUNATIC_HOST_PREFIX_SLOTS") {
-            v.trim().parse::<usize>().unwrap_or(0).min(32)
-        } else if host_budget > 0 && anchor_host_bytes > 0 {
-            ((host_budget * 2 / 5) / anchor_host_bytes).min(12)
-        } else {
-            0
-        };
-        let kv_budget = host_budget.saturating_sub(n_host_slots * anchor_host_bytes);
-        let max_kv_pages = if page_bytes > 0 { kv_budget / page_bytes } else { 0 };
-        let (n_conv_banks, has_base_bank, host_bank_max_tokens) = if max_kv_pages >= 4 {
-            let n_cb = if max_kv_pages >= 48 { 3 } else { 2 };
-            // `n_total_banks == n_cb + 1` (the dedicated base bank is always present here), and each
-            // bank may grow to `per_bank_pages`, so the whole allowance must fit in `max_kv_pages`.
-            let per_bank_pages = (max_kv_pages / (n_cb + 1)).max(1);
-            (n_cb, true, (per_bank_pages * Q4_HOST_KV_PAGE_TOKS).min(ctx_aligned))
-        } else {
-            (0, false, 0)
-        };
+        let host_slots_override = std::env::var("LUNATIC_HOST_PREFIX_SLOTS")
+            .ok()
+            .map(|v| v.trim().parse::<usize>().unwrap_or(0).min(32));
+        let (n_host_slots, n_conv_banks, has_base_bank, host_bank_max_tokens) = plan_q4_host_prefix_tier(
+            per_rank_host_budget,
+            anchor_host_bytes,
+            page_bytes,
+            ctx_aligned,
+            host_slots_override,
+        );
 
         let n_total_slots = n_vram_slots + n_host_slots;
         let mut prefix_slots = Vec::with_capacity(n_total_slots);
@@ -4114,6 +4131,8 @@ impl Qwen4Cuda {
         }
 
         let do_aux = copy_aux && !self.skip_r1_mtp();
+        let (trunk_pool_layers, aux_pool_layers) =
+            q4_qsa_layer_ranges(self.n_qsa_trunk, self.n_qsa_total, copy_trunk, do_aux);
         let first_page = start_tok / Q4_HOST_KV_PAGE_TOKS;
         for page_idx in first_page..need_pages {
             let page_base = page_idx * Q4_HOST_KV_PAGE_TOKS;
@@ -4125,6 +4144,11 @@ impl Qwen4Cuda {
             }
             let abs_p0 = page_base + p0;
             let page_ptr = self.host_kv_banks[bank_id].pages[page_idx].ptr();
+            let b0 = p0 / 4;
+            let b1 = p1 / 4;
+            let abs_b0 = (page_base / 4) + b0;
+            let pool_bytes = b1.saturating_sub(b0) * idx_hd_bytes;
+            let gpu_pool_stride = self.ctx_cap / 4;
 
             if copy_trunk {
                 let kv_bytes = n_toks * self.kv_tok_bytes;
@@ -4136,13 +4160,8 @@ impl Qwen4Cuda {
                     let (dst, src) = if save_to_host { (host_ptr, gpu_ptr) } else { (gpu_ptr, host_ptr) };
                     copy_uva_async(dst, src, kv_bytes, &self.stream)?;
                 }
-                let b0 = p0 / 4;
-                let b1 = p1 / 4;
                 if b1 > b0 {
-                    let abs_b0 = (page_base / 4) + b0;
-                    let pool_bytes = (b1 - b0) * idx_hd_bytes;
-                    let gpu_pool_stride = self.ctx_cap / 4;
-                    for layer in 0..self.n_qsa_total {
+                    for layer in trunk_pool_layers.clone() {
                         let gpu_ptr = self.d_idx_pool.ptr()
                             + ((layer * gpu_pool_stride + abs_b0) * idx_hd_bytes) as u64;
                         let host_ptr = page_ptr
@@ -4159,6 +4178,16 @@ impl Qwen4Cuda {
                     let host_ptr = page_ptr + (mtp_off + p0 * self.mtp_kv_tok_bytes) as u64;
                     let (dst, src) = if save_to_host { (host_ptr, gpu_ptr) } else { (gpu_ptr, host_ptr) };
                     copy_uva_async(dst, src, mtp_bytes, &self.stream)?;
+                }
+                if b1 > b0 {
+                    for layer in aux_pool_layers.clone() {
+                        let gpu_ptr = self.d_idx_pool.ptr()
+                            + ((layer * gpu_pool_stride + abs_b0) * idx_hd_bytes) as u64;
+                        let host_ptr = page_ptr
+                            + (pool_off + layer * pool_layer_bytes + b0 * idx_hd_bytes) as u64;
+                        let (dst, src) = if save_to_host { (host_ptr, gpu_ptr) } else { (gpu_ptr, host_ptr) };
+                        copy_uva_async(dst, src, pool_bytes, &self.stream)?;
+                    }
                 }
             }
         }
@@ -4186,12 +4215,22 @@ impl Qwen4Cuda {
         self.mtp_kv_len = 0;
         self.ple_io_secs = 0.0;
         self.last_prefix_hit = 0;
+        if let Some(ref mut d) = self.dflash.as_mut().and_then(|df| df.dflash.as_mut()) {
+            d.reset();
+        }
         self.prefix_index.on_live_reset();
         Ok(())
     }
 
     pub fn has_dflash(&self) -> bool {
         self.dflash.as_ref().is_some_and(|d| d.dflash.is_some())
+    }
+
+    pub fn dflash_is_synced(&self) -> bool {
+        self.dflash
+            .as_ref()
+            .and_then(|df| df.dflash.as_ref())
+            .is_some_and(|d| is_dflash_len_synced(true, self.tok_hist.len(), d.committed_len))
     }
 
     pub fn dflash_max_b(&self) -> usize {
@@ -4376,18 +4415,6 @@ impl Qwen4Cuda {
         self.prefix_index.record_live_written(pos0, toks, with_mtp);
     }
 
-    fn checkpoint_before_tail(&mut self, remaining: usize, with_mtp: bool) -> Result<()> {
-        if remaining == 0 || remaining > self.chunk || self.prefix_slots.len() < 3
-            || env_flag("QWEN4_NO_INTERIOR_CHECKPOINT")
-        {
-            return Ok(());
-        }
-        if with_mtp && self.has_mtp {
-            self.mtp_kv_len = self.tok_hist.len();
-        }
-        self.save_prefix_ckpt(with_mtp)
-    }
-
     pub fn save_prefix_ckpt(&mut self, with_mtp: bool) -> Result<()> {
         self.save_prefix_ckpt_kind(with_mtp, prefix_cache::AnchorKind::PromptEnd, true)
     }
@@ -4447,6 +4474,9 @@ impl Qwen4Cuda {
                 copy_uva_async(dst, src, bytes, &self.stream)
             }
         };
+        let do_aux = copy_aux && !self.skip_r1_mtp();
+        let (trunk_tail_layers, aux_tail_layers) =
+            q4_qsa_layer_ranges(self.n_qsa_trunk, self.n_qsa_total, copy_recurrent, do_aux);
         if copy_recurrent {
             copy_fn(
                 gdn_dst,
@@ -4463,22 +4493,31 @@ impl Qwen4Cuda {
                 self.d_ple_conv.ptr() + (self.live_slot * self.ple_conv_bytes) as u64,
                 self.ple_conv_bytes,
             )?;
-            for l in 0..self.n_qsa_total {
+            for l in trunk_tail_layers {
                 copy_fn(
                     idx_tail_dst + (l * tail_layer_bytes) as u64,
                     self.d_idx_raw.ptr() + (l * ring_layer_bytes) as u64 + tail_base * idx_hd_bytes as u64,
                     tail_layer_bytes,
                 )?;
             }
-            self.prefix_slots[slot_idx].tail_base_slot = tail_base as u32;
         }
-        if copy_aux && !self.skip_r1_mtp() {
+        if do_aux {
             copy_fn(mtp_h_dst, self.scratch.d_mtp_h_in.ptr(), hc_bytes)?;
+            for l in aux_tail_layers {
+                copy_fn(
+                    idx_tail_dst + (l * tail_layer_bytes) as u64,
+                    self.d_idx_raw.ptr() + (l * ring_layer_bytes) as u64 + tail_base * idx_hd_bytes as u64,
+                    tail_layer_bytes,
+                )?;
+            }
+        }
+        if copy_recurrent || copy_aux {
+            self.prefix_slots[slot_idx].tail_base_slot = tail_base as u32;
         }
         Ok(())
     }
 
-    fn save_prefix_ckpt_kind(
+    pub(crate) fn save_prefix_ckpt_kind(
         &mut self,
         with_mtp: bool,
         kind: prefix_cache::AnchorKind,
@@ -4584,22 +4623,8 @@ impl Qwen4Cuda {
     }
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32], need_mtp: bool) -> Result<usize> {
-        let (mut plan_opt, report) = self.prefix_index.plan_restore(prompt, need_mtp, true, false);
+        let (plan_opt, report) = self.prefix_index.plan_restore(prompt, need_mtp, true, false);
         self.last_prefix_report = report;
-        // A DFlash drafter reads its own KV: an anchor saved without a snapshot covering `len`
-        // would hand it a foreign request's rows, so that anchor is unusable here and the request
-        // starts cold (the trunk state alone is not enough to draft from).
-        if self.has_dflash() {
-            if let Some(p) = &plan_opt {
-                let ok = self.prefix_slots[p.anchor_slot]
-                    .df_kv_copy
-                    .as_ref()
-                    .is_some_and(|s| s.pos >= p.len);
-                if !ok {
-                    plan_opt = None;
-                }
-            }
-        }
 
         let Some(plan) = plan_opt else {
             if self.prefix_index.banked() || self.prefix_index.base_bank_id().is_some() {
@@ -4658,27 +4683,38 @@ impl Qwen4Cuda {
                 copy_uva_async(dst, src, bytes, &self.stream)
             }
         };
+        let do_aux = plan.restore_aux && !self.skip_r1_mtp();
+        let (trunk_tail_layers, aux_tail_layers) =
+            q4_qsa_layer_ranges(self.n_qsa_trunk, self.n_qsa_total, true, do_aux);
         copy_fn(self.d_gdn_state.ptr(), gdn_src, self.gdn_state_bytes)?;
         copy_fn(self.d_gdn_conv.ptr(), gconv_src, self.gdn_conv_bytes)?;
         copy_fn(self.d_ple_conv.ptr(), pconv_src, self.ple_conv_bytes)?;
-        if plan.restore_aux && !self.skip_r1_mtp() {
-            copy_fn(self.scratch.d_mtp_h_in.ptr(), mtp_h_src, hc_bytes)?;
-        }
-        for layer in 0..self.n_qsa_total {
+        for layer in trunk_tail_layers {
             copy_fn(
                 self.d_idx_raw.ptr() + (layer * ring_layer_bytes) as u64 + (tail_base_slot as u64) * idx_hd_bytes as u64,
                 idx_tail_src + (layer * tail_layer_bytes) as u64,
                 tail_layer_bytes,
             )?;
         }
-        // DFlash KV rides with the anchor: the gate above guaranteed a snapshot covering `l`.
-        let df_restore = self.prefix_slots[si].df_kv_copy.as_ref().map(|s| crate::dflash::DFlashKvSnapshot {
-            pos: s.pos,
-            layers: s.layers.clone(),
-        });
-        if let (Some(df), Some(snap)) = (&mut self.dflash, df_restore.as_ref()) {
-            if let Some(ref mut d) = df.dflash {
+        if do_aux {
+            copy_fn(self.scratch.d_mtp_h_in.ptr(), mtp_h_src, hc_bytes)?;
+            for layer in aux_tail_layers {
+                copy_fn(
+                    self.d_idx_raw.ptr() + (layer * ring_layer_bytes) as u64 + (tail_base_slot as u64) * idx_hd_bytes as u64,
+                    idx_tail_src + (layer * tail_layer_bytes) as u64,
+                    tail_layer_bytes,
+                )?;
+            }
+        }
+        // Both TP ranks restore the same trunk prefix `l`; Rank 0 syncs DFlash KV when the anchor
+        // carries a snapshot covering `l`, or resets DFlash and degrades this turn to non-DFlash decode.
+        if let Some(ref mut d) = self.dflash.as_mut().and_then(|df| df.dflash.as_mut()) {
+            if let Some(snap) = self.prefix_slots[si].df_kv_copy.as_ref().filter(|s| s.pos >= l) {
                 d.restore_kv(&self.stream, snap)?;
+                d.committed_len = l;
+            } else {
+                d.reset();
+                self.last_prefix_report.degraded_spec = true;
             }
         }
         self.stream.synchronize()?;
@@ -6152,7 +6188,12 @@ impl Qwen4Cuda {
     /// On non-PLE-owner PP stages with distributed all-GPU `VramSharded` PLE (`PpPleComm`),
     /// pre-enqueue ALL prefill chunks' `q4_ple_gather_vram` + `pp_ple_scatter_bf16` on dedicated
     /// `self.ple_stream` so Stage 0's `blk.ple` NEVER blocks behind downstream transformer blocks!
-    fn launch_async_ple_prefill(&self, prompt: &[u32], pos0: usize) -> Result<Option<DeviceBuffer>> {
+    fn launch_async_ple_prefill(
+        &self,
+        prompt: &[u32],
+        pos0: usize,
+        anchor_targets: &[(usize, prefix_cache::AnchorKind)],
+    ) -> Result<Option<DeviceBuffer>> {
         let Some(ref pp_ple) = self.pp.pp_ple else {
             return Ok(None);
         };
@@ -6203,10 +6244,18 @@ impl Qwen4Cuda {
         let d_rows_all = DeviceBuffer::alloc(&self.ctx, (local_rows.len() * 4).max(16))?;
         d_rows_all.write(0, bytemuck::cast_slice(&local_rows))?;
 
+        let mut next_anchor_idx = 0usize;
+        let mut pos = pos0;
         let mut off = 0usize;
         while off < prompt.len() {
             cancel::check_single_rank(self.tp_ep.is_some() || self.pp.pp_stages > 1)?;
-            let take = (prompt.len() - off).min(self.chunk);
+            let take = next_prefill_chunk_take(
+                pos,
+                prompt.len() - off,
+                self.chunk,
+                anchor_targets,
+                next_anchor_idx,
+            );
             let mut ga = Q4QscPleArgs {
                 row_indices: d_rows_all.ptr() + (off * *local_heads * 4) as u64,
                 ple_codes: codes.ptr(),
@@ -6230,7 +6279,15 @@ impl Qwen4Cuda {
                 )?;
             }
             pp_ple.launch_scatter(&self.kernels, &self.ple_stream, self.scratch.d_ple_emb_bf16.ptr(), take)?;
+            pos += take;
             off += take;
+            while let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
+                if pos >= tp {
+                    next_anchor_idx += 1;
+                } else {
+                    break;
+                }
+            }
         }
         Ok(Some(d_rows_all))
     }
@@ -7580,22 +7637,21 @@ impl Qwen4Cuda {
         }
         self.write_sample_cfg(cfg, rng_seed)?;
 
-        let _ple_bulk = self.launch_async_ple_prefill(prompt, pos)?;
-        let skip_ple = _ple_bulk.is_some();
         let anchor_targets = self.plan_mid_prefill_anchors(pos, prompt.len());
+        let _ple_bulk = self.launch_async_ple_prefill(prompt, pos, &anchor_targets)?;
+        let skip_ple = _ple_bulk.is_some();
         let mut next_anchor_idx = 0usize;
         let mut off = 0usize;
         let mut last_tok = 0u32;
         while off < prompt.len() {
             cancel::check_single_rank(self.tp_ep.is_some() || self.pp.pp_stages > 1)?;
-            let rem = prompt.len() - off;
-            let mut take = rem.min(self.chunk);
-            if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
-                let d = tp.saturating_sub(pos);
-                if d > 0 && d < take {
-                    take = d;
-                }
-            }
+            let take = next_prefill_chunk_take(
+                pos,
+                prompt.len() - off,
+                self.chunk,
+                &anchor_targets,
+                next_anchor_idx,
+            );
             let slice = &prompt[off..off + take];
             let is_last = off + take == prompt.len();
             self.stage_trunk_inputs_ex(slice, pos, false, skip_ple)?;
@@ -8518,22 +8574,21 @@ impl Qwen4Cuda {
             self.scratch.d_mtp_h_in.zero_async(&self.stream)?;
         }
 
-        let _ple_bulk = self.launch_async_ple_prefill(prompt, pos)?;
-        let skip_ple = _ple_bulk.is_some();
         let anchor_targets = self.plan_mid_prefill_anchors(pos, prompt.len());
+        let _ple_bulk = self.launch_async_ple_prefill(prompt, pos, &anchor_targets)?;
+        let skip_ple = _ple_bulk.is_some();
         let mut next_anchor_idx = 0usize;
         let mut off = 0usize;
         let mut last_pred = 0u32;
         while off < prompt.len() {
             cancel::check_single_rank(self.tp_ep.is_some() || self.pp.pp_stages > 1)?;
-            let rem = prompt.len() - off;
-            let mut take = rem.min(self.chunk);
-            if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
-                let d = tp.saturating_sub(pos);
-                if d > 0 && d < take {
-                    take = d;
-                }
-            }
+            let take = next_prefill_chunk_take(
+                pos,
+                prompt.len() - off,
+                self.chunk,
+                &anchor_targets,
+                next_anchor_idx,
+            );
             let slice = &prompt[off..off + take];
             let is_last = off + take == prompt.len();
             self.stage_trunk_inputs_ex(slice, pos, false, skip_ple)?;
@@ -8575,11 +8630,13 @@ impl Qwen4Cuda {
             }
             if let Some(df) = &mut self.dflash {
                 if let Some(ref mut d) = df.dflash {
-                    let wo = df.dflash_w_out.as_ref().or_else(|| self.weights.head.as_ref().map(|h| &h.w_output));
-                    if let Some(w) = wo {
-                        d.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w, slice)?;
+                    if d.committed_len == pos {
+                        let wo = df.dflash_w_out.as_ref().or_else(|| self.weights.head.as_ref().map(|h| &h.w_output));
+                        if let Some(w) = wo {
+                            d.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w, slice)?;
+                        }
+                        d.commit_taps_async(&self.kernels, &self.stream, pos, 0, take)?;
                     }
-                    d.commit_taps_async(&self.kernels, &self.stream, pos, 0, take)?;
                 }
             }
             self.tok_hist.extend_from_slice(slice);
@@ -8722,7 +8779,7 @@ impl Qwen4Cuda {
 
         self.reset()?;
         self.ctx.bind()?;
-        let _ple_bulk = self.launch_async_ple_prefill(&all_ple_toks, 0)?;
+        let _ple_bulk = self.launch_async_ple_prefill(&all_ple_toks, 0, &[])?;
         let skip_ple = _ple_bulk.is_some();
 
         let mut off = 0usize;
@@ -9073,15 +9130,14 @@ impl Qwen4Cuda {
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let is_worker = matches!(draft_sync, Some((_, false)));
-        if self.dflash.is_none() || (!is_worker && !self.has_dflash()) {
+        if self.dflash.is_none() || (!is_worker && (!self.has_dflash() || !self.dflash_is_synced())) {
             return self.generate_stream(prompt, max_new, None, sink);
         }
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let hit = self.restore_prefix_or_reset(prompt, false)?;
-        let mut next_tok = self.prefill(&prompt[hit..], false)?;
-        stats.cached_tokens = hit;
-        let _ = self.save_prefix_ckpt(false);
+        let mut next_tok = self.prefill(prompt, false)?;
+        let prompt_end_len = self.tok_hist.len();
+        let _ = self.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         if max_new == 0 || !sink(next_tok) {
@@ -9276,7 +9332,9 @@ impl Qwen4Cuda {
         if let Some((sync, true)) = draft_sync {
             sync.publish_batch(sync_round + 1, 0, 0, &[]);
         }
-        let _ = self.save_prefix_ckpt(false);
+        if self.tok_hist.len() > prompt_end_len {
+            let _ = self.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::GenEnd, true);
+        }
         Ok(stats)
     }
 
@@ -9691,6 +9749,114 @@ impl Qwen4Cuda {
     }
 }
 
+#[inline]
+fn is_dflash_len_synced(has_drafter: bool, tok_hist_len: usize, committed_len: usize) -> bool {
+    has_drafter && (tok_hist_len == 0 || committed_len == tok_hist_len)
+}
+
+fn sum_unique_host_mapped_bytes<'a>(bufs: impl IntoIterator<Item = &'a MemBuffer>) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for b in bufs {
+        if let MemBuffer::HostMapped(hm, _) = b {
+            if seen.insert(Arc::as_ptr(hm) as usize) {
+                total = total.saturating_add(hm.len());
+            }
+        }
+    }
+    total
+}
+
+fn plan_q4_host_prefix_tier(
+    per_rank_host_budget: usize,
+    anchor_host_bytes: usize,
+    page_bytes: usize,
+    ctx_aligned: usize,
+    host_slots_override: Option<usize>,
+) -> (usize, usize, bool, usize) {
+    let n_host_slots = if let Some(ov) = host_slots_override {
+        ov.min(32)
+    } else if per_rank_host_budget > 0 && anchor_host_bytes > 0 {
+        ((per_rank_host_budget * 2 / 5) / anchor_host_bytes).min(12)
+    } else {
+        0
+    };
+    let kv_budget = per_rank_host_budget.saturating_sub(n_host_slots * anchor_host_bytes);
+    let max_kv_pages = if page_bytes > 0 { kv_budget / page_bytes } else { 0 };
+    let (n_conv_banks, has_base_bank, host_bank_max_tokens) = if max_kv_pages >= 4 {
+        let n_cb = if max_kv_pages >= 48 { 3 } else { 2 };
+        let per_bank_pages = (max_kv_pages / (n_cb + 1)).max(1);
+        (n_cb, true, (per_bank_pages * Q4_HOST_KV_PAGE_TOKS).min(ctx_aligned))
+    } else {
+        (0, false, 0)
+    };
+    (n_host_slots, n_conv_banks, has_base_bank, host_bank_max_tokens)
+}
+
+#[inline]
+fn next_prefill_chunk_take(
+    pos: usize,
+    rem: usize,
+    chunk: usize,
+    anchor_targets: &[(usize, prefix_cache::AnchorKind)],
+    next_anchor_idx: usize,
+) -> usize {
+    let mut take = rem.min(chunk);
+    if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
+        let d = tp.saturating_sub(pos);
+        if d > 0 && d < take {
+            take = d;
+        }
+    }
+    take
+}
+
+#[cfg(test)]
+fn plan_q4_prefill_chunk_takes(
+    pos0: usize,
+    prompt_len: usize,
+    chunk: usize,
+    anchor_targets: &[(usize, prefix_cache::AnchorKind)],
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut next_anchor_idx = 0usize;
+    let mut pos = pos0;
+    let mut off = 0usize;
+    while off < prompt_len {
+        let take = next_prefill_chunk_take(
+            pos,
+            prompt_len - off,
+            chunk,
+            anchor_targets,
+            next_anchor_idx,
+        );
+        out.push((off, take));
+        pos += take;
+        off += take;
+        while let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
+            if pos >= tp {
+                next_anchor_idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn q4_qsa_layer_ranges(
+    n_qsa_trunk: usize,
+    n_qsa_total: usize,
+    do_trunk: bool,
+    do_aux: bool,
+) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    (
+        if do_trunk { 0..n_qsa_trunk } else { 0..0 },
+        if do_aux { n_qsa_trunk..n_qsa_total } else { 0..0 },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9708,5 +9874,70 @@ mod tests {
         let got = sync.wait_batch(1, &mut recv);
         assert_eq!(got, Some((8, 7)));
         assert_eq!(&recv[..8], &blk);
+    }
+
+    #[test]
+    fn qwen4_dflash_sync_and_degraded_restore_invariants() {
+        // Cold start (`tok_hist` empty, `committed_len == 0` after `reset` / `reset_live`) is synced on Rank 0.
+        assert!(is_dflash_len_synced(true, 0, 0));
+        // Warm restore with valid DFlash KV snapshot (`committed_len == l`) stays synced.
+        assert!(is_dflash_len_synced(true, 64, 64));
+        // Trunk-only anchor restore resets DFlash (`committed_len = 0`) while keeping trunk length `l = 64`
+        // across TP ranks, marking DFlash unsynced so decode degrades cleanly without TP=2 deadlock.
+        assert!(!is_dflash_len_synced(true, 64, 0));
+        // Plain/sampled fallback steps advance `tok_hist` past `committed_len` -> unsynced.
+        assert!(!is_dflash_len_synced(true, 80, 64));
+        // Without a loaded DFlash drafter (or on TP=2 Rank 1 worker), `dflash_is_synced` is false.
+        assert!(!is_dflash_len_synced(false, 0, 0));
+        assert!(!is_dflash_len_synced(false, 64, 64));
+    }
+
+    #[test]
+    fn qwen4_host_prefix_tier_is_identical_across_tp_and_middle_pp_stages() {
+        // PP=4 x TP=2 (world_size=8): Stage 0 and Stage 3 pin 300 MiB `embed_w` each (600 MiB total unique),
+        // while middle Stages 1 & 2 hold no `embed_w`. Sampling net per-rank budget once gives every rank
+        // the exact same `CacheConfig` and `host_bank_max_tokens`.
+        let unique_pinned = 600 << 20;
+        let per_rank_budget = crate::runtime::compute_host_prefix_cache_budget_from_envelope(
+            Some(24 << 30),
+            None,
+            8,
+            unique_pinned,
+        );
+        let anchor_bytes = 24 << 20;
+        let page_bytes = 8 << 20;
+        let ctx_aligned = 32768;
+        let tier_stage0 = plan_q4_host_prefix_tier(per_rank_budget, anchor_bytes, page_bytes, ctx_aligned, None);
+        let tier_middle = plan_q4_host_prefix_tier(per_rank_budget, anchor_bytes, page_bytes, ctx_aligned, None);
+        assert_eq!(tier_stage0, tier_middle);
+        assert!(tier_stage0.0 > 0, "expected host anchor slots from net budget");
+        assert!(tier_stage0.1 >= 2 && tier_stage0.2 && tier_stage0.3 >= Q4_HOST_KV_PAGE_TOKS);
+    }
+
+    #[test]
+    fn qwen4_async_ple_prefill_splits_chunks_at_mid_prefill_anchors() {
+        let anchors = vec![
+            (512, prefix_cache::AnchorKind::Structural),
+            (1600, prefix_cache::AnchorKind::Periodic),
+        ];
+        // Starting at `pos0 = 128`, `prompt_len = 2000`, `chunk = 1024`:
+        // - chunk 0 at pos 128 splits at anchor 512 -> take = 384 (off 0..384, pos -> 512)
+        // - chunk 1 at pos 512 takes full 1024 (< 1600 - 512 = 1088) -> take = 1024 (off 384..1408, pos -> 1536)
+        // - chunk 2 at pos 1536 splits at anchor 1600 -> take = 64 (off 1408..1472, pos -> 1600)
+        // - chunk 3 at pos 1600 finishes remainder -> take = 528 (off 1472..2000, pos -> 2128)
+        let splits = plan_q4_prefill_chunk_takes(128, 2000, 1024, &anchors);
+        assert_eq!(splits, vec![(0, 384), (384, 1024), (1408, 64), (1472, 528)]);
+    }
+
+    #[test]
+    fn qwen4_qsa_indexer_layer_ranges_split_trunk_and_mtp_aux() {
+        // Trunk-only save/restore touches `0..n_qsa_trunk` and leaves MTP indexer layer `n_qsa_trunk` untouched.
+        assert_eq!(q4_qsa_layer_ranges(10, 11, true, false), (0..10, 0..0));
+        // Aux-only upgrade touches ONLY MTP indexer layer `10..11`.
+        assert_eq!(q4_qsa_layer_ranges(10, 11, false, true), (0..0, 10..11));
+        // Combined trunk + aux touches both disjoint ranges.
+        assert_eq!(q4_qsa_layer_ranges(10, 11, true, true), (0..10, 10..11));
+        // Model without MTP (`n_qsa_total == n_qsa_trunk`) has empty aux range.
+        assert_eq!(q4_qsa_layer_ranges(10, 10, true, true), (0..10, 10..10));
     }
 }
