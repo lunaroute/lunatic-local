@@ -252,67 +252,190 @@ fn dir_model_without_cuda_feature_gives_clear_error() {
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_toy_engine_serves_greedy_and_sampled_tokens_without_vulkan() -> anyhow::Result<()> {
-    if !cuda::runtime::has_cuda_gpu() {
-        return Ok(());
-    }
-    let dir = tempfile::tempdir()?;
-    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
-    let mut eng = Engine::open(dir.path(), 512)?;
-    assert!(eng.is_inkling());
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| -> anyhow::Result<()> {
+            if !cuda::runtime::has_cuda_gpu() {
+                return Ok(());
+            }
+            let dir = tempfile::tempdir()?;
+            cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+            let mut eng = Engine::open(dir.path(), 512)?;
+            assert!(eng.is_inkling());
 
-    let prompt = eng.render_for_model(None, &[("user".into(), "hi".into())]);
-    let ids = eng.tok.encode(&prompt)?;
-    let eos = eng.tok.eos();
+            let prompt = eng.render_for_model(None, &[("user".into(), "hi".into())]);
+            let ids = eng.tok.encode(&prompt)?;
+            let eos = eng.tok.eos();
 
-    let mut greedy_toks = Vec::new();
-    let n1 = eng.chat_tokens(&ids, 12, None, &mut |t| {
-        if t == eos || t == 256 {
-            return false;
-        }
-        greedy_toks.push(t);
-        true
-    })?;
-    assert!(!greedy_toks.is_empty() && n1 >= greedy_toks.len());
+            let mut greedy_toks = Vec::new();
+            let n1 = eng.chat_tokens(&ids, 12, None, &mut |t| {
+                if t == eos || t == 256 {
+                    return false;
+                }
+                greedy_toks.push(t);
+                true
+            })?;
+            assert!(!greedy_toks.is_empty() && n1 >= greedy_toks.len());
 
-    let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0 };
-    let mut sampled_toks = Vec::new();
-    let _ = eng.chat_tokens(&ids, 8, Some((&scfg, 42)), &mut |t| {
-        if t == eos || t == 256 {
-            return false;
-        }
-        sampled_toks.push(t);
-        true
-    })?;
-    assert!(!sampled_toks.is_empty());
-    Ok(())
+            let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0 };
+            let mut sampled_toks = Vec::new();
+            let _ = eng.chat_tokens(&ids, 8, Some((&scfg, 42)), &mut |t| {
+                if t == eos || t == 256 {
+                    return false;
+                }
+                sampled_toks.push(t);
+                true
+            })?;
+            assert!(!sampled_toks.is_empty());
+            Ok(())
+        })?
+        .join()
+        .unwrap()
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_engine_supports_kv_fp8_and_chunk_opts() -> anyhow::Result<()> {
-    if !cuda::runtime::has_cuda_gpu() {
-        return Ok(());
-    }
-    let dir = tempfile::tempdir()?;
-    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
-    let mut eng = Engine::open_with_cuda_opts(dir.path(), None, 3, 512, Some(32), true)?;
-    assert!(eng.has_draft());
-    assert!(eng.kv_fp8());
-    let prompt = eng.render_for_model(None, &[("user".into(), "test".into())]);
-    let ids = eng.tok.encode(&prompt)?;
-    let mut toks = Vec::new();
-    let _ = eng.chat_tokens(&ids, 8, None, &mut |t| {
-        toks.push(t);
-        true
-    })?;
-    assert_eq!(toks.len(), 8);
-    drop(eng);
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| -> anyhow::Result<()> {
+            if !cuda::runtime::has_cuda_gpu() {
+                return Ok(());
+            }
+            let dir = tempfile::tempdir()?;
+            cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+            let mut eng = Engine::open_with_cuda_opts(dir.path(), None, 3, 512, Some(32), true)?;
+            assert!(eng.has_draft());
+            assert!(eng.kv_fp8());
+            let prompt = eng.render_for_model(None, &[("user".into(), "test".into())]);
+            let ids = eng.tok.encode(&prompt)?;
+            let mut toks = Vec::new();
+            let _ = eng.chat_tokens(&ids, 8, None, &mut |t| {
+                toks.push(t);
+                true
+            })?;
+            assert_eq!(toks.len(), 8);
+            drop(eng);
 
-    // Also verify ctx > 196_608 auto-enables kv_fp8 and n_draft == 0 skips MTP cleanly!
-    let eng_auto = Engine::open_with_draft(dir.path(), None, 0, 196_609)?;
-    assert!(!eng_auto.has_draft());
-    assert!(eng_auto.kv_fp8());
-    Ok(())
+            // Also verify ctx > 196_608 auto-enables kv_fp8 and n_draft == 0 skips MTP cleanly!
+            let eng_auto = Engine::open_with_draft(dir.path(), None, 0, 196_609)?;
+            assert!(!eng_auto.has_draft());
+            assert!(eng_auto.kv_fp8());
+            Ok(())
+        })?
+        .join()
+        .unwrap()
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_live_http_anthropic_stream_reports_cached_tokens_in_message_start() -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| -> anyhow::Result<()> {
+            if !cuda::runtime::has_cuda_gpu() {
+                return Ok(());
+            }
+            let dir = tempfile::tempdir()?;
+            cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+            let eng = Engine::open(dir.path(), 512)?;
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(eng));
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let addr = probe.local_addr()?;
+                drop(probe);
+                let srv_eng = shared.clone();
+                let srv_handle = tokio::spawn(async move {
+                    let _ = serve::http::serve_with_opts(srv_eng, addr, None).await;
+                });
+                for _ in 0..50 {
+                    if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+
+                let send_raw = move |body_json: serde_json::Value| {
+                    tokio::task::spawn_blocking(move || {
+                        let body_s = body_json.to_string();
+                        let req_s = format!(
+                            "POST /v1/messages HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_s}",
+                            body_s.len()
+                        );
+                        let mut s = std::net::TcpStream::connect(addr).unwrap();
+                        s.write_all(req_s.as_bytes()).unwrap();
+                        let mut resp = Vec::new();
+                        s.read_to_end(&mut resp).unwrap();
+                        String::from_utf8_lossy(&resp).into_owned()
+                    })
+                };
+
+                let sys_prompt = "You are a precise coding assistant operating on a Rust repository with strict prefix caching invariants and deterministic token accounting.";
+
+                // Turn 1 (cold): primes PinnedBase / PromptEnd in the CUDA prefix cache.
+                let r1 = send_raw(serde_json::json!({
+                    "model": "inkling",
+                    "max_tokens": 4,
+                    "stream": false,
+                    "thinking": {"type": "disabled"},
+                    "system": sys_prompt,
+                    "messages": [{"role": "user", "content": "Hello turn one!"}]
+                }))
+                .await?;
+                assert!(r1.contains("200 OK"), "turn 1 failed: {r1}");
+
+                // Turn 2 (`stream: true`): `message_start` must carry `cache_read_input_tokens > 0`
+                // and precede `content_block_start`.
+                let sse_raw = send_raw(serde_json::json!({
+                    "model": "inkling",
+                    "max_tokens": 4,
+                    "stream": true,
+                    "thinking": {"type": "disabled"},
+                    "system": sys_prompt,
+                    "messages": [{"role": "user", "content": "Hello turn two reusing cached system prefix!"}]
+                }))
+                .await?;
+                let ms_pos = sse_raw.find("event: message_start").expect("missing message_start");
+                let cbs_pos = sse_raw.find("event: content_block_start").expect("missing content_block_start");
+                assert!(ms_pos < cbs_pos, "message_start must precede content_block_start: {sse_raw}");
+
+                let mut ms_json: Option<serde_json::Value> = None;
+                let mut md_json: Option<serde_json::Value> = None;
+                let mut cur_ev = "";
+                for line in sse_raw.lines() {
+                    if let Some(ev) = line.strip_prefix("event: ") {
+                        cur_ev = ev.trim();
+                    } else if let Some(d) = line.strip_prefix("data: ") {
+                        if cur_ev == "message_start" {
+                            ms_json = serde_json::from_str(d).ok();
+                        } else if cur_ev == "message_delta" {
+                            md_json = serde_json::from_str(d).ok();
+                        }
+                    }
+                }
+                let ms_u = &ms_json.expect("parsed message_start")["message"]["usage"];
+                let md_u = &md_json.expect("parsed message_delta")["usage"];
+                let ms_cached = ms_u["cache_read_input_tokens"].as_u64().unwrap();
+                assert!(
+                    ms_cached >= 16,
+                    "CUDA streaming message_start must carry cached_tokens >= 16 before token 0, got {ms_u} (delta={md_u})"
+                );
+                assert_eq!(ms_cached, md_u["cache_read_input_tokens"].as_u64().unwrap());
+                assert_eq!(ms_u["input_tokens"], md_u["input_tokens"]);
+
+                srv_handle.abort();
+                Ok::<(), anyhow::Error>(())
+            })
+        })?
+        .join()
+        .unwrap()
 }
 
 // ---- HTTP API parity & fortification unit tests ----
@@ -2007,6 +2130,61 @@ fn live_http_prefix_cache_multi_turn_attribution_and_anthropic_usage() -> anyhow
                 .is_some_and(|pos| pos >= anth_cached),
             "expected x-lunatic-prefix-diverge-pos >= {anth_cached}, got {h3:?}"
         );
+
+        // Streaming Anthropic `/v1/messages` (`stream: true`) must ALSO report `cache_read_input_tokens >= 16`
+        // inside `message_start` (proving `cached_out` is stored BEFORE token 0 is sent) and emit
+        // `message_start` strictly before `content_block_start`!
+        let sse_raw = tokio::task::spawn_blocking(move || {
+            let body_s = serde_json::json!({
+                "model": "qwen4",
+                "max_tokens": 3,
+                "stream": true,
+                "thinking": {"type": "disabled"},
+                "system": sys_prompt,
+                "messages": [
+                    {"role": "user", "content": "Streaming Anthropic turn hitting PinnedBase!"}
+                ]
+            })
+            .to_string();
+            let req_s = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_s}",
+                body_s.len()
+            );
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.write_all(req_s.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        })
+        .await?;
+        let ms_pos = sse_raw.find("event: message_start").expect("missing message_start in SSE");
+        let cbs_pos = sse_raw.find("event: content_block_start").expect("missing content_block_start in SSE");
+        assert!(ms_pos < cbs_pos, "message_start must precede content_block_start: {sse_raw}");
+        let mut ms_json: Option<serde_json::Value> = None;
+        let mut md_json: Option<serde_json::Value> = None;
+        let mut cur_ev = "";
+        for line in sse_raw.lines() {
+            if let Some(ev) = line.strip_prefix("event: ") {
+                cur_ev = ev.trim();
+            } else if let Some(d) = line.strip_prefix("data: ") {
+                if cur_ev == "message_start" {
+                    ms_json = serde_json::from_str(d).ok();
+                } else if cur_ev == "message_delta" {
+                    md_json = serde_json::from_str(d).ok();
+                }
+            }
+        }
+        let ms_u = &ms_json.expect("parsed message_start")["message"]["usage"];
+        let md_u = &md_json.expect("parsed message_delta")["usage"];
+        let ms_cached = ms_u["cache_read_input_tokens"]
+            .as_u64()
+            .expect("message_start usage must include cache_read_input_tokens");
+        assert!(
+            ms_cached >= 16,
+            "streaming message_start must carry cached_tokens >= 16 before token 0, got {ms_u} (delta={md_u})"
+        );
+        assert_eq!(ms_cached, md_u["cache_read_input_tokens"].as_u64().unwrap());
+        assert_eq!(ms_u["input_tokens"], md_u["input_tokens"]);
 
         srv_handle.abort();
         Ok::<(), anyhow::Error>(())

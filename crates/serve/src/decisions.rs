@@ -601,29 +601,39 @@ fn extract_image_url(p: &Value) -> Option<&str> {
 
 fn render_openai_input(input: &Value, images: &mut Vec<ImageAsset>) -> Result<String, DecisionErr> {
     match input {
-        Value::String(s) => Ok(s.clone()),
+        Value::String(s) => Ok(crate::escape_literal_sentinels(s)),
         Value::Array(items) => {
             let mut out = String::new();
             for item in items {
                 let itype = item.get("type").and_then(|t| t.as_str()).unwrap_or("message");
                 match itype {
                     "function_call" | "custom_tool_call" => {
-                        let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
-                        let args = item.get("arguments").or_else(|| item.get("input")).map(stringify_val).unwrap_or_default();
+                        let name = crate::escape_literal_sentinels(
+                            item.get("name").and_then(|x| x.as_str()).unwrap_or("tool"),
+                        );
+                        let args = crate::escape_literal_sentinels(
+                            &item.get("arguments").or_else(|| item.get("input")).map(stringify_val).unwrap_or_default(),
+                        );
                         if !out.is_empty() { out.push('\n'); }
                         out.push_str(&format!("[tool_call {name}]: {args}"));
                     }
                     "function_call_output" | "custom_tool_call_output" => {
-                        let cid = item.get("call_id").and_then(|x| x.as_str()).unwrap_or("");
-                        let body = item.get("output").map(stringify_val).unwrap_or_default();
+                        let cid = crate::escape_literal_sentinels(
+                            item.get("call_id").and_then(|x| x.as_str()).unwrap_or(""),
+                        );
+                        let body = crate::escape_literal_sentinels(
+                            &item.get("output").map(stringify_val).unwrap_or_default(),
+                        );
                         if !out.is_empty() { out.push('\n'); }
                         out.push_str(&format!("[tool_output {cid}]: {body}"));
                     }
                     _ => {
-                        let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                        let role = crate::escape_literal_sentinels(
+                            item.get("role").and_then(|r| r.as_str()).unwrap_or("user"),
+                        );
                         let mut text = String::new();
                         match item.get("content") {
-                            Some(Value::String(s)) => text.push_str(s),
+                            Some(Value::String(s)) => text.push_str(&crate::escape_literal_sentinels(s)),
                             Some(Value::Array(parts)) => {
                                 for p in parts {
                                     let pt = p.get("type").and_then(|t| t.as_str()).unwrap_or("input_text");
@@ -631,19 +641,21 @@ fn render_openai_input(input: &Value, images: &mut Vec<ImageAsset>) -> Result<St
                                         "input_text" | "output_text" | "text" => {
                                             if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
                                                 if !text.is_empty() { text.push('\n'); }
-                                                text.push_str(t);
+                                                text.push_str(&crate::escape_literal_sentinels(t));
                                             }
                                         }
                                         "refusal" => {
                                             if let Some(r) = p.get("refusal").and_then(|x| x.as_str()) {
                                                 if !text.is_empty() { text.push('\n'); }
-                                                text.push_str(r);
+                                                text.push_str(&crate::escape_literal_sentinels(r));
                                             }
                                         }
                                         "input_json" => {
                                             if let Some(d) = p.get("data") {
                                                 if !text.is_empty() { text.push('\n'); }
-                                                text.push_str(&serde_json::to_string(d).unwrap_or_default());
+                                                text.push_str(&crate::escape_literal_sentinels(
+                                                    &serde_json::to_string(d).unwrap_or_default(),
+                                                ));
                                             }
                                         }
                                         "input_image" | "image_url" => {
@@ -677,7 +689,9 @@ fn render_openai_input(input: &Value, images: &mut Vec<ImageAsset>) -> Result<St
             }
             Ok(out)
         }
-        other => Ok(serde_json::to_string(other).unwrap_or_default()),
+        other => Ok(crate::escape_literal_sentinels(
+            &serde_json::to_string(other).unwrap_or_default(),
+        )),
     }
 }
 
@@ -996,7 +1010,7 @@ pub fn parse_systemone_request(
 
 fn render_systemone_state(state: &Value, images: &mut Vec<ImageAsset>) -> Result<String, DecisionErr> {
     match state {
-        Value::String(s) => Ok(s.clone()),
+        Value::String(s) => Ok(crate::escape_literal_sentinels(s)),
         Value::Object(m) if m.len() == 1 && m.get("messages").is_some_and(|x| x.is_array()) => {
             render_openai_input(m.get("messages").unwrap(), images)
                 .map_err(|e| DecisionErr::systemone_bad(e.status, e.body["error"]["message"].as_str().unwrap_or("invalid state")))
@@ -1005,7 +1019,9 @@ fn render_systemone_state(state: &Value, images: &mut Vec<ImageAsset>) -> Result
             render_openai_input(state, images)
                 .map_err(|e| DecisionErr::systemone_bad(e.status, e.body["error"]["message"].as_str().unwrap_or("invalid state")))
         }
-        other => Ok(serde_json::to_string_pretty(other).unwrap_or_default()),
+        other => Ok(crate::escape_literal_sentinels(
+            &serde_json::to_string_pretty(other).unwrap_or_default(),
+        )),
     }
 }
 
@@ -1239,6 +1255,7 @@ fn format_question_suffix(dialect: ModelDialect, is_qwen4: bool, q: &DecisionQue
             }
         }
     }
+    let mut s = crate::escape_literal_sentinels(&s);
     s.push_str(format_assistant_anchor(dialect, is_qwen4));
     (s, label_variants)
 }
@@ -2211,5 +2228,89 @@ mod nemotron_decision_tests {
         assert!(matches!(final_ans[0], DecisionAnswer::Choice { winner_idx: 0, .. }));
         assert!(matches!(final_ans[1], DecisionAnswer::Boolean { prob_true } if (prob_true - 0.87).abs() < 1e-12));
         assert!(matches!(final_ans[2], DecisionAnswer::Score { expected, .. } if expected.abs() < 1e-12));
+    }
+
+    #[test]
+    fn literal_sentinels_in_decision_inputs_and_questions_are_escaped() {
+        let sent = crate::IMAGE_SENTINEL;
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABA";
+        let mut imgs = Vec::new();
+
+        // 1. `render_openai_input`: string, array (message, refusal, input_json, tool call/output + 1 real image), and object.
+        let s_str = render_openai_input(&json!(format!("plain {sent} text")), &mut imgs).unwrap();
+        assert_eq!(s_str.matches(sent).count(), 0);
+        assert!(s_str.contains(crate::IMAGE_SENTINEL_TEXT));
+
+        let s_obj = render_openai_input(&json!({"k": format!("v {sent}")}), &mut imgs).unwrap();
+        assert_eq!(s_obj.matches(sent).count(), 0);
+
+        let arr = json!([
+            {"type": "function_call", "name": format!("fn_{sent}"), "arguments": {"a": sent}},
+            {"type": "function_call_output", "call_id": format!("id_{sent}"), "output": format!("out_{sent}")},
+            {"role": format!("user_{sent}"), "content": [
+                {"type": "input_text", "text": format!("hi {sent}")},
+                {"type": "refusal", "refusal": format!("no {sent}")},
+                {"type": "input_json", "data": {"x": sent}},
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{png_b64}")}
+            ]},
+            {"role": "user", "content": format!("str {sent}")}
+        ]);
+        let s_arr = render_openai_input(&arr, &mut imgs).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(
+            s_arr.matches(sent).count(),
+            1,
+            "only the real input_image may emit IMAGE_SENTINEL, got: {s_arr:?}"
+        );
+
+        // 2. `render_systemone_state`: string and arbitrary JSON object.
+        let mut sys_imgs = Vec::new();
+        let st_str = render_systemone_state(&json!(format!("state {sent}")), &mut sys_imgs).unwrap();
+        assert_eq!(st_str.matches(sent).count(), 0);
+        let st_obj = render_systemone_state(&json!({"msg": format!("ticket {sent}")}), &mut sys_imgs).unwrap();
+        assert_eq!(st_obj.matches(sent).count(), 0);
+
+        // 3. `format_question_suffix`: Boolean, Choice, Score, and Box.
+        let qs = [
+            DecisionQuestion {
+                id: Some("b".into()),
+                kind: QuestionKind::Boolean {
+                    instructions: Some(format!("is {sent}?")),
+                    true_crit: Some(format!("yes {sent}")),
+                    false_crit: Some(format!("no {sent}")),
+                },
+            },
+            DecisionQuestion {
+                id: Some("c".into()),
+                kind: QuestionKind::Choice {
+                    instructions: Some(format!("pick {sent}")),
+                    options: vec![
+                        ChoiceOption { value: json!("a"), key: format!("k_{sent}"), description: Some(format!("d_{sent}")) },
+                        ChoiceOption { value: json!("b"), key: format!("k2_{sent}"), description: None },
+                    ],
+                    show_key_always: true,
+                },
+            },
+            DecisionQuestion {
+                id: Some("s".into()),
+                kind: QuestionKind::Score {
+                    instructions: Some(format!("rate {sent}")),
+                    levels: vec![
+                        ScoreLevel { label: format!("l0_{sent}"), description: Some(format!("sd_{sent}")), raw_criterion: json!("0") },
+                        ScoreLevel { label: format!("l1_{sent}"), description: None, raw_criterion: json!("1") },
+                    ],
+                },
+            },
+            DecisionQuestion {
+                id: Some("bx".into()),
+                kind: QuestionKind::Box {
+                    instructions: Some(format!("find {sent}")),
+                },
+            },
+        ];
+        for q in &qs {
+            let (suf, _) = format_question_suffix(ModelDialect::Qwen, false, q);
+            assert_eq!(suf.matches(sent).count(), 0, "question suffix leaked raw sentinel: {suf:?}");
+        }
     }
 }

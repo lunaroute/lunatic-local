@@ -252,7 +252,7 @@ impl Tokenizer {
             extra_stops,
             is_qwen4,
             is_tekken: false,
-            is_gpt4o_pre: matches!(pre_name, "inkling2" | "gpt-4o"),
+            is_gpt4o_pre: std::ptr::eq(pre, PRE_GPT4O),
             res,
             ignore_merges,
             normalize_nfc: false,
@@ -1739,5 +1739,61 @@ mod tests {
         std::fs::write(dir.path().join("merges.txt"), format!("#version: 0.2\n{merges_no_hdr}")).unwrap();
         let tok_hdr = Tokenizer::from_hf_dir(dir.path()).unwrap();
         assert_eq!(tok_hdr.encode("cafe\u{0301}").unwrap(), nfc);
+    }
+
+    #[test]
+    fn gguf_inkling_pre_and_arch_fallbacks_enable_gpt4o_ascii_fast_path() {
+        fn build_tok_gguf(arch: &str, pre: Option<&str>) -> Tokenizer {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tok.gguf");
+            let vocab: Vec<String> = (0u8..=255u8).map(|b| Tokenizer::byte_encode(&[b])).collect();
+            let mut kv = Vec::new();
+            let mut n_kv = 0u64;
+            let mut push_str = |k: &str, v: &str| {
+                kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                kv.extend_from_slice(k.as_bytes());
+                kv.extend_from_slice(&8u32.to_le_bytes());
+                kv.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                kv.extend_from_slice(v.as_bytes());
+                n_kv += 1;
+            };
+            push_str("general.architecture", arch);
+            if let Some(p) = pre {
+                push_str("tokenizer.ggml.pre", p);
+            }
+            let k = "tokenizer.ggml.tokens";
+            kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            kv.extend_from_slice(k.as_bytes());
+            kv.extend_from_slice(&9u32.to_le_bytes());
+            kv.extend_from_slice(&8u32.to_le_bytes());
+            kv.extend_from_slice(&(vocab.len() as u64).to_le_bytes());
+            for s in &vocab {
+                kv.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                kv.extend_from_slice(s.as_bytes());
+            }
+            n_kv += 1;
+
+            let mut out = Vec::new();
+            out.extend_from_slice(b"GGUF");
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&n_kv.to_le_bytes());
+            out.extend_from_slice(&kv);
+            std::fs::write(&path, out).unwrap();
+            let g = gguf::Gguf::open(&path).unwrap();
+            Tokenizer::from_gguf(&g).unwrap()
+        }
+
+        let t_inkling = build_tok_gguf("inkling2_loop", Some("inkling"));
+        assert!(t_inkling.is_gpt4o_pre, "pre_name == \"inkling\" must enable is_gpt4o_pre");
+
+        let t_arch_loop = build_tok_gguf("inkling2_loop", None);
+        assert!(t_arch_loop.is_gpt4o_pre, "arch == \"inkling2_loop\" fallback must enable is_gpt4o_pre");
+
+        let t_arch_ink2 = build_tok_gguf("inkling2", None);
+        assert!(t_arch_ink2.is_gpt4o_pre, "arch == \"inkling2\" fallback must enable is_gpt4o_pre");
+
+        let t_qwen = build_tok_gguf("qwen35", Some("qwen35"));
+        assert!(!t_qwen.is_gpt4o_pre, "qwen35 must not enable is_gpt4o_pre");
     }
 }

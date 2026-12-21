@@ -34,18 +34,6 @@ pub enum AnchorKind {
     PinnedBase = 4,
 }
 
-impl AnchorKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::GenEnd => "gen-end",
-            Self::Periodic => "periodic",
-            Self::PromptEnd => "prompt-end",
-            Self::Structural => "structural",
-            Self::PinnedBase => "pinned-base",
-        }
-    }
-}
-
 /// Structural token offsets and session affinity derived by the HTTP prompt renderer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptHints {
@@ -651,10 +639,6 @@ impl PrefixCacheIndex {
         &self.live_aux_kv_tokens
     }
 
-    pub fn live_bank_idx(&self) -> Option<usize> {
-        self.live_bank_idx
-    }
-
     fn next_tick(&mut self) -> u64 {
         self.tick += 1;
         self.tick
@@ -752,7 +736,7 @@ impl PrefixCacheIndex {
                 let aux_ok = trunk_ok && a.has_aux && b.aux_kv_len >= l;
                 (trunk_ok, aux_ok)
             }
-            AnchorBacking::LiveOnly | AnchorBacking::Ephemeral => {
+            AnchorBacking::LiveOnly | AnchorBacking::Ephemeral | AnchorBacking::PendingLive => {
                 let trunk_ok =
                     self.live_kv_tokens.len() >= l && self.live_kv_tokens[..l] == a.tokens[..l];
                 let aux_ok = trunk_ok
@@ -761,7 +745,6 @@ impl PrefixCacheIndex {
                     && self.live_aux_kv_tokens[..l] == a.tokens[..l];
                 (trunk_ok, aux_ok)
             }
-            AnchorBacking::PendingLive => (false, false),
         }
     }
 
@@ -1286,7 +1269,8 @@ impl PrefixCacheIndex {
             }
             // A covering save copies zero bytes, so it must not re-tag the resident bank's
             // owner: `choose_conv_bank` arm (b) keys in-place updates on `b.session_key`.
-            if !covering && session_key.is_some() {
+            // Evicting from `sync_from == 0` with `session_key == None` clears the old tenant's key.
+            if !covering && (bs.sync_from == 0 || session_key.is_some()) {
                 bank.session_key = session_key;
             }
             bank.last_used_tick = tick;
@@ -2911,5 +2895,60 @@ mod tests {
         let p = seq(1, 64);
         unbanked.record_live_written(0, &seq(2, 64), true);
         assert!(unbanked.plan_save_ephemeral(&p, true).is_none());
+    }
+
+    #[test]
+    fn pending_live_anchor_restores_after_cancelled_prefill_while_live_kv_matches() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(2, true, 4));
+        let p = seq(100, 128);
+        idx.record_live_written(0, &p[..64], true);
+        let p_mid = idx
+            .plan_save(&p[..64], AnchorKind::Periodic, true, Some(7), false)
+            .unwrap();
+        assert_eq!(p_mid.target_backing, AnchorBacking::PendingLive);
+        idx.pre_invalidate_for_save(&p_mid);
+        idx.commit_save(&p_mid, &p[..64], AnchorKind::Periodic, Some(7), false, false);
+
+        // Prefill writes one more chunk, then client cancels before PromptEnd bank sync.
+        idx.record_live_written(64, &p[64..96], true);
+
+        let mut retry = p[..64].to_vec();
+        retry.extend(seq(9000, 32));
+        let (r, rep) = idx.plan_restore(&retry, true, true, false);
+        let r = r.expect("PendingLive anchor must restore while live_kv_tokens still matches");
+        assert_eq!(r.len, 64);
+        assert_eq!(r.bank_id, None);
+        assert!(!r.need_kv_copy);
+        assert!(r.restore_aux);
+        assert_eq!(rep.reason, MissReason::PrefixHit);
+
+        // Overwriting live KV from 0 invalidates the PendingLive anchor.
+        idx.record_live_written(0, &seq(50_000, 64), true);
+        assert!(idx.plan_restore(&retry, true, true, false).0.is_none());
+    }
+
+    #[test]
+    fn keyless_bank_eviction_clears_stale_tenant_session_key() {
+        let mut idx = PrefixCacheIndex::new(CacheConfig::banked(1, false, 2));
+        let a = seq(1, 64);
+        idx.record_live_written(0, &a, true);
+        let pa = idx.plan_save(&a, AnchorKind::PromptEnd, true, Some(42), true).unwrap();
+        idx.pre_invalidate_for_save(&pa);
+        idx.commit_save(&pa, &a, AnchorKind::PromptEnd, Some(42), true, false);
+        assert_eq!(idx.banks()[0].session_key, Some(42));
+
+        // Keyless request (`session_key == None`) evicts bank 0 from `sync_from == 0`.
+        idx.on_live_reset();
+        let b = seq(500, 64);
+        idx.record_live_written(0, &b, true);
+        let pb = idx.plan_save(&b, AnchorKind::PromptEnd, true, None, true).unwrap();
+        assert_eq!(pb.bank_sync.unwrap().sync_from, 0);
+        idx.pre_invalidate_for_save(&pb);
+        idx.commit_save(&pb, &b, AnchorKind::PromptEnd, None, true, false);
+        assert_eq!(
+            idx.banks()[0].session_key,
+            None,
+            "evicting a bank from sync_from == 0 with session_key == None must clear old tenant key"
+        );
     }
 }

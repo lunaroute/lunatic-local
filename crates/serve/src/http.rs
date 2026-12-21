@@ -476,7 +476,7 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
 pub fn parse_anthropic_system(v: Option<&Value>) -> Result<Option<String>, (StatusCode, String)> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok((!s.is_empty()).then(|| s.clone())),
+        Some(Value::String(s)) => Ok((!s.is_empty()).then(|| crate::escape_literal_sentinels(s))),
         Some(Value::Array(blocks)) => {
             let mut parts = Vec::with_capacity(blocks.len());
             for b in blocks {
@@ -492,7 +492,7 @@ pub fn parse_anthropic_system(v: Option<&Value>) -> Result<Option<String>, (Stat
                     }
                 }
             }
-            Ok((!parts.is_empty()).then(|| parts.join("\n")))
+            Ok((!parts.is_empty()).then(|| crate::escape_literal_sentinels(&parts.join("\n"))))
         }
         _ => Err((StatusCode::BAD_REQUEST, "system must be a string or array of text blocks".into())),
     }
@@ -1324,16 +1324,23 @@ pub fn prepare_prompt(
         });
     }
 
-    // The generic Qwen3.5/3.8, Flint, Hunyuan and Glimmer renderers take no `tools` argument:
-    // admitting a tool schema here would accept the request and silently drop it, so fail fast
-    // the way /v1/responses does for tool shapes it cannot serve.
-    if tools_val
-        .and_then(|t| t.as_array())
-        .is_some_and(|a| !a.is_empty())
-    {
+    // Generic Qwen3.5/3.8, Nemotron, Flint, Hunyuan and Glimmer renderers carry no native tool
+    // schema, so accept optional/auto/none `tools` arrays from agent harnesses (Claude Code,
+    // OpenAI SDKs) and fail fast only when `tool_choice` explicitly forces a tool call.
+    let tool_forced = match raw_body.and_then(|v| v.get("tool_choice")) {
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("required"),
+        Some(Value::Object(o)) => o.get("type").and_then(|t| t.as_str()).is_some_and(|t| {
+            t.eq_ignore_ascii_case("function")
+                || t.eq_ignore_ascii_case("tool")
+                || t.eq_ignore_ascii_case("any")
+                || t.eq_ignore_ascii_case("required")
+        }),
+        _ => false,
+    };
+    if dialect != ModelDialect::NemotronDecision && tool_forced {
         return Err((
             StatusCode::BAD_REQUEST,
-            "tools are not supported for this model architecture; use a Qwen4 or Inkling model for tool calling".to_string(),
+            "forced tool_choice is not supported for this model architecture; use a Qwen4, Inkling, or Mistral model for tool calling".to_string(),
         ));
     }
     let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
@@ -1460,9 +1467,6 @@ struct Job {
     /// Real prompt token count. The vision path only knows it once the worker has encoded the
     /// images (`QueuedGenReq::prompt_tokens_out`), so it is read through `Job::prompt_tokens`.
     prompt_tokens: Arc<AtomicUsize>,
-    /// True for multimodal requests: their prompt count settles after the first token, so a
-    /// handler that reports `input_tokens` up front must wait for it.
-    is_mm: bool,
     cached_tokens: Arc<AtomicUsize>,
     prefix_report: Arc<Mutex<Option<prefix_cache::PrefixReport>>>,
     /// Set by the scheduler worker when generation fails before producing a normal stop.
@@ -1556,7 +1560,6 @@ fn enqueue_prepared(
     let job = Arc::new(Job {
         max_new,
         prompt_tokens: prompt_tokens.clone(),
-        is_mm: prepared.mm.is_some(),
         cached_tokens: cached_tokens.clone(),
         prefix_report: prefix_report.clone(),
         error: error.clone(),
@@ -3329,6 +3332,7 @@ async fn responses_openai(
     let synthetic = json!({
         "messages": messages_val,
         "tools": tools_val,
+        "tool_choice": v.get("tool_choice"),
         "reasoning_effort": effort,
         "prompt_cache_key": v.get("prompt_cache_key"),
         "user": v.get("user"),
@@ -3362,7 +3366,7 @@ async fn responses_openai(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -3950,17 +3954,17 @@ async fn sse_anthropic(
             json!({"type": "message_start", "message": {
                 "id": id, "type": "message", "role": "assistant", "model": model,
                 "content": [], "stop_reason": null, "stop_sequence": null,
-                "usage": {"input_tokens": job.prompt_tokens().saturating_sub(cached), "output_tokens": 0}}}),
+                "usage": {
+                    "input_tokens": job.prompt_tokens().saturating_sub(cached),
+                    "cache_read_input_tokens": cached,
+                    "output_tokens": 0
+                }}}),
         )
     };
-    // A vision request's real prompt count (text + image rows) only exists once the worker has
-    // encoded the images, which happens before its first token: defer `message_start` until then
-    // so the usage it carries is the prefill the engine actually ran. Text prompts know their
-    // count up front and send it immediately.
-    let mut start_pending = job.is_mm;
-    if !start_pending && !sx.send_now(start_frame(&job)).await {
-        return;
-    }
+    // Defer `message_start` until token 0 (or stream close on 0 tokens): the worker publishes
+    // both multimodal `prompt_tokens` and prefix-cache `cached_tokens` before emitting token 0,
+    // and `message_start` must always precede `content_block_start`.
+    let mut start_pending = true;
 
     if job.split_reasoning || job.is_inkling || job.is_mistral || job.is_glimmer_recipient {
         // Track current open Anthropic block: 0 = none, 1 = thinking, 2 = text
@@ -3978,8 +3982,8 @@ async fn sse_anthropic(
             rx,
             Some(sx),
             &mut |d| {
-                if std::mem::take(&mut start_pending) {
-                    sx_emit.queue(start_frame(&job));
+                if std::mem::take(&mut start_pending) && !sx_emit.queue(start_frame(&job)) {
+                    return false;
                 }
                 match d {
                     OpenAiDelta::Reasoning(s) => {
@@ -4100,20 +4104,21 @@ async fn sse_anthropic(
         return;
     }
 
-    if !sx
-        .send_now(fmt_ev(
-            "content_block_start",
-            json!({"type": "content_block_start", "index": 0,
-                   "content_block": {"type": "text", "text": ""}}),
-        ))
-        .await
-    {
-        return;
-    }
+    let mut block_started = false;
     let sx_emit = sx.clone();
     let (n, matched) = drive_text_stream_inner(&job.tok, stop_seqs, rx, Some(sx), &mut |d| {
-        if std::mem::take(&mut start_pending) {
-            sx_emit.queue(start_frame(&job));
+        if std::mem::take(&mut start_pending) && !sx_emit.queue(start_frame(&job)) {
+            return false;
+        }
+        if !block_started {
+            block_started = true;
+            if !sx_emit.queue(fmt_ev(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 0,
+                       "content_block": {"type": "text", "text": ""}}),
+            )) {
+                return false;
+            }
         }
         sx_emit.queue(fmt_ev(
             "content_block_delta",
@@ -4135,6 +4140,17 @@ async fn sse_anthropic(
                 json!({"type": "error", "error": {"type": "api_error", "message": msg}}),
             ))
             .await;
+        return;
+    }
+    if !block_started
+        && !sx
+            .send_now(fmt_ev(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 0,
+                       "content_block": {"type": "text", "text": ""}}),
+            ))
+            .await
+    {
         return;
     }
     let _ = sx
@@ -4344,17 +4360,53 @@ mod tests {
             "messages": [{"role": "user", "content": "weather in Paris?"}],
             "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
         });
-        for dialect in [ModelDialect::Qwen, ModelDialect::Flint] {
-            let err = match prepare_prompt(&tok, dialect, false, &[], None, &gen_req(None), vec![], Some(&raw)) {
-                Ok(_) => panic!("tools must fail fast on dialects that cannot render them"),
-                Err(e) => e,
-            };
-            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        let generic_dialects = [
+            ModelDialect::Qwen,
+            ModelDialect::Flint,
+            ModelDialect::Glimmer,
+            ModelDialect::Hunyuan,
+        ];
+        // Omitted / `"auto"` / `"none"` `tool_choice` with `tools` is accepted on generic dialects
+        // so Claude Code / OpenAI agent harnesses do not get 400.
+        for choice in [
+            None,
+            Some(json!("auto")),
+            Some(json!({"type": "auto"})),
+            Some(json!("none")),
+            Some(json!({"type": "none"})),
+        ] {
+            let mut body = raw.clone();
+            if let Some(c) = choice {
+                body["tool_choice"] = c;
+            }
+            for dialect in generic_dialects {
+                prepare_prompt(&tok, dialect, false, &[], None, &gen_req(None), vec![], Some(&body))
+                    .expect("non-forced tools must be accepted on generic dialects");
+            }
         }
-        // `tool_choice: "none"` disables tools, so the same body is servable.
-        let mut none_body = raw.clone();
-        none_body["tool_choice"] = json!("none");
-        prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&none_body)).unwrap();
+        // Forced `tool_choice` must still return 400 Bad Request and mention Qwen4, Inkling, and Mistral.
+        for forced in [
+            json!("required"),
+            json!({"type": "function", "function": {"name": "get_weather"}}),
+            json!({"type": "tool", "name": "get_weather"}),
+            json!({"type": "any"}),
+            json!({"type": "required"}),
+        ] {
+            let mut body = raw.clone();
+            body["tool_choice"] = forced.clone();
+            for dialect in generic_dialects {
+                let err = match prepare_prompt(&tok, dialect, false, &[], None, &gen_req(None), vec![], Some(&body)) {
+                    Ok(_) => panic!("forced tool_choice {forced} must fail fast on {dialect:?}"),
+                    Err(e) => e,
+                };
+                assert_eq!(err.0, StatusCode::BAD_REQUEST);
+                assert!(
+                    err.1.contains("Qwen4") && err.1.contains("Inkling") && err.1.contains("Mistral"),
+                    "error must mention Qwen4, Inkling, and Mistral: {}",
+                    err.1
+                );
+            }
+        }
     }
 
     #[test]
@@ -4951,6 +5003,172 @@ mod tests {
         assert_eq!(msgs[0].1.matches(crate::IMAGE_SENTINEL).count(), 1);
         assert!(msgs[0].1.contains(crate::IMAGE_SENTINEL_TEXT));
         assert!(msgs[0].1.contains("before") && msgs[0].1.contains("after"));
+    }
+
+    #[test]
+    fn parse_anthropic_system_escapes_literal_sentinel_and_guard_markers() {
+        let raw_sys = format!(
+            "system {} {} {} prompt",
+            crate::IMAGE_SENTINEL,
+            crate::DATA_GUARD_OPEN,
+            crate::DATA_GUARD_CLOSE
+        );
+        let s1 = parse_anthropic_system(Some(&json!(raw_sys))).unwrap().unwrap();
+        assert_eq!(s1.matches(crate::IMAGE_SENTINEL).count(), 0);
+        assert!(!s1.contains(crate::DATA_GUARD_OPEN) && !s1.contains(crate::DATA_GUARD_CLOSE));
+
+        let s2 = parse_anthropic_system(Some(&json!([{"type": "text", "text": raw_sys}])))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s2.matches(crate::IMAGE_SENTINEL).count(), 0);
+        assert!(!s2.contains(crate::DATA_GUARD_OPEN) && !s2.contains(crate::DATA_GUARD_CLOSE));
+
+        let tok = test_tokenizer("qwen35");
+        let body = json!([{"role": "user", "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": format!("data:image/png;base64,{PNG_B64}")}
+        ]}]);
+        let (msgs, images) = parse_messages_mm(&body).unwrap();
+        let mut req = gen_req(Some("none"));
+        req.system = Some(s1);
+        req.messages = msgs;
+        let prep = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &req, images, None).unwrap();
+        let (mm_prompt, mm_imgs) = prep.mm.unwrap();
+        assert_eq!(mm_imgs.len(), 1);
+        assert_eq!(mm_prompt.matches(crate::IMAGE_SENTINEL).count(), 1);
+    }
+
+    #[test]
+    fn sse_anthropic_defers_message_start_with_cached_usage_and_orders_before_content_block_start() {
+        let tok = Arc::new(test_tokenizer("qwen35"));
+        let h_tok = tok.encode("H").unwrap()[0];
+        let i_tok = tok.encode("i").unwrap()[0];
+
+        let parse_sse = |frames: &[String]| -> Vec<(String, Value)> {
+            frames
+                .iter()
+                .filter_map(|f| {
+                    let mut ev = String::new();
+                    let mut data = None;
+                    for line in f.lines() {
+                        if let Some(e) = line.strip_prefix("event: ") {
+                            ev = e.to_string();
+                        } else if let Some(d) = line.strip_prefix("data: ") {
+                            data = serde_json::from_str::<Value>(d).ok();
+                        }
+                    }
+                    data.map(|d| (ev, d))
+                })
+                .collect()
+        };
+
+        let mk_job = |split_reasoning: bool, prompt_toks: usize| -> Arc<Job> {
+            Arc::new(Job {
+                max_new: 16,
+                prompt_tokens: Arc::new(AtomicUsize::new(prompt_toks)),
+                cached_tokens: Arc::new(AtomicUsize::new(0)),
+                prefix_report: Arc::new(Mutex::new(None)),
+                error: Arc::new(Mutex::new(None)),
+                cancel: Arc::new(AtomicBool::new(false)),
+                tok: tok.clone(),
+                model: "test-model".to_string(),
+                is_qwen4: false,
+                split_reasoning,
+                qwen4_thinking_open: false,
+                is_inkling: false,
+                inkling_thinking_open: false,
+                is_mistral: false,
+                is_glimmer_recipient: false,
+            })
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Multimodal plain-text branch (`split_reasoning == false`):
+            //    `message_start` MUST precede `content_block_start`.
+            {
+                let job = mk_job(false, 12);
+                let (tok_tx, tok_rx) = mpsc::unbounded_channel::<u32>();
+                let (sse_tx, mut sse_rx) = mpsc::channel::<String>(32);
+                let sx = SseSender {
+                    tx: sse_tx,
+                    outbox: Arc::new(Mutex::new(VecDeque::new())),
+                    cancel: job.cancel.clone(),
+                };
+                let j2 = job.clone();
+                let handle = tokio::spawn(async move {
+                    sse_anthropic(j2, tok_rx, Vec::new(), &sx, "msg_mm", "test-model").await;
+                });
+                tokio::task::yield_now().await;
+                assert!(
+                    sse_rx.try_recv().is_err(),
+                    "no SSE frame (especially content_block_start) may be emitted before token 0"
+                );
+                job.prompt_tokens.store(120, Ordering::Release);
+                tok_tx.send(h_tok).unwrap();
+                tok_tx.send(i_tok).unwrap();
+                drop(tok_tx);
+                handle.await.unwrap();
+
+                let mut frames = Vec::new();
+                while let Ok(f) = sse_rx.try_recv() {
+                    frames.push(f);
+                }
+                let evs = parse_sse(&frames);
+                let names: Vec<&str> = evs.iter().map(|(e, _)| e.as_str()).collect();
+                assert_eq!(names[0], "message_start", "message_start must be first event, got {names:?}");
+                assert_eq!(names[1], "content_block_start", "content_block_start must follow message_start, got {names:?}");
+                assert_eq!(evs[0].1["message"]["usage"]["input_tokens"], 120);
+                assert_eq!(evs[0].1["message"]["usage"]["cache_read_input_tokens"], 0);
+            }
+
+            // 2. Text stream with cached prefix tokens published by worker right before token 0
+            //    (tested on both plain-text and split_reasoning branches) + 0-token close.
+            for (split_reasoning, zero_toks) in [(false, false), (true, false), (false, true)] {
+                let job = mk_job(split_reasoning, 100);
+                let (tok_tx, tok_rx) = mpsc::unbounded_channel::<u32>();
+                let (sse_tx, mut sse_rx) = mpsc::channel::<String>(32);
+                let sx = SseSender {
+                    tx: sse_tx,
+                    outbox: Arc::new(Mutex::new(VecDeque::new())),
+                    cancel: job.cancel.clone(),
+                };
+                let j2 = job.clone();
+                let handle = tokio::spawn(async move {
+                    sse_anthropic(j2, tok_rx, Vec::new(), &sx, "msg_cache", "test-model").await;
+                });
+                tokio::task::yield_now().await;
+                assert!(
+                    sse_rx.try_recv().is_err(),
+                    "message_start must be deferred until worker publishes cached_tokens before token 0"
+                );
+                // Worker restores 64 cached tokens, then emits token 0 (or closes on 0 tokens).
+                job.cached_tokens.store(64, Ordering::Release);
+                if !zero_toks {
+                    tok_tx.send(h_tok).unwrap();
+                    tok_tx.send(i_tok).unwrap();
+                }
+                drop(tok_tx);
+                handle.await.unwrap();
+
+                let mut frames = Vec::new();
+                while let Ok(f) = sse_rx.try_recv() {
+                    frames.push(f);
+                }
+                let evs = parse_sse(&frames);
+                let names: Vec<&str> = evs.iter().map(|(e, _)| e.as_str()).collect();
+                assert_eq!(names[0], "message_start", "got {names:?}");
+                assert_eq!(names[1], "content_block_start", "got {names:?}");
+                assert_eq!(evs[0].1["message"]["usage"]["input_tokens"], 36);
+                assert_eq!(evs[0].1["message"]["usage"]["cache_read_input_tokens"], 64);
+                let delta_ev = evs.iter().find(|(e, _)| e == "message_delta").unwrap();
+                assert_eq!(delta_ev.1["usage"]["input_tokens"], 36);
+                assert_eq!(delta_ev.1["usage"]["cache_read_input_tokens"], 64);
+            }
+        });
     }
 
     #[test]
