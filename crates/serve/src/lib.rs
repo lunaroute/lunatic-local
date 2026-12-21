@@ -3255,6 +3255,23 @@ fn hunyuan_vulkan_translation() -> Result<()> {
     assert!(eng.tok.decode(&changed)?.to_lowercase().contains("apple"), "unexpected translation: {:?}", eng.tok.decode(&changed)?);
     assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), shared));
 
+    // Greedy caches an ID, not scores. Sampling must replay the last prompt row
+    // once, then reuse its full scores even after decoding the generated suffix.
+    let cfg = SampleCfg { temp: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0 };
+    let sampled = |eng: &mut Engine| -> Result<(Vec<u32>, usize)> {
+        let mut out = Vec::new();
+        let (_, hit) = eng.chat_tokens_with_opts(&ids, 8, Some((&cfg, 42)), None, &[], &mut |id| {
+            out.push(id);
+            true
+        })?;
+        Ok((out, hit))
+    };
+    let (tokens, hit) = sampled(&mut eng)?;
+    assert_eq!(hit, ids.len() - 1);
+    assert!(tokens.len() > 1);
+    assert_eq!(sampled(&mut eng)?, (tokens, ids.len()));
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), ids.len()));
+
     // 3. All 5 segmented `eval_logits_batch` invariants (matching `hunyuan_metal_translation`).
     let (prefix, end) = ids.split_at(12);
     eng.prime_prefix(prefix)?;
@@ -3315,6 +3332,7 @@ fn hunyuan_vulkan_translation() -> Result<()> {
         assert_eq!(expected, reversed);
         let separate = run(&[(&ids, 5), (&other, 5), (&[1; 513], 1)])?;
         assert_eq!(separate[..2], expected[..2]);
+        assert_eq!(separate[2].len(), 1);
         assert!(run(&[(&ids, 1024)]).is_err());
         assert!(run(&[(&[], 1)]).is_err());
     }

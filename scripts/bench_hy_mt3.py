@@ -1,4 +1,4 @@
-"""Measure warm greedy Hy-MT3 decode on a local server (use --ctx 4096 or larger).
+"""Measure warm greedy or seeded sampled Hy-MT3 decode (use --ctx 4096 or larger).
 
 Run with the server idle. Each case primes its prompt once, then times exact
 prefix hits. The cached logits supply the first token, so report N-1 decode
@@ -41,11 +41,13 @@ def decode_bytes(quant, prompt, generated):
     return weights + layers * 2 * kv * 2 * (prompt + generated / 2)
 
 
-def bench(port, runs, repeats, quant, stream_gbs):
+def bench(port, runs, repeats, quant, stream_gbs, sampled=False):
     payload = {
         'model': 'default', 'temperature': 0, 'max_tokens': 40,
         'messages': [{'role': 'user', 'content': INSTRUCTION + TEXT * repeats}],
     }
+    if sampled:
+        payload.update(temperature=0.7, top_k=20, top_p=0.8, seed=42)
     request = urllib.request.Request(
         f'http://127.0.0.1:{port}/v1/chat/completions',
         data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'},
@@ -121,6 +123,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--runs', type=int, default=5)
+    parser.add_argument('--sampled', action='store_true', help='single-request sampling at T=0.7, top_k=20, top_p=0.8, seed=42')
     parser.add_argument('--same-target', action='store_true', help='use a common French instruction for concurrent requests')
     parser.add_argument('--concurrency', type=int, choices=range(2, 17), help='time concurrent bursts instead of cached decode')
     parser.add_argument('--long', action='store_true', help='also measure a 3,545-token prompt')
@@ -131,6 +134,8 @@ if __name__ == '__main__':
         parser.error('--stream-gbs requires a positive value and --quant')
     if args.runs < 1:
         parser.error('--runs must be positive')
+    if args.sampled and args.concurrency:
+        parser.error('--sampled is for single requests; concurrent translation is greedy')
     if args.concurrency:
         concurrent_bench(args.port, args.runs, args.concurrency, args.same_target)
     elif args.same_target:
@@ -138,4 +143,4 @@ if __name__ == '__main__':
     else:
         counts = (1, 8, 32, 64) if args.long else (1, 8, 32)
         for count in counts:
-            bench(args.port, args.runs, count, args.quant, args.stream_gbs)
+            bench(args.port, args.runs, count, args.quant, args.stream_gbs, args.sampled)
