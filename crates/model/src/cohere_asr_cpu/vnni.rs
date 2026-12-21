@@ -181,3 +181,302 @@ unsafe fn frame_tile<const VNNI: bool>(
         }
     }
 }
+
+// AVX-512 VNNI encoder GEMM: 16 lanes per zmm cover 64 frames in four groups.
+#[repr(align(64))]
+struct Frames512 {
+    q: [[[i32; 16]; 4]; 8],
+    scale: [[f32; 16]; 4],
+    sum: [[f32; 16]; 4],
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,f16c,avx2")]
+pub(super) unsafe fn gemm_int_avx512(
+    mat: &PackedMat,
+    x: &[f32],
+    m: usize,
+    y: &mut [f32],
+    pool: &Pool,
+) {
+    assert_eq!(mat.fmt, WeightFmt::Q4_1);
+    assert_eq!(x.len(), m * mat.k);
+    assert_eq!(y.len(), m * mat.rows);
+    let nb = mat.k / 32;
+    assert_eq!(mat.codes.len(), mat.rows * nb * 16);
+    assert_eq!(mat.params.len(), mat.rows * nb * 4);
+    let count = m.div_ceil(64) * nb;
+    let mut frames: Vec<std::mem::MaybeUninit<Frames512>> = Vec::with_capacity(count);
+    // SAFETY: Every element `0..count` is fully initialized by the parallel
+    // quantization pass below before `frames` is read in the GEMM pass.
+    unsafe { frames.set_len(count) };
+    let ptr = SyncPtr(frames.as_mut_ptr().cast::<Frames512>());
+    let chunk = count.div_ceil(pool.threads());
+    pool.run(&|id| {
+        let ptr = &ptr;
+        for index in id * chunk..((id + 1) * chunk).min(count) {
+            let start = index / nb * 64;
+            let valid = (m - start).min(64);
+            let dst_f = unsafe { ptr.0.add(index) };
+            if valid < 64 {
+                unsafe { std::ptr::write_bytes(dst_f, 0, 1) };
+            }
+            let k_off = index % nb * 32;
+            for local in 0..valid {
+                let t = start + local;
+                let off = t * mat.k + k_off;
+                let xb = &x[off..off + 32];
+                let g = local / 16;
+                let lane = local % 16;
+                let (q, d, sum) = unsafe { quant_block::<false>(xb) };
+                let words: [i32; 8] = unsafe { std::mem::transmute(q) };
+                unsafe {
+                    (*dst_f).scale[g][lane] = d;
+                    (*dst_f).sum[g][lane] = sum;
+                    for j in 0..8 {
+                        (*dst_f).q[j][g][lane] = words[j];
+                    }
+                }
+            }
+        }
+    });
+    let frames: &[Frames512] =
+        unsafe { std::slice::from_raw_parts(frames.as_ptr().cast::<Frames512>(), count) };
+    let next = AtomicUsize::new(0);
+    let dst = SyncPtr(y.as_mut_ptr());
+    let tiles = mat.rows.div_ceil(16);
+    let total_tiles = tiles * m.div_ceil(64);
+    let step = if total_tiles >= pool.threads() * 64 { 4 } else { 1 };
+    pool.run(&|_| loop {
+        let base = next.fetch_add(step, Ordering::Relaxed);
+        if base >= total_tiles {
+            break;
+        }
+        for tile in base..(base + step).min(total_tiles) {
+            let t = tile / tiles * 64;
+            let r = tile % tiles * 16;
+            let f = &frames[t / 64 * nb..][..nb];
+            // Each worker owns a disjoint 64-frame by 16-output rectangle.
+            unsafe { frame_vnni_512(mat, f, dst, t, (t + 64).min(m), r, (r + 16).min(mat.rows)) };
+        }
+    });
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,f16c,avx2")]
+unsafe fn frame_vnni_512(
+    mat: &PackedMat,
+    frames: &[Frames512],
+    dst: SyncPtr<f32>,
+    t: usize,
+    end: usize,
+    r0: usize,
+    r1: usize,
+) {
+    unsafe {
+        let mut r = r0;
+        while r + 8 <= r1 {
+            frame_vnni_512_rows8(mat, frames, dst, t, end, r);
+            r += 8;
+        }
+        while r + 2 <= r1 {
+            frame_vnni_512_rows2(mat, frames, dst, t, end, r);
+            r += 2;
+        }
+        while r < r1 {
+            frame_vnni_512_row1(mat, frames, dst, t, end, r);
+            r += 1;
+        }
+    }
+}
+
+// Eight output rows share every 64-byte frame load (8 VNNI MACs per activation
+// load) while keeping 18 zmm registers live so nothing spills to the stack.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,f16c,avx2")]
+unsafe fn frame_vnni_512_rows8(
+    mat: &PackedMat,
+    frames: &[Frames512],
+    dst: SyncPtr<f32>,
+    t: usize,
+    end: usize,
+    r: usize,
+) {
+    unsafe {
+        let nb = frames.len();
+        let code_row = nb * 16;
+        let param_row = nb * 4;
+        let codes = mat.codes.as_ptr();
+        let params = mat.params.as_ptr();
+        let count = end - t;
+        let groups = count.div_ceil(16).min(4);
+        for g in 0..groups {
+            let mut acc = [_mm512_setzero_ps(); 8];
+            for (b, f) in frames.iter().enumerate() {
+                let pbase = params.add(r * param_row + b * 4);
+                let cbase = codes.add(r * code_row + b * 16);
+                let mut dot = [_mm512_setzero_si512(); 8];
+                for j in 0..8 {
+                    let q = _mm512_loadu_si512(f.q[j][g].as_ptr().cast::<__m512i>());
+                    let cj = cbase.add((j % 4) * 4);
+                    let shift = (j / 4) * 4;
+                    for rr in 0..8 {
+                        let packed = cj.add(rr * code_row).cast::<i32>().read_unaligned();
+                        let w = _mm512_set1_epi32((packed >> shift) & 0x0f0f0f0f);
+                        dot[rr] = _mm512_dpbusd_epi32(dot[rr], w, q);
+                    }
+                }
+                let scale = _mm512_loadu_ps(f.scale[g].as_ptr());
+                let sum = _mm512_loadu_ps(f.sum[g].as_ptr());
+                for (rr, dot) in dot.into_iter().enumerate() {
+                    let p = pbase.add(rr * param_row);
+                    let d = _mm512_set1_ps(rd_f16(p, 0));
+                    let min = _mm512_set1_ps(rd_f16(p, 2));
+                    acc[rr] = _mm512_fmadd_ps(
+                        _mm512_cvtepi32_ps(dot),
+                        _mm512_mul_ps(scale, d),
+                        _mm512_fmadd_ps(sum, min, acc[rr]),
+                    );
+                }
+            }
+            let mut lanes = [[0.0f32; 16]; 8];
+            for (rr, value) in acc.iter().enumerate() {
+                _mm512_storeu_ps(lanes[rr].as_mut_ptr(), *value);
+            }
+            let g_valid = count.saturating_sub(g * 16).min(16);
+            for local in 0..g_valid {
+                let base = (t + g * 16 + local) * mat.rows + r;
+                let row8 = _mm256_setr_ps(
+                    lanes[0][local],
+                    lanes[1][local],
+                    lanes[2][local],
+                    lanes[3][local],
+                    lanes[4][local],
+                    lanes[5][local],
+                    lanes[6][local],
+                    lanes[7][local],
+                );
+                _mm256_storeu_ps(dst.0.add(base), row8);
+            }
+        }
+    }
+}
+
+// Two output rows share every 64-byte frame load; one frame group is
+// accumulated at a time so all eight weight broadcasts stay in registers.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,f16c,avx2")]
+unsafe fn frame_vnni_512_rows2(
+    mat: &PackedMat,
+    frames: &[Frames512],
+    dst: SyncPtr<f32>,
+    t: usize,
+    end: usize,
+    r: usize,
+) {
+    unsafe {
+        let nb = frames.len();
+        let code_row = nb * 16;
+        let param_row = nb * 4;
+        let codes = mat.codes.as_ptr();
+        let params = mat.params.as_ptr();
+        let count = end - t;
+        // Skip trailing 16-frame groups that contain no active frames.
+        let groups = count.div_ceil(16).min(4);
+        for g in 0..groups {
+            let mut acc = [_mm512_setzero_ps(); 2];
+            for (b, f) in frames.iter().enumerate() {
+                let pbase = params.add(r * param_row + b * 4);
+                let cbase = codes.add(r * code_row + b * 16);
+                let mut dot = [_mm512_setzero_si512(); 2];
+                for j in 0..8 {
+                    let q =
+                        _mm512_loadu_si512(f.q[j][g].as_ptr().cast::<__m512i>());
+                    let cj = cbase.add((j % 4) * 4);
+                    let shift = (j / 4) * 4;
+                    let p0 = cj.cast::<i32>().read_unaligned();
+                    let p1 = cj.add(code_row).cast::<i32>().read_unaligned();
+                    let w0 = _mm512_set1_epi32((p0 >> shift) & 0x0f0f0f0f);
+                    let w1 = _mm512_set1_epi32((p1 >> shift) & 0x0f0f0f0f);
+                    dot[0] = _mm512_dpbusd_epi32(dot[0], w0, q);
+                    dot[1] = _mm512_dpbusd_epi32(dot[1], w1, q);
+                }
+                let scale = _mm512_loadu_ps(f.scale[g].as_ptr());
+                let sum = _mm512_loadu_ps(f.sum[g].as_ptr());
+                for (rr, dot) in dot.into_iter().enumerate() {
+                    let p = pbase.add(rr * param_row);
+                    let d = _mm512_set1_ps(rd_f16(p, 0));
+                    let min = _mm512_set1_ps(rd_f16(p, 2));
+                    // Q4_1's minimum multiplies the original (unquantized) frame sum.
+                    acc[rr] = _mm512_fmadd_ps(
+                        _mm512_cvtepi32_ps(dot),
+                        _mm512_mul_ps(scale, d),
+                        _mm512_fmadd_ps(sum, min, acc[rr]),
+                    );
+                }
+            }
+            let mut lanes = [[0.0f32; 16]; 2];
+            for (rr, value) in acc.iter().enumerate() {
+                _mm512_storeu_ps(lanes[rr].as_mut_ptr(), *value);
+            }
+            for (local, &value) in lanes[0].iter().enumerate() {
+                let idx = g * 16 + local;
+                if idx < count {
+                    dst.write((t + idx) * mat.rows + r, value);
+                }
+            }
+            for (local, &value) in lanes[1].iter().enumerate() {
+                let idx = g * 16 + local;
+                if idx < count {
+                    dst.write((t + idx) * mat.rows + r + 1, value);
+                }
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,f16c,avx2")]
+unsafe fn frame_vnni_512_row1(
+    mat: &PackedMat,
+    frames: &[Frames512],
+    dst: SyncPtr<f32>,
+    t: usize,
+    end: usize,
+    r: usize,
+) {
+    unsafe {
+        let mut acc = [_mm512_setzero_ps(); 4];
+        for (b, f) in frames.iter().enumerate() {
+            let block = r * frames.len() + b;
+            let p = mat.params.as_ptr();
+            let d = _mm512_set1_ps(rd_f16(p, block * 4));
+            let min = _mm512_set1_ps(rd_f16(p, block * 4 + 2));
+            let mut dot = [_mm512_setzero_si512(); 4];
+            for j in 0..8 {
+                let packed = mat
+                    .codes
+                    .as_ptr()
+                    .add(block * 16 + (j % 4) * 4)
+                    .cast::<i32>()
+                    .read_unaligned();
+                let w = _mm512_set1_epi32((packed >> ((j / 4) * 4)) & 0x0f0f0f0f);
+                for g in 0..4 {
+                    let q = _mm512_loadu_si512(f.q[j][g].as_ptr().cast::<__m512i>());
+                    dot[g] = _mm512_dpbusd_epi32(dot[g], w, q);
+                }
+            }
+            for g in 0..4 {
+                let scale = _mm512_loadu_ps(f.scale[g].as_ptr());
+                let sum = _mm512_loadu_ps(f.sum[g].as_ptr());
+                acc[g] = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(dot[g]),
+                    _mm512_mul_ps(scale, d),
+                    _mm512_fmadd_ps(sum, min, acc[g]),
+                );
+            }
+        }
+        let mut lanes = [0.0f32; 64];
+        for (g, value) in acc.iter().enumerate() {
+            _mm512_storeu_ps(lanes.as_mut_ptr().add(g * 16), *value);
+        }
+        for (j, &value) in lanes.iter().enumerate().take(end - t) {
+            dst.write((t + j) * mat.rows + r, value);
+        }
+    }
+}

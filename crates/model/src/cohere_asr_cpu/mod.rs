@@ -537,6 +537,7 @@ impl Encoder {
         Ok(Self { sub, layers, final_norm, bridge })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn forward(
         &self,
         cfg: &CohereAsrConfig,
@@ -546,19 +547,34 @@ impl Encoder {
         simd: SimdPath,
         pool: &Pool,
     ) -> anyhow::Result<Vec<f32>> {
+        let mut scratch = EngineScratch::default();
+        self.forward_into(cfg, mel, mel_frames, t_enc, simd, pool, &mut scratch)?;
+        Ok(std::mem::take(&mut scratch.enc_out))
+    }
+
+    fn forward_into(
+        &self,
+        cfg: &CohereAsrConfig,
+        mel: &[f32],
+        mel_frames: usize,
+        t_enc: usize,
+        simd: SimdPath,
+        pool: &Pool,
+        es: &mut EngineScratch,
+    ) -> anyhow::Result<()> {
         validate_config(cfg)?;
         let d = cfg.enc_dim;
-        let mut h = subsample_forward(&self.sub, cfg, mel, mel_frames, simd, pool)?;
-        let actual_t = h.len() / d;
+        subsample_forward_into(&self.sub, cfg, mel, mel_frames, simd, pool, es)?;
+        let actual_t = es.enc_h.len() / d;
         anyhow::ensure!(
             actual_t == t_enc,
             "subsampler produced {actual_t} frames, expected {t_enc}"
         );
         let rope = enc_rope_table(cfg, t_enc);
-        let mut scratch = EncScratch::new(cfg, t_enc);
+        es.enc.ensure(cfg, t_enc);
         rms_norm_rows_into(
-            &h,
-            &mut scratch.n[..t_enc * d],
+            &es.enc_h,
+            &mut es.enc.n[..t_enc * d],
             t_enc,
             d,
             &self.layers[0].norm_ff1,
@@ -567,32 +583,51 @@ impl Encoder {
             pool,
         );
         for (i, layer) in self.layers.iter().enumerate() {
-            encoder_layer_forward(layer, cfg, &mut h, t_enc, &rope, &mut scratch, simd, pool)?;
+            encoder_layer_forward(layer, cfg, &mut es.enc_h, t_enc, &rope, &mut es.enc, simd, pool)?;
             let next_norm = if i + 1 < self.layers.len() {
                 &self.layers[i + 1].norm_ff1
             } else {
                 &self.final_norm
             };
             add_scaled_bias_norm(
-                &mut h,
-                &scratch.tmp_a[..t_enc * d],
+                &mut es.enc_h,
+                &es.enc.tmp_a[..t_enc * d],
                 &layer.ff2_dn_b,
                 t_enc,
                 d,
                 cfg.enc_ff_scale,
                 next_norm,
                 cfg.enc_rms_eps,
-                &mut scratch.n[..t_enc * d],
+                &mut es.enc.n[..t_enc * d],
                 simd,
                 pool,
             );
         }
-        let mut out = vec![0.0f32; t_enc * cfg.dec_dim];
-        run_gemm(&self.bridge, &scratch.n[..t_enc * d], t_enc, &mut out, simd, pool);
-        Ok(out)
+        resize_no_shrink(&mut es.enc_out, t_enc * cfg.dec_dim);
+        run_gemm(
+            &self.bridge,
+            &es.enc.n[..t_enc * d],
+            t_enc,
+            &mut es.enc_out,
+            simd,
+            pool,
+        );
+        Ok(())
     }
 }
 
+#[inline]
+fn resize_no_shrink(buf: &mut Vec<f32>, len: usize) {
+    if buf.capacity() < len {
+        buf.resize(len, 0.0);
+    } else {
+        // SAFETY: `f32` has no drop glue and all callers overwrite `0..len`
+        // completely before reading from `buf`.
+        unsafe { buf.set_len(len) };
+    }
+}
+
+#[allow(dead_code)]
 fn subsample_forward(
     sub: &SubW,
     cfg: &CohereAsrConfig,
@@ -601,6 +636,20 @@ fn subsample_forward(
     simd: SimdPath,
     pool: &Pool,
 ) -> anyhow::Result<Vec<f32>> {
+    let mut es = EngineScratch::default();
+    subsample_forward_into(sub, cfg, mel, mel_frames, simd, pool, &mut es)?;
+    Ok(std::mem::take(&mut es.enc_h))
+}
+
+fn subsample_forward_into(
+    sub: &SubW,
+    cfg: &CohereAsrConfig,
+    mel: &[f32],
+    mel_frames: usize,
+    simd: SimdPath,
+    pool: &Pool,
+    es: &mut EngineScratch,
+) -> anyhow::Result<()> {
     let f0 = cfg.num_mel_bins;
     let channels = cfg.enc_sub_channels;
     anyhow::ensure!(mel.len() == mel_frames * f0, "mel length {} != {}*{}", mel.len(), mel_frames, f0);
@@ -611,9 +660,9 @@ fn subsample_forward(
     let t3 = (t2 + 1) / 2;
     let f3 = f2 / 2;
 
-    // Layer 0: Conv2d 1 -> 256, k=3 s=2 p=1, SiLU, layout [T1][F1][C].
-    let mut sub0 = vec![0.0f32; t1 * f1 * channels];
-    let sub0_ptr = SharedPtr(sub0.as_mut_ptr());
+    // Layer 0: Conv2d 1 -> 256, k=3 s=2 p=1, SiLU, layout [T1][F1][C] in `sub_a`.
+    resize_no_shrink(&mut es.sub_a, t1 * f1 * channels);
+    let sub0_ptr = SharedPtr(es.sub_a.as_mut_ptr());
     par_for_each(pool, t1, |ti| {
         for fi in 0..f1 {
             let mut patch = [0.0f32; 9];
@@ -643,14 +692,15 @@ fn subsample_forward(
         }
     });
 
-    // Layer 1: depthwise k=3 s=2 p=1 -> [T2][F2][C], pointwise 256x256 + bias + SiLU.
-    let mut dw1 = vec![0.0f32; t2 * f2 * channels];
-    let dw1_ptr = SharedPtr(dw1.as_mut_ptr());
+    // Layer 1: depthwise k=3 s=2 p=1 (`sub_a` -> `sub_b`), pointwise (`sub_b` -> `sub_a`).
+    resize_no_shrink(&mut es.sub_b, t2 * f2 * channels);
+    let dw1_ptr = SharedPtr(es.sub_b.as_mut_ptr());
+    let sub0_ro: &[f32] = &es.sub_a;
     par_for_each(pool, t2, |to| {
         for fo in 0..f2 {
             unsafe {
                 kernels::dw_conv_pos(
-                    sub0.as_ptr(),
+                    sub0_ro.as_ptr(),
                     dw1_ptr.at((to * f2 + fo) * channels),
                     to,
                     fo,
@@ -664,11 +714,9 @@ fn subsample_forward(
             }
         }
     });
-    drop(sub0);
-    let mut pw1 = vec![0.0f32; t2 * f2 * channels];
-    run_gemm(&sub.c3_w, &dw1, t2 * f2, &mut pw1, simd, pool);
-    drop(dw1);
-    let pw1_ptr = SharedPtr(pw1.as_mut_ptr());
+    resize_no_shrink(&mut es.sub_a, t2 * f2 * channels);
+    run_gemm(&sub.c3_w, &es.sub_b, t2 * f2, &mut es.sub_a, simd, pool);
+    let pw1_ptr = SharedPtr(es.sub_a.as_mut_ptr());
     par_for_each(pool, t2 * f2, |p| {
         unsafe {
             kernels::silu_bias_row(
@@ -680,14 +728,15 @@ fn subsample_forward(
         };
     });
 
-    // Layer 2: depthwise + pointwise; then flatten [T3, C*F3] in channel/freq order.
-    let mut dw2 = vec![0.0f32; t3 * f3 * channels];
-    let dw2_ptr = SharedPtr(dw2.as_mut_ptr());
+    // Layer 2: depthwise (`sub_a` -> `sub_b`), pointwise (`sub_b` -> `sub_a`), flatten (`sub_a` -> `sub_b`).
+    resize_no_shrink(&mut es.sub_b, t3 * f3 * channels);
+    let dw2_ptr = SharedPtr(es.sub_b.as_mut_ptr());
+    let pw1_ro: &[f32] = &es.sub_a;
     par_for_each(pool, t3, |to| {
         for fo in 0..f3 {
             unsafe {
                 kernels::dw_conv_pos(
-                    pw1.as_ptr(),
+                    pw1_ro.as_ptr(),
                     dw2_ptr.at((to * f3 + fo) * channels),
                     to,
                     fo,
@@ -701,11 +750,9 @@ fn subsample_forward(
             }
         }
     });
-    drop(pw1);
-    let mut pw2 = vec![0.0f32; t3 * f3 * channels];
-    run_gemm(&sub.c6_w, &dw2, t3 * f3, &mut pw2, simd, pool);
-    drop(dw2);
-    let pw2_ptr = SharedPtr(pw2.as_mut_ptr());
+    resize_no_shrink(&mut es.sub_a, t3 * f3 * channels);
+    run_gemm(&sub.c6_w, &es.sub_b, t3 * f3, &mut es.sub_a, simd, pool);
+    let pw2_ptr = SharedPtr(es.sub_a.as_mut_ptr());
     par_for_each(pool, t3 * f3, |p| {
         unsafe {
             kernels::silu_bias_row(
@@ -718,8 +765,8 @@ fn subsample_forward(
     });
     let flat_k = channels * f3;
     anyhow::ensure!(sub.out_w.k == flat_k, "unexpected pre_encode.out k {}", sub.out_w.k);
-    let mut flat = vec![0.0f32; t3 * flat_k];
-    let flat_ptr = SharedPtr(flat.as_mut_ptr());
+    resize_no_shrink(&mut es.sub_b, t3 * flat_k);
+    let flat_ptr = SharedPtr(es.sub_b.as_mut_ptr());
     par_for_each(pool, t3, |to| {
         let base = to * f3 * channels;
         for c in 0..channels {
@@ -729,18 +776,17 @@ fn subsample_forward(
             }
         }
     });
-    drop(pw2);
     let d = cfg.enc_dim;
-    let mut out = vec![0.0f32; t3 * d];
-    run_gemm(&sub.out_w, &flat, t3, &mut out, simd, pool);
-    let out_ptr = SharedPtr(out.as_mut_ptr());
+    resize_no_shrink(&mut es.enc_h, t3 * d);
+    run_gemm(&sub.out_w, &es.sub_b, t3, &mut es.enc_h, simd, pool);
+    let out_ptr = SharedPtr(es.enc_h.as_mut_ptr());
     par_for_each(pool, t3, |ti| {
         for i in 0..d {
             let v = unsafe { out_ptr.read(ti * d + i) };
             unsafe { out_ptr.write(ti * d + i, v + sub.out_b[i]) };
         }
     });
-    Ok(out)
+    Ok(())
 }
 
 fn enc_rope_table(cfg: &CohereAsrConfig, t: usize) -> Vec<f32> {
@@ -760,6 +806,7 @@ fn enc_rope_table(cfg: &CohereAsrConfig, t: usize) -> Vec<f32> {
     table
 }
 
+#[derive(Default)]
 struct EncScratch {
     n: Vec<f32>,
     gu: Vec<f32>,
@@ -774,23 +821,89 @@ struct EncScratch {
 }
 
 impl EncScratch {
-    fn new(cfg: &CohereAsrConfig, t: usize) -> Self {
+    fn ensure(&mut self, cfg: &CohereAsrConfig, t: usize) {
         let d = cfg.enc_dim;
         let inter = cfg.enc_inter;
         let attn_dim = cfg.enc_heads * cfg.enc_head_dim * t;
-        Self {
-            n: vec![0.0f32; t * d],
-            gu: vec![0.0f32; t * 2 * inter.max(d)],
-            act: vec![0.0f32; t * inter],
-            tmp_a: vec![0.0f32; t * d],
-            tmp_b: vec![0.0f32; t * d],
-            qkv: vec![0.0f32; t * 3 * d],
-            attn_q: vec![0.0f32; attn_dim],
-            attn_k: vec![0.0f32; attn_dim],
-            attn_v: vec![0.0f32; attn_dim],
-            attn_out: vec![0.0f32; t * d],
-        }
+        resize_no_shrink(&mut self.n, t * d);
+        resize_no_shrink(&mut self.gu, t * 2 * inter.max(d));
+        resize_no_shrink(&mut self.act, t * inter);
+        resize_no_shrink(&mut self.tmp_a, t * d);
+        resize_no_shrink(&mut self.tmp_b, t * d);
+        resize_no_shrink(&mut self.qkv, t * 3 * d);
+        resize_no_shrink(&mut self.attn_q, attn_dim);
+        resize_no_shrink(&mut self.attn_k, attn_dim);
+        resize_no_shrink(&mut self.attn_v, attn_dim);
+        resize_no_shrink(&mut self.attn_out, t * d);
     }
+}
+
+#[derive(Default)]
+struct DecodeScratch {
+    h: Vec<f32>,
+    n: Vec<f32>,
+    qkv: Vec<f32>,
+    attn_out: Vec<f32>,
+    sub: Vec<f32>,
+    q: Vec<f32>,
+    cout: Vec<f32>,
+    weights: Vec<f32>,
+    gu: Vec<f32>,
+    act: Vec<f32>,
+    logits: Vec<f32>,
+    // Prompt prefill buffers (m = PROMPT_LEN_FIXED).
+    h_b: Vec<f32>,
+    n_b: Vec<f32>,
+    qkv_b: Vec<f32>,
+    attn_b: Vec<f32>,
+    sub_b: Vec<f32>,
+    q_b: Vec<f32>,
+    cout_b: Vec<f32>,
+    gu_b: Vec<f32>,
+    act_b: Vec<f32>,
+}
+
+impl DecodeScratch {
+    fn ensure(&mut self, cfg: &CohereAsrConfig, t_enc: usize, m_prompt: usize) {
+        let dec_dim = cfg.dec_dim;
+        let q_dim = cfg.dec_heads * cfg.dec_head_dim;
+        let kv_dim = cfg.dec_kv_heads * cfg.dec_head_dim;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        resize_no_shrink(&mut self.h, dec_dim);
+        resize_no_shrink(&mut self.n, dec_dim);
+        resize_no_shrink(&mut self.qkv, qkv_dim);
+        resize_no_shrink(&mut self.attn_out, q_dim);
+        resize_no_shrink(&mut self.sub, dec_dim);
+        resize_no_shrink(&mut self.q, q_dim);
+        resize_no_shrink(&mut self.cout, q_dim);
+        resize_no_shrink(&mut self.weights, cfg.dec_heads * t_enc);
+        resize_no_shrink(&mut self.gu, 2 * cfg.dec_inter);
+        resize_no_shrink(&mut self.act, cfg.dec_inter);
+        resize_no_shrink(&mut self.logits, cfg.vocab_size);
+        resize_no_shrink(&mut self.h_b, m_prompt * dec_dim);
+        resize_no_shrink(&mut self.n_b, m_prompt * dec_dim);
+        resize_no_shrink(&mut self.qkv_b, m_prompt * qkv_dim);
+        resize_no_shrink(&mut self.attn_b, m_prompt * q_dim);
+        resize_no_shrink(&mut self.sub_b, m_prompt * dec_dim);
+        resize_no_shrink(&mut self.q_b, m_prompt * q_dim);
+        resize_no_shrink(&mut self.cout_b, m_prompt * q_dim);
+        resize_no_shrink(&mut self.gu_b, m_prompt * 2 * cfg.dec_inter);
+        resize_no_shrink(&mut self.act_b, m_prompt * cfg.dec_inter);
+    }
+}
+
+#[derive(Default)]
+struct EngineScratch {
+    sub_a: Vec<f32>,
+    sub_b: Vec<f32>,
+    enc_h: Vec<f32>,
+    enc_out: Vec<f32>,
+    enc: EncScratch,
+    cross_kv_tmp: Vec<f32>,
+    cross: Vec<CrossCache>,
+    self_k: Vec<Vec<f32>>,
+    self_v: Vec<Vec<f32>>,
+    dec: DecodeScratch,
 }
 
 fn encoder_layer_forward(
@@ -987,51 +1100,22 @@ fn encoder_attention(
         let kbase = ti * 3 * d + d + h * dh;
         let vbase = ti * 3 * d + 2 * d + h * dh;
         let row = idx * dh;
-        let r = &rope[ti * half * 2..(ti + 1) * half * 2];
-        let mut qss = 0.0f32;
-        let mut kss = 0.0f32;
-        for j in 0..dh {
-            let qv = qkv[qbase + j];
-            let kv = qkv[kbase + j];
-            unsafe {
-                qp.write(row + j, qv * l.q_norm[j]);
-                kp.write(row + j, kv * l.k_norm[j]);
-                vp.write(row + j, qkv[vbase + j]);
-            }
-            qss += qv * qv;
-            kss += kv * kv;
-        }
-        let qscale = (qss / dh as f32 + cfg.enc_rms_eps).sqrt().recip();
-        let kscale = (kss / dh as f32 + cfg.enc_rms_eps).sqrt().recip();
-        for j in 0..dh {
-            unsafe {
-                qp.write(row + j, qp.read(row + j) * qscale);
-                kp.write(row + j, kp.read(row + j) * kscale);
-            }
-        }
-        for i in 0..half {
-            let cos = r[2 * i];
-            let sin = r[2 * i + 1];
-            let (a, b) = rope_pair(
-                unsafe { qp.read(row + i) },
-                unsafe { qp.read(row + i + half) },
-                cos,
-                sin,
+        unsafe {
+            kernels::qk_norm_rope_v(
+                qkv.as_ptr().add(qbase),
+                qkv.as_ptr().add(kbase),
+                qkv.as_ptr().add(vbase),
+                l.q_norm.as_ptr(),
+                l.k_norm.as_ptr(),
+                rope.as_ptr().add(ti * half * 2),
+                qp.at(row),
+                kp.at(row),
+                vp.at(row),
+                dh,
+                cfg.enc_rms_eps,
+                scale,
+                simd,
             );
-            unsafe {
-                qp.write(row + i, a * scale);
-                qp.write(row + i + half, b * scale);
-            }
-            let (a, b) = rope_pair(
-                unsafe { kp.read(row + i) },
-                unsafe { kp.read(row + i + half) },
-                cos,
-                sin,
-            );
-            unsafe {
-                kp.write(row + i, a);
-                kp.write(row + i + half, b);
-            }
         }
     });
     let outp = SharedPtr(out.as_mut_ptr());
@@ -1250,6 +1334,77 @@ fn packed_bytes(mat: &PackedMat) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn gqa_self_attention_into(
+    qkv: &[f32],
+    q_norm: &[f32],
+    k_norm: &[f32],
+    rope_row: &[f32],
+    dec_heads: usize,
+    dec_kv_heads: usize,
+    dh: usize,
+    pos: usize,
+    max_pos: usize,
+    eps: f32,
+    cache_k: &mut [f32],
+    cache_v: &mut [f32],
+    out: &mut [f32],
+    simd: SimdPath,
+) {
+    let q_dim = dec_heads * dh;
+    let kv_dim = dec_kv_heads * dh;
+    assert_eq!(cache_k.len(), dec_kv_heads * max_pos * dh);
+    assert_eq!(cache_v.len(), cache_k.len());
+    assert_eq!(out.len(), q_dim);
+    let half = dh / 2;
+    let group = dec_heads / dec_kv_heads;
+    let mut kn_stack = [0.0f32; 256];
+    let mut kn_heap;
+    let kn: &mut [f32] = if dh <= 256 {
+        &mut kn_stack[..dh]
+    } else {
+        kn_heap = vec![0.0f32; dh];
+        &mut kn_heap[..]
+    };
+    for kvh in 0..dec_kv_heads {
+        let ksrc = &qkv[q_dim + kvh * dh..q_dim + (kvh + 1) * dh];
+        let vsrc = &qkv[q_dim + kv_dim + kvh * dh..q_dim + kv_dim + (kvh + 1) * dh];
+        kernels::rms_norm_row(ksrc.as_ptr(), kn.as_mut_ptr(), dh, k_norm.as_ptr(), eps, simd);
+        for i in 0..half {
+            let (a, b) = rope_pair(kn[i], kn[i + half], rope_row[2 * i], rope_row[2 * i + 1]);
+            kn[i] = a;
+            kn[i + half] = b;
+        }
+        let co = (kvh * max_pos + pos) * dh;
+        cache_k[co..co + dh].copy_from_slice(kn);
+        cache_v[co..co + dh].copy_from_slice(vsrc);
+    }
+    let qscale = (dh as f32).sqrt().recip();
+    for hq in 0..dec_heads {
+        let kvh = hq / group;
+        let qsrc = &qkv[hq * dh..(hq + 1) * dh];
+        kernels::rms_norm_row(qsrc.as_ptr(), kn.as_mut_ptr(), dh, q_norm.as_ptr(), eps, simd);
+        for i in 0..half {
+            let (a, b) = rope_pair(kn[i], kn[i + half], rope_row[2 * i], rope_row[2 * i + 1]);
+            kn[i] = a * qscale;
+            kn[i + half] = b * qscale;
+        }
+        unsafe {
+            kernels::attn_head(
+                kn.as_ptr(),
+                cache_k.as_ptr().add(kvh * max_pos * dh),
+                cache_v.as_ptr().add(kvh * max_pos * dh),
+                pos + 1,
+                dh,
+                out.as_mut_ptr().add(hq * dh),
+                std::ptr::null_mut(),
+                false,
+                simd,
+            );
+        }
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 fn gqa_self_attention(
     qkv: &[f32],
     q_norm: &[f32],
@@ -1265,67 +1420,72 @@ fn gqa_self_attention(
     cache_v: &mut [f32],
     simd: SimdPath,
 ) -> Vec<f32> {
-    let q_dim = dec_heads * dh;
-    let kv_dim = dec_kv_heads * dh;
-    assert_eq!(cache_k.len(), dec_kv_heads * max_pos * dh);
-    assert_eq!(cache_v.len(), cache_k.len());
-    let half = dh / 2;
-    let group = dec_heads / dec_kv_heads;
-    for kvh in 0..dec_kv_heads {
-        let ksrc = &qkv[q_dim + kvh * dh..q_dim + (kvh + 1) * dh];
-        let vsrc = &qkv[q_dim + kv_dim + kvh * dh..q_dim + kv_dim + (kvh + 1) * dh];
-        let mut kn = ksrc.to_vec();
-        let ss: f32 = kn.iter().map(|v| v * v).sum();
-        let sc = (ss / dh as f32 + eps).sqrt().recip();
-        for j in 0..dh {
-            kn[j] *= sc * k_norm[j];
-        }
-        for i in 0..half {
-            let (a, b) = rope_pair(kn[i], kn[i + half], rope_row[2 * i], rope_row[2 * i + 1]);
-            kn[i] = a;
-            kn[i + half] = b;
-        }
-        let co = (kvh * max_pos + pos) * dh;
-        cache_k[co..co + dh].copy_from_slice(&kn);
-        cache_v[co..co + dh].copy_from_slice(vsrc);
-    }
-    let mut out = vec![0.0f32; q_dim];
-    let qscale = (dh as f32).sqrt().recip();
-    let mut qn = vec![0.0f32; dh];
-    for hq in 0..dec_heads {
-        let kvh = hq / group;
-        qn.copy_from_slice(&qkv[hq * dh..(hq + 1) * dh]);
-        let ss: f32 = qn.iter().map(|v| v * v).sum();
-        let sc = (ss / dh as f32 + eps).sqrt().recip();
-        for j in 0..dh {
-            qn[j] *= sc * q_norm[j];
-        }
-        for i in 0..half {
-            let (a, b) = rope_pair(qn[i], qn[i + half], rope_row[2 * i], rope_row[2 * i + 1]);
-            qn[i] = a;
-            qn[i + half] = b;
-        }
-        for v in qn.iter_mut() {
-            *v *= qscale;
-        }
-        unsafe {
-            kernels::attn_head(
-                qn.as_ptr(),
-                cache_k.as_ptr().add(kvh * max_pos * dh),
-                cache_v.as_ptr().add(kvh * max_pos * dh),
-                pos + 1,
-                dh,
-                out.as_mut_ptr().add(hq * dh),
-                std::ptr::null_mut(),
-                false,
-                simd,
-            );
-        }
-    }
+    let mut out = vec![0.0f32; dec_heads * dh];
+    gqa_self_attention_into(
+        qkv, q_norm, k_norm, rope_row, dec_heads, dec_kv_heads, dh, pos, max_pos, eps, cache_k,
+        cache_v, &mut out, simd,
+    );
     out
 }
 
 #[allow(clippy::too_many_arguments)]
+fn cross_attention_into(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    q_norm: &[f32],
+    dec_heads: usize,
+    dh: usize,
+    t_enc: usize,
+    eps: f32,
+    out: &mut [f32],
+    weights: &mut [f32],
+    store_weights: bool,
+    simd: SimdPath,
+) {
+    let q_dim = dec_heads * dh;
+    assert_eq!(q.len(), q_dim);
+    assert_eq!(out.len(), q_dim);
+    if store_weights {
+        assert_eq!(weights.len(), dec_heads * t_enc);
+    }
+    let qscale = (dh as f32).sqrt().recip();
+    let mut qn_stack = [0.0f32; 256];
+    let mut qn_heap;
+    let qn: &mut [f32] = if dh <= 256 {
+        &mut qn_stack[..dh]
+    } else {
+        qn_heap = vec![0.0f32; dh];
+        &mut qn_heap[..]
+    };
+    for h in 0..dec_heads {
+        let qsrc = &q[h * dh..(h + 1) * dh];
+        kernels::rms_norm_row(qsrc.as_ptr(), qn.as_mut_ptr(), dh, q_norm.as_ptr(), eps, simd);
+        for v in qn.iter_mut() {
+            *v *= qscale;
+        }
+        let wptr = if store_weights {
+            unsafe { weights.as_mut_ptr().add(h * t_enc) }
+        } else {
+            std::ptr::null_mut()
+        };
+        unsafe {
+            kernels::attn_head(
+                qn.as_ptr(),
+                k_cache.as_ptr().add(h * t_enc * dh),
+                v_cache.as_ptr().add(h * t_enc * dh),
+                t_enc,
+                dh,
+                out.as_mut_ptr().add(h * dh),
+                wptr,
+                store_weights,
+                simd,
+            );
+        }
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 fn cross_attention(
     q: &[f32],
     k_cache: &[f32],
@@ -1337,85 +1497,74 @@ fn cross_attention(
     eps: f32,
     simd: SimdPath,
 ) -> (Vec<f32>, Vec<f32>) {
-    let q_dim = dec_heads * dh;
-    assert_eq!(q.len(), q_dim);
-    let mut out = vec![0.0f32; q_dim];
+    let mut out = vec![0.0f32; dec_heads * dh];
     let mut weights = vec![0.0f32; dec_heads * t_enc];
-    let qscale = (dh as f32).sqrt().recip();
-    let mut qn = vec![0.0f32; dh];
-    for h in 0..dec_heads {
-        qn.copy_from_slice(&q[h * dh..(h + 1) * dh]);
-        let ss: f32 = qn.iter().map(|v| v * v).sum();
-        let sc = (ss / dh as f32 + eps).sqrt().recip() * qscale;
-        for j in 0..dh {
-            qn[j] *= sc * q_norm[j];
-        }
-        unsafe {
-            kernels::attn_head(
-                qn.as_ptr(),
-                k_cache.as_ptr().add(h * t_enc * dh),
-                v_cache.as_ptr().add(h * t_enc * dh),
-                t_enc,
-                dh,
-                out.as_mut_ptr().add(h * dh),
-                weights.as_mut_ptr().add(h * t_enc),
-                true,
-                simd,
-            );
-        }
-    }
+    cross_attention_into(
+        q, k_cache, v_cache, q_norm, dec_heads, dh, t_enc, eps, &mut out, &mut weights, true, simd,
+    );
     (out, weights)
 }
 
-fn embed_row(embed: &PackedMat, tok: usize, dec_dim: usize) -> anyhow::Result<Vec<f32>> {
+fn embed_row_into(embed: &PackedMat, tok: usize, dec_dim: usize, out: &mut [f32]) -> anyhow::Result<()> {
     anyhow::ensure!(tok < embed.rows, "token id {tok} out of range {}", embed.rows);
     let nb = dec_dim / 32;
-    let mut out = vec![0.0f32; dec_dim];
     let mut block = [0.0f32; 32];
     for b in 0..nb {
         dequant_block_scalar(embed.fmt, &embed.codes, &embed.params, tok * nb + b, &mut block);
         out[b * 32..(b + 1) * 32].copy_from_slice(&block);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn build_cross_caches(
+fn build_cross_caches_into(
     layers: &[DecLayer],
     enc: &[f32],
     cfg: &CohereAsrConfig,
     t_enc: usize,
     simd: SimdPath,
     pool: &Pool,
-) -> anyhow::Result<Vec<CrossCache>> {
+    kv_tmp: &mut Vec<f32>,
+    out: &mut Vec<CrossCache>,
+) {
     let heads = cfg.dec_heads;
     let dh = cfg.dec_head_dim;
     let q_dim = heads * dh;
     let eps = cfg.dec_rms_eps;
-    let mut out = Vec::with_capacity(layers.len());
-    for dl in layers {
-        let mut kv = vec![0.0f32; t_enc * 2 * q_dim];
-        run_gemm(&dl.cross_kv, enc, t_enc, &mut kv, simd, pool);
-        let mut k = vec![0.0f32; heads * t_enc * dh];
-        let mut v = vec![0.0f32; heads * t_enc * dh];
-        for t in 0..t_enc {
-            for h in 0..heads {
-                let kraw = &kv[t * 2 * q_dim + h * dh..t * 2 * q_dim + (h + 1) * dh];
-                let mut ss = 0.0f32;
-                for &x in kraw {
-                    ss += x * x;
-                }
-                let sc = (ss / dh as f32 + eps).sqrt().recip();
-                let kbase = (h * t_enc + t) * dh;
-                let vbase = (h * t_enc + t) * dh;
-                for j in 0..dh {
-                    k[kbase + j] = kraw[j] * sc * dl.cross_k_norm[j];
-                    v[vbase + j] = kv[t * 2 * q_dim + q_dim + h * dh + j];
-                }
-            }
-        }
-        out.push(CrossCache { k, v });
+    resize_no_shrink(kv_tmp, t_enc * 2 * q_dim);
+    if out.len() < layers.len() {
+        out.resize_with(layers.len(), || CrossCache { k: Vec::new(), v: Vec::new() });
     }
-    Ok(out)
+    let head_len = heads * t_enc * dh;
+    for (li, dl) in layers.iter().enumerate() {
+        run_gemm(&dl.cross_kv, enc, t_enc, kv_tmp, simd, pool);
+        let cc = &mut out[li];
+        resize_no_shrink(&mut cc.k, head_len);
+        resize_no_shrink(&mut cc.v, head_len);
+        let kp = SharedPtr(cc.k.as_mut_ptr());
+        let vp = SharedPtr(cc.v.as_mut_ptr());
+        let kv_ro: &[f32] = kv_tmp;
+        let knorm: &[f32] = &dl.cross_k_norm;
+        par_for_each(pool, t_enc * heads, |idx| {
+            let t = idx / heads;
+            let h = idx % heads;
+            let dst_off = (h * t_enc + t) * dh;
+            unsafe {
+                kernels::rms_norm_row(
+                    kv_ro.as_ptr().add(t * 2 * q_dim + h * dh),
+                    kp.at(dst_off),
+                    dh,
+                    knorm.as_ptr(),
+                    eps,
+                    simd,
+                );
+                std::ptr::copy_nonoverlapping(
+                    kv_ro.as_ptr().add(t * 2 * q_dim + q_dim + h * dh),
+                    vp.at(dst_off),
+                    dh,
+                );
+            }
+        });
+    }
 }
 
 struct DecodeCtx<'a> {
@@ -1433,13 +1582,216 @@ struct DecodeCtx<'a> {
 }
 
 impl<'a> DecodeCtx<'a> {
+    // Batched prompt prefill over `prompt[0..m]`: reads every decoder layer
+    // weight matrix once instead of `m` times and evaluates `final_norm` +
+    // `lm_head` only on the final prompt token (`m - 1`), producing bit-identical
+    // results to `m` sequential `step` calls.
     #[allow(clippy::too_many_arguments)]
-    fn step(
+    fn prefill_prompt(
+        &self,
+        prompt: &[u32],
+        self_k: &mut [Vec<f32>],
+        self_v: &mut [Vec<f32>],
+        ds: &mut DecodeScratch,
+        mut last_cross_row: Option<&mut [f32]>,
+    ) -> anyhow::Result<u32> {
+        let m = prompt.len();
+        anyhow::ensure!(m > 0, "empty decoder prompt");
+        let cfg = self.cfg;
+        let dec_dim = cfg.dec_dim;
+        let heads = cfg.dec_heads;
+        let kv_heads = cfg.dec_kv_heads;
+        let dh = cfg.dec_head_dim;
+        let q_dim = heads * dh;
+        let kv_dim = kv_heads * dh;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        let inter = cfg.dec_inter;
+        let eps = cfg.dec_rms_eps;
+        let half = dh / 2;
+        ds.ensure(cfg, self.t_enc, m);
+        for (mi, &tok) in prompt.iter().enumerate() {
+            embed_row_into(
+                self.embed,
+                tok as usize,
+                dec_dim,
+                &mut ds.h_b[mi * dec_dim..(mi + 1) * dec_dim],
+            )?;
+        }
+        for (li, dl) in self.layers.iter().enumerate() {
+            for mi in 0..m {
+                kernels::rms_norm_row(
+                    ds.h_b[mi * dec_dim..].as_ptr(),
+                    ds.n_b[mi * dec_dim..].as_mut_ptr(),
+                    dec_dim,
+                    dl.self_norm.as_ptr(),
+                    eps,
+                    self.simd,
+                );
+            }
+            kernels::gemv_batch(
+                &dl.self_qkv,
+                &ds.n_b[..m * dec_dim],
+                m,
+                &mut ds.qkv_b[..m * qkv_dim],
+                self.act_q8,
+                self.simd,
+                self.pool,
+            );
+            for mi in 0..m {
+                let rope_row = &self.rope[mi * half * 2..(mi + 1) * half * 2];
+                gqa_self_attention_into(
+                    &ds.qkv_b[mi * qkv_dim..(mi + 1) * qkv_dim],
+                    &dl.self_q_norm,
+                    &dl.self_k_norm,
+                    rope_row,
+                    heads,
+                    kv_heads,
+                    dh,
+                    mi,
+                    MAX_DEC_TOKENS,
+                    eps,
+                    &mut self_k[li],
+                    &mut self_v[li],
+                    &mut ds.attn_b[mi * q_dim..(mi + 1) * q_dim],
+                    self.simd,
+                );
+            }
+            kernels::gemv_batch(
+                &dl.self_o,
+                &ds.attn_b[..m * q_dim],
+                m,
+                &mut ds.sub_b[..m * dec_dim],
+                self.act_q8,
+                self.simd,
+                self.pool,
+            );
+            for i in 0..m * dec_dim {
+                ds.h_b[i] += ds.sub_b[i];
+            }
+
+            for mi in 0..m {
+                kernels::rms_norm_row(
+                    ds.h_b[mi * dec_dim..].as_ptr(),
+                    ds.n_b[mi * dec_dim..].as_mut_ptr(),
+                    dec_dim,
+                    dl.cross_norm.as_ptr(),
+                    eps,
+                    self.simd,
+                );
+            }
+            kernels::gemv_batch(
+                &dl.cross_q,
+                &ds.n_b[..m * dec_dim],
+                m,
+                &mut ds.q_b[..m * q_dim],
+                self.act_q8,
+                self.simd,
+                self.pool,
+            );
+            for mi in 0..m {
+                let rec = mi + 1 == m && should_record_cross_row(mi);
+                cross_attention_into(
+                    &ds.q_b[mi * q_dim..(mi + 1) * q_dim],
+                    &self.cross[li].k,
+                    &self.cross[li].v,
+                    &dl.cross_q_norm,
+                    heads,
+                    dh,
+                    self.t_enc,
+                    eps,
+                    &mut ds.cout_b[mi * q_dim..(mi + 1) * q_dim],
+                    &mut ds.weights,
+                    rec,
+                    self.simd,
+                );
+                if rec {
+                    if let Some(row) = last_cross_row.as_deref_mut() {
+                        accumulate_cross_row(row, &ds.weights);
+                    }
+                }
+            }
+            kernels::gemv_batch(
+                &dl.cross_o,
+                &ds.cout_b[..m * q_dim],
+                m,
+                &mut ds.sub_b[..m * dec_dim],
+                self.act_q8,
+                self.simd,
+                self.pool,
+            );
+            for i in 0..m * dec_dim {
+                ds.h_b[i] += ds.sub_b[i];
+            }
+
+            for mi in 0..m {
+                kernels::rms_norm_row(
+                    ds.h_b[mi * dec_dim..].as_ptr(),
+                    ds.n_b[mi * dec_dim..].as_mut_ptr(),
+                    dec_dim,
+                    dl.ffn_norm.as_ptr(),
+                    eps,
+                    self.simd,
+                );
+            }
+            kernels::gemv_batch(
+                &dl.ffn_gu,
+                &ds.n_b[..m * dec_dim],
+                m,
+                &mut ds.gu_b[..m * 2 * inter],
+                self.act_q8,
+                self.simd,
+                self.pool,
+            );
+            for mi in 0..m {
+                let gu = &ds.gu_b[mi * 2 * inter..(mi + 1) * 2 * inter];
+                let act = &mut ds.act_b[mi * inter..(mi + 1) * inter];
+                for i in 0..inter {
+                    act[i] = silu_f(gu[i]) * gu[inter + i];
+                }
+            }
+            kernels::gemv_batch(
+                &dl.ffn_dn,
+                &ds.act_b[..m * inter],
+                m,
+                &mut ds.sub_b[..m * dec_dim],
+                self.act_q8,
+                self.simd,
+                self.pool,
+            );
+            for i in 0..m * dec_dim {
+                ds.h_b[i] += ds.sub_b[i];
+            }
+        }
+        let last = (m - 1) * dec_dim;
+        kernels::rms_norm_row(
+            ds.h_b[last..].as_ptr(),
+            ds.n.as_mut_ptr(),
+            dec_dim,
+            self.final_norm.as_ptr(),
+            eps,
+            self.simd,
+        );
+        let lm = self.lm_head.unwrap_or(self.embed);
+        run_gemv(lm, &ds.n, &mut ds.logits, self.simd, self.act_q8, self.pool);
+        let mut best = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in ds.logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best = i;
+            }
+        }
+        Ok(best as u32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_into(
         &self,
         tok: u32,
         pos: usize,
         self_k: &mut [Vec<f32>],
         self_v: &mut [Vec<f32>],
+        ds: &mut DecodeScratch,
         record_weights: bool,
         mut cross_row: Option<&mut [f32]>,
     ) -> anyhow::Result<u32> {
@@ -1448,26 +1800,22 @@ impl<'a> DecodeCtx<'a> {
         let heads = cfg.dec_heads;
         let kv_heads = cfg.dec_kv_heads;
         let dh = cfg.dec_head_dim;
-        let q_dim = heads * dh;
-        let kv_dim = kv_heads * dh;
         let eps = cfg.dec_rms_eps;
-        let mut h = embed_row(self.embed, tok as usize, dec_dim)?;
+        embed_row_into(self.embed, tok as usize, dec_dim, &mut ds.h)?;
         let half = dh / 2;
         let rope_row = &self.rope[pos * half * 2..(pos + 1) * half * 2];
         for (li, dl) in self.layers.iter().enumerate() {
-            let mut n = h.clone();
             kernels::rms_norm_row(
-                n.as_ptr(),
-                n.as_mut_ptr(),
+                ds.h.as_ptr(),
+                ds.n.as_mut_ptr(),
                 dec_dim,
                 dl.self_norm.as_ptr(),
                 eps,
                 self.simd,
             );
-            let mut qkv = vec![0.0f32; q_dim + 2 * kv_dim];
-            run_gemv(&dl.self_qkv, &n, &mut qkv, self.simd, self.act_q8, self.pool);
-            let attn_out = gqa_self_attention(
-                &qkv,
+            run_gemv(&dl.self_qkv, &ds.n, &mut ds.qkv, self.simd, self.act_q8, self.pool);
+            gqa_self_attention_into(
+                &ds.qkv,
                 &dl.self_q_norm,
                 &dl.self_k_norm,
                 rope_row,
@@ -1479,27 +1827,25 @@ impl<'a> DecodeCtx<'a> {
                 eps,
                 &mut self_k[li],
                 &mut self_v[li],
+                &mut ds.attn_out,
                 self.simd,
             );
-            let mut sub = vec![0.0f32; dec_dim];
-            run_gemv(&dl.self_o, &attn_out, &mut sub, self.simd, self.act_q8, self.pool);
+            run_gemv(&dl.self_o, &ds.attn_out, &mut ds.sub, self.simd, self.act_q8, self.pool);
             for i in 0..dec_dim {
-                h[i] += sub[i];
+                ds.h[i] += ds.sub[i];
             }
 
-            let mut n = h.clone();
             kernels::rms_norm_row(
-                n.as_ptr(),
-                n.as_mut_ptr(),
+                ds.h.as_ptr(),
+                ds.n.as_mut_ptr(),
                 dec_dim,
                 dl.cross_norm.as_ptr(),
                 eps,
                 self.simd,
             );
-            let mut q = vec![0.0f32; q_dim];
-            run_gemv(&dl.cross_q, &n, &mut q, self.simd, self.act_q8, self.pool);
-            let (cout, weights) = cross_attention(
-                &q,
+            run_gemv(&dl.cross_q, &ds.n, &mut ds.q, self.simd, self.act_q8, self.pool);
+            cross_attention_into(
+                &ds.q,
                 &self.cross[li].k,
                 &self.cross[li].v,
                 &dl.cross_q_norm,
@@ -1507,54 +1853,51 @@ impl<'a> DecodeCtx<'a> {
                 dh,
                 self.t_enc,
                 eps,
+                &mut ds.cout,
+                &mut ds.weights,
+                record_weights,
                 self.simd,
             );
             if record_weights {
                 if let Some(row) = cross_row.as_deref_mut() {
-                    accumulate_cross_row(row, &weights);
+                    accumulate_cross_row(row, &ds.weights);
                 }
             }
-            let mut sub = vec![0.0f32; dec_dim];
-            run_gemv(&dl.cross_o, &cout, &mut sub, self.simd, self.act_q8, self.pool);
+            run_gemv(&dl.cross_o, &ds.cout, &mut ds.sub, self.simd, self.act_q8, self.pool);
             for i in 0..dec_dim {
-                h[i] += sub[i];
+                ds.h[i] += ds.sub[i];
             }
 
-            let mut n = h.clone();
             kernels::rms_norm_row(
-                n.as_ptr(),
-                n.as_mut_ptr(),
+                ds.h.as_ptr(),
+                ds.n.as_mut_ptr(),
                 dec_dim,
                 dl.ffn_norm.as_ptr(),
                 eps,
                 self.simd,
             );
-            let mut gu = vec![0.0f32; 2 * cfg.dec_inter];
-            run_gemv(&dl.ffn_gu, &n, &mut gu, self.simd, self.act_q8, self.pool);
-            let mut act = vec![0.0f32; cfg.dec_inter];
+            run_gemv(&dl.ffn_gu, &ds.n, &mut ds.gu, self.simd, self.act_q8, self.pool);
             for i in 0..cfg.dec_inter {
-                act[i] = silu_f(gu[i]) * gu[cfg.dec_inter + i];
+                ds.act[i] = silu_f(ds.gu[i]) * ds.gu[cfg.dec_inter + i];
             }
-            let mut sub = vec![0.0f32; dec_dim];
-            run_gemv(&dl.ffn_dn, &act, &mut sub, self.simd, self.act_q8, self.pool);
+            run_gemv(&dl.ffn_dn, &ds.act, &mut ds.sub, self.simd, self.act_q8, self.pool);
             for i in 0..dec_dim {
-                h[i] += sub[i];
+                ds.h[i] += ds.sub[i];
             }
         }
         kernels::rms_norm_row(
-            h.as_ptr(),
-            h.as_mut_ptr(),
+            ds.h.as_ptr(),
+            ds.h.as_mut_ptr(),
             dec_dim,
             self.final_norm.as_ptr(),
             eps,
             self.simd,
         );
         let lm = self.lm_head.unwrap_or(self.embed);
-        let mut logits = vec![0.0f32; cfg.vocab_size];
-        run_gemv(lm, &h, &mut logits, self.simd, self.act_q8, self.pool);
+        run_gemv(lm, &ds.h, &mut ds.logits, self.simd, self.act_q8, self.pool);
         let mut best = 0usize;
         let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
+        for (i, &v) in ds.logits.iter().enumerate() {
             if v > best_v {
                 best_v = v;
                 best = i;
@@ -1610,8 +1953,9 @@ pub struct CohereAsrCpu {
     cfg: CohereAsrConfig,
     simd: SimdPath,
     act_q8: bool,
-    vnni: kernels::Vnni,
     threads: usize,
+    pool: Pool,
+    scratch: EngineScratch,
     tok: CohereAsrTokenizer,
     mel: MelFrontend,
     encoder: Encoder,
@@ -1798,6 +2142,8 @@ impl CohereAsrCpu {
                 + packed_bytes(&dl.ffn_gu)
                 + packed_bytes(&dl.ffn_dn);
         }
+        let mut pool = Pool::new(threads)?;
+        pool.vnni = vnni;
         eprintln!(
             "CohereAsrCpu loaded: {}L enc (d={}) + {}L dec (d={}) [{:?}] {:.1} MiB CPU [{}, {} threads{}{}] in {:.0} ms",
             cfg.enc_layers,
@@ -1816,8 +2162,9 @@ impl CohereAsrCpu {
             cfg,
             simd,
             act_q8,
-            vnni,
             threads,
+            pool,
+            scratch: EngineScratch::default(),
             tok,
             mel,
             encoder,
@@ -1879,7 +2226,7 @@ impl CohereAsrCpu {
     }
 
     fn transcribe_chunk(
-        &self,
+        &mut self,
         pcm: &[f32],
         lang: Option<&str>,
         mode: &str,
@@ -1901,26 +2248,27 @@ impl CohereAsrCpu {
         anyhow::ensure!(mel_frames <= MAX_MEL_FRAMES, "mel_frames {mel_frames} exceeds {MAX_MEL_FRAMES}");
         let t_enc = self.cfg.subsampled_len(mel_frames);
         anyhow::ensure!(t_enc <= MAX_ENC_FRAMES, "t_enc {t_enc} exceeds {MAX_ENC_FRAMES}");
-        let mut pool = Pool::new(self.threads)?;
-        pool.vnni = self.vnni;
 
         let t_enc_start = Instant::now();
-        let enc_out = self.encoder.forward(
+        self.encoder.forward_into(
             &self.cfg,
             &mel_data,
             mel_frames,
             t_enc,
             self.simd,
-            &pool,
+            &self.pool,
+            &mut self.scratch,
         )?;
-        let cross = build_cross_caches(
+        build_cross_caches_into(
             &self.dec_layers,
-            &enc_out,
+            &self.scratch.enc_out,
             &self.cfg,
             t_enc,
             self.simd,
-            &pool,
-        )?;
+            &self.pool,
+            &mut self.scratch.cross_kv_tmp,
+            &mut self.scratch.cross,
+        );
         let enc_ms = t_enc_start.elapsed().as_secs_f64() * 1e3;
 
         let t_dec_start = Instant::now();
@@ -1931,11 +2279,16 @@ impl CohereAsrCpu {
             prompt.len()
         );
         let max_gen = max_gen_tokens(prompt.len(), max_tokens);
-        let mut self_k = vec![
-            vec![0.0f32; self.cfg.dec_kv_heads * MAX_DEC_TOKENS * self.cfg.dec_head_dim];
-            self.cfg.dec_layers
-        ];
-        let mut self_v = self_k.clone();
+        let kv_len = self.cfg.dec_kv_heads * MAX_DEC_TOKENS * self.cfg.dec_head_dim;
+        if self.scratch.self_k.len() < self.cfg.dec_layers {
+            self.scratch
+                .self_k
+                .resize_with(self.cfg.dec_layers, || vec![0.0f32; kv_len]);
+            self.scratch
+                .self_v
+                .resize_with(self.cfg.dec_layers, || vec![0.0f32; kv_len]);
+        }
+        let es = &mut self.scratch;
         let ctx = DecodeCtx {
             cfg: &self.cfg,
             layers: &self.dec_layers,
@@ -1943,26 +2296,30 @@ impl CohereAsrCpu {
             embed: &self.embed,
             lm_head: self.lm_head.as_ref(),
             rope: &self.dec_rope,
-            cross: &cross,
+            cross: &es.cross[..self.dec_layers.len()],
             t_enc,
             simd: self.simd,
             act_q8: self.act_q8,
-            pool: &pool,
+            pool: &self.pool,
         };
-        for pos in 0..(PROMPT_LEN_FIXED - 1) {
-            ctx.step(prompt[pos], pos, &mut self_k, &mut self_v, false, None)?;
-        }
         let mut out_ids = Vec::new();
         let mut attn_w = Vec::new();
-        if max_gen > 0 {
+        if max_gen == 0 {
+            let _ = ctx.prefill_prompt(
+                &prompt[..PROMPT_LEN_FIXED - 1],
+                &mut es.self_k,
+                &mut es.self_v,
+                &mut es.dec,
+                None,
+            )?;
+        } else {
             let mut pos = PROMPT_LEN_FIXED - 1;
             let mut row = vec![0.0f32; self.cfg.dec_heads * t_enc];
-            let mut tok = ctx.step(
-                prompt[PROMPT_LEN_FIXED - 1],
-                pos,
-                &mut self_k,
-                &mut self_v,
-                should_record_cross_row(pos),
+            let mut tok = ctx.prefill_prompt(
+                &prompt[..PROMPT_LEN_FIXED],
+                &mut es.self_k,
+                &mut es.self_v,
+                &mut es.dec,
                 Some(&mut row),
             )?;
             loop {
@@ -1979,11 +2336,12 @@ impl CohereAsrCpu {
                     break;
                 }
                 row.fill(0.0);
-                tok = ctx.step(
+                tok = ctx.step_into(
                     tok,
                     pos,
-                    &mut self_k,
-                    &mut self_v,
+                    &mut es.self_k,
+                    &mut es.self_v,
+                    &mut es.dec,
                     should_record_cross_row(pos),
                     Some(&mut row),
                 )?;
