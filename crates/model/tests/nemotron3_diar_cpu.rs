@@ -392,8 +392,23 @@ fn word_takes_speaker_with_most_mass_and_gap_word_takes_nearest() {
     // nearest wins between two neighbours: 10.2-10.3 is 0.1 s from B's start (10.4), 0.2 s from A's end (10.0)
     let got = assign_speakers(&[word("near_b", 10.2, 10.3)], &r, 0.5);
     assert_eq!(got, vec![Some(1)]);
-    // a zero-length word still reads one frame
-    assert_eq!(assign_speakers(&[word("z", 5.0, 5.0)], &r, 0.5), vec![Some(0)]);
+    // a zero-length word still reads one frame: A (slot 0, starts first) 0.6, B (slot 1) 0.9 at 5.0 s, so the
+    // most-probability rule gives B, where the nearest-segment fallback would give A
+    let probs = frames(1000, &[(0, 4.0, 8.0, 0.6), (1, 4.5, 8.0, 0.9)]);
+    let r2 = finalize(probs, &DiarOptions { threshold: 0.5, min_speaker_s: 0.0 }, DiarTiming::default());
+    assert_eq!((r2.slot_speaker[0], r2.slot_speaker[1]), (Some(0), Some(1)));
+    assert_eq!(assign_speakers(&[word("z", 5.0, 5.0)], &r2, 0.5), vec![Some(1)]);
+}
+
+#[test]
+fn dropped_slot_probability_is_ignored_and_word_falls_back_to_nearest_kept_segment() {
+    // slot 0 speaks 0-10 s (kept); slot 2 speaks 10.2-11.0 s and 20-21 s (1.8 s in all, dropped at 5 s)
+    let probs = frames(2500, &[(0, 0.0, 10.0, 0.9), (2, 10.2, 11.0, 0.95), (2, 20.0, 21.0, 0.95)]);
+    let r = finalize(probs, &DiarOptions::default(), DiarTiming::default());
+    assert_eq!((r.slot_speaker[0], r.slot_speaker[2], r.n_speakers), (Some(0), None, 1));
+    let words = [word("near", 10.3, 10.8), word("far", 20.2, 20.8)];
+    // "near" is 0.3 s after the kept segment ends; "far" is 10.2 s away
+    assert_eq!(assign_speakers(&words, &r, 0.5), vec![Some(0), None]);
 }
 
 #[test]
