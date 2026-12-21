@@ -1,7 +1,10 @@
 //! Nemotron-3-Diarization (speaker diarisation): config and reference-data reader.
 //! CPU-side code compiles on every platform; GPU code is added behind the macOS Metal cfg.
 
+pub mod cache;
 pub mod refdata;
+
+pub use cache::{CacheUpdate, SpeakerCache, SILENCE};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;

@@ -145,3 +145,163 @@ fn mel_matches_reference_extractor() {
         assert!(max <= 1e-3, "{clip}: max diff {max}");
     }
 }
+
+use model::nemotron3_diar::cache::{SpeakerCache, SILENCE};
+
+fn real_cfg() -> Nemotron3DiarConfig {
+    Nemotron3DiarConfig::from_json(REAL_CONFIG).unwrap()
+}
+
+/// Synthetic pooled probabilities: speaker 0 active (above 0.5) on every row, speaker 1 on rows in `spk1`.
+fn synth_probs(n: usize, spk1: std::ops::Range<usize>) -> Vec<[f32; 8]> {
+    (0..n)
+        .map(|i| {
+            let mut p = [0.01f32; 8];
+            p[0] = 0.55 + 0.4 * ((i * 37 % 101) as f32 / 100.0);
+            if spk1.contains(&i) {
+                p[1] = 0.6 + 0.3 * ((i * 13 % 17) as f32 / 16.0);
+            }
+            p
+        })
+        .collect()
+}
+
+#[test]
+fn fifo_fills_then_pops_update_period() {
+    let cfg = real_cfg();
+    // Short chunks: 30 frames fit the FIFO (40); 30 + 20 = 50 overflow it, and the pop count
+    // max(300, 50 - 40) is capped at the 50 frames held, so all move to the cache, uncompressed.
+    let mut c = SpeakerCache::new(&cfg);
+    assert!(c.step_sources().is_empty());
+    let up = c.update(&synth_probs(30 + 40, 0..0), 0, 30);
+    assert!(!up.compressed && up.kept.is_empty());
+    assert_eq!(c.step_sources(), (0..30).collect::<Vec<i32>>());
+    assert!(c.cache_sources().is_empty());
+    let up = c.update(&synth_probs(30 + 20 + 40, 0..0), 30, 20);
+    assert!(!up.compressed);
+    assert_eq!(c.cache_sources(), (0..50).collect::<Vec<i32>>());
+    assert_eq!(c.step_sources(), (0..50).collect::<Vec<i32>>()); // FIFO empty
+
+    // First offline step: 340 chunk frames + 40 look-ahead. FIFO 340 > 40 pops max(300, 300) = 300,
+    // the cache's 300 > 264 compresses it; FIFO keeps sources 300..340.
+    let mut c = SpeakerCache::new(&cfg);
+    let up = c.update(&synth_probs(380, 0..0), 0, 340);
+    assert!(up.compressed);
+    assert_eq!(up.kept.len(), 264);
+    assert_eq!(c.cache_sources().len(), 264);
+    let s = c.step_sources();
+    assert_eq!(s.len(), 304);
+    assert_eq!(s[264..], (300..340).collect::<Vec<i32>>()[..]);
+    assert!(c.cache_sources().iter().all(|&v| v == SILENCE || (0..300).contains(&v)));
+}
+
+#[test]
+fn compressed_cache_holds_one_silence_row_per_speaker_with_speech() {
+    let cfg = real_cfg();
+    let mut c = SpeakerCache::new(&cfg);
+    let up = c.update(&synth_probs(380, 100..150), 0, 340);
+    assert!(up.compressed);
+    let src = c.cache_sources();
+    assert_eq!(src.len(), 264);
+    // speaker-major: each speaker's kept frames in ascending source order, closed by its one silence row;
+    // 8 speakers -> 8 silence rows, and no -inf picks since 350 frames score finite.
+    let groups: Vec<&[i32]> = src.split(|&v| v == SILENCE).collect();
+    assert_eq!(groups.len(), 9, "{src:?}");
+    assert!(groups[8].is_empty());
+    for g in &groups {
+        assert!(g.windows(2).all(|w| w[0] < w[1]), "group not ascending: {g:?}");
+    }
+    assert!(!groups[0].is_empty()); // speaker 0 speaks on every frame
+    assert!(!groups[1].is_empty() && groups[1].iter().all(|v| (100..150).contains(v)), "{:?}", groups[1]);
+    assert!(groups[2..8].iter().all(|g| g.is_empty()));
+    assert_eq!(src.iter().filter(|&&v| v == SILENCE).count(), 8);
+    for (s, p) in c.cache_rows() {
+        if *s == SILENCE {
+            assert_eq!(*p, [0.0f32; 8]);
+        }
+    }
+}
+
+#[test]
+fn equal_scores_break_by_lowest_index() {
+    // Speaker 0 at 0.9 on all 300 candidates: every score ties except the 36 popped frames past the
+    // cache length, which the latest-frames boost lifts. Those 36 are kept, then the lowest-indexed
+    // 220 of the rest (264 - 8 silence rows - 36).
+    let cfg = real_cfg();
+    let mut p = vec![[0.01f32; 8]; 380];
+    p.iter_mut().for_each(|r| r[0] = 0.9);
+    let mut c = SpeakerCache::new(&cfg);
+    assert!(c.update(&p, 0, 340).compressed);
+    let mut want: Vec<i32> = (0..220).chain(264..300).collect();
+    want.extend([SILENCE; 8]);
+    assert_eq!(c.cache_sources(), want);
+}
+
+#[test]
+fn replay_matches_reference_steps() {
+    let Ok(root) = std::env::var("NEMOTRON_DIAR_REF") else {
+        eprintln!("skip: NEMOTRON_DIAR_REF not set");
+        return;
+    };
+    let cfg = real_cfg();
+    for clip in ["lisp2m", "en2002b"] {
+        let r = RefDir::open(&Path::new(&root).join(clip)).unwrap();
+        let n_steps = r.n_steps();
+        assert!(n_steps > 0, "{clip}: no steps");
+        let mut c = SpeakerCache::new(&cfg);
+        let (mut n_compressed, mut n_tie) = (0, 0);
+        for i in 0..n_steps {
+            let name = |f: &str| format!("step{i:05}_{f}");
+            let mut want = r.i32(&name("cache_src")).unwrap().0;
+            want.extend(r.i32(&name("fifo_src")).unwrap().0);
+            assert_eq!(c.step_sources(), want, "{clip} step {i}: step input rows");
+            let (p, shape) = r.f32(&name("probs80")).unwrap();
+            assert_eq!(shape[1], 8);
+            let probs: Vec<[f32; 8]> = p.chunks_exact(8).map(|r| r.try_into().unwrap()).collect();
+            let chunk_start = r.scalar(&name("chunk_start")).unwrap() as i32;
+            let n_chunk = r.scalar(&name("num_chunk_frames")).unwrap() as usize;
+            let up = c.update(&probs, chunk_start, n_chunk);
+            assert_eq!(up.compressed, r.scalar(&name("compressed")).unwrap() != 0, "{clip} step {i}");
+            let want_after = r.i32(&name("cache_src_after")).unwrap().0;
+            if up.compressed {
+                n_compressed += 1;
+                let ref_kept: Vec<usize> = r.i32(&name("kept")).unwrap().0.iter().map(|&k| k as usize).collect();
+                let mine = base_multiset(&c, &up.kept); // also checks the speaker-group layout of `kept`
+                if up.kept != ref_kept {
+                    // torch.topk(sorted=False) leaves the order among equal scores undefined. Accept a
+                    // selection whose scores before the top-k boosts (which do not depend on how ties were
+                    // broken) form the same multiset as the reference's; then adopt the reference's.
+                    let theirs = base_multiset(&c, &ref_kept);
+                    assert_eq!(mine, theirs, "{clip} step {i}: kept sets differ beyond ties");
+                    n_tie += 1;
+                    c.replace_kept(&ref_kept);
+                }
+            }
+            assert_eq!(c.cache_sources(), want_after, "{clip} step {i}: cache after update");
+        }
+        println!("{clip}: replayed {n_steps} steps, {n_compressed} compressions, {n_tie} needed the tie rule");
+    }
+}
+
+/// Multiset (sorted bit patterns) of the base scores of a kept list. Kept entries are speaker-major
+/// candidate frame indices; the candidate count `n` marks a speaker's silence row (+inf) for the first
+/// 8 occurrences and a sentinel (-inf pick) after them.
+fn base_multiset(c: &SpeakerCache, kept: &[usize]) -> Vec<u32> {
+    let (base, n) = (c.last_base_scores(), c.last_n_candidates());
+    let n_scored = base.len() / 8;
+    let mut spk = 0;
+    let mut out: Vec<f32> = kept
+        .iter()
+        .map(|&k| {
+            if k == n {
+                spk += 1;
+                if spk <= 8 { f32::INFINITY } else { f32::NEG_INFINITY }
+            } else {
+                assert!(spk < 8 && k < n, "kept index {k} after all speaker groups");
+                base[spk * n_scored + k]
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.total_cmp(b));
+    out.iter().map(|v| v.to_bits()).collect()
+}
