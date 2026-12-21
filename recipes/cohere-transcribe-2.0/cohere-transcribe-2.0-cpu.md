@@ -22,7 +22,7 @@ Environment overrides:
 - `LUNATIC_ASR_CACHE=0` / `LUNATIC_ASR_CACHE_DIR=<dir>` — disable/relocate the cache.
 - `LUNATIC_ASR_ACT_Q8=0|1|auto` — AVX2 integer-dot (`vpmaddubsw`/`vpmaddwd`) decoder GEMV that quantizes each 32-float activation block to int8 for q4_0/q4_1/q5_0/q8_0 decoder and lm_head. On by default on AVX2/AVX-512 (`auto` follows the SIMD path; `=1` forces it and errors with `LUNATIC_ASR_SIMD=scalar`). Microbench `16384x1024` q4_1: 29.6 → 52.9 GB/s at 8 threads (1.8×); end-to-end decoder ~10–20% faster (interleaved A/B: JFK 26 tokens ~139 → ~118 ms, 25.68 s ~415 → ~350 ms). Numerics differ slightly: Nano 28-clip `q4_1` verbatim 21/28 → 20/28 exact (one word differs on `vi_vn-1675`); JFK and the 25.68 s clip transcripts are unchanged. The startup line shows `int8-act GEMV` when active, and `probe` reports `act_q8`.
 
-- `LUNATIC_ASR_VNNI=auto|0|decoder|1|avx2` — applies to the AVX2 path with `ACT_Q8` enabled. `auto` uses AVX-VNNI for Q4_0/Q4_1 decoder dots and independently checks AVX-VNNI-INT8 for signed Q8_0 dots. Full Q4_1:Q4_1 also uses blockwise int8 activations for Q4_1 GEMMs, including cross-attention cache preparation. This can change transcripts. `decoder` keeps floating-point GEMMs; `0` uses floating-point GEMMs and AVX2 decoder dots. `avx2` opts into the Q4_1 int8 encoder using AVX2 byte multiply-adds instead of VNNI, with the AVX2 integer decoder. Set `LUNATIC_ASR_SIMD=avx2` to benchmark this on machines with AVX-512. Like the VNNI encoder, it can change Nano output. `1` also opts into Q4_1 GEMMs on Nano or mixed presets and Q5_0 decoder dots (slower on P-cores alone). Missing features always fall back. Scalar, AVX-512 and `LUNATIC_ASR_ACT_Q8=0` bypass these paths. `probe --type asr --json` reports CPU capabilities as `avx_vnni` and `avx_vnni_int8`; the load message identifies selected kernels.
+- `LUNATIC_ASR_VNNI=auto|0|decoder|1|avx2` — applies to the AVX2 and AVX-512 paths with `ACT_Q8` enabled. On AVX2, `auto` uses AVX-VNNI for Q4_0/Q4_1 decoder dots and independently checks AVX-VNNI-INT8 for signed Q8_0 dots; Full Q4_1:Q4_1 also uses blockwise int8 activations for Q4_1 GEMMs, including cross-attention cache preparation. On AVX-512 hosts with `avx512_vnni`, `auto` uses 512-bit AVX-512 VNNI int8 decoder dots across `q4_0`/`q4_1`/`q5_0`/`q8_0` (`AVX-512 VNNI GEMV`, handling signed `q8_0` via unsigned bias subtraction without requiring `avx_vnni_int8`) and also enables the 512-bit AVX-512 VNNI Q4_1 encoder GEMM for Full Q4_1:Q4_1 (`AVX-512 VNNI GEMM + GEMV`). AVX-512 `1` opts into Q4_1 int8 GEMMs on Nano or mixed presets, while `decoder` keeps floating-point GEMMs and `0` disables VNNI. `avx2` is AVX2-only and is ignored on AVX-512. Int8 encoder activations can change Nano transcripts; Full Q4_1:Q4_1 matched the floating-point transcripts on all 28 clips. `1` also opts into Q5_0 decoder dots on AVX2 (slower on P-cores alone). Missing features always fall back. Scalar and `LUNATIC_ASR_ACT_Q8=0` bypass these paths. `probe --type asr --json` reports CPU capabilities as `avx_vnni` and `avx_vnni_int8`; the load message identifies selected kernels.
 
 The CPU packed-weight cache is `.lunatic-cohere-cpu-<enc>-<dec>.asrc` next to the checkpoint (separate from the GPU `cohere-*` cache); keep it for fast subsequent loads.
 
@@ -122,6 +122,33 @@ Validation against the official `CohereLabs/cohere-transcribe-2.0-nano` `tests/s
 - `q4_1` verbatim **21/28 exact** (22/28 normalized), clean **20/28 exact** (22/28 normalized), `timestamps_exact` 28/28 (quantization-level single-word differences).
 - `hybrid` verbatim **10/10 exact** (10-clip spread), `q8_0` verbatim **10/10 exact**, `bf16` 2/2, `q5_0` 2/2, `q4_0` 1/2 (spread smoke), all `timestamps_exact`, zero bad timestamps.
 - JFK live test transcript exact; streaming committed text exact (`tests/cpu_live.rs`).
+
+## Measured on AMD Ryzen AI 9 HX 370 (Zen 5, 12C/24T, AVX-512 + AVX-512 VNNI)
+
+Release CPU-only build, warm `.asrc` cache, 12 physical cores pinned (`taskset -c 0-11`), `LUNATIC_ASR_SIMD=avx512`, 5-run warm medians on `en_us-1671__row_000110.wav` (10.02 s, 126 encoder frames, 35 tokens) and `en_us-1852__row_000300.wav` (25.68 s, 321 encoder frames, 65 Nano / 62 Full tokens):
+
+| Model & Quant | Mode | 10.02 s total (enc / dec) | 10.02 s RTFx | 25.68 s total (enc / dec) | 25.68 s RTFx | 25.68 s dec tok/s |
+|---|---|---:|---:|---:|---:|---:|
+| Nano `q4_1` | `auto` (f32 enc, VNNI512 dec) | 161.5 ms (126.9 / 32.1) | 62.0× | 343.9 ms (278.4 / 59.7) | 74.7× | 1,089.1 |
+| Nano `q4_1` | `LUNATIC_ASR_VNNI=1` | 112.4 ms (79.0 / 30.9) | 89.1× | 213.4 ms (152.2 / 55.3) | 120.3× | 1,176.1 |
+| Nano `q8_0` | `auto` | — | — | 361.5 ms (266.7 / 89.1) | 71.0× | 729.8 |
+| Nano `hybrid` | `auto` | — | — | 362.6 ms (269.8 / 87.7) | 70.8× | 741.6 |
+| Nano `f16` | `auto` | — | — | 425.7 ms (260.6 / 159.7) | 60.3× | 407.0 |
+| Full `q4_1` | `LUNATIC_ASR_VNNI=0` | 552.2 ms (487.4 / 62.2) | 18.1× | 1361.1 ms (1228.8 / 127.3) | 18.9× | 487.2 |
+| Full `q4_1` | `auto` (VNNI512 enc + dec) | 329.6 ms (265.7 / 61.6) | 30.4× | 748.7 ms (624.3 / 120.0) | 34.3× | 516.8 |
+
+Single-thread pinned (`LUNATIC_ASR_THREADS=1 taskset -c 0`) isolation against the pre-AVX-512-VNNI baseline:
+- **Full `q4_1` (10.02 s):** `3,970 ms` (enc `3,745 ms`) → **`1,927.8 ms`** (enc `1,718.6 ms`, dec `205.5 ms`) — **2.06× total, 2.18× encoder**.
+- **Nano `q4_1` (`LUNATIC_ASR_VNNI=1`, 25.68 s):** `2,160 ms` (enc `1,926 ms`) → **`1,183.5 ms`** (enc `964.2 ms`, dec `209.6 ms`) — **1.83× total, 2.00× encoder**.
+- **Nano `q4_1` (`LUNATIC_ASR_VNNI=1`, 10.02 s):** `908 ms` (enc `778 ms`) → **`479.8 ms`** (enc `357.9 ms`, dec `118.2 ms`) — **1.89× total, 2.17× encoder**.
+
+Across all 28 `tests/samples.json` clips (12 threads), Full `q4_1` summed to **16.86 s** under `auto` versus **29.20 s** before the AVX-512 VNNI & scratch/prefill pass (**1.73× faster**) with **0/28 transcript differences**; Nano `f16` and `hybrid` both scored **28/28 exact**, `q8_0` **27/28 exact**, and `q4_1` **20/28 exact** (`auto` and `VNNI=1`).
+
+Paired AVX-512 kernel microbenchmarks:
+```bash
+taskset -c 0-11 cargo test --locked --release --no-default-features -p model --lib bench_vnni_encoder_avx512 -- --ignored --nocapture
+taskset -c 0-11 cargo test --locked --release --no-default-features -p model --lib bench_vnni512_decoder -- --ignored --nocapture
+```
 
 ## Validate on other machines (including AVX-512)
 

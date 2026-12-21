@@ -726,9 +726,23 @@ Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wa
 | Whisper Large v3 Turbo (full 30 s window) | 442.65 ms | 58.0× |
 | Whisper Large v3 (full 30 s window) | 1,004.90 ms | 25.6× |
 
-### Speech to text on x86_64 CPU (CPU-only build, AVX2/AVX-512)
+### Speech to text on x86_64 CPU (CPU-only build, AVX2 / AVX-512 / AVX-512 VNNI)
 
-Cohere Transcribe 2.0 **Nano** (`CohereLabs/cohere-transcribe-2.0-nano`) and **Full** (`CohereLabs/cohere-transcribe-2.0`) run pure-Rust on x86_64 CPUs with no GPU (`cargo build --release --no-default-features --features cpu`). Runtime dispatch selects AVX-512 (`avx512f/bw/dq/vl` + F16C), AVX2/FMA/F16C, or a scalar fallback; threads default to physical cores. The AVX2 integer-dot decoder GEMV (`vpmaddubsw`/`vpmaddwd` on int8-quantized activations) is enabled automatically on AVX2/AVX-512 (`LUNATIC_ASR_ACT_Q8=0` disables it, `auto` follows the SIMD path). `--device cpu` selects the CPU engine explicitly, and auto-selection falls back to CPU for validated Nano/Full checkpoints when no ASR-capable GPU exists. Use `lunatic-local catalog --hardware x86-cpu --type asr` and `lunatic-local probe --type asr` for the static presets and RAM-budgeted rows; probe shows `CPU ASR: avx2 (x86_64, 8 threads, int8-act GEMV)` and JSON `host.cpu_asr.act_q8`. See the [CPU recipe](../recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) for run commands and transcripts.
+Cohere Transcribe 2.0 **Nano** (`CohereLabs/cohere-transcribe-2.0-nano`) and **Full** (`CohereLabs/cohere-transcribe-2.0`) run pure-Rust on x86_64 CPUs with no GPU (`cargo build --release --no-default-features --features cpu`). Runtime dispatch selects 512-bit AVX-512 (`avx512f/bw/dq/vl` + F16C, plus `avx512_vnni` Q4_1 int8 encoder GEMM and Q4/Q5/Q8 decoder GEMV when available), AVX2/FMA/F16C (with `avx_vnni` / `avx_vnni_int8`), or a scalar fallback; threads default to physical cores. The int8-activation integer-dot decoder GEMV and bit-identical 6-token batched prompt prefill are enabled automatically on AVX2/AVX-512 (`LUNATIC_ASR_ACT_Q8=0` disables int8 activations, `auto` follows the SIMD path). `--device cpu` selects the CPU engine explicitly, and auto-selection falls back to CPU for validated Nano/Full checkpoints when no ASR-capable GPU exists. Use `lunatic-local catalog --hardware x86-cpu --type asr` and `lunatic-local probe --type asr` for the static presets and RAM-budgeted rows. See the [CPU recipe](../recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) for run commands and transcripts.
+
+**AMD Ryzen AI 9 HX 370** (Zen 5, 12C/24T, AVX-512 + AVX-512 VNNI), release CPU-only build, 12 physical cores pinned (`taskset -c 0-11`), warm `.asrc` cache, 5-run medians on `tests/audio/en_us-1671__row_000110.wav` (10.02 s, 126 encoder frames, 35 tokens) and `tests/audio/en_us-1852__row_000300.wav` (25.68 s, 321 encoder frames, 65 Nano / 62 Full tokens):
+
+| Model / Quant | Mode | 10.02 s total (enc / dec) | 10.02 s RTFx | 25.68 s total (enc / dec) | 25.68 s RTFx | Decode rate (25.68 s) |
+|---|---|---:|---:|---:|---:|---:|
+| Nano `q4_1` | `auto` (f32 enc, VNNI512 dec) | 161.5 ms (126.9 / 32.1) | 62.0× | 343.9 ms (278.4 / 59.7) | 74.7× | 1,089.1 tok/s |
+| Nano `q4_1` | `LUNATIC_ASR_VNNI=1` (VNNI512 enc + dec) | 112.4 ms (79.0 / 30.9) | 89.1× | 213.4 ms (152.2 / 55.3) | 120.3× | 1,176.1 tok/s |
+| Nano `q8_0` | `auto` | — | — | 361.5 ms (266.7 / 89.1) | 71.0× | 729.8 tok/s |
+| Nano `hybrid` (F16 enc, Q8_0 dec) | `auto` | — | — | 362.6 ms (269.8 / 87.7) | 70.8× | 741.6 tok/s |
+| Nano `f16` | `auto` | — | — | 425.7 ms (260.6 / 159.7) | 60.3× | 407.0 tok/s |
+| Full `q4_1` | `LUNATIC_ASR_VNNI=0` (f32 enc, AVX2 q8 dec) | 552.2 ms (487.4 / 62.2) | 18.1× | 1361.1 ms (1228.8 / 127.3) | 18.9× | 487.2 tok/s |
+| Full `q4_1` | `auto` (VNNI512 enc + dec) | 329.6 ms (265.7 / 61.6) | 30.4× | 748.7 ms (624.3 / 120.0) | 34.3× | 516.8 tok/s |
+
+Compared to the pre-AVX-512-VNNI baseline on the same Zen 5 host (Full `q4_1` 25.68 s: 1,505 ms total, 1,321 ms enc / 179 ms dec; 28-clip suite sum: 29.20 s), Full `q4_1` `auto` is **2.01× faster** on the 25.68 s clip and **1.73× faster** across all 28 `tests/samples.json` clips (**16.86 s** total) with **0/28 transcript differences** (pinned 1-thread Full 10.02 s: `3,970 ms → 1,928 ms`, **2.06× total / 2.18× encoder**). Nano `f16` and `hybrid` both scored **28/28 exact**, `q8_0` **27/28 exact**, and `q4_1` **20/28 exact**.
 
 **AMD Ryzen 7 5800X** (Zen 3, 8C/16T, AVX2/FMA/F16C, no AVX-512), release build, default 8 threads, warm cache, shared host (load average ~20, so single-session medians vary ±15%). JFK is 11.00 s (176,000 samples, 138 encoder frames); the long clip is `tests/audio/en_us-1852__row_000300.wav` (25.68 s, 321 encoder frames). Peak RSS measured with `getrusage(RUSAGE_CHILDREN)` on one warm JFK run including load.
 
@@ -744,7 +758,7 @@ Before the AVX2 optimization pass, Nano `q4_1` measured 1128 ms (929 / 195; 9.8�
 
 Validation: on Nano's 28-clip `tests/samples.json`, `f16` verbatim **28/28 exact**, `q4_1` **21/28 exact** with the float GEMV and **20/28 exact** with the default int8-activation GEMV (extra difference: `vi_vn-1675` `"she"` → `"si"`; set `LUNATIC_ASR_ACT_Q8=0` for the float path). Full's 28-clip set: `f16` **27/28 exact**, `q4_1` **21/28 exact**; JFK and 25.68 s transcripts are unchanged across both paths. `cpu_live` (CLI + streaming) passes; `model` 104, `lunatic-asr` 16, and `lunatic-local` 33 tests pass; scalar/SIMD parity tests still pass. All seven formats (`q4_0`, `q4_1`, `q5_0`, `q8_0`, `f16`, `bf16`, `hybrid`) transcribe JFK exactly.
 
-Skipped/unchecked: AVX-512 helper kernels (attention, activations, subsampler, int8 GEMV) dispatch to AVX2 on AVX-512 CPUs — only the GEMM/GEMV AVX-512 paths are 512-bit; SMT (`LUNATIC_ASR_THREADS=16`) was tested and is much slower with the spin-wait pool; Full with HTTP `serve`/streaming/chunking was not exercised.
+Skipped/unchecked: on AVX-512 CPUs, GEMM/GEMV, attention, Q/K norm+RoPE, activations, subsampler convolutions, and `avx512_vnni` Q4_1 encoder GEMM + Q4/Q5/Q8 decoder GEMV all run 512-bit kernels; SMT (`LUNATIC_ASR_THREADS=16`) was tested and is much slower with the spin-wait pool; Full with HTTP `serve`/streaming/chunking was not exercised.
 
 ### Qwen3.5 / 3.6 / 3.8 on AMD RDNA 3.5 (Vulkan)
 
