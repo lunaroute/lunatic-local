@@ -1647,6 +1647,61 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_nvfp4_m1_4row(cons
     }
     lf_pdl_launch();
 }
+// 2-row/warp `M == 1` `Q8_0` GEMV with streaming (`ld.global.cs.L2::256B`) weight loads:
+// the same math as `qsc_gemv_2row_m1_impl<QSC_FMT_Q8>` but weights are streamed with evict-first L2
+// hints so the activation row and KV cache stay resident in L2 across layers.
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q8_m1_cs(const __grid_constant__ QscLinearArgs a) {
+    lf_pdl_wait();
+    if (a.m != 1 || a.k <= 0) { lf_pdl_launch(); return; }
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int r0 = (int)blockIdx.x * 8 + wid * 2;
+    if (r0 >= a.n) { lf_pdl_launch(); return; }
+    int r1 = r0 + 1;
+    bool has_r1 = (r1 < a.n);
+
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    int n_b32 = a.k >> 5;
+    int64_t rc_stride = (int64_t)n_b32 * 32;
+    int64_t rp_stride = (int64_t)n_b32 * 2;
+    const uint8_t* rc0 = a.codes + (int64_t)r0 * rc_stride;
+    const uint8_t* rp0 = a.params + (int64_t)r0 * rp_stride;
+    const uint8_t* rc1 = has_r1 ? (rc0 + rc_stride) : rc0;
+    const uint8_t* rp1 = has_r1 ? (rp0 + rp_stride) : rp0;
+    const int32_t* xq4 = (const int32_t*)a.x;
+    const float2* xds = a.x_q8_ds;
+
+    float acc0 = 0.f, acc1 = 0.f;
+    for (int b32 = lane; b32 < n_b32; b32 += 32) {
+        int4 xlo = __ldg((const int4*)(xq4 + b32 * 8));
+        int4 xhi = __ldg((const int4*)(xq4 + b32 * 8 + 4));
+        float2 ds0 = __ldg(xds + b32 * 2);
+        int64_t coff = (int64_t)b32 * 32;
+        float dl0 = qsc_f16_ua(rp0 + (int64_t)b32 * 2) * tsc;
+        uint4 v0a = qsc_ldcs_l2_256_u4((const uint4*)(rc0 + coff));
+        uint4 v0b = qsc_ldcs_l2_256_u4((const uint4*)(rc0 + coff + 16));
+        int id0 = __dp4a((int)v0a.x, xlo.x, __dp4a((int)v0a.y, xlo.y, __dp4a((int)v0a.z, xlo.z, __dp4a((int)v0a.w, xlo.w, 0))));
+        id0 = __dp4a((int)v0b.x, xhi.x, __dp4a((int)v0b.y, xhi.y, __dp4a((int)v0b.z, xhi.z, __dp4a((int)v0b.w, xhi.w, id0))));
+        acc0 = fmaf(dl0 * ds0.x, (float)id0, acc0);
+        if (has_r1) {
+            float dl1 = qsc_f16_ua(rp1 + (int64_t)b32 * 2) * tsc;
+            uint4 v1a = qsc_ldcs_l2_256_u4((const uint4*)(rc1 + coff));
+            uint4 v1b = qsc_ldcs_l2_256_u4((const uint4*)(rc1 + coff + 16));
+            int id1 = __dp4a((int)v1a.x, xlo.x, __dp4a((int)v1a.y, xlo.y, __dp4a((int)v1a.z, xlo.z, __dp4a((int)v1a.w, xlo.w, 0))));
+            id1 = __dp4a((int)v1b.x, xhi.x, __dp4a((int)v1b.y, xhi.y, __dp4a((int)v1b.z, xhi.z, __dp4a((int)v1b.w, xhi.w, id1))));
+            acc1 = fmaf(dl1 * ds0.x, (float)id1, acc1);
+        }
+    }
+    float sum0 = lf_warp_sum(acc0);
+    float sum1 = has_r1 ? lf_warp_sum(acc1) : 0.f;
+    if (lane == 0) {
+        qsc_write_out_elem(a.out, r0, r0, sum0, a.mode, a.softcap, a.unpadded_n);
+        if (has_r1) qsc_write_out_elem(a.out, r1, r1, sum1, a.mode, a.softcap, a.unpadded_n);
+    }
+    lf_pdl_launch();
+}
+
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q8_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_Q8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q4k_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_Q4K>(a); }
 extern "C" __global__ __launch_bounds__(128, 8) void qsc_gemv_q5k_m1(const __grid_constant__ QscLinearArgs a) { qsc_gemv_2row_m1_impl<QSC_FMT_Q5K>(a); }
@@ -4864,6 +4919,226 @@ extern "C" __global__ __launch_bounds__(32, 1) void qsc_q6kp_finalize(const __gr
     uint32_t row = 0xFFFFFFFFu - (uint32_t)(best & 0xFFFFFFFFu);
     if (a.out_vals) a.out_vals[t] = val;
     if (a.out_idxs) a.out_idxs[t] = row + (uint32_t)a.vocab_off;
+    lf_pdl_launch();
+}
+
+// ============================================================================
+// `Q8_0` screened greedy argmax (`Q8P`): reads only a 4-bit high nibble of each `Q8_0` code (`hi4`, `k/2` bytes/row
+// vs `k` for the raw codes) to compute a sound upper bound per row, then rescores the survivors bit-exactly off
+// the original `Q8_0` codes + `f16` scales. Cuts `lm_head` traffic by `~47%` (`503.9%` of bytes incl. params)!
+//
+// `hi4` layout: per `256`-weight block `128` bytes (`8` chunks of `16` bytes, one chunk = one `32`-weight `Q8_0`
+// block). Within a chunk `c` (`0..15`), `lo = c < 8 ? c : c + 8`, `hi = lo + 8`: low nibble = `n[lo]`, high = `n[hi]`
+// where `n[j] = (q[j] >> 4) + 8` (`q` signed `int8`, so `n` in `0..15` and `q = 16*(n - 8) + lo4`, `lo4` in `0..15`).
+// ============================================================================
+extern "C" __global__ __launch_bounds__(256, 4) void qsc_repack_q8_to_q8p(const __grid_constant__ QscScreenArgs a) {
+    int n_b32 = a.k >> 5;
+    int64_t total = (int64_t)a.n * n_b32;
+    int64_t idx = (int64_t)blockIdx.x * 256 + (int64_t)threadIdx.x;
+    if (idx >= total) return;
+
+    const uint8_t* src = (const uint8_t*)a.x_q8 + idx * 32;
+    uint8_t nib[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        int8_t q = (int8_t)src[j];
+        nib[j] = (uint8_t)(((int)q >> 4) + 8);
+    }
+    uint8_t* dst = const_cast<uint8_t*>(a.hi4) + idx * 16;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        int lo = (c < 8) ? c : (c + 8);
+        int hi = lo + 8;
+        dst[c] = (uint8_t)(nib[lo] | (nib[hi] << 4));
+    }
+}
+
+// Exact `Q8P` dot product (`original Q8_0 codes` at `a.lo2` + `f16` scale at `a.params`) for one `(token t, row r)`.
+LF_DEV float qsc_q8p_warp_exact_dot(
+    const QscScreenArgs& a,
+    int t,
+    int row,
+    int lane,
+    float tsc
+) {
+    int n_b32 = a.k >> 5;
+    int n_sub16 = a.k >> 4;
+    const uint8_t* c_row = (const uint8_t*)a.lo2 + (int64_t)row * ((int64_t)n_b32 * 32);
+    const uint8_t* p_row = a.params + (int64_t)row * ((int64_t)n_b32 * 2);
+    const uint4* x16 = (const uint4*)(a.x_q8 + (int64_t)t * a.k);
+    const float2* xds = a.x_ds + (int64_t)t * n_sub16;
+
+    float acc = 0.f;
+    for (int s = lane; s < n_sub16; s += 32) {
+        uint4 xv = __ldg(x16 + s);
+        float2 ds = __ldg(xds + s);
+        float d = qsc_f16_ua(p_row + (int64_t)(s >> 1) * 2) * tsc;
+        uint4 cv = __ldg((const uint4*)(c_row + (int64_t)s * 16));
+        int id = __dp4a((int)cv.x, (int)xv.x, 0);
+        id = __dp4a((int)cv.y, (int)xv.y, id);
+        id = __dp4a((int)cv.z, (int)xv.z, id);
+        id = __dp4a((int)cv.w, (int)xv.w, id);
+        acc = fmaf(d * ds.x, (float)id, acc);
+    }
+    return lf_warp_sum(acc);
+}
+
+// Stage 1: Screen ALL `n` vocab rows reading ONLY `hi4` (`47%`) + `f16` scales (`6.25%`) of `Q8_0` bytes.
+// `grid = [ceil(n / 8), 1, 1], block = [128, 1, 1]` (2 rows/warp, M=1).
+extern "C" __global__ __launch_bounds__(128, 6) void qsc_q8p_screen_m1(const __grid_constant__ QscScreenArgs a) {
+    __shared__ uint64_t s_lb[4];
+    __shared__ uint64_t s_c[4];
+
+    lf_pdl_wait();
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int r0 = ((int)blockIdx.x * 4 + wid) * 2;
+    int r1 = r0 + 1;
+    if (r0 >= a.n) {
+        if (lane == 0) { s_lb[wid] = 0ULL; s_c[wid] = 0ULL; }
+    } else {
+        float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+        int n_blocks = a.k >> 8;
+        int n_b32 = a.k >> 5;
+        bool has1 = (r1 < a.n);
+        const uint8_t* hi0 = a.hi4 + (int64_t)r0 * n_blocks * 128;
+        const uint8_t* hi1 = has1 ? (a.hi4 + (int64_t)r1 * n_blocks * 128) : hi0;
+        const uint8_t* p0  = a.params + (int64_t)r0 * n_b32 * 2;
+        const uint8_t* p1  = has1 ? (a.params + (int64_t)r1 * n_b32 * 2) : p0;
+        const uint4* x16 = (const uint4*)a.x_q8;
+
+        int p = lane & 7;
+        int b0 = lane >> 3;
+        float c0 = 0.f, m0 = 0.f, c1 = 0.f, m1 = 0.f;
+
+        for (int blk = b0; blk < n_blocks; blk += 4) {
+            int c32 = blk * 8 + p;
+            int g0 = c32 * 2, g1 = g0 + 1;
+            uint4 x0 = __ldg(x16 + g0);
+            uint4 x1 = __ldg(x16 + g1);
+            float2 xd0 = __ldg(a.x_ds + g0);
+            float2 xd1 = __ldg(a.x_ds + g1);
+            float xa0 = __ldg(a.x_abs + g0);
+            float xa1 = __ldg(a.x_abs + g1);
+            float xsum = xd0.y + xd1.y;
+            float xabs = xa0 + xa1;
+
+            uint4 hp0 = __ldg((const uint4*)(hi0 + (int64_t)blk * 128 + p * 16));
+            float dw0 = qsc_f16_ua(p0 + (int64_t)c32 * 2) * tsc;
+            int id00 = qsc_dp4a_u(hp0.x & 0x0F0F0F0Fu, x0.x, 0);
+            id00 = qsc_dp4a_u(hp0.y & 0x0F0F0F0Fu, x0.y, id00);
+            id00 = qsc_dp4a_u((hp0.x >> 4) & 0x0F0F0F0Fu, x0.z, id00);
+            id00 = qsc_dp4a_u((hp0.y >> 4) & 0x0F0F0F0Fu, x0.w, id00);
+            int id01 = qsc_dp4a_u(hp0.z & 0x0F0F0F0Fu, x1.x, 0);
+            id01 = qsc_dp4a_u(hp0.w & 0x0F0F0F0Fu, x1.y, id01);
+            id01 = qsc_dp4a_u((hp0.z >> 4) & 0x0F0F0F0Fu, x1.z, id01);
+            id01 = qsc_dp4a_u((hp0.w >> 4) & 0x0F0F0F0Fu, x1.w, id01);
+            // q = 16*n - 128 + lo4 (lo4 in 0..15) => centered `16*n - 120.5` with +-7.5 margin.
+            c0 = fmaf(dw0, fmaf(16.f * xd0.x, (float)id00, fmaf(16.f * xd1.x, (float)id01, -120.5f * xsum)), c0);
+            m0 = fmaf(fabsf(dw0), xabs, m0);
+
+            if (has1) {
+                uint4 hp1 = __ldg((const uint4*)(hi1 + (int64_t)blk * 128 + p * 16));
+                float dw1 = qsc_f16_ua(p1 + (int64_t)c32 * 2) * tsc;
+                int id10 = qsc_dp4a_u(hp1.x & 0x0F0F0F0Fu, x0.x, 0);
+                id10 = qsc_dp4a_u(hp1.y & 0x0F0F0F0Fu, x0.y, id10);
+                id10 = qsc_dp4a_u((hp1.x >> 4) & 0x0F0F0F0Fu, x0.z, id10);
+                id10 = qsc_dp4a_u((hp1.y >> 4) & 0x0F0F0F0Fu, x0.w, id10);
+                int id11 = qsc_dp4a_u(hp1.z & 0x0F0F0F0Fu, x1.x, 0);
+                id11 = qsc_dp4a_u(hp1.w & 0x0F0F0F0Fu, x1.y, id11);
+                id11 = qsc_dp4a_u((hp1.z >> 4) & 0x0F0F0F0Fu, x1.z, id11);
+                id11 = qsc_dp4a_u((hp1.w >> 4) & 0x0F0F0F0Fu, x1.w, id11);
+                c1 = fmaf(dw1, fmaf(16.f * xd0.x, (float)id10, fmaf(16.f * xd1.x, (float)id11, -120.5f * xsum)), c1);
+                m1 = fmaf(fabsf(dw1), xabs, m1);
+            }
+        }
+        // `x_abs` = `1.50015 * dx * asum`; multiply by `5` -> `7.50075 * sum|x|` (margin `7.5`); add relative slack
+        // for FP32 accumulation error so the interval upper bound stays sound.
+        c0 = lf_warp_sum(c0); m0 = lf_warp_sum(m0) * 5.f * 1.001f + 1e-4f;
+        if (has1) { c1 = lf_warp_sum(c1); m1 = lf_warp_sum(m1) * 5.f * 1.001f + 1e-4f; }
+
+        if (lane == 0) {
+            a.upper[r0] = c0 + m0;
+            uint64_t klb = qsc_pack_ord_row(c0 - m0, (uint32_t)r0);
+            uint64_t kc  = qsc_pack_ord_row(c0, (uint32_t)r0);
+            if (has1) {
+                a.upper[r1] = c1 + m1;
+                uint64_t klb1 = qsc_pack_ord_row(c1 - m1, (uint32_t)r1);
+                uint64_t kc1  = qsc_pack_ord_row(c1, (uint32_t)r1);
+                if (klb1 > klb) klb = klb1;
+                if (kc1 > kc) kc = kc1;
+            }
+            s_lb[wid] = klb;
+            s_c[wid] = kc;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint64_t blb = s_lb[0], bc = s_c[0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            if (s_lb[w] > blb) blb = s_lb[w];
+            if (s_c[w] > bc) bc = s_c[w];
+        }
+        if (blb != 0ULL) atomicMax((unsigned long long*)&a.meta[0], (unsigned long long)blb);
+        if (bc != 0ULL)  atomicMax((unsigned long long*)&a.meta[1], (unsigned long long)bc);
+    }
+    lf_pdl_launch();
+}
+
+extern "C" __global__ __launch_bounds__(32, 1) void qsc_q8p_seed(const __grid_constant__ QscScreenArgs a) {
+    lf_pdl_wait();
+    int t = (int)blockIdx.x;
+    if (t >= a.m) { lf_pdl_launch(); return; }
+    int lane = (int)threadIdx.x;
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    uint64_t best_lb_k = a.meta[t * 4 + 0];
+    uint64_t best_c_k  = a.meta[t * 4 + 1];
+    uint32_t seed_row = 0xFFFFFFFFu - (uint32_t)(best_c_k & 0xFFFFFFFFu);
+    if ((int)seed_row >= a.n) seed_row = 0;
+    float ex = qsc_q8p_warp_exact_dot(a, t, (int)seed_row, lane, tsc);
+    if (lane == 0) {
+        float lb_v = qsc_ord_to_f32((uint32_t)(best_lb_k >> 32));
+        float thr = fmaxf(lb_v, ex);
+        a.meta[t * 4 + 2] = qsc_pack_ord_row(ex, seed_row);
+        a.meta[t * 4 + 3] = (uint64_t)__float_as_uint(thr);
+    }
+    lf_pdl_launch();
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void qsc_q8p_rescore(const __grid_constant__ QscScreenArgs a) {
+    lf_pdl_wait();
+    int t = (int)blockIdx.y;
+    if (t >= a.m) { lf_pdl_launch(); return; }
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int warp_id = (int)blockIdx.x * 4 + wid;
+    int n_warps = (int)gridDim.x * 4;
+    float thr = __uint_as_float((uint32_t)a.meta[t * 4 + 3]);
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    const float* up = a.upper + (int64_t)t * a.n;
+
+    uint64_t best_local = 0ULL;
+    for (int base = warp_id * 32; base < a.n; base += n_warps * 32) {
+        int r = base + lane;
+        bool surv = (r < a.n) && (__ldg(up + r) >= thr);
+        uint32_t mask = __ballot_sync(0xffffffffu, surv);
+        while (mask != 0u) {
+            int b = __ffs(mask) - 1;
+            mask &= (mask - 1u);
+            int sr = base + b;
+            float ex = qsc_q8p_warp_exact_dot(a, t, sr, lane, tsc);
+            if (lane == 0) {
+                uint64_t k = qsc_pack_ord_row(ex, (uint32_t)sr);
+                if (k > best_local) best_local = k;
+            }
+        }
+    }
+    if (lane == 0 && best_local != 0ULL) {
+        atomicMax((unsigned long long*)&a.meta[t * 4 + 2], (unsigned long long)best_local);
+    }
     lf_pdl_launch();
 }
 

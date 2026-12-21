@@ -147,6 +147,18 @@ pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 // The general TP=1 engine remains available for mixed quantizations.
 const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"];
 
+// Hy-MT3-1.8B: native Metal on Apple Silicon, native Vulkan WMMA on AMD RDNA / Intel Arc, plus the
+// zero-`cuBLAS` CUDA engine on `sm_86` (RTX 3090) and `sm_120a` (Blackwell). TP=1 only.
+const HY_MT3_HW: &[&str] = &[
+    "apple-silicon",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "intel-arc",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-ampere",
+];
+
 // AtomicChat results.json checkpoint sizes, not nominal bits per weight.
 const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
     QuantEntry {
@@ -655,15 +667,15 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: false,
-        features: "Text translation via chat, packed 128-wide Q without gate, tied embeddings, Metal & Vulkan WMMA prefill + LUNATIC_HY_BATCH=16 concurrent batching",
+        features: "Text translation via chat, packed 128-wide Q without gate, tied embeddings, Metal + Vulkan WMMA prefill + CUDA (sm_86 / sm_120a), LUNATIC_HY_BATCH=16 concurrent batching (Metal/Vulkan), TP=1 only",
         quants: &[
             QuantEntry {
                 name: "Q4_K_M", weights_gib: 1.26, recommended: true, min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW, notes: "tencent/Hy-MT3-1.8B-GGUF",
+                hardware_ids: HY_MT3_HW, notes: "tencent/Hy-MT3-1.8B-GGUF",
             },
             QuantEntry {
                 name: "Q8_0", weights_gib: 1.78, recommended: false, min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW, notes: "tencent/Hy-MT3-1.8B-GGUF",
+                hardware_ids: HY_MT3_HW, notes: "tencent/Hy-MT3-1.8B-GGUF",
             },
         ],
     },

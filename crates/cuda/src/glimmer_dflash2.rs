@@ -454,6 +454,7 @@ impl Df2QscShortlist {
             q6kp_lo2_off: 0,
             q4kp_lo2_off: 0,
             nvfp4_rep_sm120: false,
+            q8p_hi4: None,
         };
 
         Ok(Some(Self {

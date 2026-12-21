@@ -201,6 +201,9 @@ pub struct QscLinear {
     /// True when `Canonical::Nvfp4` `codes` and `params` have been repacked in-place into
     /// warp-coalesced `[rows/16, cols/64, 32] uint4` + `[rows/16, cols/64, 16] uint32_t` tiles on `sm_120a`.
     pub nvfp4_rep_sm120: bool,
+    /// `Some` when a `Canonical::Q8` weight (e.g., `lm_head`) has been repacked into a `4`-bit `hi4`
+    /// nibble screen buffer (`rows * cols / 2` bytes) for screened exact greedy argmax (`Q8P`).
+    pub q8p_hi4: Option<DeviceBuffer>,
 }
 
 /// Choose Split-K factor for `128x128x64` prefill GEMM based on actual device `sm_count`
@@ -245,6 +248,7 @@ impl QscLinear {
             q6kp_lo2_off: 0,
             q4kp_lo2_off: 0,
             nvfp4_rep_sm120: false,
+            q8p_hi4: None,
         })
     }
 
@@ -324,6 +328,100 @@ impl QscLinear {
 
     pub fn is_q6kp(&self) -> bool {
         self.q6kp_lo2_off > 0
+    }
+
+    pub fn is_q8p(&self) -> bool {
+        self.q8p_hi4.is_some()
+    }
+
+    /// Repack a `Q8_0` `lm_head` into a `4`-bit `hi4` nibble screen buffer (`rows * cols / 2` bytes extra VRAM)
+    /// so greedy decode screens only `hi4` + `f16` scales (`53.1%` of bytes) and rescores survivors bit-exactly
+    /// off the original `Q8_0` codes + `f16` scales.
+    pub fn enable_q8p_screen(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<bool> {
+        if self.q8p_hi4.is_some()
+            || self.canonical != Canonical::Q8
+            || self.rows < 16384
+            || (self.cols & 255) != 0
+            || std::env::var("LUNATIC_NO_Q8P").ok().as_deref() == Some("1")
+        {
+            return Ok(false);
+        }
+        let hi4_bytes = self.rows * (self.cols / 2);
+        let dst = DeviceBuffer::alloc(ctx, hi4_bytes)?;
+        let total_chunks = (self.rows * (self.cols / 32)) as u64;
+        let grid_x = total_chunks.div_ceil(256) as u32;
+        let mut sa = QscScreenArgs {
+            hi4: dst.ptr(),
+            lo2: self.codes.ptr(), // original `Q8_0` codes, kept for the exact rescore
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x_q8: self.codes.ptr(), // source raw `Q8_0` codes
+            x_ds: 0,
+            x_abs: 0,
+            upper: 0,
+            meta: 0,
+            out_vals: 0,
+            out_idxs: 0,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            m: 1,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            vocab_off: 0,
+        };
+        unsafe {
+            kernels.launch("qsc_repack_q8_to_q8p", &LaunchConfig::new([grid_x, 1, 1], [256, 1, 1], stream), &mut sa)?;
+        }
+        stream.synchronize()?;
+        self.q8p_hi4 = Some(dst);
+        Ok(true)
+    }
+
+    /// Launch bit-exact screened `Q8P` greedy argmax (`m == 1`) inside a CUDA Graph / stream.
+    /// Writes `out_vals[0]` (if non-zero) and `out_idxs[0] = best_row + vocab_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q8p_screened_argmax(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        x_abs_ptr: u64,
+        upper_ptr: u64,
+        meta_ptr: u64,
+        out_vals_ptr: u64,
+        out_idxs_ptr: u64,
+        m: usize,
+        vocab_off: usize,
+    ) -> Result<()> {
+        let Some(ref hi4) = self.q8p_hi4 else {
+            return Err(anyhow::anyhow!("Q8P screen requires a repacked Q8P weight"));
+        };
+        ensure!(m == 1, "Q8P screen only supports m == 1, got {m}");
+        let mut sa = QscScreenArgs {
+            hi4: hi4.ptr(),
+            lo2: self.codes.ptr(),
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x_q8: x_q8_ptr,
+            x_ds: x_ds_ptr,
+            x_abs: x_abs_ptr,
+            upper: upper_ptr,
+            meta: meta_ptr,
+            out_vals: out_vals_ptr,
+            out_idxs: out_idxs_ptr,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            vocab_off: vocab_off as i32,
+        };
+        unsafe {
+            kernels.launch("qsc_q6kp_xmeta", &pdl_cfg([1, 1, 1], [256, 1, 1], stream, true), &mut sa)?;
+            let g1 = (self.rows as u32).div_ceil(8);
+            kernels.launch("qsc_q8p_screen_m1", &pdl_cfg([g1, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+            kernels.launch("qsc_q8p_seed", &pdl_cfg([1, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
+            kernels.launch("qsc_q8p_rescore", &pdl_cfg([kernels.sm_count.max(36), 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+            kernels.launch("qsc_q6kp_finalize", &pdl_cfg([1, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
+        }
+        Ok(())
     }
 
     pub fn is_q4kp(&self) -> bool {
