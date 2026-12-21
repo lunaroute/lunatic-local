@@ -403,3 +403,60 @@ fn enc_attn_key_count() {
     }
     assert!(e_all <= 4e-3, "all keys: err {e_all}");
 }
+
+/// LayerNorm with the residual add from split-K f32 partials, against an f64 reference for S = 2
+/// and 3 (h updated in place, f16 output within f16 rounding), and bit-identical to Whisper's
+/// LayerNorm when S = 0.
+#[test]
+fn ln_splitk_matches_cpu_and_whisper() {
+    use kernels::whisper::{pipe_whisp_op, whisp_push, WHISP_OP_ENC_LAYERNORM_F16};
+    const D: usize = 512;
+    let gpu = Gpu::new().unwrap();
+    let eps = 1e-5f32;
+    let mut rng = Rng(9);
+    let h0 = rng.vec(L * D, -20.0, 20.0);
+    let ln_w = rng.vec(D, 0.5, 1.5);
+    let ln_b = rng.vec(D, -0.5, 0.5);
+    let bias = rng.vec(D, -1.0, 1.0);
+    let part = rng.vec(3 * L * D, -8.0, 8.0);
+    let (b_w, b_b, b_bias, b_part) = (buf_f32(&gpu, &ln_w), buf_f32(&gpu, &ln_b), buf_f32(&gpu, &bias), buf_f32(&gpu, &part));
+    let b_h = buf_f32(&gpu, &h0);
+    let b_out = buf_zero(&gpu, L * D * 2);
+    let dummy = buf_zero(&gpu, 4);
+    let pipe = pipe_diar_op(&gpu, DIAR_OP_LN_SPLITK, DIAR_WG_LN_SPLITK, &b_h, &b_w, &b_b, &b_out, &b_part, &b_bias, &dummy).unwrap();
+    for s in [2usize, 3] {
+        gpu.write_buf(&b_h, bytemuck::cast_slice(&h0)).unwrap();
+        run(&gpu, &pipe, &diar_push(D as u32, s as u32, L as u32, 0, 0, 0, eps, 0.0), (L as u32, 1, 1));
+        let (h, out) = (read_f32(&gpu, &b_h, L * D), read_f16(&gpu, &b_out, L * D));
+        let mut want_h = vec![0f64; L * D];
+        let mut want = vec![0f64; L * D];
+        for t in 0..L {
+            let row: Vec<f64> = (0..D)
+                .map(|i| h0[t * D + i] as f64 + (0..s).map(|k| part[(k * L + t) * D + i] as f64).sum::<f64>() + bias[i] as f64)
+                .collect();
+            let mean = row.iter().sum::<f64>() / D as f64;
+            let var = row.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / D as f64;
+            let inv = 1.0 / (var + eps as f64).sqrt();
+            for i in 0..D {
+                want_h[t * D + i] = row[i];
+                want[t * D + i] = (row[i] - mean) * inv * ln_w[i] as f64 + ln_b[i] as f64;
+            }
+        }
+        let (eh, eo) = (max_abs(&h, &want_h), f16_excess(&out, &want));
+        println!("ln_splitk S={s}: residual max abs err {eh:.3e}, output excess over f16 rounding {eo:.3e}");
+        assert!(eh <= 1e-4, "S {s}: residual err {eh}");
+        assert!(eo <= 1e-4, "S {s}: output err {eo}");
+    }
+    // S = 0: no add, the same bits as Whisper's LayerNorm.
+    let whisper = pipe_whisp_op(&gpu, WHISP_OP_ENC_LAYERNORM_F16, 256, &b_h, &b_w, &b_b, &b_out, &dummy, &dummy, &dummy).unwrap();
+    let bits = |pipe: &vk::Pipe, push: Vec<u8>| -> Vec<u16> {
+        gpu.write_buf(&b_h, bytemuck::cast_slice(&h0)).unwrap();
+        gpu.write_buf(&b_out, &vec![0xFFu8; L * D * 2]).unwrap();
+        run(&gpu, pipe, &push, (L as u32, 1, 1));
+        let mut v = vec![0u16; L * D];
+        gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut v)).unwrap();
+        v
+    };
+    let want = bits(&whisper, whisp_push(D as u32, 0, 0, 0, 0, 0, eps, 0.0));
+    assert_eq!(bits(&pipe, diar_push(D as u32, 0, L as u32, 0, 0, 0, eps, 0.0)), want, "S = 0 differs from Whisper's LayerNorm");
+}

@@ -3,9 +3,10 @@
 //! encoder, the upsampler and the classification head).
 //!
 //! The encoder layer is Whisper's with RoPE, no q/v bias and erf GELU, so it reuses Whisper's Metal
-//! LayerNorm (with the fused residual add), FlashAttention and im2col, the shared `qwen4_mm` f16 GEMM,
-//! and `kernels::nemotron3_diar` for the rest. Matrix weights are f16; norms, biases, `silence_embeds`
-//! and the head's `out_proj` stay f32, the residual stream is f32.
+//! LayerNorm, FlashAttention and im2col, the shared `qwen4_mm` f16 GEMM, and `kernels::nemotron3_diar`
+//! for the rest. o_proj and fc2 run split-K into f32 partial sums, which the next LayerNorm
+//! (`DIAR_OP_LN_SPLITK`) adds to the residual. Matrix weights are f16; norms, biases,
+//! `silence_embeds` and the head's `out_proj` stay f32, the residual stream is f32.
 //!
 //! Frame counts follow the reference feature extractor: `n = samples / 160` log-mel rows plus one
 //! zero row (the centred STFT's extra frame, masked), stacked in groups of 8 with the last group
@@ -34,6 +35,11 @@ use crate::safetensors::Safetensors;
 use crate::whisper_gpu::reorder_conv1d_k3;
 
 const MM_TILE: u32 = 64;
+/// K slices of o_proj (K = 512) and fc2 (K = 2048). Their 512 output rows give a 684-row step only 88
+/// 64 x 64 tiles on a 40-core GPU; split-K multiplies the threadgroups without the extra weight reads
+/// of a smaller tile.
+const SPLIT_K_O: u32 = 2;
+const SPLIT_K_FC2: u32 = 4;
 const ATTN_WG: u32 = 256;
 const ATTN_ROWS: u32 = 64;
 const LN_WG: u32 = 256;
@@ -169,8 +175,13 @@ fn read(st: &Safetensors, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
 
 /// Push constants and grid of `y[n, m] = x[n, k] @ w[m, k]^T` with the `MM_TILE` square tile.
 fn gemm((m, k): (u32, u32), n: u32) -> (Vec<u8>, (u32, u32, u32)) {
-    let push = bytemuck::bytes_of(&PcQ4Mm { m, n, k, split_k: 1, hc: 1 }).to_vec();
-    (push, (m.div_ceil(MM_TILE), n.div_ceil(MM_TILE), 1))
+    gemm_sk((m, k), n, 1)
+}
+
+/// As [`gemm`] with the K range split over `sk` slices, slice s written at `y + s * n * m`.
+fn gemm_sk((m, k): (u32, u32), n: u32, sk: u32) -> (Vec<u8>, (u32, u32, u32)) {
+    let push = bytemuck::bytes_of(&PcQ4Mm { m, n, k, split_k: sk, hc: 1 }).to_vec();
+    (push, (m.div_ceil(MM_TILE), n.div_ceil(MM_TILE), sk))
 }
 
 /// `rows` log-mel rows of `pcm` from row `f0` (`rows` a multiple of 8): the extractor's extra last
@@ -247,7 +258,8 @@ impl Nemotron3DiarGpu {
         let i_h = alloc(&mut keep, gpu, max_l * d * 4)?;
         let i_norm = alloc(&mut keep, gpu, max_l * d * 2)?;
         let i_big = alloc(&mut keep, gpu, max_l * (3 * d).max(ffn).max(up) * 2)?; // qkv / fc1 / upsampler out
-        let i_sub = alloc(&mut keep, gpu, max_l * d * 2)?; // o / fc2 output, added to the residual by the next LN
+        // o / fc2 f32 partial sums, added to the residual by the next LN.
+        let i_part = alloc(&mut keep, gpu, SPLIT_K_O.max(SPLIT_K_FC2) as usize * max_l * d * 4)?;
         let i_q = alloc(&mut keep, gpu, max_l * d * 2)?;
         let i_k = alloc(&mut keep, gpu, max_l * d * 2)?;
         let i_v = alloc(&mut keep, gpu, max_l * d * 2)?;
@@ -268,9 +280,16 @@ impl Nemotron3DiarGpu {
         let mm = |w: &W16, x: usize, y: usize| -> Result<Pipe> {
             pipe_q4_mm_acc(gpu, fmt, true, 1, MM_TILE, MM_TILE, false, &k[w.buf], dm, &k[x], &k[y], dm, dm)
         };
-        let ln = |w: usize, b: usize, add: Option<(usize, usize)>| -> Result<Pipe> {
-            let (r, rb) = add.map(|(r, rb)| (&k[r], &k[rb])).unwrap_or((dm, dm));
-            pipe_whisp_op(gpu, WHISP_OP_ENC_LAYERNORM_F16, LN_WG, &k[i_h], &k[w], &k[b], &k[i_norm], r, rb, dm)
+        let mm_part = |w: &W16, x: usize| -> Result<Pipe> {
+            pipe_q4_mm_acc(gpu, fmt, true, 0, MM_TILE, MM_TILE, false, &k[w.buf], dm, &k[x], &k[i_part], dm, dm)
+        };
+        // LayerNorm of the residual after adding the partials and `bias` (Whisper's, with no add, for
+        // the first layer).
+        let ln = |w: usize, b: usize, bias: Option<usize>| -> Result<Pipe> {
+            match bias {
+                Some(rb) => pipe_diar_op(gpu, DIAR_OP_LN_SPLITK, DIAR_WG_LN_SPLITK, &k[i_h], &k[w], &k[b], &k[i_norm], &k[i_part], &k[rb], dm),
+                None => pipe_whisp_op(gpu, WHISP_OP_ENC_LAYERNORM_F16, LN_WG, &k[i_h], &k[w], &k[b], &k[i_norm], dm, dm, dm),
+            }
         };
         let embed_pipe =
             pipe_q4_mm_acc(gpu, fmt, false, 0, MM_TILE, MM_TILE, false, &k[embed_w.buf], dm, &k[i_mel], &k[i_chunk_out], dm, dm)?;
@@ -283,20 +302,20 @@ impl Nemotron3DiarGpu {
         let p_attn = push(pipe_whisp_op(gpu, WHISP_OP_ENC_ATTN_D64, ATTN_WG, &k[i_q], &k[i_k], &k[i_v], &k[i_attn], dm, dm, dm)?);
         let mut layer_pipes = Vec::with_capacity(cfg.layers);
         for (l, ly) in layers.iter().enumerate() {
-            let prev_add = (l > 0).then(|| (i_sub, layers[l - 1].fc2_b));
+            let prev_fc2_b = (l > 0).then(|| layers[l - 1].fc2_b);
             layer_pipes.push(LayerPipes {
-                ln1: push(ln(ly.ln1_w, ly.ln1_b, prev_add)?),
+                ln1: push(ln(ly.ln1_w, ly.ln1_b, prev_fc2_b)?),
                 qkv: push(mm(&ly.qkv, i_norm, i_big)?),
-                o: push(mm(&ly.o, i_attn, i_sub)?),
-                ln2: push(ln(ly.ln2_w, ly.ln2_b, Some((i_sub, ly.o_b)))?),
+                o: push(mm_part(&ly.o, i_attn)?),
+                ln2: push(ln(ly.ln2_w, ly.ln2_b, Some(ly.o_b))?),
                 fc1: push(mm(&ly.fc1, i_norm, i_big)?),
                 gelu: push(pipe_diar_op(gpu, DIAR_OP_BIAS_GELU_ERF_F16, DIAR_WG_ELEMENTWISE, &k[i_big], &k[ly.fc1_b], dm, dm, dm, dm, dm)?),
-                fc2: push(mm(&ly.fc2, i_big, i_sub)?),
+                fc2: push(mm_part(&ly.fc2, i_big)?),
             });
         }
         let last_fc2_b = layers.last().unwrap().fc2_b;
         let tail = TailPipes {
-            final_ln: push(ln(i_fin_ln_w, i_fin_ln_b, Some((i_sub, last_fc2_b)))?),
+            final_ln: push(ln(i_fin_ln_w, i_fin_ln_b, Some(last_fc2_b))?),
             proj: push(mm(&proj_w, i_norm, i_proj)?),
             proj_bias: push(pipe_diar_op(gpu, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE, &k[i_proj], &k[i_proj_b], dm, dm, dm, dm, dm)?),
             im2col: push(pipe_whisp_op(gpu, WHISP_OP_IM2COL_F16, IM2COL_WG, &k[i_proj], &k[i_im2col], dm, dm, dm, dm, dm)?),
@@ -506,8 +525,13 @@ impl Nemotron3DiarGpu {
         };
         op("gather_ln", None, (diar_push(l32, d32, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
         for (li, lp) in self.layer_pipes.iter().enumerate() {
-            let add = u32::from(li > 0);
-            op("ln", Some(lp.ln1), (whisp_push(d32, add, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+            // The first layer's LayerNorm has no residual add; every later one adds fc2's partials.
+            let ln1_push = if li == 0 {
+                whisp_push(d32, 0, 0, 0, 0, 0, LN_EPS, 0.0)
+            } else {
+                diar_push(d32, SPLIT_K_FC2, l32, 0, 0, 0, LN_EPS, 0.0)
+            };
+            op("ln", Some(lp.ln1), (ln1_push, (l32, 1, 1)));
             op("qkv_gemm", Some(lp.qkv), gemm(sh.qkv, l32));
             op("rope_split", Some(self.p_rope), (diar_push(l32, h32, dh32, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
             op(
@@ -515,18 +539,18 @@ impl Nemotron3DiarGpu {
                 Some(self.p_attn),
                 (whisp_push(l32, h32, 0, keys, 0, 0, scale, 0.0), (l32.div_ceil(ATTN_ROWS), h32, 1)),
             );
-            op("o_gemm", Some(lp.o), gemm(sh.o, l32));
-            op("ln", Some(lp.ln2), (whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+            op("o_gemm", Some(lp.o), gemm_sk(sh.o, l32, SPLIT_K_O));
+            op("ln", Some(lp.ln2), (diar_push(d32, SPLIT_K_O, l32, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
             op("fc1_gemm", Some(lp.fc1), gemm(sh.fc1, l32));
             op(
                 "gelu",
                 Some(lp.gelu),
                 (diar_push(sh.fc1.0, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(sh.fc1.0), l32, 1)),
             );
-            op("fc2_gemm", Some(lp.fc2), gemm(sh.fc2, l32));
+            op("fc2_gemm", Some(lp.fc2), gemm_sk(sh.fc2, l32, SPLIT_K_FC2));
         }
         let t = &self.tail;
-        op("final_ln", Some(t.final_ln), (whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+        op("final_ln", Some(t.final_ln), (diar_push(d32, SPLIT_K_FC2, l32, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
         op("proj_gemm", Some(t.proj), gemm(sh.proj, l32));
         op("proj_bias", Some(t.proj_bias), (diar_push(hh32, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(hh32), l32, 1)));
         op("im2col", Some(t.im2col), (whisp_push(l32, hh32, 1, 1, 0, 0, 0.0, 0.0), (hh32.div_ceil(IM2COL_WG), l32, 1)));

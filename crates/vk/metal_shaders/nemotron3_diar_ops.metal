@@ -16,6 +16,7 @@ constexpr constant uint DIAR_OP_QKV_ROPE_SPLIT    = 1u;
 constexpr constant uint DIAR_OP_BIAS_GELU_ERF_F16 = 2u;
 constexpr constant uint DIAR_OP_BIAS_ACT_F16      = 3u;
 constexpr constant uint DIAR_OP_HEAD_OUT          = 4u;
+constexpr constant uint DIAR_OP_LN_SPLITK         = 5u;
 
 struct Pc {
     uint a0;
@@ -217,6 +218,59 @@ kernel void main0(
             float p = 0.0f;
             for (uint s = 0u; s < NS; ++s) { p += sm_p[s * NS + tid]; }
             b5[t * NS + tid] = p * 0.125f;
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // 5: Encoder LayerNorm F32 -> F16 with the residual add of a split-K GEMM's f32 partial sums:
+    // h[t] += (sum_s part[s, t]) + bias (when S > 0), then out[t] = half(LN(h[t])). The statistics
+    // and the normalisation are those of whisper_ops.metal op 3 line for line (with S = 0 the output
+    // is bit-identical to it); the partials are added in f32 instead of first being rounded to f16.
+    // Grid: (T, 1, 1), WG=256.
+    // b0=h [T, D] F32 (in/out), b1=ln_w [D] F32, b2=ln_b [D] F32, b3=out [T, D] F16,
+    // b4=part [S, T, D] F32, b5=bias [D] F32. pc: a0=D (multiple of 4), a1=S (0-4), a2=T, f0=eps.
+    // -------------------------------------------------------------------------
+    if (OP == DIAR_OP_LN_SPLITK) {
+        threadgroup float sm_s[8];
+        threadgroup float sm_sq[8];
+        uint t = tgid.x;
+        uint D = pc.a0;
+        uint D4 = D >> 2u;
+        uint S = pc.a1;
+        device float4* x4 = reinterpret_cast<device float4*>(b0) + t * D4;
+        float s = 0.0f, sq = 0.0f;
+        if (S != 0u) {
+            device const float4* p4 = reinterpret_cast<device const float4*>(b4) + t * D4;
+            uint slice4 = pc.a2 * D4;
+            device const float4* rb4 = reinterpret_cast<device const float4*>(b5);
+            for (uint i = tid; i < D4; i += 256u) {
+                float4 r = p4[i];
+                for (uint k = 1u; k < S; ++k) { r += p4[k * slice4 + i]; }
+                float4 v = x4[i] + r + rb4[i];
+                x4[i] = v;
+                s += (v.x + v.y) + (v.z + v.w);
+                sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
+            }
+        } else {
+            for (uint i = tid; i < D4; i += 256u) {
+                float4 v = x4[i];
+                s += (v.x + v.y) + (v.z + v.w);
+                sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
+            }
+        }
+        s = simd_sum(s); sq = simd_sum(sq);
+        if (lane == 0u) { sm_s[sg] = s; sm_sq[sg] = sq; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean = ((sm_s[0]+sm_s[1]) + (sm_s[2]+sm_s[3]) + (sm_s[4]+sm_s[5]) + (sm_s[6]+sm_s[7])) / float(D);
+        float var = ((sm_sq[0]+sm_sq[1]) + (sm_sq[2]+sm_sq[3]) + (sm_sq[4]+sm_sq[5]) + (sm_sq[6]+sm_sq[7])) / float(D) - mean * mean;
+        float inv_std = rsqrt(max(var, 0.0f) + pc.f0);
+        device half4* out4 = reinterpret_cast<device half4*>(b3) + t * D4;
+        device const float4* w4 = reinterpret_cast<device const float4*>(b1);
+        device const float4* bb4 = reinterpret_cast<device const float4*>(b2);
+        for (uint i = tid; i < D4; i += 256u) {
+            float4 v = (x4[i] - mean) * inv_std * w4[i] + bb4[i];
+            out4[i] = half4(v);
         }
         return;
     }

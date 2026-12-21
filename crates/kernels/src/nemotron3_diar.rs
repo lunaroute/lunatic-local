@@ -34,11 +34,18 @@ pub const DIAR_OP_BIAS_ACT_F16: u32 = 3;
 /// (PyTorch `[out, in]`), b3 = out_proj bias f32 `[8]`, b4 = logits10 f32 `[8L, 8]`, b5 = probs80 f32 `[L, 8]`.
 /// Push: a0 = L, a1 = Hd. Grid `(L, 1, 1)`, wg [`DIAR_WG_HEAD_OUT`].
 pub const DIAR_OP_HEAD_OUT: u32 = 4;
+/// `WHISP_OP_ENC_LAYERNORM_F16` with the residual add taken from a split-K GEMM's f32 partial sums:
+/// `h[t] += sum_s part[s, t] + bias` (when S > 0), then `out[t] = LN(h[t])` as f16. b0 = h f32
+/// `[T, D]` (in/out), b1 = ln_w f32 `[D]`, b2 = ln_b f32 `[D]`, b3 = out f16 `[T, D]`, b4 = part f32
+/// `[S, T, D]`, b5 = bias f32 `[D]`. Push: a0 = D (multiple of 4), a1 = S (0 = no add), a2 = T,
+/// f0 = eps. Grid `(T, 1, 1)`, wg [`DIAR_WG_LN_SPLITK`].
+pub const DIAR_OP_LN_SPLITK: u32 = 5;
 
 pub const DIAR_WG_GATHER_LN: u32 = 128;
 pub const DIAR_WG_QKV_ROPE_SPLIT: u32 = 256;
 pub const DIAR_WG_ELEMENTWISE: u32 = 256;
 pub const DIAR_WG_HEAD_OUT: u32 = 256;
+pub const DIAR_WG_LN_SPLITK: u32 = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
