@@ -1178,7 +1178,28 @@ LF_DEV void nt_moe_up_relu2_batch_impl(const QscMoeArgs& a) {
             const uint8_t* rp = exp_p + (int64_t)ch * rp_stride;
             float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
 
-            if constexpr (FMT == QSC_FMT_IQ4NL || FMT == QSC_FMT_Q5_0) {
+            if constexpr (FMT == QSC_FMT_NVFP4) {
+                for (int b32 = lane; b32 < n_b32; b32 += 32) {
+                    uint32_t w8[8]; float dl0, dl1;
+                    qsc_nvfp4_sub32(rc, rp, b32, exp_sc, w8, dl0, dl1);
+                    int s0 = b32 * 2;
+                    auto dot_m = [&](int m, float& acc_ref) {
+                        if (m >= n_m) return;
+                        int tk = s_toks[m];
+                        const float2* xds = a.x_ds + (int64_t)tk * n_sub16;
+                        float2 ds0 = __ldg(xds + s0);
+                        float2 ds1 = __ldg(xds + s0 + 1);
+                        const int32_t* xbp = ((const int32_t*)a.x_q8) + (int64_t)tk * k4 + b32 * 8;
+                        int4 xlo = __ldg((const int4*)(xbp + 0));
+                        int4 xhi = __ldg((const int4*)(xbp + 4));
+                        int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                        int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                        acc_ref += fmaf(dl0 * ds0.x, (float)id0, dl1 * ds1.x * (float)id1);
+                    };
+                    dot_m(0, a0); dot_m(1, a1); dot_m(2, a2); dot_m(3, a3);
+                    dot_m(4, a4); dot_m(5, a5); dot_m(6, a6); dot_m(7, a7);
+                }
+            } else if constexpr (FMT == QSC_FMT_IQ4NL || FMT == QSC_FMT_Q5_0) {
                 for (int b32 = lane; b32 < n_b32; b32 += 32) {
                     uint32_t w8[8]; float dl;
                     if constexpr (FMT == QSC_FMT_IQ4NL) qsc_iq4nl_sub32(rc, rp, b32, exp_sc, w8, dl);
@@ -1253,6 +1274,7 @@ extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_iq4nl_batch
 extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_q4_0_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q4_0>(a); }
 extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_q5_0_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q5_0>(a); }
 extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_q5_1_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q5_1>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_nvfp4_batch(const __grid_constant__ QscMoeArgs a)   { nt_moe_up_relu2_batch_impl<QSC_FMT_NVFP4>(a); }
 extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_generic_batch(const __grid_constant__ QscMoeArgs a) { nt_moe_up_relu2_batch_impl<-1>(a); }
 
 // MoE Reduce + Shared Expert + Residual Add:

@@ -1327,6 +1327,7 @@ impl NemotronHCuda {
                     Canonical::Q4_0 => "nt_moe_up_relu2_q4_0_batch",
                     Canonical::Q5_0 => "nt_moe_up_relu2_q5_0_batch",
                     Canonical::Q5_1 => "nt_moe_up_relu2_q5_1_batch",
+                    Canonical::Nvfp4 => "nt_moe_up_relu2_nvfp4_batch",
                     _ => "nt_moe_up_relu2_generic_batch",
                 };
                 unsafe {

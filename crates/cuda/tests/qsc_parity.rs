@@ -2054,8 +2054,15 @@ fn qsc_nvfp4_m16_and_scale_oracle_cubins_embedded() -> Result<()> {
         }
         for req in [
             "qsc_gemv_nvfp4_m1_4row",
+            "qsc_gemv_nvfp4_2r_m2_pf",
+            "qsc_gemv_nvfp4_2r_m3_pf",
+            "qsc_gemv_nvfp4_2r_m4_pf",
+            "qsc_gemv_nvfp4_m8_coal",
+            "qsc_gemv_nvfp4_m16_coal",
+            "qsc_moe_w13_nvfp4_o1_16_lpt",
             "qsc_moe_w2_nvfp4_m1_8l",
             "qsc_moe_w2_nvfp4_o1_8l_lpt",
+            "nt_moe_up_relu2_nvfp4_batch",
             "qsc_gemm_imma32_nvfp4_m8",
             "qsc_gemm_imma32_nvfp4_m16",
             "qsc_gemm_imma32_q4k_m16",
@@ -2719,5 +2726,341 @@ fn qsc_64x128_short_prefill_parity() -> Result<()> {
             assert!(rel < 2e-4, "64x128 parity FAIL fmt={fmt:?} m={m} n={n} k={k}: rel={rel:.6} max_err={max_err:.6}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn nvfp4_m1_vs_m2_to_m8_bit_exact_dense_and_moe() -> Result<()> {
+    use cuda::params::{AsrOpArgs, FlintMoeArgs, QscMoeArgs};
+    use cuda::qsc_cuda::QscMoeExperts;
+
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let tmp = tempfile::tempdir()?;
+
+    // 1. Dense NVFP4 across 4-row (1536x2048), 2-row (640x2048), and narrow-K (1024x512) with distinct 16-elem Q8_1_16 scales!
+    for &(n, k) in &[(1536usize, 2048usize), (640, 2048), (1024, 512)] {
+        let raw_w = finite_quant_blocks(Canonical::Nvfp4, n * (k / 64), (n ^ k) as u64 + 77);
+        let gp = tmp.path().join(format!("nvfp4_dense_{n}x{k}.gguf"));
+        let sp = tmp.path().join(format!("nvfp4_dense_{n}x{k}.qsc"));
+        make_gguf(&gp, &[("w.weight", &[k as u64, n as u64], ggml_type_id(Canonical::Nvfp4), raw_w)]);
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(0.37), false)?;
+
+        let max_m = 8usize;
+        let mut x_q8 = vec![0i8; max_m * k];
+        let mut x_ds = vec![[0.0f32; 2]; max_m * (k / 16)];
+        for t in 0..max_m {
+            for s16 in 0..(k / 16) {
+                // Intentionally distinct 16-elem scales `ds0.x != ds1.x`!
+                let d = 0.0125f32 * (1.0 + ((t * 17 + s16 * 5) % 13) as f32 * 0.19);
+                let mut qsum = 0i32;
+                for j in 0..16 {
+                    let q = (((t * 131 + s16 * 29 + j * 7) % 251) as i32 - 125) as i8;
+                    x_q8[t * k + s16 * 16 + j] = q;
+                    qsum += q as i32;
+                }
+                x_ds[t * (k / 16) + s16] = [d, d * qsum as f32];
+            }
+        }
+        let d_xq = DeviceBuffer::alloc(&ctx, x_q8.len())?;
+        let d_xds = DeviceBuffer::alloc(&ctx, x_ds.len() * 8)?;
+        d_xq.write(0, bytemuck::cast_slice(&x_q8))?;
+        d_xds.write(0, bytemuck::cast_slice(&x_ds))?;
+
+        let d_ref = DeviceBuffer::alloc(&ctx, max_m * n * 4)?;
+        for t in 0..max_m {
+            lin.launch_prequant(
+                &kernels,
+                &stream,
+                0,
+                d_xq.ptr() + (t * k) as u64,
+                d_xds.ptr() + (t * (k / 16) * 8) as u64,
+                d_ref.ptr() + (t * n * 4) as u64,
+                1,
+                1,
+                0.0,
+                0,
+            )?;
+        }
+        stream.synchronize()?;
+        let mut ref_out = vec![0.0f32; max_m * n];
+        d_ref.read(0, bytemuck::cast_slice_mut(&mut ref_out))?;
+
+        let d_got = DeviceBuffer::alloc(&ctx, max_m * n * 4)?;
+        for &m in &[2usize, 3, 4, 5, 8] {
+            d_got.zero()?;
+            lin.launch_prequant(&kernels, &stream, 0, d_xq.ptr(), d_xds.ptr(), d_got.ptr(), m, 1, 0.0, 0)?;
+            stream.synchronize()?;
+            let mut got = vec![0.0f32; m * n];
+            d_got.read(0, bytemuck::cast_slice_mut(&mut got))?;
+            let max_diff = got
+                .iter()
+                .zip(&ref_out[..m * n])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(
+                max_diff, 0.0,
+                "dense NVFP4 M=1 vs M={m} ({n}x{k}) drift: max_diff={max_diff:e}"
+            );
+        }
+    }
+
+    // 2. Routed SwiGLU MoE (`fl_router_topk` + `QscMoeExperts::launch_prequant` O(1) LPT `M=1` vs `M=2,4,8`)
+    let (n_exp, top_k, inter, hidden) = (32usize, 6usize, 256usize, 512usize);
+    let g_b = finite_quant_blocks(Canonical::Nvfp4, n_exp * inter * hidden / 64, 501);
+    let u_b = finite_quant_blocks(Canonical::Nvfp4, n_exp * inter * hidden / 64, 502);
+    let d_b = finite_quant_blocks(Canonical::Nvfp4, n_exp * hidden * inter / 64, 503);
+    let gp = tmp.path().join("nvfp4_flint_moe.gguf");
+    let sp = tmp.path().join("nvfp4_flint_moe.qsc");
+    make_gguf(
+        &gp,
+        &[
+            ("g.weight", &[hidden as u64, inter as u64, n_exp as u64], ggml_type_id(Canonical::Nvfp4), g_b),
+            ("u.weight", &[hidden as u64, inter as u64, n_exp as u64], ggml_type_id(Canonical::Nvfp4), u_b),
+            ("d.weight", &[inter as u64, hidden as u64, n_exp as u64], ggml_type_id(Canonical::Nvfp4), d_b),
+        ],
+    );
+    let g = gguf::Gguf::open(&gp)?;
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = sidecar::Sidecar::open(&sp)?;
+    let g_sc: Vec<f32> = (0..n_exp).map(|e| 0.4 + e as f32 * 0.01).collect();
+    let u_sc: Vec<f32> = (0..n_exp).map(|e| 0.5 + e as f32 * 0.01).collect();
+    let d_sc: Vec<f32> = (0..n_exp).map(|e| 0.3 + e as f32 * 0.01).collect();
+    let exps = QscMoeExperts::upload_split_gate_up(
+        &ctx, &sc, "g.weight", "u.weight", Some(&g_sc), Some(&u_sc), "d.weight", Some(&d_sc), n_exp, inter, hidden, 0, 1, false,
+    )?;
+
+    let max_m = 8usize;
+    let mut x_q8 = vec![0i8; max_m * hidden];
+    let mut x_ds = vec![[0.0f32; 2]; max_m * (hidden / 16)];
+    let mut rtr = vec![0.0f32; max_m * n_exp];
+    for t in 0..max_m {
+        for e in 0..n_exp {
+            rtr[t * n_exp + e] = (((t * 19 + e * 7) % 31) as f32 - 15.0) * 0.21 + (e as f32) * 1e-3;
+        }
+        for s16 in 0..(hidden / 16) {
+            let d = 0.02f32 * (1.0 + ((t * 11 + s16 * 3) % 9) as f32 * 0.15);
+            let mut qs = 0i32;
+            for j in 0..16 {
+                let q = (((t * 97 + s16 * 13 + j * 5) % 241) as i32 - 120) as i8;
+                x_q8[t * hidden + s16 * 16 + j] = q;
+                qs += q as i32;
+            }
+            x_ds[t * (hidden / 16) + s16] = [d, d * qs as f32];
+        }
+    }
+    let d_xq = DeviceBuffer::alloc(&ctx, x_q8.len())?;
+    let d_xds = DeviceBuffer::alloc(&ctx, x_ds.len() * 8)?;
+    let d_rtr = DeviceBuffer::alloc(&ctx, rtr.len() * 4)?;
+    d_xq.write(0, bytemuck::cast_slice(&x_q8))?;
+    d_xds.write(0, bytemuck::cast_slice(&x_ds))?;
+    d_rtr.write(0, bytemuck::cast_slice(&rtr))?;
+
+    let d_ids = DeviceBuffer::alloc(&ctx, max_m * top_k * 4)?;
+    let d_wts = DeviceBuffer::alloc(&ctx, max_m * top_k * 4)?;
+    let d_off = DeviceBuffer::alloc(&ctx, (n_exp + 2 + 128) * 4)?;
+    let d_d2s = DeviceBuffer::alloc(&ctx, max_m * top_k * 4)?;
+    let d_mid_q8 = DeviceBuffer::alloc(&ctx, max_m * top_k * inter)?;
+    let d_mid_ds = DeviceBuffer::alloc(&ctx, max_m * top_k * (inter / 16) * 8)?;
+    let d_part_ref = DeviceBuffer::alloc(&ctx, max_m * top_k * hidden * 4)?;
+    for t in 0..max_m {
+        d_off.zero()?;
+        let mut fma = FlintMoeArgs {
+            router_logits: d_rtr.ptr() + (t * n_exp * 4) as u64,
+            out_ids: d_ids.ptr(),
+            out_weights: d_wts.ptr(),
+            expert_offsets: d_off.ptr(),
+            dst2src: d_d2s.ptr(),
+            m: 1,
+            n_experts: n_exp as i32,
+            top_k: top_k as i32,
+            gating_and_flags: 2 | 0x100,
+            route_scale: 1.0,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch("fl_router_topk", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut fma)?;
+        }
+        exps.launch_prequant(
+            &kernels,
+            &stream,
+            0,
+            d_xq.ptr() + (t * hidden) as u64,
+            d_xds.ptr() + (t * (hidden / 16) * 8) as u64,
+            d_d2s.ptr(),
+            d_off.ptr(),
+            d_wts.ptr(),
+            d_mid_q8.ptr(),
+            d_mid_ds.ptr(),
+            d_part_ref.ptr() + (t * top_k * hidden * 4) as u64,
+            1,
+            top_k,
+            1 | 0x100,
+            0.0,
+            0.0,
+        )?;
+    }
+    stream.synchronize()?;
+    let mut ref_moe = vec![0.0f32; max_m * top_k * hidden];
+    d_part_ref.read(0, bytemuck::cast_slice_mut(&mut ref_moe))?;
+
+    let d_part_got = DeviceBuffer::alloc(&ctx, max_m * top_k * hidden * 4)?;
+    for &m in &[2usize, 4, 8] {
+        d_off.zero()?;
+        d_part_got.zero()?;
+        let mut fma = FlintMoeArgs {
+            router_logits: d_rtr.ptr(),
+            out_ids: d_ids.ptr(),
+            out_weights: d_wts.ptr(),
+            expert_offsets: d_off.ptr(),
+            dst2src: d_d2s.ptr(),
+            m: m as i32,
+            n_experts: n_exp as i32,
+            top_k: top_k as i32,
+            gating_and_flags: 2 | 0x100,
+            route_scale: 1.0,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch("fl_router_topk", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut fma)?;
+        }
+        exps.launch_prequant(
+            &kernels,
+            &stream,
+            0,
+            d_xq.ptr(),
+            d_xds.ptr(),
+            d_d2s.ptr(),
+            d_off.ptr(),
+            d_wts.ptr(),
+            d_mid_q8.ptr(),
+            d_mid_ds.ptr(),
+            d_part_got.ptr(),
+            m,
+            top_k,
+            1 | 0x200,
+            0.0,
+            0.0,
+        )?;
+        stream.synchronize()?;
+        let mut got_moe = vec![0.0f32; m * top_k * hidden];
+        d_part_got.read(0, bytemuck::cast_slice_mut(&mut got_moe))?;
+        let max_diff = got_moe
+            .iter()
+            .zip(&ref_moe[..m * top_k * hidden])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            max_diff, 0.0,
+            "Flint routed NVFP4 MoE M=1 vs M={m} drift: max_diff={max_diff:e}"
+        );
+    }
+
+    // 3. Nemotron-H ungated ReLU^2 NVFP4 MoE (`nh_moe_up_relu2_nvfp4_m1` vs `nt_moe_up_relu2_nvfp4_batch`)
+    let up_e = sc.tensor("g.weight").unwrap();
+    let d_up_c = DeviceBuffer::alloc(&ctx, sc.codes(up_e).len())?;
+    let d_up_p = DeviceBuffer::alloc(&ctx, sc.params(up_e).len())?;
+    let d_up_sc = DeviceBuffer::alloc(&ctx, g_sc.len() * 4)?;
+    d_up_c.write(0, sc.codes(up_e))?;
+    d_up_p.write(0, sc.params(up_e))?;
+    d_up_sc.write(0, bytemuck::cast_slice(&g_sc))?;
+
+    let top_ids_m2: Vec<i32> = (0..(2 * top_k)).map(|i| ((i * 5 + 3) % n_exp) as i32).collect();
+    let d_top_ids = DeviceBuffer::alloc(&ctx, top_ids_m2.len() * 4)?;
+    d_top_ids.write(0, bytemuck::cast_slice(&top_ids_m2))?;
+
+    let d_nh_mid_ref = DeviceBuffer::alloc(&ctx, 2 * top_k * inter)?;
+    let d_nh_ds_ref = DeviceBuffer::alloc(&ctx, 2 * top_k * (inter / 16) * 8)?;
+    for t in 0..2usize {
+        let mut h_off = vec![0i32; n_exp + 1 + top_k];
+        for r in 0..top_k {
+            h_off[n_exp + 1 + r] = top_ids_m2[t * top_k + r];
+        }
+        d_off.write(0, bytemuck::cast_slice(&h_off))?;
+        let mut ma = QscMoeArgs {
+            x_q8: d_xq.ptr() + (t * hidden) as u64,
+            x_ds: d_xds.ptr() + (t * (hidden / 16) * 8) as u64,
+            expert_offsets: d_off.ptr(),
+            w13_codes: d_up_c.ptr(),
+            w13_params: d_up_p.ptr(),
+            w13_exp_scale: d_up_sc.ptr(),
+            mid_q8: d_nh_mid_ref.ptr() + (t * top_k * inter) as u64,
+            mid_ds: d_nh_ds_ref.ptr() + (t * top_k * (inter / 16) * 8) as u64,
+            tokens: 1,
+            hidden: hidden as i32,
+            inter: inter as i32,
+            top_k: top_k as i32,
+            n_experts: n_exp as i32,
+            w13_fmt: 3, // QSC_FMT_NVFP4
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(
+                "nh_moe_up_relu2_nvfp4_m1",
+                &LaunchConfig::new([top_k as u32, (inter / 32) as u32, 1], [256, 1, 1], &stream),
+                &mut ma,
+            )?;
+        }
+    }
+
+    d_off.zero()?;
+    let mut csr = AsrOpArgs {
+        b0: d_top_ids.ptr(),
+        b1: d_off.ptr(),
+        b2: d_d2s.ptr(),
+        a0: (2 * top_k) as u32,
+        a1: n_exp as u32,
+        a2: 1u32,
+        ..Default::default()
+    };
+    let d_nh_mid_got = DeviceBuffer::alloc(&ctx, 2 * top_k * inter)?;
+    let d_nh_ds_got = DeviceBuffer::alloc(&ctx, 2 * top_k * (inter / 16) * 8)?;
+    let mut ma_b = QscMoeArgs {
+        x_q8: d_xq.ptr(),
+        x_ds: d_xds.ptr(),
+        dst2src: d_d2s.ptr(),
+        expert_offsets: d_off.ptr(),
+        w13_codes: d_up_c.ptr(),
+        w13_params: d_up_p.ptr(),
+        w13_exp_scale: d_up_sc.ptr(),
+        mid_q8: d_nh_mid_got.ptr(),
+        mid_ds: d_nh_ds_got.ptr(),
+        tokens: 2,
+        hidden: hidden as i32,
+        inter: inter as i32,
+        top_k: top_k as i32,
+        n_experts: n_exp as i32,
+        w13_fmt: 3,
+        ..Default::default()
+    };
+    unsafe {
+        kernels.launch("nt_moe_sort_csr", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut csr)?;
+        kernels.launch(
+            "nt_moe_up_relu2_nvfp4_batch",
+            &LaunchConfig::new([(inter / 32) as u32, 32, 1], [256, 1, 1], &stream),
+            &mut ma_b,
+        )?;
+    }
+    stream.synchronize()?;
+
+    let mut q_ref = vec![0i8; 2 * top_k * inter];
+    let mut q_got = vec![0i8; 2 * top_k * inter];
+    let mut ds_ref = vec![0.0f32; 2 * top_k * (inter / 16) * 2];
+    let mut ds_got = vec![0.0f32; 2 * top_k * (inter / 16) * 2];
+    d_nh_mid_ref.read(0, bytemuck::cast_slice_mut(&mut q_ref))?;
+    d_nh_mid_got.read(0, bytemuck::cast_slice_mut(&mut q_got))?;
+    d_nh_ds_ref.read(0, bytemuck::cast_slice_mut(&mut ds_ref))?;
+    d_nh_ds_got.read(0, bytemuck::cast_slice_mut(&mut ds_got))?;
+    assert_eq!(q_ref, q_got, "Nemotron-H NVFP4 MoE ReLU^2 mid_q8 M=1 vs M=2 mismatch");
+    assert_eq!(ds_ref, ds_got, "Nemotron-H NVFP4 MoE ReLU^2 mid_ds M=1 vs M=2 mismatch");
     Ok(())
 }

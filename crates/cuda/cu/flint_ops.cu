@@ -1145,6 +1145,23 @@ LF_KERNEL(fl_router_topk, FlintMoeArgs) {
             running += __shfl_sync(0xffffffffu, scan, 31);
         }
         if (lane == 0) a.expert_offsets[ne] = running;
+    } else if (wid == 1 && a.m > 1) {
+        int n_act = 0;
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            for (int base_e = 0; base_e < ne; base_e += 32) {
+                int ex = base_e + lane;
+                int cnt = (ex < ne) ? s_counts[ex] : 0;
+                int active = (pass == 0) ? (cnt >= 4) : (cnt == (4 - pass));
+                uint32_t mask = __ballot_sync(0xffffffffu, active);
+                if (active) {
+                    int pos = n_act + __popc(mask & ((1u << lane) - 1u));
+                    if (pos < 128) a.expert_offsets[ne + 2 + pos] = ex;
+                }
+                n_act += __popc(mask);
+            }
+        }
+        if (lane == 0) a.expert_offsets[ne + 1] = (n_act < 128) ? n_act : 128;
     }
     __syncthreads();
 
