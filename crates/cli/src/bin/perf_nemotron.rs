@@ -290,7 +290,8 @@ fn main() -> Result<()> {
     }
     let model_path = PathBuf::from(flag_s("--model").unwrap_or_else(|| usage()));
     let ctx = flag_u("--ctx", 8192) as u32;
-    let chunk = flag_u("--chunk", 512);
+    let chunk_opt = flag_s("--chunk").and_then(|s| s.parse::<usize>().ok());
+    let chunk = chunk_opt.unwrap_or(512);
     let pp_len = flag_u("--pp", 512);
     let n_gen = flag_u("--n-gen", 128);
     let no_mtp = has("--no-mtp");
@@ -331,6 +332,10 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "cuda")]
     if !force_vulkan && (!cfg!(feature = "vulkan") || cuda::runtime::has_cuda_gpu()) {
+        let cuda_chunk = chunk_opt.unwrap_or_else(|| {
+            let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec.as_deref());
+            if vram0 >= 40 * (1usize << 30) { 2048 } else { 512 }
+        });
         return run_cuda(
             &model_path,
             &g,
@@ -339,7 +344,7 @@ fn main() -> Result<()> {
             &tok,
             ext_mtp.as_ref(),
             ctx,
-            chunk,
+            cuda_chunk,
             pp_len,
             n_gen,
             use_spec,

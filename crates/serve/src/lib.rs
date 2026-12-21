@@ -913,7 +913,10 @@ impl Engine {
                     let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec);
                     let eff_chunk = chunk.unwrap_or(if vram0 > 0 && vram0 < 20 * (1usize << 30) {
                         1024
-                    } else if tp_size <= 1 && vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536 {
+                    } else if tp_size <= 1
+                        && (vram0 >= 80 * (1usize << 30)
+                            || (vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536))
+                    {
                         4096
                     } else {
                         2048
@@ -960,7 +963,7 @@ impl Engine {
                         extra_stops,
                     });
                 }
-                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
+                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 4096 });
                 let runner = cuda::CudaEngine::open_auto(
                     model,
                     draft_path,
@@ -1124,7 +1127,8 @@ impl Engine {
                     } else {
                         None
                     };
-                    let eff_chunk = chunk.unwrap_or(512);
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec);
+                    let eff_chunk = chunk.unwrap_or(if vram0 >= 40 * (1usize << 30) { 2048 } else { 512 });
                     let nh = if tp_size > 1 {
                         anyhow::ensure!(tp_size == 2, "Nemotron-H CUDA supports --tp 1 or --tp 2, got --tp {tp_size}");
                         let devs = cuda::tp::resolve_tp_devices(2, devices_spec)?;

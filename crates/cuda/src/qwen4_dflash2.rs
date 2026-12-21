@@ -335,9 +335,10 @@ impl Qwen4DFlash2 {
                     );
                     (ids, 0)
                 } else {
-                    let static_len = if kernels.sm == Sm::Sm121a
-                        && max_slots == 1
+                    let static_len = if max_slots == 1
                         && vocab_size > SL_STATIC_GB10 + SL_DYNAMIC
+                        && (kernels.sm == Sm::Sm121a || free_cb > (8usize << 30))
+                        && !crate::runner::env_flag("Q4_SMALL_SHORTLIST")
                     {
                         SL_STATIC_GB10
                     } else {
@@ -850,9 +851,11 @@ impl Qwen4DFlash2 {
             lcfg_ap.pdl = use_pdl;
             unsafe { kernels.launch("q4_df2_attn_prep", &lcfg_ap, &mut aa)? };
 
-            let (name, blocks, threads) = match (kernels.sm, aa.nh, aa.nkv, aa.hd, aa.win, aa.causal) {
-                (Sm::Sm121a, 16, 2, 128, 2048, 1) => ("q4_df2_attn_ring_g8", aa.nh / 2, 256),
-                (Sm::Sm121a, 32, 8, 128, 2048, 0) => ("q4_df2_attn_ring_g4", aa.nh / 2, 256),
+            let use_df2_grouped = matches!(kernels.sm, Sm::Sm120a | Sm::Sm121a)
+                && !crate::runner::env_flag("Q4_NO_DF2_G8");
+            let (name, blocks, threads) = match (use_df2_grouped, aa.nh, aa.nkv, aa.hd, aa.win, aa.causal) {
+                (true, 16, 2, 128, 2048, 1) => ("q4_df2_attn_ring_g8", aa.nh / 2, 256),
+                (true, 32, 8, 128, 2048, 0) => ("q4_df2_attn_ring_g4", aa.nh / 2, 256),
                 _ => ("q4_df2_attn_ring", aa.nkv, 32 * (aa.nh / aa.nkv)),
             };
             let mut lcfg_ar = LaunchConfig::new([blocks as u32, bs as u32, batch_b as u32], [threads as u32, 1, 1], stream);

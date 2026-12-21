@@ -144,8 +144,10 @@ fn qwen4_device_ple_headroom_policy_requires_16gib_reserve() {
     // Exact boundary: ple_bytes + 16 GiB passes, 1 byte less rejects.
     assert!(should_upload_device_ple(ple_20g + (16usize << 30), ple_20g, 1, 1, true));
     assert!(!should_upload_device_ple(ple_20g + (16usize << 30) - 1, ple_20g, 1, 1, true));
-    // Multi-slot, TP>1, or empty table stays on mmap PLE.
-    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 4, 1, true));
+    // Multi-slot (e.g. 64-slot continuous batching on 96 GiB RTX PRO 6000) uploads PLE when >=16 GiB reserve remains;
+    // n_slots == 0, TP>1, or empty table rejects.
+    assert!(should_upload_device_ple(95usize << 30, ple_20g, 64, 1, true));
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 0, 1, true));
     assert!(!should_upload_device_ple(95usize << 30, ple_20g, 1, 2, true));
     assert!(!should_upload_device_ple(95usize << 30, 0, 1, 1, true));
 }
@@ -1891,4 +1893,31 @@ fn glimmer_q4k_enables_64x128_prefill_and_tree_verify_on_blackwell_sm120a() {
     assert!(cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm120a, 2048, 40, 6656, 1));
     assert!(cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm86, 2048, 512, 6656, 0));
     assert!(!cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm120a, 2000, 40, 6656, 1));
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn rtxpro6000_96gib_policies() {
+    const GIB: usize = 1 << 30;
+    // Discrete GPUs auto-allow device PLE when headroom permits; integrated UMA remains opt-in.
+    assert!(cuda::host::device_ple_enabled(false, false, false));
+    assert!(!cuda::host::device_ple_enabled(false, false, true));
+    assert!(!cuda::host::device_ple_enabled(true, false, false));
+    assert!(cuda::host::device_ple_enabled(true, true, false));
+    assert!(!cuda::host::device_ple_enabled(true, true, true));
+
+    // 80+ GiB GPUs (e.g. 96 GiB RTX PRO 6000) unlock chunk=4096 while keeping 48 GiB at 2048.
+    assert_eq!(cuda::runtime::default_prefill_chunk(1, 96 * GIB), 4096);
+    assert_eq!(cuda::runtime::default_prefill_chunk(1, 48 * GIB), 2048);
+
+    // 80+ GiB GPUs keep fast lossless FP16 KV up to 128K context on Qwen4 GGUF and Qwen3.5.
+    assert!(!cuda::qwen4::default_qwen4_kv_q8(96 * GIB, 32_768));
+    assert!(!cuda::qwen4::default_qwen4_kv_q8(96 * GIB, 131_072));
+    assert!(cuda::qwen4::default_qwen4_kv_q8(96 * GIB, 262_144));
+    assert!(cuda::qwen4::default_qwen4_kv_q8(32 * GIB, 32_768));
+
+    assert!(!cuda::qwen35::default_qwen35_kv_q8(96 * GIB, 32_768));
+    assert!(!cuda::qwen35::default_qwen35_kv_q8(96 * GIB, 131_072));
+    assert!(cuda::qwen35::default_qwen35_kv_q8(96 * GIB, 262_144));
+    assert!(cuda::qwen35::default_qwen35_kv_q8(32 * GIB, 32_768));
 }
