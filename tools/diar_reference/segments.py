@@ -19,6 +19,13 @@ import numpy as np
 
 
 def load_probs(path):
+    """(probs [T, 8], frame_s, offset_s) from a run_reference.py --out .npz, or from a bare .npy of probabilities
+    (2-D [T, 8] float32, 10 ms frames, offset 0)."""
+    if path.endswith(".npy"):
+        probs = np.load(path)
+        if probs.ndim != 2 or probs.dtype != np.float32:
+            raise ValueError(f"{path}: expected a 2-D float32 [T, 8] array, got {probs.dtype} {probs.shape}")
+        return probs, 0.01, 0.0
     data = np.load(path)
     return data["probs"], float(data["frame_s"]), float(data["offset_s"]) if "offset_s" in data else 0.0
 
@@ -61,7 +68,7 @@ def to_rttm(segments, file_id):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("probs", help=".npz from run_reference.py --out")
+    parser.add_argument("probs", help=".npz from run_reference.py --out, or a .npy [T, 8] float32 (10 ms frames)")
     parser.add_argument("--format", choices=["rttm", "json"], default="rttm")
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--file-id", help="RTTM file id (default: the .npz name)")

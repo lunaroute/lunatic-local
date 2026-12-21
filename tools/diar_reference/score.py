@@ -3,8 +3,8 @@
 
   der     DER with pyannote.metrics (collar 0 and overlap scored by default), per file and pooled.
           Hypotheses may be RTTM, segments JSON (segments.py --format json) or probabilities (.npz from
-          run_reference.py --out, segmented at --threshold).
-  agree   Frame agreement between two probability files after the best one-to-one speaker mapping, plus the
+          run_reference.py --out, or a bare .npy [T, 8] float32 of 10 ms frames, segmented at --threshold).
+  agree   Frame agreement between two probability files (.npz or .npy) after the best one-to-one speaker mapping, plus the
           DER of the second against the first (first = reference) and max |delta prob| after mapping.
   steps   Per offline step, max |delta prob| at 10 ms between two run_reference.py --dump-steps files of the same
           audio (for example an f32 run and an f16 run teacher-forced from it).
@@ -40,7 +40,7 @@ def read_rttm(path):
 
 def read_hypothesis(path, threshold):
     """(segments, uem extent or None). Probability files give their own extent: the audio they cover."""
-    if path.endswith(".npz"):
+    if path.endswith((".npz", ".npy")):
         probs, frame_s, offset_s = load_probs(path)
         return extract_segments(probs, frame_s, threshold, offset_s), (offset_s, offset_s + len(probs) * frame_s)
     if path.endswith(".json"):
