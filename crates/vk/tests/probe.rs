@@ -13,7 +13,7 @@ fn streaming_read_reaches_the_measured_ceiling() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the Arc B390"]
+#[ignore = "requires an Intel Arc or AMD RDNA UMA iGPU"]
 fn readback_gpu_written_logits() -> anyhow::Result<()> {
     use std::time::Instant;
     let gpu = vk::Gpu::new()?;

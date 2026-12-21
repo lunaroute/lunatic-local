@@ -91,10 +91,11 @@ impl Gpu {
         self.alloc_mapped(size, false)
     }
 
-    /// GPU-written storage only: CPU reads from Intel UMA write-combined mappings are slow.
+    /// GPU-written storage only: CPU reads from UMA write-combined mappings (Intel ANV & AMD RADV) are slow.
     pub fn alloc_readback(&self, size: u64) -> Result<Buf> {
-        let intel_uma = self.props.vendor_id == 0x8086 && self.props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
-        self.alloc_mapped(size, intel_uma)
+        let uma_igpu = matches!(self.props.vendor_id, 0x8086 | 0x1002)
+            && self.props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        self.alloc_mapped(size, uma_igpu)
     }
 
     fn alloc_mapped(&self, size: u64, readback: bool) -> Result<Buf> {
@@ -129,7 +130,18 @@ impl Gpu {
         let coherent = vk::MemoryPropertyFlags::HOST_COHERENT;
         let normal = || self.find_memory_type(req.memory_type_bits, want, cached);
         let preferred = if readback {
+            // Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (Intel UMA),
+            // falling back to coherent HOST_CACHED GTT on unified-memory APUs like AMD RADV
+            // where the DEVICE_LOCAL | HOST_VISIBLE heap is write-combined (~0.25 GB/s CPU reads
+            // vs ~24 GB/s on HOST_CACHED!).
             self.find_memory_type(req.memory_type_bits, want | coherent | cached, vk::MemoryPropertyFlags::empty())
+                .or_else(|_| {
+                    self.find_memory_type(
+                        req.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE | coherent | cached,
+                        vk::MemoryPropertyFlags::empty(),
+                    )
+                })
                 .or_else(|_| normal())
         } else {
             normal()

@@ -8,7 +8,7 @@ This recipe covers running **Qwen4-35B-A3B** and **Swift-Qwen4-35B-A3B** (`qwen4
 
 - **Zero-copy `mmap` Engram / N-Gram PLE (`0 GiB` GPU VRAM):** Automatically discovers shard-2 `*-00002-of-00002.gguf` or standalone Swift-Qwen4 `engram/*.{gguf,gguf_file}` / `ngram/*.{gguf,gguf_file}` tables in `./`, `./engram/`, `./ngram/`, `../engram/`, or `../ngram/` (ranking compact `IQ4_NL`/`Q5_1`/`Q8_0` ahead of 41 GiB `BF16`), or pass `--ple <path>`.
 - **FP16 GDN State (`gdn_f16`) + `ReplaySSM` (`batch_m = 8`):** Uses a single 30 MiB FP16 GDN state slot (instead of 9 × 60 MiB = 540 MiB), unlocking **8-token `ShadowBurstDrafter` / OpenAI `"prediction"` `BurstEdit`**, **Hybrid MTP+Burst**, and **Block-8 DFlash 2** (`dflash-Qwen4-*.gguf` across all 21 quant formats) while cutting GPU memory to **`19.47 GiB`** at `ctx=4096`.
-- **Single-pass batched `Q6KP` LM head + 49,152-row Q4_K MTP shortlist:** `M=1,2` use planar `Q6KP` screening (69.5% of Q6_K bytes); `M=4,8` use single-pass batched `Q6KP_OP_FULL_LOGITS` (reads `output.weight` once across all 8 tokens); MTP draft LM head uses a 49,152-row Q4_K shortlist (100% lossless target verification).
+- **Single-pass batched `Q6KP` LM head, coherent `HOST_CACHED` UMA readback & 4-row `K=256` `Q6_K` packing:** `M=1,2` use planar `Q6KP` screening (69.5% of Q6_K bytes, dedicated `DEVICE_LOCAL` bound buffer); `M=4,8` and sampled `M=2` use single-pass batched `Q6KP_OP_FULL_LOGITS` into coherent `HOST_CACHED` readback storage (`199×` faster CPU logit readback on RADV UMA: `8.30 ms → 41.7 µs` for 2×248K rows); all 80 `8192×256` `Q6_K` Hyper-Connection up-projections pack 4 rows per 32 lanes (`SINGLE_BLOCK = true`, `-16.5%` `kq_dense` at `M=8`); MTP draft LM head uses a 49,152-row Q4_K shortlist (100% lossless target verification).
 - **128-bit RDNA 3.5 GEMVs & Swift-Qwen4 GSQ-RCO quants:** 128-bit `ivec4`/`uvec4` loads in `gemv_q8.comp` and `gemv_kq.comp` (`Q4_K`/`Q5_K`), plus 16 lanes/block + LDS-cached lookup grids for `IQ3_S` and `IQ3_XXS` in `gemv_id_misc.comp`.
 - **Wave32 FP16 WMMA Prefill + Parallel LDS MoE Sort:** `qwen4_mm_wmma`, `qwen4_moe_mm_wmma`, `qwen4_gdn_chunk_wmma` (FP16 state), `qwen4_qsa_fa_wmma`, 22× faster parallel LDS atomic `PF_OP_MOE_SORT_TILES`, and register-cached fused `PF_OP_MOE_SHEXP_COMBINE`.
 
@@ -74,8 +74,11 @@ Measured on **AMD Strix Point (Radeon 880M/890M `gfx1150`, 16 CUs, RADV Vulkan)*
 
 | Workload | Strix Point (`gfx1150`, live) | Strix Halo (`gfx1151`, 40 CUs / 256 GB/s est.) |
 |---|---|---|
-| **M=1 Plain Decode** | **`26.91–26.93 tok/s`** (`37.13 ms`, ~81 GB/s eff.) | ~70–78 tok/s |
-| **M=2 MTP Spec Decode** | **`42.26 tok/s`** (`100%` parity) | ~110–120 tok/s |
-| **M=8 Burst / DFlash2 Verify** | **`124.9–131.3 tok/s`** (`60.9–64.1 ms`) | ~330–370 tok/s |
+| **M=1 Plain Decode** | **`26.91–27.16 tok/s`** (`36.7–37.1 ms`, ~81 GB/s eff.) | ~70–78 tok/s |
+| **M=2 MTP Spec Decode** | **`42.26–42.61 tok/s`** (`100%` greedy parity) | ~110–120 tok/s |
+| **Sampled HTTP (`/v1/responses`, `T=1.0` code / `T=0.7` prose)** | **`39.35 / 34.63 tok/s`** decode (`35.96 / 32.04` wall) | ~95–110 tok/s |
+| **M=8 Burst / DFlash2 Verify (`BurstEdit` HTTP `T=0` / `T=0.7`)** | **`131.0–132.0 tok/s`** step (`60.6–61.1 ms`; **`88.1 / 54.8 tok/s`** HTTP wall) | ~340–375 tok/s |
 | **Prefill (`pp512`)** | **`599.5 tok/s`** (`854.1 ms`) | ~1,500–1,800+ tok/s |
+
+See [`docs/superpowers/specs/2026-12-21-strix-rocm-vs-vulkan-and-rdna35-opt.md`](../../docs/superpowers/specs/2026-12-21-strix-rocm-vs-vulkan-and-rdna35-opt.md) for the full Strix `gfx1150` ROCm/HIP & HSA vs. RADV Vulkan kernel/dispatch study and interleaved A/B/B/A results.
 | **GPU Footprint** | **`19.47 GiB`** (`batch_m=8`, `0 GiB` VRAM PLE) | **`19.47 GiB`** (leaves 75+ GiB on 96–128 GiB Halo) |
