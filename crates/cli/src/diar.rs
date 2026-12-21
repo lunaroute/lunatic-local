@@ -62,6 +62,15 @@ pub fn write_probs_npy(path: &Path, probs: &[[f32; 8]]) -> Result<()> {
     Ok(())
 }
 
+/// The stderr timing line `diarize` and `transcribe --diarizer` print.
+pub fn timing_line(r: &DiarResult) -> String {
+    let t = &r.timing;
+    format!(
+        "diarized {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms embed={:.2}ms steps={:.2}ms cache={:.2}ms | {} steps, {} speakers)",
+        t.audio_s, t.total_ms, t.rtfx(), t.mel_ms, t.embed_ms, t.steps_ms, t.cache_ms, t.n_steps, r.n_speakers
+    )
+}
+
 /// The `diarize` command body: decode `audio` (any format `transcribe` accepts), diarise, print.
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
 pub fn run(
@@ -79,11 +88,7 @@ pub fn run(
     let (pcm, _) = lunatic_asr::decode_audio_16k_mono(&bytes)?;
     let mut diarizer = lunatic_asr::Diarizer::load(model_dir, None)?;
     let r = diarizer.diarize_with(&pcm, opts)?;
-    let t = &r.timing;
-    eprintln!(
-        "diarized {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms embed={:.2}ms steps={:.2}ms cache={:.2}ms | {} steps, {} speakers)",
-        t.audio_s, t.total_ms, t.rtfx(), t.mel_ms, t.embed_ms, t.steps_ms, t.cache_ms, t.n_steps, r.n_speakers
-    );
+    eprintln!("{}", timing_line(&r));
     if let Some(p) = probs_out {
         write_probs_npy(p, &r.probs)?;
     }

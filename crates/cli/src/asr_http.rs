@@ -12,7 +12,174 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use lunatic_asr::{AsrEngine as Engine, Task, TranscribeOptions};
+use crate::diar_format::{format_diarized_json, format_verbose_json_diarized, label_words, Labelled};
+use lunatic_asr::{diarization_support, AsrEngine as Engine, DiarResult, ModelInfo, Task, TranscribeOptions};
+
+/// Whether a request asks for speaker labels, and in which response shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiarRequest {
+    Off,
+    /// `verbose_json` with `diarize` set: today's verbose JSON plus speakers.
+    Verbose,
+    /// OpenAI's `diarized_json`.
+    DiarizedJson,
+}
+
+/// `diarized_json` always diarises; `verbose_json` does when `diarize` is 1, true or yes; nothing else does.
+pub fn diar_request(response_format: &str, diarize_field: Option<&str>) -> DiarRequest {
+    let yes = diarize_field.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    });
+    match response_format {
+        "diarized_json" => DiarRequest::DiarizedJson,
+        "verbose_json" if yes => DiarRequest::Verbose,
+        _ => DiarRequest::Off,
+    }
+}
+
+pub const NO_DIARIZER: &str = "this server was started without --diarizer";
+
+/// Why a diarised request must be refused, decided before any work: no diariser loaded, or an ASR model
+/// without model-aligned word times. `None` when the request can be served.
+pub fn diar_refusal(req: DiarRequest, info: &ModelInfo, have_diarizer: bool) -> Option<String> {
+    if req == DiarRequest::Off {
+        return None;
+    }
+    if !have_diarizer {
+        return Some(NO_DIARIZER.to_string());
+    }
+    diarization_support(info).err()
+}
+
+/// The loaded diariser, if any. Diarisation runs only on Apple Silicon Metal.
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub type DiarSlot = Option<lunatic_asr::Diarizer>;
+#[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+pub type DiarSlot = ();
+
+/// Load the diariser in `dir`, or an empty slot when `dir` is `None`.
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub fn load_diar_slot(dir: Option<&Path>) -> Result<DiarSlot> {
+    dir.map(|d| lunatic_asr::Diarizer::load(d, None)).transpose()
+}
+#[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+pub fn load_diar_slot(dir: Option<&Path>) -> Result<DiarSlot> {
+    anyhow::ensure!(dir.is_none(), "diarisation needs Apple Silicon Metal");
+    Ok(())
+}
+
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+fn diar_loaded(slot: &DiarSlot) -> bool {
+    slot.is_some()
+}
+#[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+fn diar_loaded(_slot: &DiarSlot) -> bool {
+    false
+}
+
+/// Diarise 16 kHz mono PCM with the slot's diariser.
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub fn run_diar(slot: &mut DiarSlot, pcm: &[f32]) -> Result<DiarResult> {
+    slot.as_mut().context(NO_DIARIZER)?.diarize(pcm)
+}
+#[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+pub fn run_diar(_slot: &mut DiarSlot, _pcm: &[f32]) -> Result<DiarResult> {
+    bail!("diarisation needs Apple Silicon Metal")
+}
+
+/// Both engines behind the server's one lock, so requests run one at a time.
+struct Engines {
+    asr: Engine,
+    diar: DiarSlot,
+}
+
+/// A request field value fit for a log line: control characters replaced, at most 100 characters,
+/// `-` when absent or empty.
+fn log_value(v: Option<&str>) -> String {
+    match v.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "-".to_string(),
+        Some(s) => s.chars().take(100).map(|c| if c.is_control() { '_' } else { c }).collect(),
+    }
+}
+
+/// Transcription request settings from the query string, overridden by multipart form fields.
+/// OpenAI's `chunking_strategy`, `known_speaker_names[]` and `known_speaker_references[]` are accepted
+/// and ignored (no speaker naming).
+struct RequestFields {
+    lang: Option<String>,
+    response_format: String,
+    mode: String,
+    task: Option<String>,
+    max_tokens: usize,
+    leading_space_words: bool,
+    diarize: Option<String>,
+    request_model: Option<String>,
+}
+
+fn is_yes(v: &str) -> bool {
+    matches!(v, "1" | "true" | "TRUE" | "yes")
+}
+
+impl RequestFields {
+    fn from_query(q: &HashMap<String, String>, default_mode: &str, default_max_tokens: usize) -> Self {
+        let response_format = q
+            .get("response_format")
+            .cloned()
+            .or_else(|| {
+                q.get("output").and_then(|o| match o.as_str() {
+                    "txt" | "text" => Some("text".to_string()),
+                    "json" => Some("json".to_string()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| "json".to_string());
+        let mut leading_space_words =
+            std::env::var("LUNATIC_ASR_LEADING_SPACE_WORDS").ok().as_deref().is_some_and(is_yes);
+        if let Some(v) = q.get("leading_space_words") {
+            leading_space_words = is_yes(v);
+        }
+        Self {
+            lang: q.get("language").or_else(|| q.get("lang")).cloned(),
+            response_format,
+            mode: q.get("mode").cloned().unwrap_or_else(|| default_mode.to_string()),
+            task: q.get("task").cloned(),
+            max_tokens: q.get("max_tokens").and_then(|s| s.parse::<usize>().ok()).unwrap_or(default_max_tokens),
+            leading_space_words,
+            diarize: q.get("diarize").cloned(),
+            request_model: q.get("model").cloned(),
+        }
+    }
+
+    fn apply_multipart(&mut self, fields: &HashMap<String, &[u8]>) {
+        let text = |k: &str| fields.get(k).and_then(|v| std::str::from_utf8(v).ok()).map(str::trim);
+        let nonempty = |k: &str| text(k).filter(|s| !s.is_empty()).map(str::to_string);
+        let lang = fields.get("language").or_else(|| fields.get("lang"));
+        if let Some(s) = lang.and_then(|v| std::str::from_utf8(v).ok()).map(str::trim).filter(|s| !s.is_empty()) {
+            self.lang = Some(s.to_string());
+        }
+        if let Some(s) = nonempty("response_format") {
+            self.response_format = s;
+        }
+        if let Some(s) = nonempty("mode") {
+            self.mode = s;
+        }
+        if let Some(v) = fields.get("task") {
+            self.task = Some(std::str::from_utf8(v).unwrap_or_default().trim().to_string());
+        }
+        if let Some(n) = text("max_tokens").and_then(|s| s.parse::<usize>().ok()) {
+            self.max_tokens = n;
+        }
+        if let Some(s) = text("leading_space_words") {
+            self.leading_space_words = is_yes(s);
+        }
+        if let Some(s) = text("diarize") {
+            self.diarize = Some(s.to_string());
+        }
+        if let Some(s) = nonempty("model") {
+            self.request_model = Some(s);
+        }
+    }
+}
 
 fn request_task(path: &str, requested: Option<&str>, supports_translate: bool) -> Result<Task> {
     let translations = path == "/v1/audio/translations";
@@ -168,26 +335,31 @@ fn handle_jsonl_line(
 }
 
 /// Start a persistent HTTP/1.1 ASR server exposing `/v1/audio/transcriptions`, `/v1/models`, and `/health`.
+/// With a diariser in `diarizer`, `diarized_json` and `verbose_json` + `diarize=true` requests get speakers.
 pub fn serve_asr_http(
     bind_addr: SocketAddr,
     model_name: String,
     engine: Engine,
+    diarizer: DiarSlot,
     default_mode: String,
     default_max_tokens: usize,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr).with_context(|| format!("bind {bind_addr}"))?;
-    let supports_translate = engine.info().supports_translate;
-    let engine = Arc::new(Mutex::new(engine));
+    let info = Arc::new(engine.info().clone());
+    let have_diarizer = diar_loaded(&diarizer);
+    let engines = Arc::new(Mutex::new(Engines { asr: engine, diar: diarizer }));
     println!(
-        "serving ASR on http://{bind_addr} (model={model_name}; POST /v1/audio/transcriptions, GET /v1/models, GET /health)"
+        "serving ASR on http://{bind_addr} (model={model_name}{}; POST /v1/audio/transcriptions, GET /v1/models, GET /health)",
+        if have_diarizer { ", diarizer loaded" } else { "" }
     );
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let eng = Arc::clone(&engine);
+        let eng = Arc::clone(&engines);
+        let info = Arc::clone(&info);
         let mname = model_name.clone();
         let dmode = default_mode.clone();
         std::thread::spawn(move || {
-            let _ = handle_conn(stream, &mname, &eng, &dmode, default_max_tokens, supports_translate);
+            let _ = handle_conn(stream, &mname, &info, &eng, have_diarizer, &dmode, default_max_tokens);
         });
     }
     Ok(())
@@ -196,11 +368,13 @@ pub fn serve_asr_http(
 fn handle_conn(
     mut stream: TcpStream,
     model_name: &str,
-    engine: &Arc<Mutex<Engine>>,
+    info: &ModelInfo,
+    engines: &Arc<Mutex<Engines>>,
+    have_diarizer: bool,
     default_mode: &str,
     default_max_tokens: usize,
-    supports_translate: bool,
 ) -> Result<()> {
+    let supports_translate = info.supports_translate;
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
@@ -264,74 +438,33 @@ fn handle_conn(
                 }
             };
             let ct = headers.get("content-type").map(String::as_str).unwrap_or("");
-            let qparams = parse_query(query_str);
-            let mut lang = qparams.get("language").or_else(|| qparams.get("lang")).cloned();
-            let mut response_format = qparams
-                .get("response_format")
-                .cloned()
-                .or_else(|| {
-                    qparams.get("output").and_then(|o| match o.as_str() {
-                        "txt" | "text" => Some("text".to_string()),
-                        "json" => Some("json".to_string()),
-                        _ => None,
-                    })
-                })
-                .unwrap_or_else(|| "json".to_string());
-            let mut mode = qparams
-                .get("mode")
-                .cloned()
-                .unwrap_or_else(|| default_mode.to_string());
-            let mut requested = qparams.get("task").map(String::as_str);
-            let mut max_tokens = qparams
-                .get("max_tokens")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(default_max_tokens);
-            let mut leading_space_words = matches!(
-                std::env::var("LUNATIC_ASR_LEADING_SPACE_WORDS").ok().as_deref(),
-                Some("1" | "true" | "TRUE" | "yes")
-            );
-            if let Some(v) = qparams.get("leading_space_words") {
-                leading_space_words = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+            let mut rf = RequestFields::from_query(&parse_query(query_str), default_mode, default_max_tokens);
+            let fields = extract_boundary_or_sniff(ct, &body).map(|b| parse_multipart(&body, &b));
+            if let Some(f) = &fields {
+                rf.apply_multipart(f);
             }
 
-            let pcm_res = if let Some(boundary) = extract_boundary_or_sniff(ct, &body) {
-                let fields = parse_multipart(&body, &boundary);
-                if let Some(v) = fields.get("language").or_else(|| fields.get("lang")) {
-                    if let Ok(s) = std::str::from_utf8(v) {
-                        if !s.trim().is_empty() {
-                            lang = Some(s.trim().to_string());
-                        }
-                    }
+            let task = match request_task(path, rf.task.as_deref(), supports_translate) {
+                Ok(task) => task,
+                Err(e) => {
+                    let err = json!({ "error": { "message": e.to_string() } }).to_string();
+                    return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
                 }
-                if let Some(v) = fields.get("response_format") {
-                    if let Ok(s) = std::str::from_utf8(v) {
-                        if !s.trim().is_empty() {
-                            response_format = s.trim().to_string();
-                        }
-                    }
-                }
-                if let Some(v) = fields.get("mode") {
-                    if let Ok(s) = std::str::from_utf8(v) {
-                        if !s.trim().is_empty() {
-                            mode = s.trim().to_string();
-                        }
-                    }
-                }
-                if let Some(v) = fields.get("task") {
-                    requested = Some(std::str::from_utf8(v).unwrap_or_default().trim());
-                }
-                if let Some(v) = fields.get("max_tokens") {
-                    if let Ok(s) = std::str::from_utf8(v) {
-                        if let Ok(n) = s.trim().parse::<usize>() {
-                            max_tokens = n;
-                        }
-                    }
-                }
-                if let Some(v) = fields.get("leading_space_words") {
-                    if let Ok(s) = std::str::from_utf8(v) {
-                        leading_space_words = matches!(s.trim(), "1" | "true" | "TRUE" | "yes");
-                    }
-                }
+            };
+            let diar = diar_request(&rf.response_format, rf.diarize.as_deref());
+            if let Some(reason) = diar_refusal(diar, info, have_diarizer) {
+                eprintln!(
+                    "asr: refused diarised request: request_model={} model={} family={} reason={}",
+                    log_value(rf.request_model.as_deref()),
+                    model_name,
+                    info.family.as_str(),
+                    reason
+                );
+                let err = json!({ "error": { "message": reason } }).to_string();
+                return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
+            }
+
+            let pcm_res = if let Some(fields) = &fields {
                 if let Some(audio_bytes) = fields.get("file").or_else(|| fields.get("audio_file")) {
                     decode_audio_16k_mono(audio_bytes).map(|(p, _)| p)
                 } else {
@@ -345,14 +478,6 @@ fn handle_conn(
                 }
             } else {
                 decode_audio_16k_mono(&body).map(|(p, _)| p)
-            };
-
-            let task = match request_task(path, requested, supports_translate) {
-                Ok(task) => task,
-                Err(e) => {
-                    let err = json!({ "error": { "message": e.to_string() } }).to_string();
-                    return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
-                }
             };
             let pcm = match pcm_res {
                 Ok(p) if !p.is_empty() => p,
@@ -368,24 +493,35 @@ fn handle_conn(
                 }
             };
 
-            let res = {
-                let mut guard = engine
+            let RequestFields { lang, response_format, mode, max_tokens, leading_space_words, .. } = rf;
+            let res: Result<(String, CohereTiming, Option<Labelled>)> = {
+                let mut guard = engines
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ASR engine lock poisoned"))?;
-                guard.transcribe(&pcm, &TranscribeOptions {
-                    language: lang.clone(), mode, task, max_tokens, ..Default::default()
-                })
+                let g = &mut *guard;
+                g.asr
+                    .transcribe(&pcm, &TranscribeOptions {
+                        language: lang.clone(), mode, task, max_tokens, ..Default::default()
+                    })
+                    .and_then(|(text, tm)| {
+                        // The same decoded PCM the ASR engine just transcribed, under the same lock.
+                        let labelled = match diar {
+                            DiarRequest::Off => None,
+                            _ => Some(label_words(&text, &tm, &run_diar(&mut g.diar, &pcm)?)),
+                        };
+                        Ok((text, tm, labelled))
+                    })
             };
             match res {
-                Ok((text, tm)) => {
-                    let (resp_body, resp_ct) = format_response(
-                        &text,
-                        &tm,
-                        lang.as_deref(),
-                        &response_format,
-                        leading_space_words,
-                        task,
-                    );
+                Ok((text, tm, labelled)) => {
+                    let (resp_body, resp_ct) = match (diar, &labelled) {
+                        (DiarRequest::DiarizedJson, Some(l)) => (format_diarized_json(&text, &tm, l), "application/json"),
+                        (DiarRequest::Verbose, Some(l)) => (
+                            format_verbose_json_diarized(&text, &tm, lang.as_deref(), task, leading_space_words, l),
+                            "application/json",
+                        ),
+                        _ => format_response(&text, &tm, lang.as_deref(), &response_format, leading_space_words, task),
+                    };
                     write_http(&mut stream, 200, "OK", resp_ct, resp_body.as_bytes())?;
                 }
                 Err(e) => {
@@ -641,6 +777,84 @@ mod tests {
         // Clients like triggered-whisper send `Content-Type: multipart/form-data` without `boundary=`.
         let sniffed = extract_boundary_or_sniff("multipart/form-data", body.as_bytes()).unwrap();
         assert_eq!(sniffed, "----WebKitFormBoundary7MA4YWxkTrZu0gW");
+    }
+
+    fn info(family: lunatic_asr::ModelFamily) -> lunatic_asr::ModelInfo {
+        lunatic_asr::ModelInfo {
+            name: "m".into(),
+            family,
+            arch: "x",
+            languages: &[],
+            supports_streaming: false,
+            timestamps: lunatic_asr::TimestampQuality::Estimated,
+            supports_translate: false,
+            default_quant: "q4_1",
+        }
+    }
+
+    #[test]
+    fn request_kinds() {
+        assert_eq!(diar_request("diarized_json", None), DiarRequest::DiarizedJson);
+        assert_eq!(diar_request("diarized_json", Some("false")), DiarRequest::DiarizedJson);
+        for yes in ["1", "true", "yes"] {
+            assert_eq!(diar_request("verbose_json", Some(yes)), DiarRequest::Verbose);
+        }
+        assert_eq!(diar_request("verbose_json", None), DiarRequest::Off);
+        assert_eq!(diar_request("verbose_json", Some("false")), DiarRequest::Off);
+        assert_eq!(diar_request("json", Some("true")), DiarRequest::Off);
+        assert_eq!(diar_request("text", Some("true")), DiarRequest::Off);
+    }
+
+    #[test]
+    fn refusals() {
+        use lunatic_asr::ModelFamily;
+        let whisper = info(ModelFamily::Whisper);
+        let cohere = info(ModelFamily::CohereTranscribe);
+        let msg = diar_refusal(DiarRequest::DiarizedJson, &whisper, true).unwrap();
+        assert!(msg.contains("estimated"), "{msg}");
+        let msg = diar_refusal(DiarRequest::Verbose, &cohere, false).unwrap();
+        assert!(msg.contains("--diarizer"), "{msg}");
+        assert_eq!(diar_refusal(DiarRequest::DiarizedJson, &cohere, true), None);
+        assert_eq!(diar_refusal(DiarRequest::Verbose, &info(ModelFamily::NemotronAsr), true), None);
+        assert_eq!(diar_refusal(DiarRequest::Off, &whisper, false), None);
+        assert_eq!(diar_refusal(DiarRequest::Off, &cohere, false), None);
+    }
+
+    #[test]
+    fn diar_request_fields_and_ignored_openai_fields() {
+        let ct = "multipart/form-data; boundary=XyZ";
+        let part = |name: &str, val: &str| {
+            format!("--XyZ\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n")
+        };
+        let body = [
+            part("model", "gpt-4o-transcribe-diarize"),
+            part("response_format", "verbose_json"),
+            part("diarize", "true"),
+            part("chunking_strategy", "auto"),
+            part("known_speaker_names[]", "agent"),
+            part("known_speaker_references[]", "data:audio/wav;base64,AAAA"),
+            part("file", "RIFF1234"),
+            "--XyZ--\r\n".to_string(),
+        ]
+        .concat();
+        let fields = parse_multipart(body.as_bytes(), &extract_boundary(ct).unwrap());
+        let mut q = RequestFields::from_query(&parse_query("diarize=false&model=q"), "verbatim", 448);
+        q.apply_multipart(&fields);
+        assert_eq!(q.request_model.as_deref(), Some("gpt-4o-transcribe-diarize"));
+        assert_eq!(diar_request(&q.response_format, q.diarize.as_deref()), DiarRequest::Verbose);
+        assert_eq!(fields.get("file").copied(), Some(&b"RIFF1234"[..]));
+
+        let q = RequestFields::from_query(&parse_query("response_format=diarized_json"), "verbatim", 448);
+        assert_eq!(q.request_model, None);
+        assert_eq!(diar_request(&q.response_format, q.diarize.as_deref()), DiarRequest::DiarizedJson);
+    }
+
+    #[test]
+    fn log_value_strips_control_characters() {
+        assert_eq!(log_value(None), "-");
+        assert_eq!(log_value(Some("")), "-");
+        assert_eq!(log_value(Some("a\nb\tc")), "a_b_c");
+        assert_eq!(log_value(Some(&"x".repeat(500))).len(), 100);
     }
 
     #[test]

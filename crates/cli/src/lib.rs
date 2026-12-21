@@ -232,6 +232,8 @@ DESCRIPTION:
   (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
   ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>,
   --device <N|cpu> (CPU Cohere Nano works on x86_64 without a GPU).
+  --diarizer <diar_dir> (Apple Silicon Metal; Cohere or Nemotron ASR) also loads Nemotron-3-Diarization:
+  response_format=diarized_json, or verbose_json with diarize=true, labels words and turns with speakers.
 
 OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
@@ -369,6 +371,10 @@ OPTIONS:
                       Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean
   --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
+  --diarizer <dir>    Apple Silicon Metal: label speakers with Nemotron-3-Diarization
+                      (Cohere and Nemotron ASR only; Whisper word times are estimated)
+  --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),
+                      verbose_json or diarized_json
 "
         ),
         HelpTopic::Bench => format!(
