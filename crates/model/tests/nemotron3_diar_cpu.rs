@@ -91,3 +91,55 @@ fn refdir_live_clip_if_available() {
     let r = RefDir::open(&Path::new(&root).join("memo10s")).unwrap();
     println!("memo10s n_steps = {}", r.n_steps());
 }
+
+use model::cohere_audio::{load_wav_16k_mono, mel_frame_count, MelFrontend};
+
+#[test]
+fn mel_frames_match_whole_file_bit_for_bit() {
+    // 60 s + 123 samples: 6012 frames, so (2720, 3040) and (5760, ..) lie inside / at the end of the file.
+    let pcm: Vec<f32> = (0..16_000usize * 60 + 123)
+        .map(|i| ((i as f32 * 0.013).sin() * 0.3) + ((i * 7919 % 101) as f32 - 50.0) * 1e-3)
+        .collect();
+    let fe = MelFrontend::new(None, None);
+    let (all, n) = fe.extract_raw(&pcm);
+    assert_eq!(n, mel_frame_count(pcm.len()));
+    for (f0, len) in [(0, 1), (0, 2720), (1, 2719), (n - 3, 3), (n - 3, 10), (2720, 3040), (5760, 3040)] {
+        let part = fe.extract_raw_frames(&pcm, f0, len);
+        let end = (f0 + len).min(n);
+        assert_eq!(part, all[f0 * 128..end * 128], "frame0={f0} len={len}");
+    }
+    assert!(fe.extract_raw_frames(&pcm, n, 5).is_empty());
+    assert!(fe.extract_raw_frames(&pcm, n + 7, 5).is_empty());
+    assert!(fe.extract_raw_frames(&[], 0, 5).is_empty());
+    assert_eq!(mel_frame_count(0), 0);
+    assert_eq!(mel_frame_count(159), 0);
+    assert_eq!(mel_frame_count(160), 1);
+}
+
+#[test]
+fn mel_matches_reference_extractor() {
+    let Ok(root) = std::env::var("NEMOTRON_DIAR_REF") else {
+        eprintln!("skip: NEMOTRON_DIAR_REF not set");
+        return;
+    };
+    let fe = MelFrontend::new(None, None);
+    for clip in ["memo10s", "lisp2m"] {
+        let dir = Path::new(&root).join(clip);
+        let r = RefDir::open(&dir).unwrap();
+        let (refmel, shape) = r.f32("mel").unwrap();
+        let (pcm, _) = load_wav_16k_mono(&dir.join("audio.wav")).unwrap();
+        let n = mel_frame_count(pcm.len());
+        // The reference array holds the centred STFT's extra last frame, zeroed by the attention mask.
+        assert_eq!(shape, vec![n + 1, 128], "{clip}");
+        assert!(refmel[n * 128..].iter().all(|&v| v == 0.0), "{clip}: masked row not zero");
+        let (mine, nm) = fe.extract_raw(&pcm);
+        assert_eq!(nm, n);
+        let diff = |keep: &dyn Fn(f32) -> bool| mine.iter().zip(&refmel).filter(|(_, b)| keep(**b)).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let max = diff(&|_| true);
+        let max_loud = diff(&|b| b > -12.0);
+        println!("{clip}: frames {n} (reference rows {}), max |diff| = {max:e}, above -12: {max_loud:e}", shape[0]);
+        // f32 FFT round-off: it is largest where the log is of a near-zero power (values below -12, digital silence).
+        assert!(max_loud <= 1e-4, "{clip}: max diff above -12: {max_loud}");
+        assert!(max <= 1e-3, "{clip}: max diff {max}");
+    }
+}
