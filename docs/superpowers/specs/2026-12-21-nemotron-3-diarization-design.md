@@ -3,8 +3,8 @@
 ## Intent
 
 Speaker diarisation ("who spoke when") inside lunatic-local, so that a local transcription
-comes back with speaker turns and nothing else needs to be installed. Nat's first use is
-`ytx --local` (`~/Source/ytx`): today it relies on AssemblyAI because its output is built on
+comes back with speaker turns and nothing else needs to be installed. The first use is
+`ytx --local`: today `ytx` relies on AssemblyAI because its output is built on
 speaker turns and no local speech engine on Metal labels speakers. It is also a
 contribution to lunatic-local, which has diarisation only inside the CUDA-only
 Nemotron-3.5-Transcribe-30B engine. The work must be fast on Apple Silicon, and the
@@ -38,8 +38,7 @@ optimisation is part of the deliverable.
   catalog and `probe` list diarisation for Metal only. No GLSL kernels are written: the
   diariser's kernels are native Metal only, and the engine and its CLI/server options are
   compiled only for macOS, as text-to-speech is. Vulkan is a follow-up.
-- Changing `ytx`. Its `--local` work (local-inference plan, Task 11) will call the server
-  this adds.
+- Changing `ytx`. Its `--local` mode will call the server this adds.
 - A separate diarisation-only HTTP endpoint. The CLI covers diarisation on its own; the
   server adds speakers to transcriptions.
 
@@ -155,8 +154,7 @@ Qwen4. **Nat chose Nemotron-3-Diarization.**
 text-to-speech did; (3) GLSL written once and translated for Metal, with native ports for
 the hot kernels; (4) CPU only. **Nat chose (2).** Every kernel in the PR runs on real
 hardware, it is the precedent `AGENTS.md` records for text-to-speech, and the Metal kernels
-are the ones being tuned. Nat had first chosen a "write once in GLSL" approach on a wrong
-description of the speech engines; this choice replaces it.
+are the ones being tuned.
 
 ## Design
 
@@ -269,7 +267,7 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
    cache at its first step, and later steps compress again. Compression is a top-k over
    scores that tie closely when a speaker is confidently active, so a correct f16 port may
    keep different frames from the reference and then attend to a different cache.
-   Parity is therefore checked at three levels (Claude's call):
+   Parity is therefore checked at three levels:
    - **Per step, teacher-forced.** The dump saves each step's inputs (cache and FIFO
      contents, kept indices) and outputs. The Rust run is fed the reference's cache and
      FIFO at every step. Its 10 ms probabilities must be within 0.02 of the reference
@@ -298,8 +296,8 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
    pooled on 6 of the 16 test meetings (spike A5). The audio comes from the Hugging Face
    copy of the AMI test set (`diarizers-community/ami`, `ihm` = Mix-Headset, CC-BY-4.0),
    because the Edinburgh mirror's audio path returned HTTP 503.
-3. **Nat's recordings.** The references are AssemblyAI's speaker turns, already stored
-   by `ytx` in `~/Obsidian/Wiki/raw/`. Nothing is re-sent to AssemblyAI. The audio is
+3. **Long podcast and lecture recordings.** Three long recordings have existing AssemblyAI
+   speaker turns, stored as `ytx` transcripts. Nothing is re-sent to AssemblyAI. The audio is
    downloaded again from the YouTube link in each file. The episodes are:
    - `why-lisp-thrives-in-the-age-of-ai-with-cameron-barr.md` (2 speakers, 185 turns);
    - `agentics-spotlight-skills-harnesses-agent-identity-part-1-amol-kapoor-jesse.md`
@@ -313,7 +311,7 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
    Databases, where AssemblyAI labels the host as two speakers, B and C, so B and C
    both map to the host), with every window at least 98.5% and no change of mapping
    within a file (spike A1). The port must stay within 0.5 points of these. Two files must come back as one
-   speaker: `~/Source/local-inference/nat-reference.wav` (Nat's voice memo, 31 s) and one
+   speaker: a 31 s single-speaker voice memo (private; any single-speaker 16 kHz recording of at least 10 s can stand in) and one
    long single-speaker talk that `ytx` transcribed without speaker labels.
 4. **Server.** A live test sends a two-speaker clip to `serve --diarizer` and checks that
    the words carry speakers and that the speaker turns alternate. A request without
@@ -344,25 +342,25 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
 ### Documentation and contribution
 
 - README speech row, a `recipes/nemotron-3-diarization/` Apple Silicon recipe (setup,
-  commands, measured numbers), a BENCHMARKS entry, and a CONTRIBUTORS line for Nat.
-- Work stays on `feat/nemotron-3-diarization` in `~/Source/lunatic-local`. Before the PR,
-  the macOS CI steps are run locally. Nothing public happens until the end: in one step Nat approves the PR text,
-  the fork is created under his GitHub account (`njt`, which has no push access
-  upstream), the branch is pushed, and the PR is opened (Claude's call).
+  commands, measured numbers), a BENCHMARKS entry, and a CONTRIBUTORS line for Nat Torkington.
+- Work stays on `feat/nemotron-3-diarization`. Before the PR,
+  the macOS CI steps are run locally. The PR text is drafted, then the fork is created
+  under the author's GitHub account (which has no push access
+  upstream), the branch is pushed, and the PR is opened.
 
 ### Downloads
 
 Downloads used by the work:
 
 - `nvidia/nemotron-3-diarization`: `config.json`, `model.safetensors` (397 MB) and the
-  preprocessor config, from Hugging Face, into `~/Models/asr/nemotron-3-diarization/`.
-- `CohereLabs/cohere-transcribe-2.0` (4.3 GB) into `~/Models/asr/cohere-transcribe-2.0/`.
+  preprocessor config, from Hugging Face, into the directory `NEMOTRON_DIAR_DIR` points to.
+- `CohereLabs/cohere-transcribe-2.0` (4.3 GB) into the directory `COHERE_DIR` points to.
 - Python packages for the reference venv (Python 3.13): torch 2.16.0, transformers
   5.27.1, numpy, safetensors, soundfile, pyannote.metrics, pyarrow (968 MB installed).
 - One shard of the AMI test set from `diarizers-community/ami` (295 MB, 6 meetings), plus
   the forced-alignment RTTMs from `nttcslab-sp/diar-forced-alignment` on GitHub.
 - The audio of the four YouTube talks above, through `yt-dlp` (593 MB as 16 kHz WAV).
-All of these were downloaded for the validation spike on 2026-12-21 with Nat's approval.
+All of these were downloaded for the validation spike on 2026-12-21.
 
 ## Left to the builder
 

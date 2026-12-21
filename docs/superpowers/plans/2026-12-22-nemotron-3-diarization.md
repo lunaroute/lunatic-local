@@ -19,10 +19,10 @@
 - Segments threshold 0.5; slots with under `min_speaker_s` (default 5.0) seconds of speech in the whole file are dropped; remaining slots lettered `A`, `B`, … in order of first appearance.
 - Requests and commands without diarisation produce exactly today's output. Timing fields in `usage` are the only bytes allowed to differ.
 - Refusals (Whisper model, no `--diarizer`) return HTTP 400 / exit code 2 with a message, and log one stderr line naming the request's model, the engine's model name and family, and the reason.
-- Live tests read paths from environment variables and skip with a printed reason when unset, like `crates/lunatic-asr/tests/live.rs`. Variables: `NEMOTRON_DIAR_DIR` (model), `NEMOTRON_DIAR_REF` (reference data root, see Task 1), `COHERE_DIR` (Cohere Transcribe 2.0 Full), `NEMOTRON_DIAR_DATA` (full recordings: `~/.local/share/lunatic-diar/data`).
-- Commits: one per task (more if a task says so), `git add -- <paths>` by path, message style of the repo (`area: summary`). No `Co-Authored-By`, `Claude-Session` or "Generated with" lines. No kata ids in commits or code.
-- Work on `feat/nemotron-3-diarization` in `~/Source/lunatic-local`. The phases depend on each other in order, so there are no parallel worktrees (Claude's call). Nothing is pushed until Nat approves the PR text.
-- Run log: `~/.local/share/lunatic-diar/RUNLOG.md` (outside the repo). Every gate result and every tuning before/after goes there with the commit it was measured on.
+- Live tests read paths from environment variables and skip with a printed reason when unset, like `crates/lunatic-asr/tests/live.rs`. Variables: `NEMOTRON_DIAR_DIR` (model), `NEMOTRON_DIAR_REF` (reference data root, see Task 1), `COHERE_DIR` (Cohere Transcribe 2.0 Full), `NEMOTRON_DIAR_DATA` (full recordings, for example `~/.local/share/lunatic-diar/data`).
+- Commits: one per task (more if a task says so), `git add -- <paths>` by path, message style of the repo (`area: summary`).
+- Work on `feat/nemotron-3-diarization`. The phases depend on each other in order, so there are no parallel worktrees.
+- Run log: `RUNLOG.md` in the data directory (outside the repo). Every gate result and every tuning before/after goes there with the commit it was measured on.
 
 ## Review Focus
 
@@ -46,14 +46,13 @@
 - Produces: `$NEMOTRON_DIAR_REF/<clip>/` directories, each an `export_raw.py` output: `index.json` mapping array name → `{"dtype": "f32"|"i32", "shape": [..], "file": "<name>.bin"}` and little-endian raw `.bin` files. Booleans become `i32`, scalars have shape `[]`. Clip directories: `memo10s`, `silence5s`, `lisp2m`, `en2002b` (AMI meeting EN2002b), `odd27_21s`, `odd27_2s1`. Each holds `audio.wav` (the exact clip, 16 kHz mono), `probs` (from `--out`), and the step dump arrays (`step{i:05d}_*` from `--dump-steps --dump-mel`, including `mel`).
 - Produces: `.npy` support in `load_probs` (2-D `[n, 8]` float32, `frame_s` 0.01, offset 0).
 
-- [ ] **Step 1: Housekeeping.** Remove the obsolete spike worktree: `git -C ~/Source/lunatic-local worktree remove --force /private/tmp/claude-501/s/818744766794/scratchpad/wt-a10` then `git -C ~/Source/lunatic-local branch -D lb-a10-spike`. Look at `git -C … worktree list` first and stop if it is not the Claude-created `lb-a10-spike` throwaway.
-- [ ] **Step 2: Move durable data out of the scratchpad.** `mkdir -p ~/.local/share/lunatic-diar/{data,ref}`; move `scratchpad/data/{yt,ami,nat-reference-16k.wav}` and `scratchpad/spike/out` there (`mv`, not copy). Recreate the venv at `~/.local/share/lunatic-diar/venv` only if the scratchpad one is gone (same pins as the README). Create `RUNLOG.md` with the header `# Nemotron-3-Diarization run log` and a first entry naming the branch head.
-- [ ] **Step 3: Write `ami_extract.py`** (from `scratchpad/spike/scripts/ami_extract.py`, the spike's extractor): reads the `diarizers-community/ami` parquet shard and writes one 16 kHz WAV per meeting, naming meetings by matching each row's `timestamps_start` against the forced-alignment RTTMs. `--help` documents both inputs.
-- [ ] **Step 4: Write `export_raw.py <in.npz> <out_dir>`** with `--check`, which re-reads every exported array and asserts exact equality with the `.npz`.
-- [ ] **Step 5: Write `make_refs.sh`** that builds every clip above with `run_reference.py --device cpu --dtype f32 --dump-steps … --dump-mel --out …` then `export_raw.py --check`. Clips: first 10 s of `nat-reference-16k.wav`; 5 s of zeros; `WhXPEmdNRpA.wav` from 600 s for 120 s (two speakers); `EN2002b.wav` whole; 27.21 s, and 27.2 s plus one sample, of the Lisp file from 600 s. Each clip's audio is written to its directory as `audio.wav`.
-- [ ] **Step 6: Run it** with `NEMOTRON_DIAR_REF=~/.local/share/lunatic-diar/ref`. Expected: every `--check` prints OK; `en2002b` has more than 70 steps.
-- [ ] **Step 7: Add `.npy` to `load_probs`** in `segments.py` and `score.py`; check `./score.py agree x.npz x.npy` (after `np.save('x.npy', np.load('x.npz')['probs'])`) prints 100% agreement.
-- [ ] **Step 8: Commit** the tools and README (`tools: reference export, AMI extractor, reference builder`).
+- [ ] **Step 1: Set up the data and reference directories.** Create the directory `NEMOTRON_DIAR_DATA` points to (for example `~/.local/share/lunatic-diar/data`, with `yt/`, `ami/` and `nat-reference-16k.wav` in it, as the README lists) and the directory `NEMOTRON_DIAR_REF` points to, and create the Python venv with the pins in the README. Create `RUNLOG.md` in the data directory with the header `# Nemotron-3-Diarization run log` and a first entry naming the branch head.
+- [ ] **Step 2: Write `ami_extract.py`**: reads the `diarizers-community/ami` parquet shard and writes one 16 kHz WAV per meeting, naming meetings by matching each row's `timestamps_start` against the forced-alignment RTTMs. `--help` documents both inputs.
+- [ ] **Step 3: Write `export_raw.py <in.npz> <out_dir>`** with `--check`, which re-reads every exported array and asserts exact equality with the `.npz`.
+- [ ] **Step 4: Write `make_refs.sh`** that builds every clip above with `run_reference.py --device cpu --dtype f32 --dump-steps … --dump-mel --out …` then `export_raw.py --check`. Clips: first 10 s of `nat-reference-16k.wav`; 5 s of zeros; `WhXPEmdNRpA.wav` from 600 s for 120 s (two speakers); `EN2002b.wav` whole; 27.21 s, and 27.2 s plus one sample, of the Lisp file from 600 s. Each clip's audio is written to its directory as `audio.wav`.
+- [ ] **Step 5: Run it** with `NEMOTRON_DIAR_REF` set. Expected: every `--check` prints OK; `en2002b` has more than 70 steps.
+- [ ] **Step 6: Add `.npy` to `load_probs`** in `segments.py` and `score.py`; check `./score.py agree x.npz x.npy` (after `np.save('x.npy', np.load('x.npz')['probs'])`) prints 100% agreement.
+- [ ] **Step 7: Commit** the tools and README (`tools: reference export, AMI extractor, reference builder`).
 
 ### Task 2: Config and reference reader
 
@@ -193,7 +192,7 @@ fn replay_matches_reference_steps() {
   - `pub fn speaker_turns(words: &[WordTimestamp], speakers: &[Option<usize>]) -> Vec<Turn>`
   - (`parity.rs`) `pub fn max_abs_diff(a: &[[f32; 8]], b: &[[f32; 8]]) -> f32`; `pub fn frame_agreement(reference: &[[f32; 8]], hyp: &[[f32; 8]], threshold: f32) -> (f64, [usize; 8])` — share of frames where either side has speech on which the binarised activity agrees, after the best slot permutation (brute force over the slots active in either file), as `score.py agree` computes it.
 
-  Rules: `assign_speakers` gives each word the final speaker with the largest summed probability over the word's 10 ms frames among frames above `threshold`; a word with none takes the speaker of the nearest segment within 0.5 s of the word's span, else `None`. `speaker_turns` groups consecutive words with the same speaker; a `None` word joins the turn before it, or the next turn when it comes first (Claude's call: `diarized_json` needs a string speaker on every turn); a turn's speaker is `None` only when no word in the file has one.
+  Rules: `assign_speakers` gives each word the final speaker with the largest summed probability over the word's 10 ms frames among frames above `threshold`; a word with none takes the speaker of the nearest segment within 0.5 s of the word's span, else `None`. `speaker_turns` groups consecutive words with the same speaker; a `None` word joins the turn before it, or the next turn when it comes first (because `diarized_json` needs a string speaker on every turn); a turn's speaker is `None` only when no word in the file has one.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -437,7 +436,7 @@ fn teacher_forced_steps_match_reference() {
     // POST diarized_json to the server without --diarizer: 400, body mentions --diarizer.
 }
 ```
-  The Whisper refusal is covered by `refusals()`, which tests the exact function the server calls before any work. A live Whisper check needs a Whisper checkpoint (Large v3 Turbo, about 1.6 GB), which is not on this Mac; ask Nat at this task whether to download it, and run the 400 check against it if he says yes.
+  The Whisper refusal is covered by `refusals()`, which tests the exact function the server calls before any work. A live Whisper check needs a Whisper checkpoint (Large v3 Turbo, about 1.6 GB), which is not on the development machine; if one is downloaded for this task, run the 400 check against it.
 - [ ] **Step 2: Run** `cargo test --release --features metal -p lunatic-local -- diar` and the live test — expected: failures.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** — expected: PASS.
@@ -466,10 +465,10 @@ fn teacher_forced_steps_match_reference() {
 No new code unless a gate fails (then debug with superpowers:systematic-debugging and fix in the owning task's files).
 
 - [ ] **Step 1: AMI.** For the 6 meetings, `lunatic-local diarize … --format json`, then `./score.py der` with the forced-alignment RTTMs (collar 0, overlap scored). Expected: pooled DER within 0.5 points of the reference's 8.46% (spike A5) on the same files; report the card's 9.25% beside it.
-- [ ] **Step 2: Nat's recordings.** For Lisp, Agentics and Distributed Databases: `lunatic-local transcribe $COHERE_DIR --diarizer $NEMOTRON_DIAR_DIR <wav> --response-format verbose_json`, then `compare_words.py` against the AssemblyAI transcripts in `~/Obsidian/Wiki/raw/` (map B and C to the host for Distributed Databases). Expected: within 0.5 points of 99.79 / 98.89 / 99.19%, every 10-minute window ≥ 98.5% is reported.
+- [ ] **Step 2: Long recordings.** For Lisp, Agentics and Distributed Databases: `lunatic-local transcribe $COHERE_DIR --diarizer $NEMOTRON_DIAR_DIR <wav> --response-format verbose_json`, then `compare_words.py` against the existing AssemblyAI transcripts of those recordings (map B and C to the host for Distributed Databases). Expected: within 0.5 points of 99.79 / 98.89 / 99.19%, every 10-minute window ≥ 98.5% is reported.
 - [ ] **Step 3: Single speakers.** The memo and `jd8zvXEx40s.wav` (62 min) each give `speakers: 1`.
 - [ ] **Step 4: Long audio.** `perf_diar` on the 99.7-minute Lisp file: output covers the whole file (`probs.len()` equals its mel frame count) and peak RSS is under 1 GB.
-- [ ] **Step 5:** Record every result in the run log and as a kata comment.
+- [ ] **Step 5:** Record every result in the run log.
 
 ### Task 15: Tuning loop
 
@@ -497,4 +496,4 @@ No new code unless a gate fails (then debug with superpowers:systematic-debuggin
 - [ ] **Step 1:** One whole-branch Opus reviewer subagent (Critical/Important only), with this plan's Global Constraints and Review Focus as its checklist and explicit attention to Linux compilation of every new `cfg` boundary (Linux CI cannot be run on this Mac).
 - [ ] **Step 2:** One fix round; re-review only fixes to Critical/Important findings.
 - [ ] **Step 3:** Rebase onto `origin/main`, re-run Task 16 Step 4 and the parity tests.
-- [ ] **Step 4:** Draft the PR text (what, why, evidence inline, measured numbers, what Linux CI will be the first to check) and give it to Nat. Fork, push and open the PR only after he approves it.
+- [ ] **Step 4:** Draft the PR text (what, why, evidence inline, measured numbers, what Linux CI will be the first to check) then fork, push and open the PR.
