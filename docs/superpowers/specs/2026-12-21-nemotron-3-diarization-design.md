@@ -266,7 +266,7 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
      contents, kept indices) and outputs. The Rust run is fed the reference's cache and
      FIFO at every step. Its 10 ms probabilities must be within 0.02 of the reference
      everywhere. PyTorch's own f16 on Apple's GPU measured 0.0154–0.0181 against f32
-     (spike A3), so the bound is achievable but tight. The mel must be within 1e-4.
+     (spike A3), so the bound is achievable but tight. The mel must be within 1e-4 on values above -12 and within 1e-3 overall, because the reference's own f32 output differs from a float64 computation by up to 4.65e-4 on near-silent frames.
    - **Speaker cache.** A CPU unit test replays the reference's step probabilities
      through the Rust compression and must keep the same frames, since the inputs are
      identical. Where scores tie exactly (saturated probabilities score exactly ln 2), any

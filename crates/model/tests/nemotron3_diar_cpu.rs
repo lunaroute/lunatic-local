@@ -102,7 +102,8 @@ fn mel_frames_match_whole_file_bit_for_bit() {
         .collect();
     let fe = MelFrontend::new(None, None);
     let (all, n) = fe.extract_raw(&pcm);
-    assert_eq!(n, mel_frame_count(pcm.len()));
+    assert_eq!(n, pcm.len() / 160);
+    assert_eq!(mel_frame_count(pcm.len()), pcm.len() / 160);
     for (f0, len) in [(0, 1), (0, 2720), (1, 2719), (n - 3, 3), (n - 3, 10), (2720, 3040), (5760, 3040)] {
         let part = fe.extract_raw_frames(&pcm, f0, len);
         let end = (f0 + len).min(n);
@@ -128,7 +129,8 @@ fn mel_matches_reference_extractor() {
         let r = RefDir::open(&dir).unwrap();
         let (refmel, shape) = r.f32("mel").unwrap();
         let (pcm, _) = load_wav_16k_mono(&dir.join("audio.wav")).unwrap();
-        let n = mel_frame_count(pcm.len());
+        let n = pcm.len() / 160; // computed here, independent of the code under test
+        assert_eq!(mel_frame_count(pcm.len()), n, "{clip}");
         // The reference array holds the centred STFT's extra last frame, zeroed by the attention mask.
         assert_eq!(shape, vec![n + 1, 128], "{clip}");
         assert!(refmel[n * 128..].iter().all(|&v| v == 0.0), "{clip}: masked row not zero");
