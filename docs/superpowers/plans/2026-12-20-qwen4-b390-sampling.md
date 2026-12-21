@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Outcome:** [Results and reproduction steps](../../../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark). This is the original experiment plan, not a list of pending changes. The cached output allocation replaced the proposed AVX2 path; the SIMD16 and native Xe experiments stayed out of the production build. Long-prompt comparisons used paired logits rather than divergent text.
+
 **Goal:** Reduce sampled Qwen4 latency on the B390 without changing the generated tokens or the interface used by Pi.
 
 **Architecture:** Keep the Intel Vulkan graph and the existing RNG. Change how the CPU reads scores and how verification produces them. Compare further GPU specializations against this faster baseline, not against the original combined result.

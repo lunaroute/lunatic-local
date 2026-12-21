@@ -833,6 +833,19 @@ and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-
 
 Xe DFlash-2 matched all 1,473 Xe plain output IDs. Against llama.cpp, the first three cases matched throughout; retrieval differed at token 43 and sustained code at token 100. Faster speculative decode did not always mean faster completion: retrieval took about 12.24 s including prefill vs 9.54 s for llama.cpp. [Meta Muse Inference](https://github.com/meta-models/muse-inference) does not list Intel GPU support; no direct speed comparison was made.
 
+### Sampled Qwen4 Responses on Arc B390
+
+Core Ultra X7 358H, Mesa 26.3.1 ANV, 32 GB UMA, AC power. These are **short prompts with a 32K context limit**, not 32K-token prompts. Each pair compares the same GGUF before and after cached logit readback and single-pass sampled verification. Two fresh servers per build, A/B/B/A order, one MTP proposal, reasoning off, seed 42. All short responses matched in text hash and token count.
+
+| Qwen4-35B-A3B, 128 output tokens | Stream decode tok/s | Change | Wall tok/s including TTFT |
+|---|---:|---:|---:|
+| Mix-33G · code | 25.45 → 33.21 | +30.5% | 24.54 → 31.68 |
+| Mix-33G · prose | 22.21 → 30.43 | +37.1% | 21.59 → 29.23 |
+| UD-IQ4_XS · code | 28.27 → 38.25 | +35.3% | 27.25 → 36.25 |
+| UD-IQ4_XS · prose | 24.99 → 35.00 | +40.1% | 24.10 → 33.42 |
+
+Greedy decode was ~3% slower in this comparison and roughly flat across the larger set of runs. The unchanged baseline produced different text on repeated 9,440-token prompts, so no long-context rate is reported. See the [recipe, ranges and reproduction steps](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark) and [per-run measurements and hashes](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390-sampling-2026-12-20.csv).
+
 ### Qwen4-35B-A3B (`UD-IQ4_XS`, 35B MoE + 20.5B SSD PLE + 2B MTP, `qwen4exp`, 2.65 GB active/tok)
 
 Measured on the same Core Ultra X7 358H / Arc B390 (`ttm.pages_limit=5997757` -> 23.16 GiB Vulkan heap,

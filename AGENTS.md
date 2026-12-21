@@ -231,6 +231,8 @@ curl -fsS http://127.0.0.1:8080/v1/responses \
 - **Streaming:** `stream: true` emits `response.created`, `response.output_item.added`,
   `response.reasoning_text.delta` / `response.output_text.delta` / `response.function_call_arguments.delta`,
   the matching `.done` events, and a terminal `response.completed` (or `response.incomplete`).
+  For `function_call` items, `response.output_item.added` already contains `name` and `call_id`.
+  Collect argument deltas or use the final `arguments` from `response.output_item.done`, not both.
 - **Defaults:** `max_output_tokens` (also `max_tokens` / `max_completion_tokens`) defaults to the smaller of
   the server context and 8192 — never the old 512 that starved thinking models into empty turns.
 
@@ -402,6 +404,8 @@ curl -fsSN http://127.0.0.1:8080/v1/audio/speech \
 ---
 
 ## 4. Direct CLI Speculative Decoding & Benchmarking (`perf_graph` / `perf_inkling` / `perf_nemotron`)
+
+**Qwen4 on Intel Arc B390:** use the [seeded Responses benchmark](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark) for sampled server performance. `perf_qwen4 --parity` checks greedy decoding, not sampled throughput. Run one server at a time with the same GGUF and compare only matching outputs. The Vulkan path does not require Level Zero.
 
 **Linux Intel B390, source builds only:** build `cargo build --release --locked --bin perf_glimmer_xe` for the [Glimmer 1.5 INT4 Xe benchmark](recipes/glimmer-1.5-arc-b390.md). This is separate from `perf_glimmer` and the Metal `glimmer` command. Pass `--model` with Meta's official Q4_K GGUF and `--prompt` or `--ids`. `--dflash FILE` enables confidence-based verification; `--xmx` separately enables FP16 prefill, which can change close predictions. Compare tokens with the same prefill mode. [Saved inputs and results](recipes/glimmer-1.5-arc-b390-2026-12-19.json) cover greedy text only, not Intel `serve`, `info`, `catalog`, `probe` or vision support. Muse Inference has no measured Intel baseline.
 
