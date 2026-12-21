@@ -923,6 +923,10 @@ notes, Intel Xe3 fixes & multi-context-length sweeps (`512 → 125K`) in
 and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md),
 [Qwen 3.5 / 3.6 + Vision](../recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
 
+### Nemotron on Arc B390
+
+[Nano and Decision protocol, checkpoints and raw measurements](../recipes/nemotron-3.5/nemotron-3.5-arc-b390.md). At 32K capacity, Nemotron-3-Nano-4B Q4_K_M Responses decode improved from 32.80 to 35.36 tok/s for sampled coding and 31.53 to 34.81 for sampled prose. Each short case matched text, token counts and prefix reuse across four processes. The greedy control was noisy; no greedy or long-context speed claim. Decision-8B Q4_K_M used the unchanged bidirectional scoring path: warm `/v1/decisions` averaged 444 ms for one question and 1,543 ms for four. All per-question probabilities matched after reversal.
+
 ### Inkling and Flint sampled readback on Arc B390
 
 Core Ultra X7 358H on AC, 32 GB UMA, ANV 26.3.1. Mean Responses decode tok/s across two fresh processes per build. The [raw measurements](../recipes/arc-b390-readback-2026-12-20.csv) include TTFT, wall rates and hashes. Only compare like scopes: `short` is A/B/B/A (A and D baseline, B and C candidate); `long-pair` checks correctness only. Each sampled gain exceeded both within-build spreads in both pairs. Greedy differences were within noise.
