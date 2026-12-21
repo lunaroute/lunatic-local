@@ -128,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo check --release --locked --features metal --bins
-          cargo build --release --locked --features metal --bin lunatic-local --bin perf_graph --bin perf_inkling
+          cargo build --release --locked --features metal --bin lunatic-local --bin perf_graph --bin perf_inkling --bin perf_tts
 
       - name: Verify portable macOS Apple Silicon binary packaging (arm64, system-only frameworks, minos <= 15.0)
         run: |

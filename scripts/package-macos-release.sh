@@ -29,7 +29,7 @@ fi
 # are permitted so the packaged binary runs out-of-the-box on any clean Mac without Homebrew/Nix.
 ALLOWED_MACOS_LIBS_REGEX='^(/System/Library/(Frameworks|PrivateFrameworks)/|/usr/lib/)'
 
-BINS=(lunatic-local perf_graph perf_inkling)
+BINS=(lunatic-local perf_graph perf_inkling perf_tts)
 
 for bin in "${BINS[@]}"; do
   bin_path="${BIN_DIR}/${bin}"
@@ -96,6 +96,7 @@ fi
 "${STAGE_DIR}/lunatic-local" --help >/dev/null
 "${STAGE_DIR}/perf_graph" --help >/dev/null
 "${STAGE_DIR}/perf_inkling" --help >/dev/null
+"${STAGE_DIR}/perf_tts" --help >/dev/null
 
 for doc in LICENSE NOTICE README.md AGENTS.md; do
   if [[ ! -f "${doc}" ]]; then

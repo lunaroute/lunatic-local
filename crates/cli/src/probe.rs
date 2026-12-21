@@ -106,6 +106,16 @@ fn cpu_threads() -> usize {
     model::cohere_asr_cpu::default_thread_count()
 }
 
+fn cpu_act_q8_default(simd: Option<&str>) -> bool {
+    use model::cohere_asr_cpu::{auto_act_q8, SimdPath};
+    let path = match simd {
+        Some("avx512") => SimdPath::Avx512,
+        Some("avx2") => SimdPath::Avx2,
+        _ => SimdPath::Scalar,
+    };
+    auto_act_q8(path)
+}
+
 impl HostInfo {
     /// Primary GPUs matching the selected target backend.
     pub fn primary_gpus(&self) -> Vec<&DetectedGpu> {
@@ -492,6 +502,9 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                     "supported": host.cpu_asr,
                     "simd": host.cpu_simd,
                     "threads": host.cpu_threads,
+                    "act_q8": cpu_act_q8_default(host.cpu_simd),
+                    "avx_vnni": host.cpu_asr && model::cohere_asr_cpu::vnni_capabilities().0,
+                    "avx_vnni_int8": host.cpu_asr && model::cohere_asr_cpu::vnni_capabilities().1,
                     "target_id": "x86-cpu",
                     "budget_gib": (host.ram_available_gib.unwrap_or(host.ram_total_gib) * 100.0).round() / 100.0,
                 },
@@ -519,6 +532,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
             "models": {
                 "llm": serialize_entries(ModelKind::Llm),
                 "asr": serialize_entries(ModelKind::Asr),
+                "tts": serialize_entries(ModelKind::Tts),
             }
         });
         return Ok(serde_json::to_string_pretty(&payload)? + "\n");
@@ -552,9 +566,16 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
 
     if host.cpu_asr {
         out.push_str(&format!(
-            "CPU ASR: {} (x86_64, {} threads)\n",
+            "CPU ASR: {} (x86_64, {} threads{}){}{}\n",
             host.cpu_simd.unwrap_or("scalar"),
-            host.cpu_threads
+            host.cpu_threads,
+            if cpu_act_q8_default(host.cpu_simd) {
+                ", int8-act GEMV"
+            } else {
+                ""
+            },
+            if model::cohere_asr_cpu::vnni_capabilities().0 { ", AVX-VNNI available" } else { "" },
+            if model::cohere_asr_cpu::vnni_capabilities().1 { ", AVX-VNNI-INT8 available" } else { "" },
         ));
     }
 
@@ -607,7 +628,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
 
     let show_tp = host.supported_tp_degrees().iter().any(|&tp| tp > 1);
 
-    for kind in [ModelKind::Llm, ModelKind::Asr] {
+    for kind in [ModelKind::Llm, ModelKind::Asr, ModelKind::Tts] {
         if let Some(k) = opts.kind {
             if k != kind {
                 continue;
@@ -617,6 +638,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         let header = match kind {
             ModelKind::Llm => format!("\nLLM Models (ctx={}, slots={}):\n", opts.ctx, opts.slots),
             ModelKind::Asr => "\nASR Models:\n".to_string(),
+            ModelKind::Tts => "\nTTS Models:\n".to_string(),
         };
         out.push_str(&header);
 
@@ -625,13 +647,17 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
             out.push_str("  ASR unavailable on the selected GPU. Vulkan requires SIMD32 and compatible XMX or WMMA tiles.\n");
             continue;
         }
+        if kind == ModelKind::Tts && rows.is_empty() && host.matched_target_id != Some("apple-silicon") {
+            out.push_str("  GPU TTS currently targets Apple Silicon Metal (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
+            continue;
+        }
         if rows.is_empty() {
             out.push_str("  (no fitting models at this memory budget; pass --all to view shortfalls)\n");
             continue;
         }
         if kind == ModelKind::Asr {
             if !gpu_supports_asr {
-                out.push_str("  Showing x86 CPU ASR rows; use --device cpu (or automatic fallback for Cohere Nano).\n");
+                out.push_str("  Showing x86 CPU ASR rows; use --device cpu (or automatic fallback for Cohere Nano and Full).\n");
                 if let Some(r) = rows.first() {
                     out.push_str(&format!("  CPU ASR budget: {:.1} GiB system RAM\n", r.budget_gib));
                 }
@@ -681,7 +707,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
     if entries.iter().any(|e| e.model.supports_translate() && e.status.runnable()) {
         out.push_str("\nTranslation to English: Whisper Large v3 only (not Turbo).\n");
     }
-    if !opts.show_all && opts.kind != Some(ModelKind::Asr) {
+    if !opts.show_all && !matches!(opts.kind, Some(ModelKind::Asr | ModelKind::Tts)) {
         out.push_str("\nTip: pass --all to include models that exceed memory, --ctx N to test larger context, or --json for JSON.\n");
     }
     Ok(out)
@@ -1484,13 +1510,15 @@ mod tests {
     }
 
     #[test]
-    fn cpu_only_host_probe_lists_nano_rows() {
+    fn cpu_only_host_probe_lists_cohere_cpu_rows() {
         let host = cpu_only_host(4.0);
         let opts = ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() };
         let entries = evaluate_fit(&host, &opts);
-        assert_eq!(entries.len(), 7, "expected 7 Cohere Nano CPU rows, got {}", entries.len());
+        assert_eq!(entries.len(), 11, "expected 7 Nano + 4 fitting Full CPU rows, got {}", entries.len());
+        assert_eq!(entries.iter().filter(|e| e.model.id == "cohere-transcribe-2.0-nano").count(), 7);
+        assert_eq!(entries.iter().filter(|e| e.model.id == "cohere-transcribe-2.0").count(), 4);
         for e in &entries {
-            assert_eq!(e.model.id, "cohere-transcribe-2.0-nano");
+            assert!(e.model.id == "cohere-transcribe-2.0-nano" || e.model.id == "cohere-transcribe-2.0");
             assert_eq!(e.target_id, "x86-cpu");
             assert_eq!(e.memory_model, MemoryModel::SystemRam);
             assert_eq!(e.tp, 1);
@@ -1500,6 +1528,7 @@ mod tests {
         let text = render_probe(&host, &opts).unwrap();
         assert!(text.contains("ASR Models"));
         assert!(text.contains("Cohere Transcribe 2.0 Nano"));
+        assert!(text.contains("Cohere Transcribe 2.0 Full"));
         assert!(!text.contains("ASR unavailable"));
 
         let json_opts = ProbeOptions { kind: Some(ModelKind::Asr), json: true, ..Default::default() };
@@ -1508,9 +1537,16 @@ mod tests {
         assert_eq!(v["host"]["cpu_asr"]["supported"], true);
         assert_eq!(v["host"]["cpu_asr"]["simd"], "avx2");
         assert_eq!(v["host"]["cpu_asr"]["threads"], 4);
+        assert_eq!(v["host"]["cpu_asr"]["act_q8"], true);
+        let (unsigned, signed) = model::cohere_asr_cpu::vnni_capabilities();
+        assert_eq!(v["host"]["cpu_asr"]["avx_vnni"], unsigned);
+        assert_eq!(v["host"]["cpu_asr"]["avx_vnni_int8"], signed);
         assert_eq!(v["host"]["cpu_asr"]["target_id"], "x86-cpu");
+        assert!(text.contains("CPU ASR: avx2 (x86_64, 4 threads, int8-act GEMV)"));
+        assert_eq!(text.contains("AVX-VNNI available"), unsigned);
+        assert_eq!(text.contains("AVX-VNNI-INT8 available"), signed);
         let rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 11);
         for row in rows {
             assert_eq!(row["target_id"], "x86-cpu");
             assert_eq!(row["memory_model"], "system_ram");
@@ -1532,16 +1568,19 @@ mod tests {
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Llm));
         let asr: Vec<_> = entries.iter().filter(|e| e.model.kind == ModelKind::Asr).collect();
-        assert_eq!(asr.len(), 7);
-        assert!(asr.iter().all(|e| e.model.id == "cohere-transcribe-2.0-nano" && e.target_id == "x86-cpu"));
+        assert_eq!(asr.len(), 14);
+        assert!(asr.iter().all(|e| (e.model.id == "cohere-transcribe-2.0-nano"
+            || e.model.id == "cohere-transcribe-2.0")
+            && e.target_id == "x86-cpu"));
         let text = render_probe(&host, &ProbeOptions::default()).unwrap();
         assert!(!text.contains("ASR unavailable"));
         assert!(text.contains("Cohere Transcribe 2.0 Nano"));
+        assert!(text.contains("Cohere Transcribe 2.0 Full"));
         assert!(text.contains("--device cpu"));
         let json_str = render_probe(&host, &ProbeOptions { json: true, ..Default::default() }).unwrap();
         let v: Value = serde_json::from_str(&json_str).unwrap();
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(v["models"]["asr"].as_array().unwrap().len(), 7);
+        assert_eq!(v["models"]["asr"].as_array().unwrap().len(), 14);
 
         host.cpu_asr = false;
         host.cpu_simd = None;
@@ -1582,6 +1621,15 @@ mod tests {
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));
         assert!(entries.iter().any(|e| e.model.id == "qwen38-flash-next" && e.quant.name == "IQ4_XS" && e.status.runnable()));
+        let tts_text = render_probe(
+            &host,
+            &ProbeOptions {
+                kind: Some(ModelKind::Tts),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(tts_text.contains("GPU TTS currently targets Apple Silicon Metal"));
     }
 
     #[cfg(target_os = "macos")]

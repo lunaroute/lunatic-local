@@ -1,8 +1,13 @@
 //! Small reusable worker pool for CPU ASR operators.
+//!
+//! Workers spin briefly between jobs and park on a condvar when idle, so the
+//! frequent short barriers in decoding do not pay a futex wake per call.
 
 use std::any::Any;
+use std::cell::UnsafeCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 type PanicPayload = Box<dyn Any + Send + 'static>;
@@ -23,41 +28,102 @@ impl Clone for ErasedJob {
     }
 }
 
+const SPIN_LIMIT: usize = 65536;
+
+struct Shared {
+    generation: AtomicUsize,
+    job: UnsafeCell<Option<ErasedJob>>,
+    done: AtomicUsize,
+    panic: Mutex<Option<PanicPayload>>,
+    wait_mu: Mutex<()>,
+    wait_cv: Condvar,
+    sleeping: AtomicUsize,
+    shutdown: AtomicBool,
+}
+
+// SAFETY: `job` is only written by the pool owner before publishing
+// `generation` and read by workers after acquiring the new generation.
+unsafe impl Sync for Shared {}
+
 struct Worker {
-    tx: Option<mpsc::Sender<ErasedJob>>,
     handle: Option<JoinHandle<()>>,
 }
 
+fn worker_loop(sh: Arc<Shared>, id: usize) {
+    let mut seen = 0usize;
+    loop {
+        let mut spins = 0usize;
+        loop {
+            if sh.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let g = sh.generation.load(Ordering::Acquire);
+            if g != seen {
+                seen = g;
+                break;
+            }
+            if spins < SPIN_LIMIT {
+                std::hint::spin_loop();
+                spins += 1;
+                continue;
+            }
+            let guard = sh.wait_mu.lock().unwrap();
+            if sh.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let g2 = sh.generation.load(Ordering::Acquire);
+            if g2 != seen {
+                seen = g2;
+                break;
+            }
+            sh.sleeping.fetch_add(1, Ordering::AcqRel);
+            drop(sh.wait_cv.wait(guard));
+            sh.sleeping.fetch_sub(1, Ordering::AcqRel);
+            spins = 0;
+        }
+        let job = unsafe { (*sh.job.get()).clone().unwrap() };
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+            (job.call)(job.data, id)
+        }));
+        if let Err(payload) = result {
+            let mut slot = sh.panic.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+        }
+        sh.done.fetch_add(1, Ordering::Release);
+    }
+}
+
 pub(crate) struct Pool {
+    pub(super) vnni: super::kernels::Vnni,
     workers: Vec<Worker>,
-    done_rx: mpsc::Receiver<Result<(), PanicPayload>>,
+    shared: Arc<Shared>,
     threads: usize,
 }
 
 impl Pool {
     pub(crate) fn new(threads: usize) -> anyhow::Result<Self> {
         let threads = threads.max(1);
-        let (done_tx, done_rx) = mpsc::channel::<Result<(), PanicPayload>>();
+        let shared = Arc::new(Shared {
+            generation: AtomicUsize::new(0),
+            job: UnsafeCell::new(None),
+            done: AtomicUsize::new(0),
+            panic: Mutex::new(None),
+            wait_mu: Mutex::new(()),
+            wait_cv: Condvar::new(),
+            sleeping: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+        });
         let mut workers = Vec::with_capacity(threads - 1);
         for id in 1..threads {
-            let (tx, rx) = mpsc::channel::<ErasedJob>();
-            let done = done_tx.clone();
+            let sh = Arc::clone(&shared);
             let handle = thread::Builder::new()
                 .name(format!("asr-cpu-{id}"))
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        let result = catch_unwind(AssertUnwindSafe(|| unsafe {
-                            (job.call)(job.data, id)
-                        }));
-                        if done.send(result).is_err() {
-                            break;
-                        }
-                    }
-                })?;
-            workers.push(Worker { tx: Some(tx), handle: Some(handle) });
+                .spawn(move || worker_loop(sh, id))?;
+            workers.push(Worker { handle: Some(handle) });
         }
-        drop(done_tx);
-        Ok(Self { workers, done_rx, threads })
+        Ok(Self { workers, shared, threads, vnni: Default::default() })
     }
 
     #[allow(dead_code)]
@@ -75,59 +141,43 @@ impl Pool {
             unsafe { (*(data as *const F))(id) };
         }
         let job = ErasedJob { data: task as *const F as *const (), call: call::<F> };
-        let mut sent = 0usize;
-        let mut send_failed = false;
-        for w in &self.workers {
-            match w
-                .tx
-                .as_ref()
-                .expect("worker channel open until Drop")
-                .send(job.clone())
-            {
-                Ok(()) => sent += 1,
-                Err(_) => {
-                    send_failed = true;
-                    break;
-                }
+        unsafe { *self.shared.job.get() = Some(job) };
+        self.shared.done.store(0, Ordering::Release);
+        *self.shared.panic.lock().unwrap() = None;
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        {
+            let _g = self.shared.wait_mu.lock().unwrap();
+            if self.shared.sleeping.load(Ordering::Acquire) > 0 {
+                self.shared.wait_cv.notify_all();
             }
         }
-        let main_result = if send_failed {
-            Ok(())
-        } else {
-            catch_unwind(AssertUnwindSafe(|| task(0)))
-        };
-        let mut worker_panic: Option<PanicPayload> = None;
-        for _ in 0..sent {
-            match self.done_rx.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(payload)) => {
-                    if worker_panic.is_none() {
-                        worker_panic = Some(payload);
-                    }
-                }
-                Err(_) => {
-                    if worker_panic.is_none() {
-                        worker_panic = Some(Box::new("cpu worker exited during run"));
-                    }
-                }
+        let main_result = catch_unwind(AssertUnwindSafe(|| task(0)));
+        let n = self.threads - 1;
+        let mut spins = 0usize;
+        while self.shared.done.load(Ordering::Acquire) < n {
+            if spins < SPIN_LIMIT {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
             }
         }
+        let payload = self.shared.panic.lock().unwrap().take();
         if let Err(payload) = main_result {
             std::panic::resume_unwind(payload);
         }
-        if let Some(payload) = worker_panic {
+        if let Some(payload) = payload {
             std::panic::resume_unwind(payload);
-        }
-        if send_failed {
-            panic!("cpu worker channel closed");
         }
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        for w in &mut self.workers {
-            w.tx.take();
+        self.shared.shutdown.store(true, Ordering::Release);
+        {
+            let _g = self.shared.wait_mu.lock().unwrap();
+            self.shared.wait_cv.notify_all();
         }
         for w in &mut self.workers {
             if let Some(h) = w.handle.take() {

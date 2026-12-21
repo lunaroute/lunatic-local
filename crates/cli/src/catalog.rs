@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 pub enum ModelKind {
     Llm,
     Asr,
+    Tts,
 }
 
 impl ModelKind {
@@ -17,6 +18,7 @@ impl ModelKind {
         match self {
             ModelKind::Llm => "llm",
             ModelKind::Asr => "asr",
+            ModelKind::Tts => "tts",
         }
     }
 
@@ -24,6 +26,7 @@ impl ModelKind {
         match self {
             ModelKind::Llm => "LLM",
             ModelKind::Asr => "ASR",
+            ModelKind::Tts => "TTS",
         }
     }
 
@@ -31,7 +34,8 @@ impl ModelKind {
         match s.to_ascii_lowercase().as_str() {
             "llm" | "llms" | "chat" => Ok(ModelKind::Llm),
             "asr" | "speech" | "audio" | "transcribe" => Ok(ModelKind::Asr),
-            other => bail!("unknown model type '{other}' (expected 'llm' or 'asr')"),
+            "tts" | "speak" | "voice" => Ok(ModelKind::Tts),
+            other => bail!("unknown model type '{other}' (expected 'llm', 'asr', or 'tts')"),
         }
     }
 }
@@ -283,8 +287,8 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Cpu,
         memory_model: MemoryModel::SystemRam,
         tp_modes: &[1],
-        summary: "Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano: AVX2/FMA (Zen/Haswell+) with AVX-512 dispatch and scalar fallback",
-        all_formats_note: "Cohere Nano CPU presets: q4_0, q4_1, q5_0, q8_0, f16, bf16, hybrid (.asrc cache)",
+        summary: "Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano and Full: AVX2/FMA (Zen/Haswell+), AVX-512 dispatch, int8-activation decoder GEMV, scalar fallback",
+        all_formats_note: "Cohere Nano and Full CPU presets: q4_0, q4_1, q5_0, q8_0, f16, bf16, hybrid (.asrc cache)",
     },
 ];
 
@@ -294,8 +298,8 @@ impl ModelSpec {
     }
 }
 
-// Cohere Nano adds x86-cpu to the shared ASR presets plus runtime-only formats.
-const fn cohere_nano_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 7] {
+// Cohere Nano/Full add x86-cpu to the shared ASR presets plus runtime-only formats.
+const fn cohere_cpu_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 7] {
     let base = QuantEntry {
         name: "q4_1", weights_gib: q4, recommended: true, min_tp: 1,
         hardware_ids: ALL_HW_PLUS_CPU, notes: "CLI and HTTP default",
@@ -996,7 +1000,7 @@ pub const MODELS: &[ModelSpec] = &[
         supports_vision: false,
         supports_tp: false,
         features: "multilingual transcription, verbatim/clean modes; x86_64 CPU",
-        quants: &cohere_nano_presets([0.25, 0.45, 0.85, 0.82]),
+        quants: &cohere_cpu_presets([0.25, 0.45, 0.85, 0.82]),
     },
     ModelSpec {
         id: "cohere-transcribe-2.0",
@@ -1010,8 +1014,8 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "multilingual transcription, verbatim/clean modes",
-        quants: &speech_presets([1.2, 2.2, 4.0, 3.9]),
+        features: "multilingual transcription, verbatim/clean modes; x86_64 CPU",
+        quants: &cohere_cpu_presets([1.2, 2.2, 4.0, 3.9]),
     },
     ModelSpec {
         id: "nemotron-3.5-asr",
@@ -1123,6 +1127,78 @@ pub const MODELS: &[ModelSpec] = &[
             },
         ],
     },
+    ModelSpec {
+        id: "qwen3-tts-12hz-0.6b-base",
+        name: "Qwen3-TTS-12Hz 0.6B Base",
+        kind: ModelKind::Tts,
+        arch: "qwen3_tts",
+        params: "0.6B + 12Hz Vocoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.60,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal)",
+        quants: &[
+            QuantEntry { name: "q8_0", weights_gib: 1.8, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "Q8_0 Talker/CP + F16 Vocoder (561 MiB .ttsc)" },
+            QuantEntry { name: "f16", weights_gib: 2.4, recommended: false, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "F16 Talker/CP/Vocoder (1.0 GiB .ttsc)" },
+        ],
+    },
+    ModelSpec {
+        id: "qwen3-tts-12hz-0.6b-customvoice",
+        name: "Qwen3-TTS-12Hz 0.6B CustomVoice",
+        kind: ModelKind::Tts,
+        arch: "qwen3_tts",
+        params: "0.6B + 12Hz Vocoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.60,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "9 preset voices, 24 kHz streaming PCM/WAV, .ttsc cache (Metal)",
+        quants: &[
+            QuantEntry { name: "q8_0", weights_gib: 1.8, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "Q8_0 Talker/CP + F16 Vocoder (561 MiB .ttsc)" },
+            QuantEntry { name: "f16", weights_gib: 2.4, recommended: false, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "F16 Talker/CP/Vocoder (1.0 GiB .ttsc)" },
+        ],
+    },
+    ModelSpec {
+        id: "qwen3-tts-12hz-1.7b-base",
+        name: "Qwen3-TTS-12Hz 1.7B Base",
+        kind: ModelKind::Tts,
+        arch: "qwen3_tts",
+        params: "1.7B + 12Hz Vocoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.80,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal)",
+        quants: &[
+            QuantEntry { name: "q8_0", weights_gib: 3.0, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "Q8_0 Talker/CP + F16 Vocoder (1.5 GiB .ttsc)" },
+            QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "F16 Talker/CP/Vocoder" },
+        ],
+    },
+    ModelSpec {
+        id: "qwen3-tts-12hz-1.7b-customvoice",
+        name: "Qwen3-TTS-12Hz 1.7B CustomVoice",
+        kind: ModelKind::Tts,
+        arch: "qwen3_tts",
+        params: "1.7B + 12Hz Vocoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.80,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "9 preset voices + style instruct, 24 kHz streaming PCM/WAV, .ttsc cache (Metal)",
+        quants: &[
+            QuantEntry { name: "q8_0", weights_gib: 3.0, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "Q8_0 Talker/CP + F16 Vocoder (1.5 GiB .ttsc)" },
+            QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "F16 Talker/CP/Vocoder" },
+        ],
+    },
 ];
 
 pub fn find_hardware(id: &str) -> Option<&'static HardwareTarget> {
@@ -1143,6 +1219,9 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
     if model.arch == "muse-glimmer" {
         let kv_scale = if tp <= 1.0 { 1.0 } else { 0.5 }; // TP>=2 shards/replicates to 1 local KV head
         return weights_per_gpu + glimmer_kv_gib(ctx, slots) * kv_scale + model.fixed_gib;
+    }
+    if model.kind == ModelKind::Tts {
+        return quant.weights_gib + model.fixed_gib;
     }
     let kv_gib = (model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB) / tp.min(2.0);
     let state_gib = (model.state_bytes_per_slot * slots as f64 / GIB) / tp.min(2.0);
@@ -1217,6 +1296,7 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
             .map(|hw| {
                 let llm_list = filter_models(ModelKind::Llm, hw.id);
                 let asr_list = filter_models(ModelKind::Asr, hw.id);
+                let tts_list = filter_models(ModelKind::Tts, hw.id);
                 let serialize_models = |list: Vec<(&ModelSpec, Vec<&QuantEntry>)>| -> Vec<Value> {
                     list.into_iter()
                         .map(|(m, qs)| {
@@ -1249,10 +1329,15 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
                     "memory_model": hw.memory_model.as_str(),
                     "tp_modes": hw.tp_modes,
                     "summary": hw.summary,
-                    "all_formats_note": if filter.kind == Some(ModelKind::Asr) { "ASR presets use .asrc packed weights, not .qsc" } else { hw.all_formats_note },
+                    "all_formats_note": match filter.kind {
+                        Some(ModelKind::Asr) => "ASR presets use .asrc packed weights, not .qsc",
+                        Some(ModelKind::Tts) => "TTS presets use .ttsc packed weights, not .qsc",
+                        _ => hw.all_formats_note,
+                    },
                     "models": {
                         "llm": serialize_models(llm_list),
                         "asr": serialize_models(asr_list),
+                        "tts": serialize_models(tts_list),
                     }
                 })
             })
@@ -1280,11 +1365,11 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
             tp_str.join("|")
         ));
         out.push_str(&format!("   {}\n", hw.summary));
-        if filter.all_quants && filter.kind != Some(ModelKind::Asr) {
+        if filter.all_quants && !matches!(filter.kind, Some(ModelKind::Asr | ModelKind::Tts)) {
             out.push_str(&format!("   Formats: {}\n", hw.all_formats_note));
         }
 
-        for kind in [ModelKind::Llm, ModelKind::Asr] {
+        for kind in [ModelKind::Llm, ModelKind::Asr, ModelKind::Tts] {
             let list = filter_models(kind, hw.id);
             if list.is_empty() {
                 continue;
@@ -1312,7 +1397,7 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
     }
 
     out.push_str("\nLegend: * = recommended quantization. Sizes are weights only; probe includes runtime overhead.\n");
-    if !filter.all_quants && filter.kind != Some(ModelKind::Asr) {
+    if !filter.all_quants && !matches!(filter.kind, Some(ModelKind::Asr | ModelKind::Tts)) {
         out.push_str("Tip: pass --all-quants to show full 23-format .qsc support, or --json for machine-readable output.\n");
     }
     Ok(out)
@@ -1342,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn x86_cpu_catalog_lists_only_cohere_nano_formats() {
+    fn x86_cpu_catalog_lists_cohere_nano_and_full_formats() {
         assert_eq!(MemoryModel::SystemRam.as_str(), "system_ram");
         let filter = CatalogFilter {
             hardware: Some("x86-cpu".into()),
@@ -1356,13 +1441,16 @@ mod tests {
         assert_eq!(hw["id"], "x86-cpu");
         assert_eq!(hw["memory_model"], "system_ram");
         let rows = hw["models"]["asr"].as_array().unwrap();
-        assert_eq!(rows.len(), 1, "only Cohere Nano should be advertised on x86-cpu");
+        assert_eq!(rows.len(), 2, "Cohere Nano and Full should be advertised on x86-cpu");
         assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
-        let qs = rows[0]["quantizations"].as_array().unwrap();
-        assert_eq!(qs.len(), 7);
-        let names: Vec<&str> = qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
-        for want in ["q4_0", "q4_1", "q5_0", "q8_0", "f16", "bf16", "hybrid"] {
-            assert!(names.contains(&want), "missing {want}: {names:?}");
+        assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
+        for row in rows {
+            let qs = row["quantizations"].as_array().unwrap();
+            assert_eq!(qs.len(), 7);
+            let names: Vec<&str> = qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
+            for want in ["q4_0", "q4_1", "q5_0", "q8_0", "f16", "bf16", "hybrid"] {
+                assert!(names.contains(&want), "missing {want}: {names:?}");
+            }
         }
         let text = render_catalog(&CatalogFilter {
             hardware: Some("x86-cpu".into()),
@@ -1372,6 +1460,7 @@ mod tests {
         .unwrap();
         assert!(text.contains("x86_64 CPU"));
         assert!(text.contains("Cohere Transcribe 2.0 Nano"));
+        assert!(text.contains("Cohere Transcribe 2.0 Full"));
         assert!(!text.contains("Whisper Large v3"));
         assert!(!text.contains("Nemotron"));
     }
@@ -1402,10 +1491,13 @@ mod tests {
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
             if hw.id == "x86-cpu" {
-                assert_eq!(rows.len(), 1, "x86-cpu");
+                assert_eq!(rows.len(), 2, "x86-cpu");
                 assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
-                assert_eq!(rows[0]["quantizations"].as_array().unwrap().len(), 7);
-                assert_eq!(rows[0]["supports_translate"], false);
+                assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
+                for row in rows {
+                    assert_eq!(row["quantizations"].as_array().unwrap().len(), 7);
+                    assert_eq!(row["supports_translate"], false);
+                }
                 continue;
             }
             let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 };
@@ -1431,5 +1523,37 @@ mod tests {
         let tp1_32k = estimate_mem_gib(qwen4, iq4, 32768, 1, 1);
         assert!(tp2_8k < tp1_8k, "TP=2 ({tp2_8k}) should use less per-GPU memory than TP=1 ({tp1_8k})");
         assert!(tp1_32k > tp1_8k, "32k ctx ({tp1_32k}) should use more memory than 8k ({tp1_8k})");
+    }
+
+    #[test]
+    fn tts_catalog_matches_apple_silicon_scope_and_notes() {
+        assert_eq!(ModelKind::parse("tts").unwrap(), ModelKind::Tts);
+        assert_eq!(ModelKind::parse("speak").unwrap(), ModelKind::Tts);
+        assert_eq!(ModelKind::parse("voice").unwrap(), ModelKind::Tts);
+        // Existing ASR aliases preserved.
+        assert_eq!(ModelKind::parse("speech").unwrap(), ModelKind::Asr);
+        assert_eq!(ModelKind::parse("audio").unwrap(), ModelKind::Asr);
+
+        let apple_json: Value = serde_json::from_str(&render_catalog(&CatalogFilter {
+            hardware: Some("apple-silicon".into()),
+            kind: Some(ModelKind::Tts),
+            json: true,
+            ..Default::default()
+        }).unwrap()).unwrap();
+        assert!(apple_json["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".ttsc"));
+        let rows = apple_json["hardware"][0]["models"]["tts"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        let total_quants: usize = rows.iter().map(|r| r["quantizations"].as_array().unwrap().len()).sum();
+        assert_eq!(total_quants, 8);
+
+        for hw in HARDWARE_TARGETS.iter().filter(|h| h.id != "apple-silicon") {
+            let other: Value = serde_json::from_str(&render_catalog(&CatalogFilter {
+                hardware: Some(hw.id.into()),
+                kind: Some(ModelKind::Tts),
+                json: true,
+                ..Default::default()
+            }).unwrap()).unwrap();
+            assert!(other["hardware"][0]["models"]["tts"].as_array().unwrap().is_empty(), "{}", hw.id);
+        }
     }
 }

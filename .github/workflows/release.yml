@@ -144,7 +144,7 @@ jobs:
           rm -rf target/debug
 
       - name: Build release binaries (Native Metal 4, fat-LTO)
-        run: cargo build --release --locked --features metal --bin lunatic-local --bin perf_graph --bin perf_inkling
+        run: cargo build --release --locked --features metal --bin lunatic-local --bin perf_graph --bin perf_inkling --bin perf_tts
 
       - name: Package & verify macOS Apple Silicon release archive
         env:

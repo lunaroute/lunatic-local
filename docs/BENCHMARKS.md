@@ -1,12 +1,12 @@
 # lunatic-local — Hardware Benchmarks, Model Notes & Tuning Reference
 
-Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
+Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
 
 > Back to [README.md](../README.md) · Per-model serving guides: [recipes/](../recipes/) · Agent guide: [AGENTS.md](../AGENTS.md)
 
 ---
 
-## Apple Silicon Model Notes (Hy-MT3-1.8B & Muse Glimmer 1.5)
+## Apple Silicon Model Notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B & Qwen3-TTS-12Hz)
 
 ### Hy-MT3-1.8B translation on Apple Silicon
 
@@ -138,6 +138,19 @@ Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)**, `--chunk 512`, 
 Hardware note: Metal 4 MPP paths in `OP 10`/`OP 12` follow the `SUB_M=16, SUB_N=16` and `(N, M)` coordinate conventions for Apple10 (M5 NAX), but M5 hardware has not been benchmarked here.
 
 Configuration notes: the Metal loader validates the checkpoint profile before allocating (`head_dim == 256` when FP8 DSA KV cache is enabled, one MoE MTP layer, FP8 indexer and latent RMSNorm enabled) and honors `moe.shortcut_moe_pos1` and `dsa.fp8_kv_cache` when disabled. `--slots` must be `1` for NemoChonk; `info` honors `--chunk` and reports the full workspace budget (`53.52 GiB` at `--ctx 131072 --chunk 512`, matching the measured `53.51 GiB` runtime allocation).
+
+### Qwen3-TTS-12Hz Text-to-Speech (`0.6B` & `1.7B`) on Apple Silicon
+
+First native Text-to-Speech model family in `lunatic-local` (`crates/lunatic-tts`, `lunatic-local speak`, `lunatic-local serve <tts_dir>` → `POST /v1/audio/speech`, `perf_tts`). Loads standard Hugging Face BF16/F16/F32 safetensors checkpoints (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`, `1.7B-Base`, `0.6B-CustomVoice`, `1.7B-CustomVoice`) with atomic `.ttsc` (`LTTS\x01`) packed weight caching, GPU FP32 text projection (`OP 23`), speaker + language Talker KV prefix caching, single-submit 15-step Code Predictor → Talker embedding chaining (`OP 21` + `OP 7` + `OP 24`), and race-free streaming 12 Hz vocoder convolutions (`SWA=72`, 24 kHz mono output).
+
+Measured on **Apple M4 Max (Metal 4 & Metal 3)**, `Q8_0` Talker/CP + `F16` Vocoder, 3 runs, warm `.ttsc`, `--chunk-frames 4`, verified end-to-end with `cohere-transcribe-2.0-nano` round-trip transcription (`eos=3/3`, `prefix_hit=9.0`):
+
+| Engine / Checkpoint | Median TTFA | `prep` | `prefill` | RTF | Speed (`12.5 Hz` frames/s) | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `mlx-audio` `0.6B-Base-bf16` *(ref)* | `89.8 ms` | — | — | `0.223` | `56.0 fps` (`4.48× RT`) | 160 tok reference, no EOS stop |
+| **`lunatic-local` `0.6B-Base` (Metal 4)** | **`71.1 ms`** | **`1.2 ms`** | `17.2 ms` | **`0.209`** | **`59.9 fps` (`4.80× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `70.6 ms` TTFA, `0.207` RTF (`60.3 fps`) |
+| **`lunatic-local` `0.6B-CustomVoice` (`ryan`, Metal 4)** | **`66.6 ms`** | **`0.9 ms`** | `16.1 ms` | **`0.199`** | **`62.7 fps` (`5.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `76.0 ms` TTFA, `0.228` RTF (`54.8 fps`) |
+| **`lunatic-local` `1.7B-Base` (Metal 4)** | **`101.9 ms`** | **`1.1 ms`** | `38.7 ms` | **`0.249`** | **`50.2 fps` (`4.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `107.7 ms` TTFA, `0.264` RTF (`47.4 fps`) |
 
 #### Measure single-stream Glimmer on M5 Max
 
@@ -646,6 +659,26 @@ Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wa
 | Whisper Large v3 Turbo (full 30 s window) | 442.65 ms | 58.0× |
 | Whisper Large v3 (full 30 s window) | 1,004.90 ms | 25.6× |
 
+### Speech to text on x86_64 CPU (CPU-only build, AVX2/AVX-512)
+
+Cohere Transcribe 2.0 **Nano** (`CohereLabs/cohere-transcribe-2.0-nano`) and **Full** (`CohereLabs/cohere-transcribe-2.0`) run pure-Rust on x86_64 CPUs with no GPU (`cargo build --release --no-default-features --features cpu`). Runtime dispatch selects AVX-512 (`avx512f/bw/dq/vl` + F16C), AVX2/FMA/F16C, or a scalar fallback; threads default to physical cores. The AVX2 integer-dot decoder GEMV (`vpmaddubsw`/`vpmaddwd` on int8-quantized activations) is enabled automatically on AVX2/AVX-512 (`LUNATIC_ASR_ACT_Q8=0` disables it, `auto` follows the SIMD path). `--device cpu` selects the CPU engine explicitly, and auto-selection falls back to CPU for validated Nano/Full checkpoints when no ASR-capable GPU exists. Use `lunatic-local catalog --hardware x86-cpu --type asr` and `lunatic-local probe --type asr` for the static presets and RAM-budgeted rows; probe shows `CPU ASR: avx2 (x86_64, 8 threads, int8-act GEMV)` and JSON `host.cpu_asr.act_q8`. See the [CPU recipe](../recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) for run commands and transcripts.
+
+**AMD Ryzen 7 5800X** (Zen 3, 8C/16T, AVX2/FMA/F16C, no AVX-512), release build, default 8 threads, warm cache, shared host (load average ~20, so single-session medians vary ±15%). JFK is 11.00 s (176,000 samples, 138 encoder frames); the long clip is `tests/audio/en_us-1852__row_000300.wav` (25.68 s, 321 encoder frames). Peak RSS measured with `getrusage(RUSAGE_CHILDREN)` on one warm JFK run including load.
+
+| Model / Quant | JFK total (enc / dec) | JFK RTFx | 25.68 s total (enc / dec) | 25.68 s RTFx | Warm load | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Nano `q4_1` | 512.0 ms (354.1 / 151.0) | 21.5× | 1170.8 ms (753.2 / 411.5) | 21.9× | ~300 ms | 675 MiB |
+| Nano `hybrid` (F16 enc, Q8_0 dec) | 580.0 ms (327.1 / 248.6) | 19.0× | 1255.0 ms (737.1 / 510.5) | 20.5× | ~720 ms | 1.63 GiB |
+| Nano `q8_0` | 555.7 ms (346.2 / 204.4) | 19.8× | 1289.8 ms (715.3 / 566.4) | 19.9× | ~450 ms | 1.01 GiB |
+| Full `q4_1` | 1911.6 ms (1632.4 / 275.7) | 5.8× | 4323.5 ms (3606.4 / 708.4) | 5.9× | ~1.0 s | 2.67 GiB |
+| Full `f16` | 2181.3 ms (1591.5 / 586.9) | 5.0× | — | — | — | — |
+
+Before the AVX2 optimization pass, Nano `q4_1` measured 1128 ms (929 / 195; 9.8×) on JFK and 2889 ms (2283 / 600; 8.9×) on the 25.68 s clip — the current path is ~2.2–2.5× faster overall. Main changes: direct F16C conversion and unchecked u16 reads in SIMD kernels, per-tile weight dequantization (no full-matrix f32 scratch), hoisted RoPE table + AVX2 encoder/decoder attention kernels, vectorized exp-based softmax/SiLU/GLU/RMSNorm/residual, channel-last vectorized subsampler, reused encoder scratch buffers, spin-then-park worker pool, 4-row blocked GEMV for all formats, and default int8-activation decoder GEMV (decoder ~10–20% faster: interleaved A/B JFK 26 tokens ~139 → ~118 ms, 25.68 s ~415 → ~350 ms; microbench `16384x1024` q4_1 29.6 → 52.9 GB/s at 8 threads).
+
+Validation: on Nano's 28-clip `tests/samples.json`, `f16` verbatim **28/28 exact**, `q4_1` **21/28 exact** with the float GEMV and **20/28 exact** with the default int8-activation GEMV (extra difference: `vi_vn-1675` `"she"` → `"si"`; set `LUNATIC_ASR_ACT_Q8=0` for the float path). Full's 28-clip set: `f16` **27/28 exact**, `q4_1` **21/28 exact**; JFK and 25.68 s transcripts are unchanged across both paths. `cpu_live` (CLI + streaming) passes; `model` 104, `lunatic-asr` 16, and `lunatic-local` 33 tests pass; scalar/SIMD parity tests still pass. All seven formats (`q4_0`, `q4_1`, `q5_0`, `q8_0`, `f16`, `bf16`, `hybrid`) transcribe JFK exactly.
+
+Skipped/unchecked: AVX-512 helper kernels (attention, activations, subsampler, int8 GEMV) dispatch to AVX2 on AVX-512 CPUs — only the GEMM/GEMV AVX-512 paths are 512-bit; SMT (`LUNATIC_ASR_THREADS=16`) was tested and is much slower with the spin-wait pool; Full with HTTP `serve`/streaming/chunking was not exercised.
+
 ### Qwen3.5 / 3.6 / 3.8 on AMD RDNA 3.5 (Vulkan)
 
 Wave32 devices with 16×16×16 FP16 cooperative matrices and FP32 accumulation use batched dense projections, chunked Gated DeltaNet, causal attention and grouped MoE. Large graphs are submitted in smaller batches to stay below the AMD compute-ring watchdog. Image prompts use the same prefill engine with 3D M-RoPE.
@@ -980,9 +1013,11 @@ crates/
   vk/         Vulkan (Linux) & native Metal 4 (macOS: MTL4CommandQueue/ArgumentTable/ResidencySet + 27 MSL shaders) runtime
   kernels/    SPIR-V / Metal build script, kernel wrappers, GPU-vs-CPU parity & M4 silicon ceiling benchmarks
   model/      Model configs, CPU reference oracles, XMX/Metal vision encoder (`qwen3vl`, `inkling2v`), GPU decode/prefill graphs (`inkling2_loop`, `qwen4exp`, `qwen35moe`, `qwen35`, `flint`, `dflash_gpu`, `dspark_gpu`)
-  tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
-  serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
-  cli/        `lunatic-local` CLI binary + benchmark/profiling tools
+  tokenizer/    Byte-level BPE, Tekken v15, tiktoken & Qwen2 NFC tokenizers
+  lunatic-asr/  Embeddable Rust Speech-to-Text library (Cohere Transcribe 2.0, Nemotron 3.5 ASR, Whisper Large v3)
+  lunatic-tts/  Embeddable Rust Text-to-Speech library (Qwen3-TTS-12Hz 0.6B/1.7B on Apple Silicon Metal + CPU FP32 oracle)
+  serve/        Hyper HTTP server (/v1/chat/completions, /v1/responses, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
+  cli/          `lunatic-local` CLI/HTTP binary (`serve`, `probe`, `catalog`, `info`, `transcribe`, `speak`) + `perf_*` harnesses
 ```
 
 ## Verified Apple Silicon (10-Core Apple M4, 16 GiB UMA, Metal 4) Benchmarks
